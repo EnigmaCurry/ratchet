@@ -892,7 +892,10 @@ func TestEnsurePodResourcesBoots(t *testing.T) {
 	if !containsEnv(c.env, "HOME=/workspace/home") {
 		t.Error("HOME env missing")
 	}
-	if !containsEnv(c.env, "PATH=/workspace/home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") {
+	if !containsEnv(c.env, "MISE_DATA_DIR=/workspace/home/.local/share/mise") {
+		t.Error("MISE_DATA_DIR env missing")
+	}
+	if !containsEnv(c.env, "PATH=/workspace/home/.local/share/mise/shims:/workspace/home/.local/bin:/workspace/home/go/bin:/workspace/home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") {
 		t.Error("PATH env missing")
 	}
 	if len(c.env) >= 2 && (c.env[len(c.env)-2] != "A=a" || c.env[len(c.env)-1] != "Z=z") {

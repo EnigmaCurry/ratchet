@@ -197,7 +197,15 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 func containerEnv(pod model.Pod) []string {
 	env := []string{
 		"HOME=/workspace/home",
-		"PATH=/workspace/home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"MISE_DATA_DIR=/workspace/home/.local/share/mise",
+		"MISE_CONFIG_DIR=/workspace/home/.config/mise",
+		"MISE_CACHE_DIR=/workspace/home/.cache/mise",
+		"MISE_TRUSTED_CONFIG_PATHS=/workspace",
+		"MISE_YES=1",
+		"NPM_CONFIG_PREFIX=/workspace/home/.local",
+		"GOPATH=/workspace/home/go",
+		"CARGO_HOME=/workspace/home/.cargo",
+		"PATH=/workspace/home/.local/share/mise/shims:/workspace/home/.local/bin:/workspace/home/go/bin:/workspace/home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 	}
 	return append(env, sortedEnv(pod.Env)...)
 }
@@ -216,9 +224,11 @@ func sortedEnv(m map[string]string) []string {
 }
 
 func (m *SandboxManager) bootstrap(ctx context.Context, containerID string) error {
-	script := "mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config " +
-		"/workspace/home/.local/bin /workspace/projects /workspace/skills /workspace/bots /workspace/etc " +
+	script := "mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config/mise " +
+		"/workspace/home/.local/bin /workspace/home/.local/share/mise/shims " +
+		"/workspace/projects /workspace/skills /workspace/bots /workspace/etc " +
 		"/workspace/.ratchet/procs && chmod 700 /workspace/home/.ssh ; " +
+		"if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml; then mise reshim >/dev/null 2>&1 || true; fi ; " +
 		"if test -x /workspace/etc/bootstrap.sh; then /workspace/etc/bootstrap.sh; fi"
 	stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
 		AttachStdout: true,

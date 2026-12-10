@@ -76,8 +76,12 @@ To preserve SSH keys, remote Docker contexts, and CLI auth whenever a Pod's stat
 ├── home/                          # $HOME inside ratchet-pod-<pod_slug>
 │   ├── .ssh/                      # Pod-specific SSH keys & known_hosts
 │   ├── .docker/contexts/          # Remote ssh:// Docker contexts (e.g. for d.rymcg.tech / drtctl)
-│   ├── .config/doctl/             # DigitalOcean CLI auth (only in pods that need it)
-│   └── .local/bin/                # Pod-persistent user binaries & scripts
+│   ├── .config/
+│   │   ├── doctl/                 # DigitalOcean CLI auth (only in pods that need it)
+│   │   └── mise/                  # Pod-persistent mise tool declarations (config.toml)
+│   └── .local/
+│       ├── bin/                   # Pod-persistent user binaries, uv tools & npm -g CLIs
+│       └── share/mise/            # Installed mise runtimes, CLIs & shims (front of PATH)
 ├── projects/                      # Shared Git checkouts for bots within this Pod
 ├── skills/                        # Pod-local skills (<name>/SKILL.md + optional scripts/)
 ├── bots/
@@ -96,7 +100,7 @@ To preserve SSH keys, remote Docker contexts, and CLI auth whenever a Pod's stat
 Shared read-only base image used by every Pod container (customizable per Pod via image tag or `/workspace/etc/bootstrap.sh`):
 - **Core & Process:** Debian Bookworm / Ubuntu 24.04, `tini` (PID 1 zombie reaping), passwordless `sudo`, `bash`, `tmux`, `procps`, `jq`, `ripgrep`, `fd`, `curl`, `openssh-client`, `iproute2`, `dnsutils`.
 - **Infra & `d.rymcg.tech`:** `git`, `make`, `doctl`, `gh`, and **`docker-ce-cli` + `docker-buildx-plugin` + `docker-compose-plugin`** (client-only—drives remote DigitalOcean droplets over `DOCKER_HOST=ssh://...` without local `dockerd`).
-- **Runtimes:** Python 3 + `uv`, Node.js + `npm`, `build-essential`.
+- **Runtimes & Persistent Tooling:** **`mise`** (with `/workspace/home/.local/share/mise/shims` at the front of `PATH`, `MISE_TRUSTED_CONFIG_PATHS=/workspace`, and `NPM_CONFIG_PREFIX=/workspace/home/.local`), Python 3 + `uv`, Node.js + `npm`, `build-essential`—so bots can install new CLIs and runtimes (`mise use -g <tool>@latest`, `uv tool install`, `npm install -g`) directly onto `/workspace` and retain them across container reaps with zero reinstall delay (reserving `/workspace/etc/bootstrap.sh` for system `apt` libraries).
 
 ---
 

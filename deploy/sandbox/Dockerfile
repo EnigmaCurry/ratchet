@@ -49,8 +49,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         && ln -sf "$(command -v fdfind || echo /usr/bin/fdfind)" /usr/local/bin/fd \
         && rm -rf /var/lib/apt/lists/*
 
-# uv (fast Python package manager) — single static binary.
+# uv (fast Python package manager) & mise (polyglot persistent tool manager) — static binaries.
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+COPY --from=jdxcode/mise:latest /usr/local/bin/mise /usr/local/bin/mise
 
 # GitHub CLI (gh) — official install script.
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
@@ -76,7 +77,16 @@ RUN ARCH="$(dpkg --print-architecture)" \
 RUN echo '%sudo ALL=(ALL:ALL) NOPASSWD:ALL' > /etc/sudoers.d/ratchet-sandbox \
     && chmod 0440 /etc/sudoers.d/ratchet-sandbox
 
-ENV HOME=/workspace/home
+ENV HOME=/workspace/home \
+    MISE_DATA_DIR=/workspace/home/.local/share/mise \
+    MISE_CONFIG_DIR=/workspace/home/.config/mise \
+    MISE_CACHE_DIR=/workspace/home/.cache/mise \
+    MISE_TRUSTED_CONFIG_PATHS=/workspace \
+    MISE_YES=1 \
+    NPM_CONFIG_PREFIX=/workspace/home/.local \
+    GOPATH=/workspace/home/go \
+    CARGO_HOME=/workspace/home/.cargo \
+    PATH=/workspace/home/.local/share/mise/shims:/workspace/home/.local/bin:/workspace/home/go/bin:/workspace/home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORKDIR /workspace
 
 # tini is PID 1 (zombie reaping); `sleep infinity` is the anchor that keeps the
