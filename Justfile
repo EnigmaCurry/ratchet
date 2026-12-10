@@ -36,11 +36,11 @@ fmt:
 
 # Build the production Ratchet Control Plane container image
 docker-build:
-    DOCKER_HOST="${DOCKER_HOST:-${RATCHET_DOCKER_HOST:-}}" docker build -f deploy/Dockerfile -t {{image}}:{{tag}} .
+    if [ -n "${RATCHET_DOCKER_HOST:-}" ] && [ -z "${DOCKER_HOST:-}" ]; then export DOCKER_HOST="$RATCHET_DOCKER_HOST"; fi; docker build -f deploy/Dockerfile -t {{image}}:{{tag}} .
 
 # Build the shared stateless Pod sandbox image (ratchet-sandbox:latest)
 sandbox-image:
-    DOCKER_HOST="${DOCKER_HOST:-${RATCHET_DOCKER_HOST:-}}" docker build -f deploy/sandbox/Dockerfile -t ratchet-sandbox:latest deploy/sandbox/
+    if [ -n "${RATCHET_DOCKER_HOST:-}" ] && [ -z "${DOCKER_HOST:-}" ]; then export DOCKER_HOST="$RATCHET_DOCKER_HOST"; fi; docker build -f deploy/sandbox/Dockerfile -t ratchet-sandbox:latest deploy/sandbox/
 
 # Remove build artifacts
 clean:

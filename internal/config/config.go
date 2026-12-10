@@ -1,6 +1,9 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -50,6 +53,9 @@ type Config struct {
 func FromEnv() Config {
 	dataDir := envStr("RATCHET_DATA_DIR", "/data")
 	dockerHost := envStr("RATCHET_DOCKER_HOST", os.Getenv("DOCKER_HOST"))
+	if dockerHost == "" {
+		dockerHost = resolveDockerContextHost()
+	}
 	if dockerHost == "" {
 		dockerHost = "unix:///var/run/docker.sock"
 	}
@@ -130,6 +136,53 @@ func normalizeBearerToken(raw string) string {
 		v = strings.TrimSpace(v[7:])
 	}
 	return v
+}
+
+// resolveDockerContextHost reads DOCKER_CONTEXT or ~/.docker/config.json's
+// currentContext and resolves its endpoint from ~/.docker/contexts/meta.
+func resolveDockerContextHost() string {
+	dockerCfgDir := strings.TrimSpace(os.Getenv("DOCKER_CONFIG"))
+	if dockerCfgDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return ""
+		}
+		dockerCfgDir = filepath.Join(home, ".docker")
+	}
+
+	ctxName := strings.TrimSpace(os.Getenv("DOCKER_CONTEXT"))
+	if ctxName == "" {
+		b, err := os.ReadFile(filepath.Join(dockerCfgDir, "config.json"))
+		if err != nil {
+			return ""
+		}
+		var cfg struct {
+			CurrentContext string `json:"currentContext"`
+		}
+		if json.Unmarshal(b, &cfg) != nil {
+			return ""
+		}
+		ctxName = strings.TrimSpace(cfg.CurrentContext)
+	}
+	if ctxName == "" || ctxName == "default" {
+		return ""
+	}
+
+	sum := sha256.Sum256([]byte(ctxName))
+	metaPath := filepath.Join(dockerCfgDir, "contexts", "meta", hex.EncodeToString(sum[:]), "meta.json")
+	b, err := os.ReadFile(metaPath)
+	if err != nil {
+		return ""
+	}
+	var meta struct {
+		Endpoints map[string]struct {
+			Host string `json:"Host"`
+		} `json:"Endpoints"`
+	}
+	if json.Unmarshal(b, &meta) != nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.Endpoints["docker"].Host)
 }
 
 func envStr(key, def string) string {

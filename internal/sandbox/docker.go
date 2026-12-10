@@ -183,15 +183,22 @@ func NewDockerClient(host string) (*DockerClient, error) {
 
 // sshDialer returns a DialContext that bridges the Docker Engine API over an
 // SSH remote docker host using `docker system dial-stdio`.
+//
+// Note: exec.Command (not CommandContext) is used intentionally because
+// http.Transport pools and reuses net.Conn across multiple HTTP requests after
+// the originating request's context finishes; sshConn.Close terminates ssh.
 func sshDialer(target, port string) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=15"}
 		if port != "" {
 			args = append(args, "-p", port)
 		}
 		args = append(args, "-T", "--", target, "docker", "system", "dial-stdio")
 
-		cmd := exec.CommandContext(ctx, "ssh", args...)
+		cmd := exec.Command("ssh", args...)
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			return nil, err
@@ -208,7 +215,12 @@ func sshDialer(target, port string) func(ctx context.Context, network, addr stri
 			stdout.Close()
 			return nil, fmt.Errorf("docker: start ssh: %w", err)
 		}
-		return &sshConn{cmd: cmd, stdin: stdin, stdout: stdout, stderr: &stderrBuf}, nil
+		conn := &sshConn{cmd: cmd, stdin: stdin, stdout: stdout, stderr: &stderrBuf}
+		if err := ctx.Err(); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
 	}
 }
 

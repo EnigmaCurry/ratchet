@@ -1,6 +1,8 @@
 package config_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
@@ -39,5 +41,33 @@ func TestBifrostDefaultsAndTokenLoading(t *testing.T) {
 	}
 	if cfg.LLMAPIKey != "bf-secret-123" {
 		t.Fatalf("expected normalized token bf-secret-123, got %q", cfg.LLMAPIKey)
+	}
+}
+
+func TestDockerContextResolution(t *testing.T) {
+	t.Setenv("RATCHET_DOCKER_HOST", "")
+	t.Setenv("DOCKER_HOST", "")
+	t.Setenv("DOCKER_CONTEXT", "")
+
+	dockerDir := t.TempDir()
+	t.Setenv("DOCKER_CONFIG", dockerDir)
+
+	ctxName := "mrfusion-docker-nvidia"
+	if err := os.WriteFile(filepath.Join(dockerDir, "config.json"), []byte(`{"currentContext":"`+ctxName+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(ctxName))
+	metaDir := filepath.Join(dockerDir, "contexts", "meta", hex.EncodeToString(sum[:]))
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	metaJSON := `{"Name":"mrfusion-docker-nvidia","Endpoints":{"docker":{"Host":"ssh://mrfusion-docker-nvidia"}}}`
+	if err := os.WriteFile(filepath.Join(metaDir, "meta.json"), []byte(metaJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.FromEnv()
+	if cfg.DockerHost != "ssh://mrfusion-docker-nvidia" {
+		t.Fatalf("expected DockerHost from active docker context, got %q", cfg.DockerHost)
 	}
 }
