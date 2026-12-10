@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# sync-dev.sh — Watch upstream GitHub PushEvents & branch head via `gh api`
-# (using HTTP If-None-Match ETag conditional requests so 304 Not Modified polls
-# consume 0 GitHub API rate-limit quota), and automatically `git pull`,
-# `just build`, and restart `./bin/ratchet` whenever a new push lands.
+# sync-dev.sh — Watch upstream GitHub branch ref via `gh api` (using HTTP
+# If-None-Match ETag conditional requests so 304 Not Modified polls consume 0
+# GitHub API rate-limit quota), and automatically `git pull`, `just build`,
+# and restart `./bin/ratchet` whenever a new push lands on origin.
 
 set -euo pipefail
 
@@ -32,8 +32,8 @@ fi
 
 REPO="$(detect_repo)"
 SERVER_PID=""
-COMMITS_ETAG=""
-EVENTS_ETAG=""
+REF_ETAG=""
+REMOTE_SHA=""
 LAST_BUILT_SHA=""
 
 stop_server() {
@@ -103,67 +103,43 @@ extract_header_etag() {
     awk 'BEGIN{h=1} /^\r?$/{h=0} h && tolower($1)=="etag:"{sub(/\r$/,"",$2); print $2}' "$1" | tail -1
 }
 
-check_upstream_sha() {
+# NOTE: Must be called directly (NOT inside `$(...)`), so REF_ETAG and
+# REMOTE_SHA persist in the parent shell across iterations.
+poll_upstream_ref() {
+    REMOTE_SHA=""
     local resp_file status new_etag sha
     resp_file="$(mktemp)"
 
-    # 1. Check repository PushEvents endpoint with ETag conditional request.
-    local ev_args=("repos/${REPO}/events?per_page=10" --include)
-    if [ -n "$EVENTS_ETAG" ]; then
-        ev_args+=(-H "If-None-Match: ${EVENTS_ETAG}")
-    fi
-    if gh api "${ev_args[@]}" >"$resp_file" 2>/dev/null; then
-        status="$(extract_header_status "$resp_file")"
-        if [ "$status" = "200" ]; then
-            new_etag="$(extract_header_etag "$resp_file")"
-            if [ -n "$new_etag" ]; then
-                EVENTS_ETAG="$new_etag"
-            fi
-            if command -v jq >/dev/null 2>&1; then
-                sha="$(extract_json_body "$resp_file" | jq -r --arg ref "refs/heads/${BRANCH}" '[.[] | select(.type=="PushEvent" and .payload.ref==$ref) | .payload.head][0] // empty' 2>/dev/null || true)"
-                if [ -n "$sha" ]; then
-                    rm -f "$resp_file"
-                    printf '%s\n' "$sha"
-                    return 0
-                fi
-            fi
-        fi
+    local args=("repos/${REPO}/git/ref/heads/${BRANCH}" --include)
+    if [ -n "$REF_ETAG" ]; then
+        args+=(-H "If-None-Match: ${REF_ETAG}")
     fi
 
-    # 2. Check branch commit endpoint with ETag conditional request (covers force-pushes
-    #    or environments without jq).
-    local cm_args=("repos/${REPO}/commits/${BRANCH}" --include)
-    if [ -n "$COMMITS_ETAG" ]; then
-        cm_args+=(-H "If-None-Match: ${COMMITS_ETAG}")
-    fi
-    if gh api "${cm_args[@]}" >"$resp_file" 2>/dev/null; then
+    if gh api "${args[@]}" >"$resp_file" 2>/dev/null; then
         status="$(extract_header_status "$resp_file")"
         if [ "$status" = "200" ]; then
             new_etag="$(extract_header_etag "$resp_file")"
             if [ -n "$new_etag" ]; then
-                COMMITS_ETAG="$new_etag"
+                REF_ETAG="$new_etag"
             fi
             if command -v jq >/dev/null 2>&1; then
-                sha="$(extract_json_body "$resp_file" | jq -r '.sha // empty' 2>/dev/null || true)"
+                sha="$(extract_json_body "$resp_file" | jq -r '.object.sha // empty' 2>/dev/null || true)"
             else
                 sha="$(extract_json_body "$resp_file" | sed -n 's/.*"sha"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' | head -1)"
             fi
-            if [ -n "$sha" ]; then
-                rm -f "$resp_file"
-                printf '%s\n' "$sha"
-                return 0
-            fi
+            REMOTE_SHA="$sha"
         fi
     fi
 
     rm -f "$resp_file"
-    return 1
 }
 
-echo "[sync-dev] Watching GitHub push events on ${REPO}@${BRANCH} via gh (poll=${INTERVAL}s, ETag-cached)..."
+echo "[sync-dev] Watching GitHub branch ref ${REPO}@${BRANCH} via gh (poll=${INTERVAL}s, ETag-cached)..."
 git pull --ff-only origin "$BRANCH" || true
 just build
 LAST_BUILT_SHA="$(git rev-parse HEAD)"
+# Seed REF_ETAG on startup so the initial head doesn't re-trigger.
+poll_upstream_ref
 start_server
 
 CRASH_WARNED=0
@@ -179,9 +155,13 @@ while true; do
         fi
     fi
 
-    remote_sha="$(check_upstream_sha || true)"
-    if [ -n "$remote_sha" ] && [ "$remote_sha" != "$LAST_BUILT_SHA" ]; then
+    poll_upstream_ref
+    if [ -n "$REMOTE_SHA" ] && [ "$REMOTE_SHA" != "$LAST_BUILT_SHA" ]; then
+        # Ignore stale CDN responses pointing to a commit we already have in history.
+        if git cat-file -e "${REMOTE_SHA}^{commit}" 2>/dev/null && git merge-base --is-ancestor "$REMOTE_SHA" "$LAST_BUILT_SHA" 2>/dev/null; then
+            continue
+        fi
         CRASH_WARNED=0
-        pull_build_and_restart "Upstream push detected (${LAST_BUILT_SHA:0:7} -> ${remote_sha:0:7})" || true
+        pull_build_and_restart "Upstream push detected (${LAST_BUILT_SHA:0:7} -> ${REMOTE_SHA:0:7})" || true
     fi
 done
