@@ -168,18 +168,14 @@ func TestChooseSplitToolCallBoundary(t *testing.T) {
 	}
 
 	split := chooseSplit(msgs, 60, c.estimateMessage)
-	if split != 3 {
-		t.Fatalf("split = %d, want 3", split)
+	// The boundary must never land on a tool or orphaned assistant message: the
+	// entire first turn (seq 1..4) stays together before the split so the
+	// remaining verbatim tail begins cleanly on the next user turn (seq 5).
+	if split != 4 {
+		t.Fatalf("split = %d, want 4", split)
 	}
-	// The boundary must never land on a tool message (which would orphan it
-	// from its preceding assistant tool call).
-	if split < len(msgs) && msgs[split].Role == "tool" {
-		t.Fatalf("split lands on a tool message at index %d", split)
-	}
-	// seq 2 (assistant w/ toolcalls) and seq 3 (tool result) are both before
-	// the split, so they stay together in the summarized prefix.
-	if split != 3 {
-		t.Fatalf("expected assistant(seq2)+tool(seq3) together before split")
+	if msgs[split].Role != "user" {
+		t.Fatalf("split landed on role %q instead of user", msgs[split].Role)
 	}
 }
 
@@ -246,6 +242,48 @@ func TestCompactFlow(t *testing.T) {
 	}
 	if !strings.Contains(llm.lastReq.Messages[0].Content, "## Pod Workspace & Infra State") {
 		t.Fatalf("summary prompt missing required sections: %q", llm.lastReq.Messages[0].Content)
+	}
+}
+
+func TestCompactNowBriefConversation(t *testing.T) {
+	store := newFakeStore()
+	store.messages = []model.Message{
+		{Seq: 1, BotID: "b1", Role: "user", Content: "hi"},
+		{Seq: 2, BotID: "b1", Role: "assistant", Content: "Hello! How can I help?"},
+	}
+	llm := &fakeLLM{summary: "## Objectives\nbrief summary"}
+	c := NewCompactor(store, llm, 75, 35, 32768)
+	bot := model.Bot{ID: "b1", Name: "ops", ContextWindow: 32768, Model: "test-model"}
+
+	// Automatic watermark Compact does nothing on a tiny 2-message thread.
+	autoCP, err := c.Compact(context.Background(), model.Pod{ID: "p1"}, bot, "system")
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if autoCP != nil {
+		t.Fatalf("expected automatic Compact to skip brief conversation, got %+v", autoCP)
+	}
+
+	// Explicit "Compact Now" folds the brief conversation up through seq 2 at PriorityUI.
+	cp, err := c.CompactNow(context.Background(), model.Pod{ID: "p1"}, bot, "system")
+	if err != nil {
+		t.Fatalf("CompactNow: %v", err)
+	}
+	if cp == nil || cp.CoveredThroughSeq != 2 {
+		t.Fatalf("expected CoveredThroughSeq=2, got %+v", cp)
+	}
+	if llm.lastReq.Priority != model.PriorityUI {
+		t.Fatalf("expected PriorityUI for manual CompactNow, got %v", llm.lastReq.Priority)
+	}
+
+	// Re-running CompactNow with no new messages since cp returns (nil, nil).
+	bot.ActiveCheckpointID = cp.ID
+	again, err := c.CompactNow(context.Background(), model.Pod{ID: "p1"}, bot, "system")
+	if err != nil {
+		t.Fatalf("second CompactNow: %v", err)
+	}
+	if again != nil {
+		t.Fatalf("expected nil checkpoint when nothing new to compact, got %+v", again)
 	}
 }
 

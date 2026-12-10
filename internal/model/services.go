@@ -34,6 +34,7 @@ type ContextCompactor interface {
 	EstimateTokens(text string) int
 	ShouldCompact(bot Bot, checkpoint *Checkpoint, recent []Message, systemPrefix string) bool
 	Compact(ctx context.Context, pod Pod, bot Bot, systemPrefix string) (*Checkpoint, error)
+	CompactNow(ctx context.Context, pod Pod, bot Bot, systemPrefix string) (*Checkpoint, error)
 	BuildPromptMessages(systemPrefix string, checkpoint *Checkpoint, recent []Message) []ChatMessage
 }
 

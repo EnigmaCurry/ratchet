@@ -68,6 +68,21 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	e.deps.Sandbox.SetExitCallback(e.handleProcessExit)
 
+	// Heal any stale transient states (thinking, running_tool, compacting)
+	// persisted in SQLite from a previous daemon run before waking pending work.
+	if bots, err := e.deps.Store.ListAllBots(ctx); err == nil {
+		for _, b := range bots {
+			switch b.State {
+			case model.BotStateThinking, model.BotStateRunningTool, model.BotStateCompacting:
+				next := model.BotStateSleeping
+				if paused, perr := e.deps.Store.ListPausedMailbox(ctx, b.ID); perr == nil && len(paused) > 0 {
+					next = model.BotStatePausedHops
+				}
+				_ = e.deps.Store.UpdateBotState(ctx, b.ID, next)
+			}
+		}
+	}
+
 	e.wg.Add(1)
 	go e.scheduleLoop(ctx)
 
@@ -336,7 +351,10 @@ func (e *Engine) ResumeBotHops(ctx context.Context, botID string) (int, error) {
 	return n, nil
 }
 
-// CompactBot runs a manual compaction for botID and broadcasts checkpoint_created.
+// CompactBot runs an explicit manual compaction ("Compact Now") for botID,
+// always restoring the bot's idle/paused state when finished (even on error,
+// cancellation, or client disconnect), and broadcasts checkpoint_created when
+// a new checkpoint is produced.
 func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoint, error) {
 	bot, err := e.deps.Store.GetBot(ctx, botID)
 	if err != nil {
@@ -349,17 +367,55 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 	if e.deps.Compactor == nil {
 		return nil, fmt.Errorf("compactor unavailable")
 	}
-	e.setState(ctx, pod.ID, bot.ID, model.BotStateCompacting, "")
-	prefix, err := e.buildSystemPrefix(ctx, pod, bot)
+
+	e.mu.Lock()
+	if e.running[botID] {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("bot is currently busy; wait for it to finish or click Stop first")
+	}
+	compactCtx, cancel := context.WithCancel(ctx)
+	e.running[botID] = true
+	e.cancels[botID] = cancel
+	e.mu.Unlock()
+
+	e.setState(context.Background(), pod.ID, bot.ID, model.BotStateCompacting, "")
+	defer func() {
+		cancel()
+		bg := context.Background()
+		e.mu.Lock()
+		delete(e.cancels, botID)
+		delete(e.running, botID)
+		e.mu.Unlock()
+
+		// If mailbox work arrived while compacting, wake the actor loop;
+		// otherwise restore paused_hops or sleeping.
+		if pending, perr := e.deps.Store.ListBotsWithPendingMailbox(bg); perr == nil && containsString(pending, botID) {
+			e.wake(botID)
+			return
+		}
+		nextState := model.BotStateSleeping
+		if paused, perr := e.deps.Store.ListPausedMailbox(bg, botID); perr == nil && len(paused) > 0 {
+			nextState = model.BotStatePausedHops
+		}
+		e.setState(bg, pod.ID, botID, nextState, "")
+	}()
+
+	prefix, err := e.buildSystemPrefix(compactCtx, pod, bot)
 	if err != nil {
+		e.recordLog("error", "compaction", pod, bot, "Failed to prepare compaction prompt", err.Error())
 		return nil, err
 	}
-	cp, err := e.deps.Compactor.Compact(ctx, pod, bot, prefix)
+	bot.Model = e.modelFor(bot)
+	cp, err := e.deps.Compactor.CompactNow(compactCtx, pod, bot, prefix)
 	if err != nil {
+		if compactCtx.Err() != nil {
+			return nil, fmt.Errorf("compaction canceled")
+		}
+		e.recordLog("error", "compaction", pod, bot, "Manual context compaction failed", err.Error())
 		return nil, err
 	}
 	if cp != nil {
-		_ = e.deps.Store.SetBotActiveCheckpoint(ctx, botID, cp.ID)
+		_ = e.deps.Store.SetBotActiveCheckpoint(context.Background(), botID, cp.ID)
 		e.publish(model.SSEEvent{Type: "checkpoint_created", PodID: pod.ID, BotID: bot.ID, Payload: *cp})
 	}
 	return cp, nil

@@ -466,7 +466,7 @@ function renderThreadHead(bot, s, isActive) {
         <span class="badge model"><span class="dot"></span>${esc(bot.model || (state.me && state.me.default_model) || "")}</span>
         ${bot.reasoning_effort ? `<span class="badge">${esc(bot.reasoning_effort)}</span>` : ""}
         <button class="btn small" data-action="schedules" data-bot-id="${escAttr(bot.id)}">Schedules</button>
-        <button class="btn small" data-action="compact" data-bot-id="${escAttr(bot.id)}">Compact Now</button>
+        <button class="btn small" data-action="compact" data-bot-id="${escAttr(bot.id)}" ${isActive ? "disabled" : ""}>${s === "compacting" ? "Compacting…" : "Compact Now"}</button>
         ${isActive ? `<button class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : ""}
         <button class="icon-btn" data-action="bot-settings" data-bot-id="${escAttr(bot.id)}" title="Bot settings">⚙</button>
       </div>
@@ -499,7 +499,7 @@ function renderThread(bot, pod, opts = {}) {
   const thread = getThread(bot.id);
   const st = state.botStates.get(bot.id) || { state: bot.state, current_activity: bot.current_activity };
   const s = st.state || "sleeping";
-  const isActive = s === "thinking" || s === "running_tool";
+  const isActive = s === "thinking" || s === "running_tool" || s === "compacting";
   const paused = s === "paused_hops" || (thread.pausedEvents && thread.pausedEvents.length > 0);
   const prevScroll = (() => {
     const el = $("#thread-scroll");
@@ -950,6 +950,11 @@ async function refreshPods() {
   try {
     const data = await api("/api/pods");
     state.pods = Array.isArray(data) ? data : data && data.pods ? data.pods : [];
+    for (const p of state.pods) {
+      for (const b of p.bots || []) {
+        state.botStates.set(b.id, { state: b.state, current_activity: b.current_activity });
+      }
+    }
   } catch (e) {
     toast(e.message, "error");
     return;
@@ -1035,9 +1040,14 @@ async function resumeHops(botId) {
   }
 }
 async function compactBot(botId) {
+  toast("Compacting conversation…");
   try {
-    await api(`/api/bots/${botId}/compact`, { method: "POST" });
-    toast("Compaction requested", "ok");
+    const cp = await api(`/api/bots/${botId}/compact`, { method: "POST" });
+    if (cp && cp.id) {
+      toast(`Compacted through #${cp.covered_through_seq}`, "ok");
+    } else {
+      toast("Nothing new to compact");
+    }
   } catch (e) {
     toast(e.message, "error");
   }
@@ -1273,8 +1283,13 @@ function connectSSE() {
   state.sse = "connecting";
   renderHeader();
   es.onopen = () => {
+    const wasClosed = state.sse === "closed";
     state.sse = "open";
     renderHeader();
+    if (wasClosed) {
+      refreshPods();
+      refreshLogs();
+    }
   };
   es.onerror = () => {
     if (state.sse !== "closed") {

@@ -288,8 +288,21 @@ func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.C
 }
 
 // Compact folds messages older than the low watermark into a structured
-// checkpoint summary and persists it as the bot's active checkpoint.
+// checkpoint summary and persists it as the bot's active checkpoint. Returns
+// (nil, nil) when nothing older than the low-watermark tail needs compacting.
 func (c *Compactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string) (*model.Checkpoint, error) {
+	return c.compact(ctx, pod, bot, systemPrefix, false)
+}
+
+// CompactNow runs an explicit operator-triggered compaction ("Compact Now"),
+// folding all uncompacted messages up through the current head of the thread
+// into a structured checkpoint even on brief conversations. Returns (nil, nil)
+// when there are no new compactable messages since the active checkpoint.
+func (c *Compactor) CompactNow(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string) (*model.Checkpoint, error) {
+	return c.compact(ctx, pod, bot, systemPrefix, true)
+}
+
+func (c *Compactor) compact(ctx context.Context, _ model.Pod, bot model.Bot, systemPrefix string, manual bool) (*model.Checkpoint, error) {
 	var prev *model.Checkpoint
 	if bot.ActiveCheckpointID != "" && c.store != nil {
 		if cp, err := c.store.GetCheckpoint(ctx, bot.ActiveCheckpointID); err == nil {
@@ -310,28 +323,36 @@ func (c *Compactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, s
 			return nil, err
 		}
 	}
-	if len(msgs) == 0 {
-		return prev, nil
+	if !hasCompactableMessages(msgs) {
+		return nil, nil
 	}
 
-	window := bot.ContextWindow
-	if window <= 0 {
-		window = c.defaultContextWindow
+	var split int
+	priority := model.PriorityCompaction
+	if manual {
+		// Explicit "Compact Now" folds the entire uncompacted conversation up to
+		// the latest message into a fresh checkpoint at interactive priority.
+		split = len(msgs)
+		priority = model.PriorityUI
+	} else {
+		window := bot.ContextWindow
+		if window <= 0 {
+			window = c.defaultContextWindow
+		}
+		target := window * c.lowPct / 100
+		// Reserve roughly half the low watermark for the new summary, half for
+		// the recent tail that stays verbatim.
+		tailBudget := (target - c.EstimateTokens(systemPrefix)) / 2
+		if tailBudget < 0 {
+			tailBudget = 0
+		}
+		split = chooseSplit(msgs, tailBudget, c.estimateMessage)
 	}
-	target := window * c.lowPct / 100
-	// Reserve roughly half the low watermark for the new summary, half for the
-	// recent tail that stays verbatim.
-	tailBudget := (target - c.EstimateTokens(systemPrefix)) / 2
-	if tailBudget < 0 {
-		tailBudget = 0
+	if split <= 0 || !hasCompactableMessages(msgs[:split]) {
+		return nil, nil
 	}
 
-	split := chooseSplit(msgs, tailBudget, c.estimateMessage)
-	if split <= 0 {
-		return prev, nil
-	}
-
-	summary, err := c.summarize(ctx, bot, prev, msgs[:split])
+	summary, err := c.summarize(ctx, bot, prev, msgs[:split], priority)
 	if err != nil {
 		return nil, err
 	}
@@ -355,6 +376,16 @@ func (c *Compactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, s
 		}
 	}
 	return &created, nil
+}
+
+func hasCompactableMessages(msgs []model.Message) bool {
+	for _, m := range msgs {
+		if m.EventType == model.EventErrorNotice || m.Role == "system" {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // msgGroup is a run of messages that must stay together across a split: a
@@ -394,8 +425,10 @@ func groupTokens(msgs []model.Message, est func(model.Message) int) int {
 }
 
 // chooseSplit picks the index where the recent tail begins, keeping whole
-// groups under maxTailTokens and never splitting a tool-call assistant from its
-// tool results.
+// groups under maxTailTokens, never splitting a tool-call assistant from its
+// tool results, and ensuring the remaining verbatim tail starts on a user turn
+// (so strict alternating user/assistant Jinja templates never see an orphaned
+// assistant message immediately after the system checkpoint).
 func chooseSplit(msgs []model.Message, maxTailTokens int, est func(model.Message) int) int {
 	groups := buildGroups(msgs, est)
 	split := len(msgs)
@@ -409,10 +442,15 @@ func chooseSplit(msgs []model.Message, maxTailTokens int, est func(model.Message
 			break
 		}
 	}
+	if split > 0 {
+		for split < len(msgs) && (msgs[split].Role != "user" || msgs[split].EventType == model.EventErrorNotice) {
+			split++
+		}
+	}
 	return split
 }
 
-func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Checkpoint, msgs []model.Message) (string, error) {
+func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Checkpoint, msgs []model.Message, priority model.Priority) (string, error) {
 	var sb strings.Builder
 	sb.WriteString("You are compacting the older portion of a long-lived agent conversation for bot " + bot.Name + ".\n")
 	sb.WriteString("Produce a concise structured Markdown summary using EXACTLY these sections:\n\n")
@@ -423,6 +461,9 @@ func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Ch
 	}
 	sb.WriteString("\nHistory to compact:\n\n")
 	for _, m := range msgs {
+		if m.EventType == model.EventErrorNotice || m.Role == "system" {
+			continue
+		}
 		sb.WriteString(fmt.Sprintf("[seq %d] %s: %s\n", m.Seq, m.Role, m.Content))
 		for _, tc := range m.ToolCalls {
 			sb.WriteString(fmt.Sprintf("  tool_call %s(%s)\n", tc.Function.Name, tc.Function.Arguments))
@@ -430,16 +471,23 @@ func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Ch
 	}
 
 	req := model.ChatRequest{
-		Priority: model.PriorityCompaction,
+		Priority: priority,
 		Model:    bot.Model,
 		Messages: []model.ChatMessage{{Role: "user", Content: sb.String()}},
 	}
 	var out strings.Builder
-	_, err := c.llm.CompleteStream(ctx, req, func(d model.StreamDelta) {
+	resp, err := c.llm.CompleteStream(ctx, req, func(d model.StreamDelta) {
 		out.WriteString(d.ContentDelta)
 	})
 	if err != nil {
 		return "", fmt.Errorf("compaction: LLM summary: %w", err)
 	}
-	return strings.TrimSpace(out.String()), nil
+	summary := strings.TrimSpace(out.String())
+	if summary == "" {
+		summary = strings.TrimSpace(resp.Content)
+	}
+	if summary == "" {
+		return "", errors.New("compaction: LLM returned empty summary")
+	}
+	return summary, nil
 }

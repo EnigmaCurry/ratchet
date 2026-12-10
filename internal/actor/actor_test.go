@@ -674,3 +674,44 @@ func TestLLMErrorSurfacesInThreadAndLogBuffer(t *testing.T) {
 		t.Fatalf("expected live SSE log_entry broadcast")
 	}
 }
+
+func TestCompactBotRestoresStateOnSuccessNoOpAndError(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	logs := NewLogBuffer(50, env.hub)
+	env.engine.deps.Logs = logs
+
+	pod := env.addPod("pod-infra", "infra")
+	bot := env.addBot("bot-ops", pod.ID, "ops")
+
+	// 1. Successful manual compaction sets checkpoint and returns state to sleeping.
+	cp, err := env.engine.CompactBot(ctx, bot.ID)
+	if err != nil || cp == nil {
+		t.Fatalf("CompactBot: cp=%+v err=%v", cp, err)
+	}
+	if got, _ := env.store.GetBot(ctx, bot.ID); got.State != model.BotStateSleeping {
+		t.Fatalf("expected bot state sleeping after CompactBot, got %q", got.State)
+	}
+
+	// 2. No-op manual compaction (nothing new to compact) still restores sleeping.
+	env.compactor.compactNowNil = true
+	cp, err = env.engine.CompactBot(ctx, bot.ID)
+	if err != nil || cp != nil {
+		t.Fatalf("expected (nil, nil) on empty CompactNow, got cp=%+v err=%v", cp, err)
+	}
+	if got, _ := env.store.GetBot(ctx, bot.ID); got.State != model.BotStateSleeping {
+		t.Fatalf("expected bot state sleeping after no-op CompactBot, got %q", got.State)
+	}
+
+	// 3. Failed manual compaction logs error and still restores sleeping.
+	env.compactor.compactNowNil = false
+	env.compactor.compactNowErr = fmt.Errorf("upstream timeout")
+	if _, err := env.engine.CompactBot(ctx, bot.ID); err == nil {
+		t.Fatal("expected error from CompactBot")
+	}
+	if got, _ := env.store.GetBot(ctx, bot.ID); got.State != model.BotStateSleeping {
+		t.Fatalf("expected bot state sleeping after failed CompactBot, got %q", got.State)
+	}
+	if len(logs.List()) == 0 || logs.List()[0].Source != "compaction" {
+		t.Fatalf("expected compaction error in log buffer, got %+v", logs.List())
+	}
+}

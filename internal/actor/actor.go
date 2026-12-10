@@ -58,7 +58,15 @@ func (e *Engine) runActorLoop(botID string) {
 			if ev == nil {
 				delete(e.running, botID)
 				e.mu.Unlock()
-				e.setState(ctx, "", botID, model.BotStateSleeping, "")
+				podID := ""
+				if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
+					podID = b.PodID
+				}
+				nextState := model.BotStateSleeping
+				if paused, perr := e.deps.Store.ListPausedMailbox(ctx, botID); perr == nil && len(paused) > 0 {
+					nextState = model.BotStatePausedHops
+				}
+				e.setState(ctx, podID, botID, nextState, "")
 				return
 			}
 			e.mu.Unlock()
@@ -266,6 +274,7 @@ func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot,
 		return
 	}
 	e.setState(ctx, pod.ID, bot.ID, model.BotStateCompacting, "")
+	bot.Model = e.modelFor(bot)
 	cp, err := e.deps.Compactor.Compact(ctx, pod, bot, systemPrefix)
 	if err != nil {
 		e.recordLog("error", "compaction", pod, bot, "Context compaction failed", err.Error())

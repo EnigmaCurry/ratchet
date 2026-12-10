@@ -858,9 +858,12 @@ func (f *fakeBlobs) spillCount() int {
 }
 
 type fakeCompactor struct {
-	mu            sync.Mutex
-	shouldCompact bool
-	compactCalls  int
+	mu              sync.Mutex
+	shouldCompact   bool
+	compactCalls    int
+	compactNowCalls int
+	compactNowNil   bool
+	compactNowErr   error
 }
 
 func (f *fakeCompactor) EstimateTokens(text string) int { return len(text) / 4 }
@@ -874,6 +877,20 @@ func (f *fakeCompactor) Compact(ctx context.Context, pod model.Pod, bot model.Bo
 	f.compactCalls++
 	f.mu.Unlock()
 	return &model.Checkpoint{ID: "cp-1", BotID: bot.ID, CoveredThroughSeq: 0, SummaryMarkdown: "compact summary", TokenEstimate: 10, CreatedAt: time.Now()}, nil
+}
+func (f *fakeCompactor) CompactNow(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string) (*model.Checkpoint, error) {
+	f.mu.Lock()
+	f.compactNowCalls++
+	isNil := f.compactNowNil
+	err := f.compactNowErr
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if isNil {
+		return nil, nil
+	}
+	return &model.Checkpoint{ID: "cp-manual", BotID: bot.ID, CoveredThroughSeq: 2, SummaryMarkdown: "manual compact summary", TokenEstimate: 12, CreatedAt: time.Now()}, nil
 }
 func (f *fakeCompactor) BuildPromptMessages(systemPrefix string, cp *model.Checkpoint, recent []model.Message) []model.ChatMessage {
 	out := []model.ChatMessage{{Role: "system", Content: systemPrefix}}
