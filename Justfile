@@ -1,3 +1,4 @@
+set dotenv-load := true
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 node := env_var_or_default("NODE", "node")
@@ -17,6 +18,10 @@ build-ui:
 build: build-ui
     CGO_ENABLED=0 {{go}} build -trimpath -ldflags="-s -w" -o bin/ratchet ./cmd/ratchet
 
+# Build and run the Ratchet Control Plane using settings from .env
+run: build
+    ./bin/ratchet
+
 # Run the full Go test suite with race detector
 test:
     {{go}} test -race ./...
@@ -31,11 +36,11 @@ fmt:
 
 # Build the production Ratchet Control Plane container image
 docker-build:
-    docker build -f deploy/Dockerfile -t {{image}}:{{tag}} .
+    DOCKER_HOST="${DOCKER_HOST:-${RATCHET_DOCKER_HOST:-}}" docker build -f deploy/Dockerfile -t {{image}}:{{tag}} .
 
 # Build the shared stateless Pod sandbox image (ratchet-sandbox:latest)
 sandbox-image:
-    docker build -f deploy/sandbox/Dockerfile -t ratchet-sandbox:latest deploy/sandbox/
+    DOCKER_HOST="${DOCKER_HOST:-${RATCHET_DOCKER_HOST:-}}" docker build -f deploy/sandbox/Dockerfile -t ratchet-sandbox:latest deploy/sandbox/
 
 # Remove build artifacts
 clean:

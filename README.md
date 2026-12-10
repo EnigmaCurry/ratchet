@@ -16,20 +16,12 @@ See [docs/design.md](docs/design.md) for the complete V1 system architecture.
 ## Quick Start (Local Development)
 
 ```bash
-# List all Just recipes
-just
+# Configure local environment (loaded automatically by Just)
+cp .env.example .env
+$EDITOR .env
 
-# Build embedded Web UI assets + static Go binary
-just build
-
-# Run locally with explicit dev user, Bifrost token, and remote/local Docker host
-RATCHET_DATA_DIR=./.ratchet-data \
-RATCHET_DEV_USER=dev@localhost \
-RATCHET_DOCKER_HOST=unix:///var/run/docker.sock \
-RATCHET_LLM_BASE_URL=https://bifrost.d.rymcg.tech/v1 \
-RATCHET_LLM_API_KEY=your-bifrost-token \
-RATCHET_LLM_DEFAULT_MODEL=Qwen4-35B-A3B \
-./bin/ratchet
+# Build embedded Web UI assets + static Go binary and launch Ratchet
+just run
 ```
 
 `RATCHET_DOCKER_HOST` supports `unix:///var/run/docker.sock`, `tcp://docker-socket-proxy:2375`, and `ssh://[user@]host[:port]` (via `docker system dial-stdio`).
