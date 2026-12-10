@@ -42,3 +42,24 @@ type EventBroadcaster interface {
 	Publish(ev SSEEvent)
 	Subscribe() (ch <-chan SSEEvent, unsubscribe func())
 }
+
+// LogEntry represents an operational or error log surfaced in the Web UI.
+type LogEntry struct {
+	ID      int64  `json:"id"`
+	Time    string `json:"time"`
+	Level   string `json:"level"`  // error | warn | info
+	Source  string `json:"source"` // llm | sandbox | actor | tool | compaction | webhook
+	PodID   string `json:"pod_id,omitempty"`
+	PodSlug string `json:"pod_slug,omitempty"`
+	BotID   string `json:"bot_id,omitempty"`
+	BotName string `json:"bot_name,omitempty"`
+	Message string `json:"message"`
+	Details string `json:"details,omitempty"`
+}
+
+// LogStore records and queries Control Plane operational/error logs.
+type LogStore interface {
+	Record(entry LogEntry) LogEntry
+	List() []LogEntry
+	Clear()
+}

@@ -701,6 +701,7 @@ type fakeLLM struct {
 	blocking  bool
 	started   chan struct{}
 	callCount int
+	err       error
 }
 
 func newFakeLLM() *fakeLLM {
@@ -714,7 +715,12 @@ func (f *fakeLLM) CompleteStream(ctx context.Context, req model.ChatRequest, onD
 	deltas := append([]model.StreamDelta(nil), f.deltas...)
 	blocking := f.blocking
 	started := f.started
+	injectedErr := f.err
 	f.mu.Unlock()
+
+	if injectedErr != nil {
+		return model.ChatResponse{}, injectedErr
+	}
 
 	if started != nil {
 		select {

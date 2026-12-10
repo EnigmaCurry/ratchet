@@ -262,6 +262,11 @@ func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.C
 		if m.Seq <= covered {
 			continue
 		}
+		// Skip UI-only error/system notices so failed turns never poison
+		// subsequent LLM conversation history.
+		if m.EventType == model.EventErrorNotice || m.Role == "system" {
+			continue
+		}
 		cm := model.ChatMessage{
 			Role:       m.Role,
 			Content:    m.Content,
@@ -270,6 +275,12 @@ func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.C
 		}
 		if m.Role != "assistant" {
 			cm.ReasoningContent = m.ReasoningContent
+		}
+		// Merge adjacent user messages (e.g. after a failed turn produced no
+		// assistant reply) so strict Jinja chat templates stay alternating.
+		if cm.Role == "user" && len(out) > 0 && out[len(out)-1].Role == "user" {
+			out[len(out)-1].Content += "\n\n" + cm.Content
+			continue
 		}
 		out = append(out, cm)
 	}

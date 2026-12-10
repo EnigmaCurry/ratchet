@@ -35,6 +35,7 @@ const (
 	EventAssistant    = "assistant_reply"
 	EventToolResult   = "tool_result"
 	EventSystemNotice = "system_notice"
+	EventErrorNotice  = "error_notice"
 )
 
 // Mailbox event statuses.

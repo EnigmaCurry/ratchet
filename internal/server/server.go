@@ -32,6 +32,7 @@ type Deps struct {
 	Sandbox         model.SandboxManager
 	Skills          model.SkillManager
 	Hub             model.EventBroadcaster
+	Logs            model.LogStore
 	Actor           ActorService
 	SearXNGEnabled  bool
 	AuthMiddleware  func(http.Handler) http.Handler
@@ -75,6 +76,8 @@ func (s *Server) registerRoutes() {
 	authed := http.NewServeMux()
 	authed.HandleFunc("GET /api/me", s.handleMe)
 	authed.HandleFunc("GET /api/events", s.handleSSE)
+	authed.HandleFunc("GET /api/logs", s.handleListLogs)
+	authed.HandleFunc("DELETE /api/logs", s.handleClearLogs)
 
 	// Pods
 	authed.HandleFunc("GET /api/pods", s.handleListPods)
@@ -141,6 +144,25 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		LLMBaseURL:     s.deps.Cfg.LLMBaseURL,
 		MaxBotHops:     s.deps.Cfg.MaxBotHops,
 	})
+}
+
+func (s *Server) handleListLogs(w http.ResponseWriter, _ *http.Request) {
+	if s.deps.Logs == nil {
+		writeJSON(w, http.StatusOK, []model.LogEntry{})
+		return
+	}
+	list := s.deps.Logs.List()
+	if list == nil {
+		list = []model.LogEntry{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleClearLogs(w http.ResponseWriter, _ *http.Request) {
+	if s.deps.Logs != nil {
+		s.deps.Logs.Clear()
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {

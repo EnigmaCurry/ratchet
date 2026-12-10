@@ -57,6 +57,7 @@ func main() {
 	blobStore := compaction.NewBlobStore(cfg.BlobsDir, cfg.BlobSpillBytes)
 	compactor := compaction.NewCompactor(st, llmClient, cfg.CompactHighPct, cfg.CompactLowPct, cfg.DefaultContextTokens)
 	hub := actor.NewEventHub()
+	logBuf := actor.NewLogBuffer(200, hub)
 
 	engine := actor.NewEngine(actor.Deps{
 		Cfg:       cfg,
@@ -69,6 +70,7 @@ func main() {
 		Blobs:     blobStore,
 		Compactor: compactor,
 		Hub:       hub,
+		Logs:      logBuf,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -87,6 +89,7 @@ func main() {
 			Sandbox:         sb,
 			Skills:          skillMgr,
 			Hub:             hub,
+			Logs:            logBuf,
 			Actor:           engine,
 			SearXNGEnabled:  searcher.Enabled(),
 			AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, cfg.DevUser),

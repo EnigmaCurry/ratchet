@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"sort"
 	"strings"
@@ -11,7 +12,13 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
+type sseErrorPayload struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+}
+
 type sseChunk struct {
+	Error   *sseErrorPayload `json:"error"`
 	Choices []struct {
 		Delta struct {
 			Content          *string `json:"content"`
@@ -45,6 +52,9 @@ func parseSSE(ctx context.Context, body io.Reader, onDelta func(model.StreamDelt
 	// Generous buffer so tool-call JSON chunks >64 KB never fail.
 	sc.Buffer(make([]byte, 64*1024), 32*1024*1024)
 
+	var nonSSELines []string
+	sawSSEData := false
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -62,8 +72,12 @@ func parseSSE(ctx context.Context, body io.Reader, onDelta func(model.StreamDelt
 		}
 		line := sc.Text()
 		if !strings.HasPrefix(line, "data:") {
+			if !sawSSEData && len(nonSSELines) < 32 && strings.TrimSpace(line) != "" && !strings.HasPrefix(line, ":") {
+				nonSSELines = append(nonSSELines, line)
+			}
 			continue
 		}
+		sawSSEData = true
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
 			break
@@ -75,6 +89,13 @@ func parseSSE(ctx context.Context, body io.Reader, onDelta func(model.StreamDelt
 		var chunk sseChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue // ignore keep-alives / malformed comments
+		}
+		if chunk.Error != nil && (chunk.Error.Message != "" || chunk.Error.Type != "") {
+			msg := chunk.Error.Message
+			if msg == "" {
+				msg = chunk.Error.Type
+			}
+			return resp, fmt.Errorf("llm stream error: %s", msg)
 		}
 
 		if len(chunk.Choices) > 0 {
@@ -123,6 +144,20 @@ func parseSSE(ctx context.Context, body io.Reader, onDelta func(model.StreamDelt
 		}
 	}
 
+	if !sawSSEData && len(nonSSELines) > 0 {
+		raw := strings.Join(nonSSELines, "\n")
+		var errEnv struct {
+			Error *sseErrorPayload `json:"error"`
+		}
+		if json.Unmarshal([]byte(raw), &errEnv) == nil && errEnv.Error != nil && errEnv.Error.Message != "" {
+			return resp, fmt.Errorf("llm upstream error: %s", errEnv.Error.Message)
+		}
+		if nonStreamResp, err := parseNonStreaming(strings.NewReader(raw)); err == nil &&
+			(nonStreamResp.Content != "" || nonStreamResp.ReasoningContent != "" || len(nonStreamResp.ToolCalls) > 0) {
+			return nonStreamResp, nil
+		}
+	}
+
 	// Assemble tool calls in ascending index order.
 	idxs := make([]int, 0, len(tools))
 	for i := range tools {
@@ -143,6 +178,7 @@ func parseNonStreaming(body io.Reader) (model.ChatResponse, error) {
 		return model.ChatResponse{}, err
 	}
 	var r struct {
+		Error   *sseErrorPayload `json:"error"`
 		Choices []struct {
 			Message struct {
 				Content          string           `json:"content"`
@@ -159,6 +195,13 @@ func parseNonStreaming(body io.Reader) (model.ChatResponse, error) {
 	}
 	if err := json.Unmarshal(data, &r); err != nil {
 		return model.ChatResponse{}, err
+	}
+	if r.Error != nil && (r.Error.Message != "" || r.Error.Type != "") {
+		msg := r.Error.Message
+		if msg == "" {
+			msg = r.Error.Type
+		}
+		return model.ChatResponse{}, fmt.Errorf("llm upstream error: %s", msg)
 	}
 
 	var resp model.ChatResponse

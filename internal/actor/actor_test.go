@@ -2,6 +2,8 @@ package actor
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -613,5 +615,62 @@ func TestTriggerWebhookEnqueuesEvent(t *testing.T) {
 	}
 	if got, _ := env.store.GetWebhook(ctx, wh.ID); got.LastTriggeredAt == nil {
 		t.Errorf("webhook trigger time not touched")
+	}
+}
+
+func TestToolSchemasNeverSerializeNullRequired(t *testing.T) {
+	env, _ := newTestEnv(t)
+	env.searcher.enabled = true
+	pod := env.addPod("pod-infra", "infra")
+	bot := env.addBot("bot-ops", pod.ID, "ops")
+
+	defs := env.engine.toolDefinitions(pod, bot)
+	raw, err := json.Marshal(defs)
+	if err != nil {
+		t.Fatalf("marshal tool defs: %v", err)
+	}
+	if strings.Contains(string(raw), `"required":null`) {
+		t.Fatalf("tool definitions contain invalid \"required\":null schema: %s", string(raw))
+	}
+}
+
+func TestLLMErrorSurfacesInThreadAndLogBuffer(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	logs := NewLogBuffer(50, env.hub)
+	env.engine.deps.Logs = logs
+
+	pod := env.addPod("pod-infra", "infra")
+	bot := env.addBot("bot-ops", pod.ID, "ops")
+	env.llm.err = fmt.Errorf("llm: upstream 400 Bad Request: invalid tool schema")
+
+	ch, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "dev@localhost", "hi"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		return len(logs.List()) > 0
+	}, "error log entry recorded")
+
+	waitFor(t, func() bool {
+		msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 10)
+		for _, m := range msgs {
+			if m.EventType == model.EventErrorNotice {
+				return true
+			}
+		}
+		return false
+	}, "error_notice appended to bot timeline")
+
+	entries := logs.List()
+	if entries[0].Source != "llm" || !strings.Contains(entries[0].Details, "400 Bad Request") {
+		t.Fatalf("unexpected log entry: %+v", entries[0])
+	}
+
+	events := drainEvents(t, ch)
+	if !containsEventType(events, "log_entry") {
+		t.Fatalf("expected live SSE log_entry broadcast")
 	}
 }

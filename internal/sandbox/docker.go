@@ -234,7 +234,15 @@ type sshConn struct {
 	closeOnce sync.Once
 }
 
-func (c *sshConn) Read(p []byte) (int, error)  { return c.stdout.Read(p) }
+func (c *sshConn) Read(p []byte) (int, error) {
+	n, err := c.stdout.Read(p)
+	if err != nil && n == 0 && c.stderr != nil {
+		if se := strings.TrimSpace(c.stderr.String()); se != "" {
+			return 0, fmt.Errorf("docker ssh: %s (%w)", se, err)
+		}
+	}
+	return n, err
+}
 func (c *sshConn) Write(p []byte) (int, error) { return c.stdin.Write(p) }
 
 func (c *sshConn) CloseWrite() error { return c.stdin.Close() }

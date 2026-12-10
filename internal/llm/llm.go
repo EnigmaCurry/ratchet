@@ -156,6 +156,25 @@ type requestBody struct {
 }
 
 func (c *Client) runStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
+	resp, err := c.runStreamOnce(ctx, req, onDelta)
+	if err != nil && req.ReasoningEffort != "" && isUnsupportedReasoningEffortErr(err) {
+		retryReq := req
+		retryReq.ReasoningEffort = ""
+		return c.runStreamOnce(ctx, retryReq, onDelta)
+	}
+	return resp, err
+}
+
+func isUnsupportedReasoningEffortErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "reasoning_effort") &&
+		(strings.Contains(s, "400") || strings.Contains(s, "422") || strings.Contains(s, "unsupported") || strings.Contains(s, "unknown") || strings.Contains(s, "extra") || strings.Contains(s, "unrecognized"))
+}
+
+func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
 	modelName := req.Model
 	if modelName == "" {
 		modelName = c.defaultModel
@@ -164,7 +183,7 @@ func (c *Client) runStream(ctx context.Context, req model.ChatRequest, onDelta f
 	if maxTokens <= 0 {
 		maxTokens = c.defaultMaxTokens
 	}
-	messages := req.Messages
+	messages := coalesceLeadingSystemMessages(req.Messages)
 	if messages == nil {
 		messages = []model.ChatMessage{}
 	}
@@ -208,4 +227,25 @@ func (c *Client) runStream(ctx context.Context, req model.ChatRequest, onDelta f
 		return parseNonStreaming(resp.Body)
 	}
 	return parseSSE(ctx, resp.Body, onDelta)
+}
+
+// coalesceLeadingSystemMessages folds consecutive leading role=="system"
+// messages into one system message so llama.cpp Jinja templates (e.g. Qwen)
+// never reject multi-system prompts when a compaction checkpoint is active.
+func coalesceLeadingSystemMessages(msgs []model.ChatMessage) []model.ChatMessage {
+	if len(msgs) < 2 || msgs[0].Role != "system" || msgs[1].Role != "system" {
+		return msgs
+	}
+	var sys strings.Builder
+	sys.WriteString(msgs[0].Content)
+	i := 1
+	for i < len(msgs) && msgs[i].Role == "system" {
+		sys.WriteString("\n\n---\n\n")
+		sys.WriteString(msgs[i].Content)
+		i++
+	}
+	out := make([]model.ChatMessage, 0, 1+len(msgs)-i)
+	out = append(out, model.ChatMessage{Role: "system", Content: sys.String()})
+	out = append(out, msgs[i:]...)
+	return out
 }

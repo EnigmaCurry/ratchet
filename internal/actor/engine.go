@@ -28,6 +28,7 @@ type Deps struct {
 	Blobs     model.BlobSpiller
 	Compactor model.ContextCompactor
 	Hub       model.EventBroadcaster
+	Logs      model.LogStore
 }
 
 // Engine is the pod-scoped bot actor runner. It lazily spawns at most one turn
@@ -393,6 +394,39 @@ func (e *Engine) setState(ctx context.Context, podID, botID, state, activity str
 func (e *Engine) publish(ev model.SSEEvent) {
 	if e.deps.Hub != nil {
 		e.deps.Hub.Publish(ev)
+	}
+}
+
+func (e *Engine) recordLog(level, source string, pod model.Pod, bot model.Bot, message, details string) {
+	if e.deps.Logs == nil {
+		return
+	}
+	e.deps.Logs.Record(model.LogEntry{
+		Level:   level,
+		Source:  source,
+		PodID:   pod.ID,
+		PodSlug: pod.Slug,
+		BotID:   bot.ID,
+		BotName: bot.Name,
+		Message: message,
+		Details: details,
+	})
+}
+
+func (e *Engine) appendErrorNotice(ctx context.Context, pod model.Pod, bot model.Bot, chainID string, hop int, text string) {
+	saved, err := e.deps.Store.AppendMessage(ctx, model.Message{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		Role:      "system",
+		EventType: model.EventErrorNotice,
+		Sender:    "ratchet",
+		ChainID:   chainID,
+		HopCount:  hop,
+		Content:   text,
+		CreatedAt: time.Now().UTC(),
+	})
+	if err == nil {
+		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
 	}
 }
 

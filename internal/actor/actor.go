@@ -104,6 +104,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// Static system prefix: byte-stable for the whole turn.
 	systemPrefix, err := e.buildSystemPrefix(ctx, pod, bot)
 	if err != nil {
+		e.recordLog("error", "actor", pod, bot, "Failed to build system prompt", err.Error())
+		e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, "Failed to prepare bot prompt: "+err.Error())
+		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxFailed)
 		return
 	}
 
@@ -150,8 +153,16 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			}
 		})
 		if lerr != nil {
-			// StopBot cancels turnCtx; otherwise log-and-stop is the actor's only
-			// recourse without a logging dependency, so just end the turn.
+			if turnCtx.Err() != nil {
+				// User clicked Stop (or daemon shutting down): mark event done cleanly.
+				_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+				return
+			}
+			modelName := req.Model
+			summary := fmt.Sprintf("LLM request failed (model=%s, endpoint=%s)", modelName, e.deps.Cfg.LLMBaseURL)
+			e.recordLog("error", "llm", pod, bot, summary, lerr.Error())
+			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**%s**\n\n```\n%s\n```", summary, lerr.Error()))
+			_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxFailed)
 			return
 		}
 		if resp.Content == "" && contentSB.Len() > 0 {
@@ -159,6 +170,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 		if resp.ReasoningContent == "" && reasoningSB.Len() > 0 {
 			resp.ReasoningContent = reasoningSB.String()
+		}
+		if resp.Content == "" && resp.ReasoningContent == "" && len(resp.ToolCalls) == 0 {
+			summary := fmt.Sprintf("LLM returned an empty response (model=%s, finish_reason=%q)", req.Model, resp.FinishReason)
+			e.recordLog("warn", "llm", pod, bot, summary, "0 content tokens and 0 tool calls received from upstream endpoint "+e.deps.Cfg.LLMBaseURL)
+			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, summary)
+			break
 		}
 
 		// Persist the assistant message and broadcast message_created so the Web UI
@@ -250,7 +267,11 @@ func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot,
 	}
 	e.setState(ctx, pod.ID, bot.ID, model.BotStateCompacting, "")
 	cp, err := e.deps.Compactor.Compact(ctx, pod, bot, systemPrefix)
-	if err != nil || cp == nil {
+	if err != nil {
+		e.recordLog("error", "compaction", pod, bot, "Context compaction failed", err.Error())
+		return
+	}
+	if cp == nil {
 		return
 	}
 	_ = e.deps.Store.SetBotActiveCheckpoint(ctx, bot.ID, cp.ID)

@@ -18,11 +18,14 @@ import (
 // constrained grammar compiler.
 
 func objSchema(props map[string]any, required ...string) map[string]any {
-	return map[string]any{
+	s := map[string]any{
 		"type":       "object",
 		"properties": props,
-		"required":   required,
 	}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
 }
 
 func strProp(desc string) map[string]any {
@@ -124,10 +127,12 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 func (e *Engine) executeTool(tc toolCtx, call model.ToolCall) string {
 	var args map[string]any
 	if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
+		e.recordLog("warn", "tool:"+call.Function.Name, tc.pod, tc.bot, "Invalid tool-call arguments JSON", err.Error())
 		return "error: invalid arguments JSON: " + err.Error()
 	}
 	result, err := e.dispatchTool(tc, call.Function.Name, args)
 	if err != nil {
+		e.recordLog("warn", "tool:"+call.Function.Name, tc.pod, tc.bot, fmt.Sprintf("Tool %s failed", call.Function.Name), err.Error())
 		return "error: " + err.Error()
 	}
 	return result

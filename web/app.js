@@ -50,6 +50,8 @@ const state = {
   sse: "connecting", // connecting | open | closed
   streaming: null, // {botId, content, reasoning} live assistant reply being streamed
   closedPods: new Set(), // pod ids whose bot list is collapsed
+  logs: [], // []model.LogEntry (newest first)
+  unreadErrors: 0,
 };
 
 function selectedBot() {
@@ -255,6 +257,20 @@ function prettyArgs(args) {
   }
 }
 
+// unwrapEventContent strips the internal <event ...>...</event> XML envelope
+// stored for LLM prompt construction so humans read the clean message body.
+function unwrapEventContent(text) {
+  const s = String(text ?? "");
+  const m = s.match(/^\s*<event\b[^>]*>([\s\S]*?)<\/event>\s*$/);
+  if (!m) return s;
+  return m[1]
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
 // ---------------------------------------------------------------------------
 // Render: header
 // ---------------------------------------------------------------------------
@@ -264,6 +280,8 @@ function renderHeader() {
   const user = (me && me.user) || "…";
   const initial = ((user && user[0]) || "?").toUpperCase();
   const sseLabel = state.sse === "open" ? "Live" : state.sse === "connecting" ? "Connecting" : "Disconnected";
+  const errCount = state.unreadErrors || state.logs.filter((l) => l.level === "error").length;
+  const logBadge = errCount > 0 ? `<span class="logs-count">${errCount}</span>` : "";
   $("#header").innerHTML = `
     <a class="logo" href="/">${LOGO_SVG}<span>Ratchet</span></a>
     <div class="badges">
@@ -271,6 +289,7 @@ function renderHeader() {
       <span class="badge model" title="Default model"><span class="dot"></span>${esc((me && me.default_model) || "…")}</span>
     </div>
     <div class="header-spacer"></div>
+    <button class="btn ghost small ${errCount > 0 ? "logs-alert" : ""}" data-action="open-logs" title="System &amp; Error Logs">Logs${logBadge}</button>
     <button class="btn ghost small" data-action="global-skills">Skills &amp; Settings</button>
     <span class="sse-indicator ${state.sse}" title="Server-sent events connection"><span class="lamp"></span>${sseLabel}</span>
     <span class="user-badge"><span class="avatar">${esc(initial)}</span>${esc(user)}</span>
@@ -355,6 +374,7 @@ function eventBadge(m, pod) {
   if (ev === "webhook_event") return { cls: "event", badge: `<span class="event-badge webhook">Webhook: ${esc(m.sender || "inbound")}</span>` };
   if (ev === "process_event") return { cls: "event", badge: `<span class="event-badge proc">Process Exited</span>` };
   if (ev === "timer_event") return { cls: "event", badge: `<span class="event-badge timer">Timer</span>` };
+  if (ev === "error_notice") return { cls: "error-event", badge: `<span class="event-badge error">Error</span>` };
   if (ev === "system_notice") return { cls: "event", badge: `<span class="event-badge system">System</span>` };
   return { cls: m.role === "assistant" || m.role === "tool" ? "assistant" : "", badge: "" };
 }
@@ -385,7 +405,7 @@ function renderMessage(m, pod) {
       .join("");
     body = `${thinking}${tools}<div class="msg-content">${md(m.content)}</div>`;
   } else {
-    body = `<div class="msg-content">${md(m.content)}</div>`;
+    body = `<div class="msg-content">${md(unwrapEventContent(m.content))}</div>`;
   }
 
   return `<div class="msg ${cls}" id="msg-${m.seq}">${meta}<div class="msg-body">${body}</div></div>`;
@@ -819,8 +839,9 @@ function openBotModal(existing, podId) {
         ${field(
           "Reasoning effort",
           `<select name="reasoning_effort">
+            <option value="" ${!b.reasoning_effort ? "selected" : ""}>default (provider)</option>
             <option value="low" ${b.reasoning_effort === "low" ? "selected" : ""}>low</option>
-            <option value="medium" ${!b.reasoning_effort || b.reasoning_effort === "medium" ? "selected" : ""}>medium</option>
+            <option value="medium" ${b.reasoning_effort === "medium" ? "selected" : ""}>medium</option>
             <option value="high" ${b.reasoning_effort === "high" ? "selected" : ""}>high</option>
           </select>`
         )}
@@ -1120,7 +1141,7 @@ function collectBot(form) {
     description: get("description"),
     system_prompt: get("system_prompt"),
     model: get("model"),
-    reasoning_effort: get("reasoning_effort") || "medium",
+    reasoning_effort: get("reasoning_effort"),
     temperature: parseFloat(get("temperature")),
     context_window: parseInt(get("context_window") || "32768", 10) || 32768,
     default_cwd: get("default_cwd"),
@@ -1263,7 +1284,7 @@ function connectSSE() {
   };
   const onData = (data) => handleSSEEvent(data);
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "pod_vm_status", "checkpoint_created"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "pod_vm_status", "checkpoint_created", "log_entry"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -1294,6 +1315,9 @@ function handleSSEEvent(data) {
     case "checkpoint_created":
       handleCheckpointCreated(ev);
       break;
+    case "log_entry":
+      handleLogEntry(ev);
+      break;
   }
 }
 
@@ -1304,7 +1328,11 @@ function handleMessageCreated(ev) {
   const thread = getThread(botId);
   if (!thread.messages.some((m) => m.seq === msg.seq)) thread.messages.push(msg);
   thread.messages.sort((a, b) => a.seq - b.seq);
-  if (state.streaming && state.streaming.botId === botId && (msg.role === "assistant" || msg.event_type === "assistant_reply")) {
+  if (
+    state.streaming &&
+    state.streaming.botId === botId &&
+    (msg.role === "assistant" || msg.event_type === "assistant_reply" || msg.event_type === "error_notice")
+  ) {
     state.streaming = null;
   }
   if (state.selectedBotId === botId) renderThread(selectedBot(), selectedPod(), { scroll: "bottom" });
@@ -1379,6 +1407,87 @@ function handleCheckpointCreated(ev) {
   if (state.selectedBotId === botId) renderThread(selectedBot(), selectedPod(), { scroll: "bottom" });
 }
 
+function handleLogEntry(ev) {
+  const entry = ev.payload;
+  if (!entry) return;
+  if (!state.logs.some((l) => l.id === entry.id)) {
+    state.logs.unshift(entry);
+    if (state.logs.length > 200) state.logs.length = 200;
+  }
+  if (entry.level === "error" || entry.level === "warn") {
+    state.unreadErrors += 1;
+    toast(`${entry.source || "error"}: ${entry.message}`, "error");
+  }
+  renderHeader();
+  const listEl = $("#logs-modal-list");
+  if (listEl) listEl.innerHTML = renderLogItems();
+}
+
+async function refreshLogs() {
+  try {
+    const list = await api("/api/logs");
+    if (Array.isArray(list)) {
+      state.logs = list;
+      renderHeader();
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function renderLogItems() {
+  if (!state.logs.length) {
+    return `<div class="muted small" style="padding:16px 4px; text-align:center">No errors or warnings recorded.</div>`;
+  }
+  return `<div class="list">${state.logs
+    .map((l) => {
+      const scope = [l.pod_slug, l.bot_name].filter(Boolean).join("/");
+      const lvlCls = l.level === "error" ? "error" : l.level === "warn" ? "proc" : "system";
+      return `
+        <div class="log-item ${escAttr(l.level || "error")}">
+          <div class="log-head">
+            <span class="event-badge ${lvlCls}">${esc((l.level || "error").toUpperCase())}</span>
+            <span class="mono small">${esc(l.source || "system")}</span>
+            ${scope ? `<span class="badge">${esc(scope)}</span>` : ""}
+            <span class="muted small" style="margin-left:auto">${esc(fmtDate(l.time))}</span>
+          </div>
+          <div class="log-msg">${esc(l.message || "")}</div>
+          ${l.details ? `<pre class="log-details">${esc(l.details)}</pre>` : ""}
+        </div>`;
+    })
+    .join("")}</div>`;
+}
+
+async function openLogsModal() {
+  state.unreadErrors = 0;
+  renderHeader();
+  await refreshLogs();
+  const body = `
+    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:12px">
+      <div class="muted small">Recent Control Plane, LLM, Sandbox, and Tool diagnostics (live via SSE).</div>
+      <div style="display:flex; gap:8px">
+        <button type="button" class="btn small" data-action="refresh-logs">Refresh</button>
+        <button type="button" class="btn small danger" data-action="clear-logs">Clear Logs</button>
+      </div>
+    </div>
+    <div id="logs-modal-list">${renderLogItems()}</div>`;
+  openModal("System & Error Logs", body, { wide: true });
+}
+
+async function clearLogs() {
+  try {
+    await api("/api/logs", { method: "DELETE" });
+    state.logs = [];
+    state.unreadErrors = 0;
+    renderHeader();
+    const listEl = $("#logs-modal-list");
+    if (listEl) listEl.innerHTML = renderLogItems();
+    toast("Logs cleared", "ok");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Event delegation
 // ---------------------------------------------------------------------------
@@ -1390,6 +1499,18 @@ document.addEventListener("click", (e) => {
   switch (action) {
     case "close-modal":
       closeModal();
+      break;
+    case "open-logs":
+      openLogsModal();
+      break;
+    case "refresh-logs":
+      refreshLogs().then(() => {
+        const listEl = $("#logs-modal-list");
+        if (listEl) listEl.innerHTML = renderLogItems();
+      });
+      break;
+    case "clear-logs":
+      clearLogs();
       break;
     case "global-skills":
       openGlobalSkills();
@@ -1522,6 +1643,7 @@ async function init() {
     /* the header degrades gracefully without /api/me */
   }
   await refreshPods();
+  await refreshLogs();
 }
 
 init();
