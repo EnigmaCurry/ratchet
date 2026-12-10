@@ -1,0 +1,880 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// ActorService abstracts the actor engine operations invoked by HTTP handlers.
+type ActorService interface {
+	SendUserMessage(ctx context.Context, botID, sender, content string) (model.Message, error)
+	TriggerWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody string) (string, error)
+	StopBot(botID string) bool
+	ResumeBotHops(ctx context.Context, botID string) (int, error)
+	CompactBot(ctx context.Context, botID string) (*model.Checkpoint, error)
+}
+
+// Deps bundles the dependencies required by the Ratchet HTTP server.
+type Deps struct {
+	Cfg             config.Config
+	Store           model.Store
+	Sandbox         model.SandboxManager
+	Skills          model.SkillManager
+	Hub             model.EventBroadcaster
+	Actor           ActorService
+	SearXNGEnabled  bool
+	AuthMiddleware  func(http.Handler) http.Handler
+	UserFromContext func(context.Context) string
+	VerifyWebhook   func(wh model.Webhook, headers http.Header, body []byte) error
+	UIHandler       http.Handler
+}
+
+// Server serves Ratchet's Web UI, authenticated REST/SSE API, and webhook ingress.
+type Server struct {
+	deps Deps
+	mux  *http.ServeMux
+}
+
+// New constructs a Server with all routes registered.
+func New(deps Deps) *Server {
+	if deps.AuthMiddleware == nil {
+		deps.AuthMiddleware = func(next http.Handler) http.Handler { return next }
+	}
+	if deps.UserFromContext == nil {
+		deps.UserFromContext = func(context.Context) string { return "anonymous" }
+	}
+	s := &Server{
+		deps: deps,
+		mux:  http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) registerRoutes() {
+	// Unauthenticated liveness probe & public webhook ingress (bypasses oauth2-proxy).
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("POST /api/webhooks/{slug}", s.handleWebhookIngress)
+
+	// Authenticated routes protected by oauth2-proxy ForwardAuth middleware.
+	authed := http.NewServeMux()
+	authed.HandleFunc("GET /api/me", s.handleMe)
+	authed.HandleFunc("GET /api/events", s.handleSSE)
+
+	// Pods
+	authed.HandleFunc("GET /api/pods", s.handleListPods)
+	authed.HandleFunc("POST /api/pods", s.handleCreatePod)
+	authed.HandleFunc("GET /api/pods/{podID}", s.handleGetPod)
+	authed.HandleFunc("PUT /api/pods/{podID}", s.handleUpdatePod)
+	authed.HandleFunc("DELETE /api/pods/{podID}", s.handleDeletePod)
+	authed.HandleFunc("GET /api/pods/{podID}/vm", s.handleGetPodVM)
+	authed.HandleFunc("POST /api/pods/{podID}/vm/reset", s.handleResetPodVM)
+
+	// Bots
+	authed.HandleFunc("GET /api/pods/{podID}/bots", s.handleListPodBots)
+	authed.HandleFunc("POST /api/pods/{podID}/bots", s.handleCreateBot)
+	authed.HandleFunc("GET /api/bots/{botID}", s.handleGetBot)
+	authed.HandleFunc("PUT /api/bots/{botID}", s.handleUpdateBot)
+	authed.HandleFunc("DELETE /api/bots/{botID}", s.handleDeleteBot)
+	authed.HandleFunc("GET /api/bots/{botID}/messages", s.handleGetMessages)
+	authed.HandleFunc("POST /api/bots/{botID}/messages", s.handleSendMessage)
+	authed.HandleFunc("POST /api/bots/{botID}/stop", s.handleStopBot)
+	authed.HandleFunc("POST /api/bots/{botID}/resume-hops", s.handleResumeHops)
+	authed.HandleFunc("POST /api/bots/{botID}/compact", s.handleCompactBot)
+	authed.HandleFunc("GET /api/bots/{botID}/schedules", s.handleListSchedules)
+	authed.HandleFunc("DELETE /api/bots/{botID}/schedules/{scheduleID}", s.handleCancelSchedule)
+
+	// Webhook management (authenticated)
+	authed.HandleFunc("GET /api/pods/{podID}/webhooks", s.handleListPodWebhooks)
+	authed.HandleFunc("POST /api/pods/{podID}/webhooks", s.handleCreateWebhook)
+	authed.HandleFunc("PUT /api/webhooks/{webhookID}", s.handleUpdateWebhook)
+	authed.HandleFunc("DELETE /api/webhooks/{webhookID}", s.handleDeleteWebhook)
+
+	// Skills management
+	authed.HandleFunc("GET /api/skills", s.handleListSkills)
+	authed.HandleFunc("POST /api/skills/install", s.handleInstallSkill)
+	authed.HandleFunc("POST /api/skills/sources/{sourceID}/update", s.handleUpdateSkillSource)
+	authed.HandleFunc("DELETE /api/skills/sources/{sourceID}", s.handleDeleteSkillSource)
+
+	// Embedded SPA UI fallback
+	if s.deps.UIHandler != nil {
+		authed.Handle("/", s.deps.UIHandler)
+	} else {
+		authed.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeError(w, http.StatusNotFound, "not found")
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = w.Write([]byte("Ratchet Control Plane"))
+		})
+	}
+
+	protected := s.deps.AuthMiddleware(authed)
+	s.mux.Handle("/", protected)
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, model.MeResponse{
+		User:           s.deps.UserFromContext(r.Context()),
+		SearXNGEnabled: s.deps.SearXNGEnabled,
+		DefaultModel:   s.deps.Cfg.LLMDefaultModel,
+		LLMBaseURL:     s.deps.Cfg.LLMBaseURL,
+		MaxBotHops:     s.deps.Cfg.MaxBotHops,
+	})
+}
+
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	if s.deps.Hub == nil {
+		writeError(w, http.StatusServiceUnavailable, "event hub unavailable")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	ch, unsub := s.deps.Hub.Subscribe()
+	defer unsub()
+
+	_, _ = fmt.Fprint(w, ": connected\n\n")
+	flusher.Flush()
+
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepalive.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		case ev, open := <-ch:
+			if !open {
+				return
+			}
+			b, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStatus {
+	if s.deps.Sandbox == nil {
+		return model.PodVMStatus{
+			PodID:         pod.ID,
+			PodSlug:       pod.Slug,
+			State:         "reaped",
+			ContainerName: "ratchet-pod-" + pod.Slug,
+			Image:         pod.SandboxImage,
+		}
+	}
+	st, err := s.deps.Sandbox.PodStatus(ctx, pod)
+	if err != nil {
+		return model.PodVMStatus{
+			PodID:         pod.ID,
+			PodSlug:       pod.Slug,
+			State:         "reaped",
+			ContainerName: "ratchet-pod-" + pod.Slug,
+			Image:         pod.SandboxImage,
+		}
+	}
+	return st
+}
+
+func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
+	pods, err := s.deps.Store.ListPods(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	out := make([]model.PodWithDetails, 0, len(pods))
+	for _, p := range pods {
+		bots, err := s.deps.Store.ListBotsByPod(r.Context(), p.ID)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		if bots == nil {
+			bots = []model.Bot{}
+		}
+		out = append(out, model.PodWithDetails{
+			Pod:      p,
+			VMStatus: s.podVMStatus(r.Context(), p),
+			Bots:     bots,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
+	var req model.Pod
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.ID = ""
+	req.CreatedBy = s.deps.UserFromContext(r.Context())
+	if strings.TrimSpace(req.DisplayName) == "" {
+		req.DisplayName = req.Slug
+	}
+	if strings.TrimSpace(req.SandboxImage) == "" {
+		req.SandboxImage = s.deps.Cfg.SandboxImage
+	}
+	if req.IdleReapSeconds <= 0 {
+		req.IdleReapSeconds = s.deps.Cfg.DefaultIdleReapS
+	}
+	created, err := s.deps.Store.CreatePod(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	bots, err := s.deps.Store.ListBotsByPod(r.Context(), pod.ID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if bots == nil {
+		bots = []model.Bot{}
+	}
+	writeJSON(w, http.StatusOK, model.PodWithDetails{
+		Pod:      pod,
+		VMStatus: s.podVMStatus(r.Context(), pod),
+		Bots:     bots,
+	})
+}
+
+func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
+	existing, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var req model.Pod
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.ID = existing.ID
+	if strings.TrimSpace(req.Slug) == "" {
+		req.Slug = existing.Slug
+	}
+	if strings.TrimSpace(req.DisplayName) == "" {
+		req.DisplayName = req.Slug
+	}
+	if strings.TrimSpace(req.SandboxImage) == "" {
+		req.SandboxImage = existing.SandboxImage
+	}
+	if req.IdleReapSeconds <= 0 {
+		req.IdleReapSeconds = existing.IdleReapSeconds
+	}
+	req.CreatedBy = existing.CreatedBy
+	req.CreatedAt = existing.CreatedAt
+
+	updated, err := s.deps.Store.UpdatePod(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
+	podID := r.PathValue("podID")
+	pod, err := s.deps.Store.GetPod(r.Context(), podID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if s.deps.Actor != nil {
+		if bots, err := s.deps.Store.ListBotsByPod(r.Context(), pod.ID); err == nil {
+			for _, b := range bots {
+				s.deps.Actor.StopBot(b.ID)
+			}
+		}
+	}
+	if s.deps.Sandbox != nil {
+		_ = s.deps.Sandbox.RemovePodResources(r.Context(), pod, true)
+	}
+	if err := s.deps.Store.DeletePod(r.Context(), pod.ID); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleGetPodVM(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.podVMStatus(r.Context(), pod))
+}
+
+func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if s.deps.Sandbox != nil {
+		if err := s.deps.Sandbox.ResetPodVM(r.Context(), pod); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	st := s.podVMStatus(r.Context(), pod)
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{
+			Type:    "pod_vm_status",
+			PodID:   pod.ID,
+			Payload: st,
+		})
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleListPodBots(w http.ResponseWriter, r *http.Request) {
+	bots, err := s.deps.Store.ListBotsByPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if bots == nil {
+		bots = []model.Bot{}
+	}
+	writeJSON(w, http.StatusOK, bots)
+}
+
+func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var req model.Bot
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.ID = ""
+	req.PodID = pod.ID
+	if strings.TrimSpace(req.DisplayName) == "" {
+		req.DisplayName = req.Name
+	}
+	if strings.TrimSpace(req.Model) == "" {
+		req.Model = s.deps.Cfg.LLMDefaultModel
+	}
+	if req.ContextWindow <= 0 {
+		req.ContextWindow = s.deps.Cfg.DefaultContextTokens
+	}
+	if strings.TrimSpace(req.DefaultCwd) == "" {
+		req.DefaultCwd = "/workspace"
+	}
+	req.State = model.BotStateSleeping
+
+	created, err := s.deps.Store.CreateBot(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
+	bot, err := s.deps.Store.GetBot(r.Context(), r.PathValue("botID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, bot)
+}
+
+func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
+	existing, err := s.deps.Store.GetBot(r.Context(), r.PathValue("botID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var req model.Bot
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.ID = existing.ID
+	req.PodID = existing.PodID
+	if strings.TrimSpace(req.Name) == "" {
+		req.Name = existing.Name
+	}
+	if strings.TrimSpace(req.DisplayName) == "" {
+		req.DisplayName = req.Name
+	}
+	if strings.TrimSpace(req.Model) == "" {
+		req.Model = existing.Model
+	}
+	if req.ContextWindow <= 0 {
+		req.ContextWindow = existing.ContextWindow
+	}
+	if strings.TrimSpace(req.DefaultCwd) == "" {
+		req.DefaultCwd = existing.DefaultCwd
+	}
+	req.ActiveCheckpointID = existing.ActiveCheckpointID
+	req.State = existing.State
+	req.CreatedAt = existing.CreatedAt
+
+	updated, err := s.deps.Store.UpdateBot(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
+	botID := r.PathValue("botID")
+	if s.deps.Actor != nil {
+		s.deps.Actor.StopBot(botID)
+	}
+	if err := s.deps.Store.DeleteBot(r.Context(), botID); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
+	botID := r.PathValue("botID")
+	if _, err := s.deps.Store.GetBot(r.Context(), botID); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var beforeSeq int64
+	if v := r.URL.Query().Get("before_seq"); v != "" {
+		beforeSeq, _ = strconv.ParseInt(v, 10, 64)
+	}
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	msgs, err := s.deps.Store.ListMessages(r.Context(), botID, beforeSeq, limit)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if msgs == nil {
+		msgs = []model.Message{}
+	}
+	cps, err := s.deps.Store.ListCheckpoints(r.Context(), botID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if cps == nil {
+		cps = []model.Checkpoint{}
+	}
+	paused, err := s.deps.Store.ListPausedMailbox(r.Context(), botID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if paused == nil {
+		paused = []model.MailboxEvent{}
+	}
+	writeJSON(w, http.StatusOK, model.ThreadResponse{
+		Messages:     msgs,
+		Checkpoints:  cps,
+		PausedEvents: paused,
+	})
+}
+
+func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
+	botID := r.PathValue("botID")
+	var req model.SendMessageRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		writeError(w, http.StatusBadRequest, "content cannot be empty")
+		return
+	}
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
+		return
+	}
+	msg, err := s.deps.Actor.SendUserMessage(r.Context(), botID, s.deps.UserFromContext(r.Context()), req.Content)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, msg)
+}
+
+func (s *Server) handleStopBot(w http.ResponseWriter, r *http.Request) {
+	stopped := false
+	if s.deps.Actor != nil {
+		stopped = s.deps.Actor.StopBot(r.PathValue("botID"))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped})
+}
+
+func (s *Server) handleResumeHops(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
+		return
+	}
+	n, err := s.deps.Actor.ResumeBotHops(r.Context(), r.PathValue("botID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"resumed": n})
+}
+
+func (s *Server) handleCompactBot(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
+		return
+	}
+	cp, err := s.deps.Actor.CompactBot(r.Context(), r.PathValue("botID"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, cp)
+}
+
+func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
+	list, err := s.deps.Store.ListSchedulesByBot(r.Context(), r.PathValue("botID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if list == nil {
+		list = []model.Schedule{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
+	if err := s.deps.Store.CancelSchedule(r.Context(), r.PathValue("scheduleID"), r.PathValue("botID")); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListPodWebhooks(w http.ResponseWriter, r *http.Request) {
+	hooks, err := s.deps.Store.ListWebhooksByPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	for i := range hooks {
+		hooks[i].SecretValue = ""
+	}
+	if hooks == nil {
+		hooks = []model.Webhook{}
+	}
+	writeJSON(w, http.StatusOK, hooks)
+}
+
+func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var req model.Webhook
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	bot, err := s.deps.Store.GetBot(r.Context(), req.TargetBotID)
+	if err != nil || bot.PodID != pod.ID {
+		writeError(w, http.StatusBadRequest, "target_bot_id must belong to this pod")
+		return
+	}
+	req.ID = ""
+	req.PodID = pod.ID
+	if req.SecretMode == "" {
+		req.SecretMode = "bearer"
+	}
+	created, err := s.deps.Store.CreateWebhook(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
+	existing, err := s.deps.Store.GetWebhook(r.Context(), r.PathValue("webhookID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var req model.Webhook
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.ID = existing.ID
+	req.PodID = existing.PodID
+	if strings.TrimSpace(req.Slug) == "" {
+		req.Slug = existing.Slug
+	}
+	if strings.TrimSpace(req.TargetBotID) == "" {
+		req.TargetBotID = existing.TargetBotID
+	} else {
+		bot, err := s.deps.Store.GetBot(r.Context(), req.TargetBotID)
+		if err != nil || bot.PodID != existing.PodID {
+			writeError(w, http.StatusBadRequest, "target_bot_id must belong to this pod")
+			return
+		}
+	}
+	if strings.TrimSpace(req.SecretMode) == "" {
+		req.SecretMode = existing.SecretMode
+	}
+	if strings.TrimSpace(req.SecretValue) == "" {
+		req.SecretValue = existing.SecretValue
+	}
+	req.LastTriggeredAt = existing.LastTriggeredAt
+	req.CreatedAt = existing.CreatedAt
+
+	updated, err := s.deps.Store.UpdateWebhook(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated.SecretValue = ""
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
+	if err := s.deps.Store.DeleteWebhook(r.Context(), r.PathValue("webhookID")); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
+	wh, err := s.deps.Store.GetWebhookBySlug(r.Context(), r.PathValue("slug"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read webhook body")
+		return
+	}
+	if s.deps.VerifyWebhook != nil {
+		if err := s.deps.VerifyWebhook(wh, r.Header, body); err != nil {
+			writeError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+	}
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
+		return
+	}
+	headers := make(map[string]string, len(r.Header))
+	for k, vals := range r.Header {
+		lk := strings.ToLower(k)
+		if lk == "authorization" || lk == "x-ratchet-token" || lk == "x-hub-signature-256" || lk == "cookie" {
+			continue
+		}
+		if len(vals) > 0 {
+			headers[k] = vals[0]
+		}
+	}
+	evID, err := s.deps.Actor.TriggerWebhook(r.Context(), wh, headers, string(body))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"accepted": true,
+		"event_id": evID,
+	})
+}
+
+func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Skills == nil {
+		writeJSON(w, http.StatusOK, model.SkillsListResponse{
+			Skills:  []model.SkillMeta{},
+			Sources: []model.SkillSource{},
+		})
+		return
+	}
+	podID := strings.TrimSpace(r.URL.Query().Get("pod_id"))
+	botID := strings.TrimSpace(r.URL.Query().Get("bot_id"))
+
+	var podPtr *model.Pod
+	var botPtr *model.Bot
+	if botID != "" {
+		b, err := s.deps.Store.GetBot(r.Context(), botID)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		botPtr = &b
+		podID = b.PodID
+	}
+	if podID != "" {
+		p, err := s.deps.Store.GetPod(r.Context(), podID)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		podPtr = &p
+	}
+
+	skills, err := s.deps.Skills.ListAll(r.Context(), podPtr, botPtr)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if skills == nil {
+		skills = []model.SkillMeta{}
+	}
+	scope := ""
+	if podID == "" {
+		scope = "global"
+	}
+	sources, err := s.deps.Store.ListSkillSources(r.Context(), scope, podID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if sources == nil {
+		sources = []model.SkillSource{}
+	}
+	writeJSON(w, http.StatusOK, model.SkillsListResponse{
+		Skills:  skills,
+		Sources: sources,
+	})
+}
+
+func (s *Server) handleInstallSkill(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Skills == nil {
+		writeError(w, http.StatusServiceUnavailable, "skills manager unavailable")
+		return
+	}
+	var req model.InstallSkillRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Scope == "" {
+		req.Scope = "global"
+	}
+	var podPtr *model.Pod
+	if req.Scope == "pod" {
+		p, err := s.deps.Store.GetPod(r.Context(), req.PodID)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		podPtr = &p
+	}
+	src, err := s.deps.Skills.InstallFromGit(r.Context(), req, podPtr)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, src)
+}
+
+func (s *Server) handleUpdateSkillSource(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Skills == nil {
+		writeError(w, http.StatusServiceUnavailable, "skills manager unavailable")
+		return
+	}
+	src, err := s.deps.Skills.UpdateSource(r.Context(), r.PathValue("sourceID"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, src)
+}
+
+func (s *Server) handleDeleteSkillSource(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Skills == nil {
+		writeError(w, http.StatusServiceUnavailable, "skills manager unavailable")
+		return
+	}
+	if err := s.deps.Skills.RemoveSource(r.Context(), r.PathValue("sourceID")); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	return dec.Decode(dst)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeStoreError(w http.ResponseWriter, err error) {
+	if errors.Is(err, sql.ErrNoRows) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
+}

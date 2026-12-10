@@ -1,0 +1,881 @@
+package actor
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// ---------------------------------------------------------------------------
+// fakeStore: in-memory implementation of model.Store.
+// ---------------------------------------------------------------------------
+
+type fakeStore struct {
+	mu sync.Mutex
+
+	pods map[string]model.Pod
+	bots map[string]model.Bot
+
+	messages map[string][]model.Message // botID -> messages
+	seq      int64
+
+	mailbox   map[string][]*model.MailboxEvent // botID -> events
+	mailboxID int64
+	byMBID    map[string]*model.MailboxEvent
+
+	checkpoints map[string]model.Checkpoint
+	cpID        int64
+
+	schedules map[string]model.Schedule
+	schedID   int64
+
+	webhooks map[string]model.Webhook
+	whID     int64
+
+	cachedMemory map[string]string
+	cachedSkills map[string][]model.SkillMeta
+	skillSources map[string]model.SkillSource
+}
+
+func newFakeStore() *fakeStore {
+	return &fakeStore{
+		pods:         map[string]model.Pod{},
+		bots:         map[string]model.Bot{},
+		messages:     map[string][]model.Message{},
+		mailbox:      map[string][]*model.MailboxEvent{},
+		byMBID:       map[string]*model.MailboxEvent{},
+		checkpoints:  map[string]model.Checkpoint{},
+		schedules:    map[string]model.Schedule{},
+		webhooks:     map[string]model.Webhook{},
+		cachedMemory: map[string]string{},
+		cachedSkills: map[string][]model.SkillMeta{},
+		skillSources: map[string]model.SkillSource{},
+	}
+}
+
+func (s *fakeStore) Close() error { return nil }
+
+func (s *fakeStore) CreatePod(ctx context.Context, p model.Pod) (model.Pod, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p.ID == "" {
+		p.ID = fmt.Sprintf("pod-%d", len(s.pods)+1)
+	}
+	s.pods[p.ID] = p
+	return p, nil
+}
+func (s *fakeStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p, ok := s.pods[id]; ok {
+		return p, nil
+	}
+	return model.Pod{}, fmt.Errorf("pod %q not found", id)
+}
+func (s *fakeStore) GetPodBySlug(ctx context.Context, slug string) (model.Pod, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.pods {
+		if p.Slug == slug {
+			return p, nil
+		}
+	}
+	return model.Pod{}, fmt.Errorf("pod slug %q not found", slug)
+}
+func (s *fakeStore) ListPods(ctx context.Context) ([]model.Pod, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]model.Pod, 0, len(s.pods))
+	for _, p := range s.pods {
+		out = append(out, p)
+	}
+	return out, nil
+}
+func (s *fakeStore) UpdatePod(ctx context.Context, p model.Pod) (model.Pod, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pods[p.ID] = p
+	return p, nil
+}
+func (s *fakeStore) DeletePod(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.pods, id)
+	return nil
+}
+func (s *fakeStore) IsPodPrivilegedActive(podID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p, ok := s.pods[podID]; ok {
+		return p.PrivilegedActive
+	}
+	return false
+}
+
+func (s *fakeStore) CreateBot(ctx context.Context, b model.Bot) (model.Bot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b.ID == "" {
+		b.ID = fmt.Sprintf("bot-%d", len(s.bots)+1)
+	}
+	s.bots[b.ID] = b
+	return b, nil
+}
+func (s *fakeStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b, ok := s.bots[id]; ok {
+		return b, nil
+	}
+	return model.Bot{}, fmt.Errorf("bot %q not found", id)
+}
+func (s *fakeStore) GetBotByPodAndName(ctx context.Context, podID, name string) (model.Bot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, b := range s.bots {
+		if b.PodID == podID && b.Name == name {
+			return b, nil
+		}
+	}
+	return model.Bot{}, fmt.Errorf("bot %q in pod %q not found", name, podID)
+}
+func (s *fakeStore) ListBotsByPod(ctx context.Context, podID string) ([]model.Bot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.Bot
+	for _, b := range s.bots {
+		if b.PodID == podID {
+			out = append(out, b)
+		}
+	}
+	return out, nil
+}
+func (s *fakeStore) ListAllBots(ctx context.Context) ([]model.Bot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]model.Bot, 0, len(s.bots))
+	for _, b := range s.bots {
+		out = append(out, b)
+	}
+	return out, nil
+}
+func (s *fakeStore) UpdateBot(ctx context.Context, b model.Bot) (model.Bot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bots[b.ID] = b
+	return b, nil
+}
+func (s *fakeStore) UpdateBotState(ctx context.Context, botID, state string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[botID]
+	if !ok {
+		return fmt.Errorf("bot %q not found", botID)
+	}
+	b.State = state
+	s.bots[botID] = b
+	return nil
+}
+func (s *fakeStore) SetBotActiveCheckpoint(ctx context.Context, botID, checkpointID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[botID]
+	if !ok {
+		return fmt.Errorf("bot %q not found", botID)
+	}
+	b.ActiveCheckpointID = checkpointID
+	s.bots[botID] = b
+	return nil
+}
+func (s *fakeStore) DeleteBot(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.bots, id)
+	return nil
+}
+
+func (s *fakeStore) AppendMessage(ctx context.Context, m model.Message) (model.Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq++
+	m.Seq = s.seq
+	s.messages[m.BotID] = append(s.messages[m.BotID], m)
+	return m, nil
+}
+func (s *fakeStore) ListMessages(ctx context.Context, botID string, beforeSeq int64, limit int) ([]model.Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all := s.messages[botID]
+	var out []model.Message
+	for _, m := range all {
+		if beforeSeq > 0 && m.Seq >= beforeSeq {
+			continue
+		}
+		out = append(out, m)
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+func (s *fakeStore) ListMessagesAfterSeq(ctx context.Context, botID string, afterSeq int64) ([]model.Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.Message
+	for _, m := range s.messages[botID] {
+		if m.Seq > afterSeq {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+func (s *fakeStore) ListMessagesRange(ctx context.Context, botID string, startSeq int64, limit int) ([]model.Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.Message
+	for _, m := range s.messages[botID] {
+		if m.Seq >= startSeq {
+			out = append(out, m)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+func (s *fakeStore) SearchMessagesFTS(ctx context.Context, botID, query string, limit int) ([]model.Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.Message
+	for _, m := range s.messages[botID] {
+		if strings.Contains(m.Content, query) {
+			out = append(out, m)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) CreateCheckpoint(ctx context.Context, cp model.Checkpoint) (model.Checkpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cpID++
+	if cp.ID == "" {
+		cp.ID = fmt.Sprintf("cp-%d", s.cpID)
+	}
+	s.checkpoints[cp.ID] = cp
+	return cp, nil
+}
+func (s *fakeStore) GetCheckpoint(ctx context.Context, id string) (model.Checkpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cp, ok := s.checkpoints[id]; ok {
+		return cp, nil
+	}
+	return model.Checkpoint{}, fmt.Errorf("checkpoint %q not found", id)
+}
+func (s *fakeStore) ListCheckpoints(ctx context.Context, botID string) ([]model.Checkpoint, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.Checkpoint
+	for _, cp := range s.checkpoints {
+		if cp.BotID == botID {
+			out = append(out, cp)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent) (model.MailboxEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mailboxID++
+	if ev.ID == "" {
+		ev.ID = fmt.Sprintf("mb-%d", s.mailboxID)
+	}
+	evPtr := ev
+	s.mailbox[ev.BotID] = append(s.mailbox[ev.BotID], &evPtr)
+	s.byMBID[ev.ID] = &evPtr
+	return ev, nil
+}
+func (s *fakeStore) ClaimNextMailbox(ctx context.Context, botID string) (*model.MailboxEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ev := range s.mailbox[botID] {
+		if ev.Status == model.MailboxPending {
+			ev.Status = model.MailboxProcessing
+			copy := *ev
+			return &copy, nil
+		}
+	}
+	return nil, nil
+}
+func (s *fakeStore) DrainPendingMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.MailboxEvent
+	for _, ev := range s.mailbox[botID] {
+		if ev.Status == model.MailboxPending {
+			ev.Status = model.MailboxProcessing
+			out = append(out, *ev)
+		}
+	}
+	return out, nil
+}
+func (s *fakeStore) UpdateMailboxStatus(ctx context.Context, id, status string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ev, ok := s.byMBID[id]; ok {
+		ev.Status = status
+	}
+	return nil
+}
+func (s *fakeStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.MailboxEvent
+	for _, ev := range s.mailbox[botID] {
+		if ev.Status == model.MailboxPausedHopLimit {
+			out = append(out, *ev)
+		}
+	}
+	return out, nil
+}
+func (s *fakeStore) ResumePausedMailbox(ctx context.Context, botID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, ev := range s.mailbox[botID] {
+		if ev.Status == model.MailboxPausedHopLimit {
+			ev.Status = model.MailboxPending
+			n++
+		}
+	}
+	return n, nil
+}
+func (s *fakeStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for botID, evs := range s.mailbox {
+		for _, ev := range evs {
+			if ev.Status == model.MailboxPending {
+				out = append(out, botID)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) CreateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.whID++
+	if wh.ID == "" {
+		wh.ID = fmt.Sprintf("wh-%d", s.whID)
+	}
+	s.webhooks[wh.ID] = wh
+	return wh, nil
+}
+func (s *fakeStore) GetWebhook(ctx context.Context, id string) (model.Webhook, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if wh, ok := s.webhooks[id]; ok {
+		return wh, nil
+	}
+	return model.Webhook{}, fmt.Errorf("webhook %q not found", id)
+}
+func (s *fakeStore) GetWebhookBySlug(ctx context.Context, slug string) (model.Webhook, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, wh := range s.webhooks {
+		if wh.Slug == slug {
+			return wh, nil
+		}
+	}
+	return model.Webhook{}, fmt.Errorf("webhook slug %q not found", slug)
+}
+func (s *fakeStore) ListWebhooksByPod(ctx context.Context, podID string) ([]model.Webhook, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.Webhook
+	for _, wh := range s.webhooks {
+		if wh.PodID == podID {
+			out = append(out, wh)
+		}
+	}
+	return out, nil
+}
+func (s *fakeStore) UpdateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.webhooks[wh.ID] = wh
+	return wh, nil
+}
+func (s *fakeStore) TouchWebhookTriggered(ctx context.Context, id string, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if wh, ok := s.webhooks[id]; ok {
+		wh.LastTriggeredAt = &at
+		s.webhooks[id] = wh
+	}
+	return nil
+}
+func (s *fakeStore) DeleteWebhook(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.webhooks, id)
+	return nil
+}
+
+func (s *fakeStore) CreateSchedule(ctx context.Context, sc model.Schedule) (model.Schedule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.schedID++
+	if sc.ID == "" {
+		sc.ID = fmt.Sprintf("sc-%d", s.schedID)
+	}
+	s.schedules[sc.ID] = sc
+	return sc, nil
+}
+func (s *fakeStore) GetSchedule(ctx context.Context, id string) (model.Schedule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sc, ok := s.schedules[id]; ok {
+		return sc, nil
+	}
+	return model.Schedule{}, fmt.Errorf("schedule %q not found", id)
+}
+func (s *fakeStore) ListSchedulesByBot(ctx context.Context, botID string) ([]model.Schedule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.Schedule
+	for _, sc := range s.schedules {
+		if sc.BotID == botID {
+			out = append(out, sc)
+		}
+	}
+	return out, nil
+}
+func (s *fakeStore) ListDueSchedules(ctx context.Context, now time.Time) ([]model.Schedule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.Schedule
+	for _, sc := range s.schedules {
+		if sc.Enabled && !sc.NextRunAt.IsZero() && !sc.NextRunAt.After(now) {
+			out = append(out, sc)
+		}
+	}
+	return out, nil
+}
+func (s *fakeStore) UpdateScheduleAfterRun(ctx context.Context, id string, nextRun time.Time, enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sc, ok := s.schedules[id]; ok {
+		sc.NextRunAt = nextRun
+		sc.Enabled = enabled
+		s.schedules[id] = sc
+	}
+	return nil
+}
+func (s *fakeStore) CancelSchedule(ctx context.Context, id, botID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sc, ok := s.schedules[id]; ok && sc.BotID == botID {
+		delete(s.schedules, id)
+		return nil
+	}
+	return fmt.Errorf("schedule %q not found for bot", id)
+}
+
+func (s *fakeStore) CreateSkillSource(ctx context.Context, src model.SkillSource) (model.SkillSource, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if src.ID == "" {
+		src.ID = fmt.Sprintf("src-%d", len(s.skillSources)+1)
+	}
+	s.skillSources[src.ID] = src
+	return src, nil
+}
+func (s *fakeStore) GetSkillSource(ctx context.Context, id string) (model.SkillSource, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if src, ok := s.skillSources[id]; ok {
+		return src, nil
+	}
+	return model.SkillSource{}, fmt.Errorf("skill source %q not found", id)
+}
+func (s *fakeStore) ListSkillSources(ctx context.Context, scope, podID string) ([]model.SkillSource, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.SkillSource
+	for _, src := range s.skillSources {
+		if scope != "" && src.Scope != scope {
+			continue
+		}
+		if podID != "" && src.PodID != podID {
+			continue
+		}
+		out = append(out, src)
+	}
+	return out, nil
+}
+func (s *fakeStore) TouchSkillSource(ctx context.Context, id string, at time.Time) error { return nil }
+func (s *fakeStore) DeleteSkillSource(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.skillSources, id)
+	return nil
+}
+func (s *fakeStore) SaveCachedMemory(ctx context.Context, botID, content string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cachedMemory[botID] = content
+	return nil
+}
+func (s *fakeStore) GetCachedMemory(ctx context.Context, botID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cachedMemory[botID], nil
+}
+func (s *fakeStore) SaveCachedPodSkills(ctx context.Context, podID, botName string, skills []model.SkillMeta) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cachedSkills[podID+"/"+botName] = skills
+	return nil
+}
+func (s *fakeStore) GetCachedPodSkills(ctx context.Context, podID, botName string) ([]model.SkillMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cachedSkills[podID+"/"+botName], nil
+}
+
+// ---------------------------------------------------------------------------
+// fakeSandbox: in-memory implementation of model.SandboxManager.
+// ---------------------------------------------------------------------------
+
+type fakeSandbox struct {
+	mu sync.Mutex
+
+	bashResult  model.BashResult
+	bashErr     error
+	bashCalls   []model.BashRequest
+	bashStarted chan struct{}
+	releaseBash chan struct{}
+
+	manageResult string
+	readFile     string
+	readErr      error
+	active       bool
+	memoryFiles  map[string]string
+	writtenFiles map[string]string
+	edited       []string
+
+	beginCalls map[string]int
+	endCalls   map[string]int
+	exitCB     func(model.ProcessExitNotice)
+}
+
+func newFakeSandbox() *fakeSandbox {
+	return &fakeSandbox{
+		memoryFiles:  map[string]string{},
+		writtenFiles: map[string]string{},
+		beginCalls:   map[string]int{},
+		endCalls:     map[string]int{},
+	}
+}
+
+func (f *fakeSandbox) EnsurePodResources(ctx context.Context, pod model.Pod) error { return nil }
+func (f *fakeSandbox) RunBash(ctx context.Context, req model.BashRequest) (model.BashResult, error) {
+	f.mu.Lock()
+	f.bashCalls = append(f.bashCalls, req)
+	started := f.bashStarted
+	release := f.releaseBash
+	res := f.bashResult
+	err := f.bashErr
+	f.mu.Unlock()
+
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if release != nil {
+		<-release
+	}
+	return res, err
+}
+func (f *fakeSandbox) ManageProcess(ctx context.Context, pod model.Pod, action, procID string, tailLines int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.manageResult, nil
+}
+func (f *fakeSandbox) ReadFile(ctx context.Context, pod model.Pod, path string, startLine, endLine int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.readErr != nil {
+		return "", f.readErr
+	}
+	if v, ok := f.memoryFiles[path]; ok {
+		return v, nil
+	}
+	return f.readFile, nil
+}
+func (f *fakeSandbox) WriteFile(ctx context.Context, pod model.Pod, path, content string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.writtenFiles[path] = content
+	return nil
+}
+func (f *fakeSandbox) EditFile(ctx context.Context, pod model.Pod, path, target, replacement string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.edited = append(f.edited, path)
+	return nil
+}
+func (f *fakeSandbox) ReadRawFileIfActive(ctx context.Context, pod model.Pod, path string) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.active {
+		return "", false, nil
+	}
+	return f.memoryFiles[path], true, nil
+}
+func (f *fakeSandbox) ListPodSkillFilesIfActive(ctx context.Context, pod model.Pod, botName string) ([]model.SkillFileEntry, bool, error) {
+	return nil, false, nil
+}
+func (f *fakeSandbox) PodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	return model.PodVMStatus{}, nil
+}
+func (f *fakeSandbox) ResetPodVM(ctx context.Context, pod model.Pod) error { return nil }
+func (f *fakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
+	return nil
+}
+func (f *fakeSandbox) BeginTurn(podID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beginCalls[podID]++
+}
+func (f *fakeSandbox) EndTurn(podID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.endCalls[podID]++
+}
+func (f *fakeSandbox) SetExitCallback(fn func(model.ProcessExitNotice)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exitCB = fn
+}
+func (f *fakeSandbox) StartReaper(ctx context.Context) {}
+
+func (f *fakeSandbox) beginTurnCount(podID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.beginCalls[podID]
+}
+
+func (f *fakeSandbox) endTurnCount(podID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.endCalls[podID]
+}
+
+// ---------------------------------------------------------------------------
+// fakeLLM: scripted model.LLMClient.
+// ---------------------------------------------------------------------------
+
+type fakeLLM struct {
+	mu sync.Mutex
+
+	byModel   map[string][]model.ChatResponse
+	requests  []model.ChatRequest
+	deltas    []model.StreamDelta
+	blocking  bool
+	started   chan struct{}
+	callCount int
+}
+
+func newFakeLLM() *fakeLLM {
+	return &fakeLLM{byModel: map[string][]model.ChatResponse{}}
+}
+
+func (f *fakeLLM) CompleteStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
+	f.mu.Lock()
+	f.requests = append(f.requests, req)
+	f.callCount++
+	deltas := append([]model.StreamDelta(nil), f.deltas...)
+	blocking := f.blocking
+	started := f.started
+	f.mu.Unlock()
+
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if blocking {
+		<-ctx.Done()
+		return model.ChatResponse{}, ctx.Err()
+	}
+	for _, d := range deltas {
+		onDelta(d)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	q := f.byModel[req.Model]
+	if len(q) == 0 {
+		return model.ChatResponse{Content: "done"}, nil
+	}
+	resp := q[0]
+	f.byModel[req.Model] = q[1:]
+	return resp, nil
+}
+
+func (f *fakeLLM) requestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.callCount
+}
+
+func (f *fakeLLM) requestsFor(modelName string) []model.ChatRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []model.ChatRequest
+	for _, r := range f.requests {
+		if r.Model == modelName {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// fakeSearcher / fakeFetcher / fakeSkills / fakeBlobs / fakeCompactor.
+// ---------------------------------------------------------------------------
+
+type fakeSearcher struct {
+	enabled bool
+	results []model.SearchResult
+	err     error
+}
+
+func (f *fakeSearcher) Enabled() bool { return f.enabled }
+func (f *fakeSearcher) Search(ctx context.Context, query, categories, timeRange string, limit int) ([]model.SearchResult, error) {
+	return f.results, f.err
+}
+
+type fakeFetcher struct {
+	result model.FetchResult
+	err    error
+}
+
+func (f *fakeFetcher) Fetch(ctx context.Context, rawURL, format string, maxChars, offset int) (model.FetchResult, error) {
+	return f.result, f.err
+}
+
+type fakeSkills struct {
+	skills []model.SkillMeta
+	index  string
+}
+
+func (f *fakeSkills) ResolveForBot(ctx context.Context, pod model.Pod, bot model.Bot) ([]model.SkillMeta, error) {
+	return f.skills, nil
+}
+func (f *fakeSkills) ListAll(ctx context.Context, pod *model.Pod, bot *model.Bot) ([]model.SkillMeta, error) {
+	return f.skills, nil
+}
+func (f *fakeSkills) FormatSkillsIndex(skills []model.SkillMeta) string { return f.index }
+func (f *fakeSkills) InstallFromGit(ctx context.Context, req model.InstallSkillRequest, pod *model.Pod) (model.SkillSource, error) {
+	return model.SkillSource{}, nil
+}
+func (f *fakeSkills) UpdateSource(ctx context.Context, sourceID string) (model.SkillSource, error) {
+	return model.SkillSource{}, nil
+}
+func (f *fakeSkills) RemoveSource(ctx context.Context, sourceID string) error { return nil }
+
+type fakeBlobs struct {
+	mu        sync.Mutex
+	threshold int
+	blobs     map[string]string
+	nextID    int
+	spills    int
+}
+
+func newFakeBlobs() *fakeBlobs {
+	return &fakeBlobs{blobs: map[string]string{}}
+}
+
+func (f *fakeBlobs) MaybeSpill(podID, output string) (string, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.threshold > 0 && len(output) > f.threshold {
+		f.nextID++
+		id := fmt.Sprintf("blob-%d", f.nextID)
+		f.blobs[podID+"/"+id] = output
+		f.spills++
+		head := output
+		if len(head) > 40 {
+			head = head[:40]
+		}
+		tail := output
+		if len(tail) > 40 {
+			tail = tail[len(tail)-40:]
+		}
+		return head + "\n...\n" + tail + fmt.Sprintf("\n[blob /data/blobs/%s/%s]", podID, id), id, nil
+	}
+	return output, "", nil
+}
+
+func (f *fakeBlobs) ReadBlob(podID, blobID string, startLine, endLine int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if v, ok := f.blobs[podID+"/"+blobID]; ok {
+		return v, nil
+	}
+	return "", fmt.Errorf("blob %q not found for pod %q", blobID, podID)
+}
+
+func (f *fakeBlobs) spillCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.spills
+}
+
+type fakeCompactor struct {
+	mu            sync.Mutex
+	shouldCompact bool
+	compactCalls  int
+}
+
+func (f *fakeCompactor) EstimateTokens(text string) int { return len(text) / 4 }
+func (f *fakeCompactor) ShouldCompact(bot model.Bot, cp *model.Checkpoint, recent []model.Message, systemPrefix string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.shouldCompact
+}
+func (f *fakeCompactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string) (*model.Checkpoint, error) {
+	f.mu.Lock()
+	f.compactCalls++
+	f.mu.Unlock()
+	return &model.Checkpoint{ID: "cp-1", BotID: bot.ID, CoveredThroughSeq: 0, SummaryMarkdown: "compact summary", TokenEstimate: 10, CreatedAt: time.Now()}, nil
+}
+func (f *fakeCompactor) BuildPromptMessages(systemPrefix string, cp *model.Checkpoint, recent []model.Message) []model.ChatMessage {
+	out := []model.ChatMessage{{Role: "system", Content: systemPrefix}}
+	if cp != nil {
+		out = append(out, model.ChatMessage{Role: "system", Content: "Checkpoint: " + cp.SummaryMarkdown})
+	}
+	for _, m := range recent {
+		out = append(out, model.ChatMessage{Role: m.Role, Content: m.Content, ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID})
+	}
+	return out
+}

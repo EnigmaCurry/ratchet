@@ -1,0 +1,85 @@
+# syntax=docker/dockerfile:1
+
+# Ratchet sandbox base image: the shared, stateless read-only toolchain that
+# every Pod container runs. Customizable per Pod via image tag or
+# /workspace/etc/bootstrap.sh.
+
+# Ubuntu 24.04 LTS base (Debian Bookworm also supported by the same set).
+FROM ubuntu:24.04
+
+# Keep apt quiet and avoid interactive prompts (e.g. tzdata).
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Base toolchain + Docker CLI (client-only: no local dockerd).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        gnupg \
+        && install -m 0755 -d /etc/apt/keyrings \
+        && curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+            -o /etc/apt/keyrings/docker.asc \
+        && chmod a+r /etc/apt/keyrings/docker.asc \
+        && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" \
+            > /etc/apt/sources.list.d/docker.list \
+        && apt-get update && apt-get install -y --no-install-recommends \
+        tini \
+        sudo \
+        bash \
+        tmux \
+        procps \
+        jq \
+        ripgrep \
+        fd-find \
+        curl \
+        ca-certificates \
+        openssh-client \
+        iproute2 \
+        dnsutils \
+        git \
+        make \
+        build-essential \
+        python3 \
+        python3-venv \
+        python3-pip \
+        nodejs \
+        npm \
+        docker-ce-cli \
+        docker-buildx-plugin \
+        docker-compose-plugin \
+        && ln -sf "$(command -v fdfind || echo /usr/bin/fdfind)" /usr/local/bin/fd \
+        && rm -rf /var/lib/apt/lists/*
+
+# uv (fast Python package manager) — single static binary.
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+# GitHub CLI (gh) — official install script.
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+        | gpg --dearmor -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+        > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update && apt-get install -y --no-install-recommends gh \
+    && rm -rf /var/lib/apt/lists/*
+
+# DigitalOcean CLI (doctl) — official static tarball.
+RUN ARCH="$(dpkg --print-architecture)" \
+    && case "$ARCH" in \
+         amd64) DOCTL_ARCH="amd64" ;; \
+         arm64) DOCTL_ARCH="arm64" ;; \
+         *) echo "unsupported arch: $ARCH"; exit 1 ;; \
+       esac \
+    && DOCTL_VERSION="1.121.0" \
+    && curl -fsSL "https://github.com/digitalocean/doctl/releases/download/v${DOCTL_VERSION}/doctl-${DOCTL_VERSION}-linux-${DOCTL_ARCH}.tar.gz" \
+        | tar -xz -C /usr/local/bin doctl \
+    && chmod 0755 /usr/local/bin/doctl
+
+# Passwordless sudo for the sandbox user.
+RUN echo '%sudo ALL=(ALL:ALL) NOPASSWD:ALL' > /etc/sudoers.d/ratchet-sandbox \
+    && chmod 0440 /etc/sudoers.d/ratchet-sandbox
+
+ENV HOME=/workspace/home
+WORKDIR /workspace
+
+# tini is PID 1 (zombie reaping); `sleep infinity` is the anchor that keeps the
+# stateless container alive between tool calls.
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["sleep", "infinity"]

@@ -1,0 +1,533 @@
+package skills
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+func writeSkill(t *testing.T, dir, name, description string) string {
+	t.Helper()
+	path := filepath.Join(dir, name, "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := "---\nname: " + name + "\ndescription: " + description + "\n---\n\n# " + name + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestParseFrontmatter(t *testing.T) {
+	name, desc := parseFrontmatter("---\nname: deploy\ndescription: Deploys things\n---\n# body\n", "fallback")
+	if name != "deploy" || desc != "Deploys things" {
+		t.Fatalf("got name=%q desc=%q", name, desc)
+	}
+
+	// Missing name falls back to the directory name.
+	name, desc = parseFrontmatter("---\ndescription: only desc\n---\n", "my-dir")
+	if name != "my-dir" || desc != "only desc" {
+		t.Fatalf("got name=%q desc=%q", name, desc)
+	}
+
+	// No frontmatter at all.
+	name, _ = parseFrontmatter("# just markdown\n", "plain")
+	if name != "plain" {
+		t.Fatalf("fallback name = %q", name)
+	}
+
+	// CRLF line endings.
+	name, desc = parseFrontmatter("---\r\nname: crlf\r\ndescription: d\r\n---\r\n", "fb")
+	if name != "crlf" || desc != "d" {
+		t.Fatalf("crlf name=%q desc=%q", name, desc)
+	}
+}
+
+func TestPrecedenceBotOverPodOverGlobal(t *testing.T) {
+	dir := t.TempDir()
+	writeSkill(t, dir, "alpha", "global alpha")
+	writeSkill(t, dir, "common", "global common")
+
+	sandbox := &fakeSandbox{
+		listActive: true,
+		listEntries: []model.SkillFileEntry{
+			{Scope: "pod", SandboxPath: "/workspace/skills/common/SKILL.md", Content: "---\nname: common\ndescription: pod common\n---\n"},
+			{Scope: "pod", SandboxPath: "/workspace/skills/podium/SKILL.md", Content: "---\nname: podium\ndescription: pod podium\n---\n"},
+			{Scope: "bot", SandboxPath: "/workspace/bots/coder/skills/common/SKILL.md", Content: "---\nname: common\ndescription: bot common\n---\n"},
+			{Scope: "bot", SandboxPath: "/workspace/bots/coder/skills/bravo/SKILL.md", Content: "---\nname: bravo\ndescription: bot bravo\n---\n"},
+		},
+	}
+
+	m := NewManager(dir, nil, sandbox)
+	got, err := m.ResolveForBot(context.Background(),
+		model.Pod{ID: "pod1"}, model.Bot{Name: "coder"})
+	if err != nil {
+		t.Fatalf("ResolveForBot: %v", err)
+	}
+
+	names := make([]string, len(got))
+	for i, s := range got {
+		names[i] = s.Name
+	}
+	if want := []string{"alpha", "bravo", "common", "podium"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("names = %v, want %v", names, want)
+	}
+
+	// The "common" collision must resolve to the bot scope.
+	for _, s := range got {
+		if s.Name == "common" {
+			if s.Scope != "bot" || s.Description != "bot common" {
+				t.Fatalf("common resolved to scope=%q desc=%q", s.Scope, s.Description)
+			}
+		}
+	}
+}
+
+func TestDisabledFiltering(t *testing.T) {
+	dir := t.TempDir()
+	writeSkill(t, dir, "alpha", "desc a")
+	writeSkill(t, dir, "bravo", "desc b")
+	writeSkill(t, dir, "charlie", "desc c")
+
+	m := NewManager(dir, nil, nil)
+
+	pod := model.Pod{ID: "p", DisabledSkills: []string{"alpha"}}
+	bot := model.Bot{Name: "b", DisabledSkills: []string{"bravo"}}
+
+	// ResolveForBot omits disabled skills entirely.
+	resolved, err := m.ResolveForBot(context.Background(), pod, bot)
+	if err != nil {
+		t.Fatalf("ResolveForBot: %v", err)
+	}
+	if len(resolved) != 1 || resolved[0].Name != "charlie" {
+		t.Fatalf("resolved = %+v", resolved)
+	}
+
+	// ListAll keeps disabled skills with Enabled=false.
+	all, err := m.ListAll(context.Background(), &pod, &bot)
+	if err != nil {
+		t.Fatalf("ListAll: %v", err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("ListAll len = %d", len(all))
+	}
+	enabled := map[string]bool{}
+	for _, s := range all {
+		enabled[s.Name] = s.Enabled
+	}
+	if enabled["alpha"] || enabled["bravo"] {
+		t.Fatalf("disabled skills should be Enabled=false: %v", enabled)
+	}
+	if !enabled["charlie"] {
+		t.Fatalf("charlie should be enabled: %v", enabled)
+	}
+}
+
+func TestReapedPodCacheFallback(t *testing.T) {
+	store := newFakeStore()
+	store.cachedPodSkills["pod1|coder"] = []model.SkillMeta{
+		{Name: "cached-pod", Description: "pod cached", Scope: "pod", SandboxPath: "/workspace/skills/cached-pod/SKILL.md", Enabled: true},
+		{Name: "cached-bot", Description: "bot cached", Scope: "bot", SandboxPath: "/workspace/bots/coder/skills/cached-bot/SKILL.md", Enabled: true},
+	}
+
+	sandbox := &fakeSandbox{listActive: false} // reaped
+	m := NewManager(t.TempDir(), store, sandbox)
+
+	got, err := m.ResolveForBot(context.Background(),
+		model.Pod{ID: "pod1"}, model.Bot{Name: "coder"})
+	if err != nil {
+		t.Fatalf("ResolveForBot: %v", err)
+	}
+
+	names := make([]string, len(got))
+	for i, s := range got {
+		names[i] = s.Name
+	}
+	sort.Strings(names)
+	if want := []string{"cached-bot", "cached-pod"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("names = %v, want %v", names, want)
+	}
+	if !sandbox.listCalled {
+		t.Fatal("ListPodSkillFilesIfActive should have been called to check liveness")
+	}
+}
+
+func TestFormatSkillsIndexByteStable(t *testing.T) {
+	m := NewManager("", nil, nil)
+	skills := []model.SkillMeta{
+		{Name: "zebra", Description: "z", Scope: "global", SandboxPath: "/opt/ratchet/skills/zebra/SKILL.md", Enabled: true},
+		{Name: "alpha", Description: "a", Scope: "bot", SandboxPath: "/workspace/bots/x/skills/alpha/SKILL.md", Enabled: true},
+		{Name: "middle", Description: "", Scope: "pod", SandboxPath: "/workspace/skills/middle/SKILL.md", Enabled: false},
+		{Name: "mango", Description: "m", Scope: "pod", SandboxPath: "/workspace/skills/mango/SKILL.md", Enabled: true},
+	}
+
+	a := m.FormatSkillsIndex(skills)
+	b := m.FormatSkillsIndex(skills)
+	if a != b {
+		t.Fatalf("index not byte-stable:\n%q\n%q", a, b)
+	}
+	if a == "" {
+		t.Fatal("expected non-empty index")
+	}
+	if !strings.Contains(a, "**alpha**") || !strings.Contains(a, "**zebra**") {
+		t.Fatalf("index missing skills: %s", a)
+	}
+	if strings.Contains(a, "middle") {
+		t.Fatalf("disabled skill should be omitted: %s", a)
+	}
+	// alpha must sort before zebra regardless of input order.
+	if strings.Index(a, "alpha") > strings.Index(a, "zebra") {
+		t.Fatalf("index not sorted: %s", a)
+	}
+
+	if got := m.FormatSkillsIndex([]model.SkillMeta{{Name: "x", Enabled: false}}); got != "" {
+		t.Fatalf("all-disabled should return empty, got %q", got)
+	}
+}
+
+func TestInstallUpdateRemoveGlobal(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+
+	tmp := t.TempDir()
+	srcRepo := filepath.Join(tmp, "src")
+	runGit(t, tmp, "init", "-b", "main", "src")
+	if err := os.MkdirAll(srcRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(srcRepo, "SKILL.md"), []byte("---\nname: deploy\ndescription: deploys\n---\n# deploy\n"), 0o644)
+	runGit(t, srcRepo, "add", ".")
+	runGit(t, srcRepo, "-c", "user.name=test", "-c", "user.email=t@e", "commit", "-m", "initial")
+
+	store := newFakeStore()
+	skillsDir := filepath.Join(tmp, "skills")
+	m := NewManager(skillsDir, store, nil)
+
+	src, err := m.InstallFromGit(context.Background(), model.InstallSkillRequest{
+		Scope:   "global",
+		RepoURL: srcRepo,
+	}, nil)
+	if err != nil {
+		t.Fatalf("InstallFromGit: %v", err)
+	}
+	if src.Scope != "global" || src.Name != "src" {
+		t.Fatalf("src = %+v", src)
+	}
+	cloned := filepath.Join(skillsDir, "src", "SKILL.md")
+	if _, err := os.Stat(cloned); err != nil {
+		t.Fatalf("clone missing SKILL.md: %v", err)
+	}
+	if len(store.sources) != 1 {
+		t.Fatalf("sources recorded = %d", len(store.sources))
+	}
+
+	// Add a second commit to the source repo and pull it.
+	os.WriteFile(filepath.Join(srcRepo, "extra.txt"), []byte("second"), 0o644)
+	runGit(t, srcRepo, "add", ".")
+	runGit(t, srcRepo, "-c", "user.name=test", "-c", "user.email=t@e", "commit", "-m", "second")
+
+	before := store.sources[src.ID].UpdatedAt
+	time.Sleep(10 * time.Millisecond)
+	updated, err := m.UpdateSource(context.Background(), src.ID)
+	if err != nil {
+		t.Fatalf("UpdateSource: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(skillsDir, "src", "extra.txt")); err != nil {
+		t.Fatalf("pull did not fetch extra.txt: %v", err)
+	}
+	if !updated.UpdatedAt.After(before) {
+		t.Fatalf("UpdatedAt not touched: %v vs %v", updated.UpdatedAt, before)
+	}
+
+	if err := m.RemoveSource(context.Background(), src.ID); err != nil {
+		t.Fatalf("RemoveSource: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(skillsDir, "src")); !os.IsNotExist(err) {
+		t.Fatalf("clone dir still present after remove: %v", err)
+	}
+	if len(store.sources) != 0 {
+		t.Fatalf("source still recorded after remove")
+	}
+}
+
+func TestInstallPodScopeRunsBashAndRecordsSource(t *testing.T) {
+	store := newFakeStore()
+	sandbox := &fakeSandbox{
+		runBashResult: model.BashResult{Output: "ok", ExitCode: 0},
+	}
+	m := NewManager(t.TempDir(), store, sandbox)
+
+	src, err := m.InstallFromGit(context.Background(), model.InstallSkillRequest{
+		Scope:   "pod",
+		PodID:   "pod1",
+		RepoURL: "https://github.com/example/skills.git",
+		Ref:     "main",
+	}, &model.Pod{ID: "pod1"})
+	if err != nil {
+		t.Fatalf("InstallFromGit: %v", err)
+	}
+	if src.Scope != "pod" || src.PodID != "pod1" {
+		t.Fatalf("src = %+v", src)
+	}
+	if src.LocalPath != "/workspace/skills/skills" {
+		t.Fatalf("local path = %q", src.LocalPath)
+	}
+	if len(sandbox.runBashCalls) != 1 {
+		t.Fatalf("runBash calls = %d", len(sandbox.runBashCalls))
+	}
+	cmd := sandbox.runBashCalls[0].Command
+	if !strings.Contains(cmd, "git clone --depth 1 --branch") || !strings.Contains(cmd, "main") {
+		t.Fatalf("clone command missing branch: %q", cmd)
+	}
+	if !strings.Contains(cmd, "/workspace/skills/skills") {
+		t.Fatalf("clone command missing dest: %q", cmd)
+	}
+	if len(store.sources) != 1 {
+		t.Fatalf("sources recorded = %d", len(store.sources))
+	}
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	full := args
+	if dir != "" {
+		full = append([]string{"-C", dir}, args...)
+	}
+	out, err := exec.Command("git", full...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", full, err, out)
+	}
+	return string(out)
+}
+
+// ---- fakes ----
+
+func newFakeStore() *fakeStore {
+	return &fakeStore{
+		pods:            map[string]model.Pod{},
+		sources:         map[string]model.SkillSource{},
+		cachedPodSkills: map[string][]model.SkillMeta{},
+	}
+}
+
+type fakeStore struct {
+	pods            map[string]model.Pod
+	sources         map[string]model.SkillSource
+	cachedPodSkills map[string][]model.SkillMeta
+}
+
+func (f *fakeStore) Close() error { return nil }
+
+func (f *fakeStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, error) {
+	f.pods[pod.ID] = pod
+	return pod, nil
+}
+func (f *fakeStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	return f.pods[id], nil
+}
+func (f *fakeStore) GetPodBySlug(ctx context.Context, slug string) (model.Pod, error) {
+	return model.Pod{}, nil
+}
+func (f *fakeStore) ListPods(ctx context.Context) ([]model.Pod, error) { return nil, nil }
+func (f *fakeStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, error) {
+	f.pods[pod.ID] = pod
+	return pod, nil
+}
+func (f *fakeStore) DeletePod(ctx context.Context, id string) error { return nil }
+func (f *fakeStore) IsPodPrivilegedActive(podID string) bool        { return false }
+
+func (f *fakeStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, error) { return bot, nil }
+func (f *fakeStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) GetBotByPodAndName(ctx context.Context, podID, name string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) ListBotsByPod(ctx context.Context, podID string) ([]model.Bot, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListAllBots(ctx context.Context) ([]model.Bot, error) { return nil, nil }
+func (f *fakeStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
+	return bot, nil
+}
+func (f *fakeStore) UpdateBotState(ctx context.Context, botID, state string) error { return nil }
+func (f *fakeStore) SetBotActiveCheckpoint(ctx context.Context, botID, checkpointID string) error {
+	return nil
+}
+func (f *fakeStore) DeleteBot(ctx context.Context, id string) error { return nil }
+
+func (f *fakeStore) AppendMessage(ctx context.Context, msg model.Message) (model.Message, error) {
+	return msg, nil
+}
+func (f *fakeStore) ListMessages(ctx context.Context, botID string, beforeSeq int64, limit int) ([]model.Message, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListMessagesAfterSeq(ctx context.Context, botID string, afterSeq int64) ([]model.Message, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListMessagesRange(ctx context.Context, botID string, startSeq int64, limit int) ([]model.Message, error) {
+	return nil, nil
+}
+func (f *fakeStore) SearchMessagesFTS(ctx context.Context, botID, query string, limit int) ([]model.Message, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) CreateCheckpoint(ctx context.Context, cp model.Checkpoint) (model.Checkpoint, error) {
+	return cp, nil
+}
+func (f *fakeStore) GetCheckpoint(ctx context.Context, id string) (model.Checkpoint, error) {
+	return model.Checkpoint{}, nil
+}
+func (f *fakeStore) ListCheckpoints(ctx context.Context, botID string) ([]model.Checkpoint, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent) (model.MailboxEvent, error) {
+	return ev, nil
+}
+func (f *fakeStore) ClaimNextMailbox(ctx context.Context, botID string) (*model.MailboxEvent, error) {
+	return nil, nil
+}
+func (f *fakeStore) DrainPendingMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	return nil, nil
+}
+func (f *fakeStore) UpdateMailboxStatus(ctx context.Context, id, status string) error { return nil }
+func (f *fakeStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	return nil, nil
+}
+func (f *fakeStore) ResumePausedMailbox(ctx context.Context, botID string) (int, error) {
+	return 0, nil
+}
+func (f *fakeStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) CreateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
+	return wh, nil
+}
+func (f *fakeStore) GetWebhook(ctx context.Context, id string) (model.Webhook, error) {
+	return model.Webhook{}, nil
+}
+func (f *fakeStore) GetWebhookBySlug(ctx context.Context, slug string) (model.Webhook, error) {
+	return model.Webhook{}, nil
+}
+func (f *fakeStore) ListWebhooksByPod(ctx context.Context, podID string) ([]model.Webhook, error) {
+	return nil, nil
+}
+func (f *fakeStore) UpdateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
+	return wh, nil
+}
+func (f *fakeStore) TouchWebhookTriggered(ctx context.Context, id string, at time.Time) error {
+	return nil
+}
+func (f *fakeStore) DeleteWebhook(ctx context.Context, id string) error { return nil }
+
+func (f *fakeStore) CreateSchedule(ctx context.Context, sc model.Schedule) (model.Schedule, error) {
+	return sc, nil
+}
+func (f *fakeStore) GetSchedule(ctx context.Context, id string) (model.Schedule, error) {
+	return model.Schedule{}, nil
+}
+func (f *fakeStore) ListSchedulesByBot(ctx context.Context, botID string) ([]model.Schedule, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListDueSchedules(ctx context.Context, now time.Time) ([]model.Schedule, error) {
+	return nil, nil
+}
+func (f *fakeStore) UpdateScheduleAfterRun(ctx context.Context, id string, nextRun time.Time, enabled bool) error {
+	return nil
+}
+func (f *fakeStore) CancelSchedule(ctx context.Context, id, botID string) error { return nil }
+
+func (f *fakeStore) CreateSkillSource(ctx context.Context, src model.SkillSource) (model.SkillSource, error) {
+	f.sources[src.ID] = src
+	return src, nil
+}
+func (f *fakeStore) GetSkillSource(ctx context.Context, id string) (model.SkillSource, error) {
+	if s, ok := f.sources[id]; ok {
+		return s, nil
+	}
+	return model.SkillSource{}, os.ErrNotExist
+}
+func (f *fakeStore) ListSkillSources(ctx context.Context, scope, podID string) ([]model.SkillSource, error) {
+	return nil, nil
+}
+func (f *fakeStore) TouchSkillSource(ctx context.Context, id string, at time.Time) error {
+	if s, ok := f.sources[id]; ok {
+		s.UpdatedAt = at
+		f.sources[id] = s
+	}
+	return nil
+}
+func (f *fakeStore) DeleteSkillSource(ctx context.Context, id string) error {
+	delete(f.sources, id)
+	return nil
+}
+func (f *fakeStore) SaveCachedMemory(ctx context.Context, botID, content string) error { return nil }
+func (f *fakeStore) GetCachedMemory(ctx context.Context, botID string) (string, error) {
+	return "", nil
+}
+func (f *fakeStore) SaveCachedPodSkills(ctx context.Context, podID, botName string, skills []model.SkillMeta) error {
+	f.cachedPodSkills[podID+"|"+botName] = skills
+	return nil
+}
+func (f *fakeStore) GetCachedPodSkills(ctx context.Context, podID, botName string) ([]model.SkillMeta, error) {
+	return f.cachedPodSkills[podID+"|"+botName], nil
+}
+
+type fakeSandbox struct {
+	listActive    bool
+	listEntries   []model.SkillFileEntry
+	listErr       error
+	listCalled    bool
+	runBashCalls  []model.BashRequest
+	runBashResult model.BashResult
+}
+
+func (s *fakeSandbox) ListPodSkillFilesIfActive(ctx context.Context, pod model.Pod, botName string) ([]model.SkillFileEntry, bool, error) {
+	s.listCalled = true
+	return s.listEntries, s.listActive, s.listErr
+}
+
+func (s *fakeSandbox) RunBash(ctx context.Context, req model.BashRequest) (model.BashResult, error) {
+	s.runBashCalls = append(s.runBashCalls, req)
+	return s.runBashResult, nil
+}
+
+func (s *fakeSandbox) EnsurePodResources(ctx context.Context, pod model.Pod) error { return nil }
+func (s *fakeSandbox) ManageProcess(ctx context.Context, pod model.Pod, action, procID string, tailLines int) (string, error) {
+	return "", nil
+}
+func (s *fakeSandbox) ReadFile(ctx context.Context, pod model.Pod, path string, startLine, endLine int) (string, error) {
+	return "", nil
+}
+func (s *fakeSandbox) WriteFile(ctx context.Context, pod model.Pod, path, content string) error {
+	return nil
+}
+func (s *fakeSandbox) EditFile(ctx context.Context, pod model.Pod, path, target, replacement string) error {
+	return nil
+}
+func (s *fakeSandbox) ReadRawFileIfActive(ctx context.Context, pod model.Pod, path string) (string, bool, error) {
+	return "", false, nil
+}
+func (s *fakeSandbox) PodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	return model.PodVMStatus{}, nil
+}
+func (s *fakeSandbox) ResetPodVM(ctx context.Context, pod model.Pod) error { return nil }
+func (s *fakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
+	return nil
+}
+func (s *fakeSandbox) BeginTurn(podID string)                           {}
+func (s *fakeSandbox) EndTurn(podID string)                             {}
+func (s *fakeSandbox) SetExitCallback(fn func(model.ProcessExitNotice)) {}
+func (s *fakeSandbox) StartReaper(ctx context.Context)                  {}

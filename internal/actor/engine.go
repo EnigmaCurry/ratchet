@@ -1,0 +1,442 @@
+package actor
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/google/uuid"
+	"github.com/robfig/cron/v3"
+)
+
+// Deps bundles every dependency the actor Engine programs against. All of them
+// are interfaces from internal/model (or the plain config.Config value), so the
+// Engine never reaches into another package's concrete implementation.
+type Deps struct {
+	Cfg       config.Config
+	Store     model.Store
+	Sandbox   model.SandboxManager
+	LLM       model.LLMClient
+	Searcher  model.WebSearcher
+	Fetcher   model.WebFetcher
+	Skills    model.SkillManager
+	Blobs     model.BlobSpiller
+	Compactor model.ContextCompactor
+	Hub       model.EventBroadcaster
+}
+
+// Engine is the pod-scoped bot actor runner. It lazily spawns at most one turn
+// goroutine per bot, drains the durable mailbox, and runs LLM/tool turns.
+type Engine struct {
+	deps    Deps
+	mu      sync.Mutex
+	running map[string]bool               // botID -> a turn goroutine is active
+	cancels map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
+	baseCtx context.Context
+	wg      sync.WaitGroup
+	started bool
+}
+
+// NewEngine builds an Engine from its dependencies.
+func NewEngine(deps Deps) *Engine {
+	return &Engine{
+		deps:    deps,
+		running: make(map[string]bool),
+		cancels: make(map[string]context.CancelFunc),
+		baseCtx: context.Background(),
+	}
+}
+
+// Start registers the sandbox exit callback, resumes any bots with pending
+// mailbox events, and launches the schedule ticker. It returns immediately;
+// cancellation of ctx stops the background loops.
+func (e *Engine) Start(ctx context.Context) error {
+	e.mu.Lock()
+	if e.started {
+		e.mu.Unlock()
+		return nil
+	}
+	e.started = true
+	e.baseCtx = ctx
+	e.mu.Unlock()
+
+	e.deps.Sandbox.SetExitCallback(e.handleProcessExit)
+
+	e.wg.Add(1)
+	go e.scheduleLoop(ctx)
+
+	if ids, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err == nil {
+		for _, id := range ids {
+			e.wake(id)
+		}
+	}
+	return nil
+}
+
+// scheduleLoop wakes due one-shot timers and cron schedules every second.
+func (e *Engine) scheduleLoop(ctx context.Context) {
+	defer e.wg.Done()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			e.tickSchedules(ctx, now)
+		}
+	}
+}
+
+func (e *Engine) tickSchedules(ctx context.Context, now time.Time) {
+	due, err := e.deps.Store.ListDueSchedules(ctx, now)
+	if err != nil {
+		return
+	}
+	for _, sc := range due {
+		var nextRun time.Time
+		enabled := sc.Enabled
+		switch sc.Kind {
+		case "cron":
+			sched, perr := cron.ParseStandard(sc.Spec)
+			if perr != nil {
+				enabled = false
+			} else {
+				nextRun = sched.Next(now)
+			}
+		default: // "once": fire exactly once, then disable.
+			enabled = false
+		}
+		if err := e.enqueueTimerEvent(ctx, sc); err == nil {
+			_ = e.deps.Store.UpdateScheduleAfterRun(ctx, sc.ID, nextRun, enabled)
+		}
+	}
+}
+
+// enqueueTimerEvent delivers a timer_event wakeup for a due schedule.
+func (e *Engine) enqueueTimerEvent(ctx context.Context, sc model.Schedule) error {
+	bot, err := e.deps.Store.GetBot(ctx, sc.BotID)
+	if err != nil {
+		return err
+	}
+	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return err
+	}
+	_, _, err = e.deliver(ctx, pod, bot, deliverSpec{
+		eventType: model.EventTimer,
+		content:   sc.Prompt,
+		sender:    "timer",
+		hopCount:  0,
+		chainID:   newChainID(),
+	})
+	return err
+}
+
+// handleProcessExit is registered as the SandboxManager exit callback. It
+// enqueues a process_event wakeup in the owning bot's mailbox and wakes it.
+func (e *Engine) handleProcessExit(n model.ProcessExitNotice) {
+	ctx := context.Background()
+	bot, err := e.deps.Store.GetBot(ctx, n.BotID)
+	if err != nil {
+		return
+	}
+	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return
+	}
+	content := fmt.Sprintf("Background process %s (%s) exited with code %d.\nLog path: %s\n%s",
+		n.ProcID, n.Command, n.ExitCode, n.LogPath, strings.TrimSpace(n.TailOutput))
+	_, _, _ = e.deliver(ctx, pod, bot, deliverSpec{
+		eventType:     model.EventProcessExit,
+		content:       content,
+		sender:        "process:" + n.ProcID,
+		senderPodID:   pod.ID,
+		senderPodSlug: pod.Slug,
+		hopCount:      0,
+		chainID:       newChainID(),
+	})
+}
+
+// deliver is the single, consistent inbound path: it formats the XML envelope,
+// appends the user-role Message (so the transcript and prompt are byte-stable),
+// broadcasts message_created, enqueues the mailbox event marked already
+// appended, and wakes the bot. Returns the persisted Message and MailboxEvent.
+func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec deliverSpec) (model.Message, model.MailboxEvent, error) {
+	now := time.Now().UTC()
+	env := formatEnvelope(spec.eventType, pod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, spec.hopCount, e.maxHops(), now, spec.content)
+
+	msg := model.Message{
+		BotID:         bot.ID,
+		PodID:         pod.ID,
+		Role:          "user",
+		EventType:     spec.eventType,
+		Sender:        spec.sender,
+		SenderPodID:   spec.senderPodID,
+		SenderPodSlug: spec.senderPodSlug,
+		ChainID:       spec.chainID,
+		HopCount:      spec.hopCount,
+		Content:       env,
+		CreatedAt:     now,
+	}
+	saved, err := e.deps.Store.AppendMessage(ctx, msg)
+	if err != nil {
+		return model.Message{}, model.MailboxEvent{}, err
+	}
+	e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+
+	payload, _ := json.Marshal(inboxPayload{
+		Content:         env,
+		Sender:          spec.sender,
+		SenderPodID:     spec.senderPodID,
+		SenderPodSlug:   spec.senderPodSlug,
+		Authority:       spec.authority,
+		Privileged:      spec.privileged,
+		AlreadyAppended: true,
+	})
+	mb := model.MailboxEvent{
+		BotID:       bot.ID,
+		PodID:       pod.ID,
+		SenderPodID: spec.senderPodID,
+		EventType:   spec.eventType,
+		Payload:     payload,
+		ChainID:     spec.chainID,
+		HopCount:    spec.hopCount,
+		Status:      model.MailboxPending,
+		CreatedAt:   now,
+	}
+	enqueued, err := e.deps.Store.EnqueueMailbox(ctx, mb)
+	if err != nil {
+		return saved, model.MailboxEvent{}, err
+	}
+	e.wake(bot.ID)
+	return saved, enqueued, nil
+}
+
+// pauseHop enqueues a paused_hop_limit mailbox event without appending the
+// message: it is only materialized (appended + broadcast) once an operator
+// resumes the bot's hops.
+func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot model.Bot, spec deliverSpec, nextHop int) error {
+	now := time.Now().UTC()
+	env := formatEnvelope(spec.eventType, targetPod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, nextHop, e.maxHops(), now, spec.content)
+	payload, _ := json.Marshal(inboxPayload{
+		Content:         env,
+		Sender:          spec.sender,
+		SenderPodID:     spec.senderPodID,
+		SenderPodSlug:   spec.senderPodSlug,
+		Authority:       spec.authority,
+		Privileged:      spec.privileged,
+		AlreadyAppended: false,
+	})
+	mb := model.MailboxEvent{
+		BotID:       targetBot.ID,
+		PodID:       targetPod.ID,
+		SenderPodID: spec.senderPodID,
+		EventType:   spec.eventType,
+		Payload:     payload,
+		ChainID:     spec.chainID,
+		HopCount:    nextHop,
+		Status:      model.MailboxPausedHopLimit,
+		CreatedAt:   now,
+	}
+	if _, err := e.deps.Store.EnqueueMailbox(ctx, mb); err != nil {
+		return err
+	}
+	e.setState(ctx, targetPod.ID, targetBot.ID, model.BotStatePausedHops, "")
+	return nil
+}
+
+// SendUserMessage records and delivers a human user_message with a fresh chain
+// (hop_count = 0), wakes the bot (or injects mid-turn), and returns the
+// persisted Message synchronously.
+func (e *Engine) SendUserMessage(ctx context.Context, botID, sender, content string) (model.Message, error) {
+	bot, err := e.deps.Store.GetBot(ctx, botID)
+	if err != nil {
+		return model.Message{}, err
+	}
+	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return model.Message{}, err
+	}
+	msg, _, err := e.deliver(ctx, pod, bot, deliverSpec{
+		eventType: model.EventUserMessage,
+		content:   content,
+		sender:    sender,
+		hopCount:  0,
+		chainID:   newChainID(),
+	})
+	return msg, err
+}
+
+// TriggerWebhook renders the webhook prompt template, enqueues a webhook_event
+// with a fresh chain, touches the webhook trigger time, wakes the target bot,
+// and returns the enqueued mailbox event ID.
+func (e *Engine) TriggerWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody string) (string, error) {
+	bot, err := e.deps.Store.GetBot(ctx, wh.TargetBotID)
+	if err != nil {
+		return "", err
+	}
+	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return "", err
+	}
+	_, mb, err := e.deliver(ctx, pod, bot, deliverSpec{
+		eventType: model.EventWebhook,
+		content:   renderWebhookPrompt(wh.PromptTemplate, rawBody),
+		sender:    wh.Slug,
+		hopCount:  0,
+		chainID:   newChainID(),
+	})
+	if err != nil {
+		return "", err
+	}
+	_ = e.deps.Store.TouchWebhookTriggered(ctx, wh.ID, time.Now())
+	return mb.ID, nil
+}
+
+// StopBot cancels the in-flight turn for botID (aborting the upstream LLM
+// stream / tool call) and transitions the bot back to sleeping.
+func (e *Engine) StopBot(botID string) bool {
+	e.mu.Lock()
+	cancel := e.cancels[botID]
+	e.mu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+
+	podID := ""
+	if bot, err := e.deps.Store.GetBot(context.Background(), botID); err == nil {
+		podID = bot.PodID
+	}
+	e.setState(context.Background(), podID, botID, model.BotStateSleeping, "")
+	return true
+}
+
+// ResumeBotHops resumes paused_hop_limit mailbox events for botID and wakes it.
+func (e *Engine) ResumeBotHops(ctx context.Context, botID string) (int, error) {
+	n, err := e.deps.Store.ResumePausedMailbox(ctx, botID)
+	if err != nil {
+		return 0, err
+	}
+	if n > 0 {
+		podID := ""
+		if bot, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
+			podID = bot.PodID
+		}
+		e.setState(ctx, podID, botID, model.BotStateSleeping, "")
+		e.wake(botID)
+	}
+	return n, nil
+}
+
+// CompactBot runs a manual compaction for botID and broadcasts checkpoint_created.
+func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoint, error) {
+	bot, err := e.deps.Store.GetBot(ctx, botID)
+	if err != nil {
+		return nil, err
+	}
+	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return nil, err
+	}
+	if e.deps.Compactor == nil {
+		return nil, fmt.Errorf("compactor unavailable")
+	}
+	e.setState(ctx, pod.ID, bot.ID, model.BotStateCompacting, "")
+	prefix, err := e.buildSystemPrefix(ctx, pod, bot)
+	if err != nil {
+		return nil, err
+	}
+	cp, err := e.deps.Compactor.Compact(ctx, pod, bot, prefix)
+	if err != nil {
+		return nil, err
+	}
+	if cp != nil {
+		_ = e.deps.Store.SetBotActiveCheckpoint(ctx, botID, cp.ID)
+		e.publish(model.SSEEvent{Type: "checkpoint_created", PodID: pod.ID, BotID: bot.ID, Payload: *cp})
+	}
+	return cp, nil
+}
+
+// wake spawns a turn goroutine for botID if none is already running. The
+// running flag and the actor's final mailbox re-check share the engine mutex so
+// an event enqueued immediately before wake() is never stranded.
+func (e *Engine) wake(botID string) {
+	e.mu.Lock()
+	if e.running[botID] {
+		e.mu.Unlock()
+		return
+	}
+	e.running[botID] = true
+	e.mu.Unlock()
+
+	e.wg.Add(1)
+	go e.runActorLoop(botID)
+}
+
+func (e *Engine) setState(ctx context.Context, podID, botID, state, activity string) {
+	_ = e.deps.Store.UpdateBotState(ctx, botID, state)
+	e.publish(model.SSEEvent{
+		Type:    "bot_state",
+		PodID:   podID,
+		BotID:   botID,
+		Payload: botStatePayload{State: state, Activity: activity, CurrentActivity: activity},
+	})
+}
+
+func (e *Engine) publish(ev model.SSEEvent) {
+	if e.deps.Hub != nil {
+		e.deps.Hub.Publish(ev)
+	}
+}
+
+func (e *Engine) maxHops() int {
+	if e.deps.Cfg.MaxBotHops <= 0 {
+		return 12
+	}
+	return e.deps.Cfg.MaxBotHops
+}
+
+func newChainID() string {
+	return uuid.NewString()
+}
+
+// renderWebhookPrompt substitutes {{payload}} / {{body}} when present, else
+// appends the raw JSON body.
+func renderWebhookPrompt(template, rawBody string) string {
+	if strings.Contains(template, "{{payload}}") || strings.Contains(template, "{{body}}") {
+		out := strings.ReplaceAll(template, "{{payload}}", rawBody)
+		return strings.ReplaceAll(out, "{{body}}", rawBody)
+	}
+	return strings.TrimSpace(template) + "\n\n" + rawBody
+}
+
+// deliverSpec describes one inbound event for the single deliver path.
+type deliverSpec struct {
+	eventType     string
+	content       string
+	sender        string
+	senderPodID   string
+	senderPodSlug string
+	authority     string
+	privileged    bool
+	hopCount      int
+	chainID       string
+}
+
+// inboxPayload is the JSON body of a mailbox event's Payload.
+type inboxPayload struct {
+	Content         string `json:"content"`
+	Sender          string `json:"sender,omitempty"`
+	SenderPodID     string `json:"sender_pod_id,omitempty"`
+	SenderPodSlug   string `json:"sender_pod_slug,omitempty"`
+	Authority       string `json:"authority,omitempty"`
+	Privileged      bool   `json:"privileged,omitempty"`
+	AlreadyAppended bool   `json:"already_appended,omitempty"`
+}

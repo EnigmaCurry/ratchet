@@ -1,0 +1,112 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/actor"
+	"github.com/EnigmaCurry/ratchet/internal/auth"
+	"github.com/EnigmaCurry/ratchet/internal/compaction"
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/llm"
+	"github.com/EnigmaCurry/ratchet/internal/sandbox"
+	"github.com/EnigmaCurry/ratchet/internal/server"
+	"github.com/EnigmaCurry/ratchet/internal/skills"
+	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/ui"
+	"github.com/EnigmaCurry/ratchet/internal/web"
+)
+
+func main() {
+	cfg := config.FromEnv()
+
+	for _, dir := range []string{cfg.DataDir, cfg.BlobsDir, cfg.GlobalSkillsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Fatalf("ratchet: create data dir %q: %v", dir, err)
+		}
+	}
+
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		log.Fatalf("ratchet: open store %q: %v", cfg.DBPath, err)
+	}
+	defer st.Close()
+
+	sb, err := sandbox.NewManager(cfg)
+	if err != nil {
+		log.Fatalf("ratchet: init sandbox manager (%s): %v", cfg.DockerHost, err)
+	}
+
+	llmClient := llm.NewClient(
+		cfg.LLMBaseURL,
+		cfg.LLMAPIKey,
+		cfg.LLMDefaultModel,
+		cfg.LLMMaxConcurrent,
+		cfg.LLMMaxTokens,
+	)
+
+	searcher := web.NewSearcher(cfg.SearXNGURL, cfg.SearXNGAuthHeader, nil)
+	fetcher := web.NewFetcher(cfg.AllowPrivateFetch)
+	skillMgr := skills.NewManager(cfg.GlobalSkillsDir, st, sb)
+	blobStore := compaction.NewBlobStore(cfg.BlobsDir, cfg.BlobSpillBytes)
+	compactor := compaction.NewCompactor(st, llmClient, cfg.CompactHighPct, cfg.CompactLowPct, cfg.DefaultContextTokens)
+	hub := actor.NewEventHub()
+
+	engine := actor.NewEngine(actor.Deps{
+		Cfg:       cfg,
+		Store:     st,
+		Sandbox:   sb,
+		LLM:       llmClient,
+		Searcher:  searcher,
+		Fetcher:   fetcher,
+		Skills:    skillMgr,
+		Blobs:     blobStore,
+		Compactor: compactor,
+		Hub:       hub,
+	})
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	sb.StartReaper(ctx)
+	if err := engine.Start(ctx); err != nil {
+		log.Fatalf("ratchet: start actor engine: %v", err)
+	}
+
+	httpSrv := &http.Server{
+		Addr: cfg.ListenAddr,
+		Handler: server.New(server.Deps{
+			Cfg:             cfg,
+			Store:           st,
+			Sandbox:         sb,
+			Skills:          skillMgr,
+			Hub:             hub,
+			Actor:           engine,
+			SearXNGEnabled:  searcher.Enabled(),
+			AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, cfg.DevUser),
+			UserFromContext: auth.UserFromContext,
+			VerifyWebhook:   auth.VerifyWebhook,
+			UIHandler:       ui.Handler(),
+		}),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+	}()
+
+	log.Printf("ratchet control plane listening on %s (docker=%s, llm=%s, model=%s, searxng=%v, dev_user=%v)",
+		cfg.ListenAddr, cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), cfg.DevUser != "")
+	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("ratchet: http server error: %v", err)
+	}
+}

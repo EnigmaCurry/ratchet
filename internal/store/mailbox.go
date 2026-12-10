@@ -1,0 +1,198 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+const mailboxColumns = `id, bot_id, pod_id, sender_pod_id, event_type, payload_json, chain_id, hop_count, status, created_at`
+
+func scanMailbox(sc rowScanner, ev *model.MailboxEvent) error {
+	var senderPodID sql.NullString
+	var payload string
+	var createdAt int64
+	if err := sc.Scan(
+		&ev.ID, &ev.BotID, &ev.PodID, &senderPodID, &ev.EventType, &payload,
+		&ev.ChainID, &ev.HopCount, &ev.Status, &createdAt,
+	); err != nil {
+		return err
+	}
+	ev.SenderPodID = senderPodID.String
+	if payload == "" {
+		ev.Payload = json.RawMessage("{}")
+	} else {
+		ev.Payload = json.RawMessage(payload)
+	}
+	ev.CreatedAt = fromNanos(createdAt)
+	return nil
+}
+
+// EnqueueMailbox appends a mailbox wakeup event.
+func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent) (model.MailboxEvent, error) {
+	if ev.ID == "" {
+		ev.ID = newUUID()
+	}
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = nowUTC()
+	}
+	if ev.Status == "" {
+		ev.Status = model.MailboxPending
+	}
+	payload := ev.Payload
+	if len(payload) == 0 {
+		payload = json.RawMessage("{}")
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO mailbox_events (`+mailboxColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		ev.ID, ev.BotID, ev.PodID, nullableString(ev.SenderPodID), ev.EventType,
+		string(payload), ev.ChainID, ev.HopCount, ev.Status, toNanos(ev.CreatedAt),
+	)
+	if err != nil {
+		return model.MailboxEvent{}, err
+	}
+	return ev, nil
+}
+
+// ClaimNextMailbox atomically claims the oldest pending event for botID,
+// marking it processing. Returns (nil, nil) when none are pending.
+func (s *SQLiteStore) ClaimNextMailbox(ctx context.Context, botID string) (*model.MailboxEvent, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	row := tx.QueryRowContext(ctx,
+		`SELECT `+mailboxColumns+` FROM mailbox_events WHERE bot_id = ? AND status = ? ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+		botID, model.MailboxPending,
+	)
+	var ev model.MailboxEvent
+	if err := scanMailbox(row, &ev); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE mailbox_events SET status = ? WHERE id = ?`, model.MailboxProcessing, ev.ID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	ev.Status = model.MailboxProcessing
+	return &ev, nil
+}
+
+// DrainPendingMailbox atomically claims all pending events for botID in FIFO
+// order, marking them processing, and returns them.
+func (s *SQLiteStore) DrainPendingMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT `+mailboxColumns+` FROM mailbox_events WHERE bot_id = ? AND status = ? ORDER BY created_at ASC, rowid ASC`,
+		botID, model.MailboxPending,
+	)
+	if err != nil {
+		return nil, err
+	}
+	events := []model.MailboxEvent{}
+	for rows.Next() {
+		var ev model.MailboxEvent
+		if err := scanMailbox(rows, &ev); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ev.Status = model.MailboxProcessing
+		events = append(events, ev)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE mailbox_events SET status = ? WHERE bot_id = ? AND status = ?`,
+		model.MailboxProcessing, botID, model.MailboxPending,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
+// UpdateMailboxStatus sets a mailbox event's status.
+func (s *SQLiteStore) UpdateMailboxStatus(ctx context.Context, id, status string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE mailbox_events SET status = ? WHERE id = ?`, status, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListPausedMailbox returns a bot's paused_hop_limit events in FIFO order.
+func (s *SQLiteStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+mailboxColumns+` FROM mailbox_events WHERE bot_id = ? AND status = ? ORDER BY created_at ASC, rowid ASC`,
+		botID, model.MailboxPausedHopLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	events := []model.MailboxEvent{}
+	for rows.Next() {
+		var ev model.MailboxEvent
+		if err := scanMailbox(rows, &ev); err != nil {
+			return nil, err
+		}
+		events = append(events, ev)
+	}
+	return events, rows.Err()
+}
+
+// ResumePausedMailbox moves a bot's paused_hop_limit events back to pending and
+// resets their hop_count, returning the number updated.
+func (s *SQLiteStore) ResumePausedMailbox(ctx context.Context, botID string) (int, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE mailbox_events SET status = ?, hop_count = 0 WHERE bot_id = ? AND status = ?`,
+		model.MailboxPending, botID, model.MailboxPausedHopLimit,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
+// ListBotsWithPendingMailbox returns distinct bot IDs with pending events.
+func (s *SQLiteStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT bot_id FROM mailbox_events WHERE status = ?`, model.MailboxPending)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}

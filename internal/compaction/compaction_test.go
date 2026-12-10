@@ -1,0 +1,429 @@
+package compaction
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+func TestMaybeSpillSmallPassesThrough(t *testing.T) {
+	b := NewBlobStore(t.TempDir(), 12*1024)
+	small := "small output"
+	out, blobID, err := b.MaybeSpill("pod1", small)
+	if err != nil {
+		t.Fatalf("MaybeSpill: %v", err)
+	}
+	if out != small || blobID != "" {
+		t.Fatalf("got out=%q blobID=%q", out, blobID)
+	}
+}
+
+func TestMaybeSpillLarge(t *testing.T) {
+	dir := t.TempDir()
+	b := NewBlobStore(dir, 12*1024)
+
+	big := strings.Repeat("A", 13*1024) // > 12 KB threshold
+	out, blobID, err := b.MaybeSpill("pod1", big)
+	if err != nil {
+		t.Fatalf("MaybeSpill: %v", err)
+	}
+	if blobID == "" {
+		t.Fatal("expected non-empty blob ID")
+	}
+	if !strings.Contains(out, "Spilled full output") {
+		t.Fatalf("missing spill pointer: %q", out)
+	}
+	if !strings.Contains(out, "/data/blobs/pod1/"+blobID+".txt") {
+		t.Fatalf("missing blob path in pointer: %q", out)
+	}
+	if !strings.HasPrefix(out, strings.Repeat("A", spillHeadBytes)) {
+		t.Fatal("missing head bytes")
+	}
+	if !strings.HasSuffix(out, strings.Repeat("A", spillTailBytes)) {
+		t.Fatal("missing tail bytes")
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "pod1", blobID+".txt"))
+	if err != nil {
+		t.Fatalf("blob file: %v", err)
+	}
+	if string(data) != big {
+		t.Fatal("blob content mismatch")
+	}
+}
+
+func TestReadBlobLineNumbering(t *testing.T) {
+	b := NewBlobStore(t.TempDir(), 5)
+	content := "line1\nline2\nline3\nline4"
+	_, blobID, err := b.MaybeSpill("pod1", content)
+	if err != nil {
+		t.Fatalf("MaybeSpill: %v", err)
+	}
+
+	got, err := b.ReadBlob("pod1", blobID, 2, 3)
+	if err != nil {
+		t.Fatalf("ReadBlob: %v", err)
+	}
+	if want := "2: line2\n3: line3\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	// Accepting the ".txt" suffix.
+	got2, err := b.ReadBlob("pod1", blobID+".txt", 1, 1)
+	if err != nil {
+		t.Fatalf("ReadBlob with suffix: %v", err)
+	}
+	if got2 != "1: line1\n" {
+		t.Fatalf("got %q", got2)
+	}
+
+	// Out-of-range start returns empty.
+	got3, err := b.ReadBlob("pod1", blobID, 100, 200)
+	if err != nil {
+		t.Fatalf("ReadBlob out-of-range: %v", err)
+	}
+	if got3 != "" {
+		t.Fatalf("expected empty, got %q", got3)
+	}
+}
+
+func TestReadBlobACLRejection(t *testing.T) {
+	b := NewBlobStore(t.TempDir(), 5)
+	_, blobID, _ := b.MaybeSpill("pod1", "content that exceeds threshold")
+
+	cases := []struct {
+		name   string
+		podID  string
+		blobID string
+	}{
+		{"traversal blob", "pod1", "../pod1/" + blobID},
+		{"dotdot blob", "pod1", ".."},
+		{"traversal pod", "../etc", blobID},
+		{"separator pod", "a/b", blobID},
+		{"empty pod", "", blobID},
+		{"empty blob", "pod1", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := b.ReadBlob(tc.podID, tc.blobID, 1, -1); err == nil {
+				t.Fatalf("expected rejection for podID=%q blobID=%q", tc.podID, tc.blobID)
+			}
+		})
+	}
+
+	// Cross-pod: a blob owned by pod1 is not readable from pod2.
+	if _, err := b.ReadBlob("pod2", blobID, 1, -1); err == nil {
+		t.Fatal("expected cross-pod read to fail")
+	}
+}
+
+func TestBuildPromptMessagesStripsReasoning(t *testing.T) {
+	c := NewCompactor(nil, nil, 75, 35, 32768)
+	checkpoint := &model.Checkpoint{CoveredThroughSeq: 5, SummaryMarkdown: "summary here"}
+	recent := []model.Message{
+		{Seq: 4, Role: "user", Content: "old skipped"},
+		{Seq: 6, Role: "user", Content: "hi"},
+		{Seq: 7, Role: "assistant", Content: "answer", ReasoningContent: "secret reasoning", ToolCalls: []model.ToolCall{{ID: "tc1", Function: model.ToolCallFunction{Name: "bash", Arguments: "{}"}}}},
+		{Seq: 8, Role: "tool", Content: "result", ToolCallID: "tc1"},
+	}
+
+	msgs := c.BuildPromptMessages("SYSTEM", checkpoint, recent)
+	if len(msgs) != 5 {
+		t.Fatalf("len = %d, want 5", len(msgs))
+	}
+	if msgs[0].Role != "system" || msgs[0].Content != "SYSTEM" {
+		t.Fatalf("msgs[0] = %+v", msgs[0])
+	}
+	if !strings.Contains(msgs[1].Content, "[Compacted History Checkpoint through seq 5]") {
+		t.Fatalf("checkpoint marker missing: %q", msgs[1].Content)
+	}
+	if msgs[2].Content != "hi" {
+		t.Fatalf("msgs[2] = %+v", msgs[2])
+	}
+	// Assistant reasoning stripped, tool calls preserved.
+	if msgs[3].ReasoningContent != "" {
+		t.Fatalf("assistant reasoning not stripped: %q", msgs[3].ReasoningContent)
+	}
+	if len(msgs[3].ToolCalls) != 1 || msgs[3].ToolCalls[0].ID != "tc1" {
+		t.Fatalf("tool calls not preserved: %+v", msgs[3].ToolCalls)
+	}
+	if msgs[4].ToolCallID != "tc1" || msgs[4].Content != "result" {
+		t.Fatalf("tool result not preserved: %+v", msgs[4])
+	}
+}
+
+func TestChooseSplitToolCallBoundary(t *testing.T) {
+	c := NewCompactor(nil, nil, 75, 35, 32768)
+	msgs := []model.Message{
+		{Seq: 1, Role: "user", Content: strings.Repeat("a", 100)},
+		{Seq: 2, Role: "assistant", Content: strings.Repeat("b", 100), ToolCalls: []model.ToolCall{{Function: model.ToolCallFunction{Name: "bash"}}}},
+		{Seq: 3, Role: "tool", Content: strings.Repeat("c", 100)},
+		{Seq: 4, Role: "assistant", Content: strings.Repeat("d", 100)},
+		{Seq: 5, Role: "user", Content: strings.Repeat("e", 100)},
+	}
+
+	split := chooseSplit(msgs, 60, c.estimateMessage)
+	if split != 3 {
+		t.Fatalf("split = %d, want 3", split)
+	}
+	// The boundary must never land on a tool message (which would orphan it
+	// from its preceding assistant tool call).
+	if split < len(msgs) && msgs[split].Role == "tool" {
+		t.Fatalf("split lands on a tool message at index %d", split)
+	}
+	// seq 2 (assistant w/ toolcalls) and seq 3 (tool result) are both before
+	// the split, so they stay together in the summarized prefix.
+	if split != 3 {
+		t.Fatalf("expected assistant(seq2)+tool(seq3) together before split")
+	}
+}
+
+func TestShouldCompact(t *testing.T) {
+	c := NewCompactor(nil, nil, 75, 35, 400)
+	bot := model.Bot{ContextWindow: 400}
+	recent := []model.Message{
+		{Seq: 1, Role: "user", Content: strings.Repeat("a", 100)},
+		{Seq: 2, Role: "assistant", Content: strings.Repeat("b", 100)},
+		{Seq: 3, Role: "user", Content: strings.Repeat("c", 100)},
+		{Seq: 4, Role: "assistant", Content: strings.Repeat("d", 100)},
+	}
+	if c.ShouldCompact(bot, nil, recent, "") {
+		t.Fatal("should not compact below high watermark")
+	}
+	bigSystem := strings.Repeat("x", 2000) // ~500 tokens
+	if !c.ShouldCompact(bot, nil, recent, bigSystem) {
+		t.Fatal("should compact above high watermark")
+	}
+	// Fewer than 4 recent messages must not compact regardless of size.
+	if c.ShouldCompact(bot, nil, recent[:3], bigSystem) {
+		t.Fatal("should not compact with <4 messages")
+	}
+}
+
+func TestCompactFlow(t *testing.T) {
+	store := newFakeStore()
+	for i := 1; i <= 10; i++ {
+		store.messages = append(store.messages, model.Message{
+			Seq:     int64(i),
+			BotID:   "b1",
+			Role:    "user",
+			Content: "msg " + strings.Repeat("z", 50),
+		})
+	}
+	llm := &fakeLLM{summary: "## Objectives\ncompact summary"}
+	c := NewCompactor(store, llm, 75, 35, 400)
+
+	bot := model.Bot{ID: "b1", Name: "coder", ContextWindow: 400, Model: "test-model"}
+	cp, err := c.Compact(context.Background(), model.Pod{ID: "p1"}, bot, "system")
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if cp == nil {
+		t.Fatal("nil checkpoint")
+	}
+	if cp.SummaryMarkdown != "## Objectives\ncompact summary" {
+		t.Fatalf("summary = %q", cp.SummaryMarkdown)
+	}
+	if cp.CoveredThroughSeq < 1 || cp.CoveredThroughSeq >= 10 {
+		t.Fatalf("covered seq = %d", cp.CoveredThroughSeq)
+	}
+	if cp.BotID != "b1" || cp.TokenEstimate == 0 {
+		t.Fatalf("checkpoint = %+v", cp)
+	}
+	if !store.setActiveCalled || store.activeCheckpointID != cp.ID {
+		t.Fatalf("active checkpoint not set: called=%v id=%q", store.setActiveCalled, store.activeCheckpointID)
+	}
+	if llm.lastReq.Priority != model.PriorityCompaction {
+		t.Fatalf("priority = %v, want PriorityCompaction", llm.lastReq.Priority)
+	}
+	if llm.lastReq.Model != "test-model" {
+		t.Fatalf("model = %q", llm.lastReq.Model)
+	}
+	if !strings.Contains(llm.lastReq.Messages[0].Content, "## Pod Workspace & Infra State") {
+		t.Fatalf("summary prompt missing required sections: %q", llm.lastReq.Messages[0].Content)
+	}
+}
+
+// ---- fakes ----
+
+func newFakeStore() *fakeStore {
+	return &fakeStore{checkpoints: map[string]model.Checkpoint{}}
+}
+
+type fakeStore struct {
+	messages           []model.Message
+	checkpoints        map[string]model.Checkpoint
+	activeCheckpointID string
+	setActiveCalled    bool
+}
+
+func (f *fakeStore) ListMessagesAfterSeq(ctx context.Context, botID string, afterSeq int64) ([]model.Message, error) {
+	var out []model.Message
+	for _, m := range f.messages {
+		if m.BotID == botID && m.Seq > afterSeq {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) CreateCheckpoint(ctx context.Context, cp model.Checkpoint) (model.Checkpoint, error) {
+	f.checkpoints[cp.ID] = cp
+	return cp, nil
+}
+
+func (f *fakeStore) GetCheckpoint(ctx context.Context, id string) (model.Checkpoint, error) {
+	if cp, ok := f.checkpoints[id]; ok {
+		return cp, nil
+	}
+	return model.Checkpoint{}, os.ErrNotExist
+}
+
+func (f *fakeStore) SetBotActiveCheckpoint(ctx context.Context, botID, checkpointID string) error {
+	f.activeCheckpointID = checkpointID
+	f.setActiveCalled = true
+	return nil
+}
+
+type fakeLLM struct {
+	summary string
+	lastReq model.ChatRequest
+}
+
+func (f *fakeLLM) CompleteStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
+	f.lastReq = req
+	onDelta(model.StreamDelta{ContentDelta: f.summary})
+	return model.ChatResponse{Content: f.summary}, nil
+}
+
+// ---- remaining Store interface stubs ----
+
+func (f *fakeStore) Close() error { return nil }
+func (f *fakeStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, error) {
+	return pod, nil
+}
+func (f *fakeStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
+	return model.Pod{}, nil
+}
+func (f *fakeStore) GetPodBySlug(ctx context.Context, slug string) (model.Pod, error) {
+	return model.Pod{}, nil
+}
+func (f *fakeStore) ListPods(ctx context.Context) ([]model.Pod, error) { return nil, nil }
+func (f *fakeStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, error) {
+	return pod, nil
+}
+func (f *fakeStore) DeletePod(ctx context.Context, id string) error { return nil }
+func (f *fakeStore) IsPodPrivilegedActive(podID string) bool        { return false }
+func (f *fakeStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
+	return bot, nil
+}
+func (f *fakeStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) GetBotByPodAndName(ctx context.Context, podID, name string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) ListBotsByPod(ctx context.Context, podID string) ([]model.Bot, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListAllBots(ctx context.Context) ([]model.Bot, error) { return nil, nil }
+func (f *fakeStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
+	return bot, nil
+}
+func (f *fakeStore) UpdateBotState(ctx context.Context, botID, state string) error { return nil }
+func (f *fakeStore) DeleteBot(ctx context.Context, id string) error                { return nil }
+func (f *fakeStore) AppendMessage(ctx context.Context, msg model.Message) (model.Message, error) {
+	return msg, nil
+}
+func (f *fakeStore) ListMessages(ctx context.Context, botID string, beforeSeq int64, limit int) ([]model.Message, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListMessagesRange(ctx context.Context, botID string, startSeq int64, limit int) ([]model.Message, error) {
+	return nil, nil
+}
+func (f *fakeStore) SearchMessagesFTS(ctx context.Context, botID, query string, limit int) ([]model.Message, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListCheckpoints(ctx context.Context, botID string) ([]model.Checkpoint, error) {
+	return nil, nil
+}
+func (f *fakeStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent) (model.MailboxEvent, error) {
+	return ev, nil
+}
+func (f *fakeStore) ClaimNextMailbox(ctx context.Context, botID string) (*model.MailboxEvent, error) {
+	return nil, nil
+}
+func (f *fakeStore) DrainPendingMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	return nil, nil
+}
+func (f *fakeStore) UpdateMailboxStatus(ctx context.Context, id, status string) error { return nil }
+func (f *fakeStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	return nil, nil
+}
+func (f *fakeStore) ResumePausedMailbox(ctx context.Context, botID string) (int, error) {
+	return 0, nil
+}
+func (f *fakeStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string, error) {
+	return nil, nil
+}
+func (f *fakeStore) CreateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
+	return wh, nil
+}
+func (f *fakeStore) GetWebhook(ctx context.Context, id string) (model.Webhook, error) {
+	return model.Webhook{}, nil
+}
+func (f *fakeStore) GetWebhookBySlug(ctx context.Context, slug string) (model.Webhook, error) {
+	return model.Webhook{}, nil
+}
+func (f *fakeStore) ListWebhooksByPod(ctx context.Context, podID string) ([]model.Webhook, error) {
+	return nil, nil
+}
+func (f *fakeStore) UpdateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
+	return wh, nil
+}
+func (f *fakeStore) TouchWebhookTriggered(ctx context.Context, id string, at time.Time) error {
+	return nil
+}
+func (f *fakeStore) DeleteWebhook(ctx context.Context, id string) error { return nil }
+func (f *fakeStore) CreateSchedule(ctx context.Context, sc model.Schedule) (model.Schedule, error) {
+	return sc, nil
+}
+func (f *fakeStore) GetSchedule(ctx context.Context, id string) (model.Schedule, error) {
+	return model.Schedule{}, nil
+}
+func (f *fakeStore) ListSchedulesByBot(ctx context.Context, botID string) ([]model.Schedule, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListDueSchedules(ctx context.Context, now time.Time) ([]model.Schedule, error) {
+	return nil, nil
+}
+func (f *fakeStore) UpdateScheduleAfterRun(ctx context.Context, id string, nextRun time.Time, enabled bool) error {
+	return nil
+}
+func (f *fakeStore) CancelSchedule(ctx context.Context, id, botID string) error { return nil }
+func (f *fakeStore) CreateSkillSource(ctx context.Context, src model.SkillSource) (model.SkillSource, error) {
+	return src, nil
+}
+func (f *fakeStore) GetSkillSource(ctx context.Context, id string) (model.SkillSource, error) {
+	return model.SkillSource{}, nil
+}
+func (f *fakeStore) ListSkillSources(ctx context.Context, scope, podID string) ([]model.SkillSource, error) {
+	return nil, nil
+}
+func (f *fakeStore) TouchSkillSource(ctx context.Context, id string, at time.Time) error { return nil }
+func (f *fakeStore) DeleteSkillSource(ctx context.Context, id string) error              { return nil }
+func (f *fakeStore) SaveCachedMemory(ctx context.Context, botID, content string) error   { return nil }
+func (f *fakeStore) GetCachedMemory(ctx context.Context, botID string) (string, error) {
+	return "", nil
+}
+func (f *fakeStore) SaveCachedPodSkills(ctx context.Context, podID, botName string, skills []model.SkillMeta) error {
+	return nil
+}
+func (f *fakeStore) GetCachedPodSkills(ctx context.Context, podID, botName string) ([]model.SkillMeta, error) {
+	return nil, nil
+}

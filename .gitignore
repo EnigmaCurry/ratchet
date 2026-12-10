@@ -1,0 +1,11 @@
+# Build artifacts & local caches
+bin/
+dist-tmp/
+.gocache/
+.ratchet-data/
+.agent-face.toml
+
+# SQLite database files (WAL / shared-memory sidecars included)
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,1379 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// ---------------------------------------------------------------------------
+// Fake Docker Engine API server
+// ---------------------------------------------------------------------------
+
+type fakeContainer struct {
+	id          string
+	name        string
+	image       string
+	running     bool
+	env         []string
+	workingDir  string
+	cmd         []string
+	networkMode string
+	binds       []string
+	init        bool
+	procs       []*fakeProc
+}
+
+type fakeProc struct {
+	pid      int
+	cmd      string
+	running  bool
+	exitCode int
+}
+
+type fakeExec struct {
+	id        string
+	container *fakeContainer
+	cfg       ExecConfig
+	running   bool
+	exitCode  int
+}
+
+type fakeDocker struct {
+	mu sync.Mutex
+
+	volumes    map[string]bool
+	networks   map[string]map[string]string
+	images     map[string]bool
+	containers map[string]*fakeContainer
+	byID       map[string]*fakeContainer
+	execs      map[string]*fakeExec
+
+	fs         map[string]string
+	dirs       map[string]bool
+	executable map[string]bool
+
+	bootstrapRan map[string]bool
+
+	nextCID int
+	nextEID int
+	nextPID int
+
+	commandHandler func(slug, command string) (output string, exitCode int, duration time.Duration)
+}
+
+func newFakeDocker() *fakeDocker {
+	return &fakeDocker{
+		volumes:      map[string]bool{},
+		networks:     map[string]map[string]string{},
+		images:       map[string]bool{"ratchet-sandbox:latest": true},
+		containers:   map[string]*fakeContainer{},
+		byID:         map[string]*fakeContainer{},
+		execs:        map[string]*fakeExec{},
+		fs:           map[string]string{},
+		dirs:         map[string]bool{},
+		executable:   map[string]bool{},
+		bootstrapRan: map[string]bool{},
+		nextPID:      10,
+	}
+}
+
+func (f *fakeDocker) setFS(path, content string) {
+	f.mu.Lock()
+	f.fs[path] = content
+	f.mu.Unlock()
+}
+
+func (f *fakeDocker) getFS(path string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fs[path]
+}
+
+func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(segs) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	switch segs[0] {
+	case "volumes":
+		f.handleVolumes(w, r, segs)
+	case "networks":
+		f.handleNetworks(w, r, segs)
+	case "images":
+		f.handleImages(w, r, segs)
+	case "containers":
+		f.handleContainers(w, r, segs)
+	case "exec":
+		f.handleExec(w, r, segs)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (f *fakeDocker) handleVolumes(w http.ResponseWriter, r *http.Request, segs []string) {
+	if len(segs) == 2 && segs[1] == "create" && r.Method == http.MethodPost {
+		var body struct {
+			Name string `json:"Name"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		if f.volumes[body.Name] {
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"message":"volume already exists"}`)
+			return
+		}
+		f.volumes[body.Name] = true
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"Name":%q,"Driver":"local"}`, body.Name)
+		return
+	}
+	if len(segs) == 2 && r.Method == http.MethodDelete {
+		f.mu.Lock()
+		delete(f.volumes, segs[1])
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (f *fakeDocker) handleNetworks(w http.ResponseWriter, r *http.Request, segs []string) {
+	if len(segs) == 2 && segs[1] == "create" && r.Method == http.MethodPost {
+		var body struct {
+			Name   string            `json:"Name"`
+			Driver string            `json:"Driver"`
+			Labels map[string]string `json:"Labels"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		if _, ok := f.networks[body.Name]; ok {
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"message":"network exists"}`)
+			return
+		}
+		f.networks[body.Name] = body.Labels
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"Id":"net-%s"}`, body.Name)
+		return
+	}
+	if len(segs) == 2 && r.Method == http.MethodGet {
+		f.mu.Lock()
+		_, ok := f.networks[segs[1]]
+		f.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"network not found"}`)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `{"Name":%q}`, segs[1])
+		return
+	}
+	if len(segs) == 2 && r.Method == http.MethodDelete {
+		f.mu.Lock()
+		delete(f.networks, segs[1])
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (f *fakeDocker) handleImages(w http.ResponseWriter, r *http.Request, segs []string) {
+	if len(segs) == 2 && segs[1] == "create" && r.Method == http.MethodPost {
+		img := r.URL.Query().Get("fromImage")
+		f.mu.Lock()
+		f.images[img] = true
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `{"status":"Pulling %s"}`, img)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (f *fakeDocker) handleContainers(w http.ResponseWriter, r *http.Request, segs []string) {
+	if len(segs) == 2 && segs[1] == "create" && r.Method == http.MethodPost {
+		f.handleContainerCreate(w, r)
+		return
+	}
+	if len(segs) == 2 && r.Method == http.MethodDelete {
+		name := segs[1]
+		f.mu.Lock()
+		if c := f.lookup(name); c != nil {
+			delete(f.containers, c.name)
+			delete(f.byID, c.id)
+		}
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if len(segs) == 3 {
+		name, action := segs[1], segs[2]
+		switch action {
+		case "json":
+			f.handleContainerInspect(w, r, name)
+		case "start":
+			f.handleContainerStart(w, r, name)
+		case "top":
+			f.handleContainerTop(w, r, name)
+		case "exec":
+			f.handleExecCreate(w, r, name)
+		default:
+			http.NotFound(w, r)
+		}
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (f *fakeDocker) lookup(name string) *fakeContainer {
+	if c, ok := f.byID[name]; ok {
+		return c
+	}
+	return f.containers[name]
+}
+
+func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Image      string   `json:"Image"`
+		Env        []string `json:"Env"`
+		WorkingDir string   `json:"WorkingDir"`
+		Cmd        []string `json:"Cmd"`
+		HostConfig struct {
+			Init        bool     `json:"Init"`
+			NetworkMode string   `json:"NetworkMode"`
+			Binds       []string `json:"Binds"`
+		} `json:"HostConfig"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	name := r.URL.Query().Get("name")
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.containers[name]; ok {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"message":"name conflict"}`)
+		return
+	}
+	if !f.images[body.Image] {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = fmt.Fprintf(w, `{"message":"No such image: %s"}`, body.Image)
+		return
+	}
+	id := fmt.Sprintf("cid-%d", f.nextCID)
+	f.nextCID++
+	c := &fakeContainer{
+		id:          id,
+		name:        name,
+		image:       body.Image,
+		env:         body.Env,
+		workingDir:  body.WorkingDir,
+		cmd:         body.Cmd,
+		networkMode: body.HostConfig.NetworkMode,
+		binds:       body.HostConfig.Binds,
+		init:        body.HostConfig.Init,
+	}
+	f.containers[name] = c
+	f.byID[id] = c
+	w.WriteHeader(http.StatusCreated)
+	_, _ = fmt.Fprintf(w, `{"Id":%q}`, id)
+}
+
+func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Request, name string) {
+	f.mu.Lock()
+	c := f.lookup(name)
+	if c == nil {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"No such container"}`)
+		return
+	}
+	id, running, image := c.id, c.running, c.image
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/%s","State":{"Running":%v,"Status":"running"},"Config":{"Image":%q}}`, id, name, running, image)
+}
+
+func (f *fakeDocker) handleContainerStart(w http.ResponseWriter, _ *http.Request, name string) {
+	f.mu.Lock()
+	c := f.lookup(name)
+	if c == nil {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"No such container"}`)
+		return
+	}
+	c.running = true
+	c.procs = []*fakeProc{
+		{pid: 1, cmd: "/usr/bin/tini -- sleep infinity", running: true},
+		{pid: 2, cmd: "sleep infinity", running: true},
+	}
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (f *fakeDocker) handleContainerTop(w http.ResponseWriter, _ *http.Request, name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.lookup(name)
+	if c == nil {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"No such container"}`)
+		return
+	}
+	if !c.running {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"message":"container is not running"}`)
+		return
+	}
+	resp := struct {
+		Titles    []string   `json:"Titles"`
+		Processes [][]string `json:"Processes"`
+	}{Titles: []string{"UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"}}
+	for _, p := range c.procs {
+		resp.Processes = append(resp.Processes, []string{"root", strconv.Itoa(p.pid), "0", "0", "00:00:00", "?", "00:00:00", p.cmd})
+	}
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, containerName string) {
+	var body struct {
+		AttachStdout bool     `json:"AttachStdout"`
+		AttachStderr bool     `json:"AttachStderr"`
+		AttachStdin  bool     `json:"AttachStdin"`
+		Env          []string `json:"Env"`
+		WorkingDir   string   `json:"WorkingDir"`
+		Cmd          []string `json:"Cmd"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	f.mu.Lock()
+	c := f.lookup(containerName)
+	if c == nil {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"No such container"}`)
+		return
+	}
+	id := fmt.Sprintf("eid-%d", f.nextEID)
+	f.nextEID++
+	ex := &fakeExec{
+		id:        id,
+		container: c,
+		cfg: ExecConfig{
+			AttachStdout: body.AttachStdout,
+			AttachStderr: body.AttachStderr,
+			AttachStdin:  body.AttachStdin,
+			Env:          body.Env,
+			WorkingDir:   body.WorkingDir,
+			Cmd:          body.Cmd,
+		},
+		running: true,
+	}
+	f.execs[id] = ex
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusCreated)
+	_, _ = fmt.Fprintf(w, `{"Id":%q}`, id)
+}
+
+func (f *fakeDocker) handleExec(w http.ResponseWriter, r *http.Request, segs []string) {
+	if len(segs) == 3 && segs[2] == "start" && r.Method == http.MethodPost {
+		f.handleExecStart(w, r, segs[1])
+		return
+	}
+	if len(segs) == 3 && segs[2] == "json" && r.Method == http.MethodGet {
+		f.handleExecInspect(w, r, segs[1])
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (f *fakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request, id string) {
+	var cfg struct {
+		Detach bool `json:"Detach"`
+		Tty    bool `json:"Tty"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&cfg)
+
+	f.mu.Lock()
+	ex, ok := f.execs[id]
+	if !ok {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"exec not found"}`)
+		return
+	}
+	c := ex.container
+	f.mu.Unlock()
+
+	if cfg.Detach {
+		f.startDetached(ex, c)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	conn, bufrw, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	_, _ = bufrw.WriteString("HTTP/1.1 101 UPGRADED\r\n")
+	_, _ = bufrw.WriteString("Content-Type: application/vnd.docker.raw-stream\r\n")
+	_, _ = bufrw.WriteString("Connection: Upgrade\r\n")
+	_, _ = bufrw.WriteString("Upgrade: tcp\r\n\r\n")
+	_ = bufrw.Flush()
+
+	var stdin []byte
+	if ex.cfg.AttachStdin {
+		stdin, _ = io.ReadAll(bufrw)
+	}
+
+	stdout, stderr, code := f.run(ex.cfg.Cmd, ex.cfg.Env, stdin, c)
+
+	f.mu.Lock()
+	ex.running = false
+	ex.exitCode = code
+	f.mu.Unlock()
+
+	writeStreamFrame(bufrw, 1, []byte(stdout))
+	writeStreamFrame(bufrw, 2, []byte(stderr))
+	_ = bufrw.Flush()
+}
+
+func (f *fakeDocker) handleExecInspect(w http.ResponseWriter, _ *http.Request, id string) {
+	f.mu.Lock()
+	ex, ok := f.execs[id]
+	if !ok {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"exec not found"}`)
+		return
+	}
+	running, code := ex.running, ex.exitCode
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, `{"ID":%q,"Running":%v,"ExitCode":%d}`, id, running, code)
+}
+
+func (f *fakeDocker) startDetached(ex *fakeExec, c *fakeContainer) {
+	cmd := envGet(ex.cfg.Env, "RATCHET_CMD")
+	logPath := envGet(ex.cfg.Env, "RATCHET_LOG")
+	pidPath := envGet(ex.cfg.Env, "RATCHET_PID")
+	exitPath := envGet(ex.cfg.Env, "RATCHET_EXIT")
+
+	f.mu.Lock()
+	pid := f.nextPID
+	f.nextPID++
+	p := &fakeProc{pid: pid, cmd: cmd, running: true}
+	c.procs = append(c.procs, p)
+	if pidPath != "" {
+		f.fs[pidPath] = strconv.Itoa(pid)
+	}
+	f.mu.Unlock()
+
+	if cmd == "" || logPath == "" {
+		return
+	}
+
+	go func() {
+		output, code, dur := f.commandFor(c.name, cmd)
+		if dur > 0 {
+			time.Sleep(dur)
+		}
+		f.mu.Lock()
+		f.fs[logPath] = output
+		if exitPath != "" {
+			f.fs[exitPath] = strconv.Itoa(code)
+		}
+		p.running = false
+		p.exitCode = code
+		f.mu.Unlock()
+	}()
+}
+
+func (f *fakeDocker) commandFor(containerName, cmd string) (string, int, time.Duration) {
+	if f.commandHandler != nil {
+		slug := strings.TrimPrefix(containerName, "ratchet-pod-")
+		return f.commandHandler(slug, cmd)
+	}
+	return defaultCommand(cmd)
+}
+
+func defaultCommand(cmd string) (string, int, time.Duration) {
+	t := strings.TrimSpace(cmd)
+	switch {
+	case t == "":
+		return "", 0, 0
+	case strings.HasPrefix(t, "exit "):
+		n, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(t, "exit ")))
+		return "", n, 0
+	case strings.HasPrefix(t, "sleep "):
+		n, _ := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(t, "sleep ")), 64)
+		return "", 0, time.Duration(n * float64(time.Second))
+	case strings.HasPrefix(t, "echo "):
+		return strings.TrimPrefix(t, "echo "), 0, 0
+	default:
+		return t, 0, 0
+	}
+}
+
+func (f *fakeDocker) run(cmd []string, env []string, stdin []byte, c *fakeContainer) (stdout, stderr string, exitCode int) {
+	if len(cmd) == 0 {
+		return "", "", 0
+	}
+	switch cmd[0] {
+	case "cat":
+		return f.runCat(cmd)
+	case "tail":
+		return f.runTail(cmd)
+	case "mkdir":
+		f.mu.Lock()
+		for _, a := range cmd[1:] {
+			if a == "-p" {
+				continue
+			}
+			f.dirs[a] = true
+		}
+		f.mu.Unlock()
+		return "", "", 0
+	case "mv":
+		if len(cmd) >= 4 && cmd[1] == "-f" {
+			f.mu.Lock()
+			f.fs[cmd[3]] = f.fs[cmd[2]]
+			delete(f.fs, cmd[2])
+			f.mu.Unlock()
+		} else if len(cmd) >= 3 {
+			f.mu.Lock()
+			f.fs[cmd[2]] = f.fs[cmd[1]]
+			delete(f.fs, cmd[1])
+			f.mu.Unlock()
+		}
+		return "", "", 0
+	case "find":
+		return f.runFind(cmd)
+	case "bash":
+		if len(cmd) >= 3 && cmd[1] == "-c" {
+			return f.runBash(cmd[2])
+		}
+		return "", "bash: bad invocation", 127
+	case "sh":
+		if len(cmd) >= 3 && cmd[1] == "-c" {
+			return f.runSh(cmd, stdin, c)
+		}
+		return "", "sh: bad invocation", 127
+	default:
+		return "", fmt.Sprintf("%s: command not found", cmd[0]), 127
+	}
+}
+
+func (f *fakeDocker) runCat(cmd []string) (string, string, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out, errb strings.Builder
+	code := 0
+	for _, p := range cmd[1:] {
+		if content, ok := f.fs[p]; ok {
+			out.WriteString(content)
+		} else {
+			code = 1
+			fmt.Fprintf(&errb, "cat: %s: No such file or directory\n", p)
+		}
+	}
+	return out.String(), errb.String(), code
+}
+
+func (f *fakeDocker) runTail(cmd []string) (string, string, int) {
+	if len(cmd) < 4 || cmd[1] != "-n" {
+		return "", "tail: bad args", 1
+	}
+	n, _ := strconv.Atoi(cmd[2])
+	path := cmd[3]
+	f.mu.Lock()
+	content, ok := f.fs[path]
+	f.mu.Unlock()
+	if !ok {
+		return "", "tail: " + path + ": No such file or directory", 1
+	}
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	if n <= 0 {
+		n = 100
+	}
+	if n > len(lines) {
+		n = len(lines)
+	}
+	return strings.Join(lines[len(lines)-n:], "\n"), "", 0
+}
+
+func (f *fakeDocker) runFind(cmd []string) (string, string, int) {
+	var roots []string
+	for _, a := range cmd[1:] {
+		if a == "-name" {
+			break
+		}
+		roots = append(roots, a)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var matches []string
+	for p := range f.fs {
+		if !strings.HasSuffix(p, "/SKILL.md") {
+			continue
+		}
+		for _, root := range roots {
+			if p == root || strings.HasPrefix(p, root+"/") {
+				matches = append(matches, p)
+				break
+			}
+		}
+	}
+	sort.Strings(matches)
+	return strings.Join(matches, "\n"), "", 0
+}
+
+func (f *fakeDocker) runBash(script string) (string, string, int) {
+	if strings.Contains(script, "bootstrap.sh") {
+		return f.runBootstrap()
+	}
+	return "", "", 0
+}
+
+func (f *fakeDocker) runBootstrap() (string, string, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, d := range []string{
+		"/workspace/home/.ssh",
+		"/workspace/home/.docker/contexts",
+		"/workspace/home/.config",
+		"/workspace/home/.local/bin",
+		"/workspace/projects",
+		"/workspace/skills",
+		"/workspace/bots",
+		"/workspace/etc",
+		"/workspace/.ratchet/procs",
+	} {
+		f.dirs[d] = true
+	}
+	if f.executable["/workspace/etc/bootstrap.sh"] {
+		for name := range f.containers {
+			if strings.HasPrefix(name, "ratchet-pod-") {
+				f.bootstrapRan[strings.TrimPrefix(name, "ratchet-pod-")] = true
+			}
+		}
+		return f.fs["/workspace/etc/bootstrap.sh"], "", 0
+	}
+	return "", "", 0
+}
+
+var killPIDRe = regexp.MustCompile(`[0-9]+`)
+
+func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
+	script := cmd[2]
+	if strings.Contains(script, "cat >") {
+		if len(cmd) >= 5 {
+			f.mu.Lock()
+			f.fs[cmd[4]] = string(stdin)
+			f.mu.Unlock()
+			return "", "", 0
+		}
+		return "", "sh: bad args", 1
+	}
+	if strings.Contains(script, "kill") {
+		if m := killPIDRe.FindString(script); m != "" {
+			pid, _ := strconv.Atoi(m)
+			f.mu.Lock()
+			for _, p := range c.procs {
+				if p.pid == pid {
+					p.running = false
+					p.exitCode = 143
+				}
+			}
+			f.mu.Unlock()
+		}
+		return "", "", 0
+	}
+	return "", "", 0
+}
+
+func envGet(env []string, key string) string {
+	prefix := key + "="
+	for _, e := range env {
+		if strings.HasPrefix(e, prefix) {
+			return strings.TrimPrefix(e, prefix)
+		}
+	}
+	return ""
+}
+
+func writeStreamFrame(w io.Writer, streamType byte, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	hdr := make([]byte, 8)
+	hdr[0] = streamType
+	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(data)))
+	_, _ = w.Write(hdr)
+	_, _ = w.Write(data)
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+func newTestManager(t *testing.T, image string, mod func(*config.Config)) (*SandboxManager, *fakeDocker) {
+	t.Helper()
+	f := newFakeDocker()
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	if image == "" {
+		image = "ratchet-sandbox:latest"
+	}
+	f.mu.Lock()
+	f.images[image] = true
+	f.mu.Unlock()
+
+	cfg := config.Config{
+		DockerHost:       srv.URL,
+		SandboxImage:     image,
+		DefaultIdleReapS: 120,
+		ReaperIntervalS:  30,
+	}
+	if mod != nil {
+		mod(&cfg)
+	}
+	m, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	return m, f
+}
+
+func testPod(slug string) model.Pod {
+	return model.Pod{ID: "pod-" + slug, Slug: slug}
+}
+
+func containsEnv(env []string, want string) bool {
+	for _, e := range env {
+		if e == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+func TestDemuxStream(t *testing.T) {
+	var buf bytes.Buffer
+	frame := func(streamType byte, data []byte) {
+		hdr := make([]byte, 8)
+		hdr[0] = streamType
+		binary.BigEndian.PutUint32(hdr[4:8], uint32(len(data)))
+		buf.Write(hdr)
+		buf.Write(data)
+	}
+	frame(1, []byte("hello"))
+	frame(2, []byte("oops"))
+	frame(1, []byte(" world"))
+	frame(0, []byte("ignored"))
+
+	var stdout, stderr bytes.Buffer
+	if err := demuxStream(&buf, &stdout, &stderr); err != nil {
+		t.Fatalf("demux: %v", err)
+	}
+	if stdout.String() != "hello world" {
+		t.Errorf("stdout = %q, want %q", stdout.String(), "hello world")
+	}
+	if stderr.String() != "oops" {
+		t.Errorf("stderr = %q, want %q", stderr.String(), "oops")
+	}
+}
+
+func TestNewDockerClientHosts(t *testing.T) {
+	for _, h := range []string{
+		"unix:///var/run/docker.sock",
+		"tcp://127.0.0.1:2375",
+		"http://127.0.0.1:2375",
+		"https://example.com:2376",
+		"ssh://user@host",
+		"ssh://host:2222",
+		"ssh://user@host:2222",
+	} {
+		c, err := NewDockerClient(h)
+		if err != nil {
+			t.Errorf("%s: %v", h, err)
+			continue
+		}
+		if c == nil {
+			t.Errorf("%s: nil client", h)
+		}
+	}
+	if _, err := NewDockerClient("bogus://x"); err == nil {
+		t.Error("expected error for bogus scheme")
+	}
+}
+
+func TestEnsurePodResourcesBoots(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	pod.Env = map[string]string{"Z": "z", "A": "a"}
+
+	f.mu.Lock()
+	f.fs["/workspace/etc/bootstrap.sh"] = "#!/bin/bash\necho boot\n"
+	f.executable["/workspace/etc/bootstrap.sh"] = true
+	f.mu.Unlock()
+
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.volumes["ratchet-ws-infra"] {
+		t.Error("volume not created")
+	}
+	if _, ok := f.networks["ratchet-net-infra"]; !ok {
+		t.Error("network not created")
+	}
+	if f.networks["ratchet-net-infra"]["ratchet.pod"] != "infra" {
+		t.Error("network label missing")
+	}
+	c := f.containers["ratchet-pod-infra"]
+	if c == nil {
+		t.Fatal("container not created")
+	}
+	if !c.running {
+		t.Error("container not started")
+	}
+	if c.image != "ratchet-sandbox:latest" {
+		t.Errorf("image = %q", c.image)
+	}
+	if !c.init {
+		t.Error("HostConfig.Init not set")
+	}
+	if c.networkMode != "ratchet-net-infra" {
+		t.Errorf("network mode = %q", c.networkMode)
+	}
+	if c.workingDir != "/workspace" {
+		t.Errorf("working dir = %q", c.workingDir)
+	}
+	if len(c.binds) != 1 || c.binds[0] != "ratchet-ws-infra:/workspace" {
+		t.Errorf("binds = %v", c.binds)
+	}
+	if !containsEnv(c.env, "HOME=/workspace/home") {
+		t.Error("HOME env missing")
+	}
+	if !containsEnv(c.env, "PATH=/workspace/home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") {
+		t.Error("PATH env missing")
+	}
+	if len(c.env) >= 2 && (c.env[len(c.env)-2] != "A=a" || c.env[len(c.env)-1] != "Z=z") {
+		t.Errorf("pod env not sorted/appended: %v", c.env)
+	}
+	if !f.bootstrapRan["infra"] {
+		t.Error("bootstrap.sh not run")
+	}
+	if !f.dirs["/workspace/home/.ssh"] || !f.dirs["/workspace/.ratchet/procs"] {
+		t.Error("workspace directories not initialized")
+	}
+}
+
+func TestEnsurePodResourcesGlobalSkillsBind(t *testing.T) {
+	m, f := newTestManager(t, "", func(cfg *config.Config) {
+		cfg.GlobalSkillsHostPath = "/data/skills"
+	})
+	pod := testPod("infra")
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.containers["ratchet-pod-infra"]
+	if c == nil {
+		t.Fatal("container not created")
+	}
+	if len(c.binds) != 2 || c.binds[1] != "/data/skills:/opt/ratchet/skills:ro" {
+		t.Errorf("binds = %v", c.binds)
+	}
+}
+
+func TestEnsurePodResourcesPullsImage(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	pod.SandboxImage = "custom:latest"
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.images["custom:latest"] {
+		t.Error("image not pulled after 404 on create")
+	}
+	if c := f.containers["ratchet-pod-infra"]; c == nil || c.image != "custom:latest" {
+		t.Errorf("container image = %v", c)
+	}
+}
+
+func TestRunBashForeground(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	f.commandHandler = func(slug, cmd string) (string, int, time.Duration) {
+		return "hello", 0, 0
+	}
+	pod := testPod("infra")
+	res, err := m.RunBash(context.Background(), model.BashRequest{Pod: pod, Command: "echo hi", WaitSeconds: 5})
+	if err != nil {
+		t.Fatalf("RunBash: %v", err)
+	}
+	if res.Backgrounded {
+		t.Error("expected foreground result")
+	}
+	if res.Output != "hello" {
+		t.Errorf("output = %q", res.Output)
+	}
+	if res.ExitCode != 0 {
+		t.Errorf("exit = %d", res.ExitCode)
+	}
+}
+
+func TestRunBashTimeoutBackgrounds(t *testing.T) {
+	f := newFakeDocker()
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	cfg := config.Config{DockerHost: srv.URL, SandboxImage: "ratchet-sandbox:latest", DefaultIdleReapS: 120, ReaperIntervalS: 30}
+	m, err := NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	f.commandHandler = func(slug, cmd string) (string, int, time.Duration) {
+		return "", 0, 3 * time.Second
+	}
+	pod := testPod("infra")
+	res, err := m.RunBash(context.Background(), model.BashRequest{Pod: pod, Command: "slow", WaitSeconds: 1})
+	if err != nil {
+		t.Fatalf("RunBash: %v", err)
+	}
+	if !res.Backgrounded {
+		t.Fatal("expected auto-backgrounded result")
+	}
+	if res.ProcID == "" || res.LogPath == "" {
+		t.Errorf("missing proc metadata: %+v", res)
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	_, tracked := ps.jobs[res.ProcID]
+	ps.mu.Unlock()
+	if !tracked {
+		t.Error("job not tracked after timeout")
+	}
+}
+
+func TestRunBashNotifyOnExit(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	f.commandHandler = func(slug, cmd string) (string, int, time.Duration) {
+		return "done output", 7, 0
+	}
+	notices := make(chan model.ProcessExitNotice, 8)
+	m.SetExitCallback(func(n model.ProcessExitNotice) { notices <- n })
+
+	pod := testPod("infra")
+	res, err := m.RunBash(context.Background(), model.BashRequest{
+		Pod: pod, BotID: "bot-1", Command: "echo done", Background: true, NotifyOnExit: true,
+	})
+	if err != nil {
+		t.Fatalf("RunBash: %v", err)
+	}
+	if !res.Backgrounded {
+		t.Fatal("expected backgrounded result")
+	}
+
+	var got model.ProcessExitNotice
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		m.monitorPass(context.Background())
+		select {
+		case got = <-notices:
+			goto received
+		default:
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no exit notice received")
+received:
+	if got.ExitCode != 7 {
+		t.Errorf("exit code = %d, want 7", got.ExitCode)
+	}
+	if got.ProcID != res.ProcID {
+		t.Errorf("proc id = %q, want %q", got.ProcID, res.ProcID)
+	}
+	if got.BotID != "bot-1" {
+		t.Errorf("bot id = %q", got.BotID)
+	}
+	if got.TailOutput != "done output" {
+		t.Errorf("tail output = %q", got.TailOutput)
+	}
+}
+
+func TestFileOperations(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("webapp")
+	ctx := context.Background()
+
+	if err := m.WriteFile(ctx, pod, "/workspace/projects/a.txt", "line one\nline two\nline three\n"); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if got := f.getFS("/workspace/projects/a.txt"); got != "line one\nline two\nline three\n" {
+		t.Errorf("written content = %q", got)
+	}
+
+	tricky := "a'b\"c\nline2\t${HOME} `rm -rf /`\n\x00\x01\x02"
+	if err := m.WriteFile(ctx, pod, "/workspace/bots/x/MEMORY.md", tricky); err != nil {
+		t.Fatalf("WriteFile tricky: %v", err)
+	}
+	if got := f.getFS("/workspace/bots/x/MEMORY.md"); got != tricky {
+		t.Errorf("tricky content mismatch (injection/escaping?): %q", got)
+	}
+
+	out, err := m.ReadFile(ctx, pod, "/workspace/projects/a.txt", 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if out != "1: line one\n2: line two\n3: line three" {
+		t.Errorf("ReadFile = %q", out)
+	}
+
+	out, err = m.ReadFile(ctx, pod, "/workspace/projects/a.txt", 2, 2)
+	if err != nil {
+		t.Fatalf("ReadFile range: %v", err)
+	}
+	if out != "2: line two" {
+		t.Errorf("ReadFile range = %q", out)
+	}
+
+	if err := m.EditFile(ctx, pod, "/workspace/projects/a.txt", "line", "L"); err != nil {
+		t.Fatalf("EditFile: %v", err)
+	}
+	if got := f.getFS("/workspace/projects/a.txt"); got != "L one\nL two\nL three\n" {
+		t.Errorf("edited content = %q", got)
+	}
+
+	if err := m.EditFile(ctx, pod, "/workspace/projects/a.txt", "nonexistent", "x"); err == nil {
+		t.Error("expected error for missing edit target")
+	}
+}
+
+func TestValidatePath(t *testing.T) {
+	readRoots := []string{workspaceDir, globalSkills}
+	writeRoots := []string{workspaceDir}
+
+	valid := []string{"/workspace/foo", "/opt/ratchet/skills/x/SKILL.md"}
+	invalid := []string{
+		"/etc/passwd",
+		"/workspace/../../etc/passwd",
+		"/workspace/../etc/passwd",
+		"/opt/ratchet/skills/../../etc",
+		"relative/path",
+	}
+	for _, p := range valid {
+		if _, err := validatePath(p, readRoots...); err != nil {
+			t.Errorf("validatePath(%q) unexpected error: %v", p, err)
+		}
+	}
+	for _, p := range invalid {
+		if _, err := validatePath(p, readRoots...); err == nil {
+			t.Errorf("validatePath(%q) should be rejected", p)
+		}
+	}
+	if _, err := validatePath("/opt/ratchet/skills/x", writeRoots...); err == nil {
+		t.Error("/opt/ratchet/skills should be rejected for write")
+	}
+	if _, err := validatePath("/workspace/x", writeRoots...); err != nil {
+		t.Errorf("/workspace/x should be allowed for write: %v", err)
+	}
+}
+
+func TestWriteFileRejectsOutsideWorkspace(t *testing.T) {
+	m, _ := newTestManager(t, "", nil)
+	pod := testPod("webapp")
+	ctx := context.Background()
+	if err := m.WriteFile(ctx, pod, "/opt/ratchet/skills/x", "x"); err == nil {
+		t.Error("WriteFile to /opt/ratchet/skills should be rejected")
+	}
+	if err := m.WriteFile(ctx, pod, "/workspace/../../etc/passwd", "x"); err == nil {
+		t.Error("WriteFile escaping /workspace should be rejected")
+	}
+}
+
+func TestReaperLifecycle(t *testing.T) {
+	m, f := newTestManager(t, "", func(cfg *config.Config) { cfg.DefaultIdleReapS = 0 })
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	m.reapPass(ctx)
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	idle := ps.idleSince
+	cid := ps.containerID
+	ps.mu.Unlock()
+	if idle == nil {
+		t.Fatal("expected idleSince to be set on first idle pass")
+	}
+	if cid == "" {
+		t.Fatal("container should still exist after first pass")
+	}
+
+	m.reapPass(ctx)
+	ps.mu.Lock()
+	cid = ps.containerID
+	ps.mu.Unlock()
+	if cid != "" {
+		t.Error("expected container to be reaped after grace")
+	}
+	f.mu.Lock()
+	vol := f.volumes["ratchet-ws-infra"]
+	f.mu.Unlock()
+	if !vol {
+		t.Error("workspace volume should be preserved after reap")
+	}
+}
+
+func TestReaperHoldsWithUserProcs(t *testing.T) {
+	m, f := newTestManager(t, "", func(cfg *config.Config) { cfg.DefaultIdleReapS = 0 })
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	f.mu.Lock()
+	f.containers["ratchet-pod-infra"].procs = append(f.containers["ratchet-pod-infra"].procs, &fakeProc{pid: 100, cmd: "tmux", running: true})
+	f.mu.Unlock()
+
+	m.reapPass(ctx)
+	m.reapPass(ctx)
+
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	cid := ps.containerID
+	ps.mu.Unlock()
+	if cid == "" {
+		t.Error("container should be held while user process runs")
+	}
+}
+
+func TestReaperHoldsWithActiveTurns(t *testing.T) {
+	m, _ := newTestManager(t, "", func(cfg *config.Config) { cfg.DefaultIdleReapS = 0 })
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	m.BeginTurn(pod.ID)
+	m.reapPass(ctx)
+	m.reapPass(ctx)
+
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	cid := ps.containerID
+	ps.mu.Unlock()
+	if cid == "" {
+		t.Fatal("container should be held during active turn")
+	}
+
+	m.EndTurn(pod.ID)
+	m.reapPass(ctx)
+	m.reapPass(ctx)
+
+	ps.mu.Lock()
+	cid = ps.containerID
+	ps.mu.Unlock()
+	if cid != "" {
+		t.Error("container should be reaped after turn ends and grace expires")
+	}
+}
+
+func TestResetPodVM(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	f.mu.Lock()
+	if f.containers["ratchet-pod-infra"] == nil {
+		f.mu.Unlock()
+		t.Fatal("container should exist before reset")
+	}
+	f.mu.Unlock()
+
+	if err := m.ResetPodVM(ctx, pod); err != nil {
+		t.Fatalf("ResetPodVM: %v", err)
+	}
+
+	f.mu.Lock()
+	_, exists := f.containers["ratchet-pod-infra"]
+	vol := f.volumes["ratchet-ws-infra"]
+	f.mu.Unlock()
+	if exists {
+		t.Error("container should be removed by ResetPodVM")
+	}
+	if !vol {
+		t.Error("volume should be preserved by ResetPodVM")
+	}
+}
+
+func TestReadRawFileIfActiveReaped(t *testing.T) {
+	m, _ := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ctx := context.Background()
+
+	content, active, err := m.ReadRawFileIfActive(ctx, pod, "/workspace/bots/x/MEMORY.md")
+	if err != nil {
+		t.Fatalf("ReadRawFileIfActive: %v", err)
+	}
+	if active {
+		t.Error("expected inactive (reaped) pod")
+	}
+	if content != "" {
+		t.Errorf("content = %q, want empty", content)
+	}
+
+	entries, active, err := m.ListPodSkillFilesIfActive(ctx, pod, "x")
+	if err != nil {
+		t.Fatalf("ListPodSkillFilesIfActive: %v", err)
+	}
+	if active {
+		t.Error("expected inactive (reaped) pod for skills")
+	}
+	if len(entries) != 0 {
+		t.Errorf("entries = %v, want none", entries)
+	}
+}
+
+func TestListPodSkillFilesIfActive(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	f.setFS("/workspace/skills/foo/SKILL.md", "pod skill")
+	f.setFS("/workspace/bots/b1/skills/bar/SKILL.md", "bot skill")
+	f.setFS("/workspace/skills/ignored/README.md", "not a skill")
+
+	entries, active, err := m.ListPodSkillFilesIfActive(ctx, pod, "b1")
+	if err != nil {
+		t.Fatalf("ListPodSkillFilesIfActive: %v", err)
+	}
+	if !active {
+		t.Fatal("expected active pod")
+	}
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2: %+v", len(entries), entries)
+	}
+	var sawPod, sawBot bool
+	for _, e := range entries {
+		if e.Scope == "pod" && e.SandboxPath == "/workspace/skills/foo/SKILL.md" && e.Content == "pod skill" {
+			sawPod = true
+		}
+		if e.Scope == "bot" && e.SandboxPath == "/workspace/bots/b1/skills/bar/SKILL.md" && e.Content == "bot skill" {
+			sawBot = true
+		}
+	}
+	if !sawPod || !sawBot {
+		t.Errorf("missing expected skill entries: %+v", entries)
+	}
+}
+
+func TestManageProcess(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	f.commandHandler = func(slug, cmd string) (string, int, time.Duration) {
+		return "process output", 0, 0
+	}
+	pod := testPod("infra")
+	ctx := context.Background()
+
+	res, err := m.RunBash(ctx, model.BashRequest{Pod: pod, Command: "run-job", Background: true})
+	if err != nil {
+		t.Fatalf("RunBash: %v", err)
+	}
+
+	list, err := m.ManageProcess(ctx, pod, "list", "", 0)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if !strings.Contains(list, res.ProcID) || !strings.Contains(list, "run-job") {
+		t.Errorf("list missing job: %q", list)
+	}
+
+	// Wait for the background job to finish so its log is available.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		m.monitorPass(ctx)
+		ps := m.getPodState(podKey(pod))
+		ps.mu.Lock()
+		j := ps.jobs[res.ProcID]
+		done := j != nil && j.FinishedAt != nil
+		ps.mu.Unlock()
+		if done || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	logs, err := m.ManageProcess(ctx, pod, "logs", res.ProcID, 100)
+	if err != nil {
+		t.Fatalf("logs: %v", err)
+	}
+	if logs != "process output" {
+		t.Errorf("logs = %q", logs)
+	}
+
+	if _, err := m.ManageProcess(ctx, pod, "kill", res.ProcID, 0); err != nil {
+		t.Fatalf("kill: %v", err)
+	}
+	f.mu.Lock()
+	var killed bool
+	for _, c := range f.containers {
+		for _, p := range c.procs {
+			if p.cmd == "run-job" && !p.running {
+				killed = true
+			}
+		}
+	}
+	f.mu.Unlock()
+	if !killed {
+		t.Error("process not killed")
+	}
+}

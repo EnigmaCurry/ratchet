@@ -1,0 +1,645 @@
+package sandbox
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Sentinel errors returned by the Docker client for common HTTP statuses.
+var (
+	ErrNotFound = errors.New("docker: not found")
+	ErrConflict = errors.New("docker: conflict")
+)
+
+// DockerError is an HTTP-level error returned by the Docker Engine API.
+type DockerError struct {
+	Status  int
+	Message string
+}
+
+func (e *DockerError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("docker: HTTP %d: %s", e.Status, e.Message)
+	}
+	return fmt.Sprintf("docker: HTTP %d", e.Status)
+}
+
+// Is reports whether e matches the given sentinel by status code.
+func (e *DockerError) Is(target error) bool {
+	switch target {
+	case ErrNotFound:
+		return e.Status == http.StatusNotFound
+	case ErrConflict:
+		return e.Status == http.StatusConflict
+	}
+	return false
+}
+
+// ExecConfig configures an exec instance created against a container.
+type ExecConfig struct {
+	AttachStdout bool
+	AttachStderr bool
+	AttachStdin  bool
+	Env          []string
+	WorkingDir   string
+	Cmd          []string
+}
+
+// ContainerInspect mirrors the subset of Docker's container inspect payload we use.
+type ContainerInspect struct {
+	ID    string `json:"Id"`
+	Name  string `json:"Name"`
+	State struct {
+		Running bool   `json:"Running"`
+		Status  string `json:"Status"`
+	} `json:"State"`
+	Config struct {
+		Image string `json:"Image"`
+	} `json:"Config"`
+}
+
+// ContainerCreateConfig carries the body for POST /containers/create.
+type ContainerCreateConfig struct {
+	Image      string
+	Env        []string
+	WorkingDir string
+	Cmd        []string
+	HostConfig HostConfig
+}
+
+// HostConfig is the subset of Docker's HostConfig we set.
+type HostConfig struct {
+	Init        bool
+	NetworkMode string
+	Binds       []string
+}
+
+// ContainerTopResponse mirrors Docker's container top payload.
+type ContainerTopResponse struct {
+	Titles    []string   `json:"Titles"`
+	Processes [][]string `json:"Processes"`
+}
+
+// ExecInspect mirrors the subset of Docker's exec inspect payload we use.
+type ExecInspect struct {
+	ID       string `json:"ID"`
+	Running  bool   `json:"Running"`
+	ExitCode int    `json:"ExitCode"`
+}
+
+// DockerClient is a minimal pure-Go Docker Engine HTTP client supporting
+// unix://, tcp://, http(s):// and ssh:// (docker system dial-stdio) hosts.
+type DockerClient struct {
+	scheme    string // http or https (used to build URLs and wrap TLS)
+	host      string // Host header / URL host
+	dialer    func(ctx context.Context, network, addr string) (net.Conn, error)
+	transport *http.Transport
+	httpc     *http.Client
+}
+
+// NewDockerClient builds a client from a DockerHost value.
+func NewDockerClient(host string) (*DockerClient, error) {
+	c := &DockerClient{}
+	tr := &http.Transport{
+		// Docker Engine speaks HTTP/1.1; disable HTTP/2 (ALPN) so hijacked
+		// upgrade requests always behave like the moby client expects.
+		ForceAttemptHTTP2: false,
+		TLSNextProto:      map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+
+	switch {
+	case strings.HasPrefix(host, "unix://"):
+		sockPath := strings.TrimPrefix(host, "unix://")
+		if sockPath == "" {
+			return nil, fmt.Errorf("docker: empty unix socket path")
+		}
+		c.scheme = "http"
+		c.host = "docker"
+		c.dialer = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+		}
+
+	case strings.HasPrefix(host, "tcp://"):
+		c.scheme = "http"
+		c.host = strings.TrimPrefix(host, "tcp://")
+		if c.host == "" {
+			return nil, fmt.Errorf("docker: empty tcp address")
+		}
+
+	case strings.HasPrefix(host, "http://"), strings.HasPrefix(host, "https://"):
+		u, err := url.Parse(host)
+		if err != nil {
+			return nil, fmt.Errorf("docker: parse host %q: %w", host, err)
+		}
+		if u.Host == "" {
+			return nil, fmt.Errorf("docker: host %q missing host", host)
+		}
+		c.scheme = u.Scheme
+		c.host = u.Host
+
+	case strings.HasPrefix(host, "ssh://"):
+		u, err := url.Parse(host)
+		if err != nil {
+			return nil, fmt.Errorf("docker: parse ssh host %q: %w", host, err)
+		}
+		if u.Hostname() == "" {
+			return nil, fmt.Errorf("docker: ssh host %q missing hostname", host)
+		}
+		target := u.Hostname()
+		if u.User != nil && u.User.Username() != "" {
+			target = u.User.Username() + "@" + target
+		}
+		port := u.Port()
+		c.scheme = "http"
+		c.host = "docker"
+		c.dialer = sshDialer(target, port)
+
+	default:
+		return nil, fmt.Errorf("docker: unsupported host %q", host)
+	}
+
+	if c.dialer != nil {
+		tr.DialContext = c.dialer
+	}
+	c.transport = tr
+	c.httpc = &http.Client{Transport: tr}
+	return c, nil
+}
+
+// sshDialer returns a DialContext that bridges the Docker Engine API over an
+// SSH remote docker host using `docker system dial-stdio`.
+func sshDialer(target, port string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, _, _ string) (net.Conn, error) {
+		args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=15"}
+		if port != "" {
+			args = append(args, "-p", port)
+		}
+		args = append(args, "-T", "--", target, "docker", "system", "dial-stdio")
+
+		cmd := exec.CommandContext(ctx, "ssh", args...)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return nil, err
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			stdin.Close()
+			return nil, err
+		}
+		var stderrBuf bytes.Buffer
+		cmd.Stderr = &stderrBuf
+		if err := cmd.Start(); err != nil {
+			stdin.Close()
+			stdout.Close()
+			return nil, fmt.Errorf("docker: start ssh: %w", err)
+		}
+		return &sshConn{cmd: cmd, stdin: stdin, stdout: stdout, stderr: &stderrBuf}, nil
+	}
+}
+
+// sshConn adapts an `ssh ... docker system dial-stdio` child process's
+// stdin/stdout pipes into a net.Conn.
+type sshConn struct {
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
+	stderr    *bytes.Buffer
+	closeOnce sync.Once
+}
+
+func (c *sshConn) Read(p []byte) (int, error)  { return c.stdout.Read(p) }
+func (c *sshConn) Write(p []byte) (int, error) { return c.stdin.Write(p) }
+
+func (c *sshConn) CloseWrite() error { return c.stdin.Close() }
+
+func (c *sshConn) Close() error {
+	c.closeOnce.Do(func() {
+		_ = c.stdin.Close()
+		_ = c.stdout.Close()
+		if c.cmd != nil && c.cmd.Process != nil {
+			_ = c.cmd.Process.Kill()
+			_, _ = c.cmd.Process.Wait()
+		}
+	})
+	return nil
+}
+
+func (c *sshConn) LocalAddr() net.Addr              { return addr("ssh") }
+func (c *sshConn) RemoteAddr() net.Addr             { return addr("docker") }
+func (c *sshConn) SetDeadline(time.Time) error      { return nil }
+func (c *sshConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *sshConn) SetWriteDeadline(time.Time) error { return nil }
+
+type addr string
+
+func (a addr) Network() string { return string(a) }
+func (a addr) String() string  { return string(a) }
+
+// dial opens a raw connection to the Docker host (with TLS when scheme=https).
+func (c *DockerClient) dial(ctx context.Context) (net.Conn, error) {
+	var conn net.Conn
+	var err error
+	if c.dialer != nil {
+		conn, err = c.dialer(ctx, "tcp", c.host)
+	} else {
+		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", c.host)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if c.scheme == "https" {
+		hostname := c.host
+		if h, _, e := net.SplitHostPort(c.host); e == nil {
+			hostname = h
+		}
+		tconn := tls.Client(conn, &tls.Config{ServerName: hostname})
+		if err := tconn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		conn = tconn
+	}
+	return conn, nil
+}
+
+// url builds a request URL for the given API path and query.
+func (c *DockerClient) url(path string, query url.Values) string {
+	u := url.URL{Scheme: c.scheme, Host: c.host, Path: path}
+	if query != nil {
+		u.RawQuery = query.Encode()
+	}
+	return u.String()
+}
+
+// doJSON performs a JSON request, decoding a JSON response into out when
+// provided. On a 4xx/5xx response it returns a *DockerError.
+func (c *DockerClient) doJSON(ctx context.Context, method, path string, query url.Values, body any, out any) (int, error) {
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, err
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.url(path, query), r)
+	if err != nil {
+		return 0, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.httpc.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		return resp.StatusCode, &DockerError{Status: resp.StatusCode, Message: strings.TrimSpace(string(msg))}
+	}
+	if out != nil {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil && !errors.Is(err, io.EOF) {
+			return resp.StatusCode, err
+		}
+	} else {
+		_, _ = io.Copy(io.Discard, resp.Body)
+	}
+	return resp.StatusCode, nil
+}
+
+// CreateVolume ensures a named volume exists (idempotent on 409 Conflict).
+func (c *DockerClient) CreateVolume(ctx context.Context, name string) error {
+	status, err := c.doJSON(ctx, http.MethodPost, "/volumes/create", nil, map[string]any{"Name": name}, nil)
+	if err != nil {
+		if errors.Is(err, ErrConflict) {
+			return nil
+		}
+		return err
+	}
+	_ = status
+	return nil
+}
+
+// InspectNetwork returns the network JSON or ErrNotFound.
+func (c *DockerClient) InspectNetwork(ctx context.Context, name string) (map[string]any, error) {
+	var out map[string]any
+	_, err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(name), nil, nil, &out)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+// CreateNetwork creates a network with the given driver and labels.
+func (c *DockerClient) CreateNetwork(ctx context.Context, name, driver string, labels map[string]string) error {
+	_, err := c.doJSON(ctx, http.MethodPost, "/networks/create", nil, map[string]any{
+		"Name":   name,
+		"Driver": driver,
+		"Labels": labels,
+	}, nil)
+	return err
+}
+
+// PullImage pulls an image, discarding the JSON progress stream.
+func (c *DockerClient) PullImage(ctx context.Context, image string) error {
+	q := url.Values{}
+	q.Set("fromImage", image)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url("/images/create", q), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		return &DockerError{Status: resp.StatusCode, Message: strings.TrimSpace(string(msg))}
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
+// InspectContainer inspects a container by name or id, or returns ErrNotFound.
+func (c *DockerClient) InspectContainer(ctx context.Context, nameOrID string) (*ContainerInspect, error) {
+	var out ContainerInspect
+	_, err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(nameOrID)+"/json", nil, nil, &out)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CreateContainer creates a named container, returning its id.
+func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg ContainerCreateConfig) (string, error) {
+	body := map[string]any{
+		"Image":      cfg.Image,
+		"Env":        cfg.Env,
+		"WorkingDir": cfg.WorkingDir,
+		"Cmd":        cfg.Cmd,
+		"HostConfig": map[string]any{
+			"Init":        cfg.HostConfig.Init,
+			"NetworkMode": cfg.HostConfig.NetworkMode,
+			"Binds":       cfg.HostConfig.Binds,
+		},
+	}
+	var out struct {
+		ID string `json:"Id"`
+	}
+	q := url.Values{}
+	q.Set("name", name)
+	_, err := c.doJSON(ctx, http.MethodPost, "/containers/create", q, body, &out)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "", ErrNotFound
+		}
+		if errors.Is(err, ErrConflict) {
+			return "", ErrConflict
+		}
+		return "", err
+	}
+	return out.ID, nil
+}
+
+// StartContainer starts a container by id or name.
+func (c *DockerClient) StartContainer(ctx context.Context, id string) error {
+	_, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/start", nil, nil, nil)
+	return err
+}
+
+// RemoveContainer removes a container, optionally forcing it.
+func (c *DockerClient) RemoveContainer(ctx context.Context, id string, force bool) error {
+	q := url.Values{}
+	if force {
+		q.Set("force", "true")
+	}
+	status, err := c.doJSON(ctx, http.MethodDelete, "/containers/"+url.PathEscape(id), q, nil, nil)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil // already gone
+		}
+		return err
+	}
+	_ = status
+	return nil
+}
+
+// RemoveVolume removes a named volume.
+func (c *DockerClient) RemoveVolume(ctx context.Context, name string) error {
+	_, err := c.doJSON(ctx, http.MethodDelete, "/volumes/"+url.PathEscape(name), nil, nil, nil)
+	return err
+}
+
+// RemoveNetwork removes a named network.
+func (c *DockerClient) RemoveNetwork(ctx context.Context, name string) error {
+	_, err := c.doJSON(ctx, http.MethodDelete, "/networks/"+url.PathEscape(name), nil, nil, nil)
+	return err
+}
+
+// ContainerTop lists processes inside a container.
+func (c *DockerClient) ContainerTop(ctx context.Context, id string) (*ContainerTopResponse, error) {
+	var out ContainerTopResponse
+	_, err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/top", nil, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CreateExec creates an exec instance and returns its id.
+func (c *DockerClient) CreateExec(ctx context.Context, containerID string, cfg ExecConfig) (string, error) {
+	body := map[string]any{
+		"AttachStdout": cfg.AttachStdout,
+		"AttachStderr": cfg.AttachStderr,
+		"AttachStdin":  cfg.AttachStdin,
+		"Cmd":          cfg.Cmd,
+		"Tty":          false,
+	}
+	if cfg.Env != nil {
+		body["Env"] = cfg.Env
+	}
+	if cfg.WorkingDir != "" {
+		body["WorkingDir"] = cfg.WorkingDir
+	}
+	var out struct {
+		ID string `json:"Id"`
+	}
+	_, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(containerID)+"/exec", nil, body, &out)
+	if err != nil {
+		return "", err
+	}
+	return out.ID, nil
+}
+
+// StartExecDetached starts an exec without attaching (Detach=true).
+func (c *DockerClient) StartExecDetached(ctx context.Context, execID string) error {
+	_, err := c.doJSON(ctx, http.MethodPost, "/exec/"+url.PathEscape(execID)+"/start", nil, map[string]any{
+		"Detach": true,
+		"Tty":    false,
+	}, nil)
+	return err
+}
+
+// InspectExec returns an exec's running state and exit code.
+func (c *DockerClient) InspectExec(ctx context.Context, execID string) (*ExecInspect, error) {
+	var out ExecInspect
+	_, err := c.doJSON(ctx, http.MethodGet, "/exec/"+url.PathEscape(execID)+"/json", nil, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// StartExecAttached starts an exec attached, optionally streaming stdin, and
+// demultiplexes the Docker 8-byte framed stream into stdout/stderr. It returns
+// the process exit code obtained from a follow-up exec inspect.
+func (c *DockerClient) StartExecAttached(ctx context.Context, execID string, stdin io.Reader) (stdout, stderr []byte, exitCode int, err error) {
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer conn.Close()
+
+	body := []byte(`{"Detach":false,"Tty":false}`)
+	path := "/exec/" + url.PathEscape(execID) + "/start"
+
+	bw := bufio.NewWriter(conn)
+	if _, err := fmt.Fprintf(bw, "POST %s HTTP/1.1\r\nHost: %s\r\n", path, c.host); err != nil {
+		return nil, nil, 0, err
+	}
+	bw.WriteString("Content-Type: application/json\r\n")
+	bw.WriteString("Connection: Upgrade\r\n")
+	bw.WriteString("Upgrade: tcp\r\n")
+	if _, err := fmt.Fprintf(bw, "Content-Length: %d\r\n\r\n", len(body)); err != nil {
+		return nil, nil, 0, err
+	}
+	if _, err := bw.Write(body); err != nil {
+		return nil, nil, 0, err
+	}
+	if err := bw.Flush(); err != nil {
+		return nil, nil, 0, err
+	}
+
+	br := bufio.NewReader(conn)
+	status, header, err := readResponseHeader(br)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if status != http.StatusSwitchingProtocols && status != http.StatusOK {
+		var msg []byte
+		if cl := header.Get("Content-Length"); cl != "" {
+			if n, e := strconv.Atoi(cl); e == nil && n > 0 && n <= 1<<20 {
+				msg = make([]byte, n)
+				_, _ = io.ReadFull(br, msg)
+			}
+		}
+		return nil, nil, 0, &DockerError{Status: status, Message: strings.TrimSpace(string(msg))}
+	}
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	readDone := make(chan error, 1)
+	go func() {
+		readDone <- demuxStream(br, &stdoutBuf, &stderrBuf)
+	}()
+
+	if stdin != nil {
+		if _, err := io.Copy(conn, stdin); err != nil {
+			_ = conn.Close()
+		}
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}
+
+	if err := <-readDone; err != nil && !errors.Is(err, io.EOF) {
+		return stdoutBuf.Bytes(), stderrBuf.Bytes(), 0, err
+	}
+
+	insp, err := c.InspectExec(ctx, execID)
+	if err != nil {
+		return stdoutBuf.Bytes(), stderrBuf.Bytes(), 0, err
+	}
+	return stdoutBuf.Bytes(), stderrBuf.Bytes(), insp.ExitCode, nil
+}
+
+// readResponseHeader parses an HTTP/1.x status line and headers.
+func readResponseHeader(br *bufio.Reader) (int, http.Header, error) {
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return 0, nil, fmt.Errorf("docker: read status line: %w", err)
+	}
+	line = strings.TrimRight(line, "\r\n")
+	parts := strings.SplitN(line, " ", 3)
+	if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") {
+		return 0, nil, fmt.Errorf("docker: malformed status line %q", line)
+	}
+	status, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, nil, fmt.Errorf("docker: bad status %q: %w", parts[1], err)
+	}
+	header := http.Header{}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return status, header, fmt.Errorf("docker: read headers: %w", err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			return status, header, nil
+		}
+		if i := strings.IndexByte(line, ':'); i > 0 {
+			header.Add(strings.TrimSpace(line[:i]), strings.TrimSpace(line[i+1:]))
+		}
+	}
+}
+
+// demuxStream parses Docker's multiplexed stream framing (8-byte header:
+// streamType, 0, 0, 0, size as big-endian uint32) into stdout/stderr writers.
+func demuxStream(r io.Reader, stdout, stderr io.Writer) error {
+	hdr := make([]byte, 8)
+	for {
+		if _, err := io.ReadFull(r, hdr); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil
+			}
+			return err
+		}
+		size := binary.BigEndian.Uint32(hdr[4:8])
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return err
+		}
+		switch hdr[0] {
+		case 1:
+			_, _ = stdout.Write(buf)
+		case 2:
+			_, _ = stderr.Write(buf)
+		default:
+			// Unknown stream types are ignored.
+		}
+	}
+}

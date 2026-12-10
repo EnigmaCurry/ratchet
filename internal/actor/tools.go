@@ -1,0 +1,583 @@
+package actor
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/robfig/cron/v3"
+)
+
+// ---- GBNF-safe tool schemas -------------------------------------------------
+//
+// Every tool uses a flat JSON object with primitive types (string, integer,
+// boolean) and non-empty static enum arrays, compatible with llama.cpp's
+// constrained grammar compiler.
+
+func objSchema(props map[string]any, required ...string) map[string]any {
+	return map[string]any{
+		"type":       "object",
+		"properties": props,
+		"required":   required,
+	}
+}
+
+func strProp(desc string) map[string]any {
+	return map[string]any{"type": "string", "description": desc}
+}
+func strEnumProp(desc string, enum []string) map[string]any {
+	return map[string]any{"type": "string", "description": desc, "enum": enum}
+}
+func intProp(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc}
+}
+func boolProp(desc string) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc}
+}
+
+func toolDef(name, description string, params map[string]any) model.ToolDefinition {
+	return model.ToolDefinition{
+		Type: "function",
+		Function: model.ToolFunctionSchema{
+			Name:        name,
+			Description: description,
+			Parameters:  params,
+		},
+	}
+}
+
+// toolDefinitions returns the GBNF-safe tool list for a bot, omitting
+// web_search when SearXNG is unconfigured or disabled.
+func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefinition {
+	defs := []model.ToolDefinition{
+		toolDef("bash", "Execute a shell command in this Pod's sandbox container.", objSchema(map[string]any{
+			"command":        strProp("The shell command to run."),
+			"cwd":            strProp("Working directory inside the sandbox (defaults to the bot's default_cwd)."),
+			"wait_seconds":   intProp("Seconds to wait for foreground completion (default 30). Longer runs are backgrounded."),
+			"background":     boolProp("Run in the background, returning a process id immediately."),
+			"notify_on_exit": boolProp("Wake this bot when the background process exits."),
+		}, "command")),
+		toolDef("read_file", "Read a line-numbered text file from this Pod's /workspace or a spilled blob.", objSchema(map[string]any{
+			"path":       strProp("Absolute path (e.g. /workspace/... or /data/blobs/<pod_id>/<blob_id>)."),
+			"start_line": intProp("First line to read (1-based)."),
+			"end_line":   intProp("Last line to read (inclusive; 0 = end of file)."),
+		}, "path")),
+		toolDef("write_file", "Create or overwrite a file in this Pod's /workspace.", objSchema(map[string]any{
+			"path":    strProp("Absolute path to write."),
+			"content": strProp("Full UTF-8 content to write."),
+		}, "path", "content")),
+		toolDef("edit_file", "Replace an exact string in a file in this Pod's /workspace.", objSchema(map[string]any{
+			"path":        strProp("Absolute path to edit."),
+			"target":      strProp("Exact text to find and replace."),
+			"replacement": strProp("Replacement text."),
+		}, "path", "target", "replacement")),
+		toolDef("manage_process", "List, read logs of, or kill background processes in this Pod.", objSchema(map[string]any{
+			"action":     strEnumProp("Operation to perform.", []string{"list", "logs", "kill"}),
+			"proc_id":    strProp("Process id to act on (for logs/kill)."),
+			"tail_lines": intProp("Number of trailing log lines to return (default 100)."),
+		}, "action")),
+	}
+	if e.deps.Searcher != nil && e.deps.Searcher.Enabled() {
+		defs = append(defs, toolDef("web_search", "Search the web via SearXNG.", objSchema(map[string]any{
+			"query":      strProp("The search query."),
+			"categories": strProp("Comma-separated SearXNG categories."),
+			"time_range": strProp("Time range (e.g. day, week, month, year)."),
+			"limit":      intProp("Maximum number of results to return."),
+		}, "query")))
+	}
+	defs = append(defs,
+		toolDef("web_fetch", "Fetch an HTTP(S) URL and extract clean Markdown/text.", objSchema(map[string]any{
+			"url":       strProp("The URL to fetch."),
+			"format":    strEnumProp("Output format.", []string{"markdown", "text", "raw"}),
+			"max_chars": intProp("Maximum characters to return inline (large pages spill to a blob)."),
+			"offset":    intProp("Character offset to start reading from."),
+		}, "url")),
+		toolDef("send_bot_message", "Send an order or reply to another bot in this Pod (or a permitted cross-pod bot).", objSchema(map[string]any{
+			"to_bot":  strProp("Target bot name, or <pod_slug>/<bot_name> for a permitted cross-pod target."),
+			"message": strProp("The message to deliver."),
+		}, "to_bot", "message")),
+		toolDef("memory_update", "Read or update this bot's pinned /workspace/bots/<name>/MEMORY.md.", objSchema(map[string]any{
+			"action":  strEnumProp("read or write.", []string{"read", "write"}),
+			"content": strProp("New MEMORY.md content (for write)."),
+		}, "action")),
+		toolDef("search_transcript", "Search or page through this bot's lifelong history.", objSchema(map[string]any{
+			"query":     strProp("FTS5 search query."),
+			"start_seq": intProp("Starting message sequence for range reads."),
+			"limit":     intProp("Maximum messages to return."),
+			"blob_id":   strProp("Read a spilled transcript blob by id instead of searching."),
+		})),
+		toolDef("schedule_wake", "Manage one-shot timers or cron wakeups for this bot.", objSchema(map[string]any{
+			"action":        strEnumProp("create, list, or cancel.", []string{"create", "list", "cancel"}),
+			"delay_seconds": intProp("Seconds until a one-shot timer fires."),
+			"cron_expr":     strProp("5-field cron expression (minute hour dom month dow)."),
+			"prompt":        strProp("The prompt delivered when the schedule fires."),
+			"schedule_id":   strProp("Schedule id to cancel."),
+		}, "action")),
+	)
+	return defs
+}
+
+// executeTool parses tool-call arguments and dispatches to the right handler.
+func (e *Engine) executeTool(tc toolCtx, call model.ToolCall) string {
+	var args map[string]any
+	if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
+		return "error: invalid arguments JSON: " + err.Error()
+	}
+	result, err := e.dispatchTool(tc, call.Function.Name, args)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return result
+}
+
+func (e *Engine) dispatchTool(tc toolCtx, name string, args map[string]any) (string, error) {
+	switch name {
+	case "bash":
+		return e.toolBash(tc, args)
+	case "read_file":
+		return e.toolReadFile(tc, args)
+	case "write_file":
+		return e.toolWriteFile(tc, args)
+	case "edit_file":
+		return e.toolEditFile(tc, args)
+	case "manage_process":
+		return e.toolManageProcess(tc, args)
+	case "web_search":
+		return e.toolWebSearch(tc, args)
+	case "web_fetch":
+		return e.toolWebFetch(tc, args)
+	case "send_bot_message":
+		return e.toolSendBotMessage(tc, args)
+	case "memory_update":
+		return e.toolMemoryUpdate(tc, args)
+	case "search_transcript":
+		return e.toolSearchTranscript(tc, args)
+	case "schedule_wake":
+		return e.toolScheduleWake(tc, args)
+	default:
+		return "", fmt.Errorf("unknown tool %q", name)
+	}
+}
+
+func (e *Engine) toolBash(tc toolCtx, args map[string]any) (string, error) {
+	command := strArg(args, "command")
+	if strings.TrimSpace(command) == "" {
+		return "", fmt.Errorf("command is required")
+	}
+	res, err := e.deps.Sandbox.RunBash(tc.ctx, model.BashRequest{
+		Pod:          tc.pod,
+		BotID:        tc.bot.ID,
+		BotName:      tc.bot.Name,
+		BotEnv:       tc.bot.Env,
+		Command:      command,
+		Cwd:          strArg(args, "cwd"),
+		WaitSeconds:  intArg(args, "wait_seconds", 30),
+		Background:   boolArg(args, "background", false),
+		NotifyOnExit: boolArg(args, "notify_on_exit", false),
+	})
+	if err != nil {
+		return "", err
+	}
+	if res.Backgrounded {
+		return fmt.Sprintf("Background process started: proc_id=%s log=%s", res.ProcID, res.LogPath), nil
+	}
+	inline, blobID, _ := e.spill(tc.pod.ID, res.Output)
+	var b strings.Builder
+	fmt.Fprintf(&b, "exit_code: %d\n", res.ExitCode)
+	b.WriteString(inline)
+	if blobID != "" {
+		fmt.Fprintf(&b, "\n(output spilled to blob /data/blobs/%s/%s)", tc.pod.ID, blobID)
+	}
+	return b.String(), nil
+}
+
+func (e *Engine) toolReadFile(tc toolCtx, args map[string]any) (string, error) {
+	path := strArg(args, "path")
+	start := intArg(args, "start_line", 0)
+	end := intArg(args, "end_line", 0)
+	if strings.HasPrefix(path, "/data/blobs/") {
+		rest := strings.TrimPrefix(path, "/data/blobs/")
+		i := strings.Index(rest, "/")
+		if i < 0 {
+			return "", fmt.Errorf("invalid blob path %q", path)
+		}
+		blobPodID := rest[:i]
+		blobID := strings.TrimPrefix(rest[i+1:], "/")
+		if blobPodID != tc.pod.ID {
+			return "", fmt.Errorf("blob access denied: blob belongs to pod %q, not %q", blobPodID, tc.pod.ID)
+		}
+		return e.readBlob(tc.pod.ID, blobID, start, end)
+	}
+	return e.deps.Sandbox.ReadFile(tc.ctx, tc.pod, path, start, end)
+}
+
+func (e *Engine) toolWriteFile(tc toolCtx, args map[string]any) (string, error) {
+	path := strArg(args, "path")
+	content := strArg(args, "content")
+	if strings.TrimSpace(path) == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	if err := e.deps.Sandbox.WriteFile(tc.ctx, tc.pod, path, content); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Wrote %d bytes to %s.", len(content), path), nil
+}
+
+func (e *Engine) toolEditFile(tc toolCtx, args map[string]any) (string, error) {
+	if err := e.deps.Sandbox.EditFile(tc.ctx, tc.pod, strArg(args, "path"), strArg(args, "target"), strArg(args, "replacement")); err != nil {
+		return "", err
+	}
+	return "Edit applied.", nil
+}
+
+func (e *Engine) toolManageProcess(tc toolCtx, args map[string]any) (string, error) {
+	action := strArg(args, "action")
+	procID := strArg(args, "proc_id")
+	tail := intArg(args, "tail_lines", 100)
+	out, err := e.deps.Sandbox.ManageProcess(tc.ctx, tc.pod, action, procID, tail)
+	if err != nil {
+		return "", err
+	}
+	inline, blobID, _ := e.spill(tc.pod.ID, out)
+	if blobID != "" {
+		return inline + fmt.Sprintf("\n(output spilled to blob /data/blobs/%s/%s)", tc.pod.ID, blobID), nil
+	}
+	return inline, nil
+}
+
+func (e *Engine) toolWebSearch(tc toolCtx, args map[string]any) (string, error) {
+	if e.deps.Searcher == nil {
+		return "", fmt.Errorf("web_search is unavailable")
+	}
+	limit := intArg(args, "limit", 5)
+	results, err := e.deps.Searcher.Search(tc.ctx, strArg(args, "query"), strArg(args, "categories"), strArg(args, "time_range"), limit)
+	if err != nil {
+		return "", err
+	}
+	if len(results) == 0 {
+		return "No results.", nil
+	}
+	var b strings.Builder
+	for i, r := range results {
+		fmt.Fprintf(&b, "%d. %s\n   %s\n", i+1, r.Title, r.URL)
+		if r.Snippet != "" {
+			fmt.Fprintf(&b, "   %s\n", r.Snippet)
+		}
+	}
+	return b.String(), nil
+}
+
+func (e *Engine) toolWebFetch(tc toolCtx, args map[string]any) (string, error) {
+	if e.deps.Fetcher == nil {
+		return "", fmt.Errorf("web_fetch is unavailable")
+	}
+	format := strArg(args, "format")
+	if format == "" {
+		format = "markdown"
+	}
+	res, err := e.deps.Fetcher.Fetch(tc.ctx, strArg(args, "url"), format, intArg(args, "max_chars", 0), intArg(args, "offset", 0))
+	if err != nil {
+		return "", err
+	}
+	inline, blobID, _ := e.spill(tc.pod.ID, res.Content)
+	var b strings.Builder
+	if res.Title != "" {
+		fmt.Fprintf(&b, "Title: %s\n", res.Title)
+	}
+	b.WriteString(inline)
+	if blobID != "" {
+		fmt.Fprintf(&b, "\n(content spilled to blob /data/blobs/%s/%s)", tc.pod.ID, blobID)
+	}
+	return b.String(), nil
+}
+
+func (e *Engine) toolSendBotMessage(tc toolCtx, args map[string]any) (string, error) {
+	toBot := strArg(args, "to_bot")
+	message := strArg(args, "message")
+	if strings.TrimSpace(toBot) == "" || strings.TrimSpace(message) == "" {
+		return "", fmt.Errorf("to_bot and message are required")
+	}
+
+	targetPod := tc.pod
+	crossPod := false
+
+	var targetBot model.Bot
+	if strings.Contains(toBot, "/") {
+		parts := strings.SplitN(toBot, "/", 2)
+		slug, name := parts[0], parts[1]
+		if slug == tc.pod.Slug {
+			b, err := e.deps.Store.GetBotByPodAndName(tc.ctx, tc.pod.ID, name)
+			if err != nil {
+				return "", fmt.Errorf("unknown target bot %q", toBot)
+			}
+			targetBot = b
+		} else {
+			tp, err := e.deps.Store.GetPodBySlug(tc.ctx, slug)
+			if err != nil {
+				return "", fmt.Errorf("unknown target pod %q", slug)
+			}
+			tb, err := e.deps.Store.GetBotByPodAndName(tc.ctx, tp.ID, name)
+			if err != nil {
+				return "", fmt.Errorf("unknown target bot %q", toBot)
+			}
+			targetPod = tp
+			targetBot = tb
+			crossPod = true
+		}
+	} else {
+		if toBot == tc.bot.Name {
+			return "", fmt.Errorf("cannot message yourself")
+		}
+		b, err := e.deps.Store.GetBotByPodAndName(tc.ctx, tc.pod.ID, toBot)
+		if err != nil {
+			return "", fmt.Errorf("unknown target bot %q", toBot)
+		}
+		targetBot = b
+	}
+
+	privileged := false
+	if crossPod {
+		allowed, priv := e.crossPodAllowed(tc, targetPod, targetBot)
+		if !allowed {
+			return "", fmt.Errorf("cross-pod messaging denied: bot %q in pod %q cannot message %q", tc.bot.Name, tc.pod.Slug, toBot)
+		}
+		privileged = priv
+	}
+
+	nextHop := tc.hop + 1
+	if nextHop > e.maxHops() {
+		if err := e.pauseHop(tc.ctx, targetPod, targetBot, deliverSpec{
+			eventType:     model.EventBotMessage,
+			content:       message,
+			sender:        tc.bot.Name,
+			senderPodID:   tc.pod.ID,
+			senderPodSlug: tc.pod.Slug,
+			authority:     "delegated_user",
+			privileged:    privileged,
+			hopCount:      nextHop,
+			chainID:       tc.chainID,
+		}, nextHop); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("MAX_BOT_HOPS (%d) reached: message to %q paused and awaits operator resume in the UI.", e.maxHops(), toBot), nil
+	}
+
+	if _, _, err := e.deliver(tc.ctx, targetPod, targetBot, deliverSpec{
+		eventType:     model.EventBotMessage,
+		content:       message,
+		sender:        tc.bot.Name,
+		senderPodID:   tc.pod.ID,
+		senderPodSlug: tc.pod.Slug,
+		authority:     "delegated_user",
+		privileged:    privileged,
+		hopCount:      nextHop,
+		chainID:       tc.chainID,
+	}); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Message sent to %q.", toBot), nil
+}
+
+// crossPodAllowed enforces the two-sided privileged cross-pod ACL. It returns
+// (allowed, senderIsPrivileged).
+func (e *Engine) crossPodAllowed(tc toolCtx, targetPod model.Pod, targetBot model.Bot) (bool, bool) {
+	// (a) Sender pod is privileged-active AND target pod opted in.
+	if e.deps.Store.IsPodPrivilegedActive(tc.pod.ID) &&
+		targetPod.AllowPrivilegedMessages &&
+		(len(targetPod.AllowedPrivilegedPods) == 0 || containsString(targetPod.AllowedPrivilegedPods, tc.pod.Slug)) {
+		return true, true
+	}
+	// (b) Reply path on an authorized chain.
+	if e.replyAllowed(tc, targetPod, targetBot) {
+		return true, false
+	}
+	return false, false
+}
+
+// replyAllowed reports whether bot (in tc.pod) may reply back to targetBot in
+// targetPod on the active chain.
+func (e *Engine) replyAllowed(tc toolCtx, targetPod model.Pod, targetBot model.Bot) bool {
+	if !e.deps.Store.IsPodPrivilegedActive(targetPod.ID) {
+		return false
+	}
+	if !tc.pod.AllowPrivilegedMessages {
+		return false
+	}
+	msgs, _ := e.deps.Store.ListMessages(tc.ctx, tc.bot.ID, 0, 500)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.ChainID == tc.chainID && m.EventType == model.EventBotMessage &&
+			m.SenderPodID == targetPod.ID && m.Sender == targetBot.Name {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) toolMemoryUpdate(tc toolCtx, args map[string]any) (string, error) {
+	action := strArg(args, "action")
+	memPath := "/workspace/bots/" + tc.bot.Name + "/MEMORY.md"
+	switch action {
+	case "read":
+		content, err := e.deps.Sandbox.ReadFile(tc.ctx, tc.pod, memPath, 0, 0)
+		if err != nil {
+			return "", err
+		}
+		_ = e.deps.Store.SaveCachedMemory(tc.ctx, tc.bot.ID, content)
+		return content, nil
+	case "write":
+		content := strArg(args, "content")
+		if err := e.deps.Sandbox.WriteFile(tc.ctx, tc.pod, memPath, content); err != nil {
+			return "", err
+		}
+		_ = e.deps.Store.SaveCachedMemory(tc.ctx, tc.bot.ID, content)
+		return "MEMORY.md updated.", nil
+	default:
+		return "", fmt.Errorf("unknown action %q", action)
+	}
+}
+
+func (e *Engine) toolSearchTranscript(tc toolCtx, args map[string]any) (string, error) {
+	if blobID := strArg(args, "blob_id"); blobID != "" {
+		return e.readBlob(tc.pod.ID, blobID, 0, 0)
+	}
+	var msgs []model.Message
+	var err error
+	if query := strArg(args, "query"); query != "" {
+		msgs, err = e.deps.Store.SearchMessagesFTS(tc.ctx, tc.bot.ID, query, intArg(args, "limit", 20))
+	} else {
+		msgs, err = e.deps.Store.ListMessagesRange(tc.ctx, tc.bot.ID, int64(intArg(args, "start_seq", 1)), intArg(args, "limit", 20))
+	}
+	if err != nil {
+		return "", err
+	}
+	return formatTranscript(msgs), nil
+}
+
+func (e *Engine) toolScheduleWake(tc toolCtx, args map[string]any) (string, error) {
+	action := strArg(args, "action")
+	switch action {
+	case "create":
+		prompt := strArg(args, "prompt")
+		if strings.TrimSpace(prompt) == "" {
+			return "", fmt.Errorf("prompt is required to create a schedule")
+		}
+		now := time.Now().UTC()
+		sc := model.Schedule{BotID: tc.bot.ID, Prompt: prompt, Enabled: true}
+		if cronExpr := strArg(args, "cron_expr"); cronExpr != "" {
+			sched, err := cron.ParseStandard(cronExpr)
+			if err != nil {
+				return "", fmt.Errorf("invalid cron_expr (must be 5 fields): %w", err)
+			}
+			sc.Kind = "cron"
+			sc.Spec = cronExpr
+			sc.NextRunAt = sched.Next(now)
+		} else {
+			delay := intArg(args, "delay_seconds", 0)
+			if delay <= 0 {
+				return "", fmt.Errorf("delay_seconds must be > 0 for a one-shot timer")
+			}
+			sc.Kind = "once"
+			sc.Spec = fmt.Sprintf("%d", delay)
+			sc.NextRunAt = now.Add(time.Duration(delay) * time.Second)
+		}
+		created, err := e.deps.Store.CreateSchedule(tc.ctx, sc)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Schedule created: id=%s kind=%s next_run=%s", created.ID, created.Kind, created.NextRunAt.Format(time.RFC3339)), nil
+	case "list":
+		scs, err := e.deps.Store.ListSchedulesByBot(tc.ctx, tc.bot.ID)
+		if err != nil {
+			return "", err
+		}
+		if len(scs) == 0 {
+			return "No schedules.", nil
+		}
+		sort.Slice(scs, func(i, j int) bool { return scs[i].NextRunAt.Before(scs[j].NextRunAt) })
+		var b strings.Builder
+		for _, s := range scs {
+			fmt.Fprintf(&b, "- id=%s kind=%s next_run=%s enabled=%v prompt=%q\n", s.ID, s.Kind, s.NextRunAt.Format(time.RFC3339), s.Enabled, s.Prompt)
+		}
+		return b.String(), nil
+	case "cancel":
+		id := strArg(args, "schedule_id")
+		if id == "" {
+			return "", fmt.Errorf("schedule_id is required to cancel")
+		}
+		if err := e.deps.Store.CancelSchedule(tc.ctx, id, tc.bot.ID); err != nil {
+			return "", err
+		}
+		return "Schedule cancelled.", nil
+	default:
+		return "", fmt.Errorf("unknown action %q", action)
+	}
+}
+
+// ---- helpers ----------------------------------------------------------------
+
+func (e *Engine) spill(podID, output string) (string, string, error) {
+	if e.deps.Blobs == nil {
+		return output, "", nil
+	}
+	return e.deps.Blobs.MaybeSpill(podID, output)
+}
+
+func (e *Engine) readBlob(podID, blobID string, start, end int) (string, error) {
+	if e.deps.Blobs == nil {
+		return "", fmt.Errorf("blob storage is unavailable")
+	}
+	return e.deps.Blobs.ReadBlob(podID, blobID, start, end)
+}
+
+func formatTranscript(msgs []model.Message) string {
+	if len(msgs) == 0 {
+		return "No messages."
+	}
+	var b strings.Builder
+	for _, m := range msgs {
+		content := strings.ReplaceAll(m.Content, "\n", " ")
+		if len(content) > 200 {
+			content = content[:200] + "..."
+		}
+		fmt.Fprintf(&b, "#%d [%s] %s: %s\n", m.Seq, m.Role, m.Sender, content)
+	}
+	return b.String()
+}
+
+func strArg(args map[string]any, key string) string {
+	if v, ok := args[key]; ok {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func intArg(args map[string]any, key string, def int) int {
+	if v, ok := args[key]; ok {
+		switch n := v.(type) {
+		case float64:
+			return int(n)
+		case int:
+			return n
+		case json.Number:
+			if i, err := n.Int64(); err == nil {
+				return int(i)
+			}
+		}
+	}
+	return def
+}
+
+func boolArg(args map[string]any, key string, def bool) bool {
+	if v, ok := args[key]; ok {
+		if b, ok := v.(bool); ok {
+			return b
+		}
+	}
+	return def
+}

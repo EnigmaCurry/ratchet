@@ -1,0 +1,646 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+func newTestStore(t *testing.T) *SQLiteStore {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func mustCreatePod(t *testing.T, s *SQLiteStore, slug string) model.Pod {
+	t.Helper()
+	p, err := s.CreatePod(context.Background(), model.Pod{Slug: slug, DisplayName: slug})
+	if err != nil {
+		t.Fatalf("create pod %q: %v", slug, err)
+	}
+	return p
+}
+
+func mustCreateBot(t *testing.T, s *SQLiteStore, podID, name string) model.Bot {
+	t.Helper()
+	b, err := s.CreateBot(context.Background(), model.Bot{PodID: podID, Name: name, State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("create bot %q: %v", name, err)
+	}
+	return b
+}
+
+func appendMsg(t *testing.T, s *SQLiteStore, botID, podID, content string) model.Message {
+	t.Helper()
+	m, err := s.AppendMessage(context.Background(), model.Message{
+		BotID: botID, PodID: podID, Role: "user", EventType: model.EventUserMessage, Content: content,
+	})
+	if err != nil {
+		t.Fatalf("append message: %v", err)
+	}
+	return m
+}
+
+func TestPodCRUD(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	p, err := s.CreatePod(ctx, model.Pod{Slug: "infra", DisplayName: "Infra"})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if p.ID == "" {
+		t.Fatal("expected generated ID")
+	}
+	if p.CreatedAt.IsZero() {
+		t.Fatal("expected created_at")
+	}
+
+	got, err := s.GetPod(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Slug != "infra" {
+		t.Fatalf("slug = %q", got.Slug)
+	}
+	if got.Env == nil || got.DisabledSkills == nil || got.AllowedPrivilegedPods == nil {
+		t.Fatal("expected non-nil maps/slices on read")
+	}
+
+	bySlug, err := s.GetPodBySlug(ctx, "infra")
+	if err != nil {
+		t.Fatalf("get by slug: %v", err)
+	}
+	if bySlug.ID != p.ID {
+		t.Fatalf("by slug id = %q want %q", bySlug.ID, p.ID)
+	}
+
+	mustCreatePod(t, s, "webapp")
+	pods, err := s.ListPods(ctx)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(pods) != 2 {
+		t.Fatalf("list len = %d", len(pods))
+	}
+	if pods[0].Slug != "infra" || pods[1].Slug != "webapp" {
+		t.Fatalf("unexpected order: %v %v", pods[0].Slug, pods[1].Slug)
+	}
+
+	p.DisplayName = "Infra Updated"
+	p.Env = map[string]string{"A": "b"}
+	upd, err := s.UpdatePod(ctx, p)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if upd.DisplayName != "Infra Updated" || upd.Env["A"] != "b" {
+		t.Fatalf("update not applied: %+v", upd)
+	}
+
+	if err := s.DeletePod(ctx, p.ID); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := s.GetPod(ctx, p.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if err := s.DeletePod(ctx, p.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on double delete, got %v", err)
+	}
+}
+
+func TestPodSlugValidation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	cases := []string{"", "Infra", "has space", "has/slash", "has.dot"}
+	for _, slug := range cases {
+		if _, err := s.CreatePod(ctx, model.Pod{Slug: slug}); err == nil {
+			t.Errorf("expected error for slug %q", slug)
+		}
+	}
+
+	mustCreatePod(t, s, "dup")
+	if _, err := s.CreatePod(ctx, model.Pod{Slug: "dup"}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected duplicate error, got %v", err)
+	}
+}
+
+func TestPrivilegedStartupLatching(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ratchet.db")
+	ctx := context.Background()
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	p, err := s.CreatePod(ctx, model.Pod{Slug: "infra", Privileged: true})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if !p.Privileged {
+		t.Fatal("expected privileged")
+	}
+	if p.PrivilegedActive {
+		t.Fatal("privileged must not be active before restart")
+	}
+	if !p.PrivilegedRestartNeeded {
+		t.Fatal("expected restart-needed")
+	}
+	if s.IsPodPrivilegedActive(p.ID) {
+		t.Fatal("IsPodPrivilegedActive should be false before restart")
+	}
+	s.Close()
+
+	// Reopen simulates a daemon restart.
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	got, err := s2.GetPod(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if !got.PrivilegedActive {
+		t.Fatal("privileged should be active after restart")
+	}
+	if got.PrivilegedRestartNeeded {
+		t.Fatal("no restart needed after latching")
+	}
+	if !s2.IsPodPrivilegedActive(p.ID) {
+		t.Fatal("IsPodPrivilegedActive should be true after restart")
+	}
+
+	// Toggle off: persists immediately but stays active until next restart.
+	got.Privileged = false
+	upd, err := s2.UpdatePod(ctx, got)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if upd.Privileged {
+		t.Fatal("privileged should be false")
+	}
+	if !upd.PrivilegedActive {
+		t.Fatal("still active until restart")
+	}
+	if !upd.PrivilegedRestartNeeded {
+		t.Fatal("restart needed after toggle")
+	}
+	s2.Close()
+
+	s3, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen2: %v", err)
+	}
+	defer s3.Close()
+	got3, err := s3.GetPod(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("get2: %v", err)
+	}
+	if got3.PrivilegedActive {
+		t.Fatal("privileged should be inactive after toggle + restart")
+	}
+	if got3.PrivilegedRestartNeeded {
+		t.Fatal("no restart needed after latch of false")
+	}
+}
+
+func TestBotCRUDAndScoping(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	p1 := mustCreatePod(t, s, "webapp")
+	p2 := mustCreatePod(t, s, "mobile")
+
+	b1 := mustCreateBot(t, s, p1.ID, "coder")
+	if b1.ID == "" || b1.CreatedAt.IsZero() {
+		t.Fatal("expected generated id/timestamp")
+	}
+	// Same name, different pod is allowed.
+	mustCreateBot(t, s, p2.ID, "coder")
+	// Same name, same pod is rejected.
+	if _, err := s.CreateBot(ctx, model.Bot{PodID: p1.ID, Name: "coder"}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected duplicate name error, got %v", err)
+	}
+
+	got, err := s.GetBotByPodAndName(ctx, p1.ID, "coder")
+	if err != nil {
+		t.Fatalf("get by name: %v", err)
+	}
+	if got.ID != b1.ID {
+		t.Fatalf("id mismatch")
+	}
+
+	// Invalid names.
+	for _, name := range []string{"", "Coder", "has space"} {
+		if _, err := s.CreateBot(ctx, model.Bot{PodID: p1.ID, Name: name}); err == nil {
+			t.Errorf("expected error for bot name %q", name)
+		}
+	}
+
+	if err := s.UpdateBotState(ctx, b1.ID, model.BotStateThinking); err != nil {
+		t.Fatalf("update state: %v", err)
+	}
+	got, _ = s.GetBot(ctx, b1.ID)
+	if got.State != model.BotStateThinking {
+		t.Fatalf("state = %q", got.State)
+	}
+
+	b1.Description = "desc"
+	b1.Model = "Qwen4-35B-A3B"
+	if _, err := s.UpdateBot(ctx, b1); err != nil {
+		t.Fatalf("update bot: %v", err)
+	}
+	got, _ = s.GetBot(ctx, b1.ID)
+	if got.Description != "desc" || got.Model != "Qwen4-35B-A3B" {
+		t.Fatalf("update not applied: %+v", got)
+	}
+
+	bots, err := s.ListBotsByPod(ctx, p1.ID)
+	if err != nil {
+		t.Fatalf("list by pod: %v", err)
+	}
+	if len(bots) != 1 {
+		t.Fatalf("list by pod len = %d", len(bots))
+	}
+	all, err := s.ListAllBots(ctx)
+	if err != nil {
+		t.Fatalf("list all: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("list all len = %d", len(all))
+	}
+
+	if err := s.DeleteBot(ctx, b1.ID); err != nil {
+		t.Fatalf("delete bot: %v", err)
+	}
+	if _, err := s.GetBot(ctx, b1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestMessagesList(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "webapp")
+	bot := mustCreateBot(t, s, pod.ID, "coder")
+
+	for i := 1; i <= 5; i++ {
+		appendMsg(t, s, bot.ID, pod.ID, strings.Repeat("m", i))
+	}
+
+	// Newest 3 ascending.
+	msgs, err := s.ListMessages(ctx, bot.ID, 0, 3)
+	if err != nil {
+		t.Fatalf("list newest: %v", err)
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("len = %d", len(msgs))
+	}
+	for i, m := range msgs {
+		if m.Seq != int64(3+i) {
+			t.Fatalf("newest[%d].seq = %d", i, m.Seq)
+		}
+	}
+
+	// beforeSeq pagination ascending.
+	msgs, err = s.ListMessages(ctx, bot.ID, 4, 2)
+	if err != nil {
+		t.Fatalf("list before: %v", err)
+	}
+	if len(msgs) != 2 || msgs[0].Seq != 2 || msgs[1].Seq != 3 {
+		t.Fatalf("before seq = %+v", msgs)
+	}
+
+	after, err := s.ListMessagesAfterSeq(ctx, bot.ID, 3)
+	if err != nil {
+		t.Fatalf("after: %v", err)
+	}
+	if len(after) != 2 || after[0].Seq != 4 || after[1].Seq != 5 {
+		t.Fatalf("after = %+v", after)
+	}
+
+	rng, err := s.ListMessagesRange(ctx, bot.ID, 2, 3)
+	if err != nil {
+		t.Fatalf("range: %v", err)
+	}
+	if len(rng) != 3 || rng[0].Seq != 2 || rng[2].Seq != 4 {
+		t.Fatalf("range = %+v", rng)
+	}
+}
+
+func TestMessagesSenderPodSlug(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "webapp")
+	sender := mustCreatePod(t, s, "infra")
+	bot := mustCreateBot(t, s, pod.ID, "coder")
+
+	appendMsg(t, s, bot.ID, pod.ID, "no sender")
+	_, err := s.AppendMessage(ctx, model.Message{
+		BotID: bot.ID, PodID: pod.ID, Role: "user", EventType: model.EventBotMessage,
+		Content: "from infra", Sender: "ops", SenderPodID: sender.ID,
+	})
+	if err != nil {
+		t.Fatalf("append with sender: %v", err)
+	}
+
+	msgs, err := s.ListMessages(ctx, bot.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("len = %d", len(msgs))
+	}
+	if msgs[0].SenderPodSlug != "" {
+		t.Fatalf("msg0 sender slug = %q", msgs[0].SenderPodSlug)
+	}
+	if msgs[1].SenderPodSlug != "infra" || msgs[1].SenderPodID != sender.ID {
+		t.Fatalf("msg1 sender = %q/%q", msgs[1].SenderPodSlug, msgs[1].SenderPodID)
+	}
+}
+
+func TestSearchMessagesFTS(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	podA := mustCreatePod(t, s, "pod-a")
+	podB := mustCreatePod(t, s, "pod-b")
+	botA := mustCreateBot(t, s, podA.ID, "coder")
+	botB := mustCreateBot(t, s, podB.ID, "coder")
+
+	appendMsg(t, s, botA.ID, podA.ID, "the quick brown fox jumps over the lazy dog")
+	appendMsg(t, s, botA.ID, podA.ID, "deploy to production now")
+	appendMsg(t, s, botB.ID, podB.ID, "production outage at quick scale")
+
+	// Strict bot_id isolation: only botA's production message should return.
+	got, err := s.SearchMessagesFTS(ctx, botA.ID, "production", 10)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(got) != 1 || got[0].Content != "deploy to production now" {
+		t.Fatalf("search results = %+v", got)
+	}
+
+	got, err = s.SearchMessagesFTS(ctx, botB.ID, "production", 10)
+	if err != nil {
+		t.Fatalf("search botB: %v", err)
+	}
+	if len(got) != 1 || got[0].Content != "production outage at quick scale" {
+		t.Fatalf("botB results = %+v", got)
+	}
+
+	// Punctuation is quoted into safe tokens.
+	appendMsg(t, s, botA.ID, podA.ID, "server-error: 500! please (retry)")
+	got, err = s.SearchMessagesFTS(ctx, botA.ID, "500!", 10)
+	if err != nil {
+		t.Fatalf("search punctuation: %v", err)
+	}
+	if len(got) != 1 || !strings.Contains(got[0].Content, "server-error") {
+		t.Fatalf("punctuation results = %+v", got)
+	}
+
+	// Pure-punctuation query must not error and yields nothing.
+	got, err = s.SearchMessagesFTS(ctx, botA.ID, "!!! ( ) ??? \" \"", 10)
+	if err != nil {
+		t.Fatalf("search pure punctuation: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("expected empty, got %+v", got)
+	}
+
+	// FTS5 operator words must not be interpreted as syntax.
+	if _, err := s.SearchMessagesFTS(ctx, botA.ID, `OR NOT AND "production"`, 10); err != nil {
+		t.Fatalf("operator query errored: %v", err)
+	}
+}
+
+func TestMailboxClaimDrainResume(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "webapp")
+	bot := mustCreateBot(t, s, pod.ID, "coder")
+
+	base := time.Now().UTC().Add(-time.Hour)
+	for i := 1; i <= 3; i++ {
+		_, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+			BotID: bot.ID, PodID: pod.ID, EventType: model.EventUserMessage,
+			Payload:   []byte(fmt.Sprintf(`{"n":%d}`, i)),
+			CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		})
+		if err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+	}
+
+	// Claim oldest first.
+	first, err := s.ClaimNextMailbox(ctx, bot.ID)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if first == nil {
+		t.Fatal("expected an event")
+	}
+	if string(first.Payload) != `{"n":1}` {
+		t.Fatalf("first payload = %s", first.Payload)
+	}
+	if first.Status != model.MailboxProcessing {
+		t.Fatalf("first status = %q", first.Status)
+	}
+
+	// Drain the remaining two in FIFO order.
+	drained, err := s.DrainPendingMailbox(ctx, bot.ID)
+	if err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if len(drained) != 2 {
+		t.Fatalf("drained len = %d", len(drained))
+	}
+	if string(drained[0].Payload) != `{"n":2}` || string(drained[1].Payload) != `{"n":3}` {
+		t.Fatalf("drained order = %s %s", drained[0].Payload, drained[1].Payload)
+	}
+	if drained[0].Status != model.MailboxProcessing {
+		t.Fatalf("drained status = %q", drained[0].Status)
+	}
+
+	// Nothing left.
+	none, err := s.ClaimNextMailbox(ctx, bot.ID)
+	if err != nil {
+		t.Fatalf("claim none: %v", err)
+	}
+	if none != nil {
+		t.Fatal("expected nil")
+	}
+
+	// Paused -> resume.
+	for i := 0; i < 2; i++ {
+		_, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+			BotID: bot.ID, PodID: pod.ID, EventType: model.EventBotMessage,
+			Status: model.MailboxPausedHopLimit, HopCount: 5,
+		})
+		if err != nil {
+			t.Fatalf("enqueue paused: %v", err)
+		}
+	}
+	paused, err := s.ListPausedMailbox(ctx, bot.ID)
+	if err != nil {
+		t.Fatalf("list paused: %v", err)
+	}
+	if len(paused) != 2 {
+		t.Fatalf("paused len = %d", len(paused))
+	}
+
+	n, err := s.ResumePausedMailbox(ctx, bot.ID)
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("resumed count = %d", n)
+	}
+	// Now claimable and hop_count reset.
+	resumed, err := s.ClaimNextMailbox(ctx, bot.ID)
+	if err != nil {
+		t.Fatalf("claim resumed: %v", err)
+	}
+	if resumed == nil || resumed.HopCount != 0 || resumed.Status != model.MailboxProcessing {
+		t.Fatalf("resumed event = %+v", resumed)
+	}
+
+	ids, err := s.ListBotsWithPendingMailbox(ctx)
+	if err != nil {
+		t.Fatalf("list pending bots: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != bot.ID {
+		t.Fatalf("pending bots = %v", ids)
+	}
+}
+
+func TestCheckpoints(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "webapp")
+	bot := mustCreateBot(t, s, pod.ID, "coder")
+
+	cp1, err := s.CreateCheckpoint(ctx, model.Checkpoint{BotID: bot.ID, CoveredThroughSeq: 10, SummaryMarkdown: "first"})
+	if err != nil {
+		t.Fatalf("create cp1: %v", err)
+	}
+	cp2, err := s.CreateCheckpoint(ctx, model.Checkpoint{BotID: bot.ID, CoveredThroughSeq: 20, SummaryMarkdown: "second"})
+	if err != nil {
+		t.Fatalf("create cp2: %v", err)
+	}
+	if cp1.ID == "" || cp2.ID == "" {
+		t.Fatal("expected ids")
+	}
+
+	got, err := s.GetCheckpoint(ctx, cp1.ID)
+	if err != nil || got.SummaryMarkdown != "first" {
+		t.Fatalf("get cp1: %v %+v", err, got)
+	}
+
+	cps, err := s.ListCheckpoints(ctx, bot.ID)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(cps) != 2 || cps[0].CoveredThroughSeq != 10 || cps[1].CoveredThroughSeq != 20 {
+		t.Fatalf("list = %+v", cps)
+	}
+
+	// Set active checkpoint on bot.
+	if err := s.SetBotActiveCheckpoint(ctx, bot.ID, cp2.ID); err != nil {
+		t.Fatalf("set active: %v", err)
+	}
+	b, _ := s.GetBot(ctx, bot.ID)
+	if b.ActiveCheckpointID != cp2.ID {
+		t.Fatalf("active checkpoint = %q", b.ActiveCheckpointID)
+	}
+}
+
+func TestSchedulesDue(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "webapp")
+	bot := mustCreateBot(t, s, pod.ID, "coder")
+
+	now := time.Now().UTC()
+	past := now.Add(-time.Minute)
+	future := now.Add(time.Hour)
+
+	due, err := s.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "once", NextRunAt: past, Enabled: true})
+	if err != nil {
+		t.Fatalf("create due: %v", err)
+	}
+	if _, err := s.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "once", NextRunAt: future, Enabled: true}); err != nil {
+		t.Fatalf("create future: %v", err)
+	}
+	if _, err := s.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "once", NextRunAt: past, Enabled: false}); err != nil {
+		t.Fatalf("create disabled: %v", err)
+	}
+
+	dueScheds, err := s.ListDueSchedules(ctx, now)
+	if err != nil {
+		t.Fatalf("list due: %v", err)
+	}
+	if len(dueScheds) != 1 || dueScheds[0].ID != due.ID {
+		t.Fatalf("due = %+v", dueScheds)
+	}
+
+	if err := s.UpdateScheduleAfterRun(ctx, due.ID, future, false); err != nil {
+		t.Fatalf("update after run: %v", err)
+	}
+	dueScheds, _ = s.ListDueSchedules(ctx, now)
+	if len(dueScheds) != 0 {
+		t.Fatalf("due after run = %+v", dueScheds)
+	}
+
+	if err := s.CancelSchedule(ctx, due.ID, bot.ID); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if _, err := s.GetSchedule(ctx, due.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	// Cancel scoped to wrong bot must not succeed.
+	if err := s.CancelSchedule(ctx, "nope", bot.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestCachedMemoryAndSkills(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	if got, err := s.GetCachedMemory(ctx, "bot-1"); err != nil || got != "" {
+		t.Fatalf("miss memory = %q %v", got, err)
+	}
+	if err := s.SaveCachedMemory(ctx, "bot-1", "pinned notes"); err != nil {
+		t.Fatalf("save memory: %v", err)
+	}
+	if err := s.SaveCachedMemory(ctx, "bot-1", "updated notes"); err != nil {
+		t.Fatalf("update memory: %v", err)
+	}
+	got, err := s.GetCachedMemory(ctx, "bot-1")
+	if err != nil || got != "updated notes" {
+		t.Fatalf("memory = %q %v", got, err)
+	}
+
+	skills, err := s.GetCachedPodSkills(ctx, "pod-1", "coder")
+	if err != nil || skills == nil || len(skills) != 0 {
+		t.Fatalf("miss skills = %#v %v", skills, err)
+	}
+	want := []model.SkillMeta{{Name: "bash", Description: "run commands", Scope: "pod"}}
+	if err := s.SaveCachedPodSkills(ctx, "pod-1", "coder", want); err != nil {
+		t.Fatalf("save skills: %v", err)
+	}
+	skills, err = s.GetCachedPodSkills(ctx, "pod-1", "coder")
+	if err != nil || len(skills) != 1 || skills[0].Name != "bash" {
+		t.Fatalf("skills = %+v %v", skills, err)
+	}
+}

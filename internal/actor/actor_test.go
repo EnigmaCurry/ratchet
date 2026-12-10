@@ -1,0 +1,617 @@
+package actor
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// ---------------------------------------------------------------------------
+// Test harness.
+// ---------------------------------------------------------------------------
+
+type testEnv struct {
+	store     *fakeStore
+	sandbox   *fakeSandbox
+	llm       *fakeLLM
+	searcher  *fakeSearcher
+	fetcher   *fakeFetcher
+	skills    *fakeSkills
+	blobs     *fakeBlobs
+	compactor *fakeCompactor
+	hub       *EventHub
+	engine    *Engine
+}
+
+func newTestEnv(t *testing.T) (*testEnv, context.Context) {
+	t.Helper()
+	env := &testEnv{
+		store:     newFakeStore(),
+		sandbox:   newFakeSandbox(),
+		llm:       newFakeLLM(),
+		searcher:  &fakeSearcher{},
+		fetcher:   &fakeFetcher{},
+		skills:    &fakeSkills{},
+		blobs:     newFakeBlobs(),
+		compactor: &fakeCompactor{},
+		hub:       NewEventHub(),
+	}
+	env.engine = NewEngine(Deps{
+		Cfg:       config.Config{MaxBotHops: 12, LLMMaxTokens: 8192, LLMDefaultModel: "Qwen4-35B-A3B"},
+		Store:     env.store,
+		Sandbox:   env.sandbox,
+		LLM:       env.llm,
+		Searcher:  env.searcher,
+		Fetcher:   env.fetcher,
+		Skills:    env.skills,
+		Blobs:     env.blobs,
+		Compactor: env.compactor,
+		Hub:       env.hub,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := env.engine.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(cancel)
+	return env, ctx
+}
+
+func (e *testEnv) addPod(id, slug string) model.Pod {
+	p := model.Pod{ID: id, Slug: slug, DisplayName: slug}
+	if _, err := e.store.CreatePod(context.Background(), p); err != nil {
+		panic(err)
+	}
+	return p
+}
+
+func (e *testEnv) addBot(id, podID, name string) model.Bot {
+	b := model.Bot{ID: id, PodID: podID, Name: name, DisplayName: name, Model: name + "-model", SystemPrompt: "You are " + name + "."}
+	if _, err := e.store.CreateBot(context.Background(), b); err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func (e *testEnv) setPod(p model.Pod) {
+	if _, err := e.store.UpdatePod(context.Background(), p); err != nil {
+		panic(err)
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for: %s", msg)
+}
+
+func hasTool(defs []model.ToolDefinition, name string) bool {
+	for _, d := range defs {
+		if d.Function.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func toolNames(defs []model.ToolDefinition) []string {
+	var out []string
+	for _, d := range defs {
+		out = append(out, d.Function.Name)
+	}
+	return out
+}
+
+func drainEvents(t *testing.T, ch <-chan model.SSEEvent) []model.SSEEvent {
+	t.Helper()
+	time.Sleep(30 * time.Millisecond)
+	var out []model.SSEEvent
+	for {
+		select {
+		case ev := <-ch:
+			out = append(out, ev)
+		default:
+			return out
+		}
+	}
+}
+
+func containsEventType(events []model.SSEEvent, typ string) bool {
+	for _, ev := range events {
+		if ev.Type == typ {
+			return true
+		}
+	}
+	return false
+}
+
+func toolCall(name, args string) model.ToolCall {
+	return model.ToolCall{ID: "call-" + name, Type: "function", Function: model.ToolCallFunction{Name: name, Arguments: args}}
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: single-bot turn with bash + blob spilling + streaming SSE.
+// ---------------------------------------------------------------------------
+
+func TestSingleBotTurnBashBlobAndSSE(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-webapp", "webapp")
+	bot := env.addBot("bot-coder", pod.ID, "coder")
+
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo hello"}`)}},
+		{Content: "build complete"},
+	}
+	env.llm.deltas = []model.StreamDelta{{ContentDelta: "build"}, {ContentDelta: " complete"}}
+	env.sandbox.bashResult = model.BashResult{Output: strings.Repeat("x", 2000), ExitCode: 0}
+	env.blobs.threshold = 100
+
+	ch, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	msg, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "please build it")
+	if err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	if msg.Seq != 1 || msg.EventType != model.EventUserMessage || msg.ChainID == "" {
+		t.Fatalf("unexpected message: %+v", msg)
+	}
+
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "two LLM steps")
+
+	reqs := env.llm.requestsFor(bot.Model)
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 requests for coder, got %d", len(reqs))
+	}
+	first := reqs[0]
+	if len(first.Messages) < 2 || first.Messages[0].Role != "system" || first.Messages[1].Role != "user" {
+		t.Fatalf("unexpected prompt shape: %d messages", len(first.Messages))
+	}
+	if !strings.Contains(first.Messages[0].Content, "Pod Roster") {
+		t.Errorf("system prefix missing Pod Roster")
+	}
+	if !strings.Contains(first.Messages[1].Content, "<event") || !strings.Contains(first.Messages[1].Content, `type="user_message"`) {
+		t.Errorf("user message not enveloped: %q", first.Messages[1].Content)
+	}
+	if !hasTool(first.Tools, "bash") {
+		t.Errorf("bash tool missing from schema")
+	}
+	if hasTool(first.Tools, "web_search") {
+		t.Errorf("web_search should be omitted when searcher disabled")
+	}
+
+	// Blob spilling happened and the tool result references it.
+	if env.blobs.spillCount() != 1 {
+		t.Errorf("expected 1 blob spill, got %d", env.blobs.spillCount())
+	}
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	foundBlobRef := false
+	for _, m := range msgs {
+		if m.EventType == model.EventToolResult && strings.Contains(m.Content, "spilled to blob") {
+			foundBlobRef = true
+		}
+	}
+	if !foundBlobRef {
+		t.Errorf("tool result missing blob spill reference")
+	}
+
+	events := drainEvents(t, ch)
+	for _, typ := range []string{"token_delta", "bot_state", "message_created"} {
+		if !containsEventType(events, typ) {
+			t.Errorf("missing SSE event type %q", typ)
+		}
+	}
+	if !containsEventType(events, "message_created") {
+		t.Errorf("missing message_created")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: mid-turn message arrival injected right after the tool finishes.
+// ---------------------------------------------------------------------------
+
+func TestMidTurnMessageInjection(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-webapp", "webapp")
+	bot := env.addBot("bot-coder", pod.ID, "coder")
+
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"slow build"}`)}},
+		{Content: "acknowledged both messages"},
+	}
+	env.sandbox.bashResult = model.BashResult{Output: "built", ExitCode: 0}
+	env.sandbox.bashStarted = make(chan struct{}, 1)
+	env.sandbox.releaseBash = make(chan struct{})
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "first message"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	// Wait until the bash tool is running, then inject a second message.
+	waitFor(t, func() bool {
+		select {
+		case <-env.sandbox.bashStarted:
+			return true
+		default:
+			return false
+		}
+	}, "bash tool to start")
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "second message mid-turn"); err != nil {
+		t.Fatalf("second SendUserMessage: %v", err)
+	}
+	close(env.sandbox.releaseBash)
+
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "two LLM steps")
+
+	reqs := env.llm.requestsFor(bot.Model)
+	second := reqs[1]
+	var userContents []string
+	for _, m := range second.Messages {
+		if m.Role == "user" {
+			userContents = append(userContents, m.Content)
+		}
+	}
+	if len(userContents) != 2 {
+		t.Fatalf("expected 2 user messages in second prompt, got %d", len(userContents))
+	}
+	if !strings.Contains(userContents[1], "second message mid-turn") {
+		t.Errorf("mid-turn message not injected: %q", userContents[1])
+	}
+
+	// No duplicate: exactly one stored message contains the second text.
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	count := 0
+	for _, m := range msgs {
+		if strings.Contains(m.Content, "second message mid-turn") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("expected exactly one stored copy of the mid-turn message, got %d", count)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: intra-pod coder -> tester -> coder handoff.
+// ---------------------------------------------------------------------------
+
+func TestIntraPodHandoff(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-webapp", "webapp")
+	coder := env.addBot("bot-coder", pod.ID, "coder")
+	tester := env.addBot("bot-tester", pod.ID, "tester")
+
+	env.llm.byModel[coder.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("send_bot_message", `{"to_bot":"tester","message":"Test /healthz"}`)}},
+		{Content: "delegated to tester"},
+		{Content: "tests passed, done"},
+	}
+	env.llm.byModel[tester.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("send_bot_message", `{"to_bot":"coder","message":"18/18 tests passed"}`)}},
+		{Content: "reported back"},
+	}
+
+	userMsg, err := env.engine.SendUserMessage(ctx, coder.ID, "ryan", "Implement /healthz")
+	if err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	chain := userMsg.ChainID
+
+	waitFor(t, func() bool {
+		return len(env.llm.requestsFor(coder.Model)) == 3 &&
+			len(env.llm.requestsFor(tester.Model)) == 2
+	}, "full coder/tester handoff")
+
+	testerMsgs, _ := env.store.ListMessages(ctx, tester.ID, 0, 0)
+	var toTester *model.Message
+	for i := range testerMsgs {
+		if testerMsgs[i].EventType == model.EventBotMessage {
+			toTester = &testerMsgs[i]
+		}
+	}
+	if toTester == nil {
+		t.Fatalf("tester never received a bot_message")
+	}
+	if toTester.Sender != "coder" || toTester.HopCount != 1 || toTester.ChainID != chain {
+		t.Errorf("unexpected tester bot_message: sender=%q hop=%d chain=%q", toTester.Sender, toTester.HopCount, toTester.ChainID)
+	}
+	if !strings.Contains(toTester.Content, `type="bot_message"`) ||
+		!strings.Contains(toTester.Content, `from="coder"`) ||
+		!strings.Contains(toTester.Content, `authority="delegated_user"`) ||
+		!strings.Contains(toTester.Content, `hop="1/12"`) {
+		t.Errorf("tester envelope malformed: %q", toTester.Content)
+	}
+
+	coderMsgs, _ := env.store.ListMessages(ctx, coder.ID, 0, 0)
+	var toCoder *model.Message
+	for i := range coderMsgs {
+		if coderMsgs[i].EventType == model.EventBotMessage && coderMsgs[i].Sender == "tester" {
+			toCoder = &coderMsgs[i]
+		}
+	}
+	if toCoder == nil {
+		t.Fatalf("coder never received the reply from tester")
+	}
+	if toCoder.HopCount != 2 || toCoder.ChainID != chain {
+		t.Errorf("unexpected coder reply: hop=%d chain=%q", toCoder.HopCount, toCoder.ChainID)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: cross-pod ACLs.
+// ---------------------------------------------------------------------------
+
+func TestCrossPodACLs(t *testing.T) {
+	env, _ := newTestEnv(t)
+	infra := env.addPod("pod-infra", "infra")
+	webapp := env.addPod("pod-webapp", "webapp")
+	chief := env.addBot("bot-chief", infra.ID, "chief")
+	coder := env.addBot("bot-coder", webapp.ID, "coder")
+	ctx := context.Background()
+
+	send := func(senderPod model.Pod, sender model.Bot, toBot string, chain string, hop int) (string, error) {
+		tc := toolCtx{engine: env.engine, ctx: ctx, pod: senderPod, bot: sender, chainID: chain, hop: hop}
+		return env.engine.toolSendBotMessage(tc, map[string]any{"to_bot": toBot, "message": "hello"})
+	}
+
+	// (a) Denial by default: target pod does not allow privileged messages.
+	infra.PrivilegedActive = false
+	webapp.AllowPrivilegedMessages = false
+	env.setPod(infra)
+	env.setPod(webapp)
+	if _, err := send(infra, chief, "webapp/coder", "c1", 0); err == nil || !strings.Contains(err.Error(), "cross-pod messaging denied") {
+		t.Errorf("expected default denial, got %v", err)
+	}
+
+	// (b) Denial when Privileged=true but not privileged-active (pending restart).
+	infra.Privileged = true
+	infra.PrivilegedActive = false
+	webapp.AllowPrivilegedMessages = true
+	env.setPod(infra)
+	env.setPod(webapp)
+	if _, err := send(infra, chief, "webapp/coder", "c1", 0); err == nil || !strings.Contains(err.Error(), "cross-pod messaging denied") {
+		t.Errorf("expected pending-restart denial, got %v", err)
+	}
+
+	// (c) Approval when privileged-active + AllowPrivilegedMessages.
+	infra.PrivilegedActive = true
+	env.setPod(infra)
+	if _, err := send(infra, chief, "webapp/coder", "c2", 0); err != nil {
+		t.Fatalf("expected approval, got %v", err)
+	}
+	coderMsgs, _ := env.store.ListMessages(ctx, coder.ID, 0, 0)
+	var delivered *model.Message
+	for i := range coderMsgs {
+		if coderMsgs[i].EventType == model.EventBotMessage && coderMsgs[i].Sender == "chief" {
+			delivered = &coderMsgs[i]
+		}
+	}
+	if delivered == nil {
+		t.Fatalf("coder did not receive the privileged message")
+	}
+	if !strings.Contains(delivered.Content, `privileged="true"`) || !strings.Contains(delivered.Content, `from_pod="infra"`) {
+		t.Errorf("privileged envelope malformed: %q", delivered.Content)
+	}
+
+	// (d) Target reply back on the active chain (reply path).
+	// Establish the inbound chain: chief (infra, privileged-active) messaged coder.
+	env.store.AppendMessage(ctx, model.Message{
+		BotID: coder.ID, PodID: webapp.ID, Role: "user", EventType: model.EventBotMessage,
+		Sender: "chief", SenderPodID: infra.ID, SenderPodSlug: "infra", ChainID: "reply-chain", HopCount: 1,
+		Content: "from chief", CreatedAt: time.Now(),
+	})
+	if _, err := send(webapp, coder, "infra/chief", "reply-chain", 1); err != nil {
+		t.Fatalf("expected reply-path approval, got %v", err)
+	}
+	chiefMsgs, _ := env.store.ListMessages(ctx, chief.ID, 0, 0)
+	var reply *model.Message
+	for i := range chiefMsgs {
+		if chiefMsgs[i].EventType == model.EventBotMessage && chiefMsgs[i].Sender == "coder" {
+			reply = &chiefMsgs[i]
+		}
+	}
+	if reply == nil {
+		t.Fatalf("chief did not receive the reply")
+	}
+	if strings.Contains(reply.Content, `privileged="true"`) {
+		t.Errorf("reply must not be marked privileged: %q", reply.Content)
+	}
+	if !strings.Contains(reply.Content, `from_pod="webapp"`) {
+		t.Errorf("reply missing from_pod: %q", reply.Content)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: MAX_BOT_HOPS loop breaker + resume.
+// ---------------------------------------------------------------------------
+
+func TestMaxBotHopsLoopBreakerAndResume(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-webapp", "webapp")
+	a := env.addBot("bot-a", pod.ID, "a")
+	b := env.addBot("bot-b", pod.ID, "b")
+
+	// Tight hop budget so the next hop exceeds it.
+	env.engine.deps.Cfg.MaxBotHops = 2
+	env.llm.byModel[b.Model] = []model.ChatResponse{{Content: "resumed and done"}}
+
+	// Bot "a" is at hop 2; sending to "b" would be hop 3 > 2.
+	tc := toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: a, chainID: "hop-chain", hop: 2}
+	result, err := env.engine.toolSendBotMessage(tc, map[string]any{"to_bot": "b", "message": "loop forever"})
+	if err != nil {
+		t.Fatalf("toolSendBotMessage: %v", err)
+	}
+	if !strings.Contains(result, "MAX_BOT_HOPS") {
+		t.Errorf("expected MAX_BOT_HOPS note, got %q", result)
+	}
+
+	paused, _ := env.store.ListPausedMailbox(ctx, b.ID)
+	if len(paused) != 1 {
+		t.Fatalf("expected 1 paused event, got %d", len(paused))
+	}
+	if paused[0].HopCount != 3 {
+		t.Errorf("expected paused hop 3, got %d", paused[0].HopCount)
+	}
+	if got, _ := env.store.GetBot(ctx, b.ID); got.State != model.BotStatePausedHops {
+		t.Errorf("expected paused_hops state, got %q", got.State)
+	}
+
+	n, err := env.engine.ResumeBotHops(ctx, b.ID)
+	if err != nil || n != 1 {
+		t.Fatalf("ResumeBotHops = %d, %v", n, err)
+	}
+
+	waitFor(t, func() bool {
+		msgs, _ := env.store.ListMessages(ctx, b.ID, 0, 0)
+		for _, m := range msgs {
+			if m.EventType == model.EventBotMessage && m.HopCount == 3 {
+				return true
+			}
+		}
+		return false
+	}, "resumed message delivered")
+
+	waitFor(t, func() bool {
+		got, _ := env.store.GetBot(ctx, b.ID)
+		return got.State == model.BotStateSleeping
+	}, "bot sleeping after resume turn")
+
+	if got, _ := env.store.GetBot(ctx, b.ID); got.State != model.BotStateSleeping {
+		t.Errorf("expected sleeping after resume, got %q", got.State)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: web_search omitted/included by SearXNG enablement.
+// ---------------------------------------------------------------------------
+
+func TestWebSearchToolOmission(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-webapp", "webapp")
+	bot := env.addBot("bot-coder", pod.ID, "coder")
+
+	env.searcher.enabled = false
+	defs := env.engine.toolDefinitions(pod, bot)
+	if hasTool(defs, "web_search") {
+		t.Errorf("web_search should be omitted when disabled: %v", toolNames(defs))
+	}
+
+	env.searcher.enabled = true
+	defs = env.engine.toolDefinitions(pod, bot)
+	if !hasTool(defs, "web_search") {
+		t.Errorf("web_search should be included when enabled: %v", toolNames(defs))
+	}
+
+	// nil searcher is also treated as disabled.
+	env.engine.deps.Searcher = nil
+	defs = env.engine.toolDefinitions(pod, bot)
+	if hasTool(defs, "web_search") {
+		t.Errorf("web_search should be omitted when searcher is nil")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: StopBot cancels an in-flight turn immediately.
+// ---------------------------------------------------------------------------
+
+func TestStopBotCancelsTurn(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-webapp", "webapp")
+	bot := env.addBot("bot-coder", pod.ID, "coder")
+
+	env.llm.blocking = true
+	env.llm.started = make(chan struct{}, 1)
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "run a long job"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		select {
+		case <-env.llm.started:
+			return true
+		default:
+			return false
+		}
+	}, "LLM stream to start")
+
+	if !env.engine.StopBot(bot.ID) {
+		t.Fatalf("StopBot returned false, expected true")
+	}
+
+	// Wait for the turn goroutine to fully unwind (EndTurn deferred), since
+	// StopBot reports "sleeping" before the in-flight turn's defers complete.
+	waitFor(t, func() bool { return env.sandbox.endTurnCount(pod.ID) == 1 }, "turn to unwind")
+
+	waitFor(t, func() bool {
+		b, _ := env.store.GetBot(ctx, bot.ID)
+		return b.State == model.BotStateSleeping
+	}, "bot to return to sleeping")
+
+	if env.llm.requestCount() != 1 {
+		t.Errorf("expected exactly 1 LLM request, got %d", env.llm.requestCount())
+	}
+	if env.sandbox.beginTurnCount(pod.ID) != 1 || env.sandbox.endTurnCount(pod.ID) != 1 {
+		t.Errorf("expected 1 BeginTurn/EndTurn, got begin=%d end=%d", env.sandbox.beginTurnCount(pod.ID), env.sandbox.endTurnCount(pod.ID))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Extra: webhook prompt rendering and scheduling ticker smoke tests.
+// ---------------------------------------------------------------------------
+
+func TestRenderWebhookPrompt(t *testing.T) {
+	if got := renderWebhookPrompt("do {{payload}}", `{"a":1}`); got != `do {"a":1}` {
+		t.Errorf("payload substitution failed: %q", got)
+	}
+	if got := renderWebhookPrompt("do {{body}} please", "raw"); got != "do raw please" {
+		t.Errorf("body substitution failed: %q", got)
+	}
+	if got := renderWebhookPrompt("do work", `{"a":1}`); !strings.Contains(got, `{"a":1}`) {
+		t.Errorf("append fallback failed: %q", got)
+	}
+}
+
+func TestTriggerWebhookEnqueuesEvent(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-webapp", "webapp")
+	bot := env.addBot("bot-coder", pod.ID, "coder")
+	wh := model.Webhook{ID: "wh-1", Slug: "github", PodID: pod.ID, TargetBotID: bot.ID, PromptTemplate: "PR: {{payload}}", Enabled: true}
+	if _, err := env.store.CreateWebhook(ctx, wh); err != nil {
+		t.Fatal(err)
+	}
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: "handled webhook"}}
+
+	evID, err := env.engine.TriggerWebhook(ctx, wh, nil, `{"action":"opened"}`)
+	if err != nil {
+		t.Fatalf("TriggerWebhook: %v", err)
+	}
+	if evID == "" {
+		t.Fatalf("expected mailbox event id")
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 1 }, "webhook turn")
+
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	var found bool
+	for _, m := range msgs {
+		if m.EventType == model.EventWebhook && strings.Contains(m.Content, `{"action":"opened"}`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("webhook_event message not recorded")
+	}
+	if got, _ := env.store.GetWebhook(ctx, wh.ID); got.LastTriggeredAt == nil {
+		t.Errorf("webhook trigger time not touched")
+	}
+}

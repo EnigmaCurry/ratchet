@@ -1,0 +1,338 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+func chat(content string) []model.ChatMessage {
+	return []model.ChatMessage{{Role: "user", Content: content}}
+}
+
+func eventually(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("condition not met within %v", timeout)
+}
+
+// gateServer records request arrival order (using the first message's content
+// as an id) and holds each request until it receives a release token or the
+// client disconnects.
+type gateServer struct {
+	mu      sync.Mutex
+	order   []string
+	release chan struct{}
+}
+
+func newGate() *gateServer {
+	return &gateServer{release: make(chan struct{})}
+}
+
+func (g *gateServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	var rb struct {
+		Messages []model.ChatMessage `json:"messages"`
+	}
+	_ = json.Unmarshal(body, &rb)
+	id := ""
+	if len(rb.Messages) > 0 {
+		id = rb.Messages[0].Content
+	}
+
+	g.mu.Lock()
+	g.order = append(g.order, id)
+	g.mu.Unlock()
+
+	select {
+	case <-g.release:
+	case <-r.Context().Done():
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	content, _ := json.Marshal(id)
+	fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%s},\"finish_reason\":\"stop\"}]}\n\n", content)
+	fmt.Fprint(w, "data: [DONE]\n\n")
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (g *gateServer) orderSnapshot() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]string, len(g.order))
+	copy(out, g.order)
+	return out
+}
+
+func TestPriorityPreemption(t *testing.T) {
+	g := newGate()
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "", "test-model", 1, 128)
+	ctx := context.Background()
+
+	run := func(id string, prio model.Priority) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.CompleteStream(ctx, model.ChatRequest{Priority: prio, Messages: chat(id)}, nil)
+			done <- err
+		}()
+		return done
+	}
+
+	a := run("a", model.PriorityExternal) // P2, holds the only slot
+	eventually(t, 2*time.Second, func() bool { return len(g.orderSnapshot()) == 1 && g.orderSnapshot()[0] == "a" })
+
+	b := run("b", model.PriorityCompaction) // P3
+	cc := run("c", model.PriorityUI)        // P0
+	d := run("d", model.PriorityExternal)   // P2
+
+	// Queued requests must not reach the server while the slot is held.
+	time.Sleep(50 * time.Millisecond)
+	if got := g.orderSnapshot(); len(got) != 1 {
+		t.Fatalf("queued requests leaked to server: %v", got)
+	}
+
+	g.release <- struct{}{} // release "a"
+	eventually(t, 2*time.Second, func() bool { return len(g.orderSnapshot()) == 2 && g.orderSnapshot()[1] == "c" })
+
+	g.release <- struct{}{} // release "c"
+	eventually(t, 2*time.Second, func() bool { return len(g.orderSnapshot()) == 3 && g.orderSnapshot()[2] == "d" })
+
+	g.release <- struct{}{} // release "d"
+	eventually(t, 2*time.Second, func() bool { return len(g.orderSnapshot()) == 4 && g.orderSnapshot()[3] == "b" })
+
+	g.release <- struct{}{} // release "b"
+
+	for _, done := range []<-chan error{a, cc, d, b} {
+		if err := <-done; err != nil {
+			t.Fatalf("request errored: %v", err)
+		}
+	}
+
+	want := []string{"a", "c", "d", "b"}
+	got := g.orderSnapshot()
+	if len(got) != len(want) {
+		t.Fatalf("order = %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("order = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestContextCancellationQueuedWaiter(t *testing.T) {
+	g := newGate()
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "", "test-model", 1, 128)
+
+	aDone := make(chan error, 1)
+	go func() {
+		_, err := c.CompleteStream(context.Background(), model.ChatRequest{Priority: model.PriorityUI, Messages: chat("a")}, nil)
+		aDone <- err
+	}()
+	eventually(t, 2*time.Second, func() bool { return len(g.orderSnapshot()) == 1 })
+
+	ctx2, cancel := context.WithCancel(context.Background())
+	bDone := make(chan error, 1)
+	go func() {
+		_, err := c.CompleteStream(ctx2, model.ChatRequest{Priority: model.PriorityUI, Messages: chat("b")}, nil)
+		bDone <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond) // let "b" enqueue
+	cancel()
+
+	select {
+	case err := <-bDone:
+		if err == nil {
+			t.Fatal("expected cancellation error")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued waiter did not abort promptly")
+	}
+
+	// The active request is unaffected and still completes cleanly.
+	g.release <- struct{}{}
+	select {
+	case err := <-aDone:
+		if err != nil {
+			t.Fatalf("active request errored: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("active request did not complete")
+	}
+}
+
+func TestContextCancellationInFlight(t *testing.T) {
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "", "test-model", 1, 128)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	var mu sync.Mutex
+	var deltas []model.StreamDelta
+	gotDelta := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.CompleteStream(ctx, model.ChatRequest{Priority: model.PriorityUI, Messages: chat("x")}, func(d model.StreamDelta) {
+			mu.Lock()
+			deltas = append(deltas, d)
+			mu.Unlock()
+			select {
+			case gotDelta <- struct{}{}:
+			default:
+			}
+		})
+		done <- err
+	}()
+
+	<-started
+	// Wait until the client has actually consumed a delta, so the stream is
+	// genuinely in flight before we cancel.
+	select {
+	case <-gotDelta:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no delta received before cancellation")
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected cancellation error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight stream did not abort promptly")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(deltas) == 0 || deltas[0].ContentDelta != "partial" {
+		t.Fatalf("deltas = %+v", deltas)
+	}
+}
+
+func TestSSEStreamAssembly(t *testing.T) {
+	big := strings.Repeat("z", 100*1024)
+
+	var sb strings.Builder
+	line := func(obj string) { fmt.Fprintf(&sb, "data: %s\n\n", obj) }
+	line(`{"choices":[{"delta":{"reasoning_content":"think"}}]}`)
+	line(`{"choices":[{"delta":{"reasoning_content":"ing"}}]}`)
+	line(`{"choices":[{"delta":{"reasoning":" more"}}]}`)
+	line(`{"choices":[{"delta":{"content":"Hello"}}]}`)
+	line(`{"choices":[{"delta":{"content":" world"}}]}`)
+	line(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_","arguments":""}}]}}]}`)
+	line(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"{\"city\":"}}]}}]}`)
+	line(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]}}]}`)
+	line(`{"choices":[{"delta":{"content":"` + big + `"}}]}`)
+	line(`{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":22}}`)
+	line(`[DONE]`)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sb.String())
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "", "test-model", 1, 128)
+
+	var mu sync.Mutex
+	var contentParts, reasoningParts []string
+	resp, err := c.CompleteStream(context.Background(),
+		model.ChatRequest{Priority: model.PriorityUI, Messages: chat("hi")},
+		func(d model.StreamDelta) {
+			mu.Lock()
+			defer mu.Unlock()
+			if d.ContentDelta != "" {
+				contentParts = append(contentParts, d.ContentDelta)
+			}
+			if d.ReasoningDelta != "" {
+				reasoningParts = append(reasoningParts, d.ReasoningDelta)
+			}
+		},
+	)
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+
+	if resp.ReasoningContent != "thinking more" {
+		t.Fatalf("reasoning = %q", resp.ReasoningContent)
+	}
+	wantContent := "Hello world" + big
+	if resp.Content != wantContent {
+		t.Fatalf("content length = %d want %d", len(resp.Content), len(wantContent))
+	}
+	if len(resp.ToolCalls) != 1 {
+		t.Fatalf("tool calls = %+v", resp.ToolCalls)
+	}
+	tc := resp.ToolCalls[0]
+	if tc.ID != "call_1" || tc.Type != "function" || tc.Function.Name != "get_weather" || tc.Function.Arguments != `{"city":"Paris"}` {
+		t.Fatalf("tool call = %+v", tc)
+	}
+	if resp.FinishReason != "stop" || resp.PromptTokens != 11 || resp.CompletionTokens != 22 {
+		t.Fatalf("resp meta = %+v", resp)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(contentParts, "") != resp.Content {
+		t.Fatalf("content deltas mismatch")
+	}
+	if strings.Join(reasoningParts, "") != "thinking more" {
+		t.Fatalf("reasoning deltas = %v", reasoningParts)
+	}
+}
+
+func TestNonStreamingJSONResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"done","reasoning_content":"thought","tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":6}}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "", "test-model", 1, 128)
+	resp, err := c.CompleteStream(context.Background(), model.ChatRequest{Priority: model.PriorityUI, Messages: chat("hi")}, nil)
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if resp.Content != "done" || resp.ReasoningContent != "thought" || len(resp.ToolCalls) != 1 || resp.ToolCalls[0].ID != "t1" {
+		t.Fatalf("resp = %+v", resp)
+	}
+}

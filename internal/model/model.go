@@ -1,0 +1,436 @@
+package model
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+)
+
+// Priority levels for the global local-GPU LLM slot scheduler.
+type Priority int
+
+const (
+	PriorityUI         Priority = 0 // P0: Interactive UI turns
+	PriorityPeerOrProc Priority = 1 // P1: Intra/cross-pod bot_message & process_event wakeups
+	PriorityExternal   Priority = 2 // P2: Inbound webhook_event & timer_event wakeups
+	PriorityCompaction Priority = 3 // P3: Background compaction passes
+)
+
+// Bot runtime states.
+const (
+	BotStateSleeping    = "sleeping"
+	BotStateThinking    = "thinking"
+	BotStateRunningTool = "running_tool"
+	BotStatePausedHops  = "paused_hops"
+	BotStateCompacting  = "compacting"
+)
+
+// Event types for messages and mailbox_events.
+const (
+	EventUserMessage  = "user_message"
+	EventBotMessage   = "bot_message"
+	EventWebhook      = "webhook_event"
+	EventProcessExit  = "process_event"
+	EventTimer        = "timer_event"
+	EventAssistant    = "assistant_reply"
+	EventToolResult   = "tool_result"
+	EventSystemNotice = "system_notice"
+)
+
+// Mailbox event statuses.
+const (
+	MailboxPending        = "pending"
+	MailboxProcessing     = "processing"
+	MailboxPausedHopLimit = "paused_hop_limit"
+	MailboxDone           = "done"
+	MailboxFailed         = "failed"
+)
+
+// Pod represents an isolated workspace, container, network, and bot namespace.
+type Pod struct {
+	ID                      string            `json:"id"`
+	Slug                    string            `json:"slug"`
+	DisplayName             string            `json:"display_name"`
+	CreatedBy               string            `json:"created_by"`
+	SandboxImage            string            `json:"sandbox_image"`
+	Env                     map[string]string `json:"env"`
+	DisabledSkills          []string          `json:"disabled_skills"`
+	Privileged              bool              `json:"privileged"`
+	PrivilegedActive        bool              `json:"privileged_active"`
+	PrivilegedRestartNeeded bool              `json:"privileged_restart_required"`
+	AllowPrivilegedMessages bool              `json:"allow_privileged_messages"`
+	AllowedPrivilegedPods   []string          `json:"allowed_privileged_pods"`
+	IdleReapSeconds         int               `json:"idle_reap_seconds"`
+	CreatedAt               time.Time         `json:"created_at"`
+}
+
+// Bot represents an event-driven agent inside a Pod with one lifelong thread.
+type Bot struct {
+	ID                 string            `json:"id"`
+	PodID              string            `json:"pod_id"`
+	Name               string            `json:"name"`
+	DisplayName        string            `json:"display_name"`
+	Description        string            `json:"description"`
+	SystemPrompt       string            `json:"system_prompt"`
+	Model              string            `json:"model"`
+	ReasoningEffort    string            `json:"reasoning_effort"`
+	Temperature        float64           `json:"temperature"`
+	ContextWindow      int               `json:"context_window"`
+	DefaultCwd         string            `json:"default_cwd"`
+	Env                map[string]string `json:"env"`
+	DisabledSkills     []string          `json:"disabled_skills"`
+	ActiveCheckpointID string            `json:"active_checkpoint_id,omitempty"`
+	State              string            `json:"state"`
+	CurrentActivity    string            `json:"current_activity,omitempty"`
+	CreatedAt          time.Time         `json:"created_at"`
+}
+
+// ToolCall matches the OpenAI tool_calls schema.
+type ToolCall struct {
+	ID       string           `json:"id"`
+	Type     string           `json:"type"`
+	Function ToolCallFunction `json:"function"`
+}
+
+type ToolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// Message is one entry in a bot's lifelong conversation timeline.
+type Message struct {
+	Seq              int64      `json:"seq"`
+	BotID            string     `json:"bot_id"`
+	PodID            string     `json:"pod_id"`
+	Role             string     `json:"role"` // system, user, assistant, tool
+	EventType        string     `json:"event_type"`
+	Sender           string     `json:"sender"`
+	SenderPodID      string     `json:"sender_pod_id,omitempty"`
+	SenderPodSlug    string     `json:"sender_pod_slug,omitempty"`
+	ChainID          string     `json:"chain_id"`
+	HopCount         int        `json:"hop_count"`
+	Content          string     `json:"content"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
+	BlobID           string     `json:"blob_id,omitempty"`
+	TokenEstimate    int        `json:"token_estimate"`
+	CreatedAt        time.Time  `json:"created_at"`
+}
+
+// Checkpoint stores a structured compaction summary covering messages <= CoveredThroughSeq.
+type Checkpoint struct {
+	ID                string    `json:"id"`
+	BotID             string    `json:"bot_id"`
+	CoveredThroughSeq int64     `json:"covered_through_seq"`
+	SummaryMarkdown   string    `json:"summary_markdown"`
+	TokenEstimate     int       `json:"token_estimate"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+// MailboxEvent is a durable queued wakeup for a bot.
+type MailboxEvent struct {
+	ID          string          `json:"id"`
+	BotID       string          `json:"bot_id"`
+	PodID       string          `json:"pod_id"`
+	SenderPodID string          `json:"sender_pod_id,omitempty"`
+	EventType   string          `json:"event_type"`
+	Payload     json.RawMessage `json:"payload"`
+	ChainID     string          `json:"chain_id"`
+	HopCount    int             `json:"hop_count"`
+	Status      string          `json:"status"`
+	CreatedAt   time.Time       `json:"created_at"`
+}
+
+// Webhook defines an inbound HTTP trigger mapped to a target bot in a Pod.
+type Webhook struct {
+	ID              string     `json:"id"`
+	Slug            string     `json:"slug"`
+	PodID           string     `json:"pod_id"`
+	TargetBotID     string     `json:"target_bot_id"`
+	SecretMode      string     `json:"secret_mode"` // bearer | hmac_sha256
+	SecretValue     string     `json:"secret_value,omitempty"`
+	PromptTemplate  string     `json:"prompt_template"`
+	Enabled         bool       `json:"enabled"`
+	LastTriggeredAt *time.Time `json:"last_triggered_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+}
+
+// Schedule defines a one-shot timer or recurring cron wakeup for a bot.
+type Schedule struct {
+	ID        string    `json:"id"`
+	BotID     string    `json:"bot_id"`
+	Kind      string    `json:"kind"` // once | cron
+	Spec      string    `json:"spec"`
+	Prompt    string    `json:"prompt"`
+	NextRunAt time.Time `json:"next_run_at"`
+	Enabled   bool      `json:"enabled"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// SkillSource tracks a UI-installed Git skill repository.
+type SkillSource struct {
+	ID        string    `json:"id"`
+	Scope     string    `json:"scope"` // global | pod
+	PodID     string    `json:"pod_id,omitempty"`
+	Name      string    `json:"name"`
+	RepoURL   string    `json:"repo_url"`
+	Ref       string    `json:"ref"`
+	LocalPath string    `json:"local_path"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// SkillMeta holds parsed SKILL.md frontmatter and resolved sandbox-readable path.
+type SkillMeta struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Scope       string `json:"scope"`        // bot | pod | global
+	SandboxPath string `json:"sandbox_path"` // path inside pod sandbox (e.g. /workspace/skills/foo/SKILL.md or /opt/ratchet/skills/foo/SKILL.md)
+	HostPath    string `json:"host_path,omitempty"`
+	Enabled     bool   `json:"enabled"`
+}
+
+// PodVMStatus describes the live container state of a Pod's stateless sandbox.
+type PodVMStatus struct {
+	PodID         string        `json:"pod_id"`
+	PodSlug       string        `json:"pod_slug"`
+	State         string        `json:"state"` // reaped | booting | active | idle_grace
+	ContainerName string        `json:"container_name"`
+	ContainerID   string        `json:"container_id,omitempty"`
+	Image         string        `json:"image"`
+	ActiveTurns   int           `json:"active_turns"`
+	UserProcs     int           `json:"user_procs"`
+	Processes     []ProcessInfo `json:"processes,omitempty"`
+	IdleSince     *time.Time    `json:"idle_since,omitempty"`
+}
+
+// ProcessInfo represents either a tracked background job or a live container process.
+type ProcessInfo struct {
+	ProcID       string     `json:"proc_id,omitempty"`
+	PID          int        `json:"pid,omitempty"`
+	BotID        string     `json:"bot_id,omitempty"`
+	Command      string     `json:"command"`
+	Cwd          string     `json:"cwd,omitempty"`
+	Running      bool       `json:"running"`
+	ExitCode     *int       `json:"exit_code,omitempty"`
+	NotifyOnExit bool       `json:"notify_on_exit,omitempty"`
+	LogPath      string     `json:"log_path,omitempty"`
+	StartedAt    time.Time  `json:"started_at"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+}
+
+// BashRequest configures a foreground or background shell command in a Pod sandbox.
+type BashRequest struct {
+	Pod          Pod
+	BotID        string
+	BotName      string
+	BotEnv       map[string]string
+	Command      string
+	Cwd          string
+	WaitSeconds  int
+	Background   bool
+	NotifyOnExit bool
+}
+
+// BashResult returns foreground execution results or background job metadata.
+type BashResult struct {
+	Backgrounded bool   `json:"backgrounded"`
+	ProcID       string `json:"proc_id,omitempty"`
+	LogPath      string `json:"log_path,omitempty"`
+	Output       string `json:"output"`
+	ExitCode     int    `json:"exit_code"`
+}
+
+// ProcessExitNotice is emitted by SandboxManager when a notify_on_exit background process exits.
+type ProcessExitNotice struct {
+	PodID      string    `json:"pod_id"`
+	PodSlug    string    `json:"pod_slug"`
+	BotID      string    `json:"bot_id"`
+	ProcID     string    `json:"proc_id"`
+	Command    string    `json:"command"`
+	ExitCode   int       `json:"exit_code"`
+	LogPath    string    `json:"log_path"`
+	TailOutput string    `json:"tail_output"`
+	FinishedAt time.Time `json:"finished_at"`
+}
+
+// SandboxManager manages per-pod stateless Docker containers, volumes, networks, processes, and files.
+type SandboxManager interface {
+	EnsurePodResources(ctx context.Context, pod Pod) error
+	RunBash(ctx context.Context, req BashRequest) (BashResult, error)
+	ManageProcess(ctx context.Context, pod Pod, action, procID string, tailLines int) (string, error)
+	ReadFile(ctx context.Context, pod Pod, path string, startLine, endLine int) (string, error)
+	WriteFile(ctx context.Context, pod Pod, path, content string) error
+	EditFile(ctx context.Context, pod Pod, path, target, replacement string) error
+	ReadRawFileIfActive(ctx context.Context, pod Pod, path string) (string, bool, error)
+	ListPodSkillFilesIfActive(ctx context.Context, pod Pod, botName string) ([]SkillFileEntry, bool, error)
+	PodStatus(ctx context.Context, pod Pod) (PodVMStatus, error)
+	ResetPodVM(ctx context.Context, pod Pod) error
+	RemovePodResources(ctx context.Context, pod Pod, removeVolume bool) error
+	BeginTurn(podID string)
+	EndTurn(podID string)
+	SetExitCallback(fn func(ProcessExitNotice))
+	StartReaper(ctx context.Context)
+}
+
+// SkillFileEntry carries raw SKILL.md content read from inside an active Pod container.
+type SkillFileEntry struct {
+	Scope       string // pod | bot
+	SandboxPath string
+	Content     string
+}
+
+// ToolDefinition is a GBNF-safe OpenAI function tool definition.
+type ToolDefinition struct {
+	Type     string             `json:"type"`
+	Function ToolFunctionSchema `json:"function"`
+}
+
+type ToolFunctionSchema struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+// ChatMessage is an OpenAI-compatible chat message sent to llm-bridge.
+type ChatMessage struct {
+	Role             string     `json:"role"`
+	Content          string     `json:"content"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
+}
+
+// ChatRequest configures a streaming or non-streaming completion request.
+type ChatRequest struct {
+	Priority        Priority
+	Model           string
+	Messages        []ChatMessage
+	Tools           []ToolDefinition
+	Temperature     *float64
+	MaxTokens       int
+	ReasoningEffort string
+}
+
+// StreamDelta represents incremental tokens streamed from llm-bridge.
+type StreamDelta struct {
+	ContentDelta   string `json:"content_delta,omitempty"`
+	ReasoningDelta string `json:"reasoning_delta,omitempty"`
+}
+
+// ChatResponse is the assembled assistant message at the end of a completion.
+type ChatResponse struct {
+	Content          string     `json:"content"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	FinishReason     string     `json:"finish_reason,omitempty"`
+	PromptTokens     int        `json:"prompt_tokens,omitempty"`
+	CompletionTokens int        `json:"completion_tokens,omitempty"`
+}
+
+// LLMClient schedules and streams completions against llm-bridge / llama.cpp.
+type LLMClient interface {
+	CompleteStream(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (ChatResponse, error)
+}
+
+// SearchResult is one compact item returned from SearXNG.
+type SearchResult struct {
+	Title         string `json:"title"`
+	URL           string `json:"url"`
+	Snippet       string `json:"snippet"`
+	Engine        string `json:"engine,omitempty"`
+	PublishedDate string `json:"published_date,omitempty"`
+}
+
+// FetchResult is the extracted content returned by web_fetch.
+type FetchResult struct {
+	URL        string `json:"url"`
+	Title      string `json:"title,omitempty"`
+	Format     string `json:"format"`
+	Content    string `json:"content"`
+	TotalChars int    `json:"total_chars"`
+	Truncated  bool   `json:"truncated"`
+	NextOffset int    `json:"next_offset,omitempty"`
+}
+
+// SSEEvent is broadcast to connected Web UI clients for live updates.
+type SSEEvent struct {
+	Type    string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created
+	PodID   string `json:"pod_id,omitempty"`
+	BotID   string `json:"bot_id,omitempty"`
+	Payload any    `json:"payload"`
+}
+
+// Store persists all Control Plane entities in SQLite (WAL + FTS5).
+type Store interface {
+	Close() error
+
+	// Pods
+	CreatePod(ctx context.Context, pod Pod) (Pod, error)
+	GetPod(ctx context.Context, id string) (Pod, error)
+	GetPodBySlug(ctx context.Context, slug string) (Pod, error)
+	ListPods(ctx context.Context) ([]Pod, error)
+	UpdatePod(ctx context.Context, pod Pod) (Pod, error)
+	DeletePod(ctx context.Context, id string) error
+	IsPodPrivilegedActive(podID string) bool
+
+	// Bots
+	CreateBot(ctx context.Context, bot Bot) (Bot, error)
+	GetBot(ctx context.Context, id string) (Bot, error)
+	GetBotByPodAndName(ctx context.Context, podID, name string) (Bot, error)
+	ListBotsByPod(ctx context.Context, podID string) ([]Bot, error)
+	ListAllBots(ctx context.Context) ([]Bot, error)
+	UpdateBot(ctx context.Context, bot Bot) (Bot, error)
+	UpdateBotState(ctx context.Context, botID, state string) error
+	SetBotActiveCheckpoint(ctx context.Context, botID, checkpointID string) error
+	DeleteBot(ctx context.Context, id string) error
+
+	// Messages & FTS5
+	AppendMessage(ctx context.Context, msg Message) (Message, error)
+	ListMessages(ctx context.Context, botID string, beforeSeq int64, limit int) ([]Message, error)
+	ListMessagesAfterSeq(ctx context.Context, botID string, afterSeq int64) ([]Message, error)
+	ListMessagesRange(ctx context.Context, botID string, startSeq int64, limit int) ([]Message, error)
+	SearchMessagesFTS(ctx context.Context, botID, query string, limit int) ([]Message, error)
+
+	// Checkpoints
+	CreateCheckpoint(ctx context.Context, cp Checkpoint) (Checkpoint, error)
+	GetCheckpoint(ctx context.Context, id string) (Checkpoint, error)
+	ListCheckpoints(ctx context.Context, botID string) ([]Checkpoint, error)
+
+	// Mailbox
+	EnqueueMailbox(ctx context.Context, ev MailboxEvent) (MailboxEvent, error)
+	ClaimNextMailbox(ctx context.Context, botID string) (*MailboxEvent, error)
+	DrainPendingMailbox(ctx context.Context, botID string) ([]MailboxEvent, error)
+	UpdateMailboxStatus(ctx context.Context, id, status string) error
+	ListPausedMailbox(ctx context.Context, botID string) ([]MailboxEvent, error)
+	ResumePausedMailbox(ctx context.Context, botID string) (int, error)
+	ListBotsWithPendingMailbox(ctx context.Context) ([]string, error)
+
+	// Webhooks
+	CreateWebhook(ctx context.Context, wh Webhook) (Webhook, error)
+	GetWebhook(ctx context.Context, id string) (Webhook, error)
+	GetWebhookBySlug(ctx context.Context, slug string) (Webhook, error)
+	ListWebhooksByPod(ctx context.Context, podID string) ([]Webhook, error)
+	UpdateWebhook(ctx context.Context, wh Webhook) (Webhook, error)
+	TouchWebhookTriggered(ctx context.Context, id string, at time.Time) error
+	DeleteWebhook(ctx context.Context, id string) error
+
+	// Schedules
+	CreateSchedule(ctx context.Context, sc Schedule) (Schedule, error)
+	GetSchedule(ctx context.Context, id string) (Schedule, error)
+	ListSchedulesByBot(ctx context.Context, botID string) ([]Schedule, error)
+	ListDueSchedules(ctx context.Context, now time.Time) ([]Schedule, error)
+	UpdateScheduleAfterRun(ctx context.Context, id string, nextRun time.Time, enabled bool) error
+	CancelSchedule(ctx context.Context, id, botID string) error
+
+	// Skill Sources & Cache
+	CreateSkillSource(ctx context.Context, src SkillSource) (SkillSource, error)
+	GetSkillSource(ctx context.Context, id string) (SkillSource, error)
+	ListSkillSources(ctx context.Context, scope, podID string) ([]SkillSource, error)
+	TouchSkillSource(ctx context.Context, id string, at time.Time) error
+	DeleteSkillSource(ctx context.Context, id string) error
+	SaveCachedMemory(ctx context.Context, botID, content string) error
+	GetCachedMemory(ctx context.Context, botID string) (string, error)
+	SaveCachedPodSkills(ctx context.Context, podID, botName string, skills []SkillMeta) error
+	GetCachedPodSkills(ctx context.Context, podID, botName string) ([]SkillMeta, error)
+}

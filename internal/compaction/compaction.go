@@ -1,0 +1,434 @@
+// Package compaction implements the two-tier context-compaction strategy:
+// Tier 1 Pod-scoped output blob spilling, and Tier 2 high/low watermark
+// structured history compaction with KV-cache-stable prompt assembly.
+package compaction
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+const (
+	spillHeadBytes   = 2048
+	spillTailBytes   = 2048
+	toolCallOverhead = 20
+)
+
+// BlobStore spills oversized Pod-scoped tool output to disk and serves
+// ACL-checked, line-numbered reads.
+type BlobStore struct {
+	blobsDir            string
+	spillThresholdBytes int
+}
+
+// NewBlobStore constructs a Tier 1 blob spiller.
+func NewBlobStore(blobsDir string, spillThresholdBytes int) *BlobStore {
+	return &BlobStore{
+		blobsDir:            blobsDir,
+		spillThresholdBytes: spillThresholdBytes,
+	}
+}
+
+// MaybeSpill returns output unchanged when it fits within the threshold.
+// Otherwise it writes the full output to <blobsDir>/<podID>/<uuid>.txt and
+// returns a compact head+pointer+tail inline summary plus the blob ID.
+func (b *BlobStore) MaybeSpill(podID, output string) (string, string, error) {
+	if len(output) <= b.spillThresholdBytes {
+		return output, "", nil
+	}
+	if err := validatePathSegment(podID, "pod"); err != nil {
+		return "", "", err
+	}
+
+	blobID := uuid.NewString()
+	dir := filepath.Join(b.blobsDir, podID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", err
+	}
+	path := filepath.Join(dir, blobID+".txt")
+	if err := os.WriteFile(path, []byte(output), 0o644); err != nil {
+		return "", "", err
+	}
+
+	lines := countLines(output)
+	pointer := fmt.Sprintf(
+		"\n...[Spilled full output (%d bytes, %d lines) to blob %s at /data/blobs/%s/%s.txt — use read_file or search_transcript(blob_id=%q) to inspect]...\n",
+		len(output), lines, blobID, podID, blobID, blobID,
+	)
+	inline := headBytes(output, spillHeadBytes) + pointer + tailBytes(output, spillTailBytes)
+	return inline, blobID, nil
+}
+
+// ReadBlob returns 1-based line-numbered text for a blob scoped to podID.
+func (b *BlobStore) ReadBlob(podID, blobID string, startLine, endLine int) (string, error) {
+	if err := validatePathSegment(podID, "pod"); err != nil {
+		return "", err
+	}
+	if err := validateBlobID(blobID); err != nil {
+		return "", err
+	}
+
+	base := strings.TrimSuffix(blobID, ".txt")
+	dir := filepath.Join(b.blobsDir, podID)
+	path := filepath.Join(dir, base+".txt")
+	if !isWithin(dir, path) {
+		return "", errors.New("compaction: cross-pod blob access denied")
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return lineNumbered(string(content), startLine, endLine), nil
+}
+
+func validatePathSegment(s, what string) error {
+	if s == "" {
+		return fmt.Errorf("compaction: empty %s id", what)
+	}
+	if s == "." || s == ".." {
+		return fmt.Errorf("compaction: invalid %s id %q", what, s)
+	}
+	if strings.Contains(s, "..") || strings.ContainsAny(s, `/\`) {
+		return fmt.Errorf("compaction: invalid %s id %q", what, s)
+	}
+	return nil
+}
+
+func validateBlobID(blobID string) error {
+	if err := validatePathSegment(blobID, "blob"); err != nil {
+		return err
+	}
+	base := strings.TrimSuffix(blobID, ".txt")
+	if base == "" || base == "." || base == ".." {
+		return fmt.Errorf("compaction: invalid blob id %q", blobID)
+	}
+	return nil
+}
+
+func isWithin(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// headBytes returns up to n leading bytes, trimmed to a UTF-8 boundary.
+func headBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// tailBytes returns up to n trailing bytes, trimmed to a UTF-8 boundary.
+func tailBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	start := len(s) - n
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+func countLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	n := strings.Count(s, "\n")
+	if !strings.HasSuffix(s, "\n") {
+		n++
+	}
+	return n
+}
+
+// lineNumbered renders lines[startLine..endLine] (1-based, inclusive) with
+// "N: " prefixes.
+func lineNumbered(content string, startLine, endLine int) string {
+	lines := strings.Split(content, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if startLine < 1 {
+		startLine = 1
+	}
+	if endLine <= 0 || endLine > len(lines) {
+		endLine = len(lines)
+	}
+	if startLine > len(lines) {
+		return ""
+	}
+	var sb strings.Builder
+	for i := startLine; i <= endLine; i++ {
+		fmt.Fprintf(&sb, "%d: %s\n", i, lines[i-1])
+	}
+	return sb.String()
+}
+
+// Compactor implements Tier 2 high/low watermark structured compaction.
+type Compactor struct {
+	store                model.Store
+	llm                  model.LLMClient
+	highPct              int
+	lowPct               int
+	defaultContextWindow int
+}
+
+// NewCompactor constructs a Tier 2 compactor.
+func NewCompactor(store model.Store, llm model.LLMClient, highPct, lowPct, defaultContextWindow int) *Compactor {
+	return &Compactor{
+		store:                store,
+		llm:                  llm,
+		highPct:              highPct,
+		lowPct:               lowPct,
+		defaultContextWindow: defaultContextWindow,
+	}
+}
+
+// EstimateTokens approximates token count with the ~4 chars/token heuristic.
+func (c *Compactor) EstimateTokens(text string) int {
+	if text == "" {
+		return 0
+	}
+	return (len(text) + 3) / 4
+}
+
+func (c *Compactor) estimateMessage(m model.Message) int {
+	n := c.EstimateTokens(m.Content) + c.EstimateTokens(m.ReasoningContent)
+	for _, tc := range m.ToolCalls {
+		n += c.EstimateTokens(tc.Function.Name) + c.EstimateTokens(tc.Function.Arguments) + toolCallOverhead
+	}
+	return n
+}
+
+func (c *Compactor) estimateTotal(systemPrefix string, checkpoint *model.Checkpoint, recent []model.Message) int {
+	total := c.EstimateTokens(systemPrefix)
+	if checkpoint != nil {
+		total += c.EstimateTokens(checkpoint.SummaryMarkdown) + toolCallOverhead
+	}
+	for _, m := range recent {
+		total += c.estimateMessage(m)
+	}
+	return total
+}
+
+// ShouldCompact reports whether the estimated context is at/above the high
+// watermark and there is enough history to compact.
+func (c *Compactor) ShouldCompact(bot model.Bot, checkpoint *model.Checkpoint, recent []model.Message, systemPrefix string) bool {
+	if len(recent) < 4 {
+		return false
+	}
+	window := bot.ContextWindow
+	if window <= 0 {
+		window = c.defaultContextWindow
+	}
+	threshold := window * c.highPct / 100
+	return c.estimateTotal(systemPrefix, checkpoint, recent) >= threshold
+}
+
+// BuildPromptMessages assembles a KV-cache-stable prompt: static system prefix,
+// optional checkpoint context, then append-only recent messages with reasoning
+// stripped from completed assistant turns.
+func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.Checkpoint, recent []model.Message) []model.ChatMessage {
+	out := []model.ChatMessage{
+		{Role: "system", Content: systemPrefix},
+	}
+	var covered int64
+	if checkpoint != nil {
+		covered = checkpoint.CoveredThroughSeq
+		out = append(out, model.ChatMessage{
+			Role:    "system",
+			Content: fmt.Sprintf("[Compacted History Checkpoint through seq %d]\n\n%s", checkpoint.CoveredThroughSeq, checkpoint.SummaryMarkdown),
+		})
+	}
+	for _, m := range recent {
+		if m.Seq <= covered {
+			continue
+		}
+		cm := model.ChatMessage{
+			Role:       m.Role,
+			Content:    m.Content,
+			ToolCalls:  m.ToolCalls,
+			ToolCallID: m.ToolCallID,
+		}
+		if m.Role != "assistant" {
+			cm.ReasoningContent = m.ReasoningContent
+		}
+		out = append(out, cm)
+	}
+	return out
+}
+
+// Compact folds messages older than the low watermark into a structured
+// checkpoint summary and persists it as the bot's active checkpoint.
+func (c *Compactor) Compact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string) (*model.Checkpoint, error) {
+	var prev *model.Checkpoint
+	if bot.ActiveCheckpointID != "" && c.store != nil {
+		if cp, err := c.store.GetCheckpoint(ctx, bot.ActiveCheckpointID); err == nil {
+			prev = &cp
+		}
+	}
+
+	var covered int64
+	if prev != nil {
+		covered = prev.CoveredThroughSeq
+	}
+
+	var msgs []model.Message
+	if c.store != nil {
+		var err error
+		msgs, err = c.store.ListMessagesAfterSeq(ctx, bot.ID, covered)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(msgs) == 0 {
+		return prev, nil
+	}
+
+	window := bot.ContextWindow
+	if window <= 0 {
+		window = c.defaultContextWindow
+	}
+	target := window * c.lowPct / 100
+	// Reserve roughly half the low watermark for the new summary, half for the
+	// recent tail that stays verbatim.
+	tailBudget := (target - c.EstimateTokens(systemPrefix)) / 2
+	if tailBudget < 0 {
+		tailBudget = 0
+	}
+
+	split := chooseSplit(msgs, tailBudget, c.estimateMessage)
+	if split <= 0 {
+		return prev, nil
+	}
+
+	summary, err := c.summarize(ctx, bot, prev, msgs[:split])
+	if err != nil {
+		return nil, err
+	}
+
+	cp := model.Checkpoint{
+		ID:                uuid.NewString(),
+		BotID:             bot.ID,
+		CoveredThroughSeq: msgs[split-1].Seq,
+		SummaryMarkdown:   summary,
+		TokenEstimate:     c.EstimateTokens(summary),
+		CreatedAt:         time.Now(),
+	}
+	created := cp
+	if c.store != nil {
+		created, err = c.store.CreateCheckpoint(ctx, cp)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.store.SetBotActiveCheckpoint(ctx, bot.ID, created.ID); err != nil {
+			return nil, err
+		}
+	}
+	return &created, nil
+}
+
+// msgGroup is a run of messages that must stay together across a split: a
+// single non-tool message, or an assistant-with-toolcalls plus its tool results.
+type msgGroup struct {
+	start  int // inclusive index into msgs
+	end    int // exclusive index into msgs
+	tokens int
+}
+
+func buildGroups(msgs []model.Message, est func(model.Message) int) []msgGroup {
+	var groups []msgGroup
+	i := 0
+	for i < len(msgs) {
+		m := msgs[i]
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			j := i + 1
+			for j < len(msgs) && msgs[j].Role == "tool" {
+				j++
+			}
+			groups = append(groups, msgGroup{start: i, end: j, tokens: groupTokens(msgs[i:j], est)})
+			i = j
+		} else {
+			groups = append(groups, msgGroup{start: i, end: i + 1, tokens: est(m)})
+			i++
+		}
+	}
+	return groups
+}
+
+func groupTokens(msgs []model.Message, est func(model.Message) int) int {
+	total := 0
+	for _, m := range msgs {
+		total += est(m)
+	}
+	return total
+}
+
+// chooseSplit picks the index where the recent tail begins, keeping whole
+// groups under maxTailTokens and never splitting a tool-call assistant from its
+// tool results.
+func chooseSplit(msgs []model.Message, maxTailTokens int, est func(model.Message) int) int {
+	groups := buildGroups(msgs, est)
+	split := len(msgs)
+	tailTokens := 0
+	for g := len(groups) - 1; g >= 0; g-- {
+		grp := groups[g]
+		if tailTokens+grp.tokens <= maxTailTokens {
+			tailTokens += grp.tokens
+			split = grp.start
+		} else {
+			break
+		}
+	}
+	return split
+}
+
+func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Checkpoint, msgs []model.Message) (string, error) {
+	var sb strings.Builder
+	sb.WriteString("You are compacting the older portion of a long-lived agent conversation for bot " + bot.Name + ".\n")
+	sb.WriteString("Produce a concise structured Markdown summary using EXACTLY these sections:\n\n")
+	sb.WriteString("## Objectives\n\n## Pod Workspace & Infra State\n\n## Decisions & Findings\n\n## Peer Bot Handoffs\n\n## Archive Pointers\n\n")
+	sb.WriteString("Preserve exact paths, SHAs, IPs, hostnames and concrete facts. Do not invent details.\n")
+	if prev != nil && prev.SummaryMarkdown != "" {
+		sb.WriteString("\nFold this previous checkpoint summary into the new one:\n\n" + prev.SummaryMarkdown + "\n")
+	}
+	sb.WriteString("\nHistory to compact:\n\n")
+	for _, m := range msgs {
+		sb.WriteString(fmt.Sprintf("[seq %d] %s: %s\n", m.Seq, m.Role, m.Content))
+		for _, tc := range m.ToolCalls {
+			sb.WriteString(fmt.Sprintf("  tool_call %s(%s)\n", tc.Function.Name, tc.Function.Arguments))
+		}
+	}
+
+	req := model.ChatRequest{
+		Priority: model.PriorityCompaction,
+		Model:    bot.Model,
+		Messages: []model.ChatMessage{{Role: "user", Content: sb.String()}},
+	}
+	var out strings.Builder
+	_, err := c.llm.CompleteStream(ctx, req, func(d model.StreamDelta) {
+		out.WriteString(d.ContentDelta)
+	})
+	if err != nil {
+		return "", fmt.Errorf("compaction: LLM summary: %w", err)
+	}
+	return strings.TrimSpace(out.String()), nil
+}

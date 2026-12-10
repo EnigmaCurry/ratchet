@@ -1,0 +1,516 @@
+package actor
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// coreOperatingInstructions is the static Ratchet operating block appended to
+// every bot's own SystemPrompt. It never changes mid-turn, preserving the
+// llama.cpp KV prefix cache.
+const coreOperatingInstructions = `
+You are a Ratchet bot running inside an isolated Pod. You have exactly one
+lifelong conversation thread. You are woken by events (a human message, a peer
+bot's order, a webhook, a timer, or a background process exit), each delivered
+as an XML <event> envelope in a user message.
+
+Rules:
+- Use the provided tools to act inside your own Pod's /workspace only.
+- Delegate work to sibling bots in your Pod with send_bot_message. Never claim
+  you performed work you did not perform.
+- Keep MEMORY.md updated with durable facts using memory_update.
+- Use search_transcript to recall your own history and web_search/web_fetch for
+  research.
+- Be concise and concrete. Report exact paths, exit codes, and findings.`
+
+// runActorLoop owns one bot's turn goroutine. It claims and runs mailbox events
+// until the mailbox is empty, then transitions the bot to sleeping and exits,
+// dropping back to zero goroutines for this bot.
+func (e *Engine) runActorLoop(botID string) {
+	defer e.wg.Done()
+	ctx := e.baseCtx
+
+	for {
+		if ctx.Err() != nil {
+			e.mu.Lock()
+			delete(e.running, botID)
+			e.mu.Unlock()
+			return
+		}
+
+		ev, err := e.deps.Store.ClaimNextMailbox(ctx, botID)
+		if err != nil || ev == nil {
+			// Re-check under the engine mutex so an event enqueued just before
+			// a concurrent wake() is never stranded.
+			e.mu.Lock()
+			ev, _ = e.deps.Store.ClaimNextMailbox(ctx, botID)
+			if ev == nil {
+				delete(e.running, botID)
+				e.mu.Unlock()
+				e.setState(ctx, "", botID, model.BotStateSleeping, "")
+				return
+			}
+			e.mu.Unlock()
+		}
+
+		e.runTurn(ctx, botID, ev)
+	}
+}
+
+// runTurn executes a single mailbox event as one LLM/tool turn while holding
+// the Pod VM via BeginTurn/EndTurn.
+func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEvent) {
+	bot, err := e.deps.Store.GetBot(ctx, botID)
+	if err != nil {
+		return
+	}
+	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return
+	}
+
+	turnCtx, cancel := context.WithCancel(ctx)
+	e.mu.Lock()
+	e.cancels[botID] = cancel
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		delete(e.cancels, botID)
+		e.mu.Unlock()
+		cancel()
+	}()
+
+	e.deps.Sandbox.BeginTurn(pod.ID)
+	defer e.deps.Sandbox.EndTurn(pod.ID)
+
+	// Materialize the event if it was not already appended (paused/resumed path).
+	if !payloadAlreadyAppended(ev) {
+		if err := e.materializeEvent(ctx, pod, bot, ev); err != nil {
+			return
+		}
+	}
+
+	// Static system prefix: byte-stable for the whole turn.
+	systemPrefix, err := e.buildSystemPrefix(ctx, pod, bot)
+	if err != nil {
+		return
+	}
+
+	// Build the initial prompt from the active checkpoint + recent messages.
+	checkpoint := e.loadCheckpoint(ctx, bot)
+	afterSeq := int64(0)
+	if checkpoint != nil {
+		afterSeq = checkpoint.CoveredThroughSeq
+	}
+	recent, _ := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, afterSeq)
+	chatMsgs := e.deps.Compactor.BuildPromptMessages(systemPrefix, checkpoint, recent)
+
+	priority := priorityForEventType(ev.EventType)
+
+	for {
+		if turnCtx.Err() != nil {
+			return
+		}
+
+		e.setState(ctx, pod.ID, bot.ID, model.BotStateThinking, "")
+
+		req := model.ChatRequest{
+			Priority:        priority,
+			Model:           e.modelFor(bot),
+			Messages:        chatMsgs,
+			Tools:           e.toolDefinitions(pod, bot),
+			MaxTokens:       e.maxTokens(),
+			ReasoningEffort: bot.ReasoningEffort,
+		}
+		if bot.Temperature > 0 {
+			t := bot.Temperature
+			req.Temperature = &t
+		}
+
+		var contentSB, reasoningSB strings.Builder
+		resp, lerr := e.deps.LLM.CompleteStream(turnCtx, req, func(d model.StreamDelta) {
+			if d.ContentDelta != "" {
+				contentSB.WriteString(d.ContentDelta)
+				e.publish(model.SSEEvent{Type: "token_delta", PodID: pod.ID, BotID: bot.ID, Payload: tokenDeltaPayload{Delta: d.ContentDelta}})
+			}
+			if d.ReasoningDelta != "" {
+				reasoningSB.WriteString(d.ReasoningDelta)
+				e.publish(model.SSEEvent{Type: "reasoning_delta", PodID: pod.ID, BotID: bot.ID, Payload: tokenDeltaPayload{Delta: d.ReasoningDelta}})
+			}
+		})
+		if lerr != nil {
+			// StopBot cancels turnCtx; otherwise log-and-stop is the actor's only
+			// recourse without a logging dependency, so just end the turn.
+			return
+		}
+		if resp.Content == "" && contentSB.Len() > 0 {
+			resp.Content = contentSB.String()
+		}
+		if resp.ReasoningContent == "" && reasoningSB.Len() > 0 {
+			resp.ReasoningContent = reasoningSB.String()
+		}
+
+		// Persist the assistant message and broadcast message_created so the Web UI
+		// replaces its ephemeral streaming preview with the committed message row.
+		if resp.Content != "" || len(resp.ToolCalls) > 0 || resp.ReasoningContent != "" {
+			savedAsst, err := e.deps.Store.AppendMessage(ctx, model.Message{
+				BotID:            bot.ID,
+				PodID:            pod.ID,
+				Role:             "assistant",
+				EventType:        model.EventAssistant,
+				ChainID:          ev.ChainID,
+				HopCount:         ev.HopCount,
+				Content:          resp.Content,
+				ReasoningContent: resp.ReasoningContent,
+				ToolCalls:        resp.ToolCalls,
+				CreatedAt:        time.Now().UTC(),
+			})
+			if err == nil {
+				e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedAsst})
+			}
+		}
+
+		if len(resp.ToolCalls) == 0 {
+			break // final answer
+		}
+
+		// Append the assistant tool-call message to the in-memory conversation.
+		chatMsgs = append(chatMsgs, model.ChatMessage{
+			Role:      "assistant",
+			Content:   resp.Content,
+			ToolCalls: resp.ToolCalls,
+		})
+
+		// Execute every tool call, then inject any mid-turn mailbox arrivals.
+		tc := toolCtx{engine: e, ctx: turnCtx, pod: pod, bot: bot, chainID: ev.ChainID, hop: ev.HopCount}
+		for _, call := range resp.ToolCalls {
+			if turnCtx.Err() != nil {
+				return
+			}
+			e.setState(ctx, pod.ID, bot.ID, model.BotStateRunningTool, call.Function.Name)
+			result := e.executeTool(tc, call)
+			savedTool, _ := e.deps.Store.AppendMessage(ctx, model.Message{
+				BotID:      bot.ID,
+				PodID:      pod.ID,
+				Role:       "tool",
+				EventType:  model.EventToolResult,
+				ChainID:    ev.ChainID,
+				HopCount:   ev.HopCount,
+				Content:    result,
+				ToolCallID: call.ID,
+				CreatedAt:  time.Now().UTC(),
+			})
+			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedTool})
+			chatMsgs = append(chatMsgs, model.ChatMessage{Role: "tool", Content: result, ToolCallID: call.ID})
+		}
+
+		// Mid-turn tool-boundary injection.
+		drained, _ := e.deps.Store.DrainPendingMailbox(ctx, bot.ID)
+		for _, mev := range drained {
+			p := parseInboxPayload(mev.Payload)
+			if !p.AlreadyAppended {
+				if err := e.materializeEvent(ctx, pod, bot, &mev); err != nil {
+					continue
+				}
+			}
+			chatMsgs = append(chatMsgs, model.ChatMessage{Role: "user", Content: p.Content})
+			_ = e.deps.Store.UpdateMailboxStatus(ctx, mev.ID, model.MailboxDone)
+		}
+	}
+
+	_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+
+	// Post-turn compaction watermark check.
+	e.maybeCompact(ctx, pod, bot, systemPrefix, checkpoint)
+}
+
+// maybeCompact runs the compactor when the watermark (>=75%) is reached.
+func (e *Engine) maybeCompact(ctx context.Context, pod model.Pod, bot model.Bot, systemPrefix string, checkpoint *model.Checkpoint) {
+	if e.deps.Compactor == nil {
+		return
+	}
+	afterSeq := int64(0)
+	if checkpoint != nil {
+		afterSeq = checkpoint.CoveredThroughSeq
+	}
+	recent, _ := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, afterSeq)
+	if !e.deps.Compactor.ShouldCompact(bot, checkpoint, recent, systemPrefix) {
+		return
+	}
+	e.setState(ctx, pod.ID, bot.ID, model.BotStateCompacting, "")
+	cp, err := e.deps.Compactor.Compact(ctx, pod, bot, systemPrefix)
+	if err != nil || cp == nil {
+		return
+	}
+	_ = e.deps.Store.SetBotActiveCheckpoint(ctx, bot.ID, cp.ID)
+	e.publish(model.SSEEvent{Type: "checkpoint_created", PodID: pod.ID, BotID: bot.ID, Payload: *cp})
+}
+
+// materializeEvent appends a user-role Message for a not-yet-appended mailbox
+// event (the paused/resumed path) and broadcasts message_created.
+func (e *Engine) materializeEvent(ctx context.Context, pod model.Pod, bot model.Bot, ev *model.MailboxEvent) error {
+	p := parseInboxPayload(ev.Payload)
+	msg := model.Message{
+		BotID:         bot.ID,
+		PodID:         pod.ID,
+		Role:          "user",
+		EventType:     ev.EventType,
+		Sender:        p.Sender,
+		SenderPodID:   p.SenderPodID,
+		SenderPodSlug: p.SenderPodSlug,
+		ChainID:       ev.ChainID,
+		HopCount:      ev.HopCount,
+		Content:       p.Content,
+		CreatedAt:     ev.CreatedAt,
+	}
+	saved, err := e.deps.Store.AppendMessage(ctx, msg)
+	if err != nil {
+		return err
+	}
+	e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+	return nil
+}
+
+func (e *Engine) loadCheckpoint(ctx context.Context, bot model.Bot) *model.Checkpoint {
+	if bot.ActiveCheckpointID == "" {
+		return nil
+	}
+	cp, err := e.deps.Store.GetCheckpoint(ctx, bot.ActiveCheckpointID)
+	if err != nil {
+		return nil
+	}
+	return &cp
+}
+
+func (e *Engine) modelFor(bot model.Bot) string {
+	if bot.Model != "" {
+		return bot.Model
+	}
+	if e.deps.Cfg.LLMDefaultModel != "" {
+		return e.deps.Cfg.LLMDefaultModel
+	}
+	return "Qwen4-35B-A3B"
+}
+
+func (e *Engine) maxTokens() int {
+	if e.deps.Cfg.LLMMaxTokens > 0 {
+		return e.deps.Cfg.LLMMaxTokens
+	}
+	return 8192
+}
+
+func priorityForEventType(eventType string) model.Priority {
+	switch eventType {
+	case model.EventUserMessage:
+		return model.PriorityUI
+	case model.EventBotMessage, model.EventProcessExit:
+		return model.PriorityPeerOrProc
+	case model.EventWebhook, model.EventTimer:
+		return model.PriorityExternal
+	default:
+		return model.PriorityUI
+	}
+}
+
+// buildSystemPrefix assembles the static system prompt deterministically:
+// bot SystemPrompt + core instructions, Pod Roster, allowed cross-pod targets
+// (only for privileged-active pods), skills index, and pinned MEMORY.md.
+func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model.Bot) (string, error) {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(bot.SystemPrompt))
+	b.WriteString("\n\n")
+	b.WriteString(strings.TrimSpace(coreOperatingInstructions))
+	b.WriteString("\n")
+
+	// Pod Roster (same-pod siblings, sorted by name).
+	siblings, _ := e.deps.Store.ListBotsByPod(ctx, pod.ID)
+	b.WriteString("\n## Pod Roster (same Pod)\n")
+	roster := make([]string, 0, len(siblings))
+	for _, sib := range siblings {
+		if sib.ID == bot.ID {
+			continue
+		}
+		desc := strings.TrimSpace(sib.Description)
+		if desc == "" {
+			desc = "(no description)"
+		}
+		roster = append(roster, fmt.Sprintf("- %s: %s", sib.Name, desc))
+	}
+	sort.Strings(roster)
+	if len(roster) == 0 {
+		b.WriteString("(none)\n")
+	} else {
+		for _, line := range roster {
+			b.WriteString(line)
+			b.WriteString("\n")
+		}
+	}
+
+	// Allowed Cross-Pod Targets (only when this pod is privileged-active).
+	if e.deps.Store.IsPodPrivilegedActive(pod.ID) {
+		targets := e.allowedCrossPodTargets(ctx, pod)
+		b.WriteString("\n## Allowed Cross-Pod Targets\n")
+		if len(targets) == 0 {
+			b.WriteString("(none)\n")
+		} else {
+			for _, t := range targets {
+				b.WriteString("- ")
+				b.WriteString(t)
+				b.WriteString("\n")
+			}
+		}
+	}
+
+	// Skills index.
+	if e.deps.Skills != nil {
+		skills, _ := e.deps.Skills.ResolveForBot(ctx, pod, bot)
+		enabled := make([]model.SkillMeta, 0, len(skills))
+		for _, sk := range skills {
+			if sk.Enabled {
+				enabled = append(enabled, sk)
+			}
+		}
+		if idx := e.deps.Skills.FormatSkillsIndex(enabled); strings.TrimSpace(idx) != "" {
+			b.WriteString("\n## Skills Index\n")
+			b.WriteString(idx)
+			if !strings.HasSuffix(idx, "\n") {
+				b.WriteString("\n")
+			}
+		}
+	}
+
+	// Pinned MEMORY.md: read from the active sandbox when possible, else cached.
+	b.WriteString("\n## Pinned Memory (MEMORY.md)\n")
+	memPath := "/workspace/bots/" + bot.Name + "/MEMORY.md"
+	if content, active, err := e.deps.Sandbox.ReadRawFileIfActive(ctx, pod, memPath); active && err == nil {
+		_ = e.deps.Store.SaveCachedMemory(ctx, bot.ID, content)
+		b.WriteString(strings.TrimSpace(content))
+		b.WriteString("\n")
+	} else {
+		cached, _ := e.deps.Store.GetCachedMemory(ctx, bot.ID)
+		if strings.TrimSpace(cached) != "" {
+			b.WriteString(strings.TrimSpace(cached))
+			b.WriteString("\n")
+		} else {
+			b.WriteString("(empty)\n")
+		}
+	}
+
+	return b.String(), nil
+}
+
+// allowedCrossPodTargets lists <target_pod_slug>/<bot_name> for every bot in a
+// pod that allows privileged messages from this pod.
+func (e *Engine) allowedCrossPodTargets(ctx context.Context, pod model.Pod) []string {
+	pods, _ := e.deps.Store.ListPods(ctx)
+	bots, _ := e.deps.Store.ListAllBots(ctx)
+	byPod := map[string][]model.Bot{}
+	for _, b := range bots {
+		byPod[b.PodID] = append(byPod[b.PodID], b)
+	}
+
+	var out []string
+	for _, tp := range pods {
+		if tp.ID == pod.ID || !tp.AllowPrivilegedMessages {
+			continue
+		}
+		if len(tp.AllowedPrivilegedPods) > 0 && !containsString(tp.AllowedPrivilegedPods, pod.Slug) {
+			continue
+		}
+		for _, tb := range byPod[tp.ID] {
+			out = append(out, tp.Slug+"/"+tb.Name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// formatEnvelope renders the Section 4.3 XML event envelope.
+func formatEnvelope(eventType, podSlug, from, fromPodSlug, authority string, privileged bool, hop, maxHops int, at time.Time, content string) string {
+	var b strings.Builder
+	b.WriteString("<event")
+	writeAttr(&b, "type", eventType)
+	if podSlug != "" {
+		writeAttr(&b, "pod", podSlug)
+	}
+	if from != "" {
+		writeAttr(&b, "from", from)
+	}
+	if fromPodSlug != "" {
+		writeAttr(&b, "from_pod", fromPodSlug)
+	}
+	if privileged {
+		b.WriteString(` privileged="true"`)
+	}
+	if authority != "" {
+		writeAttr(&b, "authority", authority)
+	}
+	if hop > 0 {
+		writeAttr(&b, "hop", fmt.Sprintf("%d/%d", hop, maxHops))
+	}
+	writeAttr(&b, "time", at.UTC().Format(time.RFC3339))
+	b.WriteString(">")
+	b.WriteString(escapeXMLText(content))
+	b.WriteString("</event>")
+	return b.String()
+}
+
+func writeAttr(b *strings.Builder, name, value string) {
+	b.WriteString(" ")
+	b.WriteString(name)
+	b.WriteString(`="`)
+	b.WriteString(escapeXMLAttr(value))
+	b.WriteString(`"`)
+}
+
+func escapeXMLText(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	return s
+}
+
+func escapeXMLAttr(s string) string {
+	s = escapeXMLText(s)
+	s = strings.ReplaceAll(s, `"`, "&quot;")
+	s = strings.ReplaceAll(s, "'", "&apos;")
+	return s
+}
+
+// parseInboxPayload decodes a mailbox event payload, tolerating empty payloads.
+func parseInboxPayload(raw json.RawMessage) inboxPayload {
+	var p inboxPayload
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &p)
+	}
+	return p
+}
+
+func payloadAlreadyAppended(ev *model.MailboxEvent) bool {
+	return parseInboxPayload(ev.Payload).AlreadyAppended
+}
+
+// toolCtx is the per-turn context handed to tool implementations.
+type toolCtx struct {
+	engine  *Engine
+	ctx     context.Context
+	pod     model.Pod
+	bot     model.Bot
+	chainID string
+	hop     int
+}

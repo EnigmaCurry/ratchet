@@ -1,0 +1,213 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, reasoning_effort, temperature, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, created_at`
+
+func scanBot(sc rowScanner, b *model.Bot) error {
+	var envJSON, disabledJSON string
+	var createdAt int64
+	if err := sc.Scan(
+		&b.ID, &b.PodID, &b.Name, &b.DisplayName, &b.Description, &b.SystemPrompt,
+		&b.Model, &b.ReasoningEffort, &b.Temperature, &b.ContextWindow, &b.DefaultCwd,
+		&envJSON, &disabledJSON, &b.ActiveCheckpointID, &b.State, &createdAt,
+	); err != nil {
+		return err
+	}
+	b.Env = unmarshalMap(envJSON)
+	b.DisabledSkills = unmarshalStringSlice(disabledJSON)
+	b.CreatedAt = fromNanos(createdAt)
+	return nil
+}
+
+func (s *SQLiteStore) botNameExists(ctx context.Context, podID, name, exceptID string) (bool, error) {
+	q := `SELECT id FROM bots WHERE pod_id = ? AND name = ?`
+	var args []any = []any{podID, name}
+	if exceptID != "" {
+		q += ` AND id != ?`
+		args = append(args, exceptID)
+	}
+	var id string
+	err := s.db.QueryRowContext(ctx, q, args...).Scan(&id)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// CreateBot inserts a new bot, generating an ID and timestamp when absent.
+func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
+	if err := validateSlugOrName(bot.Name, "bot name"); err != nil {
+		return model.Bot{}, err
+	}
+	if bot.ID == "" {
+		bot.ID = newUUID()
+	}
+	if bot.CreatedAt.IsZero() {
+		bot.CreatedAt = nowUTC()
+	}
+	exists, err := s.botNameExists(ctx, bot.PodID, bot.Name, "")
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if exists {
+		return model.Bot{}, fmt.Errorf("store: bot name %q already exists in pod %q", bot.Name, bot.PodID)
+	}
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		bot.ID, bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
+		bot.Model, bot.ReasoningEffort, bot.Temperature, bot.ContextWindow, bot.DefaultCwd,
+		marshalMap(bot.Env), marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
+		bot.State, toNanos(bot.CreatedAt),
+	)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return model.Bot{}, fmt.Errorf("store: bot name %q already exists in pod %q", bot.Name, bot.PodID)
+		}
+		return model.Bot{}, err
+	}
+	return bot, nil
+}
+
+// GetBot returns a bot by ID.
+func (s *SQLiteStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+botColumns+` FROM bots WHERE id = ?`, id)
+	var bot model.Bot
+	if err := scanBot(row, &bot); err != nil {
+		if err == sql.ErrNoRows {
+			return model.Bot{}, ErrNotFound
+		}
+		return model.Bot{}, err
+	}
+	return bot, nil
+}
+
+// GetBotByPodAndName returns a bot by its (pod_id, name) unique key.
+func (s *SQLiteStore) GetBotByPodAndName(ctx context.Context, podID, name string) (model.Bot, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+botColumns+` FROM bots WHERE pod_id = ? AND name = ?`, podID, name)
+	var bot model.Bot
+	if err := scanBot(row, &bot); err != nil {
+		if err == sql.ErrNoRows {
+			return model.Bot{}, ErrNotFound
+		}
+		return model.Bot{}, err
+	}
+	return bot, nil
+}
+
+// ListBotsByPod returns the bots in a pod ordered by name.
+func (s *SQLiteStore) ListBotsByPod(ctx context.Context, podID string) ([]model.Bot, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+botColumns+` FROM bots WHERE pod_id = ? ORDER BY name ASC`, podID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	bots := []model.Bot{}
+	for rows.Next() {
+		var b model.Bot
+		if err := scanBot(rows, &b); err != nil {
+			return nil, err
+		}
+		bots = append(bots, b)
+	}
+	return bots, rows.Err()
+}
+
+// ListAllBots returns every bot ordered by pod_id then name.
+func (s *SQLiteStore) ListAllBots(ctx context.Context) ([]model.Bot, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+botColumns+` FROM bots ORDER BY pod_id ASC, name ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	bots := []model.Bot{}
+	for rows.Next() {
+		var b model.Bot
+		if err := scanBot(rows, &b); err != nil {
+			return nil, err
+		}
+		bots = append(bots, b)
+	}
+	return bots, rows.Err()
+}
+
+// UpdateBot persists every mutable bot field (identified by ID).
+func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
+	if bot.ID == "" {
+		return model.Bot{}, fmt.Errorf("store: bot id must not be empty")
+	}
+	if err := validateSlugOrName(bot.Name, "bot name"); err != nil {
+		return model.Bot{}, err
+	}
+	exists, err := s.botNameExists(ctx, bot.PodID, bot.Name, bot.ID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if exists {
+		return model.Bot{}, fmt.Errorf("store: bot name %q already exists in pod %q", bot.Name, bot.PodID)
+	}
+
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, reasoning_effort=?, temperature=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=? WHERE id=?`,
+		bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
+		bot.Model, bot.ReasoningEffort, bot.Temperature, bot.ContextWindow, bot.DefaultCwd,
+		marshalMap(bot.Env), marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
+		bot.State, bot.ID,
+	)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return model.Bot{}, fmt.Errorf("store: bot name %q already exists in pod %q", bot.Name, bot.PodID)
+		}
+		return model.Bot{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return model.Bot{}, ErrNotFound
+	}
+	return s.GetBot(ctx, bot.ID)
+}
+
+// UpdateBotState sets a bot's runtime state.
+func (s *SQLiteStore) UpdateBotState(ctx context.Context, botID, state string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE bots SET state = ? WHERE id = ?`, state, botID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetBotActiveCheckpoint points a bot at its latest compaction checkpoint.
+func (s *SQLiteStore) SetBotActiveCheckpoint(ctx context.Context, botID, checkpointID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE bots SET active_checkpoint_id = ? WHERE id = ?`, checkpointID, botID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteBot removes a bot (messages, mailbox, checkpoints cascade).
+func (s *SQLiteStore) DeleteBot(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM bots WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

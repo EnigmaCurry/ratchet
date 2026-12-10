@@ -1,0 +1,160 @@
+package store
+
+// schemaStatements creates the full Slice 1 schema (Section 7 of docs/design.md)
+// plus the small helper cache tables and the FTS5 index with its sync triggers.
+var schemaStatements = []string{
+	`CREATE TABLE IF NOT EXISTS pods (
+		id                          TEXT PRIMARY KEY,
+		slug                        TEXT NOT NULL UNIQUE,
+		display_name                TEXT NOT NULL DEFAULT '',
+		created_by                  TEXT NOT NULL DEFAULT '',
+		sandbox_image               TEXT NOT NULL DEFAULT '',
+		env_json                    TEXT NOT NULL DEFAULT '{}',
+		disabled_skills_json        TEXT NOT NULL DEFAULT '[]',
+		privileged                  INTEGER NOT NULL DEFAULT 0,
+		allow_privileged_messages   INTEGER NOT NULL DEFAULT 0,
+		allowed_privileged_pods_json TEXT NOT NULL DEFAULT '[]',
+		idle_reap_seconds           INTEGER NOT NULL DEFAULT 0,
+		created_at                  INTEGER NOT NULL DEFAULT 0
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS bots (
+		id                   TEXT PRIMARY KEY,
+		pod_id               TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+		name                 TEXT NOT NULL,
+		display_name         TEXT NOT NULL DEFAULT '',
+		description          TEXT NOT NULL DEFAULT '',
+		system_prompt        TEXT NOT NULL DEFAULT '',
+		model                TEXT NOT NULL DEFAULT '',
+		reasoning_effort     TEXT NOT NULL DEFAULT '',
+		temperature          REAL NOT NULL DEFAULT 0,
+		context_window       INTEGER NOT NULL DEFAULT 0,
+		default_cwd          TEXT NOT NULL DEFAULT '',
+		env_json             TEXT NOT NULL DEFAULT '{}',
+		disabled_skills_json TEXT NOT NULL DEFAULT '[]',
+		active_checkpoint_id TEXT NOT NULL DEFAULT '',
+		state                TEXT NOT NULL DEFAULT 'sleeping',
+		created_at           INTEGER NOT NULL DEFAULT 0,
+		UNIQUE(pod_id, name)
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS skill_sources (
+		id         TEXT PRIMARY KEY,
+		scope      TEXT NOT NULL DEFAULT 'global',
+		pod_id     TEXT REFERENCES pods(id) ON DELETE CASCADE,
+		name       TEXT NOT NULL DEFAULT '',
+		repo_url   TEXT NOT NULL DEFAULT '',
+		ref        TEXT NOT NULL DEFAULT '',
+		local_path TEXT NOT NULL DEFAULT '',
+		updated_at INTEGER NOT NULL DEFAULT 0
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS messages (
+		seq               INTEGER PRIMARY KEY AUTOINCREMENT,
+		bot_id            TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+		pod_id            TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+		role              TEXT NOT NULL DEFAULT '',
+		event_type        TEXT NOT NULL DEFAULT '',
+		sender            TEXT NOT NULL DEFAULT '',
+		sender_pod_id     TEXT REFERENCES pods(id) ON DELETE SET NULL,
+		chain_id          TEXT NOT NULL DEFAULT '',
+		hop_count         INTEGER NOT NULL DEFAULT 0,
+		content           TEXT NOT NULL DEFAULT '',
+		reasoning_content TEXT NOT NULL DEFAULT '',
+		tool_calls_json   TEXT NOT NULL DEFAULT '[]',
+		tool_call_id      TEXT NOT NULL DEFAULT '',
+		blob_id           TEXT NOT NULL DEFAULT '',
+		token_estimate    INTEGER NOT NULL DEFAULT 0,
+		created_at        INTEGER NOT NULL DEFAULT 0
+	);`,
+
+	`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+		content,
+		bot_id UNINDEXED,
+		seq UNINDEXED,
+		tokenize = 'porter unicode61'
+	);`,
+
+	`CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+		INSERT INTO messages_fts(rowid, content, bot_id, seq)
+		VALUES (new.seq, new.content, new.bot_id, new.seq);
+	END;`,
+
+	`CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+		INSERT INTO messages_fts(messages_fts, rowid, content, bot_id, seq)
+		VALUES ('delete', old.seq, old.content, old.bot_id, old.seq);
+	END;`,
+
+	`CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+		INSERT INTO messages_fts(messages_fts, rowid, content, bot_id, seq)
+		VALUES ('delete', old.seq, old.content, old.bot_id, old.seq);
+		INSERT INTO messages_fts(rowid, content, bot_id, seq)
+		VALUES (new.seq, new.content, new.bot_id, new.seq);
+	END;`,
+
+	`CREATE TABLE IF NOT EXISTS checkpoints (
+		id                  TEXT PRIMARY KEY,
+		bot_id              TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+		covered_through_seq INTEGER NOT NULL DEFAULT 0,
+		summary_markdown    TEXT NOT NULL DEFAULT '',
+		token_estimate      INTEGER NOT NULL DEFAULT 0,
+		created_at          INTEGER NOT NULL DEFAULT 0
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS mailbox_events (
+		id            TEXT PRIMARY KEY,
+		bot_id        TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+		pod_id        TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+		sender_pod_id TEXT REFERENCES pods(id) ON DELETE SET NULL,
+		event_type    TEXT NOT NULL DEFAULT '',
+		payload_json  TEXT NOT NULL DEFAULT '{}',
+		chain_id      TEXT NOT NULL DEFAULT '',
+		hop_count     INTEGER NOT NULL DEFAULT 0,
+		status        TEXT NOT NULL DEFAULT 'pending',
+		created_at    INTEGER NOT NULL DEFAULT 0
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS webhooks (
+		id                 TEXT PRIMARY KEY,
+		slug               TEXT NOT NULL UNIQUE,
+		pod_id             TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+		target_bot_id      TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+		secret_mode        TEXT NOT NULL DEFAULT 'bearer',
+		secret_value       TEXT NOT NULL DEFAULT '',
+		prompt_template    TEXT NOT NULL DEFAULT '',
+		enabled            INTEGER NOT NULL DEFAULT 0,
+		last_triggered_at  INTEGER,
+		created_at         INTEGER NOT NULL DEFAULT 0
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS schedules (
+		id          TEXT PRIMARY KEY,
+		bot_id      TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+		kind        TEXT NOT NULL DEFAULT 'once',
+		spec        TEXT NOT NULL DEFAULT '',
+		prompt      TEXT NOT NULL DEFAULT '',
+		next_run_at INTEGER NOT NULL DEFAULT 0,
+		enabled     INTEGER NOT NULL DEFAULT 1,
+		created_at  INTEGER NOT NULL DEFAULT 0
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS cached_bot_memory (
+		bot_id     TEXT PRIMARY KEY,
+		content    TEXT NOT NULL DEFAULT '',
+		updated_at INTEGER NOT NULL DEFAULT 0
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS cached_pod_skills (
+		pod_id      TEXT NOT NULL,
+		bot_name    TEXT NOT NULL,
+		skills_json TEXT NOT NULL DEFAULT '[]',
+		updated_at  INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (pod_id, bot_name)
+	);`,
+
+	`CREATE INDEX IF NOT EXISTS idx_messages_bot_seq ON messages(bot_id, seq);`,
+	`CREATE INDEX IF NOT EXISTS idx_mailbox_status ON mailbox_events(bot_id, status);`,
+	`CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);`,
+	`CREATE INDEX IF NOT EXISTS idx_webhooks_pod ON webhooks(pod_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_checkpoints_bot ON checkpoints(bot_id, covered_through_seq);`,
+}

@@ -1,0 +1,109 @@
+# Ratchet production stack for the d.rymcg.tech ecosystem.
+#
+# Topology:
+#   * `traefik`        — the shared d.rymcg.tech ingress network (external).
+#   * `ratchet-control` — an internal-only network connecting the ratchet control
+#                        plane to its docker-socket-proxy sidecar. It is never
+#                        published to the host.
+#
+# The `ratchet` service publishes NO host ports. The only way in is through the
+# Traefik HTTPS ingress:
+#   1. `/` and `/api/*`  -> oauth2-proxy ForwardAuth (SSO-protected).
+#   2. `/api/webhooks/*` -> a higher-priority router with NO oauth2-proxy
+#      middleware; Ratchet verifies each webhook's bearer token or
+#      X-Hub-Signature-256 HMAC secret itself.
+
+services:
+  # -------------------------------------------------------------------------
+  # docker-socket-proxy: a read-only, allowlist-filtered Docker API proxy.
+  # Only the endpoints Ratchet needs are enabled; everything else is denied.
+  # Reachable only from the internal control-plane network.
+  # -------------------------------------------------------------------------
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    restart: unless-stopped
+    networks:
+      - ratchet-control
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      CONTAINERS: "1"   # create / inspect / rm Pod sandbox containers
+      EXEC: "1"         # docker exec / attach into Pod sandboxes
+      VOLUMES: "1"      # manage ratchet-ws-<slug> /workspace volumes
+      NETWORKS: "1"     # per-Pod isolated bridge networks
+      IMAGES: "1"       # inspect / pull sandbox images
+      POST: "1"         # allow POST (container create / start)
+      # No port is published: only the ratchet service can reach it.
+
+  # -------------------------------------------------------------------------
+  # ratchet: the control plane (UI, REST API, SSE, actor runner, scheduler).
+  # -------------------------------------------------------------------------
+  ratchet:
+    image: ratchet:latest # build with `make docker-build`
+    restart: unless-stopped
+    depends_on:
+      - docker-socket-proxy
+    networks:
+      - traefik
+      - ratchet-control
+    volumes:
+      - ratchet-data:/data # SQLite (WAL + FTS5), blobs, global skills
+    environment:
+      # --- Core ---
+      RATCHET_LISTEN_ADDR: ":8080"
+      RATCHET_DATA_DIR: "/data"
+
+      # --- Docker / sandbox (via the socket proxy) ---
+      RATCHET_DOCKER_HOST: "tcp://docker-socket-proxy:2375"
+      RATCHET_SANDBOX_IMAGE: "ratchet-sandbox:latest"
+      # RATCHET_IDLE_REAP_SECONDS: "120"
+
+      # --- LLM: OpenAI-compatible llama.cpp behind llm-bridge ---
+      RATCHET_LLM_BASE_URL: "http://llm-bridge:8000/v1"
+      RATCHET_LLM_DEFAULT_MODEL: "Qwen4-35B-A3B"
+      # RATCHET_LLM_API_KEY: ""
+      # RATCHET_LLM_MAX_CONCURRENT: "1"
+      # RATCHET_LLM_MAX_TOKENS: "8192"
+
+      # --- Optional web research (d.rymcg.tech SearXNG) ---
+      # RATCHET_SEARXNG_URL: "https://search.d.rymcg.tech"
+      # RATCHET_SEARXNG_AUTH_HEADER: ""
+
+      # --- Auth: identity header forwarded by Traefik oauth2-proxy ---
+      RATCHET_AUTH_USER_HEADER: "X-Forwarded-User"
+      # RATCHET_DEV_USER: "" # local development only (outside Traefik)
+
+      # --- Actor tuning ---
+      # RATCHET_MAX_BOT_HOPS: "12"
+
+    labels:
+      - "traefik.enable=true"
+
+      # ---- Primary UI / API router (SSO-protected) ----
+      # `oauth2-proxy@docker` is the d.rymcg.tech oauth2-proxy ForwardAuth
+      # middleware; adjust the provider suffix to match your deployment.
+      - "traefik.http.routers.ratchet.rule=Host(`ratchet.d.rymcg.tech`)"
+      - "traefik.http.routers.ratchet.entrypoints=websecure"
+      - "traefik.http.routers.ratchet.tls=true"
+      - "traefik.http.routers.ratchet.middlewares=oauth2-proxy@docker"
+      - "traefik.http.routers.ratchet.service=ratchet"
+      - "traefik.http.services.ratchet.loadbalancer.server.port=8080"
+
+      # ---- Webhook router (bypasses oauth2-proxy) ----
+      # Higher priority wins over the primary router; no ForwardAuth middleware
+      # is attached so external webhooks reach /api/webhooks/* directly. Ratchet
+      # verifies each request's bearer token or HMAC signature before acting.
+      - "traefik.http.routers.ratchet-webhooks.rule=Host(`ratchet.d.rymcg.tech`) && PathPrefix(`/api/webhooks/`)"
+      - "traefik.http.routers.ratchet-webhooks.entrypoints=websecure"
+      - "traefik.http.routers.ratchet-webhooks.tls=true"
+      - "traefik.http.routers.ratchet-webhooks.priority=200"
+      - "traefik.http.routers.ratchet-webhooks.service=ratchet"
+
+networks:
+  traefik:
+    external: true # the shared d.rymcg.tech ingress network
+  ratchet-control:
+    internal: true # control plane only; never exposed to the host
+
+volumes:
+  ratchet-data:
