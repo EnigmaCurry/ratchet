@@ -1,6 +1,6 @@
 # Ratchet: Self-Hosted Multi-Bot Agent System Design
 
-Ratchet is an always-on, self-hosted multi-bot agent platform modeled after Grok Bot's ergonomics—stateless compute attached to persistent `/workspace` volumes, **Pods** that group bots around isolated workspaces, one continuous conversation thread per bot, peer bot-to-bot delegation on your behalf, built-in web research, user-installable `SKILL.md` skills, `oauth2-proxy` SSO via Traefik, and UI + webhook wakeups—purpose-built to run in the `d.rymcg.tech` ecosystem against local **`Qwen4-35B-A3B` (`llama.cpp` behind `llm-bridge`)**.
+Ratchet is an always-on, self-hosted multi-bot agent platform modeled after Grok Bot's ergonomics—stateless compute attached to persistent `/workspace` volumes, **Pods** that group bots around isolated workspaces, one continuous conversation thread per bot, peer bot-to-bot delegation on your behalf, built-in web research, user-installable `SKILL.md` skills, `oauth2-proxy` SSO via Traefik, and UI + webhook wakeups—purpose-built to run in the `d.rymcg.tech` ecosystem against local **`Qwen4-35B-A3B` (`llama.cpp` behind `bifrost`)**.
 
 ---
 
@@ -15,7 +15,7 @@ Ratchet is an always-on, self-hosted multi-bot agent platform modeled after Grok
 | **Authority & Delegation** | Bots given orders by you can send orders to sibling bots in the same Pod **on your behalf** (`send_bot_message`), and perform any external action (`drtctl`, `doctl`, `ssh`, `curl`, `gh`) permitted by credentials in that Pod's `/workspace` or bot/pod env. Bots in a **privileged Pod** may also message bots in other Pods that explicitly allow privileged-Pod messages. |
 | **Web Research** | **Core bot capability:** `web_fetch` reads and converts web pages to clean Markdown/text (with automatic blob spilling), and `web_search` delegates to a self-hosted **`d.rymcg.tech` SearXNG** instance when configured (or can be extended/replaced via user-installed skills). |
 | **Extensible Skills** | **User-installable `SKILL.md` packages** (following the standard `skills/<name>/SKILL.md` convention with progressive disclosure), installable globally (`/data/skills`), per Pod (`/workspace/skills`), or per Bot (`/workspace/bots/<name>/skills`). |
-| **Model Backend** | OpenAI-compatible API targeting **`Qwen4-35B-A3B` via `llama.cpp` behind `llm-bridge`**, including a global local-GPU slot scheduler across all pods, `reasoning_content` handling, GBNF-safe tool schemas, and KV-cache-preserving compaction. |
+| **Model Backend** | Token-authenticated OpenAI-compatible API targeting **`Qwen4-35B-A3B` via `llama.cpp` behind `bifrost`** (`Authorization: Bearer <token>`), including a global local-GPU slot scheduler across all pods, `reasoning_content` handling, GBNF-safe tool schemas, and KV-cache-preserving compaction. |
 
 ---
 
@@ -45,7 +45,7 @@ flowchart LR
     end
 
     subgraph External["d.rymcg.tech & Cloud"]
-        LLM["llm-bridge (Qwen4-35B-A3B / llama.cpp)"]
+        LLM["bifrost (Bearer-Token OpenAI API -> Qwen4-35B-A3B / llama.cpp)"]
         SXNG["SearXNG (optional web_search backend)"]
         DO["DigitalOcean API & Droplets (doctl / ssh / drtctl)"]
     end
@@ -65,7 +65,7 @@ flowchart LR
 
 > [!IMPORTANT]
 > **Hard Pod & Control Plane Boundaries:**
-> 1. **Control Plane vs. Pods:** `ratchet.db` (pods, bots, transcripts, webhook secrets) and `llm-bridge` keys live in `/data` on the Control Plane—never inside any Pod's `/workspace`. No Pod container mounts the Docker socket. In production, the Control Plane attaches only to the internal Traefik network (no published host port) so `oauth2-proxy` cannot be bypassed.
+> 1. **Control Plane vs. Pods:** `ratchet.db` (pods, bots, transcripts, webhook secrets) and `bifrost` bearer tokens live in `/data` / Control Plane env—never inside any Pod's `/workspace`. No Pod container mounts the Docker socket. In production, the Control Plane attaches only to the internal Traefik network (no published host port) so `oauth2-proxy` cannot be bypassed.
 > 2. **Pod vs. Pod:** Each Pod gets its own Docker volume (`ratchet-ws-<pod_slug>`), container (`ratchet-pod-<pod_slug>`), isolated bridge network (blocking lateral container-to-container traffic between pods), and Control Plane ACLs (bots, messages, and spilled tool blobs are strictly scoped by `pod_id`). High-privilege credentials like DigitalOcean tokens and `drtctl` SSH keys placed in the `infra` Pod are completely unreachable from other Pods. Even when a Pod opts in to receive Control Plane messages from a **privileged Pod**, no filesystem, volume, container, network, or blob access ever crosses Pod boundaries.
 
 ### Persistent `/workspace` Layout (Inside Each Pod)
@@ -180,9 +180,9 @@ sequenceDiagram
 
 ---
 
-## 5. `Qwen4-35B-A3B` (`llama.cpp` / `llm-bridge`) Optimization & Compaction
+## 5. `Qwen4-35B-A3B` (`llama.cpp` / `bifrost`) Optimization & Compaction
 
-All Pods share the Control Plane's connection to `llm-bridge`, allowing central coordination of your local GPU slots:
+All Pods share the Control Plane's token-authenticated OpenAI-compatible connection to `bifrost` (`RATCHET_LLM_BASE_URL` + `RATCHET_LLM_API_KEY` / `RATCHET_LLM_API_KEY_FILE`), allowing central coordination of your local GPU slots without exposing the `bifrost` token to Pod containers:
 
 ### 5.1 Global Local-Slot Scheduler Across Pods
 - A single **Priority Semaphore (`LLM_MAX_CONCURRENT`, default `1`, configurable to match `llama.cpp --parallel`)** schedules turns cleanly across all Pods without thrashing `llama.cpp` KV slots:
@@ -281,7 +281,7 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
       + New Bot
   ```
   - **Per-Pod VM Status Pill & Settings (`[⚙]`):** Inspect live processes in that Pod's container, click `Reset Pod VM` (recreates container while preserving `ratchet-ws-<pod>`), configure Pod-shared secrets/env vars, toggle **Privileged Pod** (displays a `Restart required` badge until the Control Plane restarts) and **Allow messages from privileged pods** (with optional privileged-Pod allowlist), install/toggle Skills, or manage Pod webhooks.
-  - **Global Settings:** Configure `llm-bridge` / SearXNG endpoints and manage global `SKILL.md` repositories (install from Git URL, pull updates, remove).
+  - **Global Settings:** View `bifrost` / SearXNG endpoint status and manage global `SKILL.md` repositories (install from Git URL, pull updates, remove).
 - **Main Thread Pane (Selected Bot):**
   - Infinite-scroll single thread with expandable compaction checkpoint dividers.
   - Event badges (`[You]`, `[From bot: coder]`, `[From privileged pod: chief@concierge]`, `[Webhook: github]`, `[Process Exited: #p12]`, `[Timer]`).
@@ -301,7 +301,7 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
 > A **Go** daemon (`net/http` + SSE, `oauth2-proxy` identity header middleware, SQLite WAL/FTS5, Docker Engine SDK managing per-pod containers/volumes/networks, `embed.FS` bundling a reactive Preact/React + Tailwind SPA) ships as one ~20 MB container image and idles at ~20 MB RAM regardless of how many sleeping Pods and Bots you define.
 
 ### Vertical Implementation Slices
-1. **Slice 1 — Pods/Bots Schema, Identity Middleware & `llm-bridge` Client:** SQLite WAL/FTS5 schema, `oauth2-proxy` identity header middleware (with explicit `RATCHET_DEV_USER` local fallback), Pod + Bot CRUD, and `Qwen4-35B-A3B` streaming client with `reasoning_content` support and global slot semaphore.
+1. **Slice 1 — Pods/Bots Schema, Identity Middleware & `bifrost` Client:** SQLite WAL/FTS5 schema, `oauth2-proxy` identity header middleware (with explicit `RATCHET_DEV_USER` local fallback), Pod + Bot CRUD, and token-authenticated `Qwen4-35B-A3B` streaming client against `bifrost` with `reasoning_content` support and global slot semaphore.
 2. **Slice 2 — Multi-Pod `SandboxManager` & Stateless Image:** `ratchet-sandbox` Dockerfile, per-pod volume/network/container creation (`ratchet-pod-<slug>`), foreground/background `bash` runner, and per-pod zero-process auto-reaper.
 3. **Slice 3 — Pod-Scoped Actor Runner, Tools, Web Research, Skills & Webhooks:** Per-bot event loop, mid-turn mailbox delivery, 11 GBNF-safe tools with strict `pod_id` isolation (including SearXNG `web_search` + readability `web_fetch`), layered `SKILL.md` discovery & Git installer, intra-pod `send_bot_message` + restart-latched privileged-Pod cross-pod ACLs + loop breaker, webhooks, and cron/timers.
 4. **Slice 4 — Two-Tier Compaction:** Pod-scoped >12 KB blob spilling (shell output + `web_fetch`) + 75%/35% watermark structured compactor + `search_transcript`.

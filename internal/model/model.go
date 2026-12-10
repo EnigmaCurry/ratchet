@@ -292,7 +292,7 @@ type ToolFunctionSchema struct {
 	Parameters  map[string]any `json:"parameters"`
 }
 
-// ChatMessage is an OpenAI-compatible chat message sent to llm-bridge.
+// ChatMessage is an OpenAI-compatible chat message sent to bifrost.
 type ChatMessage struct {
 	Role             string     `json:"role"`
 	Content          string     `json:"content"`
@@ -312,7 +312,7 @@ type ChatRequest struct {
 	ReasoningEffort string
 }
 
-// StreamDelta represents incremental tokens streamed from llm-bridge.
+// StreamDelta represents incremental tokens streamed from bifrost.
 type StreamDelta struct {
 	ContentDelta   string `json:"content_delta,omitempty"`
 	ReasoningDelta string `json:"reasoning_delta,omitempty"`
@@ -328,7 +328,7 @@ type ChatResponse struct {
 	CompletionTokens int        `json:"completion_tokens,omitempty"`
 }
 
-// LLMClient schedules and streams completions against llm-bridge / llama.cpp.
+// LLMClient schedules and streams completions against bifrost / llama.cpp.
 type LLMClient interface {
 	CompleteStream(ctx context.Context, req ChatRequest, onDelta func(StreamDelta)) (ChatResponse, error)
 }

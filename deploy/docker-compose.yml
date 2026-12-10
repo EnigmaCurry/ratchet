@@ -39,7 +39,7 @@ services:
   # ratchet: the control plane (UI, REST API, SSE, actor runner, scheduler).
   # -------------------------------------------------------------------------
   ratchet:
-    image: ratchet:latest # build with `make docker-build`
+    image: ratchet:latest # build with `just docker-build`
     restart: unless-stopped
     depends_on:
       - docker-socket-proxy
@@ -58,10 +58,11 @@ services:
       RATCHET_SANDBOX_IMAGE: "ratchet-sandbox:latest"
       # RATCHET_IDLE_REAP_SECONDS: "120"
 
-      # --- LLM: OpenAI-compatible llama.cpp behind llm-bridge ---
-      RATCHET_LLM_BASE_URL: "http://llm-bridge:8000/v1"
+      # --- LLM: Token-authenticated OpenAI-compatible bifrost endpoint ---
+      RATCHET_LLM_BASE_URL: "http://bifrost:8080/v1"
       RATCHET_LLM_DEFAULT_MODEL: "Qwen4-35B-A3B"
-      # RATCHET_LLM_API_KEY: ""
+      # RATCHET_LLM_API_KEY: ""           # Bifrost bearer token (or set RATCHET_BIFROST_TOKEN)
+      # RATCHET_LLM_API_KEY_FILE: ""      # Alternative: path to mounted Docker secret file
       # RATCHET_LLM_MAX_CONCURRENT: "1"
       # RATCHET_LLM_MAX_TOKENS: "8192"
 

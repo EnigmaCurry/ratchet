@@ -89,7 +89,7 @@ func (m *memSandbox) EndTurn(string)                                            
 func (m *memSandbox) SetExitCallback(func(model.ProcessExitNotice))             {}
 func (m *memSandbox) StartReaper(context.Context)                               {}
 
-// scriptedLLM simulates llm-bridge SSE responses driven by prompt inspection.
+// scriptedLLM simulates bifrost SSE responses driven by prompt inspection.
 type scriptedLLM struct {
 	mu       sync.Mutex
 	requests []llmCapturedReq

@@ -1,5 +1,5 @@
-// Package llm implements the OpenAI-compatible streaming client for
-// llama.cpp / llm-bridge with a priority slot scheduler (Section 5.1).
+// Package llm implements the token-authenticated OpenAI-compatible streaming
+// client for bifrost / llama.cpp with a priority slot scheduler (Section 5.1).
 package llm
 
 import (
@@ -56,9 +56,13 @@ func NewClient(baseURL, apiKey, defaultModel string, maxConcurrent, defaultMaxTo
 	if defaultMaxTokens <= 0 {
 		defaultMaxTokens = 8192
 	}
+	token := strings.TrimSpace(apiKey)
+	if len(token) >= 7 && strings.EqualFold(token[:7], "bearer ") {
+		token = strings.TrimSpace(token[7:])
+	}
 	c := &Client{
 		baseURL:          strings.TrimRight(baseURL, "/"),
-		apiKey:           apiKey,
+		apiKey:           token,
 		defaultModel:     defaultModel,
 		maxConcurrent:    maxConcurrent,
 		defaultMaxTokens: defaultMaxTokens,

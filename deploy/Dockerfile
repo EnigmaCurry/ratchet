@@ -28,7 +28,7 @@ RUN go build -trimpath -ldflags="-s -w" -o /out/ratchet ./cmd/ratchet
 
 # ---------------------------------------------------------------------------
 # Stage 3 — minimal runtime.
-# ca-certificates: HTTPS (llm-bridge, SearXNG, git clones).
+# ca-certificates: HTTPS (bifrost, SearXNG, git clones).
 # git:            global/pod SKILL.md repository installs.
 # openssh-client: ssh:// Docker hosts and git+ssh skill sources.
 # ---------------------------------------------------------------------------

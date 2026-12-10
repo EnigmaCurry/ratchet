@@ -87,7 +87,7 @@ func TestServerAuthPodsBotsWebhooksAndUI(t *testing.T) {
 		SandboxImage:         "ratchet-sandbox:latest",
 		DefaultIdleReapS:     120,
 		LLMDefaultModel:      "Qwen4-35B-A3B",
-		LLMBaseURL:           "http://llm-bridge:8000/v1",
+		LLMBaseURL:           "http://bifrost:8080/v1",
 		MaxBotHops:           12,
 		DefaultContextTokens: 32768,
 	}

@@ -26,7 +26,7 @@ type Config struct {
 	DefaultIdleReapS int
 	ReaperIntervalS  int
 
-	// LLM (OpenAI-compatible llm-bridge / llama.cpp)
+	// LLM (token-authenticated OpenAI-compatible bifrost / llama.cpp)
 	LLMBaseURL       string
 	LLMAPIKey        string
 	LLMDefaultModel  string
@@ -64,6 +64,12 @@ func FromEnv() Config {
 		maxHops = 12
 	}
 
+	llmBaseURL := envStr("RATCHET_LLM_BASE_URL", envStr("RATCHET_BIFROST_URL", "http://bifrost:8080/v1"))
+	llmAPIKey := loadTokenEnv(
+		[]string{"RATCHET_LLM_API_KEY", "RATCHET_BIFROST_TOKEN", "BIFROST_API_KEY"},
+		[]string{"RATCHET_LLM_API_KEY_FILE", "RATCHET_BIFROST_TOKEN_FILE"},
+	)
+
 	return Config{
 		ListenAddr:           envStr("RATCHET_LISTEN_ADDR", ":8080"),
 		DataDir:              dataDir,
@@ -80,8 +86,8 @@ func FromEnv() Config {
 		DefaultIdleReapS: envInt("RATCHET_IDLE_REAP_SECONDS", envInt("IDLE_REAP_GRACE_SECONDS", 120)),
 		ReaperIntervalS:  envInt("RATCHET_REAPER_INTERVAL_SECONDS", 30),
 
-		LLMBaseURL:       strings.TrimRight(envStr("RATCHET_LLM_BASE_URL", "http://llm-bridge:8000/v1"), "/"),
-		LLMAPIKey:        os.Getenv("RATCHET_LLM_API_KEY"),
+		LLMBaseURL:       strings.TrimRight(llmBaseURL, "/"),
+		LLMAPIKey:        llmAPIKey,
 		LLMDefaultModel:  envStr("RATCHET_LLM_DEFAULT_MODEL", "Qwen4-35B-A3B"),
 		LLMMaxConcurrent: maxConc,
 		LLMMaxTokens:     envInt("RATCHET_LLM_MAX_TOKENS", 8192),
@@ -96,6 +102,34 @@ func FromEnv() Config {
 		CompactLowPct:        envInt("RATCHET_COMPACT_LOW_PCT", 35),
 		DefaultContextTokens: envInt("RATCHET_DEFAULT_CONTEXT_WINDOW", 32768),
 	}
+}
+
+func loadTokenEnv(envKeys, fileEnvKeys []string) string {
+	for _, k := range envKeys {
+		if v := normalizeBearerToken(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	for _, fk := range fileEnvKeys {
+		p := strings.TrimSpace(os.Getenv(fk))
+		if p == "" {
+			continue
+		}
+		if b, err := os.ReadFile(p); err == nil {
+			if v := normalizeBearerToken(string(b)); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeBearerToken(raw string) string {
+	v := strings.TrimSpace(raw)
+	if len(v) >= 7 && strings.EqualFold(v[:7], "bearer ") {
+		v = strings.TrimSpace(v[7:])
+	}
+	return v
 }
 
 func envStr(key, def string) string {
