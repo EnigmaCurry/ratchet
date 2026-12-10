@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -509,6 +510,47 @@ func (m *SandboxManager) ReadFile(ctx context.Context, pod model.Pod, path strin
 	return lineRange(content, startLine, endLine), nil
 }
 
+// ReadFileBytes reads raw bytes (e.g. PNG/JPEG) from a /workspace file without
+// trimming or newline conversion. It requests maxBytes+1 bytes so an oversized
+// file is detected and rejected rather than silently truncated.
+func (m *SandboxManager) ReadFileBytes(ctx context.Context, pod model.Pod, path string, maxBytes int) ([]byte, error) {
+	clean, err := validatePath(path, workspaceDir)
+	if err != nil {
+		return nil, err
+	}
+	if maxBytes <= 0 {
+		maxBytes = 16 << 20
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.pod = pod
+	containerID, err := m.ensureLocked(ctx, ps, pod)
+	if err != nil {
+		return nil, err
+	}
+	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"sh", "-c", `test -f "$1" && head -c "$2" "$1"`, "sh", clean, strconv.Itoa(maxBytes + 1)},
+	})
+	if err != nil {
+		return nil, err
+	}
+	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("sandbox: read %s failed (exit %d): %s", path, code, string(stderr))
+	}
+	data := stdout // raw bytes, preserved 1:1 (no whitespace/newline trimming)
+	if len(data) > maxBytes {
+		return nil, fmt.Errorf("sandbox: file %s exceeds %d bytes", path, maxBytes)
+	}
+	return data, nil
+}
+
 // WriteFile writes content under /workspace, streaming it over exec stdin.
 func (m *SandboxManager) WriteFile(ctx context.Context, pod model.Pod, path, content string) error {
 	clean, err := validatePath(path, workspaceDir)
@@ -524,6 +566,60 @@ func (m *SandboxManager) WriteFile(ctx context.Context, pod model.Pod, path, con
 		return err
 	}
 	return m.writeFileRaw(ctx, containerID, clean, content)
+}
+
+// WriteFileBytesIfActive writes raw bytes to a /workspace file only when the
+// pod container is already running (never booting a reaped container). It
+// returns false when the pod is inactive.
+func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.Pod, path string, data []byte) (bool, error) {
+	clean, err := validatePath(path, workspaceDir)
+	if err != nil {
+		return false, err
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.containerID == "" {
+		return false, nil
+	}
+	insp, err := m.docker.InspectContainer(ctx, ps.containerID)
+	if errors.Is(err, ErrNotFound) {
+		ps.containerID = ""
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !insp.State.Running {
+		ps.containerID = ""
+		return false, nil
+	}
+
+	dir := filepath.Dir(clean)
+	if _, _, _, err := m.execInContainer(ctx, ps.containerID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"mkdir", "-p", dir},
+	}, false); err != nil {
+		return false, err
+	}
+	execID, err := m.docker.CreateExec(ctx, ps.containerID, ExecConfig{
+		AttachStdin:  true,
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"sh", "-c", `exec cat > "$1"`, "sh", clean},
+	})
+	if err != nil {
+		return false, err
+	}
+	_, stderr, code, err := m.docker.StartExecAttached(ctx, execID, bytes.NewReader(data))
+	if err != nil {
+		return false, err
+	}
+	if code != 0 {
+		return false, fmt.Errorf("sandbox: write %s failed (exit %d): %s", clean, code, string(stderr))
+	}
+	return true, nil
 }
 
 // EditFile replaces all occurrences of target in a /workspace file.

@@ -157,6 +157,30 @@ func TestBuildPromptMessagesStripsReasoning(t *testing.T) {
 	}
 }
 
+func TestBuildPromptMessagesToolToUserJinjaGuard(t *testing.T) {
+	c := NewCompactor(nil, nil, 75, 35, 32768)
+	recent := []model.Message{
+		{Seq: 1, Role: "user", Content: "run an interview"},
+		{Seq: 2, Role: "assistant", Content: "", ToolCalls: []model.ToolCall{{ID: "tc1", Function: model.ToolCallFunction{Name: "ask_questions", Arguments: `{"question":"Which DB?"}`}}}},
+		{Seq: 3, Role: "tool", Content: `{"id":"iv-1","questions":[{"id":"q1","question":"Which DB?"}]}`, ToolCallID: "tc1"},
+		{Seq: 4, Role: "user", Content: "answer: SQLite"},
+	}
+
+	msgs := c.BuildPromptMessages("SYSTEM", nil, recent)
+	if len(msgs) != 6 {
+		t.Fatalf("len = %d, want 6", len(msgs))
+	}
+	if msgs[3].Role != "tool" || msgs[3].ToolCallID != "tc1" {
+		t.Fatalf("expected tool result at index 3, got %+v", msgs[3])
+	}
+	if msgs[4].Role != "assistant" || msgs[4].Content != "Presented questions to user and awaiting answers." {
+		t.Fatalf("expected synthetic assistant guard at index 4, got %+v", msgs[4])
+	}
+	if msgs[5].Role != "user" || msgs[5].Content != "answer: SQLite" {
+		t.Fatalf("expected user message at index 5, got %+v", msgs[5])
+	}
+}
+
 func TestChooseSplitToolCallBoundary(t *testing.T) {
 	c := NewCompactor(nil, nil, 75, 35, 32768)
 	msgs := []model.Message{

@@ -511,6 +511,12 @@ func (s *fakeSandbox) ManageProcess(ctx context.Context, pod model.Pod, action, 
 func (s *fakeSandbox) ReadFile(ctx context.Context, pod model.Pod, path string, startLine, endLine int) (string, error) {
 	return "", nil
 }
+func (s *fakeSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path string, maxBytes int) ([]byte, error) {
+	return nil, nil
+}
+func (s *fakeSandbox) WriteFileBytesIfActive(ctx context.Context, pod model.Pod, path string, data []byte) (bool, error) {
+	return false, nil
+}
 func (s *fakeSandbox) WriteFile(ctx context.Context, pod model.Pod, path, content string) error {
 	return nil
 }

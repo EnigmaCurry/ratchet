@@ -282,6 +282,13 @@ func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.C
 			out[len(out)-1].Content += "\n\n" + cm.Content
 			continue
 		}
+		// Strict Jinja guard: llama.cpp chat templates reject a user message
+		// that immediately follows a tool result without an assistant turn
+		// boundary. This happens when a turn suspended on an interview prompt
+		// (role="tool") and the user's reply arrives as the next user message.
+		if cm.Role == "user" && len(out) > 0 && out[len(out)-1].Role == "tool" {
+			out = append(out, model.ChatMessage{Role: "assistant", Content: "Presented questions to user and awaiting answers."})
+		}
 		out = append(out, cm)
 	}
 	return out

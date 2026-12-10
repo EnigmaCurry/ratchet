@@ -41,3 +41,55 @@ type InstallSkillRequest struct {
 	RepoURL string `json:"repo_url"`
 	Ref     string `json:"ref,omitempty"`
 }
+
+// InterviewPrompt is stored as the JSON Content of an EventInterviewPrompt
+// (role="tool") message when a bot calls ask_questions / interview.
+type InterviewPrompt struct {
+	ID        string              `json:"id"`
+	Title     string              `json:"title,omitempty"`
+	Questions []InterviewQuestion `json:"questions"`
+}
+
+// InterviewQuestion describes one multiple-choice or free-text interview step.
+type InterviewQuestion struct {
+	ID          string   `json:"id"`
+	Header      string   `json:"header,omitempty"`
+	Question    string   `json:"question"`
+	Options     []string `json:"options,omitempty"`
+	MultiSelect bool     `json:"multi_select,omitempty"`
+	AllowOther  bool     `json:"allow_other"`
+	Placeholder string   `json:"placeholder,omitempty"`
+}
+
+// InterviewAnswer captures the user's answer to a single InterviewQuestion.
+type InterviewAnswer struct {
+	QuestionID string   `json:"question_id"`
+	Header     string   `json:"header,omitempty"`
+	Question   string   `json:"question,omitempty"`
+	Selected   []string `json:"selected,omitempty"`
+	Other      string   `json:"other,omitempty"`
+}
+
+// InterviewReplyRequest is posted to POST /api/bots/{botID}/interview-reply.
+type InterviewReplyRequest struct {
+	InterviewID string            `json:"interview_id"`
+	Title       string            `json:"title,omitempty"`
+	Answers     []InterviewAnswer `json:"answers"`
+	Notes       string            `json:"notes,omitempty"`
+	Skipped     bool              `json:"skipped,omitempty"`
+}
+
+// UploadMediaRequest is posted to POST /api/pods/{podID}/media (sketches,
+// annotations, or pasted/uploaded images).
+type UploadMediaRequest struct {
+	Filename string `json:"filename"`
+	DataURL  string `json:"data_url"` // data:image/<ext>;base64,<payload>
+}
+
+// UploadMediaResponse is returned by POST /api/pods/{podID}/media.
+type UploadMediaResponse struct {
+	Filename      string `json:"filename"`
+	URL           string `json:"url"`
+	WorkspacePath string `json:"workspace_path"`
+	Markdown      string `json:"markdown"`
+}

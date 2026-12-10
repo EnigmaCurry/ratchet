@@ -3,22 +3,27 @@ package server
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/google/uuid"
 )
 
 // ActorService abstracts the actor engine operations invoked by HTTP handlers.
 type ActorService interface {
 	SendUserMessage(ctx context.Context, botID, sender, content string) (model.Message, error)
+	SubmitInterviewReply(ctx context.Context, botID, sender string, req model.InterviewReplyRequest) (model.Message, error)
 	TriggerWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody string) (string, error)
 	StopBot(botID string) bool
 	ResumeBotHops(ctx context.Context, botID string) (int, error)
@@ -96,11 +101,17 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("DELETE /api/bots/{botID}", s.handleDeleteBot)
 	authed.HandleFunc("GET /api/bots/{botID}/messages", s.handleGetMessages)
 	authed.HandleFunc("POST /api/bots/{botID}/messages", s.handleSendMessage)
+	authed.HandleFunc("POST /api/bots/{botID}/interview-reply", s.handleSubmitInterviewReply)
 	authed.HandleFunc("POST /api/bots/{botID}/stop", s.handleStopBot)
 	authed.HandleFunc("POST /api/bots/{botID}/resume-hops", s.handleResumeHops)
 	authed.HandleFunc("POST /api/bots/{botID}/compact", s.handleCompactBot)
 	authed.HandleFunc("GET /api/bots/{botID}/schedules", s.handleListSchedules)
 	authed.HandleFunc("DELETE /api/bots/{botID}/schedules/{scheduleID}", s.handleCancelSchedule)
+
+	// Pod files & media
+	authed.HandleFunc("GET /api/pods/{podID}/files", s.handleGetPodFile)
+	authed.HandleFunc("POST /api/pods/{podID}/media", s.handleUploadMedia)
+	authed.HandleFunc("GET /api/pods/{podID}/media/{filename}", s.handleGetMedia)
 
 	// Webhook management (authenticated)
 	authed.HandleFunc("GET /api/pods/{podID}/webhooks", s.handleListPodWebhooks)
@@ -572,6 +583,222 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, msg)
+}
+
+func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
+		return
+	}
+	var req model.InterviewReplyRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	msg, err := s.deps.Actor.SubmitInterviewReply(r.Context(), r.PathValue("botID"), s.deps.UserFromContext(r.Context()), req)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, msg)
+}
+
+func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	path := r.URL.Query().Get("path")
+	if !strings.HasPrefix(path, "/workspace/") {
+		writeError(w, http.StatusBadRequest, "path must start with /workspace/")
+		return
+	}
+	if s.deps.Sandbox == nil {
+		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
+		return
+	}
+	data, err := s.deps.Sandbox.ReadFileBytes(r.Context(), pod, path, 16<<20)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	ct, isImage := mediaMIME(path)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", ct)
+	if ct == "image/svg+xml" {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+	}
+	if !isImage {
+		w.Header().Set("Content-Disposition", "attachment")
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+	var req model.UploadMediaRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid upload media request")
+		return
+	}
+	ext, raw, err := decodeDataURL(req.DataURL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(raw) > 10<<20 {
+		writeError(w, http.StatusBadRequest, "image exceeds 10 MiB")
+		return
+	}
+	savedName := uuid.NewString()[:8] + "-" + sanitizeStem(req.Filename) + "." + ext
+	dataDir := s.deps.Cfg.DataDir
+	if dataDir == "" {
+		dataDir = os.TempDir()
+	}
+	dir := filepath.Join(dataDir, "media", pod.ID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := os.WriteFile(filepath.Join(dir, savedName), raw, 0o644); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.deps.Sandbox != nil {
+		_, _ = s.deps.Sandbox.WriteFileBytesIfActive(r.Context(), pod, "/workspace/uploads/"+savedName, raw)
+	}
+	url := "/api/pods/" + pod.ID + "/media/" + savedName
+	writeJSON(w, http.StatusCreated, model.UploadMediaResponse{
+		Filename:      savedName,
+		URL:           url,
+		WorkspacePath: "/workspace/uploads/" + savedName,
+		Markdown:      "![" + savedName + "](" + url + ")",
+	})
+}
+
+func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	filename := r.PathValue("filename")
+	if filename == "" || strings.ContainsAny(filename, `/\`) || strings.Contains(filename, "..") {
+		writeError(w, http.StatusBadRequest, "invalid filename")
+		return
+	}
+	dataDir := s.deps.Cfg.DataDir
+	if dataDir == "" {
+		dataDir = os.TempDir()
+	}
+	data, err := os.ReadFile(filepath.Join(dataDir, "media", pod.ID, filename))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "media not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ct, _ := mediaMIME(filename)
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", ct)
+	if ct == "image/svg+xml" {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// mediaMIME maps a filename extension to a safe MIME type and reports whether
+// it is an image (rather than a generic downloadable binary).
+func mediaMIME(name string) (string, bool) {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".png":
+		return "image/png", true
+	case ".jpg", ".jpeg":
+		return "image/jpeg", true
+	case ".gif":
+		return "image/gif", true
+	case ".webp":
+		return "image/webp", true
+	case ".svg":
+		return "image/svg+xml", true
+	case ".bmp":
+		return "image/bmp", true
+	default:
+		return "application/octet-stream", false
+	}
+}
+
+// decodeDataURL parses data:image/<ext>;base64,<payload> into its normalized
+// extension and raw decoded bytes.
+func decodeDataURL(dataURL string) (string, []byte, error) {
+	const prefix = "data:image/"
+	if !strings.HasPrefix(dataURL, prefix) {
+		return "", nil, fmt.Errorf("data_url must be a data:image/... base64 URL")
+	}
+	rest := strings.TrimPrefix(dataURL, prefix)
+	semi := strings.IndexByte(rest, ';')
+	if semi < 0 {
+		return "", nil, fmt.Errorf("data_url missing ;base64")
+	}
+	extPart := rest[:semi]
+	meta := rest[semi+1:]
+	if !strings.HasPrefix(meta, "base64,") {
+		return "", nil, fmt.Errorf("data_url must be base64-encoded")
+	}
+	b64 := strings.TrimPrefix(meta, "base64,")
+
+	var ext string
+	switch extPart {
+	case "png":
+		ext = "png"
+	case "jpeg":
+		ext = "jpeg"
+	case "jpg":
+		ext = "jpg"
+	case "gif":
+		ext = "gif"
+	case "webp":
+		ext = "webp"
+	case "svg+xml":
+		ext = "svg"
+	default:
+		return "", nil, fmt.Errorf("unsupported image type %q", extPart)
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return "", nil, fmt.Errorf("invalid base64 payload: %w", err)
+	}
+	return ext, raw, nil
+}
+
+// sanitizeStem reduces a user-supplied filename to a safe alphanumeric stem.
+func sanitizeStem(name string) string {
+	base := filepath.Base(name)
+	base = strings.TrimSuffix(base, filepath.Ext(base))
+	var b strings.Builder
+	for _, r := range base {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	stem := strings.Trim(b.String(), "-_")
+	if stem == "" {
+		stem = "image"
+	}
+	return stem
 }
 
 func (s *Server) handleStopBot(w http.ResponseWriter, r *http.Request) {

@@ -1,32 +1,62 @@
 #!/usr/bin/env node
 // Zero-dependency Web UI build.
 //
-// Copies the Web UI source (index.html, app.js, styles.css) from web/ into
-// internal/ui/dist/ so the Go control plane can embed them via
-// `//go:embed dist/*`. No bundler, no CDN, no network access — the result is
-// 100% self-contained and offline-capable.
+// Copies the Web UI source (index.html, app.js, styles.css and any helper ES
+// modules) from web/ into internal/ui/dist/ so the Go control plane can embed
+// them via `//go:embed dist`. The vendored Markdown/Mermaid UMD bundles live
+// under web/vendor/ and are copied into internal/ui/dist/vendor/ so the SPA is
+// 100% self-contained and offline-capable (no bundler, no CDN, no network).
 //
 // Usage: node web/build.mjs
 
-import { mkdirSync, copyFileSync, statSync } from "node:fs";
+import { mkdirSync, copyFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const srcDir = join(root, "web");
 const outDir = join(root, "internal", "ui", "dist");
+const vendorDir = join(outDir, "vendor");
 
+// Top-level Web UI assets. Helper ES modules may be added here; anything
+// written as web/<name>.js and listed is copied verbatim (no bundling).
 const assets = ["index.html", "app.js", "styles.css"];
 
-mkdirSync(outDir, { recursive: true });
+// Vendored UMD libraries served from /vendor/*.
+const vendorAssets = ["marked.min.js", "mermaid.min.js"];
+
+// Start from a clean slate so stale assets never linger in the embed.
+rmSync(outDir, { recursive: true, force: true });
+mkdirSync(vendorDir, { recursive: true });
 
 let totalBytes = 0;
+const copy = (from, to, label) => {
+  copyFileSync(from, to);
+  totalBytes += statSync(to).size;
+  console.log(`  ${label}`);
+};
+
 for (const name of assets) {
   const from = join(srcDir, name);
   const to = join(outDir, name);
-  copyFileSync(from, to);
-  totalBytes += statSync(to).size;
-  console.log(`  ${name} -> internal/ui/dist/${name}`);
+  copy(from, to, `${name} -> internal/ui/dist/${name}`);
 }
 
-console.log(`built ${assets.length} assets (${totalBytes} bytes)`);
+for (const name of vendorAssets) {
+  const from = join(srcDir, "vendor", name);
+  const to = join(vendorDir, name);
+  copy(from, to, `vendor/${name} -> internal/ui/dist/vendor/${name}`);
+}
+
+// Optional: any additional top-level ES modules authored in web/ that are not
+// already in `assets` are copied too, so splitting app.js into helpers is free.
+const extras = readdirSync(srcDir)
+  .filter((f) => /\.(js|css|html)$/.test(f) && !assets.includes(f) && f !== "build.mjs")
+  .sort();
+for (const name of extras) {
+  const from = join(srcDir, name);
+  const to = join(outDir, name);
+  copy(from, to, `${name} -> internal/ui/dist/${name}`);
+}
+
+console.log(`built ${assets.length + vendorAssets.length + extras.length} assets (${totalBytes} bytes)`);

@@ -22,6 +22,13 @@ as an XML <event> envelope in a user message.
 
 Rules:
 - Use the provided tools to act inside your own Pod's /workspace only.
+- Use ask_questions to ask multiple-choice questions or run structured
+  multi-step interviews whenever requirements are ambiguous or the user asks to
+  be interviewed; the turn suspends until the user replies.
+- Prefer rich visual output in replies: GitHub-flavored Markdown (tables, task
+  lists, GitHub alerts like > [!NOTE] / > [!TIP] / > [!IMPORTANT] / > [!WARNING]),
+  mermaid diagrams, svg custom vector drawings/charts/schematics, and generated
+  images under /workspace/... linked via ![caption](/workspace/path/to/file.png).
 - Your Pod container is stateless and reaped when idle, while /workspace
   (HOME=/workspace/home) persists. To install CLIs or language toolchains that
   survive container resets with zero boot cost, prefer "mise use -g <tool>@latest"
@@ -59,10 +66,14 @@ func (e *Engine) runActorLoop(botID string) {
 				delete(e.running, botID)
 				e.mu.Unlock()
 				podID := ""
+				nextState := model.BotStateSleeping
 				if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
 					podID = b.PodID
+					if b.State == model.BotStateWaitingInput {
+						// waiting_input is durable: never clobber it with sleeping.
+						nextState = model.BotStateWaitingInput
+					}
 				}
-				nextState := model.BotStateSleeping
 				if paused, perr := e.deps.Store.ListPausedMailbox(ctx, botID); perr == nil && len(paused) > 0 {
 					nextState = model.BotStatePausedHops
 				}
@@ -128,6 +139,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	chatMsgs := e.deps.Compactor.BuildPromptMessages(systemPrefix, checkpoint, recent)
 
 	priority := priorityForEventType(ev.EventType)
+	suspendedForInterview := false
 
 	for {
 		if turnCtx.Err() != nil {
@@ -224,12 +236,18 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				return
 			}
 			e.setState(ctx, pod.ID, bot.ID, model.BotStateRunningTool, call.Function.Name)
-			result := e.executeTool(tc, call)
+			tc.interviewOut = nil
+			result := e.executeTool(&tc, call)
+			eventType := model.EventToolResult
+			if tc.interviewOut != nil {
+				eventType = model.EventInterviewPrompt
+				suspendedForInterview = true
+			}
 			savedTool, _ := e.deps.Store.AppendMessage(ctx, model.Message{
 				BotID:      bot.ID,
 				PodID:      pod.ID,
 				Role:       "tool",
-				EventType:  model.EventToolResult,
+				EventType:  eventType,
 				ChainID:    ev.ChainID,
 				HopCount:   ev.HopCount,
 				Content:    result,
@@ -240,6 +258,21 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			chatMsgs = append(chatMsgs, model.ChatMessage{Role: "tool", Content: result, ToolCallID: call.ID})
 		}
 
+		// Interview suspension: after a tool call raised an InterviewPrompt, do
+		// not loop straight back into another LLM call. Wait for the user's
+		// reply unless a fresh mailbox event is already pending.
+		if suspendedForInterview {
+			suspendedForInterview = false
+			if pending, perr := e.deps.Store.ListBotsWithPendingMailbox(ctx); perr == nil && containsString(pending, bot.ID) {
+				// A new event is already queued (e.g. a fast interview reply):
+				// fall through and let the normal mid-turn injection process it.
+			} else {
+				_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+				e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, "Awaiting user answer")
+				return
+			}
+		}
+
 		// Mid-turn tool-boundary injection.
 		drained, _ := e.deps.Store.DrainPendingMailbox(ctx, bot.ID)
 		for _, mev := range drained {
@@ -248,6 +281,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if err := e.materializeEvent(ctx, pod, bot, &mev); err != nil {
 					continue
 				}
+			}
+			if len(chatMsgs) > 0 && chatMsgs[len(chatMsgs)-1].Role == "tool" {
+				chatMsgs = append(chatMsgs, model.ChatMessage{Role: "assistant", Content: "Tool execution complete; reading new event."})
 			}
 			chatMsgs = append(chatMsgs, model.ChatMessage{Role: "user", Content: p.Content})
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, mev.ID, model.MailboxDone)
@@ -343,6 +379,8 @@ func (e *Engine) maxTokens() int {
 func priorityForEventType(eventType string) model.Priority {
 	switch eventType {
 	case model.EventUserMessage:
+		return model.PriorityUI
+	case model.EventInterviewResponse:
 		return model.PriorityUI
 	case model.EventBotMessage, model.EventProcessExit:
 		return model.PriorityPeerOrProc
@@ -476,7 +514,7 @@ func containsString(list []string, s string) bool {
 }
 
 // formatEnvelope renders the Section 4.3 XML event envelope.
-func formatEnvelope(eventType, podSlug, from, fromPodSlug, authority string, privileged bool, hop, maxHops int, at time.Time, content string) string {
+func formatEnvelope(eventType, podSlug, from, fromPodSlug, authority string, privileged bool, hop, maxHops int, interviewID string, at time.Time, content string) string {
 	var b strings.Builder
 	b.WriteString("<event")
 	writeAttr(&b, "type", eventType)
@@ -497,6 +535,9 @@ func formatEnvelope(eventType, podSlug, from, fromPodSlug, authority string, pri
 	}
 	if hop > 0 {
 		writeAttr(&b, "hop", fmt.Sprintf("%d/%d", hop, maxHops))
+	}
+	if interviewID != "" {
+		writeAttr(&b, "interview_id", interviewID)
 	}
 	writeAttr(&b, "time", at.UTC().Format(time.RFC3339))
 	b.WriteString(">")
@@ -548,4 +589,8 @@ type toolCtx struct {
 	bot     model.Bot
 	chainID string
 	hop     int
+
+	// interviewOut, when non-nil, holds the InterviewPrompt produced by a
+	// toolAskQuestions call and signals runTurn to suspend for user input.
+	interviewOut *model.InterviewPrompt
 }

@@ -17,9 +17,13 @@ import (
 )
 
 // distFS holds the compiled Web UI assets. Files are embedded with their
-// dist/ prefix, e.g. dist/index.html, dist/app.js, dist/styles.css.
+// dist/ prefix, e.g. dist/index.html, dist/app.js, dist/styles.css, and
+// dist/vendor/marked.min.js.
 //
-//go:embed dist/*
+// The bare `dist` pattern embeds the whole tree recursively (including the
+// vendor/ subdirectory) rather than just the top-level files.
+//
+//go:embed dist
 var distFS embed.FS
 
 // Handler returns an http.Handler serving the embedded SPA.

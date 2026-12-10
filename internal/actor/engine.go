@@ -70,6 +70,9 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	// Heal any stale transient states (thinking, running_tool, compacting)
 	// persisted in SQLite from a previous daemon run before waking pending work.
+	// Durable states (sleeping, paused_hops, waiting_input) are left untouched:
+	// waiting_input means a bot is mid-interview and must resume on the user's
+	// reply, never be silently reset to sleeping.
 	if bots, err := e.deps.Store.ListAllBots(ctx); err == nil {
 		for _, b := range bots {
 			switch b.State {
@@ -185,7 +188,7 @@ func (e *Engine) handleProcessExit(n model.ProcessExitNotice) {
 // appended, and wakes the bot. Returns the persisted Message and MailboxEvent.
 func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec deliverSpec) (model.Message, model.MailboxEvent, error) {
 	now := time.Now().UTC()
-	env := formatEnvelope(spec.eventType, pod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, spec.hopCount, e.maxHops(), now, spec.content)
+	env := formatEnvelope(spec.eventType, pod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, spec.hopCount, e.maxHops(), spec.interviewID, now, spec.content)
 
 	msg := model.Message{
 		BotID:         bot.ID,
@@ -239,7 +242,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 // resumes the bot's hops.
 func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot model.Bot, spec deliverSpec, nextHop int) error {
 	now := time.Now().UTC()
-	env := formatEnvelope(spec.eventType, targetPod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, nextHop, e.maxHops(), now, spec.content)
+	env := formatEnvelope(spec.eventType, targetPod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, nextHop, e.maxHops(), spec.interviewID, now, spec.content)
 	payload, _ := json.Marshal(inboxPayload{
 		Content:         env,
 		Sender:          spec.sender,
@@ -287,6 +290,64 @@ func (e *Engine) SendUserMessage(ctx context.Context, botID, sender, content str
 		chainID:   newChainID(),
 	})
 	return msg, err
+}
+
+// SubmitInterviewReply records the user's answers to a pending InterviewPrompt
+// and delivers them back to the bot as an interview_response wakeup on a fresh
+// chain, then wakes the bot.
+func (e *Engine) SubmitInterviewReply(ctx context.Context, botID, sender string, req model.InterviewReplyRequest) (model.Message, error) {
+	bot, err := e.deps.Store.GetBot(ctx, botID)
+	if err != nil {
+		return model.Message{}, err
+	}
+	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return model.Message{}, err
+	}
+	content := formatInterviewReplyMarkdown(req)
+	msg, _, err := e.deliver(ctx, pod, bot, deliverSpec{
+		eventType:   model.EventInterviewResponse,
+		content:     content,
+		sender:      sender,
+		interviewID: req.InterviewID,
+		hopCount:    0,
+		chainID:     newChainID(),
+	})
+	return msg, err
+}
+
+// formatInterviewReplyMarkdown renders clean readable Markdown for the body of
+// an interview_response envelope.
+func formatInterviewReplyMarkdown(req model.InterviewReplyRequest) string {
+	var b strings.Builder
+	if req.Title != "" {
+		fmt.Fprintf(&b, "### Interview Answers: %s\n", req.Title)
+	} else {
+		b.WriteString("### Interview Answers\n")
+	}
+	if req.Skipped {
+		b.WriteString("_User skipped the interview._\n")
+		return b.String()
+	}
+	for _, a := range req.Answers {
+		label := a.Question
+		switch {
+		case a.Header != "" && a.Question != "":
+			label = "[" + a.Header + "] " + a.Question
+		case a.Header != "":
+			label = a.Header
+		}
+		var parts []string
+		parts = append(parts, a.Selected...)
+		if strings.TrimSpace(a.Other) != "" {
+			parts = append(parts, a.Other)
+		}
+		fmt.Fprintf(&b, "- **%s**: %s\n", label, strings.Join(parts, ", "))
+	}
+	if strings.TrimSpace(req.Notes) != "" {
+		b.WriteString("\n**Additional Notes:** " + req.Notes)
+	}
+	return b.String()
 }
 
 // TriggerWebhook renders the webhook prompt template, enqueues a webhook_event
@@ -378,6 +439,7 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 	e.cancels[botID] = cancel
 	e.mu.Unlock()
 
+	prevWaiting := bot.State == model.BotStateWaitingInput
 	e.setState(context.Background(), pod.ID, bot.ID, model.BotStateCompacting, "")
 	defer func() {
 		cancel()
@@ -388,16 +450,20 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 		e.mu.Unlock()
 
 		// If mailbox work arrived while compacting, wake the actor loop;
-		// otherwise restore paused_hops or sleeping.
+		// otherwise restore waiting_input, paused_hops, or sleeping.
 		if pending, perr := e.deps.Store.ListBotsWithPendingMailbox(bg); perr == nil && containsString(pending, botID) {
 			e.wake(botID)
 			return
 		}
 		nextState := model.BotStateSleeping
+		activity := ""
 		if paused, perr := e.deps.Store.ListPausedMailbox(bg, botID); perr == nil && len(paused) > 0 {
 			nextState = model.BotStatePausedHops
+		} else if prevWaiting {
+			nextState = model.BotStateWaitingInput
+			activity = "Awaiting user answer"
 		}
-		e.setState(bg, pod.ID, botID, nextState, "")
+		e.setState(bg, pod.ID, botID, nextState, activity)
 	}()
 
 	prefix, err := e.buildSystemPrefix(compactCtx, pod, bot)
@@ -518,6 +584,7 @@ type deliverSpec struct {
 	privileged    bool
 	hopCount      int
 	chainID       string
+	interviewID   string
 }
 
 // inboxPayload is the JSON body of a mailbox event's Payload.

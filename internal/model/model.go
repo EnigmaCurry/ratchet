@@ -18,24 +18,27 @@ const (
 
 // Bot runtime states.
 const (
-	BotStateSleeping    = "sleeping"
-	BotStateThinking    = "thinking"
-	BotStateRunningTool = "running_tool"
-	BotStatePausedHops  = "paused_hops"
-	BotStateCompacting  = "compacting"
+	BotStateSleeping     = "sleeping"
+	BotStateThinking     = "thinking"
+	BotStateRunningTool  = "running_tool"
+	BotStatePausedHops   = "paused_hops"
+	BotStateCompacting   = "compacting"
+	BotStateWaitingInput = "waiting_input"
 )
 
 // Event types for messages and mailbox_events.
 const (
-	EventUserMessage  = "user_message"
-	EventBotMessage   = "bot_message"
-	EventWebhook      = "webhook_event"
-	EventProcessExit  = "process_event"
-	EventTimer        = "timer_event"
-	EventAssistant    = "assistant_reply"
-	EventToolResult   = "tool_result"
-	EventSystemNotice = "system_notice"
-	EventErrorNotice  = "error_notice"
+	EventUserMessage       = "user_message"
+	EventBotMessage        = "bot_message"
+	EventWebhook           = "webhook_event"
+	EventProcessExit       = "process_event"
+	EventTimer             = "timer_event"
+	EventAssistant         = "assistant_reply"
+	EventToolResult        = "tool_result"
+	EventInterviewPrompt   = "interview_prompt"
+	EventInterviewResponse = "interview_response"
+	EventSystemNotice      = "system_notice"
+	EventErrorNotice       = "error_notice"
 )
 
 // Mailbox event statuses.
@@ -261,7 +264,9 @@ type SandboxManager interface {
 	RunBash(ctx context.Context, req BashRequest) (BashResult, error)
 	ManageProcess(ctx context.Context, pod Pod, action, procID string, tailLines int) (string, error)
 	ReadFile(ctx context.Context, pod Pod, path string, startLine, endLine int) (string, error)
+	ReadFileBytes(ctx context.Context, pod Pod, path string, maxBytes int) ([]byte, error)
 	WriteFile(ctx context.Context, pod Pod, path, content string) error
+	WriteFileBytesIfActive(ctx context.Context, pod Pod, path string, data []byte) (bool, error)
 	EditFile(ctx context.Context, pod Pod, path, target, replacement string) error
 	ReadRawFileIfActive(ctx context.Context, pod Pod, path string) (string, bool, error)
 	ListPodSkillFilesIfActive(ctx context.Context, pod Pod, botName string) ([]SkillFileEntry, bool, error)

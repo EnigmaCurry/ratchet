@@ -629,6 +629,12 @@ func (f *fakeSandbox) ReadFile(ctx context.Context, pod model.Pod, path string, 
 	}
 	return f.readFile, nil
 }
+func (f *fakeSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path string, maxBytes int) ([]byte, error) {
+	return nil, nil
+}
+func (f *fakeSandbox) WriteFileBytesIfActive(ctx context.Context, pod model.Pod, path string, data []byte) (bool, error) {
+	return false, nil
+}
 func (f *fakeSandbox) WriteFile(ctx context.Context, pod model.Pod, path, content string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

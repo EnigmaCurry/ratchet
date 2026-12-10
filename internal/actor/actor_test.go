@@ -715,3 +715,180 @@ func TestCompactBotRestoresStateOnSuccessNoOpAndError(t *testing.T) {
 		t.Fatalf("expected compaction error in log buffer, got %+v", logs.List())
 	}
 }
+
+// ---------------------------------------------------------------------------
+// ask_questions tool & interview suspension.
+// ---------------------------------------------------------------------------
+
+func TestToolAskQuestionsSingle(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-infra", "infra")
+	bot := env.addBot("bot-ops", pod.ID, "ops")
+
+	tc := &toolCtx{engine: env.engine, ctx: context.Background(), pod: pod, bot: bot, chainID: "c", hop: 0}
+	result, err := env.engine.dispatchTool(tc, "ask_questions", map[string]any{
+		"title":    "Database",
+		"question": "Which DB?",
+		"options":  "(Recommended) SQLite\nPostgreSQL",
+	})
+	if err != nil {
+		t.Fatalf("dispatchTool: %v", err)
+	}
+	if tc.interviewOut == nil {
+		t.Fatal("expected interviewOut to be set")
+	}
+	var p model.InterviewPrompt
+	if err := json.Unmarshal([]byte(result), &p); err != nil {
+		t.Fatalf("result is not InterviewPrompt JSON: %v", err)
+	}
+	if !strings.HasPrefix(p.ID, "iv-") || p.Title != "Database" || len(p.Questions) != 1 {
+		t.Fatalf("unexpected prompt: %+v", p)
+	}
+	q := p.Questions[0]
+	if q.ID != "q1" || q.Question != "Which DB?" {
+		t.Errorf("unexpected question: %+v", q)
+	}
+	if len(q.Options) != 2 || q.Options[0] != "(Recommended) SQLite" || q.Options[1] != "PostgreSQL" {
+		t.Errorf("unexpected options: %v", q.Options)
+	}
+	if !q.AllowOther {
+		t.Errorf("allow_other should default to true")
+	}
+}
+
+func TestToolAskQuestionsJSONArrayAndAliases(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-infra", "infra")
+	bot := env.addBot("bot-ops", pod.ID, "ops")
+
+	raw := "```json\n[{\"header\":\"Database\",\"question\":\"Which DB?\",\"options\":[\"(Recommended) SQLite\",\"Postgres\"],\"multi_select\":false},{\"question\":\"Notes?\",\"options\":\"alpha|beta\"}]\n```"
+	for _, alias := range []string{"ask_questions", "ask_question", "interview"} {
+		tc := &toolCtx{engine: env.engine, ctx: context.Background(), pod: pod, bot: bot, chainID: "c", hop: 0}
+		result, err := env.engine.dispatchTool(tc, alias, map[string]any{"questions_json": raw})
+		if err != nil {
+			t.Fatalf("dispatchTool(%q): %v", alias, err)
+		}
+		if tc.interviewOut == nil {
+			t.Fatalf("alias %q: expected interviewOut", alias)
+		}
+		var p model.InterviewPrompt
+		if err := json.Unmarshal([]byte(result), &p); err != nil {
+			t.Fatalf("alias %q: bad JSON: %v", alias, err)
+		}
+		if len(p.Questions) != 2 {
+			t.Fatalf("alias %q: expected 2 questions, got %+v", alias, p.Questions)
+		}
+		if p.Questions[0].ID != "q1" || p.Questions[1].ID != "q2" {
+			t.Errorf("alias %q: question ids not assigned: %+v", alias, p.Questions)
+		}
+		if len(p.Questions[0].Options) != 2 || p.Questions[0].Options[1] != "Postgres" {
+			t.Errorf("alias %q: array options not parsed: %v", alias, p.Questions[0].Options)
+		}
+		if len(p.Questions[1].Options) != 2 || p.Questions[1].Options[1] != "beta" {
+			t.Errorf("alias %q: pipe options not parsed: %v", alias, p.Questions[1].Options)
+		}
+		if !p.Questions[0].AllowOther || !p.Questions[1].AllowOther {
+			t.Errorf("alias %q: allow_other must default true when omitted", alias)
+		}
+	}
+}
+
+func TestToolAskQuestionsEmpty(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-infra", "infra")
+	bot := env.addBot("bot-ops", pod.ID, "ops")
+
+	tc := &toolCtx{engine: env.engine, ctx: context.Background(), pod: pod, bot: bot, chainID: "c", hop: 0}
+	if _, err := env.engine.dispatchTool(tc, "ask_questions", map[string]any{}); err == nil {
+		t.Fatal("expected error when no question is provided")
+	}
+}
+
+func TestAskQuestionsSuspendsTurn(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-webapp", "webapp")
+	bot := env.addBot("bot-coder", pod.ID, "coder")
+
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("ask_questions", `{"question":"Which DB?","options":"SQLite\nPostgreSQL"}`)}},
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "interview me"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	waitFor(t, func() bool {
+		b, _ := env.store.GetBot(ctx, bot.ID)
+		return b.State == model.BotStateWaitingInput
+	}, "bot to reach waiting_input")
+
+	if env.llm.requestCount() != 1 {
+		t.Fatalf("expected exactly 1 LLM call (suspended), got %d", env.llm.requestCount())
+	}
+
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	var found bool
+	for _, m := range msgs {
+		if m.EventType == model.EventInterviewPrompt {
+			found = true
+			var p model.InterviewPrompt
+			if err := json.Unmarshal([]byte(m.Content), &p); err != nil {
+				t.Fatalf("interview prompt content not JSON: %v", err)
+			}
+			if !strings.HasPrefix(p.ID, "iv-") || len(p.Questions) != 1 || p.Questions[0].ID != "q1" {
+				t.Errorf("unexpected interview prompt: %+v", p)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no interview_prompt message recorded")
+	}
+}
+
+func TestSubmitInterviewReplyDeliversResponse(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-webapp", "webapp")
+	bot := env.addBot("bot-coder", pod.ID, "coder")
+
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: "thanks for the answers"}}
+
+	msg, err := env.engine.SubmitInterviewReply(ctx, bot.ID, "ryan", model.InterviewReplyRequest{
+		InterviewID: "iv-12345678",
+		Title:       "DB Choice",
+		Answers: []model.InterviewAnswer{
+			{QuestionID: "q1", Header: "Database", Question: "Which DB?", Selected: []string{"SQLite"}, Other: ""},
+			{QuestionID: "q2", Question: "Notes?", Other: "use WAL mode"},
+		},
+		Notes: "ship it",
+	})
+	if err != nil {
+		t.Fatalf("SubmitInterviewReply: %v", err)
+	}
+	if msg.EventType != model.EventInterviewResponse {
+		t.Fatalf("expected interview_response message, got %+v", msg)
+	}
+	if !strings.Contains(msg.Content, `type="interview_response"`) || !strings.Contains(msg.Content, `interview_id="iv-12345678"`) {
+		t.Errorf("envelope missing interview_id: %q", msg.Content)
+	}
+	if !strings.Contains(msg.Content, "### Interview Answers: DB Choice") {
+		t.Errorf("markdown heading missing: %q", msg.Content)
+	}
+	if !strings.Contains(msg.Content, "**[Database] Which DB?**: SQLite") {
+		t.Errorf("answer bullet missing: %q", msg.Content)
+	}
+	if !strings.Contains(msg.Content, "**Notes?**: use WAL mode") {
+		t.Errorf("other-answer bullet missing: %q", msg.Content)
+	}
+	if !strings.Contains(msg.Content, "**Additional Notes:** ship it") {
+		t.Errorf("notes missing: %q", msg.Content)
+	}
+
+	waitFor(t, func() bool { return env.llm.requestCount() == 1 }, "interview response turn")
+}
+
+func TestSubmitInterviewReplySkippedMarkdown(t *testing.T) {
+	got := formatInterviewReplyMarkdown(model.InterviewReplyRequest{Skipped: true, Title: "Setup"})
+	if !strings.Contains(got, "### Interview Answers: Setup") || !strings.Contains(got, "_User skipped the interview._") {
+		t.Fatalf("unexpected skipped markdown: %q", got)
+	}
+}

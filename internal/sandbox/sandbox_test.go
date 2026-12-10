@@ -705,6 +705,24 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		}
 		return "", "sh: bad args", 1
 	}
+	if strings.Contains(script, "head -c") {
+		// `test -f "$1" && head -c "$2" "$1"` (argv: sh -c script sh path n)
+		if len(cmd) < 6 {
+			return "", "sh: bad args", 1
+		}
+		path := cmd[4]
+		n, _ := strconv.Atoi(cmd[5])
+		f.mu.Lock()
+		content, ok := f.fs[path]
+		f.mu.Unlock()
+		if !ok {
+			return "", "", 1
+		}
+		if n > 0 && len(content) > n {
+			content = content[:n]
+		}
+		return content, "", 0
+	}
 	if strings.Contains(script, "kill") {
 		if m := killPIDRe.FindString(script); m != "" {
 			pid, _ := strconv.Atoi(m)
@@ -1131,6 +1149,83 @@ func TestWriteFileRejectsOutsideWorkspace(t *testing.T) {
 	}
 	if err := m.WriteFile(ctx, pod, "/workspace/../../etc/passwd", "x"); err == nil {
 		t.Error("WriteFile escaping /workspace should be rejected")
+	}
+}
+
+func TestReadFileBytesPreservesBinary(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("media")
+	ctx := context.Background()
+
+	// Trailing CR/LF/NUL/0xFF bytes must survive untouched (no trimming).
+	bin := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0xff, 0x00, '\n', '\n'}
+	f.setFS("/workspace/uploads/pic.png", string(bin))
+
+	got, err := m.ReadFileBytes(ctx, pod, "/workspace/uploads/pic.png", 16<<20)
+	if err != nil {
+		t.Fatalf("ReadFileBytes: %v", err)
+	}
+	if !bytes.Equal(got, bin) {
+		t.Fatalf("binary bytes corrupted: got %v want %v", got, bin)
+	}
+}
+
+func TestReadFileBytesSizeLimit(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("media")
+	ctx := context.Background()
+	f.setFS("/workspace/big.bin", strings.Repeat("x", 100))
+
+	if _, err := m.ReadFileBytes(ctx, pod, "/workspace/big.bin", 10); err == nil {
+		t.Fatal("expected size-limit error for oversized file")
+	}
+}
+
+func TestReadFileBytesNotFoundAndPathValidation(t *testing.T) {
+	m, _ := newTestManager(t, "", nil)
+	pod := testPod("media")
+	ctx := context.Background()
+
+	if _, err := m.ReadFileBytes(ctx, pod, "/workspace/missing.bin", 100); err == nil {
+		t.Fatal("expected not-found error")
+	}
+	if _, err := m.ReadFileBytes(ctx, pod, "/etc/passwd", 100); err == nil {
+		t.Fatal("expected path-validation error for /etc/passwd")
+	}
+	if _, err := m.ReadFileBytes(ctx, pod, "/opt/ratchet/skills/x", 100); err == nil {
+		t.Fatal("expected path-validation error for /opt/ratchet/skills")
+	}
+}
+
+func TestWriteFileBytesIfActive(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("media")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	bin := []byte{0x00, 0x01, 0x02, 'A', '\n', 0xff, 0x00}
+	ok, err := m.WriteFileBytesIfActive(ctx, pod, "/workspace/uploads/x.bin", bin)
+	if err != nil || !ok {
+		t.Fatalf("WriteFileBytesIfActive: ok=%v err=%v", ok, err)
+	}
+	if got := []byte(f.getFS("/workspace/uploads/x.bin")); !bytes.Equal(got, bin) {
+		t.Fatalf("written bytes mismatch: got %v want %v", got, bin)
+	}
+}
+
+func TestWriteFileBytesIfActiveReapedAndPathValidation(t *testing.T) {
+	m, _ := newTestManager(t, "", nil)
+	pod := testPod("media")
+	ctx := context.Background()
+
+	ok, err := m.WriteFileBytesIfActive(ctx, pod, "/workspace/x.bin", []byte("hi"))
+	if err != nil || ok {
+		t.Fatalf("expected (false, nil) for reaped pod, got ok=%v err=%v", ok, err)
+	}
+	if _, err := m.WriteFileBytesIfActive(ctx, pod, "/etc/passwd", []byte("x")); err == nil {
+		t.Fatal("expected path-validation error for /etc/passwd")
 	}
 }
 

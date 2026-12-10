@@ -231,6 +231,7 @@ Every tool executes strictly within the calling bot's **Pod**:
 | `memory_update` | Read or update `/workspace/bots/<name>/MEMORY.md` in this Pod. Params: `action` (`read`, `write`), `content`. |
 | `search_transcript` | FTS5 search or sequence/blob read over this bot's lifelong history. Params: `query`, `start_seq`, `limit`, `blob_id`. |
 | `schedule_wake` | Manage one-shot timers or cron wakeups for this bot. Params: `action` (`create`, `list`, `cancel`), `delay_seconds`, `cron_expr`, `prompt`, `schedule_id`. |
+| `ask_questions` | Present an interactive multiple-choice question or multi-step interview wizard in the Web UI and durably suspend the turn (`waiting_input`, releasing the Pod VM hold) until the user submits answers. Flat GBNF-safe params: `title`, `question`, `options`, `multi_select`, `allow_other`, `questions_json`. |
 
 ### 6.1 Web Research (`d.rymcg.tech` SearXNG + `web_fetch`)
 - **SearXNG Integration (`web_search`):** Configured via `RATCHET_SEARXNG_URL` (e.g., an internal Docker URL or `https://search.d.rymcg.tech`, plus optional `RATCHET_SEARXNG_AUTH_HEADER` if protected). Calls SearXNG's `/search?format=json` endpoint and returns compact structured results (`title`, `url`, `snippet`, `engine`, `published_date`) sized cleanly for `Qwen4-35B-A3B`.
@@ -249,6 +250,11 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
   - Users can install skills from a Git repository URL (supporting multi-skill repos with a `skills/` subdirectory) or local directory via the Web UI (Global Settings or Pod Settings `[⚙]`), or drop/clone folders directly into `/workspace/skills/` inside a Pod.
   - Each Pod or Bot can enable/disable specific global skills (e.g., exposing an infra/deployment skill only to `d-rymcg-infra` bots).
   - Skill scripts execute inside the calling bot's Pod sandbox (`bash`), inheriting that Pod's `/workspace` and env vars while remaining strictly isolated from other Pods and Control Plane secrets.
+
+### 6.3 Interactive Interviews (`ask_questions`) & Visual Media
+- **Durable Zero-Cost Turn Suspension (`ask_questions`):** When a bot calls `ask_questions` (either with flat `question` + `options` for a quick multiple-choice prompt or `questions_json` for a multi-step interview), the normalized `InterviewPrompt` JSON is persisted as an `interview_prompt` tool message and the turn exits cleanly into the durable `waiting_input` state—releasing the LLM slot and Pod VM hold so an unanswered question consumes zero compute and survives Control Plane restarts.
+- **Structured Resume (`POST /api/bots/{botID}/interview-reply`):** Submitting the interactive card delivers an `<event type="interview_response" interview_id="...">` Markdown summary at `PriorityUI`, immediately waking the bot to continue with the user's choices.
+- **Diagrams, Vector Drawings & Pod Images:** Bots can emit ` ```mermaid ` diagrams, ` ```svg ` vector drawings/charts/schematics, or generate `.png`/`.svg`/`.webp`/`.jpg` files inside `/workspace/...` (served authenticated and Pod-isolated via `GET /api/pods/{podID}/files?path=/workspace/...` with strict `nosniff` and SVG `Content-Security-Policy` headers). Users can also sketch or annotate images directly in the browser and attach them via `POST /api/pods/{podID}/media` (stored under `/data/media/<pod_id>/` and mirrored to `/workspace/uploads/` when the Pod container is active).
 
 ---
 
@@ -286,10 +292,12 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
   ```
   - **Per-Pod VM Status Pill & Settings (`[⚙]`):** Inspect live processes in that Pod's container, click `Reset Pod VM` (recreates container while preserving `ratchet-ws-<pod>`), configure Pod-shared secrets/env vars, toggle **Privileged Pod** (displays a `Restart required` badge until the Control Plane restarts) and **Allow messages from privileged pods** (with optional privileged-Pod allowlist), install/toggle Skills, or manage Pod webhooks.
   - **Global Settings:** View `bifrost` / SearXNG endpoint status and manage global `SKILL.md` repositories (install from Git URL, pull updates, remove).
-- **Main Thread Pane (Selected Bot):**
-  - Infinite-scroll single thread with expandable compaction checkpoint dividers.
-  - Event badges (`[You]`, `[From bot: coder]`, `[From privileged pod: chief@concierge]`, `[Webhook: github]`, `[Process Exited: #p12]`, `[Timer]`).
-  - Live SSE token stream, collapsible `Thinking` (`reasoning_content`) & `Tool` blocks, and a `Stop` button.
+- **Main Thread Pane (Selected Bot — Uncluttered Studio View):**
+  - Collapsible Pods sidebar (`Ctrl+B` / `Cmd+B`) for distraction-free focus, non-destructive DOM slot updates that preserve drafts/attachments across live SSE events, and smart scroll tracking (`↓ Latest` pill when scrolled up).
+  - **Turn-Grouped Activity Strips:** Consecutive intermediate `Thinking` (`reasoning_content`) and `Tool` call/result rows collapse into a single compact `⚡ N steps` accordion above the final editorial reply.
+  - **Full GFM Markdown, Mermaid & Vector/Image Rendering:** Bundled offline `marked` + `mermaid` rendering GFM tables, task lists, GitHub callout alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`), syntax-labeled code blocks with one-click copy, interactive ` ```mermaid ` and sanitized ` ```svg ` visual cards (diagram/source toggle, zoom lightbox, SVG download), and Pod `/workspace/...` images with zoom and one-click annotation.
+  - **HTML5 Canvas Drawing & Annotation Studio (`✏️ Draw`):** Built-in browser canvas for freehand pen, highlighter, arrows, lines, shapes, text labels, and screenshot/diagram annotation, plus clipboard paste and drag-and-drop image attachments.
+  - **Interactive Multiple-Choice & Interview Wizard:** Inline single-question radio/checkbox cards and multi-step `Question X of N` interview steppers (with `Recommended` badges, custom `Other…` inputs, notes, and a `🎯 Interview me` / `/interview` composer trigger), plus live SSE token streaming, expandable compaction checkpoint dividers, and a `■ Stop` button.
 
 ### Benchmark Test Case: `d-rymcg-infra` Pod Running `drtctl`
 1. **Create Pod `d-rymcg-infra`:** Provision DigitalOcean credentials and SSH keys inside `ratchet-ws-d-rymcg-infra` (`/workspace/home/.ssh`, `/workspace/home/.config/doctl`)—completely isolated from your other app-development Pods.

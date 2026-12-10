@@ -17,6 +17,8 @@ func TestHandlerServesAssets(t *testing.T) {
 		{"/index.html", "text/html"},
 		{"/app.js", "javascript"},
 		{"/styles.css", "text/css"},
+		{"/vendor/marked.min.js", "javascript"},
+		{"/vendor/mermaid.min.js", "javascript"},
 	}
 	for _, c := range cases {
 		req := httptest.NewRequest(http.MethodGet, c.path, nil)

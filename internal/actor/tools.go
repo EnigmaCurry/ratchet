@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/google/uuid"
 	"github.com/robfig/cron/v3"
 )
 
@@ -82,6 +83,14 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"proc_id":    strProp("Process id to act on (for logs/kill)."),
 			"tail_lines": intProp("Number of trailing log lines to return (default 100)."),
 		}, "action")),
+		toolDef("ask_questions", "Ask the user a multiple-choice question or run a structured multi-step interview, suspending this turn until they reply.", objSchema(map[string]any{
+			"title":          strProp("Short header/topic for the question card or interview."),
+			"question":       strProp("Question prompt (for a single question)."),
+			"options":        strProp("Newline-separated answer choices for `question` (e.g. \"(Recommended) SQLite\\nPostgreSQL\"). Leave empty for a free-text question."),
+			"multi_select":   boolProp("Allow selecting multiple choices for `question` (default false)."),
+			"allow_other":    boolProp("Allow a custom free-text 'Other' answer alongside choices (default true when omitted)."),
+			"questions_json": strProp("JSON array for a multi-question interview, e.g. [{\"header\":\"Database\",\"question\":\"Which DB?\",\"options\":[\"(Recommended) SQLite\",\"Postgres\"],\"multi_select\":false,\"allow_other\":true,\"placeholder\":\"...\"}]."),
+		})),
 	}
 	if e.deps.Searcher != nil && e.deps.Searcher.Enabled() {
 		defs = append(defs, toolDef("web_search", "Search the web via SearXNG.", objSchema(map[string]any{
@@ -124,7 +133,7 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 }
 
 // executeTool parses tool-call arguments and dispatches to the right handler.
-func (e *Engine) executeTool(tc toolCtx, call model.ToolCall) string {
+func (e *Engine) executeTool(tc *toolCtx, call model.ToolCall) string {
 	var args map[string]any
 	if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
 		e.recordLog("warn", "tool:"+call.Function.Name, tc.pod, tc.bot, "Invalid tool-call arguments JSON", err.Error())
@@ -138,30 +147,32 @@ func (e *Engine) executeTool(tc toolCtx, call model.ToolCall) string {
 	return result
 }
 
-func (e *Engine) dispatchTool(tc toolCtx, name string, args map[string]any) (string, error) {
+func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (string, error) {
 	switch name {
 	case "bash":
-		return e.toolBash(tc, args)
+		return e.toolBash(*tc, args)
 	case "read_file":
-		return e.toolReadFile(tc, args)
+		return e.toolReadFile(*tc, args)
 	case "write_file":
-		return e.toolWriteFile(tc, args)
+		return e.toolWriteFile(*tc, args)
 	case "edit_file":
-		return e.toolEditFile(tc, args)
+		return e.toolEditFile(*tc, args)
 	case "manage_process":
-		return e.toolManageProcess(tc, args)
+		return e.toolManageProcess(*tc, args)
+	case "ask_questions", "ask_question", "interview":
+		return e.toolAskQuestions(tc, args)
 	case "web_search":
-		return e.toolWebSearch(tc, args)
+		return e.toolWebSearch(*tc, args)
 	case "web_fetch":
-		return e.toolWebFetch(tc, args)
+		return e.toolWebFetch(*tc, args)
 	case "send_bot_message":
-		return e.toolSendBotMessage(tc, args)
+		return e.toolSendBotMessage(*tc, args)
 	case "memory_update":
-		return e.toolMemoryUpdate(tc, args)
+		return e.toolMemoryUpdate(*tc, args)
 	case "search_transcript":
-		return e.toolSearchTranscript(tc, args)
+		return e.toolSearchTranscript(*tc, args)
 	case "schedule_wake":
-		return e.toolScheduleWake(tc, args)
+		return e.toolScheduleWake(*tc, args)
 	default:
 		return "", fmt.Errorf("unknown tool %q", name)
 	}
@@ -251,6 +262,160 @@ func (e *Engine) toolManageProcess(tc toolCtx, args map[string]any) (string, err
 		return inline + fmt.Sprintf("\n(output spilled to blob /data/blobs/%s/%s)", tc.pod.ID, blobID), nil
 	}
 	return inline, nil
+}
+
+// toolAskQuestions normalizes a single-question or multi-question interview
+// request, attaches the resulting InterviewPrompt to the tool context so
+// runTurn can suspend the turn, and returns its compact JSON as the result.
+func (e *Engine) toolAskQuestions(tc *toolCtx, args map[string]any) (string, error) {
+	title := strings.TrimSpace(strArg(args, "title"))
+	prompt := model.InterviewPrompt{Title: title}
+
+	if raw := strings.TrimSpace(strArg(args, "questions_json")); raw != "" {
+		raw = stripJSONFences(raw)
+		qs, err := parseInterviewQuestions(raw)
+		if err != nil {
+			return "", err
+		}
+		prompt.Questions = qs
+	} else if q := strings.TrimSpace(strArg(args, "question")); q != "" {
+		opts := parseOptionsString(strArg(args, "options"))
+		prompt.Questions = []model.InterviewQuestion{{
+			Question:    q,
+			Options:     opts,
+			MultiSelect: boolArg(args, "multi_select", false),
+			AllowOther:  boolArg(args, "allow_other", true),
+		}}
+	}
+
+	valid := make([]model.InterviewQuestion, 0, len(prompt.Questions))
+	for _, q := range prompt.Questions {
+		if strings.TrimSpace(q.Question) == "" {
+			continue
+		}
+		valid = append(valid, q)
+	}
+	if len(valid) == 0 {
+		return "", fmt.Errorf("ask_questions requires a non-empty question or questions_json with at least one question")
+	}
+	prompt.Questions = valid
+
+	prompt.ID = "iv-" + uuid.NewString()[:8]
+	for i := range prompt.Questions {
+		if prompt.Questions[i].ID == "" {
+			prompt.Questions[i].ID = fmt.Sprintf("q%d", i+1)
+		}
+	}
+
+	tc.interviewOut = &prompt
+
+	b, err := json.Marshal(prompt)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// stripJSONFences removes an optional ```json ... ``` markdown fence.
+func stripJSONFences(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "```") {
+		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+			s = strings.TrimSpace(s[idx+1:])
+		} else {
+			s = strings.TrimSpace(strings.TrimPrefix(s, "```"))
+		}
+		s = strings.TrimSpace(strings.TrimSuffix(s, "```"))
+	}
+	return s
+}
+
+// parseInterviewQuestions decodes a JSON array of question objects, accepting
+// `options` as either []string or a newline/pipe-separated string, and
+// defaulting `allow_other` to true when omitted.
+func parseInterviewQuestions(raw string) ([]model.InterviewQuestion, error) {
+	var items []map[string]any
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return nil, fmt.Errorf("questions_json is not a JSON array: %w", err)
+	}
+	out := make([]model.InterviewQuestion, 0, len(items))
+	for _, m := range items {
+		q := model.InterviewQuestion{
+			Header:      strArg(m, "header"),
+			Question:    strArg(m, "question"),
+			MultiSelect: boolArg(m, "multi_select", false),
+			AllowOther:  boolArg(m, "allow_other", true),
+			Placeholder: strArg(m, "placeholder"),
+		}
+		opts, err := parseOptionsValue(m["options"])
+		if err != nil {
+			return nil, err
+		}
+		q.Options = opts
+		out = append(out, q)
+	}
+	return out, nil
+}
+
+// parseOptionsValue accepts options as []any/[]string or a string that is
+// newline or pipe separated (or a JSON string array literal).
+func parseOptionsValue(v any) ([]string, error) {
+	switch t := v.(type) {
+	case nil:
+		return nil, nil
+	case []any:
+		var out []string
+		for _, item := range t {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("options array must contain only strings")
+			}
+			out = append(out, s)
+		}
+		return trimEmptyOptions(out), nil
+	case []string:
+		return trimEmptyOptions(append([]string(nil), t...)), nil
+	case string:
+		return parseOptionsString(t), nil
+	default:
+		return nil, fmt.Errorf("options must be an array of strings or a string")
+	}
+}
+
+// parseOptionsString splits a string of options: a JSON []string literal, or
+// newline-separated choices, or a single line containing `|` separators.
+func parseOptionsString(s string) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	if strings.HasPrefix(s, "[") {
+		var arr []string
+		if err := json.Unmarshal([]byte(s), &arr); err == nil {
+			return trimEmptyOptions(arr)
+		}
+		// Fall through to plain-text splitting on malformed JSON.
+	}
+	var parts []string
+	switch {
+	case strings.Contains(s, "\n"):
+		parts = strings.Split(s, "\n")
+	case strings.Contains(s, "|"):
+		parts = strings.Split(s, "|")
+	default:
+		parts = []string{s}
+	}
+	return trimEmptyOptions(parts)
+}
+
+func trimEmptyOptions(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (e *Engine) toolWebSearch(tc toolCtx, args map[string]any) (string, error) {

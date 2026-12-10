@@ -62,6 +62,25 @@ func (m *memSandbox) WriteFile(_ context.Context, pod model.Pod, path, content s
 	m.files[pod.ID+":"+path] = content
 	return nil
 }
+func (m *memSandbox) ReadFileBytes(_ context.Context, pod model.Pod, path string, maxBytes int) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.files[pod.ID+":"+path]
+	if !ok {
+		return nil, fmt.Errorf("file not found: %s", path)
+	}
+	data := []byte(v)
+	if maxBytes > 0 && len(data) > maxBytes {
+		data = data[:maxBytes]
+	}
+	return data, nil
+}
+func (m *memSandbox) WriteFileBytesIfActive(_ context.Context, pod model.Pod, path string, data []byte) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.files[pod.ID+":"+path] = string(data)
+	return true, nil
+}
 func (m *memSandbox) EditFile(_ context.Context, pod model.Pod, path, target, replacement string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
