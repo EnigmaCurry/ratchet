@@ -22,6 +22,10 @@ build: build-ui
 run: build
     ./bin/ratchet
 
+# Watch upstream GitHub pushes via gh and automatically pull, rebuild, and restart Ratchet
+sync-dev:
+    bash ./scripts/sync-dev.sh
+
 # Run the full Go test suite with race detector
 test:
     {{go}} test -race ./...

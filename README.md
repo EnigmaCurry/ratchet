@@ -25,6 +25,9 @@ $EDITOR .env
 
 # Build embedded Web UI assets + static Go binary and launch Ratchet
 just run
+
+# Or watch upstream GitHub pushes via `gh` and auto-pull, rebuild & restart
+just sync-dev
 ```
 
 `RATCHET_DOCKER_HOST` supports `unix:///var/run/docker.sock`, `tcp://docker-socket-proxy:2375`, and `ssh://[user@]host[:port]` (via `docker system dial-stdio`).

@@ -29,6 +29,8 @@
               pkgs.nodejs
               pkgs.sqlite
               pkgs.git
+              pkgs.gh
+              pkgs.jq
             ];
 
             # Always use the Nix-provided Go toolchain rather than downloading
