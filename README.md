@@ -16,6 +16,9 @@ See [docs/design.md](docs/design.md) for the complete V1 system architecture.
 ## Quick Start (Local Development)
 
 ```bash
+# Optional on Nix / NixOS: enter the dev shell (Go 1.26, Node, Just, SQLite)
+nix develop
+
 # Configure local environment (loaded automatically by Just)
 cp .env.example .env
 $EDITOR .env

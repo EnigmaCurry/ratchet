@@ -3,9 +3,12 @@
 .env.local
 .env.*.local
 
-# Build artifacts & local caches
+# Build artifacts, Nix outputs & local caches
 bin/
 dist-tmp/
+result
+result-*
+.direnv/
 .gocache/
 .ratchet-data/
 .agent-face.toml
