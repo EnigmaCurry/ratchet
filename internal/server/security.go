@@ -48,20 +48,50 @@ func (s *Server) allowedOrigins(r *http.Request) []string {
 	return out
 }
 
-func (s *Server) handleSecurityStatus(w http.ResponseWriter, r *http.Request) {
-	user := s.deps.UserFromContext(r.Context())
-	vcfg, err := s.deps.Store.GetVaultConfig(r.Context(), user)
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
+func (s *Server) hasAnyEncryptedPods(ctx context.Context) bool {
+	if s.deps.Store == nil {
+		return false
 	}
-	creds, err := s.deps.Store.ListWebAuthnCredentials(r.Context(), user)
+	pods, err := s.deps.Store.ListPods(ctx)
 	if err != nil {
-		s.writeStoreError(w, err)
-		return
+		return false
+	}
+	for _, p := range pods {
+		if p.Encrypted {
+			return true
+		}
+	}
+	return false
+}
+
+// effectiveVaultConfig returns the user's Vault configuration and enrolled
+// WebAuthn credentials, automatically clearing an orphaned empty Vault row when
+// 0 hardware keys and 0 encrypted Pods remain (e.g. after deleting the last key).
+func (s *Server) effectiveVaultConfig(ctx context.Context, user string) (*model.VaultConfig, []model.WebAuthnCredential, error) {
+	vcfg, err := s.deps.Store.GetVaultConfig(ctx, user)
+	if err != nil {
+		return nil, nil, err
+	}
+	creds, err := s.deps.Store.ListWebAuthnCredentials(ctx, user)
+	if err != nil {
+		return nil, nil, err
 	}
 	if creds == nil {
 		creds = []model.WebAuthnCredential{}
+	}
+	if vcfg != nil && len(creds) == 0 && !s.hasAnyEncryptedPods(ctx) {
+		_ = s.deps.Store.DeleteVaultConfig(ctx, user)
+		vcfg = nil
+	}
+	return vcfg, creds, nil
+}
+
+func (s *Server) handleSecurityStatus(w http.ResponseWriter, r *http.Request) {
+	user := s.deps.UserFromContext(r.Context())
+	vcfg, creds, err := s.effectiveVaultConfig(r.Context(), user)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
 	}
 	resp := model.SecurityStatusResponse{
 		User:              user,
@@ -87,12 +117,7 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 	var req model.WebAuthnBeginRegisterRequest
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
 
-	vcfg, err := s.deps.Store.GetVaultConfig(r.Context(), user)
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	creds, err := s.deps.Store.ListWebAuthnCredentials(r.Context(), user)
+	vcfg, creds, err := s.effectiveVaultConfig(r.Context(), user)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -118,7 +143,7 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 		exclude = append(exclude, c.CredentialIDB64)
 	}
 
-	uvMode := "discouraged"
+	uvMode := "preferred"
 	if req.RequirePIN {
 		uvMode = "required"
 	}
@@ -172,13 +197,9 @@ func (s *Server) handleWebAuthnRegisterFinish(w http.ResponseWriter, r *http.Req
 	cred.UserVerification = vault.NormalizeUserVerification(ch.UserVerification)
 
 	// Run a 2nd-touch `getAssertion` whenever:
-	// 1. Pre-5.8 YubiKeys report `prf.enabled = true` on `create` without `results.first`;
-	// 2. The key is touch-only ("discouraged") yet CTAP2.0 forced a PIN (`regUV == true`)
-	//    during `makeCredential` (which would otherwise seal under `credWithUV` instead
-	//    of the touch-only `credWithoutUV` emitted on future unlocks); or
-	// 3. The user requested `RequirePIN` ("required") and `makeCredential` did not verify UV.
+	// 1. Pre-5.8 YubiKeys report `prf.enabled = true` on `create` without `results.first`; or
+	// 2. The user requested `RequirePIN` ("required") and `makeCredential` did not verify UV.
 	needActivation := strings.TrimSpace(req.PRFOutput) == "" ||
-		(cred.UserVerification == "discouraged" && regUV) ||
 		(cred.UserVerification == "required" && !regUV)
 	if needActivation {
 		pendingID, err := s.deps.Vault.IssuePendingRegistration(user, ch.PRFSaltB64, cred)
@@ -263,7 +284,7 @@ func (s *Server) handleWebAuthnRegisterActivate(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred model.WebAuthnCredential, prfOutputB64, stepUpToken string) (model.WebAuthnCredential, string, int, error) {
-	vcfg, err := s.deps.Store.GetVaultConfig(ctx, user)
+	vcfg, _, err := s.effectiveVaultConfig(ctx, user)
 	if err != nil {
 		return model.WebAuthnCredential{}, "", http.StatusInternalServerError, err
 	}
@@ -600,6 +621,9 @@ func (s *Server) handleDeleteWebAuthn(w http.ResponseWriter, r *http.Request) {
 	if err := s.deps.Store.DeleteWebAuthnCredential(r.Context(), r.PathValue("credID"), user); err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if remaining, lerr := s.deps.Store.ListWebAuthnCredentials(r.Context(), user); lerr == nil && len(remaining) == 0 && !s.hasAnyEncryptedPods(r.Context()) {
+		_ = s.deps.Store.DeleteVaultConfig(r.Context(), user)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

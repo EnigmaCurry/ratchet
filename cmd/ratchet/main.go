@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,6 +31,10 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "vault-reset" {
+		os.Exit(runVaultReset(os.Args[2:]))
+	}
+
 	cfg := config.FromEnv()
 
 	for _, dir := range []string{cfg.DataDir, cfg.BlobsDir, cfg.GlobalSkillsDir} {
@@ -160,4 +168,86 @@ func main() {
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("ratchet: http server error: %v", err)
 	}
+}
+
+func runVaultReset(args []string) int {
+	fs := flag.NewFlagSet("vault-reset", flag.ContinueOnError)
+	user := fs.String("user", "", "Optional account email/username to reset (resets all accounts if omitted)")
+	yes := fs.Bool("yes", false, "Skip interactive confirmation prompt")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	cfg := config.FromEnv()
+	ctx := context.Background()
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet vault-reset: open store %q: %v\n", cfg.DBPath, err)
+		return 1
+	}
+	defer st.Close()
+
+	pods, err := st.ListPods(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet vault-reset: list pods: %v\n", err)
+		return 1
+	}
+	targetUser := strings.TrimSpace(*user)
+	var encPods []model.Pod
+	for _, p := range pods {
+		if !p.Encrypted {
+			continue
+		}
+		if targetUser == "" || p.CreatedBy == targetUser {
+			encPods = append(encPods, p)
+		}
+	}
+
+	scopeLabel := "ALL users"
+	if targetUser != "" {
+		scopeLabel = fmt.Sprintf("user %q", targetUser)
+	}
+	fmt.Printf("Break-glass zero-knowledge Vault reset for %s (db=%s)\n", scopeLabel, cfg.DBPath)
+	if len(encPods) > 0 {
+		fmt.Printf("WARNING: %d encrypted Pod(s) will be permanently deleted (along with their ciphertext volumes):\n", len(encPods))
+		for _, p := range encPods {
+			fmt.Printf("  - %s (%s)\n", p.Slug, p.DisplayName)
+		}
+	} else {
+		fmt.Println("No encrypted Pods exist; unencrypted Pods and bots will NOT be affected.")
+	}
+
+	if !*yes {
+		fmt.Print("Proceed with Vault reset? [y/N]: ")
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		ans := strings.ToLower(strings.TrimSpace(line))
+		if ans != "y" && ans != "yes" {
+			fmt.Println("Canceled.")
+			return 2
+		}
+	}
+
+	if len(encPods) > 0 {
+		sb, serr := sandbox.NewManager(cfg)
+		if serr != nil {
+			fmt.Fprintf(os.Stderr, "ratchet vault-reset: warning: could not connect to Docker (%v); deleting DB records only\n", serr)
+		}
+		for _, p := range encPods {
+			if sb != nil {
+				_ = sb.RemovePodResources(ctx, p, true)
+			}
+			if derr := st.DeletePod(ctx, p.ID); derr != nil {
+				fmt.Fprintf(os.Stderr, "ratchet vault-reset: delete pod %s: %v\n", p.Slug, derr)
+				return 1
+			}
+		}
+	}
+
+	credsDel, vaultsDel, err := st.AdminResetVault(ctx, targetUser)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet vault-reset: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Vault reset complete (removed %d WebAuthn key(s), %d Vault config(s), %d encrypted Pod(s)).\n", credsDel, vaultsDel, len(encPods))
+	return 0
 }

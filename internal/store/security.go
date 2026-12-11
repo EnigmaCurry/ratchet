@@ -16,10 +16,10 @@ func normalizeStoredUV(uv string) string {
 	switch strings.ToLower(strings.TrimSpace(uv)) {
 	case "required":
 		return "required"
-	case "preferred":
-		return "preferred"
-	default:
+	case "discouraged":
 		return "discouraged"
+	default:
+		return "preferred"
 	}
 }
 
@@ -103,6 +103,43 @@ func (s *SQLiteStore) GetVaultConfig(ctx context.Context, user string) (*model.V
 		cfg.RecoveryRotatedAt = &t
 	}
 	return &cfg, nil
+}
+
+// DeleteVaultConfig removes a user's Vault configuration when no hardware keys
+// or encrypted Pods remain (or during an explicit operator vault-reset).
+func (s *SQLiteStore) DeleteVaultConfig(ctx context.Context, user string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM vault_config WHERE user = ?`, strings.TrimSpace(user))
+	return err
+}
+
+// AdminResetVault wipes WebAuthn credentials and Vault configuration for a
+// specific user (or for all users when user is empty). Used by the host-level
+// `ratchet vault-reset` break-glass CLI subcommand.
+func (s *SQLiteStore) AdminResetVault(ctx context.Context, user string) (credsDeleted int64, vaultsDeleted int64, err error) {
+	user = strings.TrimSpace(user)
+	var r1, r2 sql.Result
+	if user == "" {
+		r1, err = s.db.ExecContext(ctx, `DELETE FROM webauthn_credentials`)
+		if err != nil {
+			return 0, 0, err
+		}
+		r2, err = s.db.ExecContext(ctx, `DELETE FROM vault_config`)
+		if err != nil {
+			return 0, 0, err
+		}
+	} else {
+		r1, err = s.db.ExecContext(ctx, `DELETE FROM webauthn_credentials WHERE user = ?`, user)
+		if err != nil {
+			return 0, 0, err
+		}
+		r2, err = s.db.ExecContext(ctx, `DELETE FROM vault_config WHERE user = ?`, user)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	c, _ := r1.RowsAffected()
+	v, _ := r2.RowsAffected()
+	return c, v, nil
 }
 
 // CreateWebAuthnCredential enrolls a hardware PRF security key for a user.

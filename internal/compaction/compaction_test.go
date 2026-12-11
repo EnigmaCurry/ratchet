@@ -493,6 +493,9 @@ func (f *fakeStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) 
 func (f *fakeStore) GetVaultConfig(ctx context.Context, user string) (*model.VaultConfig, error) {
 	return nil, nil
 }
+func (f *fakeStore) DeleteVaultConfig(ctx context.Context, user string) error {
+	return nil
+}
 func (f *fakeStore) CreateWebAuthnCredential(ctx context.Context, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {
 	return cred, nil
 }

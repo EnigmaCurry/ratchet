@@ -310,9 +310,9 @@ func randomTokenHex(nBytes int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// IssueWebAuthnChallenge stores a single-use 3-minute WebAuthn challenge (touch-only default).
+// IssueWebAuthnChallenge stores a single-use 3-minute WebAuthn challenge ("preferred" default).
 func (v *Vault) IssueWebAuthnChallenge(user, purpose, challengeB64, prfSaltB64, rpID string) (string, error) {
-	return v.IssueWebAuthnChallengeWithUV(user, purpose, challengeB64, prfSaltB64, rpID, "discouraged")
+	return v.IssueWebAuthnChallengeWithUV(user, purpose, challengeB64, prfSaltB64, rpID, "preferred")
 }
 
 // IssueWebAuthnChallengeWithUV stores a single-use 3-minute WebAuthn challenge

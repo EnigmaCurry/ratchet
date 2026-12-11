@@ -270,6 +270,11 @@ case "$ACTION" in
     config-render)
         dc config "$@"
         ;;
+    vault-reset)
+        check_protection
+        dc exec ratchet /usr/local/bin/ratchet vault-reset "$@"
+        dc restart ratchet
+        ;;
     open)
         url="https://${TRAEFIK_HOST}"
         echo "Opening ${url} ..."

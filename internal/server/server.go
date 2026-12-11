@@ -179,10 +179,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	var vaultInit bool
 	var webauthnCount int
 	if s.deps.Store != nil && user != "" {
-		if vcfg, err := s.deps.Store.GetVaultConfig(r.Context(), user); err == nil && vcfg != nil {
-			vaultInit = true
-		}
-		if creds, err := s.deps.Store.ListWebAuthnCredentials(r.Context(), user); err == nil {
+		if vcfg, creds, err := s.effectiveVaultConfig(r.Context(), user); err == nil {
+			vaultInit = vcfg != nil
 			webauthnCount = len(creds)
 		}
 	}

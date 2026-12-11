@@ -1224,9 +1224,52 @@ func TestZeroKnowledgeVaultWebAuthnPRFAndEncryptedPodUnlock(t *testing.T) {
 	if rec = doJSON(http.MethodGet, "/api/pods/"+pod.ID, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 after encrypted pod deletion, got %d", rec.Code)
 	}
+
+	// 9. Once 0 encrypted Pods remain, removing the last hardware key succeeds AND
+	// automatically resets vault_config so a fresh hardware key + recovery key can
+	// be registered without needing the old Offline Recovery Key!
+	rec = doJSON(http.MethodDelete, "/api/security/webauthn/"+finDone.Credential.ID, model.DeleteFactorRequest{
+		StepUpToken: stepUp.StepUpToken,
+	})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting last key after encrypted pods deleted, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Also verify self-healing if an orphaned vault_config row existed with 0 keys & 0 encrypted Pods.
+	_ = st.SaveVaultConfig(t.Context(), model.VaultConfig{
+		User:               "ryan@rymcg.tech",
+		PublicKeyB64:       "orphaned-pub",
+		PRFSaltB64:         "orphaned-salt",
+		RecoverySaltB64:    "orphaned-rsalt",
+		RecoveryWrappedKey: "orphaned-rwrap",
+	})
+	rec = doJSON(http.MethodPost, "/api/security/webauthn/register/begin", map[string]any{"name": "Fresh YubiKey"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected orphaned empty vault_config to auto-reset on register/begin, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var freshBegin model.WebAuthnBeginResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &freshBegin)
+	freshChal := freshBegin.PublicKey.(map[string]any)["challenge"].(string)
+	cred2ID := []byte("yk5-fresh-cred")
+	_, freshRegPayload := testBuildEd25519Attestation(cfg.WebAuthnRPID, freshChal, cfg.WebAuthnOrigin, cred2ID)
+	freshPRFRaw := sha256.Sum256([]byte("hw-fresh:" + freshBegin.PRFSalt))
+	rec = doJSON(http.MethodPost, "/api/security/webauthn/register/finish", model.WebAuthnFinishRegisterRequest{
+		ChallengeID: freshBegin.ChallengeID,
+		Name:        "Fresh YubiKey",
+		PRFOutput:   base64.RawURLEncoding.EncodeToString(freshPRFRaw[:]),
+		Credential:  freshRegPayload,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 re-enrolling fresh YubiKey without recovery key, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var freshDone model.WebAuthnFinishRegisterResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &freshDone)
+	if !strings.HasPrefix(freshDone.RecoveryKey, "RATCHET-RK-") || freshDone.RecoveryKey == recoveryKey {
+		t.Fatalf("expected brand-new RATCHET-RK recovery key after empty-vault reset, got %q", freshDone.RecoveryKey)
+	}
 }
 
-func TestLegacyPINWebAuthnSlotAutoMigratesToTouchOnly(t *testing.T) {
+func TestWebAuthnPreferredCTAP2AndU2FRejection(t *testing.T) {
 	tmp := t.TempDir()
 	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
 	if err != nil {
@@ -1266,117 +1309,75 @@ func TestLegacyPINWebAuthnSlotAutoMigratesToTouchOnly(t *testing.T) {
 		return rec
 	}
 
-	// Enroll a security key, then simulate a pre-migration legacy row whose slot
-	// was wrapped with CTAP2 `credWithUV` (PIN entered) and user_verification='preferred'.
-	rec := doJSON(http.MethodPost, "/api/security/webauthn/register/begin", map[string]any{"name": "Legacy YubiKey"})
+	// 1. Default register/begin uses userVerification="preferred" so dual-protocol
+	// keys like YubiKey 5 negotiate CTAP2/FIDO2 (`hmac-secret`) in Firefox instead
+	// of downgrading to legacy CTAP1/U2F.
+	rec := doJSON(http.MethodPost, "/api/security/webauthn/register/begin", map[string]any{"name": "YubiKey 5"})
 	var regBegin model.WebAuthnBeginResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &regBegin)
 	regOpts := regBegin.PublicKey.(map[string]any)
 	authSel := regOpts["authenticatorSelection"].(map[string]any)
-	if authSel["userVerification"] != "discouraged" {
-		t.Fatalf("expected default registration userVerification=discouraged, got %v", authSel["userVerification"])
+	if authSel["userVerification"] != "preferred" {
+		t.Fatalf("expected default registration userVerification=preferred, got %v", authSel["userVerification"])
 	}
 
-	credID := []byte("legacy-pin-yk5")
-	priv, regPayload := testBuildEd25519Attestation(cfg.WebAuthnRPID, regOpts["challenge"].(string), cfg.WebAuthnOrigin, credID)
+	// 2. If a U2F-only key (e.g. YubiKey 4 / NEO) responds with fmt="fido-u2f",
+	// register/finish immediately rejects it on touch #1 with an actionable U2F error.
+	credID := []byte("yubikey-4-u2f-only")
+	_, u2fPayload := testBuildEd25519Attestation(cfg.WebAuthnRPID, regOpts["challenge"].(string), cfg.WebAuthnOrigin, credID)
+	rawAtt, _ := vault.DecodeBase64Loose(u2fPayload.AttestationObject)
+	u2fAtt := bytes.Replace(rawAtt, append(testCBORUint(3, 4), []byte("none")...), append(testCBORUint(3, 8), []byte("fido-u2f")...), 1)
+	u2fPayload.AttestationObject = base64.RawURLEncoding.EncodeToString(u2fAtt)
 
-	prfWithUVRaw := sha256.Sum256([]byte("ctap2-credWithUV:" + regBegin.PRFSalt))
-	prfWithUVB64 := base64.RawURLEncoding.EncodeToString(prfWithUVRaw[:])
-	prfTouchOnlyRaw := sha256.Sum256([]byte("ctap2-credWithoutUV:" + regBegin.PRFSalt))
-	prfTouchOnlyB64 := base64.RawURLEncoding.EncodeToString(prfTouchOnlyRaw[:])
-
-	// 1-touch create (uv=0 in attestation, initially wrapping with prfWithUVB64 to simulate legacy DB state).
 	rec = doJSON(http.MethodPost, "/api/security/webauthn/register/finish", model.WebAuthnFinishRegisterRequest{
 		ChallengeID: regBegin.ChallengeID,
-		Name:        "Legacy YubiKey",
-		PRFOutput:   prfWithUVB64,
+		Name:        "YubiKey 4",
+		Credential:  u2fPayload,
+	})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "fido-u2f") {
+		t.Fatalf("expected 400 fido-u2f rejection, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Enrolling a FIDO2 key under default "preferred" also asserts with "preferred".
+	rec = doJSON(http.MethodPost, "/api/security/webauthn/register/begin", map[string]any{"name": "YubiKey 5C"})
+	_ = json.Unmarshal(rec.Body.Bytes(), &regBegin)
+	regOpts = regBegin.PublicKey.(map[string]any)
+	yk5ID := []byte("yk5-ctap2-cred")
+	priv, regPayload := testBuildEd25519Attestation(cfg.WebAuthnRPID, regOpts["challenge"].(string), cfg.WebAuthnOrigin, yk5ID)
+	prfRaw := sha256.Sum256([]byte("ctap2-prf:" + regBegin.PRFSalt))
+	prfB64 := base64.RawURLEncoding.EncodeToString(prfRaw[:])
+
+	rec = doJSON(http.MethodPost, "/api/security/webauthn/register/finish", model.WebAuthnFinishRegisterRequest{
+		ChallengeID: regBegin.ChallengeID,
+		Name:        "YubiKey 5C",
+		PRFOutput:   prfB64,
 		Credential:  regPayload,
 	})
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("register/finish: %d %s", rec.Code, rec.Body.String())
-	}
-	var finResp model.WebAuthnFinishRegisterResponse
-	_ = json.Unmarshal(rec.Body.Bytes(), &finResp)
-	stored, err := st.GetWebAuthnCredentialByCredID(t.Context(), finResp.Credential.CredentialIDB64)
-	if err != nil {
-		t.Fatalf("GetWebAuthnCredentialByCredID: %v", err)
-	}
-	if err := st.UpdateWebAuthnCredentialSlot(t.Context(), stored.ID, stored.WrappedKey, "preferred"); err != nil {
-		t.Fatalf("set legacy preferred: %v", err)
+		t.Fatalf("register/finish YubiKey 5C: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Create and lock an encrypted Pod.
 	rec = doJSON(http.MethodPost, "/api/pods", map[string]any{"slug": "vaulted", "encrypted": true})
 	var pod model.Pod
 	_ = json.Unmarshal(rec.Body.Bytes(), &pod)
 	_ = doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/lock", nil)
 
-	// 1. authenticate/begin must request userVerification="discouraged" (touch-only, NO PIN!).
 	rec = doJSON(http.MethodPost, "/api/security/webauthn/authenticate/begin", nil)
 	var authBegin model.WebAuthnBeginResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &authBegin)
 	authMap := authBegin.PublicKey.(map[string]any)
-	if authMap["userVerification"] != "discouraged" {
-		t.Fatalf("expected assertion userVerification=discouraged, got %v", authMap["userVerification"])
+	if authMap["userVerification"] != "preferred" {
+		t.Fatalf("expected assertion userVerification=preferred, got %v", authMap["userVerification"])
 	}
-
-	// 2. First touch without PIN (flags=0x01 UP only, emitting prfTouchOnlyB64) returns pin_migration challenge!
-	touchAssert1 := testBuildEd25519AssertionFlags(cfg.WebAuthnRPID, authMap["challenge"].(string), cfg.WebAuthnOrigin, credID, priv, 0x01, 2)
+	assertPayload := testBuildEd25519AssertionFlags(cfg.WebAuthnRPID, authMap["challenge"].(string), cfg.WebAuthnOrigin, yk5ID, priv, 0x01|0x04, 2)
 	rec = doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/unlock", model.UnlockPodRequest{
 		Method:      "webauthn",
 		ChallengeID: authBegin.ChallengeID,
-		Credential:  &touchAssert1,
-		PRFOutput:   prfTouchOnlyB64,
+		Credential:  &assertPayload,
+		PRFOutput:   prfB64,
 	})
 	if rec.Code != http.StatusOK {
-		t.Fatalf("unlock step 1 (expect migration challenge): %d %s", rec.Code, rec.Body.String())
-	}
-	var migResp model.UnlockPodResponse
-	_ = json.Unmarshal(rec.Body.Bytes(), &migResp)
-	if migResp.Unlocked || migResp.PINMigration == nil || migResp.PINMigration.MigrationID == "" {
-		t.Fatalf("expected PINMigration challenge, got %+v", migResp)
-	}
-	migPK := migResp.PINMigration.PublicKey.(map[string]any)
-	if migPK["userVerification"] != "preferred" {
-		t.Fatalf("expected migration challenge userVerification=preferred, got %v", migPK["userVerification"])
-	}
-
-	// 3. Complete one-time PIN handoff (flags=0x01|0x04 UP+UV, emitting prfWithUVB64) -> unlocks Pod AND re-wraps slot!
-	pinAssert := testBuildEd25519AssertionFlags(cfg.WebAuthnRPID, migPK["challenge"].(string), cfg.WebAuthnOrigin, credID, priv, 0x01|0x04, 3)
-	rec = doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/unlock", model.UnlockPodRequest{
-		Method:      "webauthn",
-		ChallengeID: migResp.PINMigration.ChallengeID,
-		MigrationID: migResp.PINMigration.MigrationID,
-		Credential:  &pinAssert,
-		PRFOutput:   prfWithUVB64,
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("unlock step 2 (complete migration): %d %s", rec.Code, rec.Body.String())
-	}
-	var unlocked1 model.UnlockPodResponse
-	_ = json.Unmarshal(rec.Body.Bytes(), &unlocked1)
-	if !unlocked1.Unlocked || unlocked1.PINMigration != nil {
-		t.Fatalf("expected unlocked pod after migration, got %+v", unlocked1)
-	}
-
-	// 4. Lock again -> future unlocks now succeed in ONE SINGLE TOUCH with prfTouchOnlyB64 (ZERO PIN)!
-	_ = doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/lock", nil)
-	rec = doJSON(http.MethodPost, "/api/security/webauthn/authenticate/begin", nil)
-	_ = json.Unmarshal(rec.Body.Bytes(), &authBegin)
-	touchAssert2 := testBuildEd25519AssertionFlags(cfg.WebAuthnRPID, authBegin.PublicKey.(map[string]any)["challenge"].(string), cfg.WebAuthnOrigin, credID, priv, 0x01, 4)
-	rec = doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/unlock", model.UnlockPodRequest{
-		Method:      "webauthn",
-		ChallengeID: authBegin.ChallengeID,
-		Credential:  &touchAssert2,
-		PRFOutput:   prfTouchOnlyB64,
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("subsequent touch-only unlock: %d %s", rec.Code, rec.Body.String())
-	}
-	var unlocked2 model.UnlockPodResponse
-	_ = json.Unmarshal(rec.Body.Bytes(), &unlocked2)
-	if !unlocked2.Unlocked || unlocked2.PINMigration != nil {
-		t.Fatalf("expected direct 1-touch unlock without PIN migration, got %+v", unlocked2)
+		t.Fatalf("unlock pod: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

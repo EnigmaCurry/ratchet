@@ -518,6 +518,7 @@ type Store interface {
 	// Security (Zero-Knowledge Vault: WebAuthn PRF hardware keys & Offline Recovery Key slot)
 	SaveVaultConfig(ctx context.Context, cfg VaultConfig) error
 	GetVaultConfig(ctx context.Context, user string) (*VaultConfig, error)
+	DeleteVaultConfig(ctx context.Context, user string) error
 	CreateWebAuthnCredential(ctx context.Context, cred WebAuthnCredential) (WebAuthnCredential, error)
 	ListWebAuthnCredentials(ctx context.Context, user string) ([]WebAuthnCredential, error)
 	GetWebAuthnCredentialByCredID(ctx context.Context, credIDB64 string) (WebAuthnCredential, error)

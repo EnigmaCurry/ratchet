@@ -76,6 +76,10 @@ logs *args:
 open:
     bash ./scripts/deploy.sh open
 
+# Break-glass zero-knowledge Vault reset on the target Docker context (e.g. if all hardware keys & recovery key were lost)
+vault-reset *args:
+    bash ./scripts/deploy.sh vault-reset {{args}}
+
 # ===========================================================================
 # Standalone Cohere Transcribe 2.0 Service Helpers (for local `just run` / `sync-dev`)
 # ===========================================================================

@@ -37,15 +37,16 @@ const (
 )
 
 // NormalizeUserVerification canonicalizes a WebAuthn userVerification policy,
-// defaulting to "discouraged" (touch-only, no PIN prompt).
+// defaulting to "preferred" so dual-protocol keys (such as YubiKey 5 in Firefox)
+// always negotiate CTAP2/FIDO2 (`hmac-secret`) rather than downgrading to legacy U2F.
 func NormalizeUserVerification(uv string) string {
 	switch strings.ToLower(strings.TrimSpace(uv)) {
 	case "required":
 		return "required"
-	case "preferred":
-		return "preferred"
-	default:
+	case "discouraged":
 		return "discouraged"
+	default:
+		return "preferred"
 	}
 }
 
@@ -66,10 +67,10 @@ func DecodeBase64Loose(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(s)
 }
 
-// BuildRegistrationOptions constructs touch-only ("discouraged", no PIN)
-// PublicKeyCredentialCreationOptions JSON for FIDO2 WebAuthn PRF (`hmac-secret`) key wrapping.
+// BuildRegistrationOptions constructs PublicKeyCredentialCreationOptions JSON
+// (defaulting to userVerification: "preferred" so CTAP2 `hmac-secret` is negotiated).
 func BuildRegistrationOptions(rpID, rpName, user, prfSaltB64 string, excludeCredIDs []string) (string, map[string]any, error) {
-	return BuildRegistrationOptionsWithUV(rpID, rpName, user, prfSaltB64, "discouraged", excludeCredIDs)
+	return BuildRegistrationOptionsWithUV(rpID, rpName, user, prfSaltB64, "preferred", excludeCredIDs)
 }
 
 // BuildRegistrationOptionsWithUV constructs PublicKeyCredentialCreationOptions JSON
@@ -133,20 +134,22 @@ func BuildRegistrationOptionsWithUV(rpID, rpName, user, prfSaltB64, userVerifica
 
 // BuildAssertionOptions constructs PublicKeyCredentialRequestOptions JSON
 // requesting the WebAuthn PRF (`hmac-secret`) output for prfSaltB64.
-// Defaults to "discouraged" (touch-only, no PIN prompt) unless every allowed
-// credential explicitly opted into "required".
+// Defaults to "preferred" (ensuring CTAP2 `hmac-secret` negotiation on YubiKey 5
+// in Firefox and Chromium), honoring "required" or "discouraged" only when every
+// allowed credential explicitly shares that policy.
 func BuildAssertionOptions(rpID, prfSaltB64 string, creds []model.WebAuthnCredential) (string, map[string]any, error) {
-	uv := "discouraged"
+	uv := "preferred"
 	if len(creds) > 0 {
-		allRequired := true
-		for _, c := range creds {
-			if NormalizeUserVerification(c.UserVerification) != "required" {
-				allRequired = false
+		first := NormalizeUserVerification(creds[0].UserVerification)
+		same := true
+		for _, c := range creds[1:] {
+			if NormalizeUserVerification(c.UserVerification) != first {
+				same = false
 				break
 			}
 		}
-		if allRequired {
-			uv = "required"
+		if same {
+			uv = first
 		}
 	}
 	return BuildAssertionOptionsWithUV(rpID, prfSaltB64, uv, creds)
@@ -234,6 +237,9 @@ func VerifyRegistrationWithFlags(expectedChallengeB64, expectedRPID string, allo
 	attMap, ok := decoded.(CBORMap)
 	if !ok {
 		return model.WebAuthnCredential{}, false, errors.New("webauthn: attestationObject is not a CBOR map")
+	}
+	if attFmt, ok := attMap.Str("fmt"); ok && strings.EqualFold(attFmt, "fido-u2f") {
+		return model.WebAuthnCredential{}, false, errors.New("webauthn: security key responded via legacy U2F (fido-u2f), which does not support FIDO2 hmac-secret (WebAuthn PRF). Use a FIDO2 key (e.g. YubiKey 5 firmware 5.2+ or SoloKey) with FIDO2 enabled and Firefox security.webauthn.ctap2 = true")
 	}
 	authData, ok := attMap.Bytes("authData")
 	if !ok || len(authData) < 55 {

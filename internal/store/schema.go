@@ -175,7 +175,7 @@ var schemaStatements = []string{
 		public_key_b64    TEXT NOT NULL,
 		prf_salt_b64      TEXT NOT NULL DEFAULT '',
 		wrapped_key       TEXT NOT NULL DEFAULT '',
-		user_verification TEXT NOT NULL DEFAULT 'discouraged',
+		user_verification TEXT NOT NULL DEFAULT 'preferred',
 		sign_count        INTEGER NOT NULL DEFAULT 0,
 		transports_json   TEXT NOT NULL DEFAULT '[]',
 		created_at        INTEGER NOT NULL DEFAULT 0,

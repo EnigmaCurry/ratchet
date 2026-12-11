@@ -4104,12 +4104,14 @@ async function enrollWebAuthnPRFKey(name, stepUpToken, onStatus, requirePin = fa
     },
   });
   if (fin && fin.activation_required) {
-    if (onStatus) onStatus("Touch your security key once more to finalize its touch-only encryption slot…");
+    if (onStatus) onStatus("Touch your security key once more to derive its hardware encryption slot…");
     const asserted = await navigator.credentials.get({ publicKey: decodeRequestOptions(fin.public_key) });
     if (!asserted) throw new Error("Second touch cancelled before PRF slot could be initialized.");
     const prf2 = extractPRFOutput(asserted);
     if (!prf2.output) {
-      throw new Error("Security key did not emit WebAuthn PRF output on assertion. Ensure your browser and FIDO2 key support hmac-secret.");
+      throw new Error(
+        "Security key did not emit WebAuthn PRF (hmac-secret) output. Ensure this is a FIDO2 key (YubiKey 5 firmware 5.2+ or SoloKey, not U2F-only YubiKey 4/NEO), FIDO2 is enabled with a PIN configured ('ykman fido info'), and Firefox is v139+ with security.webauthn.ctap2=true."
+      );
     }
     fin = await api("/api/security/webauthn/register/activate", {
       method: "POST",
@@ -4181,13 +4183,8 @@ function renderSecurityModalBody(sec) {
   const keyList = keys.length
     ? `<div class="list">${keys
         .map((k) => {
-          const uv = k.user_verification || "discouraged";
-          const uvLabel =
-            uv === "required"
-              ? "PIN required"
-              : uv === "preferred"
-                ? "Legacy PIN · upgrades to touch-only on next touch"
-                : "Touch-only (no PIN)";
+          const uv = k.user_verification || "preferred";
+          const uvLabel = uv === "required" ? "FIDO2 PRF · PIN enforced" : "FIDO2 PRF (hmac-secret)";
           return `
           <div class="list-item">
             <div class="grow">
@@ -4195,13 +4192,12 @@ function renderSecurityModalBody(sec) {
               <div class="sub">${esc(uvLabel)} · Added ${esc(fmtDate(k.created_at))}${k.last_used_at ? " · Last used " + esc(fmtDate(k.last_used_at)) : ""}</div>
             </div>
             <div style="display:flex; gap:6px; align-items:center">
-              ${uv === "preferred" ? `<button type="button" class="btn small primary" data-action="upgrade-webauthn-touch">Switch to Touch-Only</button>` : ""}
               <button type="button" class="btn small danger" data-action="delete-webauthn-key" data-cred-id="${escAttr(k.id)}">Remove</button>
             </div>
           </div>`;
         })
         .join("")}</div>`
-    : `<div class="muted small">No hardware keys registered yet. Register your YubiKey / FIDO2 key below to initialize your zero-knowledge Vault.</div>`;
+    : `<div class="muted small">No hardware keys registered yet. Register your YubiKey 5 / SoloKey / FIDO2 key below to initialize your zero-knowledge Vault.</div>`;
 
   const recoverySection = initialized
     ? `
@@ -4236,7 +4232,7 @@ function renderSecurityModalBody(sec) {
         <label class="toggle" style="margin-top:2px">
           <input type="checkbox" name="require_pin">
           <span class="track"></span>
-          <span class="label small muted">Require FIDO2 PIN on unlock (leave off for single-touch unlock without PIN)</span>
+          <span class="label small muted">Strictly enforce FIDO2 PIN verification (reject keys without a PIN configured)</span>
         </label>
         <div id="webauthn-reg-status" class="small muted" style="margin-top:6px"></div>
       </form>
