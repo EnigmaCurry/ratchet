@@ -744,3 +744,57 @@ func TestCachedMemoryAndSkills(t *testing.T) {
 		t.Fatalf("skills = %+v %v", skills, err)
 	}
 }
+
+func TestDeleteBotAndPodWithMessagesAndLegacyFTSTriggers(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := dir + "/legacy-fts.db"
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	ctx := context.Background()
+
+	pod := mustCreatePod(t, s, "infra")
+	botA := mustCreateBot(t, s, pod.ID, "alpha")
+	botB := mustCreateBot(t, s, pod.ID, "beta")
+	appendMsg(t, s, botA.ID, pod.ID, "hello from alpha bot searchable text")
+	appendMsg(t, s, botB.ID, pod.ID, "hello from beta bot searchable text")
+	_ = s.SaveCachedMemory(ctx, botA.ID, "alpha memory")
+
+	// Simulate an older database that still had the broken external-content
+	// FTS5 `VALUES ('delete', ...)` trigger installed, then reopen so migrate()
+	// replaces it automatically.
+	if _, err := s.db.Exec(`DROP TRIGGER IF EXISTS messages_ad;
+		CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+			INSERT INTO messages_fts(messages_fts, rowid, content, bot_id, seq)
+			VALUES ('delete', old.seq, old.content, old.bot_id, old.seq);
+		END;`); err != nil {
+		t.Fatalf("install legacy trigger: %v", err)
+	}
+	_ = s.Close()
+
+	s, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer s.Close()
+
+	// Deleting botA (which has messages + FTS entries + cached memory) must succeed.
+	if err := s.DeleteBot(ctx, botA.ID); err != nil {
+		t.Fatalf("DeleteBot with messages failed: %v", err)
+	}
+	if hits, err := s.SearchMessagesFTS(ctx, botA.ID, "searchable", 10); err != nil || len(hits) != 0 {
+		t.Fatalf("expected 0 FTS hits for deleted botA, got %+v (err=%v)", hits, err)
+	}
+	if mem, _ := s.GetCachedMemory(ctx, botA.ID); mem != "" {
+		t.Fatalf("expected cached memory cleared on DeleteBot, got %q", mem)
+	}
+
+	// Deleting the Pod (which cascades to botB and its messages) must also succeed.
+	if err := s.DeletePod(ctx, pod.ID); err != nil {
+		t.Fatalf("DeletePod with bot messages failed: %v", err)
+	}
+	if hits, err := s.SearchMessagesFTS(ctx, botB.ID, "searchable", 10); err != nil || len(hits) != 0 {
+		t.Fatalf("expected 0 FTS hits for deleted pod's botB, got %+v (err=%v)", hits, err)
+	}
+}

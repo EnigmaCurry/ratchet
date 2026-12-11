@@ -110,6 +110,13 @@ func (s *SQLiteStore) applyPrivileged(p *model.Pod) {
 }
 
 func (s *SQLiteStore) migrate() error {
+	// Drop legacy FTS5 delete/update triggers created before 1bc4350 that used
+	// external-content `VALUES ('delete', ...)` syntax on the normal content-storing
+	// `messages_fts` table (which caused `SQL logic error` on message/bot deletion),
+	// so `schemaStatements` below recreates them with `DELETE FROM messages_fts`.
+	_, _ = s.db.Exec(`DROP TRIGGER IF EXISTS messages_ad;`)
+	_, _ = s.db.Exec(`DROP TRIGGER IF EXISTS messages_au;`)
+
 	for i, stmt := range schemaStatements {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("store: migrate statement %d: %w", i, err)

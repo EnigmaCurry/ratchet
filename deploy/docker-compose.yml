@@ -31,6 +31,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
+      LOG_LEVEL: "warning"
       CONTAINERS: "1"
       EXEC: "1"
       VOLUMES: "1"

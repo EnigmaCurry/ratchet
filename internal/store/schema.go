@@ -82,13 +82,11 @@ var schemaStatements = []string{
 	END;`,
 
 	`CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-		INSERT INTO messages_fts(messages_fts, rowid, content, bot_id, seq)
-		VALUES ('delete', old.seq, old.content, old.bot_id, old.seq);
+		DELETE FROM messages_fts WHERE rowid = old.seq;
 	END;`,
 
 	`CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
-		INSERT INTO messages_fts(messages_fts, rowid, content, bot_id, seq)
-		VALUES ('delete', old.seq, old.content, old.bot_id, old.seq);
+		DELETE FROM messages_fts WHERE rowid = old.seq;
 		INSERT INTO messages_fts(rowid, content, bot_id, seq)
 		VALUES (new.seq, new.content, new.bot_id, new.seq);
 	END;`,

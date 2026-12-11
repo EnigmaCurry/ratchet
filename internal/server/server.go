@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -349,14 +350,14 @@ func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStat
 func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 	pods, err := s.deps.Store.ListPods(r.Context())
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	out := make([]model.PodWithDetails, 0, len(pods))
 	for _, p := range pods {
 		bots, err := s.deps.Store.ListBotsByPod(r.Context(), p.ID)
 		if err != nil {
-			writeStoreError(w, err)
+			s.writeStoreError(w, err)
 			return
 		}
 		if bots == nil {
@@ -399,12 +400,12 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	bots, err := s.deps.Store.ListBotsByPod(r.Context(), pod.ID)
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	if bots == nil {
@@ -420,7 +421,7 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	existing, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	var req model.Pod
@@ -456,7 +457,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 	podID := r.PathValue("podID")
 	pod, err := s.deps.Store.GetPod(r.Context(), podID)
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	if s.deps.Actor != nil {
@@ -470,7 +471,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 		_ = s.deps.Sandbox.RemovePodResources(r.Context(), pod, true)
 	}
 	if err := s.deps.Store.DeletePod(r.Context(), pod.ID); err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -479,7 +480,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetPodVM(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, s.podVMStatus(r.Context(), pod))
@@ -488,7 +489,7 @@ func (s *Server) handleGetPodVM(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	if s.deps.Sandbox != nil {
@@ -511,7 +512,7 @@ func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetPodTop(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	if s.deps.Sandbox == nil {
@@ -520,7 +521,7 @@ func (s *Server) handleGetPodTop(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.deps.Sandbox.PodTop(r.Context(), pod)
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -529,7 +530,7 @@ func (s *Server) handleGetPodTop(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	pid, err := strconv.Atoi(r.PathValue("pid"))
@@ -564,7 +565,7 @@ func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListPodBots(w http.ResponseWriter, r *http.Request) {
 	bots, err := s.deps.Store.ListBotsByPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	if bots == nil {
@@ -576,7 +577,7 @@ func (s *Server) handleListPodBots(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	var req model.Bot
@@ -611,7 +612,7 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 	bot, err := s.deps.Store.GetBot(r.Context(), r.PathValue("botID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, bot)
@@ -620,7 +621,7 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	existing, err := s.deps.Store.GetBot(r.Context(), r.PathValue("botID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	var req model.Bot
@@ -639,9 +640,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Model) == "" {
 		req.Model = existing.Model
 	}
-	if strings.TrimSpace(req.VisionModel) == "" {
-		req.VisionModel = existing.VisionModel
-	}
+	req.VisionModel = strings.TrimSpace(req.VisionModel)
 	if req.ContextWindow <= 0 {
 		req.ContextWindow = existing.ContextWindow
 	}
@@ -666,7 +665,7 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		s.deps.Actor.StopBot(botID)
 	}
 	if err := s.deps.Store.DeleteBot(r.Context(), botID); err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -675,7 +674,7 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("botID")
 	if _, err := s.deps.Store.GetBot(r.Context(), botID); err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	var beforeSeq int64
@@ -690,7 +689,7 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	msgs, err := s.deps.Store.ListMessages(r.Context(), botID, beforeSeq, limit)
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	if msgs == nil {
@@ -698,7 +697,7 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	cps, err := s.deps.Store.ListCheckpoints(r.Context(), botID)
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	if cps == nil {
@@ -706,7 +705,7 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	paused, err := s.deps.Store.ListPausedMailbox(r.Context(), botID)
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	if paused == nil {
@@ -736,7 +735,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	msg, err := s.deps.Actor.SendUserMessage(r.Context(), botID, s.deps.UserFromContext(r.Context()), req.Content)
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, msg)
@@ -754,7 +753,7 @@ func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Reque
 	}
 	msg, err := s.deps.Actor.SubmitInterviewReply(r.Context(), r.PathValue("botID"), s.deps.UserFromContext(r.Context()), req)
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, msg)
@@ -763,7 +762,7 @@ func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	path := r.URL.Query().Get("path")
@@ -777,7 +776,7 @@ func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := s.deps.Sandbox.ReadFileBytes(r.Context(), pod, path, 16<<20)
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	ct, isImage := mediaMIME(path)
@@ -796,7 +795,7 @@ func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
@@ -843,7 +842,7 @@ func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	filename := r.PathValue("filename")
@@ -973,7 +972,7 @@ func (s *Server) handleResumeHops(w http.ResponseWriter, r *http.Request) {
 	}
 	n, err := s.deps.Actor.ResumeBotHops(r.Context(), r.PathValue("botID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"resumed": n})
@@ -995,7 +994,7 @@ func (s *Server) handleCompactBot(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 	list, err := s.deps.Store.ListSchedulesByBot(r.Context(), r.PathValue("botID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	if list == nil {
@@ -1006,7 +1005,7 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
 	if err := s.deps.Store.CancelSchedule(r.Context(), r.PathValue("scheduleID"), r.PathValue("botID")); err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1015,7 +1014,7 @@ func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListPodWebhooks(w http.ResponseWriter, r *http.Request) {
 	hooks, err := s.deps.Store.ListWebhooksByPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	for i := range hooks {
@@ -1030,7 +1029,7 @@ func (s *Server) handleListPodWebhooks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	var req model.Webhook
@@ -1059,7 +1058,7 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 	existing, err := s.deps.Store.GetWebhook(r.Context(), r.PathValue("webhookID"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	var req model.Webhook
@@ -1101,7 +1100,7 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 	if err := s.deps.Store.DeleteWebhook(r.Context(), r.PathValue("webhookID")); err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1110,7 +1109,7 @@ func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
 	wh, err := s.deps.Store.GetWebhookBySlug(r.Context(), r.PathValue("slug"))
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -1165,7 +1164,7 @@ func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
 	if botID != "" {
 		b, err := s.deps.Store.GetBot(r.Context(), botID)
 		if err != nil {
-			writeStoreError(w, err)
+			s.writeStoreError(w, err)
 			return
 		}
 		botPtr = &b
@@ -1174,7 +1173,7 @@ func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
 	if podID != "" {
 		p, err := s.deps.Store.GetPod(r.Context(), podID)
 		if err != nil {
-			writeStoreError(w, err)
+			s.writeStoreError(w, err)
 			return
 		}
 		podPtr = &p
@@ -1194,7 +1193,7 @@ func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
 	}
 	sources, err := s.deps.Store.ListSkillSources(r.Context(), scope, podID)
 	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoreError(w, err)
 		return
 	}
 	if sources == nil {
@@ -1223,7 +1222,7 @@ func (s *Server) handleInstallSkill(w http.ResponseWriter, r *http.Request) {
 	if req.Scope == "pod" {
 		p, err := s.deps.Store.GetPod(r.Context(), req.PodID)
 		if err != nil {
-			writeStoreError(w, err)
+			s.writeStoreError(w, err)
 			return
 		}
 		podPtr = &p
@@ -1277,10 +1276,26 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func writeStoreError(w http.ResponseWriter, err error) {
-	if errors.Is(err, sql.ErrNoRows) || strings.Contains(strings.ToLower(err.Error()), "not found") {
-		writeError(w, http.StatusNotFound, err.Error())
+func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	if errors.Is(err, sql.ErrNoRows) || strings.Contains(low, "not found") {
+		writeError(w, http.StatusNotFound, msg)
 		return
 	}
-	writeError(w, http.StatusBadRequest, err.Error())
+	if !strings.HasPrefix(msg, "store:") {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Record(model.LogEntry{
+				Level:   "error",
+				Source:  "store",
+				Message: "Database error",
+				Details: msg,
+			})
+		} else {
+			log.Printf("ratchet [ERROR] store: %s", msg)
+		}
+		writeError(w, http.StatusInternalServerError, msg)
+		return
+	}
+	writeError(w, http.StatusBadRequest, msg)
 }

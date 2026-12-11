@@ -68,7 +68,7 @@ status *args:
 ps *args:
     bash ./scripts/deploy.sh ps {{args}}
 
-# Tail container logs on the configured Docker context (e.g. `just logs` or `just logs ratchet`)
+# Tail Ratchet logs on the configured Docker context (e.g. `just logs`, `just logs transcribe`, or `just logs all`)
 logs *args:
     bash ./scripts/deploy.sh logs {{args}}
 

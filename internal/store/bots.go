@@ -202,6 +202,7 @@ func (s *SQLiteStore) SetBotActiveCheckpoint(ctx context.Context, botID, checkpo
 
 // DeleteBot removes a bot (messages, mailbox, checkpoints cascade).
 func (s *SQLiteStore) DeleteBot(ctx context.Context, id string) error {
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM cached_bot_memory WHERE bot_id = ?`, id)
 	res, err := s.db.ExecContext(ctx, `DELETE FROM bots WHERE id = ?`, id)
 	if err != nil {
 		return err

@@ -249,7 +249,23 @@ case "$ACTION" in
         dc ps -a "$@"
         ;;
     logs)
-        dc logs -f -t "$@"
+        tail_lines="${RATCHET_LOG_TAIL:-200}"
+        if [[ $# -eq 0 ]]; then
+            # Default to application services (`ratchet`, plus `transcribe` when
+            # enabled) rather than `docker-socket-proxy` HAProxy chatter. Pass
+            # `just logs all` to include every container.
+            log_svcs=(ratchet)
+            case "${RATCHET_ENABLE_TRANSCRIBE:-false}" in
+                true|TRUE|1|yes|YES|on|ON|cuda|CUDA|gpu|GPU) log_svcs+=(transcribe) ;;
+                cpu|CPU) log_svcs+=(transcribe-cpu) ;;
+            esac
+            dc logs -f -t --tail "$tail_lines" "${log_svcs[@]}"
+        elif [[ "$1" == "all" ]]; then
+            shift
+            dc logs -f -t --tail "$tail_lines" "$@"
+        else
+            dc logs -f -t --tail "$tail_lines" "$@"
+        fi
         ;;
     config-render)
         dc config "$@"
