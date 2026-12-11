@@ -472,6 +472,78 @@ func (s *Server) validatePodLimits(cpu float64, memMB int64) error {
 	return nil
 }
 
+func slugifyPodName(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	prevDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+		if b.Len() >= 48 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func (s *Server) resolveNewPodSlugAndName(ctx context.Context, req *model.Pod) error {
+	req.Slug = strings.TrimSpace(req.Slug)
+	req.DisplayName = strings.TrimSpace(req.DisplayName)
+	if req.Slug != "" {
+		if req.DisplayName == "" {
+			req.DisplayName = req.Slug
+		}
+		return nil
+	}
+
+	pods, err := s.deps.Store.ListPods(ctx)
+	if err != nil {
+		return err
+	}
+	taken := make(map[string]bool, len(pods))
+	for _, p := range pods {
+		taken[p.Slug] = true
+	}
+
+	if req.DisplayName == "" {
+		for n := 1; ; n++ {
+			cand := fmt.Sprintf("pod-%d", n)
+			if !taken[cand] {
+				req.Slug = cand
+				req.DisplayName = fmt.Sprintf("Pod %d", n)
+				return nil
+			}
+		}
+	}
+
+	base := slugifyPodName(req.DisplayName)
+	if base == "" {
+		for n := 1; ; n++ {
+			cand := fmt.Sprintf("pod-%d", n)
+			if !taken[cand] {
+				req.Slug = cand
+				return nil
+			}
+		}
+	}
+	if !taken[base] {
+		req.Slug = base
+		return nil
+	}
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s-%d", base, n)
+		if !taken[cand] {
+			req.Slug = cand
+			return nil
+		}
+	}
+}
+
 func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 	var body podMutationRequest
 	if err := decodeJSON(r, &body); err != nil {
@@ -493,11 +565,12 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := s.resolveNewPodSlugAndName(r.Context(), &req); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
 	req.ID = uuid.NewString()
 	req.CreatedBy = s.deps.UserFromContext(r.Context())
-	if strings.TrimSpace(req.DisplayName) == "" {
-		req.DisplayName = req.Slug
-	}
 	if strings.TrimSpace(req.SandboxImage) == "" {
 		req.SandboxImage = s.deps.Cfg.SandboxImage
 	}

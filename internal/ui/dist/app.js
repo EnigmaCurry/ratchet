@@ -3116,6 +3116,36 @@ function switchTab(el) {
 
 // --- Pod modal -------------------------------------------------------------
 
+function slugifyPodInput(s) {
+  return String(s || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .slice(0, 48)
+    .replace(/^-+|-+$/g, "");
+}
+
+function previewNewPodDefaults(displayName) {
+  const taken = new Set((state.pods || []).map((x) => x.slug));
+  let nextN = 1;
+  while (taken.has(`pod-${nextN}`)) nextN++;
+  const defaultDisplay = `Pod ${nextN}`;
+  const trimmed = String(displayName || "").trim();
+  if (!trimmed) {
+    return { displayPlaceholder: defaultDisplay, slugPlaceholder: `pod-${nextN}` };
+  }
+  const base = slugifyPodInput(trimmed);
+  if (!base) {
+    return { displayPlaceholder: defaultDisplay, slugPlaceholder: `pod-${nextN}` };
+  }
+  if (!taken.has(base)) {
+    return { displayPlaceholder: defaultDisplay, slugPlaceholder: base };
+  }
+  let k = 2;
+  while (taken.has(`${base}-${k}`)) k++;
+  return { displayPlaceholder: defaultDisplay, slugPlaceholder: `${base}-${k}` };
+}
+
 function openPodModal(existing) {
   const p = existing || {};
   const isNew = !existing;
@@ -3188,11 +3218,17 @@ function openPodModal(existing) {
       </div>`
       : "";
 
+  const initDefaults = previewNewPodDefaults("");
+
   const general = `
     <form data-form="pod" data-pod-id="${escAttr(p.id || "")}">
       <div class="field-row">
-        ${field("Display name", `<input type="text" name="display_name" value="${escAttr(p.display_name || "")}" placeholder="My Pod">`)}
-        ${field("Slug", `<input type="text" name="slug" value="${escAttr(p.slug || "")}" ${isNew ? "" : "disabled"} placeholder="infra">`)}
+        ${field("Display name", `<input type="text" name="display_name" id="pod-display-name-input" value="${escAttr(p.display_name || "")}" placeholder="${escAttr(isNew ? initDefaults.displayPlaceholder : "My Pod")}">`)}
+        ${field(
+          isNew ? "Slug (optional)" : "Slug",
+          `<input type="text" name="slug" id="pod-slug-input" value="${escAttr(p.slug || "")}" ${isNew ? "" : "disabled"} placeholder="${escAttr(isNew ? initDefaults.slugPlaceholder : "infra")}">`,
+          isNew ? "Auto-generated if blank (used for Docker volume & cross-pod <slug>/<bot>)" : ""
+        )}
       </div>
       <div class="field-row">
         ${field("Sandbox image", `<input type="text" name="sandbox_image" value="${escAttr(p.sandbox_image || "")}" placeholder="ratchet-sandbox:latest">`)}
@@ -3257,7 +3293,15 @@ function openPodModal(existing) {
           encOpts.hidden = !encCb.checked;
         });
       }
-      if (!isNew) {
+      if (isNew) {
+        const nameInp = root.querySelector("#pod-display-name-input");
+        const slugInp = root.querySelector("#pod-slug-input");
+        if (nameInp && slugInp) {
+          nameInp.addEventListener("input", () => {
+            slugInp.placeholder = previewNewPodDefaults(nameInp.value).slugPlaceholder;
+          });
+        }
+      } else {
         loadPodVMPane(p.id, root);
         loadPodWebhooksPane(p.id, root);
         loadPodSkillsPane(p.id, root);
@@ -4716,10 +4760,6 @@ async function savePod(form) {
       await api(`/api/pods/${podId}`, { method: "PUT", body });
       toast("Pod updated", "ok");
     } else {
-      if (!body.slug) {
-        toast("Slug is required", "error");
-        return;
-      }
       await api("/api/pods", { method: "POST", body });
       toast("Pod created", "ok");
     }

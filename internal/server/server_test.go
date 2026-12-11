@@ -1348,3 +1348,60 @@ func TestLegacyPINWebAuthnSlotAutoMigratesToTouchOnly(t *testing.T) {
 		t.Fatalf("expected direct 1-touch unlock without PIN migration, got %+v", unlocked2)
 	}
 }
+
+func TestCreatePodOptionalSlugAutoDerivesAndDefaults(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{
+		AuthUserHeader:   "X-Forwarded-User",
+		SandboxImage:     "ratchet-sandbox:latest",
+		DefaultIdleReapS: 120,
+	}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         &fakeSandbox{},
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+	postPod := func(body string) model.Pod {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/pods", strings.NewReader(body))
+		req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("POST /api/pods (%s): expected 201, got %d: %s", body, rec.Code, rec.Body.String())
+		}
+		var p model.Pod
+		if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+			t.Fatalf("decode pod: %v", err)
+		}
+		return p
+	}
+
+	// 1. Completely blank slug & display_name -> defaults to pod-1 / "Pod 1", then pod-2 / "Pod 2".
+	p1 := postPod(`{}`)
+	if p1.Slug != "pod-1" || p1.DisplayName != "Pod 1" {
+		t.Fatalf("expected pod-1 / Pod 1, got slug=%q display=%q", p1.Slug, p1.DisplayName)
+	}
+	p2 := postPod(`{}`)
+	if p2.Slug != "pod-2" || p2.DisplayName != "Pod 2" {
+		t.Fatalf("expected pod-2 / Pod 2, got slug=%q display=%q", p2.Slug, p2.DisplayName)
+	}
+
+	// 2. Display name without slug -> slugifies and auto-deduplicates on collision.
+	p3 := postPod(`{"display_name":"My Infra Lab!"}`)
+	if p3.Slug != "my-infra-lab" || p3.DisplayName != "My Infra Lab!" {
+		t.Fatalf("expected slug=my-infra-lab, got %q", p3.Slug)
+	}
+	p4 := postPod(`{"display_name":"My Infra Lab!"}`)
+	if p4.Slug != "my-infra-lab-2" {
+		t.Fatalf("expected deduplicated slug=my-infra-lab-2, got %q", p4.Slug)
+	}
+}
