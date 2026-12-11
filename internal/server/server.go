@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -95,6 +96,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.handleDeletePod)
 	authed.HandleFunc("GET /api/pods/{podID}/vm", s.handleGetPodVM)
 	authed.HandleFunc("POST /api/pods/{podID}/vm/reset", s.handleResetPodVM)
+	authed.HandleFunc("GET /api/pods/{podID}/container", s.handleGetPodVM)
+	authed.HandleFunc("POST /api/pods/{podID}/container/reset", s.handleResetPodVM)
 	authed.HandleFunc("GET /api/pods/{podID}/top", s.handleGetPodTop)
 	authed.HandleFunc("POST /api/pods/{podID}/processes/{pid}/kill", s.handleKillPodPID)
 
@@ -155,13 +158,17 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	sttEnabled := s.deps.Transcriber != nil && s.deps.Transcriber.Enabled()
 	resp := model.MeResponse{
-		User:           s.deps.UserFromContext(r.Context()),
-		SearXNGEnabled: s.deps.SearXNGEnabled,
-		STTEnabled:     sttEnabled,
-		DefaultModel:   s.deps.Cfg.LLMDefaultModel,
-		VisionModel:    s.deps.Cfg.LLMVisionModel,
-		LLMBaseURL:     s.deps.Cfg.LLMBaseURL,
-		MaxBotHops:     s.deps.Cfg.MaxBotHops,
+		User:               s.deps.UserFromContext(r.Context()),
+		SearXNGEnabled:     s.deps.SearXNGEnabled,
+		STTEnabled:         sttEnabled,
+		DefaultModel:       s.deps.Cfg.LLMDefaultModel,
+		VisionModel:        s.deps.Cfg.LLMVisionModel,
+		LLMBaseURL:         s.deps.Cfg.LLMBaseURL,
+		MaxBotHops:         s.deps.Cfg.MaxBotHops,
+		DefaultPodCPUs:     s.deps.Cfg.DefaultPodCPUs,
+		DefaultPodMemoryMB: s.deps.Cfg.DefaultPodMemoryMB,
+		MaxPodCPUs:         s.deps.Cfg.MaxPodCPUs,
+		MaxPodMemoryMB:     s.deps.Cfg.MaxPodMemoryMB,
 	}
 	if sttEnabled {
 		resp.STTModel = s.deps.Transcriber.Model()
@@ -372,9 +379,52 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+type podMutationRequest struct {
+	model.Pod
+	CPULimitPtr      *float64 `json:"cpu_limit"`
+	MemoryLimitMBPtr *int64   `json:"memory_limit_mb"`
+}
+
+func (s *Server) validatePodLimits(cpu float64, memMB int64) error {
+	if math.IsNaN(cpu) || math.IsInf(cpu, 0) || cpu < 0 {
+		return errors.New("cpu_limit must be >= 0")
+	}
+	if cpu > 0 && cpu < 0.05 {
+		return errors.New("cpu_limit must be 0 (unlimited) or at least 0.05 cores")
+	}
+	if s.deps.Cfg.MaxPodCPUs > 0 && cpu > s.deps.Cfg.MaxPodCPUs {
+		return fmt.Errorf("cpu_limit exceeds Control Plane maximum (%g cores)", s.deps.Cfg.MaxPodCPUs)
+	}
+	if memMB < 0 {
+		return errors.New("memory_limit_mb must be >= 0")
+	}
+	if memMB > 0 && memMB < 16 {
+		return errors.New("memory_limit_mb must be 0 (unlimited) or at least 16 MB")
+	}
+	if s.deps.Cfg.MaxPodMemoryMB > 0 && memMB > s.deps.Cfg.MaxPodMemoryMB {
+		return fmt.Errorf("memory_limit_mb exceeds Control Plane maximum (%d MB)", s.deps.Cfg.MaxPodMemoryMB)
+	}
+	return nil
+}
+
 func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
-	var req model.Pod
-	if err := decodeJSON(r, &req); err != nil {
+	var body podMutationRequest
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req := body.Pod
+	if body.CPULimitPtr != nil {
+		req.CPULimit = *body.CPULimitPtr
+	} else if s.deps.Cfg.DefaultPodCPUs > 0 {
+		req.CPULimit = s.deps.Cfg.DefaultPodCPUs
+	}
+	if body.MemoryLimitMBPtr != nil {
+		req.MemoryLimitMB = *body.MemoryLimitMBPtr
+	} else if s.deps.Cfg.DefaultPodMemoryMB > 0 {
+		req.MemoryLimitMB = s.deps.Cfg.DefaultPodMemoryMB
+	}
+	if err := s.validatePodLimits(req.CPULimit, req.MemoryLimitMB); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -424,8 +474,23 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	var req model.Pod
-	if err := decodeJSON(r, &req); err != nil {
+	var body podMutationRequest
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req := body.Pod
+	if body.CPULimitPtr != nil {
+		req.CPULimit = *body.CPULimitPtr
+	} else {
+		req.CPULimit = existing.CPULimit
+	}
+	if body.MemoryLimitMBPtr != nil {
+		req.MemoryLimitMB = *body.MemoryLimitMBPtr
+	} else {
+		req.MemoryLimitMB = existing.MemoryLimitMB
+	}
+	if err := s.validatePodLimits(req.CPULimit, req.MemoryLimitMB); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -449,6 +514,16 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if s.deps.Sandbox != nil {
+		_ = s.deps.Sandbox.ApplyPodLimits(r.Context(), updated)
+		if s.deps.Hub != nil {
+			s.deps.Hub.Publish(model.SSEEvent{
+				Type:    "pod_vm_status",
+				PodID:   updated.ID,
+				Payload: s.podVMStatus(r.Context(), updated),
+			})
+		}
 	}
 	writeJSON(w, http.StatusOK, updated)
 }

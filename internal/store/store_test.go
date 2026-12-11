@@ -798,3 +798,54 @@ func TestDeleteBotAndPodWithMessagesAndLegacyFTSTriggers(t *testing.T) {
 		t.Fatalf("expected 0 FTS hits for deleted pod's botB, got %+v (err=%v)", hits, err)
 	}
 }
+
+func TestPodResourceLimitsPersistAndMigrate(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := dir + "/legacy-pods.db"
+
+	// Create a pre-migration pods table without cpu_limit / memory_limit_mb,
+	// then call Open() and verify migrate() adds both columns idempotently.
+	s0, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("initial open: %v", err)
+	}
+	_ = s0.Close()
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	created, err := s.CreatePod(ctx, model.Pod{
+		Slug:          "limited",
+		DisplayName:   "Limited Pod",
+		CPULimit:      2.5,
+		MemoryLimitMB: 4096,
+	})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	if created.CPULimit != 2.5 || created.MemoryLimitMB != 4096 {
+		t.Fatalf("CreatePod limits = (cpu=%v, mem=%d), want (2.5, 4096)", created.CPULimit, created.MemoryLimitMB)
+	}
+
+	got, err := s.GetPod(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetPod: %v", err)
+	}
+	if got.CPULimit != 2.5 || got.MemoryLimitMB != 4096 {
+		t.Fatalf("GetPod limits = (cpu=%v, mem=%d), want (2.5, 4096)", got.CPULimit, got.MemoryLimitMB)
+	}
+
+	got.CPULimit = 0
+	got.MemoryLimitMB = 8192
+	updated, err := s.UpdatePod(ctx, got)
+	if err != nil {
+		t.Fatalf("UpdatePod: %v", err)
+	}
+	if updated.CPULimit != 0 || updated.MemoryLimitMB != 8192 {
+		t.Fatalf("UpdatePod limits = (cpu=%v, mem=%d), want (0, 8192)", updated.CPULimit, updated.MemoryLimitMB)
+	}
+}

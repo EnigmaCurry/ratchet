@@ -532,6 +532,7 @@ func (s *fakeSandbox) PodStatus(ctx context.Context, pod model.Pod) (model.PodVM
 func (s *fakeSandbox) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
 	return model.PodVMStatus{}, nil
 }
+func (s *fakeSandbox) ApplyPodLimits(ctx context.Context, pod model.Pod) error { return nil }
 func (s *fakeSandbox) KillPodPID(ctx context.Context, pod model.Pod, pid int, signal string) error {
 	return nil
 }

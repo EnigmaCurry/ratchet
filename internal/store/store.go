@@ -130,6 +130,19 @@ func (s *SQLiteStore) migrate() error {
 			return fmt.Errorf("store: migrate bots.vision_model: %w", err)
 		}
 	}
+	for _, alter := range []struct {
+		name string
+		sql  string
+	}{
+		{"pods.cpu_limit", `ALTER TABLE pods ADD COLUMN cpu_limit REAL NOT NULL DEFAULT 0`},
+		{"pods.memory_limit_mb", `ALTER TABLE pods ADD COLUMN memory_limit_mb INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if _, err := s.db.Exec(alter.sql); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				return fmt.Errorf("store: migrate %s: %w", alter.name, err)
+			}
+		}
+	}
 	return nil
 }
 

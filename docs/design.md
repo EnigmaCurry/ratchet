@@ -122,7 +122,7 @@ stateDiagram-v2
     IdleGrace --> Reaped: "Grace timer expires (e.g. 120s) -> docker rm -f ratchet-pod-<slug>"
 ```
 
-1. **Independent On-Demand Boot:** When a bot in Pod `webapp` runs `bash` or a file tool and `ratchet-pod-webapp` is not running, `SandboxManager` starts `ratchet-pod-webapp` with `ratchet-ws-webapp:/workspace` (`init: true` via `tini`) and runs `/workspace/etc/bootstrap.sh` if executable. Other sleeping pods stay reaped at 0 RAM.
+1. **Independent On-Demand Boot & Control-Plane Resource Quotas:** When a bot in Pod `webapp` runs `bash` or a file tool and `ratchet-pod-webapp` is not running, `SandboxManager` starts `ratchet-pod-webapp` with `ratchet-ws-webapp:/workspace` (`init: true` via `tini`, plus any per-Pod `cpu_limit` / `memory_limit_mb` cgroup caps configured in the Control Plane—with optional daemon defaults `RATCHET_POD_DEFAULT_CPUS` / `RATCHET_POD_DEFAULT_MEMORY_MB` and hard ceilings `RATCHET_POD_MAX_CPUS` / `RATCHET_POD_MAX_MEMORY_MB`; live edits resize active containers via Docker's `/containers/{id}/update` API, and bots inside the Pod have no way to alter their own quotas) and runs `/workspace/etc/bootstrap.sh` if executable. Other sleeping pods stay reaped at 0 RAM.
 2. **Foreground & Auto-Backgrounded Commands:**
    - Commands finishing within `wait_seconds` (default `30s`) return output and `exit_code` inline.
    - Commands exceeding `wait_seconds` (e.g., `drtctl` provisioning a droplet) or called with `background: true` continue running inside that Pod's container, logging to `/workspace/.ratchet/procs/<proc_id>.log`.
@@ -234,7 +234,7 @@ Every tool executes strictly within the calling bot's **Pod**:
 | `memory_update` | Read or update `/workspace/bots/<name>/MEMORY.md` in this Pod. Params: `action` (`read`, `write`), `content`. |
 | `search_transcript` | FTS5 search or sequence/blob read over this bot's lifelong history. Params: `query`, `start_seq`, `limit`, `blob_id`. |
 | `schedule_wake` | Manage one-shot timers or cron wakeups for this bot. Params: `action` (`create`, `list`, `cancel`), `delay_seconds`, `cron_expr`, `prompt`, `schedule_id`. |
-| `ask_questions` | Present an interactive multiple-choice question or multi-step interview wizard in the Web UI and durably suspend the turn (`waiting_input`, releasing the Pod VM hold) until the user submits answers. Flat GBNF-safe params: `title`, `question`, `options`, `multi_select`, `allow_other`, `questions_json`. |
+| `ask_questions` | Present an interactive multiple-choice question or multi-step interview wizard in the Web UI and durably suspend the turn (`waiting_input`, releasing the Pod container hold) until the user submits answers. Flat GBNF-safe params: `title`, `question`, `options`, `multi_select`, `allow_other`, `questions_json`. |
 
 ### 6.1 Web Research (`d.rymcg.tech` SearXNG + `web_fetch`)
 - **SearXNG Integration (`web_search`):** Configured via `RATCHET_SEARXNG_URL` (e.g., an internal Docker URL or `https://search.d.rymcg.tech`, plus optional `RATCHET_SEARXNG_AUTH_HEADER` if protected). Calls SearXNG's `/search?format=json` endpoint and returns compact structured results (`title`, `url`, `snippet`, `engine`, `published_date`) sized cleanly for `Qwen4-35B-A3B`.
@@ -255,7 +255,7 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
   - Skill scripts execute inside the calling bot's Pod sandbox (`bash`), inheriting that Pod's `/workspace` and env vars while remaining strictly isolated from other Pods and Control Plane secrets.
 
 ### 6.3 Interactive Interviews (`ask_questions`) & Visual Media
-- **Durable Zero-Cost Turn Suspension (`ask_questions`):** When a bot calls `ask_questions` (either with flat `question` + `options` for a quick multiple-choice prompt or `questions_json` for a multi-step interview), the normalized `InterviewPrompt` JSON is persisted as an `interview_prompt` tool message and the turn exits cleanly into the durable `waiting_input` state—releasing the LLM slot and Pod VM hold so an unanswered question consumes zero compute and survives Control Plane restarts.
+- **Durable Zero-Cost Turn Suspension (`ask_questions`):** When a bot calls `ask_questions` (either with flat `question` + `options` for a quick multiple-choice prompt or `questions_json` for a multi-step interview), the normalized `InterviewPrompt` JSON is persisted as an `interview_prompt` tool message and the turn exits cleanly into the durable `waiting_input` state—releasing the LLM slot and Pod container hold so an unanswered question consumes zero compute and survives Control Plane restarts.
 - **Structured Resume (`POST /api/bots/{botID}/interview-reply`):** Submitting the interactive card delivers an `<event type="interview_response" interview_id="...">` Markdown summary at `PriorityUI`, immediately waking the bot to continue with the user's choices.
 - **Diagrams, Vector Drawings & Pod Images:** Bots can emit ` ```mermaid ` diagrams, ` ```svg ` vector drawings/charts/schematics, or generate `.png`/`.svg`/`.webp`/`.jpg` files inside `/workspace/...` (served authenticated and Pod-isolated via `GET /api/pods/{podID}/files?path=/workspace/...` with strict `nosniff` and SVG `Content-Security-Policy` headers). Users can also sketch or annotate images directly in the browser (with a screen-only guide grid never baked into exported PNGs) and attach them via `POST /api/pods/{podID}/media`: attached images are passed directly to multimodal models as OpenAI `image_url` base64 parts (routing automatically to per-bot `vision_model` or `RATCHET_LLM_VISION_MODEL` when set, and surfacing clear upstream `Logs` + inline error notices if an endpoint lacks `mmproj` rather than burning tool loops on ad-hoc scripts).
 
@@ -267,7 +267,7 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
 
 ## 7. Data Model (SQLite WAL + FTS5 in `/data/ratchet.db`)
 
-- **`pods`**: `id` (PK), `slug` (UNIQUE, e.g. `infra`), `display_name`, `created_by`, `sandbox_image`, `env_json`, `disabled_skills_json`, `privileged` (boolean, default `false`; latched at daemon startup—changes require restart), `allow_privileged_messages` (boolean, default `false`), `allowed_privileged_pods_json` (optional JSON array of privileged pod slugs; empty allows any active privileged pod when enabled), `idle_reap_seconds`, `created_at`.
+- **`pods`**: `id` (PK), `slug` (UNIQUE, e.g. `infra`), `display_name`, `created_by`, `sandbox_image`, `env_json`, `disabled_skills_json`, `privileged` (boolean, default `false`; latched at daemon startup—changes require restart), `allow_privileged_messages` (boolean, default `false`), `allowed_privileged_pods_json` (optional JSON array of privileged pod slugs; empty allows any active privileged pod when enabled), `idle_reap_seconds`, `cpu_limit` (max CPU cores, `0` = unlimited), `memory_limit_mb` (max RAM in MiB, `0` = unlimited), `created_at`.
 - **`bots`**: `id` (PK), `pod_id` (FK), `name` (`UNIQUE(pod_id, name)`), `display_name`, `description`, `system_prompt`, `model`, `vision_model`, `reasoning_effort`, `temperature`, `context_window`, `default_cwd`, `env_json`, `disabled_skills_json`, `active_checkpoint_id`, `state`, `created_at`.
 - **`skill_sources`**: `id` (PK), `scope` (`global`, `pod`), `pod_id` (nullable FK), `name`, `repo_url`, `ref`, `local_path`, `updated_at` (tracks UI-installed Git skill repositories for one-click updates/removal).
 - **`messages`**: `seq` (AUTOINCREMENT PK), `bot_id` (FK), `pod_id` (FK), `role`, `event_type`, `sender`, `sender_pod_id` (nullable FK), `chain_id`, `hop_count`, `content`, `reasoning_content`, `tool_calls_json`, `tool_call_id`, `blob_id`, `token_estimate`, `created_at`.
@@ -287,18 +287,18 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
   ```text
   [Ratchet]                                  [+ New Pod]
 
-  ▼ Pod: d-rymcg-infra        [VM: 42% · 2 proc]    [⚙]
+  ▼ Pod: d-rymcg-infra        [42% · 2 proc]        [⚙]
       ● ops                   Running bash (drtctl)
       ○ verifier              Sleeping
       + New Bot
 
-  ▼ Pod: product-app          [VM: Reaped]          [⚙]
+  ▼ Pod: product-app          [Reaped]              [⚙]
       ○ coder                 Sleeping
       ○ tester                Sleeping
       + New Bot
   ```
-  - **Clickable Live CPU VM Pill & `Pod Top` Process Monitor:** Streams live container CPU% and process counts over SSE every 2 s (`pod_vm_status`). Clicking the VM pill opens an `htop`-style live **Pod Top** modal (`GET /api/pods/{podID}/top`) with CPU/RAM gauges, instantaneous delta `%CPU`, `%MEM`, `RSS`, `STATE`, `TIME+`, `USER`, `PID`, filter/sort controls, one-click `Kill` (`POST /api/pods/{podID}/processes/{pid}/kill`), and `Reset Pod VM`.
-  - **Pod Settings (`[⚙]`):** Configure Pod-shared secrets/env vars, toggle **Privileged Pod** (`Restart required` badge until Control Plane restart) and **Allow messages from privileged pods**, install/toggle Skills, or manage Pod webhooks.
+  - **Clickable Live CPU Container Pill & `Pod Top` Process Monitor:** Streams live container CPU% and process counts over SSE every 2 s (`pod_vm_status`). Clicking the container status pill opens an `htop`-style live **Pod Top** modal (`GET /api/pods/{podID}/top`) with CPU/RAM gauges, instantaneous delta `%CPU`, `%MEM`, `RSS`, `STATE`, `TIME+`, `USER`, `PID`, filter/sort controls, one-click `Kill` (`POST /api/pods/{podID}/processes/{pid}/kill`), and `Reset Container`.
+  - **Pod Settings (`[⚙]`):** Configure Pod-shared secrets/env vars, Control Plane container resource limits (**Max CPU** in cores and **Max Memory** in MB, applied live via Docker cgroups), toggle **Privileged Pod** (`Restart required` badge until Control Plane restart) and **Allow messages from privileged pods**, install/toggle Skills, or manage Pod webhooks.
   - **Global Settings:** View `bifrost` / SearXNG endpoint status and manage global `SKILL.md` repositories (install from Git URL, pull updates, remove).
 - **Main Thread Pane (Selected Bot — Uncluttered Studio View):**
   - Collapsible Pods sidebar (`Ctrl+B` / `Cmd+B`) for distraction-free focus, non-destructive DOM slot updates that preserve drafts/attachments across live SSE events, and smart scroll tracking (`↓ Latest` pill when scrolled up).
@@ -326,7 +326,7 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
 2. **Slice 2 — Multi-Pod `SandboxManager` & Stateless Image:** `ratchet-sandbox` Dockerfile, per-pod volume/network/container creation (`ratchet-pod-<slug>`), foreground/background `bash` runner, and per-pod zero-process auto-reaper.
 3. **Slice 3 — Pod-Scoped Actor Runner, Tools, Web Research, Skills & Webhooks:** Per-bot event loop, mid-turn mailbox delivery, 11 GBNF-safe tools with strict `pod_id` isolation (including SearXNG `web_search` + readability `web_fetch`), layered `SKILL.md` discovery & Git installer, intra-pod `send_bot_message` + restart-latched privileged-Pod cross-pod ACLs + loop breaker, webhooks, and cron/timers.
 4. **Slice 4 — Two-Tier Compaction:** Pod-scoped >12 KB blob spilling (shell output + `web_fetch`) + 75%/35% watermark structured compactor + `search_transcript`.
-5. **Slice 5 — Pod-Grouped Web UI & `d.rymcg.tech` Packaging:** Pod-grouped sidebar with per-pod VM pills, live SSE chat timeline, Pod/Bot/Skills/Webhook modals, and production `docker-compose.yml` for `d.rymcg.tech`'s host-network Traefik (`forward-auth@docker` + `oauth2-proxy@docker` `401 -> 302` browser login router, optional `headauth` OIDC group filter, and priority-1000 `/api/webhooks/*` bypass router).
+5. **Slice 5 — Pod-Grouped Web UI & `d.rymcg.tech` Packaging:** Pod-grouped sidebar with per-pod container status pills, live SSE chat timeline, Pod/Bot/Skills/Webhook modals, and production `docker-compose.yml` for `d.rymcg.tech`'s host-network Traefik (`forward-auth@docker` + `oauth2-proxy@docker` `401 -> 302` browser login router, optional `headauth` OIDC group filter, and priority-1000 `/api/webhooks/*` bypass router).
 
 ### `d.rymcg.tech`-Style `Justfile` Deployment Workflow
 Ratchet mirrors the `d.rymcg.tech` operator lifecycle using `Justfile` (automatically loading `.env` via `set dotenv-load := true`):

@@ -71,6 +71,11 @@ type ContainerInspect struct {
 	Config struct {
 		Image string `json:"Image"`
 	} `json:"Config"`
+	HostConfig struct {
+		Memory     int64 `json:"Memory"`
+		MemorySwap int64 `json:"MemorySwap"`
+		NanoCPUs   int64 `json:"NanoCpus"`
+	} `json:"HostConfig"`
 }
 
 // ContainerCreateConfig carries the body for POST /containers/create.
@@ -87,6 +92,16 @@ type HostConfig struct {
 	Init        bool
 	NetworkMode string
 	Binds       []string
+	Memory      int64 // bytes; 0 = unlimited
+	MemorySwap  int64 // bytes; 0 = Docker default
+	NanoCPUs    int64 // 1e-9 CPU units; 0 = unlimited
+}
+
+// ContainerResourcesUpdate carries live cgroup resource updates for POST /containers/{id}/update.
+type ContainerResourcesUpdate struct {
+	Memory     int64
+	MemorySwap int64
+	NanoCPUs   int64
 }
 
 // ContainerTopResponse mirrors Docker's container top payload.
@@ -434,16 +449,26 @@ func (c *DockerClient) InspectContainer(ctx context.Context, nameOrID string) (*
 
 // CreateContainer creates a named container, returning its id.
 func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg ContainerCreateConfig) (string, error) {
+	hc := map[string]any{
+		"Init":        cfg.HostConfig.Init,
+		"NetworkMode": cfg.HostConfig.NetworkMode,
+		"Binds":       cfg.HostConfig.Binds,
+	}
+	if cfg.HostConfig.Memory > 0 {
+		hc["Memory"] = cfg.HostConfig.Memory
+		if cfg.HostConfig.MemorySwap != 0 {
+			hc["MemorySwap"] = cfg.HostConfig.MemorySwap
+		}
+	}
+	if cfg.HostConfig.NanoCPUs > 0 {
+		hc["NanoCpus"] = cfg.HostConfig.NanoCPUs
+	}
 	body := map[string]any{
 		"Image":      cfg.Image,
 		"Env":        cfg.Env,
 		"WorkingDir": cfg.WorkingDir,
 		"Cmd":        cfg.Cmd,
-		"HostConfig": map[string]any{
-			"Init":        cfg.HostConfig.Init,
-			"NetworkMode": cfg.HostConfig.NetworkMode,
-			"Binds":       cfg.HostConfig.Binds,
-		},
+		"HostConfig": hc,
 	}
 	var out struct {
 		ID string `json:"Id"`
@@ -466,6 +491,25 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 // StartContainer starts a container by id or name.
 func (c *DockerClient) StartContainer(ctx context.Context, id string) error {
 	_, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/start", nil, nil, nil)
+	return err
+}
+
+// UpdateContainerResources updates CPU/memory cgroup limits on an existing container.
+func (c *DockerClient) UpdateContainerResources(ctx context.Context, id string, res ContainerResourcesUpdate) error {
+	body := map[string]any{}
+	if res.Memory > 0 {
+		body["Memory"] = res.Memory
+		if res.MemorySwap != 0 {
+			body["MemorySwap"] = res.MemorySwap
+		}
+	}
+	if res.NanoCPUs > 0 {
+		body["NanoCpus"] = res.NanoCPUs
+	}
+	if len(body) == 0 {
+		return nil
+	}
+	_, err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/update", nil, body, nil)
 	return err
 }
 

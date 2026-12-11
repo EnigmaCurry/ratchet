@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -183,6 +184,13 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		binds = append(binds, m.cfg.GlobalSkillsHostPath+":/opt/ratchet/skills:ro")
 	}
 
+	memBytes := podMemoryBytes(m.effectiveMemoryLimitMB(pod))
+	nanoCPUs := podNanoCPUs(m.effectiveCPULimit(pod))
+	var memSwap int64
+	if memBytes > 0 {
+		memSwap = memBytes * 2
+	}
+
 	cc := ContainerCreateConfig{
 		Image:      image,
 		Env:        containerEnv(pod),
@@ -192,6 +200,9 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			Init:        true,
 			NetworkMode: netName,
 			Binds:       binds,
+			Memory:      memBytes,
+			MemorySwap:  memSwap,
+			NanoCPUs:    nanoCPUs,
 		},
 	}
 
@@ -214,17 +225,62 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	if err := m.bootstrap(ctx, cid); err != nil {
 		return cid, err
 	}
-	// Publish a fresh VM status so the Web UI reflects the boot immediately.
+	// Publish a fresh container status so the Web UI reflects the boot immediately.
 	m.fireVMStatus(model.PodVMStatus{
-		PodID:         pod.ID,
-		PodSlug:       pod.Slug,
-		State:         "active",
-		ContainerName: cname,
-		ContainerID:   cid,
-		Image:         image,
-		ActiveTurns:   ps.activeTurns,
+		PodID:            pod.ID,
+		PodSlug:          pod.Slug,
+		State:            "active",
+		ContainerName:    cname,
+		ContainerID:      cid,
+		Image:            image,
+		ActiveTurns:      ps.activeTurns,
+		CPULimit:         m.effectiveCPULimit(pod),
+		MemoryLimitMB:    m.effectiveMemoryLimitMB(pod),
+		MemoryLimitBytes: uint64(memBytes),
 	})
 	return cid, nil
+}
+
+func (m *SandboxManager) effectiveCPULimit(pod model.Pod) float64 {
+	cpu := pod.CPULimit
+	if cpu <= 0 && m.cfg.DefaultPodCPUs > 0 {
+		cpu = m.cfg.DefaultPodCPUs
+	}
+	if m.cfg.MaxPodCPUs > 0 && (cpu <= 0 || cpu > m.cfg.MaxPodCPUs) {
+		cpu = m.cfg.MaxPodCPUs
+	}
+	if cpu < 0 {
+		return 0
+	}
+	return cpu
+}
+
+func (m *SandboxManager) effectiveMemoryLimitMB(pod model.Pod) int64 {
+	mem := pod.MemoryLimitMB
+	if mem <= 0 && m.cfg.DefaultPodMemoryMB > 0 {
+		mem = m.cfg.DefaultPodMemoryMB
+	}
+	if m.cfg.MaxPodMemoryMB > 0 && (mem <= 0 || mem > m.cfg.MaxPodMemoryMB) {
+		mem = m.cfg.MaxPodMemoryMB
+	}
+	if mem < 0 {
+		return 0
+	}
+	return mem
+}
+
+func podNanoCPUs(cpus float64) int64 {
+	if cpus <= 0 {
+		return 0
+	}
+	return int64(math.Round(cpus * 1e9))
+}
+
+func podMemoryBytes(memMB int64) int64 {
+	if memMB <= 0 {
+		return 0
+	}
+	return memMB * 1024 * 1024
 }
 
 func containerEnv(pod model.Pod) []string {
@@ -798,17 +854,7 @@ func (m *SandboxManager) ListPodSkillFilesIfActive(ctx context.Context, pod mode
 // PodStatus reports the live container state of a pod without booting it,
 // seeding cached CPU/RAM stats with a single one-shot sample when first called.
 func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
-	image := pod.SandboxImage
-	if image == "" {
-		image = m.cfg.SandboxImage
-	}
-	reaped := model.PodVMStatus{
-		PodID:         pod.ID,
-		PodSlug:       pod.Slug,
-		State:         "reaped",
-		ContainerName: containerName(pod.Slug),
-		Image:         image,
-	}
+	reaped := m.reapedStatus(pod)
 
 	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
 	if errors.Is(err, ErrNotFound) {
@@ -862,8 +908,13 @@ func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podSt
 	}
 	st.CPUPercent = ps.lastCPUPercent
 	st.CPUCores = ps.lastCPUCores
+	st.CPULimit = m.effectiveCPULimit(pod)
 	st.MemoryBytes = ps.lastMemBytes
 	st.MemoryLimitBytes = ps.lastMemLimit
+	st.MemoryLimitMB = m.effectiveMemoryLimitMB(pod)
+	if cfgMem := uint64(podMemoryBytes(st.MemoryLimitMB)); cfgMem > 0 && (st.MemoryLimitBytes == 0 || st.MemoryLimitBytes > cfgMem) {
+		st.MemoryLimitBytes = cfgMem
+	}
 	st.SampledAt = ps.lastSampledAt
 	st.ActiveTurns = ps.activeTurns
 
@@ -900,6 +951,9 @@ func (m *SandboxManager) updateStatsLocked(ctx context.Context, ps *podState, ci
 	}
 
 	memLimit := st.MemoryStats.Limit
+	if cfgMem := uint64(podMemoryBytes(m.effectiveMemoryLimitMB(ps.pod))); cfgMem > 0 && (memLimit == 0 || memLimit > cfgMem) {
+		memLimit = cfgMem
+	}
 	memUsage := st.MemoryStats.Usage
 	if inactive, ok := st.MemoryStats.Stats["inactive_file"]; ok && memUsage > inactive {
 		memUsage -= inactive
@@ -951,12 +1005,16 @@ func (m *SandboxManager) reapedStatus(pod model.Pod) model.PodVMStatus {
 	if image == "" {
 		image = m.cfg.SandboxImage
 	}
+	memMB := m.effectiveMemoryLimitMB(pod)
 	return model.PodVMStatus{
-		PodID:         pod.ID,
-		PodSlug:       pod.Slug,
-		State:         "reaped",
-		ContainerName: containerName(pod.Slug),
-		Image:         image,
+		PodID:            pod.ID,
+		PodSlug:          pod.Slug,
+		State:            "reaped",
+		ContainerName:    containerName(pod.Slug),
+		Image:            image,
+		CPULimit:         m.effectiveCPULimit(pod),
+		MemoryLimitMB:    memMB,
+		MemoryLimitBytes: uint64(podMemoryBytes(memMB)),
 	}
 }
 
@@ -1181,6 +1239,11 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	}
 	procs, userProcs := sortProcesses(procs)
 
+	memMB := m.effectiveMemoryLimitMB(pod)
+	memLimitBytes := ps.lastMemLimit
+	if cfgMem := uint64(podMemoryBytes(memMB)); cfgMem > 0 && (memLimitBytes == 0 || memLimitBytes > cfgMem) {
+		memLimitBytes = cfgMem
+	}
 	st := model.PodVMStatus{
 		PodID:            pod.ID,
 		PodSlug:          pod.Slug,
@@ -1192,8 +1255,10 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 		UserProcs:        userProcs,
 		CPUPercent:       ps.lastCPUPercent,
 		CPUCores:         ps.lastCPUCores,
+		CPULimit:         m.effectiveCPULimit(pod),
 		MemoryBytes:      ps.lastMemBytes,
-		MemoryLimitBytes: ps.lastMemLimit,
+		MemoryLimitBytes: memLimitBytes,
+		MemoryLimitMB:    memMB,
 		Processes:        procs,
 		SampledAt:        ps.lastSampledAt,
 	}
@@ -1267,6 +1332,85 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 	if code != 0 {
 		return fmt.Errorf("sandbox: kill pid %d failed: %s", pid, strings.TrimSpace(stderr))
 	}
+	return nil
+}
+
+// ApplyPodLimits updates the cached Pod definition and applies CPU/memory
+// cgroup limits live to an active container when possible (or reaps an idle
+// container when a previously set limit is cleared back to unlimited).
+func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) error {
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.pod = pod
+
+	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
+		ps.containerID = ""
+		ps.idleSince = nil
+		resetStatsLocked(ps)
+		m.fireVMStatus(m.reapedStatus(pod))
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ps.containerID = insp.ID
+
+	wantMem := podMemoryBytes(m.effectiveMemoryLimitMB(pod))
+	wantNano := podNanoCPUs(m.effectiveCPULimit(pod))
+	curMem := insp.HostConfig.Memory
+	curNano := insp.HostConfig.NanoCPUs
+
+	if wantMem == curMem && wantNano == curNano {
+		st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, false)
+		m.fireVMStatus(st)
+		return nil
+	}
+
+	userProcs := 0
+	if top, terr := m.docker.ContainerTop(ctx, insp.ID); terr == nil {
+		userProcs = countUserProcs(top)
+	}
+	idle := ps.activeTurns == 0 && userProcs == 0
+
+	// Docker's `/containers/{id}/update` ignores 0 values (cannot remove an
+	// existing cgroup cap back to unlimited). If a cap was cleared to 0 while
+	// the container is idle, reap it now so the next boot starts uncapped.
+	clearedCap := (wantMem == 0 && curMem > 0) || (wantNano == 0 && curNano > 0)
+	if clearedCap && idle {
+		_ = m.docker.RemoveContainer(ctx, insp.ID, true)
+		ps.containerID = ""
+		ps.idleSince = nil
+		resetStatsLocked(ps)
+		m.fireVMStatus(m.reapedStatus(pod))
+		return nil
+	}
+
+	upd := ContainerResourcesUpdate{}
+	if wantMem > 0 && wantMem != curMem {
+		upd.Memory = wantMem
+		upd.MemorySwap = wantMem * 2
+	}
+	if wantNano > 0 && wantNano != curNano {
+		upd.NanoCPUs = wantNano
+	}
+	if upd.Memory > 0 || upd.NanoCPUs > 0 {
+		if uerr := m.docker.UpdateContainerResources(ctx, insp.ID, upd); uerr != nil {
+			if idle {
+				_ = m.docker.RemoveContainer(ctx, insp.ID, true)
+				ps.containerID = ""
+				ps.idleSince = nil
+				resetStatsLocked(ps)
+				m.fireVMStatus(m.reapedStatus(pod))
+				return nil
+			}
+			return uerr
+		}
+	}
+
+	st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, true)
+	m.fireVMStatus(st)
 	return nil
 }
 

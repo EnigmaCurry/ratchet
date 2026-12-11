@@ -36,6 +36,9 @@ type fakeContainer struct {
 	networkMode string
 	binds       []string
 	init        bool
+	memory      int64
+	memorySwap  int64
+	nanoCPUs    int64
 	procs       []*fakeProc
 }
 
@@ -255,6 +258,8 @@ func (f *fakeDocker) handleContainers(w http.ResponseWriter, r *http.Request, se
 			f.handleContainerTop(w, r, name)
 		case "stats":
 			f.handleContainerStats(w, r, name)
+		case "update":
+			f.handleContainerUpdate(w, r, name)
 		case "exec":
 			f.handleExecCreate(w, r, name)
 		default:
@@ -282,6 +287,9 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 			Init        bool     `json:"Init"`
 			NetworkMode string   `json:"NetworkMode"`
 			Binds       []string `json:"Binds"`
+			Memory      int64    `json:"Memory"`
+			MemorySwap  int64    `json:"MemorySwap"`
+			NanoCPUs    int64    `json:"NanoCpus"`
 		} `json:"HostConfig"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
@@ -311,6 +319,9 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		networkMode: body.HostConfig.NetworkMode,
 		binds:       body.HostConfig.Binds,
 		init:        body.HostConfig.Init,
+		memory:      body.HostConfig.Memory,
+		memorySwap:  body.HostConfig.MemorySwap,
+		nanoCPUs:    body.HostConfig.NanoCPUs,
 	}
 	f.containers[name] = c
 	f.byID[id] = c
@@ -328,9 +339,43 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 		return
 	}
 	id, running, image := c.id, c.running, c.image
+	mem, memSwap, nano := c.memory, c.memorySwap, c.nanoCPUs
 	f.mu.Unlock()
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/%s","State":{"Running":%v,"Status":"running"},"Config":{"Image":%q}}`, id, name, running, image)
+	_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/%s","State":{"Running":%v,"Status":"running"},"Config":{"Image":%q},"HostConfig":{"Memory":%d,"MemorySwap":%d,"NanoCpus":%d}}`, id, name, running, image, mem, memSwap, nano)
+}
+
+func (f *fakeDocker) handleContainerUpdate(w http.ResponseWriter, r *http.Request, name string) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	var body struct {
+		Memory     int64 `json:"Memory"`
+		MemorySwap int64 `json:"MemorySwap"`
+		NanoCPUs   int64 `json:"NanoCpus"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	f.mu.Lock()
+	c := f.lookup(name)
+	if c == nil {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"No such container"}`)
+		return
+	}
+	if body.Memory > 0 {
+		c.memory = body.Memory
+	}
+	if body.MemorySwap != 0 {
+		c.memorySwap = body.MemorySwap
+	}
+	if body.NanoCPUs > 0 {
+		c.nanoCPUs = body.NanoCPUs
+	}
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, `{"Warnings":[]}`)
 }
 
 func (f *fakeDocker) handleContainerStart(w http.ResponseWriter, _ *http.Request, name string) {
@@ -1772,5 +1817,71 @@ func TestReaperAndStatusIgnoreHostPIDDoubleInitAndTini(t *testing.T) {
 	}
 	if isSystemAnchorProc(501, "sleep 100") {
 		t.Fatal("sleep 100 should not be classified as system anchor")
+	}
+}
+
+func TestPodResourceLimitsCreateLiveUpdateAndCeiling(t *testing.T) {
+	m, f := newTestManager(t, "", func(cfg *config.Config) {
+		cfg.MaxPodCPUs = 4.0
+		cfg.MaxPodMemoryMB = 8192
+	})
+	ctx := context.Background()
+
+	// 1. Boot with per-Pod limits (2.5 CPUs, 2048 MB) -> HostConfig gets NanoCPUs & Memory.
+	pod := testPod("capped")
+	pod.CPULimit = 2.5
+	pod.MemoryLimitMB = 2048
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	f.mu.Lock()
+	c := f.containers["ratchet-pod-capped"]
+	gotNano, gotMem, gotSwap := c.nanoCPUs, c.memory, c.memorySwap
+	f.mu.Unlock()
+	if gotNano != 2_500_000_000 {
+		t.Fatalf("NanoCPUs = %d, want 2500000000", gotNano)
+	}
+	if gotMem != 2048*1024*1024 || gotSwap != 2*2048*1024*1024 {
+		t.Fatalf("Memory/MemorySwap = (%d, %d), want (%d, %d)", gotMem, gotSwap, 2048*1024*1024, 4096*1024*1024)
+	}
+
+	// 2. Live update exceeding Control Plane MaxPodCPUs/MaxPodMemoryMB clamps to (4.0 CPUs, 8192 MB)
+	// via POST /containers/{id}/update without removing the running container.
+	pod.CPULimit = 16.0
+	pod.MemoryLimitMB = 32768
+	if err := m.ApplyPodLimits(ctx, pod); err != nil {
+		t.Fatalf("ApplyPodLimits: %v", err)
+	}
+	f.mu.Lock()
+	c = f.containers["ratchet-pod-capped"]
+	if c == nil {
+		f.mu.Unlock()
+		t.Fatal("expected running container to be updated in place")
+	}
+	gotNano, gotMem = c.nanoCPUs, c.memory
+	f.mu.Unlock()
+	if gotNano != 4_000_000_000 || gotMem != 8192*1024*1024 {
+		t.Fatalf("clamped live update = (nano=%d, mem=%d), want (4e9, 8GiB)", gotNano, gotMem)
+	}
+
+	// 3. On a manager without hard ceilings, clearing a cap to 0 while the container
+	// is idle reaps the idle container so the next boot starts uncapped.
+	m2, f2 := newTestManager(t, "", nil)
+	p2 := testPod("clearcap")
+	p2.CPULimit = 1.0
+	p2.MemoryLimitMB = 512
+	if err := m2.EnsurePodResources(ctx, p2); err != nil {
+		t.Fatalf("EnsurePodResources p2: %v", err)
+	}
+	p2.CPULimit = 0
+	p2.MemoryLimitMB = 0
+	if err := m2.ApplyPodLimits(ctx, p2); err != nil {
+		t.Fatalf("ApplyPodLimits clear: %v", err)
+	}
+	f2.mu.Lock()
+	_, stillThere := f2.containers["ratchet-pod-clearcap"]
+	f2.mu.Unlock()
+	if stillThere {
+		t.Fatal("expected idle container to be reaped when clearing cgroup caps back to unlimited")
 	}
 }

@@ -683,22 +683,26 @@ function toggleSidebar() {
 function vmPill(vm, podId) {
   const s = (vm && vm.state) || "reaped";
   const cpu = vm ? vm.cpu_percent : null;
-  const hot = (cpu || 0) >= 80;
-  const memStr = `${fmtBytes(vm && vm.memory_bytes)} / ${fmtBytes(vm && vm.memory_limit_bytes)}`;
-  const tip = `State: ${s}\nCPU: ${fmtCPU(cpu)}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
+  const cpuLim = Number(vm && vm.cpu_limit) || 0;
+  const hot = (cpu || 0) >= (cpuLim > 0 ? cpuLim * 80 : 80);
+  const cname = (vm && vm.container_name) || "—";
+  const cpuCap = cpuLim > 0 ? ` (limit ${cpuLim} CPU${cpuLim === 1 ? "" : "s"})` : "";
+  const memLimBytes = Number(vm && vm.memory_limit_bytes) || (vm && vm.memory_limit_mb ? Number(vm.memory_limit_mb) * 1024 * 1024 : 0);
+  const memStr = memLimBytes > 0 ? `${fmtBytes(vm && vm.memory_bytes)} / ${fmtBytes(memLimBytes)}` : `${fmtBytes(vm && vm.memory_bytes)}`;
+  const tip = `Container: ${cname}\nState: ${s}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
   let label;
   let cls;
   if (s === "active") {
-    label = `VM: ${fmtCPU(cpu)} · ${(vm && vm.user_procs) ?? 0} proc`;
+    label = `${fmtCPU(cpu)} · ${(vm && vm.user_procs) ?? 0} proc`;
     cls = `active${hot ? " hot" : ""}`;
   } else if (s === "idle_grace") {
-    label = `VM: Idle · ${fmtCPU(cpu)}`;
+    label = `Idle · ${fmtCPU(cpu)}`;
     cls = "idle";
   } else if (s === "booting") {
-    label = "VM: Booting";
+    label = "Booting";
     cls = "booting";
   } else {
-    label = "VM: Reaped";
+    label = "Reaped";
     cls = "reaped";
   }
   return `<button type="button" class="pill vm-pill ${cls}" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}">${esc(label)}</button>`;
@@ -2969,7 +2973,15 @@ function switchTab(el) {
 function openPodModal(existing) {
   const p = existing || {};
   const isNew = !existing;
-  const tabs = isNew ? "" : tabBar("pod-tab", [["general", "General"], ["vm", "Live VM"], ["webhooks", "Webhooks"], ["skills", "Skills"]], "general");
+  const tabs = isNew ? "" : tabBar("pod-tab", [["general", "General"], ["vm", "Container"], ["webhooks", "Webhooks"], ["skills", "Skills"]], "general");
+
+  const me = state.me || {};
+  const initCPU = isNew ? (me.default_pod_cpus > 0 ? String(me.default_pod_cpus) : "") : p.cpu_limit > 0 ? String(p.cpu_limit) : "";
+  const initMem = isNew ? (me.default_pod_memory_mb > 0 ? String(me.default_pod_memory_mb) : "") : p.memory_limit_mb > 0 ? String(p.memory_limit_mb) : "";
+  const cpuMaxAttr = me.max_pod_cpus > 0 ? `max="${me.max_pod_cpus}"` : "";
+  const memMaxAttr = me.max_pod_memory_mb > 0 ? `max="${me.max_pod_memory_mb}"` : "";
+  const cpuHint = me.max_pod_cpus > 0 ? `0 or blank = max ${me.max_pod_cpus} cores (e.g. 0.5, 2)` : "0 or blank = unlimited (e.g. 0.5, 2, 4)";
+  const memHint = me.max_pod_memory_mb > 0 ? `0 or blank = max ${me.max_pod_memory_mb} MB (e.g. 2048 = 2 GiB)` : "0 or blank = unlimited (e.g. 2048 = 2 GiB, 4096 = 4 GiB)";
 
   const general = `
     <form data-form="pod" data-pod-id="${escAttr(p.id || "")}">
@@ -2977,8 +2989,14 @@ function openPodModal(existing) {
         ${field("Display name", `<input type="text" name="display_name" value="${escAttr(p.display_name || "")}" placeholder="My Pod">`)}
         ${field("Slug", `<input type="text" name="slug" value="${escAttr(p.slug || "")}" ${isNew ? "" : "disabled"} placeholder="infra">`)}
       </div>
-      ${field("Sandbox image", `<input type="text" name="sandbox_image" value="${escAttr(p.sandbox_image || "")}" placeholder="ratchet-sandbox:latest">`)}
-      ${field("Idle reap (seconds)", `<input type="number" name="idle_reap_seconds" min="10" value="${num(p.idle_reap_seconds, 120)}">`)}
+      <div class="field-row">
+        ${field("Sandbox image", `<input type="text" name="sandbox_image" value="${escAttr(p.sandbox_image || "")}" placeholder="ratchet-sandbox:latest">`)}
+        ${field("Idle reap (seconds)", `<input type="number" name="idle_reap_seconds" min="10" value="${num(p.idle_reap_seconds, 120)}">`)}
+      </div>
+      <div class="field-row">
+        ${field("Max CPU (cores)", `<input type="number" name="cpu_limit" min="0" step="0.05" ${cpuMaxAttr} value="${escAttr(initCPU)}" placeholder="Unlimited">`, cpuHint)}
+        ${field("Max Memory (MB)", `<input type="number" name="memory_limit_mb" min="0" step="64" ${memMaxAttr} value="${escAttr(initMem)}" placeholder="Unlimited">`, memHint)}
+      </div>
       ${field("Environment variables", `<textarea name="env" rows="4" placeholder="KEY=VALUE">${esc(objToKV(p.env || {}))}</textarea>`, "One KEY=VALUE per line")}
       <label class="toggle" style="margin-bottom:8px">
         <input type="checkbox" name="privileged" ${p.privileged ? "checked" : ""}>
@@ -3035,17 +3053,22 @@ function openPodModal(existing) {
 
 async function loadPodVMPane(podId, root) {
   const pane = root.querySelector('[data-pane="vm"]');
+  if (!pane) return;
   try {
     const vm = await api(`/api/pods/${podId}/top`);
     const rows = podTopFilteredSorted(vm, { sort: "cpu", showInit: true, filter: "" });
+    const tableBody =
+      vm.state === "reaped"
+        ? `<tr><td colspan="9"><div class="pod-top-sleep">Container is reaped — 0 CPU, 0 RAM. It will boot automatically on the next sandbox tool call.</div></td></tr>`
+        : renderPodTopRows(rows, vm, podId, false);
     pane.innerHTML = `
       <div class="vm-pane-summary">${renderPodTopGauges(vm)}</div>
       <div class="pod-top-table-wrap" style="margin-top:12px">
-        <table class="pod-top-table">${podTopTableHead(false)}<tbody>${renderPodTopRows(rows, vm, podId, false)}</tbody></table>
+        <table class="pod-top-table">${podTopTableHead(false)}<tbody>${tableBody}</tbody></table>
       </div>
       <div style="display:flex; gap:8px; margin-top:12px">
         <button type="button" class="btn" data-action="open-pod-top" data-pod-id="${escAttr(podId)}">Open Live Top</button>
-        <button type="button" class="btn danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}">Reset Pod VM</button>
+        <button type="button" class="btn danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}" title="Stop and remove the ephemeral Pod container (preserves /workspace volume)">Reset Container</button>
       </div>`;
   } catch (e) {
     pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
@@ -3182,11 +3205,15 @@ function renderPodTopGauges(vm) {
   const s = vm.state || "reaped";
   const stateCls = s === "idle_grace" ? "idle" : s;
   const cpu = Number(vm.cpu_percent) || 0;
+  const cpuLimit = Number(vm.cpu_limit) || 0;
   const cores = vm.cpu_cores || 0;
-  const cpuFill = cores > 1 ? Math.min(100, cpu / Math.max(1, cores)) : Math.min(100, cpu);
+  const capCores = cpuLimit > 0 ? cpuLimit : Math.max(1, cores);
+  const cpuFill = Math.min(100, cpu / capCores);
+  const cpuCapLabel = cpuLimit > 0 ? `/ ${(cpuLimit * 100).toFixed(0)}% (${cpuLimit} CPU${cpuLimit === 1 ? "" : "s"})` : cores ? `${cores} cores` : "";
   const memBytes = Number(vm.memory_bytes) || 0;
-  const memLimit = Number(vm.memory_limit_bytes) || 0;
+  const memLimit = Number(vm.memory_limit_bytes) || (vm.memory_limit_mb ? Number(vm.memory_limit_mb) * 1024 * 1024 : 0);
   const memPct = memLimit > 0 ? Math.min(100, (memBytes / memLimit) * 100) : 0;
+  const memLabel = memLimit > 0 ? `${fmtBytes(memBytes)} / ${fmtBytes(memLimit)}` : `${fmtBytes(memBytes)}${s === "reaped" ? " / unlimited" : ""}`;
   return `
     <div class="pod-top-gauges">
       <div class="top-stat"><span class="top-stat-label">State</span><span class="pill ${esc(stateCls)}">${esc(s)}</span></div>
@@ -3194,11 +3221,11 @@ function renderPodTopGauges(vm) {
       <div class="top-stat"><span class="top-stat-label">Active turns</span><span>${vm.active_turns ?? 0}</span></div>
       <div class="top-stat"><span class="top-stat-label">User procs</span><span>${vm.user_procs ?? 0}</span></div>
       <div class="top-gauge">
-        <div class="top-gauge-head"><span>CPU</span><span class="mono">${cpu.toFixed(1)}% ${cores ? `${cores} cores` : ""}</span></div>
+        <div class="top-gauge-head"><span>CPU</span><span class="mono">${cpu.toFixed(1)}% ${esc(cpuCapLabel)}</span></div>
         <div class="top-gauge-track"><div class="top-gauge-fill cpu" style="width:${cpuFill}%"></div></div>
       </div>
       <div class="top-gauge">
-        <div class="top-gauge-head"><span>MEM</span><span class="mono">${fmtBytes(memBytes)} / ${fmtBytes(memLimit)}</span></div>
+        <div class="top-gauge-head"><span>MEM</span><span class="mono">${esc(memLabel)}</span></div>
         <div class="top-gauge-track"><div class="top-gauge-fill mem" style="width:${memPct}%"></div></div>
       </div>
     </div>`;
@@ -3232,7 +3259,7 @@ function openPodTopModal(podId) {
       </div>
       <label class="pod-top-init-toggle"><input type="checkbox" id="pod-top-show-init" ${podTop.showInit ? "checked" : ""}> Show init/idle</label>
       <button type="button" class="btn small" data-action="pod-top-refresh">↻ Refresh</button>
-      <button type="button" class="btn small danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}">Reset Pod VM</button>
+      <button type="button" class="btn small danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}" title="Stop and remove the ephemeral Pod container (preserves /workspace volume)">Reset Container</button>
     </div>
     <div class="pod-top-note" id="pod-top-note"></div>
     <div class="pod-top-table-wrap">
@@ -3685,8 +3712,21 @@ async function compactBot(botId) {
 }
 async function resetVM(podId) {
   try {
-    await api(`/api/pods/${podId}/vm/reset`, { method: "POST" });
-    toast("Pod VM reset", "ok");
+    const st = await api(`/api/pods/${podId}/container/reset`, { method: "POST" });
+    const pod = state.pods.find((x) => x.id === podId);
+    if (pod && st) {
+      pod.vm_status = st;
+      renderSidebar();
+    }
+    if (podTop.podId === podId && st) {
+      podTop.vm = st;
+      renderPodTopUI();
+    }
+    const modalRoot = $("#modal-root");
+    if (modalRoot && modalRoot.querySelector('[data-pane="vm"]')) {
+      loadPodVMPane(podId, modalRoot);
+    }
+    toast("Pod container reset", "ok");
   } catch (e) {
     toast(e.message, "error");
   }
@@ -3761,12 +3801,16 @@ async function deleteBot(id) {
 function collectPod(form) {
   const fd = new FormData(form);
   const get = (k) => String(fd.get(k) || "").trim();
+  const rawCPU = get("cpu_limit");
+  const rawMem = get("memory_limit_mb");
   return {
     display_name: get("display_name"),
     slug: get("slug"),
     sandbox_image: get("sandbox_image"),
     env: kvToObj(get("env")),
     idle_reap_seconds: parseInt(get("idle_reap_seconds") || "120", 10) || 120,
+    cpu_limit: rawCPU === "" ? 0 : Math.max(0, parseFloat(rawCPU) || 0),
+    memory_limit_mb: rawMem === "" ? 0 : Math.max(0, parseInt(rawMem, 10) || 0),
     privileged: form.querySelector('[name="privileged"]').checked,
     allow_privileged_messages: form.querySelector('[name="allow_privileged"]').checked,
     allowed_privileged_pods: get("allowed_privileged_pods")

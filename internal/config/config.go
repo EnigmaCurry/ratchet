@@ -24,10 +24,14 @@ type Config struct {
 	DevUser        string
 
 	// Docker / Sandbox
-	DockerHost       string
-	SandboxImage     string
-	DefaultIdleReapS int
-	ReaperIntervalS  int
+	DockerHost         string
+	SandboxImage       string
+	DefaultIdleReapS   int
+	ReaperIntervalS    int
+	DefaultPodCPUs     float64
+	DefaultPodMemoryMB int64
+	MaxPodCPUs         float64
+	MaxPodMemoryMB     int64
 
 	// LLM (token-authenticated OpenAI-compatible bifrost / llama.cpp)
 	LLMBaseURL       string
@@ -108,10 +112,14 @@ func FromEnv() Config {
 		AuthUserHeader: envStr("RATCHET_AUTH_USER_HEADER", "X-Auth-Request-Email"),
 		DevUser:        strings.TrimSpace(os.Getenv("RATCHET_DEV_USER")),
 
-		DockerHost:       dockerHost,
-		SandboxImage:     envStr("RATCHET_SANDBOX_IMAGE", "ratchet-sandbox:latest"),
-		DefaultIdleReapS: envInt("RATCHET_IDLE_REAP_SECONDS", envInt("IDLE_REAP_GRACE_SECONDS", 120)),
-		ReaperIntervalS:  envInt("RATCHET_REAPER_INTERVAL_SECONDS", 30),
+		DockerHost:         dockerHost,
+		SandboxImage:       envStr("RATCHET_SANDBOX_IMAGE", "ratchet-sandbox:latest"),
+		DefaultIdleReapS:   envInt("RATCHET_IDLE_REAP_SECONDS", envInt("IDLE_REAP_GRACE_SECONDS", 120)),
+		ReaperIntervalS:    envInt("RATCHET_REAPER_INTERVAL_SECONDS", 30),
+		DefaultPodCPUs:     envFloat("RATCHET_POD_DEFAULT_CPUS", 0),
+		DefaultPodMemoryMB: envInt64("RATCHET_POD_DEFAULT_MEMORY_MB", 0),
+		MaxPodCPUs:         envFloat("RATCHET_POD_MAX_CPUS", 0),
+		MaxPodMemoryMB:     envInt64("RATCHET_POD_MAX_MEMORY_MB", 0),
 
 		LLMBaseURL:       strings.TrimRight(llmBaseURL, "/"),
 		LLMAPIKey:        llmAPIKey,
@@ -234,6 +242,30 @@ func envInt(key string, def int) int {
 		return def
 	}
 	return n
+}
+
+func envInt64(key string, def int64) int64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return def
+	}
+	return n
+}
+
+func envFloat(key string, def float64) float64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f < 0 {
+		return def
+	}
+	return f
 }
 
 func envBool(key string, def bool) bool {

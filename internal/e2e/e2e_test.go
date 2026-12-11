@@ -104,6 +104,7 @@ func (m *memSandbox) PodStatus(_ context.Context, pod model.Pod) (model.PodVMSta
 func (m *memSandbox) PodTop(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {
 	return model.PodVMStatus{PodID: pod.ID, PodSlug: pod.Slug, State: "reaped", ContainerName: "ratchet-pod-" + pod.Slug}, nil
 }
+func (m *memSandbox) ApplyPodLimits(context.Context, model.Pod) error           { return nil }
 func (m *memSandbox) KillPodPID(context.Context, model.Pod, int, string) error  { return nil }
 func (m *memSandbox) ResetPodVM(context.Context, model.Pod) error               { return nil }
 func (m *memSandbox) RemovePodResources(context.Context, model.Pod, bool) error { return nil }

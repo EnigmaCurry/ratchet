@@ -2,14 +2,18 @@ package model
 
 // MeResponse is returned by GET /api/me.
 type MeResponse struct {
-	User           string `json:"user"`
-	SearXNGEnabled bool   `json:"searxng_enabled"`
-	STTEnabled     bool   `json:"stt_enabled"`
-	STTModel       string `json:"stt_model,omitempty"`
-	DefaultModel   string `json:"default_model"`
-	VisionModel    string `json:"vision_model,omitempty"`
-	LLMBaseURL     string `json:"llm_base_url"`
-	MaxBotHops     int    `json:"max_bot_hops"`
+	User               string  `json:"user"`
+	SearXNGEnabled     bool    `json:"searxng_enabled"`
+	STTEnabled         bool    `json:"stt_enabled"`
+	STTModel           string  `json:"stt_model,omitempty"`
+	DefaultModel       string  `json:"default_model"`
+	VisionModel        string  `json:"vision_model,omitempty"`
+	LLMBaseURL         string  `json:"llm_base_url"`
+	MaxBotHops         int     `json:"max_bot_hops"`
+	DefaultPodCPUs     float64 `json:"default_pod_cpus,omitempty"`
+	DefaultPodMemoryMB int64   `json:"default_pod_memory_mb,omitempty"`
+	MaxPodCPUs         float64 `json:"max_pod_cpus,omitempty"`
+	MaxPodMemoryMB     int64   `json:"max_pod_memory_mb,omitempty"`
 }
 
 // KillProcessRequest is posted to POST /api/pods/{podID}/processes/{pid}/kill.

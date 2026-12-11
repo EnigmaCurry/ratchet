@@ -15,6 +15,8 @@ var schemaStatements = []string{
 		allow_privileged_messages   INTEGER NOT NULL DEFAULT 0,
 		allowed_privileged_pods_json TEXT NOT NULL DEFAULT '[]',
 		idle_reap_seconds           INTEGER NOT NULL DEFAULT 0,
+		cpu_limit                   REAL NOT NULL DEFAULT 0,
+		memory_limit_mb             INTEGER NOT NULL DEFAULT 0,
 		created_at                  INTEGER NOT NULL DEFAULT 0
 	);`,
 

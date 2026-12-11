@@ -269,11 +269,12 @@ type fakeSandbox struct {
 	bytes   map[string][]byte // keyed by path, served by ReadFileBytes
 	written map[string][]byte // keyed by path, captured by WriteFileBytesIfActive
 
-	topStatus model.PodVMStatus
-	topErr    error
-	killErr   error
-	killed    []killReq
-	resetPods []string
+	topStatus   model.PodVMStatus
+	topErr      error
+	killErr     error
+	killed      []killReq
+	resetPods   []string
+	appliedPods []model.Pod
 }
 
 type killReq struct {
@@ -330,6 +331,12 @@ func (f *fakeSandbox) PodTop(_ context.Context, pod model.Pod) (model.PodVMStatu
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.topStatus, f.topErr
+}
+func (f *fakeSandbox) ApplyPodLimits(_ context.Context, pod model.Pod) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.appliedPods = append(f.appliedPods, pod)
+	return nil
 }
 func (f *fakeSandbox) KillPodPID(_ context.Context, pod model.Pod, pid int, signal string) error {
 	f.mu.Lock()
@@ -818,5 +825,111 @@ func TestDeleteLastBotSleepsPodVM(t *testing.T) {
 	sb.mu.Unlock()
 	if len(gotResets) != 1 || gotResets[0] != pod.ID {
 		t.Fatalf("expected ResetPodVM(%q) after deleting last bot, got %v", pod.ID, gotResets)
+	}
+}
+
+func TestPodResourceLimitsAndContainerResetRoutes(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	sb := newFakeSandbox()
+	cfg := config.Config{
+		AuthUserHeader:     "X-Forwarded-User",
+		DefaultIdleReapS:   120,
+		DefaultPodCPUs:     1.5,
+		DefaultPodMemoryMB: 2048,
+		MaxPodCPUs:         8.0,
+		MaxPodMemoryMB:     16384,
+		MaxBotHops:         12,
+	}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// 1. POST /api/pods without explicit limits inherits Control Plane defaults.
+	req := httptest.NewRequest(http.MethodPost, "/api/pods", strings.NewReader(`{"slug":"res-pod","display_name":"Res"}`))
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create pod expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var pod model.Pod
+	_ = json.Unmarshal(rec.Body.Bytes(), &pod)
+	if pod.CPULimit != 1.5 || pod.MemoryLimitMB != 2048 {
+		t.Fatalf("expected default (1.5 CPUs, 2048 MB), got (%v, %d)", pod.CPULimit, pod.MemoryLimitMB)
+	}
+
+	// 2. PUT /api/pods/{id} updates limits and calls ApplyPodLimits on SandboxManager.
+	req = httptest.NewRequest(http.MethodPut, "/api/pods/"+pod.ID, strings.NewReader(`{"display_name":"Res","cpu_limit":4,"memory_limit_mb":8192}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update pod expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &pod)
+	if pod.CPULimit != 4.0 || pod.MemoryLimitMB != 8192 {
+		t.Fatalf("expected updated (4.0, 8192), got (%v, %d)", pod.CPULimit, pod.MemoryLimitMB)
+	}
+	sb.mu.Lock()
+	applied := append([]model.Pod(nil), sb.appliedPods...)
+	sb.mu.Unlock()
+	if len(applied) != 1 || applied[0].CPULimit != 4.0 || applied[0].MemoryLimitMB != 8192 {
+		t.Fatalf("expected ApplyPodLimits called with (4.0, 8192), got %+v", applied)
+	}
+
+	// 3. PUT /api/pods/{id} with explicit 0 clears limits back to unlimited.
+	req = httptest.NewRequest(http.MethodPut, "/api/pods/"+pod.ID, strings.NewReader(`{"display_name":"Res","cpu_limit":0,"memory_limit_mb":0}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear limits expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &pod)
+	if pod.CPULimit != 0 || pod.MemoryLimitMB != 0 {
+		t.Fatalf("expected cleared (0, 0), got (%v, %d)", pod.CPULimit, pod.MemoryLimitMB)
+	}
+
+	// 4. Exceeding MaxPodCPUs or invalid tiny memory_limit_mb (< 16 MB) returns 400.
+	req = httptest.NewRequest(http.MethodPut, "/api/pods/"+pod.ID, strings.NewReader(`{"cpu_limit":16}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("exceeding MaxPodCPUs expected 400, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPut, "/api/pods/"+pod.ID, strings.NewReader(`{"memory_limit_mb":4}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("memory_limit_mb < 16 expected 400, got %d", rec.Code)
+	}
+
+	// 5. POST /api/pods/{id}/container/reset alias resets the Pod container.
+	req = httptest.NewRequest(http.MethodPost, "/api/pods/"+pod.ID+"/container/reset", nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /container/reset expected 200, got %d", rec.Code)
+	}
+	sb.mu.Lock()
+	resetCount := len(sb.resetPods)
+	sb.mu.Unlock()
+	if resetCount != 1 {
+		t.Fatalf("expected 1 container reset, got %d", resetCount)
 	}
 }

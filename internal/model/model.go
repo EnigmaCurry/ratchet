@@ -65,6 +65,8 @@ type Pod struct {
 	AllowPrivilegedMessages bool              `json:"allow_privileged_messages"`
 	AllowedPrivilegedPods   []string          `json:"allowed_privileged_pods"`
 	IdleReapSeconds         int               `json:"idle_reap_seconds"`
+	CPULimit                float64           `json:"cpu_limit"`       // max CPU cores (e.g. 2.0, 0.5); 0 = unlimited
+	MemoryLimitMB           int64             `json:"memory_limit_mb"` // max RAM in MiB (e.g. 4096); 0 = unlimited
 	CreatedAt               time.Time         `json:"created_at"`
 }
 
@@ -207,8 +209,10 @@ type PodVMStatus struct {
 	UserProcs        int           `json:"user_procs"`
 	CPUPercent       float64       `json:"cpu_percent"`                  // 100.0 = 1 full CPU core
 	CPUCores         int           `json:"cpu_cores,omitempty"`          // online CPUs available to container
+	CPULimit         float64       `json:"cpu_limit,omitempty"`          // configured Pod max CPU cores (0 = unlimited)
 	MemoryBytes      uint64        `json:"memory_bytes,omitempty"`       // current working-set RAM bytes
 	MemoryLimitBytes uint64        `json:"memory_limit_bytes,omitempty"` // cgroup/host memory limit bytes
+	MemoryLimitMB    int64         `json:"memory_limit_mb,omitempty"`    // configured Pod max RAM in MiB (0 = unlimited)
 	Processes        []ProcessInfo `json:"processes,omitempty"`
 	SampledAt        *time.Time    `json:"sampled_at,omitempty"`
 	IdleSince        *time.Time    `json:"idle_since,omitempty"`
@@ -220,7 +224,7 @@ type ProcessInfo struct {
 	PID          int        `json:"pid,omitempty"`
 	PPID         int        `json:"ppid,omitempty"`
 	User         string     `json:"user,omitempty"`
-	State        string     `json:"state,omitempty"`        // R, S, D, Z, T, I
+	State        string     `json:"state,omitempty"` // R, S, D, Z, T, I
 	Threads      int        `json:"threads,omitempty"`
 	CPUPercent   float64    `json:"cpu_percent"`            // instantaneous delta %CPU (100.0 = 1 core)
 	MemPercent   float64    `json:"mem_percent,omitempty"`  // RSS / MemoryLimitBytes * 100
@@ -287,6 +291,7 @@ type SandboxManager interface {
 	ListPodSkillFilesIfActive(ctx context.Context, pod Pod, botName string) ([]SkillFileEntry, bool, error)
 	PodStatus(ctx context.Context, pod Pod) (PodVMStatus, error)
 	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)
+	ApplyPodLimits(ctx context.Context, pod Pod) error
 	KillPodPID(ctx context.Context, pod Pod, pid int, signal string) error
 	ResetPodVM(ctx context.Context, pod Pod) error
 	RemovePodResources(ctx context.Context, pod Pod, removeVolume bool) error
