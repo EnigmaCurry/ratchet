@@ -1,0 +1,39 @@
+# Standalone deployment for Ratchet's Cohere Transcribe 2.0 speech-to-text
+# service, typically on a GPU host (e.g. mrfusion-docker-nvidia).
+#
+# Deploy from a machine with docker access to the target host:
+#   DOCKER_HOST=ssh://mrfusion-docker-nvidia docker compose \
+#     -f deploy/transcribe/docker-compose.yml up -d --build
+# Or simply run `just transcribe-up` (forwards RATCHET_DOCKER_HOST).
+
+services:
+  transcribe:
+    container_name: ratchet-cohere-transcribe
+    image: ratchet-cohere-transcribe:latest
+    build:
+      context: .
+    restart: unless-stopped
+    ipc: host
+    ports:
+      - "${TRANSCRIBE_BIND:-127.0.0.1}:${TRANSCRIBE_PORT:-8091}:8000"
+    environment:
+      COHERE_ASR_MODEL: "${COHERE_ASR_MODEL:-CohereLabs/cohere-transcribe-2.0}"
+      COHERE_ASR_TRANSCRIPT_MODE: "${COHERE_ASR_TRANSCRIPT_MODE:-clean}"
+      COHERE_ASR_DEFAULT_LANGUAGE: "${COHERE_ASR_DEFAULT_LANGUAGE:-}"
+      COHERE_ASR_DTYPE: "${COHERE_ASR_DTYPE:-auto}"
+      COHERE_ASR_PRELOAD: "${COHERE_ASR_PRELOAD:-1}"
+      COHERE_ASR_IDLE_UNLOAD_SECONDS: "${COHERE_ASR_IDLE_UNLOAD_SECONDS:-0}"
+      COHERE_ASR_API_KEY: "${COHERE_ASR_API_KEY:-}"
+      HF_TOKEN: "${HF_TOKEN:-}"
+    volumes:
+      - ratchet-hf-cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  ratchet-hf-cache:

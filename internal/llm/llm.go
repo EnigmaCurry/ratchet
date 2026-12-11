@@ -145,9 +145,27 @@ func (c *Client) runAndRelease(j *job) {
 
 // --- HTTP / streaming ------------------------------------------------------
 
+type wireContentPart struct {
+	Type     string        `json:"type"`
+	Text     string        `json:"text,omitempty"`
+	ImageURL *wireImageURL `json:"image_url,omitempty"`
+}
+
+type wireImageURL struct {
+	URL string `json:"url"`
+}
+
+type wireChatMessage struct {
+	Role             string           `json:"role"`
+	Content          any              `json:"content"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ToolCalls        []model.ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string           `json:"tool_call_id,omitempty"`
+}
+
 type requestBody struct {
 	Model           string                 `json:"model"`
-	Messages        []model.ChatMessage    `json:"messages"`
+	Messages        []wireChatMessage      `json:"messages"`
 	Stream          bool                   `json:"stream"`
 	MaxTokens       int                    `json:"max_tokens"`
 	Temperature     *float64               `json:"temperature,omitempty"`
@@ -155,12 +173,44 @@ type requestBody struct {
 	ReasoningEffort string                 `json:"reasoning_effort,omitempty"`
 }
 
+func toWireMessages(msgs []model.ChatMessage) []wireChatMessage {
+	out := make([]wireChatMessage, 0, len(msgs))
+	for _, m := range msgs {
+		wm := wireChatMessage{
+			Role:             m.Role,
+			Content:          m.Content,
+			ReasoningContent: m.ReasoningContent,
+			ToolCalls:        m.ToolCalls,
+			ToolCallID:       m.ToolCallID,
+		}
+		if len(m.ImageURLs) > 0 {
+			parts := make([]wireContentPart, 0, 1+len(m.ImageURLs))
+			if m.Content != "" {
+				parts = append(parts, wireContentPart{Type: "text", Text: m.Content})
+			}
+			for _, u := range m.ImageURLs {
+				parts = append(parts, wireContentPart{
+					Type:     "image_url",
+					ImageURL: &wireImageURL{URL: u},
+				})
+			}
+			wm.Content = parts
+		}
+		out = append(out, wm)
+	}
+	return out
+}
+
 func (c *Client) runStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
-	resp, err := c.runStreamOnce(ctx, req, onDelta)
-	if err != nil && req.ReasoningEffort != "" && isUnsupportedReasoningEffortErr(err) {
-		retryReq := req
-		retryReq.ReasoningEffort = ""
-		return c.runStreamOnce(ctx, retryReq, onDelta)
+	cur := req
+	resp, err := c.runStreamOnce(ctx, cur, onDelta)
+	if err != nil && cur.ReasoningEffort != "" && isUnsupportedReasoningEffortErr(err) {
+		cur.ReasoningEffort = ""
+		resp, err = c.runStreamOnce(ctx, cur, onDelta)
+	}
+	if err != nil && hasImageURLs(cur.Messages) && isUnsupportedImageErr(err) {
+		cur.Messages = stripImageURLsForFallback(cur.Messages)
+		resp, err = c.runStreamOnce(ctx, cur, onDelta)
 	}
 	return resp, err
 }
@@ -174,6 +224,47 @@ func isUnsupportedReasoningEffortErr(err error) bool {
 		(strings.Contains(s, "400") || strings.Contains(s, "422") || strings.Contains(s, "unsupported") || strings.Contains(s, "unknown") || strings.Contains(s, "extra") || strings.Contains(s, "unrecognized"))
 }
 
+func hasImageURLs(msgs []model.ChatMessage) bool {
+	for _, m := range msgs {
+		if len(m.ImageURLs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnsupportedImageErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	if !strings.Contains(s, "400") && !strings.Contains(s, "422") && !strings.Contains(s, "500") {
+		return false
+	}
+	return strings.Contains(s, "image_url") ||
+		strings.Contains(s, "multimodal") ||
+		strings.Contains(s, "mmproj") ||
+		strings.Contains(s, "vision") ||
+		(strings.Contains(s, "image") && (strings.Contains(s, "not support") || strings.Contains(s, "unsupported"))) ||
+		(strings.Contains(s, "content") && strings.Contains(s, "string"))
+}
+
+func stripImageURLsForFallback(msgs []model.ChatMessage) []model.ChatMessage {
+	out := make([]model.ChatMessage, len(msgs))
+	copy(out, msgs)
+	lastIdx := -1
+	for i := range out {
+		if len(out[i].ImageURLs) > 0 {
+			out[i].ImageURLs = nil
+			lastIdx = i
+		}
+	}
+	if lastIdx >= 0 {
+		out[lastIdx].Content += "\n\n[Note: upstream model endpoint does not have multimodal vision (mmproj) enabled; inspect the synced image file(s) under /workspace/uploads/ using bash/python tools.]"
+	}
+	return out
+}
+
 func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
 	modelName := req.Model
 	if modelName == "" {
@@ -184,13 +275,10 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 		maxTokens = c.defaultMaxTokens
 	}
 	messages := coalesceLeadingSystemMessages(req.Messages)
-	if messages == nil {
-		messages = []model.ChatMessage{}
-	}
 
 	body := requestBody{
 		Model:           modelName,
-		Messages:        messages,
+		Messages:        toWireMessages(messages),
 		Stream:          true,
 		MaxTokens:       maxTokens,
 		Temperature:     req.Temperature,

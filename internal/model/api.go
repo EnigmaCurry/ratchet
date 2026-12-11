@@ -4,6 +4,8 @@ package model
 type MeResponse struct {
 	User           string `json:"user"`
 	SearXNGEnabled bool   `json:"searxng_enabled"`
+	STTEnabled     bool   `json:"stt_enabled"`
+	STTModel       string `json:"stt_model,omitempty"`
 	DefaultModel   string `json:"default_model"`
 	LLMBaseURL     string `json:"llm_base_url"`
 	MaxBotHops     int    `json:"max_bot_hops"`
@@ -92,4 +94,21 @@ type UploadMediaResponse struct {
 	URL           string `json:"url"`
 	WorkspacePath string `json:"workspace_path"`
 	Markdown      string `json:"markdown"`
+}
+
+// TranscribeRequest carries an audio clip submitted to POST /api/transcribe.
+type TranscribeRequest struct {
+	Audio          []byte `json:"-"`
+	Filename       string `json:"filename,omitempty"`
+	ContentType    string `json:"content_type,omitempty"`
+	Language       string `json:"language,omitempty"`        // optional ISO-639-1 code (e.g. "en"); empty = auto-detect
+	TranscriptMode string `json:"transcript_mode,omitempty"` // "clean" (default) | "verbatim"
+}
+
+// TranscribeResponse is returned by POST /api/transcribe.
+type TranscribeResponse struct {
+	Text       string `json:"text"`
+	Language   string `json:"language,omitempty"`
+	DurationMs int64  `json:"duration_ms,omitempty"`
+	Model      string `json:"model,omitempty"`
 }

@@ -511,6 +511,14 @@ function resolveImageSrc(src, pod) {
   return `/api/pods/${encodeURIComponent(pod.id)}/files?path=${encodeURIComponent(ws)}`;
 }
 
+function shouldSuppressCaption(alt) {
+  const a = String(alt || "").trim();
+  if (!a) return true;
+  if (["sketch", "image", "attachment"].includes(a.toLowerCase())) return true;
+  if (/^[0-9a-f]{8}-.*\.(png|jpe?g|gif|webp|svg)$/i.test(a)) return true;
+  return false;
+}
+
 function processImages(root, pod) {
   for (const img of [...root.querySelectorAll("img")]) {
     const orig = img.getAttribute("src") || "";
@@ -527,7 +535,7 @@ function processImages(root, pod) {
       <button type="button" class="md-figure-btn" data-action="annotate-image" data-src="${escAttr(resolved)}" title="Annotate">✏️</button>`;
     fig.appendChild(overlay);
     const alt = img.getAttribute("alt");
-    if (alt) {
+    if (alt && !shouldSuppressCaption(alt)) {
       const cap = document.createElement("figcaption");
       cap.textContent = alt;
       fig.appendChild(cap);
@@ -625,7 +633,7 @@ function renderHeader() {
   const user = (me && me.user) || "…";
   const initial = ((user && user[0]) || "?").toUpperCase();
   const errCount = state.unreadErrors || state.logs.filter((l) => l.level === "error").length;
-  const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}`;
+  const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}`;
   $("#header").innerHTML = `
     <button class="icon-btn sidebar-toggle" data-action="toggle-sidebar" title="Toggle sidebar (Ctrl+B)">${sidebarCollapsed() ? "☰" : "«"}</button>
     <a class="logo" href="/">${LOGO_SVG}<span>Ratchet</span></a>
@@ -1088,17 +1096,26 @@ function renderAttachmentChips(atts) {
 function renderComposer(bot) {
   const draft = state.composerDrafts.get(bot.id) || "";
   const atts = getAttachments(bot.id);
+  const sttOn = sttEnabled();
+  const autoOn = voiceAutoSend();
+  const micBtn = `<button type="button" class="btn voice-btn ${sttOn ? "" : "stt-disabled"}" id="voice-mic-btn" data-action="voice-toggle" aria-label="Record voice (Alt+M)" title="${sttOn ? "Record voice (Alt+M)" : "Voice input not configured — run 'just transcribe-up' and set RATCHET_STT_BASE_URL"}">🎙</button>`;
+  const autoSend = sttOn
+    ? `<button type="button" class="composer-pill voice-auto ${autoOn ? "active" : ""}" data-action="voice-auto-send" title="Auto-send transcribed text (currently ${autoOn ? "ON" : "OFF"})">⚡ Auto-send</button>`
+    : "";
   return `
     <div class="composer" data-bot-id="${escAttr(bot.id)}">
       <div class="composer-toolbar">
         <button type="button" class="composer-pill" data-action="open-draw" title="Draw &amp; annotate a sketch">✏️ Draw</button>
         <button type="button" class="composer-pill" data-action="open-image-picker" title="Attach an image">📎 Image</button>
         <button type="button" class="composer-pill" data-action="start-interview" title="Ask the bot to interview you">🎯 Interview me</button>
+        ${autoSend}
         <input type="file" id="composer-file" accept="image/*" hidden />
       </div>
+      <div id="voice-bar-slot" class="voice-bar-slot"></div>
       <div id="composer-attachments" class="composer-attachments" ${atts.length ? "" : "hidden"}>${renderAttachmentChips(atts)}</div>
       <div class="composer-inner">
         <textarea id="composer-input" rows="1" placeholder="Message ${esc(bot.display_name || bot.name)}…">${esc(draft)}</textarea>
+        ${micBtn}
         <button class="btn primary" id="send-btn">Send</button>
       </div>
       <div class="hint">Ctrl+Enter or Enter to send · Shift+Enter for a newline</div>
@@ -1266,7 +1283,7 @@ async function submitComposer() {
 
   const blocks = [];
   if (caption) blocks.push(caption);
-  for (const a of atts) blocks.push(`${a.markdown}\n_(workspace file: \`${a.workspace_path}\`)_`);
+  for (const a of atts) blocks.push(`![sketch](${a.url})`);
   const content = blocks.join("\n\n");
 
   ta.value = "";
@@ -1287,6 +1304,392 @@ async function submitComposer() {
 }
 
 // ---------------------------------------------------------------------------
+// 6b. Voice input (MediaRecorder + Web Audio live level meter)
+// ---------------------------------------------------------------------------
+
+const VOICE_MIME_CANDIDATES = [
+  ["audio/webm;codecs=opus", ".webm"],
+  ["audio/webm", ".webm"],
+  ["audio/ogg;codecs=opus", ".ogg"],
+  ["audio/mp4", ".m4a"],
+  ["", ".webm"],
+];
+
+const voice = {
+  state: "idle", // idle | requesting | recording | transcribing
+  stream: null,
+  recorder: null,
+  chunks: [],
+  mimeType: "",
+  ext: ".webm",
+  audioCtx: null,
+  analyser: null,
+  source: null,
+  rafId: null,
+  timerId: null,
+  startedAt: 0,
+  target: null, // {kind:"composer", botId} | {kind:"interview-other", interviewId, qid} | {kind:"interview-notes", interviewId}
+  cancelled: false,
+  transcriptMode: "clean",
+  language: "",
+};
+
+function sttEnabled() {
+  return !!(state.me && state.me.stt_enabled);
+}
+
+function voiceAutoSend() {
+  return localStorage.getItem("ratchet.voiceAutoSend") === "on";
+}
+function setVoiceAutoSend(v) {
+  localStorage.setItem("ratchet.voiceAutoSend", v ? "on" : "off");
+}
+
+function pickVoiceMime() {
+  for (const [mime, ext] of VOICE_MIME_CANDIDATES) {
+    if (!mime) return { mimeType: "", ext };
+    if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(mime)) {
+      return { mimeType: mime, ext };
+    }
+  }
+  return { mimeType: "", ext: ".webm" };
+}
+
+function fmtVoiceElapsed(ms) {
+  const s = Math.floor(ms / 1000);
+  const m = Math.floor(s / 60);
+  return `${m}:${String(s % 60).padStart(2, "0")}`;
+}
+
+// Always release every microphone resource so the OS indicator turns off fast.
+function stopVoiceStreams() {
+  if (voice.stream) {
+    voice.stream.getTracks().forEach((t) => t.stop());
+    voice.stream = null;
+  }
+  if (voice.rafId) {
+    cancelAnimationFrame(voice.rafId);
+    voice.rafId = null;
+  }
+  if (voice.timerId) {
+    clearInterval(voice.timerId);
+    voice.timerId = null;
+  }
+  if (voice.audioCtx) {
+    try {
+      voice.audioCtx.close();
+    } catch {
+      /* no-op */
+    }
+    voice.audioCtx = null;
+  }
+  voice.analyser = null;
+  voice.source = null;
+}
+
+function voiceReset() {
+  stopVoiceStreams();
+  voice.chunks = [];
+  voice.recorder = null;
+  voice.state = "idle";
+  voice.target = null;
+  voice.cancelled = false;
+  renderVoiceUI();
+}
+
+function renderVoiceBar() {
+  if (voice.state === "recording") {
+    const doneLabel = voiceAutoSend() ? "Transcribe & Send" : "🎙 Done";
+    const bars = Array.from({ length: 16 }, () => '<span class="voice-bar"></span>').join("");
+    return `
+      <div class="voice-bar-card recording">
+        <span class="voice-rec-dot"></span>
+        <span class="voice-elapsed" id="voice-elapsed">0:00</span>
+        <div class="voice-meter">${bars}</div>
+        <button type="button" class="btn ghost small" data-action="voice-cancel">Cancel</button>
+        <button type="button" class="btn primary small" data-action="voice-done">${doneLabel}</button>
+      </div>`;
+  }
+  if (voice.state === "transcribing") {
+    return `<div class="voice-bar-card transcribing"><span class="spinner"></span><span>Transcribing voice…</span></div>`;
+  }
+  if (voice.state === "requesting") {
+    return `<div class="voice-bar-card requesting"><span class="spinner"></span><span>Requesting microphone…</span></div>`;
+  }
+  return "";
+}
+
+function updateVoiceMicButton() {
+  const btn = $("#voice-mic-btn");
+  if (!btn) return;
+  const on = sttEnabled();
+  btn.classList.toggle("stt-disabled", !on);
+  btn.classList.toggle("recording", voice.state === "recording");
+  btn.classList.toggle("transcribing", voice.state === "transcribing");
+  btn.classList.toggle("requesting", voice.state === "requesting");
+  btn.disabled = voice.state === "transcribing" || voice.state === "requesting";
+  btn.textContent = voice.state === "recording" ? "⏹" : "🎙";
+}
+
+function renderVoiceUI() {
+  const slot = $("#voice-bar-slot");
+  if (slot) slot.innerHTML = renderVoiceBar();
+  updateVoiceMicButton();
+}
+
+function updateVoiceAutoSendButton() {
+  $$(".voice-auto").forEach((b) => b.classList.toggle("active", voiceAutoSend()));
+}
+
+function toggleVoice(target) {
+  if (voice.state === "recording") {
+    finishVoice(true);
+    return;
+  }
+  if (voice.state === "transcribing" || voice.state === "requesting") return;
+  const bot = selectedBot();
+  if (!bot) return;
+  startVoice(target || { kind: "composer", botId: bot.id });
+}
+
+async function startVoice(target) {
+  if (!sttEnabled()) {
+    toast("Voice transcription is not configured — run 'just transcribe-up' and set RATCHET_STT_BASE_URL", "error");
+    return;
+  }
+  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) {
+    toast("Microphone access requires HTTPS or localhost", "error");
+    return;
+  }
+  voice.target = target;
+  voice.chunks = [];
+  voice.cancelled = false;
+  voice.state = "requesting";
+  renderVoiceUI();
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch {
+    voiceReset();
+    toast("Microphone access was denied or is unavailable", "error");
+    return;
+  }
+  if (voice.cancelled) {
+    stream.getTracks().forEach((t) => t.stop());
+    voiceReset();
+    return;
+  }
+  voice.stream = stream;
+
+  const { mimeType, ext } = pickVoiceMime();
+  voice.mimeType = mimeType;
+  voice.ext = ext;
+
+  let rec;
+  try {
+    rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+  } catch {
+    voiceReset();
+    toast("This browser could not start a voice recorder", "error");
+    return;
+  }
+  voice.recorder = rec;
+  rec.ondataavailable = (e) => {
+    if (e.data && e.data.size) voice.chunks.push(e.data);
+  };
+  rec.onstop = onRecordingStopped;
+
+  try {
+    voice.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    voice.analyser = voice.audioCtx.createAnalyser();
+    voice.analyser.fftSize = 256;
+    voice.source = voice.audioCtx.createMediaStreamSource(stream);
+    voice.source.connect(voice.analyser);
+  } catch {
+    voice.audioCtx = null;
+    voice.analyser = null;
+    voice.source = null;
+  }
+
+  try {
+    rec.start(250);
+  } catch {
+    voiceReset();
+    toast("Could not start recording", "error");
+    return;
+  }
+
+  voice.startedAt = Date.now();
+  voice.state = "recording";
+  renderVoiceUI();
+  startVoiceTimer();
+  startVoiceMeter();
+}
+
+function finishVoice(transcribe) {
+  if (voice.state === "requesting") {
+    // getUserMedia is still pending: flag the cancel and let it clean up on resolve.
+    voice.cancelled = true;
+    return;
+  }
+  if (voice.state !== "recording") return;
+  const rec = voice.recorder;
+  voice.cancelled = !transcribe;
+  stopVoiceStreams();
+  if (rec && rec.state !== "inactive") {
+    rec.stop();
+    if (transcribe) {
+      voice.state = "transcribing";
+      renderVoiceUI();
+    }
+  } else {
+    voiceReset();
+  }
+}
+
+function onRecordingStopped() {
+  const chunks = voice.chunks;
+  if (voice.cancelled) {
+    voiceReset();
+    return;
+  }
+  const blob = new Blob(chunks, { type: voice.mimeType || "audio/webm" });
+  const ext = voice.ext;
+  const target = voice.target;
+  voice.state = "transcribing";
+  renderVoiceUI();
+  transcribeBlob(blob, ext)
+    .then((text) => {
+      voiceReset();
+      if (text) handleTranscribedText(text, target);
+    })
+    .catch((e) => {
+      voiceReset();
+      toast(e.message, "error");
+    });
+}
+
+async function transcribeBlob(blob, ext) {
+  const fd = new FormData();
+  fd.append("file", blob, `voice${ext}`);
+  fd.append("transcript_mode", voice.transcriptMode || "clean");
+  if (voice.language) fd.append("language", voice.language);
+  // Do NOT set a manual Content-Type header — the browser adds the multipart boundary.
+  const res = await fetch("/api/transcribe", { method: "POST", body: fd });
+  if (!res.ok) {
+    let msg = `${res.status} ${res.statusText}`;
+    try {
+      const j = await res.json();
+      if (j && (j.error || j.message)) msg = j.error || j.message;
+    } catch {
+      /* not json */
+    }
+    throw new Error(msg);
+  }
+  const data = await res.json();
+  return data && data.text ? String(data.text) : "";
+}
+
+function startVoiceTimer() {
+  const update = () => {
+    const el = $("#voice-elapsed");
+    if (el) el.textContent = fmtVoiceElapsed(Date.now() - voice.startedAt);
+  };
+  update();
+  voice.timerId = setInterval(update, 250);
+}
+
+function startVoiceMeter() {
+  if (!voice.analyser) return;
+  const bars = $$(".voice-bar");
+  const data = new Uint8Array(voice.analyser.frequencyBinCount);
+  const tick = () => {
+    if (!voice.analyser || voice.state !== "recording") return;
+    voice.analyser.getByteFrequencyData(data);
+    const n = bars.length;
+    for (let i = 0; i < n; i++) {
+      const idx = Math.floor((i / n) * data.length);
+      const h = Math.max(8, Math.round((data[idx] / 255) * 100));
+      bars[i].style.height = `${h}%`;
+    }
+    voice.rafId = requestAnimationFrame(tick);
+  };
+  voice.rafId = requestAnimationFrame(tick);
+}
+
+function insertAtCursor(input, text) {
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  const before = input.value.slice(0, start);
+  const after = input.value.slice(end);
+  const insert = before && !/\s$/.test(before) ? " " + text : text;
+  input.value = before + insert + after;
+  const caret = start + insert.length;
+  input.setSelectionRange(caret, caret);
+}
+
+function insertIntoInterviewOther(text, interviewId, qid) {
+  const input = document.querySelector(`[data-other-input="${qid}"]`);
+  if (!input) return;
+  const cur = input.value;
+  const insert = cur && !/\s$/.test(cur) ? " " + text : text;
+  input.value = cur + insert;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
+function insertIntoInterviewNotes(text, interviewId) {
+  const ta = document.querySelector("[data-notes-input]");
+  if (!ta) return;
+  const cur = ta.value;
+  const insert = cur && !/\s$/.test(cur) ? " " + text : text;
+  ta.value = cur + insert;
+  ta.dispatchEvent(new Event("input", { bubbles: true }));
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+
+function handleTranscribedText(text, target) {
+  const t = String(text || "").trim();
+  if (!t) {
+    toast("No speech detected");
+    return;
+  }
+  const auto = voiceAutoSend();
+  if (target && target.kind === "interview-other") {
+    insertIntoInterviewOther(t, target.interviewId, target.qid);
+    return;
+  }
+  if (target && target.kind === "interview-notes") {
+    insertIntoInterviewNotes(t, target.interviewId);
+    return;
+  }
+  const botId = (target && target.botId) || (selectedBot() && selectedBot().id);
+  if (!botId) return;
+  const isCurrent = state.selectedBotId === botId;
+  const ta = isCurrent ? $("#composer-input") : null;
+  if (ta) {
+    insertAtCursor(ta, t);
+    state.composerDrafts.set(botId, ta.value);
+    autosize(ta);
+    ta.focus();
+    if (auto) submitComposer();
+  } else {
+    // The bot was switched mid-transcription: preserve the text in its draft.
+    const cur = state.composerDrafts.get(botId) || "";
+    state.composerDrafts.set(botId, cur && !/\s$/.test(cur) ? cur + " " + t : cur + t);
+  }
+}
+
+window.addEventListener("beforeunload", () => {
+  if (voice.stream) voice.stream.getTracks().forEach((t) => t.stop());
+});
+
+// ---------------------------------------------------------------------------
 // 7. Drawing & annotation studio (pure HTML5 canvas)
 // ---------------------------------------------------------------------------
 
@@ -1304,6 +1707,7 @@ const draw = {
   color: "#f8fafc",
   width: 3,
   bg: "dark",
+  showGrid: true,
   text: "",
   actions: [],
   undone: [],
@@ -1316,6 +1720,7 @@ function openDrawStudio(opts = {}) {
   draw.color = "#f8fafc";
   draw.width = 3;
   draw.bg = "dark";
+  draw.showGrid = true;
   draw.text = "";
   draw.actions = [];
   draw.undone = [];
@@ -1407,12 +1812,16 @@ function renderDrawToolbar() {
     <div class="draw-divider"></div>
     <div class="draw-widths">${widths}</div>
     <div class="draw-divider"></div>
-    <div class="draw-bgs">${bgs}</div>`;
+    <div class="draw-bgs">${bgs}</div>
+    <button type="button" class="draw-bg draw-grid ${draw.showGrid ? "active" : ""}" data-action="draw-grid" title="Toggle blueprint grid (screen-only guide)">⊞ Grid</button>`;
 }
 
 function drawPaintBase() {
   const c = draw.baseCtx;
   c.clearRect(0, 0, DRAW_W, DRAW_H);
+  // The base layer holds ONLY the clean solid background + any loaded image.
+  // The blueprint grid is a screen-only guide (drawn in drawRender), so it is
+  // never baked into exported/attached PNGs.
   if (draw.bg === "white") {
     c.fillStyle = "#ffffff";
     c.fillRect(0, 0, DRAW_W, DRAW_H);
@@ -1422,23 +1831,28 @@ function drawPaintBase() {
   } else {
     c.fillStyle = "#10141d";
     c.fillRect(0, 0, DRAW_W, DRAW_H);
-    c.strokeStyle = "rgba(139,152,171,0.12)";
-    c.lineWidth = 1;
-    const step = 32;
-    for (let x = step; x < DRAW_W; x += step) {
-      c.beginPath();
-      c.moveTo(x, 0);
-      c.lineTo(x, DRAW_H);
-      c.stroke();
-    }
-    for (let y = step; y < DRAW_H; y += step) {
-      c.beginPath();
-      c.moveTo(0, y);
-      c.lineTo(DRAW_W, y);
-      c.stroke();
-    }
   }
   if (draw.image) drawFitImageToBase();
+}
+
+function drawGrid(c) {
+  c.save();
+  c.strokeStyle = "rgba(139,152,171,0.12)";
+  c.lineWidth = 1;
+  const step = 32;
+  for (let x = step; x < DRAW_W; x += step) {
+    c.beginPath();
+    c.moveTo(x, 0);
+    c.lineTo(x, DRAW_H);
+    c.stroke();
+  }
+  for (let y = step; y < DRAW_H; y += step) {
+    c.beginPath();
+    c.moveTo(0, y);
+    c.lineTo(DRAW_W, y);
+    c.stroke();
+  }
+  c.restore();
 }
 
 function drawFitImageToBase() {
@@ -1456,7 +1870,19 @@ function drawFitImageToBase() {
 function drawRender() {
   draw.ctx.clearRect(0, 0, DRAW_W, DRAW_H);
   draw.ctx.drawImage(draw.base, 0, 0);
+  if (draw.showGrid && draw.bg === "dark") drawGrid(draw.ctx);
   draw.ctx.drawImage(draw.stroke, 0, 0);
+}
+
+// Composites base + strokes (no screen-only grid) for clean PNG export.
+function exportDrawCanvas() {
+  const out = document.createElement("canvas");
+  out.width = DRAW_W;
+  out.height = DRAW_H;
+  const ctx = out.getContext("2d");
+  ctx.drawImage(draw.base, 0, 0);
+  ctx.drawImage(draw.stroke, 0, 0);
+  return out.toDataURL("image/png");
 }
 
 function drawRebuildStrokes() {
@@ -1654,7 +2080,7 @@ function updateDrawColorActive() {
 
 function drawDownload() {
   const a = document.createElement("a");
-  a.href = draw.canvas.toDataURL("image/png");
+  a.href = exportDrawCanvas();
   a.download = `sketch-${Date.now()}.png`;
   a.click();
 }
@@ -1667,7 +2093,7 @@ async function drawAttach() {
     return;
   }
   try {
-    const dataURL = draw.canvas.toDataURL("image/png");
+    const dataURL = exportDrawCanvas();
     const res = await uploadMedia(pod, dataURL, `sketch-${Date.now()}.png`);
     getAttachments(bot.id).push(res);
     closeModal();
@@ -1805,18 +2231,27 @@ function renderInterviewOption(p, q, qd, opt, i) {
 function renderInterviewOther(p, q, qd) {
   const isCheck = q.multi_select;
   const glyph = qd.useOther ? (isCheck ? "☑" : "◉") : isCheck ? "☐" : "○";
+  const mic = sttEnabled()
+    ? `<button type="button" class="icon-btn interview-other-mic" data-action="voice-interview-other" data-interview-id="${escAttr(p.id)}" data-qid="${escAttr(q.id)}" title="Dictate your answer">🎙</button>`
+    : "";
   return `
     <div class="interview-option other ${qd.useOther ? "selected" : ""}" data-action="interview-other" data-interview-id="${escAttr(p.id)}" data-qid="${escAttr(q.id)}" role="option">
       <span class="opt-indicator ${isCheck ? "check" : "radio"}">${glyph}</span>
       <span class="opt-key">✎</span>
       <span class="opt-label">Other / Custom…</span>
       <input class="opt-other-input" type="text" data-other-input="${escAttr(q.id)}" placeholder="${escAttr(q.placeholder || "Type your own answer…")}" value="${escAttr(qd.other)}" />
+      ${mic}
     </div>`;
 }
 
 function renderInterviewFooter(p, d, step, n, viewAll, answeredCount) {
   const notesToggle = `<button type="button" class="btn ghost small" data-action="interview-notes-toggle" data-interview-id="${escAttr(p.id)}">${d.notesOpen ? "– Notes" : "+ Add notes"}</button>`;
-  const notes = d.notesOpen ? `<div class="interview-notes"><textarea data-notes-input rows="2" placeholder="Anything else the bot should know…">${esc(d.notes)}</textarea></div>` : "";
+  const notesMic = sttEnabled()
+    ? `<button type="button" class="icon-btn interview-mic" data-action="voice-interview-notes" data-interview-id="${escAttr(p.id)}" title="Dictate notes">🎙</button>`
+    : "";
+  const notes = d.notesOpen
+    ? `<div class="interview-notes"><div class="interview-notes-row"><textarea data-notes-input rows="2" placeholder="Anything else the bot should know…">${esc(d.notes)}</textarea>${notesMic}</div></div>`
+    : "";
   const skip = `<button type="button" class="btn ghost small" data-action="interview-skip" data-interview-id="${escAttr(p.id)}">Skip</button>`;
   const submitLabel = n === 1 ? "Submit Answer" : `Submit Answers (${answeredCount}/${n})`;
   const submit = `<button type="button" class="btn primary" data-action="interview-submit" data-interview-id="${escAttr(p.id)}" ${d.submitting ? "disabled" : ""}>${d.submitting ? `<span class="spinner"></span> Submitting…` : submitLabel}</button>`;
@@ -2450,6 +2885,7 @@ function captureComposerDraft() {
 
 function selectBot(botId) {
   if (state.selectedBotId === botId) return;
+  if (voice.state !== "idle") finishVoice(false);
   captureComposerDraft();
   state.selectedBotId = botId;
   state.streaming = null;
@@ -3109,6 +3545,26 @@ document.addEventListener("click", (e) => {
     case "start-interview":
       startInterview();
       break;
+    case "voice-toggle":
+      toggleVoice();
+      break;
+    case "voice-auto-send":
+      setVoiceAutoSend(!voiceAutoSend());
+      updateVoiceAutoSendButton();
+      renderVoiceUI();
+      break;
+    case "voice-cancel":
+      finishVoice(false);
+      break;
+    case "voice-done":
+      finishVoice(true);
+      break;
+    case "voice-interview-other":
+      toggleVoice({ kind: "interview-other", interviewId: el.dataset.interviewId, qid: el.dataset.qid });
+      break;
+    case "voice-interview-notes":
+      toggleVoice({ kind: "interview-notes", interviewId: el.dataset.interviewId });
+      break;
     case "annotate-attachment": {
       const bot = selectedBot();
       const atts = getAttachments(bot.id);
@@ -3199,11 +3655,16 @@ document.addEventListener("click", (e) => {
     }
     case "draw-bg": {
       draw.bg = el.dataset.bg;
-      $$(".draw-bg", $("#modal-root")).forEach((b) => b.classList.toggle("active", b === el));
+      $$(".draw-bg:not(.draw-grid)", $("#modal-root")).forEach((b) => b.classList.toggle("active", b === el));
       drawPaintBase();
       drawRender();
       break;
     }
+    case "draw-grid":
+      draw.showGrid = !draw.showGrid;
+      $$(".draw-grid", $("#modal-root")).forEach((b) => b.classList.toggle("active", draw.showGrid));
+      drawRender();
+      break;
     case "draw-load-image": {
       const fi = $("#draw-file");
       if (fi) fi.click();
@@ -3240,6 +3701,27 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     toggleSidebar();
     return;
+  }
+  // Voice recording: Alt+M / Ctrl+Shift+M toggle, Enter to finish, Esc to cancel.
+  const isM = e.code === "KeyM";
+  const altM = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && isM;
+  const ctrlShiftM = e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && isM;
+  if ((altM || ctrlShiftM) && selectedBot()) {
+    e.preventDefault();
+    toggleVoice();
+    return;
+  }
+  if (voice.state === "recording") {
+    if (e.key === "Enter" && !(e.target && (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT"))) {
+      e.preventDefault();
+      finishVoice(true);
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      finishVoice(false);
+      return;
+    }
   }
   if ($("#draw-canvas")) {
     if (mod && e.shiftKey && (e.key === "z" || e.key === "Z")) {

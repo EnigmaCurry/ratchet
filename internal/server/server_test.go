@@ -8,6 +8,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -464,5 +466,168 @@ func TestInterviewReplyAndMediaEndpoints(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for traversal filename, got %d", rec.Code)
+	}
+}
+
+// fakeTranscriber is a minimal model.Transcriber for the transcribe endpoint.
+type fakeTranscriber struct {
+	enabled bool
+	model   string
+	resp    model.TranscribeResponse
+	err     error
+	lastReq model.TranscribeRequest
+}
+
+func (f *fakeTranscriber) Enabled() bool { return f.enabled }
+func (f *fakeTranscriber) Model() string { return f.model }
+func (f *fakeTranscriber) Transcribe(_ context.Context, req model.TranscribeRequest) (model.TranscribeResponse, error) {
+	f.lastReq = req
+	return f.resp, f.err
+}
+
+// fakeLogs is a minimal model.LogStore.
+type fakeLogs struct {
+	mu      sync.Mutex
+	entries []model.LogEntry
+}
+
+func (f *fakeLogs) Record(e model.LogEntry) model.LogEntry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries = append(f.entries, e)
+	return e
+}
+func (f *fakeLogs) List() []model.LogEntry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]model.LogEntry, len(f.entries))
+	copy(out, f.entries)
+	return out
+}
+func (f *fakeLogs) Clear() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries = nil
+}
+
+func newTranscribeServer(tr model.Transcriber, logs model.LogStore) *server.Server {
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	return server.New(server.Deps{
+		Cfg:             cfg,
+		Transcriber:     tr,
+		Logs:            logs,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+}
+
+func TestTranscribeEndpoint(t *testing.T) {
+	ft := &fakeTranscriber{
+		enabled: true,
+		model:   "CohereLabs/cohere-transcribe-2.0",
+		resp:    model.TranscribeResponse{Text: "hello there", Language: "en", Model: "CohereLabs/cohere-transcribe-2.0"},
+	}
+	logs := &fakeLogs{}
+	srv := newTranscribeServer(ft, logs)
+
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// 1. /api/me reports stt_enabled + stt_model.
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/me expected 200, got %d", rec.Code)
+	}
+	var me model.MeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatalf("decode me: %v", err)
+	}
+	if !me.STTEnabled || me.STTModel != "CohereLabs/cohere-transcribe-2.0" {
+		t.Fatalf("unexpected STT in me response: %+v", me)
+	}
+
+	// 2. Multipart upload succeeds.
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("file", "clip.webm")
+	_, _ = fw.Write([]byte("AUDIO-BYTES"))
+	_ = mw.WriteField("language", "en")
+	_ = mw.WriteField("transcript_mode", "clean")
+	_ = mw.Close()
+	req = httptest.NewRequest(http.MethodPost, "/api/transcribe", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("multipart transcribe expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp model.TranscribeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode transcribe response: %v", err)
+	}
+	if resp.Text != "hello there" {
+		t.Fatalf("text = %q", resp.Text)
+	}
+	if string(ft.lastReq.Audio) != "AUDIO-BYTES" || ft.lastReq.Language != "en" || ft.lastReq.Filename != "clip.webm" {
+		t.Fatalf("unexpected transcribe request: %+v", ft.lastReq)
+	}
+
+	// 3. JSON base64 upload succeeds.
+	jsonBody := `{"audio_base64":"` + base64.StdEncoding.EncodeToString([]byte("AUDIO2")) + `","filename":"x.webm","language":"fr","transcript_mode":"verbatim"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/transcribe", strings.NewReader(jsonBody))
+	req.Header.Set("Content-Type", "application/json")
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("json transcribe expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if string(ft.lastReq.Audio) != "AUDIO2" || ft.lastReq.Language != "fr" || ft.lastReq.TranscriptMode != "verbatim" {
+		t.Fatalf("unexpected JSON transcribe request: %+v", ft.lastReq)
+	}
+}
+
+func TestTranscribeDisabled(t *testing.T) {
+	srv := newTranscribeServer(nil, nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/transcribe", strings.NewReader("x"))
+	req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "voice transcription is not configured") {
+		t.Fatalf("unexpected 503 body: %s", rec.Body.String())
+	}
+}
+
+func TestTranscribeUpstreamFailureLogsAnd502(t *testing.T) {
+	ft := &fakeTranscriber{enabled: true, err: fmt.Errorf("upstream boom")}
+	logs := &fakeLogs{}
+	srv := newTranscribeServer(ft, logs)
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("file", "clip.webm")
+	_, _ = fw.Write([]byte("AUDIO"))
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/api/transcribe", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "upstream boom") {
+		t.Fatalf("502 body missing error detail: %s", rec.Body.String())
+	}
+	entries := logs.List()
+	if len(entries) != 1 || entries[0].Source != "stt" || entries[0].Level != "error" || !strings.Contains(entries[0].Details, "upstream boom") {
+		t.Fatalf("unexpected log entries: %+v", entries)
 	}
 }

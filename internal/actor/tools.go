@@ -178,11 +178,25 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 	}
 }
 
+func (e *Engine) ensureMediaSynced(tc toolCtx) {
+	if len(tc.pendingMedia) == 0 {
+		return
+	}
+	if tc.mediaSynced != nil && *tc.mediaSynced {
+		return
+	}
+	e.syncPodMediaToSandbox(tc.ctx, tc.pod, tc.bot, tc.pendingMedia)
+	if tc.mediaSynced != nil {
+		*tc.mediaSynced = true
+	}
+}
+
 func (e *Engine) toolBash(tc toolCtx, args map[string]any) (string, error) {
 	command := strArg(args, "command")
 	if strings.TrimSpace(command) == "" {
 		return "", fmt.Errorf("command is required")
 	}
+	e.ensureMediaSynced(tc)
 	res, err := e.deps.Sandbox.RunBash(tc.ctx, model.BashRequest{
 		Pod:          tc.pod,
 		BotID:        tc.bot.ID,
@@ -226,6 +240,9 @@ func (e *Engine) toolReadFile(tc toolCtx, args map[string]any) (string, error) {
 			return "", fmt.Errorf("blob access denied: blob belongs to pod %q, not %q", blobPodID, tc.pod.ID)
 		}
 		return e.readBlob(tc.pod.ID, blobID, start, end)
+	}
+	if strings.HasPrefix(path, "/workspace/uploads/") {
+		e.ensureMediaSynced(tc)
 	}
 	return e.deps.Sandbox.ReadFile(tc.ctx, tc.pod, path, start, end)
 }

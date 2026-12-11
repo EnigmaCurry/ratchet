@@ -1,0 +1,131 @@
+package actor
+
+import (
+	"context"
+	"encoding/base64"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+const maxVisionImagesPerPrompt = 4
+
+var podMediaURLPattern = regexp.MustCompile(`/api/pods/([a-zA-Z0-9_-]+)/media/([a-zA-Z0-9._-]+)`)
+
+type podMediaFile struct {
+	Filename string
+	Data     []byte
+}
+
+func (e *Engine) mediaBaseDir() string {
+	if e.deps.Cfg.DataDir != "" {
+		return e.deps.Cfg.DataDir
+	}
+	return os.TempDir()
+}
+
+func visionMIME(filename string) string {
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	default:
+		return ""
+	}
+}
+
+// enrichMessagesWithPodMedia inspects user ChatMessages (newest first) for
+// Pod-scoped /api/pods/<podID>/media/<filename> references, attaches up to
+// maxVisionImagesPerPrompt base64 data URLs to ChatMessage.ImageURLs so
+// multimodal vision models see drawings/screenshots directly, and collects the
+// raw files so sandbox tools can lazily sync /workspace/uploads/<filename> even
+// if the Pod container was reaped when the user uploaded the image.
+func (e *Engine) enrichMessagesWithPodMedia(pod model.Pod, msgs []model.ChatMessage) ([]model.ChatMessage, []podMediaFile) {
+	if len(msgs) == 0 || pod.ID == "" {
+		return msgs, nil
+	}
+	baseDir := e.mediaBaseDir()
+	seenFiles := make(map[string]bool)
+	var files []podMediaFile
+	visionBudget := maxVisionImagesPerPrompt
+
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != "user" || !strings.Contains(msgs[i].Content, "/api/pods/") {
+			continue
+		}
+		matches := podMediaURLPattern.FindAllStringSubmatch(msgs[i].Content, -1)
+		if len(matches) == 0 {
+			continue
+		}
+		var msgImages []string
+		var wsHints []string
+		seenInMsg := make(map[string]bool)
+		for _, m := range matches {
+			refPodID, filename := m[1], m[2]
+			if refPodID != pod.ID || filename == "" || strings.Contains(filename, "..") || seenInMsg[filename] {
+				continue
+			}
+			seenInMsg[filename] = true
+			raw, err := os.ReadFile(filepath.Join(baseDir, "media", pod.ID, filename))
+			if err != nil || len(raw) == 0 {
+				continue
+			}
+			if !seenFiles[filename] {
+				seenFiles[filename] = true
+				files = append(files, podMediaFile{Filename: filename, Data: raw})
+			}
+			wsPath := "/workspace/uploads/" + filename
+			if !strings.Contains(msgs[i].Content, wsPath) {
+				wsHints = append(wsHints, "[Attached image synced in sandbox at "+wsPath+"]")
+			}
+			if mime := visionMIME(filename); mime != "" && visionBudget > 0 {
+				visionBudget--
+				dataURL := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(raw)
+				msgImages = append(msgImages, dataURL)
+			}
+		}
+		if len(wsHints) > 0 {
+			msgs[i].Content += "\n" + strings.Join(wsHints, "\n")
+		}
+		if len(msgImages) > 0 {
+			msgs[i].ImageURLs = msgImages
+		}
+	}
+	return msgs, files
+}
+
+// syncPodMediaToSandbox ensures every media file referenced in the active turn
+// is present under /workspace/uploads/ inside the Pod container before a
+// sandbox tool (bash / read_file) executes.
+func (e *Engine) syncPodMediaToSandbox(ctx context.Context, pod model.Pod, bot model.Bot, files []podMediaFile) {
+	if len(files) == 0 || e.deps.Sandbox == nil {
+		return
+	}
+	booted := false
+	for _, f := range files {
+		dest := "/workspace/uploads/" + f.Filename
+		active, err := e.deps.Sandbox.WriteFileBytesIfActive(ctx, pod, dest, f.Data)
+		if err == nil && active {
+			continue
+		}
+		if !booted {
+			booted = true
+			_, _ = e.deps.Sandbox.RunBash(ctx, model.BashRequest{
+				Pod:         pod,
+				BotID:       bot.ID,
+				BotName:     bot.Name,
+				Command:     "mkdir -p /workspace/uploads",
+				WaitSeconds: 30,
+			})
+			_, _ = e.deps.Sandbox.WriteFileBytesIfActive(ctx, pod, dest, f.Data)
+		}
+	}
+}

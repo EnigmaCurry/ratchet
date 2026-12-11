@@ -299,9 +299,12 @@ type ToolFunctionSchema struct {
 }
 
 // ChatMessage is an OpenAI-compatible chat message sent to bifrost.
+// When ImageURLs is non-empty, the LLM client serializes `content` as an
+// OpenAI multimodal array of `text` + `image_url` parts.
 type ChatMessage struct {
 	Role             string     `json:"role"`
 	Content          string     `json:"content"`
+	ImageURLs        []string   `json:"-"`
 	ReasoningContent string     `json:"reasoning_content,omitempty"`
 	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string     `json:"tool_call_id,omitempty"`

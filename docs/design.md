@@ -16,6 +16,7 @@ Ratchet is an always-on, self-hosted multi-bot agent platform modeled after Grok
 | **Web Research** | **Core bot capability:** `web_fetch` reads and converts web pages to clean Markdown/text (with automatic blob spilling), and `web_search` delegates to a self-hosted **`d.rymcg.tech` SearXNG** instance when configured (or can be extended/replaced via user-installed skills). |
 | **Extensible Skills** | **User-installable `SKILL.md` packages** (following the standard `skills/<name>/SKILL.md` convention with progressive disclosure), installable globally (`/data/skills`), per Pod (`/workspace/skills`), or per Bot (`/workspace/bots/<name>/skills`). |
 | **Model Backend** | Token-authenticated OpenAI-compatible API targeting **`Qwen4-35B-A3B` via `llama.cpp` behind `bifrost`** (`Authorization: Bearer <token>`), including a global local-GPU slot scheduler across all pods, `reasoning_content` handling, GBNF-safe tool schemas, and KV-cache-preserving compaction. |
+| **Voice Input (STT)** | **Server-side speech-to-text via [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)** (`deploy/transcribe/` Transformers + FastAPI `/v1/audio/transcriptions` container on `mrfusion-docker-nvidia`, `transcript_mode="clean"` dictation, ~4.5 GB BF16 VRAM with optional idle auto-unload, reachable over `http(s)://` or `ssh://` via Ratchet's `POST /api/transcribe` proxy). |
 
 ---
 
@@ -46,6 +47,7 @@ flowchart LR
 
     subgraph External["d.rymcg.tech & Cloud"]
         LLM["bifrost (Bearer-Token OpenAI API -> Qwen4-35B-A3B / llama.cpp)"]
+        STT["cohere-transcribe-2.0 (/v1/audio/transcriptions on mrfusion-docker-nvidia)"]
         SXNG["SearXNG (optional web_search backend)"]
         DO["DigitalOcean API & Droplets (doctl / ssh / drtctl)"]
     end
@@ -59,6 +61,7 @@ flowchart LR
     SBA --> WSA
     SBB --> WSB
     CP --> LLM
+    CP -. "POST /v1/audio/transcriptions (HTTP or SSH)" .-> STT
     CP -. "JSON search API (if configured)" .-> SXNG
     SBA --> DO
 ```
@@ -254,7 +257,11 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
 ### 6.3 Interactive Interviews (`ask_questions`) & Visual Media
 - **Durable Zero-Cost Turn Suspension (`ask_questions`):** When a bot calls `ask_questions` (either with flat `question` + `options` for a quick multiple-choice prompt or `questions_json` for a multi-step interview), the normalized `InterviewPrompt` JSON is persisted as an `interview_prompt` tool message and the turn exits cleanly into the durable `waiting_input` state—releasing the LLM slot and Pod VM hold so an unanswered question consumes zero compute and survives Control Plane restarts.
 - **Structured Resume (`POST /api/bots/{botID}/interview-reply`):** Submitting the interactive card delivers an `<event type="interview_response" interview_id="...">` Markdown summary at `PriorityUI`, immediately waking the bot to continue with the user's choices.
-- **Diagrams, Vector Drawings & Pod Images:** Bots can emit ` ```mermaid ` diagrams, ` ```svg ` vector drawings/charts/schematics, or generate `.png`/`.svg`/`.webp`/`.jpg` files inside `/workspace/...` (served authenticated and Pod-isolated via `GET /api/pods/{podID}/files?path=/workspace/...` with strict `nosniff` and SVG `Content-Security-Policy` headers). Users can also sketch or annotate images directly in the browser and attach them via `POST /api/pods/{podID}/media` (stored under `/data/media/<pod_id>/` and mirrored to `/workspace/uploads/` when the Pod container is active).
+- **Diagrams, Vector Drawings & Pod Images:** Bots can emit ` ```mermaid ` diagrams, ` ```svg ` vector drawings/charts/schematics, or generate `.png`/`.svg`/`.webp`/`.jpg` files inside `/workspace/...` (served authenticated and Pod-isolated via `GET /api/pods/{podID}/files?path=/workspace/...` with strict `nosniff` and SVG `Content-Security-Policy` headers). Users can also sketch or annotate images directly in the browser (with a screen-only guide grid never baked into exported PNGs) and attach them via `POST /api/pods/{podID}/media`: attached images are passed directly to multimodal models as OpenAI `image_url` base64 parts (with automatic text-only fallback if `--mmproj` is absent) and lazily synced into `/workspace/uploads/` even if the Pod container was reaped at upload time.
+
+### 6.4 Server-Side Voice Transcription (`CohereLabs/cohere-transcribe-2.0`)
+- **Transformers FastAPI Sidecar (`deploy/transcribe/`):** Runs [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (or `cohere-transcribe-2.0-nano`) on `mrfusion-docker-nvidia` (`just transcribe-up`), exposing an OpenAI-compatible `POST /v1/audio/transcriptions` endpoint. Uses `ffmpeg` in-memory resampling to 16 kHz mono float32, `transcript_mode="clean"` (removing spoken fillers like `"uh"` for crisp prompt dictation), `audio_chunk_index` rejoining for >35 s monologues, ~4.5 GB BF16 VRAM footprint alongside `Qwen4-35B-A3B`, and optional `COHERE_ASR_IDLE_UNLOAD_SECONDS` auto-unload.
+- **Control Plane Proxy (`POST /api/transcribe`):** Configured via `RATCHET_STT_BASE_URL` (supporting `http://`, `https://`, and zero-firewall `ssh://mrfusion-docker-nvidia:8091/v1` via OpenSSH `-W` stdio forwarding), `RATCHET_STT_MODEL`, `RATCHET_STT_LANGUAGE`, and `RATCHET_STT_TRANSCRIPT_MODE`.
 
 ---
 
@@ -297,6 +304,7 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
   - **Turn-Grouped Activity Strips:** Consecutive intermediate `Thinking` (`reasoning_content`) and `Tool` call/result rows collapse into a single compact `⚡ N steps` accordion above the final editorial reply.
   - **Full GFM Markdown, Mermaid & Vector/Image Rendering:** Bundled offline `marked` + `mermaid` rendering GFM tables, task lists, GitHub callout alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`), syntax-labeled code blocks with one-click copy, interactive ` ```mermaid ` and sanitized ` ```svg ` visual cards (diagram/source toggle, zoom lightbox, SVG download), and Pod `/workspace/...` images with zoom and one-click annotation.
   - **HTML5 Canvas Drawing & Annotation Studio (`✏️ Draw`):** Built-in browser canvas for freehand pen, highlighter, arrows, lines, shapes, text labels, and screenshot/diagram annotation, plus clipboard paste and drag-and-drop image attachments.
+  - **Server-Side Voice Prompt Dictation (`🎙` / `Alt+M`):** Browser `MediaRecorder` + live Web Audio waveform bar posts recorded audio to `POST /api/transcribe` (backed by `CohereLabs/cohere-transcribe-2.0` with `transcript_mode="clean"`), inserting clean prose at the composer cursor (or inside an active Interview `Other…` answer) for review and multi-take dictation, with an optional hands-free `⚡ Auto-send` toggle.
   - **Interactive Multiple-Choice & Interview Wizard:** Inline single-question radio/checkbox cards and multi-step `Question X of N` interview steppers (with `Recommended` badges, custom `Other…` inputs, notes, and a `🎯 Interview me` / `/interview` composer trigger), plus live SSE token streaming, expandable compaction checkpoint dividers, and a `■ Stop` button.
 
 ### Benchmark Test Case: `d-rymcg-infra` Pod Running `drtctl`
@@ -318,3 +326,9 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
 3. **Slice 3 — Pod-Scoped Actor Runner, Tools, Web Research, Skills & Webhooks:** Per-bot event loop, mid-turn mailbox delivery, 11 GBNF-safe tools with strict `pod_id` isolation (including SearXNG `web_search` + readability `web_fetch`), layered `SKILL.md` discovery & Git installer, intra-pod `send_bot_message` + restart-latched privileged-Pod cross-pod ACLs + loop breaker, webhooks, and cron/timers.
 4. **Slice 4 — Two-Tier Compaction:** Pod-scoped >12 KB blob spilling (shell output + `web_fetch`) + 75%/35% watermark structured compactor + `search_transcript`.
 5. **Slice 5 — Pod-Grouped Web UI & `d.rymcg.tech` Packaging:** Pod-grouped sidebar with per-pod VM pills, live SSE chat timeline, Pod/Bot/Skills/Webhook modals, and production `docker-compose.yml` with Traefik labels (`oauth2-proxy` ForwardAuth on `/` & `/api/*`, bypass router on `/api/webhooks/*`, optional SearXNG network link).
+
+### `d.rymcg.tech`-Style `Justfile` Deployment Workflow
+Ratchet mirrors the `d.rymcg.tech` operator lifecycle using `Justfile` (automatically loading `.env` via `set dotenv-load := true`):
+- **`just config`** (`scripts/config.sh`): Interactive `.env` wizard (defaulting to the active `docker context`, e.g. `mrfusion-docker-nvidia`, and preserving prior values/secrets on re-run) configuring `RATCHET_DOCKER_CONTEXT`, `RATCHET_PROJECT_NAME`, `RATCHET_TRAEFIK_HOST`, `RATCHET_TRAEFIK_AUTH_MIDDLEWARE`, `RATCHET_LLM_*`, optional GPU `RATCHET_ENABLE_TRANSCRIBE` (`CohereLabs/cohere-transcribe-2.0`), `RATCHET_SEARXNG_URL`, and `RATCHET_INSTANCE_PROTECTION` (plus `just config-dist`, `just config-edit`, and `just config-render`).
+- **`just install`** (`scripts/deploy.sh`): Builds `ratchet-sandbox:latest`, the Control Plane image, and (when `RATCHET_ENABLE_TRANSCRIBE=true`) the GPU `transcribe` profile directly on the configured Docker context and brings up the stack behind Traefik.
+- **Lifecycle Targets:** `just start`, `just stop`, `just restart`, `just status` / `just ps`, `just logs`, `just open`, `just uninstall` (removes containers while keeping `ratchet-data`, `ratchet-hf-cache`, and `ratchet-ws-*` volumes intact), `just reinstall`, and `just destroy` (confirmation-gated volume teardown, guarded by `RATCHET_INSTANCE_PROTECTION`).

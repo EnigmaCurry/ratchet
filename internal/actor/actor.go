@@ -137,6 +137,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	}
 	recent, _ := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, afterSeq)
 	chatMsgs := e.deps.Compactor.BuildPromptMessages(systemPrefix, checkpoint, recent)
+	var turnMedia []podMediaFile
+	chatMsgs, turnMedia = e.enrichMessagesWithPodMedia(pod, chatMsgs)
+	mediaSynced := false
 
 	priority := priorityForEventType(ev.EventType)
 	suspendedForInterview := false
@@ -230,7 +233,16 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		})
 
 		// Execute every tool call, then inject any mid-turn mailbox arrivals.
-		tc := toolCtx{engine: e, ctx: turnCtx, pod: pod, bot: bot, chainID: ev.ChainID, hop: ev.HopCount}
+		tc := toolCtx{
+			engine:       e,
+			ctx:          turnCtx,
+			pod:          pod,
+			bot:          bot,
+			chainID:      ev.ChainID,
+			hop:          ev.HopCount,
+			pendingMedia: turnMedia,
+			mediaSynced:  &mediaSynced,
+		}
 		for _, call := range resp.ToolCalls {
 			if turnCtx.Err() != nil {
 				return
@@ -285,7 +297,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			if len(chatMsgs) > 0 && chatMsgs[len(chatMsgs)-1].Role == "tool" {
 				chatMsgs = append(chatMsgs, model.ChatMessage{Role: "assistant", Content: "Tool execution complete; reading new event."})
 			}
-			chatMsgs = append(chatMsgs, model.ChatMessage{Role: "user", Content: p.Content})
+			injected, extraMedia := e.enrichMessagesWithPodMedia(pod, []model.ChatMessage{{Role: "user", Content: p.Content}})
+			chatMsgs = append(chatMsgs, injected...)
+			if len(extraMedia) > 0 {
+				turnMedia = append(turnMedia, extraMedia...)
+				mediaSynced = false
+			}
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, mev.ID, model.MailboxDone)
 		}
 	}
@@ -593,4 +610,9 @@ type toolCtx struct {
 	// interviewOut, when non-nil, holds the InterviewPrompt produced by a
 	// toolAskQuestions call and signals runTurn to suspend for user input.
 	interviewOut *model.InterviewPrompt
+
+	// pendingMedia holds Pod media files referenced in the conversation that
+	// should be synced into /workspace/uploads/ before sandbox tools run.
+	pendingMedia []podMediaFile
+	mediaSynced  *bool
 }

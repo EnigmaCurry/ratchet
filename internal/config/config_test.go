@@ -71,3 +71,39 @@ func TestDockerContextResolution(t *testing.T) {
 		t.Fatalf("expected DockerHost from active docker context, got %q", cfg.DockerHost)
 	}
 }
+
+func TestSTTConfigDefaultsAndBifrostTokenFallback(t *testing.T) {
+	t.Setenv("RATCHET_STT_BASE_URL", "")
+	t.Setenv("RATCHET_TRANSCRIBE_URL", "")
+	t.Setenv("RATCHET_STT_API_KEY", "")
+	t.Setenv("RATCHET_STT_MODEL", "")
+	t.Setenv("RATCHET_STT_TRANSCRIPT_MODE", "")
+
+	cfg := config.FromEnv()
+	if cfg.STTBaseURL != "" {
+		t.Fatalf("expected empty STTBaseURL by default, got %q", cfg.STTBaseURL)
+	}
+	if cfg.STTModel != "CohereLabs/cohere-transcribe-2.0" {
+		t.Fatalf("unexpected default STTModel: %q", cfg.STTModel)
+	}
+	if cfg.STTTranscriptMode != "clean" {
+		t.Fatalf("expected clean transcript mode, got %q", cfg.STTTranscriptMode)
+	}
+
+	// Sharing the Bifrost URL automatically reuses LLMAPIKey when STTAPIKey is unset.
+	t.Setenv("RATCHET_LLM_BASE_URL", "https://llm.mrfusion-nvidia.rymcg.tech/v1")
+	t.Setenv("RATCHET_LLM_API_KEY", "bf-tok")
+	t.Setenv("RATCHET_STT_BASE_URL", "https://llm.mrfusion-nvidia.rymcg.tech/v1/")
+	t.Setenv("RATCHET_STT_TRANSCRIPT_MODE", "verbatim")
+
+	cfg = config.FromEnv()
+	if cfg.STTBaseURL != "https://llm.mrfusion-nvidia.rymcg.tech/v1" {
+		t.Fatalf("unexpected STTBaseURL: %q", cfg.STTBaseURL)
+	}
+	if cfg.STTAPIKey != "bf-tok" {
+		t.Fatalf("expected STTAPIKey fallback to LLMAPIKey, got %q", cfg.STTAPIKey)
+	}
+	if cfg.STTTranscriptMode != "verbatim" {
+		t.Fatalf("expected verbatim transcript mode, got %q", cfg.STTTranscriptMode)
+	}
+}

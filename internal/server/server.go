@@ -39,6 +39,7 @@ type Deps struct {
 	Hub             model.EventBroadcaster
 	Logs            model.LogStore
 	Actor           ActorService
+	Transcriber     model.Transcriber
 	SearXNGEnabled  bool
 	AuthMiddleware  func(http.Handler) http.Handler
 	UserFromContext func(context.Context) string
@@ -83,6 +84,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/events", s.handleSSE)
 	authed.HandleFunc("GET /api/logs", s.handleListLogs)
 	authed.HandleFunc("DELETE /api/logs", s.handleClearLogs)
+	authed.HandleFunc("POST /api/transcribe", s.handleTranscribe)
 
 	// Pods
 	authed.HandleFunc("GET /api/pods", s.handleListPods)
@@ -148,13 +150,109 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, model.MeResponse{
+	sttEnabled := s.deps.Transcriber != nil && s.deps.Transcriber.Enabled()
+	resp := model.MeResponse{
 		User:           s.deps.UserFromContext(r.Context()),
 		SearXNGEnabled: s.deps.SearXNGEnabled,
+		STTEnabled:     sttEnabled,
 		DefaultModel:   s.deps.Cfg.LLMDefaultModel,
 		LLMBaseURL:     s.deps.Cfg.LLMBaseURL,
 		MaxBotHops:     s.deps.Cfg.MaxBotHops,
-	})
+	}
+	if sttEnabled {
+		resp.STTModel = s.deps.Transcriber.Model()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleTranscribe accepts a recorded voice clip (multipart file or base64
+// JSON) and returns server-side transcription.
+func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Transcriber == nil || !s.deps.Transcriber.Enabled() {
+		writeError(w, http.StatusServiceUnavailable, "voice transcription is not configured (set RATCHET_STT_BASE_URL)")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
+
+	var treq model.TranscribeRequest
+	ct := r.Header.Get("Content-Type")
+	switch {
+	case strings.HasPrefix(ct, "multipart/form-data"):
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
+			return
+		}
+		file, fh, err := r.FormFile("file")
+		if err != nil {
+			file, fh, err = r.FormFile("audio")
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "missing audio file field")
+			return
+		}
+		defer file.Close()
+		audio, err := io.ReadAll(file)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "failed to read audio")
+			return
+		}
+		treq.Audio = audio
+		treq.Filename = fh.Filename
+		treq.ContentType = fh.Header.Get("Content-Type")
+		treq.Language = r.FormValue("language")
+		treq.TranscriptMode = r.FormValue("transcript_mode")
+
+	case strings.HasPrefix(ct, "application/json"):
+		var body struct {
+			DataURL        string `json:"data_url"`
+			AudioBase64    string `json:"audio_base64"`
+			Filename       string `json:"filename"`
+			Language       string `json:"language"`
+			TranscriptMode string `json:"transcript_mode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+			return
+		}
+		var audio []byte
+		var err error
+		if body.DataURL != "" {
+			b64 := body.DataURL
+			if i := strings.IndexByte(b64, ','); i >= 0 {
+				b64 = b64[i+1:]
+			}
+			audio, err = base64.StdEncoding.DecodeString(b64)
+		} else {
+			audio, err = base64.StdEncoding.DecodeString(body.AudioBase64)
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid audio base64: "+err.Error())
+			return
+		}
+		treq.Audio = audio
+		treq.Filename = body.Filename
+		treq.Language = body.Language
+		treq.TranscriptMode = body.TranscriptMode
+
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported content type (use multipart/form-data or application/json)")
+		return
+	}
+
+	resp, err := s.deps.Transcriber.Transcribe(r.Context(), treq)
+	if err != nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Record(model.LogEntry{
+				Level:   "error",
+				Source:  "stt",
+				Message: "Voice transcription failed",
+				Details: err.Error(),
+			})
+		}
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleListLogs(w http.ResponseWriter, _ *http.Request) {
@@ -679,7 +777,7 @@ func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
 		Filename:      savedName,
 		URL:           url,
 		WorkspacePath: "/workspace/uploads/" + savedName,
-		Markdown:      "![" + savedName + "](" + url + ")",
+		Markdown:      "![sketch](" + url + ")",
 	})
 }
 

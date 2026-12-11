@@ -36,6 +36,13 @@ type Config struct {
 	LLMMaxConcurrent int
 	LLMMaxTokens     int
 
+	// Speech-to-Text (optional server-side Cohere Transcribe 2.0 / OpenAI-compatible /v1/audio/transcriptions)
+	STTBaseURL        string
+	STTAPIKey         string
+	STTModel          string
+	STTLanguage       string
+	STTTranscriptMode string
+
 	// Web Research (optional d.rymcg.tech SearXNG)
 	SearXNGURL        string
 	SearXNGAuthHeader string
@@ -76,6 +83,19 @@ func FromEnv() Config {
 		[]string{"RATCHET_LLM_API_KEY_FILE", "RATCHET_BIFROST_TOKEN_FILE"},
 	)
 
+	sttBaseURL := strings.TrimRight(envStr("RATCHET_STT_BASE_URL", os.Getenv("RATCHET_TRANSCRIBE_URL")), "/")
+	sttAPIKey := loadTokenEnv(
+		[]string{"RATCHET_STT_API_KEY", "RATCHET_TRANSCRIBE_API_KEY"},
+		[]string{"RATCHET_STT_API_KEY_FILE", "RATCHET_TRANSCRIBE_API_KEY_FILE"},
+	)
+	if sttAPIKey == "" && sttBaseURL != "" && sttBaseURL == strings.TrimRight(llmBaseURL, "/") {
+		sttAPIKey = llmAPIKey
+	}
+	sttMode := strings.ToLower(envStr("RATCHET_STT_TRANSCRIPT_MODE", "clean"))
+	if sttMode != "verbatim" {
+		sttMode = "clean"
+	}
+
 	return Config{
 		ListenAddr:           envStr("RATCHET_LISTEN_ADDR", ":8080"),
 		DataDir:              dataDir,
@@ -97,6 +117,12 @@ func FromEnv() Config {
 		LLMDefaultModel:  envStr("RATCHET_LLM_DEFAULT_MODEL", "Qwen4-35B-A3B"),
 		LLMMaxConcurrent: maxConc,
 		LLMMaxTokens:     envInt("RATCHET_LLM_MAX_TOKENS", 8192),
+
+		STTBaseURL:        sttBaseURL,
+		STTAPIKey:         sttAPIKey,
+		STTModel:          envStr("RATCHET_STT_MODEL", "CohereLabs/cohere-transcribe-2.0"),
+		STTLanguage:       strings.TrimSpace(os.Getenv("RATCHET_STT_LANGUAGE")),
+		STTTranscriptMode: sttMode,
 
 		SearXNGURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_SEARXNG_URL")), "/"),
 		SearXNGAuthHeader: strings.TrimSpace(os.Getenv("RATCHET_SEARXNG_AUTH_HEADER")),
@@ -138,8 +164,9 @@ func normalizeBearerToken(raw string) string {
 	return v
 }
 
-// resolveDockerContextHost reads DOCKER_CONTEXT or ~/.docker/config.json's
-// currentContext and resolves its endpoint from ~/.docker/contexts/meta.
+// resolveDockerContextHost reads RATCHET_DOCKER_CONTEXT, DOCKER_CONTEXT, or
+// ~/.docker/config.json's currentContext and resolves its endpoint from
+// ~/.docker/contexts/meta.
 func resolveDockerContextHost() string {
 	dockerCfgDir := strings.TrimSpace(os.Getenv("DOCKER_CONFIG"))
 	if dockerCfgDir == "" {
@@ -150,7 +177,10 @@ func resolveDockerContextHost() string {
 		dockerCfgDir = filepath.Join(home, ".docker")
 	}
 
-	ctxName := strings.TrimSpace(os.Getenv("DOCKER_CONTEXT"))
+	ctxName := strings.TrimSpace(os.Getenv("RATCHET_DOCKER_CONTEXT"))
+	if ctxName == "" {
+		ctxName = strings.TrimSpace(os.Getenv("DOCKER_CONTEXT"))
+	}
 	if ctxName == "" {
 		b, err := os.ReadFile(filepath.Join(dockerCfgDir, "config.json"))
 		if err != nil {

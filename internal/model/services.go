@@ -13,6 +13,14 @@ type WebFetcher interface {
 	Fetch(ctx context.Context, rawURL, format string, maxChars, offset int) (FetchResult, error)
 }
 
+// Transcriber forwards recorded user voice clips to a server-side speech-to-text
+// backend (CohereLabs/cohere-transcribe-2.0 via /v1/audio/transcriptions).
+type Transcriber interface {
+	Enabled() bool
+	Model() string
+	Transcribe(ctx context.Context, req TranscribeRequest) (TranscribeResponse, error)
+}
+
 // SkillManager discovers layered SKILL.md files and manages Git skill repositories.
 type SkillManager interface {
 	ResolveForBot(ctx context.Context, pod Pod, bot Bot) ([]SkillMeta, error)

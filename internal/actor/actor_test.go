@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -890,5 +892,63 @@ func TestSubmitInterviewReplySkippedMarkdown(t *testing.T) {
 	got := formatInterviewReplyMarkdown(model.InterviewReplyRequest{Skipped: true, Title: "Setup"})
 	if !strings.Contains(got, "### Interview Answers: Setup") || !strings.Contains(got, "_User skipped the interview._") {
 		t.Fatalf("unexpected skipped markdown: %q", got)
+	}
+}
+
+func TestPodMediaVisionEnrichmentAndLazySandboxSync(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	dataDir := t.TempDir()
+	env.engine.deps.Cfg.DataDir = dataDir
+
+	pod := env.addPod("pod-draw", "draw")
+	bot := env.addBot("bot-vision", pod.ID, "vision")
+
+	mediaDir := filepath.Join(dataDir, "media", pod.ID)
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := []byte("\x89PNG\r\n\x1a\nSTAR")
+	filename := "e388b3bf-sketch.png"
+	if err := os.WriteFile(filepath.Join(mediaDir, filename), pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start with a reaped sandbox (active=false); RunBash boots it so lazy sync writes /workspace/uploads/.
+	env.sandbox.active = false
+	env.sandbox.bashResult = model.BashResult{ExitCode: 0, Output: "ok"}
+
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{
+			ToolCalls: []model.ToolCall{{
+				ID:       "call_ls",
+				Type:     "function",
+				Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"ls -l /workspace/uploads"}`},
+			}},
+		},
+		{Content: "It is a five-pointed star."},
+	}
+
+	userText := fmt.Sprintf("what shape is this?\n\n![sketch](/api/pods/%s/media/%s)", pod.ID, filename)
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", userText); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "vision + bash turn")
+
+	// 1. First LLM request must include multimodal ImageURLs data:image/png;base64,...
+	env.llm.mu.Lock()
+	firstReq := env.llm.requests[0]
+	env.llm.mu.Unlock()
+	lastMsg := firstReq.Messages[len(firstReq.Messages)-1]
+	if len(lastMsg.ImageURLs) != 1 || !strings.HasPrefix(lastMsg.ImageURLs[0], "data:image/png;base64,") {
+		t.Fatalf("expected multimodal ImageURLs on user message, got %+v", lastMsg.ImageURLs)
+	}
+
+	// 2. When bash ran, lazy media sync booted the reaped sandbox and wrote /workspace/uploads/<filename>.
+	env.sandbox.mu.Lock()
+	synced := env.sandbox.writtenFiles["/workspace/uploads/"+filename]
+	env.sandbox.mu.Unlock()
+	if synced != string(pngBytes) {
+		t.Fatalf("expected /workspace/uploads/%s to be synced into sandbox, got %q", filename, synced)
 	}
 }

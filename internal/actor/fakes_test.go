@@ -596,6 +596,9 @@ func (f *fakeSandbox) EnsurePodResources(ctx context.Context, pod model.Pod) err
 func (f *fakeSandbox) RunBash(ctx context.Context, req model.BashRequest) (model.BashResult, error) {
 	f.mu.Lock()
 	f.bashCalls = append(f.bashCalls, req)
+	if f.bashErr == nil {
+		f.active = true
+	}
 	started := f.bashStarted
 	release := f.releaseBash
 	res := f.bashResult
@@ -633,7 +636,13 @@ func (f *fakeSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path str
 	return nil, nil
 }
 func (f *fakeSandbox) WriteFileBytesIfActive(ctx context.Context, pod model.Pod, path string, data []byte) (bool, error) {
-	return false, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.active {
+		return false, nil
+	}
+	f.writtenFiles[path] = string(data)
+	return true, nil
 }
 func (f *fakeSandbox) WriteFile(ctx context.Context, pod model.Pod, path, content string) error {
 	f.mu.Lock()

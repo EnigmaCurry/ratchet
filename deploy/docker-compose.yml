@@ -1,23 +1,22 @@
 # Ratchet production stack for the d.rymcg.tech ecosystem.
 #
-# Topology:
-#   * `traefik`        — the shared d.rymcg.tech ingress network (external).
-#   * `ratchet-control` — an internal-only network connecting the ratchet control
-#                        plane to its docker-socket-proxy sidecar. It is never
-#                        published to the host.
+# Configure `.env` interactively with:
+#   just config
+# Deploy to your configured Docker context with:
+#   just install
 #
-# The `ratchet` service publishes NO host ports. The only way in is through the
-# Traefik HTTPS ingress:
-#   1. `/` and `/api/*`  -> oauth2-proxy ForwardAuth (SSO-protected).
-#   2. `/api/webhooks/*` -> a higher-priority router with NO oauth2-proxy
-#      middleware; Ratchet verifies each webhook's bearer token or
-#      X-Hub-Signature-256 HMAC secret itself.
+# Topology:
+#   * `traefik`         — the shared d.rymcg.tech ingress network (external, name configurable via RATCHET_TRAEFIK_NETWORK).
+#   * `ratchet-control` — an internal-only network connecting the ratchet control
+#                         plane to its docker-socket-proxy and optional transcribe sidecar.
+#
+# The `ratchet` service publishes NO host ports. Ingress enters exclusively via Traefik HTTPS:
+#   1. `/` and `/api/*`  -> oauth2-proxy ForwardAuth (RATCHET_TRAEFIK_AUTH_MIDDLEWARE).
+#   2. `/api/webhooks/*` -> higher-priority router bypassing oauth2-proxy (verified via bearer/HMAC).
 
 services:
   # -------------------------------------------------------------------------
-  # docker-socket-proxy: a read-only, allowlist-filtered Docker API proxy.
-  # Only the endpoints Ratchet needs are enabled; everything else is denied.
-  # Reachable only from the internal control-plane network.
+  # docker-socket-proxy: allowlist-filtered Docker API proxy on internal net.
   # -------------------------------------------------------------------------
   docker-socket-proxy:
     image: tecnativa/docker-socket-proxy:latest
@@ -27,19 +26,21 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
-      CONTAINERS: "1"   # create / inspect / rm Pod sandbox containers
-      EXEC: "1"         # docker exec / attach into Pod sandboxes
-      VOLUMES: "1"      # manage ratchet-ws-<slug> /workspace volumes
-      NETWORKS: "1"     # per-Pod isolated bridge networks
-      IMAGES: "1"       # inspect / pull sandbox images
-      POST: "1"         # allow POST (container create / start)
-      # No port is published: only the ratchet service can reach it.
+      CONTAINERS: "1"
+      EXEC: "1"
+      VOLUMES: "1"
+      NETWORKS: "1"
+      IMAGES: "1"
+      POST: "1"
 
   # -------------------------------------------------------------------------
   # ratchet: the control plane (UI, REST API, SSE, actor runner, scheduler).
   # -------------------------------------------------------------------------
   ratchet:
-    image: ratchet:latest # build with `just docker-build`
+    image: ratchet:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     restart: unless-stopped
     depends_on:
       - docker-socket-proxy
@@ -47,64 +48,101 @@ services:
       - traefik
       - ratchet-control
     volumes:
-      - ratchet-data:/data # SQLite (WAL + FTS5), blobs, global skills
+      - ratchet-data:/data
     environment:
-      # --- Core ---
       RATCHET_LISTEN_ADDR: ":8080"
       RATCHET_DATA_DIR: "/data"
 
-      # --- Docker / sandbox (via the socket proxy) ---
+      # Docker / sandbox (via the internal socket proxy)
       RATCHET_DOCKER_HOST: "tcp://docker-socket-proxy:2375"
-      RATCHET_SANDBOX_IMAGE: "ratchet-sandbox:latest"
-      # RATCHET_IDLE_REAP_SECONDS: "120"
+      RATCHET_SANDBOX_IMAGE: "${RATCHET_SANDBOX_IMAGE:-ratchet-sandbox:latest}"
+      RATCHET_IDLE_REAP_SECONDS: "${RATCHET_IDLE_REAP_SECONDS:-120}"
 
-      # --- LLM: Token-authenticated OpenAI-compatible bifrost endpoint ---
-      RATCHET_LLM_BASE_URL: "http://bifrost:8080/v1"
-      RATCHET_LLM_DEFAULT_MODEL: "Qwen4-35B-A3B"
-      # RATCHET_LLM_API_KEY: ""           # Bifrost bearer token (or set RATCHET_BIFROST_TOKEN)
-      # RATCHET_LLM_API_KEY_FILE: ""      # Alternative: path to mounted Docker secret file
-      # RATCHET_LLM_MAX_CONCURRENT: "1"
-      # RATCHET_LLM_MAX_TOKENS: "8192"
+      # LLM: Token-authenticated OpenAI-compatible bifrost endpoint
+      RATCHET_LLM_BASE_URL: "${RATCHET_LLM_BASE_URL:-http://bifrost:8080/v1}"
+      RATCHET_LLM_API_KEY: "${RATCHET_LLM_API_KEY:-}"
+      RATCHET_LLM_DEFAULT_MODEL: "${RATCHET_LLM_DEFAULT_MODEL:-Qwen4-35B-A3B}"
+      RATCHET_LLM_MAX_CONCURRENT: "${RATCHET_LLM_MAX_CONCURRENT:-1}"
+      RATCHET_LLM_MAX_TOKENS: "${RATCHET_LLM_MAX_TOKENS:-8192}"
 
-      # --- Optional web research (d.rymcg.tech SearXNG) ---
-      # RATCHET_SEARXNG_URL: "https://search.d.rymcg.tech"
-      # RATCHET_SEARXNG_AUTH_HEADER: ""
+      # Optional server-side speech-to-text (CohereLabs/cohere-transcribe-2.0)
+      RATCHET_STT_BASE_URL: "${RATCHET_STT_BASE_URL:-}"
+      RATCHET_STT_API_KEY: "${RATCHET_STT_API_KEY:-}"
+      RATCHET_STT_MODEL: "${RATCHET_STT_MODEL:-CohereLabs/cohere-transcribe-2.0}"
+      RATCHET_STT_LANGUAGE: "${RATCHET_STT_LANGUAGE:-}"
+      RATCHET_STT_TRANSCRIPT_MODE: "${RATCHET_STT_TRANSCRIPT_MODE:-clean}"
 
-      # --- Auth: identity header forwarded by Traefik oauth2-proxy ---
-      RATCHET_AUTH_USER_HEADER: "X-Forwarded-User"
-      # RATCHET_DEV_USER: "" # local development only (outside Traefik)
+      # Optional web research (d.rymcg.tech SearXNG)
+      RATCHET_SEARXNG_URL: "${RATCHET_SEARXNG_URL:-}"
+      RATCHET_SEARXNG_AUTH_HEADER: "${RATCHET_SEARXNG_AUTH_HEADER:-}"
 
-      # --- Actor tuning ---
-      # RATCHET_MAX_BOT_HOPS: "12"
+      # Auth: identity header forwarded by Traefik oauth2-proxy
+      RATCHET_AUTH_USER_HEADER: "${RATCHET_AUTH_USER_HEADER:-X-Forwarded-User}"
+      RATCHET_MAX_BOT_HOPS: "${RATCHET_MAX_BOT_HOPS:-12}"
 
     labels:
       - "traefik.enable=true"
+      - "traefik.docker.network=${RATCHET_TRAEFIK_NETWORK:-traefik}"
 
-      # ---- Primary UI / API router (SSO-protected) ----
-      # `oauth2-proxy@docker` is the d.rymcg.tech oauth2-proxy ForwardAuth
-      # middleware; adjust the provider suffix to match your deployment.
-      - "traefik.http.routers.ratchet.rule=Host(`ratchet.d.rymcg.tech`)"
-      - "traefik.http.routers.ratchet.entrypoints=websecure"
-      - "traefik.http.routers.ratchet.tls=true"
-      - "traefik.http.routers.ratchet.middlewares=oauth2-proxy@docker"
-      - "traefik.http.routers.ratchet.service=ratchet"
-      - "traefik.http.services.ratchet.loadbalancer.server.port=8080"
+      # Primary UI / API router (protected by oauth2-proxy ForwardAuth)
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.tls=true"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.middlewares=${RATCHET_TRAEFIK_AUTH_MIDDLEWARE:-oauth2-proxy@file}"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.service=${RATCHET_PROJECT_NAME:-ratchet}"
+      - "traefik.http.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.server.port=8080"
 
-      # ---- Webhook router (bypasses oauth2-proxy) ----
-      # Higher priority wins over the primary router; no ForwardAuth middleware
-      # is attached so external webhooks reach /api/webhooks/* directly. Ratchet
-      # verifies each request's bearer token or HMAC signature before acting.
-      - "traefik.http.routers.ratchet-webhooks.rule=Host(`ratchet.d.rymcg.tech`) && PathPrefix(`/api/webhooks/`)"
-      - "traefik.http.routers.ratchet-webhooks.entrypoints=websecure"
-      - "traefik.http.routers.ratchet-webhooks.tls=true"
-      - "traefik.http.routers.ratchet-webhooks.priority=200"
-      - "traefik.http.routers.ratchet-webhooks.service=ratchet"
+      # Public webhook router (bypasses oauth2-proxy; verified by Ratchet bearer/HMAC)
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`) && PathPrefix(`/api/webhooks/`)"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.tls=true"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.priority=200"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.service=${RATCHET_PROJECT_NAME:-ratchet}"
+
+  # -------------------------------------------------------------------------
+  # transcribe: Optional GPU speech-to-text service (CohereLabs/cohere-transcribe-2.0).
+  # Enabled automatically by `just install` when RATCHET_ENABLE_TRANSCRIBE=true.
+  # Attached to `ratchet-control` (so `ratchet` reaches http://transcribe:8000/v1)
+  # and `default` (for initial Hugging Face model weight downloads).
+  # -------------------------------------------------------------------------
+  transcribe:
+    image: ratchet-cohere-transcribe:latest
+    build:
+      context: ./transcribe
+    profiles: ["transcribe"]
+    restart: unless-stopped
+    ipc: host
+    networks:
+      - ratchet-control
+      - default
+    ports:
+      - "${TRANSCRIBE_BIND:-127.0.0.1}:${TRANSCRIBE_PORT:-8091}:8000"
+    environment:
+      COHERE_ASR_MODEL: "${COHERE_ASR_MODEL:-CohereLabs/cohere-transcribe-2.0}"
+      COHERE_ASR_TRANSCRIPT_MODE: "${COHERE_ASR_TRANSCRIPT_MODE:-clean}"
+      COHERE_ASR_DEFAULT_LANGUAGE: "${COHERE_ASR_DEFAULT_LANGUAGE:-}"
+      COHERE_ASR_DTYPE: "${COHERE_ASR_DTYPE:-auto}"
+      COHERE_ASR_PRELOAD: "${COHERE_ASR_PRELOAD:-1}"
+      COHERE_ASR_IDLE_UNLOAD_SECONDS: "${COHERE_ASR_IDLE_UNLOAD_SECONDS:-0}"
+      COHERE_ASR_API_KEY: "${COHERE_ASR_API_KEY:-}"
+      HF_TOKEN: "${HF_TOKEN:-}"
+    volumes:
+      - ratchet-hf-cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 
 networks:
   traefik:
-    external: true # the shared d.rymcg.tech ingress network
+    external: true
+    name: "${RATCHET_TRAEFIK_NETWORK:-traefik}"
   ratchet-control:
-    internal: true # control plane only; never exposed to the host
+    internal: true
 
 volumes:
   ratchet-data:
+  ratchet-hf-cache:

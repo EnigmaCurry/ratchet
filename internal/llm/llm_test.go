@@ -336,3 +336,63 @@ func TestNonStreamingJSONResponse(t *testing.T) {
 		t.Fatalf("resp = %+v", resp)
 	}
 }
+
+func TestMultimodalImageURLSerializationAndFallback(t *testing.T) {
+	var bodies []string
+	rejectVision := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		raw := string(b)
+		bodies = append(bodies, raw)
+		if rejectVision && strings.Contains(raw, `"image_url"`) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"image input is not supported - server started without --mmproj"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"It is a five-pointed star."},"finish_reason":"stop"}]}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "", "Qwen4-35B-A3B", 1, 128)
+	req := model.ChatRequest{
+		Priority: model.PriorityUI,
+		Messages: []model.ChatMessage{
+			{Role: "system", Content: "sys"},
+			{
+				Role:      "user",
+				Content:   "what shape is this?",
+				ImageURLs: []string{"data:image/png;base64,iVBORw0KGgo="},
+			},
+		},
+	}
+
+	// 1. Vision-capable server receives OpenAI multimodal content array.
+	resp, err := c.CompleteStream(context.Background(), req, nil)
+	if err != nil {
+		t.Fatalf("vision CompleteStream: %v", err)
+	}
+	if resp.Content != "It is a five-pointed star." {
+		t.Fatalf("unexpected content: %q", resp.Content)
+	}
+	if len(bodies) != 1 || !strings.Contains(bodies[0], `"type":"image_url"`) || !strings.Contains(bodies[0], `"data:image/png;base64,iVBORw0KGgo="`) {
+		t.Fatalf("expected multimodal image_url payload, got: %s", bodies[0])
+	}
+
+	// 2. Text-only server (no --mmproj) rejects image_url and Client automatically retries with string content.
+	bodies = nil
+	rejectVision = true
+	resp, err = c.CompleteStream(context.Background(), req, nil)
+	if err != nil {
+		t.Fatalf("fallback CompleteStream: %v", err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("expected 2 attempts (vision then text fallback), got %d", len(bodies))
+	}
+	if strings.Contains(bodies[1], `"image_url"`) {
+		t.Fatalf("fallback attempt still contained image_url: %s", bodies[1])
+	}
+	if !strings.Contains(bodies[1], "/workspace/uploads/") {
+		t.Fatalf("fallback attempt missing sandbox uploads hint: %s", bodies[1])
+	}
+}
