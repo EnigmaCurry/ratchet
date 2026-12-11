@@ -484,6 +484,25 @@ func (f *fakeStore) SaveCachedPodSkills(ctx context.Context, podID, botName stri
 func (f *fakeStore) GetCachedPodSkills(ctx context.Context, podID, botName string) ([]model.SkillMeta, error) {
 	return f.cachedPodSkills[podID+"|"+botName], nil
 }
+func (f *fakeStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) error { return nil }
+func (f *fakeStore) GetVaultConfig(ctx context.Context, user string) (*model.VaultConfig, error) {
+	return nil, nil
+}
+func (f *fakeStore) CreateWebAuthnCredential(ctx context.Context, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {
+	return cred, nil
+}
+func (f *fakeStore) ListWebAuthnCredentials(ctx context.Context, user string) ([]model.WebAuthnCredential, error) {
+	return nil, nil
+}
+func (f *fakeStore) GetWebAuthnCredentialByCredID(ctx context.Context, credIDB64 string) (model.WebAuthnCredential, error) {
+	return model.WebAuthnCredential{}, os.ErrNotExist
+}
+func (f *fakeStore) UpdateWebAuthnCredentialUsage(ctx context.Context, id string, signCount uint32, usedAt time.Time) error {
+	return nil
+}
+func (f *fakeStore) DeleteWebAuthnCredential(ctx context.Context, id, user string) error {
+	return nil
+}
 
 type fakeSandbox struct {
 	listActive    bool

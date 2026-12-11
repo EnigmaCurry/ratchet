@@ -103,6 +103,9 @@ const state = {
   mermaidCache: new Map(), // source -> renderedSVG (or sentinel on failure)
   mermaidInflight: new Map(), // source -> in-flight render Promise
   svgCache: new Map(), // source -> sanitized SVG string (or null)
+  stepUpToken: "", // ephemeral 5-minute Vault step-up token for backup key edits
+  stepUpExpiresAt: 0,
+  oneTimeRecoveryKey: "", // shown once in Security modal after Vault init / key rotation
 };
 
 function selectedBot() {
@@ -677,11 +680,13 @@ function renderHeader() {
   const user = (me && me.user) || "…";
   const initial = ((user && user[0]) || "?").toUpperCase();
   const errCount = state.unreadErrors || state.logs.filter((l) => l.level === "error").length;
-  const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}`;
+  const vaultReady = Boolean(me && me.has_unlock_factors);
+  const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
   $("#header").innerHTML = `
     <button class="icon-btn sidebar-toggle" data-action="toggle-sidebar" title="Toggle sidebar (Ctrl+B)">${sidebarCollapsed() ? "☰" : "«"}</button>
     <a class="logo" href="/">${LOGO_SVG}<span>Ratchet</span></a>
     <div class="header-spacer"></div>
+    <button class="btn ghost small" data-action="open-security" title="Zero-Knowledge Vault Security (WebAuthn PRF Hardware Keys &amp; Offline Recovery Key)">${vaultReady ? "🔑" : "🛡"} Security</button>
     <button class="btn ghost small" data-action="global-skills">Skills</button>
     <button class="btn ghost small ${errCount > 0 ? "logs-alert" : ""}" data-action="open-logs" title="System &amp; Error Logs">Logs${errCount > 0 ? `<span class="logs-count">${errCount}</span>` : ""}</button>
     <span class="conn-pill ${state.sse}" title="${escAttr(sseTitle)}"><span class="lamp"></span></span>
@@ -703,17 +708,53 @@ function toggleSidebar() {
 
 const POD_RUNNING_EMOJI = "\u{1F3C3}\u200D\u2642\uFE0F\u200D\u27A1\uFE0F";
 const POD_IDLE_EMOJI = "\u{1F634}";
+const POD_LOCKED_EMOJI = "\u{1F512}";
+const POD_UNLOCKED_EMOJI = "\u{1F513}";
 
-function vmPill(vm, podId) {
+function isPodLocked(pod) {
+  if (!pod || !pod.encrypted) return false;
+  const vm = pod.vm_status || {};
+  if (vm.state === "locked" || vm.locked === true) return true;
+  if (vm.locked === false && (vm.state === "reaped" || vm.state === "active" || vm.state === "idle_grace" || vm.state === "booting")) {
+    return false;
+  }
+  return Boolean(pod.locked);
+}
+
+function fmtRelativeUntil(iso) {
+  if (!iso) return "on inactivity or restart";
+  const ms = new Date(iso).getTime() - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return "soon";
+  const mins = Math.round(ms / 60000);
+  if (mins < 60) return `in ${Math.max(1, mins)}m`;
+  const hrs = (mins / 60).toFixed(mins % 60 === 0 ? 0 : 1);
+  return `in ${hrs}h`;
+}
+
+function vmPill(vm, pod) {
+  const podId = pod.id;
   const s = (vm && vm.state) || "reaped";
-  if (s === "reaped") return "";
+  const encrypted = Boolean((vm && vm.encrypted) || (pod && pod.encrypted));
+  const locked = isPodLocked(pod);
+
+  if (locked || s === "locked") {
+    const tip = "Encrypted workspace is locked — click to unlock with your hardware security key or offline recovery key";
+    return `<button type="button" class="icon-btn pod-activity-emoji locked" data-action="open-unlock-pod" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="Encrypted Pod locked — click to unlock">${POD_LOCKED_EMOJI}</button>`;
+  }
+  if (s === "reaped") {
+    if (!encrypted) return "";
+    const autoLock = fmtRelativeUntil(vm && vm.unlocked_until);
+    const tip = `Encrypted workspace unlocked in RAM (container stopped)\nAuto-locks: ${autoLock}\nClick for container status or to lock now`;
+    return `<button type="button" class="icon-btn pod-activity-emoji unlocked" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="Encrypted Pod unlocked (stopped) — open status">${POD_UNLOCKED_EMOJI}</button>`;
+  }
   const cpu = vm ? vm.cpu_percent : null;
   const cpuLim = Number(vm && vm.cpu_limit) || 0;
   const cname = (vm && vm.container_name) || "—";
   const cpuCap = cpuLim > 0 ? ` (limit ${cpuLim} CPU${cpuLim === 1 ? "" : "s"})` : "";
   const memLimBytes = Number(vm && vm.memory_limit_bytes) || (vm && vm.memory_limit_mb ? Number(vm.memory_limit_mb) * 1024 * 1024 : 0);
   const memStr = memLimBytes > 0 ? `${fmtBytes(vm && vm.memory_bytes)} / ${fmtBytes(memLimBytes)}` : `${fmtBytes(vm && vm.memory_bytes)}`;
-  const tip = `Container: ${cname}\nState: ${s}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
+  const encLine = encrypted ? `\nEncryption: gocryptfs unlocked (auto-locks ${fmtRelativeUntil(vm && vm.unlocked_until)})` : "";
+  const tip = `Container: ${cname}\nState: ${s}${encLine}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
   const emoji = s === "idle_grace" ? POD_IDLE_EMOJI : POD_RUNNING_EMOJI;
   return `<button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s} — open live top`)}">${emoji}</button>`;
 }
@@ -755,7 +796,7 @@ function renderPodSection(pod) {
       <div class="pod-row ${open ? "open" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
         <span class="pod-name">${esc(pod.display_name || pod.slug)}<span class="slug">${esc(pod.slug)}</span></span>
-        <span class="pod-pills">${vmPill(vm, pod.id)}${priv}${restart}
+        <span class="pod-pills">${vmPill(vm, pod)}${priv}${restart}
           <button class="icon-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings">⚙</button>
         </span>
       </div>
@@ -1229,13 +1270,23 @@ function updateThreadHead(bot) {
   slot.innerHTML = renderThreadHead(bot, s, isBotActive(bot));
 }
 
+function lockedPodBanner(pod) {
+  return `
+    <div class="pause-banner locked-banner">
+      <span style="font-size:16px">${POD_LOCKED_EMOJI}</span>
+      <span class="text">Encrypted workspace <b>${esc(pod.display_name || pod.slug)}</b> is locked. Touch your WebAuthn PRF hardware key (or use your offline recovery key) to unlock it.</span>
+      <button class="btn small primary" data-action="open-unlock-pod" data-pod-id="${escAttr(pod.id)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button>
+    </div>`;
+}
+
 function updateThreadBanner(bot, pod) {
   const slot = $("#thread-banner-slot");
-  if (!slot) return;
+  if (!slot || !bot) return;
   const s = botStateOf(bot).state;
   const thread = getThread(bot.id);
   const paused = s === "paused_hops" || (thread.pausedEvents && thread.pausedEvents.length > 0);
-  slot.innerHTML = paused ? pauseBanner() : "";
+  const locked = isPodLocked(pod);
+  slot.innerHTML = `${locked ? lockedPodBanner(pod) : ""}${paused ? pauseBanner() : ""}`;
 }
 
 function isNearBottom(el) {
@@ -1518,11 +1569,18 @@ async function postMessage(botId, content) {
 
 async function submitComposer() {
   const bot = selectedBot();
+  const pod = selectedPod();
   if (!bot) return;
   const ta = $("#composer-input");
   if (!ta) return;
   const rawText = ta.value;
   const atts = getAttachments(bot.id);
+
+  if (!rawText.trim() && !atts.length) return;
+  if (pod && isPodLocked(pod)) {
+    openUnlockPodModal(pod.id, () => submitComposer());
+    return;
+  }
 
   let text = rawText;
   if (text.trim().startsWith("/interview")) {
@@ -1547,12 +1605,19 @@ async function submitComposer() {
   try {
     await postMessage(bot.id, content);
     if (ta) ta.focus();
-  } catch {
+  } catch (err) {
     // Restore on failure so the user never loses their draft.
     ta.value = rawText;
     state.composerDrafts.set(bot.id, rawText);
     state.pendingAttachments.set(bot.id, atts);
     updateComposerAttachments(bot);
+    if (pod && /locked/i.test(String((err && err.message) || ""))) {
+      pod.locked = true;
+      if (pod.vm_status) pod.vm_status.locked = true;
+      renderSidebar();
+      updateThreadBanner(bot, pod);
+      openUnlockPodModal(pod.id, () => submitComposer());
+    }
   }
 }
 
@@ -2939,7 +3004,12 @@ function handleInterviewNotesToggle(el) {
 
 async function submitInterview(id, opts = {}) {
   const bot = selectedBot();
+  const pod = selectedPod();
   if (!bot) return;
+  if (pod && isPodLocked(pod)) {
+    openUnlockPodModal(pod.id, () => submitInterview(id, opts));
+    return;
+  }
   const p = findPrompt(id);
   if (!p) return;
   const d = getInterviewDraft(p);
@@ -3058,6 +3128,65 @@ function openPodModal(existing) {
   const memMaxAttr = me.max_pod_memory_mb > 0 ? `max="${me.max_pod_memory_mb}"` : "";
   const cpuHint = me.max_pod_cpus > 0 ? `0 or blank = max ${me.max_pod_cpus} cores (e.g. 0.5, 2)` : "0 or blank = unlimited (e.g. 0.5, 2, 4)";
   const memHint = me.max_pod_memory_mb > 0 ? `0 or blank = max ${me.max_pod_memory_mb} MB (e.g. 2048 = 2 GiB)` : "0 or blank = unlimited (e.g. 2048 = 2 GiB, 4096 = 4 GiB)";
+  const defaultAutoLockHours = ((Number(me.default_auto_lock_seconds) || 43200) / 3600);
+  const autoLockHoursVal = p.auto_lock_seconds > 0 ? Number((p.auto_lock_seconds / 3600).toFixed(2)) : defaultAutoLockHours;
+  const lockedNow = isPodLocked(p);
+  const vaultReady = Boolean(me.has_unlock_factors);
+
+  const encryptionSection = isNew
+    ? `
+      <div class="vault-pod-box">
+        <label class="toggle">
+          <input type="checkbox" name="encrypted" id="pod-encrypted-cb">
+          <span class="track"></span>
+          <span class="label">${POD_LOCKED_EMOJI} Encrypt workspace volume (zero-knowledge gocryptfs)</span>
+        </label>
+        <div class="small muted" style="margin:4px 0 0 2px">
+          Opt-in AES-256-GCM encryption at rest wrapped by your WebAuthn PRF hardware key and offline recovery key. Locks on inactivity (12h default) and on every Ratchet restart.
+        </div>
+        <div id="pod-encrypt-options" hidden style="margin-top:10px">
+          ${
+            !vaultReady
+              ? `<div class="vault-warn-inline">
+                   <span>⚠ Initialize Vault Security (register a WebAuthn PRF hardware key) before creating an encrypted Pod.</span>
+                   <button type="button" class="btn small primary" data-action="open-security">🔑 Open Security Settings</button>
+                 </div>`
+              : ""
+          }
+          ${field(
+            "Auto-lock inactivity timeout (hours)",
+            `<input type="number" name="auto_lock_hours" min="0.05" step="0.5" value="${escAttr(String(defaultAutoLockHours))}">`,
+            "Default 12 hours — wipes the Pod's volume key from RAM and tears down the container when idle"
+          )}
+        </div>
+      </div>`
+    : p.encrypted
+      ? `
+      <div class="vault-pod-box">
+        <div class="vault-pod-status-row">
+          <div>
+            <div style="font-weight:600">${lockedNow ? `${POD_LOCKED_EMOJI} Encrypted workspace · Locked` : `${POD_UNLOCKED_EMOJI} Encrypted workspace · Unlocked in RAM`}</div>
+            <div class="small muted">${
+              lockedNow
+                ? "Volume key is not in memory; unlock with your hardware key or offline recovery key."
+                : `Auto-locks ${fmtRelativeUntil(p.vm_status && p.vm_status.unlocked_until)} or on Ratchet restart.`
+            }</div>
+          </div>
+          ${
+            lockedNow
+              ? `<button type="button" class="btn small primary" data-action="open-unlock-pod" data-pod-id="${escAttr(p.id)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button>`
+              : `<button type="button" class="btn small danger" data-action="lock-pod" data-pod-id="${escAttr(p.id)}">${POD_LOCKED_EMOJI} Lock Pod</button>`
+          }
+        </div>
+        <div style="margin-top:10px">
+          ${field(
+            "Auto-lock inactivity timeout (hours)",
+            `<input type="number" name="auto_lock_hours" min="0.05" step="0.5" value="${escAttr(String(autoLockHoursVal))}">`,
+            "Wipes the Pod's volume key from RAM after this period without activity"
+          )}
+        </div>
+      </div>`
+      : "";
 
   const general = `
     <form data-form="pod" data-pod-id="${escAttr(p.id || "")}">
@@ -3073,6 +3202,7 @@ function openPodModal(existing) {
         ${field("Max CPU (cores)", `<input type="number" name="cpu_limit" min="0" step="0.05" ${cpuMaxAttr} value="${escAttr(initCPU)}" placeholder="Unlimited">`, cpuHint)}
         ${field("Max Memory (MB)", `<input type="number" name="memory_limit_mb" min="0" step="64" ${memMaxAttr} value="${escAttr(initMem)}" placeholder="Unlimited">`, memHint)}
       </div>
+      ${encryptionSection}
       ${field("Environment variables", `<textarea name="env" rows="4" placeholder="KEY=VALUE">${esc(objToKV(p.env || {}))}</textarea>`, "One KEY=VALUE per line")}
       <label class="toggle" style="margin-bottom:8px">
         <input type="checkbox" name="privileged" ${p.privileged ? "checked" : ""}>
@@ -3120,6 +3250,13 @@ function openPodModal(existing) {
     wide: !isNew,
     className: isNew ? "" : "pod-modal",
     onMount: (root) => {
+      const encCb = root.querySelector("#pod-encrypted-cb");
+      const encOpts = root.querySelector("#pod-encrypt-options");
+      if (encCb && encOpts) {
+        encCb.addEventListener("change", () => {
+          encOpts.hidden = !encCb.checked;
+        });
+      }
       if (!isNew) {
         loadPodVMPane(p.id, root);
         loadPodWebhooksPane(p.id, root);
@@ -3136,19 +3273,27 @@ async function loadPodVMPane(podId, root) {
     const vm = await api(`/api/pods/${podId}/top`);
     const rows = podTopFilteredSorted(vm, { sort: "cpu", showInit: false, filter: "" });
     const hiddenSys = ((vm && vm.processes) || []).filter(isSystemProc).length;
-    const tableBody =
-      vm.state === "reaped"
-        ? `<tr><td colspan="10"><div class="pod-top-sleep">Container is reaped — 0 CPU, 0 RAM. It will boot automatically on the next sandbox tool call.</div></td></tr>`
+    const isLocked = vm.state === "locked" || vm.locked;
+    const tableBody = isLocked
+      ? `<tr><td colspan="10"><div class="pod-top-sleep">${POD_LOCKED_EMOJI} Encrypted workspace is locked — volume key is not in Control Plane RAM.</div></td></tr>`
+      : vm.state === "reaped"
+        ? `<tr><td colspan="10"><div class="pod-top-sleep">${vm.encrypted ? `${POD_UNLOCKED_EMOJI} Encrypted workspace unlocked in RAM (auto-locks ${esc(fmtRelativeUntil(vm.unlocked_until))}) — ` : ""}Container is stopped (0 CPU, 0 RAM). It will boot automatically on the next sandbox tool call.</div></td></tr>`
         : renderPodTopRows(rows, vm, podId, true);
+    const lockActionBtn = vm.encrypted
+      ? isLocked
+        ? `<button type="button" class="btn primary" data-action="open-unlock-pod" data-pod-id="${escAttr(podId)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button>`
+        : `<button type="button" class="btn danger" data-action="lock-pod" data-pod-id="${escAttr(podId)}" title="Wipe volume key from RAM and tear down container immediately">${POD_LOCKED_EMOJI} Lock Pod</button>`
+      : "";
     pane.innerHTML = `
       <div class="vm-pane-summary">${renderPodTopGauges(vm)}</div>
-      ${vm.state !== "reaped" && hiddenSys > 0 ? `<div class="muted small" style="margin-top:8px">${hiddenSys} system proc${hiddenSys === 1 ? "" : "s"} hidden (open Live Top to inspect init/idle)</div>` : ""}
+      ${vm.state !== "reaped" && !isLocked && hiddenSys > 0 ? `<div class="muted small" style="margin-top:8px">${hiddenSys} system proc${hiddenSys === 1 ? "" : "s"} hidden (open Live Top to inspect init/idle)</div>` : ""}
       <div class="pod-top-table-wrap" style="margin-top:8px">
         <table class="pod-top-table">${podTopTableHead(true)}<tbody>${tableBody}</tbody></table>
       </div>
-      <div style="display:flex; gap:8px; margin-top:12px">
+      <div style="display:flex; gap:8px; margin-top:12px; flex-wrap:wrap">
         <button type="button" class="btn" data-action="open-pod-top" data-pod-id="${escAttr(podId)}">Open Live Top</button>
-        <button type="button" class="btn danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}" title="Stop and remove the ephemeral Pod container (preserves /workspace volume)">Reset Container</button>
+        ${lockActionBtn}
+        ${!isLocked ? `<button type="button" class="btn danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}" title="Stop and remove the ephemeral Pod container (preserves /workspace volume)">Reset Container</button>` : ""}
       </div>`;
   } catch (e) {
     pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
@@ -3205,8 +3350,9 @@ function isSystemProc(p) {
   const c = String(p.command || "").trim().replace(/\s+/g, " ");
   if (!c) return false;
   if (c === "sleep infinity" || c === "/bin/sleep infinity" || c === "/usr/bin/sleep infinity") return true;
-  if (c === "[docker-init]" || c === "[tini]" || c === "[sleep]") return true;
+  if (c === "[docker-init]" || c === "[tini]" || c === "[sleep]" || c === "[gocryptfs]") return true;
   if (/^(?:\/sbin\/)?docker-init(?:\s|$)/.test(c) || /^\/dev\/init(?:\s|$)/.test(c)) return true;
+  if (/^(?:\/usr\/bin\/)?gocryptfs(?:\s|$)/.test(c) || c.includes("/var/lib/ratchet-cipher")) return true;
   if (/^(?:\/usr\/bin\/)?tini(?:\s+--)?$/.test(c) || /^(?:\/usr\/bin\/)?tini\s+.*(?:\s|\/)sleep infinity$/.test(c)) return true;
   return false;
 }
@@ -3340,6 +3486,13 @@ function openPodTopModal(podId) {
       </div>
       <label class="pod-top-init-toggle"><input type="checkbox" id="pod-top-show-init" ${podTop.showInit ? "checked" : ""}> Show init/idle</label>
       <button type="button" class="btn small" data-action="pod-top-refresh">↻ Refresh</button>
+      ${
+        pod.encrypted
+          ? isPodLocked(pod)
+            ? `<button type="button" class="btn small primary" data-action="open-unlock-pod" data-pod-id="${escAttr(podId)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button>`
+            : `<button type="button" class="btn small danger" data-action="lock-pod" data-pod-id="${escAttr(podId)}" title="Wipe volume key from RAM and tear down container">${POD_LOCKED_EMOJI} Lock Pod</button>`
+          : ""
+      }
       <button type="button" class="btn small danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}" title="Stop and remove the ephemeral Pod container (preserves /workspace volume)">Reset Container</button>
     </div>
     <div class="pod-top-note" id="pod-top-note"></div>
@@ -3416,8 +3569,16 @@ function renderPodTopTableOnly() {
   if (!vm) return;
   const tbody = $("#pod-top-tbody");
   const note = $("#pod-top-note");
+  if (vm.state === "locked" || vm.locked) {
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="10"><div class="pod-top-sleep">${POD_LOCKED_EMOJI} Encrypted workspace is locked — volume key is not in Control Plane RAM. <button type="button" class="btn small primary" style="margin-left:10px" data-action="open-unlock-pod" data-pod-id="${escAttr(podTop.podId)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button></div></td></tr>`;
+    }
+    if (note) note.innerHTML = "";
+    return;
+  }
   if (vm.state === "reaped") {
-    if (tbody) tbody.innerHTML = `<tr><td colspan="10"><div class="pod-top-sleep">Container is reaped — 0 CPU, 0 RAM. It will boot automatically on the next sandbox tool call.</div></td></tr>`;
+    const encPrefix = vm.encrypted ? `${POD_UNLOCKED_EMOJI} Encrypted workspace unlocked in RAM (auto-locks ${esc(fmtRelativeUntil(vm.unlocked_until))}) — ` : "";
+    if (tbody) tbody.innerHTML = `<tr><td colspan="10"><div class="pod-top-sleep">${encPrefix}Container is stopped — 0 CPU, 0 RAM. It will boot automatically on the next sandbox tool call.</div></td></tr>`;
     if (note) note.innerHTML = "";
     return;
   }
@@ -3696,6 +3857,544 @@ async function openSchedules(botId) {
 }
 
 // ---------------------------------------------------------------------------
+// 9c. Zero-Knowledge Vault Security (WebAuthn PRF + Offline Recovery Key)
+// ---------------------------------------------------------------------------
+
+let unlockModalCallback = null;
+let unlockModalPodId = "";
+let unlockModalMode = "webauthn"; // webauthn | recovery
+let unlockInflight = false;
+
+function b64UrlToBuf(s) {
+  const norm = String(s || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+  const pad = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+  const bin = atob(pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bufToB64Url(buf) {
+  if (!buf) return "";
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function decodeCreationOptions(pk) {
+  const opts = {
+    ...pk,
+    challenge: b64UrlToBuf(pk.challenge),
+    user: { ...pk.user, id: b64UrlToBuf(pk.user.id) },
+    excludeCredentials: (pk.excludeCredentials || []).map((c) => ({
+      ...c,
+      id: b64UrlToBuf(c.id),
+    })),
+  };
+  if (pk.extensions && pk.extensions.prf && pk.extensions.prf.eval && pk.extensions.prf.eval.first) {
+    opts.extensions = {
+      ...pk.extensions,
+      prf: {
+        eval: { first: b64UrlToBuf(pk.extensions.prf.eval.first) },
+      },
+    };
+  }
+  return opts;
+}
+
+function decodeRequestOptions(pk) {
+  const opts = {
+    ...pk,
+    challenge: b64UrlToBuf(pk.challenge),
+    allowCredentials: (pk.allowCredentials || []).map((c) => ({
+      ...c,
+      id: b64UrlToBuf(c.id),
+    })),
+  };
+  if (pk.extensions && pk.extensions.prf && pk.extensions.prf.eval && pk.extensions.prf.eval.first) {
+    opts.extensions = {
+      ...pk.extensions,
+      prf: {
+        eval: { first: b64UrlToBuf(pk.extensions.prf.eval.first) },
+      },
+    };
+  }
+  return opts;
+}
+
+function extractPRFOutput(cred) {
+  if (!cred || typeof cred.getClientExtensionResults !== "function") return { enabled: null, output: "" };
+  const ext = cred.getClientExtensionResults() || {};
+  const prf = ext.prf;
+  if (!prf) return { enabled: null, output: "" };
+  const first = prf.results && prf.results.first;
+  return {
+    enabled: typeof prf.enabled === "boolean" ? prf.enabled : null,
+    output: first ? bufToB64Url(first) : "",
+  };
+}
+
+function serializeRegistration(cred) {
+  const resp = cred.response;
+  const transports = typeof resp.getTransports === "function" ? resp.getTransports() : [];
+  return {
+    id: cred.id,
+    raw_id: bufToB64Url(cred.rawId),
+    type: cred.type || "public-key",
+    client_data_json: bufToB64Url(resp.clientDataJSON),
+    attestation_object: bufToB64Url(resp.attestationObject),
+    transports: Array.isArray(transports) ? transports : [],
+  };
+}
+
+function serializeAssertion(cred) {
+  const resp = cred.response;
+  return {
+    id: cred.id,
+    raw_id: bufToB64Url(cred.rawId),
+    type: cred.type || "public-key",
+    client_data_json: bufToB64Url(resp.clientDataJSON),
+    authenticator_data: bufToB64Url(resp.authenticatorData),
+    signature: bufToB64Url(resp.signature),
+    user_handle: resp.userHandle ? bufToB64Url(resp.userHandle) : "",
+  };
+}
+
+function activeStepUpToken() {
+  if (state.stepUpToken && Date.now() < state.stepUpExpiresAt - 5000) {
+    return state.stepUpToken;
+  }
+  state.stepUpToken = "";
+  state.stepUpExpiresAt = 0;
+  return "";
+}
+
+async function refreshMeSilent() {
+  try {
+    state.me = await api("/api/me");
+    renderHeader();
+  } catch {
+    /* ignore */
+  }
+}
+
+async function runWebAuthnPRFAssertion() {
+  if (!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.get)) {
+    throw new Error("WebAuthn is unavailable in this browser context (requires HTTPS or localhost).");
+  }
+  const begin = await api("/api/security/webauthn/authenticate/begin", { method: "POST", body: {} });
+  const cred = await navigator.credentials.get({ publicKey: decodeRequestOptions(begin.public_key) });
+  if (!cred) throw new Error("Security key touch was cancelled.");
+  const { output } = extractPRFOutput(cred);
+  if (!output) {
+    throw new Error("Security key did not return WebAuthn PRF key material. Ensure your key supports FIDO2 hmac-secret or use your Offline Recovery Key.");
+  }
+  return {
+    method: "webauthn",
+    challenge_id: begin.challenge_id,
+    credential: serializeAssertion(cred),
+    prf_output: output,
+  };
+}
+
+async function enrollWebAuthnPRFKey(name, stepUpToken, onStatus) {
+  if (!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create)) {
+    throw new Error("WebAuthn is unavailable in this browser context (requires HTTPS or localhost).");
+  }
+  if (onStatus) onStatus("Touch your FIDO2 security key to register it…");
+  const begin = await api("/api/security/webauthn/register/begin", {
+    method: "POST",
+    body: { name, step_up_token: stepUpToken || "" },
+  });
+  const created = await navigator.credentials.create({ publicKey: decodeCreationOptions(begin.public_key) });
+  if (!created) throw new Error("Hardware key registration was cancelled.");
+  const prf1 = extractPRFOutput(created);
+  if (prf1.enabled === false) {
+    throw new Error("This security key does not support the WebAuthn PRF (hmac-secret) extension required for hardware volume encryption. Use a FIDO2 key such as a YubiKey 5.");
+  }
+  let fin = await api("/api/security/webauthn/register/finish", {
+    method: "POST",
+    body: {
+      challenge_id: begin.challenge_id,
+      name,
+      step_up_token: stepUpToken || "",
+      prf_output: prf1.output || "",
+      credential: serializeRegistration(created),
+    },
+  });
+  if (fin && fin.activation_required) {
+    if (onStatus) onStatus("Touch your security key once more to derive its hardware encryption slot…");
+    const asserted = await navigator.credentials.get({ publicKey: decodeRequestOptions(fin.public_key) });
+    if (!asserted) throw new Error("Second touch cancelled before PRF slot could be initialized.");
+    const prf2 = extractPRFOutput(asserted);
+    if (!prf2.output) {
+      throw new Error("Security key did not emit WebAuthn PRF output on assertion. Ensure your browser and FIDO2 key support hmac-secret.");
+    }
+    fin = await api("/api/security/webauthn/register/activate", {
+      method: "POST",
+      body: {
+        pending_id: fin.pending_id,
+        challenge_id: fin.challenge_id,
+        step_up_token: stepUpToken || "",
+        prf_output: prf2.output,
+        credential: serializeAssertion(asserted),
+      },
+    });
+  }
+  return fin;
+}
+
+async function ensureStepUpViaTouchOrPrompt() {
+  const existing = activeStepUpToken();
+  if (existing) return existing;
+  if (state.me && state.me.webauthn_count > 0) {
+    try {
+      toast("Touch an existing hardware key to authorize this security change…");
+      const proof = await runWebAuthnPRFAssertion();
+      const res = await api("/api/security/step-up", { method: "POST", body: proof });
+      state.stepUpToken = res.step_up_token;
+      state.stepUpExpiresAt = new Date(res.expires_at).getTime();
+      return state.stepUpToken;
+    } catch (err) {
+      const rk = prompt(`${err.message}\n\nOr paste your Offline Recovery Key (RATCHET-RK-…) to authorize:`);
+      if (!rk || !rk.trim()) throw err;
+      const res = await api("/api/security/step-up", {
+        method: "POST",
+        body: { method: "recovery", recovery_key: rk.trim() },
+      });
+      state.stepUpToken = res.step_up_token;
+      state.stepUpExpiresAt = new Date(res.expires_at).getTime();
+      return state.stepUpToken;
+    }
+  }
+  const rk = prompt("Enter your Offline Recovery Key (RATCHET-RK-…) to authorize this security change:");
+  if (!rk || !rk.trim()) throw new Error("Authorization cancelled.");
+  const res = await api("/api/security/step-up", {
+    method: "POST",
+    body: { method: "recovery", recovery_key: rk.trim() },
+  });
+  state.stepUpToken = res.step_up_token;
+  state.stepUpExpiresAt = new Date(res.expires_at).getTime();
+  return state.stepUpToken;
+}
+
+function renderSecurityModalBody(sec) {
+  const keys = sec.webauthn || [];
+  const initialized = Boolean(sec.vault_initialized);
+  const rkBanner = state.oneTimeRecoveryKey
+    ? `
+      <div class="vault-recovery-reveal">
+        <div class="vault-recovery-title">⚠ Save Your Offline Recovery Key Now</div>
+        <div class="small" style="margin:4px 0 8px">
+          Ratchet uses strict zero-knowledge encryption and <b>never stores a copy of this key</b>. If you lose all enrolled hardware security keys, this 256-bit recovery key is the <b>only</b> way to decrypt your encrypted Pod workspaces.
+        </div>
+        <div class="vault-recovery-code mono">${esc(state.oneTimeRecoveryKey)}</div>
+        <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap">
+          <button type="button" class="btn small primary" data-action="copy-recovery-key">Copy Recovery Key</button>
+          <button type="button" class="btn small" data-action="download-recovery-key">↓ Download .txt</button>
+          <button type="button" class="btn small ghost" style="margin-left:auto" data-action="dismiss-recovery-banner">I saved it offline</button>
+        </div>
+      </div>`
+    : "";
+
+  const keyList = keys.length
+    ? `<div class="list">${keys
+        .map(
+          (k) => `
+          <div class="list-item">
+            <div class="grow">
+              <div class="title">🔑 ${esc(k.name || "Security Key")}</div>
+              <div class="sub">Added ${esc(fmtDate(k.created_at))}${k.last_used_at ? " · Last used " + esc(fmtDate(k.last_used_at)) : ""}</div>
+            </div>
+            <button type="button" class="btn small danger" data-action="delete-webauthn-key" data-cred-id="${escAttr(k.id)}">Remove</button>
+          </div>`
+        )
+        .join("")}</div>`
+    : `<div class="muted small">No hardware keys registered yet. Register your YubiKey / FIDO2 key below to initialize your zero-knowledge Vault.</div>`;
+
+  const recoverySection = initialized
+    ? `
+      <div class="vault-card" style="margin-top:14px">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap">
+          <div>
+            <div style="font-weight:600">🛡 Offline 256-Bit Recovery Key</div>
+            <div class="small muted">
+              ${sec.recovery_key_active ? "Active" : "Not configured"}${sec.recovery_rotated_at ? " · Generated " + esc(fmtDate(sec.recovery_rotated_at)) : ""}
+            </div>
+          </div>
+          <button type="button" class="btn small" data-action="rotate-recovery-key">↻ Rotate Recovery Key</button>
+        </div>
+      </div>`
+    : "";
+
+  return `
+    <div class="muted small" style="margin-bottom:12px">
+      Encrypted Pod volume keys are wrapped to a zero-knowledge P-256 Vault key using <b>WebAuthn PRF (<code>hmac-secret</code>)</b> hardware security keys and an offline 256-bit recovery key. The server never holds a key capable of decrypting locked Pods at rest.
+    </div>
+    ${rkBanner}
+    <div class="vault-card">
+      <div style="font-weight:600; margin-bottom:8px">Hardware Security Keys (WebAuthn PRF / FIDO2)</div>
+      ${keyList}
+      <form data-form="register-webauthn" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border)">
+        <div style="display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap">
+          <div class="grow" style="min-width:200px">
+            ${field("Key label", `<input type="text" name="key_name" placeholder="${keys.length ? "Backup YubiKey 5" : "Primary YubiKey 5C"}">`)}
+          </div>
+          <button type="submit" class="btn primary" style="margin-bottom:12px" id="webauthn-reg-btn">🔑 ${keys.length ? "Add Backup Key" : "Register Hardware Key"}</button>
+        </div>
+        <div id="webauthn-reg-status" class="small muted"></div>
+      </form>
+    </div>
+    ${recoverySection}`;
+}
+
+async function openSecurityModal() {
+  openModal("Vault Security · WebAuthn PRF & Recovery", `<div class="muted small"><span class="spinner"></span> Loading…</div>`, {
+    onMount: async (root) => {
+      await reloadSecurityModalBody(root);
+    },
+  });
+}
+
+async function reloadSecurityModalBody(root) {
+  const bodyEl = (root || $("#modal-root")).querySelector(".modal-body");
+  if (!bodyEl) return;
+  try {
+    const sec = await api("/api/security/status");
+    await refreshMeSilent();
+    bodyEl.innerHTML = renderSecurityModalBody(sec);
+  } catch (e) {
+    bodyEl.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
+  }
+}
+
+async function handleRegisterWebAuthnForm(form) {
+  const fd = new FormData(form);
+  const name = String(fd.get("key_name") || "").trim() || "Security Key";
+  const btn = form.querySelector("#webauthn-reg-btn");
+  const statusEl = form.querySelector("#webauthn-reg-status");
+  const setStatus = (msg) => {
+    if (statusEl) statusEl.textContent = msg || "";
+  };
+  if (btn) btn.disabled = true;
+  try {
+    let stepTok = "";
+    if (state.me && state.me.vault_initialized) {
+      setStatus("Authorize with an existing hardware key or offline recovery key…");
+      stepTok = await ensureStepUpViaTouchOrPrompt();
+    }
+    const fin = await enrollWebAuthnPRFKey(name, stepTok, setStatus);
+    if (fin && fin.recovery_key) {
+      state.oneTimeRecoveryKey = fin.recovery_key;
+    }
+    toast("Hardware security key enrolled", "ok");
+    await reloadSecurityModalBody($("#modal-root"));
+  } catch (e) {
+    setStatus("");
+    toast(e.message || String(e), "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function deleteWebAuthnKey(credId) {
+  if (!confirm("Remove this hardware security key from your Vault?")) return;
+  try {
+    const stepTok = await ensureStepUpViaTouchOrPrompt();
+    await api(`/api/security/webauthn/${encodeURIComponent(credId)}`, {
+      method: "DELETE",
+      body: { step_up_token: stepTok },
+    });
+    toast("Hardware key removed", "ok");
+    await reloadSecurityModalBody($("#modal-root"));
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+async function rotateRecoveryKey() {
+  if (!confirm("Generate a new Offline Recovery Key? Your previous recovery key will stop working immediately.")) return;
+  try {
+    let proof;
+    if (state.me && state.me.webauthn_count > 0) {
+      try {
+        toast("Touch your hardware security key to rotate the Offline Recovery Key…");
+        proof = await runWebAuthnPRFAssertion();
+      } catch (err) {
+        const rk = prompt(`${err.message}\n\nOr enter your current Offline Recovery Key (RATCHET-RK-…):`);
+        if (!rk || !rk.trim()) return;
+        proof = { method: "recovery", recovery_key: rk.trim() };
+      }
+    } else {
+      const rk = prompt("Enter your current Offline Recovery Key (RATCHET-RK-…):");
+      if (!rk || !rk.trim()) return;
+      proof = { method: "recovery", recovery_key: rk.trim() };
+    }
+    const res = await api("/api/security/recovery/rotate", { method: "POST", body: proof });
+    if (res && res.recovery_key) {
+      state.oneTimeRecoveryKey = res.recovery_key;
+      toast("New Offline Recovery Key generated — save it now", "ok");
+      await reloadSecurityModalBody($("#modal-root"));
+    }
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+function renderUnlockPodBody(pod) {
+  const hasHW = Boolean(state.me && state.me.webauthn_count > 0);
+  const mode = hasHW ? unlockModalMode : "recovery";
+  const hrs = Number(((pod.auto_lock_seconds || 43200) / 3600).toFixed(1));
+  return `
+    <div class="muted small" style="margin-bottom:14px">
+      Unlock <b>${esc(pod.display_name || pod.slug)}</b> into Control Plane RAM (auto-locks after ${hrs}h of inactivity or on daemon restart).
+    </div>
+    ${
+      mode === "webauthn"
+        ? `
+      <div class="unlock-touch-card">
+        <div class="unlock-touch-icon">🔑</div>
+        <div id="unlock-touch-status" class="unlock-touch-status">Waiting for hardware security key touch…</div>
+        <div style="display:flex; gap:8px; justify-content:center; margin-top:12px; flex-wrap:wrap">
+          <button type="button" class="btn primary" id="unlock-touch-btn" data-action="unlock-touch-again">Touch Security Key</button>
+          <button type="button" class="btn ghost small" data-action="unlock-switch-mode" data-mode="recovery">Use Offline Recovery Key</button>
+        </div>
+      </div>`
+        : `
+      <form data-form="unlock-pod-recovery" data-pod-id="${escAttr(pod.id)}">
+        ${field(
+          "Offline Recovery Key",
+          `<input type="password" name="recovery_key" id="unlock-recovery-input" class="mono" autocomplete="off" spellcheck="false" placeholder="RATCHET-RK-XXXX-XXXX-…">`,
+          "256-bit offline recovery key saved when your Vault was initialized"
+        )}
+        <div style="display:flex; gap:8px; justify-content:space-between; align-items:center; margin-top:12px">
+          ${hasHW ? `<button type="button" class="btn ghost small" data-action="unlock-switch-mode" data-mode="webauthn">← Use Hardware Key</button>` : `<span></span>`}
+          <button type="submit" class="btn primary">${POD_UNLOCKED_EMOJI} Unlock Pod</button>
+        </div>
+      </form>`
+    }`;
+}
+
+function openUnlockPodModal(podId, onUnlocked) {
+  const pod = state.pods.find((p) => p.id === podId);
+  if (!pod) return;
+  unlockModalPodId = podId;
+  unlockModalCallback = typeof onUnlocked === "function" ? onUnlocked : null;
+  unlockModalMode = state.me && state.me.webauthn_count > 0 ? "webauthn" : "recovery";
+  unlockInflight = false;
+
+  openModal(`${POD_LOCKED_EMOJI} Unlock Pod · ${pod.display_name || pod.slug}`, renderUnlockPodBody(pod), {
+    onMount: () => {
+      if (unlockModalMode === "webauthn") {
+        void triggerWebAuthnPodUnlock(podId);
+      } else {
+        const inp = $("#unlock-recovery-input");
+        if (inp) inp.focus();
+      }
+    },
+  });
+}
+
+function applyUnlockedPodState(podId, res) {
+  const pod = state.pods.find((p) => p.id === podId);
+  if (pod) {
+    pod.locked = false;
+    if (res && res.vm_status) pod.vm_status = res.vm_status;
+    else if (pod.vm_status) {
+      pod.vm_status.locked = false;
+      if (pod.vm_status.state === "locked") pod.vm_status.state = "reaped";
+    }
+  }
+  renderSidebar();
+  const bot = selectedBot();
+  const selPod = selectedPod();
+  if (bot && selPod && selPod.id === podId) {
+    updateThreadBanner(bot, selPod);
+  }
+}
+
+async function triggerWebAuthnPodUnlock(podId) {
+  if (unlockInflight) return;
+  unlockInflight = true;
+  const statusEl = $("#unlock-touch-status");
+  const btn = $("#unlock-touch-btn");
+  if (statusEl) statusEl.textContent = "Touch your blinking hardware security key…";
+  if (btn) btn.disabled = true;
+  try {
+    const proof = await runWebAuthnPRFAssertion();
+    if (statusEl) statusEl.textContent = "Decrypting Pod volume key…";
+    const res = await api(`/api/pods/${encodeURIComponent(podId)}/unlock`, {
+      method: "POST",
+      body: proof,
+    });
+    applyUnlockedPodState(podId, res);
+    const cb = unlockModalCallback;
+    unlockModalCallback = null;
+    closeModal();
+    toast("Pod unlocked", "ok");
+    if (cb) cb();
+  } catch (e) {
+    if (statusEl) statusEl.textContent = e.message || "Hardware key touch cancelled or failed.";
+  } finally {
+    unlockInflight = false;
+    const b2 = $("#unlock-touch-btn");
+    if (b2) b2.disabled = false;
+  }
+}
+
+async function submitUnlockPodRecovery(form) {
+  const podId = form.dataset.podId || unlockModalPodId;
+  const fd = new FormData(form);
+  const rk = String(fd.get("recovery_key") || "").trim();
+  if (!rk) {
+    toast("Enter your Offline Recovery Key", "error");
+    return;
+  }
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(podId)}/unlock`, {
+      method: "POST",
+      body: { method: "recovery", recovery_key: rk },
+    });
+    applyUnlockedPodState(podId, res);
+    const cb = unlockModalCallback;
+    unlockModalCallback = null;
+    closeModal();
+    toast("Pod unlocked with Offline Recovery Key", "ok");
+    if (cb) cb();
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+async function lockPod(podId) {
+  const pod = state.pods.find((p) => p.id === podId);
+  if (!pod) return;
+  try {
+    const st = await api(`/api/pods/${encodeURIComponent(podId)}/lock`, { method: "POST" });
+    pod.locked = true;
+    if (st) pod.vm_status = st;
+    renderSidebar();
+    const bot = selectedBot();
+    const selPod = selectedPod();
+    if (bot && selPod && selPod.id === podId) {
+      updateThreadBanner(bot, selPod);
+    }
+    if (podTop.podId === podId) {
+      closeModal();
+    } else {
+      const modalRoot = $("#modal-root");
+      if (modalRoot && modalRoot.querySelector('form[data-form="pod"]')) {
+        openPodModal(pod);
+      }
+    }
+    toast("Pod locked and volume key wiped from RAM", "ok");
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
 
@@ -3890,7 +4589,10 @@ function collectPod(form) {
   const get = (k) => String(fd.get(k) || "").trim();
   const rawCPU = get("cpu_limit");
   const rawMem = get("memory_limit_mb");
-  return {
+  const encCb = form.querySelector('[name="encrypted"]');
+  const rawHours = get("auto_lock_hours");
+  const hours = rawHours === "" ? 12 : Math.max(0.0167, parseFloat(rawHours) || 12);
+  const out = {
     display_name: get("display_name"),
     slug: get("slug"),
     sandbox_image: get("sandbox_image"),
@@ -3905,6 +4607,15 @@ function collectPod(form) {
       .map((s) => s.trim())
       .filter(Boolean),
   };
+  if (encCb) {
+    out.encrypted = encCb.checked;
+    if (encCb.checked) {
+      out.auto_lock_seconds = Math.max(60, Math.round(hours * 3600));
+    }
+  } else if (form.querySelector('[name="auto_lock_hours"]')) {
+    out.auto_lock_seconds = Math.max(60, Math.round(hours * 3600));
+  }
+  return out;
 }
 
 function collectBot(form) {
@@ -4038,6 +4749,8 @@ async function handleFormSubmit(form) {
   if (kind === "bot") return saveBot(form);
   if (kind === "webhook") return createWebhook(form);
   if (kind === "install-skill") return installSkill(form);
+  if (kind === "register-webauthn") return handleRegisterWebAuthnForm(form);
+  if (kind === "unlock-pod-recovery") return submitUnlockPodRecovery(form);
 }
 
 // ---------------------------------------------------------------------------
@@ -4270,7 +4983,13 @@ function handlePodVMStatus(ev) {
   const pod = state.pods.find((x) => x.id === podId);
   if (pod) {
     pod.vm_status = p;
+    if (typeof p.locked === "boolean") pod.locked = p.locked;
+    else if (p.state === "locked") pod.locked = true;
     renderSidebar();
+    const selPod = selectedPod();
+    if (selPod && selPod.id === podId && selectedBot()) {
+      updateThreadBanner(selectedBot(), selPod);
+    }
   }
 }
 
@@ -4356,6 +5075,55 @@ document.addEventListener("click", (e) => {
       break;
     case "global-skills":
       openGlobalSkills();
+      break;
+    case "open-security":
+      openSecurityModal();
+      break;
+    case "open-unlock-pod":
+      openUnlockPodModal(el.dataset.podId);
+      break;
+    case "lock-pod":
+      lockPod(el.dataset.podId);
+      break;
+    case "unlock-touch-again":
+      if (unlockModalPodId) void triggerWebAuthnPodUnlock(unlockModalPodId);
+      break;
+    case "unlock-switch-mode": {
+      unlockModalMode = el.dataset.mode || "recovery";
+      const up = state.pods.find((x) => x.id === unlockModalPodId);
+      const mb = $("#modal-root .modal-body");
+      if (up && mb) {
+        mb.innerHTML = renderUnlockPodBody(up);
+        if (unlockModalMode === "webauthn") void triggerWebAuthnPodUnlock(up.id);
+        else {
+          const inp = $("#unlock-recovery-input");
+          if (inp) inp.focus();
+        }
+      }
+      break;
+    }
+    case "copy-recovery-key":
+      if (state.oneTimeRecoveryKey) copyToClipboard(state.oneTimeRecoveryKey);
+      break;
+    case "download-recovery-key":
+      if (state.oneTimeRecoveryKey) {
+        const user = (state.me && state.me.user) || "ratchet";
+        downloadText(
+          `ratchet-vault-recovery-key.txt`,
+          `Ratchet Zero-Knowledge Vault Offline Recovery Key\nAccount: ${user}\nGenerated: ${new Date().toISOString()}\n\n${state.oneTimeRecoveryKey}\n\nKeep this file in an offline password manager or safe. Ratchet never stores a copy.\n`,
+          "text/plain"
+        );
+      }
+      break;
+    case "dismiss-recovery-banner":
+      state.oneTimeRecoveryKey = "";
+      void reloadSecurityModalBody($("#modal-root"));
+      break;
+    case "delete-webauthn-key":
+      deleteWebAuthnKey(el.dataset.credId);
+      break;
+    case "rotate-recovery-key":
+      rotateRecoveryKey();
       break;
     case "new-pod":
       openPodModal(null);

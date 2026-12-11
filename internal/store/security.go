@@ -1,0 +1,207 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+const webAuthnColumns = `id, user, name, credential_id, public_key_alg, public_key_b64, prf_salt_b64, wrapped_key, sign_count, transports_json, created_at, last_used_at`
+
+func scanWebAuthnCred(sc rowScanner, c *model.WebAuthnCredential) error {
+	var signCount int64
+	var transportsJSON string
+	var createdAt int64
+	var lastUsed sql.NullInt64
+	if err := sc.Scan(
+		&c.ID, &c.User, &c.Name, &c.CredentialIDB64,
+		&c.PublicKeyAlg, &c.PublicKeyB64, &c.PRFSaltB64, &c.WrappedKey, &signCount,
+		&transportsJSON, &createdAt, &lastUsed,
+	); err != nil {
+		return err
+	}
+	if signCount >= 0 {
+		c.SignCount = uint32(signCount)
+	}
+	c.Transports = unmarshalStringSlice(transportsJSON)
+	c.CreatedAt = fromNanos(createdAt)
+	if lastUsed.Valid && lastUsed.Int64 > 0 {
+		t := fromNanos(lastUsed.Int64)
+		c.LastUsedAt = &t
+	}
+	return nil
+}
+
+// SaveVaultConfig inserts or updates a user's zero-knowledge Vault public key,
+// PRF salt, and Offline Recovery Key wrapped slot.
+func (s *SQLiteStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) error {
+	cfg.User = strings.TrimSpace(cfg.User)
+	if cfg.User == "" || strings.TrimSpace(cfg.PublicKeyB64) == "" || strings.TrimSpace(cfg.PRFSaltB64) == "" {
+		return fmt.Errorf("store: vault_config user, public_key_b64, and prf_salt_b64 are required")
+	}
+	if cfg.CreatedAt.IsZero() {
+		cfg.CreatedAt = nowUTC()
+	}
+	var rotatedAt any
+	if cfg.RecoveryRotatedAt != nil && !cfg.RecoveryRotatedAt.IsZero() {
+		rotatedAt = toNanos(*cfg.RecoveryRotatedAt)
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO vault_config (user, public_key_b64, prf_salt_b64, recovery_salt_b64, recovery_wrapped_key, recovery_rotated_at, created_at)
+		 VALUES (?,?,?,?,?,?,?)
+		 ON CONFLICT(user) DO UPDATE SET
+		   public_key_b64       = excluded.public_key_b64,
+		   prf_salt_b64         = excluded.prf_salt_b64,
+		   recovery_salt_b64    = excluded.recovery_salt_b64,
+		   recovery_wrapped_key = excluded.recovery_wrapped_key,
+		   recovery_rotated_at  = excluded.recovery_rotated_at`,
+		cfg.User, cfg.PublicKeyB64, cfg.PRFSaltB64,
+		cfg.RecoverySaltB64, cfg.RecoveryWrappedKey, rotatedAt,
+		toNanos(cfg.CreatedAt),
+	)
+	return err
+}
+
+// GetVaultConfig returns a user's zero-knowledge Vault configuration, or (nil, nil) if uninitialized.
+func (s *SQLiteStore) GetVaultConfig(ctx context.Context, user string) (*model.VaultConfig, error) {
+	var cfg model.VaultConfig
+	var rotatedAt sql.NullInt64
+	var createdAt int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT user, public_key_b64, prf_salt_b64, recovery_salt_b64, recovery_wrapped_key, recovery_rotated_at, created_at
+		 FROM vault_config WHERE user = ?`,
+		strings.TrimSpace(user),
+	).Scan(
+		&cfg.User, &cfg.PublicKeyB64, &cfg.PRFSaltB64,
+		&cfg.RecoverySaltB64, &cfg.RecoveryWrappedKey, &rotatedAt, &createdAt,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	cfg.CreatedAt = fromNanos(createdAt)
+	if rotatedAt.Valid && rotatedAt.Int64 > 0 {
+		t := fromNanos(rotatedAt.Int64)
+		cfg.RecoveryRotatedAt = &t
+	}
+	return &cfg, nil
+}
+
+// CreateWebAuthnCredential enrolls a hardware PRF security key for a user.
+func (s *SQLiteStore) CreateWebAuthnCredential(ctx context.Context, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {
+	cred.User = strings.TrimSpace(cred.User)
+	if cred.User == "" {
+		return model.WebAuthnCredential{}, fmt.Errorf("store: webauthn user must not be empty")
+	}
+	if strings.TrimSpace(cred.CredentialIDB64) == "" || strings.TrimSpace(cred.PublicKeyB64) == "" {
+		return model.WebAuthnCredential{}, fmt.Errorf("store: webauthn credential_id and public_key are required")
+	}
+	if strings.TrimSpace(cred.WrappedKey) == "" {
+		return model.WebAuthnCredential{}, fmt.Errorf("store: webauthn PRF wrapped_key is required")
+	}
+	if cred.ID == "" {
+		cred.ID = newUUID()
+	}
+	if strings.TrimSpace(cred.Name) == "" {
+		cred.Name = "Security Key"
+	}
+	if cred.CreatedAt.IsZero() {
+		cred.CreatedAt = nowUTC()
+	}
+	var lastUsed any
+	if cred.LastUsedAt != nil && !cred.LastUsedAt.IsZero() {
+		lastUsed = toNanos(*cred.LastUsedAt)
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO webauthn_credentials (`+webAuthnColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		cred.ID, cred.User, cred.Name, cred.CredentialIDB64,
+		cred.PublicKeyAlg, cred.PublicKeyB64, cred.PRFSaltB64, cred.WrappedKey, int64(cred.SignCount),
+		marshalStringSlice(cred.Transports), toNanos(cred.CreatedAt), lastUsed,
+	)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return model.WebAuthnCredential{}, fmt.Errorf("store: security key is already registered")
+		}
+		return model.WebAuthnCredential{}, err
+	}
+	if cred.Transports == nil {
+		cred.Transports = []string{}
+	}
+	return cred, nil
+}
+
+// ListWebAuthnCredentials returns all hardware security keys enrolled by user.
+func (s *SQLiteStore) ListWebAuthnCredentials(ctx context.Context, user string) ([]model.WebAuthnCredential, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+webAuthnColumns+` FROM webauthn_credentials WHERE user = ? ORDER BY created_at ASC`,
+		strings.TrimSpace(user),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.WebAuthnCredential{}
+	for rows.Next() {
+		var c model.WebAuthnCredential
+		if err := scanWebAuthnCred(rows, &c); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// GetWebAuthnCredentialByCredID looks up an enrolled credential by base64url raw ID.
+func (s *SQLiteStore) GetWebAuthnCredentialByCredID(ctx context.Context, credIDB64 string) (model.WebAuthnCredential, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+webAuthnColumns+` FROM webauthn_credentials WHERE credential_id = ?`,
+		strings.TrimSpace(credIDB64),
+	)
+	var c model.WebAuthnCredential
+	if err := scanWebAuthnCred(row, &c); err != nil {
+		if err == sql.ErrNoRows {
+			return model.WebAuthnCredential{}, ErrNotFound
+		}
+		return model.WebAuthnCredential{}, err
+	}
+	return c, nil
+}
+
+// UpdateWebAuthnCredentialUsage updates sign_count and last_used_at after an assertion.
+func (s *SQLiteStore) UpdateWebAuthnCredentialUsage(ctx context.Context, id string, signCount uint32, usedAt time.Time) error {
+	if usedAt.IsZero() {
+		usedAt = nowUTC()
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ? WHERE id = ?`,
+		int64(signCount), toNanos(usedAt), id,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteWebAuthnCredential removes a hardware security key owned by user.
+func (s *SQLiteStore) DeleteWebAuthnCredential(ctx context.Context, id, user string) error {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM webauthn_credentials WHERE id = ? AND user = ?`,
+		id, strings.TrimSpace(user),
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

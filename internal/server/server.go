@@ -19,6 +19,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 	"github.com/google/uuid"
 )
 
@@ -41,6 +42,7 @@ type Deps struct {
 	Hub             model.EventBroadcaster
 	Logs            model.LogStore
 	Actor           ActorService
+	Vault           *vault.Vault
 	Transcriber     model.Transcriber
 	SearXNGEnabled  bool
 	AuthMiddleware  func(http.Handler) http.Handler
@@ -100,6 +102,18 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/pods/{podID}/container/reset", s.handleResetPodVM)
 	authed.HandleFunc("GET /api/pods/{podID}/top", s.handleGetPodTop)
 	authed.HandleFunc("POST /api/pods/{podID}/processes/{pid}/kill", s.handleKillPodPID)
+	authed.HandleFunc("POST /api/pods/{podID}/unlock", s.handleUnlockPod)
+	authed.HandleFunc("POST /api/pods/{podID}/lock", s.handleLockPod)
+
+	// Zero-Knowledge Vault Security (WebAuthn PRF hardware keys & Offline Recovery Key)
+	authed.HandleFunc("GET /api/security/status", s.handleSecurityStatus)
+	authed.HandleFunc("POST /api/security/webauthn/register/begin", s.handleWebAuthnRegisterBegin)
+	authed.HandleFunc("POST /api/security/webauthn/register/finish", s.handleWebAuthnRegisterFinish)
+	authed.HandleFunc("POST /api/security/webauthn/register/activate", s.handleWebAuthnRegisterActivate)
+	authed.HandleFunc("POST /api/security/webauthn/authenticate/begin", s.handleWebAuthnAuthenticateBegin)
+	authed.HandleFunc("POST /api/security/step-up", s.handleSecurityStepUp)
+	authed.HandleFunc("POST /api/security/recovery/rotate", s.handleRotateRecoveryKey)
+	authed.HandleFunc("DELETE /api/security/webauthn/{credID}", s.handleDeleteWebAuthn)
 
 	// Bots
 	authed.HandleFunc("GET /api/pods/{podID}/bots", s.handleListPodBots)
@@ -157,18 +171,37 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	sttEnabled := s.deps.Transcriber != nil && s.deps.Transcriber.Enabled()
+	user := s.deps.UserFromContext(r.Context())
+	autoLockS := s.deps.Cfg.DefaultAutoLockS
+	if autoLockS <= 0 {
+		autoLockS = model.DefaultAutoLockSeconds
+	}
+	var vaultInit bool
+	var webauthnCount int
+	if s.deps.Store != nil && user != "" {
+		if vcfg, err := s.deps.Store.GetVaultConfig(r.Context(), user); err == nil && vcfg != nil {
+			vaultInit = true
+		}
+		if creds, err := s.deps.Store.ListWebAuthnCredentials(r.Context(), user); err == nil {
+			webauthnCount = len(creds)
+		}
+	}
 	resp := model.MeResponse{
-		User:               s.deps.UserFromContext(r.Context()),
-		SearXNGEnabled:     s.deps.SearXNGEnabled,
-		STTEnabled:         sttEnabled,
-		DefaultModel:       s.deps.Cfg.LLMDefaultModel,
-		VisionModel:        s.deps.Cfg.LLMVisionModel,
-		LLMBaseURL:         s.deps.Cfg.LLMBaseURL,
-		MaxBotHops:         s.deps.Cfg.MaxBotHops,
-		DefaultPodCPUs:     s.deps.Cfg.DefaultPodCPUs,
-		DefaultPodMemoryMB: s.deps.Cfg.DefaultPodMemoryMB,
-		MaxPodCPUs:         s.deps.Cfg.MaxPodCPUs,
-		MaxPodMemoryMB:     s.deps.Cfg.MaxPodMemoryMB,
+		User:                   user,
+		SearXNGEnabled:         s.deps.SearXNGEnabled,
+		STTEnabled:             sttEnabled,
+		DefaultModel:           s.deps.Cfg.LLMDefaultModel,
+		VisionModel:            s.deps.Cfg.LLMVisionModel,
+		LLMBaseURL:             s.deps.Cfg.LLMBaseURL,
+		MaxBotHops:             s.deps.Cfg.MaxBotHops,
+		DefaultPodCPUs:         s.deps.Cfg.DefaultPodCPUs,
+		DefaultPodMemoryMB:     s.deps.Cfg.DefaultPodMemoryMB,
+		MaxPodCPUs:             s.deps.Cfg.MaxPodCPUs,
+		MaxPodMemoryMB:         s.deps.Cfg.MaxPodMemoryMB,
+		DefaultAutoLockSeconds: autoLockS,
+		VaultInitialized:       vaultInit,
+		HasUnlockFactors:       vaultInit && webauthnCount > 0,
+		WebAuthnCount:          webauthnCount,
 	}
 	if sttEnabled {
 		resp.STTModel = s.deps.Transcriber.Model()
@@ -332,26 +365,56 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStatus {
-	if s.deps.Sandbox == nil {
-		return model.PodVMStatus{
-			PodID:         pod.ID,
-			PodSlug:       pod.Slug,
-			State:         "reaped",
-			ContainerName: "ratchet-pod-" + pod.Slug,
-			Image:         pod.SandboxImage,
+	var st model.PodVMStatus
+	if s.deps.Sandbox != nil {
+		var err error
+		st, err = s.deps.Sandbox.PodStatus(ctx, pod)
+		if err == nil {
+			s.overlayVaultLockState(pod, &st)
+			return st
 		}
 	}
-	st, err := s.deps.Sandbox.PodStatus(ctx, pod)
-	if err != nil {
-		return model.PodVMStatus{
-			PodID:         pod.ID,
-			PodSlug:       pod.Slug,
-			State:         "reaped",
-			ContainerName: "ratchet-pod-" + pod.Slug,
-			Image:         pod.SandboxImage,
-		}
+	st = model.PodVMStatus{
+		PodID:         pod.ID,
+		PodSlug:       pod.Slug,
+		State:         "reaped",
+		ContainerName: "ratchet-pod-" + pod.Slug,
+		Image:         pod.SandboxImage,
 	}
+	s.overlayVaultLockState(pod, &st)
 	return st
+}
+
+func (s *Server) overlayVaultLockState(pod model.Pod, st *model.PodVMStatus) {
+	if !pod.Encrypted {
+		return
+	}
+	st.Encrypted = true
+	if s.deps.Vault == nil {
+		st.Locked = true
+		st.UnlockedUntil = nil
+		if st.State == "reaped" {
+			st.State = "locked"
+		}
+		return
+	}
+	locked, until := s.deps.Vault.PodLockState(pod)
+	st.Locked = locked
+	st.UnlockedUntil = until
+	if locked && st.State == "reaped" {
+		st.State = "locked"
+	}
+}
+
+func (s *Server) isPodLocked(pod model.Pod) bool {
+	if !pod.Encrypted {
+		return false
+	}
+	if s.deps.Vault == nil {
+		return true
+	}
+	locked, _ := s.deps.Vault.PodLockState(pod)
+	return locked
 }
 
 func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
@@ -370,9 +433,11 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 		if bots == nil {
 			bots = []model.Bot{}
 		}
+		vm := s.podVMStatus(r.Context(), p)
+		p.Locked = vm.Locked
 		out = append(out, model.PodWithDetails{
 			Pod:      p,
-			VMStatus: s.podVMStatus(r.Context(), p),
+			VMStatus: vm,
 			Bots:     bots,
 		})
 	}
@@ -428,7 +493,7 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	req.ID = ""
+	req.ID = uuid.NewString()
 	req.CreatedBy = s.deps.UserFromContext(r.Context())
 	if strings.TrimSpace(req.DisplayName) == "" {
 		req.DisplayName = req.Slug
@@ -439,10 +504,58 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 	if req.IdleReapSeconds <= 0 {
 		req.IdleReapSeconds = s.deps.Cfg.DefaultIdleReapS
 	}
+
+	var initialDEK []byte
+	if req.Encrypted {
+		if s.deps.Vault == nil {
+			writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
+			return
+		}
+		vcfg, err := s.deps.Store.GetVaultConfig(r.Context(), req.CreatedBy)
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		if vcfg == nil || strings.TrimSpace(vcfg.PublicKeyB64) == "" {
+			writeError(w, http.StatusBadRequest, "Initialize Vault Security (register a hardware security key) before creating an encrypted Pod.")
+			return
+		}
+		if req.AutoLockSeconds <= 0 {
+			req.AutoLockSeconds = s.deps.Cfg.DefaultAutoLockS
+			if req.AutoLockSeconds <= 0 {
+				req.AutoLockSeconds = model.DefaultAutoLockSeconds
+			}
+		}
+		if req.AutoLockSeconds < 60 {
+			req.AutoLockSeconds = 60
+		}
+		dek, err := vault.GenerateDEK()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "generate pod volume key: "+err.Error())
+			return
+		}
+		sealed, err := vault.SealPodDEKToPublicKey(vcfg.PublicKeyB64, req.ID, dek)
+		if err != nil {
+			vault.ZeroBytes(dek)
+			writeError(w, http.StatusInternalServerError, "seal pod volume key: "+err.Error())
+			return
+		}
+		req.EncryptedDEK = sealed
+		initialDEK = dek
+		defer vault.ZeroBytes(initialDEK)
+	} else {
+		req.EncryptedDEK = ""
+		req.AutoLockSeconds = 0
+	}
+
 	created, err := s.deps.Store.CreatePod(r.Context(), req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if created.Encrypted && len(initialDEK) == 32 && s.deps.Vault != nil {
+		s.deps.Vault.UnlockPodWithDEK(created, initialDEK)
+		created.Locked = false
 	}
 	writeJSON(w, http.StatusCreated, created)
 }
@@ -461,9 +574,11 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 	if bots == nil {
 		bots = []model.Bot{}
 	}
+	vm := s.podVMStatus(r.Context(), pod)
+	pod.Locked = vm.Locked
 	writeJSON(w, http.StatusOK, model.PodWithDetails{
 		Pod:      pod,
-		VMStatus: s.podVMStatus(r.Context(), pod),
+		VMStatus: vm,
 		Bots:     bots,
 	})
 }
@@ -507,6 +622,20 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if req.IdleReapSeconds <= 0 {
 		req.IdleReapSeconds = existing.IdleReapSeconds
 	}
+	req.Encrypted = existing.Encrypted
+	req.EncryptedDEK = existing.EncryptedDEK
+	if existing.Encrypted {
+		if req.AutoLockSeconds <= 0 {
+			req.AutoLockSeconds = existing.AutoLockSeconds
+			if req.AutoLockSeconds <= 0 {
+				req.AutoLockSeconds = model.DefaultAutoLockSeconds
+			}
+		} else if req.AutoLockSeconds < 60 {
+			req.AutoLockSeconds = 60
+		}
+	} else {
+		req.AutoLockSeconds = 0
+	}
 	req.CreatedBy = existing.CreatedBy
 	req.CreatedAt = existing.CreatedAt
 
@@ -515,6 +644,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if updated.Encrypted && s.deps.Vault != nil {
+		s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)
+	}
+	updated.Locked = s.isPodLocked(updated)
 	if s.deps.Sandbox != nil {
 		_ = s.deps.Sandbox.ApplyPodLimits(r.Context(), updated)
 		if s.deps.Hub != nil {
@@ -541,6 +674,9 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 				s.deps.Actor.StopBot(b.ID)
 			}
 		}
+	}
+	if s.deps.Vault != nil {
+		s.deps.Vault.LockPod(pod.ID)
 	}
 	if s.deps.Sandbox != nil {
 		_ = s.deps.Sandbox.RemovePodResources(r.Context(), pod, true)
@@ -1373,6 +1509,10 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 }
 
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
+	if errors.Is(err, model.ErrPodLocked) {
+		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
+		return
+	}
 	msg := err.Error()
 	low := strings.ToLower(msg)
 	if errors.Is(err, sql.ErrNoRows) || strings.Contains(low, "not found") {

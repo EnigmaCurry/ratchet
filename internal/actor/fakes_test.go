@@ -556,6 +556,25 @@ func (s *fakeStore) GetCachedPodSkills(ctx context.Context, podID, botName strin
 	defer s.mu.Unlock()
 	return s.cachedSkills[podID+"/"+botName], nil
 }
+func (s *fakeStore) SaveVaultConfig(ctx context.Context, cfg model.VaultConfig) error { return nil }
+func (s *fakeStore) GetVaultConfig(ctx context.Context, user string) (*model.VaultConfig, error) {
+	return nil, nil
+}
+func (s *fakeStore) CreateWebAuthnCredential(ctx context.Context, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {
+	return cred, nil
+}
+func (s *fakeStore) ListWebAuthnCredentials(ctx context.Context, user string) ([]model.WebAuthnCredential, error) {
+	return nil, nil
+}
+func (s *fakeStore) GetWebAuthnCredentialByCredID(ctx context.Context, credIDB64 string) (model.WebAuthnCredential, error) {
+	return model.WebAuthnCredential{}, fmt.Errorf("not found")
+}
+func (s *fakeStore) UpdateWebAuthnCredentialUsage(ctx context.Context, id string, signCount uint32, usedAt time.Time) error {
+	return nil
+}
+func (s *fakeStore) DeleteWebAuthnCredential(ctx context.Context, id, user string) error {
+	return nil
+}
 
 // ---------------------------------------------------------------------------
 // fakeSandbox: in-memory implementation of model.SandboxManager.

@@ -87,11 +87,21 @@ type ContainerCreateConfig struct {
 	HostConfig HostConfig
 }
 
+// DeviceMapping maps a host device into a container (e.g. /dev/fuse for gocryptfs).
+type DeviceMapping struct {
+	PathOnHost        string `json:"PathOnHost"`
+	PathInContainer   string `json:"PathInContainer"`
+	CgroupPermissions string `json:"CgroupPermissions"`
+}
+
 // HostConfig is the subset of Docker's HostConfig we set.
 type HostConfig struct {
 	Init        bool
 	NetworkMode string
 	Binds       []string
+	CapAdd      []string
+	Devices     []DeviceMapping
+	SecurityOpt []string
 	Memory      int64 // bytes; 0 = unlimited
 	MemorySwap  int64 // bytes; 0 = Docker default
 	NanoCPUs    int64 // 1e-9 CPU units; 0 = unlimited
@@ -453,6 +463,15 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 		"Init":        cfg.HostConfig.Init,
 		"NetworkMode": cfg.HostConfig.NetworkMode,
 		"Binds":       cfg.HostConfig.Binds,
+	}
+	if len(cfg.HostConfig.CapAdd) > 0 {
+		hc["CapAdd"] = cfg.HostConfig.CapAdd
+	}
+	if len(cfg.HostConfig.Devices) > 0 {
+		hc["Devices"] = cfg.HostConfig.Devices
+	}
+	if len(cfg.HostConfig.SecurityOpt) > 0 {
+		hc["SecurityOpt"] = cfg.HostConfig.SecurityOpt
 	}
 	if cfg.HostConfig.Memory > 0 {
 		hc["Memory"] = cfg.HostConfig.Memory

@@ -849,3 +849,91 @@ func TestPodResourceLimitsPersistAndMigrate(t *testing.T) {
 		t.Fatalf("UpdatePod limits = (cpu=%v, mem=%d), want (0, 8192)", updated.CPULimit, updated.MemoryLimitMB)
 	}
 }
+
+func TestEncryptedPodAndSecurityCredentials(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	created, err := s.CreatePod(ctx, model.Pod{
+		Slug:            "vaultpod",
+		DisplayName:     "Vault Pod",
+		Encrypted:       true,
+		EncryptedDEK:    "sealed-dek-blob",
+		AutoLockSeconds: 43200,
+	})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	if !created.Encrypted || created.EncryptedDEK != "sealed-dek-blob" || created.AutoLockSeconds != 43200 {
+		t.Fatalf("CreatePod encrypted fields = %+v", created)
+	}
+
+	// Updating AutoLockSeconds with empty EncryptedDEK (as decoded from JSON) preserves Encrypted + EncryptedDEK.
+	updReq := created
+	updReq.EncryptedDEK = ""
+	updReq.AutoLockSeconds = 7200
+	updated, err := s.UpdatePod(ctx, updReq)
+	if err != nil {
+		t.Fatalf("UpdatePod: %v", err)
+	}
+	if !updated.Encrypted || updated.EncryptedDEK != "sealed-dek-blob" || updated.AutoLockSeconds != 7200 {
+		t.Fatalf("UpdatePod encrypted fields = %+v", updated)
+	}
+
+	// VaultConfig CRUD
+	if got, err := s.GetVaultConfig(ctx, "ryan@example.com"); err != nil || got != nil {
+		t.Fatalf("initial GetVaultConfig = %+v %v", got, err)
+	}
+	now := time.Now().UTC()
+	if err := s.SaveVaultConfig(ctx, model.VaultConfig{
+		User:               "ryan@example.com",
+		PublicKeyB64:       "pub-key-b64",
+		PRFSaltB64:         "prf-salt-b64",
+		RecoverySaltB64:    "rec-salt-b64",
+		RecoveryWrappedKey: "rec-wrapped-key",
+		RecoveryRotatedAt:  &now,
+	}); err != nil {
+		t.Fatalf("SaveVaultConfig: %v", err)
+	}
+	vcfg, err := s.GetVaultConfig(ctx, "ryan@example.com")
+	if err != nil || vcfg == nil || vcfg.PublicKeyB64 != "pub-key-b64" || vcfg.RecoveryWrappedKey != "rec-wrapped-key" {
+		t.Fatalf("GetVaultConfig = %+v %v", vcfg, err)
+	}
+
+	// WebAuthn PRF credential CRUD
+	cred, err := s.CreateWebAuthnCredential(ctx, model.WebAuthnCredential{
+		User:            "ryan@example.com",
+		Name:            "YubiKey 5",
+		CredentialIDB64: "cred-abc-123",
+		PublicKeyAlg:    -7,
+		PublicKeyB64:    "pkix-b64",
+		PRFSaltB64:      "prf-salt-b64",
+		WrappedKey:      "prf-wrapped-vault-key",
+		SignCount:       1,
+		Transports:      []string{"usb", "nfc"},
+	})
+	if err != nil {
+		t.Fatalf("CreateWebAuthnCredential: %v", err)
+	}
+	list, err := s.ListWebAuthnCredentials(ctx, "ryan@example.com")
+	if err != nil || len(list) != 1 || list[0].Name != "YubiKey 5" || list[0].WrappedKey != "prf-wrapped-vault-key" {
+		t.Fatalf("ListWebAuthnCredentials = %+v %v", list, err)
+	}
+	byCID, err := s.GetWebAuthnCredentialByCredID(ctx, "cred-abc-123")
+	if err != nil || byCID.ID != cred.ID || byCID.WrappedKey != "prf-wrapped-vault-key" {
+		t.Fatalf("GetWebAuthnCredentialByCredID = %+v %v", byCID, err)
+	}
+	if err := s.UpdateWebAuthnCredentialUsage(ctx, cred.ID, 5, now); err != nil {
+		t.Fatalf("UpdateWebAuthnCredentialUsage: %v", err)
+	}
+	byCID, _ = s.GetWebAuthnCredentialByCredID(ctx, "cred-abc-123")
+	if byCID.SignCount != 5 || byCID.LastUsedAt == nil {
+		t.Fatalf("after usage update = %+v", byCID)
+	}
+	if err := s.DeleteWebAuthnCredential(ctx, cred.ID, "other@example.com"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("wrong user delete should fail with ErrNotFound, got %v", err)
+	}
+	if err := s.DeleteWebAuthnCredential(ctx, cred.ID, "ryan@example.com"); err != nil {
+		t.Fatalf("DeleteWebAuthnCredential: %v", err)
+	}
+}

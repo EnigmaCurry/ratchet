@@ -17,6 +17,9 @@ var schemaStatements = []string{
 		idle_reap_seconds           INTEGER NOT NULL DEFAULT 0,
 		cpu_limit                   REAL NOT NULL DEFAULT 0,
 		memory_limit_mb             INTEGER NOT NULL DEFAULT 0,
+		encrypted                   INTEGER NOT NULL DEFAULT 0,
+		encrypted_dek               TEXT NOT NULL DEFAULT '',
+		auto_lock_seconds           INTEGER NOT NULL DEFAULT 0,
 		created_at                  INTEGER NOT NULL DEFAULT 0
 	);`,
 
@@ -152,6 +155,33 @@ var schemaStatements = []string{
 		updated_at  INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (pod_id, bot_name)
 	);`,
+
+	`CREATE TABLE IF NOT EXISTS vault_config (
+		user                 TEXT PRIMARY KEY,
+		public_key_b64       TEXT NOT NULL,
+		prf_salt_b64         TEXT NOT NULL,
+		recovery_salt_b64    TEXT NOT NULL DEFAULT '',
+		recovery_wrapped_key TEXT NOT NULL DEFAULT '',
+		recovery_rotated_at  INTEGER,
+		created_at           INTEGER NOT NULL DEFAULT 0
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS webauthn_credentials (
+		id              TEXT PRIMARY KEY,
+		user            TEXT NOT NULL,
+		name            TEXT NOT NULL DEFAULT '',
+		credential_id   TEXT NOT NULL UNIQUE,
+		public_key_alg  INTEGER NOT NULL DEFAULT -7,
+		public_key_b64  TEXT NOT NULL,
+		prf_salt_b64    TEXT NOT NULL DEFAULT '',
+		wrapped_key     TEXT NOT NULL DEFAULT '',
+		sign_count      INTEGER NOT NULL DEFAULT 0,
+		transports_json TEXT NOT NULL DEFAULT '[]',
+		created_at      INTEGER NOT NULL DEFAULT 0,
+		last_used_at    INTEGER
+	);`,
+
+	`CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user);`,
 
 	`CREATE INDEX IF NOT EXISTS idx_messages_bot_seq ON messages(bot_id, seq);`,
 	`CREATE INDEX IF NOT EXISTS idx_mailbox_status ON mailbox_events(bot_id, status);`,

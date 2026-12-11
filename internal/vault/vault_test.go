@@ -1,0 +1,388 @@
+package vault
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+func TestZeroKnowledgeECIESAndPRFAndRecoveryKeySlots(t *testing.T) {
+	const user = "ryan@rymcg.tech"
+
+	// 1. Initialize zero-knowledge Vault P-256 keypair.
+	vaultPriv, vaultPubB64, err := GenerateVaultKeypair()
+	if err != nil {
+		t.Fatalf("GenerateVaultKeypair: %v", err)
+	}
+
+	// 2. Wrap Vault private key under YubiKey #1's 32-byte PRF output.
+	prf1 := make([]byte, 32)
+	_, _ = rand.Read(prf1)
+	prf1B64 := base64.RawURLEncoding.EncodeToString(prf1)
+	wrappedPRF1, err := WrapVaultKeyWithPRF(vaultPriv, user, "cred-yubikey-1", prf1B64)
+	if err != nil {
+		t.Fatalf("WrapVaultKeyWithPRF #1: %v", err)
+	}
+
+	// 3. Wrap Vault private key under a 256-bit Offline Recovery Key.
+	rk, err := GenerateRecoveryKey()
+	if err != nil || !strings.HasPrefix(rk, "RATCHET-RK-") {
+		t.Fatalf("GenerateRecoveryKey: rk=%q err=%v", rk, err)
+	}
+	recSalt, wrappedRec, err := WrapVaultKeyWithRecovery(vaultPriv, user, rk)
+	if err != nil {
+		t.Fatalf("WrapVaultKeyWithRecovery: %v", err)
+	}
+
+	// 4. Wipe vaultPriv from RAM completely!
+	ZeroBytes(vaultPriv)
+
+	// 5. Create two encrypted Pods using ONLY vaultPubB64 (no private key on server!).
+	dekAlpha, _ := GenerateDEK()
+	sealedAlpha, err := SealPodDEKToPublicKey(vaultPubB64, "pod-alpha", dekAlpha)
+	if err != nil {
+		t.Fatalf("SealPodDEKToPublicKey alpha: %v", err)
+	}
+	dekBeta, _ := GenerateDEK()
+	sealedBeta, err := SealPodDEKToPublicKey(vaultPubB64, "pod-beta", dekBeta)
+	if err != nil {
+		t.Fatalf("SealPodDEKToPublicKey beta: %v", err)
+	}
+
+	// 6. Unlock pod-alpha via YubiKey #1 PRF output.
+	unwrapped1, err := UnwrapVaultKeyWithPRF(user, "cred-yubikey-1", prf1B64, wrappedPRF1)
+	if err != nil {
+		t.Fatalf("UnwrapVaultKeyWithPRF: %v", err)
+	}
+	gotAlpha, err := UnsealPodDEKWithPrivateKey(unwrapped1, "pod-alpha", sealedAlpha)
+	if err != nil || !bytes.Equal(gotAlpha, dekAlpha) {
+		t.Fatalf("UnsealPodDEKWithPrivateKey alpha mismatch: err=%v", err)
+	}
+	// Cross-pod AAD binding must reject using pod-alpha's ECIES envelope for pod-beta.
+	if _, err := UnsealPodDEKWithPrivateKey(unwrapped1, "pod-beta", sealedAlpha); err == nil {
+		t.Fatal("expected cross-pod ECIES AAD failure")
+	}
+
+	// 7. Enroll a Backup YubiKey #2 using unwrapped1, then wipe unwrapped1.
+	prf2 := make([]byte, 32)
+	_, _ = rand.Read(prf2)
+	prf2B64 := base64.RawURLEncoding.EncodeToString(prf2)
+	wrappedPRF2, err := WrapVaultKeyWithPRF(unwrapped1, user, "cred-yubikey-2", prf2B64)
+	if err != nil {
+		t.Fatalf("WrapVaultKeyWithPRF #2: %v", err)
+	}
+	ZeroBytes(unwrapped1)
+
+	// Wrong PRF output must fail.
+	if _, err := UnwrapVaultKeyWithPRF(user, "cred-yubikey-2", prf1B64, wrappedPRF2); err == nil {
+		t.Fatal("expected wrong PRF output to fail unwrapping")
+	}
+
+	// Backup YubiKey #2 unlocks pod-beta!
+	unwrapped2, err := UnwrapVaultKeyWithPRF(user, "cred-yubikey-2", prf2B64, wrappedPRF2)
+	if err != nil {
+		t.Fatalf("UnwrapVaultKeyWithPRF #2: %v", err)
+	}
+	gotBeta, err := UnsealPodDEKWithPrivateKey(unwrapped2, "pod-beta", sealedBeta)
+	if err != nil || !bytes.Equal(gotBeta, dekBeta) {
+		t.Fatalf("Backup YubiKey failed to unseal pod-beta: err=%v", err)
+	}
+	ZeroBytes(unwrapped2)
+
+	// 8. Offline Recovery Key (even formatted without hyphens/case) unlocks both Pods!
+	lowerNoDashes := strings.ToLower(strings.ReplaceAll(rk, "-", " "))
+	unwrappedRec, err := UnwrapVaultKeyWithRecovery(user, lowerNoDashes, recSalt, wrappedRec)
+	if err != nil {
+		t.Fatalf("UnwrapVaultKeyWithRecovery: %v", err)
+	}
+	gotAlphaRec, err := UnsealPodDEKWithPrivateKey(unwrappedRec, "pod-alpha", sealedAlpha)
+	if err != nil || !bytes.Equal(gotAlphaRec, dekAlpha) {
+		t.Fatalf("Offline Recovery Key failed to unseal pod-alpha: err=%v", err)
+	}
+	ZeroBytes(unwrappedRec)
+
+	// Tampered recovery key must fail.
+	if _, err := UnwrapVaultKeyWithRecovery(user, rk[:len(rk)-1]+"A", recSalt, wrappedRec); err == nil && !strings.HasSuffix(rk, "A") {
+		t.Fatal("expected tampered recovery key to fail")
+	}
+}
+
+func TestKeyringUnlockSlidingAutoLockAndRestartLock(t *testing.T) {
+	v := New()
+	cur := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	v.nowFn = func() time.Time { return cur }
+
+	vaultPriv, vaultPubB64, err := GenerateVaultKeypair()
+	if err != nil {
+		t.Fatalf("GenerateVaultKeypair: %v", err)
+	}
+	dek, _ := GenerateDEK()
+	sealed, err := SealPodDEKToPublicKey(vaultPubB64, "pod-1", dek)
+	if err != nil {
+		t.Fatalf("SealPodDEKToPublicKey: %v", err)
+	}
+	pod := model.Pod{
+		ID:              "pod-1",
+		Slug:            "infra",
+		Encrypted:       true,
+		EncryptedDEK:    sealed,
+		AutoLockSeconds: 12 * 3600, // 12 hours default
+	}
+
+	// Fresh Vault (simulating Ratchet startup/restart) -> Pod starts locked.
+	if locked, until := v.PodLockState(pod); !locked || until != nil {
+		t.Fatalf("expected locked on fresh startup, got locked=%v until=%v", locked, until)
+	}
+	if _, ok := v.GetPodDEK(pod.ID); ok {
+		t.Fatal("expected no DEK in RAM while locked")
+	}
+
+	// Unlock into RAM using transiently unwrapped vaultPriv.
+	until, err := v.UnlockPodWithVaultKey(pod, vaultPriv)
+	if err != nil {
+		t.Fatalf("UnlockPodWithVaultKey: %v", err)
+	}
+	ZeroBytes(vaultPriv)
+	if !until.Equal(cur.Add(12 * time.Hour)) {
+		t.Fatalf("unlockedUntil = %v, want +12h", until)
+	}
+
+	// Advance 8 hours and access -> sliding 12-hour window extends to hour 20.
+	cur = cur.Add(8 * time.Hour)
+	if got, ok := v.GetPodDEK(pod.ID); !ok || !bytes.Equal(got, dek) {
+		t.Fatal("expected DEK available at hour 8")
+	}
+
+	// Advance 10 more hours (hour 18, only 10 hours since last access) -> still unlocked!
+	// Also verify PodLockState does NOT reset lastAccessedAt.
+	cur = cur.Add(10 * time.Hour)
+	if locked, _ := v.PodLockState(pod); locked {
+		t.Fatal("expected still unlocked 10 hours after last access")
+	}
+
+	// Advance 2 hours + 1s (12h+1s since hour-8 access) -> SweepExpired auto-locks!
+	cur = cur.Add(2*time.Hour + time.Second)
+	expired := v.SweepExpired()
+	if len(expired) != 1 || expired[0] != "pod-1" {
+		t.Fatalf("SweepExpired = %v, want [pod-1]", expired)
+	}
+	if locked, _ := v.PodLockState(pod); !locked {
+		t.Fatal("expected locked after 12 hours of inactivity")
+	}
+}
+
+// Minimal CBOR encoder helpers for building synthetic WebAuthn hardware ceremonies in tests.
+func cborUint(major byte, n uint64) []byte {
+	switch {
+	case n < 24:
+		return []byte{(major << 5) | byte(n)}
+	case n <= 0xff:
+		return []byte{(major << 5) | 24, byte(n)}
+	case n <= 0xffff:
+		return []byte{(major << 5) | 25, byte(n >> 8), byte(n)}
+	default:
+		b := make([]byte, 5)
+		b[0] = (major << 5) | 26
+		binary.BigEndian.PutUint32(b[1:], uint32(n))
+		return b
+	}
+}
+
+func cborNeg(n int) []byte     { return cborUint(1, uint64(-1-n)) }
+func cborBstr(b []byte) []byte { return append(cborUint(2, uint64(len(b))), b...) }
+func cborTstr(s string) []byte { return append(cborUint(3, uint64(len(s))), s...) }
+
+func TestWebAuthnES256AndEdDSAPRFOptionsAndCeremonies(t *testing.T) {
+	const rpID = "ratchet.d.rymcg.tech"
+	const origin = "https://ratchet.d.rymcg.tech"
+
+	prfSalt, err := GeneratePRFSalt()
+	if err != nil {
+		t.Fatalf("GeneratePRFSalt: %v", err)
+	}
+
+	// --- 1. ES256 (P-256) hardware key registration + PRF assertion ---
+	privEC, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	chalReg, regOpts, err := BuildRegistrationOptions(rpID, "Ratchet", "ryan@rymcg.tech", prfSalt, nil)
+	if err != nil {
+		t.Fatalf("BuildRegistrationOptions: %v", err)
+	}
+	if regOpts["extensions"] == nil {
+		t.Fatal("expected extensions.prf on registration options")
+	}
+
+	xBytes := make([]byte, 32)
+	yBytes := make([]byte, 32)
+	privEC.PublicKey.X.FillBytes(xBytes)
+	privEC.PublicKey.Y.FillBytes(yBytes)
+
+	// COSE_Key map {1:2, 3:-7, -1:1, -2:x, -3:y} + trailing extension CBOR map {"hmac-secret": true}
+	var cose bytes.Buffer
+	cose.Write(cborUint(5, 5))
+	cose.Write(cborUint(0, 1))
+	cose.Write(cborUint(0, 2))
+	cose.Write(cborUint(0, 3))
+	cose.Write(cborNeg(-7))
+	cose.Write(cborNeg(-1))
+	cose.Write(cborUint(0, 1))
+	cose.Write(cborNeg(-2))
+	cose.Write(cborBstr(xBytes))
+	cose.Write(cborNeg(-3))
+	cose.Write(cborBstr(yBytes))
+	cose.Write(cborUint(5, 1))
+	cose.Write(cborTstr("hmac-secret"))
+	cose.Write([]byte{0xf5})
+
+	credID := []byte("yubikey-5c-nfc-cred-001")
+	rpHash := sha256.Sum256([]byte(rpID))
+	var authData bytes.Buffer
+	authData.Write(rpHash[:])
+	authData.WriteByte(authFlagUP | authFlagAT | 0x80)
+	_ = binary.Write(&authData, binary.BigEndian, uint32(1))
+	authData.Write(make([]byte, 16))
+	_ = binary.Write(&authData, binary.BigEndian, uint16(len(credID)))
+	authData.Write(credID)
+	authData.Write(cose.Bytes())
+
+	var attObj bytes.Buffer
+	attObj.Write(cborUint(5, 2))
+	attObj.Write(cborTstr("fmt"))
+	attObj.Write(cborTstr("none"))
+	attObj.Write(cborTstr("authData"))
+	attObj.Write(cborBstr(authData.Bytes()))
+
+	clientCreate, _ := json.Marshal(map[string]string{
+		"type":      "webauthn.create",
+		"challenge": chalReg,
+		"origin":    origin,
+	})
+	enrolled, err := VerifyRegistration(chalReg, rpID, nil, model.WebAuthnRegistrationPayload{
+		ID:                base64.RawURLEncoding.EncodeToString(credID),
+		RawID:             base64.RawURLEncoding.EncodeToString(credID),
+		Type:              "public-key",
+		ClientDataJSON:    base64.RawURLEncoding.EncodeToString(clientCreate),
+		AttestationObject: base64.RawURLEncoding.EncodeToString(attObj.Bytes()),
+		Transports:        []string{"usb", "nfc"},
+	})
+	if err != nil {
+		t.Fatalf("VerifyRegistration ES256: %v", err)
+	}
+
+	chalAuth, authOpts, err := BuildAssertionOptions(rpID, prfSalt, []model.WebAuthnCredential{enrolled})
+	if err != nil {
+		t.Fatalf("BuildAssertionOptions: %v", err)
+	}
+	if authOpts["extensions"] == nil {
+		t.Fatal("expected extensions.prf on assertion options")
+	}
+	clientGet, _ := json.Marshal(map[string]string{
+		"type":      "webauthn.get",
+		"challenge": chalAuth,
+		"origin":    origin,
+	})
+	var getAuthData bytes.Buffer
+	getAuthData.Write(rpHash[:])
+	getAuthData.WriteByte(authFlagUP)
+	_ = binary.Write(&getAuthData, binary.BigEndian, uint32(2))
+
+	clientHash := sha256.Sum256(clientGet)
+	signed := append(append([]byte(nil), getAuthData.Bytes()...), clientHash[:]...)
+	digest := sha256.Sum256(signed)
+	sigASN1, err := ecdsa.SignASN1(rand.Reader, privEC, digest[:])
+	if err != nil {
+		t.Fatalf("ecdsa.SignASN1: %v", err)
+	}
+
+	newCount, err := VerifyAssertion(chalAuth, rpID, nil, enrolled, model.WebAuthnAssertionPayload{
+		ID:                enrolled.CredentialIDB64,
+		RawID:             enrolled.CredentialIDB64,
+		Type:              "public-key",
+		ClientDataJSON:    base64.RawURLEncoding.EncodeToString(clientGet),
+		AuthenticatorData: base64.RawURLEncoding.EncodeToString(getAuthData.Bytes()),
+		Signature:         base64.RawURLEncoding.EncodeToString(sigASN1),
+	})
+	if err != nil || newCount != 2 {
+		t.Fatalf("VerifyAssertion ES256: count=%d err=%v", newCount, err)
+	}
+
+	// Missing UP (no physical touch) MUST be rejected.
+	noTouchAuth := append([]byte(nil), getAuthData.Bytes()...)
+	noTouchAuth[32] = 0x00
+	signedNoTouch := append(append([]byte(nil), noTouchAuth...), clientHash[:]...)
+	dNoTouch := sha256.Sum256(signedNoTouch)
+	sigNoTouch, _ := ecdsa.SignASN1(rand.Reader, privEC, dNoTouch[:])
+	if _, err := VerifyAssertion(chalAuth, rpID, nil, enrolled, model.WebAuthnAssertionPayload{
+		ID:                enrolled.CredentialIDB64,
+		RawID:             enrolled.CredentialIDB64,
+		Type:              "public-key",
+		ClientDataJSON:    base64.RawURLEncoding.EncodeToString(clientGet),
+		AuthenticatorData: base64.RawURLEncoding.EncodeToString(noTouchAuth),
+		Signature:         base64.RawURLEncoding.EncodeToString(sigNoTouch),
+	}); err == nil {
+		t.Fatal("expected assertion without UP touch flag to be rejected")
+	}
+
+	// --- 2. Ed25519 (EdDSA) hardware key registration + assertion ---
+	pubEd, privEd, _ := ed25519.GenerateKey(rand.Reader)
+	var coseEd bytes.Buffer
+	coseEd.Write(cborUint(5, 4))
+	coseEd.Write(cborUint(0, 1))
+	coseEd.Write(cborUint(0, 1))
+	coseEd.Write(cborUint(0, 3))
+	coseEd.Write(cborNeg(-8))
+	coseEd.Write(cborNeg(-1))
+	coseEd.Write(cborUint(0, 6))
+	coseEd.Write(cborNeg(-2))
+	coseEd.Write(cborBstr(pubEd))
+
+	credEd := []byte("ed25519-key-02")
+	var authEd bytes.Buffer
+	authEd.Write(rpHash[:])
+	authEd.WriteByte(authFlagUP | authFlagAT)
+	_ = binary.Write(&authEd, binary.BigEndian, uint32(0))
+	authEd.Write(make([]byte, 16))
+	_ = binary.Write(&authEd, binary.BigEndian, uint16(len(credEd)))
+	authEd.Write(credEd)
+	authEd.Write(coseEd.Bytes())
+
+	var attEd bytes.Buffer
+	attEd.Write(cborUint(5, 2))
+	attEd.Write(cborTstr("fmt"))
+	attEd.Write(cborTstr("none"))
+	attEd.Write(cborTstr("authData"))
+	attEd.Write(cborBstr(authEd.Bytes()))
+
+	enrolledEd, err := VerifyRegistration(chalReg, rpID, nil, model.WebAuthnRegistrationPayload{
+		ID:                base64.RawURLEncoding.EncodeToString(credEd),
+		RawID:             base64.RawURLEncoding.EncodeToString(credEd),
+		ClientDataJSON:    base64.RawURLEncoding.EncodeToString(clientCreate),
+		AttestationObject: base64.RawURLEncoding.EncodeToString(attEd.Bytes()),
+	})
+	if err != nil {
+		t.Fatalf("VerifyRegistration EdDSA: %v", err)
+	}
+	sigEd := ed25519.Sign(privEd, signed)
+	if _, err := VerifyAssertion(chalAuth, rpID, nil, enrolledEd, model.WebAuthnAssertionPayload{
+		ID:                enrolledEd.CredentialIDB64,
+		RawID:             enrolledEd.CredentialIDB64,
+		ClientDataJSON:    base64.RawURLEncoding.EncodeToString(clientGet),
+		AuthenticatorData: base64.RawURLEncoding.EncodeToString(getAuthData.Bytes()),
+		Signature:         base64.RawURLEncoding.EncodeToString(sigEd),
+	}); err != nil {
+		t.Fatalf("VerifyAssertion EdDSA: %v", err)
+	}
+}

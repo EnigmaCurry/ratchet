@@ -3,8 +3,17 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 )
+
+// DefaultAutoLockSeconds is the default inactivity timeout (12 hours) before an
+// encrypted Pod's in-memory volume key is wiped and the Pod re-locks.
+const DefaultAutoLockSeconds = 12 * 3600
+
+// ErrPodLocked is returned when an operation requires a Pod's encrypted
+// workspace volume while its key is not unlocked in the Control Plane keyring.
+var ErrPodLocked = errors.New("pod workspace is locked")
 
 // Priority levels for the global local-GPU LLM slot scheduler.
 type Priority int
@@ -65,8 +74,12 @@ type Pod struct {
 	AllowPrivilegedMessages bool              `json:"allow_privileged_messages"`
 	AllowedPrivilegedPods   []string          `json:"allowed_privileged_pods"`
 	IdleReapSeconds         int               `json:"idle_reap_seconds"`
-	CPULimit                float64           `json:"cpu_limit"`       // max CPU cores (e.g. 2.0, 0.5); 0 = unlimited
-	MemoryLimitMB           int64             `json:"memory_limit_mb"` // max RAM in MiB (e.g. 4096); 0 = unlimited
+	CPULimit                float64           `json:"cpu_limit"`         // max CPU cores (e.g. 2.0, 0.5); 0 = unlimited
+	MemoryLimitMB           int64             `json:"memory_limit_mb"`   // max RAM in MiB (e.g. 4096); 0 = unlimited
+	Encrypted               bool              `json:"encrypted"`         // true when workspace volume uses gocryptfs encryption
+	EncryptedDEK            string            `json:"-"`                 // AES-256-GCM sealed 256-bit DEK; never serialized to JSON
+	AutoLockSeconds         int               `json:"auto_lock_seconds"` // inactivity auto-lock timeout in seconds (default 12 hours)
+	Locked                  bool              `json:"locked"`            // runtime derived: true when Encrypted && key not in RAM
 	CreatedAt               time.Time         `json:"created_at"`
 }
 
@@ -214,8 +227,42 @@ type PodVMStatus struct {
 	MemoryLimitBytes uint64        `json:"memory_limit_bytes,omitempty"` // cgroup/host memory limit bytes
 	MemoryLimitMB    int64         `json:"memory_limit_mb,omitempty"`    // configured Pod max RAM in MiB (0 = unlimited)
 	Processes        []ProcessInfo `json:"processes,omitempty"`
+	Encrypted        bool          `json:"encrypted,omitempty"`
+	Locked           bool          `json:"locked,omitempty"`
+	UnlockedUntil    *time.Time    `json:"unlocked_until,omitempty"`
 	SampledAt        *time.Time    `json:"sampled_at,omitempty"`
 	IdleSince        *time.Time    `json:"idle_since,omitempty"`
+}
+
+// WebAuthnCredential stores an enrolled FIDO2 / WebAuthn PRF security key for a user.
+// WrappedKey holds the user's Vault P-256 private key encrypted with AES-256-GCM
+// under the 32-byte hardware-derived WebAuthn PRF (`hmac-secret`) output.
+type WebAuthnCredential struct {
+	ID              string     `json:"id"`
+	User            string     `json:"user"`
+	Name            string     `json:"name"`
+	CredentialIDB64 string     `json:"credential_id"`  // base64url raw credential ID
+	PublicKeyAlg    int        `json:"public_key_alg"` // COSE alg: -7 (ES256), -8 (EdDSA), -257 (RS256)
+	PublicKeyB64    string     `json:"-"`              // base64 PKIX public key bytes
+	PRFSaltB64      string     `json:"-"`              // base64url 32-byte PRF salt
+	WrappedKey      string     `json:"-"`              // AES-256-GCM wrapped Vault private key under PRF output
+	SignCount       uint32     `json:"sign_count"`
+	Transports      []string   `json:"transports,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	LastUsedAt      *time.Time `json:"last_used_at,omitempty"`
+}
+
+// VaultConfig stores a user's zero-knowledge Vault P-256 ECDH public key (used
+// to ECIES-encrypt new Pod DEKs without storing any private key on the server),
+// the user's WebAuthn PRF salt, and the Offline Recovery Key wrapped slot.
+type VaultConfig struct {
+	User               string     `json:"user"`
+	PublicKeyB64       string     `json:"public_key_b64"`
+	PRFSaltB64         string     `json:"prf_salt_b64"`
+	RecoverySaltB64    string     `json:"-"`
+	RecoveryWrappedKey string     `json:"-"`
+	RecoveryRotatedAt  *time.Time `json:"recovery_rotated_at,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
 }
 
 // ProcessInfo represents either a tracked background job or a live container process.
@@ -466,4 +513,13 @@ type Store interface {
 	GetCachedMemory(ctx context.Context, botID string) (string, error)
 	SaveCachedPodSkills(ctx context.Context, podID, botName string, skills []SkillMeta) error
 	GetCachedPodSkills(ctx context.Context, podID, botName string) ([]SkillMeta, error)
+
+	// Security (Zero-Knowledge Vault: WebAuthn PRF hardware keys & Offline Recovery Key slot)
+	SaveVaultConfig(ctx context.Context, cfg VaultConfig) error
+	GetVaultConfig(ctx context.Context, user string) (*VaultConfig, error)
+	CreateWebAuthnCredential(ctx context.Context, cred WebAuthnCredential) (WebAuthnCredential, error)
+	ListWebAuthnCredentials(ctx context.Context, user string) ([]WebAuthnCredential, error)
+	GetWebAuthnCredentialByCredID(ctx context.Context, credIDB64 string) (WebAuthnCredential, error)
+	UpdateWebAuthnCredentialUsage(ctx context.Context, id string, signCount uint32, usedAt time.Time) error
+	DeleteWebAuthnCredential(ctx context.Context, id, user string) error
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/transcribe"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 	"github.com/EnigmaCurry/ratchet/internal/web"
 )
 
@@ -40,10 +41,12 @@ func main() {
 	}
 	defer st.Close()
 
+	vt := vault.New()
 	sb, err := sandbox.NewManager(cfg)
 	if err != nil {
 		log.Fatalf("ratchet: init sandbox manager (%s): %v", cfg.DockerHost, err)
 	}
+	sb.SetKeyring(vt)
 
 	llmClient := llm.NewClient(
 		cfg.LLMBaseURL,
@@ -75,6 +78,10 @@ func main() {
 		Compactor: compactor,
 		Hub:       hub,
 		Logs:      logBuf,
+		IsPodLocked: func(pod model.Pod) bool {
+			locked, _ := vt.PodLockState(pod)
+			return locked
+		},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -84,9 +91,30 @@ func main() {
 		hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: st.PodID, Payload: st})
 	})
 	sb.StartReaper(ctx)
+	vt.StartAutoLocker(ctx, 15*time.Second, func(podID string) {
+		pod, gerr := st.GetPod(ctx, podID)
+		if gerr != nil {
+			return
+		}
+		if bots, berr := st.ListBotsByPod(ctx, pod.ID); berr == nil {
+			for _, b := range bots {
+				engine.StopBot(b.ID)
+			}
+		}
+		_ = sb.ResetPodVM(ctx, pod)
+		if vmSt, serr := sb.PodStatus(ctx, pod); serr == nil {
+			hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: vmSt})
+		}
+	})
 	if pods, perr := st.ListPods(ctx); perr == nil {
 		go func(pods []model.Pod) {
 			for _, p := range pods {
+				// Every encrypted Pod starts locked on Ratchet startup/restart:
+				// immediately tear down any leftover container from a previous daemon run.
+				if p.Encrypted {
+					_ = sb.ResetPodVM(ctx, p)
+					continue
+				}
 				if bots, berr := st.ListBotsByPod(ctx, p.ID); berr == nil && len(bots) == 0 {
 					_ = sb.ResetPodVM(ctx, p)
 					continue
@@ -109,6 +137,7 @@ func main() {
 			Hub:             hub,
 			Logs:            logBuf,
 			Actor:           engine,
+			Vault:           vt,
 			Transcriber:     transcriber,
 			SearXNGEnabled:  searcher.Enabled(),
 			AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, cfg.DevUser),

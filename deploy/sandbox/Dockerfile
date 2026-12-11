@@ -25,6 +25,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         tini \
         sudo \
         bash \
+        fuse3 \
+        gocryptfs \
         tmux \
         procps \
         jq \
@@ -73,9 +75,10 @@ RUN ARCH="$(dpkg --print-architecture)" \
         | tar -xz -C /usr/local/bin doctl \
     && chmod 0755 /usr/local/bin/doctl
 
-# Passwordless sudo for the sandbox user.
+# Passwordless sudo for the sandbox user + allow_other for gocryptfs FUSE mounts.
 RUN echo '%sudo ALL=(ALL:ALL) NOPASSWD:ALL' > /etc/sudoers.d/ratchet-sandbox \
-    && chmod 0440 /etc/sudoers.d/ratchet-sandbox
+    && chmod 0440 /etc/sudoers.d/ratchet-sandbox \
+    && (grep -qxF 'user_allow_other' /etc/fuse.conf 2>/dev/null || echo 'user_allow_other' >> /etc/fuse.conf)
 
 ENV HOME=/workspace/home \
     MISE_DATA_DIR=/workspace/home/.local/share/mise \

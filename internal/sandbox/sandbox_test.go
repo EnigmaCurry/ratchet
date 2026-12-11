@@ -26,20 +26,25 @@ import (
 // ---------------------------------------------------------------------------
 
 type fakeContainer struct {
-	id          string
-	name        string
-	image       string
-	running     bool
-	env         []string
-	workingDir  string
-	cmd         []string
-	networkMode string
-	binds       []string
-	init        bool
-	memory      int64
-	memorySwap  int64
-	nanoCPUs    int64
-	procs       []*fakeProc
+	id               string
+	name             string
+	image            string
+	running          bool
+	env              []string
+	workingDir       string
+	cmd              []string
+	networkMode      string
+	binds            []string
+	capAdd           []string
+	devices          []DeviceMapping
+	securityOpt      []string
+	init             bool
+	memory           int64
+	memorySwap       int64
+	nanoCPUs         int64
+	gocryptfsMounted bool
+	gocryptfsStdin   string
+	procs            []*fakeProc
 }
 
 type fakeProc struct {
@@ -284,12 +289,15 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		WorkingDir string   `json:"WorkingDir"`
 		Cmd        []string `json:"Cmd"`
 		HostConfig struct {
-			Init        bool     `json:"Init"`
-			NetworkMode string   `json:"NetworkMode"`
-			Binds       []string `json:"Binds"`
-			Memory      int64    `json:"Memory"`
-			MemorySwap  int64    `json:"MemorySwap"`
-			NanoCPUs    int64    `json:"NanoCpus"`
+			Init        bool            `json:"Init"`
+			NetworkMode string          `json:"NetworkMode"`
+			Binds       []string        `json:"Binds"`
+			CapAdd      []string        `json:"CapAdd"`
+			Devices     []DeviceMapping `json:"Devices"`
+			SecurityOpt []string        `json:"SecurityOpt"`
+			Memory      int64           `json:"Memory"`
+			MemorySwap  int64           `json:"MemorySwap"`
+			NanoCPUs    int64           `json:"NanoCpus"`
 		} `json:"HostConfig"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
@@ -318,6 +326,9 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		cmd:         body.Cmd,
 		networkMode: body.HostConfig.NetworkMode,
 		binds:       body.HostConfig.Binds,
+		capAdd:      body.HostConfig.CapAdd,
+		devices:     body.HostConfig.Devices,
+		securityOpt: body.HostConfig.SecurityOpt,
 		init:        body.HostConfig.Init,
 		memory:      body.HostConfig.Memory,
 		memorySwap:  body.HostConfig.MemorySwap,
@@ -777,6 +788,33 @@ var killNegPIDRe = regexp.MustCompile(`-[0-9]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
+	if strings.Contains(script, "gocryptfs -q") {
+		key := strings.TrimSpace(string(stdin))
+		if key == "" {
+			return "", "empty volume encryption key", 1
+		}
+		f.mu.Lock()
+		c.gocryptfsMounted = true
+		c.gocryptfsStdin = key
+		pid := f.nextPID
+		f.nextPID++
+		c.procs = append(c.procs, &fakeProc{
+			pid:     pid,
+			cmd:     "gocryptfs -q -allow_other -noprealloc -passfile /dev/stdin /var/lib/ratchet-cipher /workspace",
+			running: true,
+		})
+		f.mu.Unlock()
+		return "", "", 0
+	}
+	if strings.Contains(script, "fuse\\.gocryptfs") {
+		f.mu.Lock()
+		mounted := c != nil && c.gocryptfsMounted
+		f.mu.Unlock()
+		if mounted {
+			return "", "", 0
+		}
+		return "", "", 1
+	}
 	if strings.Contains(script, "cat >") {
 		if len(cmd) >= 5 {
 			f.mu.Lock()
@@ -1883,5 +1921,132 @@ func TestPodResourceLimitsCreateLiveUpdateAndCeiling(t *testing.T) {
 	f2.mu.Unlock()
 	if stillThere {
 		t.Fatal("expected idle container to be reaped when clearing cgroup caps back to unlimited")
+	}
+}
+
+type fakeKeyring struct {
+	mu   sync.Mutex
+	deks map[string][]byte
+}
+
+func (k *fakeKeyring) GetPodDEK(podID string) ([]byte, bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	d, ok := k.deks[podID]
+	if !ok {
+		return nil, false
+	}
+	cp := make([]byte, len(d))
+	copy(cp, d)
+	return cp, true
+}
+
+func (k *fakeKeyring) TouchPod(string) {}
+
+func (k *fakeKeyring) PodLockState(pod model.Pod) (bool, *time.Time) {
+	if !pod.Encrypted {
+		return false, nil
+	}
+	k.mu.Lock()
+	_, ok := k.deks[pod.ID]
+	k.mu.Unlock()
+	if !ok {
+		return true, nil
+	}
+	u := time.Now().UTC().Add(12 * time.Hour)
+	return false, &u
+}
+
+func TestEncryptedPodGocryptfsBootReapAndLock(t *testing.T) {
+	m, f := newTestManager(t, "", func(cfg *config.Config) { cfg.DefaultIdleReapS = 0 })
+	kr := &fakeKeyring{deks: map[string][]byte{}}
+	m.SetKeyring(kr)
+	ctx := context.Background()
+
+	pod := testPod("secret")
+	pod.Encrypted = true
+	pod.AutoLockSeconds = 43200
+
+	// 1. Locked by default -> PodStatus is "locked" and EnsurePodResources fails with ErrPodLocked.
+	st, err := m.PodStatus(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodStatus locked: %v", err)
+	}
+	if st.State != "locked" || !st.Encrypted || !st.Locked {
+		t.Fatalf("expected locked PodVMStatus, got %+v", st)
+	}
+	if err := m.EnsurePodResources(ctx, pod); err != model.ErrPodLocked {
+		t.Fatalf("expected ErrPodLocked while locked, got %v", err)
+	}
+
+	// 2. Unlock in keyring -> PodStatus is "reaped" with Encrypted=true, Locked=false (🔓).
+	dek := bytes.Repeat([]byte{0xab}, 32)
+	kr.mu.Lock()
+	kr.deks[pod.ID] = dek
+	kr.mu.Unlock()
+
+	st, err = m.PodStatus(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodStatus unlocked+reaped: %v", err)
+	}
+	if st.State != "reaped" || !st.Encrypted || st.Locked || st.UnlockedUntil == nil {
+		t.Fatalf("expected unlocked+reaped status, got %+v", st)
+	}
+
+	// 3. Boot container -> volume mounted at /var/lib/ratchet-cipher, FUSE capabilities set,
+	// hex DEK piped via stdin (never in Env or Cmd), and gocryptfs treated as a system anchor.
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources unlocked: %v", err)
+	}
+	f.mu.Lock()
+	c := f.containers["ratchet-pod-secret"]
+	if c == nil {
+		f.mu.Unlock()
+		t.Fatal("expected ratchet-pod-secret container")
+	}
+	binds := append([]string(nil), c.binds...)
+	caps := append([]string(nil), c.capAdd...)
+	devs := append([]DeviceMapping(nil), c.devices...)
+	mounted := c.gocryptfsMounted
+	stdinHex := c.gocryptfsStdin
+	envStr := strings.Join(c.env, "\n")
+	f.mu.Unlock()
+
+	if len(binds) == 0 || binds[0] != "ratchet-ws-secret:/var/lib/ratchet-cipher" {
+		t.Fatalf("unexpected encrypted binds: %v", binds)
+	}
+	if len(caps) != 1 || caps[0] != "SYS_ADMIN" || len(devs) != 1 || devs[0].PathOnHost != "/dev/fuse" {
+		t.Fatalf("missing FUSE capability/device: caps=%v devs=%v", caps, devs)
+	}
+	if !mounted || len(stdinHex) != 64 {
+		t.Fatalf("expected 64-char hex DEK over stdin, mounted=%v len=%d", mounted, len(stdinHex))
+	}
+	if strings.Contains(envStr, stdinHex) {
+		t.Fatal("DEK leaked into container environment!")
+	}
+
+	// 4. Even with gocryptfs running inside the container, UserProcs must be 0 so idle reaping works!
+	st, err = m.PodStatus(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodStatus active: %v", err)
+	}
+	if st.UserProcs != 0 || st.State != "idle_grace" {
+		t.Fatalf("expected gocryptfs to be ignored as system anchor (0 user procs, idle_grace), got %+v", st)
+	}
+	m.reapPass(ctx)
+	f.mu.Lock()
+	_, stillRunning := f.containers["ratchet-pod-secret"]
+	f.mu.Unlock()
+	if stillRunning {
+		t.Fatal("expected encrypted container to reap when idle while keeping DEK unlocked in RAM")
+	}
+
+	// 5. Wipe DEK from keyring -> returns to "locked" (🔒).
+	kr.mu.Lock()
+	delete(kr.deks, pod.ID)
+	kr.mu.Unlock()
+	st, _ = m.PodStatus(ctx, pod)
+	if st.State != "locked" || !st.Locked {
+		t.Fatalf("expected locked after keyring wipe, got %+v", st)
 	}
 }

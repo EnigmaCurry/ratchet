@@ -1,0 +1,450 @@
+package vault
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+const (
+	challengeTTL  = 3 * time.Minute
+	pendingRegTTL = 3 * time.Minute
+	stepUpTTL     = 5 * time.Minute
+
+	rateWindow     = time.Minute
+	maxFailuresMin = 8
+)
+
+// ErrRateLimited is returned when too many failed unlock/factor verifications occur.
+var ErrRateLimited = errors.New("vault: too many failed verification attempts; wait 1 minute")
+
+// WebAuthnChallenge holds a single-use server-issued WebAuthn challenge.
+type WebAuthnChallenge struct {
+	ID           string
+	User         string
+	Purpose      string // "register" | "authenticate" | "activate"
+	ChallengeB64 string
+	PRFSaltB64   string
+	RPID         string
+	ExpiresAt    time.Time
+}
+
+// PendingRegistration holds a verified WebAuthn credential awaiting a 2nd-touch
+// PRF assertion on authenticators (such as YubiKey < 5.8) that do not emit PRF
+// output during MakeCredential.
+type PendingRegistration struct {
+	ID         string
+	User       string
+	Credential model.WebAuthnCredential
+	PRFSaltB64 string
+	ExpiresAt  time.Time
+}
+
+type stepUpGrant struct {
+	User      string
+	VaultPriv []byte // 32-byte P-256 Vault private key held transiently in RAM for backup-key enrollment
+	ExpiresAt time.Time
+}
+
+type unlockedPodEntry struct {
+	dek             []byte
+	unlockedAt      time.Time
+	lastAccessedAt  time.Time
+	autoLockSeconds int
+}
+
+// Vault manages Ratchet's zero-knowledge Pod keyring strictly in process RAM.
+// It stores NO server master key: Pod DEKs can only be unwrapped using a
+// live WebAuthn PRF (`hmac-secret`) hardware-key touch or the user's 256-bit
+// Offline Recovery Key, and unlocked Pod DEKs are wiped automatically on
+// inactivity auto-lock or daemon restart.
+type Vault struct {
+	mu             sync.Mutex
+	unlocked       map[string]*unlockedPodEntry
+	challenges     map[string]WebAuthnChallenge
+	pendingRegs    map[string]PendingRegistration
+	stepUpTokens   map[string]*stepUpGrant
+	failedAttempts map[string][]time.Time
+
+	nowFn func() time.Time
+}
+
+// New creates an empty zero-knowledge in-memory Vault keyring. Every encrypted
+// Pod starts locked on daemon startup.
+func New() *Vault {
+	return &Vault{
+		unlocked:       map[string]*unlockedPodEntry{},
+		challenges:     map[string]WebAuthnChallenge{},
+		pendingRegs:    map[string]PendingRegistration{},
+		stepUpTokens:   map[string]*stepUpGrant{},
+		failedAttempts: map[string][]time.Time{},
+		nowFn:          time.Now,
+	}
+}
+
+func (v *Vault) now() time.Time { return v.nowFn() }
+
+func effectiveAutoLockS(seconds int) int {
+	if seconds <= 0 {
+		return model.DefaultAutoLockSeconds
+	}
+	return seconds
+}
+
+// UnlockPodWithDEK loads an unwrapped 32-byte DEK into RAM for pod.
+func (v *Vault) UnlockPodWithDEK(pod model.Pod, dek []byte) time.Time {
+	now := v.now().UTC()
+	autoS := effectiveAutoLockS(pod.AutoLockSeconds)
+	cp := make([]byte, len(dek))
+	copy(cp, dek)
+
+	v.mu.Lock()
+	if prev, ok := v.unlocked[pod.ID]; ok {
+		ZeroBytes(prev.dek)
+	}
+	v.unlocked[pod.ID] = &unlockedPodEntry{
+		dek:             cp,
+		unlockedAt:      now,
+		lastAccessedAt:  now,
+		autoLockSeconds: autoS,
+	}
+	v.mu.Unlock()
+	return now.Add(time.Duration(autoS) * time.Second)
+}
+
+// UnlockPodWithVaultKey decrypts pod.EncryptedDEK using the transiently
+// unwrapped 32-byte Vault private key and loads ONLY pod's DEK into RAM.
+func (v *Vault) UnlockPodWithVaultKey(pod model.Pod, vaultPriv []byte) (time.Time, error) {
+	if !pod.Encrypted {
+		return time.Time{}, nil
+	}
+	dek, err := UnsealPodDEKWithPrivateKey(vaultPriv, pod.ID, pod.EncryptedDEK)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer ZeroBytes(dek)
+	return v.UnlockPodWithDEK(pod, dek), nil
+}
+
+// LockPod wipes a Pod's DEK from RAM immediately. Returns true if it was unlocked.
+func (v *Vault) LockPod(podID string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	e, ok := v.unlocked[podID]
+	if !ok {
+		return false
+	}
+	ZeroBytes(e.dek)
+	delete(v.unlocked, podID)
+	return true
+}
+
+// TouchPod refreshes the sliding inactivity auto-lock window when an unlocked
+// Pod is actively accessed.
+func (v *Vault) TouchPod(podID string) {
+	now := v.now().UTC()
+	v.mu.Lock()
+	if e, ok := v.unlocked[podID]; ok {
+		if !entryExpired(e, now) {
+			e.lastAccessedAt = now
+		} else {
+			ZeroBytes(e.dek)
+			delete(v.unlocked, podID)
+		}
+	}
+	v.mu.Unlock()
+}
+
+// UpdatePodAutoLock updates the auto-lock timeout for an already-unlocked Pod.
+func (v *Vault) UpdatePodAutoLock(podID string, autoLockSeconds int) {
+	autoS := effectiveAutoLockS(autoLockSeconds)
+	v.mu.Lock()
+	if e, ok := v.unlocked[podID]; ok {
+		e.autoLockSeconds = autoS
+	}
+	v.mu.Unlock()
+}
+
+// GetPodDEK returns a fresh copy of the Pod's 32-byte DEK if currently unlocked
+// in RAM (refreshing lastAccessedAt), or (nil, false) if locked/expired.
+func (v *Vault) GetPodDEK(podID string) ([]byte, bool) {
+	now := v.now().UTC()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	e, ok := v.unlocked[podID]
+	if !ok {
+		return nil, false
+	}
+	if entryExpired(e, now) {
+		ZeroBytes(e.dek)
+		delete(v.unlocked, podID)
+		return nil, false
+	}
+	e.lastAccessedAt = now
+	cp := make([]byte, len(e.dek))
+	copy(cp, e.dek)
+	return cp, true
+}
+
+// PodLockState reports whether pod is currently locked and, when unlocked,
+// when it will auto-lock if unused (without refreshing lastAccessedAt).
+func (v *Vault) PodLockState(pod model.Pod) (bool, *time.Time) {
+	if !pod.Encrypted {
+		return false, nil
+	}
+	now := v.now().UTC()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	e, ok := v.unlocked[pod.ID]
+	if !ok {
+		return true, nil
+	}
+	if entryExpired(e, now) {
+		ZeroBytes(e.dek)
+		delete(v.unlocked, pod.ID)
+		return true, nil
+	}
+	autoS := e.autoLockSeconds
+	if pod.AutoLockSeconds > 0 {
+		autoS = pod.AutoLockSeconds
+		e.autoLockSeconds = autoS
+	}
+	until := e.lastAccessedAt.Add(time.Duration(autoS) * time.Second)
+	return false, &until
+}
+
+// SweepExpired wipes any unlocked Pod keys and ephemeral step-up grants that
+// have exceeded their TTL and returns the list of newly locked Pod IDs.
+func (v *Vault) SweepExpired() []string {
+	now := v.now().UTC()
+	v.mu.Lock()
+	var lockedIDs []string
+	for podID, e := range v.unlocked {
+		if entryExpired(e, now) {
+			ZeroBytes(e.dek)
+			delete(v.unlocked, podID)
+			lockedIDs = append(lockedIDs, podID)
+		}
+	}
+	for id, ch := range v.challenges {
+		if now.After(ch.ExpiresAt) {
+			delete(v.challenges, id)
+		}
+	}
+	for id, pr := range v.pendingRegs {
+		if now.After(pr.ExpiresAt) {
+			delete(v.pendingRegs, id)
+		}
+	}
+	for tok, gr := range v.stepUpTokens {
+		if now.After(gr.ExpiresAt) {
+			ZeroBytes(gr.VaultPriv)
+			delete(v.stepUpTokens, tok)
+		}
+	}
+	v.mu.Unlock()
+	return lockedIDs
+}
+
+// StartAutoLocker runs a background loop sweeping expired unlocked Pods and
+// invoking onLock for each newly locked Pod ID.
+func (v *Vault) StartAutoLocker(ctx context.Context, interval time.Duration, onLock func(podID string)) {
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				for _, podID := range v.SweepExpired() {
+					if onLock != nil {
+						onLock(podID)
+					}
+				}
+			}
+		}
+	}()
+}
+
+func entryExpired(e *unlockedPodEntry, now time.Time) bool {
+	return now.Sub(e.lastAccessedAt) >= time.Duration(effectiveAutoLockS(e.autoLockSeconds))*time.Second
+}
+
+// --- Ephemeral Challenges, 2-Touch Registrations, Step-Up Grants & Rate Limit
+
+func randomTokenHex(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// IssueWebAuthnChallenge stores a single-use 3-minute WebAuthn challenge.
+func (v *Vault) IssueWebAuthnChallenge(user, purpose, challengeB64, prfSaltB64, rpID string) (string, error) {
+	id, err := randomTokenHex(16)
+	if err != nil {
+		return "", err
+	}
+	now := v.now().UTC()
+	v.mu.Lock()
+	v.challenges[id] = WebAuthnChallenge{
+		ID:           id,
+		User:         user,
+		Purpose:      purpose,
+		ChallengeB64: challengeB64,
+		PRFSaltB64:   prfSaltB64,
+		RPID:         rpID,
+		ExpiresAt:    now.Add(challengeTTL),
+	}
+	v.mu.Unlock()
+	return id, nil
+}
+
+// ConsumeWebAuthnChallenge retrieves and deletes a single-use challenge.
+func (v *Vault) ConsumeWebAuthnChallenge(id, user, purpose string) (WebAuthnChallenge, error) {
+	now := v.now().UTC()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	ch, ok := v.challenges[id]
+	delete(v.challenges, id)
+	if !ok {
+		return WebAuthnChallenge{}, errors.New("webauthn: unknown or already-used challenge")
+	}
+	if now.After(ch.ExpiresAt) {
+		return WebAuthnChallenge{}, errors.New("webauthn: challenge expired; try again")
+	}
+	if ch.User != user || ch.Purpose != purpose {
+		return WebAuthnChallenge{}, errors.New("webauthn: challenge user/purpose mismatch")
+	}
+	return ch, nil
+}
+
+// IssuePendingRegistration stores a verified MakeCredential result awaiting a
+// 2nd-touch assertion to derive its WebAuthn PRF key slot.
+func (v *Vault) IssuePendingRegistration(user, prfSaltB64 string, cred model.WebAuthnCredential) (string, error) {
+	id, err := randomTokenHex(16)
+	if err != nil {
+		return "", err
+	}
+	now := v.now().UTC()
+	v.mu.Lock()
+	v.pendingRegs[id] = PendingRegistration{
+		ID:         id,
+		User:       user,
+		Credential: cred,
+		PRFSaltB64: prfSaltB64,
+		ExpiresAt:  now.Add(pendingRegTTL),
+	}
+	v.mu.Unlock()
+	return id, nil
+}
+
+// ConsumePendingRegistration retrieves and deletes a pending 2-touch registration.
+func (v *Vault) ConsumePendingRegistration(id, user string) (PendingRegistration, error) {
+	now := v.now().UTC()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	pr, ok := v.pendingRegs[id]
+	delete(v.pendingRegs, id)
+	if !ok || pr.User != user {
+		return PendingRegistration{}, errors.New("webauthn: pending registration not found")
+	}
+	if now.After(pr.ExpiresAt) {
+		return PendingRegistration{}, errors.New("webauthn: pending registration expired; try again")
+	}
+	return pr, nil
+}
+
+// IssueStepUpToken stores a 5-minute step-up grant carrying a fresh copy of
+// vaultPriv in RAM so the user can enroll a backup security key or remove an old key.
+func (v *Vault) IssueStepUpToken(user string, vaultPriv []byte) (string, time.Time, error) {
+	tok, err := randomTokenHex(24)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	var cp []byte
+	if len(vaultPriv) > 0 {
+		cp = make([]byte, len(vaultPriv))
+		copy(cp, vaultPriv)
+	}
+	exp := v.now().UTC().Add(stepUpTTL)
+	v.mu.Lock()
+	v.stepUpTokens[tok] = &stepUpGrant{User: user, VaultPriv: cp, ExpiresAt: exp}
+	v.mu.Unlock()
+	return tok, exp, nil
+}
+
+// StepUpVaultKey returns a fresh copy of the unwrapped Vault private key if tok
+// is a valid unexpired step-up token for user.
+func (v *Vault) StepUpVaultKey(user, tok string) ([]byte, bool) {
+	tok = strings.TrimSpace(tok)
+	if user == "" || tok == "" {
+		return nil, false
+	}
+	now := v.now().UTC()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	gr, ok := v.stepUpTokens[tok]
+	if !ok {
+		return nil, false
+	}
+	if now.After(gr.ExpiresAt) {
+		ZeroBytes(gr.VaultPriv)
+		delete(v.stepUpTokens, tok)
+		return nil, false
+	}
+	if gr.User != user {
+		return nil, false
+	}
+	if len(gr.VaultPriv) == 0 {
+		return nil, true
+	}
+	cp := make([]byte, len(gr.VaultPriv))
+	copy(cp, gr.VaultPriv)
+	return cp, true
+}
+
+// ValidStepUpToken reports whether tok is a valid unexpired step-up token for user.
+func (v *Vault) ValidStepUpToken(user, tok string) bool {
+	priv, ok := v.StepUpVaultKey(user, tok)
+	ZeroBytes(priv)
+	return ok
+}
+
+// CheckRateLimit rejects requests if user has >= 8 failed attempts in the last minute.
+func (v *Vault) CheckRateLimit(user string) error {
+	now := v.now().UTC()
+	cutoff := now.Add(-rateWindow)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	kept := v.failedAttempts[user][:0]
+	for _, t := range v.failedAttempts[user] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	v.failedAttempts[user] = kept
+	if len(kept) >= maxFailuresMin {
+		return ErrRateLimited
+	}
+	return nil
+}
+
+// RecordFailure logs a failed unlock or factor verification attempt for rate limiting.
+func (v *Vault) RecordFailure(user string) {
+	now := v.now().UTC()
+	v.mu.Lock()
+	v.failedAttempts[user] = append(v.failedAttempts[user], now)
+	v.mu.Unlock()
+}

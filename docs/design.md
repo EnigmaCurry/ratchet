@@ -17,6 +17,7 @@ Ratchet is an always-on, self-hosted multi-bot agent platform modeled after Grok
 | **Extensible Skills** | **User-installable `SKILL.md` packages** (following the standard `skills/<name>/SKILL.md` convention with progressive disclosure), installable globally (`/data/skills`), per Pod (`/workspace/skills`), or per Bot (`/workspace/bots/<name>/skills`). |
 | **Model Backend** | Token-authenticated OpenAI-compatible API targeting **`Qwen4-35B-A3B` via `llama.cpp` behind `bifrost`** (`Authorization: Bearer <token>`), including a global local-GPU slot scheduler across all pods, `reasoning_content` handling, GBNF-safe tool schemas, and KV-cache-preserving compaction. |
 | **Voice Input (STT)** | **Server-side speech-to-text via [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)** (`deploy/transcribe/` Transformers + FastAPI `/v1/audio/transcriptions` container on `mrfusion-docker-nvidia`, `transcript_mode="clean"` dictation, ~4.5 GB BF16 VRAM with optional idle auto-unload, reachable over `http(s)://` or `ssh://` via Ratchet's `POST /api/transcribe` proxy). |
+| **Encrypted Workspaces** | **Opt-in zero-knowledge Pod volume encryption (`gocryptfs` + WebAuthn PRF `hmac-secret`):** Encrypted Pods store only AES-256-GCM ciphertext in `ratchet-ws-<slug>`. Each Pod's 256-bit DEK is ECIES-sealed to a P-256 Vault public key whose private key exists at rest **only** wrapped under hardware security key PRF outputs (`webauthn_credentials.wrapped_key`) and a one-time offline 256-bit recovery key (`RATCHET-RK-...`)—never a server-held master key. Unlocked DEKs live only in Go RAM and auto-lock after **12 hours** of inactivity (configurable per Pod) or any Ratchet restart. |
 
 ---
 
@@ -101,7 +102,7 @@ To preserve SSH keys, remote Docker contexts, and CLI auth whenever a Pod's stat
 
 ### Base Toolchain in `ratchet-sandbox` Image
 Shared read-only base image used by every Pod container (customizable per Pod via image tag or `/workspace/etc/bootstrap.sh`):
-- **Core & Process:** Debian Bookworm / Ubuntu 24.04, `tini` (PID 1 zombie reaping), passwordless `sudo`, `bash`, `tmux`, `procps`, `jq`, `ripgrep`, `fd`, `curl`, `openssh-client`, `iproute2`, `dnsutils`.
+- **Core & Process:** Debian Bookworm / Ubuntu 24.04, `tini` (PID 1 zombie reaping), `fuse3` + `gocryptfs` (for opt-in encrypted Pod workspaces), passwordless `sudo`, `bash`, `tmux`, `procps`, `jq`, `ripgrep`, `fd`, `curl`, `openssh-client`, `iproute2`, `dnsutils`.
 - **Infra & `d.rymcg.tech`:** `git`, `make`, `doctl`, `gh`, and **`docker-ce-cli` + `docker-buildx-plugin` + `docker-compose-plugin`** (client-only—drives remote DigitalOcean droplets over `DOCKER_HOST=ssh://...` without local `dockerd`).
 - **Runtimes & Persistent Tooling:** **`mise`** (with `/workspace/home/.local/share/mise/shims` at the front of `PATH`, `MISE_TRUSTED_CONFIG_PATHS=/workspace`, and `NPM_CONFIG_PREFIX=/workspace/home/.local`), Python 3 + `uv`, Node.js + `npm`, `build-essential`—so bots can install new CLIs and runtimes (`mise use -g <tool>@latest`, `uv tool install`, `npm install -g`) directly onto `/workspace` and retain them across container reaps with zero reinstall delay (reserving `/workspace/etc/bootstrap.sh` for system `apt` libraries).
 
@@ -122,15 +123,15 @@ stateDiagram-v2
     IdleGrace --> Reaped: "Grace timer expires (e.g. 120s) -> docker rm -f ratchet-pod-<slug>"
 ```
 
-1. **Independent On-Demand Boot & Control-Plane Resource Quotas:** When a bot in Pod `webapp` runs `bash` or a file tool and `ratchet-pod-webapp` is not running, `SandboxManager` starts `ratchet-pod-webapp` with `ratchet-ws-webapp:/workspace` (`init: true` via `tini`, plus any per-Pod `cpu_limit` / `memory_limit_mb` cgroup caps configured in the Control Plane—with optional daemon defaults `RATCHET_POD_DEFAULT_CPUS` / `RATCHET_POD_DEFAULT_MEMORY_MB` and hard ceilings `RATCHET_POD_MAX_CPUS` / `RATCHET_POD_MAX_MEMORY_MB`; live edits resize active containers via Docker's `/containers/{id}/update` API, and bots inside the Pod have no way to alter their own quotas) and runs `/workspace/etc/bootstrap.sh` if executable. Other sleeping pods stay reaped at 0 RAM.
+1. **Independent On-Demand Boot & Control-Plane Resource Quotas:** When a bot in Pod `webapp` runs `bash` or a file tool and `ratchet-pod-webapp` is not running, `SandboxManager` starts `ratchet-pod-webapp` with `ratchet-ws-webapp:/workspace` (`init: true` via `tini`, plus any per-Pod `cpu_limit` / `memory_limit_mb` cgroup caps configured in the Control Plane—with optional daemon defaults `RATCHET_POD_DEFAULT_CPUS` / `RATCHET_POD_DEFAULT_MEMORY_MB` and hard ceilings `RATCHET_POD_MAX_CPUS` / `RATCHET_POD_MAX_MEMORY_MB`; live edits resize active containers via Docker's `/containers/{id}/update` API, and bots inside the Pod have no way to alter their own quotas) and runs `/workspace/etc/bootstrap.sh` if executable. For an **opt-in encrypted Pod** (`encrypted: true`), the volume mounts at `/var/lib/ratchet-cipher` (`CAP_SYS_ADMIN` + `/dev/fuse`), and `SandboxManager` pipes the RAM-resident hex DEK over `docker exec` stdin to `gocryptfs -passfile /dev/stdin` to mount `/workspace` without ever writing key material to disk (failing closed with `ErrPodLocked` if the Pod is locked). Other sleeping pods stay reaped at 0 RAM.
 2. **Foreground & Auto-Backgrounded Commands:**
    - Commands finishing within `wait_seconds` (default `30s`) return output and `exit_code` inline.
    - Commands exceeding `wait_seconds` (e.g., `drtctl` provisioning a droplet) or called with `background: true` continue running inside that Pod's container, logging to `/workspace/.ratchet/procs/<proc_id>.log`.
    - When `notify_on_exit: true`, `SandboxManager` wakes the owning bot via a `process_event` in its mailbox as soon as the background process finishes.
 3. **Indefinite Hold & Automatic Reaping:**
    - Every 30 seconds, `SandboxManager` inspects each running `ratchet-pod-<slug>` container's process list (`docker top` / `/proc`).
-   - While **any** user process beyond the container init/anchor chain (`docker-init`, `tini -- sleep infinity`, `sleep infinity`—excluded across both container `/proc` and host-PID `docker top`) is running inside that Pod—whether `drtctl`, an SSH tunnel, `tmux`, or a dev server started by `coder` for `tester`—that Pod's container stays active indefinitely.
-   - Once all user processes inside that Pod exit and no bot turn in that Pod is active for `IDLE_REAP_GRACE_SECONDS` (`120s`), `SandboxManager` stops and removes that Pod's container (`docker rm -f`). Deleting the last remaining bot in a Pod also reaps its container immediately (and 0-bot Pods are reaped on Control Plane startup). Ephemeral rootfs drift vanishes; `ratchet-ws-<slug>` persists cleanly for the next boot.
+   - While **any** user process beyond the container init/anchor chain (`docker-init`, `tini -- sleep infinity`, `sleep infinity`, and `gocryptfs`—excluded across both container `/proc` and host-PID `docker top`) is running inside that Pod—whether `drtctl`, an SSH tunnel, `tmux`, or a dev server started by `coder` for `tester`—that Pod's container stays active indefinitely.
+   - Once all user processes inside that Pod exit and no bot turn in that Pod is active for `IDLE_REAP_GRACE_SECONDS` (`120s`), `SandboxManager` stops and removes that Pod's container (`docker rm -f`). For unlocked encrypted Pods, the container still reaps after `120s` of idle time (`🔓`) while its DEK stays unlocked in Control Plane RAM until the Pod's auto-lock timeout (`12h` default) expires (`🔒`). Deleting the last remaining bot in a Pod also reaps its container immediately (and 0-bot or encrypted Pods are reaped on Control Plane startup). Ephemeral rootfs drift vanishes; `ratchet-ws-<slug>` persists cleanly for the next boot.
 
 ---
 
@@ -184,6 +185,19 @@ sequenceDiagram
   ```
   *(When a message originates from an authorized privileged Pod, `from_pod` identifies the sender's Pod and `privileged="true"` is included so the recipient knows to reply via `<from_pod>/<from>`.)*
 - **Runaway Loop Breaker:** Autonomous bot-to-bot chains (both intra-pod and cross-pod) increment `hop` up to `MAX_BOT_HOPS` (default `12`, reset on any human `user_message`), pausing further hops with a UI resume button so bots cannot infinitely loop on your GPU.
+
+### 4.4 Opt-In Zero-Knowledge Encrypted Pod Workspaces (WebAuthn PRF + Offline Recovery Key)
+Pods holding high-value credentials (such as `infra` SSH keys or cloud API tokens) can opt into **zero-knowledge encryption at rest** (`encrypted: true`), ensuring that a cold disk snapshot or offline database+volume theft reveals zero plaintext without a physical hardware security key touch or the user's offline recovery key:
+
+- **Two-Tier Zero-Knowledge Envelope (Zero Server-Held Keys):**
+  1. **Vault ECDH Keypair (`P-256`):** Enrolling the first FIDO2/WebAuthn hardware key in **Security Settings** generates a P-256 keypair `(vaultPriv, vaultPub)` and a one-time 256-bit Offline Recovery Key (`RATCHET-RK-XXXX-XXXX-...`, 52 Base32 chars, displayed once for offline storage and never persisted on the server). SQLite `vault_config` stores `vaultPub` (encrypt-only) plus a 32-byte `prf_salt_b64`.
+  2. **WebAuthn PRF (`hmac-secret`) Hardware Key Slots:** `vaultPriv` is AES-256-GCM wrapped under `HKDF-SHA256(ikm = 32-byte WebAuthn PRF output, salt = credential_id, info = "ratchet-vault-prf-v1:" + user)` in `webauthn_credentials.wrapped_key`. Enrollment supports both **1-touch authenticators** (YubiKey firmware 5.8+, returning `prf.results.first` during `create`) and **automatic 2-touch activation** (YubiKey 5.2–5.7, completing PRF derivation on an immediate `get` assertion), plus enrolling multiple backup hardware keys after step-up verification.
+  3. **Offline Recovery Key Slot:** `vaultPriv` is also wrapped under `PBKDF2-HMAC-SHA256(256-bit recovery key, 16-byte salt, 100,000 rounds)` + AES-256-GCM in `vault_config.recovery_wrapped_key` (rotatable at any time via `POST /api/security/recovery/rotate`), then immediately zeroed from RAM.
+  4. **Per-Pod ECIES DEK (`pods.encrypted_dek`):** Creating an encrypted Pod generates a random 32-byte `podDEK` and seals it to `vaultPub` via **P-256 ECIES** (`ephemeral ECDH + HKDF-SHA256 + AES-256-GCM` with `AAD = "pod-dek:" + pod.ID`), allowing new encrypted Pods to be created without touching the hardware key again.
+- **Touch-to-Unlock & Auto-Lock Lifecycle:**
+  - **Unlock (`POST /api/pods/{podID}/unlock`):** Touching an enrolled hardware key (WebAuthn assertion with `extensions.prf.eval.first` + COSE `ES256`/`EdDSA`/`RS256` signature verification) or supplying the Offline Recovery Key transiently unwraps `vaultPriv`, ECIES-unseals *only* that Pod's `DEK` into Ratchet's in-memory keyring, zeroes `vaultPriv` and the PRF output, and wakes any queued mailbox events for that Pod.
+  - **12-Hour Default Inactivity Auto-Lock & Restart Lock:** Each encrypted Pod has a configurable inactivity timeout (`auto_lock_seconds`, defaulting to **12 hours** / `RATCHET_POD_AUTO_LOCK_SECONDS=43200`; read-only status/telemetry checks never reset the timer). When the timeout expires, when the user clicks **Lock Pod** (`POST /api/pods/{podID}/lock`), or whenever Ratchet restarts, the DEK is zeroed from RAM and any running container for that Pod is immediately removed (`docker rm -f`).
+  - **Behavior While Locked (`🔒`):** Interactive `SendUserMessage` / `SubmitInterviewReply` requests return HTTP `423 Locked` (automatically opening the WebAuthn touch prompt in the UI and delivering the message once unlocked), while inbound webhooks and scheduled timers remain safely queued in `pending` mailbox status until the next unlock.
 
 ---
 
@@ -267,7 +281,9 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
 
 ## 7. Data Model (SQLite WAL + FTS5 in `/data/ratchet.db`)
 
-- **`pods`**: `id` (PK), `slug` (UNIQUE, e.g. `infra`), `display_name`, `created_by`, `sandbox_image`, `env_json`, `disabled_skills_json`, `privileged` (boolean, default `false`; latched at daemon startup—changes require restart), `allow_privileged_messages` (boolean, default `false`), `allowed_privileged_pods_json` (optional JSON array of privileged pod slugs; empty allows any active privileged pod when enabled), `idle_reap_seconds`, `cpu_limit` (max CPU cores, `0` = unlimited), `memory_limit_mb` (max RAM in MiB, `0` = unlimited), `created_at`.
+- **`pods`**: `id` (PK), `slug` (UNIQUE, e.g. `infra`), `display_name`, `created_by`, `sandbox_image`, `env_json`, `disabled_skills_json`, `privileged` (boolean, default `false`; latched at daemon startup—changes require restart), `allow_privileged_messages` (boolean, default `false`), `allowed_privileged_pods_json` (optional JSON array of privileged pod slugs; empty allows any active privileged pod when enabled), `idle_reap_seconds`, `cpu_limit` (max CPU cores, `0` = unlimited), `memory_limit_mb` (max RAM in MiB, `0` = unlimited), `encrypted` (boolean, opt-in default `false`), `encrypted_dek` (P-256 ECIES-sealed 256-bit Pod DEK), `auto_lock_seconds` (inactivity auto-lock timeout, default `43200` / `12h`), `created_at`.
+- **`vault_config`**: `user` (PK), `public_key_b64` (65-byte uncompressed P-256 Vault public key), `prf_salt_b64` (32-byte WebAuthn PRF salt), `recovery_wrapped_key` (PBKDF2-HMAC-SHA256 + AES-256-GCM wrapped Vault private key), `created_at`, `updated_at`.
+- **`webauthn_credentials`**: `id` (credential ID PK), `user`, `name`, `public_key_cose` (CBOR COSE public key), `sign_count`, `prf_salt_b64`, `wrapped_key` (HKDF-PRF + AES-256-GCM wrapped Vault private key), `transports_json`, `created_at`, `last_used_at`.
 - **`bots`**: `id` (PK), `pod_id` (FK), `name` (`UNIQUE(pod_id, name)`), `display_name`, `description`, `system_prompt`, `model`, `vision_model`, `reasoning_effort`, `temperature`, `context_window`, `default_cwd`, `env_json`, `disabled_skills_json`, `active_checkpoint_id`, `state`, `created_at`.
 - **`skill_sources`**: `id` (PK), `scope` (`global`, `pod`), `pod_id` (nullable FK), `name`, `repo_url`, `ref`, `local_path`, `updated_at` (tracks UI-installed Git skill repositories for one-click updates/removal).
 - **`messages`**: `seq` (AUTOINCREMENT PK), `bot_id` (FK), `pod_id` (FK), `role`, `event_type`, `sender`, `sender_pod_id` (nullable FK), `chain_id`, `hop_count`, `content`, `reasoning_content`, `tool_calls_json`, `tool_call_id`, `blob_id`, `token_estimate`, `created_at`.
@@ -282,7 +298,7 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
 ## 8. Web UI (Grouped by Pod) & `drtctl` Workflow
 
 ### Web Interface Layout
-- **Authenticated Header:** Displays the current user email/username forwarded by `oauth2-proxy` (`X-Auth-Request-Email` / `X-Forwarded-Email`, automatically upgrading opaque OIDC `sub` hashes).
+- **Authenticated Header:** Displays the current user email/username forwarded by `oauth2-proxy` (`X-Auth-Request-Email` / `X-Forwarded-Email`, automatically upgrading opaque OIDC `sub` hashes), plus a **`🔑/🛡 Security`** modal for enrolling WebAuthn PRF hardware keys (primary + backup YubiKeys) and rotating the offline 256-bit recovery key.
 - **Left Sidebar — Grouped by Pod:**
   ```text
   [Ratchet]                                  [+ New Pod]
@@ -292,13 +308,23 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
       ○ verifier              Sleeping
       + New Bot
 
+  ▼ Pod: vault-secrets                               🔒 [⚙]
+      ○ keeper                Sleeping
+      + New Bot
+
   ▼ Pod: product-app                                    [⚙]
       ○ coder                 Sleeping
       ○ tester                Sleeping
       + New Bot
   ```
-  - **Minimalist Pod Activity Emoji & `Pod Top` Process Monitor:** Reaped Pods show zero badge clutter; idle-grace Pods show `😴` and active/booting Pods show `🏃‍♂️‍➡️` (streaming live CPU/RAM telemetry over SSE every 2 s into the hover tooltip). Clicking the emoji (or opening **Pod Settings $\rightarrow$ Container**) launches an `htop`-style live **Pod Top** modal (`GET /api/pods/{podID}/top`) with CPU/RAM gauges, instantaneous delta `%CPU`, `%MEM`, `RSS`, `STATE`, `TIME+`, `USER`, `PID`, filter/sort controls, one-click `Kill` (`POST /api/pods/{podID}/processes/{pid}/kill`), and `Reset Container`.
-  - **Pod Settings (`[⚙]`):** Configure Pod-shared secrets/env vars, Control Plane container resource limits (**Max CPU** in cores and **Max Memory** in MB, applied live via Docker cgroups), toggle **Privileged Pod** (`Restart required` badge until Control Plane restart) and **Allow messages from privileged pods**, install/toggle Skills, or manage Pod webhooks.
+  - **Minimalist 4-State Pod Activity & Lock Emojis + `Pod Top` Process Monitor:**
+    - `🔒` — Encrypted Pod that is **locked** (DEK wiped from RAM; clicking opens the 1-touch WebAuthn / Recovery Key **Unlock Pod** modal).
+    - `🔓` — Encrypted Pod that is **unlocked in RAM** while its container is currently stopped/reaped.
+    - *(empty)* — Unencrypted Pod that is stopped/reaped (zero badge clutter).
+    - `😴` — Pod container in **`idle_grace`** (`120s` cooldown before reap).
+    - `🏃‍♂️‍➡️` — Pod container **`active` / `booting`** (streaming live CPU/RAM telemetry over SSE every 2 s into the hover tooltip).
+    Clicking `🔓`, `😴`, or `🏃‍♂️‍➡️` (or opening **Pod Settings $\rightarrow$ Container**) launches an `htop`-style full-width live **Pod Top** modal (`GET /api/pods/{podID}/top`) with CPU/RAM gauges, instantaneous delta `%CPU`, `%MEM`, `RSS`, `STATE`, `TIME+`, `USER`, `PID`, filter/sort controls, one-click `Kill` (`POST /api/pods/{podID}/processes/{pid}/kill`), `Lock Pod` (for encrypted Pods), and `Reset Container`.
+  - **Pod Settings (`[⚙]`):** Opt into **Zero-Knowledge Encrypted Workspace (`gocryptfs`)** at Pod creation and configure the per-Pod **Auto-lock inactivity timeout** (default `12` hours, plus inline Lock/Unlock actions), configure Pod-shared secrets/env vars, Control Plane container resource limits (**Max CPU** in cores and **Max Memory** in MB, applied live via Docker cgroups), toggle **Privileged Pod** (`Restart required` badge until Control Plane restart) and **Allow messages from privileged pods**, install/toggle Skills, or manage Pod webhooks.
   - **Global Settings:** View `bifrost` / SearXNG endpoint status and manage global `SKILL.md` repositories (install from Git URL, pull updates, remove).
 - **Main Thread Pane (Selected Bot — Uncluttered Studio View):**
   - Collapsible Pods sidebar (`Ctrl+B` / `Cmd+B`) for distraction-free focus, non-destructive DOM slot updates that preserve drafts/attachments across live SSE events, and smart scroll tracking (`↓ Latest` pill when scrolled up).

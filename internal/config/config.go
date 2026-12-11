@@ -19,9 +19,12 @@ type Config struct {
 	GlobalSkillsDir      string
 	GlobalSkillsHostPath string
 
-	// Auth (oauth2-proxy ForwardAuth via Traefik)
-	AuthUserHeader string
-	DevUser        string
+	// Auth (oauth2-proxy ForwardAuth via Traefik) & Zero-Knowledge Pod Vault
+	AuthUserHeader   string
+	DevUser          string
+	DefaultAutoLockS int
+	WebAuthnRPID     string
+	WebAuthnOrigin   string
 
 	// Docker / Sandbox
 	DockerHost         string
@@ -101,6 +104,11 @@ func FromEnv() Config {
 		sttMode = "clean"
 	}
 
+	autoLockS := envInt("RATCHET_POD_AUTO_LOCK_SECONDS", 12*3600)
+	if autoLockS < 60 {
+		autoLockS = 12 * 3600
+	}
+
 	return Config{
 		ListenAddr:           envStr("RATCHET_LISTEN_ADDR", ":8080"),
 		DataDir:              dataDir,
@@ -109,8 +117,11 @@ func FromEnv() Config {
 		GlobalSkillsDir:      filepath.Join(dataDir, "skills"),
 		GlobalSkillsHostPath: os.Getenv("RATCHET_GLOBAL_SKILLS_HOST_PATH"),
 
-		AuthUserHeader: envStr("RATCHET_AUTH_USER_HEADER", "X-Auth-Request-Email"),
-		DevUser:        strings.TrimSpace(os.Getenv("RATCHET_DEV_USER")),
+		AuthUserHeader:   envStr("RATCHET_AUTH_USER_HEADER", "X-Auth-Request-Email"),
+		DevUser:          strings.TrimSpace(os.Getenv("RATCHET_DEV_USER")),
+		DefaultAutoLockS: autoLockS,
+		WebAuthnRPID:     strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_RP_ID")),
+		WebAuthnOrigin:   strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_ORIGIN")), "/"),
 
 		DockerHost:         dockerHost,
 		SandboxImage:       envStr("RATCHET_SANDBOX_IMAGE", "ratchet-sandbox:latest"),

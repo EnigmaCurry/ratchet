@@ -1,19 +1,25 @@
 package model
 
+import "time"
+
 // MeResponse is returned by GET /api/me.
 type MeResponse struct {
-	User               string  `json:"user"`
-	SearXNGEnabled     bool    `json:"searxng_enabled"`
-	STTEnabled         bool    `json:"stt_enabled"`
-	STTModel           string  `json:"stt_model,omitempty"`
-	DefaultModel       string  `json:"default_model"`
-	VisionModel        string  `json:"vision_model,omitempty"`
-	LLMBaseURL         string  `json:"llm_base_url"`
-	MaxBotHops         int     `json:"max_bot_hops"`
-	DefaultPodCPUs     float64 `json:"default_pod_cpus,omitempty"`
-	DefaultPodMemoryMB int64   `json:"default_pod_memory_mb,omitempty"`
-	MaxPodCPUs         float64 `json:"max_pod_cpus,omitempty"`
-	MaxPodMemoryMB     int64   `json:"max_pod_memory_mb,omitempty"`
+	User                   string  `json:"user"`
+	SearXNGEnabled         bool    `json:"searxng_enabled"`
+	STTEnabled             bool    `json:"stt_enabled"`
+	STTModel               string  `json:"stt_model,omitempty"`
+	DefaultModel           string  `json:"default_model"`
+	VisionModel            string  `json:"vision_model,omitempty"`
+	LLMBaseURL             string  `json:"llm_base_url"`
+	MaxBotHops             int     `json:"max_bot_hops"`
+	DefaultPodCPUs         float64 `json:"default_pod_cpus,omitempty"`
+	DefaultPodMemoryMB     int64   `json:"default_pod_memory_mb,omitempty"`
+	MaxPodCPUs             float64 `json:"max_pod_cpus,omitempty"`
+	MaxPodMemoryMB         int64   `json:"max_pod_memory_mb,omitempty"`
+	DefaultAutoLockSeconds int     `json:"default_auto_lock_seconds"`
+	HasUnlockFactors       bool    `json:"has_unlock_factors"`
+	VaultInitialized       bool    `json:"vault_initialized"`
+	WebAuthnCount          int     `json:"webauthn_count"`
 }
 
 // KillProcessRequest is posted to POST /api/pods/{podID}/processes/{pid}/kill.
@@ -121,4 +127,142 @@ type TranscribeResponse struct {
 	Language   string `json:"language,omitempty"`
 	DurationMs int64  `json:"duration_ms,omitempty"`
 	Model      string `json:"model,omitempty"`
+}
+
+// SecurityStatusResponse is returned by GET /api/security/status.
+type SecurityStatusResponse struct {
+	User              string               `json:"user"`
+	VaultInitialized  bool                 `json:"vault_initialized"`
+	HasUnlockFactors  bool                 `json:"has_unlock_factors"`
+	WebAuthn          []WebAuthnCredential `json:"webauthn"`
+	RecoveryKeyActive bool                 `json:"recovery_key_active"`
+	RecoveryRotatedAt *time.Time           `json:"recovery_rotated_at,omitempty"`
+	VaultCreatedAt    *time.Time           `json:"vault_created_at,omitempty"`
+}
+
+// WebAuthnBeginRegisterRequest starts hardware key enrollment.
+type WebAuthnBeginRegisterRequest struct {
+	Name        string `json:"name,omitempty"`
+	StepUpToken string `json:"step_up_token,omitempty"`
+}
+
+// WebAuthnBeginResponse wraps PublicKeyCredentialCreationOptions or
+// PublicKeyCredentialRequestOptions with a server challenge ID and 32-byte PRF salt.
+type WebAuthnBeginResponse struct {
+	ChallengeID string `json:"challenge_id"`
+	PRFSalt     string `json:"prf_salt"`
+	PublicKey   any    `json:"public_key"`
+}
+
+// WebAuthnRegistrationPayload carries browser PublicKeyCredential creation data (base64url).
+type WebAuthnRegistrationPayload struct {
+	ID                string   `json:"id"`
+	RawID             string   `json:"raw_id"`
+	Type              string   `json:"type"`
+	ClientDataJSON    string   `json:"client_data_json"`
+	AttestationObject string   `json:"attestation_object"`
+	Transports        []string `json:"transports,omitempty"`
+}
+
+// WebAuthnFinishRegisterRequest completes hardware key enrollment.
+// When the authenticator supports 1-touch PRF on create (YubiKey 5.8+), PRFOutput
+// carries the 32-byte base64url PRF output directly. On 2-touch authenticators
+// (YubiKey 5.2-5.7), PRFOutput is empty and the server responds with
+// ActivationRequired=true + an assertion challenge for register/activate.
+type WebAuthnFinishRegisterRequest struct {
+	ChallengeID string                      `json:"challenge_id"`
+	Name        string                      `json:"name,omitempty"`
+	StepUpToken string                      `json:"step_up_token,omitempty"`
+	PRFOutput   string                      `json:"prf_output,omitempty"`
+	Credential  WebAuthnRegistrationPayload `json:"credential"`
+}
+
+// WebAuthnFinishRegisterResponse returns either the finalized credential (plus
+// the one-time Offline Recovery Key on initial Vault creation) or a 2nd-touch
+// PRF activation challenge for pre-5.8 authenticators.
+type WebAuthnFinishRegisterResponse struct {
+	ActivationRequired bool                `json:"activation_required"`
+	PendingID          string              `json:"pending_id,omitempty"`
+	ChallengeID        string              `json:"challenge_id,omitempty"`
+	PRFSalt            string              `json:"prf_salt,omitempty"`
+	PublicKey          any                 `json:"public_key,omitempty"`
+	Credential         *WebAuthnCredential `json:"credential,omitempty"`
+	RecoveryKey        string              `json:"recovery_key,omitempty"` // returned ONCE on initial Vault creation
+}
+
+// WebAuthnActivateRegisterRequest completes the 2nd-touch PRF derivation step
+// for authenticators that do not emit PRF results during MakeCredential.
+type WebAuthnActivateRegisterRequest struct {
+	PendingID   string                   `json:"pending_id"`
+	ChallengeID string                   `json:"challenge_id"`
+	StepUpToken string                   `json:"step_up_token,omitempty"`
+	PRFOutput   string                   `json:"prf_output"`
+	Credential  WebAuthnAssertionPayload `json:"credential"`
+}
+
+// WebAuthnAssertionPayload carries browser PublicKeyCredential assertion data (base64url).
+type WebAuthnAssertionPayload struct {
+	ID                string `json:"id"`
+	RawID             string `json:"raw_id"`
+	Type              string `json:"type"`
+	ClientDataJSON    string `json:"client_data_json"`
+	AuthenticatorData string `json:"authenticator_data"`
+	Signature         string `json:"signature"`
+	UserHandle        string `json:"user_handle,omitempty"`
+}
+
+// StepUpVerifyRequest verifies an existing WebAuthn PRF hardware key or Offline
+// Recovery Key, holding the unwrapped Vault private key in RAM for 3 minutes so
+// a backup hardware key can be enrolled or removed.
+type StepUpVerifyRequest struct {
+	Method      string                    `json:"method"` // "webauthn" | "recovery"
+	ChallengeID string                    `json:"challenge_id,omitempty"`
+	Credential  *WebAuthnAssertionPayload `json:"credential,omitempty"`
+	PRFOutput   string                    `json:"prf_output,omitempty"`
+	RecoveryKey string                    `json:"recovery_key,omitempty"`
+}
+
+// StepUpVerifyResponse returns a short-lived token authorizing factor changes.
+type StepUpVerifyResponse struct {
+	StepUpToken string    `json:"step_up_token"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
+// RotateRecoveryKeyRequest verifies an existing WebAuthn PRF hardware key or
+// current Offline Recovery Key and issues a fresh 256-bit Offline Recovery Key.
+type RotateRecoveryKeyRequest struct {
+	Method      string                    `json:"method"` // "webauthn" | "recovery"
+	ChallengeID string                    `json:"challenge_id,omitempty"`
+	Credential  *WebAuthnAssertionPayload `json:"credential,omitempty"`
+	PRFOutput   string                    `json:"prf_output,omitempty"`
+	RecoveryKey string                    `json:"recovery_key,omitempty"`
+}
+
+// RotateRecoveryKeyResponse returns the newly generated one-time Offline Recovery Key.
+type RotateRecoveryKeyResponse struct {
+	RecoveryKey string    `json:"recovery_key"`
+	RotatedAt   time.Time `json:"rotated_at"`
+}
+
+// DeleteFactorRequest authorizes deletion of an enrolled WebAuthn key.
+type DeleteFactorRequest struct {
+	StepUpToken string `json:"step_up_token,omitempty"`
+}
+
+// UnlockPodRequest unwraps an encrypted Pod's 256-bit volume key into Control
+// Plane RAM using either a WebAuthn PRF assertion or the Offline Recovery Key.
+type UnlockPodRequest struct {
+	Method      string                    `json:"method"` // "webauthn" | "recovery"
+	ChallengeID string                    `json:"challenge_id,omitempty"`
+	Credential  *WebAuthnAssertionPayload `json:"credential,omitempty"`
+	PRFOutput   string                    `json:"prf_output,omitempty"`
+	RecoveryKey string                    `json:"recovery_key,omitempty"`
+}
+
+// UnlockPodResponse reports the newly unlocked Pod state.
+type UnlockPodResponse struct {
+	PodID         string      `json:"pod_id"`
+	Unlocked      bool        `json:"unlocked"`
+	UnlockedUntil *time.Time  `json:"unlocked_until,omitempty"`
+	VMStatus      PodVMStatus `json:"vm_status"`
 }

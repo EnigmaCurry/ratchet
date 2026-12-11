@@ -8,18 +8,20 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const podColumns = `id, slug, display_name, created_by, sandbox_image, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, created_at`
+const podColumns = `id, slug, display_name, created_by, sandbox_image, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, auto_lock_seconds, created_at`
 
 func scanPod(sc rowScanner, p *model.Pod) error {
 	var envJSON, disabledJSON, allowedJSON string
 	var privileged, allowPriv, idleReap int
 	var cpuLimit float64
 	var memLimitMB int64
+	var encrypted, autoLockS int
+	var encryptedDEK string
 	var createdAt int64
 	if err := sc.Scan(
 		&p.ID, &p.Slug, &p.DisplayName, &p.CreatedBy, &p.SandboxImage,
 		&envJSON, &disabledJSON, &privileged, &allowPriv, &allowedJSON, &idleReap,
-		&cpuLimit, &memLimitMB, &createdAt,
+		&cpuLimit, &memLimitMB, &encrypted, &encryptedDEK, &autoLockS, &createdAt,
 	); err != nil {
 		return err
 	}
@@ -31,6 +33,9 @@ func scanPod(sc rowScanner, p *model.Pod) error {
 	p.IdleReapSeconds = idleReap
 	p.CPULimit = cpuLimit
 	p.MemoryLimitMB = memLimitMB
+	p.Encrypted = encrypted != 0
+	p.EncryptedDEK = encryptedDEK
+	p.AutoLockSeconds = autoLockS
 	p.CreatedAt = fromNanos(createdAt)
 	return nil
 }
@@ -57,12 +62,13 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		pod.ID, pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		marshalMap(pod.Env), marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
 		pod.CPULimit, pod.MemoryLimitMB,
+		boolInt(pod.Encrypted), pod.EncryptedDEK, pod.AutoLockSeconds,
 		toNanos(pod.CreatedAt),
 	)
 	if err != nil {
@@ -141,12 +147,12 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=? WHERE id=?`,
+		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, auto_lock_seconds=? WHERE id=?`,
 		pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		marshalMap(pod.Env), marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
-		pod.CPULimit, pod.MemoryLimitMB, pod.ID,
+		pod.CPULimit, pod.MemoryLimitMB, pod.AutoLockSeconds, pod.ID,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {

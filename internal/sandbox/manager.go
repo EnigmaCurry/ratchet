@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -21,9 +22,18 @@ import (
 
 const (
 	workspaceDir = "/workspace"
+	cipherDir    = "/var/lib/ratchet-cipher"
 	globalSkills = "/opt/ratchet/skills"
 	procsDir     = "/workspace/.ratchet/procs"
 )
+
+// PodKeyring provides zero-knowledge in-memory DEK lookup (refreshing sliding
+// activity) and non-touching lock-state inspection for encrypted Pods.
+type PodKeyring interface {
+	GetPodDEK(podID string) ([]byte, bool)
+	TouchPod(podID string)
+	PodLockState(pod model.Pod) (locked bool, unlockedUntil *time.Time)
+}
 
 var safeProcID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
@@ -43,6 +53,9 @@ type SandboxManager struct {
 
 	vmCbMu sync.RWMutex
 	vmCb   func(model.PodVMStatus)
+
+	keyringMu sync.RWMutex
+	keyring   PodKeyring
 
 	procSeq atomic.Int64
 
@@ -99,6 +112,75 @@ func NewManager(cfg config.Config) (*SandboxManager, error) {
 	return &SandboxManager{docker: dc, cfg: cfg, pods: map[string]*podState{}}, nil
 }
 
+// SetKeyring attaches the zero-knowledge in-memory Pod keyring used to mount
+// gocryptfs encrypted Pod workspaces.
+func (m *SandboxManager) SetKeyring(kr PodKeyring) {
+	m.keyringMu.Lock()
+	m.keyring = kr
+	m.keyringMu.Unlock()
+}
+
+func (m *SandboxManager) getKeyring() PodKeyring {
+	m.keyringMu.RLock()
+	kr := m.keyring
+	m.keyringMu.RUnlock()
+	return kr
+}
+
+func (m *SandboxManager) getPodDEK(pod model.Pod) ([]byte, error) {
+	if !pod.Encrypted {
+		return nil, nil
+	}
+	kr := m.getKeyring()
+	if kr == nil {
+		return nil, model.ErrPodLocked
+	}
+	dek, ok := kr.GetPodDEK(pod.ID)
+	if !ok || len(dek) == 0 {
+		return nil, model.ErrPodLocked
+	}
+	return dek, nil
+}
+
+func (m *SandboxManager) podLockState(pod model.Pod) (bool, *time.Time) {
+	if !pod.Encrypted {
+		return false, nil
+	}
+	kr := m.getKeyring()
+	if kr == nil {
+		return true, nil
+	}
+	return kr.PodLockState(pod)
+}
+
+func (m *SandboxManager) touchPod(pod model.Pod) {
+	if !pod.Encrypted {
+		return
+	}
+	if kr := m.getKeyring(); kr != nil {
+		kr.TouchPod(pod.ID)
+	}
+}
+
+func (m *SandboxManager) applyLockMeta(pod model.Pod, st *model.PodVMStatus) {
+	if !pod.Encrypted {
+		return
+	}
+	locked, until := m.podLockState(pod)
+	st.Encrypted = true
+	st.Locked = locked
+	st.UnlockedUntil = until
+	if locked && st.State == "reaped" {
+		st.State = "locked"
+	}
+}
+
+func zeroKey(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
 func podKey(pod model.Pod) string {
 	if pod.ID != "" {
 		return pod.ID
@@ -138,6 +220,24 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	netName := networkName(slug)
 	cname := containerName(slug)
 
+	var dek []byte
+	if pod.Encrypted {
+		var err error
+		dek, err = m.getPodDEK(pod)
+		if err != nil {
+			_ = m.docker.RemoveContainer(ctx, cname, true)
+			if ps.containerID != "" {
+				_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
+			}
+			ps.containerID = ""
+			ps.idleSince = nil
+			resetStatsLocked(ps)
+			m.fireVMStatus(m.reapedStatus(pod))
+			return "", model.ErrPodLocked
+		}
+		defer zeroKey(dek)
+	}
+
 	// 1. Ensure the persistent workspace volume.
 	if err := m.docker.CreateVolume(ctx, vol); err != nil {
 		return "", fmt.Errorf("ensure volume: %w", err)
@@ -153,20 +253,22 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		}
 	}
 
-	// 3. Reuse the running container if it is still alive.
+	// 3. Reuse the running container if it is still alive (and FUSE-mounted when encrypted).
 	if ps.containerID != "" {
 		if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
-			return insp.ID, nil
+			if !pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID) {
+				return insp.ID, nil
+			}
+			_ = m.docker.RemoveContainer(ctx, insp.ID, true)
 		}
 		ps.containerID = ""
 	}
 	if insp, err := m.docker.InspectContainer(ctx, cname); err == nil {
-		if insp.State.Running {
+		if insp.State.Running && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 			ps.containerID = insp.ID
 			return insp.ID, nil
 		}
-		// A stopped (but not removed) container would collide on create, so
-		// reap it before recreating.
+		// A stopped (or unmounted) container would collide on create, so reap it first.
 		_ = m.docker.RemoveContainer(ctx, cname, true)
 	}
 
@@ -179,7 +281,24 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		image = "ratchet-sandbox:latest"
 	}
 
-	binds := []string{vol + ":/workspace"}
+	var binds []string
+	var capAdd []string
+	var devices []DeviceMapping
+	var securityOpt []string
+	workDir := workspaceDir
+	if pod.Encrypted {
+		binds = []string{vol + ":" + cipherDir}
+		capAdd = []string{"SYS_ADMIN"}
+		devices = []DeviceMapping{{
+			PathOnHost:        "/dev/fuse",
+			PathInContainer:   "/dev/fuse",
+			CgroupPermissions: "rwm",
+		}}
+		securityOpt = []string{"apparmor:unconfined"}
+		workDir = "/"
+	} else {
+		binds = []string{vol + ":/workspace"}
+	}
 	if m.cfg.GlobalSkillsHostPath != "" {
 		binds = append(binds, m.cfg.GlobalSkillsHostPath+":/opt/ratchet/skills:ro")
 	}
@@ -194,12 +313,15 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	cc := ContainerCreateConfig{
 		Image:      image,
 		Env:        containerEnv(pod),
-		WorkingDir: workspaceDir,
+		WorkingDir: workDir,
 		Cmd:        []string{"sleep", "infinity"},
 		HostConfig: HostConfig{
 			Init:        true,
 			NetworkMode: netName,
 			Binds:       binds,
+			CapAdd:      capAdd,
+			Devices:     devices,
+			SecurityOpt: securityOpt,
 			Memory:      memBytes,
 			MemorySwap:  memSwap,
 			NanoCPUs:    nanoCPUs,
@@ -221,12 +343,21 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 	ps.containerID = cid
 
-	// 5. Bootstrap the workspace on a fresh boot.
+	// 5. If encrypted, initialize/mount gocryptfs piping the 256-bit DEK via stdin.
+	if pod.Encrypted {
+		if err := m.mountEncryptedWorkspace(ctx, cid, dek); err != nil {
+			_ = m.docker.RemoveContainer(ctx, cid, true)
+			ps.containerID = ""
+			return "", err
+		}
+	}
+
+	// 6. Bootstrap the workspace on a fresh boot.
 	if err := m.bootstrap(ctx, cid); err != nil {
 		return cid, err
 	}
 	// Publish a fresh container status so the Web UI reflects the boot immediately.
-	m.fireVMStatus(model.PodVMStatus{
+	bootSt := model.PodVMStatus{
 		PodID:            pod.ID,
 		PodSlug:          pod.Slug,
 		State:            "active",
@@ -237,8 +368,70 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		CPULimit:         m.effectiveCPULimit(pod),
 		MemoryLimitMB:    m.effectiveMemoryLimitMB(pod),
 		MemoryLimitBytes: uint64(memBytes),
-	})
+	}
+	m.applyLockMeta(pod, &bootSt)
+	m.fireVMStatus(bootSt)
 	return cid, nil
+}
+
+func (m *SandboxManager) isEncryptedMounted(ctx context.Context, containerID string) bool {
+	_, _, code, err := m.execInContainer(ctx, containerID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		WorkingDir:   "/",
+		Cmd:          []string{"sh", "-c", `grep -qs ' /workspace fuse\.gocryptfs ' /proc/mounts`},
+	}, false)
+	return err == nil && code == 0
+}
+
+// mountEncryptedWorkspace initializes (on first boot) and FUSE-mounts
+// /var/lib/ratchet-cipher onto /workspace inside containerID using gocryptfs.
+// The hex-encoded 256-bit DEK is piped strictly over docker exec stdin so it
+// never appears in container environment variables, CLI arguments, or disk files.
+func (m *SandboxManager) mountEncryptedWorkspace(ctx context.Context, containerID string, dek []byte) error {
+	script := `set -e
+mkdir -p /var/lib/ratchet-cipher /workspace
+if grep -qs ' /workspace fuse\.gocryptfs ' /proc/mounts; then
+  exit 0
+fi
+if ! command -v gocryptfs >/dev/null 2>&1; then
+  echo "gocryptfs is not installed in this sandbox image (rebuild ratchet-sandbox:latest)" >&2
+  exit 1
+fi
+(grep -qxF 'user_allow_other' /etc/fuse.conf 2>/dev/null || echo 'user_allow_other' >> /etc/fuse.conf) 2>/dev/null || true
+key=$(cat)
+if [ -z "$key" ]; then
+  echo "empty volume encryption key" >&2
+  exit 1
+fi
+if [ ! -f /var/lib/ratchet-cipher/gocryptfs.conf ]; then
+  printf '%s\n' "$key" | gocryptfs -init -q -scryptn 10 -passfile /dev/stdin /var/lib/ratchet-cipher
+fi
+printf '%s\n' "$key" | gocryptfs -q -allow_other -noprealloc -passfile /dev/stdin /var/lib/ratchet-cipher /workspace
+`
+	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+		AttachStdin:  true,
+		AttachStdout: true,
+		AttachStderr: true,
+		WorkingDir:   "/",
+		Cmd:          []string{"sh", "-c", script},
+	})
+	if err != nil {
+		return fmt.Errorf("sandbox: create gocryptfs exec: %w", err)
+	}
+	hexKey := make([]byte, hex.EncodedLen(len(dek))+1)
+	hex.Encode(hexKey, dek)
+	hexKey[len(hexKey)-1] = '\n'
+	defer zeroKey(hexKey)
+
+	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, bytes.NewReader(hexKey))
+	if err != nil {
+		return fmt.Errorf("sandbox: mount encrypted workspace: %w", err)
+	}
+	if code != 0 {
+		return fmt.Errorf("sandbox: gocryptfs mount failed (exit %d): %s%s", code, string(stdout), string(stderr))
+	}
+	return nil
 }
 
 func (m *SandboxManager) effectiveCPULimit(pod model.Pod) float64 {
@@ -658,8 +851,11 @@ func (m *SandboxManager) WriteFile(ctx context.Context, pod model.Pod, path, con
 
 // WriteFileBytesIfActive writes raw bytes to a /workspace file only when the
 // pod container is already running (never booting a reaped container). It
-// returns false when the pod is inactive.
+// returns false when the pod is inactive or locked.
 func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.Pod, path string, data []byte) (bool, error) {
+	if locked, _ := m.podLockState(pod); locked {
+		return false, nil
+	}
 	clean, err := validatePath(path, workspaceDir)
 	if err != nil {
 		return false, err
@@ -682,6 +878,7 @@ func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.P
 		ps.containerID = ""
 		return false, nil
 	}
+	m.touchPod(pod)
 
 	dir := filepath.Dir(clean)
 	if _, _, _, err := m.execInContainer(ctx, ps.containerID, ExecConfig{
@@ -786,6 +983,9 @@ func (m *SandboxManager) writeFileAtomic(ctx context.Context, containerID, path,
 
 // ReadRawFileIfActive reads a raw file only when the pod container is running.
 func (m *SandboxManager) ReadRawFileIfActive(ctx context.Context, pod model.Pod, path string) (string, bool, error) {
+	if locked, _ := m.podLockState(pod); locked {
+		return "", false, nil
+	}
 	clean, err := validatePath(path, workspaceDir, globalSkills)
 	if err != nil {
 		return "", false, err
@@ -809,6 +1009,9 @@ func (m *SandboxManager) ReadRawFileIfActive(ctx context.Context, pod model.Pod,
 
 // ListPodSkillFilesIfActive lists pod/bot SKILL.md files without booting a reaped pod.
 func (m *SandboxManager) ListPodSkillFilesIfActive(ctx context.Context, pod model.Pod, botName string) ([]model.SkillFileEntry, bool, error) {
+	if locked, _ := m.podLockState(pod); locked {
+		return nil, false, nil
+	}
 	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
 	if errors.Is(err, ErrNotFound) {
 		return nil, false, nil
@@ -855,6 +1058,9 @@ func (m *SandboxManager) ListPodSkillFilesIfActive(ctx context.Context, pod mode
 // seeding cached CPU/RAM stats with a single one-shot sample when first called.
 func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
 	reaped := m.reapedStatus(pod)
+	if reaped.Locked {
+		return reaped, nil
+	}
 
 	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
 	if errors.Is(err, ErrNotFound) {
@@ -929,6 +1135,7 @@ func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podSt
 		st.State = "idle_grace"
 	}
 	st.IdleSince = ps.idleSince
+	m.applyLockMeta(pod, &st)
 	return st
 }
 
@@ -1006,7 +1213,7 @@ func (m *SandboxManager) reapedStatus(pod model.Pod) model.PodVMStatus {
 		image = m.cfg.SandboxImage
 	}
 	memMB := m.effectiveMemoryLimitMB(pod)
-	return model.PodVMStatus{
+	st := model.PodVMStatus{
 		PodID:            pod.ID,
 		PodSlug:          pod.Slug,
 		State:            "reaped",
@@ -1016,6 +1223,8 @@ func (m *SandboxManager) reapedStatus(pod model.Pod) model.PodVMStatus {
 		MemoryLimitMB:    memMB,
 		MemoryLimitBytes: uint64(podMemoryBytes(memMB)),
 	}
+	m.applyLockMeta(pod, &st)
+	return st
 }
 
 // procTopScript gathers rich per-process telemetry from /proc. It skips its own
@@ -1143,12 +1352,12 @@ func isSystemAnchorProc(pid int, cmd string) bool {
 	norm := strings.Join(fields, " ")
 	switch norm {
 	case "sleep infinity", "/bin/sleep infinity", "/usr/bin/sleep infinity",
-		"[docker-init]", "[tini]", "[sleep]":
+		"[docker-init]", "[tini]", "[sleep]", "[gocryptfs]":
 		return true
 	}
 	bin := fields[0]
 	base := filepath.Base(bin)
-	if base == "docker-init" || bin == "/dev/init" {
+	if base == "docker-init" || bin == "/dev/init" || base == "gocryptfs" || strings.Contains(norm, cipherDir) {
 		return true
 	}
 	if base == "tini" {
@@ -1190,6 +1399,9 @@ func sortProcesses(procs []model.ProcessInfo) ([]model.ProcessInfo, int) {
 // PodTop gathers fresh container + per-process telemetry without booting a
 // reaped container.
 func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	if reaped := m.reapedStatus(pod); reaped.Locked {
+		return reaped, nil
+	}
 	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
 	if errors.Is(err, ErrNotFound) {
 		return m.reapedStatus(pod), nil
@@ -1272,6 +1484,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 		st.State = "idle_grace"
 	}
 	st.IdleSince = ps.idleSince
+	m.applyLockMeta(pod, &st)
 	return st, nil
 }
 
@@ -1320,7 +1533,7 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 		return errors.New("sandbox: pod container is not running")
 	}
 
-	script := fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null | awk '{$1=$1;print}'); case "$c" in "sleep infinity"|"/bin/sleep infinity"|"/usr/bin/sleep infinity"|tini|"tini --"|"tini "*"sleep infinity"|"/usr/bin/tini"|"/usr/bin/tini --"|"/usr/bin/tini "*"sleep infinity"|docker-init*|"/sbin/docker-init"*|"/dev/init"*) echo "cannot kill container init/anchor process" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
+	script := fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null | awk '{$1=$1;print}'); case "$c" in "sleep infinity"|"/bin/sleep infinity"|"/usr/bin/sleep infinity"|tini|"tini --"|"tini "*"sleep infinity"|"/usr/bin/tini"|"/usr/bin/tini --"|"/usr/bin/tini "*"sleep infinity"|docker-init*|"/sbin/docker-init"*|"/dev/init"*|gocryptfs*|"/usr/bin/gocryptfs"*|*"/var/lib/ratchet-cipher"*) echo "cannot kill container init/anchor process" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
 	_, stderr, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,

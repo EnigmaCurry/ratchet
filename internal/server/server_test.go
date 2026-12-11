@@ -3,12 +3,16 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +28,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 type fakeActor struct {
@@ -931,5 +936,257 @@ func TestPodResourceLimitsAndContainerResetRoutes(t *testing.T) {
 	sb.mu.Unlock()
 	if resetCount != 1 {
 		t.Fatalf("expected 1 container reset, got %d", resetCount)
+	}
+}
+
+func testCBORUint(major byte, n uint64) []byte {
+	if n < 24 {
+		return []byte{(major << 5) | byte(n)}
+	}
+	return []byte{(major << 5) | 24, byte(n)}
+}
+
+func testBuildEd25519Attestation(rpID, chalB64, origin string, credID []byte) (ed25519.PrivateKey, model.WebAuthnRegistrationPayload) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	var cose bytes.Buffer
+	cose.Write(testCBORUint(5, 4))
+	cose.Write(testCBORUint(0, 1))
+	cose.Write(testCBORUint(0, 1))
+	cose.Write(testCBORUint(0, 3))
+	cose.Write(testCBORUint(1, 7)) // -8 EdDSA
+	cose.Write(testCBORUint(1, 0)) // -1
+	cose.Write(testCBORUint(0, 6)) // Ed25519
+	cose.Write(testCBORUint(1, 1)) // -2
+	cose.Write(append(testCBORUint(2, uint64(len(pub))), pub...))
+
+	rpHash := sha256.Sum256([]byte(rpID))
+	var authData bytes.Buffer
+	authData.Write(rpHash[:])
+	authData.WriteByte(0x01 | 0x40) // UP + AT
+	_ = binary.Write(&authData, binary.BigEndian, uint32(1))
+	authData.Write(make([]byte, 16))
+	_ = binary.Write(&authData, binary.BigEndian, uint16(len(credID)))
+	authData.Write(credID)
+	authData.Write(cose.Bytes())
+
+	var att bytes.Buffer
+	att.Write(testCBORUint(5, 2))
+	att.Write(append(testCBORUint(3, 3), []byte("fmt")...))
+	att.Write(append(testCBORUint(3, 4), []byte("none")...))
+	att.Write(append(testCBORUint(3, 8), []byte("authData")...))
+	att.Write(append(testCBORUint(2, uint64(authData.Len())), authData.Bytes()...))
+
+	cd, _ := json.Marshal(map[string]string{
+		"type":      "webauthn.create",
+		"challenge": chalB64,
+		"origin":    origin,
+	})
+	idB64 := base64.RawURLEncoding.EncodeToString(credID)
+	return priv, model.WebAuthnRegistrationPayload{
+		ID:                idB64,
+		RawID:             idB64,
+		Type:              "public-key",
+		ClientDataJSON:    base64.RawURLEncoding.EncodeToString(cd),
+		AttestationObject: base64.RawURLEncoding.EncodeToString(att.Bytes()),
+		Transports:        []string{"usb"},
+	}
+}
+
+func testBuildEd25519Assertion(rpID, chalB64, origin string, credID []byte, priv ed25519.PrivateKey, signCount uint32) model.WebAuthnAssertionPayload {
+	rpHash := sha256.Sum256([]byte(rpID))
+	var authData bytes.Buffer
+	authData.Write(rpHash[:])
+	authData.WriteByte(0x01) // UP (physical touch)
+	_ = binary.Write(&authData, binary.BigEndian, signCount)
+
+	cd, _ := json.Marshal(map[string]string{
+		"type":      "webauthn.get",
+		"challenge": chalB64,
+		"origin":    origin,
+	})
+	cdHash := sha256.Sum256(cd)
+	signed := append(append([]byte(nil), authData.Bytes()...), cdHash[:]...)
+	sig := ed25519.Sign(priv, signed)
+	idB64 := base64.RawURLEncoding.EncodeToString(credID)
+	return model.WebAuthnAssertionPayload{
+		ID:                idB64,
+		RawID:             idB64,
+		Type:              "public-key",
+		ClientDataJSON:    base64.RawURLEncoding.EncodeToString(cd),
+		AuthenticatorData: base64.RawURLEncoding.EncodeToString(authData.Bytes()),
+		Signature:         base64.RawURLEncoding.EncodeToString(sig),
+	}
+}
+
+func TestZeroKnowledgeVaultWebAuthnPRFAndEncryptedPodUnlock(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	vt := vault.New()
+	cfg := config.Config{
+		AuthUserHeader:   "X-Auth-Request-Email",
+		SandboxImage:     "ratchet-sandbox:latest",
+		DefaultIdleReapS: 120,
+		DefaultAutoLockS: 43200,
+		WebAuthnRPID:     "ratchet.d.rymcg.tech",
+		WebAuthnOrigin:   "https://ratchet.d.rymcg.tech",
+		DataDir:          filepath.Join(tmp, "data"),
+	}
+	sb := &fakeSandbox{}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Vault:           vt,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+	doJSON := func(method, path string, body any) *httptest.ResponseRecorder {
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, r)
+		req.Header.Set("X-Auth-Request-Email", "ryan@rymcg.tech")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Creating an encrypted Pod before Vault initialization must return 400.
+	rec := doJSON(http.MethodPost, "/api/pods", map[string]any{"slug": "secret", "encrypted": true})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 before vault setup, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Enroll YubiKey #1 using the 2-touch PRF flow (simulating YubiKey 5.4 firmware).
+	rec = doJSON(http.MethodPost, "/api/security/webauthn/register/begin", map[string]any{"name": "YubiKey 5C"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register/begin: %d %s", rec.Code, rec.Body.String())
+	}
+	var regBegin model.WebAuthnBeginResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &regBegin)
+	pkMap := regBegin.PublicKey.(map[string]any)
+	chalReg := pkMap["challenge"].(string)
+
+	cred1ID := []byte("yk5-primary-cred")
+	priv1, regPayload := testBuildEd25519Attestation(cfg.WebAuthnRPID, chalReg, cfg.WebAuthnOrigin, cred1ID)
+
+	// Send finish WITHOUT prf_output -> server issues 2nd-touch activation challenge.
+	rec = doJSON(http.MethodPost, "/api/security/webauthn/register/finish", model.WebAuthnFinishRegisterRequest{
+		ChallengeID: regBegin.ChallengeID,
+		Name:        "YubiKey 5C",
+		Credential:  regPayload,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register/finish (2-touch step 1): %d %s", rec.Code, rec.Body.String())
+	}
+	var finStep1 model.WebAuthnFinishRegisterResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &finStep1)
+	if !finStep1.ActivationRequired || finStep1.PendingID == "" {
+		t.Fatalf("expected ActivationRequired=true, got %+v", finStep1)
+	}
+
+	actMap := finStep1.PublicKey.(map[string]any)
+	actChal := actMap["challenge"].(string)
+	prf1Raw := sha256.Sum256([]byte("hw-hmac-secret-yk1:" + finStep1.PRFSalt))
+	prf1B64 := base64.RawURLEncoding.EncodeToString(prf1Raw[:])
+	actAssert := testBuildEd25519Assertion(cfg.WebAuthnRPID, actChal, cfg.WebAuthnOrigin, cred1ID, priv1, 2)
+
+	rec = doJSON(http.MethodPost, "/api/security/webauthn/register/activate", model.WebAuthnActivateRegisterRequest{
+		PendingID:   finStep1.PendingID,
+		ChallengeID: finStep1.ChallengeID,
+		PRFOutput:   prf1B64,
+		Credential:  actAssert,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register/activate: %d %s", rec.Code, rec.Body.String())
+	}
+	var finDone model.WebAuthnFinishRegisterResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &finDone)
+	if finDone.Credential == nil || !strings.HasPrefix(finDone.RecoveryKey, "RATCHET-RK-") {
+		t.Fatalf("expected enrolled credential + RATCHET-RK recovery key, got %+v", finDone)
+	}
+	recoveryKey := finDone.RecoveryKey
+
+	// 3. Create encrypted Pod -> starts unlocked (12h default auto_lock_seconds).
+	rec = doJSON(http.MethodPost, "/api/pods", map[string]any{"slug": "secret", "encrypted": true})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create encrypted pod: %d %s", rec.Code, rec.Body.String())
+	}
+	var pod model.Pod
+	_ = json.Unmarshal(rec.Body.Bytes(), &pod)
+	if !pod.Encrypted || pod.AutoLockSeconds != 43200 || pod.Locked {
+		t.Fatalf("unexpected created encrypted pod: %+v", pod)
+	}
+
+	// 4. Deleting the last hardware key while an encrypted Pod exists must be rejected.
+	rec = doJSON(http.MethodPost, "/api/security/step-up", model.StepUpVerifyRequest{
+		Method:      "recovery",
+		RecoveryKey: recoveryKey,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("step-up: %d %s", rec.Code, rec.Body.String())
+	}
+	var stepUp model.StepUpVerifyResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &stepUp)
+
+	rec = doJSON(http.MethodDelete, "/api/security/webauthn/"+finDone.Credential.ID, model.DeleteFactorRequest{
+		StepUpToken: stepUp.StepUpToken,
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting last key with encrypted pod, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Lock the Pod -> wipes DEK from RAM and marks VMStatus locked.
+	rec = doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/lock", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("lock pod: %d %s", rec.Code, rec.Body.String())
+	}
+	var lockSt model.PodVMStatus
+	_ = json.Unmarshal(rec.Body.Bytes(), &lockSt)
+	if !lockSt.Locked || lockSt.State != "locked" {
+		t.Fatalf("expected locked status, got %+v", lockSt)
+	}
+
+	// 6. Unlock the Pod via WebAuthn PRF hardware key touch!
+	rec = doJSON(http.MethodPost, "/api/security/webauthn/authenticate/begin", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticate/begin: %d %s", rec.Code, rec.Body.String())
+	}
+	var authBegin model.WebAuthnBeginResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &authBegin)
+	authChal := authBegin.PublicKey.(map[string]any)["challenge"].(string)
+	unlockAssert := testBuildEd25519Assertion(cfg.WebAuthnRPID, authChal, cfg.WebAuthnOrigin, cred1ID, priv1, 3)
+
+	rec = doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/unlock", model.UnlockPodRequest{
+		Method:      "webauthn",
+		ChallengeID: authBegin.ChallengeID,
+		Credential:  &unlockAssert,
+		PRFOutput:   prf1B64,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unlock via WebAuthn PRF: %d %s", rec.Code, rec.Body.String())
+	}
+	var unlockResp model.UnlockPodResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &unlockResp)
+	if !unlockResp.Unlocked || unlockResp.VMStatus.Locked {
+		t.Fatalf("expected unlocked pod via PRF, got %+v", unlockResp)
+	}
+
+	// 7. Lock again, then unlock via Offline Recovery Key!
+	_ = doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/lock", nil)
+	rec = doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/unlock", model.UnlockPodRequest{
+		Method:      "recovery",
+		RecoveryKey: recoveryKey,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unlock via recovery key: %d %s", rec.Code, rec.Body.String())
 	}
 }

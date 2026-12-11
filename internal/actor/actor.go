@@ -56,6 +56,27 @@ func (e *Engine) runActorLoop(botID string) {
 			return
 		}
 
+		// If the bot's encrypted Pod is locked, leave pending mailbox events
+		// queued in SQLite until the operator unlocks the Pod.
+		if e.deps.IsPodLocked != nil {
+			if b, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
+				if p, perr := e.deps.Store.GetPod(ctx, b.PodID); perr == nil && p.Encrypted {
+					e.mu.Lock()
+					if e.isPodLocked(p) {
+						delete(e.running, botID)
+						e.mu.Unlock()
+						nextState := model.BotStateSleeping
+						if b.State == model.BotStateWaitingInput {
+							nextState = model.BotStateWaitingInput
+						}
+						e.setState(ctx, p.ID, botID, nextState, "")
+						return
+					}
+					e.mu.Unlock()
+				}
+			}
+		}
+
 		ev, err := e.deps.Store.ClaimNextMailbox(ctx, botID)
 		if err != nil || ev == nil {
 			// Re-check under the engine mutex so an event enqueued just before

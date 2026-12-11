@@ -136,6 +136,9 @@ func (s *SQLiteStore) migrate() error {
 	}{
 		{"pods.cpu_limit", `ALTER TABLE pods ADD COLUMN cpu_limit REAL NOT NULL DEFAULT 0`},
 		{"pods.memory_limit_mb", `ALTER TABLE pods ADD COLUMN memory_limit_mb INTEGER NOT NULL DEFAULT 0`},
+		{"pods.encrypted", `ALTER TABLE pods ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0`},
+		{"pods.encrypted_dek", `ALTER TABLE pods ADD COLUMN encrypted_dek TEXT NOT NULL DEFAULT ''`},
+		{"pods.auto_lock_seconds", `ALTER TABLE pods ADD COLUMN auto_lock_seconds INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if _, err := s.db.Exec(alter.sql); err != nil {
 			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {

@@ -1,0 +1,449 @@
+package vault
+
+import (
+	"crypto"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/url"
+	"strings"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// COSE algorithm identifiers supported for WebAuthn hardware keys.
+const (
+	COSEAlgES256 = -7   // ECDSA w/ SHA-256 on P-256 (YubiKey / FIDO2 default)
+	COSEAlgEdDSA = -8   // Ed25519 (modern FIDO2 keys)
+	COSEAlgRS256 = -257 // RSASSA-PKCS1-v1_5 w/ SHA-256
+)
+
+const (
+	authFlagUP = 0x01 // User Present (physical hardware touch)
+	authFlagAT = 0x40 // Attested Credential Data included
+)
+
+type collectedClientData struct {
+	Type      string `json:"type"`
+	Challenge string `json:"challenge"`
+	Origin    string `json:"origin"`
+}
+
+// DecodeBase64Loose decodes base64url or standard base64 with or without padding.
+func DecodeBase64Loose(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, errors.New("empty base64 string")
+	}
+	s = strings.TrimRight(s, "=")
+	s = strings.NewReplacer("+", "-", "/", "_").Replace(s)
+	return base64.RawURLEncoding.DecodeString(s)
+}
+
+// BuildRegistrationOptions constructs PublicKeyCredentialCreationOptions JSON
+// (with base64url strings for challenge, user.id, excludeCredentials[].id, and
+// extensions.prf.eval.first) for FIDO2 WebAuthn PRF (`hmac-secret`) key wrapping.
+func BuildRegistrationOptions(rpID, rpName, user, prfSaltB64 string, excludeCredIDs []string) (string, map[string]any, error) {
+	chal := make([]byte, 32)
+	if _, err := rand.Read(chal); err != nil {
+		return "", nil, err
+	}
+	chalB64 := base64.RawURLEncoding.EncodeToString(chal)
+	userHash := sha256.Sum256([]byte("ratchet-webauthn-user:" + user))
+	userIDB64 := base64.RawURLEncoding.EncodeToString(userHash[:])
+
+	exclude := make([]map[string]any, 0, len(excludeCredIDs))
+	for _, cid := range excludeCredIDs {
+		if cid == "" {
+			continue
+		}
+		exclude = append(exclude, map[string]any{
+			"type": "public-key",
+			"id":   cid,
+		})
+	}
+
+	opts := map[string]any{
+		"rp": map[string]any{
+			"id":   rpID,
+			"name": rpName,
+		},
+		"user": map[string]any{
+			"id":          userIDB64,
+			"name":        user,
+			"displayName": user,
+		},
+		"challenge": chalB64,
+		"pubKeyCredParams": []map[string]any{
+			{"type": "public-key", "alg": COSEAlgES256},
+			{"type": "public-key", "alg": COSEAlgEdDSA},
+			{"type": "public-key", "alg": COSEAlgRS256},
+		},
+		"timeout":     120000,
+		"attestation": "none",
+		"authenticatorSelection": map[string]any{
+			"residentKey":        "discouraged",
+			"requireResidentKey": false,
+			"userVerification":   "preferred",
+		},
+		"excludeCredentials": exclude,
+	}
+	if prfSaltB64 != "" {
+		opts["extensions"] = map[string]any{
+			"prf": map[string]any{
+				"eval": map[string]any{
+					"first": prfSaltB64,
+				},
+			},
+		}
+	}
+	return chalB64, opts, nil
+}
+
+// BuildAssertionOptions constructs PublicKeyCredentialRequestOptions JSON
+// requesting the WebAuthn PRF (`hmac-secret`) output for prfSaltB64.
+func BuildAssertionOptions(rpID, prfSaltB64 string, creds []model.WebAuthnCredential) (string, map[string]any, error) {
+	if len(creds) == 0 {
+		return "", nil, errors.New("webauthn: no security keys enrolled")
+	}
+	chal := make([]byte, 32)
+	if _, err := rand.Read(chal); err != nil {
+		return "", nil, err
+	}
+	chalB64 := base64.RawURLEncoding.EncodeToString(chal)
+
+	allow := make([]map[string]any, 0, len(creds))
+	for _, c := range creds {
+		entry := map[string]any{
+			"type": "public-key",
+			"id":   c.CredentialIDB64,
+		}
+		if len(c.Transports) > 0 {
+			entry["transports"] = c.Transports
+		}
+		allow = append(allow, entry)
+	}
+
+	opts := map[string]any{
+		"challenge":        chalB64,
+		"rpId":             rpID,
+		"timeout":          120000,
+		"userVerification": "preferred",
+		"allowCredentials": allow,
+	}
+	if prfSaltB64 != "" {
+		opts["extensions"] = map[string]any{
+			"prf": map[string]any{
+				"eval": map[string]any{
+					"first": prfSaltB64,
+				},
+			},
+		}
+	}
+	return chalB64, opts, nil
+}
+
+// VerifyRegistration validates a WebAuthn registration ceremony and extracts the
+// credential ID and PKIX-encoded COSE public key.
+func VerifyRegistration(expectedChallengeB64, expectedRPID string, allowedOrigins []string, payload model.WebAuthnRegistrationPayload) (model.WebAuthnCredential, error) {
+	clientBytes, err := DecodeBase64Loose(payload.ClientDataJSON)
+	if err != nil {
+		return model.WebAuthnCredential{}, fmt.Errorf("webauthn: invalid clientDataJSON: %w", err)
+	}
+	var cd collectedClientData
+	if err := json.Unmarshal(clientBytes, &cd); err != nil {
+		return model.WebAuthnCredential{}, fmt.Errorf("webauthn: parse clientDataJSON: %w", err)
+	}
+	if cd.Type != "webauthn.create" {
+		return model.WebAuthnCredential{}, fmt.Errorf("webauthn: unexpected ceremony type %q", cd.Type)
+	}
+	if !equalChallenge(cd.Challenge, expectedChallengeB64) {
+		return model.WebAuthnCredential{}, errors.New("webauthn: challenge mismatch")
+	}
+	if err := checkOrigin(cd.Origin, expectedRPID, allowedOrigins); err != nil {
+		return model.WebAuthnCredential{}, err
+	}
+
+	attBytes, err := DecodeBase64Loose(payload.AttestationObject)
+	if err != nil {
+		return model.WebAuthnCredential{}, fmt.Errorf("webauthn: invalid attestationObject: %w", err)
+	}
+	decoded, _, err := DecodeCBORFirst(attBytes)
+	if err != nil {
+		return model.WebAuthnCredential{}, fmt.Errorf("webauthn: decode attestation CBOR: %w", err)
+	}
+	attMap, ok := decoded.(CBORMap)
+	if !ok {
+		return model.WebAuthnCredential{}, errors.New("webauthn: attestationObject is not a CBOR map")
+	}
+	authData, ok := attMap.Bytes("authData")
+	if !ok || len(authData) < 55 {
+		return model.WebAuthnCredential{}, errors.New("webauthn: missing or truncated authData")
+	}
+
+	wantRPHash := sha256.Sum256([]byte(expectedRPID))
+	if subtle.ConstantTimeCompare(authData[:32], wantRPHash[:]) != 1 {
+		return model.WebAuthnCredential{}, errors.New("webauthn: rpIdHash mismatch")
+	}
+	flags := authData[32]
+	if flags&authFlagUP == 0 {
+		return model.WebAuthnCredential{}, errors.New("webauthn: physical user presence (touch) flag not set")
+	}
+	if flags&authFlagAT == 0 {
+		return model.WebAuthnCredential{}, errors.New("webauthn: attested credential data flag not set")
+	}
+
+	signCount := binary.BigEndian.Uint32(authData[33:37])
+	credIDLen := int(binary.BigEndian.Uint16(authData[53:55]))
+	if credIDLen <= 0 || credIDLen > 1024 || len(authData) < 55+credIDLen+1 {
+		return model.WebAuthnCredential{}, errors.New("webauthn: invalid credential ID length")
+	}
+	credID := authData[55 : 55+credIDLen]
+	coseRaw := authData[55+credIDLen:]
+
+	alg, pkixBytes, err := parseCOSEPublicKey(coseRaw)
+	if err != nil {
+		return model.WebAuthnCredential{}, err
+	}
+
+	return model.WebAuthnCredential{
+		CredentialIDB64: base64.RawURLEncoding.EncodeToString(credID),
+		PublicKeyAlg:    alg,
+		PublicKeyB64:    base64.StdEncoding.EncodeToString(pkixBytes),
+		SignCount:       signCount,
+		Transports:      payload.Transports,
+	}, nil
+}
+
+// VerifyAssertion validates a WebAuthn assertion (single touch) against a
+// previously enrolled hardware key and returns the updated signature counter.
+func VerifyAssertion(expectedChallengeB64, expectedRPID string, allowedOrigins []string, stored model.WebAuthnCredential, payload model.WebAuthnAssertionPayload) (uint32, error) {
+	rawID, err := DecodeBase64Loose(firstNonEmpty(payload.RawID, payload.ID))
+	if err != nil {
+		return 0, fmt.Errorf("webauthn: invalid credential id: %w", err)
+	}
+	gotCredB64 := base64.RawURLEncoding.EncodeToString(rawID)
+	if subtle.ConstantTimeCompare([]byte(gotCredB64), []byte(stored.CredentialIDB64)) != 1 {
+		return 0, errors.New("webauthn: credential ID mismatch")
+	}
+
+	clientBytes, err := DecodeBase64Loose(payload.ClientDataJSON)
+	if err != nil {
+		return 0, fmt.Errorf("webauthn: invalid clientDataJSON: %w", err)
+	}
+	var cd collectedClientData
+	if err := json.Unmarshal(clientBytes, &cd); err != nil {
+		return 0, fmt.Errorf("webauthn: parse clientDataJSON: %w", err)
+	}
+	if cd.Type != "webauthn.get" {
+		return 0, fmt.Errorf("webauthn: unexpected ceremony type %q", cd.Type)
+	}
+	if !equalChallenge(cd.Challenge, expectedChallengeB64) {
+		return 0, errors.New("webauthn: challenge mismatch")
+	}
+	if err := checkOrigin(cd.Origin, expectedRPID, allowedOrigins); err != nil {
+		return 0, err
+	}
+
+	authData, err := DecodeBase64Loose(payload.AuthenticatorData)
+	if err != nil || len(authData) < 37 {
+		return 0, errors.New("webauthn: invalid authenticatorData")
+	}
+	wantRPHash := sha256.Sum256([]byte(expectedRPID))
+	if subtle.ConstantTimeCompare(authData[:32], wantRPHash[:]) != 1 {
+		return 0, errors.New("webauthn: rpIdHash mismatch")
+	}
+	if authData[32]&authFlagUP == 0 {
+		return 0, errors.New("webauthn: physical user presence (touch) flag not set")
+	}
+
+	sigBytes, err := DecodeBase64Loose(payload.Signature)
+	if err != nil || len(sigBytes) == 0 {
+		return 0, errors.New("webauthn: invalid signature encoding")
+	}
+
+	pkixBytes, err := base64.StdEncoding.DecodeString(stored.PublicKeyB64)
+	if err != nil {
+		return 0, fmt.Errorf("webauthn: decode stored public key: %w", err)
+	}
+	pub, err := x509.ParsePKIXPublicKey(pkixBytes)
+	if err != nil {
+		return 0, fmt.Errorf("webauthn: parse stored public key: %w", err)
+	}
+
+	clientHash := sha256.Sum256(clientBytes)
+	signed := make([]byte, 0, len(authData)+32)
+	signed = append(signed, authData...)
+	signed = append(signed, clientHash[:]...)
+
+	switch stored.PublicKeyAlg {
+	case COSEAlgES256:
+		ecPub, ok := pub.(*ecdsa.PublicKey)
+		if !ok {
+			return 0, errors.New("webauthn: stored key is not ECDSA")
+		}
+		digest := sha256.Sum256(signed)
+		if !ecdsa.VerifyASN1(ecPub, digest[:], sigBytes) {
+			return 0, errors.New("webauthn: invalid ES256 signature")
+		}
+	case COSEAlgEdDSA:
+		edPub, ok := pub.(ed25519.PublicKey)
+		if !ok {
+			return 0, errors.New("webauthn: stored key is not Ed25519")
+		}
+		if !ed25519.Verify(edPub, signed, sigBytes) {
+			return 0, errors.New("webauthn: invalid Ed25519 signature")
+		}
+	case COSEAlgRS256:
+		rsaPub, ok := pub.(*rsa.PublicKey)
+		if !ok {
+			return 0, errors.New("webauthn: stored key is not RSA")
+		}
+		digest := sha256.Sum256(signed)
+		if err := rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, digest[:], sigBytes); err != nil {
+			return 0, errors.New("webauthn: invalid RS256 signature")
+		}
+	default:
+		return 0, fmt.Errorf("webauthn: unsupported algorithm %d", stored.PublicKeyAlg)
+	}
+
+	newCount := binary.BigEndian.Uint32(authData[33:37])
+	if stored.SignCount > 0 && newCount > 0 && newCount <= stored.SignCount {
+		return 0, errors.New("webauthn: authenticator signature counter did not advance (possible cloned key)")
+	}
+	if newCount == 0 {
+		newCount = stored.SignCount
+	}
+	return newCount, nil
+}
+
+func parseCOSEPublicKey(data []byte) (int, []byte, error) {
+	item, _, err := DecodeCBORFirst(data)
+	if err != nil {
+		return 0, nil, fmt.Errorf("webauthn: decode COSE key: %w", err)
+	}
+	m, ok := item.(CBORMap)
+	if !ok {
+		return 0, nil, errors.New("webauthn: COSE key is not a map")
+	}
+	kty, ok := m.Int(1)
+	if !ok {
+		return 0, nil, errors.New("webauthn: missing COSE kty")
+	}
+	alg, ok := m.Int(3)
+	if !ok {
+		return 0, nil, errors.New("webauthn: missing COSE alg")
+	}
+
+	switch {
+	case kty == 2 && alg == COSEAlgES256:
+		crv, _ := m.Int(-1)
+		if crv != 1 {
+			return 0, nil, fmt.Errorf("webauthn: unsupported EC curve %d (want P-256)", crv)
+		}
+		x, okX := m.Bytes(-2)
+		y, okY := m.Bytes(-3)
+		if !okX || !okY || len(x) != 32 || len(y) != 32 {
+			return 0, nil, errors.New("webauthn: invalid P-256 coordinate length")
+		}
+		uncomp := make([]byte, 65)
+		uncomp[0] = 0x04
+		copy(uncomp[1:33], x)
+		copy(uncomp[33:65], y)
+		if _, err := ecdh.P256().NewPublicKey(uncomp); err != nil {
+			return 0, nil, errors.New("webauthn: P-256 point is not on curve")
+		}
+		pub := &ecdsa.PublicKey{
+			Curve: elliptic.P256(),
+			X:     new(big.Int).SetBytes(x),
+			Y:     new(big.Int).SetBytes(y),
+		}
+		pkix, err := x509.MarshalPKIXPublicKey(pub)
+		return COSEAlgES256, pkix, err
+
+	case kty == 1 && alg == COSEAlgEdDSA:
+		crv, _ := m.Int(-1)
+		if crv != 6 {
+			return 0, nil, fmt.Errorf("webauthn: unsupported OKP curve %d (want Ed25519)", crv)
+		}
+		x, ok := m.Bytes(-2)
+		if !ok || len(x) != ed25519.PublicKeySize {
+			return 0, nil, errors.New("webauthn: invalid Ed25519 key length")
+		}
+		pkix, err := x509.MarshalPKIXPublicKey(ed25519.PublicKey(x))
+		return COSEAlgEdDSA, pkix, err
+
+	case kty == 3 && alg == COSEAlgRS256:
+		nBytes, okN := m.Bytes(-1)
+		eBytes, okE := m.Bytes(-2)
+		if !okN || !okE || len(nBytes) < 256 || len(eBytes) == 0 || len(eBytes) > 8 {
+			return 0, nil, errors.New("webauthn: invalid RSA key parameters")
+		}
+		eInt := new(big.Int).SetBytes(eBytes)
+		if !eInt.IsInt64() || eInt.Int64() < 3 {
+			return 0, nil, errors.New("webauthn: invalid RSA exponent")
+		}
+		pub := &rsa.PublicKey{
+			N: new(big.Int).SetBytes(nBytes),
+			E: int(eInt.Int64()),
+		}
+		pkix, err := x509.MarshalPKIXPublicKey(pub)
+		return COSEAlgRS256, pkix, err
+
+	default:
+		return 0, nil, fmt.Errorf("webauthn: unsupported COSE kty=%d alg=%d", kty, alg)
+	}
+}
+
+func equalChallenge(got, wantB64URL string) bool {
+	b, err := DecodeBase64Loose(got)
+	if err != nil {
+		return false
+	}
+	norm := base64.RawURLEncoding.EncodeToString(b)
+	return subtle.ConstantTimeCompare([]byte(norm), []byte(wantB64URL)) == 1
+}
+
+func checkOrigin(gotOrigin, rpID string, allowedOrigins []string) error {
+	gotOrigin = strings.TrimRight(strings.TrimSpace(gotOrigin), "/")
+	if gotOrigin == "" {
+		return errors.New("webauthn: empty clientData origin")
+	}
+	for _, ao := range allowedOrigins {
+		if ao != "" && strings.EqualFold(strings.TrimRight(ao, "/"), gotOrigin) {
+			return nil
+		}
+	}
+	u, err := url.Parse(gotOrigin)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("webauthn: invalid origin %q", gotOrigin)
+	}
+	host := strings.ToLower(u.Hostname())
+	rpLower := strings.ToLower(rpID)
+	if u.Scheme != "https" && host != "localhost" && host != "127.0.0.1" {
+		return fmt.Errorf("webauthn: origin %q must use https", gotOrigin)
+	}
+	if host == rpLower || strings.HasSuffix(host, "."+rpLower) {
+		return nil
+	}
+	return fmt.Errorf("webauthn: origin %q does not match rpId %q", gotOrigin, rpID)
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}

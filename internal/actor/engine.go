@@ -18,17 +18,18 @@ import (
 // are interfaces from internal/model (or the plain config.Config value), so the
 // Engine never reaches into another package's concrete implementation.
 type Deps struct {
-	Cfg       config.Config
-	Store     model.Store
-	Sandbox   model.SandboxManager
-	LLM       model.LLMClient
-	Searcher  model.WebSearcher
-	Fetcher   model.WebFetcher
-	Skills    model.SkillManager
-	Blobs     model.BlobSpiller
-	Compactor model.ContextCompactor
-	Hub       model.EventBroadcaster
-	Logs      model.LogStore
+	Cfg         config.Config
+	Store       model.Store
+	Sandbox     model.SandboxManager
+	LLM         model.LLMClient
+	Searcher    model.WebSearcher
+	Fetcher     model.WebFetcher
+	Skills      model.SkillManager
+	Blobs       model.BlobSpiller
+	Compactor   model.ContextCompactor
+	Hub         model.EventBroadcaster
+	Logs        model.LogStore
+	IsPodLocked func(pod model.Pod) bool
 }
 
 // Engine is the pod-scoped bot actor runner. It lazily spawns at most one turn
@@ -270,6 +271,34 @@ func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot mo
 	return nil
 }
 
+func (e *Engine) isPodLocked(pod model.Pod) bool {
+	if !pod.Encrypted {
+		return false
+	}
+	if e.deps.IsPodLocked == nil {
+		return false
+	}
+	return e.deps.IsPodLocked(pod)
+}
+
+// WakePendingForPod wakes any bots in podID that have pending mailbox events
+// queued while the Pod was locked.
+func (e *Engine) WakePendingForPod(ctx context.Context, podID string) {
+	bots, err := e.deps.Store.ListBotsByPod(ctx, podID)
+	if err != nil || len(bots) == 0 {
+		return
+	}
+	pending, err := e.deps.Store.ListBotsWithPendingMailbox(ctx)
+	if err != nil || len(pending) == 0 {
+		return
+	}
+	for _, b := range bots {
+		if containsString(pending, b.ID) {
+			e.wake(b.ID)
+		}
+	}
+}
+
 // SendUserMessage records and delivers a human user_message with a fresh chain
 // (hop_count = 0), wakes the bot (or injects mid-turn), and returns the
 // persisted Message synchronously.
@@ -281,6 +310,9 @@ func (e *Engine) SendUserMessage(ctx context.Context, botID, sender, content str
 	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
 	if err != nil {
 		return model.Message{}, err
+	}
+	if e.isPodLocked(pod) {
+		return model.Message{}, model.ErrPodLocked
 	}
 	msg, _, err := e.deliver(ctx, pod, bot, deliverSpec{
 		eventType: model.EventUserMessage,
@@ -303,6 +335,9 @@ func (e *Engine) SubmitInterviewReply(ctx context.Context, botID, sender string,
 	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
 	if err != nil {
 		return model.Message{}, err
+	}
+	if e.isPodLocked(pod) {
+		return model.Message{}, model.ErrPodLocked
 	}
 	content := formatInterviewReplyMarkdown(req)
 	msg, _, err := e.deliver(ctx, pod, bot, deliverSpec{
