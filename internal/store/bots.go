@@ -231,9 +231,19 @@ func (s *SQLiteStore) SetBotActiveCheckpoint(ctx context.Context, botID, checkpo
 	return nil
 }
 
-// DeleteBot removes a bot (messages, mailbox, checkpoints cascade).
+// DeleteBot removes a bot (messages, mailbox, checkpoints cascade) plus the
+// caches and FTS rows that have no FK to bots.
 func (s *SQLiteStore) DeleteBot(ctx context.Context, id string) error {
+	var podID, name string
+	if err := s.db.QueryRowContext(ctx, `SELECT pod_id, name FROM bots WHERE id = ?`, id).Scan(&podID, &name); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		return err
+	}
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM cached_bot_memory WHERE bot_id = ?`, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM messages_fts WHERE bot_id = ?`, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM cached_pod_skills WHERE pod_id = ? AND bot_name = ?`, podID, name)
 	res, err := s.db.ExecContext(ctx, `DELETE FROM bots WHERE id = ?`, id)
 	if err != nil {
 		return err

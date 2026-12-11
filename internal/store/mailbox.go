@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 const mailboxColumns = `id, bot_id, pod_id, sender_pod_id, event_type, payload_json, chain_id, hop_count, status, created_at`
@@ -30,7 +31,22 @@ func scanMailbox(sc rowScanner, ev *model.MailboxEvent) error {
 	return nil
 }
 
-// EnqueueMailbox appends a mailbox wakeup event.
+// decryptMailboxPayload unseals an encrypted mailbox payload in place.
+func decryptMailboxPayload(ev *model.MailboxEvent, dek []byte, podID string) error {
+	raw := string(ev.Payload)
+	if !vault.IsEncryptedPodText(raw) {
+		return nil
+	}
+	pt, err := vault.OpenPodText(dek, podID, "mailbox.payload", raw)
+	if err != nil {
+		return err
+	}
+	ev.Payload = json.RawMessage(pt)
+	return nil
+}
+
+// EnqueueMailbox appends a mailbox wakeup event. For encrypted Pods the payload
+// is sealed at rest while the returned event keeps plaintext.
 func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent) (model.MailboxEvent, error) {
 	if ev.ID == "" {
 		ev.ID = newUUID()
@@ -41,14 +57,43 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 	if ev.Status == "" {
 		ev.Status = model.MailboxPending
 	}
+	var encrypted bool
+	if ev.PodID == "" {
+		podID, enc, err := s.botPodEncryption(ctx, ev.BotID)
+		if err != nil {
+			return model.MailboxEvent{}, err
+		}
+		ev.PodID = podID
+		encrypted = enc
+	} else {
+		enc, err := s.podEncrypted(ctx, ev.PodID)
+		if err != nil {
+			return model.MailboxEvent{}, err
+		}
+		encrypted = enc
+	}
+
+	encFlag, dek, err := s.resolveDEK(ev.PodID, encrypted)
+	if err != nil {
+		return model.MailboxEvent{}, err
+	}
+	defer vault.ZeroBytes(dek)
+
 	payload := ev.Payload
 	if len(payload) == 0 {
 		payload = json.RawMessage("{}")
 	}
-	_, err := s.db.ExecContext(ctx,
+	payloadStr := string(payload)
+	if encFlag {
+		if payloadStr, err = vault.SealPodText(dek, ev.PodID, "mailbox.payload", payloadStr); err != nil {
+			return model.MailboxEvent{}, err
+		}
+	}
+
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO mailbox_events (`+mailboxColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		ev.ID, ev.BotID, ev.PodID, nullableString(ev.SenderPodID), ev.EventType,
-		string(payload), ev.ChainID, ev.HopCount, ev.Status, toNanos(ev.CreatedAt),
+		payloadStr, ev.ChainID, ev.HopCount, ev.Status, toNanos(ev.CreatedAt),
 	)
 	if err != nil {
 		return model.MailboxEvent{}, err
@@ -59,6 +104,19 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 // ClaimNextMailbox atomically claims the oldest pending event for botID,
 // marking it processing. Returns (nil, nil) when none are pending.
 func (s *SQLiteStore) ClaimNextMailbox(ctx context.Context, botID string) (*model.MailboxEvent, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -83,12 +141,30 @@ func (s *SQLiteStore) ClaimNextMailbox(ctx context.Context, botID string) (*mode
 		return nil, err
 	}
 	ev.Status = model.MailboxProcessing
+	if encFlag {
+		if err := decryptMailboxPayload(&ev, dek, podID); err != nil {
+			return nil, err
+		}
+	}
 	return &ev, nil
 }
 
 // DrainPendingMailbox atomically claims all pending events for botID in FIFO
 // order, marking them processing, and returns them.
 func (s *SQLiteStore) DrainPendingMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -126,6 +202,13 @@ func (s *SQLiteStore) DrainPendingMailbox(ctx context.Context, botID string) ([]
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	if encFlag {
+		for i := range events {
+			if err := decryptMailboxPayload(&events[i], dek, podID); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return events, nil
 }
 
@@ -143,6 +226,19 @@ func (s *SQLiteStore) UpdateMailboxStatus(ctx context.Context, id, status string
 
 // ListPausedMailbox returns a bot's paused_hop_limit events in FIFO order.
 func (s *SQLiteStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+mailboxColumns+` FROM mailbox_events WHERE bot_id = ? AND status = ? ORDER BY created_at ASC, rowid ASC`,
 		botID, model.MailboxPausedHopLimit,
@@ -156,6 +252,11 @@ func (s *SQLiteStore) ListPausedMailbox(ctx context.Context, botID string) ([]mo
 		var ev model.MailboxEvent
 		if err := scanMailbox(rows, &ev); err != nil {
 			return nil, err
+		}
+		if encFlag {
+			if err := decryptMailboxPayload(&ev, dek, podID); err != nil {
+				return nil, err
+			}
 		}
 		events = append(events, ev)
 	}

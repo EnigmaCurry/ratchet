@@ -651,4 +651,9 @@ type Store interface {
 	UpdateWebAuthnCredentialUsage(ctx context.Context, id string, signCount uint32, usedAt time.Time) error
 	UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappedKey, userVerification string) error
 	DeleteWebAuthnCredential(ctx context.Context, id, user string) error
+
+	// MigrateEncryptedPod re-encrypts legacy plaintext rows for an encrypted Pod
+	// and scrubs its FTS entries. No-op for unencrypted Pods; requires an
+	// unlocked DEK (returns ErrPodLocked while locked).
+	MigrateEncryptedPod(ctx context.Context, podID string) error
 }

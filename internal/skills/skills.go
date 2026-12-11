@@ -229,6 +229,11 @@ func (m *Manager) loadPodBotSkills(ctx context.Context, pod model.Pod, botName s
 	}
 	cached, err := m.store.GetCachedPodSkills(ctx, pod.ID, botName)
 	if err != nil {
+		// A locked encrypted Pod must not leak cached pod skills, but it also
+		// must not fail the whole ListSkills call: global skills still load.
+		if errors.Is(err, model.ErrPodLocked) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	for i := range cached {

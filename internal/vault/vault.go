@@ -282,6 +282,28 @@ func (v *Vault) GetPodDEK(podID string) ([]byte, bool) {
 	return cp, true
 }
 
+// PeekPodDEK returns a fresh copy of the Pod's 32-byte DEK if currently
+// unlocked in RAM WITHOUT refreshing lastAccessedAt. It is intended for
+// background schedule polling and passive reads, which must never extend the
+// inactivity auto-lock window. Callers must ZeroBytes the returned DEK.
+func (v *Vault) PeekPodDEK(podID string) ([]byte, bool) {
+	now := v.now().UTC()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	e, ok := v.unlocked[podID]
+	if !ok {
+		return nil, false
+	}
+	if entryExpired(e, now) {
+		ZeroBytes(e.dek)
+		delete(v.unlocked, podID)
+		return nil, false
+	}
+	cp := make([]byte, len(e.dek))
+	copy(cp, e.dek)
+	return cp, true
+}
+
 // PodLockState reports whether pod is currently locked and, when unlocked,
 // when it will auto-lock if unused (without refreshing lastAccessedAt).
 func (v *Vault) PodLockState(pod model.Pod) (bool, *time.Time) {

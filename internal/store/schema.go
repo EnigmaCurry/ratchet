@@ -81,7 +81,9 @@ var schemaStatements = []string{
 		tokenize = 'porter unicode61'
 	);`,
 
-	`CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+	`CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages
+	WHEN new.content NOT LIKE 'enc:v1:%' AND COALESCE((SELECT encrypted FROM pods WHERE id = new.pod_id), 0) = 0
+	BEGIN
 		INSERT INTO messages_fts(rowid, content, bot_id, seq)
 		VALUES (new.seq, new.content, new.bot_id, new.seq);
 	END;`,
@@ -93,7 +95,8 @@ var schemaStatements = []string{
 	`CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
 		DELETE FROM messages_fts WHERE rowid = old.seq;
 		INSERT INTO messages_fts(rowid, content, bot_id, seq)
-		VALUES (new.seq, new.content, new.bot_id, new.seq);
+		SELECT new.seq, new.content, new.bot_id, new.seq
+		WHERE new.content NOT LIKE 'enc:v1:%' AND COALESCE((SELECT encrypted FROM pods WHERE id = new.pod_id), 0) = 0;
 	END;`,
 
 	`CREATE TABLE IF NOT EXISTS checkpoints (

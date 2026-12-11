@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 func newTestStore(t *testing.T) *SQLiteStore {
@@ -1019,5 +1021,353 @@ func TestUpdateBotRenameDeletesStaleSkillRowWhenEmpty(t *testing.T) {
 	}
 	if staleCount != 0 {
 		t.Fatalf("expected stale empty row removed, found %d row(s)", staleCount)
+	}
+}
+
+func TestEncryptedPodStoreAtRestAndLockIsolation(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ratchet.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	vt := vault.New()
+	dek, _ := vault.GenerateDEK()
+
+	pod, err := s.CreatePod(ctx, model.Pod{
+		Slug:            "secret",
+		DisplayName:     "Secret Pod",
+		Encrypted:       true,
+		EncryptedDEK:    "sealed-dek",
+		AutoLockSeconds: 43200,
+	})
+	if err != nil {
+		t.Fatalf("create encrypted pod: %v", err)
+	}
+	vt.UnlockPodWithDEK(pod, dek)
+	s.SetKeyring(vt)
+
+	bot, err := s.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "agent", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("create bot: %v", err)
+	}
+
+	secret := "super-secret-plan-xyz"
+	msg, err := s.AppendMessage(ctx, model.Message{
+		BotID:            bot.ID,
+		PodID:            pod.ID,
+		Role:             "assistant",
+		EventType:        model.EventAssistant,
+		Content:          "secret content " + secret,
+		ReasoningContent: "secret reasoning " + secret,
+		ToolCalls: []model.ToolCall{{
+			ID:       "tc1",
+			Type:     "function",
+			Function: model.ToolCallFunction{Name: "bash", Arguments: `{"cmd":"echo ` + secret + `"}`},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+	if msg.Content != "secret content "+secret || msg.ReasoningContent != "secret reasoning "+secret {
+		t.Fatalf("AppendMessage returned non-plaintext: %+v", msg)
+	}
+	if len(msg.ToolCalls) != 1 || msg.ToolCalls[0].Function.Arguments != `{"cmd":"echo `+secret+`"}` {
+		t.Fatalf("AppendMessage tool calls mismatch: %+v", msg.ToolCalls)
+	}
+
+	cp, err := s.CreateCheckpoint(ctx, model.Checkpoint{BotID: bot.ID, CoveredThroughSeq: msg.Seq, SummaryMarkdown: "checkpoint " + secret})
+	if err != nil {
+		t.Fatalf("CreateCheckpoint: %v", err)
+	}
+	if cp.SummaryMarkdown != "checkpoint "+secret {
+		t.Fatalf("CreateCheckpoint returned non-plaintext: %+v", cp)
+	}
+
+	ev, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID: bot.ID, PodID: pod.ID, EventType: model.EventTimer,
+		Payload: json.RawMessage(`{"content":"mailbox ` + secret + `"}`),
+	})
+	if err != nil {
+		t.Fatalf("EnqueueMailbox: %v", err)
+	}
+	if !strings.Contains(string(ev.Payload), secret) {
+		t.Fatalf("EnqueueMailbox returned non-plaintext payload: %s", ev.Payload)
+	}
+
+	if err := s.SaveCachedMemory(ctx, bot.ID, "memory "+secret); err != nil {
+		t.Fatalf("SaveCachedMemory: %v", err)
+	}
+	if err := s.SaveCachedPodSkills(ctx, pod.ID, "agent", []model.SkillMeta{{Name: "skill-" + secret, Scope: "pod"}}); err != nil {
+		t.Fatalf("SaveCachedPodSkills: %v", err)
+	}
+	sc, err := s.CreateSchedule(ctx, model.Schedule{
+		BotID: bot.ID, Kind: "once", Prompt: "prompt " + secret,
+		NextRunAt: time.Now().Add(-time.Minute), Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+	if sc.Prompt != "prompt "+secret {
+		t.Fatalf("CreateSchedule returned non-plaintext: %+v", sc)
+	}
+
+	// --- Inspect raw SQLite columns directly (separate connection) ---
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	defer raw.Close()
+
+	assertEncryptedCol := func(table, col, secret string) {
+		t.Helper()
+		var val string
+		if err := raw.QueryRow(`SELECT ` + col + ` FROM ` + table + ` LIMIT 1`).Scan(&val); err != nil {
+			t.Fatalf("raw %s.%s: %v", table, col, err)
+		}
+		if !vault.IsEncryptedPodText(val) {
+			t.Fatalf("%s.%s not encrypted: %q", table, col, val)
+		}
+		if strings.Contains(val, secret) {
+			t.Fatalf("%s.%s leaks plaintext: %q", table, col, val)
+		}
+	}
+	assertEncryptedCol("messages", "content", secret)
+	assertEncryptedCol("messages", "reasoning_content", secret)
+	assertEncryptedCol("messages", "tool_calls_json", secret)
+	assertEncryptedCol("checkpoints", "summary_markdown", secret)
+	assertEncryptedCol("mailbox_events", "payload_json", secret)
+	assertEncryptedCol("cached_bot_memory", "content", secret)
+	assertEncryptedCol("cached_pod_skills", "skills_json", secret)
+	assertEncryptedCol("schedules", "prompt", secret)
+
+	var ftsCount int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM messages_fts WHERE bot_id = ?`, bot.ID).Scan(&ftsCount); err != nil {
+		t.Fatalf("fts count: %v", err)
+	}
+	if ftsCount != 0 {
+		t.Fatalf("messages_fts should be empty for encrypted pod, got %d", ftsCount)
+	}
+
+	// --- While unlocked: every read returns exact plaintext ---
+	msgs, err := s.ListMessages(ctx, bot.ID, 0, 100)
+	if err != nil || len(msgs) != 1 || msgs[0].Content != "secret content "+secret {
+		t.Fatalf("ListMessages = %+v, %v", msgs, err)
+	}
+	hits, err := s.SearchMessagesFTS(ctx, bot.ID, secret, 10)
+	if err != nil || len(hits) != 1 || hits[0].Content != "secret content "+secret {
+		t.Fatalf("SearchMessagesFTS = %+v, %v", hits, err)
+	}
+	gotCP, err := s.GetCheckpoint(ctx, cp.ID)
+	if err != nil || gotCP.SummaryMarkdown != "checkpoint "+secret {
+		t.Fatalf("GetCheckpoint = %+v, %v", gotCP, err)
+	}
+	if _, err := s.ListPausedMailbox(ctx, bot.ID); err != nil {
+		t.Fatalf("ListPausedMailbox: %v", err)
+	}
+	claimed, err := s.ClaimNextMailbox(ctx, bot.ID)
+	if err != nil || claimed == nil || !strings.Contains(string(claimed.Payload), secret) {
+		t.Fatalf("ClaimNextMailbox = %+v, %v", claimed, err)
+	}
+	mem, err := s.GetCachedMemory(ctx, bot.ID)
+	if err != nil || mem != "memory "+secret {
+		t.Fatalf("GetCachedMemory = %q, %v", mem, err)
+	}
+	skills, err := s.GetCachedPodSkills(ctx, pod.ID, "agent")
+	if err != nil || len(skills) != 1 || skills[0].Name != "skill-"+secret {
+		t.Fatalf("GetCachedPodSkills = %+v, %v", skills, err)
+	}
+	schedules, err := s.ListSchedulesByBot(ctx, bot.ID)
+	if err != nil || len(schedules) != 1 || schedules[0].Prompt != "prompt "+secret {
+		t.Fatalf("ListSchedulesByBot = %+v, %v", schedules, err)
+	}
+	due, err := s.ListDueSchedules(ctx, time.Now())
+	if err != nil || len(due) != 1 || due[0].Prompt != "prompt "+secret {
+		t.Fatalf("ListDueSchedules = %+v, %v", due, err)
+	}
+
+	// --- An unencrypted Pod's due schedule keeps firing while the encrypted Pod is locked ---
+	plainPod := mustCreatePod(t, s, "plain")
+	plainBot := mustCreateBot(t, s, plainPod.ID, "plainbot")
+	if _, err := s.CreateSchedule(ctx, model.Schedule{
+		BotID: plainBot.ID, Kind: "once", Prompt: "plain prompt", NextRunAt: time.Now().Add(-time.Minute), Enabled: true,
+	}); err != nil {
+		t.Fatalf("create plain schedule: %v", err)
+	}
+
+	vt.LockPod(pod.ID)
+
+	if _, err := s.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "user", Content: "locked"}); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("AppendMessage locked = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.ListMessages(ctx, bot.ID, 0, 100); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("ListMessages locked = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.SearchMessagesFTS(ctx, bot.ID, secret, 10); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("SearchMessagesFTS locked = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.CreateCheckpoint(ctx, model.Checkpoint{BotID: bot.ID, SummaryMarkdown: "locked"}); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("CreateCheckpoint locked = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.GetCheckpoint(ctx, cp.ID); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("GetCheckpoint locked = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{BotID: bot.ID, PodID: pod.ID, EventType: model.EventTimer}); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("EnqueueMailbox locked = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.ClaimNextMailbox(ctx, bot.ID); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("ClaimNextMailbox locked = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.GetCachedMemory(ctx, bot.ID); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("GetCachedMemory locked = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.GetCachedPodSkills(ctx, pod.ID, "agent"); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("GetCachedPodSkills locked = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.ListSchedulesByBot(ctx, bot.ID); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("ListSchedulesByBot locked = %v, want ErrPodLocked", err)
+	}
+	// ListDueSchedules must skip the locked Pod and still return the plain Pod's.
+	dueAfterLock, err := s.ListDueSchedules(ctx, time.Now())
+	if err != nil {
+		t.Fatalf("ListDueSchedules after lock: %v", err)
+	}
+	if len(dueAfterLock) != 1 || dueAfterLock[0].BotID != plainBot.ID || dueAfterLock[0].Prompt != "plain prompt" {
+		t.Fatalf("ListDueSchedules after lock = %+v, want plain pod's schedule only", dueAfterLock)
+	}
+}
+
+func TestMigrateLegacyPlaintextEncryptedPod(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ratchet.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	pod, err := s.CreatePod(ctx, model.Pod{Slug: "legacy-secret", Encrypted: true, AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("create pod: %v", err)
+	}
+	bot, err := s.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "agent", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("create bot: %v", err)
+	}
+
+	now := nowUTC()
+	// Insert legacy plaintext rows directly, bypassing the encrypted write path.
+	res, err := s.db.Exec(
+		`INSERT INTO messages (bot_id, pod_id, role, event_type, content, reasoning_content, tool_calls_json, created_at)
+		 VALUES (?,?,?,?,?,?,?,?)`,
+		bot.ID, pod.ID, "user", model.EventUserMessage, "legacy content", "legacy reasoning",
+		`[{"id":"tc","type":"function","function":{"name":"bash","arguments":"{}"}}]`, toNanos(now),
+	)
+	if err != nil {
+		t.Fatalf("insert legacy message: %v", err)
+	}
+	msgSeq, _ := res.LastInsertId()
+	// Simulate a legacy content-storing FTS row for that message.
+	if _, err := s.db.Exec(
+		`INSERT INTO messages_fts(rowid, content, bot_id, seq) VALUES (?,?,?,?)`,
+		msgSeq, "legacy content", bot.ID, msgSeq); err != nil {
+		t.Fatalf("insert legacy fts: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO checkpoints (id, bot_id, covered_through_seq, summary_markdown, created_at) VALUES (?,?,?,?,?)`,
+		"cp1", bot.ID, msgSeq, "legacy summary", toNanos(now)); err != nil {
+		t.Fatalf("insert legacy checkpoint: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO mailbox_events (id, bot_id, pod_id, event_type, payload_json, status, created_at) VALUES (?,?,?,?,?,?,?)`,
+		"ev1", bot.ID, pod.ID, model.EventTimer, `{"content":"legacy payload"}`, model.MailboxPending, toNanos(now)); err != nil {
+		t.Fatalf("insert legacy mailbox: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO cached_bot_memory (bot_id, content, updated_at) VALUES (?,?,?)`,
+		bot.ID, "legacy memory", toNanos(now)); err != nil {
+		t.Fatalf("insert legacy memory: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO cached_pod_skills (pod_id, bot_name, skills_json, updated_at) VALUES (?,?,?,?)`,
+		pod.ID, "agent", `[{"name":"legacy-skill"}]`, toNanos(now)); err != nil {
+		t.Fatalf("insert legacy skills: %v", err)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO schedules (id, bot_id, kind, spec, prompt, next_run_at, enabled, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+		"sch1", bot.ID, "once", "", "legacy prompt", toNanos(now), 1, toNanos(now)); err != nil {
+		t.Fatalf("insert legacy schedule: %v", err)
+	}
+
+	dek, _ := vault.GenerateDEK()
+	vt := vault.New()
+	vt.UnlockPodWithDEK(pod, dek)
+	s.SetKeyring(vt)
+
+	if err := s.MigrateEncryptedPod(ctx, pod.ID); err != nil {
+		t.Fatalf("MigrateEncryptedPod: %v", err)
+	}
+
+	// Raw rows are now enc:v1:...
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	defer raw.Close()
+	for _, q := range []string{
+		`SELECT content FROM messages`,
+		`SELECT reasoning_content FROM messages`,
+		`SELECT tool_calls_json FROM messages`,
+		`SELECT summary_markdown FROM checkpoints`,
+		`SELECT payload_json FROM mailbox_events`,
+		`SELECT content FROM cached_bot_memory`,
+		`SELECT skills_json FROM cached_pod_skills`,
+		`SELECT prompt FROM schedules`,
+	} {
+		var val string
+		if err := raw.QueryRow(q).Scan(&val); err != nil {
+			t.Fatalf("raw %q: %v", q, err)
+		}
+		if !vault.IsEncryptedPodText(val) {
+			t.Fatalf("expected encrypted after migrate for %q, got %q", q, val)
+		}
+	}
+	var ftsCount int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM messages_fts`).Scan(&ftsCount); err != nil {
+		t.Fatalf("fts count: %v", err)
+	}
+	if ftsCount != 0 {
+		t.Fatalf("messages_fts should be empty after migrate, got %d", ftsCount)
+	}
+
+	// Decrypted reads return exact original data.
+	msgs, err := s.ListMessages(ctx, bot.ID, 0, 100)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("ListMessages = %+v, %v", msgs, err)
+	}
+	if msgs[0].Content != "legacy content" || msgs[0].ReasoningContent != "legacy reasoning" {
+		t.Fatalf("message mismatch: %+v", msgs[0])
+	}
+	if len(msgs[0].ToolCalls) != 1 || msgs[0].ToolCalls[0].ID != "tc" {
+		t.Fatalf("tool calls mismatch: %+v", msgs[0].ToolCalls)
+	}
+	if cp, err := s.GetCheckpoint(ctx, "cp1"); err != nil || cp.SummaryMarkdown != "legacy summary" {
+		t.Fatalf("GetCheckpoint = %+v, %v", cp, err)
+	}
+	if mem, err := s.GetCachedMemory(ctx, bot.ID); err != nil || mem != "legacy memory" {
+		t.Fatalf("GetCachedMemory = %q, %v", mem, err)
+	}
+	if skills, err := s.GetCachedPodSkills(ctx, pod.ID, "agent"); err != nil || len(skills) != 1 || skills[0].Name != "legacy-skill" {
+		t.Fatalf("GetCachedPodSkills = %+v, %v", skills, err)
+	}
+	if scs, err := s.ListSchedulesByBot(ctx, bot.ID); err != nil || len(scs) != 1 || scs[0].Prompt != "legacy prompt" {
+		t.Fatalf("ListSchedulesByBot = %+v, %v", scs, err)
+	}
+	if claimed, err := s.ClaimNextMailbox(ctx, bot.ID); err != nil || claimed == nil || !strings.Contains(string(claimed.Payload), "legacy payload") {
+		t.Fatalf("ClaimNextMailbox = %+v, %v", claimed, err)
 	}
 }

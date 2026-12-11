@@ -178,6 +178,13 @@ func WrapVaultKeyWithRecovery(vaultPriv []byte, user, recoveryKey string) (saltB
 // UnwrapVaultKeyWithRecovery decrypts the 32-byte Vault private key using the
 // user's 256-bit Offline Recovery Key.
 func UnwrapVaultKeyWithRecovery(user, recoveryKey, saltB64, wrappedB64 string) ([]byte, error) {
+	return UnwrapVaultKeyWithRecoveryIter(user, recoveryKey, saltB64, wrappedB64, recoveryPBKDF2Iter)
+}
+
+// UnwrapVaultKeyWithRecoveryIter decrypts the 32-byte Vault private key using the
+// user's 256-bit Offline Recovery Key and an explicit PBKDF2 iteration count
+// (used by exported FIDO archives, which record their `pbkdf2_iter`).
+func UnwrapVaultKeyWithRecoveryIter(user, recoveryKey, saltB64, wrappedB64 string, iterations int) ([]byte, error) {
 	rkBytes, err := ParseRecoveryKey(recoveryKey)
 	if err != nil {
 		return nil, err
@@ -188,7 +195,10 @@ func UnwrapVaultKeyWithRecovery(user, recoveryKey, saltB64, wrappedB64 string) (
 	if err != nil || len(salt) < 16 {
 		return nil, errors.New("vault: invalid recovery slot salt")
 	}
-	kek := pbkdf2SHA256(rkBytes, salt, recoveryPBKDF2Iter, 32)
+	if iterations <= 0 {
+		iterations = recoveryPBKDF2Iter
+	}
+	kek := pbkdf2SHA256(rkBytes, salt, iterations, 32)
 	defer ZeroBytes(kek)
 
 	aad := []byte("ratchet-recovery-slot-v1:" + user)

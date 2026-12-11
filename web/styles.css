@@ -2095,6 +2095,38 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   font-size: 13px;
 }
 
+.fido-recovery-opt {
+  margin-top: 10px;
+  text-align: center;
+}
+.fido-recovery-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-2);
+}
+.fido-recovery-panel[hidden] { display: none; }
+.fido-recovery-panel input {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-0);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 13px;
+  letter-spacing: 0.4px;
+}
+.fido-recovery-panel input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
 /* -------------------------------------------------------------- animations */
 @keyframes fido-indeterminate {
   0% { margin-left: -40%; }
@@ -2271,6 +2303,43 @@ body.ws-narrow .ws-close-wide { display: none; }
 }
 .ws-locked-icon { font-size: 30px; }
 .ws-locked-title { font-size: 14px; font-weight: 600; color: var(--text-dim); }
+
+/* Locked encrypted Pod: full-pane chat lock screen (no timeline, no composer). */
+.thread-locked-screen {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 36px 20px;
+  gap: 10px;
+}
+.thread-locked-icon { font-size: 44px; line-height: 1; }
+.thread-locked-title { font-size: 18px; font-weight: 700; color: var(--text); }
+.thread-locked-desc {
+  max-width: 460px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-dim);
+}
+.thread-locked-desc code {
+  font-family: var(--mono);
+  color: var(--text);
+  background: var(--bg-3);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 0 4px;
+  font-size: 11.5px;
+}
+.thread-locked-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+  margin-top: 6px;
+}
+#thread-composer-slot[hidden] { display: none; }
 
 .ws-file-toolbar {
   flex: 0 0 auto;

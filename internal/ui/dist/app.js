@@ -282,6 +282,12 @@ function findBot(id) {
   }
   return null;
 }
+function findPodForBot(botId) {
+  for (const p of state.pods) {
+    if ((p.bots || []).some((x) => x.id === botId)) return p;
+  }
+  return null;
+}
 function getThread(botId) {
   if (!state.threads.has(botId)) {
     state.threads.set(botId, {
@@ -375,7 +381,9 @@ async function api(path, opts = {}) {
         /* not json */
       }
     }
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
   }
   if (!text) return null;
   try {
@@ -981,6 +989,91 @@ function isPodLocked(pod) {
     return false;
   }
   return Boolean(pod.locked);
+}
+
+// Fully scrub a locked encrypted Pod's chat state from client memory and
+// localStorage so no plaintext messages, checkpoints, streams, drafts or
+// open-thought/activity keys survive while the Pod is locked.
+function purgeLockedPodClientState(podId) {
+  const pod = state.pods.find((p) => p.id === podId);
+  const bots = (pod && pod.bots) || [];
+  let draftChanged = false;
+  let thoughtsChanged = false;
+  let groupsChanged = false;
+
+  for (const bot of bots) {
+    const botId = bot.id;
+    // Collect message seqs (for th-/act- keys) and interview ids (for
+    // interviewDrafts) before we drop the thread.
+    const thread = state.threads.get(botId);
+    const seqs = new Set();
+    const interviewIds = new Set();
+    if (thread && Array.isArray(thread.messages)) {
+      for (const m of thread.messages) {
+        if (m && m.seq != null) seqs.add(String(m.seq));
+        if (m && m.event_type === "interview_prompt") {
+          const p = parseInterviewPrompt(m);
+          if (p && p.id) interviewIds.add(p.id);
+        }
+      }
+    }
+
+    if (state.openThoughts.delete("th-stream-" + botId)) thoughtsChanged = true;
+    for (const seq of seqs) {
+      if (state.openThoughts.delete("th-" + seq)) thoughtsChanged = true;
+      if (state.openGroups.delete("act-" + seq)) groupsChanged = true;
+    }
+    for (const iid of interviewIds) state.interviewDrafts.delete(iid);
+
+    // Drop the thread entirely: zero plaintext messages/checkpoints/pausedEvents.
+    state.threads.delete(botId);
+    // Wipe in-flight token/reasoning buffers.
+    state.streams.delete(botId);
+    // No stale "Thinking" badge while locked.
+    const prevState = state.botStates.get(botId);
+    state.botStates.set(botId, {
+      state: "sleeping",
+      current_activity: "",
+      activity: "",
+      seq: prevState ? prevState.seq || 0 : 0,
+    });
+    // Unsent composer draft + pending attachments.
+    if (state.composerDrafts.delete(botId)) draftChanged = true;
+    state.pendingAttachments.delete(botId);
+  }
+
+  // Close voice dictation recording into a bot of this Pod.
+  if (voice.state !== "idle" && voice.target) {
+    const sel = selectedBot();
+    const recordingIntoPodBot =
+      (voice.target.kind === "composer" && bots.some((b) => b.id === voice.target.botId)) ||
+      (voice.target.kind !== "composer" && sel && bots.some((b) => b.id === sel.id));
+    if (recordingIntoPodBot) finishVoice(false);
+  }
+
+  if (draftChanged) persistComposerDrafts();
+  if (thoughtsChanged) persistOpenThoughts();
+  if (groupsChanged) persistOpenGroups();
+}
+
+function renderLockedThreadScreen(pod, bot) {
+  return `
+    <div class="thread-locked-screen">
+      <div class="thread-locked-icon">${POD_LOCKED_EMOJI}</div>
+      <div class="thread-locked-title">${esc(pod.display_name || pod.slug)} is locked</div>
+      <div class="thread-locked-desc">
+        Chat history, attachments, and <code>/workspace</code> files are encrypted at rest. Unlock this Pod with your FIDO2 hardware security key or offline recovery key to view messages and send prompts.
+      </div>
+      <div class="thread-locked-actions">
+        <button type="button" class="btn primary" data-action="open-unlock-pod" data-pod-id="${escAttr(pod.id)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button>
+      </div>
+    </div>`;
+}
+
+function ssePodLocked(ev) {
+  if (!ev) return false;
+  const pod = state.pods.find((p) => p.id === ev.pod_id) || (ev.bot_id ? findPodForBot(ev.bot_id) : null);
+  return Boolean(pod && isPodLocked(pod));
 }
 
 function fmtRelativeUntil(iso) {
@@ -1758,6 +1851,8 @@ function renderStatePill(s, bot) {
 }
 
 function renderThreadHead(bot, s, isActive) {
+  const pod = findPodForBot(bot.id);
+  const locked = isPodLocked(pod);
   const modelFull = bot.model || (state.me && state.me.default_model) || "";
   return `
     <div class="thread-head">
@@ -1766,15 +1861,15 @@ function renderThreadHead(bot, s, isActive) {
         <span class="desc">${esc(bot.description || "")}</span>
       </div>
       <div class="thread-state">
-        ${renderStatePill(s, bot)}
+        ${locked ? "" : renderStatePill(s, bot)}
         ${modelFull ? `<span class="model-tag" title="${escAttr(modelFull)}">${esc(shortModel(modelFull))}</span>` : ""}
       </div>
       <div class="thread-actions">
         ${!isNarrowWorkspace() ? renderWsViewPill() : ""}
         ${isNarrowWorkspace() ? renderPaneSwitcher() : ""}
-        <button class="btn small ghost" data-action="schedules" data-bot-id="${escAttr(bot.id)}">Schedules</button>
-        <button class="btn small ghost" data-action="compact" data-bot-id="${escAttr(bot.id)}" ${isActive ? "disabled" : ""}>${s === "compacting" ? "Compacting…" : "Compact"}</button>
-        ${isActive ? `<button class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : ""}
+        ${locked ? "" : `<button class="btn small ghost" data-action="schedules" data-bot-id="${escAttr(bot.id)}">Schedules</button>`}
+        ${locked ? "" : `<button class="btn small ghost" data-action="compact" data-bot-id="${escAttr(bot.id)}" ${isActive ? "disabled" : ""}>${s === "compacting" ? "Compacting…" : "Compact"}</button>`}
+        ${!locked && isActive ? `<button class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : ""}
         <button class="icon-btn" data-action="bot-settings" data-bot-id="${escAttr(bot.id)}" title="Bot settings">⚙</button>
       </div>
     </div>`;
@@ -1843,23 +1938,20 @@ function updateThreadHead(bot) {
   slot.innerHTML = renderThreadHead(bot, s, isBotActive(bot));
 }
 
-function lockedPodBanner(pod) {
-  return `
-    <div class="pause-banner locked-banner">
-      <span style="font-size:16px">${POD_LOCKED_EMOJI}</span>
-      <span class="text">Encrypted workspace <b>${esc(pod.display_name || pod.slug)}</b> is locked. Touch your WebAuthn PRF hardware key (or use your offline recovery key) to unlock it.</span>
-      <button class="btn small primary" data-action="open-unlock-pod" data-pod-id="${escAttr(pod.id)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button>
-    </div>`;
-}
-
 function updateThreadBanner(bot, pod) {
   const slot = $("#thread-banner-slot");
   if (!slot || !bot) return;
+  // A locked encrypted Pod renders a full-pane lock screen instead of the
+  // banner + timeline, so suppress both the old lock banner and any pause
+  // banner while locked.
+  if (isPodLocked(pod)) {
+    slot.innerHTML = "";
+    return;
+  }
   const s = botStateOf(bot).state;
   const thread = getThread(bot.id);
   const paused = s === "paused_hops" || (thread.pausedEvents && thread.pausedEvents.length > 0);
-  const locked = isPodLocked(pod);
-  slot.innerHTML = `${locked ? lockedPodBanner(pod) : ""}${paused ? pauseBanner() : ""}`;
+  slot.innerHTML = paused ? pauseBanner() : "";
 }
 
 function isNearBottom(el) {
@@ -1938,7 +2030,17 @@ function updateTurnNav() {
   const scrollEl = $("#thread-scroll");
   const up = $("#turn-nav-up");
   const down = $("#turn-nav-down");
+  const hud = $("#turn-nav-hud");
   if (!scrollEl) return;
+  const pod = selectedPod();
+  if (pod && isPodLocked(pod)) {
+    if (up) up.hidden = true;
+    if (down) down.hidden = true;
+    if (hud) hud.hidden = true;
+    const pill = $("#latest-pill");
+    if (pill) pill.hidden = true;
+    return;
+  }
   const targets = dedupeTurnTargets(computeTurnTargets(scrollEl));
   const { hasPrev, hasNext } = turnNavStateForTop(scrollEl, targets, scrollEl.scrollTop);
   if (up) up.hidden = !hasPrev;
@@ -2084,6 +2186,11 @@ function restoreActivityScroll(root, snap) {
 function updateThreadTimeline(bot, pod, opts = {}) {
   const scrollEl = $("#thread-scroll");
   if (!scrollEl) return;
+  if (isPodLocked(pod)) {
+    scrollEl.innerHTML = renderLockedThreadScreen(pod, bot);
+    showLatestPill(false);
+    return;
+  }
   const nearBottom = isNearBottom(scrollEl);
   const prevScroll = scrollEl.scrollTop;
   const activitySnap = snapshotActivityScroll(scrollEl);
@@ -2131,8 +2238,21 @@ function renderMain(opts = {}) {
     updateThreadHead(bot);
     updateThreadBanner(bot, pod);
     updateThreadTimeline(bot, pod, opts);
-    const ta = $("#composer-input");
-    if (ta) ta.placeholder = "Message " + (bot.display_name || bot.name) + "…";
+    const composerSlot = $("#thread-composer-slot");
+    if (composerSlot) {
+      if (isPodLocked(pod)) {
+        composerSlot.innerHTML = "";
+        composerSlot.hidden = true;
+      } else {
+        composerSlot.hidden = false;
+        if (!composerSlot.querySelector(".composer")) {
+          mountComposer(bot);
+        } else {
+          const ta = $("#composer-input");
+          if (ta) ta.placeholder = "Message " + (bot.display_name || bot.name) + "…";
+        }
+      }
+    }
   }
   syncWorkspacePane();
 }
@@ -2243,7 +2363,18 @@ function toggleComposerMenu(menuId, btnId) {
 }
 
 function mountComposer(bot) {
-  $("#thread-composer-slot").innerHTML = renderComposer(bot);
+  const slot = $("#thread-composer-slot");
+  if (!slot) return;
+  const pod = findPodForBot(bot.id);
+  if (isPodLocked(pod)) {
+    // No composer while the encrypted Pod is locked: hide it entirely so no
+    // prompt can be typed and no draft survives in the DOM.
+    slot.innerHTML = "";
+    slot.hidden = true;
+    return;
+  }
+  slot.hidden = false;
+  slot.innerHTML = renderComposer(bot);
   const ta = $("#composer-input");
   if (ta) {
     ta.value = state.composerDrafts.get(bot.id) || "";
@@ -5151,6 +5282,33 @@ function bufToB64Url(buf) {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+// `b64LooseToBuf` decodes Go's standard base64 (`+`, `/`, `=` padding) while also
+// tolerating base64url (`-`, `_`, no padding) and stray whitespace. It is used
+// for every VaultConfig field (public_key_b64, recovery_salt_b64,
+// recovery_wrapped_key, wrapped_key, sealed_key_b64) which Go emits in STANDARD
+// base64 — never confuse it with b64UrlToBuf (credential_id / prf_salt_b64).
+function b64LooseToBuf(s) {
+  const norm = String(s || "")
+    .replace(/\s+/g, "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  const pad = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+  const bin = atob(pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// `bufToB64Std` encodes STANDARD base64 with `=` padding, matching Go's
+// base64.StdEncoding (used for the sealed archive-key ECIES envelope).
+function bufToB64Std(buf) {
+  if (!buf) return "";
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
 function decodeCreationOptions(pk) {
   const opts = {
     ...pk,
@@ -5656,22 +5814,27 @@ function applyUnlockedPodState(podId, res) {
   const bot = selectedBot();
   const selPod = selectedPod();
   if (bot && selPod && selPod.id === podId) {
-    updateThreadBanner(bot, selPod);
+    // Clean slate: drop any purged-thread remnant, remount the unlocked thread
+    // skeleton (with the composer re-enabled), then reload the decrypted
+    // conversation seamlessly.
+    state.threads.delete(bot.id);
+    state.mountedBotId = null;
+    renderMain();
+    loadThread(bot.id, { scroll: "bottom" });
     // Re-sync the /workspace pane now that the encrypted Pod is unlocked.
-    const ws = state.workspaceByPod.get(podId);
-    if (ws) {
-      ws.locked = false;
-      ws.rootError = "";
-      ws.hydratedTree = false;
-      ws.dirEntries.clear();
-      ws.file = null;
-      ws.filePath = "";
-      ws.fileLoading = false;
-      ws.fileError = "";
-      ws.mdView = "rendered";
-      ws.startLine = 0;
-      ws.endLine = 0;
-    }
+    const ws = getWsState(podId);
+    ws.locked = false;
+    ws.rootError = "";
+    ws.hydratedTree = false;
+    ws.dirEntries.clear();
+    ws.file = null;
+    ws.filePath = "";
+    ws.fileLoading = false;
+    ws.fileError = "";
+    ws.mdView = "rendered";
+    ws.startLine = 0;
+    ws.endLine = 0;
+    if (activeWorkspaceView() === "files") hydrateWorkspaceTree(podId, { force: true });
     syncWorkspacePane();
   }
 }
@@ -5739,11 +5902,13 @@ async function lockPod(podId) {
     const st = await api(`/api/pods/${encodeURIComponent(podId)}/lock`, { method: "POST" });
     pod.locked = true;
     if (st) pod.vm_status = st;
+    purgeLockedPodClientState(podId);
     renderSidebar();
     const bot = selectedBot();
     const selPod = selectedPod();
     if (bot && selPod && selPod.id === podId) {
-      updateThreadBanner(bot, selPod);
+      state.mountedBotId = null;
+      renderMain();
       const ws = state.workspaceByPod.get(podId);
       if (ws) {
         ws.locked = true;
@@ -5842,6 +6007,213 @@ async function deriveFido7zKey(prfBytes, header, usage) {
     false,
     [usage]
   );
+}
+
+// --- WebCrypto helpers for multi-key / offline-recovery .7z.fido archives -----
+
+// Derives the raw 32-byte archive key (AES-256) from a WebAuthn PRF output and
+// the header's hkdf_salt, bound to rp_id + credential_id. Identical HKDF inputs
+// to deriveFido7zKey, but returns the raw key bytes so they can also be sealed
+// to the Vault public key. Wipes `prfBytes`.
+async function deriveFido7zArchiveKeyBytes(prfBytes, header) {
+  if (!prfBytes || prfBytes.byteLength < 32) {
+    throw new Error("Invalid WebAuthn PRF output (expected at least 32 bytes).");
+  }
+  const salt = b64UrlToBuf(header.hkdf_salt);
+  if (salt.byteLength < 16) {
+    throw new Error("Invalid .7z.fido HKDF salt.");
+  }
+  const ikm = await crypto.subtle.importKey("raw", prfBytes, "HKDF", false, ["deriveBits"]);
+  prfBytes.fill(0);
+  const info = new TextEncoder().encode("ratchet-fido-7z-v1:" + header.rp_id + ":" + header.credential_id);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info }, ikm, 256));
+}
+
+// Imports a raw 32-byte key as an AES-256-GCM CryptoKey for a single usage.
+async function importAesGcmKey(raw32, usage) {
+  return crypto.subtle.importKey("raw", raw32, { name: "AES-GCM" }, false, [usage]);
+}
+
+// Derives an AES-256-GCM CryptoKey via HKDF-SHA-256 (extract + expand).
+async function hkdfAesGcmKey(ikmBytes, saltBytes, infoBytes, usages) {
+  const ikm = await crypto.subtle.importKey("raw", ikmBytes, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: saltBytes, info: infoBytes },
+    ikm,
+    { name: "AES-GCM", length: 256 },
+    false,
+    usages || ["encrypt", "decrypt"]
+  );
+}
+
+// ECIES-seals the 32-byte archive key to the user's 65-byte uncompressed P-256
+// Vault public key: ephemeral P-256 ECDH + HKDF-SHA-256 + AES-256-GCM.
+// Envelope = ephPub (65) || nonce (12) || ct (48) = 125 bytes, standard base64.
+async function sealFido7zArchiveKeyToVaultPub(vaultPubB64, rpId, archiveKeyBytes32) {
+  const pubRaw = b64LooseToBuf(vaultPubB64);
+  if (pubRaw.byteLength !== 65 || pubRaw[0] !== 0x04) {
+    throw new Error("Invalid Vault P-256 public key.");
+  }
+  const recipientPub = await crypto.subtle.importKey("raw", pubRaw, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const ephPair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const ephPubBytes = new Uint8Array(await crypto.subtle.exportKey("raw", ephPair.publicKey));
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: recipientPub }, ephPair.privateKey, 256));
+  const eciesAesKey = await hkdfAesGcmKey(shared, ephPubBytes, new TextEncoder().encode("ratchet-fido-7z-ecies-v1:" + rpId), ["encrypt"]);
+  shared.fill(0);
+  const nonce = new Uint8Array(12);
+  crypto.getRandomValues(nonce);
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: nonce, additionalData: new TextEncoder().encode("fido7z-archive-key-v1:" + rpId), tagLength: 128 },
+      eciesAesKey,
+      archiveKeyBytes32
+    )
+  );
+  return bufToB64Std(fido7zConcat([ephPubBytes, nonce, ct]));
+}
+
+// ECIES-unseals the archive key using the transiently unwrapped 32-byte P-256
+// Vault private key (imported via JWK because WebCrypto forbids "raw" EC private
+// key imports) + the 65-byte uncompressed public key for the x/y JWK fields.
+async function unsealFido7zArchiveKeyWithVaultPriv(vaultPrivBytes32, vaultPubB64, rpId, sealedKeyB64) {
+  const pubRaw = b64LooseToBuf(vaultPubB64);
+  if (pubRaw.byteLength !== 65 || pubRaw[0] !== 0x04) {
+    throw new Error("Invalid Vault P-256 public key.");
+  }
+  const jwk = {
+    kty: "EC",
+    crv: "P-256",
+    x: bufToB64Url(pubRaw.subarray(1, 33)),
+    y: bufToB64Url(pubRaw.subarray(33, 65)),
+    d: bufToB64Url(vaultPrivBytes32),
+  };
+  const privKey = await crypto.subtle.importKey("jwk", jwk, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+
+  const env = b64LooseToBuf(sealedKeyB64);
+  if (env.byteLength < 125) throw new Error("Invalid sealed archive-key envelope.");
+  const ephPubBytes = env.subarray(0, 65);
+  const nonce = env.subarray(65, 77);
+  const ct = env.subarray(77);
+
+  const ephPub = await crypto.subtle.importKey("raw", ephPubBytes, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: ephPub }, privKey, 256));
+  const eciesAesKey = await hkdfAesGcmKey(shared, ephPubBytes, new TextEncoder().encode("ratchet-fido-7z-ecies-v1:" + rpId), ["decrypt"]);
+  shared.fill(0);
+  const archiveKeyBytes = new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: nonce, additionalData: new TextEncoder().encode("fido7z-archive-key-v1:" + rpId), tagLength: 128 },
+      eciesAesKey,
+      ct
+    )
+  );
+  if (archiveKeyBytes.byteLength !== 32) throw new Error("Invalid archive-key length.");
+  return archiveKeyBytes;
+}
+
+// Unwraps the 32-byte Vault private key from a hardware key's WebAuthn PRF slot.
+// Matches Go vault.UnwrapVaultKeyWithPRF: HKDF-SHA-256 (ikm = PRF output,
+// salt = utf8(credIdB64Url), info = "ratchet-vault-prf-v1:"+user) -> AES-GCM.
+async function unwrapVaultPrivWithPRF(user, credIdB64Url, prfBytes32, wrappedKeyB64) {
+  if (!prfBytes32 || prfBytes32.byteLength < 32) {
+    throw new Error("Security key did not return WebAuthn PRF output.");
+  }
+  const kek = await hkdfAesGcmKey(prfBytes32.subarray(0, 32), new TextEncoder().encode(credIdB64Url), new TextEncoder().encode("ratchet-vault-prf-v1:" + user), ["decrypt"]);
+  const raw = b64LooseToBuf(wrappedKeyB64);
+  const iv = raw.subarray(0, 12);
+  const ct = raw.subarray(12);
+  const pt = new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData: new TextEncoder().encode("ratchet-prf-slot-v1:" + user + ":" + credIdB64Url), tagLength: 128 },
+      kek,
+      ct
+    )
+  );
+  if (pt.byteLength !== 32) throw new Error("Corrupted wrapped Vault key.");
+  return pt;
+}
+
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+// RFC 4648 base32 (no padding) decoder matching Go's
+// base32.StdEncoding.WithPadding(base32.NoPadding).
+function base32DecodeNoPadding(s) {
+  const out = [];
+  for (let i = 0; i < s.length; i += 8) {
+    const chunk = s.slice(i, i + 8);
+    const v = [];
+    for (let j = 0; j < chunk.length; j++) {
+      const idx = BASE32_ALPHABET.indexOf(chunk[j]);
+      if (idx < 0) throw new Error("Invalid Offline Recovery Key character.");
+      v.push(idx);
+    }
+    if (v.length === 8) {
+      out.push((v[0] << 3) | (v[1] >> 2));
+      out.push((v[1] << 6) | (v[2] << 1) | (v[3] >> 4));
+      out.push((v[3] << 4) | (v[4] >> 1));
+      out.push((v[4] << 7) | (v[5] << 2) | (v[6] >> 3));
+      out.push((v[6] << 5) | v[7]);
+    } else if (v.length === 7) {
+      out.push((v[0] << 3) | (v[1] >> 2));
+      out.push((v[1] << 6) | (v[2] << 1) | (v[3] >> 4));
+      out.push((v[3] << 4) | (v[4] >> 1));
+      out.push((v[4] << 7) | (v[5] << 2) | (v[6] >> 3));
+    } else if (v.length === 5) {
+      out.push((v[0] << 3) | (v[1] >> 2));
+      out.push((v[1] << 6) | (v[2] << 1) | (v[3] >> 4));
+      out.push((v[3] << 4) | (v[4] >> 1));
+    } else if (v.length === 4) {
+      out.push((v[0] << 3) | (v[1] >> 2));
+      out.push((v[1] << 6) | (v[2] << 1) | (v[3] >> 4));
+    } else if (v.length === 2) {
+      out.push((v[0] << 3) | (v[1] >> 2));
+    }
+  }
+  return new Uint8Array(out);
+}
+
+// Normalizes and decodes a formatted 256-bit Offline Recovery Key
+// (RATCHET-RK-XXXX-... = 52 base32 chars) into its raw 32 bytes, matching Go
+// vault.ParseRecoveryKey / base32.StdEncoding.WithPadding(base32.NoPadding).
+function parseRecoveryKeyBase32(input) {
+  let s = String(input || "").toUpperCase();
+  s = s.replace(/[- \t\r\n]/g, "");
+  if (s.startsWith("RATCHETRK")) s = s.slice("RATCHETRK".length);
+  if (s.length !== 52) throw new Error("Invalid Offline Recovery Key length.");
+  // The 52nd char carries the final real bit in its top position; its low 4 bits
+  // must be zero (a 32-byte key occupies exactly 256 of the 260 bits).
+  const last = BASE32_ALPHABET.indexOf(s[51]);
+  if (last < 0) throw new Error("Invalid Offline Recovery Key character.");
+  if ((last & 0x0f) !== 0) throw new Error("Invalid Offline Recovery Key encoding.");
+  const out = base32DecodeNoPadding(s);
+  if (out.byteLength !== 32) throw new Error("Invalid Offline Recovery Key encoding.");
+  return out;
+}
+
+// Unwraps the 32-byte Vault private key from the Offline Recovery Key slot using
+// PBKDF2-HMAC-SHA-256 + AES-256-GCM. Matches Go vault.UnwrapVaultKeyWithRecovery.
+async function unwrapVaultPrivWithRecovery(user, recoveryKeyStr, saltB64, wrappedKeyB64, iter = 100000) {
+  const rkBytes32 = parseRecoveryKeyBase32(recoveryKeyStr);
+  const kekBase = await crypto.subtle.importKey("raw", rkBytes32, "PBKDF2", false, ["deriveKey"]);
+  rkBytes32.fill(0);
+  const kek = await crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: b64LooseToBuf(saltB64), iterations: iter || 100000, hash: "SHA-256" },
+    kekBase,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["decrypt"]
+  );
+  const raw = b64LooseToBuf(wrappedKeyB64);
+  const iv = raw.subarray(0, 12);
+  const ct = raw.subarray(12);
+  const pt = new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData: new TextEncoder().encode("ratchet-recovery-slot-v1:" + user), tagLength: 128 },
+      kek,
+      ct
+    )
+  );
+  if (pt.byteLength !== 32) throw new Error("Corrupted recovery slot.");
+  return pt;
 }
 
 function makeBufferReader(buf) {
@@ -6038,20 +6410,34 @@ async function downloadWorkspacePlain(pod) {
 
 async function openExportEncryptedWorkspaceModal(pod) {
   if (!pod) return;
-  let sec;
+  // Fetch the archive keyring up-front (falling back to /api/security/status)
+  // so navigator.credentials.get stays fully synchronous inside the button click
+  // gesture below — no fetch/await between click and the WebAuthn prompt.
+  let keyring = null;
+  let sec = null;
   try {
-    sec = await api("/api/security/status");
-  } catch (e) {
-    toast(e.message || String(e), "error");
-    return;
+    keyring = await api("/api/security/archive-keyring");
+  } catch {
+    keyring = null;
   }
-  const keys = (sec && sec.webauthn) || [];
+  if (!keyring) {
+    try {
+      sec = await api("/api/security/status");
+    } catch (e) {
+      toast(e.message || String(e), "error");
+      return;
+    }
+  }
+  const keys =
+    keyring && Array.isArray(keyring.credentials) && keyring.credentials.length
+      ? keyring.credentials
+      : (sec && sec.webauthn) || [];
   if (!keys.length) {
     toast("Register a WebAuthn PRF security key before exporting an encrypted archive", "error");
     openSecurityModal();
     return;
   }
-  const rpId = (sec && sec.rp_id) || window.location.hostname;
+  const rpId = (keyring && keyring.rp_id) || (sec && sec.rp_id) || window.location.hostname;
   const allowCredentials = keys.map((c) => {
     const cred = { type: "public-key", id: b64UrlToBuf(c.credential_id) };
     if (Array.isArray(c.transports) && c.transports.length) cred.transports = c.transports;
@@ -6059,10 +6445,15 @@ async function openExportEncryptedWorkspaceModal(pod) {
   });
   const uvPolicy = fido7zUvPolicy(keys);
   const previewBaseName = workspaceArchiveBaseName(pod, rpId);
+  const vaultReady = Boolean(keyring && keyring.vault_initialized && keyring.public_key_b64);
+
+  const intro = vaultReady
+    ? `Encrypt <b>${esc(previewBaseName)}</b> in your browser using WebAuthn PRF. The resulting <b>.7z.fido</b> archive can be decrypted with any of your enrolled FIDO2 security keys (including backup keys added later) or your Offline Recovery Key.`
+    : `Encrypt <b>${esc(previewBaseName)}</b> in your browser using WebAuthn PRF (<code>hmac-secret</code>). The resulting <b>.7z.fido</b> archive is bound to the single FIDO2 key you touch now.`;
 
   const body = `
     <div class="muted small" style="margin-bottom:14px">
-      Encrypt <b>${esc(previewBaseName)}</b> in your browser using WebAuthn PRF (<code>hmac-secret</code>). The resulting <b>.7z.fido</b> archive is bound strictly to the single FIDO2 key you touch now.
+      ${intro}
     </div>
     <div class="fido-meta-grid">
       <div><span class="k">Pod</span><span class="v">${esc(pod.display_name || pod.slug)}</span></div>
@@ -6086,7 +6477,7 @@ async function openExportEncryptedWorkspaceModal(pod) {
       const progressEl = root.querySelector("#fido7z-export-progress");
       if (btn) {
         btn.addEventListener("click", () => {
-          void startFido7zExportTouch(pod, { sec, rpId, allowCredentials, uvPolicy, statusEl, progressEl, btn });
+          void startFido7zExportTouch(pod, { keyring, sec, keys, rpId, allowCredentials, uvPolicy, statusEl, progressEl, btn });
         });
       }
     },
@@ -6094,7 +6485,7 @@ async function openExportEncryptedWorkspaceModal(pod) {
 }
 
 async function startFido7zExportTouch(pod, ctx) {
-  const { sec, rpId, allowCredentials, uvPolicy, statusEl, progressEl, btn } = ctx;
+  const { keyring, sec, keys, rpId, allowCredentials, uvPolicy, statusEl, progressEl, btn } = ctx;
   const setStatus = (msg) => {
     if (statusEl) statusEl.textContent = msg;
   };
@@ -6134,7 +6525,8 @@ async function startFido7zExportTouch(pod, ctx) {
     const uvPerformed = authData.length > 32 ? (authData[32] & 0x04) !== 0 : false;
 
     let transportsArr = [];
-    const matched = ((sec && sec.webauthn) || []).find((c) => c.credential_id === credIdB64Url);
+    const keyList = (keys && keys.length ? keys : (sec && sec.webauthn) || []);
+    const matched = keyList.find((c) => c.credential_id === credIdB64Url);
     if (matched && Array.isArray(matched.transports)) transportsArr = matched.transports;
 
     const baseFilename = workspaceArchiveBaseName(pod, rpId);
@@ -6155,6 +6547,37 @@ async function startFido7zExportTouch(pod, ctx) {
       created_at: new Date().toISOString(),
     };
 
+    // Derive the raw 32-byte archive key, import it as the chunk-cipher AES key,
+    // and (when the Vault keyring is initialized) ECIES-seal it to the Vault
+    // public key so ANY enrolled FIDO2 key or the Offline Recovery Key can later
+    // decrypt the archive. The header must be serialized AFTER vault_envelope is
+    // attached because the whole header prefix is AAD for chunk 0.
+    const prfBytes = b64UrlToBuf(prf.output);
+    const archiveKeyBytes = await deriveFido7zArchiveKeyBytes(prfBytes, header);
+    const aesKey = await importAesGcmKey(archiveKeyBytes, "encrypt");
+
+    if (keyring && keyring.vault_initialized && keyring.public_key_b64) {
+      const sealedKeyB64 = await sealFido7zArchiveKeyToVaultPub(keyring.public_key_b64, rpId, archiveKeyBytes);
+      header.vault_envelope = {
+        user: keyring.user,
+        public_key_b64: keyring.public_key_b64,
+        prf_salt_b64: keyring.prf_salt_b64,
+        sealed_key_b64: sealedKeyB64,
+        recovery_salt_b64: keyring.recovery_salt_b64 || "",
+        recovery_wrapped_key: keyring.recovery_wrapped_key || "",
+        pbkdf2_iter: keyring.pbkdf2_iter || 100000,
+        credentials: (keyring.credentials || []).map((c) => ({
+          credential_id: c.credential_id,
+          name: c.name || "",
+          prf_salt_b64: c.prf_salt_b64 || keyring.prf_salt_b64,
+          wrapped_key: c.wrapped_key,
+          user_verification: c.user_verification || "preferred",
+          transports: c.transports || [],
+        })),
+      };
+    }
+    archiveKeyBytes.fill(0);
+
     const headerBytes = new TextEncoder().encode(JSON.stringify(header));
     if (headerBytes.byteLength < 1 || headerBytes.byteLength > 65536) throw new Error("Archive header is too large.");
     const prefixAndHeader = new Uint8Array(12 + headerBytes.byteLength);
@@ -6164,9 +6587,6 @@ async function startFido7zExportTouch(pod, ctx) {
     prefixAndHeader[10] = (headerBytes.byteLength >>> 8) & 0xff;
     prefixAndHeader[11] = headerBytes.byteLength & 0xff;
     prefixAndHeader.set(headerBytes, 12);
-
-    const prfBytes = b64UrlToBuf(prf.output);
-    const aesKey = await deriveFido7zKey(prfBytes, header, "encrypt");
 
     setStatus("Compressing & encrypting… 0.0 MB");
     const resp = await fetch(`/api/pods/${encodeURIComponent(pod.id)}/workspace/export`, { credentials: "same-origin" });
@@ -6209,16 +6629,19 @@ async function startFido7zExportTouch(pod, ctx) {
 }
 
 async function openDecryptFidoArchiveModal(initialFile) {
-  let sec = null;
+  // Best-effort keyring fetch so offline/logged-out usage still works; the
+  // keyring lets us merge in after-the-fact backup keys and the current
+  // (possibly rotated) Offline Recovery Key slot.
+  let keyring = null;
   try {
-    sec = await api("/api/security/status");
+    keyring = await api("/api/security/archive-keyring");
   } catch {
-    /* proceed without key-name lookup */
+    keyring = null;
   }
 
   const body = `
     <div class="muted small" style="margin-bottom:14px">
-      Decrypt a <b>.7z.fido</b> encrypted workspace archive locally in your browser. The archive is bound to the single FIDO2 key used when it was exported.
+      Decrypt a <b>.7z.fido</b> encrypted workspace archive locally in your browser using any enrolled FIDO2 security key or your Offline Recovery Key (<code>RATCHET-RK-…</code>).
     </div>
     <div id="fido7z-dropzone" class="fido-dropzone" tabindex="0" role="button" aria-label="Choose a .7z.fido archive">
       <input type="file" id="fido7z-file-input" accept=".fido,.7z.fido,application/octet-stream" hidden>
@@ -6229,6 +6652,13 @@ async function openDecryptFidoArchiveModal(initialFile) {
     <div id="fido7z-meta"></div>
     <div id="fido7z-actions" style="display:none; margin-top:14px">
       <button type="button" class="btn primary" id="fido7z-decrypt-btn">🔑 Touch Security Key &amp; Decrypt .7z</button>
+      <div id="fido7z-recovery-opt" class="fido-recovery-opt" style="display:none">
+        <button type="button" class="btn ghost small" id="fido7z-recovery-toggle">🔓 Use Offline Recovery Key</button>
+        <div id="fido7z-recovery-panel" class="fido-recovery-panel" hidden>
+          <input type="password" id="fido7z-recovery-input" class="mono" autocomplete="off" spellcheck="false" placeholder="RATCHET-RK-XXXX-XXXX-…">
+          <button type="button" class="btn primary" id="fido7z-recovery-btn">🔓 Decrypt with Recovery Key</button>
+        </div>
+      </div>
       <div class="fido-progress"><div class="fido-progress-bar" id="fido7z-decrypt-bar"></div></div>
       <div id="fido7z-decrypt-status" class="small muted" style="margin-top:8px"></div>
     </div>`;
@@ -6242,6 +6672,11 @@ async function openDecryptFidoArchiveModal(initialFile) {
       const btn = root.querySelector("#fido7z-decrypt-btn");
       const statusEl = root.querySelector("#fido7z-decrypt-status");
       const bar = root.querySelector("#fido7z-decrypt-bar");
+      const recoveryOpt = root.querySelector("#fido7z-recovery-opt");
+      const recoveryToggle = root.querySelector("#fido7z-recovery-toggle");
+      const recoveryPanel = root.querySelector("#fido7z-recovery-panel");
+      const recoveryInput = root.querySelector("#fido7z-recovery-input");
+      const recoveryBtn = root.querySelector("#fido7z-recovery-btn");
       let currentFile = initialFile || null;
       let currentParsed = null; // { header, headerLen, prefixAndHeader } cached at selection time
 
@@ -6249,12 +6684,19 @@ async function openDecryptFidoArchiveModal(initialFile) {
         currentFile = file;
         try {
           currentParsed = await parseFido7zHeader(file);
-          meta.innerHTML = renderFido7zMetaCard(file, currentParsed.header, sec);
+          meta.innerHTML = renderFido7zMetaCard(file, currentParsed.header, keyring);
+          const env = currentParsed.header.vault_envelope;
+          const hasVaultEnv = Boolean(env && env.sealed_key_b64 && env.public_key_b64);
+          const hasRecovery = hasVaultEnv && Boolean(env.recovery_wrapped_key || (keyring && keyring.recovery_wrapped_key));
+          if (recoveryOpt) recoveryOpt.style.display = hasRecovery ? "" : "none";
+          if (recoveryPanel) recoveryPanel.hidden = true;
+          if (recoveryInput) recoveryInput.value = "";
           actions.style.display = "";
         } catch (err) {
           currentFile = null;
           currentParsed = null;
           meta.innerHTML = `<div class="fido-meta-error">${esc(err.message)}</div>`;
+          if (recoveryOpt) recoveryOpt.style.display = "none";
           actions.style.display = "none";
         }
       }
@@ -6280,9 +6722,35 @@ async function openDecryptFidoArchiveModal(initialFile) {
         if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) void selectFile(e.dataTransfer.files[0]);
       });
 
+      if (recoveryToggle) {
+        recoveryToggle.addEventListener("click", () => {
+          if (recoveryPanel) recoveryPanel.hidden = !recoveryPanel.hidden;
+          if (recoveryInput && recoveryPanel && !recoveryPanel.hidden) recoveryInput.focus();
+        });
+      }
+      const runRecoveryDecrypt = () => {
+        if (!currentFile || !currentParsed) return;
+        void decryptFido7zWithRecoveryKey(currentFile, currentParsed, {
+          statusEl,
+          btn: recoveryBtn,
+          bar,
+          keyring,
+          recoveryKey: recoveryInput ? recoveryInput.value : "",
+        });
+      };
+      if (recoveryBtn) recoveryBtn.addEventListener("click", runRecoveryDecrypt);
+      if (recoveryInput) {
+        recoveryInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            runRecoveryDecrypt();
+          }
+        });
+      }
+
       btn.addEventListener("click", () => {
         if (!currentFile || !currentParsed) return;
-        void decryptFido7zFile(currentFile, currentParsed, { statusEl, btn, bar });
+        void decryptFido7zFile(currentFile, currentParsed, { statusEl, btn, bar, keyring });
       });
 
       if (currentFile) void selectFile(currentFile);
@@ -6290,21 +6758,51 @@ async function openDecryptFidoArchiveModal(initialFile) {
   });
 }
 
-function renderFido7zMetaCard(file, header, sec) {
-  const keys = (sec && sec.webauthn) || [];
-  const matched = keys.find((k) => k.credential_id === header.credential_id);
-  const keyName = matched ? matched.name : "Not enrolled on this account";
+function renderFido7zMetaCard(file, header, keyring) {
+  const hasVaultEnv = Boolean(header.vault_envelope && header.vault_envelope.sealed_key_b64 && header.vault_envelope.public_key_b64);
+  const mismatch = fido7zDomainMismatch(header.rp_id);
   const shortCred = header.credential_id ? `${header.credential_id.slice(0, 10)}…` : "—";
   const uvLabel = header.uv ? "PIN / Biometric required" : "Hardware touch";
-  const mismatch = fido7zDomainMismatch(header.rp_id);
-  const warn = mismatch
-    ? `
+
+  let unlockSummary;
+  if (hasVaultEnv) {
+    // Merge header-stored credentials with the current keyring when the Vault
+    // public key matches, so after-the-fact backup keys and PIN-migrated slots
+    // are counted and usable.
+    const credMap = new Map();
+    for (const c of header.vault_envelope.credentials || []) {
+      if (c && c.credential_id) credMap.set(c.credential_id, c);
+    }
+    if (keyring && keyring.public_key_b64 === header.vault_envelope.public_key_b64) {
+      for (const c of keyring.credentials || []) {
+        if (c && c.credential_id) credMap.set(c.credential_id, c);
+      }
+    }
+    const n = credMap.size;
+    unlockSummary = `Any enrolled FIDO2 key (${n} key${n === 1 ? "" : "s"}) or Offline Recovery Key`;
+  } else {
+    const keys = (keyring && keyring.credentials) || [];
+    const matched = keys.find((k) => k.credential_id === header.credential_id);
+    const keyName = matched ? matched.name : "Not enrolled on this account";
+    unlockSummary = `Single FIDO2 key (legacy v1) · ${keyName}`;
+  }
+
+  let warn = "";
+  if (mismatch && hasVaultEnv) {
+    warn = `
       <div class="fido-domain-warn">
         <div style="font-weight:600">⚠ RP ID mismatch</div>
-        <div class="small">This archive was created for RP ID <code>${esc(header.rp_id)}</code>, which browsers will not serve from <code>${esc(window.location.hostname)}</code>. Decrypt it offline with the exact USB CLI:</div>
+        <div class="small">Hardware-key WebAuthn requires RP ID <code>${esc(header.rp_id)}</code>. You can still decrypt right here on any domain using your <b>Offline Recovery Key</b> below, or offline via:</div>
         <div class="fido-cli">./scripts/decrypt-fido-archive.py &lt;file&gt;.7z.fido</div>
-      </div>`
-    : "";
+      </div>`;
+  } else if (mismatch) {
+    warn = `
+      <div class="fido-domain-warn">
+        <div style="font-weight:600">⚠ RP ID mismatch</div>
+        <div class="small">This archive was created for RP ID <code>${esc(header.rp_id)}</code>, which browsers will not serve from <code>${esc(window.location.hostname)}</code>. Decrypt it offline with:</div>
+        <div class="fido-cli">./scripts/decrypt-fido-archive.py &lt;file&gt;.7z.fido</div>
+      </div>`;
+  }
 
   return `
     <div class="vault-card" style="margin-top:14px">
@@ -6312,43 +6810,139 @@ function renderFido7zMetaCard(file, header, sec) {
       <div class="fido-meta-grid">
         <div><span class="k">Archive</span><span class="v">${esc(header.filename || "workspace.7z")} <span class="muted">(${fmtBytes(file.size)})</span></span></div>
         <div><span class="k">Created</span><span class="v">${esc(fmtDate(header.created_at))}</span></div>
-        <div><span class="k">Bound FIDO2 Key</span><span class="v">${esc(keyName)} · <span class="mono">${esc(shortCred)}</span></span></div>
+        <div><span class="k">Unlock</span><span class="v">${esc(unlockSummary)}</span></div>
         <div><span class="k">RP ID</span><span class="v mono">${esc(header.rp_id)}</span></div>
         <div><span class="k">Verification</span><span class="v">${esc(uvLabel)}</span></div>
+        <div><span class="k">Credential</span><span class="v mono">${esc(shortCred)}</span></div>
       </div>
       ${warn}
     </div>`;
 }
 
-async function decryptFido7zFile(file, parsed, opts = {}) {
-  const { statusEl, btn, bar } = opts;
+// Shared chunk-decryption + .7z download loop for both hardware-key and
+// Offline Recovery Key decryption paths.
+async function decryptFido7zChunksAndDownload(file, parsed, aesKey, opts) {
+  const { statusEl, bar, errorHint } = opts;
   const setStatus = (msg) => {
     if (statusEl) statusEl.textContent = msg;
   };
   const setProgress = (pct) => {
     if (bar) bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
   };
+  const { header, headerLen, prefixAndHeader } = parsed;
+  const noncePrefix = b64UrlToBuf(header.nonce_prefix);
+  const chunkSize = header.chunk_size;
+  const plainParts = [];
+  const startOffset = 12 + headerLen;
+  const totalCipher = file.size - startOffset;
+  let offset = startOffset;
+  let chunkIndex = 0;
+  let rem = file.size - offset;
+  let plainTotal = 0;
+
+  setProgress(0);
+  setStatus("Decrypting… 0 B");
+  while (rem > 0) {
+    let take;
+    let isFinal;
+    if (rem > chunkSize + 16) {
+      take = chunkSize + 16;
+      isFinal = false;
+    } else if (rem >= 16) {
+      take = rem;
+      isFinal = true;
+    } else {
+      throw new Error("Corrupted or truncated .7z.fido archive.");
+    }
+    const encSlice = new Uint8Array(await file.slice(offset, offset + take).arrayBuffer());
+    const iv = buildNonce(noncePrefix, chunkIndex, isFinal);
+    const ad = chunkIndex === 0 ? prefixAndHeader : new Uint8Array(0);
+    let pt;
+    try {
+      pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: ad, tagLength: 128 }, aesKey, encSlice);
+    } catch (err) {
+      throw new Error(errorHint || "Decryption failed — make sure you used the correct FIDO2 security key or Offline Recovery Key.");
+    }
+    plainParts.push(new Uint8Array(pt));
+    plainTotal += pt.byteLength;
+    offset += take;
+    rem -= take;
+    chunkIndex++;
+    if (totalCipher > 0) setProgress(((offset - startOffset) / totalCipher) * 100);
+    setStatus(`Decrypting… ${fmtBytes(plainTotal)}`);
+  }
+
+  const filename = sanitizeFido7zFilename(header.filename || file.name.replace(/\.fido$/i, "") || "workspace.7z");
+  const blob = new Blob(plainParts, { type: "application/x-7z-compressed" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast("Workspace archive decrypted (.7z)", "ok");
+  closeModal();
+}
+
+async function decryptFido7zFile(file, parsed, opts = {}) {
+  const { statusEl, btn, bar, keyring } = opts;
+  const setStatus = (msg) => {
+    if (statusEl) statusEl.textContent = msg;
+  };
   if (btn) btn.disabled = true;
   try {
     // Header was parsed at file-selection time so nothing awaits before the
     // security-key gesture below.
-    const { header, headerLen, prefixAndHeader } = parsed;
+    const { header } = parsed;
+    const hasVaultEnv = Boolean(
+      header.vault_envelope && header.vault_envelope.sealed_key_b64 && header.vault_envelope.public_key_b64
+    );
 
     const challenge = new Uint8Array(32);
     crypto.getRandomValues(challenge);
 
-    const allowCred = { type: "public-key", id: b64UrlToBuf(header.credential_id) };
-    if (Array.isArray(header.transports) && header.transports.length) allowCred.transports = header.transports;
+    let allowCredentials;
+    let uvPolicy;
+    let prfSaltBuf;
+    let credMap = null;
 
-    setStatus("Touch the FIDO2 security key used to encrypt this archive…");
+    if (hasVaultEnv) {
+      credMap = new Map();
+      for (const c of header.vault_envelope.credentials || []) {
+        if (c && c.credential_id) credMap.set(c.credential_id, c);
+      }
+      if (keyring && keyring.public_key_b64 === header.vault_envelope.public_key_b64) {
+        for (const c of keyring.credentials || []) {
+          if (c && c.credential_id) credMap.set(c.credential_id, c);
+        }
+      }
+      const creds = [...credMap.values()];
+      allowCredentials = creds.map((c) => {
+        const cred = { type: "public-key", id: b64UrlToBuf(c.credential_id) };
+        if (Array.isArray(c.transports) && c.transports.length) cred.transports = c.transports;
+        return cred;
+      });
+      uvPolicy = fido7zUvPolicy(creds);
+      prfSaltBuf = b64LooseToBuf(header.vault_envelope.prf_salt_b64);
+    } else {
+      const allowCred = { type: "public-key", id: b64UrlToBuf(header.credential_id) };
+      if (Array.isArray(header.transports) && header.transports.length) allowCred.transports = header.transports;
+      allowCredentials = [allowCred];
+      uvPolicy = header.uv ? "required" : header.user_verification || "preferred";
+      prfSaltBuf = b64UrlToBuf(header.prf_salt);
+    }
+
+    // IMPORTANT: no await between here and navigator.credentials.get so the
+    // transient user activation survives the browser's WebAuthn prompt.
+    setStatus(hasVaultEnv ? "Touch any enrolled FIDO2 security key…" : "Touch the FIDO2 security key used to encrypt this archive…");
     const assertion = await navigator.credentials.get({
       publicKey: {
         challenge,
         rpId: header.rp_id,
         timeout: 120000,
-        userVerification: header.uv ? "required" : header.user_verification || "preferred",
-        allowCredentials: [allowCred],
-        extensions: { prf: { eval: { first: b64UrlToBuf(header.prf_salt) } } },
+        userVerification: uvPolicy,
+        allowCredentials,
+        extensions: { prf: { eval: { first: prfSaltBuf } } },
       },
     });
     if (!assertion) throw new Error("Security key touch was cancelled.");
@@ -6357,65 +6951,103 @@ async function decryptFido7zFile(file, parsed, opts = {}) {
       throw new Error("Your security key did not return a WebAuthn PRF secret. Use a FIDO2 hardware key with hmac-secret / PRF support.");
     }
 
-    const prfBytes = b64UrlToBuf(prf.output);
-    const aesKey = await deriveFido7zKey(prfBytes, header, "decrypt");
-
-    const noncePrefix = b64UrlToBuf(header.nonce_prefix);
-    const chunkSize = header.chunk_size;
-    const plainParts = [];
-    const startOffset = 12 + headerLen;
-    const totalCipher = file.size - startOffset;
-    let offset = startOffset;
-    let chunkIndex = 0;
-    let rem = file.size - offset;
-    let plainTotal = 0;
-
-    setProgress(0);
-    setStatus("Decrypting… 0 B");
-    while (rem > 0) {
-      let take;
-      let isFinal;
-      if (rem > chunkSize + 16) {
-        take = chunkSize + 16;
-        isFinal = false;
-      } else if (rem >= 16) {
-        take = rem;
-        isFinal = true;
-      } else {
-        throw new Error("Corrupted or truncated .7z.fido archive.");
+    let aesKey;
+    if (hasVaultEnv) {
+      const touchedCredId = bufToB64Url(assertion.rawId);
+      const slot = credMap.get(touchedCredId);
+      if (!slot || !slot.wrapped_key) {
+        throw new Error("This security key is not enrolled to decrypt this archive.");
       }
-      const encSlice = new Uint8Array(await file.slice(offset, offset + take).arrayBuffer());
-      const iv = buildNonce(noncePrefix, chunkIndex, isFinal);
-      const ad = chunkIndex === 0 ? prefixAndHeader : new Uint8Array(0);
-      let pt;
-      try {
-        pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: ad, tagLength: 128 }, aesKey, encSlice);
-      } catch (err) {
-        throw new Error("Decryption failed — make sure you touched the exact FIDO2 security key used to encrypt this archive.");
-      }
-      plainParts.push(new Uint8Array(pt));
-      plainTotal += pt.byteLength;
-      offset += take;
-      rem -= take;
-      chunkIndex++;
-      if (totalCipher > 0) setProgress(((offset - startOffset) / totalCipher) * 100);
-      setStatus(`Decrypting… ${fmtBytes(plainTotal)}`);
+      const prfBytes = b64UrlToBuf(prf.output);
+      const vaultPriv = await unwrapVaultPrivWithPRF(header.vault_envelope.user, touchedCredId, prfBytes, slot.wrapped_key);
+      prfBytes.fill(0);
+      const archiveKeyBytes = await unsealFido7zArchiveKeyWithVaultPriv(
+        vaultPriv,
+        header.vault_envelope.public_key_b64,
+        header.rp_id,
+        header.vault_envelope.sealed_key_b64
+      );
+      vaultPriv.fill(0);
+      aesKey = await importAesGcmKey(archiveKeyBytes, "decrypt");
+      archiveKeyBytes.fill(0);
+    } else {
+      const prfBytes = b64UrlToBuf(prf.output);
+      aesKey = await deriveFido7zKey(prfBytes, header, "decrypt");
     }
 
-    const filename = sanitizeFido7zFilename(header.filename || file.name.replace(/\.fido$/i, "") || "workspace.7z");
-    const blob = new Blob(plainParts, { type: "application/x-7z-compressed" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    toast("Workspace archive decrypted (.7z)", "ok");
-    closeModal();
+    await decryptFido7zChunksAndDownload(file, parsed, aesKey, {
+      statusEl,
+      bar,
+      errorHint: hasVaultEnv
+        ? "Decryption failed — make sure you touched an enrolled FIDO2 security key."
+        : "Decryption failed — make sure you touched the exact FIDO2 security key used to encrypt this archive.",
+    });
   } catch (e) {
     const msg =
       e && e.name === "NotAllowedError"
         ? "Browser blocked the security key prompt — click again and touch your key promptly."
+        : e.message || String(e);
+    setStatus(msg);
+    toast(msg, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function decryptFido7zWithRecoveryKey(file, parsed, opts = {}) {
+  const { statusEl, btn, bar, keyring, recoveryKey } = opts;
+  const setStatus = (msg) => {
+    if (statusEl) statusEl.textContent = msg;
+  };
+  if (btn) btn.disabled = true;
+  try {
+    const { header } = parsed;
+    const env = header.vault_envelope;
+    if (!env || !env.sealed_key_b64 || !env.public_key_b64) {
+      throw new Error("This archive has no Offline Recovery Key slot (legacy single-key archive).");
+    }
+    const rk = String(recoveryKey || "").trim();
+    if (!rk) throw new Error("Enter your Offline Recovery Key.");
+
+    setStatus("Decrypting with Offline Recovery Key…");
+    // Try the archive's stored recovery slot first, then (when the Vault public
+    // key still matches) the keyring's current slot — this supports a recovery
+    // key that was rotated after the archive was created.
+    const user = env.user || (keyring && keyring.user) || "";
+    const attempts = [];
+    if (env.recovery_wrapped_key && env.recovery_salt_b64) {
+      attempts.push({ salt: env.recovery_salt_b64, wrapped: env.recovery_wrapped_key, iter: env.pbkdf2_iter });
+    }
+    if (keyring && keyring.public_key_b64 === env.public_key_b64 && keyring.recovery_wrapped_key) {
+      attempts.push({ salt: keyring.recovery_salt_b64, wrapped: keyring.recovery_wrapped_key, iter: keyring.pbkdf2_iter });
+    }
+    if (!attempts.length) throw new Error("No Offline Recovery Key slot is available for this archive.");
+
+    let vaultPriv = null;
+    for (const a of attempts) {
+      try {
+        vaultPriv = await unwrapVaultPrivWithRecovery(user, rk, a.salt, a.wrapped, a.iter);
+        break;
+      } catch {
+        /* try the next slot */
+      }
+    }
+    if (!vaultPriv) throw new Error("Invalid Offline Recovery Key for this archive.");
+
+    const archiveKeyBytes = await unsealFido7zArchiveKeyWithVaultPriv(vaultPriv, env.public_key_b64, header.rp_id, env.sealed_key_b64);
+    vaultPriv.fill(0);
+    const aesKey = await importAesGcmKey(archiveKeyBytes, "decrypt");
+    archiveKeyBytes.fill(0);
+
+    await decryptFido7zChunksAndDownload(file, parsed, aesKey, {
+      statusEl,
+      bar,
+      errorHint: "Decryption failed — make sure you used the correct Offline Recovery Key.",
+    });
+  } catch (e) {
+    const msg =
+      e && e.name === "NotAllowedError"
+        ? "Browser blocked the recovery key action — try again."
         : e.message || String(e);
     setStatus(msg);
     toast(msg, "error");
@@ -6436,6 +7068,9 @@ async function refreshPods() {
       for (const b of p.bots || []) {
         applyBotState(b.id, b.state, b.current_activity, b.state_seq);
       }
+    }
+    for (const p of state.pods) {
+      if (isPodLocked(p)) purgeLockedPodClientState(p.id);
     }
   } catch (e) {
     toast(e.message, "error");
@@ -6462,6 +7097,16 @@ async function refreshPods() {
 }
 
 async function loadThread(botId, opts = {}) {
+  const pod = findPodForBot(botId);
+  if (pod && isPodLocked(pod)) {
+    // Locked encrypted Pod: never fetch (it would 423) and never keep plaintext.
+    purgeLockedPodClientState(pod.id);
+    if (botId === state.selectedBotId) {
+      state.mountedBotId = null;
+      renderMain();
+    }
+    return;
+  }
   const thread = getThread(botId);
   if (thread.loading) return;
   thread.loading = true;
@@ -6518,6 +7163,22 @@ async function loadThread(botId, opts = {}) {
       }
     }
   } catch (e) {
+    if (e && (e.status === 423 || /locked/i.test(String(e.message || "")))) {
+      if (pod) {
+        pod.locked = true;
+        if (pod.vm_status) {
+          pod.vm_status.locked = true;
+          pod.vm_status.state = "locked";
+        }
+        purgeLockedPodClientState(pod.id);
+        renderSidebar();
+        if (botId === state.selectedBotId) {
+          state.mountedBotId = null;
+          renderMain();
+        }
+        return; // normal locked state is not an error to toast
+      }
+    }
     toast(e.message, "error");
   } finally {
     thread.loading = false;
@@ -8740,6 +9401,7 @@ function handleMessageCreated(ev) {
   const botId = ev.bot_id;
   const msg = ev.payload;
   if (!botId || !msg) return;
+  if (ssePodLocked(ev)) return;
   const thread = getThread(botId);
   if (!thread.messages.some((m) => m.seq === msg.seq)) thread.messages.push(msg);
   thread.messages.sort((a, b) => a.seq - b.seq);
@@ -8777,6 +9439,7 @@ function smartScroll() {
 function handleTokenDelta(ev) {
   const botId = ev.bot_id;
   if (!botId) return;
+  if (ssePodLocked(ev)) return;
   const p = ev.payload || {};
   const delta = p.delta ?? p.content_delta ?? p.content ?? "";
   if (!delta) return;
@@ -8806,6 +9469,7 @@ function handleTokenDelta(ev) {
 function handleReasoningDelta(ev) {
   const botId = ev.bot_id;
   if (!botId) return;
+  if (ssePodLocked(ev)) return;
   const p = ev.payload || {};
   const delta = p.delta ?? p.reasoning_delta ?? p.reasoning ?? "";
   if (!delta) return;
@@ -8854,6 +9518,17 @@ function handlePodVMStatus(ev) {
     const nowLocked = isPodLocked(pod);
     renderSidebar();
 
+    // Scrub chat state while locked, and drop the chat log + composer if the
+    // selected bot lives in this Pod.
+    if (nowLocked) {
+      purgeLockedPodClientState(podId);
+      const lockedSelPod = selectedPod();
+      if (lockedSelPod && lockedSelPod.id === podId && selectedBot()) {
+        state.mountedBotId = null;
+        renderMain();
+      }
+    }
+
     // Forceful close of a live terminal when an encrypted Pod locks.
     if (nowLocked && !prevLocked) {
       const ctrl = getTerminalCtrl(podId);
@@ -8893,6 +9568,7 @@ function handleCheckpointCreated(ev) {
   const botId = ev.bot_id;
   const cp = ev.payload;
   if (!botId || !cp) return;
+  if (ssePodLocked(ev)) return;
   const thread = getThread(botId);
   if (!thread.checkpoints.some((c) => c.id === cp.id)) thread.checkpoints.push(cp);
   if (state.selectedBotId === botId) updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });

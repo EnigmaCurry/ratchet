@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -55,6 +56,7 @@ func main() {
 		log.Fatalf("ratchet: init sandbox manager (%s): %v", cfg.DockerHost, err)
 	}
 	sb.SetKeyring(vt)
+	st.SetKeyring(vt)
 
 	llmClient := llm.NewClient(
 		cfg.LLMBaseURL,
@@ -68,6 +70,10 @@ func main() {
 	fetcher := web.NewFetcher(cfg.AllowPrivateFetch)
 	skillMgr := skills.NewManager(cfg.GlobalSkillsDir, st, sb)
 	blobStore := compaction.NewBlobStore(cfg.BlobsDir, cfg.BlobSpillBytes)
+	blobStore.SetKeyring(func(ctx context.Context, podID string) (bool, error) {
+		p, err := st.GetPod(ctx, podID)
+		return p.Encrypted, err
+	}, vt)
 	compactor := compaction.NewCompactor(st, llmClient, cfg.CompactHighPct, cfg.CompactLowPct, cfg.DefaultContextTokens)
 	hub := actor.NewEventHub()
 	logBuf := actor.NewLogBuffer(200, hub)
@@ -90,6 +96,7 @@ func main() {
 			locked, _ := vt.PodLockState(pod)
 			return locked
 		},
+		PeekPodDEK: vt.PeekPodDEK,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -236,6 +243,8 @@ func runVaultReset(args []string) int {
 			if sb != nil {
 				_ = sb.RemovePodResources(ctx, p, true)
 			}
+			_ = os.RemoveAll(filepath.Join(cfg.BlobsDir, p.ID))
+			_ = os.RemoveAll(filepath.Join(cfg.DataDir, "media", p.ID))
 			if derr := st.DeletePod(ctx, p.ID); derr != nil {
 				fmt.Fprintf(os.Stderr, "ratchet vault-reset: delete pod %s: %v\n", p.Slug, derr)
 				return 1

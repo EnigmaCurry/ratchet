@@ -3236,3 +3236,258 @@ func TestPodTerminalWebSocketEndToEnd(t *testing.T) {
 		}
 	})
 }
+
+func TestEncryptedPodChatMediaAndLockIsolation(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	vt := vault.New()
+	dek, _ := vault.GenerateDEK()
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{
+		Slug:            "secret",
+		DisplayName:     "Secret",
+		Encrypted:       true,
+		EncryptedDEK:    "sealed-dek",
+		AutoLockSeconds: 43200,
+	})
+	if err != nil {
+		t.Fatalf("create pod: %v", err)
+	}
+	vt.UnlockPodWithDEK(pod, dek)
+	bot, err := st.CreateBot(context.Background(), model.Bot{PodID: pod.ID, Name: "agent", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("create bot: %v", err)
+	}
+
+	cfg := config.Config{
+		AuthUserHeader: "X-Forwarded-User",
+		DataDir:        filepath.Join(tmp, "data"),
+		BlobsDir:       filepath.Join(tmp, "blobs"),
+	}
+	sb := newFakeSandbox()
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Vault:           vt,
+		Actor:           &fakeActor{st: st},
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+
+	doJSON := func(method, path string, body any) *httptest.ResponseRecorder {
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, r)
+		req.Header.Set("X-Forwarded-User", "ryan@example.com")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Post a message (encrypted at rest, plaintext returned).
+	rec := doJSON(http.MethodPost, "/api/bots/"+bot.ID+"/messages", model.SendMessageRequest{Content: "hello secret world"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("post message: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Upload an image (sealed at rest, plaintext pushed to sandbox path).
+	imgBytes := []byte("RAW-IMAGE-BYTES-SECRET")
+	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(imgBytes)
+	rec = doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/media", model.UploadMediaRequest{Filename: "sketch.png", DataURL: dataURL})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload media: %d %s", rec.Code, rec.Body.String())
+	}
+	var upload model.UploadMediaResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &upload)
+	if upload.Filename == "" {
+		t.Fatalf("upload response missing filename: %s", rec.Body.String())
+	}
+
+	// GET messages returns plaintext.
+	rec = doJSON(http.MethodGet, "/api/bots/"+bot.ID+"/messages", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get messages: %d %s", rec.Code, rec.Body.String())
+	}
+	var thread model.ThreadResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &thread)
+	if len(thread.Messages) != 1 || thread.Messages[0].Content != "hello secret world" {
+		t.Fatalf("get messages plaintext mismatch: %+v", thread.Messages)
+	}
+
+	// GET media returns decrypted bytes with no-store cache control.
+	rec = doJSON(http.MethodGet, "/api/pods/"+pod.ID+"/media/"+upload.Filename, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get media: %d %s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "private, no-store" {
+		t.Fatalf("Cache-Control = %q, want private, no-store", cc)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), imgBytes) {
+		t.Fatalf("get media returned wrong bytes")
+	}
+
+	// Raw media file on disk is sealed.
+	raw, err := os.ReadFile(filepath.Join(cfg.DataDir, "media", pod.ID, upload.Filename))
+	if err != nil {
+		t.Fatalf("read raw media: %v", err)
+	}
+	if !vault.IsEncryptedPodBytes(raw) {
+		t.Fatal("expected RPODENC magic on stored media file")
+	}
+	if bytes.Contains(raw, imgBytes) {
+		t.Fatal("stored media leaks plaintext")
+	}
+
+	// Lock the Pod and assert every chat/media surface fails closed with 423.
+	rec = doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/lock", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("lock pod: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodGet, "/api/bots/" + bot.ID + "/messages", nil},
+		{http.MethodPost, "/api/bots/" + bot.ID + "/messages", model.SendMessageRequest{Content: "locked"}},
+		{http.MethodPost, "/api/bots/" + bot.ID + "/interview-reply", model.InterviewReplyRequest{}},
+		{http.MethodPost, "/api/bots/" + bot.ID + "/compact", nil},
+		{http.MethodGet, "/api/bots/" + bot.ID + "/schedules", nil},
+		{http.MethodGet, "/api/pods/" + pod.ID + "/media/" + upload.Filename, nil},
+		{http.MethodPost, "/api/pods/" + pod.ID + "/media", model.UploadMediaRequest{Filename: "x.png", DataURL: dataURL}},
+	} {
+		r := doJSON(tc.method, tc.path, tc.body)
+		if r.Code != http.StatusLocked {
+			t.Fatalf("%s %s while locked = %d, want 423 (body=%s)", tc.method, tc.path, r.Code, r.Body.String())
+		}
+	}
+
+	// Unlock (directly via the keyring) -> chat + media decrypt again.
+	vt.UnlockPodWithDEK(pod, dek)
+	rec = doJSON(http.MethodGet, "/api/bots/"+bot.ID+"/messages", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get messages after unlock: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &thread)
+	if len(thread.Messages) != 1 || thread.Messages[0].Content != "hello secret world" {
+		t.Fatalf("get messages after unlock plaintext mismatch: %+v", thread.Messages)
+	}
+	rec = doJSON(http.MethodGet, "/api/pods/"+pod.ID+"/media/"+upload.Filename, nil)
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), imgBytes) {
+		t.Fatalf("get media after unlock: %d", rec.Code)
+	}
+
+	// Delete-cleanup: deleting an (unencrypted) Pod removes its media + blobs dirs.
+	plainPod, err := st.CreatePod(context.Background(), model.Pod{Slug: "plain", DisplayName: "Plain"})
+	if err != nil {
+		t.Fatalf("create plain pod: %v", err)
+	}
+	_ = os.MkdirAll(filepath.Join(cfg.DataDir, "media", plainPod.ID), 0o755)
+	_ = os.WriteFile(filepath.Join(cfg.DataDir, "media", plainPod.ID, "x.png"), []byte("x"), 0o644)
+	_ = os.MkdirAll(filepath.Join(cfg.BlobsDir, plainPod.ID), 0o755)
+	_ = os.WriteFile(filepath.Join(cfg.BlobsDir, plainPod.ID, "y.txt"), []byte("y"), 0o644)
+
+	rec = doJSON(http.MethodDelete, "/api/pods/"+plainPod.ID, nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete plain pod: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "media", plainPod.ID)); !os.IsNotExist(err) {
+		t.Fatalf("media dir not removed after pod delete (err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.BlobsDir, plainPod.ID)); !os.IsNotExist(err) {
+		t.Fatalf("blobs dir not removed after pod delete (err=%v)", err)
+	}
+}
+
+func TestArchiveKeyringEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	const user = "ryan@rymcg.tech"
+	if err := st.SaveVaultConfig(context.Background(), model.VaultConfig{
+		User:               user,
+		PublicKeyB64:       "pub-key-b64",
+		PRFSaltB64:         "prf-salt-b64",
+		RecoverySaltB64:    "rec-salt-b64",
+		RecoveryWrappedKey: "rec-wrapped-key",
+	}); err != nil {
+		t.Fatalf("SaveVaultConfig: %v", err)
+	}
+	if _, err := st.CreateWebAuthnCredential(context.Background(), model.WebAuthnCredential{
+		User:             user,
+		Name:             "YubiKey 5",
+		CredentialIDB64:  "cred-abc-123",
+		PublicKeyAlg:     -7,
+		PublicKeyB64:     "pkix-b64",
+		PRFSaltB64:       "prf-salt-b64",
+		WrappedKey:       "prf-wrapped-vault-key",
+		UserVerification: "required",
+		Transports:       []string{"usb", "nfc"},
+	}); err != nil {
+		t.Fatalf("CreateWebAuthnCredential: %v", err)
+	}
+
+	cfg := config.Config{
+		AuthUserHeader: "X-Forwarded-User",
+		WebAuthnRPID:   "ratchet.example.com",
+	}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         newFakeSandbox(),
+		Vault:           vault.New(),
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/security/archive-keyring", nil)
+	req.Header.Set("X-Forwarded-User", user)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("archive-keyring expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "private, no-store" {
+		t.Fatalf("Cache-Control = %q, want %q", cc, "private, no-store")
+	}
+
+	var resp model.ArchiveKeyringResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode archive-keyring: %v", err)
+	}
+	if !resp.VaultInitialized || resp.User != user || resp.RPID != cfg.WebAuthnRPID {
+		t.Fatalf("unexpected keyring meta: %+v", resp)
+	}
+	if resp.PublicKeyB64 != "pub-key-b64" || resp.PRFSaltB64 != "prf-salt-b64" {
+		t.Fatalf("unexpected keyring pub/salt: %+v", resp)
+	}
+	if resp.RecoverySaltB64 != "rec-salt-b64" || resp.RecoveryWrappedKey != "rec-wrapped-key" {
+		t.Fatalf("unexpected recovery slot: %+v", resp)
+	}
+	if resp.PBKDF2Iter != 100000 {
+		t.Fatalf("pbkdf2_iter = %d, want 100000", resp.PBKDF2Iter)
+	}
+	if len(resp.Credentials) != 1 {
+		t.Fatalf("credentials = %d, want 1", len(resp.Credentials))
+	}
+	c := resp.Credentials[0]
+	if c.CredentialIDB64 != "cred-abc-123" || c.WrappedKey != "prf-wrapped-vault-key" || c.UserVerification != "required" {
+		t.Fatalf("unexpected credential: %+v", c)
+	}
+	if len(c.Transports) != 2 || c.Transports[0] != "usb" || c.Transports[1] != "nfc" {
+		t.Fatalf("unexpected transports: %+v", c.Transports)
+	}
+}

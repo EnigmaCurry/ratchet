@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 // messageSelect joins pods for SenderPodSlug. SenderPodID/SenderPodSlug are
@@ -15,6 +16,12 @@ const messageSelect = `SELECT m.seq, m.bot_id, m.pod_id, m.role, m.event_type, m
 FROM messages m LEFT JOIN pods p ON p.id = m.sender_pod_id `
 
 func scanMessage(sc rowScanner, m *model.Message) error {
+	return scanMessageWithDEK(sc, m, nil, "")
+}
+
+// scanMessageWithDEK scans a message row and, when dek is non-nil, decrypts the
+// sealed content/reasoning/tool_calls columns before unmarshaling tool calls.
+func scanMessageWithDEK(sc rowScanner, m *model.Message, dek []byte, podID string) error {
 	var senderPodID, senderPodSlug sql.NullString
 	var toolCallsJSON string
 	var createdAt int64
@@ -25,6 +32,20 @@ func scanMessage(sc rowScanner, m *model.Message) error {
 	); err != nil {
 		return err
 	}
+	if dek != nil {
+		var err error
+		if m.Content, err = vault.OpenPodText(dek, podID, "messages.content", m.Content); err != nil {
+			return err
+		}
+		if m.ReasoningContent, err = vault.OpenPodText(dek, podID, "messages.reasoning", m.ReasoningContent); err != nil {
+			return err
+		}
+		if vault.IsEncryptedPodText(toolCallsJSON) {
+			if toolCallsJSON, err = vault.OpenPodText(dek, podID, "messages.tool_calls", toolCallsJSON); err != nil {
+				return err
+			}
+		}
+	}
 	m.SenderPodID = senderPodID.String
 	m.SenderPodSlug = senderPodSlug.String
 	m.ToolCalls = unmarshalToolCalls(toolCallsJSON)
@@ -32,7 +53,7 @@ func scanMessage(sc rowScanner, m *model.Message) error {
 	return nil
 }
 
-func (s *SQLiteStore) queryMessages(ctx context.Context, query string, args ...any) ([]model.Message, error) {
+func (s *SQLiteStore) queryMessages(ctx context.Context, dek []byte, podID, query string, args ...any) ([]model.Message, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -41,7 +62,7 @@ func (s *SQLiteStore) queryMessages(ctx context.Context, query string, args ...a
 	msgs := []model.Message{}
 	for rows.Next() {
 		var m model.Message
-		if err := scanMessage(rows, &m); err != nil {
+		if err := scanMessageWithDEK(rows, &m, dek, podID); err != nil {
 			return nil, err
 		}
 		msgs = append(msgs, m)
@@ -49,31 +70,68 @@ func (s *SQLiteStore) queryMessages(ctx context.Context, query string, args ...a
 	return msgs, rows.Err()
 }
 
-// AppendMessage inserts a message, returning it with its assigned seq.
+// AppendMessage inserts a message, returning it with its assigned seq. For
+// encrypted Pods the SQLite row holds ciphertext while the returned Message
+// keeps its plaintext fields so in-turn callers see the original content.
 func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (model.Message, error) {
 	if msg.BotID == "" {
 		return model.Message{}, fmt.Errorf("store: message bot_id must not be empty")
 	}
+	var encrypted bool
 	if msg.PodID == "" {
-		var podID string
-		err := s.db.QueryRowContext(ctx, `SELECT pod_id FROM bots WHERE id = ?`, msg.BotID).Scan(&podID)
+		podID, enc, err := s.botPodEncryption(ctx, msg.BotID)
 		if err != nil {
-			if err == sql.ErrNoRows {
+			if err == ErrNotFound {
 				return model.Message{}, fmt.Errorf("store: bot %q not found", msg.BotID)
 			}
 			return model.Message{}, err
 		}
 		msg.PodID = podID
+		encrypted = enc
+	} else {
+		enc, err := s.podEncrypted(ctx, msg.PodID)
+		if err != nil {
+			if err == ErrNotFound {
+				return model.Message{}, fmt.Errorf("store: pod %q not found", msg.PodID)
+			}
+			return model.Message{}, err
+		}
+		encrypted = enc
 	}
 	if msg.CreatedAt.IsZero() {
 		msg.CreatedAt = nowUTC()
+	}
+
+	encFlag, dek, err := s.resolveDEK(msg.PodID, encrypted)
+	if err != nil {
+		return model.Message{}, err
+	}
+	defer vault.ZeroBytes(dek)
+
+	content := msg.Content
+	reasoning := msg.ReasoningContent
+	toolCallsJSON := marshalToolCalls(msg.ToolCalls)
+	if encFlag {
+		if content, err = vault.SealPodText(dek, msg.PodID, "messages.content", content); err != nil {
+			return model.Message{}, err
+		}
+		if reasoning, err = vault.SealPodText(dek, msg.PodID, "messages.reasoning", reasoning); err != nil {
+			return model.Message{}, err
+		}
+		if len(msg.ToolCalls) > 0 {
+			if toolCallsJSON, err = vault.SealPodText(dek, msg.PodID, "messages.tool_calls", toolCallsJSON); err != nil {
+				return model.Message{}, err
+			}
+		} else {
+			toolCallsJSON = "[]"
+		}
 	}
 
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO messages (bot_id, pod_id, role, event_type, sender, sender_pod_id, chain_id, hop_count, content, reasoning_content, tool_calls_json, tool_call_id, blob_id, token_estimate, created_at)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		msg.BotID, msg.PodID, msg.Role, msg.EventType, msg.Sender, nullableString(msg.SenderPodID),
-		msg.ChainID, msg.HopCount, msg.Content, msg.ReasoningContent, marshalToolCalls(msg.ToolCalls),
+		msg.ChainID, msg.HopCount, content, reasoning, toolCallsJSON,
 		msg.ToolCallID, msg.BlobID, msg.TokenEstimate, toNanos(msg.CreatedAt),
 	)
 	if err != nil {
@@ -94,6 +152,20 @@ func (s *SQLiteStore) ListMessages(ctx context.Context, botID string, beforeSeq 
 	if limit <= 0 {
 		return []model.Message{}, nil
 	}
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			return []model.Message{}, nil
+		}
+		return nil, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+	_ = encFlag
+
 	var query string
 	var args []any
 	if beforeSeq <= 0 {
@@ -103,7 +175,7 @@ func (s *SQLiteStore) ListMessages(ctx context.Context, botID string, beforeSeq 
 		query = messageSelect + `WHERE m.bot_id = ? AND m.seq < ? ORDER BY m.seq DESC LIMIT ?`
 		args = []any{botID, beforeSeq, limit}
 	}
-	msgs, err := s.queryMessages(ctx, query, args...)
+	msgs, err := s.queryMessages(ctx, dek, podID, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -113,7 +185,20 @@ func (s *SQLiteStore) ListMessages(ctx context.Context, botID string, beforeSeq 
 
 // ListMessagesAfterSeq returns all messages with seq > afterSeq, ascending.
 func (s *SQLiteStore) ListMessagesAfterSeq(ctx context.Context, botID string, afterSeq int64) ([]model.Message, error) {
-	return s.queryMessages(ctx, messageSelect+`WHERE m.bot_id = ? AND m.seq > ? ORDER BY m.seq ASC`, botID, afterSeq)
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			return []model.Message{}, nil
+		}
+		return nil, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+	_ = encFlag
+	return s.queryMessages(ctx, dek, podID, messageSelect+`WHERE m.bot_id = ? AND m.seq > ? ORDER BY m.seq ASC`, botID, afterSeq)
 }
 
 // ListMessagesRange returns messages with seq >= startSeq, ascending, up to limit.
@@ -121,27 +206,76 @@ func (s *SQLiteStore) ListMessagesRange(ctx context.Context, botID string, start
 	if limit <= 0 {
 		return []model.Message{}, nil
 	}
-	return s.queryMessages(ctx, messageSelect+`WHERE m.bot_id = ? AND m.seq >= ? ORDER BY m.seq ASC LIMIT ?`, botID, startSeq, limit)
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			return []model.Message{}, nil
+		}
+		return nil, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+	_ = encFlag
+	return s.queryMessages(ctx, dek, podID, messageSelect+`WHERE m.bot_id = ? AND m.seq >= ? ORDER BY m.seq ASC LIMIT ?`, botID, startSeq, limit)
 }
 
 // SearchMessagesFTS runs an FTS5 match over a bot's messages, strictly scoped
 // to botID. User punctuation is quoted into literal phrase tokens so it can
-// never produce an FTS5 syntax error.
+// never produce an FTS5 syntax error. For encrypted Pods (whose content is never
+// indexed in FTS) it decrypts and matches in-memory instead.
 func (s *SQLiteStore) SearchMessagesFTS(ctx context.Context, botID, query string, limit int) ([]model.Message, error) {
 	if limit <= 0 {
 		return []model.Message{}, nil
 	}
-	match := sanitizeFTS5Query(query)
-	if match == "" {
-		return []model.Message{}, nil
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			return []model.Message{}, nil
+		}
+		return nil, err
 	}
-	const q = `SELECT m.seq, m.bot_id, m.pod_id, m.role, m.event_type, m.sender, m.sender_pod_id, m.chain_id, m.hop_count, m.content, m.reasoning_content, m.tool_calls_json, m.tool_call_id, m.blob_id, m.token_estimate, m.created_at, p.slug
+	if !encrypted {
+		match := sanitizeFTS5Query(query)
+		if match == "" {
+			return []model.Message{}, nil
+		}
+		const q = `SELECT m.seq, m.bot_id, m.pod_id, m.role, m.event_type, m.sender, m.sender_pod_id, m.chain_id, m.hop_count, m.content, m.reasoning_content, m.tool_calls_json, m.tool_call_id, m.blob_id, m.token_estimate, m.created_at, p.slug
 FROM messages_fts f
 JOIN messages m ON m.seq = f.rowid
 LEFT JOIN pods p ON p.id = m.sender_pod_id
 WHERE f.messages_fts MATCH ? AND f.bot_id = ?
 ORDER BY m.seq DESC LIMIT ?`
-	return s.queryMessages(ctx, q, match, botID, limit)
+		return s.queryMessages(ctx, nil, "", q, match, botID, limit)
+	}
+
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+	_ = encFlag
+
+	tokens := searchTokens(query)
+	if len(tokens) == 0 {
+		return []model.Message{}, nil
+	}
+	msgs, err := s.queryMessages(ctx, dek, podID, messageSelect+`WHERE m.bot_id = ? ORDER BY m.seq DESC`, botID)
+	if err != nil {
+		return nil, err
+	}
+	results := []model.Message{}
+	for _, m := range msgs {
+		if containsAllTokens(strings.ToLower(m.Content), tokens) {
+			results = append(results, m)
+			if len(results) == limit {
+				break
+			}
+		}
+	}
+	return results, nil
 }
 
 func reverse(msgs []model.Message) {
@@ -173,4 +307,26 @@ func hasAlnum(s string) bool {
 		}
 	}
 	return false
+}
+
+// searchTokens lowercases the alphanumeric tokens of a user query, mirroring
+// sanitizeFTS5Query's token splitting for the encrypted in-memory search path.
+func searchTokens(query string) []string {
+	tokens := []string{}
+	for _, f := range strings.Fields(query) {
+		if !hasAlnum(f) {
+			continue
+		}
+		tokens = append(tokens, strings.ToLower(f))
+	}
+	return tokens
+}
+
+func containsAllTokens(lowerContent string, tokens []string) bool {
+	for _, t := range tokens {
+		if !strings.Contains(lowerContent, t) {
+			return false
+		}
+	}
+	return true
 }

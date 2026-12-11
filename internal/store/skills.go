@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 const skillSourceColumns = `id, scope, pod_id, name, repo_url, ref, local_path, updated_at`
@@ -115,9 +116,28 @@ func (s *SQLiteStore) DeleteSkillSource(ctx context.Context, id string) error {
 	return nil
 }
 
-// SaveCachedMemory upserts a bot's pinned MEMORY.md cache.
+// SaveCachedMemory upserts a bot's pinned MEMORY.md cache. The cache tables
+// have no FK to bots/pods, so a missing bot is treated as unencrypted.
 func (s *SQLiteStore) SaveCachedMemory(ctx context.Context, botID, content string) error {
-	_, err := s.db.ExecContext(ctx,
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			encrypted = false
+		} else {
+			return err
+		}
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return err
+	}
+	defer vault.ZeroBytes(dek)
+	if encFlag {
+		if content, err = vault.SealPodText(dek, podID, "memory.content", content); err != nil {
+			return err
+		}
+	}
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO cached_bot_memory (bot_id, content, updated_at) VALUES (?,?,?)
 		 ON CONFLICT(bot_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`,
 		botID, content, toNanos(nowUTC()),
@@ -127,36 +147,94 @@ func (s *SQLiteStore) SaveCachedMemory(ctx context.Context, botID, content strin
 
 // GetCachedMemory returns a bot's cached MEMORY.md (empty on miss).
 func (s *SQLiteStore) GetCachedMemory(ctx context.Context, botID string) (string, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			encrypted = false
+		} else {
+			return "", err
+		}
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return "", err
+	}
+	defer vault.ZeroBytes(dek)
+
 	var content string
-	err := s.db.QueryRowContext(ctx, `SELECT content FROM cached_bot_memory WHERE bot_id = ?`, botID).Scan(&content)
+	err = s.db.QueryRowContext(ctx, `SELECT content FROM cached_bot_memory WHERE bot_id = ?`, botID).Scan(&content)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
+	if encFlag {
+		if content, err = vault.OpenPodText(dek, podID, "memory.content", content); err != nil {
+			return "", err
+		}
+	}
 	return content, nil
 }
 
 // SaveCachedPodSkills upserts a bot's resolved skills cache.
 func (s *SQLiteStore) SaveCachedPodSkills(ctx context.Context, podID, botName string, skills []model.SkillMeta) error {
-	_, err := s.db.ExecContext(ctx,
+	encrypted, err := s.podEncrypted(ctx, podID)
+	if err != nil {
+		if err == ErrNotFound {
+			encrypted = false
+		} else {
+			return err
+		}
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return err
+	}
+	defer vault.ZeroBytes(dek)
+
+	skillsJSON := marshalSkills(skills)
+	if encFlag {
+		if skillsJSON, err = vault.SealPodText(dek, podID, "skills.cache", skillsJSON); err != nil {
+			return err
+		}
+	}
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO cached_pod_skills (pod_id, bot_name, skills_json, updated_at) VALUES (?,?,?,?)
 		 ON CONFLICT(pod_id, bot_name) DO UPDATE SET skills_json = excluded.skills_json, updated_at = excluded.updated_at`,
-		podID, botName, marshalSkills(skills), toNanos(nowUTC()),
+		podID, botName, skillsJSON, toNanos(nowUTC()),
 	)
 	return err
 }
 
 // GetCachedPodSkills returns a bot's cached resolved skills (empty slice on miss).
 func (s *SQLiteStore) GetCachedPodSkills(ctx context.Context, podID, botName string) ([]model.SkillMeta, error) {
+	encrypted, err := s.podEncrypted(ctx, podID)
+	if err != nil {
+		if err == ErrNotFound {
+			encrypted = false
+		} else {
+			return nil, err
+		}
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+
 	var skillsJSON string
-	err := s.db.QueryRowContext(ctx, `SELECT skills_json FROM cached_pod_skills WHERE pod_id = ? AND bot_name = ?`, podID, botName).Scan(&skillsJSON)
+	err = s.db.QueryRowContext(ctx, `SELECT skills_json FROM cached_pod_skills WHERE pod_id = ? AND bot_name = ?`, podID, botName).Scan(&skillsJSON)
 	if err == sql.ErrNoRows {
 		return []model.SkillMeta{}, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if encFlag && vault.IsEncryptedPodText(skillsJSON) {
+		if skillsJSON, err = vault.OpenPodText(dek, podID, "skills.cache", skillsJSON); err != nil {
+			return nil, err
+		}
 	}
 	return unmarshalSkills(skillsJSON), nil
 }

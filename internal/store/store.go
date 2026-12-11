@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -10,9 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 	"github.com/google/uuid"
 
 	_ "modernc.org/sqlite"
@@ -25,6 +28,9 @@ var ErrNotFound = errors.New("store: not found")
 type SQLiteStore struct {
 	db               *sql.DB
 	activePrivileged map[string]bool // latched once at startup; immutable after Open
+
+	krMu    sync.RWMutex
+	keyring model.PodKeyring
 }
 
 // Open opens (creating if necessary) the SQLite database at dbPath, applies the
@@ -79,6 +85,84 @@ func Open(dbPath string) (*SQLiteStore, error) {
 // Close closes the underlying database handle.
 func (s *SQLiteStore) Close() error { return s.db.Close() }
 
+// SetKeyring wires the in-memory Vault keyring used to seal/open Pod content at
+// rest. A nil keyring means encrypted Pods fail closed (model.ErrPodLocked).
+func (s *SQLiteStore) SetKeyring(kr model.PodKeyring) {
+	s.krMu.Lock()
+	defer s.krMu.Unlock()
+	s.keyring = kr
+}
+
+// podEncrypted reads a Pod's encrypted flag without opening a rows cursor or tx,
+// so it can be called on s.db before any *sql.Rows / *sql.Tx is opened (the DB
+// is pinned to a single connection via SetMaxOpenConns(1)).
+func (s *SQLiteStore) podEncrypted(ctx context.Context, podID string) (bool, error) {
+	var encrypted int
+	if err := s.db.QueryRowContext(ctx, `SELECT encrypted FROM pods WHERE id = ?`, podID).Scan(&encrypted); err != nil {
+		if err == sql.ErrNoRows {
+			return false, ErrNotFound
+		}
+		return false, err
+	}
+	return encrypted != 0, nil
+}
+
+// botPodEncryption resolves a bot's pod_id and encrypted flag from the bots/pods
+// join in one query (safe to run before opening rows/tx on s.db).
+func (s *SQLiteStore) botPodEncryption(ctx context.Context, botID string) (string, bool, error) {
+	var podID string
+	var encrypted int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT b.pod_id, p.encrypted FROM bots b JOIN pods p ON p.id = b.pod_id WHERE b.id = ?`,
+		botID).Scan(&podID, &encrypted)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return "", false, ErrNotFound
+		}
+		return "", false, err
+	}
+	return podID, encrypted != 0, nil
+}
+
+// resolveDEK returns the 32-byte DEK for an encrypted Pod (or ErrPodLocked when
+// locked / no keyring). For unencrypted Pods it returns (false, nil, nil). The
+// returned DEK is a fresh copy the caller must zero.
+func (s *SQLiteStore) resolveDEK(podID string, encrypted bool) (bool, []byte, error) {
+	if !encrypted {
+		return false, nil, nil
+	}
+	s.krMu.RLock()
+	kr := s.keyring
+	s.krMu.RUnlock()
+	if kr == nil {
+		return true, nil, model.ErrPodLocked
+	}
+	dek, ok := kr.PeekPodDEK(podID)
+	if !ok || len(dek) != 32 {
+		vault.ZeroBytes(dek)
+		return true, nil, model.ErrPodLocked
+	}
+	return true, dek, nil
+}
+
+// podWriteDEK resolves the encryption state and DEK for a Pod being written.
+func (s *SQLiteStore) podWriteDEK(ctx context.Context, podID string) (bool, []byte, error) {
+	encrypted, err := s.podEncrypted(ctx, podID)
+	if err != nil {
+		return false, nil, err
+	}
+	return s.resolveDEK(podID, encrypted)
+}
+
+// podReadDEK resolves the encryption state and DEK for a Pod being read.
+func (s *SQLiteStore) podReadDEK(ctx context.Context, podID string) (bool, []byte, error) {
+	encrypted, err := s.podEncrypted(ctx, podID)
+	if err != nil {
+		return false, nil, err
+	}
+	return s.resolveDEK(podID, encrypted)
+}
+
 // IsPodPrivilegedActive reports whether the given pod was privileged when the
 // store was opened (i.e. the last daemon startup latched it).
 func (s *SQLiteStore) IsPodPrivilegedActive(podID string) bool {
@@ -114,8 +198,11 @@ func (s *SQLiteStore) migrate() error {
 	// external-content `VALUES ('delete', ...)` syntax on the normal content-storing
 	// `messages_fts` table (which caused `SQL logic error` on message/bot deletion),
 	// so `schemaStatements` below recreates them with `DELETE FROM messages_fts`.
-	_, _ = s.db.Exec(`DROP TRIGGER IF EXISTS messages_ad;`)
-	_, _ = s.db.Exec(`DROP TRIGGER IF EXISTS messages_au;`)
+	// Dropping ALL three triggers (including messages_ai) also guarantees the
+	// WHEN-gated encryption-aware bodies in schema.go replace any stale trigger.
+	for _, trg := range []string{"messages_ai", "messages_ad", "messages_au"} {
+		_, _ = s.db.Exec(`DROP TRIGGER IF EXISTS ` + trg + `;`)
+	}
 
 	for i, stmt := range schemaStatements {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -150,6 +237,12 @@ func (s *SQLiteStore) migrate() error {
 		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 			return fmt.Errorf("store: migrate webauthn_credentials.user_verification: %w", err)
 		}
+	}
+
+	// Scrub any pre-existing FTS rows that duplicate plaintext message bodies of
+	// encrypted Pods (recreating the triggers above does not rewrite the index).
+	if _, err := s.db.Exec(`DELETE FROM messages_fts WHERE bot_id IN (SELECT b.id FROM bots b JOIN pods p ON p.id = b.pod_id WHERE p.encrypted = 1);`); err != nil {
+		return fmt.Errorf("store: migrate scrub encrypted fts: %w", err)
 	}
 	return nil
 }

@@ -1,7 +1,9 @@
 package compaction
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 func TestMaybeSpillSmallPassesThrough(t *testing.T) {
@@ -513,4 +516,52 @@ func (f *fakeStore) UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappe
 }
 func (f *fakeStore) DeleteWebAuthnCredential(ctx context.Context, id, user string) error {
 	return nil
+}
+
+func (f *fakeStore) MigrateEncryptedPod(ctx context.Context, podID string) error { return nil }
+
+func TestBlobStoreEncryptedPod(t *testing.T) {
+	dir := t.TempDir()
+	b := NewBlobStore(dir, 12*1024)
+	vt := vault.New()
+	dek, _ := vault.GenerateDEK()
+	pod := model.Pod{ID: "pod-enc", Encrypted: true, AutoLockSeconds: 43200}
+	vt.UnlockPodWithDEK(pod, dek)
+	b.SetKeyring(func(ctx context.Context, podID string) (bool, error) {
+		return podID == "pod-enc", nil
+	}, vt)
+
+	big := strings.Repeat("TOP-SECRET-DATA-", 2000) // 30 KB > 12 KB threshold
+	_, blobID, err := b.MaybeSpill("pod-enc", big)
+	if err != nil {
+		t.Fatalf("MaybeSpill: %v", err)
+	}
+	if blobID == "" {
+		t.Fatal("expected non-empty blob ID")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "pod-enc", blobID+".txt"))
+	if err != nil {
+		t.Fatalf("blob file: %v", err)
+	}
+	if !vault.IsEncryptedPodBytes(data) {
+		t.Fatal("expected RPODENC magic prefix on spilled blob")
+	}
+	if bytes.Contains(data, []byte("TOP-SECRET-DATA-")) {
+		t.Fatal("encrypted blob leaks plaintext")
+	}
+
+	// While unlocked, ReadBlob decrypts back to the line-numbered plaintext.
+	got, err := b.ReadBlob("pod-enc", blobID, 1, -1)
+	if err != nil {
+		t.Fatalf("ReadBlob: %v", err)
+	}
+	if !strings.Contains(got, "TOP-SECRET-DATA-") {
+		t.Fatalf("ReadBlob did not decrypt plaintext: %q", got[:min(len(got), 64)])
+	}
+
+	// While locked, ReadBlob fails closed.
+	vt.LockPod("pod-enc")
+	if _, err := b.ReadBlob("pod-enc", blobID, 1, -1); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("ReadBlob locked = %v, want ErrPodLocked", err)
+	}
 }

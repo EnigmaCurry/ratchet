@@ -71,6 +71,11 @@ func New(deps Deps) *Server {
 	if deps.UserFromContext == nil {
 		deps.UserFromContext = func(context.Context) string { return "anonymous" }
 	}
+	if deps.Vault != nil {
+		if ss, ok := deps.Store.(interface{ SetKeyring(model.PodKeyring) }); ok {
+			ss.SetKeyring(deps.Vault)
+		}
+	}
 	s := &Server{
 		deps: deps,
 		mux:  http.NewServeMux(),
@@ -119,6 +124,7 @@ func (s *Server) registerRoutes() {
 
 	// Zero-Knowledge Vault Security (WebAuthn PRF hardware keys & Offline Recovery Key)
 	authed.HandleFunc("GET /api/security/status", s.handleSecurityStatus)
+	authed.HandleFunc("GET /api/security/archive-keyring", s.handleArchiveKeyring)
 	authed.HandleFunc("POST /api/security/webauthn/register/begin", s.handleWebAuthnRegisterBegin)
 	authed.HandleFunc("POST /api/security/webauthn/register/finish", s.handleWebAuthnRegisterFinish)
 	authed.HandleFunc("POST /api/security/webauthn/register/activate", s.handleWebAuthnRegisterActivate)
@@ -428,6 +434,26 @@ func (s *Server) isPodLocked(pod model.Pod) bool {
 	}
 	locked, _ := s.deps.Vault.PodLockState(pod)
 	return locked
+}
+
+// requireUnlockedBot resolves a botID's bot+pod, writing a 404/423 response and
+// returning ok=false when missing or when the Pod is locked.
+func (s *Server) requireUnlockedBot(w http.ResponseWriter, r *http.Request) (model.Bot, model.Pod, bool) {
+	bot, err := s.deps.Store.GetBot(r.Context(), r.PathValue("botID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return model.Bot{}, model.Pod{}, false
+	}
+	pod, err := s.deps.Store.GetPod(r.Context(), bot.PodID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return model.Bot{}, model.Pod{}, false
+	}
+	if s.isPodLocked(pod) {
+		s.writeStoreError(w, model.ErrPodLocked)
+		return model.Bot{}, model.Pod{}, false
+	}
+	return bot, pod, true
 }
 
 // applyBotLiveState overlays the actor's in-memory live turn state onto a
@@ -846,6 +872,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.removePodDiskDirs(pod.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1129,9 +1156,8 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("botID")
-	bot, err := s.deps.Store.GetBot(r.Context(), botID)
-	if err != nil {
-		s.writeStoreError(w, err)
+	bot, _, ok := s.requireUnlockedBot(w, r)
+	if !ok {
 		return
 	}
 	var beforeSeq int64
@@ -1193,6 +1219,9 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("botID")
+	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
+		return
+	}
 	var req model.SendMessageRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1217,6 +1246,9 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Actor == nil {
 		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
+		return
+	}
+	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
 		return
 	}
 	var req model.InterviewReplyRequest
@@ -1531,6 +1563,10 @@ func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	if s.isPodLocked(pod) {
+		s.writeStoreError(w, model.ErrPodLocked)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
 	var req model.UploadMediaRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1552,11 +1588,36 @@ func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
 		dataDir = os.TempDir()
 	}
 	dir := filepath.Join(dataDir, "media", pod.ID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+
+	var dataToWrite []byte = raw
+	dirMode := os.FileMode(0o755)
+	fileMode := os.FileMode(0o644)
+	if pod.Encrypted {
+		if s.deps.Vault == nil {
+			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		dek, ok := s.deps.Vault.PeekPodDEK(pod.ID)
+		if !ok || len(dek) != 32 {
+			vault.ZeroBytes(dek)
+			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		sealed, err := vault.SealPodBytes(dek, pod.ID, "media:"+savedName, raw)
+		vault.ZeroBytes(dek)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		dataToWrite = sealed
+		dirMode = 0o700
+		fileMode = 0o600
+	}
+	if err := os.MkdirAll(dir, dirMode); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := os.WriteFile(filepath.Join(dir, savedName), raw, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, savedName), dataToWrite, fileMode); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1597,7 +1658,32 @@ func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ct, _ := mediaMIME(filename)
-	w.Header().Set("Cache-Control", "private, max-age=86400")
+	if pod.Encrypted {
+		if s.isPodLocked(pod) {
+			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		if s.deps.Vault == nil {
+			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		dek, ok := s.deps.Vault.PeekPodDEK(pod.ID)
+		if !ok || len(dek) != 32 {
+			vault.ZeroBytes(dek)
+			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		dec, err := vault.OpenPodBytes(dek, pod.ID, "media:"+filename, data)
+		vault.ZeroBytes(dek)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		data = dec
+		w.Header().Set("Cache-Control", "private, no-store")
+	} else {
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", ct)
 	if ct == "image/svg+xml" {
@@ -1717,6 +1803,9 @@ func (s *Server) handleResumeHops(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
 		return
 	}
+	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
+		return
+	}
 	n, err := s.deps.Actor.ResumeBotHops(r.Context(), r.PathValue("botID"))
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -1730,8 +1819,15 @@ func (s *Server) handleCompactBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
 		return
 	}
+	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
+		return
+	}
 	cp, err := s.deps.Actor.CompactBot(r.Context(), r.PathValue("botID"))
 	if err != nil {
+		if errors.Is(err, model.ErrPodLocked) {
+			s.writeStoreError(w, err)
+			return
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1739,6 +1835,9 @@ func (s *Server) handleCompactBot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
+		return
+	}
 	list, err := s.deps.Store.ListSchedulesByBot(r.Context(), r.PathValue("botID"))
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -1751,6 +1850,9 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
+		return
+	}
 	if err := s.deps.Store.CancelSchedule(r.Context(), r.PathValue("scheduleID"), r.PathValue("botID")); err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -2071,4 +2173,122 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeError(w, http.StatusBadRequest, msg)
+}
+
+// removePodDiskDirs deletes <BlobsDir>/<podID> and <DataDir>/media/<podID> for
+// a deleted Pod, guarded by a clean path-segment check and non-empty parents.
+func (s *Server) removePodDiskDirs(podID string) {
+	if podID == "" || podID == "." || podID == ".." || strings.Contains(podID, "..") || strings.ContainsAny(podID, `/\`) {
+		return
+	}
+	var dirs []string
+	if s.deps.Cfg.BlobsDir != "" {
+		dirs = append(dirs, filepath.Join(s.deps.Cfg.BlobsDir, podID))
+	}
+	if s.deps.Cfg.DataDir != "" {
+		dirs = append(dirs, filepath.Join(s.deps.Cfg.DataDir, "media", podID))
+	}
+	for _, dir := range dirs {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+// migrateUnlockedPodData re-encrypts any legacy plaintext rows and files for an
+// encrypted Pod immediately after it is unlocked.
+func (s *Server) migrateUnlockedPodData(ctx context.Context, pod model.Pod) error {
+	if !pod.Encrypted {
+		return nil
+	}
+	if err := s.deps.Store.MigrateEncryptedPod(ctx, pod.ID); err != nil {
+		return err
+	}
+	if s.deps.Vault == nil {
+		return nil
+	}
+	dek, ok := s.deps.Vault.PeekPodDEK(pod.ID)
+	if !ok || len(dek) != 32 {
+		vault.ZeroBytes(dek)
+		return model.ErrPodLocked
+	}
+	defer vault.ZeroBytes(dek)
+	if err := s.migratePodBlobFiles(pod.ID, dek); err != nil {
+		return err
+	}
+	if err := s.migratePodMediaFiles(pod.ID, dek); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Server) migratePodBlobFiles(podID string, dek []byte) error {
+	if s.deps.Cfg.BlobsDir == "" {
+		return nil
+	}
+	dir := filepath.Join(s.deps.Cfg.BlobsDir, podID)
+	return s.migrateDirFilesEncrypted(dir, podID, dek, func(name string) string {
+		return "blob:" + strings.TrimSuffix(name, ".txt")
+	})
+}
+
+func (s *Server) migratePodMediaFiles(podID string, dek []byte) error {
+	if s.deps.Cfg.DataDir == "" {
+		return nil
+	}
+	dir := filepath.Join(s.deps.Cfg.DataDir, "media", podID)
+	return s.migrateDirFilesEncrypted(dir, podID, dek, func(name string) string {
+		return "media:" + name
+	})
+}
+
+// migrateDirFilesEncrypted seals any legacy plaintext files in dir lacking the
+// RPODENC magic, atomically (temp file + rename, mode 0600).
+func (s *Server) migrateDirFilesEncrypted(dir, podID string, dek []byte, scope func(name string) string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if vault.IsEncryptedPodBytes(data) {
+			continue
+		}
+		sealed, err := vault.SealPodBytes(dek, podID, scope(e.Name()), data)
+		if err != nil {
+			return err
+		}
+		tmp, err := os.CreateTemp(dir, ".migrate-*")
+		if err != nil {
+			return err
+		}
+		tmpName := tmp.Name()
+		if _, err := tmp.Write(sealed); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			return err
+		}
+		if err := tmp.Chmod(0o600); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			return err
+		}
+		if err := tmp.Close(); err != nil {
+			os.Remove(tmpName)
+			return err
+		}
+		if err := os.Rename(tmpName, path); err != nil {
+			os.Remove(tmpName)
+			return err
+		}
+	}
+	return nil
 }

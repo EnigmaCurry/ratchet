@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 const scheduleColumns = `id, bot_id, kind, spec, prompt, next_run_at, enabled, created_at`
@@ -32,9 +33,26 @@ func (s *SQLiteStore) CreateSchedule(ctx context.Context, sc model.Schedule) (mo
 	if sc.CreatedAt.IsZero() {
 		sc.CreatedAt = nowUTC()
 	}
-	_, err := s.db.ExecContext(ctx,
+	podID, encrypted, err := s.botPodEncryption(ctx, sc.BotID)
+	if err != nil {
+		return model.Schedule{}, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return model.Schedule{}, err
+	}
+	defer vault.ZeroBytes(dek)
+
+	prompt := sc.Prompt
+	if encFlag {
+		if prompt, err = vault.SealPodText(dek, podID, "schedules.prompt", prompt); err != nil {
+			return model.Schedule{}, err
+		}
+	}
+
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO schedules (`+scheduleColumns+`) VALUES (?,?,?,?,?,?,?,?)`,
-		sc.ID, sc.BotID, sc.Kind, sc.Spec, sc.Prompt, toNanos(sc.NextRunAt), boolInt(sc.Enabled), toNanos(sc.CreatedAt),
+		sc.ID, sc.BotID, sc.Kind, sc.Spec, prompt, toNanos(sc.NextRunAt), boolInt(sc.Enabled), toNanos(sc.CreatedAt),
 	)
 	if err != nil {
 		return model.Schedule{}, err
@@ -52,6 +70,21 @@ func (s *SQLiteStore) GetSchedule(ctx context.Context, id string) (model.Schedul
 		}
 		return model.Schedule{}, err
 	}
+	// Resolve after the row query closed (MaxOpenConns(1) safety).
+	podID, encrypted, err := s.botPodEncryption(ctx, sc.BotID)
+	if err != nil {
+		return model.Schedule{}, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return model.Schedule{}, err
+	}
+	defer vault.ZeroBytes(dek)
+	if encFlag {
+		if sc.Prompt, err = vault.OpenPodText(dek, podID, "schedules.prompt", sc.Prompt); err != nil {
+			return model.Schedule{}, err
+		}
+	}
 	return sc, nil
 }
 
@@ -61,38 +94,111 @@ func (s *SQLiteStore) ListSchedulesByBot(ctx context.Context, botID string) ([]m
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	scs := []model.Schedule{}
 	for rows.Next() {
 		var sc model.Schedule
 		if err := scanSchedule(rows, &sc); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		scs = append(scs, sc)
 	}
-	return scs, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Resolve pod/encryption after rows have closed (single shared connection).
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+	if encFlag {
+		for i := range scs {
+			if scs[i].Prompt, err = vault.OpenPodText(dek, podID, "schedules.prompt", scs[i].Prompt); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return scs, nil
 }
 
 // ListDueSchedules returns enabled schedules whose next_run_at is <= now,
-// ordered by next_run_at.
+// ordered by next_run_at. Locked encrypted Pods' schedules are skipped (left due)
+// so other Pods keep firing.
 func (s *SQLiteStore) ListDueSchedules(ctx context.Context, now time.Time) ([]model.Schedule, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+scheduleColumns+` FROM schedules WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at ASC`,
+		`SELECT s.id, s.bot_id, s.kind, s.spec, s.prompt, s.next_run_at, s.enabled, s.created_at, b.pod_id, p.encrypted
+		 FROM schedules s
+		 JOIN bots b ON b.id = s.bot_id
+		 JOIN pods p ON p.id = b.pod_id
+		 WHERE s.enabled = 1 AND s.next_run_at <= ?
+		 ORDER BY s.next_run_at ASC`,
 		toNanos(now),
 	)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	scs := []model.Schedule{}
+	type dueRow struct {
+		sc        model.Schedule
+		podID     string
+		encrypted bool
+	}
+	due := []dueRow{}
 	for rows.Next() {
+		var enabled, encrypted int
+		var nextRun, createdAt int64
 		var sc model.Schedule
-		if err := scanSchedule(rows, &sc); err != nil {
+		var podID string
+		if err := rows.Scan(
+			&sc.ID, &sc.BotID, &sc.Kind, &sc.Spec, &sc.Prompt, &nextRun, &enabled, &createdAt, &podID, &encrypted,
+		); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		scs = append(scs, sc)
+		sc.NextRunAt = fromNanos(nextRun)
+		sc.Enabled = enabled != 0
+		sc.CreatedAt = fromNanos(createdAt)
+		due = append(due, dueRow{sc: sc, podID: podID, encrypted: encrypted != 0})
 	}
-	return scs, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	s.krMu.RLock()
+	kr := s.keyring
+	s.krMu.RUnlock()
+
+	out := []model.Schedule{}
+	for _, d := range due {
+		if d.encrypted {
+			if kr == nil {
+				continue
+			}
+			dek, ok := kr.PeekPodDEK(d.podID)
+			if !ok || len(dek) != 32 {
+				vault.ZeroBytes(dek)
+				continue
+			}
+			prompt, err := vault.OpenPodText(dek, d.podID, "schedules.prompt", d.sc.Prompt)
+			vault.ZeroBytes(dek)
+			if err != nil {
+				continue
+			}
+			d.sc.Prompt = prompt
+		}
+		out = append(out, d.sc)
+	}
+	return out, nil
 }
 
 // UpdateScheduleAfterRun advances next_run_at and toggles enabled.

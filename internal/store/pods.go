@@ -169,7 +169,11 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 }
 
 // DeletePod removes a pod (bots, messages, mailbox, checkpoints cascade).
+// It also deletes the caches and FTS rows that have no FK to pods/bots.
 func (s *SQLiteStore) DeletePod(ctx context.Context, id string) error {
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM messages_fts WHERE bot_id IN (SELECT id FROM bots WHERE pod_id = ?)`, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM cached_bot_memory WHERE bot_id IN (SELECT id FROM bots WHERE pod_id = ?)`, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM cached_pod_skills WHERE pod_id = ?`, id)
 	res, err := s.db.ExecContext(ctx, `DELETE FROM pods WHERE id = ?`, id)
 	if err != nil {
 		return err

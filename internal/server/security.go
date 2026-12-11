@@ -109,6 +109,54 @@ func (s *Server) handleSecurityStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// handleArchiveKeyring serves the authenticated offline-archive keyring: the
+// Vault public key, PRF salt, Offline Recovery Key slot, and every enrolled
+// FIDO2 key's PRF-wrapped Vault-key slot, so the browser can embed a
+// `vault_envelope` into an exported `.7z.fido` archive. It is sensitive and is
+// never cached.
+func (s *Server) handleArchiveKeyring(w http.ResponseWriter, r *http.Request) {
+	user := s.deps.UserFromContext(r.Context())
+	vcfg, creds, err := s.effectiveVaultConfig(r.Context(), user)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+
+	resp := model.ArchiveKeyringResponse{
+		RPID:             s.resolveRPID(r),
+		VaultInitialized: vcfg != nil,
+		User:             user,
+		Credentials:      []model.ArchiveKeyringCredential{},
+	}
+	if vcfg != nil {
+		resp.PublicKeyB64 = vcfg.PublicKeyB64
+		resp.PRFSaltB64 = vcfg.PRFSaltB64
+		resp.RecoverySaltB64 = vcfg.RecoverySaltB64
+		resp.RecoveryWrappedKey = vcfg.RecoveryWrappedKey
+		resp.PBKDF2Iter = 100000
+	}
+
+	if len(creds) > 0 {
+		resp.Credentials = make([]model.ArchiveKeyringCredential, 0, len(creds))
+		for _, c := range creds {
+			prfSalt := c.PRFSaltB64
+			if strings.TrimSpace(prfSalt) == "" && vcfg != nil {
+				prfSalt = vcfg.PRFSaltB64
+			}
+			resp.Credentials = append(resp.Credentials, model.ArchiveKeyringCredential{
+				CredentialIDB64:  c.CredentialIDB64,
+				Name:             c.Name,
+				PRFSaltB64:       prfSalt,
+				WrappedKey:       c.WrappedKey,
+				UserVerification: c.UserVerification,
+				Transports:       c.Transports,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Vault == nil {
 		writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
@@ -692,6 +740,20 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "Failed to decrypt Pod volume key: "+err.Error())
 		return
+	}
+
+	// Seamlessly migrate any legacy plaintext chat/blobs/media written before
+	// at-rest encryption was introduced. Best-effort: a failure here must not
+	// block the unlock itself.
+	if merr := s.migrateUnlockedPodData(r.Context(), pod); merr != nil && s.deps.Logs != nil {
+		s.deps.Logs.Record(model.LogEntry{
+			Level:   "error",
+			Source:  "store",
+			PodID:   pod.ID,
+			PodSlug: pod.Slug,
+			Message: "Encrypted Pod data migration failed",
+			Details: merr.Error(),
+		})
 	}
 
 	st := s.podVMStatus(r.Context(), pod)

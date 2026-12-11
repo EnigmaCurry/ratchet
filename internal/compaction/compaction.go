@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 const (
@@ -29,6 +31,10 @@ const (
 type BlobStore struct {
 	blobsDir            string
 	spillThresholdBytes int
+
+	krMu           sync.RWMutex
+	isPodEncrypted func(ctx context.Context, podID string) (bool, error)
+	keyring        model.PodKeyring
 }
 
 // NewBlobStore constructs a Tier 1 blob spiller.
@@ -37,6 +43,41 @@ func NewBlobStore(blobsDir string, spillThresholdBytes int) *BlobStore {
 		blobsDir:            blobsDir,
 		spillThresholdBytes: spillThresholdBytes,
 	}
+}
+
+// SetKeyring wires the Pod-encryption predicate and keyring so spilled blobs of
+// encrypted Pods are sealed at rest and refused while locked.
+func (b *BlobStore) SetKeyring(isPodEncrypted func(ctx context.Context, podID string) (bool, error), kr model.PodKeyring) {
+	b.krMu.Lock()
+	defer b.krMu.Unlock()
+	b.isPodEncrypted = isPodEncrypted
+	b.keyring = kr
+}
+
+// dekFor resolves whether podID is encrypted and, when it is, peeks its DEK
+// (returning model.ErrPodLocked while locked). It returns (false, nil, nil) when
+// no keyring is configured so existing plaintext behavior is preserved.
+func (b *BlobStore) dekFor(podID string) (bool, []byte, error) {
+	b.krMu.RLock()
+	isEnc := b.isPodEncrypted
+	kr := b.keyring
+	b.krMu.RUnlock()
+	if isEnc == nil || kr == nil {
+		return false, nil, nil
+	}
+	encrypted, err := isEnc(context.Background(), podID)
+	if err != nil {
+		return false, nil, err
+	}
+	if !encrypted {
+		return false, nil, nil
+	}
+	dek, ok := kr.PeekPodDEK(podID)
+	if !ok || len(dek) != 32 {
+		vault.ZeroBytes(dek)
+		return true, nil, model.ErrPodLocked
+	}
+	return true, dek, nil
 }
 
 // MaybeSpill returns output unchanged when it fits within the threshold.
@@ -49,14 +90,31 @@ func (b *BlobStore) MaybeSpill(podID, output string) (string, string, error) {
 	if err := validatePathSegment(podID, "pod"); err != nil {
 		return "", "", err
 	}
+	encrypted, dek, err := b.dekFor(podID)
+	if err != nil {
+		return "", "", err
+	}
+	defer vault.ZeroBytes(dek)
 
 	blobID := uuid.NewString()
 	dir := filepath.Join(b.blobsDir, podID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dirMode := os.FileMode(0o755)
+	fileMode := os.FileMode(0o644)
+	if encrypted {
+		dirMode = 0o700
+		fileMode = 0o600
+	}
+	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return "", "", err
 	}
 	path := filepath.Join(dir, blobID+".txt")
-	if err := os.WriteFile(path, []byte(output), 0o644); err != nil {
+	data := []byte(output)
+	if encrypted {
+		if data, err = vault.SealPodBytes(dek, podID, "blob:"+blobID, data); err != nil {
+			return "", "", err
+		}
+	}
+	if err := os.WriteFile(path, data, fileMode); err != nil {
 		return "", "", err
 	}
 
@@ -77,6 +135,11 @@ func (b *BlobStore) ReadBlob(podID, blobID string, startLine, endLine int) (stri
 	if err := validateBlobID(blobID); err != nil {
 		return "", err
 	}
+	encrypted, dek, err := b.dekFor(podID)
+	if err != nil {
+		return "", err
+	}
+	defer vault.ZeroBytes(dek)
 
 	base := strings.TrimSuffix(blobID, ".txt")
 	dir := filepath.Join(b.blobsDir, podID)
@@ -89,7 +152,85 @@ func (b *BlobStore) ReadBlob(podID, blobID string, startLine, endLine int) (stri
 	if err != nil {
 		return "", err
 	}
+	if encrypted {
+		content, err = vault.OpenPodBytes(dek, podID, "blob:"+base, content)
+		if err != nil {
+			return "", err
+		}
+	}
 	return lineNumbered(string(content), startLine, endLine), nil
+}
+
+// MigratePodBlobs encrypts any existing <BlobsDir>/<podID>/*.txt file that
+// lacks the RPODENC magic (atomic temp-file + rename, mode 0600).
+func (b *BlobStore) MigratePodBlobs(podID string, dek []byte) error {
+	if err := validatePathSegment(podID, "pod"); err != nil {
+		return err
+	}
+	dir := filepath.Join(b.blobsDir, podID)
+	if !isWithin(b.blobsDir, dir) {
+		return errors.New("compaction: cross-pod blob migrate denied")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".txt") {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if vault.IsEncryptedPodBytes(data) {
+			continue
+		}
+		sealed, err := vault.SealPodBytes(dek, podID, "blob:"+strings.TrimSuffix(e.Name(), ".txt"), data)
+		if err != nil {
+			return err
+		}
+		tmp, err := os.CreateTemp(dir, ".migrate-*.txt")
+		if err != nil {
+			return err
+		}
+		tmpName := tmp.Name()
+		if _, err := tmp.Write(sealed); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			return err
+		}
+		if err := tmp.Chmod(0o600); err != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+			return err
+		}
+		if err := tmp.Close(); err != nil {
+			os.Remove(tmpName)
+			return err
+		}
+		if err := os.Rename(tmpName, path); err != nil {
+			os.Remove(tmpName)
+			return err
+		}
+	}
+	return nil
+}
+
+// DeletePodBlobs removes <BlobsDir>/<podID> entirely.
+func (b *BlobStore) DeletePodBlobs(podID string) error {
+	if err := validatePathSegment(podID, "pod"); err != nil {
+		return err
+	}
+	dir := filepath.Join(b.blobsDir, podID)
+	if !isWithin(b.blobsDir, dir) {
+		return errors.New("compaction: cross-pod blob delete denied")
+	}
+	return os.RemoveAll(dir)
 }
 
 func validatePathSegment(s, what string) error {

@@ -31,6 +31,14 @@ type SkillManager interface {
 	RemoveSource(ctx context.Context, sourceID string) error
 }
 
+// PodKeyring exposes non-mutating read access to a Pod's in-memory 32-byte DEK.
+// PeekPodDEK must NOT refresh the keyring's inactivity auto-lock window, so it
+// is safe for background schedule polling and passive reads. The returned DEK is
+// a fresh copy the caller owns and must zero after use.
+type PodKeyring interface {
+	PeekPodDEK(podID string) ([]byte, bool)
+}
+
 // BlobSpiller implements Tier 1 Pod-scoped >12 KB output spilling and ACL-checked reads.
 type BlobSpiller interface {
 	MaybeSpill(podID, output string) (inlineText string, blobID string, err error)

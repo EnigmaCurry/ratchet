@@ -510,6 +510,7 @@ func (f *fakeStore) UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappe
 func (f *fakeStore) DeleteWebAuthnCredential(ctx context.Context, id, user string) error {
 	return nil
 }
+func (f *fakeStore) MigrateEncryptedPod(ctx context.Context, podID string) error { return nil }
 
 type fakeSandbox struct {
 	listActive    bool

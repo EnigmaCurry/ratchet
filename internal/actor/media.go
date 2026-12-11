@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 const maxVisionImagesPerPrompt = 4
@@ -76,6 +77,22 @@ func (e *Engine) enrichMessagesWithPodMedia(pod model.Pod, msgs []model.ChatMess
 			raw, err := os.ReadFile(filepath.Join(baseDir, "media", pod.ID, filename))
 			if err != nil || len(raw) == 0 {
 				continue
+			}
+			if pod.Encrypted || vault.IsEncryptedPodBytes(raw) {
+				if e.deps.PeekPodDEK == nil {
+					continue
+				}
+				dek, ok := e.deps.PeekPodDEK(pod.ID)
+				if !ok || len(dek) != 32 {
+					vault.ZeroBytes(dek)
+					continue
+				}
+				dec, derr := vault.OpenPodBytes(dek, pod.ID, "media:"+filename, raw)
+				vault.ZeroBytes(dek)
+				if derr != nil || len(dec) == 0 {
+					continue
+				}
+				raw = dec
 			}
 			if !seenFiles[filename] {
 				seenFiles[filename] = true

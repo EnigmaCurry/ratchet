@@ -142,6 +142,33 @@ type SecurityStatusResponse struct {
 	VaultCreatedAt    *time.Time           `json:"vault_created_at,omitempty"`
 }
 
+// ArchiveKeyringCredential is one enrolled FIDO2 PRF key slot returned by
+// GET /api/security/archive-keyring for offline `.7z.fido` archive decryption.
+type ArchiveKeyringCredential struct {
+	CredentialIDB64  string   `json:"credential_id"`
+	Name             string   `json:"name"`
+	PRFSaltB64       string   `json:"prf_salt_b64"`
+	WrappedKey       string   `json:"wrapped_key"`
+	UserVerification string   `json:"user_verification,omitempty"`
+	Transports       []string `json:"transports,omitempty"`
+}
+
+// ArchiveKeyringResponse is returned by GET /api/security/archive-keyring. It
+// carries everything the offline CLI needs to embed a `vault_envelope` in an
+// exported `.7z.fido` archive so ANY enrolled key or the Offline Recovery Key
+// can decrypt it later.
+type ArchiveKeyringResponse struct {
+	RPID               string                     `json:"rp_id"`
+	VaultInitialized   bool                       `json:"vault_initialized"`
+	User               string                     `json:"user"`
+	PublicKeyB64       string                     `json:"public_key_b64,omitempty"`
+	PRFSaltB64         string                     `json:"prf_salt_b64,omitempty"`
+	RecoverySaltB64    string                     `json:"recovery_salt_b64,omitempty"`
+	RecoveryWrappedKey string                     `json:"recovery_wrapped_key,omitempty"`
+	PBKDF2Iter         int                        `json:"pbkdf2_iter,omitempty"`
+	Credentials        []ArchiveKeyringCredential `json:"credentials"`
+}
+
 // WebAuthnBeginRegisterRequest starts hardware key enrollment.
 type WebAuthnBeginRegisterRequest struct {
 	Name        string `json:"name,omitempty"`

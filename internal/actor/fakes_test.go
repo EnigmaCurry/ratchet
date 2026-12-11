@@ -584,6 +584,8 @@ func (s *fakeStore) DeleteWebAuthnCredential(ctx context.Context, id, user strin
 	return nil
 }
 
+func (s *fakeStore) MigrateEncryptedPod(ctx context.Context, podID string) error { return nil }
+
 // ---------------------------------------------------------------------------
 // fakeSandbox: in-memory implementation of model.SandboxManager.
 // ---------------------------------------------------------------------------

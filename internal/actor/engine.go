@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ type Deps struct {
 	Hub         model.EventBroadcaster
 	Logs        model.LogStore
 	IsPodLocked func(pod model.Pod) bool
+	PeekPodDEK  func(podID string) ([]byte, bool)
 }
 
 // Engine is the pod-scoped bot actor runner. It lazily spawns at most one turn
@@ -153,6 +155,9 @@ func (e *Engine) tickSchedules(ctx context.Context, now time.Time) {
 		}
 		if err := e.enqueueTimerEvent(ctx, sc); err == nil {
 			_ = e.deps.Store.UpdateScheduleAfterRun(ctx, sc.ID, nextRun, enabled)
+		} else if errors.Is(err, model.ErrPodLocked) {
+			// Leave next_run_at untouched so the schedule fires once unlocked.
+			continue
 		}
 	}
 }
@@ -207,6 +212,9 @@ func (e *Engine) handleProcessExit(n model.ProcessExitNotice) {
 // broadcasts message_created, enqueues the mailbox event marked already
 // appended, and wakes the bot. Returns the persisted Message and MailboxEvent.
 func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec deliverSpec) (model.Message, model.MailboxEvent, error) {
+	if e.isPodLocked(pod) {
+		return model.Message{}, model.MailboxEvent{}, model.ErrPodLocked
+	}
 	now := time.Now().UTC()
 	env := formatEnvelope(spec.eventType, pod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, spec.hopCount, e.maxHops(), spec.interviewID, now, spec.content)
 
@@ -448,22 +456,32 @@ func (e *Engine) StopBot(botID string) bool {
 	if bot, err := e.deps.Store.GetBot(context.Background(), botID); err == nil {
 		podID = bot.PodID
 	}
+	// Wipe in-RAM streaming buffers immediately so a lock/auto-lock never leaks
+	// live plaintext content/reasoning back through LiveState.
+	e.clearLiveStream(podID, botID)
 	e.setState(context.Background(), podID, botID, model.BotStateSleeping, "")
 	return true
 }
 
 // ResumeBotHops resumes paused_hop_limit mailbox events for botID and wakes it.
 func (e *Engine) ResumeBotHops(ctx context.Context, botID string) (int, error) {
+	bot, err := e.deps.Store.GetBot(ctx, botID)
+	if err != nil {
+		return 0, err
+	}
+	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
+	if err != nil {
+		return 0, err
+	}
+	if e.isPodLocked(pod) {
+		return 0, model.ErrPodLocked
+	}
 	n, err := e.deps.Store.ResumePausedMailbox(ctx, botID)
 	if err != nil {
 		return 0, err
 	}
 	if n > 0 {
-		podID := ""
-		if bot, gerr := e.deps.Store.GetBot(ctx, botID); gerr == nil {
-			podID = bot.PodID
-		}
-		e.setState(ctx, podID, botID, model.BotStateSleeping, "")
+		e.setState(ctx, pod.ID, botID, model.BotStateSleeping, "")
 		e.wake(botID)
 	}
 	return n, nil
@@ -481,6 +499,9 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
 	if err != nil {
 		return nil, err
+	}
+	if e.isPodLocked(pod) {
+		return nil, model.ErrPodLocked
 	}
 	if e.deps.Compactor == nil {
 		return nil, fmt.Errorf("compactor unavailable")
@@ -562,15 +583,16 @@ func (e *Engine) wake(botID string) {
 
 // LiveState returns the current in-memory live state for botID. The second
 // return value is false when the actor has not yet recorded any state for the
-// bot (e.g. no turn has run since daemon boot).
+// bot (e.g. no turn has run since daemon boot), or when the bot's encrypted Pod
+// is locked (in which case the in-RAM streaming buffers are wiped first).
 func (e *Engine) LiveState(botID string) (model.BotLiveState, bool) {
 	e.liveMu.RLock()
-	defer e.liveMu.RUnlock()
 	entry, ok := e.live[botID]
 	if !ok {
+		e.liveMu.RUnlock()
 		return model.BotLiveState{}, false
 	}
-	return model.BotLiveState{
+	st := model.BotLiveState{
 		BotID:           botID,
 		PodID:           entry.podID,
 		State:           entry.state,
@@ -579,7 +601,18 @@ func (e *Engine) LiveState(botID string) (model.BotLiveState, bool) {
 		Reasoning:       entry.reasoning.String(),
 		Seq:             entry.seq,
 		UpdatedAt:       entry.updatedAt,
-	}, true
+	}
+	e.liveMu.RUnlock()
+
+	if e.deps.Store != nil {
+		if b, err := e.deps.Store.GetBot(context.Background(), botID); err == nil {
+			if p, perr := e.deps.Store.GetPod(context.Background(), b.PodID); perr == nil && e.isPodLocked(p) {
+				e.clearLiveStream(p.ID, botID)
+				return model.BotLiveState{}, false
+			}
+		}
+	}
+	return st, true
 }
 
 // clearLiveStream resets the accumulated streaming content and reasoning for a
