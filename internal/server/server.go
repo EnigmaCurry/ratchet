@@ -741,6 +741,34 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	if pod.Encrypted {
+		var req model.DeletePodRequest
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+		}
+		if strings.TrimSpace(req.Method) == "" {
+			writeError(w, http.StatusForbidden, "Hardware security key re-authentication (or offline recovery key) is required to delete an encrypted Pod.")
+			return
+		}
+		user := s.deps.UserFromContext(r.Context())
+		vaultPriv, pinMig, status, err := s.unwrapUserVaultKey(r.Context(), r, user, pod.CreatedBy, req.Method, req.ChallengeID, req.MigrationID, req.Credential, req.PRFOutput, req.RecoveryKey)
+		if err != nil {
+			writeError(w, status, err.Error())
+			return
+		}
+		if pinMig != nil {
+			writeJSON(w, http.StatusOK, model.DeletePodResponse{PINMigration: pinMig})
+			return
+		}
+		defer vault.ZeroBytes(vaultPriv)
+
+		dek, err := vault.UnsealPodDEKWithPrivateKey(vaultPriv, pod.ID, pod.EncryptedDEK)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "Security key could not verify encrypted Pod ownership: "+err.Error())
+			return
+		}
+		vault.ZeroBytes(dek)
+	}
 	if s.deps.Actor != nil {
 		if bots, err := s.deps.Store.ListBotsByPod(r.Context(), pod.ID); err == nil {
 			for _, b := range bots {

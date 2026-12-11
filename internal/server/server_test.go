@@ -1193,6 +1193,37 @@ func TestZeroKnowledgeVaultWebAuthnPRFAndEncryptedPodUnlock(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("unlock via recovery key: %d %s", rec.Code, rec.Body.String())
 	}
+
+	// 8. Deleting an encrypted Pod (even while unlocked in RAM!) must require fresh key re-auth.
+	rec = doJSON(http.MethodDelete, "/api/pods/"+pod.ID, nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting encrypted pod without key re-auth, got %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(http.MethodDelete, "/api/pods/"+pod.ID, model.DeletePodRequest{
+		Method:      "recovery",
+		RecoveryKey: "RATCHET-RK-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA",
+	})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 deleting encrypted pod with wrong key, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Fresh WebAuthn hardware key touch authorizes deletion (204 No Content).
+	rec = doJSON(http.MethodPost, "/api/security/webauthn/authenticate/begin", nil)
+	_ = json.Unmarshal(rec.Body.Bytes(), &authBegin)
+	delChal := authBegin.PublicKey.(map[string]any)["challenge"].(string)
+	delAssert := testBuildEd25519Assertion(cfg.WebAuthnRPID, delChal, cfg.WebAuthnOrigin, cred1ID, priv1, 4)
+	rec = doJSON(http.MethodDelete, "/api/pods/"+pod.ID, model.DeletePodRequest{
+		Method:      "webauthn",
+		ChallengeID: authBegin.ChallengeID,
+		Credential:  &delAssert,
+		PRFOutput:   prf1B64,
+	})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting encrypted pod with WebAuthn touch, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec = doJSON(http.MethodGet, "/api/pods/"+pod.ID, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after encrypted pod deletion, got %d", rec.Code)
+	}
 }
 
 func TestLegacyPINWebAuthnSlotAutoMigratesToTouchOnly(t *testing.T) {

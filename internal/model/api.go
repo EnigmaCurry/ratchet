@@ -284,3 +284,21 @@ type UnlockPodResponse struct {
 	VMStatus      PodVMStatus            `json:"vm_status"`
 	PINMigration  *PINMigrationChallenge `json:"pin_migration,omitempty"`
 }
+
+// DeletePodRequest supplies a fresh WebAuthn PRF hardware-key touch (or Offline
+// Recovery Key) required before deleting an encrypted Pod.
+type DeletePodRequest struct {
+	Method      string                    `json:"method"` // "webauthn" | "recovery"
+	ChallengeID string                    `json:"challenge_id,omitempty"`
+	MigrationID string                    `json:"migration_id,omitempty"`
+	Credential  *WebAuthnAssertionPayload `json:"credential,omitempty"`
+	PRFOutput   string                    `json:"prf_output,omitempty"`
+	RecoveryKey string                    `json:"recovery_key,omitempty"`
+}
+
+// DeletePodResponse is returned with HTTP 200 only when a legacy PIN-wrapped
+// hardware key triggers a one-time PIN-to-touch migration handoff; normal Pod
+// deletion responds with 204 No Content.
+type DeletePodResponse struct {
+	PINMigration *PINMigrationChallenge `json:"pin_migration,omitempty"`
+}

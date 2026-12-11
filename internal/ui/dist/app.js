@@ -3265,7 +3265,11 @@ function openPodModal(existing) {
         "Comma-separated; empty means any active privileged pod"
       )}
       <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:10px">
-        ${!isNew ? `<button type="button" class="btn danger" data-action="delete-pod" data-pod-id="${escAttr(p.id)}">Delete Pod</button>` : ""}
+        ${
+          !isNew
+            ? `<button type="button" class="btn danger" data-action="delete-pod" data-pod-id="${escAttr(p.id)}" ${p.encrypted ? 'title="Requires hardware security key touch to delete"' : ""}>${p.encrypted ? "🔑 Delete Pod" : "Delete Pod"}</button>`
+            : ""
+        }
         <button type="submit" class="btn primary">${isNew ? "Create Pod" : "Save Changes"}</button>
       </div>
     </form>`;
@@ -4042,8 +4046,8 @@ async function runWebAuthnPRFAssertion() {
   };
 }
 
-async function postWebAuthnWithAutoMigrate(url, proof, onStatus) {
-  let res = await api(url, { method: "POST", body: proof });
+async function sendWebAuthnWithAutoMigrate(url, method, proof, onStatus) {
+  let res = await api(url, { method, body: proof });
   if (res && res.pin_migration && res.pin_migration.public_key) {
     const msg = "One-time upgrade: enter your security key PIN one final time to switch to PIN-free touch unlock…";
     if (onStatus) onStatus(msg);
@@ -4056,7 +4060,7 @@ async function postWebAuthnWithAutoMigrate(url, proof, onStatus) {
     }
     if (onStatus) onStatus("Saving touch-only encryption slot…");
     res = await api(url, {
-      method: "POST",
+      method,
       body: {
         method: "webauthn",
         challenge_id: res.pin_migration.challenge_id,
@@ -4068,6 +4072,10 @@ async function postWebAuthnWithAutoMigrate(url, proof, onStatus) {
     toast("Security key upgraded to touch-only unlock (no PIN needed from now on)", "ok");
   }
   return res;
+}
+
+async function postWebAuthnWithAutoMigrate(url, proof, onStatus) {
+  return sendWebAuthnWithAutoMigrate(url, "POST", proof, onStatus);
 }
 
 async function enrollWebAuthnPRFKey(name, stepUpToken, onStatus, requirePin = false) {
@@ -4669,9 +4677,41 @@ async function deleteSource(id) {
   }
 }
 async function deletePod(id) {
-  if (!confirm("Delete this Pod and its bots? (The workspace volume is preserved unless removed separately.)")) return;
+  const pod = state.pods.find((p) => p.id === id);
+  const label = (pod && (pod.display_name || pod.slug)) || id;
+  if (pod && pod.encrypted) {
+    if (!confirm(`Permanently delete encrypted Pod "${label}", its bots, and its encrypted workspace volume?\n\nYou will need to touch your hardware security key to confirm.`)) {
+      return;
+    }
+    try {
+      const url = `/api/pods/${encodeURIComponent(id)}`;
+      if (state.me && state.me.webauthn_count > 0) {
+        try {
+          toast("Touch your hardware security key to confirm deleting encrypted Pod…");
+          const proof = await runWebAuthnPRFAssertion();
+          await sendWebAuthnWithAutoMigrate(url, "DELETE", proof);
+        } catch (err) {
+          const rk = prompt(`${err.message}\n\nOr enter your Offline Recovery Key (RATCHET-RK-…) to confirm deleting "${label}":`);
+          if (!rk || !rk.trim()) return;
+          await api(url, { method: "DELETE", body: { method: "recovery", recovery_key: rk.trim() } });
+        }
+      } else {
+        const rk = prompt(`Enter your Offline Recovery Key (RATCHET-RK-…) to confirm deleting encrypted Pod "${label}":`);
+        if (!rk || !rk.trim()) return;
+        await api(url, { method: "DELETE", body: { method: "recovery", recovery_key: rk.trim() } });
+      }
+      toast("Encrypted Pod deleted", "ok");
+      closeModal();
+      await refreshPods();
+    } catch (e) {
+      toast(e.message || String(e), "error");
+    }
+    return;
+  }
+
+  if (!confirm(`Delete Pod "${label}", its bots, and its workspace volume?`)) return;
   try {
-    await api(`/api/pods/${id}`, { method: "DELETE" });
+    await api(`/api/pods/${encodeURIComponent(id)}`, { method: "DELETE" });
     toast("Pod deleted", "ok");
     closeModal();
     await refreshPods();
