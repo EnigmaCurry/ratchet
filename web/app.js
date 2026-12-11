@@ -1260,6 +1260,258 @@ function renderCheckpoint(cp) {
     <div class="checkpoint-summary" id="cp-${escAttr(cp.id)}" hidden>${renderMarkdown(cp.summary_markdown)}</div>`;
 }
 
+// ---------------------------------------------------------------------------
+// Progressive block-aware streaming renderer (paragraphs + GFM tables)
+// ---------------------------------------------------------------------------
+
+// === STREAMING-PARSER-BEGIN (pure, no DOM; unit-tested via /tmp) ===
+function estimateTableCols(headerLine) {
+  let s = String(headerLine ?? "").trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  s = s.trim();
+  if (s === "" || s === "|") return 3;
+  return Math.min(8, Math.max(2, s.split("|").length));
+}
+
+function isTableDelimiterRow(line) {
+  const t = String(line ?? "").trim();
+  if (!t.includes("|") || !t.includes("-")) return false;
+  return /^\|?(?:\s*:?-+?:?\s*\|)+\s*(?::?-+?:?\s*)?$/.test(t);
+}
+
+function isTableDelimiterPrefix(line) {
+  const t = String(line ?? "").trim();
+  if (t === "") return true;
+  return /^\|[\s:\-|]*$/.test(t) || /^\s*:?-+:?\s*\|[\s:\-|]*$/.test(t);
+}
+
+const TABLE_BLOCK_START = /^\s*(#{1,6}\s|```|~~~|>\s|[-*+]\s|\d+\.\s)/;
+
+function scanStreamingTable(lines, headerIdx, cols, leadingPipe) {
+  let j = headerIdx + 2;
+  while (j < lines.length) {
+    if (j === lines.length - 1 && lines[j] === "") {
+      // Only the trailing newline of row j-1; the next row's pipe hasn't arrived.
+      return { done: false };
+    }
+    if (lines[j].trim() === "" && j < lines.length - 1) {
+      return { done: true, nextI: j + 1, markdown: lines.slice(headerIdx, j).join("\n") };
+    }
+    if (leadingPipe) {
+      if (lines[j].trim() !== "" && !lines[j].trimStart().startsWith("|")) {
+        return { done: true, nextI: j, markdown: lines.slice(headerIdx, j).join("\n") };
+      }
+    } else if (j < lines.length - 1 && (!lines[j].includes("|") || TABLE_BLOCK_START.test(lines[j]))) {
+      return { done: true, nextI: j, markdown: lines.slice(headerIdx, j).join("\n") };
+    }
+    j++;
+  }
+  return { done: false };
+}
+
+function splitStreamingSegments(content) {
+  const lines = String(content ?? "").split("\n");
+  const segs = [];
+  let textBuf = [];
+  const flushText = () => {
+    if (textBuf.length) {
+      const text = textBuf.join("\n");
+      if (text.trim() !== "") segs.push({ kind: "text", text });
+      textBuf = [];
+    }
+  };
+
+  let i = 0;
+  let fence = null; // { ch: "`" | "~", len: number } while inside a code fence
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Fenced code blocks: lines inside (```/~~~) are always plain text.
+    const fm = /^\s*(```|~~~)/.exec(line);
+    if (fm) {
+      const ch = fm[1][0];
+      const len = fm[1].length;
+      if (fence === null) {
+        fence = { ch, len };
+        textBuf.push(line);
+        i++;
+        continue;
+      } else if (ch === fence.ch && len >= fence.len) {
+        fence = null;
+        textBuf.push(line);
+        i++;
+        continue;
+      }
+    }
+    if (fence !== null) {
+      textBuf.push(line);
+      i++;
+      continue;
+    }
+
+    // Leading-pipe GFM table candidate.
+    if (line.trimStart().startsWith("|")) {
+      const cols = estimateTableCols(line);
+      if (i === lines.length - 1) {
+        // First `|...` header line still being typed: show the skeleton at once.
+        flushText();
+        segs.push({ kind: "table-loading", cols });
+        i++;
+        continue;
+      }
+      if (i + 1 === lines.length - 1) {
+        // On line 2 of the candidate (no trailing newline after it yet).
+        if (isTableDelimiterRow(lines[i + 1]) || isTableDelimiterPrefix(lines[i + 1])) {
+          flushText();
+          segs.push({ kind: "table-loading", cols });
+          i += 2;
+          continue;
+        }
+        // Line 2 has non-delimiter content: not a table after all.
+        textBuf.push(line);
+        i++;
+        continue;
+      }
+      // Line 2 is terminated; only a confirmed delimiter row makes it a table.
+      if (!isTableDelimiterRow(lines[i + 1])) {
+        textBuf.push(line);
+        i++;
+        continue;
+      }
+      const res = scanStreamingTable(lines, i, cols, true);
+      if (res.done) {
+        flushText();
+        segs.push({ kind: "table-done", markdown: res.markdown, cols });
+        i = res.nextI;
+        continue;
+      }
+      flushText();
+      segs.push({ kind: "table-loading", cols });
+      i = lines.length;
+      continue;
+    }
+
+    // Non-leading-pipe GFM table candidate (e.g. `Col A | Col B`).
+    const bare = line.replace(/`[^`]*`/g, "");
+    if (!line.trimStart().startsWith("|") && bare.includes("|") && i + 1 < lines.length) {
+      const next = lines[i + 1];
+      const delimConfirmed = isTableDelimiterRow(next);
+      const delimPartial = i + 1 === lines.length - 1 && /^\s*:?-+:?\s*\|[\s:\-|]*$/.test(next);
+      if (delimConfirmed || delimPartial) {
+        const cols = estimateTableCols(line);
+        const res = scanStreamingTable(lines, i, cols, false);
+        if (res.done) {
+          flushText();
+          segs.push({ kind: "table-done", markdown: res.markdown, cols });
+          i = res.nextI;
+          continue;
+        }
+        flushText();
+        segs.push({ kind: "table-loading", cols });
+        i = lines.length;
+        continue;
+      }
+    }
+
+    textBuf.push(line);
+    i++;
+  }
+
+  flushText();
+  return segs;
+}
+// === STREAMING-PARSER-END ===
+
+function renderTextSegmentHTML(text, isLast) {
+  const paras = String(text ?? "")
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter((p) => p !== "");
+  if (!paras.length) {
+    return isLast ? '<span class="stream-cursor"></span>' : "";
+  }
+  return paras
+    .map((p, idx) => {
+      const cursor = isLast && idx === paras.length - 1 ? '<span class="stream-cursor"></span>' : "";
+      return `<p class="stream-para">${esc(p)}${cursor}</p>`;
+    })
+    .join("");
+}
+
+function renderTableLoadingHTML(cols) {
+  const n = Math.min(8, Math.max(2, Number(cols) || 3));
+  const cell = '<span class="stream-table-cell-pulse"></span>';
+  let html = '<thead><tr>';
+  for (let c = 0; c < n; c++) html += `<th>${cell}</th>`;
+  html += '</tr></thead><tbody>';
+  for (let r = 0; r < 3; r++) {
+    html += '<tr>';
+    for (let c = 0; c < n; c++) html += `<td>${cell}</td>`;
+    html += '</tr>';
+  }
+  html += '</tbody>';
+  return `<div class="table-wrap stream-table-loading"><table>${html}</table></div>`;
+}
+
+function streamSegmentHTML(seg, isLast) {
+  const isLastStr = String(isLast);
+  let attrs = `data-seg-kind="${escAttr(seg.kind)}" data-is-last="${isLastStr}"`;
+  let inner = "";
+  if (seg.kind === "text") {
+    attrs += ` data-raw="${escAttr(seg.text)}"`;
+    inner = renderTextSegmentHTML(seg.text, isLast);
+  } else if (seg.kind === "table-loading") {
+    attrs += ` data-cols="${seg.cols}"`;
+    inner = renderTableLoadingHTML(seg.cols) + (isLast ? '<span class="stream-cursor"></span>' : "");
+  } else if (seg.kind === "table-done") {
+    attrs += ` data-raw="${escAttr(seg.markdown)}"`;
+    inner = `<div class="table-wrap stream-table-done">${renderMarkdown(seg.markdown)}</div>` + (isLast ? '<span class="stream-cursor"></span>' : "");
+  }
+  return `<div class="stream-seg" ${attrs}>${inner}</div>`;
+}
+
+function streamBlocksHTML(content) {
+  const segs = splitStreamingSegments(content);
+  if (!segs.length) {
+    return '<div class="stream-seg" data-seg-kind="empty"><span class="stream-cursor"></span></div>';
+  }
+  return segs.map((seg, i) => streamSegmentHTML(seg, i === segs.length - 1)).join("");
+}
+
+function reconcileStreamContent(host, content) {
+  const segs = splitStreamingSegments(content);
+  if (!segs.length) {
+    if (host.children.length !== 1 || !host.children[0] || host.children[0].dataset.segKind !== "empty") {
+      host.innerHTML = '<div class="stream-seg" data-seg-kind="empty"><span class="stream-cursor"></span></div>';
+    }
+    return;
+  }
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const isLast = i === segs.length - 1;
+    const isLastStr = String(isLast);
+    const child = host.children[i];
+    if (child && child.dataset && child.dataset.segKind === seg.kind) {
+      if (seg.kind === "table-loading") {
+        if (child.dataset.cols === String(seg.cols) && child.dataset.isLast === isLastStr) continue;
+      } else {
+        const raw = seg.kind === "table-done" ? seg.markdown : seg.text;
+        if (child.dataset.raw === raw && child.dataset.isLast === isLastStr) continue;
+      }
+    }
+    const tmp = document.createElement("div");
+    tmp.innerHTML = streamSegmentHTML(seg, isLast);
+    const fresh = tmp.firstChild;
+    if (child) host.replaceChild(fresh, child);
+    else host.appendChild(fresh);
+  }
+  while (host.children.length > segs.length) {
+    host.removeChild(host.lastChild);
+  }
+}
+
 function renderStreaming(s, trailingSteps = [], botId = "") {
   const head = renderTurnHeaderAndDrawers({
     steps: trailingSteps,
@@ -1273,7 +1525,7 @@ function renderStreaming(s, trailingSteps = [], botId = "") {
   return `
     <div class="msg assistant final" id="msg-stream">
       ${head}
-      <div class="msg-content"><span id="stream-content">${esc(s.content)}</span><span class="stream-cursor"></span></div>
+      <div class="msg-content"><div id="stream-content" class="stream-blocks">${streamBlocksHTML(s.content)}</div></div>
     </div>`;
 }
 
@@ -5439,7 +5691,7 @@ function handleTokenDelta(ev) {
     } else {
       const el = $("#stream-content");
       if (el) {
-        el.textContent = stream.content;
+        reconcileStreamContent(el, stream.content);
         smartScroll();
       }
     }

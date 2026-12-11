@@ -88,6 +88,20 @@ func serveAsset(w http.ResponseWriter, r *http.Request, sub fs.FS, name string) 
 		return err
 	}
 
+	// Explicit content types for extensions minimal Alpine containers (without
+	// /etc/mime.types) can mis-sniff. http.ServeContent only sniffs when the
+	// header is unset, so setting it here guarantees the correct type.
+	if w.Header().Get("Content-Type") == "" {
+		switch strings.ToLower(path.Ext(name)) {
+		case ".svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+		case ".ico":
+			w.Header().Set("Content-Type", "image/x-icon")
+		case ".png":
+			w.Header().Set("Content-Type", "image/png")
+		}
+	}
+
 	http.ServeContent(w, r, name, st.ModTime(), bytes.NewReader(data))
 	return nil
 }

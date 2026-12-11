@@ -20,7 +20,7 @@ const vendorDir = join(outDir, "vendor");
 
 // Top-level Web UI assets. Helper ES modules may be added here; anything
 // written as web/<name>.js and listed is copied verbatim (no bundling).
-const assets = ["index.html", "app.js", "styles.css"];
+const assets = ["index.html", "app.js", "styles.css", "favicon.svg", "favicon.ico", "apple-touch-icon.png"];
 
 // Vendored UMD libraries served from /vendor/*.
 const vendorAssets = ["marked.min.js", "mermaid.min.js"];

@@ -813,6 +813,35 @@ span.turn-chip.thought.streaming:hover { background: transparent; border-color: 
 
 .stream-cursor { display: inline-block; width: 8px; height: 15px; background: var(--accent); vertical-align: -2px; animation: blink 0.9s step-end infinite; }
 
+/* Progressive block-aware streaming */
+.stream-blocks > .stream-seg:last-child > p.stream-para:last-child { margin-bottom: 0; }
+.stream-para { white-space: pre-wrap; margin: 0 0 10px; }
+.stream-table-loading table {
+  border-color: rgba(79, 156, 249, 0.45);
+  animation: streamTableFlash 1.35s ease-in-out infinite;
+}
+.stream-table-loading th,
+.stream-table-loading td {
+  height: 30px;
+  padding: 6px 12px;
+}
+.stream-table-cell-pulse {
+  display: block;
+  width: 100%;
+  height: 12px;
+  border-radius: 4px;
+  background: rgba(79, 156, 249, 0.16);
+  animation: streamCellPulse 1.35s ease-in-out infinite;
+}
+@keyframes streamTableFlash {
+  0%, 100% { opacity: 1; border-color: rgba(79, 156, 249, 0.45); box-shadow: 0 0 0 rgba(79, 156, 249, 0); }
+  50% { opacity: 0.6; border-color: rgba(79, 156, 249, 0.9); box-shadow: 0 0 14px rgba(79, 156, 249, 0.28); }
+}
+@keyframes streamCellPulse {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 0.65; }
+}
+
 /* ---------------------------------------------------------------- composer */
 .composer { flex: 0 0 auto; padding: 8px 18px 11px; border-top: 1px solid var(--border); background: var(--bg-1); }
 .composer.drag-over { outline: 2px dashed var(--accent); outline-offset: -2px; }

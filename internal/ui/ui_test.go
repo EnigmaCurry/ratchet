@@ -17,6 +17,9 @@ func TestHandlerServesAssets(t *testing.T) {
 		{"/index.html", "text/html"},
 		{"/app.js", "javascript"},
 		{"/styles.css", "text/css"},
+		{"/favicon.svg", "image/svg+xml"},
+		{"/favicon.ico", "image/x-icon"},
+		{"/apple-touch-icon.png", "image/png"},
 		{"/vendor/marked.min.js", "javascript"},
 		{"/vendor/mermaid.min.js", "javascript"},
 	}
