@@ -302,23 +302,27 @@ ask_var "RATCHET_LLM_DEFAULT_MODEL" \
     "Qwen4-35B-A3B"
 
 ask_var "RATCHET_ENABLE_TRANSCRIBE" \
-    "Deploy GPU Cohere Transcribe 2.0 voice STT service with 'just install'? (true/false)" \
+    "Deploy Cohere Transcribe 2.0 voice STT service with 'just install'? (false / true for NVIDIA CDI GPU / cpu)" \
     "false"
 
 ENABLE_STT="$(dotenv_get "$ENV_FILE" "RATCHET_ENABLE_TRANSCRIBE")"
 DEFAULT_STT_URL=""
-if [[ "${ENABLE_STT,,}" == "true" || "${ENABLE_STT}" == "1" || "${ENABLE_STT,,}" == "yes" ]]; then
-    DEFAULT_STT_URL="http://transcribe:8000/v1"
-fi
+case "${ENABLE_STT,,}" in
+    true|1|yes|cuda|gpu|cpu)
+        DEFAULT_STT_URL="http://transcribe:8000/v1"
+        ;;
+esac
 
 ask_var "RATCHET_STT_BASE_URL" \
     "Speech-to-text endpoint (http://transcribe:8000/v1 in Compose, or ssh://${CFG_CTX}:8091/v1 for local dev)" \
     "$DEFAULT_STT_URL"
 
-if [[ "${ENABLE_STT,,}" == "true" || "${ENABLE_STT}" == "1" || "${ENABLE_STT,,}" == "yes" ]]; then
-    ask_secret "HF_TOKEN" \
-        "Hugging Face token for downloading CohereLabs/cohere-transcribe-2.0 weights"
-fi
+case "${ENABLE_STT,,}" in
+    true|1|yes|cuda|gpu|cpu)
+        ask_secret "HF_TOKEN" \
+            "Hugging Face token for downloading CohereLabs/cohere-transcribe-2.0 weights"
+        ;;
+esac
 
 DEFAULT_SEARXNG_URL="$SERVER_SEARXNG_URL"
 ask_var "RATCHET_SEARXNG_URL" \

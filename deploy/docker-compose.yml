@@ -116,17 +116,19 @@ services:
 
   # -------------------------------------------------------------------------
   # transcribe: Optional GPU speech-to-text service (CohereLabs/cohere-transcribe-2.0).
-  # Enabled automatically by `just install` when RATCHET_ENABLE_TRANSCRIBE=true.
-  # Attached to `ratchet-control` (so `ratchet` reaches http://transcribe:8000/v1)
-  # and `default` (for initial Hugging Face model weight downloads).
+  # Enabled automatically by `just install` when RATCHET_ENABLE_TRANSCRIBE=true (or cuda).
+  # Uses CDI (`nvidia.com/gpu=all`), matching d.rymcg.tech `ollama` and `llama-cpp`.
+  # Set RATCHET_ENABLE_TRANSCRIBE=cpu to deploy `transcribe-cpu` without a GPU.
   # -------------------------------------------------------------------------
   transcribe:
     image: ratchet-cohere-transcribe:latest
     build:
       context: ./transcribe
-    profiles: ["transcribe"]
+    profiles: ["transcribe", "transcribe-cuda"]
     restart: unless-stopped
     ipc: host
+    devices:
+      - nvidia.com/gpu=all
     networks:
       - ratchet-control
       - default
@@ -143,13 +145,32 @@ services:
       HF_TOKEN: "${HF_TOKEN:-}"
     volumes:
       - ratchet-hf-cache:/root/.cache/huggingface
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
+
+  transcribe-cpu:
+    image: ratchet-cohere-transcribe:latest
+    build:
+      context: ./transcribe
+    profiles: ["transcribe-cpu"]
+    restart: unless-stopped
+    ipc: host
+    networks:
+      ratchet-control:
+        aliases:
+          - transcribe
+      default: {}
+    ports:
+      - "${TRANSCRIBE_BIND:-127.0.0.1}:${TRANSCRIBE_PORT:-8091}:8000"
+    environment:
+      COHERE_ASR_MODEL: "${COHERE_ASR_MODEL:-CohereLabs/cohere-transcribe-2.0}"
+      COHERE_ASR_TRANSCRIPT_MODE: "${COHERE_ASR_TRANSCRIPT_MODE:-clean}"
+      COHERE_ASR_DEFAULT_LANGUAGE: "${COHERE_ASR_DEFAULT_LANGUAGE:-}"
+      COHERE_ASR_DTYPE: "${COHERE_ASR_DTYPE:-float32}"
+      COHERE_ASR_PRELOAD: "${COHERE_ASR_PRELOAD:-1}"
+      COHERE_ASR_IDLE_UNLOAD_SECONDS: "${COHERE_ASR_IDLE_UNLOAD_SECONDS:-0}"
+      COHERE_ASR_API_KEY: "${COHERE_ASR_API_KEY:-}"
+      HF_TOKEN: "${HF_TOKEN:-}"
+    volumes:
+      - ratchet-hf-cache:/root/.cache/huggingface
 
 networks:
   ratchet-control:

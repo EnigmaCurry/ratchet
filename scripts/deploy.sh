@@ -58,8 +58,11 @@ fi
 
 PROFILE_ARGS=()
 case "${RATCHET_ENABLE_TRANSCRIBE:-false}" in
-    true|TRUE|1|yes|YES|on|ON)
+    true|TRUE|1|yes|YES|on|ON|cuda|CUDA|gpu|GPU)
         PROFILE_ARGS+=(--profile transcribe)
+        ;;
+    cpu|CPU)
+        PROFILE_ARGS+=(--profile transcribe-cpu)
         ;;
 esac
 
