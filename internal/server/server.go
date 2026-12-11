@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -1371,6 +1372,49 @@ func (lw *lazyArchiveResponseWriter) Write(p []byte) (int, error) {
 	return lw.ResponseWriter.Write(p)
 }
 
+func sanitizeArchiveDomain(host string) string {
+	host = strings.TrimSpace(host)
+	if i := strings.IndexByte(host, ','); i >= 0 {
+		host = strings.TrimSpace(host[:i])
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	host = strings.ToLower(strings.TrimSpace(host))
+	var b strings.Builder
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-.")
+}
+
+func (s *Server) exportArchiveFilename(r *http.Request, podSlug string, now time.Time) string {
+	domain := sanitizeArchiveDomain(r.Header.Get("X-Forwarded-Host"))
+	if domain == "" {
+		reqHost := sanitizeArchiveDomain(r.Host)
+		cfgRP := sanitizeArchiveDomain(s.deps.Cfg.WebAuthnRPID)
+		if reqHost != "" && !(reqHost == "example.com" && cfgRP != "") {
+			domain = reqHost
+		} else if cfgRP != "" {
+			domain = cfgRP
+		}
+	}
+	if domain == "" {
+		domain = "localhost"
+	}
+	slug := strings.TrimSpace(podSlug)
+	if slug == "" {
+		slug = "pod"
+	}
+	return fmt.Sprintf("%s-%s-%s.7z", domain, slug, now.Format("2006-01-02"))
+}
+
 // handleExportWorkspace streams a `.7z` archive of a Pod's /workspace. For
 // encrypted Pods the browser wraps the stream into a `.7z.fido` archive using
 // the WebAuthn PRF `rpId` from /api/security/status.
@@ -1395,11 +1439,7 @@ func (s *Server) handleExportWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slug := strings.TrimSpace(pod.Slug)
-	if slug == "" {
-		slug = "pod"
-	}
-	filename := slug + "-workspace.7z"
+	filename := s.exportArchiveFilename(r, pod.Slug, time.Now())
 	lw := &lazyArchiveResponseWriter{ResponseWriter: w, filename: filename}
 
 	err = s.deps.Sandbox.ExportWorkspace7z(r.Context(), pod, lw)

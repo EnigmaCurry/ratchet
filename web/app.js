@@ -5566,6 +5566,29 @@ async function parseFido7zHeader(file) {
   return { header, headerLen, prefixAndHeader };
 }
 
+function sanitizeArchiveDomain(host) {
+  const h = String(host || "localhost")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "");
+  return h || "localhost";
+}
+
+function localISODate(d = new Date()) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function workspaceArchiveBaseName(pod, domainHint) {
+  const domain = sanitizeArchiveDomain(window.location.hostname || domainHint || "localhost");
+  const slug = (pod && pod.slug) || "pod";
+  return `${domain}-${slug}-${localISODate()}.7z`;
+}
+
 function sanitizeFido7zFilename(name) {
   let base = String(name || "workspace.7z")
     .replace(/^.*[\\/]/, "")
@@ -5599,8 +5622,8 @@ async function exportWorkspace(pod) {
 }
 
 async function downloadWorkspacePlain(pod) {
-  const filename = `${pod.slug}-workspace.7z`;
-  toast(`Preparing ${pod.slug}-workspace.7z…`);
+  const filename = workspaceArchiveBaseName(pod);
+  toast(`Preparing ${filename}…`);
   try {
     const resp = await fetch(`/api/pods/${encodeURIComponent(pod.id)}/workspace/export`, { credentials: "same-origin" });
     if (!resp.ok) {
@@ -5649,14 +5672,15 @@ async function openExportEncryptedWorkspaceModal(pod) {
     return cred;
   });
   const uvPolicy = fido7zUvPolicy(keys);
+  const previewBaseName = workspaceArchiveBaseName(pod, rpId);
 
   const body = `
     <div class="muted small" style="margin-bottom:14px">
-      Encrypt <b>${esc(pod.slug)}-workspace.7z</b> in your browser using WebAuthn PRF (<code>hmac-secret</code>). The resulting <b>.7z.fido</b> archive is bound strictly to the single FIDO2 key you touch now.
+      Encrypt <b>${esc(previewBaseName)}</b> in your browser using WebAuthn PRF (<code>hmac-secret</code>). The resulting <b>.7z.fido</b> archive is bound strictly to the single FIDO2 key you touch now.
     </div>
     <div class="fido-meta-grid">
       <div><span class="k">Pod</span><span class="v">${esc(pod.display_name || pod.slug)}</span></div>
-      <div><span class="k">Archive</span><span class="v mono">${esc(pod.slug)}-workspace.7z.fido</span></div>
+      <div><span class="k">Archive</span><span class="v mono">${esc(previewBaseName)}.fido</span></div>
       <div><span class="k">RP ID</span><span class="v mono">${esc(rpId)}</span></div>
       <div><span class="k">Security Keys</span><span class="v">${keys.length} enrolled</span></div>
     </div>
@@ -5727,6 +5751,7 @@ async function startFido7zExportTouch(pod, ctx) {
     const matched = ((sec && sec.webauthn) || []).find((c) => c.credential_id === credIdB64Url);
     if (matched && Array.isArray(matched.transports)) transportsArr = matched.transports;
 
+    const baseFilename = workspaceArchiveBaseName(pod, rpId);
     const header = {
       v: 1,
       kdf: "hkdf-sha256",
@@ -5740,7 +5765,7 @@ async function startFido7zExportTouch(pod, ctx) {
       prf_salt: bufToB64Url(prfSaltBytes),
       hkdf_salt: bufToB64Url(hkdfSaltBytes),
       nonce_prefix: bufToB64Url(noncePrefixBytes),
-      filename: `${pod.slug}-workspace.7z`,
+      filename: baseFilename,
       created_at: new Date().toISOString(),
     };
 
@@ -5779,7 +5804,7 @@ async function startFido7zExportTouch(pod, ctx) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${pod.slug}-workspace.7z.fido`;
+    a.download = `${baseFilename}.fido`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     toast("Encrypted workspace exported", "ok");

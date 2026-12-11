@@ -70,11 +70,11 @@ Every Pod's `/workspace` can be downloaded as a `.7z` archive from the Web UI (o
 never touches the Control Plane disk.
 
 - **Plain Pods** export a normal `application/x-7z-compressed` `.7z` file
-  (`<slug>-workspace.7z`).
+  (`<domain>-<pod>-<YYYY-MM-DD>.7z`).
 - **Encrypted Pods** require the workspace to be unlocked (the endpoint returns
   `423 Locked` otherwise). The browser fetches the authoritative WebAuthn `rp_id`
   from `GET /api/security/status`, then wraps the `.7z` stream into a
-  `.7z.fido` archive client-side using the `RFIDO7Z\x01` v1 format: a JSON header
+  `<domain>-<pod>-<YYYY-MM-DD>.7z.fido` archive client-side using the `RFIDO7Z\x01` v1 format: a JSON header
   (`rp_id`, `credential_id`, WebAuthn PRF `prf_salt`, HKDF salt, nonce prefix,
   chunk size) followed by chunked AES-256-GCM ciphertext keyed by the hardware
   key's WebAuthn PRF (`hmac-secret`) output. Decryption happens entirely in the
@@ -84,10 +84,10 @@ never touches the Control Plane disk.
 
   ```bash
   pip install fido2 cryptography
-  ./scripts/decrypt-fido-archive.py workspace.7z.fido -o workspace.7z
+  ./scripts/decrypt-fido-archive.py ratchet.example.com-my-pod-2026-12-11.7z.fido
 
   # Print the parsed public header without any dependencies:
-  ./scripts/decrypt-fido-archive.py workspace.7z.fido --inspect
+  ./scripts/decrypt-fido-archive.py ratchet.example.com-my-pod-2026-12-11.7z.fido --inspect
   ```
 
   The CLI enumerates USB/HID CTAP2 keys, prompts for a FIDO2 PIN only when the

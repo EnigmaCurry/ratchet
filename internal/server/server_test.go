@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/config"
@@ -2257,8 +2258,21 @@ func TestWorkspaceExportEndpoint(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); ct != "application/x-7z-compressed" {
 		t.Fatalf("content-type = %q", ct)
 	}
-	if cd := rec.Header().Get("Content-Disposition"); cd != `attachment; filename="plain-workspace.7z"` {
-		t.Fatalf("content-disposition = %q", cd)
+	today := time.Now().Format("2006-01-02")
+	wantCD := fmt.Sprintf(`attachment; filename="ratchet.d.rymcg.tech-plain-%s.7z"`, today)
+	if cd := rec.Header().Get("Content-Disposition"); cd != wantCD {
+		t.Fatalf("content-disposition = %q, want %q", cd, wantCD)
+	}
+
+	// Explicit X-Forwarded-Host full domain name takes precedence and strips port.
+	xfReq := httptest.NewRequest(http.MethodGet, "/api/pods/"+plain.ID+"/workspace/export", nil)
+	authHdr(xfReq)
+	xfReq.Header.Set("X-Forwarded-Host", "sub.ratchet.d.rymcg.tech:8443")
+	xfRec := httptest.NewRecorder()
+	srv.ServeHTTP(xfRec, xfReq)
+	wantXFCD := fmt.Sprintf(`attachment; filename="sub.ratchet.d.rymcg.tech-plain-%s.7z"`, today)
+	if cd := xfRec.Header().Get("Content-Disposition"); cd != wantXFCD {
+		t.Fatalf("x-forwarded-host content-disposition = %q, want %q", cd, wantXFCD)
 	}
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing nosniff header")
