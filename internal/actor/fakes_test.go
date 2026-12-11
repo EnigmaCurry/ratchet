@@ -706,6 +706,9 @@ func (f *fakeSandbox) ResetPodVM(ctx context.Context, pod model.Pod) error { ret
 func (f *fakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
 	return nil
 }
+func (f *fakeSandbox) RenameBotWorkspace(ctx context.Context, pod model.Pod, oldName, newName string) error {
+	return nil
+}
 func (f *fakeSandbox) BeginTurn(podID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

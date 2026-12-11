@@ -2050,3 +2050,49 @@ func TestEncryptedPodGocryptfsBootReapAndLock(t *testing.T) {
 		t.Fatalf("expected locked after keyring wipe, got %+v", st)
 	}
 }
+
+func TestCoalesceBotRenames(t *testing.T) {
+	cases := []struct {
+		name     string
+		pending  [][2]string
+		old, new string
+		want     [][2]string
+	}{
+		{name: "append", old: "a", new: "b", want: [][2]string{{"a", "b"}}},
+		{name: "chain", pending: [][2]string{{"a", "b"}}, old: "b", new: "c", want: [][2]string{{"a", "c"}}},
+		{name: "self-canceling cycle", pending: [][2]string{{"a", "b"}}, old: "b", new: "a", want: [][2]string{}},
+		{name: "unrelated append", pending: [][2]string{{"x", "y"}}, old: "a", new: "b", want: [][2]string{{"x", "y"}, {"a", "b"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := coalesceBotRenames(tc.pending, tc.old, tc.new)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("got %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestRenameBotWorkspaceValidation(t *testing.T) {
+	m := &SandboxManager{}
+	ctx := context.Background()
+	pod := testPod("ren")
+
+	// No-ops: empty names or an identity rename.
+	for _, tc := range [][2]string{{"", "b"}, {"a", ""}, {"a", "a"}} {
+		if err := m.RenameBotWorkspace(ctx, pod, tc[0], tc[1]); err != nil {
+			t.Fatalf("expected nil error for (%q, %q), got %v", tc[0], tc[1], err)
+		}
+	}
+	// Invalid names are rejected before any Docker interaction.
+	for _, tc := range [][2]string{{"has space", "ok"}, {"ok", "has space"}, {"a/b", "ok"}} {
+		if err := m.RenameBotWorkspace(ctx, pod, tc[0], tc[1]); err == nil {
+			t.Fatalf("expected error for (%q, %q)", tc[0], tc[1])
+		}
+	}
+}

@@ -397,6 +397,9 @@ func (e *Engine) TriggerWebhook(ctx context.Context, wh model.Webhook, headers m
 	if err != nil {
 		return "", err
 	}
+	if pod.Encrypted {
+		return "", fmt.Errorf("actor: encrypted pods do not allow incoming webhooks")
+	}
 	_, mb, err := e.deliver(ctx, pod, bot, deliverSpec{
 		eventType: model.EventWebhook,
 		content:   renderWebhookPrompt(wh.PromptTemplate, rawBody),

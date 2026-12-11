@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -149,6 +150,12 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	if err := validateSlugOrName(bot.Name, "bot name"); err != nil {
 		return model.Bot{}, err
 	}
+
+	prev, err := s.GetBot(ctx, bot.ID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+
 	exists, err := s.botNameExists(ctx, bot.PodID, bot.Name, bot.ID)
 	if err != nil {
 		return model.Bot{}, err
@@ -173,6 +180,30 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return model.Bot{}, ErrNotFound
 	}
+
+	// A bot rename migrates its cached skill paths to the new /workspace/bots/<name>.
+	if prev.Name != bot.Name {
+		cached, err := s.GetCachedPodSkills(ctx, bot.PodID, prev.Name)
+		if err == nil && len(cached) > 0 {
+			oldPrefix := "/workspace/bots/" + prev.Name + "/"
+			newPrefix := "/workspace/bots/" + bot.Name + "/"
+			for i := range cached {
+				if strings.HasPrefix(cached[i].SandboxPath, oldPrefix) {
+					cached[i].SandboxPath = newPrefix + strings.TrimPrefix(cached[i].SandboxPath, oldPrefix)
+				}
+			}
+			if err := s.SaveCachedPodSkills(ctx, bot.PodID, bot.Name, cached); err != nil {
+				return model.Bot{}, err
+			}
+		}
+		// Always remove the stale (pod_id, prev.Name) row, even when empty.
+		if _, err := s.db.ExecContext(ctx,
+			`DELETE FROM cached_pod_skills WHERE pod_id = ? AND bot_name = ?`,
+			bot.PodID, prev.Name); err != nil {
+			return model.Bot{}, err
+		}
+	}
+
 	return s.GetBot(ctx, bot.ID)
 }
 

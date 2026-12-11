@@ -937,3 +937,87 @@ func TestEncryptedPodAndSecurityCredentials(t *testing.T) {
 		t.Fatalf("DeleteWebAuthnCredential: %v", err)
 	}
 }
+
+func TestUpdateBotRenameMigratesCachedSkills(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	pod := mustCreatePod(t, s, "rename")
+	bot := mustCreateBot(t, s, pod.ID, "old-name")
+
+	oldSkills := []model.SkillMeta{
+		{Name: "alpha", Scope: "bot", SandboxPath: "/workspace/bots/old-name/skills/alpha/SKILL.md"},
+		{Name: "beta", Scope: "pod", SandboxPath: "/workspace/skills/beta/SKILL.md"},
+	}
+	if err := s.SaveCachedPodSkills(ctx, pod.ID, "old-name", oldSkills); err != nil {
+		t.Fatalf("seed skills: %v", err)
+	}
+
+	bot.Name = "new-name"
+	got, err := s.UpdateBot(ctx, bot)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if got.Name != "new-name" {
+		t.Fatalf("name = %q", got.Name)
+	}
+
+	migrated, err := s.GetCachedPodSkills(ctx, pod.ID, "new-name")
+	if err != nil {
+		t.Fatalf("get migrated: %v", err)
+	}
+	if len(migrated) != 2 {
+		t.Fatalf("expected 2 migrated skills, got %d: %+v", len(migrated), migrated)
+	}
+	var alphaPath, betaPath string
+	for _, sk := range migrated {
+		switch sk.Name {
+		case "alpha":
+			alphaPath = sk.SandboxPath
+		case "beta":
+			betaPath = sk.SandboxPath
+		}
+	}
+	if alphaPath != "/workspace/bots/new-name/skills/alpha/SKILL.md" {
+		t.Fatalf("alpha path not migrated: %q", alphaPath)
+	}
+	if betaPath != "/workspace/skills/beta/SKILL.md" {
+		t.Fatalf("pod-scoped beta path unexpectedly changed: %q", betaPath)
+	}
+
+	stale, err := s.GetCachedPodSkills(ctx, pod.ID, "old-name")
+	if err != nil {
+		t.Fatalf("get stale: %v", err)
+	}
+	if len(stale) != 0 {
+		t.Fatalf("expected stale old-name row removed, got %+v", stale)
+	}
+}
+
+func TestUpdateBotRenameDeletesStaleSkillRowWhenEmpty(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	pod := mustCreatePod(t, s, "rename-empty")
+	bot := mustCreateBot(t, s, pod.ID, "empty-old")
+
+	// Seed an empty (but present) cached row for the old name.
+	if err := s.SaveCachedPodSkills(ctx, pod.ID, "empty-old", []model.SkillMeta{}); err != nil {
+		t.Fatalf("seed empty skills: %v", err)
+	}
+
+	bot.Name = "empty-new"
+	if _, err := s.UpdateBot(ctx, bot); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+
+	var staleCount int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM cached_pod_skills WHERE pod_id = ? AND bot_name = ?`,
+		pod.ID, "empty-old").Scan(&staleCount); err != nil {
+		t.Fatalf("count stale: %v", err)
+	}
+	if staleCount != 0 {
+		t.Fatalf("expected stale empty row removed, found %d row(s)", staleCount)
+	}
+}

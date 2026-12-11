@@ -565,6 +565,9 @@ func (s *fakeSandbox) ResetPodVM(ctx context.Context, pod model.Pod) error { ret
 func (s *fakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
 	return nil
 }
+func (s *fakeSandbox) RenameBotWorkspace(ctx context.Context, pod model.Pod, oldName, newName string) error {
+	return nil
+}
 func (s *fakeSandbox) BeginTurn(podID string)                           {}
 func (s *fakeSandbox) EndTurn(podID string)                             {}
 func (s *fakeSandbox) SetExitCallback(fn func(model.ProcessExitNotice)) {}

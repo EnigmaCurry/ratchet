@@ -108,11 +108,27 @@ func (m *memSandbox) ApplyPodLimits(context.Context, model.Pod) error           
 func (m *memSandbox) KillPodPID(context.Context, model.Pod, int, string) error  { return nil }
 func (m *memSandbox) ResetPodVM(context.Context, model.Pod) error               { return nil }
 func (m *memSandbox) RemovePodResources(context.Context, model.Pod, bool) error { return nil }
-func (m *memSandbox) BeginTurn(string)                                          {}
-func (m *memSandbox) EndTurn(string)                                            {}
-func (m *memSandbox) SetExitCallback(func(model.ProcessExitNotice))             {}
-func (m *memSandbox) SetVMStatusCallback(func(model.PodVMStatus))               {}
-func (m *memSandbox) StartReaper(context.Context)                               {}
+func (m *memSandbox) RenameBotWorkspace(_ context.Context, pod model.Pod, oldName, newName string) error {
+	if oldName == "" || newName == "" || oldName == newName {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefix := pod.ID + ":/workspace/bots/" + oldName + "/"
+	for k, v := range m.files {
+		if strings.HasPrefix(k, prefix) {
+			newKey := pod.ID + ":/workspace/bots/" + newName + "/" + strings.TrimPrefix(k, prefix)
+			delete(m.files, k)
+			m.files[newKey] = v
+		}
+	}
+	return nil
+}
+func (m *memSandbox) BeginTurn(string)                              {}
+func (m *memSandbox) EndTurn(string)                                {}
+func (m *memSandbox) SetExitCallback(func(model.ProcessExitNotice)) {}
+func (m *memSandbox) SetVMStatusCallback(func(model.PodVMStatus))   {}
+func (m *memSandbox) StartReaper(context.Context)                   {}
 
 // scriptedLLM simulates bifrost SSE responses driven by prompt inspection.
 type scriptedLLM struct {

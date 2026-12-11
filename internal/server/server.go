@@ -624,6 +624,27 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	// Auto-create a default bot named after the Pod so every Pod starts with at
+	// least one agent ready to receive messages. Roll the Pod back if this fails.
+	defaultBotDisplayName := created.DisplayName
+	if strings.TrimSpace(defaultBotDisplayName) == "" {
+		defaultBotDisplayName = created.Slug
+	}
+	if _, err := s.deps.Store.CreateBot(r.Context(), model.Bot{
+		PodID:         created.ID,
+		Name:          created.Slug,
+		DisplayName:   defaultBotDisplayName,
+		Model:         s.deps.Cfg.LLMDefaultModel,
+		ContextWindow: s.deps.Cfg.DefaultContextTokens,
+		DefaultCwd:    "/workspace",
+		State:         model.BotStateSleeping,
+	}); err != nil {
+		_ = s.deps.Store.DeletePod(r.Context(), created.ID)
+		writeError(w, http.StatusInternalServerError, "create default bot: "+err.Error())
+		return
+	}
+
 	if created.Encrypted && len(initialDEK) == 32 && s.deps.Vault != nil {
 		s.deps.Vault.UnlockPodWithDEK(created, initialDEK)
 		created.Locked = false
@@ -966,6 +987,14 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	// A rename migrates the bot's workspace directory (/workspace/bots/<name>).
+	if existing.Name != updated.Name && s.deps.Sandbox != nil {
+		if pod, perr := s.deps.Store.GetPod(r.Context(), updated.PodID); perr == nil {
+			_ = s.deps.Sandbox.RenameBotWorkspace(r.Context(), pod, existing.Name, updated.Name)
+		}
+	}
+
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -1363,6 +1392,10 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	if pod.Encrypted {
+		writeError(w, http.StatusForbidden, "encrypted pods do not allow incoming webhooks")
+		return
+	}
 	var req model.Webhook
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1390,6 +1423,15 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 	existing, err := s.deps.Store.GetWebhook(r.Context(), r.PathValue("webhookID"))
 	if err != nil {
 		s.writeStoreError(w, err)
+		return
+	}
+	pod, err := s.deps.Store.GetPod(r.Context(), existing.PodID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if pod.Encrypted {
+		writeError(w, http.StatusForbidden, "encrypted pods do not allow incoming webhooks")
 		return
 	}
 	var req model.Webhook
@@ -1441,6 +1483,15 @@ func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
 	wh, err := s.deps.Store.GetWebhookBySlug(r.Context(), r.PathValue("slug"))
 	if err != nil {
 		s.writeStoreError(w, err)
+		return
+	}
+	pod, err := s.deps.Store.GetPod(r.Context(), wh.PodID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if pod.Encrypted {
+		writeError(w, http.StatusForbidden, "encrypted pods do not allow incoming webhooks")
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))

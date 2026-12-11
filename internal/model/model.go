@@ -343,6 +343,7 @@ type SandboxManager interface {
 	KillPodPID(ctx context.Context, pod Pod, pid int, signal string) error
 	ResetPodVM(ctx context.Context, pod Pod) error
 	RemovePodResources(ctx context.Context, pod Pod, removeVolume bool) error
+	RenameBotWorkspace(ctx context.Context, pod Pod, oldName, newName string) error
 	BeginTurn(podID string)
 	EndTurn(podID string)
 	SetExitCallback(fn func(ProcessExitNotice))

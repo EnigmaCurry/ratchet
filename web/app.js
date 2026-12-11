@@ -1359,6 +1359,8 @@ function renderMain(opts = {}) {
     updateThreadHead(bot);
     updateThreadBanner(bot, pod);
     updateThreadTimeline(bot, pod, opts);
+    const ta = $("#composer-input");
+    if (ta) ta.placeholder = "Message " + (bot.display_name || bot.name) + "…";
   }
 }
 
@@ -1399,26 +1401,72 @@ function renderComposer(bot) {
   const sttOn = sttEnabled();
   const autoOn = voiceAutoSend();
   const micBtn = `<button type="button" class="btn voice-btn ${sttOn ? "" : "stt-disabled"}" id="voice-mic-btn" data-action="voice-toggle" aria-label="Record voice (Alt+M)" title="${sttOn ? "Record voice (Alt+M)" : "Voice input not configured — run 'just transcribe-up' and set RATCHET_STT_BASE_URL"}">🎙</button>`;
-  const autoSend = sttOn
-    ? `<button type="button" class="composer-pill voice-auto ${autoOn ? "active" : ""}" data-action="voice-auto-send" title="Auto-send transcribed text (currently ${autoOn ? "ON" : "OFF"})">⚡ Auto-send</button>`
-    : "";
+  const autoSub = sttOn
+    ? "Send automatically after voice transcription"
+    : "Send automatically after voice transcription (voice input not configured)";
   return `
     <div class="composer" data-bot-id="${escAttr(bot.id)}">
-      <div class="composer-toolbar">
-        <button type="button" class="composer-pill" data-action="open-draw" title="Draw &amp; annotate a sketch">✏️ Draw</button>
-        <button type="button" class="composer-pill" data-action="open-image-picker" title="Attach an image">📎 Image</button>
-        <button type="button" class="composer-pill" data-action="start-interview" title="Ask the bot to interview you">🎯 Interview me</button>
-        ${autoSend}
-        <input type="file" id="composer-file" accept="image/*" hidden />
-      </div>
+      <input type="file" id="composer-file" accept="image/*" hidden />
       <div id="voice-bar-slot" class="voice-bar-slot"></div>
       <div id="composer-attachments" class="composer-attachments" ${atts.length ? "" : "hidden"}>${renderAttachmentChips(atts)}</div>
       <div class="composer-inner">
+        <div class="composer-menu-wrap">
+          <button type="button" class="btn composer-icon-btn" id="composer-plus-btn" data-action="toggle-attach-menu" aria-label="Add attachment" title="Draw or attach image" aria-expanded="false">+</button>
+          <div class="composer-popover left" id="composer-attach-menu" hidden>
+            <button type="button" class="composer-menu-item" data-action="open-draw"><span class="mi-icon">✏️</span><span>Draw</span></button>
+            <button type="button" class="composer-menu-item" data-action="open-image-picker"><span class="mi-icon">📎</span><span>Add Image</span></button>
+          </div>
+        </div>
         <textarea id="composer-input" rows="1" placeholder="Message ${esc(bot.display_name || bot.name)}…"></textarea>
+        <div class="composer-menu-wrap">
+          <button type="button" class="btn composer-icon-btn composer-settings-btn ${autoOn ? "has-active" : ""}" id="composer-settings-btn" data-action="toggle-input-settings" aria-label="Input settings" title="Input settings" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4h4M10 4h4M2 8h1M11 8h3M2 12h7M13 12h1"/><circle cx="8" cy="4" r="1.7"/><circle cx="10" cy="8" r="1.7"/><circle cx="11" cy="12" r="1.7"/></svg></button>
+          <div class="composer-popover right" id="composer-settings-menu" hidden>
+            <div class="composer-popover-title">Input settings</div>
+            <button type="button" class="composer-menu-toggle voice-auto ${autoOn ? "active" : ""}" data-action="voice-auto-send" role="switch" aria-checked="${autoOn ? "true" : "false"}">
+              <span class="mi-main"><span>⚡ Auto-send</span><span class="mi-sub">${autoSub}</span></span>
+              <span class="mi-switch"><span class="mi-switch-knob"></span></span>
+            </button>
+          </div>
+        </div>
         ${micBtn}
         <button class="btn primary" id="send-btn" title="Enter or Ctrl+Enter to send · Shift+Enter for newline">Send</button>
       </div>
     </div>`;
+}
+
+function closeComposerMenus() {
+  for (const menuId of ["composer-attach-menu", "composer-settings-menu"]) {
+    const menu = $("#" + menuId);
+    if (menu) menu.hidden = true;
+  }
+  for (const btnId of ["composer-plus-btn", "composer-settings-btn"]) {
+    const btn = $("#" + btnId);
+    if (btn) {
+      btn.setAttribute("aria-expanded", "false");
+      btn.classList.remove("menu-open");
+    }
+  }
+}
+
+function toggleComposerMenu(menuId, btnId) {
+  const menu = $("#" + menuId);
+  const btn = $("#" + btnId);
+  if (!menu) return;
+  const otherMenuId = menuId === "composer-attach-menu" ? "composer-settings-menu" : "composer-attach-menu";
+  const otherBtnId = menuId === "composer-attach-menu" ? "composer-settings-btn" : "composer-plus-btn";
+  const otherMenu = $("#" + otherMenuId);
+  if (otherMenu) otherMenu.hidden = true;
+  const otherBtn = $("#" + otherBtnId);
+  if (otherBtn) {
+    otherBtn.setAttribute("aria-expanded", "false");
+    otherBtn.classList.remove("menu-open");
+  }
+  const willOpen = menu.hidden;
+  menu.hidden = !willOpen;
+  if (btn) {
+    btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    btn.classList.toggle("menu-open", willOpen);
+  }
 }
 
 function mountComposer(bot) {
@@ -1807,7 +1855,13 @@ function renderVoiceUI() {
 }
 
 function updateVoiceAutoSendButton() {
-  $$(".voice-auto").forEach((b) => b.classList.toggle("active", voiceAutoSend()));
+  const on = voiceAutoSend();
+  $$(".voice-auto").forEach((b) => {
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-checked", on ? "true" : "false");
+  });
+  const settingsBtn = $("#composer-settings-btn");
+  if (settingsBtn) settingsBtn.classList.toggle("has-active", on);
 }
 
 function toggleVoice(target) {
@@ -3112,6 +3166,8 @@ function switchTab(el) {
   const modal = el.closest(".modal");
   $$(".tab", modal).forEach((t) => t.classList.toggle("active", t.dataset.tab === tab));
   $$("[data-pane]", modal).forEach((p) => (p.hidden = p.dataset.pane !== tab));
+  const podFooter = modal.querySelector("[data-pod-form-footer]");
+  if (podFooter) podFooter.hidden = !["general", "runtime", "access"].includes(tab);
 }
 
 // --- Pod modal -------------------------------------------------------------
@@ -3149,7 +3205,16 @@ function previewNewPodDefaults(displayName) {
 function openPodModal(existing) {
   const p = existing || {};
   const isNew = !existing;
-  const tabs = isNew ? "" : tabBar("pod-tab", [["general", "General"], ["vm", "Container"], ["webhooks", "Webhooks"], ["skills", "Skills"]], "general");
+  const configTabs = [["general", "General"], ["runtime", "Runtime"], ["access", "Access"]];
+  const tabs = isNew
+    ? tabBar("pod-tab", configTabs, "general")
+    : tabBar(
+        "pod-tab",
+        p.encrypted
+          ? [...configTabs, ["vm", "Container"], ["skills", "Skills"]]
+          : [...configTabs, ["vm", "Container"], ["webhooks", "Webhooks"], ["skills", "Skills"]],
+        "general"
+      );
 
   const me = state.me || {};
   const initCPU = isNew ? (me.default_pod_cpus > 0 ? String(me.default_pod_cpus) : "") : p.cpu_limit > 0 ? String(p.cpu_limit) : "";
@@ -3172,7 +3237,7 @@ function openPodModal(existing) {
           <span class="label">${POD_LOCKED_EMOJI} Encrypt workspace volume (zero-knowledge gocryptfs)</span>
         </label>
         <div class="small muted" style="margin:4px 0 0 2px">
-          Opt-in AES-256-GCM encryption at rest wrapped by your WebAuthn PRF hardware key and offline recovery key. Locks on inactivity (12h default) and on every Ratchet restart.
+          Opt-in AES-256-GCM encryption at rest wrapped by your WebAuthn PRF hardware key and offline recovery key. Locks on inactivity (12h default) and on every Ratchet restart. Incoming webhooks are disabled on encrypted Pods.
         </div>
         <div id="pod-encrypt-options" hidden style="margin-top:10px">
           ${
@@ -3208,6 +3273,7 @@ function openPodModal(existing) {
               : `<button type="button" class="btn small danger" data-action="lock-pod" data-pod-id="${escAttr(p.id)}">${POD_LOCKED_EMOJI} Lock Pod</button>`
           }
         </div>
+        <div class="small muted" style="margin:8px 0 0 0">Incoming webhooks are disabled on encrypted Pods.</div>
         <div style="margin-top:10px">
           ${field(
             "Auto-lock inactivity timeout (hours)",
@@ -3216,55 +3282,62 @@ function openPodModal(existing) {
           )}
         </div>
       </div>`
-      : "";
+      : `<div class="small muted" style="margin-top:4px">Workspace volume is unencrypted (volume encryption can only be enabled when creating a new Pod).</div>`;
 
   const initDefaults = previewNewPodDefaults("");
 
-  const general = `
+  const body = `
+    ${tabs}
     <form data-form="pod" data-pod-id="${escAttr(p.id || "")}">
-      <div class="field-row">
-        ${field("Display name", `<input type="text" name="display_name" id="pod-display-name-input" value="${escAttr(p.display_name || "")}" placeholder="${escAttr(isNew ? initDefaults.displayPlaceholder : "My Pod")}">`)}
+      <div data-pane="general">
+        <div class="field-row">
+          ${field("Display name", `<input type="text" name="display_name" id="pod-display-name-input" value="${escAttr(p.display_name || "")}" placeholder="${escAttr(isNew ? initDefaults.displayPlaceholder : "My Pod")}">`)}
+          ${field(
+            isNew ? "Slug (optional)" : "Slug",
+            `<input type="text" name="slug" id="pod-slug-input" value="${escAttr(p.slug || "")}" ${isNew ? "" : "disabled"} placeholder="${escAttr(isNew ? initDefaults.slugPlaceholder : "infra")}">`,
+            isNew ? esc("Auto-generated if blank (used for Docker volume & cross-pod <slug>/<bot>)") : ""
+          )}
+        </div>
+        ${encryptionSection}
+      </div>
+      <div data-pane="runtime" hidden>
+        <div class="field-row">
+          ${field("Sandbox image", `<input type="text" name="sandbox_image" value="${escAttr(p.sandbox_image || "")}" placeholder="ratchet-sandbox:latest">`)}
+          ${field("Idle reap (seconds)", `<input type="number" name="idle_reap_seconds" min="10" value="${num(p.idle_reap_seconds, 120)}">`)}
+        </div>
+        <div class="field-row">
+          ${field("Max CPU (cores)", `<input type="number" name="cpu_limit" min="0" step="0.05" ${cpuMaxAttr} value="${escAttr(initCPU)}" placeholder="Unlimited">`, cpuHint)}
+          ${field("Max Memory (MB)", `<input type="number" name="memory_limit_mb" min="0" step="64" ${memMaxAttr} value="${escAttr(initMem)}" placeholder="Unlimited">`, memHint)}
+        </div>
+        ${field("Environment variables", `<textarea name="env" rows="4" placeholder="KEY=VALUE">${esc(objToKV(p.env || {}))}</textarea>`, "One KEY=VALUE per line")}
+      </div>
+      <div data-pane="access" hidden>
+        <label class="toggle" style="margin-bottom:8px">
+          <input type="checkbox" name="privileged" ${p.privileged ? "checked" : ""}>
+          <span class="track"></span>
+          <span class="label">Privileged Pod</span>
+        </label>
+        <div class="small muted" style="margin:2px 0 14px 2px">
+          ${
+            isNew
+              ? "Privilege is latched at daemon startup; changes require a Control Plane restart."
+              : p.privileged !== p.privileged_active
+                ? '<b style="color:var(--amber)">Restart required</b> — the change takes effect after a Control Plane restart.'
+                : "Changes require a Control Plane restart to take effect."
+          }
+        </div>
+        <label class="toggle" style="margin-bottom:8px">
+          <input type="checkbox" name="allow_privileged" ${p.allow_privileged_messages ? "checked" : ""}>
+          <span class="track"></span>
+          <span class="label">Allow messages from privileged pods</span>
+        </label>
         ${field(
-          isNew ? "Slug (optional)" : "Slug",
-          `<input type="text" name="slug" id="pod-slug-input" value="${escAttr(p.slug || "")}" ${isNew ? "" : "disabled"} placeholder="${escAttr(isNew ? initDefaults.slugPlaceholder : "infra")}">`,
-          isNew ? "Auto-generated if blank (used for Docker volume & cross-pod <slug>/<bot>)" : ""
+          "Allowed privileged pod slugs",
+          `<input type="text" name="allowed_privileged_pods" value="${escAttr((p.allowed_privileged_pods || []).join(", "))}" placeholder="leave empty to allow any active privileged pod">`,
+          "Comma-separated; empty means any active privileged pod"
         )}
       </div>
-      <div class="field-row">
-        ${field("Sandbox image", `<input type="text" name="sandbox_image" value="${escAttr(p.sandbox_image || "")}" placeholder="ratchet-sandbox:latest">`)}
-        ${field("Idle reap (seconds)", `<input type="number" name="idle_reap_seconds" min="10" value="${num(p.idle_reap_seconds, 120)}">`)}
-      </div>
-      <div class="field-row">
-        ${field("Max CPU (cores)", `<input type="number" name="cpu_limit" min="0" step="0.05" ${cpuMaxAttr} value="${escAttr(initCPU)}" placeholder="Unlimited">`, cpuHint)}
-        ${field("Max Memory (MB)", `<input type="number" name="memory_limit_mb" min="0" step="64" ${memMaxAttr} value="${escAttr(initMem)}" placeholder="Unlimited">`, memHint)}
-      </div>
-      ${encryptionSection}
-      ${field("Environment variables", `<textarea name="env" rows="4" placeholder="KEY=VALUE">${esc(objToKV(p.env || {}))}</textarea>`, "One KEY=VALUE per line")}
-      <label class="toggle" style="margin-bottom:8px">
-        <input type="checkbox" name="privileged" ${p.privileged ? "checked" : ""}>
-        <span class="track"></span>
-        <span class="label">Privileged Pod</span>
-      </label>
-      <div class="small muted" style="margin:2px 0 14px 2px">
-        ${
-          isNew
-            ? "Privilege is latched at daemon startup; changes require a Control Plane restart."
-            : p.privileged !== p.privileged_active
-              ? '<b style="color:var(--amber)">Restart required</b> — the change takes effect after a Control Plane restart.'
-              : "Changes require a Control Plane restart to take effect."
-        }
-      </div>
-      <label class="toggle" style="margin-bottom:8px">
-        <input type="checkbox" name="allow_privileged" ${p.allow_privileged_messages ? "checked" : ""}>
-        <span class="track"></span>
-        <span class="label">Allow messages from privileged pods</span>
-      </label>
-      ${field(
-        "Allowed privileged pod slugs",
-        `<input type="text" name="allowed_privileged_pods" value="${escAttr((p.allowed_privileged_pods || []).join(", "))}" placeholder="leave empty to allow any active privileged pod">`,
-        "Comma-separated; empty means any active privileged pod"
-      )}
-      <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:10px">
+      <div data-pod-form-footer style="display:flex; gap:8px; justify-content:flex-end; margin-top:14px">
         ${
           !isNew
             ? `<button type="button" class="btn danger" data-action="delete-pod" data-pod-id="${escAttr(p.id)}" ${p.encrypted ? 'title="Requires hardware security key touch to delete"' : ""}>${p.encrypted ? "🔑 Delete Pod" : "Delete Pod"}</button>`
@@ -3272,17 +3345,13 @@ function openPodModal(existing) {
         }
         <button type="submit" class="btn primary">${isNew ? "Create Pod" : "Save Changes"}</button>
       </div>
-    </form>`;
-
-  const body = `
-    ${tabs}
-    <div data-pane="general">${general}</div>
+    </form>
     ${
       isNew
         ? ""
         : `
       <div data-pane="vm" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>
-      <div data-pane="webhooks" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>
+      ${!p.encrypted ? '<div data-pane="webhooks" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>' : ""}
       <div data-pane="skills" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>`
     }`;
 
@@ -3297,6 +3366,20 @@ function openPodModal(existing) {
           encOpts.hidden = !encCb.checked;
         });
       }
+      const form = root.querySelector("form");
+      if (form) {
+        form.addEventListener(
+          "invalid",
+          (ev) => {
+            const pane = ev.target.closest("[data-pane]");
+            if (pane && pane.hidden) {
+              const tabBtn = root.querySelector(`.tab[data-tab="${pane.dataset.pane}"]`);
+              if (tabBtn) switchTab(tabBtn);
+            }
+          },
+          true
+        );
+      }
       if (isNew) {
         const nameInp = root.querySelector("#pod-display-name-input");
         const slugInp = root.querySelector("#pod-slug-input");
@@ -3307,7 +3390,7 @@ function openPodModal(existing) {
         }
       } else {
         loadPodVMPane(p.id, root);
-        loadPodWebhooksPane(p.id, root);
+        if (!p.encrypted) loadPodWebhooksPane(p.id, root);
         loadPodSkillsPane(p.id, root);
       }
     },
@@ -3677,6 +3760,12 @@ function webhookURL(slug) {
 
 async function loadPodWebhooksPane(podId, root) {
   const pane = root.querySelector('[data-pane="webhooks"]');
+  if (!pane) return;
+  const pod = state.pods.find((x) => x.id === podId);
+  if (pod && pod.encrypted) {
+    pane.innerHTML = '<div class="muted small">Incoming webhooks are disabled for encrypted Pods.</div>';
+    return;
+  }
   try {
     const whs = await api(`/api/pods/${podId}/webhooks`);
     pane.innerHTML = `
@@ -3788,35 +3877,44 @@ function openBotModal(existing, podId) {
   const b = existing || {};
   const isNew = !existing;
   const body = `
+    ${tabBar("bot-tab", [["general", "General"], ["model", "Model"], ["runtime", "Runtime"], ["skills", "Skills"]], "general")}
     <form data-form="bot" data-bot-id="${escAttr(b.id || "")}" data-pod-id="${escAttr(podId || "")}">
-      <div class="field-row">
-        ${field("Name (slug)", `<input type="text" name="name" value="${escAttr(b.name || "")}" ${isNew ? "" : "disabled"} placeholder="coder">`)}
-        ${field("Display name", `<input type="text" name="display_name" value="${escAttr(b.display_name || "")}" placeholder="Coder">`)}
+      <div data-pane="general">
+        <div class="field-row">
+          ${field("Name (slug)", `<input type="text" name="name" id="bot-name-input" value="${escAttr(b.name || "")}" placeholder="coder">`, esc("Lowercase a-z, 0-9, - and _ (used for /workspace/bots/<name> & send_bot_message)"))}
+          ${field("Display name", `<input type="text" name="display_name" id="bot-display-name-input" value="${escAttr(b.display_name || "")}" placeholder="Coder">`)}
+        </div>
+        ${field("Description (Pod Roster)", `<input type="text" name="description" value="${escAttr(b.description || "")}" placeholder="Writes and edits code in /workspace/projects">`)}
+        ${field("System prompt", `<textarea name="system_prompt" rows="5">${esc(b.system_prompt || "")}</textarea>`)}
       </div>
-      ${field("Description (Pod Roster)", `<input type="text" name="description" value="${escAttr(b.description || "")}" placeholder="Writes and edits code in /workspace/projects">`)}
-      ${field("System prompt", `<textarea name="system_prompt" rows="5">${esc(b.system_prompt || "")}</textarea>`)}
-      <div class="field-row">
-        ${field("Model", `<input type="text" name="model" value="${escAttr(b.model || "")}" placeholder="${escAttr((state.me && state.me.default_model) || "Qwen4-35B-A3B")}">`)}
-        ${field(
-          "Reasoning effort",
-          `<select name="reasoning_effort">
-            <option value="" ${!b.reasoning_effort ? "selected" : ""}>default (provider)</option>
-            <option value="low" ${b.reasoning_effort === "low" ? "selected" : ""}>low</option>
-            <option value="medium" ${b.reasoning_effort === "medium" ? "selected" : ""}>medium</option>
-            <option value="high" ${b.reasoning_effort === "high" ? "selected" : ""}>high</option>
-          </select>`
-        )}
+      <div data-pane="model" hidden>
+        <div class="field-row">
+          ${field("Model", `<input type="text" name="model" value="${escAttr(b.model || "")}" placeholder="${escAttr((state.me && state.me.default_model) || "Qwen4-35B-A3B")}">`)}
+          ${field(
+            "Reasoning effort",
+            `<select name="reasoning_effort">
+              <option value="" ${!b.reasoning_effort ? "selected" : ""}>default (provider)</option>
+              <option value="low" ${b.reasoning_effort === "low" ? "selected" : ""}>low</option>
+              <option value="medium" ${b.reasoning_effort === "medium" ? "selected" : ""}>medium</option>
+              <option value="high" ${b.reasoning_effort === "high" ? "selected" : ""}>high</option>
+            </select>`
+          )}
+        </div>
+        ${field("Vision model (optional)", `<input type="text" name="vision_model" value="${escAttr(b.vision_model || "")}" placeholder="${escAttr((state.me && state.me.vision_model) || "same as Model (requires mmproj)")}">`, "Used automatically when a message includes drawings or images")}
+        <div class="field-row">
+          ${field("Temperature", `<input type="number" name="temperature" step="0.1" value="${num(b.temperature, 0.7)}">`)}
+          ${field("Context window", `<input type="number" name="context_window" value="${num(b.context_window, 32768)}">`)}
+        </div>
       </div>
-      ${field("Vision model (optional)", `<input type="text" name="vision_model" value="${escAttr(b.vision_model || "")}" placeholder="${escAttr((state.me && state.me.vision_model) || "same as Model (requires mmproj)")}">`, "Used automatically when a message includes drawings or images")}
-      <div class="field-row triple">
-        ${field("Temperature", `<input type="number" name="temperature" step="0.1" value="${num(b.temperature, 0.7)}">`)}
-        ${field("Context window", `<input type="number" name="context_window" value="${num(b.context_window, 32768)}">`)}
+      <div data-pane="runtime" hidden>
         ${field("Default cwd", `<input type="text" name="default_cwd" value="${escAttr(b.default_cwd || "")}" placeholder="/workspace/projects">`)}
+        ${field("Environment variables", `<textarea name="env" rows="3" placeholder="KEY=VALUE">${esc(objToKV(b.env || {}))}</textarea>`, "One KEY=VALUE per line")}
       </div>
-      ${field("Environment variables", `<textarea name="env" rows="3" placeholder="KEY=VALUE">${esc(objToKV(b.env || {}))}</textarea>`, "One KEY=VALUE per line")}
-      <div data-skill-section>
-        <div class="muted small" style="margin:4px 0 10px">Disabled skills (uncheck to disable a global/pod skill for this bot):</div>
-        <div id="bot-skill-list"><div class="muted small">Loading skills…</div></div>
+      <div data-pane="skills" hidden>
+        <div data-skill-section>
+          <div class="muted small" style="margin:4px 0 10px">Disabled skills (uncheck to disable a global/pod skill for this bot):</div>
+          <div id="bot-skill-list"><div class="muted small">Loading skills…</div></div>
+        </div>
       </div>
       <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:14px">
         ${!isNew ? `<button type="button" class="btn danger" data-action="delete-bot" data-bot-id="${escAttr(b.id)}">Delete Bot</button>` : ""}
@@ -3826,6 +3924,40 @@ function openBotModal(existing, podId) {
 
   openModal(isNew ? "New Bot" : `Bot · ${esc(b.display_name || b.name)}`, body, {
     onMount: async (root) => {
+      const form = root.querySelector("form");
+      if (form) {
+        form.addEventListener(
+          "invalid",
+          (ev) => {
+            const pane = ev.target.closest("[data-pane]");
+            if (pane && pane.hidden) {
+              const tabBtn = root.querySelector(`.tab[data-tab="${pane.dataset.pane}"]`);
+              if (tabBtn) switchTab(tabBtn);
+            }
+          },
+          true
+        );
+      }
+      const nameInp = root.querySelector("#bot-name-input");
+      const displayInp = root.querySelector("#bot-display-name-input");
+      if (isNew) {
+        if (displayInp) {
+          displayInp.addEventListener("input", () => {
+            if (nameInp) nameInp.placeholder = slugifyPodInput(displayInp.value) || "coder";
+          });
+        }
+      } else if (nameInp && displayInp) {
+        const displayTrackedSlug = (b.display_name || "") === (b.name || "") || slugifyPodInput(b.display_name || "") === (b.name || "");
+        let displayTouched = false;
+        displayInp.addEventListener("input", () => {
+          displayTouched = true;
+        });
+        nameInp.addEventListener("input", () => {
+          if (!displayTouched && displayTrackedSlug) {
+            displayInp.value = nameInp.value;
+          }
+        });
+      }
       const listEl = root.querySelector("#bot-skill-list");
       try {
         const params = new URLSearchParams({ pod_id: podId });
@@ -4788,6 +4920,7 @@ function collectBot(form) {
 async function savePod(form) {
   const podId = form.dataset.podId || "";
   const body = collectPod(form);
+  let created = null;
   try {
     if (podId) {
       const existing = state.pods.find((p) => p.id === podId);
@@ -4796,11 +4929,22 @@ async function savePod(form) {
       await api(`/api/pods/${podId}`, { method: "PUT", body });
       toast("Pod updated", "ok");
     } else {
-      await api("/api/pods", { method: "POST", body });
+      created = await api("/api/pods", { method: "POST", body });
       toast("Pod created", "ok");
     }
     closeModal();
     await refreshPods();
+    if (created && created.id) {
+      state.closedPods.delete(created.id);
+      const newPod = state.pods.find((p) => p.id === created.id);
+      if (newPod && newPod.bots && newPod.bots.length > 0) {
+        if (state.selectedBotId !== newPod.bots[0].id) {
+          selectBot(newPod.bots[0].id);
+        } else {
+          renderSidebar();
+        }
+      }
+    }
   } catch (e) {
     toast(e.message, "error");
   }
@@ -4821,21 +4965,25 @@ async function saveBot(form) {
     const ex = findBot(botId);
     body.disabled_skills = ex ? ex.disabled_skills || [] : [];
   }
+  let created = null;
   try {
+    if (!botId && !body.name && body.display_name) {
+      body.name = slugifyPodInput(body.display_name);
+    }
+    if (!body.name) {
+      toast("Name (slug) is required", "error");
+      return;
+    }
     if (botId) {
-      delete body.name;
       await api(`/api/bots/${botId}`, { method: "PUT", body });
       toast("Bot updated", "ok");
     } else {
-      if (!body.name) {
-        toast("Name is required", "error");
-        return;
-      }
-      await api(`/api/pods/${podId}/bots`, { method: "POST", body });
+      created = await api(`/api/pods/${podId}/bots`, { method: "POST", body });
       toast("Bot created", "ok");
     }
     closeModal();
     await refreshPods();
+    if (created && created.id) selectBot(created.id);
   } catch (e) {
     toast(e.message, "error");
   }
@@ -5193,6 +5341,7 @@ function downloadText(filename, text, mime) {
 }
 
 document.addEventListener("click", (e) => {
+  if (!e.target.closest(".composer-menu-wrap")) closeComposerMenus();
   const el = e.target.closest("[data-action]");
   if (!el) return;
   const action = el.dataset.action;
@@ -5343,6 +5492,9 @@ document.addEventListener("click", (e) => {
     case "pod-tab":
       switchTab(el);
       break;
+    case "bot-tab":
+      switchTab(el);
+      break;
     case "reset-vm":
       resetVM(el.dataset.podId);
       break;
@@ -5392,10 +5544,18 @@ document.addEventListener("click", (e) => {
       deleteBot(el.dataset.botId);
       break;
     // Composer & media
+    case "toggle-attach-menu":
+      toggleComposerMenu("composer-attach-menu", "composer-plus-btn");
+      break;
+    case "toggle-input-settings":
+      toggleComposerMenu("composer-settings-menu", "composer-settings-btn");
+      break;
     case "open-draw":
+      closeComposerMenus();
       openDrawStudio();
       break;
     case "open-image-picker": {
+      closeComposerMenus();
       const fi = $("#composer-file");
       if (fi) fi.click();
       break;
@@ -5598,7 +5758,10 @@ document.addEventListener("keydown", (e) => {
       return;
     }
   }
-  if (e.key === "Escape") closeModal();
+  if (e.key === "Escape") {
+    closeComposerMenus();
+    closeModal();
+  }
 });
 
 function togglePod(id) {

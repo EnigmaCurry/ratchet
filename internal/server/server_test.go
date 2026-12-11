@@ -280,11 +280,18 @@ type fakeSandbox struct {
 	killed      []killReq
 	resetPods   []string
 	appliedPods []model.Pod
+	renames     []renameReq
 }
 
 type killReq struct {
 	pid    int
 	signal string
+}
+
+type renameReq struct {
+	pod     model.Pod
+	oldName string
+	newName string
 }
 
 func newFakeSandbox() *fakeSandbox {
@@ -356,11 +363,17 @@ func (f *fakeSandbox) ResetPodVM(_ context.Context, pod model.Pod) error {
 	return nil
 }
 func (f *fakeSandbox) RemovePodResources(context.Context, model.Pod, bool) error { return nil }
-func (f *fakeSandbox) BeginTurn(string)                                          {}
-func (f *fakeSandbox) EndTurn(string)                                            {}
-func (f *fakeSandbox) SetExitCallback(func(model.ProcessExitNotice))             {}
-func (f *fakeSandbox) SetVMStatusCallback(func(model.PodVMStatus))               {}
-func (f *fakeSandbox) StartReaper(context.Context)                               {}
+func (f *fakeSandbox) RenameBotWorkspace(_ context.Context, pod model.Pod, oldName, newName string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.renames = append(f.renames, renameReq{pod: pod, oldName: oldName, newName: newName})
+	return nil
+}
+func (f *fakeSandbox) BeginTurn(string)                              {}
+func (f *fakeSandbox) EndTurn(string)                                {}
+func (f *fakeSandbox) SetExitCallback(func(model.ProcessExitNotice)) {}
+func (f *fakeSandbox) SetVMStatusCallback(func(model.PodVMStatus))   {}
+func (f *fakeSandbox) StartReaper(context.Context)                   {}
 
 func TestInterviewReplyAndMediaEndpoints(t *testing.T) {
 	tmp := t.TempDir()
@@ -1435,5 +1448,344 @@ func TestCreatePodOptionalSlugAutoDerivesAndDefaults(t *testing.T) {
 	p4 := postPod(`{"display_name":"My Infra Lab!"}`)
 	if p4.Slug != "my-infra-lab-2" {
 		t.Fatalf("expected deduplicated slug=my-infra-lab-2, got %q", p4.Slug)
+	}
+}
+
+// seedVaultConfig generates a fresh zero-knowledge Vault keypair and persists its
+// public half so encrypted Pods can be created in tests without a hardware key.
+func seedVaultConfig(t *testing.T, st *store.SQLiteStore, user string) {
+	t.Helper()
+	_, pubB64, err := vault.GenerateVaultKeypair()
+	if err != nil {
+		t.Fatalf("GenerateVaultKeypair: %v", err)
+	}
+	salt, err := vault.GeneratePRFSalt()
+	if err != nil {
+		t.Fatalf("GeneratePRFSalt: %v", err)
+	}
+	if err := st.SaveVaultConfig(context.Background(), model.VaultConfig{
+		User: user, PublicKeyB64: pubB64, PRFSaltB64: salt,
+	}); err != nil {
+		t.Fatalf("SaveVaultConfig: %v", err)
+	}
+}
+
+func TestCreatePodAutoCreatesDefaultBot(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{
+		AuthUserHeader:       "X-Forwarded-User",
+		LLMDefaultModel:      "Qwen4-35B-A3B",
+		DefaultContextTokens: 32768,
+		SandboxImage:         "ratchet-sandbox:latest",
+		DefaultIdleReapS:     120,
+	}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         newFakeSandbox(),
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// Auto-derived slug from display name.
+	req := httptest.NewRequest(http.MethodPost, "/api/pods", strings.NewReader(`{"display_name":"Research Lab"}`))
+	authHdr(req)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/pods expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var pod model.Pod
+	if err := json.Unmarshal(rec.Body.Bytes(), &pod); err != nil {
+		t.Fatalf("decode pod: %v", err)
+	}
+	if pod.Slug != "research-lab" || pod.DisplayName != "Research Lab" {
+		t.Fatalf("expected research-lab / Research Lab, got %q / %q", pod.Slug, pod.DisplayName)
+	}
+
+	// GET /api/pods/{id}/bots -> exactly one default bot named after the pod.
+	req = httptest.NewRequest(http.MethodGet, "/api/pods/"+pod.ID+"/bots", nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET bots expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var bots []model.Bot
+	if err := json.Unmarshal(rec.Body.Bytes(), &bots); err != nil {
+		t.Fatalf("decode bots: %v", err)
+	}
+	if len(bots) != 1 {
+		t.Fatalf("expected 1 default bot, got %d: %+v", len(bots), bots)
+	}
+	b := bots[0]
+	if b.Name != pod.Slug || b.DisplayName != pod.DisplayName {
+		t.Fatalf("default bot name/display mismatch: %+v", b)
+	}
+	if b.Model != cfg.LLMDefaultModel || b.ContextWindow != cfg.DefaultContextTokens ||
+		b.DefaultCwd != "/workspace" || b.State != model.BotStateSleeping {
+		t.Fatalf("default bot fields mismatch: %+v", b)
+	}
+
+	// GET /api/pods also surfaces the default bot.
+	req = httptest.NewRequest(http.MethodGet, "/api/pods", nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET pods expected 200, got %d", rec.Code)
+	}
+	var pods []model.PodWithDetails
+	if err := json.Unmarshal(rec.Body.Bytes(), &pods); err != nil {
+		t.Fatalf("decode pods: %v", err)
+	}
+	if len(pods) != 1 || len(pods[0].Bots) != 1 || pods[0].Bots[0].Name != pod.Slug {
+		t.Fatalf("GET /api/pods expected 1 pod with 1 default bot, got %+v", pods)
+	}
+}
+
+func TestCreatePodAutoCreatesDefaultBotEncrypted(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	user := "ryan@rymcg.tech"
+	seedVaultConfig(t, st, user)
+
+	cfg := config.Config{
+		AuthUserHeader:       "X-Forwarded-User",
+		LLMDefaultModel:      "Qwen4-35B-A3B",
+		DefaultContextTokens: 32768,
+		SandboxImage:         "ratchet-sandbox:latest",
+		DefaultIdleReapS:     120,
+		DefaultAutoLockS:     43200,
+	}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         newFakeSandbox(),
+		Vault:           vault.New(),
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/pods", strings.NewReader(`{"slug":"secret","encrypted":true}`))
+	req.Header.Set("X-Forwarded-User", user)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/pods encrypted expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var pod model.Pod
+	if err := json.Unmarshal(rec.Body.Bytes(), &pod); err != nil {
+		t.Fatalf("decode pod: %v", err)
+	}
+	if !pod.Encrypted {
+		t.Fatalf("expected encrypted pod, got %+v", pod)
+	}
+
+	bots, err := st.ListBotsByPod(context.Background(), pod.ID)
+	if err != nil {
+		t.Fatalf("ListBotsByPod: %v", err)
+	}
+	if len(bots) != 1 || bots[0].Name != "secret" || bots[0].DisplayName != "secret" {
+		t.Fatalf("expected 1 default bot 'secret', got %+v", bots)
+	}
+}
+
+func TestUpdateBotRenameMigratesSkillsAndWorkspace(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "rename-pod", DisplayName: "Rename"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "old-name", DisplayName: "Old", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	if _, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "other", DisplayName: "Other", State: model.BotStateSleeping}); err != nil {
+		t.Fatalf("CreateBot other: %v", err)
+	}
+	// Seed a cached skill under the old bot workspace path.
+	if err := st.SaveCachedPodSkills(ctx, pod.ID, "old-name", []model.SkillMeta{
+		{Name: "alpha", Scope: "bot", SandboxPath: "/workspace/bots/old-name/skills/alpha/SKILL.md"},
+		{Name: "beta", Scope: "pod", SandboxPath: "/workspace/skills/beta/SKILL.md"},
+	}); err != nil {
+		t.Fatalf("SaveCachedPodSkills: %v", err)
+	}
+
+	sb := newFakeSandbox()
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// Duplicate name within the same pod is rejected.
+	req := httptest.NewRequest(http.MethodPut, "/api/bots/"+bot.ID, strings.NewReader(`{"name":"other"}`))
+	authHdr(req)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate rename expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Valid rename updates Name/DisplayName, migrates skills, and renames the workspace.
+	req = httptest.NewRequest(http.MethodPut, "/api/bots/"+bot.ID, strings.NewReader(`{"name":"new-name","display_name":"New Name"}`))
+	authHdr(req)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rename expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var updated model.Bot
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode updated bot: %v", err)
+	}
+	if updated.Name != "new-name" || updated.DisplayName != "New Name" {
+		t.Fatalf("unexpected updated bot: %+v", updated)
+	}
+
+	migrated, err := st.GetCachedPodSkills(ctx, pod.ID, "new-name")
+	if err != nil {
+		t.Fatalf("GetCachedPodSkills(new): %v", err)
+	}
+	var alphaPath, betaPath string
+	for _, sk := range migrated {
+		switch sk.Name {
+		case "alpha":
+			alphaPath = sk.SandboxPath
+		case "beta":
+			betaPath = sk.SandboxPath
+		}
+	}
+	if alphaPath != "/workspace/bots/new-name/skills/alpha/SKILL.md" {
+		t.Fatalf("alpha path not migrated: %q", alphaPath)
+	}
+	if betaPath != "/workspace/skills/beta/SKILL.md" {
+		t.Fatalf("pod-scoped beta path unexpectedly changed: %q", betaPath)
+	}
+	if stale, err := st.GetCachedPodSkills(ctx, pod.ID, "old-name"); err != nil || len(stale) != 0 {
+		t.Fatalf("expected stale old-name cache removed, got %+v (err=%v)", stale, err)
+	}
+
+	sb.mu.Lock()
+	renames := append([]renameReq(nil), sb.renames...)
+	sb.mu.Unlock()
+	if len(renames) != 1 || renames[0].oldName != "old-name" || renames[0].newName != "new-name" || renames[0].pod.ID != pod.ID {
+		t.Fatalf("expected RenameBotWorkspace(pod, old-name, new-name), got %+v", renames)
+	}
+}
+
+func TestWebhooksRejectedOnEncryptedPods(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	user := "ryan@rymcg.tech"
+	seedVaultConfig(t, st, user)
+
+	cfg := config.Config{
+		AuthUserHeader:   "X-Forwarded-User",
+		SandboxImage:     "ratchet-sandbox:latest",
+		DefaultIdleReapS: 120,
+		DefaultAutoLockS: 43200,
+	}
+	fa := &fakeActor{st: st}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         newFakeSandbox(),
+		Actor:           fa,
+		Vault:           vault.New(),
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+
+	// Create the encrypted pod via the handler (also auto-creates a default bot).
+	req := httptest.NewRequest(http.MethodPost, "/api/pods", strings.NewReader(`{"slug":"secret","encrypted":true}`))
+	req.Header.Set("X-Forwarded-User", user)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create encrypted pod: %d %s", rec.Code, rec.Body.String())
+	}
+	var pod model.Pod
+	_ = json.Unmarshal(rec.Body.Bytes(), &pod)
+	defaultBot, err := st.GetBotByPodAndName(ctx, pod.ID, "secret")
+	if err != nil {
+		t.Fatalf("default bot: %v", err)
+	}
+
+	// 1. Creating a webhook on an encrypted pod is forbidden.
+	req = httptest.NewRequest(http.MethodPost, "/api/pods/"+pod.ID+"/webhooks", strings.NewReader(
+		`{"slug":"gh-secret","target_bot_id":"`+defaultBot.ID+`","secret_mode":"bearer","enabled":true}`))
+	req.Header.Set("X-Forwarded-User", user)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("create webhook on encrypted pod expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Seed a webhook row directly so we can verify update/ingress are also blocked.
+	wh, err := st.CreateWebhook(ctx, model.Webhook{
+		Slug: "gh-secret", PodID: pod.ID, TargetBotID: defaultBot.ID,
+		SecretMode: "bearer", Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("seed webhook: %v", err)
+	}
+
+	// 2. Updating a webhook on an encrypted pod is forbidden.
+	req = httptest.NewRequest(http.MethodPut, "/api/webhooks/"+wh.ID, strings.NewReader(`{"enabled":false}`))
+	req.Header.Set("X-Forwarded-User", user)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("update webhook on encrypted pod expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Ingress on a webhook of an encrypted pod is forbidden (and never enqueues).
+	req = httptest.NewRequest(http.MethodPost, "/api/webhooks/gh-secret", strings.NewReader(`{"payload":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("webhook ingress on encrypted pod expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if fa.lastWebhook != "" {
+		t.Fatalf("expected no webhook trigger (no mailbox enqueue), got %q", fa.lastWebhook)
 	}
 }

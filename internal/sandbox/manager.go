@@ -70,6 +70,11 @@ type podState struct {
 	idleSince   *time.Time
 	jobs        map[string]*bgJob
 
+	// pendingBotRenames holds queued /workspace/bots/<old> -> <new> directory
+	// renames to replay on the next boot (when the container is reaped/stopped
+	// or the encrypted workspace is locked). Each entry is [oldName, newName].
+	pendingBotRenames [][2]string
+
 	// Container stats delta state (last sample) for CPU percent computation.
 	lastCPUTotal   uint64
 	lastCPUSystem  uint64
@@ -355,6 +360,14 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	// 6. Bootstrap the workspace on a fresh boot.
 	if err := m.bootstrap(ctx, cid); err != nil {
 		return cid, err
+	}
+
+	// 7. Replay any queued bot workspace renames onto the freshly-booted volume.
+	if len(ps.pendingBotRenames) > 0 {
+		for _, r := range ps.pendingBotRenames {
+			_ = m.renameBotWorkspaceLocked(ctx, cid, r[0], r[1])
+		}
+		ps.pendingBotRenames = nil
 	}
 	// Publish a fresh container status so the Web UI reflects the boot immediately.
 	bootSt := model.PodVMStatus{
@@ -1674,6 +1687,74 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	ps.idleSince = nil
 	ps.jobs = map[string]*bgJob{}
 	resetStatsLocked(ps)
+	return nil
+}
+
+// botRenameScript moves /workspace/bots/$1 to /workspace/bots/$2 only when the
+// old directory exists and the destination does not already exist (safe against
+// double-renames and collisions). Arguments are validated against safeProcID.
+const botRenameScript = `if [ -d "/workspace/bots/$1" ] && [ ! -e "/workspace/bots/$2" ]; then mv "/workspace/bots/$1" "/workspace/bots/$2"; fi`
+
+// renameBotWorkspaceLocked executes the safe mv command in a running container.
+// Caller must hold ps.mu.
+func (m *SandboxManager) renameBotWorkspaceLocked(ctx context.Context, containerID, oldName, newName string) error {
+	_, _, _, err := m.execInContainer(ctx, containerID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"sh", "-c", botRenameScript, "sh", oldName, newName},
+	}, false)
+	return err
+}
+
+// coalesceBotRenames merges an incoming rename onto the pending queue, chaining
+// it onto an existing entry whose destination equals this rename's source, and
+// dropping any entries that become self-canceling (old == new).
+func coalesceBotRenames(pending [][2]string, oldName, newName string) [][2]string {
+	chained := false
+	for i := range pending {
+		if pending[i][1] == oldName {
+			pending[i][1] = newName
+			chained = true
+			break
+		}
+	}
+	if !chained {
+		pending = append(pending, [2]string{oldName, newName})
+	}
+	out := pending[:0]
+	for _, e := range pending {
+		if e[0] != e[1] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// RenameBotWorkspace migrates a bot's /workspace/bots/<oldName> directory to
+// /workspace/bots/<newName>. When the container is already running (and, for
+// encrypted pods, mounted) the rename happens in place immediately; otherwise it
+// is queued on the pod state to be replayed after the next boot.
+func (m *SandboxManager) RenameBotWorkspace(ctx context.Context, pod model.Pod, oldName, newName string) error {
+	if oldName == "" || newName == "" || oldName == newName {
+		return nil
+	}
+	if !safeProcID.MatchString(oldName) || !safeProcID.MatchString(newName) {
+		return fmt.Errorf("sandbox: invalid bot workspace name %q -> %q", oldName, newName)
+	}
+
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.pod = pod
+
+	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	if err == nil && insp.State.Running && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+		return m.renameBotWorkspaceLocked(ctx, insp.ID, oldName, newName)
+	}
+
+	// Container is reaped/stopped or the encrypted workspace is locked: queue
+	// the rename so the next boot applies it to the volume.
+	ps.pendingBotRenames = coalesceBotRenames(ps.pendingBotRenames, oldName, newName)
 	return nil
 }
 
