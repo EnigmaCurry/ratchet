@@ -40,6 +40,20 @@ just sandbox-image
 
 ## Production Deployment (`d.rymcg.tech`)
 
+```bash
+# Configure the target Docker context, Traefik host, and integration secrets
+just config
+
+# Deploy the stack to the configured Docker context
+just install
+
+# Re-deploy (uninstall + install) without touching persistent volumes
+just reinstall
+
+# Or watch upstream GitHub pushes via `gh` and auto-pull & reinstall
+just sync-reinstall
+```
+
 See [deploy/docker-compose.yml](deploy/docker-compose.yml) for the full stack (`ratchet` Control Plane + `docker-socket-proxy` + Traefik `oauth2-proxy` ForwardAuth router + `/api/webhooks/*` bypass router).
 
 ## Testing

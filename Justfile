@@ -44,6 +44,10 @@ uninstall *args:
 reinstall *args:
     bash ./scripts/deploy.sh reinstall {{args}}
 
+# Watch upstream GitHub pushes via gh and automatically pull and reinstall on the configured Docker context
+sync-reinstall *args:
+    bash ./scripts/sync-reinstall.sh {{args}}
+
 # Delete deployed containers AND persistent data volumes (prompts for confirmation)
 destroy *args:
     bash ./scripts/deploy.sh destroy {{args}}
