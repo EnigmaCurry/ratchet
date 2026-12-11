@@ -505,6 +505,9 @@ func (f *fakeStore) GetWebAuthnCredentialByCredID(ctx context.Context, credIDB64
 func (f *fakeStore) UpdateWebAuthnCredentialUsage(ctx context.Context, id string, signCount uint32, usedAt time.Time) error {
 	return nil
 }
+func (f *fakeStore) UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappedKey, userVerification string) error {
+	return nil
+}
 func (f *fakeStore) DeleteWebAuthnCredential(ctx context.Context, id, user string) error {
 	return nil
 }

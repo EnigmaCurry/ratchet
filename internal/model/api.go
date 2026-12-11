@@ -144,6 +144,7 @@ type SecurityStatusResponse struct {
 type WebAuthnBeginRegisterRequest struct {
 	Name        string `json:"name,omitempty"`
 	StepUpToken string `json:"step_up_token,omitempty"`
+	RequirePIN  bool   `json:"require_pin,omitempty"`
 }
 
 // WebAuthnBeginResponse wraps PublicKeyCredentialCreationOptions or
@@ -211,12 +212,24 @@ type WebAuthnAssertionPayload struct {
 	UserHandle        string `json:"user_handle,omitempty"`
 }
 
+// PINMigrationChallenge is returned when a legacy PIN-enrolled ("preferred")
+// security key is touched without a PIN ("discouraged"): the browser performs a
+// one-time PIN assertion so Ratchet can re-wrap the key's PRF slot for PIN-free
+// single-touch unlock from then on.
+type PINMigrationChallenge struct {
+	MigrationID string `json:"migration_id"`
+	ChallengeID string `json:"challenge_id"`
+	PRFSalt     string `json:"prf_salt"`
+	PublicKey   any    `json:"public_key"`
+}
+
 // StepUpVerifyRequest verifies an existing WebAuthn PRF hardware key or Offline
 // Recovery Key, holding the unwrapped Vault private key in RAM for 3 minutes so
 // a backup hardware key can be enrolled or removed.
 type StepUpVerifyRequest struct {
 	Method      string                    `json:"method"` // "webauthn" | "recovery"
 	ChallengeID string                    `json:"challenge_id,omitempty"`
+	MigrationID string                    `json:"migration_id,omitempty"`
 	Credential  *WebAuthnAssertionPayload `json:"credential,omitempty"`
 	PRFOutput   string                    `json:"prf_output,omitempty"`
 	RecoveryKey string                    `json:"recovery_key,omitempty"`
@@ -224,8 +237,9 @@ type StepUpVerifyRequest struct {
 
 // StepUpVerifyResponse returns a short-lived token authorizing factor changes.
 type StepUpVerifyResponse struct {
-	StepUpToken string    `json:"step_up_token"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	StepUpToken  string                 `json:"step_up_token,omitempty"`
+	ExpiresAt    time.Time              `json:"expires_at,omitempty"`
+	PINMigration *PINMigrationChallenge `json:"pin_migration,omitempty"`
 }
 
 // RotateRecoveryKeyRequest verifies an existing WebAuthn PRF hardware key or
@@ -233,6 +247,7 @@ type StepUpVerifyResponse struct {
 type RotateRecoveryKeyRequest struct {
 	Method      string                    `json:"method"` // "webauthn" | "recovery"
 	ChallengeID string                    `json:"challenge_id,omitempty"`
+	MigrationID string                    `json:"migration_id,omitempty"`
 	Credential  *WebAuthnAssertionPayload `json:"credential,omitempty"`
 	PRFOutput   string                    `json:"prf_output,omitempty"`
 	RecoveryKey string                    `json:"recovery_key,omitempty"`
@@ -240,8 +255,9 @@ type RotateRecoveryKeyRequest struct {
 
 // RotateRecoveryKeyResponse returns the newly generated one-time Offline Recovery Key.
 type RotateRecoveryKeyResponse struct {
-	RecoveryKey string    `json:"recovery_key"`
-	RotatedAt   time.Time `json:"rotated_at"`
+	RecoveryKey  string                 `json:"recovery_key,omitempty"`
+	RotatedAt    time.Time              `json:"rotated_at,omitempty"`
+	PINMigration *PINMigrationChallenge `json:"pin_migration,omitempty"`
 }
 
 // DeleteFactorRequest authorizes deletion of an enrolled WebAuthn key.
@@ -254,6 +270,7 @@ type DeleteFactorRequest struct {
 type UnlockPodRequest struct {
 	Method      string                    `json:"method"` // "webauthn" | "recovery"
 	ChallengeID string                    `json:"challenge_id,omitempty"`
+	MigrationID string                    `json:"migration_id,omitempty"`
 	Credential  *WebAuthnAssertionPayload `json:"credential,omitempty"`
 	PRFOutput   string                    `json:"prf_output,omitempty"`
 	RecoveryKey string                    `json:"recovery_key,omitempty"`
@@ -261,8 +278,9 @@ type UnlockPodRequest struct {
 
 // UnlockPodResponse reports the newly unlocked Pod state.
 type UnlockPodResponse struct {
-	PodID         string      `json:"pod_id"`
-	Unlocked      bool        `json:"unlocked"`
-	UnlockedUntil *time.Time  `json:"unlocked_until,omitempty"`
-	VMStatus      PodVMStatus `json:"vm_status"`
+	PodID         string                 `json:"pod_id"`
+	Unlocked      bool                   `json:"unlocked"`
+	UnlockedUntil *time.Time             `json:"unlocked_until,omitempty"`
+	VMStatus      PodVMStatus            `json:"vm_status"`
+	PINMigration  *PINMigrationChallenge `json:"pin_migration,omitempty"`
 }

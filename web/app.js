@@ -3998,14 +3998,42 @@ async function runWebAuthnPRFAssertion() {
   };
 }
 
-async function enrollWebAuthnPRFKey(name, stepUpToken, onStatus) {
+async function postWebAuthnWithAutoMigrate(url, proof, onStatus) {
+  let res = await api(url, { method: "POST", body: proof });
+  if (res && res.pin_migration && res.pin_migration.public_key) {
+    const msg = "One-time upgrade: enter your security key PIN one final time to switch to PIN-free touch unlock…";
+    if (onStatus) onStatus(msg);
+    else toast(msg);
+    const cred2 = await navigator.credentials.get({ publicKey: decodeRequestOptions(res.pin_migration.public_key) });
+    if (!cred2) throw new Error("Security key PIN confirmation was cancelled.");
+    const prf2 = extractPRFOutput(cred2);
+    if (!prf2.output) {
+      throw new Error("Security key did not return WebAuthn PRF output during migration.");
+    }
+    if (onStatus) onStatus("Saving touch-only encryption slot…");
+    res = await api(url, {
+      method: "POST",
+      body: {
+        method: "webauthn",
+        challenge_id: res.pin_migration.challenge_id,
+        migration_id: res.pin_migration.migration_id,
+        credential: serializeAssertion(cred2),
+        prf_output: prf2.output,
+      },
+    });
+    toast("Security key upgraded to touch-only unlock (no PIN needed from now on)", "ok");
+  }
+  return res;
+}
+
+async function enrollWebAuthnPRFKey(name, stepUpToken, onStatus, requirePin = false) {
   if (!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create)) {
     throw new Error("WebAuthn is unavailable in this browser context (requires HTTPS or localhost).");
   }
   if (onStatus) onStatus("Touch your FIDO2 security key to register it…");
   const begin = await api("/api/security/webauthn/register/begin", {
     method: "POST",
-    body: { name, step_up_token: stepUpToken || "" },
+    body: { name, step_up_token: stepUpToken || "", require_pin: Boolean(requirePin) },
   });
   const created = await navigator.credentials.create({ publicKey: decodeCreationOptions(begin.public_key) });
   if (!created) throw new Error("Hardware key registration was cancelled.");
@@ -4024,7 +4052,7 @@ async function enrollWebAuthnPRFKey(name, stepUpToken, onStatus) {
     },
   });
   if (fin && fin.activation_required) {
-    if (onStatus) onStatus("Touch your security key once more to derive its hardware encryption slot…");
+    if (onStatus) onStatus("Touch your security key once more to finalize its touch-only encryption slot…");
     const asserted = await navigator.credentials.get({ publicKey: decodeRequestOptions(fin.public_key) });
     if (!asserted) throw new Error("Second touch cancelled before PRF slot could be initialized.");
     const prf2 = extractPRFOutput(asserted);
@@ -4052,7 +4080,7 @@ async function ensureStepUpViaTouchOrPrompt() {
     try {
       toast("Touch an existing hardware key to authorize this security change…");
       const proof = await runWebAuthnPRFAssertion();
-      const res = await api("/api/security/step-up", { method: "POST", body: proof });
+      const res = await postWebAuthnWithAutoMigrate("/api/security/step-up", proof);
       state.stepUpToken = res.step_up_token;
       state.stepUpExpiresAt = new Date(res.expires_at).getTime();
       return state.stepUpToken;
@@ -4100,16 +4128,26 @@ function renderSecurityModalBody(sec) {
 
   const keyList = keys.length
     ? `<div class="list">${keys
-        .map(
-          (k) => `
+        .map((k) => {
+          const uv = k.user_verification || "discouraged";
+          const uvLabel =
+            uv === "required"
+              ? "PIN required"
+              : uv === "preferred"
+                ? "Legacy PIN · upgrades to touch-only on next touch"
+                : "Touch-only (no PIN)";
+          return `
           <div class="list-item">
             <div class="grow">
               <div class="title">🔑 ${esc(k.name || "Security Key")}</div>
-              <div class="sub">Added ${esc(fmtDate(k.created_at))}${k.last_used_at ? " · Last used " + esc(fmtDate(k.last_used_at)) : ""}</div>
+              <div class="sub">${esc(uvLabel)} · Added ${esc(fmtDate(k.created_at))}${k.last_used_at ? " · Last used " + esc(fmtDate(k.last_used_at)) : ""}</div>
             </div>
-            <button type="button" class="btn small danger" data-action="delete-webauthn-key" data-cred-id="${escAttr(k.id)}">Remove</button>
-          </div>`
-        )
+            <div style="display:flex; gap:6px; align-items:center">
+              ${uv === "preferred" ? `<button type="button" class="btn small primary" data-action="upgrade-webauthn-touch">Switch to Touch-Only</button>` : ""}
+              <button type="button" class="btn small danger" data-action="delete-webauthn-key" data-cred-id="${escAttr(k.id)}">Remove</button>
+            </div>
+          </div>`;
+        })
         .join("")}</div>`
     : `<div class="muted small">No hardware keys registered yet. Register your YubiKey / FIDO2 key below to initialize your zero-knowledge Vault.</div>`;
 
@@ -4143,7 +4181,12 @@ function renderSecurityModalBody(sec) {
           </div>
           <button type="submit" class="btn primary" style="margin-bottom:12px" id="webauthn-reg-btn">🔑 ${keys.length ? "Add Backup Key" : "Register Hardware Key"}</button>
         </div>
-        <div id="webauthn-reg-status" class="small muted"></div>
+        <label class="toggle" style="margin-top:2px">
+          <input type="checkbox" name="require_pin">
+          <span class="track"></span>
+          <span class="label small muted">Require FIDO2 PIN on unlock (leave off for single-touch unlock without PIN)</span>
+        </label>
+        <div id="webauthn-reg-status" class="small muted" style="margin-top:6px"></div>
       </form>
     </div>
     ${recoverySection}`;
@@ -4172,6 +4215,8 @@ async function reloadSecurityModalBody(root) {
 async function handleRegisterWebAuthnForm(form) {
   const fd = new FormData(form);
   const name = String(fd.get("key_name") || "").trim() || "Security Key";
+  const requirePinCb = form.querySelector('[name="require_pin"]');
+  const requirePin = Boolean(requirePinCb && requirePinCb.checked);
   const btn = form.querySelector("#webauthn-reg-btn");
   const statusEl = form.querySelector("#webauthn-reg-status");
   const setStatus = (msg) => {
@@ -4184,7 +4229,7 @@ async function handleRegisterWebAuthnForm(form) {
       setStatus("Authorize with an existing hardware key or offline recovery key…");
       stepTok = await ensureStepUpViaTouchOrPrompt();
     }
-    const fin = await enrollWebAuthnPRFKey(name, stepTok, setStatus);
+    const fin = await enrollWebAuthnPRFKey(name, stepTok, setStatus, requirePin);
     if (fin && fin.recovery_key) {
       state.oneTimeRecoveryKey = fin.recovery_key;
     }
@@ -4213,25 +4258,46 @@ async function deleteWebAuthnKey(credId) {
   }
 }
 
+async function upgradeWebAuthnTouchOnly() {
+  try {
+    toast("Touch your security key to upgrade it to PIN-free touch unlock…");
+    const proof = await runWebAuthnPRFAssertion();
+    const res = await postWebAuthnWithAutoMigrate("/api/security/step-up", proof);
+    if (res && res.step_up_token) {
+      state.stepUpToken = res.step_up_token;
+      state.stepUpExpiresAt = new Date(res.expires_at).getTime();
+    }
+    await reloadSecurityModalBody($("#modal-root"));
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
 async function rotateRecoveryKey() {
   if (!confirm("Generate a new Offline Recovery Key? Your previous recovery key will stop working immediately.")) return;
   try {
-    let proof;
+    let res;
     if (state.me && state.me.webauthn_count > 0) {
       try {
         toast("Touch your hardware security key to rotate the Offline Recovery Key…");
-        proof = await runWebAuthnPRFAssertion();
+        const proof = await runWebAuthnPRFAssertion();
+        res = await postWebAuthnWithAutoMigrate("/api/security/recovery/rotate", proof);
       } catch (err) {
         const rk = prompt(`${err.message}\n\nOr enter your current Offline Recovery Key (RATCHET-RK-…):`);
         if (!rk || !rk.trim()) return;
-        proof = { method: "recovery", recovery_key: rk.trim() };
+        res = await api("/api/security/recovery/rotate", {
+          method: "POST",
+          body: { method: "recovery", recovery_key: rk.trim() },
+        });
       }
     } else {
       const rk = prompt("Enter your current Offline Recovery Key (RATCHET-RK-…):");
       if (!rk || !rk.trim()) return;
-      proof = { method: "recovery", recovery_key: rk.trim() };
+      res = await api("/api/security/recovery/rotate", {
+        method: "POST",
+        body: { method: "recovery", recovery_key: rk.trim() },
+      });
     }
-    const res = await api("/api/security/recovery/rotate", { method: "POST", body: proof });
     if (res && res.recovery_key) {
       state.oneTimeRecoveryKey = res.recovery_key;
       toast("New Offline Recovery Key generated — save it now", "ok");
@@ -4324,10 +4390,13 @@ async function triggerWebAuthnPodUnlock(podId) {
   try {
     const proof = await runWebAuthnPRFAssertion();
     if (statusEl) statusEl.textContent = "Decrypting Pod volume key…";
-    const res = await api(`/api/pods/${encodeURIComponent(podId)}/unlock`, {
-      method: "POST",
-      body: proof,
-    });
+    const res = await postWebAuthnWithAutoMigrate(
+      `/api/pods/${encodeURIComponent(podId)}/unlock`,
+      proof,
+      (msg) => {
+        if (statusEl) statusEl.textContent = msg;
+      }
+    );
     applyUnlockedPodState(podId, res);
     const cb = unlockModalCallback;
     unlockModalCallback = null;
@@ -5118,6 +5187,9 @@ document.addEventListener("click", (e) => {
     case "dismiss-recovery-banner":
       state.oneTimeRecoveryKey = "";
       void reloadSecurityModalBody($("#modal-root"));
+      break;
+    case "upgrade-webauthn-touch":
+      upgradeWebAuthnTouchOnly();
       break;
     case "delete-webauthn-key":
       deleteWebAuthnKey(el.dataset.credId);

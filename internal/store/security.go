@@ -10,7 +10,18 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const webAuthnColumns = `id, user, name, credential_id, public_key_alg, public_key_b64, prf_salt_b64, wrapped_key, sign_count, transports_json, created_at, last_used_at`
+const webAuthnColumns = `id, user, name, credential_id, public_key_alg, public_key_b64, prf_salt_b64, wrapped_key, user_verification, sign_count, transports_json, created_at, last_used_at`
+
+func normalizeStoredUV(uv string) string {
+	switch strings.ToLower(strings.TrimSpace(uv)) {
+	case "required":
+		return "required"
+	case "preferred":
+		return "preferred"
+	default:
+		return "discouraged"
+	}
+}
 
 func scanWebAuthnCred(sc rowScanner, c *model.WebAuthnCredential) error {
 	var signCount int64
@@ -19,11 +30,12 @@ func scanWebAuthnCred(sc rowScanner, c *model.WebAuthnCredential) error {
 	var lastUsed sql.NullInt64
 	if err := sc.Scan(
 		&c.ID, &c.User, &c.Name, &c.CredentialIDB64,
-		&c.PublicKeyAlg, &c.PublicKeyB64, &c.PRFSaltB64, &c.WrappedKey, &signCount,
+		&c.PublicKeyAlg, &c.PublicKeyB64, &c.PRFSaltB64, &c.WrappedKey, &c.UserVerification, &signCount,
 		&transportsJSON, &createdAt, &lastUsed,
 	); err != nil {
 		return err
 	}
+	c.UserVerification = normalizeStoredUV(c.UserVerification)
 	if signCount >= 0 {
 		c.SignCount = uint32(signCount)
 	}
@@ -114,14 +126,15 @@ func (s *SQLiteStore) CreateWebAuthnCredential(ctx context.Context, cred model.W
 	if cred.CreatedAt.IsZero() {
 		cred.CreatedAt = nowUTC()
 	}
+	cred.UserVerification = normalizeStoredUV(cred.UserVerification)
 	var lastUsed any
 	if cred.LastUsedAt != nil && !cred.LastUsedAt.IsZero() {
 		lastUsed = toNanos(*cred.LastUsedAt)
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO webauthn_credentials (`+webAuthnColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO webauthn_credentials (`+webAuthnColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		cred.ID, cred.User, cred.Name, cred.CredentialIDB64,
-		cred.PublicKeyAlg, cred.PublicKeyB64, cred.PRFSaltB64, cred.WrappedKey, int64(cred.SignCount),
+		cred.PublicKeyAlg, cred.PublicKeyB64, cred.PRFSaltB64, cred.WrappedKey, cred.UserVerification, int64(cred.SignCount),
 		marshalStringSlice(cred.Transports), toNanos(cred.CreatedAt), lastUsed,
 	)
 	if err != nil {
@@ -181,6 +194,25 @@ func (s *SQLiteStore) UpdateWebAuthnCredentialUsage(ctx context.Context, id stri
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ? WHERE id = ?`,
 		int64(signCount), toNanos(usedAt), id,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateWebAuthnCredentialSlot replaces wrapped_key and user_verification on an
+// enrolled credential (used when migrating a legacy PIN-wrapped slot to touch-only).
+func (s *SQLiteStore) UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappedKey, userVerification string) error {
+	if strings.TrimSpace(wrappedKey) == "" {
+		return fmt.Errorf("store: wrapped_key must not be empty")
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE webauthn_credentials SET wrapped_key = ?, user_verification = ? WHERE id = ?`,
+		strings.TrimSpace(wrappedKey), normalizeStoredUV(userVerification), id,
 	)
 	if err != nil {
 		return err

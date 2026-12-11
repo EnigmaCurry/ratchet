@@ -32,8 +32,22 @@ const (
 
 const (
 	authFlagUP = 0x01 // User Present (physical hardware touch)
+	authFlagUV = 0x04 // User Verified (FIDO2 PIN or biometric)
 	authFlagAT = 0x40 // Attested Credential Data included
 )
+
+// NormalizeUserVerification canonicalizes a WebAuthn userVerification policy,
+// defaulting to "discouraged" (touch-only, no PIN prompt).
+func NormalizeUserVerification(uv string) string {
+	switch strings.ToLower(strings.TrimSpace(uv)) {
+	case "required":
+		return "required"
+	case "preferred":
+		return "preferred"
+	default:
+		return "discouraged"
+	}
+}
 
 type collectedClientData struct {
 	Type      string `json:"type"`
@@ -52,10 +66,15 @@ func DecodeBase64Loose(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(s)
 }
 
-// BuildRegistrationOptions constructs PublicKeyCredentialCreationOptions JSON
-// (with base64url strings for challenge, user.id, excludeCredentials[].id, and
-// extensions.prf.eval.first) for FIDO2 WebAuthn PRF (`hmac-secret`) key wrapping.
+// BuildRegistrationOptions constructs touch-only ("discouraged", no PIN)
+// PublicKeyCredentialCreationOptions JSON for FIDO2 WebAuthn PRF (`hmac-secret`) key wrapping.
 func BuildRegistrationOptions(rpID, rpName, user, prfSaltB64 string, excludeCredIDs []string) (string, map[string]any, error) {
+	return BuildRegistrationOptionsWithUV(rpID, rpName, user, prfSaltB64, "discouraged", excludeCredIDs)
+}
+
+// BuildRegistrationOptionsWithUV constructs PublicKeyCredentialCreationOptions JSON
+// with an explicit userVerification policy ("discouraged" for touch-only, "required" for PIN).
+func BuildRegistrationOptionsWithUV(rpID, rpName, user, prfSaltB64, userVerification string, excludeCredIDs []string) (string, map[string]any, error) {
 	chal := make([]byte, 32)
 	if _, err := rand.Read(chal); err != nil {
 		return "", nil, err
@@ -96,7 +115,7 @@ func BuildRegistrationOptions(rpID, rpName, user, prfSaltB64 string, excludeCred
 		"authenticatorSelection": map[string]any{
 			"residentKey":        "discouraged",
 			"requireResidentKey": false,
-			"userVerification":   "preferred",
+			"userVerification":   NormalizeUserVerification(userVerification),
 		},
 		"excludeCredentials": exclude,
 	}
@@ -114,7 +133,28 @@ func BuildRegistrationOptions(rpID, rpName, user, prfSaltB64 string, excludeCred
 
 // BuildAssertionOptions constructs PublicKeyCredentialRequestOptions JSON
 // requesting the WebAuthn PRF (`hmac-secret`) output for prfSaltB64.
+// Defaults to "discouraged" (touch-only, no PIN prompt) unless every allowed
+// credential explicitly opted into "required".
 func BuildAssertionOptions(rpID, prfSaltB64 string, creds []model.WebAuthnCredential) (string, map[string]any, error) {
+	uv := "discouraged"
+	if len(creds) > 0 {
+		allRequired := true
+		for _, c := range creds {
+			if NormalizeUserVerification(c.UserVerification) != "required" {
+				allRequired = false
+				break
+			}
+		}
+		if allRequired {
+			uv = "required"
+		}
+	}
+	return BuildAssertionOptionsWithUV(rpID, prfSaltB64, uv, creds)
+}
+
+// BuildAssertionOptionsWithUV constructs PublicKeyCredentialRequestOptions JSON
+// with an explicit userVerification policy ("discouraged" | "preferred" | "required").
+func BuildAssertionOptionsWithUV(rpID, prfSaltB64, userVerification string, creds []model.WebAuthnCredential) (string, map[string]any, error) {
 	if len(creds) == 0 {
 		return "", nil, errors.New("webauthn: no security keys enrolled")
 	}
@@ -140,7 +180,7 @@ func BuildAssertionOptions(rpID, prfSaltB64 string, creds []model.WebAuthnCreden
 		"challenge":        chalB64,
 		"rpId":             rpID,
 		"timeout":          120000,
-		"userVerification": "preferred",
+		"userVerification": NormalizeUserVerification(userVerification),
 		"allowCredentials": allow,
 	}
 	if prfSaltB64 != "" {
@@ -158,64 +198,72 @@ func BuildAssertionOptions(rpID, prfSaltB64 string, creds []model.WebAuthnCreden
 // VerifyRegistration validates a WebAuthn registration ceremony and extracts the
 // credential ID and PKIX-encoded COSE public key.
 func VerifyRegistration(expectedChallengeB64, expectedRPID string, allowedOrigins []string, payload model.WebAuthnRegistrationPayload) (model.WebAuthnCredential, error) {
+	cred, _, err := VerifyRegistrationWithFlags(expectedChallengeB64, expectedRPID, allowedOrigins, payload)
+	return cred, err
+}
+
+// VerifyRegistrationWithFlags validates a WebAuthn registration ceremony and also
+// reports whether the authenticator performed User Verification (authFlagUV, e.g. PIN).
+func VerifyRegistrationWithFlags(expectedChallengeB64, expectedRPID string, allowedOrigins []string, payload model.WebAuthnRegistrationPayload) (model.WebAuthnCredential, bool, error) {
 	clientBytes, err := DecodeBase64Loose(payload.ClientDataJSON)
 	if err != nil {
-		return model.WebAuthnCredential{}, fmt.Errorf("webauthn: invalid clientDataJSON: %w", err)
+		return model.WebAuthnCredential{}, false, fmt.Errorf("webauthn: invalid clientDataJSON: %w", err)
 	}
 	var cd collectedClientData
 	if err := json.Unmarshal(clientBytes, &cd); err != nil {
-		return model.WebAuthnCredential{}, fmt.Errorf("webauthn: parse clientDataJSON: %w", err)
+		return model.WebAuthnCredential{}, false, fmt.Errorf("webauthn: parse clientDataJSON: %w", err)
 	}
 	if cd.Type != "webauthn.create" {
-		return model.WebAuthnCredential{}, fmt.Errorf("webauthn: unexpected ceremony type %q", cd.Type)
+		return model.WebAuthnCredential{}, false, fmt.Errorf("webauthn: unexpected ceremony type %q", cd.Type)
 	}
 	if !equalChallenge(cd.Challenge, expectedChallengeB64) {
-		return model.WebAuthnCredential{}, errors.New("webauthn: challenge mismatch")
+		return model.WebAuthnCredential{}, false, errors.New("webauthn: challenge mismatch")
 	}
 	if err := checkOrigin(cd.Origin, expectedRPID, allowedOrigins); err != nil {
-		return model.WebAuthnCredential{}, err
+		return model.WebAuthnCredential{}, false, err
 	}
 
 	attBytes, err := DecodeBase64Loose(payload.AttestationObject)
 	if err != nil {
-		return model.WebAuthnCredential{}, fmt.Errorf("webauthn: invalid attestationObject: %w", err)
+		return model.WebAuthnCredential{}, false, fmt.Errorf("webauthn: invalid attestationObject: %w", err)
 	}
 	decoded, _, err := DecodeCBORFirst(attBytes)
 	if err != nil {
-		return model.WebAuthnCredential{}, fmt.Errorf("webauthn: decode attestation CBOR: %w", err)
+		return model.WebAuthnCredential{}, false, fmt.Errorf("webauthn: decode attestation CBOR: %w", err)
 	}
 	attMap, ok := decoded.(CBORMap)
 	if !ok {
-		return model.WebAuthnCredential{}, errors.New("webauthn: attestationObject is not a CBOR map")
+		return model.WebAuthnCredential{}, false, errors.New("webauthn: attestationObject is not a CBOR map")
 	}
 	authData, ok := attMap.Bytes("authData")
 	if !ok || len(authData) < 55 {
-		return model.WebAuthnCredential{}, errors.New("webauthn: missing or truncated authData")
+		return model.WebAuthnCredential{}, false, errors.New("webauthn: missing or truncated authData")
 	}
 
 	wantRPHash := sha256.Sum256([]byte(expectedRPID))
 	if subtle.ConstantTimeCompare(authData[:32], wantRPHash[:]) != 1 {
-		return model.WebAuthnCredential{}, errors.New("webauthn: rpIdHash mismatch")
+		return model.WebAuthnCredential{}, false, errors.New("webauthn: rpIdHash mismatch")
 	}
 	flags := authData[32]
 	if flags&authFlagUP == 0 {
-		return model.WebAuthnCredential{}, errors.New("webauthn: physical user presence (touch) flag not set")
+		return model.WebAuthnCredential{}, false, errors.New("webauthn: physical user presence (touch) flag not set")
 	}
 	if flags&authFlagAT == 0 {
-		return model.WebAuthnCredential{}, errors.New("webauthn: attested credential data flag not set")
+		return model.WebAuthnCredential{}, false, errors.New("webauthn: attested credential data flag not set")
 	}
+	userVerified := (flags & authFlagUV) != 0
 
 	signCount := binary.BigEndian.Uint32(authData[33:37])
 	credIDLen := int(binary.BigEndian.Uint16(authData[53:55]))
 	if credIDLen <= 0 || credIDLen > 1024 || len(authData) < 55+credIDLen+1 {
-		return model.WebAuthnCredential{}, errors.New("webauthn: invalid credential ID length")
+		return model.WebAuthnCredential{}, false, errors.New("webauthn: invalid credential ID length")
 	}
 	credID := authData[55 : 55+credIDLen]
 	coseRaw := authData[55+credIDLen:]
 
 	alg, pkixBytes, err := parseCOSEPublicKey(coseRaw)
 	if err != nil {
-		return model.WebAuthnCredential{}, err
+		return model.WebAuthnCredential{}, false, err
 	}
 
 	return model.WebAuthnCredential{
@@ -224,63 +272,74 @@ func VerifyRegistration(expectedChallengeB64, expectedRPID string, allowedOrigin
 		PublicKeyB64:    base64.StdEncoding.EncodeToString(pkixBytes),
 		SignCount:       signCount,
 		Transports:      payload.Transports,
-	}, nil
+	}, userVerified, nil
 }
 
 // VerifyAssertion validates a WebAuthn assertion (single touch) against a
 // previously enrolled hardware key and returns the updated signature counter.
 func VerifyAssertion(expectedChallengeB64, expectedRPID string, allowedOrigins []string, stored model.WebAuthnCredential, payload model.WebAuthnAssertionPayload) (uint32, error) {
+	count, _, err := VerifyAssertionWithFlags(expectedChallengeB64, expectedRPID, allowedOrigins, stored, payload)
+	return count, err
+}
+
+// VerifyAssertionWithFlags validates a WebAuthn assertion and also reports whether
+// User Verification (authFlagUV, e.g. PIN) was performed during the assertion.
+func VerifyAssertionWithFlags(expectedChallengeB64, expectedRPID string, allowedOrigins []string, stored model.WebAuthnCredential, payload model.WebAuthnAssertionPayload) (uint32, bool, error) {
 	rawID, err := DecodeBase64Loose(firstNonEmpty(payload.RawID, payload.ID))
 	if err != nil {
-		return 0, fmt.Errorf("webauthn: invalid credential id: %w", err)
+		return 0, false, fmt.Errorf("webauthn: invalid credential id: %w", err)
 	}
 	gotCredB64 := base64.RawURLEncoding.EncodeToString(rawID)
 	if subtle.ConstantTimeCompare([]byte(gotCredB64), []byte(stored.CredentialIDB64)) != 1 {
-		return 0, errors.New("webauthn: credential ID mismatch")
+		return 0, false, errors.New("webauthn: credential ID mismatch")
 	}
 
 	clientBytes, err := DecodeBase64Loose(payload.ClientDataJSON)
 	if err != nil {
-		return 0, fmt.Errorf("webauthn: invalid clientDataJSON: %w", err)
+		return 0, false, fmt.Errorf("webauthn: invalid clientDataJSON: %w", err)
 	}
 	var cd collectedClientData
 	if err := json.Unmarshal(clientBytes, &cd); err != nil {
-		return 0, fmt.Errorf("webauthn: parse clientDataJSON: %w", err)
+		return 0, false, fmt.Errorf("webauthn: parse clientDataJSON: %w", err)
 	}
 	if cd.Type != "webauthn.get" {
-		return 0, fmt.Errorf("webauthn: unexpected ceremony type %q", cd.Type)
+		return 0, false, fmt.Errorf("webauthn: unexpected ceremony type %q", cd.Type)
 	}
 	if !equalChallenge(cd.Challenge, expectedChallengeB64) {
-		return 0, errors.New("webauthn: challenge mismatch")
+		return 0, false, errors.New("webauthn: challenge mismatch")
 	}
 	if err := checkOrigin(cd.Origin, expectedRPID, allowedOrigins); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	authData, err := DecodeBase64Loose(payload.AuthenticatorData)
 	if err != nil || len(authData) < 37 {
-		return 0, errors.New("webauthn: invalid authenticatorData")
+		return 0, false, errors.New("webauthn: invalid authenticatorData")
 	}
 	wantRPHash := sha256.Sum256([]byte(expectedRPID))
 	if subtle.ConstantTimeCompare(authData[:32], wantRPHash[:]) != 1 {
-		return 0, errors.New("webauthn: rpIdHash mismatch")
+		return 0, false, errors.New("webauthn: rpIdHash mismatch")
 	}
 	if authData[32]&authFlagUP == 0 {
-		return 0, errors.New("webauthn: physical user presence (touch) flag not set")
+		return 0, false, errors.New("webauthn: physical user presence (touch) flag not set")
+	}
+	userVerified := (authData[32] & authFlagUV) != 0
+	if NormalizeUserVerification(stored.UserVerification) == "required" && !userVerified {
+		return 0, false, errors.New("webauthn: security key PIN / user verification is required for this key")
 	}
 
 	sigBytes, err := DecodeBase64Loose(payload.Signature)
 	if err != nil || len(sigBytes) == 0 {
-		return 0, errors.New("webauthn: invalid signature encoding")
+		return 0, false, errors.New("webauthn: invalid signature encoding")
 	}
 
 	pkixBytes, err := base64.StdEncoding.DecodeString(stored.PublicKeyB64)
 	if err != nil {
-		return 0, fmt.Errorf("webauthn: decode stored public key: %w", err)
+		return 0, false, fmt.Errorf("webauthn: decode stored public key: %w", err)
 	}
 	pub, err := x509.ParsePKIXPublicKey(pkixBytes)
 	if err != nil {
-		return 0, fmt.Errorf("webauthn: parse stored public key: %w", err)
+		return 0, false, fmt.Errorf("webauthn: parse stored public key: %w", err)
 	}
 
 	clientHash := sha256.Sum256(clientBytes)
@@ -292,41 +351,41 @@ func VerifyAssertion(expectedChallengeB64, expectedRPID string, allowedOrigins [
 	case COSEAlgES256:
 		ecPub, ok := pub.(*ecdsa.PublicKey)
 		if !ok {
-			return 0, errors.New("webauthn: stored key is not ECDSA")
+			return 0, false, errors.New("webauthn: stored key is not ECDSA")
 		}
 		digest := sha256.Sum256(signed)
 		if !ecdsa.VerifyASN1(ecPub, digest[:], sigBytes) {
-			return 0, errors.New("webauthn: invalid ES256 signature")
+			return 0, false, errors.New("webauthn: invalid ES256 signature")
 		}
 	case COSEAlgEdDSA:
 		edPub, ok := pub.(ed25519.PublicKey)
 		if !ok {
-			return 0, errors.New("webauthn: stored key is not Ed25519")
+			return 0, false, errors.New("webauthn: stored key is not Ed25519")
 		}
 		if !ed25519.Verify(edPub, signed, sigBytes) {
-			return 0, errors.New("webauthn: invalid Ed25519 signature")
+			return 0, false, errors.New("webauthn: invalid Ed25519 signature")
 		}
 	case COSEAlgRS256:
 		rsaPub, ok := pub.(*rsa.PublicKey)
 		if !ok {
-			return 0, errors.New("webauthn: stored key is not RSA")
+			return 0, false, errors.New("webauthn: stored key is not RSA")
 		}
 		digest := sha256.Sum256(signed)
 		if err := rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, digest[:], sigBytes); err != nil {
-			return 0, errors.New("webauthn: invalid RS256 signature")
+			return 0, false, errors.New("webauthn: invalid RS256 signature")
 		}
 	default:
-		return 0, fmt.Errorf("webauthn: unsupported algorithm %d", stored.PublicKeyAlg)
+		return 0, false, fmt.Errorf("webauthn: unsupported algorithm %d", stored.PublicKeyAlg)
 	}
 
 	newCount := binary.BigEndian.Uint32(authData[33:37])
 	if stored.SignCount > 0 && newCount > 0 && newCount <= stored.SignCount {
-		return 0, errors.New("webauthn: authenticator signature counter did not advance (possible cloned key)")
+		return 0, false, errors.New("webauthn: authenticator signature counter did not advance (possible cloned key)")
 	}
 	if newCount == 0 {
 		newCount = stored.SignCount
 	}
-	return newCount, nil
+	return newCount, userVerified, nil
 }
 
 func parseCOSEPublicKey(data []byte) (int, []byte, error) {

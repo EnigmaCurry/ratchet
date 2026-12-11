@@ -238,18 +238,19 @@ type PodVMStatus struct {
 // WrappedKey holds the user's Vault P-256 private key encrypted with AES-256-GCM
 // under the 32-byte hardware-derived WebAuthn PRF (`hmac-secret`) output.
 type WebAuthnCredential struct {
-	ID              string     `json:"id"`
-	User            string     `json:"user"`
-	Name            string     `json:"name"`
-	CredentialIDB64 string     `json:"credential_id"`  // base64url raw credential ID
-	PublicKeyAlg    int        `json:"public_key_alg"` // COSE alg: -7 (ES256), -8 (EdDSA), -257 (RS256)
-	PublicKeyB64    string     `json:"-"`              // base64 PKIX public key bytes
-	PRFSaltB64      string     `json:"-"`              // base64url 32-byte PRF salt
-	WrappedKey      string     `json:"-"`              // AES-256-GCM wrapped Vault private key under PRF output
-	SignCount       uint32     `json:"sign_count"`
-	Transports      []string   `json:"transports,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	LastUsedAt      *time.Time `json:"last_used_at,omitempty"`
+	ID               string     `json:"id"`
+	User             string     `json:"user"`
+	Name             string     `json:"name"`
+	CredentialIDB64  string     `json:"credential_id"`               // base64url raw credential ID
+	PublicKeyAlg     int        `json:"public_key_alg"`              // COSE alg: -7 (ES256), -8 (EdDSA), -257 (RS256)
+	PublicKeyB64     string     `json:"-"`                           // base64 PKIX public key bytes
+	PRFSaltB64       string     `json:"-"`                           // base64url 32-byte PRF salt
+	WrappedKey       string     `json:"-"`                           // AES-256-GCM wrapped Vault private key under PRF output
+	UserVerification string     `json:"user_verification,omitempty"` // "discouraged" (touch-only, default) | "required" (PIN) | "preferred" (legacy)
+	SignCount        uint32     `json:"sign_count"`
+	Transports       []string   `json:"transports,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	LastUsedAt       *time.Time `json:"last_used_at,omitempty"`
 }
 
 // VaultConfig stores a user's zero-knowledge Vault P-256 ECDH public key (used
@@ -521,5 +522,6 @@ type Store interface {
 	ListWebAuthnCredentials(ctx context.Context, user string) ([]WebAuthnCredential, error)
 	GetWebAuthnCredentialByCredID(ctx context.Context, credIDB64 string) (WebAuthnCredential, error)
 	UpdateWebAuthnCredentialUsage(ctx context.Context, id string, signCount uint32, usedAt time.Time) error
+	UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappedKey, userVerification string) error
 	DeleteWebAuthnCredential(ctx context.Context, id, user string) error
 }

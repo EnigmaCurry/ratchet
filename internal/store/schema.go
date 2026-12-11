@@ -167,18 +167,19 @@ var schemaStatements = []string{
 	);`,
 
 	`CREATE TABLE IF NOT EXISTS webauthn_credentials (
-		id              TEXT PRIMARY KEY,
-		user            TEXT NOT NULL,
-		name            TEXT NOT NULL DEFAULT '',
-		credential_id   TEXT NOT NULL UNIQUE,
-		public_key_alg  INTEGER NOT NULL DEFAULT -7,
-		public_key_b64  TEXT NOT NULL,
-		prf_salt_b64    TEXT NOT NULL DEFAULT '',
-		wrapped_key     TEXT NOT NULL DEFAULT '',
-		sign_count      INTEGER NOT NULL DEFAULT 0,
-		transports_json TEXT NOT NULL DEFAULT '[]',
-		created_at      INTEGER NOT NULL DEFAULT 0,
-		last_used_at    INTEGER
+		id                TEXT PRIMARY KEY,
+		user              TEXT NOT NULL,
+		name              TEXT NOT NULL DEFAULT '',
+		credential_id     TEXT NOT NULL UNIQUE,
+		public_key_alg    INTEGER NOT NULL DEFAULT -7,
+		public_key_b64    TEXT NOT NULL,
+		prf_salt_b64      TEXT NOT NULL DEFAULT '',
+		wrapped_key       TEXT NOT NULL DEFAULT '',
+		user_verification TEXT NOT NULL DEFAULT 'discouraged',
+		sign_count        INTEGER NOT NULL DEFAULT 0,
+		transports_json   TEXT NOT NULL DEFAULT '[]',
+		created_at        INTEGER NOT NULL DEFAULT 0,
+		last_used_at      INTEGER
 	);`,
 
 	`CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user);`,

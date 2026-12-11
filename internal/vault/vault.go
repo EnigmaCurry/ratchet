@@ -26,13 +26,14 @@ var ErrRateLimited = errors.New("vault: too many failed verification attempts; w
 
 // WebAuthnChallenge holds a single-use server-issued WebAuthn challenge.
 type WebAuthnChallenge struct {
-	ID           string
-	User         string
-	Purpose      string // "register" | "authenticate" | "activate"
-	ChallengeB64 string
-	PRFSaltB64   string
-	RPID         string
-	ExpiresAt    time.Time
+	ID               string
+	User             string
+	Purpose          string // "register" | "authenticate" | "activate"
+	ChallengeB64     string
+	PRFSaltB64       string
+	RPID             string
+	UserVerification string // "discouraged" | "preferred" | "required"
+	ExpiresAt        time.Time
 }
 
 // PendingRegistration holds a verified WebAuthn credential awaiting a 2nd-touch
@@ -44,6 +45,18 @@ type PendingRegistration struct {
 	Credential model.WebAuthnCredential
 	PRFSaltB64 string
 	ExpiresAt  time.Time
+}
+
+// PendingSlotMigration holds a cryptographically verified touch-only (`uv=0`)
+// WebAuthn PRF output for a legacy `"preferred"` credential while awaiting a
+// one-time PIN assertion to re-wrap the credential's slot to touch-only.
+type PendingSlotMigration struct {
+	ID                string
+	User              string
+	CredDBID          string
+	CredentialIDB64   string
+	TouchPRFOutputB64 string
+	ExpiresAt         time.Time
 }
 
 type stepUpGrant struct {
@@ -69,6 +82,7 @@ type Vault struct {
 	unlocked       map[string]*unlockedPodEntry
 	challenges     map[string]WebAuthnChallenge
 	pendingRegs    map[string]PendingRegistration
+	slotMigrations map[string]PendingSlotMigration
 	stepUpTokens   map[string]*stepUpGrant
 	failedAttempts map[string][]time.Time
 
@@ -82,6 +96,7 @@ func New() *Vault {
 		unlocked:       map[string]*unlockedPodEntry{},
 		challenges:     map[string]WebAuthnChallenge{},
 		pendingRegs:    map[string]PendingRegistration{},
+		slotMigrations: map[string]PendingSlotMigration{},
 		stepUpTokens:   map[string]*stepUpGrant{},
 		failedAttempts: map[string][]time.Time{},
 		nowFn:          time.Now,
@@ -242,6 +257,11 @@ func (v *Vault) SweepExpired() []string {
 			delete(v.pendingRegs, id)
 		}
 	}
+	for id, sm := range v.slotMigrations {
+		if now.After(sm.ExpiresAt) {
+			delete(v.slotMigrations, id)
+		}
+	}
 	for tok, gr := range v.stepUpTokens {
 		if now.After(gr.ExpiresAt) {
 			ZeroBytes(gr.VaultPriv)
@@ -290,8 +310,14 @@ func randomTokenHex(nBytes int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// IssueWebAuthnChallenge stores a single-use 3-minute WebAuthn challenge.
+// IssueWebAuthnChallenge stores a single-use 3-minute WebAuthn challenge (touch-only default).
 func (v *Vault) IssueWebAuthnChallenge(user, purpose, challengeB64, prfSaltB64, rpID string) (string, error) {
+	return v.IssueWebAuthnChallengeWithUV(user, purpose, challengeB64, prfSaltB64, rpID, "discouraged")
+}
+
+// IssueWebAuthnChallengeWithUV stores a single-use 3-minute WebAuthn challenge
+// recording the requested userVerification policy.
+func (v *Vault) IssueWebAuthnChallengeWithUV(user, purpose, challengeB64, prfSaltB64, rpID, userVerification string) (string, error) {
 	id, err := randomTokenHex(16)
 	if err != nil {
 		return "", err
@@ -299,13 +325,14 @@ func (v *Vault) IssueWebAuthnChallenge(user, purpose, challengeB64, prfSaltB64, 
 	now := v.now().UTC()
 	v.mu.Lock()
 	v.challenges[id] = WebAuthnChallenge{
-		ID:           id,
-		User:         user,
-		Purpose:      purpose,
-		ChallengeB64: challengeB64,
-		PRFSaltB64:   prfSaltB64,
-		RPID:         rpID,
-		ExpiresAt:    now.Add(challengeTTL),
+		ID:               id,
+		User:             user,
+		Purpose:          purpose,
+		ChallengeB64:     challengeB64,
+		PRFSaltB64:       prfSaltB64,
+		RPID:             rpID,
+		UserVerification: NormalizeUserVerification(userVerification),
+		ExpiresAt:        now.Add(challengeTTL),
 	}
 	v.mu.Unlock()
 	return id, nil
@@ -364,6 +391,49 @@ func (v *Vault) ConsumePendingRegistration(id, user string) (PendingRegistration
 		return PendingRegistration{}, errors.New("webauthn: pending registration expired; try again")
 	}
 	return pr, nil
+}
+
+// IssuePendingSlotMigration stores a verified touch-only (`uv=0`) WebAuthn PRF
+// output for 3 minutes so a one-time PIN assertion can re-wrap a legacy PIN slot.
+func (v *Vault) IssuePendingSlotMigration(user, credDBID, credIDB64, touchPRFOutputB64 string) (string, error) {
+	prfBytes, err := DecodeBase64Loose(touchPRFOutputB64)
+	if err != nil || len(prfBytes) < 32 {
+		return "", errors.New("webauthn: invalid touch-only PRF output")
+	}
+	ZeroBytes(prfBytes)
+
+	id, err := randomTokenHex(16)
+	if err != nil {
+		return "", err
+	}
+	now := v.now().UTC()
+	v.mu.Lock()
+	v.slotMigrations[id] = PendingSlotMigration{
+		ID:                id,
+		User:              user,
+		CredDBID:          credDBID,
+		CredentialIDB64:   credIDB64,
+		TouchPRFOutputB64: strings.TrimSpace(touchPRFOutputB64),
+		ExpiresAt:         now.Add(pendingRegTTL),
+	}
+	v.mu.Unlock()
+	return id, nil
+}
+
+// ConsumePendingSlotMigration retrieves and deletes a single-use slot migration record.
+func (v *Vault) ConsumePendingSlotMigration(id, user, credIDB64 string) (PendingSlotMigration, error) {
+	now := v.now().UTC()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	sm, ok := v.slotMigrations[id]
+	delete(v.slotMigrations, id)
+	if !ok || sm.User != user || sm.CredentialIDB64 != credIDB64 {
+		return PendingSlotMigration{}, errors.New("webauthn: pending PIN-to-touch migration not found")
+	}
+	if now.After(sm.ExpiresAt) {
+		return PendingSlotMigration{}, errors.New("webauthn: pending PIN-to-touch migration expired; try again")
+	}
+	return sm, nil
 }
 
 // IssueStepUpToken stores a 5-minute step-up grant carrying a fresh copy of

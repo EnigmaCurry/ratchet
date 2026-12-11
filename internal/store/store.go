@@ -146,6 +146,15 @@ func (s *SQLiteStore) migrate() error {
 			}
 		}
 	}
+	// Pre-existing webauthn_credentials rows created before user_verification existed
+	// were enrolled under `userVerification: "preferred"` (which prompted for PIN and
+	// may have wrapped the Vault key under CTAP2 `credWithUV`). Mark those legacy rows
+	// 'preferred' so the next touch-only unlock seamlessly migrates their slot to 'discouraged'.
+	if _, err := s.db.Exec(`ALTER TABLE webauthn_credentials ADD COLUMN user_verification TEXT NOT NULL DEFAULT 'discouraged'`); err == nil {
+		_, _ = s.db.Exec(`UPDATE webauthn_credentials SET user_verification = 'preferred'`)
+	} else if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		return fmt.Errorf("store: migrate webauthn_credentials.user_verification: %w", err)
+	}
 	return nil
 }
 

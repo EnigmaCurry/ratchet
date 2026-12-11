@@ -118,13 +118,18 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 		exclude = append(exclude, c.CredentialIDB64)
 	}
 
+	uvMode := "discouraged"
+	if req.RequirePIN {
+		uvMode = "required"
+	}
+
 	rpID := s.resolveRPID(r)
-	chalB64, opts, err := vault.BuildRegistrationOptions(rpID, "Ratchet", user, prfSalt, exclude)
+	chalB64, opts, err := vault.BuildRegistrationOptionsWithUV(rpID, "Ratchet", user, prfSalt, uvMode, exclude)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	chalID, err := s.deps.Vault.IssueWebAuthnChallenge(user, "register", chalB64, prfSalt, rpID)
+	chalID, err := s.deps.Vault.IssueWebAuthnChallengeWithUV(user, "register", chalB64, prfSalt, rpID, uvMode)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -153,7 +158,7 @@ func (s *Server) handleWebAuthnRegisterFinish(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	cred, err := vault.VerifyRegistration(ch.ChallengeB64, ch.RPID, s.allowedOrigins(r), req.Credential)
+	cred, regUV, err := vault.VerifyRegistrationWithFlags(ch.ChallengeB64, ch.RPID, s.allowedOrigins(r), req.Credential)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -164,21 +169,29 @@ func (s *Server) handleWebAuthnRegisterFinish(w http.ResponseWriter, r *http.Req
 		cred.Name = "Security Key"
 	}
 	cred.PRFSaltB64 = ch.PRFSaltB64
+	cred.UserVerification = vault.NormalizeUserVerification(ch.UserVerification)
 
-	// Pre-5.8 YubiKeys report `prf.enabled = true` on create without `results.first`,
-	// requiring a 2nd-touch assertion (`navigator.credentials.get`) to derive PRF output.
-	if strings.TrimSpace(req.PRFOutput) == "" {
+	// Run a 2nd-touch `getAssertion` whenever:
+	// 1. Pre-5.8 YubiKeys report `prf.enabled = true` on `create` without `results.first`;
+	// 2. The key is touch-only ("discouraged") yet CTAP2.0 forced a PIN (`regUV == true`)
+	//    during `makeCredential` (which would otherwise seal under `credWithUV` instead
+	//    of the touch-only `credWithoutUV` emitted on future unlocks); or
+	// 3. The user requested `RequirePIN` ("required") and `makeCredential` did not verify UV.
+	needActivation := strings.TrimSpace(req.PRFOutput) == "" ||
+		(cred.UserVerification == "discouraged" && regUV) ||
+		(cred.UserVerification == "required" && !regUV)
+	if needActivation {
 		pendingID, err := s.deps.Vault.IssuePendingRegistration(user, ch.PRFSaltB64, cred)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		actChalB64, actOpts, err := vault.BuildAssertionOptions(ch.RPID, ch.PRFSaltB64, []model.WebAuthnCredential{cred})
+		actChalB64, actOpts, err := vault.BuildAssertionOptionsWithUV(ch.RPID, ch.PRFSaltB64, cred.UserVerification, []model.WebAuthnCredential{cred})
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		actChalID, err := s.deps.Vault.IssueWebAuthnChallenge(user, "activate", actChalB64, ch.PRFSaltB64, ch.RPID)
+		actChalID, err := s.deps.Vault.IssueWebAuthnChallengeWithUV(user, "activate", actChalB64, ch.PRFSaltB64, ch.RPID, cred.UserVerification)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -358,27 +371,27 @@ func (s *Server) handleWebAuthnAuthenticateBegin(w http.ResponseWriter, r *http.
 func (s *Server) unwrapUserVaultKey(
 	ctx context.Context,
 	r *http.Request,
-	user, fallbackOwner, method, challengeID string,
+	user, fallbackOwner, method, challengeID, migrationID string,
 	assertion *model.WebAuthnAssertionPayload,
 	prfOutputB64, recoveryKey string,
-) ([]byte, int, error) {
+) ([]byte, *model.PINMigrationChallenge, int, error) {
 	if s.deps.Vault == nil {
-		return nil, http.StatusServiceUnavailable, errors.New("vault keyring unavailable")
+		return nil, nil, http.StatusServiceUnavailable, errors.New("vault keyring unavailable")
 	}
 	if err := s.deps.Vault.CheckRateLimit(user); err != nil {
-		return nil, http.StatusTooManyRequests, err
+		return nil, nil, http.StatusTooManyRequests, err
 	}
 
 	switch strings.ToLower(strings.TrimSpace(method)) {
 	case "webauthn":
 		if assertion == nil {
 			s.deps.Vault.RecordFailure(user)
-			return nil, http.StatusBadRequest, errors.New("missing webauthn credential assertion")
+			return nil, nil, http.StatusBadRequest, errors.New("missing webauthn credential assertion")
 		}
 		ch, err := s.deps.Vault.ConsumeWebAuthnChallenge(challengeID, user, "authenticate")
 		if err != nil {
 			s.deps.Vault.RecordFailure(user)
-			return nil, http.StatusUnauthorized, err
+			return nil, nil, http.StatusUnauthorized, err
 		}
 		rawIDStr := strings.TrimSpace(assertion.RawID)
 		if rawIDStr == "" {
@@ -387,32 +400,68 @@ func (s *Server) unwrapUserVaultKey(
 		rawID, err := vault.DecodeBase64Loose(rawIDStr)
 		if err != nil {
 			s.deps.Vault.RecordFailure(user)
-			return nil, http.StatusBadRequest, errors.New("invalid credential id")
+			return nil, nil, http.StatusBadRequest, errors.New("invalid credential id")
 		}
 		credIDB64 := base64.RawURLEncoding.EncodeToString(rawID)
 		stored, err := s.deps.Store.GetWebAuthnCredentialByCredID(ctx, credIDB64)
 		if err != nil || stored.User != user {
 			s.deps.Vault.RecordFailure(user)
-			return nil, http.StatusUnauthorized, errors.New("unknown security key")
+			return nil, nil, http.StatusUnauthorized, errors.New("unknown security key")
 		}
-		newCount, err := vault.VerifyAssertion(ch.ChallengeB64, ch.RPID, s.allowedOrigins(r), stored, *assertion)
+		newCount, gotUV, err := vault.VerifyAssertionWithFlags(ch.ChallengeB64, ch.RPID, s.allowedOrigins(r), stored, *assertion)
 		if err != nil {
 			s.deps.Vault.RecordFailure(user)
-			return nil, http.StatusUnauthorized, err
+			return nil, nil, http.StatusUnauthorized, err
 		}
 		vaultPriv, err := vault.UnwrapVaultKeyWithPRF(user, stored.CredentialIDB64, prfOutputB64, stored.WrappedKey)
 		if err != nil {
+			// Legacy credentials enrolled under `userVerification: "preferred"` when a
+			// FIDO2 PIN was set on the YubiKey wrapped their slot under CTAP2 `credWithUV`.
+			// On the first touch-only (`!gotUV`) attempt, issue a one-time `"preferred"`
+			// migration challenge so the slot is re-wrapped under `credWithoutUV` and
+			// never asks for a PIN again.
+			if !gotUV && stored.UserVerification == "preferred" && strings.TrimSpace(migrationID) == "" {
+				if migID, merr := s.deps.Vault.IssuePendingSlotMigration(user, stored.ID, stored.CredentialIDB64, prfOutputB64); merr == nil {
+					prfSalt := stored.PRFSaltB64
+					if prfSalt == "" {
+						prfSalt = ch.PRFSaltB64
+					}
+					if migChalB64, migOpts, berr := vault.BuildAssertionOptionsWithUV(ch.RPID, prfSalt, "preferred", []model.WebAuthnCredential{stored}); berr == nil {
+						if migChalID, ierr := s.deps.Vault.IssueWebAuthnChallengeWithUV(user, "authenticate", migChalB64, prfSalt, ch.RPID, "preferred"); ierr == nil {
+							_ = s.deps.Store.UpdateWebAuthnCredentialUsage(ctx, stored.ID, newCount, time.Now().UTC())
+							return nil, &model.PINMigrationChallenge{
+								MigrationID: migID,
+								ChallengeID: migChalID,
+								PRFSalt:     prfSalt,
+								PublicKey:   migOpts,
+							}, http.StatusOK, nil
+						}
+					}
+				}
+			}
 			s.deps.Vault.RecordFailure(user)
-			return nil, http.StatusUnauthorized, err
+			return nil, nil, http.StatusUnauthorized, err
 		}
+
+		// Complete one-time PIN -> touch-only slot re-wrap when migrationID was supplied.
+		if strings.TrimSpace(migrationID) != "" {
+			if mig, merr := s.deps.Vault.ConsumePendingSlotMigration(strings.TrimSpace(migrationID), user, stored.CredentialIDB64); merr == nil {
+				if newWrapped, werr := vault.WrapVaultKeyWithPRF(vaultPriv, user, stored.CredentialIDB64, mig.TouchPRFOutputB64); werr == nil {
+					_ = s.deps.Store.UpdateWebAuthnCredentialSlot(ctx, stored.ID, newWrapped, "discouraged")
+				}
+			}
+		} else if !gotUV && stored.UserVerification == "preferred" {
+			_ = s.deps.Store.UpdateWebAuthnCredentialSlot(ctx, stored.ID, stored.WrappedKey, "discouraged")
+		}
+
 		_ = s.deps.Store.UpdateWebAuthnCredentialUsage(ctx, stored.ID, newCount, time.Now().UTC())
-		return vaultPriv, http.StatusOK, nil
+		return vaultPriv, nil, http.StatusOK, nil
 
 	case "recovery":
 		owner := user
 		vcfg, err := s.deps.Store.GetVaultConfig(ctx, owner)
 		if err != nil {
-			return nil, http.StatusInternalServerError, err
+			return nil, nil, http.StatusInternalServerError, err
 		}
 		if vcfg == nil && fallbackOwner != "" && fallbackOwner != owner {
 			owner = fallbackOwner
@@ -420,17 +469,17 @@ func (s *Server) unwrapUserVaultKey(
 		}
 		if vcfg == nil || strings.TrimSpace(vcfg.RecoveryWrappedKey) == "" {
 			s.deps.Vault.RecordFailure(user)
-			return nil, http.StatusBadRequest, errors.New("vault is not initialized")
+			return nil, nil, http.StatusBadRequest, errors.New("vault is not initialized")
 		}
 		vaultPriv, err := vault.UnwrapVaultKeyWithRecovery(owner, recoveryKey, vcfg.RecoverySaltB64, vcfg.RecoveryWrappedKey)
 		if err != nil {
 			s.deps.Vault.RecordFailure(user)
-			return nil, http.StatusUnauthorized, err
+			return nil, nil, http.StatusUnauthorized, err
 		}
-		return vaultPriv, http.StatusOK, nil
+		return vaultPriv, nil, http.StatusOK, nil
 
 	default:
-		return nil, http.StatusBadRequest, errors.New(`unsupported verification method (use "webauthn" or "recovery")`)
+		return nil, nil, http.StatusBadRequest, errors.New(`unsupported verification method (use "webauthn" or "recovery")`)
 	}
 }
 
@@ -441,9 +490,13 @@ func (s *Server) handleSecurityStepUp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	vaultPriv, status, err := s.unwrapUserVaultKey(r.Context(), r, user, "", req.Method, req.ChallengeID, req.Credential, req.PRFOutput, req.RecoveryKey)
+	vaultPriv, pinMig, status, err := s.unwrapUserVaultKey(r.Context(), r, user, "", req.Method, req.ChallengeID, req.MigrationID, req.Credential, req.PRFOutput, req.RecoveryKey)
 	if err != nil {
 		writeError(w, status, err.Error())
+		return
+	}
+	if pinMig != nil {
+		writeJSON(w, http.StatusOK, model.StepUpVerifyResponse{PINMigration: pinMig})
 		return
 	}
 	defer vault.ZeroBytes(vaultPriv)
@@ -476,9 +529,13 @@ func (s *Server) handleRotateRecoveryKey(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	vaultPriv, status, err := s.unwrapUserVaultKey(r.Context(), r, user, "", req.Method, req.ChallengeID, req.Credential, req.PRFOutput, req.RecoveryKey)
+	vaultPriv, pinMig, status, err := s.unwrapUserVaultKey(r.Context(), r, user, "", req.Method, req.ChallengeID, req.MigrationID, req.Credential, req.PRFOutput, req.RecoveryKey)
 	if err != nil {
 		writeError(w, status, err.Error())
+		return
+	}
+	if pinMig != nil {
+		writeJSON(w, http.StatusOK, model.RotateRecoveryKeyResponse{PINMigration: pinMig})
 		return
 	}
 	defer vault.ZeroBytes(vaultPriv)
@@ -573,9 +630,18 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := s.deps.UserFromContext(r.Context())
-	vaultPriv, status, err := s.unwrapUserVaultKey(r.Context(), r, user, pod.CreatedBy, req.Method, req.ChallengeID, req.Credential, req.PRFOutput, req.RecoveryKey)
+	vaultPriv, pinMig, status, err := s.unwrapUserVaultKey(r.Context(), r, user, pod.CreatedBy, req.Method, req.ChallengeID, req.MigrationID, req.Credential, req.PRFOutput, req.RecoveryKey)
 	if err != nil {
 		writeError(w, status, err.Error())
+		return
+	}
+	if pinMig != nil {
+		writeJSON(w, http.StatusOK, model.UnlockPodResponse{
+			PodID:        pod.ID,
+			Unlocked:     false,
+			VMStatus:     s.podVMStatus(r.Context(), pod),
+			PINMigration: pinMig,
+		})
 		return
 	}
 	defer vault.ZeroBytes(vaultPriv)
