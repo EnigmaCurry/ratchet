@@ -71,9 +71,25 @@ main() {
         fi
     }
 
+    detect_term_cols() {
+        local cols=""
+        if [ -n "${SYNC_COLUMNS:-}" ]; then
+            cols="$SYNC_COLUMNS"
+        elif [ -t 1 ]; then
+            cols="$(stty size <&1 2>/dev/null | awk '{print $2}' || true)"
+        fi
+        if ! [[ "$cols" =~ ^[0-9]+$ ]] || [ "$cols" -le 0 ]; then
+            cols="$(tput cols 2>/dev/null || true)"
+        fi
+        if ! [[ "$cols" =~ ^[0-9]+$ ]] || [ "$cols" -le 0 ]; then
+            cols="${COLUMNS:-80}"
+        fi
+        printf '%s' "$cols"
+    }
+
     clear_status_line() {
         if [ "$STATUS_LINE_ACTIVE" -eq 1 ]; then
-            printf '\r\033[2K'
+            printf '\r\033[2K\033[?7h'
             STATUS_LINE_ACTIVE=0
         fi
     }
@@ -82,11 +98,24 @@ main() {
         if ! is_tty || [ -z "$LAST_DEPLOYED_EPOCH" ] || [ -z "$LAST_DEPLOYED_SHA" ]; then
             return
         fi
-        local now_ep elapsed
+        local now_ep elapsed cols max_len line
         now_ep="$(date +%s)"
         elapsed="$((now_ep - LAST_DEPLOYED_EPOCH))"
-        printf '\r\033[2K[sync-reinstall] Live: %s deployed at %s (%s ago) — watching %s@%s' \
-            "${LAST_DEPLOYED_SHA:0:7}" "$LAST_DEPLOYED_AT" "$(format_elapsed "$elapsed")" "$REPO" "$BRANCH"
+        # Pure ASCII so character length == display columns (prevents UTF-8 byte-slice issues).
+        line="[sync-reinstall] Live: ${LAST_DEPLOYED_SHA:0:7} | deployed ${LAST_DEPLOYED_AT} ($(format_elapsed "$elapsed") ago)"
+        cols="$(detect_term_cols)"
+        if [ "$cols" -gt 96 ]; then
+            line="${line} | ${REPO}@${BRANCH}"
+        fi
+        if [ "$cols" -gt 4 ]; then
+            max_len="$((cols - 1))"
+            if [ "${#line}" -gt "$max_len" ]; then
+                line="${line:0:max_len}"
+            fi
+        fi
+        # Disable auto-wrap (\033[?7l) while overwriting in place and clear to EOL (\033[K)
+        # so the status line can never soft-wrap onto a new terminal row.
+        printf '\r\033[?7l%s\033[K\033[?7h' "$line"
         STATUS_LINE_ACTIVE=1
     }
 
@@ -209,7 +238,7 @@ main() {
 
     cleanup() {
         if [ "$STATUS_LINE_ACTIVE" -eq 1 ]; then
-            printf '\n'
+            printf '\033[?7h\n'
             STATUS_LINE_ACTIVE=0
         fi
         echo "[sync-reinstall] Shutting down watcher at $(now_timestamp) (deployed containers remain running)..."
