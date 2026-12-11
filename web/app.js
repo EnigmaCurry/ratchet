@@ -701,32 +701,21 @@ function toggleSidebar() {
   setSidebarCollapsed(!sidebarCollapsed());
 }
 
+const POD_RUNNING_EMOJI = "\u{1F3C3}\u200D\u2642\uFE0F\u200D\u27A1\uFE0F";
+const POD_IDLE_EMOJI = "\u{1F634}";
+
 function vmPill(vm, podId) {
   const s = (vm && vm.state) || "reaped";
+  if (s === "reaped") return "";
   const cpu = vm ? vm.cpu_percent : null;
   const cpuLim = Number(vm && vm.cpu_limit) || 0;
-  const hot = (cpu || 0) >= (cpuLim > 0 ? cpuLim * 80 : 80);
   const cname = (vm && vm.container_name) || "—";
   const cpuCap = cpuLim > 0 ? ` (limit ${cpuLim} CPU${cpuLim === 1 ? "" : "s"})` : "";
   const memLimBytes = Number(vm && vm.memory_limit_bytes) || (vm && vm.memory_limit_mb ? Number(vm.memory_limit_mb) * 1024 * 1024 : 0);
   const memStr = memLimBytes > 0 ? `${fmtBytes(vm && vm.memory_bytes)} / ${fmtBytes(memLimBytes)}` : `${fmtBytes(vm && vm.memory_bytes)}`;
   const tip = `Container: ${cname}\nState: ${s}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
-  let label;
-  let cls;
-  if (s === "active") {
-    label = `${fmtCPU(cpu)} · ${(vm && vm.user_procs) ?? 0} proc`;
-    cls = `active${hot ? " hot" : ""}`;
-  } else if (s === "idle_grace") {
-    label = `Idle · ${fmtCPU(cpu)}`;
-    cls = "idle";
-  } else if (s === "booting") {
-    label = "Booting";
-    cls = "booting";
-  } else {
-    label = "Reaped";
-    cls = "reaped";
-  }
-  return `<button type="button" class="pill vm-pill ${cls}" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}">${esc(label)}</button>`;
+  const emoji = s === "idle_grace" ? POD_IDLE_EMOJI : POD_RUNNING_EMOJI;
+  return `<button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s} — open live top`)}">${emoji}</button>`;
 }
 
 function activityLabel(s) {

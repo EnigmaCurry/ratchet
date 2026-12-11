@@ -287,17 +287,17 @@ Ratchet adopts the portable `skills/<name>/SKILL.md` format (YAML frontmatter wi
   ```text
   [Ratchet]                                  [+ New Pod]
 
-  ▼ Pod: d-rymcg-infra        [42% · 2 proc]        [⚙]
+  ▼ Pod: d-rymcg-infra                               🏃‍♂️‍➡️ [⚙]
       ● ops                   Running bash (drtctl)
       ○ verifier              Sleeping
       + New Bot
 
-  ▼ Pod: product-app          [Reaped]              [⚙]
+  ▼ Pod: product-app                                    [⚙]
       ○ coder                 Sleeping
       ○ tester                Sleeping
       + New Bot
   ```
-  - **Clickable Live CPU Container Pill & `Pod Top` Process Monitor:** Streams live container CPU% and process counts over SSE every 2 s (`pod_vm_status`). Clicking the container status pill opens an `htop`-style live **Pod Top** modal (`GET /api/pods/{podID}/top`) with CPU/RAM gauges, instantaneous delta `%CPU`, `%MEM`, `RSS`, `STATE`, `TIME+`, `USER`, `PID`, filter/sort controls, one-click `Kill` (`POST /api/pods/{podID}/processes/{pid}/kill`), and `Reset Container`.
+  - **Minimalist Pod Activity Emoji & `Pod Top` Process Monitor:** Reaped Pods show zero badge clutter; idle-grace Pods show `😴` and active/booting Pods show `🏃‍♂️‍➡️` (streaming live CPU/RAM telemetry over SSE every 2 s into the hover tooltip). Clicking the emoji (or opening **Pod Settings $\rightarrow$ Container**) launches an `htop`-style live **Pod Top** modal (`GET /api/pods/{podID}/top`) with CPU/RAM gauges, instantaneous delta `%CPU`, `%MEM`, `RSS`, `STATE`, `TIME+`, `USER`, `PID`, filter/sort controls, one-click `Kill` (`POST /api/pods/{podID}/processes/{pid}/kill`), and `Reset Container`.
   - **Pod Settings (`[⚙]`):** Configure Pod-shared secrets/env vars, Control Plane container resource limits (**Max CPU** in cores and **Max Memory** in MB, applied live via Docker cgroups), toggle **Privileged Pod** (`Restart required` badge until Control Plane restart) and **Allow messages from privileged pods**, install/toggle Skills, or manage Pod webhooks.
   - **Global Settings:** View `bifrost` / SearXNG endpoint status and manage global `SKILL.md` repositories (install from Git URL, pull updates, remove).
 - **Main Thread Pane (Selected Bot — Uncluttered Studio View):**

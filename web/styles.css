@@ -193,17 +193,12 @@ body.sidebar-collapsed .sidebar {
 .pill.privileged { color: var(--purple); border-color: rgba(180, 136, 249, 0.45); background: rgba(180, 136, 249, 0.1); }
 .pill.restart { color: var(--amber); border-color: rgba(227, 179, 65, 0.5); background: rgba(227, 179, 65, 0.12); }
 
-/* VM pill is a clickable button that opens the live top view */
-.pill.vm-pill {
-  cursor: pointer;
-  font-family: inherit;
-  font-size: inherit;
-  line-height: inherit;
-  letter-spacing: inherit;
-  background: var(--bg-2);
+/* Pod container activity emoji button (running / idle; hidden when reaped) */
+.pod-activity-emoji {
+  font-size: 13.5px;
+  line-height: 1;
+  padding: 2px 4px;
 }
-.pill.vm-pill:hover { filter: brightness(1.18); }
-.pill.vm-pill.hot { color: var(--amber); border-color: rgba(227, 179, 65, 0.6); background: rgba(227, 179, 65, 0.16); box-shadow: 0 0 7px rgba(227, 179, 65, 0.4); }
 
 .icon-btn {
   background: transparent;
