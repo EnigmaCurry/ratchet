@@ -39,11 +39,17 @@ func Middleware(authHeader, devUser string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user := strings.TrimSpace(r.Header.Get(authHeader))
-			if user == "" {
-				user = strings.TrimSpace(r.Header.Get("X-Auth-Request-User"))
-			}
-			if user == "" {
-				user = strings.TrimSpace(r.Header.Get("X-Forwarded-Email"))
+			for _, fallback := range []string{
+				"X-Auth-Request-User",
+				"X-Forwarded-Email",
+				"X-Auth-Request-Email",
+				"X-Auth-Request-Preferred-Username",
+				"X-Forwarded-Preferred-Username",
+			} {
+				if user != "" {
+					break
+				}
+				user = strings.TrimSpace(r.Header.Get(fallback))
 			}
 			if user == "" {
 				user = strings.TrimSpace(devUser)

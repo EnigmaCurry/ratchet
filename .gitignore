@@ -1,7 +1,8 @@
-# Local environment secrets
+# Local environment secrets & generated Compose overrides
 .env
 .env.local
 .env.*.local
+deploy/.compose.override.yml
 
 # Build artifacts, Nix outputs & local caches
 bin/

@@ -5,14 +5,19 @@
 # Deploy to your configured Docker context with:
 #   just install
 #
-# Topology:
-#   * `traefik`         — the shared d.rymcg.tech ingress network (external, name configurable via RATCHET_TRAEFIK_NETWORK).
-#   * `ratchet-control` — an internal-only network connecting the ratchet control
-#                         plane to its docker-socket-proxy and optional transcribe sidecar.
+# Topology (matching d.rymcg.tech host-network Traefik):
+#   * `default`         — standard per-project Compose bridge network; gives `ratchet`
+#                         outbound HTTPS and lets host-network Traefik reach `:8080`
+#                         without publishing any host port or creating an external network.
+#   * `ratchet-control` — internal-only network isolating `docker-socket-proxy` and the
+#                         optional `transcribe` sidecar.
 #
-# The `ratchet` service publishes NO host ports. Ingress enters exclusively via Traefik HTTPS:
-#   1. `/` and `/api/*`  -> oauth2-proxy ForwardAuth (RATCHET_TRAEFIK_AUTH_MIDDLEWARE).
-#   2. `/api/webhooks/*` -> higher-priority router bypassing oauth2-proxy (verified via bearer/HMAC).
+# Ingress enters exclusively via Traefik HTTPS (`websecure`):
+#   1. `<project>`          — API / SSE / XHR behind `forward-auth@docker` (clean 401).
+#   2. `<project>-browser`  — document navigations (priority 750) behind `forward-auth@docker`
+#                             with 401 -> 302 login redirect via `oauth2-proxy@docker`.
+#   3. `<project>-webhooks` — `/api/webhooks/*` (priority 1000) bypassing `forward-auth@docker`
+#                             (verified by Ratchet's Bearer / HMAC-SHA256 check).
 
 services:
   # -------------------------------------------------------------------------
@@ -45,7 +50,7 @@ services:
     depends_on:
       - docker-socket-proxy
     networks:
-      - traefik
+      - default
       - ratchet-control
     volumes:
       - ratchet-data:/data
@@ -76,27 +81,37 @@ services:
       RATCHET_SEARXNG_URL: "${RATCHET_SEARXNG_URL:-}"
       RATCHET_SEARXNG_AUTH_HEADER: "${RATCHET_SEARXNG_AUTH_HEADER:-}"
 
-      # Auth: identity header forwarded by Traefik oauth2-proxy
+      # Auth: identity header forwarded by Traefik oauth2-proxy (forward-auth@docker)
       RATCHET_AUTH_USER_HEADER: "${RATCHET_AUTH_USER_HEADER:-X-Forwarded-User}"
       RATCHET_MAX_BOT_HOPS: "${RATCHET_MAX_BOT_HOPS:-12}"
 
     labels:
+      - "backup-volume.stop-during-backup=true"
       - "traefik.enable=true"
-      - "traefik.docker.network=${RATCHET_TRAEFIK_NETWORK:-traefik}"
-
-      # Primary UI / API router (protected by oauth2-proxy ForwardAuth)
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.tls=true"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.middlewares=${RATCHET_TRAEFIK_AUTH_MIDDLEWARE:-oauth2-proxy@file}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.service=${RATCHET_PROJECT_NAME:-ratchet}"
+      - "traefik.docker.network=${RATCHET_PROJECT_NAME:-ratchet}_default"
       - "traefik.http.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.server.port=8080"
 
-      # Public webhook router (bypasses oauth2-proxy; verified by Ratchet bearer/HMAC)
+      # Primary API / SSE / XHR router (protected by forward-auth@docker; returns 401 when unauthenticated)
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.middlewares=forward-auth@docker${RATCHET_OAUTH2_GROUP_MW_SUFFIX:-}"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.service=${RATCHET_PROJECT_NAME:-ratchet}"
+
+      # Browser document navigation router (401 -> 302 login redirect via oauth2-proxy@docker)
+      - "traefik.http.middlewares.${RATCHET_PROJECT_NAME:-ratchet}-oauth2-errors.errors.status=401"
+      - "traefik.http.middlewares.${RATCHET_PROJECT_NAME:-ratchet}-oauth2-errors.errors.service=oauth2-proxy@docker"
+      - "traefik.http.middlewares.${RATCHET_PROJECT_NAME:-ratchet}-oauth2-errors.errors.query=/oauth2/start?rd={url}"
+      - "traefik.http.middlewares.${RATCHET_PROJECT_NAME:-ratchet}-oauth2-errors.errors.statusrewrites.401=302"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-browser.rule=(Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)) && !Method(`OPTIONS`) && (Header(`Sec-Fetch-Mode`, `navigate`) || Header(`Sec-Fetch-Dest`, `document`) || (HeaderRegexp(`Accept`, `text/html`) && !HeaderRegexp(`Sec-Fetch-Mode`, `.+`)))"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-browser.priority=750"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-browser.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-browser.middlewares=${RATCHET_PROJECT_NAME:-ratchet}-oauth2-errors@docker,forward-auth@docker${RATCHET_OAUTH2_GROUP_MW_SUFFIX:-}"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-browser.service=${RATCHET_PROJECT_NAME:-ratchet}"
+
+      # Public webhook router (priority 1000 > browser router 750; bypasses forward-auth, verified via Bearer/HMAC)
       - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`) && PathPrefix(`/api/webhooks/`)"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.priority=1000"
       - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.tls=true"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.priority=200"
       - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.service=${RATCHET_PROJECT_NAME:-ratchet}"
 
   # -------------------------------------------------------------------------
@@ -137,9 +152,6 @@ services:
               capabilities: [gpu]
 
 networks:
-  traefik:
-    external: true
-    name: "${RATCHET_TRAEFIK_NETWORK:-traefik}"
   ratchet-control:
     internal: true
 

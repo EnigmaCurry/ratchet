@@ -2,7 +2,7 @@
 # config.sh — Interactive d.rymcg.tech-style .env configuration wizard for Ratchet.
 # Usage:
 #   just config              # interactive prompt wizard (preserves existing .env values)
-#   just config --defaults   # non-interactive initialization from defaults / current env
+#   just config --defaults   # non-interactive initialization from defaults / server probe
 
 set -euo pipefail
 
@@ -100,6 +100,19 @@ dotenv_set() {
     mv "$tmp" "$file"
 }
 
+dotenv_delete() {
+    local file="$1" key="$2"
+    [[ -f "$file" ]] || return 0
+    local tmp
+    tmp="$(mktemp)"
+    KEY="$key" awk '
+        BEGIN { k = ENVIRON["KEY"] }
+        $0 ~ "^[[:space:]]*" k "=" { next }
+        { print }
+    ' "$file" >"$tmp"
+    mv "$tmp" "$file"
+}
+
 cur_or_default() {
     local key="$1" fallback="$2"
     local v
@@ -148,6 +161,76 @@ ask_secret() {
     fi
 }
 
+# Server discovery state populated by probe_server
+SERVER_REACHABLE=0
+SERVER_HAS_TRAEFIK=0
+SERVER_HAS_OAUTH2_PROXY=0
+SERVER_ROOT_DOMAIN=""
+SERVER_SEARXNG_URL=""
+
+probe_server() {
+    local ctx="$1"
+    command -v docker >/dev/null 2>&1 || return 0
+    [[ "${RATCHET_SKIP_PROBE:-0}" == "1" ]] && return 0
+
+    local -a dargs=()
+    if [[ -n "$ctx" && "$ctx" != "default" ]]; then
+        dargs+=(--context "$ctx")
+    fi
+
+    local ids
+    if ! ids="$(docker "${dargs[@]}" ps -a -q 2>/dev/null)"; then
+        return 0
+    fi
+    SERVER_REACHABLE=1
+    [[ -n "$ids" ]] || return 0
+
+    if ! command -v jq >/dev/null 2>&1; then
+        if [[ -n "$(docker "${dargs[@]}" ps -a -q --filter label=com.docker.compose.service=oauth2-proxy 2>/dev/null)" ]]; then
+            SERVER_HAS_OAUTH2_PROXY=1
+        fi
+        if [[ -n "$(docker "${dargs[@]}" ps -a -q --filter label=com.docker.compose.service=traefik 2>/dev/null)" ]]; then
+            SERVER_HAS_TRAEFIK=1
+        fi
+        return 0
+    fi
+
+    local inspect_json
+    # shellcheck disable=SC2086
+    inspect_json="$(docker "${dargs[@]}" inspect $ids 2>/dev/null || true)"
+    [[ -n "$inspect_json" ]] || return 0
+
+    if jq -e '.[] | select((.Config.Labels["com.docker.compose.service"] // "") == "traefik")' >/dev/null 2>&1 <<<"$inspect_json"; then
+        SERVER_HAS_TRAEFIK=1
+    fi
+    if jq -e '.[] | select((.Config.Labels["com.docker.compose.service"] // "") == "oauth2-proxy" or (.Config.Labels["traefik.http.middlewares.forward-auth.forwardAuth.address"] // "") != "")' >/dev/null 2>&1 <<<"$inspect_json"; then
+        SERVER_HAS_OAUTH2_PROXY=1
+    fi
+
+    # Detect server TRAEFIK_ROOT_DOMAIN (from traefik env or oauth2-proxy Host rule)
+    SERVER_ROOT_DOMAIN="$(jq -r '
+        [
+            (.[] | .Config.Env[]? | select(startswith("TRAEFIK_ROOT_DOMAIN=")) | sub("^TRAEFIK_ROOT_DOMAIN="; "")),
+            (.[] | select((.Config.Labels["com.docker.compose.service"] // "") == "oauth2-proxy")
+                 | .Config.Env[]? | select(startswith("OAUTH2_PROXY_COOKIE_DOMAIN=")) | sub("^OAUTH2_PROXY_COOKIE_DOMAIN=\\.?"; "")),
+            (.[] | select((.Config.Labels["com.docker.compose.service"] // "") == "oauth2-proxy")
+                 | .Config.Env[]? | select(startswith("OAUTH2_PROXY_HOST=")) | sub("^OAUTH2_PROXY_HOST=[^.]+\\."; ""))
+        ] | map(select(length > 0)) | first // empty
+    ' <<<"$inspect_json" 2>/dev/null || true)"
+
+    # Detect deployed SearXNG URL if installed on the same d.rymcg.tech server
+    local sx_host
+    sx_host="$(jq -r '
+        [
+            (.[] | select((.Config.Labels["com.docker.compose.service"] // "") == "searxng")
+                 | .Config.Env[]? | select(startswith("SEARXNG_BASE_URL=")) | sub("^SEARXNG_BASE_URL="; "") | sub("/+$"; ""))
+        ] | map(select(length > 0 and (contains("localhost") | not))) | first // empty
+    ' <<<"$inspect_json" 2>/dev/null || true)"
+    if [[ -n "$sx_host" ]]; then
+        SERVER_SEARXNG_URL="$sx_host"
+    fi
+}
+
 ACTIVE_CTX="$(detect_docker_context)"
 
 FRESH_ENV=0
@@ -156,6 +239,10 @@ if [[ ! -f "$ENV_FILE" ]]; then
     FRESH_ENV=1
 fi
 chmod 600 "$ENV_FILE" 2>/dev/null || true
+
+# Clean up obsolete non-d.rymcg.tech keys from earlier .env files
+dotenv_delete "$ENV_FILE" "RATCHET_TRAEFIK_AUTH_MIDDLEWARE"
+dotenv_delete "$ENV_FILE" "RATCHET_TRAEFIK_NETWORK"
 
 if [[ "$FRESH_ENV" -eq 1 && -n "$ACTIVE_CTX" ]]; then
     dotenv_set "$ENV_FILE" "RATCHET_DOCKER_CONTEXT" "$ACTIVE_CTX"
@@ -172,25 +259,36 @@ ask_var "RATCHET_DOCKER_CONTEXT" \
 
 CFG_CTX="$(dotenv_get "$ENV_FILE" "RATCHET_DOCKER_CONTEXT")"
 
-ask_var "RATCHET_PROJECT_NAME" \
-    "Docker Compose project / instance name" \
-    "ratchet"
+probe_server "$CFG_CTX"
+if [[ "$SERVER_REACHABLE" -eq 1 ]]; then
+    if [[ "$SERVER_HAS_TRAEFIK" -eq 1 ]]; then
+        printf '  ✓ Detected d.rymcg.tech Traefik (host network) on context %s\n' "$CFG_CTX"
+    else
+        printf '  ! Warning: Traefik container not found on context %s\n' "$CFG_CTX"
+    fi
+    if [[ "$SERVER_HAS_OAUTH2_PROXY" -eq 1 ]]; then
+        printf '  ✓ Detected oauth2-proxy (forward-auth@docker) on context %s\n' "$CFG_CTX"
+    else
+        printf '  ! Warning: oauth2-proxy (forward-auth@docker) not found on context %s\n' "$CFG_CTX"
+        printf '    Install https://github.com/EnigmaCurry/d.rymcg.tech/tree/master/oauth2-proxy before exposing Ratchet.\n'
+    fi
+fi
+
+DEFAULT_TRAEFIK_HOST="ratchet.d.rymcg.tech"
+if [[ -n "$SERVER_ROOT_DOMAIN" ]]; then
+    DEFAULT_TRAEFIK_HOST="ratchet.${SERVER_ROOT_DOMAIN}"
+    if [[ "$FRESH_ENV" -eq 1 ]] || [[ "$(dotenv_get "$ENV_FILE" "RATCHET_TRAEFIK_HOST")" == "ratchet.d.rymcg.tech" ]]; then
+        dotenv_set "$ENV_FILE" "RATCHET_TRAEFIK_HOST" "$DEFAULT_TRAEFIK_HOST"
+    fi
+fi
 
 ask_var "RATCHET_TRAEFIK_HOST" \
-    "Traefik public domain name for Ratchet" \
-    "ratchet.d.rymcg.tech"
+    "Enter the Ratchet domain name" \
+    "$DEFAULT_TRAEFIK_HOST"
 
-ask_var "RATCHET_TRAEFIK_ENTRYPOINT" \
-    "Traefik HTTPS entrypoint name" \
-    "websecure"
-
-ask_var "RATCHET_TRAEFIK_AUTH_MIDDLEWARE" \
-    "Traefik oauth2-proxy ForwardAuth middleware (e.g. oauth2-proxy@file or oauth2-proxy@docker)" \
-    "oauth2-proxy@file"
-
-ask_var "RATCHET_TRAEFIK_NETWORK" \
-    "External Traefik Docker network name" \
-    "traefik"
+ask_var "RATCHET_OAUTH2_AUTHORIZED_GROUP" \
+    "Optional OIDC group allowed via forward-auth@docker (e.g. admins or org:team; leave empty for any authenticated user)" \
+    ""
 
 ask_var "RATCHET_LLM_BASE_URL" \
     "Bifrost / OpenAI-compatible LLM base URL" \
@@ -222,19 +320,24 @@ if [[ "${ENABLE_STT,,}" == "true" || "${ENABLE_STT}" == "1" || "${ENABLE_STT,,}"
         "Hugging Face token for downloading CohereLabs/cohere-transcribe-2.0 weights"
 fi
 
+DEFAULT_SEARXNG_URL="$SERVER_SEARXNG_URL"
 ask_var "RATCHET_SEARXNG_URL" \
     "Optional SearXNG base URL for web_search (leave empty to omit web_search tool)" \
-    ""
+    "$DEFAULT_SEARXNG_URL"
 
 ask_var "RATCHET_INSTANCE_PROTECTION" \
     "Enable instance protection against accidental uninstall/destroy? (false/true)" \
     "false"
 
+# Ensure non-prompted defaults remain present in .env
+dotenv_set "$ENV_FILE" "RATCHET_PROJECT_NAME" "$(cur_or_default "RATCHET_PROJECT_NAME" "ratchet")"
+dotenv_set "$ENV_FILE" "RATCHET_TRAEFIK_ENTRYPOINT" "$(cur_or_default "RATCHET_TRAEFIK_ENTRYPOINT" "websecure")"
+
 chmod 600 "$ENV_FILE" 2>/dev/null || true
 
 FINAL_HOST="$(dotenv_get "$ENV_FILE" "RATCHET_TRAEFIK_HOST")"
 printf '\n------------------------------------------------------------\n'
-printf ' Configured %s (context=%s, host=%s)\n' "$ENV_FILE" "$CFG_CTX" "$FINAL_HOST"
+printf ' Configured %s (context=%s, host=%s, auth=forward-auth@docker)\n' "$ENV_FILE" "$CFG_CTX" "$FINAL_HOST"
 printf '%s\n\n' '------------------------------------------------------------'
 printf "Remember to run the 'install' command to deploy your changes:\n\n"
 printf '   just install\n\n'
