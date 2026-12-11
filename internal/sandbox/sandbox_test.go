@@ -82,6 +82,8 @@ type fakeDocker struct {
 	sevenzOutput  []byte
 	sevenzMissing bool
 
+	podBinariesOutput string
+
 	nextCID int
 	nextEID int
 	nextPID int
@@ -794,6 +796,15 @@ var killNegPIDRe = regexp.MustCompile(`-[0-9]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
+	if strings.Contains(script, "ratchet-pod-binaries-scan") {
+		f.mu.Lock()
+		out := f.podBinariesOutput
+		f.mu.Unlock()
+		if out == "" {
+			out = `{"path_dirs":[],"binaries":[],"mise_tools":[]}`
+		}
+		return out, "", 0
+	}
 	if strings.Contains(script, "has-session -t main") && strings.Contains(script, "ratchet-webterm.sock") {
 		f.mu.Lock()
 		active := c != nil && c.tmuxActive
@@ -2355,5 +2366,206 @@ func TestHasTmuxProcessAndTerminalLifecycle(t *testing.T) {
 	}
 	if active {
 		t.Fatal("expected inactive after StopPodTerminal")
+	}
+}
+
+func TestClassifyPodBinaryOrigin(t *testing.T) {
+	cases := []struct {
+		name          string
+		dir, realPath string
+		want          string
+	}{
+		{"mise shim by dir", "/workspace/home/.local/share/mise/shims/docker", "/usr/local/bin/mise", "mise"},
+		{"mise tool by realpath", "/usr/local/bin", "/workspace/home/.local/share/mise/installs/node/22/bin/node", "mise"},
+		{"workspace bin", "/workspace/home/.local/bin", "/workspace/home/.local/bin/my-script", "workspace"},
+		{"workspace go bin", "/workspace/home/go/bin", "/workspace/home/go/bin/tool", "workspace"},
+		{"local mise", "/usr/local/bin", "/usr/local/bin/mise", "local"},
+		{"local uv", "/usr/local/bin", "/usr/local/bin/uv", "local"},
+		{"system git", "/usr/bin", "/usr/bin/git", "system"},
+		{"system sbin", "/usr/sbin", "/usr/sbin/sshd", "system"},
+		{"opt local", "/opt/foo/bin", "/opt/foo/bin/x", "local"},
+	}
+	for _, tc := range cases {
+		if got := classifyPodBinaryOrigin(tc.dir, tc.realPath, "/workspace/home/.local/share/mise"); got != tc.want {
+			t.Errorf("%s: classifyPodBinaryOrigin(%q, %q) = %q, want %q", tc.name, tc.dir, tc.realPath, got, tc.want)
+		}
+	}
+}
+
+func TestBuildPodBinariesResponse(t *testing.T) {
+	raw := rawPodBinariesScan{
+		PathDirs: []rawPodPathDir{
+			{Path: "/workspace/home/.local/share/mise/shims", RealPath: "/workspace/home/.local/share/mise/shims", Exists: true},
+			{Path: "/workspace/home/.local/bin", RealPath: "/workspace/home/.local/bin", Exists: true},
+			{Path: "/usr/local/bin", RealPath: "/usr/local/bin", Exists: true},
+			{Path: "/usr/bin", RealPath: "/usr/bin", Exists: true},
+		},
+		MiseTools: []rawPodMiseTool{
+			{
+				Name:             "docker-cli",
+				Version:          "27.5.1",
+				RequestedVersion: "latest",
+				Active:           true,
+				InstallPath:      "/workspace/home/.local/share/mise/installs/docker-cli/27.5.1",
+				Source:           "/workspace/home/.config/mise/config.toml",
+				BinPaths: map[string]rawPodMiseBinPath{
+					"docker": {RealPath: "/workspace/home/.local/share/mise/installs/docker-cli/27.5.1/bin/docker", Size: 123, MTime: 456},
+				},
+			},
+		},
+		Binaries: []rawPodBinary{
+			{Name: "docker", Dir: "/workspace/home/.local/share/mise/shims", Path: "/workspace/home/.local/share/mise/shims/docker", RealPath: "/usr/local/bin/mise", Size: 5, MTime: 1},
+			{Name: "my-script", Dir: "/workspace/home/.local/bin", Path: "/workspace/home/.local/bin/my-script", RealPath: "/workspace/home/.local/bin/my-script", Size: 10, MTime: 2},
+			{Name: "mise", Dir: "/usr/local/bin", Path: "/usr/local/bin/mise", RealPath: "/usr/local/bin/mise", Size: 20, MTime: 3},
+			{Name: "uv", Dir: "/usr/local/bin", Path: "/usr/local/bin/uv", RealPath: "/usr/local/bin/uv", Size: 30, MTime: 4},
+			{Name: "git", Dir: "/usr/bin", Path: "/usr/bin/git", RealPath: "/usr/bin/git", Size: 40, MTime: 5},
+			{Name: "docker", Dir: "/usr/bin", Path: "/usr/bin/docker", RealPath: "/usr/bin/docker", Size: 50, MTime: 6},
+		},
+	}
+
+	res := buildPodBinariesResponse(model.Pod{ID: "pod-1"}, raw)
+
+	find := func(name string) *model.PodBinary {
+		for i := range res.Binaries {
+			if res.Binaries[i].Name == name {
+				return &res.Binaries[i]
+			}
+		}
+		return nil
+	}
+
+	docker := find("docker")
+	if docker == nil {
+		t.Fatal("docker binary missing")
+	}
+	if docker.Origin != "mise" {
+		t.Errorf("docker origin = %q, want mise", docker.Origin)
+	}
+	if docker.Tool != "docker-cli" || docker.Version != "27.5.1" {
+		t.Errorf("docker tool/version = %q/%q, want docker-cli/27.5.1", docker.Tool, docker.Version)
+	}
+	if docker.RealPath != "/workspace/home/.local/share/mise/installs/docker-cli/27.5.1/bin/docker" {
+		t.Errorf("docker real_path = %q", docker.RealPath)
+	}
+	if docker.Size != 123 || docker.ModTime != 456 {
+		t.Errorf("docker size/mtime = %d/%d, want 123/456", docker.Size, docker.ModTime)
+	}
+	if len(docker.Shadowed) != 1 || docker.Shadowed[0] != "/usr/bin/docker" {
+		t.Errorf("docker shadowed = %v, want [/usr/bin/docker]", docker.Shadowed)
+	}
+
+	if myScript := find("my-script"); myScript == nil || myScript.Origin != "workspace" {
+		t.Errorf("my-script origin = %v, want workspace", myScript)
+	}
+	if m := find("mise"); m == nil || m.Origin != "local" {
+		t.Errorf("mise origin = %v, want local", m)
+	}
+	if u := find("uv"); u == nil || u.Origin != "local" {
+		t.Errorf("uv origin = %v, want local", u)
+	}
+	if g := find("git"); g == nil || g.Origin != "system" {
+		t.Errorf("git origin = %v, want system", g)
+	}
+
+	countFor := func(dir string) int {
+		for _, d := range res.PathDirs {
+			if d.Path == dir {
+				return d.Count
+			}
+		}
+		return -1
+	}
+	if c := countFor("/workspace/home/.local/share/mise/shims"); c != 1 {
+		t.Errorf("shims count = %d, want 1", c)
+	}
+	if c := countFor("/workspace/home/.local/bin"); c != 1 {
+		t.Errorf("workspace bin count = %d, want 1", c)
+	}
+	if c := countFor("/usr/local/bin"); c != 2 {
+		t.Errorf("/usr/local/bin count = %d, want 2", c)
+	}
+	if c := countFor("/usr/bin"); c != 1 {
+		t.Errorf("/usr/bin count = %d, want 1", c)
+	}
+}
+
+func TestBuildPodBinariesResponseTruncation(t *testing.T) {
+	raw := rawPodBinariesScan{Binaries: make([]rawPodBinary, 5001)}
+	for i := range raw.Binaries {
+		raw.Binaries[i] = rawPodBinary{Name: fmt.Sprintf("bin-%d", i), Dir: "/usr/bin", Path: fmt.Sprintf("/usr/bin/bin-%d", i)}
+	}
+	res := buildPodBinariesResponse(model.Pod{}, raw)
+	if !res.Truncated {
+		t.Error("expected Truncated=true")
+	}
+	if len(res.Binaries) != 5000 {
+		t.Errorf("len = %d, want 5000", len(res.Binaries))
+	}
+}
+
+func TestListPodBinariesReapedAndLocked(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	kr := &fakeKeyring{deks: map[string][]byte{}}
+	m.SetKeyring(kr)
+	ctx := context.Background()
+
+	// 1. Reaped/missing container with wake=false -> reaped, no boot.
+	pod := testPod("infra")
+	res, err := m.ListPodBinaries(ctx, pod, false)
+	if err != nil {
+		t.Fatalf("ListPodBinaries reaped: %v", err)
+	}
+	if res.Active || res.State != "reaped" {
+		t.Fatalf("expected reaped response, got %+v", res)
+	}
+	f.mu.Lock()
+	_, booted := f.containers["ratchet-pod-infra"]
+	f.mu.Unlock()
+	if booted {
+		t.Fatal("passive scan must not boot a container")
+	}
+
+	// 2. Locked encrypted pod: wake=false -> locked (nil err); wake=true -> ErrPodLocked.
+	secret := testPod("secret")
+	secret.Encrypted = true
+	res, err = m.ListPodBinaries(ctx, secret, false)
+	if err != nil {
+		t.Fatalf("locked passive: %v", err)
+	}
+	if res.Active || res.State != "locked" || !res.Locked {
+		t.Fatalf("expected locked response, got %+v", res)
+	}
+	if _, err := m.ListPodBinaries(ctx, secret, true); err != model.ErrPodLocked {
+		t.Fatalf("expected ErrPodLocked on wake, got %v", err)
+	}
+}
+
+func TestListPodBinariesRunningScan(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	ctx := context.Background()
+	pod := testPod("infra")
+
+	f.mu.Lock()
+	f.podBinariesOutput = `{"path_dirs":[{"path":"/usr/bin","real_path":"/usr/bin","exists":true}],"binaries":[{"name":"git","dir":"/usr/bin","path":"/usr/bin/git","real_path":"/usr/bin/git","size":10,"mtime":20}],"mise_tools":[]}`
+	f.mu.Unlock()
+
+	res, err := m.ListPodBinaries(ctx, pod, true)
+	if err != nil {
+		t.Fatalf("ListPodBinaries wake: %v", err)
+	}
+	if !res.Active || res.State != "active" {
+		t.Fatalf("expected active response, got %+v", res)
+	}
+	if len(res.PathDirs) != 1 || len(res.Binaries) != 1 || len(res.MiseTools) != 0 {
+		t.Fatalf("unexpected parsed response: %+v", res)
+	}
+	if res.Binaries[0].Name != "git" || res.Binaries[0].Origin != "system" {
+		t.Fatalf("unexpected binary: %+v", res.Binaries[0])
+	}
+	f.mu.Lock()
+	c := f.containers["ratchet-pod-infra"]
+	f.mu.Unlock()
+	if c == nil || !c.running {
+		t.Fatal("wake=true should boot the container")
 	}
 }

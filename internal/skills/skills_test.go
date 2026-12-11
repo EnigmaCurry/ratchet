@@ -564,6 +564,14 @@ func (s *fakeSandbox) PodStatus(ctx context.Context, pod model.Pod) (model.PodVM
 func (s *fakeSandbox) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
 	return model.PodVMStatus{}, nil
 }
+func (s *fakeSandbox) ListPodBinaries(ctx context.Context, pod model.Pod, wake bool) (model.PodBinariesResponse, error) {
+	return model.PodBinariesResponse{
+		PodID:     pod.ID,
+		PathDirs:  []model.PodPathDir{},
+		MiseTools: []model.PodMiseTool{},
+		Binaries:  []model.PodBinary{},
+	}, nil
+}
 func (s *fakeSandbox) ApplyPodLimits(ctx context.Context, pod model.Pod) error { return nil }
 func (s *fakeSandbox) KillPodPID(ctx context.Context, pod model.Pod, pid int, signal string) error {
 	return nil

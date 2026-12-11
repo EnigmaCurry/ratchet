@@ -1163,6 +1163,15 @@ func TestTruncatedLengthStopRecovery(t *testing.T) {
 	}
 }
 
+func TestCoreOperatingInstructionsPreferMiseAndDockerCLI(t *testing.T) {
+	if !strings.Contains(coreOperatingInstructions, "mise use -g") {
+		t.Error("coreOperatingInstructions must mention `mise use -g`")
+	}
+	if !strings.Contains(coreOperatingInstructions, "docker-cli") {
+		t.Error("coreOperatingInstructions must mention `docker-cli`")
+	}
+}
+
 func TestToolShowFile(t *testing.T) {
 	env, _ := newTestEnv(t)
 	pod := env.addPod("pod-show", "show")

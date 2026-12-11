@@ -70,6 +70,8 @@ type unlockedPodEntry struct {
 	unlockedAt      time.Time
 	lastAccessedAt  time.Time
 	autoLockSeconds int
+	unlockMethod    string // "" (newly created / DEK-direct), "webauthn", or "recovery"
+	unlockCredID    string // canonical base64url FIDO2 credential_id when unlockMethod == "webauthn"
 }
 
 // Vault manages Ratchet's zero-knowledge Pod keyring strictly in process RAM.
@@ -114,6 +116,10 @@ func effectiveAutoLockS(seconds int) int {
 
 // UnlockPodWithDEK loads an unwrapped 32-byte DEK into RAM for pod.
 func (v *Vault) UnlockPodWithDEK(pod model.Pod, dek []byte) time.Time {
+	return v.unlockPodWithDEKAndOrigin(pod, dek, "", "")
+}
+
+func (v *Vault) unlockPodWithDEKAndOrigin(pod model.Pod, dek []byte, method, credIDB64 string) time.Time {
 	now := v.now().UTC()
 	autoS := effectiveAutoLockS(pod.AutoLockSeconds)
 	cp := make([]byte, len(dek))
@@ -128,6 +134,8 @@ func (v *Vault) UnlockPodWithDEK(pod model.Pod, dek []byte) time.Time {
 		unlockedAt:      now,
 		lastAccessedAt:  now,
 		autoLockSeconds: autoS,
+		unlockMethod:    method,
+		unlockCredID:    credIDB64,
 	}
 	v.mu.Unlock()
 	return now.Add(time.Duration(autoS) * time.Second)
@@ -136,6 +144,14 @@ func (v *Vault) UnlockPodWithDEK(pod model.Pod, dek []byte) time.Time {
 // UnlockPodWithVaultKey decrypts pod.EncryptedDEK using the transiently
 // unwrapped 32-byte Vault private key and loads ONLY pod's DEK into RAM.
 func (v *Vault) UnlockPodWithVaultKey(pod model.Pod, vaultPriv []byte) (time.Time, error) {
+	return v.UnlockPodWithVaultKeyOrigin(pod, vaultPriv, "", "")
+}
+
+// UnlockPodWithVaultKeyOrigin decrypts pod.EncryptedDEK using the transiently
+// unwrapped 32-byte Vault private key, recording the unlocking factor's origin
+// (method + canonical FIDO2 credential ID) so timeout extension can be bound to
+// the exact token that unlocked the Pod.
+func (v *Vault) UnlockPodWithVaultKeyOrigin(pod model.Pod, vaultPriv []byte, method, credIDB64 string) (time.Time, error) {
 	if !pod.Encrypted {
 		return time.Time{}, nil
 	}
@@ -144,7 +160,38 @@ func (v *Vault) UnlockPodWithVaultKey(pod model.Pod, vaultPriv []byte) (time.Tim
 		return time.Time{}, err
 	}
 	defer ZeroBytes(dek)
-	return v.UnlockPodWithDEK(pod, dek), nil
+	return v.unlockPodWithDEKAndOrigin(pod, dek, method, credIDB64), nil
+}
+
+// PodUnlockOrigin reports how the Pod is currently unlocked in RAM: its
+// unlocking method and (for "webauthn") the canonical base64url FIDO2 credential
+// ID that unlocked it, plus whether it is currently unlocked.
+func (v *Vault) PodUnlockOrigin(podID string) (method string, credIDB64 string, unlocked bool) {
+	now := v.now().UTC()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	e, ok := v.unlocked[podID]
+	if !ok {
+		return "", "", false
+	}
+	if entryExpired(e, now) {
+		ZeroBytes(e.dek)
+		delete(v.unlocked, podID)
+		return "", "", false
+	}
+	return e.unlockMethod, e.unlockCredID, true
+}
+
+// SetPodUnlockOrigin latches the unlocking factor for an already-unlocked Pod,
+// used when a newly created encrypted Pod (unlockMethod == "") first extends its
+// timeout with a verified FIDO2 token.
+func (v *Vault) SetPodUnlockOrigin(podID, method, credIDB64 string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if e, ok := v.unlocked[podID]; ok {
+		e.unlockMethod = method
+		e.unlockCredID = credIDB64
+	}
 }
 
 // LockPod wipes a Pod's DEK from RAM immediately. Returns true if it was unlocked.

@@ -390,6 +390,23 @@ func (s *Server) handleWebAuthnAuthenticateBegin(w http.ResponseWriter, r *http.
 	})
 }
 
+// canonicalAssertionCredID returns the canonical base64url credential ID of a
+// WebAuthn assertion payload, preferring RawID and falling back to ID.
+func canonicalAssertionCredID(assertion *model.WebAuthnAssertionPayload) (string, error) {
+	if assertion == nil {
+		return "", errors.New("missing webauthn credential assertion")
+	}
+	rawIDStr := strings.TrimSpace(assertion.RawID)
+	if rawIDStr == "" {
+		rawIDStr = strings.TrimSpace(assertion.ID)
+	}
+	rawID, err := vault.DecodeBase64Loose(rawIDStr)
+	if err != nil {
+		return "", errors.New("invalid credential id")
+	}
+	return base64.RawURLEncoding.EncodeToString(rawID), nil
+}
+
 func (s *Server) unwrapUserVaultKey(
 	ctx context.Context,
 	r *http.Request,
@@ -415,16 +432,11 @@ func (s *Server) unwrapUserVaultKey(
 			s.deps.Vault.RecordFailure(user)
 			return nil, nil, http.StatusUnauthorized, err
 		}
-		rawIDStr := strings.TrimSpace(assertion.RawID)
-		if rawIDStr == "" {
-			rawIDStr = strings.TrimSpace(assertion.ID)
-		}
-		rawID, err := vault.DecodeBase64Loose(rawIDStr)
+		credIDB64, err := canonicalAssertionCredID(assertion)
 		if err != nil {
 			s.deps.Vault.RecordFailure(user)
-			return nil, nil, http.StatusBadRequest, errors.New("invalid credential id")
+			return nil, nil, http.StatusBadRequest, err
 		}
-		credIDB64 := base64.RawURLEncoding.EncodeToString(rawID)
 		stored, err := s.deps.Store.GetWebAuthnCredentialByCredID(ctx, credIDB64)
 		if err != nil || stored.User != user {
 			s.deps.Vault.RecordFailure(user)
@@ -655,6 +667,11 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := s.deps.UserFromContext(r.Context())
+	method := strings.ToLower(strings.TrimSpace(req.Method))
+	var usedCredIDB64 string
+	if method == "webauthn" {
+		usedCredIDB64, _ = canonicalAssertionCredID(req.Credential)
+	}
 	vaultPriv, pinMig, status, err := s.unwrapUserVaultKey(r.Context(), r, user, pod.CreatedBy, req.Method, req.ChallengeID, req.MigrationID, req.Credential, req.PRFOutput, req.RecoveryKey)
 	if err != nil {
 		writeError(w, status, err.Error())
@@ -671,7 +688,7 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 	}
 	defer vault.ZeroBytes(vaultPriv)
 
-	until, err := s.deps.Vault.UnlockPodWithVaultKey(pod, vaultPriv)
+	until, err := s.deps.Vault.UnlockPodWithVaultKeyOrigin(pod, vaultPriv, method, usedCredIDB64)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "Failed to decrypt Pod volume key: "+err.Error())
 		return

@@ -448,3 +448,76 @@ func TestReupPodUnlockAndHardExpiry(t *testing.T) {
 		t.Fatalf("expected ErrPodLocked for never-unlocked pod, got %v", err)
 	}
 }
+
+func TestPodUnlockOriginAndSetPodUnlockOrigin(t *testing.T) {
+	v := New()
+	cur := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	v.nowFn = func() time.Time { return cur }
+
+	vaultPriv, vaultPubB64, err := GenerateVaultKeypair()
+	if err != nil {
+		t.Fatalf("GenerateVaultKeypair: %v", err)
+	}
+	defer ZeroBytes(vaultPriv)
+	dek, _ := GenerateDEK()
+	sealed, err := SealPodDEKToPublicKey(vaultPubB64, "pod-origin", dek)
+	if err != nil {
+		t.Fatalf("SealPodDEKToPublicKey: %v", err)
+	}
+	pod := model.Pod{
+		ID:              "pod-origin",
+		Slug:            "secret",
+		Encrypted:       true,
+		EncryptedDEK:    sealed,
+		AutoLockSeconds: 12 * 3600,
+	}
+
+	// Fresh Vault -> locked, no origin.
+	if m, c, unlocked := v.PodUnlockOrigin(pod.ID); unlocked || m != "" || c != "" {
+		t.Fatalf("expected locked with empty origin, got method=%q cred=%q unlocked=%v", m, c, unlocked)
+	}
+
+	// 1. Unlock with origin "webauthn" + cred-a.
+	if _, err := v.UnlockPodWithVaultKeyOrigin(pod, vaultPriv, "webauthn", "cred-a"); err != nil {
+		t.Fatalf("UnlockPodWithVaultKeyOrigin webauthn: %v", err)
+	}
+	if m, c, unlocked := v.PodUnlockOrigin(pod.ID); !unlocked || m != "webauthn" || c != "cred-a" {
+		t.Fatalf("expected webauthn/cred-a unlocked, got method=%q cred=%q unlocked=%v", m, c, unlocked)
+	}
+
+	// 2. Re-unlock with origin "recovery" (empty cred) overwrites the origin.
+	if _, err := v.UnlockPodWithVaultKeyOrigin(pod, vaultPriv, "recovery", ""); err != nil {
+		t.Fatalf("UnlockPodWithVaultKeyOrigin recovery: %v", err)
+	}
+	if m, c, unlocked := v.PodUnlockOrigin(pod.ID); !unlocked || m != "recovery" || c != "" {
+		t.Fatalf("expected recovery/empty unlocked, got method=%q cred=%q unlocked=%v", m, c, unlocked)
+	}
+
+	// 3. LockPod wipes the origin.
+	if !v.LockPod(pod.ID) {
+		t.Fatal("expected LockPod to report true")
+	}
+	if _, _, unlocked := v.PodUnlockOrigin(pod.ID); unlocked {
+		t.Fatal("expected locked after LockPod")
+	}
+
+	// 4. DEK-direct unlock (newly created Pod) reports empty origin, then
+	//    SetPodUnlockOrigin latches the first verified FIDO2 token.
+	v.UnlockPodWithDEK(pod, dek)
+	if m, c, unlocked := v.PodUnlockOrigin(pod.ID); !unlocked || m != "" || c != "" {
+		t.Fatalf("expected empty origin after DEK unlock, got method=%q cred=%q unlocked=%v", m, c, unlocked)
+	}
+	v.SetPodUnlockOrigin(pod.ID, "webauthn", "cred-b")
+	if m, c, unlocked := v.PodUnlockOrigin(pod.ID); !unlocked || m != "webauthn" || c != "cred-b" {
+		t.Fatalf("expected webauthn/cred-b after SetPodUnlockOrigin, got method=%q cred=%q unlocked=%v", m, c, unlocked)
+	}
+
+	// 5. Expiry wipes the entry (and its origin) from RAM.
+	cur = cur.Add(12*time.Hour + time.Second)
+	if m, c, unlocked := v.PodUnlockOrigin(pod.ID); unlocked || m != "" || c != "" {
+		t.Fatalf("expected expired entry wiped, got method=%q cred=%q unlocked=%v", m, c, unlocked)
+	}
+	if _, ok := v.GetPodDEK(pod.ID); ok {
+		t.Fatal("expected DEK wiped after expiry")
+	}
+}

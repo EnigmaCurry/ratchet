@@ -148,6 +148,16 @@ func (m *memSandbox) PodStatus(_ context.Context, pod model.Pod) (model.PodVMSta
 func (m *memSandbox) PodTop(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {
 	return model.PodVMStatus{PodID: pod.ID, PodSlug: pod.Slug, State: "reaped", ContainerName: "ratchet-pod-" + pod.Slug}, nil
 }
+func (m *memSandbox) ListPodBinaries(_ context.Context, pod model.Pod, wake bool) (model.PodBinariesResponse, error) {
+	return model.PodBinariesResponse{
+		PodID:     pod.ID,
+		Active:    true,
+		State:     "active",
+		PathDirs:  []model.PodPathDir{},
+		MiseTools: []model.PodMiseTool{},
+		Binaries:  []model.PodBinary{},
+	}, nil
+}
 func (m *memSandbox) ApplyPodLimits(context.Context, model.Pod) error           { return nil }
 func (m *memSandbox) KillPodPID(context.Context, model.Pod, int, string) error  { return nil }
 func (m *memSandbox) ResetPodVM(context.Context, model.Pod) error               { return nil }

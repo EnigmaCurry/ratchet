@@ -864,6 +864,26 @@ if not os.path.exists(root):
     sys.exit(44)
 if not os.path.isdir(root):
     sys.exit(45)
+
+def is_empty_dir(p):
+    try:
+        with os.scandir(p) as it:
+            for entry in it:
+                if p == '/workspace' and entry.name == '.ratchet':
+                    continue
+                if entry.is_symlink():
+                    try:
+                        os.stat(entry.path)
+                    except OSError:
+                        continue
+                    real = os.path.realpath(entry.path)
+                    if not (real == '/workspace' or real.startswith('/workspace/')):
+                        continue
+                return False
+        return True
+    except OSError:
+        return False
+
 out = []
 for name in os.listdir(root):
     if name in ('.', '..'):
@@ -878,7 +898,8 @@ for name in os.listdir(root):
         if not (real == '/workspace' or real.startswith('/workspace/')):
             continue
     is_dir = os.path.isdir(full)
-    out.append({"n": name, "d": is_dir, "s": 0 if is_dir else st.st_size, "m": int(st.st_mtime)})
+    empty = is_empty_dir(full) if is_dir else False
+    out.append({"n": name, "d": is_dir, "e": empty, "s": 0 if is_dir else st.st_size, "m": int(st.st_mtime)})
 json.dump(out, sys.stdout)
 `
 
@@ -900,12 +921,30 @@ for e in "$d"/* "$d"/.[!.]* "$d"/..?*; do
       *) continue ;;
     esac
   fi
-  if [ -d "$e" ]; then isd=true; sz=0; else isd=false; sz=$(stat -c '%s' "$e" 2>/dev/null || printf 0); fi
+  empty=false
+  if [ -d "$e" ]; then
+    isd=true; sz=0; empty=true
+    for ce in "$e"/* "$e"/.[!.]* "$e"/..?*; do
+      [ -e "$ce" ] || continue
+      [ "$e" = "/workspace" ] && [ "${ce##*/}" = ".ratchet" ] && continue
+      if [ -L "$ce" ]; then
+        ct=$(readlink -f "$ce" 2>/dev/null) || continue
+        case "$ct" in
+          /workspace|/workspace/*) ;;
+          *) continue ;;
+        esac
+      fi
+      empty=false
+      break
+    done
+  else
+    isd=false; sz=$(stat -c '%s' "$e" 2>/dev/null || printf 0)
+  fi
   mt=$(stat -c '%Y' "$e" 2>/dev/null || printf 0)
   n=$(printf '%s' "$name" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
   [ "$first" = 1 ] || printf ','
   first=0
-  printf '{"n":"%s","d":%s,"s":%s,"m":%s}' "$n" "$isd" "$sz" "$mt"
+  printf '{"n":"%s","d":%s,"e":%s,"s":%s,"m":%s}' "$n" "$isd" "$empty" "$sz" "$mt"
 done
 printf ']'
 `
@@ -914,6 +953,7 @@ printf ']'
 type workspaceListEntry struct {
 	Name  string `json:"n"`
 	IsDir bool   `json:"d"`
+	Empty bool   `json:"e"`
 	Size  int64  `json:"s"`
 	MTime int64  `json:"m"`
 }
@@ -982,6 +1022,7 @@ func (m *SandboxManager) listWorkspaceDirInContainer(ctx context.Context, contai
 			Name:    it.Name,
 			Path:    filepath.Join(clean, it.Name),
 			IsDir:   it.IsDir,
+			Empty:   it.IsDir && it.Empty,
 			Size:    it.Size,
 			ModTime: time.Unix(it.MTime, 0).UTC(),
 		})
@@ -1003,6 +1044,495 @@ func sortWorkspaceEntries(entries []model.WorkspaceEntry) {
 		}
 		return entries[i].Name < entries[j].Name
 	})
+}
+
+// podBinariesPy scans a Pod container's effective PATH and installed mise tools,
+// emitting compact raw JSON to stdout. It is preferred over the POSIX sh fallback
+// (podBinariesSh) whenever python3 is available in the sandbox image.
+const podBinariesPy = `import os, json, shutil, subprocess, sys
+
+path = os.environ.get("PATH", "")
+mise_data = os.environ.get("MISE_DATA_DIR", "/workspace/home/.local/share/mise")
+
+def collect_bins(root):
+    bins = {}
+    root = root.rstrip("/")
+    if not root or not os.path.isdir(root):
+        return bins
+    def add_bins(p):
+        try:
+            names = os.listdir(p)
+        except OSError:
+            return
+        for name in names:
+            full = os.path.join(p, name)
+            try:
+                if os.path.isfile(full) and os.access(full, os.X_OK):
+                    st = os.stat(full)
+                    bins[name] = {"real_path": os.path.realpath(full), "size": st.st_size, "mtime": int(st.st_mtime)}
+            except OSError:
+                continue
+    bin_dirs = []
+    def find_bins(p, depth):
+        if depth > 3:
+            return
+        try:
+            it = os.scandir(p)
+        except OSError:
+            return
+        with it:
+            for e in it:
+                try:
+                    isdir = e.is_dir(follow_symlinks=True)
+                except OSError:
+                    continue
+                if not isdir:
+                    continue
+                if e.name == "bin":
+                    bin_dirs.append(e.path)
+                elif depth < 3:
+                    find_bins(e.path, depth + 1)
+    find_bins(root, 1)
+    if bin_dirs:
+        for bd in bin_dirs:
+            add_bins(bd)
+    else:
+        add_bins(root)
+    return bins
+
+path_dirs = []
+binaries = []
+seen_paths = set()
+seen_real = set()
+for d in path.split(":"):
+    if not d or not os.path.isabs(d):
+        continue
+    if d in seen_paths:
+        continue
+    seen_paths.add(d)
+    exists = os.path.isdir(d)
+    real_d = ""
+    try:
+        real_d = os.path.realpath(d)
+    except OSError:
+        real_d = d
+    path_dirs.append({"path": d, "real_path": real_d, "exists": exists})
+    if not exists or real_d in seen_real:
+        continue
+    seen_real.add(real_d)
+    try:
+        it = os.scandir(d)
+    except OSError:
+        continue
+    with it:
+        for e in it:
+            full = e.path
+            try:
+                if not os.path.isfile(full) or not os.access(full, os.X_OK):
+                    continue
+                rp = os.path.realpath(full)
+                st = os.stat(full)
+            except OSError:
+                continue
+            binaries.append({"name": e.name, "dir": d, "path": full, "real_path": rp, "size": st.st_size, "mtime": int(st.st_mtime)})
+
+mise_tools = []
+if shutil.which("mise"):
+    try:
+        p = subprocess.run(["mise", "ls", "--json"], capture_output=True, text=True, timeout=10)
+        if p.returncode == 0 and p.stdout.strip():
+            data = json.loads(p.stdout)
+            if isinstance(data, dict):
+                for tool, versions in data.items():
+                    if not isinstance(versions, list):
+                        continue
+                    for v in versions:
+                        if not isinstance(v, dict) or not v.get("installed"):
+                            continue
+                        install_path = v.get("install_path", "")
+                        src_obj = v.get("source")
+                        if isinstance(src_obj, dict):
+                            src = src_obj.get("path") or src_obj.get("type") or ""
+                        else:
+                            src = ""
+                        mise_tools.append({
+                            "name": tool,
+                            "version": v.get("version", ""),
+                            "requested_version": v.get("requested_version", ""),
+                            "active": bool(v.get("active")),
+                            "install_path": install_path,
+                            "source": src,
+                            "bin_paths": collect_bins(install_path),
+                        })
+    except Exception:
+        pass
+
+json.dump({"path": path, "mise_data_dir": mise_data, "path_dirs": path_dirs, "binaries": binaries, "mise_tools": mise_tools}, sys.stdout)
+`
+
+// podBinariesSh is the POSIX sh + stat fallback emitted when python3 is missing.
+// It scans the same PATH entries (best effort) but reports no mise tools.
+const podBinariesSh = `PATHVAR=${PATH:-}
+esc() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+IFS=:
+set -- $PATHVAR
+unset IFS
+printf '{"path_dirs":['
+first=1
+seen=""
+seen_real=""
+for d in "$@"; do
+  [ -n "$d" ] || continue
+  case "$d" in /*) ;; *) continue ;; esac
+  case "
+$seen
+" in *"
+$d
+"*) continue ;; esac
+  seen="$seen
+$d"
+  exists=false
+  [ -d "$d" ] && exists=true
+  real_d=$(readlink -f "$d" 2>/dev/null || printf '%s' "$d")
+  [ "$first" = 1 ] || printf ','
+  first=0
+  printf '{"path":"%s","real_path":"%s","exists":%s}' "$(esc "$d")" "$(esc "$real_d")" "$exists"
+done
+printf '],"binaries":['
+first=1
+for d in "$@"; do
+  [ -n "$d" ] || continue
+  case "$d" in /*) ;; *) continue ;; esac
+  [ -d "$d" ] || continue
+  real_d=$(readlink -f "$d" 2>/dev/null || printf '%s' "$d")
+  case "
+$seen_real
+" in *"
+$real_d
+"*) continue ;; esac
+  seen_real="$seen_real
+$real_d"
+  for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+    [ -e "$f" ] || continue
+    [ -f "$f" ] || continue
+    [ -x "$f" ] || continue
+    rp=$(readlink -f "$f" 2>/dev/null || printf '%s' "$f")
+    sz=$(stat -c '%s' "$f" 2>/dev/null || printf 0)
+    mt=$(stat -c '%Y' "$f" 2>/dev/null || printf 0)
+    name=${f##*/}
+    [ "$first" = 1 ] || printf ','
+    first=0
+    printf '{"name":"%s","dir":"%s","path":"%s","real_path":"%s","size":%s,"mtime":%s}' "$(esc "$name")" "$(esc "$d")" "$(esc "$f")" "$(esc "$rp")" "$sz" "$mt"
+  done
+done
+printf '],"mise_tools":[]}'
+`
+
+// podBinariesCmd runs the scan inside the container, preferring python3 and
+// falling back to POSIX sh. The leading marker comment lets the fake Docker in
+// sandbox_test.go recognize (and stub) this exact script.
+const podBinariesCmd = `# ratchet-pod-binaries-scan
+if command -v python3 >/dev/null 2>&1; then
+python3 - <<'PYEOF'
+` + podBinariesPy + `
+PYEOF
+exit $?
+fi
+` + podBinariesSh
+
+// rawPodBinariesScan is the raw JSON emitted by podBinariesCmd.
+type rawPodBinariesScan struct {
+	Path        string           `json:"path"`
+	MiseDataDir string           `json:"mise_data_dir"`
+	PathDirs    []rawPodPathDir  `json:"path_dirs"`
+	Binaries    []rawPodBinary   `json:"binaries"`
+	MiseTools   []rawPodMiseTool `json:"mise_tools"`
+}
+
+type rawPodPathDir struct {
+	Path     string `json:"path"`
+	RealPath string `json:"real_path"`
+	Exists   bool   `json:"exists"`
+}
+
+type rawPodBinary struct {
+	Name     string `json:"name"`
+	Dir      string `json:"dir"`
+	Path     string `json:"path"`
+	RealPath string `json:"real_path"`
+	Size     int64  `json:"size"`
+	MTime    int64  `json:"mtime"`
+}
+
+type rawPodMiseTool struct {
+	Name             string                       `json:"name"`
+	Version          string                       `json:"version"`
+	RequestedVersion string                       `json:"requested_version"`
+	Active           bool                         `json:"active"`
+	InstallPath      string                       `json:"install_path"`
+	Source           string                       `json:"source"`
+	BinPaths         map[string]rawPodMiseBinPath `json:"bin_paths"`
+}
+
+type rawPodMiseBinPath struct {
+	RealPath string `json:"real_path"`
+	Size     int64  `json:"size"`
+	MTime    int64  `json:"mtime"`
+}
+
+// ListPodBinaries inspects the executables and installed mise tools on a Pod
+// container's effective PATH. It never touches the encrypted-Pod auto-lock timer
+// and never holds the per-pod mutex across the container exec.
+func (m *SandboxManager) ListPodBinaries(ctx context.Context, pod model.Pod, wake bool) (model.PodBinariesResponse, error) {
+	empty := func() model.PodBinariesResponse {
+		return model.PodBinariesResponse{
+			PathDirs:  []model.PodPathDir{},
+			MiseTools: []model.PodMiseTool{},
+			Binaries:  []model.PodBinary{},
+		}
+	}
+
+	locked, _ := m.podLockState(pod)
+	if locked {
+		if wake {
+			return model.PodBinariesResponse{}, model.ErrPodLocked
+		}
+		res := empty()
+		res.PodID = pod.ID
+		res.Active = false
+		res.State = "locked"
+		res.Encrypted = pod.Encrypted
+		res.Locked = true
+		return res, nil
+	}
+
+	if wake {
+		if err := m.EnsurePodResources(ctx, pod); err != nil {
+			return model.PodBinariesResponse{}, err
+		}
+	}
+
+	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
+		res := empty()
+		res.PodID = pod.ID
+		res.Active = false
+		res.State = "reaped"
+		res.Encrypted = pod.Encrypted
+		return res, nil
+	}
+	if err != nil {
+		return model.PodBinariesResponse{}, err
+	}
+
+	scanCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	stdout, stderr, code, err := m.execInContainer(scanCtx, insp.ID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		WorkingDir:   "/workspace",
+		Env:          sortedEnv(pod.Env),
+		Cmd:          []string{"sh", "-c", podBinariesCmd},
+	}, false)
+	if err != nil {
+		return model.PodBinariesResponse{}, err
+	}
+	if code != 0 {
+		return model.PodBinariesResponse{}, fmt.Errorf("sandbox: pod binaries scan failed (exit %d): %s", code, strings.TrimSpace(stderr))
+	}
+
+	var raw rawPodBinariesScan
+	if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+		return model.PodBinariesResponse{}, fmt.Errorf("sandbox: parse pod binaries scan: %w", err)
+	}
+
+	res := buildPodBinariesResponse(pod, raw)
+	res.PodID = pod.ID
+	res.Active = true
+	res.State = "active"
+	res.Encrypted = pod.Encrypted
+	res.Locked = false
+	return res, nil
+}
+
+// hasPathPrefix reports whether p equals prefix or lies beneath it (segment-aware).
+func hasPathPrefix(p, prefix string) bool {
+	if p == "" || prefix == "" {
+		return false
+	}
+	cp := filepath.Clean(p)
+	cpre := filepath.Clean(prefix)
+	if cp == cpre {
+		return true
+	}
+	return strings.HasPrefix(cp, cpre+"/")
+}
+
+// classifyPodBinaryOrigin buckets a PATH entry (or its resolved target) into
+// "mise", "workspace", "system", or "local".
+func classifyPodBinaryOrigin(dir, realPath, miseDataDir string) string {
+	miseDataDir = filepath.Clean(miseDataDir)
+	if miseDataDir == "" || miseDataDir == "." || miseDataDir == "/" {
+		miseDataDir = "/workspace/home/.local/share/mise"
+	}
+	if hasPathPrefix(dir, miseDataDir) || hasPathPrefix(realPath, miseDataDir) {
+		return "mise"
+	}
+	if hasPathPrefix(dir, "/workspace") || hasPathPrefix(realPath, "/workspace") {
+		return "workspace"
+	}
+	switch dir {
+	case "/usr/bin", "/usr/sbin", "/bin", "/sbin":
+		return "system"
+	}
+	return "local"
+}
+
+// miseBinary finds the installed mise tool that provides a shim named `name`
+// (preferring an active version) and returns the resolved target binary's real
+// path/size/mtime inside that tool's install_path.
+func (raw rawPodBinariesScan) miseBinary(name string) (toolName, version, realPath string, size, mtime int64, ok bool) {
+	var fallback *rawPodMiseTool
+	var fallbackBP rawPodMiseBinPath
+	for i := range raw.MiseTools {
+		bp, found := raw.MiseTools[i].BinPaths[name]
+		if !found {
+			continue
+		}
+		if raw.MiseTools[i].Active {
+			return raw.MiseTools[i].Name, raw.MiseTools[i].Version, bp.RealPath, bp.Size, bp.MTime, true
+		}
+		if fallback == nil {
+			mt := raw.MiseTools[i]
+			fallback = &mt
+			fallbackBP = bp
+		}
+	}
+	if fallback != nil {
+		return fallback.Name, fallback.Version, fallbackBP.RealPath, fallbackBP.Size, fallbackBP.MTime, true
+	}
+	return "", "", "", 0, 0, false
+}
+
+// buildPodBinariesResponse finalizes the raw scan: it classifies origins,
+// attributes mise shims to their tools, dedupes PATH precedence (recording
+// shadowed entries), sorts, and caps the winning binary list at 5000.
+func buildPodBinariesResponse(pod model.Pod, raw rawPodBinariesScan) model.PodBinariesResponse {
+	miseDataDir := raw.MiseDataDir
+	if miseDataDir == "" && pod.Env != nil {
+		miseDataDir = pod.Env["MISE_DATA_DIR"]
+	}
+	if miseDataDir == "" {
+		miseDataDir = "/workspace/home/.local/share/mise"
+	}
+
+	pathDirs := make([]model.PodPathDir, 0, len(raw.PathDirs))
+	dirIndex := make(map[string]int, len(raw.PathDirs))
+	for _, d := range raw.PathDirs {
+		dirIndex[d.Path] = len(pathDirs)
+		pathDirs = append(pathDirs, model.PodPathDir{
+			Path:     d.Path,
+			RealPath: d.RealPath,
+			Origin:   classifyPodBinaryOrigin(d.Path, d.RealPath, miseDataDir),
+			Exists:   d.Exists,
+		})
+	}
+
+	miseTools := make([]model.PodMiseTool, 0, len(raw.MiseTools))
+	for _, mt := range raw.MiseTools {
+		tool := model.PodMiseTool{
+			Name:             mt.Name,
+			Version:          mt.Version,
+			RequestedVersion: mt.RequestedVersion,
+			Active:           mt.Active,
+			InstallPath:      mt.InstallPath,
+			Source:           mt.Source,
+			Binaries:         make([]string, 0, len(mt.BinPaths)),
+		}
+		for exe := range mt.BinPaths {
+			tool.Binaries = append(tool.Binaries, exe)
+		}
+		sort.Strings(tool.Binaries)
+		miseTools = append(miseTools, tool)
+	}
+	sort.Slice(miseTools, func(i, j int) bool {
+		if miseTools[i].Name != miseTools[j].Name {
+			return miseTools[i].Name < miseTools[j].Name
+		}
+		if miseTools[i].Active != miseTools[j].Active {
+			return miseTools[i].Active
+		}
+		return miseTools[i].Version < miseTools[j].Version
+	})
+
+	binaries := make([]model.PodBinary, 0, len(raw.Binaries))
+	winner := make(map[string]int, len(raw.Binaries))
+	for _, b := range raw.Binaries {
+		if b.Name == "" {
+			continue
+		}
+		origin := classifyPodBinaryOrigin(b.Dir, b.RealPath, miseDataDir)
+		bin := model.PodBinary{
+			Name:     b.Name,
+			Path:     b.Path,
+			Dir:      b.Dir,
+			RealPath: b.RealPath,
+			Origin:   origin,
+			Size:     b.Size,
+			ModTime:  b.MTime,
+		}
+		if origin == "mise" {
+			if toolName, version, rp, size, mtime, ok := raw.miseBinary(b.Name); ok {
+				bin.Tool = toolName
+				bin.Version = version
+				bin.RealPath = rp
+				bin.Size = size
+				bin.ModTime = mtime
+			} else {
+				// A mise shim resolves to /usr/local/bin/mise; never surface that.
+				bin.RealPath = ""
+				bin.Size = 0
+				bin.ModTime = 0
+			}
+		}
+		if idx, ok := winner[b.Name]; ok {
+			binaries[idx].Shadowed = append(binaries[idx].Shadowed, b.Path)
+		} else {
+			winner[b.Name] = len(binaries)
+			binaries = append(binaries, bin)
+			if di, ok := dirIndex[b.Dir]; ok {
+				pathDirs[di].Count++
+			}
+		}
+	}
+
+	sort.Slice(binaries, func(i, j int) bool {
+		li, lj := strings.ToLower(binaries[i].Name), strings.ToLower(binaries[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return binaries[i].Name < binaries[j].Name
+	})
+
+	truncated := false
+	if len(binaries) > 5000 {
+		binaries = binaries[:5000]
+		truncated = true
+	}
+
+	return model.PodBinariesResponse{
+		PodID:     pod.ID,
+		Active:    true,
+		State:     "active",
+		Path:      raw.Path,
+		PathDirs:  pathDirs,
+		MiseTools: miseTools,
+		Binaries:  binaries,
+		Truncated: truncated,
+	}
 }
 
 // TrimIncompleteUTF8 removes a trailing partial UTF-8 multi-byte rune (at most

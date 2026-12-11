@@ -7,11 +7,13 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 // podTerminalManager is the narrow slice of SandboxManager used by the pod
@@ -97,8 +99,85 @@ func (s *Server) handleStopPodTerminal(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleReupPodUnlockBegin issues a same-token WebAuthn PRF assertion challenge
+// for extending an unlocked encrypted Pod's timeout.
+func (s *Server) handleReupPodUnlockBegin(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Vault == nil {
+		writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
+		return
+	}
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if !pod.Encrypted {
+		writeError(w, http.StatusBadRequest, "pod is not encrypted")
+		return
+	}
+	method, unlockCredID, unlocked := s.deps.Vault.PodUnlockOrigin(pod.ID)
+	if !unlocked {
+		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it first.")
+		return
+	}
+	if method == "recovery" {
+		writeError(w, http.StatusForbidden, "This Pod was unlocked with an Offline Recovery Key; lock and unlock it with a FIDO2 hardware key to extend timeout.")
+		return
+	}
+
+	user := s.deps.UserFromContext(r.Context())
+	vcfg, err := s.deps.Store.GetVaultConfig(r.Context(), user)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	var allowedCreds []model.WebAuthnCredential
+	var prfSalt string
+	if unlockCredID != "" {
+		stored, err := s.deps.Store.GetWebAuthnCredentialByCredID(r.Context(), unlockCredID)
+		if err != nil || stored.User != user {
+			writeError(w, http.StatusForbidden, "Original FIDO2 security key is no longer enrolled on this account.")
+			return
+		}
+		allowedCreds = []model.WebAuthnCredential{stored}
+		prfSalt = stored.PRFSaltB64
+		if prfSalt == "" && vcfg != nil {
+			prfSalt = vcfg.PRFSaltB64
+		}
+	} else {
+		creds, _ := s.deps.Store.ListWebAuthnCredentials(r.Context(), user)
+		if len(creds) == 0 {
+			writeError(w, http.StatusBadRequest, "No hardware security keys are enrolled for this account.")
+			return
+		}
+		allowedCreds = creds
+		if vcfg != nil {
+			prfSalt = vcfg.PRFSaltB64
+		}
+	}
+
+	rpID := s.resolveRPID(r)
+	chalB64, opts, err := vault.BuildAssertionOptions(rpID, prfSalt, allowedCreds)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	chalID, err := s.deps.Vault.IssueWebAuthnChallenge(user, "authenticate", chalB64, prfSalt, rpID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, model.WebAuthnBeginResponse{
+		ChallengeID: chalID,
+		PRFSalt:     prfSalt,
+		PublicKey:   opts,
+	})
+}
+
 // handleReupPodUnlock refreshes an unlocked encrypted Pod's sliding window and
-// optionally extends it (e.g. {"hours": 24}).
+// optionally extends it (e.g. {"hours": 24}), requiring a fresh WebAuthn PRF
+// assertion from the exact FIDO2 token that unlocked the Pod.
 func (s *Server) handleReupPodUnlock(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Vault == nil {
 		writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
@@ -113,12 +192,70 @@ func (s *Server) handleReupPodUnlock(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "pod is not encrypted")
 		return
 	}
+	method, unlockCredID, unlocked := s.deps.Vault.PodUnlockOrigin(pod.ID)
+	if !unlocked {
+		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it first.")
+		return
+	}
+	if method == "recovery" {
+		writeError(w, http.StatusForbidden, "This Pod was unlocked with an Offline Recovery Key; lock and unlock it with a FIDO2 hardware key to extend timeout.")
+		return
+	}
+
 	var req struct {
-		Hours float64 `json:"hours"`
+		Hours       float64                         `json:"hours"`
+		Method      string                          `json:"method"`
+		ChallengeID string                          `json:"challenge_id"`
+		MigrationID string                          `json:"migration_id,omitempty"`
+		Credential  *model.WebAuthnAssertionPayload `json:"credential,omitempty"`
+		PRFOutput   string                          `json:"prf_output,omitempty"`
 	}
-	if r.Body != nil {
-		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
+
+	if strings.ToLower(strings.TrimSpace(req.Method)) != "webauthn" || req.Credential == nil || strings.TrimSpace(req.ChallengeID) == "" {
+		writeError(w, http.StatusUnauthorized, "FIDO2 security key authentication is required to extend timeout.")
+		return
+	}
+
+	user := s.deps.UserFromContext(r.Context())
+	credIDB64, err := canonicalAssertionCredID(req.Credential)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if unlockCredID != "" && credIDB64 != unlockCredID {
+		s.deps.Vault.RecordFailure(user)
+		writeError(w, http.StatusForbidden, "Timeout can only be extended with the same FIDO2 security key used to unlock this Pod.")
+		return
+	}
+
+	vaultPriv, pinMig, status, err := s.unwrapUserVaultKey(r.Context(), r, user, pod.CreatedBy, "webauthn", req.ChallengeID, req.MigrationID, req.Credential, req.PRFOutput, "")
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	if pinMig != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"pod_id": pod.ID, "pin_migration": pinMig})
+		return
+	}
+	defer vault.ZeroBytes(vaultPriv)
+
+	if pod.EncryptedDEK != "" {
+		dek, derr := vault.UnsealPodDEKWithPrivateKey(vaultPriv, pod.ID, pod.EncryptedDEK)
+		vault.ZeroBytes(dek)
+		if derr != nil {
+			writeError(w, http.StatusUnauthorized, "Security key could not decrypt Pod volume key")
+			return
+		}
+	}
+
+	if unlockCredID == "" {
+		s.deps.Vault.SetPodUnlockOrigin(pod.ID, "webauthn", credIDB64)
+	}
+
 	until, err := s.deps.Vault.ReupPodUnlock(pod, time.Duration(req.Hours*float64(time.Hour)))
 	if err != nil {
 		if errors.Is(err, model.ErrPodLocked) {

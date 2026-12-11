@@ -3997,8 +3997,8 @@ function openPodModal(existing) {
     : tabBar(
         "pod-tab",
         p.encrypted
-          ? [...configTabs, ["vm", "Container"], ["skills", "Skills"]]
-          : [...configTabs, ["vm", "Container"], ["webhooks", "Webhooks"], ["skills", "Skills"]],
+          ? [...configTabs, ["vm", "Container"], ["binaries", "Binaries"], ["skills", "Skills"]]
+          : [...configTabs, ["vm", "Container"], ["binaries", "Binaries"], ["webhooks", "Webhooks"], ["skills", "Skills"]],
         "general"
       );
 
@@ -4141,6 +4141,7 @@ function openPodModal(existing) {
         ? ""
         : `
       <div data-pane="vm" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>
+      <div data-pane="binaries" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>
       ${!p.encrypted ? '<div data-pane="webhooks" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>' : ""}
       <div data-pane="skills" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>`
     }`;
@@ -4180,6 +4181,7 @@ function openPodModal(existing) {
         }
       } else {
         loadPodVMPane(p.id, root);
+        loadPodBinariesPane(p.id, root);
         if (!p.encrypted) loadPodWebhooksPane(p.id, root);
         loadPodSkillsPane(p.id, root);
       }
@@ -4225,6 +4227,297 @@ async function loadPodVMPane(podId, root) {
   } catch (e) {
     pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 9a2. Pod Binaries pane (mise toolchains + PATH scan)
+// ---------------------------------------------------------------------------
+
+const podBinariesUI = {
+  podId: null,
+  data: null,
+  query: "",
+  origin: "all", // all | mise | workspace | local | system
+  dirFilter: "",
+  showAllSystem: false,
+};
+
+async function loadPodBinariesPane(podId, root, opts = {}) {
+  const pane = root.querySelector('[data-pane="binaries"]');
+  if (!pane) return;
+  const pod = state.pods.find((x) => x.id === podId);
+
+  // Reset filter state when the Pod changes; preserve it across refreshes of the same Pod.
+  if (podBinariesUI.podId !== podId) {
+    podBinariesUI.podId = podId;
+    podBinariesUI.data = null;
+    podBinariesUI.query = "";
+    podBinariesUI.origin = "all";
+    podBinariesUI.dirFilter = "";
+    podBinariesUI.showAllSystem = false;
+  }
+
+  // Locked (encrypted) Pod: render the locked card without a round-trip.
+  if (!opts.wake && isPodLocked(pod)) {
+    pane.innerHTML = renderBinariesLocked(podId);
+    return;
+  }
+
+  try {
+    if (opts.wake) {
+      pane.innerHTML = `<div class="muted small"><span class="spinner"></span> Starting container & scanning PATH / mise binaries…</div>`;
+    }
+    const res = await api(`/api/pods/${encodeURIComponent(podId)}/binaries${opts.wake ? "?wake=1" : ""}`);
+    if (res && res.locked) {
+      pane.innerHTML = renderBinariesLocked(podId);
+      return;
+    }
+    if (!res || !res.active) {
+      pane.innerHTML = renderBinariesStopped(podId);
+      return;
+    }
+    podBinariesUI.data = res;
+    renderBinariesPane(pane, podId, res);
+  } catch (e) {
+    pane.innerHTML = isPodLocked(pod) ? renderBinariesLocked(podId) : `<div class="muted small">${esc(e.message)}</div>`;
+  }
+}
+
+function renderBinariesLocked(podId) {
+  return `
+    <div class="pod-top-sleep">
+      <div>🔒 Encrypted workspace is locked — unlock it to inspect installed binaries and mise toolchains.</div>
+      <div style="margin-top:10px">
+        <button type="button" class="btn small primary" data-action="open-unlock-pod" data-pod-id="${escAttr(podId)}">🔓 Unlock Pod</button>
+      </div>
+    </div>`;
+}
+
+function renderBinariesStopped(podId) {
+  return `
+    <div class="pod-top-sleep">
+      <div>Container is currently stopped (0 CPU, 0 RAM). Start it to scan all binaries across mise, workspace bin directories, and system PATH.</div>
+      <div style="margin-top:10px; display:flex; gap:8px; justify-content:center; flex-wrap:wrap">
+        <button type="button" class="btn small primary" data-action="binaries-wake" data-pod-id="${escAttr(podId)}">▶ Start Container & Scan</button>
+        <button type="button" class="btn small" data-action="binaries-refresh" data-pod-id="${escAttr(podId)}">↻ Refresh</button>
+      </div>
+    </div>`;
+}
+
+function countBinariesByOrigin(binaries) {
+  const counts = { mise: 0, workspace: 0, local: 0, system: 0 };
+  for (const b of binaries || []) {
+    counts[b.origin] = (counts[b.origin] || 0) + 1;
+  }
+  return counts;
+}
+
+function renderBinariesControls(res, podId) {
+  const binaries = res.binaries || [];
+  const total = binaries.length;
+  const counts = countBinariesByOrigin(binaries);
+  const chip = (origin, label, n) =>
+    `<button type="button" class="binaries-chip ${podBinariesUI.origin === origin ? "active" : ""}" data-action="binaries-set-origin" data-origin="${escAttr(origin)}">${esc(label)} (${n})</button>`;
+  return `
+    <div class="binaries-controls">
+      <input type="search" id="pod-binaries-search" placeholder="Filter binaries by name, path, or mise tool (e.g. docker, rg, node)…">
+      <div class="binaries-chips">
+        ${chip("all", "All", total)}
+        ${chip("mise", "mise", counts.mise)}
+        ${chip("workspace", "Workspace PATH", counts.workspace)}
+        ${chip("local", "/usr/local", counts.local)}
+        ${chip("system", "System", counts.system)}
+      </div>
+      <button type="button" class="btn small" data-action="binaries-refresh" data-pod-id="${escAttr(podId)}">↻ Refresh</button>
+    </div>`;
+}
+
+function renderBinariesMiseStrip(res) {
+  const tools = res.mise_tools || [];
+  if (tools.length === 0) {
+    if ((podBinariesUI.origin === "all" || podBinariesUI.origin === "mise") && !podBinariesUI.query) {
+      return `<div class="muted small" style="margin-bottom:10px">No mise tools installed yet — install persistent tools with "mise use -g &lt;tool&gt;@latest" (e.g. docker-cli).</div>`;
+    }
+    return "";
+  }
+  const pills = tools
+    .map((t) => {
+      const binList = (t.binaries || []).join(", ") || "—";
+      const tip = `binaries: ${binList}\ninstall: ${t.install_path || "—"}`;
+      return `<button type="button" class="binaries-mise-pill ${t.active ? "" : "inactive"}" data-action="binaries-filter-query" data-query="${escAttr(t.name)}" title="${escAttr(tip)}"><span class="mise-dot"></span>${esc(t.name)}@${esc(t.version || "?")}</button>`;
+    })
+    .join("");
+  return `
+    <div class="binaries-mise-box">
+      <div class="binaries-mise-head">mise toolchains (${tools.length})</div>
+      <div class="binaries-mise-pills">${pills}</div>
+    </div>`;
+}
+
+function binOriginBadge(origin) {
+  const o = String(origin || "");
+  const label = o === "local" ? "/usr/local" : o === "workspace" ? "workspace" : o === "mise" ? "mise" : o === "system" ? "system" : (o || "?");
+  const cls = o === "local" ? "local" : o === "workspace" ? "workspace" : o === "mise" ? "mise" : "system";
+  return `<span class="bin-origin-badge ${escAttr(cls)}">${esc(label)}</span>`;
+}
+
+function renderBinariesPathBox(res) {
+  const dirs = res.path_dirs || [];
+  const existingCount = dirs.filter((d) => d.exists).length;
+  const rows = dirs
+    .map((d, i) => {
+      const idx = i + 1;
+      const full = d.path || "";
+      const short = full.startsWith("/workspace/home") ? "~" + full.slice("/workspace/home".length) : full;
+      const countLabel = d.exists ? `${d.count} bin${d.count === 1 ? "" : "s"}` : "(not created)";
+      const inner = `
+        <span class="binaries-path-idx">${idx}.</span>
+        <span class="binaries-path-path" title="${escAttr(full)}">${esc(short)}</span>
+        ${binOriginBadge(d.origin)}
+        <span class="binaries-path-count">${esc(countLabel)}</span>`;
+      if (!d.exists) return `<div class="binaries-path-item is-missing">${inner}</div>`;
+      return `<button type="button" class="binaries-path-item" data-action="binaries-set-dir" data-dir="${escAttr(full)}" title="${escAttr(full)}">${inner}</button>`;
+    })
+    .join("");
+  return `
+    <details class="binaries-path-box">
+      <summary>Effective PATH order (${existingCount}/${dirs.length} directories active)</summary>
+      <div class="binaries-path-list">${rows}</div>
+    </details>`;
+}
+
+function renderBinSourceBadge(b) {
+  const origin = String(b.origin || "");
+  if (origin === "mise") {
+    const tool = b.tool ? `<span class="bin-origin-badge mise-tool">${esc(b.tool)}@${esc(b.version || "?")}</span>` : "";
+    return `<span class="bin-origin-badge mise">mise</span>${tool}`;
+  }
+  return binOriginBadge(origin);
+}
+
+function renderBinPathCell(b) {
+  const real = b.real_path && b.real_path !== b.path ? ` <span class="bin-real-path">→ ${esc(b.real_path)}</span>` : "";
+  return `<td title="${escAttr(b.path)}"><span class="bin-path">${esc(b.path)}</span>${real}</td>`;
+}
+
+function renderBinariesTable(data) {
+  const binaries = data.binaries || [];
+  const q = String(podBinariesUI.query || "").toLowerCase().trim();
+  const origin = podBinariesUI.origin;
+  const dirFilter = podBinariesUI.dirFilter;
+
+  let rows = binaries.filter((b) => {
+    if (origin !== "all" && b.origin !== origin) return false;
+    if (dirFilter && b.dir !== dirFilter) return false;
+    if (q) {
+      const hay = [b.name, b.path, b.real_path, b.tool, b.version]
+        .map((x) => String(x || "").toLowerCase())
+        .join("\n");
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  // Order custom binaries first in the default unfiltered "all" view (mise →
+  // workspace → local → system), alphabetical within each origin.
+  const priority = { mise: 0, workspace: 1, local: 2, system: 3 };
+  rows = [...rows].sort((a, b) => {
+    const pa = priority[a.origin] ?? 9;
+    const pb = priority[b.origin] ?? 9;
+    if (pa !== pb) return pa - pb;
+    return String(a.name || "").localeCompare(String(b.name || ""));
+  });
+
+  const defaultAllView = origin === "all" && !q && !dirFilter;
+  const systemViewCap = origin === "system" && !q && !podBinariesUI.showAllSystem;
+  let matchingSystemCount = 0;
+  let cappedSystemRows = false;
+  if (defaultAllView || systemViewCap) {
+    const sys = rows.filter((b) => b.origin === "system");
+    matchingSystemCount = sys.length;
+    if (sys.length > 150) {
+      cappedSystemRows = true;
+      const keep = new Set(sys.slice(0, 150).map((b) => b.path + "\u0000" + b.name));
+      rows = rows.filter((b) => b.origin !== "system" || keep.has(b.path + "\u0000" + b.name));
+    }
+  }
+
+  let cappedMax = false;
+  if (rows.length > 1000) {
+    rows = rows.slice(0, 1000);
+    cappedMax = true;
+  }
+
+  const thead = `<thead><tr><th>Binary</th><th>Source</th><th>Path</th><th class="num-col">Size</th></tr></thead>`;
+  let bodyRows = rows
+    .map((b) => {
+      const shadow =
+        b.shadowed && b.shadowed.length
+          ? `<span class="bin-shadow-badge" title="Overrides: ${escAttr((b.shadowed || []).join(", "))}">shadows ${b.shadowed.length}</span>`
+          : "";
+      const nameCell = `<td><span class="bin-name">${esc(b.name)}</span>${shadow}</td>`;
+      const sourceCell = `<td>${renderBinSourceBadge(b)}</td>`;
+      const pathCell = renderBinPathCell(b);
+      const sizeCell = `<td class="num-cell bin-size">${b.size > 0 ? fmtBytes(b.size) : "—"}</td>`;
+      return `<tr>${nameCell}${sourceCell}${pathCell}${sizeCell}</tr>`;
+    })
+    .join("");
+
+  if (cappedSystemRows) {
+    bodyRows += `<tr><td colspan="4" class="muted small" style="padding:10px; text-align:center"><button type="button" class="btn small ghost" data-action="binaries-show-all-system">Show all ${matchingSystemCount} system binaries</button></td></tr>`;
+  }
+  if (!rows.length && !cappedSystemRows) {
+    bodyRows = `<tr><td colspan="4" class="muted small" style="padding:10px; text-align:center">No matching binaries.</td></tr>`;
+  }
+
+  return `
+    <div class="pod-top-table-wrap binaries-table-wrap">
+      <table class="pod-top-table">${thead}<tbody>${bodyRows}</tbody></table>
+    </div>
+    ${cappedMax ? `<div class="binaries-note muted">Showing first 1,000 matching binaries — refine your search to narrow results.</div>` : ""}
+    ${data.truncated ? `<div class="binaries-note muted">Output capped at 5,000 executables.</div>` : ""}`;
+}
+
+function renderBinariesPane(pane, podId, res) {
+  pane.innerHTML = `
+    <div id="pod-binaries-head">
+      ${renderBinariesControls(res, podId)}
+      <div id="pod-binaries-mise">${renderBinariesMiseStrip(res)}</div>
+      ${renderBinariesPathBox(res)}
+      <div id="pod-binaries-dirfilter"></div>
+    </div>
+    <div id="pod-binaries-results"></div>`;
+  const search = pane.querySelector("#pod-binaries-search");
+  if (search) {
+    search.value = podBinariesUI.query;
+    search.addEventListener("input", () => {
+      podBinariesUI.query = search.value;
+      renderBinariesResults();
+    });
+  }
+  renderBinariesResults();
+}
+
+function renderBinariesResults() {
+  const root = $("#modal-root");
+  const results = root && root.querySelector("#pod-binaries-results");
+  if (!results) return;
+
+  (root.querySelectorAll(".binaries-chip") || []).forEach((c) => {
+    c.classList.toggle("active", c.dataset.origin === podBinariesUI.origin);
+  });
+
+  const mise = root.querySelector("#pod-binaries-mise");
+  if (mise && podBinariesUI.data) mise.innerHTML = renderBinariesMiseStrip(podBinariesUI.data);
+
+  const dirSlot = root.querySelector("#pod-binaries-dirfilter");
+  if (dirSlot) {
+    dirSlot.innerHTML = podBinariesUI.dirFilter
+      ? `<span class="binaries-active-filter">Dir: ${esc(podBinariesUI.dirFilter)} <button type="button" data-action="binaries-clear-dir" title="Clear directory filter">×</button></span>`
+      : "";
+  }
+
+  if (podBinariesUI.data) results.innerHTML = renderBinariesTable(podBinariesUI.data);
 }
 
 // ---------------------------------------------------------------------------
@@ -7010,19 +7303,22 @@ function renderTreeChildren(ws, dirPath, depth, rows) {
     if (ent.is_dir) {
       const open = ws.openDirs.has(ent.path);
       const loading = ws.loadingDirs.has(ent.path);
+      const knownChildren = ws.dirEntries.get(ent.path);
+      const isEmpty = knownChildren ? knownChildren.length === 0 : Boolean(ent.empty);
+      const chev = isEmpty && !open ? "" : open ? "▾" : "▸";
+      const rightSlot = loading
+        ? `<span class="spinner ws-tree-spinner"></span>`
+        : isEmpty
+          ? `<span class="ws-tree-empty-tag">(empty)</span>`
+          : "";
       rows.push(
-        `<button type="button" class="ws-tree-row ws-tree-dir ${open ? "open" : ""}" data-action="ws-toggle-dir" data-path="${escAttr(ent.path)}" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev">${open ? "▾" : "▸"}</span><span class="ws-tree-icon">${open ? "📂" : "📁"}</span><span class="ws-tree-name">${esc(ent.name)}</span>${loading ? `<span class="spinner ws-tree-spinner"></span>` : ""}</button>`
+        `<button type="button" class="ws-tree-row ws-tree-dir ${open ? "open" : ""} ${isEmpty ? "is-empty" : ""}" data-action="ws-toggle-dir" data-path="${escAttr(ent.path)}" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev">${chev}</span><span class="ws-tree-icon">${open ? "📂" : "📁"}</span><span class="ws-tree-name">${esc(ent.name)}</span>${rightSlot}</button>`
       );
       if (open) {
         if (ws.dirErrors.has(ent.path)) {
           rows.push(`<div class="ws-tree-row ws-tree-error" style="padding-left:${8 + (depth + 1) * 14}px">${esc(ws.dirErrors.get(ent.path))}</div>`);
-        } else {
-          const childEntries = ws.dirEntries.get(ent.path);
-          if (childEntries && childEntries.length === 0 && !loading) {
-            rows.push(`<div class="ws-tree-row ws-tree-empty" style="padding-left:${8 + (depth + 1) * 14}px">(empty)</div>`);
-          } else {
-            renderTreeChildren(ws, ent.path, depth + 1, rows);
-          }
+        } else if (!isEmpty) {
+          renderTreeChildren(ws, ent.path, depth + 1, rows);
         }
       }
     } else {
@@ -7203,7 +7499,9 @@ function wsSignature(pod, ws) {
     JSON.stringify([...ws.loadingDirs].sort()),
   ];
   for (const k of [...ws.dirEntries.keys()].sort()) {
-    parts.push(k + ":" + (ws.dirEntries.get(k) || []).map((e) => (e.is_dir ? "d" : "f") + e.name + ":" + e.size).join(","));
+    parts.push(
+      k + ":" + (ws.dirEntries.get(k) || []).map((e) => (e.is_dir ? (e.empty ? "de" : "d") : "f") + e.name + ":" + e.size).join(",")
+    );
   }
   for (const k of [...ws.dirErrors.keys()].sort()) {
     parts.push("err:" + k + ":" + ws.dirErrors.get(k));
@@ -7736,10 +8034,10 @@ function terminalToolbarHTML(pod, ctrl) {
   const name = pod.slug || pod.display_name || "pod";
   let left;
   if (pod.encrypted) {
-    const reupTitle = "Reset encrypted Pod lockout timer (Shift+click for +24h)";
+    const reupTitle = "Authenticate with the FIDO2 key that unlocked this Pod to extend timeout (Shift+click for +24h)";
     left = `
       <span class="term-badge lock" id="term-countdown">🔒 Locks in ${fmtCountdown(pod.vm_status && pod.vm_status.unlocked_until)}</span>
-      <button type="button" class="btn small ghost term-reup" data-action="term-reup-unlock" data-pod-id="${escAttr(pod.id)}" title="${reupTitle}">↻ Re-up</button>`;
+      <button type="button" class="btn small ghost term-reup" data-action="term-reup-unlock" data-pod-id="${escAttr(pod.id)}" title="${reupTitle}">↻ Extend timeout</button>`;
   } else {
     left = `<span class="term-badge kept" title="Container will not idle-reap while tmux is running">∞ Kept alive</span>`;
   }
@@ -8264,18 +8562,68 @@ async function stopPodTerminal(pod) {
 }
 
 async function reupPodUnlock(pod, hours = 0) {
+  const btn = document.querySelector(`.term-reup[data-pod-id="${pod.id}"]`);
+  if (!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.get)) {
+    toast("WebAuthn is unavailable in this browser context (requires HTTPS or localhost).", "error");
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "🔑 Touch key…";
+  }
   try {
-    const res = await api(`/api/pods/${encodeURIComponent(pod.id)}/unlock/reup`, { method: "POST", body: { hours } });
+    const begin = await api(`/api/pods/${encodeURIComponent(pod.id)}/unlock/reup/begin`, { method: "POST", body: {} });
+    toast("Touch the FIDO2 security key used to unlock this Pod…");
+    const cred = await navigator.credentials.get({ publicKey: decodeRequestOptions(begin.public_key) });
+    if (!cred) throw new Error("Security key touch was cancelled.");
+    const { output } = extractPRFOutput(cred);
+    if (!output) {
+      throw new Error("Security key did not return WebAuthn PRF key material. Ensure your key supports FIDO2 hmac-secret.");
+    }
+    const proof = {
+      hours,
+      method: "webauthn",
+      challenge_id: begin.challenge_id,
+      credential: serializeAssertion(cred),
+      prf_output: output,
+    };
+    let res = await api(`/api/pods/${encodeURIComponent(pod.id)}/unlock/reup`, { method: "POST", body: proof });
+    if (res && res.pin_migration && res.pin_migration.public_key) {
+      toast("One-time upgrade: enter your security key PIN one final time to switch to PIN-free touch unlock…");
+      const cred2 = await navigator.credentials.get({ publicKey: decodeRequestOptions(res.pin_migration.public_key) });
+      if (!cred2) throw new Error("Security key PIN confirmation was cancelled.");
+      const prf2 = extractPRFOutput(cred2);
+      if (!prf2.output) {
+        throw new Error("Security key did not return WebAuthn PRF output during migration.");
+      }
+      res = await api(`/api/pods/${encodeURIComponent(pod.id)}/unlock/reup`, {
+        method: "POST",
+        body: {
+          hours,
+          method: "webauthn",
+          challenge_id: res.pin_migration.challenge_id,
+          migration_id: res.pin_migration.migration_id,
+          credential: serializeAssertion(cred2),
+          prf_output: prf2.output,
+        },
+      });
+      toast("Security key upgraded to touch-only unlock (no PIN needed from now on)", "ok");
+    }
     if (res && res.unlocked_until) {
       pod.vm_status = pod.vm_status || {};
       pod.vm_status.unlocked_until = res.unlocked_until;
     }
-    toast(hours ? "Lockout extended by 24h" : "Lockout timer reset", "ok");
+    toast(hours ? "Timeout extended (+24h)" : "Timeout extended", "ok");
     renderSidebar();
     const ctrl = getTerminalCtrl(pod.id);
     if (ctrl && ctrl.ws && ctrl.term) updateTerminalToolbar(pod, ctrl);
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "↻ Extend timeout";
+    }
   }
 }
 
@@ -8986,6 +9334,35 @@ document.addEventListener("click", (e) => {
       break;
     case "pod-top-refresh":
       fetchPodTop(podTop.podId);
+      break;
+    case "binaries-refresh":
+      loadPodBinariesPane(el.dataset.podId, $("#modal-root"), { wake: false });
+      break;
+    case "binaries-wake":
+      loadPodBinariesPane(el.dataset.podId, $("#modal-root"), { wake: true });
+      break;
+    case "binaries-set-origin":
+      podBinariesUI.origin = el.dataset.origin || "all";
+      renderBinariesResults();
+      break;
+    case "binaries-set-dir":
+      podBinariesUI.dirFilter = el.dataset.dir === podBinariesUI.dirFilter ? "" : el.dataset.dir || "";
+      renderBinariesResults();
+      break;
+    case "binaries-clear-dir":
+      podBinariesUI.dirFilter = "";
+      renderBinariesResults();
+      break;
+    case "binaries-filter-query": {
+      podBinariesUI.query = el.dataset.query || "";
+      const binSearch = $("#modal-root #pod-binaries-search");
+      if (binSearch) binSearch.value = podBinariesUI.query;
+      renderBinariesResults();
+      break;
+    }
+    case "binaries-show-all-system":
+      podBinariesUI.showAllSystem = true;
+      renderBinariesResults();
       break;
     case "kill-pod-pid": {
       const signal = e.shiftKey ? "KILL" : el.dataset.signal || "TERM";

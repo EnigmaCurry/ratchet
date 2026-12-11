@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -419,6 +421,10 @@ type fakeSandbox struct {
 	appliedPods []model.Pod
 	renames     []renameReq
 
+	binaries         *model.PodBinariesResponse
+	binariesErr      error
+	lastBinariesWake bool
+
 	termActive    bool
 	termActiveErr error
 	serveErr      error
@@ -493,9 +499,27 @@ func (f *fakeSandbox) ListWorkspaceDir(_ context.Context, _ model.Pod, dirPath s
 			entries = append(entries, model.WorkspaceEntry{Name: filepath.Base(p), Path: p, Size: int64(len(v))})
 		}
 	}
+	dirIsEmpty := func(dir string) bool {
+		for p := range f.bytes {
+			if filepath.Dir(p) == dir {
+				return false
+			}
+		}
+		for p := range f.written {
+			if filepath.Dir(p) == dir {
+				return false
+			}
+		}
+		for sd := range f.dirs {
+			if sd != dir && filepath.Dir(sd) == dir {
+				return false
+			}
+		}
+		return true
+	}
 	for d := range f.dirs {
 		if d != clean && filepath.Dir(d) == clean {
-			entries = append(entries, model.WorkspaceEntry{Name: filepath.Base(d), Path: d, IsDir: true})
+			entries = append(entries, model.WorkspaceEntry{Name: filepath.Base(d), Path: d, IsDir: true, Empty: dirIsEmpty(d)})
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -574,6 +598,25 @@ func (f *fakeSandbox) PodTop(_ context.Context, pod model.Pod) (model.PodVMStatu
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.topStatus, f.topErr
+}
+func (f *fakeSandbox) ListPodBinaries(_ context.Context, pod model.Pod, wake bool) (model.PodBinariesResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastBinariesWake = wake
+	if f.binariesErr != nil {
+		return model.PodBinariesResponse{}, f.binariesErr
+	}
+	if f.binaries != nil {
+		return *f.binaries, nil
+	}
+	return model.PodBinariesResponse{
+		PodID:     pod.ID,
+		Active:    true,
+		State:     "active",
+		PathDirs:  []model.PodPathDir{},
+		MiseTools: []model.PodMiseTool{},
+		Binaries:  []model.PodBinary{},
+	}, nil
 }
 func (f *fakeSandbox) ApplyPodLimits(_ context.Context, pod model.Pod) error {
 	f.mu.Lock()
@@ -1050,6 +1093,123 @@ func TestPodTopAndKillRoutes(t *testing.T) {
 	}
 }
 
+func TestPodBinariesEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "bin-pod", DisplayName: "Bin"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	locked, err := st.CreatePod(context.Background(), model.Pod{Slug: "secret-pod", DisplayName: "Secret", Encrypted: true})
+	if err != nil {
+		t.Fatalf("CreatePod encrypted: %v", err)
+	}
+
+	sb := newFakeSandbox()
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// 1. 200 active response with mise_tools / path_dirs / binaries.
+	sb.mu.Lock()
+	sb.binaries = &model.PodBinariesResponse{
+		Active: true,
+		State:  "active",
+		PathDirs: []model.PodPathDir{
+			{Path: "/usr/bin", Origin: "system", Exists: true, Count: 1},
+		},
+		MiseTools: []model.PodMiseTool{
+			{Name: "docker-cli", Version: "27.5.1", Active: true, Binaries: []string{"docker"}},
+		},
+		Binaries: []model.PodBinary{
+			{Name: "git", Path: "/usr/bin/git", Dir: "/usr/bin", Origin: "system"},
+		},
+	}
+	sb.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/pods/"+pod.ID+"/binaries", nil)
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET binaries expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var res model.PodBinariesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode binaries: %v", err)
+	}
+	if !res.Active || res.State != "active" {
+		t.Fatalf("unexpected active response: %+v", res)
+	}
+	if len(res.PathDirs) != 1 || len(res.MiseTools) != 1 || len(res.Binaries) != 1 {
+		t.Fatalf("unexpected slices: %+v", res)
+	}
+	if res.MiseTools[0].Name != "docker-cli" || res.Binaries[0].Name != "git" {
+		t.Fatalf("unexpected contents: %+v", res)
+	}
+
+	// 2. 200 passive response on a locked encrypted pod.
+	req = httptest.NewRequest(http.MethodGet, "/api/pods/"+locked.ID+"/binaries", nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("locked passive expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var lockedRes model.PodBinariesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &lockedRes); err != nil {
+		t.Fatalf("decode locked binaries: %v", err)
+	}
+	if lockedRes.Active || lockedRes.State != "locked" || !lockedRes.Locked || !lockedRes.Encrypted {
+		t.Fatalf("unexpected locked response: %+v", lockedRes)
+	}
+
+	// 3. 423 when ?wake=1 is requested on a locked encrypted pod.
+	req = httptest.NewRequest(http.MethodGet, "/api/pods/"+locked.ID+"/binaries?wake=1", nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusLocked {
+		t.Fatalf("locked wake expected 423, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. 200 with lastBinariesWake == true when ?wake=1 on an unlocked pod.
+	req = httptest.NewRequest(http.MethodGet, "/api/pods/"+pod.ID+"/binaries?wake=1", nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("wake active expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	sb.mu.Lock()
+	gotWake := sb.lastBinariesWake
+	sb.mu.Unlock()
+	if !gotWake {
+		t.Fatal("expected lastBinariesWake == true after ?wake=1")
+	}
+
+	// 5. 404 on unknown pod.
+	req = httptest.NewRequest(http.MethodGet, "/api/pods/does-not-exist/binaries", nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown pod expected 404, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestTranscribeUpstreamFailureLogsAnd502(t *testing.T) {
 	ft := &fakeTranscriber{enabled: true, err: fmt.Errorf("upstream boom")}
 	logs := &fakeLogs{}
@@ -1321,6 +1481,98 @@ func testBuildEd25519AssertionFlags(rpID, chalB64, origin string, credID []byte,
 	cdHash := sha256.Sum256(cd)
 	signed := append(append([]byte(nil), authData.Bytes()...), cdHash[:]...)
 	sig := ed25519.Sign(priv, signed)
+	idB64 := base64.RawURLEncoding.EncodeToString(credID)
+	return model.WebAuthnAssertionPayload{
+		ID:                idB64,
+		RawID:             idB64,
+		Type:              "public-key",
+		ClientDataJSON:    base64.RawURLEncoding.EncodeToString(cd),
+		AuthenticatorData: base64.RawURLEncoding.EncodeToString(authData.Bytes()),
+		Signature:         base64.RawURLEncoding.EncodeToString(sig),
+	}
+}
+
+// testBuildP256Attestation builds a synthetic WebAuthn ECDSA P-256 (ES256)
+// registration ceremony for a FIDO2 hardware key, returning the private key and
+// the registration payload.
+func testBuildP256Attestation(rpID, chalB64, origin string, credID []byte) (*ecdsa.PrivateKey, model.WebAuthnRegistrationPayload) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	x := make([]byte, 32)
+	y := make([]byte, 32)
+	priv.PublicKey.X.FillBytes(x)
+	priv.PublicKey.Y.FillBytes(y)
+
+	// COSE_Key map {1:2 (EC2), 3:-7 (ES256), -1:1 (P-256), -2:x, -3:y}
+	var cose bytes.Buffer
+	cose.Write(testCBORUint(5, 5))
+	cose.Write(testCBORUint(0, 1))
+	cose.Write(testCBORUint(0, 2))
+	cose.Write(testCBORUint(0, 3))
+	cose.Write(testCBORUint(1, 6)) // -7 ES256
+	cose.Write(testCBORUint(1, 0)) // -1
+	cose.Write(testCBORUint(0, 1)) // crv P-256
+	cose.Write(testCBORUint(1, 1)) // -2
+	cose.Write(append(testCBORUint(2, 32), x...))
+	cose.Write(testCBORUint(1, 2)) // -3
+	cose.Write(append(testCBORUint(2, 32), y...))
+
+	rpHash := sha256.Sum256([]byte(rpID))
+	var authData bytes.Buffer
+	authData.Write(rpHash[:])
+	authData.WriteByte(0x01 | 0x40) // UP + AT
+	_ = binary.Write(&authData, binary.BigEndian, uint32(1))
+	authData.Write(make([]byte, 16))
+	_ = binary.Write(&authData, binary.BigEndian, uint16(len(credID)))
+	authData.Write(credID)
+	authData.Write(cose.Bytes())
+
+	var att bytes.Buffer
+	att.Write(testCBORUint(5, 2))
+	att.Write(append(testCBORUint(3, 3), []byte("fmt")...))
+	att.Write(append(testCBORUint(3, 4), []byte("none")...))
+	att.Write(append(testCBORUint(3, 8), []byte("authData")...))
+	att.Write(append(testCBORUint(2, uint64(authData.Len())), authData.Bytes()...))
+
+	cd, _ := json.Marshal(map[string]string{
+		"type":      "webauthn.create",
+		"challenge": chalB64,
+		"origin":    origin,
+	})
+	idB64 := base64.RawURLEncoding.EncodeToString(credID)
+	return priv, model.WebAuthnRegistrationPayload{
+		ID:                idB64,
+		RawID:             idB64,
+		Type:              "public-key",
+		ClientDataJSON:    base64.RawURLEncoding.EncodeToString(cd),
+		AttestationObject: base64.RawURLEncoding.EncodeToString(att.Bytes()),
+		Transports:        []string{"usb"},
+	}
+}
+
+// testBuildP256Assertion builds a synthetic WebAuthn ECDSA P-256 (ES256)
+// assertion for a FIDO2 hardware key.
+func testBuildP256Assertion(rpID, chalB64, origin string, credID []byte, priv *ecdsa.PrivateKey, signCount uint32) model.WebAuthnAssertionPayload {
+	rpHash := sha256.Sum256([]byte(rpID))
+	var authData bytes.Buffer
+	authData.Write(rpHash[:])
+	authData.WriteByte(0x01) // UP
+	_ = binary.Write(&authData, binary.BigEndian, signCount)
+
+	cd, _ := json.Marshal(map[string]string{
+		"type":      "webauthn.get",
+		"challenge": chalB64,
+		"origin":    origin,
+	})
+	cdHash := sha256.Sum256(cd)
+	signed := append(append([]byte(nil), authData.Bytes()...), cdHash[:]...)
+	digest := sha256.Sum256(signed)
+	sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+	if err != nil {
+		panic(err)
+	}
 	idB64 := base64.RawURLEncoding.EncodeToString(credID)
 	return model.WebAuthnAssertionPayload{
 		ID:                idB64,
@@ -2117,6 +2369,7 @@ func TestWorkspaceListEndpoint(t *testing.T) {
 	sb.bytes["/workspace/.hidden"] = []byte("secret\n")
 	sb.dirs["/workspace/docs"] = true
 	sb.dirs["/workspace/src"] = true
+	sb.bytes["/workspace/src/app.go"] = []byte("package src\n")
 
 	get := func(url string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, url, nil)
@@ -2152,6 +2405,9 @@ func TestWorkspaceListEndpoint(t *testing.T) {
 	}
 	if !list.Entries[0].IsDir || !list.Entries[1].IsDir {
 		t.Fatalf("expected directories first: %+v", list.Entries)
+	}
+	if !list.Entries[0].Empty || list.Entries[1].Empty {
+		t.Fatalf("expected docs Empty=true and src Empty=false, got docs=%v src=%v", list.Entries[0].Empty, list.Entries[1].Empty)
 	}
 	if list.Entries[2].Name != ".hidden" || list.Entries[2].IsDir {
 		t.Fatalf("expected .hidden file after dirs: %+v", list.Entries[2])
@@ -2392,6 +2648,10 @@ func TestWorkspaceExportEndpoint(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestPodTerminalStatusStopAndReup(t *testing.T) {
+	const rpID = "ratchet.d.rymcg.tech"
+	const origin = "https://ratchet.d.rymcg.tech"
+	const user = "ryan@rymcg.tech"
+
 	tmp := t.TempDir()
 	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
 	if err != nil {
@@ -2404,6 +2664,8 @@ func TestPodTerminalStatusStopAndReup(t *testing.T) {
 		AuthUserHeader:   "X-Forwarded-User",
 		DefaultAutoLockS: 43200,
 		MaxBotHops:       12,
+		WebAuthnRPID:     rpID,
+		WebAuthnOrigin:   origin,
 	}
 	sb := newFakeSandbox()
 	srv := server.New(server.Deps{
@@ -2421,81 +2683,225 @@ func TestPodTerminalStatusStopAndReup(t *testing.T) {
 			r = bytes.NewReader(b)
 		}
 		req := httptest.NewRequest(method, path, r)
-		req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+		req.Header.Set("X-Forwarded-User", user)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
 		return rec
 	}
-
-	plain, err := st.CreatePod(context.Background(), model.Pod{Slug: "plain-term", DisplayName: "Plain"})
-	if err != nil {
-		t.Fatalf("CreatePod plain: %v", err)
-	}
-	enc, err := st.CreatePod(context.Background(), model.Pod{Slug: "secret-term", DisplayName: "Secret", Encrypted: true, AutoLockSeconds: 43200})
-	if err != nil {
-		t.Fatalf("CreatePod enc: %v", err)
+	prfOf := func(salt, tag string) string {
+		raw := sha256.Sum256([]byte(tag + ":" + salt))
+		return base64.RawURLEncoding.EncodeToString(raw[:])
 	}
 
-	// 1. Status for a non-encrypted pod: inactive, encrypted=false, locked=false.
-	rec := do(http.MethodGet, "/api/pods/"+plain.ID+"/terminal/status", nil)
+	// Enroll FIDO2 key A (P-256 / ES256) and capture the one-time recovery key.
+	rec := do(http.MethodPost, "/api/security/webauthn/register/begin", map[string]any{"name": "Key A"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register/begin A: %d %s", rec.Code, rec.Body.String())
+	}
+	var beginA model.WebAuthnBeginResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &beginA)
+	chalA := beginA.PublicKey.(map[string]any)["challenge"].(string)
+	credAID := []byte("p256-key-a-credential")
+	privA, regA := testBuildP256Attestation(rpID, chalA, origin, credAID)
+	prfA := prfOf(beginA.PRFSalt, "key-a")
+	rec = do(http.MethodPost, "/api/security/webauthn/register/finish", model.WebAuthnFinishRegisterRequest{
+		ChallengeID: beginA.ChallengeID,
+		Name:        "Key A",
+		PRFOutput:   prfA,
+		Credential:  regA,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register/finish A: %d %s", rec.Code, rec.Body.String())
+	}
+	var finA model.WebAuthnFinishRegisterResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &finA)
+	if finA.Credential == nil || !strings.HasPrefix(finA.RecoveryKey, "RATCHET-RK-") {
+		t.Fatalf("expected key A credential + recovery key, got %+v", finA)
+	}
+	credAB64 := finA.Credential.CredentialIDB64
+	recoveryKey := finA.RecoveryKey
+
+	// Enroll backup FIDO2 key B via a step-up token from key A.
+	rec = do(http.MethodPost, "/api/security/webauthn/authenticate/begin", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticate/begin for step-up: %d %s", rec.Code, rec.Body.String())
+	}
+	var authBegin model.WebAuthnBeginResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &authBegin)
+	authChal := authBegin.PublicKey.(map[string]any)["challenge"].(string)
+	stepAssert := testBuildP256Assertion(rpID, authChal, origin, credAID, privA, 2)
+	rec = do(http.MethodPost, "/api/security/step-up", model.StepUpVerifyRequest{
+		Method:      "webauthn",
+		ChallengeID: authBegin.ChallengeID,
+		Credential:  &stepAssert,
+		PRFOutput:   prfA,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("step-up via key A: %d %s", rec.Code, rec.Body.String())
+	}
+	var stepUp model.StepUpVerifyResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &stepUp)
+
+	rec = do(http.MethodPost, "/api/security/webauthn/register/begin", map[string]any{"name": "Key B", "step_up_token": stepUp.StepUpToken})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("register/begin B: %d %s", rec.Code, rec.Body.String())
+	}
+	var beginB model.WebAuthnBeginResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &beginB)
+	chalB := beginB.PublicKey.(map[string]any)["challenge"].(string)
+	credBID := []byte("p256-key-b-credential")
+	privB, regB := testBuildP256Attestation(rpID, chalB, origin, credBID)
+	prfB := prfOf(beginB.PRFSalt, "key-b")
+	rec = do(http.MethodPost, "/api/security/webauthn/register/finish", model.WebAuthnFinishRegisterRequest{
+		ChallengeID: beginB.ChallengeID,
+		Name:        "Key B",
+		StepUpToken: stepUp.StepUpToken,
+		PRFOutput:   prfB,
+		Credential:  regB,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register/finish B: %d %s", rec.Code, rec.Body.String())
+	}
+	var finB model.WebAuthnFinishRegisterResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &finB)
+	credBB64 := finB.Credential.CredentialIDB64
+	if credAB64 == credBB64 {
+		t.Fatal("key A and key B credential IDs must differ")
+	}
+
+	// Create an encrypted Pod (starts unlocked in RAM with an empty origin) and a plain Pod.
+	rec = do(http.MethodPost, "/api/pods", map[string]any{"slug": "secret-term", "display_name": "Secret", "encrypted": true})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create encrypted pod: %d %s", rec.Code, rec.Body.String())
+	}
+	var enc model.Pod
+	_ = json.Unmarshal(rec.Body.Bytes(), &enc)
+	rec = do(http.MethodPost, "/api/pods", map[string]any{"slug": "plain-term", "display_name": "Plain"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create plain pod: %d %s", rec.Code, rec.Body.String())
+	}
+	var plain model.Pod
+	_ = json.Unmarshal(rec.Body.Bytes(), &plain)
+
+	// 1. Reup with no WebAuthn assertion is rejected 401 Unauthorized.
+	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup", map[string]any{"hours": 0})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("reup without assertion expected 401, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Lock the Pod and unlock it with key A -> Pod origin latches to key A.
+	_ = do(http.MethodPost, "/api/pods/"+enc.ID+"/lock", nil)
+	rec = do(http.MethodPost, "/api/security/webauthn/authenticate/begin", nil)
+	_ = json.Unmarshal(rec.Body.Bytes(), &authBegin)
+	unlockChal := authBegin.PublicKey.(map[string]any)["challenge"].(string)
+	unlockAssert := testBuildP256Assertion(rpID, unlockChal, origin, credAID, privA, 3)
+	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock", model.UnlockPodRequest{
+		Method:      "webauthn",
+		ChallengeID: authBegin.ChallengeID,
+		Credential:  &unlockAssert,
+		PRFOutput:   prfA,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unlock via key A: %d %s", rec.Code, rec.Body.String())
+	}
+	var unlockResp model.UnlockPodResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &unlockResp)
+	if !unlockResp.Unlocked || unlockResp.UnlockedUntil == nil {
+		t.Fatalf("expected unlocked pod via key A, got %+v", unlockResp)
+	}
+	untilBefore := *unlockResp.UnlockedUntil
+
+	// 3. reup/begin returns allowCredentials containing ONLY key A.
+	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup/begin", map[string]any{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reup/begin: %d %s", rec.Code, rec.Body.String())
+	}
+	var reupBegin model.WebAuthnBeginResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &reupBegin)
+	allow, _ := reupBegin.PublicKey.(map[string]any)["allowCredentials"].([]any)
+	if len(allow) != 1 {
+		t.Fatalf("expected allowCredentials with exactly 1 key (A), got %d", len(allow))
+	}
+	onlyCred, _ := allow[0].(map[string]any)
+	if onlyCred["id"] != credAB64 {
+		t.Fatalf("expected allowCredentials to contain only key A (%s), got %v", credAB64, onlyCred["id"])
+	}
+	reupChal := reupBegin.PublicKey.(map[string]any)["challenge"].(string)
+
+	// 4. Reup signed by backup key B is rejected 403 (same FIDO2 token required).
+	reupBAssert := testBuildP256Assertion(rpID, reupChal, origin, credBID, privB, 2)
+	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup", map[string]any{
+		"hours":        24,
+		"method":       "webauthn",
+		"challenge_id": reupBegin.ChallengeID,
+		"credential":   reupBAssert,
+		"prf_output":   prfB,
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("reup via key B expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "same FIDO2 security key") {
+		t.Fatalf("expected same-key rejection message, got %s", rec.Body.String())
+	}
+
+	// 5. Reup signed by key A with valid PRF output succeeds and advances unlocked_until.
+	reupAAssert := testBuildP256Assertion(rpID, reupChal, origin, credAID, privA, 4)
+	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup", map[string]any{
+		"hours":        24,
+		"method":       "webauthn",
+		"challenge_id": reupBegin.ChallengeID,
+		"credential":   reupAAssert,
+		"prf_output":   prfA,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reup via key A expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var reupResp map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &reupResp)
+	untilAfterS, _ := reupResp["unlocked_until"].(string)
+	untilAfter, err := time.Parse(time.RFC3339Nano, untilAfterS)
+	if err != nil {
+		t.Fatalf("parse reup unlocked_until: %v", err)
+	}
+	if !untilAfter.After(untilBefore) {
+		t.Fatalf("reup(+24h) until %v should be later than unlock until %v", untilAfter, untilBefore)
+	}
+
+	// 6. Unlocking with the Offline Recovery Key forbids timeout extension (403).
+	_ = do(http.MethodPost, "/api/pods/"+enc.ID+"/lock", nil)
+	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock", model.UnlockPodRequest{
+		Method:      "recovery",
+		RecoveryKey: recoveryKey,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unlock via recovery key: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup/begin", map[string]any{})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("reup/begin after recovery unlock expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup", map[string]any{
+		"hours":        24,
+		"method":       "webauthn",
+		"challenge_id": "irrelevant",
+		"credential":   reupAAssert,
+		"prf_output":   prfA,
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("reup after recovery unlock expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 7. Plain Pod terminal status + stop endpoints remain intact.
+	rec = do(http.MethodGet, "/api/pods/"+plain.ID+"/terminal/status", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("terminal/status expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	var status map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
-		t.Fatalf("decode status: %v", err)
-	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &status)
 	if status["active"] != false || status["encrypted"] != false || status["locked"] != false {
 		t.Fatalf("unexpected plain status: %+v", status)
 	}
-
-	// 2. Reup on a non-encrypted pod -> 400.
-	rec = do(http.MethodPost, "/api/pods/"+plain.ID+"/unlock/reup", map[string]any{"hours": 24})
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("reup non-encrypted expected 400, got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	// 3. Reup on a locked encrypted pod -> 423.
-	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup", map[string]any{"hours": 0})
-	if rec.Code != http.StatusLocked {
-		t.Fatalf("reup locked expected 423, got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	// 4. Unlock then reup (default reset) -> 200 with an unlocked_until.
-	vt.UnlockPodWithDEK(enc, bytes.Repeat([]byte{0xab}, 32))
-	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup", map[string]any{"hours": 0})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("reup(0) expected 200, got %d: %s", rec.Code, rec.Body.String())
-	}
-	var reup0 map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &reup0)
-	until0s, _ := reup0["unlocked_until"].(string)
-	if until0s == "" {
-		t.Fatalf("reup(0) missing unlocked_until: %+v", reup0)
-	}
-	until0, err := time.Parse(time.RFC3339Nano, until0s)
-	if err != nil {
-		t.Fatalf("parse until0: %v", err)
-	}
-
-	// 5. Reup +24h -> 200 and unlocked_until strictly later than the default reset.
-	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup", map[string]any{"hours": 24})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("reup(24) expected 200, got %d: %s", rec.Code, rec.Body.String())
-	}
-	var reup24 map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &reup24)
-	until24s, _ := reup24["unlocked_until"].(string)
-	until24, err := time.Parse(time.RFC3339Nano, until24s)
-	if err != nil {
-		t.Fatalf("parse until24: %v", err)
-	}
-	if !until24.After(until0) {
-		t.Fatalf("reup(24) until %v should be later than reup(0) until %v", until24, until0)
-	}
-
-	// 6. Stop endpoint returns inactive + killed_pids (0 in the fake).
 	sb.stopKilled = 7
 	rec = do(http.MethodPost, "/api/pods/"+plain.ID+"/terminal/stop", nil)
 	if rec.Code != http.StatusOK {

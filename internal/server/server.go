@@ -107,6 +107,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}/container", s.handleGetPodVM)
 	authed.HandleFunc("POST /api/pods/{podID}/container/reset", s.handleResetPodVM)
 	authed.HandleFunc("GET /api/pods/{podID}/top", s.handleGetPodTop)
+	authed.HandleFunc("GET /api/pods/{podID}/binaries", s.handleListPodBinaries)
 	authed.HandleFunc("POST /api/pods/{podID}/processes/{pid}/kill", s.handleKillPodPID)
 	authed.HandleFunc("POST /api/pods/{podID}/unlock", s.handleUnlockPod)
 	authed.HandleFunc("POST /api/pods/{podID}/lock", s.handleLockPod)
@@ -114,6 +115,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}/terminal/ws", s.handlePodTerminalWS)
 	authed.HandleFunc("POST /api/pods/{podID}/terminal/stop", s.handleStopPodTerminal)
 	authed.HandleFunc("POST /api/pods/{podID}/unlock/reup", s.handleReupPodUnlock)
+	authed.HandleFunc("POST /api/pods/{podID}/unlock/reup/begin", s.handleReupPodUnlockBegin)
 
 	// Zero-Knowledge Vault Security (WebAuthn PRF hardware keys & Offline Recovery Key)
 	authed.HandleFunc("GET /api/security/status", s.handleSecurityStatus)
@@ -895,6 +897,57 @@ func (s *Server) handleGetPodTop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleListPodBinaries(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if s.deps.Sandbox == nil {
+		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
+		return
+	}
+	wake := r.URL.Query().Get("wake") == "1" || strings.EqualFold(r.URL.Query().Get("wake"), "true")
+	if s.isPodLocked(pod) {
+		if wake {
+			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		writeJSON(w, http.StatusOK, model.PodBinariesResponse{
+			PodID:     pod.ID,
+			Active:    false,
+			State:     "locked",
+			Encrypted: pod.Encrypted,
+			Locked:    true,
+			PathDirs:  []model.PodPathDir{},
+			MiseTools: []model.PodMiseTool{},
+			Binaries:  []model.PodBinary{},
+		})
+		return
+	}
+	res, err := s.deps.Sandbox.ListPodBinaries(r.Context(), pod, wake)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	res.PodID = pod.ID
+	res.Encrypted = pod.Encrypted
+	res.Locked = s.isPodLocked(pod)
+	if res.PathDirs == nil {
+		res.PathDirs = []model.PodPathDir{}
+	}
+	if res.MiseTools == nil {
+		res.MiseTools = []model.PodMiseTool{}
+	}
+	if res.Binaries == nil {
+		res.Binaries = []model.PodBinary{}
+	}
+	if wake && res.Active {
+		s.publishPodVMStatus(r.Context(), pod)
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {

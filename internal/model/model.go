@@ -354,6 +354,7 @@ type WorkspaceEntry struct {
 	Name    string    `json:"name"`
 	Path    string    `json:"path"`
 	IsDir   bool      `json:"is_dir"`
+	Empty   bool      `json:"empty,omitempty"`
 	Size    int64     `json:"size"`
 	ModTime time.Time `json:"mod_time,omitempty"`
 }
@@ -397,6 +398,54 @@ type ShowFilePayload struct {
 	EndLine   int    `json:"end_line,omitempty"`
 }
 
+// PodPathDir describes one directory entry on a Pod container's effective PATH.
+type PodPathDir struct {
+	Path     string `json:"path"`
+	RealPath string `json:"real_path,omitempty"`
+	Origin   string `json:"origin"` // "mise" | "workspace" | "local" | "system"
+	Exists   bool   `json:"exists"`
+	Count    int    `json:"count"` // winning (non-shadowed) executables resolved from this dir
+}
+
+// PodMiseTool summarizes an installed mise tool reported by `mise ls --json`.
+type PodMiseTool struct {
+	Name             string   `json:"name"`
+	Version          string   `json:"version"`
+	RequestedVersion string   `json:"requested_version,omitempty"`
+	Active           bool     `json:"active"`
+	InstallPath      string   `json:"install_path,omitempty"`
+	Source           string   `json:"source,omitempty"`
+	Binaries         []string `json:"binaries,omitempty"`
+}
+
+// PodBinary describes one executable discovered on a Pod container's PATH.
+type PodBinary struct {
+	Name     string   `json:"name"`
+	Path     string   `json:"path"`                // winning PATH entry (<dir>/<name>)
+	Dir      string   `json:"dir"`                 // winning PATH directory
+	RealPath string   `json:"real_path,omitempty"` // resolved target binary (for mise shims, resolved inside install_path)
+	Origin   string   `json:"origin"`              // "mise" | "workspace" | "local" | "system"
+	Tool     string   `json:"tool,omitempty"`      // mise tool name (e.g. "docker-cli", "node")
+	Version  string   `json:"version,omitempty"`   // mise tool version
+	Size     int64    `json:"size,omitempty"`
+	ModTime  int64    `json:"mod_time,omitempty"` // unix seconds
+	Shadowed []string `json:"shadowed,omitempty"` // lower-precedence PATH entries with the same binary name
+}
+
+// PodBinariesResponse is returned by GET /api/pods/{podID}/binaries.
+type PodBinariesResponse struct {
+	PodID     string        `json:"pod_id"`
+	Active    bool          `json:"active"`
+	State     string        `json:"state,omitempty"` // "active" | "reaped" | "locked"
+	Encrypted bool          `json:"encrypted,omitempty"`
+	Locked    bool          `json:"locked,omitempty"`
+	Path      string        `json:"path,omitempty"`
+	PathDirs  []PodPathDir  `json:"path_dirs"`
+	MiseTools []PodMiseTool `json:"mise_tools"`
+	Binaries  []PodBinary   `json:"binaries"`
+	Truncated bool          `json:"truncated,omitempty"`
+}
+
 // SandboxManager manages per-pod stateless Docker containers, volumes, networks, processes, and files.
 type SandboxManager interface {
 	EnsurePodResources(ctx context.Context, pod Pod) error
@@ -414,6 +463,7 @@ type SandboxManager interface {
 	ListPodSkillFilesIfActive(ctx context.Context, pod Pod, botName string) ([]SkillFileEntry, bool, error)
 	PodStatus(ctx context.Context, pod Pod) (PodVMStatus, error)
 	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)
+	ListPodBinaries(ctx context.Context, pod Pod, wake bool) (PodBinariesResponse, error)
 	ApplyPodLimits(ctx context.Context, pod Pod) error
 	KillPodPID(ctx context.Context, pod Pod, pid int, signal string) error
 	ResetPodVM(ctx context.Context, pod Pod) error
