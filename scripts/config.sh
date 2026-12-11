@@ -165,6 +165,8 @@ ask_secret() {
 SERVER_REACHABLE=0
 SERVER_HAS_TRAEFIK=0
 SERVER_HAS_OAUTH2_PROXY=0
+SERVER_HAS_BIFROST=0
+SERVER_BIFROST_NET=""
 SERVER_ROOT_DOMAIN=""
 SERVER_SEARXNG_URL=""
 
@@ -205,6 +207,17 @@ probe_server() {
     fi
     if jq -e '.[] | select((.Config.Labels["com.docker.compose.service"] // "") == "oauth2-proxy" or (.Config.Labels["traefik.http.middlewares.forward-auth.forwardAuth.address"] // "") != "")' >/dev/null 2>&1 <<<"$inspect_json"; then
         SERVER_HAS_OAUTH2_PROXY=1
+    fi
+    if jq -e '.[] | select((.Config.Labels["com.docker.compose.service"] // "") == "bifrost")' >/dev/null 2>&1 <<<"$inspect_json"; then
+        SERVER_HAS_BIFROST=1
+        SERVER_BIFROST_NET="$(jq -r '
+            [.[] | select((.Config.Labels["com.docker.compose.service"] // "") == "bifrost")][0] as $c |
+            (($c.Config.Labels["com.docker.compose.project"] // "") + "_default") as $proj_net |
+            ($c.NetworkSettings.Networks // {} | keys) as $nets |
+            if ($nets | index($proj_net)) != null then $proj_net
+            else ($nets | first // empty)
+            end
+        ' <<<"$inspect_json" 2>/dev/null || true)"
     fi
 
     # Detect server TRAEFIK_ROOT_DOMAIN (from traefik env or oauth2-proxy Host rule)
@@ -271,6 +284,9 @@ if [[ "$SERVER_REACHABLE" -eq 1 ]]; then
     else
         printf '  ! Warning: oauth2-proxy (forward-auth@docker) not found on context %s\n' "$CFG_CTX"
         printf '    Install https://github.com/EnigmaCurry/d.rymcg.tech/tree/master/oauth2-proxy before exposing Ratchet.\n'
+    fi
+    if [[ "$SERVER_HAS_BIFROST" -eq 1 ]]; then
+        printf '  ✓ Detected Bifrost on context %s (network=%s — http://bifrost:8080/v1 auto-linked on install)\n' "$CFG_CTX" "${SERVER_BIFROST_NET:-bifrost_default}"
     fi
 fi
 

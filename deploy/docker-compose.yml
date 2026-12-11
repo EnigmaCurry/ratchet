@@ -50,8 +50,8 @@ services:
     depends_on:
       - docker-socket-proxy
     networks:
-      - default
-      - ratchet-control
+      default: {}
+      ratchet-control: {}
     volumes:
       - ratchet-data:/data
     environment:
