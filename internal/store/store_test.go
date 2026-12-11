@@ -469,17 +469,18 @@ func TestBotLatestReplySeq(t *testing.T) {
 			}
 			check(0)
 
-			// Assistant tool-call messages never count (tool_calls_json != '[]').
+			// Assistant tool-call messages never count (tool_calls_json != '[]'), even
+			// when tagged EventType = model.EventAssistant ("assistant_reply") as in actor.go.
 			if _, err := s.AppendMessage(ctx, model.Message{
-				BotID: bot.ID, PodID: pod.ID, Role: "assistant", Content: "running",
+				BotID: bot.ID, PodID: pod.ID, Role: "assistant", EventType: model.EventAssistant, Content: "running",
 				ToolCalls: []model.ToolCall{{ID: "t1", Type: "function", Function: model.ToolCallFunction{Name: "bash", Arguments: "{}"}}},
 			}); err != nil {
 				t.Fatalf("tool call message: %v", err)
 			}
 			check(0)
 
-			// Final assistant text reply advances.
-			final, err := s.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "assistant", Content: "all done"})
+			// Final assistant text reply (EventType = model.EventAssistant, no ToolCalls) advances.
+			final, err := s.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "assistant", EventType: model.EventAssistant, Content: "all done"})
 			if err != nil {
 				t.Fatalf("assistant reply: %v", err)
 			}

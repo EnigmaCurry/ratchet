@@ -247,7 +247,7 @@ func (c *Client) StreamSpeech(ctx context.Context, req model.SpeechRequest, dst 
 		return err
 	}
 
-	backoff := []time.Duration{250 * time.Millisecond, 450 * time.Millisecond, 700 * time.Millisecond, time.Second}
+	backoff := []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 1500 * time.Millisecond}
 	var resp *http.Response
 	for attempt := 0; ; attempt++ {
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/audio/speech", bytes.NewReader(body))
@@ -262,6 +262,14 @@ func (c *Client) StreamSpeech(ctx context.Context, req model.SpeechRequest, dst 
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if attempt < len(backoff) && isTransientTTSErr(err) {
+				select {
+				case <-time.After(backoff[attempt]):
+					continue
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 			return err
 		}
@@ -324,6 +332,16 @@ func truncateSpeechText(text string) string {
 		break
 	}
 	return strings.TrimSpace(string(runes[:cut]))
+}
+
+// isTransientTTSErr reports whether a transport error looks like a Phonon
+// sidecar still binding its listen socket during cold container startup.
+func isTransientTTSErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "connection refused") || strings.Contains(low, "connection reset") || strings.Contains(low, "eof")
 }
 
 // snippet trims an upstream error body to a concise, single-line message.

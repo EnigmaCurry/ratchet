@@ -1213,17 +1213,22 @@ function renderSidebar() {
 // 3b. Unread notifications & per-bot Phonon streaming TTS summaries
 // ---------------------------------------------------------------------------
 
+function isFinalAssistantReply(msg) {
+  return Boolean(
+    msg &&
+      msg.role === "assistant" &&
+      (!msg.event_type || msg.event_type === "assistant_reply") &&
+      (!Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) &&
+      String(msg.content || "").trim() !== ""
+  );
+}
+
 function isUnreadEligibleMessage(msg) {
   if (!msg) return false;
-  if (msg.event_type === "assistant_reply" || msg.event_type === "interview_prompt" || msg.event_type === "error_notice") {
+  if (msg.event_type === "interview_prompt" || msg.event_type === "error_notice") {
     return true;
   }
-  return (
-    msg.role === "assistant" &&
-    !msg.event_type &&
-    (!Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) &&
-    String(msg.content || "").trim() !== ""
-  );
+  return isFinalAssistantReply(msg);
 }
 
 function hydrateUnreadState() {
@@ -1409,6 +1414,7 @@ function safeDecodeURIComponent(s) {
 
 const ttsPlayer = {
   ctx: null, // shared playback AudioContext — separate from voice.audioCtx
+  warmed: false,
   queue: [], // FIFO of {kind, botId, podId, botName, seq, voice, text, label}
   current: null,
   speaking: false,
@@ -1416,8 +1422,7 @@ const ttsPlayer = {
   currentSummary: "",
   activeSources: new Set(),
   abortController: null,
-  pendingPlay: null, // item queued but blocked on autoplay (no user gesture yet)
-  pendingTimer: null,
+  unlockResolvers: [],
 };
 
 const ttsAutoSpokenSet = new Set(); // "botId:seq" already auto-spoken (SSE dedupe)
@@ -1429,46 +1434,88 @@ function rememberTtsSpoken(key) {
   }
 }
 
-// Create/resume the shared TTS AudioContext. Must be called synchronously inside
-// a user gesture (click/pointerdown) so background playback works immediately.
+function notifyTtsUnlocked() {
+  if (!ttsPlayer.unlockResolvers.length) return;
+  const list = ttsPlayer.unlockResolvers.splice(0);
+  for (const fn of list) {
+    try {
+      fn();
+    } catch {
+      /* no-op */
+    }
+  }
+}
+
+// Create/resume/warm the shared TTS AudioContext synchronously inside a user
+// activation gesture (click/pointerup/touchend/keydown/submit) so subsequent
+// foreground and background SSE turn summaries play automatically.
 function unlockTtsAudioContext() {
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return null;
   if (!ttsPlayer.ctx) {
     try {
       ttsPlayer.ctx = new AC();
+      ttsPlayer.ctx.addEventListener("statechange", () => {
+        if (ttsPlayer.ctx && ttsPlayer.ctx.state === "running") notifyTtsUnlocked();
+      });
     } catch {
       return null;
     }
   }
-  if (ttsPlayer.ctx.state === "suspended") {
-    ttsPlayer.ctx.resume().catch(() => {});
+  const ctx = ttsPlayer.ctx;
+  if (ctx.state === "suspended") {
+    ctx
+      .resume()
+      .then(() => {
+        if (ctx.state === "running") notifyTtsUnlocked();
+      })
+      .catch(() => {});
+  } else if (ctx.state === "running") {
+    notifyTtsUnlocked();
   }
-  return ttsPlayer.ctx;
+  if (!ttsPlayer.warmed) {
+    try {
+      const silent = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = silent;
+      src.connect(ctx.destination);
+      src.start(0);
+      ttsPlayer.warmed = true;
+    } catch {
+      /* ignore warmup errors */
+    }
+  }
+  return ctx;
 }
 
-// Async variant used by the FIFO pump. Returns null when the context could not
-// be resumed within 200ms — i.e. the browser autoplay policy blocked us because
-// no user gesture has ever happened since page load.
+// Async variant used by the FIFO pump. Resumes immediately whenever allowed, or
+// waits silently for the user's next interaction without rendering any manual
+// click-to-hear button.
 async function ensureTtsContext() {
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return null;
   if (!ttsPlayer.ctx) {
     try {
       ttsPlayer.ctx = new AC();
+      ttsPlayer.ctx.addEventListener("statechange", () => {
+        if (ttsPlayer.ctx && ttsPlayer.ctx.state === "running") notifyTtsUnlocked();
+      });
     } catch {
       return null;
     }
   }
-  if (ttsPlayer.ctx.state === "suspended") {
-    try {
-      await Promise.race([ttsPlayer.ctx.resume(), new Promise((res) => setTimeout(res, 200))]);
-    } catch {
-      /* ignore resume errors */
-    }
+  const ctx = ttsPlayer.ctx;
+  if (ctx.state === "running") return ctx;
+  try {
+    await Promise.race([ctx.resume(), new Promise((res) => setTimeout(res, 350))]);
+  } catch {
+    /* ignore resume errors */
   }
-  if (ttsPlayer.ctx.state === "suspended") return null;
-  return ttsPlayer.ctx;
+  if (ctx.state === "running") return ctx;
+  await new Promise((resolve) => {
+    ttsPlayer.unlockResolvers.push(resolve);
+  });
+  return ttsPlayer.ctx && ttsPlayer.ctx.state === "running" ? ttsPlayer.ctx : null;
 }
 
 function updateTtsSpeakingPill() {
@@ -1477,20 +1524,6 @@ function updateTtsSpeakingPill() {
     const isPreviewing = Boolean(ttsPlayer.current && ttsPlayer.current.kind === "preview");
     prevBtn.textContent = isPreviewing ? "■ Stop" : "▶ Preview";
   }
-  // Keep timeline speak buttons in sync (■ while their exact message speaks).
-  $$(".msg-speak-btn").forEach((btn) => {
-    const isThis =
-      ttsPlayer.current &&
-      ttsPlayer.current.kind === "turn" &&
-      btn.dataset.botId === ttsPlayer.current.botId &&
-      btn.dataset.seq === String(ttsPlayer.current.seq);
-    const wasSpeaking = btn.classList.contains("speaking");
-    btn.classList.toggle("speaking", isThis);
-    if (wasSpeaking !== isThis) {
-      btn.textContent = isThis ? "■" : "🔊";
-      btn.title = isThis ? "Stop speech" : "Speak high-level summary";
-    }
-  });
   const host = $("#tts-speaking-pill");
   if (!host) return;
   if (ttsPlayer.speaking && ttsPlayer.current) {
@@ -1502,14 +1535,6 @@ function updateTtsSpeakingPill() {
     host.innerHTML = `🔊 ${esc(label)} · <span class="tts-stop">■</span>`;
     host.title = `${summary ? summary + "\n" : ""}Click to stop speech`;
     host.setAttribute("aria-label", `Stop spoken summary for ${label}`);
-  } else if (ttsPlayer.pendingPlay) {
-    const label = ttsPlayer.pendingPlay.botName || ttsPlayer.pendingPlay.label || "speech";
-    host.hidden = false;
-    host.className = "tts-speaking-pill pending";
-    host.dataset.action = "tts-resume";
-    host.innerHTML = `🔊 Click to hear ${esc(label)}`;
-    host.title = "Click to enable audio and hear this summary";
-    host.setAttribute("aria-label", `Click to hear summary for ${label}`);
   } else {
     host.hidden = true;
     host.dataset.action = "";
@@ -1658,14 +1683,8 @@ async function ttsPump() {
   try {
     while (ttsPlayer.queue.length) {
       const ctx = await ensureTtsContext();
-      if (!ctx) {
-        // Autoplay blocked before any user gesture: stash a click-to-hear pill.
-        ttsPlayer.pendingPlay = ttsPlayer.queue[0];
-        ttsPlayer.speaking = false;
-        updateTtsSpeakingPill();
-        break;
-      }
-      ttsPlayer.pendingPlay = null;
+      if (!ctx) break;
+      if (!ttsPlayer.queue.length) break;
       const item = ttsPlayer.queue.shift();
       ttsPlayer.current = item;
       ttsPlayer.speaking = true;
@@ -1708,12 +1727,8 @@ function stopTtsPlayback(opts = {}) {
     }
   }
   ttsPlayer.activeSources.clear();
-  ttsPlayer.pendingPlay = null;
-  if (ttsPlayer.pendingTimer) {
-    clearTimeout(ttsPlayer.pendingTimer);
-    ttsPlayer.pendingTimer = null;
-  }
   if (opts.clearQueue !== false) ttsPlayer.queue = [];
+  notifyTtsUnlocked();
   ttsPlayer.current = null;
   ttsPlayer.speaking = false;
   ttsPlayer.currentLabel = "";
@@ -1729,23 +1744,6 @@ function cancelBotSpeech(botId) {
 function cancelPodSpeech(podId) {
   ttsPlayer.queue = ttsPlayer.queue.filter((it) => it.podId !== podId);
   if (ttsPlayer.current && ttsPlayer.current.podId === podId) stopTtsPlayback({ clearQueue: false });
-}
-
-function resumePendingTts() {
-  const item = ttsPlayer.pendingPlay;
-  if (!item) return;
-  ttsPlayer.pendingPlay = null;
-  ttsPlayer.resumedAt = Date.now();
-  unlockTtsAudioContext();
-  ensureTtsContext().then((ctx) => {
-    if (!ctx) {
-      ttsPlayer.pendingPlay = item;
-      updateTtsSpeakingPill();
-      return;
-    }
-    updateTtsSpeakingPill();
-    ttsPump();
-  });
 }
 
 function enqueueTtsTurn(bot, msg) {
@@ -1780,30 +1778,6 @@ function playTtsPreview(voice, displayName) {
       text: `Hello! I am ${label}, ready to give you brief spoken updates.`,
     },
   ];
-  ttsPump();
-}
-
-function speakMessage(botId, seq) {
-  const bot = findBot(botId);
-  if (!bot) return;
-  const pod = findPodForBot(botId);
-  if (pod && isPodLocked(pod)) {
-    toast("Pod is locked — cannot speak summary", "error");
-    return;
-  }
-  if (ttsPlayer.current && ttsPlayer.current.kind === "turn" && ttsPlayer.current.botId === botId && ttsPlayer.current.seq === seq) {
-    stopTtsPlayback();
-    return;
-  }
-  unlockTtsAudioContext();
-  ttsPlayer.queue.push({
-    kind: "turn",
-    botId,
-    podId: bot.pod_id,
-    botName: bot.display_name || bot.name,
-    seq,
-    voice: bot.tts_voice || "",
-  });
   ttsPump();
 }
 
@@ -1957,16 +1931,6 @@ function renderTurnHeaderAndDrawers(cfg) {
   }
   if (!chips.length && cfg.streaming) {
     chips.push(`<span class="turn-time streaming-label">Responding…</span>`);
-  }
-  if (cfg.speakBotId && cfg.speakSeq != null) {
-    const speakingNow =
-      ttsPlayer.current &&
-      ttsPlayer.current.kind === "turn" &&
-      ttsPlayer.current.botId === cfg.speakBotId &&
-      ttsPlayer.current.seq === cfg.speakSeq;
-    chips.push(
-      `<button type="button" class="msg-speak-btn ${speakingNow ? "speaking" : ""}" data-action="speak-message" data-bot-id="${escAttr(cfg.speakBotId)}" data-seq="${escAttr(cfg.speakSeq)}" title="${speakingNow ? "Stop speech" : "Speak high-level summary"}">${speakingNow ? "■" : "🔊"}</button>`
-    );
   }
 
   const bar = chips.length ? `<div class="turn-bar ${subtleOnly ? "time-only" : ""}">${chips.join("")}</div>` : "";
@@ -2161,15 +2125,12 @@ function renderUserMessage(m) {
     </div>`;
 }
 
-function renderAssistantTurn(m, steps = [], botId = "") {
-  const canSpeak = ttsServerEnabled() && botId && m.seq != null;
+function renderAssistantTurn(m, steps = []) {
   const head = renderTurnHeaderAndDrawers({
     steps,
     thoughtText: m.reasoning_content || "",
     thoughtKey: "th-" + m.seq,
     createdAt: m.created_at,
-    speakBotId: canSpeak ? botId : "",
-    speakSeq: canSpeak ? m.seq : undefined,
   });
   return `
     <div class="msg assistant final" id="msg-${m.seq}">
@@ -3241,6 +3202,7 @@ async function submitComposer() {
   state.pendingAttachments.set(bot.id, []);
   updateComposerAttachments(bot);
   markBotRead(bot.id);
+  unlockTtsAudioContext();
 
   // Optimistic "thinking" so the header/timeline flash immediately on Send,
   // without waiting for a server round-trip. Keeping prev.seq with optimistic:true
@@ -10614,15 +10576,8 @@ function handleMessageCreated(ev) {
   }
 
   // Per-bot Phonon TTS high-level summaries (Part 2). Runs OUTSIDE the selected
-  // bot check so background bots in other Pods play through too.
-  if (
-    ttsServerEnabled() &&
-    !ssePodLocked(ev) &&
-    msg.role === "assistant" &&
-    !msg.event_type &&
-    (!Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) &&
-    String(msg.content || "").trim() !== ""
-  ) {
+  // bot check so background bots in other Pods play through automatically too.
+  if (ttsServerEnabled() && !ssePodLocked(ev) && isFinalAssistantReply(msg)) {
     const bot = findBot(botId);
     if (bot && bot.tts_enabled) enqueueTtsTurn(bot, msg);
   }
@@ -11367,15 +11322,8 @@ document.addEventListener("click", (e) => {
       playTtsPreview(voice, displayName);
       break;
     }
-    case "speak-message":
-      speakMessage(el.dataset.botId, parseInt(el.dataset.seq, 10));
-      break;
     case "tts-stop":
-      if (Date.now() - (ttsPlayer.resumedAt || 0) < 300) break;
       stopTtsPlayback();
-      break;
-    case "tts-resume":
-      resumePendingTts();
       break;
     case "voice-cancel":
       finishVoice(false);
@@ -11629,29 +11577,20 @@ async function init() {
     }
   });
 
-  // Passive user-gesture unlocker for the TTS AudioContext (separate from the
-  // microphone ctx so stopVoiceStreams() never kills TTS playback). Resuming on
-  // the first gesture lets background SSE summaries play without autoplay blocks.
-  const ttsUnlockOnGesture = (e) => {
-    if (ttsPlayer.ctx && ttsPlayer.ctx.state === "suspended") {
-      ttsPlayer.ctx.resume().catch(() => {});
-    }
-    if (e && e.target && e.target.closest && e.target.closest("#tts-speaking-pill")) {
+  // Unlock & warm the shared TTS AudioContext on standard browser user-activation
+  // events (separate from the microphone ctx so stopVoiceStreams() never kills
+  // TTS playback). Unlocking unconditionally on the user's first click/tap/key
+  // guarantees foreground and background SSE turn summaries play automatically.
+  const ttsUnlockOnGesture = () => {
+    if (!ttsPlayer.ctx || ttsPlayer.ctx.state !== "running" || !ttsPlayer.warmed) {
       unlockTtsAudioContext();
-      return;
-    }
-    if (ttsPlayer.pendingPlay && ttsPlayer.ctx) {
-      resumePendingTts();
-      return;
-    }
-    if (!ttsPlayer.ctx) {
-      const anyTts = state.pods.some((p) => (p.bots || []).some((b) => b.tts_enabled));
-      if (anyTts) unlockTtsAudioContext();
     }
   };
-  document.addEventListener("pointerdown", ttsUnlockOnGesture, { passive: true });
+  document.addEventListener("click", ttsUnlockOnGesture, { passive: true });
+  document.addEventListener("pointerup", ttsUnlockOnGesture, { passive: true });
+  document.addEventListener("touchend", ttsUnlockOnGesture, { passive: true });
   document.addEventListener("keydown", ttsUnlockOnGesture);
-  document.addEventListener("touchstart", ttsUnlockOnGesture, { passive: true });
+  document.addEventListener("submit", ttsUnlockOnGesture);
 
   renderAll();
   connectSSE();
