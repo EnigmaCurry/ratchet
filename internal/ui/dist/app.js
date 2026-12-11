@@ -8863,10 +8863,16 @@ document.addEventListener("click", (e) => {
       break;
     case "download-recovery-key":
       if (state.oneTimeRecoveryKey) {
+        const domain = sanitizeArchiveDomain(window.location.hostname || "localhost");
         const user = (state.me && state.me.user) || "ratchet";
+        const safeAccount =
+          String(user)
+            .trim()
+            .replace(/[^a-zA-Z0-9@._+-]+/g, "-")
+            .replace(/^[-.]+|[-.]+$/g, "") || "ratchet";
         downloadText(
-          `ratchet-vault-recovery-key.txt`,
-          `Ratchet Zero-Knowledge Vault Offline Recovery Key\nAccount: ${user}\nGenerated: ${new Date().toISOString()}\n\n${state.oneTimeRecoveryKey}\n\nKeep this file in an offline password manager or safe. Ratchet never stores a copy.\n`,
+          `${domain}-${safeAccount}-vault-recovery-key.txt`,
+          `Ratchet Zero-Knowledge Vault Offline Recovery Key\nDomain: ${domain}\nAccount: ${user}\nGenerated: ${new Date().toISOString()}\n\n${state.oneTimeRecoveryKey}\n\nKeep this file in an offline password manager or safe. Ratchet never stores a copy.\n`,
           "text/plain"
         );
       }
