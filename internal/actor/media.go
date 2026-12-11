@@ -66,7 +66,6 @@ func (e *Engine) enrichMessagesWithPodMedia(pod model.Pod, msgs []model.ChatMess
 			continue
 		}
 		var msgImages []string
-		var wsHints []string
 		seenInMsg := make(map[string]bool)
 		for _, m := range matches {
 			refPodID, filename := m[1], m[2]
@@ -82,18 +81,11 @@ func (e *Engine) enrichMessagesWithPodMedia(pod model.Pod, msgs []model.ChatMess
 				seenFiles[filename] = true
 				files = append(files, podMediaFile{Filename: filename, Data: raw})
 			}
-			wsPath := "/workspace/uploads/" + filename
-			if !strings.Contains(msgs[i].Content, wsPath) {
-				wsHints = append(wsHints, "[Attached image synced in sandbox at "+wsPath+"]")
-			}
 			if mime := visionMIME(filename); mime != "" && visionBudget > 0 {
 				visionBudget--
 				dataURL := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(raw)
 				msgImages = append(msgImages, dataURL)
 			}
-		}
-		if len(wsHints) > 0 {
-			msgs[i].Content += "\n" + strings.Join(wsHints, "\n")
 		}
 		if len(msgImages) > 0 {
 			msgs[i].ImageURLs = msgImages

@@ -40,6 +40,9 @@ type SandboxManager struct {
 	exitCbMu sync.RWMutex
 	exitCb   func(model.ProcessExitNotice)
 
+	vmCbMu sync.RWMutex
+	vmCb   func(model.PodVMStatus)
+
 	procSeq atomic.Int64
 
 	reapOnce sync.Once
@@ -52,6 +55,25 @@ type podState struct {
 	activeTurns int
 	idleSince   *time.Time
 	jobs        map[string]*bgJob
+
+	// Container stats delta state (last sample) for CPU percent computation.
+	lastCPUTotal   uint64
+	lastCPUSystem  uint64
+	lastStatsAt    time.Time
+	lastCPUPercent float64
+	lastCPUCores   int
+	lastMemBytes   uint64
+	lastMemLimit   uint64
+	lastSampledAt  *time.Time
+
+	// Per-process CPU delta samples keyed by "<pid>:<starttime>".
+	procSamples map[string]procCPUSample
+}
+
+// procCPUSample is one per-process cumulative CPU observation.
+type procCPUSample struct {
+	cpuSec float64
+	at     time.Time
 }
 
 type bgJob struct {
@@ -88,7 +110,7 @@ func (m *SandboxManager) getPodState(key string) *podState {
 	defer m.mu.Unlock()
 	ps, ok := m.pods[key]
 	if !ok {
-		ps = &podState{jobs: map[string]*bgJob{}}
+		ps = &podState{jobs: map[string]*bgJob{}, procSamples: map[string]procCPUSample{}}
 		m.pods[key] = ps
 	}
 	return ps
@@ -192,6 +214,16 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	if err := m.bootstrap(ctx, cid); err != nil {
 		return cid, err
 	}
+	// Publish a fresh VM status so the Web UI reflects the boot immediately.
+	m.fireVMStatus(model.PodVMStatus{
+		PodID:         pod.ID,
+		PodSlug:       pod.Slug,
+		State:         "active",
+		ContainerName: cname,
+		ContainerID:   cid,
+		Image:         image,
+		ActiveTurns:   ps.activeTurns,
+	})
 	return cid, nil
 }
 
@@ -763,46 +795,78 @@ func (m *SandboxManager) ListPodSkillFilesIfActive(ctx context.Context, pod mode
 	return entries, true, nil
 }
 
-// PodStatus reports the live container state of a pod without booting it.
+// PodStatus reports the live container state of a pod without booting it,
+// seeding cached CPU/RAM stats with a single one-shot sample when first called.
 func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
-	st := model.PodVMStatus{
-		PodID:         pod.ID,
-		PodSlug:       pod.Slug,
-		State:         "reaped",
-		ContainerName: containerName(pod.Slug),
-	}
 	image := pod.SandboxImage
 	if image == "" {
 		image = m.cfg.SandboxImage
 	}
-	st.Image = image
+	reaped := model.PodVMStatus{
+		PodID:         pod.ID,
+		PodSlug:       pod.Slug,
+		State:         "reaped",
+		ContainerName: containerName(pod.Slug),
+		Image:         image,
+	}
 
 	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
 	if errors.Is(err, ErrNotFound) {
-		return st, nil
+		return reaped, nil
 	}
 	if err != nil {
-		return st, err
+		return reaped, err
 	}
-	st.ContainerID = insp.ID
 	if !insp.State.Running {
-		return st, nil
+		return reaped, nil
+	}
+
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.pod = pod
+	ps.containerID = insp.ID
+	return m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, false), nil
+}
+
+// buildRunningStatusLocked assembles a full PodVMStatus for a running
+// container. When sample is true it takes a fresh one-shot stats sample;
+// otherwise it only seeds stats if never sampled. Caller must hold ps.mu.
+func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podState, pod model.Pod, cid string, sample bool) model.PodVMStatus {
+	image := pod.SandboxImage
+	if image == "" {
+		image = m.cfg.SandboxImage
+	}
+	st := model.PodVMStatus{
+		PodID:         pod.ID,
+		PodSlug:       pod.Slug,
+		State:         "active",
+		ContainerName: containerName(pod.Slug),
+		ContainerID:   cid,
+		Image:         image,
 	}
 
 	userProcs := 0
 	var procs []model.ProcessInfo
-	if top, err := m.docker.ContainerTop(ctx, insp.ID); err == nil {
+	if top, err := m.docker.ContainerTop(ctx, cid); err == nil {
 		userProcs = countUserProcs(top)
 		procs = processesFromTop(top)
 	}
 	st.UserProcs = userProcs
 	st.Processes = procs
 
-	ps := m.getPodState(podKey(pod))
-	ps.mu.Lock()
-	ps.pod = pod
-	ps.containerID = insp.ID
+	if sample {
+		m.updateStatsLocked(ctx, ps, cid)
+	} else {
+		m.ensureStatsSeededLocked(ctx, ps, cid)
+	}
+	st.CPUPercent = ps.lastCPUPercent
+	st.CPUCores = ps.lastCPUCores
+	st.MemoryBytes = ps.lastMemBytes
+	st.MemoryLimitBytes = ps.lastMemLimit
+	st.SampledAt = ps.lastSampledAt
 	st.ActiveTurns = ps.activeTurns
+
 	if ps.activeTurns > 0 || userProcs > 0 {
 		st.State = "active"
 		ps.idleSince = nil
@@ -814,8 +878,362 @@ func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.Po
 		st.State = "idle_grace"
 	}
 	st.IdleSince = ps.idleSince
-	ps.mu.Unlock()
+	return st
+}
+
+// updateStatsLocked samples one-shot container stats and computes the CPU delta
+// percent. Caller must hold ps.mu.
+func (m *SandboxManager) updateStatsLocked(ctx context.Context, ps *podState, cid string) {
+	st, err := m.docker.ContainerStatsOneShot(ctx, cid)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	curTotal := st.CPUStats.CPUUsage.TotalUsage
+	curSys := st.CPUStats.SystemCPUUsage
+	cores := st.CPUStats.OnlineCPUs
+	if cores <= 0 {
+		cores = len(st.CPUStats.CPUUsage.PercpuUsage)
+	}
+	if cores <= 0 {
+		cores = 1
+	}
+
+	memLimit := st.MemoryStats.Limit
+	memUsage := st.MemoryStats.Usage
+	if inactive, ok := st.MemoryStats.Stats["inactive_file"]; ok && memUsage > inactive {
+		memUsage -= inactive
+	}
+
+	var pct float64
+	if !ps.lastStatsAt.IsZero() && curTotal >= ps.lastCPUTotal {
+		if curSys > ps.lastCPUSystem && cores > 0 {
+			pct = (float64(curTotal-ps.lastCPUTotal) / float64(curSys-ps.lastCPUSystem)) * float64(cores) * 100.0
+		} else if wallNs := now.Sub(ps.lastStatsAt).Nanoseconds(); wallNs > 0 {
+			pct = (float64(curTotal-ps.lastCPUTotal) / float64(wallNs)) * 100.0
+		}
+	}
+
+	ps.lastCPUTotal = curTotal
+	ps.lastCPUSystem = curSys
+	ps.lastStatsAt = now
+	ps.lastCPUPercent = pct
+	ps.lastCPUCores = cores
+	ps.lastMemBytes = memUsage
+	ps.lastMemLimit = memLimit
+	ps.lastSampledAt = &now
+}
+
+// ensureStatsSeededLocked takes one non-blocking one-shot sample to seed
+// MemoryBytes/MemoryLimitBytes/CPUCores and baseline lastCPUTotal when stats
+// have never been sampled. Caller must hold ps.mu.
+func (m *SandboxManager) ensureStatsSeededLocked(ctx context.Context, ps *podState, cid string) {
+	if ps.lastStatsAt.IsZero() {
+		m.updateStatsLocked(ctx, ps, cid)
+	}
+}
+
+// resetStatsLocked clears cached container/per-process stats. Caller holds ps.mu.
+func resetStatsLocked(ps *podState) {
+	ps.lastStatsAt = time.Time{}
+	ps.lastCPUTotal = 0
+	ps.lastCPUSystem = 0
+	ps.lastCPUPercent = 0
+	ps.lastCPUCores = 0
+	ps.lastMemBytes = 0
+	ps.lastMemLimit = 0
+	ps.lastSampledAt = nil
+	ps.procSamples = map[string]procCPUSample{}
+}
+
+func (m *SandboxManager) reapedStatus(pod model.Pod) model.PodVMStatus {
+	image := pod.SandboxImage
+	if image == "" {
+		image = m.cfg.SandboxImage
+	}
+	return model.PodVMStatus{
+		PodID:         pod.ID,
+		PodSlug:       pod.Slug,
+		State:         "reaped",
+		ContainerName: containerName(pod.Slug),
+		Image:         image,
+	}
+}
+
+// procTopScript gathers rich per-process telemetry from /proc. It skips its own
+// shell ($$) so the probe never appears in `top`, and emits tab-separated rows:
+// pid, ppid, user, state, threads, utime, stime, starttime, rss_pages, uptime
+// (centiseconds), cmdline — plus "PROC\t<procID>\t<pid>" rows for tracked jobs.
+const procTopScript = `set -u
+uptime=$(awk '{printf "%.0f", $1 * 100}' /proc/uptime 2>/dev/null || echo 0)
+mypid=$$
+for pf in /workspace/.ratchet/procs/*.pid; do
+  [ -f "$pf" ] || continue
+  procid=${pf##*/}; procid=${procid%.pid}
+  jpid=$(cat "$pf" 2>/dev/null)
+  [ -n "$jpid" ] && printf 'PROC\t%s\t%s\n' "$procid" "$jpid"
+done
+for p in /proc/[0-9]*; do
+  pid=${p##*/}
+  [ "$pid" = "$mypid" ] && continue
+  stat=$(cat "$p/stat" 2>/dev/null) || continue
+  comm=$(printf '%s' "$stat" | awk '{s=$0; sub(/^[^(]*\(/,"",s); sub(/\)[^)]*$/,"",s); print s}')
+  rest=$(printf '%s' "$stat" | awk '{s=$0; sub(/^.*\)/,"",s); sub(/^ /,"",s); print s}')
+  read -r state ppid _ _ _ _ _ _ _ _ _ utime stime _ _ _ _ _ threads _ start _ rss <<< "$rest" || continue
+  [ -n "$state" ] || continue
+  uid=$(awk '/^Uid:/{print $2}' "$p/status" 2>/dev/null)
+  user=$(awk -F: -v u="$uid" '$3 == u {print $1}' /etc/passwd 2>/dev/null)
+  [ -n "$user" ] || user="uid-${uid:-?}"
+  cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+  [ -n "$cmd" ] || cmd="[$comm]"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$ppid" "$user" "$state" "$threads" "$utime" "$stime" "$start" "$rss" "$uptime" "$cmd"
+done`
+
+// parseProcTopOutput parses procTopScript output into ProcessInfo with
+// instantaneous per-process CPU deltas against ps.procSamples. Returns the
+// processes and a pid -> procID map for tracked background jobs.
+func parseProcTopOutput(out string, now time.Time, memLimit uint64, ps *podState) ([]model.ProcessInfo, map[int]string) {
+	pidToProc := map[int]string{}
+	var procs []model.ProcessInfo
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if parts[0] == "PROC" && len(parts) >= 3 {
+			if pid, err := strconv.Atoi(parts[2]); err == nil {
+				pidToProc[pid] = parts[1]
+			}
+			continue
+		}
+		if len(parts) < 11 {
+			continue
+		}
+		pid, _ := strconv.Atoi(parts[0])
+		ppid, _ := strconv.Atoi(parts[1])
+		threads, _ := strconv.Atoi(parts[4])
+		utime, _ := strconv.ParseUint(parts[5], 10, 64)
+		stime, _ := strconv.ParseUint(parts[6], 10, 64)
+		start, _ := strconv.ParseUint(parts[7], 10, 64)
+		rssPages, _ := strconv.ParseUint(parts[8], 10, 64)
+		uptimeTicks, _ := strconv.ParseUint(parts[9], 10, 64)
+
+		cpuSec := float64(utime+stime) / 100.0
+		elapsedSec := int64(0)
+		if uptimeTicks >= start {
+			elapsedSec = int64((uptimeTicks - start) / 100)
+		}
+		rssBytes := rssPages * 4096
+
+		key := fmt.Sprintf("%d:%d", pid, start)
+		cpuPct := 0.0
+		if prev, ok := ps.procSamples[key]; ok {
+			dt := now.Sub(prev.at).Seconds()
+			if dt >= 0.1 && cpuSec >= prev.cpuSec {
+				cpuPct = ((cpuSec - prev.cpuSec) / dt) * 100.0
+			} else {
+				cpuPct = (cpuSec / maxFloat(elapsedFloat(elapsedSec), 0.5)) * 100.0
+			}
+		} else {
+			cpuPct = (cpuSec / maxFloat(elapsedFloat(elapsedSec), 0.5)) * 100.0
+		}
+		ps.procSamples[key] = procCPUSample{cpuSec: cpuSec, at: now}
+
+		memPct := 0.0
+		if memLimit > 0 {
+			memPct = (float64(rssBytes) / float64(memLimit)) * 100.0
+		}
+		procs = append(procs, model.ProcessInfo{
+			PID:        pid,
+			PPID:       ppid,
+			User:       parts[2],
+			State:      parts[3],
+			Threads:    threads,
+			CPUPercent: cpuPct,
+			MemPercent: memPct,
+			RSSBytes:   rssBytes,
+			CPUTimeSec: cpuSec,
+			ElapsedSec: elapsedSec,
+			Command:    strings.TrimSpace(parts[10]),
+			Running:    true,
+		})
+	}
+	return procs, pidToProc
+}
+
+func elapsedFloat(sec int64) float64 { return float64(sec) }
+func maxFloat(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// sortProcesses orders user processes first (CPU desc, RSS desc, PID asc) and
+// init/anchor processes last. It returns the sorted slice and the user-process
+// count.
+func sortProcesses(procs []model.ProcessInfo) ([]model.ProcessInfo, int) {
+	var users, anchors []model.ProcessInfo
+	for _, p := range procs {
+		if p.PID == 1 || p.Command == "sleep infinity" {
+			anchors = append(anchors, p)
+		} else {
+			users = append(users, p)
+		}
+	}
+	sort.Slice(users, func(i, j int) bool {
+		if users[i].CPUPercent != users[j].CPUPercent {
+			return users[i].CPUPercent > users[j].CPUPercent
+		}
+		if users[i].RSSBytes != users[j].RSSBytes {
+			return users[i].RSSBytes > users[j].RSSBytes
+		}
+		return users[i].PID < users[j].PID
+	})
+	sort.Slice(anchors, func(i, j int) bool { return anchors[i].PID < anchors[j].PID })
+	return append(users, anchors...), len(users)
+}
+
+// PodTop gathers fresh container + per-process telemetry without booting a
+// reaped container.
+func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	if errors.Is(err, ErrNotFound) {
+		return m.reapedStatus(pod), nil
+	}
+	if err != nil {
+		return model.PodVMStatus{}, err
+	}
+	if !insp.State.Running {
+		return m.reapedStatus(pod), nil
+	}
+
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.pod = pod
+	ps.containerID = insp.ID
+
+	m.updateStatsLocked(ctx, ps, insp.ID)
+	now := time.Now()
+
+	var procs []model.ProcessInfo
+	pidToProc := map[int]string{}
+	stdout, _, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"bash", "-c", procTopScript},
+	}, false)
+	if err == nil && code == 0 {
+		procs, pidToProc = parseProcTopOutput(stdout, now, ps.lastMemLimit, ps)
+	}
+	if len(procs) == 0 {
+		// Graceful fallback (e.g. tests without a /proc emulation).
+		if top, terr := m.docker.ContainerTop(ctx, insp.ID); terr == nil {
+			procs = processesFromTop(top)
+		}
+	}
+
+	for i := range procs {
+		if procID, ok := pidToProc[procs[i].PID]; ok {
+			if j, ok := ps.jobs[procID]; ok && j.FinishedAt == nil {
+				procs[i].ProcID = j.ProcID
+				procs[i].BotID = j.BotID
+				procs[i].LogPath = j.LogPath
+				procs[i].StartedAt = j.StartedAt
+			}
+		}
+	}
+	procs, userProcs := sortProcesses(procs)
+
+	st := model.PodVMStatus{
+		PodID:            pod.ID,
+		PodSlug:          pod.Slug,
+		State:            "active",
+		ContainerName:    containerName(pod.Slug),
+		ContainerID:      insp.ID,
+		Image:            m.sandboxImage(pod),
+		ActiveTurns:      ps.activeTurns,
+		UserProcs:        userProcs,
+		CPUPercent:       ps.lastCPUPercent,
+		CPUCores:         ps.lastCPUCores,
+		MemoryBytes:      ps.lastMemBytes,
+		MemoryLimitBytes: ps.lastMemLimit,
+		Processes:        procs,
+		SampledAt:        ps.lastSampledAt,
+	}
+	if ps.activeTurns > 0 || userProcs > 0 {
+		ps.idleSince = nil
+	} else if ps.idleSince == nil {
+		t := time.Now()
+		ps.idleSince = &t
+		st.State = "idle_grace"
+	} else {
+		st.State = "idle_grace"
+	}
+	st.IdleSince = ps.idleSince
 	return st, nil
+}
+
+// sandboxImage returns the pod's sandbox image with the manager default fallback.
+func (m *SandboxManager) sandboxImage(pod model.Pod) string {
+	if pod.SandboxImage != "" {
+		return pod.SandboxImage
+	}
+	return m.cfg.SandboxImage
+}
+
+// normalizeSignal maps a user signal name to a kill(1) signal name.
+func normalizeSignal(signal string) (string, error) {
+	s := strings.ToUpper(strings.TrimSpace(signal))
+	if s == "" {
+		return "TERM", nil
+	}
+	s = strings.TrimPrefix(s, "SIG")
+	switch s {
+	case "TERM", "KILL", "INT", "HUP":
+		return s, nil
+	default:
+		return "", fmt.Errorf("sandbox: unsupported signal %q", signal)
+	}
+}
+
+// KillPodPID signals a single process (or its process group) inside a running
+// container, guarding the `sleep infinity` anchor.
+func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int, signal string) error {
+	if pid <= 1 {
+		return fmt.Errorf("sandbox: cannot kill pid %d (pid must be > 1)", pid)
+	}
+	sig, err := normalizeSignal(signal)
+	if err != nil {
+		return err
+	}
+
+	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	if errors.Is(err, ErrNotFound) {
+		return errors.New("sandbox: pod container is not running")
+	}
+	if err != nil {
+		return err
+	}
+	if !insp.State.Running {
+		return errors.New("sandbox: pod container is not running")
+	}
+
+	script := fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null); case "$c" in "sleep infinity"|"sleep infinity "*) echo "cannot kill anchor sleep infinity" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
+	_, stderr, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"sh", "-c", script},
+	}, false)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("sandbox: kill pid %d failed: %s", pid, strings.TrimSpace(stderr))
+	}
+	return nil
 }
 
 // ResetPodVM removes the stateless container, preserving the workspace volume.
@@ -833,6 +1251,7 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	}
 	ps.containerID = ""
 	ps.idleSince = nil
+	resetStatsLocked(ps)
 	for _, j := range ps.jobs {
 		if j.FinishedAt == nil {
 			code := 137
@@ -841,6 +1260,7 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 			j.FinishedAt = &now
 		}
 	}
+	m.fireVMStatus(m.reapedStatus(pod))
 	return nil
 }
 
@@ -862,6 +1282,7 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	ps.containerID = ""
 	ps.idleSince = nil
 	ps.jobs = map[string]*bgJob{}
+	resetStatsLocked(ps)
 	return nil
 }
 
@@ -897,6 +1318,23 @@ func (m *SandboxManager) fireExit(n model.ProcessExitNotice) {
 	}
 }
 
+// SetVMStatusCallback registers a callback for live pod_vm_status updates
+// (fired every 2s while a Pod is active/idle_grace, and on boot/reset/reap).
+func (m *SandboxManager) SetVMStatusCallback(fn func(model.PodVMStatus)) {
+	m.vmCbMu.Lock()
+	m.vmCb = fn
+	m.vmCbMu.Unlock()
+}
+
+func (m *SandboxManager) fireVMStatus(st model.PodVMStatus) {
+	m.vmCbMu.RLock()
+	cb := m.vmCb
+	m.vmCbMu.RUnlock()
+	if cb != nil {
+		cb(st)
+	}
+}
+
 // StartReaper launches the background job monitor and per-pod reaper loops.
 func (m *SandboxManager) StartReaper(ctx context.Context) {
 	m.reapOnce.Do(func() {
@@ -911,8 +1349,10 @@ func (m *SandboxManager) reaperLoop(ctx context.Context) {
 	}
 	reapT := time.NewTicker(reapInterval)
 	monT := time.NewTicker(time.Second)
+	statsT := time.NewTicker(2 * time.Second)
 	defer reapT.Stop()
 	defer monT.Stop()
+	defer statsT.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -921,7 +1361,39 @@ func (m *SandboxManager) reaperLoop(ctx context.Context) {
 			m.monitorPass(ctx)
 		case <-reapT.C:
 			m.reapPass(ctx)
+		case <-statsT.C:
+			m.statsPass(ctx)
 		}
+	}
+}
+
+// statsPass samples live container stats for known pods and broadcasts
+// pod_vm_status every 2 seconds while a Pod is active or idle_grace.
+func (m *SandboxManager) statsPass(ctx context.Context) {
+	m.mu.Lock()
+	states := make([]*podState, 0, len(m.pods))
+	for _, ps := range m.pods {
+		states = append(states, ps)
+	}
+	m.mu.Unlock()
+
+	for _, ps := range states {
+		ps.mu.Lock()
+		if ps.containerID == "" && ps.activeTurns == 0 {
+			ps.mu.Unlock()
+			continue
+		}
+		pod := ps.pod
+		cid := ps.containerID
+		if cid != "" {
+			if insp, err := m.docker.InspectContainer(ctx, cid); err == nil && insp.State.Running {
+				st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, true)
+				ps.mu.Unlock()
+				m.fireVMStatus(st)
+				continue
+			}
+		}
+		ps.mu.Unlock()
 	}
 }
 
@@ -1003,6 +1475,8 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 		if errors.Is(err, ErrNotFound) {
 			ps.containerID = ""
 			ps.idleSince = nil
+			resetStatsLocked(ps)
+			m.fireVMStatus(m.reapedStatus(ps.pod))
 		}
 		return
 	}
@@ -1024,6 +1498,8 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 		_ = m.docker.RemoveContainer(ctx, cid, true)
 		ps.containerID = ""
 		ps.idleSince = nil
+		resetStatsLocked(ps)
+		m.fireVMStatus(m.reapedStatus(ps.pod))
 	}
 }
 

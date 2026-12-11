@@ -317,6 +317,10 @@ ask_var "RATCHET_LLM_DEFAULT_MODEL" \
     "Default LLM model identifier" \
     "Qwen4-35B-A3B"
 
+ask_var "RATCHET_LLM_VISION_MODEL" \
+    "Optional multimodal vision model identifier (leave empty to use RATCHET_LLM_DEFAULT_MODEL)" \
+    ""
+
 ask_var "RATCHET_ENABLE_TRANSCRIBE" \
     "Deploy Cohere Transcribe 2.0 voice STT service with 'just install'? (false / true for NVIDIA CDI GPU / cpu)" \
     "false"

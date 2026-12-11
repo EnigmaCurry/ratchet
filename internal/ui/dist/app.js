@@ -97,6 +97,7 @@ const state = {
   composerDrafts: new Map(), // botId -> draft text (persisted across re-renders)
   pendingAttachments: new Map(), // botId -> Array<UploadMediaResponse>
   openGroups: new Set(), // activity-strip keys kept expanded
+  tallGroups: new Set(), // activity strips with the height cap removed
   interviewDrafts: new Map(), // interviewId -> draft state
   mermaidCache: new Map(), // source -> renderedSVG (or sentinel on failure)
   mermaidInflight: new Map(), // source -> in-flight render Promise
@@ -204,6 +205,28 @@ function fmtDate(iso) {
   const d = new Date(iso);
   if (isNaN(d)) return String(iso);
   return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+// Human-friendly CPU percentage (drops trailing noise below 10%).
+function fmtCPU(pct) {
+  if (pct == null || isNaN(pct)) return "0%";
+  if (pct >= 10) return Math.round(pct) + "%";
+  if (pct >= 0.1) return pct.toFixed(1) + "%";
+  return "0%";
+}
+
+// Human-friendly byte count (B / KB / MB / GB / TB).
+function fmtBytes(b) {
+  if (b == null || isNaN(b) || b < 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = b;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  const rounded = v >= 100 ? Math.round(v) : v >= 10 ? Math.round(v * 10) / 10 : Math.round(v * 100) / 100;
+  return `${rounded} ${units[i]}`;
 }
 function objToKV(obj) {
   return Object.entries(obj || {})
@@ -657,12 +680,28 @@ function toggleSidebar() {
   setSidebarCollapsed(!sidebarCollapsed());
 }
 
-function vmPill(vm) {
+function vmPill(vm, podId) {
   const s = (vm && vm.state) || "reaped";
-  if (s === "active") return `<span class="pill active">VM: Active · ${vm.user_procs ?? 0} proc</span>`;
-  if (s === "booting") return `<span class="pill booting">VM: Booting</span>`;
-  if (s === "idle_grace") return `<span class="pill idle">VM: Idle grace</span>`;
-  return `<span class="pill reaped">VM: Reaped</span>`;
+  const cpu = vm ? vm.cpu_percent : null;
+  const hot = (cpu || 0) >= 80;
+  const memStr = `${fmtBytes(vm && vm.memory_bytes)} / ${fmtBytes(vm && vm.memory_limit_bytes)}`;
+  const tip = `State: ${s}\nCPU: ${fmtCPU(cpu)}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
+  let label;
+  let cls;
+  if (s === "active") {
+    label = `VM: ${fmtCPU(cpu)} · ${(vm && vm.user_procs) ?? 0} proc`;
+    cls = `active${hot ? " hot" : ""}`;
+  } else if (s === "idle_grace") {
+    label = `VM: Idle · ${fmtCPU(cpu)}`;
+    cls = "idle";
+  } else if (s === "booting") {
+    label = "VM: Booting";
+    cls = "booting";
+  } else {
+    label = "VM: Reaped";
+    cls = "reaped";
+  }
+  return `<button type="button" class="pill vm-pill ${cls}" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}">${esc(label)}</button>`;
 }
 
 function activityLabel(s) {
@@ -702,7 +741,7 @@ function renderPodSection(pod) {
       <div class="pod-row ${open ? "open" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
         <span class="pod-name">${esc(pod.display_name || pod.slug)}<span class="slug">${esc(pod.slug)}</span></span>
-        <span class="pod-pills">${vmPill(vm)}${priv}${restart}
+        <span class="pod-pills">${vmPill(vm, pod.id)}${priv}${restart}
           <button class="icon-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings">⚙</button>
         </span>
       </div>
@@ -738,7 +777,7 @@ function buildTimelineItems(thread) {
   let pendingSteps = [];
   const flush = () => {
     if (pendingSteps.length) {
-      items.push({ kind: "activity", key: pendingSteps[pendingSteps.length - 1].msg.seq, steps: pendingSteps });
+      items.push({ kind: "activity", key: pendingSteps[0].msg.seq, steps: pendingSteps });
       pendingSteps = [];
     }
   };
@@ -767,39 +806,150 @@ function stepKindLabels(msg) {
 }
 
 function renderActivityStrip(steps, opts = {}) {
-  const key = "act-" + steps[steps.length - 1].msg.seq;
+  const firstSeq = steps[0].msg.seq;
+  const key = "act-" + firstSeq; // stable across streaming additions
   const open = state.openGroups.has(key);
+  const tall = state.tallGroups.has(key);
+  const entries = buildPairedSteps(steps);
   const kinds = [...new Set(steps.flatMap((s) => stepKindLabels(s.msg)).filter(Boolean))];
   const label = kinds.length ? kinds.join(" · ") : "steps";
-  const count = steps.length;
+  const count = entries.length;
+  const tallBtn = open
+    ? `<button type="button" class="activity-tall-btn" data-action="toggle-activity-tall" data-key="${escAttr(key)}" title="${tall ? "Collapse to normal height" : "Expand all steps"}">${tall ? "⊟" : "⊞"}</button>`
+    : "";
   return `
-    <div class="activity-strip ${opts.inFlight ? "in-flight" : ""} ${open ? "open" : ""}">
+    <div class="activity-strip ${opts.inFlight ? "in-flight" : ""} ${open ? "open" : ""} ${tall ? "tall" : ""}">
       <div class="activity-strip-head" data-action="toggle-activity" data-key="${escAttr(key)}">
         <span class="activity-count">⚡ ${count} step${count === 1 ? "" : "s"}</span>
         <span class="activity-kinds">${esc(label)}</span>
+        ${tallBtn}
         <span class="activity-chev">${open ? "▾" : "▸"}</span>
       </div>
-      ${open ? `<div class="activity-strip-body">${renderActivityStepDetails(steps)}</div>` : ""}
+      ${open ? `<div class="activity-strip-body" data-strip-key="${escAttr(key)}">${renderActivityStepDetails(steps, entries)}</div>` : ""}
     </div>`;
 }
 
-function renderActivityStepDetails(steps) {
-  return steps
-    .map((s) => {
-      const m = s.msg;
-      if (m.role === "tool") {
-        return `<div class="activity-step"><div class="activity-step-head">↩ Tool result</div><div class="activity-step-body mono">${esc(m.content)}</div></div>`;
+function toolIcon(name) {
+  const n = name || "";
+  if (n === "bash") return "⚙️";
+  if (/read/.test(n)) return "📄";
+  if (/write|edit/.test(n)) return "✏️";
+  if (/search/.test(n)) return "🔎";
+  if (/fetch|web/.test(n)) return "🌐";
+  if (/question|interview/.test(n)) return "💬";
+  return "🔧";
+}
+
+// A concise one-line preview for a tool call (e.g. "bash — python3 check.py").
+function toolSummary(name, args) {
+  let a = {};
+  try {
+    a = JSON.parse(args || "{}") || {};
+  } catch {
+    a = {};
+  }
+  const n = name || "tool";
+  const first = (v) => (typeof v === "string" ? v : Array.isArray(v) && v.length ? v[0] : "");
+  switch (n) {
+    case "bash":
+      return a.command ? `bash — ${String(a.command).slice(0, 60)}` : "bash";
+    case "write_file":
+    case "write":
+      return a.path || a.file_path ? `write_file — ${String(a.path || a.file_path).slice(0, 60)}` : "write_file";
+    case "edit_file":
+    case "edit":
+      return a.path || a.file_path ? `edit_file — ${String(a.path || a.file_path).slice(0, 60)}` : "edit_file";
+    case "read_file":
+    case "read":
+      return a.path || a.file_path ? `read_file — ${String(a.path || a.file_path).slice(0, 60)}` : "read_file";
+    case "web_search":
+    case "search": {
+      const q = first(a.queries) || first(a.query) || a.query;
+      return q ? `web_search — "${String(q).slice(0, 60)}"` : "web_search";
+    }
+    case "web_fetch":
+    case "fetch":
+      return a.url ? `web_fetch — ${String(a.url).slice(0, 60)}` : "web_fetch";
+    case "ask_questions":
+    case "interview":
+      return "ask_questions — interview prompt";
+    default: {
+      const val = Object.values(a).find((v) => typeof v === "string" && v !== "");
+      return val ? `${n} — ${String(val).slice(0, 60)}` : n;
+    }
+  }
+}
+
+// Pair assistant tool_calls with their tool_result messages into numbered steps.
+function buildPairedSteps(steps) {
+  const resultMap = new Map();
+  for (const s of steps) {
+    const m = s.msg;
+    if (m.role === "tool" && m.tool_call_id) resultMap.set(m.tool_call_id, m.content);
+  }
+  const entries = [];
+  const consumed = new Set();
+  let idx = 0;
+  for (const s of steps) {
+    const m = s.msg;
+    if (m.role === "assistant") {
+      if (m.reasoning_content) {
+        entries.push({ index: ++idx, kind: "thought", text: m.reasoning_content });
       }
-      const thinking = m.reasoning_content
-        ? `<div class="activity-step"><div class="activity-step-head">💭 Thought</div><div class="activity-step-body">${esc(m.reasoning_content)}</div></div>`
-        : "";
-      const calls = (m.tool_calls || [])
-        .map(
-          (tc) => `<div class="activity-step"><div class="activity-step-head">🔧 ${esc((tc.function && tc.function.name) || "tool")}</div><div class="activity-step-body mono">${esc(prettyArgs(tc.function && tc.function.arguments))}</div></div>`
-        )
-        .join("");
-      return thinking + calls;
-    })
+      for (const tc of m.tool_calls || []) {
+        const id = tc.id || tc.tool_call_id;
+        const name = (tc.function && tc.function.name) || tc.type || "tool";
+        const argsText = prettyArgs(tc.function && tc.function.arguments);
+        const hasResult = id != null && resultMap.has(id);
+        if (id != null) consumed.add(id);
+        entries.push({
+          index: ++idx,
+          kind: "tool",
+          id,
+          toolName: name,
+          argsText,
+          summary: toolSummary(name, tc.function && tc.function.arguments),
+          resultText: hasResult ? resultMap.get(id) : "",
+          pending: !hasResult,
+        });
+      }
+    } else if (m.role === "tool") {
+      if (m.tool_call_id && consumed.has(m.tool_call_id)) continue; // already paired
+      entries.push({ index: ++idx, kind: "orphan", text: m.content, toolCallId: m.tool_call_id });
+    }
+  }
+  return entries;
+}
+
+function renderPairedStepHeader(e) {
+  if (e.kind === "thought") return `<div class="activity-step-head thought">💭 Thought</div>`;
+  if (e.kind === "orphan") return `<div class="activity-step-head">↩ Tool result</div>`;
+  const status = e.pending
+    ? `<span class="step-status running">⏳ running…</span>`
+    : `<span class="step-status done">✓</span>`;
+  return `<div class="activity-step-head">#${e.index} ${esc(toolIcon(e.toolName) + " " + e.summary)}${status}</div>`;
+}
+
+function renderPairedStepBody(e) {
+  if (e.kind === "thought") return `<div class="activity-step-body">${esc(e.text)}</div>`;
+  if (e.kind === "orphan") return `<div class="activity-step-body mono">${esc(e.text)}</div>`;
+  let html = "";
+  if (e.argsText) html += `<div class="activity-step-subhead">Args</div><div class="activity-step-body mono">${esc(e.argsText)}</div>`;
+  if (e.pending) html += `<div class="activity-step-body pending">…</div>`;
+  else if (e.resultText) html += `<div class="activity-step-subhead">Result</div><div class="activity-step-body mono result">${esc(e.resultText)}</div>`;
+  return html;
+}
+
+function renderActivityStepDetails(steps, prebuiltEntries) {
+  const entries = prebuiltEntries || buildPairedSteps(steps);
+  return entries
+    .map(
+      (e) => `
+    <div class="activity-step ${e.pending ? "pending" : ""}">
+      ${renderPairedStepHeader(e)}
+      ${renderPairedStepBody(e)}
+    </div>`
+    )
     .join("");
 }
 
@@ -1028,14 +1178,38 @@ function scrollToLatest() {
   }
 }
 
+function snapshotActivityScroll(root) {
+  const snap = {};
+  root.querySelectorAll(".activity-strip-body[data-strip-key]").forEach((el) => {
+    snap[el.dataset.stripKey] = {
+      scrollTop: el.scrollTop,
+      atBottom: el.scrollHeight - el.scrollTop - el.clientHeight < 32,
+    };
+  });
+  return snap;
+}
+
+function restoreActivityScroll(root, snap) {
+  root.querySelectorAll(".activity-strip-body[data-strip-key]").forEach((el) => {
+    const s = snap[el.dataset.stripKey];
+    if (!s) return;
+    const strip = el.closest(".activity-strip");
+    const inFlight = strip && strip.classList.contains("in-flight");
+    if (s.atBottom && inFlight) el.scrollTop = el.scrollHeight;
+    else el.scrollTop = s.scrollTop;
+  });
+}
+
 function updateThreadTimeline(bot, pod, opts = {}) {
   const scrollEl = $("#thread-scroll");
   if (!scrollEl) return;
   const nearBottom = isNearBottom(scrollEl);
   const prevScroll = scrollEl.scrollTop;
+  const activitySnap = snapshotActivityScroll(scrollEl);
   scrollEl.innerHTML = renderTimeline(bot, getThread(bot.id), pod);
   hydrateVisuals(scrollEl, pod);
   wireInterviews(scrollEl);
+  restoreActivityScroll(scrollEl, activitySnap);
   if (opts.scroll === "bottom") {
     if (nearBottom) scrollEl.scrollTop = scrollEl.scrollHeight;
     else showLatestPill(true);
@@ -1325,13 +1499,29 @@ const voice = {
   audioCtx: null,
   analyser: null,
   source: null,
+  processorNode: null,
+  silentGain: null,
   rafId: null,
   timerId: null,
+  streamTimerId: null,
   startedAt: 0,
   target: null, // {kind:"composer", botId} | {kind:"interview-other", interviewId, qid} | {kind:"interview-notes", interviewId}
   cancelled: false,
   transcriptMode: "clean",
   language: "",
+  // Live streaming dictation state
+  sessionId: 0,
+  pcmChunks: [], // []Float32Array, 16 kHz mono
+  totalSamples: 0,
+  windowStartSample: 0,
+  lastSentSample: 0,
+  speechSamplesInWindow: 0,
+  lastSpeechAt: 0,
+  committedText: "",
+  partialText: "",
+  inflight: false,
+  inflightPromise: null,
+  anchor: null, // {kind, findInput, start, end, needsSpace, botId}
 };
 
 function sttEnabled() {
@@ -1375,6 +1565,27 @@ function stopVoiceStreams() {
     clearInterval(voice.timerId);
     voice.timerId = null;
   }
+  if (voice.streamTimerId) {
+    clearInterval(voice.streamTimerId);
+    voice.streamTimerId = null;
+  }
+  if (voice.processorNode) {
+    try {
+      voice.processorNode.disconnect();
+    } catch {
+      /* no-op */
+    }
+    voice.processorNode.onaudioprocess = null;
+    voice.processorNode = null;
+  }
+  if (voice.silentGain) {
+    try {
+      voice.silentGain.disconnect();
+    } catch {
+      /* no-op */
+    }
+    voice.silentGain = null;
+  }
   if (voice.audioCtx) {
     try {
       voice.audioCtx.close();
@@ -1391,6 +1602,17 @@ function voiceReset() {
   stopVoiceStreams();
   voice.chunks = [];
   voice.recorder = null;
+  voice.pcmChunks = [];
+  voice.totalSamples = 0;
+  voice.windowStartSample = 0;
+  voice.lastSentSample = 0;
+  voice.speechSamplesInWindow = 0;
+  voice.lastSpeechAt = 0;
+  voice.committedText = "";
+  voice.partialText = "";
+  voice.inflight = false;
+  voice.inflightPromise = null;
+  voice.anchor = null;
   voice.state = "idle";
   voice.target = null;
   voice.cancelled = false;
@@ -1403,11 +1625,14 @@ function renderVoiceBar() {
     const bars = Array.from({ length: 16 }, () => '<span class="voice-bar"></span>').join("");
     return `
       <div class="voice-bar-card recording">
-        <span class="voice-rec-dot"></span>
-        <span class="voice-elapsed" id="voice-elapsed">0:00</span>
-        <div class="voice-meter">${bars}</div>
-        <button type="button" class="btn ghost small" data-action="voice-cancel">Cancel</button>
-        <button type="button" class="btn primary small" data-action="voice-done">${doneLabel}</button>
+        <div class="voice-rec-row">
+          <span class="voice-rec-dot"></span>
+          <span class="voice-elapsed" id="voice-elapsed">0:00</span>
+          <div class="voice-meter">${bars}</div>
+          <button type="button" class="btn ghost small" data-action="voice-cancel">Cancel</button>
+          <button type="button" class="btn primary small" data-action="voice-done">${doneLabel}</button>
+        </div>
+        <div class="voice-live-preview" id="voice-live-preview">Listening — speak to see live words…</div>
       </div>`;
   }
   if (voice.state === "transcribing") {
@@ -1463,8 +1688,20 @@ async function startVoice(target) {
   }
   voice.target = target;
   voice.chunks = [];
+  voice.pcmChunks = [];
+  voice.totalSamples = 0;
+  voice.windowStartSample = 0;
+  voice.lastSentSample = 0;
+  voice.speechSamplesInWindow = 0;
+  voice.lastSpeechAt = 0;
+  voice.committedText = "";
+  voice.partialText = "";
+  voice.inflight = false;
+  voice.inflightPromise = null;
+  voice.sessionId += 1;
   voice.cancelled = false;
   voice.state = "requesting";
+  setupVoiceAnchor(target);
   renderVoiceUI();
 
   let stream;
@@ -1500,7 +1737,6 @@ async function startVoice(target) {
   rec.ondataavailable = (e) => {
     if (e.data && e.data.size) voice.chunks.push(e.data);
   };
-  rec.onstop = onRecordingStopped;
 
   try {
     voice.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -1508,10 +1744,21 @@ async function startVoice(target) {
     voice.analyser.fftSize = 256;
     voice.source = voice.audioCtx.createMediaStreamSource(stream);
     voice.source.connect(voice.analyser);
+    // Capture 16 kHz mono PCM via a ScriptProcessor routed through a silent
+    // GainNode so every browser pumps onaudioprocess without speaker feedback.
+    voice.processorNode = voice.audioCtx.createScriptProcessor(4096, 1, 1);
+    voice.processorNode.onaudioprocess = onAudioProcess;
+    voice.silentGain = voice.audioCtx.createGain();
+    voice.silentGain.gain.value = 0;
+    voice.source.connect(voice.processorNode);
+    voice.processorNode.connect(voice.silentGain);
+    voice.silentGain.connect(voice.audioCtx.destination);
   } catch {
     voice.audioCtx = null;
     voice.analyser = null;
     voice.source = null;
+    voice.processorNode = null;
+    voice.silentGain = null;
   }
 
   try {
@@ -1527,56 +1774,285 @@ async function startVoice(target) {
   renderVoiceUI();
   startVoiceTimer();
   startVoiceMeter();
+  voice.streamTimerId = setInterval(voiceStreamTick, 750);
 }
 
-function finishVoice(transcribe) {
+async function finishVoice(transcribe) {
   if (voice.state === "requesting") {
     // getUserMedia is still pending: flag the cancel and let it clean up on resolve.
     voice.cancelled = true;
     return;
   }
   if (voice.state !== "recording") return;
-  const rec = voice.recorder;
-  voice.cancelled = !transcribe;
-  stopVoiceStreams();
-  if (rec && rec.state !== "inactive") {
-    rec.stop();
-    if (transcribe) {
-      voice.state = "transcribing";
-      renderVoiceUI();
-    }
-  } else {
-    voiceReset();
-  }
-}
 
-function onRecordingStopped() {
-  const chunks = voice.chunks;
-  if (voice.cancelled) {
+  if (!transcribe) {
+    // Cancel: invalidate in-flight requests, tear down, remove any live preview.
+    voice.cancelled = true;
+    voice.sessionId += 1;
+    if (voice.recorder && voice.recorder.state !== "inactive") {
+      try {
+        voice.recorder.stop();
+      } catch {
+        /* no-op */
+      }
+    }
+    stopVoiceStreams();
+    applyLiveVoiceText("");
     voiceReset();
     return;
   }
-  const blob = new Blob(chunks, { type: voice.mimeType || "audio/webm" });
-  const ext = voice.ext;
-  const target = voice.target;
+
+  // Done: stop capture, finish the streaming transcript, fall back to blob if needed.
+  const rec = voice.recorder;
+  voice.cancelled = false;
   voice.state = "transcribing";
   renderVoiceUI();
-  transcribeBlob(blob, ext)
-    .then((text) => {
+
+  // Grab the MediaRecorder blob (fallback when no PCM was captured).
+  const blobPromise = new Promise((resolve) => {
+    const make = () => new Blob(voice.chunks, { type: voice.mimeType || "audio/webm" });
+    if (!rec || rec.state === "inactive") {
+      resolve(make());
+      return;
+    }
+    rec.onstop = () => resolve(make());
+    try {
+      rec.stop();
+    } catch {
+      resolve(make());
+    }
+  });
+
+  stopVoiceStreams();
+
+  if (voice.inflightPromise) {
+    try {
+      await voice.inflightPromise;
+    } catch {
+      /* no-op */
+    }
+  }
+
+  const target = voice.target;
+  if (voice.totalSamples > 0) {
+    let finalText = "";
+    const remaining = voice.totalSamples - voice.windowStartSample;
+    if (remaining >= 3200 && voice.speechSamplesInWindow >= 1600) {
+      try {
+        const blob = encodeWAV16k(voice.windowStartSample, voice.totalSamples);
+        let language = voice.language;
+        if (!language && remaining < 72000) language = shortClipLanguage();
+        const text = await postTranscribe(blob, "speech.wav", language, voice.transcriptMode);
+        const t = String(text || "").trim();
+        if (t) voice.committedText = [voice.committedText, t].filter(Boolean).join(" ");
+        voice.partialText = "";
+      } catch {
+        /* fall back to committed + partial */
+      }
+    }
+    finalText = [voice.committedText, voice.partialText].filter(Boolean).join(" ").trim();
+    applyLiveVoiceText(finalText || "");
+    if (!finalText) toast("No speech detected");
+    else if (voiceAutoSend() && target && target.kind === "composer") submitComposer();
+    voiceReset();
+  } else {
+    // No PCM captured (Web Audio unavailable): use the MediaRecorder blob.
+    try {
+      const blob = await blobPromise;
+      const text = await transcribeBlob(blob, voice.ext);
       voiceReset();
       if (text) handleTranscribedText(text, target);
-    })
-    .catch((e) => {
+    } catch (e) {
       voiceReset();
       toast(e.message, "error");
-    });
+    }
+  }
 }
 
-async function transcribeBlob(blob, ext) {
+function setupVoiceAnchor(target) {
+  const kind = (target && target.kind) || "composer";
+  let findInput;
+  if (kind === "interview-other") {
+    findInput = () => document.querySelector(`[data-other-input="${target.qid}"]`);
+  } else if (kind === "interview-notes") {
+    findInput = () => document.querySelector("[data-notes-input]");
+  } else {
+    findInput = () => $("#composer-input");
+  }
+  const input = findInput();
+  const start = input ? (input.selectionStart ?? input.value.length) : 0;
+  const end = input ? (input.selectionEnd ?? input.value.length) : 0;
+  const before = input ? input.value.slice(0, start) : "";
+  voice.anchor = {
+    kind,
+    findInput,
+    start,
+    end,
+    needsSpace: start > 0 && !/\s$/.test(before),
+    botId: (target && target.botId) || (selectedBot() && selectedBot().id),
+  };
+}
+
+function applyLiveVoiceText(liveText) {
+  const a = voice.anchor;
+  if (!a) return;
+  const input = a.findInput ? a.findInput() : null;
+  if (!input) {
+    updateVoiceLivePreview(liveText);
+    return;
+  }
+  const insert = liveText ? (a.needsSpace ? " " + liveText : liveText) : "";
+  const before = input.value.slice(0, a.start);
+  const after = input.value.slice(a.end);
+  input.value = before + insert + after;
+  a.end = a.start + insert.length;
+  try {
+    input.setSelectionRange(a.end, a.end);
+  } catch {
+    /* no-op for non-text inputs */
+  }
+  if (a.kind === "composer" && a.botId) state.composerDrafts.set(a.botId, input.value);
+  else input.dispatchEvent(new Event("input", { bubbles: true }));
+  if (input.tagName === "TEXTAREA") autosize(input);
+  updateVoiceLivePreview(liveText);
+}
+
+function updateVoiceLivePreview(text) {
+  const el = $("#voice-live-preview");
+  if (!el) return;
+  if (text) {
+    el.textContent = text;
+    el.classList.add("has-text");
+  } else {
+    el.textContent = "Listening — speak to see live words…";
+    el.classList.remove("has-text");
+  }
+}
+
+function downsampleTo16k(input, sampleRate) {
+  const ratio = (sampleRate || 48000) / 16000;
+  if (ratio <= 1) return input;
+  const outLen = Math.floor(input.length / ratio);
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const src = i * ratio;
+    const i0 = Math.floor(src);
+    const i1 = Math.min(i0 + 1, input.length - 1);
+    const frac = src - i0;
+    out[i] = input[i0] * (1 - frac) + input[i1] * frac;
+  }
+  return out;
+}
+
+function onAudioProcess(e) {
+  if (voice.state !== "recording") return;
+  const input = e.inputBuffer.getChannelData(0);
+  if (!input || !input.length) return;
+  const sampleRate = voice.audioCtx ? voice.audioCtx.sampleRate : 48000;
+  const down = downsampleTo16k(input, sampleRate);
+  voice.pcmChunks.push(down);
+  voice.totalSamples += down.length;
+  let sum = 0;
+  for (let i = 0; i < down.length; i++) sum += down[i] * down[i];
+  const rms = Math.sqrt(sum / down.length);
+  if (rms > 0.012) {
+    voice.lastSpeechAt = Date.now();
+    voice.speechSamplesInWindow += down.length;
+  }
+}
+
+function encodeWAV16k(startIdx, endIdx) {
+  const length = Math.max(0, endIdx - startIdx);
+  const buffer = new ArrayBuffer(44 + length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (off, s) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + length * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, 16000, true);
+  view.setUint32(28, 32000, true); // byte rate = 16000 * 2
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  writeStr(36, "data");
+  view.setUint32(40, length * 2, true);
+  let off = 44;
+  let cursor = 0;
+  for (const chunk of voice.pcmChunks) {
+    const chunkEnd = cursor + chunk.length;
+    if (chunkEnd <= startIdx) {
+      cursor = chunkEnd;
+      continue;
+    }
+    if (cursor >= endIdx) break;
+    const from = Math.max(0, startIdx - cursor);
+    const to = Math.min(chunk.length, endIdx - cursor);
+    for (let j = from; j < to; j++) {
+      const s = Math.max(-1, Math.min(1, chunk[j]));
+      view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      off += 2;
+    }
+    cursor = chunkEnd;
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+function shortClipLanguage() {
+  const navLang = ((navigator.language || "en").split("-")[0] || "").toLowerCase();
+  const supported = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
+  return supported.includes(navLang) ? navLang : "";
+}
+
+function voiceStreamTick() {
+  if (voice.state !== "recording" || voice.inflight) return;
+  const winLen = voice.totalSamples - voice.windowStartSample;
+  const newSamples = voice.totalSamples - voice.lastSentSample;
+  if (winLen < 8000 || newSamples < 4000 || voice.speechSamplesInWindow < 2400) return;
+
+  const shouldCommit = (winLen >= 48000 && Date.now() - voice.lastSpeechAt >= 900) || winLen >= 352000;
+  const reqStart = voice.windowStartSample;
+  const reqEnd = voice.totalSamples;
+  const sess = voice.sessionId;
+
+  let language = voice.language;
+  if (!language && reqEnd - reqStart < 72000) language = shortClipLanguage();
+
+  voice.inflight = true;
+  voice.inflightPromise = (async () => {
+    try {
+      const blob = encodeWAV16k(reqStart, reqEnd);
+      const text = await postTranscribe(blob, "speech.wav", language, voice.transcriptMode);
+      if (voice.sessionId !== sess || voice.cancelled) return;
+      const trimmed = String(text || "").trim();
+      if (shouldCommit && voice.windowStartSample === reqStart) {
+        if (trimmed) voice.committedText = [voice.committedText, trimmed].filter(Boolean).join(" ");
+        voice.partialText = "";
+        voice.windowStartSample = reqEnd;
+        voice.speechSamplesInWindow = 0;
+      } else if (voice.windowStartSample === reqStart) {
+        voice.partialText = trimmed;
+      }
+      applyLiveVoiceText([voice.committedText, voice.partialText].filter(Boolean).join(" ").trim());
+    } catch {
+      /* live partial failures are silent; final Done retries the remainder */
+    } finally {
+      voice.inflight = false;
+      voice.inflightPromise = null;
+      voice.lastSentSample = reqEnd;
+    }
+  })();
+}
+
+async function postTranscribe(blob, filename, language, mode) {
   const fd = new FormData();
-  fd.append("file", blob, `voice${ext}`);
-  fd.append("transcript_mode", voice.transcriptMode || "clean");
-  if (voice.language) fd.append("language", voice.language);
+  fd.append("file", blob, filename);
+  fd.append("transcript_mode", mode || "clean");
+  if (language) fd.append("language", language);
   // Do NOT set a manual Content-Type header — the browser adds the multipart boundary.
   const res = await fetch("/api/transcribe", { method: "POST", body: fd });
   if (!res.ok) {
@@ -1591,6 +2067,10 @@ async function transcribeBlob(blob, ext) {
   }
   const data = await res.json();
   return data && data.text ? String(data.text) : "";
+}
+
+async function transcribeBlob(blob, ext) {
+  return postTranscribe(blob, `voice${ext}`, voice.language, voice.transcriptMode);
 }
 
 function startVoiceTimer() {
@@ -1716,6 +2196,7 @@ const draw = {
 };
 
 function openDrawStudio(opts = {}) {
+  stopPodTopPolling();
   draw.tool = "pen";
   draw.color = "#f8fafc";
   draw.width = 3;
@@ -2417,10 +2898,11 @@ async function submitInterview(id, opts = {}) {
 // ---------------------------------------------------------------------------
 
 function openModal(title, bodyHTML, opts = {}) {
+  stopPodTopPolling();
   const root = $("#modal-root");
   root.innerHTML = `
     <div class="modal-backdrop">
-      <div class="modal ${opts.wide ? "wide" : ""}" role="dialog" aria-modal="true">
+      <div class="modal ${opts.wide ? "wide" : ""} ${opts.className || ""}" role="dialog" aria-modal="true">
         <div class="modal-head"><h2>${esc(title)}</h2><button class="icon-btn" data-action="close-modal" aria-label="Close">×</button></div>
         <div class="modal-body">${bodyHTML}</div>
       </div>
@@ -2433,10 +2915,12 @@ function openModal(title, bodyHTML, opts = {}) {
 }
 
 function closeModal() {
+  stopPodTopPolling();
   $("#modal-root").innerHTML = "";
 }
 
 function openImageLightbox(src) {
+  stopPodTopPolling();
   const root = $("#modal-root");
   root.innerHTML = `
     <div class="lightbox-backdrop">
@@ -2450,6 +2934,7 @@ function openImageLightbox(src) {
 }
 
 function openSVGLightbox(svg) {
+  stopPodTopPolling();
   const root = $("#modal-root");
   root.innerHTML = `
     <div class="lightbox-backdrop">
@@ -2551,31 +3036,296 @@ function openPodModal(existing) {
 async function loadPodVMPane(podId, root) {
   const pane = root.querySelector('[data-pane="vm"]');
   try {
-    const vm = await api(`/api/pods/${podId}/vm`);
+    const vm = await api(`/api/pods/${podId}/top`);
+    const rows = podTopFilteredSorted(vm, { sort: "cpu", showInit: true, filter: "" });
     pane.innerHTML = `
-      <div class="field-row" style="margin-bottom:12px">
-        <div><div class="muted small">State</div><div><span class="pill ${esc(vm.state)}">${esc(vm.state)}</span></div></div>
-        <div><div class="muted small">User processes</div><div>${vm.user_procs ?? 0}</div></div>
-        <div><div class="muted small">Container</div><div class="mono small">${esc(vm.container_name || "—")}</div></div>
+      <div class="vm-pane-summary">${renderPodTopGauges(vm)}</div>
+      <div class="pod-top-table-wrap" style="margin-top:12px">
+        <table class="pod-top-table">${podTopTableHead(false)}<tbody>${renderPodTopRows(rows, vm, podId, false)}</tbody></table>
       </div>
-      ${renderProcessTable(vm.processes)}
-      <button type="button" class="btn danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}">Reset Pod VM</button>`;
+      <div style="display:flex; gap:8px; margin-top:12px">
+        <button type="button" class="btn" data-action="open-pod-top" data-pod-id="${escAttr(podId)}">Open Live Top</button>
+        <button type="button" class="btn danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}">Reset Pod VM</button>
+      </div>`;
   } catch (e) {
     pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
   }
 }
 
-function renderProcessTable(procs) {
-  if (!procs || !procs.length) return `<div class="muted small" style="margin-bottom:12px">No processes running.</div>`;
+// ---------------------------------------------------------------------------
+// 9b. Pod Top (live htop-style process monitor)
+// ---------------------------------------------------------------------------
+
+const podTop = {
+  podId: null,
+  timer: null,
+  paused: false,
+  inflight: false,
+  filter: "",
+  sort: "cpu", // cpu | mem | rss | time | pid
+  showInit: false,
+  vm: null,
+};
+
+function stopPodTopPolling() {
+  if (podTop.timer) {
+    clearInterval(podTop.timer);
+    podTop.timer = null;
+  }
+  podTop.podId = null;
+  podTop.inflight = false;
+}
+
+function fmtTimePlus(sec) {
+  const s = Number(sec) || 0;
+  const m = Math.floor(s / 60);
+  const secs = Math.floor(s % 60);
+  const cs = Math.floor((s * 100) % 100);
+  return `${m}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+
+function processStateBadge(st) {
+  const s = String(st || "S").toUpperCase();
+  if (s === "R") return `<span class="proc-state R">R</span>`;
+  if (s === "D") return `<span class="proc-state D">D</span>`;
+  if (s === "Z") return `<span class="proc-state Z">Z</span>`;
+  return `<span class="proc-state dim">${esc(s || "S")}</span>`;
+}
+
+function podTopTableHead(showActions = true) {
+  return `<thead><tr><th>PID</th><th>USER</th><th>S</th><th>CPU%</th><th>MEM%</th><th>RSS</th><th>TIME+</th><th>THR</th><th>COMMAND</th>${showActions ? "<th>ACTION</th>" : ""}</tr></thead>`;
+}
+
+function podTopFilteredSorted(vm, pt) {
+  let procs = (vm && vm.processes) || [];
+  if (!pt.showInit) {
+    procs = procs.filter((p) => p.pid !== 1 && String(p.command || "").trim() !== "sleep infinity");
+  }
+  if (pt.filter) {
+    const q = String(pt.filter).toLowerCase();
+    procs = procs.filter(
+      (p) =>
+        String(p.command || "").toLowerCase().includes(q) ||
+        String(p.pid ?? "").includes(q) ||
+        String(p.user || "").toLowerCase().includes(q) ||
+        String(p.proc_id || "").toLowerCase().includes(q)
+    );
+  }
+  const key =
+    {
+      cpu: (p) => Number(p.cpu_percent) || 0,
+      mem: (p) => Number(p.mem_percent) || 0,
+      rss: (p) => Number(p.rss_bytes) || 0,
+      time: (p) => Number(p.cpu_time_sec) || 0,
+      pid: (p) => Number(p.pid) || 0,
+    }[pt.sort] || ((p) => Number(p.cpu_percent) || 0);
+  return [...procs].sort((a, b) => key(b) - key(a));
+}
+
+function renderPodTopRows(procs, vm, podId, showActions = true) {
+  if (!procs || !procs.length) {
+    return `<tr><td colspan="${showActions ? 10 : 9}" class="muted small" style="padding:10px">No processes.</td></tr>`;
+  }
+  return procs
+    .map((p) => {
+      const pid = p.pid ?? "—";
+      const isInit = pid === 1;
+      const isSleep = String(p.command || "").trim() === "sleep infinity";
+      const killable = !isInit && !isSleep && p.running !== false;
+      const cpu = Number(p.cpu_percent) || 0;
+      const mem = Number(p.mem_percent) || 0;
+      const rss = fmtBytes(p.rss_bytes ?? 0);
+      const time = fmtTimePlus(p.cpu_time_sec ?? 0);
+      const thr = p.threads || 1;
+      const meterW = Math.min(100, Math.max(0, cpu));
+      const user = esc(p.user || "?");
+      const cmd = esc(p.command || "");
+      const procChip = p.proc_id ? `<span class="proc-id-chip" title="${escAttr(p.proc_id)}">${esc(p.proc_id)}</span>` : "";
+      let actionCell = "";
+      if (showActions) {
+        actionCell = `<td class="action-cell">${
+          killable
+            ? `<div class="action-btns">
+                 <button type="button" class="btn small danger kill-btn" data-action="kill-pod-pid" data-pid="${pid}" data-pod-id="${escAttr(podId)}" data-signal="TERM" title="SIGTERM (Shift+click for SIGKILL)">Kill</button>
+                 <button type="button" class="btn small ghost kill-btn" data-action="kill-pod-pid" data-pid="${pid}" data-pod-id="${escAttr(podId)}" data-signal="KILL" title="SIGKILL">Force</button>
+               </div>`
+            : `<span class="muted small">—</span>`
+        }</td>`;
+      }
+      return `<tr>
+        <td class="mono">${pid}</td>
+        <td>${user}</td>
+        <td>${processStateBadge(p.state)}</td>
+        <td class="cpu-cell"><span class="cpu-meter" style="width:${meterW}%"></span><span class="cpu-val">${cpu.toFixed(1)}%</span></td>
+        <td>${mem.toFixed(1)}%</td>
+        <td class="mono">${esc(rss)}</td>
+        <td class="mono">${esc(time)}</td>
+        <td class="mono">${thr}</td>
+        <td class="cmd-cell"><span class="cmd">${cmd}</span>${procChip}</td>
+        ${actionCell}
+      </tr>`;
+    })
+    .join("");
+}
+
+function renderPodTopGauges(vm) {
+  const s = vm.state || "reaped";
+  const stateCls = s === "idle_grace" ? "idle" : s;
+  const cpu = Number(vm.cpu_percent) || 0;
+  const cores = vm.cpu_cores || 0;
+  const cpuFill = cores > 1 ? Math.min(100, cpu / Math.max(1, cores)) : Math.min(100, cpu);
+  const memBytes = Number(vm.memory_bytes) || 0;
+  const memLimit = Number(vm.memory_limit_bytes) || 0;
+  const memPct = memLimit > 0 ? Math.min(100, (memBytes / memLimit) * 100) : 0;
   return `
-    <table class="proc-table"><thead><tr><th>PID</th><th>Command</th><th>Cwd</th><th>Status</th></tr></thead><tbody>
-      ${procs
-        .map(
-          (p) => `<tr><td>${p.pid ?? "—"}</td><td class="cmd">${esc(p.command)}</td><td>${esc(p.cwd || "")}</td>
-          <td>${p.running ? '<span style="color:var(--green)">running</span>' : `<span style="color:var(--text-dim)">exit ${p.exit_code ?? ""}</span>`}</td></tr>`
-        )
-        .join("")}
-    </tbody></table>`;
+    <div class="pod-top-gauges">
+      <div class="top-stat"><span class="top-stat-label">State</span><span class="pill ${esc(stateCls)}">${esc(s)}</span></div>
+      <div class="top-stat"><span class="top-stat-label">Container</span><span class="mono small">${esc(vm.container_name || "—")}</span></div>
+      <div class="top-stat"><span class="top-stat-label">Active turns</span><span>${vm.active_turns ?? 0}</span></div>
+      <div class="top-stat"><span class="top-stat-label">User procs</span><span>${vm.user_procs ?? 0}</span></div>
+      <div class="top-gauge">
+        <div class="top-gauge-head"><span>CPU</span><span class="mono">${cpu.toFixed(1)}% ${cores ? `${cores} cores` : ""}</span></div>
+        <div class="top-gauge-track"><div class="top-gauge-fill cpu" style="width:${cpuFill}%"></div></div>
+      </div>
+      <div class="top-gauge">
+        <div class="top-gauge-head"><span>MEM</span><span class="mono">${fmtBytes(memBytes)} / ${fmtBytes(memLimit)}</span></div>
+        <div class="top-gauge-track"><div class="top-gauge-fill mem" style="width:${memPct}%"></div></div>
+      </div>
+    </div>`;
+}
+
+function openPodTopModal(podId) {
+  const pod = state.pods.find((p) => p.id === podId);
+  if (!pod) return;
+  stopPodTopPolling();
+  podTop.paused = false;
+  podTop.sort = "cpu";
+  podTop.showInit = false;
+  podTop.filter = "";
+  podTop.vm = pod.vm_status || null;
+
+  const sortBtn = (key, label) =>
+    `<button type="button" class="btn small ${podTop.sort === key ? "primary" : "ghost"}" data-action="pod-top-sort" data-sort="${key}">${label}</button>`;
+
+  const body = `
+    <div id="pod-top-gauges"><div class="muted small"><span class="spinner"></span> Loading…</div></div>
+    <div class="pod-top-controls">
+      <span class="pod-top-live" id="pod-top-live"><span class="lamp-dot"></span> Live (2s)</span>
+      <button type="button" class="btn small" id="pod-top-pause-btn" data-action="pod-top-pause">⏸ Pause</button>
+      <input type="text" id="pod-top-filter" class="pod-top-filter" placeholder="Filter command / PID / user…" value="" />
+      <div class="pod-top-sorts">
+        ${sortBtn("cpu", "CPU%")}
+        ${sortBtn("mem", "MEM%")}
+        ${sortBtn("rss", "RSS")}
+        ${sortBtn("time", "TIME+")}
+        ${sortBtn("pid", "PID")}
+      </div>
+      <label class="pod-top-init-toggle"><input type="checkbox" id="pod-top-show-init" ${podTop.showInit ? "checked" : ""}> Show init/idle</label>
+      <button type="button" class="btn small" data-action="pod-top-refresh">↻ Refresh</button>
+      <button type="button" class="btn small danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}">Reset Pod VM</button>
+    </div>
+    <div class="pod-top-note" id="pod-top-note"></div>
+    <div class="pod-top-table-wrap">
+      <table class="pod-top-table">${podTopTableHead(true)}<tbody id="pod-top-tbody"></tbody></table>
+    </div>`;
+
+  openModal(`Pod Top · ${esc(pod.display_name || pod.slug)}`, body, {
+    wide: true,
+    className: "pod-top-modal",
+    onMount: (root) => {
+      // Set podId here (after openModal's own stopPodTopPolling cleanup) so the
+      // polling interval's podId guard stays valid.
+      podTop.podId = podId;
+      wirePodTopControls(podId, root);
+      if (podTop.vm) renderPodTopUI();
+      fetchPodTop(podId);
+      podTop.timer = setInterval(() => {
+        if (!podTop.paused && podTop.podId === podId) fetchPodTop(podId);
+      }, 2000);
+    },
+  });
+}
+
+function wirePodTopControls(podId, root) {
+  const filter = root.querySelector("#pod-top-filter");
+  if (filter) {
+    filter.addEventListener("input", () => {
+      podTop.filter = filter.value;
+      renderPodTopTableOnly();
+    });
+  }
+  const showInit = root.querySelector("#pod-top-show-init");
+  if (showInit) {
+    showInit.addEventListener("change", () => {
+      podTop.showInit = showInit.checked;
+      renderPodTopTableOnly();
+    });
+  }
+}
+
+async function fetchPodTop(podId) {
+  if (podTop.inflight) return;
+  podTop.inflight = true;
+  try {
+    const vm = await api(`/api/pods/${podId}/top`);
+    podTop.vm = vm;
+    const pod = state.pods.find((p) => p.id === podId);
+    if (pod) pod.vm_status = vm;
+    renderSidebar();
+    renderPodTopUI();
+  } catch (e) {
+    const note = $("#pod-top-note");
+    if (note) note.innerHTML = `<span class="muted small">${esc(e.message)}</span>`;
+  } finally {
+    podTop.inflight = false;
+  }
+}
+
+function renderPodTopUI() {
+  const vm = podTop.vm;
+  if (!vm) return;
+  const gauges = $("#pod-top-gauges");
+  if (gauges) gauges.innerHTML = renderPodTopGauges(vm);
+  const live = $("#pod-top-live");
+  if (live) live.innerHTML = podTop.paused ? `<span class="lamp-dot paused"></span> Paused` : `<span class="lamp-dot"></span> Live (2s)`;
+  const pauseBtn = $("#pod-top-pause-btn");
+  if (pauseBtn) pauseBtn.textContent = podTop.paused ? "▶ Live (2s)" : "⏸ Pause";
+  renderPodTopTableOnly();
+}
+
+function renderPodTopTableOnly() {
+  const vm = podTop.vm;
+  if (!vm) return;
+  const tbody = $("#pod-top-tbody");
+  const note = $("#pod-top-note");
+  if (vm.state === "reaped") {
+    if (tbody) tbody.innerHTML = `<tr><td colspan="10"><div class="pod-top-sleep">Container is reaped — 0 CPU, 0 RAM. It will boot automatically on the next sandbox tool call.</div></td></tr>`;
+    if (note) note.innerHTML = "";
+    return;
+  }
+  const all = vm.processes || [];
+  const systemHidden = podTop.showInit ? 0 : all.filter((p) => p.pid === 1 || String(p.command || "").trim() === "sleep infinity").length;
+  const filtered = podTopFilteredSorted(vm, podTop);
+  if (tbody) tbody.innerHTML = renderPodTopRows(filtered, vm, podTop.podId, true);
+  if (note) note.innerHTML = systemHidden > 0 ? `<span class="muted small">${systemHidden} system proc${systemHidden === 1 ? "" : "s"} hidden</span>` : "";
+}
+
+async function killPodPid(el, pid, signal) {
+  const podId = el.dataset.podId || podTop.podId;
+  if (!podId) return;
+  const force = signal === "KILL";
+  if (force && !confirm(`Force KILL PID ${pid}?`)) return;
+  try {
+    const vm = await api(`/api/pods/${podId}/processes/${pid}/kill`, { method: "POST", body: { signal } });
+    podTop.vm = vm;
+    const pod = state.pods.find((p) => p.id === podId);
+    if (pod) pod.vm_status = vm;
+    renderSidebar();
+    renderPodTopUI();
+    toast(`${force ? "Force killed" : "Sent TERM to"} PID ${pid}`, "ok");
+  } catch (e) {
+    toast(e.message, "error");
+  }
 }
 
 function botOptions(podId) {
@@ -2724,6 +3474,7 @@ function openBotModal(existing, podId) {
           </select>`
         )}
       </div>
+      ${field("Vision model (optional)", `<input type="text" name="vision_model" value="${escAttr(b.vision_model || "")}" placeholder="${escAttr((state.me && state.me.vision_model) || "same as Model (requires mmproj)")}">`, "Used automatically when a message includes drawings or images")}
       <div class="field-row triple">
         ${field("Temperature", `<input type="number" name="temperature" step="0.1" value="${num(b.temperature, 0.7)}">`)}
         ${field("Context window", `<input type="number" name="context_window" value="${num(b.context_window, 32768)}">`)}
@@ -3024,6 +3775,7 @@ function collectBot(form) {
     description: get("description"),
     system_prompt: get("system_prompt"),
     model: get("model"),
+    vision_model: get("vision_model"),
     reasoning_effort: get("reasoning_effort"),
     temperature: parseFloat(get("temperature")),
     context_window: parseInt(get("context_window") || "32768", 10) || 32768,
@@ -3506,12 +4258,44 @@ document.addEventListener("click", (e) => {
       if (bot) updateThreadTimeline(bot, selectedPod());
       break;
     }
+    case "toggle-activity-tall": {
+      const key = el.dataset.key;
+      if (state.tallGroups.has(key)) state.tallGroups.delete(key);
+      else state.tallGroups.add(key);
+      const bot = selectedBot();
+      if (bot) updateThreadTimeline(bot, selectedPod());
+      break;
+    }
     case "pod-tab":
       switchTab(el);
       break;
     case "reset-vm":
       resetVM(el.dataset.podId);
       break;
+    case "open-pod-top":
+      openPodTopModal(el.dataset.podId);
+      break;
+    case "pod-top-pause":
+      podTop.paused = !podTop.paused;
+      renderPodTopUI();
+      break;
+    case "pod-top-sort":
+      podTop.sort = el.dataset.sort;
+      $$(".pod-top-sorts .btn", $("#modal-root")).forEach((b) => {
+        const active = b.dataset.sort === podTop.sort;
+        b.classList.toggle("primary", active);
+        b.classList.toggle("ghost", !active);
+      });
+      renderPodTopTableOnly();
+      break;
+    case "pod-top-refresh":
+      fetchPodTop(podTop.podId);
+      break;
+    case "kill-pod-pid": {
+      const signal = e.shiftKey ? "KILL" : el.dataset.signal || "TERM";
+      killPodPid(el, el.dataset.pid, signal);
+      break;
+    }
     case "copy-webhook":
       copyToClipboard(el.dataset.url);
       break;

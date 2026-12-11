@@ -392,7 +392,40 @@ func TestMultimodalImageURLSerializationAndFallback(t *testing.T) {
 	if strings.Contains(bodies[1], `"image_url"`) {
 		t.Fatalf("fallback attempt still contained image_url: %s", bodies[1])
 	}
-	if !strings.Contains(bodies[1], "/workspace/uploads/") {
-		t.Fatalf("fallback attempt missing sandbox uploads hint: %s", bodies[1])
+	if !strings.Contains(bodies[1], "vision (mmproj) is not enabled") {
+		t.Fatalf("fallback attempt missing the vision-not-enabled notice: %s", bodies[1])
+	}
+	if strings.Contains(bodies[1], "inspect the synced image file") {
+		t.Fatalf("fallback attempt still contains the old python-baiting note: %s", bodies[1])
+	}
+	if resp.VisionFallbackError == "" {
+		t.Fatalf("expected VisionFallbackError to be populated, got %+v", resp)
+	}
+	if !strings.Contains(resp.VisionFallbackError, "400") {
+		t.Fatalf("VisionFallbackError missing status: %q", resp.VisionFallbackError)
+	}
+}
+
+func TestIsUnsupportedImageErrBroadened(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want bool
+	}{
+		{"llm: upstream 400 Bad Request: image_url is not supported", true},
+		{"llm: upstream 422: multimodal input rejected", true},
+		{"llm: upstream 500: server lacks --mmproj", true},
+		{"llm: upstream 400: mtmd project required", true},
+		{"llm: upstream 400: vision not enabled", true},
+		{"llm: upstream 400: clip projector missing", true},
+		{"llm: upstream 400: content must be a string", true},
+		{"llm: upstream 422: content must be an array", true},
+		{"llm: upstream 400: plain image decode failure", true},
+		{"llm: upstream 500: internal server error", false},
+		{"llm: upstream 400: unknown model", false},
+	}
+	for _, tc := range cases {
+		if got := isUnsupportedImageErr(fmt.Errorf("%s", tc.msg)); got != tc.want {
+			t.Errorf("isUnsupportedImageErr(%q) = %v, want %v", tc.msg, got, tc.want)
+		}
 	}
 }

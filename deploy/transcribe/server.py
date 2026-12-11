@@ -10,12 +10,14 @@ flac) and resampled to 16 kHz mono float32 with ffmpeg before inference.
 
 import asyncio
 import gc
+import io
 import os
 import subprocess
 import threading
 import time
 
 import numpy as np
+import soundfile as sf
 import torch
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -82,7 +84,21 @@ def unload_model():
 
 
 def decode_audio(raw: bytes) -> np.ndarray:
-    """Decode arbitrary audio bytes into 16 kHz mono float32 samples."""
+    """Decode arbitrary audio bytes into 16 kHz mono float32 samples.
+
+    16 kHz mono 16-bit WAV windows (the live streaming fast path) are decoded
+    in-memory with soundfile and never spawn an ffmpeg subprocess.
+    """
+    if len(raw) > 44 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        try:
+            audio, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=False)
+            if audio.ndim == 2:
+                audio = audio.mean(axis=1)
+            if sr == 16000:
+                return np.ascontiguousarray(audio, dtype=np.float32)
+        except Exception:
+            pass
+
     proc = subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0",
          "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],

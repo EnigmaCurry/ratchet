@@ -32,19 +32,40 @@ func UserFromContext(ctx context.Context) string {
 
 // Middleware extracts the oauth2-proxy identity and rejects requests without
 // one (unless devUser is set) with 401 Unauthorized.
+//
+// In d.rymcg.tech's oauth2-proxy setup, X-Forwarded-User / X-Auth-Request-User
+// often carry the OIDC `sub` hash (e.g. a 64-char hex ID from Authentik), while
+// X-Auth-Request-Email / X-Forwarded-Email carry the human email address.
+// We prefer email / preferred-username headers by default and automatically
+// upgrade opaque hex/UUID subject IDs when a human email/username header is
+// present on the same request.
 func Middleware(authHeader, devUser string) func(http.Handler) http.Handler {
 	if authHeader == "" {
-		authHeader = "X-Forwarded-User"
+		authHeader = "X-Auth-Request-Email"
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user := strings.TrimSpace(r.Header.Get(authHeader))
+			if user == "" || isOpaqueSubjectID(user) {
+				for _, humanHdr := range []string{
+					"X-Auth-Request-Email",
+					"X-Forwarded-Email",
+					"X-Auth-Request-Preferred-Username",
+					"X-Forwarded-Preferred-Username",
+				} {
+					if v := strings.TrimSpace(r.Header.Get(humanHdr)); v != "" && !isOpaqueSubjectID(v) {
+						user = v
+						break
+					}
+				}
+			}
 			for _, fallback := range []string{
-				"X-Auth-Request-User",
-				"X-Forwarded-Email",
 				"X-Auth-Request-Email",
+				"X-Forwarded-Email",
 				"X-Auth-Request-Preferred-Username",
 				"X-Forwarded-Preferred-Username",
+				"X-Forwarded-User",
+				"X-Auth-Request-User",
 			} {
 				if user != "" {
 					break
@@ -65,6 +86,26 @@ func Middleware(authHeader, devUser string) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(WithUser(r.Context(), user)))
 		})
 	}
+}
+
+// isOpaqueSubjectID reports whether s looks like an opaque OIDC `sub` hash or
+// UUID (e.g. Authentik's 64-char hex subject ID) rather than an email or username.
+func isOpaqueSubjectID(s string) bool {
+	if len(s) < 32 || strings.Contains(s, "@") {
+		return false
+	}
+	hexCount := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			hexCount++
+		case c == '-':
+		default:
+			return false
+		}
+	}
+	return hexCount >= 32
 }
 
 // VerifyWebhook authenticates an inbound webhook delivery against its secret.

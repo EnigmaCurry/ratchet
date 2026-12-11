@@ -209,8 +209,12 @@ func (c *Client) runStream(ctx context.Context, req model.ChatRequest, onDelta f
 		resp, err = c.runStreamOnce(ctx, cur, onDelta)
 	}
 	if err != nil && hasImageURLs(cur.Messages) && isUnsupportedImageErr(err) {
-		cur.Messages = stripImageURLsForFallback(cur.Messages)
+		origErr := err.Error()
+		cur.Messages = stripImageURLsForFallback(cur.Messages, briefErr(origErr))
 		resp, err = c.runStreamOnce(ctx, cur, onDelta)
+		if err == nil {
+			resp.VisionFallbackError = origErr
+		}
 	}
 	return resp, err
 }
@@ -241,15 +245,30 @@ func isUnsupportedImageErr(err error) bool {
 	if !strings.Contains(s, "400") && !strings.Contains(s, "422") && !strings.Contains(s, "500") {
 		return false
 	}
-	return strings.Contains(s, "image_url") ||
+	if strings.Contains(s, "image_url") ||
 		strings.Contains(s, "multimodal") ||
 		strings.Contains(s, "mmproj") ||
+		strings.Contains(s, "mtmd") ||
 		strings.Contains(s, "vision") ||
-		(strings.Contains(s, "image") && (strings.Contains(s, "not support") || strings.Contains(s, "unsupported"))) ||
-		(strings.Contains(s, "content") && strings.Contains(s, "string"))
+		strings.Contains(s, "clip") ||
+		strings.Contains(s, "image") {
+		return true
+	}
+	// A "content must be a string/array" complaint also indicates the endpoint
+	// rejected the multimodal content serialization.
+	return strings.Contains(s, "content") && (strings.Contains(s, "string") || strings.Contains(s, "array"))
 }
 
-func stripImageURLsForFallback(msgs []model.ChatMessage) []model.ChatMessage {
+// briefErr collapses an error string to a single line of at most 240 chars.
+func briefErr(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 240 {
+		s = s[:240]
+	}
+	return s
+}
+
+func stripImageURLsForFallback(msgs []model.ChatMessage, briefErr string) []model.ChatMessage {
 	out := make([]model.ChatMessage, len(msgs))
 	copy(out, msgs)
 	lastIdx := -1
@@ -260,7 +279,7 @@ func stripImageURLsForFallback(msgs []model.ChatMessage) []model.ChatMessage {
 		}
 	}
 	if lastIdx >= 0 {
-		out[lastIdx].Content += "\n\n[Note: upstream model endpoint does not have multimodal vision (mmproj) enabled; inspect the synced image file(s) under /workspace/uploads/ using bash/python tools.]"
+		out[lastIdx].Content += "\n\n[System notice: Upstream model endpoint rejected multimodal image input (" + briefErr + "). Tell the user in 1-2 sentences that vision (mmproj) is not enabled on the active model endpoint. Do NOT run bash or python scripts or install packages to inspect the image unless the user explicitly asks for code-based file processing.]"
 	}
 	return out
 }

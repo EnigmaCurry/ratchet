@@ -143,6 +143,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 	priority := priorityForEventType(ev.EventType)
 	suspendedForInterview := false
+	visionWarned := false
 
 	for {
 		if turnCtx.Err() != nil {
@@ -151,9 +152,13 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 		e.setState(ctx, pod.ID, bot.ID, model.BotStateThinking, "")
 
+		modelName := e.modelFor(bot)
+		if visionInChat(chatMsgs) {
+			modelName = e.visionModelFor(bot)
+		}
 		req := model.ChatRequest{
 			Priority:        priority,
-			Model:           e.modelFor(bot),
+			Model:           modelName,
 			Messages:        chatMsgs,
 			Tools:           e.toolDefinitions(pod, bot),
 			MaxTokens:       e.maxTokens(),
@@ -187,6 +192,14 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**%s**\n\n```\n%s\n```", summary, lerr.Error()))
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxFailed)
 			return
+		}
+		if resp.VisionFallbackError != "" && !visionWarned {
+			visionWarned = true
+			e.recordLog("warn", "llm-vision", pod, bot,
+				fmt.Sprintf("Multimodal vision rejected by %s", req.Model), resp.VisionFallbackError)
+			notice := fmt.Sprintf("**Vision input rejected by %s.**\n\nUpstream error:\n```\n%s\n```\n\nEnable `mmproj` for this model in the llama.cpp `models.ini`, or set a Vision Model in Bot Settings / `RATCHET_LLM_VISION_MODEL`.",
+				req.Model, resp.VisionFallbackError)
+			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, notice)
 		}
 		if resp.Content == "" && contentSB.Len() > 0 {
 			resp.Content = contentSB.String()
@@ -384,6 +397,27 @@ func (e *Engine) modelFor(bot model.Bot) string {
 		return e.deps.Cfg.LLMDefaultModel
 	}
 	return "Qwen4-35B-A3B"
+}
+
+// visionModelFor returns the model to use when the prompt contains images:
+// the bot's VisionModel, else the daemon-wide LLMVisionModel, else the text model.
+func (e *Engine) visionModelFor(bot model.Bot) string {
+	if v := strings.TrimSpace(bot.VisionModel); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(e.deps.Cfg.LLMVisionModel); v != "" {
+		return v
+	}
+	return e.modelFor(bot)
+}
+
+func visionInChat(msgs []model.ChatMessage) bool {
+	for _, m := range msgs {
+		if len(m.ImageURLs) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) maxTokens() int {

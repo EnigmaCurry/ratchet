@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -285,6 +286,105 @@ func TestBotCRUDAndScoping(t *testing.T) {
 	}
 	if _, err := s.GetBot(ctx, b1.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestBotVisionModelRoundTrip(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "webapp")
+
+	created, err := s.CreateBot(ctx, model.Bot{
+		PodID: pod.ID, Name: "vision", Model: "Qwen4-35B-A3B",
+		VisionModel: "Qwen2.5-VL-7B-Instruct",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if created.VisionModel != "Qwen2.5-VL-7B-Instruct" {
+		t.Fatalf("create VisionModel = %q", created.VisionModel)
+	}
+
+	got, err := s.GetBot(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.VisionModel != "Qwen2.5-VL-7B-Instruct" {
+		t.Fatalf("get VisionModel = %q", got.VisionModel)
+	}
+
+	got.VisionModel = "llava-v1.6-vicuna"
+	upd, err := s.UpdateBot(ctx, got)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if upd.VisionModel != "llava-v1.6-vicuna" {
+		t.Fatalf("update VisionModel = %q", upd.VisionModel)
+	}
+}
+
+func TestBotVisionModelUpgradeMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ratchet.db")
+
+	// Build a legacy DB (no vision_model column) using the pre-migration schema.
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	stmts := []string{
+		`CREATE TABLE pods (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', sandbox_image TEXT NOT NULL DEFAULT '', env_json TEXT NOT NULL DEFAULT '{}', disabled_skills_json TEXT NOT NULL DEFAULT '[]', privileged INTEGER NOT NULL DEFAULT 0, allow_privileged_messages INTEGER NOT NULL DEFAULT 0, allowed_privileged_pods_json TEXT NOT NULL DEFAULT '[]', idle_reap_seconds INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE bots (
+			id                   TEXT PRIMARY KEY,
+			pod_id               TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+			name                 TEXT NOT NULL,
+			display_name         TEXT NOT NULL DEFAULT '',
+			description          TEXT NOT NULL DEFAULT '',
+			system_prompt        TEXT NOT NULL DEFAULT '',
+			model                TEXT NOT NULL DEFAULT '',
+			reasoning_effort     TEXT NOT NULL DEFAULT '',
+			temperature          REAL NOT NULL DEFAULT 0,
+			context_window       INTEGER NOT NULL DEFAULT 0,
+			default_cwd          TEXT NOT NULL DEFAULT '',
+			env_json             TEXT NOT NULL DEFAULT '{}',
+			disabled_skills_json TEXT NOT NULL DEFAULT '[]',
+			active_checkpoint_id TEXT NOT NULL DEFAULT '',
+			state                TEXT NOT NULL DEFAULT 'sleeping',
+			created_at           INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(pod_id, name)
+		)`,
+		`INSERT INTO pods (id, slug) VALUES ('pod-1', 'legacy')`,
+		`INSERT INTO bots (id, pod_id, name, model) VALUES ('bot-1', 'pod-1', 'ops', 'Qwen4-35B-A3B')`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("legacy exec: %v", err)
+		}
+	}
+	_ = db.Close()
+
+	// Opening applies the idempotent migration.
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open upgraded DB: %v", err)
+	}
+	defer s.Close()
+
+	got, err := s.GetBot(context.Background(), "bot-1")
+	if err != nil {
+		t.Fatalf("GetBot after migration: %v", err)
+	}
+	if got.VisionModel != "" {
+		t.Fatalf("expected empty VisionModel after migration, got %q", got.VisionModel)
+	}
+
+	// The column is now writable.
+	got.VisionModel = "Qwen2.5-VL-7B-Instruct"
+	if _, err := s.UpdateBot(context.Background(), got); err != nil {
+		t.Fatalf("UpdateBot after migration: %v", err)
+	}
+	again, err := s.GetBot(context.Background(), "bot-1")
+	if err != nil || again.VisionModel != "Qwen2.5-VL-7B-Instruct" {
+		t.Fatalf("VisionModel not persisted after migration: %+v %v", again, err)
 	}
 }
 

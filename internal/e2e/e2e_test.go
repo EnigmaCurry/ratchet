@@ -101,11 +101,16 @@ func (m *memSandbox) ListPodSkillFilesIfActive(context.Context, model.Pod, strin
 func (m *memSandbox) PodStatus(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {
 	return model.PodVMStatus{PodID: pod.ID, PodSlug: pod.Slug, State: "reaped", ContainerName: "ratchet-pod-" + pod.Slug}, nil
 }
+func (m *memSandbox) PodTop(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	return model.PodVMStatus{PodID: pod.ID, PodSlug: pod.Slug, State: "reaped", ContainerName: "ratchet-pod-" + pod.Slug}, nil
+}
+func (m *memSandbox) KillPodPID(context.Context, model.Pod, int, string) error  { return nil }
 func (m *memSandbox) ResetPodVM(context.Context, model.Pod) error               { return nil }
 func (m *memSandbox) RemovePodResources(context.Context, model.Pod, bool) error { return nil }
 func (m *memSandbox) BeginTurn(string)                                          {}
 func (m *memSandbox) EndTurn(string)                                            {}
 func (m *memSandbox) SetExitCallback(func(model.ProcessExitNotice))             {}
+func (m *memSandbox) SetVMStatusCallback(func(model.PodVMStatus))               {}
 func (m *memSandbox) StartReaper(context.Context)                               {}
 
 // scriptedLLM simulates bifrost SSE responses driven by prompt inspection.

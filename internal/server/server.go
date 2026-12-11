@@ -94,6 +94,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.handleDeletePod)
 	authed.HandleFunc("GET /api/pods/{podID}/vm", s.handleGetPodVM)
 	authed.HandleFunc("POST /api/pods/{podID}/vm/reset", s.handleResetPodVM)
+	authed.HandleFunc("GET /api/pods/{podID}/top", s.handleGetPodTop)
+	authed.HandleFunc("POST /api/pods/{podID}/processes/{pid}/kill", s.handleKillPodPID)
 
 	// Bots
 	authed.HandleFunc("GET /api/pods/{podID}/bots", s.handleListPodBots)
@@ -156,6 +158,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		SearXNGEnabled: s.deps.SearXNGEnabled,
 		STTEnabled:     sttEnabled,
 		DefaultModel:   s.deps.Cfg.LLMDefaultModel,
+		VisionModel:    s.deps.Cfg.LLMVisionModel,
 		LLMBaseURL:     s.deps.Cfg.LLMBaseURL,
 		MaxBotHops:     s.deps.Cfg.MaxBotHops,
 	}
@@ -505,6 +508,59 @@ func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+func (s *Server) handleGetPodTop(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if s.deps.Sandbox == nil {
+		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
+		return
+	}
+	st, err := s.deps.Sandbox.PodTop(r.Context(), pod)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	pid, err := strconv.Atoi(r.PathValue("pid"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid pid")
+		return
+	}
+	var req model.KillProcessRequest
+	if derr := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); derr != nil && derr != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if s.deps.Sandbox == nil {
+		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
+		return
+	}
+	if err := s.deps.Sandbox.KillPodPID(r.Context(), pod, pid, req.Signal); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st, err := s.deps.Sandbox.PodTop(r.Context(), pod)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: st})
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
 func (s *Server) handleListPodBots(w http.ResponseWriter, r *http.Request) {
 	bots, err := s.deps.Store.ListBotsByPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
@@ -582,6 +638,9 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.Model) == "" {
 		req.Model = existing.Model
+	}
+	if strings.TrimSpace(req.VisionModel) == "" {
+		req.VisionModel = existing.VisionModel
 	}
 	if req.ContextWindow <= 0 {
 		req.ContextWindow = existing.ContextWindow

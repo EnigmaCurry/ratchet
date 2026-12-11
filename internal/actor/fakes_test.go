@@ -670,6 +670,12 @@ func (f *fakeSandbox) ListPodSkillFilesIfActive(ctx context.Context, pod model.P
 func (f *fakeSandbox) PodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
 	return model.PodVMStatus{}, nil
 }
+func (f *fakeSandbox) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	return model.PodVMStatus{}, nil
+}
+func (f *fakeSandbox) KillPodPID(ctx context.Context, pod model.Pod, pid int, signal string) error {
+	return nil
+}
 func (f *fakeSandbox) ResetPodVM(ctx context.Context, pod model.Pod) error { return nil }
 func (f *fakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
 	return nil
@@ -689,7 +695,8 @@ func (f *fakeSandbox) SetExitCallback(fn func(model.ProcessExitNotice)) {
 	defer f.mu.Unlock()
 	f.exitCB = fn
 }
-func (f *fakeSandbox) StartReaper(ctx context.Context) {}
+func (f *fakeSandbox) SetVMStatusCallback(fn func(model.PodVMStatus)) {}
+func (f *fakeSandbox) StartReaper(ctx context.Context)                {}
 
 func (f *fakeSandbox) beginTurnCount(podID string) int {
 	f.mu.Lock()

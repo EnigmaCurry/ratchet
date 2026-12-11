@@ -115,6 +115,14 @@ func (s *SQLiteStore) migrate() error {
 			return fmt.Errorf("store: migrate statement %d: %w", i, err)
 		}
 	}
+	// Idempotent column addition for databases created before vision_model
+	// existed (existing /data/ratchet.db upgrades automatically). The duplicate
+	// column error is ignored so re-running Open is safe.
+	if _, err := s.db.Exec(`ALTER TABLE bots ADD COLUMN vision_model TEXT NOT NULL DEFAULT ''`); err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("store: migrate bots.vision_model: %w", err)
+		}
+	}
 	return nil
 }
 

@@ -95,6 +95,24 @@ type ContainerTopResponse struct {
 	Processes [][]string `json:"Processes"`
 }
 
+// ContainerStatsResponse mirrors the subset of Docker's one-shot container
+// stats payload used for live CPU/RAM telemetry.
+type ContainerStatsResponse struct {
+	CPUStats struct {
+		CPUUsage struct {
+			TotalUsage  uint64   `json:"total_usage"`
+			PercpuUsage []uint64 `json:"percpu_usage"`
+		} `json:"cpu_usage"`
+		SystemCPUUsage uint64 `json:"system_cpu_usage"`
+		OnlineCPUs     int    `json:"online_cpus"`
+	} `json:"cpu_stats"`
+	MemoryStats struct {
+		Usage uint64            `json:"usage"`
+		Limit uint64            `json:"limit"`
+		Stats map[string]uint64 `json:"stats"`
+	} `json:"memory_stats"`
+}
+
 // ExecInspect mirrors the subset of Docker's exec inspect payload we use.
 type ExecInspect struct {
 	ID       string `json:"ID"`
@@ -484,6 +502,19 @@ func (c *DockerClient) RemoveNetwork(ctx context.Context, name string) error {
 func (c *DockerClient) ContainerTop(ctx context.Context, id string) (*ContainerTopResponse, error) {
 	var out ContainerTopResponse
 	_, err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/top", nil, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ContainerStatsOneShot fetches a single non-streaming stats snapshot.
+func (c *DockerClient) ContainerStatsOneShot(ctx context.Context, id string) (*ContainerStatsResponse, error) {
+	q := url.Values{}
+	q.Set("stream", "false")
+	q.Set("one-shot", "true")
+	var out ContainerStatsResponse
+	_, err := c.doJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/stats", q, nil, &out)
 	if err != nil {
 		return nil, err
 	}

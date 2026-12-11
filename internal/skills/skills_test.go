@@ -529,6 +529,12 @@ func (s *fakeSandbox) ReadRawFileIfActive(ctx context.Context, pod model.Pod, pa
 func (s *fakeSandbox) PodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
 	return model.PodVMStatus{}, nil
 }
+func (s *fakeSandbox) PodTop(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	return model.PodVMStatus{}, nil
+}
+func (s *fakeSandbox) KillPodPID(ctx context.Context, pod model.Pod, pid int, signal string) error {
+	return nil
+}
 func (s *fakeSandbox) ResetPodVM(ctx context.Context, pod model.Pod) error { return nil }
 func (s *fakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, removeVolume bool) error {
 	return nil
@@ -536,4 +542,5 @@ func (s *fakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, rem
 func (s *fakeSandbox) BeginTurn(podID string)                           {}
 func (s *fakeSandbox) EndTurn(podID string)                             {}
 func (s *fakeSandbox) SetExitCallback(fn func(model.ProcessExitNotice)) {}
+func (s *fakeSandbox) SetVMStatusCallback(fn func(model.PodVMStatus))   {}
 func (s *fakeSandbox) StartReaper(ctx context.Context)                  {}

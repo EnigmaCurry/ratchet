@@ -26,6 +26,7 @@ var schemaStatements = []string{
 		description          TEXT NOT NULL DEFAULT '',
 		system_prompt        TEXT NOT NULL DEFAULT '',
 		model                TEXT NOT NULL DEFAULT '',
+		vision_model         TEXT NOT NULL DEFAULT '',
 		reasoning_effort     TEXT NOT NULL DEFAULT '',
 		temperature          REAL NOT NULL DEFAULT 0,
 		context_window       INTEGER NOT NULL DEFAULT 0,

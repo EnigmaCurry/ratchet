@@ -33,6 +33,7 @@ type Config struct {
 	LLMBaseURL       string
 	LLMAPIKey        string
 	LLMDefaultModel  string
+	LLMVisionModel   string
 	LLMMaxConcurrent int
 	LLMMaxTokens     int
 
@@ -104,7 +105,7 @@ func FromEnv() Config {
 		GlobalSkillsDir:      filepath.Join(dataDir, "skills"),
 		GlobalSkillsHostPath: os.Getenv("RATCHET_GLOBAL_SKILLS_HOST_PATH"),
 
-		AuthUserHeader: envStr("RATCHET_AUTH_USER_HEADER", "X-Forwarded-User"),
+		AuthUserHeader: envStr("RATCHET_AUTH_USER_HEADER", "X-Auth-Request-Email"),
 		DevUser:        strings.TrimSpace(os.Getenv("RATCHET_DEV_USER")),
 
 		DockerHost:       dockerHost,
@@ -115,6 +116,7 @@ func FromEnv() Config {
 		LLMBaseURL:       strings.TrimRight(llmBaseURL, "/"),
 		LLMAPIKey:        llmAPIKey,
 		LLMDefaultModel:  envStr("RATCHET_LLM_DEFAULT_MODEL", "Qwen4-35B-A3B"),
+		LLMVisionModel:   strings.TrimSpace(os.Getenv("RATCHET_LLM_VISION_MODEL")),
 		LLMMaxConcurrent: maxConc,
 		LLMMaxTokens:     envInt("RATCHET_LLM_MAX_TOKENS", 8192),
 

@@ -75,6 +75,14 @@ type fakeDocker struct {
 	nextPID int
 
 	commandHandler func(slug, command string) (output string, exitCode int, duration time.Duration)
+
+	statsCPUTotal  uint64
+	statsCPUSys    uint64
+	statsOnlineCPU int
+	statsMemUsage  uint64
+	statsMemLimit  uint64
+	statsInactive  uint64
+	statsCalls     int
 }
 
 func newFakeDocker() *fakeDocker {
@@ -90,6 +98,13 @@ func newFakeDocker() *fakeDocker {
 		executable:   map[string]bool{},
 		bootstrapRan: map[string]bool{},
 		nextPID:      10,
+
+		statsCPUTotal:  1_000_000_000,
+		statsCPUSys:    10_000_000_000,
+		statsOnlineCPU: 4,
+		statsMemUsage:  1_048_576,
+		statsMemLimit:  8_388_608,
+		statsInactive:  262_144,
 	}
 }
 
@@ -238,6 +253,8 @@ func (f *fakeDocker) handleContainers(w http.ResponseWriter, r *http.Request, se
 			f.handleContainerStart(w, r, name)
 		case "top":
 			f.handleContainerTop(w, r, name)
+		case "stats":
+			f.handleContainerStats(w, r, name)
 		case "exec":
 			f.handleExecCreate(w, r, name)
 		default:
@@ -357,6 +374,25 @@ func (f *fakeDocker) handleContainerTop(w http.ResponseWriter, _ *http.Request, 
 	}
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (f *fakeDocker) handleContainerStats(w http.ResponseWriter, _ *http.Request, name string) {
+	f.mu.Lock()
+	c := f.lookup(name)
+	total, sys, cores := f.statsCPUTotal, f.statsCPUSys, f.statsOnlineCPU
+	memUsage, memLimit, inactive := f.statsMemUsage, f.statsMemLimit, f.statsInactive
+	f.statsCalls++
+	if c == nil {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"No such container"}`)
+		return
+	}
+	f.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w,
+		`{"cpu_stats":{"cpu_usage":{"total_usage":%d,"percpu_usage":[%d]},"system_cpu_usage":%d,"online_cpus":%d},"memory_stats":{"usage":%d,"limit":%d,"stats":{"inactive_file":%d}}}`,
+		total, total, sys, cores, memUsage, memLimit, inactive)
 }
 
 func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, containerName string) {
@@ -692,7 +728,7 @@ func (f *fakeDocker) runBootstrap() (string, string, int) {
 	return "", "", 0
 }
 
-var killPIDRe = regexp.MustCompile(`[0-9]+`)
+var killNegPIDRe = regexp.MustCompile(`-[0-9]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
@@ -724,8 +760,8 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		return content, "", 0
 	}
 	if strings.Contains(script, "kill") {
-		if m := killPIDRe.FindString(script); m != "" {
-			pid, _ := strconv.Atoi(m)
+		if m := killNegPIDRe.FindString(script); m != "" {
+			pid, _ := strconv.Atoi(strings.TrimPrefix(m, "-"))
 			f.mu.Lock()
 			for _, p := range c.procs {
 				if p.pid == pid {
@@ -1473,5 +1509,199 @@ func TestManageProcess(t *testing.T) {
 	f.mu.Unlock()
 	if !killed {
 		t.Error("process not killed")
+	}
+}
+
+func TestPodStatusSeedsStats(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	st, err := m.PodStatus(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodStatus: %v", err)
+	}
+	if st.State == "reaped" {
+		t.Fatal("expected running state")
+	}
+	// memory = usage - inactive_file = 1048576 - 262144 = 786432
+	if st.MemoryBytes != 786432 {
+		t.Fatalf("memory bytes = %d", st.MemoryBytes)
+	}
+	if st.MemoryLimitBytes != 8388608 {
+		t.Fatalf("memory limit = %d", st.MemoryLimitBytes)
+	}
+	if st.CPUCores != 4 {
+		t.Fatalf("cores = %d", st.CPUCores)
+	}
+	if st.SampledAt == nil {
+		t.Fatal("sampled_at nil")
+	}
+	if f.statsCalls == 0 {
+		t.Fatal("expected at least one stats call")
+	}
+}
+
+func TestPodTopCPUPercentDelta(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	cid := ps.containerID
+	ps.mu.Unlock()
+
+	f.mu.Lock()
+	f.statsCPUTotal = 1_000_000_000
+	f.statsCPUSys = 10_000_000_000
+	f.mu.Unlock()
+	ps.mu.Lock()
+	m.updateStatsLocked(ctx, ps, cid)
+	ps.mu.Unlock()
+
+	f.mu.Lock()
+	f.statsCPUTotal = 1_050_000_000
+	f.statsCPUSys = 11_000_000_000
+	f.mu.Unlock()
+	ps.mu.Lock()
+	m.updateStatsLocked(ctx, ps, cid)
+	ps.mu.Unlock()
+
+	if ps.lastCPUPercent <= 0 {
+		t.Fatalf("expected positive CPU percent, got %v", ps.lastCPUPercent)
+	}
+}
+
+func TestPodTop(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	f.mu.Lock()
+	f.containers["ratchet-pod-infra"].procs = append(f.containers["ratchet-pod-infra"].procs, &fakeProc{pid: 100, cmd: "tmux", running: true})
+	f.mu.Unlock()
+
+	st, err := m.PodTop(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodTop: %v", err)
+	}
+	if st.State == "reaped" {
+		t.Fatal("expected running state")
+	}
+	if st.UserProcs != 1 {
+		t.Fatalf("user procs = %d", st.UserProcs)
+	}
+	if len(st.Processes) < 1 || st.Processes[0].PID != 100 {
+		t.Fatalf("processes = %+v", st.Processes)
+	}
+	if st.MemoryBytes == 0 || st.MemoryLimitBytes == 0 || st.SampledAt == nil {
+		t.Fatalf("stats missing: %+v", st)
+	}
+}
+
+func TestPodTopReaped(t *testing.T) {
+	m, _ := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	st, err := m.PodTop(context.Background(), pod)
+	if err != nil {
+		t.Fatalf("PodTop: %v", err)
+	}
+	if st.State != "reaped" {
+		t.Fatalf("expected reaped, got %q", st.State)
+	}
+}
+
+func TestKillPodPIDValidation(t *testing.T) {
+	m, _ := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.KillPodPID(ctx, pod, 1, ""); err == nil {
+		t.Fatal("expected pid <= 1 validation error")
+	}
+	if err := m.KillPodPID(ctx, pod, 2, "BOGUS"); err == nil {
+		t.Fatal("expected invalid signal error")
+	}
+}
+
+func TestKillPodPIDReaped(t *testing.T) {
+	m, _ := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	if err := m.KillPodPID(context.Background(), pod, 100, ""); err == nil {
+		t.Fatal("expected not-running error for reaped pod")
+	}
+}
+
+func TestKillPodPIDKillsProcess(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	f.mu.Lock()
+	f.containers["ratchet-pod-infra"].procs = append(f.containers["ratchet-pod-infra"].procs, &fakeProc{pid: 100, cmd: "sleep 100", running: true})
+	f.mu.Unlock()
+
+	if err := m.KillPodPID(ctx, pod, 100, "KILL"); err != nil {
+		t.Fatalf("KillPodPID: %v", err)
+	}
+	f.mu.Lock()
+	var dead bool
+	for _, p := range f.containers["ratchet-pod-infra"].procs {
+		if p.pid == 100 && !p.running {
+			dead = true
+		}
+	}
+	f.mu.Unlock()
+	if !dead {
+		t.Fatal("process not killed")
+	}
+}
+
+func TestNormalizeSignal(t *testing.T) {
+	cases := map[string]string{
+		"":        "TERM",
+		"term":    "TERM",
+		"TERM":    "TERM",
+		"SIGKILL": "KILL",
+		"INT":     "INT",
+		"HUP":     "HUP",
+	}
+	for in, want := range cases {
+		got, err := normalizeSignal(in)
+		if err != nil || got != want {
+			t.Errorf("normalizeSignal(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	if _, err := normalizeSignal("BOGUS"); err == nil {
+		t.Fatal("expected error for bogus signal")
+	}
+}
+
+func TestParseProcTopOutput(t *testing.T) {
+	ps := &podState{procSamples: map[string]procCPUSample{}}
+	now := time.Now()
+	out := "PROC\tp1\t100\n" +
+		"100\t2\troot\tS\t4\t500\t500\t1000\t256\t110000\tsleep 100\n" +
+		"2\t1\troot\tS\t1\t0\t0\t10\t64\t110000\tsleep infinity\n"
+
+	procs, pidToProc := parseProcTopOutput(out, now, 8388608, ps)
+	if len(procs) != 2 {
+		t.Fatalf("procs = %d", len(procs))
+	}
+	if pidToProc[100] != "p1" {
+		t.Fatalf("pidToProc = %v", pidToProc)
+	}
+	p := procs[0]
+	if p.PID != 100 || p.RSSBytes != 256*4096 || p.CPUTimeSec != 10.0 || p.ElapsedSec != 1090 {
+		t.Fatalf("parsed process = %+v", p)
 	}
 }

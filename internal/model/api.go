@@ -7,8 +7,14 @@ type MeResponse struct {
 	STTEnabled     bool   `json:"stt_enabled"`
 	STTModel       string `json:"stt_model,omitempty"`
 	DefaultModel   string `json:"default_model"`
+	VisionModel    string `json:"vision_model,omitempty"`
 	LLMBaseURL     string `json:"llm_base_url"`
 	MaxBotHops     int    `json:"max_bot_hops"`
+}
+
+// KillProcessRequest is posted to POST /api/pods/{podID}/processes/{pid}/kill.
+type KillProcessRequest struct {
+	Signal string `json:"signal,omitempty"` // "TERM" (default) | "KILL"
 }
 
 // PodWithDetails bundles a Pod with its bots and live VM status for GET /api/pods.

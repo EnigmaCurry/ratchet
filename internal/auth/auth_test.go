@@ -41,13 +41,16 @@ func TestMiddlewareIdentity(t *testing.T) {
 		headers map[string]string
 		want    string
 	}{
-		{"primary", map[string]string{"X-Forwarded-User": "alice"}, "alice"},
+		{"primary email", map[string]string{"X-Auth-Request-Email": "ryan@example.com"}, "ryan@example.com"},
+		{"forwarded email", map[string]string{"X-Forwarded-Email": "carol@example.com"}, "carol@example.com"},
+		{"fallback forwarded user", map[string]string{"X-Forwarded-User": "alice"}, "alice"},
 		{"trimmed", map[string]string{"X-Forwarded-User": "  alice  "}, "alice"},
-		{"fallback auth request", map[string]string{"X-Auth-Request-User": "bob"}, "bob"},
-		{"fallback email", map[string]string{"X-Forwarded-Email": "carol@example.com"}, "carol@example.com"},
-		{"primary wins", map[string]string{
-			"X-Forwarded-User": "alice", "X-Auth-Request-User": "bob", "X-Forwarded-Email": "carol@example.com",
-		}, "alice"},
+		{"fallback auth request user", map[string]string{"X-Auth-Request-User": "bob"}, "bob"},
+		{"email wins over opaque oidc sub hash", map[string]string{
+			"X-Forwarded-User":    "b7ca6332fdae1fd551368b98e8aceac3db18fc16873a84c667735be6b0461bfa",
+			"X-Auth-Request-User": "b7ca6332fdae1fd551368b98e8aceac3db18fc16873a84c667735be6b0461bfa",
+			"X-Forwarded-Email":   "ryan@rymcg.tech",
+		}, "ryan@rymcg.tech"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

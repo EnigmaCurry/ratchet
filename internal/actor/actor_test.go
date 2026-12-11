@@ -951,4 +951,71 @@ func TestPodMediaVisionEnrichmentAndLazySandboxSync(t *testing.T) {
 	if synced != string(pngBytes) {
 		t.Fatalf("expected /workspace/uploads/%s to be synced into sandbox, got %q", filename, synced)
 	}
+
+	// 3. The old "[Attached image synced in sandbox at ...]" hint must NOT be
+	// appended to the user message content anymore.
+	if strings.Contains(lastMsg.Content, "Attached image synced in sandbox") {
+		t.Fatalf("stale sandbox-sync hint present: %q", lastMsg.Content)
+	}
+}
+
+func TestVisionModelFor(t *testing.T) {
+	env, _ := newTestEnv(t)
+	env.engine.deps.Cfg.LLMVisionModel = "cfg-vision"
+	env.engine.deps.Cfg.LLMDefaultModel = "cfg-text"
+
+	cases := []struct {
+		bot  model.Bot
+		want string
+	}{
+		{model.Bot{VisionModel: "bot-vision", Model: "bot-text"}, "bot-vision"},
+		{model.Bot{Model: "bot-text"}, "cfg-vision"},
+		{model.Bot{Model: ""}, "cfg-vision"},
+	}
+	for i, tc := range cases {
+		if got := env.engine.visionModelFor(tc.bot); got != tc.want {
+			t.Errorf("case %d: visionModelFor = %q, want %q", i, got, tc.want)
+		}
+	}
+	// With no per-bot or daemon vision model, fall back to the text model.
+	env.engine.deps.Cfg.LLMVisionModel = ""
+	if got := env.engine.visionModelFor(model.Bot{Model: "bot-text"}); got != "bot-text" {
+		t.Errorf("fallback = %q, want bot-text", got)
+	}
+}
+
+func TestVisionFallbackNotice(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	logs := NewLogBuffer(50, env.hub)
+	env.engine.deps.Logs = logs
+	pod := env.addPod("pod-infra", "infra")
+	bot := env.addBot("bot-ops", pod.ID, "ops")
+
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{Content: "I described the image", VisionFallbackError: "llm: upstream 400 Bad Request: image input is not supported - server started without --mmproj"},
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "describe this"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 1 }, "one LLM call")
+
+	entries := logs.List()
+	if len(entries) == 0 || entries[0].Source != "llm-vision" || entries[0].Level != "warn" {
+		t.Fatalf("unexpected log entries: %+v", entries)
+	}
+	if !strings.Contains(entries[0].Details, "mmproj") {
+		t.Fatalf("log details missing upstream snippet: %+v", entries[0])
+	}
+
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	var found bool
+	for _, m := range msgs {
+		if m.EventType == model.EventErrorNotice && strings.Contains(m.Content, "mmproj") && m.Role == "system" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no vision error_notice recorded in thread")
+	}
 }

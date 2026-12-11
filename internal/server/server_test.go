@@ -268,6 +268,16 @@ type fakeSandbox struct {
 	mu      sync.Mutex
 	bytes   map[string][]byte // keyed by path, served by ReadFileBytes
 	written map[string][]byte // keyed by path, captured by WriteFileBytesIfActive
+
+	topStatus model.PodVMStatus
+	topErr    error
+	killErr   error
+	killed    []killReq
+}
+
+type killReq struct {
+	pid    int
+	signal string
 }
 
 func newFakeSandbox() *fakeSandbox {
@@ -315,11 +325,23 @@ func (f *fakeSandbox) ListPodSkillFilesIfActive(context.Context, model.Pod, stri
 func (f *fakeSandbox) PodStatus(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {
 	return model.PodVMStatus{PodID: pod.ID, PodSlug: pod.Slug, State: "reaped"}, nil
 }
+func (f *fakeSandbox) PodTop(_ context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.topStatus, f.topErr
+}
+func (f *fakeSandbox) KillPodPID(_ context.Context, pod model.Pod, pid int, signal string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.killed = append(f.killed, killReq{pid: pid, signal: signal})
+	return f.killErr
+}
 func (f *fakeSandbox) ResetPodVM(context.Context, model.Pod) error               { return nil }
 func (f *fakeSandbox) RemovePodResources(context.Context, model.Pod, bool) error { return nil }
 func (f *fakeSandbox) BeginTurn(string)                                          {}
 func (f *fakeSandbox) EndTurn(string)                                            {}
 func (f *fakeSandbox) SetExitCallback(func(model.ProcessExitNotice))             {}
+func (f *fakeSandbox) SetVMStatusCallback(func(model.PodVMStatus))               {}
 func (f *fakeSandbox) StartReaper(context.Context)                               {}
 
 func TestInterviewReplyAndMediaEndpoints(t *testing.T) {
@@ -602,6 +624,101 @@ func TestTranscribeDisabled(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "voice transcription is not configured") {
 		t.Fatalf("unexpected 503 body: %s", rec.Body.String())
+	}
+}
+
+func TestMeVisionModel(t *testing.T) {
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", LLMVisionModel: "llava-v1.6-vicuna", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/me expected 200, got %d", rec.Code)
+	}
+	var me model.MeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatalf("decode me: %v", err)
+	}
+	if me.VisionModel != "llava-v1.6-vicuna" {
+		t.Fatalf("VisionModel = %q", me.VisionModel)
+	}
+}
+
+func TestPodTopAndKillRoutes(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "top-pod", DisplayName: "Top"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+
+	sb := newFakeSandbox()
+	sb.topStatus = model.PodVMStatus{PodID: pod.ID, PodSlug: pod.Slug, State: "active", CPUPercent: 12.5, MemoryBytes: 1048576}
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// GET top.
+	req := httptest.NewRequest(http.MethodGet, "/api/pods/"+pod.ID+"/top", nil)
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET top expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var top model.PodVMStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &top); err != nil {
+		t.Fatalf("decode top: %v", err)
+	}
+	if top.State != "active" || top.CPUPercent != 12.5 {
+		t.Fatalf("unexpected top: %+v", top)
+	}
+
+	// Kill with a signal.
+	req = httptest.NewRequest(http.MethodPost, "/api/pods/"+pod.ID+"/processes/100/kill", strings.NewReader(`{"signal":"KILL"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("kill expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	sb.mu.Lock()
+	killed := len(sb.killed)
+	var lastSig string
+	if killed > 0 {
+		lastSig = sb.killed[killed-1].signal
+	}
+	sb.mu.Unlock()
+	if killed != 1 || lastSig != "KILL" {
+		t.Fatalf("unexpected kill requests: %+v", sb.killed)
+	}
+
+	// Invalid pid -> 400.
+	req = httptest.NewRequest(http.MethodPost, "/api/pods/"+pod.ID+"/processes/notanumber/kill", strings.NewReader(`{}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid pid expected 400, got %d", rec.Code)
 	}
 }
 

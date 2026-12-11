@@ -77,6 +77,7 @@ type Bot struct {
 	Description        string            `json:"description"`
 	SystemPrompt       string            `json:"system_prompt"`
 	Model              string            `json:"model"`
+	VisionModel        string            `json:"vision_model,omitempty"`
 	ReasoningEffort    string            `json:"reasoning_effort"`
 	Temperature        float64           `json:"temperature"`
 	ContextWindow      int               `json:"context_window"`
@@ -196,22 +197,36 @@ type SkillMeta struct {
 
 // PodVMStatus describes the live container state of a Pod's stateless sandbox.
 type PodVMStatus struct {
-	PodID         string        `json:"pod_id"`
-	PodSlug       string        `json:"pod_slug"`
-	State         string        `json:"state"` // reaped | booting | active | idle_grace
-	ContainerName string        `json:"container_name"`
-	ContainerID   string        `json:"container_id,omitempty"`
-	Image         string        `json:"image"`
-	ActiveTurns   int           `json:"active_turns"`
-	UserProcs     int           `json:"user_procs"`
-	Processes     []ProcessInfo `json:"processes,omitempty"`
-	IdleSince     *time.Time    `json:"idle_since,omitempty"`
+	PodID            string        `json:"pod_id"`
+	PodSlug          string        `json:"pod_slug"`
+	State            string        `json:"state"` // reaped | booting | active | idle_grace
+	ContainerName    string        `json:"container_name"`
+	ContainerID      string        `json:"container_id,omitempty"`
+	Image            string        `json:"image"`
+	ActiveTurns      int           `json:"active_turns"`
+	UserProcs        int           `json:"user_procs"`
+	CPUPercent       float64       `json:"cpu_percent"`                  // 100.0 = 1 full CPU core
+	CPUCores         int           `json:"cpu_cores,omitempty"`          // online CPUs available to container
+	MemoryBytes      uint64        `json:"memory_bytes,omitempty"`       // current working-set RAM bytes
+	MemoryLimitBytes uint64        `json:"memory_limit_bytes,omitempty"` // cgroup/host memory limit bytes
+	Processes        []ProcessInfo `json:"processes,omitempty"`
+	SampledAt        *time.Time    `json:"sampled_at,omitempty"`
+	IdleSince        *time.Time    `json:"idle_since,omitempty"`
 }
 
 // ProcessInfo represents either a tracked background job or a live container process.
 type ProcessInfo struct {
 	ProcID       string     `json:"proc_id,omitempty"`
 	PID          int        `json:"pid,omitempty"`
+	PPID         int        `json:"ppid,omitempty"`
+	User         string     `json:"user,omitempty"`
+	State        string     `json:"state,omitempty"`        // R, S, D, Z, T, I
+	Threads      int        `json:"threads,omitempty"`
+	CPUPercent   float64    `json:"cpu_percent"`            // instantaneous delta %CPU (100.0 = 1 core)
+	MemPercent   float64    `json:"mem_percent,omitempty"`  // RSS / MemoryLimitBytes * 100
+	RSSBytes     uint64     `json:"rss_bytes,omitempty"`    // resident set size in bytes
+	CPUTimeSec   float64    `json:"cpu_time_sec,omitempty"` // cumulative utime+stime seconds
+	ElapsedSec   int64      `json:"elapsed_sec,omitempty"`  // process uptime in seconds
 	BotID        string     `json:"bot_id,omitempty"`
 	Command      string     `json:"command"`
 	Cwd          string     `json:"cwd,omitempty"`
@@ -271,11 +286,14 @@ type SandboxManager interface {
 	ReadRawFileIfActive(ctx context.Context, pod Pod, path string) (string, bool, error)
 	ListPodSkillFilesIfActive(ctx context.Context, pod Pod, botName string) ([]SkillFileEntry, bool, error)
 	PodStatus(ctx context.Context, pod Pod) (PodVMStatus, error)
+	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)
+	KillPodPID(ctx context.Context, pod Pod, pid int, signal string) error
 	ResetPodVM(ctx context.Context, pod Pod) error
 	RemovePodResources(ctx context.Context, pod Pod, removeVolume bool) error
 	BeginTurn(podID string)
 	EndTurn(podID string)
 	SetExitCallback(fn func(ProcessExitNotice))
+	SetVMStatusCallback(fn func(PodVMStatus))
 	StartReaper(ctx context.Context)
 }
 
@@ -329,12 +347,13 @@ type StreamDelta struct {
 
 // ChatResponse is the assembled assistant message at the end of a completion.
 type ChatResponse struct {
-	Content          string     `json:"content"`
-	ReasoningContent string     `json:"reasoning_content,omitempty"`
-	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
-	FinishReason     string     `json:"finish_reason,omitempty"`
-	PromptTokens     int        `json:"prompt_tokens,omitempty"`
-	CompletionTokens int        `json:"completion_tokens,omitempty"`
+	Content             string     `json:"content"`
+	ReasoningContent    string     `json:"reasoning_content,omitempty"`
+	ToolCalls           []ToolCall `json:"tool_calls,omitempty"`
+	FinishReason        string     `json:"finish_reason,omitempty"`
+	PromptTokens        int        `json:"prompt_tokens,omitempty"`
+	CompletionTokens    int        `json:"completion_tokens,omitempty"`
+	VisionFallbackError string     `json:"vision_fallback_error,omitempty"`
 }
 
 // LLMClient schedules and streams completions against bifrost / llama.cpp.

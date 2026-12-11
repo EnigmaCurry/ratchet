@@ -15,6 +15,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/compaction"
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/llm"
+	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/skills"
@@ -79,6 +80,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	sb.SetVMStatusCallback(func(st model.PodVMStatus) {
+		hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: st.PodID, Payload: st})
+	})
 	sb.StartReaper(ctx)
 	if err := engine.Start(ctx); err != nil {
 		log.Fatalf("ratchet: start actor engine: %v", err)

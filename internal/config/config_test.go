@@ -72,6 +72,19 @@ func TestDockerContextResolution(t *testing.T) {
 	}
 }
 
+func TestLLMVisionModelConfig(t *testing.T) {
+	t.Setenv("RATCHET_LLM_VISION_MODEL", "Qwen2.5-VL-7B-Instruct")
+	cfg := config.FromEnv()
+	if cfg.LLMVisionModel != "Qwen2.5-VL-7B-Instruct" {
+		t.Fatalf("LLMVisionModel = %q", cfg.LLMVisionModel)
+	}
+	t.Setenv("RATCHET_LLM_VISION_MODEL", "")
+	cfg = config.FromEnv()
+	if cfg.LLMVisionModel != "" {
+		t.Fatalf("expected empty LLMVisionModel by default, got %q", cfg.LLMVisionModel)
+	}
+}
+
 func TestSTTConfigDefaultsAndBifrostTokenFallback(t *testing.T) {
 	t.Setenv("RATCHET_STT_BASE_URL", "")
 	t.Setenv("RATCHET_TRANSCRIBE_URL", "")
