@@ -1246,6 +1246,8 @@ span.turn-chip.thought.streaming:hover { background: transparent; border-color: 
 }
 .composer-menu-toggle.voice-auto.active .mi-switch { background: var(--accent); border-color: var(--accent); }
 .composer-menu-toggle.voice-auto.active .mi-switch-knob { transform: translateX(16px); background: #fff; }
+.composer-menu-toggle.voice-ptt.active .mi-switch { background: var(--accent); border-color: var(--accent); }
+.composer-menu-toggle.voice-ptt.active .mi-switch-knob { transform: translateX(16px); background: #fff; }
 .composer-menu-toggle.tts-auto.active .mi-switch { background: var(--accent); border-color: var(--accent); }
 .composer-menu-toggle.tts-auto.active .mi-switch-knob { transform: translateX(16px); background: #fff; }
 .composer-menu-toggle:disabled { opacity: 0.55; cursor: not-allowed; }
@@ -1337,6 +1339,7 @@ span.turn-chip.thought.streaming:hover { background: transparent; border-color: 
   flex: 0 0 auto;
 }
 .voice-elapsed { font-family: var(--mono); font-size: 12px; color: var(--text); min-width: 36px; flex: 0 0 auto; }
+.voice-ptt-hint { font-size: 11.5px; color: var(--text-dim); white-space: nowrap; flex: 0 0 auto; }
 .voice-meter { flex: 1; display: flex; align-items: center; gap: 2px; height: 28px; min-width: 120px; }
 .voice-bar {
   flex: 1;

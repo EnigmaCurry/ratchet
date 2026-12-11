@@ -1784,21 +1784,29 @@ function playTtsPreview(voice, displayName) {
 // --- Composer Input settings popover (voice + spoken summaries) ------------
 
 function composerSettingsActive(bot) {
-  return voiceAutoSend() || Boolean(bot && bot.tts_enabled && ttsServerEnabled());
+  return voiceAutoSend() || pushToTalkEnabled() || Boolean(bot && bot.tts_enabled && ttsServerEnabled());
 }
 
 function renderComposerSettingsMenu(bot) {
   const autoOn = voiceAutoSend();
+  const pttOn = pushToTalkEnabled();
   const sttOn = sttEnabled();
   const autoSub = sttOn
     ? "Send automatically after voice transcription"
     : "Send automatically after voice transcription (voice input not configured)";
+  const pttSub = sttOn
+    ? "Hold Spacebar when unfocused to talk (Esc unfocuses input)"
+    : "Hold Spacebar when unfocused to talk (voice input not configured)";
   const ttsOn = ttsServerEnabled();
   const botTts = Boolean(bot && bot.tts_enabled);
   return `
     <div class="composer-popover-title">Input settings</div>
     <button type="button" class="composer-menu-toggle voice-auto ${autoOn ? "active" : ""}" data-action="voice-auto-send" role="switch" aria-checked="${autoOn ? "true" : "false"}">
       <span class="mi-main"><span>⚡ Auto-send</span><span class="mi-sub">${autoSub}</span></span>
+      <span class="mi-switch"><span class="mi-switch-knob"></span></span>
+    </button>
+    <button type="button" class="composer-menu-toggle voice-ptt ${pttOn ? "active" : ""}" data-action="voice-push-to-talk" role="switch" aria-checked="${pttOn ? "true" : "false"}">
+      <span class="mi-main"><span>🎙 Push to talk (Space)</span><span class="mi-sub">${pttSub}</span></span>
       <span class="mi-switch"><span class="mi-switch-knob"></span></span>
     </button>
     <button type="button" class="composer-menu-toggle tts-auto ${botTts ? "active" : ""}" data-action="bot-tts-toggle" data-bot-id="${escAttr(bot.id)}" role="switch" aria-checked="${botTts ? "true" : "false"}" ${!ttsOn ? "disabled" : ""}>
@@ -2940,12 +2948,20 @@ function renderAttachmentChips(atts) {
     .join("");
 }
 
+function voiceMicTitle() {
+  if (!sttEnabled()) return "Voice input not configured — run 'just transcribe-up' and set RATCHET_STT_BASE_URL";
+  return pushToTalkEnabled()
+    ? "Record voice (Alt+M, or hold Spacebar when input is unfocused)"
+    : "Record voice (Alt+M)";
+}
+
 function renderComposer(bot) {
   const draft = state.composerDrafts.get(bot.id) || "";
   const atts = getAttachments(bot.id);
   const sttOn = sttEnabled();
   const settingsActive = composerSettingsActive(bot);
-  const micBtn = `<button type="button" class="btn voice-btn ${sttOn ? "" : "stt-disabled"}" id="voice-mic-btn" data-action="voice-toggle" aria-label="Record voice (Alt+M)" title="${sttOn ? "Record voice (Alt+M)" : "Voice input not configured — run 'just transcribe-up' and set RATCHET_STT_BASE_URL"}">🎙</button>`;
+  const micTitle = voiceMicTitle();
+  const micBtn = `<button type="button" class="btn voice-btn ${sttOn ? "" : "stt-disabled"}" id="voice-mic-btn" data-action="voice-toggle" aria-label="${escAttr(micTitle)}" title="${escAttr(micTitle)}">🎙</button>`;
   return `
     <div class="composer" data-bot-id="${escAttr(bot.id)}">
       <input type="file" id="composer-file" accept="image/*" hidden />
@@ -2971,13 +2987,18 @@ function renderComposer(bot) {
 }
 
 function closeComposerMenus() {
+  const active = document.activeElement;
   for (const menuId of ["composer-attach-menu", "composer-settings-menu"]) {
     const menu = $("#" + menuId);
-    if (menu) menu.hidden = true;
+    if (menu) {
+      if (active && menu.contains(active) && typeof active.blur === "function") active.blur();
+      menu.hidden = true;
+    }
   }
   for (const btnId of ["composer-plus-btn", "composer-settings-btn"]) {
     const btn = $("#" + btnId);
     if (btn) {
+      if (active === btn && typeof btn.blur === "function") btn.blur();
       btn.setAttribute("aria-expanded", "false");
       btn.classList.remove("menu-open");
     }
@@ -3042,6 +3063,13 @@ function wireComposer(bot) {
   const sendBtn = $("#send-btn");
   if (ta) {
     ta.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && voice.state !== "recording") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeComposerMenus();
+        ta.blur();
+        return;
+      }
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         submitComposer();
@@ -3171,6 +3199,7 @@ async function submitComposer() {
   if (!bot) return;
   const ta = $("#composer-input");
   if (!ta) return;
+  const wasFocused = document.activeElement === ta;
   const rawText = ta.value;
   const atts = getAttachments(bot.id);
 
@@ -3222,7 +3251,7 @@ async function submitComposer() {
 
   try {
     await postMessage(bot.id, content);
-    if (ta) ta.focus();
+    if (ta && wasFocused) ta.focus();
   } catch (err) {
     // Restore on failure so the user never loses their draft.
     if (prevBotState) state.botStates.set(bot.id, prevBotState);
@@ -3291,17 +3320,31 @@ const voice = {
   inflight: false,
   inflightPromise: null,
   anchor: null, // {kind, findInput, start, end, needsSpace, botId}
+  ptt: false, // true when current session was started via Spacebar push-to-talk
 };
+
+let pttSpaceHeld = false;
 
 function sttEnabled() {
   return !!(state.me && state.me.stt_enabled);
 }
 
 function voiceAutoSend() {
-  return localStorage.getItem("ratchet.voiceAutoSend") === "on";
+  return storageGet("ratchet.voiceAutoSend") === "on";
 }
 function setVoiceAutoSend(v) {
-  localStorage.setItem("ratchet.voiceAutoSend", v ? "on" : "off");
+  storageSet("ratchet.voiceAutoSend", v ? "on" : "off");
+}
+
+function pushToTalkEnabled() {
+  return storageGet("ratchet.pushToTalk") === "on";
+}
+function setPushToTalk(v) {
+  storageSet("ratchet.pushToTalk", v ? "on" : "off");
+  if (!v && voice.ptt && (voice.state === "recording" || voice.state === "requesting")) {
+    pttSpaceHeld = false;
+    finishVoice(false);
+  }
 }
 
 function pickVoiceMime() {
@@ -3385,17 +3428,22 @@ function voiceReset() {
   voice.state = "idle";
   voice.target = null;
   voice.cancelled = false;
+  voice.ptt = false;
   renderVoiceUI();
 }
 
 function renderVoiceBar() {
   if (voice.state === "recording") {
     const doneLabel = voiceAutoSend() ? "Transcribe & Send" : "🎙 Done";
+    const pttHint = voice.ptt
+      ? `<span class="voice-ptt-hint">${voiceAutoSend() ? "Release Space to send" : "Release Space when done"}</span>`
+      : "";
     const bars = Array.from({ length: 16 }, () => '<span class="voice-bar"></span>').join("");
     return `
       <div class="voice-bar-card recording">
         <span class="voice-rec-dot"></span>
         <span class="voice-elapsed" id="voice-elapsed">0:00</span>
+        ${pttHint}
         <div class="voice-meter">${bars}</div>
         <button type="button" class="btn ghost small" data-action="voice-cancel">Cancel</button>
         <button type="button" class="btn primary small" data-action="voice-done">${doneLabel}</button>
@@ -3420,6 +3468,9 @@ function updateVoiceMicButton() {
   btn.classList.toggle("requesting", voice.state === "requesting");
   btn.disabled = voice.state === "transcribing" || voice.state === "requesting";
   btn.textContent = voice.state === "recording" ? "⏹" : "🎙";
+  const title = voiceMicTitle();
+  btn.title = title;
+  btn.setAttribute("aria-label", title);
 }
 
 function renderVoiceUI() {
@@ -3437,8 +3488,19 @@ function updateVoiceAutoSendButton() {
   updateInputSettingsButton();
 }
 
+function updatePushToTalkButton() {
+  const on = pushToTalkEnabled();
+  $$(".voice-ptt").forEach((b) => {
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-checked", on ? "true" : "false");
+  });
+  updateInputSettingsButton();
+  updateVoiceMicButton();
+}
+
 function toggleVoice(target) {
   if (voice.state === "recording") {
+    pttSpaceHeld = false;
     finishVoice(true);
     return;
   }
@@ -3448,7 +3510,7 @@ function toggleVoice(target) {
   startVoice(target || { kind: "composer", botId: bot.id });
 }
 
-async function startVoice(target) {
+async function startVoice(target, opts = {}) {
   if (!sttEnabled()) {
     toast("Voice transcription is not configured — run 'just transcribe-up' and set RATCHET_STT_BASE_URL", "error");
     return;
@@ -3457,6 +3519,10 @@ async function startVoice(target) {
     toast("Microphone access requires HTTPS or localhost", "error");
     return;
   }
+  if (ttsPlayer.speaking) {
+    stopTtsPlayback();
+  }
+  voice.ptt = Boolean(opts.ptt);
   voice.target = target;
   voice.chunks = [];
   voice.pcmChunks = [];
@@ -4661,6 +4727,30 @@ async function submitInterview(id, opts = {}) {
 // ---------------------------------------------------------------------------
 // 9. Modals (pods, bots, skills, schedules, logs)
 // ---------------------------------------------------------------------------
+
+function isModalOpen() {
+  const root = $("#modal-root");
+  return Boolean(root && root.childElementCount > 0);
+}
+
+function isFormOrInteractiveElement(el) {
+  if (!el || el === document.body || el === document.documentElement) return false;
+  if (el.isContentEditable) return true;
+  const tag = (el.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "OPTION" || tag === "SUMMARY") {
+    return true;
+  }
+  if (typeof el.closest === "function") {
+    if (
+      el.closest(
+        'input, textarea, select, button, summary, a[href], [contenteditable="true"], [role="button"], [role="switch"], [role="checkbox"], [role="menuitem"], [role="tab"], [role="textbox"], #ws-terminal-host, .xterm'
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function openModal(title, bodyHTML, opts = {}) {
   stopPodTopPolling();
@@ -11276,6 +11366,12 @@ document.addEventListener("click", (e) => {
       setVoiceAutoSend(!voiceAutoSend());
       updateVoiceAutoSendButton();
       renderVoiceUI();
+      if (e.detail > 0 && typeof el.blur === "function") el.blur();
+      break;
+    case "voice-push-to-talk":
+      setPushToTalk(!pushToTalkEnabled());
+      updatePushToTalkButton();
+      if (e.detail > 0 && typeof el.blur === "function") el.blur();
       break;
     case "bot-tts-toggle": {
       const botId = el.dataset.botId;
@@ -11486,6 +11582,7 @@ document.addEventListener("keydown", (e) => {
   if (voice.state === "recording") {
     if (e.key === "Enter" && !(e.target && (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT"))) {
       e.preventDefault();
+      pttSpaceHeld = false;
       finishVoice(true);
       return;
     }
@@ -11493,6 +11590,38 @@ document.addEventListener("keydown", (e) => {
       e.preventDefault();
       finishVoice(false);
       return;
+    }
+  }
+  // Spacebar Push-to-Talk (hold while speaking) when enabled in Input Settings
+  // and focus is not on any form/interactive element or modal.
+  const isSpace = e.code === "Space" || e.key === " ";
+  if (isSpace) {
+    if (pttSpaceHeld || voice.ptt) {
+      e.preventDefault();
+      return;
+    }
+    if (
+      !mod &&
+      !e.altKey &&
+      !e.shiftKey &&
+      !e.isComposing &&
+      pushToTalkEnabled() &&
+      !isModalOpen() &&
+      !isFormOrInteractiveElement(document.activeElement) &&
+      !isFormOrInteractiveElement(e.target)
+    ) {
+      const bot = selectedBot();
+      const pod = selectedPod();
+      if (bot && pod && !isPodLocked(pod)) {
+        e.preventDefault();
+        if (e.repeat) return;
+        closeComposerMenus();
+        if (voice.state === "idle") {
+          pttSpaceHeld = true;
+          startVoice({ kind: "composer", botId: bot.id }, { ptt: true });
+        }
+        return;
+      }
     }
   }
   if ($("#draw-canvas")) {
@@ -11514,7 +11643,38 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.key === "Escape") {
     closeComposerMenus();
-    closeModal();
+    if (isModalOpen()) {
+      closeModal();
+      return;
+    }
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && typeof active.blur === "function") {
+      e.preventDefault();
+      active.blur();
+    }
+  }
+});
+
+window.addEventListener("keyup", (e) => {
+  if (e.code === "Space" || e.key === " ") {
+    const wasHeld = pttSpaceHeld;
+    pttSpaceHeld = false;
+    if (wasHeld || voice.ptt) {
+      e.preventDefault();
+      if (voice.ptt && (voice.state === "recording" || voice.state === "requesting")) {
+        finishVoice(true);
+      }
+    }
+  }
+});
+
+window.addEventListener("blur", () => {
+  if (pttSpaceHeld || voice.ptt) {
+    pttSpaceHeld = false;
+    if (voice.ptt) {
+      if (voice.state === "recording") finishVoice(true);
+      else if (voice.state === "requesting") finishVoice(false);
+    }
   }
 });
 
