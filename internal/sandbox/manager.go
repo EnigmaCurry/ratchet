@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -15,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -843,6 +846,239 @@ func (m *SandboxManager) ReadFileBytes(ctx context.Context, pod model.Pod, path 
 		return nil, fmt.Errorf("sandbox: file %s exceeds %d bytes", path, maxBytes)
 	}
 	return data, nil
+}
+
+// workspaceListPy is the Python 3 listing script used by ListWorkspaceDir.
+// It emits a compact JSON array of {"n","d","s","m"} objects for the immediate
+// children of the directory named by argv[1], skipping "." / "..", broken
+// symlinks, and symlinks whose resolved target escapes /workspace.
+const workspaceListPy = `
+import os, sys, json
+root = sys.argv[1]
+if not os.path.exists(root):
+    sys.exit(44)
+if not os.path.isdir(root):
+    sys.exit(45)
+out = []
+for name in os.listdir(root):
+    if name in ('.', '..'):
+        continue
+    full = os.path.join(root, name)
+    try:
+        st = os.stat(full)
+    except OSError:
+        continue
+    if os.path.islink(full):
+        real = os.path.realpath(full)
+        if not (real == '/workspace' or real.startswith('/workspace/')):
+            continue
+    is_dir = os.path.isdir(full)
+    out.append({"n": name, "d": is_dir, "s": 0 if is_dir else st.st_size, "m": int(st.st_mtime)})
+json.dump(out, sys.stdout)
+`
+
+// workspaceListSh is the POSIX sh + stat fallback listing script, emitting the
+// same compact JSON array when python3 is unavailable in the sandbox image.
+const workspaceListSh = `
+d="$1"
+[ -e "$d" ] || exit 44
+[ -d "$d" ] || exit 45
+printf '['
+first=1
+for e in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+  [ -e "$e" ] || continue
+  name=${e##*/}
+  if [ -L "$e" ]; then
+    t=$(readlink -f "$e" 2>/dev/null) || continue
+    case "$t" in
+      /workspace|/workspace/*) ;;
+      *) continue ;;
+    esac
+  fi
+  if [ -d "$e" ]; then isd=true; sz=0; else isd=false; sz=$(stat -c '%s' "$e" 2>/dev/null || printf 0); fi
+  mt=$(stat -c '%Y' "$e" 2>/dev/null || printf 0)
+  n=$(printf '%s' "$name" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+  [ "$first" = 1 ] || printf ','
+  first=0
+  printf '{"n":"%s","d":%s,"s":%s,"m":%s}' "$n" "$isd" "$sz" "$mt"
+done
+printf ']'
+`
+
+// workspaceListEntry is one JSON object emitted by the listing scripts.
+type workspaceListEntry struct {
+	Name  string `json:"n"`
+	IsDir bool   `json:"d"`
+	Size  int64  `json:"s"`
+	MTime int64  `json:"m"`
+}
+
+// ListWorkspaceDir lists the immediate children of dirPath under /workspace,
+// sorting directories before files and then by case-insensitive name.
+func (m *SandboxManager) ListWorkspaceDir(ctx context.Context, pod model.Pod, dirPath string) ([]model.WorkspaceEntry, error) {
+	if dirPath == "" {
+		dirPath = workspaceDir
+	}
+	clean, err := validatePath(dirPath, workspaceDir)
+	if err != nil {
+		return nil, err
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.pod = pod
+	containerID, err := m.ensureLocked(ctx, ps, pod)
+	if err != nil {
+		return nil, err
+	}
+	return m.listWorkspaceDirInContainer(ctx, containerID, clean)
+}
+
+func (m *SandboxManager) listWorkspaceDirInContainer(ctx context.Context, containerID, clean string) ([]model.WorkspaceEntry, error) {
+	stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"python3", "-c", workspaceListPy, clean},
+	}, false)
+	if code == 44 {
+		return nil, fmt.Errorf("sandbox: directory %s not found: %w", clean, os.ErrNotExist)
+	}
+	if code == 45 {
+		return nil, fmt.Errorf("sandbox: %s is not a directory", clean)
+	}
+	if err != nil || code != 0 {
+		// python3 unavailable (or script failed): fall back to POSIX sh + stat.
+		stdout, stderr, code, err = m.execInContainer(ctx, containerID, ExecConfig{
+			AttachStdout: true,
+			AttachStderr: true,
+			Cmd:          []string{"sh", "-c", workspaceListSh, "sh", clean},
+		}, false)
+		if code == 44 {
+			return nil, fmt.Errorf("sandbox: directory %s not found: %w", clean, os.ErrNotExist)
+		}
+		if code == 45 {
+			return nil, fmt.Errorf("sandbox: %s is not a directory", clean)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: list %s failed: %w", clean, err)
+		}
+		if code != 0 {
+			return nil, fmt.Errorf("sandbox: list %s failed (exit %d): %s", clean, code, strings.TrimSpace(stderr))
+		}
+	}
+
+	var items []workspaceListEntry
+	if err := json.Unmarshal([]byte(stdout), &items); err != nil {
+		return nil, fmt.Errorf("sandbox: parse listing of %s: %w", clean, err)
+	}
+	entries := make([]model.WorkspaceEntry, 0, len(items))
+	for _, it := range items {
+		entries = append(entries, model.WorkspaceEntry{
+			Name:    it.Name,
+			Path:    filepath.Join(clean, it.Name),
+			IsDir:   it.IsDir,
+			Size:    it.Size,
+			ModTime: time.Unix(it.MTime, 0).UTC(),
+		})
+	}
+	sortWorkspaceEntries(entries)
+	return entries, nil
+}
+
+// sortWorkspaceEntries orders directories before files, then by case-insensitive
+// name ascending, breaking ties with the exact (case-sensitive) name.
+func sortWorkspaceEntries(entries []model.WorkspaceEntry) {
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsDir != entries[j].IsDir {
+			return entries[i].IsDir
+		}
+		li, lj := strings.ToLower(entries[i].Name), strings.ToLower(entries[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return entries[i].Name < entries[j].Name
+	})
+}
+
+// TrimIncompleteUTF8 removes a trailing partial UTF-8 multi-byte rune (at most
+// utf8.UTFMax-1 continuation bytes) when truncated is true, so a max-bytes cut
+// never yields invalid UTF-8. It returns the (possibly trimmed) byte slice.
+func TrimIncompleteUTF8(data []byte, truncated bool) []byte {
+	if !truncated || utf8.Valid(data) {
+		return data
+	}
+	for i := 1; i <= utf8.UTFMax-1 && i <= len(data); i++ {
+		if utf8.Valid(data[:len(data)-i]) {
+			return data[:len(data)-i]
+		}
+	}
+	return data
+}
+
+// ReadWorkspaceFile returns a bounded preview of a /workspace file (or marks it
+// a directory), preserving raw bytes 1:1 after the size header.
+func (m *SandboxManager) ReadWorkspaceFile(ctx context.Context, pod model.Pod, path string, maxBytes int) (model.WorkspaceFilePreview, error) {
+	clean, err := validatePath(path, workspaceDir)
+	if err != nil {
+		return model.WorkspaceFilePreview{}, err
+	}
+	if maxBytes <= 0 {
+		maxBytes = 1 << 20
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.pod = pod
+	containerID, err := m.ensureLocked(ctx, ps, pod)
+	if err != nil {
+		return model.WorkspaceFilePreview{}, err
+	}
+
+	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd: []string{"sh", "-c",
+			`if [ ! -e "$1" ]; then exit 44; fi; real=$(readlink -f "$1" 2>/dev/null) || exit 44; case "$real" in /workspace|/workspace/*) ;; *) exit 43 ;; esac; if [ -d "$real" ]; then printf "DIR\n"; exit 0; fi; sz=$(wc -c < "$real"); printf "FILE %s\n" "$sz"; head -c "$2" "$real"`,
+			"sh", clean, strconv.Itoa(maxBytes)},
+	})
+	if err != nil {
+		return model.WorkspaceFilePreview{}, err
+	}
+	stdout, stderr, code, err := m.docker.StartExecAttached(ctx, execID, nil)
+	if err != nil {
+		return model.WorkspaceFilePreview{}, err
+	}
+	if code == 43 {
+		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: path %s resolves outside /workspace", clean)
+	}
+	if code == 44 {
+		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: file %s not found: %w", clean, os.ErrNotExist)
+	}
+	if code != 0 {
+		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: read %s failed (exit %d): %s", clean, code, string(stderr))
+	}
+	if bytes.HasPrefix(stdout, []byte("DIR\n")) {
+		return model.WorkspaceFilePreview{Path: clean, IsDir: true}, nil
+	}
+	if !bytes.HasPrefix(stdout, []byte("FILE ")) {
+		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: unexpected output reading %s", clean)
+	}
+	nl := bytes.IndexByte(stdout, '\n')
+	if nl < 0 {
+		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: malformed output reading %s", clean)
+	}
+	size, err := strconv.ParseInt(strings.TrimSpace(string(stdout[len("FILE "):nl])), 10, 64)
+	if err != nil {
+		return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: parse size for %s: %w", clean, err)
+	}
+	data := stdout[nl+1:]
+	return model.WorkspaceFilePreview{
+		Path:      clean,
+		IsDir:     false,
+		Data:      data,
+		TotalSize: size,
+		Truncated: size > int64(len(data)),
+	}, nil
 }
 
 // WriteFile writes content under /workspace, streaming it over exec stdin.

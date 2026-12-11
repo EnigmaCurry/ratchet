@@ -342,6 +342,54 @@ type ProcessExitNotice struct {
 	FinishedAt time.Time `json:"finished_at"`
 }
 
+// WorkspaceEntry is one directory entry in a Pod's /workspace file browser listing.
+type WorkspaceEntry struct {
+	Name    string    `json:"name"`
+	Path    string    `json:"path"`
+	IsDir   bool      `json:"is_dir"`
+	Size    int64     `json:"size"`
+	ModTime time.Time `json:"mod_time,omitempty"`
+}
+
+// WorkspaceFilePreview carries a bounded byte slice of a /workspace file read
+// for the File Viewer, plus whether it was truncated to maxBytes.
+type WorkspaceFilePreview struct {
+	Path      string
+	IsDir     bool
+	Data      []byte
+	TotalSize int64
+	Truncated bool
+}
+
+// WorkspaceListResponse is returned by GET /api/pods/{podID}/workspace/list.
+type WorkspaceListResponse struct {
+	Path    string           `json:"path"`
+	Entries []WorkspaceEntry `json:"entries"`
+}
+
+// WorkspaceFileViewResponse is returned by GET /api/pods/{podID}/workspace/view.
+type WorkspaceFileViewResponse struct {
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"` // "markdown" | "image" | "text" | "binary"
+	MIME      string `json:"mime"`
+	Content   string `json:"content,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+	TotalSize int64  `json:"total_size"`
+	RawURL    string `json:"raw_url"`
+}
+
+// ShowFilePayload is the SSE payload emitted by the agent show_file tool so the
+// Web UI opens the File Viewer (or File Browser) scrolled to a line range.
+type ShowFilePayload struct {
+	PodID     string `json:"pod_id"`
+	BotID     string `json:"bot_id"`
+	Path      string `json:"path"`
+	IsDir     bool   `json:"is_dir,omitempty"`
+	StartLine int    `json:"start_line,omitempty"`
+	EndLine   int    `json:"end_line,omitempty"`
+}
+
 // SandboxManager manages per-pod stateless Docker containers, volumes, networks, processes, and files.
 type SandboxManager interface {
 	EnsurePodResources(ctx context.Context, pod Pod) error
@@ -353,6 +401,8 @@ type SandboxManager interface {
 	WriteFileBytesIfActive(ctx context.Context, pod Pod, path string, data []byte) (bool, error)
 	EditFile(ctx context.Context, pod Pod, path, target, replacement string) error
 	ReadRawFileIfActive(ctx context.Context, pod Pod, path string) (string, bool, error)
+	ListWorkspaceDir(ctx context.Context, pod Pod, dirPath string) ([]WorkspaceEntry, error)
+	ReadWorkspaceFile(ctx context.Context, pod Pod, path string, maxBytes int) (WorkspaceFilePreview, error)
 	ListPodSkillFilesIfActive(ctx context.Context, pod Pod, botName string) ([]SkillFileEntry, bool, error)
 	PodStatus(ctx context.Context, pod Pod) (PodVMStatus, error)
 	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)

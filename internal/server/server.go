@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -11,14 +12,17 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 	"github.com/google/uuid"
 )
@@ -133,6 +137,8 @@ func (s *Server) registerRoutes() {
 
 	// Pod files & media
 	authed.HandleFunc("GET /api/pods/{podID}/files", s.handleGetPodFile)
+	authed.HandleFunc("GET /api/pods/{podID}/workspace/list", s.handleListWorkspace)
+	authed.HandleFunc("GET /api/pods/{podID}/workspace/view", s.handleViewWorkspaceFile)
 	authed.HandleFunc("POST /api/pods/{podID}/media", s.handleUploadMedia)
 	authed.HandleFunc("GET /api/pods/{podID}/media/{filename}", s.handleGetMedia)
 
@@ -1173,7 +1179,7 @@ func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	path := r.URL.Query().Get("path")
+	path := filepath.Clean(r.URL.Query().Get("path"))
 	if !strings.HasPrefix(path, "/workspace/") {
 		writeError(w, http.StatusBadRequest, "path must start with /workspace/")
 		return
@@ -1198,6 +1204,133 @@ func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+func (s *Server) handleListWorkspace(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		path = "/workspace"
+	}
+	cleanPath := filepath.Clean(path)
+	if cleanPath != "/workspace" && !strings.HasPrefix(cleanPath, "/workspace/") {
+		writeError(w, http.StatusBadRequest, "path must be inside /workspace")
+		return
+	}
+	if s.deps.Sandbox == nil {
+		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
+		return
+	}
+	entries, err := s.deps.Sandbox.ListWorkspaceDir(r.Context(), pod, cleanPath)
+	if err != nil {
+		if errors.Is(err, model.ErrPodLocked) {
+			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
+			return
+		}
+		low := strings.ToLower(err.Error())
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(low, "not found") {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if strings.Contains(low, "not a directory") {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	if entries == nil {
+		entries = []model.WorkspaceEntry{}
+	}
+	writeJSON(w, http.StatusOK, model.WorkspaceListResponse{Path: cleanPath, Entries: entries})
+}
+
+func (s *Server) handleViewWorkspaceFile(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	cleanPath := filepath.Clean(r.URL.Query().Get("path"))
+	if !strings.HasPrefix(cleanPath, "/workspace/") {
+		writeError(w, http.StatusBadRequest, "path must be inside /workspace (not the root)")
+		return
+	}
+	if s.deps.Sandbox == nil {
+		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
+		return
+	}
+	preview, err := s.deps.Sandbox.ReadWorkspaceFile(r.Context(), pod, cleanPath, 1<<20)
+	if err != nil {
+		if errors.Is(err, model.ErrPodLocked) {
+			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
+			return
+		}
+		low := strings.ToLower(err.Error())
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(low, "not found") {
+			writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if strings.Contains(low, "outside") || strings.Contains(low, "escape") {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	if preview.IsDir {
+		writeError(w, http.StatusBadRequest, "path is a directory")
+		return
+	}
+
+	rawURL := fmt.Sprintf("/api/pods/%s/files?path=%s", url.PathEscape(pod.ID), url.QueryEscape(cleanPath))
+	resp := model.WorkspaceFileViewResponse{
+		Path:      cleanPath,
+		Name:      filepath.Base(cleanPath),
+		Kind:      "binary",
+		MIME:      "application/octet-stream",
+		TotalSize: preview.TotalSize,
+		RawURL:    rawURL,
+	}
+
+	if ct, isImg := mediaMIME(cleanPath); isImg {
+		resp.Kind = "image"
+		resp.MIME = ct
+		if strings.EqualFold(filepath.Ext(cleanPath), ".svg") && !preview.Truncated && utf8.Valid(preview.Data) {
+			resp.Content = string(preview.Data)
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	if isMarkdownExt(cleanPath) {
+		data := sandbox.TrimIncompleteUTF8(preview.Data, preview.Truncated)
+		if utf8.Valid(data) {
+			resp.Kind = "markdown"
+			resp.MIME = "text/markdown; charset=utf-8"
+			resp.Content = string(data)
+			resp.Truncated = preview.Truncated
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+	}
+
+	data := sandbox.TrimIncompleteUTF8(preview.Data, preview.Truncated)
+	if bytes.IndexByte(preview.Data, 0) < 0 && utf8.Valid(data) {
+		resp.Kind = "text"
+		resp.MIME = "text/plain; charset=utf-8"
+		resp.Content = string(data)
+		resp.Truncated = preview.Truncated
+	} else {
+		resp.Kind = "binary"
+		resp.MIME = "application/octet-stream"
+		resp.Content = ""
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
@@ -1298,8 +1431,22 @@ func mediaMIME(name string) (string, bool) {
 		return "image/svg+xml", true
 	case ".bmp":
 		return "image/bmp", true
+	case ".ico":
+		return "image/x-icon", true
+	case ".avif":
+		return "image/avif", true
 	default:
 		return "application/octet-stream", false
+	}
+}
+
+// isMarkdownExt reports whether name has a Markdown file extension.
+func isMarkdownExt(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".md", ".markdown", ".mdx":
+		return true
+	default:
+		return false
 	}
 }
 

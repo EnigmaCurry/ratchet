@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -664,6 +665,55 @@ func (f *fakeSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path str
 		return []byte(v), nil
 	}
 	return nil, fmt.Errorf("sandbox: read %s: no such file", path)
+}
+func (f *fakeSandbox) ListWorkspaceDir(ctx context.Context, pod model.Pod, dirPath string) ([]model.WorkspaceEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clean := filepath.Clean(dirPath)
+	if clean != "/workspace" && !strings.HasPrefix(clean, "/workspace/") {
+		return nil, fmt.Errorf("path escapes /workspace")
+	}
+	seen := map[string]bool{}
+	var entries []model.WorkspaceEntry
+	for p, v := range f.writtenFiles {
+		if filepath.Dir(p) == clean && !seen[p] {
+			seen[p] = true
+			entries = append(entries, model.WorkspaceEntry{Name: filepath.Base(p), Path: p, Size: int64(len(v))})
+		}
+	}
+	for p, v := range f.memoryFiles {
+		if filepath.Dir(p) == clean && !seen[p] {
+			seen[p] = true
+			entries = append(entries, model.WorkspaceEntry{Name: filepath.Base(p), Path: p, Size: int64(len(v))})
+		}
+	}
+	return entries, nil
+}
+func (f *fakeSandbox) ReadWorkspaceFile(ctx context.Context, pod model.Pod, path string, maxBytes int) (model.WorkspaceFilePreview, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if path == "/workspace" {
+		return model.WorkspaceFilePreview{Path: path, IsDir: true}, nil
+	}
+	v, ok := f.writtenFiles[path]
+	if !ok {
+		if m, mok := f.memoryFiles[path]; mok {
+			v = m
+		} else {
+			return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: file %s not found", path)
+		}
+	}
+	data := []byte(v)
+	if maxBytes > 0 && len(data) > maxBytes {
+		data = data[:maxBytes]
+	}
+	return model.WorkspaceFilePreview{
+		Path:      path,
+		IsDir:     false,
+		Data:      data,
+		TotalSize: int64(len(v)),
+		Truncated: int64(len(v)) > int64(len(data)),
+	}, nil
 }
 func (f *fakeSandbox) WriteFileBytesIfActive(ctx context.Context, pod model.Pod, path string, data []byte) (bool, error) {
 	f.mu.Lock()

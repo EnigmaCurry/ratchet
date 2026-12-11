@@ -75,6 +75,49 @@ func (m *memSandbox) ReadFileBytes(_ context.Context, pod model.Pod, path string
 	}
 	return data, nil
 }
+func (m *memSandbox) ListWorkspaceDir(_ context.Context, pod model.Pod, dirPath string) ([]model.WorkspaceEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clean := filepath.Clean(dirPath)
+	prefix := pod.ID + ":" + clean + "/"
+	seen := map[string]bool{}
+	var entries []model.WorkspaceEntry
+	for k, v := range m.files {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		rel := strings.TrimPrefix(k, prefix)
+		if rel == "" || strings.Contains(rel, "/") {
+			continue
+		}
+		p := clean + "/" + rel
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		entries = append(entries, model.WorkspaceEntry{Name: rel, Path: p, Size: int64(len(v))})
+	}
+	return entries, nil
+}
+func (m *memSandbox) ReadWorkspaceFile(_ context.Context, pod model.Pod, path string, maxBytes int) (model.WorkspaceFilePreview, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.files[pod.ID+":"+path]
+	if !ok {
+		return model.WorkspaceFilePreview{}, fmt.Errorf("file not found: %s", path)
+	}
+	data := []byte(v)
+	if maxBytes > 0 && len(data) > maxBytes {
+		data = data[:maxBytes]
+	}
+	return model.WorkspaceFilePreview{
+		Path:      path,
+		IsDir:     false,
+		Data:      data,
+		TotalSize: int64(len(v)),
+		Truncated: int64(len(v)) > int64(len(data)),
+	}, nil
+}
 func (m *memSandbox) WriteFileBytesIfActive(_ context.Context, pod model.Pod, path string, data []byte) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

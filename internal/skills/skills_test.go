@@ -539,6 +539,12 @@ func (s *fakeSandbox) ReadFile(ctx context.Context, pod model.Pod, path string, 
 func (s *fakeSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path string, maxBytes int) ([]byte, error) {
 	return nil, nil
 }
+func (s *fakeSandbox) ListWorkspaceDir(ctx context.Context, pod model.Pod, dirPath string) ([]model.WorkspaceEntry, error) {
+	return []model.WorkspaceEntry{}, nil
+}
+func (s *fakeSandbox) ReadWorkspaceFile(ctx context.Context, pod model.Pod, path string, maxBytes int) (model.WorkspaceFilePreview, error) {
+	return model.WorkspaceFilePreview{}, nil
+}
 func (s *fakeSandbox) WriteFileBytesIfActive(ctx context.Context, pod model.Pod, path string, data []byte) (bool, error) {
 	return false, nil
 }

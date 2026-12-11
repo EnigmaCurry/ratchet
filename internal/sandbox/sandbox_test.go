@@ -2096,3 +2096,57 @@ func TestRenameBotWorkspaceValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateWorkspaceRootAndTraversal(t *testing.T) {
+	if got, err := validatePath("/workspace", workspaceDir); err != nil || got != "/workspace" {
+		t.Fatalf("validatePath(/workspace) = %q, %v", got, err)
+	}
+	if _, err := validatePath("/workspace/../etc", workspaceDir); err == nil {
+		t.Fatal("validatePath(/workspace/../etc) should be rejected")
+	}
+}
+
+func TestTrimIncompleteUTF8(t *testing.T) {
+	cases := []struct {
+		name      string
+		data      []byte
+		truncated bool
+		want      []byte
+	}{
+		{"not truncated keeps invalid bytes", []byte("a\xffb"), false, []byte("a\xffb")},
+		{"valid unchanged", []byte("hello"), true, []byte("hello")},
+		{"trims one trailing continuation byte", []byte("abc\xc3"), true, []byte("abc")},
+		{"trims two trailing continuation bytes", []byte("abc\xe2\x82"), true, []byte("abc")},
+		{"trims three trailing continuation bytes", []byte("x\xf0\x9f\x98"), true, []byte("x")},
+		{"full multibyte rune intact", []byte("abc\xe2\x82\xac"), true, []byte("abc\xe2\x82\xac")},
+	}
+	for _, c := range cases {
+		if got := TrimIncompleteUTF8(c.data, c.truncated); !bytes.Equal(got, c.want) {
+			t.Errorf("%s: TrimIncompleteUTF8(%q, %v) = %q, want %q", c.name, c.data, c.truncated, got, c.want)
+		}
+	}
+}
+
+func TestSortWorkspaceEntries(t *testing.T) {
+	entries := []model.WorkspaceEntry{
+		{Name: "beta", IsDir: false},
+		{Name: "Alpha", IsDir: true},
+		{Name: "alpha", IsDir: false},
+		{Name: "Zeta", IsDir: true},
+		{Name: "BETA", IsDir: false},
+	}
+	sortWorkspaceEntries(entries)
+	var got []string
+	for _, e := range entries {
+		got = append(got, fmt.Sprintf("%s:%v", e.Name, e.IsDir))
+	}
+	want := []string{"Alpha:true", "Zeta:true", "alpha:false", "BETA:false", "beta:false"}
+	if len(got) != len(want) {
+		t.Fatalf("sort order = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("sort order = %v, want %v", got, want)
+		}
+	}
+}

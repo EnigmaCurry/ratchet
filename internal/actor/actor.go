@@ -39,6 +39,10 @@ Rules:
 - Keep MEMORY.md updated with durable facts using memory_update.
 - Use search_transcript to recall your own history and web_search/web_fetch for
   research.
+- Use show_file to open a /workspace file (with an optional line or start_line/end_line)
+  directly in the user's File Viewer pane whenever referencing or presenting a file,
+  code location, Markdown document, or generated image. You can also link files in
+  Markdown replies as [name](/workspace/path/to/file#L42).
 - Be concise and concrete. Report exact paths, exit codes, and findings.
 - For large files (>150 lines or >8 KB), never pack the entire document into a
   single write_file or bash heredoc tool call (oversized tool-call JSON can hit

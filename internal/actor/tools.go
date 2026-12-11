@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -80,6 +81,12 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"target":      strProp("Exact text to find and replace."),
 			"replacement": strProp("Replacement text."),
 		}, "path", "target", "replacement")),
+		toolDef("show_file", "Show a /workspace file (or directory) directly to the user in the UI File Viewer, optionally scrolled to and highlighting a line or line range.", objSchema(map[string]any{
+			"path":       strProp("Path inside /workspace (e.g. /workspace/docs/report.md or /workspace/src/main.go)."),
+			"line":       intProp("1-based line number to scroll to and highlight (optional)."),
+			"start_line": intProp("1-based first line to highlight (optional; overrides line)."),
+			"end_line":   intProp("1-based last line to highlight, inclusive (optional; defaults to start_line)."),
+		}, "path")),
 		toolDef("manage_process", "List, read logs of, or kill background processes in this Pod.", objSchema(map[string]any{
 			"action":     strEnumProp("Operation to perform.", []string{"list", "logs", "kill"}),
 			"proc_id":    strProp("Process id to act on (for logs/kill)."),
@@ -159,6 +166,8 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 		return e.toolWriteFile(*tc, args)
 	case "edit_file":
 		return e.toolEditFile(*tc, args)
+	case "show_file":
+		return e.toolShowFile(tc, args)
 	case "manage_process":
 		return e.toolManageProcess(*tc, args)
 	case "ask_questions", "ask_question", "interview":
@@ -283,6 +292,73 @@ func (e *Engine) toolEditFile(tc toolCtx, args map[string]any) (string, error) {
 		return "", err
 	}
 	return "Edit applied.", nil
+}
+
+func (e *Engine) toolShowFile(tc *toolCtx, args map[string]any) (string, error) {
+	rawPath := strings.TrimSpace(strArg(args, "path"))
+	if rawPath == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	if !strings.HasPrefix(rawPath, "/") {
+		base := tc.bot.DefaultCwd
+		if base == "" {
+			base = "/workspace"
+		}
+		rawPath = filepath.Join(base, rawPath)
+	}
+	cleanPath := filepath.Clean(rawPath)
+	if cleanPath != "/workspace" && !strings.HasPrefix(cleanPath, "/workspace/") {
+		return "", fmt.Errorf("path must be inside /workspace")
+	}
+
+	preview := model.WorkspaceFilePreview{Path: cleanPath, IsDir: cleanPath == "/workspace"}
+	if cleanPath != "/workspace" {
+		var err error
+		preview, err = e.deps.Sandbox.ReadWorkspaceFile(tc.ctx, tc.pod, cleanPath, 64)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	startLine := intArg(args, "start_line", 0)
+	if startLine <= 0 {
+		startLine = intArg(args, "line", 0)
+	}
+	if startLine < 0 {
+		startLine = 0
+	}
+	endLine := intArg(args, "end_line", 0)
+	if startLine > 0 && endLine < startLine {
+		endLine = startLine
+	}
+	if startLine == 0 {
+		endLine = 0
+	}
+
+	e.publish(model.SSEEvent{
+		Type:  "show_file",
+		PodID: tc.pod.ID,
+		BotID: tc.bot.ID,
+		Payload: model.ShowFilePayload{
+			PodID:     tc.pod.ID,
+			BotID:     tc.bot.ID,
+			Path:      cleanPath,
+			IsDir:     preview.IsDir || cleanPath == "/workspace",
+			StartLine: startLine,
+			EndLine:   endLine,
+		},
+	})
+
+	if preview.IsDir || cleanPath == "/workspace" {
+		return fmt.Sprintf("Displayed directory %s in the user's File Browser.", cleanPath), nil
+	}
+	if startLine > 0 {
+		if endLine > startLine {
+			return fmt.Sprintf("Displayed %s (lines %d-%d) in the user's File Viewer.", cleanPath, startLine, endLine), nil
+		}
+		return fmt.Sprintf("Displayed %s (line %d) in the user's File Viewer.", cleanPath, startLine), nil
+	}
+	return fmt.Sprintf("Displayed %s in the user's File Viewer.", cleanPath), nil
 }
 
 func (e *Engine) toolManageProcess(tc toolCtx, args map[string]any) (string, error) {

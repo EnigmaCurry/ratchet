@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -397,6 +398,11 @@ type fakeSandbox struct {
 	mu      sync.Mutex
 	bytes   map[string][]byte // keyed by path, served by ReadFileBytes
 	written map[string][]byte // keyed by path, captured by WriteFileBytesIfActive
+	dirs    map[string]bool   // directory paths, used by ListWorkspaceDir
+
+	listWorkspaceErr   error
+	readWorkspaceErr   error
+	readWorkspaceCount int
 
 	topStatus   model.PodVMStatus
 	topErr      error
@@ -419,7 +425,7 @@ type renameReq struct {
 }
 
 func newFakeSandbox() *fakeSandbox {
-	return &fakeSandbox{bytes: map[string][]byte{}, written: map[string][]byte{}}
+	return &fakeSandbox{bytes: map[string][]byte{}, written: map[string][]byte{}, dirs: map[string]bool{"/workspace": true}}
 }
 
 func (f *fakeSandbox) EnsurePodResources(context.Context, model.Pod) error { return nil }
@@ -443,6 +449,80 @@ func (f *fakeSandbox) ReadFileBytes(_ context.Context, _ model.Pod, path string,
 		v = v[:maxBytes]
 	}
 	return v, nil
+}
+func (f *fakeSandbox) ListWorkspaceDir(_ context.Context, _ model.Pod, dirPath string) ([]model.WorkspaceEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listWorkspaceErr != nil {
+		return nil, f.listWorkspaceErr
+	}
+	clean := filepath.Clean(dirPath)
+	if clean != "/workspace" && !strings.HasPrefix(clean, "/workspace/") {
+		return nil, fmt.Errorf("path escapes /workspace")
+	}
+	if clean != "/workspace" && !f.dirs[clean] {
+		return nil, os.ErrNotExist
+	}
+	var entries []model.WorkspaceEntry
+	seen := map[string]bool{}
+	for p, v := range f.bytes {
+		if filepath.Dir(p) == clean {
+			seen[p] = true
+			entries = append(entries, model.WorkspaceEntry{Name: filepath.Base(p), Path: p, Size: int64(len(v))})
+		}
+	}
+	for p, v := range f.written {
+		if filepath.Dir(p) == clean && !seen[p] {
+			seen[p] = true
+			entries = append(entries, model.WorkspaceEntry{Name: filepath.Base(p), Path: p, Size: int64(len(v))})
+		}
+	}
+	for d := range f.dirs {
+		if d != clean && filepath.Dir(d) == clean {
+			entries = append(entries, model.WorkspaceEntry{Name: filepath.Base(d), Path: d, IsDir: true})
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsDir != entries[j].IsDir {
+			return entries[i].IsDir
+		}
+		li, lj := strings.ToLower(entries[i].Name), strings.ToLower(entries[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return entries[i].Name < entries[j].Name
+	})
+	return entries, nil
+}
+func (f *fakeSandbox) ReadWorkspaceFile(_ context.Context, _ model.Pod, path string, maxBytes int) (model.WorkspaceFilePreview, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readWorkspaceCount++
+	if f.readWorkspaceErr != nil {
+		return model.WorkspaceFilePreview{}, f.readWorkspaceErr
+	}
+	if path == "/workspace" || f.dirs[path] {
+		return model.WorkspaceFilePreview{Path: path, IsDir: true}, nil
+	}
+	v, ok := f.bytes[path]
+	if !ok {
+		if w, wok := f.written[path]; wok {
+			v = w
+		} else {
+			return model.WorkspaceFilePreview{}, os.ErrNotExist
+		}
+	}
+	data := v
+	if maxBytes > 0 && len(data) > maxBytes {
+		data = data[:maxBytes]
+	}
+	return model.WorkspaceFilePreview{
+		Path:      path,
+		IsDir:     false,
+		Data:      data,
+		TotalSize: int64(len(v)),
+		Truncated: int64(len(v)) > int64(len(data)),
+	}, nil
 }
 func (f *fakeSandbox) WriteFile(context.Context, model.Pod, string, string) error { return nil }
 func (f *fakeSandbox) WriteFileBytesIfActive(_ context.Context, _ model.Pod, path string, data []byte) (bool, error) {
@@ -1911,5 +1991,188 @@ func TestWebhooksRejectedOnEncryptedPods(t *testing.T) {
 	}
 	if fa.lastWebhook != "" {
 		t.Fatalf("expected no webhook trigger (no mailbox enqueue), got %q", fa.lastWebhook)
+	}
+}
+
+func TestWorkspaceListEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
+	sb := newFakeSandbox()
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	authHeader := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "ws-pod", DisplayName: "WS"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+
+	sb.bytes["/workspace/report.md"] = []byte("# Hi\n")
+	sb.bytes["/workspace/main.go"] = []byte("package main\n")
+	sb.bytes["/workspace/.hidden"] = []byte("secret\n")
+	sb.dirs["/workspace/docs"] = true
+	sb.dirs["/workspace/src"] = true
+
+	get := func(url string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		authHeader(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := get("/api/pods/" + pod.ID + "/workspace/list?path=/workspace")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var list model.WorkspaceListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if list.Path != "/workspace" {
+		t.Fatalf("list path = %q, want /workspace", list.Path)
+	}
+	names := make([]string, len(list.Entries))
+	for i, e := range list.Entries {
+		names[i] = e.Name
+	}
+	want := []string{"docs", "src", ".hidden", "main.go", "report.md"}
+	if len(names) != len(want) {
+		t.Fatalf("list order = %v, want %v", names, want)
+	}
+	for i := range want {
+		if names[i] != want[i] {
+			t.Fatalf("list order = %v, want %v", names, want)
+		}
+	}
+	if !list.Entries[0].IsDir || !list.Entries[1].IsDir {
+		t.Fatalf("expected directories first: %+v", list.Entries)
+	}
+	if list.Entries[2].Name != ".hidden" || list.Entries[2].IsDir {
+		t.Fatalf("expected .hidden file after dirs: %+v", list.Entries[2])
+	}
+
+	// Outside /workspace (and traversal) -> 400.
+	if rec := get("/api/pods/" + pod.ID + "/workspace/list?path=/etc/passwd"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("outside path expected 400, got %d", rec.Code)
+	}
+	if rec := get("/api/pods/" + pod.ID + "/workspace/list?path=/workspace/../etc"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("traversal expected 400, got %d", rec.Code)
+	}
+
+	// Missing directory -> 404.
+	if rec := get("/api/pods/" + pod.ID + "/workspace/list?path=/workspace/nope"); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing dir expected 404, got %d", rec.Code)
+	}
+
+	// Locked (encrypted) pod -> 423.
+	sb.listWorkspaceErr = model.ErrPodLocked
+	if rec := get("/api/pods/" + pod.ID + "/workspace/list?path=/workspace"); rec.Code != http.StatusLocked {
+		t.Fatalf("locked expected 423, got %d", rec.Code)
+	}
+	sb.listWorkspaceErr = nil
+}
+
+func TestWorkspaceViewEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
+	sb := newFakeSandbox()
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	authHeader := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "ws-view-pod", DisplayName: "WSView"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+
+	sb.bytes["/workspace/report.md"] = []byte("# Hello\n")
+	sb.bytes["/workspace/main.go"] = []byte("package main\n")
+	sb.bytes["/workspace/image.png"] = []byte{0x89, 'P', 'N', 'G', 0x00, 0x00, 0x00, 0x0d}
+	sb.bytes["/workspace/data.bin"] = []byte{0x00, 0x01, 0x02, 0x03}
+	sb.bytes["/workspace/big.txt"] = []byte(strings.Repeat("a", (1<<20)+100))
+	sb.dirs["/workspace/docs"] = true
+
+	get := func(url string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		authHeader(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	view := func(path string) (int, model.WorkspaceFileViewResponse) {
+		rec := get("/api/pods/" + pod.ID + "/workspace/view?path=" + path)
+		var resp model.WorkspaceFileViewResponse
+		if rec.Code == http.StatusOK {
+			_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		}
+		return rec.Code, resp
+	}
+
+	// Markdown.
+	code, resp := view("/workspace/report.md")
+	if code != http.StatusOK || resp.Kind != "markdown" || resp.MIME != "text/markdown; charset=utf-8" || resp.Content != "# Hello\n" {
+		t.Fatalf("markdown view = %d %+v", code, resp)
+	}
+
+	// Code/text.
+	code, resp = view("/workspace/main.go")
+	if code != http.StatusOK || resp.Kind != "text" || resp.MIME != "text/plain; charset=utf-8" || resp.Content != "package main\n" {
+		t.Fatalf("text view = %d %+v", code, resp)
+	}
+
+	// PNG image with raw_url.
+	code, resp = view("/workspace/image.png")
+	if code != http.StatusOK || resp.Kind != "image" || resp.MIME != "image/png" || resp.Content != "" {
+		t.Fatalf("image view = %d %+v", code, resp)
+	}
+	if !strings.HasPrefix(resp.RawURL, "/api/pods/"+pod.ID+"/files?path=") {
+		t.Fatalf("image raw_url = %q", resp.RawURL)
+	}
+
+	// Binary with NUL bytes.
+	code, resp = view("/workspace/data.bin")
+	if code != http.StatusOK || resp.Kind != "binary" || resp.MIME != "application/octet-stream" || resp.Content != "" {
+		t.Fatalf("binary view = %d %+v", code, resp)
+	}
+
+	// >1 MiB text truncation, UTF-8 intact.
+	code, resp = view("/workspace/big.txt")
+	if code != http.StatusOK || resp.Kind != "text" || !resp.Truncated || len(resp.Content) != 1<<20 {
+		t.Fatalf("truncated text view = %d kind=%s truncated=%v len=%d", code, resp.Kind, resp.Truncated, len(resp.Content))
+	}
+
+	// Directory -> 400.
+	if code, _ := view("/workspace/docs"); code != http.StatusBadRequest {
+		t.Fatalf("directory view expected 400, got %d", code)
+	}
+
+	// Root -> 400 (view only accepts paths under /workspace).
+	if code, _ := view("/workspace"); code != http.StatusBadRequest {
+		t.Fatalf("root view expected 400, got %d", code)
 	}
 }

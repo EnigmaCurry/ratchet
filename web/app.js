@@ -82,6 +82,9 @@ const DRAW_TOOLS = [
 const MERMAID_ERROR_SENTINEL = "__mermaid_error__";
 let mermaidSeq = 0;
 
+// Narrow viewport (window / phone) media query for the responsive Chat ⇄ Files layout.
+const NARROW_WORKSPACE_MQ = window.matchMedia("(max-width: 1080px)");
+
 const state = {
   me: null,
   pods: [], // []model.PodWithDetails
@@ -106,6 +109,10 @@ const state = {
   stepUpToken: "", // ephemeral 5-minute Vault step-up token for backup key edits
   stepUpExpiresAt: 0,
   oneTimeRecoveryKey: "", // shown once in Security modal after Vault init / key rotation
+  filesPaneOpen: true, // Chat + /workspace File Browser side-by-side (wide screens)
+  mobileActivePane: "chat", // "chat" | "files" on narrow windows/phones
+  unreadShownFile: false, // badge dot on the narrow Files tab when show_file fires off-screen
+  workspaceByPod: new Map(), // podId -> workspace pane state
 };
 
 // ---- Persisted UI state (localStorage, best-effort) -------------------------
@@ -183,6 +190,16 @@ function persistComposerDrafts() {
 function persistSelectedBot() {
   if (state.selectedBotId) storageSet("ratchet.selectedBotId", state.selectedBotId);
   else storageRemove("ratchet.selectedBotId");
+}
+
+// /workspace Files pane side-by-side preference (defaults to open on wide screens).
+function filesPaneOpenInitial() {
+  const v = storageGet("ratchet.filesPaneOpen");
+  if (v === null) return true;
+  return v !== "0";
+}
+function persistFilesPaneOpen() {
+  storageSet("ratchet.filesPaneOpen", state.filesPaneOpen ? "1" : "0");
 }
 
 // Restore persisted UI state on startup.
@@ -450,6 +467,51 @@ function sanitizeImageSrc(href) {
   return u;
 }
 
+// True when `href` points at this app's own /workspace tree (so we can open it in the File Viewer).
+function isWorkspacePath(href) {
+  const s = String(href || "").trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s, location.origin);
+    if (u.origin !== location.origin) return false;
+    return u.pathname === "/workspace" || u.pathname.startsWith("/workspace/");
+  } catch {
+    return false;
+  }
+}
+
+// Parse a /workspace link (or path) into { path, startLine, endLine }.
+// Supports `#L42`, `#L42-L55`, `#42`, and `:42` / `:42-55` suffixes.
+function parseWorkspaceHref(href) {
+  const raw = String(href || "").trim();
+  if (!raw) return null;
+  let u;
+  try {
+    u = new URL(raw, location.origin);
+  } catch {
+    return null;
+  }
+  if (u.origin !== location.origin) return null;
+  let path = u.pathname;
+  if (path !== "/workspace" && !path.startsWith("/workspace/")) return null;
+  let startLine = 0;
+  let endLine = 0;
+  const hash = u.hash || "";
+  const hm = hash.match(/^#?L?(\d+)(?:-L?(\d+))?$/i);
+  if (hm) {
+    startLine = parseInt(hm[1], 10) || 0;
+    endLine = hm[2] ? parseInt(hm[2], 10) || 0 : 0;
+  } else {
+    const pm = path.match(/^(.*):(\d+)(?:-(\d+))?$/);
+    if (pm) {
+      path = pm[1];
+      startLine = parseInt(pm[2], 10) || 0;
+      endLine = pm[3] ? parseInt(pm[3], 10) || 0 : 0;
+    }
+  }
+  return { path: path || "/workspace", startLine, endLine: endLine || startLine };
+}
+
 function configureMarkdown() {
   if (!window.marked) return;
   const renderer = new window.marked.Renderer();
@@ -462,6 +524,10 @@ function configureMarkdown() {
     const text = this.parser.parseInline(token.tokens || []);
     if (!href) return text;
     const title = token.title ? ` title="${escAttr(token.title)}"` : "";
+    if (isWorkspacePath(href)) {
+      // Keep workspace links in-app (no new tab): the global click listener opens them in the File Viewer.
+      return `<a href="${escAttr(href)}"${title}>${text}</a>`;
+    }
     return `<a href="${escAttr(href)}"${title} target="_blank" rel="noopener noreferrer">${text}</a>`;
   };
   renderer.image = function (token) {
@@ -1072,6 +1138,7 @@ function renderActivityStrip(steps, opts = {}) {
 function toolIcon(name) {
   const n = name || "";
   if (n === "bash") return "⚙️";
+  if (n === "show_file") return "📂";
   if (/read/.test(n)) return "📄";
   if (/write|edit/.test(n)) return "✏️";
   if (/search/.test(n)) return "🔎";
@@ -1113,6 +1180,13 @@ function toolSummary(name, args) {
     case "ask_questions":
     case "interview":
       return "ask_questions — interview prompt";
+    case "show_file": {
+      const path = String(a.path || "");
+      const sl = a.start_line || a.line || 0;
+      const el = a.end_line || 0;
+      const line = sl ? `:${sl}${el && el > sl ? `-${el}` : ""}` : "";
+      return path ? `show_file — ${path}${line}` : "show_file";
+    }
     default: {
       const val = Object.values(a).find((v) => typeof v === "string" && v !== "");
       return val ? `${n} — ${String(val).slice(0, 60)}` : n;
@@ -1140,9 +1214,15 @@ function buildPairedSteps(steps) {
         const id = tc.id || tc.tool_call_id;
         const name = (tc.function && tc.function.name) || tc.type || "tool";
         const argsText = prettyArgs(tc.function && tc.function.arguments);
+        let rawArgs = {};
+        try {
+          rawArgs = JSON.parse((tc.function && tc.function.arguments) || "{}") || {};
+        } catch {
+          rawArgs = {};
+        }
         const hasResult = id != null && resultMap.has(id);
         if (id != null) consumed.add(id);
-        entries.push({
+        const entry = {
           index: ++idx,
           kind: "tool",
           id,
@@ -1151,7 +1231,13 @@ function buildPairedSteps(steps) {
           summary: toolSummary(name, tc.function && tc.function.arguments),
           resultText: hasResult ? resultMap.get(id) : "",
           pending: !hasResult,
-        });
+        };
+        if (name === "show_file") {
+          entry.path = rawArgs.path || rawArgs.file_path || "";
+          entry.startLine = rawArgs.start_line || rawArgs.line || 0;
+          entry.endLine = rawArgs.end_line || 0;
+        }
+        entries.push(entry);
       }
     } else if (m.role === "tool") {
       if (m.tool_call_id && consumed.has(m.tool_call_id)) continue; // already paired
@@ -1167,7 +1253,11 @@ function renderPairedStepHeader(e) {
   const status = e.pending
     ? `<span class="step-status running">⏳ running…</span>`
     : `<span class="step-status done">✓</span>`;
-  return `<div class="activity-step-head">#${e.index} ${esc(toolIcon(e.toolName) + " " + e.summary)}${status}</div>`;
+  let openBtn = "";
+  if (e.toolName === "show_file" && e.path) {
+    openBtn = `<button type="button" class="btn small ghost step-open" data-action="ws-open-target" data-path="${escAttr(e.path)}" data-start-line="${e.startLine || 0}" data-end-line="${e.endLine || 0}" title="Open in File Viewer">Open</button>`;
+  }
+  return `<div class="activity-step-head">#${e.index} ${esc(toolIcon(e.toolName) + " " + e.summary)}${openBtn}${status}</div>`;
 }
 
 function renderPairedStepBody(e) {
@@ -1609,6 +1699,8 @@ function renderThreadHead(bot, s, isActive) {
         ${modelFull ? `<span class="model-tag" title="${escAttr(modelFull)}">${esc(shortModel(modelFull))}</span>` : ""}
       </div>
       <div class="thread-actions">
+        ${!NARROW_WORKSPACE_MQ.matches ? `<button class="btn small ghost ${state.filesPaneOpen ? "active" : ""}" data-action="toggle-files-pane" title="${state.filesPaneOpen ? "Hide Files pane" : "Show Files pane"}">📁 Files</button>` : ""}
+        ${NARROW_WORKSPACE_MQ.matches ? renderPaneSwitcher() : ""}
         <button class="btn small ghost" data-action="schedules" data-bot-id="${escAttr(bot.id)}">Schedules</button>
         <button class="btn small ghost" data-action="compact" data-bot-id="${escAttr(bot.id)}" ${isActive ? "disabled" : ""}>${s === "compacting" ? "Compacting…" : "Compact"}</button>
         ${isActive ? `<button class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : ""}
@@ -1693,6 +1785,25 @@ function scrollToLatest() {
   }
 }
 
+// Auto-advance scroll while a reply streams, but keep the TOP of the turn
+// visible (pinned just below the top of the scroll area) once the response
+// grows taller than the viewport, so the user can read from line 1.
+function scrollForStreamingTurn(scrollEl, anchorEl) {
+  if (!scrollEl || !anchorEl) return;
+  const TOP_PAD = 12;
+  const scrollRect = scrollEl.getBoundingClientRect();
+  const anchorRect = anchorEl.getBoundingClientRect();
+  const maxScrollTopVisible = Math.max(0, scrollEl.scrollTop + (anchorRect.top - scrollRect.top) - TOP_PAD);
+  const bottomScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+  const target = Math.min(bottomScroll, maxScrollTopVisible);
+  const nearBottom = isNearBottom(scrollEl);
+  const belowTurn = scrollEl.scrollTop + scrollEl.clientHeight >= maxScrollTopVisible - 60;
+  if (nearBottom || belowTurn) {
+    if (target > scrollEl.scrollTop) scrollEl.scrollTop = target;
+  }
+  showLatestPill(!isNearBottom(scrollEl));
+}
+
 function snapshotActivityScroll(root) {
   const snap = {};
   root.querySelectorAll(".activity-strip-body[data-strip-key]").forEach((el) => {
@@ -1725,9 +1836,24 @@ function updateThreadTimeline(bot, pod, opts = {}) {
   hydrateVisuals(scrollEl, pod);
   wireInterviews(scrollEl);
   restoreActivityScroll(scrollEl, activitySnap);
-  if (opts.scroll === "bottom") {
-    if (nearBottom) scrollEl.scrollTop = scrollEl.scrollHeight;
-    else showLatestPill(true);
+  if (opts.scroll === "stream") {
+    const streamEl = scrollEl.querySelector("#msg-stream");
+    if (streamEl) scrollForStreamingTurn(scrollEl, streamEl);
+    else scrollEl.scrollTop = scrollEl.scrollHeight;
+  } else if (opts.scroll === "assistant") {
+    const msgEl = opts.targetMsgSeq != null ? scrollEl.querySelector(`#msg-${opts.targetMsgSeq}`) : null;
+    if (msgEl) scrollForStreamingTurn(scrollEl, msgEl);
+    else scrollEl.scrollTop = scrollEl.scrollHeight;
+  } else if (opts.scroll === "bottom") {
+    const streamEl = scrollEl.querySelector("#msg-stream");
+    if (streamEl) {
+      // Pinning the top of a streaming reply so it stays readable as it grows.
+      scrollForStreamingTurn(scrollEl, streamEl);
+    } else if (nearBottom) {
+      scrollEl.scrollTop = scrollEl.scrollHeight;
+    } else {
+      showLatestPill(true);
+    }
   } else {
     scrollEl.scrollTop = prevScroll;
   }
@@ -1739,6 +1865,7 @@ function renderMain(opts = {}) {
   if (!bot || !pod) {
     state.mountedBotId = null;
     $("#main").innerHTML = emptyState();
+    applyWorkspaceLayout();
     return;
   }
   if (state.mountedBotId !== bot.id) {
@@ -1751,6 +1878,7 @@ function renderMain(opts = {}) {
     const ta = $("#composer-input");
     if (ta) ta.placeholder = "Message " + (bot.display_name || bot.name) + "…";
   }
+  syncWorkspacePane();
 }
 
 function renderAll() {
@@ -4959,6 +5087,18 @@ function applyUnlockedPodState(podId, res) {
   const selPod = selectedPod();
   if (bot && selPod && selPod.id === podId) {
     updateThreadBanner(bot, selPod);
+    // Re-sync the /workspace pane now that the encrypted Pod is unlocked.
+    const ws = state.workspaceByPod.get(podId);
+    if (ws) {
+      ws.locked = false;
+      ws.loadedOnce = false;
+      ws.entries = [];
+      ws.file = null;
+      ws.filePath = "";
+      ws.mode = "dir";
+      ws.dirPath = "/workspace";
+    }
+    syncWorkspacePane();
   }
 }
 
@@ -5030,6 +5170,12 @@ async function lockPod(podId) {
     const selPod = selectedPod();
     if (bot && selPod && selPod.id === podId) {
       updateThreadBanner(bot, selPod);
+      const ws = state.workspaceByPod.get(podId);
+      if (ws) {
+        ws.locked = true;
+        ws.loadedOnce = false;
+      }
+      syncWorkspacePane();
     }
     if (podTop.podId === podId) {
       closeModal();
@@ -5574,6 +5720,453 @@ async function clearLogs() {
 }
 
 // ---------------------------------------------------------------------------
+// Workspace File Browser & Viewer (/workspace pane)
+// ---------------------------------------------------------------------------
+
+function getWsState(podId) {
+  if (!state.workspaceByPod.has(podId)) {
+    state.workspaceByPod.set(podId, {
+      mode: "dir",
+      dirPath: "/workspace",
+      entries: [],
+      filePath: "",
+      file: null,
+      mdView: "rendered",
+      startLine: 0,
+      endLine: 0,
+      loading: false,
+      error: "",
+      locked: false,
+      loadedOnce: false,
+    });
+  }
+  return state.workspaceByPod.get(podId);
+}
+
+// Directory that contains `p` (used for `..`, breadcrumbs, and relative links).
+function parentDir(p) {
+  let s = String(p || "/workspace").replace(/\/+$/, "");
+  if (s === "" || s === "/workspace") return "/workspace";
+  const i = s.lastIndexOf("/");
+  if (i <= 0) return "/workspace";
+  return s.slice(0, i);
+}
+
+// Resolve a relative path against a workspace file's containing directory.
+function resolveWorkspaceRelative(filePath, rel) {
+  const relStr = String(rel || "").trim();
+  if (!relStr) return "/workspace";
+  if (relStr.startsWith("/")) return relStr;
+  const dir = parentDir(filePath);
+  const base = dir === "/workspace" ? [] : dir.replace(/^\/workspace\/?/, "").split("/").filter(Boolean);
+  const out = [...base];
+  for (const part of relStr.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") out.pop();
+    else out.push(part);
+  }
+  return "/workspace" + (out.length ? "/" + out.join("/") : "");
+}
+
+function resolveWorkspaceAsset(src, filePath, pod) {
+  const s = String(src || "").trim();
+  if (!s) return s;
+  if (/^(https?:|data:|\/)/i.test(s)) return s;
+  return `/api/pods/${encodeURIComponent(pod.id)}/files?path=${encodeURIComponent(resolveWorkspaceRelative(filePath, s))}`;
+}
+
+function resolveWorkspaceLink(href, filePath) {
+  const s = String(href || "").trim();
+  if (!s) return s;
+  if (/^(https?:|data:|mailto:|#|\/)/i.test(s)) return s;
+  return resolveWorkspaceRelative(filePath, s);
+}
+
+function rewriteWorkspaceFileAssets(root, file, pod) {
+  if (!root || !file || !pod) return;
+  for (const img of [...root.querySelectorAll("img")]) {
+    const src = img.getAttribute("src") || "";
+    if (!src) continue;
+    const resolved = resolveWorkspaceAsset(src, file.path, pod);
+    if (resolved !== src) img.setAttribute("src", resolved);
+  }
+  for (const a of [...root.querySelectorAll("a")]) {
+    const href = a.getAttribute("href") || "";
+    if (!href) continue;
+    const resolved = resolveWorkspaceLink(href, file.path);
+    if (resolved !== href) {
+      a.setAttribute("href", resolved);
+      a.removeAttribute("target");
+      a.removeAttribute("rel");
+    }
+  }
+}
+
+function fileIcon(name) {
+  const n = String(name || "").toLowerCase();
+  if (n.endsWith(".md") || n.endsWith(".markdown")) return "📝";
+  if (/\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/.test(n)) return "🖼";
+  if (/\.(sh|toml|ya?ml|json)$/.test(n)) return "⚙️";
+  return "📄";
+}
+
+// Layout: side-by-side on wide, one-at-a-time selector on narrow.
+function applyWorkspaceLayout() {
+  const pane = $("#workspace-pane");
+  const main = $("#main");
+  const narrow = NARROW_WORKSPACE_MQ.matches;
+  const pod = selectedPod();
+  let showPane = false;
+  if (pod) showPane = narrow ? state.mobileActivePane === "files" : state.filesPaneOpen;
+  document.body.classList.toggle("ws-narrow", narrow);
+  document.body.classList.toggle("ws-pane-open", showPane);
+  if (pane) pane.hidden = !showPane;
+  if (main) {
+    if (narrow) main.hidden = state.mobileActivePane !== "chat";
+    else main.hidden = false;
+  }
+}
+
+function renderPaneSwitcher() {
+  const dot = state.unreadShownFile ? `<span class="pane-dot"></span>` : "";
+  return `
+    <div class="pane-switcher">
+      <button type="button" class="pane-switcher-btn ${state.mobileActivePane === "chat" ? "active" : ""}" data-action="set-mobile-pane" data-pane="chat">💬 Chat</button>
+      <button type="button" class="pane-switcher-btn ${state.mobileActivePane === "files" ? "active" : ""}" data-action="set-mobile-pane" data-pane="files">📁 Files${dot}</button>
+    </div>`;
+}
+
+function renderBreadcrumbs(ws) {
+  const path = ws.mode === "file" && ws.filePath ? ws.filePath : ws.dirPath;
+  const segs = String(path || "/workspace").split("/").filter(Boolean);
+  let acc = "";
+  let html = `<button type="button" class="ws-crumb ws-root" data-action="ws-open-dir" data-path="/workspace" title="Workspace root">📂</button>`;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    acc += "/" + seg;
+    const label = i === 0 ? "/" + seg : seg;
+    const isLast = i === segs.length - 1;
+    const isDir = !isLast || ws.mode === "dir";
+    if (i > 0) html += `<span class="ws-crumb-sep">/</span>`;
+    if (isDir) html += `<button type="button" class="ws-crumb" data-action="ws-open-dir" data-path="${escAttr(acc)}">${esc(label)}</button>`;
+    else html += `<span class="ws-crumb current">${esc(label)}</span>`;
+  }
+  return html;
+}
+
+function renderDirBody(ws, pod) {
+  if (ws.locked || isPodLocked(pod)) {
+    return `
+      <div class="ws-locked">
+        <div class="ws-locked-icon">🔒</div>
+        <div class="ws-locked-title">Encrypted workspace is locked</div>
+        <button type="button" class="btn primary" data-action="open-unlock-pod" data-pod-id="${escAttr(pod.id)}">🔓 Unlock Pod</button>
+      </div>`;
+  }
+  if (ws.loading && !ws.entries.length) {
+    return `<div class="ws-loading"><span class="spinner"></span> Loading…</div>`;
+  }
+  if (ws.error && !ws.entries.length) {
+    return `<div class="ws-error">${esc(ws.error)}</div>`;
+  }
+  let rows = "";
+  if (ws.dirPath !== "/workspace") {
+    rows += `<button type="button" class="ws-entry" data-action="ws-open-dir" data-path="${escAttr(parentDir(ws.dirPath))}"><span class="ws-entry-icon">📁</span><span class="ws-entry-name">..</span></button>`;
+  }
+  if (!ws.entries.length) {
+    rows += `<div class="ws-empty">Directory is empty.</div>`;
+  } else {
+    for (const ent of ws.entries) {
+      if (ent.is_dir) {
+        rows += `<button type="button" class="ws-entry" data-action="ws-open-dir" data-path="${escAttr(ent.path)}"><span class="ws-entry-icon">📁</span><span class="ws-entry-name">${esc(ent.name)}<span class="ws-dir-slash">/</span></span><span class="ws-entry-chev">›</span></button>`;
+      } else {
+        rows += `<button type="button" class="ws-entry" data-action="ws-open-file" data-path="${escAttr(ent.path)}"><span class="ws-entry-icon">${esc(fileIcon(ent.name))}</span><span class="ws-entry-name">${esc(ent.name)}</span><span class="ws-entry-size">${fmtBytes(ent.size)}</span></button>`;
+      }
+    }
+  }
+  return `<div class="ws-dir"><div class="ws-viewer-scroll">${rows}</div></div>`;
+}
+
+function renderLineNumberedCode(content, ws) {
+  const lines = String(content ?? "").split("\n");
+  return `
+    <div class="ws-viewer-scroll fv-scroll">
+      <div class="fv-lines">${lines
+        .map((lineText, i) => {
+          const n = i + 1;
+          const inHl = ws.startLine > 0 && n >= ws.startLine && n <= (ws.endLine || ws.startLine);
+          return `<div class="fv-line ${inHl ? "highlighted" : ""}" id="fv-line-${n}"><span class="fv-ln" data-action="ws-click-line" data-line="${n}">${n}</span><span class="fv-code">${esc(lineText) || " "}</span></div>`;
+        })
+        .join("")}</div>
+    </div>`;
+}
+
+function renderTruncatedBanner(file) {
+  if (!file.truncated) return "";
+  return `<div class="fv-truncated-banner">Showing first 1 MB of ${fmtBytes(file.total_size)} — Download raw file to view all.</div>`;
+}
+
+function renderImagePreview(file) {
+  const src = `${file.raw_url}${file.raw_url.includes("?") ? "&" : "?"}t=${Date.now()}`;
+  return `
+    <div class="ws-image-stage">
+      <img src="${escAttr(src)}" alt="${escAttr(file.name || file.path)}" class="ws-preview-img" data-action="ws-open-image" data-src="${escAttr(file.raw_url)}" />
+    </div>
+    <div class="ws-image-caption">${esc(file.name || file.path)} · ${fmtBytes(file.total_size)}</div>`;
+}
+
+function renderSVGPreview(content) {
+  const sanitized = sanitizeSVGCached(String(content ?? ""));
+  if (sanitized) return `<div class="ws-svg-preview">${sanitized}</div>`;
+  return `<div class="visual-error">Could not parse this SVG.</div>`;
+}
+
+function renderBinaryCard(file) {
+  return `
+    <div class="ws-binary">
+      <div class="ws-binary-icon">🧩</div>
+      <div class="ws-binary-name">${esc(file.name || file.path)}</div>
+      <div class="ws-binary-meta">${esc(file.mime || "application/octet-stream")} · ${fmtBytes(file.total_size)}</div>
+      <a class="btn primary" href="${escAttr(file.raw_url)}" download>⬇ Download File</a>
+    </div>`;
+}
+
+function renderFileBody(ws, pod) {
+  const f = ws.file;
+  if (f.kind === "binary") return renderBinaryCard(f);
+  const isSvg = f.kind === "image" && f.content != null && /\.svg$/i.test(f.name || f.path || "");
+  if (f.kind === "image" && !isSvg) return renderImagePreview(f);
+  if (f.kind === "image" && isSvg) {
+    if (ws.mdView === "raw") return renderTruncatedBanner(f) + renderLineNumberedCode(f.content, ws);
+    return renderTruncatedBanner(f) + renderSVGPreview(f.content);
+  }
+  if (f.kind === "markdown") {
+    if (ws.mdView === "raw") return renderTruncatedBanner(f) + renderLineNumberedCode(f.content, ws);
+    return renderTruncatedBanner(f) + `<div class="ws-md-wrap"><div class="ws-md-rendered msg-content">${renderMarkdown(f.content)}</div></div>`;
+  }
+  return renderTruncatedBanner(f) + renderLineNumberedCode(f.content, ws);
+}
+
+function renderFileToolbar(ws, pod) {
+  const f = ws.file;
+  const isMarkdown = f.kind === "markdown";
+  const isSvg = f.kind === "image" && f.content != null && /\.svg$/i.test(f.name || f.path || "");
+  const showMdToggle = isMarkdown || isSvg;
+  const tabs = isSvg
+    ? [["rendered", "Preview"], ["raw", "Raw"]]
+    : [["rendered", "Rendered"], ["raw", "Raw"]];
+  const copyBtn = f.content ? `<button type="button" class="btn small ghost" data-action="ws-copy" title="Copy content">Copy</button>` : "";
+  const lineBadge = ws.startLine > 0
+    ? `<button type="button" class="btn small ghost fv-line-badge" data-action="ws-jump-highlight" title="Jump to highlighted line">L${ws.startLine}${ws.endLine > ws.startLine ? "–" + ws.endLine : ""}</button><button type="button" class="btn small ghost" data-action="ws-clear-highlight" title="Clear highlight">×</button>`
+    : "";
+  return `
+    <div class="ws-file-toolbar">
+      <button type="button" class="btn small ghost" data-action="ws-open-dir" data-path="${escAttr(parentDir(f.path))}" title="Back to folder">← Folder</button>
+      <span class="ws-file-size">${fmtBytes(f.total_size)}</span>
+      <span class="ws-line-badge-slot">${lineBadge}</span>
+      <span class="ws-file-toolbar-spacer"></span>
+      ${showMdToggle ? `<div class="ws-seg">${tabs.map(([v, l]) => `<button type="button" class="ws-seg-btn ${ws.mdView === v ? "active" : ""}" data-action="ws-set-md-view" data-view="${v}">${l}</button>`).join("")}</div>` : ""}
+      ${copyBtn}
+      <a class="btn small ghost" href="${escAttr(f.raw_url)}" download title="Download raw file">⬇</a>
+    </div>`;
+}
+
+function updateFileToolbarBadge(pane, ws) {
+  const slot = pane && pane.querySelector(".ws-line-badge-slot");
+  if (!slot) return;
+  if (ws.startLine > 0) {
+    slot.innerHTML = `<button type="button" class="btn small ghost fv-line-badge" data-action="ws-jump-highlight" title="Jump to highlighted line">L${ws.startLine}${ws.endLine > ws.startLine ? "–" + ws.endLine : ""}</button><button type="button" class="btn small ghost" data-action="ws-clear-highlight" title="Clear highlight">×</button>`;
+  } else {
+    slot.innerHTML = "";
+  }
+}
+
+function renderWorkspacePane(pod, ws) {
+  const pane = $("#workspace-pane");
+  if (!pane) return;
+  const lockedNow = Boolean(ws.locked || isPodLocked(pod));
+  pane.dataset.podId = pod.id;
+  pane.dataset.locked = String(lockedNow);
+  const bodyHtml = ws.mode === "file" && ws.file && !lockedNow ? renderFileBody(ws, pod) : renderDirBody(ws, pod);
+  const toolbar = ws.mode === "file" && ws.file && !lockedNow ? renderFileToolbar(ws, pod) : "";
+  pane.innerHTML = `
+    <div class="ws-header">
+      ${renderPaneSwitcher()}
+      <div class="ws-breadcrumbs">
+        <div class="ws-crumbs">${renderBreadcrumbs(ws)}</div>
+        <div class="ws-header-actions">
+          <button type="button" class="btn small ghost" data-action="ws-refresh" title="Refresh">↻</button>
+          <button type="button" class="btn small ghost ws-close-wide" data-action="toggle-files-pane" title="Close Files pane">×</button>
+        </div>
+      </div>
+    </div>
+    ${toolbar}
+    <div class="ws-body">${bodyHtml}</div>`;
+  if (ws.mode === "file" && ws.file && ws.file.kind === "markdown" && ws.mdView === "rendered") {
+    const mdHost = pane.querySelector(".ws-md-rendered");
+    if (mdHost) {
+      rewriteWorkspaceFileAssets(mdHost, ws.file, pod);
+      hydrateVisuals(mdHost, pod);
+    }
+  }
+  if (ws.mode === "file" && ws.file && ws.startLine > 0) {
+    requestAnimationFrame(() => {
+      const lineEl = pane.querySelector(`#fv-line-${ws.startLine}`);
+      if (lineEl && lineEl.scrollIntoView) lineEl.scrollIntoView({ block: "center" });
+    });
+  }
+}
+
+function renderWorkspacePaneIfVisible(podId) {
+  const pod = state.pods.find((p) => p.id === podId);
+  const pane = $("#workspace-pane");
+  if (!pod || !pane || pane.hidden) return;
+  renderWorkspacePane(pod, getWsState(podId));
+}
+
+function syncWorkspacePane() {
+  applyWorkspaceLayout();
+  const pod = selectedPod();
+  const pane = $("#workspace-pane");
+  if (!pane || !pod) return;
+  const ws = getWsState(pod.id);
+  if (pane.hidden) return;
+  if (ws.pendingTarget) {
+    const t = ws.pendingTarget;
+    ws.pendingTarget = null;
+    openWorkspaceTarget(pod.id, t.path, { startLine: t.startLine, endLine: t.endLine, isDir: t.isDir, reveal: true });
+    return;
+  }
+  const podLocked = isPodLocked(pod);
+  // If an encrypted Pod was just unlocked, clear the stale locked error and reload.
+  if (ws.locked && !podLocked && !ws.loading) {
+    ws.locked = false;
+    ws.error = "";
+    if (ws.mode === "file" && ws.filePath) {
+      loadWorkspaceFile(pod.id, ws.filePath, { startLine: ws.startLine, endLine: ws.endLine, mdView: ws.mdView });
+    } else {
+      loadWorkspaceDir(pod.id, ws.dirPath || "/workspace");
+    }
+    return;
+  }
+  if (!ws.loadedOnce && !ws.loading) {
+    loadWorkspaceDir(pod.id, ws.dirPath || "/workspace");
+    return;
+  }
+  const lockedStr = String(Boolean(ws.locked || podLocked));
+  if (pane.dataset.podId === pod.id && pane.dataset.locked === lockedStr && pane.innerHTML !== "") {
+    return; // preserve scroll position, image preview, and text selection across chat updates
+  }
+  renderWorkspacePane(pod, ws);
+}
+
+function toggleFilesPane() {
+  state.filesPaneOpen = !state.filesPaneOpen;
+  persistFilesPaneOpen();
+  applyWorkspaceLayout();
+  syncWorkspacePane();
+  if (selectedBot()) updateThreadHead(selectedBot());
+}
+
+function openWorkspaceTarget(podId, targetPath, opts = {}) {
+  if (!podId) return;
+  const p = String(targetPath || "/workspace");
+  state.filesPaneOpen = true;
+  persistFilesPaneOpen();
+  if (NARROW_WORKSPACE_MQ.matches && opts.reveal) {
+    state.mobileActivePane = "files";
+    state.unreadShownFile = false;
+  }
+  if (opts.isDir || p === "/workspace") {
+    loadWorkspaceDir(podId, p);
+  } else {
+    loadWorkspaceFile(podId, p, { startLine: opts.startLine || 0, endLine: opts.endLine || opts.startLine || 0 });
+  }
+  applyWorkspaceLayout();
+  if (selectedBot()) updateThreadHead(selectedBot());
+}
+
+async function loadWorkspaceDir(podId, dirPath) {
+  const pod = state.pods.find((x) => x.id === podId);
+  const ws = getWsState(podId);
+  ws.mode = "dir";
+  ws.dirPath = dirPath;
+  ws.loading = true;
+  ws.error = "";
+  ws.locked = false;
+  renderWorkspacePaneIfVisible(podId);
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(podId)}/workspace/list?path=${encodeURIComponent(dirPath)}`);
+    ws.entries = Array.isArray(res && res.entries) ? res.entries : [];
+    ws.loadedOnce = true;
+  } catch (e) {
+    const msg = e.message || String(e);
+    ws.error = msg;
+    ws.locked = isPodLocked(pod) || /423/.test(msg);
+    ws.entries = [];
+  } finally {
+    ws.loading = false;
+  }
+  renderWorkspacePaneIfVisible(podId);
+}
+
+async function loadWorkspaceFile(podId, filePath, opts = {}) {
+  const pod = state.pods.find((x) => x.id === podId);
+  const ws = getWsState(podId);
+  ws.mode = "file";
+  ws.filePath = filePath;
+  ws.startLine = opts.startLine || 0;
+  ws.endLine = opts.endLine || 0;
+  if (opts.mdView) ws.mdView = opts.mdView;
+  else if (opts.startLine > 0) ws.mdView = "raw";
+  else ws.mdView = "rendered";
+  ws.loading = true;
+  ws.error = "";
+  ws.locked = false;
+  ws.file = null;
+  renderWorkspacePaneIfVisible(podId);
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(podId)}/workspace/view?path=${encodeURIComponent(filePath)}`);
+    ws.file = res;
+    ws.loadedOnce = true;
+  } catch (e) {
+    const msg = e.message || String(e);
+    if (/directory/i.test(msg) || /400/.test(msg)) {
+      // `path` was actually a directory — open it as one.
+      ws.loading = false;
+      await loadWorkspaceDir(podId, filePath);
+      return;
+    }
+    ws.error = msg;
+    ws.locked = isPodLocked(pod) || /423/.test(msg);
+  } finally {
+    ws.loading = false;
+  }
+  renderWorkspacePaneIfVisible(podId);
+}
+
+function handleShowFileEvent(ev) {
+  const p = ev.payload || {};
+  const podId = ev.pod_id || p.pod_id;
+  const botId = ev.bot_id || p.bot_id;
+  const path = p.path || "";
+  if (!podId || !path) return;
+  const selPod = selectedPod();
+  const isSelected = botId === state.selectedBotId || (!botId && selPod && selPod.id === podId);
+  if (isSelected) {
+    openWorkspaceTarget(podId, path, { startLine: p.start_line || 0, endLine: p.end_line || 0, isDir: Boolean(p.is_dir), reveal: true });
+  } else {
+    // Store for this Pod without hijacking the currently-viewed Pod.
+    const ws = getWsState(podId);
+    ws.pendingTarget = { path, startLine: p.start_line || 0, endLine: p.end_line || 0, isDir: Boolean(p.is_dir) };
+    if (NARROW_WORKSPACE_MQ.matches && state.mobileActivePane === "chat") {
+      state.unreadShownFile = true;
+      if (selectedBot()) updateThreadHead(selectedBot());
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 10. SSE live stream
 // ---------------------------------------------------------------------------
 
@@ -5598,7 +6191,7 @@ function connectSSE() {
   };
   const onData = (data) => handleSSEEvent(data);
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "pod_vm_status", "checkpoint_created", "log_entry"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "pod_vm_status", "checkpoint_created", "log_entry", "show_file"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -5632,6 +6225,9 @@ function handleSSEEvent(data) {
     case "log_entry":
       handleLogEntry(ev);
       break;
+    case "show_file":
+      handleShowFileEvent(ev);
+      break;
   }
 }
 
@@ -5658,7 +6254,8 @@ function handleMessageCreated(ev) {
   if (state.selectedBotId === botId) {
     updateThreadHead(selectedBot());
     updateThreadBanner(selectedBot(), selectedPod());
-    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
+    const scrollOpt = msg.role === "assistant" || msg.event_type === "assistant_reply" ? { scroll: "assistant", targetMsgSeq: msg.seq } : { scroll: "bottom" };
+    updateThreadTimeline(selectedBot(), selectedPod(), scrollOpt);
   }
   renderSidebar();
 }
@@ -5666,7 +6263,9 @@ function handleMessageCreated(ev) {
 function smartScroll() {
   const el = $("#thread-scroll");
   if (!el) return;
-  if (isNearBottom(el)) el.scrollTop = el.scrollHeight;
+  const streamEl = $("#msg-stream");
+  if (streamEl) scrollForStreamingTurn(el, streamEl);
+  else if (isNearBottom(el)) el.scrollTop = el.scrollHeight;
   else showLatestPill(true);
 }
 
@@ -5741,13 +6340,16 @@ function handlePodVMStatus(ev) {
   if (!podId) return;
   const pod = state.pods.find((x) => x.id === podId);
   if (pod) {
+    const prevLocked = isPodLocked(pod);
     pod.vm_status = p;
     if (typeof p.locked === "boolean") pod.locked = p.locked;
     else if (p.state === "locked") pod.locked = true;
+    const nowLocked = isPodLocked(pod);
     renderSidebar();
     const selPod = selectedPod();
     if (selPod && selPod.id === podId && selectedBot()) {
       updateThreadBanner(selectedBot(), selPod);
+      if (nowLocked !== prevLocked) syncWorkspacePane();
     }
   }
 }
@@ -5808,6 +6410,20 @@ function downloadText(filename, text, mime) {
 
 document.addEventListener("click", (e) => {
   if (!e.target.closest(".composer-menu-wrap")) closeComposerMenus();
+  // Clickable /workspace/... links open straight in the side-by-side File Viewer
+  // instead of navigating (or opening a new browser tab).
+  const anchor = e.target.closest("a[href]");
+  if (anchor) {
+    const parsed = parseWorkspaceHref(anchor.getAttribute("href") || "");
+    if (parsed) {
+      e.preventDefault();
+      const pod = selectedPod();
+      if (pod) {
+        openWorkspaceTarget(pod.id, parsed.path, { startLine: parsed.startLine, endLine: parsed.endLine, reveal: true });
+      }
+      return;
+    }
+  }
   const el = e.target.closest("[data-action]");
   if (!el) return;
   const action = el.dataset.action;
@@ -5820,6 +6436,113 @@ document.addEventListener("click", (e) => {
       break;
     case "scroll-latest":
       scrollToLatest();
+      break;
+    // /workspace File Browser & Viewer
+    case "toggle-files-pane":
+      toggleFilesPane();
+      break;
+    case "set-mobile-pane":
+      state.mobileActivePane = el.dataset.pane === "files" ? "files" : "chat";
+      if (state.mobileActivePane === "chat") state.unreadShownFile = false;
+      applyWorkspaceLayout();
+      syncWorkspacePane();
+      if (selectedBot()) updateThreadHead(selectedBot());
+      break;
+    case "ws-open-dir": {
+      const pod = selectedPod();
+      if (pod) loadWorkspaceDir(pod.id, el.dataset.path || "/workspace");
+      break;
+    }
+    case "ws-open-file": {
+      const pod = selectedPod();
+      if (pod) openWorkspaceTarget(pod.id, el.dataset.path || "", { reveal: false });
+      break;
+    }
+    case "ws-refresh": {
+      const pod = selectedPod();
+      const ws = pod && getWsState(pod.id);
+      if (pod && ws) {
+        if (ws.mode === "file" && ws.filePath) loadWorkspaceFile(pod.id, ws.filePath, { startLine: ws.startLine, endLine: ws.endLine, mdView: ws.mdView });
+        else loadWorkspaceDir(pod.id, ws.dirPath || "/workspace");
+      }
+      break;
+    }
+    case "ws-set-md-view": {
+      const pod = selectedPod();
+      const ws = pod && getWsState(pod.id);
+      if (ws) {
+        ws.mdView = el.dataset.view === "raw" ? "raw" : "rendered";
+        renderWorkspacePaneIfVisible(pod.id);
+      }
+      break;
+    }
+    case "ws-copy": {
+      const pod = selectedPod();
+      const ws = pod && getWsState(pod.id);
+      if (ws && ws.file && ws.file.content) copyToClipboard(ws.file.content);
+      break;
+    }
+    case "ws-click-line": {
+      const pod = selectedPod();
+      const ws = pod && getWsState(pod.id);
+      if (!ws) break;
+      const n = parseInt(el.dataset.line, 10) || 0;
+      if (!n) break;
+      if (e.shiftKey && ws.startLine > 0) {
+        if (n >= ws.startLine) ws.endLine = n;
+        else {
+          ws.endLine = ws.startLine;
+          ws.startLine = n;
+        }
+      } else {
+        ws.startLine = n;
+        ws.endLine = n;
+      }
+      const pane = $("#workspace-pane");
+      if (pane) {
+        pane.querySelectorAll(".fv-line").forEach((line) => {
+          const ln = parseInt(line.id.slice("fv-line-".length), 10);
+          const hl = ws.startLine > 0 && ln >= ws.startLine && ln <= (ws.endLine || ws.startLine);
+          line.classList.toggle("highlighted", hl);
+        });
+        updateFileToolbarBadge(pane, ws);
+      }
+      break;
+    }
+    case "ws-clear-highlight": {
+      const pod = selectedPod();
+      const ws = pod && getWsState(pod.id);
+      if (ws) {
+        ws.startLine = 0;
+        ws.endLine = 0;
+        const pane = $("#workspace-pane");
+        if (pane) {
+          pane.querySelectorAll(".fv-line").forEach((line) => line.classList.remove("highlighted"));
+          updateFileToolbarBadge(pane, ws);
+        }
+      }
+      break;
+    }
+    case "ws-jump-highlight": {
+      const ws = selectedPod() && getWsState(selectedPod().id);
+      if (ws && ws.startLine > 0) {
+        const lineEl = $("#fv-line-" + ws.startLine);
+        if (lineEl) lineEl.scrollIntoView({ block: "center" });
+      }
+      break;
+    }
+    case "ws-open-target": {
+      const pod = selectedPod();
+      if (pod) {
+        const path = el.dataset.path || "";
+        const sl = parseInt(el.dataset.startLine, 10) || 0;
+        const el2 = parseInt(el.dataset.endLine, 10) || 0;
+        if (path) openWorkspaceTarget(pod.id, path, { startLine: sl, endLine: el2, reveal: true });
+      }
+      break;
+    }
+    case "ws-open-image":
+      openImageLightbox(el.dataset.src);
       break;
     case "open-logs":
       openLogsModal();
@@ -6268,7 +6991,19 @@ function copyToClipboard(text) {
 // ---------------------------------------------------------------------------
 
 async function init() {
+  // On phones, start with the sidebar collapsed when no preference exists so
+  // the conversation opens directly to the content (☰ reveals the drawer).
+  if (window.innerWidth <= 640 && storageGet("ratchet.sidebar") === null) {
+    storageSet("ratchet.sidebar", "collapsed");
+  }
   setSidebarCollapsed(sidebarCollapsed());
+  state.filesPaneOpen = filesPaneOpenInitial();
+  state.mobileActivePane = NARROW_WORKSPACE_MQ.matches ? "chat" : "chat";
+  NARROW_WORKSPACE_MQ.addEventListener("change", () => {
+    applyWorkspaceLayout();
+    syncWorkspacePane();
+    if (selectedBot()) updateThreadHead(selectedBot());
+  });
   configureMarkdown();
   configureMermaid();
   renderAll();

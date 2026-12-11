@@ -1162,3 +1162,60 @@ func TestTruncatedLengthStopRecovery(t *testing.T) {
 		t.Fatal("final answer was not delivered")
 	}
 }
+
+func TestToolShowFile(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-show", "show")
+	bot := model.Bot{ID: "bot-show", PodID: pod.ID, Name: "show", DisplayName: "Show", Model: "m", DefaultCwd: "/workspace/src"}
+	if _, err := env.store.CreateBot(context.Background(), bot); err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	ctx := context.Background()
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "c", hop: 0}
+
+	env.sandbox.mu.Lock()
+	env.sandbox.writtenFiles["/workspace/src/main.go"] = "package main\n"
+	env.sandbox.mu.Unlock()
+
+	ch, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	// Nonexistent file -> tool error and no show_file SSE event.
+	if _, err := env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "/workspace/src/missing.go"}); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+	if containsEventType(drainEvents(t, ch), "show_file") {
+		t.Fatal("no show_file event expected for missing file")
+	}
+
+	findShowFile := func(events []model.SSEEvent) *model.ShowFilePayload {
+		for i := range events {
+			if events[i].Type == "show_file" {
+				if p, ok := events[i].Payload.(model.ShowFilePayload); ok {
+					return &p
+				}
+			}
+		}
+		return nil
+	}
+
+	// Existing file resolved relative to the bot's DefaultCwd, with `line`.
+	if _, err := env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "main.go", "line": 42}); err != nil {
+		t.Fatalf("show_file: %v", err)
+	}
+	if p := findShowFile(drainEvents(t, ch)); p == nil {
+		t.Fatal("expected show_file SSE event")
+	} else if p.PodID != pod.ID || p.BotID != bot.ID || p.Path != "/workspace/src/main.go" || p.StartLine != 42 || p.EndLine != 42 {
+		t.Fatalf("unexpected show_file payload: %+v", p)
+	}
+
+	// Absolute path with start_line/end_line.
+	if _, err := env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "/workspace/src/main.go", "start_line": 10, "end_line": 20}); err != nil {
+		t.Fatalf("show_file: %v", err)
+	}
+	if p := findShowFile(drainEvents(t, ch)); p == nil {
+		t.Fatal("expected show_file SSE event for range")
+	} else if p.StartLine != 10 || p.EndLine != 20 || p.Path != "/workspace/src/main.go" {
+		t.Fatalf("unexpected range payload: %+v", p)
+	}
+}
