@@ -134,6 +134,13 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	e.deps.Sandbox.BeginTurn(pod.ID)
 	defer e.deps.Sandbox.EndTurn(pod.ID)
 
+	// Close the pre-setState sleeping window: mark the bot thinking as early as
+	// possible so a reload during prompt materialization sees the correct live
+	// state instead of a stale "sleeping" from the previous turn.
+	if turnCtx.Err() == nil {
+		e.setState(ctx, pod.ID, bot.ID, model.BotStateThinking, "")
+	}
+
 	// Materialize the event if it was not already appended (paused/resumed path).
 	if !payloadAlreadyAppended(ev) {
 		if err := e.materializeEvent(ctx, pod, bot, ev); err != nil {
@@ -168,6 +175,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 	for {
 		if turnCtx.Err() != nil {
+			_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
 			return
 		}
 
@@ -194,14 +202,33 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		resp, lerr := e.deps.LLM.CompleteStream(turnCtx, req, func(d model.StreamDelta) {
 			if d.ContentDelta != "" {
 				contentSB.WriteString(d.ContentDelta)
-				e.publish(model.SSEEvent{Type: "token_delta", PodID: pod.ID, BotID: bot.ID, Payload: tokenDeltaPayload{Delta: d.ContentDelta}})
+				e.liveMu.Lock()
+				e.liveSeq++
+				seq := e.liveSeq
+				if entry := e.live[bot.ID]; entry != nil {
+					entry.content.WriteString(d.ContentDelta)
+					entry.seq = seq
+					entry.updatedAt = time.Now().UTC()
+				}
+				e.liveMu.Unlock()
+				e.publish(model.SSEEvent{Type: "token_delta", PodID: pod.ID, BotID: bot.ID, Payload: tokenDeltaPayload{Delta: d.ContentDelta, Seq: seq}})
 			}
 			if d.ReasoningDelta != "" {
 				reasoningSB.WriteString(d.ReasoningDelta)
-				e.publish(model.SSEEvent{Type: "reasoning_delta", PodID: pod.ID, BotID: bot.ID, Payload: tokenDeltaPayload{Delta: d.ReasoningDelta}})
+				e.liveMu.Lock()
+				e.liveSeq++
+				seq := e.liveSeq
+				if entry := e.live[bot.ID]; entry != nil {
+					entry.reasoning.WriteString(d.ReasoningDelta)
+					entry.seq = seq
+					entry.updatedAt = time.Now().UTC()
+				}
+				e.liveMu.Unlock()
+				e.publish(model.SSEEvent{Type: "reasoning_delta", PodID: pod.ID, BotID: bot.ID, Payload: tokenDeltaPayload{Delta: d.ReasoningDelta, Seq: seq}})
 			}
 		})
 		if lerr != nil {
+			e.clearLiveStream(pod.ID, bot.ID)
 			if turnCtx.Err() != nil {
 				// User clicked Stop (or daemon shutting down): mark event done cleanly.
 				_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
@@ -229,6 +256,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			resp.ReasoningContent = reasoningSB.String()
 		}
 		if resp.Content == "" && resp.ReasoningContent == "" && len(resp.ToolCalls) == 0 {
+			e.clearLiveStream(pod.ID, bot.ID)
 			summary := fmt.Sprintf("LLM returned an empty response (model=%s, finish_reason=%q)", req.Model, resp.FinishReason)
 			e.recordLog("warn", "llm", pod, bot, summary, "0 content tokens and 0 tool calls received from upstream endpoint "+e.deps.Cfg.LLMBaseURL)
 			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, summary)
@@ -251,6 +279,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				CreatedAt:        time.Now().UTC(),
 			})
 			if err == nil {
+				// Clear the live streaming buffers before broadcasting the committed
+				// message so a snapshot taken after the assistant message is persisted
+				// never duplicates the committed text in Live.Content / Live.Reasoning.
+				e.clearLiveStream(pod.ID, bot.ID)
 				e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedAsst})
 			}
 		}
@@ -278,7 +310,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			mediaSynced:  &mediaSynced,
 		}
 		for _, call := range resp.ToolCalls {
+			// Check immediately before publishing running_tool so a cancelled turn
+			// never writes a stale running_tool state after StopBot restored sleeping.
 			if turnCtx.Err() != nil {
+				_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
 				return
 			}
 			e.setState(ctx, pod.ID, bot.ID, model.BotStateRunningTool, call.Function.Name)

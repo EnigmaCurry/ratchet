@@ -88,9 +88,9 @@ const state = {
   selectedBotId: null,
   mountedBotId: null, // which bot's full thread DOM is currently mounted
   threads: new Map(), // botId -> {messages, checkpoints, pausedEvents, beforeSeq, hasMore, loaded, loading}
-  botStates: new Map(), // botId -> {state, current_activity}
+  botStates: new Map(), // botId -> {state, current_activity, seq}
   sse: "connecting", // connecting | open | closed
-  streaming: null, // {botId, content, reasoning} live assistant reply being streamed
+  streams: new Map(), // botId -> {botId, content, reasoning, seq, hydrated, pendingDeltas} live assistant replies
   closedPods: new Set(),
   logs: [],
   unreadErrors: 0,
@@ -107,6 +107,89 @@ const state = {
   stepUpExpiresAt: 0,
   oneTimeRecoveryKey: "", // shown once in Security modal after Vault init / key rotation
 };
+
+// ---- Persisted UI state (localStorage, best-effort) -------------------------
+// Storage access is always wrapped so private-browsing storage errors never
+// break the app.
+
+function storageGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function storageSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* storage unavailable (private browsing) */
+  }
+}
+function storageRemove(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+function hydrateSetFromStorage(key, target) {
+  const raw = storageGet(key);
+  if (!raw) return;
+  try {
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) for (const v of arr) target.add(String(v));
+  } catch {
+    /* malformed value: ignore */
+  }
+}
+
+function persistClosedPods() {
+  storageSet("ratchet.closedPods", JSON.stringify([...state.closedPods]));
+}
+
+function persistOpenThoughts() {
+  storageSet("ratchet.openThoughts", JSON.stringify([...state.openThoughts].slice(-100)));
+}
+
+function persistOpenGroups() {
+  storageSet("ratchet.openGroups", JSON.stringify([...state.openGroups].slice(-100)));
+}
+
+function hydrateComposerDrafts() {
+  const raw = storageGet("ratchet.composerDrafts");
+  if (!raw) return;
+  try {
+    const obj = JSON.parse(raw);
+    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+      for (const [k, v] of Object.entries(obj)) {
+        if (typeof v === "string" && v) state.composerDrafts.set(k, v);
+      }
+    }
+  } catch {
+    /* malformed value: ignore */
+  }
+}
+
+function persistComposerDrafts() {
+  const obj = {};
+  for (const [k, v] of state.composerDrafts) {
+    if (typeof v === "string" && v) obj[k] = v; // omit empty entries so storage stays tiny
+  }
+  storageSet("ratchet.composerDrafts", JSON.stringify(obj));
+}
+
+function persistSelectedBot() {
+  if (state.selectedBotId) storageSet("ratchet.selectedBotId", state.selectedBotId);
+  else storageRemove("ratchet.selectedBotId");
+}
+
+// Restore persisted UI state on startup.
+hydrateSetFromStorage("ratchet.closedPods", state.closedPods);
+hydrateSetFromStorage("ratchet.openThoughts", state.openThoughts);
+hydrateSetFromStorage("ratchet.openGroups", state.openGroups);
+hydrateComposerDrafts();
 
 function selectedBot() {
   if (!state.selectedBotId) return null;
@@ -148,6 +231,51 @@ function isBotActive(bot) {
   const s = botStateOf(bot).state;
   return s === "thinking" || s === "running_tool" || s === "compacting";
 }
+
+function getStream(botId) {
+  return state.streams.get(botId) || null;
+}
+
+// Race-free bot state merge. `seq` is one per-Engine monotonic uint64 counter
+// shared across bot_state, token_delta, reasoning_delta and live snapshots, so
+// an older GET /api/pods response can never clobber a newer SSE event.
+function applyBotState(botId, nextState, nextActivity, nextSeq) {
+  const inSeq = Number(nextSeq) || 0;
+  const prev = state.botStates.get(botId);
+  if (prev && prev.seq && (!inSeq || inSeq < prev.seq || (prev.optimistic && inSeq <= prev.seq))) {
+    // Do NOT overwrite: this is an older/unknown-seq event.
+  } else {
+    state.botStates.set(botId, {
+      state: nextState,
+      current_activity: nextActivity || "",
+      seq: inSeq || (prev ? prev.seq || 0 : 0),
+    });
+  }
+  if (nextState !== "thinking") {
+    const stream = state.streams.get(botId);
+    if (stream && (!stream.seq || !inSeq || inSeq >= stream.seq)) {
+      state.streams.delete(botId);
+    }
+  }
+}
+
+function getOrCreateStream(botId) {
+  let stream = state.streams.get(botId);
+  if (!stream) {
+    const thread = getThread(botId);
+    stream = {
+      botId,
+      content: "",
+      reasoning: "",
+      seq: 0,
+      hydrated: Boolean(thread.loaded && !thread.loading),
+      pendingDeltas: [],
+    };
+    state.streams.set(botId, stream);
+  }
+  return stream;
+}
+
 function getAttachments(botId) {
   if (!state.pendingAttachments.has(botId)) state.pendingAttachments.set(botId, []);
   return state.pendingAttachments.get(botId);
@@ -913,6 +1041,12 @@ function renderTurnHeaderAndDrawers(cfg) {
       );
     }
   }
+  if (cfg.streaming && !hasThought) {
+    if (!cfg.hasContent) {
+      // Bot is thinking in queue wait or prompt prefill before the first token.
+      chips.push(`<span class="turn-chip thought streaming" aria-live="polite"><span>Thinking…</span></span>`);
+    }
+  }
   if (!chips.length && cfg.streaming) {
     chips.push(`<span class="turn-time streaming-label">Responding…</span>`);
   }
@@ -1126,14 +1260,15 @@ function renderCheckpoint(cp) {
     <div class="checkpoint-summary" id="cp-${escAttr(cp.id)}" hidden>${renderMarkdown(cp.summary_markdown)}</div>`;
 }
 
-function renderStreaming(s, trailingSteps = []) {
+function renderStreaming(s, trailingSteps = [], botId = "") {
   const head = renderTurnHeaderAndDrawers({
     steps: trailingSteps,
     thoughtText: s.reasoning || "",
-    thoughtKey: "th-stream",
+    thoughtKey: "th-stream-" + (botId || s.botId || ""),
     thoughtStreaming: Boolean(s.reasoning) && !s.content,
     streamThought: true,
     streaming: true,
+    hasContent: Boolean(s.content),
   });
   return `
     <div class="msg assistant final" id="msg-stream">
@@ -1159,7 +1294,9 @@ function computeActiveInterviewIds(thread) {
 }
 
 function renderTimeline(bot, thread, pod) {
-  const streamingNow = Boolean(state.streaming && state.streaming.botId === bot.id);
+  const botSt = botStateOf(bot);
+  const activeStream = getStream(bot.id) || (botSt.state === "thinking" ? { botId: bot.id, content: "", reasoning: "" } : null);
+  const streamingNow = Boolean(activeStream);
   const { items, trailingSteps } = buildTimelineItems(thread, { attachTrailingToStream: streamingNow });
   const activeIds = computeActiveInterviewIds(thread);
   const botActive = isBotActive(bot) || streamingNow;
@@ -1181,7 +1318,7 @@ function renderTimeline(bot, thread, pod) {
       return renderMessage(it.msg, pod, { activeInterviewIds: activeIds });
     })
     .join("");
-  const stream = streamingNow ? renderStreaming(state.streaming, trailingSteps) : "";
+  const stream = streamingNow ? renderStreaming(activeStream, trailingSteps, bot.id) : "";
   return `${loadBtn}${loading}<div class="timeline">${body}${stream}</div>`;
 }
 
@@ -1503,6 +1640,7 @@ function wireComposer(bot) {
     ta.addEventListener("input", () => {
       autosize(ta);
       state.composerDrafts.set(bot.id, ta.value);
+      persistComposerDrafts();
     });
     ta.addEventListener("paste", (e) => handleComposerPaste(e, bot));
   }
@@ -1594,11 +1732,13 @@ function startInterview() {
   if (text) {
     ta.value = "";
     state.composerDrafts.delete(bot.id);
+    persistComposerDrafts();
     autosize(ta);
     postMessage(bot.id, interviewKickoff(text));
   } else {
     ta.value = "/interview ";
     state.composerDrafts.set(bot.id, ta.value);
+    persistComposerDrafts();
     ta.placeholder = "Type your project / task to interview about…";
     autosize(ta);
     ta.focus();
@@ -1648,15 +1788,40 @@ async function submitComposer() {
   ta.value = "";
   autosize(ta);
   state.composerDrafts.delete(bot.id);
+  persistComposerDrafts();
   state.pendingAttachments.set(bot.id, []);
   updateComposerAttachments(bot);
+
+  // Optimistic "thinking" so the header/timeline flash immediately on Send,
+  // without waiting for a server round-trip. Keeping prev.seq with optimistic:true
+  // prevents an older /api/pods snapshot from clobbering it while any new turn
+  // event (seq > prev.seq) supersedes it immediately.
+  const prevBotState = state.botStates.get(bot.id);
+  state.botStates.set(bot.id, {
+    state: "thinking",
+    current_activity: "",
+    seq: prevBotState ? prevBotState.seq || 0 : 0,
+    optimistic: true,
+  });
+  renderSidebar();
+  updateThreadHead(bot);
+  updateThreadBanner(bot, pod);
+  updateThreadTimeline(bot, pod, { scroll: "bottom" });
+
   try {
     await postMessage(bot.id, content);
     if (ta) ta.focus();
   } catch (err) {
     // Restore on failure so the user never loses their draft.
+    if (prevBotState) state.botStates.set(bot.id, prevBotState);
+    else state.botStates.delete(bot.id);
+    renderSidebar();
+    updateThreadHead(bot);
+    updateThreadBanner(bot, pod);
+    updateThreadTimeline(bot, pod, { scroll: "bottom" });
     ta.value = rawText;
     state.composerDrafts.set(bot.id, rawText);
+    persistComposerDrafts();
     state.pendingAttachments.set(bot.id, atts);
     updateComposerAttachments(bot);
     if (pod && /locked/i.test(String((err && err.message) || ""))) {
@@ -2103,8 +2268,10 @@ function applyLiveVoiceText(liveText) {
   } catch {
     /* no-op for non-text inputs */
   }
-  if (a.kind === "composer" && a.botId) state.composerDrafts.set(a.botId, input.value);
-  else input.dispatchEvent(new Event("input", { bubbles: true }));
+  if (a.kind === "composer" && a.botId) {
+    state.composerDrafts.set(a.botId, input.value);
+    persistComposerDrafts();
+  } else input.dispatchEvent(new Event("input", { bubbles: true }));
   if (input.tagName === "TEXTAREA") autosize(input);
 }
 
@@ -2334,6 +2501,7 @@ function handleTranscribedText(text, target) {
   if (ta) {
     insertAtCursor(ta, t);
     state.composerDrafts.set(botId, ta.value);
+    persistComposerDrafts();
     autosize(ta);
     ta.focus();
     if (auto) submitComposer();
@@ -2341,6 +2509,7 @@ function handleTranscribedText(text, target) {
     // The bot was switched mid-transcription: preserve the text in its draft.
     const cur = state.composerDrafts.get(botId) || "";
     state.composerDrafts.set(botId, cur && !/\s$/.test(cur) ? cur + " " + t : cur + t);
+    persistComposerDrafts();
   }
 }
 
@@ -4634,7 +4803,7 @@ async function refreshPods() {
     state.pods = Array.isArray(data) ? data : data && data.pods ? data.pods : [];
     for (const p of state.pods) {
       for (const b of p.bots || []) {
-        state.botStates.set(b.id, { state: b.state, current_activity: b.current_activity });
+        applyBotState(b.id, b.state, b.current_activity, b.state_seq);
       }
     }
   } catch (e) {
@@ -4642,13 +4811,23 @@ async function refreshPods() {
     return;
   }
   if (!state.selectedBotId || !selectedBot()) {
-    const first = state.pods.flatMap((p) => p.bots || [])[0];
-    state.selectedBotId = first ? first.id : null;
+    const allBots = state.pods.flatMap((p) => p.bots || []);
+    const savedId = storageGet("ratchet.selectedBotId");
+    const savedBot = savedId ? allBots.find((b) => b.id === savedId) : null;
+    const pick =
+      savedBot ||
+      allBots.find((b) => {
+        const s = botStateOf(b).state || b.state;
+        return s && s !== "sleeping";
+      }) ||
+      allBots[0];
+    state.selectedBotId = pick ? pick.id : null;
     state.mountedBotId = null;
+    persistSelectedBot();
   }
   renderSidebar();
   renderMain();
-  if (state.selectedBotId) loadThread(state.selectedBotId);
+  if (state.selectedBotId) await loadThread(state.selectedBotId);
 }
 
 async function loadThread(botId, opts = {}) {
@@ -4665,7 +4844,12 @@ async function loadThread(botId, opts = {}) {
     if (opts.older) {
       thread.messages = [...msgs, ...thread.messages];
     } else {
-      thread.messages = msgs;
+      // Race-free merge: don't clobber messages that arrived via message_created
+      // SSE while this GET was in flight.
+      const merged = new Map();
+      for (const m of thread.messages) merged.set(m.seq, m);
+      for (const m of msgs) merged.set(m.seq, m);
+      thread.messages = [...merged.values()].sort((a, b) => a.seq - b.seq);
       thread.checkpoints = [];
     }
     for (const c of cps) if (!thread.checkpoints.some((x) => x.id === c.id)) thread.checkpoints.push(c);
@@ -4673,18 +4857,51 @@ async function loadThread(botId, opts = {}) {
     thread.hasMore = msgs.length >= 100;
     if (thread.messages.length) thread.beforeSeq = thread.messages[0].seq;
     thread.loaded = true;
+
+    // Hydrate the live stream snapshot (before_seq=0 only) so a mid-turn reload
+    // restores the in-flight reasoning/content buffers.
+    if (!opts.older && res.live) {
+      const live = res.live;
+      applyBotState(botId, live.state, live.current_activity, live.seq);
+      const liveSeq = Number(live.seq) || 0;
+      if (live.state === "thinking" || live.content || live.reasoning) {
+        const prevStream = state.streams.get(botId);
+        let content = live.content || "";
+        let reasoning = live.reasoning || "";
+        let maxSeq = liveSeq;
+        if (prevStream && Array.isArray(prevStream.pendingDeltas)) {
+          for (const d of prevStream.pendingDeltas) {
+            if (d.seq > liveSeq) {
+              if (d.kind === "content") content += d.delta;
+              else if (d.kind === "reasoning") reasoning += d.delta;
+              maxSeq = Math.max(maxSeq, d.seq);
+            }
+          }
+        }
+        state.streams.set(botId, { botId, content, reasoning, seq: maxSeq, hydrated: true, pendingDeltas: [] });
+      } else {
+        const prevStream = state.streams.get(botId);
+        if (prevStream && (!prevStream.seq || !liveSeq || liveSeq >= prevStream.seq)) {
+          state.streams.delete(botId);
+        }
+      }
+    }
   } catch (e) {
     toast(e.message, "error");
   } finally {
     thread.loading = false;
   }
   if (state.selectedBotId === botId) renderMain({ scroll: opts.older ? "keep" : "bottom" });
+  renderSidebar();
 }
 
 function captureComposerDraft() {
   const bot = selectedBot();
   const ta = $("#composer-input");
-  if (bot && ta) state.composerDrafts.set(bot.id, ta.value);
+  if (bot && ta) {
+    state.composerDrafts.set(bot.id, ta.value);
+    persistComposerDrafts();
+  }
 }
 
 function selectBot(botId) {
@@ -4692,7 +4909,7 @@ function selectBot(botId) {
   if (voice.state !== "idle") finishVoice(false);
   captureComposerDraft();
   state.selectedBotId = botId;
-  state.streaming = null;
+  persistSelectedBot();
   state.mountedBotId = null; // force a fresh mount so the composer swaps drafts
   renderSidebar();
   renderMain({ scroll: "bottom" });
@@ -4811,6 +5028,8 @@ async function deletePod(id) {
       }
       toast("Encrypted Pod deleted", "ok");
       closeModal();
+      state.closedPods.delete(id);
+      persistClosedPods();
       await refreshPods();
     } catch (e) {
       toast(e.message || String(e), "error");
@@ -4823,6 +5042,8 @@ async function deletePod(id) {
     await api(`/api/pods/${encodeURIComponent(id)}`, { method: "DELETE" });
     toast("Pod deleted", "ok");
     closeModal();
+    state.closedPods.delete(id);
+    persistClosedPods();
     await refreshPods();
   } catch (e) {
     toast(e.message, "error");
@@ -4837,6 +5058,11 @@ async function deleteBot(id) {
     if (state.selectedBotId === id) {
       state.selectedBotId = null;
       state.mountedBotId = null;
+    }
+    state.streams.delete(id);
+    if (state.composerDrafts.has(id)) {
+      state.composerDrafts.delete(id);
+      persistComposerDrafts();
     }
     await refreshPods();
   } catch (e) {
@@ -4917,6 +5143,7 @@ async function savePod(form) {
     await refreshPods();
     if (created && created.id) {
       state.closedPods.delete(created.id);
+      persistClosedPods();
       const newPod = state.pods.find((p) => p.id === created.id);
       if (newPod && newPod.bots && newPod.bots.length > 0) {
         if (state.selectedBotId !== newPod.bots[0].id) {
@@ -5163,16 +5390,14 @@ function handleMessageCreated(ev) {
   const thread = getThread(botId);
   if (!thread.messages.some((m) => m.seq === msg.seq)) thread.messages.push(msg);
   thread.messages.sort((a, b) => a.seq - b.seq);
-  if (
-    state.streaming &&
-    state.streaming.botId === botId &&
-    (msg.role === "assistant" || msg.event_type === "assistant_reply" || msg.event_type === "error_notice")
-  ) {
-    if (state.openThoughts.has("th-stream") && msg.seq) {
-      state.openThoughts.delete("th-stream");
+  if (msg.role === "assistant" || msg.event_type === "assistant_reply" || msg.event_type === "error_notice") {
+    const streamKey = "th-stream-" + botId;
+    if (state.openThoughts.has(streamKey) && msg.seq) {
+      state.openThoughts.delete(streamKey);
       state.openThoughts.add("th-" + msg.seq);
+      persistOpenThoughts();
     }
-    state.streaming = null;
+    state.streams.delete(botId);
   }
   if (msg.event_type === "interview_response") {
     const iid = extractEventAttr(msg.content, "interview_id");
@@ -5186,13 +5411,6 @@ function handleMessageCreated(ev) {
   renderSidebar();
 }
 
-function ensureStreaming(botId) {
-  if (!state.streaming || state.streaming.botId !== botId) {
-    state.streaming = { botId, content: "", reasoning: "" };
-    if (state.selectedBotId === botId) updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
-  }
-}
-
 function smartScroll() {
   const el = $("#thread-scroll");
   if (!el) return;
@@ -5202,51 +5420,66 @@ function smartScroll() {
 
 function handleTokenDelta(ev) {
   const botId = ev.bot_id;
-  if (botId !== state.selectedBotId) return;
+  if (!botId) return;
   const p = ev.payload || {};
   const delta = p.delta ?? p.content_delta ?? p.content ?? "";
   if (!delta) return;
-  ensureStreaming(botId);
-  const firstContent = state.streaming.content === "";
-  state.streaming.content += delta;
-  if (firstContent && state.streaming.reasoning) {
-    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
-    return;
-  }
-  const el = $("#stream-content");
-  if (el) {
-    el.textContent = state.streaming.content;
-    smartScroll();
+  const evSeq = Number(p.seq) || 0;
+  const streamExisted = state.streams.has(botId);
+  const stream = getOrCreateStream(botId);
+  if (evSeq && stream.seq && evSeq <= stream.seq) return; // already in hydrated snapshot
+  const firstContent = stream.content === "";
+  if (!stream.hydrated) stream.pendingDeltas.push({ kind: "content", delta, seq: evSeq });
+  stream.content += delta;
+  if (evSeq > stream.seq) stream.seq = evSeq;
+  applyBotState(botId, "thinking", "", evSeq);
+  if (botId === state.selectedBotId) {
+    if (!streamExisted || firstContent) {
+      updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
+    } else {
+      const el = $("#stream-content");
+      if (el) {
+        el.textContent = stream.content;
+        smartScroll();
+      }
+    }
   }
 }
 
 function handleReasoningDelta(ev) {
   const botId = ev.bot_id;
-  if (botId !== state.selectedBotId) return;
+  if (!botId) return;
   const p = ev.payload || {};
   const delta = p.delta ?? p.reasoning_delta ?? p.reasoning ?? "";
   if (!delta) return;
-  ensureStreaming(botId);
-  const first = state.streaming.reasoning === "";
-  state.streaming.reasoning += delta;
-  if (first) updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
-  else {
-    const el = $("#stream-reasoning");
-    if (el) el.textContent = state.streaming.reasoning;
+  const evSeq = Number(p.seq) || 0;
+  const streamExisted = state.streams.has(botId);
+  const stream = getOrCreateStream(botId);
+  if (evSeq && stream.seq && evSeq <= stream.seq) return;
+  const first = stream.reasoning === "";
+  if (!stream.hydrated) stream.pendingDeltas.push({ kind: "reasoning", delta, seq: evSeq });
+  stream.reasoning += delta;
+  if (evSeq > stream.seq) stream.seq = evSeq;
+  applyBotState(botId, "thinking", "", evSeq);
+  if (botId === state.selectedBotId) {
+    if (!streamExisted || first) {
+      updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
+    } else {
+      const el = $("#stream-reasoning");
+      if (el) el.textContent = stream.reasoning;
+    }
   }
 }
 
 function handleBotState(ev) {
   const botId = ev.bot_id;
   const p = ev.payload || {};
-  state.botStates.set(botId, { state: p.state, current_activity: p.current_activity ?? p.activity });
+  applyBotState(botId, p.state, p.current_activity ?? p.activity, p.seq);
   renderSidebar();
   if (state.selectedBotId === botId) {
     updateThreadHead(selectedBot());
     updateThreadBanner(selectedBot(), selectedPod());
-    if (!(state.streaming && state.streaming.botId === botId)) {
-      updateThreadTimeline(selectedBot(), selectedPod());
-    }
+    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
   }
 }
 
@@ -5450,6 +5683,7 @@ document.addEventListener("click", (e) => {
       const key = el.dataset.key;
       if (state.openThoughts.has(key)) state.openThoughts.delete(key);
       else state.openThoughts.add(key);
+      persistOpenThoughts();
       const bot = selectedBot();
       if (bot) updateThreadTimeline(bot, selectedPod());
       break;
@@ -5458,6 +5692,7 @@ document.addEventListener("click", (e) => {
       const key = el.dataset.key;
       if (state.openGroups.has(key)) state.openGroups.delete(key);
       else state.openGroups.add(key);
+      persistOpenGroups();
       const bot = selectedBot();
       if (bot) updateThreadTimeline(bot, selectedPod());
       break;
@@ -5748,6 +5983,7 @@ document.addEventListener("keydown", (e) => {
 function togglePod(id) {
   if (state.closedPods.has(id)) state.closedPods.delete(id);
   else state.closedPods.add(id);
+  persistClosedPods();
   renderSidebar();
 }
 

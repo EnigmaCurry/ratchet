@@ -432,6 +432,8 @@ body.sidebar-collapsed .sidebar {
 .turn-chip.thought { color: #b99bf5; }
 .turn-chip.thought:hover, .turn-chip.thought.open { background: rgba(180, 136, 249, 0.11); border-color: rgba(180, 136, 249, 0.3); color: #cdb4ff; }
 .turn-chip.thought.streaming { color: var(--purple); animation: pulse 1.3s infinite; }
+span.turn-chip.thought.streaming { cursor: default; }
+span.turn-chip.thought.streaming:hover { background: transparent; border-color: transparent; color: var(--purple); }
 .turn-chip.steps { flex: 0 1 auto; overflow: hidden; }
 .turn-chip.steps:hover, .turn-chip.steps.open { background: var(--bg-2); border-color: var(--border-strong); color: var(--text); }
 .turn-chip.steps.in-flight { color: var(--accent); background: rgba(79, 156, 249, 0.08); border-color: rgba(79, 156, 249, 0.28); }

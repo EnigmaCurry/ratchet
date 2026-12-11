@@ -31,6 +31,7 @@ type ActorService interface {
 	StopBot(botID string) bool
 	ResumeBotHops(ctx context.Context, botID string) (int, error)
 	CompactBot(ctx context.Context, botID string) (*model.Checkpoint, error)
+	LiveState(botID string) (model.BotLiveState, bool)
 }
 
 // Deps bundles the dependencies required by the Ratchet HTTP server.
@@ -415,6 +416,26 @@ func (s *Server) isPodLocked(pod model.Pod) bool {
 	return locked
 }
 
+// applyBotLiveState overlays the actor's in-memory live turn state onto a
+// durable Bot record. When the actor has live state for the bot, the bot's
+// state, current activity, and monotonic seq are replaced with the live values
+// so a browser reload mid-turn sees the in-flight turn rather than the stale
+// durable state.
+func (s *Server) applyBotLiveState(b *model.Bot) {
+	if s.deps.Actor == nil || b == nil {
+		return
+	}
+	ls, ok := s.deps.Actor.LiveState(b.ID)
+	if !ok {
+		return
+	}
+	if ls.State != "" {
+		b.State = ls.State
+	}
+	b.CurrentActivity = ls.CurrentActivity
+	b.StateSeq = ls.Seq
+}
+
 func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 	pods, err := s.deps.Store.ListPods(r.Context())
 	if err != nil {
@@ -430,6 +451,9 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 		}
 		if bots == nil {
 			bots = []model.Bot{}
+		}
+		for i := range bots {
+			s.applyBotLiveState(&bots[i])
 		}
 		vm := s.podVMStatus(r.Context(), p)
 		p.Locked = vm.Locked
@@ -665,6 +689,9 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 	}
 	if bots == nil {
 		bots = []model.Bot{}
+	}
+	for i := range bots {
+		s.applyBotLiveState(&bots[i])
 	}
 	vm := s.podVMStatus(r.Context(), pod)
 	pod.Locked = vm.Locked
@@ -902,6 +929,9 @@ func (s *Server) handleListPodBots(w http.ResponseWriter, r *http.Request) {
 	if bots == nil {
 		bots = []model.Bot{}
 	}
+	for i := range bots {
+		s.applyBotLiveState(&bots[i])
+	}
 	writeJSON(w, http.StatusOK, bots)
 }
 
@@ -946,6 +976,7 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.applyBotLiveState(&bot)
 	writeJSON(w, http.StatusOK, bot)
 }
 
@@ -1033,7 +1064,8 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("botID")
-	if _, err := s.deps.Store.GetBot(r.Context(), botID); err != nil {
+	bot, err := s.deps.Store.GetBot(r.Context(), botID)
+	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
@@ -1071,10 +1103,26 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 	if paused == nil {
 		paused = []model.MailboxEvent{}
 	}
+
+	// Reload mid-turn must restore the exact live state. Only the initial load
+	// (before_seq == 0) carries the live block; incremental fetches replay the
+	// committed transcript instead.
+	var live *model.BotLiveState
+	if beforeSeq == 0 && s.deps.Actor != nil {
+		if ls, ok := s.deps.Actor.LiveState(botID); ok {
+			live = &ls
+		} else {
+			// Fallback so a reload always gets a canonical live state block even
+			// before the actor has run its first turn since daemon boot.
+			live = &model.BotLiveState{BotID: bot.ID, PodID: bot.PodID, State: bot.State, CurrentActivity: bot.CurrentActivity}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, model.ThreadResponse{
 		Messages:     msgs,
 		Checkpoints:  cps,
 		PausedEvents: paused,
+		Live:         live,
 	})
 }
 

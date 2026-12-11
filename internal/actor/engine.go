@@ -42,6 +42,24 @@ type Engine struct {
 	baseCtx context.Context
 	wg      sync.WaitGroup
 	started bool
+
+	// liveMu guards the in-memory live turn state for every bot, keyed by botID.
+	// liveSeq is a monotonic counter bumped on every live-state mutation so a
+	// client can order snapshots and detect staleness across reloads.
+	liveMu  sync.RWMutex
+	liveSeq uint64
+	live    map[string]*liveBotEntry
+}
+
+// liveBotEntry holds the ephemeral in-flight state for a single bot.
+type liveBotEntry struct {
+	podID     string
+	state     string
+	activity  string
+	content   strings.Builder
+	reasoning strings.Builder
+	seq       uint64
+	updatedAt time.Time
 }
 
 // NewEngine builds an Engine from its dependencies.
@@ -51,6 +69,7 @@ func NewEngine(deps Deps) *Engine {
 		running: make(map[string]bool),
 		cancels: make(map[string]context.CancelFunc),
 		baseCtx: context.Background(),
+		live:    make(map[string]*liveBotEntry),
 	}
 }
 
@@ -541,13 +560,76 @@ func (e *Engine) wake(botID string) {
 	go e.runActorLoop(botID)
 }
 
+// LiveState returns the current in-memory live state for botID. The second
+// return value is false when the actor has not yet recorded any state for the
+// bot (e.g. no turn has run since daemon boot).
+func (e *Engine) LiveState(botID string) (model.BotLiveState, bool) {
+	e.liveMu.RLock()
+	defer e.liveMu.RUnlock()
+	entry, ok := e.live[botID]
+	if !ok {
+		return model.BotLiveState{}, false
+	}
+	return model.BotLiveState{
+		BotID:           botID,
+		PodID:           entry.podID,
+		State:           entry.state,
+		CurrentActivity: entry.activity,
+		Content:         entry.content.String(),
+		Reasoning:       entry.reasoning.String(),
+		Seq:             entry.seq,
+		UpdatedAt:       entry.updatedAt,
+	}, true
+}
+
+// clearLiveStream resets the accumulated streaming content and reasoning for a
+// bot after an LLM call has been committed to the durable transcript (or
+// discarded on error/cancel), returning the new monotonic seq.
+func (e *Engine) clearLiveStream(podID, botID string) uint64 {
+	e.liveMu.Lock()
+	defer e.liveMu.Unlock()
+	e.liveSeq++
+	seq := e.liveSeq
+	entry, ok := e.live[botID]
+	if !ok {
+		entry = &liveBotEntry{}
+		e.live[botID] = entry
+	}
+	entry.podID = podID
+	entry.content.Reset()
+	entry.reasoning.Reset()
+	entry.seq = seq
+	entry.updatedAt = time.Now().UTC()
+	return seq
+}
+
 func (e *Engine) setState(ctx context.Context, podID, botID, state, activity string) {
 	_ = e.deps.Store.UpdateBotState(ctx, botID, state)
+
+	e.liveMu.Lock()
+	e.liveSeq++
+	seq := e.liveSeq
+	entry, ok := e.live[botID]
+	if !ok {
+		entry = &liveBotEntry{}
+		e.live[botID] = entry
+	}
+	entry.podID = podID
+	entry.state = state
+	entry.activity = activity
+	entry.seq = seq
+	entry.updatedAt = time.Now().UTC()
+	// Every state transition starts fresh (or leaves "thinking") streaming
+	// buffers so a reload mid-turn never re-reads committed text.
+	entry.content.Reset()
+	entry.reasoning.Reset()
+	e.liveMu.Unlock()
+
 	e.publish(model.SSEEvent{
 		Type:    "bot_state",
 		PodID:   podID,
 		BotID:   botID,
-		Payload: botStatePayload{State: state, Activity: activity, CurrentActivity: activity},
+		Payload: botStatePayload{State: state, Activity: activity, CurrentActivity: activity, Seq: seq},
 	})
 }
 

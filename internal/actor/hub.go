@@ -71,6 +71,7 @@ func (h *EventHub) SubscriberCount() int {
 // tokenDeltaPayload is the payload of a token_delta SSE event.
 type tokenDeltaPayload struct {
 	Delta string `json:"delta"`
+	Seq   uint64 `json:"seq,omitempty"`
 }
 
 // botStatePayload is the payload of a bot_state SSE event.
@@ -78,4 +79,5 @@ type botStatePayload struct {
 	State           string `json:"state"`
 	Activity        string `json:"activity,omitempty"`
 	CurrentActivity string `json:"current_activity,omitempty"`
+	Seq             uint64 `json:"seq,omitempty"`
 }

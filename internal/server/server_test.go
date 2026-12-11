@@ -35,6 +35,7 @@ type fakeActor struct {
 	st          model.Store
 	lastWebhook string
 	stopped     map[string]bool
+	live        map[string]model.BotLiveState
 }
 
 func (f *fakeActor) SendUserMessage(ctx context.Context, botID, sender, content string) (model.Message, error) {
@@ -99,6 +100,14 @@ func (f *fakeActor) CompactBot(ctx context.Context, botID string) (*model.Checkp
 		return nil, err
 	}
 	return &cp, nil
+}
+
+func (f *fakeActor) LiveState(botID string) (model.BotLiveState, bool) {
+	if f.live == nil {
+		return model.BotLiveState{}, false
+	}
+	ls, ok := f.live[botID]
+	return ls, ok
 }
 
 func TestServerAuthPodsBotsWebhooksAndUI(t *testing.T) {
@@ -264,6 +273,121 @@ func TestServerAuthPodsBotsWebhooksAndUI(t *testing.T) {
 	}
 	if !strings.HasPrefix(fa.lastWebhook, "gh-push:") {
 		t.Fatalf("expected TriggerWebhook call, got %q", fa.lastWebhook)
+	}
+}
+
+func TestLiveStateOverlayAndThreadLiveBlock(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "live-pod", DisplayName: "Live"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(context.Background(), model.Bot{ID: "bot-live", PodID: pod.ID, Name: "live", DisplayName: "Live Bot", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	fa := &fakeActor{st: st, live: map[string]model.BotLiveState{
+		bot.ID: {
+			BotID:     bot.ID,
+			PodID:     pod.ID,
+			State:     model.BotStateThinking,
+			Content:   "hello ",
+			Reasoning: "step 1...",
+			Seq:       7,
+		},
+	}}
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Actor:           fa,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// 1. GET /api/pods overlays live state onto the durable bot record.
+	req := httptest.NewRequest(http.MethodGet, "/api/pods", nil)
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/pods expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var pods []model.PodWithDetails
+	if err := json.Unmarshal(rec.Body.Bytes(), &pods); err != nil {
+		t.Fatalf("decode pods: %v", err)
+	}
+	if len(pods) != 1 || len(pods[0].Bots) != 1 {
+		t.Fatalf("unexpected pods response: %+v", pods)
+	}
+	if got := pods[0].Bots[0]; got.State != model.BotStateThinking || got.StateSeq != 7 {
+		t.Fatalf("expected pod bot state=thinking state_seq=7, got state=%q state_seq=%d", got.State, got.StateSeq)
+	}
+
+	// 2. GET /api/bots/{id} overlays live state too.
+	req = httptest.NewRequest(http.MethodGet, "/api/bots/"+bot.ID, nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/bots/{id} expected 200, got %d", rec.Code)
+	}
+	var gotSingle model.Bot
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotSingle); err != nil {
+		t.Fatalf("decode bot: %v", err)
+	}
+	if gotSingle.State != model.BotStateThinking || gotSingle.StateSeq != 7 {
+		t.Fatalf("expected bot state=thinking state_seq=7, got state=%q state_seq=%d", gotSingle.State, gotSingle.StateSeq)
+	}
+
+	// 3. GET /api/bots/{id}/messages returns the live block with content/reasoning.
+	req = httptest.NewRequest(http.MethodGet, "/api/bots/"+bot.ID+"/messages", nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET messages expected 200, got %d", rec.Code)
+	}
+	var thread model.ThreadResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &thread); err != nil {
+		t.Fatalf("decode thread: %v", err)
+	}
+	if thread.Live == nil || thread.Live.State != model.BotStateThinking ||
+		thread.Live.Content != "hello " || thread.Live.Reasoning != "step 1..." || thread.Live.Seq != 7 {
+		t.Fatalf("unexpected live block: %+v", thread.Live)
+	}
+
+	// 4. Incremental fetch (before_seq != 0) must NOT include a live block.
+	req = httptest.NewRequest(http.MethodGet, "/api/bots/"+bot.ID+"/messages?before_seq=1", nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	var threadInc model.ThreadResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &threadInc)
+	if threadInc.Live != nil {
+		t.Fatalf("expected no live block on incremental fetch, got %+v", threadInc.Live)
+	}
+
+	// 5. Fallback: with no actor live state, a canonical live block is still
+	// returned from the durable bot record.
+	fa.live = nil
+	req = httptest.NewRequest(http.MethodGet, "/api/bots/"+bot.ID+"/messages", nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	var threadFallback model.ThreadResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &threadFallback)
+	if threadFallback.Live == nil || threadFallback.Live.State != model.BotStateSleeping ||
+		threadFallback.Live.BotID != bot.ID || threadFallback.Live.PodID != pod.ID {
+		t.Fatalf("unexpected fallback live block: %+v", threadFallback.Live)
 	}
 }
 

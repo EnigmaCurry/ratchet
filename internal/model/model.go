@@ -102,7 +102,24 @@ type Bot struct {
 	ActiveCheckpointID string            `json:"active_checkpoint_id,omitempty"`
 	State              string            `json:"state"`
 	CurrentActivity    string            `json:"current_activity,omitempty"`
+	StateSeq           uint64            `json:"state_seq,omitempty"`
 	CreatedAt          time.Time         `json:"created_at"`
+}
+
+// BotLiveState is the ephemeral, in-memory snapshot of a bot's in-flight turn:
+// its runtime state, current activity, accumulated streaming content/reasoning,
+// and a monotonic sequence number. It is never persisted; it is overlaid on top
+// of the durable Bot record and the messages thread so a browser reload
+// mid-turn restores the exact live conversation state.
+type BotLiveState struct {
+	BotID           string    `json:"bot_id"`
+	PodID           string    `json:"pod_id"`
+	State           string    `json:"state"`
+	CurrentActivity string    `json:"current_activity,omitempty"`
+	Content         string    `json:"content,omitempty"`
+	Reasoning       string    `json:"reasoning,omitempty"`
+	Seq             uint64    `json:"seq"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // ToolCall matches the OpenAI tool_calls schema.

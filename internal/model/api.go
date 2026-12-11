@@ -39,6 +39,7 @@ type ThreadResponse struct {
 	Messages     []Message      `json:"messages"`
 	Checkpoints  []Checkpoint   `json:"checkpoints"`
 	PausedEvents []MailboxEvent `json:"paused_events"`
+	Live         *BotLiveState  `json:"live,omitempty"`
 }
 
 // SendMessageRequest is posted to POST /api/bots/{botID}/messages.
