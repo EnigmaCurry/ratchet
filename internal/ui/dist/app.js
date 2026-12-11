@@ -3155,7 +3155,7 @@ function openPodModal(existing) {
           }
           ${field(
             "Auto-lock inactivity timeout (hours)",
-            `<input type="number" name="auto_lock_hours" min="0.05" step="0.5" value="${escAttr(String(defaultAutoLockHours))}">`,
+            `<input type="number" name="auto_lock_hours" min="0.05" step="any" value="${escAttr(String(defaultAutoLockHours))}">`,
             "Default 12 hours — wipes the Pod's volume key from RAM and tears down the container when idle"
           )}
         </div>
@@ -3181,7 +3181,7 @@ function openPodModal(existing) {
         <div style="margin-top:10px">
           ${field(
             "Auto-lock inactivity timeout (hours)",
-            `<input type="number" name="auto_lock_hours" min="0.05" step="0.5" value="${escAttr(String(autoLockHoursVal))}">`,
+            `<input type="number" name="auto_lock_hours" min="0.05" step="any" value="${escAttr(String(autoLockHoursVal))}">`,
             "Wipes the Pod's volume key from RAM after this period without activity"
           )}
         </div>
