@@ -1817,14 +1817,11 @@ function renderVoiceBar() {
     const bars = Array.from({ length: 16 }, () => '<span class="voice-bar"></span>').join("");
     return `
       <div class="voice-bar-card recording">
-        <div class="voice-rec-row">
-          <span class="voice-rec-dot"></span>
-          <span class="voice-elapsed" id="voice-elapsed">0:00</span>
-          <div class="voice-meter">${bars}</div>
-          <button type="button" class="btn ghost small" data-action="voice-cancel">Cancel</button>
-          <button type="button" class="btn primary small" data-action="voice-done">${doneLabel}</button>
-        </div>
-        <div class="voice-live-preview" id="voice-live-preview">Listening — speak to see live words…</div>
+        <span class="voice-rec-dot"></span>
+        <span class="voice-elapsed" id="voice-elapsed">0:00</span>
+        <div class="voice-meter">${bars}</div>
+        <button type="button" class="btn ghost small" data-action="voice-cancel">Cancel</button>
+        <button type="button" class="btn primary small" data-action="voice-done">${doneLabel}</button>
       </div>`;
   }
   if (voice.state === "transcribing") {
@@ -2095,10 +2092,7 @@ function applyLiveVoiceText(liveText) {
   const a = voice.anchor;
   if (!a) return;
   const input = a.findInput ? a.findInput() : null;
-  if (!input) {
-    updateVoiceLivePreview(liveText);
-    return;
-  }
+  if (!input) return;
   const insert = liveText ? (a.needsSpace ? " " + liveText : liveText) : "";
   const before = input.value.slice(0, a.start);
   const after = input.value.slice(a.end);
@@ -2112,19 +2106,6 @@ function applyLiveVoiceText(liveText) {
   if (a.kind === "composer" && a.botId) state.composerDrafts.set(a.botId, input.value);
   else input.dispatchEvent(new Event("input", { bubbles: true }));
   if (input.tagName === "TEXTAREA") autosize(input);
-  updateVoiceLivePreview(liveText);
-}
-
-function updateVoiceLivePreview(text) {
-  const el = $("#voice-live-preview");
-  if (!el) return;
-  if (text) {
-    el.textContent = text;
-    el.classList.add("has-text");
-  } else {
-    el.textContent = "Listening — speak to see live words…";
-    el.classList.remove("has-text");
-  }
 }
 
 function downsampleTo16k(input, sampleRate) {
