@@ -120,3 +120,50 @@ func TestSTTConfigDefaultsAndBifrostTokenFallback(t *testing.T) {
 		t.Fatalf("expected verbatim transcript mode, got %q", cfg.STTTranscriptMode)
 	}
 }
+
+func TestTTSConfigDefaultsAndBifrostTokenFallback(t *testing.T) {
+	for _, k := range []string{
+		"RATCHET_TTS_BASE_URL", "RATCHET_PHONON_BASE_URL",
+		"RATCHET_TTS_API_KEY", "RATCHET_PHONON_API_KEY",
+		"RATCHET_TTS_API_KEY_FILE", "RATCHET_PHONON_API_KEY_FILE",
+		"RATCHET_TTS_DEFAULT_VOICE",
+		"RATCHET_LLM_BASE_URL", "RATCHET_LLM_API_KEY",
+	} {
+		t.Setenv(k, "")
+	}
+
+	cfg := config.FromEnv()
+	if cfg.TTSBaseURL != "" {
+		t.Fatalf("expected empty TTSBaseURL by default, got %q", cfg.TTSBaseURL)
+	}
+	if cfg.TTSDefaultVoice != "default" {
+		t.Fatalf("expected default TTSDefaultVoice, got %q", cfg.TTSDefaultVoice)
+	}
+
+	// PHONON fallback env var is honored when RATCHET_TTS_BASE_URL is unset.
+	t.Setenv("RATCHET_PHONON_BASE_URL", "http://phonon:8880/v1/")
+	t.Setenv("RATCHET_TTS_DEFAULT_VOICE", "Harper")
+	cfg = config.FromEnv()
+	if cfg.TTSBaseURL != "http://phonon:8880/v1" {
+		t.Fatalf("unexpected TTSBaseURL: %q", cfg.TTSBaseURL)
+	}
+	if cfg.TTSDefaultVoice != "Harper" {
+		t.Fatalf("unexpected TTSDefaultVoice: %q", cfg.TTSDefaultVoice)
+	}
+
+	// Sharing the Bifrost URL automatically reuses LLMAPIKey when TTSAPIKey is unset.
+	t.Setenv("RATCHET_TTS_BASE_URL", "https://llm.mrfusion-nvidia.rymcg.tech/v1/")
+	t.Setenv("RATCHET_LLM_BASE_URL", "https://llm.mrfusion-nvidia.rymcg.tech/v1")
+	t.Setenv("RATCHET_LLM_API_KEY", "bf-tok")
+	cfg = config.FromEnv()
+	if cfg.TTSAPIKey != "bf-tok" {
+		t.Fatalf("expected TTSAPIKey fallback to LLMAPIKey, got %q", cfg.TTSAPIKey)
+	}
+
+	// An explicit TTS key wins over the LLM fallback.
+	t.Setenv("RATCHET_TTS_API_KEY", "tts-tok")
+	cfg = config.FromEnv()
+	if cfg.TTSAPIKey != "tts-tok" {
+		t.Fatalf("expected explicit TTSAPIKey, got %q", cfg.TTSAPIKey)
+	}
+}

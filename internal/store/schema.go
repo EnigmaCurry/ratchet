@@ -34,6 +34,8 @@ var schemaStatements = []string{
 		vision_model         TEXT NOT NULL DEFAULT '',
 		reasoning_effort     TEXT NOT NULL DEFAULT '',
 		temperature          REAL NOT NULL DEFAULT 0,
+		tts_enabled          INTEGER NOT NULL DEFAULT 0,
+		tts_voice            TEXT NOT NULL DEFAULT '',
 		context_window       INTEGER NOT NULL DEFAULT 0,
 		default_cwd          TEXT NOT NULL DEFAULT '',
 		env_json             TEXT NOT NULL DEFAULT '{}',

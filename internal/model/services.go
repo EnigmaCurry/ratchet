@@ -1,6 +1,9 @@
 package model
 
-import "context"
+import (
+	"context"
+	"io"
+)
 
 // WebSearcher queries SearXNG when configured.
 type WebSearcher interface {
@@ -19,6 +22,15 @@ type Transcriber interface {
 	Enabled() bool
 	Model() string
 	Transcribe(ctx context.Context, req TranscribeRequest) (TranscribeResponse, error)
+}
+
+// Synthesizer streams server-side text-to-speech audio (Gradium Phonon /
+// ptts-openai-server via /v1/audio/speech) into an io.Writer.
+type Synthesizer interface {
+	Enabled() bool
+	DefaultVoice() string
+	ListVoices(ctx context.Context) ([]string, error)
+	StreamSpeech(ctx context.Context, req SpeechRequest, dst io.Writer) error
 }
 
 // SkillManager discovers layered SKILL.md files and manages Git skill repositories.

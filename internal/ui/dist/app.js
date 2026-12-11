@@ -158,6 +158,10 @@ const state = {
   workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
   workspaceByPod: new Map(), // podId -> workspace pane state
   terminalsByPod: new Map(), // podId -> live terminal controller (xterm + WS)
+  lastReadSeqByBot: new Map(), // botId -> seq last read/acknowledged by this browser
+  unreadCountByBot: new Map(), // botId -> unread count (persisted, only >0 entries kept)
+  countedUnreadSeqs: new Set(), // "botId:seq" already counted toward unread (SSE dedupe)
+  ttsVoices: null, // string[] voice catalog fetched from /api/tts/voices
 };
 
 // ---- Persisted UI state (localStorage, best-effort) -------------------------
@@ -262,6 +266,7 @@ hydrateSetFromStorage("ratchet.closedPods", state.closedPods);
 hydrateSetFromStorage("ratchet.openThoughts", state.openThoughts);
 hydrateSetFromStorage("ratchet.openGroups", state.openGroups);
 hydrateComposerDrafts();
+hydrateUnreadState();
 
 function selectedBot() {
   if (!state.selectedBotId) return null;
@@ -950,17 +955,19 @@ function renderHeader() {
   const initial = ((user && user[0]) || "?").toUpperCase();
   const errCount = state.unreadErrors || state.logs.filter((l) => l.level === "error").length;
   const vaultReady = Boolean(me && me.has_unlock_factors);
-  const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
+  const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
   $("#header").innerHTML = `
     <button class="icon-btn sidebar-toggle" data-action="toggle-sidebar" title="Toggle sidebar (Ctrl+B)">${sidebarCollapsed() ? "☰" : "«"}</button>
     <a class="logo" href="/">${LOGO_SVG}<span>Ratchet</span></a>
     <div class="header-spacer"></div>
     <button class="btn ghost small" data-action="open-security" title="Zero-Knowledge Vault Security (WebAuthn PRF Hardware Keys &amp; Offline Recovery Key)">${vaultReady ? "🔑" : "🛡"} Security</button>
     <button class="btn ghost small" data-action="global-skills">Skills</button>
+    <button type="button" id="tts-speaking-pill" class="tts-speaking-pill" data-action="" hidden title=""></button>
     <button class="btn ghost small ${errCount > 0 ? "logs-alert" : ""}" data-action="open-logs" title="System &amp; Error Logs">Logs${errCount > 0 ? `<span class="logs-count">${errCount}</span>` : ""}</button>
     <span class="conn-pill ${state.sse}" title="${escAttr(sseTitle)}"><span class="lamp"></span></span>
     <span class="user-chip"><span class="avatar">${esc(initial)}</span>${esc(user)}</span>
   `;
+  updateTtsSpeakingPill();
 }
 
 function sidebarCollapsed() {
@@ -1040,7 +1047,14 @@ function purgeLockedPodClientState(podId) {
     // Unsent composer draft + pending attachments.
     if (state.composerDrafts.delete(botId)) draftChanged = true;
     state.pendingAttachments.delete(botId);
+    // Never show unread badges for a locked Pod.
+    state.unreadCountByBot.delete(botId);
   }
+
+  // Purge any queued/in-flight spoken summaries for this (now locked) Pod.
+  cancelPodSpeech(podId);
+  persistUnreadCountByBot();
+  syncUnreadDocumentTitle();
 
   // Close voice dictation recording into a bot of this Pod.
   if (voice.state !== "idle" && voice.target) {
@@ -1135,10 +1149,23 @@ function renderBotRow(bot) {
   const s = st.state || "sleeping";
   const activity = st.current_activity || activityLabel(s);
   const selected = state.selectedBotId === bot.id;
+  const pod = findPodForBot(bot.id);
+  const locked = pod && isPodLocked(pod);
+  const unread = locked ? 0 : state.unreadCountByBot.get(bot.id) || 0;
+  const unreadBadge =
+    unread > 0
+      ? `<span class="bot-unread-badge" title="${unread} unread ${unread === 1 ? "message" : "messages"}" aria-label="${unread} unread ${unread === 1 ? "message" : "messages"}">${unread > 99 ? "99+" : unread}</span>`
+      : "";
+  const ttsBadge =
+    !locked && bot.tts_enabled && ttsServerEnabled()
+      ? `<span class="bot-tts-badge" title="${escAttr(`Spoken summaries on (${bot.tts_voice || ttsDefaultVoice()})`)}">🔊</span>`
+      : "";
   return `
-    <div class="bot-row ${selected ? "selected" : ""}" data-action="select-bot" data-bot-id="${escAttr(bot.id)}">
+    <div class="bot-row ${selected ? "selected" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(bot.id)}">
       <span class="status-dot ${s}" title="${esc(activity)}"></span>
       <span class="bot-name">${esc(bot.display_name || bot.name)}</span>
+      ${unreadBadge}
+      ${ttsBadge}
       <span class="bot-activity">${esc(activity)}</span>
     </div>`;
 }
@@ -1149,12 +1176,21 @@ function renderPodSection(pod) {
   const priv = pod.privileged ? `<span class="pill privileged">Privileged</span>` : "";
   const restart = pod.privileged_restart_required ? `<span class="pill restart">Restart required</span>` : "";
   const bots = (pod.bots || []).map(renderBotRow).join("");
+  const locked = isPodLocked(pod);
+  let podUnread = 0;
+  if (!locked) {
+    for (const b of pod.bots || []) podUnread += state.unreadCountByBot.get(b.id) || 0;
+  }
+  const podUnreadBadge =
+    !open && podUnread > 0
+      ? `<span class="bot-unread-badge pod-unread-badge" title="${podUnread} unread in collapsed Pod">${podUnread > 99 ? "99+" : podUnread}</span>`
+      : "";
   return `
     <div class="pod-section">
       <div class="pod-row ${open ? "open" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
         <span class="pod-name">${esc(pod.display_name || pod.slug)}<span class="slug">${esc(pod.slug)}</span></span>
-        <span class="pod-pills">${vmPill(vm, pod)}${priv}${restart}
+        <span class="pod-pills">${vmPill(vm, pod)}${priv}${restart}${podUnreadBadge}
           <button class="icon-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings">⚙</button>
         </span>
       </div>
@@ -1171,6 +1207,648 @@ function renderSidebar() {
     </div>
     ${pods.map(renderPodSection).join("") || `<div class="muted small" style="padding:10px 14px">No Pods yet — create one to begin.</div>`}
   `;
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Unread notifications & per-bot Phonon streaming TTS summaries
+// ---------------------------------------------------------------------------
+
+function isUnreadEligibleMessage(msg) {
+  if (!msg) return false;
+  if (msg.event_type === "assistant_reply" || msg.event_type === "interview_prompt" || msg.event_type === "error_notice") {
+    return true;
+  }
+  return (
+    msg.role === "assistant" &&
+    !msg.event_type &&
+    (!Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) &&
+    String(msg.content || "").trim() !== ""
+  );
+}
+
+function hydrateUnreadState() {
+  const lastReadRaw = storageGet("ratchet.lastReadSeqByBot");
+  if (lastReadRaw) {
+    try {
+      const obj = JSON.parse(lastReadRaw);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        for (const [k, v] of Object.entries(obj)) {
+          const n = Number(v) || 0;
+          if (n > 0) state.lastReadSeqByBot.set(k, n);
+        }
+      }
+    } catch {
+      /* malformed value: ignore */
+    }
+  }
+  const unreadRaw = storageGet("ratchet.unreadCountByBot");
+  if (unreadRaw) {
+    try {
+      const obj = JSON.parse(unreadRaw);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        for (const [k, v] of Object.entries(obj)) {
+          const n = Number(v) || 0;
+          if (n > 0) state.unreadCountByBot.set(k, n);
+        }
+      }
+    } catch {
+      /* malformed value: ignore */
+    }
+  }
+}
+
+function persistLastReadSeqByBot() {
+  const obj = {};
+  for (const [k, v] of state.lastReadSeqByBot) obj[k] = v;
+  storageSet("ratchet.lastReadSeqByBot", JSON.stringify(obj));
+}
+
+function persistUnreadCountByBot() {
+  const obj = {};
+  for (const [k, v] of state.unreadCountByBot) {
+    if (v > 0) obj[k] = v; // omit <=0 entries so storage stays tiny
+  }
+  storageSet("ratchet.unreadCountByBot", JSON.stringify(obj));
+}
+
+function maxSeqInLoadedThread(botId) {
+  const thread = getThread(botId);
+  let max = 0;
+  for (const m of thread.messages || []) {
+    if (m && m.seq != null) max = Math.max(max, Number(m.seq) || 0);
+  }
+  return max;
+}
+
+function syncUnreadDocumentTitle() {
+  let total = 0;
+  for (const p of state.pods) {
+    if (isPodLocked(p)) continue;
+    for (const b of p.bots || []) total += state.unreadCountByBot.get(b.id) || 0;
+  }
+  document.title = total > 0 ? `(${total}) Ratchet` : "Ratchet";
+}
+
+function markBotRead(botId, minSeq = 0) {
+  const prev = state.unreadCountByBot.get(botId) || 0;
+  const bot = findBot(botId);
+  const maxSeq = Math.max(
+    minSeq,
+    state.lastReadSeqByBot.get(botId) || 0,
+    (bot && bot.latest_reply_seq) || 0,
+    maxSeqInLoadedThread(botId)
+  );
+  state.lastReadSeqByBot.set(botId, maxSeq);
+  state.unreadCountByBot.delete(botId);
+  persistLastReadSeqByBot();
+  persistUnreadCountByBot();
+  syncUnreadDocumentTitle();
+  if (prev > 0) renderSidebar();
+}
+
+function rememberCountedUnread(key) {
+  state.countedUnreadSeqs.add(key);
+  if (state.countedUnreadSeqs.size > 300) {
+    const first = state.countedUnreadSeqs.values().next().value;
+    if (first !== undefined) state.countedUnreadSeqs.delete(first);
+  }
+}
+
+// Reconcile durable unread state against freshly fetched Pods. Must run AFTER
+// state.pods is set, locked Pods are purged, and state.selectedBotId is chosen.
+function reconcileUnread() {
+  for (const pod of state.pods) {
+    if (isPodLocked(pod)) continue;
+    for (const bot of pod.bots || []) {
+      const latest = Number(bot.latest_reply_seq) || 0;
+      if (!state.lastReadSeqByBot.has(bot.id)) {
+        // First time this browser has ever seen this bot: baseline to `latest`
+        // so historical messages never falsely light up as unread.
+        state.lastReadSeqByBot.set(bot.id, latest);
+        state.unreadCountByBot.delete(bot.id);
+        continue;
+      }
+      const lastRead = state.lastReadSeqByBot.get(bot.id) || 0;
+      if (bot.id === state.selectedBotId && !document.hidden) {
+        state.lastReadSeqByBot.set(bot.id, Math.max(lastRead, latest));
+        state.unreadCountByBot.delete(bot.id);
+      } else if (latest > lastRead && (state.unreadCountByBot.get(bot.id) || 0) === 0) {
+        // A background turn finished while the tab was closed or disconnected.
+        state.unreadCountByBot.set(bot.id, 1);
+      } else if (latest > 0 && latest <= lastRead) {
+        state.unreadCountByBot.delete(bot.id);
+      }
+    }
+  }
+  persistLastReadSeqByBot();
+  persistUnreadCountByBot();
+  syncUnreadDocumentTitle();
+}
+
+function forgetPodUnread(pod) {
+  for (const b of (pod && pod.bots) || []) {
+    state.lastReadSeqByBot.delete(b.id);
+    state.unreadCountByBot.delete(b.id);
+    cancelBotSpeech(b.id);
+  }
+  persistLastReadSeqByBot();
+  persistUnreadCountByBot();
+  syncUnreadDocumentTitle();
+}
+
+// --- Phonon TTS voice catalog ----------------------------------------------
+
+const FALLBACK_PHONON_VOICES = [
+  "default", "Harper", "Trevor", "Miles", "Zoey", "Juniper", "Everly", "Hadley",
+  "Delia", "Easton", "Micah", "Russell", "Preston", "Maeve", "Freya", "Pippa",
+  "Elodie-Rose", "Imogen", "Lottie", "Bryony", "Alfie", "Hugh", "Edwin",
+  "Spencer", "Toby", "Teddy",
+];
+
+function ttsServerEnabled() {
+  return Boolean(state.me && state.me.tts_enabled);
+}
+
+function ttsDefaultVoice() {
+  return (state.me && state.me.tts_default_voice) || "default";
+}
+
+async function fetchTtsVoices() {
+  try {
+    const res = await api("/api/tts/voices");
+    const list = res && Array.isArray(res.voices) && res.voices.length ? res.voices : FALLBACK_PHONON_VOICES;
+    const voices = list.filter((v) => v !== "default");
+    voices.unshift("default");
+    state.ttsVoices = voices;
+  } catch {
+    state.ttsVoices = FALLBACK_PHONON_VOICES.slice();
+  }
+  return state.ttsVoices;
+}
+
+function renderVoiceOptions(selectedVoice) {
+  const voices = state.ttsVoices || FALLBACK_PHONON_VOICES;
+  const sel = selectedVoice || "default";
+  let opts = voices.map((v) => `<option value="${escAttr(v)}" ${v === sel ? "selected" : ""}>${esc(v)}</option>`).join("");
+  // Preserve a custom voice name that isn't in the catalog.
+  if (sel !== "default" && !voices.includes(sel)) {
+    opts = `<option value="${escAttr(sel)}" selected>${esc(sel)}</option>` + opts;
+  }
+  return opts;
+}
+
+function safeDecodeURIComponent(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+// --- Streaming 24 kHz PCM Web Audio player & background-aware FIFO queue ----
+
+const ttsPlayer = {
+  ctx: null, // shared playback AudioContext — separate from voice.audioCtx
+  queue: [], // FIFO of {kind, botId, podId, botName, seq, voice, text, label}
+  current: null,
+  speaking: false,
+  currentLabel: "",
+  currentSummary: "",
+  activeSources: new Set(),
+  abortController: null,
+  pendingPlay: null, // item queued but blocked on autoplay (no user gesture yet)
+  pendingTimer: null,
+};
+
+const ttsAutoSpokenSet = new Set(); // "botId:seq" already auto-spoken (SSE dedupe)
+function rememberTtsSpoken(key) {
+  ttsAutoSpokenSet.add(key);
+  if (ttsAutoSpokenSet.size > 300) {
+    const first = ttsAutoSpokenSet.values().next().value;
+    if (first !== undefined) ttsAutoSpokenSet.delete(first);
+  }
+}
+
+// Create/resume the shared TTS AudioContext. Must be called synchronously inside
+// a user gesture (click/pointerdown) so background playback works immediately.
+function unlockTtsAudioContext() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  if (!ttsPlayer.ctx) {
+    try {
+      ttsPlayer.ctx = new AC();
+    } catch {
+      return null;
+    }
+  }
+  if (ttsPlayer.ctx.state === "suspended") {
+    ttsPlayer.ctx.resume().catch(() => {});
+  }
+  return ttsPlayer.ctx;
+}
+
+// Async variant used by the FIFO pump. Returns null when the context could not
+// be resumed within 200ms — i.e. the browser autoplay policy blocked us because
+// no user gesture has ever happened since page load.
+async function ensureTtsContext() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  if (!ttsPlayer.ctx) {
+    try {
+      ttsPlayer.ctx = new AC();
+    } catch {
+      return null;
+    }
+  }
+  if (ttsPlayer.ctx.state === "suspended") {
+    try {
+      await Promise.race([ttsPlayer.ctx.resume(), new Promise((res) => setTimeout(res, 200))]);
+    } catch {
+      /* ignore resume errors */
+    }
+  }
+  if (ttsPlayer.ctx.state === "suspended") return null;
+  return ttsPlayer.ctx;
+}
+
+function updateTtsSpeakingPill() {
+  const prevBtn = $("#bot-tts-preview-btn");
+  if (prevBtn) {
+    const isPreviewing = Boolean(ttsPlayer.current && ttsPlayer.current.kind === "preview");
+    prevBtn.textContent = isPreviewing ? "■ Stop" : "▶ Preview";
+  }
+  // Keep timeline speak buttons in sync (■ while their exact message speaks).
+  $$(".msg-speak-btn").forEach((btn) => {
+    const isThis =
+      ttsPlayer.current &&
+      ttsPlayer.current.kind === "turn" &&
+      btn.dataset.botId === ttsPlayer.current.botId &&
+      btn.dataset.seq === String(ttsPlayer.current.seq);
+    const wasSpeaking = btn.classList.contains("speaking");
+    btn.classList.toggle("speaking", isThis);
+    if (wasSpeaking !== isThis) {
+      btn.textContent = isThis ? "■" : "🔊";
+      btn.title = isThis ? "Stop speech" : "Speak high-level summary";
+    }
+  });
+  const host = $("#tts-speaking-pill");
+  if (!host) return;
+  if (ttsPlayer.speaking && ttsPlayer.current) {
+    const label = ttsPlayer.currentLabel || "speech";
+    const summary = ttsPlayer.currentSummary || "";
+    host.hidden = false;
+    host.className = "tts-speaking-pill speaking";
+    host.dataset.action = "tts-stop";
+    host.innerHTML = `🔊 ${esc(label)} · <span class="tts-stop">■</span>`;
+    host.title = `${summary ? summary + "\n" : ""}Click to stop speech`;
+    host.setAttribute("aria-label", `Stop spoken summary for ${label}`);
+  } else if (ttsPlayer.pendingPlay) {
+    const label = ttsPlayer.pendingPlay.botName || ttsPlayer.pendingPlay.label || "speech";
+    host.hidden = false;
+    host.className = "tts-speaking-pill pending";
+    host.dataset.action = "tts-resume";
+    host.innerHTML = `🔊 Click to hear ${esc(label)}`;
+    host.title = "Click to enable audio and hear this summary";
+    host.setAttribute("aria-label", `Click to hear summary for ${label}`);
+  } else {
+    host.hidden = true;
+    host.dataset.action = "";
+    host.innerHTML = "";
+  }
+}
+
+// Streams raw 16-bit signed LE mono PCM (24 kHz) into scheduled, gapless
+// AudioBufferSourceNodes. Byte alignment is kept exact across arbitrary TCP
+// chunk boundaries via a 1-byte leftover carry.
+async function streamPcmChunks(resp, controller) {
+  const ctx = ttsPlayer.ctx;
+  const sampleRate = parseInt(resp.headers.get("X-TTS-Sample-Rate") || "24000", 10) || 24000;
+  const rawSummary = resp.headers.get("X-TTS-Summary");
+  if (rawSummary) {
+    ttsPlayer.currentSummary = safeDecodeURIComponent(rawSummary);
+    updateTtsSpeakingPill();
+  }
+  if (!resp.body || !resp.body.getReader) throw new Error("TTS response has no streaming body");
+  const reader = resp.body.getReader();
+  const sources = new Set();
+  ttsPlayer.activeSources = sources;
+  let leftover = null;
+  let nextStartTime = Math.max(ctx.currentTime + 0.025, ctx.currentTime);
+  let readerDone = false;
+  let finished = false;
+  let resolveFinished;
+  const finishedPromise = new Promise((res) => {
+    resolveFinished = () => {
+      if (finished) return;
+      finished = true;
+      res();
+    };
+  });
+  const onSourceEnded = () => {
+    if (readerDone && sources.size === 0) resolveFinished();
+  };
+  try {
+    for (;;) {
+      if (controller.signal.aborted) {
+        readerDone = true;
+        break;
+      }
+      const { value, done } = await reader.read();
+      let bytes = null;
+      if (value) {
+        if (leftover && leftover.length) {
+          const combined = new Uint8Array(leftover.length + value.length);
+          combined.set(leftover, 0);
+          combined.set(value, leftover.length);
+          bytes = combined;
+          leftover = null;
+        } else {
+          bytes = value;
+        }
+      } else if (leftover && leftover.length) {
+        bytes = leftover;
+        leftover = null;
+      }
+      if (bytes && bytes.length) {
+        let aligned = bytes;
+        if (aligned.length % 2 !== 0) {
+          leftover = aligned.slice(aligned.length - 1); // 1-byte carry for 16-bit alignment
+          aligned = aligned.slice(0, aligned.length - 1);
+        }
+        const sampleCount = aligned.byteLength >> 1;
+        if (sampleCount > 0) {
+          const floats = new Float32Array(sampleCount);
+          const dv = new DataView(aligned.buffer, aligned.byteOffset, aligned.byteLength);
+          for (let i = 0; i < sampleCount; i++) floats[i] = dv.getInt16(i * 2, true) / 32768;
+          const audioBuf = ctx.createBuffer(1, sampleCount, sampleRate);
+          audioBuf.getChannelData(0).set(floats);
+          const src = ctx.createBufferSource();
+          src.buffer = audioBuf;
+          src.connect(ctx.destination);
+          const startAt = Math.max(ctx.currentTime + 0.025, nextStartTime);
+          src.start(startAt);
+          nextStartTime = startAt + audioBuf.duration;
+          sources.add(src);
+          src.onended = () => {
+            sources.delete(src);
+            onSourceEnded();
+          };
+        }
+      }
+      if (done) {
+        readerDone = true;
+        break;
+      }
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      /* aborted by stopTtsPlayback: leave silently */
+    }
+  }
+  readerDone = true;
+  if (sources.size === 0) resolveFinished();
+  return finishedPromise;
+}
+
+async function playTtsItem(item) {
+  const controller = new AbortController();
+  ttsPlayer.abortController = controller;
+  let resp;
+  try {
+    if (item.kind === "preview") {
+      resp = await fetch("/api/tts/speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: item.text, voice: item.voice || undefined }),
+        signal: controller.signal,
+      });
+    } else {
+      resp = await fetch(`/api/bots/${encodeURIComponent(item.botId)}/messages/${encodeURIComponent(item.seq)}/speech`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(item.voice ? { voice: item.voice } : {}),
+        signal: controller.signal,
+      });
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    throw err;
+  }
+  if (resp.status === 423) {
+    toast("Pod is locked — cannot speak summary", "error");
+    return;
+  }
+  if (!resp.ok) {
+    let msg = `${resp.status} ${resp.statusText}`;
+    try {
+      const j = await resp.json();
+      if (j && (j.error || j.message)) msg = j.error || j.message;
+    } catch {
+      /* not json */
+    }
+    throw new Error(msg);
+  }
+  await streamPcmChunks(resp, controller);
+}
+
+let ttsPumping = false;
+async function ttsPump() {
+  if (ttsPumping) return;
+  ttsPumping = true;
+  try {
+    while (ttsPlayer.queue.length) {
+      const ctx = await ensureTtsContext();
+      if (!ctx) {
+        // Autoplay blocked before any user gesture: stash a click-to-hear pill.
+        ttsPlayer.pendingPlay = ttsPlayer.queue[0];
+        ttsPlayer.speaking = false;
+        updateTtsSpeakingPill();
+        break;
+      }
+      ttsPlayer.pendingPlay = null;
+      const item = ttsPlayer.queue.shift();
+      ttsPlayer.current = item;
+      ttsPlayer.speaking = true;
+      ttsPlayer.currentLabel = item.botName || item.label || "";
+      ttsPlayer.currentSummary = "";
+      updateTtsSpeakingPill();
+      try {
+        await playTtsItem(item);
+      } catch (err) {
+        if (!(err && err.name === "AbortError")) toast(err.message || "TTS playback failed", "error");
+      } finally {
+        ttsPlayer.current = null;
+        ttsPlayer.speaking = false;
+        ttsPlayer.currentLabel = "";
+        ttsPlayer.currentSummary = "";
+        ttsPlayer.abortController = null;
+        ttsPlayer.activeSources.clear();
+        updateTtsSpeakingPill();
+      }
+    }
+  } finally {
+    ttsPumping = false;
+  }
+}
+
+function stopTtsPlayback(opts = {}) {
+  if (ttsPlayer.abortController) {
+    try {
+      ttsPlayer.abortController.abort();
+    } catch {
+      /* no-op */
+    }
+    ttsPlayer.abortController = null;
+  }
+  for (const src of ttsPlayer.activeSources) {
+    try {
+      src.stop();
+    } catch {
+      /* no-op */
+    }
+  }
+  ttsPlayer.activeSources.clear();
+  ttsPlayer.pendingPlay = null;
+  if (ttsPlayer.pendingTimer) {
+    clearTimeout(ttsPlayer.pendingTimer);
+    ttsPlayer.pendingTimer = null;
+  }
+  if (opts.clearQueue !== false) ttsPlayer.queue = [];
+  ttsPlayer.current = null;
+  ttsPlayer.speaking = false;
+  ttsPlayer.currentLabel = "";
+  ttsPlayer.currentSummary = "";
+  updateTtsSpeakingPill();
+}
+
+function cancelBotSpeech(botId) {
+  ttsPlayer.queue = ttsPlayer.queue.filter((it) => it.botId !== botId);
+  if (ttsPlayer.current && ttsPlayer.current.botId === botId) stopTtsPlayback({ clearQueue: false });
+}
+
+function cancelPodSpeech(podId) {
+  ttsPlayer.queue = ttsPlayer.queue.filter((it) => it.podId !== podId);
+  if (ttsPlayer.current && ttsPlayer.current.podId === podId) stopTtsPlayback({ clearQueue: false });
+}
+
+function resumePendingTts() {
+  const item = ttsPlayer.pendingPlay;
+  if (!item) return;
+  ttsPlayer.pendingPlay = null;
+  ttsPlayer.resumedAt = Date.now();
+  unlockTtsAudioContext();
+  ensureTtsContext().then((ctx) => {
+    if (!ctx) {
+      ttsPlayer.pendingPlay = item;
+      updateTtsSpeakingPill();
+      return;
+    }
+    updateTtsSpeakingPill();
+    ttsPump();
+  });
+}
+
+function enqueueTtsTurn(bot, msg) {
+  if (!bot || !msg) return;
+  const key = bot.id + ":" + msg.seq;
+  if (ttsAutoSpokenSet.has(key)) return;
+  rememberTtsSpoken(key);
+  ttsPlayer.queue.push({
+    kind: "turn",
+    botId: bot.id,
+    podId: bot.pod_id,
+    botName: bot.display_name || bot.name,
+    seq: msg.seq,
+    voice: bot.tts_voice || "",
+  });
+  ttsPump();
+}
+
+function playTtsPreview(voice, displayName) {
+  const label = displayName || "Ratchet";
+  stopTtsPlayback({ clearQueue: true });
+  unlockTtsAudioContext();
+  ttsPlayer.queue = [
+    {
+      kind: "preview",
+      botId: "",
+      podId: "",
+      botName: label,
+      label,
+      seq: 0,
+      voice: voice === "default" || !voice ? "" : voice,
+      text: `Hello! I am ${label}, ready to give you brief spoken updates.`,
+    },
+  ];
+  ttsPump();
+}
+
+function speakMessage(botId, seq) {
+  const bot = findBot(botId);
+  if (!bot) return;
+  const pod = findPodForBot(botId);
+  if (pod && isPodLocked(pod)) {
+    toast("Pod is locked — cannot speak summary", "error");
+    return;
+  }
+  if (ttsPlayer.current && ttsPlayer.current.kind === "turn" && ttsPlayer.current.botId === botId && ttsPlayer.current.seq === seq) {
+    stopTtsPlayback();
+    return;
+  }
+  unlockTtsAudioContext();
+  ttsPlayer.queue.push({
+    kind: "turn",
+    botId,
+    podId: bot.pod_id,
+    botName: bot.display_name || bot.name,
+    seq,
+    voice: bot.tts_voice || "",
+  });
+  ttsPump();
+}
+
+// --- Composer Input settings popover (voice + spoken summaries) ------------
+
+function composerSettingsActive(bot) {
+  return voiceAutoSend() || Boolean(bot && bot.tts_enabled && ttsServerEnabled());
+}
+
+function renderComposerSettingsMenu(bot) {
+  const autoOn = voiceAutoSend();
+  const sttOn = sttEnabled();
+  const autoSub = sttOn
+    ? "Send automatically after voice transcription"
+    : "Send automatically after voice transcription (voice input not configured)";
+  const ttsOn = ttsServerEnabled();
+  const botTts = Boolean(bot && bot.tts_enabled);
+  return `
+    <div class="composer-popover-title">Input settings</div>
+    <button type="button" class="composer-menu-toggle voice-auto ${autoOn ? "active" : ""}" data-action="voice-auto-send" role="switch" aria-checked="${autoOn ? "true" : "false"}">
+      <span class="mi-main"><span>⚡ Auto-send</span><span class="mi-sub">${autoSub}</span></span>
+      <span class="mi-switch"><span class="mi-switch-knob"></span></span>
+    </button>
+    <button type="button" class="composer-menu-toggle tts-auto ${botTts ? "active" : ""}" data-action="bot-tts-toggle" data-bot-id="${escAttr(bot.id)}" role="switch" aria-checked="${botTts ? "true" : "false"}" ${!ttsOn ? "disabled" : ""}>
+      <span class="mi-main"><span>🔊 Spoken summaries</span><span class="mi-sub">${ttsOn ? `High-level summary for ${esc(bot.display_name || bot.name)} (including background) · Voice: ${esc(bot.tts_voice || ttsDefaultVoice())}` : "Phonon TTS is not enabled on the server"}</span></span>
+      <span class="mi-switch"><span class="mi-switch-knob"></span></span>
+    </button>
+    <button type="button" class="composer-menu-item" data-action="open-bot-voice-settings" data-bot-id="${escAttr(bot.id)}">
+      <span class="mi-icon">🗣</span><span class="mi-text"><span class="mi-title">Bot voice: <strong id="composer-bot-voice-label">${esc(bot.tts_voice || "default")}</strong></span><span class="mi-sub">Choose or preview voice in Bot settings…</span></span>
+    </button>`;
+}
+
+function updateInputSettingsButton() {
+  const bot = selectedBot();
+  const btn = $("#composer-settings-btn");
+  if (btn) btn.classList.toggle("has-active", composerSettingsActive(bot));
+}
+
+function updateComposerSettingsMenu() {
+  const bot = selectedBot();
+  const menu = $("#composer-settings-menu");
+  if (menu && bot) {
+    menu.innerHTML = renderComposerSettingsMenu(bot);
+    updateInputSettingsButton();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,6 +1957,16 @@ function renderTurnHeaderAndDrawers(cfg) {
   }
   if (!chips.length && cfg.streaming) {
     chips.push(`<span class="turn-time streaming-label">Responding…</span>`);
+  }
+  if (cfg.speakBotId && cfg.speakSeq != null) {
+    const speakingNow =
+      ttsPlayer.current &&
+      ttsPlayer.current.kind === "turn" &&
+      ttsPlayer.current.botId === cfg.speakBotId &&
+      ttsPlayer.current.seq === cfg.speakSeq;
+    chips.push(
+      `<button type="button" class="msg-speak-btn ${speakingNow ? "speaking" : ""}" data-action="speak-message" data-bot-id="${escAttr(cfg.speakBotId)}" data-seq="${escAttr(cfg.speakSeq)}" title="${speakingNow ? "Stop speech" : "Speak high-level summary"}">${speakingNow ? "■" : "🔊"}</button>`
+    );
   }
 
   const bar = chips.length ? `<div class="turn-bar ${subtleOnly ? "time-only" : ""}">${chips.join("")}</div>` : "";
@@ -1473,12 +2161,15 @@ function renderUserMessage(m) {
     </div>`;
 }
 
-function renderAssistantTurn(m, steps = []) {
+function renderAssistantTurn(m, steps = [], botId = "") {
+  const canSpeak = ttsServerEnabled() && botId && m.seq != null;
   const head = renderTurnHeaderAndDrawers({
     steps,
     thoughtText: m.reasoning_content || "",
     thoughtKey: "th-" + m.seq,
     createdAt: m.created_at,
+    speakBotId: canSpeak ? botId : "",
+    speakSeq: canSpeak ? m.seq : undefined,
   });
   return `
     <div class="msg assistant final" id="msg-${m.seq}">
@@ -1820,7 +2511,7 @@ function renderTimeline(bot, thread, pod) {
     .map((it) => {
       if (it.kind === "checkpoint") return renderCheckpoint(it.cp);
       if (it.kind === "activity") return renderActivityStrip(it.steps, { inFlight: it.inFlight });
-      if (it.kind === "assistant_turn") return renderAssistantTurn(it.msg, it.steps);
+      if (it.kind === "assistant_turn") return renderAssistantTurn(it.msg, it.steps, bot.id);
       return renderMessage(it.msg, pod, { activeInterviewIds: activeIds });
     })
     .join("");
@@ -2292,11 +2983,8 @@ function renderComposer(bot) {
   const draft = state.composerDrafts.get(bot.id) || "";
   const atts = getAttachments(bot.id);
   const sttOn = sttEnabled();
-  const autoOn = voiceAutoSend();
+  const settingsActive = composerSettingsActive(bot);
   const micBtn = `<button type="button" class="btn voice-btn ${sttOn ? "" : "stt-disabled"}" id="voice-mic-btn" data-action="voice-toggle" aria-label="Record voice (Alt+M)" title="${sttOn ? "Record voice (Alt+M)" : "Voice input not configured — run 'just transcribe-up' and set RATCHET_STT_BASE_URL"}">🎙</button>`;
-  const autoSub = sttOn
-    ? "Send automatically after voice transcription"
-    : "Send automatically after voice transcription (voice input not configured)";
   return `
     <div class="composer" data-bot-id="${escAttr(bot.id)}">
       <input type="file" id="composer-file" accept="image/*" hidden />
@@ -2312,14 +3000,8 @@ function renderComposer(bot) {
         </div>
         <textarea id="composer-input" rows="1" placeholder="Message ${esc(bot.display_name || bot.name)}…"></textarea>
         <div class="composer-menu-wrap">
-          <button type="button" class="btn composer-icon-btn composer-settings-btn ${autoOn ? "has-active" : ""}" id="composer-settings-btn" data-action="toggle-input-settings" aria-label="Input settings" title="Input settings" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4h4M10 4h4M2 8h1M11 8h3M2 12h7M13 12h1"/><circle cx="8" cy="4" r="1.7"/><circle cx="10" cy="8" r="1.7"/><circle cx="11" cy="12" r="1.7"/></svg></button>
-          <div class="composer-popover right" id="composer-settings-menu" hidden>
-            <div class="composer-popover-title">Input settings</div>
-            <button type="button" class="composer-menu-toggle voice-auto ${autoOn ? "active" : ""}" data-action="voice-auto-send" role="switch" aria-checked="${autoOn ? "true" : "false"}">
-              <span class="mi-main"><span>⚡ Auto-send</span><span class="mi-sub">${autoSub}</span></span>
-              <span class="mi-switch"><span class="mi-switch-knob"></span></span>
-            </button>
-          </div>
+          <button type="button" class="btn composer-icon-btn composer-settings-btn ${settingsActive ? "has-active" : ""}" id="composer-settings-btn" data-action="toggle-input-settings" aria-label="Input settings" title="Input settings" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4h4M10 4h4M2 8h1M11 8h3M2 12h7M13 12h1"/><circle cx="8" cy="4" r="1.7"/><circle cx="10" cy="8" r="1.7"/><circle cx="11" cy="12" r="1.7"/></svg></button>
+          <div class="composer-popover right" id="composer-settings-menu" hidden>${renderComposerSettingsMenu(bot)}</div>
         </div>
         ${micBtn}
         <button class="btn primary" id="send-btn" title="Enter or Ctrl+Enter to send · Shift+Enter for newline">Send</button>
@@ -2558,6 +3240,7 @@ async function submitComposer() {
   persistComposerDrafts();
   state.pendingAttachments.set(bot.id, []);
   updateComposerAttachments(bot);
+  markBotRead(bot.id);
 
   // Optimistic "thinking" so the header/timeline flash immediately on Send,
   // without waiting for a server round-trip. Keeping prev.seq with optimistic:true
@@ -2789,8 +3472,7 @@ function updateVoiceAutoSendButton() {
     b.classList.toggle("active", on);
     b.setAttribute("aria-checked", on ? "true" : "false");
   });
-  const settingsBtn = $("#composer-settings-btn");
-  if (settingsBtn) settingsBtn.classList.toggle("has-active", on);
+  updateInputSettingsButton();
 }
 
 function toggleVoice(target) {
@@ -4119,9 +4801,42 @@ function previewNewPodDefaults(displayName) {
   return { displayPlaceholder: defaultDisplay, slugPlaceholder: `${base}-${k}` };
 }
 
+// Active "restore workspace from backup" selection on the New Pod modal. Reset
+// cleanly every time `openPodModal` runs.
+let newPodRestore = {
+  file: null,
+  kind: "", // "" | "7z" | "fido"
+  parsedFido: null, // { header, headerLen, prefixAndHeader } when kind === "fido"
+  keyring: null, // pre-fetched /api/security/archive-keyring
+  useRecovery: false,
+  submitting: false,
+};
+
+// Update the New Pod modal submit button label to reflect the restore mode.
+function updateRestoreSubmitLabel() {
+  const submitBtn = document.querySelector('#modal-root form[data-form="pod"] button[type="submit"]');
+  if (!submitBtn) return;
+  const r = newPodRestore;
+  if (!r.file) {
+    submitBtn.textContent = "Create Pod";
+  } else if (r.kind === "7z" || (r.kind === "fido" && r.useRecovery)) {
+    submitBtn.textContent = "Create & Restore Pod";
+  } else {
+    submitBtn.textContent = "🔑 Touch Key, Create & Restore";
+  }
+}
+
 function openPodModal(existing) {
   const p = existing || {};
   const isNew = !existing;
+  newPodRestore = {
+    file: null,
+    kind: "",
+    parsedFido: null,
+    keyring: null,
+    useRecovery: false,
+    submitting: false,
+  };
   const configTabs = [["general", "General"], ["runtime", "Runtime"], ["access", "Access"]];
   const tabs = isNew
     ? tabBar("pod-tab", configTabs, "general")
@@ -4205,6 +4920,23 @@ function openPodModal(existing) {
       </div>`
       : `<div class="small muted" style="margin-top:4px">Workspace volume is unencrypted (volume encryption can only be enabled when creating a new Pod).</div>`;
 
+  const restoreSection = `
+    <div class="vault-pod-box" style="margin-top:14px">
+      <div style="font-weight:600; margin-bottom:8px">Restore workspace from backup (optional)</div>
+      <div id="pod-restore-dropzone" class="fido-dropzone pod-restore-dropzone" tabindex="0" role="button" aria-label="Choose a .7z or .7z.fido backup archive">
+        <input type="file" id="pod-restore-file" accept=".7z,.fido,.7z.fido,application/x-7z-compressed,application/octet-stream" hidden>
+        <div class="fido-dropzone-icon">📦</div>
+        <div class="fido-dropzone-title">Restore <code>/workspace</code> from a <b>.7z</b> or <b>.7z.fido</b> backup <span class="muted">(optional)</span></div>
+        <div class="small muted">Drop archive here or click to browse</div>
+      </div>
+      <div id="pod-restore-card" hidden></div>
+      <div id="pod-restore-error" class="fido-meta-error" hidden></div>
+      <div id="pod-restore-progress-wrap" hidden>
+        <div class="fido-progress"><div class="fido-progress-bar" id="pod-restore-progress-bar"></div></div>
+        <div id="pod-restore-status" class="small muted" style="margin-top:8px"></div>
+      </div>
+    </div>`;
+
   const initDefaults = previewNewPodDefaults("");
 
   const body = `
@@ -4220,6 +4952,7 @@ function openPodModal(existing) {
           )}
         </div>
         ${encryptionSection}
+        ${isNew ? restoreSection : ""}
       </div>
       <div data-pane="runtime" hidden>
         <div class="field-row">
@@ -4310,6 +5043,229 @@ function openPodModal(existing) {
             slugInp.placeholder = previewNewPodDefaults(nameInp.value).slugPlaceholder;
           });
         }
+
+        const dz = root.querySelector("#pod-restore-dropzone");
+        const fileInput = root.querySelector("#pod-restore-file");
+        const card = root.querySelector("#pod-restore-card");
+        const errEl = root.querySelector("#pod-restore-error");
+        let recoveryKeyValue = "";
+        let autoExpandedRecovery = false;
+
+        const setRestoreError = (msg) => {
+          if (!errEl) return;
+          if (msg) {
+            errEl.textContent = msg;
+            errEl.hidden = false;
+          } else {
+            errEl.textContent = "";
+            errEl.hidden = true;
+          }
+        };
+
+        const hasRecoverySlot = () => {
+          const r = newPodRestore;
+          if (r.kind !== "fido" || !r.parsedFido) return false;
+          const header = r.parsedFido.header;
+          const env = header.vault_envelope;
+          const hasVaultEnv = Boolean(env && env.sealed_key_b64 && env.public_key_b64);
+          if (!hasVaultEnv) return false;
+          return Boolean(env.recovery_wrapped_key || (r.keyring && r.keyring.recovery_wrapped_key));
+        };
+
+        const maybeAutoExpandRecovery = () => {
+          const r = newPodRestore;
+          if (autoExpandedRecovery || r.kind !== "fido" || !r.parsedFido || r.useRecovery) return false;
+          if (!fido7zDomainMismatch(r.parsedFido.header.rp_id)) return false;
+          if (!hasRecoverySlot()) return false;
+          r.useRecovery = true;
+          autoExpandedRecovery = true;
+          return true;
+        };
+
+        const renderPodRestoreCard = () => {
+          if (!card) return;
+          const r = newPodRestore;
+          if (!r.file) {
+            card.hidden = true;
+            card.innerHTML = "";
+            return;
+          }
+          card.hidden = false;
+          const isFido = r.kind === "fido";
+          const header = isFido && r.parsedFido ? r.parsedFido.header : null;
+
+          let meta = "";
+          let recovery = "";
+          if (isFido && header) {
+            const hasVaultEnv = Boolean(header.vault_envelope && header.vault_envelope.sealed_key_b64 && header.vault_envelope.public_key_b64);
+            const mismatch = fido7zDomainMismatch(header.rp_id);
+            let unlockSummary;
+            if (hasVaultEnv) {
+              const credMap = new Map();
+              for (const c of header.vault_envelope.credentials || []) if (c && c.credential_id) credMap.set(c.credential_id, c);
+              if (r.keyring && r.keyring.public_key_b64 === header.vault_envelope.public_key_b64) {
+                for (const c of r.keyring.credentials || []) if (c && c.credential_id) credMap.set(c.credential_id, c);
+              }
+              const n = credMap.size;
+              unlockSummary = `Any enrolled FIDO2 key (${n} key${n === 1 ? "" : "s"}) or Offline Recovery Key`;
+            } else {
+              unlockSummary = "Single FIDO2 key (legacy v1)";
+            }
+            meta = `
+              <div class="fido-meta-grid" style="margin-top:10px">
+                <div><span class="k">Created</span><span class="v">${esc(fmtDate(header.created_at))}</span></div>
+                <div><span class="k">RP ID</span><span class="v mono">${esc(header.rp_id)}</span></div>
+                <div><span class="k">Unlock</span><span class="v">${esc(unlockSummary)}</span></div>
+              </div>`;
+            if (hasRecoverySlot()) {
+              recovery = `
+                <div style="margin-top:10px">
+                  <button type="button" class="btn ghost small" id="pod-restore-use-recovery">${r.useRecovery ? "🔑 Use hardware security key instead" : "🔓 Decrypt with Offline Recovery Key instead"}</button>
+                </div>
+                <div id="pod-restore-recovery-wrap" class="fido-recovery-panel" ${r.useRecovery ? "" : "hidden"}>
+                  <input type="password" id="pod-restore-recovery-key" class="mono" autocomplete="off" spellcheck="false" placeholder="RATCHET-RK-XXXX-XXXX-…">
+                  ${mismatch ? `<div class="small muted">WebAuthn hardware touch requires RP ID <code>${esc(header.rp_id)}</code> — your Offline Recovery Key is ready to use here.</div>` : ""}
+                </div>`;
+            }
+          }
+
+          card.innerHTML = `
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:12px; padding:10px 12px; border:1px solid var(--border-strong); border-radius:8px; background:var(--bg-2)">
+              <div style="display:flex; align-items:center; gap:10px; min-width:0">
+                <div style="font-size:20px">${isFido ? "🔒" : "📦"}</div>
+                <div style="min-width:0">
+                  <div style="font-weight:600">${isFido ? "Encrypted backup (.7z.fido)" : "Plain backup (.7z)"}</div>
+                  <div class="small muted" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(r.file.name)} · ${fmtBytes(r.file.size)}</div>
+                </div>
+              </div>
+              <button type="button" class="btn ghost small" id="pod-restore-clear">× Remove</button>
+            </div>
+            ${meta}
+            ${recovery}
+            <div class="small muted" style="margin-top:10px">Extracts all files (including <code>/workspace/bots/*</code>, projects, and mise configs) into the new Pod's <code>/workspace</code>.</div>`;
+
+          const clearBtn = card.querySelector("#pod-restore-clear");
+          if (clearBtn) {
+            clearBtn.addEventListener("click", () => {
+              newPodRestore.file = null;
+              newPodRestore.kind = "";
+              newPodRestore.parsedFido = null;
+              newPodRestore.useRecovery = false;
+              autoExpandedRecovery = false;
+              recoveryKeyValue = "";
+              if (fileInput) fileInput.value = "";
+              setRestoreError("");
+              renderPodRestoreCard();
+              updateRestoreSubmitLabel();
+            });
+          }
+          const useRecoveryBtn = card.querySelector("#pod-restore-use-recovery");
+          if (useRecoveryBtn) {
+            useRecoveryBtn.addEventListener("click", () => {
+              autoExpandedRecovery = true;
+              const rk = card.querySelector("#pod-restore-recovery-key");
+              if (rk) recoveryKeyValue = rk.value;
+              newPodRestore.useRecovery = !newPodRestore.useRecovery;
+              renderPodRestoreCard();
+              updateRestoreSubmitLabel();
+              if (newPodRestore.useRecovery) {
+                const rk2 = card.querySelector("#pod-restore-recovery-key");
+                if (rk2) rk2.focus();
+              }
+            });
+          }
+          const rkInput = card.querySelector("#pod-restore-recovery-key");
+          if (rkInput) {
+            rkInput.value = recoveryKeyValue;
+            rkInput.addEventListener("input", () => {
+              recoveryKeyValue = rkInput.value;
+            });
+          }
+        };
+
+        const selectRestoreFile = async (file) => {
+          setRestoreError("");
+          newPodRestore.file = null;
+          newPodRestore.kind = "";
+          newPodRestore.parsedFido = null;
+          newPodRestore.useRecovery = false;
+          autoExpandedRecovery = false;
+          recoveryKeyValue = "";
+          try {
+            const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+            if (isRfido7zMagic(head)) {
+              const parsed = await parseFido7zHeader(file);
+              newPodRestore.kind = "fido";
+              newPodRestore.parsedFido = parsed;
+              newPodRestore.file = file;
+              if (encCb && !encCb.checked && vaultReady) {
+                encCb.checked = true;
+                if (encOpts) encOpts.hidden = false;
+              }
+            } else if (has7zMagic(head)) {
+              newPodRestore.kind = "7z";
+              newPodRestore.parsedFido = null;
+              newPodRestore.file = file;
+            } else {
+              throw new Error("Selected file is not a valid .7z or .7z.fido backup archive.");
+            }
+          } catch (err) {
+            newPodRestore.file = null;
+            newPodRestore.kind = "";
+            newPodRestore.parsedFido = null;
+            newPodRestore.useRecovery = false;
+            setRestoreError(err.message || String(err));
+          }
+          maybeAutoExpandRecovery();
+          renderPodRestoreCard();
+          if (newPodRestore.file && nameInp && slugInp) {
+            if (!nameInp.value.trim() && !slugInp.value.trim()) {
+              const suggest = suggestPodNameFromArchive(file.name);
+              if (suggest) {
+                nameInp.value = suggest;
+                slugInp.placeholder = previewNewPodDefaults(suggest).slugPlaceholder;
+              }
+            }
+          }
+          updateRestoreSubmitLabel();
+        };
+
+        if (dz && fileInput) {
+          dz.addEventListener("click", () => fileInput.click());
+          dz.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              fileInput.click();
+            }
+          });
+          fileInput.addEventListener("change", () => {
+            if (fileInput.files && fileInput.files[0]) void selectRestoreFile(fileInput.files[0]);
+          });
+          dz.addEventListener("dragover", (e) => {
+            e.preventDefault();
+            dz.classList.add("dragover");
+          });
+          dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+          dz.addEventListener("drop", (e) => {
+            e.preventDefault();
+            dz.classList.remove("dragover");
+            if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) void selectRestoreFile(e.dataTransfer.files[0]);
+          });
+        }
+
+        // Best-effort keyring pre-fetch so `navigator.credentials.get` runs
+        // synchronously in the submit gesture with the keyring already in RAM.
+        (async () => {
+          try {
+            newPodRestore.keyring = (await api("/api/security/archive-keyring")) || null;
+          } catch {
+            newPodRestore.keyring = null;
+          }
+          if (newPodRestore.kind === "fido") {
+            maybeAutoExpandRecovery();
+            renderPodRestoreCard();
+          }
+        })();
       } else {
         loadPodVMPane(p.id, root);
         loadPodBinariesPane(p.id, root);
@@ -5105,6 +6061,10 @@ function openBotModal(existing, podId) {
           ${field("Display name", `<input type="text" name="display_name" id="bot-display-name-input" value="${escAttr(b.display_name || "")}" placeholder="Coder">`)}
         </div>
         ${field("Description (Pod Roster)", `<input type="text" name="description" value="${escAttr(b.description || "")}" placeholder="Writes and edits code in /workspace/projects">`)}
+        <div class="field-row">
+          ${field("Voice (Phonon TTS)", `<div style="display:flex; gap:6px; align-items:center"><select name="tts_voice" id="bot-tts-voice-select" style="flex:1">${renderVoiceOptions(b.tts_voice)}</select><button type="button" class="btn small" id="bot-tts-preview-btn" data-action="preview-bot-voice" ${!ttsServerEnabled() ? `disabled title="Phonon TTS is not configured on the server"` : `title="Hear a sample in this voice"`}>▶ Preview</button></div>`)}
+          ${field("Spoken summaries", `<label class="check-row" style="margin-top:4px"><input type="checkbox" name="tts_enabled" ${b.tts_enabled ? "checked" : ""}> <span class="name">Speak high-level summaries</span><span class="desc">Plays aloud even when this bot finishes in the background</span></label>`)}
+        </div>
         ${field("System prompt", `<textarea name="system_prompt" rows="5">${esc(b.system_prompt || "")}</textarea>`)}
       </div>
       <div data-pane="model" hidden>
@@ -5178,6 +6138,15 @@ function openBotModal(existing, podId) {
           }
         });
       }
+      // Refresh the Phonon voice catalog while preserving the currently
+      // selected voice (including a custom voice name not in the catalog).
+      fetchTtsVoices().then(() => {
+        const sel = root.querySelector("#bot-tts-voice-select");
+        if (!sel) return;
+        const current = sel.value || "default";
+        sel.innerHTML = renderVoiceOptions(current);
+        sel.value = current;
+      });
       const listEl = root.querySelector("#bot-skill-list");
       try {
         const params = new URLSearchParams({ pod_id: podId });
@@ -6365,6 +7334,43 @@ function fido7zDomainMismatch(rpId) {
   return true;
 }
 
+// 7-Zip archives start with the 6-byte signature "7z\xBC\xAF\x27\x1C".
+function has7zMagic(u8) {
+  return Boolean(
+    u8 &&
+      u8.byteLength >= 6 &&
+      u8[0] === 0x37 &&
+      u8[1] === 0x7a &&
+      u8[2] === 0xbc &&
+      u8[3] === 0xaf &&
+      u8[4] === 0x27 &&
+      u8[5] === 0x1c
+  );
+}
+
+// ".7z.fido" encrypted archives start with the 8-byte "RFIDO7Z\x01" signature.
+function isRfido7zMagic(u8) {
+  if (!u8 || u8.byteLength < 8) return false;
+  for (let i = 0; i < 8; i++) {
+    if (u8[i] !== RFIDO7Z_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+// Suggest a Pod name from a backup archive filename, e.g.
+// "ratchet.example.com-infra-ops-2026-12-11.7z.fido" -> "infra-ops".
+function suggestPodNameFromArchive(filename) {
+  let stem = String(filename || "").replace(/^.*[\\/]/, "");
+  stem = stem.replace(/\.fido$/i, "").replace(/\.7z$/i, "");
+  stem = stem.replace(/-\d{4}-\d{2}-\d{2}$/, "");
+  const domain = sanitizeArchiveDomain(window.location.hostname);
+  const prefix = `${domain}-`;
+  if (stem.length > prefix.length && stem.toLowerCase().startsWith(prefix.toLowerCase())) {
+    stem = stem.slice(prefix.length);
+  }
+  return stem.trim();
+}
+
 async function exportWorkspace(pod) {
   if (!pod) return;
   if (pod.encrypted) {
@@ -6819,9 +7825,10 @@ function renderFido7zMetaCard(file, header, keyring) {
     </div>`;
 }
 
-// Shared chunk-decryption + .7z download loop for both hardware-key and
-// Offline Recovery Key decryption paths.
-async function decryptFido7zChunksAndDownload(file, parsed, aesKey, opts) {
+// Shared chunk-decryption loop for both hardware-key and Offline Recovery Key
+// decryption paths. Returns the decrypted plaintext `.7z` archive as an
+// in-memory Blob (and its filename) WITHOUT downloading or closing any modal.
+async function decryptFido7zChunksToBlob(file, parsed, aesKey, opts = {}) {
   const { statusEl, bar, errorHint } = opts;
   const setStatus = (msg) => {
     if (statusEl) statusEl.textContent = msg;
@@ -6874,6 +7881,13 @@ async function decryptFido7zChunksAndDownload(file, parsed, aesKey, opts) {
 
   const filename = sanitizeFido7zFilename(header.filename || file.name.replace(/\.fido$/i, "") || "workspace.7z");
   const blob = new Blob(plainParts, { type: "application/x-7z-compressed" });
+  return { blob, filename };
+}
+
+// Decrypts all chunks then triggers the browser download (standalone "Decrypt
+// .7z.fido" modal path).
+async function decryptFido7zChunksAndDownload(file, parsed, aesKey, opts) {
+  const { blob, filename } = await decryptFido7zChunksToBlob(file, parsed, aesKey, opts);
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -6975,19 +7989,24 @@ async function decryptFido7zFile(file, parsed, opts = {}) {
       aesKey = await deriveFido7zKey(prfBytes, header, "decrypt");
     }
 
-    await decryptFido7zChunksAndDownload(file, parsed, aesKey, {
+    const chunkOpts = {
       statusEl,
       bar,
       errorHint: hasVaultEnv
         ? "Decryption failed — make sure you touched an enrolled FIDO2 security key."
         : "Decryption failed — make sure you touched the exact FIDO2 security key used to encrypt this archive.",
-    });
+    };
+    if (opts.download === false) {
+      return await decryptFido7zChunksToBlob(file, parsed, aesKey, chunkOpts);
+    }
+    await decryptFido7zChunksAndDownload(file, parsed, aesKey, chunkOpts);
   } catch (e) {
     const msg =
       e && e.name === "NotAllowedError"
         ? "Browser blocked the security key prompt — click again and touch your key promptly."
         : e.message || String(e);
     setStatus(msg);
+    if (opts.rethrow) throw new Error(msg);
     toast(msg, "error");
   } finally {
     if (btn) btn.disabled = false;
@@ -7039,17 +8058,22 @@ async function decryptFido7zWithRecoveryKey(file, parsed, opts = {}) {
     const aesKey = await importAesGcmKey(archiveKeyBytes, "decrypt");
     archiveKeyBytes.fill(0);
 
-    await decryptFido7zChunksAndDownload(file, parsed, aesKey, {
+    const chunkOpts = {
       statusEl,
       bar,
       errorHint: "Decryption failed — make sure you used the correct Offline Recovery Key.",
-    });
+    };
+    if (opts.download === false) {
+      return await decryptFido7zChunksToBlob(file, parsed, aesKey, chunkOpts);
+    }
+    await decryptFido7zChunksAndDownload(file, parsed, aesKey, chunkOpts);
   } catch (e) {
     const msg =
       e && e.name === "NotAllowedError"
         ? "Browser blocked the recovery key action — try again."
         : e.message || String(e);
     setStatus(msg);
+    if (opts.rethrow) throw new Error(msg);
     toast(msg, "error");
   } finally {
     if (btn) btn.disabled = false;
@@ -7091,6 +8115,7 @@ async function refreshPods() {
     state.mountedBotId = null;
     persistSelectedBot();
   }
+  reconcileUnread();
   renderSidebar();
   renderMain();
   if (state.selectedBotId) await loadThread(state.selectedBotId);
@@ -7133,6 +8158,7 @@ async function loadThread(botId, opts = {}) {
     thread.hasMore = msgs.length >= 100;
     if (thread.messages.length) thread.beforeSeq = thread.messages[0].seq;
     thread.loaded = true;
+    if (state.selectedBotId === botId && !document.hidden) markBotRead(botId);
 
     // Hydrate the live stream snapshot (before_seq=0 only) so a mid-turn reload
     // restores the in-flight reasoning/content buffers.
@@ -7197,11 +8223,13 @@ function captureComposerDraft() {
 }
 
 function selectBot(botId) {
+  if (state.unreadCountByBot.get(botId) > 0) markBotRead(botId);
   if (state.selectedBotId === botId) return;
   if (voice.state !== "idle") finishVoice(false);
   captureComposerDraft();
   state.selectedBotId = botId;
   persistSelectedBot();
+  markBotRead(botId);
   state.mountedBotId = null; // force a fresh mount so the composer swaps drafts
   renderSidebar();
   renderMain({ scroll: "bottom" });
@@ -7321,6 +8349,7 @@ async function deletePod(id) {
       toast("Encrypted Pod deleted", "ok");
       closeModal();
       state.closedPods.delete(id);
+      forgetPodUnread(pod);
       persistClosedPods();
       await refreshPods();
     } catch (e) {
@@ -7335,6 +8364,7 @@ async function deletePod(id) {
     toast("Pod deleted", "ok");
     closeModal();
     state.closedPods.delete(id);
+    forgetPodUnread(pod);
     persistClosedPods();
     await refreshPods();
   } catch (e) {
@@ -7352,6 +8382,12 @@ async function deleteBot(id) {
       state.mountedBotId = null;
     }
     state.streams.delete(id);
+    state.lastReadSeqByBot.delete(id);
+    state.unreadCountByBot.delete(id);
+    persistLastReadSeqByBot();
+    persistUnreadCountByBot();
+    syncUnreadDocumentTitle();
+    cancelBotSpeech(id);
     if (state.composerDrafts.has(id)) {
       state.composerDrafts.delete(id);
       persistComposerDrafts();
@@ -7413,13 +8449,52 @@ function collectBot(form) {
     context_window: parseInt(get("context_window") || "32768", 10) || 32768,
     default_cwd: get("default_cwd"),
     env: kvToObj(get("env")),
+    tts_enabled: Boolean(form.querySelector('[name="tts_enabled"]')?.checked),
+    tts_voice: get("tts_voice") === "default" ? "" : get("tts_voice"),
   };
+}
+
+// Streams a raw `.7z` archive into a freshly created Pod and extracts it.
+// Uses XMLHttpRequest so upload progress can be surfaced; the server rolls back
+// (deletes) the new Pod on error when ?rollback_on_error=1 is set.
+function uploadWorkspaceArchive7z(podId, blob, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const url = `/api/pods/${encodeURIComponent(podId)}/workspace/import?rollback_on_error=1`;
+    xhr.open("POST", url, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("Content-Type", "application/x-7z-compressed");
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && opts.onUploadProgress) opts.onUploadProgress(ev.loaded, ev.total);
+    };
+    xhr.onload = () => {
+      let json = null;
+      const text = xhr.responseText || "";
+      if (text) {
+        try {
+          json = JSON.parse(text);
+        } catch {
+          /* not JSON */
+        }
+      }
+      if (xhr.status >= 200 && xhr.status <= 299) {
+        resolve(json);
+      } else {
+        const parsedError = json && (json.error || json.message);
+        reject(new Error(parsedError || xhr.statusText || `Upload failed (${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => reject(new Error("Upload failed — network error."));
+    xhr.onabort = () => reject(new Error("Upload aborted."));
+    xhr.send(blob);
+  });
 }
 
 async function savePod(form) {
   const podId = form.dataset.podId || "";
   const body = collectPod(form);
   let created = null;
+  let restoredWorkspace = false;
   try {
     if (podId) {
       const existing = state.pods.find((p) => p.id === podId);
@@ -7427,6 +8502,99 @@ async function savePod(form) {
       if (existing) body.disabled_skills = existing.disabled_skills || [];
       await api(`/api/pods/${podId}`, { method: "PUT", body });
       toast("Pod updated", "ok");
+    } else if (newPodRestore.file) {
+      if (newPodRestore.submitting) return;
+      newPodRestore.submitting = true;
+      const statusEl = document.querySelector("#pod-restore-status");
+      const bar = document.querySelector("#pod-restore-progress-bar");
+      const progressWrap = document.querySelector("#pod-restore-progress-wrap");
+      const errEl = document.querySelector("#pod-restore-error");
+      const submitBtn = form.querySelector('button[type="submit"]');
+      const setStatus = (msg) => {
+        if (statusEl) statusEl.textContent = msg;
+      };
+      const setError = (msg) => {
+        if (!errEl) return;
+        if (msg) {
+          errEl.textContent = msg;
+          errEl.hidden = false;
+        } else {
+          errEl.textContent = "";
+          errEl.hidden = true;
+        }
+      };
+      try {
+        if (body.encrypted && !(state.me && state.me.has_unlock_factors)) {
+          throw new Error("Initialize Vault Security before creating an encrypted Pod");
+        }
+        if (submitBtn) submitBtn.disabled = true;
+        if (progressWrap) progressWrap.hidden = false;
+        if (bar) bar.style.width = "0%";
+        setError("");
+
+        // STEP 1 — prepare the plaintext `.7z` Blob BEFORE creating the Pod.
+        let archiveBlob;
+        if (newPodRestore.kind === "fido") {
+          if (newPodRestore.useRecovery) {
+            const recoveryInput = document.querySelector("#pod-restore-recovery-key");
+            const result = await decryptFido7zWithRecoveryKey(newPodRestore.file, newPodRestore.parsedFido, {
+              statusEl,
+              bar,
+              keyring: newPodRestore.keyring,
+              recoveryKey: recoveryInput ? recoveryInput.value : "",
+              download: false,
+              rethrow: true,
+            });
+            archiveBlob = result.blob;
+          } else {
+            // NOTE: no `await` before this call so `navigator.credentials.get`
+            // runs synchronously inside the user's submit gesture.
+            const result = await decryptFido7zFile(newPodRestore.file, newPodRestore.parsedFido, {
+              statusEl,
+              bar,
+              keyring: newPodRestore.keyring,
+              download: false,
+              rethrow: true,
+            });
+            archiveBlob = result.blob;
+          }
+          const head = new Uint8Array(await archiveBlob.slice(0, 6).arrayBuffer());
+          if (!has7zMagic(head)) throw new Error("Decrypted archive is not a valid .7z file");
+        } else {
+          archiveBlob = newPodRestore.file;
+        }
+
+        // STEP 2 — create the Pod.
+        setStatus("Creating Pod…");
+        created = await api("/api/pods", { method: "POST", body });
+
+        // STEP 3 — stream the archive in and extract it.
+        setStatus("Uploading backup… 0%");
+        if (bar) bar.style.width = "0%";
+        await uploadWorkspaceArchive7z(created.id, archiveBlob, {
+          onUploadProgress: (loaded, total) => {
+            const pct = total > 0 ? Math.round((loaded / total) * 100) : 100;
+            if (bar) bar.style.width = pct + "%";
+            if (statusEl) {
+              statusEl.textContent =
+                loaded >= total
+                  ? "Extracting backup into /workspace…"
+                  : `Uploading backup… ${pct}% (${fmtBytes(loaded)} / ${fmtBytes(total)})`;
+            }
+          },
+        });
+
+        newPodRestore.file = null;
+        restoredWorkspace = true;
+      } catch (err) {
+        setError(err.message || String(err));
+        toast(err.message || String(err), "error");
+      } finally {
+        newPodRestore.submitting = false;
+        if (submitBtn) submitBtn.disabled = false;
+        updateRestoreSubmitLabel();
+      }
+      if (!restoredWorkspace) return; // keep the modal open so the user can retry
     } else {
       created = await api("/api/pods", { method: "POST", body });
       toast("Pod created", "ok");
@@ -7443,6 +8611,10 @@ async function savePod(form) {
         } else {
           renderSidebar();
         }
+      }
+      if (restoredWorkspace) {
+        syncWorkspacePane();
+        toast("Pod created and workspace restored from backup", "ok");
       }
     }
   } catch (e) {
@@ -9357,7 +10529,7 @@ function connectSSE() {
   };
   const onData = (data) => handleSSEEvent(data);
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "pod_vm_status", "checkpoint_created", "log_entry", "show_file"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -9381,6 +10553,9 @@ function handleSSEEvent(data) {
       break;
     case "bot_state":
       handleBotState(ev);
+      break;
+    case "bot_updated":
+      handleBotUpdated(ev);
       break;
     case "pod_vm_status":
       handlePodVMStatus(ev);
@@ -9418,6 +10593,40 @@ function handleMessageCreated(ev) {
     const iid = extractEventAttr(msg.content, "interview_id");
     if (iid) state.interviewDrafts.delete(iid);
   }
+
+  // Unread notification (Part 1). Background turns (tab hidden or a different
+  // bot selected) increment the durable per-bot unread count.
+  if (isUnreadEligibleMessage(msg)) {
+    const b = findBot(botId);
+    if (b && msg.seq > (b.latest_reply_seq || 0)) b.latest_reply_seq = msg.seq;
+    const prevLastRead = state.lastReadSeqByBot.get(botId) || 0;
+    if (state.selectedBotId === botId && !document.hidden) {
+      markBotRead(botId, msg.seq);
+    } else if (msg.seq > prevLastRead) {
+      const key = botId + ":" + msg.seq;
+      if (!state.countedUnreadSeqs.has(key)) {
+        rememberCountedUnread(key);
+        state.unreadCountByBot.set(botId, (state.unreadCountByBot.get(botId) || 0) + 1);
+        persistUnreadCountByBot();
+        syncUnreadDocumentTitle();
+      }
+    }
+  }
+
+  // Per-bot Phonon TTS high-level summaries (Part 2). Runs OUTSIDE the selected
+  // bot check so background bots in other Pods play through too.
+  if (
+    ttsServerEnabled() &&
+    !ssePodLocked(ev) &&
+    msg.role === "assistant" &&
+    !msg.event_type &&
+    (!Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) &&
+    String(msg.content || "").trim() !== ""
+  ) {
+    const bot = findBot(botId);
+    if (bot && bot.tts_enabled) enqueueTtsTurn(bot, msg);
+  }
+
   if (state.selectedBotId === botId) {
     updateThreadHead(selectedBot());
     updateThreadBanner(selectedBot(), selectedPod());
@@ -9501,6 +10710,25 @@ function handleBotState(ev) {
     updateThreadHead(selectedBot());
     updateThreadBanner(selectedBot(), selectedPod());
     updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
+  }
+}
+
+function handleBotUpdated(ev) {
+  const botId = ev.bot_id || (ev.payload && ev.payload.id);
+  const payload = ev.payload || {};
+  if (!botId) return;
+  const bot = findBot(botId);
+  if (!bot) return;
+  for (const key of ["tts_enabled", "tts_voice", "display_name", "name", "description", "latest_reply_seq"]) {
+    if (payload[key] !== undefined) bot[key] = payload[key];
+  }
+  renderSidebar();
+  if (botId === state.selectedBotId) {
+    const pod = findPodForBot(botId);
+    updateComposerSettingsMenu();
+    updateThreadHead(bot);
+    updateThreadBanner(bot, pod);
+    updateThreadTimeline(bot, pod, { scroll: "keep" });
   }
 }
 
@@ -10094,6 +11322,61 @@ document.addEventListener("click", (e) => {
       updateVoiceAutoSendButton();
       renderVoiceUI();
       break;
+    case "bot-tts-toggle": {
+      const botId = el.dataset.botId;
+      const bot = findBot(botId);
+      if (!bot) break;
+      unlockTtsAudioContext(); // synchronous in the click gesture
+      const next = !Boolean(bot.tts_enabled);
+      bot.tts_enabled = next;
+      if (!next) cancelBotSpeech(botId);
+      updateComposerSettingsMenu();
+      renderSidebar();
+      api(`/api/bots/${encodeURIComponent(botId)}/tts`, { method: "POST", body: { tts_enabled: next } }).catch((err) => {
+        bot.tts_enabled = !next;
+        cancelBotSpeech(botId);
+        updateComposerSettingsMenu();
+        renderSidebar();
+        toast(err.message, "error");
+      });
+      break;
+    }
+    case "open-bot-voice-settings": {
+      closeComposerMenus();
+      const botId = el.dataset.botId;
+      const bot = findBot(botId);
+      if (bot) {
+        openBotModal(bot, bot.pod_id);
+        setTimeout(() => {
+          const sel = $("#bot-tts-voice-select");
+          if (sel) sel.focus();
+        }, 0);
+      }
+      break;
+    }
+    case "preview-bot-voice": {
+      unlockTtsAudioContext(); // synchronous in the click gesture
+      if (ttsPlayer.current && ttsPlayer.current.kind === "preview") {
+        stopTtsPlayback();
+        break;
+      }
+      const sel = $("#bot-tts-voice-select");
+      const voice = sel ? sel.value : "";
+      const nameInp = $("#bot-display-name-input") || $("#bot-name-input");
+      const displayName = nameInp ? nameInp.value : "";
+      playTtsPreview(voice, displayName);
+      break;
+    }
+    case "speak-message":
+      speakMessage(el.dataset.botId, parseInt(el.dataset.seq, 10));
+      break;
+    case "tts-stop":
+      if (Date.now() - (ttsPlayer.resumedAt || 0) < 300) break;
+      stopTtsPlayback();
+      break;
+    case "tts-resume":
+      resumePendingTts();
+      break;
     case "voice-cancel":
       finishVoice(false);
       break;
@@ -10337,6 +11620,39 @@ async function init() {
   setupWorkspaceResizer();
   configureMarkdown();
   configureMermaid();
+
+  // Clear unread for the selected bot when the tab becomes visible again.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.selectedBotId) {
+      const pod = selectedPod();
+      if (pod && !isPodLocked(pod)) markBotRead(state.selectedBotId);
+    }
+  });
+
+  // Passive user-gesture unlocker for the TTS AudioContext (separate from the
+  // microphone ctx so stopVoiceStreams() never kills TTS playback). Resuming on
+  // the first gesture lets background SSE summaries play without autoplay blocks.
+  const ttsUnlockOnGesture = (e) => {
+    if (ttsPlayer.ctx && ttsPlayer.ctx.state === "suspended") {
+      ttsPlayer.ctx.resume().catch(() => {});
+    }
+    if (e && e.target && e.target.closest && e.target.closest("#tts-speaking-pill")) {
+      unlockTtsAudioContext();
+      return;
+    }
+    if (ttsPlayer.pendingPlay && ttsPlayer.ctx) {
+      resumePendingTts();
+      return;
+    }
+    if (!ttsPlayer.ctx) {
+      const anyTts = state.pods.some((p) => (p.bots || []).some((b) => b.tts_enabled));
+      if (anyTts) unlockTtsAudioContext();
+    }
+  };
+  document.addEventListener("pointerdown", ttsUnlockOnGesture, { passive: true });
+  document.addEventListener("keydown", ttsUnlockOnGesture);
+  document.addEventListener("touchstart", ttsUnlockOnGesture, { passive: true });
+
   renderAll();
   connectSSE();
   try {

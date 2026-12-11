@@ -390,6 +390,146 @@ func TestBotVisionModelUpgradeMigration(t *testing.T) {
 	}
 }
 
+func TestBotTTSRoundTrip(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "webapp")
+
+	// Defaults: disabled, empty voice.
+	def := mustCreateBot(t, s, pod.ID, "defaults")
+	if def.TTSEnabled || def.TTSVoice != "" {
+		t.Fatalf("expected default TTSEnabled=false/TTSVoice=\"\", got %+v", def)
+	}
+
+	created, err := s.CreateBot(ctx, model.Bot{
+		PodID: pod.ID, Name: "speaker",
+		TTSEnabled: true, TTSVoice: "Harper",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if !created.TTSEnabled || created.TTSVoice != "Harper" {
+		t.Fatalf("create TTS fields = %+v", created)
+	}
+
+	got, err := s.GetBot(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if !got.TTSEnabled || got.TTSVoice != "Harper" {
+		t.Fatalf("get TTS fields = %+v", got)
+	}
+
+	got.TTSEnabled = false
+	got.TTSVoice = "Zoey"
+	upd, err := s.UpdateBot(ctx, got)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if upd.TTSEnabled || upd.TTSVoice != "Zoey" {
+		t.Fatalf("update TTS fields = %+v", upd)
+	}
+
+	list, err := s.ListBotsByPod(ctx, pod.ID)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	for _, b := range list {
+		if b.ID != got.ID {
+			continue
+		}
+		if b.TTSEnabled || b.TTSVoice != "Zoey" {
+			t.Fatalf("list TTS fields = %+v", b)
+		}
+		return
+	}
+	t.Fatalf("updated bot not found in ListBotsByPod")
+}
+
+func TestBotLatestReplySeq(t *testing.T) {
+	run := func(t *testing.T, name string, setup func(*testing.T) (*SQLiteStore, model.Pod, model.Bot)) {
+		t.Run(name, func(t *testing.T) {
+			s, pod, bot := setup(t)
+			ctx := context.Background()
+			check := func(want int64) {
+				t.Helper()
+				got, err := s.GetBot(ctx, bot.ID)
+				if err != nil {
+					t.Fatalf("GetBot: %v", err)
+				}
+				if got.LatestReplySeq != want {
+					t.Fatalf("LatestReplySeq = %d, want %d", got.LatestReplySeq, want)
+				}
+			}
+			check(0)
+
+			// User messages never count as replies.
+			if _, err := s.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "user", EventType: model.EventUserMessage, Content: "hi"}); err != nil {
+				t.Fatalf("user message: %v", err)
+			}
+			check(0)
+
+			// Assistant tool-call messages never count (tool_calls_json != '[]').
+			if _, err := s.AppendMessage(ctx, model.Message{
+				BotID: bot.ID, PodID: pod.ID, Role: "assistant", Content: "running",
+				ToolCalls: []model.ToolCall{{ID: "t1", Type: "function", Function: model.ToolCallFunction{Name: "bash", Arguments: "{}"}}},
+			}); err != nil {
+				t.Fatalf("tool call message: %v", err)
+			}
+			check(0)
+
+			// Final assistant text reply advances.
+			final, err := s.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "assistant", Content: "all done"})
+			if err != nil {
+				t.Fatalf("assistant reply: %v", err)
+			}
+			check(final.Seq)
+
+			// interview_prompt and error_notice event types also advance.
+			ip, err := s.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "tool", EventType: model.EventInterviewPrompt, Content: "pick one"})
+			if err != nil {
+				t.Fatalf("interview prompt: %v", err)
+			}
+			check(ip.Seq)
+
+			en, err := s.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "assistant", EventType: model.EventErrorNotice, Content: "oops"})
+			if err != nil {
+				t.Fatalf("error notice: %v", err)
+			}
+			check(en.Seq)
+		})
+	}
+
+	run(t, "plain", func(t *testing.T) (*SQLiteStore, model.Pod, model.Bot) {
+		s := newTestStore(t)
+		pod := mustCreatePod(t, s, "plain")
+		bot := mustCreateBot(t, s, pod.ID, "coder")
+		return s, pod, bot
+	})
+
+	run(t, "encrypted_unlocked", func(t *testing.T) (*SQLiteStore, model.Pod, model.Bot) {
+		s, err := Open(filepath.Join(t.TempDir(), "ratchet.db"))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		t.Cleanup(func() { s.Close() })
+		ctx := context.Background()
+		vt := vault.New()
+		dek, _ := vault.GenerateDEK()
+		pod, err := s.CreatePod(ctx, model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, EncryptedDEK: "sealed-dek", AutoLockSeconds: 43200})
+		if err != nil {
+			t.Fatalf("create encrypted pod: %v", err)
+		}
+		vt.UnlockPodWithDEK(pod, dek)
+		s.SetKeyring(vt)
+		bot, err := s.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "agent", State: model.BotStateSleeping})
+		if err != nil {
+			t.Fatalf("create bot: %v", err)
+		}
+		return s, pod, bot
+	})
+}
+
 func TestMessagesList(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

@@ -26,6 +26,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/skills"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/transcribe"
+	"github.com/EnigmaCurry/ratchet/internal/tts"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 	"github.com/EnigmaCurry/ratchet/internal/web"
@@ -79,6 +80,7 @@ func main() {
 	logBuf := actor.NewLogBuffer(200, hub)
 
 	transcriber := transcribe.NewClient(cfg.STTBaseURL, cfg.STTAPIKey, cfg.STTModel, cfg.STTLanguage, cfg.STTTranscriptMode, nil)
+	synthesizer := tts.NewClient(cfg.TTSBaseURL, cfg.TTSAPIKey, cfg.TTSDefaultVoice, nil)
 
 	engine := actor.NewEngine(actor.Deps{
 		Cfg:       cfg,
@@ -153,7 +155,9 @@ func main() {
 			Logs:            logBuf,
 			Actor:           engine,
 			Vault:           vt,
+			LLM:             llmClient,
 			Transcriber:     transcriber,
+			TTS:             synthesizer,
 			SearXNGEnabled:  searcher.Enabled(),
 			AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, cfg.DevUser),
 			UserFromContext: auth.UserFromContext,
@@ -170,8 +174,8 @@ func main() {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
-	log.Printf("ratchet control plane listening on %s (docker=%s, llm=%s, model=%s, searxng=%v, stt=%v, dev_user=%v)",
-		cfg.ListenAddr, cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), transcriber.Enabled(), cfg.DevUser != "")
+	log.Printf("ratchet control plane listening on %s (docker=%s, llm=%s, model=%s, searxng=%v, stt=%v, tts=%v, dev_user=%v)",
+		cfg.ListenAddr, cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("ratchet: http server error: %v", err)
 	}

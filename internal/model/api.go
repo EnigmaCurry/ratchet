@@ -8,6 +8,8 @@ type MeResponse struct {
 	SearXNGEnabled         bool    `json:"searxng_enabled"`
 	STTEnabled             bool    `json:"stt_enabled"`
 	STTModel               string  `json:"stt_model,omitempty"`
+	TTSEnabled             bool    `json:"tts_enabled"`
+	TTSDefaultVoice        string  `json:"tts_default_voice,omitempty"`
 	DefaultModel           string  `json:"default_model"`
 	VisionModel            string  `json:"vision_model,omitempty"`
 	LLMBaseURL             string  `json:"llm_base_url"`
@@ -20,6 +22,31 @@ type MeResponse struct {
 	HasUnlockFactors       bool    `json:"has_unlock_factors"`
 	VaultInitialized       bool    `json:"vault_initialized"`
 	WebAuthnCount          int     `json:"webauthn_count"`
+}
+
+// SpeechRequest is posted to POST /api/tts/speak.
+type SpeechRequest struct {
+	Text   string `json:"text"`
+	Voice  string `json:"voice,omitempty"`
+	Format string `json:"format,omitempty"` // default "pcm" (24 kHz 16-bit signed LE mono)
+}
+
+// TTSVoicesResponse is returned by GET /api/tts/voices.
+type TTSVoicesResponse struct {
+	Enabled      bool     `json:"enabled"`
+	DefaultVoice string   `json:"default_voice"`
+	Voices       []string `json:"voices"`
+}
+
+// BotTTSUpdateRequest is posted to POST /api/bots/{botID}/tts.
+type BotTTSUpdateRequest struct {
+	TTSEnabled *bool   `json:"tts_enabled,omitempty"`
+	TTSVoice   *string `json:"tts_voice,omitempty"`
+}
+
+// MessageSpeechRequest is posted to POST /api/bots/{botID}/messages/{seq}/speech.
+type MessageSpeechRequest struct {
+	Voice string `json:"voice,omitempty"`
 }
 
 // KillProcessRequest is posted to POST /api/pods/{podID}/processes/{pid}/kill.

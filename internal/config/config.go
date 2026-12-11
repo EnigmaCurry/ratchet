@@ -51,6 +51,11 @@ type Config struct {
 	STTLanguage       string
 	STTTranscriptMode string
 
+	// Text-to-Speech (optional server-side Gradium Phonon / ptts-openai-server)
+	TTSBaseURL      string
+	TTSAPIKey       string
+	TTSDefaultVoice string
+
 	// Web Research (optional d.rymcg.tech SearXNG)
 	SearXNGURL        string
 	SearXNGAuthHeader string
@@ -104,6 +109,16 @@ func FromEnv() Config {
 		sttMode = "clean"
 	}
 
+	ttsBaseURL := strings.TrimRight(envStr("RATCHET_TTS_BASE_URL", os.Getenv("RATCHET_PHONON_BASE_URL")), "/")
+	ttsAPIKey := loadTokenEnv(
+		[]string{"RATCHET_TTS_API_KEY", "RATCHET_PHONON_API_KEY"},
+		[]string{"RATCHET_TTS_API_KEY_FILE", "RATCHET_PHONON_API_KEY_FILE"},
+	)
+	if ttsAPIKey == "" && ttsBaseURL != "" && strings.EqualFold(ttsBaseURL, strings.TrimRight(llmBaseURL, "/")) {
+		ttsAPIKey = llmAPIKey
+	}
+	ttsDefaultVoice := strings.TrimSpace(envStr("RATCHET_TTS_DEFAULT_VOICE", "default"))
+
 	autoLockS := envInt("RATCHET_POD_AUTO_LOCK_SECONDS", 12*3600)
 	if autoLockS < 60 {
 		autoLockS = 12 * 3600
@@ -144,6 +159,10 @@ func FromEnv() Config {
 		STTModel:          envStr("RATCHET_STT_MODEL", "CohereLabs/cohere-transcribe-2.0"),
 		STTLanguage:       strings.TrimSpace(os.Getenv("RATCHET_STT_LANGUAGE")),
 		STTTranscriptMode: sttMode,
+
+		TTSBaseURL:      ttsBaseURL,
+		TTSAPIKey:       ttsAPIKey,
+		TTSDefaultVoice: ttsDefaultVoice,
 
 		SearXNGURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_SEARXNG_URL")), "/"),
 		SearXNGAuthHeader: strings.TrimSpace(os.Getenv("RATCHET_SEARXNG_AUTH_HEADER")),

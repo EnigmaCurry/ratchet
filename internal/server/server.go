@@ -16,8 +16,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -49,7 +51,9 @@ type Deps struct {
 	Logs            model.LogStore
 	Actor           ActorService
 	Vault           *vault.Vault
+	LLM             model.LLMClient
 	Transcriber     model.Transcriber
+	TTS             model.Synthesizer
 	SearXNGEnabled  bool
 	AuthMiddleware  func(http.Handler) http.Handler
 	UserFromContext func(context.Context) string
@@ -61,6 +65,10 @@ type Deps struct {
 type Server struct {
 	deps Deps
 	mux  *http.ServeMux
+
+	ttsSummaryMu    sync.Mutex
+	ttsSummaries    map[string]string
+	ttsSummaryOrder []string
 }
 
 // New constructs a Server with all routes registered.
@@ -100,6 +108,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/logs", s.handleListLogs)
 	authed.HandleFunc("DELETE /api/logs", s.handleClearLogs)
 	authed.HandleFunc("POST /api/transcribe", s.handleTranscribe)
+	authed.HandleFunc("GET /api/tts/voices", s.handleListTTSVoices)
+	authed.HandleFunc("POST /api/tts/speak", s.handleTTSSpeak)
 
 	// Pods
 	authed.HandleFunc("GET /api/pods", s.handleListPods)
@@ -139,8 +149,10 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/bots/{botID}", s.handleGetBot)
 	authed.HandleFunc("PUT /api/bots/{botID}", s.handleUpdateBot)
 	authed.HandleFunc("DELETE /api/bots/{botID}", s.handleDeleteBot)
+	authed.HandleFunc("POST /api/bots/{botID}/tts", s.handleUpdateBotTTS)
 	authed.HandleFunc("GET /api/bots/{botID}/messages", s.handleGetMessages)
 	authed.HandleFunc("POST /api/bots/{botID}/messages", s.handleSendMessage)
+	authed.HandleFunc("POST /api/bots/{botID}/messages/{seq}/speech", s.handleSpeakBotMessage)
 	authed.HandleFunc("POST /api/bots/{botID}/interview-reply", s.handleSubmitInterviewReply)
 	authed.HandleFunc("POST /api/bots/{botID}/stop", s.handleStopBot)
 	authed.HandleFunc("POST /api/bots/{botID}/resume-hops", s.handleResumeHops)
@@ -153,6 +165,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/list", s.handleListWorkspace)
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/view", s.handleViewWorkspaceFile)
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/export", s.handleExportWorkspace)
+	authed.HandleFunc("POST /api/pods/{podID}/workspace/import", s.handleImportWorkspace)
 	authed.HandleFunc("POST /api/pods/{podID}/media", s.handleUploadMedia)
 	authed.HandleFunc("GET /api/pods/{podID}/media/{filename}", s.handleGetMedia)
 
@@ -192,6 +205,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	sttEnabled := s.deps.Transcriber != nil && s.deps.Transcriber.Enabled()
+	ttsEnabled := s.deps.TTS != nil && s.deps.TTS.Enabled()
 	user := s.deps.UserFromContext(r.Context())
 	autoLockS := s.deps.Cfg.DefaultAutoLockS
 	if autoLockS <= 0 {
@@ -209,6 +223,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		User:                   user,
 		SearXNGEnabled:         s.deps.SearXNGEnabled,
 		STTEnabled:             sttEnabled,
+		TTSEnabled:             ttsEnabled,
 		DefaultModel:           s.deps.Cfg.LLMDefaultModel,
 		VisionModel:            s.deps.Cfg.LLMVisionModel,
 		LLMBaseURL:             s.deps.Cfg.LLMBaseURL,
@@ -224,6 +239,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	if sttEnabled {
 		resp.STTModel = s.deps.Transcriber.Model()
+	}
+	if ttsEnabled {
+		resp.TTSDefaultVoice = s.deps.TTS.DefaultVoice()
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -495,6 +513,11 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 		for i := range bots {
 			s.applyBotLiveState(&bots[i])
 		}
+		if s.isPodLocked(p) {
+			for i := range bots {
+				bots[i].LatestReplySeq = 0
+			}
+		}
 		vm := s.podVMStatus(r.Context(), p)
 		p.Locked = vm.Locked
 		out = append(out, model.PodWithDetails{
@@ -733,6 +756,11 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 	for i := range bots {
 		s.applyBotLiveState(&bots[i])
 	}
+	if s.isPodLocked(pod) {
+		for i := range bots {
+			bots[i].LatestReplySeq = 0
+		}
+	}
 	vm := s.podVMStatus(r.Context(), pod)
 	pod.Locked = vm.Locked
 	writeJSON(w, http.StatusOK, model.PodWithDetails{
@@ -868,6 +896,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Sandbox != nil {
 		_ = s.deps.Sandbox.RemovePodResources(r.Context(), pod, true)
 	}
+	s.purgePodTTSSummaries(r.Context(), pod.ID)
 	if err := s.deps.Store.DeletePod(r.Context(), pod.ID); err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -1024,6 +1053,11 @@ func (s *Server) handleListPodBots(w http.ResponseWriter, r *http.Request) {
 	for i := range bots {
 		s.applyBotLiveState(&bots[i])
 	}
+	if pod, perr := s.deps.Store.GetPod(r.Context(), r.PathValue("podID")); perr == nil && s.isPodLocked(pod) {
+		for i := range bots {
+			bots[i].LatestReplySeq = 0
+		}
+	}
 	writeJSON(w, http.StatusOK, bots)
 }
 
@@ -1069,7 +1103,20 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.applyBotLiveState(&bot)
+	if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil && s.isPodLocked(pod) {
+		bot.LatestReplySeq = 0
+	}
 	writeJSON(w, http.StatusOK, bot)
+}
+
+// botMutationRequest decodes a partial PUT /api/bots/{botID} body. The pointer
+// fields shadow the embedded model.Bot fields of the same JSON key so a missing
+// field can be distinguished from an explicit zero value.
+type botMutationRequest struct {
+	model.Bot
+	TTSEnabledPtr  *bool    `json:"tts_enabled"`
+	TTSVoicePtr    *string  `json:"tts_voice"`
+	TemperaturePtr *float64 `json:"temperature"`
 }
 
 func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
@@ -1078,11 +1125,12 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	var req model.Bot
-	if err := decodeJSON(r, &req); err != nil {
+	var body botMutationRequest
+	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	req := body.Bot
 	req.ID = existing.ID
 	req.PodID = existing.PodID
 	if strings.TrimSpace(req.Name) == "" {
@@ -1105,10 +1153,31 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	req.State = existing.State
 	req.CreatedAt = existing.CreatedAt
 
+	// Preserve TTS and temperature whenever the request omitted the pointer.
+	req.TTSEnabled = existing.TTSEnabled
+	req.TTSVoice = existing.TTSVoice
+	req.Temperature = existing.Temperature
+	if body.TTSEnabledPtr != nil {
+		req.TTSEnabled = *body.TTSEnabledPtr
+	}
+	if body.TTSVoicePtr != nil {
+		req.TTSVoice = strings.TrimSpace(*body.TTSVoicePtr)
+		if strings.EqualFold(req.TTSVoice, "default") {
+			req.TTSVoice = ""
+		}
+	}
+	if body.TemperaturePtr != nil {
+		req.Temperature = *body.TemperaturePtr
+	}
+
 	updated, err := s.deps.Store.UpdateBot(r.Context(), req)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	s.applyBotLiveState(&updated)
+	if pod, perr := s.deps.Store.GetPod(r.Context(), updated.PodID); perr == nil && s.isPodLocked(pod) {
+		updated.LatestReplySeq = 0
 	}
 
 	// A rename migrates the bot's workspace directory (/workspace/bots/<name>).
@@ -1116,6 +1185,10 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		if pod, perr := s.deps.Store.GetPod(r.Context(), updated.PodID); perr == nil {
 			_ = s.deps.Sandbox.RenameBotWorkspace(r.Context(), pod, existing.Name, updated.Name)
 		}
+	}
+
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
 	}
 
 	writeJSON(w, http.StatusOK, updated)
@@ -1135,6 +1208,7 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.purgeBotTTSSummaries(botID)
 	// If no bots remain in the pod, put its stateless VM container to sleep
 	// immediately (preserving the workspace volume).
 	if s.deps.Sandbox != nil {
@@ -1555,6 +1629,124 @@ func (s *Server) handleExportWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !lw.wroteHeader {
 		lw.WriteHeader(http.StatusOK)
 	}
+}
+
+// maxWorkspaceImportBytes bounds a restored `.7z` archive upload to 2 GiB.
+const maxWorkspaceImportBytes = 2 << 30
+
+// restoredBotSlugRe matches a valid restored /workspace/bots/<name> directory
+// slug: lowercase alphanumeric with an optional trailing run of hyphens or
+// underscores, 1..63 characters total.
+var restoredBotSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+
+func isValidRestoredBotSlug(s string) bool {
+	return restoredBotSlugRe.MatchString(s)
+}
+
+// handleImportWorkspace restores a `.7z` archive (streamed as the raw request
+// body) into a Pod's /workspace, then re-discovers any /workspace/bots/<name>
+// directories the archive restored and creates matching bot records.
+func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	if s.isPodLocked(pod) {
+		s.writeStoreError(w, model.ErrPodLocked)
+		return
+	}
+
+	if s.deps.Sandbox == nil {
+		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
+		return
+	}
+
+	rollbackOnErr := r.URL.Query().Get("rollback_on_error") == "1" ||
+		strings.EqualFold(r.URL.Query().Get("rollback_on_error"), "true")
+
+	if pod.Encrypted && s.deps.Vault != nil {
+		s.deps.Vault.TouchPod(pod.ID)
+	}
+
+	body := http.MaxBytesReader(w, r.Body, maxWorkspaceImportBytes)
+	err = s.deps.Sandbox.ImportWorkspace7z(r.Context(), pod, body)
+	if err != nil {
+		if rollbackOnErr {
+			bg := context.Background()
+			if s.deps.Actor != nil {
+				if bots, lerr := s.deps.Store.ListBotsByPod(bg, pod.ID); lerr == nil {
+					for _, b := range bots {
+						s.deps.Actor.StopBot(b.ID)
+					}
+				}
+			}
+			if pod.Encrypted && s.deps.Vault != nil {
+				s.deps.Vault.LockPod(pod.ID)
+			}
+			_ = s.deps.Sandbox.RemovePodResources(bg, pod, true)
+			_ = s.deps.Store.DeletePod(bg, pod.ID)
+			s.removePodDiskDirs(pod.ID)
+		}
+
+		if errors.Is(err, model.ErrPodLocked) {
+			s.writeStoreError(w, err)
+			return
+		}
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeError(w, http.StatusRequestEntityTooLarge, "workspace archive exceeds 2 GiB limit")
+			return
+		}
+		if errors.Is(err, model.ErrInvalidArchive) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Re-discover restored /workspace/bots/<name> directories as bot records.
+	discoveredBots := []string{}
+	if entries, lerr := s.deps.Sandbox.ListWorkspaceDir(r.Context(), pod, "/workspace/bots"); lerr == nil {
+		existingBots, berr := s.deps.Store.ListBotsByPod(r.Context(), pod.ID)
+		existingNames := map[string]bool{}
+		if berr == nil {
+			for _, b := range existingBots {
+				existingNames[b.Name] = true
+			}
+		}
+		for _, ent := range entries {
+			if !ent.IsDir || !isValidRestoredBotSlug(ent.Name) || existingNames[ent.Name] {
+				continue
+			}
+			if _, cerr := s.deps.Store.CreateBot(r.Context(), model.Bot{
+				ID:            uuid.NewString(),
+				PodID:         pod.ID,
+				Name:          ent.Name,
+				DisplayName:   ent.Name,
+				Model:         s.deps.Cfg.LLMDefaultModel,
+				ContextWindow: s.deps.Cfg.DefaultContextTokens,
+				DefaultCwd:    "/workspace",
+				State:         model.BotStateSleeping,
+			}); cerr != nil {
+				continue // ignore non-fatal duplicate errors
+			}
+			discoveredBots = append(discoveredBots, ent.Name)
+		}
+	}
+
+	if pod.Encrypted && s.deps.Vault != nil {
+		s.deps.Vault.TouchPod(pod.ID)
+	}
+	s.publishPodVMStatus(r.Context(), pod)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pod_id":          pod.ID,
+		"restored":        true,
+		"discovered_bots": discoveredBots,
+	})
 }
 
 func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {

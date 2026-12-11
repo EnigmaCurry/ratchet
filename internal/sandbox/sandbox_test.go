@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -829,6 +830,24 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		}
 		f.mu.Unlock()
 		return strconv.Itoa(killed), "", 0
+	}
+	if strings.Contains(script, "import-$$.7z") {
+		f.mu.Lock()
+		missing := f.sevenzMissing
+		f.mu.Unlock()
+		if len(stdin) == 0 {
+			return "", "uploaded archive is empty\n", 47
+		}
+		if bytes.Equal(stdin, []byte("CORRUPT")) {
+			return "", "7z archive extraction failed (exit 2)\n", 46
+		}
+		if missing {
+			return "", "7zip not installed\n", 45
+		}
+		f.mu.Lock()
+		f.fs["/workspace/restored.txt"] = string(stdin)
+		f.mu.Unlock()
+		return "", "", 0
 	}
 	if strings.Contains(script, "export-$$.7z") {
 		f.mu.Lock()
@@ -2152,6 +2171,73 @@ func TestExportWorkspace7z(t *testing.T) {
 	}
 	if dst.Len() != 0 {
 		t.Fatalf("expected 0 bytes written when 7zip is missing, got %d", dst.Len())
+	}
+}
+
+func TestImportWorkspace7z(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	kr := &fakeKeyring{deks: map[string][]byte{}}
+	m.SetKeyring(kr)
+	ctx := context.Background()
+
+	// 1. Locked encrypted Pod returns ErrPodLocked without booting a container.
+	pod := testPod("secret")
+	pod.Encrypted = true
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("data")); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("expected ErrPodLocked, got %v", err)
+	}
+	f.mu.Lock()
+	_, booted := f.containers["ratchet-pod-secret"]
+	f.mu.Unlock()
+	if booted {
+		t.Fatal("locked encrypted Pod must not boot a container")
+	}
+
+	// 2. Unlock the pod so the remaining attempts boot/stream the archive.
+	kr.mu.Lock()
+	kr.deks[pod.ID] = bytes.Repeat([]byte{0xcd}, 32)
+	kr.mu.Unlock()
+
+	// 3. Empty stream -> ErrInvalidArchive (exit 47).
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("")); !errors.Is(err, model.ErrInvalidArchive) {
+		t.Fatalf("expected ErrInvalidArchive for empty stream, got %v", err)
+	}
+
+	// 4. Corrupt archive -> ErrInvalidArchive (exit 46).
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("CORRUPT")); !errors.Is(err, model.ErrInvalidArchive) {
+		t.Fatalf("expected ErrInvalidArchive for corrupt archive, got %v", err)
+	}
+
+	// 5. Missing 7zip -> exit 45 error (distinct from ErrInvalidArchive).
+	f.mu.Lock()
+	f.sevenzMissing = true
+	f.mu.Unlock()
+	err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("valid"))
+	if err == nil || !strings.Contains(err.Error(), "exit 45") {
+		t.Fatalf("expected exit 45 error, got %v", err)
+	}
+	if errors.Is(err, model.ErrInvalidArchive) {
+		t.Fatalf("exit 45 must not map to ErrInvalidArchive: %v", err)
+	}
+
+	// 6. Valid stream writes into the container and re-runs bootstrap after the
+	//    (already-booted) container is reused, so only the post-extraction
+	//    bootstrap can set bootstrapRan here.
+	f.mu.Lock()
+	f.sevenzMissing = false
+	f.executable["/workspace/etc/bootstrap.sh"] = true
+	f.mu.Unlock()
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive-bytes")); err != nil {
+		t.Fatalf("ImportWorkspace7z valid: %v", err)
+	}
+	if got := f.getFS("/workspace/restored.txt"); got != "archive-bytes" {
+		t.Fatalf("restored.txt = %q, want %q", got, "archive-bytes")
+	}
+	f.mu.Lock()
+	bsRan := f.bootstrapRan["secret"]
+	f.mu.Unlock()
+	if !bsRan {
+		t.Fatal("expected bootstrap to re-run after successful import")
 	}
 }
 

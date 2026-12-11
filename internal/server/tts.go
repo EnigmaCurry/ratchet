@@ -1,0 +1,599 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/tts"
+)
+
+// ttsSummaryCacheCap bounds the in-memory spoken-summary cache.
+const ttsSummaryCacheCap = 256
+
+// speechSummarySystemPrompt instructs the LLM to produce a brief, plain-spoken
+// voice summary of an assistant reply.
+const speechSummarySystemPrompt = "You write the brief spoken voice summary for an AI assistant, like a starship officer reporting an outcome aloud. Summarize the assistant's reply in 1 or 2 short, natural, first-person sentences (under 35 words total) stating ONLY the high-level answer, outcome, or status. Plain everyday spoken words only: NO markdown, NO bullet points, NO code, NO file paths, NO URLs, NO tables, NO commit hashes, and NO surrounding quotes."
+
+var (
+	thinkBlockRe = regexp.MustCompile(`(?s)<think>.*?</think>`)
+	urlRe        = regexp.MustCompile(`https?://[^\s]+`)
+	mdLinkRe     = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	filePathRe   = regexp.MustCompile(`(?:^|[\s("'])/[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+`)
+)
+
+// --- summary cache ---------------------------------------------------------
+
+func (s *Server) cacheTTSSummary(key, summary string) {
+	s.ttsSummaryMu.Lock()
+	defer s.ttsSummaryMu.Unlock()
+	if s.ttsSummaries == nil {
+		s.ttsSummaries = map[string]string{}
+	}
+	if _, ok := s.ttsSummaries[key]; ok {
+		s.ttsSummaries[key] = summary
+		return
+	}
+	for len(s.ttsSummaryOrder) >= ttsSummaryCacheCap {
+		oldest := s.ttsSummaryOrder[0]
+		s.ttsSummaryOrder = s.ttsSummaryOrder[1:]
+		delete(s.ttsSummaries, oldest)
+	}
+	s.ttsSummaries[key] = summary
+	s.ttsSummaryOrder = append(s.ttsSummaryOrder, key)
+}
+
+func (s *Server) cachedTTSSummary(key string) (string, bool) {
+	s.ttsSummaryMu.Lock()
+	defer s.ttsSummaryMu.Unlock()
+	v, ok := s.ttsSummaries[key]
+	return v, ok
+}
+
+func (s *Server) purgeBotTTSSummaries(botID string) {
+	s.ttsSummaryMu.Lock()
+	defer s.ttsSummaryMu.Unlock()
+	prefix := botID + ":"
+	for k := range s.ttsSummaries {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.ttsSummaries, k)
+		}
+	}
+	s.rebuildTTSSummaryOrderLocked()
+}
+
+func (s *Server) purgePodTTSSummaries(ctx context.Context, podID string) {
+	if s.deps.Store == nil {
+		return
+	}
+	bots, err := s.deps.Store.ListBotsByPod(ctx, podID)
+	if err != nil {
+		return
+	}
+	s.ttsSummaryMu.Lock()
+	defer s.ttsSummaryMu.Unlock()
+	for _, b := range bots {
+		prefix := b.ID + ":"
+		for k := range s.ttsSummaries {
+			if strings.HasPrefix(k, prefix) {
+				delete(s.ttsSummaries, k)
+			}
+		}
+	}
+	s.rebuildTTSSummaryOrderLocked()
+}
+
+func (s *Server) rebuildTTSSummaryOrderLocked() {
+	order := s.ttsSummaryOrder[:0]
+	seen := make(map[string]bool, len(order))
+	for _, k := range s.ttsSummaryOrder {
+		if _, ok := s.ttsSummaries[k]; !ok || seen[k] {
+			continue
+		}
+		seen[k] = true
+		order = append(order, k)
+	}
+	s.ttsSummaryOrder = order
+}
+
+// --- handlers --------------------------------------------------------------
+
+func (s *Server) handleUpdateBotTTS(w http.ResponseWriter, r *http.Request) {
+	existing, err := s.deps.Store.GetBot(r.Context(), r.PathValue("botID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	var req model.BotTTSUpdateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.TTSEnabled != nil {
+		existing.TTSEnabled = *req.TTSEnabled
+	}
+	if req.TTSVoice != nil {
+		existing.TTSVoice = strings.TrimSpace(*req.TTSVoice)
+		if strings.EqualFold(existing.TTSVoice, "default") {
+			existing.TTSVoice = ""
+		}
+	}
+	updated, err := s.deps.Store.UpdateBot(r.Context(), existing)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.applyBotLiveState(&updated)
+	if pod, perr := s.deps.Store.GetPod(r.Context(), updated.PodID); perr == nil && s.isPodLocked(pod) {
+		updated.LatestReplySeq = 0
+	}
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleListTTSVoices(w http.ResponseWriter, r *http.Request) {
+	enabled := s.deps.TTS != nil && s.deps.TTS.Enabled()
+	defVoice := "default"
+	var voices []string
+	if enabled {
+		defVoice = s.deps.TTS.DefaultVoice()
+		v, err := s.deps.TTS.ListVoices(r.Context())
+		if err != nil && s.deps.Logs != nil {
+			s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "tts", Message: "TTS voice list failed", Details: err.Error()})
+		}
+		voices = v
+	}
+	if len(voices) == 0 {
+		voices = tts.DefaultCatalogVoices()
+	}
+	writeJSON(w, http.StatusOK, model.TTSVoicesResponse{
+		Enabled:      enabled,
+		DefaultVoice: defVoice,
+		Voices:       voices,
+	})
+}
+
+// lazyPCMResponseWriter defers committing the HTTP status + audio streaming
+// headers until the first non-empty Write, so a TTS failure that writes zero
+// bytes can still be answered with a clean JSON error status.
+type lazyPCMResponseWriter struct {
+	http.ResponseWriter
+	voice       string
+	summary     string
+	wroteHeader bool
+}
+
+func (lw *lazyPCMResponseWriter) setHeaders() {
+	h := lw.ResponseWriter.Header()
+	h.Set("Content-Type", "audio/pcm; rate=24000; encoding=signed-integer; bits=16; channels=1")
+	h.Set("X-TTS-Sample-Rate", "24000")
+	h.Set("X-TTS-Voice", lw.voice)
+	if lw.summary != "" {
+		h.Set("X-TTS-Summary", url.PathEscape(lw.summary))
+	}
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "private, no-store")
+	h.Set("X-Accel-Buffering", "no")
+}
+
+func (lw *lazyPCMResponseWriter) WriteHeader(status int) {
+	if lw.wroteHeader {
+		return
+	}
+	lw.wroteHeader = true
+	lw.setHeaders()
+	lw.ResponseWriter.WriteHeader(status)
+}
+
+func (lw *lazyPCMResponseWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if !lw.wroteHeader {
+		lw.WriteHeader(http.StatusOK)
+	}
+	return lw.ResponseWriter.Write(p)
+}
+
+func (lw *lazyPCMResponseWriter) Flush() {
+	if f, ok := lw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (s *Server) handleTTSSpeak(w http.ResponseWriter, r *http.Request) {
+	if s.deps.TTS == nil || !s.deps.TTS.Enabled() {
+		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL)")
+		return
+	}
+	var req model.SpeechRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Text = capRunes(strings.TrimSpace(req.Text), 1000)
+	if req.Text == "" {
+		writeError(w, http.StatusBadRequest, "text cannot be empty")
+		return
+	}
+	req.Voice = strings.TrimSpace(req.Voice)
+	if req.Voice == "" {
+		req.Voice = s.deps.TTS.DefaultVoice()
+	}
+
+	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: req.Voice}
+	if err := s.deps.TTS.StreamSpeech(r.Context(), req, lw); err != nil {
+		if !lw.wroteHeader {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "tts", Message: "TTS synthesis failed", Details: err.Error()})
+			}
+			writeError(w, ttsErrorStatus(err), err.Error())
+			return
+		}
+		if s.deps.Logs != nil {
+			s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "tts", Message: "TTS synthesis failed mid-stream", Details: err.Error()})
+		}
+		return
+	}
+	if !lw.wroteHeader {
+		lw.WriteHeader(http.StatusOK)
+	}
+}
+
+func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
+	if s.deps.TTS == nil || !s.deps.TTS.Enabled() {
+		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL)")
+		return
+	}
+	bot, pod, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	seq, err := strconv.ParseInt(r.PathValue("seq"), 10, 64)
+	if err != nil || seq <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid message seq")
+		return
+	}
+	var req model.MessageSpeechRequest
+	if derr := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); derr != nil && derr != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	msgs, err := s.deps.Store.ListMessagesRange(r.Context(), bot.ID, seq, 1)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if len(msgs) == 0 || msgs[0].Seq != seq {
+		writeError(w, http.StatusNotFound, "message not found")
+		return
+	}
+	msg := msgs[0]
+	if strings.TrimSpace(msg.Content) == "" {
+		writeError(w, http.StatusBadRequest, "message content is empty")
+		return
+	}
+
+	summary, err := s.summarizeMessageForSpeech(r.Context(), pod, bot, msg)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	voice := strings.TrimSpace(req.Voice)
+	if voice == "" {
+		voice = strings.TrimSpace(bot.TTSVoice)
+	}
+	if voice == "" {
+		voice = s.deps.TTS.DefaultVoice()
+	}
+	if voice == "" {
+		voice = "default"
+	}
+
+	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice, summary: truncateHeaderSummary(summary)}
+	if err := s.deps.TTS.StreamSpeech(r.Context(), model.SpeechRequest{Text: summary, Voice: voice, Format: "pcm"}, lw); err != nil {
+		if !lw.wroteHeader {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "tts", Message: "TTS synthesis failed", Details: err.Error()})
+			}
+			writeError(w, ttsErrorStatus(err), err.Error())
+			return
+		}
+		return
+	}
+	if !lw.wroteHeader {
+		lw.WriteHeader(http.StatusOK)
+	}
+}
+
+// ttsErrorStatus maps a synthesis failure to 503 when the backend is busy or
+// unconfigured, and 502 otherwise.
+func ttsErrorStatus(err error) int {
+	if err == nil {
+		return http.StatusBadGateway
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "not configured") || strings.Contains(low, "busy") || strings.Contains(low, "429") || strings.Contains(low, "too many") {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusBadGateway
+}
+
+// --- spoken summary generation ---------------------------------------------
+
+func (s *Server) summarizeMessageForSpeech(ctx context.Context, pod model.Pod, bot model.Bot, msg model.Message) (string, error) {
+	key := bot.ID + ":" + strconv.FormatInt(msg.Seq, 10)
+
+	// Consult the RAM cache only while the pod is unlocked.
+	if !s.isPodLocked(pod) {
+		if cached, ok := s.cachedTTSSummary(key); ok {
+			return cached, nil
+		}
+	}
+
+	// Fast path: already-concise plain spoken text needs no LLM round-trip.
+	if isAlreadyConciseSpokenText(msg.Content) {
+		if cleaned := cleanSpokenSummary(msg.Content); cleaned != "" {
+			return cleaned, nil
+		}
+	}
+
+	var summary string
+	if s.deps.LLM != nil {
+		condensed := condenseForSpeechPrompt(msg.Content)
+		llmCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		resp, lerr := s.deps.LLM.CompleteStream(llmCtx, model.ChatRequest{
+			Priority:        model.PriorityUI,
+			Model:           bot.Model,
+			ReasoningEffort: "low",
+			MaxTokens:       1024,
+			Tools:           nil,
+			Messages: []model.ChatMessage{
+				{Role: "system", Content: speechSummarySystemPrompt},
+				{Role: "user", Content: "Assistant reply to summarize aloud:\n\n" + condensed},
+			},
+		}, func(model.StreamDelta) {})
+		cancel()
+		if lerr == nil {
+			summary = cleanSpokenSummary(resp.Content)
+		}
+	}
+
+	if summary == "" {
+		summary = extractFallbackSpokenSummary(msg.Content)
+	}
+
+	// Re-verify the pod is still unlocked; if it locked mid-flight, do not
+	// cache or stream anything.
+	if s.isPodLocked(pod) {
+		return "", model.ErrPodLocked
+	}
+
+	s.cacheTTSSummary(key, summary)
+	return summary, nil
+}
+
+// isAlreadyConciseSpokenText reports whether text is already short, plain prose
+// that can be spoken without an LLM summarization pass.
+func isAlreadyConciseSpokenText(text string) bool {
+	text = strings.TrimSpace(text)
+	if len([]rune(text)) > 200 {
+		return false
+	}
+	nonEmpty := 0
+	for _, l := range strings.Split(text, "\n") {
+		if strings.TrimSpace(l) != "" {
+			nonEmpty++
+		}
+	}
+	if nonEmpty > 2 {
+		return false
+	}
+	if strings.Contains(text, "```") || strings.Contains(text, "|") || strings.Contains(text, "#") {
+		return false
+	}
+	if strings.Contains(text, "- ") || strings.Contains(text, "1. ") {
+		return false
+	}
+	if strings.Contains(text, "http://") || strings.Contains(text, "https://") {
+		return false
+	}
+	if strings.Contains(text, "/workspace") || hasMultiSlashPath(text) {
+		return false
+	}
+	return true
+}
+
+func hasMultiSlashPath(s string) bool {
+	first := strings.IndexByte(s, '/')
+	if first < 0 {
+		return false
+	}
+	return strings.IndexByte(s[first+1:], '/') >= 0
+}
+
+// cleanSpokenSummary strips think blocks, markdown formatting, code, tables,
+// URLs and file paths, then collapses whitespace and caps to 2 sentences / 320
+// characters.
+func cleanSpokenSummary(raw string) string {
+	s := thinkBlockRe.ReplaceAllString(raw, " ")
+	s = mdLinkRe.ReplaceAllString(s, "$1")
+	s = urlRe.ReplaceAllString(s, " ")
+	s = filePathRe.ReplaceAllString(s, " ")
+
+	lines := strings.Split(s, "\n")
+	var out []string
+	inFence := false
+	for _, l := range lines {
+		trimmed := strings.TrimSpace(l)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		trimmed = strings.TrimPrefix(trimmed, ">")
+		trimmed = strings.TrimLeft(trimmed, "#")
+		trimmed = trimListMarker(trimmed)
+		if trimmed == "" {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	s = strings.Join(out, " ")
+
+	s = strings.ReplaceAll(s, "**", "")
+	s = strings.ReplaceAll(s, "__", "")
+	s = strings.ReplaceAll(s, "`", "")
+	s = strings.ReplaceAll(s, "*", "")
+
+	s = strings.Join(strings.Fields(s), " ")
+	s = capSentences(s, 2)
+	return capRunes(s, 320)
+}
+
+// condenseForSpeechPrompt reduces a large reply into the head + tail needed for
+// a compact summarization prompt.
+func condenseForSpeechPrompt(content string) string {
+	s := stripFencedBlocksToMarker(content)
+	s = collapseTablesToMarker(s)
+	s = strings.TrimSpace(s)
+	const head = 2800
+	const tail = 1000
+	r := []rune(s)
+	if len(r) <= head+tail {
+		return s
+	}
+	return string(r[:head]) + "\n…\n" + string(r[len(r)-tail:])
+}
+
+func stripFencedBlocksToMarker(s string) string {
+	lines := strings.Split(s, "\n")
+	var out []string
+	inFence := false
+	fence := ""
+	for _, l := range lines {
+		trimmed := strings.TrimSpace(l)
+		if !inFence {
+			if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+				inFence = true
+				fence = trimmed[:3]
+				out = append(out, "[code block]")
+				continue
+			}
+			out = append(out, l)
+			continue
+		}
+		if strings.HasPrefix(trimmed, fence) {
+			inFence = false
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func collapseTablesToMarker(s string) string {
+	lines := strings.Split(s, "\n")
+	var out []string
+	for i := 0; i < len(lines); i++ {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), "|") {
+			out = append(out, "[table]")
+			for i+1 < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i+1]), "|") {
+				i++
+			}
+			continue
+		}
+		out = append(out, lines[i])
+	}
+	return strings.Join(out, "\n")
+}
+
+// extractFallbackSpokenSummary deterministically turns a reply into 1-2 spoken
+// sentences without an LLM.
+func extractFallbackSpokenSummary(content string) string {
+	s := stripFencedBlocksToMarker(content)
+	s = collapseTablesToMarker(s)
+	s = strings.ReplaceAll(s, "[code block]", " ")
+	s = strings.ReplaceAll(s, "[table]", " ")
+	s = mdLinkRe.ReplaceAllString(s, "$1")
+	s = urlRe.ReplaceAllString(s, " ")
+	s = filePathRe.ReplaceAllString(s, " ")
+
+	var prose []string
+	for _, l := range strings.Split(s, "\n") {
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" || strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		trimmed = strings.TrimPrefix(trimmed, ">")
+		trimmed = strings.TrimLeft(trimmed, "#")
+		trimmed = trimListMarker(trimmed)
+		if trimmed == "" {
+			continue
+		}
+		prose = append(prose, trimmed)
+	}
+	joined := cleanSpokenSummary(strings.Join(prose, " "))
+	if joined == "" {
+		return "I finished the response."
+	}
+	return joined
+}
+
+func trimListMarker(s string) string {
+	for _, p := range []string{"- ", "* ", "+ "} {
+		if strings.HasPrefix(s, p) {
+			return strings.TrimSpace(s[len(p):])
+		}
+	}
+	if len(s) >= 3 && s[0] >= '0' && s[0] <= '9' {
+		if i := strings.Index(s, ". "); i > 0 && i <= 3 {
+			return strings.TrimSpace(s[i+2:])
+		}
+	}
+	return s
+}
+
+func capSentences(s string, n int) string {
+	runes := []rune(s)
+	var out []rune
+	count := 0
+	for i := 0; i < len(runes); i++ {
+		out = append(out, runes[i])
+		if runes[i] == '.' || runes[i] == '!' || runes[i] == '?' {
+			if i+1 >= len(runes) || runes[i+1] == ' ' {
+				count++
+				if count >= n {
+					break
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func capRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return strings.TrimSpace(string(r[:n]))
+}
+
+func truncateHeaderSummary(s string) string {
+	return capRunes(s, 900)
+}

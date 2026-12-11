@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -413,6 +414,9 @@ type fakeSandbox struct {
 	exportBytes []byte
 	exportErr   error
 
+	importedBytes map[string][]byte // keyed by pod ID, captured by ImportWorkspace7z
+	importErr     error
+
 	topStatus   model.PodVMStatus
 	topErr      error
 	killErr     error
@@ -574,6 +578,22 @@ func (f *fakeSandbox) ExportWorkspace7z(_ context.Context, _ model.Pod, dst io.W
 	if _, err := dst.Write(f.exportBytes); err != nil {
 		return err
 	}
+	return nil
+}
+func (f *fakeSandbox) ImportWorkspace7z(_ context.Context, pod model.Pod, src io.Reader) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.importErr != nil {
+		return f.importErr
+	}
+	data, err := io.ReadAll(src)
+	if err != nil {
+		return err
+	}
+	if f.importedBytes == nil {
+		f.importedBytes = map[string][]byte{}
+	}
+	f.importedBytes[pod.ID] = data
 	return nil
 }
 func (f *fakeSandbox) WriteFileBytesIfActive(_ context.Context, _ model.Pod, path string, data []byte) (bool, error) {
@@ -2643,6 +2663,122 @@ func TestWorkspaceExportEndpoint(t *testing.T) {
 	}
 }
 
+func TestWorkspaceImportEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	vt := vault.New()
+	cfg := config.Config{
+		AuthUserHeader:       "X-Forwarded-User",
+		WebAuthnRPID:         "ratchet.d.rymcg.tech",
+		DefaultAutoLockS:     43200,
+		MaxBotHops:           12,
+		LLMDefaultModel:      "llm-default",
+		DefaultContextTokens: 4096,
+	}
+	sb := newFakeSandbox()
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Vault:           vt,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+	post := func(path string, body []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		authHdr(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. 200 on a valid .7z upload: the raw body reaches the sandbox, and the
+	//    restored /workspace/bots/reviewer directory becomes a bot row.
+	plain, err := st.CreatePod(context.Background(), model.Pod{Slug: "plain", DisplayName: "Plain"})
+	if err != nil {
+		t.Fatalf("CreatePod plain: %v", err)
+	}
+	sb.mu.Lock()
+	sb.dirs["/workspace/bots"] = true
+	sb.dirs["/workspace/bots/reviewer"] = true
+	sb.mu.Unlock()
+
+	payload := []byte{0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x01, 0x02}
+	rec := post("/api/pods/"+plain.ID+"/workspace/import", payload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid import expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	sb.mu.Lock()
+	gotBytes := append([]byte(nil), sb.importedBytes[plain.ID]...)
+	sb.mu.Unlock()
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("importedBytes = %v, want %v", gotBytes, payload)
+	}
+
+	bots, err := st.ListBotsByPod(context.Background(), plain.ID)
+	if err != nil {
+		t.Fatalf("ListBotsByPod: %v", err)
+	}
+	found := false
+	for _, b := range bots {
+		if b.Name == "reviewer" {
+			found = true
+			if b.DisplayName != "reviewer" || b.DefaultCwd != "/workspace" || b.State != model.BotStateSleeping {
+				t.Fatalf("discovered bot fields wrong: %+v", b)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected discovered bot 'reviewer', got %+v", bots)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode import response: %v", err)
+	}
+	if resp["restored"] != true {
+		t.Fatalf("restored = %v, want true", resp["restored"])
+	}
+	disc, ok := resp["discovered_bots"].([]any)
+	if !ok || len(disc) != 1 || disc[0] != "reviewer" {
+		t.Fatalf("discovered_bots = %v", resp["discovered_bots"])
+	}
+
+	// 2. 423 on a locked encrypted Pod.
+	enc, err := st.CreatePod(context.Background(), model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("CreatePod enc: %v", err)
+	}
+	rec = post("/api/pods/"+enc.ID+"/workspace/import", payload)
+	if rec.Code != http.StatusLocked {
+		t.Fatalf("locked import expected 423, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. 400 on model.ErrInvalidArchive.
+	sb.mu.Lock()
+	sb.importErr = model.ErrInvalidArchive
+	sb.mu.Unlock()
+	rec = post("/api/pods/"+plain.ID+"/workspace/import", payload)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid archive expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. With ?rollback_on_error=1 a failed import deletes the freshly created Pod.
+	rec = post("/api/pods/"+plain.ID+"/workspace/import?rollback_on_error=1", payload)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("rollback import expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if _, err := st.GetPod(context.Background(), plain.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected rolled-back pod to be deleted (ErrNotFound), got %v", err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Pod terminal: status/stop/reup REST endpoints
 // ---------------------------------------------------------------------------
@@ -3405,6 +3541,453 @@ func TestEncryptedPodChatMediaAndLockIsolation(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cfg.BlobsDir, plainPod.ID)); !os.IsNotExist(err) {
 		t.Fatalf("blobs dir not removed after pod delete (err=%v)", err)
+	}
+}
+
+// fakeTTS is a minimal model.Synthesizer for the TTS endpoints.
+type fakeTTS struct {
+	enabled      bool
+	defaultVoice string
+	voices       []string
+	voicesErr    error
+	pcm          []byte
+	streamErr    error
+	speakCalls   int
+	lastReq      model.SpeechRequest
+}
+
+func (f *fakeTTS) Enabled() bool { return f.enabled }
+func (f *fakeTTS) DefaultVoice() string {
+	if f.defaultVoice == "" {
+		return "default"
+	}
+	return f.defaultVoice
+}
+func (f *fakeTTS) ListVoices(context.Context) ([]string, error) { return f.voices, f.voicesErr }
+func (f *fakeTTS) StreamSpeech(_ context.Context, req model.SpeechRequest, dst io.Writer) error {
+	f.speakCalls++
+	f.lastReq = req
+	if f.streamErr != nil {
+		return f.streamErr
+	}
+	_, _ = dst.Write(f.pcm)
+	return nil
+}
+
+// fakeSpeechLLM is a minimal model.LLMClient for the spoken-summary path.
+type fakeSpeechLLM struct {
+	mu       sync.Mutex
+	content  string
+	err      error
+	callCnt  int
+	requests []model.ChatRequest
+}
+
+func (f *fakeSpeechLLM) CompleteStream(_ context.Context, req model.ChatRequest, _ func(model.StreamDelta)) (model.ChatResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.callCnt++
+	f.requests = append(f.requests, req)
+	if f.err != nil {
+		return model.ChatResponse{}, f.err
+	}
+	return model.ChatResponse{Content: f.content}, nil
+}
+
+func (f *fakeSpeechLLM) CallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.callCnt
+}
+
+func newTTSStoreServer(t *testing.T, synth model.Synthesizer, llm model.LLMClient) (*server.Server, *store.SQLiteStore, *vault.Vault) {
+	t.Helper()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	vt := vault.New()
+	cfg := config.Config{
+		AuthUserHeader:       "X-Forwarded-User",
+		MaxBotHops:           12,
+		LLMDefaultModel:      "Qwen4-35B-A3B",
+		DefaultContextTokens: 32768,
+		DataDir:              filepath.Join(tmp, "data"),
+	}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Vault:           vt,
+		TTS:             synth,
+		LLM:             llm,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	return srv, st, vt
+}
+
+func TestMeReportsTTSEnabledAndDefaultVoice(t *testing.T) {
+	ft := &fakeTTS{enabled: true, defaultVoice: "Harper"}
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		TTS:             ft,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/me expected 200, got %d", rec.Code)
+	}
+	var me model.MeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil {
+		t.Fatalf("decode me: %v", err)
+	}
+	if !me.TTSEnabled || me.TTSDefaultVoice != "Harper" {
+		t.Fatalf("unexpected me TTS fields: %+v", me)
+	}
+
+	// Disabled TTS reports tts_enabled=false and no default voice.
+	off := server.New(server.Deps{
+		Cfg:             cfg,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	req = httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+	rec = httptest.NewRecorder()
+	off.ServeHTTP(rec, req)
+	var meOff model.MeResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &meOff)
+	if meOff.TTSEnabled || meOff.TTSDefaultVoice != "" {
+		t.Fatalf("disabled me TTS fields: %+v", meOff)
+	}
+}
+
+func TestTTSVoicesAndSpeak(t *testing.T) {
+	ft := &fakeTTS{
+		enabled:      true,
+		defaultVoice: "Harper",
+		voices:       []string{"default", "Harper", "Zoey"},
+		pcm:          []byte("PCM-BYTES"),
+	}
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		TTS:             ft,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	req := httptest.NewRequest(http.MethodGet, "/api/tts/voices", nil)
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/tts/voices expected 200, got %d", rec.Code)
+	}
+	var vr model.TTSVoicesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &vr); err != nil {
+		t.Fatalf("decode voices: %v", err)
+	}
+	if !vr.Enabled || vr.DefaultVoice != "Harper" || len(vr.Voices) != 3 || vr.Voices[0] != "default" {
+		t.Fatalf("unexpected voices response: %+v", vr)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/tts/speak", strings.NewReader(`{"text":"hello there","voice":"Zoey"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/tts/speak expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.HasPrefix(rec.Header().Get("Content-Type"), "audio/pcm") {
+		t.Fatalf("content-type = %q", rec.Header().Get("Content-Type"))
+	}
+	if rec.Body.String() != "PCM-BYTES" {
+		t.Fatalf("speak body = %q", rec.Body.String())
+	}
+	if ft.lastReq.Voice != "Zoey" || ft.lastReq.Text != "hello there" {
+		t.Fatalf("unexpected speak request: %+v", ft.lastReq)
+	}
+}
+
+func TestUpdateBotTTSAndPartialPutPreservesFields(t *testing.T) {
+	srv, st, _ := newTTSStoreServer(t, nil, nil)
+	ctx := context.Background()
+
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "webapp", DisplayName: "Web App"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "ops", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// Set TTS + temperature via a full PUT.
+	req := httptest.NewRequest(http.MethodPut, "/api/bots/"+bot.ID, strings.NewReader(`{"temperature":0.7,"tts_enabled":true,"tts_voice":"Harper"}`))
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT bot expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var updated model.Bot
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode bot: %v", err)
+	}
+	if !updated.TTSEnabled || updated.TTSVoice != "Harper" || updated.Temperature != 0.7 {
+		t.Fatalf("unexpected bot after PUT: %+v", updated)
+	}
+
+	// A partial PUT without tts_enabled/tts_voice/temperature must preserve them.
+	req = httptest.NewRequest(http.MethodPut, "/api/bots/"+bot.ID, strings.NewReader(`{"description":"new desc"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("partial PUT expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode bot: %v", err)
+	}
+	if !updated.TTSEnabled || updated.TTSVoice != "Harper" || updated.Temperature != 0.7 {
+		t.Fatalf("partial PUT lost fields: %+v", updated)
+	}
+
+	// POST /api/bots/{id}/tts updates TTS fields in isolation.
+	req = httptest.NewRequest(http.MethodPost, "/api/bots/"+bot.ID+"/tts", strings.NewReader(`{"tts_voice":"Zoey"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST tts expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode bot: %v", err)
+	}
+	if updated.TTSVoice != "Zoey" || !updated.TTSEnabled {
+		t.Fatalf("unexpected bot after POST tts: %+v", updated)
+	}
+}
+
+func TestListPodsLatestReplySeqLockedZeroes(t *testing.T) {
+	srv, st, vt := newTTSStoreServer(t, nil, nil)
+	ctx := context.Background()
+
+	// Plain pod: final assistant reply sets a non-zero latest_reply_seq.
+	plainPod, err := st.CreatePod(ctx, model.Pod{Slug: "plain", DisplayName: "Plain"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	plainBot, err := st.CreateBot(ctx, model.Bot{PodID: plainPod.ID, Name: "ops", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	plainReply, err := st.AppendMessage(ctx, model.Message{BotID: plainBot.ID, PodID: plainPod.ID, Role: "assistant", Content: "all done"})
+	if err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+
+	// Encrypted pod: reply while unlocked, then lock.
+	dek, _ := vault.GenerateDEK()
+	encPod, err := st.CreatePod(ctx, model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, EncryptedDEK: "sealed", AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("CreatePod encrypted: %v", err)
+	}
+	vt.UnlockPodWithDEK(encPod, dek)
+	encBot, err := st.CreateBot(ctx, model.Bot{PodID: encPod.ID, Name: "agent", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot encrypted: %v", err)
+	}
+	if _, err := st.AppendMessage(ctx, model.Message{BotID: encBot.ID, PodID: encPod.ID, Role: "assistant", Content: "secret result"}); err != nil {
+		t.Fatalf("AppendMessage encrypted: %v", err)
+	}
+	vt.LockPod(encPod.ID)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/pods", nil)
+	req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/pods expected 200, got %d", rec.Code)
+	}
+	var pods []model.PodWithDetails
+	if err := json.Unmarshal(rec.Body.Bytes(), &pods); err != nil {
+		t.Fatalf("decode pods: %v", err)
+	}
+	byID := map[string]model.PodWithDetails{}
+	for _, p := range pods {
+		byID[p.ID] = p
+	}
+	if got := byID[plainPod.ID].Bots[0].LatestReplySeq; got != plainReply.Seq {
+		t.Fatalf("plain latest_reply_seq = %d, want %d", got, plainReply.Seq)
+	}
+	if got := byID[encPod.ID].Bots[0].LatestReplySeq; got != 0 {
+		t.Fatalf("locked encrypted latest_reply_seq = %d, want 0", got)
+	}
+}
+
+func TestSpeakBotMessageSummarizesAndCaches(t *testing.T) {
+	const summary = "The deployment succeeded and the service is live."
+	llm := &fakeSpeechLLM{content: summary}
+	ft := &fakeTTS{enabled: true, defaultVoice: "Harper", pcm: []byte("PCM-BYTES")}
+	srv, st, _ := newTTSStoreServer(t, ft, llm)
+	ctx := context.Background()
+
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "webapp", DisplayName: "Web App"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "ops", State: model.BotStateSleeping, Model: "Qwen4-35B-A3B"})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	longContent := "Here is the full report.\n\n| Service | Status |\n|---|---|\n| web | ok |\n| db | ok |\n\n```go\nfmt.Println(\"deployed\")\n```\n\nThe rollout finished cleanly and everything is healthy."
+	msg, err := st.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "assistant", Content: longContent})
+	if err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+	speakURL := "/api/bots/" + bot.ID + "/messages/" + fmt.Sprint(msg.Seq) + "/speech"
+
+	req := httptest.NewRequest(http.MethodPost, speakURL, nil)
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("speech expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if llm.CallCount() != 1 {
+		t.Fatalf("LLM calls = %d, want 1", llm.CallCount())
+	}
+	if !strings.HasPrefix(rec.Header().Get("Content-Type"), "audio/pcm") {
+		t.Fatalf("content-type = %q", rec.Header().Get("Content-Type"))
+	}
+	if got, _ := url.PathUnescape(rec.Header().Get("X-TTS-Summary")); got != summary {
+		t.Fatalf("X-TTS-Summary = %q, want %q", got, summary)
+	}
+	if rec.Header().Get("X-TTS-Voice") != "Harper" {
+		t.Fatalf("X-TTS-Voice = %q", rec.Header().Get("X-TTS-Voice"))
+	}
+	if rec.Body.String() != "PCM-BYTES" {
+		t.Fatalf("speech body = %q", rec.Body.String())
+	}
+
+	// Repeat call must hit the cache (no additional LLM calls) and re-stream PCM.
+	req = httptest.NewRequest(http.MethodPost, speakURL, nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cached speech expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if llm.CallCount() != 1 {
+		t.Fatalf("LLM calls after repeat = %d, want 1", llm.CallCount())
+	}
+	if rec.Body.String() != "PCM-BYTES" {
+		t.Fatalf("cached speech body = %q", rec.Body.String())
+	}
+}
+
+func TestSpeakBotMessageShortFastPath(t *testing.T) {
+	llm := &fakeSpeechLLM{content: "should not be used"}
+	ft := &fakeTTS{enabled: true, defaultVoice: "Harper", pcm: []byte("PCM-BYTES")}
+	srv, st, _ := newTTSStoreServer(t, ft, llm)
+	ctx := context.Background()
+
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "webapp", DisplayName: "Web App"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "ops", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	msg, err := st.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "assistant", Content: "All tests passed."})
+	if err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/bots/"+bot.ID+"/messages/"+fmt.Sprint(msg.Seq)+"/speech", nil)
+	req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("speech expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if llm.CallCount() != 0 {
+		t.Fatalf("LLM calls = %d, want 0 (fast path)", llm.CallCount())
+	}
+	if rec.Body.String() != "PCM-BYTES" {
+		t.Fatalf("speech body = %q", rec.Body.String())
+	}
+	if got, _ := url.PathUnescape(rec.Header().Get("X-TTS-Summary")); got != "All tests passed." {
+		t.Fatalf("X-TTS-Summary = %q, want %q", got, "All tests passed.")
+	}
+}
+
+func TestSpeakBotMessageLockedPodReturns423(t *testing.T) {
+	const summary = "The secret was applied successfully."
+	llm := &fakeSpeechLLM{content: summary}
+	ft := &fakeTTS{enabled: true, defaultVoice: "Harper", pcm: []byte("PCM-BYTES")}
+	srv, st, vt := newTTSStoreServer(t, ft, llm)
+	ctx := context.Background()
+
+	dek, _ := vault.GenerateDEK()
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, EncryptedDEK: "sealed", AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	vt.UnlockPodWithDEK(pod, dek)
+	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "agent", State: model.BotStateSleeping, Model: "Qwen4-35B-A3B"})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	longContent := "The secret report follows.\n\n| Key | Value |\n|---|---|\n| token | abc |\n\n```\nsecret code\n```\n\nEverything is applied."
+	msg, err := st.AppendMessage(ctx, model.Message{BotID: bot.ID, PodID: pod.ID, Role: "assistant", Content: longContent})
+	if err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+
+	speakURL := "/api/bots/" + bot.ID + "/messages/" + fmt.Sprint(msg.Seq) + "/speech"
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// Cache the summary while unlocked.
+	req := httptest.NewRequest(http.MethodPost, speakURL, nil)
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unlocked speech expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if llm.CallCount() != 1 {
+		t.Fatalf("LLM calls = %d, want 1", llm.CallCount())
+	}
+
+	// Lock, then the same request must return 423 even though it was cached.
+	vt.LockPod(pod.ID)
+	req = httptest.NewRequest(http.MethodPost, speakURL, nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusLocked {
+		t.Fatalf("locked speech expected 423, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
 

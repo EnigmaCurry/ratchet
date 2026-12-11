@@ -587,6 +587,9 @@ func (s *fakeSandbox) RenameBotWorkspace(ctx context.Context, pod model.Pod, old
 func (s *fakeSandbox) ExportWorkspace7z(ctx context.Context, pod model.Pod, dst io.Writer) error {
 	return nil
 }
+func (s *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader) error {
+	return nil
+}
 func (s *fakeSandbox) BeginTurn(podID string)                           {}
 func (s *fakeSandbox) EndTurn(podID string)                             {}
 func (s *fakeSandbox) SetExitCallback(fn func(model.ProcessExitNotice)) {}

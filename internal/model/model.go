@@ -21,6 +21,9 @@ var ErrPodLocked = errors.New("pod workspace is locked")
 // sleeping container or creates a new session).
 var ErrTerminalNotRunning = errors.New("pod tmux terminal is not running")
 
+// ErrInvalidArchive indicates an uploaded workspace archive is empty or failed 7z extraction.
+var ErrInvalidArchive = errors.New("invalid or corrupted .7z archive")
+
 // Priority levels for the global local-GPU LLM slot scheduler.
 type Priority int
 
@@ -101,6 +104,9 @@ type Bot struct {
 	VisionModel        string            `json:"vision_model,omitempty"`
 	ReasoningEffort    string            `json:"reasoning_effort"`
 	Temperature        float64           `json:"temperature"`
+	TTSEnabled         bool              `json:"tts_enabled"`
+	TTSVoice           string            `json:"tts_voice"`
+	LatestReplySeq     int64             `json:"latest_reply_seq,omitempty"`
 	ContextWindow      int               `json:"context_window"`
 	DefaultCwd         string            `json:"default_cwd"`
 	Env                map[string]string `json:"env"`
@@ -460,6 +466,7 @@ type SandboxManager interface {
 	ListWorkspaceDir(ctx context.Context, pod Pod, dirPath string) ([]WorkspaceEntry, error)
 	ReadWorkspaceFile(ctx context.Context, pod Pod, path string, maxBytes int) (WorkspaceFilePreview, error)
 	ExportWorkspace7z(ctx context.Context, pod Pod, dst io.Writer) error
+	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader) error
 	ListPodSkillFilesIfActive(ctx context.Context, pod Pod, botName string) ([]SkillFileEntry, bool, error)
 	PodStatus(ctx context.Context, pod Pod) (PodVMStatus, error)
 	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)
@@ -562,7 +569,7 @@ type FetchResult struct {
 
 // SSEEvent is broadcast to connected Web UI clients for live updates.
 type SSEEvent struct {
-	Type    string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created
+	Type    string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated
 	PodID   string `json:"pod_id,omitempty"`
 	BotID   string `json:"bot_id,omitempty"`
 	Payload any    `json:"payload"`

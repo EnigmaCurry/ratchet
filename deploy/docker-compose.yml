@@ -86,6 +86,11 @@ services:
       RATCHET_STT_LANGUAGE: "${RATCHET_STT_LANGUAGE:-}"
       RATCHET_STT_TRANSCRIPT_MODE: "${RATCHET_STT_TRANSCRIPT_MODE:-clean}"
 
+      # Server-side text-to-speech (Gradium Phonon / ptts-openai-server)
+      RATCHET_TTS_BASE_URL: "${RATCHET_TTS_BASE_URL:-http://phonon:8880/v1}"
+      RATCHET_TTS_API_KEY: "${RATCHET_TTS_API_KEY:-}"
+      RATCHET_TTS_DEFAULT_VOICE: "${RATCHET_TTS_DEFAULT_VOICE:-default}"
+
       # Optional web research (d.rymcg.tech SearXNG)
       RATCHET_SEARXNG_URL: "${RATCHET_SEARXNG_URL:-}"
       RATCHET_SEARXNG_AUTH_HEADER: "${RATCHET_SEARXNG_AUTH_HEADER:-}"
@@ -181,6 +186,28 @@ services:
     volumes:
       - ratchet-hf-cache:/root/.cache/huggingface
 
+  # -------------------------------------------------------------------------
+  # phonon: lightweight 31M `q8` CPU streaming TTS service (ptts-openai-server).
+  # Enabled by default via `--profile tts` (RATCHET_ENABLE_TTS=true) so existing
+  # `.env` deployments gain Phonon automatically without re-running `just config`.
+  # -------------------------------------------------------------------------
+  phonon:
+    image: "${RATCHET_PHONON_IMAGE:-ghcr.io/gradium-ai/ptts-openai-server:latest}"
+    profiles: ["tts"]
+    restart: unless-stopped
+    networks:
+      - ratchet-control
+      - default
+    ports:
+      - "${PHONON_BIND:-127.0.0.1}:${PHONON_PORT:-8892}:8880"
+    environment:
+      PTTS_LANG: "${PTTS_LANG:-en}"
+      PTTS_QUANT: "${PTTS_QUANT:-q8}"
+      PTTS_MAX_CONCURRENT_REQUESTS: "${PTTS_MAX_CONCURRENT_REQUESTS:-4}"
+      HF_TOKEN: "${HF_TOKEN:-}"
+    volumes:
+      - ratchet-phonon-cache:/home/phonon/.cache/huggingface
+
 networks:
   ratchet-control:
     internal: true
@@ -188,3 +215,4 @@ networks:
 volumes:
   ratchet-data:
   ratchet-hf-cache:
+  ratchet-phonon-cache:

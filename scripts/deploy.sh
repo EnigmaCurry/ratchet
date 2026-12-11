@@ -66,6 +66,17 @@ case "${RATCHET_ENABLE_TRANSCRIBE:-false}" in
         ;;
 esac
 
+case "${RATCHET_ENABLE_TTS:-true}" in
+    false|FALSE|0|no|NO|off|OFF)
+        if [[ -z "${RATCHET_TTS_BASE_URL:-}" ]]; then
+            export RATCHET_TTS_BASE_URL=""
+        fi
+        ;;
+    *)
+        PROFILE_ARGS+=(--profile tts)
+        ;;
+esac
+
 # Auto-detect the external Docker network needed to reach a single-label
 # container/service URL (e.g. `http://bifrost:8080/v1` -> `bifrost_default`),
 # or honor an explicit network override. Only the `ratchet` control plane joins
@@ -79,7 +90,7 @@ detect_url_network() {
     local host="${url#*://}"
     host="${host%%/*}"
     host="${host%%:*}"
-    if [[ -z "$host" || "$host" == "localhost" || "$host" == "transcribe" || "$host" == "docker-socket-proxy" || "$host" == *.* ]]; then
+    if [[ -z "$host" || "$host" == "localhost" || "$host" == "transcribe" || "$host" == "phonon" || "$host" == "docker-socket-proxy" || "$host" == *.* ]]; then
         return 0
     fi
     local cid
@@ -258,6 +269,10 @@ case "$ACTION" in
             case "${RATCHET_ENABLE_TRANSCRIBE:-false}" in
                 true|TRUE|1|yes|YES|on|ON|cuda|CUDA|gpu|GPU) log_svcs+=(transcribe) ;;
                 cpu|CPU) log_svcs+=(transcribe-cpu) ;;
+            esac
+            case "${RATCHET_ENABLE_TTS:-true}" in
+                false|FALSE|0|no|NO|off|OFF) ;;
+                *) log_svcs+=(phonon) ;;
             esac
             dc logs -f -t --tail "$tail_lines" "${log_svcs[@]}"
         elif [[ "$1" == "all" ]]; then

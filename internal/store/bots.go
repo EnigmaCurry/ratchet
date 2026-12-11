@@ -9,15 +9,34 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, created_at`
+const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, created_at`
+
+// latestReplySeqExpr derives a bot's highest "reply" message seq without
+// decrypting anything: even encrypted Pods keep role/event_type, non-empty
+// (ciphertext) content, and an empty tool_calls_json on the SQLite row.
+const latestReplySeqExpr = `COALESCE((
+  SELECT MAX(m.seq)
+  FROM messages m
+  WHERE m.bot_id = bots.id
+    AND (
+      (m.role = 'assistant' AND m.event_type = '' AND m.content != '' AND m.tool_calls_json IN ('', '[]'))
+      OR m.event_type IN ('assistant_reply', 'interview_prompt', 'error_notice')
+    )
+), 0)`
+
+// botSelect returns the SELECT clause for a bot row plus its derived
+// latest_reply_seq. It must be used with a `FROM bots` table (referenced
+// unqualified by botColumns and by the `bots.id` alias in latestReplySeqExpr).
+func botSelect() string { return botColumns + `, ` + latestReplySeqExpr }
 
 func scanBot(sc rowScanner, b *model.Bot) error {
 	var envJSON, disabledJSON string
 	var createdAt int64
 	if err := sc.Scan(
 		&b.ID, &b.PodID, &b.Name, &b.DisplayName, &b.Description, &b.SystemPrompt,
-		&b.Model, &b.VisionModel, &b.ReasoningEffort, &b.Temperature, &b.ContextWindow, &b.DefaultCwd,
+		&b.Model, &b.VisionModel, &b.ReasoningEffort, &b.Temperature, &b.TTSEnabled, &b.TTSVoice, &b.ContextWindow, &b.DefaultCwd,
 		&envJSON, &disabledJSON, &b.ActiveCheckpointID, &b.State, &createdAt,
+		&b.LatestReplySeq,
 	); err != nil {
 		return err
 	}
@@ -65,9 +84,9 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	}
 
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		bot.ID, bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
-		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.ContextWindow, bot.DefaultCwd,
+		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.ContextWindow, bot.DefaultCwd,
 		marshalMap(bot.Env), marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, toNanos(bot.CreatedAt),
 	)
@@ -82,7 +101,7 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 
 // GetBot returns a bot by ID.
 func (s *SQLiteStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+botColumns+` FROM bots WHERE id = ?`, id)
+	row := s.db.QueryRowContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.id = ?`, id)
 	var bot model.Bot
 	if err := scanBot(row, &bot); err != nil {
 		if err == sql.ErrNoRows {
@@ -95,7 +114,7 @@ func (s *SQLiteStore) GetBot(ctx context.Context, id string) (model.Bot, error) 
 
 // GetBotByPodAndName returns a bot by its (pod_id, name) unique key.
 func (s *SQLiteStore) GetBotByPodAndName(ctx context.Context, podID, name string) (model.Bot, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+botColumns+` FROM bots WHERE pod_id = ? AND name = ?`, podID, name)
+	row := s.db.QueryRowContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.pod_id = ? AND bots.name = ?`, podID, name)
 	var bot model.Bot
 	if err := scanBot(row, &bot); err != nil {
 		if err == sql.ErrNoRows {
@@ -108,7 +127,7 @@ func (s *SQLiteStore) GetBotByPodAndName(ctx context.Context, podID, name string
 
 // ListBotsByPod returns the bots in a pod ordered by name.
 func (s *SQLiteStore) ListBotsByPod(ctx context.Context, podID string) ([]model.Bot, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+botColumns+` FROM bots WHERE pod_id = ? ORDER BY name ASC`, podID)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.pod_id = ? ORDER BY bots.name ASC`, podID)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +145,7 @@ func (s *SQLiteStore) ListBotsByPod(ctx context.Context, podID string) ([]model.
 
 // ListAllBots returns every bot ordered by pod_id then name.
 func (s *SQLiteStore) ListAllBots(ctx context.Context) ([]model.Bot, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+botColumns+` FROM bots ORDER BY pod_id ASC, name ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+botSelect()+` FROM bots ORDER BY bots.pod_id ASC, bots.name ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -165,9 +184,9 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, vision_model=?, reasoning_effort=?, temperature=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=? WHERE id=?`,
+		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, vision_model=?, reasoning_effort=?, temperature=?, tts_enabled=?, tts_voice=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=? WHERE id=?`,
 		bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
-		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.ContextWindow, bot.DefaultCwd,
+		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.ContextWindow, bot.DefaultCwd,
 		marshalMap(bot.Env), marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, bot.ID,
 	)

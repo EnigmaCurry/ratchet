@@ -1703,6 +1703,90 @@ func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, d
 	return nil
 }
 
+// importWorkspace7zScript restores a `.7z` archive streamed over exec stdin into
+// the Pod's /workspace. Symmetric to exportWorkspace7zScript: the incoming
+// stream is staged inside /workspace/.ratchet/import-$$.7z so encrypted Pods
+// keep every staged byte inside the encrypted gocryptfs mount (never host
+// /tmp). Nothing is written to stdout while `cat > "$tmp"` is reading stdin, so
+// full-duplex socket backpressure cannot deadlock the upload; errors go to
+// stderr only.
+//
+// Exit codes: 45 = no 7zz/7z binary, 47 = empty archive, 46 = extraction failed
+// (7-Zip exit 0 = OK, 1 = non-fatal warning, >1 = error).
+const importWorkspace7zScript = `set -eu
+if command -v 7zz >/dev/null 2>&1; then
+  SEVENZ=7zz
+elif command -v 7z >/dev/null 2>&1; then
+  SEVENZ=7z
+else
+  echo "7zip (7zz/7z) is not installed in this Pod container; restart the Pod VM or rebuild the sandbox image" >&2
+  exit 45
+fi
+mkdir -p /workspace/.ratchet
+find /workspace/.ratchet -maxdepth 1 \( -name 'import-*.7z' -o -name 'export-*.7z' \) -mmin +60 -delete 2>/dev/null || true
+tmp="/workspace/.ratchet/import-$$.7z"
+trap 'rm -f "$tmp"' EXIT INT TERM
+cat > "$tmp"
+if [ ! -s "$tmp" ]; then
+  echo "uploaded archive is empty" >&2
+  exit 47
+fi
+rc=0
+"$SEVENZ" x -t7z -aoa -bd -bb0 -y "$tmp" -o/workspace -x'!.ratchet' -x'!.ratchet/*' -xr'!*.ratchet-tmp-*' >/dev/null 2>&1 || rc=$?
+rm -f "$tmp"
+if [ "$rc" -gt 1 ]; then
+  echo "7z archive extraction failed (exit $rc)" >&2
+  exit 46
+fi
+`
+
+// ImportWorkspace7z streams a `.7z` archive from src into the Pod's /workspace.
+// Locked encrypted Pods return ErrPodLocked without booting a container. The
+// container ID is resolved under the per-pod lock but the lock is released
+// before the long-running StartExecStream call. After a successful extraction
+// bootstrap is re-run so restored standard directories, `chmod 700 .ssh`,
+// `mise reshim`, and a restored `etc/bootstrap.sh` apply immediately.
+func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader) error {
+	if src == nil {
+		return fmt.Errorf("%w: nil archive stream", model.ErrInvalidArchive)
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	ps.pod = pod
+	containerID, err := m.ensureLocked(ctx, ps, pod)
+	ps.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+		AttachStdin:  true,
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"sh", "-c", importWorkspace7zScript},
+	})
+	if err != nil {
+		return err
+	}
+
+	stderr := &cappedBuffer{cap: 8 << 10}
+	code, err := m.docker.StartExecStream(ctx, execID, src, io.Discard, stderr)
+	if err != nil {
+		return err
+	}
+	if code == 46 || code == 47 {
+		return fmt.Errorf("%w: %s", model.ErrInvalidArchive, strings.TrimSpace(stderr.String()))
+	}
+	if code != 0 {
+		return fmt.Errorf("sandbox: 7z import failed (exit %d): %s", code, strings.TrimSpace(stderr.String()))
+	}
+
+	if err := m.bootstrap(ctx, containerID); err != nil {
+		return err
+	}
+	return nil
+}
+
 // WriteFile writes content under /workspace, streaming it over exec stdin.
 func (m *SandboxManager) WriteFile(ctx context.Context, pod model.Pod, path, content string) error {
 	clean, err := validatePath(path, workspaceDir)

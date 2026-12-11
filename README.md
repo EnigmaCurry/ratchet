@@ -12,6 +12,7 @@ See [docs/design.md](docs/design.md) for the complete V1 system architecture.
 - **Core Web Research & `SKILL.md` Skills:** Built-in `web_fetch` (SSRF-safe readability HTML-to-Markdown with blob spilling) and optional `d.rymcg.tech` **SearXNG** `web_search`, plus user-installable `skills/<name>/SKILL.md` skills at global (`/data/skills`), pod (`/workspace/skills`), and bot (`/workspace/bots/<name>/skills`) scopes.
 - **`Qwen4-35B-A3B` via `bifrost` & Two-Tier Compaction:** Token-authenticated OpenAI-compatible client (`RATCHET_LLM_BASE_URL` + `RATCHET_LLM_API_KEY` / `RATCHET_LLM_API_KEY_FILE`), global priority slot scheduler (`P0` UI -> `P3` compaction), `reasoning_content` streaming & prior-turn stripping, GBNF-safe flat tool schemas, Tier 1 >12 KB Pod-scoped blob spilling, and Tier 2 75% -> 35% structured watermark compaction + FTS5 `search_transcript`.
 - **`d.rymcg.tech` `oauth2-proxy` Ingress:** Protected at the Traefik edge via `oauth2-proxy` ForwardAuth (`X-Forwarded-User`), with `/api/webhooks/*` routed directly for per-webhook bearer or `X-Hub-Signature-256` HMAC authentication.
+- **Server-Side Voice I/O:** Optional `transcribe` (STT) and lightweight `phonon` (TTS, `--profile tts`) sidecars. `POST /api/tts/speak` and `POST /api/bots/{id}/messages/{seq}/speech` stream 24 kHz PCM with an LLM-generated spoken summary, each bot has a per-bot `tts_voice`, and the left sidebar surfaces each bot's `latest_reply_seq` for unread notifications.
 
 ## Quick Start (Local Development)
 

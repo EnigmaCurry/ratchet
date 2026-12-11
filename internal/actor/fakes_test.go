@@ -778,6 +778,9 @@ func (f *fakeSandbox) RenameBotWorkspace(ctx context.Context, pod model.Pod, old
 func (f *fakeSandbox) ExportWorkspace7z(ctx context.Context, pod model.Pod, dst io.Writer) error {
 	return nil
 }
+func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader) error {
+	return nil
+}
 func (f *fakeSandbox) BeginTurn(podID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

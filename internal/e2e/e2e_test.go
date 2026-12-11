@@ -181,6 +181,9 @@ func (m *memSandbox) RenameBotWorkspace(_ context.Context, pod model.Pod, oldNam
 func (m *memSandbox) ExportWorkspace7z(_ context.Context, pod model.Pod, dst io.Writer) error {
 	return nil
 }
+func (m *memSandbox) ImportWorkspace7z(_ context.Context, pod model.Pod, src io.Reader) error {
+	return nil
+}
 func (m *memSandbox) BeginTurn(string)                              {}
 func (m *memSandbox) EndTurn(string)                                {}
 func (m *memSandbox) SetExitCallback(func(model.ProcessExitNotice)) {}

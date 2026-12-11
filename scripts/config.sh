@@ -344,6 +344,26 @@ case "${ENABLE_STT,,}" in
         ;;
 esac
 
+ask_var "RATCHET_ENABLE_TTS" \
+    "Deploy Gradium Phonon CPU TTS service with 'just install'? (true/false)" \
+    "true"
+
+ENABLE_TTS="$(dotenv_get "$ENV_FILE" "RATCHET_ENABLE_TTS")"
+DEFAULT_TTS_URL=""
+case "${ENABLE_TTS,,}" in
+    true|1|yes|on)
+        DEFAULT_TTS_URL="http://phonon:8880/v1"
+        ;;
+esac
+
+ask_var "RATCHET_TTS_BASE_URL" \
+    "Text-to-speech endpoint (http://phonon:8880/v1 in Compose, or ssh://${CFG_CTX}:8892/v1 for local dev; empty disables)" \
+    "$DEFAULT_TTS_URL"
+
+ask_var "RATCHET_TTS_DEFAULT_VOICE" \
+    "Default Phonon voice" \
+    "default"
+
 DEFAULT_SEARXNG_URL="$SERVER_SEARXNG_URL"
 ask_var "RATCHET_SEARXNG_URL" \
     "Optional SearXNG base URL for web_search (leave empty to omit web_search tool)" \
