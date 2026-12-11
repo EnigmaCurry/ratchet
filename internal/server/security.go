@@ -95,6 +95,7 @@ func (s *Server) handleSecurityStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := model.SecurityStatusResponse{
 		User:              user,
+		RPID:              s.resolveRPID(r),
 		VaultInitialized:  vcfg != nil,
 		HasUnlockFactors:  vcfg != nil && len(creds) > 0,
 		WebAuthn:          creds,

@@ -404,6 +404,9 @@ type fakeSandbox struct {
 	readWorkspaceErr   error
 	readWorkspaceCount int
 
+	exportBytes []byte
+	exportErr   error
+
 	topStatus   model.PodVMStatus
 	topErr      error
 	killErr     error
@@ -525,6 +528,17 @@ func (f *fakeSandbox) ReadWorkspaceFile(_ context.Context, _ model.Pod, path str
 	}, nil
 }
 func (f *fakeSandbox) WriteFile(context.Context, model.Pod, string, string) error { return nil }
+func (f *fakeSandbox) ExportWorkspace7z(_ context.Context, _ model.Pod, dst io.Writer) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.exportErr != nil {
+		return f.exportErr
+	}
+	if _, err := dst.Write(f.exportBytes); err != nil {
+		return err
+	}
+	return nil
+}
 func (f *fakeSandbox) WriteFileBytesIfActive(_ context.Context, _ model.Pod, path string, data []byte) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -2174,5 +2188,109 @@ func TestWorkspaceViewEndpoint(t *testing.T) {
 	// Root -> 400 (view only accepts paths under /workspace).
 	if code, _ := view("/workspace"); code != http.StatusBadRequest {
 		t.Fatalf("root view expected 400, got %d", code)
+	}
+}
+
+func TestWorkspaceExportEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	vt := vault.New()
+	cfg := config.Config{
+		AuthUserHeader:   "X-Forwarded-User",
+		WebAuthnRPID:     "ratchet.d.rymcg.tech",
+		DefaultAutoLockS: 43200,
+		MaxBotHops:       12,
+	}
+	sb := newFakeSandbox()
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Vault:           vt,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		authHdr(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	plain, err := st.CreatePod(context.Background(), model.Pod{Slug: "plain", DisplayName: "Plain"})
+	if err != nil {
+		t.Fatalf("CreatePod plain: %v", err)
+	}
+	enc, err := st.CreatePod(context.Background(), model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("CreatePod enc: %v", err)
+	}
+
+	// 1. GET /api/security/status returns the authoritative WebAuthn rp_id.
+	rec := get("/api/security/status")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("security/status expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var sec model.SecurityStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &sec); err != nil {
+		t.Fatalf("decode security status: %v", err)
+	}
+	if sec.RPID != cfg.WebAuthnRPID {
+		t.Fatalf("rp_id = %q, want %q", sec.RPID, cfg.WebAuthnRPID)
+	}
+
+	// 2. Unencrypted export -> 200 + exact .7z payload + download headers.
+	payload := []byte{0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x01, 0x02}
+	sb.exportBytes = payload
+	sb.exportErr = nil
+	rec = get("/api/pods/" + plain.ID + "/workspace/export")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("plain export expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/x-7z-compressed" {
+		t.Fatalf("content-type = %q", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); cd != `attachment; filename="plain-workspace.7z"` {
+		t.Fatalf("content-disposition = %q", cd)
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header")
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing no-store header")
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("payload = %v, want %v", rec.Body.Bytes(), payload)
+	}
+
+	// 3. Locked encrypted Pod -> 423 Locked JSON error.
+	rec = get("/api/pods/" + enc.ID + "/workspace/export")
+	if rec.Code != http.StatusLocked {
+		t.Fatalf("locked export expected 423, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Unlocked encrypted Pod -> 200 + .7z payload (browser wraps into .7z.fido).
+	vt.UnlockPodWithDEK(enc, bytes.Repeat([]byte{0xab}, 32))
+	rec = get("/api/pods/" + enc.ID + "/workspace/export")
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("unlocked export expected 200 + payload, got %d: %v", rec.Code, rec.Body.Bytes())
+	}
+
+	// 5. Sandbox error before any bytes written -> 500 JSON (not a committed 200).
+	sb.exportErr = fmt.Errorf("sandbox: export boom")
+	sb.exportBytes = nil
+	rec = get("/api/pods/" + plain.ID + "/workspace/export")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("error export expected 500, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "export boom") {
+		t.Fatalf("500 body missing error detail: %s", rec.Body.String())
 	}
 }

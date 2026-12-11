@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"time"
 )
 
@@ -403,6 +404,7 @@ type SandboxManager interface {
 	ReadRawFileIfActive(ctx context.Context, pod Pod, path string) (string, bool, error)
 	ListWorkspaceDir(ctx context.Context, pod Pod, dirPath string) ([]WorkspaceEntry, error)
 	ReadWorkspaceFile(ctx context.Context, pod Pod, path string, maxBytes int) (WorkspaceFilePreview, error)
+	ExportWorkspace7z(ctx context.Context, pod Pod, dst io.Writer) error
 	ListPodSkillFilesIfActive(ctx context.Context, pod Pod, botName string) ([]SkillFileEntry, bool, error)
 	PodStatus(ctx context.Context, pod Pod) (PodVMStatus, error)
 	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)

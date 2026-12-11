@@ -3823,11 +3823,15 @@ function openPodModal(existing) {
                 : `Auto-locks ${fmtRelativeUntil(p.vm_status && p.vm_status.unlocked_until)} or on Ratchet restart.`
             }</div>
           </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center">
           ${
             lockedNow
               ? `<button type="button" class="btn small primary" data-action="open-unlock-pod" data-pod-id="${escAttr(p.id)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button>`
               : `<button type="button" class="btn small danger" data-action="lock-pod" data-pod-id="${escAttr(p.id)}">${POD_LOCKED_EMOJI} Lock Pod</button>`
           }
+          ${!lockedNow ? `<button type="button" class="btn small ghost" data-action="pod-export-workspace" data-pod-id="${escAttr(p.id)}">🔒 Export (.7z.fido)</button>` : ""}
+          <button type="button" class="btn small ghost" data-action="open-decrypt-archive">🔓 Decrypt .7z.fido…</button>
+          </div>
         </div>
         <div class="small muted" style="margin:8px 0 0 0">Incoming webhooks are disabled on encrypted Pods.</div>
         <div style="margin-top:10px">
@@ -3980,6 +3984,12 @@ async function loadPodVMPane(podId, root) {
       <div style="display:flex; gap:8px; margin-top:12px; flex-wrap:wrap">
         <button type="button" class="btn" data-action="open-pod-top" data-pod-id="${escAttr(podId)}">Open Live Top</button>
         ${lockActionBtn}
+        ${
+          vm.encrypted
+            ? `<button type="button" class="btn" data-action="pod-export-workspace" data-pod-id="${escAttr(podId)}">🔒 Export (.7z.fido)</button>
+               <button type="button" class="btn" data-action="open-decrypt-archive">🔓 Decrypt .7z.fido…</button>`
+            : `<button type="button" class="btn" data-action="pod-export-workspace" data-pod-id="${escAttr(podId)}">⬇ Export (.7z)</button>`
+        }
         ${!isLocked ? `<button type="button" class="btn danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}" title="Stop and remove the ephemeral Pod container (preserves /workspace volume)">Reset Container</button>` : ""}
       </div>`;
   } catch (e) {
@@ -4925,7 +4935,18 @@ function renderSecurityModalBody(sec) {
         <div id="webauthn-reg-status" class="small muted" style="margin-top:6px"></div>
       </form>
     </div>
-    ${recoverySection}`;
+    ${recoverySection}
+    <div class="vault-card" style="margin-top:14px">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap">
+        <div>
+          <div style="font-weight:600">🔓 Encrypted Workspace Archives (<code>.7z.fido</code>)</div>
+          <div class="small muted">
+            Workspace exports are encrypted in your browser via WebAuthn PRF and bound strictly to the single FIDO2 key touched during export.
+          </div>
+        </div>
+        <button type="button" class="btn small" data-action="open-decrypt-archive">🔓 Decrypt .7z.fido Archive…</button>
+      </div>
+    </div>`;
 }
 
 async function openSecurityModal() {
@@ -5214,6 +5235,640 @@ async function lockPod(podId) {
     toast("Pod locked and volume key wiped from RAM", "ok");
   } catch (e) {
     toast(e.message || String(e), "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 9d. Encrypted Workspace Export (.7z) & WebAuthn PRF (.7z.fido) archives
+// ---------------------------------------------------------------------------
+
+const RFIDO7Z_MAGIC = new Uint8Array([0x52, 0x46, 0x49, 0x44, 0x4f, 0x37, 0x5a, 0x01]); // "RFIDO7Z\x01"
+const FIDO7Z_CHUNK_SIZE = 1048576; // 1 MiB
+
+function fido7zConcat(parts) {
+  let total = 0;
+  for (const p of parts) total += p.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+function fido7zHeaderLen(u8) {
+  return ((u8[8] << 24) | (u8[9] << 16) | (u8[10] << 8) | u8[11]) >>> 0;
+}
+
+function normalizeUserVerification(uv) {
+  const s = String(uv || "").trim().toLowerCase();
+  if (s === "required") return "required";
+  if (s === "discouraged") return "discouraged";
+  return "preferred";
+}
+
+// Mirrors the backend BuildAssertionOptions UV negotiation exactly: honor a
+// non-"preferred" policy only when every allowed credential shares it.
+function fido7zUvPolicy(creds) {
+  let uv = "preferred";
+  if (creds && creds.length > 0) {
+    const first = normalizeUserVerification(creds[0].user_verification);
+    let same = true;
+    for (let i = 1; i < creds.length; i++) {
+      if (normalizeUserVerification(creds[i].user_verification) !== first) {
+        same = false;
+        break;
+      }
+    }
+    if (same) uv = first;
+  }
+  return uv;
+}
+
+function buildNonce(noncePrefix, chunkIndex, isFinal) {
+  const nonce = new Uint8Array(12);
+  nonce.set(noncePrefix, 0); // bytes 0..6
+  nonce[7] = (chunkIndex >>> 24) & 0xff;
+  nonce[8] = (chunkIndex >>> 16) & 0xff;
+  nonce[9] = (chunkIndex >>> 8) & 0xff;
+  nonce[10] = chunkIndex & 0xff;
+  nonce[11] = isFinal ? 1 : 0;
+  return nonce;
+}
+
+async function deriveFido7zKey(prfBytes, header, usage) {
+  if (!prfBytes || prfBytes.byteLength < 32) {
+    throw new Error("Invalid WebAuthn PRF output (expected at least 32 bytes).");
+  }
+  const salt = b64UrlToBuf(header.hkdf_salt);
+  if (salt.byteLength < 16) {
+    throw new Error("Invalid .7z.fido HKDF salt.");
+  }
+  const ikm = await crypto.subtle.importKey("raw", prfBytes, "HKDF", false, ["deriveKey"]);
+  prfBytes.fill(0);
+  const info = new TextEncoder().encode("ratchet-fido-7z-v1:" + header.rp_id + ":" + header.credential_id);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt, info },
+    ikm,
+    { name: "AES-GCM", length: 256 },
+    false,
+    [usage]
+  );
+}
+
+function makeBufferReader(buf) {
+  let sent = false;
+  return {
+    read: async () => {
+      if (sent) return { done: true, value: undefined };
+      sent = true;
+      return { done: false, value: buf };
+    },
+  };
+}
+
+// Streams plaintext from a { read() => {done, value} } reader, AES-256-GCM
+// chunk-encrypting it into the RFIDO7Z v1 framing. `parts` returns the magic +
+// header prefix followed by every ciphertext chunk, ready for a single Blob.
+async function streamEncryptFido7z(reader, aesKey, noncePrefix, prefixAndHeader, chunkSize, onProgress) {
+  const parts = [prefixAndHeader];
+  const queue = [];
+  let queueLen = 0;
+  let chunkIndex = 0;
+  let plainTotal = 0;
+
+  async function encryptOne(data, isFinal) {
+    const iv = buildNonce(noncePrefix, chunkIndex, isFinal);
+    const ad = chunkIndex === 0 ? prefixAndHeader : new Uint8Array(0);
+    const ct = new Uint8Array(
+      await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: ad, tagLength: 128 }, aesKey, data)
+    );
+    parts.push(ct);
+    chunkIndex++;
+  }
+
+  function take(n) {
+    const out = new Uint8Array(Math.min(n, queueLen));
+    let off = 0;
+    while (off < out.byteLength) {
+      const head = queue[0];
+      const need = out.byteLength - off;
+      if (head.byteLength <= need) {
+        out.set(head, off);
+        off += head.byteLength;
+        queueLen -= head.byteLength;
+        queue.shift();
+      } else {
+        out.set(head.subarray(0, need), off);
+        queue[0] = head.subarray(need);
+        queueLen -= need;
+        off = out.byteLength;
+      }
+    }
+    return out;
+  }
+
+  let done = false;
+  while (!done) {
+    const rd = await reader.read();
+    if (rd.value && rd.value.byteLength) {
+      queue.push(rd.value);
+      queueLen += rd.value.byteLength;
+    }
+    done = rd.done;
+    // Emit a non-final chunk only when STRICTLY more than one chunk is buffered,
+    // so at least one byte is guaranteed to follow in the stream.
+    while (queueLen > chunkSize) {
+      const chunk = take(chunkSize);
+      await encryptOne(chunk, false);
+      plainTotal += chunk.byteLength;
+      if (onProgress) onProgress(plainTotal);
+    }
+  }
+  // Final chunk: whatever remains (0..chunkSize bytes), always emitted (even 0
+  // bytes -> a single 16-byte GCM tag).
+  const final = take(chunkSize);
+  await encryptOne(final, true);
+  plainTotal += final.byteLength;
+  if (onProgress) onProgress(plainTotal);
+
+  return parts;
+}
+
+async function parseFido7zHeader(file) {
+  const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  if (head.byteLength < 12) throw new Error("Not a .7z.fido archive (file too short).");
+  for (let i = 0; i < 8; i++) {
+    if (head[i] !== RFIDO7Z_MAGIC[i]) throw new Error("Not a .7z.fido archive (bad magic bytes).");
+  }
+  const headerLen = fido7zHeaderLen(head);
+  if (headerLen < 1 || headerLen > 65536) throw new Error("Invalid .7z.fido header length.");
+  if (12 + headerLen + 16 > file.size) throw new Error("Corrupted or truncated .7z.fido archive.");
+  const prefixAndHeader = new Uint8Array(await file.slice(0, 12 + headerLen).arrayBuffer());
+  let header;
+  try {
+    header = JSON.parse(new TextDecoder().decode(prefixAndHeader.subarray(12)));
+  } catch {
+    throw new Error("Invalid .7z.fido header JSON.");
+  }
+  if (header.v !== 1) throw new Error("Unsupported .7z.fido archive version.");
+  if (header.kdf !== "hkdf-sha256") throw new Error("Unsupported .7z.fido key derivation.");
+  if (header.aead !== "aes-256-gcm-chunked") throw new Error("Unsupported .7z.fido encryption scheme.");
+  if (!(header.chunk_size >= 1024 && header.chunk_size <= 16777216)) throw new Error("Invalid .7z.fido chunk size.");
+  if (!header.rp_id || !header.credential_id || !header.prf_salt || !header.hkdf_salt || !header.nonce_prefix) {
+    throw new Error("Incomplete .7z.fido header metadata.");
+  }
+  if (b64UrlToBuf(header.nonce_prefix).byteLength !== 7) {
+    throw new Error("Invalid .7z.fido nonce prefix length.");
+  }
+  return { header, headerLen, prefixAndHeader };
+}
+
+function sanitizeFido7zFilename(name) {
+  let base = String(name || "workspace.7z")
+    .replace(/^.*[\\/]/, "")
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .trim();
+  if (!base) base = "workspace.7z";
+  if (!/\.7z$/i.test(base)) base += ".7z";
+  return base;
+}
+
+function fido7zDomainMismatch(rpId) {
+  const host = window.location.hostname;
+  if (!rpId) return false;
+  if (rpId === host) return false;
+  if (host.length > rpId.length && host.endsWith("." + rpId)) return false;
+  return true;
+}
+
+async function exportWorkspace(pod) {
+  if (!pod) return;
+  if (pod.encrypted) {
+    if (isPodLocked(pod)) {
+      toast("Unlock this encrypted Pod before exporting its workspace");
+      openUnlockPodModal(pod.id);
+      return;
+    }
+    openExportEncryptedWorkspaceModal(pod);
+    return;
+  }
+  downloadWorkspacePlain(pod);
+}
+
+async function downloadWorkspacePlain(pod) {
+  const filename = `${pod.slug}-workspace.7z`;
+  toast(`Preparing ${pod.slug}-workspace.7z…`);
+  try {
+    const resp = await fetch(`/api/pods/${encodeURIComponent(pod.id)}/workspace/export`, { credentials: "same-origin" });
+    if (!resp.ok) {
+      let msg = `${resp.status} ${resp.statusText}`;
+      try {
+        const j = await resp.json();
+        if (j && typeof j === "object" && (j.error || j.message)) msg = j.error || j.message;
+      } catch {
+        /* not JSON */
+      }
+      toast(msg, "error");
+      return;
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Workspace exported (.7z)", "ok");
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+async function openExportEncryptedWorkspaceModal(pod) {
+  if (!pod) return;
+  let sec;
+  try {
+    sec = await api("/api/security/status");
+  } catch (e) {
+    toast(e.message || String(e), "error");
+    return;
+  }
+  const keys = (sec && sec.webauthn) || [];
+  if (!keys.length) {
+    toast("Register a WebAuthn PRF security key before exporting an encrypted archive", "error");
+    openSecurityModal();
+    return;
+  }
+  const rpId = (sec && sec.rp_id) || window.location.hostname;
+  const allowCredentials = keys.map((c) => {
+    const cred = { type: "public-key", id: b64UrlToBuf(c.credential_id) };
+    if (Array.isArray(c.transports) && c.transports.length) cred.transports = c.transports;
+    return cred;
+  });
+  const uvPolicy = fido7zUvPolicy(keys);
+
+  const body = `
+    <div class="muted small" style="margin-bottom:14px">
+      Encrypt <b>${esc(pod.slug)}-workspace.7z</b> in your browser using WebAuthn PRF (<code>hmac-secret</code>). The resulting <b>.7z.fido</b> archive is bound strictly to the single FIDO2 key you touch now.
+    </div>
+    <div class="fido-meta-grid">
+      <div><span class="k">Pod</span><span class="v">${esc(pod.display_name || pod.slug)}</span></div>
+      <div><span class="k">Archive</span><span class="v mono">${esc(pod.slug)}-workspace.7z.fido</span></div>
+      <div><span class="k">RP ID</span><span class="v mono">${esc(rpId)}</span></div>
+      <div><span class="k">Security Keys</span><span class="v">${keys.length} enrolled</span></div>
+    </div>
+    <div class="unlock-touch-card" style="margin-top:14px">
+      <div class="unlock-touch-icon">🔑</div>
+      <div id="fido7z-export-status" class="unlock-touch-status">Click below and touch your security key to encrypt &amp; download.</div>
+      <div id="fido7z-export-progress" class="fido-progress indeterminate" hidden><div class="fido-progress-bar"></div></div>
+      <div style="display:flex; gap:8px; justify-content:center; margin-top:12px; flex-wrap:wrap">
+        <button type="button" class="btn primary" id="fido7z-export-touch">🔑 Touch Security Key &amp; Export</button>
+      </div>
+    </div>`;
+
+  openModal("🔒 Export Encrypted Workspace (.7z.fido)", body, {
+    onMount: (root) => {
+      const btn = root.querySelector("#fido7z-export-touch");
+      const statusEl = root.querySelector("#fido7z-export-status");
+      const progressEl = root.querySelector("#fido7z-export-progress");
+      if (btn) {
+        btn.addEventListener("click", () => {
+          void startFido7zExportTouch(pod, { sec, rpId, allowCredentials, uvPolicy, statusEl, progressEl, btn });
+        });
+      }
+    },
+  });
+}
+
+async function startFido7zExportTouch(pod, ctx) {
+  const { sec, rpId, allowCredentials, uvPolicy, statusEl, progressEl, btn } = ctx;
+  const setStatus = (msg) => {
+    if (statusEl) statusEl.textContent = msg;
+  };
+  if (btn) btn.disabled = true;
+  if (progressEl) progressEl.hidden = false;
+  try {
+    // Random material is generated synchronously inside the click gesture; no
+    // await (and no fetch) occurs before navigator.credentials.get below, so the
+    // transient user activation survives Firefox/Safari's prompt requirements.
+    const prfSaltBytes = new Uint8Array(32);
+    const hkdfSaltBytes = new Uint8Array(32);
+    const noncePrefixBytes = new Uint8Array(7);
+    const challenge = new Uint8Array(32);
+    crypto.getRandomValues(prfSaltBytes);
+    crypto.getRandomValues(hkdfSaltBytes);
+    crypto.getRandomValues(noncePrefixBytes);
+    crypto.getRandomValues(challenge);
+
+    setStatus("Touch your blinking security key…");
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge,
+        rpId,
+        timeout: 120000,
+        userVerification: uvPolicy,
+        allowCredentials,
+        extensions: { prf: { eval: { first: prfSaltBytes } } },
+      },
+    });
+    if (!assertion) throw new Error("Security key touch was cancelled.");
+    const prf = extractPRFOutput(assertion);
+    if (!prf.output) {
+      throw new Error("Your security key did not return a WebAuthn PRF secret. Use a FIDO2 hardware key with hmac-secret / PRF support.");
+    }
+    const credIdB64Url = bufToB64Url(assertion.rawId);
+    const authData = new Uint8Array(assertion.response.authenticatorData);
+    const uvPerformed = authData.length > 32 ? (authData[32] & 0x04) !== 0 : false;
+
+    let transportsArr = [];
+    const matched = ((sec && sec.webauthn) || []).find((c) => c.credential_id === credIdB64Url);
+    if (matched && Array.isArray(matched.transports)) transportsArr = matched.transports;
+
+    const header = {
+      v: 1,
+      kdf: "hkdf-sha256",
+      aead: "aes-256-gcm-chunked",
+      chunk_size: FIDO7Z_CHUNK_SIZE,
+      rp_id: rpId,
+      credential_id: credIdB64Url,
+      transports: transportsArr,
+      user_verification: uvPolicy,
+      uv: uvPerformed,
+      prf_salt: bufToB64Url(prfSaltBytes),
+      hkdf_salt: bufToB64Url(hkdfSaltBytes),
+      nonce_prefix: bufToB64Url(noncePrefixBytes),
+      filename: `${pod.slug}-workspace.7z`,
+      created_at: new Date().toISOString(),
+    };
+
+    const headerBytes = new TextEncoder().encode(JSON.stringify(header));
+    if (headerBytes.byteLength < 1 || headerBytes.byteLength > 65536) throw new Error("Archive header is too large.");
+    const prefixAndHeader = new Uint8Array(12 + headerBytes.byteLength);
+    prefixAndHeader.set(RFIDO7Z_MAGIC, 0);
+    prefixAndHeader[8] = (headerBytes.byteLength >>> 24) & 0xff;
+    prefixAndHeader[9] = (headerBytes.byteLength >>> 16) & 0xff;
+    prefixAndHeader[10] = (headerBytes.byteLength >>> 8) & 0xff;
+    prefixAndHeader[11] = headerBytes.byteLength & 0xff;
+    prefixAndHeader.set(headerBytes, 12);
+
+    const prfBytes = b64UrlToBuf(prf.output);
+    const aesKey = await deriveFido7zKey(prfBytes, header, "encrypt");
+
+    setStatus("Compressing & encrypting… 0.0 MB");
+    const resp = await fetch(`/api/pods/${encodeURIComponent(pod.id)}/workspace/export`, { credentials: "same-origin" });
+    if (!resp.ok) {
+      let msg = `${resp.status} ${resp.statusText}`;
+      try {
+        const j = await resp.json();
+        if (j && typeof j === "object" && (j.error || j.message)) msg = j.error || j.message;
+      } catch {
+        /* not JSON */
+      }
+      throw new Error(msg);
+    }
+
+    const reader = resp.body ? resp.body.getReader() : makeBufferReader(new Uint8Array(await resp.arrayBuffer()));
+    const parts = await streamEncryptFido7z(reader, aesKey, noncePrefixBytes, prefixAndHeader, FIDO7Z_CHUNK_SIZE, (plainBytes) => {
+      setStatus(`Compressing & encrypting… ${(plainBytes / 1048576).toFixed(1)} MB`);
+    });
+
+    const blob = new Blob(parts, { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${pod.slug}-workspace.7z.fido`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Encrypted workspace exported", "ok");
+    closeModal();
+  } catch (e) {
+    const msg =
+      e && e.name === "NotAllowedError"
+        ? "Browser blocked the security key prompt — click again and touch your key promptly."
+        : e.message || String(e);
+    setStatus(msg);
+    toast(msg, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+    if (progressEl) progressEl.hidden = true;
+  }
+}
+
+async function openDecryptFidoArchiveModal(initialFile) {
+  let sec = null;
+  try {
+    sec = await api("/api/security/status");
+  } catch {
+    /* proceed without key-name lookup */
+  }
+
+  const body = `
+    <div class="muted small" style="margin-bottom:14px">
+      Decrypt a <b>.7z.fido</b> encrypted workspace archive locally in your browser. The archive is bound to the single FIDO2 key used when it was exported.
+    </div>
+    <div id="fido7z-dropzone" class="fido-dropzone" tabindex="0" role="button" aria-label="Choose a .7z.fido archive">
+      <input type="file" id="fido7z-file-input" accept=".fido,.7z.fido,application/octet-stream" hidden>
+      <div class="fido-dropzone-icon">🔓</div>
+      <div class="fido-dropzone-title">Drop a <b>.7z.fido</b> archive here</div>
+      <div class="small muted">or click to browse</div>
+    </div>
+    <div id="fido7z-meta"></div>
+    <div id="fido7z-actions" style="display:none; margin-top:14px">
+      <button type="button" class="btn primary" id="fido7z-decrypt-btn">🔑 Touch Security Key &amp; Decrypt .7z</button>
+      <div class="fido-progress"><div class="fido-progress-bar" id="fido7z-decrypt-bar"></div></div>
+      <div id="fido7z-decrypt-status" class="small muted" style="margin-top:8px"></div>
+    </div>`;
+
+  openModal("🔓 Decrypt .7z.fido Archive", body, {
+    onMount: (root) => {
+      const dz = root.querySelector("#fido7z-dropzone");
+      const input = root.querySelector("#fido7z-file-input");
+      const meta = root.querySelector("#fido7z-meta");
+      const actions = root.querySelector("#fido7z-actions");
+      const btn = root.querySelector("#fido7z-decrypt-btn");
+      const statusEl = root.querySelector("#fido7z-decrypt-status");
+      const bar = root.querySelector("#fido7z-decrypt-bar");
+      let currentFile = initialFile || null;
+      let currentParsed = null; // { header, headerLen, prefixAndHeader } cached at selection time
+
+      async function selectFile(file) {
+        currentFile = file;
+        try {
+          currentParsed = await parseFido7zHeader(file);
+          meta.innerHTML = renderFido7zMetaCard(file, currentParsed.header, sec);
+          actions.style.display = "";
+        } catch (err) {
+          currentFile = null;
+          currentParsed = null;
+          meta.innerHTML = `<div class="fido-meta-error">${esc(err.message)}</div>`;
+          actions.style.display = "none";
+        }
+      }
+
+      dz.addEventListener("click", () => input.click());
+      dz.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          input.click();
+        }
+      });
+      input.addEventListener("change", () => {
+        if (input.files && input.files[0]) void selectFile(input.files[0]);
+      });
+      dz.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        dz.classList.add("dragover");
+      });
+      dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+      dz.addEventListener("drop", (e) => {
+        e.preventDefault();
+        dz.classList.remove("dragover");
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) void selectFile(e.dataTransfer.files[0]);
+      });
+
+      btn.addEventListener("click", () => {
+        if (!currentFile || !currentParsed) return;
+        void decryptFido7zFile(currentFile, currentParsed, { statusEl, btn, bar });
+      });
+
+      if (currentFile) void selectFile(currentFile);
+    },
+  });
+}
+
+function renderFido7zMetaCard(file, header, sec) {
+  const keys = (sec && sec.webauthn) || [];
+  const matched = keys.find((k) => k.credential_id === header.credential_id);
+  const keyName = matched ? matched.name : "Not enrolled on this account";
+  const shortCred = header.credential_id ? `${header.credential_id.slice(0, 10)}…` : "—";
+  const uvLabel = header.uv ? "PIN / Biometric required" : "Hardware touch";
+  const mismatch = fido7zDomainMismatch(header.rp_id);
+  const warn = mismatch
+    ? `
+      <div class="fido-domain-warn">
+        <div style="font-weight:600">⚠ RP ID mismatch</div>
+        <div class="small">This archive was created for RP ID <code>${esc(header.rp_id)}</code>, which browsers will not serve from <code>${esc(window.location.hostname)}</code>. Decrypt it offline with the exact USB CLI:</div>
+        <div class="fido-cli">./scripts/decrypt-fido-archive.py &lt;file&gt;.7z.fido</div>
+      </div>`
+    : "";
+
+  return `
+    <div class="vault-card" style="margin-top:14px">
+      <div style="font-weight:600; margin-bottom:10px">Archive Metadata</div>
+      <div class="fido-meta-grid">
+        <div><span class="k">Archive</span><span class="v">${esc(header.filename || "workspace.7z")} <span class="muted">(${fmtBytes(file.size)})</span></span></div>
+        <div><span class="k">Created</span><span class="v">${esc(fmtDate(header.created_at))}</span></div>
+        <div><span class="k">Bound FIDO2 Key</span><span class="v">${esc(keyName)} · <span class="mono">${esc(shortCred)}</span></span></div>
+        <div><span class="k">RP ID</span><span class="v mono">${esc(header.rp_id)}</span></div>
+        <div><span class="k">Verification</span><span class="v">${esc(uvLabel)}</span></div>
+      </div>
+      ${warn}
+    </div>`;
+}
+
+async function decryptFido7zFile(file, parsed, opts = {}) {
+  const { statusEl, btn, bar } = opts;
+  const setStatus = (msg) => {
+    if (statusEl) statusEl.textContent = msg;
+  };
+  const setProgress = (pct) => {
+    if (bar) bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  };
+  if (btn) btn.disabled = true;
+  try {
+    // Header was parsed at file-selection time so nothing awaits before the
+    // security-key gesture below.
+    const { header, headerLen, prefixAndHeader } = parsed;
+
+    const challenge = new Uint8Array(32);
+    crypto.getRandomValues(challenge);
+
+    const allowCred = { type: "public-key", id: b64UrlToBuf(header.credential_id) };
+    if (Array.isArray(header.transports) && header.transports.length) allowCred.transports = header.transports;
+
+    setStatus("Touch the FIDO2 security key used to encrypt this archive…");
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge,
+        rpId: header.rp_id,
+        timeout: 120000,
+        userVerification: header.uv ? "required" : header.user_verification || "preferred",
+        allowCredentials: [allowCred],
+        extensions: { prf: { eval: { first: b64UrlToBuf(header.prf_salt) } } },
+      },
+    });
+    if (!assertion) throw new Error("Security key touch was cancelled.");
+    const prf = extractPRFOutput(assertion);
+    if (!prf.output) {
+      throw new Error("Your security key did not return a WebAuthn PRF secret. Use a FIDO2 hardware key with hmac-secret / PRF support.");
+    }
+
+    const prfBytes = b64UrlToBuf(prf.output);
+    const aesKey = await deriveFido7zKey(prfBytes, header, "decrypt");
+
+    const noncePrefix = b64UrlToBuf(header.nonce_prefix);
+    const chunkSize = header.chunk_size;
+    const plainParts = [];
+    const startOffset = 12 + headerLen;
+    const totalCipher = file.size - startOffset;
+    let offset = startOffset;
+    let chunkIndex = 0;
+    let rem = file.size - offset;
+    let plainTotal = 0;
+
+    setProgress(0);
+    setStatus("Decrypting… 0 B");
+    while (rem > 0) {
+      let take;
+      let isFinal;
+      if (rem > chunkSize + 16) {
+        take = chunkSize + 16;
+        isFinal = false;
+      } else if (rem >= 16) {
+        take = rem;
+        isFinal = true;
+      } else {
+        throw new Error("Corrupted or truncated .7z.fido archive.");
+      }
+      const encSlice = new Uint8Array(await file.slice(offset, offset + take).arrayBuffer());
+      const iv = buildNonce(noncePrefix, chunkIndex, isFinal);
+      const ad = chunkIndex === 0 ? prefixAndHeader : new Uint8Array(0);
+      let pt;
+      try {
+        pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: ad, tagLength: 128 }, aesKey, encSlice);
+      } catch (err) {
+        throw new Error("Decryption failed — make sure you touched the exact FIDO2 security key used to encrypt this archive.");
+      }
+      plainParts.push(new Uint8Array(pt));
+      plainTotal += pt.byteLength;
+      offset += take;
+      rem -= take;
+      chunkIndex++;
+      if (totalCipher > 0) setProgress(((offset - startOffset) / totalCipher) * 100);
+      setStatus(`Decrypting… ${fmtBytes(plainTotal)}`);
+    }
+
+    const filename = sanitizeFido7zFilename(header.filename || file.name.replace(/\.fido$/i, "") || "workspace.7z");
+    const blob = new Blob(plainParts, { type: "application/x-7z-compressed" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Workspace archive decrypted (.7z)", "ok");
+    closeModal();
+  } catch (e) {
+    const msg =
+      e && e.name === "NotAllowedError"
+        ? "Browser blocked the security key prompt — click again and touch your key promptly."
+        : e.message || String(e);
+    setStatus(msg);
+    toast(msg, "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -6021,6 +6676,7 @@ function renderWorkspacePane(pod, ws) {
       <div class="ws-breadcrumbs">
         <div class="ws-crumbs">${renderBreadcrumbs(ws)}</div>
         <div class="ws-header-actions">
+          <button type="button" class="btn small ghost" data-action="ws-export" data-pod-id="${escAttr(pod.id)}" title="${pod.encrypted ? "Export encrypted workspace (.7z.fido)" : "Export workspace (.7z)"}">${pod.encrypted ? "🔒 .7z" : "⬇ .7z"}</button>
           <button type="button" class="btn small ghost" data-action="ws-refresh" title="Refresh">↻</button>
           <button type="button" class="btn small ghost ws-close-wide" data-action="toggle-files-pane" title="Close Files pane">×</button>
         </div>
@@ -6587,6 +7243,19 @@ document.addEventListener("click", (e) => {
       break;
     case "open-security":
       openSecurityModal();
+      break;
+    case "ws-export": {
+      const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
+      if (pod) void exportWorkspace(pod);
+      break;
+    }
+    case "pod-export-workspace": {
+      const pod = state.pods.find((x) => x.id === el.dataset.podId);
+      if (pod) void exportWorkspace(pod);
+      break;
+    }
+    case "open-decrypt-archive":
+      void openDecryptFidoArchiveModal();
       break;
     case "open-unlock-pod":
       openUnlockPodModal(el.dataset.podId);

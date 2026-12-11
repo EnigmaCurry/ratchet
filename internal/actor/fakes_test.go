@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -762,6 +763,9 @@ func (f *fakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, rem
 	return nil
 }
 func (f *fakeSandbox) RenameBotWorkspace(ctx context.Context, pod model.Pod, oldName, newName string) error {
+	return nil
+}
+func (f *fakeSandbox) ExportWorkspace7z(ctx context.Context, pod model.Pod, dst io.Writer) error {
 	return nil
 }
 func (f *fakeSandbox) BeginTurn(podID string) {

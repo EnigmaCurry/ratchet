@@ -78,6 +78,9 @@ type fakeDocker struct {
 
 	bootstrapRan map[string]bool
 
+	sevenzOutput  []byte
+	sevenzMissing bool
+
 	nextCID int
 	nextEID int
 	nextPID int
@@ -106,6 +109,8 @@ func newFakeDocker() *fakeDocker {
 		executable:   map[string]bool{},
 		bootstrapRan: map[string]bool{},
 		nextPID:      10,
+
+		sevenzOutput: []byte("fake-7z-archive"),
 
 		statsCPUTotal:  1_000_000_000,
 		statsCPUSys:    10_000_000_000,
@@ -788,6 +793,16 @@ var killNegPIDRe = regexp.MustCompile(`-[0-9]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
+	if strings.Contains(script, "export-$$.7z") {
+		f.mu.Lock()
+		missing := f.sevenzMissing
+		out := append([]byte(nil), f.sevenzOutput...)
+		f.mu.Unlock()
+		if missing {
+			return "", "7zip (7zz/7z) is not installed in this Pod container", 45
+		}
+		return string(out), "", 0
+	}
 	if strings.Contains(script, "gocryptfs -q") {
 		key := strings.TrimSpace(string(stdin))
 		if key == "" {
@@ -2048,6 +2063,58 @@ func TestEncryptedPodGocryptfsBootReapAndLock(t *testing.T) {
 	st, _ = m.PodStatus(ctx, pod)
 	if st.State != "locked" || !st.Locked {
 		t.Fatalf("expected locked after keyring wipe, got %+v", st)
+	}
+}
+
+func TestExportWorkspace7z(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	kr := &fakeKeyring{deks: map[string][]byte{}}
+	m.SetKeyring(kr)
+	ctx := context.Background()
+
+	// 1. Locked encrypted Pod returns ErrPodLocked without booting a container.
+	pod := testPod("secret")
+	pod.Encrypted = true
+	if err := m.ExportWorkspace7z(ctx, pod, io.Discard); err != model.ErrPodLocked {
+		t.Fatalf("expected ErrPodLocked, got %v", err)
+	}
+	f.mu.Lock()
+	_, booted := f.containers["ratchet-pod-secret"]
+	f.mu.Unlock()
+	if booted {
+		t.Fatal("locked encrypted Pod must not boot a container")
+	}
+
+	// 2. Unlocked encrypted Pod exports the .7z payload bytes to dst.
+	kr.mu.Lock()
+	kr.deks[pod.ID] = bytes.Repeat([]byte{0xcd}, 32)
+	kr.mu.Unlock()
+
+	want := []byte{0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c}
+	f.mu.Lock()
+	f.sevenzOutput = append([]byte(nil), want...)
+	f.sevenzMissing = false
+	f.mu.Unlock()
+
+	var dst bytes.Buffer
+	if err := m.ExportWorkspace7z(ctx, pod, &dst); err != nil {
+		t.Fatalf("ExportWorkspace7z unlocked: %v", err)
+	}
+	if !bytes.Equal(dst.Bytes(), want) {
+		t.Fatalf("dst = %v, want %v", dst.Bytes(), want)
+	}
+
+	// 3. Missing 7zip -> exit 45 error and 0 bytes written to dst.
+	f.mu.Lock()
+	f.sevenzMissing = true
+	f.mu.Unlock()
+	dst.Reset()
+	err := m.ExportWorkspace7z(ctx, pod, &dst)
+	if err == nil || !strings.Contains(err.Error(), "exit 45") {
+		t.Fatalf("expected exit 45 error, got %v", err)
+	}
+	if dst.Len() != 0 {
+		t.Fatalf("expected 0 bytes written when 7zip is missing, got %d", dst.Len())
 	}
 }
 

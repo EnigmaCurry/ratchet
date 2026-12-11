@@ -2,6 +2,7 @@ package skills
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -572,6 +573,9 @@ func (s *fakeSandbox) RemovePodResources(ctx context.Context, pod model.Pod, rem
 	return nil
 }
 func (s *fakeSandbox) RenameBotWorkspace(ctx context.Context, pod model.Pod, oldName, newName string) error {
+	return nil
+}
+func (s *fakeSandbox) ExportWorkspace7z(ctx context.Context, pod model.Pod, dst io.Writer) error {
 	return nil
 }
 func (s *fakeSandbox) BeginTurn(podID string)                           {}

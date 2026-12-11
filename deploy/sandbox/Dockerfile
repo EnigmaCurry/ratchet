@@ -30,6 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         tmux \
         procps \
         jq \
+        7zip \
         ripgrep \
         fd-find \
         curl \

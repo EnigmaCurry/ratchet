@@ -632,9 +632,30 @@ func (c *DockerClient) InspectExec(ctx context.Context, execID string) (*ExecIns
 // demultiplexes the Docker 8-byte framed stream into stdout/stderr. It returns
 // the process exit code obtained from a follow-up exec inspect.
 func (c *DockerClient) StartExecAttached(ctx context.Context, execID string, stdin io.Reader) (stdout, stderr []byte, exitCode int, err error) {
+	var stdoutBuf, stderrBuf bytes.Buffer
+	code, err := c.StartExecStream(ctx, execID, stdin, &stdoutBuf, &stderrBuf)
+	if err != nil {
+		return stdoutBuf.Bytes(), stderrBuf.Bytes(), 0, err
+	}
+	return stdoutBuf.Bytes(), stderrBuf.Bytes(), code, nil
+}
+
+// StartExecStream starts an exec attached and streams its demultiplexed stdout
+// and stderr directly into the provided writers (nil writers discard output).
+// It returns the process exit code from a follow-up exec inspect. A watcher
+// goroutine closes the hijacked connection if ctx is cancelled while demuxStream
+// is blocked, so cancelled HTTP requests abort in-flight exports cleanly.
+func (c *DockerClient) StartExecStream(ctx context.Context, execID string, stdin io.Reader, stdout, stderr io.Writer) (exitCode int, err error) {
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+
 	conn, err := c.dial(ctx)
 	if err != nil {
-		return nil, nil, 0, err
+		return 0, err
 	}
 	defer conn.Close()
 
@@ -643,25 +664,25 @@ func (c *DockerClient) StartExecAttached(ctx context.Context, execID string, std
 
 	bw := bufio.NewWriter(conn)
 	if _, err := fmt.Fprintf(bw, "POST %s HTTP/1.1\r\nHost: %s\r\n", path, c.host); err != nil {
-		return nil, nil, 0, err
+		return 0, err
 	}
 	bw.WriteString("Content-Type: application/json\r\n")
 	bw.WriteString("Connection: Upgrade\r\n")
 	bw.WriteString("Upgrade: tcp\r\n")
 	if _, err := fmt.Fprintf(bw, "Content-Length: %d\r\n\r\n", len(body)); err != nil {
-		return nil, nil, 0, err
+		return 0, err
 	}
 	if _, err := bw.Write(body); err != nil {
-		return nil, nil, 0, err
+		return 0, err
 	}
 	if err := bw.Flush(); err != nil {
-		return nil, nil, 0, err
+		return 0, err
 	}
 
 	br := bufio.NewReader(conn)
 	status, header, err := readResponseHeader(br)
 	if err != nil {
-		return nil, nil, 0, err
+		return 0, err
 	}
 	if status != http.StatusSwitchingProtocols && status != http.StatusOK {
 		var msg []byte
@@ -671,13 +692,23 @@ func (c *DockerClient) StartExecAttached(ctx context.Context, execID string, std
 				_, _ = io.ReadFull(br, msg)
 			}
 		}
-		return nil, nil, 0, &DockerError{Status: status, Message: strings.TrimSpace(string(msg))}
+		return 0, &DockerError{Status: status, Message: strings.TrimSpace(string(msg))}
 	}
 
-	var stdoutBuf, stderrBuf bytes.Buffer
 	readDone := make(chan error, 1)
 	go func() {
-		readDone <- demuxStream(br, &stdoutBuf, &stderrBuf)
+		readDone <- demuxStream(br, stdout, stderr)
+	}()
+
+	// Abort the in-flight demux cleanly if the request context is cancelled
+	// while demuxStream is blocked reading the hijacked connection.
+	watcherDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-watcherDone:
+		}
 	}()
 
 	if stdin != nil {
@@ -689,15 +720,18 @@ func (c *DockerClient) StartExecAttached(ctx context.Context, execID string, std
 		}
 	}
 
-	if err := <-readDone; err != nil && !errors.Is(err, io.EOF) {
-		return stdoutBuf.Bytes(), stderrBuf.Bytes(), 0, err
+	readErr := <-readDone
+	close(watcherDone)
+
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return 0, readErr
 	}
 
 	insp, err := c.InspectExec(ctx, execID)
 	if err != nil {
-		return stdoutBuf.Bytes(), stderrBuf.Bytes(), 0, err
+		return 0, err
 	}
-	return stdoutBuf.Bytes(), stderrBuf.Bytes(), insp.ExitCode, nil
+	return insp.ExitCode, nil
 }
 
 // readResponseHeader parses an HTTP/1.x status line and headers.

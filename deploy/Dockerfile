@@ -33,7 +33,7 @@ RUN go build -trimpath -ldflags="-s -w" -o /out/ratchet ./cmd/ratchet
 # openssh-client: ssh:// Docker hosts and git+ssh skill sources.
 # ---------------------------------------------------------------------------
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates git openssh-client tini \
+RUN apk add --no-cache ca-certificates git openssh-client tini 7zip \
     && addgroup -S ratchet \
     && adduser -S -G ratchet ratchet \
     && mkdir -p /data \

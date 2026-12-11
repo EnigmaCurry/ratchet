@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -1079,6 +1080,93 @@ func (m *SandboxManager) ReadWorkspaceFile(ctx context.Context, pod model.Pod, p
 		TotalSize: size,
 		Truncated: size > int64(len(data)),
 	}, nil
+}
+
+// exportWorkspace7zScript archives the Pod's /workspace into a single .7z file.
+// 7z cannot stream to stdout with -so (the 7z format seeks back to offset 0 to
+// write its 32-byte Start Header), so the archive is written to a temp file
+// INSIDE /workspace/.ratchet (within the encrypted gocryptfs mount for encrypted
+// Pods) and then `cat` to stdout only after the archive is fully written. This
+// guarantees 0 bytes reach dst when 7zip is missing (exit 45) or fails (exit 46).
+const exportWorkspace7zScript = `set -eu
+if command -v 7zz >/dev/null 2>&1; then
+  SEVENZ=7zz
+elif command -v 7z >/dev/null 2>&1; then
+  SEVENZ=7z
+else
+  echo "7zip (7zz/7z) is not installed in this Pod container; restart the Pod VM or rebuild the sandbox image" >&2
+  exit 45
+fi
+mkdir -p /workspace/.ratchet
+find /workspace/.ratchet -maxdepth 1 -name 'export-*.7z' -mmin +60 -delete 2>/dev/null || true
+tmp="/workspace/.ratchet/export-$$.7z"
+trap 'rm -f "$tmp"' EXIT INT TERM
+cd /workspace
+rc=0
+"$SEVENZ" a -t7z -mx=5 -snl -bd -bb0 -y "$tmp" . -x'!.ratchet' -xr'!*.ratchet-tmp-*' >/dev/null 2>&1 || rc=$?
+if [ "$rc" -gt 1 ] || [ ! -s "$tmp" ]; then
+  echo "7z archive creation failed (exit $rc)" >&2
+  exit 46
+fi
+cat "$tmp"
+`
+
+// cappedBuffer is a small io.Writer that keeps at most `cap` bytes of stderr.
+type cappedBuffer struct {
+	buf bytes.Buffer
+	cap int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if c.buf.Len() < c.cap {
+		remaining := c.cap - c.buf.Len()
+		if len(p) > remaining {
+			p = p[:remaining]
+		}
+		_, _ = c.buf.Write(p)
+	}
+	return n, nil
+}
+
+func (c *cappedBuffer) String() string { return c.buf.String() }
+
+// ExportWorkspace7z streams a `.7z` archive of the Pod's /workspace into dst.
+// Locked encrypted Pods return ErrPodLocked without booting a container. The
+// container ID is resolved under the per-pod lock but the lock is released
+// before the long-running StartExecStream call.
+func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, dst io.Writer) error {
+	if dst == nil {
+		dst = io.Discard
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	ps.pod = pod
+	containerID, err := m.ensureLocked(ctx, ps, pod)
+	ps.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"sh", "-c", exportWorkspace7zScript},
+	})
+	if err != nil {
+		return err
+	}
+
+	stderr := &cappedBuffer{cap: 8 << 10}
+	code, err := m.docker.StartExecStream(ctx, execID, nil, dst, stderr)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		msg := strings.TrimSpace(stderr.String())
+		return fmt.Errorf("sandbox: 7z export failed (exit %d): %s", code, msg)
+	}
+	return nil
 }
 
 // WriteFile writes content under /workspace, streaming it over exec stdin.

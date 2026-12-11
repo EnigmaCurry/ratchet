@@ -1649,7 +1649,107 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   border-color: rgba(227, 179, 65, 0.35);
 }
 
+/* ------------------------------------------- encrypted workspace archives */
+.fido-dropzone {
+  padding: 26px 18px;
+  border: 2px dashed var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-2);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.fido-dropzone:hover,
+.fido-dropzone.dragover {
+  border-color: var(--accent);
+  background: var(--bg-3);
+}
+.fido-dropzone:focus-visible {
+  outline: 2px solid var(--accent-soft);
+  outline-offset: 2px;
+}
+.fido-dropzone-icon {
+  font-size: 28px;
+  margin-bottom: 6px;
+}
+.fido-dropzone-title {
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.fido-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 10px 14px;
+}
+.fido-meta-grid .k {
+  display: block;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  margin-bottom: 2px;
+}
+.fido-meta-grid .v {
+  font-size: 13px;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.fido-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  margin-top: 10px;
+}
+.fido-progress[hidden] { display: none; }
+.fido-progress-bar {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--accent), var(--cyan));
+  transition: width 0.2s ease;
+}
+.fido-progress.indeterminate .fido-progress-bar {
+  width: 40%;
+  animation: fido-indeterminate 1.2s ease-in-out infinite;
+}
+
+.fido-domain-warn {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(227, 179, 65, 0.5);
+  background: rgba(227, 179, 65, 0.1);
+  color: var(--text);
+}
+.fido-cli {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-0);
+  border: 1px solid var(--border-strong);
+  font-family: var(--mono);
+  font-size: 12px;
+  user-select: all;
+}
+.fido-meta-error {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(248, 81, 73, 0.5);
+  background: rgba(248, 81, 73, 0.1);
+  color: #ff9c96;
+  font-size: 13px;
+}
+
 /* -------------------------------------------------------------- animations */
+@keyframes fido-indeterminate {
+  0% { margin-left: -40%; }
+  100% { margin-left: 100%; }
+}
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
 @keyframes spin { to { transform: rotate(360deg); } }

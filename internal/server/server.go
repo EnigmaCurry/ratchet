@@ -139,6 +139,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}/files", s.handleGetPodFile)
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/list", s.handleListWorkspace)
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/view", s.handleViewWorkspaceFile)
+	authed.HandleFunc("GET /api/pods/{podID}/workspace/export", s.handleExportWorkspace)
 	authed.HandleFunc("POST /api/pods/{podID}/media", s.handleUploadMedia)
 	authed.HandleFunc("GET /api/pods/{podID}/media/{filename}", s.handleGetMedia)
 
@@ -1331,6 +1332,100 @@ func (s *Server) handleViewWorkspaceFile(w http.ResponseWriter, r *http.Request)
 		resp.Content = ""
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// lazyArchiveResponseWriter defers committing the HTTP status + download
+// headers until the first non-empty Write, so a sandbox error that writes zero
+// bytes can still be answered with a clean JSON error status (rather than a
+// committed 200 OK). It is used for the streaming .7z workspace export.
+type lazyArchiveResponseWriter struct {
+	http.ResponseWriter
+	filename    string
+	wroteHeader bool
+}
+
+func (lw *lazyArchiveResponseWriter) setHeaders() {
+	h := lw.ResponseWriter.Header()
+	h.Set("Content-Type", "application/x-7z-compressed")
+	h.Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, lw.filename))
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "no-store")
+}
+
+func (lw *lazyArchiveResponseWriter) WriteHeader(status int) {
+	if lw.wroteHeader {
+		return
+	}
+	lw.wroteHeader = true
+	lw.setHeaders()
+	lw.ResponseWriter.WriteHeader(status)
+}
+
+func (lw *lazyArchiveResponseWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if !lw.wroteHeader {
+		lw.WriteHeader(http.StatusOK)
+	}
+	return lw.ResponseWriter.Write(p)
+}
+
+// handleExportWorkspace streams a `.7z` archive of a Pod's /workspace. For
+// encrypted Pods the browser wraps the stream into a `.7z.fido` archive using
+// the WebAuthn PRF `rpId` from /api/security/status.
+func (s *Server) handleExportWorkspace(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	if pod.Encrypted && s.deps.Vault != nil {
+		locked, _ := s.deps.Vault.PodLockState(pod)
+		if locked {
+			writeError(w, http.StatusLocked, model.ErrPodLocked.Error())
+			return
+		}
+		s.deps.Vault.TouchPod(pod.ID)
+	}
+
+	if s.deps.Sandbox == nil {
+		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
+		return
+	}
+
+	slug := strings.TrimSpace(pod.Slug)
+	if slug == "" {
+		slug = "pod"
+	}
+	filename := slug + "-workspace.7z"
+	lw := &lazyArchiveResponseWriter{ResponseWriter: w, filename: filename}
+
+	err = s.deps.Sandbox.ExportWorkspace7z(r.Context(), pod, lw)
+	if pod.Encrypted && s.deps.Vault != nil {
+		s.deps.Vault.TouchPod(pod.ID)
+	}
+	if err != nil {
+		if !lw.wroteHeader {
+			s.writeStoreError(w, err)
+			return
+		}
+		if s.deps.Logs != nil {
+			s.deps.Logs.Record(model.LogEntry{
+				Level:   "error",
+				Source:  "export",
+				Message: "Workspace export failed mid-stream",
+				Details: err.Error(),
+			})
+		} else {
+			log.Printf("ratchet [ERROR] export: %s", err)
+		}
+		return
+	}
+	if !lw.wroteHeader {
+		lw.WriteHeader(http.StatusOK)
+	}
 }
 
 func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {

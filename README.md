@@ -61,3 +61,37 @@ See [deploy/docker-compose.yml](deploy/docker-compose.yml) for the full stack (`
 ```bash
 just test
 ```
+
+## Workspace Export & Offline FIDO2 Decryption
+
+Every Pod's `/workspace` can be downloaded as a `.7z` archive from the Web UI (or
+`GET /api/pods/{podID}/workspace/export`). The sandbox images ship `7zip`
+(`7zz`/`7z`), and the export is streamed straight from inside the container so it
+never touches the Control Plane disk.
+
+- **Plain Pods** export a normal `application/x-7z-compressed` `.7z` file
+  (`<slug>-workspace.7z`).
+- **Encrypted Pods** require the workspace to be unlocked (the endpoint returns
+  `423 Locked` otherwise). The browser fetches the authoritative WebAuthn `rp_id`
+  from `GET /api/security/status`, then wraps the `.7z` stream into a
+  `.7z.fido` archive client-side using the `RFIDO7Z\x01` v1 format: a JSON header
+  (`rp_id`, `credential_id`, WebAuthn PRF `prf_salt`, HKDF salt, nonce prefix,
+  chunk size) followed by chunked AES-256-GCM ciphertext keyed by the hardware
+  key's WebAuthn PRF (`hmac-secret`) output. Decryption happens entirely in the
+  browser; the server never sees the archive plaintext.
+- **Offline disaster recovery**: when no Ratchet server or browser domain exists,
+  decrypt a `.7z.fido` archive with your FIDO2 security key over USB:
+
+  ```bash
+  pip install fido2 cryptography
+  ./scripts/decrypt-fido-archive.py workspace.7z.fido -o workspace.7z
+
+  # Print the parsed public header without any dependencies:
+  ./scripts/decrypt-fido-archive.py workspace.7z.fido --inspect
+  ```
+
+  The CLI enumerates USB/HID CTAP2 keys, prompts for a FIDO2 PIN only when the
+  archive's `uv` flag is set, runs the `hmac-secret` assertion for the archived
+  `rp_id` + credential, derives the AES-256 key, and atomically writes the
+  recovered `.7z` archive. `--prf-output-b64` supplies the 32-byte PRF output
+  directly for automated tests.

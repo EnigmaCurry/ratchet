@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -165,6 +166,9 @@ func (m *memSandbox) RenameBotWorkspace(_ context.Context, pod model.Pod, oldNam
 			m.files[newKey] = v
 		}
 	}
+	return nil
+}
+func (m *memSandbox) ExportWorkspace7z(_ context.Context, pod model.Pod, dst io.Writer) error {
 	return nil
 }
 func (m *memSandbox) BeginTurn(string)                              {}

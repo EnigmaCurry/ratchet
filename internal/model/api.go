@@ -133,6 +133,7 @@ type TranscribeResponse struct {
 // SecurityStatusResponse is returned by GET /api/security/status.
 type SecurityStatusResponse struct {
 	User              string               `json:"user"`
+	RPID              string               `json:"rp_id,omitempty"`
 	VaultInitialized  bool                 `json:"vault_initialized"`
 	HasUnlockFactors  bool                 `json:"has_unlock_factors"`
 	WebAuthn          []WebAuthnCredential `json:"webauthn"`
