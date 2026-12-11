@@ -82,8 +82,33 @@ const DRAW_TOOLS = [
 const MERMAID_ERROR_SENTINEL = "__mermaid_error__";
 let mermaidSeq = 0;
 
-// Narrow viewport (window / phone) media query for the responsive Chat ⇄ Files layout.
-const NARROW_WORKSPACE_MQ = window.matchMedia("(max-width: 1080px)");
+// Minimum horizontal space inside .shell (after accounting for the left Pods
+// sidebar when expanded) required to keep Chat and the /workspace File Browser
+// side-by-side without squashing the chat log (~860px chat + ~320px files).
+const MIN_SIDE_BY_SIDE_SHELL_PX = 1180;
+let lastNarrowWorkspace = null;
+
+function isNarrowWorkspace() {
+  const w = window.innerWidth || document.documentElement.clientWidth || 0;
+  if (w <= 640) return true;
+  const sidebarW = sidebarCollapsed() ? 0 : (w <= 860 ? 230 : 288);
+  return w - sidebarW < MIN_SIDE_BY_SIDE_SHELL_PX;
+}
+
+function syncResponsiveWorkspaceMode() {
+  const narrow = isNarrowWorkspace();
+  if (lastNarrowWorkspace === narrow) return;
+  const wasWide = lastNarrowWorkspace === false;
+  lastNarrowWorkspace = narrow;
+  // When crossing from wide side-by-side down into single-pane mode, hide the
+  // file browser so the chat log stays visible and unsquashed.
+  if (narrow && wasWide) {
+    state.mobileActivePane = "chat";
+  }
+  applyWorkspaceLayout();
+  syncWorkspacePane();
+  if (selectedBot()) updateThreadHead(selectedBot());
+}
 
 const state = {
   me: null,
@@ -895,6 +920,7 @@ function setSidebarCollapsed(v) {
   localStorage.setItem("ratchet.sidebar", v ? "collapsed" : "open");
   document.body.classList.toggle("sidebar-collapsed", v);
   renderHeader();
+  if (lastNarrowWorkspace !== null) syncResponsiveWorkspaceMode();
 }
 function toggleSidebar() {
   setSidebarCollapsed(!sidebarCollapsed());
@@ -1699,8 +1725,8 @@ function renderThreadHead(bot, s, isActive) {
         ${modelFull ? `<span class="model-tag" title="${escAttr(modelFull)}">${esc(shortModel(modelFull))}</span>` : ""}
       </div>
       <div class="thread-actions">
-        ${!NARROW_WORKSPACE_MQ.matches ? `<button class="btn small ghost ${state.filesPaneOpen ? "active" : ""}" data-action="toggle-files-pane" title="${state.filesPaneOpen ? "Hide Files pane" : "Show Files pane"}">📁 Files</button>` : ""}
-        ${NARROW_WORKSPACE_MQ.matches ? renderPaneSwitcher() : ""}
+        ${!isNarrowWorkspace() ? `<button class="btn small ghost ${state.filesPaneOpen ? "active" : ""}" data-action="toggle-files-pane" title="${state.filesPaneOpen ? "Hide Files pane" : "Show Files pane"}">📁 Files</button>` : ""}
+        ${isNarrowWorkspace() ? renderPaneSwitcher() : ""}
         <button class="btn small ghost" data-action="schedules" data-bot-id="${escAttr(bot.id)}">Schedules</button>
         <button class="btn small ghost" data-action="compact" data-bot-id="${escAttr(bot.id)}" ${isActive ? "disabled" : ""}>${s === "compacting" ? "Compacting…" : "Compact"}</button>
         ${isActive ? `<button class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : ""}
@@ -5814,7 +5840,7 @@ function fileIcon(name) {
 function applyWorkspaceLayout() {
   const pane = $("#workspace-pane");
   const main = $("#main");
-  const narrow = NARROW_WORKSPACE_MQ.matches;
+  const narrow = isNarrowWorkspace();
   const pod = selectedPod();
   let showPane = false;
   if (pod) showPane = narrow ? state.mobileActivePane === "files" : state.filesPaneOpen;
@@ -6073,7 +6099,7 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
   const p = String(targetPath || "/workspace");
   state.filesPaneOpen = true;
   persistFilesPaneOpen();
-  if (NARROW_WORKSPACE_MQ.matches && opts.reveal) {
+  if (isNarrowWorkspace() && opts.reveal) {
     state.mobileActivePane = "files";
     state.unreadShownFile = false;
   }
@@ -6159,7 +6185,7 @@ function handleShowFileEvent(ev) {
     // Store for this Pod without hijacking the currently-viewed Pod.
     const ws = getWsState(podId);
     ws.pendingTarget = { path, startLine: p.start_line || 0, endLine: p.end_line || 0, isDir: Boolean(p.is_dir) };
-    if (NARROW_WORKSPACE_MQ.matches && state.mobileActivePane === "chat") {
+    if (isNarrowWorkspace() && state.mobileActivePane === "chat") {
       state.unreadShownFile = true;
       if (selectedBot()) updateThreadHead(selectedBot());
     }
@@ -6998,12 +7024,9 @@ async function init() {
   }
   setSidebarCollapsed(sidebarCollapsed());
   state.filesPaneOpen = filesPaneOpenInitial();
-  state.mobileActivePane = NARROW_WORKSPACE_MQ.matches ? "chat" : "chat";
-  NARROW_WORKSPACE_MQ.addEventListener("change", () => {
-    applyWorkspaceLayout();
-    syncWorkspacePane();
-    if (selectedBot()) updateThreadHead(selectedBot());
-  });
+  lastNarrowWorkspace = isNarrowWorkspace();
+  state.mobileActivePane = "chat";
+  window.addEventListener("resize", syncResponsiveWorkspaceMode);
   configureMarkdown();
   configureMermaid();
   renderAll();

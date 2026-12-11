@@ -45,6 +45,79 @@ main() {
     REF_ETAG=""
     REMOTE_SHA=""
     LAST_DEPLOYED_SHA=""
+    LAST_DEPLOYED_EPOCH="${SYNC_PREV_DEPLOY_EPOCH:-}"
+    LAST_DEPLOYED_AT=""
+    STATUS_LINE_ACTIVE=0
+
+    is_tty() {
+        [ -t 1 ] || [ "${SYNC_FORCE_TTY:-0}" = "1" ]
+    }
+
+    now_timestamp() {
+        date '+%Y-%m-%d %H:%M:%S %Z'
+    }
+
+    format_elapsed() {
+        local s="${1:-0}"
+        if [ "$s" -lt 0 ]; then s=0; fi
+        if [ "$s" -lt 60 ]; then
+            printf '%ds' "$s"
+        elif [ "$s" -lt 3600 ]; then
+            printf '%dm %02ds' "$((s / 60))" "$((s % 60))"
+        elif [ "$s" -lt 86400 ]; then
+            printf '%dh %02dm %02ds' "$((s / 3600))" "$(((s % 3600) / 60))" "$((s % 60))"
+        else
+            printf '%dd %02dh %02dm' "$((s / 86400))" "$(((s % 86400) / 3600))" "$(((s % 3600) / 60))"
+        fi
+    }
+
+    clear_status_line() {
+        if [ "$STATUS_LINE_ACTIVE" -eq 1 ]; then
+            printf '\r\033[2K'
+            STATUS_LINE_ACTIVE=0
+        fi
+    }
+
+    render_status_line() {
+        if ! is_tty || [ -z "$LAST_DEPLOYED_EPOCH" ] || [ -z "$LAST_DEPLOYED_SHA" ]; then
+            return
+        fi
+        local now_ep elapsed
+        now_ep="$(date +%s)"
+        elapsed="$((now_ep - LAST_DEPLOYED_EPOCH))"
+        printf '\r\033[2K[sync-reinstall] Live: %s deployed at %s (%s ago) — watching %s@%s' \
+            "${LAST_DEPLOYED_SHA:0:7}" "$LAST_DEPLOYED_AT" "$(format_elapsed "$elapsed")" "$REPO" "$BRANCH"
+        STATUS_LINE_ACTIVE=1
+    }
+
+    record_deploy_banner() {
+        local build_secs="$1"
+        local now_ep now_ts build_fmt prev_note=""
+        now_ep="$(date +%s)"
+        now_ts="$(now_timestamp)"
+        build_fmt="$(format_elapsed "$build_secs")"
+        if [ -n "$LAST_DEPLOYED_EPOCH" ]; then
+            local since_prev="$((now_ep - LAST_DEPLOYED_EPOCH))"
+            prev_note="+$(format_elapsed "$since_prev") since previous deploy, "
+        fi
+        LAST_DEPLOYED_EPOCH="$now_ep"
+        LAST_DEPLOYED_AT="$now_ts"
+        clear_status_line
+        echo "[sync-reinstall] Deployed commit ${LAST_DEPLOYED_SHA:0:7} at ${LAST_DEPLOYED_AT} (${prev_note}reinstall ${build_fmt}); watching ${REPO}@${BRANCH} for upstream pushes..."
+    }
+
+    wait_next_poll() {
+        if is_tty && [[ "$INTERVAL" =~ ^[0-9]+$ ]] && [ "$INTERVAL" -gt 1 ]; then
+            local tick
+            for ((tick = 0; tick < INTERVAL; tick++)); do
+                render_status_line
+                sleep 1
+            done
+        else
+            render_status_line
+            sleep "$INTERVAL"
+        fi
+    }
 
     run_reinstall() {
         if [ "${#DEPLOY_ARGS[@]}" -gt 0 ]; then
@@ -99,9 +172,10 @@ main() {
 
     pull_and_reinstall() {
         local reason="$1"
-        local prev_sha new_sha
+        local prev_sha new_sha start_ep end_ep
         prev_sha="$(git rev-parse HEAD)"
-        echo "[sync-reinstall] ${reason} — pulling origin/${BRANCH}..."
+        clear_status_line
+        echo "[sync-reinstall] ${reason} — pulling origin/${BRANCH} at $(now_timestamp)..."
         if ! git pull --ff-only origin "$BRANCH"; then
             echo "[sync-reinstall] warn: git pull --ff-only failed (local unmerged changes?); keeping current deployment running" >&2
             return 1
@@ -114,6 +188,7 @@ main() {
         # never continues from a file git just rewrote out from under it.
         if ! git diff --quiet "$prev_sha" "$new_sha" -- scripts/sync-reinstall.sh 2>/dev/null; then
             echo "[sync-reinstall] scripts/sync-reinstall.sh updated in ${new_sha:0:7}; re-executing watcher..."
+            export SYNC_PREV_DEPLOY_EPOCH="${LAST_DEPLOYED_EPOCH:-}"
             if [ "${#DEPLOY_ARGS[@]}" -gt 0 ]; then
                 exec bash ./scripts/sync-reinstall.sh "${DEPLOY_ARGS[@]}"
             else
@@ -121,39 +196,52 @@ main() {
             fi
         fi
         echo "[sync-reinstall] Reinstalling ${new_sha:0:7} ($(git log -1 --pretty=%s))..."
+        start_ep="$(date +%s)"
         if ! run_reinstall; then
-            echo "[sync-reinstall] error: reinstall failed for ${new_sha:0:7}; waiting for next upstream push" >&2
+            echo "[sync-reinstall] error: reinstall failed for ${new_sha:0:7} at $(now_timestamp); waiting for next upstream push" >&2
             LAST_DEPLOYED_SHA="$new_sha"
             return 1
         fi
+        end_ep="$(date +%s)"
         LAST_DEPLOYED_SHA="$new_sha"
-        echo "[sync-reinstall] Deployed commit ${LAST_DEPLOYED_SHA:0:7}; watching ${REPO}@${BRANCH} for upstream pushes..."
+        record_deploy_banner "$((end_ep - start_ep))"
     }
 
     cleanup() {
-        echo "[sync-reinstall] Shutting down watcher (deployed containers remain running)..."
+        if [ "$STATUS_LINE_ACTIVE" -eq 1 ]; then
+            printf '\n'
+            STATUS_LINE_ACTIVE=0
+        fi
+        echo "[sync-reinstall] Shutting down watcher at $(now_timestamp) (deployed containers remain running)..."
         exit 0
     }
     trap cleanup INT TERM
 
     echo "[sync-reinstall] Watching GitHub branch ref ${REPO}@${BRANCH} via gh (poll=${INTERVAL}s, ETag-cached)..."
     git pull --ff-only origin "$BRANCH" || true
+    STARTUP_START_EP="$(date +%s)"
     run_reinstall
+    STARTUP_END_EP="$(date +%s)"
     LAST_DEPLOYED_SHA="$(git rev-parse HEAD)"
     # Seed REF_ETAG on startup so the initial head doesn't re-trigger.
     poll_upstream_ref
-    echo "[sync-reinstall] Deployed commit ${LAST_DEPLOYED_SHA:0:7}; watching ${REPO}@${BRANCH} for upstream pushes..."
+    record_deploy_banner "$((STARTUP_END_EP - STARTUP_START_EP))"
+    render_status_line
 
     while true; do
-        sleep "$INTERVAL"
+        wait_next_poll
 
         poll_upstream_ref
         if [ -n "$REMOTE_SHA" ] && [ "$REMOTE_SHA" != "$LAST_DEPLOYED_SHA" ]; then
             # Ignore stale CDN responses pointing to a commit we already have in history.
             if git cat-file -e "${REMOTE_SHA}^{commit}" 2>/dev/null && git merge-base --is-ancestor "$REMOTE_SHA" "$LAST_DEPLOYED_SHA" 2>/dev/null; then
+                render_status_line
                 continue
             fi
             pull_and_reinstall "Upstream push detected (${LAST_DEPLOYED_SHA:0:7} -> ${REMOTE_SHA:0:7})" || true
+            render_status_line
+        else
+            render_status_line
         fi
     done
 }
