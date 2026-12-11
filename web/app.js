@@ -96,8 +96,9 @@ const state = {
   unreadErrors: 0,
   composerDrafts: new Map(), // botId -> draft text (persisted across re-renders)
   pendingAttachments: new Map(), // botId -> Array<UploadMediaResponse>
-  openGroups: new Set(), // activity-strip keys kept expanded
-  tallGroups: new Set(), // activity strips with the height cap removed
+  openGroups: new Set(), // steps drawer keys kept expanded
+  tallGroups: new Set(), // steps drawers with the height cap removed
+  openThoughts: new Set(), // thinking drawer keys kept expanded
   interviewDrafts: new Map(), // interviewId -> draft state
   mermaidCache: new Map(), // source -> renderedSVG (or sentinel on failure)
   mermaidInflight: new Map(), // source -> in-flight render Promise
@@ -198,7 +199,27 @@ function fmtTime(iso) {
   if (!iso) return "";
   const d = new Date(iso);
   if (isNaN(d)) return "";
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+function fmtShortWhen(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return "";
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+  const sameYear = d.getFullYear() === now.getFullYear();
+  return d.toLocaleString(
+    [],
+    sameYear
+      ? { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }
+      : { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }
+  );
 }
 function fmtDate(iso) {
   if (!iso) return "—";
@@ -775,11 +796,11 @@ function isStepMessage(m) {
   return false;
 }
 
-function buildTimelineItems(thread) {
+function buildTimelineItems(thread, opts = {}) {
   const items = [];
   const msgs = thread.messages || [];
   let pendingSteps = [];
-  const flush = () => {
+  const flushStandalone = () => {
     if (pendingSteps.length) {
       items.push({ kind: "activity", key: pendingSteps[0].msg.seq, steps: pendingSteps });
       pendingSteps = [];
@@ -790,47 +811,98 @@ function buildTimelineItems(thread) {
       pendingSteps.push({ msg: m });
       continue;
     }
-    flush();
+    if (m.role === "assistant" && m.event_type !== "interview_prompt") {
+      items.push({ kind: "assistant_turn", key: m.seq, msg: m, steps: pendingSteps });
+      pendingSteps = [];
+      continue;
+    }
+    flushStandalone();
     items.push({ kind: "message", key: m.seq, msg: m });
   }
-  flush();
+  let trailingSteps = [];
+  if (pendingSteps.length) {
+    if (opts.attachTrailingToStream) {
+      trailingSteps = pendingSteps;
+      pendingSteps = [];
+    } else {
+      flushStandalone();
+    }
+  }
   for (const c of thread.checkpoints || []) items.push({ kind: "checkpoint", key: c.covered_through_seq + 0.5, cp: c });
   items.sort((a, b) => a.key - b.key);
-  return items;
+  return { items, trailingSteps };
 }
 
-function stepKindLabels(msg) {
+function stepToolLabels(msg) {
   if (msg.role === "assistant") {
     const out = [];
-    if (msg.reasoning_content) out.push("Thought");
     for (const tc of msg.tool_calls || []) out.push((tc.function && tc.function.name) || "tool");
     return out;
   }
   return [];
 }
 
-function renderActivityStrip(steps, opts = {}) {
-  const firstSeq = steps[0].msg.seq;
-  const key = "act-" + firstSeq; // stable across streaming additions
-  const open = state.openGroups.has(key);
-  const tall = state.tallGroups.has(key);
-  const entries = buildPairedSteps(steps);
-  const kinds = [...new Set(steps.flatMap((s) => stepKindLabels(s.msg)).filter(Boolean))];
-  const label = kinds.length ? kinds.join(" · ") : "steps";
+// Renders a single compact one-line turn header combining datetime, Thinking
+// expander, and Steps expander (plus their collapsible drawers right below).
+function renderTurnHeaderAndDrawers(cfg) {
+  const steps = cfg.steps || [];
+  const hasSteps = steps.length > 0;
+  const actKey = hasSteps ? "act-" + steps[0].msg.seq : "";
+  const stepsOpen = hasSteps && state.openGroups.has(actKey);
+  const stepsTall = hasSteps && state.tallGroups.has(actKey);
+  const entries = hasSteps ? buildPairedSteps(steps) : [];
   const count = entries.length;
-  const tallBtn = open
-    ? `<button type="button" class="activity-tall-btn" data-action="toggle-activity-tall" data-key="${escAttr(key)}" title="${tall ? "Collapse to normal height" : "Expand all steps"}">${tall ? "⊟" : "⊞"}</button>`
-    : "";
-  return `
-    <div class="activity-strip ${opts.inFlight ? "in-flight" : ""} ${open ? "open" : ""} ${tall ? "tall" : ""}">
-      <div class="activity-strip-head" data-action="toggle-activity" data-key="${escAttr(key)}">
-        <span class="activity-count">⚡ ${count} step${count === 1 ? "" : "s"}</span>
-        <span class="activity-kinds">${esc(label)}</span>
-        ${tallBtn}
-        <span class="activity-chev">${open ? "▾" : "▸"}</span>
-      </div>
-      ${open ? `<div class="activity-strip-body" data-strip-key="${escAttr(key)}">${renderActivityStepDetails(steps, entries)}</div>` : ""}
-    </div>`;
+  const toolKinds = hasSteps ? [...new Set(steps.flatMap((s) => stepToolLabels(s.msg)).filter(Boolean))] : [];
+  const toolSummaryText = toolKinds.join(" · ");
+
+  const thoughtText = cfg.thoughtText || "";
+  const hasThought = Boolean(thoughtText);
+  const thoughtKey = cfg.thoughtKey || "";
+  const thoughtOpen = hasThought && state.openThoughts.has(thoughtKey);
+
+  const whenText = cfg.createdAt ? fmtShortWhen(cfg.createdAt) : "";
+  const whenTitle = cfg.createdAt ? fmtDate(cfg.createdAt) : "";
+  const subtleOnly = Boolean(whenText) && !hasThought && !hasSteps && !cfg.inFlight;
+
+  const chips = [];
+  if (whenText) {
+    chips.push(`<span class="turn-time" title="${escAttr(whenTitle)}">${esc(whenText)}</span>`);
+  }
+  if (hasThought) {
+    chips.push(
+      `<button type="button" class="turn-chip thought ${thoughtOpen ? "open" : ""} ${cfg.thoughtStreaming ? "streaming" : ""}" data-action="toggle-thought" data-key="${escAttr(thoughtKey)}"><span class="turn-chev">${thoughtOpen ? "▾" : "▸"}</span><span>${cfg.thoughtStreaming ? "Thinking…" : "Thought"}</span></button>`
+    );
+  }
+  if (hasSteps) {
+    chips.push(
+      `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${cfg.inFlight ? "in-flight" : ""}" data-action="toggle-activity" data-key="${escAttr(actKey)}"><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`
+    );
+    if (stepsOpen) {
+      chips.push(
+        `<button type="button" class="turn-tall-btn" data-action="toggle-activity-tall" data-key="${escAttr(actKey)}" title="${stepsTall ? "Normal height" : "Full height"}">${stepsTall ? "⊟" : "⊞"}</button>`
+      );
+    }
+  }
+  if (!chips.length && cfg.streaming) {
+    chips.push(`<span class="turn-time streaming-label">Responding…</span>`);
+  }
+
+  const bar = chips.length ? `<div class="turn-bar ${subtleOnly ? "time-only" : ""}">${chips.join("")}</div>` : "";
+  let drawers = "";
+  if (thoughtOpen) {
+    const idAttr = cfg.streamThought ? ` id="stream-reasoning"` : "";
+    drawers += `<div class="turn-drawer thought"${idAttr}>${esc(thoughtText)}</div>`;
+  }
+  if (stepsOpen) {
+    drawers += `<div class="turn-drawer steps activity-strip ${cfg.inFlight ? "in-flight" : ""} ${stepsTall ? "tall" : ""}"><div class="activity-strip-body" data-strip-key="${escAttr(actKey)}" data-in-flight="${cfg.inFlight ? "1" : "0"}">${renderActivityStepDetails(steps, entries)}</div></div>`;
+  }
+  return `${bar}${drawers}`;
+}
+
+function renderActivityStrip(steps, opts = {}) {
+  const lastStep = steps[steps.length - 1];
+  const createdAt = !opts.inFlight && lastStep && lastStep.msg ? lastStep.msg.created_at : "";
+  return `<div class="msg assistant activity-only">${renderTurnHeaderAndDrawers({ steps, inFlight: opts.inFlight, createdAt })}</div>`;
 }
 
 function toolIcon(name) {
@@ -975,21 +1047,24 @@ function eventBadge(m, pod) {
 
 function renderUserMessage(m) {
   const body = renderMarkdown(unwrapEventContent(m.content));
+  const when = fmtShortWhen(m.created_at);
   return `
     <div class="msg user" id="msg-${m.seq}">
       <div class="user-bubble">${body}</div>
-      <div class="msg-meta user-meta"><span class="mono">#${m.seq}</span><span>${fmtTime(m.created_at)}</span></div>
+      ${when ? `<div class="msg-meta user-meta" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</div>` : ""}
     </div>`;
 }
 
-function renderAssistantMessage(m) {
-  const thinking = m.reasoning_content
-    ? `<div class="collapse thinking" data-action="toggle-collapse"><div class="collapse-head"><span class="chev">▶</span> Thinking</div><div class="collapse-body">${esc(m.reasoning_content)}</div></div>`
-    : "";
+function renderAssistantTurn(m, steps = []) {
+  const head = renderTurnHeaderAndDrawers({
+    steps,
+    thoughtText: m.reasoning_content || "",
+    thoughtKey: "th-" + m.seq,
+    createdAt: m.created_at,
+  });
   return `
     <div class="msg assistant final" id="msg-${m.seq}">
-      <div class="msg-meta"><span class="mono">#${m.seq}</span><span>${fmtTime(m.created_at)}</span></div>
-      ${thinking}
+      ${head}
       <div class="msg-content">${renderMarkdown(m.content)}</div>
     </div>`;
 }
@@ -997,9 +1072,10 @@ function renderAssistantMessage(m) {
 function renderEventMessage(m, pod) {
   const { cls, badge } = eventBadge(m, pod);
   const body = renderMarkdown(unwrapEventContent(m.content));
+  const when = fmtShortWhen(m.created_at);
   return `
     <div class="msg event-card ${cls}" id="msg-${m.seq}">
-      <div class="event-card-head">${badge}<span class="mono">#${m.seq}</span><span>${fmtTime(m.created_at)}</span></div>
+      <div class="event-card-head">${badge}${when ? `<span title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : ""}</div>
       ${body ? `<div class="event-card-body">${body}</div>` : ""}
     </div>`;
 }
@@ -1008,7 +1084,7 @@ function renderMessage(m, pod, ctx = {}) {
   if (m.event_type === "interview_prompt") return renderInterviewPrompt(m, pod, ctx);
   if (m.event_type === "interview_response") return renderInterviewResponse(m, pod);
   if (m.event_type === "user_message" || m.role === "user") return renderUserMessage(m);
-  if (m.role === "assistant") return renderAssistantMessage(m);
+  if (m.role === "assistant") return renderAssistantTurn(m, []);
   return renderEventMessage(m, pod);
 }
 
@@ -1020,14 +1096,18 @@ function renderCheckpoint(cp) {
     <div class="checkpoint-summary" id="cp-${escAttr(cp.id)}" hidden>${renderMarkdown(cp.summary_markdown)}</div>`;
 }
 
-function renderStreaming(s) {
-  const thinking = s.reasoning
-    ? `<div class="collapse thinking open" data-action="toggle-collapse"><div class="collapse-head"><span class="chev">▶</span> Thinking</div><div class="collapse-body" id="stream-reasoning">${esc(s.reasoning)}</div></div>`
-    : "";
+function renderStreaming(s, trailingSteps = []) {
+  const head = renderTurnHeaderAndDrawers({
+    steps: trailingSteps,
+    thoughtText: s.reasoning || "",
+    thoughtKey: "th-stream",
+    thoughtStreaming: Boolean(s.reasoning) && !s.content,
+    streamThought: true,
+    streaming: true,
+  });
   return `
     <div class="msg assistant final" id="msg-stream">
-      <div class="msg-meta"><span class="event-badge system">Streaming</span></div>
-      ${thinking}
+      ${head}
       <div class="msg-content"><span id="stream-content">${esc(s.content)}</span><span class="stream-cursor"></span></div>
     </div>`;
 }
@@ -1049,9 +1129,10 @@ function computeActiveInterviewIds(thread) {
 }
 
 function renderTimeline(bot, thread, pod) {
-  const items = buildTimelineItems(thread);
+  const streamingNow = Boolean(state.streaming && state.streaming.botId === bot.id);
+  const { items, trailingSteps } = buildTimelineItems(thread, { attachTrailingToStream: streamingNow });
   const activeIds = computeActiveInterviewIds(thread);
-  const botActive = isBotActive(bot) || (state.streaming && state.streaming.botId === bot.id);
+  const botActive = isBotActive(bot) || streamingNow;
   if (items.length) {
     const last = items[items.length - 1];
     if (last.kind === "activity" && botActive) last.inFlight = true;
@@ -1066,10 +1147,11 @@ function renderTimeline(bot, thread, pod) {
     .map((it) => {
       if (it.kind === "checkpoint") return renderCheckpoint(it.cp);
       if (it.kind === "activity") return renderActivityStrip(it.steps, { inFlight: it.inFlight });
+      if (it.kind === "assistant_turn") return renderAssistantTurn(it.msg, it.steps);
       return renderMessage(it.msg, pod, { activeInterviewIds: activeIds });
     })
     .join("");
-  const stream = state.streaming && state.streaming.botId === bot.id ? renderStreaming(state.streaming) : "";
+  const stream = streamingNow ? renderStreaming(state.streaming, trailingSteps) : "";
   return `${loadBtn}${loading}<div class="timeline">${body}${stream}</div>`;
 }
 
@@ -1198,7 +1280,7 @@ function restoreActivityScroll(root, snap) {
     const s = snap[el.dataset.stripKey];
     if (!s) return;
     const strip = el.closest(".activity-strip");
-    const inFlight = strip && strip.classList.contains("in-flight");
+    const inFlight = el.dataset.inFlight === "1" || Boolean(strip && strip.classList.contains("in-flight"));
     if (s.atBottom && inFlight) el.scrollTop = el.scrollHeight;
     else el.scrollTop = s.scrollTop;
   });
@@ -1292,16 +1374,20 @@ function renderComposer(bot) {
       <div id="voice-bar-slot" class="voice-bar-slot"></div>
       <div id="composer-attachments" class="composer-attachments" ${atts.length ? "" : "hidden"}>${renderAttachmentChips(atts)}</div>
       <div class="composer-inner">
-        <textarea id="composer-input" rows="1" placeholder="Message ${esc(bot.display_name || bot.name)}…">${esc(draft)}</textarea>
+        <textarea id="composer-input" rows="1" placeholder="Message ${esc(bot.display_name || bot.name)}…"></textarea>
         ${micBtn}
-        <button class="btn primary" id="send-btn">Send</button>
+        <button class="btn primary" id="send-btn" title="Enter or Ctrl+Enter to send · Shift+Enter for newline">Send</button>
       </div>
-      <div class="hint">Ctrl+Enter or Enter to send · Shift+Enter for a newline</div>
     </div>`;
 }
 
 function mountComposer(bot) {
   $("#thread-composer-slot").innerHTML = renderComposer(bot);
+  const ta = $("#composer-input");
+  if (ta) {
+    ta.value = state.composerDrafts.get(bot.id) || "";
+    autosize(ta);
+  }
   wireComposer(bot);
 }
 
@@ -2645,9 +2731,10 @@ function renderInterviewPrompt(m, pod, ctx) {
 
 function renderInterviewResponse(m) {
   const body = renderMarkdown(unwrapEventContent(m.content));
+  const when = fmtShortWhen(m.created_at);
   return `
     <div class="msg interview-response" id="msg-${m.seq}">
-      <div class="msg-meta"><span class="event-badge interview">Interview Answers</span><span class="mono">#${m.seq}</span><span>${fmtTime(m.created_at)}</span></div>
+      <div class="turn-bar"><span class="event-badge interview">Interview Answers</span>${when ? `<span class="turn-time" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : ""}</div>
       <div class="msg-body">${body}</div>
     </div>`;
 }
@@ -3704,7 +3791,7 @@ async function compactBot(botId) {
   toast("Compacting conversation…");
   try {
     const cp = await api(`/api/bots/${botId}/compact`, { method: "POST" });
-    if (cp && cp.id) toast(`Compacted through #${cp.covered_through_seq}`, "ok");
+    if (cp && cp.id) toast("Conversation compacted", "ok");
     else toast("Nothing new to compact");
   } catch (e) {
     toast(e.message, "error");
@@ -4094,6 +4181,10 @@ function handleMessageCreated(ev) {
     state.streaming.botId === botId &&
     (msg.role === "assistant" || msg.event_type === "assistant_reply" || msg.event_type === "error_notice")
   ) {
+    if (state.openThoughts.has("th-stream") && msg.seq) {
+      state.openThoughts.delete("th-stream");
+      state.openThoughts.add("th-" + msg.seq);
+    }
     state.streaming = null;
   }
   if (msg.event_type === "interview_response") {
@@ -4129,7 +4220,12 @@ function handleTokenDelta(ev) {
   const delta = p.delta ?? p.content_delta ?? p.content ?? "";
   if (!delta) return;
   ensureStreaming(botId);
+  const firstContent = state.streaming.content === "";
   state.streaming.content += delta;
+  if (firstContent && state.streaming.reasoning) {
+    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
+    return;
+  }
   const el = $("#stream-content");
   if (el) {
     el.textContent = state.streaming.content;
@@ -4304,6 +4400,14 @@ document.addEventListener("click", (e) => {
     case "toggle-collapse":
       toggleCollapse(el);
       break;
+    case "toggle-thought": {
+      const key = el.dataset.key;
+      if (state.openThoughts.has(key)) state.openThoughts.delete(key);
+      else state.openThoughts.add(key);
+      const bot = selectedBot();
+      if (bot) updateThreadTimeline(bot, selectedPod());
+      break;
+    }
     case "toggle-activity": {
       const key = el.dataset.key;
       if (state.openGroups.has(key)) state.openGroups.delete(key);
