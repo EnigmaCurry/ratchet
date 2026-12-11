@@ -39,7 +39,11 @@ Rules:
 - Keep MEMORY.md updated with durable facts using memory_update.
 - Use search_transcript to recall your own history and web_search/web_fetch for
   research.
-- Be concise and concrete. Report exact paths, exit codes, and findings.`
+- Be concise and concrete. Report exact paths, exit codes, and findings.
+- For large files (>150 lines or >8 KB), never pack the entire document into a
+  single write_file or bash heredoc tool call (oversized tool-call JSON can hit
+  max_tokens and fail to parse). Write the first ~100-150 lines with write_file,
+  then append remaining sections incrementally with write_file (append=true).`
 
 // runActorLoop owns one bot's turn goroutine. It claims and runs mailbox events
 // until the mailbox is empty, then transitions the bot to sleeping and exits,
@@ -172,6 +176,8 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	priority := priorityForEventType(ev.EventType)
 	suspendedForInterview := false
 	visionWarned := false
+	truncationRetries := 0
+	turnMaxTokens := e.maxTokens()
 
 	for {
 		if turnCtx.Err() != nil {
@@ -190,7 +196,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			Model:           modelName,
 			Messages:        chatMsgs,
 			Tools:           e.toolDefinitions(pod, bot),
-			MaxTokens:       e.maxTokens(),
+			MaxTokens:       turnMaxTokens,
 			ReasoningEffort: bot.ReasoningEffort,
 		}
 		if bot.Temperature > 0 {
@@ -234,6 +240,18 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
 				return
 			}
+			if isTruncatedToolCallErr(lerr) && truncationRetries < maxTruncationRetries {
+				truncationRetries++
+				turnMaxTokens = boostMaxTokens(turnMaxTokens)
+				e.recordLog("warn", "llm", pod, bot,
+					fmt.Sprintf("Truncated tool-call JSON detected (retry %d/%d, max_tokens=%d)", truncationRetries, maxTruncationRetries, turnMaxTokens),
+					lerr.Error())
+				chatMsgs = append(chatMsgs, model.ChatMessage{
+					Role:    "user",
+					Content: "[System notice: Your previous tool call failed because its JSON arguments were cut off mid-string at the output token limit. Keep your <think> reasoning brief and write large files in smaller ~100-150 line chunks using write_file (first chunk append=false, subsequent chunks append=true) instead of a single huge heredoc or write_file call. Retry and complete the task now.]",
+				})
+				continue
+			}
 			modelName := req.Model
 			summary := fmt.Sprintf("LLM request failed (model=%s, endpoint=%s)", modelName, e.deps.Cfg.LLMBaseURL)
 			e.recordLog("error", "llm", pod, bot, summary, lerr.Error())
@@ -254,6 +272,19 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 		if resp.ReasoningContent == "" && reasoningSB.Len() > 0 {
 			resp.ReasoningContent = reasoningSB.String()
+		}
+		if lerr == nil && hasTruncatedLengthStop(resp) && truncationRetries < maxTruncationRetries {
+			e.clearLiveStream(pod.ID, bot.ID)
+			truncationRetries++
+			turnMaxTokens = boostMaxTokens(turnMaxTokens)
+			e.recordLog("warn", "llm", pod, bot,
+				fmt.Sprintf("Truncated generation at max_tokens detected (retry %d/%d, max_tokens=%d)", truncationRetries, maxTruncationRetries, turnMaxTokens),
+				"finish_reason=length with no complete reply or tool call")
+			chatMsgs = append(chatMsgs, model.ChatMessage{
+				Role:    "user",
+				Content: "[System notice: Your previous output hit the max_tokens limit before completing your reply or tool call. Keep your <think> reasoning brief and write large files in smaller ~100-150 line chunks using write_file (first chunk append=false, subsequent chunks append=true) instead of a single huge heredoc or write_file call. Retry and complete the task now.]",
+			})
+			continue
 		}
 		if resp.Content == "" && resp.ReasoningContent == "" && len(resp.ToolCalls) == 0 {
 			e.clearLiveStream(pod.ID, bot.ID)
@@ -480,7 +511,61 @@ func (e *Engine) maxTokens() int {
 	if e.deps.Cfg.LLMMaxTokens > 0 {
 		return e.deps.Cfg.LLMMaxTokens
 	}
-	return 8192
+	return 16384
+}
+
+// maxTruncationRetries caps automatic self-healing retries after a truncated
+// tool-call JSON or an all-reasoning max_tokens stop.
+const maxTruncationRetries = 2
+
+// boostMaxTokens raises the per-turn token budget on truncation so the model has
+// headroom to finish its reply (or a chunked write_file) without running out.
+func boostMaxTokens(turnMaxTokens int) int {
+	if turnMaxTokens < 16384 {
+		return 16384
+	}
+	if turnMaxTokens < 32768 {
+		return 32768
+	}
+	return turnMaxTokens
+}
+
+// isTruncatedToolCallErr reports whether an upstream error indicates the model
+// output a tool call whose JSON arguments were cut off at the token limit.
+func isTruncatedToolCallErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	if strings.Contains(s, "failed to parse tool call arguments as json") {
+		return true
+	}
+	if strings.Contains(s, "tool call") || strings.Contains(s, "tool_call") || strings.Contains(s, "parse_error") {
+		return strings.Contains(s, "missing closing quote") ||
+			strings.Contains(s, "unexpected end") ||
+			strings.Contains(s, "unterminated") ||
+			strings.Contains(s, "unexpected eof") ||
+			strings.Contains(s, "end of input")
+	}
+	return false
+}
+
+// hasTruncatedLengthStop reports whether a `finish_reason=="length"` response
+// carries an unusable output: either a tool call with empty/invalid JSON
+// arguments, or nothing but reasoning content (all tokens burned in <think>).
+func hasTruncatedLengthStop(resp model.ChatResponse) bool {
+	if resp.FinishReason != "length" {
+		return false
+	}
+	for _, tc := range resp.ToolCalls {
+		args := strings.TrimSpace(tc.Function.Arguments)
+		if args == "" || !json.Valid([]byte(args)) {
+			return true
+		}
+	}
+	return strings.TrimSpace(resp.Content) == "" &&
+		len(resp.ToolCalls) == 0 &&
+		strings.TrimSpace(resp.ReasoningContent) != ""
 }
 
 func priorityForEventType(eventType string) model.Priority {

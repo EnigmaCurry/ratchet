@@ -48,13 +48,13 @@ type jobResult struct {
 }
 
 // NewClient constructs a Client. maxConcurrent defaults to 1; defaultMaxTokens
-// defaults to 8192.
+// defaults to 16384.
 func NewClient(baseURL, apiKey, defaultModel string, maxConcurrent, defaultMaxTokens int) *Client {
 	if maxConcurrent < 1 {
 		maxConcurrent = 1
 	}
 	if defaultMaxTokens <= 0 {
-		defaultMaxTokens = 8192
+		defaultMaxTokens = 16384
 	}
 	token := strings.TrimSpace(apiKey)
 	if len(token) >= 7 && strings.EqualFold(token[:7], "bearer ") {
@@ -325,8 +325,7 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		return model.ChatResponse{}, fmt.Errorf("llm: upstream %s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return model.ChatResponse{}, formatUpstreamHTTPError(resp.Status, resp.Body)
 	}
 
 	ct := resp.Header.Get("Content-Type")
@@ -334,6 +333,192 @@ func (c *Client) runStreamOnce(ctx context.Context, req model.ChatRequest, onDel
 		return parseNonStreaming(resp.Body)
 	}
 	return parseSSE(ctx, resp.Body, onDelta)
+}
+
+const (
+	maxUpstreamBodyBytes = 512 * 1024
+	maxErrorMsgChars     = 1200
+	maxBodySnippetChars  = 600
+)
+
+// upstreamErrorObj decodes the OpenAI/Bifrost `"error"` object. `Code` is kept
+// as raw JSON so a numeric (500), string ("500"), or null code never breaks
+// unmarshalling.
+type upstreamErrorObj struct {
+	Message string          `json:"message"`
+	Type    string          `json:"type"`
+	Code    json.RawMessage `json:"code"`
+}
+
+// formatUpstreamHTTPError turns a non-2xx HTTP body into a compact, human-safe
+// error. It reads up to 512 KB (so a large Bifrost `extra_fields.raw_request`
+// still yields the real `"error"` object) and never returns tens of KB of raw
+// request echo in the error string.
+func formatUpstreamHTTPError(status string, body io.Reader) error {
+	raw, _ := io.ReadAll(io.LimitReader(body, maxUpstreamBodyBytes+1))
+	truncated := len(raw) > maxUpstreamBodyBytes
+	if truncated {
+		raw = raw[:maxUpstreamBodyBytes]
+	}
+
+	if msg, errType := extractUpstreamErrorMessage(raw); msg != "" {
+		return upstreamErr(status, errType, msg)
+	}
+
+	// Fallback for non-JSON or truncated >512 KB bodies: the `"error"` object
+	// is often complete before the huge `"extra_fields"`, so extract it directly.
+	if msg := extractErrorMessageFromRaw(raw); msg != "" {
+		return upstreamErr(status, "", msg)
+	}
+
+	snippet := strings.Join(strings.Fields(string(raw)), " ")
+	if len(snippet) > maxBodySnippetChars {
+		snippet = snippet[:maxBodySnippetChars] + "… [truncated]"
+	}
+	return fmt.Errorf("llm: upstream %s: %s", status, snippet)
+}
+
+func upstreamErr(status, errType, msg string) error {
+	if len(msg) > maxErrorMsgChars {
+		msg = msg[:maxErrorMsgChars]
+	}
+	if errType != "" {
+		return fmt.Errorf("llm: upstream %s (%s): %s", status, errType, msg)
+	}
+	return fmt.Errorf("llm: upstream %s: %s", status, msg)
+}
+
+// extractUpstreamErrorMessage parses a complete JSON error envelope, ignoring
+// unknown fields such as `extra_fields` / `raw_request`.
+func extractUpstreamErrorMessage(raw []byte) (string, string) {
+	var env struct {
+		Error   json.RawMessage `json:"error"`
+		Message string          `json:"message"`
+		Detail  string          `json:"detail"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return "", ""
+	}
+	if len(env.Error) > 0 {
+		trimmed := strings.TrimSpace(string(env.Error))
+		switch {
+		case strings.HasPrefix(trimmed, "{"):
+			var eo upstreamErrorObj
+			if err := json.Unmarshal(env.Error, &eo); err != nil {
+				return "", ""
+			}
+			return strings.TrimSpace(eo.Message), strings.TrimSpace(eo.Type)
+		case strings.HasPrefix(trimmed, `"`):
+			var s string
+			if err := json.Unmarshal(env.Error, &s); err != nil {
+				return "", ""
+			}
+			return strings.TrimSpace(s), ""
+		}
+		return "", ""
+	}
+	if strings.TrimSpace(env.Message) != "" {
+		return strings.TrimSpace(env.Message), ""
+	}
+	if strings.TrimSpace(env.Detail) != "" {
+		return strings.TrimSpace(env.Detail), ""
+	}
+	return "", ""
+}
+
+// extractErrorMessageFromRaw recovers `"error": {... "message": "..."}` from a
+// body that is not valid JSON (e.g. truncated mid-`extra_fields`). It decodes
+// the balanced `"error"` sub-object, so braces inside message strings are safe.
+func extractErrorMessageFromRaw(raw []byte) string {
+	keyIdx := bytes.Index(raw, []byte(`"error"`))
+	if keyIdx < 0 {
+		return ""
+	}
+	rest := raw[keyIdx+len(`"error"`):]
+	braceIdx := bytes.IndexByte(rest, '{')
+	if braceIdx < 0 {
+		// `"error": "string"` shape.
+		quoteIdx := bytes.IndexByte(rest, '"')
+		if quoteIdx < 0 {
+			return ""
+		}
+		s, ok := decodeJSONString(rest[quoteIdx:])
+		if !ok {
+			return ""
+		}
+		return strings.TrimSpace(s)
+	}
+	obj := findBalancedObject(rest[braceIdx:])
+	if obj == nil {
+		return ""
+	}
+	var eo upstreamErrorObj
+	if err := json.Unmarshal(obj, &eo); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(eo.Message)
+}
+
+// findBalancedObject returns the shortest JSON object starting at s[0]=='{',
+// respecting string literals and escapes, or nil when unbalanced (truncated).
+func findBalancedObject(s []byte) []byte {
+	depth := 0
+	inStr := false
+	esc := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[:i+1]
+			}
+		}
+	}
+	return nil
+}
+
+// decodeJSONString decodes a `"..."` JSON string literal (s[0]=='"') and returns
+// (value, true) on success, or ("", false) when the literal is unterminated.
+func decodeJSONString(s []byte) (string, bool) {
+	if len(s) == 0 || s[0] != '"' {
+		return "", false
+	}
+	var out []byte
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' {
+			if i+1 >= len(s) {
+				return "", false
+			}
+			i++
+			out = append(out, '\\', s[i])
+			continue
+		}
+		if c == '"' {
+			var v string
+			if err := json.Unmarshal(append(append([]byte{'"'}, out...), '"'), &v); err != nil {
+				return "", false
+			}
+			return v, true
+		}
+		out = append(out, c)
+	}
+	return "", false
 }
 
 // coalesceLeadingSystemMessages folds consecutive leading role=="system"

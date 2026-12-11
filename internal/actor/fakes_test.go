@@ -658,7 +658,12 @@ func (f *fakeSandbox) ReadFile(ctx context.Context, pod model.Pod, path string, 
 	return f.readFile, nil
 }
 func (f *fakeSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path string, maxBytes int) ([]byte, error) {
-	return nil, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if v, ok := f.writtenFiles[path]; ok {
+		return []byte(v), nil
+	}
+	return nil, fmt.Errorf("sandbox: read %s: no such file", path)
 }
 func (f *fakeSandbox) WriteFileBytesIfActive(ctx context.Context, pod model.Pod, path string, data []byte) (bool, error) {
 	f.mu.Lock()
@@ -753,6 +758,7 @@ type fakeLLM struct {
 	started   chan struct{}
 	callCount int
 	err       error
+	errs      []error // scripted per-call errors, consumed in order
 }
 
 func newFakeLLM() *fakeLLM {
@@ -767,6 +773,10 @@ func (f *fakeLLM) CompleteStream(ctx context.Context, req model.ChatRequest, onD
 	blocking := f.blocking
 	started := f.started
 	injectedErr := f.err
+	if len(f.errs) > 0 {
+		injectedErr = f.errs[0]
+		f.errs = f.errs[1:]
+	}
 	f.mu.Unlock()
 
 	if injectedErr != nil {

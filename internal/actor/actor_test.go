@@ -1019,3 +1019,146 @@ func TestVisionFallbackNotice(t *testing.T) {
 		t.Fatal("no vision error_notice recorded in thread")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// write_file append + self-healing truncation recovery.
+// ---------------------------------------------------------------------------
+
+func TestWriteFileAppend(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-infra", "infra")
+	bot := env.addBot("bot-ops", pod.ID, "ops")
+	ctx := context.Background()
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "c", hop: 0}
+
+	if _, err := env.engine.dispatchTool(tc, "write_file", map[string]any{"path": "/workspace/doc.md", "content": "first\n"}); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := env.engine.dispatchTool(tc, "write_file", map[string]any{"path": "/workspace/doc.md", "content": "second\n", "append": true}); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+
+	env.sandbox.mu.Lock()
+	got := env.sandbox.writtenFiles["/workspace/doc.md"]
+	env.sandbox.mu.Unlock()
+	if got != "first\nsecond\n" {
+		t.Fatalf("appended content = %q", got)
+	}
+
+	// append=true on a non-existent file creates it cleanly.
+	if _, err := env.engine.dispatchTool(tc, "write_file", map[string]any{"path": "/workspace/new.md", "content": "fresh", "append": true}); err != nil {
+		t.Fatalf("append on missing file: %v", err)
+	}
+	env.sandbox.mu.Lock()
+	got2 := env.sandbox.writtenFiles["/workspace/new.md"]
+	env.sandbox.mu.Unlock()
+	if got2 != "fresh" {
+		t.Fatalf("append-created content = %q", got2)
+	}
+}
+
+func TestTruncatedToolCallErrorRecovery(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	logs := NewLogBuffer(50, env.hub)
+	env.engine.deps.Logs = logs
+
+	pod := env.addPod("pod-infra", "infra")
+	bot := env.addBot("bot-ops", pod.ID, "ops")
+
+	env.llm.errs = []error{
+		fmt.Errorf("llm: upstream 500 Internal Server Error (server_error): Failed to parse tool call arguments as JSON: [json.exception.parse_error.101] ... missing closing quote"),
+	}
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("write_file", `{"path":"/workspace/dossier.md","content":"# Section 1\n...","append":false}`)}},
+		{Content: "dossier written in chunks"},
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "write a big dossier"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	waitFor(t, func() bool { return env.llm.requestCount() == 3 }, "three LLM calls (fail + retry + final)")
+
+	reqs := env.llm.requestsFor(bot.Model)
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 requests, got %d", len(reqs))
+	}
+	if reqs[0].MaxTokens != 8192 || reqs[1].MaxTokens != 16384 {
+		t.Errorf("max_tokens = (%d, %d), want (8192, 16384)", reqs[0].MaxTokens, reqs[1].MaxTokens)
+	}
+
+	// The retried turn chunked the write and the chunk landed in the sandbox.
+	env.sandbox.mu.Lock()
+	written := env.sandbox.writtenFiles["/workspace/dossier.md"]
+	env.sandbox.mu.Unlock()
+	if written != "# Section 1\n..." {
+		t.Errorf("unexpected written file content: %q", written)
+	}
+
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	for _, m := range msgs {
+		if m.EventType == model.EventErrorNotice {
+			t.Fatalf("unexpected error notice posted to chat: %q", m.Content)
+		}
+	}
+	var final *model.Message
+	for i := range msgs {
+		if msgs[i].EventType == model.EventAssistant && msgs[i].Content == "dossier written in chunks" {
+			final = &msgs[i]
+		}
+	}
+	if final == nil {
+		t.Fatal("final reply was not delivered")
+	}
+
+	if len(logs.List()) == 0 || logs.List()[0].Source != "llm" || logs.List()[0].Level != "warn" {
+		t.Fatalf("expected warn log entry, got %+v", logs.List())
+	}
+}
+
+func TestTruncatedLengthStopRecovery(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	logs := NewLogBuffer(50, env.hub)
+	env.engine.deps.Logs = logs
+
+	pod := env.addPod("pod-infra", "infra")
+	bot := env.addBot("bot-ops", pod.ID, "ops")
+
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{FinishReason: "length", ReasoningContent: "long thought that burns all tokens"},
+		{Content: "final answer"},
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "solve this"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "two LLM calls")
+
+	reqs := env.llm.requestsFor(bot.Model)
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(reqs))
+	}
+	if reqs[0].MaxTokens != 8192 || reqs[1].MaxTokens != 16384 {
+		t.Errorf("max_tokens = (%d, %d), want (8192, 16384)", reqs[0].MaxTokens, reqs[1].MaxTokens)
+	}
+
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	for _, m := range msgs {
+		if m.EventType == model.EventErrorNotice {
+			t.Fatalf("unexpected error notice posted to chat: %q", m.Content)
+		}
+		if m.EventType == model.EventAssistant && strings.Contains(m.ReasoningContent, "long thought") {
+			t.Fatalf("truncated assistant message was persisted: %+v", m)
+		}
+	}
+	var final *model.Message
+	for i := range msgs {
+		if msgs[i].EventType == model.EventAssistant && msgs[i].Content == "final answer" {
+			final = &msgs[i]
+		}
+	}
+	if final == nil {
+		t.Fatal("final answer was not delivered")
+	}
+}

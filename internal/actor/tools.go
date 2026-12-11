@@ -2,6 +2,7 @@ package actor
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -69,9 +70,10 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"start_line": intProp("First line to read (1-based)."),
 			"end_line":   intProp("Last line to read (inclusive; 0 = end of file)."),
 		}, "path")),
-		toolDef("write_file", "Create or overwrite a file in this Pod's /workspace.", objSchema(map[string]any{
+		toolDef("write_file", "Create, overwrite, or append to a file in this Pod's /workspace. For large files (>150 lines), write the first chunk with append=false, then append remaining chunks with append=true.", objSchema(map[string]any{
 			"path":    strProp("Absolute path to write."),
-			"content": strProp("Full UTF-8 content to write."),
+			"content": strProp("UTF-8 content to write or append."),
+			"append":  boolProp("Append content to the end of the file instead of overwriting (default false; creates the file if it does not exist)."),
 		}, "path", "content")),
 		toolDef("edit_file", "Replace an exact string in a file in this Pod's /workspace.", objSchema(map[string]any{
 			"path":        strProp("Absolute path to edit."),
@@ -252,6 +254,23 @@ func (e *Engine) toolWriteFile(tc toolCtx, args map[string]any) (string, error) 
 	content := strArg(args, "content")
 	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path is required")
+	}
+	if boolArg(args, "append", false) {
+		existing, rerr := e.deps.Sandbox.ReadFileBytes(tc.ctx, tc.pod, path, 16*1024*1024)
+		if rerr != nil {
+			le := strings.ToLower(rerr.Error())
+			// Fail only on a locked pod or a path-validation / permission error;
+			// treat file-not-found as an empty file so append=true creates it.
+			if errors.Is(rerr, model.ErrPodLocked) || strings.Contains(le, "outside") || strings.Contains(le, "locked") {
+				return "", rerr
+			}
+			existing = nil
+		}
+		combined := string(existing) + content
+		if err := e.deps.Sandbox.WriteFile(tc.ctx, tc.pod, path, combined); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Appended %d bytes to %s (total %d bytes).", len(content), path, len(combined)), nil
 	}
 	if err := e.deps.Sandbox.WriteFile(tc.ctx, tc.pod, path, content); err != nil {
 		return "", err

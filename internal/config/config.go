@@ -137,7 +137,7 @@ func FromEnv() Config {
 		LLMDefaultModel:  envStr("RATCHET_LLM_DEFAULT_MODEL", "Qwen4-35B-A3B"),
 		LLMVisionModel:   strings.TrimSpace(os.Getenv("RATCHET_LLM_VISION_MODEL")),
 		LLMMaxConcurrent: maxConc,
-		LLMMaxTokens:     envInt("RATCHET_LLM_MAX_TOKENS", 8192),
+		LLMMaxTokens:     envInt("RATCHET_LLM_MAX_TOKENS", 16384),
 
 		STTBaseURL:        sttBaseURL,
 		STTAPIKey:         sttAPIKey,

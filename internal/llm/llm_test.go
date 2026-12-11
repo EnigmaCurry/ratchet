@@ -429,3 +429,84 @@ func TestIsUnsupportedImageErrBroadened(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatUpstreamHTTPErrorStripsRawRequest(t *testing.T) {
+	msg := "Failed to parse tool call arguments as JSON: [json.exception.parse_error.101] ... missing closing quote"
+	rawRequest := strings.Repeat("y", 100*1024)
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "error before extra_fields string code",
+			body: `{"error":{"type":"server_error","code":"500","message":"` + msg + `"},"extra_fields":{"raw_request":"` + rawRequest + `"}}`,
+			want: "llm: upstream 500 Internal Server Error (server_error): " + msg,
+		},
+		{
+			name: "extra_fields before error string code",
+			body: `{"extra_fields":{"raw_request":"` + rawRequest + `"},"error":{"type":"server_error","code":"500","message":"` + msg + `"}}`,
+			want: "llm: upstream 500 Internal Server Error (server_error): " + msg,
+		},
+		{
+			name: "numeric code",
+			body: `{"error":{"type":"server_error","code":500,"message":"` + msg + `"}}`,
+			want: "llm: upstream 500 Internal Server Error (server_error): " + msg,
+		},
+		{
+			name: "truncated over 512KB with error before extra_fields",
+			body: `{"error":{"type":"server_error","code":"500","message":"` + msg + `"},"extra_fields":{"raw_request":"` + strings.Repeat("z", 600*1024),
+			want: "llm: upstream 500 Internal Server Error: " + msg,
+		},
+		{
+			name: "string error shape",
+			body: `{"error":"plain string error"}`,
+			want: "llm: upstream 500 Internal Server Error: plain string error",
+		},
+		{
+			name: "flat message shape",
+			body: `{"message":"flat message"}`,
+			want: "llm: upstream 500 Internal Server Error: flat message",
+		},
+		{
+			name: "flat detail shape",
+			body: `{"detail":"flat detail"}`,
+			want: "llm: upstream 500 Internal Server Error: flat detail",
+		},
+	}
+
+	for _, tc := range cases {
+		err := formatUpstreamHTTPError("500 Internal Server Error", strings.NewReader(tc.body))
+		if err == nil {
+			t.Fatalf("%s: expected non-nil error", tc.name)
+		}
+		got := err.Error()
+		if got != tc.want {
+			t.Errorf("%s:\n got: %q\nwant: %q", tc.name, got, tc.want)
+		}
+		if strings.Contains(got, "raw_request") || strings.Contains(got, "extra_fields") {
+			t.Errorf("%s: raw_request/extra_fields leaked into error: %q", tc.name, got)
+		}
+		if len(got) > 2000 {
+			t.Errorf("%s: error unexpectedly long (%d bytes)", tc.name, len(got))
+		}
+	}
+}
+
+func TestFormatUpstreamHTTPErrorNonJSONSnippetCap(t *testing.T) {
+	// A non-JSON body is whitespace-sanitized and capped to 600 chars, never
+	// echoing tens of KB of raw request.
+	big := strings.Repeat("x ", 40*1024)
+	err := formatUpstreamHTTPError("500 Internal Server Error", strings.NewReader(big))
+	if err == nil {
+		t.Fatal("expected non-nil error")
+	}
+	got := err.Error()
+	if !strings.Contains(got, "… [truncated]") {
+		t.Fatalf("expected truncated marker, got: %q", got)
+	}
+	if len(got) > 700 {
+		t.Fatalf("snippet too long (%d bytes)", len(got))
+	}
+}
