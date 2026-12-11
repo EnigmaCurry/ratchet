@@ -3128,6 +3128,8 @@ function openPodModal(existing) {
     }`;
 
   openModal(isNew ? "New Pod" : `Pod · ${esc(p.display_name || p.slug)}`, body, {
+    wide: !isNew,
+    className: isNew ? "" : "pod-modal",
     onMount: (root) => {
       if (!isNew) {
         loadPodVMPane(p.id, root);
@@ -3143,15 +3145,17 @@ async function loadPodVMPane(podId, root) {
   if (!pane) return;
   try {
     const vm = await api(`/api/pods/${podId}/top`);
-    const rows = podTopFilteredSorted(vm, { sort: "cpu", showInit: true, filter: "" });
+    const rows = podTopFilteredSorted(vm, { sort: "cpu", showInit: false, filter: "" });
+    const hiddenSys = ((vm && vm.processes) || []).filter(isSystemProc).length;
     const tableBody =
       vm.state === "reaped"
-        ? `<tr><td colspan="9"><div class="pod-top-sleep">Container is reaped — 0 CPU, 0 RAM. It will boot automatically on the next sandbox tool call.</div></td></tr>`
-        : renderPodTopRows(rows, vm, podId, false);
+        ? `<tr><td colspan="10"><div class="pod-top-sleep">Container is reaped — 0 CPU, 0 RAM. It will boot automatically on the next sandbox tool call.</div></td></tr>`
+        : renderPodTopRows(rows, vm, podId, true);
     pane.innerHTML = `
       <div class="vm-pane-summary">${renderPodTopGauges(vm)}</div>
-      <div class="pod-top-table-wrap" style="margin-top:12px">
-        <table class="pod-top-table">${podTopTableHead(false)}<tbody>${tableBody}</tbody></table>
+      ${vm.state !== "reaped" && hiddenSys > 0 ? `<div class="muted small" style="margin-top:8px">${hiddenSys} system proc${hiddenSys === 1 ? "" : "s"} hidden (open Live Top to inspect init/idle)</div>` : ""}
+      <div class="pod-top-table-wrap" style="margin-top:8px">
+        <table class="pod-top-table">${podTopTableHead(true)}<tbody>${tableBody}</tbody></table>
       </div>
       <div style="display:flex; gap:8px; margin-top:12px">
         <button type="button" class="btn" data-action="open-pod-top" data-pod-id="${escAttr(podId)}">Open Live Top</button>
@@ -3203,7 +3207,7 @@ function processStateBadge(st) {
 }
 
 function podTopTableHead(showActions = true) {
-  return `<thead><tr><th>PID</th><th>USER</th><th>S</th><th>CPU%</th><th>MEM%</th><th>RSS</th><th>TIME+</th><th>THR</th><th>COMMAND</th>${showActions ? "<th>ACTION</th>" : ""}</tr></thead>`;
+  return `<thead><tr><th>PID</th><th>USER</th><th>S</th><th class="num-col">CPU%</th><th class="num-col">MEM%</th><th class="num-col">RSS</th><th class="num-col">TIME+</th><th class="num-col">THR</th><th>COMMAND</th>${showActions ? "<th>ACTION</th>" : ""}</tr></thead>`;
 }
 
 function isSystemProc(p) {
@@ -3259,7 +3263,8 @@ function renderPodTopRows(procs, vm, podId, showActions = true) {
       const thr = p.threads || 1;
       const meterW = Math.min(100, Math.max(0, cpu));
       const user = esc(p.user || "?");
-      const cmd = esc(p.command || "");
+      const rawCmd = String(p.command || "");
+      const cmd = esc(rawCmd);
       const procChip = p.proc_id ? `<span class="proc-id-chip" title="${escAttr(p.proc_id)}">${esc(p.proc_id)}</span>` : "";
       let actionCell = "";
       if (showActions) {
@@ -3274,14 +3279,14 @@ function renderPodTopRows(procs, vm, podId, showActions = true) {
       }
       return `<tr>
         <td class="mono">${pid}</td>
-        <td>${user}</td>
+        <td class="user-cell" title="${user}">${user}</td>
         <td>${processStateBadge(p.state)}</td>
         <td class="cpu-cell"><span class="cpu-meter" style="width:${meterW}%"></span><span class="cpu-val">${cpu.toFixed(1)}%</span></td>
-        <td>${mem.toFixed(1)}%</td>
-        <td class="mono">${esc(rss)}</td>
-        <td class="mono">${esc(time)}</td>
-        <td class="mono">${thr}</td>
-        <td class="cmd-cell"><span class="cmd">${cmd}</span>${procChip}</td>
+        <td class="num-cell">${mem.toFixed(1)}%</td>
+        <td class="mono num-cell">${esc(rss)}</td>
+        <td class="mono num-cell">${esc(time)}</td>
+        <td class="mono num-cell">${thr}</td>
+        <td class="cmd-cell" title="${escAttr(rawCmd)}">${procChip}<span class="cmd">${cmd}</span></td>
         ${actionCell}
       </tr>`;
     })
@@ -3441,11 +3446,17 @@ async function killPodPid(el, pid, signal) {
   if (force && !confirm(`Force KILL PID ${pid}?`)) return;
   try {
     const vm = await api(`/api/pods/${podId}/processes/${pid}/kill`, { method: "POST", body: { signal } });
-    podTop.vm = vm;
+    if (podTop.podId === podId) {
+      podTop.vm = vm;
+      renderPodTopUI();
+    }
     const pod = state.pods.find((p) => p.id === podId);
     if (pod) pod.vm_status = vm;
     renderSidebar();
-    renderPodTopUI();
+    const modalRoot = $("#modal-root");
+    if (modalRoot && modalRoot.querySelector('[data-pane="vm"]')) {
+      loadPodVMPane(podId, modalRoot);
+    }
     toast(`${force ? "Force killed" : "Sent TERM to"} PID ${pid}`, "ok");
   } catch (e) {
     toast(e.message, "error");

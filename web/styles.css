@@ -1204,7 +1204,8 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .proc-table td.cmd { font-family: var(--mono); color: var(--text); }
 
 /* ------------------------------------------------------------ pod top (htop) */
-.pod-top-modal { max-width: 980px; }
+.modal.pod-top-modal { max-width: min(1440px, calc(100vw - 40px)); }
+.modal.pod-modal { max-width: min(1100px, calc(100vw - 40px)); }
 .vm-pane-summary { margin-bottom: 4px; }
 
 .pod-top-gauges { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 12px; }
@@ -1227,7 +1228,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .pod-top-init-toggle input { width: 14px; height: 14px; accent-color: var(--accent); }
 
 .pod-top-note { min-height: 16px; margin-bottom: 6px; font-size: 11px; }
-.pod-top-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+.pod-top-table-wrap { overflow-x: hidden; border: 1px solid var(--border); border-radius: 8px; }
 .pod-top-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .pod-top-table th {
   text-align: left;
@@ -1235,28 +1236,32 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   font-size: 10px;
   text-transform: uppercase;
   letter-spacing: 0.4px;
-  padding: 5px 8px;
+  padding: 6px 8px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-2);
   white-space: nowrap;
   position: sticky;
   top: 0;
 }
-.pod-top-table td { padding: 4px 8px; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; white-space: nowrap; vertical-align: middle; }
+.pod-top-table th.num-col,
+.pod-top-table th:last-child { text-align: right; }
+.pod-top-table td { padding: 5px 8px; border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; white-space: nowrap; vertical-align: middle; }
 .pod-top-table tbody tr:last-child td { border-bottom: none; }
 .pod-top-table tbody tr:hover td { background: rgba(79, 156, 249, 0.05); }
-.pod-top-table td.cmd-cell { max-width: 340px; overflow: hidden; text-overflow: ellipsis; }
+.pod-top-table td.user-cell { max-width: 96px; overflow: hidden; text-overflow: ellipsis; }
+.pod-top-table td.num-cell { text-align: right; }
+.pod-top-table td.cmd-cell { width: 100%; max-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pod-top-table .cmd { color: var(--text); }
 .proc-state { display: inline-block; min-width: 14px; text-align: center; border-radius: 4px; padding: 0 3px; font-weight: 700; }
 .proc-state.R { color: var(--green); background: rgba(126, 231, 135, 0.14); }
 .proc-state.D { color: var(--amber); background: rgba(227, 179, 65, 0.14); }
 .proc-state.Z { color: var(--red); background: rgba(248, 81, 73, 0.14); }
 .proc-state.dim { color: var(--text-faint); }
-.cpu-cell { position: relative; text-align: right; min-width: 70px; }
+.cpu-cell { position: relative; text-align: right; min-width: 64px; }
 .cpu-meter { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(79, 156, 249, 0.14); }
 .cpu-val { position: relative; z-index: 1; }
-.proc-id-chip { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px; background: var(--bg-3); border: 1px solid var(--border); color: var(--text-faint); font-size: 10px; }
-.action-cell { text-align: right; }
+.proc-id-chip { display: inline-block; margin-right: 6px; padding: 0 5px; border-radius: 4px; background: var(--bg-3); border: 1px solid var(--border); color: var(--text-faint); font-size: 10px; }
+.action-cell { text-align: right; width: 1%; white-space: nowrap; }
 .action-btns { display: inline-flex; gap: 4px; }
 .kill-btn { padding: 1px 6px !important; font-size: 10.5px !important; }
 .pod-top-sleep { padding: 18px; text-align: center; color: var(--text-faint); font-size: 12.5px; }
