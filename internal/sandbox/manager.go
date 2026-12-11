@@ -1070,13 +1070,47 @@ func maxFloat(a, b float64) float64 {
 	return b
 }
 
+// isSystemAnchorProc reports whether a process entry (from either /proc inside
+// the container or Docker's host-PID ContainerTop) belongs to the container's
+// init/idle anchor chain (docker-init, tini, or sleep infinity) rather than a
+// user workload.
+func isSystemAnchorProc(pid int, cmd string) bool {
+	if pid == 1 {
+		return true
+	}
+	fields := strings.Fields(cmd)
+	if len(fields) == 0 {
+		return false
+	}
+	norm := strings.Join(fields, " ")
+	switch norm {
+	case "sleep infinity", "/bin/sleep infinity", "/usr/bin/sleep infinity",
+		"[docker-init]", "[tini]", "[sleep]":
+		return true
+	}
+	bin := fields[0]
+	base := filepath.Base(bin)
+	if base == "docker-init" || bin == "/dev/init" {
+		return true
+	}
+	if base == "tini" {
+		if len(fields) == 1 ||
+			strings.HasSuffix(norm, " --") ||
+			strings.HasSuffix(norm, " sleep infinity") ||
+			strings.HasSuffix(norm, "/sleep infinity") {
+			return true
+		}
+	}
+	return false
+}
+
 // sortProcesses orders user processes first (CPU desc, RSS desc, PID asc) and
 // init/anchor processes last. It returns the sorted slice and the user-process
 // count.
 func sortProcesses(procs []model.ProcessInfo) ([]model.ProcessInfo, int) {
 	var users, anchors []model.ProcessInfo
 	for _, p := range procs {
-		if p.PID == 1 || p.Command == "sleep infinity" {
+		if isSystemAnchorProc(p.PID, p.Command) {
 			anchors = append(anchors, p)
 		} else {
 			users = append(users, p)
@@ -1221,7 +1255,7 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 		return errors.New("sandbox: pod container is not running")
 	}
 
-	script := fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null); case "$c" in "sleep infinity"|"sleep infinity "*) echo "cannot kill anchor sleep infinity" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
+	script := fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null | awk '{$1=$1;print}'); case "$c" in "sleep infinity"|"/bin/sleep infinity"|"/usr/bin/sleep infinity"|tini|"tini --"|"tini "*"sleep infinity"|"/usr/bin/tini"|"/usr/bin/tini --"|"/usr/bin/tini "*"sleep infinity"|docker-init*|"/sbin/docker-init"*|"/dev/init"*) echo "cannot kill container init/anchor process" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
 	_, stderr, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
@@ -1503,8 +1537,9 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 	}
 }
 
-// countUserProcs counts processes other than PID 1 (tini/docker-init) and the
-// root `sleep infinity` anchor.
+// countUserProcs counts processes other than the container init/idle anchor
+// chain (docker-init, tini, sleep infinity), including when ContainerTop
+// reports host PIDs rather than container namespace PID 1.
 func countUserProcs(top *ContainerTopResponse) int {
 	pidIdx, cmdIdx := -1, -1
 	for i, t := range top.Titles {
@@ -1529,10 +1564,8 @@ func countUserProcs(top *ContainerTopResponse) int {
 		}
 		pid := strings.TrimSpace(p[pidIdx])
 		cmd := strings.TrimSpace(p[cmdIdx])
-		if pid == "1" {
-			continue
-		}
-		if cmd == "sleep infinity" {
+		pi, _ := strconv.Atoi(pid)
+		if isSystemAnchorProc(pi, cmd) {
 			continue
 		}
 		count++
@@ -1561,12 +1594,12 @@ func userProcesses(top *ContainerTopResponse) []model.ProcessInfo {
 		}
 		pid := strings.TrimSpace(p[pidIdx])
 		cmd := strings.TrimSpace(p[cmdIdx])
-		if pid == "1" || cmd == "sleep infinity" {
-			continue
-		}
 		pi := 0
 		if n, err := strconv.Atoi(pid); err == nil {
 			pi = n
+		}
+		if isSystemAnchorProc(pi, cmd) {
+			continue
 		}
 		out = append(out, model.ProcessInfo{PID: pi, Command: cmd, Running: true})
 	}

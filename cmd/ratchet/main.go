@@ -84,6 +84,17 @@ func main() {
 		hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: st.PodID, Payload: st})
 	})
 	sb.StartReaper(ctx)
+	if pods, perr := st.ListPods(ctx); perr == nil {
+		go func(pods []model.Pod) {
+			for _, p := range pods {
+				if bots, berr := st.ListBotsByPod(ctx, p.ID); berr == nil && len(bots) == 0 {
+					_ = sb.ResetPodVM(ctx, p)
+					continue
+				}
+				_, _ = sb.PodStatus(ctx, p)
+			}
+		}(pods)
+	}
 	if err := engine.Start(ctx); err != nil {
 		log.Fatalf("ratchet: start actor engine: %v", err)
 	}

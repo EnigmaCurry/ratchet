@@ -1705,3 +1705,72 @@ func TestParseProcTopOutput(t *testing.T) {
 		t.Fatalf("parsed process = %+v", p)
 	}
 }
+
+func TestReaperAndStatusIgnoreHostPIDDoubleInitAndTini(t *testing.T) {
+	m, f := newTestManager(t, "", func(cfg *config.Config) { cfg.DefaultIdleReapS = 0 })
+	pod := testPod("infra")
+	ctx := context.Background()
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	// Simulate real Docker Engine `GET /containers/{id}/top` where PIDs are host
+	// PIDs (not container PID 1) and both `HostConfig.Init: true` (docker-init)
+	// and Dockerfile ENTRYPOINT (`tini -- sleep infinity`) are present.
+	f.mu.Lock()
+	f.containers["ratchet-pod-infra"].procs = []*fakeProc{
+		{pid: 2345678, cmd: "/sbin/docker-init -- /usr/bin/tini -- sleep infinity", running: true},
+		{pid: 2345690, cmd: "/usr/bin/tini -- sleep infinity", running: true},
+		{pid: 2345691, cmd: "sleep infinity", running: true},
+	}
+	f.mu.Unlock()
+
+	st, err := m.PodStatus(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodStatus: %v", err)
+	}
+	if st.UserProcs != 0 {
+		t.Fatalf("PodStatus UserProcs = %d, want 0", st.UserProcs)
+	}
+	if st.State != "idle_grace" {
+		t.Fatalf("PodStatus State = %q, want idle_grace", st.State)
+	}
+
+	topSt, err := m.PodTop(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodTop: %v", err)
+	}
+	if topSt.UserProcs != 0 || topSt.State != "idle_grace" {
+		t.Fatalf("PodTop = (userProcs=%d, state=%q), want (0, idle_grace)", topSt.UserProcs, topSt.State)
+	}
+
+	// Because idleSince was already set and DefaultIdleReapS == 0, the next reap
+	// pass must reap the idle container while keeping the workspace volume.
+	m.reapPass(ctx)
+
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	cid := ps.containerID
+	ps.mu.Unlock()
+	if cid != "" {
+		t.Fatalf("expected container to be reaped, still had containerID=%q", cid)
+	}
+	f.mu.Lock()
+	_, exists := f.containers["ratchet-pod-infra"]
+	vol := f.volumes["ratchet-ws-infra"]
+	f.mu.Unlock()
+	if exists {
+		t.Fatal("expected container ratchet-pod-infra to be removed after reap")
+	}
+	if !vol {
+		t.Fatal("expected workspace volume ratchet-ws-infra to be preserved")
+	}
+
+	// Ensure user-wrapped `tini -- my-daemon` or `sleep 100` are still counted as user workloads.
+	if isSystemAnchorProc(500, "/usr/bin/tini -- python3 app.py") {
+		t.Fatal("user command wrapped in tini should not be classified as system anchor")
+	}
+	if isSystemAnchorProc(501, "sleep 100") {
+		t.Fatal("sleep 100 should not be classified as system anchor")
+	}
+}

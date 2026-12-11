@@ -3096,10 +3096,22 @@ function podTopTableHead(showActions = true) {
   return `<thead><tr><th>PID</th><th>USER</th><th>S</th><th>CPU%</th><th>MEM%</th><th>RSS</th><th>TIME+</th><th>THR</th><th>COMMAND</th>${showActions ? "<th>ACTION</th>" : ""}</tr></thead>`;
 }
 
+function isSystemProc(p) {
+  if (!p) return false;
+  if (p.pid === 1) return true;
+  const c = String(p.command || "").trim().replace(/\s+/g, " ");
+  if (!c) return false;
+  if (c === "sleep infinity" || c === "/bin/sleep infinity" || c === "/usr/bin/sleep infinity") return true;
+  if (c === "[docker-init]" || c === "[tini]" || c === "[sleep]") return true;
+  if (/^(?:\/sbin\/)?docker-init(?:\s|$)/.test(c) || /^\/dev\/init(?:\s|$)/.test(c)) return true;
+  if (/^(?:\/usr\/bin\/)?tini(?:\s+--)?$/.test(c) || /^(?:\/usr\/bin\/)?tini\s+.*(?:\s|\/)sleep infinity$/.test(c)) return true;
+  return false;
+}
+
 function podTopFilteredSorted(vm, pt) {
   let procs = (vm && vm.processes) || [];
   if (!pt.showInit) {
-    procs = procs.filter((p) => p.pid !== 1 && String(p.command || "").trim() !== "sleep infinity");
+    procs = procs.filter((p) => !isSystemProc(p));
   }
   if (pt.filter) {
     const q = String(pt.filter).toLowerCase();
@@ -3129,9 +3141,7 @@ function renderPodTopRows(procs, vm, podId, showActions = true) {
   return procs
     .map((p) => {
       const pid = p.pid ?? "—";
-      const isInit = pid === 1;
-      const isSleep = String(p.command || "").trim() === "sleep infinity";
-      const killable = !isInit && !isSleep && p.running !== false;
+      const killable = !isSystemProc(p) && p.running !== false;
       const cpu = Number(p.cpu_percent) || 0;
       const mem = Number(p.mem_percent) || 0;
       const rss = fmtBytes(p.rss_bytes ?? 0);
@@ -3304,7 +3314,7 @@ function renderPodTopTableOnly() {
     return;
   }
   const all = vm.processes || [];
-  const systemHidden = podTop.showInit ? 0 : all.filter((p) => p.pid === 1 || String(p.command || "").trim() === "sleep infinity").length;
+  const systemHidden = podTop.showInit ? 0 : all.filter(isSystemProc).length;
   const filtered = podTopFilteredSorted(vm, podTop);
   if (tbody) tbody.innerHTML = renderPodTopRows(filtered, vm, podTop.podId, true);
   if (note) note.innerHTML = systemHidden > 0 ? `<span class="muted small">${systemHidden} system proc${systemHidden === 1 ? "" : "s"} hidden</span>` : "";

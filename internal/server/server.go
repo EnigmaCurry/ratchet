@@ -661,12 +661,33 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("botID")
+	bot, err := s.deps.Store.GetBot(r.Context(), botID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
 	if s.deps.Actor != nil {
 		s.deps.Actor.StopBot(botID)
 	}
 	if err := s.deps.Store.DeleteBot(r.Context(), botID); err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	// If no bots remain in the pod, put its stateless VM container to sleep
+	// immediately (preserving the workspace volume).
+	if s.deps.Sandbox != nil {
+		if remaining, err := s.deps.Store.ListBotsByPod(r.Context(), bot.PodID); err == nil && len(remaining) == 0 {
+			if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil {
+				_ = s.deps.Sandbox.ResetPodVM(r.Context(), pod)
+				if s.deps.Hub != nil {
+					s.deps.Hub.Publish(model.SSEEvent{
+						Type:    "pod_vm_status",
+						PodID:   pod.ID,
+						Payload: s.podVMStatus(r.Context(), pod),
+					})
+				}
+			}
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

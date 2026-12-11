@@ -273,6 +273,7 @@ type fakeSandbox struct {
 	topErr    error
 	killErr   error
 	killed    []killReq
+	resetPods []string
 }
 
 type killReq struct {
@@ -336,7 +337,12 @@ func (f *fakeSandbox) KillPodPID(_ context.Context, pod model.Pod, pid int, sign
 	f.killed = append(f.killed, killReq{pid: pid, signal: signal})
 	return f.killErr
 }
-func (f *fakeSandbox) ResetPodVM(context.Context, model.Pod) error               { return nil }
+func (f *fakeSandbox) ResetPodVM(_ context.Context, pod model.Pod) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resetPods = append(f.resetPods, pod.ID)
+	return nil
+}
 func (f *fakeSandbox) RemovePodResources(context.Context, model.Pod, bool) error { return nil }
 func (f *fakeSandbox) BeginTurn(string)                                          {}
 func (f *fakeSandbox) EndTurn(string)                                            {}
@@ -746,5 +752,71 @@ func TestTranscribeUpstreamFailureLogsAnd502(t *testing.T) {
 	entries := logs.List()
 	if len(entries) != 1 || entries[0].Source != "stt" || entries[0].Level != "error" || !strings.Contains(entries[0].Details, "upstream boom") {
 		t.Fatalf("unexpected log entries: %+v", entries)
+	}
+}
+
+func TestDeleteLastBotSleepsPodVM(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "sleep-pod", DisplayName: "Sleep"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	b1, err := st.CreateBot(context.Background(), model.Bot{PodID: pod.ID, Name: "b1", DisplayName: "B1"})
+	if err != nil {
+		t.Fatalf("CreateBot b1: %v", err)
+	}
+	b2, err := st.CreateBot(context.Background(), model.Bot{PodID: pod.ID, Name: "b2", DisplayName: "B2"})
+	if err != nil {
+		t.Fatalf("CreateBot b2: %v", err)
+	}
+
+	sb := newFakeSandbox()
+	fa := &fakeActor{st: st}
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Actor:           fa,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// Deleting the first bot while b2 remains must NOT reset/sleep the Pod VM.
+	req := httptest.NewRequest(http.MethodDelete, "/api/bots/"+b1.ID, nil)
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE b1 expected 204, got %d: %s", rec.Code, rec.Body.String())
+	}
+	sb.mu.Lock()
+	resetsAfterFirst := len(sb.resetPods)
+	sb.mu.Unlock()
+	if resetsAfterFirst != 0 {
+		t.Fatalf("expected 0 Pod VM resets while another bot remains, got %d", resetsAfterFirst)
+	}
+
+	// Deleting the last remaining bot in the Pod MUST put the Pod VM to sleep.
+	req = httptest.NewRequest(http.MethodDelete, "/api/bots/"+b2.ID, nil)
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE b2 expected 204, got %d: %s", rec.Code, rec.Body.String())
+	}
+	sb.mu.Lock()
+	gotResets := append([]string(nil), sb.resetPods...)
+	sb.mu.Unlock()
+	if len(gotResets) != 1 || gotResets[0] != pod.ID {
+		t.Fatalf("expected ResetPodVM(%q) after deleting last bot, got %v", pod.ID, gotResets)
 	}
 }

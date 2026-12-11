@@ -129,8 +129,8 @@ stateDiagram-v2
    - When `notify_on_exit: true`, `SandboxManager` wakes the owning bot via a `process_event` in its mailbox as soon as the background process finishes.
 3. **Indefinite Hold & Automatic Reaping:**
    - Every 30 seconds, `SandboxManager` inspects each running `ratchet-pod-<slug>` container's process list (`docker top` / `/proc`).
-   - While **any** process beyond PID 1 (`tini` + anchor) is running inside that Pod—whether `drtctl`, an SSH tunnel, `tmux`, or a dev server started by `coder` for `tester`—that Pod's container stays active indefinitely.
-   - Once all processes inside that Pod exit and no bot turn in that Pod is active for `IDLE_REAP_GRACE_SECONDS` (`120s`), `SandboxManager` stops and removes that Pod's container. Ephemeral rootfs drift vanishes; `ratchet-ws-<slug>` persists cleanly for the next boot.
+   - While **any** user process beyond the container init/anchor chain (`docker-init`, `tini -- sleep infinity`, `sleep infinity`—excluded across both container `/proc` and host-PID `docker top`) is running inside that Pod—whether `drtctl`, an SSH tunnel, `tmux`, or a dev server started by `coder` for `tester`—that Pod's container stays active indefinitely.
+   - Once all user processes inside that Pod exit and no bot turn in that Pod is active for `IDLE_REAP_GRACE_SECONDS` (`120s`), `SandboxManager` stops and removes that Pod's container (`docker rm -f`). Deleting the last remaining bot in a Pod also reaps its container immediately (and 0-bot Pods are reaped on Control Plane startup). Ephemeral rootfs drift vanishes; `ratchet-ws-<slug>` persists cleanly for the next boot.
 
 ---
 
