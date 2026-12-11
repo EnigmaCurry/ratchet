@@ -98,11 +98,13 @@ main() {
         if ! is_tty || [ -z "$LAST_DEPLOYED_EPOCH" ] || [ -z "$LAST_DEPLOYED_SHA" ]; then
             return
         fi
-        local now_ep elapsed cols max_len line
+        local now_ep elapsed delta_str delta_tag green_tag cols max_len line
         now_ep="$(date +%s)"
         elapsed="$((now_ep - LAST_DEPLOYED_EPOCH))"
-        # Pure ASCII so character length == display columns (prevents UTF-8 byte-slice issues).
-        line="[sync-reinstall] Live: ${LAST_DEPLOYED_SHA:0:7} | deployed ${LAST_DEPLOYED_AT} ($(format_elapsed "$elapsed") ago)"
+        delta_str="$(format_elapsed "$elapsed")"
+        delta_tag="(${delta_str} ago)"
+        # Pure ASCII before column truncation so character length == display columns.
+        line="[sync-reinstall] Live: ${LAST_DEPLOYED_SHA:0:7} | deployed ${LAST_DEPLOYED_AT} ${delta_tag}"
         cols="$(detect_term_cols)"
         if [ "$cols" -gt 96 ]; then
             line="${line} | ${REPO}@${BRANCH}"
@@ -113,9 +115,14 @@ main() {
                 line="${line:0:max_len}"
             fi
         fi
+        # Highlight the elapsed delta in green during the first 2 minutes (< 120s).
+        if [ "$elapsed" -lt 120 ] && [ -z "${NO_COLOR:-}" ]; then
+            green_tag=$'\033[1;32m'"${delta_tag}"$'\033[0m'
+            line="${line/"$delta_tag"/$green_tag}"
+        fi
         # Disable auto-wrap (\033[?7l) while overwriting in place and clear to EOL (\033[K)
         # so the status line can never soft-wrap onto a new terminal row.
-        printf '\r\033[?7l%s\033[K\033[?7h' "$line"
+        printf '\r\033[?7l%s\033[0m\033[K\033[?7h' "$line"
         STATUS_LINE_ACTIVE=1
     }
 
