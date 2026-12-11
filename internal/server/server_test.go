@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -14,8 +15,10 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -415,6 +418,15 @@ type fakeSandbox struct {
 	resetPods   []string
 	appliedPods []model.Pod
 	renames     []renameReq
+
+	termActive    bool
+	termActiveErr error
+	serveErr      error
+	serveCalls    int
+	lastResize    [2]int
+	stopKilled    int
+	stopErr       error
+	stopCalls     int
 }
 
 type killReq struct {
@@ -593,6 +605,72 @@ func (f *fakeSandbox) EndTurn(string)                                {}
 func (f *fakeSandbox) SetExitCallback(func(model.ProcessExitNotice)) {}
 func (f *fakeSandbox) SetVMStatusCallback(func(model.PodVMStatus))   {}
 func (f *fakeSandbox) StartReaper(context.Context)                   {}
+
+func (f *fakeSandbox) PodTerminalActive(_ context.Context, _ model.Pod) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.termActive, f.termActiveErr
+}
+
+func (f *fakeSandbox) StopPodTerminal(_ context.Context, _ model.Pod) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopCalls++
+	return f.stopKilled, f.stopErr
+}
+
+func (f *fakeSandbox) ServePodTerminal(ctx context.Context, pod model.Pod, start bool, rows, cols int, stdin io.Reader, stdout io.Writer, onStarted func(func(int, int))) (bool, int, error) {
+	f.mu.Lock()
+	f.serveCalls++
+	termActive := f.termActive
+	serveErr := f.serveErr
+	f.mu.Unlock()
+
+	if serveErr != nil {
+		return false, 0, serveErr
+	}
+	if !start && !termActive {
+		return false, 0, model.ErrTerminalNotRunning
+	}
+	if onStarted != nil {
+		onStarted(func(r, c int) {
+			f.mu.Lock()
+			f.lastResize = [2]int{r, c}
+			f.mu.Unlock()
+		})
+	}
+
+	buf := make([]byte, 4096)
+	for {
+		type readRes struct {
+			n   int
+			err error
+		}
+		ch := make(chan readRes, 1)
+		go func() {
+			n, err := stdin.Read(buf)
+			ch <- readRes{n, err}
+		}()
+		select {
+		case <-ctx.Done():
+			return false, 0, nil
+		case rr := <-ch:
+			if rr.n > 0 {
+				data := append([]byte(nil), buf[:rr.n]...)
+				if i := bytes.IndexByte(data, 0x04); i >= 0 {
+					if i > 0 {
+						_, _ = stdout.Write(data[:i])
+					}
+					return false, 0, nil
+				}
+				_, _ = stdout.Write(data)
+			}
+			if rr.err != nil {
+				return false, 0, nil
+			}
+		}
+	}
+}
 
 func TestInterviewReplyAndMediaEndpoints(t *testing.T) {
 	tmp := t.TempDir()
@@ -2307,4 +2385,448 @@ func TestWorkspaceExportEndpoint(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "export boom") {
 		t.Fatalf("500 body missing error detail: %s", rec.Body.String())
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Pod terminal: status/stop/reup REST endpoints
+// ---------------------------------------------------------------------------
+
+func TestPodTerminalStatusStopAndReup(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	vt := vault.New()
+	cfg := config.Config{
+		AuthUserHeader:   "X-Forwarded-User",
+		DefaultAutoLockS: 43200,
+		MaxBotHops:       12,
+	}
+	sb := newFakeSandbox()
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Vault:           vt,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+	do := func(method, path string, body any) *httptest.ResponseRecorder {
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, r)
+		req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	plain, err := st.CreatePod(context.Background(), model.Pod{Slug: "plain-term", DisplayName: "Plain"})
+	if err != nil {
+		t.Fatalf("CreatePod plain: %v", err)
+	}
+	enc, err := st.CreatePod(context.Background(), model.Pod{Slug: "secret-term", DisplayName: "Secret", Encrypted: true, AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("CreatePod enc: %v", err)
+	}
+
+	// 1. Status for a non-encrypted pod: inactive, encrypted=false, locked=false.
+	rec := do(http.MethodGet, "/api/pods/"+plain.ID+"/terminal/status", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("terminal/status expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var status map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if status["active"] != false || status["encrypted"] != false || status["locked"] != false {
+		t.Fatalf("unexpected plain status: %+v", status)
+	}
+
+	// 2. Reup on a non-encrypted pod -> 400.
+	rec = do(http.MethodPost, "/api/pods/"+plain.ID+"/unlock/reup", map[string]any{"hours": 24})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("reup non-encrypted expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Reup on a locked encrypted pod -> 423.
+	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup", map[string]any{"hours": 0})
+	if rec.Code != http.StatusLocked {
+		t.Fatalf("reup locked expected 423, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Unlock then reup (default reset) -> 200 with an unlocked_until.
+	vt.UnlockPodWithDEK(enc, bytes.Repeat([]byte{0xab}, 32))
+	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup", map[string]any{"hours": 0})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reup(0) expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var reup0 map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &reup0)
+	until0s, _ := reup0["unlocked_until"].(string)
+	if until0s == "" {
+		t.Fatalf("reup(0) missing unlocked_until: %+v", reup0)
+	}
+	until0, err := time.Parse(time.RFC3339Nano, until0s)
+	if err != nil {
+		t.Fatalf("parse until0: %v", err)
+	}
+
+	// 5. Reup +24h -> 200 and unlocked_until strictly later than the default reset.
+	rec = do(http.MethodPost, "/api/pods/"+enc.ID+"/unlock/reup", map[string]any{"hours": 24})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reup(24) expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var reup24 map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &reup24)
+	until24s, _ := reup24["unlocked_until"].(string)
+	until24, err := time.Parse(time.RFC3339Nano, until24s)
+	if err != nil {
+		t.Fatalf("parse until24: %v", err)
+	}
+	if !until24.After(until0) {
+		t.Fatalf("reup(24) until %v should be later than reup(0) until %v", until24, until0)
+	}
+
+	// 6. Stop endpoint returns inactive + killed_pids (0 in the fake).
+	sb.stopKilled = 7
+	rec = do(http.MethodPost, "/api/pods/"+plain.ID+"/terminal/stop", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("terminal/stop expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var stop map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &stop)
+	if stop["active"] != false || stop["killed_pids"] != float64(7) {
+		t.Fatalf("unexpected stop response: %+v", stop)
+	}
+	sb.mu.Lock()
+	if sb.stopCalls != 1 {
+		sb.mu.Unlock()
+		t.Fatalf("StopPodTerminal calls = %d, want 1", sb.stopCalls)
+	}
+	sb.mu.Unlock()
+}
+
+// ---------------------------------------------------------------------------
+// Pod terminal: WebSocket RFC 6455 end-to-end
+// ---------------------------------------------------------------------------
+
+func wsTestDial(t *testing.T, tsURL, path string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	u, err := url.Parse(tsURL)
+	if err != nil {
+		t.Fatalf("parse ts url: %v", err)
+	}
+	conn, err := net.Dial("tcp", u.Host)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	key := base64.StdEncoding.EncodeToString([]byte("ratchet-test-key-0123456789abcdef"))
+	req := "GET " + path + " HTTP/1.1\r\n" +
+		"Host: " + u.Host + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: " + key + "\r\n" +
+		"Sec-WebSocket-Version: 13\r\n" +
+		"X-Forwarded-User: ryan@rymcg.tech\r\n\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatalf("write handshake: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if !strings.Contains(statusLine, "101") {
+		t.Fatalf("expected 101, got %q", statusLine)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read headers: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	return conn, br
+}
+
+func wsWriteFrame(t *testing.T, conn net.Conn, opcode byte, payload []byte) {
+	t.Helper()
+	wsWriteFrameFin(t, conn, true, opcode, payload)
+}
+
+func wsWriteFrameFin(t *testing.T, conn net.Conn, fin bool, opcode byte, payload []byte) {
+	t.Helper()
+	var hdr [10]byte
+	b0 := opcode & 0x0f
+	if fin {
+		b0 |= 0x80
+	}
+	hdr[0] = b0
+	l := len(payload)
+	n := 0
+	switch {
+	case l < 126:
+		hdr[1] = 0x80 | byte(l)
+		n = 2
+	case l <= 0xffff:
+		hdr[1] = 0x80 | 126
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(l))
+		n = 4
+	default:
+		hdr[1] = 0x80 | 127
+		binary.BigEndian.PutUint64(hdr[2:10], uint64(l))
+		n = 10
+	}
+	if _, err := conn.Write(hdr[:n]); err != nil {
+		t.Fatalf("write frame header: %v", err)
+	}
+	maskKey := [4]byte{0x11, 0x22, 0x33, 0x44}
+	if _, err := conn.Write(maskKey[:]); err != nil {
+		t.Fatalf("write mask key: %v", err)
+	}
+	if l > 0 {
+		masked := make([]byte, l)
+		for i := range payload {
+			masked[i] = payload[i] ^ maskKey[i%4]
+		}
+		if _, err := conn.Write(masked); err != nil {
+			t.Fatalf("write frame payload: %v", err)
+		}
+	}
+}
+
+func wsReadFrameRaw(br *bufio.Reader) (opcode byte, payload []byte, err error) {
+	var hdr [2]byte
+	if _, err = io.ReadFull(br, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	opcode = hdr[0] & 0x0f
+	length := uint64(hdr[1] & 0x7f)
+	switch length {
+	case 126:
+		var ext [2]byte
+		if _, err = io.ReadFull(br, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		length = uint64(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err = io.ReadFull(br, ext[:]); err != nil {
+			return 0, nil, err
+		}
+		length = binary.BigEndian.Uint64(ext[:])
+	}
+	payload = make([]byte, length)
+	if length > 0 {
+		if _, err = io.ReadFull(br, payload); err != nil {
+			return 0, nil, err
+		}
+	}
+	return opcode, payload, nil
+}
+
+func wsReadFrame(t *testing.T, br *bufio.Reader) (opcode byte, payload []byte) {
+	t.Helper()
+	opcode, payload, err := wsReadFrameRaw(br)
+	if err != nil {
+		t.Fatalf("read frame: %v", err)
+	}
+	return opcode, payload
+}
+
+func wsReadText(t *testing.T, br *bufio.Reader) map[string]any {
+	t.Helper()
+	op, payload := wsReadFrame(t, br)
+	if op != 0x1 {
+		t.Fatalf("expected text frame (0x1), got opcode 0x%x payload=%q", op, payload)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(payload, &m); err != nil {
+		t.Fatalf("decode text frame %q: %v", payload, err)
+	}
+	return m
+}
+
+func wsReadClose(t *testing.T, br *bufio.Reader) {
+	t.Helper()
+	op, payload := wsReadFrame(t, br)
+	if op != 0x8 {
+		t.Fatalf("expected close frame (0x8), got opcode 0x%x", op)
+	}
+	if len(payload) >= 2 && binary.BigEndian.Uint16(payload[:2]) != 1000 {
+		t.Fatalf("expected close code 1000, got %d", binary.BigEndian.Uint16(payload[:2]))
+	}
+}
+
+func TestPodTerminalWebSocketEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{
+		AuthUserHeader:   "X-Forwarded-User",
+		DefaultAutoLockS: 43200,
+		MaxBotHops:       12,
+	}
+	sb := newFakeSandbox()
+	vt := vault.New()
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Vault:           vt,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	t.Run("attach-inactive", func(t *testing.T) {
+		pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "ws-attach", DisplayName: "Attach"})
+		if err != nil {
+			t.Fatalf("CreatePod: %v", err)
+		}
+		sb.mu.Lock()
+		sb.termActive = false
+		sb.mu.Unlock()
+
+		_, br := wsTestDial(t, ts.URL, "/api/pods/"+pod.ID+"/terminal/ws?mode=attach")
+		m := wsReadText(t, br)
+		if m["type"] != "inactive" || m["tmux_active"] != false {
+			t.Fatalf("unexpected attach-inactive message: %+v", m)
+		}
+		wsReadClose(t, br)
+	})
+
+	t.Run("start-bidirectional", func(t *testing.T) {
+		pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "ws-start", DisplayName: "Start"})
+		if err != nil {
+			t.Fatalf("CreatePod: %v", err)
+		}
+		conn, br := wsTestDial(t, ts.URL, "/api/pods/"+pod.ID+"/terminal/ws?mode=start&cols=100&rows=40")
+
+		m := wsReadText(t, br)
+		if m["type"] != "ready" || m["tmux_active"] != true {
+			t.Fatalf("unexpected ready message: %+v", m)
+		}
+
+		// Bidirectional binary PTY bytes.
+		wsWriteFrame(t, conn, 0x2, []byte("hello "))
+		op, payload := wsReadFrame(t, br)
+		if op != 0x2 || string(payload) != "hello " {
+			t.Fatalf("echo = op 0x%x %q, want binary \"hello \"", op, payload)
+		}
+
+		// Resize control message.
+		wsWriteFrame(t, conn, 0x1, []byte(`{"type":"resize","rows":50,"cols":120}`))
+
+		// Ctrl-D (0x04) exits the only tmux session.
+		wsWriteFrame(t, conn, 0x2, []byte{0x04})
+		m = wsReadText(t, br)
+		if m["type"] != "exit" || m["tmux_active"] != false {
+			t.Fatalf("unexpected exit message: %+v", m)
+		}
+		wsReadClose(t, br)
+
+		sb.mu.Lock()
+		lastResize := sb.lastResize
+		sb.mu.Unlock()
+		if lastResize != [2]int{50, 120} {
+			t.Fatalf("lastResize = %v, want [50 120]", lastResize)
+		}
+	})
+
+	t.Run("ping-pong", func(t *testing.T) {
+		pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "ws-ping", DisplayName: "Ping"})
+		if err != nil {
+			t.Fatalf("CreatePod: %v", err)
+		}
+		conn, br := wsTestDial(t, ts.URL, "/api/pods/"+pod.ID+"/terminal/ws?mode=start")
+
+		m := wsReadText(t, br)
+		if m["type"] != "ready" {
+			t.Fatalf("unexpected ready message: %+v", m)
+		}
+
+		// Ping -> auto Pong.
+		wsWriteFrame(t, conn, 0x9, []byte("keepalive"))
+		op, _ := wsReadFrame(t, br)
+		if op != 0xA {
+			t.Fatalf("expected pong (0xA), got opcode 0x%x", op)
+		}
+
+		// Fragmented text control message reassembles to {"type":"ping"}.
+		wsWriteFrameFin(t, conn, false, 0x1, []byte(`{"type":"pi`))
+		wsWriteFrameFin(t, conn, true, 0x0, []byte(`ng"}`))
+		m = wsReadText(t, br)
+		if m["type"] != "pong" {
+			t.Fatalf("unexpected fragmented ping reply: %+v", m)
+		}
+
+		// Clean shutdown via Ctrl-D.
+		wsWriteFrame(t, conn, 0x2, []byte{0x04})
+		m = wsReadText(t, br)
+		if m["type"] != "exit" {
+			t.Fatalf("unexpected exit message: %+v", m)
+		}
+		wsReadClose(t, br)
+	})
+
+	t.Run("encrypted-lockout-mid-session", func(t *testing.T) {
+		pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "ws-lock", DisplayName: "Lock", Encrypted: true, AutoLockSeconds: 1})
+		if err != nil {
+			t.Fatalf("CreatePod: %v", err)
+		}
+		vt.UnlockPodWithDEK(pod, bytes.Repeat([]byte{0xcd}, 32))
+
+		conn, br := wsTestDial(t, ts.URL, "/api/pods/"+pod.ID+"/terminal/ws?mode=start")
+		_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
+
+		m := wsReadText(t, br)
+		if m["type"] != "ready" || m["tmux_active"] != true {
+			t.Fatalf("unexpected ready message: %+v", m)
+		}
+
+		// The 1s auto-lock expires and the 2s enforcer should force lockout.
+		_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
+		var gotLocked bool
+		for {
+			op, payload, err := wsReadFrameRaw(br)
+			if err != nil {
+				t.Fatalf("read frame while awaiting lockout: %v", err)
+			}
+			if op == 0x1 {
+				var msg map[string]any
+				if json.Unmarshal(payload, &msg) == nil && msg["type"] == "locked" {
+					gotLocked = true
+					break
+				}
+			}
+		}
+		if !gotLocked {
+			t.Fatal("did not receive locked message before deadline")
+		}
+		wsReadClose(t, br)
+
+		sb.mu.Lock()
+		reset := append([]string(nil), sb.resetPods...)
+		sb.mu.Unlock()
+		if len(reset) != 1 || reset[0] != pod.ID {
+			t.Fatalf("expected ResetPodVM(%q), got %v", pod.ID, reset)
+		}
+	})
 }

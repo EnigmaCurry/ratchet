@@ -1,0 +1,360 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// podTerminalManager is the narrow slice of SandboxManager used by the pod
+// terminal endpoints. *sandbox.SandboxManager and fakeSandbox both implement it;
+// s.deps.Sandbox is type-asserted to it (same pattern as security.go).
+type podTerminalManager interface {
+	PodTerminalActive(ctx context.Context, pod model.Pod) (bool, error)
+	ServePodTerminal(ctx context.Context, pod model.Pod, start bool, rows, cols int, stdin io.Reader, stdout io.Writer, onStarted func(resize func(r, c int))) (tmuxStillActive bool, exitCode int, err error)
+	StopPodTerminal(ctx context.Context, pod model.Pod) (int, error)
+	ResetPodVM(ctx context.Context, pod model.Pod) error
+}
+
+// podUnlockedUntil returns the auto-lock deadline for an encrypted unlocked Pod
+// (nil for non-encrypted Pods, or when the Vault is unavailable).
+func (s *Server) podUnlockedUntil(pod model.Pod) *time.Time {
+	if !pod.Encrypted || s.deps.Vault == nil {
+		return nil
+	}
+	_, until := s.deps.Vault.PodLockState(pod)
+	return until
+}
+
+// publishPodVMStatus broadcasts a fresh pod_vm_status SSE event.
+func (s *Server) publishPodVMStatus(ctx context.Context, pod model.Pod) {
+	if s.deps.Hub == nil {
+		return
+	}
+	st := s.podVMStatus(ctx, pod)
+	s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: st})
+}
+
+// handleGetPodTerminalStatus reports whether the pod-wide tmux terminal is
+// active without booting the container or touching the Vault.
+func (s *Server) handleGetPodTerminalStatus(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	active := false
+	if tm, ok := s.deps.Sandbox.(podTerminalManager); ok {
+		if a, aerr := tm.PodTerminalActive(r.Context(), pod); aerr == nil {
+			active = a
+		}
+	}
+	locked := s.isPodLocked(pod)
+	var until any
+	if u := s.podUnlockedUntil(pod); u != nil {
+		until = *u
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pod_id":         pod.ID,
+		"active":         active,
+		"encrypted":      pod.Encrypted,
+		"locked":         locked,
+		"unlocked_until": until,
+	})
+}
+
+// handleStopPodTerminal kills the pod-wide tmux session and its process tree.
+func (s *Server) handleStopPodTerminal(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	tm, ok := s.deps.Sandbox.(podTerminalManager)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "sandbox does not support pod terminal")
+		return
+	}
+	killed, err := tm.StopPodTerminal(r.Context(), pod)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.publishPodVMStatus(r.Context(), pod)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pod_id":      pod.ID,
+		"active":      false,
+		"killed_pids": killed,
+	})
+}
+
+// handleReupPodUnlock refreshes an unlocked encrypted Pod's sliding window and
+// optionally extends it (e.g. {"hours": 24}).
+func (s *Server) handleReupPodUnlock(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Vault == nil {
+		writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
+		return
+	}
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if !pod.Encrypted {
+		writeError(w, http.StatusBadRequest, "pod is not encrypted")
+		return
+	}
+	var req struct {
+		Hours float64 `json:"hours"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	}
+	until, err := s.deps.Vault.ReupPodUnlock(pod, time.Duration(req.Hours*float64(time.Hour)))
+	if err != nil {
+		if errors.Is(err, model.ErrPodLocked) {
+			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
+		} else {
+			writeError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	s.publishPodVMStatus(r.Context(), pod)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pod_id":         pod.ID,
+		"unlocked_until": until,
+	})
+}
+
+// wsBinaryWriter adapts a *wsConn into an io.Writer emitting binary frames.
+type wsBinaryWriter struct{ ws *wsConn }
+
+func (w *wsBinaryWriter) Write(p []byte) (int, error) {
+	if err := w.ws.WriteBinary(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// handlePodTerminalWS upgrades to WebSocket and bridges it to the pod-wide tmux
+// PTY, enforcing strict encrypted-Pod lockout.
+func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	tm, ok := s.deps.Sandbox.(podTerminalManager)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "sandbox does not support pod terminal")
+		return
+	}
+
+	mode := r.URL.Query().Get("mode")
+	if mode != "start" {
+		mode = "attach"
+	}
+	cols, rows := 80, 24
+	if v, e := strconv.Atoi(r.URL.Query().Get("cols")); e == nil && v >= 1 && v <= 1000 {
+		cols = v
+	}
+	if v, e := strconv.Atoi(r.URL.Query().Get("rows")); e == nil && v >= 1 && v <= 500 {
+		rows = v
+	}
+
+	ws, err := upgradeWebSocket(w, r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	defer ws.Close()
+
+	// Refuse a locked encrypted Pod cleanly up-front.
+	if pod.Encrypted && s.deps.Vault != nil {
+		if locked, _ := s.deps.Vault.PodLockState(pod); locked {
+			_ = ws.WriteJSON(map[string]any{"type": "locked", "tmux_active": false})
+			_ = ws.CloseNormal("")
+			return
+		}
+	}
+
+	termCtx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	var lockoutFired atomic.Bool
+
+	// Strict lockout enforcer: poll the Vault every 2s while the WS is open.
+	if pod.Encrypted && s.deps.Vault != nil {
+		go func() {
+			t := time.NewTicker(2 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-termCtx.Done():
+					return
+				case <-t.C:
+					locked, _ := s.deps.Vault.PodLockState(pod)
+					if locked {
+						lockoutFired.Store(true)
+						_ = ws.WriteJSON(map[string]any{"type": "locked", "tmux_active": false})
+						cancel()
+						bg := context.Background()
+						if s.deps.Actor != nil && s.deps.Store != nil {
+							if bots, berr := s.deps.Store.ListBotsByPod(bg, pod.ID); berr == nil {
+								for _, b := range bots {
+									s.deps.Actor.StopBot(b.ID)
+								}
+							}
+						}
+						_ = tm.ResetPodVM(bg, pod)
+						s.publishPodVMStatus(bg, pod)
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	ptyStdinR, ptyStdinW := io.Pipe()
+	defer ptyStdinW.Close()
+	defer ptyStdinR.Close()
+
+	var resizeMu sync.Mutex
+	var resizeFn func(r, c int)
+	curRows, curCols := rows, cols
+
+	onStarted := func(resize func(r, c int)) {
+		resizeMu.Lock()
+		resizeFn = resize
+		resizeMu.Unlock()
+		_ = ws.WriteJSON(map[string]any{
+			"type":           "ready",
+			"pod_id":         pod.ID,
+			"tmux_active":    true,
+			"unlocked_until": s.podUnlockedUntil(pod),
+		})
+		s.publishPodVMStatus(termCtx, pod)
+	}
+
+	type terminalResult struct {
+		stillActive bool
+		exitCode    int
+		err         error
+	}
+	termDone := make(chan terminalResult, 1)
+	go func() {
+		stillActive, code, terr := tm.ServePodTerminal(termCtx, pod, mode == "start", rows, cols, ptyStdinR, &wsBinaryWriter{ws: ws}, onStarted)
+		termDone <- terminalResult{stillActive: stillActive, exitCode: code, err: terr}
+	}()
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			opcode, payload, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			switch opcode {
+			case 0x2: // binary -> raw PTY stdin
+				_, _ = ptyStdinW.Write(payload)
+			case 0x1: // text -> control messages
+				var msg struct {
+					Type string `json:"type"`
+					Data string `json:"data"`
+					Rows int    `json:"rows"`
+					Cols int    `json:"cols"`
+				}
+				if json.Unmarshal(payload, &msg) == nil {
+					switch msg.Type {
+					case "resize":
+						resizeMu.Lock()
+						if msg.Rows > 0 {
+							curRows = msg.Rows
+						}
+						if msg.Cols > 0 {
+							curCols = msg.Cols
+						}
+						fn := resizeFn
+						r, c := curRows, curCols
+						resizeMu.Unlock()
+						if fn != nil {
+							fn(r, c)
+						}
+					case "input":
+						if msg.Data != "" {
+							_, _ = ptyStdinW.Write([]byte(msg.Data))
+						}
+					case "ping":
+						_ = ws.WriteJSON(map[string]any{"type": "pong", "unlocked_until": s.podUnlockedUntil(pod)})
+					}
+				}
+			}
+		}
+	}()
+
+	keepalive := time.NewTicker(25 * time.Second)
+	defer keepalive.Stop()
+	resizeKeepalive := time.NewTicker(4 * time.Minute)
+	defer resizeKeepalive.Stop()
+
+	var result terminalResult
+	gotResult := false
+	for !gotResult {
+		select {
+		case result = <-termDone:
+			gotResult = true
+		case <-readDone:
+			// Client disconnected: tear down the terminal session.
+			cancel()
+			result = <-termDone
+			gotResult = true
+		case <-keepalive.C:
+			_ = ws.WritePing()
+		case <-resizeKeepalive.C:
+			resizeMu.Lock()
+			fn := resizeFn
+			r, c := curRows, curCols
+			resizeMu.Unlock()
+			if fn != nil {
+				fn(r, c)
+			}
+		case <-r.Context().Done():
+			cancel()
+			result = <-termDone
+			gotResult = true
+		}
+	}
+
+	if lockoutFired.Load() {
+		_ = ws.CloseNormal("")
+		return
+	}
+
+	switch {
+	case errors.Is(result.err, model.ErrTerminalNotRunning):
+		_ = ws.WriteJSON(map[string]any{"type": "inactive", "tmux_active": false})
+		_ = ws.CloseNormal("")
+	case errors.Is(result.err, model.ErrPodLocked):
+		_ = ws.WriteJSON(map[string]any{"type": "locked", "tmux_active": false})
+		_ = ws.CloseNormal("")
+	case result.err != nil && !result.stillActive:
+		_ = ws.WriteJSON(map[string]any{"type": "error", "message": result.err.Error(), "tmux_active": false})
+		_ = ws.CloseNormal("")
+	case result.stillActive:
+		_ = ws.WriteJSON(map[string]any{"type": "detached", "tmux_active": true})
+		_ = ws.CloseNormal("")
+	default:
+		_ = ws.WriteJSON(map[string]any{"type": "exit", "tmux_active": false, "code": result.exitCode})
+		_ = ws.CloseNormal("")
+	}
+}

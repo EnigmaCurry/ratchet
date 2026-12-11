@@ -386,3 +386,65 @@ func TestWebAuthnES256AndEdDSAPRFOptionsAndCeremonies(t *testing.T) {
 		t.Fatalf("VerifyAssertion EdDSA: %v", err)
 	}
 }
+
+func TestReupPodUnlockAndHardExpiry(t *testing.T) {
+	v := New()
+	cur := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	v.nowFn = func() time.Time { return cur }
+
+	pod := model.Pod{
+		ID:              "pod-reup",
+		Slug:            "secret",
+		Encrypted:       true,
+		AutoLockSeconds: 12 * 3600,
+	}
+	dek := bytes.Repeat([]byte{0x5a}, 32)
+	until := v.UnlockPodWithDEK(pod, dek)
+	if !until.Equal(cur.Add(12 * time.Hour)) {
+		t.Fatalf("initial until = %v, want +12h", until)
+	}
+
+	// 1. Default reset (hours=0) refreshes the sliding window to now + 12h.
+	cur = cur.Add(6 * time.Hour)
+	until, err := v.ReupPodUnlock(pod, 0)
+	if err != nil {
+		t.Fatalf("ReupPodUnlock(0): %v", err)
+	}
+	if !until.Equal(cur.Add(12 * time.Hour)) {
+		t.Fatalf("default reset until = %v, want +12h from now", until)
+	}
+
+	// 2. +24h extension raises the timeout to 24h and PodLockState preserves it.
+	cur = cur.Add(time.Minute)
+	until, err = v.ReupPodUnlock(pod, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("ReupPodUnlock(24h): %v", err)
+	}
+	if !until.Equal(cur.Add(24 * time.Hour)) {
+		t.Fatalf("24h extension until = %v, want +24h", until)
+	}
+	// PodLockState must NOT overwrite the extended autoLockSeconds back to
+	// pod.AutoLockSeconds (12h).
+	locked, lsUntil := v.PodLockState(pod)
+	if locked {
+		t.Fatal("expected unlocked after 24h extension")
+	}
+	if lsUntil == nil || !lsUntil.Equal(cur.Add(24*time.Hour)) {
+		t.Fatalf("PodLockState until = %v, want +24h (preserved extension)", lsUntil)
+	}
+
+	// 3. Hard expiry: advance past the 24h window -> ReupPodUnlock returns ErrPodLocked.
+	cur = cur.Add(24*time.Hour + time.Second)
+	if _, err := v.ReupPodUnlock(pod, 0); err != model.ErrPodLocked {
+		t.Fatalf("expected ErrPodLocked after hard expiry, got %v", err)
+	}
+	if _, ok := v.GetPodDEK(pod.ID); ok {
+		t.Fatal("expected DEK wiped after hard expiry")
+	}
+
+	// 4. Locked (never-unlocked) Pod returns ErrPodLocked immediately.
+	fresh := model.Pod{ID: "pod-never", Slug: "x", Encrypted: true, AutoLockSeconds: 12 * 3600}
+	if _, err := v.ReupPodUnlock(fresh, 0); err != model.ErrPodLocked {
+		t.Fatalf("expected ErrPodLocked for never-unlocked pod, got %v", err)
+	}
+}

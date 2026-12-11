@@ -29,6 +29,10 @@ const (
 	cipherDir    = "/var/lib/ratchet-cipher"
 	globalSkills = "/opt/ratchet/skills"
 	procsDir     = "/workspace/.ratchet/procs"
+
+	// webTermTmuxSocket is the dedicated pod-wide tmux socket inside the
+	// container used by the interactive web terminal.
+	webTermTmuxSocket = "/tmp/ratchet-webterm.sock"
 )
 
 // PodKeyring provides zero-knowledge in-memory DEK lookup (refreshing sliding
@@ -1443,6 +1447,7 @@ func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podSt
 	}
 	st.UserProcs = userProcs
 	st.Processes = procs
+	st.TmuxActive = hasTmuxProcess(procs)
 
 	if sample {
 		m.updateStatsLocked(ctx, ps, cid)
@@ -2014,6 +2019,386 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	return nil
 }
 
+// stopTmuxScript surgically kills the pod-wide tmux server and its entire
+// descendant process tree (server, panes, and their children) so countUserProcs
+// drops to 0 and the container can be reaped again. It prefers python3 and falls
+// back to a POSIX /proc sh implementation.
+const stopTmuxScript = `set -u
+SOCK=/tmp/ratchet-webterm.sock
+if command -v python3 >/dev/null 2>&1; then
+python3 - "$SOCK" <<'PYEOF'
+import os, signal, subprocess, sys, time
+
+sock = sys.argv[1]
+mypid = os.getpid()
+mypgid = os.getpgrp()
+
+def read_cmdline(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+def read_stat(pid):
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            return f.read()
+    except Exception:
+        return b""
+
+def stat_fields(pid):
+    data = read_stat(pid)
+    close = data.rfind(b")")
+    if close < 0:
+        return None
+    return data[close + 2:].split()
+
+def tmux_out(*args):
+    try:
+        p = subprocess.run(["tmux", "-S", sock] + list(args), capture_output=True, timeout=3)
+        return (p.stdout or b"").decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+roots = set()
+if os.path.exists(sock):
+    for line in tmux_out("list-panes", "-a", "-F", "#{pane_pid}").splitlines():
+        line = line.strip()
+        if line.isdigit():
+            roots.add(int(line))
+    srv = tmux_out("display-message", "-p", "#{pid}").strip()
+    if srv.isdigit():
+        roots.add(int(srv))
+
+children = {}
+ppid_of = {}
+pgid_of = {}
+pid_cmd = {}
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    pid = int(name)
+    cmd = read_cmdline(pid)
+    pid_cmd[pid] = cmd
+    if "tmux" in cmd and sock in cmd:
+        roots.add(pid)
+    fields = stat_fields(pid)
+    if fields is None or len(fields) < 3:
+        continue
+    ppid_of[pid] = int(fields[1])
+    pgid_of[pid] = int(fields[2])
+    children.setdefault(int(fields[1]), []).append(pid)
+
+ancestors = set()
+p = ppid_of.get(mypid, 0)
+guard = 0
+while p > 0 and p not in ancestors and guard < 256:
+    ancestors.add(p)
+    p = ppid_of.get(p, 0)
+    guard += 1
+
+victims = set()
+for r in roots:
+    if r == 1 or r == mypid or r in ancestors:
+        continue
+    if "gocryptfs" in pid_cmd.get(r, ""):
+        continue
+    stack = [r]
+    while stack:
+        pid = stack.pop()
+        if pid in victims or pid == 1 or pid == mypid or pid in ancestors:
+            continue
+        if "gocryptfs" in pid_cmd.get(pid, ""):
+            continue
+        victims.add(pid)
+        for ch in children.get(pid, []):
+            if ch not in victims:
+                stack.append(ch)
+
+pgroups = set()
+for pid in victims:
+    pg = pgid_of.get(pid, 0)
+    if pg > 1 and pg != mypgid:
+        pgroups.add(pg)
+
+try:
+    subprocess.run(["tmux", "-S", sock, "kill-server"], capture_output=True, timeout=3)
+except Exception:
+    pass
+try:
+    os.remove(sock)
+except Exception:
+    pass
+
+def signal_all(sig):
+    for pg in sorted(pgroups):
+        try:
+            os.killpg(pg, sig)
+        except Exception:
+            pass
+    for pid in sorted(victims):
+        try:
+            os.kill(pid, sig)
+        except Exception:
+            pass
+
+signal_all(signal.SIGTERM)
+deadline = time.time() + 0.35
+while time.time() < deadline:
+    alive = 0
+    for pid in victims:
+        try:
+            os.kill(pid, 0)
+            alive += 1
+        except Exception:
+            pass
+    if alive == 0:
+        break
+    time.sleep(0.05)
+signal_all(signal.SIGKILL)
+
+print(len(victims))
+PYEOF
+exit $?
+fi
+
+count=0
+pids=""
+for p in /proc/[0-9]*; do
+  pid=${p##*/}
+  cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null || true)
+  case "$cmd" in
+    *tmux*"$SOCK"*|*"$SOCK"*"tmux"*) pids="$pids $pid" ;;
+  esac
+done
+if [ -S "$SOCK" ]; then
+  for t in $(tmux -S "$SOCK" list-panes -a -F '#{pane_pid}' 2>/dev/null) $(tmux -S "$SOCK" display-message -p '#{pid}' 2>/dev/null); do
+    case " $pids " in
+      *" $t "*) ;;
+      *) pids="$pids $t" ;;
+    esac
+  done
+  tmux -S "$SOCK" kill-server 2>/dev/null || true
+  rm -f "$SOCK"
+fi
+for pid in $pids; do
+  [ "$pid" = "1" ] && continue
+  [ "$pid" = "$$" ] && continue
+  kill -TERM "$pid" 2>/dev/null || true
+  count=$((count + 1))
+done
+sleep 1
+for pid in $pids; do
+  [ "$pid" = "1" ] && continue
+  [ "$pid" = "$$" ] && continue
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+done
+echo "$count"
+`
+
+// resolveRunningContainerID returns the running container ID for pod (or "" if
+// reaped/stopped), recording it on ps so the reaper knows about it.
+func (m *SandboxManager) resolveRunningContainerID(ctx context.Context, pod model.Pod) (string, error) {
+	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	if errors.Is(err, ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !insp.State.Running {
+		return "", nil
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	ps.containerID = insp.ID
+	ps.mu.Unlock()
+	return insp.ID, nil
+}
+
+// PodTerminalActive reports whether the pod-wide tmux terminal session is
+// running. It never boots a stopped container and never touches the Vault.
+func (m *SandboxManager) PodTerminalActive(ctx context.Context, pod model.Pod) (bool, error) {
+	if pod.Encrypted {
+		if locked, _ := m.podLockState(pod); locked {
+			return false, nil
+		}
+	}
+	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !insp.State.Running {
+		return false, nil
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	ps.containerID = insp.ID
+	ps.mu.Unlock()
+
+	_, _, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"sh", "-c", `tmux -S ` + webTermTmuxSocket + ` has-session -t main 2>/dev/null`},
+	}, false)
+	if err != nil {
+		return false, err
+	}
+	return code == 0, nil
+}
+
+// ServePodTerminal attaches to (or starts) the pod-wide tmux terminal and
+// streams raw PTY bytes. It never calls touchPod (strict encrypted-Pod lockout
+// enforcement) and never boots a sleeping container when mode=attach.
+func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, start bool, rows, cols int, stdin io.Reader, stdout io.Writer, onStarted func(resize func(r, c int))) (bool, int, error) {
+	if rows <= 0 {
+		rows = 24
+	}
+	if cols <= 0 {
+		cols = 80
+	}
+
+	if pod.Encrypted {
+		if locked, _ := m.podLockState(pod); locked {
+			return false, 0, model.ErrPodLocked
+		}
+	}
+
+	var containerID string
+	var err error
+	if !start {
+		active, aerr := m.PodTerminalActive(ctx, pod)
+		if aerr != nil {
+			return false, 0, aerr
+		}
+		if !active {
+			return false, 0, model.ErrTerminalNotRunning
+		}
+		containerID, err = m.resolveRunningContainerID(ctx, pod)
+		if err != nil {
+			return false, 0, err
+		}
+		if containerID == "" {
+			return false, 0, model.ErrTerminalNotRunning
+		}
+	} else {
+		ps := m.getPodState(podKey(pod))
+		ps.mu.Lock()
+		ps.pod = pod
+		containerID, err = m.ensureLocked(ctx, ps, pod)
+		ps.mu.Unlock()
+		if err != nil {
+			return false, 0, err
+		}
+	}
+
+	env := []string{"TERM=xterm-256color", "LANG=C.UTF-8", "HOME=/workspace/home"}
+	env = append(env, sortedEnv(pod.Env)...)
+
+	var script string
+	if start {
+		script = `SOCK=` + webTermTmuxSocket + `
+export HOME=/workspace/home TERM=xterm-256color LANG=C.UTF-8
+cd /workspace 2>/dev/null || true
+if ! tmux -S "$SOCK" has-session -t main 2>/dev/null; then
+  tmux -S "$SOCK" new-session -d -s main -c /workspace -x ` + strconv.Itoa(cols) + ` -y ` + strconv.Itoa(rows) + `
+  tmux -S "$SOCK" set-option -g mouse on >/dev/null 2>&1 || true
+  tmux -S "$SOCK" set-option -g history-limit 50000 >/dev/null 2>&1 || true
+  tmux -S "$SOCK" set-option -s exit-empty on >/dev/null 2>&1 || true
+fi
+exec tmux -S "$SOCK" attach-session -t main
+`
+	} else {
+		script = `SOCK=` + webTermTmuxSocket + `
+export HOME=/workspace/home TERM=xterm-256color LANG=C.UTF-8
+tmux -S "$SOCK" has-session -t main 2>/dev/null || exit 44
+exec tmux -S "$SOCK" attach-session -t main
+`
+	}
+
+	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+		AttachStdin:  true,
+		AttachStdout: true,
+		AttachStderr: true,
+		Tty:          true,
+		Env:          env,
+		WorkingDir:   "/workspace",
+		Cmd:          []string{"sh", "-c", script},
+	})
+	if err != nil {
+		return false, 0, err
+	}
+
+	resizeFn := func(r, c int) {
+		_ = m.docker.ResizeExec(ctx, execID, r, c)
+	}
+	onReady := func() {
+		_ = m.docker.ResizeExec(ctx, execID, rows, cols)
+		if onStarted != nil {
+			onStarted(resizeFn)
+		}
+	}
+
+	exitCode, err := m.docker.StartExecTTY(ctx, execID, onReady, stdin, stdout)
+
+	if !start && exitCode == 44 {
+		return false, 44, model.ErrTerminalNotRunning
+	}
+
+	bctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	stillActive, _ := m.PodTerminalActive(bctx, pod)
+	cancel()
+	_, _ = m.PublishPodStatus(context.Background(), pod)
+	return stillActive, exitCode, err
+}
+
+// StopPodTerminal idempotently kills the pod-wide tmux server and its entire
+// descendant process tree so the container can be reaped again. It never boots
+// a stopped container.
+func (m *SandboxManager) StopPodTerminal(ctx context.Context, pod model.Pod) (int, error) {
+	if pod.Encrypted {
+		if locked, _ := m.podLockState(pod); locked {
+			return 0, nil
+		}
+	}
+	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	if errors.Is(err, ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !insp.State.Running {
+		return 0, nil
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	ps.containerID = insp.ID
+	ps.mu.Unlock()
+
+	stdout, _, _, err := m.execInContainer(ctx, insp.ID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd:          []string{"sh", "-c", stopTmuxScript},
+	}, false)
+	if err != nil {
+		_, _ = m.PublishPodStatus(context.Background(), pod)
+		return 0, err
+	}
+	killed := 0
+	if n, e := strconv.Atoi(strings.TrimSpace(stdout)); e == nil && n > 0 {
+		killed = n
+	}
+	_, _ = m.PublishPodStatus(context.Background(), pod)
+	return killed, nil
+}
+
 // botRenameScript moves /workspace/bots/$1 to /workspace/bots/$2 only when the
 // old directory exists and the destination does not already exist (safe against
 // double-renames and collisions). Arguments are validated against safeProcID.
@@ -2396,6 +2781,32 @@ func processesFromTop(top *ContainerTopResponse) []model.ProcessInfo {
 		out = append(out, model.ProcessInfo{PID: pi, Command: cmd, Running: true})
 	}
 	return out
+}
+
+// hasTmuxProcess reports whether any process in procs has tmux as its
+// executable basename (the first token of its command).
+func hasTmuxProcess(procs []model.ProcessInfo) bool {
+	for _, p := range procs {
+		fields := strings.Fields(p.Command)
+		if len(fields) == 0 {
+			continue
+		}
+		if filepath.Base(fields[0]) == "tmux" {
+			return true
+		}
+	}
+	return false
+}
+
+// PublishPodStatus samples the Pod's live VM status and broadcasts it through
+// the registered vmStatusCb so SSE pod_vm_status subscribers update at once.
+func (m *SandboxManager) PublishPodStatus(ctx context.Context, pod model.Pod) (model.PodVMStatus, error) {
+	st, err := m.PodStatus(ctx, pod)
+	if err != nil {
+		return st, err
+	}
+	m.fireVMStatus(st)
+	return st, nil
 }
 
 // validatePath cleans p and requires it to stay inside one of roots.

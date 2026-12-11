@@ -23,7 +23,7 @@ const vendorDir = join(outDir, "vendor");
 const assets = ["index.html", "app.js", "styles.css", "favicon.svg", "favicon.ico", "apple-touch-icon.png"];
 
 // Vendored UMD libraries served from /vendor/*.
-const vendorAssets = ["marked.min.js", "mermaid.min.js"];
+const vendorAssets = ["marked.min.js", "mermaid.min.js", "xterm.min.js", "xterm.css", "xterm-addon-fit.min.js"];
 
 // Start from a clean slate so stale assets never linger in the embed.
 rmSync(outDir, { recursive: true, force: true });

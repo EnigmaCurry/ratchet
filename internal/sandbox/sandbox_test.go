@@ -44,6 +44,7 @@ type fakeContainer struct {
 	nanoCPUs         int64
 	gocryptfsMounted bool
 	gocryptfsStdin   string
+	tmuxActive       bool
 	procs            []*fakeProc
 }
 
@@ -793,6 +794,31 @@ var killNegPIDRe = regexp.MustCompile(`-[0-9]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
+	if strings.Contains(script, "has-session -t main") && strings.Contains(script, "ratchet-webterm.sock") {
+		f.mu.Lock()
+		active := c != nil && c.tmuxActive
+		f.mu.Unlock()
+		if active {
+			return "", "", 0
+		}
+		return "", "", 1
+	}
+	if strings.Contains(script, "list-panes -a -F") && strings.Contains(script, "kill-server") {
+		f.mu.Lock()
+		killed := 0
+		if c != nil {
+			for _, p := range c.procs {
+				if strings.Contains(p.cmd, "tmux") {
+					p.running = false
+					p.exitCode = 143
+					killed++
+				}
+			}
+			c.tmuxActive = false
+		}
+		f.mu.Unlock()
+		return strconv.Itoa(killed), "", 0
+	}
 	if strings.Contains(script, "export-$$.7z") {
 		f.mu.Lock()
 		missing := f.sevenzMissing
@@ -2215,5 +2241,119 @@ func TestSortWorkspaceEntries(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("sort order = %v, want %v", got, want)
 		}
+	}
+}
+
+func TestHasTmuxProcessAndTerminalLifecycle(t *testing.T) {
+	// hasTmuxProcess: executable basename is the first token of the command.
+	for _, c := range []struct {
+		cmd  string
+		want bool
+	}{
+		{"tmux -S /tmp/ratchet-webterm.sock new-session -s main", true},
+		{"/usr/bin/tmux -S /tmp/ratchet-webterm.sock attach", true},
+		{"sh -c 'sleep 5'", false},
+		{"sleep infinity", false},
+		{"", false},
+	} {
+		if got := hasTmuxProcess([]model.ProcessInfo{{Command: c.cmd}}); got != c.want {
+			t.Errorf("hasTmuxProcess(%q) = %v, want %v", c.cmd, got, c.want)
+		}
+	}
+
+	m, f := newTestManager(t, "", nil)
+	ctx := context.Background()
+	pod := testPod("term")
+
+	// 1. PodTerminalActive never boots a stopped container.
+	active, err := m.PodTerminalActive(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodTerminalActive reaped: %v", err)
+	}
+	if active {
+		t.Fatal("expected inactive for reaped container")
+	}
+	f.mu.Lock()
+	_, booted := f.containers["ratchet-pod-term"]
+	f.mu.Unlock()
+	if booted {
+		t.Fatal("PodTerminalActive booted a container")
+	}
+
+	// 2. ServePodTerminal mode=attach returns ErrTerminalNotRunning without booting.
+	stillActive, code, err := m.ServePodTerminal(ctx, pod, false, 24, 80, strings.NewReader(""), io.Discard, nil)
+	if err != model.ErrTerminalNotRunning {
+		t.Fatalf("ServePodTerminal attach inactive err = %v, want ErrTerminalNotRunning", err)
+	}
+	if stillActive || code != 0 {
+		t.Fatalf("unexpected stillActive=%v code=%d", stillActive, code)
+	}
+	f.mu.Lock()
+	_, booted = f.containers["ratchet-pod-term"]
+	f.mu.Unlock()
+	if booted {
+		t.Fatal("ServePodTerminal attach booted a container")
+	}
+
+	// 3. StopPodTerminal on a stopped container is idempotent and never boots.
+	killed, err := m.StopPodTerminal(ctx, pod)
+	if err != nil {
+		t.Fatalf("StopPodTerminal reaped: %v", err)
+	}
+	if killed != 0 {
+		t.Fatalf("StopPodTerminal killed = %d, want 0", killed)
+	}
+	f.mu.Lock()
+	_, booted = f.containers["ratchet-pod-term"]
+	f.mu.Unlock()
+	if booted {
+		t.Fatal("StopPodTerminal booted a container")
+	}
+
+	// 4. Boot the container, activate tmux, then detect and surgically stop it.
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	f.mu.Lock()
+	c := f.containers["ratchet-pod-term"]
+	if c == nil {
+		f.mu.Unlock()
+		t.Fatal("container not booted")
+	}
+	c.tmuxActive = true
+	c.procs = append(c.procs,
+		&fakeProc{pid: 100, cmd: "tmux -S /tmp/ratchet-webterm.sock new-session -s main", running: true},
+		&fakeProc{pid: 101, cmd: "bash", running: true},
+	)
+	f.mu.Unlock()
+
+	active, err = m.PodTerminalActive(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodTerminalActive active: %v", err)
+	}
+	if !active {
+		t.Fatal("expected active tmux terminal")
+	}
+
+	killed, err = m.StopPodTerminal(ctx, pod)
+	if err != nil {
+		t.Fatalf("StopPodTerminal active: %v", err)
+	}
+	if killed != 1 {
+		t.Fatalf("StopPodTerminal killed = %d, want 1", killed)
+	}
+	f.mu.Lock()
+	stillTActive := c.tmuxActive
+	f.mu.Unlock()
+	if stillTActive {
+		t.Fatal("tmux still active after StopPodTerminal")
+	}
+
+	active, err = m.PodTerminalActive(ctx, pod)
+	if err != nil {
+		t.Fatalf("PodTerminalActive after stop: %v", err)
+	}
+	if active {
+		t.Fatal("expected inactive after StopPodTerminal")
 	}
 }

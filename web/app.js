@@ -152,10 +152,12 @@ const state = {
   stepUpToken: "", // ephemeral 5-minute Vault step-up token for backup key edits
   stepUpExpiresAt: 0,
   oneTimeRecoveryKey: "", // shown once in Security modal after Vault init / key rotation
-  filesPaneOpen: true, // Chat + /workspace File Browser side-by-side (wide screens)
-  mobileActivePane: "chat", // "chat" | "files" on narrow windows/phones
+  workspaceView: "files", // "hidden" | "files" | "terminal" (wide/medium screens)
+  mobileActivePane: "chat", // "chat" | "files" | "terminal" on narrow windows/phones
   unreadShownFile: false, // badge dot on the narrow Files tab when show_file fires off-screen
+  workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
   workspaceByPod: new Map(), // podId -> workspace pane state
+  terminalsByPod: new Map(), // podId -> live terminal controller (xterm + WS)
 };
 
 // ---- Persisted UI state (localStorage, best-effort) -------------------------
@@ -235,14 +237,24 @@ function persistSelectedBot() {
   else storageRemove("ratchet.selectedBotId");
 }
 
-// /workspace Files pane side-by-side preference (defaults to open on wide screens).
-function filesPaneOpenInitial() {
-  const v = storageGet("ratchet.filesPaneOpen");
-  if (v === null) return true;
-  return v !== "0";
+// /workspace side panel view preference (backwards-compatible with the old
+// "ratchet.filesPaneOpen" boolean flag).
+function workspaceViewInitial() {
+  const v = storageGet("ratchet.workspaceView");
+  if (v === "hidden" || v === "files" || v === "terminal") return v;
+  if (storageGet("ratchet.filesPaneOpen") === "0") return "hidden";
+  return "files";
 }
-function persistFilesPaneOpen() {
-  storageSet("ratchet.filesPaneOpen", state.filesPaneOpen ? "1" : "0");
+function persistWorkspaceView() {
+  storageSet("ratchet.workspaceView", state.workspaceView);
+}
+
+// Custom splitter width (integer pixels, or null when the user hasn't set one).
+function workspaceSplitPxInitial() {
+  const v = storageGet("ratchet.workspaceSplitPx");
+  if (v === null || v === "") return null;
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
 }
 
 // Restore persisted UI state on startup.
@@ -417,6 +429,18 @@ function fmtDate(iso) {
   const d = new Date(iso);
   if (isNaN(d)) return String(iso);
   return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+// Compact elapsed time for the turn-nav HUD flash ("5m12s ago", "2h04m ago").
+function fmtTurnElapsedAgo(iso) {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 60) return `${sec}s ago`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, "0")}s ago`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h${String(Math.floor((sec % 3600) / 60)).padStart(2, "0")}m ago`;
+  return `${Math.floor(sec / 86400)}d${String(Math.floor((sec % 86400) / 3600)).padStart(2, "0")}h ago`;
 }
 
 // Human-friendly CPU percentage (drops trailing noise below 10%).
@@ -994,7 +1018,10 @@ function vmPill(vm, pod) {
   const encLine = encrypted ? `\nEncryption: gocryptfs unlocked (auto-locks ${fmtRelativeUntil(vm && vm.unlocked_until)})` : "";
   const tip = `Container: ${cname}\nState: ${s}${encLine}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
   const emoji = s === "idle_grace" ? POD_IDLE_EMOJI : POD_RUNNING_EMOJI;
-  return `<button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s} — open live top`)}">${emoji}</button>`;
+  const tmuxIcon = vm && vm.tmux_active
+    ? `<button type="button" class="icon-btn pod-activity-emoji pod-tmux-icon" data-action="open-pod-terminal" data-pod-id="${escAttr(podId)}" title="Active Pod tmux session (keeping container alive) — click to open terminal" aria-label="Open Pod tmux terminal">&gt;_</button>`
+    : "";
+  return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s} — open live top`)}">${emoji}</button>${tmuxIcon}</span>`;
 }
 
 function activityLabel(s) {
@@ -1347,7 +1374,7 @@ function renderUserMessage(m) {
   const body = renderMarkdown(unwrapEventContent(m.content));
   const when = fmtShortWhen(m.created_at);
   return `
-    <div class="msg user" id="msg-${m.seq}">
+    <div class="msg user" id="msg-${m.seq}" data-created-at="${escAttr(m.created_at || "")}">
       <div class="user-bubble">${body}</div>
       ${when ? `<div class="msg-meta user-meta" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</div>` : ""}
     </div>`;
@@ -1743,7 +1770,7 @@ function renderThreadHead(bot, s, isActive) {
         ${modelFull ? `<span class="model-tag" title="${escAttr(modelFull)}">${esc(shortModel(modelFull))}</span>` : ""}
       </div>
       <div class="thread-actions">
-        ${!isNarrowWorkspace() ? `<button class="btn small ghost ${state.filesPaneOpen ? "active" : ""}" data-action="toggle-files-pane" title="${state.filesPaneOpen ? "Hide Files pane" : "Show Files pane"}">📁 Files</button>` : ""}
+        ${!isNarrowWorkspace() ? renderWsViewPill() : ""}
         ${isNarrowWorkspace() ? renderPaneSwitcher() : ""}
         <button class="btn small ghost" data-action="schedules" data-bot-id="${escAttr(bot.id)}">Schedules</button>
         <button class="btn small ghost" data-action="compact" data-bot-id="${escAttr(bot.id)}" ${isActive ? "disabled" : ""}>${s === "compacting" ? "Compacting…" : "Compact"}</button>
@@ -1778,6 +1805,7 @@ function mountThread(bot, pod, opts = {}) {
       <div id="thread-banner-slot"></div>
       <div class="thread-stage">
         <div class="thread-scroll" id="thread-scroll"></div>
+        <div class="turn-nav-hud" id="turn-nav-hud" hidden></div>
         <button type="button" class="turn-nav-btn up" id="turn-nav-up" data-action="jump-turn-prev" title="Previous user turn" aria-label="Jump to previous user turn" hidden>
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 10L8 5.5L12.5 10" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
@@ -1863,27 +1891,34 @@ function clearTurnJumpPending() {
 // Compute each user turn's clamped scroll destination. Clamping rawTop to
 // maxScroll is critical: a turn near the bottom can have rawTop > maxScroll, and
 // comparing against the unclamped value would leave the down arrow stuck on.
+// Each target carries its 1-based turnIndex and totalTurns for the HUD flash.
 function computeTurnTargets(scrollEl) {
   const targets = [];
   if (!scrollEl) return targets;
   const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
   const scrollRect = scrollEl.getBoundingClientRect();
   const turnEls = [...scrollEl.querySelectorAll(".msg.user, .msg.interview-response")];
-  for (const el of turnEls) {
+  const totalTurns = turnEls.length;
+  turnEls.forEach((el, idx) => {
     const rawTop = Math.max(0, scrollEl.scrollTop + (el.getBoundingClientRect().top - scrollRect.top) - TURN_NAV_TOP_PAD);
     const targetTop = Math.min(maxScroll, rawTop);
-    targets.push({ el, rawTop, targetTop });
-  }
+    targets.push({ el, rawTop, targetTop, turnIndex: idx + 1, totalTurns });
+  });
   return targets;
 }
 
 // Dedupe turns that share the exact same clamped targetTop (a bottom cluster
-// collapses to maxScroll) so prev/next stepping compares cleanly.
+// collapses to maxScroll) so prev/next stepping compares cleanly. When several
+// collapse to one top, keep the LAST turn's metadata (the most recent one).
 function dedupeTurnTargets(targets) {
   const seen = new Set();
   const out = [];
   for (const t of targets) {
-    if (seen.has(t.targetTop)) continue;
+    if (seen.has(t.targetTop)) {
+      const last = out[out.length - 1];
+      if (last && last.targetTop === t.targetTop) out[out.length - 1] = t;
+      continue;
+    }
     seen.add(t.targetTop);
     out.push(t);
   }
@@ -1893,7 +1928,9 @@ function dedupeTurnTargets(targets) {
 function turnNavStateForTop(scrollEl, targets, refTop) {
   const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
   const hasPrev = maxScroll > TURN_NAV_EPS && targets.some((t) => t.targetTop < refTop - TURN_NAV_EPS);
-  const hasNext = maxScroll > TURN_NAV_EPS && targets.some((t) => t.targetTop > refTop + TURN_NAV_EPS);
+  // `↓` stays available one extra step: from the last user turn's top down to
+  // the very bottom of the thread (an assistant reply may extend below it).
+  const hasNext = targets.length > 0 && maxScroll > TURN_NAV_EPS && refTop < maxScroll - TURN_NAV_EPS;
   return { hasPrev, hasNext };
 }
 
@@ -1916,31 +1953,87 @@ function scheduleUpdateTurnNav() {
   });
 }
 
+let turnNavHudTimer = 0;
+function flashTurnNavHud(label, dir) {
+  const hud = $("#turn-nav-hud");
+  if (!hud) return;
+  hud.textContent = label;
+  hud.dataset.pos = dir < 0 ? "up" : "down";
+  hud.hidden = false;
+  hud.classList.remove("visible");
+  // Force a reflow so the pop/fade animation restarts on rapid clicks.
+  void hud.offsetWidth;
+  hud.classList.add("visible");
+  if (turnNavHudTimer) clearTimeout(turnNavHudTimer);
+  turnNavHudTimer = setTimeout(() => {
+    hud.hidden = true;
+    hud.classList.remove("visible");
+  }, 1150);
+}
+
+// Elapsed age for the extra `↓` step to the very bottom: prefer the thread's
+// very last message (an assistant reply below the final prompt), else the last
+// user turn's created_at.
+function lastThreadElapsedAgo(targets) {
+  const bot = selectedBot();
+  if (bot) {
+    const thread = getThread(bot.id);
+    const msgs = thread.messages || [];
+    const lastMsg = msgs[msgs.length - 1];
+    if (lastMsg && lastMsg.created_at) return fmtTurnElapsedAgo(lastMsg.created_at);
+  }
+  const lastTurn = targets[targets.length - 1];
+  return fmtTurnElapsedAgo(lastTurn && lastTurn.el && lastTurn.el.dataset ? lastTurn.el.dataset.createdAt : "");
+}
+
 function jumpUserTurn(dir) {
   const scrollEl = $("#thread-scroll");
   if (!scrollEl) return;
-  const targets = dedupeTurnTargets(computeTurnTargets(scrollEl));
+  const targets = computeTurnTargets(scrollEl);
   if (!targets.length) return;
+  const totalTurns = targets[0].totalTurns || targets.length;
+  const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
   const inFlight = turnJumpPending && Date.now() < turnJumpPending.until;
   const refTop = inFlight ? turnJumpPending.top : scrollEl.scrollTop;
-  let chosen = null;
-  if (dir === -1) {
+
+  if (dir === 1) {
+    const next = targets.find((t) => t.targetTop > refTop + TURN_NAV_EPS) || null;
+    if (next) {
+      turnJumpPending = { top: next.targetTop, until: Date.now() + 700 };
+      scrollEl.scrollTo({ top: next.targetTop, behavior: "smooth" });
+      next.el.classList.add("turn-jump-flash");
+      setTimeout(() => next.el.classList.remove("turn-jump-flash"), 700);
+      const ago = fmtTurnElapsedAgo(next.el && next.el.dataset ? next.el.dataset.createdAt : "");
+      flashTurnNavHud(`${next.turnIndex}/${totalTurns}${ago ? " " + ago : ""}`, 1);
+    } else if (refTop < maxScroll - TURN_NAV_EPS) {
+      // No user turn below: one more click to the very bottom of the thread.
+      turnJumpPending = { top: maxScroll, until: Date.now() + 700 };
+      scrollEl.scrollTo({ top: maxScroll, behavior: "smooth" });
+      showLatestPill(false);
+      const lastAgo = lastThreadElapsedAgo(targets);
+      flashTurnNavHud(`${totalTurns}/${totalTurns} ↓${lastAgo ? " " + lastAgo : ""}`, 1);
+    } else {
+      return;
+    }
+  } else {
+    let chosen = null;
     for (let i = targets.length - 1; i >= 0; i--) {
       if (targets[i].targetTop < refTop - TURN_NAV_EPS) {
         chosen = targets[i];
         break;
       }
     }
-  } else {
-    chosen = targets.find((t) => t.targetTop > refTop + TURN_NAV_EPS) || null;
+    if (!chosen) return;
+    turnJumpPending = { top: chosen.targetTop, until: Date.now() + 700 };
+    scrollEl.scrollTo({ top: chosen.targetTop, behavior: "smooth" });
+    chosen.el.classList.add("turn-jump-flash");
+    setTimeout(() => chosen.el.classList.remove("turn-jump-flash"), 700);
+    const ago = fmtTurnElapsedAgo(chosen.el && chosen.el.dataset ? chosen.el.dataset.createdAt : "");
+    flashTurnNavHud(`${chosen.turnIndex}/${totalTurns}${ago ? " " + ago : ""}`, -1);
   }
-  if (!chosen) return;
-  turnJumpPending = { top: chosen.targetTop, until: Date.now() + 700 };
-  scrollEl.scrollTo({ top: chosen.targetTop, behavior: "smooth" });
-  chosen.el.classList.add("turn-jump-flash");
-  setTimeout(() => chosen.el.classList.remove("turn-jump-flash"), 700);
+
   // Reflect the destination immediately so rapid clicks keep stepping.
-  const { hasPrev, hasNext } = turnNavStateForTop(scrollEl, targets, chosen.targetTop);
+  const { hasPrev, hasNext } = turnNavStateForTop(scrollEl, targets, turnJumpPending.top);
   const up = $("#turn-nav-up");
   const down = $("#turn-nav-down");
   if (up) up.hidden = !hasPrev;
@@ -3534,7 +3627,7 @@ function renderInterviewResponse(m) {
   const body = renderMarkdown(unwrapEventContent(m.content));
   const when = fmtShortWhen(m.created_at);
   return `
-    <div class="msg interview-response" id="msg-${m.seq}">
+    <div class="msg interview-response" id="msg-${m.seq}" data-created-at="${escAttr(m.created_at || "")}">
       <div class="turn-bar"><span class="event-badge interview">Interview Answers</span>${when ? `<span class="turn-time" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : ""}</div>
       <div class="msg-body">${body}</div>
     </div>`;
@@ -6732,23 +6825,106 @@ function fileIcon(name) {
 }
 
 // Layout: side-by-side on wide, one-at-a-time selector on narrow.
+// The view the side panel is currently showing (accounting for narrow screens,
+// where `mobileActivePane` drives it instead of the wide `workspaceView`).
+function activeWorkspaceView() {
+  if (isNarrowWorkspace()) return state.mobileActivePane; // "chat" | "files" | "terminal"
+  return state.workspaceView; // "hidden" | "files" | "terminal"
+}
+
+// Build the stable 3-part DOM skeleton ONCE and never wipe it again, so xterm.js
+// and its WebSocket survive Files/Terminal switches and same-Pod bot switches.
+function ensureWorkspacePaneDOM(pane) {
+  if (pane.querySelector("#ws-top-switcher")) return;
+  pane.innerHTML = `
+    <div id="ws-top-switcher" class="ws-top-switcher"></div>
+    <div id="ws-files-host" class="ws-files-host"></div>
+    <div id="ws-terminal-host" class="ws-terminal-host" hidden></div>`;
+}
+
 function applyWorkspaceLayout() {
   const pane = $("#workspace-pane");
   const main = $("#main");
   const narrow = isNarrowWorkspace();
   const pod = selectedPod();
-  let showPane = false;
-  if (pod) showPane = narrow ? state.mobileActivePane === "files" : state.filesPaneOpen;
+  const view = pod ? activeWorkspaceView() : "hidden";
+  const showPane = Boolean(pod) && (narrow ? state.mobileActivePane !== "chat" : state.workspaceView !== "hidden");
+
   document.body.classList.toggle("ws-narrow", narrow);
   document.body.classList.toggle("ws-pane-open", showPane);
+
   if (pane) {
+    ensureWorkspacePaneDOM(pane);
     pane.hidden = !showPane;
-    if (pod) applyWorkspacePaneClasses(pane, pod, getWsState(pod.id));
+    if (pod) {
+      const isTerminal = view === "terminal";
+      const isFiles = view === "files";
+      pane.classList.toggle("mode-terminal", isTerminal);
+      pane.classList.toggle("mode-files", isFiles);
+      if (isFiles) applyWorkspacePaneClasses(pane, pod, getWsState(pod.id));
+      else {
+        pane.classList.remove("has-file", "tree-visible");
+        pane.dataset.breakpoint = workspaceBreakpoint();
+      }
+      const switcher = pane.querySelector("#ws-top-switcher");
+      if (switcher) switcher.innerHTML = renderWsTopSwitcher(pod);
+      const filesHost = pane.querySelector("#ws-files-host");
+      const termHost = pane.querySelector("#ws-terminal-host");
+      if (filesHost) filesHost.hidden = !showPane || !isFiles;
+      if (termHost) termHost.hidden = !showPane || !isTerminal;
+      // Reveal the terminal (fit + focus) once when it becomes visible.
+      if (termHost && isTerminal && showPane && termHost.dataset.wasHidden === "1") {
+        focusActiveTerminal();
+      }
+      if (termHost) termHost.dataset.wasHidden = termHost.hidden ? "1" : "0";
+    }
+    applyWorkspaceSplit(pane);
   }
+
+  const resizer = $("#workspace-resizer");
+  if (resizer) resizer.hidden = !showPane || narrow;
+
   if (main) {
     if (narrow) main.hidden = state.mobileActivePane !== "chat";
     else main.hidden = false;
   }
+}
+
+// Apply (or clear) a custom pixel width for #workspace-pane. When unset, inline
+// width/flex are cleared so the CSS defaults (including Terminal's wider one) win.
+function applyWorkspaceSplit(pane) {
+  pane = pane || $("#workspace-pane");
+  if (!pane) return;
+  if (isNarrowWorkspace()) {
+    pane.classList.remove("has-custom-split");
+    pane.style.width = "";
+    pane.style.flex = "";
+    return;
+  }
+  const px = state.workspaceSplitPx;
+  if (px === null) {
+    pane.classList.remove("has-custom-split");
+    pane.style.width = "";
+    pane.style.flex = "";
+    return;
+  }
+  const shell = document.querySelector(".shell");
+  const shellWidth = shell ? shell.clientWidth : window.innerWidth || 0;
+  const minPx = 220;
+  const maxPx = Math.max(240, shellWidth - 380);
+  const clamped = Math.min(Math.max(px, minPx), maxPx);
+  pane.classList.add("has-custom-split");
+  pane.style.width = clamped + "px";
+  pane.style.flex = "0 0 " + clamped + "px";
+}
+
+function renderWsTopSwitcher(pod) {
+  if (isNarrowWorkspace()) return renderPaneSwitcher();
+  return `
+    <div class="ws-view-bar">
+      ${renderWsViewPill()}
+      <button type="button" class="icon-btn ws-view-close" data-action="set-workspace-view" data-view="hidden" title="Hide panel" aria-label="Hide panel">×</button>
+    </div>`;
 }
 
 // Set the responsive classes (breakpoint, has-file, tree-visible) that drive
@@ -6764,10 +6940,25 @@ function applyWorkspacePaneClasses(pane, pod, ws) {
 
 function renderPaneSwitcher() {
   const dot = state.unreadShownFile ? `<span class="pane-dot"></span>` : "";
+  const pod = selectedPod();
+  const live = Boolean(pod && pod.vm_status && pod.vm_status.tmux_active);
   return `
     <div class="pane-switcher">
       <button type="button" class="pane-switcher-btn ${state.mobileActivePane === "chat" ? "active" : ""}" data-action="set-mobile-pane" data-pane="chat">💬 Chat</button>
       <button type="button" class="pane-switcher-btn ${state.mobileActivePane === "files" ? "active" : ""}" data-action="set-mobile-pane" data-pane="files">📁 Files${dot}</button>
+      <button type="button" class="pane-switcher-btn ${state.mobileActivePane === "terminal" ? "active" : ""}" data-action="set-mobile-pane" data-pane="terminal">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
+    </div>`;
+}
+
+// Compact segmented control for wide/medium thread-head + workspace top bar.
+function renderWsViewPill() {
+  const pod = selectedPod();
+  const live = Boolean(pod && pod.vm_status && pod.vm_status.tmux_active);
+  const v = state.workspaceView;
+  return `
+    <div class="ws-view-pill">
+      <button type="button" class="ws-view-pill-btn ${v === "files" ? "active" : ""}" data-action="set-workspace-view" data-view="files">📁 Files</button>
+      <button type="button" class="ws-view-pill-btn ${v === "terminal" ? "active" : ""}" data-action="set-workspace-view" data-view="terminal">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
     </div>`;
 }
 
@@ -6844,12 +7035,8 @@ function renderTreeChildren(ws, dirPath, depth, rows) {
 }
 
 function renderWorkspaceTreeHeader(pod, ws) {
-  const hasFile = Boolean(ws.filePath && (ws.file || ws.fileLoading || ws.fileError));
-  const showSwitcher = isNarrowWorkspace() && !hasFile;
-  const showClose = !isNarrowWorkspace() && !hasFile; // close quickbar when no viewer sits beside it
   return `
     <div class="ws-tree-header">
-      ${showSwitcher ? `<div class="ws-tree-switcher-row">${renderPaneSwitcher()}</div>` : ""}
       <div class="ws-tree-title-row">
         <div class="ws-tree-title">
           <span class="ws-tree-title-icon">📂</span>
@@ -6859,7 +7046,6 @@ function renderWorkspaceTreeHeader(pod, ws) {
         <div class="ws-tree-actions">
           <button type="button" class="btn small ghost" data-action="ws-export" data-pod-id="${escAttr(pod.id)}" title="${pod.encrypted ? "Export encrypted workspace (.7z.fido)" : "Export workspace (.7z)"}">${pod.encrypted ? "🔒 .7z" : "⬇ .7z"}</button>
           <button type="button" class="btn small ghost" data-action="ws-refresh" title="Refresh">↻</button>
-          ${showClose ? `<button type="button" class="btn small ghost ws-close-wide" data-action="toggle-files-pane" title="Close Files pane">×</button>` : ""}
         </div>
       </div>
     </div>`;
@@ -7038,83 +7224,93 @@ function updateFileToolbarBadge(pane, ws) {
   }
 }
 
+function workspaceFilesHost() {
+  const pane = $("#workspace-pane");
+  return pane ? pane.querySelector("#ws-files-host") : null;
+}
+
 function renderWorkspacePane(pod, ws) {
   const pane = $("#workspace-pane");
   if (!pane) return;
+  ensureWorkspacePaneDOM(pane);
+  const host = pane.querySelector("#ws-files-host");
+  if (!host) return;
   const lockedNow = Boolean(ws.locked || isPodLocked(pod));
   const hasFile = Boolean(ws.filePath && (ws.file || ws.fileLoading || ws.fileError));
 
   // Preserve the tree + viewer scroll positions across a full rebuild.
-  const oldTreeScroll = pane.querySelector(".ws-tree-scroll");
-  const oldViewerScroll = pane.querySelector(".ws-viewer-scroll, .ws-md-wrap, .ws-image-stage");
+  const oldTreeScroll = host.querySelector(".ws-tree-scroll");
+  const oldViewerScroll = host.querySelector(".ws-viewer-scroll, .ws-md-wrap, .ws-image-stage");
   const treeScrollTop = oldTreeScroll ? oldTreeScroll.scrollTop : 0;
   const viewerScrollTop = oldViewerScroll ? oldViewerScroll.scrollTop : 0;
 
-  pane.dataset.podId = pod.id;
-  pane.dataset.locked = String(lockedNow);
-  pane.dataset.signature = wsSignature(pod, ws);
+  host.dataset.podId = pod.id;
+  host.dataset.locked = String(lockedNow);
+  host.dataset.signature = wsSignature(pod, ws);
   applyWorkspacePaneClasses(pane, pod, ws);
 
-  pane.innerHTML = `
+  host.innerHTML = `
     <div class="ws-tree-rail">
       <div class="ws-tree-header">${renderWorkspaceTreeHeader(pod, ws)}</div>
       <div class="ws-tree-scroll">${renderWorkspaceTreeRows(ws, pod)}</div>
     </div>
     ${hasFile ? `<div class="ws-viewer-col">${renderViewerContent(pod, ws)}</div>` : ""}`;
 
-  const treeScroll = pane.querySelector(".ws-tree-scroll");
+  const treeScroll = host.querySelector(".ws-tree-scroll");
   if (treeScroll) treeScroll.scrollTop = treeScrollTop;
-  const viewerScroll = pane.querySelector(".ws-viewer-scroll, .ws-md-wrap, .ws-image-stage");
+  const viewerScroll = host.querySelector(".ws-viewer-scroll, .ws-md-wrap, .ws-image-stage");
   if (viewerScroll) viewerScroll.scrollTop = viewerScrollTop;
 
-  postProcessViewer(pane, pod, ws);
-  revealWorkspacePath(pane, ws);
+  postProcessViewer(host, pod, ws);
+  revealWorkspacePath(host, ws);
 }
 
 // Update only the tree rail (header + rows), preserving its scrollTop and
 // leaving an open File Viewer untouched (no markdown re-parse).
 function renderWorkspaceTree(pod, ws) {
-  const pane = $("#workspace-pane");
-  if (!pane) return;
-  const rail = pane.querySelector(".ws-tree-rail");
+  const host = workspaceFilesHost();
+  if (!host) return;
+  const rail = host.querySelector(".ws-tree-rail");
   const header = rail && rail.querySelector(".ws-tree-header");
   const scroll = rail && rail.querySelector(".ws-tree-scroll");
   if (!header || !scroll) {
     renderWorkspacePane(pod, ws);
     return;
   }
-  pane.dataset.signature = wsSignature(pod, ws);
-  applyWorkspacePaneClasses(pane, pod, ws);
+  host.dataset.signature = wsSignature(pod, ws);
+  const pane = $("#workspace-pane");
+  if (pane) applyWorkspacePaneClasses(pane, pod, ws);
   header.innerHTML = renderWorkspaceTreeHeader(pod, ws);
   const prevTop = scroll.scrollTop;
   scroll.innerHTML = renderWorkspaceTreeRows(ws, pod);
   scroll.scrollTop = prevTop;
-  revealWorkspacePath(pane, ws);
+  revealWorkspacePath(host, ws);
 }
 
 // Update only the File Viewer column (preserving the tree rail untouched).
 function renderWorkspaceViewer(pod, ws) {
-  const pane = $("#workspace-pane");
-  if (!pane) return;
-  const col = pane.querySelector(".ws-viewer-col");
+  const host = workspaceFilesHost();
+  if (!host) return;
+  const col = host.querySelector(".ws-viewer-col");
   if (!col) {
     renderWorkspacePane(pod, ws);
     return;
   }
-  pane.dataset.signature = wsSignature(pod, ws);
-  applyWorkspacePaneClasses(pane, pod, ws);
+  host.dataset.signature = wsSignature(pod, ws);
+  const pane = $("#workspace-pane");
+  if (pane) applyWorkspacePaneClasses(pane, pod, ws);
   col.innerHTML = renderViewerContent(pod, ws);
-  postProcessViewer(pane, pod, ws);
+  postProcessViewer(host, pod, ws);
 }
 
-function revealWorkspacePath(pane, ws) {
+function revealWorkspacePath(host, ws) {
   if (!ws._revealPath) return;
   const path = ws._revealPath;
   if (path === "/workspace") {
     ws._revealPath = null; // the root has no row to highlight
     return;
   }
-  const scroll = pane.querySelector(".ws-tree-scroll");
+  const scroll = host.querySelector(".ws-tree-scroll");
   if (!scroll) return;
   const row = [...scroll.querySelectorAll(".ws-tree-row")].find((r) => r.dataset.path === path);
   if (row) {
@@ -7129,6 +7325,7 @@ function renderWorkspacePaneIfVisible(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   const pane = $("#workspace-pane");
   if (!pod || !pane || pane.hidden) return;
+  if (activeWorkspaceView() !== "files") return;
   renderWorkspacePane(pod, getWsState(podId));
 }
 
@@ -7136,6 +7333,7 @@ function renderWorkspaceTreeIfVisible(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   const pane = $("#workspace-pane");
   if (!pod || !pane || pane.hidden) return;
+  if (activeWorkspaceView() !== "files") return;
   renderWorkspaceTree(pod, getWsState(podId));
 }
 
@@ -7143,6 +7341,7 @@ function renderWorkspaceViewerIfVisible(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   const pane = $("#workspace-pane");
   if (!pod || !pane || pane.hidden) return;
+  if (activeWorkspaceView() !== "files") return;
   renderWorkspaceViewer(pod, getWsState(podId));
 }
 
@@ -7159,8 +7358,12 @@ function syncWorkspacePane() {
   const pod = selectedPod();
   const pane = $("#workspace-pane");
   if (!pane || !pod) return;
-  const ws = getWsState(pod.id);
   if (pane.hidden) return;
+  if (activeWorkspaceView() === "terminal") {
+    syncTerminalPane(pod);
+    return;
+  }
+  const ws = getWsState(pod.id);
   if (ws.pendingTarget) {
     const t = ws.pendingTarget;
     ws.pendingTarget = null;
@@ -7179,16 +7382,24 @@ function syncWorkspacePane() {
     void hydrateWorkspaceTree(pod.id);
     return;
   }
+  const host = workspaceFilesHost();
   const sig = wsSignature(pod, ws);
-  if (pane.dataset.podId === pod.id && pane.dataset.signature === sig && pane.innerHTML !== "") {
+  if (host && host.dataset.podId === pod.id && host.dataset.signature === sig && host.innerHTML !== "") {
     return; // preserve scroll position, image preview, and text selection across chat updates
   }
   renderWorkspacePane(pod, ws);
 }
 
-function toggleFilesPane() {
-  state.filesPaneOpen = !state.filesPaneOpen;
-  persistFilesPaneOpen();
+function setWorkspaceView(view, opts = {}) {
+  if (isNarrowWorkspace()) {
+    if (view === "files" || view === "terminal") state.mobileActivePane = view;
+    else state.mobileActivePane = "chat";
+    if (state.mobileActivePane === "chat") state.unreadShownFile = false;
+  } else {
+    if (!opts.force && view === state.workspaceView) view = "hidden";
+    state.workspaceView = view;
+    persistWorkspaceView();
+  }
   applyWorkspaceLayout();
   syncWorkspacePane();
   if (selectedBot()) updateThreadHead(selectedBot());
@@ -7208,11 +7419,14 @@ function closeWorkspaceFile(ws) {
 function openWorkspaceTarget(podId, targetPath, opts = {}) {
   if (!podId) return;
   const p = normalizeWorkspaceDirPath(targetPath || "/workspace");
-  state.filesPaneOpen = true;
-  persistFilesPaneOpen();
-  if (isNarrowWorkspace() && opts.reveal) {
-    state.mobileActivePane = "files";
-    state.unreadShownFile = false;
+  if (isNarrowWorkspace()) {
+    if (opts.reveal) {
+      state.mobileActivePane = "files";
+      state.unreadShownFile = false;
+    }
+  } else {
+    state.workspaceView = "files";
+    persistWorkspaceView();
   }
   const ws = getWsState(podId);
   const isDir = Boolean(opts.isDir) || p === "/workspace";
@@ -7406,6 +7620,710 @@ function handleShowFileEvent(ev) {
 }
 
 // ---------------------------------------------------------------------------
+// 9b. Pod-wide tmux terminal (xterm.js + addon-fit over WebSocket)
+// ---------------------------------------------------------------------------
+
+function getTerminalCtrl(podId) {
+  return state.terminalsByPod.get(podId) || null;
+}
+
+function createTerminalCtrl(podId) {
+  return {
+    podId,
+    ws: null,
+    term: null,
+    fitAddon: null,
+    status: "idle", // idle | checking | connecting | live | detached | off | error | locked
+    errorMsg: "",
+    mode: "",
+    resizeObserver: null,
+    pingTimer: 0,
+    countdownTimer: 0,
+    xtermContainer: null,
+  };
+}
+
+function stopTerminalCountdown(ctrl) {
+  if (ctrl.countdownTimer) {
+    clearInterval(ctrl.countdownTimer);
+    ctrl.countdownTimer = 0;
+  }
+}
+
+// Teardown a controller's WebSocket + xterm (never touches the pod's tmux; the
+// WS close merely detaches the client — tmux keeps running server-side).
+function disposePodTerminal(podId, opts = {}) {
+  const ctrl = state.terminalsByPod.get(podId);
+  if (!ctrl) return;
+  stopTerminalCountdown(ctrl);
+  if (ctrl.pingTimer) {
+    clearInterval(ctrl.pingTimer);
+    ctrl.pingTimer = 0;
+  }
+  if (ctrl.resizeObserver) {
+    try {
+      ctrl.resizeObserver.disconnect();
+    } catch {
+      /* noop */
+    }
+    ctrl.resizeObserver = null;
+  }
+  if (ctrl.ws) {
+    try {
+      ctrl.ws.onopen = ctrl.ws.onmessage = ctrl.ws.onerror = ctrl.ws.onclose = null;
+      if (ctrl.ws.readyState === WebSocket.OPEN || ctrl.ws.readyState === WebSocket.CONNECTING) ctrl.ws.close();
+    } catch {
+      /* noop */
+    }
+    ctrl.ws = null;
+  }
+  if (ctrl.term) {
+    try {
+      ctrl.term.dispose();
+    } catch {
+      /* noop */
+    }
+    ctrl.term = null;
+    ctrl.fitAddon = null;
+  }
+  ctrl.xtermContainer = null;
+  ctrl.status = opts.status || "off";
+  if (opts.errorMsg !== undefined) ctrl.errorMsg = opts.errorMsg;
+}
+
+// Only ONE terminal is mounted in the shared #ws-terminal-host at a time. When
+// another Pod's terminal is about to mount, tear the previous Pod's down (its
+// tmux keeps running and is re-attached next time that Pod is selected).
+function disposeOtherPodTerminals(exceptPodId) {
+  for (const pid of [...state.terminalsByPod.keys()]) {
+    if (pid === exceptPodId) continue;
+    disposePodTerminal(pid, { status: "off" });
+    state.terminalsByPod.delete(pid);
+  }
+}
+
+function fmtCountdown(iso) {
+  if (!iso) return "—";
+  const ms = new Date(iso).getTime() - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return "0s";
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${sec}s`;
+  return `${sec}s`;
+}
+
+function updateTerminalCountdownBadge(pod) {
+  const badge = document.querySelector("#ws-terminal-host #term-countdown");
+  if (!badge) return;
+  const until = pod.vm_status && pod.vm_status.unlocked_until;
+  badge.textContent = `🔒 Locks in ${fmtCountdown(until)}`;
+  const ms = until ? new Date(until).getTime() - Date.now() : NaN;
+  badge.classList.toggle("warn", Number.isFinite(ms) && ms > 0 && ms < 15 * 60 * 1000);
+  badge.classList.toggle("critical", Number.isFinite(ms) && ms > 0 && ms < 2 * 60 * 1000);
+}
+
+function startTerminalCountdown(ctrl, pod) {
+  stopTerminalCountdown(ctrl);
+  if (!pod.encrypted) return;
+  updateTerminalCountdownBadge(pod);
+  ctrl.countdownTimer = setInterval(() => updateTerminalCountdownBadge(pod), 1000);
+}
+
+function terminalToolbarHTML(pod, ctrl) {
+  const name = pod.slug || pod.display_name || "pod";
+  let left;
+  if (pod.encrypted) {
+    const reupTitle = "Reset encrypted Pod lockout timer (Shift+click for +24h)";
+    left = `
+      <span class="term-badge lock" id="term-countdown">🔒 Locks in ${fmtCountdown(pod.vm_status && pod.vm_status.unlocked_until)}</span>
+      <button type="button" class="btn small ghost term-reup" data-action="term-reup-unlock" data-pod-id="${escAttr(pod.id)}" title="${reupTitle}">↻ Re-up</button>`;
+  } else {
+    left = `<span class="term-badge kept" title="Container will not idle-reap while tmux is running">∞ Kept alive</span>`;
+  }
+  return `
+    <div class="term-toolbar">
+      <div class="term-toolbar-left">
+        <span class="term-badge live">🟢 tmux · ${esc(name)}</span>
+        ${left}
+      </div>
+      <div class="term-toolbar-right">
+        <button type="button" class="btn danger small" data-action="term-stop" data-pod-id="${escAttr(pod.id)}" title="Kill tmux session and its entire process tree so the container can be reaped">■ Shut Down</button>
+      </div>
+    </div>`;
+}
+
+function updateTerminalToolbar(pod, ctrl) {
+  const host = $("#workspace-pane");
+  if (!host) return;
+  const tb = host.querySelector("#ws-terminal-host #term-toolbar");
+  if (tb) tb.innerHTML = terminalToolbarHTML(pod, ctrl);
+  if (pod.encrypted) updateTerminalCountdownBadge(pod);
+}
+
+function renderTerminalLocked(host, pod) {
+  host.innerHTML = `
+    <div class="ws-locked term-locked">
+      <div class="ws-locked-icon">🔒</div>
+      <div class="ws-locked-title">Encrypted Workspace Locked</div>
+      <button type="button" class="btn primary" data-action="open-unlock-pod" data-pod-id="${escAttr(pod.id)}">🔓 Unlock Pod</button>
+    </div>`;
+}
+
+function renderTerminalChecking(host, pod) {
+  host.innerHTML = `<div class="ws-loading"><span class="spinner"></span> Checking tmux status…</div>`;
+}
+
+function renderTerminalOff(host, pod, opts = {}) {
+  if (opts.locked) {
+    renderTerminalLocked(host, pod);
+    return;
+  }
+  const name = pod.display_name || pod.slug;
+  const desc = opts.error
+    ? esc(opts.error)
+    : pod.encrypted
+      ? `Start an interactive Pod-wide <code>tmux</code> session in <code>/workspace</code>. Stays alive until you exit <code>tmux</code> (<code>Ctrl-D</code>), shut it down, or the encrypted Pod reaches its Vault lockout time.`
+      : `Start an interactive Pod-wide <code>tmux</code> session in <code>/workspace</code>. While <code>tmux</code> is running, the Pod container stays alive indefinitely until you exit <code>tmux</code> (<code>Ctrl-D</code>) or shut it down.`;
+  host.innerHTML = `
+    <div class="term-off">
+      <div class="term-off-icon">&gt;_</div>
+      <div class="term-off-name">${esc(name)}</div>
+      <div class="term-off-desc">${desc}</div>
+      ${opts.error ? `<div class="term-error">${esc(opts.error)}</div>` : ""}
+      <button type="button" class="btn primary term-start-btn" data-action="term-start" data-pod-id="${escAttr(pod.id)}">▶ Start Terminal (tmux)</button>
+    </div>`;
+}
+
+function renderTerminalDetached(host, pod, ctrl) {
+  host.innerHTML = `
+    <div class="term-off">
+      <div class="term-off-icon">&gt;_</div>
+      <div class="term-off-name">${esc(pod.display_name || pod.slug)}</div>
+      <div class="term-off-desc">Detached from running tmux session</div>
+      <div class="term-off-actions">
+        <button type="button" class="btn primary" data-action="term-reattach" data-pod-id="${escAttr(pod.id)}">▶ Reattach</button>
+        <button type="button" class="btn danger" data-action="term-stop" data-pod-id="${escAttr(pod.id)}">■ Shut Down Terminal</button>
+      </div>
+    </div>`;
+}
+
+function renderTerminalActive(host, pod, ctrl) {
+  const stage = host.querySelector("#ws-xterm-stage");
+  if (!stage || !ctrl.term) {
+    host.innerHTML = `
+      <div class="term-session">
+        <div class="term-toolbar" id="term-toolbar">${terminalToolbarHTML(pod, ctrl)}</div>
+        <div class="term-stage"><div id="ws-xterm-stage" class="ws-xterm-stage"></div></div>
+      </div>`;
+    const s = host.querySelector("#ws-xterm-stage");
+    if (ctrl.term && s) {
+      ctrl.term.open(s);
+      ctrl.xtermContainer = s;
+      observeTerminalResize(ctrl);
+    }
+  } else {
+    const tb = host.querySelector("#term-toolbar");
+    if (tb) tb.innerHTML = terminalToolbarHTML(pod, ctrl);
+  }
+  requestAnimationFrame(() => {
+    if (ctrl.fitAddon) {
+      try {
+        ctrl.fitAddon.fit();
+      } catch {
+        /* noop */
+      }
+    }
+    if (ctrl.term) ctrl.term.focus();
+    startTerminalCountdown(ctrl, pod);
+  });
+}
+
+function renderTerminalHost(pod, host) {
+  if (!host) {
+    const pane = $("#workspace-pane");
+    host = pane && pane.querySelector("#ws-terminal-host");
+  }
+  if (!host) return;
+  disposeOtherPodTerminals(pod.id);
+  const ctrl = getTerminalCtrl(pod.id);
+  if (isPodLocked(pod)) {
+    if (ctrl && (ctrl.ws || ctrl.term)) disposePodTerminal(pod.id, { status: "locked" });
+    renderTerminalLocked(host, pod);
+    return;
+  }
+  if (ctrl && ctrl.ws && ctrl.term && (ctrl.status === "connecting" || ctrl.status === "live")) {
+    renderTerminalActive(host, pod, ctrl);
+    return;
+  }
+  if (ctrl && ctrl.status === "detached") {
+    renderTerminalDetached(host, pod, ctrl);
+    return;
+  }
+  if (ctrl && ctrl.status === "checking") {
+    renderTerminalChecking(host, pod);
+    return;
+  }
+  if (ctrl && ctrl.status === "error") {
+    renderTerminalOff(host, pod, { error: ctrl.errorMsg });
+    return;
+  }
+  if (ctrl && ctrl.status === "off") {
+    renderTerminalOff(host, pod, {});
+    return;
+  }
+  void checkTerminalStatus(pod, host);
+}
+
+async function checkTerminalStatus(pod, host) {
+  let ctrl = getTerminalCtrl(pod.id);
+  if (!ctrl) {
+    ctrl = createTerminalCtrl(pod.id);
+    state.terminalsByPod.set(pod.id, ctrl);
+  }
+  if (ctrl.status === "checking" || ctrl.status === "connecting" || ctrl.status === "live") return;
+  ctrl.status = "checking";
+  renderTerminalChecking(host, pod);
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(pod.id)}/terminal/status`);
+    // The user may have switched Pods while this check was in flight; the shared
+    // #ws-terminal-host must only ever render the currently-selected Pod.
+    if (!selectedPod() || selectedPod().id !== pod.id) return;
+    if (res.locked || isPodLocked(pod)) {
+      ctrl.status = "locked";
+      renderTerminalLocked(host, pod);
+      return;
+    }
+    if (res.active) {
+      connectPodTerminal(pod, "attach");
+    } else {
+      ctrl.status = "off";
+      renderTerminalOff(host, pod, {});
+    }
+  } catch (e) {
+    if (selectedPod() && selectedPod().id !== pod.id) return;
+    ctrl.status = "error";
+    ctrl.errorMsg = e.message || String(e);
+    renderTerminalOff(host, pod, { error: ctrl.errorMsg });
+  }
+}
+
+function syncTerminalPane(pod) {
+  const pane = $("#workspace-pane");
+  if (!pane) return;
+  ensureWorkspacePaneDOM(pane);
+  const host = pane.querySelector("#ws-terminal-host");
+  if (!host || host.hidden) return;
+  const ctrl = getTerminalCtrl(pod.id);
+  if (ctrl && ctrl.ws && ctrl.term && (ctrl.status === "live" || ctrl.status === "connecting")) {
+    updateTerminalToolbar(pod, ctrl);
+    return;
+  }
+  renderTerminalHost(pod, host);
+}
+
+function observeTerminalResize(ctrl) {
+  if (!ctrl.xtermContainer) return;
+  if (ctrl.resizeObserver) ctrl.resizeObserver.disconnect();
+  ctrl.resizeObserver = new ResizeObserver(() => {
+    requestAnimationFrame(() => {
+      if (!ctrl.term || !ctrl.fitAddon) return;
+      if (ctrl.xtermContainer && (ctrl.xtermContainer.clientWidth === 0 || ctrl.xtermContainer.clientHeight === 0)) return;
+      try {
+        ctrl.fitAddon.fit();
+      } catch {
+        /* noop */
+      }
+      if (ctrl.ws && ctrl.ws.readyState === WebSocket.OPEN && ctrl.term) {
+        ctrl.ws.send(JSON.stringify({ type: "resize", cols: ctrl.term.cols, rows: ctrl.term.rows }));
+      }
+    });
+  });
+  ctrl.resizeObserver.observe(ctrl.xtermContainer);
+}
+
+function fitActiveTerminal() {
+  const pod = selectedPod();
+  if (!pod) return;
+  const ctrl = getTerminalCtrl(pod.id);
+  if (!ctrl || !ctrl.term || !ctrl.fitAddon) return;
+  if (ctrl.xtermContainer && (ctrl.xtermContainer.clientWidth === 0 || ctrl.xtermContainer.clientHeight === 0)) return;
+  try {
+    ctrl.fitAddon.fit();
+  } catch {
+    /* noop */
+  }
+  if (ctrl.ws && ctrl.ws.readyState === WebSocket.OPEN && ctrl.term) {
+    ctrl.ws.send(JSON.stringify({ type: "resize", cols: ctrl.term.cols, rows: ctrl.term.rows }));
+  }
+}
+
+function focusActiveTerminal() {
+  const pod = selectedPod();
+  if (!pod) return;
+  const ctrl = getTerminalCtrl(pod.id);
+  if (!ctrl || !ctrl.term) return;
+  requestAnimationFrame(() => {
+    if (ctrl.fitAddon) {
+      try {
+        ctrl.fitAddon.fit();
+      } catch {
+        /* noop */
+      }
+    }
+    if (ctrl.term) ctrl.term.focus();
+  });
+}
+
+function handleTerminalLockedMessage(pod, ctrl) {
+  const wasActive = Boolean(ctrl && ctrl.ws && (ctrl.status === "live" || ctrl.status === "connecting"));
+  pod.vm_status = pod.vm_status || {};
+  pod.vm_status.tmux_active = false;
+  pod.vm_status.state = "locked";
+  pod.vm_status.locked = true;
+  pod.locked = true;
+  disposePodTerminal(pod.id, { status: "locked" });
+  renderSidebar();
+  const pane = $("#workspace-pane");
+  const host = pane && pane.querySelector("#ws-terminal-host");
+  if (host && !host.hidden) renderTerminalLocked(host, pod);
+  if (wasActive) toast("Encrypted Pod reached lockout time and closed terminal", "error");
+}
+
+function handleTerminalTextMessage(pod, ctrl, data) {
+  let msg;
+  try {
+    msg = JSON.parse(data);
+  } catch {
+    return;
+  }
+  switch (msg.type) {
+    case "ready":
+      ctrl.status = "live";
+      pod.vm_status = pod.vm_status || {};
+      pod.vm_status.tmux_active = true;
+      if (msg.unlocked_until) pod.vm_status.unlocked_until = msg.unlocked_until;
+      renderSidebar();
+      updateTerminalToolbar(pod, ctrl);
+      requestAnimationFrame(() => {
+        if (ctrl.fitAddon) {
+          try {
+            ctrl.fitAddon.fit();
+          } catch {
+            /* noop */
+          }
+        }
+        if (ctrl.term) ctrl.term.focus();
+        startTerminalCountdown(ctrl, pod);
+      });
+      break;
+    case "exit":
+      pod.vm_status = pod.vm_status || {};
+      pod.vm_status.tmux_active = false;
+      disposePodTerminal(pod.id, { status: "off" });
+      renderSidebar();
+      renderTerminalHost(pod, null);
+      break;
+    case "inactive":
+      pod.vm_status = pod.vm_status || {};
+      pod.vm_status.tmux_active = false;
+      disposePodTerminal(pod.id, { status: "off" });
+      renderSidebar();
+      renderTerminalHost(pod, null);
+      break;
+    case "detached":
+      pod.vm_status = pod.vm_status || {};
+      pod.vm_status.tmux_active = true;
+      disposePodTerminal(pod.id, { status: "detached" });
+      renderSidebar();
+      renderTerminalHost(pod, null);
+      break;
+    case "locked":
+      handleTerminalLockedMessage(pod, ctrl);
+      break;
+    case "error":
+      pod.vm_status = pod.vm_status || {};
+      pod.vm_status.tmux_active = false;
+      ctrl.errorMsg = msg.message || "Terminal error";
+      disposePodTerminal(pod.id, { status: "error", errorMsg: ctrl.errorMsg });
+      renderSidebar();
+      renderTerminalHost(pod, null);
+      toast(ctrl.errorMsg, "error");
+      break;
+    case "pong":
+      if (msg.unlocked_until && pod.vm_status) {
+        pod.vm_status.unlocked_until = msg.unlocked_until;
+        updateTerminalToolbar(pod, ctrl);
+      }
+      break;
+  }
+}
+
+function connectPodTerminal(pod, mode) {
+  const pane = $("#workspace-pane");
+  if (!pane) return;
+  ensureWorkspacePaneDOM(pane);
+  const host = pane.querySelector("#ws-terminal-host");
+  if (!host) return;
+  disposeOtherPodTerminals(pod.id);
+
+  const TerminalCtor = window.Terminal;
+  if (!TerminalCtor) {
+    const ctrl = getTerminalCtrl(pod.id) || createTerminalCtrl(pod.id);
+    state.terminalsByPod.set(pod.id, ctrl);
+    ctrl.status = "error";
+    ctrl.errorMsg = "xterm.js failed to load";
+    renderTerminalOff(host, pod, { error: ctrl.errorMsg });
+    return;
+  }
+
+  let ctrl = getTerminalCtrl(pod.id);
+  if (ctrl && (ctrl.ws || ctrl.term)) disposePodTerminal(pod.id, { status: "connecting" });
+  if (!ctrl) {
+    ctrl = createTerminalCtrl(pod.id);
+    state.terminalsByPod.set(pod.id, ctrl);
+  }
+  ctrl.status = "connecting";
+  ctrl.mode = mode;
+  ctrl.errorMsg = "";
+
+  host.innerHTML = `
+    <div class="term-session">
+      <div class="term-toolbar" id="term-toolbar">${terminalToolbarHTML(pod, ctrl)}</div>
+      <div class="term-stage"><div id="ws-xterm-stage" class="ws-xterm-stage"></div></div>
+    </div>`;
+
+  let term;
+  try {
+    term = new TerminalCtor({
+      cursorBlink: true,
+      fontFamily: '"JetBrains Mono", "Fira Code", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace',
+      fontSize: 13,
+      lineHeight: 1.2,
+      scrollback: 5000,
+      theme: {
+        background: "#0b0e14",
+        foreground: "#e6edf3",
+        cursor: "#4f9cf9",
+        selectionBackground: "rgba(79, 156, 249, 0.28)",
+        black: "#1c2332",
+        red: "#f85149",
+        green: "#7ee787",
+        yellow: "#e3b341",
+        blue: "#4f9cf9",
+        magenta: "#b488f9",
+        cyan: "#39c5cf",
+        white: "#e6edf3",
+        brightBlack: "#5d6a7d",
+        brightRed: "#ff9c96",
+        brightGreen: "#a5f3b4",
+        brightYellow: "#f0c86a",
+        brightBlue: "#7ab7ff",
+        brightMagenta: "#cbb3ff",
+        brightCyan: "#7ee7ef",
+        brightWhite: "#ffffff",
+      },
+    });
+  } catch (e) {
+    ctrl.status = "error";
+    ctrl.errorMsg = String((e && e.message) || e);
+    renderTerminalOff(host, pod, { error: ctrl.errorMsg });
+    return;
+  }
+  ctrl.term = term;
+  const stage = host.querySelector("#ws-xterm-stage");
+  term.open(stage);
+  ctrl.xtermContainer = stage;
+
+  const FitAddonCtor = window.FitAddon && (window.FitAddon.FitAddon || window.FitAddon);
+  if (FitAddonCtor) {
+    try {
+      const fitAddon = new FitAddonCtor();
+      term.loadAddon(fitAddon);
+      fitAddon.fit();
+      ctrl.fitAddon = fitAddon;
+    } catch {
+      ctrl.fitAddon = null;
+    }
+  }
+  observeTerminalResize(ctrl);
+
+  const textEncoder = new TextEncoder();
+  term.onData((data) => {
+    const ws = ctrl.ws;
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(textEncoder.encode(data));
+  });
+  if (term.onBinary) {
+    term.onBinary((data) => {
+      const ws = ctrl.ws;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        const bytes = new Uint8Array(data.length);
+        for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i) & 0xff;
+        ws.send(bytes);
+      }
+    });
+  }
+
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const cols = term.cols || 80;
+  const rows = term.rows || 24;
+  const wsUrl = `${proto}//${window.location.host}/api/pods/${encodeURIComponent(pod.id)}/terminal/ws?mode=${encodeURIComponent(mode)}&cols=${cols}&rows=${rows}`;
+  let ws;
+  try {
+    ws = new WebSocket(wsUrl);
+  } catch (e) {
+    ctrl.status = "error";
+    ctrl.errorMsg = String((e && e.message) || e);
+    renderTerminalOff(host, pod, { error: ctrl.errorMsg });
+    return;
+  }
+  ws.binaryType = "arraybuffer";
+  ctrl.ws = ws;
+
+  ws.onopen = () => {
+    ctrl.pingTimer = setInterval(() => {
+      if (ctrl.ws && ctrl.ws.readyState === WebSocket.OPEN) ctrl.ws.send(JSON.stringify({ type: "ping" }));
+    }, 25000);
+  };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === "string") handleTerminalTextMessage(pod, ctrl, ev.data);
+    else if (ev.data instanceof ArrayBuffer && ctrl.term) ctrl.term.write(new Uint8Array(ev.data));
+  };
+  ws.onerror = () => {
+    /* surfaced via onclose (or a text "error" message from the server) */
+  };
+  ws.onclose = () => {
+    if (ctrl.ws !== ws) return; // deliberately disposed elsewhere
+    if (ctrl.status === "connecting" || ctrl.status === "live") {
+      disposePodTerminal(pod.id, { status: "checking" });
+      // Check whether the Pod's tmux session is still running (e.g. proxy idle
+      // timeout or control-plane restart) vs exited/locked, and auto-reattach
+      // if tmux is still alive.
+      void (async () => {
+        let res = null;
+        for (const delayMs of [150, 1200]) {
+          await new Promise((r) => setTimeout(r, delayMs));
+          try {
+            res = await api(`/api/pods/${encodeURIComponent(pod.id)}/terminal/status`);
+            break;
+          } catch {
+            /* server may be mid-restart */
+          }
+        }
+        const curCtrl = getTerminalCtrl(pod.id);
+        if (!curCtrl || curCtrl.status !== "checking") return;
+        const isSel = Boolean(selectedPod() && selectedPod().id === pod.id);
+        if (res && res.locked) {
+          handleTerminalLockedMessage(pod, curCtrl);
+          return;
+        }
+        if (res && res.active) {
+          pod.vm_status = pod.vm_status || {};
+          pod.vm_status.tmux_active = true;
+          renderSidebar();
+          if (isSel) connectPodTerminal(pod, "attach");
+          else curCtrl.status = "detached";
+          return;
+        }
+        pod.vm_status = pod.vm_status || {};
+        pod.vm_status.tmux_active = false;
+        curCtrl.status = res ? "off" : "error";
+        curCtrl.errorMsg = res ? "" : "Terminal connection closed";
+        renderSidebar();
+        const pane2 = $("#workspace-pane");
+        const host2 = pane2 && pane2.querySelector("#ws-terminal-host");
+        if (isSel && host2 && !host2.hidden) {
+          renderTerminalOff(host2, pod, curCtrl.errorMsg ? { error: curCtrl.errorMsg } : {});
+        }
+      })();
+    }
+  };
+
+  if (pod.encrypted) startTerminalCountdown(ctrl, pod);
+}
+
+async function stopPodTerminal(pod) {
+  let ok = true;
+  try {
+    await api(`/api/pods/${encodeURIComponent(pod.id)}/terminal/stop`, { method: "POST" });
+    pod.vm_status = pod.vm_status || {};
+    pod.vm_status.tmux_active = false;
+  } catch (e) {
+    ok = false;
+    toast(e.message, "error");
+  }
+  disposePodTerminal(pod.id, { status: "off" });
+  renderSidebar();
+  const sel = selectedPod();
+  const pane = $("#workspace-pane");
+  const host = pane && pane.querySelector("#ws-terminal-host");
+  if (host && !host.hidden && sel && sel.id === pod.id) renderTerminalOff(host, pod, {});
+  if (ok) toast("Terminal shut down", "ok");
+}
+
+async function reupPodUnlock(pod, hours = 0) {
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(pod.id)}/unlock/reup`, { method: "POST", body: { hours } });
+    if (res && res.unlocked_until) {
+      pod.vm_status = pod.vm_status || {};
+      pod.vm_status.unlocked_until = res.unlocked_until;
+    }
+    toast(hours ? "Lockout extended by 24h" : "Lockout timer reset", "ok");
+    renderSidebar();
+    const ctrl = getTerminalCtrl(pod.id);
+    if (ctrl && ctrl.ws && ctrl.term) updateTerminalToolbar(pod, ctrl);
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+// ---- Draggable split handle ------------------------------------------------
+function setupWorkspaceResizer() {
+  const resizer = $("#workspace-resizer");
+  const pane = $("#workspace-pane");
+  if (!resizer || !pane) return;
+  let dragging = false;
+  resizer.addEventListener("pointerdown", (e) => {
+    if (isNarrowWorkspace()) return;
+    e.preventDefault();
+    try {
+      resizer.setPointerCapture(e.pointerId);
+    } catch {
+      /* noop */
+    }
+    dragging = true;
+    document.body.classList.add("ws-resizing");
+  });
+  resizer.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const shell = document.querySelector(".shell");
+    if (!shell) return;
+    const rect = shell.getBoundingClientRect();
+    const width = Math.round(rect.right - e.clientX);
+    state.workspaceSplitPx = width;
+    applyWorkspaceSplit(pane);
+    requestAnimationFrame(fitActiveTerminal);
+  });
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove("ws-resizing");
+    if (state.workspaceSplitPx !== null) storageSet("ratchet.workspaceSplitPx", String(state.workspaceSplitPx));
+  };
+  resizer.addEventListener("pointerup", endDrag);
+  resizer.addEventListener("pointercancel", endDrag);
+  resizer.addEventListener("dblclick", () => {
+    state.workspaceSplitPx = null;
+    storageRemove("ratchet.workspaceSplitPx");
+    applyWorkspaceSplit(pane);
+    fitActiveTerminal();
+    toast("Split reset to default width", "ok");
+  });
+}
+
+// ---------------------------------------------------------------------------
 // 10. SSE live stream
 // ---------------------------------------------------------------------------
 
@@ -7581,15 +8499,44 @@ function handlePodVMStatus(ev) {
   const pod = state.pods.find((x) => x.id === podId);
   if (pod) {
     const prevLocked = isPodLocked(pod);
+    const prevTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
     pod.vm_status = p;
     if (typeof p.locked === "boolean") pod.locked = p.locked;
     else if (p.state === "locked") pod.locked = true;
     const nowLocked = isPodLocked(pod);
     renderSidebar();
+
+    // Forceful close of a live terminal when an encrypted Pod locks.
+    if (nowLocked && !prevLocked) {
+      const ctrl = getTerminalCtrl(podId);
+      const wasActive = Boolean(ctrl && ctrl.ws && (ctrl.status === "live" || ctrl.status === "connecting"));
+      if (ctrl && (ctrl.ws || ctrl.term)) {
+        disposePodTerminal(podId, { status: "locked" });
+        const pane = $("#workspace-pane");
+        const host = pane && pane.querySelector("#ws-terminal-host");
+        if (host && !host.hidden) renderTerminalLocked(host, pod);
+        if (wasActive) toast("Encrypted Pod reached lockout time and closed terminal", "error");
+      }
+    }
+
     const selPod = selectedPod();
     if (selPod && selPod.id === podId && selectedBot()) {
       updateThreadBanner(selectedBot(), selPod);
       if (nowLocked !== prevLocked) syncWorkspacePane();
+      else if (activeWorkspaceView() === "terminal") syncTerminalPane(selPod);
+    }
+
+    // If tmux flipped on externally, drop a stale "off" cache so reopening the
+    // terminal auto-attaches instead of showing a stale Terminal Off.
+    const nowTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
+    if (nowTmux && !prevTmux) {
+      const ctrl = getTerminalCtrl(podId);
+      if (ctrl && !ctrl.ws && !ctrl.term && ctrl.status === "off") state.terminalsByPod.delete(podId);
+    }
+    // Live toolbar countdown / keep-alive for a currently-visible terminal.
+    const ctrl2 = getTerminalCtrl(podId);
+    if (ctrl2 && ctrl2.ws && ctrl2.term && selPod && selPod.id === podId && activeWorkspaceView() === "terminal") {
+      updateTerminalToolbar(pod, ctrl2);
     }
   }
 }
@@ -7683,17 +8630,52 @@ document.addEventListener("click", (e) => {
     case "jump-turn-next":
       jumpUserTurn(1);
       break;
-    // /workspace File Browser & Viewer
-    case "toggle-files-pane":
-      toggleFilesPane();
-      break;
-    case "set-mobile-pane":
-      state.mobileActivePane = el.dataset.pane === "files" ? "files" : "chat";
+    // /workspace File Browser & Viewer (and Pod-wide tmux Terminal)
+    case "set-mobile-pane": {
+      const pane = el.dataset.pane;
+      if (pane === "files" || pane === "terminal") state.mobileActivePane = pane;
+      else state.mobileActivePane = "chat";
       if (state.mobileActivePane === "chat") state.unreadShownFile = false;
       applyWorkspaceLayout();
       syncWorkspacePane();
       if (selectedBot()) updateThreadHead(selectedBot());
       break;
+    }
+    case "set-workspace-view":
+      setWorkspaceView(el.dataset.view || "hidden");
+      break;
+    case "open-pod-terminal": {
+      const podId = el.dataset.podId;
+      const pod = state.pods.find((x) => x.id === podId);
+      if (!pod) break;
+      const selPod = selectedPod();
+      if (!selPod || selPod.id !== podId) {
+        const bot = (pod.bots || [])[0];
+        if (bot) selectBot(bot.id);
+      }
+      setWorkspaceView("terminal", { force: true });
+      break;
+    }
+    case "term-start": {
+      const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
+      if (pod) connectPodTerminal(pod, "start");
+      break;
+    }
+    case "term-reattach": {
+      const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
+      if (pod) connectPodTerminal(pod, "attach");
+      break;
+    }
+    case "term-stop": {
+      const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
+      if (pod) void stopPodTerminal(pod);
+      break;
+    }
+    case "term-reup-unlock": {
+      const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
+      if (pod) void reupPodUnlock(pod, e.shiftKey ? 24 : 0);
+      break;
+    }
     case "ws-open-dir": {
       const pod = selectedPod();
       if (pod) openWorkspaceTarget(pod.id, el.dataset.path || "/workspace", { isDir: true });
@@ -8288,10 +9270,12 @@ async function init() {
     storageSet("ratchet.sidebar", "collapsed");
   }
   setSidebarCollapsed(sidebarCollapsed());
-  state.filesPaneOpen = filesPaneOpenInitial();
+  state.workspaceView = workspaceViewInitial();
+  state.workspaceSplitPx = workspaceSplitPxInitial();
   lastWorkspaceBreakpoint = workspaceBreakpoint();
   state.mobileActivePane = "chat";
   window.addEventListener("resize", syncResponsiveWorkspaceMode);
+  setupWorkspaceResizer();
   configureMarkdown();
   configureMermaid();
   renderAll();

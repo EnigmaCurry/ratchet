@@ -16,6 +16,11 @@ const DefaultAutoLockSeconds = 12 * 3600
 // workspace volume while its key is not unlocked in the Control Plane keyring.
 var ErrPodLocked = errors.New("pod workspace is locked")
 
+// ErrTerminalNotRunning is returned when attaching to a Pod's tmux terminal is
+// requested while no web terminal session is running (and never boots a
+// sleeping container or creates a new session).
+var ErrTerminalNotRunning = errors.New("pod tmux terminal is not running")
+
 // Priority levels for the global local-GPU LLM slot scheduler.
 type Priority int
 
@@ -245,6 +250,7 @@ type PodVMStatus struct {
 	MemoryLimitBytes uint64        `json:"memory_limit_bytes,omitempty"` // cgroup/host memory limit bytes
 	MemoryLimitMB    int64         `json:"memory_limit_mb,omitempty"`    // configured Pod max RAM in MiB (0 = unlimited)
 	Processes        []ProcessInfo `json:"processes,omitempty"`
+	TmuxActive       bool          `json:"tmux_active,omitempty"`
 	Encrypted        bool          `json:"encrypted,omitempty"`
 	Locked           bool          `json:"locked,omitempty"`
 	UnlockedUntil    *time.Time    `json:"unlocked_until,omitempty"`

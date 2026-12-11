@@ -22,6 +22,9 @@ func TestHandlerServesAssets(t *testing.T) {
 		{"/apple-touch-icon.png", "image/png"},
 		{"/vendor/marked.min.js", "javascript"},
 		{"/vendor/mermaid.min.js", "javascript"},
+		{"/vendor/xterm.min.js", "javascript"},
+		{"/vendor/xterm-addon-fit.min.js", "javascript"},
+		{"/vendor/xterm.css", "text/css"},
 	}
 	for _, c := range cases {
 		req := httptest.NewRequest(http.MethodGet, c.path, nil)

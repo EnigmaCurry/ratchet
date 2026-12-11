@@ -110,6 +110,10 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/pods/{podID}/processes/{pid}/kill", s.handleKillPodPID)
 	authed.HandleFunc("POST /api/pods/{podID}/unlock", s.handleUnlockPod)
 	authed.HandleFunc("POST /api/pods/{podID}/lock", s.handleLockPod)
+	authed.HandleFunc("GET /api/pods/{podID}/terminal/status", s.handleGetPodTerminalStatus)
+	authed.HandleFunc("GET /api/pods/{podID}/terminal/ws", s.handlePodTerminalWS)
+	authed.HandleFunc("POST /api/pods/{podID}/terminal/stop", s.handleStopPodTerminal)
+	authed.HandleFunc("POST /api/pods/{podID}/unlock/reup", s.handleReupPodUnlock)
 
 	// Zero-Knowledge Vault Security (WebAuthn PRF hardware keys & Offline Recovery Key)
 	authed.HandleFunc("GET /api/security/status", s.handleSecurityStatus)

@@ -186,6 +186,34 @@ func (v *Vault) UpdatePodAutoLock(podID string, autoLockSeconds int) {
 	v.mu.Unlock()
 }
 
+// ReupPodUnlock refreshes an unlocked Pod's sliding inactivity window and
+// optionally extends the auto-lock timeout by minDuration. It never unlocks a
+// locked/expired Pod: in that case it returns (time.Time{}, model.ErrPodLocked).
+func (v *Vault) ReupPodUnlock(pod model.Pod, minDuration time.Duration) (time.Time, error) {
+	now := v.now().UTC()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	e, ok := v.unlocked[pod.ID]
+	if !ok {
+		return time.Time{}, model.ErrPodLocked
+	}
+	if entryExpired(e, now) {
+		ZeroBytes(e.dek)
+		delete(v.unlocked, pod.ID)
+		return time.Time{}, model.ErrPodLocked
+	}
+	e.lastAccessedAt = now
+	autoS := effectiveAutoLockS(pod.AutoLockSeconds)
+	if int(minDuration.Seconds()) > autoS {
+		autoS = int(minDuration.Seconds())
+	}
+	if e.autoLockSeconds > autoS {
+		autoS = e.autoLockSeconds
+	}
+	e.autoLockSeconds = autoS
+	return now.Add(time.Duration(autoS) * time.Second), nil
+}
+
 // GetPodDEK returns a fresh copy of the Pod's 32-byte DEK if currently unlocked
 // in RAM (refreshing lastAccessedAt), or (nil, false) if locked/expired.
 func (v *Vault) GetPodDEK(podID string) ([]byte, bool) {
@@ -226,7 +254,7 @@ func (v *Vault) PodLockState(pod model.Pod) (bool, *time.Time) {
 		return true, nil
 	}
 	autoS := e.autoLockSeconds
-	if pod.AutoLockSeconds > 0 {
+	if pod.AutoLockSeconds > 0 && pod.AutoLockSeconds > autoS {
 		autoS = pod.AutoLockSeconds
 		e.autoLockSeconds = autoS
 	}

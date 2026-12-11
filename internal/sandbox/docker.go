@@ -55,6 +55,7 @@ type ExecConfig struct {
 	AttachStdout bool
 	AttachStderr bool
 	AttachStdin  bool
+	Tty          bool
 	Env          []string
 	WorkingDir   string
 	Cmd          []string
@@ -591,7 +592,7 @@ func (c *DockerClient) CreateExec(ctx context.Context, containerID string, cfg E
 		"AttachStderr": cfg.AttachStderr,
 		"AttachStdin":  cfg.AttachStdin,
 		"Cmd":          cfg.Cmd,
-		"Tty":          false,
+		"Tty":          cfg.Tty,
 	}
 	if cfg.Env != nil {
 		body["Env"] = cfg.Env
@@ -626,6 +627,139 @@ func (c *DockerClient) InspectExec(ctx context.Context, execID string) (*ExecIns
 		return nil, err
 	}
 	return &out, nil
+}
+
+// ResizeExec resizes the PTY of a running TTY exec. rows is clamped to 1..500
+// (default 24) and cols to 1..1000 (default 80).
+func (c *DockerClient) ResizeExec(ctx context.Context, execID string, rows, cols int) error {
+	if rows < 1 {
+		rows = 24
+	}
+	if rows > 500 {
+		rows = 500
+	}
+	if cols < 1 {
+		cols = 80
+	}
+	if cols > 1000 {
+		cols = 1000
+	}
+	q := url.Values{}
+	q.Set("h", strconv.Itoa(rows))
+	q.Set("w", strconv.Itoa(cols))
+	status, err := c.doJSON(ctx, http.MethodPost, "/exec/"+url.PathEscape(execID)+"/resize", q, nil, nil)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK && status != http.StatusCreated && status != http.StatusNoContent {
+		return &DockerError{Status: status}
+	}
+	return nil
+}
+
+// StartExecTTY starts a Tty exec attached over a hijacked TCP-upgrade connection.
+// Because Docker streams raw, unframed terminal bytes (no multiplexed headers)
+// for Tty execs, stdout is copied directly from the connection. It returns the
+// process exit code obtained from a follow-up exec inspect.
+func (c *DockerClient) StartExecTTY(ctx context.Context, execID string, onReady func(), stdin io.Reader, stdout io.Writer) (exitCode int, err error) {
+	if stdout == nil {
+		stdout = io.Discard
+	}
+
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+
+	body := []byte(`{"Detach":false,"Tty":true}`)
+	path := "/exec/" + url.PathEscape(execID) + "/start"
+
+	bw := bufio.NewWriter(conn)
+	if _, err := fmt.Fprintf(bw, "POST %s HTTP/1.1\r\nHost: %s\r\n", path, c.host); err != nil {
+		return 0, err
+	}
+	bw.WriteString("Content-Type: application/json\r\n")
+	bw.WriteString("Connection: Upgrade\r\n")
+	bw.WriteString("Upgrade: tcp\r\n")
+	if _, err := fmt.Fprintf(bw, "Content-Length: %d\r\n\r\n", len(body)); err != nil {
+		return 0, err
+	}
+	if _, err := bw.Write(body); err != nil {
+		return 0, err
+	}
+	if err := bw.Flush(); err != nil {
+		return 0, err
+	}
+
+	br := bufio.NewReader(conn)
+	status, header, err := readResponseHeader(br)
+	if err != nil {
+		return 0, err
+	}
+	if status != http.StatusSwitchingProtocols && status != http.StatusOK {
+		var msg []byte
+		if cl := header.Get("Content-Length"); cl != "" {
+			if n, e := strconv.Atoi(cl); e == nil && n > 0 && n <= 1<<20 {
+				msg = make([]byte, n)
+				_, _ = io.ReadFull(br, msg)
+			}
+		}
+		return 0, &DockerError{Status: status, Message: strings.TrimSpace(string(msg))}
+	}
+
+	if onReady != nil {
+		onReady()
+	}
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(stdout, br)
+		readDone <- err
+	}()
+
+	if stdin != nil {
+		go func() {
+			_, _ = io.Copy(conn, stdin)
+			if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+		}()
+	}
+
+	// Abort the in-flight copy cleanly if the request context is cancelled
+	// while io.Copy is blocked reading the hijacked connection.
+	watcherDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-watcherDone:
+		}
+	}()
+
+	readErr := <-readDone
+	close(watcherDone)
+
+	// Inspect with a fresh 3s background context so that even a cancelled
+	// request context can still retrieve the exit code cleanly.
+	inspCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	insp, inspErr := c.InspectExec(inspCtx, execID)
+
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		if ctx.Err() != nil {
+			return 0, nil
+		}
+		return 0, readErr
+	}
+	if inspErr != nil {
+		if ctx.Err() != nil {
+			return 0, nil
+		}
+		return 0, inspErr
+	}
+	return insp.ExitCode, nil
 }
 
 // StartExecAttached starts an exec attached, optionally streaming stdin, and
