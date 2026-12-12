@@ -11,9 +11,9 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-// coreOperatingInstructions is the static Ratchet operating block appended to
-// every bot's own SystemPrompt. It never changes mid-turn, preserving the
-// llama.cpp KV prefix cache.
+// coreOperatingInstructions is the static Ratchet operating block that always
+// precedes the bot's editable SystemPrompt (the "Bot Custom Instructions"
+// section). It never changes mid-turn, preserving the llama.cpp KV prefix cache.
 const coreOperatingInstructions = `
 You are a Ratchet bot running inside an isolated Pod. You have exactly one
 lifelong conversation thread. You are woken by events (a human message, a peer
@@ -25,6 +25,18 @@ Rules:
 - Use ask_questions to ask multiple-choice questions or run structured
   multi-step interviews whenever requirements are ambiguous or the user asks to
   be interviewed; the turn suspends until the user replies.
+- Zero-Exposure Secret Input: NEVER ask the user to paste API keys, tokens,
+  passwords, private keys, or other secrets into chat or ask_questions. Always
+  use request_secret_file (whole secret/token/key file, mode 0600) or
+  request_secret_env (VAR_NAME=... in a .env file, mode 0600), and consume the
+  file/env directly in commands without reading or printing the secret value.
+- Mandatory Secret-Exposure Alert: Whenever a real secret, API token, password,
+  or private key is accidentally revealed anywhere in your <think> reasoning,
+  tool arguments, tool output, or conversation context (whether printed by a
+  command, read from a file, or pasted by the user), you MUST immediately call
+  flag_alert (severity="critical", category="secret_exposure") to warn the user
+  and advise rotating it — NEVER repeat the raw secret value inside flag_alert's
+  title or message.
 - Prefer rich visual output in replies: GitHub-flavored Markdown (tables, task
   lists, GitHub alerts like > [!NOTE] / > [!TIP] / > [!IMPORTANT] / > [!WARNING]),
   mermaid diagrams, svg custom vector drawings/charts/schematics, and generated
@@ -461,11 +473,18 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			}
 			e.setState(ctx, pod.ID, bot.ID, model.BotStateRunningTool, call.Function.Name)
 			tc.interviewOut = nil
+			tc.secretOut = nil
+			tc.alertOut = nil
 			result := e.executeTool(&tc, call)
 			eventType := model.EventToolResult
 			if tc.interviewOut != nil {
 				eventType = model.EventInterviewPrompt
 				suspendedForInterview = true
+			} else if tc.secretOut != nil {
+				eventType = model.EventSecretPrompt
+				suspendedForInterview = true
+			} else if tc.alertOut != nil {
+				eventType = model.EventUserAlert
 			}
 			savedTool, _ := e.deps.Store.AppendMessage(ctx, model.Message{
 				BotID:      bot.ID,
@@ -722,13 +741,14 @@ func priorityForEventType(eventType string) model.Priority {
 	}
 }
 
-// buildSystemPrefix assembles the static system prompt deterministically:
-// bot SystemPrompt + core instructions, Pod Roster, allowed cross-pod targets
-// (only for privileged-active pods), skills index, and pinned MEMORY.md.
-func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model.Bot) (string, error) {
+// BuiltinSystemPrompt deterministically assembles Ratchet's built-in system
+// prompt (never the bot's editable SystemPrompt): core operating instructions,
+// TTS voice cues, Pod Roster, allowed cross-pod targets, skills index, and
+// pinned MEMORY.md (redacted while the Pod is locked). It is used both as the
+// leading section of buildSystemPrefix and as the read-only preview shown above
+// the editable system prompt in Bot Settings.
+func (e *Engine) BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot model.Bot) (string, error) {
 	var b strings.Builder
-	b.WriteString(strings.TrimSpace(bot.SystemPrompt))
-	b.WriteString("\n\n")
 	b.WriteString(strings.TrimSpace(coreOperatingInstructions))
 	b.WriteString("\n")
 
@@ -740,26 +760,30 @@ func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model
 	}
 
 	// Pod Roster (same-pod siblings, sorted by name).
-	siblings, _ := e.deps.Store.ListBotsByPod(ctx, pod.ID)
 	b.WriteString("\n## Pod Roster (same Pod)\n")
-	roster := make([]string, 0, len(siblings))
-	for _, sib := range siblings {
-		if sib.ID == bot.ID {
-			continue
-		}
-		desc := strings.TrimSpace(sib.Description)
-		if desc == "" {
-			desc = "(no description)"
-		}
-		roster = append(roster, fmt.Sprintf("- %s: %s", sib.Name, desc))
-	}
-	sort.Strings(roster)
-	if len(roster) == 0 {
-		b.WriteString("(none)\n")
+	if e.isPodLocked(pod) {
+		b.WriteString("(locked — unlock Pod to view roster)\n")
 	} else {
-		for _, line := range roster {
-			b.WriteString(line)
-			b.WriteString("\n")
+		siblings, _ := e.deps.Store.ListBotsByPod(ctx, pod.ID)
+		roster := make([]string, 0, len(siblings))
+		for _, sib := range siblings {
+			if sib.ID == bot.ID {
+				continue
+			}
+			desc := strings.TrimSpace(sib.Description)
+			if desc == "" {
+				desc = "(no description)"
+			}
+			roster = append(roster, fmt.Sprintf("- %s: %s", sib.Name, desc))
+		}
+		sort.Strings(roster)
+		if len(roster) == 0 {
+			b.WriteString("(none)\n")
+		} else {
+			for _, line := range roster {
+				b.WriteString(line)
+				b.WriteString("\n")
+			}
 		}
 	}
 
@@ -778,8 +802,9 @@ func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model
 		}
 	}
 
-	// Skills index.
-	if e.deps.Skills != nil {
+	// Skills index (skipped while the Pod is locked so its resolution never
+	// touches the active sandbox or cached plaintext).
+	if e.deps.Skills != nil && !e.isPodLocked(pod) {
 		skills, _ := e.deps.Skills.ResolveForBot(ctx, pod, bot)
 		enabled := make([]model.SkillMeta, 0, len(skills))
 		for _, sk := range skills {
@@ -796,24 +821,46 @@ func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model
 		}
 	}
 
-	// Pinned MEMORY.md: read from the active sandbox when possible, else cached.
+	// Pinned MEMORY.md: redacted when locked, empty when no bot name is known,
+	// else read from the active sandbox or the cached copy.
 	b.WriteString("\n## Pinned Memory (MEMORY.md)\n")
-	memPath := "/workspace/bots/" + bot.Name + "/MEMORY.md"
-	if content, active, err := e.deps.Sandbox.ReadRawFileIfActive(ctx, pod, memPath); active && err == nil {
-		_ = e.deps.Store.SaveCachedMemory(ctx, bot.ID, content)
-		b.WriteString(strings.TrimSpace(content))
-		b.WriteString("\n")
-	} else {
-		cached, _ := e.deps.Store.GetCachedMemory(ctx, bot.ID)
-		if strings.TrimSpace(cached) != "" {
-			b.WriteString(strings.TrimSpace(cached))
+	switch {
+	case e.isPodLocked(pod):
+		b.WriteString("(locked — unlock Pod to view MEMORY.md)\n")
+	case bot.ID == "" || strings.TrimSpace(bot.Name) == "":
+		b.WriteString("(empty)\n")
+	default:
+		memPath := "/workspace/bots/" + bot.Name + "/MEMORY.md"
+		if content, active, err := e.deps.Sandbox.ReadRawFileIfActive(ctx, pod, memPath); active && err == nil {
+			_ = e.deps.Store.SaveCachedMemory(ctx, bot.ID, content)
+			b.WriteString(strings.TrimSpace(content))
 			b.WriteString("\n")
 		} else {
-			b.WriteString("(empty)\n")
+			cached, _ := e.deps.Store.GetCachedMemory(ctx, bot.ID)
+			if strings.TrimSpace(cached) != "" {
+				b.WriteString(strings.TrimSpace(cached))
+				b.WriteString("\n")
+			} else {
+				b.WriteString("(empty)\n")
+			}
 		}
 	}
 
 	return b.String(), nil
+}
+
+// buildSystemPrefix assembles the static system prompt deterministically: the
+// built-in Ratchet block first, then (when set) the bot's editable SystemPrompt
+// as a trailing "Bot Custom Instructions" section.
+func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model.Bot) (string, error) {
+	builtin, err := e.BuiltinSystemPrompt(ctx, pod, bot)
+	if err != nil {
+		return "", err
+	}
+	if custom := strings.TrimSpace(bot.SystemPrompt); custom != "" {
+		return builtin + "\n## Bot Custom Instructions\n" + custom + "\n", nil
+	}
+	return builtin, nil
 }
 
 // allowedCrossPodTargets lists <target_pod_slug>/<bot_name> for every bot in a
@@ -852,7 +899,7 @@ func containsString(list []string, s string) bool {
 }
 
 // formatEnvelope renders the Section 4.3 XML event envelope.
-func formatEnvelope(eventType, podSlug, from, fromPodSlug, authority string, privileged bool, hop, maxHops int, interviewID string, at time.Time, content string) string {
+func formatEnvelope(eventType, podSlug, from, fromPodSlug, authority string, privileged bool, hop, maxHops int, interviewID, secretID string, at time.Time, content string) string {
 	var b strings.Builder
 	b.WriteString("<event")
 	writeAttr(&b, "type", eventType)
@@ -876,6 +923,9 @@ func formatEnvelope(eventType, podSlug, from, fromPodSlug, authority string, pri
 	}
 	if interviewID != "" {
 		writeAttr(&b, "interview_id", interviewID)
+	}
+	if secretID != "" {
+		writeAttr(&b, "secret_id", secretID)
 	}
 	writeAttr(&b, "time", at.UTC().Format(time.RFC3339))
 	b.WriteString(">")
@@ -931,6 +981,15 @@ type toolCtx struct {
 	// interviewOut, when non-nil, holds the InterviewPrompt produced by a
 	// toolAskQuestions call and signals runTurn to suspend for user input.
 	interviewOut *model.InterviewPrompt
+
+	// secretOut, when non-nil, holds the SecretPrompt produced by a
+	// request_secret_file / request_secret_env call and signals runTurn to
+	// suspend for user input.
+	secretOut *model.SecretPrompt
+
+	// alertOut, when non-nil, holds the UserAlert produced by a flag_alert call.
+	// Unlike interviewOut/secretOut it does NOT suspend the turn.
+	alertOut *model.UserAlert
 
 	// pendingMedia holds Pod media files referenced in the conversation that
 	// should be synced into /workspace/uploads/ before sandbox tools run.

@@ -115,6 +115,26 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"allow_other":    boolProp("Allow a custom free-text 'Other' answer alongside choices (default true when omitted)."),
 			"questions_json": strProp("JSON array for a multi-question interview, e.g. [{\"header\":\"Database\",\"question\":\"Which DB?\",\"options\":[\"(Recommended) SQLite\",\"Postgres\"],\"multi_select\":false,\"allow_other\":true,\"placeholder\":\"...\"}]."),
 		})),
+		toolDef("request_secret_file", "Request a secret (API key, token, password, or private key) as a whole file the user will provide securely. The secret is written into /workspace with mode 0600 and is NEVER shown in chat, transcripts, or logs. Use this for any secret, token, or key file.", objSchema(map[string]any{
+			"name":             strProp("Short human-readable name for the secret (never include the raw secret value)."),
+			"description":      strProp("Why the secret is needed and what it will be used for (never include the raw secret value)."),
+			"path":             strProp("Destination path inside /workspace (e.g. /workspace/secrets/token.txt)."),
+			"overwrite":        boolProp("Allow replacing an existing file at path (default false)."),
+			"trailing_newline": boolProp("Append a trailing newline to the saved secret (default false)."),
+		}, "name", "description", "path")),
+		toolDef("request_secret_env", "Request a secret as a VAR_NAME=value entry in a .env file. The value is written with mode 0600 and is NEVER shown in chat, transcripts, or logs. Use this for environment-variable secrets.", objSchema(map[string]any{
+			"var_name":    strProp("Environment variable name (e.g. DIGITALOCEAN_ACCESS_TOKEN)."),
+			"description": strProp("Why the secret is needed and what it will be used for (never include the raw secret value)."),
+			"path":        strProp("Destination .env path inside /workspace (e.g. /workspace/.env)."),
+			"name":        strProp("Optional display label (defaults to var_name)."),
+			"overwrite":   boolProp("Allow updating an already-defined variable (default false)."),
+		}, "var_name", "description", "path")),
+		toolDef("flag_alert", "Raise a prominent alert banner and card in the user's chat window that stays pinned until the user explicitly dismisses it. You MUST call this tool whenever a real secret, API token, password, or private key is accidentally revealed in your thinking, tool output, or conversation context (never repeat the raw secret inside title or message).", objSchema(map[string]any{
+			"title":    strProp("Short urgent alert headline (never include raw secret values)."),
+			"message":  strProp("Clear explanation of what happened, which credential/file/command was affected, and recommended action such as rotating the token (never include raw secret values)."),
+			"severity": strEnumProp("Alert severity (default critical).", []string{"critical", "warning", "info"}),
+			"category": strEnumProp("Alert category (default secret_exposure).", []string{"secret_exposure", "security", "action_required", "notice"}),
+		}, "title", "message")),
 	}
 	if e.deps.Searcher != nil && e.deps.Searcher.Enabled() {
 		defs = append(defs, toolDef("web_search", "Search the web via SearXNG.", objSchema(map[string]any{
@@ -191,6 +211,12 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 		return e.toolManageProcess(*tc, args)
 	case "ask_questions", "ask_question", "interview":
 		return e.toolAskQuestions(tc, args)
+	case "request_secret_file":
+		return e.toolRequestSecretFile(tc, args)
+	case "request_secret_env":
+		return e.toolRequestSecretEnv(tc, args)
+	case "flag_alert":
+		return e.toolFlagAlert(tc, args)
 	case "web_search":
 		return e.toolWebSearch(*tc, args)
 	case "web_fetch":

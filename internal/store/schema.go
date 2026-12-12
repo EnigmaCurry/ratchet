@@ -202,6 +202,7 @@ var schemaStatements = []string{
 		image_base_url TEXT NOT NULL DEFAULT '',
 		image_api_key  TEXT NOT NULL DEFAULT '',
 		image_model    TEXT NOT NULL DEFAULT '',
+		tts_pronunciations_json TEXT NOT NULL DEFAULT '',
 		updated_at     INTEGER NOT NULL DEFAULT 0
 	);`,
 }

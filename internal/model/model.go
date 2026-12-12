@@ -68,6 +68,10 @@ const (
 	EventToolResult        = "tool_result"
 	EventInterviewPrompt   = "interview_prompt"
 	EventInterviewResponse = "interview_response"
+	EventSecretPrompt      = "secret_prompt"
+	EventSecretResponse    = "secret_response"
+	EventUserAlert         = "user_alert"
+	EventAlertDismissed    = "alert_dismissed"
 	EventSystemNotice      = "system_notice"
 	EventErrorNotice       = "error_notice"
 )
@@ -172,14 +176,22 @@ type BotLiveState struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
+// TTSPronunciationRule maps a written term (e.g. "doctl") to its preferred
+// spoken form (e.g. "DOUGH-CUDDLE") for the global TTS pronunciation guide.
+type TTSPronunciationRule struct {
+	Term   string `json:"term"`
+	Spoken string `json:"spoken"`
+}
+
 // UserSettings holds account-level (NOT per-Pod) optional OpenAI-compatible
 // image-generation configuration. ImageAPIKey is never serialized to JSON.
 type UserSettings struct {
-	User         string    `json:"user"`
-	ImageBaseURL string    `json:"image_base_url"`
-	ImageAPIKey  string    `json:"-"` // never serialized to JSON directly
-	ImageModel   string    `json:"image_model"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	User                  string    `json:"user"`
+	ImageBaseURL          string    `json:"image_base_url"`
+	ImageAPIKey           string    `json:"-"` // never serialized to JSON directly
+	ImageModel            string    `json:"image_model"`
+	TTSPronunciationsJSON string    `json:"tts_pronunciations_json,omitempty"`
+	UpdatedAt             time.Time `json:"updated_at"`
 }
 
 // ToolCall matches the OpenAI tool_calls schema.

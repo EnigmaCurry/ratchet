@@ -85,6 +85,27 @@ Use neutral, even diffuse albedo lighting with NO harsh directional shadows or s
 	return spec + "\n\nCharacter appearance to paint: " + prompt
 }
 
+// SecretTargetInfo is the result of a zero-exposure secret preflight: it never
+// carries secret bytes, only whether a target path exists, its kind, whether it
+// can be atomically written by the sandbox user (1000:1000), and its size.
+type SecretTargetInfo struct {
+	ResolvedPath string
+	Exists       bool
+	IsRegular    bool
+	IsDir        bool
+	Writable     bool
+	Size         int64
+}
+
+// SecretWorkspaceAccessor is the optional, narrowed sandbox capability used for
+// zero-exposure secret input. It is deliberately NOT part of SandboxManager so
+// unrelated test fakes (e2e/skills) need zero edits; *sandbox.SandboxManager and
+// the actor's fakeSandbox both implement it.
+type SecretWorkspaceAccessor interface {
+	InspectSecretTarget(ctx context.Context, pod Pod, path string) (SecretTargetInfo, error)
+	WriteSecretBytes(ctx context.Context, pod Pod, path string, data []byte) error
+}
+
 // PodKeyring exposes non-mutating read access to a Pod's in-memory 32-byte DEK.
 // PeekPodDEK must NOT refresh the keyring's inactivity auto-lock window, so it
 // is safe for background schedule polling and passive reads. The returned DEK is

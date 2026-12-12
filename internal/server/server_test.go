@@ -82,6 +82,31 @@ func (f *fakeActor) SubmitInterviewReply(ctx context.Context, botID, sender stri
 	})
 }
 
+func (f *fakeActor) BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot model.Bot) (string, error) {
+	return "builtin-system-prompt-preview", nil
+}
+
+func (f *fakeActor) SubmitSecret(ctx context.Context, botID, sender string, req model.SecretSubmitRequest) (model.Message, error) {
+	b, err := f.st.GetBot(ctx, botID)
+	if err != nil {
+		return model.Message{}, err
+	}
+	content := fmt.Sprintf("<event type=\"secret_response\" secret_id=%q/>", req.SecretID)
+	if req.Cancelled {
+		content = fmt.Sprintf("<event type=\"secret_response\" secret_id=%q>declined</event>", req.SecretID)
+	}
+	return f.st.AppendMessage(ctx, model.Message{
+		BotID:     b.ID,
+		PodID:     b.PodID,
+		Role:      "user",
+		EventType: model.EventSecretResponse,
+		Sender:    sender,
+		ChainID:   "chain-secret",
+		HopCount:  0,
+		Content:   content,
+	})
+}
+
 func (f *fakeActor) TriggerWebhook(_ context.Context, wh model.Webhook, _ map[string]string, rawBody string) (string, error) {
 	f.lastWebhook = wh.Slug + ":" + rawBody
 	return "ev-123", nil
@@ -4071,7 +4096,8 @@ func TestListPodsLatestReplySeqLockedZeroes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBot encrypted: %v", err)
 	}
-	if _, err := st.AppendMessage(ctx, model.Message{BotID: encBot.ID, PodID: encPod.ID, Role: "assistant", Content: "secret result"}); err != nil {
+	encReply, err := st.AppendMessage(ctx, model.Message{BotID: encBot.ID, PodID: encPod.ID, Role: "assistant", Content: "secret result"})
+	if err != nil {
 		t.Fatalf("AppendMessage encrypted: %v", err)
 	}
 	vt.LockPod(encPod.ID)
@@ -4094,8 +4120,31 @@ func TestListPodsLatestReplySeqLockedZeroes(t *testing.T) {
 	if got := byID[plainPod.ID].Bots[0].LatestReplySeq; got != plainReply.Seq {
 		t.Fatalf("plain latest_reply_seq = %d, want %d", got, plainReply.Seq)
 	}
-	if got := byID[encPod.ID].Bots[0].LatestReplySeq; got != 0 {
-		t.Fatalf("locked encrypted latest_reply_seq = %d, want 0", got)
+	if got := len(byID[encPod.ID].Bots); got != 0 {
+		t.Fatalf("locked encrypted pod lists %d bots, want 0", got)
+	}
+
+	// Unlocking re-exposes the bot with its real latest_reply_seq.
+	vt.UnlockPodWithDEK(encPod, dek)
+	req = httptest.NewRequest(http.MethodGet, "/api/pods", nil)
+	req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/pods after unlock expected 200, got %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &pods); err != nil {
+		t.Fatalf("decode pods after unlock: %v", err)
+	}
+	byID = map[string]model.PodWithDetails{}
+	for _, p := range pods {
+		byID[p.ID] = p
+	}
+	if got := len(byID[encPod.ID].Bots); got != 1 {
+		t.Fatalf("unlocked encrypted pod lists %d bots, want 1", got)
+	}
+	if got := byID[encPod.ID].Bots[0].LatestReplySeq; got != encReply.Seq {
+		t.Fatalf("unlocked encrypted latest_reply_seq = %d, want %d", got, encReply.Seq)
 	}
 }
 
@@ -4198,7 +4247,8 @@ func TestEncryptedPodAndBotEnvHTTP(t *testing.T) {
 	bot := bots[0]
 
 	updRec := doJSON(http.MethodPut, "/api/bots/"+bot.ID, map[string]any{
-		"env": map[string]string{"BOT_KEY": "bot-secret"},
+		"env":         map[string]string{"BOT_KEY": "bot-secret"},
+		"tts_enabled": true,
 	})
 	if updRec.Code != http.StatusOK {
 		t.Fatalf("update bot env: %d %s", updRec.Code, updRec.Body.String())
@@ -4255,11 +4305,14 @@ func TestEncryptedPodAndBotEnvHTTP(t *testing.T) {
 		}
 	}
 
-	// 3. Lock the Pod and verify env is empty everywhere.
+	// 3. Lock the Pod: bots and env are omitted everywhere, and bot endpoints reject.
 	if rec := doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/lock", nil); rec.Code != http.StatusOK {
 		t.Fatalf("lock pod: %d %s", rec.Code, rec.Body.String())
 	}
 	listRec = doJSON(http.MethodGet, "/api/pods", nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("locked list pods: %d %s", listRec.Code, listRec.Body.String())
+	}
 	var lockedPods []model.PodWithDetails
 	if err := json.Unmarshal(listRec.Body.Bytes(), &lockedPods); err != nil {
 		t.Fatalf("decode locked pods: %v", err)
@@ -4269,10 +4322,8 @@ func TestEncryptedPodAndBotEnvHTTP(t *testing.T) {
 			if len(p.Env) != 0 {
 				t.Fatalf("locked list pods env = %+v", p.Env)
 			}
-			for _, b := range p.Bots {
-				if len(b.Env) != 0 {
-					t.Fatalf("locked list bots env = %+v", b.Env)
-				}
+			if len(p.Bots) != 0 {
+				t.Fatalf("locked list pods lists %d bots, want 0", len(p.Bots))
 			}
 		}
 	}
@@ -4284,34 +4335,41 @@ func TestEncryptedPodAndBotEnvHTTP(t *testing.T) {
 	if len(lockedPod.Env) != 0 {
 		t.Fatalf("locked get pod env = %+v", lockedPod.Env)
 	}
-	getBotRec := doJSON(http.MethodGet, "/api/bots/"+bot.ID, nil)
-	var lockedBot model.Bot
-	if err := json.Unmarshal(getBotRec.Body.Bytes(), &lockedBot); err != nil {
-		t.Fatalf("decode locked bot: %v", err)
+	if len(lockedPod.Bots) != 0 {
+		t.Fatalf("locked get pod lists %d bots, want 0", len(lockedPod.Bots))
 	}
-	if len(lockedBot.Env) != 0 {
-		t.Fatalf("locked get bot env = %+v", lockedBot.Env)
+	lockedBotsRec := doJSON(http.MethodGet, "/api/pods/"+pod.ID+"/bots", nil)
+	if lockedBotsRec.Code != http.StatusOK {
+		t.Fatalf("locked list pod bots: %d %s", lockedBotsRec.Code, lockedBotsRec.Body.String())
+	}
+	var lockedBots []model.Bot
+	if err := json.Unmarshal(lockedBotsRec.Body.Bytes(), &lockedBots); err != nil {
+		t.Fatalf("decode locked pod bots: %v", err)
+	}
+	if len(lockedBots) != 0 {
+		t.Fatalf("locked list pod bots = %d, want 0", len(lockedBots))
+	}
+	if rec := doJSON(http.MethodGet, "/api/bots/"+bot.ID, nil); rec.Code != http.StatusLocked {
+		t.Fatalf("locked get bot expected 423, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/bots", map[string]any{"name": "nope"}); rec.Code != http.StatusLocked {
+		t.Fatalf("locked create bot expected 423, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 4. Partial PUTs omitting env succeed while locked WITHOUT wiping ciphertext.
+	// 4. Partial pod PUT omitting env succeeds while locked WITHOUT wiping ciphertext;
+	//    bot PUTs are rejected outright (bots of a locked Pod aren't listed at all).
 	if rec := doJSON(http.MethodPut, "/api/pods/"+pod.ID, map[string]any{"display_name": "Locked Rename"}); rec.Code != http.StatusOK {
 		t.Fatalf("locked partial pod PUT: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doJSON(http.MethodPut, "/api/bots/"+bot.ID, map[string]any{"tts_enabled": true}); rec.Code != http.StatusOK {
-		t.Fatalf("locked partial bot PUT: %d %s", rec.Code, rec.Body.String())
+	if rec := doJSON(http.MethodPut, "/api/bots/"+bot.ID, map[string]any{"tts_enabled": false}); rec.Code != http.StatusLocked {
+		t.Fatalf("locked partial bot PUT expected 423, got %d: %s", rec.Code, rec.Body.String())
 	}
-	var podRawAfter, botRawAfter string
+	var podRawAfter string
 	if err := raw.QueryRow(`SELECT env_json FROM pods WHERE id = ?`, pod.ID).Scan(&podRawAfter); err != nil {
 		t.Fatalf("raw pod env after partial PUT: %v", err)
 	}
-	if err := raw.QueryRow(`SELECT env_json FROM bots WHERE id = ?`, bot.ID).Scan(&botRawAfter); err != nil {
-		t.Fatalf("raw bot env after partial PUT: %v", err)
-	}
 	if podRawAfter != podRaw {
 		t.Fatalf("locked partial pod PUT wiped env: %q != %q", podRawAfter, podRaw)
-	}
-	if botRawAfter != botRaw {
-		t.Fatalf("locked partial bot PUT wiped env: %q != %q", botRawAfter, botRaw)
 	}
 
 	// 5. Env-bearing PUTs while locked fail with 423.
@@ -4329,7 +4387,7 @@ func TestEncryptedPodAndBotEnvHTTP(t *testing.T) {
 		}
 	}
 
-	// 6. Unlock with the Offline Recovery Key; both secrets and the field edits
+	// 6. Unlock with the Offline Recovery Key; both secrets and the pod field edit
 	//    made while locked are intact.
 	unlockRec := doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/unlock", model.UnlockPodRequest{
 		Method:      "recovery",
@@ -4360,6 +4418,51 @@ func TestEncryptedPodAndBotEnvHTTP(t *testing.T) {
 	}
 	if !finalBot.TTSEnabled {
 		t.Fatalf("final bot tts_enabled = false, want true")
+	}
+
+	// GET /api/pods, GET /api/pods/{podID}, and GET /api/pods/{podID}/bots all
+	// list the single bot again with its decrypted env once unlocked.
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"list pods", "/api/pods"},
+		{"get pod", "/api/pods/" + pod.ID},
+		{"list pod bots", "/api/pods/" + pod.ID + "/bots"},
+	} {
+		rec := doJSON(http.MethodGet, tc.path, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s after unlock expected 200, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+		var gotBots []model.Bot
+		switch tc.name {
+		case "list pods":
+			var ps []model.PodWithDetails
+			if err := json.Unmarshal(rec.Body.Bytes(), &ps); err != nil {
+				t.Fatalf("decode %s: %v", tc.name, err)
+			}
+			for _, pp := range ps {
+				if pp.ID == pod.ID {
+					gotBots = pp.Bots
+				}
+			}
+		case "get pod":
+			var pd model.PodWithDetails
+			if err := json.Unmarshal(rec.Body.Bytes(), &pd); err != nil {
+				t.Fatalf("decode %s: %v", tc.name, err)
+			}
+			gotBots = pd.Bots
+		default:
+			if err := json.Unmarshal(rec.Body.Bytes(), &gotBots); err != nil {
+				t.Fatalf("decode %s: %v", tc.name, err)
+			}
+		}
+		if len(gotBots) != 1 {
+			t.Fatalf("%s after unlock lists %d bots, want 1", tc.name, len(gotBots))
+		}
+		if gotBots[0].Env["BOT_KEY"] != "bot-secret" {
+			t.Fatalf("%s after unlock bot env = %+v", tc.name, gotBots[0].Env)
+		}
 	}
 }
 
@@ -4744,6 +4847,162 @@ func TestAccountImageSettingsMaskingAndPreserveKey(t *testing.T) {
 	}
 }
 
+func TestAccountTTSPronunciationsAndSpeakSubstitution(t *testing.T) {
+	ft := &fakeTTS{enabled: true, defaultVoice: "Harper", pcm: []byte("PCM-BYTES")}
+	srv, st, _ := newTTSStoreServer(t, ft, nil)
+	ctx := context.Background()
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	decodePron := func(rec *httptest.ResponseRecorder) model.AccountTTSPronunciationsResponse {
+		var r model.AccountTTSPronunciationsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil {
+			t.Fatalf("decode: %v (body=%s)", err, rec.Body.String())
+		}
+		return r
+	}
+
+	// 1. Initial GET returns the built-in defaults with is_custom=false.
+	rec := do(http.MethodGet, "/api/account/tts-pronunciations", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET: %d %s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("Cache-Control = %q", cc)
+	}
+	r := decodePron(rec)
+	if r.IsCustom {
+		t.Fatalf("initial is_custom = true")
+	}
+	if len(r.Rules) != 2 || r.Rules[0].Term != "doctl" || r.Rules[0].Spoken != "DOUGH-CUDDLE" ||
+		r.Rules[1].Term != "d.rymcg.tech" || r.Rules[1].Spoken != "DEE-DOT-RYE-MIC-GEE-DOT-TECH" {
+		t.Fatalf("initial rules = %+v", r.Rules)
+	}
+	if len(r.Defaults) != 2 || r.Defaults[0].Spoken != "DOUGH-CUDDLE" {
+		t.Fatalf("initial defaults = %+v", r.Defaults)
+	}
+
+	// 2. POST /api/tts/speak applies pronunciations to the synthesized text.
+	rec = do(http.MethodPost, "/api/tts/speak", `{"text":"Deploy with doctl to d.rymcg.tech."}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("speak: %d %s", rec.Code, rec.Body.String())
+	}
+	if ft.lastReq.Text != "Deploy with DOUGH-CUDDLE to DEE-DOT-RYE-MIC-GEE-DOT-TECH." {
+		t.Fatalf("speak text = %q", ft.lastReq.Text)
+	}
+
+	// 3. skip_pronunciations leaves the text untouched.
+	rec = do(http.MethodPost, "/api/tts/speak", `{"text":"doctl","skip_pronunciations":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("speak skip: %d %s", rec.Code, rec.Body.String())
+	}
+	if ft.lastReq.Text != "doctl" {
+		t.Fatalf("speak skip text = %q", ft.lastReq.Text)
+	}
+
+	// 4. PUT pronunciations: remove doctl, keep d.rymcg.tech, add kubectl.
+	rec = do(http.MethodPut, "/api/account/tts-pronunciations", `{"rules":[{"term":"d.rymcg.tech","spoken":"DEE-DOT-RYE-MIC-GEE-DOT-TECH"},{"term":"kubectl","spoken":"KUBE-CONTROL"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT pronunciations: %d %s", rec.Code, rec.Body.String())
+	}
+	r = decodePron(rec)
+	if !r.IsCustom {
+		t.Fatalf("PUT pronunciations is_custom = false")
+	}
+	if len(r.Rules) != 2 || r.Rules[0].Term != "d.rymcg.tech" || r.Rules[1].Term != "kubectl" {
+		t.Fatalf("PUT pronunciations rules = %+v", r.Rules)
+	}
+	rec = do(http.MethodPost, "/api/tts/speak", `{"text":"doctl kubectl"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("speak after PUT: %d %s", rec.Code, rec.Body.String())
+	}
+	if ft.lastReq.Text != "doctl KUBE-CONTROL" {
+		t.Fatalf("speak after PUT text = %q", ft.lastReq.Text)
+	}
+
+	// 5. Neither account route clobbers the other's persisted fields.
+	rec = do(http.MethodPut, "/api/account/image-settings", `{"image_base_url":"https://api.openai.com/v1","image_model":"gpt-image-1","image_api_key":"sk-abcdef1234"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT image-settings: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do(http.MethodPut, "/api/account/tts-pronunciations", `{"rules":[{"term":"kubectl","spoken":"KUBE-CONTROL"}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT pronunciations 2: %d %s", rec.Code, rec.Body.String())
+	}
+	us, err := st.GetUserSettings(ctx, "ryan@rymcg.tech")
+	if err != nil || us == nil {
+		t.Fatalf("GetUserSettings: %+v, %v", us, err)
+	}
+	if us.ImageAPIKey != "sk-abcdef1234" {
+		t.Fatalf("image_api_key clobbered by pronunciations PUT: %q", us.ImageAPIKey)
+	}
+	if !strings.Contains(us.TTSPronunciationsJSON, "kubectl") {
+		t.Fatalf("tts_pronunciations_json = %q", us.TTSPronunciationsJSON)
+	}
+
+	rec = do(http.MethodPut, "/api/account/image-settings", `{"image_base_url":"http://local:8080/v1"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT image-settings 2: %d %s", rec.Code, rec.Body.String())
+	}
+	us, _ = st.GetUserSettings(ctx, "ryan@rymcg.tech")
+	if !strings.Contains(us.TTSPronunciationsJSON, "kubectl") {
+		t.Fatalf("tts_pronunciations_json clobbered by image-settings PUT: %q", us.TTSPronunciationsJSON)
+	}
+	if us.ImageAPIKey != "sk-abcdef1234" {
+		t.Fatalf("image_api_key not preserved by image-settings partial PUT: %q", us.ImageAPIKey)
+	}
+
+	// 6. Empty rules delete ALL defaults and persist is_custom=true, rules=[].
+	rec = do(http.MethodPut, "/api/account/tts-pronunciations", `{"rules":[]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT empty rules: %d %s", rec.Code, rec.Body.String())
+	}
+	r = decodePron(rec)
+	if !r.IsCustom {
+		t.Fatalf("empty rules is_custom = false")
+	}
+	if r.Rules == nil || len(r.Rules) != 0 {
+		t.Fatalf("empty rules rules = %#v", r.Rules)
+	}
+	rec = do(http.MethodGet, "/api/account/tts-pronunciations", "")
+	r = decodePron(rec)
+	if !r.IsCustom || len(r.Rules) != 0 {
+		t.Fatalf("empty rules GET = %+v", r)
+	}
+	rec = do(http.MethodPost, "/api/tts/speak", `{"text":"doctl"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("speak empty rules: %d %s", rec.Code, rec.Body.String())
+	}
+	if ft.lastReq.Text != "doctl" {
+		t.Fatalf("speak empty rules text = %q", ft.lastReq.Text)
+	}
+
+	// 7. reset_defaults restores is_custom=false and the 2 built-in defaults.
+	rec = do(http.MethodPut, "/api/account/tts-pronunciations", `{"reset_defaults":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT reset_defaults: %d %s", rec.Code, rec.Body.String())
+	}
+	r = decodePron(rec)
+	if r.IsCustom {
+		t.Fatalf("reset_defaults is_custom = true")
+	}
+	if len(r.Rules) != 2 || r.Rules[0].Term != "doctl" || r.Rules[1].Term != "d.rymcg.tech" {
+		t.Fatalf("reset_defaults rules = %+v", r.Rules)
+	}
+}
+
 func TestBotGoldeneyeAvatarConfigAndGenerateTextureEndpoint(t *testing.T) {
 	tmp := t.TempDir()
 	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
@@ -4845,5 +5104,142 @@ func TestBotGoldeneyeAvatarConfigAndGenerateTextureEndpoint(t *testing.T) {
 	}
 	if fig.lastReq.Size != "1024x1024" {
 		t.Fatalf("size = %q", fig.lastReq.Size)
+	}
+}
+
+// fakeHub is a minimal model.EventBroadcaster for route tests.
+type fakeHub struct {
+	mu   sync.Mutex
+	evts []model.SSEEvent
+}
+
+func (f *fakeHub) Publish(ev model.SSEEvent) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.evts = append(f.evts, ev)
+}
+
+func (f *fakeHub) Subscribe() (<-chan model.SSEEvent, func()) {
+	return make(chan model.SSEEvent), func() {}
+}
+
+func (f *fakeHub) events() []model.SSEEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]model.SSEEvent(nil), f.evts...)
+}
+
+func TestSecretAlertAndBuiltinPromptEndpoints(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
+	fa := &fakeActor{st: st}
+	sb := newFakeSandbox()
+	hub := &fakeHub{}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Actor:           fa,
+		Hub:             hub,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+
+	authHeader := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "sec-pod", DisplayName: "Sec"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(context.Background(), model.Bot{ID: "bot-sec", PodID: pod.ID, Name: "sec", DisplayName: "Sec", State: model.BotStateWaitingInput})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	// 1. POST /api/bots/{botID}/secret -> 200 secret_response.
+	secBody := `{"secret_id":"sec-12345678","value":"dop_v1_SUPER_SECRET_TOKEN_999"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/bots/"+bot.ID+"/secret", strings.NewReader(secBody))
+	authHeader(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("secret submit expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "private, no-store" {
+		t.Fatalf("Cache-Control = %q", cc)
+	}
+	var secretMsg model.Message
+	if err := json.Unmarshal(rec.Body.Bytes(), &secretMsg); err != nil {
+		t.Fatalf("decode secret response: %v", err)
+	}
+	if secretMsg.EventType != model.EventSecretResponse {
+		t.Fatalf("expected secret_response, got %+v", secretMsg)
+	}
+
+	// 2. POST /api/bots/{botID}/alerts/{alertID}/dismiss -> 200 + system message + broadcast.
+	req = httptest.NewRequest(http.MethodPost, "/api/bots/"+bot.ID+"/alerts/al-abc12345/dismiss", nil)
+	authHeader(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alert dismiss expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var dismissed model.Message
+	if err := json.Unmarshal(rec.Body.Bytes(), &dismissed); err != nil {
+		t.Fatalf("decode dismissed message: %v", err)
+	}
+	if dismissed.Role != "system" || dismissed.EventType != model.EventAlertDismissed {
+		t.Fatalf("unexpected dismissed message: %+v", dismissed)
+	}
+	if !strings.Contains(dismissed.Content, `alert_id="al-abc12345"`) || !strings.Contains(dismissed.Content, `type="alert_dismissed"`) {
+		t.Fatalf("dismissed content malformed: %q", dismissed.Content)
+	}
+	sawMessageCreated := false
+	for _, ev := range hub.events() {
+		if ev.Type == "message_created" && ev.BotID == bot.ID {
+			sawMessageCreated = true
+		}
+	}
+	if !sawMessageCreated {
+		t.Fatal("expected message_created broadcast for alert dismissal")
+	}
+
+	// 3. GET builtin-system-prompt with bot_id.
+	req = httptest.NewRequest(http.MethodGet, "/api/pods/"+pod.ID+"/builtin-system-prompt?bot_id="+bot.ID, nil)
+	authHeader(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("builtin prompt expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var bp map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &bp); err != nil {
+		t.Fatalf("decode builtin prompt: %v", err)
+	}
+	if bp["builtin_prompt"] == "" {
+		t.Fatal("builtin_prompt must be non-empty")
+	}
+
+	// 4. GET builtin-system-prompt without bot_id (New Bot modal).
+	req = httptest.NewRequest(http.MethodGet, "/api/pods/"+pod.ID+"/builtin-system-prompt", nil)
+	authHeader(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("builtin prompt (no bot) expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	bp = map[string]string{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bp); err != nil {
+		t.Fatalf("decode builtin prompt (no bot): %v", err)
+	}
+	if bp["builtin_prompt"] == "" {
+		t.Fatal("builtin_prompt (no bot) must be non-empty")
 	}
 }

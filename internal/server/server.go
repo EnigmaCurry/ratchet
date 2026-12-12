@@ -36,6 +36,8 @@ import (
 type ActorService interface {
 	SendUserMessage(ctx context.Context, botID, sender, content string) (model.Message, error)
 	SubmitInterviewReply(ctx context.Context, botID, sender string, req model.InterviewReplyRequest) (model.Message, error)
+	SubmitSecret(ctx context.Context, botID, sender string, req model.SecretSubmitRequest) (model.Message, error)
+	BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot model.Bot) (string, error)
 	TriggerWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody string) (string, error)
 	StopBot(botID string) bool
 	ResumeBotHops(ctx context.Context, botID string) (int, error)
@@ -110,6 +112,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/account/image-settings", s.handleGetAccountImageSettings)
 	authed.HandleFunc("PUT /api/account/image-settings", s.handleUpdateAccountImageSettings)
 	authed.HandleFunc("POST /api/account/image-settings/models", s.handleListAccountImageModels)
+	authed.HandleFunc("GET /api/account/tts-pronunciations", s.handleGetAccountTTSPronunciations)
+	authed.HandleFunc("PUT /api/account/tts-pronunciations", s.handleUpdateAccountTTSPronunciations)
 	authed.HandleFunc("GET /api/events", s.handleSSE)
 	authed.HandleFunc("GET /api/logs", s.handleListLogs)
 	authed.HandleFunc("DELETE /api/logs", s.handleClearLogs)
@@ -129,6 +133,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/pods/{podID}/container/reset", s.handleResetPodVM)
 	authed.HandleFunc("GET /api/pods/{podID}/top", s.handleGetPodTop)
 	authed.HandleFunc("GET /api/pods/{podID}/binaries", s.handleListPodBinaries)
+	authed.HandleFunc("GET /api/pods/{podID}/builtin-system-prompt", s.handleGetBuiltinSystemPrompt)
 	authed.HandleFunc("POST /api/pods/{podID}/processes/{pid}/kill", s.handleKillPodPID)
 	authed.HandleFunc("POST /api/pods/{podID}/unlock", s.handleUnlockPod)
 	authed.HandleFunc("POST /api/pods/{podID}/lock", s.handleLockPod)
@@ -161,6 +166,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/bots/{botID}/messages", s.handleSendMessage)
 	authed.HandleFunc("POST /api/bots/{botID}/messages/{seq}/speech", s.handleSpeakBotMessage)
 	authed.HandleFunc("POST /api/bots/{botID}/interview-reply", s.handleSubmitInterviewReply)
+	authed.HandleFunc("POST /api/bots/{botID}/secret", s.handleSubmitSecret)
+	authed.HandleFunc("POST /api/bots/{botID}/alerts/{alertID}/dismiss", s.handleDismissBotAlert)
 	authed.HandleFunc("POST /api/bots/{botID}/stop", s.handleStopBot)
 	authed.HandleFunc("POST /api/bots/{botID}/resume-hops", s.handleResumeHops)
 	authed.HandleFunc("POST /api/bots/{botID}/compact", s.handleCompactBot)
@@ -369,6 +376,7 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 	}
 	if existing != nil {
 		settings.ImageAPIKey = existing.ImageAPIKey
+		settings.TTSPronunciationsJSON = existing.TTSPronunciationsJSON
 	}
 	switch {
 	case req.ClearAPIKey || (req.ImageAPIKey != nil && strings.TrimSpace(*req.ImageAPIKey) == ""):
@@ -725,24 +733,23 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]model.PodWithDetails, 0, len(pods))
 	for _, p := range pods {
-		bots, err := s.deps.Store.ListBotsByPod(r.Context(), p.ID)
-		if err != nil {
-			s.writeStoreError(w, err)
-			return
-		}
-		if bots == nil {
-			bots = []model.Bot{}
-		}
-		for i := range bots {
-			s.applyBotLiveState(&bots[i])
-		}
-		if s.isPodLocked(p) {
+		vm := s.podVMStatus(r.Context(), p)
+		locked := s.isPodLocked(p)
+		p.Locked = vm.Locked
+		bots := []model.Bot{}
+		if !locked {
+			bots, err = s.deps.Store.ListBotsByPod(r.Context(), p.ID)
+			if err != nil {
+				s.writeStoreError(w, err)
+				return
+			}
+			if bots == nil {
+				bots = []model.Bot{}
+			}
 			for i := range bots {
-				bots[i].LatestReplySeq = 0
+				s.applyBotLiveState(&bots[i])
 			}
 		}
-		vm := s.podVMStatus(r.Context(), p)
-		p.Locked = vm.Locked
 		out = append(out, model.PodWithDetails{
 			Pod:      p,
 			VMStatus: vm,
@@ -984,20 +991,18 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	bots, err := s.deps.Store.ListBotsByPod(r.Context(), pod.ID)
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	if bots == nil {
-		bots = []model.Bot{}
-	}
-	for i := range bots {
-		s.applyBotLiveState(&bots[i])
-	}
-	if s.isPodLocked(pod) {
+	bots := []model.Bot{}
+	if !s.isPodLocked(pod) {
+		bots, err = s.deps.Store.ListBotsByPod(r.Context(), pod.ID)
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		if bots == nil {
+			bots = []model.Bot{}
+		}
 		for i := range bots {
-			bots[i].LatestReplySeq = 0
+			s.applyBotLiveState(&bots[i])
 		}
 	}
 	vm := s.podVMStatus(r.Context(), pod)
@@ -1163,6 +1168,45 @@ func (s *Server) handleGetPodVM(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.podVMStatus(r.Context(), pod))
 }
 
+// handleGetBuiltinSystemPrompt returns the read-only built-in system prompt
+// (without the bot's editable SystemPrompt) for display in Bot Settings. It is
+// intentionally read-only: locked Pods are NOT rejected and the Vault is NOT
+// touched (BuiltinSystemPrompt redacts MEMORY.md while locked).
+func (s *Server) handleGetBuiltinSystemPrompt(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	var bot model.Bot
+	if botID := strings.TrimSpace(r.URL.Query().Get("bot_id")); botID != "" {
+		if s.isPodLocked(pod) {
+			// Never reveal whether a specific bot_id exists inside a locked Pod.
+			bot = model.Bot{PodID: pod.ID}
+		} else {
+			b, gerr := s.deps.Store.GetBot(r.Context(), botID)
+			if gerr != nil || b.PodID != pod.ID {
+				s.writeStoreError(w, fmt.Errorf("bot %q not found", botID))
+				return
+			}
+			bot = b
+		}
+	} else {
+		bot = model.Bot{PodID: pod.ID}
+	}
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
+		return
+	}
+	prompt, err := s.deps.Actor.BuiltinSystemPrompt(r.Context(), pod, bot)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"builtin_prompt": prompt})
+}
+
 func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
@@ -1291,7 +1335,16 @@ func (s *Server) handleKillPodPID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListPodBots(w http.ResponseWriter, r *http.Request) {
-	bots, err := s.deps.Store.ListBotsByPod(r.Context(), r.PathValue("podID"))
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if s.isPodLocked(pod) {
+		writeJSON(w, http.StatusOK, []model.Bot{})
+		return
+	}
+	bots, err := s.deps.Store.ListBotsByPod(r.Context(), pod.ID)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -1301,11 +1354,6 @@ func (s *Server) handleListPodBots(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range bots {
 		s.applyBotLiveState(&bots[i])
-	}
-	if pod, perr := s.deps.Store.GetPod(r.Context(), r.PathValue("podID")); perr == nil && s.isPodLocked(pod) {
-		for i := range bots {
-			bots[i].LatestReplySeq = 0
-		}
 	}
 	writeJSON(w, http.StatusOK, bots)
 }
@@ -1331,6 +1379,10 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
 		s.writeStoreError(w, err)
+		return
+	}
+	if s.isPodLocked(pod) {
+		s.writeStoreError(w, model.ErrPodLocked)
 		return
 	}
 	var req model.Bot
@@ -1364,11 +1416,6 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.isPodLocked(pod) && len(req.Env) > 0 {
-		s.writeStoreError(w, model.ErrPodLocked)
-		return
-	}
-
 	created, err := s.deps.Store.CreateBot(r.Context(), req)
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -1383,10 +1430,11 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	s.applyBotLiveState(&bot)
 	if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil && s.isPodLocked(pod) {
-		bot.LatestReplySeq = 0
+		s.writeStoreError(w, model.ErrPodLocked)
+		return
 	}
+	s.applyBotLiveState(&bot)
 	writeJSON(w, http.StatusOK, bot)
 }
 
@@ -1472,11 +1520,11 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pod, perr := s.deps.Store.GetPod(r.Context(), existing.PodID)
+	if perr == nil && s.isPodLocked(pod) {
+		s.writeStoreError(w, model.ErrPodLocked)
+		return
+	}
 	if body.EnvPtr != nil {
-		if perr == nil && s.isPodLocked(pod) {
-			s.writeStoreError(w, model.ErrPodLocked)
-			return
-		}
 		req.Env = *body.EnvPtr
 	} else {
 		req.Env = existing.Env
@@ -1777,6 +1825,80 @@ func (s *Server) handleSubmitInterviewReply(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusCreated, msg)
+}
+
+// handleSubmitSecret accepts the user's zero-exposure secret value (or
+// cancellation) for a pending secret_prompt. It never logs req.Value.
+func (s *Server) handleSubmitSecret(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
+		return
+	}
+	bot, pod, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if pod.Encrypted && s.deps.Vault != nil {
+		s.deps.Vault.TouchPod(pod.ID)
+	}
+	var req model.SecretSubmitRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	msg, err := s.deps.Actor.SubmitSecret(r.Context(), bot.ID, s.deps.UserFromContext(r.Context()), req)
+	if err != nil {
+		low := strings.ToLower(err.Error())
+		switch {
+		case errors.Is(err, model.ErrPodLocked):
+			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
+		case strings.Contains(low, "not found"):
+			writeError(w, http.StatusNotFound, err.Error())
+		case strings.Contains(low, "already been completed"):
+			writeError(w, http.StatusConflict, err.Error())
+		default:
+			writeError(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+	if s.deps.Sandbox != nil {
+		s.publishPodVMStatus(r.Context(), pod)
+	}
+	writeJSON(w, http.StatusOK, msg)
+}
+
+// handleDismissBotAlert appends an explicit alert_dismissed message (role
+// "system", so the compactor skips it and no LLM turn is triggered).
+func (s *Server) handleDismissBotAlert(w http.ResponseWriter, r *http.Request) {
+	bot, pod, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	alertID := strings.TrimSpace(r.PathValue("alertID"))
+	if alertID == "" {
+		writeError(w, http.StatusBadRequest, "alertID is required")
+		return
+	}
+	user := s.deps.UserFromContext(r.Context())
+	msg := model.Message{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		Role:      "system",
+		EventType: model.EventAlertDismissed,
+		Sender:    user,
+		Content:   fmt.Sprintf("<event type=\"alert_dismissed\" alert_id=%q from=%q/>", alertID, user),
+		CreatedAt: time.Now().UTC(),
+	}
+	saved, err := s.deps.Store.AppendMessage(r.Context(), msg)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+	}
+	writeJSON(w, http.StatusOK, saved)
 }
 
 func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {

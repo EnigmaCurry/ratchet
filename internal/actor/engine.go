@@ -217,7 +217,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		return model.Message{}, model.MailboxEvent{}, model.ErrPodLocked
 	}
 	now := time.Now().UTC()
-	env := formatEnvelope(spec.eventType, pod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, spec.hopCount, e.maxHops(), spec.interviewID, now, spec.content)
+	env := formatEnvelope(spec.eventType, pod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, spec.hopCount, e.maxHops(), spec.interviewID, spec.secretID, now, spec.content)
 
 	msg := model.Message{
 		BotID:         bot.ID,
@@ -271,7 +271,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 // resumes the bot's hops.
 func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot model.Bot, spec deliverSpec, nextHop int) error {
 	now := time.Now().UTC()
-	env := formatEnvelope(spec.eventType, targetPod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, nextHop, e.maxHops(), spec.interviewID, now, spec.content)
+	env := formatEnvelope(spec.eventType, targetPod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, nextHop, e.maxHops(), spec.interviewID, spec.secretID, now, spec.content)
 	payload, _ := json.Marshal(inboxPayload{
 		Content:         env,
 		Sender:          spec.sender,
@@ -745,6 +745,7 @@ type deliverSpec struct {
 	hopCount      int
 	chainID       string
 	interviewID   string
+	secretID      string
 }
 
 // inboxPayload is the JSON body of a mailbox event's Payload.

@@ -20,7 +20,7 @@ const latestReplySeqExpr = `COALESCE((
   WHERE m.bot_id = bots.id
     AND (
       (m.role = 'assistant' AND m.event_type IN ('', 'assistant_reply') AND m.content != '' AND m.tool_calls_json IN ('', '[]'))
-      OR m.event_type IN ('interview_prompt', 'error_notice')
+      OR m.event_type IN ('interview_prompt', 'error_notice', 'secret_prompt', 'user_alert')
     )
 ), 0)`
 

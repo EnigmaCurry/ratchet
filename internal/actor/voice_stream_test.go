@@ -90,6 +90,22 @@ func TestRedundantFollowupSuppression(t *testing.T) {
 	}
 }
 
+func TestCleanVoiceTagTextUnwrapsSpokenTerms(t *testing.T) {
+	got := cleanVoiceTagText("Updated `doctl` on `d.rymcg.tech` and edited `/workspace/main.go`.")
+	if !strings.Contains(got, "doctl") {
+		t.Errorf("doctl was stripped: %q", got)
+	}
+	if !strings.Contains(got, "d.rymcg.tech") {
+		t.Errorf("d.rymcg.tech was stripped: %q", got)
+	}
+	if strings.Contains(got, "/workspace/main.go") {
+		t.Errorf("file path was not stripped: %q", got)
+	}
+	if strings.Contains(got, "`") {
+		t.Errorf("backticks remain: %q", got)
+	}
+}
+
 func TestActorTurnTwoBeatInlineVoiceAndFallback(t *testing.T) {
 	env, ctx := newTestEnv(t)
 	pod := env.addPod("pod-tts", "tts")

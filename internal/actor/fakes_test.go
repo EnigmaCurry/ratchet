@@ -649,6 +649,11 @@ type fakeSandbox struct {
 	writtenFiles map[string]string
 	edited       []string
 
+	// Zero-exposure secret support (model.SecretWorkspaceAccessor).
+	secretDirs       map[string]bool
+	secretUnwritable map[string]bool
+	secretWrites     []string
+
 	beginCalls map[string]int
 	endCalls   map[string]int
 	exitCB     func(model.ProcessExitNotice)
@@ -656,10 +661,12 @@ type fakeSandbox struct {
 
 func newFakeSandbox() *fakeSandbox {
 	return &fakeSandbox{
-		memoryFiles:  map[string]string{},
-		writtenFiles: map[string]string{},
-		beginCalls:   map[string]int{},
-		endCalls:     map[string]int{},
+		memoryFiles:      map[string]string{},
+		writtenFiles:     map[string]string{},
+		beginCalls:       map[string]int{},
+		endCalls:         map[string]int{},
+		secretDirs:       map[string]bool{},
+		secretUnwritable: map[string]bool{},
 	}
 }
 
@@ -710,6 +717,34 @@ func (f *fakeSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path str
 		return []byte(v), nil
 	}
 	return nil, fmt.Errorf("sandbox: read %s: no such file", path)
+}
+
+// InspectSecretTarget implements model.SecretWorkspaceAccessor over writtenFiles.
+func (f *fakeSandbox) InspectSecretTarget(ctx context.Context, pod model.Pod, path string) (model.SecretTargetInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.secretDirs[path] {
+		return model.SecretTargetInfo{ResolvedPath: path, Exists: true, IsDir: true}, nil
+	}
+	if v, ok := f.writtenFiles[path]; ok {
+		return model.SecretTargetInfo{
+			ResolvedPath: path,
+			Exists:       true,
+			IsRegular:    true,
+			Writable:     !f.secretUnwritable[path],
+			Size:         int64(len(v)),
+		}, nil
+	}
+	return model.SecretTargetInfo{ResolvedPath: path, Writable: true}, nil
+}
+
+// WriteSecretBytes implements model.SecretWorkspaceAccessor over writtenFiles.
+func (f *fakeSandbox) WriteSecretBytes(ctx context.Context, pod model.Pod, path string, data []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.writtenFiles[path] = string(data)
+	f.secretWrites = append(f.secretWrites, path)
+	return nil
 }
 func (f *fakeSandbox) ListWorkspaceDir(ctx context.Context, pod model.Pod, dirPath string) ([]model.WorkspaceEntry, error) {
 	f.mu.Lock()

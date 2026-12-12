@@ -139,6 +139,7 @@ const state = {
   me: null,
   pods: [], // []model.PodWithDetails
   selectedBotId: null,
+  selectedLockedPodId: null, // locked Pod whose lock screen is shown in #main (while pod.bots === [])
   mountedBotId: null, // which bot's full thread DOM is currently mounted
   threads: new Map(), // botId -> {messages, checkpoints, pausedEvents, beforeSeq, hasMore, loaded, loading}
   botStates: new Map(), // botId -> {state, current_activity, seq}
@@ -156,6 +157,8 @@ const state = {
   tallDrawers: false, // global full-height toggle for all Thought & Steps drawers
   openThoughts: new Set(), // thinking drawer keys kept expanded
   interviewDrafts: new Map(), // interviewId -> draft state
+  secretDrafts: new Map(), // secretId -> { value, reveal, multiline, submitting } (RAM-only, never persisted)
+  dismissingAlerts: new Set(), // alertId currently being dismissed
   mermaidCache: new Map(), // source -> renderedSVG (or sentinel on failure)
   mermaidInflight: new Map(), // source -> in-flight render Promise
   svgCache: new Map(), // source -> sanitized SVG string (or null)
@@ -333,7 +336,12 @@ function selectedBot() {
 }
 function selectedPod() {
   const bot = selectedBot();
-  return bot ? state.pods.find((p) => p.id === bot.pod_id) || null : null;
+  if (bot) return state.pods.find((p) => p.id === bot.pod_id) || null;
+  if (state.selectedLockedPodId) {
+    const lp = state.pods.find((p) => p.id === state.selectedLockedPodId);
+    if (lp && isPodLocked(lp)) return lp;
+  }
+  return null;
 }
 function findBot(id) {
   for (const p of state.pods) {
@@ -1038,7 +1046,7 @@ function renderHeader() {
   const open = Boolean(state.userMenuOpen);
   const collapsed = sidebarCollapsed();
   const bot = selectedBot();
-  const pod = bot ? findPodForBot(bot.id) || selectedPod() : null;
+  const pod = bot ? findPodForBot(bot.id) || selectedPod() : selectedPod();
   const locked = Boolean(pod && isPodLocked(pod));
   const botState = bot ? botStateOf(bot).state || "sleeping" : "sleeping";
   const botActive = bot ? isBotActive(bot) : false;
@@ -1058,7 +1066,13 @@ function renderHeader() {
       ${bot.description ? `<span class="header-bot-desc">${esc(bot.description)}</span>` : ""}
     </div>
     ${locked ? "" : renderStatePill(botState, bot)}`
-      : "";
+      : !bot && pod && isPodLocked(pod)
+        ? `
+    <div class="header-bot-title">
+      <span class="header-pod-name">${esc(pod.display_name || pod.slug)}</span>
+      <span class="header-bot-desc">${POD_LOCKED_EMOJI} Locked</span>
+    </div>`
+        : "";
   const threadActionItems =
     bot && pod
       ? [
@@ -1103,6 +1117,13 @@ function renderHeader() {
           <span class="mi-text">
             <span class="mi-title">Image Generation</span>
             <span class="mi-sub">${imgGenOn ? esc(`Enabled · ${imgGenModel}`) : "Optional OpenAI-compatible key"}</span>
+          </span>
+        </button>
+        <button type="button" class="user-menu-item" role="menuitem" data-action="open-tts-pronunciations">
+          <span class="mi-icon" aria-hidden="true">🗣</span>
+          <span class="mi-text">
+            <span class="mi-title">TTS Pronunciations</span>
+            <span class="mi-sub">Global phonetic word &amp; domain guide</span>
           </span>
         </button>
         <button type="button" class="user-menu-item" role="menuitem" data-action="global-skills">
@@ -1177,6 +1198,7 @@ function purgeLockedPodClientState(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   if (pod) pod.env = {};
   const bots = (pod && pod.bots) || [];
+  const hadSelectedBot = bots.some((b) => b.id === state.selectedBotId);
   let draftChanged = false;
   let thoughtsChanged = false;
   let groupsChanged = false;
@@ -1189,12 +1211,26 @@ function purgeLockedPodClientState(podId) {
     const thread = state.threads.get(botId);
     const seqs = new Set();
     const interviewIds = new Set();
+    const secretIds = new Set();
+    const alertIds = new Set();
     if (thread && Array.isArray(thread.messages)) {
       for (const m of thread.messages) {
         if (m && m.seq != null) seqs.add(String(m.seq));
         if (m && m.event_type === "interview_prompt") {
           const p = parseInterviewPrompt(m);
           if (p && p.id) interviewIds.add(p.id);
+        }
+        if (m && m.event_type === "secret_prompt") {
+          const p = parseSecretPrompt(m);
+          if (p && p.id) secretIds.add(p.id);
+        }
+        if (m && m.event_type === "user_alert") {
+          const a = parseUserAlert(m);
+          if (a && a.id) alertIds.add(a.id);
+        }
+        if (m && m.event_type === "alert_dismissed") {
+          const aid = extractEventAttr(m.content, "alert_id");
+          if (aid) alertIds.add(aid);
         }
       }
     }
@@ -1205,6 +1241,12 @@ function purgeLockedPodClientState(podId) {
       if (state.openGroups.delete("act-" + seq)) groupsChanged = true;
     }
     for (const iid of interviewIds) state.interviewDrafts.delete(iid);
+    for (const sid of secretIds) {
+      const d = state.secretDrafts.get(sid);
+      if (d) d.value = "";
+      state.secretDrafts.delete(sid);
+    }
+    for (const aid of alertIds) state.dismissingAlerts.delete(aid);
 
     // Drop the thread entirely: zero plaintext messages/checkpoints/pausedEvents.
     state.threads.delete(botId);
@@ -1242,6 +1284,14 @@ function purgeLockedPodClientState(podId) {
   if (draftChanged) persistComposerDrafts();
   if (thoughtsChanged) persistOpenThoughts();
   if (groupsChanged) persistOpenGroups();
+
+  // Wipe the bot roster from client memory so a locked Pod exposes zero bots.
+  if (pod) pod.bots = [];
+  if (hadSelectedBot) {
+    state.selectedBotId = null;
+    state.selectedLockedPodId = podId;
+    state.mountedBotId = null;
+  }
 }
 
 function renderLockedThreadScreen(pod, bot) {
@@ -1284,12 +1334,7 @@ function vmPill(vm, pod) {
     const tip = "Encrypted workspace is locked — click to unlock with your hardware security key or offline recovery key";
     return `<button type="button" class="icon-btn pod-activity-emoji locked" data-action="open-unlock-pod" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="Encrypted Pod locked — click to unlock">${POD_LOCKED_EMOJI}</button>`;
   }
-  if (s === "reaped") {
-    if (!encrypted) return "";
-    const autoLock = fmtRelativeUntil(vm && vm.unlocked_until);
-    const tip = `Encrypted workspace unlocked in RAM (container stopped)\nAuto-locks: ${autoLock}\nClick for container status or to lock now`;
-    return `<button type="button" class="icon-btn pod-activity-emoji unlocked" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="Encrypted Pod unlocked (stopped) — open status">${POD_UNLOCKED_EMOJI}</button>`;
-  }
+  if (s === "reaped") return "";
   const cpu = vm ? vm.cpu_percent : null;
   const cpuLim = Number(vm && vm.cpu_limit) || 0;
   const cname = (vm && vm.container_name) || "—";
@@ -1332,6 +1377,13 @@ function renderBotRow(bot) {
     unread > 0
       ? `<span class="bot-unread-badge" title="${unread} unread ${unread === 1 ? "message" : "messages"}" aria-label="${unread} unread ${unread === 1 ? "message" : "messages"}">${unread > 99 ? "99+" : unread}</span>`
       : "";
+  let alertBadge = "";
+  if (!locked) {
+    const activeAlertCount = computeActiveAlerts(getThread(bot.id)).activeList.length;
+    if (activeAlertCount > 0) {
+      alertBadge = `<span class="bot-alert-badge" title="${activeAlertCount} undismissed alert${activeAlertCount === 1 ? "" : "s"}">🚨 ${activeAlertCount}</span>`;
+    }
+  }
   const ttsServerOn = ttsServerEnabled();
   const botTtsOn = Boolean(bot.tts_enabled) && ttsServerOn;
   const ttsTitle = !ttsServerOn
@@ -1351,6 +1403,7 @@ function renderBotRow(bot) {
       </span>
       <span class="bot-name">${esc(bot.display_name || bot.name)}</span>
       ${unreadBadge}
+      ${alertBadge}
       <span class="bot-row-spacer"></span>
       ${activity ? `<span class="bot-activity">${esc(activity)}</span>` : ""}
       ${ttsBtn}
@@ -1359,12 +1412,13 @@ function renderBotRow(bot) {
 }
 
 function renderPodSection(pod) {
-  const open = !state.closedPods.has(pod.id);
+  const locked = isPodLocked(pod);
+  const open = !locked && !state.closedPods.has(pod.id);
   const vm = pod.vm_status || {};
   const priv = pod.privileged ? `<span class="pill privileged">Privileged</span>` : "";
   const restart = pod.privileged_restart_required ? `<span class="pill restart">Restart required</span>` : "";
-  const bots = (pod.bots || []).map(renderBotRow).join("");
-  const locked = isPodLocked(pod);
+  const bots = locked ? "" : (pod.bots || []).map(renderBotRow).join("");
+  const isSelectedLocked = locked && !selectedBot() && state.selectedLockedPodId === pod.id;
   let podUnread = 0;
   if (!locked) {
     for (const b of pod.bots || []) podUnread += state.unreadCountByBot.get(b.id) || 0;
@@ -1377,15 +1431,15 @@ function renderPodSection(pod) {
   const podHover = pod.display_name && pod.slug && pod.display_name !== pod.slug ? `${pod.display_name} (${pod.slug})` : podTitle;
   return `
     <div class="pod-section">
-      <div class="pod-row ${open ? "open" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}">
+      <div class="pod-row ${open ? "open" : ""} ${locked ? "locked" : ""} ${isSelectedLocked ? "selected-locked" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
         <span class="pod-name" title="${escAttr(podHover)}">${esc(podTitle)}</span>
         <span class="pod-pills">${vmPill(vm, pod)}${priv}${restart}${podUnreadBadge}
-          <button type="button" class="icon-btn pod-add-bot" data-action="new-bot" data-pod-id="${escAttr(pod.id)}" title="New bot" aria-label="New bot">+</button>
+          ${locked ? "" : `<button type="button" class="icon-btn pod-add-bot" data-action="new-bot" data-pod-id="${escAttr(pod.id)}" title="New bot" aria-label="New bot">+</button>`}
           <button type="button" class="icon-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings" aria-label="Pod settings">⚙</button>
         </span>
       </div>
-      ${open ? `<div class="bot-list">${bots}</div>` : ""}
+      ${open && !locked ? `<div class="bot-list">${bots}</div>` : ""}
     </div>`;
 }
 
@@ -1502,7 +1556,12 @@ function isFinalAssistantReply(msg) {
 
 function isUnreadEligibleMessage(msg) {
   if (!msg) return false;
-  if (msg.event_type === "interview_prompt" || msg.event_type === "error_notice") {
+  if (
+    msg.event_type === "interview_prompt" ||
+    msg.event_type === "error_notice" ||
+    msg.event_type === "secret_prompt" ||
+    msg.event_type === "user_alert"
+  ) {
     return true;
   }
   return isFinalAssistantReply(msg);
@@ -2235,10 +2294,12 @@ async function playTtsItem(item) {
   let resp;
   try {
     if (item.kind === "preview" || item.kind === "direct") {
+      const speakPayload = { text: item.text, voice: item.voice || undefined };
+      if (item.skipPronunciations) speakPayload.skip_pronunciations = true;
       resp = await fetch("/api/tts/speak", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: item.text, voice: item.voice || undefined }),
+        body: JSON.stringify(speakPayload),
         signal: controller.signal,
       });
     } else {
@@ -2381,6 +2442,33 @@ function enqueueTtsCue(bot, payload) {
   ttsPump();
 }
 
+function playTtsCustomText(text, voice, opts = {}) {
+  const clean = String(text || "").trim();
+  if (!clean) return;
+  const sel = selectedBot();
+  const label = (sel && (sel.display_name || sel.name)) || "Ratchet";
+  claimPrimaryAudioTab("preview");
+  stopTtsPlayback({ clearQueue: true });
+  unlockTtsAudioContext();
+  ttsPlayer.queue = [
+    {
+      kind: "preview",
+      botId: "",
+      podId: "",
+      botName: label,
+      label,
+      seq: 0,
+      voice: voice === "default" || !voice ? "" : voice,
+      text: clean,
+      summary: clean,
+      skipPronunciations: Boolean(opts.skipPronunciations),
+      headId: normalizeAvatarHead(sel && sel.avatar_head),
+      avatarConfig: (sel && sel.avatar_config) || state.previewAvatarConfig || "",
+    },
+  ];
+  ttsPump();
+}
+
 function playTtsPreview(voice, displayName, headId, avatarConfig) {
   const label = displayName || "Ratchet";
   claimPrimaryAudioTab("preview");
@@ -2437,6 +2525,9 @@ function renderComposerSettingsMenu(bot) {
     </button>
     <button type="button" class="composer-menu-item" data-action="open-bot-voice-settings" data-bot-id="${escAttr(bot.id)}">
       <span class="mi-icon">🗣</span><span class="mi-text"><span class="mi-title">Bot voice: <strong id="composer-bot-voice-label">${esc(bot.tts_voice || "default")}</strong></span><span class="mi-sub">Choose or preview voice in Bot settings…</span></span>
+    </button>
+    <button type="button" class="composer-menu-item" data-action="open-tts-pronunciations">
+      <span class="mi-icon">📖</span><span class="mi-text"><span class="mi-title">Pronunciation guide…</span><span class="mi-sub">Global TTS phonetic replacements (doctl, domains…)</span></span>
     </button>`;
 }
 
@@ -2461,6 +2552,7 @@ function updateComposerSettingsMenu() {
 
 function isStepMessage(m) {
   if (m.event_type === "interview_prompt") return false;
+  if (m.event_type === "secret_prompt" || m.event_type === "user_alert" || m.event_type === "alert_dismissed") return false;
   if (m.role === "tool" && m.event_type === "tool_result") return true;
   if (m.role === "assistant" && (m.tool_calls || []).length > 0) return true;
   return false;
@@ -2477,11 +2569,12 @@ function buildTimelineItems(thread, opts = {}) {
     }
   };
   for (const m of msgs) {
+    if (m.event_type === "alert_dismissed") continue;
     if (isStepMessage(m)) {
       pendingSteps.push({ msg: m });
       continue;
     }
-    if (m.role === "assistant" && m.event_type !== "interview_prompt") {
+    if (m.role === "assistant" && m.event_type !== "interview_prompt" && m.event_type !== "secret_prompt" && m.event_type !== "user_alert") {
       items.push({ kind: "assistant_turn", key: m.seq, msg: m, steps: pendingSteps });
       pendingSteps = [];
       continue;
@@ -2584,6 +2677,8 @@ function renderActivityStrip(steps, opts = {}) {
 
 function toolIcon(name) {
   const n = name || "";
+  if (n === "request_secret_file" || n === "request_secret_env") return "🔐";
+  if (n === "flag_alert") return "🚨";
   if (n === "bash") return "⚙️";
   if (n === "show_file") return "📂";
   if (/read/.test(n)) return "📄";
@@ -2634,6 +2729,12 @@ function toolSummary(name, args) {
       const line = sl ? `:${sl}${el && el > sl ? `-${el}` : ""}` : "";
       return path ? `show_file — ${path}${line}` : "show_file";
     }
+    case "request_secret_file":
+      return `request_secret_file — ${String(a.name || "secret").slice(0, 32)} → ${String(a.path || "").slice(0, 40)}`;
+    case "request_secret_env":
+      return `request_secret_env — ${String(a.var_name || a.name || "VAR").slice(0, 32)} in ${String(a.path || ".env").slice(0, 40)}`;
+    case "flag_alert":
+      return a.title ? `flag_alert — ${String(a.title).slice(0, 56)}` : "flag_alert";
     default: {
       const val = Object.values(a).find((v) => typeof v === "string" && v !== "");
       return val ? `${n} — ${String(val).slice(0, 60)}` : n;
@@ -2684,7 +2785,7 @@ function buildPairedSteps(steps, opts = {}) {
             status = "done";
             resultText = iv.resultText || "";
           }
-        } else if ((name === "ask_questions" || name === "interview") && !inFlight) {
+        } else if ((name === "ask_questions" || name === "interview" || name === "request_secret_file" || name === "request_secret_env" || name === "flag_alert") && !inFlight) {
           status = "done";
         } else if (inFlight) {
           status = "running";
@@ -2774,6 +2875,10 @@ function eventBadge(m, pod) {
   if (ev === "timer_event") return { cls: "timer", badge: `<span class="event-badge timer">Timer</span>` };
   if (ev === "error_notice") return { cls: "error", badge: `<span class="event-badge error">Error</span>` };
   if (ev === "system_notice") return { cls: "system", badge: `<span class="event-badge system">System</span>` };
+  if (ev === "secret_response") {
+    const declined = /declined/i.test(m.content || "");
+    return { cls: "secret-response", badge: `<span class="event-badge secret">${declined ? "🔐 Secret declined" : "🔐 Secret saved"}</span>` };
+  }
   return { cls: "system", badge: `<span class="event-badge system">${esc(m.sender || m.event_type || "")}</span>` };
 }
 
@@ -2888,6 +2993,10 @@ function renderEventMessage(m, pod) {
 }
 
 function renderMessage(m, pod, ctx = {}) {
+  if (m.event_type === "secret_prompt") return renderSecretPrompt(m, pod, ctx);
+  if (m.event_type === "secret_response") return renderEventMessage(m, pod);
+  if (m.event_type === "user_alert") return renderUserAlert(m, pod, ctx);
+  if (m.event_type === "alert_dismissed") return "";
   if (m.event_type === "interview_prompt") return renderInterviewPrompt(m, pod, ctx);
   if (m.event_type === "interview_response") return renderInterviewResponse(m, pod);
   if (m.event_type === "bot_message") return renderBotToBotMessage(m, pod);
@@ -3165,21 +3274,9 @@ function reconcileStreamContent(host, content) {
   }
 }
 
-function renderStreaming(s, trailingSteps = [], botId = "", opts = {}) {
-  const head = renderTurnHeaderAndDrawers({
-    steps: trailingSteps,
-    inFlight: true,
-    thoughtText: s.reasoning || "",
-    thoughtKey: "th-stream-" + (botId || s.botId || ""),
-    thoughtStreaming: Boolean(s.reasoning) && !s.content,
-    streamThought: true,
-    streaming: true,
-    hasContent: Boolean(s.content),
-    interviewByCallId: opts.interviewByCallId,
-  });
+function renderStreaming(s) {
   return `
     <div class="msg assistant final" id="msg-stream">
-      ${head}
       <div class="msg-content"><div id="stream-content" class="stream-blocks">${streamBlocksHTML(s.content)}</div></div>
     </div>`;
 }
@@ -3200,11 +3297,45 @@ function computeActiveInterviewIds(thread) {
   return active;
 }
 
+function computeActiveSecretIds(thread) {
+  const active = new Set();
+  for (const m of thread.messages || []) {
+    if (m.event_type === "secret_prompt") {
+      const p = parseSecretPrompt(m);
+      if (p) active.add(p.id);
+    } else if (m.event_type === "secret_response") {
+      const id = extractEventAttr(m.content, "secret_id");
+      if (id) active.delete(id);
+    } else if (m.event_type === "user_message" || (!m.event_type && m.role === "user")) {
+      active.clear();
+    }
+  }
+  return active;
+}
+
+// Ordered Map (id -> { alert, seq, createdAt }) of still-undismissed alerts.
+// CRITICAL: alerts persist across user messages and assistant replies — they are
+// only cleared when an explicit alert_dismissed message arrives.
+function computeActiveAlerts(thread) {
+  const map = new Map();
+  for (const m of thread.messages || []) {
+    if (m.event_type === "user_alert") {
+      const alert = parseUserAlert(m);
+      if (alert) map.set(alert.id, { alert, seq: m.seq, createdAt: m.created_at || alert.created_at || "" });
+    } else if (m.event_type === "alert_dismissed") {
+      const id = extractEventAttr(m.content, "alert_id");
+      if (id) map.delete(id);
+    }
+  }
+  return { activeIds: new Set(map.keys()), activeList: [...map.values()] };
+}
+
 // Map ask_questions tool_call_id -> { status: "awaiting" | "answered", resultText }
 // because interview_prompt messages render as standalone timeline cards outside
 // `steps` rather than inside the activity group's `tool_result` list.
-function computeInterviewStepMap(thread, activeIds) {
+function computeInterviewStepMap(thread, activeIds, activeSecretIds) {
   const byPromptId = new Map();
+  const bySecretId = new Map();
   const byCallId = new Map();
   for (const m of thread.messages || []) {
     if (m.event_type === "interview_prompt" && m.tool_call_id) {
@@ -3217,6 +3348,22 @@ function computeInterviewStepMap(thread, activeIds) {
       };
       byCallId.set(m.tool_call_id, rec);
       if (promptId) byPromptId.set(promptId, rec);
+    } else if (m.event_type === "secret_prompt" && m.tool_call_id) {
+      const p = parseSecretPrompt(m);
+      const secretId = p ? p.id : "";
+      const awaiting = Boolean(secretId && activeSecretIds && activeSecretIds.has(secretId));
+      const rec = {
+        status: awaiting ? "awaiting" : "answered",
+        resultText: awaiting ? "" : "Completed (zero-exposure)",
+      };
+      byCallId.set(m.tool_call_id, rec);
+      if (secretId) bySecretId.set(secretId, rec);
+    } else if (m.event_type === "user_alert" && m.tool_call_id) {
+      const alert = parseUserAlert(m);
+      byCallId.set(m.tool_call_id, {
+        status: "done",
+        resultText: alert ? `[${alert.severity}] ${alert.title}` : "Alert raised",
+      });
     } else if (m.event_type === "interview_response" && m.role === "user") {
       const id = extractEventAttr(m.content, "interview_id");
       const rec = id ? byPromptId.get(id) : null;
@@ -3225,6 +3372,13 @@ function computeInterviewStepMap(thread, activeIds) {
         const txt = unwrapEventContent(m.content).trim();
         if (txt) rec.resultText = txt;
       }
+    } else if (m.event_type === "secret_response") {
+      const id = extractEventAttr(m.content, "secret_id");
+      const rec = id ? bySecretId.get(id) : null;
+      if (rec) {
+        rec.status = "answered";
+        rec.resultText = "Completed (zero-exposure)";
+      }
     }
   }
   return byCallId;
@@ -3232,16 +3386,17 @@ function computeInterviewStepMap(thread, activeIds) {
 
 function renderTimeline(bot, thread, pod) {
   const botSt = botStateOf(bot);
-  const activeStream = getStream(bot.id) || (botSt.state === "thinking" ? { botId: bot.id, content: "", reasoning: "" } : null);
-  const streamingNow = Boolean(activeStream);
-  const { items, trailingSteps } = buildTimelineItems(thread, { attachTrailingToStream: streamingNow });
+  const liveStream = getStream(bot.id);
+  // While a turn is actively thinking or running tools, keep live status in the
+  // unified top bar only instead of flickering/swapping Thought & step chips
+  // above the streaming output. Settled turns still show Thought & Steps chips.
+  const turnInFlight =
+    botSt.state === "thinking" || botSt.state === "running_tool" || Boolean(liveStream);
+  const { items } = buildTimelineItems(thread, { attachTrailingToStream: turnInFlight });
   const activeIds = computeActiveInterviewIds(thread);
-  const interviewByCallId = computeInterviewStepMap(thread, activeIds);
-  const botActive = isBotActive(bot) || streamingNow;
-  if (items.length) {
-    const last = items[items.length - 1];
-    if (last.kind === "activity" && botActive) last.inFlight = true;
-  }
+  const activeSecretIds = computeActiveSecretIds(thread);
+  const activeAlerts = computeActiveAlerts(thread);
+  const interviewByCallId = computeInterviewStepMap(thread, activeIds, activeSecretIds);
   const loadBtn = thread.hasMore
     ? `<button class="btn small load-older" data-action="load-older" data-bot-id="${escAttr(bot.id)}">↑ Load older messages</button>`
     : "";
@@ -3251,12 +3406,12 @@ function renderTimeline(bot, thread, pod) {
   const body = items
     .map((it) => {
       if (it.kind === "checkpoint") return renderCheckpoint(it.cp);
-      if (it.kind === "activity") return renderActivityStrip(it.steps, { inFlight: it.inFlight, interviewByCallId });
+      if (it.kind === "activity") return renderActivityStrip(it.steps, { inFlight: false, interviewByCallId });
       if (it.kind === "assistant_turn") return renderAssistantTurn(it.msg, it.steps, bot.id, { interviewByCallId });
-      return renderMessage(it.msg, pod, { activeInterviewIds: activeIds });
+      return renderMessage(it.msg, pod, { activeInterviewIds: activeIds, activeSecretIds, activeAlertIds: activeAlerts.activeIds });
     })
     .join("");
-  const stream = streamingNow ? renderStreaming(activeStream, trailingSteps, bot.id, { interviewByCallId }) : "";
+  const stream = liveStream && liveStream.content ? renderStreaming(liveStream) : "";
   return `${loadBtn}${loading}<div class="timeline">${body}${stream}</div>`;
 }
 
@@ -3378,7 +3533,9 @@ function updateThreadBanner(bot, pod) {
   const s = botStateOf(bot).state;
   const thread = getThread(bot.id);
   const paused = s === "paused_hops" || (thread.pausedEvents && thread.pausedEvents.length > 0);
-  slot.innerHTML = paused ? pauseBanner() : "";
+  const { activeList } = computeActiveAlerts(thread);
+  const alertHTML = activeList.map((item) => renderPinnedAlertBanner(bot, item)).join("");
+  slot.innerHTML = alertHTML + (paused ? pauseBanner() : "");
 }
 
 function isNearBottom(el) {
@@ -3624,6 +3781,7 @@ function updateThreadTimeline(bot, pod, opts = {}) {
   scrollEl.innerHTML = renderTimeline(bot, getThread(bot.id), pod);
   hydrateVisuals(scrollEl, pod);
   wireInterviews(scrollEl);
+  wireSecrets(scrollEl);
   restoreActivityScroll(scrollEl, activitySnap);
   if (opts.scroll === "stream") {
     const streamEl = scrollEl.querySelector("#msg-stream");
@@ -3652,6 +3810,13 @@ function updateThreadTimeline(bot, pod, opts = {}) {
 function renderMain(opts = {}) {
   const bot = selectedBot();
   const pod = selectedPod();
+  if (!bot && pod && isPodLocked(pod)) {
+    state.mountedBotId = null;
+    $("#main").innerHTML = `<div class="thread"><div class="thread-stage"><div class="thread-scroll" id="thread-scroll">${renderLockedThreadScreen(pod)}</div></div></div>`;
+    renderHeader();
+    applyWorkspaceLayout();
+    return;
+  }
   if (!bot || !pod) {
     state.mountedBotId = null;
     $("#main").innerHTML = emptyState();
@@ -5766,6 +5931,319 @@ async function submitInterview(id, opts = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// 8b. Zero-exposure secret input & explicit-dismissal chat alerts
+// ---------------------------------------------------------------------------
+
+function alertCategoryLabel(cat) {
+  if (cat === "secret_exposure") return "Secret Exposure";
+  if (cat === "security") return "Security Alert";
+  if (cat === "action_required") return "Action Required";
+  return "Alert";
+}
+
+function alertSeverityIcon(sev) {
+  if (sev === "critical") return "🚨";
+  if (sev === "warning") return "⚠️";
+  return "ℹ️";
+}
+
+function parseSecretPrompt(m) {
+  try {
+    const obj = JSON.parse(m.content);
+    if (!obj || typeof obj.id !== "string" || typeof obj.path !== "string") return null;
+    const kind = obj.kind === "env" ? "env" : "file";
+    return {
+      id: obj.id,
+      kind,
+      name: typeof obj.name === "string" ? obj.name : "",
+      description: typeof obj.description === "string" ? obj.description : "",
+      path: obj.path,
+      var_name: typeof obj.var_name === "string" ? obj.var_name : "",
+      overwrite: Boolean(obj.overwrite),
+      trailing_newline: Boolean(obj.trailing_newline),
+      file_exists: Boolean(obj.file_exists),
+      var_exists: Boolean(obj.var_exists),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseUserAlert(m) {
+  try {
+    const obj = JSON.parse(m.content);
+    if (!obj || typeof obj.id !== "string" || typeof obj.title !== "string") return null;
+    const severity = obj.severity === "warning" || obj.severity === "info" ? obj.severity : "critical";
+    const category = ["secret_exposure", "security", "action_required", "notice"].includes(obj.category) ? obj.category : "secret_exposure";
+    return {
+      id: obj.id,
+      severity,
+      category,
+      title: obj.title,
+      message: typeof obj.message === "string" ? obj.message : "",
+      created_at: typeof obj.created_at === "string" ? obj.created_at : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function findSecretPrompt(secretId) {
+  const bot = selectedBot();
+  if (!bot) return null;
+  const thread = getThread(bot.id);
+  for (const m of thread.messages || []) {
+    if (m.event_type === "secret_prompt") {
+      const p = parseSecretPrompt(m);
+      if (p && p.id === secretId) return p;
+    }
+  }
+  return null;
+}
+
+function getSecretDraft(p) {
+  if (!state.secretDrafts.has(p.id)) {
+    state.secretDrafts.set(p.id, { value: "", reveal: false, multiline: false, submitting: false });
+  }
+  return state.secretDrafts.get(p.id);
+}
+
+function findMessageBySeq(seq) {
+  const bot = selectedBot();
+  if (!bot) return null;
+  const thread = getThread(bot.id);
+  const n = Number(seq);
+  return (thread.messages || []).find((m) => Number(m.seq) === n) || null;
+}
+
+function renderSecretPrompt(m, pod, ctx) {
+  const p = parseSecretPrompt(m);
+  if (!p) return renderEventMessage(m, pod);
+  const active = ctx.activeSecretIds && ctx.activeSecretIds.has(p.id);
+  if (!active) {
+    return `<div class="msg secret-completed" id="msg-${m.seq}">🔐 Secret prompt: <strong>${esc(p.name)}</strong> → <code>${esc(p.path)}</code>${p.kind === "env" && p.var_name ? ` (<code>${esc(p.var_name)}</code>)` : ""}</div>`;
+  }
+  return renderActiveSecretCard(m.seq, p);
+}
+
+function renderActiveSecretCard(seq, p) {
+  const d = getSecretDraft(p);
+  const msg = findMessageBySeq(seq);
+  const when = fmtShortWhen(msg && msg.created_at);
+  const kindTag = p.kind === "env" ? ".env Variable · 0600" : "Secret File · 0600";
+  const varChip = p.kind === "env" && p.var_name && p.var_name !== p.name ? `<code class="secret-var-chip">${esc(p.var_name)}</code>` : "";
+
+  let actionRow = "";
+  if (p.kind === "file") {
+    actionRow = p.file_exists ? "Overwrites existing file (chmod 0600)" : "Creates new file (chmod 0600)";
+    if (p.trailing_newline) actionRow += " · trailing newline";
+  } else {
+    actionRow = !p.file_exists
+      ? "Creates new .env file (chmod 0600)"
+      : p.var_exists
+        ? "Updates existing variable in .env (chmod 0600)"
+        : "Appends variable to existing .env (chmod 0600)";
+  }
+
+  const placeholder = p.kind === "env" ? `Enter value for ${p.var_name}…` : `Enter ${p.name}…`;
+  let inputHtml = "";
+  if (d.multiline) {
+    inputHtml = `<textarea rows="4" class="secret-value-input secret-textarea ${d.reveal ? "" : "is-obscured"}" data-secret-input="${escAttr(p.id)}" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="${escAttr(`Enter multiline secret for ${p.name}…`)}" ${d.submitting ? "disabled" : ""}></textarea>`;
+  } else {
+    inputHtml = `<input type="${d.reveal ? "text" : "password"}" class="secret-value-input" data-secret-input="${escAttr(p.id)}" autocomplete="new-password" spellcheck="false" autocapitalize="off" autocorrect="off" data-lpignore="true" data-1p-ignore="true" placeholder="${escAttr(placeholder)}" ${d.submitting ? "disabled" : ""} />`;
+  }
+
+  return `
+    <div class="msg secret-card" id="msg-${seq}" data-secret-card="${escAttr(p.id)}">
+      <div class="secret-head">
+        <span class="secret-pill">🔐 Secure Secret Input</span>
+        <span class="secret-kind-tag">${esc(kindTag)}</span>
+        ${when ? `<span class="secret-when" title="${escAttr(fmtDate(msg.created_at))}">${esc(when)}</span>` : ""}
+      </div>
+      <div class="secret-title">${esc(p.name)}${varChip}</div>
+      ${p.description ? `<div class="secret-desc">${esc(p.description)}</div>` : ""}
+      <div class="secret-target-box">
+        <div class="secret-target-row"><span class="secret-target-label">Target</span><code>${esc(p.path)}</code></div>
+        ${p.kind === "env" ? `<div class="secret-target-row"><span class="secret-target-label">Variable</span><code>${esc(p.var_name)}</code></div>` : ""}
+        <div class="secret-target-row"><span class="secret-target-label">Action</span><span class="secret-target-action">${esc(actionRow)}</span></div>
+      </div>
+      <div class="secret-input-wrap">
+        <div class="secret-input-row">
+          ${inputHtml}
+          <button type="button" class="btn ghost small" data-action="secret-toggle-reveal" data-secret-id="${escAttr(p.id)}" ${d.submitting ? "disabled" : ""}>${d.reveal ? "🙈 Hide" : "👁 Show"}</button>
+          <button type="button" class="btn ghost small" data-action="secret-toggle-multiline" data-secret-id="${escAttr(p.id)}" ${d.submitting ? "disabled" : ""}>${d.multiline ? "Single-line" : "Multiline"}</button>
+        </div>
+      </div>
+      <div class="secret-assurance">Zero-exposure write: Ratchet writes this secret directly into /workspace (mode 0600) without sending its value to the agent, chat transcript, or logs.</div>
+      <div class="secret-foot">
+        <button type="button" class="btn ghost small" data-action="secret-cancel" data-secret-id="${escAttr(p.id)}" ${d.submitting ? "disabled" : ""}>Decline</button>
+        <button type="button" class="btn primary" data-action="secret-submit" data-secret-id="${escAttr(p.id)}" ${!d.value || d.submitting ? "disabled" : ""}>${d.submitting ? "Saving…" : "🔒 Save Secret"}</button>
+      </div>
+    </div>`;
+}
+
+function renderPinnedAlertBanner(bot, { alert, seq }) {
+  const dismissing = state.dismissingAlerts.has(alert.id);
+  return `
+    <div class="alert-banner ${escAttr(alert.severity)}" data-alert-banner="${escAttr(alert.id)}" role="alert">
+      <span class="alert-severity-icon">${alertSeverityIcon(alert.severity)}</span>
+      <span class="alert-cat-pill ${escAttr(alert.severity)}">${esc(alertCategoryLabel(alert.category))}</span>
+      <div class="alert-banner-main">
+        <div class="alert-banner-head"><strong class="alert-banner-title">${esc(alert.title)}</strong></div>
+        <div class="alert-banner-msg">${renderMarkdown(alert.message || "")}</div>
+      </div>
+      <div class="alert-banner-actions">
+        <button type="button" class="btn ghost small" data-action="jump-alert-msg" data-seq="${escAttr(seq)}">View in chat</button>
+        <button type="button" class="btn small alert-dismiss-btn" data-action="dismiss-bot-alert" data-bot-id="${escAttr(bot.id)}" data-alert-id="${escAttr(alert.id)}" ${dismissing ? "disabled" : ""}>${dismissing ? "Dismissing…" : "Dismiss Alert"}</button>
+      </div>
+    </div>`;
+}
+
+function renderUserAlert(m, pod, ctx) {
+  const alert = parseUserAlert(m);
+  if (!alert) return renderEventMessage(m, pod);
+  const active = ctx.activeAlertIds && ctx.activeAlertIds.has(alert.id);
+  const dismissing = state.dismissingAlerts.has(alert.id);
+  if (!active) {
+    return `<div class="msg alert-dismissed-pill" id="msg-${m.seq}"><span>${alertSeverityIcon(alert.severity)}</span> <span class="alert-dismissed-title">${esc(alert.title)}</span> <span class="muted">· Dismissed</span></div>`;
+  }
+  const when = fmtShortWhen(m.created_at || alert.created_at);
+  const botId = m.bot_id || (selectedBot() && selectedBot().id) || "";
+  return `
+    <div class="msg alert-card ${escAttr(alert.severity)}" id="msg-${m.seq}" data-alert-card="${escAttr(alert.id)}" role="alert">
+      <div class="alert-card-head">
+        <span class="alert-severity-icon">${alertSeverityIcon(alert.severity)}</span>
+        <span class="alert-cat-pill ${escAttr(alert.severity)}">${esc(alertCategoryLabel(alert.category))}</span>
+        ${when ? `<span class="alert-card-when" title="${escAttr(fmtDate(m.created_at || alert.created_at))}">${esc(when)}</span>` : ""}
+      </div>
+      <div class="alert-card-title">${esc(alert.title)}</div>
+      <div class="alert-card-body">${renderMarkdown(alert.message || "")}</div>
+      <div class="alert-card-foot">
+        <button type="button" class="btn small alert-dismiss-btn" data-action="dismiss-bot-alert" data-bot-id="${escAttr(botId)}" data-alert-id="${escAttr(alert.id)}" ${dismissing ? "disabled" : ""}>${dismissing ? "Dismissing…" : "✓ Dismiss Alert"}</button>
+      </div>
+    </div>`;
+}
+
+function wireSecretCard(card) {
+  const secretId = card.dataset.secretCard;
+  const p = findSecretPrompt(secretId);
+  if (!p) return;
+  const d = getSecretDraft(p);
+  const inputEl = card.querySelector("[data-secret-input]");
+  if (inputEl) inputEl.value = d.value;
+  const submitBtn = card.querySelector('[data-action="secret-submit"]');
+  if (submitBtn) submitBtn.disabled = !d.value || d.submitting;
+  if (!inputEl) return;
+  inputEl.addEventListener("input", () => {
+    d.value = inputEl.value;
+    if (submitBtn) submitBtn.disabled = !d.value || d.submitting;
+  });
+  if (inputEl.tagName === "INPUT") {
+    inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        if (d.value && !d.submitting) void submitSecretPrompt(secretId);
+      }
+    });
+  }
+}
+
+function wireSecrets(root) {
+  if (!root) return;
+  if (root.matches && root.matches("[data-secret-card]")) wireSecretCard(root);
+  root.querySelectorAll("[data-secret-card]").forEach(wireSecretCard);
+}
+
+function updateSecretCard(secretId) {
+  const p = findSecretPrompt(secretId);
+  if (!p) return;
+  const card = document.querySelector(`[data-secret-card="${CSS.escape(secretId)}"]`);
+  if (!card) return;
+  const seq = Number(card.id.replace(/^msg-/, "")) || 0;
+  const tmp = document.createElement("div");
+  tmp.innerHTML = renderActiveSecretCard(seq, p).trim();
+  const newCard = tmp.firstElementChild;
+  if (newCard) {
+    card.replaceWith(newCard);
+    wireSecrets(newCard);
+  }
+}
+
+async function submitSecretPrompt(secretId, opts = {}) {
+  const bot = selectedBot();
+  const pod = selectedPod();
+  if (!bot) return;
+  if (pod && isPodLocked(pod)) {
+    openUnlockPodModal(pod.id, () => submitSecretPrompt(secretId, opts));
+    return;
+  }
+  const cancelled = Boolean(opts.cancelled);
+  const p = findSecretPrompt(secretId);
+  if (!p) return;
+  const d = getSecretDraft(p);
+  if (d.submitting) return;
+  if (!cancelled && !d.value) return;
+  d.submitting = true;
+  updateSecretCard(secretId);
+  try {
+    const saved = await api(`/api/bots/${bot.id}/secret`, {
+      method: "POST",
+      body: { secret_id: secretId, value: cancelled ? "" : d.value, cancelled },
+    });
+    d.value = "";
+    state.secretDrafts.delete(secretId);
+    const thread = getThread(bot.id);
+    if (saved && saved.seq != null && !thread.messages.some((x) => x.seq === saved.seq)) {
+      thread.messages.push(saved);
+      thread.messages.sort((a, b) => a.seq - b.seq);
+    }
+    updateThreadHead(bot);
+    updateThreadBanner(bot, pod);
+    updateThreadTimeline(bot, pod, { scroll: "bottom" });
+    toast(cancelled ? "Secret declined" : "Secret saved", "ok");
+  } catch (err) {
+    if (err.status === 423) {
+      d.submitting = false;
+      updateSecretCard(secretId);
+      openUnlockPodModal(pod.id, () => submitSecretPrompt(secretId, opts));
+      return;
+    }
+    d.submitting = false;
+    updateSecretCard(secretId);
+    toast(err.message, "error");
+  }
+}
+
+async function dismissBotAlert(botId, alertId) {
+  if (!botId || !alertId || state.dismissingAlerts.has(alertId)) return;
+  state.dismissingAlerts.add(alertId);
+  updateThreadBanner(selectedBot(), selectedPod());
+  updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "keep" });
+  try {
+    const saved = await api(`/api/bots/${encodeURIComponent(botId)}/alerts/${encodeURIComponent(alertId)}/dismiss`, { method: "POST", body: {} });
+    const thread = getThread(botId);
+    if (saved && saved.seq != null && !thread.messages.some((x) => x.seq === saved.seq)) {
+      thread.messages.push(saved);
+      thread.messages.sort((a, b) => a.seq - b.seq);
+    }
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    state.dismissingAlerts.delete(alertId);
+    updateThreadBanner(selectedBot(), selectedPod());
+    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "keep" });
+    renderSidebar();
+  }
+}
+
+function jumpToAlertMsg(seq) {
+  const scrollEl = $("#thread-scroll");
+  if (!scrollEl) return;
+  const el = scrollEl.querySelector(`#msg-${seq}`);
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+// ---------------------------------------------------------------------------
 // 9. Modals (pods, bots, skills, schedules, logs)
 // ---------------------------------------------------------------------------
 
@@ -7359,7 +7837,15 @@ function openBotModal(existing, podId) {
           ${field("Avatar (TV shader)", `<select name="avatar_head" id="bot-avatar-head-select">${AVATAR_HEADS.map((h) => `<option value="${escAttr(h.id)}" ${h.id === avatarHead ? "selected" : ""}>${esc(h.label)}</option>`).join("")}</select>`, "Shader head shown on the TV set and beside this bot in the sidebar")}
         </div>
         ${goldeneyePanel}
-        ${field("System prompt", `<textarea name="system_prompt" rows="5">${esc(b.system_prompt || "")}</textarea>`)}
+        <div class="field">
+          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:5px">
+            <label style="margin-bottom:0">Built-in Ratchet system prompt (read-only)</label>
+            <button type="button" class="btn ghost small" data-action="toggle-builtin-prompt-tall">Expand</button>
+          </div>
+          <textarea id="bot-builtin-system-prompt" class="builtin-system-prompt" rows="7" readonly spellcheck="false">Loading built-in system prompt…</textarea>
+          <div class="hint">Always included first (covers sandbox rules, secret tools, mandatory secret-exposure alerts, Pod roster, skills index, and MEMORY.md).</div>
+        </div>
+        ${field("Custom system prompt (appended below built-in prompt)", `<textarea name="system_prompt" rows="5" placeholder="Optional bot-specific role, persona, workflows, or project conventions…">${esc(b.system_prompt || "")}</textarea>`, "Concatenated onto the built-in Ratchet system prompt above.")}
       </div>
       <div data-pane="model" hidden>
         <div class="field-row">
@@ -7429,6 +7915,21 @@ function openBotModal(existing, podId) {
 
   openModal(isNew ? "New Bot" : `Bot · ${esc(b.display_name || b.name)}`, body, {
     onMount: async (root) => {
+      const builtinEl = root.querySelector("#bot-builtin-system-prompt");
+      if (builtinEl && podId) {
+        const qs = b.id ? `?bot_id=${encodeURIComponent(b.id)}` : "";
+        api(`/api/pods/${encodeURIComponent(podId)}/builtin-system-prompt${qs}`)
+          .then((res) => {
+            if (builtinEl.isConnected && res && typeof res.builtin_prompt === "string") {
+              builtinEl.value = res.builtin_prompt;
+            }
+          })
+          .catch((err) => {
+            if (builtinEl.isConnected) {
+              builtinEl.value = `(Could not load built-in system prompt: ${err.message || err})`;
+            }
+          });
+      }
       const form = root.querySelector("form");
       if (form) {
         form.addEventListener(
@@ -8160,6 +8661,9 @@ function applyUnlockedPodState(podId, res) {
       if (pod.vm_status.state === "locked") pod.vm_status.state = "reaped";
     }
   }
+  state.closedPods.delete(podId);
+  persistClosedPods();
+
   // Re-fetch the unlocked Pod's decrypted env_json, bot env_json, and latest_reply_seq.
   void api(`/api/pods/${encodeURIComponent(podId)}`)
     .then((fresh) => {
@@ -8171,37 +8675,42 @@ function applyUnlockedPodState(podId, res) {
         for (const b of pNow.bots) applyBotState(b.id, b.state, b.current_activity, b.state_seq);
       }
       reconcileUnread();
-      renderSidebar();
+
+      // If this Pod was the one being viewed (an unlocked bot, or the locked-Pod
+      // lock screen), restore a bot selection and remount the decrypted thread.
+      if ((!selectedBot() || state.selectedLockedPodId === podId) && pNow.bots.length > 0) {
+        const savedId = storageGet("ratchet.selectedBotId");
+        const pick = (savedId && pNow.bots.find((b) => b.id === savedId)) || pNow.bots[0];
+        state.selectedLockedPodId = null;
+        state.selectedBotId = pick.id;
+        persistSelectedBot();
+        state.threads.delete(pick.id);
+        state.mountedBotId = null;
+        renderSidebar();
+        renderHeader();
+        renderMain();
+        loadThread(pick.id, { scroll: "bottom" });
+        const ws = getWsState(podId);
+        ws.locked = false;
+        ws.rootError = "";
+        ws.hydratedTree = false;
+        ws.dirEntries.clear();
+        ws.file = null;
+        ws.filePath = "";
+        ws.fileLoading = false;
+        ws.fileError = "";
+        ws.mdView = "rendered";
+        ws.startLine = 0;
+        ws.endLine = 0;
+        if (activeWorkspaceView() === "files") hydrateWorkspaceTree(podId, { force: true });
+        syncWorkspacePane();
+      } else {
+        renderSidebar();
+      }
     })
     .catch(() => {});
   renderSidebar();
   renderHeader();
-  const bot = selectedBot();
-  const selPod = selectedPod();
-  if (bot && selPod && selPod.id === podId) {
-    // Clean slate: drop any purged-thread remnant, remount the unlocked thread
-    // skeleton (with the composer re-enabled), then reload the decrypted
-    // conversation seamlessly.
-    state.threads.delete(bot.id);
-    state.mountedBotId = null;
-    renderMain();
-    loadThread(bot.id, { scroll: "bottom" });
-    // Re-sync the /workspace pane now that the encrypted Pod is unlocked.
-    const ws = getWsState(podId);
-    ws.locked = false;
-    ws.rootError = "";
-    ws.hydratedTree = false;
-    ws.dirEntries.clear();
-    ws.file = null;
-    ws.filePath = "";
-    ws.fileLoading = false;
-    ws.fileError = "";
-    ws.mdView = "rendered";
-    ws.startLine = 0;
-    ws.endLine = 0;
-    if (activeWorkspaceView() === "files") hydrateWorkspaceTree(podId, { force: true });
-    syncWorkspacePane();
-  }
 }
 
 async function triggerWebAuthnPodUnlock(podId) {
@@ -8269,9 +8778,8 @@ async function lockPod(podId) {
     if (st) pod.vm_status = st;
     purgeLockedPodClientState(podId);
     renderSidebar();
-    const bot = selectedBot();
     const selPod = selectedPod();
-    if (bot && selPod && selPod.id === podId) {
+    if (selPod && selPod.id === podId) {
       state.mountedBotId = null;
       renderMain();
       const ws = state.workspaceByPod.get(podId);
@@ -8280,6 +8788,7 @@ async function lockPod(podId) {
         ws.hydratedTree = false;
       }
       syncWorkspacePane();
+      renderHeader();
     }
     if (podTop.podId === podId) {
       closeModal();
@@ -9507,7 +10016,15 @@ async function refreshPods() {
         return s && s !== "sleeping";
       }) ||
       allBots[0];
-    state.selectedBotId = pick ? pick.id : null;
+    if (pick) {
+      state.selectedBotId = pick.id;
+      state.selectedLockedPodId = null;
+    } else if (state.pods.length > 0) {
+      state.selectedBotId = null;
+      if (!state.selectedLockedPodId || !state.pods.some((p) => p.id === state.selectedLockedPodId && isPodLocked(p))) {
+        state.selectedLockedPodId = state.pods[0].id;
+      }
+    }
     state.mountedBotId = null;
     persistSelectedBot();
   }
@@ -9624,6 +10141,7 @@ function selectBot(botId) {
   if (voice.state !== "idle") finishVoice(false);
   captureComposerDraft();
   state.selectedBotId = botId;
+  state.selectedLockedPodId = null;
   persistSelectedBot();
   markBotRead(botId);
   state.mountedBotId = null; // force a fresh mount so the composer swaps drafts
@@ -10329,6 +10847,101 @@ async function clearAccountImageKey() {
   }
 }
 
+const DEFAULT_TTS_PRONUNCIATIONS = [
+  { term: "doctl", spoken: "DOUGH-CUDDLE" },
+  { term: "d.rymcg.tech", spoken: "DEE-DOT-RYE-MIC-GEE-DOT-TECH" },
+];
+let cachedTtsPronunciationDefaults = DEFAULT_TTS_PRONUNCIATIONS;
+
+function renderTtsPronunciationRow(rule = {}) {
+  const ttsOn = ttsServerEnabled();
+  return `
+    <div class="tts-pron-row">
+      <input type="text" name="pron_term" class="tts-pron-term mono" value="${escAttr(rule.term || "")}" placeholder="doctl" spellcheck="false" autocomplete="off" aria-label="Term or word" />
+      <span class="tts-pron-eq" aria-hidden="true">=</span>
+      <input type="text" name="pron_spoken" class="tts-pron-spoken" value="${escAttr(rule.spoken || "")}" placeholder="DOUGH-CUDDLE" spellcheck="false" autocomplete="off" aria-label="Phonetic pronunciation" />
+      <button type="button" class="btn small ghost tts-pron-play" data-action="preview-tts-pron-row" ${!ttsOn ? `disabled title="Phonon TTS is not configured on the server"` : `title="Hear this phonetic pronunciation"`} aria-label="Preview pronunciation">▶</button>
+      <button type="button" class="icon-btn tts-pron-remove" data-action="remove-tts-pron-row" title="Remove rule" aria-label="Remove rule">×</button>
+    </div>`;
+}
+
+function syncTtsPronunciationEmptyState() {
+  const host = $("#tts-pron-rows");
+  const empty = $("#tts-pron-empty");
+  const head = $("#tts-pron-head");
+  if (!host) return;
+  const hasRows = host.querySelectorAll(".tts-pron-row").length > 0;
+  if (empty) empty.hidden = hasRows;
+  if (head) head.hidden = !hasRows;
+}
+
+async function openTtsPronunciationsModal() {
+  openModal("Global TTS Pronunciation Guide", `<div class="muted small"><span class="spinner"></span> Loading pronunciation guide…</div>`);
+  const mb = $("#modal-root .modal-body");
+  if (!mb) return;
+  try {
+    const res = await api("/api/account/tts-pronunciations");
+    const rules = Array.isArray(res && res.rules) ? res.rules : DEFAULT_TTS_PRONUNCIATIONS;
+    if (Array.isArray(res && res.defaults) && res.defaults.length > 0) {
+      cachedTtsPronunciationDefaults = res.defaults;
+    }
+    mb.innerHTML = `
+      <form data-form="tts-pronunciations" id="tts-pronunciations-form">
+        <div class="muted small" style="margin-bottom:12px">
+          Global phonetic replacements applied before Phonon synthesizes spoken summaries across all Pods and Bots. Matching is case-insensitive on whole words and domain boundaries. Remove any rule you don't want, or add your own.
+        </div>
+        <div class="tts-pron-head" id="tts-pron-head" ${rules.length ? "" : "hidden"}>
+          <span>Term / Domain</span>
+          <span></span>
+          <span>Phonetic Pronunciation</span>
+          <span></span>
+          <span></span>
+        </div>
+        <div class="tts-pron-rows" id="tts-pron-rows">${rules.map((r) => renderTtsPronunciationRow(r)).join("")}</div>
+        <div class="tts-pron-empty muted small" id="tts-pron-empty" ${rules.length ? "hidden" : ""}>No pronunciation rules configured. Click <strong>+ Add Rule</strong> to add one, or <strong>Save Guide</strong> to keep the guide empty.</div>
+        <div class="tts-pron-footer">
+          <div style="display:flex; gap:8px; flex-wrap:wrap">
+            <button type="button" class="btn small" data-action="add-tts-pron-row">+ Add Rule</button>
+            <button type="button" class="btn small ghost" data-action="reset-tts-pron-defaults">↺ Restore Defaults</button>
+          </div>
+          <button type="submit" class="btn primary">Save Guide</button>
+        </div>
+      </form>`;
+  } catch (e) {
+    mb.innerHTML = `<div class="muted small">${esc(e.message || String(e))}</div>`;
+  }
+}
+
+async function saveTtsPronunciations(form) {
+  const rows = [...form.querySelectorAll(".tts-pron-row")];
+  const rules = [];
+  for (const row of rows) {
+    const termInp = row.querySelector('[name="pron_term"]');
+    const spokenInp = row.querySelector('[name="pron_spoken"]');
+    const term = String((termInp && termInp.value) || "").trim();
+    const spoken = String((spokenInp && spokenInp.value) || "").trim();
+    if (!term && !spoken) continue;
+    if (!term || !spoken) {
+      toast("Fill in both the term and its phonetic pronunciation (or remove the row)", "error");
+      if (!term && termInp) termInp.focus();
+      else if (!spoken && spokenInp) spokenInp.focus();
+      return;
+    }
+    rules.push({ term, spoken });
+  }
+  const submitBtn = form.querySelector('button[type="submit"]');
+  if (submitBtn) submitBtn.disabled = true;
+  try {
+    await api("/api/account/tts-pronunciations", { method: "PUT", body: { rules } });
+    toast("TTS pronunciation guide saved", "ok");
+    closeModal();
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
 async function handleFormSubmit(form) {
   const kind = form.dataset.form;
   if (kind === "pod") return savePod(form);
@@ -10338,6 +10951,7 @@ async function handleFormSubmit(form) {
   if (kind === "register-webauthn") return handleRegisterWebAuthnForm(form);
   if (kind === "unlock-pod-recovery") return submitUnlockPodRecovery(form);
   if (kind === "account-image-settings") return saveAccountImageSettings(form);
+  if (kind === "tts-pronunciations") return saveTtsPronunciations(form);
 }
 
 // ---------------------------------------------------------------------------
@@ -12879,6 +13493,18 @@ function handleMessageCreated(ev) {
     const iid = extractEventAttr(msg.content, "interview_id");
     if (iid) state.interviewDrafts.delete(iid);
   }
+  if (msg.event_type === "secret_response") {
+    const sid = extractEventAttr(msg.content, "secret_id");
+    if (sid) {
+      const sd = state.secretDrafts.get(sid);
+      if (sd) sd.value = "";
+      state.secretDrafts.delete(sid);
+    }
+  }
+  if (msg.event_type === "alert_dismissed") {
+    const aid = extractEventAttr(msg.content, "alert_id");
+    if (aid) state.dismissingAlerts.delete(aid);
+  }
 
   // Unread notification (Part 1). Background turns (tab hidden or a different
   // bot selected) increment the durable per-bot unread count.
@@ -12935,12 +13561,15 @@ function handleTokenDelta(ev) {
   applyBotState(botId, "thinking", "", evSeq);
   if (botId === state.selectedBotId) {
     if (!streamExisted || firstContent) {
+      updateThreadHead(selectedBot());
       updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
     } else {
       const el = $("#stream-content");
       if (el) {
         reconcileStreamContent(el, stream.content);
         smartScroll();
+      } else {
+        updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
       }
     }
     scheduleUpdateTurnNav();
@@ -12965,11 +13594,10 @@ function handleReasoningDelta(ev) {
   applyBotState(botId, "thinking", "", evSeq);
   if (botId === state.selectedBotId) {
     if (!streamExisted || first) {
-      updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
-    } else {
-      const el = $("#stream-reasoning");
-      if (el) el.textContent = stream.reasoning;
+      updateThreadHead(selectedBot());
     }
+    const el = $("#stream-reasoning");
+    if (el) el.textContent = stream.reasoning;
   }
 }
 
@@ -13028,9 +13656,16 @@ function handlePodVMStatus(ev) {
     if (nowLocked) {
       purgeLockedPodClientState(podId);
       const lockedSelPod = selectedPod();
-      if (lockedSelPod && lockedSelPod.id === podId && selectedBot()) {
+      if (lockedSelPod && lockedSelPod.id === podId) {
         state.mountedBotId = null;
         renderMain();
+        const ws = state.workspaceByPod.get(podId);
+        if (ws) {
+          ws.locked = true;
+          ws.hydratedTree = false;
+        }
+        syncWorkspacePane();
+        renderHeader();
       }
     }
 
@@ -13414,6 +14049,57 @@ document.addEventListener("click", (e) => {
       closeUserMenu();
       void openAccountImageSettingsModal();
       break;
+    case "open-tts-pronunciations":
+      closeUserMenu();
+      closeComposerMenus();
+      void openTtsPronunciationsModal();
+      break;
+    case "add-tts-pron-row": {
+      const host = $("#tts-pron-rows");
+      if (!host) break;
+      const tmp = document.createElement("div");
+      tmp.innerHTML = renderTtsPronunciationRow({ term: "", spoken: "" }).trim();
+      const row = tmp.firstElementChild;
+      if (row) {
+        host.appendChild(row);
+        syncTtsPronunciationEmptyState();
+        const inp = row.querySelector('[name="pron_term"]');
+        if (inp) inp.focus();
+      }
+      break;
+    }
+    case "remove-tts-pron-row": {
+      const row = el.closest(".tts-pron-row");
+      if (row) {
+        row.remove();
+        syncTtsPronunciationEmptyState();
+      }
+      break;
+    }
+    case "preview-tts-pron-row": {
+      const row = el.closest(".tts-pron-row");
+      if (!row) break;
+      const spoken = String((row.querySelector('[name="pron_spoken"]') || {}).value || "").trim();
+      const term = String((row.querySelector('[name="pron_term"]') || {}).value || "").trim();
+      const sample = spoken || term;
+      if (!sample) {
+        toast("Enter a phonetic pronunciation to preview", "error");
+        break;
+      }
+      const sel = selectedBot();
+      playTtsCustomText(sample, (sel && sel.tts_voice) || "", { skipPronunciations: Boolean(spoken) });
+      break;
+    }
+    case "reset-tts-pron-defaults": {
+      const host = $("#tts-pron-rows");
+      if (!host) break;
+      host.innerHTML = (cachedTtsPronunciationDefaults || DEFAULT_TTS_PRONUNCIATIONS)
+        .map((r) => renderTtsPronunciationRow(r))
+        .join("");
+      syncTtsPronunciationEmptyState();
+      toast("Restored default rules — click Save Guide to apply");
+      break;
+    }
     case "clear-account-image-key":
       void clearAccountImageKey();
       break;
@@ -13527,9 +14213,15 @@ document.addEventListener("click", (e) => {
     case "select-bot":
       selectBot(el.dataset.botId);
       break;
-    case "new-bot":
+    case "new-bot": {
+      const p = state.pods.find((x) => x.id === el.dataset.podId);
+      if (p && isPodLocked(p)) {
+        openUnlockPodModal(p.id);
+        break;
+      }
       openBotModal(null, el.dataset.podId);
       break;
+    }
     case "bot-settings": {
       const b = findBot(el.dataset.botId);
       if (b) openBotModal(b, b.pod_id);
@@ -13861,6 +14553,45 @@ document.addEventListener("click", (e) => {
     case "interview-submit":
       submitInterview(el.dataset.interviewId);
       break;
+    // Zero-exposure secret input
+    case "secret-toggle-reveal": {
+      const sid = el.dataset.secretId;
+      const p = findSecretPrompt(sid);
+      if (!p) break;
+      const d = getSecretDraft(p);
+      d.reveal = !d.reveal;
+      updateSecretCard(sid);
+      break;
+    }
+    case "secret-toggle-multiline": {
+      const sid = el.dataset.secretId;
+      const p = findSecretPrompt(sid);
+      if (!p) break;
+      const d = getSecretDraft(p);
+      d.multiline = !d.multiline;
+      updateSecretCard(sid);
+      break;
+    }
+    case "secret-submit":
+      submitSecretPrompt(el.dataset.secretId);
+      break;
+    case "secret-cancel":
+      submitSecretPrompt(el.dataset.secretId, { cancelled: true });
+      break;
+    // Explicit-dismissal chat alerts
+    case "dismiss-bot-alert":
+      dismissBotAlert(el.dataset.botId, el.dataset.alertId);
+      break;
+    case "jump-alert-msg":
+      jumpToAlertMsg(el.dataset.seq);
+      break;
+    case "toggle-builtin-prompt-tall": {
+      const ta = $("#bot-builtin-system-prompt");
+      if (!ta) break;
+      const tall = ta.classList.toggle("is-tall");
+      el.textContent = tall ? "Collapse" : "Expand";
+      break;
+    }
     // Drawing studio
     case "draw-tool": {
       draw.tool = el.dataset.tool;
@@ -14069,6 +14800,17 @@ window.addEventListener("blur", () => {
 });
 
 function togglePod(id) {
+  const pod = state.pods.find((p) => p.id === id);
+  if (pod && isPodLocked(pod)) {
+    state.selectedBotId = null;
+    state.selectedLockedPodId = id;
+    state.mountedBotId = null;
+    renderSidebar();
+    renderMain();
+    syncWorkspacePane();
+    openUnlockPodModal(id);
+    return;
+  }
   if (state.closedPods.has(id)) state.closedPods.delete(id);
   else state.closedPods.add(id);
   persistClosedPods();

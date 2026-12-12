@@ -1450,3 +1450,416 @@ loop:
 		t.Fatalf("expected not-configured error, got %v", err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Zero-Exposure Secret Input & Explicit-Dismissal Alerts
+// ---------------------------------------------------------------------------
+
+const testSecretValue = "dop_v1_SUPER_SECRET_TOKEN_999"
+
+func appendSecretPrompt(t *testing.T, env *testEnv, bot model.Bot, p model.SecretPrompt) model.Message {
+	t.Helper()
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("marshal secret prompt: %v", err)
+	}
+	msg, err := env.store.AppendMessage(context.Background(), model.Message{
+		BotID:     bot.ID,
+		PodID:     bot.PodID,
+		Role:      "tool",
+		EventType: model.EventSecretPrompt,
+		Sender:    "ratchet",
+		ChainID:   "chain-secret",
+		HopCount:  0,
+		Content:   string(b),
+		CreatedAt: time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("append secret prompt: %v", err)
+	}
+	return msg
+}
+
+func TestSecretToolPreflightFailures(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-sec", "sec")
+	bot := env.addBot("bot-sec", pod.ID, "sec")
+	ctx := context.Background()
+
+	fileFailures := []struct {
+		name string
+		args map[string]any
+	}{
+		{"outside_workspace", map[string]any{"name": "k", "description": "d", "path": "/etc/passwd"}},
+		{"existing_directory", map[string]any{"name": "k", "description": "d", "path": "/workspace/secrets"}},
+		{"existing_file_no_overwrite", map[string]any{"name": "k", "description": "d", "path": "/workspace/token.txt"}},
+		{"unwritable_file", map[string]any{"name": "k", "description": "d", "path": "/workspace/ro.txt", "overwrite": true}},
+	}
+	env.sandbox.mu.Lock()
+	env.sandbox.secretDirs["/workspace/secrets"] = true
+	env.sandbox.writtenFiles["/workspace/token.txt"] = "existing"
+	env.sandbox.writtenFiles["/workspace/ro.txt"] = "readonly"
+	env.sandbox.secretUnwritable["/workspace/ro.txt"] = true
+	env.sandbox.mu.Unlock()
+
+	for _, tc := range fileFailures {
+		tc2 := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "c", hop: 0}
+		_, err := env.engine.toolRequestSecretFile(tc2, tc.args)
+		if err == nil {
+			t.Fatalf("request_secret_file %s: expected error", tc.name)
+		}
+		if tc2.secretOut != nil {
+			t.Fatalf("request_secret_file %s: secretOut must be nil on preflight failure", tc.name)
+		}
+	}
+
+	env.sandbox.mu.Lock()
+	env.sandbox.writtenFiles["/workspace/.env"] = `{"json":true}`
+	env.sandbox.mu.Unlock()
+	envFailures := []struct {
+		name    string
+		args    map[string]any
+		wantSub string
+	}{
+		{"invalid_var_name", map[string]any{"var_name": "123BAD", "description": "d", "path": "/workspace/.env"}, "invalid var_name"},
+		{"non_env_filename", map[string]any{"var_name": "TOKEN", "description": "d", "path": "/workspace/config.json"}, ".env"},
+		{"corrupt_dotenv", map[string]any{"var_name": "TOKEN", "description": "d", "path": "/workspace/.env"}, "line 1"},
+		{"existing_var_no_overwrite", map[string]any{"var_name": "DIGITALOCEAN_ACCESS_TOKEN", "description": "d", "path": "/workspace/existing.env"}, "already defined"},
+	}
+	env.sandbox.mu.Lock()
+	env.sandbox.writtenFiles["/workspace/existing.env"] = "DIGITALOCEAN_ACCESS_TOKEN=old\n"
+	env.sandbox.mu.Unlock()
+
+	for _, tc := range envFailures {
+		tc2 := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "c", hop: 0}
+		_, err := env.engine.toolRequestSecretEnv(tc2, tc.args)
+		if err == nil {
+			t.Fatalf("request_secret_env %s: expected error", tc.name)
+		}
+		if !strings.Contains(err.Error(), tc.wantSub) {
+			t.Fatalf("request_secret_env %s: error %q missing %q", tc.name, err.Error(), tc.wantSub)
+		}
+		if tc.name == "corrupt_dotenv" && strings.Contains(err.Error(), `{"json":true}`) {
+			t.Fatalf("request_secret_env corrupt_dotenv: leaked file contents: %q", err.Error())
+		}
+		if tc2.secretOut != nil {
+			t.Fatalf("request_secret_env %s: secretOut must be nil on preflight failure", tc.name)
+		}
+	}
+}
+
+func TestRequestSecretFileHappyPathNoLeak(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	logs := NewLogBuffer(50, env.hub)
+	env.engine.deps.Logs = logs
+
+	pod := env.addPod("pod-sec", "sec")
+	bot := env.addBot("bot-sec", pod.ID, "sec")
+	path := "/workspace/secrets/token.txt"
+
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("request_secret_file", `{"name":"DO token","description":"to call the API","path":"/workspace/secrets/token.txt"}`)}},
+		{Content: "secret saved and used"},
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "store the token"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	waitFor(t, func() bool {
+		b, _ := env.store.GetBot(ctx, bot.ID)
+		return b.State == model.BotStateWaitingInput
+	}, "bot to suspend on secret_prompt")
+
+	if env.llm.requestCount() != 1 {
+		t.Fatalf("expected 1 LLM call (suspended), got %d", env.llm.requestCount())
+	}
+
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	var secretID string
+	for _, m := range msgs {
+		if m.EventType == model.EventSecretPrompt {
+			var p model.SecretPrompt
+			if err := json.Unmarshal([]byte(m.Content), &p); err != nil {
+				t.Fatalf("secret prompt content not JSON: %v", err)
+			}
+			secretID = p.ID
+		}
+	}
+	if secretID == "" {
+		t.Fatal("no secret_prompt message recorded")
+	}
+
+	msg, err := env.engine.SubmitSecret(ctx, bot.ID, "ryan", model.SecretSubmitRequest{SecretID: secretID, Value: testSecretValue})
+	if err != nil {
+		t.Fatalf("SubmitSecret: %v", err)
+	}
+	if msg.EventType != model.EventSecretResponse || !strings.Contains(msg.Content, `secret_id="`+secretID+`"`) {
+		t.Fatalf("unexpected secret_response: %+v", msg)
+	}
+
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "resumed turn after secret submit")
+
+	env.sandbox.mu.Lock()
+	written := env.sandbox.writtenFiles[path]
+	env.sandbox.mu.Unlock()
+	if written != testSecretValue {
+		t.Fatalf("secret written = %q, want %q", written, testSecretValue)
+	}
+
+	// The secret must appear nowhere in SQLite messages, LLM requests, or logs.
+	msgs, _ = env.store.ListMessages(ctx, bot.ID, 0, 0)
+	for _, m := range msgs {
+		if strings.Contains(m.Content, testSecretValue) || strings.Contains(m.ReasoningContent, testSecretValue) {
+			t.Fatalf("secret leaked into SQLite message seq=%d role=%q: %q", m.Seq, m.Role, m.Content)
+		}
+	}
+	for _, req := range env.llm.requestsFor(bot.Model) {
+		for _, cm := range req.Messages {
+			if strings.Contains(cm.Content, testSecretValue) || strings.Contains(cm.ReasoningContent, testSecretValue) {
+				t.Fatalf("secret leaked into LLM request: %q", cm.Content)
+			}
+		}
+	}
+	for _, le := range logs.List() {
+		if strings.Contains(le.Message, testSecretValue) || strings.Contains(le.Details, testSecretValue) {
+			t.Fatalf("secret leaked into log: %+v", le)
+		}
+	}
+}
+
+func TestRequestSecretEnvHappyPath(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	logs := NewLogBuffer(50, env.hub)
+	env.engine.deps.Logs = logs
+
+	pod := env.addPod("pod-sec", "sec")
+	bot := env.addBot("bot-sec", pod.ID, "sec")
+	path := "/workspace/.env"
+
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("request_secret_env", `{"var_name":"DIGITALOCEAN_ACCESS_TOKEN","description":"DO API","path":"/workspace/.env"}`)}},
+		{Content: "env saved"},
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "store DO token"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	waitFor(t, func() bool {
+		b, _ := env.store.GetBot(ctx, bot.ID)
+		return b.State == model.BotStateWaitingInput
+	}, "bot to suspend on secret_prompt")
+
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	var secretID string
+	for _, m := range msgs {
+		if m.EventType == model.EventSecretPrompt {
+			var p model.SecretPrompt
+			if err := json.Unmarshal([]byte(m.Content), &p); err != nil {
+				t.Fatalf("secret prompt content not JSON: %v", err)
+			}
+			secretID = p.ID
+		}
+	}
+	if secretID == "" {
+		t.Fatal("no secret_prompt message recorded")
+	}
+
+	if _, err := env.engine.SubmitSecret(ctx, bot.ID, "ryan", model.SecretSubmitRequest{SecretID: secretID, Value: testSecretValue}); err != nil {
+		t.Fatalf("SubmitSecret: %v", err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "resumed turn after env submit")
+
+	env.sandbox.mu.Lock()
+	written := env.sandbox.writtenFiles[path]
+	env.sandbox.mu.Unlock()
+	want := "DIGITALOCEAN_ACCESS_TOKEN=" + testSecretValue + "\n"
+	if written != want {
+		t.Fatalf("written .env = %q, want %q", written, want)
+	}
+
+	for _, m := range mustListMessages(env, ctx, bot.ID) {
+		if strings.Contains(m.Content, testSecretValue) || strings.Contains(m.ReasoningContent, testSecretValue) {
+			t.Fatalf("secret leaked into SQLite message: %q", m.Content)
+		}
+	}
+	for _, req := range env.llm.requestsFor(bot.Model) {
+		for _, cm := range req.Messages {
+			if strings.Contains(cm.Content, testSecretValue) {
+				t.Fatalf("secret leaked into LLM request: %q", cm.Content)
+			}
+		}
+	}
+	for _, le := range logs.List() {
+		if strings.Contains(le.Message, testSecretValue) || strings.Contains(le.Details, testSecretValue) {
+			t.Fatalf("secret leaked into log: %+v", le)
+		}
+	}
+}
+
+func TestSubmitSecretEnvUpdatePreservesCommentsAndSiblings(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-sec", "sec")
+	bot := env.addBot("bot-sec", pod.ID, "sec")
+	path := "/workspace/.env"
+
+	env.sandbox.mu.Lock()
+	env.sandbox.writtenFiles[path] = "# keep this comment\nDIGITALOCEAN_ACCESS_TOKEN=old-token\nOTHER_VAR=keep-me\n"
+	env.sandbox.mu.Unlock()
+
+	prompt := model.SecretPrompt{
+		ID:         "sec-12345678",
+		Kind:       "env",
+		Name:       "DIGITALOCEAN_ACCESS_TOKEN",
+		Path:       path,
+		VarName:    "DIGITALOCEAN_ACCESS_TOKEN",
+		Overwrite:  true,
+		FileExists: true,
+		VarExists:  true,
+	}
+	appendSecretPrompt(t, env, bot, prompt)
+
+	msg, err := env.engine.SubmitSecret(ctx, bot.ID, "ryan", model.SecretSubmitRequest{SecretID: prompt.ID, Value: testSecretValue})
+	if err != nil {
+		t.Fatalf("SubmitSecret: %v", err)
+	}
+	if msg.EventType != model.EventSecretResponse {
+		t.Fatalf("expected secret_response, got %+v", msg)
+	}
+
+	env.sandbox.mu.Lock()
+	written := env.sandbox.writtenFiles[path]
+	env.sandbox.mu.Unlock()
+	want := "# keep this comment\nDIGITALOCEAN_ACCESS_TOKEN=" + testSecretValue + "\nOTHER_VAR=keep-me\n"
+	if written != want {
+		t.Fatalf("merged .env = %q, want %q", written, want)
+	}
+}
+
+func mustListMessages(env *testEnv, ctx context.Context, botID string) []model.Message {
+	msgs, err := env.store.ListMessages(ctx, botID, 0, 0)
+	if err != nil {
+		return nil
+	}
+	return msgs
+}
+
+func TestUpsertDotenvVar(t *testing.T) {
+	cases := []struct {
+		name     string
+		existing string
+		varName  string
+		val      string
+		want     string
+	}{
+		{"append", "", "A", "tok", "A=tok\n"},
+		{"append_after_no_newline", "X=1", "A", "tok", "X=1\nA=tok\n"},
+		{"replace_in_place", "# c\nA=old\nB=2\n", "A", "tok", "# c\nA=tok\nB=2\n"},
+		{"preserve_siblings_and_comments", "# header\nA=1\n\nB=2\n", "B", "two", "# header\nA=1\n\nB=two\n"},
+		{"quoted_special", "", "A", "line1\nline2", "A=\"line1\\nline2\"\n"},
+	}
+	for _, tc := range cases {
+		got, err := upsertDotenvVar([]byte(tc.existing), tc.varName, tc.val)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if string(got) != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.name, string(got), tc.want)
+		}
+	}
+}
+
+func TestValidateAndInspectDotenv(t *testing.T) {
+	if _, err := validateAndInspectDotenv("/workspace/.env", []byte("A=1\n# c\nB=2\n")); err != nil {
+		t.Fatalf("valid dotenv rejected: %v", err)
+	}
+	if _, err := validateAndInspectDotenv("/workspace/.env", []byte("{\"json\":true}")); err == nil {
+		t.Fatal("expected error for non-dotenv JSON")
+	} else if !strings.Contains(err.Error(), "line 1") || strings.Contains(err.Error(), `{"json":true}`) {
+		t.Fatalf("error must name only line number: %q", err.Error())
+	}
+	if _, err := validateAndInspectDotenv("/workspace/.env", append([]byte("A=1\n"), 0x00)); err == nil {
+		t.Fatal("expected error for NUL byte")
+	}
+	if _, err := validateAndInspectDotenv("/workspace/.env", []byte("A=1\nB=2\n\n# trailing comment\n")); err != nil {
+		t.Fatalf("valid dotenv with trailing comment rejected: %v", err)
+	}
+}
+
+func TestFlagAlertDoesNotSuspend(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-sec", "sec")
+	bot := env.addBot("bot-sec", pod.ID, "sec")
+
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("flag_alert", `{"title":"Secret exposed","message":"rotate the token","severity":"critical","category":"secret_exposure"}`)}},
+		{Content: "final reply"},
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "check for leaks"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "flag_alert turn to continue to final reply")
+
+	if env.llm.requestCount() != 2 {
+		t.Fatalf("flag_alert must not suspend the turn, got %d LLM calls", env.llm.requestCount())
+	}
+
+	b, _ := env.store.GetBot(ctx, bot.ID)
+	if b.State == model.BotStateWaitingInput {
+		t.Fatalf("flag_alert must not set waiting_input")
+	}
+
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	var foundAlert, foundFinal bool
+	for _, m := range msgs {
+		if m.EventType == model.EventUserAlert {
+			foundAlert = true
+			var a model.UserAlert
+			if err := json.Unmarshal([]byte(m.Content), &a); err != nil {
+				t.Fatalf("user_alert content not JSON: %v", err)
+			}
+			if !strings.HasPrefix(a.ID, "al-") || a.Severity != "critical" || a.Category != "secret_exposure" {
+				t.Fatalf("unexpected alert: %+v", a)
+			}
+		}
+		if m.EventType == model.EventAssistant && m.Content == "final reply" {
+			foundFinal = true
+		}
+	}
+	if !foundAlert {
+		t.Fatal("no user_alert message recorded")
+	}
+	if !foundFinal {
+		t.Fatal("final reply not persisted in the same turn")
+	}
+}
+
+func TestBuildSystemPrefixPlacesBuiltinBeforeCustom(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-sec", "sec")
+	bot := env.addBot("bot-sec", pod.ID, "sec")
+	bot.SystemPrompt = "MY CUSTOM RULES"
+	ctx := context.Background()
+
+	prefix, err := env.engine.buildSystemPrefix(ctx, pod, bot)
+	if err != nil {
+		t.Fatalf("buildSystemPrefix: %v", err)
+	}
+	coreIdx := strings.Index(prefix, "request_secret_file")
+	customIdx := strings.Index(prefix, "## Bot Custom Instructions")
+	if coreIdx < 0 {
+		t.Fatal("builtin prompt missing request_secret_file rule")
+	}
+	if customIdx < 0 {
+		t.Fatal("custom instructions section missing")
+	}
+	if coreIdx > customIdx {
+		t.Fatalf("builtin prompt must precede custom instructions: core=%d custom=%d", coreIdx, customIdx)
+	}
+	if !strings.Contains(prefix, "flag_alert") {
+		t.Fatal("builtin prompt missing flag_alert rule")
+	}
+	if !strings.Contains(prefix, "MY CUSTOM RULES") {
+		t.Fatal("custom prompt not appended")
+	}
+}

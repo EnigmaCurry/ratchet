@@ -60,9 +60,10 @@ type AccountImageModelsResponse struct {
 
 // SpeechRequest is posted to POST /api/tts/speak.
 type SpeechRequest struct {
-	Text   string `json:"text"`
-	Voice  string `json:"voice,omitempty"`
-	Format string `json:"format,omitempty"` // default "pcm" (24 kHz 16-bit signed LE mono)
+	Text               string `json:"text"`
+	Voice              string `json:"voice,omitempty"`
+	Format             string `json:"format,omitempty"` // default "pcm" (24 kHz 16-bit signed LE mono)
+	SkipPronunciations bool   `json:"skip_pronunciations,omitempty"`
 }
 
 // TTSVoicesResponse is returned by GET /api/tts/voices.
@@ -70,6 +71,20 @@ type TTSVoicesResponse struct {
 	Enabled      bool     `json:"enabled"`
 	DefaultVoice string   `json:"default_voice"`
 	Voices       []string `json:"voices"`
+}
+
+// AccountTTSPronunciationsResponse is returned by GET/PUT /api/account/tts-pronunciations.
+type AccountTTSPronunciationsResponse struct {
+	User     string                 `json:"user"`
+	IsCustom bool                   `json:"is_custom"`
+	Rules    []TTSPronunciationRule `json:"rules"`
+	Defaults []TTSPronunciationRule `json:"defaults"`
+}
+
+// AccountTTSPronunciationsUpdateRequest is posted to PUT /api/account/tts-pronunciations.
+type AccountTTSPronunciationsUpdateRequest struct {
+	Rules         []TTSPronunciationRule `json:"rules"`
+	ResetDefaults bool                   `json:"reset_defaults,omitempty"`
 }
 
 // BotTTSUpdateRequest is posted to POST /api/bots/{botID}/tts.
@@ -158,6 +173,40 @@ type InterviewReplyRequest struct {
 	Answers     []InterviewAnswer `json:"answers"`
 	Notes       string            `json:"notes,omitempty"`
 	Skipped     bool              `json:"skipped,omitempty"`
+}
+
+// SecretPrompt is stored as JSON in a role="tool", event_type="secret_prompt"
+// message when a bot calls request_secret_file or request_secret_env.
+type SecretPrompt struct {
+	ID              string `json:"id"`                 // "sec-" + 8 chars
+	Kind            string `json:"kind"`               // "file" | "env"
+	Name            string `json:"name"`               // human-readable secret name (or var_name)
+	Description     string `json:"description"`        // why the secret is needed
+	Path            string `json:"path"`               // cleaned /workspace/... path
+	VarName         string `json:"var_name,omitempty"` // for kind == "env"
+	Overwrite       bool   `json:"overwrite,omitempty"`
+	TrailingNewline bool   `json:"trailing_newline,omitempty"` // for kind == "file"
+	FileExists      bool   `json:"file_exists,omitempty"`
+	VarExists       bool   `json:"var_exists,omitempty"`
+}
+
+// SecretSubmitRequest is posted to POST /api/bots/{botID}/secret.
+type SecretSubmitRequest struct {
+	SecretID  string `json:"secret_id"`
+	Value     string `json:"value,omitempty"`
+	Cancelled bool   `json:"cancelled,omitempty"`
+}
+
+// UserAlert is stored as JSON in a role="tool", event_type="user_alert"
+// message when a bot calls flag_alert. It remains pinned/active in the UI
+// until an explicit EventAlertDismissed message with matching alert_id exists.
+type UserAlert struct {
+	ID        string `json:"id"`       // "al-" + 8 chars
+	Severity  string `json:"severity"` // "critical" | "warning" | "info"
+	Category  string `json:"category"` // "secret_exposure" | "security" | "action_required" | "notice"
+	Title     string `json:"title"`
+	Message   string `json:"message"`
+	CreatedAt string `json:"created_at,omitempty"`
 }
 
 // UploadMediaRequest is posted to POST /api/pods/{podID}/media (sketches,

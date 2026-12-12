@@ -23,10 +23,11 @@ const ttsSummaryCacheCap = 256
 const speechSummarySystemPrompt = "You write the brief spoken voice summary for an AI assistant, like a starship officer reporting an outcome aloud. Summarize the assistant's reply in 1 or 2 short, natural, first-person sentences (under 35 words total) stating ONLY the high-level answer, outcome, or status. Plain everyday spoken words only: NO markdown, NO bullet points, NO code, NO file paths, NO URLs, NO tables, NO commit hashes, and NO surrounding quotes."
 
 var (
-	thinkBlockRe = regexp.MustCompile(`(?s)<think>.*?</think>`)
-	urlRe        = regexp.MustCompile(`https?://[^\s]+`)
-	mdLinkRe     = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
-	filePathRe   = regexp.MustCompile(`(?:^|[\s("'])/[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+`)
+	thinkBlockRe       = regexp.MustCompile(`(?s)<think>.*?</think>`)
+	urlRe              = regexp.MustCompile(`https?://[^\s]+`)
+	mdLinkRe           = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	filePathRe         = regexp.MustCompile(`(?:^|[\s("'])/[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+`)
+	inlineSpokenTermRe = regexp.MustCompile("`([A-Za-z0-9][A-Za-z0-9._+-]{0,63})`")
 )
 
 // --- summary cache ---------------------------------------------------------
@@ -162,6 +163,90 @@ func (s *Server) handleListTTSVoices(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleGetAccountTTSPronunciations returns the authenticated user's global TTS
+// pronunciation guide. When the stored JSON is empty (never customized), the
+// built-in defaults are returned with is_custom=false.
+func (s *Server) handleGetAccountTTSPronunciations(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	user := s.deps.UserFromContext(r.Context())
+	us, err := s.deps.Store.GetUserSettings(r.Context(), user)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	var raw string
+	if us != nil {
+		raw = us.TTSPronunciationsJSON
+	}
+	rules, isCustom := tts.ParsePronunciationsJSON(raw)
+	writeJSON(w, http.StatusOK, model.AccountTTSPronunciationsResponse{
+		User:     user,
+		IsCustom: isCustom,
+		Rules:    rules,
+		Defaults: tts.DefaultPronunciations(),
+	})
+}
+
+// handleUpdateAccountTTSPronunciations persists the user's pronunciation guide
+// without clobbering their image-generation settings (or vice versa).
+func (s *Server) handleUpdateAccountTTSPronunciations(w http.ResponseWriter, r *http.Request) {
+	user := s.deps.UserFromContext(r.Context())
+	if user == "" {
+		writeError(w, http.StatusBadRequest, "authenticated user is required")
+		return
+	}
+	var req model.AccountTTSPronunciationsUpdateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	existing, err := s.deps.Store.GetUserSettings(r.Context(), user)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	settings := model.UserSettings{User: user}
+	if existing != nil {
+		settings.ImageBaseURL = existing.ImageBaseURL
+		settings.ImageAPIKey = existing.ImageAPIKey
+		settings.ImageModel = existing.ImageModel
+	}
+	if req.ResetDefaults {
+		settings.TTSPronunciationsJSON = ""
+	} else {
+		normalized := tts.NormalizePronunciations(req.Rules)
+		b, merr := json.Marshal(normalized)
+		if merr != nil {
+			writeError(w, http.StatusInternalServerError, merr.Error())
+			return
+		}
+		settings.TTSPronunciationsJSON = string(b)
+	}
+	if err := s.deps.Store.UpsertUserSettings(r.Context(), settings); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	rules, isCustom := tts.ParsePronunciationsJSON(settings.TTSPronunciationsJSON)
+	writeJSON(w, http.StatusOK, model.AccountTTSPronunciationsResponse{
+		User:     user,
+		IsCustom: isCustom,
+		Rules:    rules,
+		Defaults: tts.DefaultPronunciations(),
+	})
+}
+
+// resolveTTSPronunciations returns the user's effective pronunciation rules, or
+// the built-in defaults when no store/user/customization is available.
+func (s *Server) resolveTTSPronunciations(ctx context.Context, user string) []model.TTSPronunciationRule {
+	if s.deps.Store != nil && user != "" {
+		if us, err := s.deps.Store.GetUserSettings(ctx, user); err == nil && us != nil {
+			rules, _ := tts.ParsePronunciationsJSON(us.TTSPronunciationsJSON)
+			return rules
+		}
+	}
+	return tts.DefaultPronunciations()
+}
+
 // lazyPCMResponseWriter defers committing the HTTP status + audio streaming
 // headers until the first non-empty Write, so a TTS failure that writes zero
 // bytes can still be answered with a clean JSON error status.
@@ -224,6 +309,10 @@ func (s *Server) handleTTSSpeak(w http.ResponseWriter, r *http.Request) {
 	if req.Text == "" {
 		writeError(w, http.StatusBadRequest, "text cannot be empty")
 		return
+	}
+	if !req.SkipPronunciations {
+		rules := s.resolveTTSPronunciations(r.Context(), s.deps.UserFromContext(r.Context()))
+		req.Text = capRunes(strings.TrimSpace(tts.ApplyPronunciations(req.Text, rules)), 1000)
 	}
 	req.Voice = strings.TrimSpace(req.Voice)
 	if req.Voice == "" {
@@ -301,8 +390,14 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 		voice = "default"
 	}
 
+	rules := s.resolveTTSPronunciations(r.Context(), s.deps.UserFromContext(r.Context()))
+	spokenText := capRunes(strings.TrimSpace(tts.ApplyPronunciations(summary, rules)), 1000)
+	if spokenText == "" {
+		spokenText = summary
+	}
+
 	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice, summary: truncateHeaderSummary(summary)}
-	if err := s.deps.TTS.StreamSpeech(r.Context(), model.SpeechRequest{Text: summary, Voice: voice, Format: "pcm"}, lw); err != nil {
+	if err := s.deps.TTS.StreamSpeech(r.Context(), model.SpeechRequest{Text: spokenText, Voice: voice, Format: "pcm"}, lw); err != nil {
 		if !lw.wroteHeader {
 			if s.deps.Logs != nil {
 				s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "tts", Message: "TTS synthesis failed", Details: err.Error()})
@@ -459,6 +554,7 @@ func cleanSpokenSummary(raw string) string {
 
 	s = strings.ReplaceAll(s, "**", "")
 	s = strings.ReplaceAll(s, "__", "")
+	s = inlineSpokenTermRe.ReplaceAllString(s, "$1")
 	s = strings.ReplaceAll(s, "`", "")
 	s = strings.ReplaceAll(s, "*", "")
 

@@ -21,7 +21,7 @@ The user has live voice output enabled. Anything inside <voice>...</voice> is st
 
 - Opening cue: at the very beginning (right after <think>), open with <voice>1 short plain-spoken sentence (10–25 words)</voice> stating the immediate high-level answer/headline — or, when starting a multi-step tool investigation, one brief sentence saying what you are checking. During intermediate tool-call iterations in the same turn, omit <voice> unless an unexpected finding changes direction.
 - Follow-up cue: after writing the full detailed response (or after tool calls finish), include a closing <voice>1 short plain-spoken sentence</voice> ONLY if something new came up (a new finding, caveat, outcome, or recommended next step not already covered by your opening <voice> line). Omit the closing <voice> tag on short replies or whenever the opening line already stated the full takeaway. Never repeat your opening sentence.
-- Spoken style inside <voice>...</voice>: natural first-person everyday spoken words only — NO Markdown, NO lists, NO code, NO backticks, NO file paths, NO URLs, NO tables, and NO commit hashes. Always still write the complete answer outside <voice>...</voice>.`
+- Spoken style inside <voice>...</voice>: natural first-person everyday spoken words only — NO Markdown, NO lists, NO code, NO backticks, NO file paths, NO URLs, NO tables, and NO commit hashes. Always still write the complete answer outside <voice>...</voice>. Write CLI tool names and domain names naturally as-is (for example doctl or d.rymcg.tech, without https:// or backticks) rather than spelling them out phonetically yourself — the TTS engine applies the user's pronunciation guide automatically.`
 
 // voiceTailReminder is appended to the final non-assistant prompt message right
 // before each LLM call (on a shallow copy) so historical assistant messages —
@@ -467,18 +467,24 @@ func isShortVoiceCue(s string) bool {
 // ---------------------------------------------------------------------------
 
 var (
-	reInlineCode = regexp.MustCompile("`[^`]*`")
-	reImage      = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
-	reLink       = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
-	reURL        = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s]+`)
-	reFilePath   = regexp.MustCompile(`(?:/|\.{1,2}/)[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*`)
-	reWS         = regexp.MustCompile(`\s+`)
+	reInlineCode       = regexp.MustCompile("`[^`]*`")
+	reInlineSpokenTerm = regexp.MustCompile("`([A-Za-z0-9][A-Za-z0-9._+-]{0,63})`")
+	reImage            = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
+	reLink             = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	reURL              = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s]+`)
+	reFilePath         = regexp.MustCompile(`(?:/|\.{1,2}/)[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*`)
+	reWS               = regexp.MustCompile(`\s+`)
 )
 
 // cleanVoiceTagText turns inner <voice> content into clean spoken text: it
 // strips Markdown emphasis/links/backticks/URLs/file paths, collapses
 // whitespace, and caps to 2 sentences / 320 runes.
 func cleanVoiceTagText(s string) string {
+	// Unwrap single-token identifier/domain backticks (e.g. `doctl`,
+	// `d.rymcg.tech`) so a stray backtick around a CLI name is spoken, not
+	// silently deleted. Paths (which contain "/") are NOT matched here and
+	// continue to be stripped below.
+	s = reInlineSpokenTerm.ReplaceAllString(s, "$1")
 	s = reInlineCode.ReplaceAllString(s, "")
 	s = reImage.ReplaceAllString(s, "")
 	s = reLink.ReplaceAllString(s, "$1")

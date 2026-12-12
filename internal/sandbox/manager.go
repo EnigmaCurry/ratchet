@@ -55,6 +55,10 @@ var safeProcID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 // Compile-time assertion that SandboxManager satisfies the model interface.
 var _ model.SandboxManager = (*SandboxManager)(nil)
 
+// Compile-time assertion that SandboxManager also exposes zero-exposure secret
+// preflight/write capabilities without widening model.SandboxManager.
+var _ model.SecretWorkspaceAccessor = (*SandboxManager)(nil)
+
 // SandboxManager implements model.SandboxManager over a pure-Go Docker client.
 type SandboxManager struct {
 	docker *DockerClient
@@ -1878,6 +1882,258 @@ cat > "$tmp"
 mv -f "$tmp" "$dst"
 trap - EXIT
 `
+
+// inspectSecretTargetScript is the quiet POSIX preflight run as UID 1000:1000
+// for a secret target path. It emits one line to stdout: KIND|writable|size,
+// where KIND is MISSING, DIR, SPECIAL or FILE. Exit codes: 43 = path resolves
+// outside /workspace (or reserved .ratchet), 44 = an intermediate parent is an
+// existing non-directory, 45 = nearest existing ancestor is not writable.
+const inspectSecretTargetScript = `# ratchet-secret-inspect
+dst="$1"
+anc="$dst"
+while [ ! -e "$anc" ]; do
+  anc="$(dirname "$anc")"
+done
+if [ ! -d "$anc" ]; then
+  echo "ERR:parent component $anc is an existing non-directory" >&2
+  exit 44
+fi
+real_ws="$(cd /workspace && pwd -P)"
+real_anc="$(cd "$anc" && pwd -P)"
+case "$real_anc" in
+  "$real_ws"|"$real_ws"/*) ;;
+  *) echo "path escapes /workspace" >&2; exit 43 ;;
+esac
+if [ ! -e "$dst" ]; then
+  if ! { [ -w "$anc" ] && [ -x "$anc" ]; }; then
+    echo "ERR:parent directory $anc is not writable" >&2
+    exit 45
+  fi
+  if command -v realpath >/dev/null 2>&1; then
+    rm="$(realpath -m "$dst" 2>/dev/null || true)"
+    if [ -n "$rm" ]; then
+      case "$rm" in
+        "$real_ws"/.ratchet|"$real_ws"/.ratchet/*) echo "path escapes /workspace" >&2; exit 43 ;;
+        "$real_ws"/*) ;;
+        *) echo "path escapes /workspace" >&2; exit 43 ;;
+      esac
+    fi
+  fi
+  printf 'MISSING|1|0\n'
+  exit 0
+fi
+if [ -L "$dst" ]; then
+  real_dst="$(readlink -f "$dst" 2>/dev/null || true)"
+  if [ -z "$real_dst" ]; then
+    echo "path escapes /workspace" >&2
+    exit 43
+  fi
+  case "$real_dst" in
+    "$real_ws"/.ratchet|"$real_ws"/.ratchet/*) echo "path escapes /workspace" >&2; exit 43 ;;
+    "$real_ws"/*) ;;
+    *) echo "path escapes /workspace" >&2; exit 43 ;;
+  esac
+fi
+if [ -d "$dst" ]; then
+  printf 'DIR|0|0\n'
+  exit 0
+fi
+if [ ! -f "$dst" ]; then
+  printf 'SPECIAL|0|0\n'
+  exit 0
+fi
+real_dir="$(cd "$(dirname "$dst")" && pwd -P)"
+case "$real_dir" in
+  "$real_ws"/.ratchet|"$real_ws"/.ratchet/*) echo "path escapes /workspace" >&2; exit 43 ;;
+  "$real_ws"|"$real_ws"/*) ;;
+  *) echo "path escapes /workspace" >&2; exit 43 ;;
+esac
+if [ -w "$real_dir" ] && [ -x "$real_dir" ] && [ -w "$dst" ]; then
+  writable=1
+else
+  writable=0
+fi
+sz="$(wc -c < "$dst" 2>/dev/null | tr -d ' ' || echo 0)"
+printf 'FILE|%s|%s\n' "$writable" "$sz"
+exit 0
+`
+
+// writeSecretFileScript atomically writes secret bytes (streamed over exec
+// stdin, never in Cmd/Env) to dst with mode 0600, refusing directories and
+// symlinks. Exit codes: 43 = reserved .ratchet / escapes /workspace / symlink,
+// 48 = existing directory.
+const writeSecretFileScript = `# ratchet-secret-write
+set -eu
+umask 077
+dst="$1"
+dir="$(dirname "$dst")"
+mkdir -p "$dir"
+real_ws="$(cd /workspace && pwd -P)"
+real_dir="$(cd "$dir" && pwd -P)"
+case "$real_dir" in
+  "$real_ws/.ratchet"|"$real_ws/.ratchet"/*) echo "reserved .ratchet path" >&2; exit 43 ;;
+  "$real_ws"|"$real_ws"/*) ;;
+  *) echo "path escapes /workspace" >&2; exit 43 ;;
+esac
+if [ -d "$dst" ]; then
+  echo "destination is an existing directory" >&2
+  exit 48
+fi
+if [ -L "$dst" ]; then
+  echo "refusing to overwrite symlink with secret" >&2
+  exit 43
+fi
+tmp="$dir/.$(basename "$dst").ratchet-secret-$$"
+trap 'rm -f "$tmp"' EXIT INT TERM
+cat > "$tmp"
+chmod 0600 "$tmp"
+mv -f "$tmp" "$dst"
+trap - EXIT INT TERM
+`
+
+// validateSecretPath performs the Go-side safety checks shared by secret
+// preflight and write: the cleaned path must be strictly inside /workspace,
+// must not touch the reserved /workspace/.ratchet tree, and must contain no NUL
+// bytes.
+func validateSecretPath(p string) (string, error) {
+	if strings.IndexByte(p, 0) >= 0 {
+		return "", errors.New("sandbox: path contains NUL byte")
+	}
+	c := filepath.Clean(p)
+	if c == workspaceDir {
+		return "", errors.New("sandbox: path must be inside /workspace (not the root)")
+	}
+	if !strings.HasPrefix(c, workspaceDir+"/") {
+		return "", fmt.Errorf("sandbox: path %q escapes /workspace", p)
+	}
+	if c == "/workspace/.ratchet" || strings.HasPrefix(c, "/workspace/.ratchet/") {
+		return "", errors.New("sandbox: invalid destination path")
+	}
+	return c, nil
+}
+
+// InspectSecretTarget runs the zero-exposure preflight for a secret target path
+// without booting a locked encrypted Pod and without ever placing the secret (or
+// the path) in a shell's argv beyond the validated $1 positional parameter.
+func (m *SandboxManager) InspectSecretTarget(ctx context.Context, pod model.Pod, path string) (model.SecretTargetInfo, error) {
+	clean, err := validateSecretPath(path)
+	if err != nil {
+		return model.SecretTargetInfo{}, err
+	}
+	if pod.Encrypted {
+		if locked, _ := m.podLockState(pod); locked {
+			return model.SecretTargetInfo{}, model.ErrPodLocked
+		}
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.pod = pod
+	containerID, err := m.ensureLocked(ctx, ps, pod)
+	if err != nil {
+		return model.SecretTargetInfo{}, err
+	}
+	stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		User:         sandboxUserSpec,
+		Cmd:          []string{"sh", "-c", inspectSecretTargetScript, "sh", clean},
+	}, false)
+	if err != nil {
+		return model.SecretTargetInfo{}, err
+	}
+	switch code {
+	case 0:
+		return parseSecretTargetInfo(clean, stdout)
+	case 43:
+		return model.SecretTargetInfo{}, fmt.Errorf("sandbox: path %s resolves outside /workspace", clean)
+	case 44, 45:
+		return model.SecretTargetInfo{}, fmt.Errorf("sandbox: %s", strings.TrimSpace(stderr))
+	default:
+		return model.SecretTargetInfo{}, fmt.Errorf("sandbox: inspect %s failed (exit %d): %s", clean, code, strings.TrimSpace(stderr))
+	}
+}
+
+// parseSecretTargetInfo decodes the single stdout line emitted by
+// inspectSecretTargetScript.
+func parseSecretTargetInfo(clean, stdout string) (model.SecretTargetInfo, error) {
+	line := strings.TrimSpace(stdout)
+	parts := strings.Split(line, "|")
+	if len(parts) < 3 {
+		return model.SecretTargetInfo{}, fmt.Errorf("sandbox: malformed inspect output for %s", clean)
+	}
+	writable := parts[1] == "1"
+	size, _ := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+	info := model.SecretTargetInfo{ResolvedPath: clean}
+	switch parts[0] {
+	case "MISSING":
+		info.Writable = writable
+	case "DIR":
+		info.Exists = true
+		info.IsDir = true
+	case "SPECIAL":
+		info.Exists = true
+	case "FILE":
+		info.Exists = true
+		info.IsRegular = true
+		info.Writable = writable
+		info.Size = size
+	default:
+		return model.SecretTargetInfo{}, fmt.Errorf("sandbox: unknown inspect kind %q for %s", parts[0], clean)
+	}
+	return info, nil
+}
+
+// WriteSecretBytes atomically writes secret bytes to a /workspace file with mode
+// 0600, streaming the bytes over exec stdin so they never appear in ps(1),
+// /proc/<pid>/cmdline, container env, or any CLI argument.
+func (m *SandboxManager) WriteSecretBytes(ctx context.Context, pod model.Pod, path string, data []byte) error {
+	clean, err := validateSecretPath(path)
+	if err != nil {
+		return err
+	}
+	if pod.Encrypted {
+		if locked, _ := m.podLockState(pod); locked {
+			return model.ErrPodLocked
+		}
+	}
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	ps.pod = pod
+	containerID, err := m.ensureLocked(ctx, ps, pod)
+	if err != nil {
+		ps.mu.Unlock()
+		return err
+	}
+	m.touchPod(pod)
+	ps.mu.Unlock()
+
+	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+		AttachStdin:  true,
+		AttachStdout: false,
+		AttachStderr: true,
+		User:         sandboxUserSpec,
+		Cmd:          []string{"sh", "-c", writeSecretFileScript, "sh", clean},
+	})
+	if err != nil {
+		return err
+	}
+	stderr := &cappedBuffer{cap: 8 << 10}
+	code, err := m.docker.StartExecStream(ctx, execID, bytes.NewReader(data), io.Discard, stderr)
+	if err != nil {
+		return err
+	}
+	switch code {
+	case 0:
+		return nil
+	case 43:
+		return fmt.Errorf("sandbox: secret write rejected: %s", strings.TrimSpace(stderr.String()))
+	case 48:
+		return fmt.Errorf("%w: %s", model.ErrPathIsDirectory, clean)
+	default:
+		return fmt.Errorf("sandbox: secret write %s failed (exit %d): %s", clean, code, strings.TrimSpace(stderr.String()))
+	}
+}
 
 // countingReader wraps an io.Reader and counts the total bytes read from it.
 type countingReader struct {

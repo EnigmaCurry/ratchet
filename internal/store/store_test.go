@@ -1894,3 +1894,48 @@ func TestUserSettingsRoundTripAndResolve(t *testing.T) {
 		t.Fatalf("expected nil resolution with no configured rows, got %+v", res)
 	}
 }
+
+func TestUserSettingsTTSPronunciationsRoundTrip(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	// No row yet.
+	if us, err := s.GetUserSettings(ctx, "ryan@rymcg.tech"); err != nil || us != nil {
+		t.Fatalf("initial GetUserSettings = %+v, %v", us, err)
+	}
+
+	// Empty JSON (never customized) round-trips as "".
+	if err := s.UpsertUserSettings(ctx, model.UserSettings{User: "ryan@rymcg.tech", ImageAPIKey: "sk-test", TTSPronunciationsJSON: ""}); err != nil {
+		t.Fatalf("UpsertUserSettings empty: %v", err)
+	}
+	us, err := s.GetUserSettings(ctx, "ryan@rymcg.tech")
+	if err != nil || us == nil {
+		t.Fatalf("GetUserSettings: %+v, %v", us, err)
+	}
+	if us.ImageAPIKey != "sk-test" || us.TTSPronunciationsJSON != "" {
+		t.Fatalf("empty round-trip = %+v", us)
+	}
+
+	// Explicit empty-custom list round-trips as "[]" (never resurrected).
+	if err := s.UpsertUserSettings(ctx, model.UserSettings{User: "ryan@rymcg.tech", ImageAPIKey: "sk-test", TTSPronunciationsJSON: "[]"}); err != nil {
+		t.Fatalf("UpsertUserSettings empty-list: %v", err)
+	}
+	us, _ = s.GetUserSettings(ctx, "ryan@rymcg.tech")
+	if us.TTSPronunciationsJSON != "[]" {
+		t.Fatalf("empty-list round-trip = %q", us.TTSPronunciationsJSON)
+	}
+
+	// Rules round-trip and preserve the image API key.
+	rules := []model.TTSPronunciationRule{{Term: "kubectl", Spoken: "KUBE-CONTROL"}}
+	b, err := json.Marshal(rules)
+	if err != nil {
+		t.Fatalf("marshal rules: %v", err)
+	}
+	if err := s.UpsertUserSettings(ctx, model.UserSettings{User: "ryan@rymcg.tech", ImageAPIKey: "sk-test", TTSPronunciationsJSON: string(b)}); err != nil {
+		t.Fatalf("UpsertUserSettings rules: %v", err)
+	}
+	us, _ = s.GetUserSettings(ctx, "ryan@rymcg.tech")
+	if us.ImageAPIKey != "sk-test" || us.TTSPronunciationsJSON != string(b) {
+		t.Fatalf("rules round-trip = %+v", us)
+	}
+}

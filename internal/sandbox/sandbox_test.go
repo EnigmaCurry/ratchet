@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -77,6 +78,7 @@ type fakeDocker struct {
 
 	fs         map[string]string
 	dirs       map[string]bool
+	modes      map[string]string // path -> octal mode recorded by secret write
 	executable map[string]bool
 
 	bootstrapRan map[string]bool
@@ -111,6 +113,7 @@ func newFakeDocker() *fakeDocker {
 		execs:        map[string]*fakeExec{},
 		fs:           map[string]string{},
 		dirs:         map[string]bool{},
+		modes:        map[string]string{},
 		executable:   map[string]bool{},
 		bootstrapRan: map[string]bool{},
 		nextPID:      10,
@@ -136,6 +139,12 @@ func (f *fakeDocker) getFS(path string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.fs[path]
+}
+
+func (f *fakeDocker) getMode(path string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.modes[path]
 }
 
 func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -918,6 +927,12 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		}
 		return "", "", 1
 	}
+	if strings.Contains(script, "ratchet-secret-inspect") {
+		return f.runSecretInspect(cmd)
+	}
+	if strings.Contains(script, "ratchet-secret-write") {
+		return f.runSecretWrite(cmd, stdin)
+	}
 	if strings.Contains(script, "cat >") {
 		if len(cmd) >= 5 {
 			f.mu.Lock()
@@ -959,6 +974,77 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		}
 		return "", "", 0
 	}
+	return "", "", 0
+}
+
+// runSecretInspect emulates inspectSecretTargetScript against the fake FS.
+func (f *fakeDocker) runSecretInspect(cmd []string) (string, string, int) {
+	if len(cmd) < 5 {
+		return "", "sh: bad args", 1
+	}
+	dst := cmd[4]
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	_, fileExists := f.fs[dst]
+	_, dirExists := f.dirs[dst]
+
+	if !fileExists && !dirExists {
+		anc := dst
+		for {
+			if _, fe := f.fs[anc]; fe {
+				break
+			}
+			if _, de := f.dirs[anc]; de {
+				break
+			}
+			parent := filepath.Dir(anc)
+			if parent == anc {
+				break
+			}
+			anc = parent
+		}
+		if _, fe := f.fs[anc]; fe {
+			if _, de := f.dirs[anc]; !de {
+				return "", "ERR:parent component " + anc + " is an existing non-directory", 44
+			}
+		}
+		if anc != "/workspace" && !strings.HasPrefix(anc, "/workspace/") {
+			return "", "path escapes /workspace", 43
+		}
+		if anc == "/workspace/.ratchet" || strings.HasPrefix(anc, "/workspace/.ratchet/") {
+			return "", "path escapes /workspace", 43
+		}
+		return "MISSING|1|0\n", "", 0
+	}
+	if dirExists {
+		return "DIR|0|0\n", "", 0
+	}
+	return fmt.Sprintf("FILE|1|%d\n", len(f.fs[dst])), "", 0
+}
+
+// runSecretWrite emulates writeSecretFileScript: mkdir -p parent, then write
+// stdin to dst with mode 0600 (refusing directories).
+func (f *fakeDocker) runSecretWrite(cmd []string, stdin []byte) (string, string, int) {
+	if len(cmd) < 5 {
+		return "", "sh: bad args", 1
+	}
+	dst := cmd[4]
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dir := filepath.Dir(dst)
+	if dir != "/workspace" && !strings.HasPrefix(dir, "/workspace/") {
+		return "", "path escapes /workspace", 43
+	}
+	if dir == "/workspace/.ratchet" || strings.HasPrefix(dir, "/workspace/.ratchet/") {
+		return "", "reserved .ratchet path", 43
+	}
+	if _, isDir := f.dirs[dst]; isDir {
+		return "", "destination is an existing directory", 48
+	}
+	f.dirs[dir] = true
+	f.fs[dst] = string(stdin)
+	f.modes[dst] = "0600"
 	return "", "", 0
 }
 
@@ -2957,5 +3043,98 @@ func TestLegacyRootContainerRecreatedOnEnsure(t *testing.T) {
 	}
 	if user != sandboxUserSpec {
 		t.Errorf("replacement container user = %q, want %q", user, sandboxUserSpec)
+	}
+}
+
+func TestSecretInspectAndWrite0600(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ctx := context.Background()
+
+	// 1. Preflight a missing path reports MISSING (writable, not existing).
+	info, err := m.InspectSecretTarget(ctx, pod, "/workspace/.env")
+	if err != nil {
+		t.Fatalf("InspectSecretTarget missing: %v", err)
+	}
+	if info.Exists || info.IsDir || info.IsRegular || info.Size != 0 {
+		t.Fatalf("unexpected missing info: %+v", info)
+	}
+	if !info.Writable {
+		t.Fatalf("missing target under writable /workspace should be writable: %+v", info)
+	}
+
+	// 2. Preflight an existing directory reports DIR.
+	f.mu.Lock()
+	f.dirs["/workspace/secrets"] = true
+	f.mu.Unlock()
+	info, err = m.InspectSecretTarget(ctx, pod, "/workspace/secrets")
+	if err != nil {
+		t.Fatalf("InspectSecretTarget dir: %v", err)
+	}
+	if !info.Exists || !info.IsDir || info.IsRegular {
+		t.Fatalf("expected directory info, got %+v", info)
+	}
+
+	// 3. Preflight an existing regular file reports FILE + size.
+	f.setFS("/workspace/token.txt", "old")
+	info, err = m.InspectSecretTarget(ctx, pod, "/workspace/token.txt")
+	if err != nil {
+		t.Fatalf("InspectSecretTarget file: %v", err)
+	}
+	if !info.Exists || !info.IsRegular || info.IsDir || info.Size != 3 {
+		t.Fatalf("expected regular file info, got %+v", info)
+	}
+	if !info.Writable {
+		t.Fatalf("expected writable file info, got %+v", info)
+	}
+
+	// 4. Reserved /workspace/.ratchet path is rejected in Go before any exec.
+	if _, err := m.InspectSecretTarget(ctx, pod, "/workspace/.ratchet/procs/x"); err == nil {
+		t.Fatal("expected /workspace/.ratchet path rejection")
+	}
+	if err := m.WriteSecretBytes(ctx, pod, "/workspace/.ratchet/procs/x", []byte("secret")); err == nil {
+		t.Fatal("expected /workspace/.ratchet write rejection")
+	}
+
+	// 5. Write secret bytes atomically with mode 0600.
+	secret := []byte("dop_v1_SUPER_SECRET_TOKEN_999")
+	if err := m.WriteSecretBytes(ctx, pod, "/workspace/.env", secret); err != nil {
+		t.Fatalf("WriteSecretBytes: %v", err)
+	}
+	if got := f.getFS("/workspace/.env"); got != string(secret) {
+		t.Fatalf("written secret = %q, want %q", got, string(secret))
+	}
+	if got := f.getMode("/workspace/.env"); got != "0600" {
+		t.Fatalf("written secret mode = %q, want 0600", got)
+	}
+
+	// 6. The secret must never appear in any exec Cmd or Env.
+	for _, ex := range snapshotExecs(f) {
+		for _, c := range ex.Cmd {
+			if strings.Contains(c, string(secret)) {
+				t.Fatalf("secret leaked into exec Cmd: %v", ex.Cmd)
+			}
+		}
+		for _, env := range ex.Env {
+			if strings.Contains(env, string(secret)) {
+				t.Fatalf("secret leaked into exec Env: %q", env)
+			}
+		}
+	}
+
+	// 7. Locked encrypted Pod fails closed for both operations without booting.
+	m.SetKeyring(&fakeKeyring{deks: map[string][]byte{}})
+	lockedPod := model.Pod{ID: "pod-enc", Slug: "enc", Encrypted: true}
+	if _, err := m.InspectSecretTarget(ctx, lockedPod, "/workspace/.env"); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("expected ErrPodLocked from InspectSecretTarget, got %v", err)
+	}
+	if err := m.WriteSecretBytes(ctx, lockedPod, "/workspace/.env", secret); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("expected ErrPodLocked from WriteSecretBytes, got %v", err)
+	}
+	f.mu.Lock()
+	_, booted := f.containers["ratchet-pod-enc"]
+	f.mu.Unlock()
+	if booted {
+		t.Fatal("locked Pod must not be booted")
 	}
 }
