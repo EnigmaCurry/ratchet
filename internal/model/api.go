@@ -46,6 +46,18 @@ type AccountImageSettingsUpdateRequest struct {
 	ClearAPIKey  bool    `json:"clear_api_key,omitempty"`
 }
 
+// AccountImageModelsRequest is posted to POST /api/account/image-settings/models.
+type AccountImageModelsRequest struct {
+	ImageBaseURL string `json:"image_base_url,omitempty"`
+	ImageAPIKey  string `json:"image_api_key,omitempty"` // optional override; falls back to saved account key
+}
+
+// AccountImageModelsResponse is returned by POST /api/account/image-settings/models.
+type AccountImageModelsResponse struct {
+	Models      []string `json:"models"`
+	Recommended string   `json:"recommended,omitempty"`
+}
+
 // SpeechRequest is posted to POST /api/tts/speak.
 type SpeechRequest struct {
 	Text   string `json:"text"`
@@ -136,6 +148,7 @@ type InterviewAnswer struct {
 	Question   string   `json:"question,omitempty"`
 	Selected   []string `json:"selected,omitempty"`
 	Other      string   `json:"other,omitempty"`
+	Skipped    bool     `json:"skipped,omitempty"`
 }
 
 // InterviewReplyRequest is posted to POST /api/bots/{botID}/interview-reply.

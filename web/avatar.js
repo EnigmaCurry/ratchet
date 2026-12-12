@@ -16,6 +16,12 @@ import {
   GOLDENEYE_PRESETS,
   GOLDENEYE_SHAPES,
 } from "./goldeneye.js";
+import {
+  RATCHET_GLYPHS,
+  normalizeRatchetTitleText,
+  measureRatchetTitle,
+  emitRatchetTitle,
+} from "./ratchet-font.js";
 
 // ---------------------------------------------------------------------------
 // Tiny vector / matrix math (three.js is intentionally not imported)
@@ -1409,42 +1415,67 @@ class WebGLRenderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]), gl.STATIC_DRAW);
 
-    // Re-upload any already-built rigs (context restore path).
+    // Re-upload any already-built rigs onto this GL context (context restore path).
     for (const [headId, entry] of this.rigs) {
       entry.uploaded = false;
+      entry.bakedUploaded = false;
+      entry.meshBuffers = new Map();
       this.uploadRig(headId);
     }
   }
 
   ensureRig(headId) {
-    if (!this.rigs.has(headId)) this.rigs.set(headId, { rig: getRig(headId), uploaded: false });
-    const entry = this.rigs.get(headId);
-    if (!entry.uploaded) this.uploadRig(headId);
-    const rig = entry.rig;
-    if (!rig.baked && !rig.baking) {
-      rig.baking = true;
-      setTimeout(() => {
-        try {
-          bakeRig(rig);
-          this.refreshRig(headId);
-          if (typeof this.onBakeDone === "function") this.onBakeDone();
-        } catch {
-          /* bake failure only means flat lighting — non-fatal */
-        } finally {
-          rig.baking = false;
-        }
-      }, 30);
+    if (!this.rigs.has(headId)) {
+      this.rigs.set(headId, {
+        rig: getRig(headId),
+        uploaded: false,
+        bakedUploaded: false,
+        meshBuffers: new Map(),
+      });
     }
-    return rig;
+    const entry = this.rigs.get(headId);
+    const rig = entry.rig;
+    if (!entry.uploaded) {
+      this.uploadRig(headId);
+    } else if (rig.baked && !entry.bakedUploaded) {
+      this.refreshRig(headId);
+    }
+    if (!rig.baked) {
+      if (!Array.isArray(rig.bakeWaiters)) rig.bakeWaiters = [];
+      if (!rig.bakeWaiters.some((w) => w.renderer === this && w.headId === headId)) {
+        rig.bakeWaiters.push({ renderer: this, headId });
+      }
+      if (!rig.baking) {
+        rig.baking = true;
+        setTimeout(() => {
+          try {
+            bakeRig(rig);
+            const waiters = Array.isArray(rig.bakeWaiters) ? rig.bakeWaiters.splice(0) : [];
+            for (const w of waiters) {
+              try {
+                w.renderer.refreshRig(w.headId);
+                if (typeof w.renderer.onBakeDone === "function") w.renderer.onBakeDone();
+              } catch {
+                /* non-fatal if one context was disposed */
+              }
+            }
+          } catch {
+            /* bake failure only means flat lighting — non-fatal */
+          } finally {
+            rig.baking = false;
+          }
+        }, 30);
+      }
+    }
+    return entry;
   }
 
   uploadRig(headId) {
-    const gl = this.gl;
     const entry = this.rigs.get(headId);
     if (!entry || entry.uploaded) return;
     const rig = entry.rig;
+    const meshBuffers = new Map();
     for (const mesh of rig.meshes) {
-      mesh.buffers = {};
       if (mesh.kind === "shaded") {
         const geo = mesh.geo;
         const count = geo.count;
@@ -1461,14 +1492,18 @@ class WebGLRenderer {
           aAO: fill1("aAO"),
           aSh: fill1("aSh"),
         };
+        const bufs = {};
         for (const name of ATTR_NAMES) {
-          mesh.buffers[name] = this.makeBuffer(arrays[name]);
+          bufs[name] = this.makeBuffer(arrays[name]);
         }
+        meshBuffers.set(mesh, bufs);
       } else {
-        mesh.buffers = { position: this.makeBuffer(mesh.positions) };
+        meshBuffers.set(mesh, { position: this.makeBuffer(mesh.positions) });
       }
     }
+    entry.meshBuffers = meshBuffers;
     entry.uploaded = true;
+    entry.bakedUploaded = !!rig.baked;
   }
 
   makeBuffer(data) {
@@ -1479,28 +1514,33 @@ class WebGLRenderer {
     return b;
   }
 
-  // Re-upload baked lighting (aAO/aSh) after the deferred bake mutates the
-  // CPU arrays — the VBOs are otherwise frozen at their initial 1.0 values.
+  // Re-upload baked lighting (aAO/aSh) onto this context's VBOs after the
+  // deferred bake mutates the shared CPU geometry arrays.
   refreshRig(headId) {
-    const rig = this.ensureRig(headId);
+    const entry = this.rigs.get(headId);
+    if (!entry || !entry.uploaded) return;
     const gl = this.gl;
-    for (const mesh of rig.meshes) {
+    for (const mesh of entry.rig.meshes) {
       if (mesh.kind !== "shaded") continue;
+      const bufs = entry.meshBuffers.get(mesh);
+      if (!bufs) continue;
       for (const name of ["aAO", "aSh"]) {
-        const buf = mesh.buffers[name];
-        if (!buf) continue;
+        const buf = bufs[name];
+        if (!buf || !mesh.geo[name]) continue;
         gl.bindBuffer(gl.ARRAY_BUFFER, buf);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, mesh.geo[name]);
       }
     }
+    entry.bakedUploaded = !!entry.rig.baked;
   }
 
   render(state) {
     const gl = this.gl;
     gl.viewport(0, 0, RES, RES);
+    gl.disable(gl.BLEND); // never leak the "ratchet" additive blend into this opaque pass
+    gl.depthMask(true);
     gl.clearColor(0x03 / 255, 0x04 / 255, 0x0a / 255, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.disable(gl.BLEND); // never leak the "ratchet" additive blend into this opaque pass
 
     // Backdrop (screen space, no depth).
     gl.disable(gl.DEPTH_TEST);
@@ -1522,18 +1562,20 @@ class WebGLRenderer {
     gl.depthFunc(gl.LEQUAL);
     gl.enable(gl.CULL_FACE);
 
-    const rig = this.ensureRig(state.headId);
-    for (const mesh of rig.meshes) {
+    const entry = this.ensureRig(state.headId);
+    for (const mesh of entry.rig.meshes) {
+      const bufs = entry.meshBuffers.get(mesh);
+      if (!bufs) continue;
       if (mesh.kind === "shaded") {
-        this.drawShaded(mesh, false, state);
-        if (mesh.outlineColor) this.drawShaded(mesh, true, state);
+        this.drawShaded(mesh, bufs, false, state);
+        if (mesh.outlineColor) this.drawShaded(mesh, bufs, true, state);
       } else {
-        this.drawAccent(mesh, state);
+        this.drawAccent(mesh, bufs, state);
       }
     }
   }
 
-  drawShaded(mesh, outline, state) {
+  drawShaded(mesh, bufs, outline, state) {
     const gl = this.gl;
     gl.useProgram(this.shadedProg);
     const u = this.shadedU;
@@ -1559,7 +1601,7 @@ class WebGLRenderer {
     for (const name of ATTR_NAMES) {
       const loc = this.shadedAttr[name];
       if (loc < 0) continue;
-      gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffers[name]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bufs[name]);
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, ATTR_SIZE[name], gl.FLOAT, false, 0, 0);
     }
@@ -1570,7 +1612,7 @@ class WebGLRenderer {
     }
   }
 
-  drawAccent(mesh, state) {
+  drawAccent(mesh, bufs, state) {
     const gl = this.gl;
     gl.useProgram(this.unlitProg);
     gl.disable(gl.CULL_FACE);
@@ -1579,7 +1621,7 @@ class WebGLRenderer {
     gl.uniformMatrix4fv(this.unlitU.uModel, false, mesh.space === "head" ? state.MHead : ID4);
     const c = mesh.color === "green" ? GREEN : state.amber;
     gl.uniform3fv(this.unlitU.uColor, c);
-    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffers.position);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufs.position);
     if (this.unlitAPos >= 0) {
       gl.enableVertexAttribArray(this.unlitAPos);
       gl.vertexAttribPointer(this.unlitAPos, 3, gl.FLOAT, false, 0, 0);
@@ -1746,12 +1788,33 @@ class Canvas2DRenderer {
 // "ratchet" vector-CRT phosphor beam renderer (WebGL2 + WebGL1)
 // ---------------------------------------------------------------------------
 
-const MAX_BEAMS = 1024;
+const MAX_BEAMS = 1536;
 const RAT_GREEN = [0.12, 1, 0.29];
 const RAT_CYAN = [0, 0.76, 1];
 const RAT_AMBER = [1, 0.48, 0.012];
 const RAT_GOLD = [1, 0.91, 0.013];
 const RAT_RED = [1, 0.12, 0.01];
+
+function resolveRatchetTitle(avatarConfig, label, fallback = "RATCHET") {
+  let cfgObj = null;
+  if (typeof avatarConfig === "string" && avatarConfig.trim().startsWith("{")) {
+    try {
+      cfgObj = JSON.parse(avatarConfig);
+    } catch {
+      cfgObj = null;
+    }
+  } else if (avatarConfig && typeof avatarConfig === "object") {
+    cfgObj = avatarConfig;
+  }
+  if (cfgObj && typeof cfgObj.title === "string" && cfgObj.title.trim() !== "") {
+    return normalizeRatchetTitleText(cfgObj.title, fallback);
+  }
+  const cleanLabel = String(label || "").trim();
+  if (cleanLabel && cleanLabel.toUpperCase() !== "STANDBY") {
+    return normalizeRatchetTitleText(cleanLabel, fallback);
+  }
+  return normalizeRatchetTitleText(fallback, "RATCHET");
+}
 
 function mixArr(a, b, f) {
   return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
@@ -1991,24 +2054,8 @@ class RatchetBeamRenderer {
     }
   }
 
-  title() {
-    const letters = {
-      R: [[0,0,137,0,163,25,163,73,126,107,104,107,139,165,78,165,48,110,41,110,41,165,0,165],[42,37,115,37,115,56,99,72,42,72]],
-      A: [[0,165,59,0,117,0,173,165,125,165,114,135,56,135,47,165],[69,98,87,47,104,98]],
-      T: [[0,0,148,0,148,40,95,40,95,165,52,165,52,40,0,40]],
-      C: [[34,0,146,0,146,40,54,40,44,50,44,116,55,126,146,126,146,165,33,165,0,134,0,32]],
-      H: [[0,0,44,0,44,60,109,60,109,0,153,0,153,165,109,165,109,103,44,103,44,165,0,165]],
-      E: [[0,0,143,0,143,38,43,38,43,64,123,64,123,101,43,101,43,127,143,127,143,165,0,165]],
-    };
-    let x = 106;
-    for (const ch of "RATCHET") {
-      for (const path of letters[ch]) {
-        const pts = [];
-        for (let j = 0; j < path.length; j += 2) pts.push([x + path[j] - 0.44 * path[j + 1], 1047 + path[j + 1]]);
-        this.loop(RAT_AMBER, pts, 3);
-      }
-      x += Math.max(...letters[ch][0].filter((v, i) => i % 2 === 0)) + 13;
-    }
+  title(rawText) {
+    emitRatchetTitle(this, rawText, { color: RAT_AMBER });
   }
 
   emit(state) {
@@ -2029,7 +2076,7 @@ class RatchetBeamRenderer {
       this.body();
       this.face();
       this.head = 0;
-      this.title();
+      this.title(resolveRatchetTitle(state.avatarConfig, state.titleText, "RATCHET"));
     }
   }
 
@@ -2116,6 +2163,7 @@ class CompositeAvatarRenderer {
     }
     this.gl = gl;
     this.isGL2 = isGL2;
+    this.lastKey = "";
     this.cyber = null;
     this.ratchet = null;
     this.goldeneye = null;
@@ -2319,6 +2367,7 @@ let sidebarCb = null;
 let sampleSpeechFn = null;
 let currentHeadId = "ratchet";
 let currentAvatarConfig = null;
+let currentTitleText = "RATCHET";
 let lastAvatarConfigKey = "";
 let last = 0;
 let t = 0;
@@ -2553,6 +2602,7 @@ function frame(now) {
       t,
       headId: currentHeadId,
       avatarConfig: currentAvatarConfig,
+      titleText: currentTitleText,
       compact,
       open: S.open,
       wide: S.wide,
@@ -2605,6 +2655,7 @@ function paintCurrentState() {
       t,
       headId: currentHeadId,
       avatarConfig: currentAvatarConfig,
+      titleText: currentTitleText,
       compact,
       open: S.open,
       wide: S.wide,
@@ -2641,14 +2692,85 @@ function paintCurrentState() {
 let thumbSourceCanvas = null;
 let thumbRenderer = null;
 let lastThumb = 0;
+let staticOutCanvas = null;
+const staticAvatarCache = new Map();
 
 function ensureThumbSource() {
   if (thumbSourceCanvas) return;
   thumbSourceCanvas = document.createElement("canvas");
   thumbRenderer = new CompositeAvatarRenderer(thumbSourceCanvas, { preserve: true });
   thumbRenderer.onBakeDone = () => {
+    staticAvatarCache.clear();
+    refreshStaticAvatarsInDOM();
     if (isVisible()) paintThumbnails();
   };
+  thumbSourceCanvas.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault();
+  });
+  thumbSourceCanvas.addEventListener("webglcontextrestored", () => {
+    try {
+      thumbRenderer.initGL();
+      staticAvatarCache.clear();
+      refreshStaticAvatarsInDOM();
+      if (isVisible()) paintThumbnails();
+    } catch {
+      /* no-op */
+    }
+  });
+}
+
+// Render and cache a static PNG data URL of any bot's avatar head (ratchet,
+// cyber, or goldeneye + avatarConfig) using the shared offscreen synthesizer
+// so inline chat cards show a zero-CPU static avatar image.
+function getStaticAvatarDataURL(headId, avatarConfig = null) {
+  if (typeof document === "undefined") return "";
+  const norm = normalizeAvatarHead(headId);
+  const cfgStr =
+    norm === "goldeneye"
+      ? typeof avatarConfig === "string"
+        ? avatarConfig
+        : avatarConfig && typeof avatarConfig === "object"
+          ? JSON.stringify(avatarConfig)
+          : ""
+      : "";
+  const bakedKey = norm === "cyber" ? (getRig("cyber").baked ? "1" : "0") : "1";
+  const cacheKey = norm + "\u0000" + cfgStr + "\u0000" + bakedKey;
+  if (staticAvatarCache.has(cacheKey)) {
+    return staticAvatarCache.get(cacheKey);
+  }
+  ensureThumbSource();
+  if (!thumbRenderer) return "";
+  const st = thumbState(norm, 0, 0, 0, cfgStr || null);
+  st.t = 0;
+  try {
+    thumbRenderer.render(st);
+    const sz = norm === "cyber" ? 80 : 96;
+    if (!staticOutCanvas) staticOutCanvas = document.createElement("canvas");
+    staticOutCanvas.width = sz;
+    staticOutCanvas.height = sz;
+    const ctx = staticOutCanvas.getContext("2d");
+    if (!ctx) return "";
+    ctx.imageSmoothingEnabled = norm !== "cyber";
+    ctx.clearRect(0, 0, sz, sz);
+    ctx.drawImage(thumbSourceCanvas, 0, 0, sz, sz);
+    const url = staticOutCanvas.toDataURL("image/png");
+    if (staticAvatarCache.size > 128) staticAvatarCache.clear();
+    staticAvatarCache.set(cacheKey, url);
+    return url;
+  } catch {
+    return "";
+  }
+}
+
+function refreshStaticAvatarsInDOM() {
+  if (typeof document === "undefined") return;
+  const imgs = document.querySelectorAll("img.bot-msg-avatar[data-head-id]");
+  for (const img of imgs) {
+    const url = getStaticAvatarDataURL(img.dataset.headId, img.dataset.avatarConfig || null);
+    if (url && img.getAttribute("src") !== url) {
+      img.setAttribute("src", url);
+    }
+  }
 }
 
 function thumbState(headId, open, wide, round, avatarConfig = null) {
@@ -2849,10 +2971,19 @@ function syncMeta(meta) {
       : nextCfg && typeof nextCfg === "object"
         ? JSON.stringify(nextCfg)
         : "";
-  const headOrCfgChanged = nextHead !== currentHeadId || nextCfgKey !== lastAvatarConfigKey;
+  const nextTitleText = resolveRatchetTitle(
+    nextCfg,
+    meta.titleText || (meta.botId || meta.isPreview ? label : ""),
+    "RATCHET"
+  );
+  const headOrCfgChanged =
+    nextHead !== currentHeadId ||
+    nextCfgKey !== lastAvatarConfigKey ||
+    nextTitleText !== currentTitleText;
   if (nextHead === "ratchet" && currentHeadId !== "ratchet") ratchetDispatch = 0;
   currentHeadId = nextHead;
   currentAvatarConfig = nextCfg;
+  currentTitleText = nextTitleText;
   lastAvatarConfigKey = nextCfgKey;
   botBusyFlag = !!meta.botBusy;
   if (headOrCfgChanged && isVisible()) {
@@ -2928,6 +3059,7 @@ const avatarTV = {
   setSidebarCollapsedCb,
   syncMeta,
   paintThumbnails,
+  getStaticAvatarDataURL,
   destroy,
   isVisible,
 };
@@ -2944,9 +3076,15 @@ if (typeof window !== "undefined") {
 
 export {
   avatarTV,
+  getStaticAvatarDataURL,
   registerAvatarHead,
   resolveBotChannel,
   normalizeAvatarHead,
+  resolveRatchetTitle,
+  RATCHET_GLYPHS,
+  normalizeRatchetTitleText,
+  measureRatchetTitle,
+  emitRatchetTitle,
   AVATAR_HEADS,
   GOLDENEYE_PRESETS,
   GOLDENEYE_SHAPES,

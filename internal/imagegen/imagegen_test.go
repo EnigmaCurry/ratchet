@@ -214,3 +214,71 @@ func TestGenerateUpstreamJSONErrorExtraction(t *testing.T) {
 		t.Fatalf("error leaked apiKey: %v", err)
 	}
 }
+
+func TestListModelsFiltersAndRanksImageModels(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer sk-live-key" {
+			t.Errorf("Authorization = %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+			{"id":"gpt-4o"},
+			{"id":"text-embedding-3-small"},
+			{"id":"whisper-1"},
+			{"id":"dall-e-2"},
+			{"id":"dall-e-3"}
+		]}`))
+	}))
+	defer srv.Close()
+
+	c := imagegen.NewClient(srv.URL+"/v1", "", "", nil)
+	models, rec, err := c.ListModels(context.Background(), "", "Bearer sk-live-key")
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	if len(models) != 2 || models[0] != "dall-e-3" || models[1] != "dall-e-2" {
+		t.Fatalf("models = %v, want [dall-e-3 dall-e-2]", models)
+	}
+	if rec != "dall-e-3" {
+		t.Fatalf("recommended = %q, want dall-e-3", rec)
+	}
+}
+
+func TestDallE3SkipsEditsEndpointForReferenceImage(t *testing.T) {
+	editsCalled := false
+	generationsCalled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/images/edits":
+			editsCalled = true
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Invalid model 'dall-e-3' for edits"}}`))
+		case "/v1/images/generations":
+			generationsCalled = true
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b64JSONResponse(pngBytes, ""))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := imagegen.NewClient(srv.URL+"/v1", "sk-test", "dall-e-3", nil)
+	res, err := c.Generate(context.Background(), model.ImageGenRequest{
+		Prompt:         "goldeneye texture",
+		Model:          "dall-e-3",
+		ReferenceImage: pngBytes,
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if editsCalled || !generationsCalled {
+		t.Fatalf("editsCalled=%v generationsCalled=%v; expected dall-e-3 to route directly to generations", editsCalled, generationsCalled)
+	}
+	if res.Model != "dall-e-3" {
+		t.Fatalf("res.Model = %q", res.Model)
+	}
+}

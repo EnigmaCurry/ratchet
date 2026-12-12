@@ -17,6 +17,7 @@ func TestHandlerServesAssets(t *testing.T) {
 		{"/index.html", "text/html"},
 		{"/app.js", "javascript"},
 		{"/avatar.js", "javascript"},
+		{"/ratchet-font.js", "javascript"},
 		{"/goldeneye.js", "javascript"},
 		{"/goldeneye.html", "text/html"},
 		{"/styles.css", "text/css"},

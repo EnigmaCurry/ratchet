@@ -67,6 +67,7 @@ type ImageGenResult struct {
 // ImageGenerator generates and edits images through an OpenAI-compatible backend.
 type ImageGenerator interface {
 	Generate(ctx context.Context, req ImageGenRequest) (ImageGenResult, error)
+	ListModels(ctx context.Context, baseURL, apiKey string) ([]string, string, error)
 }
 
 // GoldeneyeUVPrompt wraps a character-appearance prompt with the canonical

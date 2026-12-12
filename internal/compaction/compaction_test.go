@@ -184,6 +184,52 @@ func TestBuildPromptMessagesToolToUserJinjaGuard(t *testing.T) {
 	}
 }
 
+func TestBuildPromptMessagesAnnotatesBotMessages(t *testing.T) {
+	c := NewCompactor(nil, nil, 75, 35, 32768)
+	recent := []model.Message{
+		{
+			Seq: 1, PodID: "pod-web", Role: "user", EventType: model.EventUserMessage,
+			Sender: "ryan@example.com", Content: `<event type="user_message" from="ryan@example.com">hello</event>`,
+		},
+		{
+			Seq: 2, PodID: "pod-web", Role: "assistant", EventType: model.EventAssistant,
+			Content: "on it",
+		},
+		{
+			Seq: 3, PodID: "pod-web", Role: "user", EventType: model.EventBotMessage,
+			Sender: "coder", SenderPodID: "pod-web", SenderPodSlug: "webapp",
+			Content: `<event type="bot_message" pod="webapp" from="coder" from_pod="webapp">Please run tests</event>`,
+		},
+		{
+			Seq: 4, PodID: "pod-web", Role: "assistant", EventType: model.EventAssistant,
+			Content: "tests passed",
+		},
+		{
+			Seq: 5, PodID: "pod-web", Role: "user", EventType: model.EventBotMessage,
+			Sender: "chief", SenderPodID: "pod-infra", SenderPodSlug: "infra",
+			Content: `<event type="bot_message" pod="webapp" from="chief" from_pod="infra" privileged="true">Deploy check</event>`,
+		},
+	}
+
+	msgs := c.BuildPromptMessages("SYSTEM", nil, recent)
+	if len(msgs) != 6 {
+		t.Fatalf("len = %d, want 6", len(msgs))
+	}
+	if strings.Contains(msgs[1].Content, "Peer Bot Message") {
+		t.Fatalf("human user_message must not carry peer-bot annotation: %q", msgs[1].Content)
+	}
+	if !strings.Contains(msgs[3].Content, `Peer Bot Message from sibling bot "coder"`) ||
+		!strings.Contains(msgs[3].Content, "NOT the human user") ||
+		!strings.Contains(msgs[3].Content, `to_bot="coder"`) {
+		t.Fatalf("same-pod bot_message missing sibling attribution: %q", msgs[3].Content)
+	}
+	if !strings.Contains(msgs[5].Content, `Peer Bot Message from bot "infra/chief"`) ||
+		!strings.Contains(msgs[5].Content, "NOT the human user") ||
+		!strings.Contains(msgs[5].Content, `to_bot="infra/chief"`) {
+		t.Fatalf("cross-pod bot_message missing cross-pod attribution: %q", msgs[5].Content)
+	}
+}
+
 func TestChooseSplitToolCallBoundary(t *testing.T) {
 	c := NewCompactor(nil, nil, 75, 35, 32768)
 	msgs := []model.Message{

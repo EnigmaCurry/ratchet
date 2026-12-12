@@ -408,9 +408,14 @@ func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.C
 		if m.EventType == model.EventErrorNotice || m.Role == "system" {
 			continue
 		}
+		content := m.Content
+		if m.EventType == model.EventBotMessage {
+			crossPod := m.SenderPodID != "" && m.PodID != "" && m.SenderPodID != m.PodID
+			content = model.FormatBotMessagePrompt(m.Sender, m.SenderPodSlug, crossPod, content)
+		}
 		cm := model.ChatMessage{
 			Role:       m.Role,
-			Content:    m.Content,
+			Content:    content,
 			ToolCalls:  m.ToolCalls,
 			ToolCallID: m.ToolCallID,
 		}

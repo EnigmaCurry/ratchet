@@ -1082,7 +1082,12 @@ func (f *fakeCompactor) BuildPromptMessages(systemPrefix string, cp *model.Check
 		out = append(out, model.ChatMessage{Role: "system", Content: "Checkpoint: " + cp.SummaryMarkdown})
 	}
 	for _, m := range recent {
-		out = append(out, model.ChatMessage{Role: m.Role, Content: m.Content, ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID})
+		content := m.Content
+		if m.EventType == model.EventBotMessage {
+			crossPod := m.SenderPodID != "" && m.PodID != "" && m.SenderPodID != m.PodID
+			content = model.FormatBotMessagePrompt(m.Sender, m.SenderPodSlug, crossPod, content)
+		}
+		out = append(out, model.ChatMessage{Role: m.Role, Content: content, ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID})
 	}
 	return out
 }

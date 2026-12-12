@@ -405,6 +405,12 @@ func formatInterviewReplyMarkdown(req model.InterviewReplyRequest) string {
 		if strings.TrimSpace(a.Other) != "" {
 			parts = append(parts, a.Other)
 		}
+		if len(parts) == 0 && a.Skipped {
+			parts = append(parts, "_Skipped_")
+		}
+		if len(parts) == 0 {
+			continue
+		}
 		fmt.Fprintf(&b, "- **%s**: %s\n", label, strings.Join(parts, ", "))
 	}
 	if strings.TrimSpace(req.Notes) != "" {

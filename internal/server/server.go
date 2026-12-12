@@ -109,6 +109,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/me", s.handleMe)
 	authed.HandleFunc("GET /api/account/image-settings", s.handleGetAccountImageSettings)
 	authed.HandleFunc("PUT /api/account/image-settings", s.handleUpdateAccountImageSettings)
+	authed.HandleFunc("POST /api/account/image-settings/models", s.handleListAccountImageModels)
 	authed.HandleFunc("GET /api/events", s.handleSSE)
 	authed.HandleFunc("GET /api/logs", s.handleListLogs)
 	authed.HandleFunc("DELETE /api/logs", s.handleClearLogs)
@@ -375,11 +376,83 @@ func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http
 	case req.ImageAPIKey != nil:
 		settings.ImageAPIKey = normalizeImageAPIKey(*req.ImageAPIKey)
 	}
+	if settings.ImageModel == "" {
+		effectiveBase := settings.ImageBaseURL
+		if effectiveBase == "" {
+			effectiveBase = s.deps.Cfg.ImageBaseURL
+		}
+		effectiveKey := settings.ImageAPIKey
+		if effectiveKey == "" {
+			effectiveKey = s.deps.Cfg.ImageAPIKey
+		}
+		if effectiveKey != "" || (effectiveBase != "" && !strings.Contains(strings.ToLower(effectiveBase), "api.openai.com")) {
+			if _, rec, lerr := s.listImageModels(r.Context(), effectiveBase, effectiveKey); lerr == nil && rec != "" {
+				settings.ImageModel = rec
+			}
+		}
+	}
 	if err := s.deps.Store.UpsertUserSettings(r.Context(), settings); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, s.accountImageSettingsResponse(user, &settings))
+}
+
+func (s *Server) listImageModels(ctx context.Context, baseURL, apiKey string) ([]string, string, error) {
+	if s.deps.ImageGen != nil {
+		return s.deps.ImageGen.ListModels(ctx, baseURL, apiKey)
+	}
+	client := imagegen.NewClient(s.deps.Cfg.ImageBaseURL, s.deps.Cfg.ImageAPIKey, s.deps.Cfg.ImageModel, nil)
+	return client.ListModels(ctx, baseURL, apiKey)
+}
+
+func (s *Server) handleListAccountImageModels(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	user := s.deps.UserFromContext(r.Context())
+	var req model.AccountImageModelsRequest
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(req.ImageBaseURL), "/")
+	if baseURL != "" &&
+		!strings.HasPrefix(baseURL, "http://") &&
+		!strings.HasPrefix(baseURL, "https://") &&
+		!strings.HasPrefix(baseURL, "ssh://") {
+		writeError(w, http.StatusBadRequest, "image_base_url must be empty or an http://, https://, or ssh:// URL")
+		return
+	}
+	apiKey := normalizeImageAPIKey(req.ImageAPIKey)
+	if baseURL == "" || apiKey == "" {
+		if existing, err := s.deps.Store.GetUserSettings(r.Context(), user); err == nil && existing != nil {
+			if baseURL == "" {
+				baseURL = existing.ImageBaseURL
+			}
+			if apiKey == "" {
+				apiKey = existing.ImageAPIKey
+			}
+		}
+	}
+	if baseURL == "" {
+		baseURL = s.deps.Cfg.ImageBaseURL
+	}
+	if apiKey == "" {
+		apiKey = s.deps.Cfg.ImageAPIKey
+	}
+	models, rec, err := s.listImageModels(r.Context(), baseURL, apiKey)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if models == nil {
+		models = []string{}
+	}
+	writeJSON(w, http.StatusOK, model.AccountImageModelsResponse{
+		Models:      models,
+		Recommended: rec,
+	})
 }
 
 func validateAvatarConfig(raw string) error {

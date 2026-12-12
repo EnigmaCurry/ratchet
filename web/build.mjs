@@ -24,6 +24,7 @@ const assets = [
   "index.html",
   "app.js",
   "avatar.js",
+  "ratchet-font.js",
   "goldeneye.js",
   "goldeneye.html",
   "styles.css",

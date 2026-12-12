@@ -998,7 +998,18 @@ func TestVisionFallbackNotice(t *testing.T) {
 	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "describe this"); err != nil {
 		t.Fatalf("SendUserMessage: %v", err)
 	}
-	waitFor(t, func() bool { return env.llm.requestCount() == 1 }, "one LLM call")
+	waitFor(t, func() bool {
+		if env.llm.requestCount() < 1 || len(logs.List()) == 0 {
+			return false
+		}
+		msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+		for _, m := range msgs {
+			if m.EventType == model.EventErrorNotice && strings.Contains(m.Content, "mmproj") && m.Role == "system" {
+				return true
+			}
+		}
+		return false
+	}, "vision fallback log + error_notice")
 
 	entries := logs.List()
 	if len(entries) == 0 || entries[0].Source != "llm-vision" || entries[0].Level != "warn" {
@@ -1006,17 +1017,6 @@ func TestVisionFallbackNotice(t *testing.T) {
 	}
 	if !strings.Contains(entries[0].Details, "mmproj") {
 		t.Fatalf("log details missing upstream snippet: %+v", entries[0])
-	}
-
-	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
-	var found bool
-	for _, m := range msgs {
-		if m.EventType == model.EventErrorNotice && strings.Contains(m.Content, "mmproj") && m.Role == "system" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("no vision error_notice recorded in thread")
 	}
 }
 
@@ -1342,6 +1342,10 @@ type fakeImageGen struct {
 func (f *fakeImageGen) Generate(ctx context.Context, req model.ImageGenRequest) (model.ImageGenResult, error) {
 	f.lastReq = req
 	return f.result, f.err
+}
+
+func (f *fakeImageGen) ListModels(ctx context.Context, baseURL, apiKey string) ([]string, string, error) {
+	return []string{"dall-e-3"}, "dall-e-3", f.err
 }
 
 func TestGenerateImageToolAndGoldeneyeAvatarApply(t *testing.T) {

@@ -1,4 +1,4 @@
-import { avatarTV, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES } from "/avatar.js";
+import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES } from "/avatar.js";
 import { paintGoldeneyeTemplate } from "/goldeneye.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -147,11 +147,13 @@ const state = {
   closedPods: new Set(),
   logs: [],
   unreadErrors: 0,
+  readErrorLogKeys: new Set(), // persisted "time|id|source|msg" keys of acknowledged error logs
   userMenuOpen: false,
   composerDrafts: new Map(), // botId -> draft text (persisted across re-renders)
   pendingAttachments: new Map(), // botId -> Array<UploadMediaResponse>
   openGroups: new Set(), // steps drawer keys kept expanded
-  tallGroups: new Set(), // steps drawers with the height cap removed
+  tallGroups: new Set(), // legacy per-turn set (superseded by global tallDrawers)
+  tallDrawers: false, // global full-height toggle for all Thought & Steps drawers
   openThoughts: new Set(), // thinking drawer keys kept expanded
   interviewDrafts: new Map(), // interviewId -> draft state
   mermaidCache: new Map(), // source -> renderedSVG (or sentinel on failure)
@@ -223,6 +225,47 @@ function persistOpenGroups() {
   storageSet("ratchet.openGroups", JSON.stringify([...state.openGroups].slice(-100)));
 }
 
+function persistTallDrawers() {
+  storageSet("ratchet.turnDrawersTall", state.tallDrawers ? "1" : "0");
+}
+
+function isErrorLogEntry(l) {
+  return Boolean(l && l.level === "error");
+}
+
+function errorLogEntryKey(l) {
+  if (!l) return "";
+  return `${l.time || ""}|${l.id != null ? l.id : ""}|${l.source || ""}|${l.message || ""}`;
+}
+
+function persistReadErrorLogs() {
+  storageSet("ratchet.readErrorLogs", JSON.stringify([...state.readErrorLogKeys].slice(-250)));
+}
+
+function markAllErrorLogsRead() {
+  let changed = false;
+  for (const l of state.logs || []) {
+    if (!isErrorLogEntry(l)) continue;
+    const k = errorLogEntryKey(l);
+    if (k && !state.readErrorLogKeys.has(k)) {
+      state.readErrorLogKeys.add(k);
+      changed = true;
+    }
+  }
+  state.unreadErrors = 0;
+  if (changed) persistReadErrorLogs();
+}
+
+function unreadErrorCount() {
+  let n = 0;
+  for (const l of state.logs || []) {
+    if (isErrorLogEntry(l) && !state.readErrorLogKeys.has(errorLogEntryKey(l))) {
+      n += 1;
+    }
+  }
+  return n;
+}
+
 function hydrateComposerDrafts() {
   const raw = storageGet("ratchet.composerDrafts");
   if (!raw) return;
@@ -275,6 +318,8 @@ function workspaceSplitPxInitial() {
 hydrateSetFromStorage("ratchet.closedPods", state.closedPods);
 hydrateSetFromStorage("ratchet.openThoughts", state.openThoughts);
 hydrateSetFromStorage("ratchet.openGroups", state.openGroups);
+hydrateSetFromStorage("ratchet.readErrorLogs", state.readErrorLogKeys);
+state.tallDrawers = storageGet("ratchet.turnDrawersTall") === "1";
 hydrateComposerDrafts();
 hydrateUnreadState();
 
@@ -852,6 +897,7 @@ function shouldSuppressCaption(alt) {
 
 function processImages(root, pod) {
   for (const img of [...root.querySelectorAll("img")]) {
+    if (img.classList.contains("bot-msg-avatar") || img.closest(".bot-inbound-head")) continue;
     const orig = img.getAttribute("src") || "";
     const resolved = resolveImageSrc(orig, pod);
     if (resolved !== orig) img.setAttribute("src", resolved);
@@ -987,18 +1033,57 @@ function toggleUserMenu() {
 function renderHeader() {
   const me = state.me;
   const user = (me && me.user) || "…";
-  const errCount = state.unreadErrors || state.logs.filter((l) => l.level === "error").length;
+  const errCount = unreadErrorCount();
   const vaultReady = Boolean(me && me.has_unlock_factors);
-  const collapsed = sidebarCollapsed();
   const open = Boolean(state.userMenuOpen);
+  const collapsed = sidebarCollapsed();
+  const bot = selectedBot();
+  const pod = bot ? findPodForBot(bot.id) || selectedPod() : null;
+  const locked = Boolean(pod && isPodLocked(pod));
+  const botState = bot ? botStateOf(bot).state || "sleeping" : "sleeping";
+  const botActive = bot ? isBotActive(bot) : false;
   const sseLabel =
     state.sse === "open" ? "Connected" : state.sse === "connecting" ? "Connecting…" : "Disconnected";
   const imgGenOn = Boolean(me && me.image_gen_enabled);
   const imgGenModel = (me && me.image_gen_model) || "gpt-image-1";
   const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nImage Gen: ${imgGenOn ? imgGenModel : "not configured"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
+  const titleHtml =
+    bot && pod
+      ? `
+    <div class="header-bot-title">
+      <span class="header-pod-name">${esc(pod.display_name || pod.slug)}</span>
+      <span class="header-title-sep" aria-hidden="true">/</span>
+      <span class="header-bot-name">${esc(bot.display_name || bot.name)}</span>
+      ${collapsed ? `<button type="button" class="icon-btn header-bot-settings" data-action="bot-settings" data-bot-id="${escAttr(bot.id)}" title="${escAttr(`Bot settings (${bot.display_name || bot.name})`)}" aria-label="${escAttr(`Bot settings (${bot.display_name || bot.name})`)}">⚙</button>` : ""}
+      ${bot.description ? `<span class="header-bot-desc">${esc(bot.description)}</span>` : ""}
+    </div>
+    ${locked ? "" : renderStatePill(botState, bot)}`
+      : "";
+  const threadActionItems =
+    bot && pod
+      ? [
+          !isNarrowWorkspace() && state.workspaceView === "hidden" ? renderWsViewPill() : "",
+          isNarrowWorkspace() ? renderPaneSwitcher() : "",
+          !locked && botActive ? `<button type="button" class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : "",
+        ].filter(Boolean)
+      : [];
+  const threadActionsHtml = threadActionItems.length
+    ? `<div class="header-thread-actions">${threadActionItems.join("")}</div>`
+    : "";
+  const errorBadgeHtml =
+    errCount > 0
+      ? `
+    <button type="button" id="header-error-badge" class="header-error-btn" data-action="open-logs" title="${escAttr(`${errCount} unread system error${errCount === 1 ? "" : "s"} — click to view logs`)}" aria-label="${escAttr(`${errCount} unread system error${errCount === 1 ? "" : "s"}`)}">
+      <span class="header-error-dot" aria-hidden="true"></span>
+      <span class="header-error-count">${errCount}</span>
+      <span class="header-error-label">${errCount === 1 ? "error" : "errors"}</span>
+    </button>`
+      : "";
   $("#header").innerHTML = `
-    <button type="button" class="logo" data-action="toggle-sidebar" aria-expanded="${!collapsed}" title="${collapsed ? "Open sidebar (Ctrl+B)" : "Close sidebar (Ctrl+B)"}">${LOGO_SVG}<span>Ratchet</span></button>
+    ${titleHtml}
     <div class="header-spacer"></div>
+    ${threadActionsHtml}
+    ${errorBadgeHtml}
     <div class="user-menu-wrap">
       <button type="button" id="user-email-btn" class="user-email-btn ${open ? "open" : ""}" data-action="toggle-user-menu" aria-haspopup="menu" aria-expanded="${open}">
         <span class="user-email-text">${esc(user)}</span>
@@ -1044,7 +1129,7 @@ function renderHeader() {
           <div class="user-menu-status-row"><span>Model</span><span class="mono">${esc((me && me.default_model) || "…")}</span></div>
           <div class="user-menu-status-row"><span>SearXNG</span><span>${me && me.searxng_enabled ? "Enabled" : "Disabled"}</span></div>
           <div class="user-menu-status-row"><span>Voice STT</span><span>${esc(me && me.stt_enabled ? (me.stt_model || "Enabled") : "Disabled")}</span></div>
-          <div class="user-menu-status-row"><span>Phonon TTS</span><span>${esc(me && me.tts_enabled ? (me.tts_default_voice || "Enabled") : "Disabled")}</span></div>
+          <div class="user-menu-status-row"><span>Phonon TTS</span><span>${me && me.tts_enabled && !isPrimaryAudioTab() ? "Secondary tab (muted)" : esc(me && me.tts_enabled ? (me.tts_default_voice || "Enabled") : "Disabled")}</span></div>
           <div class="user-menu-status-row"><span>Image Gen</span><span>${esc(imgGenOn ? imgGenModel : "Disabled")}</span></div>
         </div>
       </div>
@@ -1218,6 +1303,9 @@ function vmPill(vm, pod) {
   return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s} — open live top`)}">${emoji}</button>${tmuxIcon}</span>`;
 }
 
+const SPEAKER_ON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.1L8.6 3.2V12.8L5.1 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M11 5.5C11.9 6.3 12.4 7.1 12.4 8C12.4 8.9 11.9 9.7 11 10.5M12.8 3.7C14.3 4.9 15 6.4 15 8C15 9.6 14.3 11.1 12.8 12.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+const SPEAKER_OFF_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.1L8.6 3.2V12.8L5.1 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M11.2 6L14.6 9.4M14.6 6L11.2 9.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+
 function activityLabel(s) {
   return (
     {
@@ -1226,15 +1314,14 @@ function activityLabel(s) {
       paused_hops: "Paused (hop limit)",
       compacting: "Compacting",
       waiting_input: "Awaiting answer",
-      sleeping: "Sleeping",
-    }[s] || "Sleeping"
+    }[s] || ""
   );
 }
 
 function renderBotRow(bot) {
   const st = botStateOf(bot);
   const s = st.state || "sleeping";
-  const activity = st.current_activity || activityLabel(s);
+  const activity = s === "sleeping" ? "" : st.current_activity || activityLabel(s);
   const selected = state.selectedBotId === bot.id;
   const pod = findPodForBot(bot.id);
   const locked = pod && isPodLocked(pod);
@@ -1243,21 +1330,28 @@ function renderBotRow(bot) {
     unread > 0
       ? `<span class="bot-unread-badge" title="${unread} unread ${unread === 1 ? "message" : "messages"}" aria-label="${unread} unread ${unread === 1 ? "message" : "messages"}">${unread > 99 ? "99+" : unread}</span>`
       : "";
-  const ttsBadge =
-    !locked && bot.tts_enabled && ttsServerEnabled()
-      ? `<span class="bot-tts-badge" title="${escAttr(`Spoken summaries on (${bot.tts_voice || ttsDefaultVoice()})`)}">🔊</span>`
-      : "";
+  const ttsServerOn = ttsServerEnabled();
+  const botTtsOn = Boolean(bot.tts_enabled) && ttsServerOn;
+  const ttsTitle = !ttsServerOn
+    ? "Phonon TTS is not enabled on the server"
+    : bot.tts_enabled
+      ? `Spoken summaries on (${bot.tts_voice || ttsDefaultVoice()}) — click to mute`
+      : `Spoken summaries muted — click to enable (${bot.tts_voice || ttsDefaultVoice()})`;
+  const ttsBtn = !locked
+    ? `<button type="button" class="icon-btn bot-tts-btn ${botTtsOn ? "is-on" : "is-off"}" data-action="bot-tts-toggle" data-bot-id="${escAttr(bot.id)}" aria-pressed="${botTtsOn ? "true" : "false"}" title="${escAttr(ttsTitle)}" aria-label="${escAttr(botTtsOn ? "Disable spoken summaries" : "Enable spoken summaries")}" ${!ttsServerOn ? "disabled" : ""}>${botTtsOn ? SPEAKER_ON_SVG : SPEAKER_OFF_SVG}</button>`
+    : "";
   const headId = normalizeAvatarHead(bot.avatar_head);
   return `
     <div class="bot-row ${selected ? "selected" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(bot.id)}">
-      <span class="bot-avatar-badge ${s}" title="${esc(activity)}">
+      <span class="bot-avatar-badge ${s}" ${activity ? `title="${escAttr(activity)}"` : ""}>
         <canvas class="bot-row-avatar ${headId === "cyber" ? "is-pixelated" : ""}" width="${headId === "cyber" ? 80 : 96}" height="${headId === "cyber" ? 80 : 96}" data-bot-id="${escAttr(bot.id)}" data-head-id="${escAttr(headId)}" data-avatar-config="${escAttr(bot.avatar_config || "")}"></canvas>
         <span class="status-dot ${s}"></span>
       </span>
       <span class="bot-name">${esc(bot.display_name || bot.name)}</span>
       ${unreadBadge}
-      ${ttsBadge}
-      <span class="bot-activity">${esc(activity)}</span>
+      <span class="bot-row-spacer"></span>
+      ${activity ? `<span class="bot-activity">${esc(activity)}</span>` : ""}
+      ${ttsBtn}
       <button type="button" class="icon-btn bot-row-settings" data-action="bot-settings" data-bot-id="${escAttr(bot.id)}" title="Bot settings" aria-label="Bot settings">⚙</button>
     </div>`;
 }
@@ -1621,6 +1715,249 @@ function rememberTtsSpoken(key) {
   }
 }
 
+// --- Cross-tab primary audio coordinator (single speaker across tabs) --------
+const AUDIO_TAB_ID = "tab-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+const PRIMARY_AUDIO_STORAGE_KEY = "ratchet.primaryAudioTab";
+const AUDIO_LEASE_TTL_MS = 6000;
+const AUDIO_HEARTBEAT_MS = 2000;
+let lastAudioInteractionAt = Date.now();
+let audioChannel = null;
+let lastClaimedAt = 0;
+try {
+  if (typeof BroadcastChannel === "function") audioChannel = new BroadcastChannel("ratchet.primary_audio");
+} catch {
+  /* BroadcastChannel unavailable */
+}
+
+function readPrimaryAudioLease() {
+  let rec = null;
+  try {
+    rec = JSON.parse(storageGet(PRIMARY_AUDIO_STORAGE_KEY) || "null");
+  } catch {
+    return null;
+  }
+  if (rec && rec.tabId && Date.now() - Number(rec.heartbeatAt || 0) < AUDIO_LEASE_TTL_MS) return rec;
+  return null;
+}
+
+function claimPrimaryAudioTab(reason) {
+  const record = {
+    tabId: AUDIO_TAB_ID,
+    visible: !document.hidden,
+    focused: typeof document.hasFocus === "function" ? document.hasFocus() : true,
+    activeAt: lastAudioInteractionAt,
+    heartbeatAt: Date.now(),
+  };
+  storageSet(PRIMARY_AUDIO_STORAGE_KEY, JSON.stringify(record));
+  lastClaimedAt = Date.now();
+  try {
+    if (audioChannel) audioChannel.postMessage({ type: "claim", record });
+  } catch {
+    /* ignore */
+  }
+  if (state.userMenuOpen) renderHeader();
+}
+
+function demoteThisAudioTab() {
+  if (ttsPlayer.speaking || ttsPlayer.queue.length > 0) {
+    stopTtsPlayback({ clearQueue: true });
+  }
+}
+
+function isPrimaryAudioTab() {
+  const rec = readPrimaryAudioLease();
+  if (!rec) {
+    claimPrimaryAudioTab("vacant");
+    return true;
+  }
+  if (rec.tabId === AUDIO_TAB_ID) {
+    if (Date.now() - Number(rec.heartbeatAt || 0) > 1500) {
+      storageSet(
+        PRIMARY_AUDIO_STORAGE_KEY,
+        JSON.stringify({
+          tabId: AUDIO_TAB_ID,
+          visible: !document.hidden,
+          focused: typeof document.hasFocus === "function" ? document.hasFocus() : true,
+          activeAt: lastAudioInteractionAt,
+          heartbeatAt: Date.now(),
+        })
+      );
+    }
+    return true;
+  }
+  if (!document.hidden && typeof document.hasFocus === "function" && document.hasFocus() && !rec.focused) {
+    claimPrimaryAudioTab("focused");
+    return true;
+  }
+  if (!document.hidden && !rec.visible) {
+    claimPrimaryAudioTab("visible");
+    return true;
+  }
+  return false;
+}
+
+function initPrimaryAudioCoordinator() {
+  const markActive = () => {
+    lastAudioInteractionAt = Date.now();
+    claimPrimaryAudioTab("user-active");
+  };
+  document.addEventListener("pointerdown", markActive, { passive: true });
+  document.addEventListener("keydown", markActive);
+  document.addEventListener("touchstart", markActive, { passive: true });
+  window.addEventListener("focus", markActive);
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      const rec = readPrimaryAudioLease();
+      if (!rec || !rec.visible || (typeof document.hasFocus === "function" && document.hasFocus())) {
+        claimPrimaryAudioTab("visible");
+      }
+    } else {
+      const rec = readPrimaryAudioLease();
+      if (rec && rec.tabId === AUDIO_TAB_ID) {
+        const record = {
+          tabId: AUDIO_TAB_ID,
+          visible: false,
+          focused: false,
+          activeAt: rec.activeAt,
+          heartbeatAt: Date.now(),
+        };
+        storageSet(PRIMARY_AUDIO_STORAGE_KEY, JSON.stringify(record));
+        try {
+          if (audioChannel) audioChannel.postMessage({ type: "hidden", record });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  });
+
+  const relinquish = () => {
+    const rec = readPrimaryAudioLease();
+    if (rec && rec.tabId === AUDIO_TAB_ID) {
+      storageRemove(PRIMARY_AUDIO_STORAGE_KEY);
+      try {
+        if (audioChannel) audioChannel.postMessage({ type: "relinquish", tabId: AUDIO_TAB_ID });
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  window.addEventListener("pagehide", relinquish);
+  window.addEventListener("beforeunload", relinquish);
+
+  const handleMessage = (msg) => {
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "claim") {
+      if (msg.record && msg.record.tabId && msg.record.tabId !== AUDIO_TAB_ID) {
+        const other = msg.record;
+        const selfRec = readPrimaryAudioLease();
+        const bothFresh =
+          Boolean(selfRec && selfRec.tabId === AUDIO_TAB_ID) &&
+          Date.now() - lastClaimedAt < 40 &&
+          Date.now() - Number(other.heartbeatAt || 0) < 40;
+        if (bothFresh) {
+          const aFocused = selfRec.focused ? 1 : 0;
+          const bFocused = other.focused ? 1 : 0;
+          if (aFocused === bFocused) {
+            const aVisible = selfRec.visible ? 1 : 0;
+            const bVisible = other.visible ? 1 : 0;
+            if (aVisible === bVisible) {
+              const aActive = Number(selfRec.activeAt || 0);
+              const bActive = Number(other.activeAt || 0);
+              if (aActive === bActive) {
+                if (AUDIO_TAB_ID < other.tabId) return; // self wins
+                demoteThisAudioTab();
+                return;
+              }
+              if (aActive > bActive) return; // self wins
+              demoteThisAudioTab();
+              return;
+            }
+            if (aVisible > bVisible) return; // self wins
+            demoteThisAudioTab();
+            return;
+          }
+          if (aFocused > bFocused) return; // self wins
+          demoteThisAudioTab();
+          return;
+        }
+        demoteThisAudioTab();
+      }
+    } else if (msg.type === "hidden") {
+      if (!document.hidden && msg.record && msg.record.tabId !== AUDIO_TAB_ID) {
+        claimPrimaryAudioTab("peer-hidden");
+      }
+    } else if (msg.type === "spoken") {
+      if (msg.key) rememberTtsSpoken(msg.key);
+    } else if (msg.type === "relinquish") {
+      if (msg.tabId && msg.tabId !== AUDIO_TAB_ID) {
+        if (!document.hidden) {
+          claimPrimaryAudioTab("peer-relinquish");
+        } else {
+          const jitter = Math.floor(Math.random() * 41);
+          setTimeout(() => {
+            if (!readPrimaryAudioLease()) claimPrimaryAudioTab("peer-relinquish-hidden");
+          }, jitter);
+        }
+      }
+    }
+  };
+
+  try {
+    if (audioChannel) audioChannel.onmessage = (ev) => handleMessage(ev.data);
+  } catch {
+    /* ignore */
+  }
+
+  window.addEventListener("storage", (ev) => {
+    if (ev.key !== PRIMARY_AUDIO_STORAGE_KEY) return;
+    if (!ev.newValue) {
+      if (!document.hidden) {
+        claimPrimaryAudioTab("peer-relinquish-storage");
+      } else {
+        const jitter = Math.floor(Math.random() * 41);
+        setTimeout(() => {
+          if (!readPrimaryAudioLease()) claimPrimaryAudioTab("peer-relinquish-hidden");
+        }, jitter);
+      }
+      return;
+    }
+    let rec = null;
+    try {
+      rec = JSON.parse(ev.newValue);
+    } catch {
+      return;
+    }
+    if (rec && rec.tabId && rec.tabId !== AUDIO_TAB_ID) handleMessage({ type: "claim", record: rec });
+  });
+
+  setInterval(() => {
+    const rec = readPrimaryAudioLease();
+    if (rec && rec.tabId === AUDIO_TAB_ID) {
+      storageSet(
+        PRIMARY_AUDIO_STORAGE_KEY,
+        JSON.stringify({
+          tabId: AUDIO_TAB_ID,
+          visible: !document.hidden,
+          focused: typeof document.hasFocus === "function" ? document.hasFocus() : false,
+          activeAt: rec.activeAt != null ? rec.activeAt : lastAudioInteractionAt,
+          heartbeatAt: Date.now(),
+        })
+      );
+    }
+  }, AUDIO_HEARTBEAT_MS);
+
+  window.__ratchetAudioTab = {
+    get id() {
+      return AUDIO_TAB_ID;
+    },
+    isPrimary: isPrimaryAudioTab,
+    claim: () => claimPrimaryAudioTab("manual"),
+    readLease: readPrimaryAudioLease,
+  };
+}
+
 function notifyTtsUnlocked() {
   if (!ttsPlayer.unlockResolvers.length) return;
   const list = ttsPlayer.unlockResolvers.splice(0);
@@ -1940,6 +2277,15 @@ async function ttsPump() {
       const ctx = await ensureTtsContext();
       if (!ctx) break;
       if (!ttsPlayer.queue.length) break;
+      if (ttsPlayer.queue[0] && ttsPlayer.queue[0].kind !== "preview") {
+        if (Date.now() - lastClaimedAt < 35) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        if (!isPrimaryAudioTab()) {
+          demoteThisAudioTab();
+          break;
+        }
+      }
       const item = ttsPlayer.queue.shift();
       ttsPlayer.current = item;
       ttsPlayer.speaking = true;
@@ -2005,12 +2351,18 @@ function cancelPodSpeech(podId) {
 
 function enqueueTtsCue(bot, payload) {
   if (!bot || !payload) return;
+  if (!isPrimaryAudioTab()) return;
   const text = String(payload.text || "").trim();
   if (!text) return;
   const voiceName = String(payload.voice || bot.tts_voice || "").trim();
   const dedupeKey = `${bot.id}:${payload.seq || 0}:${payload.phase || "cue"}:${text}`;
   if (ttsAutoSpokenSet.has(dedupeKey)) return;
   rememberTtsSpoken(dedupeKey);
+  try {
+    if (audioChannel) audioChannel.postMessage({ type: "spoken", key: dedupeKey });
+  } catch {
+    /* ignore */
+  }
   ttsPlayer.queue.push({
     kind: "direct",
     botId: bot.id,
@@ -2029,6 +2381,7 @@ function enqueueTtsCue(bot, payload) {
 
 function playTtsPreview(voice, displayName, headId, avatarConfig) {
   const label = displayName || "Ratchet";
+  claimPrimaryAudioTab("preview");
   stopTtsPlayback({ clearQueue: true });
   unlockTtsAudioContext();
   ttsPlayer.queue = [
@@ -2164,8 +2517,9 @@ function renderTurnHeaderAndDrawers(cfg) {
   const hasSteps = steps.length > 0;
   const actKey = hasSteps ? "act-" + steps[0].msg.seq : "";
   const stepsOpen = hasSteps && state.openGroups.has(actKey);
-  const stepsTall = hasSteps && state.tallGroups.has(actKey);
-  const entries = hasSteps ? buildPairedSteps(steps) : [];
+  const drawersTall = Boolean(state.tallDrawers);
+  const pairOpts = { inFlight: Boolean(cfg.inFlight), interviewByCallId: cfg.interviewByCallId || null };
+  const entries = hasSteps ? buildPairedSteps(steps, pairOpts) : [];
   const count = entries.length;
   const toolKinds = hasSteps ? [...new Set(steps.flatMap((s) => stepToolLabels(s.msg)).filter(Boolean))] : [];
   const toolSummaryText = toolKinds.join(" · ");
@@ -2192,11 +2546,11 @@ function renderTurnHeaderAndDrawers(cfg) {
     chips.push(
       `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${cfg.inFlight ? "in-flight" : ""}" data-action="toggle-activity" data-key="${escAttr(actKey)}"><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`
     );
-    if (stepsOpen) {
-      chips.push(
-        `<button type="button" class="turn-tall-btn" data-action="toggle-activity-tall" data-key="${escAttr(actKey)}" title="${stepsTall ? "Normal height" : "Full height"}">${stepsTall ? "⊟" : "⊞"}</button>`
-      );
-    }
+  }
+  if (thoughtOpen || stepsOpen) {
+    chips.push(
+      `<button type="button" class="turn-tall-btn ${drawersTall ? "active" : ""}" data-action="toggle-activity-tall" aria-pressed="${drawersTall ? "true" : "false"}" title="${drawersTall ? "Normal height (applies to all turns)" : "Full height (applies to all turns)"}">${drawersTall ? "⊟" : "⊞"}</button>`
+    );
   }
   if (cfg.streaming && !hasThought) {
     if (!cfg.hasContent) {
@@ -2212,10 +2566,10 @@ function renderTurnHeaderAndDrawers(cfg) {
   let drawers = "";
   if (thoughtOpen) {
     const idAttr = cfg.streamThought ? ` id="stream-reasoning"` : "";
-    drawers += `<div class="turn-drawer thought"${idAttr}>${esc(thoughtText)}</div>`;
+    drawers += `<div class="turn-drawer thought ${drawersTall ? "tall" : ""}"${idAttr}>${esc(thoughtText)}</div>`;
   }
   if (stepsOpen) {
-    drawers += `<div class="turn-drawer steps activity-strip ${cfg.inFlight ? "in-flight" : ""} ${stepsTall ? "tall" : ""}"><div class="activity-strip-body" data-strip-key="${escAttr(actKey)}" data-in-flight="${cfg.inFlight ? "1" : "0"}">${renderActivityStepDetails(steps, entries)}</div></div>`;
+    drawers += `<div class="turn-drawer steps activity-strip ${cfg.inFlight ? "in-flight" : ""} ${drawersTall ? "tall" : ""}"><div class="activity-strip-body" data-strip-key="${escAttr(actKey)}" data-in-flight="${cfg.inFlight ? "1" : "0"}">${renderActivityStepDetails(steps, entries)}</div></div>`;
   }
   return `${bar}${drawers}`;
 }
@@ -2223,7 +2577,7 @@ function renderTurnHeaderAndDrawers(cfg) {
 function renderActivityStrip(steps, opts = {}) {
   const lastStep = steps[steps.length - 1];
   const createdAt = !opts.inFlight && lastStep && lastStep.msg ? lastStep.msg.created_at : "";
-  return `<div class="msg assistant activity-only">${renderTurnHeaderAndDrawers({ steps, inFlight: opts.inFlight, createdAt })}</div>`;
+  return `<div class="msg assistant activity-only">${renderTurnHeaderAndDrawers({ steps, inFlight: opts.inFlight, createdAt, interviewByCallId: opts.interviewByCallId })}</div>`;
 }
 
 function toolIcon(name) {
@@ -2286,7 +2640,9 @@ function toolSummary(name, args) {
 }
 
 // Pair assistant tool_calls with their tool_result messages into numbered steps.
-function buildPairedSteps(steps) {
+function buildPairedSteps(steps, opts = {}) {
+  const inFlight = Boolean(opts.inFlight);
+  const interviewByCallId = opts.interviewByCallId || null;
   const resultMap = new Map();
   for (const s of steps) {
     const m = s.msg;
@@ -2312,7 +2668,28 @@ function buildPairedSteps(steps) {
           rawArgs = {};
         }
         const hasResult = id != null && resultMap.has(id);
+        const iv = !hasResult && id != null && interviewByCallId ? interviewByCallId.get(id) : null;
         if (id != null) consumed.add(id);
+        let status = "done";
+        let resultText = hasResult ? resultMap.get(id) : "";
+        let pending = false;
+        if (hasResult) {
+          status = "done";
+        } else if (iv) {
+          if (iv.status === "awaiting") {
+            status = "awaiting";
+          } else {
+            status = "done";
+            resultText = iv.resultText || "";
+          }
+        } else if ((name === "ask_questions" || name === "interview") && !inFlight) {
+          status = "done";
+        } else if (inFlight) {
+          status = "running";
+          pending = true;
+        } else {
+          status = "stopped";
+        }
         const entry = {
           index: ++idx,
           kind: "tool",
@@ -2320,8 +2697,9 @@ function buildPairedSteps(steps) {
           toolName: name,
           argsText,
           summary: toolSummary(name, tc.function && tc.function.arguments),
-          resultText: hasResult ? resultMap.get(id) : "",
-          pending: !hasResult,
+          resultText,
+          pending,
+          status,
         };
         if (name === "show_file") {
           entry.path = rawArgs.path || rawArgs.file_path || "";
@@ -2341,9 +2719,16 @@ function buildPairedSteps(steps) {
 function renderPairedStepHeader(e) {
   if (e.kind === "thought") return `<div class="activity-step-head thought">💭 Thought</div>`;
   if (e.kind === "orphan") return `<div class="activity-step-head">↩ Tool result</div>`;
-  const status = e.pending
-    ? `<span class="step-status running">⏳ running…</span>`
-    : `<span class="step-status done">✓</span>`;
+  let status;
+  if (e.status === "running" || (e.status === undefined && e.pending)) {
+    status = `<span class="step-status running">⏳ running…</span>`;
+  } else if (e.status === "awaiting") {
+    status = `<span class="step-status awaiting">💬 awaiting answer</span>`;
+  } else if (e.status === "stopped") {
+    status = `<span class="step-status stopped">— stopped</span>`;
+  } else {
+    status = `<span class="step-status done">✓</span>`;
+  }
   let openBtn = "";
   if (e.toolName === "show_file" && e.path) {
     openBtn = `<button type="button" class="btn small ghost step-open" data-action="ws-open-target" data-path="${escAttr(e.path)}" data-start-line="${e.startLine || 0}" data-end-line="${e.endLine || 0}" title="Open in File Viewer">Open</button>`;
@@ -2400,17 +2785,92 @@ function renderUserMessage(m) {
     </div>`;
 }
 
-function renderAssistantTurn(m, steps = []) {
+function renderAssistantTurn(m, steps = [], _botId = "", opts = {}) {
   const head = renderTurnHeaderAndDrawers({
     steps,
     thoughtText: m.reasoning_content || "",
     thoughtKey: "th-" + m.seq,
     createdAt: m.created_at,
+    interviewByCallId: opts.interviewByCallId,
   });
   return `
     <div class="msg assistant final" id="msg-${m.seq}">
       ${head}
       <div class="msg-content">${renderMarkdown(m.content)}</div>
+    </div>`;
+}
+
+function resolveSenderBotForMessage(m, currentPod) {
+  const senderSlug = String(m.sender || extractEventAttr(m.content, "from") || "bot").trim() || "bot";
+  const fromPodSlug = String(m.sender_pod_slug || extractEventAttr(m.content, "from_pod") || "").trim();
+  const isCrossPod = Boolean(
+    (m.sender_pod_id && currentPod && m.sender_pod_id !== currentPod.id) ||
+      (fromPodSlug && currentPod && currentPod.slug && fromPodSlug !== currentPod.slug)
+  );
+  let senderPod = null;
+  if (m.sender_pod_id) {
+    senderPod = (state.pods || []).find((p) => p.id === m.sender_pod_id) || null;
+  }
+  if (!senderPod && fromPodSlug) {
+    senderPod = (state.pods || []).find((p) => p.slug === fromPodSlug) || null;
+  }
+  if (!senderPod && !isCrossPod) {
+    senderPod = currentPod || null;
+  }
+  let senderBot = senderPod ? (senderPod.bots || []).find((b) => b.name === senderSlug) || null : null;
+  if (!senderBot && !isCrossPod && currentPod) {
+    senderBot = (currentPod.bots || []).find((b) => b.name === senderSlug) || null;
+  }
+  const displayName = senderBot ? senderBot.display_name || senderBot.name : senderSlug;
+  const showSlug = senderBot && senderBot.display_name && senderBot.display_name !== senderBot.name ? senderBot.name : "";
+  const headId = normalizeAvatarHead(senderBot && senderBot.avatar_head);
+  const senderPodLocked = Boolean(senderPod && isPodLocked(senderPod));
+  const avatarConfig = !senderPodLocked && senderBot ? senderBot.avatar_config || "" : "";
+  const podLabel = isCrossPod ? ((senderPod && (senderPod.display_name || senderPod.slug)) || fromPodSlug || "other pod") : "";
+  const privileged = extractEventAttr(m.content, "privileged") === "true";
+  return {
+    senderBot,
+    senderSlug,
+    displayName,
+    showSlug,
+    headId,
+    avatarConfig,
+    isCrossPod,
+    podLabel,
+    privileged,
+  };
+}
+
+function renderBotToBotMessage(m, pod) {
+  const info = resolveSenderBotForMessage(m, pod);
+  const avatarSrc = getStaticAvatarDataURL(info.headId, info.avatarConfig || null);
+  const body = renderMarkdown(unwrapEventContent(m.content));
+  const when = fmtShortWhen(m.created_at);
+  const tagText = info.isCrossPod
+    ? info.privileged
+      ? `From privileged pod · ${info.podLabel}`
+      : `From pod · ${info.podLabel}`
+    : "From bot";
+  const avatarImg = avatarSrc
+    ? `<img class="bot-msg-avatar ${info.headId === "cyber" ? "is-pixelated" : ""}" src="${escAttr(avatarSrc)}" alt="${escAttr(info.displayName)} avatar" width="28" height="28" data-head-id="${escAttr(info.headId)}" data-avatar-config="${escAttr(info.avatarConfig)}" />`
+    : `<span class="bot-msg-avatar-fallback" aria-hidden="true">${esc(info.displayName.slice(0, 1).toUpperCase())}</span>`;
+  const whoInner = `
+    <span class="bot-msg-avatar-wrap">${avatarImg}</span>
+    <span class="bot-inbound-name">${esc(info.displayName)}</span>
+    ${info.showSlug ? `<span class="bot-inbound-slug">@${esc(info.showSlug)}</span>` : ""}`;
+  const whoHtml = info.senderBot
+    ? `<button type="button" class="bot-inbound-who is-clickable" data-action="select-bot" data-bot-id="${escAttr(info.senderBot.id)}" title="${escAttr(`Open ${info.displayName}'s chat`)}">${whoInner}</button>`
+    : `<div class="bot-inbound-who">${whoInner}</div>`;
+  return `
+    <div class="msg bot-inbound ${info.isCrossPod ? "is-cross-pod" : ""}" id="msg-${m.seq}" data-sender-bot-id="${escAttr(info.senderBot ? info.senderBot.id : "")}">
+      <div class="bot-inbound-card">
+        <div class="bot-inbound-head">
+          ${whoHtml}
+          <span class="bot-inbound-tag ${info.isCrossPod ? "cross" : ""}">${esc(tagText)}</span>
+          ${when ? `<span class="bot-inbound-when" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : ""}
+        </div>
+        ${body ? `<div class="bot-inbound-body msg-content">${body}</div>` : ""}
+      </div>
     </div>`;
 }
 
@@ -2428,8 +2888,18 @@ function renderEventMessage(m, pod) {
 function renderMessage(m, pod, ctx = {}) {
   if (m.event_type === "interview_prompt") return renderInterviewPrompt(m, pod, ctx);
   if (m.event_type === "interview_response") return renderInterviewResponse(m, pod);
-  if (m.event_type === "user_message" || m.role === "user") return renderUserMessage(m);
+  if (m.event_type === "bot_message") return renderBotToBotMessage(m, pod);
+  if (
+    m.event_type === "webhook_event" ||
+    m.event_type === "process_event" ||
+    m.event_type === "timer_event" ||
+    m.event_type === "error_notice" ||
+    m.event_type === "system_notice"
+  ) {
+    return renderEventMessage(m, pod);
+  }
   if (m.role === "assistant") return renderAssistantTurn(m, []);
+  if (m.event_type === "user_message" || m.role === "user") return renderUserMessage(m);
   return renderEventMessage(m, pod);
 }
 
@@ -2693,15 +3163,17 @@ function reconcileStreamContent(host, content) {
   }
 }
 
-function renderStreaming(s, trailingSteps = [], botId = "") {
+function renderStreaming(s, trailingSteps = [], botId = "", opts = {}) {
   const head = renderTurnHeaderAndDrawers({
     steps: trailingSteps,
+    inFlight: true,
     thoughtText: s.reasoning || "",
     thoughtKey: "th-stream-" + (botId || s.botId || ""),
     thoughtStreaming: Boolean(s.reasoning) && !s.content,
     streamThought: true,
     streaming: true,
     hasContent: Boolean(s.content),
+    interviewByCallId: opts.interviewByCallId,
   });
   return `
     <div class="msg assistant final" id="msg-stream">
@@ -2719,11 +3191,41 @@ function computeActiveInterviewIds(thread) {
     } else if (m.event_type === "interview_response" && m.role === "user") {
       const id = extractEventAttr(m.content, "interview_id");
       if (id) active.delete(id);
-    } else if (m.role === "user") {
+    } else if (m.event_type === "user_message" || (!m.event_type && m.role === "user")) {
       active.clear();
     }
   }
   return active;
+}
+
+// Map ask_questions tool_call_id -> { status: "awaiting" | "answered", resultText }
+// because interview_prompt messages render as standalone timeline cards outside
+// `steps` rather than inside the activity group's `tool_result` list.
+function computeInterviewStepMap(thread, activeIds) {
+  const byPromptId = new Map();
+  const byCallId = new Map();
+  for (const m of thread.messages || []) {
+    if (m.event_type === "interview_prompt" && m.tool_call_id) {
+      const p = parseInterviewPrompt(m);
+      const promptId = p ? p.id : "";
+      const awaiting = Boolean(promptId && activeIds && activeIds.has(promptId));
+      const rec = {
+        status: awaiting ? "awaiting" : "answered",
+        resultText: awaiting ? "" : "Answered",
+      };
+      byCallId.set(m.tool_call_id, rec);
+      if (promptId) byPromptId.set(promptId, rec);
+    } else if (m.event_type === "interview_response" && m.role === "user") {
+      const id = extractEventAttr(m.content, "interview_id");
+      const rec = id ? byPromptId.get(id) : null;
+      if (rec) {
+        rec.status = "answered";
+        const txt = unwrapEventContent(m.content).trim();
+        if (txt) rec.resultText = txt;
+      }
+    }
+  }
+  return byCallId;
 }
 
 function renderTimeline(bot, thread, pod) {
@@ -2732,6 +3234,7 @@ function renderTimeline(bot, thread, pod) {
   const streamingNow = Boolean(activeStream);
   const { items, trailingSteps } = buildTimelineItems(thread, { attachTrailingToStream: streamingNow });
   const activeIds = computeActiveInterviewIds(thread);
+  const interviewByCallId = computeInterviewStepMap(thread, activeIds);
   const botActive = isBotActive(bot) || streamingNow;
   if (items.length) {
     const last = items[items.length - 1];
@@ -2746,12 +3249,12 @@ function renderTimeline(bot, thread, pod) {
   const body = items
     .map((it) => {
       if (it.kind === "checkpoint") return renderCheckpoint(it.cp);
-      if (it.kind === "activity") return renderActivityStrip(it.steps, { inFlight: it.inFlight });
-      if (it.kind === "assistant_turn") return renderAssistantTurn(it.msg, it.steps, bot.id);
+      if (it.kind === "activity") return renderActivityStrip(it.steps, { inFlight: it.inFlight, interviewByCallId });
+      if (it.kind === "assistant_turn") return renderAssistantTurn(it.msg, it.steps, bot.id, { interviewByCallId });
       return renderMessage(it.msg, pod, { activeInterviewIds: activeIds });
     })
     .join("");
-  const stream = streamingNow ? renderStreaming(activeStream, trailingSteps, bot.id) : "";
+  const stream = streamingNow ? renderStreaming(activeStream, trailingSteps, bot.id, { interviewByCallId }) : "";
   return `${loadBtn}${loading}<div class="timeline">${body}${stream}</div>`;
 }
 
@@ -2822,7 +3325,6 @@ function emptyState() {
 function mountThread(bot, pod, opts = {}) {
   $("#main").innerHTML = `
     <div class="thread">
-      <div id="thread-head-slot"></div>
       <div id="thread-banner-slot"></div>
       <div class="thread-stage">
         <div class="thread-scroll" id="thread-scroll"></div>
@@ -2857,11 +3359,8 @@ function mountThread(bot, pod, opts = {}) {
   scheduleUpdateTurnNav();
 }
 
-function updateThreadHead(bot) {
-  const slot = $("#thread-head-slot");
-  if (!slot) return;
-  const s = botStateOf(bot).state || "sleeping";
-  slot.innerHTML = renderThreadHead(bot, s, isBotActive(bot));
+function updateThreadHead(_bot) {
+  renderHeader();
 }
 
 function updateThreadBanner(bot, pod) {
@@ -3154,6 +3653,7 @@ function renderMain(opts = {}) {
   if (!bot || !pod) {
     state.mountedBotId = null;
     $("#main").innerHTML = emptyState();
+    renderHeader();
     applyWorkspaceLayout();
     return;
   }
@@ -4875,7 +5375,7 @@ function findPrompt(interviewId) {
 function getInterviewDraft(p) {
   if (!state.interviewDrafts.has(p.id)) {
     const byQ = new Map();
-    for (const q of p.questions) byQ.set(q.id, { selected: new Set(), useOther: false, other: "" });
+    for (const q of p.questions) byQ.set(q.id, { selected: new Set(), useOther: false, other: "", skipped: false });
     state.interviewDrafts.set(p.id, { step: 0, viewAll: false, notesOpen: false, notes: "", submitting: false, byQ });
   }
   return state.interviewDrafts.get(p.id);
@@ -4884,6 +5384,19 @@ function getInterviewDraft(p) {
 function questionAnswered(d, q) {
   const qd = d.byQ.get(q.id);
   return qd && (qd.selected.size > 0 || (qd.useOther && qd.other.trim() !== ""));
+}
+
+function questionSkipped(d, q) {
+  const qd = d.byQ.get(q.id);
+  return Boolean(qd && qd.skipped && !questionAnswered(d, q));
+}
+
+function questionResolved(d, q) {
+  return Boolean(questionAnswered(d, q) || questionSkipped(d, q));
+}
+
+function allQuestionsResolved(p, d) {
+  return p.questions.length > 0 && p.questions.every((q) => questionResolved(d, q));
 }
 
 function renderInterviewPrompt(m, pod, ctx) {
@@ -4942,11 +5455,17 @@ function renderInterviewQuestion(p, d, q) {
   const hint = q.multi_select ? "Select all that apply" : "Choose one";
   const options = (q.options || []).map((opt, i) => renderInterviewOption(p, q, qd, opt, i)).join("");
   const other = q.allow_other !== false ? renderInterviewOther(p, q, qd) : "";
+  const viewAll = p.questions.length > 1 && d.viewAll;
+  const qSkipped = questionSkipped(d, q);
+  const skipBtn = viewAll
+    ? `<button type="button" class="btn ghost small interview-q-skip ${qSkipped ? "active" : ""}" data-action="interview-skip-question" data-interview-id="${escAttr(p.id)}" data-qid="${escAttr(q.id)}">${qSkipped ? "✓ Skipped" : "Skip question"}</button>`
+    : "";
   return `
-    <div class="interview-q">
+    <div class="interview-q ${qSkipped ? "is-skipped" : ""}">
       <div class="interview-q-top">
         ${q.header ? `<span class="interview-q-header">${esc(q.header)}</span>` : ""}
         <span class="interview-q-hint">${esc(hint)}</span>
+        ${skipBtn}
       </div>
       <div class="interview-q-text">${renderMarkdown(q.question)}</div>
       <div class="interview-options">${options}${other}</div>
@@ -4992,19 +5511,37 @@ function renderInterviewFooter(p, d, step, n, viewAll, answeredCount) {
   const notes = d.notesOpen
     ? `<div class="interview-notes"><div class="interview-notes-row"><textarea data-notes-input rows="2" placeholder="Anything else the bot should know…">${esc(d.notes)}</textarea>${notesMic}</div></div>`
     : "";
-  const skip = `<button type="button" class="btn ghost small" data-action="interview-skip" data-interview-id="${escAttr(p.id)}">Skip</button>`;
-  const submitLabel = n === 1 ? "Submit Answer" : `Submit Answers (${answeredCount}/${n})`;
-  const submit = `<button type="button" class="btn primary" data-action="interview-submit" data-interview-id="${escAttr(p.id)}" ${d.submitting ? "disabled" : ""}>${d.submitting ? `<span class="spinner"></span> Submitting…` : submitLabel}</button>`;
-  let nav = "";
-  if (n > 1 && !viewAll) {
+  const resolvedCount = p.questions.filter((q) => questionResolved(d, q)).length;
+  const allResolved = n > 1 && resolvedCount === n;
+  const submitBtn = (label) =>
+    `<button type="button" class="btn primary" data-action="interview-submit" data-interview-id="${escAttr(p.id)}" ${d.submitting ? "disabled" : ""}>${d.submitting ? `<span class="spinner"></span> Submitting…` : label}</button>`;
+
+  let actions = "";
+  if (n === 1) {
+    const skip = `<button type="button" class="btn ghost small" data-action="interview-skip" data-interview-id="${escAttr(p.id)}">Skip</button>`;
+    actions = `<div class="interview-foot-actions">${skip}${submitBtn("Submit Answer")}</div>`;
+  } else if (viewAll) {
+    actions = allResolved
+      ? `<div class="interview-foot-actions">${submitBtn(answeredCount === 0 ? "Submit (All Skipped)" : `Submit Answers (${answeredCount}/${n})`)}</div>`
+      : `<div class="interview-foot-actions"><span class="muted small">${resolvedCount} of ${n} answered or skipped</span></div>`;
+  } else {
+    const curQ = p.questions[step];
+    const curSkipped = questionSkipped(d, curQ);
+    const skipBtn = `<button type="button" class="btn ghost small ${curSkipped ? "active" : ""}" data-action="interview-skip-question" data-interview-id="${escAttr(p.id)}" data-qid="${escAttr(curQ.id)}">${curSkipped ? "✓ Question skipped" : "Skip question"}</button>`;
     const back = step > 0 ? `<button type="button" class="btn small" data-action="interview-back" data-interview-id="${escAttr(p.id)}">← Back</button>` : "";
     const next =
       step < n - 1
-        ? `<button type="button" class="btn small ${questionAnswered(d, p.questions[step]) ? "primary" : ""}" data-action="interview-next" data-interview-id="${escAttr(p.id)}">Next →</button>`
+        ? `<button type="button" class="btn small ${questionResolved(d, curQ) ? "primary" : ""}" data-action="interview-next" data-interview-id="${escAttr(p.id)}">Next →</button>`
         : "";
-    nav = `<div class="interview-nav">${back}${next}</div>`;
+    const nav = `<div class="interview-nav">${back}${next}</div>`;
+    const review =
+      step === n - 1 && !allResolved
+        ? `<button type="button" class="btn small" data-action="interview-jump-unresolved" data-interview-id="${escAttr(p.id)}">Review unanswered (${n - resolvedCount}) →</button>`
+        : "";
+    const submit = allResolved ? submitBtn(answeredCount === 0 ? "Submit (All Skipped)" : `Submit Answers (${answeredCount}/${n})`) : "";
+    actions = `<div class="interview-foot-actions">${skipBtn}${nav}${review}${submit}</div>`;
   }
-  return `<div class="interview-foot">${notesToggle}${notes}<div class="interview-foot-actions">${skip}${nav}${submit}</div></div>`;
+  return `<div class="interview-foot">${notesToggle}${notes}${actions}</div>`;
 }
 
 function wireInterviewCard(host, p) {
@@ -5014,15 +5551,28 @@ function wireInterviewCard(host, p) {
       const qid = input.dataset.otherInput;
       const qd = d.byQ.get(qid);
       if (!qd) return;
+      const q = p.questions.find((x) => x.id === qid);
+      if (!q) return;
+      const wasResolved = questionResolved(d, q);
       qd.other = input.value;
       qd.useOther = true;
-      const q = p.questions.find((x) => x.id === qid);
-      if (q && !q.multi_select) qd.selected.clear();
+      if (qd.other.trim() !== "") qd.skipped = false;
+      if (!q.multi_select) qd.selected.clear();
       const row = input.closest(".interview-option");
       if (row) {
         row.classList.add("selected");
         const ind = row.querySelector(".opt-indicator");
-        if (ind) ind.textContent = q && q.multi_select ? "☑" : "◉";
+        if (ind) ind.textContent = q.multi_select ? "☑" : "◉";
+      }
+      if (questionResolved(d, q) !== wasResolved) {
+        const foot = host.querySelector(".interview-foot");
+        if (foot) {
+          const n = p.questions.length;
+          const step = Math.min(d.step, Math.max(0, n - 1));
+          const viewAll = n > 1 && d.viewAll;
+          const answeredCount = p.questions.filter((x) => questionAnswered(d, x)).length;
+          foot.outerHTML = renderInterviewFooter(p, d, step, n, viewAll, answeredCount);
+        }
       }
     });
   });
@@ -5067,6 +5617,7 @@ function handleInterviewOption(el) {
     qd.selected = new Set([opt]);
     qd.useOther = false;
   }
+  qd.skipped = false;
   updateInterviewCard(id);
 }
 
@@ -5116,6 +5667,56 @@ function handleInterviewNotesToggle(el) {
   updateInterviewCard(id);
 }
 
+function handleInterviewSkipQuestion(el) {
+  const id = el.dataset.interviewId;
+  const qid = el.dataset.qid;
+  const p = findPrompt(id);
+  if (!p) return;
+  const d = getInterviewDraft(p);
+  const qd = d.byQ.get(qid);
+  const q = p.questions.find((x) => x.id === qid);
+  if (!qd || !q) return;
+  const n = p.questions.length;
+  const viewAll = n > 1 && d.viewAll;
+  const wasAnswered = questionAnswered(d, q);
+
+  if (viewAll && !wasAnswered) {
+    qd.skipped = !qd.skipped;
+  } else {
+    qd.selected.clear();
+    qd.useOther = false;
+    qd.skipped = true;
+  }
+
+  if (n > 1 && !viewAll) {
+    const nextIdx = (from) => {
+      for (let i = from; i < n; i++) {
+        if (!questionResolved(d, p.questions[i])) return i;
+      }
+      return -1;
+    };
+    let target = nextIdx(d.step + 1);
+    if (target === -1) target = nextIdx(0);
+    if (target === -1) {
+      // All questions are now resolved: land on the last step where Submit is visible.
+      d.step = n - 1;
+    } else {
+      d.step = target;
+    }
+  }
+  updateInterviewCard(id);
+}
+
+function handleInterviewJumpUnresolved(el) {
+  const id = el.dataset.interviewId;
+  const p = findPrompt(id);
+  if (!p) return;
+  const d = getInterviewDraft(p);
+  const idx = p.questions.findIndex((q) => !questionResolved(d, q));
+  if (idx >= 0) d.step = idx;
+  updateInterviewCard(id);
+}
+
 async function submitInterview(id, opts = {}) {
   const bot = selectedBot();
   const pod = selectedPod();
@@ -5131,11 +5732,16 @@ async function submitInterview(id, opts = {}) {
   const answers = [];
   for (const q of p.questions) {
     const qd = d.byQ.get(q.id);
+    if (!qd) continue;
     const selected = [...qd.selected];
     const other = qd.useOther ? qd.other.trim() : "";
-    if (!selected.length && !other) continue;
-    answers.push({ question_id: q.id, header: q.header || "", question: q.question, selected, other });
+    if (selected.length || other) {
+      answers.push({ question_id: q.id, header: q.header || "", question: q.question, selected, other });
+    } else if (qd.skipped) {
+      answers.push({ question_id: q.id, header: q.header || "", question: q.question, selected: [], other: "", skipped: true });
+    }
   }
+  const allSkippedNoNotes = !opts.skipped && p.questions.length > 0 && answers.every((a) => a.skipped) && !d.notes.trim();
   d.submitting = true;
   updateInterviewCard(id);
   try {
@@ -5146,7 +5752,7 @@ async function submitInterview(id, opts = {}) {
         title: p.title || "",
         answers,
         notes: d.notes.trim(),
-        skipped: !!opts.skipped,
+        skipped: Boolean(opts.skipped || allSkippedNoNotes),
       },
     });
     toast(opts.skipped ? "Interview skipped" : "Answer submitted", "ok");
@@ -6712,8 +7318,20 @@ function openBotModal(existing, podId) {
       }
     </div>`;
 
+  const pod = state.pods.find((p) => p.id === podId) || null;
+  const podLocked = Boolean(pod && isPodLocked(pod));
+  const botSt = !isNew ? botStateOf(b).state || "sleeping" : "sleeping";
+  const botActive = !isNew ? isBotActive(b) : false;
+  const botTabs = [
+    ["general", "General"],
+    ["model", "Model"],
+    ["runtime", "Runtime"],
+    ["skills", "Skills"],
+    ...(!isNew ? [["schedules", "Schedules"]] : []),
+  ];
+
   const body = `
-    ${tabBar("bot-tab", [["general", "General"], ["model", "Model"], ["runtime", "Runtime"], ["skills", "Skills"]], "general")}
+    ${tabBar("bot-tab", botTabs, "general")}
     <form data-form="bot" data-bot-id="${escAttr(b.id || "")}" data-pod-id="${escAttr(podId || "")}">
       <div data-pane="general">
         <div class="field-row">
@@ -6721,9 +7339,8 @@ function openBotModal(existing, podId) {
           ${field("Display name", `<input type="text" name="display_name" id="bot-display-name-input" value="${escAttr(b.display_name || "")}" placeholder="Coder">`)}
         </div>
         ${field("Description (Pod Roster)", `<input type="text" name="description" value="${escAttr(b.description || "")}" placeholder="Writes and edits code in /workspace/projects">`)}
-        <div class="field-row triple">
+        <div class="field-row">
           ${field("Voice (Phonon TTS)", `<div style="display:flex; gap:6px; align-items:center"><select name="tts_voice" id="bot-tts-voice-select" style="flex:1">${renderVoiceOptions(b.tts_voice)}</select><button type="button" class="btn small" id="bot-tts-preview-btn" data-action="preview-bot-voice" ${!ttsServerEnabled() ? `disabled title="Phonon TTS is not configured on the server"` : `title="Hear a sample in this voice"`}>▶ Preview</button></div>`)}
-          ${field("Spoken summaries", `<label class="check-row" style="margin-top:4px"><input type="checkbox" name="tts_enabled" ${b.tts_enabled ? "checked" : ""}> <span class="name">Speak high-level summaries</span><span class="desc">Plays aloud even when this bot finishes in the background</span></label>`)}
           ${field("Avatar (TV shader)", `<select name="avatar_head" id="bot-avatar-head-select">${AVATAR_HEADS.map((h) => `<option value="${escAttr(h.id)}" ${h.id === avatarHead ? "selected" : ""}>${esc(h.label)}</option>`).join("")}</select>`, "Shader head shown on the TV set and beside this bot in the sidebar")}
         </div>
         ${goldeneyePanel}
@@ -6758,9 +7375,27 @@ function openBotModal(existing, podId) {
           <div id="bot-skill-list"><div class="muted small">Loading skills…</div></div>
         </div>
       </div>
-      <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:14px">
-        ${!isNew ? `<button type="button" class="btn danger" data-action="delete-bot" data-bot-id="${escAttr(b.id)}">Delete Bot</button>` : ""}
-        <button type="submit" class="btn primary">${isNew ? "Create Bot" : "Save Changes"}</button>
+      ${
+        !isNew
+          ? `<div data-pane="schedules" hidden>
+               <div class="muted small" style="margin:4px 0 10px">Recurring cron jobs and timers registered for this bot:</div>
+               <div id="bot-schedules-list"><div class="muted small">${podLocked ? "Unlock this Pod to view or manage schedules." : "Loading schedules…"}</div></div>
+             </div>`
+          : ""
+      }
+      <div style="display:flex; gap:8px; align-items:center; justify-content:space-between; flex-wrap:wrap; margin-top:14px">
+        ${
+          !isNew
+            ? `<div style="display:flex; gap:8px; flex-wrap:wrap">
+                 <button type="button" class="btn ghost" data-action="schedules" data-bot-id="${escAttr(b.id)}" ${podLocked ? "disabled" : ""}>Schedules</button>
+                 <button type="button" class="btn ghost" id="bot-modal-compact-btn" data-action="compact" data-bot-id="${escAttr(b.id)}" ${podLocked || botActive ? "disabled" : ""}>${botSt === "compacting" ? "Compacting…" : "Compact"}</button>
+               </div>`
+            : `<div></div>`
+        }
+        <div style="display:flex; gap:8px; margin-left:auto">
+          ${!isNew ? `<button type="button" class="btn danger" data-action="delete-bot" data-bot-id="${escAttr(b.id)}">Delete Bot</button>` : ""}
+          <button type="submit" class="btn primary">${isNew ? "Create Bot" : "Save Changes"}</button>
+        </div>
       </div>
     </form>`;
 
@@ -6847,6 +7482,9 @@ function openBotModal(existing, podId) {
         sel.innerHTML = renderVoiceOptions(current);
         sel.value = current;
       });
+      if (!isNew && !podLocked) {
+        void loadBotSchedulesPane(b.id, root);
+      }
       const listEl = root.querySelector("#bot-skill-list");
       try {
         const params = new URLSearchParams({ pod_id: podId });
@@ -6897,7 +7535,34 @@ function openGlobalSkills() {
   });
 }
 
-// --- Schedules modal --------------------------------------------------------
+// --- Schedules pane / modal -------------------------------------------------
+
+function renderSchedulesListHtml(botId, scheds) {
+  return `<div class="list">${(scheds || [])
+    .map(
+      (s) => `
+          <div class="list-item">
+            <div class="grow">
+              <div class="title">${esc(s.kind)} · <span class="mono">${esc(s.spec)}</span></div>
+              <div class="sub">${esc(s.prompt || "")}</div>
+              <div class="sub">next run: ${fmtDate(s.next_run_at)}${s.enabled ? "" : " (disabled)"}</div>
+            </div>
+            <button type="button" class="btn small danger" data-action="delete-schedule" data-bot-id="${escAttr(botId)}" data-schedule-id="${escAttr(s.id)}">Delete</button>
+          </div>`
+    )
+    .join("") || `<div class="muted small">No schedules.</div>`}</div>`;
+}
+
+async function loadBotSchedulesPane(botId, root) {
+  const host = (root || document).querySelector("#bot-schedules-list");
+  if (!host) return;
+  try {
+    const scheds = await api(`/api/bots/${botId}/schedules`);
+    host.innerHTML = renderSchedulesListHtml(botId, scheds);
+  } catch (e) {
+    host.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
+  }
+}
 
 async function openSchedules(botId) {
   openModal("Schedules", `<div class="muted small"><span class="spinner"></span> Loading…</div>`, {
@@ -6905,19 +7570,7 @@ async function openSchedules(botId) {
       const body = root.querySelector(".modal-body");
       try {
         const scheds = await api(`/api/bots/${botId}/schedules`);
-        body.innerHTML = `<div class="list">${(scheds || [])
-          .map(
-            (s) => `
-          <div class="list-item">
-            <div class="grow">
-              <div class="title">${esc(s.kind)} · <span class="mono">${esc(s.spec)}</span></div>
-              <div class="sub">${esc(s.prompt || "")}</div>
-              <div class="sub">next run: ${fmtDate(s.next_run_at)}${s.enabled ? "" : " (disabled)"}</div>
-            </div>
-            <button class="btn small danger" data-action="delete-schedule" data-bot-id="${escAttr(botId)}" data-schedule-id="${escAttr(s.id)}">Delete</button>
-          </div>`
-          )
-          .join("") || `<div class="muted small">No schedules.</div>`}</div>`;
+        body.innerHTML = renderSchedulesListHtml(botId, scheds);
       } catch (e) {
         body.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
       }
@@ -8955,6 +9608,11 @@ async function resumeHops(botId) {
   }
 }
 async function compactBot(botId) {
+  const modalBtn = $("#bot-modal-compact-btn");
+  if (modalBtn) {
+    modalBtn.disabled = true;
+    modalBtn.textContent = "Compacting…";
+  }
   toast("Compacting conversation…");
   try {
     const cp = await api(`/api/bots/${botId}/compact`, { method: "POST" });
@@ -8962,6 +9620,14 @@ async function compactBot(botId) {
     else toast("Nothing new to compact");
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    const btnNow = $("#bot-modal-compact-btn");
+    if (btnNow) {
+      const b = findBot(botId);
+      const pod = b ? findPodForBot(botId) : null;
+      btnNow.disabled = Boolean((pod && isPodLocked(pod)) || (b && isBotActive(b)));
+      btnNow.textContent = "Compact";
+    }
   }
 }
 async function resetVM(podId) {
@@ -9000,7 +9666,11 @@ async function deleteSchedule(id, botId) {
   try {
     await api(`/api/bots/${botId}/schedules/${id}`, { method: "DELETE" });
     toast("Schedule deleted", "ok");
-    openSchedules(botId);
+    if ($("#bot-schedules-list")) {
+      await loadBotSchedulesPane(botId, $("#modal-root"));
+    } else {
+      openSchedules(botId);
+    }
   } catch (e) {
     toast(e.message, "error");
   }
@@ -9160,7 +9830,7 @@ function collectBot(form) {
     context_window: parseInt(get("context_window") || "32768", 10) || 32768,
     default_cwd: get("default_cwd"),
     env: kvToObj(get("env")),
-    tts_enabled: Boolean(form.querySelector('[name="tts_enabled"]')?.checked),
+    tts_enabled: existing ? Boolean(existing.tts_enabled) : false,
     tts_voice: get("tts_voice") === "default" ? "" : get("tts_voice"),
     avatar_head: head,
     avatar_config: avatarConfig,
@@ -9436,8 +10106,12 @@ async function reloadAccountImageSettingsModalBody() {
     const hint = (cfg && cfg.api_key_hint) || "configured";
     const defBase = (cfg && cfg.default_base_url) || "https://api.openai.com/v1";
     const defModel = (cfg && cfg.default_model) || "gpt-image-1";
+    const savedModel = (cfg && cfg.image_model) || "";
+    const initialModelOpt = savedModel
+      ? `<option value="${escAttr(savedModel)}" selected>${esc(savedModel)}</option>`
+      : `<option value="">Enter API key to load models…</option>`;
     mb.innerHTML = `
-      <form data-form="account-image-settings" data-has-key="${hasKey ? "1" : "0"}">
+      <form data-form="account-image-settings" data-has-key="${hasKey ? "1" : "0"}" data-saved-model="${escAttr(savedModel)}">
         <div class="small muted" style="margin:0 0 12px; line-height:1.5">
           Configure an optional OpenAI-compatible image pipeline on your user account (<strong>${esc((cfg && cfg.user) || (state.me && state.me.user) || "account")}</strong>).
           Stored server-side at the account level — never exposed inside Pod container environment variables — and usable by any bot via <code>generate_image</code> as well as <strong>Goldeneye</strong> 3D character UV texture generation.
@@ -9454,9 +10128,9 @@ async function reloadAccountImageSettingsModalBody() {
             `Defaults to ${defBase}`
           )}
           ${field(
-            "Image model (optional)",
-            `<input type="text" name="image_model" value="${escAttr((cfg && cfg.image_model) || "")}" placeholder="${escAttr(defModel)}">`,
-            `Defaults to ${defModel} (e.g. gpt-image-1, dall-e-3)`
+            "Image model",
+            `<div style="display:flex; gap:6px; align-items:center"><select name="image_model" id="account-image-model-select" style="flex:1">${initialModelOpt}</select><button type="button" class="btn small" id="account-image-models-refresh" data-action="refresh-account-image-models" title="Fetch available image models">↻ Load</button></div>`,
+            `<span id="account-image-models-hint">${savedModel ? `Defaults to ${esc(savedModel)}` : `Defaults to ${esc(defModel)} (e.g. gpt-image-1, dall-e-3)`}</span>`
           )}
         </div>
         <div style="display:flex; align-items:center; gap:8px; justify-content:space-between; margin-top:16px; flex-wrap:wrap">
@@ -9468,8 +10142,93 @@ async function reloadAccountImageSettingsModalBody() {
           </div>
         </div>
       </form>`;
+    const form = mb.querySelector('form[data-form="account-image-settings"]');
+    if (form) {
+      let modelDebounce = 0;
+      const scheduleModels = () => {
+        clearTimeout(modelDebounce);
+        modelDebounce = setTimeout(() => void refreshAccountImageModels(form), 350);
+      };
+      form.querySelectorAll('[name="image_api_key"], [name="image_base_url"]').forEach((inp) => {
+        inp.addEventListener("input", scheduleModels);
+        inp.addEventListener("paste", scheduleModels);
+      });
+      const refreshBtn = form.querySelector('[data-action="refresh-account-image-models"]');
+      if (refreshBtn) refreshBtn.addEventListener("click", () => void refreshAccountImageModels(form, { manual: true }));
+      const cfgBase = (cfg && cfg.image_base_url) || "";
+      if (hasKey || (cfgBase && !/api\.openai\.com/i.test(cfgBase))) {
+        void refreshAccountImageModels(form);
+      }
+    }
   } catch (e) {
     mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+  }
+}
+
+let refreshAccountImageModelsSeq = 0;
+
+async function refreshAccountImageModels(form, opts = {}) {
+  if (!form) return;
+  const select = form.querySelector("#account-image-model-select");
+  const hint = form.querySelector("#account-image-models-hint");
+  const refreshBtn = form.querySelector("#account-image-models-refresh");
+  const baseURL = ((form.querySelector('[name="image_base_url"]') || {}).value || "").trim();
+  const typedKey = ((form.querySelector('[name="image_api_key"]') || {}).value || "").trim();
+  const hasSavedKey = form.dataset.hasKey === "1";
+  const effectiveIsOpenAI = !baseURL || /api\.openai\.com/i.test(baseURL);
+
+  if (effectiveIsOpenAI && !typedKey && !hasSavedKey) {
+    if (select) {
+      select.innerHTML = `<option value="">Enter an API key above to load models…</option>`;
+      select.disabled = true;
+    }
+    if (hint) hint.textContent = "Models load automatically once you paste your API key.";
+    return;
+  }
+
+  const reqId = ++refreshAccountImageModelsSeq;
+  if (hint) hint.textContent = "Loading available models…";
+  if (refreshBtn) refreshBtn.disabled = true;
+
+  try {
+    const reqBody = { image_base_url: baseURL };
+    if (typedKey) reqBody.image_api_key = typedKey;
+    const res = await api("/api/account/image-settings/models", { method: "POST", body: reqBody });
+    if (reqId !== refreshAccountImageModelsSeq) return;
+    if (Array.isArray(res && res.models) && res.models.length > 0) {
+      const prevVal = (select && select.value) || form.dataset.savedModel || "";
+      let selectedModel = res.recommended || res.models[0];
+      if (prevVal && res.models.includes(prevVal)) selectedModel = prevVal;
+      if (select) {
+        select.innerHTML = res.models
+          .map((m) => `<option value="${escAttr(m)}" ${m === selectedModel ? "selected" : ""}>${esc(m)}</option>`)
+          .join("");
+        select.disabled = false;
+      }
+      if (hint) {
+        if (prevVal && prevVal !== selectedModel) {
+          hint.textContent = `Model '${prevVal}' is not available on this key — auto-selected ${selectedModel} (${res.models.length} available)`;
+        } else {
+          hint.textContent = `${res.models.length} image model${res.models.length === 1 ? "" : "s"} available`;
+        }
+      }
+    } else {
+      throw new Error("No image models returned for this key.");
+    }
+  } catch (e) {
+    if (reqId !== refreshAccountImageModelsSeq) return;
+    if (hint) hint.textContent = e.message || String(e);
+    if (select) {
+      const prevVal = select.value || form.dataset.savedModel || "";
+      const fallback = ["dall-e-3", "gpt-image-1", "dall-e-2"];
+      if (prevVal && !fallback.includes(prevVal)) fallback.push(prevVal);
+      select.innerHTML = fallback
+        .map((m) => `<option value="${escAttr(m)}" ${m === prevVal ? "selected" : ""}>${esc(m)}</option>`)
+        .join("");
+      select.disabled = false;
+    }
+  } finally {
+    if (reqId === refreshAccountImageModelsSeq && refreshBtn) refreshBtn.disabled = false;
   }
 }
 
@@ -9563,6 +10322,7 @@ async function refreshLogs() {
     const list = await api("/api/logs");
     if (Array.isArray(list)) {
       state.logs = list;
+      if ($("#logs-modal-list")) markAllErrorLogsRead();
       renderHeader();
     }
   } catch {
@@ -9571,9 +10331,11 @@ async function refreshLogs() {
 }
 
 async function openLogsModal() {
-  state.unreadErrors = 0;
+  markAllErrorLogsRead();
   renderHeader();
   await refreshLogs();
+  markAllErrorLogsRead();
+  renderHeader();
   const body = `
     <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:12px">
       <div class="muted small">Recent Control Plane, LLM, Sandbox, and Tool diagnostics (live via SSE).</div>
@@ -9614,6 +10376,7 @@ function getWsState(podId) {
       openDirs: new Set(loadPersistedOpenDirsForPod(podId)), // Set<string>
       loadingDirs: new Set(), // in-flight folder fetches
       dirErrors: new Map(), // dirPath -> error message
+      dirPath: "", // active directory gallery in the viewer (mutually exclusive with filePath)
       filePath: "", // "" = tree-only quickbar; non-empty = active file in viewer
       file: null,
       fileLoading: false,
@@ -9629,9 +10392,28 @@ function getWsState(podId) {
       pendingTarget: null,
       _revealPath: null,
       uploadStatus: null, // { active, text } while a drag-in/upload is running
+      gallerySort: storageGet("ratchet.wsGallerySort") || "name",
+      galleryOrder: storageGet("ratchet.wsGalleryOrder") || "asc",
+      galleryZoom: clampWorkspaceGalleryZoom(parseInt(storageGet("ratchet.wsGalleryZoom"), 10) || 168),
     });
   }
   return state.workspaceByPod.get(podId);
+}
+
+function clampWorkspaceGalleryZoom(n) {
+  const v = parseInt(n, 10);
+  if (!Number.isFinite(v)) return 168;
+  return Math.min(340, Math.max(96, v));
+}
+
+function persistWorkspaceGalleryPrefs(ws) {
+  storageSet("ratchet.wsGallerySort", ws.gallerySort || "name");
+  storageSet("ratchet.wsGalleryOrder", ws.galleryOrder || "asc");
+  storageSet("ratchet.wsGalleryZoom", String(clampWorkspaceGalleryZoom(ws.galleryZoom)));
+}
+
+function hasWorkspaceViewerOpen(ws) {
+  return Boolean(ws && ((ws.filePath && (ws.file || ws.fileLoading || ws.fileError)) || ws.dirPath));
 }
 
 // Directory that contains `p` (used for ancestor expansion and relative links).
@@ -9876,7 +10658,7 @@ function renderWsTopSwitcher(pod) {
 // how the tree rail + viewer columns share the pane's width.
 function applyWorkspacePaneClasses(pane, pod, ws) {
   const breakpoint = workspaceBreakpoint();
-  const hasFile = Boolean(ws && ws.filePath && (ws.file || ws.fileLoading || ws.fileError));
+  const hasFile = hasWorkspaceViewerOpen(ws);
   const treeVisible = !hasFile || breakpoint === "wide" || breakpoint === "narrow" || Boolean(ws && ws.showTreeInCompactViewer);
   pane.dataset.breakpoint = breakpoint;
   pane.classList.toggle("has-file", hasFile);
@@ -9908,7 +10690,7 @@ function renderWsViewPill() {
 }
 
 function renderViewerBreadcrumb(ws) {
-  const path = ws.filePath || "/workspace";
+  const path = ws.filePath || ws.dirPath || "/workspace";
   const segs = String(path).split("/").filter(Boolean);
   let acc = "";
   let html = `<button type="button" class="ws-crumb ws-root" data-action="ws-open-dir" data-path="/workspace" draggable="true" data-ws-drag-path="/workspace" data-ws-drag-kind="dir" title="Workspace root">📂</button>`;
@@ -9917,7 +10699,7 @@ function renderViewerBreadcrumb(ws) {
     acc += "/" + seg;
     const isLast = i === segs.length - 1;
     if (i > 0) html += `<span class="ws-crumb-sep">/</span>`;
-    if (isLast) html += `<span class="ws-crumb current" draggable="true" data-ws-drag-path="${escAttr(path)}" data-ws-drag-kind="file">${esc(seg)}</span>`;
+    if (isLast) html += `<span class="ws-crumb current" draggable="true" data-ws-drag-path="${escAttr(path)}" data-ws-drag-kind="${ws.dirPath ? "dir" : "file"}">${esc(seg)}</span>`;
     else html += `<button type="button" class="ws-crumb" data-action="ws-open-dir" data-path="${escAttr(acc)}" draggable="true" data-ws-drag-path="${escAttr(acc)}" data-ws-drag-kind="dir">${esc(seg)}</button>`;
   }
   return html;
@@ -9964,7 +10746,7 @@ function renderTreeChildren(ws, dirPath, depth, rows) {
           ? `<span class="ws-tree-empty-tag">(empty)</span>`
           : "";
       rows.push(
-        `<button type="button" class="ws-tree-row ws-tree-dir ${open ? "open" : ""} ${isEmpty ? "is-empty" : ""}" data-action="ws-toggle-dir" data-path="${escAttr(ent.path)}" draggable="true" data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="dir" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev">${chev}</span><span class="ws-tree-icon">${open ? "📂" : "📁"}</span><span class="ws-tree-name">${esc(ent.name)}</span>${rightSlot}</button>`
+        `<button type="button" class="ws-tree-row ws-tree-dir ${open ? "open" : ""} ${isEmpty ? "is-empty" : ""} ${ws.dirPath === ent.path ? "active" : ""}" data-action="ws-toggle-dir" data-path="${escAttr(ent.path)}" draggable="true" data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="dir" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev">${chev}</span><span class="ws-tree-icon">${open ? "📂" : "📁"}</span><span class="ws-tree-name">${esc(ent.name)}</span>${rightSlot}</button>`
       );
       if (open) {
         if (ws.dirErrors.has(ent.path)) {
@@ -9988,7 +10770,7 @@ function renderWorkspaceTreeHeader(pod, ws) {
       <div class="ws-tree-title-row">
         <div class="ws-tree-title">
           <span class="ws-tree-title-icon">📂</span>
-          <span class="ws-tree-title-text" draggable="true" data-ws-drag-path="/workspace" data-ws-drag-kind="dir" title="Drag into chat to reference /workspace">/workspace</span>
+          <span class="ws-tree-title-text" data-action="ws-open-dir" data-path="/workspace" draggable="true" data-ws-drag-path="/workspace" data-ws-drag-kind="dir" title="Drag into chat to reference /workspace">/workspace</span>
           <button type="button" class="icon-btn ws-collapse-all" data-action="ws-collapse-all" title="Collapse all folders">⊟</button>
         </div>
         <div class="ws-tree-actions">
@@ -10105,6 +10887,164 @@ function renderViewerHeader(ws, pod) {
     </div>`;
 }
 
+function fileExtForSort(name) {
+  const n = String(name || "");
+  const i = n.lastIndexOf(".");
+  return i > 0 ? n.slice(i + 1).toLowerCase() : "";
+}
+
+function fileExtLabel(name) {
+  const n = String(name || "");
+  const i = n.lastIndexOf(".");
+  if (i <= 0 || i === n.length - 1) return "";
+  const ext = n.slice(i + 1).toUpperCase();
+  return ext.length > 6 ? ext.slice(0, 6) : ext;
+}
+
+function sortGalleryEntries(list, sortBy, order) {
+  const dir = order === "desc" ? -1 : 1;
+  const cmp = (a, b) => {
+    if (sortBy === "modified") {
+      const am = Date.parse(a.mod_time || "") || 0;
+      const bm = Date.parse(b.mod_time || "") || 0;
+      if (am !== bm) return (am - bm) * dir;
+    } else if (sortBy === "size") {
+      const as = Number(a.size) || 0;
+      const bs = Number(b.size) || 0;
+      if (as !== bs) return (as - bs) * dir;
+    } else if (sortBy === "type") {
+      const ae = fileExtForSort(a.name);
+      const be = fileExtForSort(b.name);
+      const c = ae.localeCompare(be, undefined, { sensitivity: "base" });
+      if (c !== 0) return c * dir;
+    }
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) * dir;
+  };
+  return [...list].sort(cmp);
+}
+
+function renderDirectoryViewerHeader(ws, pod, entries) {
+  const nFolders = entries.filter((e) => e.is_dir).length;
+  const nImages = entries.filter((e) => !e.is_dir && /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i.test(e.name)).length;
+  const nFiles = entries.length - nFolders - nImages;
+  const summary =
+    entries.length === 0
+      ? "Empty folder"
+      : `${nFolders} folder${nFolders === 1 ? "" : "s"} · ${nImages} image${nImages === 1 ? "" : "s"} · ${nFiles} file${nFiles === 1 ? "" : "s"}`;
+  const sort = ws.gallerySort || "name";
+  const order = ws.galleryOrder || "asc";
+  const zoom = ws.galleryZoom;
+  const breakpoint = workspaceBreakpoint();
+  const treeToggle =
+    breakpoint === "medium" || breakpoint === "phone"
+      ? `<button type="button" class="btn small ghost" data-action="ws-toggle-tree" title="${breakpoint === "phone" ? "Back to tree" : "Toggle tree"}">${breakpoint === "phone" ? "← Tree" : "🌲 Tree"}</button>`
+      : "";
+  return `
+    <div class="ws-viewer-header">
+      <div class="ws-viewer-breadcrumb">
+        <span class="ws-file-icon">📂</span>
+        <div class="ws-crumbs">${renderViewerBreadcrumb(ws)}</div>
+      </div>
+      <div class="ws-file-toolbar ws-dir-toolbar">
+        <span class="ws-dir-summary">${esc(summary)}</span>
+        <select class="ws-gallery-sort-select" data-action="ws-gallery-sort" aria-label="Sort directory items">
+          <option value="name" ${sort === "name" ? "selected" : ""}>Name</option>
+          <option value="modified" ${sort === "modified" ? "selected" : ""}>Modified</option>
+          <option value="size" ${sort === "size" ? "selected" : ""}>Size</option>
+          <option value="type" ${sort === "type" ? "selected" : ""}>Type</option>
+        </select>
+        <button type="button" class="btn small ghost ws-gallery-order-btn" data-action="ws-gallery-order" title="Toggle sort direction">${order === "asc" ? "↑ Asc" : "↓ Desc"}</button>
+        <div class="ws-gallery-zoom-wrap" title="Gallery thumbnail zoom">
+          <button type="button" class="icon-btn ws-zoom-step" data-action="ws-gallery-zoom-step" data-delta="-32" aria-label="Smaller thumbnails">−</button>
+          <input type="range" class="ws-gallery-zoom-slider" min="96" max="340" step="8" value="${zoom}" aria-label="Gallery zoom" />
+          <button type="button" class="icon-btn ws-zoom-step" data-action="ws-gallery-zoom-step" data-delta="32" aria-label="Larger thumbnails">+</button>
+        </div>
+        <span class="ws-file-toolbar-spacer"></span>
+        ${treeToggle}
+        <button type="button" class="btn small ghost" data-action="ws-close-file" title="Close directory preview">×</button>
+      </div>
+    </div>`;
+}
+
+function renderGalleryImageCard(pod, ent) {
+  const rawUrl = `/api/pods/${encodeURIComponent(pod.id)}/files?path=${encodeURIComponent(ent.path)}`;
+  const dl = rawUrl + "&download=1";
+  return `
+    <div class="ws-gallery-card is-image" draggable="true" data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="file">
+      <div class="ws-gallery-stage" data-action="ws-open-file" data-path="${escAttr(ent.path)}" title="${escAttr(ent.name)}">
+        <img class="ws-gallery-img" loading="lazy" src="${escAttr(rawUrl)}" alt="${escAttr(ent.name)}" />
+        <span class="ws-gallery-overlay">
+          <button type="button" class="ws-gallery-act" data-action="zoom-image" data-src="${escAttr(rawUrl)}" title="Lightbox zoom">🔍</button>
+          <button type="button" class="ws-gallery-act" data-action="annotate-image" data-src="${escAttr(rawUrl)}" title="Annotate in Draw Studio">✏️</button>
+          <a class="ws-gallery-act" data-action="ws-download" href="${escAttr(dl)}" download="${escAttr(ent.name)}" title="Download ${escAttr(ent.name)}">⬇</a>
+        </span>
+      </div>
+      <div class="ws-gallery-caption">
+        <span class="ws-gallery-name" title="${escAttr(ent.name)}">${esc(ent.name)}</span>
+        <span class="ws-gallery-meta">${fmtBytes(ent.size)}${ent.mod_time ? " · " + fmtShortWhen(ent.mod_time) : ""}</span>
+      </div>
+    </div>`;
+}
+
+function renderGalleryDirCard(ws, ent) {
+  const known = ws.dirEntries.get(ent.path);
+  const badge = known ? (known.length === 0 ? "(empty)" : `${known.length} items`) : ent.empty ? "(empty)" : "";
+  return `
+    <div class="ws-gallery-card is-dir" data-action="ws-open-dir" data-path="${escAttr(ent.path)}" draggable="true" data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="dir">
+      <div class="ws-gallery-thumb is-folder">📁</div>
+      <div class="ws-gallery-caption">
+        <span class="ws-gallery-name" title="${escAttr(ent.name)}">${esc(ent.name)}${badge ? ` <span class="ws-gallery-badge">${esc(badge)}</span>` : ""}</span>
+        <span class="ws-gallery-meta">${ent.mod_time ? fmtShortWhen(ent.mod_time) : ""}</span>
+      </div>
+    </div>`;
+}
+
+function renderGalleryFileCard(ent) {
+  const ext = fileExtLabel(ent.name);
+  return `
+    <div class="ws-gallery-card is-file" data-action="ws-open-file" data-path="${escAttr(ent.path)}" draggable="true" data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="file">
+      <div class="ws-gallery-thumb is-file">${fileIcon(ent.name)}${ext ? `<span class="ws-gallery-ext">${esc(ext)}</span>` : ""}</div>
+      <div class="ws-gallery-caption">
+        <span class="ws-gallery-name" title="${escAttr(ent.name)}">${esc(ent.name)}</span>
+        <span class="ws-gallery-meta">${fmtBytes(ent.size)}</span>
+      </div>
+    </div>`;
+}
+
+function renderDirectoryViewer(pod, ws) {
+  const entries = ws.dirEntries.get(ws.dirPath) || [];
+  const header = renderDirectoryViewerHeader(ws, pod, entries);
+  if (ws.loadingDirs.has(ws.dirPath) || (!ws.dirEntries.has(ws.dirPath) && ws.hydratingTree)) {
+    return header + `<div class="ws-body"><div class="ws-loading"><span class="spinner"></span> Loading…</div></div>`;
+  }
+  if (ws.dirErrors.has(ws.dirPath)) {
+    return header + `<div class="ws-body"><div class="ws-error">${esc(ws.dirErrors.get(ws.dirPath))}</div></div>`;
+  }
+  const sort = ws.gallerySort || "name";
+  const order = ws.galleryOrder || "asc";
+  const zoom = ws.galleryZoom;
+  const images = entries.filter((e) => !e.is_dir && /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i.test(e.name));
+  const others = entries.filter((e) => e.is_dir || !/\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i.test(e.name));
+  const sortedImages = sortGalleryEntries(images, sort, order);
+  const folders = sortGalleryEntries(others.filter((e) => e.is_dir), sort, order);
+  const files = sortGalleryEntries(others.filter((e) => !e.is_dir), sort, order);
+
+  let body = "";
+  if (entries.length === 0) {
+    body = `<div class="ws-dir-empty">📂 This folder is empty — drag files here to upload</div>`;
+  } else {
+    if (sortedImages.length) {
+      const headCls = folders.length || files.length ? "" : " subtle";
+      body += `<div class="ws-gallery-section-head${headCls}">Images (${sortedImages.length})</div>`;
+      body += `<div class="ws-image-gallery-grid">${sortedImages.map((ent) => renderGalleryImageCard(pod, ent)).join("")}</div>`;
+    }
+    if (folders.length || files.length) {
+      body += `<div class="ws-items-gallery-grid">${folders.map((ent) => renderGalleryDirCard(ws, ent)).join("")}${files.map((ent) => renderGalleryFileCard(ent)).join("")}</div>`;
+    }
+  }
+  return header + `<div class="ws-body"><div class="ws-dir-gallery-scroll" style="--ws-thumb-size:${zoom}px">${body}</div></div>`;
+}
+
 function renderViewerContent(pod, ws) {
   if (ws.locked || isPodLocked(pod)) {
     return `
@@ -10114,6 +11054,7 @@ function renderViewerContent(pod, ws) {
         <button type="button" class="btn primary" data-action="open-unlock-pod" data-pod-id="${escAttr(pod.id)}">🔓 Unlock Pod</button>
       </div>`;
   }
+  if (!ws.filePath && ws.dirPath) return renderDirectoryViewer(pod, ws);
   const header = renderViewerHeader(ws, pod);
   if (ws.fileLoading) {
     return header + `<div class="ws-body"><div class="ws-loading"><span class="spinner"></span> Loading…</div></div>`;
@@ -10150,6 +11091,7 @@ function wsSignature(pod, ws) {
     ws.hydratedTree ? 1 : 0,
     ws.hydratingTree ? 1 : 0,
     ws.rootError,
+    ws.dirPath,
     ws.filePath,
     ws.fileLoading ? 1 : 0,
     ws.fileError,
@@ -10157,12 +11099,15 @@ function wsSignature(pod, ws) {
     ws.startLine,
     ws.endLine,
     ws.showTreeInCompactViewer ? 1 : 0,
+    ws.gallerySort,
+    ws.galleryOrder,
+    ws.galleryZoom,
     JSON.stringify([...ws.openDirs].sort()),
     JSON.stringify([...ws.loadingDirs].sort()),
   ];
   for (const k of [...ws.dirEntries.keys()].sort()) {
     parts.push(
-      k + ":" + (ws.dirEntries.get(k) || []).map((e) => (e.is_dir ? (e.empty ? "de" : "d") : "f") + e.name + ":" + e.size).join(",")
+      k + ":" + (ws.dirEntries.get(k) || []).map((e) => (e.is_dir ? (e.empty ? "de" : "d") : "f") + e.name + ":" + e.size + ":" + (e.mod_time || "")).join(",")
     );
   }
   for (const k of [...ws.dirErrors.keys()].sort()) {
@@ -10196,7 +11141,7 @@ function renderWorkspacePane(pod, ws) {
   const host = pane.querySelector("#ws-files-host");
   if (!host) return;
   const lockedNow = Boolean(ws.locked || isPodLocked(pod));
-  const hasFile = Boolean(ws.filePath && (ws.file || ws.fileLoading || ws.fileError));
+  const hasViewer = hasWorkspaceViewerOpen(ws);
 
   // Preserve the tree + viewer scroll positions across a full rebuild.
   const oldTreeScroll = host.querySelector(".ws-tree-scroll");
@@ -10215,7 +11160,7 @@ function renderWorkspacePane(pod, ws) {
       ${renderWorkspaceUploadStatus(ws)}
       <div class="ws-tree-scroll">${renderWorkspaceTreeRows(ws, pod)}</div>
     </div>
-    ${hasFile ? `<div class="ws-viewer-col">${renderViewerContent(pod, ws)}</div>` : ""}`;
+    ${hasViewer ? `<div class="ws-viewer-col">${renderViewerContent(pod, ws)}</div>` : ""}`;
 
   const treeScroll = host.querySelector(".ws-tree-scroll");
   if (treeScroll) treeScroll.scrollTop = treeScrollTop;
@@ -10311,6 +11256,10 @@ function renderWorkspaceViewerIfVisible(podId) {
 // locked/root error that must also propagate to the open File Viewer.
 function renderWorkspaceAfterMutation(podId) {
   const ws = getWsState(podId);
+  if (ws.dirPath) {
+    renderWorkspacePaneIfVisible(podId);
+    return;
+  }
   if (ws.locked || ws.rootError) renderWorkspacePaneIfVisible(podId);
   else renderWorkspaceTreeIfVisible(podId);
 }
@@ -10368,6 +11317,7 @@ function setWorkspaceView(view, opts = {}) {
 }
 
 function closeWorkspaceFile(ws) {
+  ws.dirPath = "";
   ws.filePath = "";
   ws.file = null;
   ws.fileLoading = false;
@@ -10407,13 +11357,42 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
   for (const d of dirs) void ensureWorkspaceDir(podId, d);
 
   ws._revealPath = p;
+  applyWorkspaceLayout();
   if (isDir) {
     closeWorkspaceFile(ws);
+    ws.dirPath = p;
+    if (!ws.dirEntries.has(p)) void ensureWorkspaceDir(podId, p);
     renderWorkspacePaneIfVisible(podId);
   } else {
     loadWorkspaceFile(podId, p, { startLine: opts.startLine || 0, endLine: opts.endLine || opts.startLine || 0 });
   }
+  if (selectedBot()) updateThreadHead(selectedBot());
+}
+
+function openWorkspaceDirectory(podId, dirPath) {
+  if (!podId) return;
+  const normalized = normalizeWorkspaceDirPath(dirPath || "/workspace");
+  if (isNarrowWorkspace()) {
+    state.mobileActivePane = "files";
+    state.unreadShownFile = false;
+  } else {
+    state.workspaceView = "files";
+    persistWorkspaceView();
+  }
+  const ws = getWsState(podId);
+  closeWorkspaceFile(ws);
+  ws.dirPath = normalized;
+  const dirs = [];
+  let cur = parentDir(normalized);
+  while (cur && cur !== "/workspace") {
+    dirs.push(cur);
+    cur = parentDir(cur);
+  }
+  for (const d of dirs) ws.openDirs.add(d);
+  persistOpenDirsForPod(podId, ws.openDirs);
+  if (!ws.dirEntries.has(normalized)) void ensureWorkspaceDir(podId, normalized);
   applyWorkspaceLayout();
+  renderWorkspacePaneIfVisible(podId);
   if (selectedBot()) updateThreadHead(selectedBot());
 }
 
@@ -10530,6 +11509,7 @@ function collapseAllWorkspaceFolders(podId) {
 async function loadWorkspaceFile(podId, filePath, opts = {}) {
   const pod = state.pods.find((x) => x.id === podId);
   const ws = getWsState(podId);
+  ws.dirPath = "";
   ws.filePath = filePath;
   ws.startLine = opts.startLine || 0;
   ws.endLine = opts.endLine || 0;
@@ -10614,6 +11594,7 @@ function resolveWorkspaceUploadTargetDir(e, ws) {
     if (fileEl && fileEl.dataset.path) return parentDir(fileEl.dataset.path);
     const viewerCol = t.closest(".ws-viewer-col");
     if (viewerCol && ws && ws.filePath) return parentDir(ws.filePath);
+    if (viewerCol && ws && ws.dirPath) return ws.dirPath;
   }
   return "/workspace";
 }
@@ -11962,16 +12943,21 @@ function handleBotUpdated(ev) {
   if (!botId) return;
   const bot = findBot(botId);
   if (!bot) return;
-  for (const key of ["tts_enabled", "tts_voice", "display_name", "name", "description", "latest_reply_seq"]) {
+  for (const key of ["tts_enabled", "tts_voice", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq"]) {
     if (payload[key] !== undefined) bot[key] = payload[key];
   }
   renderSidebar();
-  if (botId === state.selectedBotId) {
-    const pod = findPodForBot(botId);
-    updateComposerSettingsMenu();
-    updateThreadHead(bot);
-    updateThreadBanner(bot, pod);
-    updateThreadTimeline(bot, pod, { scroll: "keep" });
+  const sel = selectedBot();
+  if (sel) {
+    const pod = findPodForBot(sel.id);
+    if (botId === sel.id) {
+      updateComposerSettingsMenu();
+      updateThreadHead(sel);
+      updateThreadBanner(sel, pod);
+      updateThreadTimeline(sel, pod, { scroll: "keep" });
+    } else if (document.querySelector(`.msg.bot-inbound[data-sender-bot-id="${CSS.escape(botId)}"]`)) {
+      updateThreadTimeline(sel, pod, { scroll: "keep" });
+    }
   }
 }
 
@@ -12057,17 +13043,19 @@ function handleCheckpointCreated(ev) {
 function handleLogEntry(ev) {
   const entry = ev.payload;
   if (!entry) return;
-  if (!state.logs.some((l) => l.id === entry.id)) {
+  if (!state.logs.some((l) => l.id === entry.id && l.time === entry.time)) {
     state.logs.unshift(entry);
     if (state.logs.length > 200) state.logs.length = 200;
   }
-  if (entry.level === "error" || entry.level === "warn") {
-    state.unreadErrors += 1;
+  const listEl = $("#logs-modal-list");
+  if (listEl) {
+    markAllErrorLogsRead();
+    listEl.innerHTML = renderLogItems();
+  } else if (entry.level === "error" || entry.level === "warn") {
+    if (entry.level === "error") state.unreadErrors += 1;
     toast(`${entry.source || "error"}: ${entry.message}`, "error");
   }
   renderHeader();
-  const listEl = $("#logs-modal-list");
-  if (listEl) listEl.innerHTML = renderLogItems();
 }
 
 // ---------------------------------------------------------------------------
@@ -12203,7 +13191,10 @@ document.addEventListener("click", (e) => {
     }
     case "ws-toggle-dir": {
       const pod = selectedPod();
-      if (pod) void toggleWorkspaceFolder(pod.id, el.dataset.path || "");
+      if (pod) {
+        void toggleWorkspaceFolder(pod.id, el.dataset.path || "");
+        openWorkspaceDirectory(pod.id, el.dataset.path || "");
+      }
       break;
     }
     case "ws-collapse-all": {
@@ -12244,6 +13235,7 @@ document.addEventListener("click", (e) => {
         ws.hydratedTree = false;
         void hydrateWorkspaceTree(pod.id, { force: true });
         if (ws.filePath) loadWorkspaceFile(pod.id, ws.filePath, { startLine: ws.startLine, endLine: ws.endLine, mdView: ws.mdView });
+        if (ws.dirPath) void ensureWorkspaceDir(pod.id, ws.dirPath);
       }
       break;
     }
@@ -12324,6 +13316,28 @@ document.addEventListener("click", (e) => {
     case "ws-open-image":
       openImageLightbox(el.dataset.src);
       break;
+    case "ws-gallery-order": {
+      const pod = selectedPod();
+      const ws = pod && getWsState(pod.id);
+      if (!ws) break;
+      ws.galleryOrder = ws.galleryOrder === "asc" ? "desc" : "asc";
+      persistWorkspaceGalleryPrefs(ws);
+      renderWorkspaceViewerIfVisible(pod.id);
+      break;
+    }
+    case "ws-gallery-zoom-step": {
+      const pod = selectedPod();
+      const ws = pod && getWsState(pod.id);
+      if (!ws) break;
+      const delta = parseInt(el.dataset.delta, 10) || 0;
+      ws.galleryZoom = clampWorkspaceGalleryZoom((ws.galleryZoom || 168) + delta);
+      persistWorkspaceGalleryPrefs(ws);
+      const scroll = document.querySelector(".ws-dir-gallery-scroll");
+      if (scroll) scroll.style.setProperty("--ws-thumb-size", ws.galleryZoom + "px");
+      const slider = document.querySelector(".ws-gallery-zoom-slider");
+      if (slider) slider.value = String(ws.galleryZoom);
+      break;
+    }
     case "toggle-user-menu":
       toggleUserMenu();
       break;
@@ -12473,9 +13487,19 @@ document.addEventListener("click", (e) => {
       if (b) openBotModal(b, b.pod_id);
       break;
     }
-    case "schedules":
-      openSchedules(el.dataset.botId);
+    case "schedules": {
+      const botId = el.dataset.botId;
+      const modalRoot = $("#modal-root");
+      const botForm = modalRoot && modalRoot.querySelector('form[data-form="bot"]');
+      const tabBtn = modalRoot && modalRoot.querySelector('.tab[data-tab="schedules"]');
+      if (botForm && botForm.dataset.botId === botId && tabBtn) {
+        switchTab(tabBtn);
+        void loadBotSchedulesPane(botId, modalRoot);
+      } else {
+        openSchedules(botId);
+      }
       break;
+    }
     case "compact":
       compactBot(el.dataset.botId);
       break;
@@ -12513,9 +13537,8 @@ document.addEventListener("click", (e) => {
       break;
     }
     case "toggle-activity-tall": {
-      const key = el.dataset.key;
-      if (state.tallGroups.has(key)) state.tallGroups.delete(key);
-      else state.tallGroups.add(key);
+      state.tallDrawers = !state.tallDrawers;
+      persistTallDrawers();
       const bot = selectedBot();
       if (bot) updateThreadTimeline(bot, selectedPod());
       break;
@@ -12781,6 +13804,12 @@ document.addEventListener("click", (e) => {
     case "interview-skip":
       submitInterview(el.dataset.interviewId, { skipped: true });
       break;
+    case "interview-skip-question":
+      handleInterviewSkipQuestion(el);
+      break;
+    case "interview-jump-unresolved":
+      handleInterviewJumpUnresolved(el);
+      break;
     case "interview-submit":
       submitInterview(el.dataset.interviewId);
       break;
@@ -12840,6 +13869,35 @@ document.addEventListener("submit", (e) => {
   if (!form) return;
   e.preventDefault();
   handleFormSubmit(form);
+});
+
+// Delegated gallery sort select (keeps the select's own change event simple).
+document.addEventListener("change", (e) => {
+  const sel = e.target.closest(".ws-gallery-sort-select");
+  if (!sel) return;
+  const pod = selectedPod();
+  const ws = pod && getWsState(pod.id);
+  if (!ws) return;
+  const sortBy = sel.value;
+  ws.gallerySort = sortBy;
+  if (sortBy === "modified" || sortBy === "size") ws.galleryOrder = "desc";
+  else if (sortBy === "name" || sortBy === "type") ws.galleryOrder = "asc";
+  persistWorkspaceGalleryPrefs(ws);
+  renderWorkspaceViewerIfVisible(pod.id);
+});
+
+// Delegated gallery zoom slider (live CSS var update — zero image flicker).
+document.addEventListener("input", (e) => {
+  const slider = e.target.closest(".ws-gallery-zoom-slider");
+  if (!slider) return;
+  const pod = selectedPod();
+  const ws = pod && getWsState(pod.id);
+  if (!ws) return;
+  const val = clampWorkspaceGalleryZoom(parseInt(slider.value, 10));
+  ws.galleryZoom = val;
+  persistWorkspaceGalleryPrefs(ws);
+  const scroll = document.querySelector(".ws-dir-gallery-scroll");
+  if (scroll) scroll.style.setProperty("--ws-thumb-size", val + "px");
 });
 
 document.addEventListener("keydown", (e) => {
@@ -13014,6 +14072,7 @@ async function init() {
   wireWorkspaceDragDrop();
   configureMarkdown();
   configureMermaid();
+  initPrimaryAudioCoordinator();
 
   // Clear unread for the selected bot when the tab becomes visible again.
   document.addEventListener("visibilitychange", () => {

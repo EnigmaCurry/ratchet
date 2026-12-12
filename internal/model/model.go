@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -69,6 +71,29 @@ const (
 	EventSystemNotice      = "system_notice"
 	EventErrorNotice       = "error_notice"
 )
+
+// FormatBotMessagePrompt prepends an explicit peer-bot attribution header to an
+// inbound EventBotMessage when constructing LLM ChatMessages (where OpenAI wire
+// roles only offer "user") so the receiving model never confuses another bot's
+// message with the human user. The persisted SQLite Content remains untouched.
+func FormatBotMessagePrompt(sender, senderPodSlug string, crossPod bool, rawContent string) string {
+	who := strings.TrimSpace(sender)
+	if who == "" {
+		who = "peer-bot"
+	}
+	podSlug := strings.TrimSpace(senderPodSlug)
+	if crossPod && podSlug != "" {
+		addr := podSlug + "/" + who
+		return fmt.Sprintf(
+			"[Peer Bot Message from bot %q in pod %q — sent by another bot, NOT the human user. Never confuse or address this sender as the human user; to reply to this bot, call send_bot_message with to_bot=%q.]\n%s",
+			addr, podSlug, addr, rawContent,
+		)
+	}
+	return fmt.Sprintf(
+		"[Peer Bot Message from sibling bot %q — sent by another bot in this Pod, NOT the human user. Never confuse or address this sender as the human user; to reply to this bot, call send_bot_message with to_bot=%q.]\n%s",
+		who, who, rawContent,
+	)
+}
 
 // Mailbox event statuses.
 const (

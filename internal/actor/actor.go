@@ -46,6 +46,9 @@ Rules:
   the Docker CLI.
 - Delegate work to sibling bots in your Pod with send_bot_message. Never claim
   you performed work you did not perform.
+- Inbound turns carry an <event type="..." from="..."> envelope identifying who sent the message:
+  * <event type="user_message" ...> was typed by the human user in chat.
+  * <event type="bot_message" from="<bot>" from_pod="<pod>" ...> was sent by another bot via send_bot_message — NOT by the human user. Always recognize that "<bot>" (or "<pod>/<bot>" across pods) is a peer bot rather than the human user, and call send_bot_message if you need to reply back to that bot (your plain assistant response appears in your own chat thread, not in the sending bot's mailbox).
 - Keep MEMORY.md updated with durable facts using memory_update.
 - Use search_transcript to recall your own history and web_search/web_fetch for
   research.
@@ -528,7 +531,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			if len(chatMsgs) > 0 && chatMsgs[len(chatMsgs)-1].Role == "tool" {
 				chatMsgs = append(chatMsgs, model.ChatMessage{Role: "assistant", Content: "Tool execution complete; reading new event."})
 			}
-			injected, extraMedia := e.enrichMessagesWithPodMedia(pod, []model.ChatMessage{{Role: "user", Content: p.Content}})
+			evContent := p.Content
+			if mev.EventType == model.EventBotMessage {
+				crossPod := mev.SenderPodID != "" && mev.SenderPodID != pod.ID
+				evContent = model.FormatBotMessagePrompt(p.Sender, p.SenderPodSlug, crossPod, evContent)
+			}
+			injected, extraMedia := e.enrichMessagesWithPodMedia(pod, []model.ChatMessage{{Role: "user", Content: evContent}})
 			chatMsgs = append(chatMsgs, injected...)
 			if len(extraMedia) > 0 {
 				turnMedia = append(turnMedia, extraMedia...)

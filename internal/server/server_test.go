@@ -4331,14 +4331,26 @@ func TestArchiveKeyringEndpoint(t *testing.T) {
 }
 
 type fakeImageGen struct {
-	lastReq model.ImageGenRequest
-	result  model.ImageGenResult
-	err     error
+	lastReq     model.ImageGenRequest
+	result      model.ImageGenResult
+	models      []string
+	recommended string
+	err         error
 }
 
 func (f *fakeImageGen) Generate(ctx context.Context, req model.ImageGenRequest) (model.ImageGenResult, error) {
 	f.lastReq = req
 	return f.result, f.err
+}
+
+func (f *fakeImageGen) ListModels(ctx context.Context, baseURL, apiKey string) ([]string, string, error) {
+	if f.err != nil {
+		return nil, "", f.err
+	}
+	if len(f.models) > 0 {
+		return f.models, f.recommended, nil
+	}
+	return []string{"dall-e-3", "dall-e-2"}, "dall-e-3", nil
 }
 
 var serverTestPNG = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R'}
@@ -4432,6 +4444,37 @@ func TestAccountImageSettingsMaskingAndPreserveKey(t *testing.T) {
 	rec = do(http.MethodPut, "/api/account/image-settings", `{"image_base_url":"ftp://nope"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("PUT invalid base url: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Model discovery endpoint lists filtered image models and auto-selects default on PUT when image_model omitted.
+	upstreamModels := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sk-discover-9999" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o"},{"id":"dall-e-2"},{"id":"dall-e-3"}]}`))
+	}))
+	defer upstreamModels.Close()
+
+	rec = do(http.MethodPost, "/api/account/image-settings/models", fmt.Sprintf(`{"image_base_url":%q,"image_api_key":"sk-discover-9999"}`, upstreamModels.URL))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST models: %d %s", rec.Code, rec.Body.String())
+	}
+	var mresp model.AccountImageModelsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &mresp); err != nil {
+		t.Fatalf("decode models: %v", err)
+	}
+	if mresp.Recommended != "dall-e-3" || len(mresp.Models) != 2 || mresp.Models[0] != "dall-e-3" {
+		t.Fatalf("unexpected models response: %+v", mresp)
+	}
+
+	rec = do(http.MethodPut, "/api/account/image-settings", fmt.Sprintf(`{"image_base_url":%q,"image_api_key":"sk-discover-9999"}`, upstreamModels.URL))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT auto-select model: %d %s", rec.Code, rec.Body.String())
+	}
+	if r := decode(rec); r.ImageModel != "dall-e-3" {
+		t.Fatalf("expected auto-selected image_model dall-e-3, got %+v", r)
 	}
 }
 

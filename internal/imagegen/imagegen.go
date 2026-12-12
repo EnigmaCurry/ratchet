@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -99,12 +100,12 @@ func (c *Client) Generate(ctx context.Context, req model.ImageGenRequest) (model
 		return model.ImageGenResult{}, errors.New("image generation API key is not configured — add an OpenAI-compatible key in Account → Image Generation")
 	}
 
-	if len(req.ReferenceImage) == 0 {
+	if len(req.ReferenceImage) == 0 || isGenerationOnlyModel(modelName) {
 		return c.generate(ctx, baseURL, apiKey, modelName, size, req)
 	}
 	res, err := c.edit(ctx, baseURL, apiKey, modelName, size, req)
-	if err != nil && isFallbackStatus(err) {
-		// A simple OpenAI-compatible server that only implements
+	if err != nil && isEditFallbackError(err) {
+		// An OpenAI-compatible server or model that only supports
 		// /images/generations: retry once without the reference image.
 		return c.generate(ctx, baseURL, apiKey, modelName, size, req)
 	}
@@ -147,6 +148,9 @@ func (c *Client) edit(ctx context.Context, baseURL, apiKey, modelName, size stri
 	_ = mw.WriteField("size", size)
 	if q := strings.TrimSpace(req.Quality); q != "" {
 		_ = mw.WriteField("quality", q)
+	}
+	if strings.HasPrefix(strings.ToLower(modelName), "dall-e-") {
+		_ = mw.WriteField("response_format", "b64_json")
 	}
 
 	name := req.ReferenceName
@@ -309,15 +313,213 @@ type httpStatusError struct {
 
 func (e *httpStatusError) Error() string { return e.message }
 
-func isFallbackStatus(err error) bool {
+func isGenerationOnlyModel(modelName string) bool {
+	return strings.EqualFold(strings.TrimSpace(modelName), "dall-e-3")
+}
+
+func isEditFallbackError(err error) bool {
 	var se *httpStatusError
 	if errors.As(err, &se) {
 		switch se.status {
 		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
 			return true
+		case http.StatusBadRequest:
+			low := strings.ToLower(se.message)
+			if strings.Contains(low, "images/edits") || strings.Contains(low, "not supported for edit") {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// ListModels queries GET {baseURL}/models, filters to image-capable models when
+// connecting to a multi-modal catalog (such as OpenAI /v1/models), sorts them
+// best-first, and returns (models, recommendedDefault, error).
+func (c *Client) ListModels(ctx context.Context, reqBaseURL, reqAPIKey string) ([]string, string, error) {
+	if c.sshErr != nil && reqBaseURL == "" {
+		return nil, "", c.sshErr
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(reqBaseURL), "/")
+	if baseURL == "" {
+		baseURL = c.baseURL
+	}
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
+	apiKey := normalizeBearer(reqAPIKey)
+	if apiKey == "" {
+		apiKey = c.apiKey
+	}
+	if apiKey == "" && strings.Contains(strings.ToLower(baseURL), "api.openai.com") {
+		return nil, "", errors.New("API key is required to list OpenAI models")
+	}
+
+	endpointBase, httpc, err := c.resolveTarget(baseURL)
+	if err != nil {
+		return nil, "", err
+	}
+	subCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(subCtx, http.MethodGet, endpointBase+"/models", nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := httpc.Do(httpReq)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", &httpStatusError{
+			status:  resp.StatusCode,
+			message: extractUpstreamError(raw, resp.Status),
+		}
+	}
+
+	allIDs := parseModelIDs(raw)
+	if len(allIDs) == 0 {
+		return []string{}, "", nil
+	}
+	isOpenAI := strings.Contains(strings.ToLower(baseURL), "api.openai.com")
+	var imageIDs []string
+	var nonAuxIDs []string
+	seen := map[string]bool{}
+	for _, rawID := range allIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if isImageModelID(id) {
+			imageIDs = append(imageIDs, id)
+		} else if !isOpenAI && !isNonImageAuxModelID(id) {
+			nonAuxIDs = append(nonAuxIDs, id)
+		}
+	}
+	candidates := imageIDs
+	if len(candidates) == 0 && !isOpenAI {
+		candidates = nonAuxIDs
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		ri, rj := imageModelRank(candidates[i]), imageModelRank(candidates[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return strings.ToLower(candidates[i]) < strings.ToLower(candidates[j])
+	})
+	rec := ""
+	if len(candidates) > 0 {
+		rec = candidates[0]
+	}
+	return candidates, rec, nil
+}
+
+func parseModelIDs(raw []byte) []string {
+	var openAI struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+		Models []any `json:"models"`
+	}
+	if json.Unmarshal(raw, &openAI) == nil {
+		if len(openAI.Data) > 0 {
+			out := make([]string, 0, len(openAI.Data))
+			for _, d := range openAI.Data {
+				if d.ID != "" {
+					out = append(out, d.ID)
+				}
+			}
+			return out
+		}
+		if len(openAI.Models) > 0 {
+			out := make([]string, 0, len(openAI.Models))
+			for _, item := range openAI.Models {
+				switch v := item.(type) {
+				case string:
+					out = append(out, v)
+				case map[string]any:
+					if id, ok := v["id"].(string); ok && id != "" {
+						out = append(out, id)
+					}
+				}
+			}
+			return out
+		}
+	}
+	var list []string
+	if json.Unmarshal(raw, &list) == nil {
+		return list
+	}
+	return nil
+}
+
+func isNonImageAuxModelID(id string) bool {
+	low := strings.ToLower(id)
+	for _, kw := range []string{"embed", "whisper", "tts", "transcribe", "moderation", "realtime", "audio", "rerank", "babbage", "davinci"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isImageModelID(id string) bool {
+	if isNonImageAuxModelID(id) {
+		return false
+	}
+	low := strings.ToLower(id)
+	for _, kw := range []string{
+		"gpt-image", "chatgpt-image", "dall-e", "dalle",
+		"flux", "sdxl", "stable-diffusion", "sd3", "imagen",
+		"ideogram", "recraft", "midjourney", "playground-v",
+		"kandinsky", "pixart", "kolors", "auraflow", "hunyuan-dit",
+		"sana", "omnigen", "-image", "image-", "/image",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func imageModelRank(id string) int {
+	low := strings.ToLower(strings.TrimSpace(id))
+	base := low
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	switch {
+	case base == "gpt-image-1.5" || strings.HasPrefix(base, "gpt-image-1.5-"):
+		return 10
+	case base == "gpt-image-1":
+		return 20
+	case strings.HasPrefix(base, "gpt-image-") && !strings.Contains(base, "mini"):
+		return 25
+	case base == "chatgpt-image-latest":
+		return 30
+	case strings.HasPrefix(base, "gpt-image-") && strings.Contains(base, "mini"):
+		return 35
+	case base == "dall-e-3" || strings.HasPrefix(base, "dall-e-3"):
+		return 40
+	case strings.Contains(base, "flux"):
+		return 50
+	case strings.Contains(base, "imagen"):
+		return 55
+	case base == "dall-e-2" || strings.HasPrefix(base, "dall-e-2"):
+		return 70
+	default:
+		return 60
+	}
 }
 
 // extractUpstreamError surfaces a clean upstream error message, extracting the
