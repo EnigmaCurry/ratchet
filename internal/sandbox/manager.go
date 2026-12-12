@@ -194,6 +194,18 @@ func (m *SandboxManager) applyLockMeta(pod model.Pod, st *model.PodVMStatus) {
 	st.Encrypted = true
 	st.Locked = locked
 	st.UnlockedUntil = until
+	if kr := m.getKeyring(); kr != nil {
+		if w, ok := kr.(interface{ PodAutoLockSeconds(model.Pod) int }); ok {
+			st.AutoLockSeconds = w.PodAutoLockSeconds(pod)
+		}
+	}
+	if st.AutoLockSeconds <= 0 {
+		if pod.AutoLockSeconds > 0 {
+			st.AutoLockSeconds = pod.AutoLockSeconds
+		} else {
+			st.AutoLockSeconds = model.DefaultAutoLockSeconds
+		}
+	}
 	if locked && st.State == "reaped" {
 		st.State = "locked"
 	}

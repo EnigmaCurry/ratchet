@@ -175,9 +175,9 @@ func (s *Server) handleReupPodUnlockBegin(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// handleReupPodUnlock refreshes an unlocked encrypted Pod's sliding window and
-// optionally extends it (e.g. {"hours": 24}), requiring a fresh WebAuthn PRF
-// assertion from the exact FIDO2 token that unlocked the Pod.
+// handleReupPodUnlock resets an unlocked encrypted Pod's FIDO authentication
+// auto-lockout window and optionally extends it (e.g. {"hours": 24}), requiring
+// a fresh WebAuthn PRF assertion from the exact FIDO2 token that unlocked the Pod.
 func (s *Server) handleReupPodUnlock(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Vault == nil {
 		writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
@@ -267,8 +267,9 @@ func (s *Server) handleReupPodUnlock(w http.ResponseWriter, r *http.Request) {
 	}
 	s.publishPodVMStatus(r.Context(), pod)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"pod_id":         pod.ID,
-		"unlocked_until": until,
+		"pod_id":            pod.ID,
+		"unlocked_until":    until,
+		"auto_lock_seconds": s.deps.Vault.PodAutoLockSeconds(pod),
 	})
 }
 

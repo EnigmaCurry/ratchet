@@ -661,6 +661,30 @@ body.sidebar-collapsed .avatar-tv-live {
 .pill.reaped { color: var(--text-faint); border-color: var(--border-strong); background: transparent; }
 .pill.privileged { color: var(--purple); border-color: rgba(180, 136, 249, 0.45); background: rgba(180, 136, 249, 0.1); }
 .pill.restart { color: var(--amber); border-color: rgba(227, 179, 65, 0.5); background: rgba(227, 179, 65, 0.12); }
+.pill.autolock-warn {
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.16);
+  font-family: var(--mono);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.pill.autolock-warn:hover {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: #f59e0b;
+  color: #fffbeb;
+}
+.pill.autolock-warn.critical {
+  color: #fecaca;
+  border-color: rgba(248, 81, 73, 0.72);
+  background: rgba(248, 81, 73, 0.2);
+  animation: pulse 1s infinite;
+}
+.pill.autolock-warn.critical:hover {
+  background: rgba(248, 81, 73, 0.32);
+  border-color: #f85149;
+  color: #ffffff;
+}
 
 /* Pod container activity emoji button (running / idle; hidden when reaped) */
 .pod-activity-emoji {
@@ -1184,7 +1208,18 @@ span.turn-chip.thought.streaming:hover { background: transparent; border-color: 
 .turn-chip.steps:hover, .turn-chip.steps.open { background: var(--bg-2); border-color: var(--border-strong); color: var(--text); }
 .turn-chip.steps.in-flight { color: var(--accent); background: rgba(79, 156, 249, 0.08); border-color: rgba(79, 156, 249, 0.28); }
 .turn-chip.steps.in-flight .steps-count { animation: pulse 1.4s infinite; }
+.turn-chip.steps.has-failures { border-color: rgba(248, 81, 73, 0.35); }
 .turn-chip .steps-count { flex: 0 0 auto; }
+.turn-chip .steps-failed-pill {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #ff9c96;
+  background: rgba(248, 81, 73, 0.16);
+  border: 1px solid rgba(248, 81, 73, 0.36);
+}
 .turn-chip .steps-tools {
   color: var(--text-faint);
   font-weight: 500;
@@ -1246,6 +1281,166 @@ span.turn-chip.thought.streaming:hover { background: transparent; border-color: 
 }
 .turn-drawer.thought.tall {
   max-height: none;
+}
+
+/* Inline failed tool call log entries (visible directly in the chat timeline) */
+.turn-failures {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 4px 0 6px;
+}
+.tool-fail-card {
+  border: 1px solid rgba(248, 81, 73, 0.36);
+  border-left: 3px solid var(--red);
+  border-radius: 7px;
+  background: rgba(248, 81, 73, 0.06);
+  overflow: hidden;
+}
+.tool-fail-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  background: rgba(248, 81, 73, 0.09);
+  border-bottom: 1px solid rgba(248, 81, 73, 0.16);
+  min-width: 0;
+}
+.tool-fail-badge {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #ffb4ae;
+  background: rgba(248, 81, 73, 0.2);
+  border: 1px solid rgba(248, 81, 73, 0.42);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 1.5;
+}
+.tool-fail-tool {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #ffd7d5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-fail-toggle {
+  flex: 0 0 auto;
+  background: transparent;
+  border: 1px solid rgba(248, 81, 73, 0.35);
+  border-radius: 4px;
+  color: #ffb4ae;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  cursor: pointer;
+}
+.tool-fail-toggle:hover {
+  background: rgba(248, 81, 73, 0.2);
+  color: #fff;
+}
+.tool-fail-headline {
+  padding: 5px 10px 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #ffb4ae;
+  overflow-wrap: anywhere;
+}
+.tool-fail-detail {
+  border-top: 1px solid rgba(248, 81, 73, 0.18);
+  background: rgba(11, 14, 20, 0.72);
+  padding-bottom: 6px;
+}
+.tool-fail-pre {
+  padding: 4px 10px 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-dim);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+/* Calm live progress box while thinking / running tools before final prose */
+.turn-live-box {
+  margin: 4px 0 6px;
+  border: 1px solid var(--border);
+  border-left: 2px solid rgba(180, 136, 249, 0.55);
+  border-radius: 7px;
+  background: rgba(16, 21, 31, 0.78);
+  overflow: hidden;
+}
+.turn-live-status {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  background: rgba(255, 255, 255, 0.02);
+  border: none;
+  color: var(--text-dim);
+  font-family: var(--sans);
+  font-size: 11.5px;
+  text-align: left;
+  min-width: 0;
+}
+button.turn-live-status {
+  cursor: pointer;
+}
+button.turn-live-status:hover {
+  background: var(--bg-2);
+  color: var(--text);
+}
+.turn-live-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--purple);
+  animation: pulse 1.3s infinite;
+}
+.turn-live-status.running .turn-live-dot {
+  background: var(--accent);
+}
+.turn-live-verb {
+  flex: 0 0 auto;
+  font-weight: 700;
+  color: #cdb4ff;
+}
+.turn-live-status.running .turn-live-verb {
+  color: var(--accent);
+}
+.turn-live-cmd {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.turn-live-meta {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+.turn-live-thought {
+  padding: 6px 10px 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 86px;
+  overflow-y: auto;
+}
+.turn-live-thought[hidden] {
+  display: none;
 }
 
 .event-badge {
@@ -1651,12 +1846,15 @@ span.turn-chip.thought.streaming:hover { background: transparent; border-color: 
 .activity-step-head.thought { color: var(--purple); }
 .activity-step-subhead { padding: 5px 12px 0; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; color: var(--text-faint); }
 .activity-step-body { padding: 8px 12px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-dim); max-height: 260px; overflow-y: auto; }
+.activity-step.failed .activity-step-head { background: rgba(248, 81, 73, 0.1); color: #ffd7d5; }
 .activity-step-body.result { color: #aeb9c9; }
+.activity-step-body.failed { color: #ffb4ae; }
 .activity-step-body.pending { color: var(--text-faint); font-style: italic; }
 .step-status { margin-left: auto; font-size: 10px; font-weight: 700; flex: 0 0 auto; }
 .step-status.running { color: var(--accent); animation: pulse 1.2s infinite; }
 .step-status.awaiting { color: var(--purple); }
 .step-status.stopped { color: var(--text-faint); }
+.step-status.failed { color: #ff8e88; }
 .step-status.done { color: var(--green); }
 .activity-tall-btn {
   background: transparent;
@@ -2779,6 +2977,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   max-width: 360px;
 }
 .toast.error { border-color: var(--red); color: #ffb3ae; }
+.toast.warn { border-color: var(--amber); color: #fde68a; }
 .toast.ok { border-color: var(--green); color: var(--green); }
 
 /* ---------------------------------------------------------------- lightbox */
@@ -4206,4 +4405,30 @@ body.ws-narrow .ws-close-wide { display: none; }
 .pod-danger-head strong {
   color: #fca5a5;
   font-size: 13px;
+}
+
+.pod-autolock-warn-banner [data-autolock-countdown-pod],
+.pod-autolock-warn-banner [data-autolock-pct-pod] {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.pod-autolock-warn-banner.warning .pod-autolock-extend-btn {
+  border-color: rgba(245, 158, 11, 0.72);
+  background: rgba(245, 158, 11, 0.25);
+  color: #fef3c7;
+}
+.pod-autolock-warn-banner.warning .pod-autolock-extend-btn:hover {
+  background: rgba(245, 158, 11, 0.36);
+  border-color: #f59e0b;
+  color: #ffffff;
+}
+.pod-autolock-warn-banner.critical .pod-autolock-extend-btn {
+  border-color: rgba(239, 68, 68, 0.75);
+  background: rgba(239, 68, 68, 0.28);
+  color: #fee2e2;
+}
+.pod-autolock-warn-banner.critical .pod-autolock-extend-btn:hover {
+  background: rgba(239, 68, 68, 0.4);
+  border-color: #ef4444;
+  color: #ffffff;
 }

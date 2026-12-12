@@ -118,7 +118,7 @@ func TestZeroKnowledgeECIESAndPRFAndRecoveryKeySlots(t *testing.T) {
 	}
 }
 
-func TestKeyringUnlockSlidingAutoLockAndRestartLock(t *testing.T) {
+func TestKeyringUnlockFIDOAuthAutoLockAndRestartLock(t *testing.T) {
 	v := New()
 	cur := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	v.nowFn = func() time.Time { return cur }
@@ -149,36 +149,44 @@ func TestKeyringUnlockSlidingAutoLockAndRestartLock(t *testing.T) {
 	}
 
 	// Unlock into RAM using transiently unwrapped vaultPriv.
+	initialUnlock := cur
 	until, err := v.UnlockPodWithVaultKey(pod, vaultPriv)
 	if err != nil {
 		t.Fatalf("UnlockPodWithVaultKey: %v", err)
 	}
 	ZeroBytes(vaultPriv)
-	if !until.Equal(cur.Add(12 * time.Hour)) {
+	if !until.Equal(initialUnlock.Add(12 * time.Hour)) {
 		t.Fatalf("unlockedUntil = %v, want +12h", until)
 	}
+	if gotS := v.PodAutoLockSeconds(pod); gotS != 12*3600 {
+		t.Fatalf("PodAutoLockSeconds = %d, want %d", gotS, 12*3600)
+	}
 
-	// Advance 8 hours and access -> sliding 12-hour window extends to hour 20.
+	// Advance 8 hours and access actively via both GetPodDEK and TouchPod ->
+	// activity MUST NOT slide or extend the FIDO auth lockout window!
 	cur = cur.Add(8 * time.Hour)
 	if got, ok := v.GetPodDEK(pod.ID); !ok || !bytes.Equal(got, dek) {
 		t.Fatal("expected DEK available at hour 8")
 	}
-
-	// Advance 10 more hours (hour 18, only 10 hours since last access) -> still unlocked!
-	// Also verify PodLockState does NOT reset lastAccessedAt.
-	cur = cur.Add(10 * time.Hour)
-	if locked, _ := v.PodLockState(pod); locked {
-		t.Fatal("expected still unlocked 10 hours after last access")
+	v.TouchPod(pod.ID)
+	if locked, lsUntil := v.PodLockState(pod); locked || lsUntil == nil || !lsUntil.Equal(initialUnlock.Add(12*time.Hour)) {
+		t.Fatalf("expected fixed FIDO auth expiry +12h after activity, got locked=%v until=%v", locked, lsUntil)
 	}
 
-	// Advance 2 hours + 1s (12h+1s since hour-8 access) -> SweepExpired auto-locks!
+	// Advance 2 more hours (hour 10, 2h remaining = <20% of 12h) -> still unlocked.
+	cur = cur.Add(2 * time.Hour)
+	if locked, _ := v.PodLockState(pod); locked {
+		t.Fatal("expected still unlocked 10 hours after FIDO auth")
+	}
+
+	// Advance 2 hours + 1s (12h+1s since initial FIDO unlock, despite hour-8 activity) -> SweepExpired auto-locks!
 	cur = cur.Add(2*time.Hour + time.Second)
 	expired := v.SweepExpired()
 	if len(expired) != 1 || expired[0] != "pod-1" {
 		t.Fatalf("SweepExpired = %v, want [pod-1]", expired)
 	}
 	if locked, _ := v.PodLockState(pod); !locked {
-		t.Fatal("expected locked after 12 hours of inactivity")
+		t.Fatal("expected locked 12 hours after FIDO auth regardless of activity")
 	}
 }
 

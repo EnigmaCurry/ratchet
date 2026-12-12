@@ -68,7 +68,6 @@ type stepUpGrant struct {
 type unlockedPodEntry struct {
 	dek             []byte
 	unlockedAt      time.Time
-	lastAccessedAt  time.Time
 	autoLockSeconds int
 	unlockMethod    string // "" (newly created / DEK-direct), "webauthn", or "recovery"
 	unlockCredID    string // canonical base64url FIDO2 credential_id when unlockMethod == "webauthn"
@@ -77,8 +76,8 @@ type unlockedPodEntry struct {
 // Vault manages Ratchet's zero-knowledge Pod keyring strictly in process RAM.
 // It stores NO server master key: Pod DEKs can only be unwrapped using a
 // live WebAuthn PRF (`hmac-secret`) hardware-key touch or the user's 256-bit
-// Offline Recovery Key, and unlocked Pod DEKs are wiped automatically on
-// inactivity auto-lock or daemon restart.
+// Offline Recovery Key, and unlocked Pod DEKs are wiped automatically when the
+// FIDO authentication auto-lockout window expires or on daemon restart.
 type Vault struct {
 	mu             sync.Mutex
 	unlocked       map[string]*unlockedPodEntry
@@ -132,7 +131,6 @@ func (v *Vault) unlockPodWithDEKAndOrigin(pod model.Pod, dek []byte, method, cre
 	v.unlocked[pod.ID] = &unlockedPodEntry{
 		dek:             cp,
 		unlockedAt:      now,
-		lastAccessedAt:  now,
 		autoLockSeconds: autoS,
 		unlockMethod:    method,
 		unlockCredID:    credIDB64,
@@ -207,23 +205,22 @@ func (v *Vault) LockPod(podID string) bool {
 	return true
 }
 
-// TouchPod refreshes the sliding inactivity auto-lock window when an unlocked
-// Pod is actively accessed.
+// TouchPod checks whether an unlocked Pod's FIDO authentication window has
+// expired and immediately wipes its DEK if so. Normal activity never extends
+// the FIDO authentication auto-lockout window; only fresh unlock or verified
+// FIDO2 re-authentication (ReupPodUnlock) resets unlockedAt.
 func (v *Vault) TouchPod(podID string) {
 	now := v.now().UTC()
 	v.mu.Lock()
-	if e, ok := v.unlocked[podID]; ok {
-		if !entryExpired(e, now) {
-			e.lastAccessedAt = now
-		} else {
-			ZeroBytes(e.dek)
-			delete(v.unlocked, podID)
-		}
+	if e, ok := v.unlocked[podID]; ok && entryExpired(e, now) {
+		ZeroBytes(e.dek)
+		delete(v.unlocked, podID)
 	}
 	v.mu.Unlock()
 }
 
-// UpdatePodAutoLock updates the auto-lock timeout for an already-unlocked Pod.
+// UpdatePodAutoLock updates the FIDO auth auto-lockout duration for an
+// already-unlocked Pod.
 func (v *Vault) UpdatePodAutoLock(podID string, autoLockSeconds int) {
 	autoS := effectiveAutoLockS(autoLockSeconds)
 	v.mu.Lock()
@@ -233,9 +230,10 @@ func (v *Vault) UpdatePodAutoLock(podID string, autoLockSeconds int) {
 	v.mu.Unlock()
 }
 
-// ReupPodUnlock refreshes an unlocked Pod's sliding inactivity window and
-// optionally extends the auto-lock timeout by minDuration. It never unlocks a
-// locked/expired Pod: in that case it returns (time.Time{}, model.ErrPodLocked).
+// ReupPodUnlock resets an unlocked Pod's FIDO authentication auto-lockout
+// timestamp after verified FIDO2 re-authentication and optionally extends the
+// window to at least minDuration. It never unlocks a locked/expired Pod: in
+// that case it returns (time.Time{}, model.ErrPodLocked).
 func (v *Vault) ReupPodUnlock(pod model.Pod, minDuration time.Duration) (time.Time, error) {
 	now := v.now().UTC()
 	v.mu.Lock()
@@ -249,7 +247,7 @@ func (v *Vault) ReupPodUnlock(pod model.Pod, minDuration time.Duration) (time.Ti
 		delete(v.unlocked, pod.ID)
 		return time.Time{}, model.ErrPodLocked
 	}
-	e.lastAccessedAt = now
+	e.unlockedAt = now
 	autoS := effectiveAutoLockS(pod.AutoLockSeconds)
 	if int(minDuration.Seconds()) > autoS {
 		autoS = int(minDuration.Seconds())
@@ -262,7 +260,8 @@ func (v *Vault) ReupPodUnlock(pod model.Pod, minDuration time.Duration) (time.Ti
 }
 
 // GetPodDEK returns a fresh copy of the Pod's 32-byte DEK if currently unlocked
-// in RAM (refreshing lastAccessedAt), or (nil, false) if locked/expired.
+// in RAM (without extending its FIDO auth auto-lockout window), or (nil, false)
+// if locked/expired.
 func (v *Vault) GetPodDEK(podID string) ([]byte, bool) {
 	now := v.now().UTC()
 	v.mu.Lock()
@@ -276,16 +275,14 @@ func (v *Vault) GetPodDEK(podID string) ([]byte, bool) {
 		delete(v.unlocked, podID)
 		return nil, false
 	}
-	e.lastAccessedAt = now
 	cp := make([]byte, len(e.dek))
 	copy(cp, e.dek)
 	return cp, true
 }
 
 // PeekPodDEK returns a fresh copy of the Pod's 32-byte DEK if currently
-// unlocked in RAM WITHOUT refreshing lastAccessedAt. It is intended for
-// background schedule polling and passive reads, which must never extend the
-// inactivity auto-lock window. Callers must ZeroBytes the returned DEK.
+// unlocked in RAM without mutating its FIDO auth auto-lockout window. Callers
+// must ZeroBytes the returned DEK.
 func (v *Vault) PeekPodDEK(podID string) ([]byte, bool) {
 	now := v.now().UTC()
 	v.mu.Lock()
@@ -304,8 +301,23 @@ func (v *Vault) PeekPodDEK(podID string) ([]byte, bool) {
 	return cp, true
 }
 
+// PodAutoLockSeconds returns the active FIDO authentication auto-lockout window
+// (in seconds) for pod, honoring any active runtime +24h extension.
+func (v *Vault) PodAutoLockSeconds(pod model.Pod) int {
+	if !pod.Encrypted {
+		return 0
+	}
+	now := v.now().UTC()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if e, ok := v.unlocked[pod.ID]; ok && !entryExpired(e, now) {
+		return effectiveAutoLockS(e.autoLockSeconds)
+	}
+	return effectiveAutoLockS(pod.AutoLockSeconds)
+}
+
 // PodLockState reports whether pod is currently locked and, when unlocked,
-// when it will auto-lock if unused (without refreshing lastAccessedAt).
+// when its FIDO authentication auto-lockout window expires.
 func (v *Vault) PodLockState(pod model.Pod) (bool, *time.Time) {
 	if !pod.Encrypted {
 		return false, nil
@@ -322,12 +334,12 @@ func (v *Vault) PodLockState(pod model.Pod) (bool, *time.Time) {
 		delete(v.unlocked, pod.ID)
 		return true, nil
 	}
-	autoS := e.autoLockSeconds
+	autoS := effectiveAutoLockS(e.autoLockSeconds)
 	if pod.AutoLockSeconds > 0 && pod.AutoLockSeconds > autoS {
 		autoS = pod.AutoLockSeconds
 		e.autoLockSeconds = autoS
 	}
-	until := e.lastAccessedAt.Add(time.Duration(autoS) * time.Second)
+	until := e.unlockedAt.Add(time.Duration(autoS) * time.Second)
 	return false, &until
 }
 
@@ -394,7 +406,7 @@ func (v *Vault) StartAutoLocker(ctx context.Context, interval time.Duration, onL
 }
 
 func entryExpired(e *unlockedPodEntry, now time.Time) bool {
-	return now.Sub(e.lastAccessedAt) >= time.Duration(effectiveAutoLockS(e.autoLockSeconds))*time.Second
+	return now.Sub(e.unlockedAt) >= time.Duration(effectiveAutoLockS(e.autoLockSeconds))*time.Second
 }
 
 // --- Ephemeral Challenges, 2-Touch Registrations, Step-Up Grants & Rate Limit

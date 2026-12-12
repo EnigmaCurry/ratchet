@@ -168,6 +168,8 @@ const state = {
   interviewDrafts: new Map(), // interviewId -> draft state
   secretDrafts: new Map(), // secretId -> { value, reveal, multiline, submitting } (RAM-only, never persisted)
   dismissingAlerts: new Set(), // alertId currently being dismissed
+  openToolFailures: new Set(), // "tf:<botId>:<key>" expanded inline failed-tool cards (RAM-only)
+  warnedAutoLockLeases: new Set(), // "<podId>@<unlockedUntil>" leases already toasted on <20% remaining time
   mermaidCache: new Map(), // source -> renderedSVG (or sentinel on failure)
   mermaidInflight: new Map(), // source -> in-flight render Promise
   svgCache: new Map(), // source -> sanitized SVG string (or null)
@@ -1276,6 +1278,9 @@ function purgeLockedPodClientState(podId) {
       state.secretDrafts.delete(sid);
     }
     for (const aid of alertIds) state.dismissingAlerts.delete(aid);
+    for (const k of [...state.openToolFailures]) {
+      if (k.startsWith("tf:" + botId + ":")) state.openToolFailures.delete(k);
+    }
 
     // Drop the thread entirely: zero plaintext messages/checkpoints/pausedEvents.
     state.threads.delete(botId);
@@ -1344,13 +1349,74 @@ function ssePodLocked(ev) {
 }
 
 function fmtRelativeUntil(iso) {
-  if (!iso) return "on inactivity or restart";
+  if (!iso) return "when FIDO auth expires or on restart";
   const ms = new Date(iso).getTime() - Date.now();
   if (!Number.isFinite(ms) || ms <= 0) return "soon";
   const mins = Math.round(ms / 60000);
   if (mins < 60) return `in ${Math.max(1, mins)}m`;
   const hrs = (mins / 60).toFixed(mins % 60 === 0 ? 0 : 1);
   return `in ${hrs}h`;
+}
+
+function podAutoLockWindowMs(pod) {
+  if (!pod || !pod.encrypted) return 0;
+  const sec = Number(
+    (pod.vm_status && pod.vm_status.auto_lock_seconds) ||
+      pod.auto_lock_seconds ||
+      (state.me && state.me.default_auto_lock_seconds) ||
+      43200
+  );
+  return sec > 0 ? sec * 1000 : 43200 * 1000;
+}
+
+// Returns warning metadata when an unlocked encrypted Pod has strictly <20% of
+// its active FIDO auth unlock window remaining; null otherwise.
+function getPodAutoLockExpiringInfo(pod, nowMs = Date.now()) {
+  if (!pod || !pod.encrypted || isPodLocked(pod)) return null;
+  const untilIso = pod.vm_status && pod.vm_status.unlocked_until;
+  if (!untilIso) return null;
+  const untilMs = new Date(untilIso).getTime();
+  if (!Number.isFinite(untilMs)) return null;
+  const totalMs = podAutoLockWindowMs(pod);
+  if (!(totalMs > 0)) return null;
+  const remMs = untilMs - nowMs;
+  if (!(remMs > 0 && remMs < totalMs * 0.2)) return null;
+  const ratio = remMs / totalMs;
+  const pctLeft = Math.max(1, Math.min(19, Math.floor(ratio * 100)));
+  const pctLabel = ratio < 0.01 ? "<1%" : `${pctLeft}%`;
+  const critical = remMs <= Math.min(2 * 60 * 1000, totalMs * 0.05);
+  return { pod, untilIso, untilMs, remMs, totalMs, pctLeft, pctLabel, critical };
+}
+
+function computeExpiringUnlockedPods(nowMs = Date.now()) {
+  const list = [];
+  for (const pod of state.pods || []) {
+    const info = getPodAutoLockExpiringInfo(pod, nowMs);
+    if (info) list.push(info);
+  }
+  list.sort((a, b) => a.remMs - b.remMs);
+  return list;
+}
+
+function renderAutoLockWarningBanner(info) {
+  const { pod, untilIso, pctLabel, critical } = info;
+  const sev = critical ? "critical" : "warning";
+  const podTitle = pod.display_name || pod.slug || "Pod";
+  return `
+    <div class="alert-banner ${sev} pod-autolock-warn-banner" data-autolock-warn-pod="${escAttr(pod.id)}" role="alert">
+      <span class="alert-severity-icon" aria-hidden="true">${critical ? "🚨" : "⏳"}</span>
+      <span class="alert-cat-pill ${sev}">FIDO Auto-Lock</span>
+      <div class="alert-banner-main">
+        <div class="alert-banner-head">
+          <strong class="alert-banner-title">Encrypted Pod &ldquo;${esc(podTitle)}&rdquo; auto-locks in <span data-autolock-countdown-pod="${escAttr(pod.id)}">${esc(fmtCountdown(untilIso))}</span> (<span data-autolock-pct-pod="${escAttr(pod.id)}">${esc(pctLabel)}</span> time left)</strong>
+        </div>
+        <div class="alert-banner-msg">Less than 20% of its FIDO auth unlock window remains. Extend the timeout with your security key lest it auto-lock.</div>
+      </div>
+      <div class="alert-banner-actions">
+        <button type="button" class="btn small primary pod-autolock-extend-btn" data-action="pod-extend-unlock" data-pod-id="${escAttr(pod.id)}" data-extend-pod-btn="${escAttr(pod.id)}" title="Touch the FIDO2 security key that unlocked this Pod to extend its FIDO auth timeout (Shift+click for +24h)">🔑 Extend Timeout</button>
+        <button type="button" class="btn small ghost" data-action="pod-extend-unlock-24h" data-pod-id="${escAttr(pod.id)}" data-extend-pod-btn="${escAttr(pod.id)}" title="Authenticate with your FIDO2 security key to extend for 24 hours">+24h</button>
+      </div>
+    </div>`;
 }
 
 function vmPill(vm, pod) {
@@ -1458,12 +1524,16 @@ function renderPodSection(pod) {
       : "";
   const podTitle = pod.display_name || pod.slug;
   const podHover = pod.display_name && pod.slug && pod.display_name !== pod.slug ? `${pod.display_name} (${pod.slug})` : podTitle;
+  const expInfo = getPodAutoLockExpiringInfo(pod);
+  const autoLockWarnPill = expInfo
+    ? `<button type="button" class="pill autolock-warn ${expInfo.critical ? "critical" : ""}" data-action="pod-extend-unlock" data-pod-id="${escAttr(pod.id)}" data-extend-pod-btn="${escAttr(pod.id)}" title="${escAttr(`Warning: ${expInfo.pctLabel} of FIDO auth time left (auto-locks in ${fmtCountdown(expInfo.untilIso)}) — click to extend timeout with security key`)}" aria-label="${escAttr(`Extend FIDO auth timeout for ${podTitle}`)}">⏳ <span data-autolock-countdown-pod="${escAttr(pod.id)}">${esc(fmtCountdown(expInfo.untilIso))}</span></button>`
+    : "";
   return `
     <div class="pod-section">
       <div class="pod-row ${open ? "open" : ""} ${locked ? "locked" : ""} ${isSelectedLocked ? "selected-locked" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}" draggable="true" data-pod-drag-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
         <span class="pod-name" title="${escAttr(podHover)}">${esc(podTitle)}</span>
-        <span class="pod-pills">${vmPill(vm, pod)}${priv}${restart}${podUnreadBadge}
+        <span class="pod-pills">${vmPill(vm, pod)}${autoLockWarnPill}${priv}${restart}${podUnreadBadge}
           ${locked ? "" : `<button type="button" class="icon-btn pod-add-bot" data-action="new-bot" data-pod-id="${escAttr(pod.id)}" title="New bot" aria-label="New bot">+</button>`}
           <button type="button" class="icon-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings" aria-label="Pod settings">⚙</button>
         </span>
@@ -2653,8 +2723,109 @@ function stepToolLabels(msg) {
   return [];
 }
 
+// Combine reasoning_content across all intermediate tool-calling steps of a
+// turn plus the trailing/live reasoning so `Thought` never vanishes between
+// tool calls and settled multi-step turns retain their full chain of thought.
+function collectTurnThoughts(steps, tailReasoning = "") {
+  const parts = [];
+  for (const s of steps || []) {
+    const r = s && s.msg && s.msg.role === "assistant" ? String(s.msg.reasoning_content || "").trim() : "";
+    if (r) parts.push(r);
+  }
+  const tail = String(tailReasoning || "").trim();
+  if (tail) parts.push(tail);
+  return parts.join("\n\n");
+}
+
+function combinePriorAndLiveThoughts(priorText, liveText) {
+  const prior = String(priorText || "").trim();
+  const live = String(liveText || "").trim();
+  if (prior && live) return prior + "\n\n" + live;
+  return prior || live;
+}
+
+// Detect failed tool calls from their persisted tool_result content:
+//   1) Go tool / argument errors ("error: ...") from Engine.executeTool
+//   2) Non-zero bash command exit codes ("exit_code: <non-zero>\n...")
+function detectToolFailure(toolName, resultText) {
+  const raw = String(resultText ?? "");
+  if (!raw) return null;
+  if (raw.startsWith("error: ")) {
+    const detail = raw.slice(7).trim() || "Tool call failed";
+    const firstLine = detail.split(/\r?\n/).find((l) => l.trim() !== "") || detail;
+    return {
+      kind: "error",
+      badge: "failed",
+      headline: firstLine.trim(),
+      detail,
+    };
+  }
+  if (toolName === "bash") {
+    const m = /^exit_code:\s*(-?\d+)(?:\r?\n|$)/.exec(raw);
+    if (m) {
+      const code = parseInt(m[1], 10);
+      if (Number.isFinite(code) && code !== 0) {
+        const rest = raw.slice(m[0].length).trim();
+        const lines = rest
+          ? rest
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean)
+          : [];
+        const errLine =
+          lines.find((l) => /\b(error|fatal|failed|denied|not found|invalid|exception|panic|refused|cannot|unable)\b/i.test(l)) ||
+          lines[lines.length - 1] ||
+          `Command exited with code ${code}`;
+        return {
+          kind: "exit",
+          exitCode: code,
+          badge: `exit ${code}`,
+          headline: errLine,
+          detail: rest || `exit_code: ${code}`,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function renderTurnFailures(failedEntries, botId, turnKey) {
+  if (!failedEntries || !failedEntries.length) return "";
+  const cards = failedEntries
+    .map((e) => {
+      const f = e.failure;
+      const failKey = `tf:${botId || "bot"}:${turnKey}:${e.id || e.index}`;
+      const open = state.openToolFailures.has(failKey);
+      const hasMore = Boolean(e.argsText || (f.detail && f.detail !== f.headline));
+      const label = e.summary ? `${toolIcon(e.toolName)} ${e.summary}` : "↩ Tool error";
+      return `
+        <div class="tool-fail-card ${open ? "open" : ""}" data-fail-key="${escAttr(failKey)}">
+          <div class="tool-fail-head">
+            <span class="tool-fail-badge">✕ ${esc(f.badge)}</span>
+            <span class="tool-fail-tool mono">${esc(label)}</span>
+            ${hasMore ? `<button type="button" class="tool-fail-toggle" data-action="toggle-tool-fail" data-key="${escAttr(failKey)}" aria-expanded="${open ? "true" : "false"}">${open ? "▾ Hide" : "▸ Output"}</button>` : ""}
+          </div>
+          <div class="tool-fail-headline mono">${esc(f.headline)}</div>
+          ${
+            open
+              ? `<div class="tool-fail-detail">
+                  ${e.argsText ? `<div class="activity-step-subhead">Args</div><div class="tool-fail-pre mono">${esc(e.argsText)}</div>` : ""}
+                  <div class="activity-step-subhead">Output</div>
+                  <div class="tool-fail-pre mono">${esc(e.resultText || f.detail)}</div>
+                </div>`
+              : ""
+          }
+        </div>`;
+    })
+    .join("");
+  return `<div class="turn-failures" role="log" aria-label="Failed tool calls">${cards}</div>`;
+}
+
 // Renders a single compact one-line turn header combining datetime, Thinking
-// expander, and Steps expander (plus their collapsible drawers right below).
+// expander, and Steps expander (plus collapsible drawers, inline failed-tool
+// logs, and a calm non-jittering live progress box while the bot is working).
+// CRITICAL: Chip slot order is strictly invariant — Thought/Thinking is ALWAYS
+// before Steps so chips never swap positions across thinking <-> running_tool.
 function renderTurnHeaderAndDrawers(cfg) {
   const steps = cfg.steps || [];
   const hasSteps = steps.length > 0;
@@ -2663,14 +2834,20 @@ function renderTurnHeaderAndDrawers(cfg) {
   const drawersTall = Boolean(state.tallDrawers);
   const pairOpts = { inFlight: Boolean(cfg.inFlight), interviewByCallId: cfg.interviewByCallId || null };
   const entries = hasSteps ? buildPairedSteps(steps, pairOpts) : [];
-  const count = entries.length;
+  const toolEntries = entries.filter((e) => e.kind === "tool");
+  const count = toolEntries.length > 0 ? toolEntries.length : entries.length;
+  const failedEntries = entries.filter((e) => e.status === "failed" && e.failure);
+  const failedCount = failedEntries.length;
   const toolKinds = hasSteps ? [...new Set(steps.flatMap((s) => stepToolLabels(s.msg)).filter(Boolean))] : [];
   const toolSummaryText = toolKinds.join(" · ");
 
-  const thoughtText = cfg.thoughtText || "";
+  const priorThoughtText = collectTurnThoughts(steps, "");
+  const thoughtText = collectTurnThoughts(steps, cfg.thoughtText || "");
   const hasThought = Boolean(thoughtText);
-  const thoughtKey = cfg.thoughtKey || "";
-  const thoughtOpen = hasThought && state.openThoughts.has(thoughtKey);
+  const thoughtKey = cfg.thoughtKey || (hasSteps ? "th-act-" + steps[0].msg.seq : "");
+  const thoughtOpen = Boolean(thoughtKey) && hasThought && state.openThoughts.has(thoughtKey);
+  const thoughtActiveNow = Boolean(cfg.inFlight && !cfg.hasContent && (cfg.botState === "thinking" || cfg.thoughtStreaming));
+  const stepsRunningNow = Boolean(cfg.inFlight && (cfg.botState === "running_tool" || toolEntries.some((e) => e.status === "running")));
 
   const whenText = cfg.createdAt ? fmtShortWhen(cfg.createdAt) : "";
   const whenTitle = cfg.createdAt ? fmtDate(cfg.createdAt) : "";
@@ -2680,26 +2857,26 @@ function renderTurnHeaderAndDrawers(cfg) {
   if (whenText) {
     chips.push(`<span class="turn-time" title="${escAttr(whenTitle)}">${esc(whenText)}</span>`);
   }
+  // Slot 1: ALWAYS Thought / Thinking (never placed after Steps).
   if (hasThought) {
     chips.push(
-      `<button type="button" class="turn-chip thought ${thoughtOpen ? "open" : ""} ${cfg.thoughtStreaming ? "streaming" : ""}" data-action="toggle-thought" data-key="${escAttr(thoughtKey)}"><span class="turn-chev">${thoughtOpen ? "▾" : "▸"}</span><span>${cfg.thoughtStreaming ? "Thinking…" : "Thought"}</span></button>`
+      `<button type="button" class="turn-chip thought ${thoughtOpen ? "open" : ""} ${thoughtActiveNow ? "streaming" : ""}" data-action="toggle-thought" data-key="${escAttr(thoughtKey)}"><span class="turn-chev">${thoughtOpen ? "▾" : "▸"}</span><span class="thought-chip-label">${thoughtActiveNow ? "Thinking…" : "Thought"}</span></button>`
+    );
+  } else if (cfg.inFlight && !cfg.hasContent) {
+    chips.push(
+      `<span class="turn-chip thought streaming" id="stream-thought-chip" aria-live="polite"><span>${cfg.botState === "compacting" ? "Compacting…" : "Thinking…"}</span></span>`
     );
   }
+  // Slot 2: ALWAYS Steps (never jumps left of Thought).
   if (hasSteps) {
     chips.push(
-      `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${cfg.inFlight ? "in-flight" : ""}" data-action="toggle-activity" data-key="${escAttr(actKey)}"><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`
+      `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-action="toggle-activity" data-key="${escAttr(actKey)}"><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-failed-pill">✕ ${failedCount} failed</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`
     );
   }
   if (thoughtOpen || stepsOpen) {
     chips.push(
       `<button type="button" class="turn-tall-btn ${drawersTall ? "active" : ""}" data-action="toggle-activity-tall" aria-pressed="${drawersTall ? "true" : "false"}" title="${drawersTall ? "Normal height (applies to all turns)" : "Full height (applies to all turns)"}">${drawersTall ? "⊟" : "⊞"}</button>`
     );
-  }
-  if (cfg.streaming && !hasThought) {
-    if (!cfg.hasContent) {
-      // Bot is thinking in queue wait or prompt prefill before the first token.
-      chips.push(`<span class="turn-chip thought streaming" aria-live="polite"><span>Thinking…</span></span>`);
-    }
   }
   if (!chips.length && cfg.streaming) {
     chips.push(`<span class="turn-time streaming-label">Responding…</span>`);
@@ -2709,18 +2886,63 @@ function renderTurnHeaderAndDrawers(cfg) {
   let drawers = "";
   if (thoughtOpen) {
     const idAttr = cfg.streamThought ? ` id="stream-reasoning"` : "";
-    drawers += `<div class="turn-drawer thought ${drawersTall ? "tall" : ""}"${idAttr}>${esc(thoughtText)}</div>`;
+    drawers += `<div class="turn-drawer thought ${drawersTall ? "tall" : ""}"${idAttr} data-thought-key="${escAttr(thoughtKey)}" data-prior-thoughts="${escAttr(priorThoughtText)}">${esc(thoughtText)}</div>`;
   }
   if (stepsOpen) {
-    drawers += `<div class="turn-drawer steps activity-strip ${cfg.inFlight ? "in-flight" : ""} ${drawersTall ? "tall" : ""}"><div class="activity-strip-body" data-strip-key="${escAttr(actKey)}" data-in-flight="${cfg.inFlight ? "1" : "0"}">${renderActivityStepDetails(steps, entries)}</div></div>`;
+    drawers += `<div class="turn-drawer steps activity-strip ${stepsRunningNow ? "in-flight" : ""} ${drawersTall ? "tall" : ""}"><div class="activity-strip-body" data-strip-key="${escAttr(actKey)}" data-in-flight="${cfg.inFlight ? "1" : "0"}">${renderActivityStepDetails(steps, entries)}</div></div>`;
   }
-  return `${bar}${drawers}`;
+
+  const turnKey = cfg.turnKey || actKey || thoughtKey || "turn";
+  const failures = renderTurnFailures(failedEntries, cfg.botId || "bot", turnKey);
+
+  // Calm live progress window shown while the bot is thinking or executing tools
+  // before streaming final prose, so the user sees live thoughts and active tool
+  // commands without having to expand a drawer first.
+  let liveBox = "";
+  if (cfg.inFlight && !cfg.hasContent && !thoughtOpen) {
+    let runningEntry = null;
+    for (let i = toolEntries.length - 1; i >= 0; i--) {
+      if (toolEntries[i].status === "running") {
+        runningEntry = toolEntries[i];
+        break;
+      }
+    }
+    let statusRow = "";
+    if (runningEntry) {
+      statusRow = `<button type="button" class="turn-live-status running" data-action="toggle-activity" data-key="${escAttr(actKey)}" title="Click to inspect tool steps"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(runningEntry.toolName) + " " + runningEntry.summary)}</span></button>`;
+    } else if (cfg.botState === "running_tool" && cfg.currentActivity) {
+      statusRow = `<div class="turn-live-status running"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(cfg.currentActivity) + " " + cfg.currentActivity)}</span></div>`;
+    } else {
+      const label = cfg.botState === "compacting" ? "Compacting context…" : "Thinking…";
+      const meta = count > 0 ? `<span class="turn-live-meta">· ${count} step${count === 1 ? "" : "s"} run</span>` : "";
+      statusRow = hasThought
+        ? `<button type="button" class="turn-live-status thinking" data-action="toggle-thought" data-key="${escAttr(thoughtKey)}" title="Click to expand full thoughts"><span class="turn-live-dot"></span><span class="turn-live-verb">${esc(label)}</span>${meta}</button>`
+        : `<div class="turn-live-status thinking"><span class="turn-live-dot"></span><span class="turn-live-verb">${esc(label)}</span>${meta}</div>`;
+    }
+    liveBox = `
+      <div class="turn-live-box" id="turn-live-box">
+        ${statusRow}
+        <div class="turn-live-thought mono" id="stream-thought-live" data-prior-thoughts="${escAttr(priorThoughtText)}" ${hasThought ? "" : "hidden"}>${esc(thoughtText)}</div>
+      </div>`;
+  }
+
+  return `${bar}${drawers}${failures}${liveBox}`;
 }
 
 function renderActivityStrip(steps, opts = {}) {
   const lastStep = steps[steps.length - 1];
   const createdAt = !opts.inFlight && lastStep && lastStep.msg ? lastStep.msg.created_at : "";
-  return `<div class="msg assistant activity-only">${renderTurnHeaderAndDrawers({ steps, inFlight: opts.inFlight, createdAt, interviewByCallId: opts.interviewByCallId })}</div>`;
+  const firstSeq = steps[0] && steps[0].msg ? steps[0].msg.seq : "act";
+  return `<div class="msg assistant activity-only">${renderTurnHeaderAndDrawers({
+    steps,
+    botId: opts.botId || "",
+    turnKey: "act-" + firstSeq,
+    inFlight: opts.inFlight,
+    botState: opts.botState || "",
+    currentActivity: opts.currentActivity || "",
+    createdAt,
+    interviewByCallId: opts.interviewByCallId,
+  })}</div>`;
 }
 
 function toolIcon(name) {
@@ -2824,8 +3046,10 @@ function buildPairedSteps(steps, opts = {}) {
         let status = "done";
         let resultText = hasResult ? resultMap.get(id) : "";
         let pending = false;
+        let failure = null;
         if (hasResult) {
-          status = "done";
+          failure = detectToolFailure(name, resultText);
+          status = failure ? "failed" : "done";
         } else if (iv) {
           if (iv.status === "awaiting") {
             status = "awaiting";
@@ -2851,6 +3075,7 @@ function buildPairedSteps(steps, opts = {}) {
           resultText,
           pending,
           status,
+          failure,
         };
         if (name === "show_file") {
           entry.path = rawArgs.path || rawArgs.file_path || "";
@@ -2861,7 +3086,16 @@ function buildPairedSteps(steps, opts = {}) {
       }
     } else if (m.role === "tool") {
       if (m.tool_call_id && consumed.has(m.tool_call_id)) continue; // already paired
-      entries.push({ index: ++idx, kind: "orphan", text: m.content, toolCallId: m.tool_call_id });
+      const failure = detectToolFailure("", m.content);
+      entries.push({
+        index: ++idx,
+        kind: "orphan",
+        text: m.content,
+        resultText: m.content,
+        toolCallId: m.tool_call_id,
+        status: failure ? "failed" : "done",
+        failure,
+      });
     }
   }
   return entries;
@@ -2869,7 +3103,10 @@ function buildPairedSteps(steps, opts = {}) {
 
 function renderPairedStepHeader(e) {
   if (e.kind === "thought") return `<div class="activity-step-head thought">💭 Thought</div>`;
-  if (e.kind === "orphan") return `<div class="activity-step-head">↩ Tool result</div>`;
+  if (e.kind === "orphan") {
+    const st = e.status === "failed" ? `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>` : "";
+    return `<div class="activity-step-head">↩ Tool result${st}</div>`;
+  }
   let status;
   if (e.status === "running" || (e.status === undefined && e.pending)) {
     status = `<span class="step-status running">⏳ running…</span>`;
@@ -2877,6 +3114,8 @@ function renderPairedStepHeader(e) {
     status = `<span class="step-status awaiting">💬 awaiting answer</span>`;
   } else if (e.status === "stopped") {
     status = `<span class="step-status stopped">— stopped</span>`;
+  } else if (e.status === "failed") {
+    status = `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`;
   } else {
     status = `<span class="step-status done">✓</span>`;
   }
@@ -2889,11 +3128,11 @@ function renderPairedStepHeader(e) {
 
 function renderPairedStepBody(e) {
   if (e.kind === "thought") return `<div class="activity-step-body">${esc(e.text)}</div>`;
-  if (e.kind === "orphan") return `<div class="activity-step-body mono">${esc(e.text)}</div>`;
+  if (e.kind === "orphan") return `<div class="activity-step-body mono ${e.status === "failed" ? "failed" : ""}">${esc(e.text)}</div>`;
   let html = "";
   if (e.argsText) html += `<div class="activity-step-subhead">Args</div><div class="activity-step-body mono">${esc(e.argsText)}</div>`;
   if (e.pending) html += `<div class="activity-step-body pending">…</div>`;
-  else if (e.resultText) html += `<div class="activity-step-subhead">Result</div><div class="activity-step-body mono result">${esc(e.resultText)}</div>`;
+  else if (e.resultText) html += `<div class="activity-step-subhead">Result</div><div class="activity-step-body mono result ${e.status === "failed" ? "failed" : ""}">${esc(e.resultText)}</div>`;
   return html;
 }
 
@@ -2902,7 +3141,7 @@ function renderActivityStepDetails(steps, prebuiltEntries) {
   return entries
     .map(
       (e) => `
-    <div class="activity-step ${e.pending ? "pending" : ""}">
+    <div class="activity-step ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""}">
       ${renderPairedStepHeader(e)}
       ${renderPairedStepBody(e)}
     </div>`
@@ -2940,9 +3179,11 @@ function renderUserMessage(m) {
     </div>`;
 }
 
-function renderAssistantTurn(m, steps = [], _botId = "", opts = {}) {
+function renderAssistantTurn(m, steps = [], botId = "", opts = {}) {
   const head = renderTurnHeaderAndDrawers({
     steps,
+    botId,
+    turnKey: "msg-" + m.seq,
     thoughtText: m.reasoning_content || "",
     thoughtKey: "th-" + m.seq,
     createdAt: m.created_at,
@@ -3322,10 +3563,29 @@ function reconcileStreamContent(host, content) {
   }
 }
 
-function renderStreaming(s) {
+function renderStreaming(s, trailingSteps = [], botId = "", opts = {}) {
+  const hasContent = Boolean(s && s.content);
+  const bid = botId || (s && s.botId) || "";
+  const head = renderTurnHeaderAndDrawers({
+    steps: trailingSteps,
+    botId: bid,
+    turnKey: trailingSteps.length ? "act-" + trailingSteps[0].msg.seq : "stream-" + bid,
+    inFlight: true,
+    botState: opts.botState || "",
+    currentActivity: opts.currentActivity || "",
+    thoughtText: (s && s.reasoning) || "",
+    thoughtKey: "th-stream-" + bid,
+    thoughtStreaming: Boolean(s && s.reasoning) && !hasContent,
+    streamThought: true,
+    streaming: true,
+    hasContent,
+    interviewByCallId: opts.interviewByCallId,
+  });
+  const prose = hasContent ? `<div class="msg-content"><div id="stream-content" class="stream-blocks">${streamBlocksHTML(s.content)}</div></div>` : "";
   return `
     <div class="msg assistant final" id="msg-stream">
-      <div class="msg-content"><div id="stream-content" class="stream-blocks">${streamBlocksHTML(s.content)}</div></div>
+      ${head}
+      ${prose}
     </div>`;
 }
 
@@ -3435,12 +3695,10 @@ function computeInterviewStepMap(thread, activeIds, activeSecretIds) {
 function renderTimeline(bot, thread, pod) {
   const botSt = botStateOf(bot);
   const liveStream = getStream(bot.id);
-  // While a turn is actively thinking or running tools, keep live status in the
-  // unified top bar only instead of flickering/swapping Thought & step chips
-  // above the streaming output. Settled turns still show Thought & Steps chips.
-  const turnInFlight =
-    botSt.state === "thinking" || botSt.state === "running_tool" || Boolean(liveStream);
-  const { items } = buildTimelineItems(thread, { attachTrailingToStream: turnInFlight });
+  const botWorking =
+    botSt.state === "thinking" || botSt.state === "running_tool" || botSt.state === "compacting";
+  const turnInFlight = botWorking || Boolean(liveStream);
+  const { items, trailingSteps } = buildTimelineItems(thread, { attachTrailingToStream: turnInFlight });
   const activeIds = computeActiveInterviewIds(thread);
   const activeSecretIds = computeActiveSecretIds(thread);
   const activeAlerts = computeActiveAlerts(thread);
@@ -3454,12 +3712,19 @@ function renderTimeline(bot, thread, pod) {
   const body = items
     .map((it) => {
       if (it.kind === "checkpoint") return renderCheckpoint(it.cp);
-      if (it.kind === "activity") return renderActivityStrip(it.steps, { inFlight: false, interviewByCallId });
+      if (it.kind === "activity") return renderActivityStrip(it.steps, { inFlight: false, botId: bot.id, interviewByCallId });
       if (it.kind === "assistant_turn") return renderAssistantTurn(it.msg, it.steps, bot.id, { interviewByCallId });
       return renderMessage(it.msg, pod, { activeInterviewIds: activeIds, activeSecretIds, activeAlertIds: activeAlerts.activeIds });
     })
     .join("");
-  const stream = liveStream && liveStream.content ? renderStreaming(liveStream) : "";
+  const activeStream = turnInFlight ? liveStream || { botId: bot.id, content: "", reasoning: "" } : null;
+  const stream = activeStream
+    ? renderStreaming(activeStream, trailingSteps, bot.id, {
+        interviewByCallId,
+        botState: botSt.state,
+        currentActivity: botSt.current_activity || "",
+      })
+    : "";
   return `${loadBtn}${loading}<div class="timeline">${body}${stream}</div>`;
 }
 
@@ -3570,12 +3835,16 @@ function updateThreadHead(_bot) {
 
 function updateThreadBanner(bot, pod) {
   const slot = $("#thread-banner-slot");
-  if (!slot || !bot) return;
+  if (!slot) return;
+  const autoLockHTML = computeExpiringUnlockedPods()
+    .map((info) => renderAutoLockWarningBanner(info))
+    .join("");
   // A locked encrypted Pod renders a full-pane lock screen instead of the
-  // banner + timeline, so suppress both the old lock banner and any pause
-  // banner while locked.
-  if (isPodLocked(pod)) {
-    slot.innerHTML = "";
+  // timeline, so suppress bot-scoped alerts and pause banners while locked,
+  // while still surfacing global <20% FIDO auto-lock warnings for any other
+  // unlocked encrypted Pods.
+  if (!bot || isPodLocked(pod)) {
+    slot.innerHTML = autoLockHTML;
     return;
   }
   const s = botStateOf(bot).state;
@@ -3583,7 +3852,7 @@ function updateThreadBanner(bot, pod) {
   const paused = s === "paused_hops" || (thread.pausedEvents && thread.pausedEvents.length > 0);
   const { activeList } = computeActiveAlerts(thread);
   const alertHTML = activeList.map((item) => renderPinnedAlertBanner(bot, item)).join("");
-  slot.innerHTML = alertHTML + (paused ? pauseBanner() : "");
+  slot.innerHTML = autoLockHTML + alertHTML + (paused ? pauseBanner() : "");
 }
 
 function isNearBottom(el) {
@@ -3794,25 +4063,46 @@ function scrollForStreamingTurn(scrollEl, anchorEl) {
 }
 
 function snapshotActivityScroll(root) {
-  const snap = {};
+  const snap = { strips: {}, thoughts: {} };
   root.querySelectorAll(".activity-strip-body[data-strip-key]").forEach((el) => {
-    snap[el.dataset.stripKey] = {
+    snap.strips[el.dataset.stripKey] = {
       scrollTop: el.scrollTop,
       atBottom: el.scrollHeight - el.scrollTop - el.clientHeight < 32,
+    };
+  });
+  root.querySelectorAll(".turn-drawer.thought[data-thought-key]").forEach((el) => {
+    snap.thoughts[el.dataset.thoughtKey] = {
+      scrollTop: el.scrollTop,
+      atBottom: el.scrollHeight - el.scrollTop - el.clientHeight < 36,
     };
   });
   return snap;
 }
 
 function restoreActivityScroll(root, snap) {
+  const strips = (snap && snap.strips) || {};
+  const thoughts = (snap && snap.thoughts) || {};
   root.querySelectorAll(".activity-strip-body[data-strip-key]").forEach((el) => {
-    const s = snap[el.dataset.stripKey];
+    const s = strips[el.dataset.stripKey];
     if (!s) return;
     const strip = el.closest(".activity-strip");
     const inFlight = el.dataset.inFlight === "1" || Boolean(strip && strip.classList.contains("in-flight"));
     if (s.atBottom && inFlight) el.scrollTop = el.scrollHeight;
     else el.scrollTop = s.scrollTop;
   });
+  root.querySelectorAll(".turn-drawer.thought[data-thought-key]").forEach((el) => {
+    const s = thoughts[el.dataset.thoughtKey];
+    if (!s) {
+      if (el.id === "stream-reasoning") el.scrollTop = el.scrollHeight;
+      return;
+    }
+    if (s.atBottom && el.id === "stream-reasoning") el.scrollTop = el.scrollHeight;
+    else el.scrollTop = s.scrollTop;
+  });
+  const liveThought = root.querySelector("#stream-thought-live");
+  if (liveThought && !liveThought.hidden) {
+    liveThought.scrollTop = liveThought.scrollHeight;
+  }
 }
 
 function updateThreadTimeline(bot, pod, opts = {}) {
@@ -3860,14 +4150,16 @@ function renderMain(opts = {}) {
   const pod = selectedPod();
   if (!bot && pod && isPodLocked(pod)) {
     state.mountedBotId = null;
-    $("#main").innerHTML = `<div class="thread"><div class="thread-stage"><div class="thread-scroll" id="thread-scroll">${renderLockedThreadScreen(pod)}</div></div></div>`;
+    $("#main").innerHTML = `<div class="thread"><div id="thread-banner-slot"></div><div class="thread-stage"><div class="thread-scroll" id="thread-scroll">${renderLockedThreadScreen(pod)}</div></div></div>`;
+    updateThreadBanner(null, pod);
     renderHeader();
     applyWorkspaceLayout();
     return;
   }
   if (!bot || !pod) {
     state.mountedBotId = null;
-    $("#main").innerHTML = emptyState();
+    $("#main").innerHTML = `<div class="thread"><div id="thread-banner-slot"></div><div class="thread-stage">${emptyState()}</div></div>`;
+    updateThreadBanner(null, null);
     renderHeader();
     applyWorkspaceLayout();
     return;
@@ -6493,7 +6785,7 @@ function openPodModal(existing) {
           <span class="label">${POD_LOCKED_EMOJI} Encrypt workspace volume (zero-knowledge gocryptfs)</span>
         </label>
         <div class="small muted" style="margin:4px 0 0 2px">
-          Opt-in AES-256-GCM encryption at rest wrapped by your WebAuthn PRF hardware key and offline recovery key. Locks on inactivity (12h default) and on every Ratchet restart. Incoming webhooks are disabled on encrypted Pods.
+          Opt-in AES-256-GCM encryption at rest wrapped by your WebAuthn PRF hardware key and offline recovery key. Auto-locks when the FIDO auth timeout expires (12h default) and on every Ratchet restart. Incoming webhooks are disabled on encrypted Pods.
         </div>
         <div id="pod-encrypt-options" hidden style="margin-top:10px">
           ${
@@ -6505,9 +6797,9 @@ function openPodModal(existing) {
               : ""
           }
           ${field(
-            "Auto-lock inactivity timeout (hours)",
+            "FIDO auth auto-lockout (hours)",
             `<input type="number" name="auto_lock_hours" min="0.05" step="any" value="${escAttr(String(defaultAutoLockHours))}">`,
-            "Default 12 hours — wipes the Pod's volume key from RAM and tears down the container when idle"
+            "Default 12 hours after FIDO authentication — wipes the Pod's volume key from RAM and tears down the container when the auth window expires"
           )}
         </div>
       </div>`
@@ -6517,7 +6809,7 @@ function openPodModal(existing) {
         <div class="vault-pod-status-row">
           <div>
             <div style="font-weight:600">${lockedNow ? `${POD_LOCKED_EMOJI} Encrypted workspace · Locked` : `${POD_UNLOCKED_EMOJI} Encrypted workspace · Unlocked in RAM`}</div>
-            <div class="small muted">${
+            <div class="small muted" id="pod-modal-autolock-status">${
               lockedNow
                 ? "Volume key is not in memory; unlock with your hardware key or offline recovery key."
                 : `Auto-locks ${fmtRelativeUntil(p.vm_status && p.vm_status.unlocked_until)} or on Ratchet restart.`
@@ -6527,7 +6819,8 @@ function openPodModal(existing) {
           ${
             lockedNow
               ? `<button type="button" class="btn small primary" data-action="open-unlock-pod" data-pod-id="${escAttr(p.id)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button>`
-              : `<button type="button" class="btn small danger" data-action="lock-pod" data-pod-id="${escAttr(p.id)}">${POD_LOCKED_EMOJI} Lock Pod</button>`
+              : `<button type="button" class="btn small primary" data-action="pod-extend-unlock" data-pod-id="${escAttr(p.id)}" data-extend-pod-btn="${escAttr(p.id)}" title="Touch the FIDO2 security key that unlocked this Pod to extend its FIDO auth timeout (Shift+click for +24h)">🔑 Extend Timeout</button>
+                 <button type="button" class="btn small danger" data-action="lock-pod" data-pod-id="${escAttr(p.id)}">${POD_LOCKED_EMOJI} Lock Pod</button>`
           }
           ${!lockedNow ? `<button type="button" class="btn small ghost" data-action="pod-export-workspace" data-pod-id="${escAttr(p.id)}">🔒 Export (.7z.fido)</button>` : ""}
           <button type="button" class="btn small ghost" data-action="open-decrypt-archive">🔓 Decrypt .7z.fido…</button>
@@ -6536,9 +6829,9 @@ function openPodModal(existing) {
         <div class="small muted" style="margin:8px 0 0 0">Incoming webhooks are disabled on encrypted Pods.</div>
         <div style="margin-top:10px">
           ${field(
-            "Auto-lock inactivity timeout (hours)",
+            "FIDO auth auto-lockout (hours)",
             `<input type="number" name="auto_lock_hours" min="0.05" step="any" value="${escAttr(String(autoLockHoursVal))}">`,
-            "Wipes the Pod's volume key from RAM after this period without activity"
+            "Duration after FIDO authentication before the Pod's volume key is wiped from RAM (extend anytime with your security key)"
           )}
         </div>
       </div>`
@@ -8955,7 +9248,7 @@ function renderUnlockPodBody(pod) {
   const hrs = Number(((pod.auto_lock_seconds || 43200) / 3600).toFixed(1));
   return `
     <div class="muted small" style="margin-bottom:14px">
-      Unlock <b>${esc(pod.display_name || pod.slug)}</b> into Control Plane RAM (auto-locks after ${hrs}h of inactivity or on daemon restart).
+      Unlock <b>${esc(pod.display_name || pod.slug)}</b> into Control Plane RAM (auto-locks ${hrs}h after authentication or on daemon restart).
     </div>
     ${
       mode === "webauthn"
@@ -10385,6 +10678,7 @@ async function refreshPods() {
   reconcileUnread();
   renderSidebar();
   renderMain();
+  syncAutoLockWarnings({ skipSidebarRender: true, skipBannerRender: true });
   if (state.selectedBotId) await loadThread(state.selectedBotId);
 }
 
@@ -13288,8 +13582,64 @@ function updateTerminalCountdownBadge(pod) {
   const until = pod.vm_status && pod.vm_status.unlocked_until;
   badge.textContent = `🔒 Locks in ${fmtCountdown(until)}`;
   const ms = until ? new Date(until).getTime() - Date.now() : NaN;
-  badge.classList.toggle("warn", Number.isFinite(ms) && ms > 0 && ms < 15 * 60 * 1000);
-  badge.classList.toggle("critical", Number.isFinite(ms) && ms > 0 && ms < 2 * 60 * 1000);
+  const totalMs = podAutoLockWindowMs(pod);
+  const warnMs = totalMs > 0 ? totalMs * 0.2 : 15 * 60 * 1000;
+  const critMs = totalMs > 0 ? Math.min(2 * 60 * 1000, totalMs * 0.05) : 2 * 60 * 1000;
+  badge.classList.toggle("warn", Number.isFinite(ms) && ms > 0 && ms < warnMs);
+  badge.classList.toggle("critical", Number.isFinite(ms) && ms > 0 && ms <= critMs);
+}
+
+let lastAutoLockWarnSig = "";
+let lastAutoLockExpiredRefreshAt = 0;
+
+function syncAutoLockWarnings(opts = {}) {
+  const nowMs = Date.now();
+  const expiring = computeExpiringUnlockedPods(nowMs);
+  const sig = expiring.map((x) => `${x.pod.id}:${x.critical ? "c" : "w"}`).join(",");
+
+  for (const x of expiring) {
+    const leaseKey = `${x.pod.id}@${x.untilIso}`;
+    if (!state.warnedAutoLockLeases.has(leaseKey)) {
+      state.warnedAutoLockLeases.add(leaseKey);
+      const podTitle = x.pod.display_name || x.pod.slug || "Pod";
+      toast(
+        `⚠️ Encrypted Pod "${podTitle}" has ${x.pctLabel} FIDO auth time left (${fmtCountdown(x.untilIso)}) — extend timeout lest it auto-lock.`,
+        "warn"
+      );
+    }
+  }
+
+  if (sig !== lastAutoLockWarnSig) {
+    lastAutoLockWarnSig = sig;
+    if (!opts.skipSidebarRender && !activeSidebarDrag) {
+      renderSidebar();
+    }
+    if (!opts.skipBannerRender) {
+      updateThreadBanner(selectedBot(), selectedPod());
+    }
+  } else {
+    for (const x of expiring) {
+      const cd = fmtCountdown(x.untilIso);
+      const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(x.pod.id) : x.pod.id;
+      document.querySelectorAll(`[data-autolock-countdown-pod="${escId}"]`).forEach((el) => {
+        if (el.textContent !== cd) el.textContent = cd;
+      });
+      document.querySelectorAll(`[data-autolock-pct-pod="${escId}"]`).forEach((el) => {
+        if (el.textContent !== x.pctLabel) el.textContent = x.pctLabel;
+      });
+    }
+  }
+
+  for (const pod of state.pods || []) {
+    if (!pod || !pod.encrypted || isPodLocked(pod)) continue;
+    const u = pod.vm_status && pod.vm_status.unlocked_until;
+    const ms = u ? new Date(u).getTime() - nowMs : NaN;
+    if (Number.isFinite(ms) && ms <= 0 && nowMs - lastAutoLockExpiredRefreshAt > 15000) {
+      lastAutoLockExpiredRefreshAt = nowMs;
+      void refreshPods();
+      break;
+    }
+  }
 }
 
 function startTerminalCountdown(ctrl, pod) {
@@ -13860,14 +14210,20 @@ async function stopPodTerminal(pod) {
 }
 
 async function reupPodUnlock(pod, hours = 0) {
-  const btn = document.querySelector(`.term-reup[data-pod-id="${pod.id}"]`);
+  const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(pod.id) : pod.id;
+  const btns = [
+    ...document.querySelectorAll(`[data-extend-pod-btn="${escId}"], .term-reup[data-pod-id="${escId}"]`),
+  ];
   if (!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.get)) {
     toast("WebAuthn is unavailable in this browser context (requires HTTPS or localhost).", "error");
     return;
   }
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "🔑 Touch key…";
+  const savedLabels = btns.map((el) => ({ el, text: el.textContent }));
+  for (const el of btns) {
+    el.disabled = true;
+    if (!el.classList.contains("autolock-warn") && el.dataset.action !== "pod-extend-unlock-24h") {
+      el.textContent = "🔑 Touch key…";
+    }
   }
   try {
     const begin = await api(`/api/pods/${encodeURIComponent(pod.id)}/unlock/reup/begin`, { method: "POST", body: {} });
@@ -13910,17 +14266,28 @@ async function reupPodUnlock(pod, hours = 0) {
     if (res && res.unlocked_until) {
       pod.vm_status = pod.vm_status || {};
       pod.vm_status.unlocked_until = res.unlocked_until;
+      if (Number(res.auto_lock_seconds) > 0) {
+        pod.vm_status.auto_lock_seconds = Number(res.auto_lock_seconds);
+      }
     }
-    toast(hours ? "Timeout extended (+24h)" : "Timeout extended", "ok");
+    toast(hours ? "FIDO auth timeout extended (+24h)" : "FIDO auth timeout extended", "ok");
     renderSidebar();
+    updateThreadBanner(selectedBot(), selectedPod());
+    syncAutoLockWarnings({ skipSidebarRender: true, skipBannerRender: true });
+    const modalStatus = $(`#modal-root form[data-form="pod"][data-id="${escId}"] #pod-modal-autolock-status`);
+    if (modalStatus) {
+      modalStatus.textContent = `Auto-locks ${fmtRelativeUntil(pod.vm_status && pod.vm_status.unlocked_until)} or on Ratchet restart.`;
+    }
     const ctrl = getTerminalCtrl(pod.id);
     if (ctrl && ctrl.ws && ctrl.term) updateTerminalToolbar(pod, ctrl);
   } catch (e) {
     toast(e.message, "error");
   } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "↻ Extend timeout";
+    for (const s of savedLabels) {
+      if (s.el && s.el.isConnected) {
+        s.el.disabled = false;
+        s.el.textContent = s.text;
+      }
     }
   }
 }
@@ -14133,8 +14500,9 @@ function handleMessageCreated(ev) {
   if (!thread.messages.some((m) => m.seq === msg.seq)) thread.messages.push(msg);
   thread.messages.sort((a, b) => a.seq - b.seq);
   if (msg.role === "assistant" || msg.event_type === "assistant_reply" || msg.event_type === "error_notice") {
+    const isFinalReply = !(Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0);
     const streamKey = "th-stream-" + botId;
-    if (state.openThoughts.has(streamKey) && msg.seq) {
+    if (isFinalReply && state.openThoughts.has(streamKey) && msg.seq) {
       state.openThoughts.delete(streamKey);
       state.openThoughts.add("th-" + msg.seq);
       persistOpenThoughts();
@@ -14180,7 +14548,10 @@ function handleMessageCreated(ev) {
   if (state.selectedBotId === botId) {
     updateThreadHead(selectedBot());
     updateThreadBanner(selectedBot(), selectedPod());
-    const scrollOpt = msg.role === "assistant" || msg.event_type === "assistant_reply" ? { scroll: "assistant", targetMsgSeq: msg.seq } : { scroll: "bottom" };
+    const isFinalAssistant =
+      (msg.role === "assistant" || msg.event_type === "assistant_reply") &&
+      !(Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0);
+    const scrollOpt = isFinalAssistant ? { scroll: "assistant", targetMsgSeq: msg.seq } : { scroll: "bottom" };
     updateThreadTimeline(selectedBot(), selectedPod(), scrollOpt);
   }
   renderSidebar();
@@ -14248,8 +14619,25 @@ function handleReasoningDelta(ev) {
     if (!streamExisted || first) {
       updateThreadHead(selectedBot());
     }
+    const streamEl = $("#msg-stream");
+    const placeholderChip = $("#stream-thought-chip");
+    if (!streamEl || placeholderChip) {
+      updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
+      return;
+    }
     const el = $("#stream-reasoning");
-    if (el) el.textContent = stream.reasoning;
+    if (el) {
+      const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+      el.textContent = combinePriorAndLiveThoughts(el.dataset.priorThoughts, stream.reasoning);
+      if (nearEnd) el.scrollTop = el.scrollHeight;
+    }
+    const liveEl = $("#stream-thought-live");
+    if (liveEl) {
+      liveEl.hidden = false;
+      liveEl.textContent = combinePriorAndLiveThoughts(liveEl.dataset.priorThoughts, stream.reasoning);
+      liveEl.scrollTop = liveEl.scrollHeight;
+    }
+    smartScroll();
   }
 }
 
@@ -14337,8 +14725,9 @@ function handlePodVMStatus(ev) {
       }
     }
 
+    updateThreadBanner(selectedBot(), selPod);
+    syncAutoLockWarnings({ skipSidebarRender: true, skipBannerRender: true });
     if (selPod && selPod.id === podId && selectedBot()) {
-      updateThreadBanner(selectedBot(), selPod);
       if (nowLocked !== prevLocked) syncWorkspacePane();
       else if (activeWorkspaceView() === "terminal") syncTerminalPane(selPod);
     }
@@ -14515,9 +14904,15 @@ document.addEventListener("click", (e) => {
       if (pod) void stopPodTerminal(pod);
       break;
     }
-    case "term-reup-unlock": {
+    case "term-reup-unlock":
+    case "pod-extend-unlock": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
       if (pod) void reupPodUnlock(pod, e.shiftKey ? 24 : 0);
+      break;
+    }
+    case "pod-extend-unlock-24h": {
+      const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
+      if (pod) void reupPodUnlock(pod, 24);
       break;
     }
     case "ws-open-dir": {
@@ -14997,6 +15392,15 @@ document.addEventListener("click", (e) => {
       persistTallDrawers();
       const bot = selectedBot();
       if (bot) updateThreadTimeline(bot, selectedPod());
+      break;
+    }
+    case "toggle-tool-fail": {
+      const key = el.dataset.key;
+      if (!key) break;
+      if (state.openToolFailures.has(key)) state.openToolFailures.delete(key);
+      else state.openToolFailures.add(key);
+      const bot = selectedBot();
+      if (bot) updateThreadTimeline(bot, selectedPod(), { scroll: "keep" });
       break;
     }
     case "pod-tab":
@@ -15585,11 +15989,17 @@ async function init() {
 
   // Clear unread for the selected bot when the tab becomes visible again.
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.selectedBotId) {
-      const pod = selectedPod();
-      if (pod && !isPodLocked(pod)) markBotRead(state.selectedBotId);
+    if (!document.hidden) {
+      syncAutoLockWarnings();
+      if (state.selectedBotId) {
+        const pod = selectedPod();
+        if (pod && !isPodLocked(pod)) markBotRead(state.selectedBotId);
+      }
     }
   });
+  setInterval(() => {
+    if (!document.hidden) syncAutoLockWarnings();
+  }, 5000);
 
   // Unlock & warm the shared TTS AudioContext on standard browser user-activation
   // events (separate from the microphone ctx so stopVoiceStreams() never kills

@@ -107,9 +107,9 @@ type SecretWorkspaceAccessor interface {
 }
 
 // PodKeyring exposes non-mutating read access to a Pod's in-memory 32-byte DEK.
-// PeekPodDEK must NOT refresh the keyring's inactivity auto-lock window, so it
-// is safe for background schedule polling and passive reads. The returned DEK is
-// a fresh copy the caller owns and must zero after use.
+// PeekPodDEK reads the active FIDO-authenticated DEK without extending its
+// auto-lockout window. The returned DEK is a fresh copy the caller owns and
+// must zero after use.
 type PodKeyring interface {
 	PeekPodDEK(podID string) ([]byte, bool)
 }

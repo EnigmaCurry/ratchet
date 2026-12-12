@@ -691,6 +691,11 @@ func (s *Server) overlayVaultLockState(pod model.Pod, st *model.PodVMStatus) {
 	if s.deps.Vault == nil {
 		st.Locked = true
 		st.UnlockedUntil = nil
+		if pod.AutoLockSeconds > 0 {
+			st.AutoLockSeconds = pod.AutoLockSeconds
+		} else {
+			st.AutoLockSeconds = model.DefaultAutoLockSeconds
+		}
 		if st.State == "reaped" {
 			st.State = "locked"
 		}
@@ -699,6 +704,7 @@ func (s *Server) overlayVaultLockState(pod model.Pod, st *model.PodVMStatus) {
 	locked, until := s.deps.Vault.PodLockState(pod)
 	st.Locked = locked
 	st.UnlockedUntil = until
+	st.AutoLockSeconds = s.deps.Vault.PodAutoLockSeconds(pod)
 	if locked && st.State == "reaped" {
 		st.State = "locked"
 	}
@@ -1184,13 +1190,16 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	updated.Locked = s.isPodLocked(updated)
 	if s.deps.Sandbox != nil {
 		_ = s.deps.Sandbox.ApplyPodLimits(r.Context(), updated)
-		if s.deps.Hub != nil {
-			s.deps.Hub.Publish(model.SSEEvent{
-				Type:    "pod_vm_status",
-				PodID:   updated.ID,
-				Payload: s.podVMStatus(r.Context(), updated),
-			})
+		if updated.Locked {
+			_ = s.deps.Sandbox.ResetPodVM(r.Context(), updated)
 		}
+	}
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{
+			Type:    "pod_vm_status",
+			PodID:   updated.ID,
+			Payload: s.podVMStatus(r.Context(), updated),
+		})
 	}
 	writeJSON(w, http.StatusOK, updated)
 }

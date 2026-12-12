@@ -20,8 +20,8 @@ func TestPeekPodDEKDoesNotBumpLastAccessedAt(t *testing.T) {
 	pod := model.Pod{ID: "pod-1", Slug: "infra", Encrypted: true, AutoLockSeconds: 12 * 3600}
 	v.UnlockPodWithDEK(pod, dek)
 
-	// Advance 8 hours. A passive PeekPodDEK must return the key without
-	// refreshing the sliding inactivity window.
+	// Advance 8 hours. PeekPodDEK must return the key without extending the
+	// FIDO authentication auto-lockout window.
 	cur = cur.Add(8 * time.Hour)
 	got, ok := v.PeekPodDEK("pod-1")
 	if !ok || !bytes.Equal(got, dek) {
@@ -30,14 +30,14 @@ func TestPeekPodDEKDoesNotBumpLastAccessedAt(t *testing.T) {
 	ZeroBytes(got)
 
 	// Advance 4h+1s more (12h+1s since unlock) -> the auto-lock must still fire
-	// because PeekPodDEK did NOT extend lastAccessedAt.
+	// because PeekPodDEK did NOT extend the FIDO auth window.
 	cur = cur.Add(4*time.Hour + time.Second)
 	expired := v.SweepExpired()
 	if len(expired) != 1 || expired[0] != "pod-1" {
 		t.Fatalf("SweepExpired = %v, want [pod-1] (PeekPodDEK must not extend auto-lock)", expired)
 	}
 	if _, ok := v.PeekPodDEK("pod-1"); ok {
-		t.Fatal("expected DEK wiped after inactivity auto-lock")
+		t.Fatal("expected DEK wiped after FIDO auth auto-lock")
 	}
 }
 

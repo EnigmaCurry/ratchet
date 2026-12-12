@@ -11,8 +11,9 @@ import (
 	"time"
 )
 
-// DefaultAutoLockSeconds is the default inactivity timeout (12 hours) before an
-// encrypted Pod's in-memory volume key is wiped and the Pod re-locks.
+// DefaultAutoLockSeconds is the default FIDO authentication auto-lockout
+// duration (12 hours) before an encrypted Pod's in-memory volume key is wiped
+// and the Pod re-locks.
 const DefaultAutoLockSeconds = 12 * 3600
 
 // ErrPodLocked is returned when an operation requires a Pod's encrypted
@@ -173,7 +174,7 @@ type Pod struct {
 	MemoryLimitMB           int64             `json:"memory_limit_mb"`   // max RAM in MiB (e.g. 4096); 0 = unlimited
 	Encrypted               bool              `json:"encrypted"`         // true when workspace volume uses gocryptfs encryption
 	EncryptedDEK            string            `json:"-"`                 // AES-256-GCM sealed 256-bit DEK; never serialized to JSON
-	AutoLockSeconds         int               `json:"auto_lock_seconds"` // inactivity auto-lock timeout in seconds (default 12 hours)
+	AutoLockSeconds         int               `json:"auto_lock_seconds"` // FIDO auth auto-lockout duration in seconds (default 12 hours)
 	Locked                  bool              `json:"locked"`            // runtime derived: true when Encrypted && key not in RAM
 	SortOrder               int               `json:"sort_order"`
 	CreatedAt               time.Time         `json:"created_at"`
@@ -369,6 +370,7 @@ type PodVMStatus struct {
 	Encrypted        bool          `json:"encrypted,omitempty"`
 	Locked           bool          `json:"locked,omitempty"`
 	UnlockedUntil    *time.Time    `json:"unlocked_until,omitempty"`
+	AutoLockSeconds  int           `json:"auto_lock_seconds,omitempty"`
 	SampledAt        *time.Time    `json:"sampled_at,omitempty"`
 	IdleSince        *time.Time    `json:"idle_since,omitempty"`
 }
