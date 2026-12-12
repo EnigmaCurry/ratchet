@@ -2017,6 +2017,9 @@ func TestReaperAndStatusIgnoreHostPIDDoubleInitAndTini(t *testing.T) {
 		{pid: 2345678, cmd: "/sbin/docker-init -- /usr/bin/tini -- sleep infinity", running: true},
 		{pid: 2345690, cmd: "/usr/bin/tini -- sleep infinity", running: true},
 		{pid: 2345691, cmd: "sleep infinity", running: true},
+		{pid: 2345692, cmd: "gocryptfs -q -allow_other -force_owner 1000:1000 -noprealloc -passfile /dev/stdin /var/lib/ratchet-cipher /workspace", running: true},
+		{pid: 2345693, cmd: "logger -t gocryptfs-29-logger", running: true},
+		{pid: 2345694, cmd: "/usr/bin/logger -t gocryptfs-142-logger", running: true},
 	}
 	f.mu.Unlock()
 
@@ -2061,12 +2064,21 @@ func TestReaperAndStatusIgnoreHostPIDDoubleInitAndTini(t *testing.T) {
 		t.Fatal("expected workspace volume ratchet-ws-infra to be preserved")
 	}
 
-	// Ensure user-wrapped `tini -- my-daemon` or `sleep 100` are still counted as user workloads.
+	// Ensure user-wrapped `tini -- my-daemon`, `sleep 100`, or user `logger` are still counted as user workloads.
 	if isSystemAnchorProc(500, "/usr/bin/tini -- python3 app.py") {
 		t.Fatal("user command wrapped in tini should not be classified as system anchor")
 	}
 	if isSystemAnchorProc(501, "sleep 100") {
 		t.Fatal("sleep 100 should not be classified as system anchor")
+	}
+	if !isSystemAnchorProc(502, "logger -t gocryptfs-29-logger") {
+		t.Fatal("gocryptfs logger helper should be classified as system anchor")
+	}
+	if !isSystemAnchorProc(503, "/usr/bin/logger -tgocryptfs-9-logger") {
+		t.Fatal("gocryptfs compact -t logger helper should be classified as system anchor")
+	}
+	if isSystemAnchorProc(504, "logger -t myapp hello") {
+		t.Fatal("user logger invocation should not be classified as system anchor")
 	}
 }
 

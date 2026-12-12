@@ -556,6 +556,21 @@ body.sidebar-collapsed .avatar-tv {
   white-space: nowrap;
   transition: opacity 0.12s ease;
 }
+.avatar-tv-bar[hidden],
+.avatar-tv-name[hidden] {
+  display: none !important;
+}
+.avatar-tv.has-own-nameplate .avatar-tv-bar {
+  background: none;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+.avatar-tv.has-own-nameplate .avatar-tv-name {
+  display: none;
+}
+.avatar-tv.has-own-nameplate .avatar-tv-stop {
+  pointer-events: auto;
+}
 .avatar-tv.is-mini .avatar-tv-bar,
 .avatar-tv.is-mini .avatar-tv-live,
 body.sidebar-collapsed .avatar-tv-bar,

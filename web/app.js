@@ -1530,7 +1530,9 @@ function syncAvatarTVMeta() {
   } else if (state.previewAvatarHead) {
     headId = normalizeAvatarHead(state.previewAvatarHead);
     avatarConfig = state.previewAvatarConfig || "";
-    label = "Preview";
+    const modalNameInput = document.querySelector('#modal-root form[data-form="bot"] input[name="display_name"], #modal-root form[data-form="bot"] input[name="name"]');
+    const draftName = modalNameInput ? String(modalNameInput.value || "").trim() : "";
+    label = draftName || (sel && !lockedSel && (sel.display_name || sel.name)) || "Preview";
     isPreview = true;
   } else if (sel && !lockedSel) {
     const ch = resolveBotChannel(sel, all);
@@ -7301,6 +7303,7 @@ function isSystemProc(p) {
   if (c === "[docker-init]" || c === "[tini]" || c === "[sleep]" || c === "[gocryptfs]") return true;
   if (/^(?:\/sbin\/)?docker-init(?:\s|$)/.test(c) || /^\/dev\/init(?:\s|$)/.test(c)) return true;
   if (/^(?:\/usr\/bin\/)?gocryptfs(?:\s|$)/.test(c) || c.includes("/var/lib/ratchet-cipher")) return true;
+  if (/^(?:\/usr\/bin\/|\/bin\/)?logger\s+(?:.*\s)?(?:-t\s*|--tag(?:=|\s+))gocryptfs(?:-|\s|$)/.test(c)) return true;
   if (/^(?:\/usr\/bin\/)?tini(?:\s+--)?$/.test(c) || /^(?:\/usr\/bin\/)?tini\s+.*(?:\s|\/)sleep infinity$/.test(c)) return true;
   return false;
 }

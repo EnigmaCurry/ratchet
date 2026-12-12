@@ -2713,10 +2713,33 @@ func maxFloat(a, b float64) float64 {
 	return b
 }
 
+// isGocryptfsLoggerArgs reports whether args passed to logger(1) belong to the
+// background syslog pipe helper spawned by gocryptfs (e.g. `logger -t gocryptfs-29-logger`),
+// while leaving user-launched logger invocations (e.g. `logger -t myapp`) visible.
+func isGocryptfsLoggerArgs(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		var tag string
+		switch {
+		case (a == "-t" || a == "--tag") && i+1 < len(args):
+			tag = args[i+1]
+			i++
+		case strings.HasPrefix(a, "-t") && len(a) > 2:
+			tag = a[2:]
+		case strings.HasPrefix(a, "--tag="):
+			tag = strings.TrimPrefix(a, "--tag=")
+		}
+		if tag == "gocryptfs" || strings.HasPrefix(tag, "gocryptfs-") {
+			return true
+		}
+	}
+	return false
+}
+
 // isSystemAnchorProc reports whether a process entry (from either /proc inside
 // the container or Docker's host-PID ContainerTop) belongs to the container's
-// init/idle anchor chain (docker-init, tini, or sleep infinity) rather than a
-// user workload.
+// init/idle anchor chain (docker-init, tini, sleep infinity, gocryptfs, or
+// gocryptfs's sidecar logger) rather than a user workload.
 func isSystemAnchorProc(pid int, cmd string) bool {
 	if pid == 1 {
 		return true
@@ -2734,6 +2757,9 @@ func isSystemAnchorProc(pid int, cmd string) bool {
 	bin := fields[0]
 	base := filepath.Base(bin)
 	if base == "docker-init" || bin == "/dev/init" || base == "gocryptfs" || strings.Contains(norm, cipherDir) {
+		return true
+	}
+	if base == "logger" && isGocryptfsLoggerArgs(fields[1:]) {
 		return true
 	}
 	if base == "tini" {
@@ -2909,7 +2935,7 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 		return errors.New("sandbox: pod container is not running")
 	}
 
-	script := fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null | awk '{$1=$1;print}'); case "$c" in "sleep infinity"|"/bin/sleep infinity"|"/usr/bin/sleep infinity"|tini|"tini --"|"tini "*"sleep infinity"|"/usr/bin/tini"|"/usr/bin/tini --"|"/usr/bin/tini "*"sleep infinity"|docker-init*|"/sbin/docker-init"*|"/dev/init"*|gocryptfs*|"/usr/bin/gocryptfs"*|*"/var/lib/ratchet-cipher"*) echo "cannot kill container init/anchor process" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
+	script := fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null | awk '{$1=$1;print}'); case "$c" in "sleep infinity"|"/bin/sleep infinity"|"/usr/bin/sleep infinity"|tini|"tini --"|"tini "*"sleep infinity"|"/usr/bin/tini"|"/usr/bin/tini --"|"/usr/bin/tini "*"sleep infinity"|docker-init*|"/sbin/docker-init"*|"/dev/init"*|gocryptfs*|"/usr/bin/gocryptfs"*|*"/var/lib/ratchet-cipher"*|logger*"gocryptfs"*|"/usr/bin/logger"*"gocryptfs"*|"/bin/logger"*"gocryptfs"*) echo "cannot kill container init/anchor process" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
 	_, stderr, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,

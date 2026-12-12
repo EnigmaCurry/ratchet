@@ -1794,6 +1794,14 @@ class Canvas2DRenderer {
     c.lineTo(cx, cy + R * 0.5 + mh * 0.5);
     c.lineTo(cx + mw, cy + R * 0.5);
     c.stroke();
+    if (!state.compact) {
+      const title = resolveRatchetTitle(state.avatarConfig, state.titleText, "RATCHET");
+      c.fillStyle = palette.accentHex;
+      c.font = `700 ${Math.max(9, Math.round(w * 0.065))}px monospace`;
+      c.textAlign = "center";
+      c.textBaseline = "bottom";
+      c.fillText(title, cx, h - Math.max(4, Math.round(h * 0.04)));
+    }
   }
 
   dispose() {
@@ -2286,9 +2294,9 @@ class CompositeAvatarRenderer {
 // ---------------------------------------------------------------------------
 
 const AVATAR_HEADS = [
-  { id: "ratchet", label: "ratchet (default)" },
-  { id: "cyber", label: "cyber" },
-  { id: "goldeneye", label: "goldeneye (3D low-poly)" },
+  { id: "ratchet", label: "ratchet (default)", hasOwnNameplate: true },
+  { id: "cyber", label: "cyber", hasOwnNameplate: false },
+  { id: "goldeneye", label: "goldeneye (3D low-poly)", hasOwnNameplate: false },
 ];
 
 // Normalize any stored / legacy head id down to one of the catalog entries:
@@ -2307,7 +2315,25 @@ function normalizeAvatarHead(id) {
 // ---------------------------------------------------------------------------
 
 const headRegistry = new Map();
+const headMetaRegistry = new Map();
 const rigCache = new Map();
+
+// Returns true when an avatar shader/theme declares that it renders its own
+// bot nameplate inside the shader canvas itself (e.g. "ratchet"), so the TV
+// omits the default HTML lower-third nameplate. Shaders without an in-shader
+// nameplate ("cyber", "goldeneye") return false and show the default nameplate.
+function avatarHeadHasOwnNameplate(headId) {
+  const raw = String(headId || "").trim().toLowerCase();
+  if (raw && headMetaRegistry.has(raw)) {
+    return Boolean(headMetaRegistry.get(raw).hasOwnNameplate);
+  }
+  const norm = normalizeAvatarHead(headId);
+  if (headMetaRegistry.has(norm)) {
+    return Boolean(headMetaRegistry.get(norm).hasOwnNameplate);
+  }
+  const entry = AVATAR_HEADS.find((h) => h.id === norm);
+  return Boolean(entry && entry.hasOwnNameplate);
+}
 
 function getRig(headId) {
   // Only the "cyber" pixel-wireframe head uses the 3D mesh rig; "ratchet" is a
@@ -2321,8 +2347,13 @@ function getRig(headId) {
   return rigCache.get(id);
 }
 
-function registerAvatarHead(id, builder) {
+function registerAvatarHead(id, builder, opts = {}) {
   if (typeof builder === "function") headRegistry.set(id, builder);
+  if (opts && typeof opts === "object") {
+    headMetaRegistry.set(String(id || "").trim().toLowerCase(), {
+      hasOwnNameplate: Boolean(opts.hasOwnNameplate || opts.rendersOwnNameplate),
+    });
+  }
   if (rigCache.has(id)) rigCache.delete(id);
 }
 
@@ -2946,6 +2977,11 @@ function mount(container) {
   liveEl = container.querySelector(".avatar-tv-live");
   queueEl = container.querySelector(".avatar-tv-queue");
 
+  const initOwnPlate = avatarHeadHasOwnNameplate(currentHeadId);
+  tvEl.classList.toggle("has-own-nameplate", initOwnPlate);
+  nameEl.hidden = initOwnPlate;
+  barEl.hidden = initOwnPlate;
+
   tvEl.addEventListener("keydown", (e) => {
     if (e.target !== tvEl) return;
     if (e.key === "Enter" || e.key === " ") {
@@ -3011,8 +3047,10 @@ function syncMeta(meta) {
   }
   lastMetaChannelKey = nextChannelKey;
 
+  const hasOwnNameplate = avatarHeadHasOwnNameplate(currentHeadId);
   if (tvEl) {
     tvEl.classList.toggle("is-mini", collapsed);
+    tvEl.classList.toggle("has-own-nameplate", hasOwnNameplate);
     const tip = collapsed
       ? `${speaking ? `Speaking: ${label} — ` : ""}Click to expand sidebar (Ctrl+B)`
       : `Click to hide sidebar (Ctrl+B)`;
@@ -3020,10 +3058,11 @@ function syncMeta(meta) {
     tvEl.setAttribute("aria-label", tip);
   }
 
+  nameEl.hidden = hasOwnNameplate;
   nameEl.classList.toggle("speaking", speaking);
   nameEl.textContent = label;
 
-  if (jumpable) {
+  if (jumpable && !hasOwnNameplate) {
     nameEl.dataset.action = "select-bot";
     nameEl.dataset.botId = meta.botId;
     nameEl.title = "Jump to " + label;
@@ -3038,6 +3077,9 @@ function syncMeta(meta) {
   }
 
   stopEl.hidden = !speaking || collapsed;
+  if (barEl) {
+    barEl.hidden = hasOwnNameplate && (!speaking || collapsed);
+  }
   liveEl.hidden = !speaking || collapsed;
   queueEl.hidden = queueDepth <= 0;
   queueEl.textContent = queueDepth > 0 ? "+" + queueDepth : "";
@@ -3093,6 +3135,7 @@ export {
   avatarTV,
   getStaticAvatarDataURL,
   registerAvatarHead,
+  avatarHeadHasOwnNameplate,
   resolveBotChannel,
   normalizeAvatarHead,
   resolveRatchetTitle,
