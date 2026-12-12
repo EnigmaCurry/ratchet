@@ -1,6 +1,6 @@
 # Ratchet
 
-Self-hosted, always-on multi-bot agent platform built for the `d.rymcg.tech` ecosystem and local **`Qwen4-35B-A3B` (`llama.cpp` behind `bifrost`)**.
+Self-hosted, always-on multi-bot agent platform built for Docker and the [d.rymcg.tech](https://github.com/EnigmaCurry/d.rymcg.tech) ecosystem.
 
 See [docs/design.md](docs/design.md) for the complete V1 system architecture.
 
