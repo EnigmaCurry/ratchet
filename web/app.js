@@ -1175,12 +1175,14 @@ function isPodLocked(pod) {
 // open-thought/activity keys survive while the Pod is locked.
 function purgeLockedPodClientState(podId) {
   const pod = state.pods.find((p) => p.id === podId);
+  if (pod) pod.env = {};
   const bots = (pod && pod.bots) || [];
   let draftChanged = false;
   let thoughtsChanged = false;
   let groupsChanged = false;
 
   for (const bot of bots) {
+    bot.env = {};
     const botId = bot.id;
     // Collect message seqs (for th-/act- keys) and interview ids (for
     // interviewDrafts) before we drop the thread.
@@ -6059,7 +6061,20 @@ function openPodModal(existing) {
           ${field("Max CPU (cores)", `<input type="number" name="cpu_limit" min="0" step="0.05" ${cpuMaxAttr} value="${escAttr(initCPU)}" placeholder="Unlimited">`, cpuHint)}
           ${field("Max Memory (MB)", `<input type="number" name="memory_limit_mb" min="0" step="64" ${memMaxAttr} value="${escAttr(initMem)}" placeholder="Unlimited">`, memHint)}
         </div>
-        ${field("Environment variables", `<textarea name="env" rows="4" placeholder="KEY=VALUE">${esc(objToKV(p.env || {}))}</textarea>`, "One KEY=VALUE per line")}
+        ${
+          !isNew && lockedNow
+            ? field(
+                "Environment variables",
+                `<div class="vault-pod-box small muted" data-locked-env="1">${POD_LOCKED_EMOJI} Encrypted at rest — unlock this Pod to view or edit environment variables.</div>`
+              )
+            : field(
+                "Environment variables",
+                `<textarea name="env" rows="4" placeholder="KEY=VALUE">${esc(objToKV(p.env || {}))}</textarea>`,
+                p.encrypted
+                  ? "One KEY=VALUE per line · Encrypted at rest with this Pod's zero-knowledge key"
+                  : "One KEY=VALUE per line"
+              )
+        }
       </div>
       <div data-pane="access" hidden>
         <label class="toggle" style="margin-bottom:8px">
@@ -7367,7 +7382,20 @@ function openBotModal(existing, podId) {
       </div>
       <div data-pane="runtime" hidden>
         ${field("Default cwd", `<input type="text" name="default_cwd" value="${escAttr(b.default_cwd || "")}" placeholder="/workspace/projects">`)}
-        ${field("Environment variables", `<textarea name="env" rows="3" placeholder="KEY=VALUE">${esc(objToKV(b.env || {}))}</textarea>`, "One KEY=VALUE per line")}
+        ${
+          podLocked
+            ? field(
+                "Environment variables",
+                `<div class="vault-pod-box small muted" data-locked-env="1">${POD_LOCKED_EMOJI} Encrypted at rest — unlock this Pod to view or edit environment variables.</div>`
+              )
+            : field(
+                "Environment variables",
+                `<textarea name="env" rows="3" placeholder="KEY=VALUE">${esc(objToKV(b.env || {}))}</textarea>`,
+                pod && pod.encrypted
+                  ? "One KEY=VALUE per line · Encrypted at rest with this Pod's zero-knowledge key"
+                  : "One KEY=VALUE per line"
+              )
+        }
       </div>
       <div data-pane="skills" hidden>
         <div data-skill-section>
@@ -8132,7 +8160,22 @@ function applyUnlockedPodState(podId, res) {
       if (pod.vm_status.state === "locked") pod.vm_status.state = "reaped";
     }
   }
+  // Re-fetch the unlocked Pod's decrypted env_json, bot env_json, and latest_reply_seq.
+  void api(`/api/pods/${encodeURIComponent(podId)}`)
+    .then((fresh) => {
+      const pNow = state.pods.find((p) => p.id === podId);
+      if (!pNow || !fresh || isPodLocked(pNow)) return;
+      pNow.env = fresh.env || {};
+      if (Array.isArray(fresh.bots)) {
+        pNow.bots = fresh.bots;
+        for (const b of pNow.bots) applyBotState(b.id, b.state, b.current_activity, b.state_seq);
+      }
+      reconcileUnread();
+      renderSidebar();
+    })
+    .catch(() => {});
   renderSidebar();
+  renderHeader();
   const bot = selectedBot();
   const selPod = selectedPod();
   if (bot && selPod && selPod.id === podId) {
@@ -9783,7 +9826,6 @@ function collectPod(form) {
     display_name: get("display_name"),
     slug: get("slug"),
     sandbox_image: get("sandbox_image"),
-    env: kvToObj(get("env")),
     idle_reap_seconds: parseInt(get("idle_reap_seconds") || "120", 10) || 120,
     cpu_limit: rawCPU === "" ? 0 : Math.max(0, parseFloat(rawCPU) || 0),
     memory_limit_mb: rawMem === "" ? 0 : Math.max(0, parseInt(rawMem, 10) || 0),
@@ -9794,6 +9836,9 @@ function collectPod(form) {
       .map((s) => s.trim())
       .filter(Boolean),
   };
+  if (form.querySelector('[name="env"]')) {
+    out.env = kvToObj(get("env"));
+  }
   if (encCb) {
     out.encrypted = encCb.checked;
     if (encCb.checked) {
@@ -9818,7 +9863,7 @@ function collectBot(form) {
       : existing
         ? existing.avatar_config || ""
         : "";
-  return {
+  const out = {
     name: get("name"),
     display_name: get("display_name"),
     description: get("description"),
@@ -9829,12 +9874,15 @@ function collectBot(form) {
     temperature: parseFloat(get("temperature")),
     context_window: parseInt(get("context_window") || "32768", 10) || 32768,
     default_cwd: get("default_cwd"),
-    env: kvToObj(get("env")),
     tts_enabled: existing ? Boolean(existing.tts_enabled) : false,
     tts_voice: get("tts_voice") === "default" ? "" : get("tts_voice"),
     avatar_head: head,
     avatar_config: avatarConfig,
   };
+  if (form.querySelector('[name="env"]')) {
+    out.env = kvToObj(get("env"));
+  }
+  return out;
 }
 
 // Streams a raw `.7z` archive into a freshly created Pod and extracts it.

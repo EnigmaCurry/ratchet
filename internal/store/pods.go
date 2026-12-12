@@ -10,7 +10,7 @@ import (
 
 const podColumns = `id, slug, display_name, created_by, sandbox_image, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, auto_lock_seconds, created_at`
 
-func scanPod(sc rowScanner, p *model.Pod) error {
+func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	var envJSON, disabledJSON, allowedJSON string
 	var privileged, allowPriv, idleReap int
 	var cpuLimit float64
@@ -25,7 +25,13 @@ func scanPod(sc rowScanner, p *model.Pod) error {
 	); err != nil {
 		return err
 	}
-	p.Env = unmarshalMap(envJSON)
+	p.Encrypted = encrypted != 0
+	p.EncryptedDEK = encryptedDEK
+	env, err := s.decodeEnvColumn(p.ID, p.Encrypted, "pods.env", envJSON)
+	if err != nil {
+		return err
+	}
+	p.Env = env
 	p.DisabledSkills = unmarshalStringSlice(disabledJSON)
 	p.Privileged = privileged != 0
 	p.AllowPrivilegedMessages = allowPriv != 0
@@ -33,8 +39,6 @@ func scanPod(sc rowScanner, p *model.Pod) error {
 	p.IdleReapSeconds = idleReap
 	p.CPULimit = cpuLimit
 	p.MemoryLimitMB = memLimitMB
-	p.Encrypted = encrypted != 0
-	p.EncryptedDEK = encryptedDEK
 	p.AutoLockSeconds = autoLockS
 	p.CreatedAt = fromNanos(createdAt)
 	return nil
@@ -61,10 +65,14 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 		return model.Pod{}, err
 	}
 
+	envJSON, err := s.encodeEnvForCreate(pod.ID, pod.Encrypted, "pods.env", pod.Env)
+	if err != nil {
+		return model.Pod{}, err
+	}
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		pod.ID, pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
-		marshalMap(pod.Env), marshalStringSlice(pod.DisabledSkills),
+		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
 		pod.CPULimit, pod.MemoryLimitMB,
@@ -85,7 +93,7 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 func (s *SQLiteStore) GetPod(ctx context.Context, id string) (model.Pod, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+podColumns+` FROM pods WHERE id = ?`, id)
 	var pod model.Pod
-	if err := scanPod(row, &pod); err != nil {
+	if err := s.scanPod(row, &pod); err != nil {
 		if err == sql.ErrNoRows {
 			return model.Pod{}, ErrNotFound
 		}
@@ -99,7 +107,7 @@ func (s *SQLiteStore) GetPod(ctx context.Context, id string) (model.Pod, error) 
 func (s *SQLiteStore) GetPodBySlug(ctx context.Context, slug string) (model.Pod, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+podColumns+` FROM pods WHERE slug = ?`, slug)
 	var pod model.Pod
-	if err := scanPod(row, &pod); err != nil {
+	if err := s.scanPod(row, &pod); err != nil {
 		if err == sql.ErrNoRows {
 			return model.Pod{}, ErrNotFound
 		}
@@ -119,7 +127,7 @@ func (s *SQLiteStore) ListPods(ctx context.Context) ([]model.Pod, error) {
 	pods := []model.Pod{}
 	for rows.Next() {
 		var p model.Pod
-		if err := scanPod(rows, &p); err != nil {
+		if err := s.scanPod(rows, &p); err != nil {
 			return nil, err
 		}
 		s.applyPrivileged(&p)
@@ -146,10 +154,24 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 		return model.Pod{}, err
 	}
 
+	var encInt int
+	var existingEnvRaw string
+	err = s.db.QueryRowContext(ctx, `SELECT encrypted, env_json FROM pods WHERE id = ?`, pod.ID).Scan(&encInt, &existingEnvRaw)
+	if err == sql.ErrNoRows {
+		return model.Pod{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Pod{}, err
+	}
+	envJSON, err := s.encodeEnvForUpdate(pod.ID, encInt != 0, "pods.env", pod.Env, existingEnvRaw)
+	if err != nil {
+		return model.Pod{}, err
+	}
+
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, auto_lock_seconds=? WHERE id=?`,
 		pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
-		marshalMap(pod.Env), marshalStringSlice(pod.DisabledSkills),
+		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
 		pod.CPULimit, pod.MemoryLimitMB, pod.AutoLockSeconds, pod.ID,

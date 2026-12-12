@@ -754,8 +754,9 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 
 type podMutationRequest struct {
 	model.Pod
-	CPULimitPtr      *float64 `json:"cpu_limit"`
-	MemoryLimitMBPtr *int64   `json:"memory_limit_mb"`
+	EnvPtr           *map[string]string `json:"env"`
+	CPULimitPtr      *float64           `json:"cpu_limit"`
+	MemoryLimitMBPtr *int64             `json:"memory_limit_mb"`
 }
 
 func (s *Server) validatePodLimits(cpu float64, memMB int64) error {
@@ -859,6 +860,9 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := body.Pod
+	if body.EnvPtr != nil {
+		req.Env = *body.EnvPtr
+	}
 	if body.CPULimitPtr != nil {
 		req.CPULimit = *body.CPULimitPtr
 	} else if s.deps.Cfg.DefaultPodCPUs > 0 {
@@ -929,8 +933,17 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		req.AutoLockSeconds = 0
 	}
 
+	// Unlock the fresh DEK in RAM BEFORE CreatePod so the store can seal
+	// env_json with the real key while writing the new Pod row.
+	if req.Encrypted && len(initialDEK) == 32 && s.deps.Vault != nil {
+		s.deps.Vault.UnlockPodWithDEK(req, initialDEK)
+	}
+
 	created, err := s.deps.Store.CreatePod(r.Context(), req)
 	if err != nil {
+		if req.Encrypted && s.deps.Vault != nil {
+			s.deps.Vault.LockPod(req.ID)
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -950,6 +963,9 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		DefaultCwd:    "/workspace",
 		State:         model.BotStateSleeping,
 	}); err != nil {
+		if created.Encrypted && s.deps.Vault != nil {
+			s.deps.Vault.LockPod(created.ID)
+		}
 		_ = s.deps.Store.DeletePod(r.Context(), created.ID)
 		writeError(w, http.StatusInternalServerError, "create default bot: "+err.Error())
 		return
@@ -1049,9 +1065,19 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	req.CreatedBy = existing.CreatedBy
 	req.CreatedAt = existing.CreatedAt
 
+	if body.EnvPtr != nil {
+		if s.isPodLocked(existing) {
+			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		req.Env = *body.EnvPtr
+	} else {
+		req.Env = existing.Env
+	}
+
 	updated, err := s.deps.Store.UpdatePod(r.Context(), req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writeStoreError(w, err)
 		return
 	}
 	if updated.Encrypted && s.deps.Vault != nil {
@@ -1338,9 +1364,14 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.isPodLocked(pod) && len(req.Env) > 0 {
+		s.writeStoreError(w, model.ErrPodLocked)
+		return
+	}
+
 	created, err := s.deps.Store.CreateBot(r.Context(), req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, created)
@@ -1364,11 +1395,12 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 // field can be distinguished from an explicit zero value.
 type botMutationRequest struct {
 	model.Bot
-	TTSEnabledPtr   *bool    `json:"tts_enabled"`
-	TTSVoicePtr     *string  `json:"tts_voice"`
-	AvatarHeadPtr   *string  `json:"avatar_head"`
-	AvatarConfigPtr *string  `json:"avatar_config"`
-	TemperaturePtr  *float64 `json:"temperature"`
+	EnvPtr          *map[string]string `json:"env"`
+	TTSEnabledPtr   *bool              `json:"tts_enabled"`
+	TTSVoicePtr     *string            `json:"tts_voice"`
+	AvatarHeadPtr   *string            `json:"avatar_head"`
+	AvatarConfigPtr *string            `json:"avatar_config"`
+	TemperaturePtr  *float64           `json:"temperature"`
 }
 
 func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
@@ -1439,9 +1471,20 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		req.Temperature = *body.TemperaturePtr
 	}
 
+	pod, perr := s.deps.Store.GetPod(r.Context(), existing.PodID)
+	if body.EnvPtr != nil {
+		if perr == nil && s.isPodLocked(pod) {
+			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		req.Env = *body.EnvPtr
+	} else {
+		req.Env = existing.Env
+	}
+
 	updated, err := s.deps.Store.UpdateBot(r.Context(), req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		s.writeStoreError(w, err)
 		return
 	}
 	s.applyBotLiveState(&updated)

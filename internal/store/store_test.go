@@ -1568,6 +1568,253 @@ func TestMigrateLegacyPlaintextEncryptedPod(t *testing.T) {
 	}
 }
 
+func TestEncryptedPodAndBotEnvAtRest(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ratchet.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	vt := vault.New()
+	dek, err := vault.GenerateDEK()
+	if err != nil {
+		t.Fatalf("GenerateDEK: %v", err)
+	}
+
+	// Unlock the Pod in the keyring BEFORE CreatePod so its env can be sealed
+	// with the freshly generated ID.
+	podID := newUUID()
+	vt.UnlockPodWithDEK(model.Pod{ID: podID, Encrypted: true, AutoLockSeconds: 43200}, dek)
+	s.SetKeyring(vt)
+
+	pod, err := s.CreatePod(ctx, model.Pod{
+		ID:              podID,
+		Slug:            "secret",
+		DisplayName:     "Secret Pod",
+		Encrypted:       true,
+		EncryptedDEK:    "sealed-dek",
+		AutoLockSeconds: 43200,
+		Env:             map[string]string{"POD_SECRET": "alpha-123"},
+	})
+	if err != nil {
+		t.Fatalf("create encrypted pod: %v", err)
+	}
+	bot, err := s.CreateBot(ctx, model.Bot{
+		PodID: pod.ID, Name: "agent", State: model.BotStateSleeping,
+		Env: map[string]string{"BOT_SECRET": "beta-456"},
+	})
+	if err != nil {
+		t.Fatalf("create encrypted bot: %v", err)
+	}
+
+	// Raw SQLite columns are sealed and leak neither key nor value.
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	defer raw.Close()
+	rawEnv := func(q string, args ...any) string {
+		t.Helper()
+		var v string
+		if err := raw.QueryRow(q, args...).Scan(&v); err != nil {
+			t.Fatalf("raw query %q: %v", q, err)
+		}
+		return v
+	}
+	for name, v := range map[string]string{
+		"pods.env_json": rawEnv(`SELECT env_json FROM pods WHERE id = ?`, pod.ID),
+		"bots.env_json": rawEnv(`SELECT env_json FROM bots WHERE id = ?`, bot.ID),
+	} {
+		if !vault.IsEncryptedPodText(v) {
+			t.Fatalf("%s not encrypted: %q", name, v)
+		}
+		for _, leak := range []string{"POD_SECRET", "alpha-123", "BOT_SECRET", "beta-456"} {
+			if strings.Contains(v, leak) {
+				t.Fatalf("%s leaks %q: %q", name, leak, v)
+			}
+		}
+	}
+
+	// Unlocked reads return the decrypted maps.
+	assertUnlocked := func() {
+		t.Helper()
+		gp, err := s.GetPod(ctx, pod.ID)
+		if err != nil || gp.Env["POD_SECRET"] != "alpha-123" {
+			t.Fatalf("GetPod env = %+v, %v", gp.Env, err)
+		}
+		lp, err := s.ListPods(ctx)
+		if err != nil {
+			t.Fatalf("ListPods: %v", err)
+		}
+		found := false
+		for _, p := range lp {
+			if p.ID == pod.ID {
+				found = true
+				if p.Env["POD_SECRET"] != "alpha-123" {
+					t.Fatalf("ListPods env = %+v", p.Env)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("ListPods missing pod %q", pod.ID)
+		}
+		gb, err := s.GetBot(ctx, bot.ID)
+		if err != nil || gb.Env["BOT_SECRET"] != "beta-456" {
+			t.Fatalf("GetBot env = %+v, %v", gb.Env, err)
+		}
+		lbb, err := s.ListBotsByPod(ctx, pod.ID)
+		if err != nil || len(lbb) != 1 || lbb[0].Env["BOT_SECRET"] != "beta-456" {
+			t.Fatalf("ListBotsByPod env = %+v, %v", lbb, err)
+		}
+		lab, err := s.ListAllBots(ctx)
+		if err != nil {
+			t.Fatalf("ListAllBots: %v", err)
+		}
+		allFound := false
+		for _, b := range lab {
+			if b.ID == bot.ID {
+				allFound = true
+				if b.Env["BOT_SECRET"] != "beta-456" {
+					t.Fatalf("ListAllBots env = %+v", b.Env)
+				}
+			}
+		}
+		if !allFound {
+			t.Fatalf("ListAllBots missing bot %q", bot.ID)
+		}
+	}
+	assertUnlocked()
+
+	// Renaming the bot re-seals its env and must preserve BOT_SECRET.
+	rb, err := s.GetBot(ctx, bot.ID)
+	if err != nil {
+		t.Fatalf("GetBot for rename: %v", err)
+	}
+	rb.Name = "agent-renamed"
+	if _, err := s.UpdateBot(ctx, rb); err != nil {
+		t.Fatalf("UpdateBot rename: %v", err)
+	}
+	rb2, err := s.GetBot(ctx, bot.ID)
+	if err != nil || rb2.Name != "agent-renamed" || rb2.Env["BOT_SECRET"] != "beta-456" {
+		t.Fatalf("renamed bot = %+v, %v", rb2, err)
+	}
+
+	// Capture the sealed ciphertext to prove locked non-secret updates preserve it.
+	podCipher := rawEnv(`SELECT env_json FROM pods WHERE id = ?`, pod.ID)
+	botCipher := rawEnv(`SELECT env_json FROM bots WHERE id = ?`, bot.ID)
+
+	vt.LockPod(pod.ID)
+
+	// Locked reads still succeed with empty env (never legacy plaintext).
+	gp, err := s.GetPod(ctx, pod.ID)
+	if err != nil || len(gp.Env) != 0 {
+		t.Fatalf("locked GetPod env = %+v, %v", gp.Env, err)
+	}
+	lp, err := s.ListPods(ctx)
+	if err != nil {
+		t.Fatalf("locked ListPods: %v", err)
+	}
+	for _, p := range lp {
+		if p.ID == pod.ID && len(p.Env) != 0 {
+			t.Fatalf("locked ListPods env = %+v", p.Env)
+		}
+	}
+	gb, err := s.GetBot(ctx, bot.ID)
+	if err != nil || len(gb.Env) != 0 {
+		t.Fatalf("locked GetBot env = %+v, %v", gb.Env, err)
+	}
+	lbb, err := s.ListBotsByPod(ctx, pod.ID)
+	if err != nil || len(lbb) != 1 || len(lbb[0].Env) != 0 {
+		t.Fatalf("locked ListBotsByPod env = %+v, %v", lbb, err)
+	}
+
+	// Non-secret field updates while locked succeed and preserve the ciphertext.
+	lpForUpdate, err := s.GetPod(ctx, pod.ID)
+	if err != nil {
+		t.Fatalf("locked GetPod for update: %v", err)
+	}
+	lpForUpdate.DisplayName = "Locked Rename"
+	if _, err := s.UpdatePod(ctx, lpForUpdate); err != nil {
+		t.Fatalf("locked UpdatePod display_name: %v", err)
+	}
+	if got := rawEnv(`SELECT env_json FROM pods WHERE id = ?`, pod.ID); got != podCipher {
+		t.Fatalf("locked UpdatePod changed env ciphertext: %q != %q", got, podCipher)
+	}
+	lbForUpdate, err := s.GetBot(ctx, bot.ID)
+	if err != nil {
+		t.Fatalf("locked GetBot for update: %v", err)
+	}
+	lbForUpdate.TTSEnabled = true
+	if _, err := s.UpdateBot(ctx, lbForUpdate); err != nil {
+		t.Fatalf("locked UpdateBot tts_enabled: %v", err)
+	}
+	if got := rawEnv(`SELECT env_json FROM bots WHERE id = ?`, bot.ID); got != botCipher {
+		t.Fatalf("locked UpdateBot changed env ciphertext: %q != %q", got, botCipher)
+	}
+
+	// Non-empty env writes while locked fail closed.
+	lpForUpdate.Env = map[string]string{"X": "1"}
+	if _, err := s.UpdatePod(ctx, lpForUpdate); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked UpdatePod env = %v, want ErrPodLocked", err)
+	}
+	lbForUpdate.Env = map[string]string{"X": "1"}
+	if _, err := s.UpdateBot(ctx, lbForUpdate); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked UpdateBot env = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "locked-new", State: model.BotStateSleeping, Env: map[string]string{"X": "1"}}); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked CreateBot env = %v, want ErrPodLocked", err)
+	}
+
+	// Unlock again: both secrets intact.
+	vt.UnlockPodWithDEK(pod, dek)
+	up, err := s.GetPod(ctx, pod.ID)
+	if err != nil || up.Env["POD_SECRET"] != "alpha-123" {
+		t.Fatalf("re-unlocked pod env = %+v, %v", up.Env, err)
+	}
+	ub, err := s.GetBot(ctx, bot.ID)
+	if err != nil || ub.Env["BOT_SECRET"] != "beta-456" {
+		t.Fatalf("re-unlocked bot env = %+v, %v", ub.Env, err)
+	}
+
+	// --- Legacy plaintext migration ---
+	if _, err := s.db.Exec(`UPDATE pods SET env_json = ? WHERE id = ?`, `{"LEGACY_KEY":"legacy-val"}`, pod.ID); err != nil {
+		t.Fatalf("legacy pod env: %v", err)
+	}
+	if _, err := s.db.Exec(`UPDATE bots SET env_json = ? WHERE id = ?`, `{"LEGACY_KEY":"legacy-val"}`, bot.ID); err != nil {
+		t.Fatalf("legacy bot env: %v", err)
+	}
+	vt.LockPod(pod.ID)
+	legacyPod, err := s.GetPod(ctx, pod.ID)
+	if err != nil || len(legacyPod.Env) != 0 {
+		t.Fatalf("locked legacy pod env = %+v, %v", legacyPod.Env, err)
+	}
+	legacyBot, err := s.GetBot(ctx, bot.ID)
+	if err != nil || len(legacyBot.Env) != 0 {
+		t.Fatalf("locked legacy bot env = %+v, %v", legacyBot.Env, err)
+	}
+	vt.UnlockPodWithDEK(pod, dek)
+	if err := s.MigrateEncryptedPod(ctx, pod.ID); err != nil {
+		t.Fatalf("MigrateEncryptedPod: %v", err)
+	}
+	if v := rawEnv(`SELECT env_json FROM pods WHERE id = ?`, pod.ID); !vault.IsEncryptedPodText(v) {
+		t.Fatalf("pod env not encrypted after migrate: %q", v)
+	}
+	if v := rawEnv(`SELECT env_json FROM bots WHERE id = ?`, bot.ID); !vault.IsEncryptedPodText(v) {
+		t.Fatalf("bot env not encrypted after migrate: %q", v)
+	}
+	migPod, err := s.GetPod(ctx, pod.ID)
+	if err != nil || migPod.Env["LEGACY_KEY"] != "legacy-val" {
+		t.Fatalf("migrated pod env = %+v, %v", migPod.Env, err)
+	}
+	migBot, err := s.GetBot(ctx, bot.ID)
+	if err != nil || migBot.Env["LEGACY_KEY"] != "legacy-val" {
+		t.Fatalf("migrated bot env = %+v, %v", migBot.Env, err)
+	}
+}
+
 func TestUserSettingsRoundTripAndResolve(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

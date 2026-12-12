@@ -7,6 +7,134 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
+// decodeEnvColumn decodes a stored env_json column into a map, decrypting it for
+// encrypted Pods. While an encrypted Pod is locked it fails closed by returning
+// an empty non-nil map (so Pod/Bot metadata reads still succeed) and NEVER leaks
+// legacy plaintext. It returns an error only when the Pod is unlocked but the
+// sealed ciphertext cannot be opened.
+func (s *SQLiteStore) decodeEnvColumn(podID string, encrypted bool, scope, raw string) (map[string]string, error) {
+	if !encrypted {
+		return unmarshalMap(raw), nil
+	}
+	_, dek, err := s.resolveDEK(podID, true)
+	if err != nil {
+		// Locked (or no keyring): fail closed on the env field only.
+		return map[string]string{}, nil
+	}
+	defer vault.ZeroBytes(dek)
+	plain, err := vault.OpenPodText(dek, podID, scope, raw)
+	if err != nil {
+		return nil, err
+	}
+	return unmarshalMap(plain), nil
+}
+
+// encodeEnvForCreate seals an env map for a newly inserted Pod/Bot. While the
+// Pod is locked at create time it refuses to persist any plaintext secret, but
+// an empty env is stored as "" (zero secrets; sealed later by migration).
+func (s *SQLiteStore) encodeEnvForCreate(podID string, encrypted bool, scope string, env map[string]string) (string, error) {
+	if !encrypted {
+		return marshalMap(env), nil
+	}
+	_, dek, err := s.resolveDEK(podID, true)
+	if err == nil {
+		defer vault.ZeroBytes(dek)
+		return vault.SealPodText(dek, podID, scope, marshalMap(env))
+	}
+	if len(env) > 0 {
+		return "", model.ErrPodLocked
+	}
+	return "", nil
+}
+
+// encodeEnvForUpdate seals an env map for an existing Pod/Bot update. While the
+// Pod is locked it refuses to persist plaintext secrets, but an empty env
+// preserves the existing sealed ciphertext untouched (so non-secret field
+// updates still succeed while locked).
+func (s *SQLiteStore) encodeEnvForUpdate(podID string, encrypted bool, scope string, env map[string]string, existingRaw string) (string, error) {
+	if !encrypted {
+		return marshalMap(env), nil
+	}
+	_, dek, err := s.resolveDEK(podID, true)
+	if err == nil {
+		defer vault.ZeroBytes(dek)
+		return vault.SealPodText(dek, podID, scope, marshalMap(env))
+	}
+	if len(env) > 0 {
+		return "", model.ErrPodLocked
+	}
+	return existingRaw, nil
+}
+
+// migrateEnvConfigs seals legacy plaintext pods.env_json and bots.env_json for
+// an unlocked encrypted Pod. It drains and closes every cursor before opening a
+// transaction on the single shared connection.
+func (s *SQLiteStore) migrateEnvConfigs(ctx context.Context, podID string, dek []byte) error {
+	var raw string
+	if err := s.db.QueryRowContext(ctx, `SELECT env_json FROM pods WHERE id = ?`, podID).Scan(&raw); err != nil {
+		return err
+	}
+	if !vault.IsEncryptedPodText(raw) {
+		plain := raw
+		if plain == "" {
+			plain = "{}"
+		}
+		sealed, err := vault.SealPodText(dek, podID, "pods.env", plain)
+		if err != nil {
+			return err
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE pods SET env_json = ? WHERE id = ?`, sealed, podID); err != nil {
+			return err
+		}
+	}
+
+	type row struct {
+		id, raw string
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, env_json FROM bots WHERE pod_id = ? AND env_json NOT LIKE ?`,
+		podID, "enc:v1:%")
+	if err != nil {
+		return err
+	}
+	var pending []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.raw); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, r := range pending {
+		plain := r.raw
+		if plain == "" {
+			plain = "{}"
+		}
+		sealed, err := vault.SealPodText(dek, podID, "bots.env:"+r.id, plain)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE bots SET env_json = ? WHERE id = ?`, sealed, r.id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // MigrateEncryptedPod re-encrypts any legacy plaintext rows for an encrypted
 // Pod and scrubs its FTS entries. It is a no-op for unencrypted Pods and fails
 // closed with model.ErrPodLocked while the Pod is locked.
@@ -27,6 +155,9 @@ func (s *SQLiteStore) MigrateEncryptedPod(ctx context.Context, podID string) err
 	}
 	defer vault.ZeroBytes(dek)
 
+	if err := s.migrateEnvConfigs(ctx, podID, dek); err != nil {
+		return err
+	}
 	if _, err := s.db.ExecContext(ctx,
 		`DELETE FROM messages_fts WHERE bot_id IN (SELECT id FROM bots WHERE pod_id = ?)`, podID); err != nil {
 		return err

@@ -24,23 +24,35 @@ const latestReplySeqExpr = `COALESCE((
     )
 ), 0)`
 
-// botSelect returns the SELECT clause for a bot row plus its derived
-// latest_reply_seq. It must be used with a `FROM bots` table (referenced
-// unqualified by botColumns and by the `bots.id` alias in latestReplySeqExpr).
-func botSelect() string { return botColumns + `, ` + latestReplySeqExpr }
+// podEncryptedExpr derives a bot's Pod encrypted flag inline so a bot row can be
+// decoded without a second query (which the single-connection DB forbids while
+// a cursor or tx is open).
+const podEncryptedExpr = `COALESCE((SELECT p.encrypted FROM pods p WHERE p.id = bots.pod_id), 0)`
 
-func scanBot(sc rowScanner, b *model.Bot) error {
+// botSelect returns the SELECT clause for a bot row plus its derived
+// latest_reply_seq and pod encrypted flag. It must be used with a `FROM bots`
+// table (referenced unqualified by botColumns and by the `bots.id` alias in
+// latestReplySeqExpr and podEncryptedExpr).
+func botSelect() string { return botColumns + `, ` + latestReplySeqExpr + `, ` + podEncryptedExpr }
+
+func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 	var envJSON, disabledJSON string
 	var createdAt int64
+	var podEncrypted int
 	if err := sc.Scan(
 		&b.ID, &b.PodID, &b.Name, &b.DisplayName, &b.Description, &b.SystemPrompt,
 		&b.Model, &b.VisionModel, &b.ReasoningEffort, &b.Temperature, &b.TTSEnabled, &b.TTSVoice, &b.AvatarHead, &b.AvatarConfig, &b.ContextWindow, &b.DefaultCwd,
 		&envJSON, &disabledJSON, &b.ActiveCheckpointID, &b.State, &createdAt,
 		&b.LatestReplySeq,
+		&podEncrypted,
 	); err != nil {
 		return err
 	}
-	b.Env = unmarshalMap(envJSON)
+	env, err := s.decodeEnvColumn(b.PodID, podEncrypted != 0, "bots.env:"+b.ID, envJSON)
+	if err != nil {
+		return err
+	}
+	b.Env = env
 	b.DisabledSkills = unmarshalStringSlice(disabledJSON)
 	b.CreatedAt = fromNanos(createdAt)
 	return nil
@@ -83,11 +95,23 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 		return model.Bot{}, fmt.Errorf("store: bot name %q already exists in pod %q", bot.Name, bot.PodID)
 	}
 
+	encrypted, err := s.podEncrypted(ctx, bot.PodID)
+	if err == ErrNotFound {
+		// Let the INSERT below surface the foreign-key violation for a missing Pod.
+		encrypted = false
+	} else if err != nil {
+		return model.Bot{}, err
+	}
+	envJSON, err := s.encodeEnvForCreate(bot.PodID, encrypted, "bots.env:"+bot.ID, bot.Env)
+	if err != nil {
+		return model.Bot{}, err
+	}
+
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		bot.ID, bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
 		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
-		marshalMap(bot.Env), marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
+		envJSON, marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, toNanos(bot.CreatedAt),
 	)
 	if err != nil {
@@ -103,7 +127,7 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 func (s *SQLiteStore) GetBot(ctx context.Context, id string) (model.Bot, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.id = ?`, id)
 	var bot model.Bot
-	if err := scanBot(row, &bot); err != nil {
+	if err := s.scanBot(row, &bot); err != nil {
 		if err == sql.ErrNoRows {
 			return model.Bot{}, ErrNotFound
 		}
@@ -116,7 +140,7 @@ func (s *SQLiteStore) GetBot(ctx context.Context, id string) (model.Bot, error) 
 func (s *SQLiteStore) GetBotByPodAndName(ctx context.Context, podID, name string) (model.Bot, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.pod_id = ? AND bots.name = ?`, podID, name)
 	var bot model.Bot
-	if err := scanBot(row, &bot); err != nil {
+	if err := s.scanBot(row, &bot); err != nil {
 		if err == sql.ErrNoRows {
 			return model.Bot{}, ErrNotFound
 		}
@@ -135,7 +159,7 @@ func (s *SQLiteStore) ListBotsByPod(ctx context.Context, podID string) ([]model.
 	bots := []model.Bot{}
 	for rows.Next() {
 		var b model.Bot
-		if err := scanBot(rows, &b); err != nil {
+		if err := s.scanBot(rows, &b); err != nil {
 			return nil, err
 		}
 		bots = append(bots, b)
@@ -153,7 +177,7 @@ func (s *SQLiteStore) ListAllBots(ctx context.Context) ([]model.Bot, error) {
 	bots := []model.Bot{}
 	for rows.Next() {
 		var b model.Bot
-		if err := scanBot(rows, &b); err != nil {
+		if err := s.scanBot(rows, &b); err != nil {
 			return nil, err
 		}
 		bots = append(bots, b)
@@ -183,11 +207,27 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 		return model.Bot{}, fmt.Errorf("store: bot name %q already exists in pod %q", bot.Name, bot.PodID)
 	}
 
+	var existingEnvRaw string
+	var encInt int
+	err = s.db.QueryRowContext(ctx,
+		`SELECT b.env_json, p.encrypted FROM bots b JOIN pods p ON p.id = b.pod_id WHERE b.id = ?`,
+		bot.ID).Scan(&existingEnvRaw, &encInt)
+	if err == sql.ErrNoRows {
+		return model.Bot{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Bot{}, err
+	}
+	envJSON, err := s.encodeEnvForUpdate(bot.PodID, encInt != 0, "bots.env:"+bot.ID, bot.Env, existingEnvRaw)
+	if err != nil {
+		return model.Bot{}, err
+	}
+
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, vision_model=?, reasoning_effort=?, temperature=?, tts_enabled=?, tts_voice=?, avatar_head=?, avatar_config=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=? WHERE id=?`,
 		bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
 		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
-		marshalMap(bot.Env), marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
+		envJSON, marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, bot.ID,
 	)
 	if err != nil {

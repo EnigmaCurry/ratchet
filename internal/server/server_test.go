@@ -10,6 +10,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -37,6 +38,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
+	_ "modernc.org/sqlite"
 )
 
 type fakeActor struct {
@@ -4094,6 +4096,270 @@ func TestListPodsLatestReplySeqLockedZeroes(t *testing.T) {
 	}
 	if got := byID[encPod.ID].Bots[0].LatestReplySeq; got != 0 {
 		t.Fatalf("locked encrypted latest_reply_seq = %d, want 0", got)
+	}
+}
+
+func TestEncryptedPodAndBotEnvHTTP(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "ratchet.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	const user = "ryan@rymcg.tech"
+
+	// Seed a zero-knowledge Vault keypair with an Offline Recovery Key so the
+	// encrypted Pod can be created and later unlocked without a hardware key.
+	priv, pubB64, err := vault.GenerateVaultKeypair()
+	if err != nil {
+		t.Fatalf("GenerateVaultKeypair: %v", err)
+	}
+	salt, err := vault.GeneratePRFSalt()
+	if err != nil {
+		t.Fatalf("GeneratePRFSalt: %v", err)
+	}
+	recoveryKey, err := vault.GenerateRecoveryKey()
+	if err != nil {
+		t.Fatalf("GenerateRecoveryKey: %v", err)
+	}
+	recSalt, recWrap, err := vault.WrapVaultKeyWithRecovery(priv, user, recoveryKey)
+	if err != nil {
+		t.Fatalf("WrapVaultKeyWithRecovery: %v", err)
+	}
+	if err := st.SaveVaultConfig(context.Background(), model.VaultConfig{
+		User: user, PublicKeyB64: pubB64, PRFSaltB64: salt,
+		RecoverySaltB64: recSalt, RecoveryWrappedKey: recWrap,
+	}); err != nil {
+		t.Fatalf("SaveVaultConfig: %v", err)
+	}
+
+	vt := vault.New()
+	cfg := config.Config{
+		AuthUserHeader:       "X-Forwarded-User",
+		SandboxImage:         "ratchet-sandbox:latest",
+		DefaultIdleReapS:     120,
+		DefaultAutoLockS:     43200,
+		LLMDefaultModel:      "Qwen4-35B-A3B",
+		DefaultContextTokens: 32768,
+		DataDir:              filepath.Join(tmp, "data"),
+	}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         &fakeSandbox{},
+		Vault:           vt,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+
+	doJSON := func(method, path string, body any) *httptest.ResponseRecorder {
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, r)
+		req.Header.Set("X-Forwarded-User", user)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Create an encrypted Pod with env, then set the default bot's env.
+	rec := doJSON(http.MethodPost, "/api/pods", map[string]any{
+		"slug": "secret", "encrypted": true,
+		"env": map[string]string{"API_TOKEN": "top-secret"},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create encrypted pod: %d %s", rec.Code, rec.Body.String())
+	}
+	var pod model.Pod
+	if err := json.Unmarshal(rec.Body.Bytes(), &pod); err != nil {
+		t.Fatalf("decode pod: %v", err)
+	}
+	if !pod.Encrypted || pod.Locked {
+		t.Fatalf("unexpected created pod: %+v", pod)
+	}
+
+	botsRec := doJSON(http.MethodGet, "/api/pods/"+pod.ID+"/bots", nil)
+	if botsRec.Code != http.StatusOK {
+		t.Fatalf("list bots: %d %s", botsRec.Code, botsRec.Body.String())
+	}
+	var bots []model.Bot
+	if err := json.Unmarshal(botsRec.Body.Bytes(), &bots); err != nil {
+		t.Fatalf("decode bots: %v", err)
+	}
+	if len(bots) != 1 {
+		t.Fatalf("expected 1 default bot, got %d", len(bots))
+	}
+	bot := bots[0]
+
+	updRec := doJSON(http.MethodPut, "/api/bots/"+bot.ID, map[string]any{
+		"env": map[string]string{"BOT_KEY": "bot-secret"},
+	})
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("update bot env: %d %s", updRec.Code, updRec.Body.String())
+	}
+
+	// 2. Unlocked reads return both secrets; raw SQLite holds only ciphertext.
+	listRec := doJSON(http.MethodGet, "/api/pods", nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list pods: %d %s", listRec.Code, listRec.Body.String())
+	}
+	var pods []model.PodWithDetails
+	if err := json.Unmarshal(listRec.Body.Bytes(), &pods); err != nil {
+		t.Fatalf("decode pods: %v", err)
+	}
+	var found model.PodWithDetails
+	for _, p := range pods {
+		if p.ID == pod.ID {
+			found = p
+		}
+	}
+	if found.Env["API_TOKEN"] != "top-secret" {
+		t.Fatalf("unlocked pod env = %+v", found.Env)
+	}
+	var foundBot model.Bot
+	for _, b := range found.Bots {
+		if b.ID == bot.ID {
+			foundBot = b
+		}
+	}
+	if foundBot.Env["BOT_KEY"] != "bot-secret" {
+		t.Fatalf("unlocked bot env = %+v", foundBot.Env)
+	}
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	defer raw.Close()
+	var podRaw, botRaw string
+	if err := raw.QueryRow(`SELECT env_json FROM pods WHERE id = ?`, pod.ID).Scan(&podRaw); err != nil {
+		t.Fatalf("raw pod env: %v", err)
+	}
+	if err := raw.QueryRow(`SELECT env_json FROM bots WHERE id = ?`, bot.ID).Scan(&botRaw); err != nil {
+		t.Fatalf("raw bot env: %v", err)
+	}
+	for name, v := range map[string]string{"pod": podRaw, "bot": botRaw} {
+		if !vault.IsEncryptedPodText(v) {
+			t.Fatalf("%s env not encrypted: %q", name, v)
+		}
+		for _, leak := range []string{"API_TOKEN", "top-secret", "BOT_KEY", "bot-secret"} {
+			if strings.Contains(v, leak) {
+				t.Fatalf("%s env leaks %q: %q", name, leak, v)
+			}
+		}
+	}
+
+	// 3. Lock the Pod and verify env is empty everywhere.
+	if rec := doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/lock", nil); rec.Code != http.StatusOK {
+		t.Fatalf("lock pod: %d %s", rec.Code, rec.Body.String())
+	}
+	listRec = doJSON(http.MethodGet, "/api/pods", nil)
+	var lockedPods []model.PodWithDetails
+	if err := json.Unmarshal(listRec.Body.Bytes(), &lockedPods); err != nil {
+		t.Fatalf("decode locked pods: %v", err)
+	}
+	for _, p := range lockedPods {
+		if p.ID == pod.ID {
+			if len(p.Env) != 0 {
+				t.Fatalf("locked list pods env = %+v", p.Env)
+			}
+			for _, b := range p.Bots {
+				if len(b.Env) != 0 {
+					t.Fatalf("locked list bots env = %+v", b.Env)
+				}
+			}
+		}
+	}
+	getPodRec := doJSON(http.MethodGet, "/api/pods/"+pod.ID, nil)
+	var lockedPod model.PodWithDetails
+	if err := json.Unmarshal(getPodRec.Body.Bytes(), &lockedPod); err != nil {
+		t.Fatalf("decode locked pod: %v", err)
+	}
+	if len(lockedPod.Env) != 0 {
+		t.Fatalf("locked get pod env = %+v", lockedPod.Env)
+	}
+	getBotRec := doJSON(http.MethodGet, "/api/bots/"+bot.ID, nil)
+	var lockedBot model.Bot
+	if err := json.Unmarshal(getBotRec.Body.Bytes(), &lockedBot); err != nil {
+		t.Fatalf("decode locked bot: %v", err)
+	}
+	if len(lockedBot.Env) != 0 {
+		t.Fatalf("locked get bot env = %+v", lockedBot.Env)
+	}
+
+	// 4. Partial PUTs omitting env succeed while locked WITHOUT wiping ciphertext.
+	if rec := doJSON(http.MethodPut, "/api/pods/"+pod.ID, map[string]any{"display_name": "Locked Rename"}); rec.Code != http.StatusOK {
+		t.Fatalf("locked partial pod PUT: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSON(http.MethodPut, "/api/bots/"+bot.ID, map[string]any{"tts_enabled": true}); rec.Code != http.StatusOK {
+		t.Fatalf("locked partial bot PUT: %d %s", rec.Code, rec.Body.String())
+	}
+	var podRawAfter, botRawAfter string
+	if err := raw.QueryRow(`SELECT env_json FROM pods WHERE id = ?`, pod.ID).Scan(&podRawAfter); err != nil {
+		t.Fatalf("raw pod env after partial PUT: %v", err)
+	}
+	if err := raw.QueryRow(`SELECT env_json FROM bots WHERE id = ?`, bot.ID).Scan(&botRawAfter); err != nil {
+		t.Fatalf("raw bot env after partial PUT: %v", err)
+	}
+	if podRawAfter != podRaw {
+		t.Fatalf("locked partial pod PUT wiped env: %q != %q", podRawAfter, podRaw)
+	}
+	if botRawAfter != botRaw {
+		t.Fatalf("locked partial bot PUT wiped env: %q != %q", botRawAfter, botRaw)
+	}
+
+	// 5. Env-bearing PUTs while locked fail with 423.
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodPut, "/api/pods/" + pod.ID, map[string]any{"env": map[string]string{"X": "1"}}},
+		{http.MethodPut, "/api/pods/" + pod.ID, map[string]any{"env": map[string]string{}}},
+		{http.MethodPut, "/api/bots/" + bot.ID, map[string]any{"env": map[string]string{"X": "1"}}},
+		{http.MethodPut, "/api/bots/" + bot.ID, map[string]any{"env": map[string]string{}}},
+	} {
+		if rec := doJSON(tc.method, tc.path, tc.body); rec.Code != http.StatusLocked {
+			t.Fatalf("%s %s while locked expected 423, got %d: %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 6. Unlock with the Offline Recovery Key; both secrets and the field edits
+	//    made while locked are intact.
+	unlockRec := doJSON(http.MethodPost, "/api/pods/"+pod.ID+"/unlock", model.UnlockPodRequest{
+		Method:      "recovery",
+		RecoveryKey: recoveryKey,
+	})
+	if unlockRec.Code != http.StatusOK {
+		t.Fatalf("unlock via recovery key: %d %s", unlockRec.Code, unlockRec.Body.String())
+	}
+	finalRec := doJSON(http.MethodGet, "/api/pods/"+pod.ID, nil)
+	var finalPod model.PodWithDetails
+	if err := json.Unmarshal(finalRec.Body.Bytes(), &finalPod); err != nil {
+		t.Fatalf("decode final pod: %v", err)
+	}
+	if finalPod.Env["API_TOKEN"] != "top-secret" {
+		t.Fatalf("final pod env = %+v", finalPod.Env)
+	}
+	if finalPod.DisplayName != "Locked Rename" {
+		t.Fatalf("final pod display_name = %q, want %q", finalPod.DisplayName, "Locked Rename")
+	}
+	var finalBot model.Bot
+	for _, b := range finalPod.Bots {
+		if b.ID == bot.ID {
+			finalBot = b
+		}
+	}
+	if finalBot.Env["BOT_KEY"] != "bot-secret" {
+		t.Fatalf("final bot env = %+v", finalBot.Env)
+	}
+	if !finalBot.TTSEnabled {
+		t.Fatalf("final bot tts_enabled = false, want true")
 	}
 }
 
