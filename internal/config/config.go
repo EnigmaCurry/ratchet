@@ -56,6 +56,11 @@ type Config struct {
 	TTSAPIKey       string
 	TTSDefaultVoice string
 
+	// Image Generation (optional account-level OpenAI-compatible /v1/images)
+	ImageBaseURL string
+	ImageAPIKey  string
+	ImageModel   string
+
 	// Web Research (optional d.rymcg.tech SearXNG)
 	SearXNGURL        string
 	SearXNGAuthHeader string
@@ -119,6 +124,13 @@ func FromEnv() Config {
 	}
 	ttsDefaultVoice := strings.TrimSpace(envStr("RATCHET_TTS_DEFAULT_VOICE", "default"))
 
+	imageBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_IMAGE_BASE_URL")), "/")
+	imageAPIKey := loadTokenEnv(
+		[]string{"RATCHET_IMAGE_API_KEY"},
+		[]string{"RATCHET_IMAGE_API_KEY_FILE"},
+	)
+	imageModel := strings.TrimSpace(os.Getenv("RATCHET_IMAGE_MODEL"))
+
 	autoLockS := envInt("RATCHET_POD_AUTO_LOCK_SECONDS", 12*3600)
 	if autoLockS < 60 {
 		autoLockS = 12 * 3600
@@ -163,6 +175,10 @@ func FromEnv() Config {
 		TTSBaseURL:      ttsBaseURL,
 		TTSAPIKey:       ttsAPIKey,
 		TTSDefaultVoice: ttsDefaultVoice,
+
+		ImageBaseURL: imageBaseURL,
+		ImageAPIKey:  imageAPIKey,
+		ImageModel:   imageModel,
 
 		SearXNGURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_SEARXNG_URL")), "/"),
 		SearXNGAuthHeader: strings.TrimSpace(os.Getenv("RATCHET_SEARXNG_AUTH_HEADER")),

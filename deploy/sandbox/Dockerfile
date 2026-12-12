@@ -23,7 +23,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
             > /etc/apt/sources.list.d/docker.list \
         && apt-get update && apt-get install -y --no-install-recommends \
         tini \
-        sudo \
         bash \
         fuse3 \
         gocryptfs \
@@ -76,12 +75,21 @@ RUN ARCH="$(dpkg --print-architecture)" \
         | tar -xz -C /usr/local/bin doctl \
     && chmod 0755 /usr/local/bin/doctl
 
-# Passwordless sudo for the sandbox user + allow_other for gocryptfs FUSE mounts.
-RUN echo '%sudo ALL=(ALL:ALL) NOPASSWD:ALL' > /etc/sudoers.d/ratchet-sandbox \
-    && chmod 0440 /etc/sudoers.d/ratchet-sandbox \
+# Dedicated unprivileged sandbox account (`ratchet`, UID/GID 1000:1000, no sudo)
+# + allow_other for gocryptfs FUSE mounts. Remove Ubuntu 24.04's built-in
+# `ubuntu` (1000:1000) account and any sudoers drop-ins so bots cannot escalate.
+RUN (userdel -r ubuntu 2>/dev/null || true) \
+    && (groupdel ubuntu 2>/dev/null || true) \
+    && rm -rf /etc/sudoers /etc/sudoers.d \
+    && groupadd -g 1000 ratchet \
+    && useradd -u 1000 -g 1000 -M -d /workspace/home -s /bin/bash ratchet \
+    && mkdir -p /workspace \
+    && chown 1000:1000 /workspace \
     && (grep -qxF 'user_allow_other' /etc/fuse.conf 2>/dev/null || echo 'user_allow_other' >> /etc/fuse.conf)
 
-ENV HOME=/workspace/home \
+ENV USER=ratchet \
+    LOGNAME=ratchet \
+    HOME=/workspace/home \
     MISE_DATA_DIR=/workspace/home/.local/share/mise \
     MISE_CONFIG_DIR=/workspace/home/.config/mise \
     MISE_CACHE_DIR=/workspace/home/.cache/mise \
@@ -92,6 +100,7 @@ ENV HOME=/workspace/home \
     CARGO_HOME=/workspace/home/.cargo \
     PATH=/workspace/home/.local/share/mise/shims:/workspace/home/.local/bin:/workspace/home/go/bin:/workspace/home/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORKDIR /workspace
+USER 1000:1000
 
 # tini is PID 1 (zombie reaping); `sleep infinity` is the anchor that keeps the
 # stateless container alive between tool calls.

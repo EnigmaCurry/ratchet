@@ -19,6 +19,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/compaction"
 	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/llm"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
@@ -81,6 +82,7 @@ func main() {
 
 	transcriber := transcribe.NewClient(cfg.STTBaseURL, cfg.STTAPIKey, cfg.STTModel, cfg.STTLanguage, cfg.STTTranscriptMode, nil)
 	synthesizer := tts.NewClient(cfg.TTSBaseURL, cfg.TTSAPIKey, cfg.TTSDefaultVoice, nil)
+	imageGen := imagegen.NewClient(cfg.ImageBaseURL, cfg.ImageAPIKey, cfg.ImageModel, nil)
 
 	engine := actor.NewEngine(actor.Deps{
 		Cfg:       cfg,
@@ -94,6 +96,7 @@ func main() {
 		Compactor: compactor,
 		Hub:       hub,
 		Logs:      logBuf,
+		ImageGen:  imageGen,
 		IsPodLocked: func(pod model.Pod) bool {
 			locked, _ := vt.PodLockState(pod)
 			return locked
@@ -158,6 +161,7 @@ func main() {
 			LLM:             llmClient,
 			Transcriber:     transcriber,
 			TTS:             synthesizer,
+			ImageGen:        imageGen,
 			SearXNGEnabled:  searcher.Enabled(),
 			AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, cfg.DevUser),
 			UserFromContext: auth.UserFromContext,

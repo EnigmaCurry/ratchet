@@ -22,6 +22,28 @@ type MeResponse struct {
 	HasUnlockFactors       bool    `json:"has_unlock_factors"`
 	VaultInitialized       bool    `json:"vault_initialized"`
 	WebAuthnCount          int     `json:"webauthn_count"`
+	ImageGenEnabled        bool    `json:"image_gen_enabled"`
+	ImageGenModel          string  `json:"image_gen_model,omitempty"`
+}
+
+// AccountImageSettingsResponse is returned by GET/PUT /api/account/image-settings.
+type AccountImageSettingsResponse struct {
+	User           string `json:"user"`
+	Enabled        bool   `json:"enabled"`
+	HasAPIKey      bool   `json:"has_api_key"`
+	APIKeyHint     string `json:"api_key_hint,omitempty"`
+	ImageBaseURL   string `json:"image_base_url"`
+	DefaultBaseURL string `json:"default_base_url"`
+	ImageModel     string `json:"image_model"`
+	DefaultModel   string `json:"default_model"`
+}
+
+// AccountImageSettingsUpdateRequest is posted to PUT /api/account/image-settings.
+type AccountImageSettingsUpdateRequest struct {
+	ImageBaseURL string  `json:"image_base_url"`
+	ImageModel   string  `json:"image_model"`
+	ImageAPIKey  *string `json:"image_api_key,omitempty"` // nil = keep existing; non-nil "" = clear; non-empty = replace
+	ClearAPIKey  bool    `json:"clear_api_key,omitempty"`
 }
 
 // SpeechRequest is posted to POST /api/tts/speak.

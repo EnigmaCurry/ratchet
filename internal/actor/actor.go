@@ -29,17 +29,17 @@ Rules:
   lists, GitHub alerts like > [!NOTE] / > [!TIP] / > [!IMPORTANT] / > [!WARNING]),
   mermaid diagrams, svg custom vector drawings/charts/schematics, and generated
   images under /workspace/... linked via ![caption](/workspace/path/to/file.png).
-- Your Pod container is stateless and reaped when idle, while /workspace
+- Your Pod container runs as the unprivileged "ratchet" user (UID/GID 1000:1000,
+  no sudo or root access) and is stateless and reaped when idle, while /workspace
   (HOME=/workspace/home) persists. Always strongly prefer "mise use -g <tool>@latest"
   as your primary way to install CLI tools, packages, and language toolchains so
   they persist under /workspace/home/.local/share/mise across container resets
   with zero boot cost. Check mise first ("mise use -g <tool>@latest" or
   "mise search <tool>") before falling back to language-specific user-level
   installers ("uv tool install", "npm install -g", "go install", "cargo install")
-  or placing standalone static binaries in /workspace/home/.local/bin. Avoid
-  apt-get unless an OS-level library or package strictly cannot be installed via
-  mise or /workspace/home/.local/bin (reserve /workspace/etc/bootstrap.sh only
-  for rare rootfs packages).
+  or placing standalone static binaries in /workspace/home/.local/bin (use
+  /workspace/etc/bootstrap.sh for optional user-space startup hooks, never root
+  or apt-get commands).
 - Docker in mise: when installing Docker via mise, the package name is
   "docker-cli" ("mise use -g docker-cli@latest"). You NEVER need to install or run
   the Docker daemon (dockerd / docker-ce / docker.io) — only ever install and use
@@ -53,6 +53,8 @@ Rules:
   directly in the user's File Viewer pane whenever referencing or presenting a file,
   code location, Markdown document, or generated image. You can also link files in
   Markdown replies as [name](/workspace/path/to/file#L42).
+- Use view_image to visually inspect any image file in /workspace (PNG, JPEG, GIF, WebP) — including images the user references by /workspace/... path or files you generate — via your multimodal vision input. Never claim you cannot view an image in /workspace without calling view_image first.
+- Use generate_image to create or edit an image with the account's OpenAI-compatible image pipeline, saving it under /workspace. For a 3D Goldeneye character skin texture set goldeneye_uv_texture=true, and set apply_to_my_avatar=true to immediately switch this bot's avatar_head to 'goldeneye' with the generated texture. Inspect/present the result with view_image and show_file.
 - Be concise and concrete. Report exact paths, exit codes, and findings.
 - For large files (>150 lines or >8 KB), never pack the entire document into a
   single write_file or bash heredoc tool call (oversized tool-call JSON can hit
@@ -475,6 +477,28 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			})
 			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedTool})
 			chatMsgs = append(chatMsgs, model.ChatMessage{Role: "tool", Content: result, ToolCallID: call.ID})
+		}
+
+		// Inject any workspace images loaded via view_image this turn as
+		// synthetic in-memory messages so the next LLM iteration routes to the
+		// vision model and inspects them. These are never persisted to SQLite,
+		// and an assistant bridge keeps strict alternating-role Jinja templates
+		// happy when the preceding message is a tool result.
+		if len(tc.viewedImages) > 0 {
+			paths := make([]string, 0, len(tc.viewedImages))
+			urls := make([]string, 0, len(tc.viewedImages))
+			for _, img := range tc.viewedImages {
+				paths = append(paths, img.Path)
+				urls = append(urls, img.DataURL)
+			}
+			if len(chatMsgs) > 0 && chatMsgs[len(chatMsgs)-1].Role == "tool" {
+				chatMsgs = append(chatMsgs, model.ChatMessage{Role: "assistant", Content: "Loaded image from workspace for visual inspection."})
+			}
+			chatMsgs = append(chatMsgs, model.ChatMessage{
+				Role:      "user",
+				Content:   fmt.Sprintf("[Workspace image(s) loaded via view_image: %s — inspect visually to answer the user's request.]", strings.Join(paths, ", ")),
+				ImageURLs: urls,
+			})
 		}
 
 		// Interview suspension: after a tool call raised an InterviewPrompt, do
@@ -904,4 +928,8 @@ type toolCtx struct {
 	// should be synced into /workspace/uploads/ before sandbox tools run.
 	pendingMedia []podMediaFile
 	mediaSynced  *bool
+
+	// viewedImages accumulates workspace images loaded via view_image this
+	// turn, to be injected into the next LLM iteration's vision input.
+	viewedImages []viewedWorkspaceImage
 }

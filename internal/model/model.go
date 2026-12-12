@@ -50,8 +50,9 @@ const (
 // Bot avatar head styles. The zero value "" is valid and means the default
 // ("ratchet") to the UI.
 const (
-	AvatarHeadRatchet = "ratchet"
-	AvatarHeadCyber   = "cyber"
+	AvatarHeadRatchet   = "ratchet"
+	AvatarHeadCyber     = "cyber"
+	AvatarHeadGoldeneye = "goldeneye"
 )
 
 // Event types for messages and mailbox_events.
@@ -117,6 +118,7 @@ type Bot struct {
 	TTSEnabled         bool              `json:"tts_enabled"`
 	TTSVoice           string            `json:"tts_voice"`
 	AvatarHead         string            `json:"avatar_head"`
+	AvatarConfig       string            `json:"avatar_config,omitempty"`
 	LatestReplySeq     int64             `json:"latest_reply_seq,omitempty"`
 	ContextWindow      int               `json:"context_window"`
 	DefaultCwd         string            `json:"default_cwd"`
@@ -143,6 +145,16 @@ type BotLiveState struct {
 	Reasoning       string    `json:"reasoning,omitempty"`
 	Seq             uint64    `json:"seq"`
 	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// UserSettings holds account-level (NOT per-Pod) optional OpenAI-compatible
+// image-generation configuration. ImageAPIKey is never serialized to JSON.
+type UserSettings struct {
+	User         string    `json:"user"`
+	ImageBaseURL string    `json:"image_base_url"`
+	ImageAPIKey  string    `json:"-"` // never serialized to JSON directly
+	ImageModel   string    `json:"image_model"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // ToolCall matches the OpenAI tool_calls schema.
@@ -669,6 +681,11 @@ type Store interface {
 	GetCachedMemory(ctx context.Context, botID string) (string, error)
 	SaveCachedPodSkills(ctx context.Context, podID, botName string, skills []SkillMeta) error
 	GetCachedPodSkills(ctx context.Context, podID, botName string) ([]SkillMeta, error)
+
+	// User Settings (account-level optional image generation)
+	GetUserSettings(ctx context.Context, user string) (*UserSettings, error)
+	UpsertUserSettings(ctx context.Context, settings UserSettings) error
+	ResolveImageGenSettings(ctx context.Context, preferredUser string) (*UserSettings, error)
 
 	// Security (Zero-Knowledge Vault: WebAuthn PRF hardware keys & Offline Recovery Key slot)
 	SaveVaultConfig(ctx context.Context, cfg VaultConfig) error

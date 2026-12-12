@@ -37,6 +37,7 @@ var schemaStatements = []string{
 		tts_enabled          INTEGER NOT NULL DEFAULT 0,
 		tts_voice            TEXT NOT NULL DEFAULT '',
 		avatar_head          TEXT NOT NULL DEFAULT '',
+		avatar_config        TEXT NOT NULL DEFAULT '',
 		context_window       INTEGER NOT NULL DEFAULT 0,
 		default_cwd          TEXT NOT NULL DEFAULT '',
 		env_json             TEXT NOT NULL DEFAULT '{}',
@@ -195,4 +196,12 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);`,
 	`CREATE INDEX IF NOT EXISTS idx_webhooks_pod ON webhooks(pod_id);`,
 	`CREATE INDEX IF NOT EXISTS idx_checkpoints_bot ON checkpoints(bot_id, covered_through_seq);`,
+
+	`CREATE TABLE IF NOT EXISTS user_settings (
+		user           TEXT PRIMARY KEY,
+		image_base_url TEXT NOT NULL DEFAULT '',
+		image_api_key  TEXT NOT NULL DEFAULT '',
+		image_model    TEXT NOT NULL DEFAULT '',
+		updated_at     INTEGER NOT NULL DEFAULT 0
+	);`,
 }

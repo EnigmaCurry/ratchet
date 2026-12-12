@@ -30,6 +30,7 @@ type fakeContainer struct {
 	id               string
 	name             string
 	image            string
+	user             string
 	running          bool
 	env              []string
 	workingDir       string
@@ -297,6 +298,7 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		Env        []string `json:"Env"`
 		WorkingDir string   `json:"WorkingDir"`
 		Cmd        []string `json:"Cmd"`
+		User       string   `json:"User"`
 		HostConfig struct {
 			Init        bool            `json:"Init"`
 			NetworkMode string          `json:"NetworkMode"`
@@ -330,6 +332,7 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		id:          id,
 		name:        name,
 		image:       body.Image,
+		user:        body.User,
 		env:         body.Env,
 		workingDir:  body.WorkingDir,
 		cmd:         body.Cmd,
@@ -359,10 +362,11 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 		return
 	}
 	id, running, image := c.id, c.running, c.image
+	user := c.user
 	mem, memSwap, nano := c.memory, c.memorySwap, c.nanoCPUs
 	f.mu.Unlock()
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/%s","State":{"Running":%v,"Status":"running"},"Config":{"Image":%q},"HostConfig":{"Memory":%d,"MemorySwap":%d,"NanoCpus":%d}}`, id, name, running, image, mem, memSwap, nano)
+	_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/%s","State":{"Running":%v,"Status":"running"},"Config":{"Image":%q,"User":%q},"HostConfig":{"Memory":%d,"MemorySwap":%d,"NanoCpus":%d}}`, id, name, running, image, user, mem, memSwap, nano)
 }
 
 func (f *fakeDocker) handleContainerUpdate(w http.ResponseWriter, r *http.Request, name string) {
@@ -468,6 +472,7 @@ func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, co
 		Env          []string `json:"Env"`
 		WorkingDir   string   `json:"WorkingDir"`
 		Cmd          []string `json:"Cmd"`
+		User         string   `json:"User"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	f.mu.Lock()
@@ -490,6 +495,7 @@ func (f *fakeDocker) handleExecCreate(w http.ResponseWriter, r *http.Request, co
 			Env:          body.Env,
 			WorkingDir:   body.WorkingDir,
 			Cmd:          body.Cmd,
+			User:         body.User,
 		},
 		running: true,
 	}
@@ -680,12 +686,15 @@ func (f *fakeDocker) run(cmd []string, env []string, stdin []byte, c *fakeContai
 		return "", "", 0
 	case "find":
 		return f.runFind(cmd)
+	case "python3":
+		// ListWorkspaceDir's listing script; the fake reports an empty directory.
+		return "[]", "", 0
 	case "bash":
 		if len(cmd) >= 3 && cmd[1] == "-c" {
 			return f.runBash(cmd[2])
 		}
 		return "", "bash: bad invocation", 127
-	case "sh":
+	case "sh", "/bin/sh":
 		if len(cmd) >= 3 && cmd[1] == "-c" {
 			return f.runSh(cmd, stdin, c)
 		}
@@ -797,6 +806,15 @@ var killNegPIDRe = regexp.MustCompile(`-[0-9]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
+	if strings.Contains(script, "/workspace/.ratchet/uid") && strings.Contains(script, "chown -hR --from=0:0") {
+		// Stage A hardened root ownership fixup (unencrypted Pods).
+		f.mu.Lock()
+		f.dirs["/workspace"] = true
+		f.dirs["/workspace/.ratchet"] = true
+		f.fs["/workspace/.ratchet/uid"] = "1000:1000\n"
+		f.mu.Unlock()
+		return "", "", 0
+	}
 	if strings.Contains(script, "ratchet-pod-binaries-scan") {
 		f.mu.Lock()
 		out := f.podBinariesOutput
@@ -885,7 +903,7 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		f.nextPID++
 		c.procs = append(c.procs, &fakeProc{
 			pid:     pid,
-			cmd:     "gocryptfs -q -allow_other -noprealloc -passfile /dev/stdin /var/lib/ratchet-cipher /workspace",
+			cmd:     "gocryptfs -q -allow_other -force_owner 1000:1000 -noprealloc -passfile /dev/stdin /var/lib/ratchet-cipher /workspace",
 			running: true,
 		})
 		f.mu.Unlock()
@@ -1010,6 +1028,23 @@ func containsEnv(env []string, want string) bool {
 	return false
 }
 
+// snapshotExecs returns a copy of every exec the fake Docker has been asked to
+// create, so tests can assert on the User (and Cmd) each ran with.
+func snapshotExecs(f *fakeDocker) []ExecConfig {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]ExecConfig, 0, len(f.execs))
+	for _, ex := range f.execs {
+		out = append(out, ex.cfg)
+	}
+	return out
+}
+
+// ownershipFixupExec reports whether an exec is the hardened root ownership fixup.
+func ownershipFixupExec(ex ExecConfig) bool {
+	return len(ex.Cmd) >= 3 && ex.Cmd[0] == "/bin/sh" && strings.Contains(ex.Cmd[2], "chown -hR --from=0:0")
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1113,6 +1148,12 @@ func TestEnsurePodResourcesBoots(t *testing.T) {
 	}
 	if !containsEnv(c.env, "HOME=/workspace/home") {
 		t.Error("HOME env missing")
+	}
+	if !containsEnv(c.env, "USER=ratchet") {
+		t.Error("USER env missing")
+	}
+	if !containsEnv(c.env, "LOGNAME=ratchet") {
+		t.Error("LOGNAME env missing")
 	}
 	if !containsEnv(c.env, "MISE_DATA_DIR=/workspace/home/.local/share/mise") {
 		t.Error("MISE_DATA_DIR env missing")
@@ -2726,5 +2767,195 @@ func TestListPodBinariesRunningScan(t *testing.T) {
 	f.mu.Unlock()
 	if c == nil || !c.running {
 		t.Fatal("wake=true should boot the container")
+	}
+}
+
+func TestUnprivilegedSandboxUserAndOwnershipMigration(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("migrate")
+	ctx := context.Background()
+
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	f.mu.Lock()
+	c := f.containers["ratchet-pod-migrate"]
+	if c == nil {
+		f.mu.Unlock()
+		t.Fatal("container not created")
+	}
+	if c.user != sandboxUserSpec {
+		t.Errorf("container user = %q, want %q", c.user, sandboxUserSpec)
+	}
+	sentinel := f.fs["/workspace/.ratchet/uid"]
+	f.mu.Unlock()
+	if sentinel != "1000:1000\n" {
+		t.Errorf("ownership sentinel = %q, want %q", sentinel, "1000:1000\n")
+	}
+
+	// Stage A must have run as root; Stage B and every other exec as 1000:1000.
+	assertUsers := func() {
+		t.Helper()
+		execs := snapshotExecs(f)
+		var sawStageARoot, sawStageBUnpriv bool
+		for _, ex := range execs {
+			switch {
+			case ex.User == sandboxRootUserSpec:
+				if ownershipFixupExec(ex) {
+					sawStageARoot = true
+				} else {
+					t.Errorf("unexpected root exec: %v", ex.Cmd)
+				}
+			case ex.User == sandboxUserSpec:
+				if len(ex.Cmd) >= 3 && ex.Cmd[0] == "bash" && strings.Contains(ex.Cmd[2], "bootstrap.sh") {
+					sawStageBUnpriv = true
+				}
+			default:
+				t.Errorf("unexpected exec user %q: %v", ex.User, ex.Cmd)
+			}
+		}
+		if !sawStageARoot {
+			t.Error("Stage A ownership fixup did not run as root")
+		}
+		if !sawStageBUnpriv {
+			t.Error("Stage B bootstrap did not run as unprivileged user")
+		}
+	}
+	assertUsers()
+
+	// Bot/file/terminal execs must all stay unprivileged.
+	if _, err := m.RunBash(ctx, model.BashRequest{Pod: pod, Command: "echo hi", WaitSeconds: 5}); err != nil {
+		t.Fatalf("RunBash: %v", err)
+	}
+	if err := m.WriteFile(ctx, pod, "/workspace/a.txt", "x"); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := m.WriteWorkspaceFile(ctx, pod, "/workspace/b.txt", strings.NewReader("y")); err != nil {
+		t.Fatalf("WriteWorkspaceFile: %v", err)
+	}
+	if _, err := m.ListWorkspaceDir(ctx, pod, "/workspace"); err != nil {
+		t.Fatalf("ListWorkspaceDir: %v", err)
+	}
+	if err := m.ExportWorkspace7z(ctx, pod, io.Discard); err != nil {
+		t.Fatalf("ExportWorkspace7z: %v", err)
+	}
+	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive")); err != nil {
+		t.Fatalf("ImportWorkspace7z: %v", err)
+	}
+	if _, _, err := m.ServePodTerminal(ctx, pod, true, 24, 80, strings.NewReader(""), io.Discard, nil); err != nil {
+		t.Fatalf("ServePodTerminal: %v", err)
+	}
+	if _, err := m.PodTerminalActive(ctx, pod); err != nil {
+		t.Fatalf("PodTerminalActive: %v", err)
+	}
+
+	// Re-assert across the whole lifecycle: the only root execs are the
+	// (idempotent, re-run on import) ownership fixups.
+	assertUsers()
+}
+
+func TestEncryptedPodMountUsesRootAndForceOwner1000(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	kr := &fakeKeyring{deks: map[string][]byte{"pod-secret": bytes.Repeat([]byte{0xab}, 32)}}
+	m.SetKeyring(kr)
+	ctx := context.Background()
+
+	pod := testPod("secret")
+	pod.Encrypted = true
+
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	f.mu.Lock()
+	c := f.containers["ratchet-pod-secret"]
+	if c == nil {
+		f.mu.Unlock()
+		t.Fatal("container not created")
+	}
+	if c.user != sandboxUserSpec {
+		t.Errorf("container user = %q, want %q", c.user, sandboxUserSpec)
+	}
+	_, stageA := f.fs["/workspace/.ratchet/uid"]
+	f.mu.Unlock()
+	if stageA {
+		t.Fatal("encrypted Pod must not run the unencrypted ownership chown")
+	}
+
+	execs := snapshotExecs(f)
+	var mountExec *ExecConfig
+	for i := range execs {
+		ex := &execs[i]
+		switch {
+		case ex.User == sandboxRootUserSpec:
+			isMount := len(ex.Cmd) >= 3 && ex.Cmd[0] == "sh" && strings.Contains(ex.Cmd[2], "gocryptfs -q")
+			if isMount {
+				mountExec = ex
+			} else {
+				t.Errorf("unexpected root exec: %v", ex.Cmd)
+			}
+		case ex.User == sandboxUserSpec:
+			// expected for the FUSE-mount probe and any other unprivileged exec
+		default:
+			t.Errorf("unexpected exec user %q: %v", ex.User, ex.Cmd)
+		}
+	}
+	if mountExec == nil {
+		t.Fatal("gocryptfs mount exec not found running as root")
+	}
+	if !strings.Contains(mountExec.Cmd[2], "-allow_other") {
+		t.Errorf("mount script missing -allow_other: %q", mountExec.Cmd[2])
+	}
+	if !strings.Contains(mountExec.Cmd[2], "-force_owner 1000:1000") {
+		t.Errorf("mount script missing -force_owner 1000:1000: %q", mountExec.Cmd[2])
+	}
+
+	// A bot/file exec after the mount must be unprivileged.
+	if err := m.WriteFile(ctx, pod, "/workspace/x.txt", "hi"); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	for _, ex := range snapshotExecs(f) {
+		if ex.User != sandboxUserSpec && ex.User != sandboxRootUserSpec {
+			t.Errorf("unexpected exec user %q: %v", ex.User, ex.Cmd)
+		}
+	}
+}
+
+func TestLegacyRootContainerRecreatedOnEnsure(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("legacy")
+	ctx := context.Background()
+
+	// Seed a running legacy container with no Config.User (pre-upgrade root).
+	f.mu.Lock()
+	legacy := &fakeContainer{
+		id:      "legacy-cid",
+		name:    "ratchet-pod-legacy",
+		image:   "ratchet-sandbox:latest",
+		running: true,
+	}
+	f.containers["ratchet-pod-legacy"] = legacy
+	f.byID["legacy-cid"] = legacy
+	f.mu.Unlock()
+
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	f.mu.Lock()
+	c := f.containers["ratchet-pod-legacy"]
+	if c == nil {
+		f.mu.Unlock()
+		t.Fatal("replacement container not created")
+	}
+	replaced := c.id != "legacy-cid"
+	user := c.user
+	f.mu.Unlock()
+	if !replaced {
+		t.Error("legacy root container was not removed and recreated")
+	}
+	if user != sandboxUserSpec {
+		t.Errorf("replacement container user = %q, want %q", user, sandboxUserSpec)
 	}
 }

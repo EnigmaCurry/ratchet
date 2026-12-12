@@ -59,6 +59,7 @@ type ExecConfig struct {
 	Env          []string
 	WorkingDir   string
 	Cmd          []string
+	User         string
 }
 
 // ContainerInspect mirrors the subset of Docker's container inspect payload we use.
@@ -71,6 +72,7 @@ type ContainerInspect struct {
 	} `json:"State"`
 	Config struct {
 		Image string `json:"Image"`
+		User  string `json:"User"`
 	} `json:"Config"`
 	HostConfig struct {
 		Memory     int64 `json:"Memory"`
@@ -85,6 +87,7 @@ type ContainerCreateConfig struct {
 	Env        []string
 	WorkingDir string
 	Cmd        []string
+	User       string
 	HostConfig HostConfig
 }
 
@@ -490,6 +493,9 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 		"Cmd":        cfg.Cmd,
 		"HostConfig": hc,
 	}
+	if cfg.User != "" {
+		body["User"] = cfg.User
+	}
 	var out struct {
 		ID string `json:"Id"`
 	}
@@ -599,6 +605,9 @@ func (c *DockerClient) CreateExec(ctx context.Context, containerID string, cfg E
 	}
 	if cfg.WorkingDir != "" {
 		body["WorkingDir"] = cfg.WorkingDir
+	}
+	if cfg.User != "" {
+		body["User"] = cfg.User
 	}
 	var out struct {
 		ID string `json:"Id"`

@@ -25,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
@@ -55,6 +56,7 @@ type Deps struct {
 	LLM             model.LLMClient
 	Transcriber     model.Transcriber
 	TTS             model.Synthesizer
+	ImageGen        model.ImageGenerator
 	SearXNGEnabled  bool
 	AuthMiddleware  func(http.Handler) http.Handler
 	UserFromContext func(context.Context) string
@@ -105,6 +107,8 @@ func (s *Server) registerRoutes() {
 	// Authenticated routes protected by oauth2-proxy ForwardAuth middleware.
 	authed := http.NewServeMux()
 	authed.HandleFunc("GET /api/me", s.handleMe)
+	authed.HandleFunc("GET /api/account/image-settings", s.handleGetAccountImageSettings)
+	authed.HandleFunc("PUT /api/account/image-settings", s.handleUpdateAccountImageSettings)
 	authed.HandleFunc("GET /api/events", s.handleSSE)
 	authed.HandleFunc("GET /api/logs", s.handleListLogs)
 	authed.HandleFunc("DELETE /api/logs", s.handleClearLogs)
@@ -149,6 +153,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/pods/{podID}/bots", s.handleCreateBot)
 	authed.HandleFunc("GET /api/bots/{botID}", s.handleGetBot)
 	authed.HandleFunc("PUT /api/bots/{botID}", s.handleUpdateBot)
+	authed.HandleFunc("POST /api/bots/{botID}/avatar/generate-texture", s.handleGenerateBotAvatarTexture)
 	authed.HandleFunc("DELETE /api/bots/{botID}", s.handleDeleteBot)
 	authed.HandleFunc("POST /api/bots/{botID}/tts", s.handleUpdateBotTTS)
 	authed.HandleFunc("GET /api/bots/{botID}/messages", s.handleGetMessages)
@@ -221,6 +226,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 			webauthnCount = len(creds)
 		}
 	}
+	_, _, imageModel, imageGenEnabled := s.resolveUserImageSettings(r.Context(), user)
 	resp := model.MeResponse{
 		User:                   user,
 		SearXNGEnabled:         s.deps.SearXNGEnabled,
@@ -238,6 +244,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		VaultInitialized:       vaultInit,
 		HasUnlockFactors:       vaultInit && webauthnCount > 0,
 		WebAuthnCount:          webauthnCount,
+		ImageGenEnabled:        imageGenEnabled,
+		ImageGenModel:          imageModel,
 	}
 	if sttEnabled {
 		resp.STTModel = s.deps.Transcriber.Model()
@@ -246,6 +254,146 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		resp.TTSDefaultVoice = s.deps.TTS.DefaultVoice()
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// resolveUserImageSettings resolves the user's account-level image-generation
+// settings, overlaying config env fallbacks. enabled is true when a key or a
+// custom endpoint is configured.
+func (s *Server) resolveUserImageSettings(ctx context.Context, user string) (baseURL, apiKey, modelName string, enabled bool) {
+	if s.deps.Store != nil && user != "" {
+		if us, err := s.deps.Store.ResolveImageGenSettings(ctx, user); err == nil && us != nil {
+			baseURL = us.ImageBaseURL
+			apiKey = us.ImageAPIKey
+			modelName = us.ImageModel
+		}
+	}
+	if baseURL == "" {
+		baseURL = s.deps.Cfg.ImageBaseURL
+	}
+	if apiKey == "" {
+		apiKey = s.deps.Cfg.ImageAPIKey
+	}
+	if modelName == "" {
+		modelName = s.deps.Cfg.ImageModel
+	}
+	enabled = apiKey != "" || baseURL != ""
+	return baseURL, apiKey, modelName, enabled
+}
+
+// maskAPIKey returns a never-raw hint for a stored API key.
+func maskAPIKey(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+	if len(key) >= 8 {
+		return key[:3] + "…" + key[len(key)-4:]
+	}
+	return "configured"
+}
+
+func normalizeImageAPIKey(raw string) string {
+	v := strings.TrimSpace(raw)
+	if len(v) >= 7 && strings.EqualFold(v[:7], "bearer ") {
+		v = strings.TrimSpace(v[7:])
+	}
+	return v
+}
+
+func (s *Server) accountImageSettingsResponse(user string, us *model.UserSettings) model.AccountImageSettingsResponse {
+	resp := model.AccountImageSettingsResponse{
+		User:           user,
+		DefaultBaseURL: imagegen.DefaultBaseURL,
+		DefaultModel:   imagegen.DefaultModel,
+	}
+	if us != nil {
+		resp.User = us.User
+		resp.ImageBaseURL = us.ImageBaseURL
+		resp.ImageModel = us.ImageModel
+		resp.HasAPIKey = us.ImageAPIKey != ""
+		resp.APIKeyHint = maskAPIKey(us.ImageAPIKey)
+	}
+	if resp.ImageBaseURL == "" {
+		resp.ImageBaseURL = s.deps.Cfg.ImageBaseURL
+	}
+	if resp.ImageModel == "" {
+		resp.ImageModel = s.deps.Cfg.ImageModel
+	}
+	_, _, _, enabled := s.resolveUserImageSettings(context.Background(), user)
+	resp.Enabled = enabled
+	return resp
+}
+
+func (s *Server) handleGetAccountImageSettings(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	user := s.deps.UserFromContext(r.Context())
+	us, err := s.deps.Store.GetUserSettings(r.Context(), user)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.accountImageSettingsResponse(user, us))
+}
+
+func (s *Server) handleUpdateAccountImageSettings(w http.ResponseWriter, r *http.Request) {
+	user := s.deps.UserFromContext(r.Context())
+	if user == "" {
+		writeError(w, http.StatusBadRequest, "authenticated user is required")
+		return
+	}
+	var req model.AccountImageSettingsUpdateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.ImageBaseURL = strings.TrimSpace(req.ImageBaseURL)
+	req.ImageModel = strings.TrimSpace(req.ImageModel)
+	if req.ImageBaseURL != "" &&
+		!strings.HasPrefix(req.ImageBaseURL, "http://") &&
+		!strings.HasPrefix(req.ImageBaseURL, "https://") &&
+		!strings.HasPrefix(req.ImageBaseURL, "ssh://") {
+		writeError(w, http.StatusBadRequest, "image_base_url must be empty or an http://, https://, or ssh:// URL")
+		return
+	}
+
+	existing, err := s.deps.Store.GetUserSettings(r.Context(), user)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	settings := model.UserSettings{
+		User:         user,
+		ImageBaseURL: strings.TrimRight(req.ImageBaseURL, "/"),
+		ImageModel:   req.ImageModel,
+	}
+	if existing != nil {
+		settings.ImageAPIKey = existing.ImageAPIKey
+	}
+	switch {
+	case req.ClearAPIKey || (req.ImageAPIKey != nil && strings.TrimSpace(*req.ImageAPIKey) == ""):
+		settings.ImageAPIKey = ""
+	case req.ImageAPIKey != nil:
+		settings.ImageAPIKey = normalizeImageAPIKey(*req.ImageAPIKey)
+	}
+	if err := s.deps.Store.UpsertUserSettings(r.Context(), settings); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.accountImageSettingsResponse(user, &settings))
+}
+
+func validateAvatarConfig(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if len(raw) > 8192 {
+		return fmt.Errorf("avatar_config must be at most 8192 bytes")
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return fmt.Errorf("avatar_config must be a valid JSON object")
+	}
+	return nil
 }
 
 // handleTranscribe accepts a recorded voice clip (multipart file or base64
@@ -1073,8 +1221,10 @@ func normalizeBotAvatarHead(raw string) (string, error) {
 		return model.AvatarHeadRatchet, nil
 	case model.AvatarHeadCyber, "wirehead-facet", "wirehead-smooth":
 		return model.AvatarHeadCyber, nil
+	case model.AvatarHeadGoldeneye:
+		return model.AvatarHeadGoldeneye, nil
 	default:
-		return "", fmt.Errorf("invalid avatar_head %q (must be %q or %q)", raw, model.AvatarHeadRatchet, model.AvatarHeadCyber)
+		return "", fmt.Errorf("invalid avatar_head %q (must be %q, %q, or %q)", raw, model.AvatarHeadRatchet, model.AvatarHeadCyber, model.AvatarHeadGoldeneye)
 	}
 }
 
@@ -1110,6 +1260,10 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.AvatarHead = normalizedAvatarHead
+	if err := validateAvatarConfig(req.AvatarConfig); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	created, err := s.deps.Store.CreateBot(r.Context(), req)
 	if err != nil {
@@ -1137,10 +1291,11 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 // field can be distinguished from an explicit zero value.
 type botMutationRequest struct {
 	model.Bot
-	TTSEnabledPtr  *bool    `json:"tts_enabled"`
-	TTSVoicePtr    *string  `json:"tts_voice"`
-	AvatarHeadPtr  *string  `json:"avatar_head"`
-	TemperaturePtr *float64 `json:"temperature"`
+	TTSEnabledPtr   *bool    `json:"tts_enabled"`
+	TTSVoicePtr     *string  `json:"tts_voice"`
+	AvatarHeadPtr   *string  `json:"avatar_head"`
+	AvatarConfigPtr *string  `json:"avatar_config"`
+	TemperaturePtr  *float64 `json:"temperature"`
 }
 
 func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
@@ -1177,10 +1332,11 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	req.State = existing.State
 	req.CreatedAt = existing.CreatedAt
 
-	// Preserve TTS, avatar head, and temperature whenever the request omitted the pointer.
+	// Preserve TTS, avatar head/config, and temperature whenever the request omitted the pointer.
 	req.TTSEnabled = existing.TTSEnabled
 	req.TTSVoice = existing.TTSVoice
 	req.AvatarHead = existing.AvatarHead
+	req.AvatarConfig = existing.AvatarConfig
 	req.Temperature = existing.Temperature
 	if body.TTSEnabledPtr != nil {
 		req.TTSEnabled = *body.TTSEnabledPtr
@@ -1198,6 +1354,13 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.AvatarHead = normalizedAvatarHead
+	}
+	if body.AvatarConfigPtr != nil {
+		req.AvatarConfig = strings.TrimSpace(*body.AvatarConfigPtr)
+	}
+	if err := validateAvatarConfig(req.AvatarConfig); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	if body.TemperaturePtr != nil {
 		req.Temperature = *body.TemperaturePtr
@@ -1225,6 +1388,135 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// mergeAvatarConfigJSON merges key/value pairs into a bot's avatar_config JSON
+// object, returning the compact JSON string.
+func mergeAvatarConfigJSON(raw string, updates map[string]any) (string, error) {
+	m := map[string]any{}
+	if strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			return "", fmt.Errorf("avatar_config is not a valid JSON object")
+		}
+	}
+	for k, v := range updates {
+		m[k] = v
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// handleGenerateBotAvatarTexture generates a 1024x1024 Goldeneye UV head
+// texture for a bot using the account's image-generation settings, optionally
+// repainting over the browser-supplied mesh UV template.
+func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.Request) {
+	bot, pod, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if s.deps.ImageGen == nil {
+		writeError(w, http.StatusServiceUnavailable, "image generation is not configured")
+		return
+	}
+	baseURL, apiKey, imgModel, enabled := s.resolveUserImageSettings(r.Context(), s.deps.UserFromContext(r.Context()))
+	if !enabled {
+		writeError(w, http.StatusBadRequest, "account image generation is not configured — ask the user to add their OpenAI-compatible API key in the top-right account menu → Image Generation")
+		return
+	}
+
+	var req struct {
+		Prompt          string `json:"prompt"`
+		Shape           string `json:"shape"`
+		EyeColor        string `json:"eye_color"`
+		TemplateDataURL string `json:"template_data_url"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		writeError(w, http.StatusBadRequest, "prompt is required")
+		return
+	}
+
+	var refImage []byte
+	refMIME := "image/png"
+	if tpl := strings.TrimSpace(req.TemplateDataURL); tpl != "" {
+		b64 := tpl
+		if i := strings.IndexByte(b64, ','); i >= 0 {
+			b64 = b64[i+1:]
+		}
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid template_data_url: "+err.Error())
+			return
+		}
+		refImage = raw
+		if mt := http.DetectContentType(raw); mt != "" {
+			refMIME = mt
+		}
+	}
+
+	res, err := s.deps.ImageGen.Generate(r.Context(), model.ImageGenRequest{
+		BaseURL:        baseURL,
+		APIKey:         apiKey,
+		Model:          imgModel,
+		Prompt:         model.GoldeneyeUVPrompt(prompt),
+		Size:           "1024x1024",
+		ReferenceImage: refImage,
+		ReferenceName:  "template.png",
+		ReferenceMIME:  refMIME,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	destPath := "/workspace/bots/" + bot.Name + "/goldeneye-texture.png"
+	if _, err := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, destPath, bytes.NewReader(res.Data)); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	shape := strings.TrimSpace(req.Shape)
+	if shape == "" {
+		shape = "oval"
+	}
+	eyeColor := strings.TrimSpace(req.EyeColor)
+	if eyeColor == "" {
+		eyeColor = "#617d89"
+	}
+	texURL := fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(pod.ID), url.QueryEscape(destPath), time.Now().Unix())
+	cfg, err := mergeAvatarConfigJSON(bot.AvatarConfig, map[string]any{
+		"texture":  texURL,
+		"shape":    shape,
+		"eyeColor": eyeColor,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	bot.AvatarConfig = cfg
+	bot.AvatarHead = model.AvatarHeadGoldeneye
+
+	updated, err := s.deps.Store.UpdateBot(r.Context(), bot)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	s.applyBotLiveState(&updated)
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bot":         updated,
+		"path":        destPath,
+		"texture_url": texURL,
+	})
 }
 
 func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {

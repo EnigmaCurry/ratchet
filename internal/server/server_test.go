@@ -4329,3 +4329,212 @@ func TestArchiveKeyringEndpoint(t *testing.T) {
 		t.Fatalf("unexpected transports: %+v", c.Transports)
 	}
 }
+
+type fakeImageGen struct {
+	lastReq model.ImageGenRequest
+	result  model.ImageGenResult
+	err     error
+}
+
+func (f *fakeImageGen) Generate(ctx context.Context, req model.ImageGenRequest) (model.ImageGenResult, error) {
+	f.lastReq = req
+	return f.result, f.err
+}
+
+var serverTestPNG = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R'}
+
+func TestAccountImageSettingsMaskingAndPreserveKey(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	decode := func(rec *httptest.ResponseRecorder) model.AccountImageSettingsResponse {
+		var r model.AccountImageSettingsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil {
+			t.Fatalf("decode: %v (body=%s)", err, rec.Body.String())
+		}
+		return r
+	}
+
+	rec := do(http.MethodGet, "/api/account/image-settings", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET: %d %s", rec.Code, rec.Body.String())
+	}
+	if r := decode(rec); r.Enabled || r.HasAPIKey || r.APIKeyHint != "" {
+		t.Fatalf("unexpected initial settings: %+v", r)
+	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("Cache-Control = %q", cc)
+	}
+
+	rec = do(http.MethodPut, "/api/account/image-settings", `{"image_base_url":"https://api.openai.com/v1","image_model":"gpt-image-1","image_api_key":"sk-abcdef1234"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT: %d %s", rec.Code, rec.Body.String())
+	}
+	r := decode(rec)
+	if !r.Enabled || !r.HasAPIKey || r.APIKeyHint != "sk-…1234" {
+		t.Fatalf("unexpected PUT settings: %+v", r)
+	}
+	if strings.Contains(rec.Body.String(), "sk-abcdef1234") {
+		t.Fatalf("raw key leaked: %s", rec.Body.String())
+	}
+
+	rec = do(http.MethodPut, "/api/account/image-settings", `{"image_base_url":"http://local:8080/v1"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT preserve: %d %s", rec.Code, rec.Body.String())
+	}
+	r = decode(rec)
+	if !r.HasAPIKey || r.APIKeyHint != "sk-…1234" {
+		t.Fatalf("key should be preserved: %+v", r)
+	}
+
+	rec = do(http.MethodPut, "/api/account/image-settings", `{"clear_api_key":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT clear: %d %s", rec.Code, rec.Body.String())
+	}
+	r = decode(rec)
+	if r.HasAPIKey || r.APIKeyHint != "" {
+		t.Fatalf("key should be cleared: %+v", r)
+	}
+
+	rec = do(http.MethodGet, "/api/account/image-settings", "")
+	r = decode(rec)
+	if r.HasAPIKey || strings.Contains(rec.Body.String(), "sk-abcdef1234") {
+		t.Fatalf("GET leaked or still has key: %+v / %s", r, rec.Body.String())
+	}
+
+	// Invalid base URL is rejected.
+	rec = do(http.MethodPut, "/api/account/image-settings", `{"image_base_url":"ftp://nope"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT invalid base url: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBotGoldeneyeAvatarConfigAndGenerateTextureEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "art", DisplayName: "Art", CreatedBy: "ryan@rymcg.tech"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "painter", DisplayName: "Painter", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	fig := &fakeImageGen{result: model.ImageGenResult{Data: serverTestPNG, MIME: "image/png"}}
+	sb := newFakeSandbox()
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		ImageGen:        fig,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := do(http.MethodPut, "/api/bots/"+bot.ID, `{"avatar_head":"goldeneye","avatar_config":"{\"shape\":\"oval\"}"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT bot: %d %s", rec.Code, rec.Body.String())
+	}
+	var updated model.Bot
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode bot: %v", err)
+	}
+	if updated.AvatarHead != model.AvatarHeadGoldeneye {
+		t.Fatalf("avatar_head = %q", updated.AvatarHead)
+	}
+	if !strings.Contains(updated.AvatarConfig, "oval") {
+		t.Fatalf("avatar_config = %q", updated.AvatarConfig)
+	}
+
+	if err := st.UpsertUserSettings(ctx, model.UserSettings{User: "ryan@rymcg.tech", ImageBaseURL: "http://img:8080/v1", ImageAPIKey: "sk-test"}); err != nil {
+		t.Fatalf("UpsertUserSettings: %v", err)
+	}
+
+	body := `{"prompt":"a blue-skinned alien","shape":"oval","eye_color":"#617d89","template_data_url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(serverTestPNG) + `"}`
+	rec = do(http.MethodPost, "/api/bots/"+bot.ID+"/avatar/generate-texture", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST generate-texture: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Bot        model.Bot `json:"bot"`
+		Path       string    `json:"path"`
+		TextureURL string    `json:"texture_url"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode generate-texture: %v", err)
+	}
+	if resp.Bot.AvatarHead != model.AvatarHeadGoldeneye {
+		t.Fatalf("bot avatar_head = %q", resp.Bot.AvatarHead)
+	}
+	if !strings.Contains(resp.Bot.AvatarConfig, "texture") || !strings.Contains(resp.Bot.AvatarConfig, "oval") || !strings.Contains(resp.Bot.AvatarConfig, "#617d89") {
+		t.Fatalf("bot avatar_config = %q", resp.Bot.AvatarConfig)
+	}
+	wantPath := "/workspace/bots/painter/goldeneye-texture.png"
+	if resp.Path != wantPath {
+		t.Fatalf("path = %q, want %q", resp.Path, wantPath)
+	}
+	if !strings.Contains(resp.TextureURL, "goldeneye-texture.png") {
+		t.Fatalf("texture_url = %q", resp.TextureURL)
+	}
+	if got := sb.uploadedFiles[pod.ID+":"+wantPath]; string(got) != string(serverTestPNG) {
+		t.Fatalf("workspace file = %x", got)
+	}
+	if string(fig.lastReq.ReferenceImage) != string(serverTestPNG) {
+		t.Fatalf("reference image = %x", fig.lastReq.ReferenceImage)
+	}
+	if !strings.Contains(fig.lastReq.Prompt, "GOLDENEYE_UV_V1") {
+		t.Fatalf("prompt not wrapped: %q", fig.lastReq.Prompt)
+	}
+	if fig.lastReq.Size != "1024x1024" {
+		t.Fatalf("size = %q", fig.lastReq.Size)
+	}
+}

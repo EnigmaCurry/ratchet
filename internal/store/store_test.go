@@ -1567,3 +1567,83 @@ func TestMigrateLegacyPlaintextEncryptedPod(t *testing.T) {
 		t.Fatalf("ClaimNextMailbox = %+v, %v", claimed, err)
 	}
 }
+
+func TestUserSettingsRoundTripAndResolve(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	// Missing user returns (nil, nil).
+	got, err := s.GetUserSettings(ctx, "alice@example.com")
+	if err != nil {
+		t.Fatalf("GetUserSettings(missing): %v", err)
+	}
+	if got != nil {
+		t.Fatalf("expected nil for missing user, got %+v", got)
+	}
+
+	t1 := time.Now().Add(-2 * time.Hour)
+	t2 := time.Now().Add(-time.Hour)
+	alice := model.UserSettings{
+		User:         "alice@example.com",
+		ImageBaseURL: "https://api.openai.com/v1",
+		ImageAPIKey:  "sk-alice-secret",
+		ImageModel:   "gpt-image-1",
+		UpdatedAt:    t1,
+	}
+	if err := s.UpsertUserSettings(ctx, alice); err != nil {
+		t.Fatalf("UpsertUserSettings(alice): %v", err)
+	}
+
+	got, err = s.GetUserSettings(ctx, "alice@example.com")
+	if err != nil || got == nil {
+		t.Fatalf("GetUserSettings(alice) = %+v, %v", got, err)
+	}
+	if got.ImageBaseURL != alice.ImageBaseURL || got.ImageAPIKey != alice.ImageAPIKey || got.ImageModel != alice.ImageModel {
+		t.Fatalf("round-trip mismatch: %+v", got)
+	}
+	if !got.UpdatedAt.Equal(t1) {
+		t.Fatalf("updated_at = %v, want %v", got.UpdatedAt, t1)
+	}
+
+	// A second, later user qualifies for resolution.
+	bob := model.UserSettings{
+		User:         "bob@example.com",
+		ImageBaseURL: "http://local:8080/v1",
+		UpdatedAt:    t2,
+	}
+	if err := s.UpsertUserSettings(ctx, bob); err != nil {
+		t.Fatalf("UpsertUserSettings(bob): %v", err)
+	}
+
+	// Preferred user resolves to its own row.
+	res, err := s.ResolveImageGenSettings(ctx, "alice@example.com")
+	if err != nil || res == nil || res.User != "alice@example.com" {
+		t.Fatalf("ResolveImageGenSettings(alice) = %+v, %v", res, err)
+	}
+
+	// A user with no configured row falls back to the most recent configured row.
+	res, err = s.ResolveImageGenSettings(ctx, "carol@example.com")
+	if err != nil || res == nil || res.User != "bob@example.com" {
+		t.Fatalf("ResolveImageGenSettings(carol) = %+v, %v", res, err)
+	}
+
+	// A user whose row configures nothing must NOT resolve to itself.
+	empty := model.UserSettings{User: "carol@example.com", UpdatedAt: time.Now()}
+	if err := s.UpsertUserSettings(ctx, empty); err != nil {
+		t.Fatalf("UpsertUserSettings(carol): %v", err)
+	}
+	res, err = s.ResolveImageGenSettings(ctx, "carol@example.com")
+	if err != nil || res == nil || res.User != "bob@example.com" {
+		t.Fatalf("ResolveImageGenSettings(carol empty) = %+v, %v", res, err)
+	}
+
+	// A fresh store with no configured rows resolves to (nil, nil).
+	s2 := newTestStore(t)
+	res, err = s2.ResolveImageGenSettings(ctx, "nobody@example.com")
+	if err != nil {
+		t.Fatalf("ResolveImageGenSettings(nobody): %v", err)
+	}
+	if res != nil {
+		t.Fatalf("expected nil resolution with no configured rows, got %+v", res)
+	}
+}

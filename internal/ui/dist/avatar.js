@@ -9,7 +9,13 @@
 //   avatarTV             — mount/setVisible/setSampleSpeech/syncMeta/...
 //   registerAvatarHead   — register a per-bot head builder by id
 //   resolveBotChannel    — channel number / head id for a bot
-"use strict";
+
+import {
+  GoldeneyeSharedRenderer,
+  normalizeGoldeneyeConfig,
+  GOLDENEYE_PRESETS,
+  GOLDENEYE_SHAPES,
+} from "./goldeneye.js";
 
 // ---------------------------------------------------------------------------
 // Tiny vector / matrix math (three.js is intentionally not imported)
@@ -1603,8 +1609,59 @@ class Canvas2DRenderer {
   render(state) {
     const c = this.ctx;
     if (!c) return;
-    if (normalizeAvatarHead(state.headId) === "cyber") this.renderCyber(state);
+    const hid = normalizeAvatarHead(state.headId);
+    if (hid === "cyber") this.renderCyber(state);
+    else if (hid === "goldeneye") this.renderGoldeneye(state);
     else this.renderRatchet(state);
+  }
+
+  renderGoldeneye(state) {
+    const c = this.ctx;
+    const w = this.canvas.width || RES, h = this.canvas.height || RES;
+    const cfg = normalizeGoldeneyeConfig(state.avatarConfig);
+    const p = GOLDENEYE_PRESETS[cfg.preset] || GOLDENEYE_PRESETS.agent;
+    c.fillStyle = "#0e131b";
+    c.fillRect(0, 0, w, h);
+    const cx = w / 2, cy = h * 0.48, r = w * 0.30;
+    const jaw = (state.open || 0) * r * 0.24;
+    // Low-poly angular head silhouette
+    c.fillStyle = p.skinBase;
+    c.beginPath();
+    c.moveTo(cx, cy - r * 1.05);
+    c.lineTo(cx + r * 0.82, cy - r * 0.65);
+    c.lineTo(cx + r * 0.90, cy + r * 0.12);
+    c.lineTo(cx + r * 0.68, cy + r * 0.72 + jaw * 0.45);
+    c.lineTo(cx, cy + r * 1.02 + jaw);
+    c.lineTo(cx - r * 0.68, cy + r * 0.72 + jaw * 0.45);
+    c.lineTo(cx - r * 0.90, cy + r * 0.12);
+    c.lineTo(cx - r * 0.82, cy - r * 0.65);
+    c.closePath();
+    c.fill();
+    // Hair cap
+    c.fillStyle = p.hairColor;
+    c.beginPath();
+    c.moveTo(cx - r * 0.84, cy - r * 0.42);
+    c.lineTo(cx - r * 0.80, cy - r * 0.72);
+    c.lineTo(cx, cy - r * 1.06);
+    c.lineTo(cx + r * 0.80, cy - r * 0.72);
+    c.lineTo(cx + r * 0.84, cy - r * 0.42);
+    c.lineTo(cx, cy - r * 0.56);
+    c.closePath();
+    c.fill();
+    // Eyes
+    const bl = state.blinkSmooth !== undefined ? state.blinkSmooth : (state.blink || 0);
+    const eh = Math.max(1, r * 0.16 * (1 - bl));
+    for (const s of [-1, 1]) {
+      c.fillStyle = "#eee";
+      c.fillRect(cx + s * r * 0.38 - r * 0.14, cy - r * 0.12, r * 0.28, eh);
+      if (bl < 0.8) {
+        c.fillStyle = cfg.eyeColor || p.eyeColor;
+        c.fillRect(cx + s * r * 0.38 - r * 0.06, cy - r * 0.12, r * 0.12, eh);
+      }
+    }
+    // Mouth
+    c.fillStyle = jaw > 1 ? "#1a080a" : p.lipUpper;
+    c.fillRect(cx - r * 0.28, cy + r * 0.48, r * 0.56, Math.max(2, jaw * 0.85));
   }
 
   renderCyber(state) {
@@ -2026,6 +2083,7 @@ class CompositeAvatarRenderer {
     this.isGL2 = false;
     this.cyber = null;
     this.ratchet = null;
+    this.goldeneye = null;
     this.fallback2d = null;
     this.lastKey = "";
     this.onBakeDone = null;
@@ -2060,6 +2118,7 @@ class CompositeAvatarRenderer {
     this.isGL2 = isGL2;
     this.cyber = null;
     this.ratchet = null;
+    this.goldeneye = null;
     this.fallback2d = null;
     if (gl) {
       try {
@@ -2077,14 +2136,24 @@ class CompositeAvatarRenderer {
         if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] ratchet head init failed:", err);
         this.ratchet = null;
       }
+      try {
+        this.goldeneye = new GoldeneyeSharedRenderer(this.canvas, gl, isGL2, {
+          onTextureLoaded: () => {
+            if (typeof this.onBakeDone === "function") this.onBakeDone();
+          },
+        });
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] goldeneye head init failed:", err);
+        this.goldeneye = null;
+      }
     }
-    if (!this.cyber && !this.ratchet) {
+    if (!this.cyber && !this.ratchet && !this.goldeneye) {
       this.fallback2d = new Canvas2DRenderer(this.canvas);
     }
   }
 
   isWebGL() {
-    return !!(this.gl && (this.cyber || this.ratchet));
+    return !!(this.gl && (this.cyber || this.ratchet || this.goldeneye));
   }
 
   render(state) {
@@ -2098,6 +2167,8 @@ class CompositeAvatarRenderer {
     this.applySize(headId, compact);
     if (headId === "cyber") {
       if (this.cyber) this.cyber.render(state);
+    } else if (headId === "goldeneye") {
+      if (this.goldeneye) this.goldeneye.renderAvatarState(state);
     } else if (this.ratchet) {
       this.ratchet.render(state);
     }
@@ -2113,6 +2184,12 @@ class CompositeAvatarRenderer {
       this.canvas.width = RES;
       this.canvas.height = RES;
       this.canvas.classList.add("is-pixelated");
+    } else if (headId === "goldeneye") {
+      const dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
+      const sz = compact ? 128 : Math.min(512, Math.max(264, Math.round(264 * dpr)));
+      this.canvas.width = sz;
+      this.canvas.height = sz;
+      this.canvas.classList.remove("is-pixelated");
     } else {
       const sz = compact ? 128 : Math.min(720, Math.max(320, Math.round(280 * (window.devicePixelRatio || 1))));
       this.canvas.width = sz;
@@ -2122,6 +2199,13 @@ class CompositeAvatarRenderer {
   }
 
   dispose() {
+    if (this.goldeneye) {
+      try {
+        this.goldeneye.dispose();
+      } catch {
+        /* no-op */
+      }
+    }
     const gl = this.gl;
     if (gl) {
       try {
@@ -2141,13 +2225,16 @@ class CompositeAvatarRenderer {
 const AVATAR_HEADS = [
   { id: "ratchet", label: "ratchet (default)" },
   { id: "cyber", label: "cyber" },
+  { id: "goldeneye", label: "goldeneye (3D low-poly)" },
 ];
 
-// Normalize any stored / legacy head id down to one of the two catalog entries:
+// Normalize any stored / legacy head id down to one of the catalog entries:
+//   "goldeneye", "goldeneye-007", "lowpoly" -> "goldeneye"
 //   "cyber", "wirehead-facet", "wirehead-smooth" -> "cyber"
 //   "" (unset), "default", "ratchet", or anything unknown -> "ratchet" (default)
 function normalizeAvatarHead(id) {
   const v = String(id || "").trim().toLowerCase();
+  if (v === "goldeneye" || v === "goldeneye-007" || v === "lowpoly") return "goldeneye";
   if (v === "cyber" || v === "wirehead-facet" || v === "wirehead-smooth") return "cyber";
   return "ratchet";
 }
@@ -2191,6 +2278,7 @@ function resolveBotChannel(bot, allBots) {
     podId: bot ? bot.pod_id || "" : "",
     label: bot ? bot.display_name || bot.name || "Bot" : "STANDBY",
     headId: normalizeAvatarHead(bot && bot.avatar_head),
+    avatarConfig: (bot && (bot.avatar_config || bot.avatarConfig)) || null,
   };
 }
 
@@ -2230,6 +2318,8 @@ let visibleFlag = true;
 let sidebarCb = null;
 let sampleSpeechFn = null;
 let currentHeadId = "ratchet";
+let currentAvatarConfig = null;
+let lastAvatarConfigKey = "";
 let last = 0;
 let t = 0;
 
@@ -2447,8 +2537,11 @@ function frame(now) {
   }
   blink = Math.max(0, blink - dt);
   const blinkU = blink > 0 ? 1 : 0;
+  const blinkSmooth = blink > 0 ? Math.sin(clamp(blink / 0.15, 0, 1) * Math.PI) : 0;
   const gazeX = clamp(snap(look.x * 1.4 - rot.y * 3, 0.5), -1, 1);
   const gazeY = clamp(snap(look.y + rot.x * 4, 0.5), -1, 1);
+  const gazeSmoothX = clamp(aim.x * 1.1 - rot.y * 1.8, -1, 1);
+  const gazeSmoothY = clamp(aim.y * 0.9 + rot.x * 2.0, -1, 1);
 
   const lv = talking ? (Math.random() < 0.5 ? 1 : 0.45) : 0.6 + 0.4 * Math.round(0.5 + 0.5 * Math.sin(t * 2));
   const amber = [lv, 0.77 * lv, 0.19 * lv];
@@ -2459,20 +2552,26 @@ function frame(now) {
     renderer.render({
       t,
       headId: currentHeadId,
+      avatarConfig: currentAvatarConfig,
       compact,
       open: S.open,
       wide: S.wide,
       round: S.round,
       smile: 0.7 - 0.3 * S.round,
       blink: blinkU,
+      blinkSmooth,
       brow: S.brow > 0.4 ? 1 : 0,
+      browSmooth: S.brow,
       gazeX,
       gazeY,
+      gazeSmoothX,
+      gazeSmoothY,
       R9,
       MHead,
       amber,
       yaw: rot.y,
       pitch: rot.x,
+      roll: rot.z,
       bobZ: 4 * Math.sin(t * 2.2),
       ratchetTeethAdvanced,
       dispatch: ratchetDispatch,
@@ -2491,8 +2590,11 @@ function frame(now) {
 function paintCurrentState() {
   if (!renderer) return;
   const blinkU = blink > 0 ? 1 : 0;
+  const blinkSmooth = blink > 0 ? Math.sin(clamp(blink / 0.15, 0, 1) * Math.PI) : 0;
   const gazeX = clamp(snap(look.x * 1.4 - rot.y * 3, 0.5), -1, 1);
   const gazeY = clamp(snap(look.y + rot.x * 4, 0.5), -1, 1);
+  const gazeSmoothX = clamp(aim.x * 1.1 - rot.y * 1.8, -1, 1);
+  const gazeSmoothY = clamp(aim.y * 0.9 + rot.x * 2.0, -1, 1);
   const lv = 0.6 + 0.4 * Math.round(0.5 + 0.5 * Math.sin(t * 2));
   const amber = [lv, 0.77 * lv, 0.19 * lv];
   const R9 = mat3FromEulerXYZ(rot.x, rot.y, rot.z);
@@ -2502,20 +2604,26 @@ function paintCurrentState() {
     renderer.render({
       t,
       headId: currentHeadId,
+      avatarConfig: currentAvatarConfig,
       compact,
       open: S.open,
       wide: S.wide,
       round: S.round,
       smile: 0.7 - 0.3 * S.round,
       blink: blinkU,
+      blinkSmooth,
       brow: S.brow > 0.4 ? 1 : 0,
+      browSmooth: S.brow,
       gazeX,
       gazeY,
+      gazeSmoothX,
+      gazeSmoothY,
       R9,
       MHead,
       amber,
       yaw: rot.y,
       pitch: rot.x,
+      roll: rot.z,
       bobZ: 4 * Math.sin(t * 2.2),
       ratchetTeethAdvanced: ratchetRun + ratchetIdleTeeth(ratchetIdleT),
       dispatch: ratchetDispatch,
@@ -2538,33 +2646,49 @@ function ensureThumbSource() {
   if (thumbSourceCanvas) return;
   thumbSourceCanvas = document.createElement("canvas");
   thumbRenderer = new CompositeAvatarRenderer(thumbSourceCanvas, { preserve: true });
+  thumbRenderer.onBakeDone = () => {
+    if (isVisible()) paintThumbnails();
+  };
 }
 
-function thumbState(headId, open, wide, round) {
-  const cyber = normalizeAvatarHead(headId) === "cyber";
+function thumbState(headId, open, wide, round, avatarConfig = null) {
+  const norm = normalizeAvatarHead(headId);
+  const cyber = norm === "cyber";
   const R9 = cyber ? mat3FromEulerXYZ(0, 0.14, -0.03) : ID3;
   const MHead = cyber ? makePivotModel(R9, PIVOT.x, PIVOT.y, PIVOT.z) : ID4;
   return {
     t,
-    headId,
+    headId: norm,
+    avatarConfig,
     compact: true,
     open,
     wide,
     round,
     smile: 0.7 - 0.3 * round,
     blink: 0,
+    blinkSmooth: 0,
     brow: 0,
+    browSmooth: 0,
     gazeX: 0,
     gazeY: 0,
+    gazeSmoothX: 0,
+    gazeSmoothY: 0,
     R9,
     MHead,
     amber: [0.7, 0.54, 0.13],
-    yaw: 0,
+    yaw: norm === "goldeneye" ? 0.10 : 0,
     pitch: 0,
+    roll: 0,
     bobZ: 0,
     ratchetTeethAdvanced: 0.14,
     dispatch: 1.5,
   };
+}
+
+function thumbCacheKeyForCanvas(cv) {
+  const hid = normalizeAvatarHead(cv.dataset.headId);
+  const cfg = hid === "goldeneye" ? (cv.dataset.avatarConfig || "") : "";
+  return hid + "\u0000" + cfg;
 }
 
 function paintThumbnails() {
@@ -2577,28 +2701,38 @@ function paintThumbnails() {
   if (!thumbRenderer) return;
 
   const speakId = speakingBotId || "";
-  const calmHeads = new Set();
+  const calmGroups = new Map(); // cacheKey -> { hid, cfg, list: [] }
   let speakingCanvas = null;
   for (const cv of canvases) {
     const bid = cv.dataset.botId || "";
-    if (speakId && bid === speakId) speakingCanvas = cv;
-    else calmHeads.add(normalizeAvatarHead(cv.dataset.headId));
+    if (speakId && bid === speakId) {
+      speakingCanvas = cv;
+    } else {
+      const hid = normalizeAvatarHead(cv.dataset.headId);
+      const cfg = hid === "goldeneye" ? (cv.dataset.avatarConfig || "") : "";
+      const key = hid + "\u0000" + cfg;
+      let grp = calmGroups.get(key);
+      if (!grp) {
+        grp = { hid, cfg, list: [] };
+        calmGroups.set(key, grp);
+      }
+      grp.list.push(cv);
+    }
   }
 
-  // Render each distinct calm head ONCE, then stamp every matching row.
-  for (const hid of calmHeads) {
-    thumbRenderer.render(thumbState(hid, 0, 0, 0));
-    for (const cv of canvases) {
-      const bid = cv.dataset.botId || "";
-      if (speakId && bid === speakId) continue;
-      if (normalizeAvatarHead(cv.dataset.headId) === hid) stampThumb(cv);
+  // Render each distinct (headId, avatarConfig) ONCE, then stamp every matching row.
+  for (const grp of calmGroups.values()) {
+    thumbRenderer.render(thumbState(grp.hid, 0, 0, 0, grp.cfg || null));
+    for (const cv of grp.list) {
+      stampThumb(cv);
     }
   }
 
   // The speaking bot gets a live mouth.
   if (speakingCanvas) {
     const hid = normalizeAvatarHead(speakingCanvas.dataset.headId);
-    thumbRenderer.render(thumbState(hid, S.open, S.wide, S.round));
+    const cfg = hid === "goldeneye" ? (speakingCanvas.dataset.avatarConfig || "") : null;
+    thumbRenderer.render(thumbState(hid, S.open, S.wide, S.round, cfg));
     stampThumb(speakingCanvas);
   }
 
@@ -2702,10 +2836,28 @@ function syncMeta(meta) {
   const channelNum = meta.channelNum || 1;
   const queueDepth = meta.queueDepth || 0;
   const jumpable = !collapsed && !!meta.jumpable && !!meta.botId;
-  const nextHead = meta.headId || "ratchet";
+  const nextHead = normalizeAvatarHead(meta.headId || "ratchet");
+  const nextCfg =
+    meta.avatarConfig !== undefined
+      ? meta.avatarConfig
+      : meta.avatar_config !== undefined
+        ? meta.avatar_config
+        : null;
+  const nextCfgKey =
+    typeof nextCfg === "string"
+      ? nextCfg
+      : nextCfg && typeof nextCfg === "object"
+        ? JSON.stringify(nextCfg)
+        : "";
+  const headOrCfgChanged = nextHead !== currentHeadId || nextCfgKey !== lastAvatarConfigKey;
   if (nextHead === "ratchet" && currentHeadId !== "ratchet") ratchetDispatch = 0;
   currentHeadId = nextHead;
+  currentAvatarConfig = nextCfg;
+  lastAvatarConfigKey = nextCfgKey;
   botBusyFlag = !!meta.botBusy;
+  if (headOrCfgChanged && isVisible()) {
+    paintCurrentState();
+  }
 
   const nextChannelKey = meta.isPreview ? "preview" : meta.botId || label;
   if (lastMetaChannelKey !== null && nextChannelKey && nextChannelKey !== lastMetaChannelKey) {
@@ -2790,4 +2942,12 @@ if (typeof window !== "undefined") {
   }
 }
 
-export { avatarTV, registerAvatarHead, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS };
+export {
+  avatarTV,
+  registerAvatarHead,
+  resolveBotChannel,
+  normalizeAvatarHead,
+  AVATAR_HEADS,
+  GOLDENEYE_PRESETS,
+  GOLDENEYE_SHAPES,
+};

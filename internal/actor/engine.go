@@ -30,6 +30,7 @@ type Deps struct {
 	Compactor   model.ContextCompactor
 	Hub         model.EventBroadcaster
 	Logs        model.LogStore
+	ImageGen    model.ImageGenerator
 	IsPodLocked func(pod model.Pod) bool
 	PeekPodDEK  func(podID string) ([]byte, bool)
 }

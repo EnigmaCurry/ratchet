@@ -3,6 +3,7 @@ package actor
 import (
 	"context"
 	"encoding/base64"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +14,18 @@ import (
 )
 
 const maxVisionImagesPerPrompt = 4
+
+// maxViewImageBytes caps a single view_image payload at 10 MiB.
+const maxViewImageBytes = 10 << 20
+
+// viewedWorkspaceImage is one workspace image loaded into multimodal vision
+// input during a turn via the view_image tool.
+type viewedWorkspaceImage struct {
+	Path    string
+	MIME    string
+	Size    int
+	DataURL string
+}
 
 var podMediaURLPattern = regexp.MustCompile(`/api/pods/([a-zA-Z0-9_-]+)/media/([a-zA-Z0-9._-]+)`)
 
@@ -41,6 +54,22 @@ func visionMIME(filename string) string {
 	default:
 		return ""
 	}
+}
+
+// detectVisionMIME returns the raster-image MIME type for a file, preferring
+// its extension and falling back to content sniffing when the extension is
+// unrecognized. Returns "" for anything that is not a supported raster image.
+func detectVisionMIME(path string, raw []byte) string {
+	if m := visionMIME(path); m != "" {
+		return m
+	}
+	if len(raw) > 0 {
+		switch ct := http.DetectContentType(raw); ct {
+		case "image/png", "image/jpeg", "image/gif", "image/webp":
+			return ct
+		}
+	}
+	return ""
 }
 
 // enrichMessagesWithPodMedia inspects user ChatMessages (newest first) for

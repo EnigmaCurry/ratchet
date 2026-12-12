@@ -41,6 +41,8 @@ type fakeStore struct {
 	cachedMemory map[string]string
 	cachedSkills map[string][]model.SkillMeta
 	skillSources map[string]model.SkillSource
+
+	userSettings map[string]model.UserSettings
 }
 
 func newFakeStore() *fakeStore {
@@ -56,6 +58,7 @@ func newFakeStore() *fakeStore {
 		cachedMemory: map[string]string{},
 		cachedSkills: map[string][]model.SkillMeta{},
 		skillSources: map[string]model.SkillSource{},
+		userSettings: map[string]model.UserSettings{},
 	}
 }
 
@@ -585,6 +588,45 @@ func (s *fakeStore) DeleteWebAuthnCredential(ctx context.Context, id, user strin
 }
 
 func (s *fakeStore) MigrateEncryptedPod(ctx context.Context, podID string) error { return nil }
+
+func (s *fakeStore) GetUserSettings(ctx context.Context, user string) (*model.UserSettings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	us, ok := s.userSettings[user]
+	if !ok {
+		return nil, nil
+	}
+	return &us, nil
+}
+
+func (s *fakeStore) UpsertUserSettings(ctx context.Context, settings model.UserSettings) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if settings.UpdatedAt.IsZero() {
+		settings.UpdatedAt = time.Now().UTC()
+	}
+	s.userSettings[settings.User] = settings
+	return nil
+}
+
+func (s *fakeStore) ResolveImageGenSettings(ctx context.Context, preferredUser string) (*model.UserSettings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if us, ok := s.userSettings[preferredUser]; ok && (us.ImageAPIKey != "" || us.ImageBaseURL != "") {
+		return &us, nil
+	}
+	var best *model.UserSettings
+	for _, us := range s.userSettings {
+		if us.ImageAPIKey == "" && us.ImageBaseURL == "" {
+			continue
+		}
+		c := us
+		if best == nil || c.UpdatedAt.After(best.UpdatedAt) {
+			best = &c
+		}
+	}
+	return best, nil
+}
 
 // ---------------------------------------------------------------------------
 // fakeSandbox: in-memory implementation of model.SandboxManager.

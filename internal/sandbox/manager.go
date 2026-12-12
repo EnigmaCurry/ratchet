@@ -33,6 +33,13 @@ const (
 	// webTermTmuxSocket is the dedicated pod-wide tmux socket inside the
 	// container used by the interactive web terminal.
 	webTermTmuxSocket = "/tmp/ratchet-webterm.sock"
+
+	// sandboxUserSpec is the unprivileged uid:gid every Pod container and its
+	// bot/file/terminal execs run as. sandboxRootUserSpec is reserved for the
+	// two hardened root setup execs: the gocryptfs mount and the one-time
+	// unencrypted-volume ownership migration.
+	sandboxUserSpec     = "1000:1000"
+	sandboxRootUserSpec = "0:0"
 )
 
 // PodKeyring provides zero-knowledge in-memory DEK lookup (refreshing sliding
@@ -266,10 +273,12 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		}
 	}
 
-	// 3. Reuse the running container if it is still alive (and FUSE-mounted when encrypted).
+	// 3. Reuse the running container if it is still alive (and FUSE-mounted when
+	// encrypted). A running container must also match the unprivileged user spec;
+	// a pre-upgrade root container is removed and recreated below.
 	if ps.containerID != "" {
 		if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
-			if !pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID) {
+			if insp.Config.User == sandboxUserSpec && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 				return insp.ID, nil
 			}
 			_ = m.docker.RemoveContainer(ctx, insp.ID, true)
@@ -277,11 +286,12 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		ps.containerID = ""
 	}
 	if insp, err := m.docker.InspectContainer(ctx, cname); err == nil {
-		if insp.State.Running && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+		if insp.State.Running && insp.Config.User == sandboxUserSpec && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 			ps.containerID = insp.ID
 			return insp.ID, nil
 		}
-		// A stopped (or unmounted) container would collide on create, so reap it first.
+		// A stopped (or unmounted, or legacy-root) container would collide on
+		// create, so reap it first.
 		_ = m.docker.RemoveContainer(ctx, cname, true)
 	}
 
@@ -328,6 +338,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		Env:        containerEnv(pod),
 		WorkingDir: workDir,
 		Cmd:        []string{"sleep", "infinity"},
+		User:       sandboxUserSpec,
 		HostConfig: HostConfig{
 			Init:        true,
 			NetworkMode: netName,
@@ -366,7 +377,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	}
 
 	// 6. Bootstrap the workspace on a fresh boot.
-	if err := m.bootstrap(ctx, cid); err != nil {
+	if err := m.bootstrap(ctx, cid, pod.Encrypted); err != nil {
 		return cid, err
 	}
 
@@ -411,7 +422,10 @@ func (m *SandboxManager) isEncryptedMounted(ctx context.Context, containerID str
 // never appears in container environment variables, CLI arguments, or disk files.
 func (m *SandboxManager) mountEncryptedWorkspace(ctx context.Context, containerID string, dek []byte) error {
 	script := `set -e
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 mkdir -p /var/lib/ratchet-cipher /workspace
+chmod 0700 /var/lib/ratchet-cipher
 if grep -qs ' /workspace fuse\.gocryptfs ' /proc/mounts; then
   exit 0
 fi
@@ -428,13 +442,14 @@ fi
 if [ ! -f /var/lib/ratchet-cipher/gocryptfs.conf ]; then
   printf '%s\n' "$key" | gocryptfs -init -q -scryptn 10 -passfile /dev/stdin /var/lib/ratchet-cipher
 fi
-printf '%s\n' "$key" | gocryptfs -q -allow_other -noprealloc -passfile /dev/stdin /var/lib/ratchet-cipher /workspace
+printf '%s\n' "$key" | gocryptfs -q -allow_other -force_owner 1000:1000 -noprealloc -passfile /dev/stdin /var/lib/ratchet-cipher /workspace
 `
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
 		WorkingDir:   "/",
+		User:         sandboxRootUserSpec,
 		Cmd:          []string{"sh", "-c", script},
 	})
 	if err != nil {
@@ -500,6 +515,8 @@ func podMemoryBytes(memMB int64) int64 {
 func containerEnv(pod model.Pod) []string {
 	env := []string{
 		"HOME=/workspace/home",
+		"USER=ratchet",
+		"LOGNAME=ratchet",
 		"MISE_DATA_DIR=/workspace/home/.local/share/mise",
 		"MISE_CONFIG_DIR=/workspace/home/.config/mise",
 		"MISE_CACHE_DIR=/workspace/home/.cache/mise",
@@ -526,7 +543,43 @@ func sortedEnv(m map[string]string) []string {
 	return out
 }
 
-func (m *SandboxManager) bootstrap(ctx context.Context, containerID string) error {
+// ownershipScript is the hardened root one-time fixup for unencrypted Pods: it
+// relabels a legacy root-owned /workspace volume to the unprivileged 1000:1000
+// user and records a sentinel so every later boot short-circuits in two stat
+// syscalls. `chown -hR --from=0:0` never follows symlinks out of /workspace and
+// only touches root-owned inodes. It is never run for encrypted Pods: gocryptfs
+// already presents the whole mount as 1000:1000 via -force_owner.
+const ownershipScript = `set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+mkdir -p /workspace /workspace/.ratchet
+if [ "$(stat -c '%u:%g' /workspace 2>/dev/null || true)" != "1000:1000" ] || [ "$(stat -c '%u:%g' /workspace/.ratchet/uid 2>/dev/null || true)" != "1000:1000" ]; then
+  chown -hR --from=0:0 1000:1000 /workspace
+  chown -h 1000:1000 /workspace /workspace/.ratchet
+  printf '1000:1000\n' > /workspace/.ratchet/uid
+  chown -h 1000:1000 /workspace/.ratchet/uid
+fi
+`
+
+func (m *SandboxManager) bootstrap(ctx context.Context, containerID string, encrypted bool) error {
+	if !encrypted {
+		// Stage A — hardened root volume ownership fixup.
+		stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
+			User:         sandboxRootUserSpec,
+			AttachStdout: true,
+			AttachStderr: true,
+			WorkingDir:   "/",
+			Cmd:          []string{"/bin/sh", "-c", ownershipScript},
+		}, false)
+		if err != nil {
+			return err
+		}
+		if code != 0 {
+			return fmt.Errorf("workspace ownership fixup failed (exit %d): %s%s", code, stdout, stderr)
+		}
+	}
+
+	// Stage B — unprivileged workspace skeleton, mise reshim and bootstrap.sh.
 	script := "mkdir -p /workspace/home/.ssh /workspace/home/.docker/contexts /workspace/home/.config/mise " +
 		"/workspace/home/.local/bin /workspace/home/.local/share/mise/shims " +
 		"/workspace/projects /workspace/skills /workspace/bots /workspace/etc " +
@@ -534,6 +587,7 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string) erro
 		"if command -v mise >/dev/null 2>&1 && test -f /workspace/home/.config/mise/config.toml; then mise reshim >/dev/null 2>&1 || true; fi ; " +
 		"if test -x /workspace/etc/bootstrap.sh; then /workspace/etc/bootstrap.sh; fi"
 	stdout, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
+		User:         sandboxUserSpec,
 		AttachStdout: true,
 		AttachStderr: true,
 		Cmd:          []string{"bash", "-c", script},
@@ -548,8 +602,13 @@ func (m *SandboxManager) bootstrap(ctx context.Context, containerID string) erro
 }
 
 // execInContainer creates and starts an exec. When detach is false the stdout,
-// stderr and exit code of the (attached) process are returned.
+// stderr and exit code of the (attached) process are returned. Every exec
+// defaults to the unprivileged sandbox user unless the caller explicitly sets
+// a (hardened root) User.
 func (m *SandboxManager) execInContainer(ctx context.Context, containerID string, cfg ExecConfig, detach bool) (stdout, stderr string, exitCode int, err error) {
+	if cfg.User == "" {
+		cfg.User = sandboxUserSpec
+	}
 	execID, err := m.docker.CreateExec(ctx, containerID, cfg)
 	if err != nil {
 		return "", "", 0, err
@@ -834,6 +893,7 @@ func (m *SandboxManager) ReadFileBytes(ctx context.Context, pod model.Pod, path 
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
+		User:         sandboxUserSpec,
 		Cmd:          []string{"sh", "-c", `test -f "$1" && head -c "$2" "$1"`, "sh", clean, strconv.Itoa(maxBytes + 1)},
 	})
 	if err != nil {
@@ -1572,6 +1632,7 @@ func (m *SandboxManager) ReadWorkspaceFile(ctx context.Context, pod model.Pod, p
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
+		User:         sandboxUserSpec,
 		Cmd: []string{"sh", "-c",
 			`if [ ! -e "$1" ]; then exit 44; fi; real=$(readlink -f "$1" 2>/dev/null) || exit 44; case "$real" in /workspace|/workspace/*) ;; *) exit 43 ;; esac; if [ -d "$real" ]; then printf "DIR\n"; exit 0; fi; sz=$(wc -c < "$real"); printf "FILE %s\n" "$sz"; head -c "$2" "$real"`,
 			"sh", clean, strconv.Itoa(maxBytes)},
@@ -1685,6 +1746,7 @@ func (m *SandboxManager) ExportWorkspace7z(ctx context.Context, pod model.Pod, d
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
+		User:         sandboxUserSpec,
 		Cmd:          []string{"sh", "-c", exportWorkspace7zScript},
 	})
 	if err != nil {
@@ -1763,6 +1825,7 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
+		User:         sandboxUserSpec,
 		Cmd:          []string{"sh", "-c", importWorkspace7zScript},
 	})
 	if err != nil {
@@ -1781,7 +1844,7 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 		return fmt.Errorf("sandbox: 7z import failed (exit %d): %s", code, strings.TrimSpace(stderr.String()))
 	}
 
-	if err := m.bootstrap(ctx, containerID); err != nil {
+	if err := m.bootstrap(ctx, containerID, pod.Encrypted); err != nil {
 		return err
 	}
 	return nil
@@ -1860,6 +1923,7 @@ func (m *SandboxManager) WriteWorkspaceFile(ctx context.Context, pod model.Pod, 
 		AttachStdin:  true,
 		AttachStdout: false,
 		AttachStderr: true,
+		User:         sandboxUserSpec,
 		Cmd:          []string{"sh", "-c", writeWorkspaceFileScript, "sh", clean},
 	})
 	if err != nil {
@@ -1945,6 +2009,7 @@ func (m *SandboxManager) WriteFileBytesIfActive(ctx context.Context, pod model.P
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
+		User:         sandboxUserSpec,
 		Cmd:          []string{"sh", "-c", `exec cat > "$1"`, "sh", clean},
 	})
 	if err != nil {
@@ -2000,6 +2065,7 @@ func (m *SandboxManager) writeFileRaw(ctx context.Context, containerID, path, co
 		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
+		User:         sandboxUserSpec,
 		Cmd:          []string{"sh", "-c", `exec cat > "$1"`, "sh", path},
 	})
 	if err != nil {
@@ -3010,7 +3076,7 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 		}
 	}
 
-	env := []string{"TERM=xterm-256color", "LANG=C.UTF-8", "HOME=/workspace/home"}
+	env := []string{"TERM=xterm-256color", "LANG=C.UTF-8", "HOME=/workspace/home", "USER=ratchet", "LOGNAME=ratchet"}
 	env = append(env, sortedEnv(pod.Env)...)
 
 	var script string
@@ -3041,6 +3107,7 @@ exec tmux -S "$SOCK" attach-session -t main
 		Tty:          true,
 		Env:          env,
 		WorkingDir:   "/workspace",
+		User:         sandboxUserSpec,
 		Cmd:          []string{"sh", "-c", script},
 	})
 	if err != nil {

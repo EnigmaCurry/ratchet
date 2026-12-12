@@ -1,9 +1,13 @@
 package actor
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -87,6 +91,17 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"start_line": intProp("1-based first line to highlight (optional; overrides line)."),
 			"end_line":   intProp("1-based last line to highlight, inclusive (optional; defaults to start_line)."),
 		}, "path")),
+		toolDef("view_image", "Load an image file (PNG, JPEG, GIF, or WebP) from this Pod's /workspace into your multimodal vision input so you can visually inspect its contents.", objSchema(map[string]any{
+			"path": strProp("Path to the image inside /workspace (e.g. /workspace/uploads/diagram.png or relative to default_cwd)."),
+		}, "path")),
+		toolDef("generate_image", "Generate or edit an image (or a 1024x1024 Goldeneye 3D character UV head texture) using the account's OpenAI-compatible image pipeline and save it into /workspace.", objSchema(map[string]any{
+			"prompt":               strProp("Detailed visual description of the image (or character appearance when goldeneye_uv_texture=true)."),
+			"output_path":          strProp("Destination path in /workspace (optional; defaults to /workspace/images/generated-<timestamp>.png)."),
+			"reference_image_path": strProp("Optional /workspace/... PNG/JPEG/WebP reference image for image-to-image editing or UV template repainting (uses /images/edits)."),
+			"size":                 strEnumProp("Output dimensions.", []string{"1024x1024", "1536x1024", "1024x1536"}),
+			"goldeneye_uv_texture": boolProp("When true, wraps prompt with the canonical GOLDENEYE_UV_V1 unfolded face-pelt UV-atlas specification (1024x1024 neutral diffuse albedo, closed neutral mouth, exact SCALP/FRONT/LEFT_PROFILE/RIGHT_PROFILE/NECK alignment) to produce a 3D character skin texture."),
+			"apply_to_my_avatar":   boolProp("When true (with goldeneye_uv_texture=true), automatically switches this bot's avatar_head to 'goldeneye' and sets its texture to the generated /workspace image!"),
+		}, "prompt")),
 		toolDef("manage_process", "List, read logs of, or kill background processes in this Pod.", objSchema(map[string]any{
 			"action":     strEnumProp("Operation to perform.", []string{"list", "logs", "kill"}),
 			"proc_id":    strProp("Process id to act on (for logs/kill)."),
@@ -161,7 +176,11 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 	case "bash":
 		return e.toolBash(*tc, args)
 	case "read_file":
-		return e.toolReadFile(*tc, args)
+		return e.toolReadFile(tc, args)
+	case "view_image":
+		return e.toolViewImage(tc, args)
+	case "generate_image":
+		return e.toolGenerateImage(tc, args)
 	case "write_file":
 		return e.toolWriteFile(*tc, args)
 	case "edit_file":
@@ -235,7 +254,7 @@ func (e *Engine) toolBash(tc toolCtx, args map[string]any) (string, error) {
 	return b.String(), nil
 }
 
-func (e *Engine) toolReadFile(tc toolCtx, args map[string]any) (string, error) {
+func (e *Engine) toolReadFile(tc *toolCtx, args map[string]any) (string, error) {
 	path := strArg(args, "path")
 	start := intArg(args, "start_line", 0)
 	end := intArg(args, "end_line", 0)
@@ -252,10 +271,261 @@ func (e *Engine) toolReadFile(tc toolCtx, args map[string]any) (string, error) {
 		}
 		return e.readBlob(tc.pod.ID, blobID, start, end)
 	}
-	if strings.HasPrefix(path, "/workspace/uploads/") {
-		e.ensureMediaSynced(tc)
+
+	// Resolve relative paths against the bot's default_cwd and normalize.
+	rawPath := strings.TrimSpace(path)
+	if !strings.HasPrefix(rawPath, "/") {
+		base := tc.bot.DefaultCwd
+		if base == "" {
+			base = "/workspace"
+		}
+		rawPath = filepath.Join(base, rawPath)
 	}
-	return e.deps.Sandbox.ReadFile(tc.ctx, tc.pod, path, start, end)
+	cleanPath := filepath.Clean(rawPath)
+
+	// Auto-route raster images straight into multimodal vision so a model that
+	// reaches for read_file on a /workspace/.../photo.png gets it on first try.
+	if visionMIME(cleanPath) != "" {
+		return e.toolViewImage(tc, map[string]any{"path": cleanPath})
+	}
+
+	if strings.HasPrefix(cleanPath, "/workspace/uploads/") {
+		e.ensureMediaSynced(*tc)
+	}
+	return e.deps.Sandbox.ReadFile(tc.ctx, tc.pod, cleanPath, start, end)
+}
+
+func (e *Engine) toolViewImage(tc *toolCtx, args map[string]any) (string, error) {
+	rawPath := strings.TrimSpace(strArg(args, "path"))
+	if rawPath == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	if !strings.HasPrefix(rawPath, "/") {
+		base := tc.bot.DefaultCwd
+		if base == "" {
+			base = "/workspace"
+		}
+		rawPath = filepath.Join(base, rawPath)
+	}
+	cleanPath := filepath.Clean(rawPath)
+	if cleanPath != "/workspace" && !strings.HasPrefix(cleanPath, "/workspace/") {
+		return "", fmt.Errorf("path must be inside /workspace")
+	}
+	if cleanPath == "/workspace" {
+		return "", fmt.Errorf("cannot view the /workspace directory itself as an image")
+	}
+
+	if strings.HasPrefix(cleanPath, "/workspace/uploads/") {
+		e.ensureMediaSynced(*tc)
+	}
+
+	raw, err := e.deps.Sandbox.ReadFileBytes(tc.ctx, tc.pod, cleanPath, maxViewImageBytes+1)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) == 0 {
+		return "", fmt.Errorf("image file is empty")
+	}
+	if len(raw) > maxViewImageBytes {
+		return "", fmt.Errorf("image exceeds 10 MiB limit for vision inspection")
+	}
+
+	mime := detectVisionMIME(cleanPath, raw)
+	if mime == "" {
+		return "", fmt.Errorf("%s is not a supported raster image (supported: PNG, JPEG, GIF, WebP; for .svg files use read_file to inspect the XML)", cleanPath)
+	}
+
+	dataURL := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(raw)
+
+	// Deduplicate by path, then enforce the per-step image budget.
+	for _, img := range tc.viewedImages {
+		if img.Path == cleanPath {
+			return fmt.Sprintf("Loaded image %s (%s, %d bytes) into vision input.", cleanPath, mime, len(raw)), nil
+		}
+	}
+	if len(tc.viewedImages) >= maxVisionImagesPerPrompt {
+		return "", fmt.Errorf("maximum of 4 images can be loaded per step — inspect these first, then call view_image again if needed")
+	}
+
+	tc.viewedImages = append(tc.viewedImages, viewedWorkspaceImage{
+		Path:    cleanPath,
+		MIME:    mime,
+		Size:    len(raw),
+		DataURL: dataURL,
+	})
+	return fmt.Sprintf("Loaded image %s (%s, %d bytes) into vision input.", cleanPath, mime, len(raw)), nil
+}
+
+// resolveAccountImageGen resolves the account-level image-generation settings
+// used by webhook/schedule/bot turns in any Pod, overlaying config env
+// fallbacks. enabled is true when a key or a custom endpoint is configured.
+func (e *Engine) resolveAccountImageGen(ctx context.Context, pod model.Pod) (baseURL, apiKey, imgModel string, enabled bool) {
+	if e.deps.Store != nil {
+		if us, err := e.deps.Store.ResolveImageGenSettings(ctx, pod.CreatedBy); err == nil && us != nil {
+			baseURL = us.ImageBaseURL
+			apiKey = us.ImageAPIKey
+			imgModel = us.ImageModel
+		}
+	}
+	if baseURL == "" {
+		baseURL = e.deps.Cfg.ImageBaseURL
+	}
+	if apiKey == "" {
+		apiKey = e.deps.Cfg.ImageAPIKey
+	}
+	if imgModel == "" {
+		imgModel = e.deps.Cfg.ImageModel
+	}
+	enabled = apiKey != "" || baseURL != ""
+	return baseURL, apiKey, imgModel, enabled
+}
+
+// mergeAvatarConfig merges key/value pairs into a bot's avatar_config JSON
+// object, returning the compact JSON string.
+func mergeAvatarConfig(raw string, updates map[string]any) (string, error) {
+	m := map[string]any{}
+	if strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			return "", fmt.Errorf("avatar_config is not a valid JSON object")
+		}
+	}
+	for k, v := range updates {
+		m[k] = v
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, error) {
+	if e.deps.ImageGen == nil {
+		return "", fmt.Errorf("account image generation is not configured — ask the user to add their OpenAI-compatible API key in the top-right account menu → Image Generation")
+	}
+	baseURL, apiKey, imgModel, enabled := e.resolveAccountImageGen(tc.ctx, tc.pod)
+	if !enabled {
+		return "", fmt.Errorf("account image generation is not configured — ask the user to add their OpenAI-compatible API key in the top-right account menu → Image Generation")
+	}
+
+	prompt := strings.TrimSpace(strArg(args, "prompt"))
+	if prompt == "" {
+		return "", fmt.Errorf("prompt is required")
+	}
+	goldeneye := boolArg(args, "goldeneye_uv_texture", false)
+	applyAvatar := boolArg(args, "apply_to_my_avatar", false)
+	if applyAvatar && !goldeneye {
+		return "", fmt.Errorf("apply_to_my_avatar requires goldeneye_uv_texture=true")
+	}
+
+	// Resolve the destination path strictly inside /workspace (and never
+	// /workspace/.ratchet).
+	outPath := strings.TrimSpace(strArg(args, "output_path"))
+	if outPath == "" {
+		outPath = fmt.Sprintf("/workspace/images/gen-%d-%s.png", time.Now().Unix(), uuid.NewString()[:8])
+	} else if !strings.HasPrefix(outPath, "/") {
+		base := tc.bot.DefaultCwd
+		if base == "" {
+			base = "/workspace"
+		}
+		outPath = filepath.Join(base, outPath)
+	}
+	cleanOut := filepath.Clean(outPath)
+	if cleanOut != "/workspace" && !strings.HasPrefix(cleanOut, "/workspace/") {
+		return "", fmt.Errorf("output_path must be inside /workspace")
+	}
+	if cleanOut == "/workspace/.ratchet" || strings.HasPrefix(cleanOut, "/workspace/.ratchet/") {
+		return "", fmt.Errorf("output_path must stay inside /workspace")
+	}
+
+	// Optional reference image (image-to-image edit / UV template repaint).
+	var refImage []byte
+	var refMIME, refName string
+	if refPath := strings.TrimSpace(strArg(args, "reference_image_path")); refPath != "" {
+		rawRef := refPath
+		if !strings.HasPrefix(rawRef, "/") {
+			base := tc.bot.DefaultCwd
+			if base == "" {
+				base = "/workspace"
+			}
+			rawRef = filepath.Join(base, rawRef)
+		}
+		refClean := filepath.Clean(rawRef)
+		if refClean != "/workspace" && !strings.HasPrefix(refClean, "/workspace/") {
+			return "", fmt.Errorf("reference_image_path must be inside /workspace")
+		}
+		raw, err := e.deps.Sandbox.ReadFileBytes(tc.ctx, tc.pod, refClean, 16<<20)
+		if err != nil {
+			return "", err
+		}
+		if len(raw) == 0 {
+			return "", fmt.Errorf("reference image is empty")
+		}
+		switch detectVisionMIME(refClean, raw) {
+		case "image/png", "image/jpeg", "image/webp":
+			refImage = raw
+			refMIME = detectVisionMIME(refClean, raw)
+			refName = filepath.Base(refClean)
+		default:
+			return "", fmt.Errorf("reference image must be a PNG, JPEG, or WebP file")
+		}
+	}
+
+	size := strArg(args, "size")
+	if size == "" {
+		size = "1024x1024"
+	}
+	finalPrompt := prompt
+	if goldeneye {
+		size = "1024x1024"
+		finalPrompt = model.GoldeneyeUVPrompt(prompt)
+	}
+
+	res, err := e.deps.ImageGen.Generate(tc.ctx, model.ImageGenRequest{
+		BaseURL:        baseURL,
+		APIKey:         apiKey,
+		Model:          imgModel,
+		Prompt:         finalPrompt,
+		Size:           size,
+		ReferenceImage: refImage,
+		ReferenceName:  refName,
+		ReferenceMIME:  refMIME,
+	})
+	if err != nil {
+		return "", err
+	}
+	if len(res.Data) == 0 {
+		return "", fmt.Errorf("image generation returned empty data")
+	}
+	if _, err := e.deps.Sandbox.WriteWorkspaceFile(tc.ctx, tc.pod, cleanOut, bytes.NewReader(res.Data)); err != nil {
+		return "", err
+	}
+
+	msg := fmt.Sprintf("Generated image saved to %s (%s, %d bytes).", cleanOut, res.MIME, len(res.Data))
+
+	if applyAvatar {
+		fresh, err := e.deps.Store.GetBot(tc.ctx, tc.bot.ID)
+		if err != nil {
+			return "", err
+		}
+		cfg, err := mergeAvatarConfig(fresh.AvatarConfig, map[string]any{
+			"texture": fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(tc.pod.ID), url.QueryEscape(cleanOut), time.Now().Unix()),
+		})
+		if err != nil {
+			return "", err
+		}
+		fresh.AvatarConfig = cfg
+		fresh.AvatarHead = model.AvatarHeadGoldeneye
+		updated, err := e.deps.Store.UpdateBot(tc.ctx, fresh)
+		if err != nil {
+			return "", err
+		}
+		tc.bot = updated
+		e.publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: updated.ID, Payload: updated})
+		msg += " Applied as this bot's Goldeneye avatar texture."
+	}
+
+	return msg, nil
 }
 
 func (e *Engine) toolWriteFile(tc toolCtx, args map[string]any) (string, error) {

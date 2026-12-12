@@ -1,0 +1,1103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Goldeneye 3D Low-Poly Head Studio — GOLDENEYE_UV_V1</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <style>
+    :root {
+      --bg: #0a0d12;
+      --panel: #11161f;
+      --panel-alt: #161d29;
+      --border: #232e40;
+      --border-hi: #344763;
+      --text: #e4ecf7;
+      --muted: #8a9bb3;
+      --accent: #38efff;
+      --amber: #f5a623;
+      --emerald: #34d399;
+      --danger: #f43f5e;
+      --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      height: 100%;
+    }
+
+    .studio-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: linear-gradient(90deg, #0d121a 0%, #141c28 50%, #0d121a 100%);
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: #061017;
+      background: var(--amber);
+      padding: 2px 7px;
+      border-radius: 3px;
+      letter-spacing: 0.08em;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+
+    .telemetry {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .telemetry a {
+      color: var(--muted);
+      text-decoration: none;
+      border: 1px solid var(--border);
+      padding: 3px 8px;
+      border-radius: 4px;
+    }
+    .telemetry a:hover {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+
+    .studio-grid {
+      display: grid;
+      grid-template-columns: 310px minmax(360px, 1fr) 350px;
+      height: calc(100vh - 47px);
+      overflow: hidden;
+    }
+
+    @media (max-width: 1120px) {
+      .studio-grid {
+        grid-template-columns: 1fr;
+        height: auto;
+        overflow: visible;
+      }
+    }
+
+    .panel {
+      background: var(--panel);
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .panel-left { border-right: 1px solid var(--border); }
+    .panel-right { border-left: 1px solid var(--border); }
+
+    .card {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 11px;
+    }
+
+    .card-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 0 0 8px 0;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--amber);
+    }
+
+    .btn-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+    }
+
+    .btn-grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 5px;
+    }
+
+    button, .file-label {
+      appearance: none;
+      background: #1b2433;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 6px 8px;
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: center;
+      transition: border-color 0.12s, background 0.12s;
+    }
+
+    button:hover, .file-label:hover {
+      border-color: var(--border-hi);
+      background: #222e42;
+    }
+
+    button.active {
+      border-color: var(--accent);
+      background: rgba(56, 239, 255, 0.13);
+      color: #fff;
+    }
+
+    button.amber {
+      border-color: rgba(245, 166, 35, 0.55);
+      background: rgba(245, 166, 35, 0.14);
+      color: #ffd485;
+    }
+    button.amber:hover {
+      border-color: var(--amber);
+      background: rgba(245, 166, 35, 0.24);
+    }
+
+    .slider-row {
+      display: grid;
+      grid-template-columns: 88px 1fr 40px;
+      align-items: center;
+      gap: 7px;
+      margin-bottom: 5px;
+    }
+    .slider-row:last-child { margin-bottom: 0; }
+
+    .slider-row label {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .slider-row input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+      margin: 0;
+    }
+
+    .slider-val {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text);
+      text-align: right;
+    }
+
+    .check-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .check-row input[type="checkbox"] {
+      accent-color: var(--accent);
+      width: 15px;
+      height: 15px;
+      cursor: pointer;
+    }
+
+    .stage {
+      display: flex;
+      flex-direction: column;
+      background: radial-gradient(circle at 50% 45%, #16202e 0%, #090c11 75%);
+      position: relative;
+      min-height: 440px;
+    }
+
+    .viewport-wrap {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      padding: 14px;
+      overflow: hidden;
+    }
+
+    #head-canvas {
+      width: min(100%, 640px);
+      aspect-ratio: 1 / 1;
+      max-height: 100%;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.65);
+      cursor: grab;
+      touch-action: none;
+      background: #0b0e14;
+    }
+    #head-canvas:active { cursor: grabbing; }
+    #head-canvas.drag-over {
+      outline: 2px dashed var(--accent);
+      outline-offset: 4px;
+    }
+
+    .stage-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .toolbar-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .uv-preview-box {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    #uv-canvas {
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background:
+        conic-gradient(#171d27 90deg, #10151d 90deg 180deg, #171d27 180deg 270deg, #10151d 270deg)
+        0 0 / 16px 16px;
+    }
+
+    .color-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .color-row input[type="color"] {
+      width: 38px;
+      height: 26px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: transparent;
+      padding: 0;
+      cursor: pointer;
+    }
+
+    .preset-desc {
+      margin: 7px 0 0 0;
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+
+    .json-box {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      background: #0b0f16;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px;
+      color: #a5f3fc;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin: 0;
+      max-height: 135px;
+      overflow-y: auto;
+    }
+
+    .export-thumbs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 5px;
+      margin-top: 8px;
+    }
+
+    .export-thumbs a {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      text-decoration: none;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 9.5px;
+      background: #0d121a;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 4px;
+    }
+    .export-thumbs a:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .export-thumbs img {
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      object-fit: contain;
+      border-radius: 2px;
+      background: #141923;
+    }
+
+    .hint {
+      font-size: 11px;
+      color: var(--muted);
+      margin: 4px 0 0 0;
+    }
+  </style>
+</head>
+<body>
+  <header class="studio-header">
+    <div class="brand">
+      <span class="brand-badge">00-SHADER</span>
+      <h1>Goldeneye Low-Poly Character Head &amp; UV Atlas Studio</h1>
+    </div>
+    <div class="telemetry">
+      <span id="mesh-stats">GOLDENEYE_UV_V1</span>
+      <a href="/" title="Return to Ratchet Control Plane">← Back to Ratchet</a>
+    </div>
+  </header>
+
+  <main class="studio-grid">
+    <!-- LEFT PANEL: Presets, Head Archetypes & Texture Upload -->
+    <aside class="panel panel-left">
+      <section class="card">
+        <h2 class="card-title"><span>Character Presets</span><span>1024×1024</span></h2>
+        <div class="btn-grid" id="preset-buttons"></div>
+        <p class="preset-desc" id="preset-desc"></p>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">
+          <span>Head Geometry &amp; Morphs</span>
+          <button type="button" id="btn-norm-weights" style="padding:2px 6px;font-size:10px;">Normalize</button>
+        </h2>
+        <div class="btn-grid-4" id="shape-buttons" style="margin-bottom:10px;"></div>
+        <div id="weight-sliders"></div>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title"><span>Texture &amp; Eye Color</span><span>PNG / WebP</span></h2>
+        <div class="btn-grid">
+          <label class="file-label">
+            Upload UV Texture
+            <input type="file" id="tex-upload" accept="image/png,image/webp,image/jpeg" hidden />
+          </label>
+          <button type="button" id="btn-dl-active-tex">Save Active UV</button>
+        </div>
+        <p class="hint">Tip: Drag &amp; drop any 1024×1024 repainted UV atlas onto the 3D head.</p>
+        <div class="color-row">
+          <span>3D Iris Eye Color</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <code id="eye-hex" style="font-family:var(--mono);font-size:11px;color:var(--accent);">#617d89</code>
+            <input type="color" id="eye-color" value="#617d89" />
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">
+          <span>Character Definition JSON</span>
+          <button type="button" id="btn-copy-json" style="padding:2px 6px;font-size:10px;">Copy</button>
+        </h2>
+        <pre class="json-box" id="char-json"></pre>
+      </section>
+    </aside>
+
+    <!-- CENTER STAGE: Interactive 3D Viewport + Camera & Live Motion Bar -->
+    <section class="stage">
+      <div class="viewport-wrap">
+        <canvas id="head-canvas" width="640" height="640"></canvas>
+      </div>
+      <div class="stage-toolbar">
+        <div class="toolbar-group">
+          <button type="button" data-cam="front" class="active">Front</button>
+          <button type="button" data-cam="three-quarter">Three-Quarter</button>
+          <button type="button" data-cam="profile">Profile</button>
+          <button type="button" data-cam="back">Back</button>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" id="btn-auto-idle" class="active">Auto Blink &amp; Idle</button>
+          <button type="button" id="btn-sim-speak" class="amber">Simulate Speech</button>
+          <button type="button" id="btn-collar">Shoulders</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT PANEL: Facial Animation, Retro Options, UV Inspector & Reference Exporter -->
+    <aside class="panel panel-right">
+      <section class="card">
+        <h2 class="card-title">
+          <span>Facial Animation (Vertex Shader)</span>
+          <button type="button" id="btn-reset-expr" style="padding:2px 6px;font-size:10px;">Reset</button>
+        </h2>
+        <div id="expr-sliders"></div>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title"><span>Retro N64 Rendering</span><span>Runtime</span></h2>
+        <div class="btn-grid" style="margin-bottom:8px;">
+          <button type="button" id="btn-shade-flat" class="active">Flat Faceted</button>
+          <button type="button" id="btn-shade-gouraud">Gouraud Smooth</button>
+        </div>
+        <div style="margin-bottom:8px;">
+          <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-bottom:4px;">Texture Resolution Downsampling</div>
+          <div class="btn-grid-4" id="res-buttons">
+            <button type="button" data-res="1024" class="active">1024</button>
+            <button type="button" data-res="256">256</button>
+            <button type="button" data-res="128">128</button>
+            <button type="button" data-res="64">64</button>
+          </div>
+        </div>
+        <div class="check-list">
+          <label class="check-row"><span>Nearest-Neighbor Texture Filter</span><input type="checkbox" id="chk-nearest" /></label>
+          <label class="check-row"><span>Vertex Grid Snapping (RSP/PS1)</span><input type="checkbox" id="chk-snap" /></label>
+          <label class="check-row"><span>Affine Texture Distortion</span><input type="checkbox" id="chk-affine" /></label>
+          <label class="check-row"><span>Color Quantize &amp; Bayer Dither</span><input type="checkbox" id="chk-quantize" /></label>
+          <label class="check-row"><span>3D UV Wireframe Overlay</span><input type="checkbox" id="chk-wireframe" /></label>
+          <label class="check-row"><span>MI6 Dossier Radar Backdrop</span><input type="checkbox" id="chk-dossier" /></label>
+        </div>
+      </section>
+
+      <section class="card uv-preview-box">
+        <h2 class="card-title"><span>2D UV Atlas Inspector</span><span>GOLDENEYE_UV_V1</span></h2>
+        <div class="btn-grid-4" id="uv-mode-buttons">
+          <button type="button" data-uv="active" class="active">Active</button>
+          <button type="button" data-uv="overlay">+Wire</button>
+          <button type="button" data-uv="wireframe">Wire</button>
+          <button type="button" data-uv="landmarks">Mask</button>
+        </div>
+        <canvas id="uv-canvas" width="512" height="512"></canvas>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title"><span>Canonical Reference Exporter</span><span>7 PNGs</span></h2>
+        <div style="display:flex;gap:6px;margin-bottom:7px;">
+          <select id="export-shape" style="flex:1;background:#1b2433;color:var(--text);border:1px solid var(--border);border-radius:4px;padding:5px 7px;font-family:var(--mono);font-size:11.5px;">
+            <option value="active">Active Blended Shape</option>
+            <option value="oval">oval (canonical)</option>
+            <option value="square">square (canonical)</option>
+            <option value="long">long (canonical)</option>
+            <option value="round">round (canonical)</option>
+          </select>
+          <button type="button" id="btn-preview-refs">Generate</button>
+        </div>
+        <div class="btn-grid">
+          <button type="button" id="btn-download-7" class="amber">Download 7 PNGs</button>
+          <button type="button" id="btn-download-all-28">Batch All 4 Shapes</button>
+        </div>
+        <div class="export-thumbs" id="export-thumbs"></div>
+      </section>
+    </aside>
+  </main>
+
+  <script type="module">
+    import {
+      UV_ATLAS_VERSION,
+      GOLDENEYE_SHAPES,
+      GOLDENEYE_PRESETS,
+      createGoldeneyeHead,
+      getGoldeneyeMeshData,
+      paintGoldeneyePreset,
+      paintGoldeneyeTemplate,
+      paintGoldeneyeWireframe,
+      paintGoldeneyeLandmarks,
+      exportGoldeneyeReferenceAssets,
+      normalizeShapeWeights,
+    } from "./goldeneye.js";
+
+    const meshInfo = getGoldeneyeMeshData();
+    document.getElementById("mesh-stats").textContent =
+      `${UV_ATLAS_VERSION} · ${meshInfo.skinTriangleCount} skin tris · ${meshInfo.headTotalTriangleCount} total tris`;
+
+    const headCanvas = document.getElementById("head-canvas");
+    const uvCanvas = document.getElementById("uv-canvas");
+    const uvCtx = uvCanvas.getContext("2d");
+
+    const head = createGoldeneyeHead(headCanvas, {
+      preset: "agent",
+      renderOptions: { shading: "flat", backdrop: "studio" },
+    });
+
+    // Studio state
+    let activePresetId = "agent";
+    let customUploadedSource = null;
+    let customTextureName = "";
+    let rawWeights = { ...GOLDENEYE_PRESETS.agent.shapeWeights };
+    let uvMode = "active";
+    let autoIdle = true;
+    let simSpeak = false;
+    let showCollar = false;
+
+    const manualExpr = {
+      jawOpen: 0, mouthWide: 0, mouthRound: 0, smile: 0,
+      blinkLeft: 0, blinkRight: 0, browRaise: 0, browFurrow: 0,
+      gazeX: 0, gazeY: 0,
+    };
+
+    let orbitYaw = 0.14;
+    let orbitPitch = 0.03;
+    let camDist = 4.30;
+
+    // 1. Build Preset Buttons
+    const presetOrder = ["agent", "veteran", "scientist", "operative", "diplomat", "template"];
+    const presetWrap = document.getElementById("preset-buttons");
+    const presetDescEl = document.getElementById("preset-desc");
+
+    function selectPreset(id) {
+      const p = GOLDENEYE_PRESETS[id] || GOLDENEYE_PRESETS.agent;
+      activePresetId = p.id;
+      customUploadedSource = null;
+      customTextureName = "";
+      head.setPreset(p.id);
+      rawWeights = { ...p.shapeWeights };
+      document.getElementById("eye-color").value = p.eyeColor;
+      document.getElementById("eye-hex").textContent = p.eyeColor;
+      presetDescEl.textContent = p.description;
+      syncPresetButtons();
+      syncWeightSliders();
+      syncShapeButtons();
+      paintUVPreview();
+      updateJSONBox();
+    }
+
+    for (const id of presetOrder) {
+      const p = GOLDENEYE_PRESETS[id];
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.preset = id;
+      btn.textContent = p.label;
+      btn.addEventListener("click", () => selectPreset(id));
+      presetWrap.appendChild(btn);
+    }
+
+    function syncPresetButtons() {
+      for (const btn of presetWrap.querySelectorAll("button")) {
+        btn.classList.toggle("active", !customUploadedSource && btn.dataset.preset === activePresetId);
+      }
+    }
+
+    // 2. Build Shape Buttons & 4 Continuous Morph Weight Sliders
+    const shapeWrap = document.getElementById("shape-buttons");
+    const weightWrap = document.getElementById("weight-sliders");
+    const weightInputs = {};
+    const weightLabels = {};
+
+    for (const sh of GOLDENEYE_SHAPES) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.shape = sh;
+      btn.textContent = sh;
+      btn.addEventListener("click", () => {
+        head.setShape(sh);
+        rawWeights = { square: 0, oval: 0, long: 0, round: 0, [sh]: 1 };
+        syncWeightSliders();
+        syncShapeButtons();
+        updateJSONBox();
+      });
+      shapeWrap.appendChild(btn);
+
+      const row = document.createElement("div");
+      row.className = "slider-row";
+      row.innerHTML = `<label>${sh}</label><input type="range" min="0" max="1" step="0.01" value="${rawWeights[sh] || 0}" /><span class="slider-val">0.00</span>`;
+      const inp = row.querySelector("input");
+      const valEl = row.querySelector(".slider-val");
+      weightInputs[sh] = inp;
+      weightLabels[sh] = valEl;
+      inp.addEventListener("input", () => {
+        rawWeights[sh] = Number(inp.value);
+        const norm = normalizeShapeWeights(rawWeights, "oval");
+        head.setShapeWeights(norm);
+        for (const k of GOLDENEYE_SHAPES) {
+          weightLabels[k].textContent = norm[k].toFixed(2);
+        }
+        syncShapeButtons();
+        updateJSONBox();
+      });
+      weightWrap.appendChild(row);
+    }
+
+    document.getElementById("btn-norm-weights").addEventListener("click", () => {
+      rawWeights = normalizeShapeWeights(rawWeights, "oval");
+      head.setShapeWeights(rawWeights);
+      syncWeightSliders();
+      syncShapeButtons();
+      updateJSONBox();
+    });
+
+    function syncWeightSliders() {
+      const norm = normalizeShapeWeights(rawWeights, "oval");
+      for (const sh of GOLDENEYE_SHAPES) {
+        weightInputs[sh].value = rawWeights[sh];
+        weightLabels[sh].textContent = norm[sh].toFixed(2);
+      }
+    }
+
+    function syncShapeButtons() {
+      const norm = normalizeShapeWeights(rawWeights, "oval");
+      for (const btn of shapeWrap.querySelectorAll("button")) {
+        const sh = btn.dataset.shape;
+        btn.classList.toggle("active", norm[sh] > 0.98);
+      }
+    }
+
+    // 3. Texture Upload, Drag-and-Drop & Eye Color
+    function loadUploadedFile(file) {
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          customUploadedSource = img;
+          customTextureName = file.name || "custom.png";
+          head.setTexture(img);
+          presetDescEl.textContent = `Custom uploaded UV texture: ${customTextureName} (${img.naturalWidth}×${img.naturalHeight})`;
+          syncPresetButtons();
+          paintUVPreview();
+          updateJSONBox();
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    document.getElementById("tex-upload").addEventListener("change", (e) => {
+      loadUploadedFile(e.target.files && e.target.files[0]);
+    });
+
+    for (const dropTarget of [headCanvas, uvCanvas]) {
+      dropTarget.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        headCanvas.classList.add("drag-over");
+      });
+      dropTarget.addEventListener("dragleave", () => headCanvas.classList.remove("drag-over"));
+      dropTarget.addEventListener("drop", (e) => {
+        e.preventDefault();
+        headCanvas.classList.remove("drag-over");
+        const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (f) loadUploadedFile(f);
+      });
+    }
+
+    document.getElementById("btn-dl-active-tex").addEventListener("click", () => {
+      const src = customUploadedSource || paintGoldeneyePreset(activePresetId, 1024, false);
+      const c = document.createElement("canvas");
+      c.width = 1024;
+      c.height = 1024;
+      c.getContext("2d").drawImage(src, 0, 0, 1024, 1024);
+      triggerDownload(c.toDataURL("image/png"), `${customTextureName ? "custom" : activePresetId}-uv-1024.png`);
+    });
+
+    document.getElementById("eye-color").addEventListener("input", (e) => {
+      const hex = e.target.value;
+      document.getElementById("eye-hex").textContent = hex;
+      head.setEyeColor(hex);
+      updateJSONBox();
+    });
+
+    // 4. All 10 Facial Animation Sliders
+    const EXPR_SPECS = [
+      ["jawOpen", 0, 1, 0.01],
+      ["mouthWide", 0, 1, 0.01],
+      ["mouthRound", 0, 1, 0.01],
+      ["smile", 0, 1, 0.01],
+      ["blinkLeft", 0, 1, 0.01],
+      ["blinkRight", 0, 1, 0.01],
+      ["browRaise", 0, 1, 0.01],
+      ["browFurrow", 0, 1, 0.01],
+      ["gazeX", -1, 1, 0.02],
+      ["gazeY", -1, 1, 0.02],
+    ];
+    const exprWrap = document.getElementById("expr-sliders");
+    const exprInputs = {};
+    const exprValEls = {};
+
+    for (const [key, min, max, step] of EXPR_SPECS) {
+      const row = document.createElement("div");
+      row.className = "slider-row";
+      row.innerHTML = `<label>${key}</label><input type="range" min="${min}" max="${max}" step="${step}" value="0" /><span class="slider-val">0.00</span>`;
+      const inp = row.querySelector("input");
+      const valEl = row.querySelector(".slider-val");
+      exprInputs[key] = inp;
+      exprValEls[key] = valEl;
+      inp.addEventListener("input", () => {
+        manualExpr[key] = Number(inp.value);
+        valEl.textContent = manualExpr[key].toFixed(2);
+      });
+      exprWrap.appendChild(row);
+    }
+
+    document.getElementById("btn-reset-expr").addEventListener("click", () => {
+      for (const [key] of EXPR_SPECS) {
+        manualExpr[key] = 0;
+        exprInputs[key].value = 0;
+        exprValEls[key].textContent = "0.00";
+      }
+    });
+
+    // 5. Orbit Camera & Fixed Camera Views
+    const CAM_VIEWS = {
+      front: [0, 0],
+      "three-quarter": [Math.PI * 0.22, 0.04],
+      profile: [Math.PI * 0.5, 0],
+      back: [Math.PI, 0],
+    };
+
+    const camBtns = document.querySelectorAll("[data-cam]");
+    function setActiveCamButton(name) {
+      camBtns.forEach((b) => b.classList.toggle("active", b.dataset.cam === name));
+    }
+    camBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const [y, p] = CAM_VIEWS[btn.dataset.cam] || [0, 0];
+        orbitYaw = y;
+        orbitPitch = p;
+        setActiveCamButton(btn.dataset.cam);
+      });
+    });
+
+    let dragging = false;
+    let lastX = 0, lastY = 0;
+    headCanvas.addEventListener("pointerdown", (e) => {
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      headCanvas.setPointerCapture(e.pointerId);
+      setActiveCamButton("");
+    });
+    headCanvas.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      orbitYaw += dx * 0.0085;
+      orbitPitch = Math.max(-1.05, Math.min(1.05, orbitPitch + dy * 0.0075));
+    });
+    headCanvas.addEventListener("pointerup", () => { dragging = false; });
+    headCanvas.addEventListener("pointercancel", () => { dragging = false; });
+    headCanvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      camDist = Math.max(2.6, Math.min(7.5, camDist + e.deltaY * 0.0025));
+      head.setCamera({ dist: camDist });
+    }, { passive: false });
+
+    // 6. Live Toggles & Retro Rendering Controls
+    const btnAutoIdle = document.getElementById("btn-auto-idle");
+    const btnSimSpeak = document.getElementById("btn-sim-speak");
+    const btnCollar = document.getElementById("btn-collar");
+
+    btnAutoIdle.addEventListener("click", () => {
+      autoIdle = !autoIdle;
+      btnAutoIdle.classList.toggle("active", autoIdle);
+    });
+    btnSimSpeak.addEventListener("click", () => {
+      simSpeak = !simSpeak;
+      btnSimSpeak.classList.toggle("active", simSpeak);
+    });
+    btnCollar.addEventListener("click", () => {
+      showCollar = !showCollar;
+      btnCollar.classList.toggle("active", showCollar);
+      head.setRenderOptions({ showCollar });
+    });
+
+    const btnFlat = document.getElementById("btn-shade-flat");
+    const btnGouraud = document.getElementById("btn-shade-gouraud");
+    btnFlat.addEventListener("click", () => {
+      btnFlat.classList.add("active");
+      btnGouraud.classList.remove("active");
+      head.setRenderOptions({ shading: "flat" });
+    });
+    btnGouraud.addEventListener("click", () => {
+      btnGouraud.classList.add("active");
+      btnFlat.classList.remove("active");
+      head.setRenderOptions({ shading: "gouraud" });
+    });
+
+    document.querySelectorAll("#res-buttons button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#res-buttons button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        head.setRenderOptions({ texResolution: Number(btn.dataset.res) });
+      });
+    });
+
+    const bindCheck = (id, optName, transform = (v) => v) => {
+      document.getElementById(id).addEventListener("change", (e) => {
+        head.setRenderOptions({ [optName]: transform(e.target.checked) });
+      });
+    };
+    bindCheck("chk-nearest", "nearest");
+    bindCheck("chk-snap", "vertexSnap");
+    bindCheck("chk-affine", "affine");
+    bindCheck("chk-quantize", "quantizeDither");
+    bindCheck("chk-wireframe", "wireframe");
+    bindCheck("chk-dossier", "backdrop", (v) => (v ? "dossier" : "studio"));
+
+    // 7. 2D UV Atlas Inspector
+    const wireOverlayCanvas = paintGoldeneyeWireframe(512);
+    const landmarksPreviewCanvas = paintGoldeneyeLandmarks(512);
+
+    function paintUVPreview() {
+      uvCtx.clearRect(0, 0, 512, 512);
+      if (uvMode === "wireframe") {
+        uvCtx.drawImage(wireOverlayCanvas, 0, 0, 512, 512);
+        return;
+      }
+      if (uvMode === "landmarks") {
+        uvCtx.drawImage(landmarksPreviewCanvas, 0, 0, 512, 512);
+        return;
+      }
+      const src = customUploadedSource || paintGoldeneyePreset(activePresetId, 1024, true);
+      uvCtx.drawImage(src, 0, 0, 512, 512);
+      if (uvMode === "overlay") {
+        uvCtx.drawImage(wireOverlayCanvas, 0, 0, 512, 512);
+      }
+    }
+
+    document.querySelectorAll("#uv-mode-buttons button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#uv-mode-buttons button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        uvMode = btn.dataset.uv;
+        paintUVPreview();
+      });
+    });
+
+    function updateJSONBox() {
+      const st = head.getState();
+      const sw = st.config.shapeWeights;
+      let dominant = "oval", best = -1;
+      for (const k of GOLDENEYE_SHAPES) {
+        if (sw[k] > best) { best = sw[k]; dominant = k; }
+      }
+      const def = {
+        shape: dominant,
+        texture: customTextureName || `${activePresetId}.png`,
+        eyeColor: st.config.eyeColor,
+        shapeWeights: {
+          square: Number(sw.square.toFixed(3)),
+          oval: Number(sw.oval.toFixed(3)),
+          long: Number(sw.long.toFixed(3)),
+          round: Number(sw.round.toFixed(3)),
+        },
+      };
+      document.getElementById("char-json").textContent = JSON.stringify(def, null, 2);
+    }
+
+    document.getElementById("btn-copy-json").addEventListener("click", () => {
+      const txt = document.getElementById("char-json").textContent;
+      if (navigator.clipboard) navigator.clipboard.writeText(txt);
+    });
+
+    // 8. Canonical Reference Asset Exporter (7 PNGs per shape)
+    function triggerDownload(dataUrl, filename) {
+      const a = document.createElement("a");
+      a.href = dataUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }
+
+    let latestBundle = null;
+    async function generatePreviewBundle() {
+      const sel = document.getElementById("export-shape").value;
+      const st = head.getState();
+      const opts = sel === "active"
+        ? { shape: st.config.shape, shapeWeights: st.config.shapeWeights }
+        : { shape: sel };
+      latestBundle = await exportGoldeneyeReferenceAssets(opts);
+      const wrap = document.getElementById("export-thumbs");
+      wrap.innerHTML = "";
+      const prefix = sel === "active" ? "active" : sel;
+      for (const [name, rec] of Object.entries(latestBundle.files)) {
+        const a = document.createElement("a");
+        a.href = rec.dataUrl;
+        a.download = `${prefix}-${name}`;
+        a.title = `Click to download ${name}`;
+        const img = document.createElement("img");
+        img.src = rec.dataUrl;
+        img.alt = name;
+        const cap = document.createElement("span");
+        cap.textContent = name.replace(".png", "");
+        a.appendChild(img);
+        a.appendChild(cap);
+        wrap.appendChild(a);
+      }
+      return { bundle: latestBundle, prefix };
+    }
+
+    document.getElementById("btn-preview-refs").addEventListener("click", generatePreviewBundle);
+
+    document.getElementById("btn-download-7").addEventListener("click", async () => {
+      const { bundle, prefix } = await generatePreviewBundle();
+      const entries = Object.entries(bundle.files);
+      for (let i = 0; i < entries.length; i++) {
+        const [name, rec] = entries[i];
+        const dlName = prefix === "active" ? name : `${prefix}-${name}`;
+        setTimeout(() => triggerDownload(rec.dataUrl, dlName), i * 110);
+      }
+    });
+
+    document.getElementById("btn-download-all-28").addEventListener("click", async () => {
+      let delay = 0;
+      for (const sh of GOLDENEYE_SHAPES) {
+        const b = await exportGoldeneyeReferenceAssets({ shape: sh });
+        for (const [name, rec] of Object.entries(b.files)) {
+          setTimeout(() => triggerDownload(rec.dataUrl, `${sh}-${name}`), delay);
+          delay += 120;
+        }
+      }
+    });
+
+    // 9. Animation Loop (Auto Blink, Idle Head Drift & Simulated Viseme Stream)
+    const PHONEME_SCRIPT =
+      "goldeneye procedural low poly character head system ready for mission briefing. " +
+      "universal continuous pelt texture atlas aligned across all four anatomical shapes. ";
+    const VISEME_MAP = {
+      a: [0.88, 0.45, 0.05, 0.18],
+      e: [0.52, 0.85, 0.00, 0.30],
+      i: [0.40, 0.92, 0.00, 0.32],
+      o: [0.78, 0.05, 0.92, 0.05],
+      u: [0.48, 0.00, 0.95, 0.04],
+      w: [0.34, 0.00, 0.85, 0.06],
+      m: [0.02, 0.12, 0.08, 0.10],
+      b: [0.03, 0.10, 0.05, 0.08],
+      p: [0.03, 0.10, 0.05, 0.08],
+      f: [0.18, 0.48, 0.10, 0.12],
+      v: [0.18, 0.48, 0.10, 0.12],
+    };
+
+    const smoothSpeak = { jaw: 0, wide: 0, round: 0, smile: 0, brow: 0 };
+    let blinkTimer = 2.2;
+    let blinkPhase = 0;
+    let gazeTimer = 1.4;
+    let targetGaze = [0, 0];
+    let curGaze = [0, 0];
+    let prevNow = performance.now();
+    let elapsed = 0;
+
+    function tick(now) {
+      requestAnimationFrame(tick);
+      const dt = Math.min(0.1, (now - prevNow) / 1000);
+      prevNow = now;
+      elapsed += dt;
+
+      // Auto blink & saccadic gaze
+      let autoBlink = 0;
+      let idleYaw = 0, idlePitch = 0, idleRoll = 0;
+      if (autoIdle) {
+        blinkTimer -= dt;
+        if (blinkTimer <= 0) {
+          blinkPhase = 0.16;
+          blinkTimer = 2.2 + Math.random() * 3.6;
+        }
+        if (blinkPhase > 0) {
+          blinkPhase = Math.max(0, blinkPhase - dt);
+          autoBlink = Math.sin((blinkPhase / 0.16) * Math.PI);
+        }
+        gazeTimer -= dt;
+        if (gazeTimer <= 0) {
+          if (Math.random() < 0.45) targetGaze = [0, 0];
+          else targetGaze = [(Math.random() - 0.5) * 1.1, (Math.random() - 0.5) * 0.65];
+          gazeTimer = 1.1 + Math.random() * 2.4;
+        }
+        curGaze[0] += (targetGaze[0] - curGaze[0]) * Math.min(1, dt * 6);
+        curGaze[1] += (targetGaze[1] - curGaze[1]) * Math.min(1, dt * 6);
+
+        if (!dragging) {
+          idleYaw = Math.sin(elapsed * 0.55) * 0.055 + (simSpeak ? Math.sin(elapsed * 2.9) * 0.025 : 0);
+          idlePitch = Math.sin(elapsed * 0.42 + 1.1) * 0.028 + (simSpeak ? Math.sin(elapsed * 4.7) * 0.020 : 0);
+          idleRoll = Math.sin(elapsed * 0.36) * 0.018;
+        }
+      } else {
+        curGaze[0] = curGaze[1] = 0;
+      }
+
+      // Simulated phoneme viseme stream
+      let tgtV = [0, 0, 0, 0, 0];
+      if (simSpeak) {
+        const idx = Math.floor(elapsed * 12.5) % PHONEME_SCRIPT.length;
+        const ch = PHONEME_SCRIPT[idx];
+        if (VISEME_MAP[ch]) {
+          const v = VISEME_MAP[ch];
+          const syll = 0.80 + 0.20 * Math.sin(elapsed * 22);
+          tgtV = [v[0] * syll, v[1], v[2], v[3], v[0] > 0.72 ? 0.38 : 0.06];
+        } else if (/[a-z]/.test(ch)) {
+          tgtV = [0.30, 0.36, 0.14, 0.12, 0.08];
+        }
+      }
+      const sk = Math.min(1, dt * 18);
+      smoothSpeak.jaw += (tgtV[0] - smoothSpeak.jaw) * sk;
+      smoothSpeak.wide += (tgtV[1] - smoothSpeak.wide) * sk;
+      smoothSpeak.round += (tgtV[2] - smoothSpeak.round) * sk;
+      smoothSpeak.smile += (tgtV[3] - smoothSpeak.smile) * sk;
+      smoothSpeak.brow += (tgtV[4] - smoothSpeak.brow) * Math.min(1, dt * 8);
+
+      head.setExpression({
+        jawOpen: Math.min(1, manualExpr.jawOpen + smoothSpeak.jaw),
+        mouthWide: Math.min(1, manualExpr.mouthWide + smoothSpeak.wide),
+        mouthRound: Math.min(1, manualExpr.mouthRound + smoothSpeak.round),
+        smile: Math.min(1, manualExpr.smile + smoothSpeak.smile),
+        blinkLeft: Math.max(manualExpr.blinkLeft, autoBlink),
+        blinkRight: Math.max(manualExpr.blinkRight, autoBlink),
+        browRaise: Math.min(1, manualExpr.browRaise + smoothSpeak.brow),
+        browFurrow: manualExpr.browFurrow,
+      });
+      head.setGaze(
+        Math.max(-1, Math.min(1, manualExpr.gazeX + curGaze[0])),
+        Math.max(-1, Math.min(1, manualExpr.gazeY + curGaze[1]))
+      );
+      head.setRotation(orbitYaw + idleYaw, orbitPitch + idlePitch, idleRoll);
+      head.render(elapsed);
+    }
+
+    selectPreset("agent");
+    generatePreviewBundle();
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>

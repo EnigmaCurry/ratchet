@@ -520,6 +520,16 @@ func (f *fakeStore) DeleteWebAuthnCredential(ctx context.Context, id, user strin
 
 func (f *fakeStore) MigrateEncryptedPod(ctx context.Context, podID string) error { return nil }
 
+func (f *fakeStore) GetUserSettings(ctx context.Context, user string) (*model.UserSettings, error) {
+	return nil, nil
+}
+func (f *fakeStore) UpsertUserSettings(ctx context.Context, settings model.UserSettings) error {
+	return nil
+}
+func (f *fakeStore) ResolveImageGenSettings(ctx context.Context, preferredUser string) (*model.UserSettings, error) {
+	return nil, nil
+}
+
 func TestBlobStoreEncryptedPod(t *testing.T) {
 	dir := t.TempDir()
 	b := NewBlobStore(dir, 12*1024)

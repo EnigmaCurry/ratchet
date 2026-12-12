@@ -1,0 +1,216 @@
+package imagegen_test
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/EnigmaCurry/ratchet/internal/imagegen"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// pngBytes is a minimal PNG signature long enough for http.DetectContentType to
+// report image/png.
+var pngBytes = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R'}
+
+func b64JSONResponse(b []byte, revised string) []byte {
+	type item struct {
+		B64JSON       string `json:"b64_json"`
+		RevisedPrompt string `json:"revised_prompt"`
+	}
+	out, _ := json.Marshal(map[string]any{"data": []item{{B64JSON: base64.StdEncoding.EncodeToString(b), RevisedPrompt: revised}}})
+	return out
+}
+
+func TestGenerateGenerationsB64JSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/images/generations" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST, got %s", r.Method)
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "application/json" {
+			t.Errorf("Content-Type = %q", ct)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b64JSONResponse(pngBytes, "revised prompt"))
+	}))
+	defer srv.Close()
+
+	c := imagegen.NewClient(srv.URL, "", "gpt-image-1", nil)
+	res, err := c.Generate(context.Background(), model.ImageGenRequest{Prompt: "a cat", Size: "1024x1024"})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if res.MIME != "image/png" {
+		t.Fatalf("MIME = %q, want image/png", res.MIME)
+	}
+	if string(res.Data) != string(pngBytes) {
+		t.Fatalf("data mismatch: %x", res.Data)
+	}
+	if res.RevisedPrompt != "revised prompt" || res.Model != "gpt-image-1" {
+		t.Fatalf("metadata = %+v", res)
+	}
+}
+
+func TestGenerateGenerationsURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/images/generations":
+			out, _ := json.Marshal(map[string]any{
+				"data": []map[string]any{{"url": "http://" + r.Host + "/image.png"}},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(out)
+		case "/image.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := imagegen.NewClient(srv.URL, "", "", nil)
+	res, err := c.Generate(context.Background(), model.ImageGenRequest{Prompt: "a dog"})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if res.MIME != "image/png" || string(res.Data) != string(pngBytes) {
+		t.Fatalf("unexpected result: mime=%q data=%x", res.MIME, res.Data)
+	}
+}
+
+func TestGenerateEditsMultipartContentType(t *testing.T) {
+	ref := []byte("REFERENCE-IMAGE-BYTES")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/images/edits" {
+			http.NotFound(w, r)
+			return
+		}
+		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			t.Errorf("ParseMultipartForm: %v", err)
+			return
+		}
+		file, fh, err := r.FormFile("image")
+		if err != nil {
+			t.Errorf("FormFile(image): %v", err)
+			return
+		}
+		defer file.Close()
+		if ct := fh.Header.Get("Content-Type"); ct != "image/png" {
+			t.Errorf("image part Content-Type = %q, want image/png", ct)
+		}
+		if fh.Filename != "template.png" {
+			t.Errorf("image part filename = %q, want template.png", fh.Filename)
+		}
+		got, _ := io.ReadAll(file)
+		if string(got) != string(ref) {
+			t.Errorf("image part bytes = %q, want %q", got, ref)
+		}
+		if v := r.FormValue("model"); v != "gpt-image-1" {
+			t.Errorf("model field = %q", v)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b64JSONResponse(pngBytes, ""))
+	}))
+	defer srv.Close()
+
+	c := imagegen.NewClient(srv.URL, "", "gpt-image-1", nil)
+	res, err := c.Generate(context.Background(), model.ImageGenRequest{
+		Prompt:         "repaint",
+		ReferenceImage: ref,
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if res.MIME != "image/png" {
+		t.Fatalf("MIME = %q", res.MIME)
+	}
+}
+
+func TestGenerateEdits404Fallback(t *testing.T) {
+	var editsCalled, generationsCalled bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/images/edits":
+			editsCalled = true
+			http.Error(w, "not implemented", http.StatusNotImplemented)
+		case "/images/generations":
+			generationsCalled = true
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b64JSONResponse(pngBytes, ""))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := imagegen.NewClient(srv.URL, "", "", nil)
+	res, err := c.Generate(context.Background(), model.ImageGenRequest{
+		Prompt:         "repaint",
+		ReferenceImage: []byte("ref"),
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if !editsCalled || !generationsCalled {
+		t.Fatalf("edits=%v generations=%v; expected fallback to generations", editsCalled, generationsCalled)
+	}
+	if res.MIME != "image/png" {
+		t.Fatalf("MIME = %q", res.MIME)
+	}
+}
+
+func TestGenerateMissingOpenAIKey(t *testing.T) {
+	c := imagegen.NewClient("https://api.openai.com/v1", "", "", nil)
+	_, err := c.Generate(context.Background(), model.ImageGenRequest{Prompt: "a cat"})
+	if err == nil {
+		t.Fatal("expected error for missing OpenAI key")
+	}
+	if !strings.Contains(err.Error(), "image generation API key is not configured") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestGenerateCustomBaseURLNoKeyAllowed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b64JSONResponse(pngBytes, ""))
+	}))
+	defer srv.Close()
+
+	// A non-api.openai.com base URL is allowed to run keyless.
+	c := imagegen.NewClient(srv.URL, "", "", nil)
+	if _, err := c.Generate(context.Background(), model.ImageGenRequest{Prompt: "a cat"}); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+}
+
+func TestGenerateUpstreamJSONErrorExtraction(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid size parameter"}}`))
+	}))
+	defer srv.Close()
+
+	apiKey := "sk-secret-1234"
+	c := imagegen.NewClient(srv.URL, apiKey, "", nil)
+	_, err := c.Generate(context.Background(), model.ImageGenRequest{Prompt: "a cat", APIKey: apiKey})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "invalid size parameter") {
+		t.Fatalf("error should surface upstream message, got: %v", err)
+	}
+	if strings.Contains(err.Error(), apiKey) {
+		t.Fatalf("error leaked apiKey: %v", err)
+	}
+}

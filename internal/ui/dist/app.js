@@ -1,4 +1,5 @@
-import { avatarTV, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS } from "/avatar.js";
+import { avatarTV, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES } from "/avatar.js";
+import { paintGoldeneyeTemplate } from "/goldeneye.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -170,6 +171,7 @@ const state = {
   countedUnreadSeqs: new Set(), // "botId:seq" already counted toward unread (SSE dedupe)
   ttsVoices: null, // string[] voice catalog fetched from /api/tts/voices
   previewAvatarHead: "", // transient head shown while the Bot Settings avatar picker is open
+  previewAvatarConfig: "", // transient goldeneye config shown while editing Bot Settings
 };
 
 // ---- Persisted UI state (localStorage, best-effort) -------------------------
@@ -991,7 +993,9 @@ function renderHeader() {
   const open = Boolean(state.userMenuOpen);
   const sseLabel =
     state.sse === "open" ? "Connected" : state.sse === "connecting" ? "Connecting…" : "Disconnected";
-  const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
+  const imgGenOn = Boolean(me && me.image_gen_enabled);
+  const imgGenModel = (me && me.image_gen_model) || "gpt-image-1";
+  const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nImage Gen: ${imgGenOn ? imgGenModel : "not configured"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
   $("#header").innerHTML = `
     <button type="button" class="logo" data-action="toggle-sidebar" aria-expanded="${!collapsed}" title="${collapsed ? "Open sidebar (Ctrl+B)" : "Close sidebar (Ctrl+B)"}">${LOGO_SVG}<span>Ratchet</span></button>
     <div class="header-spacer"></div>
@@ -1007,6 +1011,13 @@ function renderHeader() {
           <span class="mi-text">
             <span class="mi-title">Security</span>
             <span class="mi-sub">${vaultReady ? `${me.webauthn_count} hardware key${me.webauthn_count === 1 ? "" : "s"}` : "Vault not configured"}</span>
+          </span>
+        </button>
+        <button type="button" class="user-menu-item" role="menuitem" data-action="open-image-settings">
+          <span class="mi-icon" aria-hidden="true">🎨</span>
+          <span class="mi-text">
+            <span class="mi-title">Image Generation</span>
+            <span class="mi-sub">${imgGenOn ? esc(`Enabled · ${imgGenModel}`) : "Optional OpenAI-compatible key"}</span>
           </span>
         </button>
         <button type="button" class="user-menu-item" role="menuitem" data-action="global-skills">
@@ -1034,6 +1045,7 @@ function renderHeader() {
           <div class="user-menu-status-row"><span>SearXNG</span><span>${me && me.searxng_enabled ? "Enabled" : "Disabled"}</span></div>
           <div class="user-menu-status-row"><span>Voice STT</span><span>${esc(me && me.stt_enabled ? (me.stt_model || "Enabled") : "Disabled")}</span></div>
           <div class="user-menu-status-row"><span>Phonon TTS</span><span>${esc(me && me.tts_enabled ? (me.tts_default_voice || "Enabled") : "Disabled")}</span></div>
+          <div class="user-menu-status-row"><span>Image Gen</span><span>${esc(imgGenOn ? imgGenModel : "Disabled")}</span></div>
         </div>
       </div>
     </div>
@@ -1239,13 +1251,14 @@ function renderBotRow(bot) {
   return `
     <div class="bot-row ${selected ? "selected" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(bot.id)}">
       <span class="bot-avatar-badge ${s}" title="${esc(activity)}">
-        <canvas class="bot-row-avatar ${headId === "cyber" ? "is-pixelated" : ""}" width="${headId === "cyber" ? 80 : 96}" height="${headId === "cyber" ? 80 : 96}" data-bot-id="${escAttr(bot.id)}" data-head-id="${escAttr(headId)}"></canvas>
+        <canvas class="bot-row-avatar ${headId === "cyber" ? "is-pixelated" : ""}" width="${headId === "cyber" ? 80 : 96}" height="${headId === "cyber" ? 80 : 96}" data-bot-id="${escAttr(bot.id)}" data-head-id="${escAttr(headId)}" data-avatar-config="${escAttr(bot.avatar_config || "")}"></canvas>
         <span class="status-dot ${s}"></span>
       </span>
       <span class="bot-name">${esc(bot.display_name || bot.name)}</span>
       ${unreadBadge}
       ${ttsBadge}
       <span class="bot-activity">${esc(activity)}</span>
+      <button type="button" class="icon-btn bot-row-settings" data-action="bot-settings" data-bot-id="${escAttr(bot.id)}" title="Bot settings" aria-label="Bot settings">⚙</button>
     </div>`;
 }
 
@@ -1309,6 +1322,7 @@ function syncAvatarTVMeta() {
   let label = "STANDBY";
   let channelNum = 1;
   let headId = "ratchet";
+  let avatarConfig = "";
   let botId = "";
   let podId = "";
   let isPreview = false;
@@ -1317,28 +1331,33 @@ function syncAvatarTVMeta() {
     if (isPreview) {
       label = `Preview · ${sp.voice || "default"}`;
       headId = normalizeAvatarHead(sp.headId || state.previewAvatarHead || "ratchet");
+      avatarConfig = sp.avatarConfig || state.previewAvatarConfig || "";
     } else {
       const bot = findBot(sp.botId);
       if (bot) {
         const ch = resolveBotChannel(bot, all);
         channelNum = ch.channelNum;
         headId = normalizeAvatarHead((bot && bot.avatar_head) || sp.headId);
+        avatarConfig = (bot && bot.avatar_config) || sp.avatarConfig || "";
         label = bot.display_name || bot.name || sp.botName;
         botId = bot.id;
         podId = bot.pod_id;
       } else {
         label = sp.botName || "Bot";
         headId = normalizeAvatarHead(sp.headId || "ratchet");
+        avatarConfig = sp.avatarConfig || "";
       }
     }
   } else if (state.previewAvatarHead) {
     headId = normalizeAvatarHead(state.previewAvatarHead);
+    avatarConfig = state.previewAvatarConfig || "";
     label = "Preview";
     isPreview = true;
   } else if (sel && !lockedSel) {
     const ch = resolveBotChannel(sel, all);
     channelNum = ch.channelNum;
     headId = normalizeAvatarHead(sel.avatar_head);
+    avatarConfig = sel.avatar_config || "";
     label = sel.display_name || sel.name;
     botId = sel.id;
     podId = sel.pod_id;
@@ -1352,6 +1371,7 @@ function syncAvatarTVMeta() {
     label,
     channelNum,
     headId,
+    avatarConfig,
     isPreview,
     jumpable: Boolean(sp && !isPreview && botId && botId !== state.selectedBotId),
     botBusy: Boolean(!sp && sel && !lockedSel && isBotActive(sel)),
@@ -2002,11 +2022,12 @@ function enqueueTtsCue(bot, payload) {
     text,
     summary: text,
     headId: normalizeAvatarHead(bot.avatar_head),
+    avatarConfig: bot.avatar_config || "",
   });
   ttsPump();
 }
 
-function playTtsPreview(voice, displayName, headId) {
+function playTtsPreview(voice, displayName, headId, avatarConfig) {
   const label = displayName || "Ratchet";
   stopTtsPlayback({ clearQueue: true });
   unlockTtsAudioContext();
@@ -2021,6 +2042,7 @@ function playTtsPreview(voice, displayName, headId) {
       voice: voice === "default" || !voice ? "" : voice,
       text: `Hello! I am ${label}, ready to give you brief spoken updates.`,
       headId: normalizeAvatarHead(headId),
+      avatarConfig: avatarConfig || state.previewAvatarConfig || "",
     },
   ];
   ttsPump();
@@ -2775,7 +2797,6 @@ function renderThreadHead(bot, s, isActive) {
         ${locked ? "" : `<button class="btn small ghost" data-action="schedules" data-bot-id="${escAttr(bot.id)}">Schedules</button>`}
         ${locked ? "" : `<button class="btn small ghost" data-action="compact" data-bot-id="${escAttr(bot.id)}" ${isActive ? "disabled" : ""}>${s === "compacting" ? "Compacting…" : "Compact"}</button>`}
         ${!locked && isActive ? `<button class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : ""}
-        <button class="icon-btn" data-action="bot-settings" data-bot-id="${escAttr(bot.id)}" title="Bot settings">⚙</button>
       </div>
     </div>`;
 }
@@ -3180,16 +3201,32 @@ function autosize(ta) {
 function renderAttachmentChips(atts) {
   if (!atts.length) return "";
   return atts
-    .map(
-      (a, i) => `
+    .map((a, i) => {
+      if (a.kind === "file") {
+        const meta = a.uploading
+          ? a.pct >= 0
+            ? `Uploading ${a.pct}%…`
+            : "Uploading…"
+          : fmtBytes(a.size || 0);
+        return `
+    <div class="att-chip att-chip-file ${a.uploading ? "uploading" : ""}" title="${escAttr(a.path || a.name)}">
+      <span class="att-file-icon">${a.uploading ? `<span class="spinner"></span>` : fileIcon(a.name)}</span>
+      <button type="button" class="att-file-info" ${a.uploading ? "disabled" : `data-action="ws-open-file" data-path="${escAttr(a.path)}"`} title="${escAttr(a.uploading ? `Uploading ${a.name}…` : `Open ${a.path} in File Viewer`)}">
+        <span class="att-file-name">${esc(a.name)}</span>
+        <span class="att-file-meta">${esc(meta)}</span>
+      </button>
+      <button type="button" class="att-file-remove" data-action="remove-attachment" data-index="${i}" title="Remove">×</button>
+    </div>`;
+      }
+      return `
     <div class="att-chip">
       <img src="${escAttr(a.url)}" alt="attachment" />
       <div class="att-chip-actions">
         <button type="button" class="att-chip-btn" data-action="annotate-attachment" data-index="${i}" title="Annotate">✏️</button>
         <button type="button" class="att-chip-btn" data-action="remove-attachment" data-index="${i}" title="Remove">×</button>
       </div>
-    </div>`
-    )
+    </div>`;
+    })
     .join("");
 }
 
@@ -3210,14 +3247,16 @@ function renderComposer(bot) {
   return `
     <div class="composer" data-bot-id="${escAttr(bot.id)}">
       <input type="file" id="composer-file" accept="image/*" hidden />
+      <input type="file" id="composer-generic-file" multiple hidden />
       <div id="voice-bar-slot" class="voice-bar-slot"></div>
       <div id="composer-attachments" class="composer-attachments" ${atts.length ? "" : "hidden"}>${renderAttachmentChips(atts)}</div>
       <div class="composer-inner">
         <div class="composer-menu-wrap">
-          <button type="button" class="btn composer-icon-btn" id="composer-plus-btn" data-action="toggle-attach-menu" aria-label="Add attachment" title="Draw or attach image" aria-expanded="false">+</button>
+          <button type="button" class="btn composer-icon-btn" id="composer-plus-btn" data-action="toggle-attach-menu" aria-label="Add attachment" title="Draw, attach image, or upload file" aria-expanded="false">+</button>
           <div class="composer-popover left" id="composer-attach-menu" hidden>
             <button type="button" class="composer-menu-item" data-action="open-draw"><span class="mi-icon">✏️</span><span>Draw</span></button>
-            <button type="button" class="composer-menu-item" data-action="open-image-picker"><span class="mi-icon">📎</span><span>Add Image</span></button>
+            <button type="button" class="composer-menu-item" data-action="open-image-picker"><span class="mi-icon">🖼</span><span>Add Image</span></button>
+            <button type="button" class="composer-menu-item" data-action="open-file-picker"><span class="mi-icon">📎</span><span>Add File</span></button>
           </div>
         </div>
         <textarea id="composer-input" rows="1" placeholder="Message ${esc(bot.display_name || bot.name)}…"></textarea>
@@ -3334,6 +3373,14 @@ function wireComposer(bot) {
       if (f) attachFile(bot, f);
       fileInput.value = "";
     });
+  const genericFileInput = $("#composer-generic-file");
+  if (genericFileInput) {
+    genericFileInput.addEventListener("change", () => {
+      const files = [...(genericFileInput.files || [])];
+      if (files.length) void attachGenericFiles(bot, files);
+      genericFileInput.value = "";
+    });
+  }
   composer.addEventListener("dragover", (e) => {
     if (hasWsPathDrag(e)) return; // yield to the #main workspace-reference drop logic
     e.preventDefault();
@@ -3346,8 +3393,11 @@ function wireComposer(bot) {
     if (hasWsPathDrag(e)) return; // yield to the #main workspace-reference drop logic
     e.preventDefault();
     composer.classList.remove("drag-over");
-    const f = [...(e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files : [])].find((x) => x.type.startsWith("image/"));
-    if (f) attachFile(bot, f);
+    const dropped = [...(e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files : [])];
+    const images = dropped.filter((x) => x.type && x.type.startsWith("image/"));
+    const others = dropped.filter((x) => !(x.type && x.type.startsWith("image/")));
+    for (const img of images) void attachFile(bot, img);
+    if (others.length) void attachGenericFiles(bot, others);
   });
   autosize(ta);
 }
@@ -3403,6 +3453,126 @@ async function attachFile(bot, file) {
   }
 }
 
+function sanitizeUploadedFileName(rawName) {
+  let base = String(rawName || "")
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter(Boolean)
+    .pop() || "";
+  base = base.replace(/[\x00-\x1f\x7f/\\]+/g, "_").trim();
+  if (!base || base === "." || base === "..") return `upload-${Date.now()}.bin`;
+  return base;
+}
+
+function uniqueComposerUploadDest(botId, safeName) {
+  const taken = new Set(
+    getAttachments(botId)
+      .filter((a) => a && a.kind === "file" && a.path)
+      .map((a) => a.path)
+  );
+  let candidate = safeName;
+  let dest = `/workspace/uploads/${candidate}`;
+  if (!taken.has(dest)) return { name: candidate, destPath: dest };
+  const dot = safeName.lastIndexOf(".");
+  const stem = dot > 0 ? safeName.slice(0, dot) : safeName;
+  const ext = dot > 0 ? safeName.slice(dot) : "";
+  let n = 2;
+  while (taken.has(dest)) {
+    candidate = `${stem}-${n}${ext}`;
+    dest = `/workspace/uploads/${candidate}`;
+    n++;
+  }
+  return { name: candidate, destPath: dest };
+}
+
+async function attachGenericFiles(bot, files) {
+  if (!bot || !files || !files.length) return;
+  const pod = findPodForBot(bot.id) || selectedPod();
+  if (!pod) {
+    toast("No Pod context available", "error");
+    return;
+  }
+  if (isPodLocked(pod)) {
+    openUnlockPodModal(pod.id, () => void attachGenericFiles(bot, files));
+    return;
+  }
+
+  let okCount = 0;
+  for (const file of files) {
+    const safeName = sanitizeUploadedFileName(file && file.name);
+    const { name, destPath } = uniqueComposerUploadDest(bot.id, safeName);
+    const chip = {
+      kind: "file",
+      name,
+      path: destPath,
+      size: Number(file && file.size) || 0,
+      uploading: true,
+      pct: 0,
+      xhr: null,
+    };
+    const atts = getAttachments(bot.id);
+    atts.push(chip);
+    if (selectedBot() && selectedBot().id === bot.id) updateComposerAttachments(bot);
+
+    let lastRender = 0;
+    try {
+      await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        chip.xhr = xhr;
+        xhr.open("POST", `/api/pods/${encodeURIComponent(pod.id)}/workspace/upload?path=${encodeURIComponent(destPath)}`);
+        xhr.withCredentials = true;
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.upload.onprogress = (ev) => {
+          chip.pct = ev.lengthComputable ? Math.round((ev.loaded / Math.max(1, ev.total)) * 100) : -1;
+          const now = Date.now();
+          if (now - lastRender > 90 && selectedBot() && selectedBot().id === bot.id) {
+            lastRender = now;
+            updateComposerAttachments(bot);
+          }
+        };
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) return resolve(xhr);
+          let msg = `${xhr.status} ${xhr.statusText}`;
+          try {
+            const j = JSON.parse(xhr.responseText || "{}");
+            if (j && (j.error || j.message)) msg = j.error || j.message;
+          } catch {
+            /* not JSON */
+          }
+          reject(new Error(msg));
+        };
+        xhr.onerror = () => reject(new Error("network error"));
+        xhr.onabort = () => reject(new Error("__aborted__"));
+        xhr.send(file);
+      });
+      chip.uploading = false;
+      chip.pct = 100;
+      chip.xhr = null;
+      okCount++;
+      if (selectedBot() && selectedBot().id === bot.id) updateComposerAttachments(bot);
+    } catch (err) {
+      chip.xhr = null;
+      const cur = getAttachments(bot.id);
+      const idx = cur.indexOf(chip);
+      if (idx >= 0) cur.splice(idx, 1);
+      if (selectedBot() && selectedBot().id === bot.id) updateComposerAttachments(bot);
+      if (!err || err.message !== "__aborted__") {
+        toast(`Failed to upload ${name}: ${(err && err.message) || err}`, "error");
+      }
+    }
+  }
+
+  if (okCount > 0) {
+    const ws = getWsState(pod.id);
+    await hydrateWorkspaceTree(pod.id, { force: true });
+    if (ws.openDirs.has("/workspace/uploads")) {
+      await ensureWorkspaceDir(pod.id, "/workspace/uploads");
+      renderWorkspaceAfterMutation(pod.id);
+    }
+    toast(okCount === 1 ? "File uploaded & attached" : `${okCount} files uploaded & attached`, "ok");
+  }
+}
+
 function interviewKickoff(topic) {
   return (
     "Before implementing, please interview me using the ask_questions tool (with multiple-choice options and an Other input) to clarify requirements, trade-offs, and design decisions for:\n\n" +
@@ -3453,6 +3623,10 @@ async function submitComposer() {
   const atts = getAttachments(bot.id);
 
   if (!rawText.trim() && !atts.length) return;
+  if (atts.some((a) => a && a.uploading)) {
+    toast("Please wait for file upload to finish…");
+    return;
+  }
   if (pod && isPodLocked(pod)) {
     openUnlockPodModal(pod.id, () => submitComposer());
     return;
@@ -3464,13 +3638,23 @@ async function submitComposer() {
     text = interviewKickoff(topic || text.trim());
   }
 
+  const imageAtts = atts.filter((a) => !a || a.kind !== "file");
+  const fileAtts = atts.filter((a) => a && a.kind === "file");
+
   let caption = text.trim();
-  if (!caption && atts.length) caption = "Attached sketch";
+  if (!caption && imageAtts.length && !fileAtts.length) caption = "Attached sketch";
   if (!caption && !atts.length) return;
 
   const blocks = [];
   if (caption) blocks.push(caption);
-  for (const a of atts) blocks.push(`![sketch](${a.url})`);
+  if (fileAtts.length) {
+    blocks.push(
+      fileAtts
+        .map((f) => `Attached file: [${f.name}](${f.path}) (\`${f.path}\`, ${fmtBytes(f.size || 0)})`)
+        .join("\n")
+    );
+  }
+  for (const a of imageAtts) blocks.push(`![sketch](${a.url})`);
   const content = blocks.join("\n\n");
 
   ta.value = "";
@@ -5020,8 +5204,9 @@ function openModal(title, bodyHTML, opts = {}) {
 
 function closeModal() {
   stopPodTopPolling();
-  if (state.previewAvatarHead) {
+  if (state.previewAvatarHead || state.previewAvatarConfig) {
     state.previewAvatarHead = "";
+    state.previewAvatarConfig = "";
     syncAvatarTVMeta();
   }
   $("#modal-root").innerHTML = "";
@@ -6354,10 +6539,179 @@ async function togglePodSkill(podId, cb) {
 
 // --- Bot modal -------------------------------------------------------------
 
+function parseBotGoldeneyeConfig(raw) {
+  let obj = {};
+  if (raw && typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) obj = parsed;
+    } catch {
+      /* ignore */
+    }
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    obj = raw;
+  }
+  const presetId = obj.preset && GOLDENEYE_PRESETS[obj.preset] ? obj.preset : "agent";
+  const preset = GOLDENEYE_PRESETS[presetId] || GOLDENEYE_PRESETS.agent;
+  const shape = GOLDENEYE_SHAPES.includes(obj.shape) ? obj.shape : preset.shape || "oval";
+  const eyeColor = /^#[0-9a-fA-F]{6}$/.test(String(obj.eyeColor || "")) ? obj.eyeColor : preset.eyeColor || "#617d89";
+  const texture = typeof obj.texture === "string" ? obj.texture.trim() : "";
+  const retro = obj.retro && typeof obj.retro === "object" ? obj.retro : {};
+  return { preset: presetId, shape, eyeColor, texture, retro };
+}
+
+function resolveGoldeneyeTextureInput(rawVal, podId) {
+  const v = String(rawVal || "").trim();
+  if (!v) return "";
+  if (v.startsWith("/workspace/") && podId) {
+    return `/api/pods/${encodeURIComponent(podId)}/files?path=${encodeURIComponent(v)}`;
+  }
+  return v;
+}
+
+function buildGoldeneyeConfigFromForm(form, podId) {
+  const presetSel = form.querySelector("#bot-ge-preset");
+  const shapeSel = form.querySelector("#bot-ge-shape");
+  const eyeInp = form.querySelector("#bot-ge-eye-color");
+  const texInp = form.querySelector("#bot-ge-texture");
+  const nearestCb = form.querySelector('[name="ge_nearest"]');
+  const snapCb = form.querySelector('[name="ge_snap_dither"]');
+  const preset = presetSel && GOLDENEYE_PRESETS[presetSel.value] ? presetSel.value : "agent";
+  const shape = shapeSel && GOLDENEYE_SHAPES.includes(shapeSel.value) ? shapeSel.value : "oval";
+  const eyeColor = eyeInp && /^#[0-9a-fA-F]{6}$/.test(eyeInp.value) ? eyeInp.value : "#617d89";
+  const texture = resolveGoldeneyeTextureInput(texInp ? texInp.value : "", podId);
+  const cfg = { preset, shape, eyeColor };
+  if (texture) cfg.texture = texture;
+  const nearest = Boolean(nearestCb && nearestCb.checked);
+  const snap = Boolean(snapCb && snapCb.checked);
+  if (nearest || snap) {
+    cfg.retro = {
+      nearest,
+      texResolution: nearest ? 128 : 1024,
+      vertexSnap: snap,
+      quantizeDither: snap,
+    };
+  }
+  return cfg;
+}
+
+async function generateBotGoldeneyeTexture(botId) {
+  const bot = findBot(botId);
+  if (!bot) return;
+  const form = $('#modal-root form[data-form="bot"]');
+  const promptInp = $("#bot-ge-gen-prompt");
+  const btn = $("#bot-ge-gen-btn");
+  const statusEl = $("#bot-ge-gen-status");
+  const prompt = String((promptInp && promptInp.value) || "").trim();
+  if (!prompt) {
+    toast("Describe the character appearance first (e.g. 'grizzled cyberpunk detective with silver beard')", "error");
+    if (promptInp) promptInp.focus();
+    return;
+  }
+  const shape = (form && form.querySelector("#bot-ge-shape")?.value) || "oval";
+  const eyeColor = (form && form.querySelector("#bot-ge-eye-color")?.value) || "#617d89";
+  let templateDataURL = "";
+  try {
+    const cv = paintGoldeneyeTemplate(1024);
+    if (cv && typeof cv.toDataURL === "function") {
+      templateDataURL = cv.toDataURL("image/png");
+    }
+  } catch {
+    /* optional reference template */
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "✨ Generating UV Atlas…";
+  }
+  if (statusEl) {
+    statusEl.hidden = false;
+    statusEl.textContent = "Painting 1024×1024 GOLDENEYE_UV_V1 character texture via account image pipeline…";
+  }
+  try {
+    const res = await api(`/api/bots/${encodeURIComponent(botId)}/avatar/generate-texture`, {
+      method: "POST",
+      body: {
+        prompt,
+        shape,
+        eye_color: eyeColor,
+        template_data_url: templateDataURL,
+      },
+    });
+    const texInp = $("#bot-ge-texture");
+    if (texInp && res && res.texture_url) {
+      texInp.value = res.texture_url;
+    }
+    if (form) {
+      state.previewAvatarHead = "goldeneye";
+      state.previewAvatarConfig = JSON.stringify(buildGoldeneyeConfigFromForm(form, bot.pod_id));
+      syncAvatarTVMeta();
+    }
+    await refreshPods();
+    if (statusEl) {
+      statusEl.textContent = `Saved to ${(res && res.path) || "/workspace"} and applied to 3D head!`;
+    }
+    toast("Goldeneye 3D character texture generated & applied!", "ok");
+  } catch (e) {
+    if (statusEl) statusEl.textContent = e.message || String(e);
+    toast(e.message || String(e), "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "✨ Generate Texture";
+    }
+  }
+}
+
 function openBotModal(existing, podId) {
   const b = existing || {};
   const isNew = !existing;
   const avatarHead = normalizeAvatarHead(b.avatar_head);
+  const ge = parseBotGoldeneyeConfig(b.avatar_config);
+  const geNearest = Boolean(ge.retro && ge.retro.nearest);
+  const geSnap = Boolean(ge.retro && (ge.retro.vertexSnap || ge.retro.quantizeDither));
+  const imgGenOn = Boolean(state.me && state.me.image_gen_enabled);
+  const presetOpts = Object.values(GOLDENEYE_PRESETS)
+    .map((p) => `<option value="${escAttr(p.id)}" ${p.id === ge.preset ? "selected" : ""}>${esc(p.label)}</option>`)
+    .join("");
+  const shapeOpts = GOLDENEYE_SHAPES.map(
+    (s) => `<option value="${escAttr(s)}" ${s === ge.shape ? "selected" : ""}>${esc(s)}</option>`
+  ).join("");
+  const goldeneyePanel = `
+    <div id="bot-goldeneye-panel" class="vault-pod-box" style="margin:6px 0 12px" ${avatarHead === "goldeneye" ? "" : "hidden"}>
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; flex-wrap:wrap">
+        <strong style="font-size:12.5px">🎭 Goldeneye 3D Low-Poly Character</strong>
+        <a class="btn ghost small" href="/goldeneye.html" target="_blank" rel="noopener">Open 3D UV Studio &amp; Reference Exporter ↗</a>
+      </div>
+      <div class="field-row triple">
+        ${field("Base character preset", `<select name="ge_preset" id="bot-ge-preset">${presetOpts}</select>`)}
+        ${field("Head shape", `<select name="ge_shape" id="bot-ge-shape">${shapeOpts}</select>`)}
+        ${field("Eye color", `<input type="color" name="ge_eye_color" id="bot-ge-eye-color" value="${escAttr(ge.eyeColor)}" style="height:34px; padding:2px 4px">`)}
+      </div>
+      ${field(
+        "Custom 1024×1024 UV texture (optional)",
+        `<div style="display:flex; gap:6px; align-items:center"><input type="text" name="ge_texture" id="bot-ge-texture" value="${escAttr(ge.texture)}" placeholder="/workspace/bots/${escAttr(b.name || "coder")}/goldeneye-texture.png (blank = built-in preset)" style="flex:1"><button type="button" class="btn small ghost" data-action="clear-ge-texture">Clear</button></div>`,
+        "Accepts any /workspace/… PNG/WebP UV atlas or /api/pods/… file URL"
+      )}
+      <div style="display:flex; gap:14px; flex-wrap:wrap; margin:4px 0 10px">
+        <label class="check-row" style="margin:0"><input type="checkbox" name="ge_nearest" ${geNearest ? "checked" : ""}> <span class="name">Retro 128px nearest-neighbor</span></label>
+        <label class="check-row" style="margin:0"><input type="checkbox" name="ge_snap_dither" ${geSnap ? "checked" : ""}> <span class="name">N64 vertex snap &amp; Bayer dither</span></label>
+      </div>
+      ${
+        !isNew
+          ? `<div style="border-top:1px solid var(--border); padding-top:10px; margin-top:6px">
+               <div class="small muted" style="margin-bottom:6px">
+                 <strong>✨ AI Character Texture Pipeline:</strong> Repaints the mesh's <code>GOLDENEYE_UV_V1</code> unfolded face-pelt template using your account's OpenAI-compatible image key${!imgGenOn ? ` — <button type="button" class="btn small ghost" data-action="open-image-settings">🎨 Configure Account Key</button>` : ""}.
+               </div>
+               <div style="display:flex; gap:6px; align-items:center">
+                 <input type="text" id="bot-ge-gen-prompt" placeholder="Describe character (e.g. cyberpunk detective with silver beard and neon temple scar)" style="flex:1">
+                 <button type="button" class="btn small primary" id="bot-ge-gen-btn" data-action="generate-bot-ge-texture" data-bot-id="${escAttr(b.id)}">✨ Generate Texture</button>
+               </div>
+               <div id="bot-ge-gen-status" class="small muted" style="margin-top:5px" hidden></div>
+             </div>`
+          : `<div class="small muted">Save this bot first to generate a custom AI UV texture directly into <code>/workspace/bots/…</code>, or ask the bot to call <code>generate_image(goldeneye_uv_texture=true, apply_to_my_avatar=true)</code>.</div>`
+      }
+    </div>`;
+
   const body = `
     ${tabBar("bot-tab", [["general", "General"], ["model", "Model"], ["runtime", "Runtime"], ["skills", "Skills"]], "general")}
     <form data-form="bot" data-bot-id="${escAttr(b.id || "")}" data-pod-id="${escAttr(podId || "")}">
@@ -6372,6 +6726,7 @@ function openBotModal(existing, podId) {
           ${field("Spoken summaries", `<label class="check-row" style="margin-top:4px"><input type="checkbox" name="tts_enabled" ${b.tts_enabled ? "checked" : ""}> <span class="name">Speak high-level summaries</span><span class="desc">Plays aloud even when this bot finishes in the background</span></label>`)}
           ${field("Avatar (TV shader)", `<select name="avatar_head" id="bot-avatar-head-select">${AVATAR_HEADS.map((h) => `<option value="${escAttr(h.id)}" ${h.id === avatarHead ? "selected" : ""}>${esc(h.label)}</option>`).join("")}</select>`, "Shader head shown on the TV set and beside this bot in the sidebar")}
         </div>
+        ${goldeneyePanel}
         ${field("System prompt", `<textarea name="system_prompt" rows="5">${esc(b.system_prompt || "")}</textarea>`)}
       </div>
       <div data-pane="model" hidden>
@@ -6445,14 +6800,43 @@ function openBotModal(existing, podId) {
           }
         });
       }
-      // Live-preview the chosen shader head on the top-left TV set as soon as
-      // the user changes the avatar picker (cleared again in closeModal()).
+      // Live-preview the chosen shader head (and Goldeneye character options)
+      // on the top-left TV set as soon as the user adjusts any picker.
       const avatarSel = root.querySelector("#bot-avatar-head-select");
+      const gePanel = root.querySelector("#bot-goldeneye-panel");
+      const syncModalAvatarPreview = () => {
+        if (!avatarSel) return;
+        const head = normalizeAvatarHead(avatarSel.value);
+        if (gePanel) gePanel.hidden = head !== "goldeneye";
+        state.previewAvatarHead = head;
+        state.previewAvatarConfig =
+          head === "goldeneye" && form ? JSON.stringify(buildGoldeneyeConfigFromForm(form, podId)) : "";
+        syncAvatarTVMeta();
+      };
       if (avatarSel) {
-        avatarSel.addEventListener("change", () => {
-          state.previewAvatarHead = normalizeAvatarHead(avatarSel.value);
-          syncAvatarTVMeta();
+        avatarSel.addEventListener("change", syncModalAvatarPreview);
+      }
+      const gePresetSel = root.querySelector("#bot-ge-preset");
+      if (gePresetSel) {
+        gePresetSel.addEventListener("change", () => {
+          const p = GOLDENEYE_PRESETS[gePresetSel.value];
+          if (p) {
+            const sh = root.querySelector("#bot-ge-shape");
+            const ec = root.querySelector("#bot-ge-eye-color");
+            if (sh && p.shape) sh.value = p.shape;
+            if (ec && p.eyeColor) ec.value = p.eyeColor;
+          }
+          syncModalAvatarPreview();
         });
+      }
+      for (const sel of ["#bot-ge-shape", "#bot-ge-eye-color", "#bot-ge-texture", '[name="ge_nearest"]', '[name="ge_snap_dither"]']) {
+        const inp = root.querySelector(sel);
+        if (inp) {
+          inp.addEventListener("change", syncModalAvatarPreview);
+          if (inp.tagName === "INPUT" && inp.type !== "checkbox") {
+            inp.addEventListener("input", syncModalAvatarPreview);
+          }
+        }
       }
       // Refresh the Phonon voice catalog while preserving the currently
       // selected voice (including a custom voice name not in the catalog).
@@ -8754,6 +9138,16 @@ function collectPod(form) {
 function collectBot(form) {
   const fd = new FormData(form);
   const get = (k) => String(fd.get(k) || "").trim();
+  const head = normalizeAvatarHead(get("avatar_head"));
+  const podId = form.dataset.podId || "";
+  const botId = form.dataset.botId || "";
+  const existing = botId ? findBot(botId) : null;
+  const avatarConfig =
+    head === "goldeneye"
+      ? JSON.stringify(buildGoldeneyeConfigFromForm(form, podId))
+      : existing
+        ? existing.avatar_config || ""
+        : "";
   return {
     name: get("name"),
     display_name: get("display_name"),
@@ -8768,7 +9162,8 @@ function collectBot(form) {
     env: kvToObj(get("env")),
     tts_enabled: Boolean(form.querySelector('[name="tts_enabled"]')?.checked),
     tts_voice: get("tts_voice") === "default" ? "" : get("tts_voice"),
-    avatar_head: normalizeAvatarHead(get("avatar_head")),
+    avatar_head: head,
+    avatar_config: avatarConfig,
   };
 }
 
@@ -9027,6 +9422,106 @@ async function installSkill(form) {
   }
 }
 
+async function openAccountImageSettingsModal() {
+  openModal("Account · Image Generation", `<div class="muted small"><span class="spinner"></span> Loading image generation settings…</div>`);
+  await reloadAccountImageSettingsModalBody();
+}
+
+async function reloadAccountImageSettingsModalBody() {
+  const mb = $("#modal-root .modal-body");
+  if (!mb) return;
+  try {
+    const cfg = await api("/api/account/image-settings");
+    const hasKey = Boolean(cfg && cfg.has_api_key);
+    const hint = (cfg && cfg.api_key_hint) || "configured";
+    const defBase = (cfg && cfg.default_base_url) || "https://api.openai.com/v1";
+    const defModel = (cfg && cfg.default_model) || "gpt-image-1";
+    mb.innerHTML = `
+      <form data-form="account-image-settings" data-has-key="${hasKey ? "1" : "0"}">
+        <div class="small muted" style="margin:0 0 12px; line-height:1.5">
+          Configure an optional OpenAI-compatible image pipeline on your user account (<strong>${esc((cfg && cfg.user) || (state.me && state.me.user) || "account")}</strong>).
+          Stored server-side at the account level — never exposed inside Pod container environment variables — and usable by any bot via <code>generate_image</code> as well as <strong>Goldeneye</strong> 3D character UV texture generation.
+        </div>
+        ${field(
+          `API key ${hasKey ? `(saved: ${hint})` : "(optional)"}`,
+          `<input type="password" name="image_api_key" autocomplete="new-password" placeholder="${escAttr(hasKey ? `Saved (${hint}) — leave blank to keep existing key` : "sk-…")}">`,
+          hasKey ? "Enter a new key to replace the saved key, or use Clear Saved Key below." : "OpenAI or OpenAI-compatible API bearer key."
+        )}
+        <div class="field-row">
+          ${field(
+            "Base URL (optional)",
+            `<input type="text" name="image_base_url" value="${escAttr((cfg && cfg.image_base_url) || "")}" placeholder="${escAttr(defBase)}">`,
+            `Defaults to ${defBase}`
+          )}
+          ${field(
+            "Image model (optional)",
+            `<input type="text" name="image_model" value="${escAttr((cfg && cfg.image_model) || "")}" placeholder="${escAttr(defModel)}">`,
+            `Defaults to ${defModel} (e.g. gpt-image-1, dall-e-3)`
+          )}
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; justify-content:space-between; margin-top:16px; flex-wrap:wrap">
+          <a class="btn ghost small" href="/goldeneye.html" target="_blank" rel="noopener">🎭 Open Goldeneye 3D UV Studio ↗</a>
+          <div style="display:flex; gap:8px; align-items:center; margin-left:auto">
+            ${hasKey ? `<button type="button" class="btn danger small" data-action="clear-account-image-key">Clear Saved Key</button>` : ""}
+            <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+            <button type="submit" class="btn primary">Save Settings</button>
+          </div>
+        </div>
+      </form>`;
+  } catch (e) {
+    mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+  }
+}
+
+async function saveAccountImageSettings(form) {
+  const fd = new FormData(form);
+  const rawKey = String(fd.get("image_api_key") || "").trim();
+  const baseURL = String(fd.get("image_base_url") || "").trim();
+  const model = String(fd.get("image_model") || "").trim();
+  const body = {
+    image_base_url: baseURL,
+    image_model: model,
+  };
+  if (rawKey !== "") {
+    body.image_api_key = rawKey;
+  }
+  try {
+    await api("/api/account/image-settings", { method: "PUT", body });
+    try {
+      state.me = await api("/api/me");
+    } catch {
+      /* ignore */
+    }
+    renderHeader();
+    toast("Account image generation settings saved", "ok");
+    closeModal();
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function clearAccountImageKey() {
+  try {
+    const form = $('#modal-root form[data-form="account-image-settings"]');
+    const baseURL = form ? String(new FormData(form).get("image_base_url") || "").trim() : "";
+    const model = form ? String(new FormData(form).get("image_model") || "").trim() : "";
+    await api("/api/account/image-settings", {
+      method: "PUT",
+      body: { image_base_url: baseURL, image_model: model, clear_api_key: true },
+    });
+    try {
+      state.me = await api("/api/me");
+    } catch {
+      /* ignore */
+    }
+    renderHeader();
+    toast("Saved image API key cleared", "ok");
+    await reloadAccountImageSettingsModalBody();
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
 async function handleFormSubmit(form) {
   const kind = form.dataset.form;
   if (kind === "pod") return savePod(form);
@@ -9035,6 +9530,7 @@ async function handleFormSubmit(form) {
   if (kind === "install-skill") return installSkill(form);
   if (kind === "register-webauthn") return handleRegisterWebAuthnForm(form);
   if (kind === "unlock-pod-recovery") return submitUnlockPodRecovery(form);
+  if (kind === "account-image-settings") return saveAccountImageSettings(form);
 }
 
 // ---------------------------------------------------------------------------
@@ -11852,6 +12348,25 @@ document.addEventListener("click", (e) => {
       closeUserMenu();
       openSecurityModal();
       break;
+    case "open-image-settings":
+      closeUserMenu();
+      void openAccountImageSettingsModal();
+      break;
+    case "clear-account-image-key":
+      void clearAccountImageKey();
+      break;
+    case "clear-ge-texture": {
+      const texInp = $("#bot-ge-texture");
+      if (texInp) {
+        texInp.value = "";
+        texInp.dispatchEvent(new Event("change"));
+      }
+      break;
+    }
+    case "generate-bot-ge-texture": {
+      if (el.dataset.botId) void generateBotGoldeneyeTexture(el.dataset.botId);
+      break;
+    }
     case "ws-export": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
       if (pod) void exportWorkspace(pod);
@@ -12105,6 +12620,12 @@ document.addEventListener("click", (e) => {
       if (fi) fi.click();
       break;
     }
+    case "open-file-picker": {
+      closeComposerMenus();
+      const gfi = $("#composer-generic-file");
+      if (gfi) gfi.click();
+      break;
+    }
     case "start-interview":
       startInterview();
       break;
@@ -12188,13 +12709,20 @@ document.addEventListener("click", (e) => {
       const bot = selectedBot();
       const atts = getAttachments(bot.id);
       const att = atts[parseInt(el.dataset.index, 10)];
-      if (att) openDrawStudio({ imageSrc: att.url });
+      if (att && att.url) openDrawStudio({ imageSrc: att.url });
       break;
     }
     case "remove-attachment": {
       const bot = selectedBot();
       const atts = getAttachments(bot.id);
-      atts.splice(parseInt(el.dataset.index, 10), 1);
+      const removed = atts.splice(parseInt(el.dataset.index, 10), 1)[0];
+      if (removed && removed.xhr) {
+        try {
+          removed.xhr.abort();
+        } catch {
+          /* ignored */
+        }
+      }
       updateComposerAttachments(bot);
       break;
     }

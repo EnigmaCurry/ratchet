@@ -1228,3 +1228,221 @@ func TestToolShowFile(t *testing.T) {
 		t.Fatalf("unexpected range payload: %+v", p)
 	}
 }
+
+func TestViewImageToolAndReadFileImageAutoRoute(t *testing.T) {
+	// Minimal valid PNG signature (plus a few trailing bytes) so both the
+	// extension check and http.DetectContentType recognize it.
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R'}
+
+	runImageTurn := func(t *testing.T, toolName, toolArgs string) {
+		t.Helper()
+		env, ctx := newTestEnv(t)
+		pod := env.addPod("pod-img", "img")
+		bot := model.Bot{ID: "bot-img", PodID: pod.ID, Name: "img", DisplayName: "Img", Model: "text-v1", VisionModel: "vision-v1", SystemPrompt: "You are img."}
+		if _, err := env.store.CreateBot(context.Background(), bot); err != nil {
+			t.Fatalf("CreateBot: %v", err)
+		}
+
+		env.sandbox.mu.Lock()
+		env.sandbox.writtenFiles["/workspace/diagrams/arch.png"] = string(pngBytes)
+		env.sandbox.mu.Unlock()
+
+		env.llm.byModel["text-v1"] = []model.ChatResponse{
+			{ToolCalls: []model.ToolCall{toolCall(toolName, toolArgs)}},
+		}
+		env.llm.byModel["vision-v1"] = []model.ChatResponse{
+			{Content: "The image shows a diagram."},
+		}
+
+		if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "What is in /workspace/diagrams/arch.png?"); err != nil {
+			t.Fatalf("SendUserMessage: %v", err)
+		}
+		waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "two LLM steps")
+
+		reqs := env.llm.requestsFor("vision-v1")
+		if len(reqs) != 1 {
+			t.Fatalf("expected 1 vision-model request, got %d", len(reqs))
+		}
+		if reqs[0].Model != "vision-v1" {
+			t.Fatalf("second request model = %q, want vision-v1", reqs[0].Model)
+		}
+
+		var foundBridge, foundImage bool
+		for _, m := range reqs[0].Messages {
+			if m.Role == "assistant" && m.Content == "Loaded image from workspace for visual inspection." {
+				foundBridge = true
+			}
+			if m.Role == "user" && strings.HasPrefix(m.Content, "[Workspace image(s) loaded via view_image:") {
+				if len(m.ImageURLs) == 1 && strings.HasPrefix(m.ImageURLs[0], "data:image/png;base64,") {
+					foundImage = true
+				}
+			}
+		}
+		if !foundBridge {
+			t.Error("missing assistant bridge message")
+		}
+		if !foundImage {
+			t.Error("missing multimodal user message with image data URL")
+		}
+
+		// Persisted SQLite messages: only the user prompt, assistant tool call,
+		// compact tool_result, and final assistant reply — no base64 leak and no
+		// synthetic persisted user messages.
+		msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+		var roles []string
+		for _, m := range msgs {
+			roles = append(roles, m.Role)
+			if strings.Contains(m.Content, "base64,") {
+				t.Fatalf("persisted message seq=%d role=%q leaked base64: %q", m.Seq, m.Role, m.Content)
+			}
+			if strings.Contains(m.Content, "[Workspace image(s) loaded via view_image") {
+				t.Fatalf("synthetic user message persisted to SQLite: %q", m.Content)
+			}
+		}
+		wantRoles := "user,assistant,tool,assistant"
+		if strings.Join(roles, ",") != wantRoles {
+			t.Fatalf("persisted roles = %q, want %q", strings.Join(roles, ","), wantRoles)
+		}
+	}
+
+	t.Run("view_image_tool", func(t *testing.T) {
+		runImageTurn(t, "view_image", `{"path":"/workspace/diagrams/arch.png"}`)
+	})
+	t.Run("read_file_auto_route", func(t *testing.T) {
+		runImageTurn(t, "read_file", `{"path":"/workspace/diagrams/arch.png"}`)
+	})
+
+	t.Run("non_image_rejection", func(t *testing.T) {
+		env, _ := newTestEnv(t)
+		pod := env.addPod("pod-img", "img")
+		bot := model.Bot{ID: "bot-img2", PodID: pod.ID, Name: "img2", DisplayName: "Img2", Model: "m", DefaultCwd: "/workspace"}
+		if _, err := env.store.CreateBot(context.Background(), bot); err != nil {
+			t.Fatalf("CreateBot: %v", err)
+		}
+		env.sandbox.mu.Lock()
+		env.sandbox.writtenFiles["/workspace/notes.txt"] = "hello world"
+		env.sandbox.mu.Unlock()
+		tc := &toolCtx{engine: env.engine, ctx: context.Background(), pod: pod, bot: bot, chainID: "c", hop: 0}
+		_, err := env.engine.dispatchTool(tc, "view_image", map[string]any{"path": "/workspace/notes.txt"})
+		if err == nil {
+			t.Fatal("expected error for non-image file")
+		}
+		if !strings.Contains(err.Error(), "not a supported raster image") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+type fakeImageGen struct {
+	lastReq model.ImageGenRequest
+	result  model.ImageGenResult
+	err     error
+}
+
+func (f *fakeImageGen) Generate(ctx context.Context, req model.ImageGenRequest) (model.ImageGenResult, error) {
+	f.lastReq = req
+	return f.result, f.err
+}
+
+func TestGenerateImageToolAndGoldeneyeAvatarApply(t *testing.T) {
+	env, ctx := newTestEnv(t)
+
+	pod := model.Pod{ID: "pod-1", Slug: "p1", DisplayName: "p1", CreatedBy: "user@example.com"}
+	if _, err := env.store.CreatePod(ctx, pod); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot := env.addBot("bot-1", "pod-1", "worker")
+
+	fig := &fakeImageGen{result: model.ImageGenResult{Data: []byte("PNG-BYTES"), MIME: "image/png"}}
+	env.engine.deps.ImageGen = fig
+	if err := env.store.UpsertUserSettings(ctx, model.UserSettings{
+		User:         "user@example.com",
+		ImageBaseURL: "http://img:8080/v1",
+		ImageAPIKey:  "sk-test",
+		ImageModel:   "gpt-image-1",
+	}); err != nil {
+		t.Fatalf("UpsertUserSettings: %v", err)
+	}
+
+	sub, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "chain-1", hop: 0}
+	args := map[string]any{
+		"prompt":               "a green alien with antennae",
+		"goldeneye_uv_texture": true,
+		"apply_to_my_avatar":   true,
+	}
+	out, err := env.engine.toolGenerateImage(tc, args)
+	if err != nil {
+		t.Fatalf("toolGenerateImage: %v", err)
+	}
+	if !strings.Contains(out, "Goldeneye avatar texture") {
+		t.Fatalf("unexpected output: %q", out)
+	}
+
+	// The generated bytes landed under /workspace.
+	found := false
+	for p := range env.sandbox.writtenFiles {
+		if strings.HasPrefix(p, "/workspace/images/gen-") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("generated image not written: %+v", env.sandbox.writtenFiles)
+	}
+
+	// Prompt was wrapped with the UV atlas contract and size forced to 1024.
+	if !strings.Contains(fig.lastReq.Prompt, "GOLDENEYE_UV_V1") {
+		t.Fatalf("prompt not wrapped: %q", fig.lastReq.Prompt)
+	}
+	if fig.lastReq.Size != "1024x1024" {
+		t.Fatalf("size = %q", fig.lastReq.Size)
+	}
+
+	// Bot switched to goldeneye and got a texture URL in avatar_config.
+	got, err := env.store.GetBot(ctx, "bot-1")
+	if err != nil {
+		t.Fatalf("GetBot: %v", err)
+	}
+	if got.AvatarHead != model.AvatarHeadGoldeneye {
+		t.Fatalf("avatar_head = %q", got.AvatarHead)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(got.AvatarConfig), &cfg); err != nil {
+		t.Fatalf("avatar_config invalid JSON: %v (%q)", err, got.AvatarConfig)
+	}
+	if texture, _ := cfg["texture"].(string); !strings.Contains(texture, "/api/pods/") {
+		t.Fatalf("texture = %v", cfg["texture"])
+	}
+
+	// A bot_updated SSE event was broadcast.
+	sawBotUpdated := false
+loop:
+	for {
+		select {
+		case ev := <-sub:
+			if ev.Type == "bot_updated" && ev.BotID == "bot-1" {
+				sawBotUpdated = true
+			}
+		case <-time.After(20 * time.Millisecond):
+			break loop
+		}
+	}
+	if !sawBotUpdated {
+		t.Fatalf("expected bot_updated SSE event")
+	}
+
+	// An unconfigured account errors cleanly.
+	env2, ctx2 := newTestEnv(t)
+	pod2 := model.Pod{ID: "pod-2", Slug: "p2", DisplayName: "p2", CreatedBy: "nobody@example.com"}
+	if _, err := env2.store.CreatePod(ctx2, pod2); err != nil {
+		t.Fatalf("CreatePod2: %v", err)
+	}
+	bot2 := env2.addBot("bot-2", "pod-2", "worker2")
+	env2.engine.deps.ImageGen = &fakeImageGen{}
+	tc2 := &toolCtx{engine: env2.engine, ctx: ctx2, pod: pod2, bot: bot2, chainID: "chain-2", hop: 0}
+	if _, err := env2.engine.toolGenerateImage(tc2, map[string]any{"prompt": "x"}); err == nil || !strings.Contains(err.Error(), "not configured") {
+		t.Fatalf("expected not-configured error, got %v", err)
+	}
+}

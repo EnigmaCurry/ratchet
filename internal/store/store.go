@@ -229,6 +229,7 @@ func (s *SQLiteStore) migrate() error {
 		{"bots.tts_enabled", `ALTER TABLE bots ADD COLUMN tts_enabled INTEGER NOT NULL DEFAULT 0`},
 		{"bots.tts_voice", `ALTER TABLE bots ADD COLUMN tts_voice TEXT NOT NULL DEFAULT ''`},
 		{"bots.avatar_head", `ALTER TABLE bots ADD COLUMN avatar_head TEXT NOT NULL DEFAULT ''`},
+		{"bots.avatar_config", `ALTER TABLE bots ADD COLUMN avatar_config TEXT NOT NULL DEFAULT ''`},
 	} {
 		if _, err := s.db.Exec(alter.sql); err != nil {
 			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
