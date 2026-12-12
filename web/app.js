@@ -1,3 +1,5 @@
+import { avatarTV, resolveBotChannel } from "/avatar.js";
+
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
 // It talks to the control-plane REST/SSE API described in internal/model/api.go
@@ -50,10 +52,17 @@ function b64decode(str) {
   return decodeURIComponent(escape(atob(String(str ?? ""))));
 }
 
-const LOGO_SVG = `
-<svg class="logo-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-  <circle cx="12" cy="12" r="4.4" stroke="#4f9cf9" stroke-width="2"/>
-  <path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M18.7 5.3l-1.8 1.8M7.1 16.9l-1.8 1.8" stroke="#4f9cf9" stroke-width="2" stroke-linecap="round"/>
+const PANEL_LEFT_OPEN_SVG = `
+<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <rect x="3" y="3" width="18" height="18" rx="2"/>
+  <line x1="9" y1="3" x2="9" y2="21"/>
+  <path d="M13 9l3 3-3 3"/>
+</svg>`;
+const PANEL_LEFT_CLOSE_SVG = `
+<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <rect x="3" y="3" width="18" height="18" rx="2"/>
+  <line x1="9" y1="3" x2="9" y2="21"/>
+  <path d="M14 9l-3 3 3 3"/>
 </svg>`;
 
 const DRAW_COLORS = ["#f8fafc", "#4f9cf9", "#39c5cf", "#7ee787", "#e3b341", "#f85149", "#b488f9"];
@@ -116,12 +125,16 @@ function workspaceBreakpoint() {
 function syncResponsiveWorkspaceMode() {
   const breakpoint = workspaceBreakpoint();
   if (lastWorkspaceBreakpoint === breakpoint) return;
-  const wasSideBySide = lastWorkspaceBreakpoint === "wide" || lastWorkspaceBreakpoint === "medium";
+  const prevBreakpoint = lastWorkspaceBreakpoint;
+  const wasSideBySide = prevBreakpoint === "wide" || prevBreakpoint === "medium";
   lastWorkspaceBreakpoint = breakpoint;
   // When crossing from side-by-side down into single-pane mode, hide the
   // file browser so the chat log stays visible and unsquashed.
   if ((breakpoint === "narrow" || breakpoint === "phone") && wasSideBySide) {
     state.mobileActivePane = "chat";
+  }
+  if ((prevBreakpoint === "phone") !== (breakpoint === "phone")) {
+    renderHeader();
   }
   applyWorkspaceLayout();
   syncWorkspacePane();
@@ -957,8 +970,7 @@ function renderHeader() {
   const vaultReady = Boolean(me && me.has_unlock_factors);
   const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
   $("#header").innerHTML = `
-    <button class="icon-btn sidebar-toggle" data-action="toggle-sidebar" title="Toggle sidebar (Ctrl+B)">${sidebarCollapsed() ? "☰" : "«"}</button>
-    <a class="logo" href="/">${LOGO_SVG}<span>Ratchet</span></a>
+    ${sidebarCollapsed() || window.innerWidth <= 640 ? `<button class="icon-btn sidebar-toggle" data-action="toggle-sidebar" title="${sidebarCollapsed() ? "Show sidebar (Ctrl+B)" : "Hide sidebar (Ctrl+B)"}" aria-label="${sidebarCollapsed() ? "Show sidebar" : "Hide sidebar"}">${PANEL_LEFT_OPEN_SVG}</button>` : ""}
     <div class="header-spacer"></div>
     <button class="btn ghost small" data-action="open-security" title="Zero-Knowledge Vault Security (WebAuthn PRF Hardware Keys &amp; Offline Recovery Key)">${vaultReady ? "🔑" : "🛡"} Security</button>
     <button class="btn ghost small" data-action="global-skills">Skills</button>
@@ -978,6 +990,9 @@ function setSidebarCollapsed(v) {
   document.body.classList.toggle("sidebar-collapsed", v);
   renderHeader();
   if (lastWorkspaceBreakpoint !== null) syncResponsiveWorkspaceMode();
+  if (window.avatarTV) window.avatarTV.setVisible(!v && !document.hidden);
+  applyWorkspaceSplit();
+  requestAnimationFrame(fitActiveTerminal);
 }
 function toggleSidebar() {
   setSidebarCollapsed(!sidebarCollapsed());
@@ -1200,13 +1215,83 @@ function renderPodSection(pod) {
 
 function renderSidebar() {
   const pods = state.pods;
-  $("#sidebar").innerHTML = `
+  $("#sidebar-pods-slot").innerHTML = `
     <div class="sidebar-head">
       <span class="title">Pods</span>
       <button class="btn ghost small" data-action="new-pod">+ New Pod</button>
     </div>
     ${pods.map(renderPodSection).join("") || `<div class="muted small" style="padding:10px 14px">No Pods yet — create one to begin.</div>`}
   `;
+  syncAvatarTVMeta();
+}
+
+function allBots() {
+  return state.pods.flatMap((p) => p.bots || []);
+}
+
+// Refresh the TV lower-third text/attributes only — never recreate the canvas.
+function syncAvatarTVMeta() {
+  const tv = window.avatarTV;
+  if (!tv) return;
+  const all = allBots();
+  const sel = selectedBot();
+  const selPod = sel ? findPodForBot(sel.id) : null;
+  const lockedSel = Boolean(selPod && isPodLocked(selPod));
+  const sp = ttsPlayer.speaking && ttsPlayer.current;
+  let label = "STANDBY";
+  let channelNum = 1;
+  let headId = "wirehead-facet";
+  let botId = "";
+  let podId = "";
+  let isPreview = false;
+  if (sp) {
+    isPreview = sp.kind === "preview";
+    if (isPreview) {
+      label = `Preview · ${sp.voice || "default"}`;
+    } else {
+      const bot = findBot(sp.botId);
+      if (bot) {
+        const ch = resolveBotChannel(bot, all);
+        channelNum = ch.channelNum;
+        headId = ch.headId;
+        label = bot.display_name || bot.name || sp.botName;
+        botId = bot.id;
+        podId = bot.pod_id;
+      } else {
+        label = sp.botName || "Bot";
+      }
+    }
+  } else if (sel && !lockedSel) {
+    const ch = resolveBotChannel(sel, all);
+    channelNum = ch.channelNum;
+    headId = ch.headId;
+    label = sel.display_name || sel.name;
+    botId = sel.id;
+    podId = sel.pod_id;
+  }
+  tv.syncMeta({
+    speaking: Boolean(sp),
+    queueDepth: sp ? ttsPlayer.queue.length : 0,
+    botId,
+    podId,
+    label,
+    channelNum,
+    headId,
+    isPreview,
+    jumpable: Boolean(sp && !isPreview && botId && botId !== state.selectedBotId),
+  });
+}
+
+function mountAvatarTV() {
+  if (!window.avatarTV) return;
+  try {
+    window.avatarTV.mount($("#sidebar-tv-slot"));
+    window.avatarTV.setSampleSpeech(sampleSpeech);
+    window.avatarTV.setSidebarCollapsedCb(sidebarCollapsed);
+    syncAvatarTVMeta();
+  } catch {
+    /* the TV degrades gracefully */
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,6 +1508,12 @@ const ttsPlayer = {
   activeSources: new Set(),
   abortController: null,
   unlockResolvers: [],
+  analyser: null, // shared AnalyserNode for real-time lip-sync
+  analyserCtx: null, // AudioContext the analyser was created against
+  analyserTimeBuf: null,
+  analyserFreqBuf: null,
+  analyserSeenSignal: 0, // 1 once a real RMS signal has been observed this turn
+  speakingSince: 0, // epoch ms when the current item started speaking
 };
 
 const ttsAutoSpokenSet = new Set(); // "botId:seq" already auto-spoken (SSE dedupe)
@@ -1540,6 +1631,73 @@ function updateTtsSpeakingPill() {
     host.dataset.action = "";
     host.innerHTML = "";
   }
+  syncAvatarTVMeta();
+}
+
+// Lazily create (or recreate, if the AudioContext changed) the shared analyser
+// used for real-time lip-sync, and wire it through to the destination so the
+// audible output is unchanged.
+function getTtsOutputNode(ctx) {
+  if (ttsPlayer.analyserCtx !== ctx || !ttsPlayer.analyser) {
+    const an = ctx.createAnalyser();
+    an.fftSize = 512;
+    an.smoothingTimeConstant = 0.42;
+    an.connect(ctx.destination);
+    ttsPlayer.analyserCtx = ctx;
+    ttsPlayer.analyser = an;
+    ttsPlayer.analyserTimeBuf = new Uint8Array(an.fftSize);
+    ttsPlayer.analyserFreqBuf = new Uint8Array(an.frequencyBinCount);
+  }
+  return ttsPlayer.analyser;
+}
+
+// Live speech sampler consumed by avatarTV's render loop at 20 FPS. Returns
+// null when idle; otherwise a snapshot of the current utterance's audio state.
+function sampleSpeech() {
+  if (!ttsPlayer.speaking || !ttsPlayer.current) return null;
+  const item = ttsPlayer.current;
+  const sp = {
+    speaking: true,
+    hasActiveAudio: ttsPlayer.activeSources.size > 0,
+    rms: 0,
+    lowBand: 0,
+    highBand: 0,
+    botId: item.botId || "",
+    podId: item.podId || "",
+    botName: ttsPlayer.currentLabel || item.botName || item.label || "Bot",
+    kind: item.kind || "direct",
+    text: ttsPlayer.currentSummary || item.summary || item.text || "",
+    queueDepth: ttsPlayer.queue.length,
+    analyserDead: false,
+  };
+  if (ttsPlayer.activeSources.size > 0 && ttsPlayer.analyser && ttsPlayer.analyserTimeBuf && ttsPlayer.analyserFreqBuf) {
+    const an = ttsPlayer.analyser;
+    const timeBuf = ttsPlayer.analyserTimeBuf;
+    const freqBuf = ttsPlayer.analyserFreqBuf;
+    an.getByteTimeDomainData(timeBuf);
+    an.getByteFrequencyData(freqBuf);
+    let sum = 0;
+    for (let i = 0; i < timeBuf.length; i++) {
+      const v = (timeBuf[i] - 128) / 128;
+      sum += v * v;
+    }
+    const rms = Math.sqrt(sum / timeBuf.length);
+    sp.rms = rms;
+    const sr = ttsPlayer.ctx ? ttsPlayer.ctx.sampleRate : 48000;
+    const binW = sr / an.fftSize;
+    const lowLo = Math.floor(200 / binW);
+    const lowHi = Math.ceil(750 / binW);
+    const hiLo = Math.floor(1200 / binW);
+    const hiHi = Math.ceil(3400 / binW);
+    let low = 0, high = 0;
+    for (let i = lowLo; i <= lowHi && i < freqBuf.length; i++) low += freqBuf[i];
+    for (let i = hiLo; i <= hiHi && i < freqBuf.length; i++) high += freqBuf[i];
+    sp.lowBand = low;
+    sp.highBand = high;
+    if (rms > 0.011) ttsPlayer.analyserSeenSignal = 1;
+    sp.analyserDead = !ttsPlayer.analyserSeenSignal && Date.now() - (ttsPlayer.speakingSince || Date.now()) > 500;
+  }
+  return sp;
 }
 
 // Streams raw 16-bit signed LE mono PCM (24 kHz) into scheduled, gapless
@@ -1609,7 +1767,7 @@ async function streamPcmChunks(resp, controller) {
           audioBuf.getChannelData(0).set(floats);
           const src = ctx.createBufferSource();
           src.buffer = audioBuf;
-          src.connect(ctx.destination);
+          src.connect(getTtsOutputNode(ctx));
           const startAt = Math.max(ctx.currentTime + 0.025, nextStartTime);
           src.start(startAt);
           nextStartTime = startAt + audioBuf.duration;
@@ -1690,6 +1848,8 @@ async function ttsPump() {
       ttsPlayer.speaking = true;
       ttsPlayer.currentLabel = item.botName || item.label || "";
       ttsPlayer.currentSummary = item.summary || item.text || "";
+      ttsPlayer.speakingSince = Date.now();
+      ttsPlayer.analyserSeenSignal = 0;
       updateTtsSpeakingPill();
       try {
         await playTtsItem(item);
@@ -2553,7 +2713,7 @@ function pauseBanner() {
 }
 
 function emptyState() {
-  return `<div class="empty"><div class="big">⚙</div><div>Select a bot, or create a Pod and a bot to get started.</div></div>`;
+  return `<div class="empty"><div class="big">▸_</div><div>Select a bot, or create a Pod and a bot to get started.</div></div>`;
 }
 
 // Mount the full thread skeleton with stable regions. Called only when the
@@ -11735,6 +11895,7 @@ async function init() {
   state.workspaceSplitPx = workspaceSplitPxInitial();
   lastWorkspaceBreakpoint = workspaceBreakpoint();
   state.mobileActivePane = "chat";
+  mountAvatarTV();
   window.addEventListener("resize", syncResponsiveWorkspaceMode);
   setupWorkspaceResizer();
   configureMarkdown();

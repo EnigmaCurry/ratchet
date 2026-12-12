@@ -14,12 +14,17 @@
 </head>
 <body>
   <div id="app" class="app">
-    <header id="header" class="header"></header>
-    <div class="shell">
-      <aside id="sidebar" class="sidebar"></aside>
-      <main id="main" class="main"></main>
-      <div id="workspace-resizer" class="ws-resizer" title="Drag to resize panel (double-click to reset default width)" hidden></div>
-      <aside id="workspace-pane" class="workspace-pane" hidden></aside>
+    <aside id="sidebar" class="sidebar">
+      <div id="sidebar-tv-slot" class="sidebar-tv-slot"></div>
+      <div id="sidebar-pods-slot" class="sidebar-pods-slot"></div>
+    </aside>
+    <div class="app-main-col">
+      <header id="header" class="header"></header>
+      <div class="shell">
+        <main id="main" class="main"></main>
+        <div id="workspace-resizer" class="ws-resizer" title="Drag to resize panel (double-click to reset default width)" hidden></div>
+        <aside id="workspace-pane" class="workspace-pane" hidden></aside>
+      </div>
     </div>
   </div>
   <div id="modal-root"></div>
