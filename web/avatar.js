@@ -850,10 +850,31 @@ function tracePts(headGeo, pts) {
 }
 
 // ---------------------------------------------------------------------------
-// Shaders (GLSL ES 1.00 — valid in both WebGL2 and WebGL1)
+// Shaders (ESSL 3.00 `#version 300 es` on WebGL2; ESSL 1.00 + derivatives on WebGL1)
 // ---------------------------------------------------------------------------
 
 const DERIV_EXT = "#extension GL_OES_standard_derivatives : enable\n";
+
+function toGLSL300VS(src) {
+  return (
+    "#version 300 es\n" +
+    src
+      .trimStart()
+      .replace(/\battribute\b/g, "in")
+      .replace(/\bvarying\b/g, "out")
+  );
+}
+
+function toGLSL300FS(src) {
+  return (
+    "#version 300 es\n" +
+    src
+      .trimStart()
+      .replace("precision highp float;", "precision highp float;\nout vec4 fragColor;")
+      .replace(/\bvarying\b/g, "in")
+      .replace(/\bgl_FragColor\b/g, "fragColor")
+  );
+}
 
 const wireVS = `
 precision highp float;
@@ -898,7 +919,8 @@ void main(){
   vB = bary;
   vE = aEdge;
   if (uJaw > 0.5) {
-    float m = exp(-(q.x*q.x)/0.09 - pow((q.y + 0.55)/0.14, 2.0)) * smoothstep(0.3, 0.6, q.z);
+    float dyJaw = (q.y + 0.55) / 0.14;
+    float m = exp(-(q.x*q.x)/0.09 - dyJaw*dyJaw) * smoothstep(0.3, 0.6, q.z);
     q.x *= 1.0 + (0.14*uWide - 0.22*uRound) * m;
     q.y += uSmile * 0.09 * smoothstep(0.06, 0.26, abs(position.x)) * m;
     float a = uOpen * 0.2 * aJaw;
@@ -954,14 +976,15 @@ const vec3 GREEN = vec3(0.3, 1.0, 0.69);
 void main(){
   if (uOutline > 0.5) { gl_FragColor = vec4(uLine, 1.0); return; }
   bool flat_ = uFlat > 0.5;
-  vec3 n = flat_ ? normalize(cross(dFdx(vV), dFdy(vV))) : normalize(vN);
+  vec3 cr = cross(dFdx(vV), dFdy(vV));
+  vec3 n = flat_ ? (dot(cr, cr) > 1e-12 ? normalize(cr) : normalize(vN)) : normalize(vN);
   vec3 V = normalize(-vV);
   vec3 L = normalize(vec3(-0.42, 0.55, 0.72));
   float k = smoothstep(-0.25, 0.9, dot(n, L)) * mix(0.3, 1.0, vSh) * (flat_ ? 0.5 + 0.5 * vAO : 0.3 + 0.7 * vAO);
   k *= mix(0.4, 1.0, smoothstep(-2.0, -1.15, vWy));
   float q = flat_ ? (k < 0.1 ? 0.0 : k < 0.36 ? 1.0 : k < 0.74 ? 2.0 : 3.0) : (k < 0.09 ? 0.0 : k < 0.4 ? 1.0 : k < 0.9 ? 2.0 : 3.0);
   vec3 col = q < 0.5 ? NAVY : q < 1.5 ? INDIGO : q < 2.5 ? VIOLET : LILAC;
-  float rim = pow(1.0 - max(dot(n, V), 0.0), 2.5) * smoothstep(-0.3, 0.7, dot(n, normalize(vec3(0.85, 0.15, -0.2))));
+  float rim = pow(max(1.0 - max(dot(n, V), 0.0), 0.0), 2.5) * smoothstep(-0.3, 0.7, dot(n, normalize(vec3(0.85, 0.15, -0.2))));
   if (rim > 0.42) col = q < 1.5 ? DEEP : TEAL;
   if (flat_ && uRes > 64.0) {
     vec3 hit = step(vB / max(fwidth(vB), vec3(1e-4)), vec3(1.0)) * vE;
@@ -972,10 +995,12 @@ void main(){
   }
   if (uJaw > 0.5 && vO.z > 0.3) {
     float ax = abs(vO.x);
-    float su = sign(vO.x);
+    float su = vO.x >= 0.0 ? 1.0 : -1.0;
     float dy = vO.y - (-0.551);
-    float l1 = 1.0 - pow(ax / 0.25, 2.0);
-    float l2 = 1.0 - pow(ax / 0.2, 2.0);
+    float lx1 = ax / 0.25;
+    float lx2 = ax / 0.2;
+    float l1 = 1.0 - lx1 * lx1;
+    float l2 = 1.0 - lx2 * lx2;
     if (dy > 0.0 && dy < 0.06 * l1) col = q < 1.5 ? vec3(0.27, 0.12, 0.42) : vec3(0.44, 0.2, 0.6);
     if (dy <= 0.0 && dy > -0.075 * l2) col = q < 1.5 ? vec3(0.4, 0.2, 0.56) : vec3(0.68, 0.4, 0.84);
     if (abs(dy) < 0.013 && ax < 0.25) col = INK;
@@ -988,13 +1013,14 @@ void main(){
       }
       if (length(vec2(ax - 0.065, vO.y + 0.405)) < 0.024) col = NAVY;
     }
-    float by = 0.205 + 0.03 * uBrow - 0.055 * pow((ax - 0.33) / 0.2, 2.0);
+    float bx = (ax - 0.33) / 0.2;
+    float by = 0.205 + 0.03 * uBrow - 0.055 * bx * bx;
     float bw = flat_ ? max(fwidth(vO.y) * 0.55, 0.012) : mix(0.03, 0.014, smoothstep(0.1, 0.52, ax));
     if (ax > 0.1 && ax < 0.52 && abs(vO.y - by) < bw) col = flat_ ? GREEN : INK;
     vec2 e = vec2(ax - 0.29, vO.y - (-0.01));
     float u = e.x / 0.165;
     if (abs(u) < 1.0 && abs(e.y) < 0.16) {
-      float kk = 1.0 - u * u;
+      float kk = max(1.0 - u * u, 0.0);
       float lo = 0.012 * u - 0.05 * kk;
       float up = mix(0.012 * u + 0.072 * pow(kk, 0.75), lo, uBlink);
       float px = fwidth(e.y);
@@ -1016,7 +1042,7 @@ void main(){
 const backdropVS = `
 precision highp float;
 attribute vec2 position;
-void main(){ gl_Position = vec4(position.xy, 1.0, 1.0); }`;
+void main(){ gl_Position = vec4(position.xy, 0.0, 1.0); }`;
 
 const backdropFS = `
 precision highp float;
@@ -1251,6 +1277,7 @@ function linkProgram(gl, vsSrc, fsSrc) {
   const p = gl.createProgram();
   gl.attachShader(p, compileShader(gl, gl.VERTEX_SHADER, vsSrc));
   gl.attachShader(p, compileShader(gl, gl.FRAGMENT_SHADER, fsSrc));
+  gl.bindAttribLocation(p, 0, "position");
   gl.linkProgram(p);
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
     const info = gl.getProgramInfoLog(p);
@@ -1272,18 +1299,24 @@ class WebGLRenderer {
     this.shadedU = {};
     this.unlitU = {};
     this.backdropU = {};
+    this.onBakeDone = null;
     this.initGL();
   }
 
   initGL() {
     const gl = this.gl;
-    if (!this.isGL2 && !gl.getExtension("OES_standard_derivatives")) {
-      throw new Error("OES_standard_derivatives unavailable");
+    if (this.isGL2) {
+      this.shadedProg = linkProgram(gl, toGLSL300VS(wireVS), toGLSL300FS(wireFS));
+      this.backdropProg = linkProgram(gl, toGLSL300VS(backdropVS), toGLSL300FS(backdropFS));
+      this.unlitProg = linkProgram(gl, toGLSL300VS(unlitVS), toGLSL300FS(unlitFS));
+    } else {
+      if (!gl.getExtension("OES_standard_derivatives")) {
+        throw new Error("OES_standard_derivatives unavailable");
+      }
+      this.shadedProg = linkProgram(gl, wireVS, DERIV_EXT + wireFS);
+      this.backdropProg = linkProgram(gl, backdropVS, DERIV_EXT + backdropFS);
+      this.unlitProg = linkProgram(gl, unlitVS, unlitFS);
     }
-    const deriv = this.isGL2 ? "" : DERIV_EXT;
-    this.shadedProg = linkProgram(gl, wireVS, deriv + wireFS);
-    this.backdropProg = linkProgram(gl, backdropVS, deriv + backdropFS);
-    this.unlitProg = linkProgram(gl, unlitVS, unlitFS);
 
     const u = this.shadedProg;
     this.shadedU = {
@@ -1345,6 +1378,7 @@ class WebGLRenderer {
         try {
           bakeRig(rig);
           this.refreshRig(headId);
+          if (typeof this.onBakeDone === "function") this.onBakeDone();
         } catch {
           /* bake failure only means flat lighting — non-fatal */
         } finally {
@@ -1612,15 +1646,9 @@ function viseme(ch) {
 }
 
 // ---------------------------------------------------------------------------
-// The avatarTV stage
+// The avatarTV stage (always docked in the top-left corner: big when the
+// sidebar is open, small mini-TV when the sidebar is closed; click toggles).
 // ---------------------------------------------------------------------------
-
-const CLOSE_ICON = `
-<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <rect x="3" y="3" width="18" height="18" rx="2"/>
-  <line x1="9" y1="3" x2="9" y2="21"/>
-  <path d="M14 9l-3 3 3 3"/>
-</svg>`;
 
 let mounted = false;
 let tvEl = null;
@@ -1661,8 +1689,10 @@ let fallbackViseme = { key: "", pos: 0, text: "" };
 const reduce = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 const snap = (v, q) => Math.round(v / q) * q;
 
+// The TV set stays visible in the top-left corner in both expanded (big) and
+// collapsed (mini) states; pause only when explicitly hidden or tab-hidden.
 function isVisible() {
-  return visibleFlag && !document.hidden && !(typeof sidebarCb === "function" && sidebarCb());
+  return visibleFlag && (typeof document === "undefined" || !document.hidden);
 }
 
 function start() {
@@ -1840,32 +1870,117 @@ function frame(now) {
   }
 }
 
-function createRenderer() {
-  const canvas = document.createElement("canvas");
-  canvas.width = RES;
-  canvas.height = RES;
-  canvas.className = "avatar-tv-canvas";
-  screenEl.appendChild(canvas);
-
-  const attrs = { antialias: false, alpha: false, powerPreference: "low-power", preserveDrawingBuffer: false };
-  let gl = null;
+function paintCurrentState() {
+  if (!renderer) return;
+  const blinkU = blink > 0 ? 1 : 0;
+  const gazeX = clamp(snap(look.x * 1.4 - rot.y * 3, 0.5), -1, 1);
+  const gazeY = clamp(snap(look.y + rot.x * 4, 0.5), -1, 1);
+  const lv = 0.6 + 0.4 * Math.round(0.5 + 0.5 * Math.sin(t * 2));
+  const amber = [lv, 0.77 * lv, 0.19 * lv];
+  const R9 = mat3FromEulerXYZ(rot.x, rot.y, rot.z);
+  const MHead = makePivotModel(R9, PIVOT.x, PIVOT.y, PIVOT.z);
   try {
-    gl = canvas.getContext("webgl2", attrs) || canvas.getContext("webgl", attrs);
+    renderer.render({
+      t,
+      open: S.open,
+      wide: S.wide,
+      round: S.round,
+      smile: 0.7 - 0.3 * S.round,
+      blink: blinkU,
+      brow: S.brow > 0.4 ? 1 : 0,
+      gazeX,
+      gazeY,
+      R9,
+      MHead,
+      amber,
+      headId: currentHeadId,
+    });
   } catch {
-    gl = null;
+    /* ignore transient GL error */
   }
-  if (gl) {
-    const isGL2 = typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext;
+}
+
+function makeAvatarCanvas() {
+  const c = document.createElement("canvas");
+  c.width = RES;
+  c.height = RES;
+  c.className = "avatar-tv-canvas";
+  return c;
+}
+
+function createRenderer() {
+  const attrs = {
+    antialias: false,
+    alpha: false,
+    depth: true,
+    stencil: false,
+    powerPreference: "low-power",
+    preserveDrawingBuffer: false,
+  };
+  let canvas = null;
+
+  // Tier 1: WebGL2 (#version 300 es) on a fresh canvas.
+  {
+    const c = makeAvatarCanvas();
+    let gl2 = null;
     try {
-      renderer = new WebGLRenderer(canvas, gl, isGL2);
+      gl2 = c.getContext("webgl2", attrs);
     } catch {
-      gl = null;
-      renderer = null;
+      gl2 = null;
+    }
+    if (gl2) {
+      const isGL2 =
+        typeof WebGL2RenderingContext !== "undefined"
+          ? gl2 instanceof WebGL2RenderingContext
+          : true;
+      try {
+        renderer = new WebGLRenderer(c, gl2, isGL2);
+        canvas = c;
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) {
+          console.warn("[avatarTV] WebGL2 init failed, falling back to WebGL1:", err);
+        }
+        renderer = null;
+      }
     }
   }
+
+  // Tier 2: WebGL1 (ESSL 1.00 + OES_standard_derivatives) on a fresh canvas.
   if (!renderer) {
+    const c = makeAvatarCanvas();
+    let gl1 = null;
+    try {
+      gl1 = c.getContext("webgl", attrs) || c.getContext("experimental-webgl", attrs);
+    } catch {
+      gl1 = null;
+    }
+    if (gl1) {
+      try {
+        renderer = new WebGLRenderer(c, gl1, false);
+        canvas = c;
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) {
+          console.warn("[avatarTV] WebGL1 init failed, falling back to 2D canvas:", err);
+        }
+        renderer = null;
+      }
+    }
+  }
+
+  // Tier 3: 2D canvas fallback on a fresh canvas (never poisoned by getContext("webgl*")).
+  if (!renderer) {
+    canvas = makeAvatarCanvas();
     renderer = new Canvas2DRenderer(canvas);
   }
+
+  if (renderer instanceof WebGLRenderer) {
+    renderer.onBakeDone = () => {
+      if (isVisible()) paintCurrentState();
+    };
+  }
+
+  screenEl.innerHTML = "";
+  screenEl.appendChild(canvas);
 
   // Clean context-loss handling so a GPU reset never breaks the UI.
   canvas.addEventListener("webglcontextlost", (e) => {
@@ -1875,6 +1990,7 @@ function createRenderer() {
   canvas.addEventListener("webglcontextrestored", () => {
     try {
       if (renderer instanceof WebGLRenderer) renderer.initGL();
+      paintCurrentState();
       start();
     } catch {
       /* no-op */
@@ -1886,9 +2002,8 @@ function mount(container) {
   if (!container || mounted) return;
   mounted = true;
   container.innerHTML = `
-    <div class="avatar-tv" id="avatar-tv">
+    <div class="avatar-tv" id="avatar-tv" data-action="toggle-sidebar" role="button" tabindex="0" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar">
       <div class="avatar-tv-screen"></div>
-      <button type="button" class="avatar-tv-corner-btn" data-action="toggle-sidebar" title="Hide sidebar (Ctrl+B)" aria-label="Hide sidebar">${CLOSE_ICON}</button>
       <div class="avatar-tv-live" hidden><span class="avatar-tv-live-label">LIVE</span><span class="avatar-tv-queue"></span></div>
       <div class="avatar-tv-bar">
         <span class="avatar-tv-led"></span>
@@ -1907,7 +2022,19 @@ function mount(container) {
   liveEl = container.querySelector(".avatar-tv-live");
   queueEl = container.querySelector(".avatar-tv-queue");
 
+  tvEl.addEventListener("keydown", (e) => {
+    if (e.target !== tvEl) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      tvEl.click();
+    }
+  });
+
+  rot.x = 0;
+  rot.y = 0.12;
+  rot.z = -0.03;
   createRenderer();
+  paintCurrentState();
   start();
 }
 
@@ -1917,10 +2044,11 @@ function syncMeta(meta) {
   if (!mounted) return;
   meta = meta || {};
   const speaking = !!meta.speaking;
+  const collapsed = !!meta.collapsed;
   const label = meta.label || "STANDBY";
   const channelNum = meta.channelNum || 1;
   const queueDepth = meta.queueDepth || 0;
-  const jumpable = !!meta.jumpable && !!meta.botId;
+  const jumpable = !collapsed && !!meta.jumpable && !!meta.botId;
   currentHeadId = meta.headId || "wirehead-facet";
 
   const nextChannelKey = meta.isPreview ? "preview" : meta.botId || label;
@@ -1929,26 +2057,35 @@ function syncMeta(meta) {
   }
   lastMetaChannelKey = nextChannelKey;
 
+  if (tvEl) {
+    tvEl.classList.toggle("is-mini", collapsed);
+    const tip = collapsed
+      ? `${speaking ? `Speaking: ${label} — ` : ""}Click to expand sidebar (Ctrl+B)`
+      : `Click to hide sidebar (Ctrl+B)`;
+    tvEl.title = tip;
+    tvEl.setAttribute("aria-label", tip);
+  }
+
   ledEl.className = "avatar-tv-led" + (speaking ? " speaking" : "");
   channelEl.textContent = "CH " + String(channelNum).padStart(2, "0");
   nameEl.textContent = label;
 
   if (jumpable) {
-    barEl.dataset.action = "select-bot";
-    barEl.dataset.botId = meta.botId;
-    barEl.title = "Jump to " + label;
-    barEl.setAttribute("role", "button");
-    barEl.setAttribute("tabindex", "0");
+    nameEl.dataset.action = "select-bot";
+    nameEl.dataset.botId = meta.botId;
+    nameEl.title = "Jump to " + label;
+    nameEl.setAttribute("role", "button");
+    nameEl.setAttribute("tabindex", "0");
   } else {
-    delete barEl.dataset.action;
-    delete barEl.dataset.botId;
-    barEl.title = "";
-    barEl.removeAttribute("role");
-    barEl.removeAttribute("tabindex");
+    delete nameEl.dataset.action;
+    delete nameEl.dataset.botId;
+    nameEl.title = "";
+    nameEl.removeAttribute("role");
+    nameEl.removeAttribute("tabindex");
   }
 
-  stopEl.hidden = !speaking;
-  liveEl.hidden = !speaking;
+  stopEl.hidden = !speaking || collapsed;
+  liveEl.hidden = !speaking || collapsed;
   queueEl.hidden = queueDepth <= 0;
   queueEl.textContent = queueDepth > 0 ? "+" + queueDepth : "";
 }

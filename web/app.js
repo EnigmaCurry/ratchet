@@ -52,17 +52,10 @@ function b64decode(str) {
   return decodeURIComponent(escape(atob(String(str ?? ""))));
 }
 
-const PANEL_LEFT_OPEN_SVG = `
-<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <rect x="3" y="3" width="18" height="18" rx="2"/>
-  <line x1="9" y1="3" x2="9" y2="21"/>
-  <path d="M13 9l3 3-3 3"/>
-</svg>`;
-const PANEL_LEFT_CLOSE_SVG = `
-<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <rect x="3" y="3" width="18" height="18" rx="2"/>
-  <line x1="9" y1="3" x2="9" y2="21"/>
-  <path d="M14 9l-3 3 3 3"/>
+const LOGO_SVG = `
+<svg class="logo-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <circle cx="12" cy="12" r="4.4" stroke="#4f9cf9" stroke-width="2"/>
+  <path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M18.7 5.3l-1.8 1.8M7.1 16.9l-1.8 1.8" stroke="#4f9cf9" stroke-width="2" stroke-linecap="round"/>
 </svg>`;
 
 const DRAW_COLORS = ["#f8fafc", "#4f9cf9", "#39c5cf", "#7ee787", "#e3b341", "#f85149", "#b488f9"];
@@ -968,9 +961,10 @@ function renderHeader() {
   const initial = ((user && user[0]) || "?").toUpperCase();
   const errCount = state.unreadErrors || state.logs.filter((l) => l.level === "error").length;
   const vaultReady = Boolean(me && me.has_unlock_factors);
+  const collapsed = sidebarCollapsed();
   const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
   $("#header").innerHTML = `
-    ${sidebarCollapsed() || window.innerWidth <= 640 ? `<button class="icon-btn sidebar-toggle" data-action="toggle-sidebar" title="${sidebarCollapsed() ? "Show sidebar (Ctrl+B)" : "Hide sidebar (Ctrl+B)"}" aria-label="${sidebarCollapsed() ? "Show sidebar" : "Hide sidebar"}">${PANEL_LEFT_OPEN_SVG}</button>` : ""}
+    <button type="button" class="logo" data-action="open-sidebar" title="${collapsed ? "Open sidebar (Ctrl+B)" : "Ratchet"}">${LOGO_SVG}<span>Ratchet</span></button>
     <div class="header-spacer"></div>
     <button class="btn ghost small" data-action="open-security" title="Zero-Knowledge Vault Security (WebAuthn PRF Hardware Keys &amp; Offline Recovery Key)">${vaultReady ? "🔑" : "🛡"} Security</button>
     <button class="btn ghost small" data-action="global-skills">Skills</button>
@@ -990,7 +984,8 @@ function setSidebarCollapsed(v) {
   document.body.classList.toggle("sidebar-collapsed", v);
   renderHeader();
   if (lastWorkspaceBreakpoint !== null) syncResponsiveWorkspaceMode();
-  if (window.avatarTV) window.avatarTV.setVisible(!v && !document.hidden);
+  if (window.avatarTV) window.avatarTV.setVisible(!document.hidden);
+  syncAvatarTVMeta();
   applyWorkspaceSplit();
   requestAnimationFrame(fitActiveTerminal);
 }
@@ -1200,16 +1195,19 @@ function renderPodSection(pod) {
     !open && podUnread > 0
       ? `<span class="bot-unread-badge pod-unread-badge" title="${podUnread} unread in collapsed Pod">${podUnread > 99 ? "99+" : podUnread}</span>`
       : "";
+  const podTitle = pod.display_name || pod.slug;
+  const podHover = pod.display_name && pod.slug && pod.display_name !== pod.slug ? `${pod.display_name} (${pod.slug})` : podTitle;
   return `
     <div class="pod-section">
       <div class="pod-row ${open ? "open" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
-        <span class="pod-name">${esc(pod.display_name || pod.slug)}<span class="slug">${esc(pod.slug)}</span></span>
+        <span class="pod-name" title="${escAttr(podHover)}">${esc(podTitle)}</span>
         <span class="pod-pills">${vmPill(vm, pod)}${priv}${restart}${podUnreadBadge}
-          <button class="icon-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings">⚙</button>
+          <button type="button" class="icon-btn pod-add-bot" data-action="new-bot" data-pod-id="${escAttr(pod.id)}" title="New bot" aria-label="New bot">+</button>
+          <button type="button" class="icon-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings" aria-label="Pod settings">⚙</button>
         </span>
       </div>
-      ${open ? `<div class="bot-list">${bots}<button class="new-bot" data-action="new-bot" data-pod-id="${escAttr(pod.id)}">+ New Bot</button></div>` : ""}
+      ${open ? `<div class="bot-list">${bots}</div>` : ""}
     </div>`;
 }
 
@@ -1271,6 +1269,7 @@ function syncAvatarTVMeta() {
   }
   tv.syncMeta({
     speaking: Boolean(sp),
+    collapsed: sidebarCollapsed(),
     queueDepth: sp ? ttsPlayer.queue.length : 0,
     botId,
     podId,
@@ -1285,7 +1284,7 @@ function syncAvatarTVMeta() {
 function mountAvatarTV() {
   if (!window.avatarTV) return;
   try {
-    window.avatarTV.mount($("#sidebar-tv-slot"));
+    window.avatarTV.mount($("#avatar-tv-dock"));
     window.avatarTV.setSampleSpeech(sampleSpeech);
     window.avatarTV.setSidebarCollapsedCb(sidebarCollapsed);
     syncAvatarTVMeta();
@@ -8870,6 +8869,7 @@ async function saveBot(form) {
       toast("Bot updated", "ok");
     } else {
       created = await api(`/api/pods/${podId}/bots`, { method: "POST", body });
+      if (state.closedPods.delete(podId)) persistClosedPods();
       toast("Bot created", "ok");
     }
     closeModal();
@@ -11088,6 +11088,9 @@ document.addEventListener("click", (e) => {
       break;
     case "toggle-sidebar":
       toggleSidebar();
+      break;
+    case "open-sidebar":
+      if (sidebarCollapsed()) setSidebarCollapsed(false);
       break;
     case "scroll-latest":
       scrollToLatest();

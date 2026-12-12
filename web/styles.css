@@ -21,6 +21,8 @@
   --radius: 8px;
   --header-h: 52px;
   --sidebar-w: 288px;
+  --tv-big-size: calc(var(--sidebar-w) - 24px);
+  --tv-small-size: 40px;
 }
 
 * { box-sizing: border-box; }
@@ -58,9 +60,34 @@ html, body {
   background: linear-gradient(180deg, var(--bg-1), var(--bg-0));
   border-bottom: 1px solid var(--border);
   flex: 0 0 auto;
+  transition: padding-left 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+body.sidebar-collapsed .header {
+  padding-left: calc(10px + var(--tv-small-size) + 10px);
 }
 
-.sidebar-toggle { font-size: 15px; padding: 3px 9px; }
+.logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-family: inherit;
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: 0.3px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 3px 6px;
+  cursor: pointer;
+  text-decoration: none;
+}
+body.sidebar-collapsed .logo:hover {
+  background: var(--bg-2);
+  border-color: var(--border-strong);
+}
+
+.logo-mark { width: 22px; height: 22px; flex: 0 0 auto; }
 
 .badge {
   display: inline-flex;
@@ -193,9 +220,9 @@ body.sidebar-collapsed .sidebar {
   pointer-events: none;
 }
 
-.sidebar-tv-slot {
+.sidebar-tv-spacer {
   flex: 0 0 auto;
-  padding: 10px 12px 10px;
+  height: calc(var(--tv-big-size) + 20px);
   border-bottom: 1px solid var(--border);
   background: linear-gradient(180deg, #080b12, var(--bg-1));
 }
@@ -207,20 +234,50 @@ body.sidebar-collapsed .sidebar {
 }
 
 /* ----------------------------------------------------- avatar "TV set" */
+.avatar-tv-dock {
+  position: fixed;
+  top: 10px;
+  left: 12px;
+  width: var(--tv-big-size);
+  height: var(--tv-big-size);
+  z-index: 65;
+  transition: width 0.2s cubic-bezier(0.2, 0.8, 0.2, 1),
+              height 0.2s cubic-bezier(0.2, 0.8, 0.2, 1),
+              top 0.2s cubic-bezier(0.2, 0.8, 0.2, 1),
+              left 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+body.sidebar-collapsed .avatar-tv-dock {
+  top: 6px;
+  left: 10px;
+  width: var(--tv-small-size);
+  height: var(--tv-small-size);
+}
+
 .avatar-tv {
   position: relative;
   width: 100%;
-  aspect-ratio: 1 / 1;
+  height: 100%;
   background: #03040a;
-  border: 1px solid rgba(63, 240, 255, 0.25);
+  border: 1px solid rgba(63, 240, 255, 0.28);
   border-radius: 10px;
   overflow: hidden;
+  cursor: pointer;
+  user-select: none;
   box-shadow: 0 0 0 1px #000, 0 4px 18px rgba(0, 0, 0, 0.55), 0 0 16px rgba(63, 240, 255, 0.1);
-  transition: border-color 0.15s, box-shadow 0.15s;
+  transition: border-color 0.15s, box-shadow 0.15s, border-radius 0.2s ease;
+}
+.avatar-tv:hover {
+  border-color: rgba(63, 240, 255, 0.55);
+  box-shadow: 0 0 0 1px #000, 0 4px 18px rgba(0, 0, 0, 0.6), 0 0 18px rgba(63, 240, 255, 0.24);
+}
+.avatar-tv.is-mini,
+body.sidebar-collapsed .avatar-tv {
+  border-radius: 7px;
+  box-shadow: 0 0 0 1px #000, 0 2px 10px rgba(0, 0, 0, 0.55), 0 0 12px rgba(63, 240, 255, 0.14);
 }
 .avatar-tv.talk {
   border-color: var(--cyan);
-  box-shadow: 0 0 0 1px #000, 0 4px 18px rgba(0, 0, 0, 0.55), 0 0 20px rgba(63, 240, 255, 0.4);
+  box-shadow: 0 0 0 1px #000, 0 4px 18px rgba(0, 0, 0, 0.55), 0 0 20px rgba(63, 240, 255, 0.45);
 }
 .avatar-tv-screen {
   position: absolute;
@@ -256,29 +313,6 @@ body.sidebar-collapsed .sidebar {
   to { transform: translateY(0); }
 }
 
-.avatar-tv-corner-btn {
-  position: absolute;
-  top: 7px;
-  left: 7px;
-  width: 28px;
-  height: 28px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: rgba(6, 10, 24, 0.72);
-  color: #9fd9e8;
-  cursor: pointer;
-  padding: 0;
-  transition: border-color 0.15s, color 0.15s, background 0.15s;
-}
-.avatar-tv-corner-btn:hover {
-  border-color: rgba(57, 197, 207, 0.7);
-  color: #dcfbff;
-  background: rgba(6, 10, 24, 0.9);
-}
-
 .avatar-tv-live {
   position: absolute;
   top: 8px;
@@ -294,6 +328,7 @@ body.sidebar-collapsed .sidebar {
   color: #ffc531;
   background: rgba(6, 10, 24, 0.72);
   border: 1px solid rgba(255, 197, 49, 0.4);
+  transition: opacity 0.12s ease;
 }
 .avatar-tv-live-label { color: #ff8a80; }
 .avatar-tv-queue { color: #ffc531; }
@@ -312,11 +347,18 @@ body.sidebar-collapsed .sidebar {
   font-size: 10.5px;
   font-weight: 600;
   color: #cfe4ff;
-  cursor: default;
   white-space: nowrap;
+  transition: opacity 0.12s ease;
 }
-.avatar-tv-bar[role="button"] { cursor: pointer; }
-.avatar-tv-bar[role="button"]:hover .avatar-tv-name { text-decoration: underline; }
+.avatar-tv.is-mini .avatar-tv-bar,
+.avatar-tv.is-mini .avatar-tv-live,
+body.sidebar-collapsed .avatar-tv-bar,
+body.sidebar-collapsed .avatar-tv-live {
+  opacity: 0;
+  pointer-events: none;
+}
+.avatar-tv-name[role="button"] { cursor: pointer; }
+.avatar-tv-name[role="button"]:hover { text-decoration: underline; }
 .avatar-tv-led {
   width: 6px;
   height: 6px;
@@ -382,9 +424,15 @@ body.sidebar-collapsed .sidebar {
 .pod-row.open .pod-caret { transform: rotate(90deg); }
 
 .pod-name { font-weight: 700; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pod-name .slug { color: var(--text-dim); font-weight: 500; font-size: 11px; margin-left: 2px; }
 
-.pod-pills { display: flex; gap: 4px; margin-left: auto; flex: 0 0 auto; align-items: center; }
+.pod-pills { display: flex; gap: 3px; margin-left: auto; flex: 0 0 auto; align-items: center; }
+
+.pod-add-bot {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+}
 
 .pill {
   display: inline-flex;
@@ -485,20 +533,6 @@ body.sidebar-collapsed .sidebar {
 .bot-tts-badge { font-size: 10.5px; opacity: 0.7; flex: 0 0 auto; line-height: 1; }
 
 .bot-activity { margin-left: auto; font-size: 10.5px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 96px; }
-
-.new-bot {
-  margin: 2px 6px 0 8px;
-  padding: 4px 8px;
-  border: 1px dashed var(--border-strong);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-dim);
-  cursor: pointer;
-  font-size: 11.5px;
-  text-align: left;
-  width: calc(100% - 16px);
-}
-.new-bot:hover { color: var(--text); border-color: var(--accent-soft); background: var(--bg-2); }
 
 /* -------------------------------------------------------------------- main */
 .main { flex: 1 1 0%; min-width: 0; display: flex; flex-direction: column; }
@@ -2806,12 +2840,13 @@ body.ws-narrow .ws-close-wide { display: none; }
 
 /* -------------------------------------------------------------- responsive */
 @media (max-width: 860px) {
-  .sidebar { width: 230px; }
+  :root { --sidebar-w: 230px; }
   .thread-title .desc { max-width: 220px; }
 }
 @media (max-width: 640px) {
-  /* Sidebar becomes a fixed full-height left slide-over drawer so the header
-     toggle keeps working on phones. */
+  :root { --tv-big-size: min(calc(min(288px, 86vw) - 24px), 204px); }
+  /* Sidebar becomes a fixed full-height left slide-over drawer; clicking the
+     always-visible top-left TV set (or Ratchet logo) toggles it open/closed. */
   .sidebar {
     position: fixed;
     top: 0;
@@ -2836,12 +2871,9 @@ body.ws-narrow .ws-close-wide { display: none; }
   .thread-scroll { padding: 14px 38px 20px 14px; }
   .turn-nav-btn { width: 24px; height: 24px; right: 10px; }
   .turn-nav-hud { right: 40px; height: 24px; font-size: 10.5px; padding: 0 8px; }
-  /* Don't let the square TV screen eat the whole drawer on short phones. */
-  .sidebar-tv-slot .avatar-tv { max-width: 204px; margin: 0 auto; }
 }
 @media (max-width: 640px) and (max-height: 640px) {
-  .sidebar-tv-slot { padding: 8px 10px; }
-  .sidebar-tv-slot .avatar-tv { max-width: 156px; margin: 0 auto; }
+  :root { --tv-big-size: 156px; }
 }
 
 /* ---------------------------------------------------- Pod tmux terminal */
