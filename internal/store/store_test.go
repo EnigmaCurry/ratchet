@@ -1939,3 +1939,164 @@ func TestUserSettingsTTSPronunciationsRoundTrip(t *testing.T) {
 		t.Fatalf("rules round-trip = %+v", us)
 	}
 }
+
+func TestReorderPodsAndPodBots(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	// Default sort_order ascends on create (append-at-bottom).
+	p1 := mustCreatePod(t, s, "p1")
+	p2 := mustCreatePod(t, s, "p2")
+	p3 := mustCreatePod(t, s, "p3")
+	if p1.SortOrder != 1 || p2.SortOrder != 2 || p3.SortOrder != 3 {
+		t.Fatalf("default pod sort_order = %d,%d,%d, want 1,2,3", p1.SortOrder, p2.SortOrder, p3.SortOrder)
+	}
+
+	// ReorderPods: p3 first, p1 second; unmentioned p2 appended at the end.
+	if err := s.ReorderPods(ctx, []string{p3.ID, p1.ID}); err != nil {
+		t.Fatalf("ReorderPods: %v", err)
+	}
+	pods, err := s.ListPods(ctx)
+	if err != nil {
+		t.Fatalf("ListPods: %v", err)
+	}
+	if len(pods) != 3 || pods[0].ID != p3.ID || pods[1].ID != p1.ID || pods[2].ID != p2.ID {
+		t.Fatalf("pod order after reorder = %+v", pods)
+	}
+
+	// Unknown pod ID -> ErrNotFound.
+	if err := s.ReorderPods(ctx, []string{"does-not-exist"}); err != ErrNotFound {
+		t.Fatalf("ReorderPods unknown = %v, want ErrNotFound", err)
+	}
+
+	// Duplicate IDs in the request are ignored.
+	if err := s.ReorderPods(ctx, []string{p2.ID, p1.ID, p2.ID}); err != nil {
+		t.Fatalf("ReorderPods dup: %v", err)
+	}
+
+	// Bots default sort_order ascends within their pod.
+	b1 := mustCreateBot(t, s, p1.ID, "b1")
+	b2 := mustCreateBot(t, s, p1.ID, "b2")
+	b3 := mustCreateBot(t, s, p2.ID, "b3")
+	if b1.SortOrder != 1 || b2.SortOrder != 2 || b3.SortOrder != 1 {
+		t.Fatalf("default bot sort_order = %d,%d,%d, want 1,2,1", b1.SortOrder, b2.SortOrder, b3.SortOrder)
+	}
+
+	// ReorderPodBots: b2 then b1.
+	if err := s.ReorderPodBots(ctx, p1.ID, []string{b2.ID, b1.ID}); err != nil {
+		t.Fatalf("ReorderPodBots: %v", err)
+	}
+	bots, err := s.ListBotsByPod(ctx, p1.ID)
+	if err != nil {
+		t.Fatalf("ListBotsByPod: %v", err)
+	}
+	if len(bots) != 2 || bots[0].ID != b2.ID || bots[1].ID != b1.ID {
+		t.Fatalf("bot order after reorder = %+v", bots)
+	}
+
+	// Cross-pod bot ID is rejected with a descriptive error.
+	if err := s.ReorderPodBots(ctx, p1.ID, []string{b3.ID}); err == nil {
+		t.Fatal("expected cross-pod bot reorder to fail")
+	}
+
+	// Missing pod -> ErrNotFound.
+	if err := s.ReorderPodBots(ctx, "missing", []string{b1.ID}); err != ErrNotFound {
+		t.Fatalf("ReorderPodBots missing pod = %v, want ErrNotFound", err)
+	}
+
+	// UpdatePod preserves sort_order when pod.SortOrder == 0.
+	got, err := s.GetPod(ctx, p3.ID)
+	if err != nil {
+		t.Fatalf("GetPod: %v", err)
+	}
+	wantPodOrder := got.SortOrder
+	got.DisplayName = "Renamed"
+	got.SortOrder = 0
+	upd, err := s.UpdatePod(ctx, got)
+	if err != nil {
+		t.Fatalf("UpdatePod: %v", err)
+	}
+	if upd.SortOrder != wantPodOrder {
+		t.Fatalf("UpdatePod preserved sort_order = %d, want %d", upd.SortOrder, wantPodOrder)
+	}
+
+	// UpdateBot preserves sort_order when bot.SortOrder == 0.
+	gotB, err := s.GetBot(ctx, b2.ID)
+	if err != nil {
+		t.Fatalf("GetBot: %v", err)
+	}
+	wantBotOrder := gotB.SortOrder
+	gotB.DisplayName = "Renamed Bot"
+	gotB.SortOrder = 0
+	updB, err := s.UpdateBot(ctx, gotB)
+	if err != nil {
+		t.Fatalf("UpdateBot: %v", err)
+	}
+	if updB.SortOrder != wantBotOrder {
+		t.Fatalf("UpdateBot preserved sort_order = %d, want %d", updB.SortOrder, wantBotOrder)
+	}
+}
+
+func TestBotActiveScheduleCount(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	p := mustCreatePod(t, s, "sched")
+	b := mustCreateBot(t, s, p.ID, "worker")
+
+	got, err := s.GetBot(ctx, b.ID)
+	if err != nil {
+		t.Fatalf("GetBot: %v", err)
+	}
+	if got.ActiveScheduleCount != 0 {
+		t.Fatalf("initial active_schedule_count = %d, want 0", got.ActiveScheduleCount)
+	}
+
+	// Creating an enabled schedule bumps the count to 1.
+	sc, err := s.CreateSchedule(ctx, model.Schedule{
+		BotID: b.ID, Kind: "once", Spec: "60", Prompt: "hi",
+		NextRunAt: time.Now().Add(time.Minute), Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+	got, _ = s.GetBot(ctx, b.ID)
+	if got.ActiveScheduleCount != 1 {
+		t.Fatalf("active_schedule_count after create = %d, want 1", got.ActiveScheduleCount)
+	}
+
+	// Disabling after a one-shot run drops it back to 0.
+	if err := s.UpdateScheduleAfterRun(ctx, sc.ID, time.Time{}, false); err != nil {
+		t.Fatalf("UpdateScheduleAfterRun: %v", err)
+	}
+	got, _ = s.GetBot(ctx, b.ID)
+	if got.ActiveScheduleCount != 0 {
+		t.Fatalf("active_schedule_count after disable = %d, want 0", got.ActiveScheduleCount)
+	}
+
+	// Cancelling an enabled schedule also drops it back to 0.
+	if _, err := s.CreateSchedule(ctx, model.Schedule{
+		BotID: b.ID, Kind: "cron", Spec: "0 * * * *", Prompt: "cron",
+		NextRunAt: time.Now().Add(time.Minute), Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateSchedule cron: %v", err)
+	}
+	got, _ = s.GetBot(ctx, b.ID)
+	if got.ActiveScheduleCount != 1 {
+		t.Fatalf("active_schedule_count after cron = %d, want 1", got.ActiveScheduleCount)
+	}
+	scs, err := s.ListSchedulesByBot(ctx, b.ID)
+	if err != nil {
+		t.Fatalf("ListSchedulesByBot: %v", err)
+	}
+	for _, x := range scs {
+		if x.Enabled {
+			if err := s.CancelSchedule(ctx, x.ID, b.ID); err != nil {
+				t.Fatalf("CancelSchedule: %v", err)
+			}
+		}
+	}
+	got, _ = s.GetBot(ctx, b.ID)
+	if got.ActiveScheduleCount != 0 {
+		t.Fatalf("active_schedule_count after cancel = %d, want 0", got.ActiveScheduleCount)
+	}
+}

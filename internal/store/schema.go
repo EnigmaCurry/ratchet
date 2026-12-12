@@ -20,6 +20,7 @@ var schemaStatements = []string{
 		encrypted                   INTEGER NOT NULL DEFAULT 0,
 		encrypted_dek               TEXT NOT NULL DEFAULT '',
 		auto_lock_seconds           INTEGER NOT NULL DEFAULT 0,
+		sort_order                  INTEGER NOT NULL DEFAULT 0,
 		created_at                  INTEGER NOT NULL DEFAULT 0
 	);`,
 
@@ -44,6 +45,7 @@ var schemaStatements = []string{
 		disabled_skills_json TEXT NOT NULL DEFAULT '[]',
 		active_checkpoint_id TEXT NOT NULL DEFAULT '',
 		state                TEXT NOT NULL DEFAULT 'sleeping',
+		sort_order           INTEGER NOT NULL DEFAULT 0,
 		created_at           INTEGER NOT NULL DEFAULT 0,
 		UNIQUE(pod_id, name)
 	);`,

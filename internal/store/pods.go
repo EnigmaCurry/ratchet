@@ -8,7 +8,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const podColumns = `id, slug, display_name, created_by, sandbox_image, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, auto_lock_seconds, created_at`
+const podColumns = `id, slug, display_name, created_by, sandbox_image, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, auto_lock_seconds, sort_order, created_at`
 
 func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	var envJSON, disabledJSON, allowedJSON string
@@ -17,11 +17,12 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	var memLimitMB int64
 	var encrypted, autoLockS int
 	var encryptedDEK string
+	var sortOrder int
 	var createdAt int64
 	if err := sc.Scan(
 		&p.ID, &p.Slug, &p.DisplayName, &p.CreatedBy, &p.SandboxImage,
 		&envJSON, &disabledJSON, &privileged, &allowPriv, &allowedJSON, &idleReap,
-		&cpuLimit, &memLimitMB, &encrypted, &encryptedDEK, &autoLockS, &createdAt,
+		&cpuLimit, &memLimitMB, &encrypted, &encryptedDEK, &autoLockS, &sortOrder, &createdAt,
 	); err != nil {
 		return err
 	}
@@ -40,6 +41,7 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	p.CPULimit = cpuLimit
 	p.MemoryLimitMB = memLimitMB
 	p.AutoLockSeconds = autoLockS
+	p.SortOrder = sortOrder
 	p.CreatedAt = fromNanos(createdAt)
 	return nil
 }
@@ -69,14 +71,19 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	if err != nil {
 		return model.Pod{}, err
 	}
+	if pod.SortOrder == 0 {
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_order), 0) + 1 FROM pods`).Scan(&pod.SortOrder); err != nil {
+			return model.Pod{}, err
+		}
+	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		pod.ID, pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
 		pod.CPULimit, pod.MemoryLimitMB,
-		boolInt(pod.Encrypted), pod.EncryptedDEK, pod.AutoLockSeconds,
+		boolInt(pod.Encrypted), pod.EncryptedDEK, pod.AutoLockSeconds, pod.SortOrder,
 		toNanos(pod.CreatedAt),
 	)
 	if err != nil {
@@ -117,9 +124,9 @@ func (s *SQLiteStore) GetPodBySlug(ctx context.Context, slug string) (model.Pod,
 	return pod, nil
 }
 
-// ListPods returns all pods ordered by slug.
+// ListPods returns all pods ordered by sort_order, then created_at, then slug.
 func (s *SQLiteStore) ListPods(ctx context.Context) ([]model.Pod, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+podColumns+` FROM pods ORDER BY slug ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+podColumns+` FROM pods ORDER BY sort_order ASC, created_at ASC, slug ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -156,12 +163,16 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 
 	var encInt int
 	var existingEnvRaw string
-	err = s.db.QueryRowContext(ctx, `SELECT encrypted, env_json FROM pods WHERE id = ?`, pod.ID).Scan(&encInt, &existingEnvRaw)
+	var existingSortOrder int
+	err = s.db.QueryRowContext(ctx, `SELECT encrypted, env_json, sort_order FROM pods WHERE id = ?`, pod.ID).Scan(&encInt, &existingEnvRaw, &existingSortOrder)
 	if err == sql.ErrNoRows {
 		return model.Pod{}, ErrNotFound
 	}
 	if err != nil {
 		return model.Pod{}, err
+	}
+	if pod.SortOrder == 0 {
+		pod.SortOrder = existingSortOrder
 	}
 	envJSON, err := s.encodeEnvForUpdate(pod.ID, encInt != 0, "pods.env", pod.Env, existingEnvRaw)
 	if err != nil {
@@ -169,12 +180,12 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, auto_lock_seconds=? WHERE id=?`,
+		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, auto_lock_seconds=?, sort_order=? WHERE id=?`,
 		pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
-		pod.CPULimit, pod.MemoryLimitMB, pod.AutoLockSeconds, pod.ID,
+		pod.CPULimit, pod.MemoryLimitMB, pod.AutoLockSeconds, pod.SortOrder, pod.ID,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -204,6 +215,65 @@ func (s *SQLiteStore) DeletePod(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ReorderPods persists a new drag-and-drop ordering for all Pods. podIDs is the
+// desired full (or partial) order; every supplied ID must exist (duplicates are
+// ignored). Unmentioned Pods keep their relative order and are appended after
+// the explicitly ordered ones.
+func (s *SQLiteStore) ReorderPods(ctx context.Context, podIDs []string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM pods ORDER BY sort_order ASC, created_at ASC, slug ASC`)
+	if err != nil {
+		return err
+	}
+	existing := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		existing = append(existing, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	existingSet := map[string]bool{}
+	for _, id := range existing {
+		existingSet[id] = true
+	}
+	seen := map[string]bool{}
+	final := make([]string, 0, len(existing))
+	for _, id := range podIDs {
+		if !existingSet[id] {
+			return ErrNotFound
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		final = append(final, id)
+	}
+	for _, id := range existing {
+		if !seen[id] {
+			final = append(final, id)
+		}
+	}
+
+	for i, id := range final {
+		if _, err := tx.ExecContext(ctx, `UPDATE pods SET sort_order = ? WHERE id = ?`, i+1, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func boolInt(b bool) int {

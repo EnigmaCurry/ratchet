@@ -44,6 +44,9 @@ func strEnumProp(desc string, enum []string) map[string]any {
 func intProp(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
 }
+func numProp(desc string) map[string]any {
+	return map[string]any{"type": "number", "description": desc}
+}
 func boolProp(desc string) map[string]any {
 	return map[string]any{"type": "boolean", "description": desc}
 }
@@ -102,6 +105,32 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"goldeneye_uv_texture": boolProp("When true, wraps prompt with the canonical GOLDENEYE_UV_V1 unfolded face-pelt UV-atlas specification (1024x1024 neutral diffuse albedo, closed neutral mouth, exact SCALP/FRONT/LEFT_PROFILE/RIGHT_PROFILE/NECK alignment) to produce a 3D character skin texture."),
 			"apply_to_my_avatar":   boolProp("When true (with goldeneye_uv_texture=true), automatically switches this bot's avatar_head to 'goldeneye' and sets its texture to the generated /workspace image!"),
 		}, "prompt")),
+		toolDef("configure_avatar", "Inspect or customize your own visual shader avatar on the user's TV display and sidebar badge. Supports switching between 'ratchet' (vector-CRT robot with selectable color themes, custom hex colors, head/torso morph shapes, built-in tech chest icons, or a custom SVG chest emblem you design), 'goldeneye' (3D low-poly character head with presets, face shapes, eye colors, and AI-painted GOLDENEYE_UV_V1 textures), and 'cyber' (pixel wireframe head).", objSchema(map[string]any{
+			"action":           strEnumProp("Get current avatar settings & catalog, or update your avatar (default update).", []string{"get", "update"}),
+			"avatar_head":      strEnumProp("Active avatar shader head.", []string{"ratchet", "goldeneye", "cyber"}),
+			"ratchet_theme":    strEnumProp("Ratchet phosphor color theme ('random' picks a random theme).", []string{"classic", "amber-crt", "outrun", "cobalt", "crimson", "emerald-gold", "ultraviolet", "monochrome", "random"}),
+			"primary_color":    strProp("Optional Ratchet primary chassis beam hex color (#RRGGBB), or 'clear' to use theme default."),
+			"secondary_color":  strProp("Optional Ratchet secondary trim beam hex color (#RRGGBB), or 'clear'."),
+			"accent_color":     strProp("Optional Ratchet accent/chest/title beam hex color (#RRGGBB), or 'clear'."),
+			"highlight_color":  strProp("Optional Ratchet eye & spark highlight hex color (#RRGGBB), or 'clear'."),
+			"head_shape":       strEnumProp("Ratchet 3D head morph preset.", []string{"standard", "warden", "titan", "scout", "visor", "savant"}),
+			"torso_shape":      strEnumProp("Ratchet torso & shoulder frame preset.", []string{"standard", "heavy", "sleek", "compact"}),
+			"head_width":       numProp("Optional fine Ratchet head width multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"head_height":      numProp("Optional fine Ratchet head height multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"jaw_width":        numProp("Optional fine Ratchet jaw width multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"eye_scale":        numProp("Optional fine Ratchet eye scale multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"crown_scale":      numProp("Optional fine Ratchet crown gear scale multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"shoulder_width":   numProp("Optional fine Ratchet shoulder width multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"chest_style":      strEnumProp("Ratchet chest plate style.", []string{"dispatch", "reactor", "waveform", "circuit", "icon", "svg", "none"}),
+			"chest_icon":       strEnumProp("Built-in Simple-Icons / tech emblem slug for Ratchet chest plate (sets chest_style='icon').", model.RatchetChestIcons),
+			"chest_svg":        strProp("Custom SVG markup (<svg viewBox='0 0 100 100'>...</svg>) to render as glowing phosphor vector beams on Ratchet's chest plate (sets chest_style='svg'). Keep vector paths clean and <= 24 KB."),
+			"chest_svg_path":   strProp("Path to an .svg file in /workspace (e.g. /workspace/bots/mybot/emblem.svg) to load and apply onto Ratchet's chest plate."),
+			"title":            strProp("Optional custom bottom wireframe nameplate text for Ratchet (pass 'reset' to use your display name)."),
+			"goldeneye_preset": strEnumProp("Goldeneye base character preset.", []string{"agent", "veteran", "scientist", "operative", "diplomat", "template"}),
+			"goldeneye_shape":  strEnumProp("Goldeneye 3D skull morph shape.", []string{"square", "oval", "long", "round"}),
+			"eye_color":        strProp("Goldeneye iris hex color (#RRGGBB)."),
+			"texture_path":     strProp("Path in /workspace to a 1024x1024 PNG/JPEG/WebP GOLDENEYE_UV_V1 texture atlas for Goldeneye (or 'clear' to reset to procedural preset)."),
+		}, "action")),
 		toolDef("manage_process", "List, read logs of, or kill background processes in this Pod.", objSchema(map[string]any{
 			"action":     strEnumProp("Operation to perform.", []string{"list", "logs", "kill"}),
 			"proc_id":    strProp("Process id to act on (for logs/kill)."),
@@ -201,6 +230,8 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 		return e.toolViewImage(tc, args)
 	case "generate_image":
 		return e.toolGenerateImage(tc, args)
+	case "configure_avatar":
+		return e.toolConfigureAvatar(tc, args)
 	case "write_file":
 		return e.toolWriteFile(*tc, args)
 	case "edit_file":
@@ -1066,6 +1097,9 @@ func (e *Engine) toolScheduleWake(tc toolCtx, args map[string]any) (string, erro
 		if err != nil {
 			return "", err
 		}
+		if freshBot, gerr := e.deps.Store.GetBot(tc.ctx, tc.bot.ID); gerr == nil && e.deps.Hub != nil {
+			e.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: freshBot.ID, Payload: freshBot})
+		}
 		return fmt.Sprintf("Schedule created: id=%s kind=%s next_run=%s", created.ID, created.Kind, created.NextRunAt.Format(time.RFC3339)), nil
 	case "list":
 		scs, err := e.deps.Store.ListSchedulesByBot(tc.ctx, tc.bot.ID)
@@ -1088,6 +1122,9 @@ func (e *Engine) toolScheduleWake(tc toolCtx, args map[string]any) (string, erro
 		}
 		if err := e.deps.Store.CancelSchedule(tc.ctx, id, tc.bot.ID); err != nil {
 			return "", err
+		}
+		if freshBot, gerr := e.deps.Store.GetBot(tc.ctx, tc.bot.ID); gerr == nil && e.deps.Hub != nil {
+			e.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: freshBot.ID, Payload: freshBot})
 		}
 		return "Schedule cancelled.", nil
 	default:
@@ -1145,6 +1182,22 @@ func intArg(args map[string]any, key string, def int) int {
 		case json.Number:
 			if i, err := n.Int64(); err == nil {
 				return int(i)
+			}
+		}
+	}
+	return def
+}
+
+func floatArg(args map[string]any, key string, def float64) float64 {
+	if v, ok := args[key]; ok {
+		switch n := v.(type) {
+		case float64:
+			return n
+		case int:
+			return float64(n)
+		case json.Number:
+			if f, err := n.Float64(); err == nil {
+				return f
 			}
 		}
 	}

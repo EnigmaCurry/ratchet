@@ -1,0 +1,408 @@
+package actor
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+var (
+	hexColorRe         = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+	svgScriptRe        = regexp.MustCompile(`(?i)<\s*script`)
+	svgForeignObjectRe = regexp.MustCompile(`(?i)<\s*foreignobject`)
+	svgJavascriptRe    = regexp.MustCompile(`(?i)javascript:`)
+	svgEventAttrRe     = regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
+	svgGeometryRe      = regexp.MustCompile(`(?i)<\s*(path|polygon|polyline|circle|ellipse|rect|line)\b`)
+	svgRootRe          = regexp.MustCompile(`(?i)<\s*svg\b`)
+)
+
+// goldeneyePresets and goldeneyeShapes enumerate the Goldeneye base character
+// presets and 3D skull morph shapes exposed by configure_avatar.
+var (
+	goldeneyePresets = []string{"agent", "veteran", "scientist", "operative", "diplomat", "template"}
+	goldeneyeShapes  = []string{"square", "oval", "long", "round"}
+)
+
+// toolConfigureAvatar inspects (action="get") or updates (action="update") this
+// bot's own shader avatar head and avatar_config JSON.
+func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, error) {
+	action := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
+	if action == "" {
+		action = "update"
+	}
+	if action != "get" && action != "update" {
+		return "", fmt.Errorf("action must be 'get' or 'update'")
+	}
+
+	fresh, err := e.deps.Store.GetBot(tc.ctx, tc.bot.ID)
+	if err != nil {
+		return "", err
+	}
+
+	if action == "get" {
+		return avatarSummary(fresh)
+	}
+
+	cfgMap := map[string]any{}
+	if strings.TrimSpace(fresh.AvatarConfig) != "" {
+		if err := json.Unmarshal([]byte(fresh.AvatarConfig), &cfgMap); err != nil {
+			return "", fmt.Errorf("existing avatar_config is not valid JSON: %w", err)
+		}
+	}
+
+	avatarHeadArg := strings.ToLower(strings.TrimSpace(strArg(args, "avatar_head")))
+	explicitHead := avatarHeadArg != ""
+	if explicitHead {
+		switch avatarHeadArg {
+		case model.AvatarHeadRatchet, model.AvatarHeadGoldeneye, model.AvatarHeadCyber:
+			fresh.AvatarHead = avatarHeadArg
+		default:
+			return "", fmt.Errorf("avatar_head must be 'ratchet', 'goldeneye', or 'cyber'")
+		}
+	}
+
+	hasRatchetFields := false
+	hasGoldeneyeFields := false
+
+	// ratchet_theme (defaults the "ratchet" key to avoid clashing with a
+	// user-supplied legacy "theme" key).
+	if v := strings.TrimSpace(strArg(args, "ratchet_theme")); v != "" {
+		hasRatchetFields = true
+		if v == "random" {
+			cfgMap["ratchetTheme"] = model.RandomRatchetTheme()
+		} else if containsString(model.RatchetColorThemes, v) {
+			cfgMap["ratchetTheme"] = v
+		} else {
+			return "", fmt.Errorf("ratchet_theme must be one of %v or 'random'", model.RatchetColorThemes)
+		}
+	}
+
+	// Ratchet custom hex beam colors.
+	if ok, err := applyHexColorArg(args, cfgMap, "primary_color", "primary"); err != nil {
+		return "", err
+	} else if ok {
+		hasRatchetFields = true
+	}
+	if ok, err := applyHexColorArg(args, cfgMap, "secondary_color", "secondary"); err != nil {
+		return "", err
+	} else if ok {
+		hasRatchetFields = true
+	}
+	if ok, err := applyHexColorArg(args, cfgMap, "accent_color", "accent"); err != nil {
+		return "", err
+	} else if ok {
+		hasRatchetFields = true
+	}
+	if ok, err := applyHexColorArg(args, cfgMap, "highlight_color", "highlight"); err != nil {
+		return "", err
+	} else if ok {
+		hasRatchetFields = true
+	}
+
+	// Ratchet head / torso morph presets.
+	if v := strings.TrimSpace(strArg(args, "head_shape")); v != "" {
+		hasRatchetFields = true
+		if !containsString(model.RatchetHeadShapes, v) {
+			return "", fmt.Errorf("head_shape must be one of %v", model.RatchetHeadShapes)
+		}
+		cfgMap["headShape"] = v
+	}
+	if v := strings.TrimSpace(strArg(args, "torso_shape")); v != "" {
+		hasRatchetFields = true
+		if !containsString(model.RatchetTorsoShapes, v) {
+			return "", fmt.Errorf("torso_shape must be one of %v", model.RatchetTorsoShapes)
+		}
+		cfgMap["torsoShape"] = v
+	}
+
+	// Ratchet fine morph multipliers (clamped to [0.65, 1.45]).
+	morphPairs := []struct{ argKey, cfgKey string }{
+		{"head_width", "headWidth"},
+		{"head_height", "headHeight"},
+		{"jaw_width", "jawWidth"},
+		{"eye_scale", "eyeScale"},
+		{"crown_scale", "crownScale"},
+		{"shoulder_width", "shoulderWidth"},
+	}
+	for _, mp := range morphPairs {
+		if !argPresent(args, mp.argKey) {
+			continue
+		}
+		hasRatchetFields = true
+		f := floatArg(args, mp.argKey, 0)
+		if f > 0 {
+			if f < 0.65 {
+				f = 0.65
+			}
+			if f > 1.45 {
+				f = 1.45
+			}
+			setMorph(cfgMap, mp.cfgKey, f)
+		}
+	}
+
+	// Ratchet chest icon (built-in Simple-Icons / tech emblem slug).
+	if v := strings.TrimSpace(strArg(args, "chest_icon")); v != "" {
+		hasRatchetFields = true
+		if !containsString(model.RatchetChestIcons, v) {
+			return "", fmt.Errorf("chest_icon must be one of %v", model.RatchetChestIcons)
+		}
+		cfgMap["chestIcon"] = v
+		if strings.TrimSpace(strArg(args, "chest_style")) == "" {
+			cfgMap["chestStyle"] = "icon"
+		}
+	}
+
+	// Ratchet custom SVG chest emblem (inline or loaded from /workspace).
+	chestSVG := strings.TrimSpace(strArg(args, "chest_svg"))
+	chestSVGPath := strings.TrimSpace(strArg(args, "chest_svg_path"))
+	if chestSVGPath != "" || chestSVG != "" {
+		hasRatchetFields = true
+		rawSVG := chestSVG
+		if chestSVGPath != "" {
+			cleanPath, err := resolveSecretPath(fresh, chestSVGPath)
+			if err != nil {
+				return "", err
+			}
+			raw, err := e.deps.Sandbox.ReadFileBytes(tc.ctx, tc.pod, cleanPath, 24576+1)
+			if err != nil {
+				return "", err
+			}
+			if len(raw) > 24576 {
+				return "", fmt.Errorf("chest SVG file exceeds 24 KiB limit")
+			}
+			rawSVG = string(raw)
+		}
+		cleanSVG, err := sanitizeChestSVG(rawSVG)
+		if err != nil {
+			return "", err
+		}
+		cfgMap["chestSvg"] = cleanSVG
+		cfgMap["chestStyle"] = "svg"
+	}
+
+	// Ratchet chest plate style.
+	if v := strings.TrimSpace(strArg(args, "chest_style")); v != "" {
+		hasRatchetFields = true
+		if !containsString(model.RatchetChestStyles, v) {
+			return "", fmt.Errorf("chest_style must be one of %v", model.RatchetChestStyles)
+		}
+		if v == "svg" {
+			if svg, _ := cfgMap["chestSvg"].(string); strings.TrimSpace(svg) == "" {
+				return "", fmt.Errorf("chest_style='svg' requires a non-empty chestSvg (pass chest_svg or chest_svg_path)")
+			}
+		}
+		cfgMap["chestStyle"] = v
+	}
+
+	// Ratchet bottom nameplate title.
+	if argPresent(args, "title") {
+		hasRatchetFields = true
+		t := strings.TrimSpace(strArg(args, "title"))
+		switch t {
+		case "reset", "clear":
+			delete(cfgMap, "title")
+		case "":
+			// leave unchanged
+		default:
+			cfgMap["title"] = t
+		}
+	}
+
+	// Goldeneye base character preset / skull shape / iris color.
+	if v := strings.TrimSpace(strArg(args, "goldeneye_preset")); v != "" {
+		hasGoldeneyeFields = true
+		if !containsString(goldeneyePresets, v) {
+			return "", fmt.Errorf("goldeneye_preset must be one of %v", goldeneyePresets)
+		}
+		cfgMap["preset"] = v
+	}
+	if v := strings.TrimSpace(strArg(args, "goldeneye_shape")); v != "" {
+		hasGoldeneyeFields = true
+		if !containsString(goldeneyeShapes, v) {
+			return "", fmt.Errorf("goldeneye_shape must be one of %v", goldeneyeShapes)
+		}
+		cfgMap["shape"] = v
+	}
+	if v := strings.TrimSpace(strArg(args, "eye_color")); v != "" {
+		hasGoldeneyeFields = true
+		if !hexColorRe.MatchString(v) {
+			return "", fmt.Errorf("eye_color must be a #RRGGBB hex color")
+		}
+		cfgMap["eyeColor"] = v
+	}
+	if argPresent(args, "texture_path") {
+		tp := strings.TrimSpace(strArg(args, "texture_path"))
+		if tp == "clear" || tp == "reset" {
+			hasGoldeneyeFields = true
+			delete(cfgMap, "texture")
+		} else if tp != "" {
+			hasGoldeneyeFields = true
+			cleanTex, err := resolveSecretPath(fresh, tp)
+			if err != nil {
+				return "", err
+			}
+			raw, err := e.deps.Sandbox.ReadFileBytes(tc.ctx, tc.pod, cleanTex, 64)
+			if err != nil {
+				return "", err
+			}
+			if len(raw) == 0 {
+				return "", fmt.Errorf("texture file is empty or missing")
+			}
+			cfgMap["texture"] = fmt.Sprintf("/api/pods/%s/files?path=%s&raw=1&v=%d",
+				url.PathEscape(tc.pod.ID), url.QueryEscape(cleanTex), time.Now().Unix())
+		}
+	}
+
+	// Ratchet fields on a default (unset) head imply the ratchet shader; the
+	// goldeneye shader is never auto-selected without an explicit avatar_head.
+	goldeneyeNote := ""
+	if !explicitHead && hasRatchetFields && fresh.AvatarHead == "" {
+		fresh.AvatarHead = model.AvatarHeadRatchet
+	}
+	if !explicitHead && hasGoldeneyeFields && fresh.AvatarHead != model.AvatarHeadGoldeneye {
+		goldeneyeNote = "Goldeneye config updated; pass avatar_head='goldeneye' to switch heads."
+	}
+
+	cfgBytes, err := json.Marshal(cfgMap)
+	if err != nil {
+		return "", err
+	}
+	if len(cfgBytes) > 32768 {
+		return "", fmt.Errorf("avatar_config exceeds 32 KiB limit (%d bytes)", len(cfgBytes))
+	}
+	fresh.AvatarConfig = string(cfgBytes)
+
+	saved, err := e.deps.Store.UpdateBot(tc.ctx, fresh)
+	if err != nil {
+		return "", err
+	}
+	tc.bot = saved
+	if e.deps.Hub != nil {
+		e.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: saved.ID, Payload: saved})
+	}
+
+	resp := map[string]any{
+		"ok":            true,
+		"avatar_head":   saved.AvatarHead,
+		"avatar_config": json.RawMessage(saved.AvatarConfig),
+	}
+	if goldeneyeNote != "" {
+		resp["note"] = goldeneyeNote
+	}
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// avatarSummary renders a clean JSON summary of the bot's current avatar head,
+// parsed avatar_config, and the available ratchet/goldeneye catalogs.
+func avatarSummary(bot model.Bot) (string, error) {
+	cfg := map[string]any{}
+	if strings.TrimSpace(bot.AvatarConfig) != "" {
+		_ = json.Unmarshal([]byte(bot.AvatarConfig), &cfg)
+	}
+	b, err := json.Marshal(map[string]any{
+		"avatar_head":       bot.AvatarHead,
+		"avatar_config":     cfg,
+		"ratchet_themes":    model.RatchetColorThemes,
+		"head_shapes":       model.RatchetHeadShapes,
+		"torso_shapes":      model.RatchetTorsoShapes,
+		"chest_styles":      model.RatchetChestStyles,
+		"chest_icons":       model.RatchetChestIcons,
+		"goldeneye_presets": goldeneyePresets,
+		"goldeneye_shapes":  goldeneyeShapes,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// applyHexColorArg applies a single ratchet beam hex color argument onto
+// cfgMap["ratchetColors"]. It returns ok=true when the argument was present
+// (even if it was a no-op "clear"). "clear"/"reset" delete the key.
+func applyHexColorArg(args map[string]any, cfgMap map[string]any, argKey, cfgKey string) (bool, error) {
+	if !argPresent(args, argKey) {
+		return false, nil
+	}
+	s := strings.TrimSpace(strArg(args, argKey))
+	colors, _ := cfgMap["ratchetColors"].(map[string]any)
+	if s == "clear" || s == "reset" {
+		if colors != nil {
+			delete(colors, cfgKey)
+			if len(colors) == 0 {
+				delete(cfgMap, "ratchetColors")
+			} else {
+				cfgMap["ratchetColors"] = colors
+			}
+		}
+		return true, nil
+	}
+	if s == "" {
+		return true, nil
+	}
+	if !hexColorRe.MatchString(s) {
+		return true, fmt.Errorf("%s must be a #RRGGBB hex color or 'clear'", argKey)
+	}
+	if colors == nil {
+		colors = map[string]any{}
+	}
+	colors[cfgKey] = s
+	cfgMap["ratchetColors"] = colors
+	return true, nil
+}
+
+// setMorph stores a clamped Ratchet morph multiplier in cfgMap["ratchetMorph"].
+func setMorph(cfgMap map[string]any, cfgKey string, f float64) {
+	morph, _ := cfgMap["ratchetMorph"].(map[string]any)
+	if morph == nil {
+		morph = map[string]any{}
+	}
+	morph[cfgKey] = f
+	cfgMap["ratchetMorph"] = morph
+}
+
+// argPresent reports whether a tool-call argument key was supplied.
+func argPresent(args map[string]any, key string) bool {
+	_, ok := args[key]
+	return ok
+}
+
+// sanitizeChestSVG validates and lightly sanitizes a custom chest-plate SVG:
+// it trims a UTF-8 BOM and whitespace, enforces the 24 KiB ceiling, rejects
+// scripts/foreignObject/javascript: URLs/event attributes, requires at least
+// one vector geometry element, and wraps bare inner elements in an outer <svg>.
+func sanitizeChestSVG(raw string) (string, error) {
+	raw = strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
+	raw = strings.TrimSpace(raw)
+	if len(raw) > 24576 {
+		return "", fmt.Errorf("chest SVG must be at most 24576 bytes")
+	}
+	if svgScriptRe.MatchString(raw) {
+		return "", fmt.Errorf("chest SVG must not contain <script")
+	}
+	if svgForeignObjectRe.MatchString(raw) {
+		return "", fmt.Errorf("chest SVG must not contain <foreignObject")
+	}
+	if svgJavascriptRe.MatchString(raw) {
+		return "", fmt.Errorf("chest SVG must not contain javascript: URLs")
+	}
+	if svgEventAttrRe.MatchString(raw) {
+		return "", fmt.Errorf("chest SVG must not contain event handler attributes")
+	}
+	if !svgGeometryRe.MatchString(raw) {
+		return "", fmt.Errorf("chest SVG must contain at least one vector geometry element (path, polygon, polyline, circle, ellipse, rect, or line)")
+	}
+	if !svgRootRe.MatchString(raw) {
+		raw = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">` + raw + `</svg>`
+	}
+	return raw, nil
+}

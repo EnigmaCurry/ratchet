@@ -22,6 +22,21 @@ import {
   measureRatchetTitle,
   emitRatchetTitle,
 } from "./ratchet-font.js";
+import {
+  RATCHET_THEMES,
+  RATCHET_HEAD_SHAPES,
+  RATCHET_TORSO_SHAPES,
+  RATCHET_CHEST_STYLES,
+  RATCHET_CHEST_ICONS,
+  pickRandomRatchetTheme,
+  normalizeRatchetConfig,
+  resolveRatchetPalette,
+  resolveRatchetMorph,
+  morphHead3D,
+  morphTorso2D,
+  emitRatchetChestPlate,
+  compileSvgToBeams,
+} from "./ratchet-custom.js";
 
 // ---------------------------------------------------------------------------
 // Tiny vector / matrix math (three.js is intentionally not imported)
@@ -1738,13 +1753,15 @@ class Canvas2DRenderer {
   renderRatchet(state) {
     const c = this.ctx;
     const w = this.canvas.width || RES, h = this.canvas.height || RES;
+    const cfg = normalizeRatchetConfig(state.avatarConfig);
+    const palette = resolveRatchetPalette(cfg);
     c.fillStyle = "#000";
     c.fillRect(0, 0, w, h);
     const cx = w / 2, cy = h * 0.42, R = w * 0.28;
     const open = state.open || 0, round = state.round || 0;
     const lw = Math.max(1, w * 0.012);
-    // Sawtooth crown gear (cyan).
-    c.strokeStyle = "#3ff0ff";
+    // Sawtooth crown gear (secondary).
+    c.strokeStyle = palette.secondaryHex;
     c.lineWidth = lw;
     c.beginPath();
     const teeth = 11, gy = cy - R * 1.18, grr = R * 0.34, gri = R * 0.24;
@@ -1756,21 +1773,21 @@ class Canvas2DRenderer {
     }
     c.closePath();
     c.stroke();
-    // Head outline (green).
-    c.strokeStyle = "#7ee787";
+    // Head outline (primary).
+    c.strokeStyle = palette.primaryHex;
     c.lineWidth = lw;
     c.beginPath();
     c.arc(cx, cy, R, 0, Math.PI * 2);
     c.stroke();
-    // Eyes (gold).
-    c.fillStyle = "#ffd24a";
+    // Eyes (highlight).
+    c.fillStyle = palette.highlightHex;
     const ex = R * 0.44;
     c.fillRect(cx - ex - R * 0.1, cy - R * 0.18, R * 0.2, R * 0.2);
     c.fillRect(cx + ex - R * 0.1, cy - R * 0.18, R * 0.2, R * 0.2);
     // Mouth (opens with state.open, narrows with state.round).
     const mw = R * (0.5 + round * 0.5);
     const mh = Math.max(lw, R * open * 0.55);
-    c.strokeStyle = "#7ee787";
+    c.strokeStyle = palette.primaryHex;
     c.lineWidth = lw;
     c.beginPath();
     c.moveTo(cx - mw, cy + R * 0.5);
@@ -1788,12 +1805,7 @@ class Canvas2DRenderer {
 // "ratchet" vector-CRT phosphor beam renderer (WebGL2 + WebGL1)
 // ---------------------------------------------------------------------------
 
-const MAX_BEAMS = 1536;
-const RAT_GREEN = [0.12, 1, 0.29];
-const RAT_CYAN = [0, 0.76, 1];
-const RAT_AMBER = [1, 0.48, 0.012];
-const RAT_GOLD = [1, 0.91, 0.013];
-const RAT_RED = [1, 0.12, 0.01];
+const MAX_BEAMS = 4096;
 
 function resolveRatchetTitle(avatarConfig, label, fallback = "RATCHET") {
   let cfgObj = null;
@@ -1847,12 +1859,18 @@ class RatchetBeamRenderer {
     this.bobZ = 0;
     this.ratchetTeethAdvanced = 0.14;
     this.thickness = 1;
+    this.cfg = normalizeRatchetConfig(null);
+    this.palette = resolveRatchetPalette(this.cfg);
+    this.headMorph = resolveRatchetMorph(this.cfg).head;
+    this.torsoMorph = resolveRatchetMorph(this.cfg).torso;
   }
 
   // Rotate 3D head points about (621, 425, 0); leave 2D body/title points flat.
   project(p, isHead) {
     if (!isHead) return [p[0], p[1]];
-    let vx = p[0] - 621, vy = p[1] - 425, vz = p[2] || 0;
+    let q = p;
+    if (this.headMorph) q = morphHead3D(p, this.headMorph);
+    let vx = q[0] - 621, vy = q[1] - 425, vz = q[2] || 0;
     let s = Math.sin(this.yaw), c = Math.cos(this.yaw);
     const nx = c * vx - s * vz, nz = s * vx + c * vz;
     vx = nx; vz = nz;
@@ -1862,7 +1880,8 @@ class RatchetBeamRenderer {
   }
 
   anchor(p) {
-    const x = p[0], y = p[1], z = p[2] || 0;
+    const q = this.headMorph ? morphHead3D(p, this.headMorph) : p;
+    const x = q[0], y = q[1], z = q[2] || 0;
     const depth = z * Math.cos(this.yaw) - (x - 621) * Math.sin(this.yaw);
     return [
       621 + (x - 621) * Math.cos(this.yaw) + z * Math.sin(this.yaw),
@@ -1906,9 +1925,15 @@ class RatchetBeamRenderer {
     return Array.from({ length: m }, (_, i) => [x + r * Math.cos(angle + (2 * Math.PI * i) / m), y + r * Math.sin(angle + (2 * Math.PI * i) / m)]);
   }
   eye(a, b, c, d, h) {
-    const mid = mixArr(mixArr(a, b, 0.5), mixArr(d, c, 0.5), 0.5)[1];
+    const es = this.headMorph ? this.headMorph.eyeScale || 1 : 1;
+    const ehs = this.headMorph ? this.headMorph.eyeHeightScale || 1 : 1;
+    const ecx = (a[0] + b[0] + c[0] + d[0]) / 4;
+    const ecy = (a[1] + b[1] + c[1] + d[1]) / 4;
+    const scaleP = (p) => [ecx + (p[0] - ecx) * es, ecy + (p[1] - ecy) * es * ehs, p[2]];
+    const sa = scaleP(a), sb = scaleP(b), sc = scaleP(c), sd = scaleP(d);
+    const mid = mixArr(mixArr(sa, sb, 0.5), mixArr(sd, sc, 0.5), 0.5)[1];
     const lift = (p) => [p[0], mid + (p[1] - mid) * h, p[2]];
-    for (let i = 0; i <= 16; i++) this.beam(lift(mixArr(a, d, i / 16)), lift(mixArr(b, c, i / 16)), RAT_GOLD, 1.65, 0.39);
+    for (let i = 0; i <= 16; i++) this.beam(lift(mixArr(sa, sd, i / 16)), lift(mixArr(sb, sc, i / 16)), this.palette.highlight, 1.65, 0.39);
   }
 
   // Exact physical sawtooth ratchet wheel + spring-loaded locking pawl on crown.
@@ -1917,7 +1942,8 @@ class RatchetBeamRenderer {
     const N = 11;
     const pitchA = (2 * Math.PI) / N;
     const theta = ratchetTeethAdvanced * pitchA;
-    const Rroot = 76, Rtip = 105, Rrim = 54, Rhub = 24;
+    const crownScale = this.headMorph ? this.headMorph.crownScale || 1 : 1;
+    const Rroot = 76 * crownScale, Rtip = 105 * crownScale, Rrim = 54 * crownScale, Rhub = 24 * crownScale;
     const slotY = 192;
     const toothRadiusAt = (worldAngle) => {
       let rel = (worldAngle - theta) % pitchA;
@@ -1943,15 +1969,15 @@ class RatchetBeamRenderer {
       const pt = (r, u) => [cx + r * Math.cos(a0 + u * pitchA), cy + r * Math.sin(a0 + u * pitchA), cz];
       wheelPts.push(pt(Rtip, 0.0), pt(Rroot, 0.05), pt(Rroot, 0.16), pt(Rtip, 0.92), pt(Rtip, 1.0));
     }
-    emitClipped(RAT_GREEN, wheelPts, 2.7, 1.0);
+    emitClipped(this.palette.primary, wheelPts, 2.7, 1.0);
     const rimPts = Array.from({ length: 29 }, (_, i) => {
       const a = -Math.PI - 0.15 + (i / 28) * (Math.PI + 0.3);
       return [cx + Rrim * Math.cos(a), cy + Rrim * Math.sin(a), cz + 5];
     });
-    emitClipped(RAT_CYAN, rimPts, 2.1, 0.92);
+    emitClipped(this.palette.secondary, rimPts, 2.1, 0.92);
     for (let i = 0; i < 6; i++) {
       const a = theta + (i * 2 * Math.PI) / 6;
-      emitClipped(RAT_CYAN, [
+      emitClipped(this.palette.secondary, [
         [cx + Rhub * Math.cos(a), cy + Rhub * Math.sin(a), cz + 9],
         [cx + Rrim * Math.cos(a), cy + Rrim * Math.sin(a), cz + 5],
       ], 1.85, 0.78);
@@ -1960,24 +1986,24 @@ class RatchetBeamRenderer {
       const a = theta + (i * 2 * Math.PI) / 6;
       return [cx + Rhub * Math.cos(a), cy + Rhub * Math.sin(a), cz + 11];
     });
-    emitClipped(RAT_AMBER, hexHub, 2.4, 0.96);
-    this.dot([cx, cy - 3, cz + 13], RAT_GOLD, 4.5, 0.9);
+    emitClipped(this.palette.accent, hexHub, 2.4, 0.96);
+    this.dot([cx, cy - 3, cz + 13], this.palette.highlight, 4.5, 0.9);
     const pawlPivot = [cx - 148, 152, 26];
     const aEngage = -2.26;
     const rContact = toothRadiusAt(aEngage) + 2.5;
     const tip = [cx + rContact * Math.cos(aEngage), cy + rContact * Math.sin(aEngage), cz + 2];
     const spineMid = [pawlPivot[0] + 24, pawlPivot[1] - 38 - (rContact - Rroot) * 0.25, 30];
     const bellyMid = [pawlPivot[0] + 34, pawlPivot[1] - 18 - (rContact - Rroot) * 0.2, 30];
-    this.line(RAT_CYAN, [[cx - 176, 185, 4], [pawlPivot[0] - 8, pawlPivot[1] + 6, 22], [cx - 124, 190, 36]], 2.1, 0.9);
-    this.loop(RAT_AMBER, this.ring(pawlPivot[0], pawlPivot[1], 10, 6).map(([x, y]) => [x, y, 28]), 2.1, 0.95);
-    this.dot(pawlPivot, RAT_GOLD, 4.2, 0.95);
-    this.line(RAT_AMBER, [pawlPivot, spineMid, tip, bellyMid, pawlPivot], 2.5, 1.0);
-    this.dot(tip, RAT_GOLD, 4.4, 0.95);
+    this.line(this.palette.secondary, [[cx - 176, 185, 4], [pawlPivot[0] - 8, pawlPivot[1] + 6, 22], [cx - 124, 190, 36]], 2.1, 0.9);
+    this.loop(this.palette.accent, this.ring(pawlPivot[0], pawlPivot[1], 10, 6).map(([x, y]) => [x, y, 28]), 2.1, 0.95);
+    this.dot(pawlPivot, this.palette.highlight, 4.2, 0.95);
+    this.line(this.palette.accent, [pawlPivot, spineMid, tip, bellyMid, pawlPivot], 2.5, 1.0);
+    this.dot(tip, this.palette.highlight, 4.4, 0.95);
     for (const s of [-1, 1]) {
       const P = (x, y, z = 0) => [640 + s * x, y, z];
-      this.line(RAT_CYAN, [P(0, slotY, 70), P(114, slotY, 52), P(150, 178, 22), P(230, 186, -47)], 2.25, 0.92);
-      this.line(RAT_CYAN, [P(182, 198, -10), P(214, 196, -34), P(226, 212, -24)], 1.9, 0.82);
-      this.dot(P(202, 204, -18), s < 0 ? RAT_RED : RAT_AMBER, 5.5, 0.95);
+      this.line(this.palette.secondary, [P(0, slotY, 70), P(114, slotY, 52), P(150, 178, 22), P(230, 186, -47)], 2.25, 0.92);
+      this.line(this.palette.secondary, [P(182, 198, -10), P(214, 196, -34), P(226, 212, -24)], 1.9, 0.82);
+      this.dot(P(202, 204, -18), s < 0 ? this.palette.alert : this.palette.accent, 5.5, 0.95);
     }
   }
 
@@ -1989,77 +2015,66 @@ class RatchetBeamRenderer {
     for (const s of [-1, 1]) {
       const P = (x, y, z = 0) => [640 + s * x, y, z];
       const trace = (color, pts, r, k) => this.line(color, pts.map((v) => P(...v)), r, k);
-      trace(RAT_CYAN, [[230, 186, -47], [287, 262, 5], [281, 306, 38]]);
-      trace(RAT_GREEN, [[0, 224, 175], [125, 203, 56], [230, 186, -47]], 2.5);
-      trace(RAT_GREEN, [[0, 224, 175], [0, 340, 220]], 1.5, 0.44);
-      trace(RAT_GREEN, [[0, 340, 220], [281, 306, 38], [256, 350, 75], [219, 429, 125], [0, 456, 235]]);
-      trace(RAT_GREEN, [[0, 224, 175], [287, 262, 5], [281, 306, 38]]);
-      trace(RAT_CYAN, [[287, 262, 5], [302, 320, -12], [302, 470, -12], [255, 558, 17], [173, 592 + jaw, 153]]);
-      trace(RAT_CYAN, [[256, 350, 75], [267, 457, 75], [226, 515, 108], [219, 429, 125]]);
-      trace(RAT_CYAN, [[300, 312, -15], [353, 312, -45], [368, 345, -62], [368, 443, -62], [351, 470, -45], [302, 470, -12]]);
-      trace(RAT_GREEN, [[312, 305, -21], [328, 277, -28], [361, 277, -53], [382, 309, -70], [382, 337, -71], [393, 337, -81], [393, 368, -86], [403, 368, -92], [403, 418, -92], [393, 418, -86], [393, 451, -81], [382, 451, -71], [382, 478, -70], [361, 510, -53], [328, 510, -28], [306, 474, -16]]);
-      trace(RAT_GREEN, [[302, 356, 0], [346, 356, -15], [346, 426, -15], [302, 426, 0]]);
-      for (let j = 0; j < 3; j++) trace(RAT_AMBER, [[316, 372 + j * 18], [333, 372 + j * 18]], 2, 0.38 + 0.6 * this.openJaw + 0.2 * Math.sin(this.t * 6 - j));
+      trace(this.palette.secondary, [[230, 186, -47], [287, 262, 5], [281, 306, 38]]);
+      trace(this.palette.primary, [[0, 224, 175], [125, 203, 56], [230, 186, -47]], 2.5);
+      trace(this.palette.primary, [[0, 224, 175], [0, 340, 220]], 1.5, 0.44);
+      trace(this.palette.primary, [[0, 340, 220], [281, 306, 38], [256, 350, 75], [219, 429, 125], [0, 456, 235]]);
+      trace(this.palette.primary, [[0, 224, 175], [287, 262, 5], [281, 306, 38]]);
+      trace(this.palette.secondary, [[287, 262, 5], [302, 320, -12], [302, 470, -12], [255, 558, 17], [173, 592 + jaw, 153]]);
+      trace(this.palette.secondary, [[256, 350, 75], [267, 457, 75], [226, 515, 108], [219, 429, 125]]);
+      trace(this.palette.secondary, [[300, 312, -15], [353, 312, -45], [368, 345, -62], [368, 443, -62], [351, 470, -45], [302, 470, -12]]);
+      trace(this.palette.primary, [[312, 305, -21], [328, 277, -28], [361, 277, -53], [382, 309, -70], [382, 337, -71], [393, 337, -81], [393, 368, -86], [403, 368, -92], [403, 418, -92], [393, 418, -86], [393, 451, -81], [382, 451, -71], [382, 478, -70], [361, 510, -53], [328, 510, -28], [306, 474, -16]]);
+      trace(this.palette.primary, [[302, 356, 0], [346, 356, -15], [346, 426, -15], [302, 426, 0]]);
+      for (let j = 0; j < 3; j++) trace(this.palette.accent, [[316, 372 + j * 18], [333, 372 + j * 18]], 2, 0.38 + 0.6 * this.openJaw + 0.2 * Math.sin(this.t * 6 - j));
       this.eye(P(220, 335, 109), P(51, 358, 209), P(84, 397, 194), P(188, 382, 136), blink);
-      trace(RAT_GREEN, [[219, 429, 125], [226, 515, 108], [173, 592 + jaw, 153], [0, 610 + jaw, 214]]);
-      trace(RAT_CYAN, [[173, 592 + jaw, 153], [135, 641 + jaw, 123], [0, 648 + jaw, 180]]);
-      trace(RAT_GREEN, [[255, 558, 17], [197, 612 + jaw * 0.48, 63], [135, 641 + jaw, 123]]);
+      trace(this.palette.primary, [[219, 429, 125], [226, 515, 108], [173, 592 + jaw, 153], [0, 610 + jaw, 214]]);
+      trace(this.palette.secondary, [[173, 592 + jaw, 153], [135, 641 + jaw, 123], [0, 648 + jaw, 180]]);
+      trace(this.palette.primary, [[255, 558, 17], [197, 612 + jaw * 0.48, 63], [135, 641 + jaw, 123]]);
       const w = 133 - 49 * this.roundness - 12 * this.openJaw, h = 67 * this.openJaw;
-      trace(RAT_GREEN, [[0, 495 - h * 0.18, 244], [w * 0.65, 491 - h * 0.1, 231], [w, 481 + h * 0.26, 213], [w + 8, 472 + h * 0.32, 211]], 3.5);
+      trace(this.palette.primary, [[0, 495 - h * 0.18, 244], [w * 0.65, 491 - h * 0.1, 231], [w, 481 + h * 0.26, 213], [w + 8, 472 + h * 0.32, 211]], 3.5);
       if (this.openJaw > 0.012) {
-        trace(RAT_GREEN, [[w, 481 + h * 0.26, 213], [w * 0.72, 492 + h * 0.68, 228], [w * 0.4, 495 + h * 0.82, 241], [0, 495 + h * 0.82, 244]], 3, Math.min(1, this.openJaw * 6));
+        trace(this.palette.primary, [[w, 481 + h * 0.26, 213], [w * 0.72, 492 + h * 0.68, 228], [w * 0.4, 495 + h * 0.82, 241], [0, 495 + h * 0.82, 244]], 3, Math.min(1, this.openJaw * 6));
       }
     }
   }
 
   body() {
     this.head = 0;
-    this.line(RAT_CYAN, [[317, 651], [357, 631], this.anchor([414, 585 + 5.28 * this.openJaw, 40])]);
-    this.line(RAT_CYAN, [[357, 631], [574, 706]]);
-    this.line(RAT_CYAN, [[425, 652], this.anchor([475, 625 + 15 * this.openJaw, 92])]);
-    this.line(RAT_CYAN, [this.anchor([821, 620 + 13.5 * this.openJaw, 78]), [799, 696], [782, 736]]);
-    this.line(RAT_GREEN, [[130, 1027], [20, 845], [96, 694], [257, 632], [398, 688]]);
-    this.line(RAT_CYAN, [[96, 694], [262, 740], [398, 688], [423, 734]]);
-    this.line(RAT_GREEN, [[20, 845], [174, 931], [212, 1017]]);
-    this.line(RAT_CYAN, [[174, 931], [262, 740]]);
-    this.line(RAT_GREEN, [[847, 711], [933, 662], [1129, 722], [1224, 861], [1137, 1026]]);
-    this.line(RAT_GREEN, [[1129, 722], [1021, 763], [1070, 940], [1224, 861]]);
-    this.line(RAT_CYAN, [[799, 696], [1021, 763], [1070, 940], [1030, 1025]]);
-    this.line(RAT_CYAN, [[213, 1027], [213, 950], [292, 769], [574, 706], [608, 691], [681, 693], [717, 720], [966, 792], [1035, 950], [1035, 1009]]);
-    this.line(RAT_CYAN, [[225, 924], [295, 1026]]); this.line(RAT_CYAN, [[1029, 935], [958, 1026]]);
-    this.line(RAT_GREEN, [[295, 1026], [497, 1006], [645, 1002], [802, 1006], [958, 1026]]);
-    const phase = this.dispatch;
-    this.loop(RAT_AMBER, this.ring(645, 757, 55, 6), 3.4);
-    if (phase < 1) this.loop(RAT_GOLD, this.ring(645, 757, 8 + 35 * phase, 6), 2, 1 - phase);
-    for (let i = 0; i < 3; i++) {
-      const x = 400 + i * 243, p = phase - i * 0.23;
-      const path = [[[598, 776], [574, 793], [424, 821], [400, 857]], [[645, 805], [645, 857]], [[692, 776], [717, 793], [866, 821], [886, 857]]][i];
-      this.line(RAT_AMBER, path, 2.15);
-      if (p >= 0 && p < 0.65) {
-        const u = (p / 0.65) * (path.length - 1), j = Math.floor(u);
-        this.dot(mixArr(path[j], path[j + 1], u - j), RAT_GOLD, 6);
-      }
-      const lit = Math.max(0, 1 - Math.abs(p - 0.74) * 1.9);
-      const bot = (pts) => pts.map(([a, b]) => [x + a, 926 + b]);
-      const wire = lit > 0.5 ? RAT_GOLD : RAT_GREEN;
-      this.line(wire, bot([[-11, -61], [9, -61], [5, -71], [-5, -71], [-11, -61]]), 2);
-      this.line(wire, bot([[0, -61], [0, -39]]), 2);
-      this.loop(wire, bot([[-46, -23], [-32, -39], [31, -39], [46, -23], [46, 22], [32, 40], [-32, 40], [-46, 22]]), 2.3);
-      this.line(wire, bot([[-46, -23], [0, -10], [46, -23]]), 2);
-      for (const s of [-1, 1]) {
-        this.line(wire, bot([[46 * s, -16], [63 * s, -13], [63 * s, 17], [46 * s, 21]]), 2);
-        this.beam([x + 13 * s, 7 + 926], [x + 29 * s, 926], RAT_GOLD, 4 + lit * 2);
-      }
-      if (lit > 0) this.dot([x, 930], RAT_AMBER, 20, 0.23 * lit);
-    }
+    const T = (pt) => morphTorso2D(pt, this.torsoMorph);
+    this.line(this.palette.secondary, [T([317, 651]), T([357, 631]), this.anchor([414, 585 + 5.28 * this.openJaw, 40])]);
+    this.line(this.palette.secondary, [T([357, 631]), T([574, 706])]);
+    this.line(this.palette.secondary, [T([425, 652]), this.anchor([475, 625 + 15 * this.openJaw, 92])]);
+    this.line(this.palette.secondary, [this.anchor([821, 620 + 13.5 * this.openJaw, 78]), T([799, 696]), T([782, 736])]);
+    this.line(this.palette.primary, [T([130, 1027]), T([20, 845]), T([96, 694]), T([257, 632]), T([398, 688])]);
+    this.line(this.palette.secondary, [T([96, 694]), T([262, 740]), T([398, 688]), T([423, 734])]);
+    this.line(this.palette.primary, [T([20, 845]), T([174, 931]), T([212, 1017])]);
+    this.line(this.palette.secondary, [T([174, 931]), T([262, 740])]);
+    this.line(this.palette.primary, [T([847, 711]), T([933, 662]), T([1129, 722]), T([1224, 861]), T([1137, 1026])]);
+    this.line(this.palette.primary, [T([1129, 722]), T([1021, 763]), T([1070, 940]), T([1224, 861])]);
+    this.line(this.palette.secondary, [T([799, 696]), T([1021, 763]), T([1070, 940]), T([1030, 1025])]);
+    this.line(this.palette.secondary, [T([213, 1027]), T([213, 950]), T([292, 769]), T([574, 706]), T([608, 691]), T([681, 693]), T([717, 720]), T([966, 792]), T([1035, 950]), T([1035, 1009])]);
+    this.line(this.palette.secondary, [T([225, 924]), T([295, 1026])]);
+    this.line(this.palette.secondary, [T([1029, 935]), T([958, 1026])]);
+    this.line(this.palette.primary, [T([295, 1026]), T([497, 1006]), T([645, 1002]), T([802, 1006]), T([958, 1026])]);
+    emitRatchetChestPlate(this, this.cfg, this.palette, (this.torsoMorph && this.torsoMorph.chestScale) || 1, {
+      t: this.t,
+      openJaw: this.openJaw,
+      roundness: this.roundness,
+      dispatch: this.dispatch,
+    });
   }
 
   title(rawText) {
-    emitRatchetTitle(this, rawText, { color: RAT_AMBER });
+    emitRatchetTitle(this, rawText, { color: this.palette.accent });
   }
 
   emit(state) {
     const compact = !!state.compact;
+    this.cfg = normalizeRatchetConfig(state.avatarConfig);
+    this.palette = resolveRatchetPalette(this.cfg);
+    const morphs = resolveRatchetMorph(this.cfg);
+    this.headMorph = morphs.head;
+    this.torsoMorph = morphs.torso;
     this.t = state.t || 0;
     this.openJaw = state.open || 0;
     this.roundness = state.round || 0;
@@ -2726,7 +2741,7 @@ function getStaticAvatarDataURL(headId, avatarConfig = null) {
   if (typeof document === "undefined") return "";
   const norm = normalizeAvatarHead(headId);
   const cfgStr =
-    norm === "goldeneye"
+    norm === "goldeneye" || norm === "ratchet"
       ? typeof avatarConfig === "string"
         ? avatarConfig
         : avatarConfig && typeof avatarConfig === "object"
@@ -2809,7 +2824,7 @@ function thumbState(headId, open, wide, round, avatarConfig = null) {
 
 function thumbCacheKeyForCanvas(cv) {
   const hid = normalizeAvatarHead(cv.dataset.headId);
-  const cfg = hid === "goldeneye" ? (cv.dataset.avatarConfig || "") : "";
+  const cfg = hid === "goldeneye" || hid === "ratchet" ? (cv.dataset.avatarConfig || "") : "";
   return hid + "\u0000" + cfg;
 }
 
@@ -2831,7 +2846,7 @@ function paintThumbnails() {
       speakingCanvas = cv;
     } else {
       const hid = normalizeAvatarHead(cv.dataset.headId);
-      const cfg = hid === "goldeneye" ? (cv.dataset.avatarConfig || "") : "";
+      const cfg = hid === "goldeneye" || hid === "ratchet" ? (cv.dataset.avatarConfig || "") : "";
       const key = hid + "\u0000" + cfg;
       let grp = calmGroups.get(key);
       if (!grp) {
@@ -2853,7 +2868,7 @@ function paintThumbnails() {
   // The speaking bot gets a live mouth.
   if (speakingCanvas) {
     const hid = normalizeAvatarHead(speakingCanvas.dataset.headId);
-    const cfg = hid === "goldeneye" ? (speakingCanvas.dataset.avatarConfig || "") : null;
+    const cfg = hid === "goldeneye" || hid === "ratchet" ? (speakingCanvas.dataset.avatarConfig || "") : null;
     thumbRenderer.render(thumbState(hid, S.open, S.wide, S.round, cfg));
     stampThumb(speakingCanvas);
   }
@@ -3088,4 +3103,17 @@ export {
   AVATAR_HEADS,
   GOLDENEYE_PRESETS,
   GOLDENEYE_SHAPES,
+  RATCHET_THEMES,
+  RATCHET_HEAD_SHAPES,
+  RATCHET_TORSO_SHAPES,
+  RATCHET_CHEST_STYLES,
+  RATCHET_CHEST_ICONS,
+  pickRandomRatchetTheme,
+  normalizeRatchetConfig,
+  resolveRatchetPalette,
+  resolveRatchetMorph,
+  morphHead3D,
+  morphTorso2D,
+  emitRatchetChestPlate,
+  compileSvgToBeams,
 };

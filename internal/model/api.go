@@ -110,6 +110,18 @@ type PodWithDetails struct {
 	Bots     []Bot       `json:"bots"`
 }
 
+// ReorderPodsRequest is posted to PUT /api/pods/order to persist a new
+// drag-and-drop ordering for all Pods.
+type ReorderPodsRequest struct {
+	PodIDs []string `json:"pod_ids"`
+}
+
+// ReorderPodBotsRequest is posted to PUT /api/pods/{podID}/bots/order to persist
+// a new drag-and-drop ordering for a Pod's Bots.
+type ReorderPodBotsRequest struct {
+	BotIDs []string `json:"bot_ids"`
+}
+
 // ThreadResponse is returned by GET /api/bots/{botID}/messages.
 type ThreadResponse struct {
 	Messages     []Message      `json:"messages"`

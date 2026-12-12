@@ -124,6 +124,7 @@ func (s *Server) registerRoutes() {
 	// Pods
 	authed.HandleFunc("GET /api/pods", s.handleListPods)
 	authed.HandleFunc("POST /api/pods", s.handleCreatePod)
+	authed.HandleFunc("PUT /api/pods/order", s.handleReorderPods)
 	authed.HandleFunc("GET /api/pods/{podID}", s.handleGetPod)
 	authed.HandleFunc("PUT /api/pods/{podID}", s.handleUpdatePod)
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.handleDeletePod)
@@ -157,6 +158,7 @@ func (s *Server) registerRoutes() {
 	// Bots
 	authed.HandleFunc("GET /api/pods/{podID}/bots", s.handleListPodBots)
 	authed.HandleFunc("POST /api/pods/{podID}/bots", s.handleCreateBot)
+	authed.HandleFunc("PUT /api/pods/{podID}/bots/order", s.handleReorderPodBots)
 	authed.HandleFunc("GET /api/bots/{botID}", s.handleGetBot)
 	authed.HandleFunc("PUT /api/bots/{botID}", s.handleUpdateBot)
 	authed.HandleFunc("POST /api/bots/{botID}/avatar/generate-texture", s.handleGenerateBotAvatarTexture)
@@ -467,14 +469,42 @@ func validateAvatarConfig(raw string) error {
 	if raw == "" {
 		return nil
 	}
-	if len(raw) > 8192 {
-		return fmt.Errorf("avatar_config must be at most 8192 bytes")
+	if len(raw) > 32768 {
+		return fmt.Errorf("avatar_config must be at most 32768 bytes")
 	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return fmt.Errorf("avatar_config must be a valid JSON object")
 	}
 	return nil
+}
+
+// ensureDefaultRatchetThemeConfig injects a random ratchet color theme into a
+// bot's avatar_config whenever the active head is the default "ratchet" shader
+// and neither "ratchetTheme" nor "theme" is already set. It returns the original
+// config untouched when the head is goldeneye/cyber or a theme is present.
+func ensureDefaultRatchetThemeConfig(avatarHead, rawConfig string) string {
+	if avatarHead != "" && avatarHead != model.AvatarHeadRatchet {
+		return rawConfig
+	}
+	m := map[string]any{}
+	if strings.TrimSpace(rawConfig) != "" {
+		if err := json.Unmarshal([]byte(rawConfig), &m); err != nil {
+			return rawConfig
+		}
+	}
+	if theme, _ := m["ratchetTheme"].(string); strings.TrimSpace(theme) != "" {
+		return rawConfig
+	}
+	if theme, _ := m["theme"].(string); strings.TrimSpace(theme) != "" {
+		return rawConfig
+	}
+	m["ratchetTheme"] = model.RandomRatchetTheme()
+	b, err := json.Marshal(m)
+	if err != nil {
+		return rawConfig
+	}
+	return string(b)
 }
 
 // handleTranscribe accepts a recorded voice clip (multipart file or base64
@@ -759,6 +789,68 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// handleReorderPods persists a new drag-and-drop ordering for all Pods.
+func (s *Server) handleReorderPods(w http.ResponseWriter, r *http.Request) {
+	var req model.ReorderPodsRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.PodIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "pod_ids must not be empty")
+		return
+	}
+	if err := s.deps.Store.ReorderPods(r.Context(), req.PodIDs); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "pods_reordered", Payload: map[string]any{"pod_ids": req.PodIDs}})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pod_ids": req.PodIDs})
+}
+
+// handleReorderPodBots persists a new drag-and-drop ordering for a Pod's Bots.
+func (s *Server) handleReorderPodBots(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if s.isPodLocked(pod) {
+		s.writeStoreError(w, model.ErrPodLocked)
+		return
+	}
+	var req model.ReorderPodBotsRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.BotIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "bot_ids must not be empty")
+		return
+	}
+	if err := s.deps.Store.ReorderPodBots(r.Context(), pod.ID, req.BotIDs); err != nil {
+		if strings.Contains(err.Error(), "does not belong to pod") {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	if pod.Encrypted && s.deps.Vault != nil {
+		s.deps.Vault.TouchPod(pod.ID)
+	}
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{
+			Type:    "bots_reordered",
+			PodID:   pod.ID,
+			Payload: map[string]any{"pod_id": pod.ID, "bot_ids": req.BotIDs},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pod_id": pod.ID, "bot_ids": req.BotIDs})
+}
+
 type podMutationRequest struct {
 	model.Pod
 	EnvPtr           *map[string]string `json:"env"`
@@ -969,6 +1061,7 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		ContextWindow: s.deps.Cfg.DefaultContextTokens,
 		DefaultCwd:    "/workspace",
 		State:         model.BotStateSleeping,
+		AvatarConfig:  ensureDefaultRatchetThemeConfig("", ""),
 	}); err != nil {
 		if created.Encrypted && s.deps.Vault != nil {
 			s.deps.Vault.LockPod(created.ID)
@@ -1415,6 +1508,7 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	req.AvatarConfig = ensureDefaultRatchetThemeConfig(req.AvatarHead, req.AvatarConfig)
 
 	created, err := s.deps.Store.CreateBot(r.Context(), req)
 	if err != nil {
@@ -2705,12 +2799,18 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
+	bot, pod, ok := s.requireUnlockedBot(w, r)
+	if !ok {
 		return
 	}
 	if err := s.deps.Store.CancelSchedule(r.Context(), r.PathValue("scheduleID"), r.PathValue("botID")); err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if s.deps.Hub != nil {
+		if freshBot, gerr := s.deps.Store.GetBot(r.Context(), bot.ID); gerr == nil {
+			s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: freshBot.ID, Payload: freshBot})
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

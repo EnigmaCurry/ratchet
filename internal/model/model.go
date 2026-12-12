@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,6 +57,51 @@ const (
 	AvatarHeadCyber     = "cyber"
 	AvatarHeadGoldeneye = "goldeneye"
 )
+
+// RatchetColorThemes enumerates the canonical phosphor color themes for the
+// vector-CRT "ratchet" avatar shader.
+var RatchetColorThemes = []string{
+	"classic",
+	"amber-crt",
+	"outrun",
+	"cobalt",
+	"crimson",
+	"emerald-gold",
+	"ultraviolet",
+	"monochrome",
+}
+
+// RatchetHeadShapes enumerates the 3D head morph presets for the ratchet avatar.
+var RatchetHeadShapes = []string{"standard", "warden", "titan", "scout", "visor", "savant"}
+
+// RatchetTorsoShapes enumerates the torso & shoulder frame presets.
+var RatchetTorsoShapes = []string{"standard", "heavy", "sleek", "compact"}
+
+// RatchetChestStyles enumerates the ratchet chest plate styles.
+var RatchetChestStyles = []string{"dispatch", "reactor", "waveform", "circuit", "icon", "svg", "none"}
+
+// RatchetChestIcons enumerates the built-in Simple-Icons / tech emblem slugs for
+// the ratchet chest plate.
+var RatchetChestIcons = []string{
+	"docker", "kubernetes", "linux", "nixos", "ubuntu", "git", "github", "gitlab",
+	"go", "rust", "python", "javascript", "typescript", "postgresql", "sqlite", "redis",
+	"nginx", "cloudflare", "digitalocean", "openai", "terminal", "shield", "bolt", "wrench",
+	"database", "globe", "brain", "code",
+}
+
+// RandomRatchetTheme returns a uniformly-random ratchet color theme using
+// crypto/rand, falling back to "classic" when the source of randomness is
+// unavailable.
+func RandomRatchetTheme() string {
+	if len(RatchetColorThemes) == 0 {
+		return "classic"
+	}
+	var b [1]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "classic"
+	}
+	return RatchetColorThemes[int(b[0])%len(RatchetColorThemes)]
+}
 
 // Event types for messages and mailbox_events.
 const (
@@ -129,35 +175,38 @@ type Pod struct {
 	EncryptedDEK            string            `json:"-"`                 // AES-256-GCM sealed 256-bit DEK; never serialized to JSON
 	AutoLockSeconds         int               `json:"auto_lock_seconds"` // inactivity auto-lock timeout in seconds (default 12 hours)
 	Locked                  bool              `json:"locked"`            // runtime derived: true when Encrypted && key not in RAM
+	SortOrder               int               `json:"sort_order"`
 	CreatedAt               time.Time         `json:"created_at"`
 }
 
 // Bot represents an event-driven agent inside a Pod with one lifelong thread.
 type Bot struct {
-	ID                 string            `json:"id"`
-	PodID              string            `json:"pod_id"`
-	Name               string            `json:"name"`
-	DisplayName        string            `json:"display_name"`
-	Description        string            `json:"description"`
-	SystemPrompt       string            `json:"system_prompt"`
-	Model              string            `json:"model"`
-	VisionModel        string            `json:"vision_model,omitempty"`
-	ReasoningEffort    string            `json:"reasoning_effort"`
-	Temperature        float64           `json:"temperature"`
-	TTSEnabled         bool              `json:"tts_enabled"`
-	TTSVoice           string            `json:"tts_voice"`
-	AvatarHead         string            `json:"avatar_head"`
-	AvatarConfig       string            `json:"avatar_config,omitempty"`
-	LatestReplySeq     int64             `json:"latest_reply_seq,omitempty"`
-	ContextWindow      int               `json:"context_window"`
-	DefaultCwd         string            `json:"default_cwd"`
-	Env                map[string]string `json:"env"`
-	DisabledSkills     []string          `json:"disabled_skills"`
-	ActiveCheckpointID string            `json:"active_checkpoint_id,omitempty"`
-	State              string            `json:"state"`
-	CurrentActivity    string            `json:"current_activity,omitempty"`
-	StateSeq           uint64            `json:"state_seq,omitempty"`
-	CreatedAt          time.Time         `json:"created_at"`
+	ID                  string            `json:"id"`
+	PodID               string            `json:"pod_id"`
+	Name                string            `json:"name"`
+	DisplayName         string            `json:"display_name"`
+	Description         string            `json:"description"`
+	SystemPrompt        string            `json:"system_prompt"`
+	Model               string            `json:"model"`
+	VisionModel         string            `json:"vision_model,omitempty"`
+	ReasoningEffort     string            `json:"reasoning_effort"`
+	Temperature         float64           `json:"temperature"`
+	TTSEnabled          bool              `json:"tts_enabled"`
+	TTSVoice            string            `json:"tts_voice"`
+	AvatarHead          string            `json:"avatar_head"`
+	AvatarConfig        string            `json:"avatar_config,omitempty"`
+	LatestReplySeq      int64             `json:"latest_reply_seq,omitempty"`
+	ContextWindow       int               `json:"context_window"`
+	DefaultCwd          string            `json:"default_cwd"`
+	Env                 map[string]string `json:"env"`
+	DisabledSkills      []string          `json:"disabled_skills"`
+	ActiveCheckpointID  string            `json:"active_checkpoint_id,omitempty"`
+	State               string            `json:"state"`
+	CurrentActivity     string            `json:"current_activity,omitempty"`
+	StateSeq            uint64            `json:"state_seq,omitempty"`
+	SortOrder           int               `json:"sort_order"`
+	ActiveScheduleCount int               `json:"active_schedule_count"`
+	CreatedAt           time.Time         `json:"created_at"`
 }
 
 // BotLiveState is the ephemeral, in-memory snapshot of a bot's in-flight turn:
@@ -630,7 +679,7 @@ type FetchResult struct {
 
 // SSEEvent is broadcast to connected Web UI clients for live updates.
 type SSEEvent struct {
-	Type    string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, tts_speak
+	Type    string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, tts_speak, pods_reordered, bots_reordered
 	PodID   string `json:"pod_id,omitempty"`
 	BotID   string `json:"bot_id,omitempty"`
 	Payload any    `json:"payload"`
@@ -658,6 +707,7 @@ type Store interface {
 	UpdatePod(ctx context.Context, pod Pod) (Pod, error)
 	DeletePod(ctx context.Context, id string) error
 	IsPodPrivilegedActive(podID string) bool
+	ReorderPods(ctx context.Context, podIDs []string) error
 
 	// Bots
 	CreateBot(ctx context.Context, bot Bot) (Bot, error)
@@ -669,6 +719,7 @@ type Store interface {
 	UpdateBotState(ctx context.Context, botID, state string) error
 	SetBotActiveCheckpoint(ctx context.Context, botID, checkpointID string) error
 	DeleteBot(ctx context.Context, id string) error
+	ReorderPodBots(ctx context.Context, podID string, botIDs []string) error
 
 	// Messages & FTS5
 	AppendMessage(ctx context.Context, msg Message) (Message, error)

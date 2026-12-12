@@ -120,6 +120,7 @@ func (s *fakeStore) IsPodPrivilegedActive(podID string) bool {
 	}
 	return false
 }
+func (s *fakeStore) ReorderPods(ctx context.Context, podIDs []string) error { return nil }
 
 func (s *fakeStore) CreateBot(ctx context.Context, b model.Bot) (model.Bot, error) {
 	s.mu.Lock()
@@ -200,6 +201,9 @@ func (s *fakeStore) DeleteBot(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.bots, id)
+	return nil
+}
+func (s *fakeStore) ReorderPodBots(ctx context.Context, podID string, botIDs []string) error {
 	return nil
 }
 

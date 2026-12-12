@@ -428,8 +428,9 @@ func (f *fakeStore) ListPods(ctx context.Context) ([]model.Pod, error) { return 
 func (f *fakeStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, error) {
 	return pod, nil
 }
-func (f *fakeStore) DeletePod(ctx context.Context, id string) error { return nil }
-func (f *fakeStore) IsPodPrivilegedActive(podID string) bool        { return false }
+func (f *fakeStore) DeletePod(ctx context.Context, id string) error         { return nil }
+func (f *fakeStore) IsPodPrivilegedActive(podID string) bool                { return false }
+func (f *fakeStore) ReorderPods(ctx context.Context, podIDs []string) error { return nil }
 func (f *fakeStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, error) {
 	return bot, nil
 }
@@ -448,6 +449,9 @@ func (f *fakeStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, er
 }
 func (f *fakeStore) UpdateBotState(ctx context.Context, botID, state string) error { return nil }
 func (f *fakeStore) DeleteBot(ctx context.Context, id string) error                { return nil }
+func (f *fakeStore) ReorderPodBots(ctx context.Context, podID string, botIDs []string) error {
+	return nil
+}
 func (f *fakeStore) AppendMessage(ctx context.Context, msg model.Message) (model.Message, error) {
 	return msg, nil
 }

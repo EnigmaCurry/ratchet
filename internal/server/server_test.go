@@ -5243,3 +5243,250 @@ func TestSecretAlertAndBuiltinPromptEndpoints(t *testing.T) {
 		t.Fatal("builtin_prompt (no bot) must be non-empty")
 	}
 }
+
+func TestReorderPodsAndBotsEndpoints(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12, LLMDefaultModel: "Qwen4-35B-A3B", DefaultContextTokens: 32768}
+	fa := &fakeActor{st: st}
+	sb := newFakeSandbox()
+	hub := &fakeHub{}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Actor:           fa,
+		Hub:             hub,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	authHeader := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+	do := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rd io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		authHeader(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Create three pods via the API.
+	var pods []model.Pod
+	for _, slug := range []string{"alpha", "beta", "gamma"} {
+		rec := do(http.MethodPost, "/api/pods", map[string]any{"slug": slug, "display_name": slug})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create pod %s: %d %s", slug, rec.Code, rec.Body.String())
+		}
+		var p model.Pod
+		_ = json.Unmarshal(rec.Body.Bytes(), &p)
+		pods = append(pods, p)
+	}
+
+	// Reorder pods: gamma, alpha, beta.
+	rec := do(http.MethodPut, "/api/pods/order", model.ReorderPodsRequest{PodIDs: []string{pods[2].ID, pods[0].ID, pods[1].ID}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/pods/order: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Empty pod_ids -> 400.
+	rec = do(http.MethodPut, "/api/pods/order", model.ReorderPodsRequest{PodIDs: []string{}})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty pod_ids expected 400, got %d", rec.Code)
+	}
+
+	// GET /api/pods reflects the new order.
+	listRec := do(http.MethodGet, "/api/pods", nil)
+	var detail []model.PodWithDetails
+	_ = json.Unmarshal(listRec.Body.Bytes(), &detail)
+	if len(detail) != 3 || detail[0].ID != pods[2].ID || detail[1].ID != pods[0].ID || detail[2].ID != pods[1].ID {
+		t.Fatalf("pod order = %+v", detail)
+	}
+
+	// SSE pods_reordered broadcast.
+	sawPodsReordered := false
+	for _, ev := range hub.events() {
+		if ev.Type == "pods_reordered" {
+			sawPodsReordered = true
+		}
+	}
+	if !sawPodsReordered {
+		t.Fatal("expected pods_reordered SSE event")
+	}
+
+	// Create a second bot in pods[0] and reorder them.
+	rec = do(http.MethodPost, "/api/pods/"+pods[0].ID+"/bots", map[string]any{"name": "second", "display_name": "Second"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create second bot: %d %s", rec.Code, rec.Body.String())
+	}
+	var second model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &second)
+
+	firstRec := do(http.MethodGet, "/api/pods/"+pods[0].ID+"/bots", nil)
+	var podBots []model.Bot
+	_ = json.Unmarshal(firstRec.Body.Bytes(), &podBots)
+	if len(podBots) != 2 {
+		t.Fatalf("expected 2 bots in pod, got %d", len(podBots))
+	}
+	var firstID string
+	for _, b := range podBots {
+		if b.ID != second.ID {
+			firstID = b.ID
+		}
+	}
+
+	rec = do(http.MethodPut, "/api/pods/"+pods[0].ID+"/bots/order", model.ReorderPodBotsRequest{BotIDs: []string{second.ID, firstID}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT bots/order: %d %s", rec.Code, rec.Body.String())
+	}
+
+	afterRec := do(http.MethodGet, "/api/pods/"+pods[0].ID+"/bots", nil)
+	var after []model.Bot
+	_ = json.Unmarshal(afterRec.Body.Bytes(), &after)
+	if len(after) != 2 || after[0].ID != second.ID || after[1].ID != firstID {
+		t.Fatalf("bot order after reorder = %+v", after)
+	}
+
+	sawBotsReordered := false
+	for _, ev := range hub.events() {
+		if ev.Type == "bots_reordered" && ev.PodID == pods[0].ID {
+			sawBotsReordered = true
+		}
+	}
+	if !sawBotsReordered {
+		t.Fatal("expected bots_reordered SSE event")
+	}
+
+	// Empty bot_ids -> 400.
+	rec = do(http.MethodPut, "/api/pods/"+pods[0].ID+"/bots/order", model.ReorderPodBotsRequest{BotIDs: []string{}})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty bot_ids expected 400, got %d", rec.Code)
+	}
+
+	// Reordering bots on a locked encrypted Pod -> 423.
+	lockedPod, err := st.CreatePod(context.Background(), model.Pod{Slug: "locked", DisplayName: "Locked", Encrypted: true})
+	if err != nil {
+		t.Fatalf("CreatePod locked: %v", err)
+	}
+	rec = do(http.MethodPut, "/api/pods/"+lockedPod.ID+"/bots/order", model.ReorderPodBotsRequest{BotIDs: []string{"any"}})
+	if rec.Code != http.StatusLocked {
+		t.Fatalf("locked bot reorder expected 423, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCreateBotAvatarThemeAndLargeConfig(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12, LLMDefaultModel: "Qwen4-35B-A3B", DefaultContextTokens: 32768}
+	fa := &fakeActor{st: st}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Actor:           fa,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	authHeader := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+	do := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rd io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rd = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		authHeader(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := do(http.MethodPost, "/api/pods", map[string]any{"slug": "avatars", "display_name": "Avatars"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create pod: %d %s", rec.Code, rec.Body.String())
+	}
+	var pod model.Pod
+	_ = json.Unmarshal(rec.Body.Bytes(), &pod)
+
+	// The default bot auto-created with the Pod gets a random ratchetTheme.
+	botsRec := do(http.MethodGet, "/api/pods/"+pod.ID+"/bots", nil)
+	var defaultBots []model.Bot
+	_ = json.Unmarshal(botsRec.Body.Bytes(), &defaultBots)
+	if len(defaultBots) != 1 {
+		t.Fatalf("expected 1 default bot, got %d", len(defaultBots))
+	}
+	var themeCfg map[string]any
+	if err := json.Unmarshal([]byte(defaultBots[0].AvatarConfig), &themeCfg); err != nil {
+		t.Fatalf("default bot avatar_config invalid: %v (%q)", err, defaultBots[0].AvatarConfig)
+	}
+	if th, _ := themeCfg["ratchetTheme"].(string); th == "" {
+		t.Fatalf("default bot missing ratchetTheme: %+v", themeCfg)
+	} else {
+		found := false
+		for _, cand := range model.RatchetColorThemes {
+			if cand == th {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("default bot ratchetTheme %q not a known theme", th)
+		}
+	}
+
+	// A newly created bot with no avatar_head/avatar_config also gets a theme.
+	rec = do(http.MethodPost, "/api/pods/"+pod.ID+"/bots", map[string]any{"name": "fresh", "display_name": "Fresh"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create fresh bot: %d %s", rec.Code, rec.Body.String())
+	}
+	var fresh model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &fresh)
+	themeCfg = map[string]any{}
+	if err := json.Unmarshal([]byte(fresh.AvatarConfig), &themeCfg); err != nil {
+		t.Fatalf("fresh bot avatar_config invalid: %v", err)
+	}
+	if th, _ := themeCfg["ratchetTheme"].(string); th == "" {
+		t.Fatalf("fresh bot missing ratchetTheme: %+v", themeCfg)
+	}
+
+	// A large (< 32 KiB) avatar_config with chestSvg is accepted.
+	inner := strings.Repeat(`<path d="M0 0 L10 10"/>`, 800)
+	svg := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">` + inner + `</svg>`
+	cfgBytes, _ := json.Marshal(map[string]any{"ratchetTheme": "cobalt", "chestSvg": svg})
+	if len(cfgBytes) <= 8192 || len(cfgBytes) >= 32768 {
+		t.Fatalf("test config size %d not in (8192, 32768) range", len(cfgBytes))
+	}
+	rec = do(http.MethodPost, "/api/pods/"+pod.ID+"/bots", map[string]any{
+		"name": "big", "avatar_head": "ratchet", "avatar_config": string(cfgBytes),
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("large avatar_config expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var big model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &big)
+	if !strings.Contains(big.AvatarConfig, "chestSvg") {
+		t.Fatalf("large config lost chestSvg: %q", big.AvatarConfig)
+	}
+
+	// Oversized (> 32 KiB) avatar_config is rejected.
+	tooBig, _ := json.Marshal(map[string]any{"ratchetTheme": "cobalt", "chestSvg": strings.Repeat("x", 33000)})
+	rec = do(http.MethodPost, "/api/pods/"+pod.ID+"/bots", map[string]any{
+		"name": "toobig", "avatar_head": "ratchet", "avatar_config": string(tooBig),
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized avatar_config expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

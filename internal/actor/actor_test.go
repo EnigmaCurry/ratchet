@@ -1863,3 +1863,146 @@ func TestBuildSystemPrefixPlacesBuiltinBeforeCustom(t *testing.T) {
 		t.Fatal("custom prompt not appended")
 	}
 }
+
+func TestConfigureAvatarTool(t *testing.T) {
+	env, ctx := newTestEnv(t)
+
+	pod := model.Pod{ID: "pod-1", Slug: "p1", DisplayName: "p1", CreatedBy: "user@example.com"}
+	if _, err := env.store.CreatePod(ctx, pod); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot := env.addBot("bot-1", "pod-1", "worker")
+
+	sub, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "chain-1", hop: 0}
+
+	// action="get" returns a catalog summary.
+	out, err := env.engine.toolConfigureAvatar(tc, map[string]any{"action": "get"})
+	if err != nil {
+		t.Fatalf("configure_avatar get: %v", err)
+	}
+	for _, want := range []string{"avatar_head", "ratchet_themes", "head_shapes", "torso_shapes", "chest_styles", "chest_icons", "goldeneye_presets", "goldeneye_shapes"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("get summary missing %q: %s", want, out)
+		}
+	}
+
+	// Update ratchet theme + hex colors + morphs + built-in chest icon.
+	_, err = env.engine.toolConfigureAvatar(tc, map[string]any{
+		"action":          "update",
+		"ratchet_theme":   "outrun",
+		"primary_color":   "#ff0000",
+		"secondary_color": "#00ff00",
+		"head_shape":      "titan",
+		"torso_shape":     "heavy",
+		"head_width":      1.3,
+		"chest_icon":      "docker",
+	})
+	if err != nil {
+		t.Fatalf("configure_avatar update: %v", err)
+	}
+	got, err := env.store.GetBot(ctx, "bot-1")
+	if err != nil {
+		t.Fatalf("GetBot: %v", err)
+	}
+	if got.AvatarHead != model.AvatarHeadRatchet {
+		t.Fatalf("avatar_head = %q, want ratchet", got.AvatarHead)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(got.AvatarConfig), &cfg); err != nil {
+		t.Fatalf("avatar_config invalid: %v (%q)", err, got.AvatarConfig)
+	}
+	if cfg["ratchetTheme"] != "outrun" {
+		t.Fatalf("ratchetTheme = %v", cfg["ratchetTheme"])
+	}
+	if cfg["headShape"] != "titan" || cfg["torsoShape"] != "heavy" {
+		t.Fatalf("shapes = %v / %v", cfg["headShape"], cfg["torsoShape"])
+	}
+	if cfg["chestIcon"] != "docker" || cfg["chestStyle"] != "icon" {
+		t.Fatalf("chest = %v / %v", cfg["chestIcon"], cfg["chestStyle"])
+	}
+	colors, _ := cfg["ratchetColors"].(map[string]any)
+	if colors["primary"] != "#ff0000" || colors["secondary"] != "#00ff00" {
+		t.Fatalf("ratchetColors = %v", colors)
+	}
+	morph, _ := cfg["ratchetMorph"].(map[string]any)
+	if morph["headWidth"] != 1.3 {
+		t.Fatalf("ratchetMorph = %v", morph)
+	}
+
+	// Inline custom SVG chest plate.
+	svg := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/></svg>`
+	if _, err := env.engine.toolConfigureAvatar(tc, map[string]any{"action": "update", "chest_svg": svg}); err != nil {
+		t.Fatalf("configure_avatar chest_svg: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if cfg["chestStyle"] != "svg" {
+		t.Fatalf("chestStyle = %v, want svg", cfg["chestStyle"])
+	}
+	if sv, _ := cfg["chestSvg"].(string); !strings.Contains(sv, "<circle") {
+		t.Fatalf("chestSvg = %q", sv)
+	}
+
+	// XSS SVG is rejected.
+	bad := `<svg><script>alert(1)</script><path d="M0 0"/></svg>`
+	if _, err := env.engine.toolConfigureAvatar(tc, map[string]any{"action": "update", "chest_svg": bad}); err == nil {
+		t.Fatal("expected <script> SVG to be rejected")
+	} else if !strings.Contains(err.Error(), "script") {
+		t.Fatalf("unexpected XSS error: %v", err)
+	}
+
+	// chest_svg_path loads a file from /workspace.
+	env.sandbox.writtenFiles["/workspace/bots/worker/emblem.svg"] = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100"/></svg>`
+	if _, err := env.engine.toolConfigureAvatar(tc, map[string]any{"action": "update", "chest_svg_path": "/workspace/bots/worker/emblem.svg"}); err != nil {
+		t.Fatalf("configure_avatar chest_svg_path: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if sv, _ := cfg["chestSvg"].(string); !strings.Contains(sv, "<rect") {
+		t.Fatalf("chest_svg_path chestSvg = %q", sv)
+	}
+
+	// Goldeneye texture_path + preset + eye color.
+	env.sandbox.writtenFiles["/workspace/textures/face.png"] = "PNG-BYTES"
+	if _, err := env.engine.toolConfigureAvatar(tc, map[string]any{
+		"action":           "update",
+		"avatar_head":      "goldeneye",
+		"goldeneye_preset": "agent",
+		"goldeneye_shape":  "oval",
+		"eye_color":        "#00aaff",
+		"texture_path":     "/workspace/textures/face.png",
+	}); err != nil {
+		t.Fatalf("configure_avatar goldeneye: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	if got.AvatarHead != model.AvatarHeadGoldeneye {
+		t.Fatalf("avatar_head = %q, want goldeneye", got.AvatarHead)
+	}
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if cfg["preset"] != "agent" || cfg["shape"] != "oval" || cfg["eyeColor"] != "#00aaff" {
+		t.Fatalf("goldeneye cfg = %v", cfg)
+	}
+	if tex, _ := cfg["texture"].(string); !strings.Contains(tex, "/api/pods/") {
+		t.Fatalf("texture = %v", cfg["texture"])
+	}
+
+	// A bot_updated SSE event was broadcast for the bot.
+	sawBotUpdated := false
+loop:
+	for {
+		select {
+		case ev := <-sub:
+			if ev.Type == "bot_updated" && ev.BotID == "bot-1" {
+				sawBotUpdated = true
+			}
+		case <-time.After(30 * time.Millisecond):
+			break loop
+		}
+	}
+	if !sawBotUpdated {
+		t.Fatal("expected bot_updated SSE event from configure_avatar")
+	}
+}

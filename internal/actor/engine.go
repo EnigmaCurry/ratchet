@@ -156,6 +156,16 @@ func (e *Engine) tickSchedules(ctx context.Context, now time.Time) {
 		}
 		if err := e.enqueueTimerEvent(ctx, sc); err == nil {
 			_ = e.deps.Store.UpdateScheduleAfterRun(ctx, sc.ID, nextRun, enabled)
+			// A one-shot timer flips enabled=false after it fires, which changes
+			// the bot's derived active_schedule_count; broadcast so the UI badge
+			// updates live.
+			if !enabled && e.deps.Hub != nil {
+				if freshBot, gerr := e.deps.Store.GetBot(ctx, sc.BotID); gerr == nil {
+					if pod, perr := e.deps.Store.GetPod(ctx, freshBot.PodID); perr == nil && !e.isPodLocked(pod) {
+						e.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: freshBot.ID, Payload: freshBot})
+					}
+				}
+			}
 		} else if errors.Is(err, model.ErrPodLocked) {
 			// Leave next_run_at untouched so the schedule fires once unlocked.
 			continue

@@ -1,4 +1,4 @@
-import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES } from "/avatar.js";
+import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
 import { paintGoldeneyeTemplate } from "/goldeneye.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -93,6 +93,12 @@ const MIN_SIDE_BY_SIDE_SHELL_PX = 1100;
 // side-by-side with the tree rail; below it the viewer shows alone with a tree
 // toggle, so Chat is never squashed.
 const WIDE_WORKSPACE_SHELL_PX = 1460;
+// File tree rail sizing when side-by-side with the preview column: initial
+// width is treated as the minimum, and widening the tree always preserves at
+// least a reachable sliver of the preview pane on the right.
+const WS_TREE_MIN_PX = 232;
+const WS_PREVIEW_MIN_SLIVER_PX = 120;
+const WS_TREE_RESIZER_PX = 6;
 let lastWorkspaceBreakpoint = null;
 
 function workspaceShellWidth() {
@@ -118,7 +124,10 @@ function workspaceBreakpoint() {
 
 function syncResponsiveWorkspaceMode() {
   const breakpoint = workspaceBreakpoint();
-  if (lastWorkspaceBreakpoint === breakpoint) return;
+  if (lastWorkspaceBreakpoint === breakpoint) {
+    applyWorkspaceSplit();
+    return;
+  }
   const prevBreakpoint = lastWorkspaceBreakpoint;
   const wasSideBySide = prevBreakpoint === "wide" || prevBreakpoint === "medium";
   lastWorkspaceBreakpoint = breakpoint;
@@ -169,6 +178,7 @@ const state = {
   mobileActivePane: "chat", // "chat" | "files" | "terminal" on narrow windows/phones
   unreadShownFile: false, // badge dot on the narrow Files tab when show_file fires off-screen
   workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
+  workspaceTreePx: null, // custom pixel width of .ws-tree-rail (>= WS_TREE_MIN_PX; null = default)
   workspaceByPod: new Map(), // podId -> workspace pane state
   terminalsByPod: new Map(), // podId -> live terminal controller (xterm + WS)
   lastReadSeqByBot: new Map(), // botId -> seq last read/acknowledged by this browser
@@ -315,6 +325,13 @@ function workspaceSplitPxInitial() {
   if (v === null || v === "") return null;
   const n = parseInt(v, 10);
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function workspaceTreePxInitial() {
+  const v = storageGet("ratchet.workspaceTreePx");
+  if (v === null || v === "") return null;
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) && n >= WS_TREE_MIN_PX ? n : null;
 }
 
 // Restore persisted UI state on startup.
@@ -1093,11 +1110,22 @@ function renderHeader() {
       <span class="header-error-label">${errCount === 1 ? "error" : "errors"}</span>
     </button>`
       : "";
+  const activeSchedCount = allBots().reduce((sum, x) => sum + (Number(x.active_schedule_count) || 0), 0);
+  const schedulesBadgeHtml =
+    activeSchedCount >= 1
+      ? `
+    <button type="button" id="header-schedules-badge" class="header-schedules-btn" data-action="open-active-schedules" title="${escAttr(`${activeSchedCount} active schedule${activeSchedCount === 1 ? "" : "s"} — click to view or cancel`)}" aria-label="${escAttr(`${activeSchedCount} active schedule${activeSchedCount === 1 ? "" : "s"}`)}">
+      <span class="header-schedules-icon" aria-hidden="true">⏱</span>
+      <span class="header-schedules-count">${activeSchedCount}</span>
+      <span class="header-schedules-label">${activeSchedCount === 1 ? "schedule" : "schedules"}</span>
+    </button>`
+      : "";
   $("#header").innerHTML = `
     ${titleHtml}
     <div class="header-spacer"></div>
     ${threadActionsHtml}
     ${errorBadgeHtml}
+    ${schedulesBadgeHtml}
     <div class="user-menu-wrap">
       <button type="button" id="user-email-btn" class="user-email-btn ${open ? "open" : ""}" data-action="toggle-user-menu" aria-haspopup="menu" aria-expanded="${open}">
         <span class="user-email-text">${esc(user)}</span>
@@ -1150,8 +1178,9 @@ function renderHeader() {
           <div class="user-menu-status-row"><span>Model</span><span class="mono">${esc((me && me.default_model) || "…")}</span></div>
           <div class="user-menu-status-row"><span>SearXNG</span><span>${me && me.searxng_enabled ? "Enabled" : "Disabled"}</span></div>
           <div class="user-menu-status-row"><span>Voice STT</span><span>${esc(me && me.stt_enabled ? (me.stt_model || "Enabled") : "Disabled")}</span></div>
-          <div class="user-menu-status-row"><span>Phonon TTS</span><span>${me && me.tts_enabled && !isPrimaryAudioTab() ? "Secondary tab (muted)" : esc(me && me.tts_enabled ? (me.tts_default_voice || "Enabled") : "Disabled")}</span></div>
+          <div class="user-menu-status-row"><span>Phonon TTS</span><span>${esc(me && me.tts_enabled ? (me.tts_default_voice || "Enabled") : "Disabled")}</span></div>
           <div class="user-menu-status-row"><span>Image Gen</span><span>${esc(imgGenOn ? imgGenModel : "Disabled")}</span></div>
+          <div class="user-menu-meta muted" data-audio-tab-status ${peekIsPrimaryAudioTab() ? "hidden" : ""}>Secondary tab (muted)</div>
         </div>
       </div>
     </div>
@@ -1396,7 +1425,7 @@ function renderBotRow(bot) {
     : "";
   const headId = normalizeAvatarHead(bot.avatar_head);
   return `
-    <div class="bot-row ${selected ? "selected" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(bot.id)}">
+    <div class="bot-row ${selected ? "selected" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(bot.id)}" draggable="true" data-bot-drag-id="${escAttr(bot.id)}" data-bot-pod-id="${escAttr(bot.pod_id)}">
       <span class="bot-avatar-badge ${s}" ${activity ? `title="${escAttr(activity)}"` : ""}>
         <canvas class="bot-row-avatar ${headId === "cyber" ? "is-pixelated" : ""}" width="${headId === "cyber" ? 80 : 96}" height="${headId === "cyber" ? 80 : 96}" data-bot-id="${escAttr(bot.id)}" data-head-id="${escAttr(headId)}" data-avatar-config="${escAttr(bot.avatar_config || "")}"></canvas>
         <span class="status-dot ${s}"></span>
@@ -1431,7 +1460,7 @@ function renderPodSection(pod) {
   const podHover = pod.display_name && pod.slug && pod.display_name !== pod.slug ? `${pod.display_name} (${pod.slug})` : podTitle;
   return `
     <div class="pod-section">
-      <div class="pod-row ${open ? "open" : ""} ${locked ? "locked" : ""} ${isSelectedLocked ? "selected-locked" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}">
+      <div class="pod-row ${open ? "open" : ""} ${locked ? "locked" : ""} ${isSelectedLocked ? "selected-locked" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}" draggable="true" data-pod-drag-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
         <span class="pod-name" title="${escAttr(podHover)}">${esc(podTitle)}</span>
         <span class="pod-pills">${vmPill(vm, pod)}${priv}${restart}${podUnreadBadge}
@@ -1816,13 +1845,30 @@ function claimPrimaryAudioTab(reason) {
   } catch {
     /* ignore */
   }
-  if (state.userMenuOpen) renderHeader();
+  syncUserMenuAudioStatus();
 }
 
 function demoteThisAudioTab() {
   if (ttsPlayer.speaking || ttsPlayer.queue.length > 0) {
     stopTtsPlayback({ clearQueue: true });
   }
+  syncUserMenuAudioStatus();
+}
+
+// Pure read-only check used by renderHeader() so drawing the header NEVER
+// claims the audio lease (which used to re-render the header mid-pointerdown
+// and swallow the user-menu item clicks).
+function peekIsPrimaryAudioTab() {
+  const rec = readPrimaryAudioLease();
+  return !rec || rec.tabId === AUDIO_TAB_ID;
+}
+
+// Surgical DOM update that flips the "Secondary tab (muted)" status line in
+// place without touching #header.innerHTML (which would tear down the open
+// #user-menu-popover between mousedown and mouseup).
+function syncUserMenuAudioStatus() {
+  const el = document.querySelector("[data-audio-tab-status]");
+  if (el) el.hidden = peekIsPrimaryAudioTab();
 }
 
 function isPrimaryAudioTab() {
@@ -6419,8 +6465,8 @@ function openPodModal(existing) {
     : tabBar(
         "pod-tab",
         p.encrypted
-          ? [...configTabs, ["vm", "Container"], ["binaries", "Binaries"], ["skills", "Skills"]]
-          : [...configTabs, ["vm", "Container"], ["binaries", "Binaries"], ["webhooks", "Webhooks"], ["skills", "Skills"]],
+          ? [...configTabs, ["vm", "Container"], ["binaries", "Binaries"], ["skills", "Skills"], ["danger", "Danger Zone"]]
+          : [...configTabs, ["vm", "Container"], ["binaries", "Binaries"], ["webhooks", "Webhooks"], ["skills", "Skills"], ["danger", "Danger Zone"]],
         "general"
       );
 
@@ -6580,12 +6626,7 @@ function openPodModal(existing) {
           "Comma-separated; empty means any active privileged pod"
         )}
       </div>
-      <div data-pod-form-footer style="display:flex; gap:8px; justify-content:flex-end; margin-top:14px">
-        ${
-          !isNew
-            ? `<button type="button" class="btn danger" data-action="delete-pod" data-pod-id="${escAttr(p.id)}" ${p.encrypted ? 'title="Requires hardware security key touch to delete"' : ""}>${p.encrypted ? "🔑 Delete Pod" : "Delete Pod"}</button>`
-            : ""
-        }
+      <div class="pod-form-footer" data-pod-form-footer>
         <button type="submit" class="btn primary">${isNew ? "Create Pod" : "Save Changes"}</button>
       </div>
     </form>
@@ -6596,7 +6637,18 @@ function openPodModal(existing) {
       <div data-pane="vm" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>
       <div data-pane="binaries" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>
       ${!p.encrypted ? '<div data-pane="webhooks" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>' : ""}
-      <div data-pane="skills" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>`
+      <div data-pane="skills" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>
+      <div data-pane="danger" hidden>
+        <div class="pod-danger-zone">
+          <div class="pod-danger-head"><strong>⚠ Permanently delete ${esc(p.display_name || p.slug)}</strong></div>
+          <p class="small muted" style="margin:6px 0 12px">
+            Deleting this Pod permanently destroys all of its bots, chat transcripts, schedules, container, isolated network, and its persistent <code>/workspace</code> volume (<code>ratchet-ws-${esc(p.slug)}</code>). This action cannot be undone.
+          </p>
+          <div style="display:flex; justify-content:flex-end">
+            <button type="button" class="btn danger" data-action="delete-pod" data-pod-id="${escAttr(p.id)}" ${p.encrypted ? 'title="Requires hardware security key touch to delete"' : ""}>${p.encrypted ? "🔑 Permanently Delete Pod" : "Permanently Delete Pod"}</button>
+          </div>
+        </div>
+      </div>`
     }`;
 
   openModal(isNew ? "New Pod" : `Pod · ${esc(p.display_name || p.slug)}`, body, {
@@ -7638,6 +7690,94 @@ async function togglePodSkill(podId, cb) {
 
 // --- Bot modal -------------------------------------------------------------
 
+const GOLDENEYE_CONFIG_KEYS = ["preset", "shape", "eyeColor", "texture", "retro"];
+const RATCHET_CONFIG_KEYS = ["ratchetTheme", "ratchetColors", "headShape", "torsoShape", "ratchetMorph", "chestStyle", "chestIcon", "chestSvg", "title"];
+
+function parseAvatarConfigObject(raw) {
+  if (raw && typeof raw === "string") {
+    try {
+      const p = JSON.parse(raw);
+      if (p && typeof p === "object" && !Array.isArray(p)) return p;
+    } catch {
+      /* ignore */
+    }
+    return {};
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  return {};
+}
+
+// Parses the Ratchet avatar_config, optionally assigning a random theme when
+// none is set (used when opening + New Bot so it starts with a fresh theme).
+function parseBotRatchetConfig(raw, opts = {}) {
+  const cfg = normalizeRatchetConfig(raw);
+  const obj = parseAvatarConfigObject(raw);
+  const hasTheme = Boolean(obj.ratchetTheme || obj.theme);
+  if (opts.randomThemeIfUnset && !hasTheme) {
+    cfg.ratchetTheme = pickRandomRatchetTheme();
+  }
+  return cfg;
+}
+
+function buildRatchetConfigFromForm(form) {
+  const themeSel = form.querySelector("#bot-rat-theme");
+  const headSel = form.querySelector("#bot-rat-head-shape");
+  const torsoSel = form.querySelector("#bot-rat-torso-shape");
+  const chestSel = form.querySelector("#bot-rat-chest-style");
+  const iconSel = form.querySelector("#bot-rat-chest-icon");
+  const svgTa = form.querySelector("#bot-rat-chest-svg");
+  const colorsWrap = form.querySelector(".rat-swatches");
+  const cfg = {
+    ratchetTheme: themeSel ? themeSel.value : "classic",
+    headShape: headSel ? headSel.value : "standard",
+    torsoShape: torsoSel ? torsoSel.value : "standard",
+    chestStyle: chestSel ? chestSel.value : "dispatch",
+    chestIcon: iconSel ? iconSel.value : "docker",
+  };
+  const custom = {};
+  if (colorsWrap && colorsWrap.dataset.customColors === "1") {
+    for (const inp of colorsWrap.querySelectorAll('input[data-rat-color]')) {
+      const v = String(inp.value || "").trim();
+      if (/^#[0-9a-fA-F]{6}$/.test(v)) custom[inp.dataset.ratColor] = v;
+    }
+  }
+  if (Object.keys(custom).length) cfg.ratchetColors = custom;
+  const svgText = svgTa ? svgTa.value.trim() : "";
+  if (svgText) cfg.chestSvg = svgText;
+  return cfg;
+}
+
+// Module-level preview sync used by delegated ratchet actions (Randomize,
+// Reset colors, icon pills, SVG upload/clear) so they can live-update the TV
+// without reaching into openBotModal's onMount closure.
+function syncBotModalAvatarPreview() {
+  const form = document.querySelector('#modal-root form[data-form="bot"]');
+  if (!form) return;
+  const headSel = form.querySelector("#bot-avatar-head-select");
+  if (!headSel) return;
+  const head = normalizeAvatarHead(headSel.value);
+  const gePanel = form.querySelector("#bot-goldeneye-panel");
+  const ratPanel = form.querySelector("#bot-ratchet-panel");
+  if (gePanel) gePanel.hidden = head !== "goldeneye";
+  if (ratPanel) ratPanel.hidden = head !== "ratchet";
+  state.previewAvatarHead = head;
+  const botId = form.dataset.botId || "";
+  const existing = botId ? findBot(botId) : null;
+  const baseCfg = parseAvatarConfigObject(existing ? existing.avatar_config : "");
+  if (head === "goldeneye") {
+    for (const k of GOLDENEYE_CONFIG_KEYS) delete baseCfg[k];
+    Object.assign(baseCfg, buildGoldeneyeConfigFromForm(form, form.dataset.podId || ""));
+    state.previewAvatarConfig = JSON.stringify(baseCfg);
+  } else if (head === "ratchet") {
+    for (const k of RATCHET_CONFIG_KEYS) delete baseCfg[k];
+    Object.assign(baseCfg, buildRatchetConfigFromForm(form));
+    state.previewAvatarConfig = JSON.stringify(baseCfg);
+  } else {
+    state.previewAvatarConfig = "";
+  }
+  syncAvatarTVMeta();
+}
+
 function parseBotGoldeneyeConfig(raw) {
   let obj = {};
   if (raw && typeof raw === "string") {
@@ -7811,6 +7951,63 @@ function openBotModal(existing, podId) {
       }
     </div>`;
 
+  const ratchet = parseBotRatchetConfig(b.avatar_config, { randomThemeIfUnset: isNew });
+  const ratchetPalette = resolveRatchetPalette(ratchet);
+  const ratchetThemeOpts = RATCHET_THEMES.map(
+    (t) => `<option value="${escAttr(t.id)}" ${t.id === ratchet.ratchetTheme ? "selected" : ""}>${esc(t.label)}</option>`
+  ).join("");
+  const ratchetHeadOpts = RATCHET_HEAD_SHAPES.map(
+    (s) => `<option value="${escAttr(s.id)}" ${s.id === ratchet.headShape ? "selected" : ""}>${esc(s.label)}</option>`
+  ).join("");
+  const ratchetTorsoOpts = RATCHET_TORSO_SHAPES.map(
+    (s) => `<option value="${escAttr(s.id)}" ${s.id === ratchet.torsoShape ? "selected" : ""}>${esc(s.label)}</option>`
+  ).join("");
+  const ratchetChestOpts = RATCHET_CHEST_STYLES.map(
+    (s) => `<option value="${escAttr(s.id)}" ${s.id === ratchet.chestStyle ? "selected" : ""}>${esc(s.label)}</option>`
+  ).join("");
+  const ratchetIconOpts = RATCHET_CHEST_ICONS.map(
+    (ic) => `<option value="${escAttr(ic.id)}" ${ic.id === ratchet.chestIcon ? "selected" : ""}>${esc(ic.label)}</option>`
+  ).join("");
+  const ratchetIconPills = RATCHET_CHEST_ICONS.map(
+    (ic) => `<button type="button" class="rat-icon-pill ${ic.id === ratchet.chestIcon ? "active" : ""}" data-action="pick-ratchet-icon" data-icon-id="${escAttr(ic.id)}" title="${escAttr(ic.label)}">${esc(ic.label)}</button>`
+  ).join("");
+  const ratchetPanel = `
+    <div id="bot-ratchet-panel" class="vault-pod-box" style="margin:6px 0 12px" ${avatarHead === "ratchet" ? "" : "hidden"}>
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; flex-wrap:wrap">
+        <strong style="font-size:12.5px">🤖 Ratchet Vector-CRT Customization</strong>
+        <button type="button" class="btn ghost small" data-action="randomize-ratchet-avatar">🎲 Randomize Look</button>
+      </div>
+      <div class="field-row triple">
+        ${field("Color theme", `<select name="rat_theme" id="bot-rat-theme">${ratchetThemeOpts}</select>`)}
+        ${field("Head morph", `<select name="rat_head_shape" id="bot-rat-head-shape">${ratchetHeadOpts}</select>`)}
+        ${field("Torso frame", `<select name="rat_torso_shape" id="bot-rat-torso-shape">${ratchetTorsoOpts}</select>`)}
+      </div>
+      <div class="rat-color-row">
+        <span class="small muted">Custom colors</span>
+        <div class="rat-swatches" data-custom-colors="${ratchet.ratchetColors && Object.keys(ratchet.ratchetColors).length ? "1" : "0"}">
+          <label class="rat-swatch"><span>Primary</span><input type="color" data-rat-color="primary" value="${escAttr(ratchetPalette.primaryHex)}"></label>
+          <label class="rat-swatch"><span>Secondary</span><input type="color" data-rat-color="secondary" value="${escAttr(ratchetPalette.secondaryHex)}"></label>
+          <label class="rat-swatch"><span>Accent</span><input type="color" data-rat-color="accent" value="${escAttr(ratchetPalette.accentHex)}"></label>
+          <label class="rat-swatch"><span>Eyes</span><input type="color" data-rat-color="highlight" value="${escAttr(ratchetPalette.highlightHex)}"></label>
+          <button type="button" class="btn ghost small" data-action="reset-ratchet-colors">Reset to theme</button>
+        </div>
+      </div>
+      ${field("Chest plate style", `<select name="rat_chest_style" id="bot-rat-chest-style">${ratchetChestOpts}</select>`)}
+      <div id="bot-rat-icon-box" ${ratchet.chestStyle === "icon" ? "" : "hidden"}>
+        ${field("Chest icon", `<select name="rat_chest_icon" id="bot-rat-chest-icon">${ratchetIconOpts}</select>`)}
+        <div class="rat-icon-grid">${ratchetIconPills}</div>
+      </div>
+      <div id="bot-rat-svg-box" ${ratchet.chestStyle === "svg" ? "" : "hidden"}>
+        <div style="display:flex; gap:6px; align-items:center; margin-bottom:6px; flex-wrap:wrap">
+          <button type="button" class="btn small" data-action="upload-ratchet-svg">⬆ Upload .svg</button>
+          <input type="file" id="bot-rat-svg-file" accept=".svg,image/svg+xml" hidden>
+          <button type="button" class="btn ghost small" data-action="clear-ratchet-svg">Clear</button>
+          <span id="bot-rat-svg-status" class="small muted"></span>
+        </div>
+        <textarea id="bot-rat-chest-svg" rows="4" class="mono" spellcheck="false" placeholder="<svg viewBox=&quot;0 0 24 24&quot;><path d=&quot;...&quot;/></svg>">${esc(ratchet.chestSvg)}</textarea>
+      </div>
+    </div>`;
+
   const pod = state.pods.find((p) => p.id === podId) || null;
   const podLocked = Boolean(pod && isPodLocked(pod));
   const botSt = !isNew ? botStateOf(b).state || "sleeping" : "sleeping";
@@ -7820,7 +8017,6 @@ function openBotModal(existing, podId) {
     ["model", "Model"],
     ["runtime", "Runtime"],
     ["skills", "Skills"],
-    ...(!isNew ? [["schedules", "Schedules"]] : []),
   ];
 
   const body = `
@@ -7837,6 +8033,7 @@ function openBotModal(existing, podId) {
           ${field("Avatar (TV shader)", `<select name="avatar_head" id="bot-avatar-head-select">${AVATAR_HEADS.map((h) => `<option value="${escAttr(h.id)}" ${h.id === avatarHead ? "selected" : ""}>${esc(h.label)}</option>`).join("")}</select>`, "Shader head shown on the TV set and beside this bot in the sidebar")}
         </div>
         ${goldeneyePanel}
+        ${ratchetPanel}
         <div class="field">
           <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:5px">
             <label style="margin-bottom:0">Built-in Ratchet system prompt (read-only)</label>
@@ -7889,19 +8086,10 @@ function openBotModal(existing, podId) {
           <div id="bot-skill-list"><div class="muted small">Loading skills…</div></div>
         </div>
       </div>
-      ${
-        !isNew
-          ? `<div data-pane="schedules" hidden>
-               <div class="muted small" style="margin:4px 0 10px">Recurring cron jobs and timers registered for this bot:</div>
-               <div id="bot-schedules-list"><div class="muted small">${podLocked ? "Unlock this Pod to view or manage schedules." : "Loading schedules…"}</div></div>
-             </div>`
-          : ""
-      }
       <div style="display:flex; gap:8px; align-items:center; justify-content:space-between; flex-wrap:wrap; margin-top:14px">
         ${
           !isNew
             ? `<div style="display:flex; gap:8px; flex-wrap:wrap">
-                 <button type="button" class="btn ghost" data-action="schedules" data-bot-id="${escAttr(b.id)}" ${podLocked ? "disabled" : ""}>Schedules</button>
                  <button type="button" class="btn ghost" id="bot-modal-compact-btn" data-action="compact" data-bot-id="${escAttr(b.id)}" ${podLocked || botActive ? "disabled" : ""}>${botSt === "compacting" ? "Compacting…" : "Compact"}</button>
                </div>`
             : `<div></div>`
@@ -7964,17 +8152,29 @@ function openBotModal(existing, podId) {
           }
         });
       }
-      // Live-preview the chosen shader head (and Goldeneye character options)
-      // on the top-left TV set as soon as the user adjusts any picker.
+      // Live-preview the chosen shader head (Goldeneye + Ratchet customization
+      // options) on the top-left TV set as soon as the user adjusts any picker.
       const avatarSel = root.querySelector("#bot-avatar-head-select");
       const gePanel = root.querySelector("#bot-goldeneye-panel");
+      const ratPanel = root.querySelector("#bot-ratchet-panel");
       const syncModalAvatarPreview = () => {
         if (!avatarSel) return;
         const head = normalizeAvatarHead(avatarSel.value);
         if (gePanel) gePanel.hidden = head !== "goldeneye";
+        if (ratPanel) ratPanel.hidden = head !== "ratchet";
         state.previewAvatarHead = head;
-        state.previewAvatarConfig =
-          head === "goldeneye" && form ? JSON.stringify(buildGoldeneyeConfigFromForm(form, podId)) : "";
+        const baseCfg = parseAvatarConfigObject(existing ? existing.avatar_config : "");
+        if (head === "goldeneye" && form) {
+          for (const k of GOLDENEYE_CONFIG_KEYS) delete baseCfg[k];
+          Object.assign(baseCfg, buildGoldeneyeConfigFromForm(form, podId));
+          state.previewAvatarConfig = JSON.stringify(baseCfg);
+        } else if (head === "ratchet" && form) {
+          for (const k of RATCHET_CONFIG_KEYS) delete baseCfg[k];
+          Object.assign(baseCfg, buildRatchetConfigFromForm(form));
+          state.previewAvatarConfig = JSON.stringify(baseCfg);
+        } else {
+          state.previewAvatarConfig = "";
+        }
         syncAvatarTVMeta();
       };
       if (avatarSel) {
@@ -8002,6 +8202,94 @@ function openBotModal(existing, podId) {
           }
         }
       }
+      // Ratchet customization studio: every change live-previews at 60 FPS.
+      const syncRatchetSvgStatus = () => {
+        const statusEl = root.querySelector("#bot-rat-svg-status");
+        if (!statusEl) return;
+        const ta = root.querySelector("#bot-rat-chest-svg");
+        const text = ta ? ta.value.trim() : "";
+        if (!text) {
+          statusEl.textContent = "Paste or upload an SVG (<path>, <polygon>, <circle>, <rect>) ≤ 24 KB";
+          return;
+        }
+        if (text.length > 24 * 1024) {
+          statusEl.textContent = "SVG too large (≤ 24 KB)";
+          return;
+        }
+        try {
+          const beams = compileSvgToBeams(text, { R: 60 });
+          statusEl.textContent = `✓ Compiled ${beams.length} phosphor beam segment${beams.length === 1 ? "" : "s"}`;
+        } catch {
+          statusEl.textContent = "SVG could not be compiled";
+        }
+      };
+      const syncRatchetSubBoxes = () => {
+        const chestSel = root.querySelector("#bot-rat-chest-style");
+        const iconBox = root.querySelector("#bot-rat-icon-box");
+        const svgBox = root.querySelector("#bot-rat-svg-box");
+        if (chestSel && iconBox) iconBox.hidden = chestSel.value !== "icon";
+        if (chestSel && svgBox) svgBox.hidden = chestSel.value !== "svg";
+      };
+      const ratPanelEl = root.querySelector("#bot-ratchet-panel");
+      if (ratPanelEl) {
+        for (const sel of ["#bot-rat-theme", "#bot-rat-head-shape", "#bot-rat-torso-shape", "#bot-rat-chest-style", "#bot-rat-chest-icon"]) {
+          const inp = root.querySelector(sel);
+          if (inp) {
+            inp.addEventListener("change", () => {
+              syncRatchetSubBoxes();
+              syncModalAvatarPreview();
+            });
+          }
+        }
+        const themeSel = root.querySelector("#bot-rat-theme");
+        if (themeSel) {
+          themeSel.addEventListener("change", () => {
+            const colorsWrap = root.querySelector(".rat-swatches");
+            if (colorsWrap && colorsWrap.dataset.customColors !== "1") {
+              const theme = RATCHET_THEMES.find((t) => t.id === themeSel.value);
+              if (theme) {
+                for (const inp of colorsWrap.querySelectorAll("input[data-rat-color]")) {
+                  const hex = theme[inp.dataset.ratColor === "highlight" ? "highlightHex" : inp.dataset.ratColor + "Hex"];
+                  if (hex) inp.value = hex;
+                }
+              }
+            }
+          });
+        }
+        for (const inp of ratPanelEl.querySelectorAll('input[data-rat-color]')) {
+          inp.addEventListener("input", () => {
+            const colorsWrap = root.querySelector(".rat-swatches");
+            if (colorsWrap) colorsWrap.dataset.customColors = "1";
+            syncModalAvatarPreview();
+          });
+        }
+        const svgTa = root.querySelector("#bot-rat-chest-svg");
+        if (svgTa) {
+          svgTa.addEventListener("input", () => {
+            syncRatchetSvgStatus();
+            syncModalAvatarPreview();
+          });
+          syncRatchetSvgStatus();
+        }
+        const svgFile = root.querySelector("#bot-rat-svg-file");
+        if (svgFile) {
+          svgFile.addEventListener("change", () => {
+            const file = svgFile.files && svgFile.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+              const ta = root.querySelector("#bot-rat-chest-svg");
+              if (ta) {
+                ta.value = String(reader.result || "");
+                ta.dispatchEvent(new Event("input"));
+              }
+            };
+            reader.onerror = () => toast("Could not read the SVG file", "error");
+            reader.readAsText(file);
+            svgFile.value = "";
+          });
+        }
+      }
       // Refresh the Phonon voice catalog while preserving the currently
       // selected voice (including a custom voice name not in the catalog).
       fetchTtsVoices().then(() => {
@@ -8011,9 +8299,6 @@ function openBotModal(existing, podId) {
         sel.innerHTML = renderVoiceOptions(current);
         sel.value = current;
       });
-      if (!isNew && !podLocked) {
-        void loadBotSchedulesPane(b.id, root);
-      }
       const listEl = root.querySelector("#bot-skill-list");
       try {
         const params = new URLSearchParams({ pod_id: podId });
@@ -8103,6 +8388,70 @@ async function openSchedules(botId) {
       } catch (e) {
         body.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
       }
+    },
+  });
+}
+
+function activeSchedulesBotList(forceBotId) {
+  const bots = allBots().filter((b) => {
+    const pod = findPodForBot(b.id);
+    return pod && !isPodLocked(pod) && (Number(b.active_schedule_count) || 0) > 0;
+  });
+  const sel = selectedBot();
+  const ordered = [];
+  const seen = new Set();
+  const push = (b) => {
+    if (b && !seen.has(b.id)) {
+      seen.add(b.id);
+      ordered.push(b);
+    }
+  };
+  if (forceBotId) push(findBot(forceBotId));
+  if (sel && sel.id !== forceBotId) push(sel);
+  for (const b of bots) push(b);
+  return ordered;
+}
+
+function renderActiveSchedulesRows(rows) {
+  if (!rows.length) return `<div class="muted small" style="padding:12px 4px; text-align:center">No active schedules.</div>`;
+  return `<div class="list">${rows
+    .map((r) =>
+      r.error
+        ? `<div class="list-item"><div class="grow"><div class="title">${esc(r.botName)}</div><div class="sub">${esc(r.s.prompt)}</div></div></div>`
+        : `<div class="list-item">
+            <div class="grow">
+              <div class="title"><span class="pill">${esc(r.podName)} / ${esc(r.botName)}</span> ${esc(r.s.kind)} · <span class="mono">${esc(r.s.spec)}</span></div>
+              ${r.s.prompt ? `<div class="sub">${esc(r.s.prompt)}</div>` : ""}
+              <div class="sub">next run: ${fmtDate(r.s.next_run_at)}</div>
+            </div>
+            <button type="button" class="btn small danger" data-action="delete-schedule" data-bot-id="${escAttr(r.b.id)}" data-schedule-id="${escAttr(r.s.id)}">Delete</button>
+          </div>`
+    )
+    .join("")}</div>`;
+}
+
+async function openActiveSchedulesModal(forceBotId) {
+  const bots = activeSchedulesBotList(forceBotId);
+  openModal("Active Schedules", `<div class="muted small"><span class="spinner"></span> Loading active schedules…</div>`, {
+    onMount: async (root) => {
+      const body = root.querySelector(".modal-body");
+      const rows = [];
+      for (const b of bots) {
+        const pod = findPodForBot(b.id);
+        const podName = pod ? pod.display_name || pod.slug : "";
+        const botName = b.display_name || b.name || b.id;
+        try {
+          const res = await api(`/api/bots/${encodeURIComponent(b.id)}/schedules`);
+          const scheds = Array.isArray(res) ? res : res && res.schedules ? res.schedules : [];
+          const active = scheds.filter((s) => s.enabled !== false);
+          b.active_schedule_count = active.length;
+          for (const s of active) rows.push({ b, s, podName, botName });
+        } catch (e) {
+          rows.push({ b, s: { kind: "error", spec: "", prompt: e.message || String(e), next_run_at: "" }, podName, botName, error: true });
+        }
+      }
+      renderHeader();
+      body.innerHTML = renderActiveSchedulesRows(rows);
     },
   });
 }
@@ -8610,7 +8959,7 @@ function renderUnlockPodBody(pod) {
         ? `
       <div class="unlock-touch-card">
         <div class="unlock-touch-icon">🔑</div>
-        <div id="unlock-touch-status" class="unlock-touch-status">Waiting for hardware security key touch…</div>
+        <div id="unlock-touch-status" class="unlock-touch-status">Choose how to unlock this encrypted Pod:</div>
         <div style="display:flex; gap:8px; justify-content:center; margin-top:12px; flex-wrap:wrap">
           <button type="button" class="btn primary" id="unlock-touch-btn" data-action="unlock-touch-again">Touch Security Key</button>
           <button type="button" class="btn ghost small" data-action="unlock-switch-mode" data-mode="recovery">Use Offline Recovery Key</button>
@@ -8642,7 +8991,8 @@ function openUnlockPodModal(podId, onUnlocked) {
   openModal(`${POD_LOCKED_EMOJI} Unlock Pod · ${pod.display_name || pod.slug}`, renderUnlockPodBody(pod), {
     onMount: () => {
       if (unlockModalMode === "webauthn") {
-        void triggerWebAuthnPodUnlock(podId);
+        const btn = $("#unlock-touch-btn");
+        if (btn) btn.focus();
       } else {
         const inp = $("#unlock-recovery-input");
         if (inp) inp.focus();
@@ -8794,8 +9144,9 @@ async function lockPod(podId) {
       closeModal();
     } else {
       const modalRoot = $("#modal-root");
-      if (modalRoot && modalRoot.querySelector('form[data-form="pod"]')) {
-        openPodModal(pod);
+      const podForm = modalRoot && modalRoot.querySelector('form[data-form="pod"]');
+      if (podForm && (!podForm.dataset.podId || podForm.dataset.podId === podId)) {
+        closeModal();
       }
     }
     toast("Pod locked and volume key wiped from RAM", "ok");
@@ -10227,10 +10578,18 @@ async function deleteSchedule(id, botId) {
   try {
     await api(`/api/bots/${botId}/schedules/${id}`, { method: "DELETE" });
     toast("Schedule deleted", "ok");
-    if ($("#bot-schedules-list")) {
-      await loadBotSchedulesPane(botId, $("#modal-root"));
+    const b = findBot(botId);
+    if (b) b.active_schedule_count = Math.max(0, (Number(b.active_schedule_count) || 0) - 1);
+    renderHeader();
+    const totalActive = allBots().reduce((sum, x) => sum + (Number(x.active_schedule_count) || 0), 0);
+    if (totalActive <= 0) {
+      closeModal();
     } else {
-      openSchedules(botId);
+      // Re-render the active-schedules modal body in place (re-fetches + resyncs counts).
+      const modalRoot = $("#modal-root");
+      if (modalRoot && modalRoot.querySelector(".modal-body")) {
+        await openActiveSchedulesModal(botId);
+      }
     }
   } catch (e) {
     toast(e.message, "error");
@@ -10375,12 +10734,19 @@ function collectBot(form) {
   const podId = form.dataset.podId || "";
   const botId = form.dataset.botId || "";
   const existing = botId ? findBot(botId) : null;
-  const avatarConfig =
-    head === "goldeneye"
-      ? JSON.stringify(buildGoldeneyeConfigFromForm(form, podId))
-      : existing
-        ? existing.avatar_config || ""
-        : "";
+  const baseCfg = parseAvatarConfigObject(existing ? existing.avatar_config : "");
+  let avatarConfig = "";
+  if (head === "goldeneye") {
+    for (const k of GOLDENEYE_CONFIG_KEYS) delete baseCfg[k];
+    Object.assign(baseCfg, buildGoldeneyeConfigFromForm(form, podId));
+    avatarConfig = JSON.stringify(baseCfg);
+  } else if (head === "ratchet") {
+    for (const k of RATCHET_CONFIG_KEYS) delete baseCfg[k];
+    Object.assign(baseCfg, buildRatchetConfigFromForm(form));
+    avatarConfig = JSON.stringify(baseCfg);
+  } else if (existing) {
+    avatarConfig = existing.avatar_config || "";
+  }
   const out = {
     name: get("name"),
     display_name: get("display_name"),
@@ -11031,6 +11397,12 @@ async function clearLogs() {
 const WS_DRAG_MIME = "application/x-ratchet-workspace-path";
 let activeWsPathDrag = null; // { path, refPath, isDir, podId } while dragging
 
+// Sidebar pod/bot reorder drag state (see wireSidebarReorder).
+const POD_DRAG_MIME = "application/x-ratchet-pod-drag";
+const BOT_DRAG_MIME = "application/x-ratchet-bot-drag";
+let activeSidebarDrag = null; // { kind: "pod", podId } | { kind: "bot", botId, podId }
+let lastPointerDownInIconBtn = false;
+
 function getWsState(podId) {
   if (!state.workspaceByPod.has(podId)) {
     state.workspaceByPod.set(podId, {
@@ -11288,6 +11660,7 @@ function applyWorkspaceSplit(pane) {
     pane.classList.remove("has-custom-split");
     pane.style.width = "";
     pane.style.flex = "";
+    applyWorkspaceTreeSplit();
     return;
   }
   const px = state.workspaceSplitPx;
@@ -11295,16 +11668,50 @@ function applyWorkspaceSplit(pane) {
     pane.classList.remove("has-custom-split");
     pane.style.width = "";
     pane.style.flex = "";
+    applyWorkspaceTreeSplit();
     return;
   }
   const shell = document.querySelector(".shell");
   const shellWidth = shell ? shell.clientWidth : window.innerWidth || 0;
-  const minPx = 220;
-  const maxPx = Math.max(240, shellWidth - 380);
+  const hasSideBySideViewer =
+    pane.classList.contains("mode-files") &&
+    pane.classList.contains("has-file") &&
+    pane.dataset.breakpoint === "wide";
+  const minPx = hasSideBySideViewer ? WS_TREE_MIN_PX + WS_TREE_RESIZER_PX + WS_PREVIEW_MIN_SLIVER_PX : 220;
+  const maxPx = Math.max(minPx, shellWidth - 380);
   const clamped = Math.min(Math.max(px, minPx), maxPx);
   pane.classList.add("has-custom-split");
   pane.style.width = clamped + "px";
   pane.style.flex = "0 0 " + clamped + "px";
+  applyWorkspaceTreeSplit();
+}
+
+// Apply (or clear) a custom pixel width for .ws-tree-rail inside #ws-files-host
+// when the tree rail and file/directory viewer sit side-by-side. Initial width
+// (232px) is treated as the minimum, and widening always leaves >= 120px of
+// reachable preview pane on the right.
+function applyWorkspaceTreeSplit(host) {
+  const pane = $("#workspace-pane");
+  host = host || workspaceFilesHost();
+  if (!pane || !host) return;
+  const rail = host.querySelector(".ws-tree-rail");
+  if (!rail) return;
+  const viewer = host.querySelector(".ws-viewer-col");
+  const bp = pane.dataset.breakpoint || workspaceBreakpoint();
+  const sideBySide = Boolean(viewer) && pane.classList.contains("has-file") && (bp === "wide" || bp === "narrow");
+  if (!sideBySide || state.workspaceTreePx === null) {
+    rail.style.width = "";
+    rail.style.flex = "";
+    return;
+  }
+  const hostWidth = host.clientWidth || pane.clientWidth || 0;
+  const maxTreePx =
+    hostWidth > 0
+      ? Math.max(WS_TREE_MIN_PX, Math.floor(hostWidth - WS_PREVIEW_MIN_SLIVER_PX - WS_TREE_RESIZER_PX))
+      : Math.max(WS_TREE_MIN_PX, state.workspaceTreePx);
+  const clamped = Math.min(Math.max(state.workspaceTreePx, WS_TREE_MIN_PX), maxTreePx);
+  rail.style.width = clamped + "px";
+  rail.style.flex = "0 0 " + clamped + "px";
 }
 
 function renderWsTopSwitcher(pod) {
@@ -11355,14 +11762,15 @@ function renderViewerBreadcrumb(ws) {
   const path = ws.filePath || ws.dirPath || "/workspace";
   const segs = String(path).split("/").filter(Boolean);
   let acc = "";
-  let html = `<button type="button" class="ws-crumb ws-root" data-action="ws-open-dir" data-path="/workspace" draggable="true" data-ws-drag-path="/workspace" data-ws-drag-kind="dir" title="Workspace root">📂</button>`;
+  let html = "";
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
     acc += "/" + seg;
+    const label = i === 0 ? "/" + seg : seg;
     const isLast = i === segs.length - 1;
     if (i > 0) html += `<span class="ws-crumb-sep">/</span>`;
-    if (isLast) html += `<span class="ws-crumb current" draggable="true" data-ws-drag-path="${escAttr(path)}" data-ws-drag-kind="${ws.dirPath ? "dir" : "file"}">${esc(seg)}</span>`;
-    else html += `<button type="button" class="ws-crumb" data-action="ws-open-dir" data-path="${escAttr(acc)}" draggable="true" data-ws-drag-path="${escAttr(acc)}" data-ws-drag-kind="dir">${esc(seg)}</button>`;
+    if (isLast) html += `<span class="ws-crumb current" draggable="true" data-ws-drag-path="${escAttr(path)}" data-ws-drag-kind="${ws.dirPath ? "dir" : "file"}">${esc(label)}</span>`;
+    else html += `<button type="button" class="ws-crumb" data-action="ws-open-dir" data-path="${escAttr(acc)}" draggable="true" data-ws-drag-path="${escAttr(acc)}" data-ws-drag-kind="dir">${esc(label)}</button>`;
   }
   return html;
 }
@@ -11427,20 +11835,18 @@ function renderTreeChildren(ws, dirPath, depth, rows) {
 }
 
 function renderWorkspaceTreeHeader(pod, ws) {
+  const rootActive = Boolean(ws && !ws.filePath && ws.dirPath === "/workspace");
   return `
-    <div class="ws-tree-header">
-      <div class="ws-tree-title-row">
-        <div class="ws-tree-title">
-          <span class="ws-tree-title-icon">📂</span>
-          <span class="ws-tree-title-text" data-action="ws-open-dir" data-path="/workspace" draggable="true" data-ws-drag-path="/workspace" data-ws-drag-kind="dir" title="Drag into chat to reference /workspace">/workspace</span>
-          <button type="button" class="icon-btn ws-collapse-all" data-action="ws-collapse-all" title="Collapse all folders">⊟</button>
-        </div>
-        <div class="ws-tree-actions">
-          <button type="button" class="btn small ghost" data-action="ws-upload-pick" title="Upload files into /workspace">⬆</button>
-          <button type="button" class="btn small ghost" data-action="ws-export" data-pod-id="${escAttr(pod.id)}" title="${pod.encrypted ? "Export encrypted workspace (.7z.fido)" : "Export workspace (.7z)"}">${pod.encrypted ? "🔒 .7z" : "⬇ .7z"}</button>
-          <button type="button" class="btn small ghost" data-action="ws-refresh" title="Refresh">↻</button>
-        </div>
+    <div class="ws-tree-title-row">
+      <div class="ws-tree-title">
+        <span class="ws-tree-title-icon">📂</span>
+        <span class="ws-tree-title-text ${rootActive ? "active" : ""}" data-action="ws-open-dir" data-path="/workspace" draggable="true" data-ws-drag-path="/workspace" data-ws-drag-kind="dir" title="Click to preview /workspace · Drag into chat to reference">/workspace</span>
       </div>
+    </div>
+    <div class="ws-tree-actions-row">
+      <button type="button" class="btn small ghost" data-action="ws-upload-pick" title="Upload files into /workspace">⬆ Upload</button>
+      <button type="button" class="btn small ghost" data-action="ws-collapse-all" title="Collapse all folders">⊟ Collapse</button>
+      <button type="button" class="btn small ghost ws-tree-refresh-btn" data-action="ws-refresh" title="Refresh files">↻</button>
     </div>`;
 }
 
@@ -11822,7 +12228,9 @@ function renderWorkspacePane(pod, ws) {
       ${renderWorkspaceUploadStatus(ws)}
       <div class="ws-tree-scroll">${renderWorkspaceTreeRows(ws, pod)}</div>
     </div>
-    ${hasViewer ? `<div class="ws-viewer-col">${renderViewerContent(pod, ws)}</div>` : ""}`;
+    ${hasViewer ? `<div class="ws-tree-resizer" id="ws-tree-resizer" role="separator" aria-orientation="vertical" aria-label="Resize file browser tree" title="Drag to widen file tree (double-click to reset)"></div><div class="ws-viewer-col">${renderViewerContent(pod, ws)}</div>` : ""}`;
+
+  applyWorkspaceTreeSplit(host);
 
   const treeScroll = host.querySelector(".ws-tree-scroll");
   if (treeScroll) treeScroll.scrollTop = treeScrollTop;
@@ -12603,6 +13011,171 @@ function wireWorkspaceDragDrop() {
       void uploadDroppedItemsToWorkspace(pod, targetDir, { entries, rawFiles });
     });
   }
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar drag-and-drop reorder (Pods up/down, Bots within their Pod up/down)
+// ---------------------------------------------------------------------------
+
+function clearSidebarReorderHighlights() {
+  document.querySelectorAll("#sidebar-pods-slot .is-dragging, #sidebar-pods-slot .drop-before, #sidebar-pods-slot .drop-after").forEach((el) => {
+    el.classList.remove("is-dragging", "drop-before", "drop-after");
+  });
+}
+
+function reorderIds(currentIds, dragId, beforeId, afterId) {
+  const next = currentIds.filter((id) => id !== dragId);
+  let insertAt = next.length;
+  if (beforeId && next.includes(beforeId)) {
+    insertAt = next.indexOf(beforeId);
+  } else if (afterId && next.includes(afterId)) {
+    insertAt = next.indexOf(afterId) + 1;
+  }
+  next.splice(insertAt, 0, dragId);
+  return next;
+}
+
+function arraysEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function wireSidebarReorder() {
+  const slot = document.getElementById("sidebar-pods-slot");
+  if (!slot) return;
+
+  // Clicking + / ⚙ / 🔒 / TTS speaker must never start an accidental row drag.
+  document.addEventListener("pointerdown", (e) => {
+    lastPointerDownInIconBtn = Boolean(e.target && e.target.closest && e.target.closest("button, .icon-btn"));
+  }, true);
+
+  slot.addEventListener("dragstart", (e) => {
+    const botRow = e.target && e.target.closest ? e.target.closest(".bot-row[data-bot-drag-id]") : null;
+    const podRow = e.target && e.target.closest ? e.target.closest(".pod-row[data-pod-drag-id]") : null;
+    if (lastPointerDownInIconBtn) {
+      e.preventDefault();
+      return;
+    }
+    if (botRow) {
+      const botId = botRow.dataset.botDragId;
+      const podId = botRow.dataset.botPodId;
+      activeSidebarDrag = { kind: "bot", botId, podId };
+      botRow.classList.add("is-dragging");
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData(BOT_DRAG_MIME, botId);
+      }
+    } else if (podRow) {
+      const podId = podRow.dataset.podDragId;
+      activeSidebarDrag = { kind: "pod", podId };
+      podRow.classList.add("is-dragging");
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData(POD_DRAG_MIME, podId);
+      }
+    } else {
+      activeSidebarDrag = null;
+    }
+  });
+
+  slot.addEventListener("dragover", (e) => {
+    if (!activeSidebarDrag) return;
+    let before = false;
+    let after = false;
+    if (activeSidebarDrag.kind === "pod") {
+      const section = e.target && e.target.closest ? e.target.closest(".pod-section") : null;
+      if (section) {
+        const rect = section.getBoundingClientRect();
+        before = e.clientY < rect.top + rect.height / 2;
+        after = !before;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        clearSidebarReorderHighlights();
+        const row = section.querySelector(".pod-row[data-pod-drag-id]");
+        if (row) row.classList.add(before ? "drop-before" : "drop-after");
+      }
+    } else if (activeSidebarDrag.kind === "bot") {
+      const targetRow = e.target && e.target.closest ? e.target.closest(".bot-row[data-bot-drag-id]") : null;
+      if (targetRow && targetRow.dataset.botPodId === activeSidebarDrag.podId) {
+        const rect = targetRow.getBoundingClientRect();
+        before = e.clientY < rect.top + rect.height / 2;
+        after = !before;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        clearSidebarReorderHighlights();
+        targetRow.classList.add(before ? "drop-before" : "drop-after");
+      }
+    }
+  });
+
+  slot.addEventListener("dragleave", (e) => {
+    const related = e.relatedTarget;
+    if (!related || !slot.contains(related)) clearSidebarReorderHighlights();
+  });
+
+  slot.addEventListener("drop", async (e) => {
+    const drag = activeSidebarDrag;
+    if (!drag) return;
+    let beforeId = null;
+    let afterId = null;
+    let targetSection = null;
+    let targetRow = null;
+    if (drag.kind === "pod") {
+      targetSection = e.target && e.target.closest ? e.target.closest(".pod-section") : null;
+      if (targetSection) {
+        const rect = targetSection.getBoundingClientRect();
+        const before = e.clientY < rect.top + rect.height / 2;
+        const row = targetSection.querySelector(".pod-row[data-pod-drag-id]");
+        const targetId = row ? row.dataset.podDragId : null;
+        if (before) beforeId = targetId;
+        else afterId = targetId;
+      }
+    } else if (drag.kind === "bot") {
+      targetRow = e.target && e.target.closest ? e.target.closest(".bot-row[data-bot-drag-id]") : null;
+      if (targetRow && targetRow.dataset.botPodId === drag.podId) {
+        const rect = targetRow.getBoundingClientRect();
+        const before = e.clientY < rect.top + rect.height / 2;
+        if (before) beforeId = targetRow.dataset.botDragId;
+        else afterId = targetRow.dataset.botDragId;
+      }
+    }
+    clearSidebarReorderHighlights();
+    activeSidebarDrag = null;
+    if (!beforeId && !afterId) return;
+
+    try {
+      if (drag.kind === "pod") {
+        const current = state.pods.map((p) => p.id);
+        const next = reorderIds(current, drag.podId, beforeId, afterId);
+        if (arraysEqual(current, next)) return;
+        e.preventDefault();
+        const byId = new Map(state.pods.map((p) => [p.id, p]));
+        state.pods = next.map((id) => byId.get(id)).filter(Boolean);
+        renderSidebar();
+        await api("/api/pods/order", { method: "PUT", body: { pod_ids: next } });
+      } else {
+        const pod = state.pods.find((p) => p.id === drag.podId);
+        if (!pod || !Array.isArray(pod.bots)) return;
+        const current = pod.bots.map((b) => b.id);
+        const next = reorderIds(current, drag.botId, beforeId, afterId);
+        if (arraysEqual(current, next)) return;
+        e.preventDefault();
+        const byId = new Map(pod.bots.map((b) => [b.id, b]));
+        pod.bots = next.map((id) => byId.get(id)).filter(Boolean);
+        renderSidebar();
+        await api(`/api/pods/${encodeURIComponent(drag.podId)}/bots/order`, { method: "PUT", body: { bot_ids: next } });
+      }
+    } catch (err) {
+      toast(err.message, "error");
+      await refreshPods();
+    }
+  });
+
+  slot.addEventListener("dragend", () => {
+    activeSidebarDrag = null;
+    clearSidebarReorderHighlights();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -13393,6 +13966,53 @@ function setupWorkspaceResizer() {
   });
 }
 
+function setupWorkspaceTreeResizer() {
+  const pane = $("#workspace-pane");
+  if (!pane) return;
+  let activeHandle = null;
+  pane.addEventListener("pointerdown", (e) => {
+    const handle = e.target && e.target.closest ? e.target.closest(".ws-tree-resizer") : null;
+    if (!handle) return;
+    const host = workspaceFilesHost();
+    if (!host) return;
+    e.preventDefault();
+    try {
+      handle.setPointerCapture(e.pointerId);
+    } catch {
+      /* noop */
+    }
+    activeHandle = handle;
+    document.body.classList.add("ws-resizing");
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!activeHandle) return;
+    const host = workspaceFilesHost();
+    if (!host) return;
+    const rect = host.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const rawWidth = Math.round(e.clientX - rect.left);
+    const maxTreePx = Math.max(WS_TREE_MIN_PX, Math.floor(rect.width - WS_PREVIEW_MIN_SLIVER_PX - WS_TREE_RESIZER_PX));
+    state.workspaceTreePx = Math.min(Math.max(rawWidth, WS_TREE_MIN_PX), maxTreePx);
+    applyWorkspaceTreeSplit(host);
+  });
+  const endTreeDrag = () => {
+    if (!activeHandle) return;
+    activeHandle = null;
+    document.body.classList.remove("ws-resizing");
+    if (state.workspaceTreePx !== null) storageSet("ratchet.workspaceTreePx", String(state.workspaceTreePx));
+  };
+  window.addEventListener("pointerup", endTreeDrag);
+  window.addEventListener("pointercancel", endTreeDrag);
+  pane.addEventListener("dblclick", (e) => {
+    const handle = e.target && e.target.closest ? e.target.closest(".ws-tree-resizer") : null;
+    if (!handle) return;
+    state.workspaceTreePx = null;
+    storageRemove("ratchet.workspaceTreePx");
+    applyWorkspaceTreeSplit();
+    toast("File tree reset to minimum width", "ok");
+  });
+}
+
 // ---------------------------------------------------------------------------
 // 10. SSE live stream
 // ---------------------------------------------------------------------------
@@ -13418,7 +14038,7 @@ function connectSSE() {
   };
   const onData = (data) => handleSSEEvent(data);
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "tts_speak"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "tts_speak", "pods_reordered", "bots_reordered"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -13461,7 +14081,36 @@ function handleSSEEvent(data) {
     case "tts_speak":
       handleTtsSpeakEvent(ev);
       break;
+    case "pods_reordered":
+      handlePodsReordered(ev);
+      break;
+    case "bots_reordered":
+      handleBotsReordered(ev);
+      break;
   }
+}
+
+function handlePodsReordered(ev) {
+  const ids = ev && ev.payload && Array.isArray(ev.payload.pod_ids) ? ev.payload.pod_ids : null;
+  if (!ids || !ids.length) return;
+  const byId = new Map(state.pods.map((p) => [p.id, p]));
+  const ordered = ids.map((id) => byId.get(id)).filter(Boolean);
+  for (const p of state.pods) if (!ids.includes(p.id)) ordered.push(p);
+  state.pods = ordered;
+  renderSidebar();
+}
+
+function handleBotsReordered(ev) {
+  const podId = (ev && (ev.pod_id || (ev.payload && ev.payload.pod_id))) || null;
+  const ids = ev && ev.payload && Array.isArray(ev.payload.bot_ids) ? ev.payload.bot_ids : null;
+  if (!podId || !ids || !ids.length) return;
+  const pod = state.pods.find((p) => p.id === podId);
+  if (!pod || isPodLocked(pod) || !Array.isArray(pod.bots)) return;
+  const byId = new Map(pod.bots.map((b) => [b.id, b]));
+  const ordered = ids.map((id) => byId.get(id)).filter(Boolean);
+  for (const b of pod.bots) if (!ids.includes(b.id)) ordered.push(b);
+  pod.bots = ordered;
+  renderSidebar();
 }
 
 function handleTtsSpeakEvent(ev) {
@@ -13619,10 +14268,11 @@ function handleBotUpdated(ev) {
   if (!botId) return;
   const bot = findBot(botId);
   if (!bot) return;
-  for (const key of ["tts_enabled", "tts_voice", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq"]) {
+  for (const key of ["tts_enabled", "tts_voice", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq", "active_schedule_count"]) {
     if (payload[key] !== undefined) bot[key] = payload[key];
   }
   renderSidebar();
+  if (!state.userMenuOpen) renderHeader();
   const sel = selectedBot();
   if (sel) {
     const pod = findPodForBot(sel.id);
@@ -14115,6 +14765,75 @@ document.addEventListener("click", (e) => {
       if (el.dataset.botId) void generateBotGoldeneyeTexture(el.dataset.botId);
       break;
     }
+    case "randomize-ratchet-avatar": {
+      const form = $('#modal-root form[data-form="bot"]');
+      if (!form) break;
+      const themeSel = form.querySelector("#bot-rat-theme");
+      const headSel = form.querySelector("#bot-rat-head-shape");
+      const torsoSel = form.querySelector("#bot-rat-torso-shape");
+      const chestSel = form.querySelector("#bot-rat-chest-style");
+      const colorsWrap = form.querySelector(".rat-swatches");
+      if (themeSel) themeSel.value = pickRandomRatchetTheme();
+      if (headSel) headSel.value = RATCHET_HEAD_SHAPES[Math.floor(Math.random() * RATCHET_HEAD_SHAPES.length)].id;
+      if (torsoSel) torsoSel.value = RATCHET_TORSO_SHAPES[Math.floor(Math.random() * RATCHET_TORSO_SHAPES.length)].id;
+      if (chestSel) chestSel.value = RATCHET_CHEST_STYLES[Math.floor(Math.random() * RATCHET_CHEST_STYLES.length)].id;
+      if (colorsWrap && themeSel) {
+        const theme = RATCHET_THEMES.find((t) => t.id === themeSel.value);
+        colorsWrap.dataset.customColors = "0";
+        if (theme) {
+          for (const inp of colorsWrap.querySelectorAll("input[data-rat-color]")) {
+            const hex = theme[inp.dataset.ratColor + "Hex"];
+            if (hex) inp.value = hex;
+          }
+        }
+      }
+      const iconBox = form.querySelector("#bot-rat-icon-box");
+      const svgBox = form.querySelector("#bot-rat-svg-box");
+      if (iconBox && chestSel) iconBox.hidden = chestSel.value !== "icon";
+      if (svgBox && chestSel) svgBox.hidden = chestSel.value !== "svg";
+      syncBotModalAvatarPreview();
+      break;
+    }
+    case "reset-ratchet-colors": {
+      const form = $('#modal-root form[data-form="bot"]');
+      const themeSel = form && form.querySelector("#bot-rat-theme");
+      const colorsWrap = form && form.querySelector(".rat-swatches");
+      if (themeSel && colorsWrap) {
+        const theme = RATCHET_THEMES.find((t) => t.id === themeSel.value);
+        colorsWrap.dataset.customColors = "0";
+        if (theme) {
+          for (const inp of colorsWrap.querySelectorAll("input[data-rat-color]")) {
+            const hex = theme[inp.dataset.ratColor + "Hex"];
+            if (hex) inp.value = hex;
+          }
+        }
+      }
+      syncBotModalAvatarPreview();
+      break;
+    }
+    case "pick-ratchet-icon": {
+      const form = $('#modal-root form[data-form="bot"]');
+      const sel = form && form.querySelector("#bot-rat-chest-icon");
+      if (sel && el.dataset.iconId) {
+        sel.value = el.dataset.iconId;
+        form.querySelectorAll(".rat-icon-pill").forEach((p) => p.classList.toggle("active", p.dataset.iconId === el.dataset.iconId));
+        syncBotModalAvatarPreview();
+      }
+      break;
+    }
+    case "upload-ratchet-svg": {
+      const fileInp = $("#bot-rat-svg-file");
+      if (fileInp) fileInp.click();
+      break;
+    }
+    case "clear-ratchet-svg": {
+      const ta = $("#bot-rat-chest-svg");
+      if (ta) {
+        ta.value = "";
+        ta.dispatchEvent(new Event("input"));
+      }
+      break;
+    }
     case "ws-export": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
       if (pod) void exportWorkspace(pod);
@@ -14159,8 +14878,10 @@ document.addEventListener("click", (e) => {
       const mb = $("#modal-root .modal-body");
       if (up && mb) {
         mb.innerHTML = renderUnlockPodBody(up);
-        if (unlockModalMode === "webauthn") void triggerWebAuthnPodUnlock(up.id);
-        else {
+        if (unlockModalMode === "webauthn") {
+          const btn = $("#unlock-touch-btn");
+          if (btn) btn.focus();
+        } else {
           const inp = $("#unlock-recovery-input");
           if (inp) inp.focus();
         }
@@ -14227,17 +14948,9 @@ document.addEventListener("click", (e) => {
       if (b) openBotModal(b, b.pod_id);
       break;
     }
-    case "schedules": {
-      const botId = el.dataset.botId;
-      const modalRoot = $("#modal-root");
-      const botForm = modalRoot && modalRoot.querySelector('form[data-form="bot"]');
-      const tabBtn = modalRoot && modalRoot.querySelector('.tab[data-tab="schedules"]');
-      if (botForm && botForm.dataset.botId === botId && tabBtn) {
-        switchTab(tabBtn);
-        void loadBotSchedulesPane(botId, modalRoot);
-      } else {
-        openSchedules(botId);
-      }
+    case "schedules":
+    case "open-active-schedules": {
+      void openActiveSchedulesModal(el.dataset.botId);
       break;
     }
     case "compact":
@@ -14854,12 +15567,15 @@ async function init() {
   setSidebarCollapsed(sidebarCollapsed());
   state.workspaceView = workspaceViewInitial();
   state.workspaceSplitPx = workspaceSplitPxInitial();
+  state.workspaceTreePx = workspaceTreePxInitial();
   lastWorkspaceBreakpoint = workspaceBreakpoint();
   state.mobileActivePane = "chat";
   mountAvatarTV();
   window.addEventListener("resize", syncResponsiveWorkspaceMode);
   setupWorkspaceResizer();
+  setupWorkspaceTreeResizer();
   wireWorkspaceDragDrop();
+  wireSidebarReorder();
   configureMarkdown();
   configureMermaid();
   initPrimaryAudioCoordinator();
