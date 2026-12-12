@@ -417,6 +417,9 @@ type fakeSandbox struct {
 	importedBytes map[string][]byte // keyed by pod ID, captured by ImportWorkspace7z
 	importErr     error
 
+	uploadedFiles map[string][]byte // keyed by pod.ID + ":" + path, captured by WriteWorkspaceFile
+	uploadErr     error
+
 	topStatus   model.PodVMStatus
 	topErr      error
 	killErr     error
@@ -451,7 +454,7 @@ type renameReq struct {
 }
 
 func newFakeSandbox() *fakeSandbox {
-	return &fakeSandbox{bytes: map[string][]byte{}, written: map[string][]byte{}, dirs: map[string]bool{"/workspace": true}}
+	return &fakeSandbox{bytes: map[string][]byte{}, written: map[string][]byte{}, dirs: map[string]bool{"/workspace": true}, uploadedFiles: map[string][]byte{}}
 }
 
 func (f *fakeSandbox) EnsurePodResources(context.Context, model.Pod) error { return nil }
@@ -595,6 +598,26 @@ func (f *fakeSandbox) ImportWorkspace7z(_ context.Context, pod model.Pod, src io
 	}
 	f.importedBytes[pod.ID] = data
 	return nil
+}
+func (f *fakeSandbox) WriteWorkspaceFile(_ context.Context, pod model.Pod, path string, src io.Reader) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.uploadErr != nil {
+		return 0, f.uploadErr
+	}
+	var data []byte
+	if src != nil {
+		b, err := io.ReadAll(src)
+		if err != nil {
+			return 0, err
+		}
+		data = b
+	}
+	if f.uploadedFiles == nil {
+		f.uploadedFiles = map[string][]byte{}
+	}
+	f.uploadedFiles[pod.ID+":"+path] = append([]byte(nil), data...)
+	return int64(len(data)), nil
 }
 func (f *fakeSandbox) WriteFileBytesIfActive(_ context.Context, _ model.Pod, path string, data []byte) (bool, error) {
 	f.mu.Lock()
@@ -815,8 +838,11 @@ func TestInterviewReplyAndMediaEndpoints(t *testing.T) {
 	authHeader(req)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/octet-stream" || rec.Header().Get("Content-Disposition") != "attachment" {
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/octet-stream" {
 		t.Fatalf("bin file headers wrong: code=%d ct=%q disp=%q", rec.Code, rec.Header().Get("Content-Type"), rec.Header().Get("Content-Disposition"))
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "attachment") || !strings.Contains(cd, "data.bin") {
+		t.Fatalf("bin file disposition = %q, want attachment with filename data.bin", cd)
 	}
 
 	// Reject non-/workspace path.
@@ -2776,6 +2802,154 @@ func TestWorkspaceImportEndpoint(t *testing.T) {
 	}
 	if _, err := st.GetPod(context.Background(), plain.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected rolled-back pod to be deleted (ErrNotFound), got %v", err)
+	}
+}
+
+func TestGetPodFileContentDispositionFilename(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
+	sb := newFakeSandbox()
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "file-pod", DisplayName: "Files"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	sb.bytes["/workspace/docs/report.txt"] = []byte("report body\n")
+	sb.bytes["/workspace/img/pic.png"] = []byte{0x89, 'P', 'N', 'G', 0x00, 0x00, 0x00, 0x0d}
+
+	get := func(url string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		authHdr(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Non-image file: attachment + filename.
+	rec := get("/api/pods/" + pod.ID + "/files?path=/workspace/docs/report.txt")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("report.txt expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "attachment") || !strings.Contains(cd, "report.txt") {
+		t.Fatalf("report.txt content-disposition = %q", cd)
+	}
+
+	// Image preview (no download): inline + filename.
+	rec = get("/api/pods/" + pod.ID + "/files?path=/workspace/img/pic.png")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pic.png expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "inline") || !strings.Contains(cd, "pic.png") {
+		t.Fatalf("pic.png content-disposition = %q", cd)
+	}
+
+	// Explicit download=1 on an image: attachment + filename.
+	rec = get("/api/pods/" + pod.ID + "/files?path=/workspace/img/pic.png&download=1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pic.png download expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "attachment") || !strings.Contains(cd, "pic.png") {
+		t.Fatalf("pic.png download content-disposition = %q", cd)
+	}
+}
+
+func TestWorkspaceFileUploadEndpoint(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	vt := vault.New()
+	cfg := config.Config{
+		AuthUserHeader:   "X-Forwarded-User",
+		DefaultAutoLockS: 43200,
+		MaxBotHops:       12,
+	}
+	sb := newFakeSandbox()
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Vault:           vt,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+	post := func(path string, body []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		authHdr(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	plain, err := st.CreatePod(context.Background(), model.Pod{Slug: "plain", DisplayName: "Plain"})
+	if err != nil {
+		t.Fatalf("CreatePod plain: %v", err)
+	}
+	enc, err := st.CreatePod(context.Background(), model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("CreatePod enc: %v", err)
+	}
+
+	// 1. Locked encrypted Pod -> 423.
+	rec := post("/api/pods/"+enc.ID+"/workspace/upload?path=/workspace/x.bin", []byte("x"))
+	if rec.Code != http.StatusLocked {
+		t.Fatalf("locked upload expected 423, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Valid binary upload -> 200 with exact bytes and response JSON.
+	payload := []byte{0x00, 0x01, 0x02, 0xff, 0x00, 'A', '\n'}
+	rec = post("/api/pods/"+plain.ID+"/workspace/upload?path=/workspace/uploads/data.bin", payload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid upload expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	sb.mu.Lock()
+	got := append([]byte(nil), sb.uploadedFiles[plain.ID+":/workspace/uploads/data.bin"]...)
+	sb.mu.Unlock()
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("uploaded bytes = %v, want %v", got, payload)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode upload response: %v", err)
+	}
+	if resp["path"] != "/workspace/uploads/data.bin" || resp["name"] != "data.bin" || resp["size"] != float64(len(payload)) {
+		t.Fatalf("upload response = %v", resp)
+	}
+
+	// 3. Invalid paths -> 400.
+	for _, p := range []string{"/workspace", "/workspace/../etc/passwd", "/workspace/.ratchet/x"} {
+		rec = post("/api/pods/"+plain.ID+"/workspace/upload?path="+url.QueryEscape(p), []byte("x"))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("path %q expected 400, got %d: %s", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Existing directory -> 400.
+	sb.mu.Lock()
+	sb.uploadErr = model.ErrPathIsDirectory
+	sb.mu.Unlock()
+	rec = post("/api/pods/"+plain.ID+"/workspace/upload?path=/workspace/uploads/data.bin", payload)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("directory upload expected 400, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
 

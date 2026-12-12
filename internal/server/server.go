@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -166,6 +167,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/view", s.handleViewWorkspaceFile)
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/export", s.handleExportWorkspace)
 	authed.HandleFunc("POST /api/pods/{podID}/workspace/import", s.handleImportWorkspace)
+	authed.HandleFunc("POST /api/pods/{podID}/workspace/upload", s.handleUploadWorkspaceFile)
 	authed.HandleFunc("POST /api/pods/{podID}/media", s.handleUploadMedia)
 	authed.HandleFunc("GET /api/pods/{podID}/media/{filename}", s.handleGetMedia)
 
@@ -1390,13 +1392,17 @@ func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ct, isImage := mediaMIME(path)
+	forceDownload := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
+	baseName := filepath.Base(path)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", ct)
 	if ct == "image/svg+xml" {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
 	}
-	if !isImage {
-		w.Header().Set("Content-Disposition", "attachment")
+	if forceDownload || !isImage {
+		w.Header().Set("Content-Disposition", formatContentDisposition("attachment", baseName))
+	} else {
+		w.Header().Set("Content-Disposition", formatContentDisposition("inline", baseName))
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
@@ -1780,6 +1786,77 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// maxWorkspaceFileUploadBytes bounds a single streamed /workspace file upload
+// to 512 MiB.
+const maxWorkspaceFileUploadBytes = 512 << 20
+
+// handleUploadWorkspaceFile streams a single raw request body into a Pod's
+// /workspace at the path given by the ?path= query parameter.
+func (s *Server) handleUploadWorkspaceFile(w http.ResponseWriter, r *http.Request) {
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if s.isPodLocked(pod) {
+		s.writeStoreError(w, model.ErrPodLocked)
+		return
+	}
+	if s.deps.Sandbox == nil {
+		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
+		return
+	}
+
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rawPath == "" || !strings.HasPrefix(rawPath, "/workspace/") || strings.Contains(rawPath, "\x00") {
+		writeError(w, http.StatusBadRequest, "path must start with /workspace/ and contain no NUL bytes")
+		return
+	}
+	cleanPath := filepath.Clean(rawPath)
+	if !strings.HasPrefix(cleanPath, "/workspace/") ||
+		cleanPath == "/workspace/.ratchet" ||
+		strings.HasPrefix(cleanPath, "/workspace/.ratchet/") {
+		writeError(w, http.StatusBadRequest, "path must stay inside /workspace")
+		return
+	}
+
+	if pod.Encrypted && s.deps.Vault != nil {
+		s.deps.Vault.TouchPod(pod.ID)
+	}
+
+	body := http.MaxBytesReader(w, r.Body, maxWorkspaceFileUploadBytes)
+	written, err := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, cleanPath, body)
+	if err != nil {
+		if errors.Is(err, model.ErrPodLocked) {
+			s.writeStoreError(w, err)
+			return
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "file exceeds maximum 512 MiB upload size")
+			return
+		}
+		low := strings.ToLower(err.Error())
+		if errors.Is(err, model.ErrPathIsDirectory) || strings.Contains(low, "escapes /workspace") || strings.Contains(low, "invalid destination") {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+
+	if pod.Encrypted && s.deps.Vault != nil {
+		s.deps.Vault.TouchPod(pod.ID)
+	}
+	s.publishPodVMStatus(r.Context(), pod)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path": cleanPath,
+		"name": filepath.Base(cleanPath),
+		"size": written,
+	})
+}
+
 func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
@@ -1918,6 +1995,31 @@ func (s *Server) handleGetMedia(w http.ResponseWriter, r *http.Request) {
 
 // mediaMIME maps a filename extension to a safe MIME type and reports whether
 // it is an image (rather than a generic downloadable binary).
+// formatContentDisposition builds a safe Content-Disposition header value for
+// the given disposition and filename. It falls back to a manually quoted ASCII
+// filename when mime.FormatMediaType rejects it (e.g. control characters).
+func formatContentDisposition(disposition, filename string) string {
+	filename = filepath.Base(filename)
+	if filename == "" || filename == "." || filename == "/" {
+		filename = "download"
+	}
+	if cd := mime.FormatMediaType(disposition, map[string]string{"filename": filename}); cd != "" {
+		return cd
+	}
+	var b strings.Builder
+	for _, r := range filename {
+		if r < 0x20 || r == 0x7f || r == '"' || r == '\\' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	safeASCII := b.String()
+	if safeASCII == "" {
+		safeASCII = "download"
+	}
+	return fmt.Sprintf("%s; filename=%q", disposition, safeASCII)
+}
+
 func mediaMIME(name string) (string, bool) {
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".png":

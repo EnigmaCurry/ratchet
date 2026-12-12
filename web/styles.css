@@ -2646,6 +2646,10 @@ body:not(.ws-narrow) .pane-switcher { display: none; }
 .ws-view-pill-btn:hover { color: var(--text); }
 .ws-view-pill-btn.active { background: var(--bg-3); color: var(--accent); }
 
+/* Zero-flicker safeguard: with the right sidebar open on wide/medium screens the
+   Files/Terminal pill lives only in #ws-top-switcher, never in the thread head. */
+body.ws-pane-open:not(.ws-narrow) .thread-head .ws-view-pill { display: none; }
+
 .ws-header {
   flex: 0 0 auto;
   border-bottom: 1px solid var(--border);
@@ -2953,6 +2957,71 @@ body.ws-narrow .ws-close-wide { display: none; }
   white-space: nowrap;
 }
 .ws-tree-error { color: #ff9c96; }
+
+/* --------------------------------- workspace drag-out / drag-in feedback */
+[data-ws-drag-path].is-dragging { opacity: 0.55; }
+
+#main.ws-ref-drag-over {
+  position: relative;
+  box-shadow: inset 0 0 0 2px var(--accent-soft);
+}
+#main.ws-ref-drag-over::after {
+  content: attr(data-ws-drop-hint);
+  position: absolute;
+  left: 50%;
+  bottom: 88px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #10233c;
+  border: 1px solid var(--accent);
+  color: #cfe4ff;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  z-index: 40;
+}
+
+#ws-files-host.ws-upload-drag-over {
+  position: relative;
+  box-shadow: inset 0 0 0 2px rgba(57, 197, 207, 0.7);
+}
+#ws-files-host.ws-upload-drag-over::after {
+  content: attr(data-upload-target);
+  position: absolute;
+  left: 50%;
+  top: 40px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(10, 20, 32, 0.95);
+  border: 1px solid rgba(57, 197, 207, 0.8);
+  color: #cfe4ff;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  z-index: 40;
+}
+
+.ws-tree-dir.ws-drop-target {
+  background: rgba(79, 156, 249, 0.2);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.ws-upload-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  color: #cfe4ff;
+  background: rgba(79, 156, 249, 0.12);
+  border-bottom: 1px solid rgba(79, 156, 249, 0.3);
+}
 
 /* ------------------------------------------- workspace file viewer column */
 .ws-viewer-header {

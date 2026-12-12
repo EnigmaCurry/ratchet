@@ -24,6 +24,9 @@ var ErrTerminalNotRunning = errors.New("pod tmux terminal is not running")
 // ErrInvalidArchive indicates an uploaded workspace archive is empty or failed 7z extraction.
 var ErrInvalidArchive = errors.New("invalid or corrupted .7z archive")
 
+// ErrPathIsDirectory indicates a write was targeted at an existing directory.
+var ErrPathIsDirectory = errors.New("path is an existing directory")
+
 // Priority levels for the global local-GPU LLM slot scheduler.
 type Priority int
 
@@ -475,6 +478,7 @@ type SandboxManager interface {
 	ReadWorkspaceFile(ctx context.Context, pod Pod, path string, maxBytes int) (WorkspaceFilePreview, error)
 	ExportWorkspace7z(ctx context.Context, pod Pod, dst io.Writer) error
 	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader) error
+	WriteWorkspaceFile(ctx context.Context, pod Pod, path string, src io.Reader) (int64, error)
 	ListPodSkillFilesIfActive(ctx context.Context, pod Pod, botName string) ([]SkillFileEntry, bool, error)
 	PodStatus(ctx context.Context, pod Pod) (PodVMStatus, error)
 	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)

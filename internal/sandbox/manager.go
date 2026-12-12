@@ -1787,6 +1787,104 @@ func (m *SandboxManager) ImportWorkspace7z(ctx context.Context, pod model.Pod, s
 	return nil
 }
 
+// writeWorkspaceFileScript streams one file over exec stdin into /workspace.
+// The destination is written to a sibling temp file first (so a partial stream
+// never leaves a truncated file at dst) and atomically moved into place. The
+// temp file lives inside the destination directory (and therefore inside the
+// encrypted gocryptfs mount for encrypted Pods). It also re-checks the resolved
+// destination directory against /workspace and refuses to overwrite a directory.
+//
+// Exit codes: 43 = destination resolves outside /workspace, 48 = existing directory.
+const writeWorkspaceFileScript = `set -eu
+dst="$1"
+dir="$(dirname "$dst")"
+mkdir -p "$dir"
+real_ws="$(cd /workspace && pwd -P)"
+real_dir="$(cd "$dir" && pwd -P)"
+case "$real_dir" in
+  "$real_ws"|"$real_ws"/*) ;;
+  *) echo "path escapes /workspace" >&2; exit 43 ;;
+esac
+if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+  echo "destination is an existing directory" >&2
+  exit 48
+fi
+tmp="$dir/.$(basename "$dst").ratchet-tmp-$$"
+trap 'rm -f "$tmp"' EXIT
+cat > "$tmp"
+mv -f "$tmp" "$dst"
+trap - EXIT
+`
+
+// countingReader wraps an io.Reader and counts the total bytes read from it.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (cr *countingReader) Read(p []byte) (int, error) {
+	n, err := cr.r.Read(p)
+	cr.n += int64(n)
+	return n, err
+}
+
+// WriteWorkspaceFile streams src into a single /workspace file, returning the
+// number of bytes written. A nil src writes a 0-byte file. Locked encrypted
+// Pods return ErrPodLocked without booting a container. The container ID is
+// resolved under the per-pod lock, but the lock is released before streaming
+// src so a large upload never blocks other operations on the same Pod.
+func (m *SandboxManager) WriteWorkspaceFile(ctx context.Context, pod model.Pod, path string, src io.Reader) (int64, error) {
+	if src == nil {
+		src = bytes.NewReader(nil)
+	}
+	clean, err := validatePath(path, workspaceDir)
+	if err != nil {
+		return 0, err
+	}
+	if clean == workspaceDir || clean == "/workspace/.ratchet" || strings.HasPrefix(clean, "/workspace/.ratchet/") {
+		return 0, errors.New("sandbox: invalid destination path")
+	}
+
+	ps := m.getPodState(podKey(pod))
+	ps.mu.Lock()
+	ps.pod = pod
+	containerID, err := m.ensureLocked(ctx, ps, pod)
+	if err != nil {
+		ps.mu.Unlock()
+		return 0, err
+	}
+	m.touchPod(pod)
+	ps.mu.Unlock()
+
+	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+		AttachStdin:  true,
+		AttachStdout: false,
+		AttachStderr: true,
+		Cmd:          []string{"sh", "-c", writeWorkspaceFileScript, "sh", clean},
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	cr := &countingReader{r: src}
+	stderr := &cappedBuffer{cap: 8 << 10}
+	code, err := m.docker.StartExecStream(ctx, execID, cr, io.Discard, stderr)
+	if err != nil {
+		return 0, err
+	}
+	switch {
+	case code == 43:
+		return 0, fmt.Errorf("sandbox: path escapes /workspace: %s", strings.TrimSpace(stderr.String()))
+	case code == 48:
+		return 0, fmt.Errorf("%w: %s", model.ErrPathIsDirectory, clean)
+	case code != 0:
+		return 0, fmt.Errorf("sandbox: write %s failed (exit %d): %s", clean, code, strings.TrimSpace(stderr.String()))
+	}
+
+	m.touchPod(pod)
+	return cr.n, nil
+}
+
 // WriteFile writes content under /workspace, streaming it over exec stdin.
 func (m *SandboxManager) WriteFile(ctx context.Context, pod model.Pod, path, content string) error {
 	clean, err := validatePath(path, workspaceDir)

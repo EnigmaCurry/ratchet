@@ -2770,7 +2770,7 @@ function renderThreadHead(bot, s, isActive) {
         ${modelFull ? `<span class="model-tag" title="${escAttr(modelFull)}">${esc(shortModel(modelFull))}</span>` : ""}
       </div>
       <div class="thread-actions">
-        ${!isNarrowWorkspace() ? renderWsViewPill() : ""}
+        ${!isNarrowWorkspace() && state.workspaceView === "hidden" ? renderWsViewPill() : ""}
         ${isNarrowWorkspace() ? renderPaneSwitcher() : ""}
         ${locked ? "" : `<button class="btn small ghost" data-action="schedules" data-bot-id="${escAttr(bot.id)}">Schedules</button>`}
         ${locked ? "" : `<button class="btn small ghost" data-action="compact" data-bot-id="${escAttr(bot.id)}" ${isActive ? "disabled" : ""}>${s === "compacting" ? "Compacting…" : "Compact"}</button>`}
@@ -3335,11 +3335,15 @@ function wireComposer(bot) {
       fileInput.value = "";
     });
   composer.addEventListener("dragover", (e) => {
+    if (hasWsPathDrag(e)) return; // yield to the #main workspace-reference drop logic
     e.preventDefault();
     composer.classList.add("drag-over");
   });
-  composer.addEventListener("dragleave", () => composer.classList.remove("drag-over"));
+  composer.addEventListener("dragleave", (e) => {
+    if (!hasWsPathDrag(e)) composer.classList.remove("drag-over");
+  });
   composer.addEventListener("drop", (e) => {
+    if (hasWsPathDrag(e)) return; // yield to the #main workspace-reference drop logic
     e.preventDefault();
     composer.classList.remove("drag-over");
     const f = [...(e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files : [])].find((x) => x.type.startsWith("image/"));
@@ -9104,6 +9108,9 @@ async function clearLogs() {
 // Workspace File Browser & Viewer (/workspace pane)
 // ---------------------------------------------------------------------------
 
+const WS_DRAG_MIME = "application/x-ratchet-workspace-path";
+let activeWsPathDrag = null; // { path, refPath, isDir, podId } while dragging
+
 function getWsState(podId) {
   if (!state.workspaceByPod.has(podId)) {
     state.workspaceByPod.set(podId, {
@@ -9125,6 +9132,7 @@ function getWsState(podId) {
       rootError: "",
       pendingTarget: null,
       _revealPath: null,
+      uploadStatus: null, // { active, text } while a drag-in/upload is running
     });
   }
   return state.workspaceByPod.get(podId);
@@ -9407,14 +9415,14 @@ function renderViewerBreadcrumb(ws) {
   const path = ws.filePath || "/workspace";
   const segs = String(path).split("/").filter(Boolean);
   let acc = "";
-  let html = `<button type="button" class="ws-crumb ws-root" data-action="ws-open-dir" data-path="/workspace" title="Workspace root">📂</button>`;
+  let html = `<button type="button" class="ws-crumb ws-root" data-action="ws-open-dir" data-path="/workspace" draggable="true" data-ws-drag-path="/workspace" data-ws-drag-kind="dir" title="Workspace root">📂</button>`;
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
     acc += "/" + seg;
     const isLast = i === segs.length - 1;
     if (i > 0) html += `<span class="ws-crumb-sep">/</span>`;
-    if (isLast) html += `<span class="ws-crumb current">${esc(seg)}</span>`;
-    else html += `<button type="button" class="ws-crumb" data-action="ws-open-dir" data-path="${escAttr(acc)}">${esc(seg)}</button>`;
+    if (isLast) html += `<span class="ws-crumb current" draggable="true" data-ws-drag-path="${escAttr(path)}" data-ws-drag-kind="file">${esc(seg)}</span>`;
+    else html += `<button type="button" class="ws-crumb" data-action="ws-open-dir" data-path="${escAttr(acc)}" draggable="true" data-ws-drag-path="${escAttr(acc)}" data-ws-drag-kind="dir">${esc(seg)}</button>`;
   }
   return html;
 }
@@ -9460,7 +9468,7 @@ function renderTreeChildren(ws, dirPath, depth, rows) {
           ? `<span class="ws-tree-empty-tag">(empty)</span>`
           : "";
       rows.push(
-        `<button type="button" class="ws-tree-row ws-tree-dir ${open ? "open" : ""} ${isEmpty ? "is-empty" : ""}" data-action="ws-toggle-dir" data-path="${escAttr(ent.path)}" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev">${chev}</span><span class="ws-tree-icon">${open ? "📂" : "📁"}</span><span class="ws-tree-name">${esc(ent.name)}</span>${rightSlot}</button>`
+        `<button type="button" class="ws-tree-row ws-tree-dir ${open ? "open" : ""} ${isEmpty ? "is-empty" : ""}" data-action="ws-toggle-dir" data-path="${escAttr(ent.path)}" draggable="true" data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="dir" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev">${chev}</span><span class="ws-tree-icon">${open ? "📂" : "📁"}</span><span class="ws-tree-name">${esc(ent.name)}</span>${rightSlot}</button>`
       );
       if (open) {
         if (ws.dirErrors.has(ent.path)) {
@@ -9472,7 +9480,7 @@ function renderTreeChildren(ws, dirPath, depth, rows) {
     } else {
       const active = ws.filePath === ent.path;
       rows.push(
-        `<button type="button" class="ws-tree-row ws-tree-file ${active ? "active" : ""}" data-action="ws-open-file" data-path="${escAttr(ent.path)}" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev"></span><span class="ws-tree-icon">${fileIcon(ent.name)}</span><span class="ws-tree-name">${esc(ent.name)}</span><span class="ws-tree-size">${fmtBytes(ent.size)}</span></button>`
+        `<button type="button" class="ws-tree-row ws-tree-file ${active ? "active" : ""}" data-action="ws-open-file" data-path="${escAttr(ent.path)}" draggable="true" data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="file" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev"></span><span class="ws-tree-icon">${fileIcon(ent.name)}</span><span class="ws-tree-name">${esc(ent.name)}</span><span class="ws-tree-size">${fmtBytes(ent.size)}</span></button>`
       );
     }
   }
@@ -9484,10 +9492,11 @@ function renderWorkspaceTreeHeader(pod, ws) {
       <div class="ws-tree-title-row">
         <div class="ws-tree-title">
           <span class="ws-tree-title-icon">📂</span>
-          <span class="ws-tree-title-text" title="/workspace">/workspace</span>
+          <span class="ws-tree-title-text" draggable="true" data-ws-drag-path="/workspace" data-ws-drag-kind="dir" title="Drag into chat to reference /workspace">/workspace</span>
           <button type="button" class="icon-btn ws-collapse-all" data-action="ws-collapse-all" title="Collapse all folders">⊟</button>
         </div>
         <div class="ws-tree-actions">
+          <button type="button" class="btn small ghost" data-action="ws-upload-pick" title="Upload files into /workspace">⬆</button>
           <button type="button" class="btn small ghost" data-action="ws-export" data-pod-id="${escAttr(pod.id)}" title="${pod.encrypted ? "Export encrypted workspace (.7z.fido)" : "Export workspace (.7z)"}">${pod.encrypted ? "🔒 .7z" : "⬇ .7z"}</button>
           <button type="button" class="btn small ghost" data-action="ws-refresh" title="Refresh">↻</button>
         </div>
@@ -9529,13 +9538,21 @@ function renderSVGPreview(content) {
   return `<div class="visual-error">Could not parse this SVG.</div>`;
 }
 
+function workspaceFileDownloadAttrs(file) {
+  const dlName = (file && (file.name || String(file.path || "").split("/").filter(Boolean).pop())) || "download";
+  const raw = (file && file.raw_url) || "";
+  const dlHref = raw ? `${raw}${raw.includes("?") ? "&" : "?"}download=1` : "#";
+  return { dlName, dlHref };
+}
+
 function renderBinaryCard(file) {
+  const { dlName, dlHref } = workspaceFileDownloadAttrs(file);
   return `
     <div class="ws-binary">
       <div class="ws-binary-icon">🧩</div>
       <div class="ws-binary-name">${esc(file.name || file.path)}</div>
       <div class="ws-binary-meta">${esc(file.mime || "application/octet-stream")} · ${fmtBytes(file.total_size)}</div>
-      <a class="btn primary" href="${escAttr(file.raw_url)}" download>⬇ Download File</a>
+      <a class="btn primary" href="${escAttr(dlHref)}" download="${escAttr(dlName)}">⬇ Download File</a>
     </div>`;
 }
 
@@ -9557,6 +9574,7 @@ function renderFileBody(ws, pod) {
 
 function renderViewerHeader(ws, pod) {
   const f = ws.file;
+  const { dlName, dlHref } = workspaceFileDownloadAttrs(f);
   const name = f ? f.name || f.path : ws.filePath.split("/").pop();
   const isMarkdown = Boolean(f) && f.kind === "markdown";
   const isSvg = Boolean(f) && f.kind === "image" && f.content != null && /\.svg$/i.test(f.name || f.path || "");
@@ -9584,7 +9602,7 @@ function renderViewerHeader(ws, pod) {
         <span class="ws-file-toolbar-spacer"></span>
         ${showMdToggle ? `<div class="ws-seg">${tabs.map(([v, l]) => `<button type="button" class="ws-seg-btn ${ws.mdView === v ? "active" : ""}" data-action="ws-set-md-view" data-view="${v}">${l}</button>`).join("")}</div>` : ""}
         ${copyBtn}
-        ${f ? `<a class="btn small ghost" href="${escAttr(f.raw_url)}" download title="Download raw file">⬇</a>` : ""}
+        ${f ? `<a class="btn small ghost" href="${escAttr(dlHref)}" download="${escAttr(dlName)}" title="Download ${escAttr(dlName)}">⬇</a>` : ""}
         ${treeToggle}
         <button type="button" class="btn small ghost" data-action="ws-close-file" title="Close file">×</button>
       </div>
@@ -9698,6 +9716,7 @@ function renderWorkspacePane(pod, ws) {
   host.innerHTML = `
     <div class="ws-tree-rail">
       <div class="ws-tree-header">${renderWorkspaceTreeHeader(pod, ws)}</div>
+      ${renderWorkspaceUploadStatus(ws)}
       <div class="ws-tree-scroll">${renderWorkspaceTreeRows(ws, pod)}</div>
     </div>
     ${hasFile ? `<div class="ws-viewer-col">${renderViewerContent(pod, ws)}</div>` : ""}`;
@@ -9730,6 +9749,7 @@ function renderWorkspaceTree(pod, ws) {
   const prevTop = scroll.scrollTop;
   scroll.innerHTML = renderWorkspaceTreeRows(ws, pod);
   scroll.scrollTop = prevTop;
+  syncWorkspaceUploadStatus(pod.id);
   revealWorkspacePath(host, ws);
 }
 
@@ -10062,6 +10082,387 @@ function handleShowFileEvent(ev) {
       state.unreadShownFile = true;
       if (selectedBot()) updateThreadHead(selectedBot());
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace drag-out (paths into chat) + drag-in (external files into the tree)
+// ---------------------------------------------------------------------------
+
+function hasWsPathDrag(e) {
+  return Boolean(activeWsPathDrag) || Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes(WS_DRAG_MIME));
+}
+
+function readWsPathDrag(e) {
+  try {
+    if (e.dataTransfer) {
+      const raw = e.dataTransfer.getData(WS_DRAG_MIME);
+      if (raw) return JSON.parse(raw);
+    }
+  } catch {
+    /* malformed payload: fall through */
+  }
+  return activeWsPathDrag;
+}
+
+function hasExternalFileDrag(e) {
+  return !hasWsPathDrag(e) && Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
+}
+
+function resolveWorkspaceUploadTargetDir(e, ws) {
+  const t = e.target;
+  if (t && typeof t.closest === "function") {
+    const dirEl = t.closest(".ws-tree-dir[data-path]");
+    if (dirEl && dirEl.dataset.path) return dirEl.dataset.path;
+    const fileEl = t.closest(".ws-tree-file[data-path]");
+    if (fileEl && fileEl.dataset.path) return parentDir(fileEl.dataset.path);
+    const viewerCol = t.closest(".ws-viewer-col");
+    if (viewerCol && ws && ws.filePath) return parentDir(ws.filePath);
+  }
+  return "/workspace";
+}
+
+function clearChatWorkspaceDropHighlight() {
+  const mainEl = $("#main");
+  if (mainEl) {
+    mainEl.classList.remove("ws-ref-drag-over");
+    delete mainEl.dataset.wsDropHint;
+  }
+  const composer = $("#thread-composer-slot .composer");
+  if (composer) composer.classList.remove("drag-over");
+}
+
+function insertWorkspaceRefIntoComposer(bot, refPath) {
+  const ta = $("#composer-input");
+  if (!ta) return;
+  const token = `\`${refPath}\``;
+  const focused = document.activeElement === ta;
+  const start = focused ? ta.selectionStart : ta.value.length;
+  const end = focused ? ta.selectionEnd : ta.value.length;
+  const before = ta.value.slice(0, start);
+  const after = ta.value.slice(end);
+  let insert = token;
+  if (start > 0 && !/\s/.test(before[before.length - 1])) insert = " " + insert;
+  if (!after || !/^\s/.test(after)) insert = insert + " ";
+  ta.value = before + insert + after;
+  const caret = before.length + insert.length;
+  ta.focus();
+  try {
+    ta.setSelectionRange(caret, caret);
+  } catch {
+    /* ignored */
+  }
+  autosize(ta);
+  state.composerDrafts.set(bot.id, ta.value);
+  persistComposerDrafts();
+}
+
+function renderWorkspaceUploadStatus(ws) {
+  const st = ws && ws.uploadStatus;
+  if (!st || !st.active) return "";
+  return `<div class="ws-upload-status" id="ws-upload-status">${esc(st.text || "Copying…")}</div>`;
+}
+
+// Create / update / remove the slim `#ws-upload-status` strip in the live DOM
+// (queried directly so XHR progress updates don't rebuild the whole tree rail).
+function syncWorkspaceUploadStatus(podId) {
+  const ws = getWsState(podId);
+  const host = workspaceFilesHost();
+  const rail = host && host.querySelector(".ws-tree-rail");
+  let el = $("#ws-upload-status");
+  const active = Boolean(ws && ws.uploadStatus && ws.uploadStatus.active);
+  if (active) {
+    if (!el && rail) {
+      const header = rail.querySelector(".ws-tree-header");
+      el = document.createElement("div");
+      el.className = "ws-upload-status";
+      el.id = "ws-upload-status";
+      if (header) header.insertAdjacentElement("afterend", el);
+      else rail.prepend(el);
+    }
+    if (el) el.textContent = (ws.uploadStatus.text || "Copying…");
+  } else if (el) {
+    el.remove();
+  }
+}
+
+function uploadWorkspaceFileXHR(podId, destPath, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/pods/${encodeURIComponent(podId)}/workspace/upload?path=${encodeURIComponent(destPath)}`);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = (ev) => {
+      if (typeof onProgress === "function") {
+        const pct = ev.lengthComputable ? Math.round((ev.loaded / Math.max(1, ev.total)) * 100) : -1;
+        onProgress(ev.loaded, ev.total, pct);
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) return resolve(xhr);
+      let msg = `${xhr.status} ${xhr.statusText}`;
+      try {
+        const j = JSON.parse(xhr.responseText || "{}");
+        if (j && (j.error || j.message)) msg = j.error || j.message;
+      } catch {
+        /* not json */
+      }
+      const err = new Error(msg);
+      err.status = xhr.status;
+      reject(err);
+    };
+    xhr.onerror = () => reject(new Error("network error"));
+    xhr.onabort = () => reject(new Error("upload aborted"));
+    xhr.send(file);
+  });
+}
+
+// Recursively read a drop entry (FileSystemEntry) into flat { file, relPath } items.
+function readDroppedFileEntry(entry, prefix, out) {
+  return new Promise((resolve) => {
+    if (!entry) return resolve();
+    if (entry.isFile) {
+      entry.file(
+        (file) => {
+          out.push({ file, relPath: (prefix + entry.name).replace(/^\/+/, "") });
+          resolve();
+        },
+        () => resolve()
+      );
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const readBatch = () => {
+        reader.readEntries(
+          (batch) => {
+            if (!batch || !batch.length) return resolve();
+            let pending = batch.length;
+            const done = () => {
+              if (--pending <= 0) readBatch();
+            };
+            for (const child of batch) readDroppedFileEntry(child, prefix + entry.name + "/", out).then(done);
+          },
+          () => resolve()
+        );
+      };
+      readBatch();
+    } else {
+      resolve();
+    }
+  });
+}
+
+async function uploadDroppedItemsToWorkspace(pod, targetDir, opts = {}) {
+  const ws = getWsState(pod.id);
+  const entries = opts.entries || [];
+  const rawFiles = opts.rawFiles || [];
+
+  const readItems = [];
+  for (const entry of entries) await readDroppedFileEntry(entry, "", readItems);
+
+  // Fallback for browsers without webkitGetAsEntry: use the raw File objects.
+  let items = readItems;
+  if (items.length === 0 && rawFiles.length) {
+    items = rawFiles.map((f) => ({ file: f, relPath: f.webkitRelativePath || f.name }));
+  }
+  if (!items.length) return;
+
+  // Sanitize relative paths and build the upload queue.
+  const queue = [];
+  for (const it of items) {
+    const raw = String(it.relPath || "").replace(/\\/g, "/");
+    const segments = raw.split("/").filter((s) => s && s !== ".");
+    if (!segments.length) continue;
+    if (segments[0] === ".ratchet") continue;
+    if (segments.some((s) => s === "..")) continue;
+    const destPath = `${targetDir === "/" ? "" : targetDir.replace(/\/+$/, "")}/${segments.join("/")}`;
+    queue.push({ file: it.file, relPath: segments.join("/"), destPath });
+  }
+  if (!queue.length) return;
+
+  ws.uploadStatus = { active: true, text: "" };
+  syncWorkspaceUploadStatus(pod.id);
+
+  let okCount = 0;
+  let failCount = 0;
+  let firstTopPath = "";
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i];
+    if (!firstTopPath) {
+      const firstSeg = item.relPath.split("/")[0];
+      firstTopPath = firstSeg ? `${targetDir === "/" ? "" : targetDir.replace(/\/+$/, "")}/${firstSeg}` : targetDir;
+    }
+    const label = item.relPath;
+    try {
+      await uploadWorkspaceFileXHR(pod.id, item.destPath, item.file, (loaded, total, pct) => {
+        ws.uploadStatus = { active: true, text: `Copying ${i + 1}/${queue.length} · ${label}${pct >= 0 ? ` (${pct}%)` : ""}…` };
+        syncWorkspaceUploadStatus(pod.id);
+      });
+      okCount++;
+    } catch (err) {
+      failCount++;
+      ws.uploadStatus = { active: true, text: `Copying ${i + 1}/${queue.length} · ${label} failed` };
+      syncWorkspaceUploadStatus(pod.id);
+    }
+  }
+
+  ws.uploadStatus = null;
+  syncWorkspaceUploadStatus(pod.id);
+
+  // Expand the target dir plus any newly uploaded top-level directories.
+  const newlyExpanded = [];
+  if (targetDir !== "/workspace" && !ws.openDirs.has(targetDir)) {
+    ws.openDirs.add(targetDir);
+    newlyExpanded.push(targetDir);
+  }
+  const topDirs = new Set();
+  for (const item of queue) {
+    const segs = item.relPath.split("/");
+    if (segs.length > 1) {
+      topDirs.add(`${targetDir === "/" ? "" : targetDir.replace(/\/+$/, "")}/${segs[0]}`);
+    }
+  }
+  for (const d of topDirs) {
+    if (!ws.openDirs.has(d)) {
+      ws.openDirs.add(d);
+      newlyExpanded.push(d);
+    }
+  }
+  if (newlyExpanded.length) persistOpenDirsForPod(pod.id, ws.openDirs);
+
+  ws._revealPath = firstTopPath || targetDir;
+
+  await hydrateWorkspaceTree(pod.id, { force: true });
+  for (const d of newlyExpanded) await ensureWorkspaceDir(pod.id, d);
+  renderWorkspaceAfterMutation(pod.id);
+
+  // Reload an open preview if it is one of the files we just replaced.
+  if (ws.filePath) {
+    const destSet = new Set(queue.map((q) => q.destPath));
+    if (destSet.has(ws.filePath)) await loadWorkspaceFile(pod.id, ws.filePath);
+  }
+
+  if (okCount) toast(`Copied ${okCount} file${okCount === 1 ? "" : "s"} to ${targetDir}`, "ok");
+  if (failCount) toast(`${failCount} upload${failCount === 1 ? "" : "s"} failed`, "error");
+}
+
+function wireWorkspaceDragDrop() {
+  const mainEl = $("#main");
+
+  // Drag-out: any draggable tree row / breadcrumb sets a workspace path payload.
+  document.addEventListener("dragstart", (e) => {
+    const dragEl = e.target && e.target.closest && e.target.closest("[data-ws-drag-path]");
+    if (!dragEl) return;
+    const pod = selectedPod();
+    const path = dragEl.dataset.wsDragPath;
+    const isDir = dragEl.dataset.wsDragKind === "dir";
+    const refPath = isDir ? (path === "/workspace" ? "/workspace/" : path.replace(/\/+$/, "") + "/") : path;
+    activeWsPathDrag = { path, refPath, isDir, podId: pod ? pod.id : "" };
+    dragEl.classList.add("is-dragging");
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "copy";
+      e.dataTransfer.setData(WS_DRAG_MIME, JSON.stringify(activeWsPathDrag));
+      e.dataTransfer.setData("text/plain", `${refPath}`);
+    }
+  });
+
+  document.addEventListener("dragend", () => {
+    document.querySelectorAll("[data-ws-drag-path].is-dragging").forEach((el) => el.classList.remove("is-dragging"));
+    activeWsPathDrag = null;
+    clearChatWorkspaceDropHighlight();
+  });
+
+  // Drop anywhere in the chat log / composer to insert a `/workspace/...` ref.
+  if (mainEl) {
+    mainEl.addEventListener("dragover", (e) => {
+      if (!hasWsPathDrag(e)) return;
+      const bot = selectedBot();
+      const pod = selectedPod();
+      if (!bot || !pod || isPodLocked(pod)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      mainEl.classList.add("ws-ref-drag-over");
+      const composer = $("#thread-composer-slot .composer");
+      if (composer) composer.classList.add("drag-over");
+      mainEl.dataset.wsDropHint = activeWsPathDrag
+        ? `Drop to reference ${activeWsPathDrag.refPath} in prompt`
+        : "Drop to reference workspace path in prompt";
+    });
+
+    mainEl.addEventListener("dragleave", (e) => {
+      if (!e.relatedTarget || !mainEl.contains(e.relatedTarget)) clearChatWorkspaceDropHighlight();
+    });
+
+    mainEl.addEventListener("drop", (e) => {
+      if (!hasWsPathDrag(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const bot = selectedBot();
+      const pod = selectedPod();
+      const info = readWsPathDrag(e);
+      clearChatWorkspaceDropHighlight();
+      activeWsPathDrag = null;
+      if (info && info.refPath && bot && pod && !isPodLocked(pod)) {
+        insertWorkspaceRefIntoComposer(bot, info.refPath);
+      }
+    });
+  }
+
+  // Drag-in: external OS files/folders dropped onto the File Browser get copied
+  // into the targeted /workspace directory.
+  const pane = $("#workspace-pane");
+  if (pane) {
+    pane.addEventListener("dragover", (e) => {
+      if (activeWorkspaceView() !== "files") return;
+      const pod = selectedPod();
+      if (!pod || isPodLocked(pod)) return;
+      if (!hasExternalFileDrag(e)) return;
+      const filesHost = workspaceFilesHost();
+      if (!filesHost || !filesHost.contains(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      const ws = getWsState(pod.id);
+      const targetDir = resolveWorkspaceUploadTargetDir(e, ws);
+      filesHost.classList.add("ws-upload-drag-over");
+      filesHost.dataset.uploadTarget = `Drop to copy into ${targetDir}`;
+      filesHost.querySelectorAll(".ws-tree-dir.ws-drop-target").forEach((el) => el.classList.remove("ws-drop-target"));
+      const row = [...filesHost.querySelectorAll(".ws-tree-dir")].find((el) => el.dataset.path === targetDir);
+      if (row) row.classList.add("ws-drop-target");
+    });
+
+    pane.addEventListener("dragleave", (e) => {
+      const filesHost = workspaceFilesHost();
+      if (!filesHost) return;
+      if (!e.relatedTarget || !filesHost.contains(e.relatedTarget)) {
+        filesHost.classList.remove("ws-upload-drag-over");
+        delete filesHost.dataset.uploadTarget;
+        filesHost.querySelectorAll(".ws-tree-dir.ws-drop-target").forEach((el) => el.classList.remove("ws-drop-target"));
+      }
+    });
+
+    pane.addEventListener("drop", (e) => {
+      if (activeWorkspaceView() !== "files") return;
+      const pod = selectedPod();
+      if (!pod || isPodLocked(pod)) return;
+      if (!hasExternalFileDrag(e)) return;
+      const filesHost = workspaceFilesHost();
+      if (!filesHost || !filesHost.contains(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const ws = getWsState(pod.id);
+      const targetDir = resolveWorkspaceUploadTargetDir(e, ws);
+      filesHost.classList.remove("ws-upload-drag-over");
+      delete filesHost.dataset.uploadTarget;
+      filesHost.querySelectorAll(".ws-tree-dir.ws-drop-target").forEach((el) => el.classList.remove("ws-drop-target"));
+      // Snapshot BOTH the DataTransfer files and entries synchronously, before
+      // the first await, or the browser will reclaim them.
+      const rawFiles = [...(e.dataTransfer.files || [])];
+      const entries = [...(e.dataTransfer.items || [])]
+        .filter((it) => it.kind === "file")
+        .map((it) => (typeof it.webkitGetAsEntry === "function" ? it.webkitGetAsEntry() : null))
+        .filter(Boolean);
+      void uploadDroppedItemsToWorkspace(pod, targetDir, { entries, rawFiles });
+    });
   }
 }
 
@@ -11456,6 +11857,22 @@ document.addEventListener("click", (e) => {
       if (pod) void exportWorkspace(pod);
       break;
     }
+    case "ws-upload-pick": {
+      const pod = selectedPod();
+      if (!pod || isPodLocked(pod)) break;
+      const input = document.createElement("input");
+      input.type = "file";
+      input.multiple = true;
+      input.style.display = "none";
+      input.addEventListener("change", () => {
+        const rawFiles = [...(input.files || [])];
+        if (rawFiles.length) void uploadDroppedItemsToWorkspace(pod, "/workspace", { entries: [], rawFiles });
+        input.remove();
+      });
+      document.body.appendChild(input);
+      input.click();
+      break;
+    }
     case "pod-export-workspace": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId);
       if (pod) void exportWorkspace(pod);
@@ -12066,6 +12483,7 @@ async function init() {
   mountAvatarTV();
   window.addEventListener("resize", syncResponsiveWorkspaceMode);
   setupWorkspaceResizer();
+  wireWorkspaceDragDrop();
   configureMarkdown();
   configureMermaid();
 

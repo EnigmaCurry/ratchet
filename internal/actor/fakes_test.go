@@ -781,6 +781,20 @@ func (f *fakeSandbox) ExportWorkspace7z(ctx context.Context, pod model.Pod, dst 
 func (f *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader) error {
 	return nil
 }
+func (f *fakeSandbox) WriteWorkspaceFile(ctx context.Context, pod model.Pod, path string, src io.Reader) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if src == nil {
+		f.writtenFiles[path] = ""
+		return 0, nil
+	}
+	b, err := io.ReadAll(src)
+	if err != nil {
+		return 0, err
+	}
+	f.writtenFiles[path] = string(b)
+	return int64(len(b)), nil
+}
 func (f *fakeSandbox) BeginTurn(podID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -184,6 +184,20 @@ func (m *memSandbox) ExportWorkspace7z(_ context.Context, pod model.Pod, dst io.
 func (m *memSandbox) ImportWorkspace7z(_ context.Context, pod model.Pod, src io.Reader) error {
 	return nil
 }
+func (m *memSandbox) WriteWorkspaceFile(_ context.Context, pod model.Pod, path string, src io.Reader) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if src == nil {
+		m.files[pod.ID+":"+path] = ""
+		return 0, nil
+	}
+	b, err := io.ReadAll(src)
+	if err != nil {
+		return 0, err
+	}
+	m.files[pod.ID+":"+path] = string(b)
+	return int64(len(b)), nil
+}
 func (m *memSandbox) BeginTurn(string)                              {}
 func (m *memSandbox) EndTurn(string)                                {}
 func (m *memSandbox) SetExitCallback(func(model.ProcessExitNotice)) {}

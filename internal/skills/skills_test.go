@@ -590,6 +590,16 @@ func (s *fakeSandbox) ExportWorkspace7z(ctx context.Context, pod model.Pod, dst 
 func (s *fakeSandbox) ImportWorkspace7z(ctx context.Context, pod model.Pod, src io.Reader) error {
 	return nil
 }
+func (s *fakeSandbox) WriteWorkspaceFile(ctx context.Context, pod model.Pod, path string, src io.Reader) (int64, error) {
+	if src == nil {
+		return 0, nil
+	}
+	b, err := io.ReadAll(src)
+	if err != nil {
+		return 0, err
+	}
+	return int64(len(b)), nil
+}
 func (s *fakeSandbox) BeginTurn(podID string)                           {}
 func (s *fakeSandbox) EndTurn(podID string)                             {}
 func (s *fakeSandbox) SetExitCallback(fn func(model.ProcessExitNotice)) {}

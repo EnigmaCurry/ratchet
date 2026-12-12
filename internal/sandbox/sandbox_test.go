@@ -849,6 +849,20 @@ func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string
 		f.mu.Unlock()
 		return "", "", 0
 	}
+	if strings.Contains(script, ".ratchet-tmp-$$") {
+		if len(cmd) < 5 {
+			return "", "sh: bad args", 1
+		}
+		dst := cmd[4]
+		f.mu.Lock()
+		if f.dirs[dst] {
+			f.mu.Unlock()
+			return "", "destination is an existing directory\n", 48
+		}
+		f.fs[dst] = string(stdin)
+		f.mu.Unlock()
+		return "", "", 0
+	}
 	if strings.Contains(script, "export-$$.7z") {
 		f.mu.Lock()
 		missing := f.sevenzMissing
@@ -2238,6 +2252,65 @@ func TestImportWorkspace7z(t *testing.T) {
 	f.mu.Unlock()
 	if !bsRan {
 		t.Fatal("expected bootstrap to re-run after successful import")
+	}
+}
+
+func TestWriteWorkspaceFile(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	kr := &fakeKeyring{deks: map[string][]byte{}}
+	m.SetKeyring(kr)
+	ctx := context.Background()
+
+	// 1. Locked encrypted Pod returns ErrPodLocked without booting a container.
+	encPod := testPod("secret")
+	encPod.Encrypted = true
+	if _, err := m.WriteWorkspaceFile(ctx, encPod, "/workspace/x.txt", strings.NewReader("data")); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("expected ErrPodLocked, got %v", err)
+	}
+	f.mu.Lock()
+	_, booted := f.containers["ratchet-pod-secret"]
+	f.mu.Unlock()
+	if booted {
+		t.Fatal("locked encrypted Pod must not boot a container")
+	}
+
+	// 2. Invalid destination paths are rejected without touching the container.
+	pod := testPod("webapp")
+	for _, p := range []string{"/workspace", "/workspace/../etc/passwd", "/workspace/.ratchet/foo"} {
+		if _, err := m.WriteWorkspaceFile(ctx, pod, p, strings.NewReader("x")); err == nil {
+			t.Fatalf("expected error for path %q, got nil", p)
+		}
+	}
+
+	// 3. Valid nested path streams exact bytes (0-byte and binary payloads).
+	if err := m.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+	if n, err := m.WriteWorkspaceFile(ctx, pod, "/workspace/sub/hello.txt", nil); err != nil || n != 0 {
+		t.Fatalf("0-byte write: n=%d err=%v", n, err)
+	}
+	if got := f.getFS("/workspace/sub/hello.txt"); got != "" {
+		t.Fatalf("0-byte content = %q, want empty", got)
+	}
+
+	bin := []byte{0x00, 0x01, 0x02, 0xff, 0x00, 'A', '\n'}
+	n, err := m.WriteWorkspaceFile(ctx, pod, "/workspace/sub/hello.txt", bytes.NewReader(bin))
+	if err != nil {
+		t.Fatalf("binary write: %v", err)
+	}
+	if n != int64(len(bin)) {
+		t.Fatalf("written count = %d, want %d", n, len(bin))
+	}
+	if got := []byte(f.getFS("/workspace/sub/hello.txt")); !bytes.Equal(got, bin) {
+		t.Fatalf("stored bytes = %v, want %v", got, bin)
+	}
+
+	// 4. Writing to an existing directory maps to ErrPathIsDirectory.
+	f.mu.Lock()
+	f.dirs["/workspace/sub/existing-dir"] = true
+	f.mu.Unlock()
+	if _, err := m.WriteWorkspaceFile(ctx, pod, "/workspace/sub/existing-dir", strings.NewReader("x")); !errors.Is(err, model.ErrPathIsDirectory) {
+		t.Fatalf("expected ErrPathIsDirectory, got %v", err)
 	}
 }
 
