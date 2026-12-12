@@ -1640,7 +1640,7 @@ async function playTtsItem(item) {
   ttsPlayer.abortController = controller;
   let resp;
   try {
-    if (item.kind === "preview") {
+    if (item.kind === "preview" || item.kind === "direct") {
       resp = await fetch("/api/tts/speak", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1689,7 +1689,7 @@ async function ttsPump() {
       ttsPlayer.current = item;
       ttsPlayer.speaking = true;
       ttsPlayer.currentLabel = item.botName || item.label || "";
-      ttsPlayer.currentSummary = "";
+      ttsPlayer.currentSummary = item.summary || item.text || "";
       updateTtsSpeakingPill();
       try {
         await playTtsItem(item);
@@ -1746,18 +1746,24 @@ function cancelPodSpeech(podId) {
   if (ttsPlayer.current && ttsPlayer.current.podId === podId) stopTtsPlayback({ clearQueue: false });
 }
 
-function enqueueTtsTurn(bot, msg) {
-  if (!bot || !msg) return;
-  const key = bot.id + ":" + msg.seq;
-  if (ttsAutoSpokenSet.has(key)) return;
-  rememberTtsSpoken(key);
+function enqueueTtsCue(bot, payload) {
+  if (!bot || !payload) return;
+  const text = String(payload.text || "").trim();
+  if (!text) return;
+  const voiceName = String(payload.voice || bot.tts_voice || "").trim();
+  const dedupeKey = `${bot.id}:${payload.seq || 0}:${payload.phase || "cue"}:${text}`;
+  if (ttsAutoSpokenSet.has(dedupeKey)) return;
+  rememberTtsSpoken(dedupeKey);
   ttsPlayer.queue.push({
-    kind: "turn",
+    kind: "direct",
     botId: bot.id,
     podId: bot.pod_id,
     botName: bot.display_name || bot.name,
-    seq: msg.seq,
-    voice: bot.tts_voice || "",
+    seq: payload.seq || 0,
+    phase: payload.phase || "",
+    voice: voiceName === "default" ? "" : voiceName,
+    text,
+    summary: text,
   });
   ttsPump();
 }
@@ -8290,6 +8296,7 @@ function selectBot(botId) {
 }
 
 async function stopBot(botId) {
+  cancelBotSpeech(botId);
   try {
     await api(`/api/bots/${botId}/stop`, { method: "POST" });
     toast("Stop requested", "ok");
@@ -10581,7 +10588,7 @@ function connectSSE() {
   };
   const onData = (data) => handleSSEEvent(data);
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "tts_speak"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -10621,7 +10628,18 @@ function handleSSEEvent(data) {
     case "show_file":
       handleShowFileEvent(ev);
       break;
+    case "tts_speak":
+      handleTtsSpeakEvent(ev);
+      break;
   }
+}
+
+function handleTtsSpeakEvent(ev) {
+  if (!ev || !ev.bot_id) return;
+  if (!ttsServerEnabled() || ssePodLocked(ev)) return;
+  const bot = findBot(ev.bot_id);
+  if (!bot || !bot.tts_enabled) return;
+  enqueueTtsCue(bot, ev.payload || {});
 }
 
 function handleMessageCreated(ev) {
@@ -10663,13 +10681,6 @@ function handleMessageCreated(ev) {
         syncUnreadDocumentTitle();
       }
     }
-  }
-
-  // Per-bot Phonon TTS high-level summaries (Part 2). Runs OUTSIDE the selected
-  // bot check so background bots in other Pods play through automatically too.
-  if (ttsServerEnabled() && !ssePodLocked(ev) && isFinalAssistantReply(msg)) {
-    const bot = findBot(botId);
-    if (bot && bot.tts_enabled) enqueueTtsTurn(bot, msg);
   }
 
   if (state.selectedBotId === botId) {

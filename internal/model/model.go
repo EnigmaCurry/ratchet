@@ -569,10 +569,20 @@ type FetchResult struct {
 
 // SSEEvent is broadcast to connected Web UI clients for live updates.
 type SSEEvent struct {
-	Type    string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated
+	Type    string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, tts_speak
 	PodID   string `json:"pod_id,omitempty"`
 	BotID   string `json:"bot_id,omitempty"`
 	Payload any    `json:"payload"`
+}
+
+// TTSSpeakPayload is broadcast as an SSE "tts_speak" event whenever an actor
+// turn emits an inline <voice>...</voice> spoken cue (or a post-turn fallback
+// summary when TTS is enabled on the bot and no <voice> tag was emitted).
+type TTSSpeakPayload struct {
+	Text  string `json:"text"`
+	Voice string `json:"voice,omitempty"`
+	Phase string `json:"phase,omitempty"` // "opening" | "followup" | "fallback"
+	Seq   int64  `json:"seq,omitempty"`
 }
 
 // Store persists all Control Plane entities in SQLite (WAL + FTS5).

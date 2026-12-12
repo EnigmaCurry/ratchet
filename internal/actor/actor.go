@@ -193,7 +193,14 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	truncationRetries := 0
 	turnMaxTokens := e.maxTokens()
 
+	// Live voice state across the whole turn (and per LLM iteration).
+	var allSpoken []string
+	toolKickoffSpoken := false
+	systemHasVoicePrompt := e.ttsConfigured(bot)
+	iter := -1
+
 	for {
+		iter++
 		if turnCtx.Err() != nil {
 			_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
 			return
@@ -201,14 +208,25 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 		e.setState(ctx, pod.ID, bot.ID, model.BotStateThinking, "")
 
+		// Refresh bot TTS state so a mid-turn toggle of spoken summaries or a
+		// tts_voice change is picked up cleanly.
+		bot = e.refreshBotTTSState(ctx, bot.ID, bot)
+		ttsActive := e.isBotTTSActive(pod, bot)
+		iterSpoken := []string(nil)
+		currentVoice := e.ttsVoiceFor(bot)
+
 		modelName := e.modelFor(bot)
 		if visionInChat(chatMsgs) {
 			modelName = e.visionModelFor(bot)
 		}
+		msgs := chatMsgs
+		if ttsActive {
+			msgs = e.injectVoiceReminder(chatMsgs, iter, toolKickoffSpoken)
+		}
 		req := model.ChatRequest{
 			Priority:        priority,
 			Model:           modelName,
-			Messages:        chatMsgs,
+			Messages:        msgs,
 			Tools:           e.toolDefinitions(pod, bot),
 			MaxTokens:       turnMaxTokens,
 			ReasoningEffort: bot.ReasoningEffort,
@@ -219,19 +237,63 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 
 		var contentSB, reasoningSB strings.Builder
+		var rawStreamed bool
+		var voiceFilter *voiceTagStreamFilter
+		emitVisible := func(s string) {
+			if s == "" {
+				return
+			}
+			contentSB.WriteString(s)
+			e.liveMu.Lock()
+			e.liveSeq++
+			seq := e.liveSeq
+			if entry := e.live[bot.ID]; entry != nil {
+				entry.content.WriteString(s)
+				entry.seq = seq
+				entry.updatedAt = time.Now().UTC()
+			}
+			e.liveMu.Unlock()
+			e.publish(model.SSEEvent{Type: "token_delta", PodID: pod.ID, BotID: bot.ID, Payload: tokenDeltaPayload{Delta: s, Seq: seq}})
+		}
+		if ttsActive || systemHasVoicePrompt {
+			voiceFilter = newVoiceTagStreamFilter(emitVisible, func(spoken string) {
+				iterSpoken = append(iterSpoken, spoken)
+				if !ttsActive || e.isPodLocked(pod) || turnCtx.Err() != nil {
+					return
+				}
+				if len(allSpoken) >= 4 || len(iterSpoken) > 2 {
+					return
+				}
+				for _, prev := range allSpoken {
+					if isRedundantFollowupSpeech(prev, spoken) {
+						return
+					}
+				}
+				phase := "opening"
+				if len(allSpoken) > 0 {
+					phase = "followup"
+				}
+				allSpoken = append(allSpoken, spoken)
+				e.publish(model.SSEEvent{
+					Type:  "tts_speak",
+					PodID: pod.ID,
+					BotID: bot.ID,
+					Payload: model.TTSSpeakPayload{
+						Text:  spoken,
+						Voice: currentVoice,
+						Phase: phase,
+					},
+				})
+			})
+		}
 		resp, lerr := e.deps.LLM.CompleteStream(turnCtx, req, func(d model.StreamDelta) {
 			if d.ContentDelta != "" {
-				contentSB.WriteString(d.ContentDelta)
-				e.liveMu.Lock()
-				e.liveSeq++
-				seq := e.liveSeq
-				if entry := e.live[bot.ID]; entry != nil {
-					entry.content.WriteString(d.ContentDelta)
-					entry.seq = seq
-					entry.updatedAt = time.Now().UTC()
+				rawStreamed = true
+				if voiceFilter != nil {
+					voiceFilter.Write(d.ContentDelta)
+				} else {
+					emitVisible(d.ContentDelta)
 				}
-				e.liveMu.Unlock()
-				e.publish(model.SSEEvent{Type: "token_delta", PodID: pod.ID, BotID: bot.ID, Payload: tokenDeltaPayload{Delta: d.ContentDelta, Seq: seq}})
 			}
 			if d.ReasoningDelta != "" {
 				reasoningSB.WriteString(d.ReasoningDelta)
@@ -281,7 +343,16 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				req.Model, resp.VisionFallbackError)
 			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, notice)
 		}
-		if resp.Content == "" && contentSB.Len() > 0 {
+		if voiceFilter != nil {
+			voiceFilter.Flush()
+			if !rawStreamed {
+				// Non-streaming response (e.g. a unit-test fake returning
+				// ChatResponse{Content: ...} without invoking onDelta).
+				voiceFilter.Write(resp.Content)
+				voiceFilter.Flush()
+			}
+			resp.Content = contentSB.String()
+		} else if resp.Content == "" && contentSB.Len() > 0 {
 			resp.Content = contentSB.String()
 		}
 		if resp.ReasoningContent == "" && reasoningSB.Len() > 0 {
@@ -300,6 +371,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			})
 			continue
 		}
+		// Short-answer safety: if the model put its entire reply inside
+		// <voice>...</voice> with nothing outside, surface the spoken text as the
+		// chat bubble content instead of triggering empty-response handling.
+		if (ttsActive || systemHasVoicePrompt) && len(resp.ToolCalls) == 0 && strings.TrimSpace(resp.Content) == "" && len(iterSpoken) > 0 {
+			resp.Content = strings.Join(iterSpoken, " ")
+		}
 		if resp.Content == "" && resp.ReasoningContent == "" && len(resp.ToolCalls) == 0 {
 			e.clearLiveStream(pod.ID, bot.ID)
 			summary := fmt.Sprintf("LLM returned an empty response (model=%s, finish_reason=%q)", req.Model, resp.FinishReason)
@@ -310,8 +387,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 		// Persist the assistant message and broadcast message_created so the Web UI
 		// replaces its ephemeral streaming preview with the committed message row.
+		var savedAsst model.Message
+		saved := false
 		if resp.Content != "" || len(resp.ToolCalls) > 0 || resp.ReasoningContent != "" {
-			savedAsst, err := e.deps.Store.AppendMessage(ctx, model.Message{
+			var err error
+			savedAsst, err = e.deps.Store.AppendMessage(ctx, model.Message{
 				BotID:            bot.ID,
 				PodID:            pod.ID,
 				Role:             "assistant",
@@ -324,6 +404,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				CreatedAt:        time.Now().UTC(),
 			})
 			if err == nil {
+				saved = true
 				// Clear the live streaming buffers before broadcasting the committed
 				// message so a snapshot taken after the assistant message is persisted
 				// never duplicates the committed text in Live.Content / Live.Reasoning.
@@ -333,7 +414,19 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 
 		if len(resp.ToolCalls) == 0 {
+			// Post-turn fallback: when the model omitted <voice> entirely on a
+			// final answer, synthesize a spoken summary asynchronously.
+			if saved {
+				bot = e.refreshBotTTSState(ctx, bot.ID, bot)
+				if e.isBotTTSActive(pod, bot) && len(allSpoken) == 0 && strings.TrimSpace(savedAsst.Content) != "" {
+					e.spawnFallbackTTSSummary(pod, bot, savedAsst)
+				}
+			}
 			break // final answer
+		}
+
+		if len(allSpoken) > 0 {
+			toolKickoffSpoken = true
 		}
 
 		// Append the assistant tool-call message to the in-memory conversation.
@@ -606,6 +699,13 @@ func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model
 	b.WriteString("\n\n")
 	b.WriteString(strings.TrimSpace(coreOperatingInstructions))
 	b.WriteString("\n")
+
+	// Live spoken voice cues: teach the model the inline <voice> two-beat
+	// pattern whenever TTS is configured on this bot.
+	if e.ttsConfigured(bot) {
+		b.WriteString(ttsSystemPromptSection)
+		b.WriteString("\n")
+	}
 
 	// Pod Roster (same-pod siblings, sorted by name).
 	siblings, _ := e.deps.Store.ListBotsByPod(ctx, pod.ID)

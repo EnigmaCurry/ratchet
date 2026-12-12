@@ -1,0 +1,298 @@
+package actor
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+func TestVoiceTagStreamFilterChunked(t *testing.T) {
+	input := "<voice>Opening headline here.</voice>\n\nParagraph body with a table:\n| A | B |\n|---|---|\n| 1 | 2 |\n\n<voice>One extra follow-up caveat.</voice>"
+	var visible strings.Builder
+	var spoken []string
+	var visibleAtVoice []string
+	f := newVoiceTagStreamFilter(func(s string) { visible.WriteString(s) }, func(s string) {
+		spoken = append(spoken, s)
+		visibleAtVoice = append(visibleAtVoice, visible.String())
+	})
+	for i := 0; i < len(input); i++ {
+		f.Write(input[i : i+1])
+	}
+	f.Flush()
+
+	if len(spoken) != 2 {
+		t.Fatalf("expected 2 spoken cues, got %d: %v", len(spoken), spoken)
+	}
+	if spoken[0] != "Opening headline here." {
+		t.Errorf("opening spoken = %q", spoken[0])
+	}
+	if spoken[1] != "One extra follow-up caveat." {
+		t.Errorf("followup spoken = %q", spoken[1])
+	}
+	// The opening cue must fire before any trailing visible text arrives.
+	if visibleAtVoice[0] != "" {
+		t.Errorf("opening voice fired after visible text was emitted: %q", visibleAtVoice[0])
+	}
+	// The follow-up cue must fire before its own trailing text (there is none,
+	// so the visible buffer should end at the table body).
+	if strings.Contains(visibleAtVoice[1], "caveat") {
+		t.Errorf("followup voice fired after its trailing text: %q", visibleAtVoice[1])
+	}
+
+	out := visible.String()
+	if strings.Contains(out, "<voice") || strings.Contains(out, "</voice") {
+		t.Errorf("visible output still contains a voice tag: %q", out)
+	}
+	if strings.HasPrefix(out, "\n") || strings.HasPrefix(out, " ") {
+		t.Errorf("visible output has leading whitespace: %q", out)
+	}
+	if !strings.Contains(out, "Paragraph body with a table:") {
+		t.Errorf("visible output missing body: %q", out)
+	}
+}
+
+func TestVoiceTagStreamFilterIgnoresCodeBlocksAndInlineCode(t *testing.T) {
+	input := "```xml\n<voice>not spoken</voice>\n```\n`<voice>also literal</voice>`"
+	var visible strings.Builder
+	var spoken []string
+	f := newVoiceTagStreamFilter(func(s string) { visible.WriteString(s) }, func(s string) { spoken = append(spoken, s) })
+	for i := 0; i < len(input); i++ {
+		f.Write(input[i : i+1])
+	}
+	f.Flush()
+
+	if len(spoken) != 0 {
+		t.Fatalf("expected no spoken cues, got %v", spoken)
+	}
+	if visible.String() != input {
+		t.Errorf("code content should pass through untouched:\n got: %q\nwant: %q", visible.String(), input)
+	}
+}
+
+func TestRedundantFollowupSuppression(t *testing.T) {
+	if !isRedundantFollowupSpeech("I checked the logs and found the error.", "I checked the logs and found the error.") {
+		t.Errorf("identical followup not suppressed")
+	}
+	if !isRedundantFollowupSpeech("The build passed with all tests green.", "The build passed with all tests green") {
+		t.Errorf("near-identical followup (trailing punctuation) not suppressed")
+	}
+	if !isRedundantFollowupSpeech("anything", "") {
+		t.Errorf("empty next should be redundant")
+	}
+	if !isRedundantFollowupSpeech("I checked the logs and found a null pointer error in the handler.", "I checked the logs and found a null pointer error in the handler code.") {
+		t.Errorf("high-overlap followup not suppressed")
+	}
+	if isRedundantFollowupSpeech("The build passed.", "One caveat: the deploy step needs manual approval.") {
+		t.Errorf("distinct followup wrongly suppressed")
+	}
+}
+
+func TestActorTurnTwoBeatInlineVoiceAndFallback(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-tts", "tts")
+	bot := env.addBot("bot-tts", pod.ID, "tts")
+
+	env.engine.deps.Cfg.TTSBaseURL = "http://phonon:8880/v1"
+	bot.TTSEnabled = true
+	bot.TTSVoice = "Harper"
+	if _, err := env.store.UpdateBot(context.Background(), bot); err != nil {
+		t.Fatalf("UpdateBot: %v", err)
+	}
+
+	// --- Turn 1: streaming two-beat inline voice. ---
+	env.llm.deltas = []model.StreamDelta{
+		{ContentDelta: "<voice>Opening headline here.</voice>\n\n# Heading\n\nBody text with **bold**."},
+		{ContentDelta: "\n\n<voice>One extra follow-up caveat.</voice>"},
+	}
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: ""}}
+
+	ch, unsub := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "turn one"); err != nil {
+		t.Fatalf("SendUserMessage turn1: %v", err)
+	}
+	events := collectTurnEvents(t, ch, "Body text with")
+	unsub()
+
+	var opening, followup model.TTSSpeakPayload
+	sawOpening, sawFollowup := false, false
+	openingIdx, msgCreatedIdx := -1, -1
+	for i, ev := range events {
+		if ev.Type == "tts_speak" {
+			p, _ := ev.Payload.(model.TTSSpeakPayload)
+			switch p.Phase {
+			case "opening":
+				if !sawOpening {
+					opening, sawOpening, openingIdx = p, true, i
+				}
+			case "followup":
+				if !sawFollowup {
+					followup, sawFollowup = p, true
+				}
+			}
+		}
+		if ev.Type == "message_created" {
+			msgCreatedIdx = i
+		}
+	}
+	if !sawOpening || opening.Voice != "Harper" || opening.Text != "Opening headline here." {
+		t.Errorf("turn1 opening tts_speak wrong: %+v", opening)
+	}
+	if !sawFollowup || followup.Text != "One extra follow-up caveat." {
+		t.Errorf("turn1 followup tts_speak wrong: %+v", followup)
+	}
+	if openingIdx < 0 || msgCreatedIdx < 0 || openingIdx >= msgCreatedIdx {
+		t.Errorf("opening tts_speak should arrive before message_created (opening=%d msg=%d)", openingIdx, msgCreatedIdx)
+	}
+	for _, ev := range events {
+		if ev.Type == "token_delta" {
+			if p, ok := ev.Payload.(tokenDeltaPayload); ok && strings.Contains(p.Delta, "<voice") {
+				t.Errorf("token_delta leaked <voice>: %q", p.Delta)
+			}
+		}
+	}
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	var asstContent string
+	for _, m := range msgs {
+		if m.Role == "assistant" && strings.Contains(m.Content, "Body text with") {
+			asstContent = m.Content
+		}
+	}
+	if asstContent == "" || strings.Contains(asstContent, "<voice") {
+		t.Errorf("turn1 persisted content not clean: %q", asstContent)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(asstContent), "# Heading") {
+		t.Errorf("turn1 persisted content wrong: %q", asstContent)
+	}
+
+	// --- Turn 2: model emits ONLY <voice> short answer. ---
+	env.llm.deltas = nil
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: "<voice>Short direct answer.</voice>"}}
+	ch2, unsub2 := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "turn two"); err != nil {
+		t.Fatalf("SendUserMessage turn2: %v", err)
+	}
+	events2 := collectTurnEvents(t, ch2, "Short direct answer.")
+	unsub2()
+
+	var spoken2 []model.TTSSpeakPayload
+	for _, ev := range events2 {
+		if ev.Type == "tts_speak" {
+			spoken2 = append(spoken2, ev.Payload.(model.TTSSpeakPayload))
+		}
+	}
+	if len(spoken2) != 1 || spoken2[0].Phase != "opening" || spoken2[0].Text != "Short direct answer." {
+		t.Errorf("turn2 expected one opening tts_speak, got %+v", spoken2)
+	}
+	msgs, _ = env.store.ListMessages(ctx, bot.ID, 0, 0)
+	foundShort := false
+	for _, m := range msgs {
+		if m.Role == "assistant" && m.Content == "Short direct answer." {
+			foundShort = true
+		}
+	}
+	if !foundShort {
+		t.Errorf("turn2 persisted content should be %q (not empty)", "Short direct answer.")
+	}
+
+	// --- Turn 3: model omits <voice> entirely -> async fallback. ---
+	env.llm.deltas = nil
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: "Here is the plain text answer."}}
+	ch3, unsub3 := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "turn three"); err != nil {
+		t.Fatalf("SendUserMessage turn3: %v", err)
+	}
+	events3 := collectTurnEvents(t, ch3, "plain text answer")
+	fallback, fbEvents := waitForTTSSpeakPhase(t, ch3, "fallback")
+	unsub3()
+	events3 = append(events3, fbEvents...)
+
+	if fallback.Text != "Here is the plain text answer." || fallback.Voice != "Harper" {
+		t.Errorf("turn3 fallback wrong: %+v", fallback)
+	}
+	ttsCount := 0
+	for _, ev := range events3 {
+		if ev.Type == "tts_speak" {
+			ttsCount++
+			if p, ok := ev.Payload.(model.TTSSpeakPayload); ok && p.Phase != "fallback" {
+				t.Errorf("turn3 unexpected non-fallback tts_speak: %+v", p)
+			}
+		}
+	}
+	if ttsCount != 1 {
+		t.Errorf("turn3 expected exactly 1 tts_speak (fallback), got %d", ttsCount)
+	}
+
+	// --- Turn 4: TTS disabled -> no voice instructions, no tts_speak. ---
+	bot.TTSEnabled = false
+	if _, err := env.store.UpdateBot(context.Background(), bot); err != nil {
+		t.Fatalf("UpdateBot turn4: %v", err)
+	}
+	env.llm.deltas = nil
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: "No TTS here."}}
+	ch4, unsub4 := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "turn four"); err != nil {
+		t.Fatalf("SendUserMessage turn4: %v", err)
+	}
+	events4 := collectTurnEvents(t, ch4, "No TTS here")
+	unsub4()
+
+	for _, ev := range events4 {
+		if ev.Type == "tts_speak" {
+			t.Errorf("turn4 should not emit tts_speak, got %+v", ev.Payload)
+		}
+	}
+	reqs := env.llm.requestsFor(bot.Model)
+	if len(reqs) == 0 {
+		t.Fatalf("no requests recorded")
+	}
+	last := reqs[len(reqs)-1]
+	if len(last.Messages) == 0 || strings.Contains(last.Messages[0].Content, "Live Spoken Voice Cues") {
+		t.Errorf("turn4 system prompt should not contain voice instructions")
+	}
+}
+
+// collectTurnEvents reads events until the assistant message_created whose
+// content contains want is observed, returning every event seen (including
+// token_delta / tts_speak that preceded it).
+func collectTurnEvents(t *testing.T, ch <-chan model.SSEEvent, want string) []model.SSEEvent {
+	t.Helper()
+	var out []model.SSEEvent
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			out = append(out, ev)
+			if ev.Type == "message_created" {
+				if p, ok := ev.Payload.(model.Message); ok && p.Role == "assistant" && strings.Contains(p.Content, want) {
+					return out
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for assistant message containing %q", want)
+		}
+	}
+}
+
+// waitForTTSSpeakPhase blocks until a tts_speak event of the given phase is
+// received, returning it plus the events consumed while waiting.
+func waitForTTSSpeakPhase(t *testing.T, ch <-chan model.SSEEvent, phase string) (model.TTSSpeakPayload, []model.SSEEvent) {
+	t.Helper()
+	var events []model.SSEEvent
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			events = append(events, ev)
+			if ev.Type == "tts_speak" {
+				if p, ok := ev.Payload.(model.TTSSpeakPayload); ok && p.Phase == phase {
+					return p, events
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for tts_speak phase=%q", phase)
+		}
+	}
+}

@@ -1,0 +1,621 @@
+package actor
+
+import (
+	"context"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// ttsSystemPromptSection is appended to a bot's system prefix when live spoken
+// voice output is configured. It teaches the model the two-beat inline <voice>
+// pattern without polluting the saved transcript (tags are stripped upstream).
+const ttsSystemPromptSection = `
+## Live Spoken Voice Cues (<voice>)
+
+The user has live voice output enabled. Anything inside <voice>...</voice> is stripped from the chat bubble and spoken aloud immediately as it streams, while everything outside <voice>...</voice> renders normally as full Markdown.
+
+- Opening cue: at the very beginning (right after <think>), open with <voice>1 short plain-spoken sentence (10–25 words)</voice> stating the immediate high-level answer/headline — or, when starting a multi-step tool investigation, one brief sentence saying what you are checking. During intermediate tool-call iterations in the same turn, omit <voice> unless an unexpected finding changes direction.
+- Follow-up cue: after writing the full detailed response (or after tool calls finish), include a closing <voice>1 short plain-spoken sentence</voice> ONLY if something new came up (a new finding, caveat, outcome, or recommended next step not already covered by your opening <voice> line). Omit the closing <voice> tag on short replies or whenever the opening line already stated the full takeaway. Never repeat your opening sentence.
+- Spoken style inside <voice>...</voice>: natural first-person everyday spoken words only — NO Markdown, NO lists, NO code, NO backticks, NO file paths, NO URLs, NO tables, and NO commit hashes. Always still write the complete answer outside <voice>...</voice>.`
+
+// voiceTailReminder is appended to the final non-assistant prompt message right
+// before each LLM call (on a shallow copy) so historical assistant messages —
+// whose <voice> tags were already stripped on save — do not drift the model.
+func voiceTailReminder(iter int, toolKickoffSpoken bool) string {
+	if iter > 0 && toolKickoffSpoken {
+		return "\n\n[Live voice active: omit <voice> if continuing routine tool calls; once ready to give your final answer, open or close with <voice>...</voice> reporting the new outcome in plain spoken words, with full Markdown outside <voice>.]"
+	}
+	return "\n\n[Live voice active: open with <voice>...</voice> (1 short plain-spoken sentence), write your full response outside <voice>, and add a closing <voice>...</voice> at the end only if new findings or caveats came up that weren't in your opening line.]"
+}
+
+// ttsConfigured reports whether live spoken summaries are configured for a bot
+// (independent of Pod lock state, so prompt injection still happens while the
+// Pod is locked even though actual synthesis is suppressed).
+func (e *Engine) ttsConfigured(bot model.Bot) bool {
+	return bot.TTSEnabled && strings.TrimSpace(e.deps.Cfg.TTSBaseURL) != ""
+}
+
+// isBotTTSActive reports whether a turn should actually emit tts_speak cues.
+func (e *Engine) isBotTTSActive(pod model.Pod, bot model.Bot) bool {
+	if !e.ttsConfigured(bot) {
+		return false
+	}
+	return !e.isPodLocked(pod)
+}
+
+// refreshBotTTSState best-effort re-loads the bot so a mid-turn toggle of
+// "Spoken summaries" or a tts_voice change is picked up cleanly. It returns the
+// fallback unchanged when the store lookup fails.
+func (e *Engine) refreshBotTTSState(ctx context.Context, botID string, fallback model.Bot) model.Bot {
+	if e.deps.Store == nil {
+		return fallback
+	}
+	fresh, err := e.deps.Store.GetBot(ctx, botID)
+	if err != nil {
+		return fallback
+	}
+	return fresh
+}
+
+// ttsVoiceFor resolves the effective TTS voice for a bot (bot override first,
+// then the daemon-wide default).
+func (e *Engine) ttsVoiceFor(bot model.Bot) string {
+	if v := strings.TrimSpace(bot.TTSVoice); v != "" {
+		return v
+	}
+	return strings.TrimSpace(e.deps.Cfg.TTSDefaultVoice)
+}
+
+// injectVoiceReminder returns a shallow copy of chatMsgs with the live-voice
+// reminder appended to the last non-assistant message, so chatMsgs itself never
+// accumulates duplicate reminders across tool iterations.
+func (e *Engine) injectVoiceReminder(chatMsgs []model.ChatMessage, iter int, toolKickoffSpoken bool) []model.ChatMessage {
+	if len(chatMsgs) == 0 {
+		return chatMsgs
+	}
+	out := make([]model.ChatMessage, len(chatMsgs))
+	copy(out, chatMsgs)
+	for i := len(out) - 1; i >= 0; i-- {
+		if out[i].Role != "assistant" {
+			out[i].Content += voiceTailReminder(iter, toolKickoffSpoken)
+			break
+		}
+	}
+	return out
+}
+
+// spawnFallbackTTSSummary launches the post-turn fallback summarizer on a
+// tracked goroutine (15s timeout) so runTurn / EndTurn is never blocked.
+func (e *Engine) spawnFallbackTTSSummary(pod model.Pod, bot model.Bot, savedAsst model.Message) {
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		ctx, cancel := context.WithTimeout(e.baseCtx, 15*time.Second)
+		defer cancel()
+		e.emitFallbackTTSSummary(ctx, pod, bot, savedAsst)
+	}()
+}
+
+// emitFallbackTTSSummary publishes a synthesized spoken summary for a final
+// answer that omitted <voice> entirely.
+func (e *Engine) emitFallbackTTSSummary(ctx context.Context, pod model.Pod, bot model.Bot, savedAsst model.Message) {
+	var summary string
+	if isShortPlainSpokenText(savedAsst.Content) {
+		summary = cleanVoiceTagText(savedAsst.Content)
+	} else {
+		summary = e.summarizeForFallbackSpeech(ctx, pod, bot, savedAsst.Content)
+	}
+	if strings.TrimSpace(summary) == "" {
+		return
+	}
+	if e.isPodLocked(pod) || ctx.Err() != nil {
+		return
+	}
+	e.publish(model.SSEEvent{
+		Type:  "tts_speak",
+		PodID: pod.ID,
+		BotID: bot.ID,
+		Payload: model.TTSSpeakPayload{
+			Text:  summary,
+			Voice: e.ttsVoiceFor(bot),
+			Phase: "fallback",
+			Seq:   savedAsst.Seq,
+		},
+	})
+}
+
+// summarizeForFallbackSpeech asks the LLM for a 1–2 sentence plain-spoken
+// summary of a long Markdown reply, falling back deterministically when the LLM
+// errors or returns empty.
+func (e *Engine) summarizeForFallbackSpeech(ctx context.Context, pod model.Pod, bot model.Bot, content string) string {
+	excerpt := strings.TrimSpace(content)
+	if runes := []rune(excerpt); len(runes) > 4000 {
+		excerpt = string(runes[:2800]) + "\n…\n" + string(runes[len(runes)-1000:])
+	}
+	req := model.ChatRequest{
+		Priority:        model.PriorityUI,
+		Model:           e.modelFor(bot),
+		MaxTokens:       1024,
+		ReasoningEffort: "low",
+		Messages: []model.ChatMessage{
+			{Role: "system", Content: "You summarize a chat reply into one or two short, plain-spoken sentences for text-to-speech output."},
+			{Role: "user", Content: "Summarize the following reply into one or two short, plain-spoken sentences (no Markdown, no lists, no code, no URLs, no file paths):\n\n" + excerpt},
+		},
+	}
+	resp, err := e.deps.LLM.CompleteStream(ctx, req, func(model.StreamDelta) {})
+	if err != nil {
+		return extractPlainFallbackSummary(content)
+	}
+	s := cleanVoiceTagText(resp.Content)
+	if strings.TrimSpace(s) == "" {
+		return extractPlainFallbackSummary(content)
+	}
+	return s
+}
+
+// extractPlainFallbackSummary deterministically derives a plain spoken summary
+// from raw Markdown by stripping formatting and capping length/sentences.
+func extractPlainFallbackSummary(content string) string {
+	return cleanVoiceTagText(content)
+}
+
+// ---------------------------------------------------------------------------
+// <voice>...</voice> streaming parser & stripper.
+// ---------------------------------------------------------------------------
+
+// voiceTagStreamFilter strips inline <voice>...</voice> tags from a streamed
+// Markdown reply, forwarding the visible (tag-free) remainder to onVisible and
+// each cleaned spoken cue to onVoice immediately as its closing tag arrives.
+// It never emits a partial tag (zero flicker) and never strips tags inside
+// fenced code blocks or inline backtick spans.
+type voiceTagStreamFilter struct {
+	onVisible func(string)
+	onVoice   func(string)
+
+	inVoice    bool
+	voiceBuf   []byte
+	voiceRunes int
+	pendingTag []byte // partial opening "<voice>" (normal) or closing "</voice>" (inVoice)
+
+	inFence     bool
+	fenceChar   byte
+	fenceRun    []byte
+	inBacktick  bool
+	atLineStart bool
+
+	visibleNonWSEmitted bool
+	trimLeadingBreak    bool
+	trimOneNewline      bool
+
+	visibleBuf strings.Builder
+}
+
+func newVoiceTagStreamFilter(onVisible, onVoice func(string)) *voiceTagStreamFilter {
+	return &voiceTagStreamFilter{onVisible: onVisible, onVoice: onVoice, atLineStart: true}
+}
+
+// Write processes an arbitrary chunk (even one byte at a time) and then flushes
+// the accumulated visible output.
+func (f *voiceTagStreamFilter) Write(s string) {
+	for i := 0; i < len(s); i++ {
+		f.processByte(s[i])
+	}
+	f.flushVisible()
+}
+
+func (f *voiceTagStreamFilter) processByte(b byte) {
+	switch {
+	case f.inFence:
+		f.processFence(b)
+	case f.inBacktick:
+		f.processBacktick(b)
+	case f.inVoice:
+		f.processVoice(b)
+	default:
+		f.processNormal(b)
+	}
+}
+
+// processFence passes everything through literally while inside a fenced code
+// block, only watching for a line-start run of >=3 matching fence markers.
+func (f *voiceTagStreamFilter) processFence(b byte) {
+	if f.atLineStart && b == f.fenceChar {
+		f.fenceRun = append(f.fenceRun, b)
+		if len(f.fenceRun) >= 3 {
+			f.atLineStart = false
+			f.inFence = false
+			f.emitVisible(string(f.fenceRun))
+			f.fenceRun = nil
+		}
+		return
+	}
+	if len(f.fenceRun) > 0 {
+		f.emitVisible(string(f.fenceRun))
+		f.fenceRun = nil
+	}
+	f.emitVisibleByte(b)
+	if b == '\n' {
+		f.atLineStart = true
+	} else {
+		f.atLineStart = false
+	}
+}
+
+// processBacktick passes everything through literally inside an inline backtick
+// span, closing on the next single backtick.
+func (f *voiceTagStreamFilter) processBacktick(b byte) {
+	f.emitVisibleByte(b)
+	if b == '`' {
+		f.inBacktick = false
+	}
+	if b == '\n' {
+		f.atLineStart = true
+	} else {
+		f.atLineStart = false
+	}
+}
+
+// processVoice collects inner <voice> content and detects the closing tag
+// across chunk boundaries.
+func (f *voiceTagStreamFilter) processVoice(b byte) {
+	if len(f.pendingTag) > 0 {
+		f.pendingTag = append(f.pendingTag, b)
+		if strings.HasPrefix("</voice>", strings.ToLower(string(f.pendingTag))) {
+			if len(f.pendingTag) == len("</voice>") {
+				f.closeVoice()
+			}
+			return
+		}
+		// Broke the closing-tag prefix: the held bytes are literal voice content.
+		f.appendVoiceBuf(f.pendingTag)
+		f.pendingTag = nil
+		return
+	}
+	if b == '<' {
+		f.pendingTag = []byte{'<'}
+		return
+	}
+	f.appendVoiceBuf([]byte{b})
+}
+
+// processNormal handles fences, inline backticks, and the opening <voice> tag.
+func (f *voiceTagStreamFilter) processNormal(b byte) {
+	if f.atLineStart && (b == '`' || b == '~') {
+		f.fenceRun = append(f.fenceRun, b)
+		if len(f.fenceRun) >= 3 {
+			f.atLineStart = false
+			if f.fenceRun[0] == f.fenceRun[1] && f.fenceRun[1] == f.fenceRun[2] {
+				f.inFence = true
+				f.fenceChar = f.fenceRun[0]
+			}
+			f.emitVisible(string(f.fenceRun))
+			f.fenceRun = nil
+		}
+		return
+	}
+	if f.atLineStart && len(f.fenceRun) > 0 {
+		f.flushFenceRun()
+		if f.inBacktick {
+			f.processBacktick(b)
+			return
+		}
+	}
+	if len(f.pendingTag) > 0 {
+		f.pendingTag = append(f.pendingTag, b)
+		if strings.HasPrefix("<voice>", strings.ToLower(string(f.pendingTag))) {
+			f.atLineStart = false
+			if len(f.pendingTag) == len("<voice>") {
+				f.inVoice = true
+				f.pendingTag = nil
+			}
+			return
+		}
+		f.emitVisible(string(f.pendingTag))
+		f.pendingTag = nil
+		return
+	}
+	if b == '<' {
+		f.pendingTag = []byte{'<'}
+		f.atLineStart = false
+		return
+	}
+	if b == '`' {
+		f.inBacktick = true
+		f.atLineStart = false
+		f.emitVisibleByte(b)
+		return
+	}
+	if b == '\n' {
+		f.emitVisibleByte(b)
+		f.atLineStart = true
+		return
+	}
+	f.emitVisibleByte(b)
+	f.atLineStart = false
+}
+
+// flushFenceRun emits 1–2 held line-start fence characters as inline backtick
+// delimiters (or literal tildes) rather than a fence.
+func (f *voiceTagStreamFilter) flushFenceRun() {
+	run := f.fenceRun
+	f.fenceRun = nil
+	f.atLineStart = false
+	for _, c := range run {
+		if c == '`' {
+			f.inBacktick = !f.inBacktick
+		}
+		f.emitVisibleByte(c)
+	}
+}
+
+func (f *voiceTagStreamFilter) appendVoiceBuf(b []byte) {
+	for _, c := range b {
+		if c&0xC0 != 0x80 {
+			f.voiceRunes++
+		}
+	}
+	f.voiceBuf = append(f.voiceBuf, b...)
+	if f.voiceRunes > 600 {
+		// Malformed unclosed tag: never swallow content.
+		f.emitVisible("<voice>")
+		f.emitVisible(string(f.voiceBuf))
+		f.voiceBuf = f.voiceBuf[:0]
+		f.voiceRunes = 0
+		f.inVoice = false
+		f.pendingTag = nil
+	}
+}
+
+func (f *voiceTagStreamFilter) closeVoice() {
+	spoken := cleanVoiceTagText(string(f.voiceBuf))
+	f.voiceBuf = f.voiceBuf[:0]
+	f.voiceRunes = 0
+	f.inVoice = false
+	f.pendingTag = nil
+	if !f.visibleNonWSEmitted {
+		f.trimLeadingBreak = true
+	} else {
+		f.trimOneNewline = true
+	}
+	if spoken != "" {
+		f.onVoice(spoken)
+	}
+}
+
+// Flush handles end-of-stream: an unconfirmed opening tag is emitted literally,
+// and an unclosed <voice> is treated as a short spoken cue when it looks like
+// one, otherwise emitted as visible content.
+func (f *voiceTagStreamFilter) Flush() {
+	if f.inVoice {
+		if len(f.pendingTag) > 0 {
+			f.appendVoiceBuf(f.pendingTag)
+			f.pendingTag = nil
+		}
+		content := string(f.voiceBuf)
+		f.voiceBuf = f.voiceBuf[:0]
+		f.voiceRunes = 0
+		f.inVoice = false
+		if isShortVoiceCue(content) {
+			if spoken := cleanVoiceTagText(content); spoken != "" {
+				f.onVoice(spoken)
+			}
+		} else {
+			f.emitVisible("<voice>" + content)
+		}
+	} else if len(f.pendingTag) > 0 {
+		f.emitVisible(string(f.pendingTag))
+		f.pendingTag = nil
+	}
+	f.flushVisible()
+}
+
+func (f *voiceTagStreamFilter) emitVisible(s string) {
+	for i := 0; i < len(s); i++ {
+		f.emitVisibleByte(s[i])
+	}
+}
+
+func (f *voiceTagStreamFilter) emitVisibleByte(b byte) {
+	if f.trimLeadingBreak {
+		if isSpaceByte(b) {
+			return
+		}
+		f.trimLeadingBreak = false
+	}
+	if f.trimOneNewline {
+		if b == '\n' {
+			f.trimOneNewline = false
+			return
+		}
+		f.trimOneNewline = false
+	}
+	if !isSpaceByte(b) {
+		f.visibleNonWSEmitted = true
+	}
+	f.visibleBuf.WriteByte(b)
+}
+
+func (f *voiceTagStreamFilter) flushVisible() {
+	if f.visibleBuf.Len() > 0 {
+		s := f.visibleBuf.String()
+		f.visibleBuf.Reset()
+		f.onVisible(s)
+	}
+}
+
+func isSpaceByte(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '\f', '\v':
+		return true
+	}
+	return false
+}
+
+// isShortVoiceCue reports whether an unclosed <voice> at EOF should be treated
+// as a completed short spoken cue rather than flushed as visible content.
+func isShortVoiceCue(s string) bool {
+	return utf8.RuneCountInString(s) <= 320 && strings.Count(s, "\n") <= 1
+}
+
+// ---------------------------------------------------------------------------
+// Spoken-text cleaning & deduplication.
+// ---------------------------------------------------------------------------
+
+var (
+	reInlineCode = regexp.MustCompile("`[^`]*`")
+	reImage      = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
+	reLink       = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	reURL        = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s]+`)
+	reFilePath   = regexp.MustCompile(`(?:/|\.{1,2}/)[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*`)
+	reWS         = regexp.MustCompile(`\s+`)
+)
+
+// cleanVoiceTagText turns inner <voice> content into clean spoken text: it
+// strips Markdown emphasis/links/backticks/URLs/file paths, collapses
+// whitespace, and caps to 2 sentences / 320 runes.
+func cleanVoiceTagText(s string) string {
+	s = reInlineCode.ReplaceAllString(s, "")
+	s = reImage.ReplaceAllString(s, "")
+	s = reLink.ReplaceAllString(s, "$1")
+	s = reURL.ReplaceAllString(s, " ")
+	s = reFilePath.ReplaceAllString(s, " ")
+	s = strings.NewReplacer(
+		"**", " ",
+		"__", " ",
+		"~~", " ",
+		"*", " ",
+		"_", " ",
+		"`", " ",
+		"#", " ",
+		">", " ",
+		"|", " ",
+		"[", " ",
+		"]", " ",
+	).Replace(s)
+	s = reWS.ReplaceAllString(s, " ")
+	s = strings.TrimSpace(s)
+	s = capToSentences(s, 2)
+	if runes := []rune(s); len(runes) > 320 {
+		s = strings.TrimSpace(string(runes[:320]))
+	}
+	return s
+}
+
+// capToSentences truncates s after the max-th sentence terminator (a '.' that
+// is not a decimal is treated as a terminator).
+func capToSentences(s string, max int) string {
+	runes := []rune(s)
+	count := 0
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		term := r == '!' || r == '?'
+		if r == '.' {
+			term = i+1 >= len(runes) || runes[i+1] == ' ' || runes[i+1] == '\n' || runes[i+1] == '\t'
+		}
+		if term {
+			count++
+			if count >= max {
+				return strings.TrimSpace(string(runes[:i+1]))
+			}
+		}
+	}
+	return s
+}
+
+// isShortPlainSpokenText reports whether content is short enough and free of
+// code fences/tables/headings/lists/URLs/paths to be spoken verbatim as a
+// fallback summary without an LLM summarization pass.
+func isShortPlainSpokenText(s string) bool {
+	if utf8.RuneCountInString(s) > 200 {
+		return false
+	}
+	if strings.Count(s, "\n") > 1 {
+		return false
+	}
+	if strings.Contains(s, "```") || strings.Contains(s, "~~~") || strings.Contains(s, "|") {
+		return false
+	}
+	if reURL.MatchString(s) || reFilePath.MatchString(s) {
+		return false
+	}
+	for _, line := range strings.Split(s, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "#") || strings.HasPrefix(t, ">") ||
+			strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") ||
+			strings.HasPrefix(t, "+ ") || strings.HasPrefix(t, "```") ||
+			strings.HasPrefix(t, "~~~") {
+			return false
+		}
+		if len(t) >= 2 && t[0] >= '0' && t[0] <= '9' && (t[1] == '.' || t[1] == ')') {
+			return false
+		}
+		if strings.Contains(t, "**") || strings.Contains(t, "__") || strings.Contains(t, "`") {
+			return false
+		}
+	}
+	return true
+}
+
+// isRedundantFollowupSpeech reports whether next duplicates prev (identical or
+// highly overlapping word sets) and should be suppressed.
+func isRedundantFollowupSpeech(prev, next string) bool {
+	next = strings.TrimSpace(next)
+	if next == "" {
+		return true
+	}
+	a := tokenizeWords(prev)
+	b := tokenizeWords(next)
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	if strings.Join(a, " ") == strings.Join(b, " ") {
+		return true
+	}
+	setA := make(map[string]struct{}, len(a))
+	for _, w := range a {
+		setA[w] = struct{}{}
+	}
+	union := make(map[string]struct{}, len(a)+len(b))
+	inter := 0
+	for _, w := range b {
+		union[w] = struct{}{}
+		if _, ok := setA[w]; ok {
+			inter++
+		}
+	}
+	for w := range setA {
+		union[w] = struct{}{}
+	}
+	if len(union) >= 4 && float64(inter)/float64(len(union)) >= 0.78 {
+		return true
+	}
+	return false
+}
+
+func tokenizeWords(s string) []string {
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, string(cur))
+			cur = cur[:0]
+		}
+	}
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur = append(cur, r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return words
+}
