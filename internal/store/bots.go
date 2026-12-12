@@ -9,7 +9,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, created_at`
+const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, avatar_head, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, created_at`
 
 // latestReplySeqExpr derives a bot's highest "reply" message seq without
 // decrypting anything: even encrypted Pods keep role/event_type, non-empty
@@ -34,7 +34,7 @@ func scanBot(sc rowScanner, b *model.Bot) error {
 	var createdAt int64
 	if err := sc.Scan(
 		&b.ID, &b.PodID, &b.Name, &b.DisplayName, &b.Description, &b.SystemPrompt,
-		&b.Model, &b.VisionModel, &b.ReasoningEffort, &b.Temperature, &b.TTSEnabled, &b.TTSVoice, &b.ContextWindow, &b.DefaultCwd,
+		&b.Model, &b.VisionModel, &b.ReasoningEffort, &b.Temperature, &b.TTSEnabled, &b.TTSVoice, &b.AvatarHead, &b.ContextWindow, &b.DefaultCwd,
 		&envJSON, &disabledJSON, &b.ActiveCheckpointID, &b.State, &createdAt,
 		&b.LatestReplySeq,
 	); err != nil {
@@ -84,9 +84,9 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	}
 
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		bot.ID, bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
-		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.ContextWindow, bot.DefaultCwd,
+		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.AvatarHead, bot.ContextWindow, bot.DefaultCwd,
 		marshalMap(bot.Env), marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, toNanos(bot.CreatedAt),
 	)
@@ -184,9 +184,9 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, vision_model=?, reasoning_effort=?, temperature=?, tts_enabled=?, tts_voice=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=? WHERE id=?`,
+		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, vision_model=?, reasoning_effort=?, temperature=?, tts_enabled=?, tts_voice=?, avatar_head=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=? WHERE id=?`,
 		bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
-		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.ContextWindow, bot.DefaultCwd,
+		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.AvatarHead, bot.ContextWindow, bot.DefaultCwd,
 		marshalMap(bot.Env), marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, bot.ID,
 	)

@@ -1061,6 +1061,21 @@ func (s *Server) handleListPodBots(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, bots)
 }
 
+// normalizeBotAvatarHead validates and canonicalizes an avatar_head value. The
+// empty string means "default" (rendered as ratchet by the UI).
+func normalizeBotAvatarHead(raw string) (string, error) {
+	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+	case "", "default":
+		return "", nil
+	case model.AvatarHeadRatchet:
+		return model.AvatarHeadRatchet, nil
+	case model.AvatarHeadCyber, "wirehead-facet", "wirehead-smooth":
+		return model.AvatarHeadCyber, nil
+	default:
+		return "", fmt.Errorf("invalid avatar_head %q (must be %q or %q)", raw, model.AvatarHeadRatchet, model.AvatarHeadCyber)
+	}
+}
+
 func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
@@ -1087,6 +1102,12 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		req.DefaultCwd = "/workspace"
 	}
 	req.State = model.BotStateSleeping
+	normalizedAvatarHead, err := normalizeBotAvatarHead(req.AvatarHead)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.AvatarHead = normalizedAvatarHead
 
 	created, err := s.deps.Store.CreateBot(r.Context(), req)
 	if err != nil {
@@ -1116,6 +1137,7 @@ type botMutationRequest struct {
 	model.Bot
 	TTSEnabledPtr  *bool    `json:"tts_enabled"`
 	TTSVoicePtr    *string  `json:"tts_voice"`
+	AvatarHeadPtr  *string  `json:"avatar_head"`
 	TemperaturePtr *float64 `json:"temperature"`
 }
 
@@ -1153,9 +1175,10 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	req.State = existing.State
 	req.CreatedAt = existing.CreatedAt
 
-	// Preserve TTS and temperature whenever the request omitted the pointer.
+	// Preserve TTS, avatar head, and temperature whenever the request omitted the pointer.
 	req.TTSEnabled = existing.TTSEnabled
 	req.TTSVoice = existing.TTSVoice
+	req.AvatarHead = existing.AvatarHead
 	req.Temperature = existing.Temperature
 	if body.TTSEnabledPtr != nil {
 		req.TTSEnabled = *body.TTSEnabledPtr
@@ -1165,6 +1188,14 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(req.TTSVoice, "default") {
 			req.TTSVoice = ""
 		}
+	}
+	if body.AvatarHeadPtr != nil {
+		normalizedAvatarHead, err := normalizeBotAvatarHead(*body.AvatarHeadPtr)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.AvatarHead = normalizedAvatarHead
 	}
 	if body.TemperaturePtr != nil {
 		req.Temperature = *body.TemperaturePtr

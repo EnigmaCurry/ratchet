@@ -44,6 +44,13 @@ const (
 	BotStateWaitingInput = "waiting_input"
 )
 
+// Bot avatar head styles. The zero value "" is valid and means the default
+// ("ratchet") to the UI.
+const (
+	AvatarHeadRatchet = "ratchet"
+	AvatarHeadCyber   = "cyber"
+)
+
 // Event types for messages and mailbox_events.
 const (
 	EventUserMessage       = "user_message"
@@ -106,6 +113,7 @@ type Bot struct {
 	Temperature        float64           `json:"temperature"`
 	TTSEnabled         bool              `json:"tts_enabled"`
 	TTSVoice           string            `json:"tts_voice"`
+	AvatarHead         string            `json:"avatar_head"`
 	LatestReplySeq     int64             `json:"latest_reply_seq,omitempty"`
 	ContextWindow      int               `json:"context_window"`
 	DefaultCwd         string            `json:"default_cwd"`

@@ -977,6 +977,9 @@ void main(){
   if (uOutline > 0.5) { gl_FragColor = vec4(uLine, 1.0); return; }
   bool flat_ = uFlat > 0.5;
   vec3 cr = cross(dFdx(vV), dFdy(vV));
+  vec3 fwB = fwidth(vB);
+  float fwOx = fwidth(vO.x);
+  float fwOy = fwidth(vO.y);
   vec3 n = flat_ ? (dot(cr, cr) > 1e-12 ? normalize(cr) : normalize(vN)) : normalize(vN);
   vec3 V = normalize(-vV);
   vec3 L = normalize(vec3(-0.42, 0.55, 0.72));
@@ -987,7 +990,7 @@ void main(){
   float rim = pow(max(1.0 - max(dot(n, V), 0.0), 0.0), 2.5) * smoothstep(-0.3, 0.7, dot(n, normalize(vec3(0.85, 0.15, -0.2))));
   if (rim > 0.42) col = q < 1.5 ? DEEP : TEAL;
   if (flat_ && uRes > 64.0) {
-    vec3 hit = step(vB / max(fwidth(vB), vec3(1e-4)), vec3(1.0)) * vE;
+    vec3 hit = step(vB / max(fwB, vec3(1e-4)), vec3(1.0)) * vE;
     float m = max(hit.x, max(hit.y, hit.z));
     if (uJaw > 0.5 && vO.z > 0.5 && abs(vO.x) < 0.22 && vO.y > -0.2 && vO.y < 0.3) m = min(m, 0.5);
     if (m > 0.75) col = q < 0.5 ? DEEP : q < 1.5 ? TEAL : CYAN;
@@ -1007,7 +1010,7 @@ void main(){
     if (vO.z > 0.6) {
       if (!flat_) {
         float xl = 0.05 + 0.05 * clamp(-vO.y / 0.3, 0.0, 1.0);
-        if (abs(vO.x - xl) < fwidth(vO.x) * 0.6 && vO.y < 0.0 && vO.y > -0.34 && q > 1.5) col = q > 2.5 ? VIOLET : INDIGO;
+        if (abs(vO.x - xl) < fwOx * 0.6 && vO.y < 0.0 && vO.y > -0.34 && q > 1.5) col = q > 2.5 ? VIOLET : INDIGO;
         if (length(vec2(vO.x + 0.025, vO.y + 0.3)) < 0.04 && q > 1.5) col = LILAC;
         if (ax < 0.1 && abs(vO.y + 0.425) < 0.014) col = q < 1.5 ? NAVY : INDIGO;
       }
@@ -1015,7 +1018,7 @@ void main(){
     }
     float bx = (ax - 0.33) / 0.2;
     float by = 0.205 + 0.03 * uBrow - 0.055 * bx * bx;
-    float bw = flat_ ? max(fwidth(vO.y) * 0.55, 0.012) : mix(0.03, 0.014, smoothstep(0.1, 0.52, ax));
+    float bw = flat_ ? max(fwOy * 0.55, 0.012) : mix(0.03, 0.014, smoothstep(0.1, 0.52, ax));
     if (ax > 0.1 && ax < 0.52 && abs(vO.y - by) < bw) col = flat_ ? GREEN : INK;
     vec2 e = vec2(ax - 0.29, vO.y - (-0.01));
     float u = e.x / 0.165;
@@ -1023,7 +1026,7 @@ void main(){
       float kk = max(1.0 - u * u, 0.0);
       float lo = 0.012 * u - 0.05 * kk;
       float up = mix(0.012 * u + 0.072 * pow(kk, 0.75), lo, uBlink);
-      float px = fwidth(e.y);
+      float px = fwOy;
       if (e.y < up && e.y > lo) {
         vec2 ic = e - vec2(uGaze.x * su * 0.045, uGaze.y * 0.02 + 0.004);
         float r = length(ic);
@@ -1056,10 +1059,10 @@ void main(){
   float r = length(uv - vec2(0.5, 0.58));
   if (exp(-r * r * 7.0) > bayer(gl_FragCoord.xy) * 0.9 + 0.3) col = vec3(0.04, 0.05, 0.19);
   float h = 0.28;
+  float dz = 1.0 / max(h - uv.y, 1e-3);
+  vec2 f = vec2((uv.x - 0.5) * dz * 0.7, dz * 0.2 + uTime * 0.35);
+  vec2 w = fwidth(f);
   if (uv.y < h) {
-    float dz = 1.0 / (h - uv.y);
-    vec2 f = vec2((uv.x - 0.5) * dz * 0.7, dz * 0.2 + uTime * 0.35);
-    vec2 w = fwidth(f);
     vec2 a = abs(fract(f) - 0.5);
     float line = max(step(0.5 - w.x * 0.5, a.x) * step(w.x, 0.35), step(0.5 - w.y * 0.5, a.y) * step(w.y, 0.35));
     if (line > 0.5) col = vec3(0.04, 0.24, 0.4);
@@ -1079,6 +1082,46 @@ const unlitFS = `
 precision highp float;
 uniform vec3 uColor;
 void main(){ gl_FragColor = vec4(uColor, 1.0); }`;
+
+// ---------------------------------------------------------------------------
+// "ratchet" vector-CRT phosphor beam shaders (ESSL 1.00, converted for WebGL2)
+// ---------------------------------------------------------------------------
+
+const ratchetVS = `
+precision highp float;
+attribute vec2 position;
+attribute vec2 aUV;
+attribute vec3 aColor;
+attribute vec2 aBeam; // x = length, y = radius
+uniform vec2 uCenter;
+uniform float uScale;
+varying vec2 vUV;
+varying vec3 vRGB;
+varying vec2 vBeam;
+void main(){
+  vUV = aUV;
+  vRGB = aColor;
+  vBeam = aBeam;
+  gl_Position = vec4((position - uCenter) / uScale * vec2(1.0, -1.0), 0.0, 1.0);
+}`;
+
+const ratchetFS = `
+precision highp float;
+varying vec2 vUV;
+varying vec3 vRGB;
+varying vec2 vBeam; // x = len, y = radius
+uniform float uTime;
+uniform float uPixel;
+void main(){
+  float len = vBeam.x;
+  float radius = vBeam.y;
+  float r = length(vec2(vUV.x - clamp(vUV.x, 0.0, len), vUV.y));
+  float w = max(0.55, uPixel * 0.60);
+  float core = 1.0 - smoothstep(radius - w, radius + w, r);
+  float halo = exp(-r / (radius * 1.8 + 1.5));
+  float gain = 0.96 + 0.028 * sin(91.0 * uTime) + 0.035 * sin(gl_FragCoord.y * 2.1);
+  gl_FragColor = vec4(gain * (vRGB * (core + 0.54 * halo) + 0.075 * core * core * vRGB.gbr), 1.0);
+}`;
 
 // ---------------------------------------------------------------------------
 // Rig assembly (a rig = one head's full set of meshes + accents)
@@ -1451,6 +1494,7 @@ class WebGLRenderer {
     gl.viewport(0, 0, RES, RES);
     gl.clearColor(0x03 / 255, 0x04 / 255, 0x0a / 255, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.disable(gl.BLEND); // never leak the "ratchet" additive blend into this opaque pass
 
     // Backdrop (screen space, no depth).
     gl.disable(gl.DEPTH_TEST);
@@ -1559,7 +1603,13 @@ class Canvas2DRenderer {
   render(state) {
     const c = this.ctx;
     if (!c) return;
-    const w = RES, h = RES;
+    if (normalizeAvatarHead(state.headId) === "cyber") this.renderCyber(state);
+    else this.renderRatchet(state);
+  }
+
+  renderCyber(state) {
+    const c = this.ctx;
+    const w = this.canvas.width || RES, h = this.canvas.height || RES;
     c.fillStyle = "#03040a";
     c.fillRect(0, 0, w, h);
     // Radial indigo glow.
@@ -1586,9 +1636,520 @@ class Canvas2DRenderer {
     c.fillRect(cx - mw / 2, cy + r * 0.55, mw, mh);
   }
 
+  renderRatchet(state) {
+    const c = this.ctx;
+    const w = this.canvas.width || RES, h = this.canvas.height || RES;
+    c.fillStyle = "#000";
+    c.fillRect(0, 0, w, h);
+    const cx = w / 2, cy = h * 0.42, R = w * 0.28;
+    const open = state.open || 0, round = state.round || 0;
+    const lw = Math.max(1, w * 0.012);
+    // Sawtooth crown gear (cyan).
+    c.strokeStyle = "#3ff0ff";
+    c.lineWidth = lw;
+    c.beginPath();
+    const teeth = 11, gy = cy - R * 1.18, grr = R * 0.34, gri = R * 0.24;
+    for (let i = 0; i <= teeth * 2; i++) {
+      const a = (i / (teeth * 2)) * Math.PI * 2 - Math.PI / 2;
+      const rr = i % 2 === 0 ? grr : gri;
+      const px = cx + rr * Math.cos(a), py = gy + rr * Math.sin(a);
+      if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
+    }
+    c.closePath();
+    c.stroke();
+    // Head outline (green).
+    c.strokeStyle = "#7ee787";
+    c.lineWidth = lw;
+    c.beginPath();
+    c.arc(cx, cy, R, 0, Math.PI * 2);
+    c.stroke();
+    // Eyes (gold).
+    c.fillStyle = "#ffd24a";
+    const ex = R * 0.44;
+    c.fillRect(cx - ex - R * 0.1, cy - R * 0.18, R * 0.2, R * 0.2);
+    c.fillRect(cx + ex - R * 0.1, cy - R * 0.18, R * 0.2, R * 0.2);
+    // Mouth (opens with state.open, narrows with state.round).
+    const mw = R * (0.5 + round * 0.5);
+    const mh = Math.max(lw, R * open * 0.55);
+    c.strokeStyle = "#7ee787";
+    c.lineWidth = lw;
+    c.beginPath();
+    c.moveTo(cx - mw, cy + R * 0.5);
+    c.lineTo(cx, cy + R * 0.5 + mh * 0.5);
+    c.lineTo(cx + mw, cy + R * 0.5);
+    c.stroke();
+  }
+
   dispose() {
     /* nothing to free */
   }
+}
+
+// ---------------------------------------------------------------------------
+// "ratchet" vector-CRT phosphor beam renderer (WebGL2 + WebGL1)
+// ---------------------------------------------------------------------------
+
+const MAX_BEAMS = 1024;
+const RAT_GREEN = [0.12, 1, 0.29];
+const RAT_CYAN = [0, 0.76, 1];
+const RAT_AMBER = [1, 0.48, 0.012];
+const RAT_GOLD = [1, 0.91, 0.013];
+const RAT_RED = [1, 0.12, 0.01];
+
+function mixArr(a, b, f) {
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+}
+
+class RatchetBeamRenderer {
+  constructor(canvas, gl, isGL2) {
+    this.canvas = canvas;
+    this.gl = gl;
+    this.isGL2 = isGL2;
+    this.program = linkProgram(gl, isGL2 ? toGLSL300VS(ratchetVS) : ratchetVS, isGL2 ? toGLSL300FS(ratchetFS) : ratchetFS);
+    this.uCenter = gl.getUniformLocation(this.program, "uCenter");
+    this.uScale = gl.getUniformLocation(this.program, "uScale");
+    this.uTime = gl.getUniformLocation(this.program, "uTime");
+    this.uPixel = gl.getUniformLocation(this.program, "uPixel");
+    this.aPos = gl.getAttribLocation(this.program, "position");
+    this.aUV = gl.getAttribLocation(this.program, "aUV");
+    this.aColor = gl.getAttribLocation(this.program, "aColor");
+    this.aBeam = gl.getAttribLocation(this.program, "aBeam");
+    this.vbo = gl.createBuffer();
+    this.vert = new Float32Array(MAX_BEAMS * 6 * 9);
+    this.vertCount = 0;
+    this.head = 0;
+    this.t = 0;
+    this.openJaw = 0;
+    this.roundness = 0;
+    this.dispatch = 1.5;
+    this.yaw = 0;
+    this.pitch = 0;
+    this.bobZ = 0;
+    this.ratchetTeethAdvanced = 0.14;
+    this.thickness = 1;
+  }
+
+  // Rotate 3D head points about (621, 425, 0); leave 2D body/title points flat.
+  project(p, isHead) {
+    if (!isHead) return [p[0], p[1]];
+    let vx = p[0] - 621, vy = p[1] - 425, vz = p[2] || 0;
+    let s = Math.sin(this.yaw), c = Math.cos(this.yaw);
+    const nx = c * vx - s * vz, nz = s * vx + c * vz;
+    vx = nx; vz = nz;
+    s = Math.sin(this.pitch); c = Math.cos(this.pitch);
+    vy = c * vy - s * vz;
+    return [vx + 621, vy + 425 + this.bobZ];
+  }
+
+  anchor(p) {
+    const x = p[0], y = p[1], z = p[2] || 0;
+    const depth = z * Math.cos(this.yaw) - (x - 621) * Math.sin(this.yaw);
+    return [
+      621 + (x - 621) * Math.cos(this.yaw) + z * Math.sin(this.yaw),
+      425 + this.bobZ + (y - 425) * Math.cos(this.pitch) + depth * Math.sin(this.pitch),
+    ];
+  }
+
+  beam(a, b, c, r = 2.7, k = 1) {
+    if (this.vertCount >= this.vert.length - 54) return;
+    const start = this.project(a, this.head > 0.5);
+    const end = this.project(b, this.head > 0.5);
+    const dx = end[0] - start[0], dy = end[1] - start[1];
+    const len = Math.hypot(dx, dy);
+    const ux = len < 0.001 ? 1 : dx / len, uy = len < 0.001 ? 0 : dy / len;
+    const rr = r * this.thickness;
+    const pad = rr * 4 + 12;
+    const cr = c[0] * k, cg = c[1] * k, cb = c[2] * k;
+    const v = this.vert;
+    let o = this.vertCount;
+    // Four screen-space quad corners: (uvX, uvY) in {-pad, len+pad} x {-pad, +pad}.
+    const q = [
+      [start[0] + ux * -pad - uy * -pad, start[1] + uy * -pad + ux * -pad, -pad, -pad],
+      [start[0] + ux * -pad - uy * pad, start[1] + uy * -pad + ux * pad, -pad, pad],
+      [start[0] + ux * (len + pad) - uy * -pad, start[1] + uy * (len + pad) + ux * -pad, len + pad, -pad],
+      [start[0] + ux * (len + pad) - uy * pad, start[1] + uy * (len + pad) + ux * pad, len + pad, pad],
+    ];
+    const put = (i) => {
+      const p = q[i];
+      v[o++] = p[0]; v[o++] = p[1]; v[o++] = p[2]; v[o++] = p[3];
+      v[o++] = cr; v[o++] = cg; v[o++] = cb; v[o++] = len; v[o++] = rr;
+    };
+    put(0); put(1); put(2);
+    put(2); put(1); put(3);
+    this.vertCount = o;
+  }
+
+  line(c, p, r, k) { for (let i = 1; i < p.length; i++) this.beam(p[i - 1], p[i], c, r, k); }
+  loop(c, p, r, k) { this.line(c, [...p, p[0]], r, k); }
+  dot(p, c, r, k) { this.beam(p, p, c, r, k); }
+  ring(x, y, r, m, angle = 0) {
+    return Array.from({ length: m }, (_, i) => [x + r * Math.cos(angle + (2 * Math.PI * i) / m), y + r * Math.sin(angle + (2 * Math.PI * i) / m)]);
+  }
+  eye(a, b, c, d, h) {
+    const mid = mixArr(mixArr(a, b, 0.5), mixArr(d, c, 0.5), 0.5)[1];
+    const lift = (p) => [p[0], mid + (p[1] - mid) * h, p[2]];
+    for (let i = 0; i <= 16; i++) this.beam(lift(mixArr(a, d, i / 16)), lift(mixArr(b, c, i / 16)), RAT_GOLD, 1.65, 0.39);
+  }
+
+  // Exact physical sawtooth ratchet wheel + spring-loaded locking pawl on crown.
+  crownRatchet(ratchetTeethAdvanced = 0.12) {
+    const cx = 640, cy = 186, cz = 34;
+    const N = 11;
+    const pitchA = (2 * Math.PI) / N;
+    const theta = ratchetTeethAdvanced * pitchA;
+    const Rroot = 76, Rtip = 105, Rrim = 54, Rhub = 24;
+    const slotY = 192;
+    const toothRadiusAt = (worldAngle) => {
+      let rel = (worldAngle - theta) % pitchA;
+      if (rel < 0) rel += pitchA;
+      const u = rel / pitchA;
+      if (u < 0.06) return Rtip - ((Rtip - Rroot) * u) / 0.06;
+      if (u < 0.16) return Rroot;
+      if (u < 0.92) return Rroot + ((Rtip - Rroot) * (u - 0.16)) / 0.76;
+      return Rtip;
+    };
+    const emitClipped = (color, pts, rad, k = 1) => {
+      for (let i = 1; i < pts.length; i++) {
+        let A = pts[i - 1], B = pts[i];
+        if (A[1] > slotY && B[1] > slotY) continue;
+        if (A[1] > slotY) A = mixArr(B, A, (slotY - B[1]) / (A[1] - B[1]));
+        else if (B[1] > slotY) B = mixArr(A, B, (slotY - A[1]) / (B[1] - A[1]));
+        this.beam(A, B, color, rad, k);
+      }
+    };
+    const wheelPts = [];
+    for (let i = 0; i < N; i++) {
+      const a0 = -Math.PI + i * pitchA + theta;
+      const pt = (r, u) => [cx + r * Math.cos(a0 + u * pitchA), cy + r * Math.sin(a0 + u * pitchA), cz];
+      wheelPts.push(pt(Rtip, 0.0), pt(Rroot, 0.05), pt(Rroot, 0.16), pt(Rtip, 0.92), pt(Rtip, 1.0));
+    }
+    emitClipped(RAT_GREEN, wheelPts, 2.7, 1.0);
+    const rimPts = Array.from({ length: 29 }, (_, i) => {
+      const a = -Math.PI - 0.15 + (i / 28) * (Math.PI + 0.3);
+      return [cx + Rrim * Math.cos(a), cy + Rrim * Math.sin(a), cz + 5];
+    });
+    emitClipped(RAT_CYAN, rimPts, 2.1, 0.92);
+    for (let i = 0; i < 6; i++) {
+      const a = theta + (i * 2 * Math.PI) / 6;
+      emitClipped(RAT_CYAN, [
+        [cx + Rhub * Math.cos(a), cy + Rhub * Math.sin(a), cz + 9],
+        [cx + Rrim * Math.cos(a), cy + Rrim * Math.sin(a), cz + 5],
+      ], 1.85, 0.78);
+    }
+    const hexHub = Array.from({ length: 7 }, (_, i) => {
+      const a = theta + (i * 2 * Math.PI) / 6;
+      return [cx + Rhub * Math.cos(a), cy + Rhub * Math.sin(a), cz + 11];
+    });
+    emitClipped(RAT_AMBER, hexHub, 2.4, 0.96);
+    this.dot([cx, cy - 3, cz + 13], RAT_GOLD, 4.5, 0.9);
+    const pawlPivot = [cx - 148, 152, 26];
+    const aEngage = -2.26;
+    const rContact = toothRadiusAt(aEngage) + 2.5;
+    const tip = [cx + rContact * Math.cos(aEngage), cy + rContact * Math.sin(aEngage), cz + 2];
+    const spineMid = [pawlPivot[0] + 24, pawlPivot[1] - 38 - (rContact - Rroot) * 0.25, 30];
+    const bellyMid = [pawlPivot[0] + 34, pawlPivot[1] - 18 - (rContact - Rroot) * 0.2, 30];
+    this.line(RAT_CYAN, [[cx - 176, 185, 4], [pawlPivot[0] - 8, pawlPivot[1] + 6, 22], [cx - 124, 190, 36]], 2.1, 0.9);
+    this.loop(RAT_AMBER, this.ring(pawlPivot[0], pawlPivot[1], 10, 6).map(([x, y]) => [x, y, 28]), 2.1, 0.95);
+    this.dot(pawlPivot, RAT_GOLD, 4.2, 0.95);
+    this.line(RAT_AMBER, [pawlPivot, spineMid, tip, bellyMid, pawlPivot], 2.5, 1.0);
+    this.dot(tip, RAT_GOLD, 4.4, 0.95);
+    for (const s of [-1, 1]) {
+      const P = (x, y, z = 0) => [640 + s * x, y, z];
+      this.line(RAT_CYAN, [P(0, slotY, 70), P(114, slotY, 52), P(150, 178, 22), P(230, 186, -47)], 2.25, 0.92);
+      this.line(RAT_CYAN, [P(182, 198, -10), P(214, 196, -34), P(226, 212, -24)], 1.9, 0.82);
+      this.dot(P(202, 204, -18), s < 0 ? RAT_RED : RAT_AMBER, 5.5, 0.95);
+    }
+  }
+
+  face() {
+    this.head = 1;
+    const blink = 1;
+    const jaw = 22 * this.openJaw;
+    this.crownRatchet(this.ratchetTeethAdvanced);
+    for (const s of [-1, 1]) {
+      const P = (x, y, z = 0) => [640 + s * x, y, z];
+      const trace = (color, pts, r, k) => this.line(color, pts.map((v) => P(...v)), r, k);
+      trace(RAT_CYAN, [[230, 186, -47], [287, 262, 5], [281, 306, 38]]);
+      trace(RAT_GREEN, [[0, 224, 175], [125, 203, 56], [230, 186, -47]], 2.5);
+      trace(RAT_GREEN, [[0, 224, 175], [0, 340, 220]], 1.5, 0.44);
+      trace(RAT_GREEN, [[0, 340, 220], [281, 306, 38], [256, 350, 75], [219, 429, 125], [0, 456, 235]]);
+      trace(RAT_GREEN, [[0, 224, 175], [287, 262, 5], [281, 306, 38]]);
+      trace(RAT_CYAN, [[287, 262, 5], [302, 320, -12], [302, 470, -12], [255, 558, 17], [173, 592 + jaw, 153]]);
+      trace(RAT_CYAN, [[256, 350, 75], [267, 457, 75], [226, 515, 108], [219, 429, 125]]);
+      trace(RAT_CYAN, [[300, 312, -15], [353, 312, -45], [368, 345, -62], [368, 443, -62], [351, 470, -45], [302, 470, -12]]);
+      trace(RAT_GREEN, [[312, 305, -21], [328, 277, -28], [361, 277, -53], [382, 309, -70], [382, 337, -71], [393, 337, -81], [393, 368, -86], [403, 368, -92], [403, 418, -92], [393, 418, -86], [393, 451, -81], [382, 451, -71], [382, 478, -70], [361, 510, -53], [328, 510, -28], [306, 474, -16]]);
+      trace(RAT_GREEN, [[302, 356, 0], [346, 356, -15], [346, 426, -15], [302, 426, 0]]);
+      for (let j = 0; j < 3; j++) trace(RAT_AMBER, [[316, 372 + j * 18], [333, 372 + j * 18]], 2, 0.38 + 0.6 * this.openJaw + 0.2 * Math.sin(this.t * 6 - j));
+      this.eye(P(220, 335, 109), P(51, 358, 209), P(84, 397, 194), P(188, 382, 136), blink);
+      trace(RAT_GREEN, [[219, 429, 125], [226, 515, 108], [173, 592 + jaw, 153], [0, 610 + jaw, 214]]);
+      trace(RAT_CYAN, [[173, 592 + jaw, 153], [135, 641 + jaw, 123], [0, 648 + jaw, 180]]);
+      trace(RAT_GREEN, [[255, 558, 17], [197, 612 + jaw * 0.48, 63], [135, 641 + jaw, 123]]);
+      const w = 133 - 49 * this.roundness - 12 * this.openJaw, h = 67 * this.openJaw;
+      trace(RAT_GREEN, [[0, 495 - h * 0.18, 244], [w * 0.65, 491 - h * 0.1, 231], [w, 481 + h * 0.26, 213], [w + 8, 472 + h * 0.32, 211]], 3.5);
+      if (this.openJaw > 0.012) {
+        trace(RAT_GREEN, [[w, 481 + h * 0.26, 213], [w * 0.72, 492 + h * 0.68, 228], [w * 0.4, 495 + h * 0.82, 241], [0, 495 + h * 0.82, 244]], 3, Math.min(1, this.openJaw * 6));
+      }
+    }
+  }
+
+  body() {
+    this.head = 0;
+    this.line(RAT_CYAN, [[317, 651], [357, 631], this.anchor([414, 585 + 5.28 * this.openJaw, 40])]);
+    this.line(RAT_CYAN, [[357, 631], [574, 706]]);
+    this.line(RAT_CYAN, [[425, 652], this.anchor([475, 625 + 15 * this.openJaw, 92])]);
+    this.line(RAT_CYAN, [this.anchor([821, 620 + 13.5 * this.openJaw, 78]), [799, 696], [782, 736]]);
+    this.line(RAT_GREEN, [[130, 1027], [20, 845], [96, 694], [257, 632], [398, 688]]);
+    this.line(RAT_CYAN, [[96, 694], [262, 740], [398, 688], [423, 734]]);
+    this.line(RAT_GREEN, [[20, 845], [174, 931], [212, 1017]]);
+    this.line(RAT_CYAN, [[174, 931], [262, 740]]);
+    this.line(RAT_GREEN, [[847, 711], [933, 662], [1129, 722], [1224, 861], [1137, 1026]]);
+    this.line(RAT_GREEN, [[1129, 722], [1021, 763], [1070, 940], [1224, 861]]);
+    this.line(RAT_CYAN, [[799, 696], [1021, 763], [1070, 940], [1030, 1025]]);
+    this.line(RAT_CYAN, [[213, 1027], [213, 950], [292, 769], [574, 706], [608, 691], [681, 693], [717, 720], [966, 792], [1035, 950], [1035, 1009]]);
+    this.line(RAT_CYAN, [[225, 924], [295, 1026]]); this.line(RAT_CYAN, [[1029, 935], [958, 1026]]);
+    this.line(RAT_GREEN, [[295, 1026], [497, 1006], [645, 1002], [802, 1006], [958, 1026]]);
+    const phase = this.dispatch;
+    this.loop(RAT_AMBER, this.ring(645, 757, 55, 6), 3.4);
+    if (phase < 1) this.loop(RAT_GOLD, this.ring(645, 757, 8 + 35 * phase, 6), 2, 1 - phase);
+    for (let i = 0; i < 3; i++) {
+      const x = 400 + i * 243, p = phase - i * 0.23;
+      const path = [[[598, 776], [574, 793], [424, 821], [400, 857]], [[645, 805], [645, 857]], [[692, 776], [717, 793], [866, 821], [886, 857]]][i];
+      this.line(RAT_AMBER, path, 2.15);
+      if (p >= 0 && p < 0.65) {
+        const u = (p / 0.65) * (path.length - 1), j = Math.floor(u);
+        this.dot(mixArr(path[j], path[j + 1], u - j), RAT_GOLD, 6);
+      }
+      const lit = Math.max(0, 1 - Math.abs(p - 0.74) * 1.9);
+      const bot = (pts) => pts.map(([a, b]) => [x + a, 926 + b]);
+      const wire = lit > 0.5 ? RAT_GOLD : RAT_GREEN;
+      this.line(wire, bot([[-11, -61], [9, -61], [5, -71], [-5, -71], [-11, -61]]), 2);
+      this.line(wire, bot([[0, -61], [0, -39]]), 2);
+      this.loop(wire, bot([[-46, -23], [-32, -39], [31, -39], [46, -23], [46, 22], [32, 40], [-32, 40], [-46, 22]]), 2.3);
+      this.line(wire, bot([[-46, -23], [0, -10], [46, -23]]), 2);
+      for (const s of [-1, 1]) {
+        this.line(wire, bot([[46 * s, -16], [63 * s, -13], [63 * s, 17], [46 * s, 21]]), 2);
+        this.beam([x + 13 * s, 7 + 926], [x + 29 * s, 926], RAT_GOLD, 4 + lit * 2);
+      }
+      if (lit > 0) this.dot([x, 930], RAT_AMBER, 20, 0.23 * lit);
+    }
+  }
+
+  title() {
+    const letters = {
+      R: [[0,0,137,0,163,25,163,73,126,107,104,107,139,165,78,165,48,110,41,110,41,165,0,165],[42,37,115,37,115,56,99,72,42,72]],
+      A: [[0,165,59,0,117,0,173,165,125,165,114,135,56,135,47,165],[69,98,87,47,104,98]],
+      T: [[0,0,148,0,148,40,95,40,95,165,52,165,52,40,0,40]],
+      C: [[34,0,146,0,146,40,54,40,44,50,44,116,55,126,146,126,146,165,33,165,0,134,0,32]],
+      H: [[0,0,44,0,44,60,109,60,109,0,153,0,153,165,109,165,109,103,44,103,44,165,0,165]],
+      E: [[0,0,143,0,143,38,43,38,43,64,123,64,123,101,43,101,43,127,143,127,143,165,0,165]],
+    };
+    let x = 106;
+    for (const ch of "RATCHET") {
+      for (const path of letters[ch]) {
+        const pts = [];
+        for (let j = 0; j < path.length; j += 2) pts.push([x + path[j] - 0.44 * path[j + 1], 1047 + path[j + 1]]);
+        this.loop(RAT_AMBER, pts, 3);
+      }
+      x += Math.max(...letters[ch][0].filter((v, i) => i % 2 === 0)) + 13;
+    }
+  }
+
+  emit(state) {
+    const compact = !!state.compact;
+    this.t = state.t || 0;
+    this.openJaw = state.open || 0;
+    this.roundness = state.round || 0;
+    this.dispatch = state.dispatch != null ? state.dispatch : 1.5;
+    this.yaw = state.yaw || 0;
+    this.pitch = state.pitch || 0;
+    this.bobZ = state.bobZ != null ? state.bobZ : 0;
+    this.ratchetTeethAdvanced = state.ratchetTeethAdvanced != null ? state.ratchetTeethAdvanced : 0.14;
+    this.thickness = compact ? 1.22 : 1;
+    this.vertCount = 0;
+    if (compact) {
+      this.face();
+    } else {
+      this.body();
+      this.face();
+      this.head = 0;
+      this.title();
+    }
+  }
+
+  render(state) {
+    const gl = this.gl;
+    const compact = !!state.compact;
+    const sz = compact ? 128 : Math.min(720, Math.max(320, Math.round(280 * (window.devicePixelRatio || 1))));
+    const uCenter = compact ? [640, 365] : [640, 690];
+    const uScale = compact ? 425 : 700;
+    const uPixel = (uScale * 2) / sz;
+
+    gl.viewport(0, 0, sz, sz);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+
+    this.emit(state);
+
+    gl.useProgram(this.program);
+    gl.uniform2f(this.uCenter, uCenter[0], uCenter[1]);
+    gl.uniform1f(this.uScale, uScale);
+    gl.uniform1f(this.uTime, this.t);
+    gl.uniform1f(this.uPixel, uPixel);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.vert.subarray(0, this.vertCount), gl.DYNAMIC_DRAW);
+    const stride = 9 * 4;
+    if (this.aPos >= 0) { gl.enableVertexAttribArray(this.aPos); gl.vertexAttribPointer(this.aPos, 2, gl.FLOAT, false, stride, 0); }
+    if (this.aUV >= 0) { gl.enableVertexAttribArray(this.aUV); gl.vertexAttribPointer(this.aUV, 2, gl.FLOAT, false, stride, 8); }
+    if (this.aColor >= 0) { gl.enableVertexAttribArray(this.aColor); gl.vertexAttribPointer(this.aColor, 3, gl.FLOAT, false, stride, 16); }
+    if (this.aBeam >= 0) { gl.enableVertexAttribArray(this.aBeam); gl.vertexAttribPointer(this.aBeam, 2, gl.FLOAT, false, stride, 28); }
+    gl.drawArrays(gl.TRIANGLES, 0, this.vertCount / 9);
+    for (const loc of [this.aPos, this.aUV, this.aColor, this.aBeam]) if (loc >= 0) gl.disableVertexAttribArray(loc);
+    gl.disable(gl.BLEND);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Composite renderer: a single WebGL context drives both the "ratchet"
+// vector-CRT beam head and the "cyber" pixel-wireframe head (plus 2D fallback).
+// ---------------------------------------------------------------------------
+
+class CompositeAvatarRenderer {
+  constructor(canvas, opts = {}) {
+    this.canvas = canvas;
+    this.opts = opts || {};
+    this.gl = null;
+    this.isGL2 = false;
+    this.cyber = null;
+    this.ratchet = null;
+    this.fallback2d = null;
+    this.lastKey = "";
+    this.onBakeDone = null;
+    this.initGL();
+  }
+
+  initGL() {
+    const attrs = {
+      antialias: false,
+      alpha: false,
+      depth: true,
+      stencil: false,
+      powerPreference: "low-power",
+      preserveDrawingBuffer: !!this.opts.preserve,
+    };
+    let gl = null;
+    let isGL2 = false;
+    try {
+      gl = this.canvas.getContext("webgl2", attrs);
+      if (gl) isGL2 = true;
+    } catch {
+      gl = null;
+    }
+    if (!gl) {
+      try {
+        gl = this.canvas.getContext("webgl", attrs) || this.canvas.getContext("experimental-webgl", attrs);
+      } catch {
+        gl = null;
+      }
+    }
+    this.gl = gl;
+    this.isGL2 = isGL2;
+    this.cyber = null;
+    this.ratchet = null;
+    this.fallback2d = null;
+    if (gl) {
+      try {
+        this.cyber = new WebGLRenderer(this.canvas, gl, isGL2);
+        this.cyber.onBakeDone = () => {
+          if (typeof this.onBakeDone === "function") this.onBakeDone();
+        };
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] cyber head init failed:", err);
+        this.cyber = null;
+      }
+      try {
+        this.ratchet = new RatchetBeamRenderer(this.canvas, gl, isGL2);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] ratchet head init failed:", err);
+        this.ratchet = null;
+      }
+    }
+    if (!this.cyber && !this.ratchet) {
+      this.fallback2d = new Canvas2DRenderer(this.canvas);
+    }
+  }
+
+  isWebGL() {
+    return !!(this.gl && (this.cyber || this.ratchet));
+  }
+
+  render(state) {
+    const headId = normalizeAvatarHead(state.headId);
+    const compact = !!state.compact;
+    if (this.fallback2d) {
+      this.applySize(headId, compact);
+      this.fallback2d.render(state);
+      return;
+    }
+    this.applySize(headId, compact);
+    if (headId === "cyber") {
+      if (this.cyber) this.cyber.render(state);
+    } else if (this.ratchet) {
+      this.ratchet.render(state);
+    }
+  }
+
+  // Resize the drawing buffer and toggle pixelation only when (headId, compact)
+  // changes so frame-to-frame renders never reallocate.
+  applySize(headId, compact) {
+    const key = headId + "|" + (compact ? 1 : 0);
+    if (key === this.lastKey) return;
+    this.lastKey = key;
+    if (headId === "cyber") {
+      this.canvas.width = RES;
+      this.canvas.height = RES;
+      this.canvas.classList.add("is-pixelated");
+    } else {
+      const sz = compact ? 128 : Math.min(720, Math.max(320, Math.round(280 * (window.devicePixelRatio || 1))));
+      this.canvas.width = sz;
+      this.canvas.height = sz;
+      this.canvas.classList.remove("is-pixelated");
+    }
+  }
+
+  dispose() {
+    const gl = this.gl;
+    if (gl) {
+      try {
+        const ext = gl.getExtension("WEBGL_lose_context");
+        if (ext) ext.loseContext();
+      } catch {
+        /* no-op */
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Named avatar catalog & normalization
+// ---------------------------------------------------------------------------
+
+const AVATAR_HEADS = [
+  { id: "ratchet", label: "ratchet (default)" },
+  { id: "cyber", label: "cyber" },
+];
+
+// Normalize any stored / legacy head id down to one of the two catalog entries:
+//   "cyber", "wirehead-facet", "wirehead-smooth" -> "cyber"
+//   "" (unset), "default", "ratchet", or anything unknown -> "ratchet" (default)
+function normalizeAvatarHead(id) {
+  const v = String(id || "").trim().toLowerCase();
+  if (v === "cyber" || v === "wirehead-facet" || v === "wirehead-smooth") return "cyber";
+  return "ratchet";
 }
 
 // ---------------------------------------------------------------------------
@@ -1599,7 +2160,9 @@ const headRegistry = new Map();
 const rigCache = new Map();
 
 function getRig(headId) {
-  const id = headId || "wirehead-facet";
+  // Only the "cyber" pixel-wireframe head uses the 3D mesh rig; "ratchet" is a
+  // pure vector-CRT beam head and never touches this path.
+  const id = "cyber";
   if (!rigCache.has(id)) {
     const builder = headRegistry.get(id);
     const rig = builder ? builder() : buildRig(true);
@@ -1613,7 +2176,9 @@ function registerAvatarHead(id, builder) {
   if (rigCache.has(id)) rigCache.delete(id);
 }
 
-// Seed the default heads: faceted (coarse, the prototype default) and smooth.
+// Seed the cyber pixel-wireframe head (faceted = the original prototype
+// default). "ratchet" is the vector-CRT beam head and needs no 3D rig.
+registerAvatarHead("cyber", () => buildRig(true));
 registerAvatarHead("wirehead-facet", () => buildRig(true));
 registerAvatarHead("wirehead-smooth", () => buildRig(false));
 
@@ -1625,7 +2190,7 @@ function resolveBotChannel(bot, allBots) {
     botId: bot ? bot.id || "" : "",
     podId: bot ? bot.pod_id || "" : "",
     label: bot ? bot.display_name || bot.name || "Bot" : "STANDBY",
-    headId: (bot && bot.avatar_head) || "wirehead-facet",
+    headId: normalizeAvatarHead(bot && bot.avatar_head),
   };
 }
 
@@ -1653,8 +2218,6 @@ function viseme(ch) {
 let mounted = false;
 let tvEl = null;
 let screenEl = null;
-let ledEl = null;
-let channelEl = null;
 let nameEl = null;
 let barEl = null;
 let stopEl = null;
@@ -1666,9 +2229,19 @@ let rafId = null;
 let visibleFlag = true;
 let sidebarCb = null;
 let sampleSpeechFn = null;
-let currentHeadId = "wirehead-facet";
+let currentHeadId = "ratchet";
 let last = 0;
 let t = 0;
+
+// Ratchet crown / chest-dispatch animation state, shared across the TV and
+// (for the speaking thumbnail) the sidebar avatars.
+let speakingBotId = "";
+let botBusyFlag = false;
+let ratchetRun = 0; // continuously advancing crown rotation while talking/busy
+let ratchetIdleT = 0; // idle clock driving the 1-tooth-per-2.2s detent click
+let ratchetDispatch = 1.5; // chest hex-to-minibots dispatch wave phase (>=1 = settled)
+let ratchetDispatchTimer = 0;
+let wasSpeakingRatchet = false;
 
 const S = { open: 0, wide: 0, round: 0, brow: 0, talk: 0 };
 const look = { x: 0, y: 0 };
@@ -1688,6 +2261,16 @@ let lastSpeakingBotId = null;
 let fallbackViseme = { key: "", pos: 0, text: "" };
 const reduce = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 const snap = (v, q) => Math.round(v / q) * q;
+
+// Idle crown ratchet: step exactly one tooth every 2.2s via a crisp mechanical
+// detent (ease-out over the first 16% of the cycle, then hold the settled tooth).
+function ratchetIdleTeeth(T) {
+  const cycle = T / 2.2;
+  const whole = Math.floor(cycle);
+  const frac = cycle - whole;
+  const step = frac < 0.16 ? 1 - Math.pow(1 - frac / 0.16, 3) : 1;
+  return whole + step;
+}
 
 // The TV set stays visible in the top-left corner in both expanded (big) and
 // collapsed (mini) states; pause only when explicitly hidden or tab-hidden.
@@ -1757,6 +2340,7 @@ function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
   t += dt;
+  const compact = sidebarCb ? !!sidebarCb() : false;
 
   if (channelSwitchUntil && now >= channelSwitchUntil && tvEl) {
     tvEl.classList.remove("is-channel-switch");
@@ -1775,6 +2359,7 @@ function frame(now) {
 
   let talking = false;
   let tgt = REST;
+  speakingBotId = sp && sp.speaking && sp.botId ? sp.botId : "";
   if (sp && sp.speaking) {
     talking = true;
     // Back-to-back queue shifts to a new botId trigger a CRT channel switch.
@@ -1815,6 +2400,27 @@ function frame(now) {
     if (tvEl) tvEl.classList.remove("gl");
   }
 
+  // Ratchet crown ratchet + chest dispatch wave animation.
+  const ratchetRunning = talking || botBusyFlag;
+  if (ratchetRunning) {
+    ratchetRun += dt * (2.6 + 2.8 * S.open);
+  } else {
+    ratchetIdleT += dt;
+  }
+  if (talking && !wasSpeakingRatchet) ratchetDispatch = 0;
+  if (ratchetRunning) {
+    ratchetDispatchTimer += dt;
+    if (ratchetDispatch >= 1.5 && ratchetDispatchTimer > 2.0) {
+      ratchetDispatch = 0;
+      ratchetDispatchTimer = 0;
+    }
+  } else {
+    ratchetDispatchTimer = 0;
+  }
+  ratchetDispatch = Math.min(ratchetDispatch + dt * 0.85, 1.5);
+  wasSpeakingRatchet = talking;
+  const ratchetTeethAdvanced = ratchetRun + ratchetIdleTeeth(ratchetIdleT);
+
   // Head pose (pixel-snapped, matching the prototype).
   if (!reduce && talking && hold <= 0 && Math.random() < dt * 0.8) {
     hold = 0.15 + Math.random() * 0.2;
@@ -1852,6 +2458,8 @@ function frame(now) {
   try {
     renderer.render({
       t,
+      headId: currentHeadId,
+      compact,
       open: S.open,
       wide: S.wide,
       round: S.round,
@@ -1863,10 +2471,20 @@ function frame(now) {
       R9,
       MHead,
       amber,
-      headId: currentHeadId,
+      yaw: rot.y,
+      pitch: rot.x,
+      bobZ: 4 * Math.sin(t * 2.2),
+      ratchetTeethAdvanced,
+      dispatch: ratchetDispatch,
     });
   } catch {
     /* a transient GL error must never break the UI loop */
+  }
+
+  // Live sidebar thumbnails (~15 FPS) only while the sidebar is open & visible.
+  if (!compact && now - lastThumb >= 66) {
+    lastThumb = now;
+    paintThumbnails();
   }
 }
 
@@ -1879,9 +2497,12 @@ function paintCurrentState() {
   const amber = [lv, 0.77 * lv, 0.19 * lv];
   const R9 = mat3FromEulerXYZ(rot.x, rot.y, rot.z);
   const MHead = makePivotModel(R9, PIVOT.x, PIVOT.y, PIVOT.z);
+  const compact = sidebarCb ? !!sidebarCb() : false;
   try {
     renderer.render({
       t,
+      headId: currentHeadId,
+      compact,
       open: S.open,
       wide: S.wide,
       round: S.round,
@@ -1893,11 +2514,109 @@ function paintCurrentState() {
       R9,
       MHead,
       amber,
-      headId: currentHeadId,
+      yaw: rot.y,
+      pitch: rot.x,
+      bobZ: 4 * Math.sin(t * 2.2),
+      ratchetTeethAdvanced: ratchetRun + ratchetIdleTeeth(ratchetIdleT),
+      dispatch: ratchetDispatch,
     });
   } catch {
     /* ignore transient GL error */
   }
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar thumbnails: one shared offscreen WebGL context stamps every bot-row
+// avatar, so hundreds of bots never exhaust the browser's WebGL context cap.
+// ---------------------------------------------------------------------------
+
+let thumbSourceCanvas = null;
+let thumbRenderer = null;
+let lastThumb = 0;
+
+function ensureThumbSource() {
+  if (thumbSourceCanvas) return;
+  thumbSourceCanvas = document.createElement("canvas");
+  thumbRenderer = new CompositeAvatarRenderer(thumbSourceCanvas, { preserve: true });
+}
+
+function thumbState(headId, open, wide, round) {
+  const cyber = normalizeAvatarHead(headId) === "cyber";
+  const R9 = cyber ? mat3FromEulerXYZ(0, 0.14, -0.03) : ID3;
+  const MHead = cyber ? makePivotModel(R9, PIVOT.x, PIVOT.y, PIVOT.z) : ID4;
+  return {
+    t,
+    headId,
+    compact: true,
+    open,
+    wide,
+    round,
+    smile: 0.7 - 0.3 * round,
+    blink: 0,
+    brow: 0,
+    gazeX: 0,
+    gazeY: 0,
+    R9,
+    MHead,
+    amber: [0.7, 0.54, 0.13],
+    yaw: 0,
+    pitch: 0,
+    bobZ: 0,
+    ratchetTeethAdvanced: 0.14,
+    dispatch: 1.5,
+  };
+}
+
+function paintThumbnails() {
+  if (typeof document === "undefined") return;
+  const slot = document.getElementById("sidebar-pods-slot");
+  if (!slot) return;
+  const canvases = Array.from(slot.querySelectorAll("canvas.bot-row-avatar"));
+  if (!canvases.length) return;
+  ensureThumbSource();
+  if (!thumbRenderer) return;
+
+  const speakId = speakingBotId || "";
+  const calmHeads = new Set();
+  let speakingCanvas = null;
+  for (const cv of canvases) {
+    const bid = cv.dataset.botId || "";
+    if (speakId && bid === speakId) speakingCanvas = cv;
+    else calmHeads.add(normalizeAvatarHead(cv.dataset.headId));
+  }
+
+  // Render each distinct calm head ONCE, then stamp every matching row.
+  for (const hid of calmHeads) {
+    thumbRenderer.render(thumbState(hid, 0, 0, 0));
+    for (const cv of canvases) {
+      const bid = cv.dataset.botId || "";
+      if (speakId && bid === speakId) continue;
+      if (normalizeAvatarHead(cv.dataset.headId) === hid) stampThumb(cv);
+    }
+  }
+
+  // The speaking bot gets a live mouth.
+  if (speakingCanvas) {
+    const hid = normalizeAvatarHead(speakingCanvas.dataset.headId);
+    thumbRenderer.render(thumbState(hid, S.open, S.wide, S.round));
+    stampThumb(speakingCanvas);
+  }
+
+  // Toggle the glowing "is-speaking" ring on each row's badge.
+  for (const cv of canvases) {
+    const badge = cv.closest(".bot-avatar-badge");
+    if (!badge) continue;
+    const bid = cv.dataset.botId || "";
+    badge.classList.toggle("is-speaking", Boolean(speakId && bid === speakId));
+  }
+}
+
+function stampThumb(dst) {
+  const ctx = dst.getContext("2d");
+  if (!ctx) return;
+  ctx.imageSmoothingEnabled = normalizeAvatarHead(dst.dataset.headId) !== "cyber";
+  ctx.clearRect(0, 0, dst.width, dst.height);
+  ctx.drawImage(thumbSourceCanvas, 0, 0, dst.width, dst.height);
 }
 
 function makeAvatarCanvas() {
@@ -1909,71 +2628,9 @@ function makeAvatarCanvas() {
 }
 
 function createRenderer() {
-  const attrs = {
-    antialias: false,
-    alpha: false,
-    depth: true,
-    stencil: false,
-    powerPreference: "low-power",
-    preserveDrawingBuffer: false,
-  };
-  let canvas = null;
-
-  // Tier 1: WebGL2 (#version 300 es) on a fresh canvas.
-  {
-    const c = makeAvatarCanvas();
-    let gl2 = null;
-    try {
-      gl2 = c.getContext("webgl2", attrs);
-    } catch {
-      gl2 = null;
-    }
-    if (gl2) {
-      const isGL2 =
-        typeof WebGL2RenderingContext !== "undefined"
-          ? gl2 instanceof WebGL2RenderingContext
-          : true;
-      try {
-        renderer = new WebGLRenderer(c, gl2, isGL2);
-        canvas = c;
-      } catch (err) {
-        if (typeof console !== "undefined" && console.warn) {
-          console.warn("[avatarTV] WebGL2 init failed, falling back to WebGL1:", err);
-        }
-        renderer = null;
-      }
-    }
-  }
-
-  // Tier 2: WebGL1 (ESSL 1.00 + OES_standard_derivatives) on a fresh canvas.
-  if (!renderer) {
-    const c = makeAvatarCanvas();
-    let gl1 = null;
-    try {
-      gl1 = c.getContext("webgl", attrs) || c.getContext("experimental-webgl", attrs);
-    } catch {
-      gl1 = null;
-    }
-    if (gl1) {
-      try {
-        renderer = new WebGLRenderer(c, gl1, false);
-        canvas = c;
-      } catch (err) {
-        if (typeof console !== "undefined" && console.warn) {
-          console.warn("[avatarTV] WebGL1 init failed, falling back to 2D canvas:", err);
-        }
-        renderer = null;
-      }
-    }
-  }
-
-  // Tier 3: 2D canvas fallback on a fresh canvas (never poisoned by getContext("webgl*")).
-  if (!renderer) {
-    canvas = makeAvatarCanvas();
-    renderer = new Canvas2DRenderer(canvas);
-  }
-
-  if (renderer instanceof WebGLRenderer) {
+  const canvas = makeAvatarCanvas();
+  renderer = new CompositeAvatarRenderer(canvas);
+  if (renderer.isWebGL()) {
     renderer.onBakeDone = () => {
       if (isVisible()) paintCurrentState();
     };
@@ -1989,7 +2646,7 @@ function createRenderer() {
   });
   canvas.addEventListener("webglcontextrestored", () => {
     try {
-      if (renderer instanceof WebGLRenderer) renderer.initGL();
+      renderer.initGL();
       paintCurrentState();
       start();
     } catch {
@@ -2006,16 +2663,12 @@ function mount(container) {
       <div class="avatar-tv-screen"></div>
       <div class="avatar-tv-live" hidden><span class="avatar-tv-live-label">LIVE</span><span class="avatar-tv-queue"></span></div>
       <div class="avatar-tv-bar">
-        <span class="avatar-tv-led"></span>
-        <span class="avatar-tv-channel">CH 01</span>
         <span class="avatar-tv-name">STANDBY</span>
         <button type="button" class="avatar-tv-stop" data-action="tts-stop" title="Stop speech" aria-label="Stop speech" hidden>■</button>
       </div>
     </div>`;
   tvEl = container.querySelector(".avatar-tv");
   screenEl = container.querySelector(".avatar-tv-screen");
-  ledEl = container.querySelector(".avatar-tv-led");
-  channelEl = container.querySelector(".avatar-tv-channel");
   nameEl = container.querySelector(".avatar-tv-name");
   barEl = container.querySelector(".avatar-tv-bar");
   stopEl = container.querySelector(".avatar-tv-stop");
@@ -2049,7 +2702,10 @@ function syncMeta(meta) {
   const channelNum = meta.channelNum || 1;
   const queueDepth = meta.queueDepth || 0;
   const jumpable = !collapsed && !!meta.jumpable && !!meta.botId;
-  currentHeadId = meta.headId || "wirehead-facet";
+  const nextHead = meta.headId || "ratchet";
+  if (nextHead === "ratchet" && currentHeadId !== "ratchet") ratchetDispatch = 0;
+  currentHeadId = nextHead;
+  botBusyFlag = !!meta.botBusy;
 
   const nextChannelKey = meta.isPreview ? "preview" : meta.botId || label;
   if (lastMetaChannelKey !== null && nextChannelKey && nextChannelKey !== lastMetaChannelKey) {
@@ -2066,8 +2722,7 @@ function syncMeta(meta) {
     tvEl.setAttribute("aria-label", tip);
   }
 
-  ledEl.className = "avatar-tv-led" + (speaking ? " speaking" : "");
-  channelEl.textContent = "CH " + String(channelNum).padStart(2, "0");
+  nameEl.classList.toggle("speaking", speaking);
   nameEl.textContent = label;
 
   if (jumpable) {
@@ -2120,6 +2775,7 @@ const avatarTV = {
   setSampleSpeech,
   setSidebarCollapsedCb,
   syncMeta,
+  paintThumbnails,
   destroy,
   isVisible,
 };
@@ -2134,4 +2790,4 @@ if (typeof window !== "undefined") {
   }
 }
 
-export { avatarTV, registerAvatarHead, resolveBotChannel };
+export { avatarTV, registerAvatarHead, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS };

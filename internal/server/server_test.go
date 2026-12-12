@@ -3785,6 +3785,87 @@ func TestUpdateBotTTSAndPartialPutPreservesFields(t *testing.T) {
 	}
 }
 
+func TestCreateAndUpdateBotAvatarHead(t *testing.T) {
+	srv, st, _ := newTTSStoreServer(t, nil, nil)
+	ctx := context.Background()
+
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "avatars", DisplayName: "Avatars"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// POST with "cyber" persists "cyber".
+	req := httptest.NewRequest(http.MethodPost, "/api/pods/"+pod.ID+"/bots", strings.NewReader(`{"name":"cyber","avatar_head":"cyber"}`))
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST bot expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var bot model.Bot
+	if err := json.Unmarshal(rec.Body.Bytes(), &bot); err != nil {
+		t.Fatalf("decode bot: %v", err)
+	}
+	if bot.AvatarHead != model.AvatarHeadCyber {
+		t.Fatalf("POST AvatarHead = %q, want %q", bot.AvatarHead, model.AvatarHeadCyber)
+	}
+	stored, err := st.GetBot(ctx, bot.ID)
+	if err != nil || stored.AvatarHead != model.AvatarHeadCyber {
+		t.Fatalf("stored AvatarHead = %q, %v", stored.AvatarHead, err)
+	}
+
+	// A partial PUT omitting avatar_head preserves "cyber".
+	req = httptest.NewRequest(http.MethodPut, "/api/bots/"+bot.ID, strings.NewReader(`{"description":"new desc"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("partial PUT expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bot); err != nil {
+		t.Fatalf("decode bot: %v", err)
+	}
+	if bot.AvatarHead != model.AvatarHeadCyber {
+		t.Fatalf("partial PUT lost AvatarHead: %q", bot.AvatarHead)
+	}
+
+	// PUT with "ratchet" updates to "ratchet".
+	req = httptest.NewRequest(http.MethodPut, "/api/bots/"+bot.ID, strings.NewReader(`{"avatar_head":"ratchet"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT avatar_head expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bot); err != nil {
+		t.Fatalf("decode bot: %v", err)
+	}
+	if bot.AvatarHead != model.AvatarHeadRatchet {
+		t.Fatalf("PUT AvatarHead = %q, want %q", bot.AvatarHead, model.AvatarHeadRatchet)
+	}
+
+	// Bogus values are rejected with 400 on both create and update.
+	req = httptest.NewRequest(http.MethodPost, "/api/pods/"+pod.ID+"/bots", strings.NewReader(`{"name":"bogus","avatar_head":"bogus"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST bogus avatar_head expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPut, "/api/bots/"+bot.ID, strings.NewReader(`{"avatar_head":"bogus"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT bogus avatar_head expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if stored, err := st.GetBot(ctx, bot.ID); err != nil || stored.AvatarHead != model.AvatarHeadRatchet {
+		t.Fatalf("bogus PUT changed stored AvatarHead = %q, %v", stored.AvatarHead, err)
+	}
+}
+
 func TestListPodsLatestReplySeqLockedZeroes(t *testing.T) {
 	srv, st, vt := newTTSStoreServer(t, nil, nil)
 	ctx := context.Background()

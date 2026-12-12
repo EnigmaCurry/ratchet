@@ -1,4 +1,4 @@
-import { avatarTV, resolveBotChannel } from "/avatar.js";
+import { avatarTV, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS } from "/avatar.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -146,6 +146,7 @@ const state = {
   closedPods: new Set(),
   logs: [],
   unreadErrors: 0,
+  userMenuOpen: false,
   composerDrafts: new Map(), // botId -> draft text (persisted across re-renders)
   pendingAttachments: new Map(), // botId -> Array<UploadMediaResponse>
   openGroups: new Set(), // steps drawer keys kept expanded
@@ -168,6 +169,7 @@ const state = {
   unreadCountByBot: new Map(), // botId -> unread count (persisted, only >0 entries kept)
   countedUnreadSeqs: new Set(), // "botId:seq" already counted toward unread (SSE dedupe)
   ttsVoices: null, // string[] voice catalog fetched from /api/tts/voices
+  previewAvatarHead: "", // transient head shown while the Bot Settings avatar picker is open
 };
 
 // ---- Persisted UI state (localStorage, best-effort) -------------------------
@@ -955,23 +957,86 @@ function hydrateVisuals(root, pod) {
 // 3. Header & sidebar
 // ---------------------------------------------------------------------------
 
+function closeUserMenu() {
+  if (!state.userMenuOpen) return;
+  state.userMenuOpen = false;
+  const pop = $("#user-menu-popover");
+  const btn = $("#user-email-btn");
+  if (pop) pop.hidden = true;
+  if (btn) {
+    btn.classList.remove("open");
+    btn.setAttribute("aria-expanded", "false");
+  }
+}
+
+function toggleUserMenu() {
+  state.userMenuOpen = !state.userMenuOpen;
+  const pop = $("#user-menu-popover");
+  const btn = $("#user-email-btn");
+  if (pop && btn) {
+    pop.hidden = !state.userMenuOpen;
+    btn.classList.toggle("open", state.userMenuOpen);
+    btn.setAttribute("aria-expanded", state.userMenuOpen ? "true" : "false");
+  } else {
+    renderHeader();
+  }
+}
+
 function renderHeader() {
   const me = state.me;
   const user = (me && me.user) || "…";
-  const initial = ((user && user[0]) || "?").toUpperCase();
   const errCount = state.unreadErrors || state.logs.filter((l) => l.level === "error").length;
   const vaultReady = Boolean(me && me.has_unlock_factors);
   const collapsed = sidebarCollapsed();
+  const open = Boolean(state.userMenuOpen);
+  const sseLabel =
+    state.sse === "open" ? "Connected" : state.sse === "connecting" ? "Connecting…" : "Disconnected";
   const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
   $("#header").innerHTML = `
-    <button type="button" class="logo" data-action="open-sidebar" title="${collapsed ? "Open sidebar (Ctrl+B)" : "Ratchet"}">${LOGO_SVG}<span>Ratchet</span></button>
+    <button type="button" class="logo" data-action="toggle-sidebar" aria-expanded="${!collapsed}" title="${collapsed ? "Open sidebar (Ctrl+B)" : "Close sidebar (Ctrl+B)"}">${LOGO_SVG}<span>Ratchet</span></button>
     <div class="header-spacer"></div>
-    <button class="btn ghost small" data-action="open-security" title="Zero-Knowledge Vault Security (WebAuthn PRF Hardware Keys &amp; Offline Recovery Key)">${vaultReady ? "🔑" : "🛡"} Security</button>
-    <button class="btn ghost small" data-action="global-skills">Skills</button>
-    <button type="button" id="tts-speaking-pill" class="tts-speaking-pill" data-action="" hidden title=""></button>
-    <button class="btn ghost small ${errCount > 0 ? "logs-alert" : ""}" data-action="open-logs" title="System &amp; Error Logs">Logs${errCount > 0 ? `<span class="logs-count">${errCount}</span>` : ""}</button>
-    <span class="conn-pill ${state.sse}" title="${escAttr(sseTitle)}"><span class="lamp"></span></span>
-    <span class="user-chip"><span class="avatar">${esc(initial)}</span>${esc(user)}</span>
+    <div class="user-menu-wrap">
+      <button type="button" id="user-email-btn" class="user-email-btn ${open ? "open" : ""}" data-action="toggle-user-menu" aria-haspopup="menu" aria-expanded="${open}">
+        <span class="user-email-text">${esc(user)}</span>
+        <span class="user-email-caret" aria-hidden="true">▾</span>
+      </button>
+      <div class="user-menu-popover" id="user-menu-popover" role="menu" ${open ? "" : "hidden"}>
+        <button type="button" id="tts-speaking-pill" class="tts-speaking-pill user-menu-tts" data-action="" hidden title=""></button>
+        <button type="button" class="user-menu-item" role="menuitem" data-action="open-security">
+          <span class="mi-icon" aria-hidden="true">${vaultReady ? "🔑" : "🛡"}</span>
+          <span class="mi-text">
+            <span class="mi-title">Security</span>
+            <span class="mi-sub">${vaultReady ? `${me.webauthn_count} hardware key${me.webauthn_count === 1 ? "" : "s"}` : "Vault not configured"}</span>
+          </span>
+        </button>
+        <button type="button" class="user-menu-item" role="menuitem" data-action="global-skills">
+          <span class="mi-icon" aria-hidden="true">🧩</span>
+          <span class="mi-text">
+            <span class="mi-title">Skills</span>
+            <span class="mi-sub">Global workspace skills</span>
+          </span>
+        </button>
+        <button type="button" class="user-menu-item ${errCount > 0 ? "logs-alert" : ""}" role="menuitem" data-action="open-logs">
+          <span class="mi-icon" aria-hidden="true">📋</span>
+          <span class="mi-text">
+            <span class="mi-title">Logs</span>
+            <span class="mi-sub">System &amp; error logs</span>
+          </span>
+          ${errCount > 0 ? `<span class="logs-count">${errCount}</span>` : ""}
+        </button>
+        <div class="user-menu-sep" role="separator"></div>
+        <div class="user-menu-status" title="${escAttr(sseTitle)}">
+          <div class="user-menu-status-head">
+            <span class="conn-pill ${state.sse}"><span class="lamp"></span></span>
+            <span>${sseLabel}</span>
+          </div>
+          <div class="user-menu-status-row"><span>Model</span><span class="mono">${esc((me && me.default_model) || "…")}</span></div>
+          <div class="user-menu-status-row"><span>SearXNG</span><span>${me && me.searxng_enabled ? "Enabled" : "Disabled"}</span></div>
+          <div class="user-menu-status-row"><span>Voice STT</span><span>${esc(me && me.stt_enabled ? (me.stt_model || "Enabled") : "Disabled")}</span></div>
+          <div class="user-menu-status-row"><span>Phonon TTS</span><span>${esc(me && me.tts_enabled ? (me.tts_default_voice || "Enabled") : "Disabled")}</span></div>
+        </div>
+      </div>
+    </div>
   `;
   updateTtsSpeakingPill();
 }
@@ -1170,9 +1235,13 @@ function renderBotRow(bot) {
     !locked && bot.tts_enabled && ttsServerEnabled()
       ? `<span class="bot-tts-badge" title="${escAttr(`Spoken summaries on (${bot.tts_voice || ttsDefaultVoice()})`)}">🔊</span>`
       : "";
+  const headId = normalizeAvatarHead(bot.avatar_head);
   return `
     <div class="bot-row ${selected ? "selected" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(bot.id)}">
-      <span class="status-dot ${s}" title="${esc(activity)}"></span>
+      <span class="bot-avatar-badge ${s}" title="${esc(activity)}">
+        <canvas class="bot-row-avatar ${headId === "cyber" ? "is-pixelated" : ""}" width="${headId === "cyber" ? 80 : 96}" height="${headId === "cyber" ? 80 : 96}" data-bot-id="${escAttr(bot.id)}" data-head-id="${escAttr(headId)}"></canvas>
+        <span class="status-dot ${s}"></span>
+      </span>
       <span class="bot-name">${esc(bot.display_name || bot.name)}</span>
       ${unreadBadge}
       ${ttsBadge}
@@ -1221,6 +1290,7 @@ function renderSidebar() {
     ${pods.map(renderPodSection).join("") || `<div class="muted small" style="padding:10px 14px">No Pods yet — create one to begin.</div>`}
   `;
   syncAvatarTVMeta();
+  if (window.avatarTV && window.avatarTV.paintThumbnails) window.avatarTV.paintThumbnails();
 }
 
 function allBots() {
@@ -1238,7 +1308,7 @@ function syncAvatarTVMeta() {
   const sp = ttsPlayer.speaking && ttsPlayer.current;
   let label = "STANDBY";
   let channelNum = 1;
-  let headId = "wirehead-facet";
+  let headId = "ratchet";
   let botId = "";
   let podId = "";
   let isPreview = false;
@@ -1246,23 +1316,29 @@ function syncAvatarTVMeta() {
     isPreview = sp.kind === "preview";
     if (isPreview) {
       label = `Preview · ${sp.voice || "default"}`;
+      headId = normalizeAvatarHead(sp.headId || state.previewAvatarHead || "ratchet");
     } else {
       const bot = findBot(sp.botId);
       if (bot) {
         const ch = resolveBotChannel(bot, all);
         channelNum = ch.channelNum;
-        headId = ch.headId;
+        headId = normalizeAvatarHead((bot && bot.avatar_head) || sp.headId);
         label = bot.display_name || bot.name || sp.botName;
         botId = bot.id;
         podId = bot.pod_id;
       } else {
         label = sp.botName || "Bot";
+        headId = normalizeAvatarHead(sp.headId || "ratchet");
       }
     }
+  } else if (state.previewAvatarHead) {
+    headId = normalizeAvatarHead(state.previewAvatarHead);
+    label = "Preview";
+    isPreview = true;
   } else if (sel && !lockedSel) {
     const ch = resolveBotChannel(sel, all);
     channelNum = ch.channelNum;
-    headId = ch.headId;
+    headId = normalizeAvatarHead(sel.avatar_head);
     label = sel.display_name || sel.name;
     botId = sel.id;
     podId = sel.pod_id;
@@ -1278,6 +1354,7 @@ function syncAvatarTVMeta() {
     headId,
     isPreview,
     jumpable: Boolean(sp && !isPreview && botId && botId !== state.selectedBotId),
+    botBusy: Boolean(!sp && sel && !lockedSel && isBotActive(sel)),
   });
 }
 
@@ -1614,15 +1691,16 @@ function updateTtsSpeakingPill() {
     const isPreviewing = Boolean(ttsPlayer.current && ttsPlayer.current.kind === "preview");
     prevBtn.textContent = isPreviewing ? "■ Stop" : "▶ Preview";
   }
+  syncAvatarTVMeta();
   const host = $("#tts-speaking-pill");
   if (!host) return;
   if (ttsPlayer.speaking && ttsPlayer.current) {
     const label = ttsPlayer.currentLabel || "speech";
     const summary = ttsPlayer.currentSummary || "";
     host.hidden = false;
-    host.className = "tts-speaking-pill speaking";
+    host.className = "tts-speaking-pill user-menu-tts speaking";
     host.dataset.action = "tts-stop";
-    host.innerHTML = `🔊 ${esc(label)} · <span class="tts-stop">■</span>`;
+    host.innerHTML = `<span>🔊 ${esc(label)}</span><span class="tts-stop">■</span>`;
     host.title = `${summary ? summary + "\n" : ""}Click to stop speech`;
     host.setAttribute("aria-label", `Stop spoken summary for ${label}`);
   } else {
@@ -1630,7 +1708,6 @@ function updateTtsSpeakingPill() {
     host.dataset.action = "";
     host.innerHTML = "";
   }
-  syncAvatarTVMeta();
 }
 
 // Lazily create (or recreate, if the AudioContext changed) the shared analyser
@@ -1665,6 +1742,7 @@ function sampleSpeech() {
     podId: item.podId || "",
     botName: ttsPlayer.currentLabel || item.botName || item.label || "Bot",
     kind: item.kind || "direct",
+    headId: item.headId || "",
     text: ttsPlayer.currentSummary || item.summary || item.text || "",
     queueDepth: ttsPlayer.queue.length,
     analyserDead: false,
@@ -1923,11 +2001,12 @@ function enqueueTtsCue(bot, payload) {
     voice: voiceName === "default" ? "" : voiceName,
     text,
     summary: text,
+    headId: normalizeAvatarHead(bot.avatar_head),
   });
   ttsPump();
 }
 
-function playTtsPreview(voice, displayName) {
+function playTtsPreview(voice, displayName, headId) {
   const label = displayName || "Ratchet";
   stopTtsPlayback({ clearQueue: true });
   unlockTtsAudioContext();
@@ -1941,6 +2020,7 @@ function playTtsPreview(voice, displayName) {
       seq: 0,
       voice: voice === "default" || !voice ? "" : voice,
       text: `Hello! I am ${label}, ready to give you brief spoken updates.`,
+      headId: normalizeAvatarHead(headId),
     },
   ];
   ttsPump();
@@ -4936,6 +5016,10 @@ function openModal(title, bodyHTML, opts = {}) {
 
 function closeModal() {
   stopPodTopPolling();
+  if (state.previewAvatarHead) {
+    state.previewAvatarHead = "";
+    syncAvatarTVMeta();
+  }
   $("#modal-root").innerHTML = "";
 }
 
@@ -6269,6 +6353,7 @@ async function togglePodSkill(podId, cb) {
 function openBotModal(existing, podId) {
   const b = existing || {};
   const isNew = !existing;
+  const avatarHead = normalizeAvatarHead(b.avatar_head);
   const body = `
     ${tabBar("bot-tab", [["general", "General"], ["model", "Model"], ["runtime", "Runtime"], ["skills", "Skills"]], "general")}
     <form data-form="bot" data-bot-id="${escAttr(b.id || "")}" data-pod-id="${escAttr(podId || "")}">
@@ -6278,9 +6363,10 @@ function openBotModal(existing, podId) {
           ${field("Display name", `<input type="text" name="display_name" id="bot-display-name-input" value="${escAttr(b.display_name || "")}" placeholder="Coder">`)}
         </div>
         ${field("Description (Pod Roster)", `<input type="text" name="description" value="${escAttr(b.description || "")}" placeholder="Writes and edits code in /workspace/projects">`)}
-        <div class="field-row">
+        <div class="field-row triple">
           ${field("Voice (Phonon TTS)", `<div style="display:flex; gap:6px; align-items:center"><select name="tts_voice" id="bot-tts-voice-select" style="flex:1">${renderVoiceOptions(b.tts_voice)}</select><button type="button" class="btn small" id="bot-tts-preview-btn" data-action="preview-bot-voice" ${!ttsServerEnabled() ? `disabled title="Phonon TTS is not configured on the server"` : `title="Hear a sample in this voice"`}>▶ Preview</button></div>`)}
           ${field("Spoken summaries", `<label class="check-row" style="margin-top:4px"><input type="checkbox" name="tts_enabled" ${b.tts_enabled ? "checked" : ""}> <span class="name">Speak high-level summaries</span><span class="desc">Plays aloud even when this bot finishes in the background</span></label>`)}
+          ${field("Avatar (TV shader)", `<select name="avatar_head" id="bot-avatar-head-select">${AVATAR_HEADS.map((h) => `<option value="${escAttr(h.id)}" ${h.id === avatarHead ? "selected" : ""}>${esc(h.label)}</option>`).join("")}</select>`, "Shader head shown on the TV set and beside this bot in the sidebar")}
         </div>
         ${field("System prompt", `<textarea name="system_prompt" rows="5">${esc(b.system_prompt || "")}</textarea>`)}
       </div>
@@ -6353,6 +6439,15 @@ function openBotModal(existing, podId) {
           if (!displayTouched && displayTrackedSlug) {
             displayInp.value = nameInp.value;
           }
+        });
+      }
+      // Live-preview the chosen shader head on the top-left TV set as soon as
+      // the user changes the avatar picker (cleared again in closeModal()).
+      const avatarSel = root.querySelector("#bot-avatar-head-select");
+      if (avatarSel) {
+        avatarSel.addEventListener("change", () => {
+          state.previewAvatarHead = normalizeAvatarHead(avatarSel.value);
+          syncAvatarTVMeta();
         });
       }
       // Refresh the Phonon voice catalog while preserving the currently
@@ -8669,6 +8764,7 @@ function collectBot(form) {
     env: kvToObj(get("env")),
     tts_enabled: Boolean(form.querySelector('[name="tts_enabled"]')?.checked),
     tts_voice: get("tts_voice") === "default" ? "" : get("tts_voice"),
+    avatar_head: normalizeAvatarHead(get("avatar_head")),
   };
 }
 
@@ -10043,10 +10139,15 @@ function disposePodTerminal(podId, opts = {}) {
 
 // Only ONE terminal is mounted in the shared #ws-terminal-host at a time. When
 // another Pod's terminal is about to mount, tear the previous Pod's down (its
-// tmux keeps running and is re-attached next time that Pod is selected).
+// tmux keeps running and is re-attached next time that Pod is selected, unless
+// the user explicitly detached from it).
 function disposeOtherPodTerminals(exceptPodId) {
-  for (const pid of [...state.terminalsByPod.keys()]) {
+  for (const [pid, c] of [...state.terminalsByPod.entries()]) {
     if (pid === exceptPodId) continue;
+    if (c && c.status === "detached") {
+      disposePodTerminal(pid, { status: "detached" });
+      continue;
+    }
     disposePodTerminal(pid, { status: "off" });
     state.terminalsByPod.delete(pid);
   }
@@ -10100,7 +10201,7 @@ function terminalToolbarHTML(pod, ctrl) {
         ${left}
       </div>
       <div class="term-toolbar-right">
-        <button type="button" class="btn danger small" data-action="term-stop" data-pod-id="${escAttr(pod.id)}" title="Kill tmux session and its entire process tree so the container can be reaped">■ Shut Down</button>
+        <button type="button" class="btn ghost small" data-action="term-detach" data-pod-id="${escAttr(pod.id)}" title="Detach from this tmux session (keeps running in the background)">⏏ Detach</button>
       </div>
     </div>`;
 }
@@ -10135,8 +10236,8 @@ function renderTerminalOff(host, pod, opts = {}) {
   const desc = opts.error
     ? esc(opts.error)
     : pod.encrypted
-      ? `Start an interactive Pod-wide <code>tmux</code> session in <code>/workspace</code>. Stays alive until you exit <code>tmux</code> (<code>Ctrl-D</code>), shut it down, or the encrypted Pod reaches its Vault lockout time.`
-      : `Start an interactive Pod-wide <code>tmux</code> session in <code>/workspace</code>. While <code>tmux</code> is running, the Pod container stays alive indefinitely until you exit <code>tmux</code> (<code>Ctrl-D</code>) or shut it down.`;
+      ? `Start an interactive Pod-wide <code>tmux</code> session in <code>/workspace</code>. Stays alive until you exit <code>tmux</code> (<code>Ctrl-D</code>), detach and destroy it, or the encrypted Pod reaches its Vault lockout time.`
+      : `Start an interactive Pod-wide <code>tmux</code> session in <code>/workspace</code>. While <code>tmux</code> is running, the Pod container stays alive indefinitely until you exit <code>tmux</code> (<code>Ctrl-D</code>) or detach and destroy it.`;
   host.innerHTML = `
     <div class="term-off">
       <div class="term-off-icon">&gt;_</div>
@@ -10152,10 +10253,10 @@ function renderTerminalDetached(host, pod, ctrl) {
     <div class="term-off">
       <div class="term-off-icon">&gt;_</div>
       <div class="term-off-name">${esc(pod.display_name || pod.slug)}</div>
-      <div class="term-off-desc">Detached from running tmux session</div>
+      <div class="term-off-desc">Detached — the <code>tmux</code> session is still running in the background and keeping this container alive.</div>
       <div class="term-off-actions">
         <button type="button" class="btn primary" data-action="term-reattach" data-pod-id="${escAttr(pod.id)}">▶ Reattach</button>
-        <button type="button" class="btn danger" data-action="term-stop" data-pod-id="${escAttr(pod.id)}">■ Shut Down Terminal</button>
+        <button type="button" class="btn danger" data-action="term-destroy-prompt" data-pod-id="${escAttr(pod.id)}">✕ Destroy Session…</button>
       </div>
     </div>`;
 }
@@ -10594,6 +10695,35 @@ function connectPodTerminal(pod, mode) {
   if (pod.encrypted) startTerminalCountdown(ctrl, pod);
 }
 
+function detachPodTerminal(pod) {
+  if (!pod) return;
+  pod.vm_status = pod.vm_status || {};
+  pod.vm_status.tmux_active = true;
+  disposePodTerminal(pod.id, { status: "detached" });
+  renderSidebar();
+  const sel = selectedPod();
+  if (sel && sel.id === pod.id) renderTerminalHost(pod, null);
+  toast("Detached from tmux session (still running in background)");
+}
+
+function openDestroyPodTerminalModal(pod) {
+  if (!pod) return;
+  const ctrl = getTerminalCtrl(pod.id);
+  if (ctrl && ctrl.ws && (ctrl.status === "live" || ctrl.status === "connecting")) {
+    toast("Detach from the tmux session first before destroying it.", "error");
+    return;
+  }
+  const name = pod.display_name || pod.slug || "this Pod";
+  const body = `
+    <p style="margin:0 0 10px">Kill the running <code>tmux</code> session in <strong>${esc(name)}</strong> and terminate all processes running inside it?</p>
+    <p class="muted small" style="margin:0">Any unsaved work or active commands in those terminal panes will stop immediately, and the container will be eligible for idle reaping again.</p>
+    <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:16px">
+      <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+      <button type="button" class="btn danger" data-action="term-destroy-confirm" data-pod-id="${escAttr(pod.id)}">✕ Kill tmux Session</button>
+    </div>`;
+  openModal("Destroy Running tmux Session?", body);
+}
+
 async function stopPodTerminal(pod) {
   let ok = true;
   try {
@@ -10610,7 +10740,7 @@ async function stopPodTerminal(pod) {
   const pane = $("#workspace-pane");
   const host = pane && pane.querySelector("#ws-terminal-host");
   if (host && !host.hidden && sel && sel.id === pod.id) renderTerminalOff(host, pod, {});
-  if (ok) toast("Terminal shut down", "ok");
+  if (ok) toast("tmux session destroyed", "ok");
 }
 
 async function reupPodUnlock(pod, hours = 0) {
@@ -10973,20 +11103,21 @@ function handlePodVMStatus(ev) {
       }
     }
 
+    const selPod = selectedPod();
+
     // Forceful close of a live terminal when an encrypted Pod locks.
     if (nowLocked && !prevLocked) {
       const ctrl = getTerminalCtrl(podId);
       const wasActive = Boolean(ctrl && ctrl.ws && (ctrl.status === "live" || ctrl.status === "connecting"));
-      if (ctrl && (ctrl.ws || ctrl.term)) {
+      if (ctrl && (ctrl.ws || ctrl.term || ctrl.status === "detached")) {
         disposePodTerminal(podId, { status: "locked" });
         const pane = $("#workspace-pane");
         const host = pane && pane.querySelector("#ws-terminal-host");
-        if (host && !host.hidden) renderTerminalLocked(host, pod);
+        if (host && !host.hidden && selPod && selPod.id === podId) renderTerminalLocked(host, pod);
         if (wasActive) toast("Encrypted Pod reached lockout time and closed terminal", "error");
       }
     }
 
-    const selPod = selectedPod();
     if (selPod && selPod.id === podId && selectedBot()) {
       updateThreadBanner(selectedBot(), selPod);
       if (nowLocked !== prevLocked) syncWorkspacePane();
@@ -10999,6 +11130,14 @@ function handlePodVMStatus(ev) {
     if (nowTmux && !prevTmux) {
       const ctrl = getTerminalCtrl(podId);
       if (ctrl && !ctrl.ws && !ctrl.term && ctrl.status === "off") state.terminalsByPod.delete(podId);
+    } else if (!nowTmux && prevTmux) {
+      const ctrl = getTerminalCtrl(podId);
+      if (ctrl && !ctrl.ws && !ctrl.term && ctrl.status === "detached") {
+        ctrl.status = "off";
+        if (selPod && selPod.id === podId && activeWorkspaceView() === "terminal") {
+          renderTerminalHost(pod, null);
+        }
+      }
     }
     // Live toolbar countdown / keep-alive for a currently-visible terminal.
     const ctrl2 = getTerminalCtrl(podId);
@@ -11065,6 +11204,7 @@ function downloadText(filename, text, mime) {
 
 document.addEventListener("click", (e) => {
   if (!e.target.closest(".composer-menu-wrap")) closeComposerMenus();
+  if (!e.target.closest(".user-menu-wrap")) closeUserMenu();
   // Clickable /workspace/... links open straight in the side-by-side File Viewer
   // instead of navigating (or opening a new browser tab).
   const anchor = e.target.closest("a[href]");
@@ -11137,8 +11277,20 @@ document.addEventListener("click", (e) => {
       if (pod) connectPodTerminal(pod, "attach");
       break;
     }
+    case "term-detach": {
+      const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
+      if (pod) detachPodTerminal(pod);
+      break;
+    }
+    case "term-destroy-prompt":
     case "term-stop": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
+      if (pod) openDestroyPodTerminalModal(pod);
+      break;
+    }
+    case "term-destroy-confirm": {
+      const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
+      closeModal();
       if (pod) void stopPodTerminal(pod);
       break;
     }
@@ -11275,7 +11427,11 @@ document.addEventListener("click", (e) => {
     case "ws-open-image":
       openImageLightbox(el.dataset.src);
       break;
+    case "toggle-user-menu":
+      toggleUserMenu();
+      break;
     case "open-logs":
+      closeUserMenu();
       openLogsModal();
       break;
     case "refresh-logs":
@@ -11288,9 +11444,11 @@ document.addEventListener("click", (e) => {
       clearLogs();
       break;
     case "global-skills":
+      closeUserMenu();
       openGlobalSkills();
       break;
     case "open-security":
+      closeUserMenu();
       openSecurityModal();
       break;
     case "ws-export": {
@@ -11589,7 +11747,9 @@ document.addEventListener("click", (e) => {
       const voice = sel ? sel.value : "";
       const nameInp = $("#bot-display-name-input") || $("#bot-name-input");
       const displayName = nameInp ? nameInp.value : "";
-      playTtsPreview(voice, displayName);
+      const avatarSel = $("#bot-avatar-head-select");
+      const headId = avatarSel ? avatarSel.value : "";
+      playTtsPreview(voice, displayName, headId);
       break;
     }
     case "tts-stop":
@@ -11817,6 +11977,11 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.key === "Escape") {
     closeComposerMenus();
+    if (state.userMenuOpen) {
+      e.preventDefault();
+      closeUserMenu();
+      return;
+    }
     if (isModalOpen()) {
       closeModal();
       return;

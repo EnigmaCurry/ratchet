@@ -446,6 +446,61 @@ func TestBotTTSRoundTrip(t *testing.T) {
 	t.Fatalf("updated bot not found in ListBotsByPod")
 }
 
+func TestBotAvatarHeadRoundTrip(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "avatars")
+
+	// The zero value stays "" (the UI renders it as the default "ratchet").
+	def := mustCreateBot(t, s, pod.ID, "defaults")
+	if def.AvatarHead != "" {
+		t.Fatalf("expected default AvatarHead=\"\", got %q", def.AvatarHead)
+	}
+	if got, err := s.GetBot(ctx, def.ID); err != nil || got.AvatarHead != "" {
+		t.Fatalf("GetBot default AvatarHead = %q, %v", got.AvatarHead, err)
+	}
+
+	created, err := s.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "cyber", AvatarHead: model.AvatarHeadCyber})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if created.AvatarHead != model.AvatarHeadCyber {
+		t.Fatalf("create AvatarHead = %q", created.AvatarHead)
+	}
+	got, err := s.GetBot(ctx, created.ID)
+	if err != nil || got.AvatarHead != model.AvatarHeadCyber {
+		t.Fatalf("get AvatarHead = %q, %v", got.AvatarHead, err)
+	}
+
+	got.AvatarHead = model.AvatarHeadRatchet
+	upd, err := s.UpdateBot(ctx, got)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if upd.AvatarHead != model.AvatarHeadRatchet {
+		t.Fatalf("update AvatarHead = %q", upd.AvatarHead)
+	}
+
+	list, err := s.ListBotsByPod(ctx, pod.ID)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	want := map[string]string{def.ID: "", created.ID: model.AvatarHeadRatchet}
+	for _, b := range list {
+		expected, ok := want[b.ID]
+		if !ok {
+			continue
+		}
+		if b.AvatarHead != expected {
+			t.Fatalf("list AvatarHead for %s = %q, want %q", b.ID, b.AvatarHead, expected)
+		}
+		delete(want, b.ID)
+	}
+	if len(want) != 0 {
+		t.Fatalf("bots missing from ListBotsByPod: %v", want)
+	}
+}
+
 func TestBotLatestReplySeq(t *testing.T) {
 	run := func(t *testing.T, name string, setup func(*testing.T) (*SQLiteStore, model.Pod, model.Bot)) {
 		t.Run(name, func(t *testing.T) {
