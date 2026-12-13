@@ -13380,8 +13380,65 @@ function sshCopyBlock(lang, source) {
   return `<div class="code-block"><div class="code-block-head"><span class="code-lang">${esc(lang || "code")}</span><button type="button" class="code-copy" data-action="copy-code" title="Copy code">Copy</button></div><pre><code>${esc(source)}</code></pre></div>`;
 }
 
+function renderSSHRequirements() {
+  return `
+    <section class="notif-section">
+      <h3 class="notif-h">Requirements</h3>
+      <ul class="ssh-req-list">
+        <li><strong>Workstation:</strong> OpenSSH (<code>ssh</code>), the <code>ratchet</code> CLI binary on <code>PATH</code>, and an SSH keypair (e.g. <code>~/.ssh/id_ed25519</code>).</li>
+        <li><strong>Encrypted Pods:</strong> your enrolled USB FIDO2 security key — touch-only CTAP2 over <code>/dev/hidraw*</code> on Linux, with automatic fallback to <code>fido2-assert</code> or the browser <code>?unlock=&lt;slug&gt;</code> link when no USB key is attached. Optional <code>notify-send</code> for desktop touch notifications.</li>
+        <li><strong>Per-Pod opt-in:</strong> enable <strong>Enable SSH Access (ProxyCommand)</strong> in each Pod's <strong>Pod Settings → Access</strong> (and ensure the sandbox image includes <code>openssh-server</code> via <code>just sandbox-image</code>).</li>
+      </ul>
+    </section>`;
+}
+
+function renderSSHSetupGuide() {
+  const origin = window.location.origin || "";
+  const sp = selectedPod();
+  const hostSlug = sp && sp.slug ? sp.slug : "<pod-slug>";
+  const exampleHost = `${hostSlug}.ratchet`;
+  return `
+    <section class="notif-section">
+      <h3 class="notif-h">🧭 Install &amp; Configure</h3>
+      <ol class="ssh-steps">
+        <li>
+          <div class="ssh-step-title"><span class="ssh-step-num">1</span>Install the <code>ratchet</code> binary</div>
+          <div class="small muted" style="margin:0 0 8px 2px">Zero C dependencies · <code>CGO_ENABLED=0</code> static binary.</div>
+          ${sshCopyBlock("shell", "CGO_ENABLED=0 go install github.com/EnigmaCurry/ratchet/cmd/ratchet@latest")}
+          <div class="small muted" style="margin-top:6px">Ensure <code>$(go env GOPATH)/bin</code> (typically <code>~/go/bin</code>) is on <code>PATH</code>, or from a local repo clone: <code>CGO_ENABLED=0 go build -o ~/.local/bin/ratchet ./cmd/ratchet</code></div>
+        </li>
+        <li>
+          <div class="ssh-step-title"><span class="ssh-step-num">2</span>Pair your workstation</div>
+          <div class="small muted" style="margin:0 0 8px 2px">Click <strong>Generate Pair Code</strong> below, then run:</div>
+          ${sshCopyBlock("shell", `ratchet ssh-login ${origin} --code <pair-code>`)}
+          <div class="small muted" style="margin-top:6px">Automatically registers <code>~/.ssh/id_ed25519.pub</code> unless <code>--no-pubkey</code> is passed; stores <code>~/.config/ratchet/ssh.json</code> (mode <code>0600</code>).</div>
+        </li>
+        <li>
+          <div class="ssh-step-title"><span class="ssh-step-num">3</span>Configure OpenSSH (<code>~/.ssh/config</code>)</div>
+          <div class="small muted" style="margin:0 0 8px 2px">Append the generated stanza to your SSH client config:</div>
+          ${sshCopyBlock("shell", "ratchet ssh-config >> ~/.ssh/config")}
+          <details class="ssh-config-details" style="margin-top:6px">
+            <summary>Show the exact ~/.ssh/config snippet</summary>
+            <div style="margin-top:8px">${sshCopyBlock("sshconfig", SSH_SSHCONFIG_SNIPPET)}</div>
+          </details>
+        </li>
+        <li>
+          <div class="ssh-step-title"><span class="ssh-step-num">4</span>Enable on a Pod &amp; Connect</div>
+          <div class="small muted" style="margin:0 0 8px 2px">Turn on <strong>Enable SSH Access</strong> in <strong>Pod Settings → Access</strong>, then connect via:</div>
+          ${sshCopyBlock("shell", `ssh ${exampleHost}
+sftp ${exampleHost}
+zed ssh://${exampleHost}/workspace
+# Emacs TRAMP:
+/ssh:${exampleHost}:/workspace/`)}
+        </li>
+      </ol>
+    </section>`;
+}
+
 function renderSSHAccessBody(clients, keys) {
   return `
+    ${renderSSHRequirements()}
+    ${renderSSHSetupGuide()}
     <section class="notif-section">
       <h3 class="notif-h">🖥 Paired Workstations &amp; Setup</h3>
       <div id="ssh-pair-slot">${renderSSHPairSection()}</div>
