@@ -4476,15 +4476,29 @@ function renderAll() {
   renderMain({ scroll: "bottom" });
 }
 
+function syncComposerMobileState() {
+  const composer = $("#thread-composer-slot .composer");
+  const ta = $("#composer-input");
+  if (!composer || !ta) return;
+  const botId = composer.dataset.botId || state.selectedBotId || "";
+  const hasAtts = Boolean(botId && getAttachments(botId).length > 0);
+  const hasText = ta.value.trim().length > 0;
+  const focused = document.activeElement === ta;
+  composer.classList.toggle("has-content", hasText || hasAtts);
+  composer.classList.toggle("is-focused", focused);
+}
+
 function autosize(ta) {
   if (!ta) return;
   if (!ta.value) {
     ta.style.height = "";
+    if (ta.id === "composer-input") syncComposerMobileState();
     return;
   }
   ta.style.height = "auto";
   const maxH = window.innerWidth <= 640 ? Math.min(132, Math.max(72, Math.round(window.innerHeight * 0.28))) : 200;
   ta.style.height = Math.min(ta.scrollHeight, maxH) + "px";
+  if (ta.id === "composer-input") syncComposerMobileState();
 }
 
 // ---------------------------------------------------------------------------
@@ -4552,7 +4566,7 @@ function renderComposer(bot) {
             <button type="button" class="composer-menu-item" data-action="open-file-picker"><span class="mi-icon">📎</span><span>Add File</span></button>
           </div>
         </div>
-        <textarea id="composer-input" rows="1" placeholder="Message ${esc(bot.display_name || bot.name)}…"></textarea>
+        <textarea id="composer-input" rows="1" enterkeyhint="send" placeholder="Message ${esc(bot.display_name || bot.name)}…"></textarea>
         <div class="composer-menu-wrap">
           <button type="button" class="btn composer-icon-btn composer-settings-btn ${settingsActive ? "has-active" : ""}" id="composer-settings-btn" data-action="toggle-input-settings" aria-label="Input settings" title="Input settings" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4h4M10 4h4M2 8h1M11 8h3M2 12h7M13 12h1"/><circle cx="8" cy="4" r="1.7"/><circle cx="10" cy="8" r="1.7"/><circle cx="11" cy="12" r="1.7"/></svg></button>
           <div class="composer-popover right" id="composer-settings-menu" hidden>${renderComposerSettingsMenu(bot)}</div>
@@ -4637,6 +4651,7 @@ function updateComposerAttachments(bot) {
   const atts = getAttachments(bot.id);
   host.innerHTML = renderAttachmentChips(atts);
   host.hidden = atts.length === 0;
+  syncComposerMobileState();
 }
 
 function wireComposer(bot) {
@@ -4663,6 +4678,15 @@ function wireComposer(bot) {
       autosize(ta);
       state.composerDrafts.set(bot.id, ta.value);
       persistComposerDrafts();
+    });
+    ta.addEventListener("focus", () => {
+      closeComposerMenus();
+      syncComposerMobileState();
+      requestAnimationFrame(() => autosize(ta));
+    });
+    ta.addEventListener("blur", () => {
+      syncComposerMobileState();
+      requestAnimationFrame(() => autosize(ta));
     });
     ta.addEventListener("paste", (e) => handleComposerPaste(e, bot));
   }
@@ -5713,7 +5737,7 @@ function handleTranscribedText(text, target) {
     state.composerDrafts.set(botId, ta.value);
     persistComposerDrafts();
     autosize(ta);
-    ta.focus();
+    if (!isMobileDrawerViewport()) ta.focus();
     if (auto) submitComposer();
   } else {
     // The bot was switched mid-transcription: preserve the text in its draft.
@@ -17839,10 +17863,30 @@ async function init() {
   setupChatPinchZoom();
   setupMobileSidebarGestures();
   window.addEventListener("resize", syncResponsiveWorkspaceMode);
-  window.addEventListener("resize", () => {
+  let lastMobileViewportH = window.innerHeight;
+  let mobileKeyboardWasOpen = false;
+  const onViewportResizeForComposer = () => {
+    const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
     const ta = $("#composer-input");
+    if (isMobileDrawerViewport() && ta && document.activeElement === ta) {
+      if (lastMobileViewportH - h >= 120) {
+        mobileKeyboardWasOpen = true;
+      } else if (mobileKeyboardWasOpen && h - lastMobileViewportH >= 120) {
+        // Android soft keyboard was dismissed (e.g. via Back / keyboard down arrow)
+        // while the textarea still held DOM focus: blur so row controls & Send return.
+        mobileKeyboardWasOpen = false;
+        ta.blur();
+      }
+    } else {
+      mobileKeyboardWasOpen = false;
+    }
+    lastMobileViewportH = h;
     if (ta) autosize(ta);
-  });
+  };
+  window.addEventListener("resize", onViewportResizeForComposer);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", onViewportResizeForComposer);
+  }
   setupWorkspaceResizer();
   setupWorkspaceTreeResizer();
   wireWorkspaceDragDrop();
