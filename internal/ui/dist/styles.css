@@ -4594,6 +4594,14 @@ body.ws-narrow .ws-close-wide { display: none; }
 .header-schedules-icon { font-size: 12px; line-height: 1; }
 .header-schedules-count { font-variant-numeric: tabular-nums; }
 .header-schedules-label { font-weight: 600; opacity: 0.92; }
+@media (max-width: 640px) {
+  .header-schedules-btn {
+    padding: 3px 7px;
+    gap: 3px;
+    font-size: 11.5px;
+  }
+  .header-schedules-label { display: none; }
+}
 
 /* Secondary-audio-tab status line inside the user menu. */
 .user-menu-meta {
