@@ -8,11 +8,11 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const userSettingsColumns = `user, image_base_url, image_api_key, image_model, tts_pronunciations_json, updated_at`
+const userSettingsColumns = `user, image_base_url, image_api_key, image_model, tts_pronunciations_json, push_prefs_json, updated_at`
 
 func scanUserSettings(sc rowScanner, us *model.UserSettings) error {
 	var updatedAt int64
-	if err := sc.Scan(&us.User, &us.ImageBaseURL, &us.ImageAPIKey, &us.ImageModel, &us.TTSPronunciationsJSON, &updatedAt); err != nil {
+	if err := sc.Scan(&us.User, &us.ImageBaseURL, &us.ImageAPIKey, &us.ImageModel, &us.TTSPronunciationsJSON, &us.PushPrefsJSON, &updatedAt); err != nil {
 		return err
 	}
 	us.UpdatedAt = fromNanos(updatedAt)
@@ -44,14 +44,15 @@ func (s *SQLiteStore) UpsertUserSettings(ctx context.Context, settings model.Use
 	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO user_settings (`+userSettingsColumns+`)
-		 VALUES (?,?,?,?,?,?)
+		 VALUES (?,?,?,?,?,?,?)
 		 ON CONFLICT(user) DO UPDATE SET
 		   image_base_url = excluded.image_base_url,
 		   image_api_key = excluded.image_api_key,
 		   image_model   = excluded.image_model,
 		   tts_pronunciations_json = excluded.tts_pronunciations_json,
+		   push_prefs_json = excluded.push_prefs_json,
 		   updated_at    = excluded.updated_at`,
-		settings.User, settings.ImageBaseURL, settings.ImageAPIKey, settings.ImageModel, settings.TTSPronunciationsJSON, toNanos(settings.UpdatedAt),
+		settings.User, settings.ImageBaseURL, settings.ImageAPIKey, settings.ImageModel, settings.TTSPronunciationsJSON, settings.PushPrefsJSON, toNanos(settings.UpdatedAt),
 	)
 	return err
 }

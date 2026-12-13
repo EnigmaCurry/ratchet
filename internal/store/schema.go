@@ -206,6 +206,35 @@ var schemaStatements = []string{
 		image_api_key  TEXT NOT NULL DEFAULT '',
 		image_model    TEXT NOT NULL DEFAULT '',
 		tts_pronunciations_json TEXT NOT NULL DEFAULT '',
+		push_prefs_json TEXT NOT NULL DEFAULT '{}',
 		updated_at     INTEGER NOT NULL DEFAULT 0
 	);`,
+
+	`CREATE TABLE IF NOT EXISTS push_devices (
+		id                 TEXT PRIMARY KEY,
+		user               TEXT NOT NULL,
+		label              TEXT NOT NULL DEFAULT '',
+		endpoint           TEXT NOT NULL,
+		p256dh             TEXT NOT NULL,
+		auth_secret        TEXT NOT NULL,
+		device_secret_hash TEXT NOT NULL,
+		status             TEXT NOT NULL DEFAULT 'active',
+		last_error         TEXT NOT NULL DEFAULT '',
+		last_sent_at       INTEGER,
+		last_event_id      TEXT NOT NULL DEFAULT '',
+		last_event_at      TEXT,
+		last_payload_json  TEXT NOT NULL DEFAULT '',
+		created_at         INTEGER NOT NULL DEFAULT 0,
+		updated_at         INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_push_devices_user ON push_devices(user);`,
+
+	`CREATE TABLE IF NOT EXISTS push_pair_codes (
+		code_hash  TEXT PRIMARY KEY,
+		user       TEXT NOT NULL,
+		label      TEXT NOT NULL DEFAULT '',
+		expires_at INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_push_pair_codes_expires ON push_pair_codes(expires_at);`,
 }

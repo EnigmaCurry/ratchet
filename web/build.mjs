@@ -32,6 +32,11 @@ const assets = [
   "favicon.svg",
   "favicon.ico",
   "apple-touch-icon.png",
+  "manifest.webmanifest",
+  "icon-192.png",
+  "icon-512.png",
+  "icon-maskable-512.png",
+  "sw.js",
 ];
 
 // Vendored UMD libraries served from /vendor/*.

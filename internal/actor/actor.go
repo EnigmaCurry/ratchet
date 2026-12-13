@@ -439,6 +439,16 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if e.isBotTTSActive(pod, bot) && len(allSpoken) == 0 && strings.TrimSpace(savedAsst.Content) != "" {
 					e.spawnFallbackTTSSummary(pod, bot, savedAsst)
 				}
+				// Android push: a final assistant reply (no tool calls) is the
+				// "reply" notification trigger.
+				if strings.TrimSpace(savedAsst.Content) != "" {
+					e.notifyPush(ctx, pod, bot, model.PushEvent{
+						Kind:             "reply",
+						MessageSeq:       savedAsst.Seq,
+						Body:             savedAsst.Content,
+						TriggerEventType: ev.EventType,
+					})
+				}
 			}
 			break // final answer
 		}
@@ -499,6 +509,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				CreatedAt:  time.Now().UTC(),
 			})
 			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedTool})
+			e.notifyToolPush(ctx, pod, bot, savedTool, eventType, tc)
 			chatMsgs = append(chatMsgs, model.ChatMessage{Role: "tool", Content: result, ToolCallID: call.ID})
 		}
 

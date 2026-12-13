@@ -167,3 +167,40 @@ func TestTTSConfigDefaultsAndBifrostTokenFallback(t *testing.T) {
 		t.Fatalf("expected explicit TTSAPIKey, got %q", cfg.TTSAPIKey)
 	}
 }
+
+func TestAndroidPushConfig(t *testing.T) {
+	t.Setenv("RATCHET_ANDROID_PACKAGE", "")
+	t.Setenv("RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS", "")
+	t.Setenv("RATCHET_PUSH_ALLOW_PRIVATE_URLS", "")
+
+	cfg := config.FromEnv()
+	if cfg.AndroidPackage != "tech.rymcg.ratchet" {
+		t.Fatalf("expected default AndroidPackage, got %q", cfg.AndroidPackage)
+	}
+	if len(cfg.AndroidSHA256CertFingerprints) != 0 {
+		t.Fatalf("expected empty fingerprints by default, got %v", cfg.AndroidSHA256CertFingerprints)
+	}
+	if cfg.PushAllowPrivateURLs {
+		t.Fatal("expected PushAllowPrivateURLs=false by default")
+	}
+
+	t.Setenv("RATCHET_ANDROID_PACKAGE", "com.example.app")
+	t.Setenv("RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS", "AA:BB:CC:DD, EE:FF:00:11 , ,GG:HH:II:JJ")
+	t.Setenv("RATCHET_PUSH_ALLOW_PRIVATE_URLS", "true")
+	cfg = config.FromEnv()
+	if cfg.AndroidPackage != "com.example.app" {
+		t.Fatalf("unexpected AndroidPackage %q", cfg.AndroidPackage)
+	}
+	want := []string{"AA:BB:CC:DD", "EE:FF:00:11", "GG:HH:II:JJ"}
+	if len(cfg.AndroidSHA256CertFingerprints) != len(want) {
+		t.Fatalf("fingerprints = %v, want %v", cfg.AndroidSHA256CertFingerprints, want)
+	}
+	for i := range want {
+		if cfg.AndroidSHA256CertFingerprints[i] != want[i] {
+			t.Fatalf("fingerprints[%d] = %q, want %q", i, cfg.AndroidSHA256CertFingerprints[i], want[i])
+		}
+	}
+	if !cfg.PushAllowPrivateURLs {
+		t.Fatal("expected PushAllowPrivateURLs=true")
+	}
+}

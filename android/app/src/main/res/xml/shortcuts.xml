@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <shortcut
+        android:shortcutId="push_settings"
+        android:enabled="true"
+        android:icon="@drawable/ic_stat_ratchet"
+        android:shortcutShortLabel="@string/shortcut_push_settings_short"
+        android:shortcutLongLabel="@string/shortcut_push_settings_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="tech.rymcg.ratchet"
+            android:targetClass="tech.rymcg.ratchet.PushSettingsActivity" />
+    </shortcut>
+
+</shortcuts>

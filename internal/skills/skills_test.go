@@ -525,6 +525,35 @@ func (f *fakeStore) UpsertUserSettings(ctx context.Context, settings model.UserS
 func (f *fakeStore) ResolveImageGenSettings(ctx context.Context, preferredUser string) (*model.UserSettings, error) {
 	return nil, nil
 }
+func (f *fakeStore) CreatePushPairCode(ctx context.Context, code model.PushPairCode) (model.PushPairCode, error) {
+	return code, nil
+}
+func (f *fakeStore) ConsumePushPairCode(ctx context.Context, codeHash string) (model.PushPairCode, error) {
+	return model.PushPairCode{}, nil
+}
+func (f *fakeStore) PruneExpiredPushPairCodes(ctx context.Context) (int, error) { return 0, nil }
+func (f *fakeStore) CreatePushDevice(ctx context.Context, dev model.PushDevice) (model.PushDevice, error) {
+	return dev, nil
+}
+func (f *fakeStore) GetPushDevice(ctx context.Context, id string) (model.PushDevice, error) {
+	return model.PushDevice{}, nil
+}
+func (f *fakeStore) ListPushDevicesByUser(ctx context.Context, user string) ([]model.PushDevice, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListActivePushDevices(ctx context.Context) ([]model.PushDevice, error) {
+	return nil, nil
+}
+func (f *fakeStore) UpdatePushDevice(ctx context.Context, dev model.PushDevice) (model.PushDevice, error) {
+	return dev, nil
+}
+func (f *fakeStore) MarkPushDeviceResult(ctx context.Context, id, status, lastError string, sentAt *time.Time) error {
+	return nil
+}
+func (f *fakeStore) UpdatePushDeviceLatestEvent(ctx context.Context, id, lastEventID string, lastEventAt time.Time, lastPayloadJSON string) error {
+	return nil
+}
+func (f *fakeStore) DeletePushDevice(ctx context.Context, id string) error { return nil }
 
 type fakeSandbox struct {
 	listActive    bool

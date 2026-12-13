@@ -235,13 +235,15 @@ type TTSPronunciationRule struct {
 }
 
 // UserSettings holds account-level (NOT per-Pod) optional OpenAI-compatible
-// image-generation configuration. ImageAPIKey is never serialized to JSON.
+// image-generation configuration and Android push-notification preferences.
+// ImageAPIKey is never serialized to JSON.
 type UserSettings struct {
 	User                  string    `json:"user"`
 	ImageBaseURL          string    `json:"image_base_url"`
 	ImageAPIKey           string    `json:"-"` // never serialized to JSON directly
 	ImageModel            string    `json:"image_model"`
 	TTSPronunciationsJSON string    `json:"tts_pronunciations_json,omitempty"`
+	PushPrefsJSON         string    `json:"push_prefs_json,omitempty"`
 	UpdatedAt             time.Time `json:"updated_at"`
 }
 
@@ -777,6 +779,19 @@ type Store interface {
 	GetUserSettings(ctx context.Context, user string) (*UserSettings, error)
 	UpsertUserSettings(ctx context.Context, settings UserSettings) error
 	ResolveImageGenSettings(ctx context.Context, preferredUser string) (*UserSettings, error)
+
+	// Push Notifications (Android UnifiedPush devices & single-use pairing codes)
+	CreatePushPairCode(ctx context.Context, code PushPairCode) (PushPairCode, error)
+	ConsumePushPairCode(ctx context.Context, codeHash string) (PushPairCode, error)
+	PruneExpiredPushPairCodes(ctx context.Context) (int, error)
+	CreatePushDevice(ctx context.Context, dev PushDevice) (PushDevice, error)
+	GetPushDevice(ctx context.Context, id string) (PushDevice, error)
+	ListPushDevicesByUser(ctx context.Context, user string) ([]PushDevice, error)
+	ListActivePushDevices(ctx context.Context) ([]PushDevice, error)
+	UpdatePushDevice(ctx context.Context, dev PushDevice) (PushDevice, error)
+	MarkPushDeviceResult(ctx context.Context, id, status, lastError string, sentAt *time.Time) error
+	UpdatePushDeviceLatestEvent(ctx context.Context, id, lastEventID string, lastEventAt time.Time, lastPayloadJSON string) error
+	DeletePushDevice(ctx context.Context, id string) error
 
 	// Security (Zero-Knowledge Vault: WebAuthn PRF hardware keys & Offline Recovery Key slot)
 	SaveVaultConfig(ctx context.Context, cfg VaultConfig) error

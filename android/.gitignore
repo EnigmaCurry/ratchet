@@ -1,0 +1,22 @@
+# Machine-specific configuration (SDK location + signing credentials)
+local.properties
+
+# Gradle build outputs
+.gradle/
+build/
+app/build/
+
+# Signing material — never commit keystores
+*.jks
+*.keystore
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# OS / Direnv noise
+.direnv/
+.DS_Store

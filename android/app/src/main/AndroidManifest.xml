@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Ratchet">
+
+        <!--
+          Digital Asset Links statements consumed by Chrome's TWA verification.
+          Populated from RATCHET_HOSTS at build time (or [] for universal APKs,
+          which launch any runtime-configured Ratchet server in Chrome Custom Tabs).
+        -->
+        <meta-data
+            android:name="asset_statements"
+            android:resource="@string/asset_statements" />
+
+        <!--
+          Launcher entry point: routes to RatchetTwaActivity when a Ratchet server
+          URL is configured, or to PushSettingsActivity for first-run setup.
+        -->
+        <activity
+            android:name=".EntryActivity"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@style/Theme.Ratchet.Launcher">
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+          Trusted Web Activity / Chrome Custom Tab host for the configured Ratchet
+          origin. Launched internally by EntryActivity, PairActivity,
+          PushSettingsActivity, and notification PendingIntents.
+        -->
+        <activity
+            android:name=".RatchetTwaActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.Ratchet.Launcher">
+            <meta-data
+                android:name="android.support.customtabs.trusted.STATUS_BAR_COLOR"
+                android:resource="@color/colorPrimaryDark" />
+            <meta-data
+                android:name="android.support.customtabs.trusted.NAVIGATION_BAR_COLOR"
+                android:resource="@color/colorPrimaryDark" />
+        </activity>
+
+        <!--
+          Handles the custom pairing deep link ratchet-push://pair?origin=...&code=...
+          for any https:// Ratchet server instance.
+        -->
+        <activity
+            android:name=".PairActivity"
+            android:exported="true"
+            android:label="@string/pair_title"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.Ratchet">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="ratchet-push"
+                    android:host="pair" />
+            </intent-filter>
+        </activity>
+
+        <!--
+          Server URL & push notification settings. Shown on first launch when no
+          server URL is configured, via the launcher shortcut, and via Android's
+          APP_NOTIFICATION_SETTINGS action.
+        -->
+        <activity
+            android:name=".PushSettingsActivity"
+            android:exported="true"
+            android:label="@string/push_settings_title"
+            android:theme="@style/Theme.Ratchet">
+            <intent-filter>
+                <action android:name="android.settings.APP_NOTIFICATION_SETTINGS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!--
+          UnifiedPush MessagingReceiver. The distributor (e.g. ntfy) delivers
+          encrypted push bodies here. Exported so the distributor app can reach it.
+        -->
+        <receiver
+            android:name=".RatchetPushReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+            </intent-filter>
+        </receiver>
+
+    </application>
+
+</manifest>

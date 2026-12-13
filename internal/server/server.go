@@ -64,6 +64,11 @@ type Deps struct {
 	UserFromContext func(context.Context) string
 	VerifyWebhook   func(wh model.Webhook, headers http.Header, body []byte) error
 	UIHandler       http.Handler
+
+	// Presence tracks per-SSE-connection focused-view state (optional).
+	Presence model.PresenceTracker
+	// Push is the shared RFC 8291 notification dispatcher (optional).
+	Push model.PushNotifier
 }
 
 // Server serves Ratchet's Web UI, authenticated REST/SSE API, and webhook ingress.
@@ -74,6 +79,8 @@ type Server struct {
 	ttsSummaryMu    sync.Mutex
 	ttsSummaries    map[string]string
 	ttsSummaryOrder []string
+
+	pushRateLimit *ipRateLimiter
 }
 
 // New constructs a Server with all routes registered.
@@ -90,8 +97,9 @@ func New(deps Deps) *Server {
 		}
 	}
 	s := &Server{
-		deps: deps,
-		mux:  http.NewServeMux(),
+		deps:          deps,
+		mux:           http.NewServeMux(),
+		pushRateLimit: newIPRateLimiter(5, 15*time.Minute),
 	}
 	s.registerRoutes()
 	return s
@@ -105,6 +113,16 @@ func (s *Server) registerRoutes() {
 	// Unauthenticated liveness probe & public webhook ingress (bypasses oauth2-proxy).
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("POST /api/webhooks/{slug}", s.handleWebhookIngress)
+
+	// Public Android Digital Asset Links (fetched unauthenticated by Android/Chrome).
+	s.mux.HandleFunc("GET /.well-known/assetlinks.json", s.handleAssetLinks)
+
+	// Public push device endpoints (self-authenticated via one-time pair code or
+	// device_secret; rate-limited per client IP).
+	s.mux.HandleFunc("POST /api/push/device/register", s.handlePushDeviceRegister)
+	s.mux.HandleFunc("PUT /api/push/device/{id}", s.handlePushDeviceUpdate)
+	s.mux.HandleFunc("DELETE /api/push/device/{id}", s.handlePushDeviceDelete)
+	s.mux.HandleFunc("GET /api/push/device/{id}/check", s.handlePushDeviceCheck)
 
 	// Authenticated routes protected by oauth2-proxy ForwardAuth middleware.
 	authed := http.NewServeMux()
@@ -120,6 +138,15 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/transcribe", s.handleTranscribe)
 	authed.HandleFunc("GET /api/tts/voices", s.handleListTTSVoices)
 	authed.HandleFunc("POST /api/tts/speak", s.handleTTSSpeak)
+
+	// Android push: pairing, device management, notification preferences, presence.
+	authed.HandleFunc("POST /api/push/pair-code", s.handlePushPairCode)
+	authed.HandleFunc("GET /api/push/devices", s.handleListPushDevices)
+	authed.HandleFunc("DELETE /api/push/devices/{id}", s.handleDeletePushDevice)
+	authed.HandleFunc("POST /api/push/devices/{id}/test", s.handlePushDeviceTest)
+	authed.HandleFunc("GET /api/account/notifications", s.handleGetNotifications)
+	authed.HandleFunc("PUT /api/account/notifications", s.handleUpdateNotifications)
+	authed.HandleFunc("POST /api/presence", s.handlePresence)
 
 	// Pods
 	authed.HandleFunc("GET /api/pods", s.handleListPods)
@@ -635,10 +662,21 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch, unsub := s.deps.Hub.Subscribe()
+	var clientID string
+	var ch <-chan model.SSEEvent
+	var unsub func()
+	if s.deps.Presence != nil {
+		clientID, ch, unsub = s.deps.Presence.SubscribeClient(s.deps.UserFromContext(r.Context()))
+	} else {
+		ch, unsub = s.deps.Hub.Subscribe()
+	}
 	defer unsub()
 
 	_, _ = fmt.Fprint(w, ": connected\n\n")
+	if clientID != "" {
+		b, _ := json.Marshal(model.SSEEvent{Type: "connected", Payload: map[string]string{"client_id": clientID}})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+	}
 	flusher.Flush()
 
 	keepalive := time.NewTicker(15 * time.Second)

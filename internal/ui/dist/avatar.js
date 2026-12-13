@@ -3125,16 +3125,19 @@ function mount(container) {
 }
 
 let lastMetaChannelKey = null;
+let lastIsMini = null;
 
 function syncMeta(meta) {
   if (!mounted) return;
   meta = meta || {};
   const speaking = !!meta.speaking;
   const collapsed = !!meta.collapsed;
+  const popped = !!meta.popped;
+  const isMini = collapsed && !popped;
   const label = meta.label || "STANDBY";
   const channelNum = meta.channelNum || 1;
   const queueDepth = meta.queueDepth || 0;
-  const jumpable = !collapsed && !!meta.jumpable && !!meta.botId;
+  const jumpable = !isMini && !!meta.jumpable && !!meta.botId;
   const nextHead = normalizeAvatarHead(meta.headId || "ratchet");
   const nextCfg =
     meta.avatarConfig !== undefined
@@ -3163,7 +3166,9 @@ function syncMeta(meta) {
   currentTitleText = nextTitleText;
   lastAvatarConfigKey = nextCfgKey;
   botBusyFlag = !!meta.botBusy;
-  if (headOrCfgChanged && isVisible()) {
+  const miniChanged = lastIsMini !== null && lastIsMini !== isMini;
+  lastIsMini = isMini;
+  if ((headOrCfgChanged || miniChanged) && isVisible()) {
     paintCurrentState();
   }
 
@@ -3175,7 +3180,7 @@ function syncMeta(meta) {
 
   const hasOwnNameplate = avatarHeadHasOwnNameplate(currentHeadId);
   if (tvEl) {
-    tvEl.classList.toggle("is-mini", collapsed);
+    tvEl.classList.toggle("is-mini", isMini);
     tvEl.classList.toggle("has-own-nameplate", hasOwnNameplate);
     const tip = collapsed
       ? `${speaking ? `Speaking: ${label} — ` : ""}Click to expand sidebar (Ctrl+B)`
@@ -3207,11 +3212,11 @@ function syncMeta(meta) {
     nameEl.removeAttribute("tabindex");
   }
 
-  stopEl.hidden = !speaking || collapsed;
+  stopEl.hidden = !speaking || isMini;
   if (barEl) {
-    barEl.hidden = hasOwnNameplate && (!speaking || collapsed);
+    barEl.hidden = hasOwnNameplate && (!speaking || isMini);
   }
-  liveEl.hidden = !speaking || collapsed;
+  liveEl.hidden = !speaking || isMini;
   queueEl.hidden = queueDepth <= 0;
   queueEl.textContent = queueDepth > 0 ? "+" + queueDepth : "";
 }

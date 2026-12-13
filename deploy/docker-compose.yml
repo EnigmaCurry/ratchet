@@ -99,6 +99,11 @@ services:
       RATCHET_AUTH_USER_HEADER: "${RATCHET_AUTH_USER_HEADER:-X-Auth-Request-Email}"
       RATCHET_MAX_BOT_HOPS: "${RATCHET_MAX_BOT_HOPS:-12}"
 
+      # Android TWA + UnifiedPush (Digital Asset Links + push SSRF policy)
+      RATCHET_ANDROID_PACKAGE: "${RATCHET_ANDROID_PACKAGE:-tech.rymcg.ratchet}"
+      RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS: "${RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS:-}"
+      RATCHET_PUSH_ALLOW_PRIVATE_URLS: "${RATCHET_PUSH_ALLOW_PRIVATE_URLS:-false}"
+
     labels:
       - "backup-volume.stop-during-backup=true"
       - "traefik.enable=true"
@@ -127,6 +132,18 @@ services:
       - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.priority=1000"
       - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
       - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.service=${RATCHET_PROJECT_NAME:-ratchet}"
+
+      # Public Android Digital Asset Links (priority 1000; fetched unauthenticated by Android/Chrome)
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`) && Path(`/.well-known/assetlinks.json`)"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.priority=1000"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.service=${RATCHET_PROJECT_NAME:-ratchet}"
+
+      # Public push device registration/rotation router (priority 1000; self-authenticated via one-time pair code or device_secret)
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`) && PathPrefix(`/api/push/device/`)"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.priority=1000"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.service=${RATCHET_PROJECT_NAME:-ratchet}"
 
   # -------------------------------------------------------------------------
   # transcribe: Optional GPU speech-to-text service (CohereLabs/cohere-transcribe-2.0).

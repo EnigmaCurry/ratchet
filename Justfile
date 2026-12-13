@@ -143,3 +143,19 @@ sandbox-image:
 # Remove local build artifacts
 clean:
     rm -rf bin dist-tmp
+
+# ===========================================================================
+# Android App (android/ — Kotlin TWA + UnifiedPush)
+# ===========================================================================
+
+# Build the Ratchet Android APK in android/ (variant: debug | release)
+android-build variant="debug":
+    just -f android/Justfile -d android build {{variant}}
+
+# Build and install the Ratchet Android APK onto a connected adb device
+android-deploy variant="debug":
+    just -f android/Justfile -d android deploy {{variant}}
+
+# Print the SHA-256 signing-cert fingerprint for RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS (kind: debug | release)
+android-fingerprint kind="debug":
+    just -f android/Justfile -d android fingerprint {{kind}}
