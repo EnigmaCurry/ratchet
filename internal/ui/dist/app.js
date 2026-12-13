@@ -345,10 +345,16 @@ state.tallDrawers = storageGet("ratchet.turnDrawersTall") === "1";
 hydrateComposerDrafts();
 hydrateUnreadState();
 
+function activePodBots(pod) {
+  return (pod && Array.isArray(pod.bots) ? pod.bots : []).filter((b) => !b.archived);
+}
+function archivedPodBots(pod) {
+  return (pod && Array.isArray(pod.bots) ? pod.bots : []).filter((b) => Boolean(b.archived));
+}
 function selectedBot() {
   if (!state.selectedBotId) return null;
   for (const pod of state.pods) {
-    const b = (pod.bots || []).find((x) => x.id === state.selectedBotId);
+    const b = (pod.bots || []).find((x) => x.id === state.selectedBotId && !x.archived);
     if (b) return b;
   }
   return null;
@@ -1512,11 +1518,11 @@ function renderPodSection(pod) {
   const vm = pod.vm_status || {};
   const priv = pod.privileged ? `<span class="pill privileged">Privileged</span>` : "";
   const restart = pod.privileged_restart_required ? `<span class="pill restart">Restart required</span>` : "";
-  const bots = locked ? "" : (pod.bots || []).map(renderBotRow).join("");
+  const bots = locked ? "" : activePodBots(pod).map(renderBotRow).join("");
   const isSelectedLocked = locked && !selectedBot() && state.selectedLockedPodId === pod.id;
   let podUnread = 0;
   if (!locked) {
-    for (const b of pod.bots || []) podUnread += state.unreadCountByBot.get(b.id) || 0;
+    for (const b of activePodBots(pod)) podUnread += state.unreadCountByBot.get(b.id) || 0;
   }
   const podUnreadBadge =
     !open && podUnread > 0
@@ -1556,7 +1562,28 @@ function renderSidebar() {
 }
 
 function allBots() {
-  return state.pods.flatMap((p) => p.bots || []);
+  return state.pods.flatMap((p) => activePodBots(p));
+}
+
+// Clear any selection, unread, speech, or stream state for a bot that was
+// archived or permanently deleted. Picks a sane active-bot replacement when the
+// affected bot was the one being viewed.
+function deselectArchivedOrRemovedBot(botId, preferredPodId) {
+  cancelBotSpeech(botId);
+  state.streams.delete(botId);
+  state.unreadCountByBot.delete(botId);
+  persistUnreadCountByBot();
+  syncUnreadDocumentTitle();
+  if (state.selectedBotId !== botId) return;
+  const preferredPod = preferredPodId ? state.pods.find((p) => p.id === preferredPodId) : null;
+  const pick = (preferredPod && activePodBots(preferredPod)[0]) || allBots()[0] || null;
+  state.selectedBotId = pick ? pick.id : null;
+  state.mountedBotId = null;
+  persistSelectedBot();
+  renderSidebar();
+  renderHeader();
+  renderMain();
+  if (pick && !getThread(pick.id).loaded) loadThread(pick.id, { scroll: "bottom" });
 }
 
 // Refresh the TV lower-third text/attributes only — never recreate the canvas.
@@ -1726,7 +1753,7 @@ function syncUnreadDocumentTitle() {
   let total = 0;
   for (const p of state.pods) {
     if (isPodLocked(p)) continue;
-    for (const b of p.bots || []) total += state.unreadCountByBot.get(b.id) || 0;
+    for (const b of activePodBots(p)) total += state.unreadCountByBot.get(b.id) || 0;
   }
   document.title = total > 0 ? `(${total}) Ratchet` : "Ratchet";
 }
@@ -1761,7 +1788,7 @@ function rememberCountedUnread(key) {
 function reconcileUnread() {
   for (const pod of state.pods) {
     if (isPodLocked(pod)) continue;
-    for (const bot of pod.bots || []) {
+    for (const bot of activePodBots(pod)) {
       const latest = Number(bot.latest_reply_seq) || 0;
       if (!state.lastReadSeqByBot.has(bot.id)) {
         // First time this browser has ever seen this bot: baseline to `latest`
@@ -6683,6 +6710,7 @@ function switchTab(el) {
   $$("[data-pane]", modal).forEach((p) => (p.hidden = p.dataset.pane !== tab));
   const podFooter = modal.querySelector("[data-pod-form-footer]");
   if (podFooter) podFooter.hidden = !["general", "runtime", "access"].includes(tab);
+  if (tab === "bots") refreshOpenPodBotsPane();
 }
 
 // --- Pod modal -------------------------------------------------------------
@@ -6742,9 +6770,10 @@ function updateRestoreSubmitLabel() {
   }
 }
 
-function openPodModal(existing) {
+function openPodModal(existing, opts = {}) {
   const p = existing || {};
   const isNew = !existing;
+  const activeTab = opts.initialTab || "general";
   newPodRestore = {
     file: null,
     kind: "",
@@ -6759,9 +6788,9 @@ function openPodModal(existing) {
     : tabBar(
         "pod-tab",
         p.encrypted
-          ? [...configTabs, ["vm", "Container"], ["binaries", "Binaries"], ["skills", "Skills"], ["danger", "Danger Zone"]]
-          : [...configTabs, ["vm", "Container"], ["binaries", "Binaries"], ["webhooks", "Webhooks"], ["skills", "Skills"], ["danger", "Danger Zone"]],
-        "general"
+          ? [["general", "General"], ["bots", "Bots"], ["runtime", "Runtime"], ["access", "Access"], ["vm", "Container"], ["binaries", "Binaries"], ["skills", "Skills"], ["danger", "Danger Zone"]]
+          : [["general", "General"], ["bots", "Bots"], ["runtime", "Runtime"], ["access", "Access"], ["vm", "Container"], ["binaries", "Binaries"], ["webhooks", "Webhooks"], ["skills", "Skills"], ["danger", "Danger Zone"]],
+        activeTab
       );
 
   const me = state.me || {};
@@ -6822,7 +6851,7 @@ function openPodModal(existing) {
               : `<button type="button" class="btn small primary" data-action="pod-extend-unlock" data-pod-id="${escAttr(p.id)}" data-extend-pod-btn="${escAttr(p.id)}" title="Touch the FIDO2 security key that unlocked this Pod to extend its FIDO auth timeout (Shift+click for +24h)">🔑 Extend Timeout</button>
                  <button type="button" class="btn small danger" data-action="lock-pod" data-pod-id="${escAttr(p.id)}">${POD_LOCKED_EMOJI} Lock Pod</button>`
           }
-          ${!lockedNow ? `<button type="button" class="btn small ghost" data-action="pod-export-workspace" data-pod-id="${escAttr(p.id)}">🔒 Export (.7z.fido)</button>` : ""}
+          ${!lockedNow ? `<button type="button" class="btn small ghost" data-action="pod-export-workspace" data-pod-id="${escAttr(p.id)}">🔒 Export Pod (.7z.fido)</button>` : ""}
           <button type="button" class="btn small ghost" data-action="open-decrypt-archive">🔓 Decrypt .7z.fido…</button>
           </div>
         </div>
@@ -6839,11 +6868,12 @@ function openPodModal(existing) {
 
   const restoreSection = `
     <div class="vault-pod-box" style="margin-top:14px">
-      <div style="font-weight:600; margin-bottom:8px">Restore workspace from backup (optional)</div>
-      <div id="pod-restore-dropzone" class="fido-dropzone pod-restore-dropzone" tabindex="0" role="button" aria-label="Choose a .7z or .7z.fido backup archive">
+      <div style="font-weight:600; margin-bottom:8px">Restore Pod from backup (optional)</div>
+      <div id="pod-restore-dropzone" class="fido-dropzone pod-restore-dropzone" tabindex="0" role="button" aria-label="Choose a .7z or .7z.fido Pod backup archive">
         <input type="file" id="pod-restore-file" accept=".7z,.fido,.7z.fido,application/x-7z-compressed,application/octet-stream" hidden>
         <div class="fido-dropzone-icon">📦</div>
-        <div class="fido-dropzone-title">Restore <code>/workspace</code> from a <b>.7z</b> or <b>.7z.fido</b> backup <span class="muted">(optional)</span></div>
+        <div class="fido-dropzone-title">Restore a Pod from a <b>.7z</b> or <b>.7z.fido</b> backup <span class="muted">(optional)</span></div>
+        <div class="small muted">Pod backups contain <code>/workspace</code> files, every active &amp; archived bot, their configuration, and their chat histories.</div>
         <div class="small muted">Drop archive here or click to browse</div>
       </div>
       <div id="pod-restore-card" hidden></div>
@@ -6859,7 +6889,7 @@ function openPodModal(existing) {
   const body = `
     ${tabs}
     <form data-form="pod" data-pod-id="${escAttr(p.id || "")}">
-      <div data-pane="general">
+      <div data-pane="general" ${activeTab === "general" ? "" : "hidden"}>
         <div class="field-row">
           ${field("Display name", `<input type="text" name="display_name" id="pod-display-name-input" value="${escAttr(p.display_name || "")}" placeholder="${escAttr(isNew ? initDefaults.displayPlaceholder : "My Pod")}">`)}
           ${field(
@@ -6871,7 +6901,7 @@ function openPodModal(existing) {
         ${encryptionSection}
         ${isNew ? restoreSection : ""}
       </div>
-      <div data-pane="runtime" hidden>
+      <div data-pane="runtime" ${activeTab === "runtime" ? "" : "hidden"}>
         <div class="field-row">
           ${field("Sandbox image", `<input type="text" name="sandbox_image" value="${escAttr(p.sandbox_image || "")}" placeholder="ratchet-sandbox:latest">`)}
           ${field("Idle reap (seconds)", `<input type="number" name="idle_reap_seconds" min="10" value="${num(p.idle_reap_seconds, 120)}">`)}
@@ -6895,7 +6925,7 @@ function openPodModal(existing) {
               )
         }
       </div>
-      <div data-pane="access" hidden>
+      <div data-pane="access" ${activeTab === "access" ? "" : "hidden"}>
         <label class="toggle" style="margin-bottom:8px">
           <input type="checkbox" name="privileged" ${p.privileged ? "checked" : ""}>
           <span class="track"></span>
@@ -6921,7 +6951,7 @@ function openPodModal(existing) {
           "Comma-separated; empty means any active privileged pod"
         )}
       </div>
-      <div class="pod-form-footer" data-pod-form-footer>
+      <div class="pod-form-footer" data-pod-form-footer ${["general", "runtime", "access"].includes(activeTab) ? "" : "hidden"}>
         <button type="submit" class="btn primary">${isNew ? "Create Pod" : "Save Changes"}</button>
       </div>
     </form>
@@ -6929,6 +6959,7 @@ function openPodModal(existing) {
       isNew
         ? ""
         : `
+      <div data-pane="bots" id="pod-bots-pane" data-pod-id="${escAttr(p.id)}" ${activeTab === "bots" ? "" : "hidden"}>${renderPodBotsPaneHTML(p)}</div>
       <div data-pane="vm" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>
       <div data-pane="binaries" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>
       ${!p.encrypted ? '<div data-pane="webhooks" hidden><div class="muted small"><span class="spinner"></span> Loading…</div></div>' : ""}
@@ -7070,7 +7101,7 @@ function openPodModal(existing) {
               <div style="display:flex; align-items:center; gap:10px; min-width:0">
                 <div style="font-size:20px">${isFido ? "🔒" : "📦"}</div>
                 <div style="min-width:0">
-                  <div style="font-weight:600">${isFido ? "Encrypted backup (.7z.fido)" : "Plain backup (.7z)"}</div>
+                  <div style="font-weight:600">${isFido ? "Encrypted Pod backup (.7z.fido)" : "Plain Pod backup (.7z)"}</div>
                   <div class="small muted" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(r.file.name)} · ${fmtBytes(r.file.size)}</div>
                 </div>
               </div>
@@ -7078,7 +7109,7 @@ function openPodModal(existing) {
             </div>
             ${meta}
             ${recovery}
-            <div class="small muted" style="margin-top:10px">Extracts all files (including <code>/workspace/bots/*</code>, projects, and mise configs) into the new Pod's <code>/workspace</code>.</div>`;
+            <div class="small muted" style="margin-top:10px">Restores the Pod backup: <code>/workspace</code> files, all active &amp; archived bots, their configuration, and their chat histories.</div>`;
 
           const clearBtn = card.querySelector("#pod-restore-clear");
           if (clearBtn) {
@@ -7207,9 +7238,108 @@ function openPodModal(existing) {
         loadPodBinariesPane(p.id, root);
         if (!p.encrypted) loadPodWebhooksPane(p.id, root);
         loadPodSkillsPane(p.id, root);
+        window.avatarTV?.paintThumbnails?.();
+        paintPodBotsThumbnails();
       }
     },
   });
+}
+
+function podBotThumbHTML(b, podId) {
+  const headId = normalizeAvatarHead(b.avatar_head);
+  return `<span class="bot-avatar-badge sleeping">
+    <canvas class="bot-row-avatar ${headId === "cyber" ? "is-pixelated" : ""}" width="${headId === "cyber" ? 80 : 96}" height="${headId === "cyber" ? 80 : 96}" data-bot-id="${escAttr(b.id)}" data-head-id="${escAttr(headId)}" data-avatar-config="${escAttr(b.avatar_config || "")}" data-pod-id="${escAttr(podId || b.pod_id || "")}"></canvas>
+  </span>`;
+}
+
+function renderPodBotManageRow(b, podId, { archived = false } = {}) {
+  const sub = archived
+    ? b.description || ""
+    : b.description || shortModel(b.model || (state.me && state.me.default_model) || "");
+  const actions = archived
+    ? `<button type="button" class="btn small primary" data-action="set-bot-archived" data-bot-id="${escAttr(b.id)}" data-archived="0">Restore</button>
+       <button type="button" class="btn small danger" data-action="delete-archived-bot" data-bot-id="${escAttr(b.id)}">Delete Permanently</button>`
+    : `<button type="button" class="btn small ghost" data-action="pod-bot-open-settings" data-bot-id="${escAttr(b.id)}" data-pod-id="${escAttr(podId)}">⚙ Bot Settings</button>
+       <button type="button" class="btn small ghost" data-action="set-bot-archived" data-bot-id="${escAttr(b.id)}" data-archived="1">Archive</button>`;
+  return `<div class="pod-bot-manage-row ${archived ? "is-archived" : ""}">
+    ${podBotThumbHTML(b, podId)}
+    <div class="pod-bot-manage-info">
+      <div class="pod-bot-manage-name"><strong>${esc(b.display_name || b.name)}</strong> <span class="muted mono small">@${esc(b.name)}</span>${archived ? ' <span class="pill reaped">Archived</span>' : ""}</div>
+      ${sub ? `<div class="pod-bot-manage-sub muted small">${esc(sub)}</div>` : ""}
+    </div>
+    <div class="pod-bot-manage-actions">${actions}</div>
+  </div>`;
+}
+
+function renderPodBotsPaneHTML(pod) {
+  if (!pod) return "";
+  if (isPodLocked(pod)) {
+    return `<div class="pod-bots-locked">
+      <div class="pod-bots-locked-note">${POD_LOCKED_EMOJI} Encrypted Pod is locked — unlock this Pod to view or manage its active and archived bots.</div>
+      <button type="button" class="btn small primary" data-action="open-unlock-pod" data-pod-id="${escAttr(pod.id)}">${POD_UNLOCKED_EMOJI} Unlock Pod</button>
+    </div>`;
+  }
+  const active = activePodBots(pod);
+  const archived = archivedPodBots(pod);
+  return `
+    <div class="pod-bots-section">
+      <div class="pod-bots-section-head">
+        <strong>Active Bots (${active.length})</strong>
+        <button type="button" class="btn small ghost" data-action="new-bot" data-pod-id="${escAttr(pod.id)}">+ New Bot</button>
+      </div>
+      ${
+        active.length === 0
+          ? '<div class="pod-bots-empty muted small">No active bots in this Pod. Create a new bot or restore an archived bot below.</div>'
+          : `<div class="pod-bots-list">${active.map((b) => renderPodBotManageRow(b, pod.id)).join("")}</div>`
+      }
+    </div>
+    <div class="pod-bots-section is-archived">
+      <div class="pod-bots-section-head">
+        <strong>Archived Bots (${archived.length})</strong>
+      </div>
+      <div class="pod-bots-section-hint muted small">Archived bots are hidden from the sidebar and paused from turns/schedules. Only archived bots can be permanently deleted.</div>
+      ${
+        archived.length === 0
+          ? '<div class="pod-bots-empty muted small">No archived bots.</div>'
+          : `<div class="pod-bots-list">${archived.map((b) => renderPodBotManageRow(b, pod.id, { archived: true })).join("")}</div>`
+      }
+    </div>`;
+}
+
+function paintPodBotsThumbnails() {
+  const pane = $("#pod-bots-pane");
+  const tv = window.avatarTV;
+  if (!pane || !tv || typeof tv.getStaticAvatarDataURL !== "function") return;
+  for (const cv of pane.querySelectorAll("canvas.bot-row-avatar")) {
+    const head = cv.dataset.headId || "ratchet";
+    let url = "";
+    try {
+      url = tv.getStaticAvatarDataURL(head, cv.dataset.avatarConfig || "");
+    } catch {
+      url = "";
+    }
+    if (!url) continue;
+    const img = new Image();
+    img.onload = () => {
+      if (!cv.isConnected) return;
+      const ctx = cv.getContext("2d");
+      if (!ctx) return;
+      ctx.imageSmoothingEnabled = head !== "cyber";
+      ctx.clearRect(0, 0, cv.width, cv.height);
+      ctx.drawImage(img, 0, 0, cv.width, cv.height);
+    };
+    img.src = url;
+  }
+}
+
+function refreshOpenPodBotsPane() {
+  const pane = $("#pod-bots-pane");
+  if (!pane) return;
+  const pod = state.pods.find((p) => p.id === pane.dataset.podId);
+  if (!pod) return;
+  pane.innerHTML = renderPodBotsPaneHTML(pod);
+  window.avatarTV?.paintThumbnails?.();
+  paintPodBotsThumbnails();
 }
 
 async function loadPodVMPane(podId, root) {
@@ -7241,9 +7371,9 @@ async function loadPodVMPane(podId, root) {
         ${lockActionBtn}
         ${
           vm.encrypted
-            ? `<button type="button" class="btn" data-action="pod-export-workspace" data-pod-id="${escAttr(podId)}">🔒 Export (.7z.fido)</button>
+            ? `<button type="button" class="btn" data-action="pod-export-workspace" data-pod-id="${escAttr(podId)}">🔒 Export Pod (.7z.fido)</button>
                <button type="button" class="btn" data-action="open-decrypt-archive">🔓 Decrypt .7z.fido…</button>`
-            : `<button type="button" class="btn" data-action="pod-export-workspace" data-pod-id="${escAttr(podId)}">⬇ Export (.7z)</button>`
+            : `<button type="button" class="btn" data-action="pod-export-workspace" data-pod-id="${escAttr(podId)}">⬇ Export Pod (.7z)</button>`
         }
         ${!isLocked ? `<button type="button" class="btn danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}" title="Stop and remove the ephemeral Pod container (preserves /workspace volume)">Reset Container</button>` : ""}
       </div>`;
@@ -8130,6 +8260,22 @@ function buildGoldeneyeConfigFromForm(form, podId) {
   return cfg;
 }
 
+// True when the picker is still sitting on one of the built-in preset eye
+// colors (i.e. the user has not chosen a custom override yet). The AI texture
+// pipeline may then adopt the eye color it actually painted.
+function goldeneyeEyeColorIsPresetDefault(value) {
+  const v = String(value || "").trim().toLowerCase();
+  if (!v) return false;
+  return Object.values(GOLDENEYE_PRESETS).some(
+    (p) => String((p && p.eyeColor) || "").trim().toLowerCase() === v
+  );
+}
+
+function goldeneyeDetectedEyeColor(res) {
+  const v = String((res && res.detected_eye_color) || "").trim();
+  return /^#[0-9a-fA-F]{6}$/.test(v) ? v : "";
+}
+
 async function generateBotGoldeneyeTexture(botId) {
   const bot = findBot(botId);
   if (!bot) return;
@@ -8176,6 +8322,14 @@ async function generateBotGoldeneyeTexture(botId) {
     if (texInp && res && res.texture_url) {
       texInp.value = res.texture_url;
     }
+    // Adopt the painted eye color only when the picker is still on a preset
+    // default; an explicit custom override is always preserved.
+    const eyeInp = form ? form.querySelector("#bot-ge-eye-color") : null;
+    const detectedEye = goldeneyeDetectedEyeColor(res);
+    if (eyeInp && detectedEye && goldeneyeEyeColorIsPresetDefault(eyeInp.value)) {
+      eyeInp.value = detectedEye;
+      eyeInp.dispatchEvent(new Event("change"));
+    }
     if (form) {
       state.previewAvatarHead = "goldeneye";
       state.previewAvatarConfig = JSON.stringify(buildGoldeneyeConfigFromForm(form, bot.pod_id));
@@ -8197,7 +8351,64 @@ async function generateBotGoldeneyeTexture(botId) {
   }
 }
 
-function openBotModal(existing, podId) {
+async function alignBotGoldeneyeTexture(botId) {
+  const bot = findBot(botId);
+  if (!bot) return;
+  const form = $('#modal-root form[data-form="bot"]');
+  const texInp = $("#bot-ge-texture");
+  const btn = $("#bot-ge-align-btn");
+  const statusEl = $("#bot-ge-gen-status");
+  const rawPath = String((texInp && texInp.value) || "").trim();
+  if (!rawPath) {
+    toast("Enter or generate a custom /workspace texture first", "error");
+    if (texInp) texInp.focus();
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "🎯 Aligning…";
+  }
+  if (statusEl) {
+    statusEl.hidden = false;
+    statusEl.textContent = "Detecting facial landmarks & warping texture to GOLDENEYE_UV_V1…";
+  }
+  try {
+    const res = await api(`/api/bots/${encodeURIComponent(botId)}/avatar/align-texture`, {
+      method: "POST",
+      body: { path: rawPath },
+    });
+    if (texInp && res && res.texture_url) {
+      texInp.value = res.texture_url;
+      texInp.dispatchEvent(new Event("change"));
+    }
+    // Detected eye color only replaces a still-default preset color; custom
+    // user overrides survive alignment.
+    const eyeInp = form ? form.querySelector("#bot-ge-eye-color") : null;
+    const detectedEye = goldeneyeDetectedEyeColor(res);
+    if (eyeInp && detectedEye && goldeneyeEyeColorIsPresetDefault(eyeInp.value)) {
+      eyeInp.value = detectedEye;
+      eyeInp.dispatchEvent(new Event("change"));
+    }
+    if (form) {
+      state.previewAvatarHead = "goldeneye";
+      state.previewAvatarConfig = JSON.stringify(buildGoldeneyeConfigFromForm(form, bot.pod_id));
+      syncAvatarTVMeta();
+    }
+    await refreshPods();
+    if (statusEl) statusEl.textContent = "Aligned texture to GOLDENEYE_UV_V1 and applied to 3D head!";
+    toast("Goldeneye UV texture aligned to 3D mesh!", "ok");
+  } catch (e) {
+    if (statusEl) statusEl.textContent = e.message || String(e);
+    toast(e.message || String(e), "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "🎯 Auto-Align";
+    }
+  }
+}
+
+function openBotModal(existing, podId, opts = {}) {
   const b = existing || {};
   const isNew = !existing;
   const avatarHead = normalizeAvatarHead(b.avatar_head);
@@ -8211,6 +8422,9 @@ function openBotModal(existing, podId) {
   const shapeOpts = GOLDENEYE_SHAPES.map(
     (s) => `<option value="${escAttr(s)}" ${s === ge.shape ? "selected" : ""}>${esc(s)}</option>`
   ).join("");
+  const geAlignBtn = !isNew
+    ? `<button type="button" class="btn small ghost" id="bot-ge-align-btn" data-action="align-bot-ge-texture" data-bot-id="${escAttr(b.id)}" title="Detect facial landmarks, remove any collar/border, and warp this texture to GOLDENEYE_UV_V1">🎯 Auto-Align</button>`
+    : "";
   const goldeneyePanel = `
     <div id="bot-goldeneye-panel" class="vault-pod-box" style="margin:6px 0 12px" ${avatarHead === "goldeneye" ? "" : "hidden"}>
       <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; flex-wrap:wrap">
@@ -8224,7 +8438,7 @@ function openBotModal(existing, podId) {
       </div>
       ${field(
         "Custom 1024×1024 UV texture (optional)",
-        `<div style="display:flex; gap:6px; align-items:center"><input type="text" name="ge_texture" id="bot-ge-texture" value="${escAttr(ge.texture)}" placeholder="/workspace/bots/${escAttr(b.name || "coder")}/goldeneye-texture.png (blank = built-in preset)" style="flex:1"><button type="button" class="btn small ghost" data-action="clear-ge-texture">Clear</button></div>`,
+        `<div style="display:flex; gap:6px; align-items:center"><input type="text" name="ge_texture" id="bot-ge-texture" value="${escAttr(ge.texture)}" placeholder="/workspace/bots/${escAttr(b.name || "coder")}/goldeneye-texture.png (blank = built-in preset)" style="flex:1">${geAlignBtn}<button type="button" class="btn small ghost" data-action="clear-ge-texture">Clear</button></div>`,
         "Accepts any /workspace/… PNG/WebP UV atlas or /api/pods/… file URL"
       )}
       <div style="display:flex; gap:14px; flex-wrap:wrap; margin:4px 0 10px">
@@ -8235,7 +8449,7 @@ function openBotModal(existing, podId) {
         !isNew
           ? `<div style="border-top:1px solid var(--border); padding-top:10px; margin-top:6px">
                <div class="small muted" style="margin-bottom:6px">
-                 <strong>✨ AI Character Texture Pipeline:</strong> Repaints the mesh's <code>GOLDENEYE_UV_V1</code> unfolded face-pelt template using your account's OpenAI-compatible image key${!imgGenOn ? ` — <button type="button" class="btn small ghost" data-action="open-image-settings">🎨 Configure Account Key</button>` : ""}.
+                 <strong>✨ AI Character Texture Pipeline:</strong> Repaints the mesh's <code>GOLDENEYE_UV_V1</code> unfolded face-pelt template using your account's OpenAI-compatible image key, then automatically detects facial landmarks and landmark-aligns the generated texture to <code>GOLDENEYE_UV_V1</code>${!imgGenOn ? ` — <button type="button" class="btn small ghost" data-action="open-image-settings">🎨 Configure Account Key</button>` : ""}.
                </div>
                <div style="display:flex; gap:6px; align-items:center">
                  <input type="text" id="bot-ge-gen-prompt" placeholder="Describe character (e.g. cyberpunk detective with silver beard and neon temple scar)" style="flex:1">
@@ -8383,15 +8597,22 @@ function openBotModal(existing, podId) {
         </div>
       </div>
       <div style="display:flex; gap:8px; align-items:center; justify-content:space-between; flex-wrap:wrap; margin-top:14px">
-        ${
-          !isNew
-            ? `<div style="display:flex; gap:8px; flex-wrap:wrap">
-                 <button type="button" class="btn ghost" id="bot-modal-compact-btn" data-action="compact" data-bot-id="${escAttr(b.id)}" ${podLocked || botActive ? "disabled" : ""}>${botSt === "compacting" ? "Compacting…" : "Compact"}</button>
-               </div>`
-            : `<div></div>`
-        }
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          ${opts.fromPodBots && podId ? `<button type="button" class="btn ghost" data-action="back-to-pod-bots" data-pod-id="${escAttr(podId)}">← Pod Bots</button>` : ""}
+          ${
+            !isNew
+              ? `<button type="button" class="btn ghost" id="bot-modal-compact-btn" data-action="compact" data-bot-id="${escAttr(b.id)}" ${podLocked || botActive ? "disabled" : ""}>${botSt === "compacting" ? "Compacting…" : "Compact"}</button>`
+              : ""
+          }
+        </div>
         <div style="display:flex; gap:8px; margin-left:auto">
-          ${!isNew ? `<button type="button" class="btn danger" data-action="delete-bot" data-bot-id="${escAttr(b.id)}">Delete Bot</button>` : ""}
+          ${
+            !isNew
+              ? b.archived
+                ? `<button type="button" class="btn ghost" data-action="unarchive-bot-from-modal" data-bot-id="${escAttr(b.id)}" data-from-pod-bots="${opts.fromPodBots ? "1" : "0"}">Restore Bot</button>`
+                : `<button type="button" class="btn ghost bot-archive-btn" data-action="archive-bot-from-modal" data-bot-id="${escAttr(b.id)}" data-from-pod-bots="${opts.fromPodBots ? "1" : "0"}">Archive Bot</button>`
+              : ""
+          }
           <button type="submit" class="btn primary">${isNew ? "Create Bot" : "Save Changes"}</button>
         </div>
       </div>
@@ -9324,9 +9545,9 @@ function applyUnlockedPodState(podId, res) {
 
       // If this Pod was the one being viewed (an unlocked bot, or the locked-Pod
       // lock screen), restore a bot selection and remount the decrypted thread.
-      if ((!selectedBot() || state.selectedLockedPodId === podId) && pNow.bots.length > 0) {
+      if ((!selectedBot() || state.selectedLockedPodId === podId) && activePodBots(pNow).length > 0) {
         const savedId = storageGet("ratchet.selectedBotId");
-        const pick = (savedId && pNow.bots.find((b) => b.id === savedId)) || pNow.bots[0];
+        const pick = (savedId && activePodBots(pNow).find((b) => b.id === savedId)) || activePodBots(pNow)[0];
         state.selectedLockedPodId = null;
         state.selectedBotId = pick.id;
         persistSelectedBot();
@@ -9960,7 +10181,7 @@ async function downloadWorkspacePlain(pod) {
     a.download = filename;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    toast("Workspace exported (.7z)", "ok");
+    toast("Pod backup exported (.7z)", "ok");
   } catch (e) {
     toast(e.message || String(e), "error");
   }
@@ -10006,8 +10227,8 @@ async function openExportEncryptedWorkspaceModal(pod) {
   const vaultReady = Boolean(keyring && keyring.vault_initialized && keyring.public_key_b64);
 
   const intro = vaultReady
-    ? `Encrypt <b>${esc(previewBaseName)}</b> in your browser using WebAuthn PRF. The resulting <b>.7z.fido</b> archive can be decrypted with any of your enrolled FIDO2 security keys (including backup keys added later) or your Offline Recovery Key.`
-    : `Encrypt <b>${esc(previewBaseName)}</b> in your browser using WebAuthn PRF (<code>hmac-secret</code>). The resulting <b>.7z.fido</b> archive is bound to the single FIDO2 key you touch now.`;
+    ? `Encrypt the backup of <b>${esc(previewBaseName)}</b> in your browser using WebAuthn PRF. The resulting <b>.7z.fido</b> Pod backup contains <code>/workspace</code> files, every active &amp; archived bot, their full configuration, and all chat histories. It can be decrypted with any of your enrolled FIDO2 security keys (including backup keys added later) or your Offline Recovery Key.`
+    : `Encrypt the backup of <b>${esc(previewBaseName)}</b> in your browser using WebAuthn PRF (<code>hmac-secret</code>). The resulting <b>.7z.fido</b> Pod backup contains <code>/workspace</code> files, every active &amp; archived bot, their full configuration, and all chat histories, and is bound to the single FIDO2 key you touch now.`;
 
   const body = `
     <div class="muted small" style="margin-bottom:14px">
@@ -10028,7 +10249,7 @@ async function openExportEncryptedWorkspaceModal(pod) {
       </div>
     </div>`;
 
-  openModal("🔒 Export Encrypted Workspace (.7z.fido)", body, {
+  openModal("🔒 Export Pod Archive (.7z.fido)", body, {
     onMount: (root) => {
       const btn = root.querySelector("#fido7z-export-touch");
       const statusEl = root.querySelector("#fido7z-export-status");
@@ -10653,16 +10874,16 @@ async function refreshPods() {
     return;
   }
   if (!state.selectedBotId || !selectedBot()) {
-    const allBots = state.pods.flatMap((p) => p.bots || []);
+    const activeBots = state.pods.flatMap((p) => activePodBots(p));
     const savedId = storageGet("ratchet.selectedBotId");
-    const savedBot = savedId ? allBots.find((b) => b.id === savedId) : null;
+    const savedBot = savedId ? activeBots.find((b) => b.id === savedId) : null;
     const pick =
       savedBot ||
-      allBots.find((b) => {
+      activeBots.find((b) => {
         const s = botStateOf(b).state || b.state;
         return s && s !== "sleeping";
       }) ||
-      allBots[0];
+      activeBots[0];
     if (pick) {
       state.selectedBotId = pick.id;
       state.selectedLockedPodId = null;
@@ -10959,17 +11180,64 @@ async function deletePod(id) {
     toast(e.message, "error");
   }
 }
-async function deleteBot(id) {
-  if (!confirm("Delete this bot and its thread?")) return;
+async function setBotArchived(botId, archived, opts = {}) {
+  const bot = findBot(botId);
+  if (!bot) return;
+  let updated = null;
   try {
-    await api(`/api/bots/${id}`, { method: "DELETE" });
+    updated = await api(`/api/bots/${encodeURIComponent(botId)}/archive`, {
+      method: "POST",
+      body: { archived: Boolean(archived) },
+    });
+  } catch (e) {
+    toast(e.message, "error");
+    return;
+  }
+  if (updated && typeof updated === "object") Object.assign(bot, updated);
+  if (!updated || updated.archived === undefined) bot.archived = Boolean(archived);
+  const podId = (updated && updated.pod_id) || bot.pod_id || "";
+  if (archived) {
+    deselectArchivedOrRemovedBot(botId, podId);
+    toast("Bot archived", "ok");
+  } else {
+    if (!selectedBot()) selectBot(botId);
+    else {
+      renderSidebar();
+      renderHeader();
+    }
+    toast("Bot restored to Active Bots", "ok");
+  }
+  if (opts.fromModal) {
+    if (opts.returnToPodBots && podId) {
+      const p = state.pods.find((x) => x.id === podId);
+      if (p) openPodModal(p, { initialTab: "bots" });
+      else closeModal();
+    } else {
+      closeModal();
+    }
+  } else {
+    renderSidebar();
+    renderHeader();
+    refreshOpenPodBotsPane();
+  }
+}
+
+async function deleteBot(id) {
+  const bot = findBot(id);
+  const label = (bot && (bot.display_name || bot.name)) || "this bot";
+  if (!confirm(`Permanently delete archived bot "${label}" and its entire chat history? This cannot be undone.`)) return;
+  const pod = findPodForBot(id);
+  const paneWasOpen = Boolean($("#pod-bots-pane"));
+  try {
+    await api(`/api/bots/${encodeURIComponent(id)}`, { method: "DELETE" });
     toast("Bot deleted", "ok");
-    closeModal();
+    if (pod && Array.isArray(pod.bots)) pod.bots = pod.bots.filter((b) => b.id !== id);
     if (state.selectedBotId === id) {
       state.selectedBotId = null;
       state.mountedBotId = null;
     }
     state.streams.delete(id);
+    state.threads.delete(id);
     state.lastReadSeqByBot.delete(id);
     state.unreadCountByBot.delete(id);
     persistLastReadSeqByBot();
@@ -10980,7 +11248,9 @@ async function deleteBot(id) {
       state.composerDrafts.delete(id);
       persistComposerDrafts();
     }
+    if (!paneWasOpen) closeModal();
     await refreshPods();
+    if (paneWasOpen) refreshOpenPodBotsPane();
   } catch (e) {
     toast(e.message, "error");
   }
@@ -14436,6 +14706,9 @@ function handleSSEEvent(data) {
     case "bot_updated":
       handleBotUpdated(ev);
       break;
+    case "bot_deleted":
+      handleBotDeleted(ev);
+      break;
     case "pod_vm_status":
       handlePodVMStatus(ev);
       break;
@@ -14659,7 +14932,7 @@ function handleBotUpdated(ev) {
   if (!botId) return;
   const bot = findBot(botId);
   if (!bot) return;
-  for (const key of ["tts_enabled", "tts_voice", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq", "active_schedule_count"]) {
+  for (const key of ["tts_enabled", "tts_voice", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq", "active_schedule_count", "archived"]) {
     if (payload[key] !== undefined) bot[key] = payload[key];
   }
   renderSidebar();
@@ -14676,6 +14949,26 @@ function handleBotUpdated(ev) {
       updateThreadTimeline(sel, pod, { scroll: "keep" });
     }
   }
+  if (bot.archived) deselectArchivedOrRemovedBot(botId, bot.pod_id || (ev.payload && ev.payload.pod_id));
+  refreshOpenPodBotsPane();
+}
+
+function handleBotDeleted(ev) {
+  const botId = ev.bot_id || (ev.payload && ev.payload.id);
+  if (!botId) return;
+  const pod = findPodForBot(botId);
+  const podId = (ev.payload && ev.payload.pod_id) || (pod && pod.id) || "";
+  if (pod && Array.isArray(pod.bots)) pod.bots = pod.bots.filter((b) => b.id !== botId);
+  state.threads.delete(botId);
+  state.lastReadSeqByBot.delete(botId);
+  persistLastReadSeqByBot();
+  if (state.composerDrafts.has(botId)) {
+    state.composerDrafts.delete(botId);
+    persistComposerDrafts();
+  }
+  deselectArchivedOrRemovedBot(botId, podId);
+  renderSidebar();
+  refreshOpenPodBotsPane();
 }
 
 function handlePodVMStatus(ev) {
@@ -14871,7 +15164,7 @@ document.addEventListener("click", (e) => {
       if (!pod) break;
       const selPod = selectedPod();
       if (!selPod || selPod.id !== podId) {
-        const bot = (pod.bots || [])[0];
+        const bot = activePodBots(pod)[0];
         if (bot) selectBot(bot.id);
       }
       setWorkspaceView("terminal", { force: true });
@@ -15163,6 +15456,10 @@ document.addEventListener("click", (e) => {
       if (el.dataset.botId) void generateBotGoldeneyeTexture(el.dataset.botId);
       break;
     }
+    case "align-bot-ge-texture": {
+      if (el.dataset.botId) void alignBotGoldeneyeTexture(el.dataset.botId);
+      break;
+    }
     case "randomize-ratchet-avatar": {
       const form = $('#modal-root form[data-form="bot"]');
       if (!form) break;
@@ -15346,6 +15643,28 @@ document.addEventListener("click", (e) => {
       if (b) openBotModal(b, b.pod_id);
       break;
     }
+    case "pod-bot-open-settings": {
+      const b = findBot(el.dataset.botId);
+      if (b) openBotModal(b, el.dataset.podId || b.pod_id, { fromPodBots: true });
+      break;
+    }
+    case "back-to-pod-bots": {
+      const p = state.pods.find((x) => x.id === el.dataset.podId);
+      if (p) openPodModal(p, { initialTab: "bots" });
+      break;
+    }
+    case "set-bot-archived":
+      void setBotArchived(el.dataset.botId, el.dataset.archived === "1");
+      break;
+    case "archive-bot-from-modal":
+      void setBotArchived(el.dataset.botId, true, { fromModal: true, returnToPodBots: el.dataset.fromPodBots === "1" });
+      break;
+    case "unarchive-bot-from-modal":
+      void setBotArchived(el.dataset.botId, false, { fromModal: true, returnToPodBots: el.dataset.fromPodBots === "1" });
+      break;
+    case "delete-archived-bot":
+      void deleteBot(el.dataset.botId);
+      break;
     case "schedules":
     case "open-active-schedules": {
       void openActiveSchedulesModal(el.dataset.botId);

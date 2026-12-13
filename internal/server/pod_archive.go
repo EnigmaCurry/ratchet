@@ -1,0 +1,517 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
+	"github.com/google/uuid"
+)
+
+// podArchiveManifestVersion is the on-disk schema version of the Pod archive
+// manifest embedded at /workspace/.ratchet-pod-archive.json inside the .7z
+// stream (and therefore inside the WebAuthn-wrapped .7z.fido stream too).
+const podArchiveManifestVersion = 1
+
+// podArchiveManifestPath is the canonical workspace path of the manifest file.
+const podArchiveManifestPath = "/workspace/.ratchet-pod-archive.json"
+
+// podArchiveManifest is the versioned Pod metadata & chat-history manifest packed
+// into Pod backup archives so BOTH unencrypted .7z AND WebAuthn-encrypted .7z.fido
+// backups round-trip Pod configuration, bots, messages, checkpoints, schedules,
+// cached memory, and spilled blob/media files.
+type podArchiveManifest struct {
+	Version     int                   `json:"version"`
+	ExportedAt  time.Time             `json:"exported_at"`
+	SourcePodID string                `json:"source_pod_id"`
+	Pod         podArchivePodMeta     `json:"pod"`
+	Bots        []podArchiveBotBundle `json:"bots"`
+	Blobs       map[string]string     `json:"blobs,omitempty"`
+	Media       map[string][]byte     `json:"media,omitempty"`
+}
+
+// podArchivePodMeta carries the subset of Pod settings preserved by a backup.
+type podArchivePodMeta struct {
+	Name            string            `json:"name"`
+	Env             map[string]string `json:"env,omitempty"`
+	DisabledSkills  []string          `json:"disabled_skills,omitempty"`
+	CPULimit        float64           `json:"cpu_percent"`
+	MemoryLimitMB   int64             `json:"memory_mb"`
+	AutoLockSeconds int               `json:"auto_lock_seconds"`
+}
+
+// podArchiveBotBundle is the full config + chat history of one bot.
+type podArchiveBotBundle struct {
+	Bot                model.Bot          `json:"bot"`
+	Messages           []model.Message    `json:"messages"`
+	Checkpoints        []model.Checkpoint `json:"checkpoints"`
+	ActiveCheckpointID string             `json:"active_checkpoint_id,omitempty"`
+	Schedules          []model.Schedule   `json:"schedules"`
+	CachedMemory       string             `json:"cached_memory,omitempty"`
+}
+
+// podArchiveDEK returns the Pod's 32-byte DEK when encrypted (ErrPodLocked while
+// locked); a nil, non-encrypted result means "plaintext".
+func (s *Server) podArchiveDEK(pod model.Pod) ([]byte, error) {
+	if !pod.Encrypted {
+		return nil, nil
+	}
+	if s.deps.Vault == nil {
+		return nil, model.ErrPodLocked
+	}
+	dek, ok := s.deps.Vault.PeekPodDEK(pod.ID)
+	if !ok || len(dek) != 32 {
+		vault.ZeroBytes(dek)
+		return nil, model.ErrPodLocked
+	}
+	return dek, nil
+}
+
+// buildPodArchiveManifest assembles and JSON-marshals the Pod archive manifest.
+// Blobs/media are best-effort (skipped when the DEK is unavailable or a file
+// cannot be read) so a locked/partial Pod still exports its workspace + config.
+func (s *Server) buildPodArchiveManifest(ctx context.Context, pod model.Pod) ([]byte, error) {
+	m := podArchiveManifest{
+		Version:     podArchiveManifestVersion,
+		ExportedAt:  time.Now().UTC(),
+		SourcePodID: pod.ID,
+		Pod: podArchivePodMeta{
+			Name:            pod.Slug,
+			Env:             pod.Env,
+			DisabledSkills:  pod.DisabledSkills,
+			CPULimit:        pod.CPULimit,
+			MemoryLimitMB:   pod.MemoryLimitMB,
+			AutoLockSeconds: pod.AutoLockSeconds,
+		},
+		Blobs: map[string]string{},
+		Media: map[string][]byte{},
+	}
+
+	dek, err := s.podArchiveDEK(pod)
+	if err != nil {
+		dek = nil
+	}
+	defer vault.ZeroBytes(dek)
+
+	if bots, err := s.deps.Store.ListBotsByPod(ctx, pod.ID); err == nil {
+		for _, b := range bots {
+			bundle := podArchiveBotBundle{Bot: b, ActiveCheckpointID: b.ActiveCheckpointID}
+			if msgs, err := s.collectAllMessages(ctx, b.ID); err == nil {
+				bundle.Messages = msgs
+			}
+			if cps, err := s.deps.Store.ListCheckpoints(ctx, b.ID); err == nil {
+				bundle.Checkpoints = cps
+			}
+			if scs, err := s.deps.Store.ListSchedulesByBot(ctx, b.ID); err == nil {
+				bundle.Schedules = scs
+			}
+			if mem, err := s.deps.Store.GetCachedMemory(ctx, b.ID); err == nil {
+				bundle.CachedMemory = mem
+			}
+			m.Bots = append(m.Bots, bundle)
+		}
+	}
+
+	if blobs, err := s.collectPodBlobs(pod, dek); err == nil {
+		m.Blobs = blobs
+	}
+	if media, err := s.collectPodMedia(pod, dek); err == nil {
+		m.Media = media
+	}
+
+	return json.Marshal(m)
+}
+
+// collectAllMessages returns a bot's full message history in ascending Seq order.
+func (s *Server) collectAllMessages(ctx context.Context, botID string) ([]model.Message, error) {
+	var out []model.Message
+	start := int64(1)
+	for {
+		page, err := s.deps.Store.ListMessagesRange(ctx, botID, start, 500)
+		if err != nil {
+			return out, err
+		}
+		if len(page) == 0 {
+			break
+		}
+		out = append(out, page...)
+		if len(page) < 500 {
+			break
+		}
+		start = page[len(page)-1].Seq + 1
+	}
+	return out, nil
+}
+
+// collectPodBlobs reads and decrypts all spilled blob files for a Pod.
+func (s *Server) collectPodBlobs(pod model.Pod, dek []byte) (map[string]string, error) {
+	out := map[string]string{}
+	if s.deps.Cfg.BlobsDir == "" {
+		return out, nil
+	}
+	dir := filepath.Join(s.deps.Cfg.BlobsDir, pod.ID)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return out, nil
+		}
+		return out, err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		if pod.Encrypted && dek != nil {
+			dec, err := vault.OpenPodBytes(dek, pod.ID, "blob:"+strings.TrimSuffix(e.Name(), ".txt"), data)
+			if err != nil {
+				continue
+			}
+			data = dec
+		}
+		out[e.Name()] = string(data)
+	}
+	return out, nil
+}
+
+// collectPodMedia reads and decrypts all media files for a Pod.
+func (s *Server) collectPodMedia(pod model.Pod, dek []byte) (map[string][]byte, error) {
+	out := map[string][]byte{}
+	if s.deps.Cfg.DataDir == "" {
+		return out, nil
+	}
+	dir := filepath.Join(s.deps.Cfg.DataDir, "media", pod.ID)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return out, nil
+		}
+		return out, err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		if pod.Encrypted && dek != nil {
+			dec, err := vault.OpenPodBytes(dek, pod.ID, "media:"+e.Name(), data)
+			if err != nil {
+				continue
+			}
+			data = dec
+		}
+		out[e.Name()] = append([]byte(nil), data...)
+	}
+	return out, nil
+}
+
+// safeArchiveName reports whether a manifest file key is a plain basename (no
+// path separators, no traversal).
+func safeArchiveName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	return !strings.ContainsAny(name, `/\`)
+}
+
+// restorePodBlobs writes (and seals, for encrypted Pods) spilled blob files.
+func (s *Server) restorePodBlobs(pod model.Pod, dek []byte, blobs map[string]string) error {
+	if len(blobs) == 0 || s.deps.Cfg.BlobsDir == "" {
+		return nil
+	}
+	dir := filepath.Join(s.deps.Cfg.BlobsDir, pod.ID)
+	fileMode := os.FileMode(0o644)
+	if pod.Encrypted {
+		fileMode = 0o600
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for name, content := range blobs {
+		if !safeArchiveName(name) {
+			continue
+		}
+		data := []byte(content)
+		if pod.Encrypted && dek != nil {
+			sealed, err := vault.SealPodBytes(dek, pod.ID, "blob:"+strings.TrimSuffix(name, ".txt"), data)
+			if err != nil {
+				return err
+			}
+			data = sealed
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, fileMode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// restorePodMedia writes (and seals, for encrypted Pods) media files.
+func (s *Server) restorePodMedia(pod model.Pod, dek []byte, media map[string][]byte) error {
+	if len(media) == 0 || s.deps.Cfg.DataDir == "" {
+		return nil
+	}
+	dir := filepath.Join(s.deps.Cfg.DataDir, "media", pod.ID)
+	fileMode := os.FileMode(0o644)
+	dirMode := os.FileMode(0o755)
+	if pod.Encrypted {
+		fileMode = 0o600
+		dirMode = 0o700
+	}
+	if err := os.MkdirAll(dir, dirMode); err != nil {
+		return err
+	}
+	for name, raw := range media {
+		if !safeArchiveName(name) {
+			continue
+		}
+		data := raw
+		if pod.Encrypted && dek != nil {
+			sealed, err := vault.SealPodBytes(dek, pod.ID, "media:"+name, data)
+			if err != nil {
+				return err
+			}
+			data = sealed
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, fileMode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rewritePodArchiveSource rewrites references to the source Pod ID inside
+// avatar configs, message content, and checkpoint summaries so a restored Pod's
+// asset URLs point at its own ID.
+func (s *Server) rewritePodArchiveSource(m *podArchiveManifest, pod model.Pod) {
+	if m.SourcePodID == "" || m.SourcePodID == pod.ID {
+		return
+	}
+	rewrite := func(v *string) {
+		*v = strings.ReplaceAll(*v, "/api/pods/"+m.SourcePodID+"/", "/api/pods/"+pod.ID+"/")
+		*v = strings.ReplaceAll(*v, "pods/"+m.SourcePodID+"/", "pods/"+pod.ID+"/")
+	}
+	for i := range m.Bots {
+		b := &m.Bots[i]
+		av := b.Bot.AvatarConfig
+		rewrite(&av)
+		b.Bot.AvatarConfig = av
+		for j := range b.Messages {
+			c := b.Messages[j].Content
+			rewrite(&c)
+			b.Messages[j].Content = c
+		}
+		for j := range b.Checkpoints {
+			sm := b.Checkpoints[j].SummaryMarkdown
+			rewrite(&sm)
+			b.Checkpoints[j].SummaryMarkdown = sm
+		}
+	}
+}
+
+// restorePodArchiveFromWorkspace reads the manifest (if any) from a freshly
+// imported Pod workspace, immediately unlinks it, and restores the Pod. The
+// second return value reports whether a manifest file existed. A missing file is
+// treated as a legacy workspace-only archive (no error).
+func (s *Server) restorePodArchiveFromWorkspace(ctx context.Context, pod model.Pod) (restoredBots []string, manifestPresent bool, err error) {
+	raw, rerr := s.deps.Sandbox.ReadFileBytes(ctx, pod, podArchiveManifestPath, 256<<20)
+	if rerr != nil {
+		return nil, false, nil
+	}
+	manifestPresent = true
+	// Unlink immediately so the manifest never lingers in live /workspace.
+	_, _ = s.deps.Sandbox.RunBash(ctx, model.BashRequest{Pod: pod, Command: "rm -f " + podArchiveManifestPath, Cwd: "/workspace"})
+
+	var m podArchiveManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, true, fmt.Errorf("invalid pod archive manifest: %w", err)
+	}
+	restored, err := s.restorePodArchive(ctx, pod, m)
+	if err != nil {
+		return nil, true, err
+	}
+	return restored, true, nil
+}
+
+// restorePodArchive restores Pod settings, blobs, media, and the full bot roster.
+func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArchiveManifest) ([]string, error) {
+	s.rewritePodArchiveSource(&m, pod)
+
+	// 1. Restore Pod settings (merge only into empty fields).
+	if len(pod.Env) == 0 && len(m.Pod.Env) > 0 {
+		pod.Env = m.Pod.Env
+	}
+	if len(pod.DisabledSkills) == 0 && len(m.Pod.DisabledSkills) > 0 {
+		pod.DisabledSkills = m.Pod.DisabledSkills
+	}
+	if pod.CPULimit == 0 && m.Pod.CPULimit > 0 {
+		pod.CPULimit = m.Pod.CPULimit
+	}
+	if pod.MemoryLimitMB == 0 && m.Pod.MemoryLimitMB > 0 {
+		pod.MemoryLimitMB = m.Pod.MemoryLimitMB
+	}
+	if _, err := s.deps.Store.UpdatePod(ctx, pod); err != nil {
+		return nil, err
+	}
+
+	// 2. Restore blobs & media with the exact SealPodBytes AAD used at rest.
+	dek, err := s.podArchiveDEK(pod)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+	if err := s.restorePodBlobs(pod, dek, m.Blobs); err != nil {
+		return nil, err
+	}
+	if err := s.restorePodMedia(pod, dek, m.Media); err != nil {
+		return nil, err
+	}
+
+	restoredBots := []string{}
+
+	// 3. Placeholder bot cleanup: on a fresh Pod restore, drop empty bots (e.g.
+	// the auto-created default assistant) so the archive's roster is exact.
+	if len(m.Bots) > 0 {
+		if existingBots, lerr := s.deps.Store.ListBotsByPod(ctx, pod.ID); lerr == nil {
+			for _, eb := range existingBots {
+				if msgs, merr := s.deps.Store.ListMessages(ctx, eb.ID, 0, 1); merr == nil && len(msgs) == 0 {
+					_ = s.deps.Store.DeleteBot(ctx, eb.ID)
+				}
+			}
+		}
+	}
+
+	// 4. Restore each bot in SortOrder order.
+	for _, bundle := range m.Bots {
+		name := bundle.Bot.Name
+		if name == "" {
+			continue
+		}
+		// Deduplicate the slug when a non-empty bot with this name already exists.
+		if _, err := s.deps.Store.GetBotByPodAndName(ctx, pod.ID, name); err == nil {
+			base := name
+			for i := 2; ; i++ {
+				candidate := fmt.Sprintf("%s-restored-%d", base, i)
+				if _, err := s.deps.Store.GetBotByPodAndName(ctx, pod.ID, candidate); err != nil {
+					name = candidate
+					break
+				}
+			}
+		}
+
+		newBot := model.Bot{
+			ID:              uuid.NewString(),
+			PodID:           pod.ID,
+			Name:            name,
+			DisplayName:     bundle.Bot.DisplayName,
+			Description:     bundle.Bot.Description,
+			SystemPrompt:    bundle.Bot.SystemPrompt,
+			Model:           bundle.Bot.Model,
+			VisionModel:     bundle.Bot.VisionModel,
+			ReasoningEffort: bundle.Bot.ReasoningEffort,
+			Temperature:     bundle.Bot.Temperature,
+			TTSEnabled:      bundle.Bot.TTSEnabled,
+			TTSVoice:        bundle.Bot.TTSVoice,
+			AvatarHead:      bundle.Bot.AvatarHead,
+			AvatarConfig:    bundle.Bot.AvatarConfig,
+			ContextWindow:   bundle.Bot.ContextWindow,
+			DefaultCwd:      bundle.Bot.DefaultCwd,
+			Env:             bundle.Bot.Env,
+			DisabledSkills:  bundle.Bot.DisabledSkills,
+			State:           model.BotStateSleeping,
+			CurrentActivity: "",
+			SortOrder:       bundle.Bot.SortOrder,
+			Archived:        bundle.Bot.Archived,
+		}
+		created, err := s.deps.Store.CreateBot(ctx, newBot)
+		if err != nil {
+			return nil, err
+		}
+
+		seqMap := map[int64]int64{}
+		for _, msg := range bundle.Messages {
+			m := msg
+			m.Seq = 0
+			m.BotID = created.ID
+			m.PodID = pod.ID
+			appended, err := s.deps.Store.AppendMessage(ctx, m)
+			if err != nil {
+				return nil, err
+			}
+			seqMap[msg.Seq] = appended.Seq
+		}
+
+		for _, cp := range bundle.Checkpoints {
+			covered := remapSeq(seqMap, cp.CoveredThroughSeq)
+			saved, err := s.deps.Store.CreateCheckpoint(ctx, model.Checkpoint{
+				ID:                uuid.NewString(),
+				BotID:             created.ID,
+				CoveredThroughSeq: covered,
+				SummaryMarkdown:   cp.SummaryMarkdown,
+				TokenEstimate:     cp.TokenEstimate,
+				CreatedAt:         cp.CreatedAt,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if cp.ID == bundle.ActiveCheckpointID {
+				_ = s.deps.Store.SetBotActiveCheckpoint(ctx, created.ID, saved.ID)
+			}
+		}
+
+		for _, sc := range bundle.Schedules {
+			if _, err := s.deps.Store.CreateSchedule(ctx, model.Schedule{
+				ID:        uuid.NewString(),
+				BotID:     created.ID,
+				Kind:      sc.Kind,
+				Spec:      sc.Spec,
+				Prompt:    sc.Prompt,
+				NextRunAt: sc.NextRunAt,
+				Enabled:   sc.Enabled,
+				CreatedAt: sc.CreatedAt,
+			}); err != nil {
+				return nil, err
+			}
+		}
+
+		if bundle.CachedMemory != "" {
+			_ = s.deps.Store.SaveCachedMemory(ctx, created.ID, bundle.CachedMemory)
+		}
+
+		restoredBots = append(restoredBots, name)
+	}
+
+	return restoredBots, nil
+}
+
+// remapSeq maps an old message seq to its replayed seq, falling back to the
+// nearest covered old seq (0 when nothing maps).
+func remapSeq(seqMap map[int64]int64, oldSeq int64) int64 {
+	if v, ok := seqMap[oldSeq]; ok {
+		return v
+	}
+	var bestOld int64 = -1
+	var bestNew int64
+	for old, newSeq := range seqMap {
+		if old <= oldSeq && old > bestOld {
+			bestOld = old
+			bestNew = newSeq
+		}
+	}
+	if bestOld < 0 {
+		return 0
+	}
+	return bestNew
+}

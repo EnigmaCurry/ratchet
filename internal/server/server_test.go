@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net"
@@ -33,6 +34,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/store"
@@ -447,6 +449,8 @@ type fakeSandbox struct {
 	uploadedFiles map[string][]byte // keyed by pod.ID + ":" + path, captured by WriteWorkspaceFile
 	uploadErr     error
 
+	workspaceFiles map[string][]byte // keyed by full path, used by export/import round-trips
+
 	topStatus   model.PodVMStatus
 	topErr      error
 	killErr     error
@@ -481,11 +485,19 @@ type renameReq struct {
 }
 
 func newFakeSandbox() *fakeSandbox {
-	return &fakeSandbox{bytes: map[string][]byte{}, written: map[string][]byte{}, dirs: map[string]bool{"/workspace": true}, uploadedFiles: map[string][]byte{}}
+	return &fakeSandbox{bytes: map[string][]byte{}, written: map[string][]byte{}, dirs: map[string]bool{"/workspace": true}, uploadedFiles: map[string][]byte{}, workspaceFiles: map[string][]byte{}}
 }
 
 func (f *fakeSandbox) EnsurePodResources(context.Context, model.Pod) error { return nil }
-func (f *fakeSandbox) RunBash(context.Context, model.BashRequest) (model.BashResult, error) {
+func (f *fakeSandbox) RunBash(_ context.Context, req model.BashRequest) (model.BashResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	// Best-effort emulate the manifest unlink command used by import/export.
+	if strings.Contains(req.Command, ".ratchet-pod-archive.json") && strings.Contains(req.Command, "rm -f") {
+		delete(f.bytes, "/workspace/.ratchet-pod-archive.json")
+		delete(f.workspaceFiles, "/workspace/.ratchet-pod-archive.json")
+		delete(f.uploadedFiles, req.Pod.ID+":"+"/workspace/.ratchet-pod-archive.json")
+	}
 	return model.BashResult{}, nil
 }
 func (f *fakeSandbox) ManageProcess(context.Context, model.Pod, string, string, int) (string, error) {
@@ -605,7 +617,15 @@ func (f *fakeSandbox) ExportWorkspace7z(_ context.Context, _ model.Pod, dst io.W
 	if f.exportErr != nil {
 		return f.exportErr
 	}
-	if _, err := dst.Write(f.exportBytes); err != nil {
+	data := f.exportBytes
+	if data == nil && len(f.workspaceFiles) > 0 {
+		b, err := json.Marshal(f.workspaceFiles)
+		if err != nil {
+			return err
+		}
+		data = b
+	}
+	if _, err := dst.Write(data); err != nil {
 		return err
 	}
 	return nil
@@ -624,6 +644,15 @@ func (f *fakeSandbox) ImportWorkspace7z(_ context.Context, pod model.Pod, src io
 		f.importedBytes = map[string][]byte{}
 	}
 	f.importedBytes[pod.ID] = data
+	// Round-trip: decode a serialized workspace-files map back into the fake's
+	// in-memory filesystem so ReadFileBytes can serve the restored manifest.
+	var m map[string][]byte
+	if err := json.Unmarshal(data, &m); err == nil {
+		for p, b := range m {
+			f.workspaceFiles[p] = append([]byte(nil), b...)
+			f.bytes[p] = append([]byte(nil), b...)
+		}
+	}
 	return nil
 }
 func (f *fakeSandbox) WriteWorkspaceFile(_ context.Context, pod model.Pod, path string, src io.Reader) (int64, error) {
@@ -644,6 +673,10 @@ func (f *fakeSandbox) WriteWorkspaceFile(_ context.Context, pod model.Pod, path 
 		f.uploadedFiles = map[string][]byte{}
 	}
 	f.uploadedFiles[pod.ID+":"+path] = append([]byte(nil), data...)
+	if f.workspaceFiles == nil {
+		f.workspaceFiles = map[string][]byte{}
+	}
+	f.workspaceFiles[path] = append([]byte(nil), data...)
 	return int64(len(data)), nil
 }
 func (f *fakeSandbox) WriteFileBytesIfActive(_ context.Context, _ model.Pod, path string, data []byte) (bool, error) {
@@ -1344,6 +1377,19 @@ func TestDeleteLastBotSleepsPodVM(t *testing.T) {
 		UIHandler:       ui.Handler(),
 	})
 	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+	archive := func(botID string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/bots/"+botID+"/archive", strings.NewReader(`{"archived":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		authHdr(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("archive %s expected 200, got %d: %s", botID, rec.Code, rec.Body.String())
+		}
+	}
+	archive(b1.ID)
+	archive(b2.ID)
 
 	// Deleting the first bot while b2 remains must NOT reset/sleep the Pod VM.
 	req := httptest.NewRequest(http.MethodDelete, "/api/bots/"+b1.ID, nil)
@@ -5107,6 +5153,125 @@ func TestBotGoldeneyeAvatarConfigAndGenerateTextureEndpoint(t *testing.T) {
 	}
 }
 
+func TestBotGoldeneyeAlignTextureAndGenerateAlignment(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "art2", DisplayName: "Art2", CreatedBy: "ryan@rymcg.tech"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "sculptor", DisplayName: "Sculptor", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	// A real, decodable face-pelt PNG so alignment succeeds.
+	templatePNG, err := imagegen.RenderGoldeneyeUVTemplatePNG(1024)
+	if err != nil {
+		t.Fatalf("RenderGoldeneyeUVTemplatePNG: %v", err)
+	}
+
+	sb := newFakeSandbox()
+	sb.bytes["/workspace/textures/source.png"] = templatePNG
+	fig := &fakeImageGen{result: model.ImageGenResult{Data: templatePNG, MIME: "image/png"}}
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		ImageGen:        fig,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if err := st.UpsertUserSettings(ctx, model.UserSettings{User: "ryan@rymcg.tech", ImageBaseURL: "http://img:8080/v1", ImageAPIKey: "sk-test"}); err != nil {
+		t.Fatalf("UpsertUserSettings: %v", err)
+	}
+
+	// 1. POST /api/bots/{botID}/avatar/align-texture with an explicit path.
+	rec := do(http.MethodPost, "/api/bots/"+bot.ID+"/avatar/align-texture", `{"path":"/workspace/textures/source.png"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST align-texture: %d %s", rec.Code, rec.Body.String())
+	}
+	var alignResp struct {
+		Bot              model.Bot `json:"bot"`
+		Path             string    `json:"path"`
+		TextureURL       string    `json:"texture_url"`
+		AlignMethod      string    `json:"align_method"`
+		DetectedEyeColor string    `json:"detected_eye_color"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &alignResp); err != nil {
+		t.Fatalf("decode align-texture: %v", err)
+	}
+	if alignResp.Bot.AvatarHead != model.AvatarHeadGoldeneye {
+		t.Fatalf("avatar_head = %q, want goldeneye", alignResp.Bot.AvatarHead)
+	}
+	if !strings.Contains(alignResp.TextureURL, "goldeneye-texture.png") {
+		t.Fatalf("texture_url = %q", alignResp.TextureURL)
+	}
+	if alignResp.AlignMethod == "" || alignResp.DetectedEyeColor == "" {
+		t.Fatalf("align metadata missing: method=%q eye=%q", alignResp.AlignMethod, alignResp.DetectedEyeColor)
+	}
+	wantPath := "/workspace/bots/sculptor/goldeneye-texture.png"
+	if got := sb.uploadedFiles[pod.ID+":"+wantPath]; len(got) == 0 {
+		t.Fatalf("aligned texture not written")
+	} else if _, err := png.Decode(bytes.NewReader(got)); err != nil {
+		t.Fatalf("aligned texture is not a valid PNG: %v", err)
+	}
+
+	// 2. POST generate-texture with no template_data_url: default Go reference
+	// template is populated and InputFidelity: "high" is passed.
+	rec = do(http.MethodPost, "/api/bots/"+bot.ID+"/avatar/generate-texture", `{"prompt":"a blue-skinned alien","shape":"oval"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST generate-texture: %d %s", rec.Code, rec.Body.String())
+	}
+	if fig.lastReq.InputFidelity != "high" {
+		t.Fatalf("InputFidelity = %q, want high", fig.lastReq.InputFidelity)
+	}
+	if len(fig.lastReq.ReferenceImage) == 0 {
+		t.Fatalf("ReferenceImage empty; want default Go template")
+	}
+	if _, err := png.Decode(bytes.NewReader(fig.lastReq.ReferenceImage)); err != nil {
+		t.Fatalf("default ReferenceImage is not a valid PNG: %v", err)
+	}
+	var genResp struct {
+		AlignMethod      string `json:"align_method"`
+		DetectedEyeColor string `json:"detected_eye_color"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &genResp); err != nil {
+		t.Fatalf("decode generate-texture: %v", err)
+	}
+	if genResp.AlignMethod == "" || genResp.DetectedEyeColor == "" {
+		t.Fatalf("generate-texture align metadata missing: method=%q eye=%q", genResp.AlignMethod, genResp.DetectedEyeColor)
+	}
+	if got := sb.uploadedFiles[pod.ID+":"+wantPath]; len(got) == 0 {
+		t.Fatalf("aligned generated texture not written")
+	} else if _, err := png.Decode(bytes.NewReader(got)); err != nil {
+		t.Fatalf("aligned generated texture is not a valid PNG: %v", err)
+	}
+}
+
 // fakeHub is a minimal model.EventBroadcaster for route tests.
 type fakeHub struct {
 	mu   sync.Mutex
@@ -5488,5 +5653,388 @@ func TestCreateBotAvatarThemeAndLargeConfig(t *testing.T) {
 	})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("oversized avatar_config expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestArchiveBotEndpointAndTwoStepDelete(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	fa := &fakeActor{st: st}
+	sb := newFakeSandbox()
+	hub := &fakeHub{}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Actor:           fa,
+		Hub:             hub,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		authHdr(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "arch-pod", DisplayName: "Arch"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(context.Background(), model.Bot{PodID: pod.ID, Name: "worker", DisplayName: "Worker", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	bot2, err := st.CreateBot(context.Background(), model.Bot{PodID: pod.ID, Name: "worker2", DisplayName: "Worker 2", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot bot2: %v", err)
+	}
+	if _, err := st.CreateSchedule(context.Background(), model.Schedule{
+		BotID: bot.ID, Kind: "once", Spec: "60", Prompt: "hi",
+		NextRunAt: time.Now().Add(time.Hour), Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+
+	// 1. Archive -> 200, archived true, ActiveScheduleCount drops to 0.
+	rec := do(http.MethodPost, "/api/bots/"+bot.ID+"/archive", `{"archived":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("archive expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var archived model.Bot
+	if err := json.Unmarshal(rec.Body.Bytes(), &archived); err != nil {
+		t.Fatalf("decode archived bot: %v", err)
+	}
+	if !archived.Archived {
+		t.Fatalf("archived bot not marked archived")
+	}
+	if archived.ActiveScheduleCount != 0 {
+		t.Fatalf("archived ActiveScheduleCount = %d, want 0", archived.ActiveScheduleCount)
+	}
+	got, _ := st.GetBot(context.Background(), bot.ID)
+	if got.State != model.BotStateSleeping {
+		t.Fatalf("archived bot state = %q, want sleeping", got.State)
+	}
+
+	// 2. POST /messages on archived bot -> 409.
+	rec = do(http.MethodPost, "/api/bots/"+bot.ID+"/messages", `{"content":"hi"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("messages on archived bot expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. DELETE unarchived bot -> 409.
+	rec = do(http.MethodDelete, "/api/bots/"+bot2.ID, "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("delete unarchived expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. archived:false restores the bot (and its active schedule count).
+	rec = do(http.MethodPost, "/api/bots/"+bot.ID+"/archive", `{"archived":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unarchive expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	got, _ = st.GetBot(context.Background(), bot.ID)
+	if got.Archived {
+		t.Fatalf("bot should be unarchived")
+	}
+	if got.ActiveScheduleCount != 1 {
+		t.Fatalf("unarchived ActiveScheduleCount = %d, want 1", got.ActiveScheduleCount)
+	}
+
+	// 5. Partial reorder with an archived bot present succeeds.
+	rec = do(http.MethodPost, "/api/bots/"+bot.ID+"/archive", `{"archived":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("re-archive expected 200, got %d", rec.Code)
+	}
+	rec = do(http.MethodPut, "/api/pods/"+pod.ID+"/bots/order", `{"bot_ids":["`+bot2.ID+`"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reorder with archived bot expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. DELETE archived bot -> 204 + bot_deleted SSE.
+	rec = do(http.MethodDelete, "/api/bots/"+bot.ID, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete archived expected 204, got %d: %s", rec.Code, rec.Body.String())
+	}
+	foundDeleted := false
+	for _, ev := range hub.events() {
+		if ev.Type == "bot_deleted" && ev.BotID == bot.ID {
+			foundDeleted = true
+		}
+	}
+	if !foundDeleted {
+		t.Fatalf("expected bot_deleted SSE for %s", bot.ID)
+	}
+
+	// 7. DELETE the pod removes both the archived-remaining and active bots.
+	if err := st.DeletePod(context.Background(), pod.ID); err != nil {
+		t.Fatalf("DeletePod: %v", err)
+	}
+	if _, err := st.GetBot(context.Background(), bot2.ID); err != store.ErrNotFound {
+		t.Fatalf("active bot survived pod delete: %v", err)
+	}
+}
+
+func TestPodArchiveFullExportAndImportRoundTrip(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{
+		AuthUserHeader:       "X-Forwarded-User",
+		DataDir:              filepath.Join(tmp, "data"),
+		BlobsDir:             filepath.Join(tmp, "blobs"),
+		MaxBotHops:           12,
+		LLMDefaultModel:      "llm-default",
+		DefaultContextTokens: 4096,
+	}
+	sb := newFakeSandbox()
+	fa := &fakeActor{st: st}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Actor:           fa,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		authHdr(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	ctx := context.Background()
+
+	// --- Source Pod A with a customized active bot + archived bot -------------
+	podA, err := st.CreatePod(ctx, model.Pod{
+		Slug: "srca", DisplayName: "Source A",
+		Env:            map[string]string{"PODK": "PODV"},
+		DisabledSkills: []string{"web_fetch"},
+	})
+	if err != nil {
+		t.Fatalf("CreatePod A: %v", err)
+	}
+	avA := `{"texture":"/api/pods/` + podA.ID + `/workspace/raw?path=%2Fworkspace%2Fbots%2Fcustom%2Ftex.png","shape":"oval"}`
+	botA1, err := st.CreateBot(ctx, model.Bot{
+		PodID: podA.ID, Name: "custom", DisplayName: "Custom", SortOrder: 1,
+		SystemPrompt: "you are custom", Model: "m1", AvatarHead: model.AvatarHeadGoldeneye,
+		AvatarConfig: avA, Env: map[string]string{"K": "V"},
+		ContextWindow: 8000, DefaultCwd: "/workspace/bots/custom", TTSEnabled: true, TTSVoice: "nova",
+		State: model.BotStateSleeping,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot custom: %v", err)
+	}
+	if _, err := st.CreateBot(ctx, model.Bot{
+		PodID: podA.ID, Name: "archivedbot", DisplayName: "Archived", SortOrder: 2, Archived: true, State: model.BotStateSleeping,
+	}); err != nil {
+		t.Fatalf("CreateBot archived: %v", err)
+	}
+
+	// Chronological chat history with explicit timestamps.
+	base := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
+	for i, content := range []string{"first", "second", "third"} {
+		if _, err := st.AppendMessage(ctx, model.Message{
+			BotID: botA1.ID, PodID: podA.ID, Role: "user", EventType: model.EventUserMessage,
+			Content: content, CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatalf("AppendMessage: %v", err)
+		}
+	}
+	cp, err := st.CreateCheckpoint(ctx, model.Checkpoint{
+		BotID: botA1.ID, CoveredThroughSeq: 2, SummaryMarkdown: "## summary", TokenEstimate: 10,
+	})
+	if err != nil {
+		t.Fatalf("CreateCheckpoint: %v", err)
+	}
+	if err := st.SetBotActiveCheckpoint(ctx, botA1.ID, cp.ID); err != nil {
+		t.Fatalf("SetBotActiveCheckpoint: %v", err)
+	}
+	if _, err := st.CreateSchedule(ctx, model.Schedule{
+		BotID: botA1.ID, Kind: "cron", Spec: "0 * * * *", Prompt: "tick",
+		NextRunAt: base.Add(24 * time.Hour), Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+	if err := st.SaveCachedMemory(ctx, botA1.ID, "pinned memory"); err != nil {
+		t.Fatalf("SaveCachedMemory: %v", err)
+	}
+	// Media + spilled blob on disk (unencrypted).
+	_ = os.MkdirAll(filepath.Join(cfg.DataDir, "media", podA.ID), 0o755)
+	_ = os.WriteFile(filepath.Join(cfg.DataDir, "media", podA.ID, "pic.png"), []byte("PNGDATA"), 0o644)
+	_ = os.MkdirAll(filepath.Join(cfg.BlobsDir, podA.ID), 0o755)
+	_ = os.WriteFile(filepath.Join(cfg.BlobsDir, podA.ID, "b1.txt"), []byte("spilled text"), 0o644)
+
+	// --- Export Pod A ---------------------------------------------------------
+	rec := do(http.MethodGet, "/api/pods/"+podA.ID+"/workspace/export", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export A expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	archiveBytes := append([]byte(nil), rec.Body.Bytes()...)
+	// Manifest must not linger in live /workspace after export.
+	sb.mu.Lock()
+	_, manifestAfterExport := sb.workspaceFiles["/workspace/.ratchet-pod-archive.json"]
+	sb.mu.Unlock()
+	if manifestAfterExport {
+		t.Fatalf("manifest lingered in workspace after export")
+	}
+
+	// --- Create fresh Pod B with an auto-created empty placeholder bot ---------
+	podB, err := st.CreatePod(ctx, model.Pod{Slug: "dstb", DisplayName: "Dest B"})
+	if err != nil {
+		t.Fatalf("CreatePod B: %v", err)
+	}
+	placeholder, err := st.CreateBot(ctx, model.Bot{PodID: podB.ID, Name: "assistant", DisplayName: "Assistant", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot placeholder: %v", err)
+	}
+
+	// --- Import archive into Pod B --------------------------------------------
+	rec = do(http.MethodPost, "/api/pods/"+podB.ID+"/workspace/import", string(archiveBytes))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import B expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var importResp struct {
+		RestoredBots   []string `json:"restored_bots"`
+		DiscoveredBots []string `json:"discovered_bots"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &importResp); err != nil {
+		t.Fatalf("decode import response: %v", err)
+	}
+	if len(importResp.RestoredBots) != 2 {
+		t.Fatalf("restored_bots = %v, want 2", importResp.RestoredBots)
+	}
+
+	// Manifest unlinked after import.
+	sb.mu.Lock()
+	_, manifestAfterImport := sb.bytes["/workspace/.ratchet-pod-archive.json"]
+	sb.mu.Unlock()
+	if manifestAfterImport {
+		t.Fatalf("manifest lingered in workspace after import")
+	}
+
+	// Placeholder assistant bot was replaced; the archive's exact roster remains.
+	bots, err := st.ListBotsByPod(ctx, podB.ID)
+	if err != nil {
+		t.Fatalf("ListBotsByPod B: %v", err)
+	}
+	if len(bots) != 2 {
+		t.Fatalf("pod B bot count = %d, want 2: %+v", len(bots), bots)
+	}
+	var custom, archived *model.Bot
+	for i := range bots {
+		if bots[i].Name == "custom" {
+			custom = &bots[i]
+		}
+		if bots[i].Name == "archivedbot" {
+			archived = &bots[i]
+		}
+		if bots[i].ID == placeholder.ID {
+			t.Fatalf("placeholder assistant bot was not replaced")
+		}
+	}
+	if custom == nil || archived == nil {
+		t.Fatalf("restored bots missing: %+v", bots)
+	}
+	if custom.Archived || !archived.Archived {
+		t.Fatalf("archived flags wrong: custom=%v archived=%v", custom.Archived, archived.Archived)
+	}
+	if custom.SortOrder != 1 || archived.SortOrder != 2 {
+		t.Fatalf("sort_order wrong: custom=%d archived=%d", custom.SortOrder, archived.SortOrder)
+	}
+	if custom.SystemPrompt != "you are custom" || custom.Env["K"] != "V" || custom.TTSVoice != "nova" {
+		t.Fatalf("custom bot config lost: %+v", custom)
+	}
+	wantAv := `{"texture":"/api/pods/` + podB.ID + `/workspace/raw?path=%2Fworkspace%2Fbots%2Fcustom%2Ftex.png","shape":"oval"}`
+	if !strings.Contains(custom.AvatarConfig, "/api/pods/"+podB.ID+"/workspace/raw") || !strings.Contains(custom.AvatarConfig, "shape") {
+		t.Fatalf("avatar config not rewritten to pod B: %s", custom.AvatarConfig)
+	}
+	if strings.Contains(custom.AvatarConfig, podA.ID) {
+		t.Fatalf("avatar config still references source pod: %s (want %s)", custom.AvatarConfig, wantAv)
+	}
+
+	// Message history restored in order with preserved timestamps.
+	msgs, err := st.ListMessagesRange(ctx, custom.ID, 1, 100)
+	if err != nil {
+		t.Fatalf("ListMessagesRange: %v", err)
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("message count = %d, want 3", len(msgs))
+	}
+	if msgs[0].Content != "first" || msgs[1].Content != "second" || msgs[2].Content != "third" {
+		t.Fatalf("message order/content wrong: %+v", msgs)
+	}
+	if !msgs[0].CreatedAt.Equal(base) {
+		t.Fatalf("message timestamp not preserved: %v != %v", msgs[0].CreatedAt, base)
+	}
+
+	// Active checkpoint restored and remapped.
+	if custom.ActiveCheckpointID == "" {
+		t.Fatalf("active checkpoint not restored")
+	}
+	restoredCP, err := st.GetCheckpoint(ctx, custom.ActiveCheckpointID)
+	if err != nil {
+		t.Fatalf("GetCheckpoint: %v", err)
+	}
+	if restoredCP.CoveredThroughSeq != msgs[1].Seq {
+		t.Fatalf("checkpoint covered_through_seq = %d, want %d (second replayed message)", restoredCP.CoveredThroughSeq, msgs[1].Seq)
+	}
+
+	// Schedule restored.
+	scs, err := st.ListSchedulesByBot(ctx, custom.ID)
+	if err != nil {
+		t.Fatalf("ListSchedulesByBot: %v", err)
+	}
+	if len(scs) != 1 || scs[0].Prompt != "tick" {
+		t.Fatalf("schedule not restored: %+v", scs)
+	}
+
+	// Cached memory restored.
+	if mem, _ := st.GetCachedMemory(ctx, custom.ID); mem != "pinned memory" {
+		t.Fatalf("cached memory = %q, want %q", mem, "pinned memory")
+	}
+
+	// Media + blob restored on disk under pod B.
+	if got, _ := os.ReadFile(filepath.Join(cfg.DataDir, "media", podB.ID, "pic.png")); string(got) != "PNGDATA" {
+		t.Fatalf("media not restored: %q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(cfg.BlobsDir, podB.ID, "b1.txt")); string(got) != "spilled text" {
+		t.Fatalf("blob not restored: %q", got)
 	}
 }

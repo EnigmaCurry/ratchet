@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
@@ -2004,5 +2006,54 @@ loop:
 	}
 	if !sawBotUpdated {
 		t.Fatal("expected bot_updated SSE event from configure_avatar")
+	}
+}
+
+func TestConfigureAvatarAutoAlignTexture(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := model.Pod{ID: "pod-1", Slug: "p1", DisplayName: "p1", CreatedBy: "user@example.com"}
+	if _, err := env.store.CreatePod(ctx, pod); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot := env.addBot("bot-1", "pod-1", "worker")
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "chain-1", hop: 0}
+
+	// A real, decodable face-pelt source texture.
+	srcPNG, err := imagegen.RenderGoldeneyeUVTemplatePNG(1024)
+	if err != nil {
+		t.Fatalf("RenderGoldeneyeUVTemplatePNG: %v", err)
+	}
+	env.sandbox.writtenFiles["/workspace/textures/raw.png"] = string(srcPNG)
+
+	if _, err := env.engine.toolConfigureAvatar(tc, map[string]any{
+		"action":             "update",
+		"avatar_head":        "goldeneye",
+		"texture_path":       "/workspace/textures/raw.png",
+		"auto_align_texture": true,
+	}); err != nil {
+		t.Fatalf("configure_avatar auto_align: %v", err)
+	}
+
+	got, err := env.store.GetBot(ctx, "bot-1")
+	if err != nil {
+		t.Fatalf("GetBot: %v", err)
+	}
+	if got.AvatarHead != model.AvatarHeadGoldeneye {
+		t.Fatalf("avatar_head = %q, want goldeneye", got.AvatarHead)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(got.AvatarConfig), &cfg); err != nil {
+		t.Fatalf("avatar_config invalid: %v", err)
+	}
+	tex, _ := cfg["texture"].(string)
+	if !strings.Contains(tex, "goldeneye-texture.png") {
+		t.Fatalf("texture = %v, want goldeneye-texture.png URL", tex)
+	}
+	written := env.sandbox.writtenFiles["/workspace/bots/worker/goldeneye-texture.png"]
+	if written == "" {
+		t.Fatal("aligned texture was not written")
+	}
+	if _, err := png.Decode(strings.NewReader(written)); err != nil {
+		t.Fatalf("aligned texture is not a valid PNG: %v", err)
 	}
 }

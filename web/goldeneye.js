@@ -1840,6 +1840,21 @@ export function paintGoldeneyePreset(presetId = "agent", size = 1024, useCache =
     ctx.restore();
   }
 
+  // 12. Bare-neck guard for the canonical AI template. GOLDENEYE_UV_V1's neck
+  // termination ring lives at v = 0.80..1.00; keep that entire band 100%
+  // continuous bare skin — no collar, hem, dark border, or seam — so the
+  // browser-supplied template_data_url never hints a collar to /v1/images/edits.
+  if (id === "template") {
+    const neckTop = py(0.80);
+    const neckFeather = ctx.createLinearGradient(0, py(0.76), 0, neckTop);
+    neckFeather.addColorStop(0, rgbaStr(spec.skinBase, 0));
+    neckFeather.addColorStop(1, rgbaStr(spec.skinBase, 1));
+    ctx.fillStyle = neckFeather;
+    ctx.fillRect(0, py(0.76), S, neckTop - py(0.76));
+    ctx.fillStyle = spec.skinBase;
+    ctx.fillRect(0, neckTop, S, S - neckTop);
+  }
+
   if (useCache) presetCanvasCache.set(cacheKey, canvas);
   return canvas;
 }
@@ -2438,6 +2453,7 @@ export class GoldeneyeSharedRenderer {
 
     // Texture cache keyed by (sourceKey + "@" + texResolution + "@" + nearest)
     this.texEntries = new Map();
+    this.maxTexEntries = 48;
     this.downsampleCanvas = null;
     this.initGL();
   }
@@ -2511,6 +2527,7 @@ export class GoldeneyeSharedRenderer {
     const res = [64, 128, 256, 1024].includes(texResolution) ? texResolution : 1024;
 
     let key = "";
+    let urlKey = "";
     let readySource = null;
 
     if (!source) {
@@ -2523,6 +2540,7 @@ export class GoldeneyeSharedRenderer {
         readySource = paintGoldeneyePreset(source, 1024, true);
       } else {
         key = `url:${source}`;
+        urlKey = key;
         const existing = this.texEntries.get(key);
         if (existing && existing.loadedImage) {
           readySource = existing.loadedImage;
@@ -2588,7 +2606,37 @@ export class GoldeneyeSharedRenderer {
       entry.filter = filter;
     }
 
+    // A freshly regenerated/aligned texture arrives under a new `?t=…` URL.
+    // It was looked up above under its own key (miss -> async load started
+    // immediately, procedural preset shown for a frame). Bound the cache now so
+    // long regenerate/align sessions cannot accumulate WebGL textures forever.
+    this.pruneTextureCache(gpuKey, urlKey);
+
     return entry.glTex;
+  }
+
+  // Evict the oldest URL-backed cache records and release their GL textures once
+  // the cache grows past maxTexEntries. Presets/DOM sources and the keys active
+  // in this frame are never touched; in-flight image records are kept until they
+  // settle so the loader is not duplicated.
+  pruneTextureCache(activeGpuKey, activeUrlKey) {
+    const max = Number(this.maxTexEntries) > 0 ? Number(this.maxTexEntries) : 48;
+    if (this.texEntries.size <= max) return;
+    const gl = this.gl;
+    for (const [key, entry] of this.texEntries) {
+      if (this.texEntries.size <= max) break;
+      if (!key.startsWith("url:")) continue;
+      if (key === activeGpuKey || key === activeUrlKey) continue;
+      if (entry && entry.loading) continue;
+      this.texEntries.delete(key);
+      if (entry && entry.glTex && gl) {
+        // Deleting a currently-bound texture is legal (freed on unbind), but
+        // clear the unit first so no later draw samples a zombie handle.
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.deleteTexture(entry.glTex);
+        entry.glTex = null;
+      }
+    }
   }
 
   startAsyncImageLoad(cacheKey, url) {

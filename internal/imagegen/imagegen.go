@@ -104,10 +104,26 @@ func (c *Client) Generate(ctx context.Context, req model.ImageGenRequest) (model
 		return c.generate(ctx, baseURL, apiKey, modelName, size, req)
 	}
 	res, err := c.edit(ctx, baseURL, apiKey, modelName, size, req)
-	if err != nil && isEditFallbackError(err) {
-		// An OpenAI-compatible server or model that only supports
-		// /images/generations: retry once without the reference image.
-		return c.generate(ctx, baseURL, apiKey, modelName, size, req)
+	if err != nil {
+		// A server or model that does not understand the `input_fidelity`
+		// multipart field (e.g. an OpenAI-compatible shim predating it):
+		// retry /images/edits once without the field before falling back.
+		if se, ok := err.(*httpStatusError); ok && se.status == http.StatusBadRequest &&
+			strings.Contains(strings.ToLower(se.message), "input_fidelity") &&
+			strings.TrimSpace(req.InputFidelity) != "" {
+			retryReq := req
+			retryReq.InputFidelity = ""
+			res, err = c.edit(ctx, baseURL, apiKey, modelName, size, retryReq)
+			if err != nil && isEditFallbackError(err) {
+				return c.generate(ctx, baseURL, apiKey, modelName, size, req)
+			}
+			return res, err
+		}
+		if isEditFallbackError(err) {
+			// An OpenAI-compatible server or model that only supports
+			// /images/generations: retry once without the reference image.
+			return c.generate(ctx, baseURL, apiKey, modelName, size, req)
+		}
 	}
 	return res, err
 }
@@ -148,6 +164,9 @@ func (c *Client) edit(ctx context.Context, baseURL, apiKey, modelName, size stri
 	_ = mw.WriteField("size", size)
 	if q := strings.TrimSpace(req.Quality); q != "" {
 		_ = mw.WriteField("quality", q)
+	}
+	if fid := strings.TrimSpace(req.InputFidelity); fid != "" && (fid != "high" || supportsHighInputFidelity(modelName)) {
+		_ = mw.WriteField("input_fidelity", fid)
 	}
 	if strings.HasPrefix(strings.ToLower(modelName), "dall-e-") {
 		_ = mw.WriteField("response_format", "b64_json")
@@ -314,7 +333,19 @@ type httpStatusError struct {
 func (e *httpStatusError) Error() string { return e.message }
 
 func isGenerationOnlyModel(modelName string) bool {
-	return strings.EqualFold(strings.TrimSpace(modelName), "dall-e-3")
+	return strings.EqualFold(strings.TrimSpace(modelName), "dall-e-3") ||
+		strings.EqualFold(strings.TrimSpace(modelName), "dall-e-2")
+}
+
+// supportsHighInputFidelity reports whether a model accepts the GPT-image
+// `input_fidelity` multipart field on /images/edits. gpt-image-1-mini and
+// dall-e-* do not support it.
+func supportsHighInputFidelity(modelName string) bool {
+	base := strings.ToLower(strings.TrimSpace(modelName))
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	return base == "gpt-image-1" || base == "gpt-image-1.5" || strings.HasPrefix(base, "gpt-image-1.5-")
 }
 
 func isEditFallbackError(err error) bool {
@@ -327,6 +358,11 @@ func isEditFallbackError(err error) bool {
 			low := strings.ToLower(se.message)
 			if strings.Contains(low, "images/edits") || strings.Contains(low, "not supported for edit") {
 				return true
+			}
+			for _, kw := range []string{"must have transparency", "invalid input image", "mask"} {
+				if strings.Contains(low, kw) {
+					return true
+				}
 			}
 		}
 	}

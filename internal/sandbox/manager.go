@@ -1711,10 +1711,11 @@ fi
 mkdir -p /workspace/.ratchet
 find /workspace/.ratchet -maxdepth 1 -name 'export-*.7z' -mmin +60 -delete 2>/dev/null || true
 tmp="/workspace/.ratchet/export-$$.7z"
-trap 'rm -f "$tmp"' EXIT INT TERM
+trap 'rm -f "$tmp" /workspace/.ratchet-pod-archive.json' EXIT INT TERM
 cd /workspace
 rc=0
 "$SEVENZ" a -t7z -mx=5 -snl -bd -bb0 -y "$tmp" . -x'!.ratchet' -xr'!*.ratchet-tmp-*' >/dev/null 2>&1 || rc=$?
+rm -f /workspace/.ratchet-pod-archive.json 2>/dev/null || true
 if [ "$rc" -gt 1 ] || [ ! -s "$tmp" ]; then
   echo "7z archive creation failed (exit $rc)" >&2
   exit 46

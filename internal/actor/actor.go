@@ -768,7 +768,7 @@ func (e *Engine) BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot mod
 		siblings, _ := e.deps.Store.ListBotsByPod(ctx, pod.ID)
 		roster := make([]string, 0, len(siblings))
 		for _, sib := range siblings {
-			if sib.ID == bot.ID {
+			if sib.ID == bot.ID || sib.Archived {
 				continue
 			}
 			desc := strings.TrimSpace(sib.Description)

@@ -206,6 +206,7 @@ type Bot struct {
 	CurrentActivity     string            `json:"current_activity,omitempty"`
 	StateSeq            uint64            `json:"state_seq,omitempty"`
 	SortOrder           int               `json:"sort_order"`
+	Archived            bool              `json:"archived"`
 	ActiveScheduleCount int               `json:"active_schedule_count"`
 	CreatedAt           time.Time         `json:"created_at"`
 }

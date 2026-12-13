@@ -98,6 +98,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	// reply, never be silently reset to sleeping.
 	if bots, err := e.deps.Store.ListAllBots(ctx); err == nil {
 		for _, b := range bots {
+			if b.Archived {
+				continue
+			}
 			switch b.State {
 			case model.BotStateThinking, model.BotStateRunningTool, model.BotStateCompacting:
 				next := model.BotStateSleeping
@@ -114,6 +117,9 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	if ids, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err == nil {
 		for _, id := range ids {
+			if b, berr := e.deps.Store.GetBot(ctx, id); berr == nil && b.Archived {
+				continue
+			}
 			e.wake(id)
 		}
 	}
@@ -331,6 +337,9 @@ func (e *Engine) WakePendingForPod(ctx context.Context, podID string) {
 		return
 	}
 	for _, b := range bots {
+		if b.Archived {
+			continue
+		}
 		if containsString(pending, b.ID) {
 			e.wake(b.ID)
 		}

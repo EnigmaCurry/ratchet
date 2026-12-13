@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/google/uuid"
 	"github.com/robfig/cron/v3"
@@ -106,30 +107,31 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"apply_to_my_avatar":   boolProp("When true (with goldeneye_uv_texture=true), automatically switches this bot's avatar_head to 'goldeneye' and sets its texture to the generated /workspace image!"),
 		}, "prompt")),
 		toolDef("configure_avatar", "Inspect or customize your own visual shader avatar on the user's TV display and sidebar badge. Supports switching between 'ratchet' (vector-CRT robot with selectable color themes, custom hex colors, head/torso morph shapes, built-in tech chest icons, or a custom SVG chest emblem you design), 'goldeneye' (3D low-poly character head with presets, face shapes, eye colors, and AI-painted GOLDENEYE_UV_V1 textures), and 'cyber' (pixel wireframe head).", objSchema(map[string]any{
-			"action":           strEnumProp("Get current avatar settings & catalog, or update your avatar (default update).", []string{"get", "update"}),
-			"avatar_head":      strEnumProp("Active avatar shader head.", []string{"ratchet", "goldeneye", "cyber"}),
-			"ratchet_theme":    strEnumProp("Ratchet phosphor color theme ('random' picks a random theme).", []string{"classic", "amber-crt", "outrun", "cobalt", "crimson", "emerald-gold", "ultraviolet", "monochrome", "random"}),
-			"primary_color":    strProp("Optional Ratchet primary chassis beam hex color (#RRGGBB), or 'clear' to use theme default."),
-			"secondary_color":  strProp("Optional Ratchet secondary trim beam hex color (#RRGGBB), or 'clear'."),
-			"accent_color":     strProp("Optional Ratchet accent/chest/title beam hex color (#RRGGBB), or 'clear'."),
-			"highlight_color":  strProp("Optional Ratchet eye & spark highlight hex color (#RRGGBB), or 'clear'."),
-			"head_shape":       strEnumProp("Ratchet 3D head morph preset.", []string{"standard", "warden", "titan", "scout", "visor", "savant"}),
-			"torso_shape":      strEnumProp("Ratchet torso & shoulder frame preset.", []string{"standard", "heavy", "sleek", "compact"}),
-			"head_width":       numProp("Optional fine Ratchet head width multiplier (0.65 to 1.45; 0 leaves unchanged)."),
-			"head_height":      numProp("Optional fine Ratchet head height multiplier (0.65 to 1.45; 0 leaves unchanged)."),
-			"jaw_width":        numProp("Optional fine Ratchet jaw width multiplier (0.65 to 1.45; 0 leaves unchanged)."),
-			"eye_scale":        numProp("Optional fine Ratchet eye scale multiplier (0.65 to 1.45; 0 leaves unchanged)."),
-			"crown_scale":      numProp("Optional fine Ratchet crown gear scale multiplier (0.65 to 1.45; 0 leaves unchanged)."),
-			"shoulder_width":   numProp("Optional fine Ratchet shoulder width multiplier (0.65 to 1.45; 0 leaves unchanged)."),
-			"chest_style":      strEnumProp("Ratchet chest plate style.", []string{"dispatch", "reactor", "waveform", "circuit", "icon", "svg", "none"}),
-			"chest_icon":       strEnumProp("Built-in Simple-Icons / tech emblem slug for Ratchet chest plate (sets chest_style='icon').", model.RatchetChestIcons),
-			"chest_svg":        strProp("Custom SVG markup (<svg viewBox='0 0 100 100'>...</svg>) to render as glowing phosphor vector beams on Ratchet's chest plate (sets chest_style='svg'). Keep vector paths clean and <= 24 KB."),
-			"chest_svg_path":   strProp("Path to an .svg file in /workspace (e.g. /workspace/bots/mybot/emblem.svg) to load and apply onto Ratchet's chest plate."),
-			"title":            strProp("Optional custom bottom wireframe nameplate text for Ratchet (pass 'reset' to use your display name)."),
-			"goldeneye_preset": strEnumProp("Goldeneye base character preset.", []string{"agent", "veteran", "scientist", "operative", "diplomat", "template"}),
-			"goldeneye_shape":  strEnumProp("Goldeneye 3D skull morph shape.", []string{"square", "oval", "long", "round"}),
-			"eye_color":        strProp("Goldeneye iris hex color (#RRGGBB)."),
-			"texture_path":     strProp("Path in /workspace to a 1024x1024 PNG/JPEG/WebP GOLDENEYE_UV_V1 texture atlas for Goldeneye (or 'clear' to reset to procedural preset)."),
+			"action":             strEnumProp("Get current avatar settings & catalog, or update your avatar (default update).", []string{"get", "update"}),
+			"avatar_head":        strEnumProp("Active avatar shader head.", []string{"ratchet", "goldeneye", "cyber"}),
+			"ratchet_theme":      strEnumProp("Ratchet phosphor color theme ('random' picks a random theme).", []string{"classic", "amber-crt", "outrun", "cobalt", "crimson", "emerald-gold", "ultraviolet", "monochrome", "random"}),
+			"primary_color":      strProp("Optional Ratchet primary chassis beam hex color (#RRGGBB), or 'clear' to use theme default."),
+			"secondary_color":    strProp("Optional Ratchet secondary trim beam hex color (#RRGGBB), or 'clear'."),
+			"accent_color":       strProp("Optional Ratchet accent/chest/title beam hex color (#RRGGBB), or 'clear'."),
+			"highlight_color":    strProp("Optional Ratchet eye & spark highlight hex color (#RRGGBB), or 'clear'."),
+			"head_shape":         strEnumProp("Ratchet 3D head morph preset.", []string{"standard", "warden", "titan", "scout", "visor", "savant"}),
+			"torso_shape":        strEnumProp("Ratchet torso & shoulder frame preset.", []string{"standard", "heavy", "sleek", "compact"}),
+			"head_width":         numProp("Optional fine Ratchet head width multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"head_height":        numProp("Optional fine Ratchet head height multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"jaw_width":          numProp("Optional fine Ratchet jaw width multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"eye_scale":          numProp("Optional fine Ratchet eye scale multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"crown_scale":        numProp("Optional fine Ratchet crown gear scale multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"shoulder_width":     numProp("Optional fine Ratchet shoulder width multiplier (0.65 to 1.45; 0 leaves unchanged)."),
+			"chest_style":        strEnumProp("Ratchet chest plate style.", []string{"dispatch", "reactor", "waveform", "circuit", "icon", "svg", "none"}),
+			"chest_icon":         strEnumProp("Built-in Simple-Icons / tech emblem slug for Ratchet chest plate (sets chest_style='icon').", model.RatchetChestIcons),
+			"chest_svg":          strProp("Custom SVG markup (<svg viewBox='0 0 100 100'>...</svg>) to render as glowing phosphor vector beams on Ratchet's chest plate (sets chest_style='svg'). Keep vector paths clean and <= 24 KB."),
+			"chest_svg_path":     strProp("Path to an .svg file in /workspace (e.g. /workspace/bots/mybot/emblem.svg) to load and apply onto Ratchet's chest plate."),
+			"title":              strProp("Optional custom bottom wireframe nameplate text for Ratchet (pass 'reset' to use your display name)."),
+			"goldeneye_preset":   strEnumProp("Goldeneye base character preset.", []string{"agent", "veteran", "scientist", "operative", "diplomat", "template"}),
+			"goldeneye_shape":    strEnumProp("Goldeneye 3D skull morph shape.", []string{"square", "oval", "long", "round"}),
+			"eye_color":          strProp("Goldeneye iris hex color (#RRGGBB)."),
+			"texture_path":       strProp("Path in /workspace to a 1024x1024 PNG/JPEG/WebP GOLDENEYE_UV_V1 texture atlas for Goldeneye (or 'clear' to reset to procedural preset)."),
+			"auto_align_texture": boolProp("When true with goldeneye texture_path (or existing Goldeneye custom texture), automatically detects facial landmarks, strips any clothing/collar, and warps the image to GOLDENEYE_UV_V1."),
 		}, "action")),
 		toolDef("manage_process", "List, read logs of, or kill background processes in this Pod.", objSchema(map[string]any{
 			"action":     strEnumProp("Operation to perform.", []string{"list", "logs", "kill"}),
@@ -533,9 +535,16 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 		size = "1024x1024"
 	}
 	finalPrompt := prompt
+	inputFidelity := ""
 	if goldeneye {
 		size = "1024x1024"
 		finalPrompt = model.GoldeneyeUVPrompt(prompt)
+		if len(refImage) == 0 {
+			refImage, _ = imagegen.RenderGoldeneyeUVTemplatePNG(1024)
+			refName = "template.png"
+			refMIME = "image/png"
+		}
+		inputFidelity = "high"
 	}
 
 	res, err := e.deps.ImageGen.Generate(tc.ctx, model.ImageGenRequest{
@@ -547,6 +556,7 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 		ReferenceImage: refImage,
 		ReferenceName:  refName,
 		ReferenceMIME:  refMIME,
+		InputFidelity:  inputFidelity,
 	})
 	if err != nil {
 		return "", err
@@ -554,20 +564,42 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 	if len(res.Data) == 0 {
 		return "", fmt.Errorf("image generation returned empty data")
 	}
-	if _, err := e.deps.Sandbox.WriteWorkspaceFile(tc.ctx, tc.pod, cleanOut, bytes.NewReader(res.Data)); err != nil {
+
+	// Automatically align a Goldeneye texture onto GOLDENEYE_UV_V1 (stripping
+	// any clothing/collar); fall back to the raw bytes when the result is not a
+	// decodable image (e.g. a unit-test fake returning non-image dummy bytes).
+	var aligned imagegen.GoldeneyeAlignResult
+	if goldeneye {
+		aligned, _ = imagegen.AlignGoldeneyeUVTexture(tc.ctx, res.Data, imagegen.GoldeneyeAlignOptions{OutSize: 1024})
+	}
+	writeData := res.Data
+	if goldeneye && len(aligned.PNG) > 0 {
+		writeData = aligned.PNG
+	}
+	if _, err := e.deps.Sandbox.WriteWorkspaceFile(tc.ctx, tc.pod, cleanOut, bytes.NewReader(writeData)); err != nil {
 		return "", err
 	}
 
-	msg := fmt.Sprintf("Generated image saved to %s (%s, %d bytes).", cleanOut, res.MIME, len(res.Data))
+	msg := fmt.Sprintf("Generated image saved to %s (%s, %d bytes).", cleanOut, res.MIME, len(writeData))
 
 	if applyAvatar {
 		fresh, err := e.deps.Store.GetBot(tc.ctx, tc.bot.ID)
 		if err != nil {
 			return "", err
 		}
-		cfg, err := mergeAvatarConfig(fresh.AvatarConfig, map[string]any{
-			"texture": fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(tc.pod.ID), url.QueryEscape(cleanOut), time.Now().Unix()),
-		})
+		updates := map[string]any{
+			"texture": fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(tc.pod.ID), url.QueryEscape(cleanOut), time.Now().UnixMilli()),
+		}
+		if aligned.DetectedEyeColor != "" {
+			var existing map[string]any
+			if strings.TrimSpace(fresh.AvatarConfig) != "" {
+				_ = json.Unmarshal([]byte(fresh.AvatarConfig), &existing)
+			}
+			if _, ok := existing["eyeColor"]; !ok {
+				updates["eyeColor"] = aligned.DetectedEyeColor
+			}
+		}
+		cfg, err := mergeAvatarConfig(fresh.AvatarConfig, updates)
 		if err != nil {
 			return "", err
 		}
@@ -945,6 +977,10 @@ func (e *Engine) toolSendBotMessage(tc toolCtx, args map[string]any) (string, er
 			return "", fmt.Errorf("unknown target bot %q", toBot)
 		}
 		targetBot = b
+	}
+
+	if targetBot.Archived {
+		return "", fmt.Errorf("bot %q is archived; restore it in Pod Settings -> Bots before messaging it", targetBot.Name)
 	}
 
 	privileged := false

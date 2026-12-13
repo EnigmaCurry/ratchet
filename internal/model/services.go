@@ -54,6 +54,7 @@ type ImageGenRequest struct {
 	ReferenceImage []byte // optional PNG/JPEG/WebP bytes; when non-empty uses /images/edits multipart
 	ReferenceName  string // filename for multipart (default "template.png")
 	ReferenceMIME  string // MIME for multipart (default "image/png")
+	InputFidelity  string // optional: "high" or "low" for GPT image /images/edits
 }
 
 // ImageGenResult carries a generated/edited image's raw bytes and metadata.
@@ -75,13 +76,22 @@ type ImageGenerator interface {
 // mesh UV bounds from web/goldeneye.js) so an image model produces a flat 2D
 // skin texture rather than a 3D portrait or character sheet.
 func GoldeneyeUVPrompt(prompt string) string {
-	const spec = `The output MUST be a flat unfolded 2D UV texture atlas (1024x1024 pixels, GOLDENEYE_UV_V1 continuous pelt layout, origin top-left: u in [0,1] left-to-right, v in [0,1] top-to-bottom), NOT a 3D perspective portrait or multi-view character sheet. If a reference UV template image is supplied, preserve its exact facial feature placement and unfolded pelt layout while repainting the character identity. Lay out the diffuse albedo skin/hair texture at these exact UV coordinates:
-- Outer pelt bounds: u = 0.075..0.925, v = 0.105..0.915 (extend base skin/hair color cleanly past the outer perimeter; primary vertical rear wrap seam at u = 0.075 <-> 0.925).
-- SCALP & hair crown band across the top (u = 0.085..0.915, v = 0.105..0.325; frontal hairline around v ≈ 0.250).
-- FRONT face centered (u = 0.300..0.700, v = 0.255..0.805): forehead (v = 0.255..0.365), left eyebrow (u = 0.328..0.444, v = 0.346..0.392), right eyebrow (u = 0.556..0.672, v = 0.346..0.392), left eye socket opening (u = 0.340..0.444, v = 0.420..0.470), right eye socket opening (u = 0.556..0.660, v = 0.420..0.470), nose bridge & tip (u = 0.442..0.558, v = 0.365..0.610, tip at [0.500, 0.558]), closed neutral relaxed lips (u = 0.408..0.592, upper lip v = 0.645..0.680, closed lip parting line at v = 0.680, lower lip v = 0.680..0.715), chin & jaw (u = 0.285..0.715, v = 0.680..0.805).
-- LEFT PROFILE cheek/temple/occiput (u = 0.075..0.300, v = 0.280..0.785; left ear at u = 0.155..0.255, v = 0.388..0.575) and RIGHT PROFILE (u = 0.700..0.925, v = 0.280..0.785; right ear at u = 0.745..0.845, v = 0.388..0.575).
-- NECK collar band below (u = 0.090..0.910, v = 0.785..0.915).
-Use neutral, even diffuse albedo lighting with NO harsh directional shadows or specular highlights; keep the mouth relaxed and closed along v = 0.680; and maintain seamless color continuity across the rear seam (u = 0.075 and u = 0.925).`
+	const spec = `The output MUST be a full-bleed 1024x1024 unwrapped 2D cylindrical head skin UV texture atlas (GOLDENEYE_UV_V1, origin top-left: u in [0,1] left-to-right, v in [0,1] top-to-bottom), filling the ENTIRE square edge-to-edge. It is a flat, unfolded face pelt, NOT a 3D perspective portrait, NOT a multi-view character sheet, and NOT a framed portrait bust.
+
+STRICT 1:1 UV TEMPLATE REPAINT: When a reference UV template image is supplied, lock every facial feature (hairline, eyebrows, left & right eyes, nose bridge & tip, closed lip parting seam, chin tip, left & right ears) to the EXACT same pixel positions and scale as the reference UV template image. Do NOT shift the face upward, do NOT shrink the face, and do NOT re-frame into a portrait bust.
+
+NO CLOTHING OR COLLAR: Paint ONLY bare head/neck skin, facial features, ears, and hair. ABSOLUTELY NO CLOTHING, NO COLLAR, NO JACKET, NO ARMOR, NO SHIRT, NO SHOULDERS, NO NECKLACE, AND NO DARK FRAME OR BORDER. The entire bottom 20% (v = 0.80..1.00, below the chin all the way to the bottom edge) MUST be continuous bare human neck/throat skin.
+
+Clear visual percentage layout (all percentages measured from the top edge, left-to-right):
+- Top 25% (v = 0.00..0.25): scalp & hair crown, wrapping down the far-left u < 0.16 and far-right u > 0.84 rear occiput edges to v ≈ 0.62, seamless across the left/right wrap edges.
+- 25%–36% from top (v = 0.255..0.365): forehead; eyebrows at ~36% down (u = 0.328..0.444 and 0.556..0.672).
+- ~44.5% from top (just above the horizontal midline, v = 0.420..0.470): left eye centered at u = 0.393 (0.340..0.444) and right eye centered at u = 0.607 (0.556..0.660).
+- ~56%–59% from top (v = 0.365..0.610): nose bridge, tip at (0.500, 0.558), nostrils at v = 0.585.
+- ~68% from top (two-thirds down the image, u = 0.408..0.592, v = 0.645..0.715): relaxed closed neutral lips with the horizontal lip parting seam at v = 0.680.
+- ~80% from top (v = 0.798): chin tip; 80%–100% (v = 0.80..1.00): bare continuous neck skin only.
+- Side profiles & unfolded ears: left ear centered at u = 0.202 (u = 0.155..0.255, v = 0.388..0.575) and right ear centered at u = 0.798 (u = 0.745..0.845, v = 0.388..0.575).
+
+Use even, neutral diffuse albedo lighting (no harsh directional shadows or specular glare).`
 	return spec + "\n\nCharacter appearance to paint: " + prompt
 }
 

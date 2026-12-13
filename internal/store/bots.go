@@ -9,7 +9,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, created_at`
+const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, archived, created_at`
 
 // latestReplySeqExpr derives a bot's highest "reply" message seq without
 // decrypting anything: even encrypted Pods keep role/event_type, non-empty
@@ -26,7 +26,7 @@ const latestReplySeqExpr = `COALESCE((
 
 // activeScheduleCountExpr derives a bot's number of enabled schedules without a
 // second query (single-connection DB safety).
-const activeScheduleCountExpr = `COALESCE((SELECT COUNT(*) FROM schedules s WHERE s.bot_id = bots.id AND s.enabled = 1), 0)`
+const activeScheduleCountExpr = `COALESCE((SELECT COUNT(*) FROM schedules s WHERE s.bot_id = bots.id AND s.enabled = 1 AND bots.archived = 0), 0)`
 
 // podEncryptedExpr derives a bot's Pod encrypted flag inline so a bot row can be
 // decoded without a second query (which the single-connection DB forbids while
@@ -45,12 +45,13 @@ func botSelect() string {
 func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 	var envJSON, disabledJSON string
 	var sortOrder int
+	var archivedInt int
 	var createdAt int64
 	var podEncrypted int
 	if err := sc.Scan(
 		&b.ID, &b.PodID, &b.Name, &b.DisplayName, &b.Description, &b.SystemPrompt,
 		&b.Model, &b.VisionModel, &b.ReasoningEffort, &b.Temperature, &b.TTSEnabled, &b.TTSVoice, &b.AvatarHead, &b.AvatarConfig, &b.ContextWindow, &b.DefaultCwd,
-		&envJSON, &disabledJSON, &b.ActiveCheckpointID, &b.State, &sortOrder, &createdAt,
+		&envJSON, &disabledJSON, &b.ActiveCheckpointID, &b.State, &sortOrder, &archivedInt, &createdAt,
 		&b.LatestReplySeq,
 		&b.ActiveScheduleCount,
 		&podEncrypted,
@@ -64,6 +65,7 @@ func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 	b.Env = env
 	b.DisabledSkills = unmarshalStringSlice(disabledJSON)
 	b.SortOrder = sortOrder
+	b.Archived = archivedInt != 0
 	b.CreatedAt = fromNanos(createdAt)
 	return nil
 }
@@ -123,11 +125,11 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	}
 
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		bot.ID, bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
 		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
 		envJSON, marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
-		bot.State, bot.SortOrder, toNanos(bot.CreatedAt),
+		bot.State, bot.SortOrder, boolInt(bot.Archived), toNanos(bot.CreatedAt),
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -243,11 +245,11 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, vision_model=?, reasoning_effort=?, temperature=?, tts_enabled=?, tts_voice=?, avatar_head=?, avatar_config=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=?, sort_order=? WHERE id=?`,
+		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, vision_model=?, reasoning_effort=?, temperature=?, tts_enabled=?, tts_voice=?, avatar_head=?, avatar_config=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=?, archived=?, sort_order=? WHERE id=?`,
 		bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
 		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
 		envJSON, marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
-		bot.State, bot.SortOrder, bot.ID,
+		bot.State, boolInt(bot.Archived), bot.SortOrder, bot.ID,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {

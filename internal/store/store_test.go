@@ -2100,3 +2100,89 @@ func TestBotActiveScheduleCount(t *testing.T) {
 		t.Fatalf("active_schedule_count after cancel = %d, want 0", got.ActiveScheduleCount)
 	}
 }
+
+func TestArchivedBotStoreBehavior(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	p := mustCreatePod(t, s, "arch")
+
+	// CreateBot persists the archived flag.
+	b, err := s.CreateBot(ctx, model.Bot{PodID: p.ID, Name: "worker", DisplayName: "Worker", Archived: true, State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot archived: %v", err)
+	}
+	got, err := s.GetBot(ctx, b.ID)
+	if err != nil {
+		t.Fatalf("GetBot: %v", err)
+	}
+	if !got.Archived {
+		t.Fatalf("archived bot not persisted as archived")
+	}
+
+	// An enabled schedule on an archived bot does NOT count as active.
+	if _, err := s.CreateSchedule(ctx, model.Schedule{
+		BotID: b.ID, Kind: "once", Spec: "60", Prompt: "hi",
+		NextRunAt: time.Now().Add(-time.Minute), Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+	got, _ = s.GetBot(ctx, b.ID)
+	if got.ActiveScheduleCount != 0 {
+		t.Fatalf("archived bot ActiveScheduleCount = %d, want 0", got.ActiveScheduleCount)
+	}
+
+	// ListDueSchedules skips schedules owned by archived bots.
+	due, err := s.ListDueSchedules(ctx, time.Now())
+	if err != nil {
+		t.Fatalf("ListDueSchedules: %v", err)
+	}
+	if len(due) != 0 {
+		t.Fatalf("ListDueSchedules returned %d schedules for archived bot, want 0", len(due))
+	}
+
+	// A second active bot with a due schedule still fires.
+	b2 := mustCreateBot(t, s, p.ID, "active")
+	if _, err := s.CreateSchedule(ctx, model.Schedule{
+		BotID: b2.ID, Kind: "once", Spec: "60", Prompt: "go",
+		NextRunAt: time.Now().Add(-time.Minute), Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateSchedule active: %v", err)
+	}
+	due, _ = s.ListDueSchedules(ctx, time.Now())
+	if len(due) != 1 || due[0].BotID != b2.ID {
+		t.Fatalf("active bot due schedule not returned: %+v", due)
+	}
+
+	// Partial ReorderPodBots (archived bot omitted) succeeds and appends it.
+	if err := s.ReorderPodBots(ctx, p.ID, []string{b2.ID}); err != nil {
+		t.Fatalf("ReorderPodBots with archived bot present: %v", err)
+	}
+	bots, err := s.ListBotsByPod(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("ListBotsByPod: %v", err)
+	}
+	if len(bots) != 2 || bots[0].ID != b2.ID || bots[1].ID != b.ID {
+		t.Fatalf("bot order after partial reorder = %+v", bots)
+	}
+
+	// UpdateBot preserves archived through a full-bot round-trip.
+	got.DisplayName = "Renamed"
+	upd, err := s.UpdateBot(ctx, got)
+	if err != nil {
+		t.Fatalf("UpdateBot: %v", err)
+	}
+	if !upd.Archived {
+		t.Fatalf("UpdateBot dropped archived flag")
+	}
+
+	// DeletePod removes both active & archived bots.
+	if err := s.DeletePod(ctx, p.ID); err != nil {
+		t.Fatalf("DeletePod: %v", err)
+	}
+	if _, err := s.GetBot(ctx, b.ID); err != ErrNotFound {
+		t.Fatalf("archived bot survived pod delete: %v", err)
+	}
+	if _, err := s.GetBot(ctx, b2.ID); err != ErrNotFound {
+		t.Fatalf("active bot survived pod delete: %v", err)
+	}
+}

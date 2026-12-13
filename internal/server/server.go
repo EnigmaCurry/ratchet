@@ -162,6 +162,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/bots/{botID}", s.handleGetBot)
 	authed.HandleFunc("PUT /api/bots/{botID}", s.handleUpdateBot)
 	authed.HandleFunc("POST /api/bots/{botID}/avatar/generate-texture", s.handleGenerateBotAvatarTexture)
+	authed.HandleFunc("POST /api/bots/{botID}/avatar/align-texture", s.handleAlignBotAvatarTexture)
+	authed.HandleFunc("POST /api/bots/{botID}/archive", s.handleArchiveBot)
 	authed.HandleFunc("DELETE /api/bots/{botID}", s.handleDeleteBot)
 	authed.HandleFunc("POST /api/bots/{botID}/tts", s.handleUpdateBotTTS)
 	authed.HandleFunc("GET /api/bots/{botID}/messages", s.handleGetMessages)
@@ -1552,6 +1554,7 @@ type botMutationRequest struct {
 	AvatarHeadPtr   *string            `json:"avatar_head"`
 	AvatarConfigPtr *string            `json:"avatar_config"`
 	TemperaturePtr  *float64           `json:"temperature"`
+	ArchivedPtr     *bool              `json:"archived"`
 }
 
 func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
@@ -1622,6 +1625,13 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		req.Temperature = *body.TemperaturePtr
 	}
 
+	// Preserve archived unless the request explicitly sets it, so a normal Bot
+	// Settings save never accidentally unarchives an archived bot.
+	req.Archived = existing.Archived
+	if body.ArchivedPtr != nil {
+		req.Archived = *body.ArchivedPtr
+	}
+
 	pod, perr := s.deps.Store.GetPod(r.Context(), existing.PodID)
 	if perr == nil && s.isPodLocked(pod) {
 		s.writeStoreError(w, model.ErrPodLocked)
@@ -1676,6 +1686,76 @@ func mergeAvatarConfigJSON(raw string, updates map[string]any) (string, error) {
 	return string(b), nil
 }
 
+// buildGoldeneyeAlignOptions builds the Goldeneye texture-alignment options,
+// wiring the account's image base URL/API key for the OpenAI vision pass and —
+// when an LLM vision model is configured — a FallbackVision that routes through
+// the control-plane LLM client with the numbered ruler inspection PNG.
+func (s *Server) buildGoldeneyeAlignOptions(baseURL, apiKey string) imagegen.GoldeneyeAlignOptions {
+	opts := imagegen.GoldeneyeAlignOptions{
+		OpenAIBaseURL: baseURL,
+		OpenAIAPIKey:  apiKey,
+		OutSize:       1024,
+	}
+	if s.deps.LLM != nil && strings.TrimSpace(s.deps.Cfg.LLMVisionModel) != "" {
+		visionModel := s.deps.Cfg.LLMVisionModel
+		opts.FallbackVision = func(ctx context.Context, rulerPNG []byte, prompt string) (string, error) {
+			zero := 0.0
+			resp, err := s.deps.LLM.CompleteStream(ctx, model.ChatRequest{
+				Model:       visionModel,
+				Temperature: &zero,
+				Messages: []model.ChatMessage{{
+					Role:      "user",
+					Content:   prompt,
+					ImageURLs: []string{"data:image/png;base64," + base64.StdEncoding.EncodeToString(rulerPNG)},
+				}},
+			}, func(model.StreamDelta) {})
+			if err != nil {
+				return "", err
+			}
+			return resp.Content, nil
+		}
+	}
+	return opts
+}
+
+// resolveGoldeneyeTexturePath resolves the source texture path for the
+// align-texture endpoint from an optional JSON `path` field, an
+// /api/pods/.../files URL, the bot's existing avatar_config `texture` URL, or
+// the default bot texture path — always strictly inside /workspace.
+func resolveGoldeneyeTexturePath(bot model.Bot, reqPath string) (string, error) {
+	p := strings.TrimSpace(reqPath)
+	if p == "" {
+		var cfg map[string]any
+		if strings.TrimSpace(bot.AvatarConfig) != "" {
+			_ = json.Unmarshal([]byte(bot.AvatarConfig), &cfg)
+		}
+		if tex, _ := cfg["texture"].(string); strings.TrimSpace(tex) != "" {
+			p = tex
+		}
+	}
+	if i := strings.Index(p, "?"); i >= 0 {
+		if q, err := url.ParseQuery(p[i+1:]); err == nil {
+			if qp := q.Get("path"); qp != "" {
+				p = qp
+			}
+		}
+	}
+	if p == "" {
+		p = "/workspace/bots/" + bot.Name + "/goldeneye-texture.png"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/workspace/" + p
+	}
+	clean := filepath.Clean(p)
+	if clean == "/workspace" || !strings.HasPrefix(clean, "/workspace/") {
+		return "", fmt.Errorf("texture path must be inside /workspace")
+	}
+	if clean == "/workspace/.ratchet" || strings.HasPrefix(clean, "/workspace/.ratchet/") {
+		return "", fmt.Errorf("texture path must stay inside /workspace")
+	}
+	return clean, nil
+}
+
 // handleGenerateBotAvatarTexture generates a 1024x1024 Goldeneye UV head
 // texture for a bot using the account's image-generation settings, optionally
 // repainting over the browser-supplied mesh UV template.
@@ -1727,6 +1807,10 @@ func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.R
 			refMIME = mt
 		}
 	}
+	if len(refImage) == 0 {
+		refImage, _ = imagegen.RenderGoldeneyeUVTemplatePNG(1024)
+		refMIME = "image/png"
+	}
 
 	res, err := s.deps.ImageGen.Generate(r.Context(), model.ImageGenRequest{
 		BaseURL:        baseURL,
@@ -1737,14 +1821,24 @@ func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.R
 		ReferenceImage: refImage,
 		ReferenceName:  "template.png",
 		ReferenceMIME:  refMIME,
+		InputFidelity:  "high",
 	})
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 
+	// Automatically align the generated texture onto GOLDENEYE_UV_V1; fall back
+	// to the raw generated bytes when the result is not a decodable image (e.g.
+	// synthetic test fakes returning non-PNG dummy bytes).
+	aligned, aerr := imagegen.AlignGoldeneyeUVTexture(r.Context(), res.Data, s.buildGoldeneyeAlignOptions(baseURL, apiKey))
+	writeData := res.Data
+	if aerr == nil && len(aligned.PNG) > 0 {
+		writeData = aligned.PNG
+	}
+
 	destPath := "/workspace/bots/" + bot.Name + "/goldeneye-texture.png"
-	if _, err := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, destPath, bytes.NewReader(res.Data)); err != nil {
+	if _, err := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, destPath, bytes.NewReader(writeData)); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
@@ -1754,10 +1848,13 @@ func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.R
 		shape = "oval"
 	}
 	eyeColor := strings.TrimSpace(req.EyeColor)
+	if eyeColor == "" && aligned.DetectedEyeColor != "" {
+		eyeColor = aligned.DetectedEyeColor
+	}
 	if eyeColor == "" {
 		eyeColor = "#617d89"
 	}
-	texURL := fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(pod.ID), url.QueryEscape(destPath), time.Now().Unix())
+	texURL := fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(pod.ID), url.QueryEscape(destPath), time.Now().UnixMilli())
 	cfg, err := mergeAvatarConfigJSON(bot.AvatarConfig, map[string]any{
 		"texture":  texURL,
 		"shape":    shape,
@@ -1780,10 +1877,133 @@ func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.R
 		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"bot":         updated,
-		"path":        destPath,
-		"texture_url": texURL,
+		"bot":                updated,
+		"path":               destPath,
+		"texture_url":        texURL,
+		"detected_eye_color": aligned.DetectedEyeColor,
+		"align_method":       aligned.Method,
 	})
+}
+
+// handleAlignBotAvatarTexture re-aligns an existing source texture onto the
+// canonical GOLDENEYE_UV_V1 atlas (detecting landmarks, stripping any
+// clothing/collar, and warping) and applies it as the bot's Goldeneye texture.
+func (s *Server) handleAlignBotAvatarTexture(w http.ResponseWriter, r *http.Request) {
+	bot, pod, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if s.deps.Sandbox == nil {
+		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	srcPath, err := resolveGoldeneyeTexturePath(bot, req.Path)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	raw, err := s.deps.Sandbox.ReadFileBytes(r.Context(), pod, srcPath, 16<<20)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read texture: "+err.Error())
+		return
+	}
+	if len(raw) == 0 {
+		writeError(w, http.StatusBadRequest, "texture file is empty")
+		return
+	}
+	// Do NOT require enabled == true here: AlignGoldeneyeUVTexture works even
+	// without an OpenAI key via the LLM vision fallback or pure-Go heuristic.
+	baseURL, apiKey, _, _ := s.resolveUserImageSettings(r.Context(), s.deps.UserFromContext(r.Context()))
+	aligned, err := imagegen.AlignGoldeneyeUVTexture(r.Context(), raw, s.buildGoldeneyeAlignOptions(baseURL, apiKey))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to align texture: "+err.Error())
+		return
+	}
+
+	destPath := "/workspace/bots/" + bot.Name + "/goldeneye-texture.png"
+	if _, err := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, destPath, bytes.NewReader(aligned.PNG)); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	texURL := fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(pod.ID), url.QueryEscape(destPath), time.Now().UnixMilli())
+	cfg, err := mergeAvatarConfigJSON(bot.AvatarConfig, map[string]any{"texture": texURL})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	bot.AvatarConfig = cfg
+	bot.AvatarHead = model.AvatarHeadGoldeneye
+
+	updated, err := s.deps.Store.UpdateBot(r.Context(), bot)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	s.applyBotLiveState(&updated)
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bot":                updated,
+		"path":               destPath,
+		"texture_url":        texURL,
+		"align_method":       aligned.Method,
+		"detected_eye_color": aligned.DetectedEyeColor,
+	})
+}
+
+func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
+	botID := r.PathValue("botID")
+	bot, err := s.deps.Store.GetBot(r.Context(), botID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	pod, err := s.deps.Store.GetPod(r.Context(), bot.PodID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if s.isPodLocked(pod) {
+		s.writeStoreError(w, model.ErrPodLocked)
+		return
+	}
+	var req struct {
+		Archived bool `json:"archived"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Archived && s.deps.Actor != nil {
+		s.deps.Actor.StopBot(bot.ID)
+		bot.State = model.BotStateSleeping
+		bot.CurrentActivity = ""
+	}
+	bot.Archived = req.Archived
+	if _, err := s.deps.Store.UpdateBot(r.Context(), bot); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	updated, err := s.deps.Store.GetBot(r.Context(), bot.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	s.applyBotLiveState(&updated)
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
+	}
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
@@ -1791,6 +2011,15 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 	bot, err := s.deps.Store.GetBot(r.Context(), botID)
 	if err != nil {
 		s.writeStoreError(w, err)
+		return
+	}
+	if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil && s.isPodLocked(pod) {
+		s.writeStoreError(w, model.ErrPodLocked)
+		return
+	}
+	// Two-step permanent delete: a bot must be archived before it can be removed.
+	if !bot.Archived {
+		writeError(w, http.StatusConflict, "bot must be archived before it can be permanently deleted")
 		return
 	}
 	if s.deps.Actor != nil {
@@ -1801,6 +2030,17 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.purgeBotTTSSummaries(botID)
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{
+			Type:  "bot_deleted",
+			PodID: bot.PodID,
+			BotID: bot.ID,
+			Payload: map[string]any{
+				"id":     bot.ID,
+				"pod_id": bot.PodID,
+			},
+		})
+	}
 	// If no bots remain in the pod, put its stateless VM container to sleep
 	// immediately (preserving the workspace volume).
 	if s.deps.Sandbox != nil {
@@ -1885,7 +2125,12 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("botID")
-	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
+	bot, _, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if bot.Archived {
+		writeError(w, http.StatusConflict, "bot is archived — restore it in Pod Settings -> Bots first")
 		return
 	}
 	var req model.SendMessageRequest
@@ -2272,10 +2517,24 @@ func (s *Server) handleExportWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Stage the versioned Pod metadata & chat-history manifest inside the archive
+	// so both .7z and WebAuthn-wrapped .7z.fido backups carry it. Best-effort: a
+	// manifest build failure still exports a workspace-only archive.
+	if manifestJSON, merr := s.buildPodArchiveManifest(r.Context(), pod); merr == nil && len(manifestJSON) > 0 {
+		if _, werr := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, podArchiveManifestPath, bytes.NewReader(manifestJSON)); werr != nil {
+			log.Printf("ratchet [WARN] export: stage manifest: %s", werr)
+		}
+	}
+
 	filename := s.exportArchiveFilename(r, pod.Slug, time.Now())
 	lw := &lazyArchiveResponseWriter{ResponseWriter: w, filename: filename}
 
 	err = s.deps.Sandbox.ExportWorkspace7z(r.Context(), pod, lw)
+	// Best-effort unlink so the manifest never lingers in live /workspace (the
+	// export script also unlinks it; this covers fake/test sandboxes too).
+	if s.deps.Sandbox != nil {
+		_, _ = s.deps.Sandbox.RunBash(r.Context(), model.BashRequest{Pod: pod, Command: "rm -f " + podArchiveManifestPath, Cwd: "/workspace"})
+	}
 	if pod.Encrypted && s.deps.Vault != nil {
 		s.deps.Vault.TouchPod(pod.ID)
 	}
@@ -2377,6 +2636,37 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Restore any embedded Pod archive manifest (bots, config, chat history,
+	// blobs, media). A malformed manifest is a 400 (rolled back when requested).
+	restoredBots := []string{}
+	if restored, present, rerr := s.restorePodArchiveFromWorkspace(r.Context(), pod); rerr != nil {
+		if rollbackOnErr {
+			bg := context.Background()
+			if s.deps.Actor != nil {
+				if bots, lerr := s.deps.Store.ListBotsByPod(bg, pod.ID); lerr == nil {
+					for _, b := range bots {
+						s.deps.Actor.StopBot(b.ID)
+					}
+				}
+			}
+			if pod.Encrypted && s.deps.Vault != nil {
+				s.deps.Vault.LockPod(pod.ID)
+			}
+			_ = s.deps.Sandbox.RemovePodResources(bg, pod, true)
+			_ = s.deps.Store.DeletePod(bg, pod.ID)
+			s.removePodDiskDirs(pod.ID)
+		}
+		writeError(w, http.StatusBadRequest, rerr.Error())
+		return
+	} else if present {
+		restoredBots = restored
+	}
+
+	restoredSet := map[string]bool{}
+	for _, n := range restoredBots {
+		restoredSet[n] = true
+	}
+
 	// Re-discover restored /workspace/bots/<name> directories as bot records.
 	discoveredBots := []string{}
 	if entries, lerr := s.deps.Sandbox.ListWorkspaceDir(r.Context(), pod, "/workspace/bots"); lerr == nil {
@@ -2388,7 +2678,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, ent := range entries {
-			if !ent.IsDir || !isValidRestoredBotSlug(ent.Name) || existingNames[ent.Name] {
+			if !ent.IsDir || !isValidRestoredBotSlug(ent.Name) || existingNames[ent.Name] || restoredSet[ent.Name] {
 				continue
 			}
 			if _, cerr := s.deps.Store.CreateBot(r.Context(), model.Bot{
@@ -2415,6 +2705,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pod_id":          pod.ID,
 		"restored":        true,
+		"restored_bots":   restoredBots,
 		"discovered_bots": discoveredBots,
 	})
 }
@@ -2945,6 +3236,15 @@ func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
 	}
 	if pod.Encrypted {
 		writeError(w, http.StatusForbidden, "encrypted pods do not allow incoming webhooks")
+		return
+	}
+	target, err := s.deps.Store.GetBot(r.Context(), wh.TargetBotID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if target.Archived {
+		writeError(w, http.StatusConflict, "bot is archived — restore it in Pod Settings -> Bots first")
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))

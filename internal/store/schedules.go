@@ -140,7 +140,7 @@ func (s *SQLiteStore) ListDueSchedules(ctx context.Context, now time.Time) ([]mo
 		 FROM schedules s
 		 JOIN bots b ON b.id = s.bot_id
 		 JOIN pods p ON p.id = b.pod_id
-		 WHERE s.enabled = 1 AND s.next_run_at <= ?
+		 WHERE s.enabled = 1 AND s.next_run_at <= ? AND b.archived = 0
 		 ORDER BY s.next_run_at ASC`,
 		toNanos(now),
 	)

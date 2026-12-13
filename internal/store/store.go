@@ -232,6 +232,7 @@ func (s *SQLiteStore) migrate() error {
 		{"bots.avatar_head", `ALTER TABLE bots ADD COLUMN avatar_head TEXT NOT NULL DEFAULT ''`},
 		{"bots.avatar_config", `ALTER TABLE bots ADD COLUMN avatar_config TEXT NOT NULL DEFAULT ''`},
 		{"bots.sort_order", `ALTER TABLE bots ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`},
+		{"bots.archived", `ALTER TABLE bots ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`},
 		{"user_settings.tts_pronunciations_json", `ALTER TABLE user_settings ADD COLUMN tts_pronunciations_json TEXT NOT NULL DEFAULT ''`},
 	} {
 		if _, err := s.db.Exec(alter.sql); err != nil {

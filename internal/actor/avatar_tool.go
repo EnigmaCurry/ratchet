@@ -1,13 +1,16 @@
 package actor
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
@@ -257,6 +260,50 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 			cfgMap["texture"] = fmt.Sprintf("/api/pods/%s/files?path=%s&raw=1&v=%d",
 				url.PathEscape(tc.pod.ID), url.QueryEscape(cleanTex), time.Now().Unix())
 		}
+	}
+
+	// auto_align_texture: detect facial landmarks, strip any clothing/collar,
+	// and warp the target texture onto GOLDENEYE_UV_V1, then apply it.
+	if boolArg(args, "auto_align_texture", false) {
+		hasGoldeneyeFields = true
+		srcTex := ""
+		if tp := strings.TrimSpace(strArg(args, "texture_path")); tp != "" && tp != "clear" && tp != "reset" {
+			cleanTex, err := resolveSecretPath(fresh, tp)
+			if err != nil {
+				return "", err
+			}
+			srcTex = cleanTex
+		} else if tex, _ := cfgMap["texture"].(string); strings.TrimSpace(tex) != "" {
+			srcTex = tex
+			if i := strings.Index(srcTex, "?"); i >= 0 {
+				if q, err := url.ParseQuery(srcTex[i+1:]); err == nil {
+					if qp := q.Get("path"); qp != "" {
+						srcTex = qp
+					}
+				}
+			}
+			if !strings.HasPrefix(srcTex, "/") {
+				srcTex = "/workspace/" + srcTex
+			}
+			srcTex = filepath.Clean(srcTex)
+		}
+		if srcTex == "" {
+			return "", fmt.Errorf("auto_align_texture requires a texture_path or an existing Goldeneye custom texture")
+		}
+		raw, err := e.deps.Sandbox.ReadFileBytes(tc.ctx, tc.pod, srcTex, 16<<20)
+		if err != nil {
+			return "", err
+		}
+		aligned, err := imagegen.AlignGoldeneyeUVTexture(tc.ctx, raw, imagegen.GoldeneyeAlignOptions{OutSize: 1024})
+		if err != nil {
+			return "", fmt.Errorf("auto-align texture: %w", err)
+		}
+		destPath := "/workspace/bots/" + fresh.Name + "/goldeneye-texture.png"
+		if _, err := e.deps.Sandbox.WriteWorkspaceFile(tc.ctx, tc.pod, destPath, bytes.NewReader(aligned.PNG)); err != nil {
+			return "", err
+		}
+		cfgMap["texture"] = fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d",
+			url.PathEscape(tc.pod.ID), url.QueryEscape(destPath), time.Now().UnixMilli())
 	}
 
 	// Ratchet fields on a default (unset) head imply the ratchet shader; the

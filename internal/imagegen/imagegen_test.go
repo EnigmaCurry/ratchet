@@ -282,3 +282,100 @@ func TestDallE3SkipsEditsEndpointForReferenceImage(t *testing.T) {
 		t.Fatalf("res.Model = %q", res.Model)
 	}
 }
+
+func TestGenerateEditsInputFidelityHigh(t *testing.T) {
+	for _, modelName := range []string{"gpt-image-1", "gpt-image-1.5", "openai/gpt-image-1.5-foo"} {
+		var gotFidelity string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/images/edits" {
+				http.NotFound(w, r)
+				return
+			}
+			_ = r.ParseMultipartForm(8 << 20)
+			gotFidelity = r.FormValue("input_fidelity")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b64JSONResponse(pngBytes, ""))
+		}))
+		c := imagegen.NewClient(srv.URL, "", modelName, nil)
+		if _, err := c.Generate(context.Background(), model.ImageGenRequest{
+			Prompt:         "repaint",
+			ReferenceImage: pngBytes,
+			InputFidelity:  "high",
+		}); err != nil {
+			srv.Close()
+			t.Fatalf("Generate(%s): %v", modelName, err)
+		}
+		srv.Close()
+		if gotFidelity != "high" {
+			t.Fatalf("input_fidelity = %q for model %q, want high", gotFidelity, modelName)
+		}
+	}
+}
+
+func TestGenerateEditsInputFidelityOmittedForMini(t *testing.T) {
+	var gotFidelity string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/images/edits" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = r.ParseMultipartForm(8 << 20)
+		gotFidelity = r.FormValue("input_fidelity")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b64JSONResponse(pngBytes, ""))
+	}))
+	defer srv.Close()
+
+	c := imagegen.NewClient(srv.URL, "", "gpt-image-1-mini", nil)
+	if _, err := c.Generate(context.Background(), model.ImageGenRequest{
+		Prompt:         "repaint",
+		ReferenceImage: pngBytes,
+		InputFidelity:  "high",
+	}); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if gotFidelity != "" {
+		t.Fatalf("input_fidelity = %q for gpt-image-1-mini, want empty", gotFidelity)
+	}
+}
+
+func TestGenerateEditsInputFidelityRetry(t *testing.T) {
+	var editsCalls int
+	var lastFidelity string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/images/edits" {
+			http.NotFound(w, r)
+			return
+		}
+		editsCalls++
+		_ = r.ParseMultipartForm(8 << 20)
+		lastFidelity = r.FormValue("input_fidelity")
+		if editsCalls == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"Unknown parameter: 'input_fidelity'"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b64JSONResponse(pngBytes, ""))
+	}))
+	defer srv.Close()
+
+	c := imagegen.NewClient(srv.URL, "", "gpt-image-1", nil)
+	res, err := c.Generate(context.Background(), model.ImageGenRequest{
+		Prompt:         "repaint",
+		ReferenceImage: pngBytes,
+		InputFidelity:  "high",
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if editsCalls != 2 {
+		t.Fatalf("editsCalls = %d, want 2 (retry without input_fidelity)", editsCalls)
+	}
+	if lastFidelity != "" {
+		t.Fatalf("retry input_fidelity = %q, want empty", lastFidelity)
+	}
+	if res.MIME != "image/png" {
+		t.Fatalf("MIME = %q", res.MIME)
+	}
+}

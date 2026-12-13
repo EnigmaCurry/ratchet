@@ -1,0 +1,551 @@
+package imagegen
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// ---------------------------------------------------------------------------
+// Test helpers.
+// ---------------------------------------------------------------------------
+
+func testFillRect(img *image.RGBA, size int, u0, u1, v0, v1 float64, c rgbf) {
+	x0 := int(u0 * float64(size))
+	x1 := int(u1 * float64(size))
+	y0 := int(v0 * float64(size))
+	y1 := int(v1 * float64(size))
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 >= size {
+		x1 = size - 1
+	}
+	if y1 >= size {
+		y1 = size - 1
+	}
+	for y := y0; y <= y1; y++ {
+		for x := x0; x <= x1; x++ {
+			img.SetRGBA(x, y, c.rgba())
+		}
+	}
+}
+
+func testShadeEllipse(img *image.RGBA, size int, u0, v0, rx, ry, amount float64) {
+	for y := 0; y < size; y++ {
+		v := float64(y) / float64(size-1)
+		dy := (v - v0) / ry
+		for x := 0; x < size; x++ {
+			u := float64(x) / float64(size-1)
+			dx := (u - u0) / rx
+			d := dx*dx + dy*dy
+			if d < 1 {
+				f := amount * (1 - d)
+				c := img.RGBAAt(x, y)
+				img.SetRGBA(x, y, color.RGBA{
+					R: uint8(math.Max(0, float64(c.R)-f*float64(c.R))),
+					G: uint8(math.Max(0, float64(c.G)-f*float64(c.G))),
+					B: uint8(math.Max(0, float64(c.B)-f*float64(c.B))),
+					A: 255,
+				})
+			}
+		}
+	}
+}
+
+func testDrawEye(img *image.RGBA, size int, cu, cv float64, sclera, iris, pupil rgbf) {
+	rx, ry := 0.052, 0.026
+	for y := int((cv - ry) * float64(size)); y <= int((cv+ry)*float64(size)); y++ {
+		v := float64(y) / float64(size-1)
+		dy := (v - cv) / ry
+		for x := int((cu - rx) * float64(size)); x <= int((cu+rx)*float64(size)); x++ {
+			u := float64(x) / float64(size-1)
+			dx := (u - cu) / rx
+			if dx*dx+dy*dy <= 1 {
+				img.SetRGBA(x, y, sclera.rgba())
+			}
+		}
+	}
+	drawCircle(cu, cv, 0.021, iris, img, size)
+	drawCircle(cu, cv, 0.0095, pupil, img, size)
+}
+
+func testCollarTop(u float64) float64 {
+	du := math.Abs(u - 0.5)
+	switch {
+	case du <= 0.08:
+		return 0.74
+	case du >= 0.20:
+		return 0.64
+	default:
+		return 0.74 - (du-0.08)/(0.20-0.08)*(0.74-0.64)
+	}
+}
+
+// buildShiftedCollaredPelt builds a 1024x1024 misaligned face pelt mimicking
+// OpenAI's failure mode: eyes at v≈0.304 (narrower at u 0.428/0.572), mouth at
+// v≈0.466, chin at v≈0.575, hairline≈0.155, and a pitch-black + gold collar
+// covering v≈0.64 (sides) / 0.74 (center) down to the bottom.
+func buildShiftedCollaredPelt(size int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, size, size))
+	skinTop := hexRGB("#dcb094")
+	skinMid := hexRGB("#c79779")
+	skinNeck := hexRGB("#b38266")
+	for y := 0; y < size; y++ {
+		v := float64(y) / float64(size-1)
+		var c rgbf
+		if v < 0.5 {
+			c = lerpRGB(skinTop, skinMid, v/0.5)
+		} else {
+			c = lerpRGB(skinMid, skinNeck, (v-0.5)/0.5)
+		}
+		for x := 0; x < size; x++ {
+			img.SetRGBA(x, y, c.rgba())
+		}
+	}
+
+	hair := hexRGB("#463429")
+	testFillRect(img, size, 0.30, 0.70, 0.00, 0.155, hair)
+	testFillRect(img, size, 0.00, 0.16, 0.00, 0.50, hair)
+	testFillRect(img, size, 0.84, 1.00, 0.00, 0.50, hair)
+	testFillRect(img, size, 0.245, 0.278, 0.155, 0.40, hair)
+	testFillRect(img, size, 0.722, 0.755, 0.155, 0.40, hair)
+
+	brow := hexRGB("#3b2b22")
+	testFillRect(img, size, 0.350, 0.440, 0.260, 0.285, brow)
+	testFillRect(img, size, 0.560, 0.650, 0.260, 0.285, brow)
+
+	sclera := hexRGB("#eceae4")
+	iris := hexRGB("#4a7d8f")
+	pupil := hexRGB("#14181f")
+	testDrawEye(img, size, 0.428, 0.304, sclera, iris, pupil)
+	testDrawEye(img, size, 0.572, 0.304, sclera, iris, pupil)
+
+	testShadeEllipse(img, size, 0.500, 0.392, 0.050, 0.030, 0.16)
+	testShadeEllipse(img, size, 0.462, 0.405, 0.022, 0.012, 0.30)
+	testShadeEllipse(img, size, 0.538, 0.405, 0.022, 0.012, 0.30)
+
+	lipUpper := hexRGB("#a1655c")
+	lipLower := hexRGB("#b6776d")
+	seam := hexRGB("#2d1513")
+	testFillRect(img, size, 0.408, 0.592, 0.432, 0.466, lipUpper)
+	testFillRect(img, size, 0.408, 0.592, 0.466, 0.501, lipLower)
+	testFillRect(img, size, 0.408, 0.592, 0.466, 0.466, seam)
+
+	testShadeEllipse(img, size, 0.500, 0.575, 0.110, 0.015, 0.12)
+
+	// Side pelt ears (so EarsPresent == true).
+	earFold := hexRGB("#9a6f56")
+	testFillRect(img, size, 0.155, 0.255, 0.388, 0.575, lerpRGB(skinMid, skinNeck, 0.5))
+	testFillRect(img, size, 0.185, 0.220, 0.410, 0.550, earFold)
+	testFillRect(img, size, 0.745, 0.845, 0.388, 0.575, lerpRGB(skinMid, skinNeck, 0.5))
+	testFillRect(img, size, 0.780, 0.815, 0.410, 0.550, earFold)
+
+	// Collar: black + gold, center top 0.74 / side top 0.64.
+	black := hexRGB("#101010")
+	gold := hexRGB("#d4a017")
+	for y := 0; y < size; y++ {
+		v := float64(y) / float64(size-1)
+		for x := 0; x < size; x++ {
+			u := float64(x) / float64(size-1)
+			top := testCollarTop(u)
+			if v < top {
+				continue
+			}
+			if v >= top+0.05 && v <= top+0.11 {
+				img.SetRGBA(x, y, gold.rgba())
+			} else {
+				img.SetRGBA(x, y, black.rgba())
+			}
+		}
+	}
+	return img
+}
+
+func encodeTestPNG(img *image.RGBA) []byte {
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func decodeTestPNG(t *testing.T, data []byte) image.Image {
+	t.Helper()
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("decode output PNG: %v", err)
+	}
+	return img
+}
+
+func pxAt(img image.Image, u, v float64) color.RGBA {
+	b := img.Bounds()
+	x := b.Min.X + int(u*float64(b.Dx()))
+	y := b.Min.Y + int(v*float64(b.Dy()))
+	if x >= b.Max.X {
+		x = b.Max.X - 1
+	}
+	if y >= b.Max.Y {
+		y = b.Max.Y - 1
+	}
+	r, g, bl, _ := img.At(x, y).RGBA()
+	return color.RGBA{uint8(r >> 8), uint8(g >> 8), uint8(bl >> 8), 255}
+}
+
+func lumAt(img image.Image, u, v float64) float64 {
+	c := pxAt(img, u, v)
+	return 0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B)
+}
+
+// ---------------------------------------------------------------------------
+// Template renderer test.
+// ---------------------------------------------------------------------------
+
+func TestRenderGoldeneyeUVTemplatePNG(t *testing.T) {
+	raw, err := RenderGoldeneyeUVTemplatePNG(1024)
+	if err != nil {
+		t.Fatalf("RenderGoldeneyeUVTemplatePNG: %v", err)
+	}
+	img := decodeTestPNG(t, raw)
+	if img.Bounds().Dx() != 1024 || img.Bounds().Dy() != 1024 {
+		t.Fatalf("size = %dx%d, want 1024x1024", img.Bounds().Dx(), img.Bounds().Dy())
+	}
+
+	// Eye iris (blue-gray) at (0.393, 0.445); center is the dark pupil/iris.
+	c := pxAt(img, 0.393, 0.445)
+	if lumAt(img, 0.393, 0.445) > 150 {
+		t.Fatalf("eye center too bright: %+v", c)
+	}
+	irisRing := pxAt(img, 0.393+0.016, 0.445)
+	if float64(irisRing.G) <= float64(irisRing.R) || float64(irisRing.B) <= float64(irisRing.R) {
+		t.Fatalf("iris ring not blue-gray: %+v", irisRing)
+	}
+
+	// Dark lip seam at (0.500, 0.680).
+	if lumAt(img, 0.500, 0.680) > 80 {
+		t.Fatalf("lip seam not dark: %+v", pxAt(img, 0.500, 0.680))
+	}
+
+	// Bare neck skin (not dark collar) across v 0.85..0.98.
+	for _, u := range []float64{0.20, 0.50, 0.80} {
+		for v := 0.85; v <= 0.98; v += 0.01 {
+			c := pxAt(img, u, v)
+			if c.R < 90 || lumAt(img, u, v) < 60 {
+				t.Fatalf("neck not bare warm skin at (%.2f, %.2f): %+v", u, v, c)
+			}
+		}
+	}
+
+	// Hair crown at (0.500, 0.12).
+	c = pxAt(img, 0.500, 0.12)
+	if c.R > 100 {
+		t.Fatalf("hair crown not dark: %+v", c)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Alignment test (vision + heuristic).
+// ---------------------------------------------------------------------------
+
+func assertAlignedGoldeneyeOutput(t *testing.T, raw []byte) {
+	t.Helper()
+	img := decodeTestPNG(t, raw)
+	if img.Bounds().Dx() != 1024 || img.Bounds().Dy() != 1024 {
+		t.Fatalf("output size = %dx%d, want 1024x1024", img.Bounds().Dx(), img.Bounds().Dy())
+	}
+
+	// Eyes land around u ≈ 0.393 / 0.607 and v ∈ [0.425..0.465].
+	leftEyeV := darkestV(img, 0.393, 0.40, 0.49)
+	rightEyeV := darkestV(img, 0.607, 0.40, 0.49)
+	if leftEyeV < 0.425 || leftEyeV > 0.465 {
+		t.Fatalf("left eye v = %.3f, want [0.425..0.465]", leftEyeV)
+	}
+	if rightEyeV < 0.425 || rightEyeV > 0.465 {
+		t.Fatalf("right eye v = %.3f, want [0.425..0.465]", rightEyeV)
+	}
+
+	// The forehead at v = 0.304 is now smooth forehead skin, NOT eyes.
+	for _, u := range []float64{0.393, 0.500, 0.607} {
+		if lumAt(img, u, 0.304) < 120 {
+			t.Fatalf("forehead at (%.3f, 0.304) is dark (eye remnant): %+v", u, pxAt(img, u, 0.304))
+		}
+	}
+
+	// Lip parting seam lands at v ∈ [0.665..0.695].
+	mouthV := darkestV(img, 0.500, 0.63, 0.72)
+	if mouthV < 0.665 || mouthV > 0.695 {
+		t.Fatalf("mouth seam v = %.3f, want [0.665..0.695]", mouthV)
+	}
+
+	// Bottom neck band v ∈ [0.82..0.98] across center and sides is warm bare
+	// skin with zero black #101010 collar pixels.
+	for u := 0.0; u <= 1.0; u += 0.02 {
+		for v := 0.82; v <= 0.98; v += 0.02 {
+			c := pxAt(img, u, v)
+			if c.R <= 25 && c.G <= 25 && c.B <= 25 {
+				t.Fatalf("black collar pixel remains at (%.2f, %.2f): %+v", u, v, c)
+			}
+		}
+	}
+	for _, u := range []float64{0.10, 0.50, 0.90} {
+		for _, v := range []float64{0.85, 0.92, 0.97} {
+			c := pxAt(img, u, v)
+			if c.R <= 90 {
+				t.Fatalf("neck skin too dark at (%.2f, %.2f): %+v", u, v, c)
+			}
+		}
+	}
+
+	// Rear seam pixels at u = 0.075 and u = 0.925 match identically.
+	for _, v := range []float64{0.30, 0.50, 0.70, 0.90} {
+		l := pxAt(img, 0.075, v)
+		r := pxAt(img, 0.925, v)
+		if l != r {
+			t.Fatalf("rear seam mismatch at v=%.2f: %+v != %+v", v, l, r)
+		}
+	}
+}
+
+// darkestV returns the v (normalized) of the darkest pixel along column u within [vLo, vHi].
+func darkestV(img image.Image, u, vLo, vHi float64) float64 {
+	bestV := vLo
+	bestLum := math.Inf(1)
+	for v := vLo; v <= vHi; v += 0.002 {
+		l := lumAt(img, u, v)
+		if l < bestLum {
+			bestLum = l
+			bestV = v
+		}
+	}
+	return bestV
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for the four visual-distortion bugs.
+// ---------------------------------------------------------------------------
+
+func TestGoldeneyeUVNoNoseStretchAndNeckTexture(t *testing.T) {
+	pelt := buildShiftedCollaredPelt(1024)
+	res, err := AlignGoldeneyeUVTexture(context.Background(), encodeTestPNG(pelt), GoldeneyeAlignOptions{OutSize: 1024})
+	if err != nil {
+		t.Fatalf("AlignGoldeneyeUVTexture: %v", err)
+	}
+	lm := res.Landmarks
+
+	// Bug A1: the inner canthi must never pinch the nose bridge more than 1.6×.
+	maxLeftInner := lm.LeftEyeU + 0.62*(lm.CenterU-lm.LeftEyeU)
+	if lm.LeftEyeInnerU > maxLeftInner {
+		t.Fatalf("nose bridge stretched: LeftEyeInnerU=%.4f > %.4f (CenterU=%.4f LeftEyeU=%.4f)",
+			lm.LeftEyeInnerU, maxLeftInner, lm.CenterU, lm.LeftEyeU)
+	}
+	minRightInner := lm.RightEyeU - 0.62*(lm.RightEyeU-lm.CenterU)
+	if lm.RightEyeInnerU < minRightInner {
+		t.Fatalf("nose bridge stretched: RightEyeInnerU=%.4f < %.4f (CenterU=%.4f RightEyeU=%.4f)",
+			lm.RightEyeInnerU, minRightInner, lm.CenterU, lm.RightEyeU)
+	}
+
+	img := decodeTestPNG(t, res.PNG)
+
+	// Bug A4: neck rows v=0.85..0.98 must have zero dark collar pixels and
+	// non-zero vertical texture variance (not identical 1D barcode rows).
+	var neckLums []float64
+	for u := 0.05; u <= 0.95; u += 0.02 {
+		for v := 0.85; v <= 0.98; v += 0.01 {
+			c := pxAt(img, u, v)
+			if c.R <= 25 && c.G <= 25 && c.B <= 25 {
+				t.Fatalf("dark collar pixel remains at (%.2f, %.2f): %+v", u, v, c)
+			}
+			neckLums = append(neckLums, lumAt(img, u, v))
+		}
+	}
+	if variance(neckLums) <= 0 {
+		t.Fatalf("neck region has zero vertical texture variance (barcode rows)")
+	}
+
+	// Also verify against the real OpenAI-generated misaligned texture when it is
+	// present on this machine; otherwise skip gracefully.
+	if raw := readOptionalScratchGoldeneye(t); raw != nil {
+		res2, err := AlignGoldeneyeUVTexture(context.Background(), raw, GoldeneyeAlignOptions{OutSize: 1024})
+		if err != nil {
+			t.Fatalf("AlignGoldeneyeUVTexture (real texture): %v", err)
+		}
+		lm2 := res2.Landmarks
+		if lm2.LeftEyeInnerU > lm2.LeftEyeU+0.62*(lm2.CenterU-lm2.LeftEyeU) {
+			t.Fatalf("real texture nose bridge stretched: LeftEyeInnerU=%.4f", lm2.LeftEyeInnerU)
+		}
+	}
+}
+
+// variance returns the population variance of xs.
+func variance(xs []float64) float64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, x := range xs {
+		sum += x
+	}
+	mean := sum / float64(len(xs))
+	var ss float64
+	for _, x := range xs {
+		d := x - mean
+		ss += d * d
+	}
+	return ss / float64(len(xs))
+}
+
+// readOptionalScratchGoldeneye loads the user's real misaligned texture from the
+// agent scratch directory when present, returning nil otherwise (so the test
+// skips gracefully on machines without that path).
+func readOptionalScratchGoldeneye(t *testing.T) []byte {
+	t.Helper()
+	const p = "/home/ryan/.local/share/mjolnir/workers/b36d1ce3a5ee8b7e2cf9670b704959c8/profile/antigravity-cli/brain/2be62ce1-b2ae-4934-b6b6-2154986c4ccb/scratch/goldeneye-raw-generated.png"
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+func TestAlignGoldeneyeUVTextureShiftedAndCollaredPelt(t *testing.T) {
+	pelt := buildShiftedCollaredPelt(1024)
+	raw := encodeTestPNG(pelt)
+
+	// (a) Mock OpenAI /chat/completions vision server.
+	visionRT := &mockVisionRT{t: t, resp: shiftedCollaredVisionJSON()}
+	httpc := &http.Client{Transport: visionRT}
+	res, err := AlignGoldeneyeUVTexture(context.Background(), raw, GoldeneyeAlignOptions{
+		OpenAIBaseURL: "https://api.openai.com/v1",
+		OpenAIAPIKey:  "sk-test",
+		HTTPClient:    httpc,
+		OutSize:       1024,
+	})
+	if err != nil {
+		t.Fatalf("AlignGoldeneyeUVTexture (vision): %v", err)
+	}
+	if res.Method != "vision" {
+		t.Fatalf("method = %q, want vision", res.Method)
+	}
+	if !visionRT.receivedRulerPNG() {
+		t.Fatalf("vision server did not receive the numbered ruler PNG")
+	}
+	assertAlignedGoldeneyeOutput(t, res.PNG)
+
+	// (b) Zero vision endpoints: pure-Go heuristic fallback.
+	res2, err := AlignGoldeneyeUVTexture(context.Background(), raw, GoldeneyeAlignOptions{OutSize: 1024})
+	if err != nil {
+		t.Fatalf("AlignGoldeneyeUVTexture (heuristic): %v", err)
+	}
+	if res2.Method != "heuristic" {
+		t.Fatalf("method = %q, want heuristic", res2.Method)
+	}
+	assertAlignedGoldeneyeOutput(t, res2.PNG)
+}
+
+// mockVisionRT intercepts the OpenAI /chat/completions call and validates the
+// numbered ruler PNG was sent.
+type mockVisionRT struct {
+	t    *testing.T
+	resp string
+	mu   sync.Mutex
+	got  bool
+}
+
+func (m *mockVisionRT) receivedRulerPNG() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.got
+}
+
+func (m *mockVisionRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !strings.Contains(req.URL.Path, "chat/completions") {
+		return &http.Response{StatusCode: 404, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("not found"))}, nil
+	}
+	var body struct {
+		Model    string `json:"model"`
+		Messages []struct {
+			Content []struct {
+				Type     string `json:"type"`
+				ImageURL *struct {
+					URL string `json:"url"`
+				} `json:"image_url"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		m.t.Fatalf("decode vision request: %v", err)
+	}
+	found := false
+	for _, msg := range body.Messages {
+		for _, part := range msg.Content {
+			if part.Type != "image_url" || part.ImageURL == nil {
+				continue
+			}
+			u := part.ImageURL.URL
+			if !strings.HasPrefix(u, "data:image/png;base64,") {
+				short := u
+				if len(short) > 40 {
+					short = short[:40]
+				}
+				m.t.Fatalf("image_url is not a PNG data URL: %s", short)
+			}
+			b64 := strings.TrimPrefix(u, "data:image/png;base64,")
+			raw, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				m.t.Fatalf("decode ruler base64: %v", err)
+			}
+			if _, err := png.Decode(bytes.NewReader(raw)); err != nil {
+				m.t.Fatalf("ruler PNG invalid: %v", err)
+			}
+			found = true
+		}
+	}
+	if !found {
+		m.t.Fatalf("vision request had no image_url part")
+	}
+	m.mu.Lock()
+	m.got = true
+	m.mu.Unlock()
+
+	header := http.Header{"Content-Type": []string{"application/json"}}
+	return &http.Response{
+		StatusCode: 200,
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(m.resp)),
+		Request:    req,
+	}, nil
+}
+
+func shiftedCollaredVisionJSON() string {
+	inner, _ := json.Marshal(map[string]any{
+		"pelt_left_u": 0, "pelt_right_u": 100,
+		"left_ear_u": 20.5, "right_ear_u": 79.5, "ears_present": true,
+		"left_eye_outer_u": 37.6, "left_eye_u": 42.8, "left_eye_inner_u": 48.0, "center_u": 50,
+		"right_eye_inner_u": 52.0, "right_eye_u": 57.2, "right_eye_outer_u": 62.4,
+		"mouth_left_u": 40.8, "mouth_right_u": 59.2,
+		"hair_top_v": 1.5, "hairline_v": 15.5, "brow_v": 27.2,
+		"eye_top_v": 28.8, "eye_v": 30.4, "eye_bottom_v": 32.0,
+		"nose_tip_v": 39.2, "upper_lip_top_v": 43.2, "mouth_v": 46.6, "lower_lip_bottom_v": 50.1,
+		"chin_v": 57.5, "neck_skin_end_center_v": 72, "ear_top_v": 28.4, "ear_bottom_v": 43.2,
+		"neck_skin_end_side_v": 62,
+	})
+	resp, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{
+			{"message": map[string]any{"content": string(inner)}},
+		},
+	})
+	return string(resp)
+}
