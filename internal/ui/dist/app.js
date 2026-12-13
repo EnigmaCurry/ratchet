@@ -4082,7 +4082,7 @@ function mountThread(bot, pod, opts = {}) {
     let lastScrollTop = scrollEl.scrollTop;
     let userScrolled = false;
     scrollEl.addEventListener("scroll", () => {
-      if (isNearBottom(scrollEl)) showLatestPill(false);
+      syncLatestPill(scrollEl);
       scheduleUpdateTurnNav();
       if (userScrolled && Math.abs(scrollEl.scrollTop - lastScrollTop) > 1) {
         bumpTurnNavScrollActive();
@@ -4102,8 +4102,12 @@ function mountThread(bot, pod, opts = {}) {
       clearTurnJumpPending();
     });
     if (turnNavObserver) turnNavObserver.disconnect();
-    turnNavObserver = new ResizeObserver(() => scheduleUpdateTurnNav());
+    turnNavObserver = new ResizeObserver(() => {
+      syncLatestPill(scrollEl);
+      scheduleUpdateTurnNav();
+    });
     turnNavObserver.observe(scrollEl);
+    syncLatestPill(scrollEl);
   }
   scheduleUpdateTurnNav();
 }
@@ -4135,11 +4139,20 @@ function updateThreadBanner(bot, pod) {
 }
 
 function isNearBottom(el) {
-  return el.scrollHeight - el.scrollTop - el.clientHeight <= 90;
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
 }
 function showLatestPill(show) {
   const pill = $("#latest-pill");
   if (pill) pill.hidden = !show;
+}
+function syncLatestPill(el) {
+  const scrollEl = el || $("#thread-scroll");
+  if (!scrollEl || scrollEl.querySelector(".thread-locked-screen")) {
+    showLatestPill(false);
+    return;
+  }
+  const scrollable = scrollEl.scrollHeight - scrollEl.clientHeight > 48;
+  showLatestPill(scrollable && !isNearBottom(scrollEl));
 }
 function scrollToLatest() {
   const el = $("#thread-scroll");
@@ -4422,6 +4435,7 @@ function updateThreadTimeline(bot, pod, opts = {}) {
   } else {
     scrollEl.scrollTop = prevScroll;
   }
+  syncLatestPill(scrollEl);
   scheduleUpdateTurnNav();
 }
 
