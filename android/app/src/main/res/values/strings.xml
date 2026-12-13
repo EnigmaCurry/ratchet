@@ -54,6 +54,7 @@
     <string name="settings_bg_voice_headphones">Headphones / Bluetooth only (default)</string>
     <string name="settings_bg_voice_always">Always (including phone speaker)</string>
     <string name="settings_bg_voice_off">Off</string>
+    <string name="settings_bg_voice_test">Test Voice &amp; Volume</string>
 
     <!-- Accessibility service (hardware Volume PTT) -->
     <string name="volume_ptt_service_label">Ratchet Volume Push-to-Talk</string>

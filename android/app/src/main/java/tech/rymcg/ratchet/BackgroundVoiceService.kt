@@ -53,6 +53,7 @@ class BackgroundVoiceService : Service() {
         val text: String,
         val voice: String,
         val botName: String,
+        val force: Boolean = false,
         val enqueuedAtMs: Long = System.currentTimeMillis(),
     )
 
@@ -88,12 +89,13 @@ class BackgroundVoiceService : Service() {
         val text = intent?.getStringExtra(EXTRA_TEXT)?.trim().orEmpty()
         val voice = intent?.getStringExtra(EXTRA_VOICE)?.trim().orEmpty()
         val botName = intent?.getStringExtra(EXTRA_BOT_NAME)?.trim().orEmpty()
+        val forceSpeak = intent?.getBooleanExtra(EXTRA_FORCE, false) ?: false
         if (text.isNotEmpty()) {
             // Bound queue so a burst of notifications never speaks endlessly.
             while (queue.size >= MAX_QUEUE_SIZE) {
                 queue.poll()
             }
-            queue.offer(Announcement(text = text, voice = voice, botName = botName))
+            queue.offer(Announcement(text = text, voice = voice, botName = botName, force = forceSpeak))
         }
 
         if (workerRunning.compareAndSet(false, true)) {
@@ -121,7 +123,7 @@ class BackgroundVoiceService : Service() {
             while (true) {
                 val item = queue.poll(300, TimeUnit.MILLISECONDS) ?: break
                 if (System.currentTimeMillis() - item.enqueuedAtMs > MAX_LIVE_AGE_MS) continue
-                if (!shouldSpeakNow(this)) continue
+                if (!item.force && !shouldSpeakNow(this)) continue
                 speakOne(item)
             }
         } catch (e: Exception) {
@@ -328,9 +330,13 @@ class BackgroundVoiceService : Service() {
         return instance
     }
 
+    // Use USAGE_MEDIA (standard Media volume stream) rather than USAGE_ASSISTANT
+    // (whose hidden volume slider only appears while actively speaking), so the
+    // user can adjust volume anytime with the regular Android Media slider and
+    // it matches the web UI's TTS volume.
     private fun speechAudioAttributes(): AudioAttributes =
         AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+            .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
 
@@ -359,6 +365,22 @@ class BackgroundVoiceService : Service() {
         private const val EXTRA_TEXT = "tech.rymcg.ratchet.extra.VOICE_TEXT"
         private const val EXTRA_VOICE = "tech.rymcg.ratchet.extra.VOICE_NAME"
         private const val EXTRA_BOT_NAME = "tech.rymcg.ratchet.extra.VOICE_BOT_NAME"
+        private const val EXTRA_FORCE = "tech.rymcg.ratchet.extra.VOICE_FORCE"
+
+        /** Plays a short test phrase immediately (for dialing in Media volume in settings). */
+        fun speakTest(context: Context) {
+            val intent = Intent(context, BackgroundVoiceService::class.java).apply {
+                putExtra(EXTRA_TEXT, "Ratchet background voice test. Volume follows your Android Media slider.")
+                putExtra(EXTRA_VOICE, "")
+                putExtra(EXTRA_BOT_NAME, "")
+                putExtra(EXTRA_FORCE, true)
+            }
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "could not start BackgroundVoiceService test", e)
+            }
+        }
 
         /**
          * Enqueues a background spoken announcement if the notification is live

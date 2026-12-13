@@ -100,6 +100,10 @@ class PushSettingsActivity : AppCompatActivity() {
             PushStore.setVoiceAnnounceMode(this, mode)
         }
 
+        findViewById<Button>(R.id.settings_bg_voice_test).setOnClickListener {
+            BackgroundVoiceService.speakTest(this)
+        }
+
         refreshStatus(status, detail)
     }
 
