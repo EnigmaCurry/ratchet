@@ -123,17 +123,32 @@ deploy variant="debug": (build variant) _check-adb
 fingerprint kind="debug": _check-env
     #!/usr/bin/env bash
     set -euo pipefail
+    format_apk_sha256() {
+      apksigner verify --print-certs "$1" \
+        | awk '/SHA-256 digest:/ {print toupper($NF); exit}' \
+        | sed 's/../&:/g; s/:$//'
+    }
     case "{{kind}}" in
       debug)
+        apk="app/build/outputs/apk/debug/app-debug.apk"
+        if [ -f "$apk" ] && command -v apksigner >/dev/null 2>&1; then
+          format_apk_sha256 "$apk"
+          exit 0
+        fi
         keystore="$HOME/.android/debug.keystore"
         if [ ! -f "$keystore" ]; then
-          echo "error: $keystore does not exist yet — run \`just build\` once first to generate it." >&2
+          echo "error: $apk and $keystore do not exist yet — run \`just build\` once first." >&2
           exit 1
         fi
         keytool -list -v -keystore "$keystore" -alias androiddebugkey -storepass android \
           | awk '/SHA256:/{sub(/^[[:space:]]*SHA256:[[:space:]]*/, ""); print; exit}'
         ;;
       release)
+        apk="app/build/outputs/apk/release/app-release.apk"
+        if [ -f "$apk" ] && command -v apksigner >/dev/null 2>&1; then
+          format_apk_sha256 "$apk"
+          exit 0
+        fi
         keystore="${RATCHET_KEYSTORE_PATH:-}"
         storepass="${RATCHET_KEYSTORE_PASSWORD:-}"
         alias="${RATCHET_KEY_ALIAS:-}"
