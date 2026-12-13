@@ -36,8 +36,8 @@ import java.lang.ref.WeakReference
 object TwaPostMessageBridge {
     private const val TAG = "TwaPostMessageBridge"
     private const val SESSION_ID = 96375
-    private const val MAX_CHANNEL_ATTEMPTS_PER_NAV = 2
-    private const val CHANNEL_REQUEST_COOLDOWN_MS = 2_000L
+    private const val MAX_CHANNEL_ATTEMPTS_PER_NAV = 3
+    private const val CHANNEL_REQUEST_COOLDOWN_MS = 500L
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -53,7 +53,6 @@ object TwaPostMessageBridge {
     private var channelReady: Boolean = false
     private var channelRequested: Boolean = false
     private var webAcked: Boolean = false
-    private var pageLoaded: Boolean = false
     private var lastChannelRequestMs: Long = 0L
     private var channelAttempts: Int = 0
     private var totalChannelRequests: Int = 0
@@ -122,7 +121,6 @@ object TwaPostMessageBridge {
                 channelReady = false
                 channelRequested = false
                 webAcked = false
-                pageLoaded = false
                 channelAttempts = 0
                 setArmed(false)
                 currentSession.validateRelationship(
@@ -186,7 +184,10 @@ object TwaPostMessageBridge {
             Log.d(TAG, "onRelationshipValidationResult relation=$relation origin=$requestedOrigin ok=$result")
             if (relation == CustomTabsService.RELATION_USE_AS_ORIGIN) {
                 relationshipValidated = result
-                if (result && pageLoaded && !webAcked && !channelRequested) {
+                // Do not gate on pageLoaded: when our Kotlin process restarts
+                // (e.g. after `just deploy` or OS eviction) while Vanadium's TWA
+                // tab is already loaded, NAVIGATION_FINISHED never fires again.
+                if (result && !webAcked && !channelRequested) {
                     requestChannel()
                 }
             }
@@ -200,21 +201,19 @@ object TwaPostMessageBridge {
                     // NAVIGATION_FINISHED. SPA pushState/hashchange do NOT fire
                     // NAVIGATION_STARTED.
                     webAcked = false
-                    pageLoaded = false
                     channelReady = false
                     channelRequested = false
                     channelAttempts = 0
                 }
                 NAVIGATION_FINISHED -> {
                     twaVisible = true
-                    pageLoaded = true
                     if (!webAcked && !channelRequested && relationshipValidated) {
                         requestChannel()
                     }
                 }
                 TAB_SHOWN -> {
                     twaVisible = true
-                    if (!webAcked && !channelRequested && relationshipValidated && pageLoaded) {
+                    if (!webAcked && !channelRequested && relationshipValidated) {
                         requestChannel()
                     } else if (channelReady && webAcked) {
                         // Refresh capabilities (e.g. nativeTts after pairing).
@@ -291,7 +290,6 @@ object TwaPostMessageBridge {
             channelReady = false
             channelRequested = false
             webAcked = false
-            pageLoaded = false
             channelAttempts = 0
             totalChannelRequests = 0
             setArmed(false)
@@ -333,7 +331,6 @@ object TwaPostMessageBridge {
             channelReady = false
             channelRequested = false
             webAcked = false
-            pageLoaded = false
             channelAttempts = 0
             totalChannelRequests = 0
             twaVisible = false
