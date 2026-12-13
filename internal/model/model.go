@@ -174,6 +174,7 @@ type Pod struct {
 	MemoryLimitMB           int64             `json:"memory_limit_mb"`   // max RAM in MiB (e.g. 4096); 0 = unlimited
 	Encrypted               bool              `json:"encrypted"`         // true when workspace volume uses gocryptfs encryption
 	EncryptedDEK            string            `json:"-"`                 // AES-256-GCM sealed 256-bit DEK; never serialized to JSON
+	SSHEnabled              bool              `json:"ssh_enabled"`       // opt-in native SSH access via OpenSSH ProxyCommand
 	AutoLockSeconds         int               `json:"auto_lock_seconds"` // FIDO auth auto-lockout duration in seconds (default 12 hours)
 	Locked                  bool              `json:"locked"`            // runtime derived: true when Encrypted && key not in RAM
 	SortOrder               int               `json:"sort_order"`
@@ -709,6 +710,7 @@ type Store interface {
 	CreatePod(ctx context.Context, pod Pod) (Pod, error)
 	GetPod(ctx context.Context, id string) (Pod, error)
 	GetPodBySlug(ctx context.Context, slug string) (Pod, error)
+	GetPodBySlugOrID(ctx context.Context, ref string) (Pod, error)
 	ListPods(ctx context.Context) ([]Pod, error)
 	UpdatePod(ctx context.Context, pod Pod) (Pod, error)
 	DeletePod(ctx context.Context, id string) error
@@ -793,6 +795,20 @@ type Store interface {
 	MarkPushDeviceResult(ctx context.Context, id, status, lastError string, sentAt *time.Time) error
 	UpdatePushDeviceLatestEvent(ctx context.Context, id, lastEventID string, lastEventAt time.Time, lastPayloadJSON string) error
 	DeletePushDevice(ctx context.Context, id string) error
+
+	// SSH Access (workstation pairing codes, clients & authorized keys)
+	CreateSSHPairCode(ctx context.Context, code SSHPairCode) (SSHPairCode, error)
+	ConsumeSSHPairCode(ctx context.Context, codeHash string, now time.Time) (SSHPairCode, error)
+	CreateSSHClient(ctx context.Context, client SSHClient) (SSHClient, error)
+	GetSSHClient(ctx context.Context, id string) (SSHClient, error)
+	ListSSHClientsByUser(ctx context.Context, userID string) ([]SSHClient, error)
+	TouchSSHClient(ctx context.Context, id string, at time.Time) error
+	DeleteSSHClient(ctx context.Context, id string) error
+	CreateSSHAuthorizedKey(ctx context.Context, key SSHAuthorizedKey) (SSHAuthorizedKey, error)
+	GetSSHAuthorizedKey(ctx context.Context, id string) (SSHAuthorizedKey, error)
+	GetSSHAuthorizedKeyByFingerprint(ctx context.Context, userID, fingerprint string) (SSHAuthorizedKey, error)
+	ListSSHAuthorizedKeys(ctx context.Context, userID string) ([]SSHAuthorizedKey, error)
+	DeleteSSHAuthorizedKey(ctx context.Context, id string) error
 
 	// Security (Zero-Knowledge Vault: WebAuthn PRF hardware keys & Offline Recovery Key slot)
 	SaveVaultConfig(ctx context.Context, cfg VaultConfig) error

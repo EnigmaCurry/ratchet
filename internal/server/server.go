@@ -81,6 +81,8 @@ type Server struct {
 	ttsSummaryOrder []string
 
 	pushRateLimit *ipRateLimiter
+	sshRateLimit  *ipRateLimiter
+	podSSH        *podSSHManager
 }
 
 // New constructs a Server with all routes registered.
@@ -100,6 +102,8 @@ func New(deps Deps) *Server {
 		deps:          deps,
 		mux:           http.NewServeMux(),
 		pushRateLimit: newIPRateLimiter(5, 15*time.Minute),
+		sshRateLimit:  newIPRateLimiter(5, 15*time.Minute),
+		podSSH:        newPodSSHManager(),
 	}
 	s.registerRoutes()
 	return s
@@ -125,6 +129,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/push/device/{id}/check", s.handlePushDeviceCheck)
 	s.mux.HandleFunc("POST /api/push/device/{id}/tts", s.handlePushDeviceTTS)
 
+	// Public SSH workstation endpoints (self-authenticated via one-time pair code
+	// or Bearer client_id.client_secret; rate-limited per client IP).
+	s.mux.HandleFunc("POST /api/ssh/client/register", s.handleSSHClientRegister)
+	s.mux.HandleFunc("GET /api/ssh/pods", s.handleSSHListPods)
+	s.mux.HandleFunc("GET /api/ssh/pods/{podRef}/status", s.handleSSHPodStatus)
+	s.mux.HandleFunc("POST /api/ssh/pods/{podRef}/unlock/begin", s.handleSSHUnlockBegin)
+	s.mux.HandleFunc("POST /api/ssh/pods/{podRef}/unlock/finish", s.handleSSHUnlockFinish)
+	s.mux.HandleFunc("GET /api/ssh/pods/{podRef}/connect", s.handleSSHPodConnect)
+
 	// Authenticated routes protected by oauth2-proxy ForwardAuth middleware.
 	authed := http.NewServeMux()
 	authed.HandleFunc("GET /api/me", s.handleMe)
@@ -148,6 +161,14 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/account/notifications", s.handleGetNotifications)
 	authed.HandleFunc("PUT /api/account/notifications", s.handleUpdateNotifications)
 	authed.HandleFunc("POST /api/presence", s.handlePresence)
+
+	// SSH access (browser-authenticated management endpoints behind oauth2-proxy)
+	authed.HandleFunc("POST /api/ssh/pair-code", s.handleSSHPairCode)
+	authed.HandleFunc("GET /api/ssh/clients", s.handleListSSHClients)
+	authed.HandleFunc("DELETE /api/ssh/clients/{id}", s.handleDeleteSSHClient)
+	authed.HandleFunc("GET /api/ssh/keys", s.handleListSSHKeys)
+	authed.HandleFunc("POST /api/ssh/keys", s.handleCreateSSHKey)
+	authed.HandleFunc("DELETE /api/ssh/keys/{id}", s.handleDeleteSSHKey)
 
 	// Pods
 	authed.HandleFunc("GET /api/pods", s.handleListPods)
@@ -904,6 +925,7 @@ type podMutationRequest struct {
 	EnvPtr           *map[string]string `json:"env"`
 	CPULimitPtr      *float64           `json:"cpu_limit"`
 	MemoryLimitMBPtr *int64             `json:"memory_limit_mb"`
+	SSHEnabledPtr    *bool              `json:"ssh_enabled,omitempty"`
 }
 
 func (s *Server) validatePodLimits(cpu float64, memMB int64) error {
@@ -1019,6 +1041,9 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		req.MemoryLimitMB = *body.MemoryLimitMBPtr
 	} else if s.deps.Cfg.DefaultPodMemoryMB > 0 {
 		req.MemoryLimitMB = s.deps.Cfg.DefaultPodMemoryMB
+	}
+	if body.SSHEnabledPtr != nil {
+		req.SSHEnabled = *body.SSHEnabledPtr
 	}
 	if err := s.validatePodLimits(req.CPULimit, req.MemoryLimitMB); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1176,6 +1201,11 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		req.MemoryLimitMB = *body.MemoryLimitMBPtr
 	} else {
 		req.MemoryLimitMB = existing.MemoryLimitMB
+	}
+	if body.SSHEnabledPtr != nil {
+		req.SSHEnabled = *body.SSHEnabledPtr
+	} else {
+		req.SSHEnabled = existing.SSHEnabled
 	}
 	if err := s.validatePodLimits(req.CPULimit, req.MemoryLimitMB); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1357,6 +1387,7 @@ func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	s.podSSH.ClosePod(pod.ID)
 	if s.deps.Sandbox != nil {
 		if err := s.deps.Sandbox.ResetPodVM(r.Context(), pod); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())

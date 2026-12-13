@@ -766,6 +766,58 @@ func (s *fakeStore) DeletePushDevice(ctx context.Context, id string) error {
 	return nil
 }
 
+func (s *fakeStore) GetPodBySlugOrID(ctx context.Context, ref string) (model.Pod, error) {
+	return model.Pod{}, errFakeNotFound
+}
+
+func (s *fakeStore) CreateSSHPairCode(ctx context.Context, code model.SSHPairCode) (model.SSHPairCode, error) {
+	return model.SSHPairCode{}, nil
+}
+
+func (s *fakeStore) ConsumeSSHPairCode(ctx context.Context, codeHash string, now time.Time) (model.SSHPairCode, error) {
+	return model.SSHPairCode{}, errFakeNotFound
+}
+
+func (s *fakeStore) CreateSSHClient(ctx context.Context, client model.SSHClient) (model.SSHClient, error) {
+	return client, nil
+}
+
+func (s *fakeStore) GetSSHClient(ctx context.Context, id string) (model.SSHClient, error) {
+	return model.SSHClient{}, errFakeNotFound
+}
+
+func (s *fakeStore) ListSSHClientsByUser(ctx context.Context, userID string) ([]model.SSHClient, error) {
+	return nil, nil
+}
+
+func (s *fakeStore) TouchSSHClient(ctx context.Context, id string, at time.Time) error {
+	return nil
+}
+
+func (s *fakeStore) DeleteSSHClient(ctx context.Context, id string) error {
+	return nil
+}
+
+func (s *fakeStore) CreateSSHAuthorizedKey(ctx context.Context, key model.SSHAuthorizedKey) (model.SSHAuthorizedKey, error) {
+	return key, nil
+}
+
+func (s *fakeStore) GetSSHAuthorizedKey(ctx context.Context, id string) (model.SSHAuthorizedKey, error) {
+	return model.SSHAuthorizedKey{}, errFakeNotFound
+}
+
+func (s *fakeStore) GetSSHAuthorizedKeyByFingerprint(ctx context.Context, userID, fingerprint string) (model.SSHAuthorizedKey, error) {
+	return model.SSHAuthorizedKey{}, errFakeNotFound
+}
+
+func (s *fakeStore) ListSSHAuthorizedKeys(ctx context.Context, userID string) ([]model.SSHAuthorizedKey, error) {
+	return nil, nil
+}
+
+func (s *fakeStore) DeleteSSHAuthorizedKey(ctx context.Context, id string) error {
+	return nil
+}
+
 // ---------------------------------------------------------------------------
 // fakeSandbox: in-memory implementation of model.SandboxManager.
 // ---------------------------------------------------------------------------

@@ -877,6 +877,225 @@ func (c *DockerClient) StartExecStream(ctx context.Context, execID string, stdin
 	return insp.ExitCode, nil
 }
 
+// execStream is a live attached non-TTY exec connection returned by
+// startExecInteractive. Stdout() yields demultiplexed stdout (Docker stream
+// type 1); Stdin() frames writes into Docker's multiplexed stdin (stream type
+// 0); Wait() blocks until the exec's process exits and returns its exit code.
+type execStream struct {
+	conn      net.Conn
+	client    *DockerClient
+	execID    string
+	stdin     *dockerStdin
+	stdout    io.ReadCloser
+	demuxDone chan error
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (es *execStream) Stdin() io.WriteCloser { return es.stdin }
+func (es *execStream) Stdout() io.ReadCloser { return es.stdout }
+
+// Close closes the hijacked connection and both stream ends.
+func (es *execStream) Close() error {
+	es.closeOnce.Do(func() {
+		_ = es.stdin.Close()
+		_ = es.stdout.Close()
+		es.closeErr = es.conn.Close()
+	})
+	return es.closeErr
+}
+
+// Wait blocks until the exec stream ends and returns the process exit code
+// obtained from a follow-up exec inspect.
+func (es *execStream) Wait() (int, error) {
+	err := <-es.demuxDone
+	inspCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	insp, inspErr := es.client.InspectExec(inspCtx, es.execID)
+	if inspErr != nil {
+		if err != nil {
+			return 0, err
+		}
+		return 0, inspErr
+	}
+	return insp.ExitCode, err
+}
+
+// startExecInteractive starts an attached non-TTY exec over a hijacked
+// connection and returns a live stream handle after the 101 upgrade. A pump
+// goroutine demultiplexes the attach stream: stdout (stream 1) is exposed via
+// Stdout() while stderr (stream 2) is routed to onStderr (never into stdout).
+func (c *DockerClient) startExecInteractive(ctx context.Context, execID string, onStderr func([]byte)) (*execStream, error) {
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	body := []byte(`{"Detach":false,"Tty":false}`)
+	path := "/exec/" + url.PathEscape(execID) + "/start"
+
+	bw := bufio.NewWriter(conn)
+	if _, err := fmt.Fprintf(bw, "POST %s HTTP/1.1\r\nHost: %s\r\n", path, c.host); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	bw.WriteString("Content-Type: application/json\r\n")
+	bw.WriteString("Connection: Upgrade\r\n")
+	bw.WriteString("Upgrade: tcp\r\n")
+	if _, err := fmt.Fprintf(bw, "Content-Length: %d\r\n\r\n", len(body)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if _, err := bw.Write(body); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := bw.Flush(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	br := bufio.NewReader(conn)
+	status, header, err := readResponseHeader(br)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if status != http.StatusSwitchingProtocols && status != http.StatusOK {
+		var msg []byte
+		if cl := header.Get("Content-Length"); cl != "" {
+			if n, e := strconv.Atoi(cl); e == nil && n > 0 && n <= 1<<20 {
+				msg = make([]byte, n)
+				_, _ = io.ReadFull(br, msg)
+			}
+		}
+		_ = conn.Close()
+		return nil, &DockerError{Status: status, Message: strings.TrimSpace(string(msg))}
+	}
+
+	es := &execStream{
+		conn:      conn,
+		client:    c,
+		execID:    execID,
+		stdin:     &dockerStdin{conn: conn},
+		demuxDone: make(chan error, 1),
+	}
+	pr, pw := io.Pipe()
+	es.stdout = pr
+
+	go func() {
+		d := newDockerDemuxReader(br, onStderr)
+		_, err := io.Copy(pw, d)
+		if err != nil {
+			_ = pw.CloseWithError(err)
+		} else {
+			_ = pw.Close()
+		}
+		es.demuxDone <- err
+	}()
+
+	return es, nil
+}
+
+// dockerStdin frames writes into Docker's multiplexed stdin format (stream type
+// 0, 8-byte header + big-endian length) and writes them to the connection.
+type dockerStdin struct {
+	conn   net.Conn
+	mu     sync.Mutex
+	hdr    [8]byte
+	closed bool
+}
+
+func (w *dockerStdin) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	binary.BigEndian.PutUint32(w.hdr[4:8], uint32(len(p)))
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, net.ErrClosed
+	}
+	if _, err := w.conn.Write(w.hdr[:]); err != nil {
+		return 0, err
+	}
+	written := 0
+	for written < len(p) {
+		n, err := w.conn.Write(p[written:])
+		written += n
+		if err != nil {
+			return written, err
+		}
+	}
+	return written, nil
+}
+
+func (w *dockerStdin) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	if cw, ok := w.conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+// maxDockerDemuxFrame caps the per-frame payload size accepted by the Docker
+// attach-stream demultiplexer so a malformed/oversized header can never trigger
+// an unbounded allocation. 16 MiB is far above any legitimate stream frame.
+const maxDockerDemuxFrame = 16 << 20
+
+// dockerDemuxReader demultiplexes Docker's 8-byte framed attach stream. Read
+// returns only stdout (stream type 1) bytes; stderr (stream type 2) is routed
+// to onStderr and never mixed into the Read output. Other stream types (stdin
+// echo, system) are silently dropped.
+type dockerDemuxReader struct {
+	r       io.Reader
+	onErr   func([]byte)
+	hdr     [8]byte
+	pending []byte
+	off     int
+}
+
+func newDockerDemuxReader(r io.Reader, onStderr func([]byte)) *dockerDemuxReader {
+	return &dockerDemuxReader{r: r, onErr: onStderr}
+}
+
+func (d *dockerDemuxReader) Read(p []byte) (int, error) {
+	for {
+		if d.off < len(d.pending) {
+			n := copy(p, d.pending[d.off:])
+			d.off += n
+			return n, nil
+		}
+		if _, err := io.ReadFull(d.r, d.hdr[:]); err != nil {
+			return 0, err
+		}
+		size := binary.BigEndian.Uint32(d.hdr[4:8])
+		if size > maxDockerDemuxFrame {
+			return 0, fmt.Errorf("docker: demux frame size %d exceeds limit %d", size, maxDockerDemuxFrame)
+		}
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(d.r, buf); err != nil {
+			return 0, err
+		}
+		switch d.hdr[0] {
+		case 1:
+			d.pending = buf
+			d.off = 0
+		case 2:
+			if d.onErr != nil {
+				d.onErr(buf)
+			}
+		default:
+			// stream 0 (stdin echo) and other unknown types are dropped.
+		}
+	}
+}
+
 // readResponseHeader parses an HTTP/1.x status line and headers.
 func readResponseHeader(br *bufio.Reader) (int, http.Header, error) {
 	line, err := br.ReadString('\n')

@@ -145,6 +145,12 @@ services:
       - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
       - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.service=${RATCHET_PROJECT_NAME:-ratchet}"
 
+      # Public SSH workstation router (priority 1000; self-authenticated via one-time pair code or Bearer client_id.client_secret)
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-ssh.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`) && (PathPrefix(`/api/ssh/client/`) || Path(`/api/ssh/pods`) || PathPrefix(`/api/ssh/pods/`))"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-ssh.priority=1000"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-ssh.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-ssh.service=${RATCHET_PROJECT_NAME:-ratchet}"
+
   # -------------------------------------------------------------------------
   # transcribe: Optional GPU speech-to-text service (CohereLabs/cohere-transcribe-2.0).
   # Enabled automatically by `just install` when RATCHET_ENABLE_TRANSCRIBE=true (or cuda).

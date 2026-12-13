@@ -38,6 +38,16 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "vault-reset" {
 		os.Exit(runVaultReset(os.Args[2:]))
 	}
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "ssh-login":
+			os.Exit(runSSHLogin(os.Args[2:]))
+		case "ssh-config":
+			os.Exit(runSSHConfig(os.Args[2:]))
+		case "ssh-proxy":
+			os.Exit(runSSHProxy(os.Args[2:]))
+		}
+	}
 
 	cfg := config.FromEnv()
 
@@ -112,6 +122,28 @@ func main() {
 		PushNotifier: pushNotifier,
 	})
 
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Skills:          skillMgr,
+		Hub:             hub,
+		Logs:            logBuf,
+		Actor:           engine,
+		Vault:           vt,
+		LLM:             llmClient,
+		Transcriber:     transcriber,
+		TTS:             synthesizer,
+		ImageGen:        imageGen,
+		SearXNGEnabled:  searcher.Enabled(),
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, cfg.DevUser),
+		UserFromContext: auth.UserFromContext,
+		VerifyWebhook:   auth.VerifyWebhook,
+		UIHandler:       ui.Handler(),
+		Presence:        hub,
+		Push:            pushNotifier,
+	})
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -124,6 +156,7 @@ func main() {
 		if gerr != nil {
 			return
 		}
+		srv.ClosePodSSHSessions(podID)
 		if bots, berr := st.ListBotsByPod(ctx, pod.ID); berr == nil {
 			for _, b := range bots {
 				engine.StopBot(b.ID)
@@ -156,28 +189,8 @@ func main() {
 	}
 
 	httpSrv := &http.Server{
-		Addr: cfg.ListenAddr,
-		Handler: server.New(server.Deps{
-			Cfg:             cfg,
-			Store:           st,
-			Sandbox:         sb,
-			Skills:          skillMgr,
-			Hub:             hub,
-			Logs:            logBuf,
-			Actor:           engine,
-			Vault:           vt,
-			LLM:             llmClient,
-			Transcriber:     transcriber,
-			TTS:             synthesizer,
-			ImageGen:        imageGen,
-			SearXNGEnabled:  searcher.Enabled(),
-			AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, cfg.DevUser),
-			UserFromContext: auth.UserFromContext,
-			VerifyWebhook:   auth.VerifyWebhook,
-			UIHandler:       ui.Handler(),
-			Presence:        hub,
-			Push:            pushNotifier,
-		}),
+		Addr:              cfg.ListenAddr,
+		Handler:           srv,
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 

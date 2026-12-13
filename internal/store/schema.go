@@ -19,6 +19,7 @@ var schemaStatements = []string{
 		memory_limit_mb             INTEGER NOT NULL DEFAULT 0,
 		encrypted                   INTEGER NOT NULL DEFAULT 0,
 		encrypted_dek               TEXT NOT NULL DEFAULT '',
+		ssh_enabled                 INTEGER NOT NULL DEFAULT 0,
 		auto_lock_seconds           INTEGER NOT NULL DEFAULT 0,
 		sort_order                  INTEGER NOT NULL DEFAULT 0,
 		created_at                  INTEGER NOT NULL DEFAULT 0
@@ -237,4 +238,34 @@ var schemaStatements = []string{
 		created_at INTEGER NOT NULL DEFAULT 0
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_push_pair_codes_expires ON push_pair_codes(expires_at);`,
+
+	`CREATE TABLE IF NOT EXISTS ssh_clients (
+		id           TEXT PRIMARY KEY,
+		user_id      TEXT NOT NULL,
+		name         TEXT NOT NULL,
+		secret_hash  TEXT NOT NULL,
+		status       TEXT NOT NULL DEFAULT 'active',
+		last_used_at TEXT NOT NULL DEFAULT '',
+		created_at   TEXT NOT NULL,
+		updated_at   TEXT NOT NULL
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_ssh_clients_user ON ssh_clients(user_id, created_at DESC);`,
+
+	`CREATE TABLE IF NOT EXISTS ssh_pair_codes (
+		code_hash  TEXT PRIMARY KEY,
+		user_id    TEXT NOT NULL,
+		label      TEXT NOT NULL DEFAULT '',
+		expires_at TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	);`,
+
+	`CREATE TABLE IF NOT EXISTS ssh_authorized_keys (
+		id          TEXT PRIMARY KEY,
+		user_id     TEXT NOT NULL,
+		name        TEXT NOT NULL,
+		public_key  TEXT NOT NULL,
+		fingerprint TEXT NOT NULL,
+		created_at  TEXT NOT NULL
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_ssh_authorized_keys_user ON ssh_authorized_keys(user_id, created_at DESC);`,
 }

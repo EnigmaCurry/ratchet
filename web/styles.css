@@ -4962,6 +4962,25 @@ body.ws-narrow .ws-close-wide { display: none; }
   white-space: nowrap;
 }
 
+/* ------------------------------------------------- ssh access (proxycommand) */
+.ssh-config-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+  user-select: none;
+  padding: 2px 0;
+}
+.ssh-config-details summary:hover {
+  color: var(--text);
+}
+.ssh-host-hint .code-block pre code {
+  font-size: 11.5px;
+}
+.ssh-host-hint .code-block pre {
+  padding: 9px 12px;
+}
+
 .notif-mute-list {
   display: flex;
   flex-direction: column;

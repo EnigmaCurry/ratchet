@@ -3150,3 +3150,155 @@ func TestSecretInspectAndWrite0600(t *testing.T) {
 		t.Fatal("locked Pod must not be booted")
 	}
 }
+
+func TestDockerDemuxReaderStreaming(t *testing.T) {
+	frame := func(buf *bytes.Buffer, streamType byte, data []byte) {
+		hdr := make([]byte, 8)
+		hdr[0] = streamType
+		binary.BigEndian.PutUint32(hdr[4:8], uint32(len(data)))
+		buf.Write(hdr)
+		buf.Write(data)
+	}
+
+	var raw bytes.Buffer
+	frame(&raw, 1, []byte("hello"))
+	frame(&raw, 2, []byte("oops"))
+	frame(&raw, 1, []byte(" world"))
+	frame(&raw, 0, []byte("ignored-stdin-echo"))
+	frame(&raw, 1, []byte("!"))
+
+	var stderr bytes.Buffer
+	d := newDockerDemuxReader(&raw, func(b []byte) { stderr.Write(b) })
+	out, err := io.ReadAll(d)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(out) != "hello world!" {
+		t.Errorf("stdout = %q, want %q", string(out), "hello world!")
+	}
+	if stderr.String() != "oops" {
+		t.Errorf("stderr = %q, want %q", stderr.String(), "oops")
+	}
+}
+
+func TestDockerDemuxReaderPartialReads(t *testing.T) {
+	var raw bytes.Buffer
+	big := bytes.Repeat([]byte("A"), 100*1024) // 100 KiB stdout, larger than any Read buffer
+	frame := func(streamType byte, data []byte) {
+		hdr := make([]byte, 8)
+		hdr[0] = streamType
+		binary.BigEndian.PutUint32(hdr[4:8], uint32(len(data)))
+		raw.Write(hdr)
+		raw.Write(data)
+	}
+	frame(1, big)
+	frame(2, []byte("log line"))
+	frame(1, []byte("tail"))
+
+	var stderr bytes.Buffer
+	d := newDockerDemuxReader(&raw, func(b []byte) { stderr.Write(b) })
+
+	var got bytes.Buffer
+	buf := make([]byte, 7) // intentionally tiny + non-aligned
+	for {
+		n, err := d.Read(buf)
+		got.Write(buf[:n])
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+	}
+	if got.Len() != len(big)+len("tail") {
+		t.Fatalf("stdout len = %d, want %d", got.Len(), len(big)+len("tail"))
+	}
+	if !bytes.Equal(got.Bytes(), append(append([]byte(nil), big...), []byte("tail")...)) {
+		t.Fatal("stdout content mismatch across partial reads")
+	}
+	if stderr.String() != "log line" {
+		t.Errorf("stderr = %q, want %q", stderr.String(), "log line")
+	}
+}
+
+func TestDockerDemuxReaderOversizedFrame(t *testing.T) {
+	var raw bytes.Buffer
+	hdr := make([]byte, 8)
+	hdr[0] = 1 // stdout
+	binary.BigEndian.PutUint32(hdr[4:8], uint32(maxDockerDemuxFrame)+1)
+	raw.Write(hdr)
+
+	d := newDockerDemuxReader(&raw, nil)
+	buf := make([]byte, 1024)
+	if _, err := d.Read(buf); err == nil {
+		t.Fatal("expected an error for an oversized demux frame header")
+	} else if !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestEnsurePodRunning(t *testing.T) {
+	m, _ := newTestManager(t, "", nil)
+	ctx := context.Background()
+
+	// Unencrypted sleeping Pod boots and returns a container ID.
+	pod := testPod("ssh-boot")
+	cid, err := m.EnsurePodRunning(ctx, pod)
+	if err != nil {
+		t.Fatalf("EnsurePodRunning: %v", err)
+	}
+	if cid == "" {
+		t.Fatal("expected non-empty container id")
+	}
+
+	// Locked encrypted Pod (no keyring) fails closed without booting.
+	enc := testPod("ssh-locked")
+	enc.Encrypted = true
+	enc.EncryptedDEK = "sealed"
+	if _, err := m.EnsurePodRunning(ctx, enc); err != model.ErrPodLocked {
+		t.Fatalf("expected ErrPodLocked, got %v", err)
+	}
+}
+
+func TestServePodSSHExecConfig(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	keys := []string{"ssh-ed25519 AAAA key1", "ssh-rsa AAAA key2"}
+	sess, err := m.ServePodSSH(context.Background(), testPod("ssh-exec"), keys)
+	if err != nil {
+		t.Fatalf("ServePodSSH: %v", err)
+	}
+	if sess == nil {
+		t.Fatal("nil session")
+	}
+	defer func() {
+		_ = sess.Close()
+		_ = sess.Wait()
+	}()
+
+	execs := snapshotExecs(f)
+	var sshd *ExecConfig
+	for i := range execs {
+		if len(execs[i].Cmd) >= 3 && strings.Contains(execs[i].Cmd[2], "exec /usr/sbin/sshd -i") {
+			sshd = &execs[i]
+			break
+		}
+	}
+	if sshd == nil {
+		t.Fatal("sshd exec not found")
+	}
+	if sshd.Tty {
+		t.Error("sshd exec must use Tty:false")
+	}
+	if sshd.User != "1000:1000" {
+		t.Errorf("sshd exec User = %q, want 1000:1000", sshd.User)
+	}
+	if !sshd.AttachStdin || !sshd.AttachStdout || !sshd.AttachStderr {
+		t.Errorf("sshd exec must attach stdin/stdout/stderr: %+v", sshd)
+	}
+	if !containsEnv(sshd.Env, "HOME=/workspace/home") {
+		t.Errorf("sshd exec missing HOME env: %v", sshd.Env)
+	}
+	if !containsEnv(sshd.Env, "RATCHET_SSH_AUTHORIZED_KEYS="+strings.Join(keys, "\n")) {
+		t.Errorf("sshd exec missing RATCHET_SSH_AUTHORIZED_KEYS env: %v", sshd.Env)
+	}
+}

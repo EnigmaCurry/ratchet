@@ -4,30 +4,32 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const podColumns = `id, slug, display_name, created_by, sandbox_image, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, auto_lock_seconds, sort_order, created_at`
+const podColumns = `id, slug, display_name, created_by, sandbox_image, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, ssh_enabled, auto_lock_seconds, sort_order, created_at`
 
 func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	var envJSON, disabledJSON, allowedJSON string
 	var privileged, allowPriv, idleReap int
 	var cpuLimit float64
 	var memLimitMB int64
-	var encrypted, autoLockS int
+	var encrypted, sshEnabled, autoLockS int
 	var encryptedDEK string
 	var sortOrder int
 	var createdAt int64
 	if err := sc.Scan(
 		&p.ID, &p.Slug, &p.DisplayName, &p.CreatedBy, &p.SandboxImage,
 		&envJSON, &disabledJSON, &privileged, &allowPriv, &allowedJSON, &idleReap,
-		&cpuLimit, &memLimitMB, &encrypted, &encryptedDEK, &autoLockS, &sortOrder, &createdAt,
+		&cpuLimit, &memLimitMB, &encrypted, &encryptedDEK, &sshEnabled, &autoLockS, &sortOrder, &createdAt,
 	); err != nil {
 		return err
 	}
 	p.Encrypted = encrypted != 0
 	p.EncryptedDEK = encryptedDEK
+	p.SSHEnabled = sshEnabled != 0
 	env, err := s.decodeEnvColumn(p.ID, p.Encrypted, "pods.env", envJSON)
 	if err != nil {
 		return err
@@ -77,13 +79,13 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 		}
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		pod.ID, pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
 		pod.CPULimit, pod.MemoryLimitMB,
-		boolInt(pod.Encrypted), pod.EncryptedDEK, pod.AutoLockSeconds, pod.SortOrder,
+		boolInt(pod.Encrypted), pod.EncryptedDEK, boolInt(pod.SSHEnabled), pod.AutoLockSeconds, pod.SortOrder,
 		toNanos(pod.CreatedAt),
 	)
 	if err != nil {
@@ -122,6 +124,22 @@ func (s *SQLiteStore) GetPodBySlug(ctx context.Context, slug string) (model.Pod,
 	}
 	s.applyPrivileged(&pod)
 	return pod, nil
+}
+
+// GetPodBySlugOrID resolves a Pod by slug first, then by ID, so both forms work
+// interchangeably in user-facing references (e.g. SSH podRef).
+func (s *SQLiteStore) GetPodBySlugOrID(ctx context.Context, ref string) (model.Pod, error) {
+	if strings.TrimSpace(ref) == "" {
+		return model.Pod{}, ErrNotFound
+	}
+	pod, err := s.GetPodBySlug(ctx, ref)
+	if err == nil {
+		return pod, nil
+	}
+	if err != ErrNotFound {
+		return model.Pod{}, err
+	}
+	return s.GetPod(ctx, ref)
 }
 
 // ListPods returns all pods ordered by sort_order, then created_at, then slug.
@@ -180,12 +198,12 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, auto_lock_seconds=?, sort_order=? WHERE id=?`,
+		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, auto_lock_seconds=?, sort_order=? WHERE id=?`,
 		pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
-		pod.CPULimit, pod.MemoryLimitMB, pod.AutoLockSeconds, pod.SortOrder, pod.ID,
+		pod.CPULimit, pod.MemoryLimitMB, boolInt(pod.SSHEnabled), pod.AutoLockSeconds, pod.SortOrder, pod.ID,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {

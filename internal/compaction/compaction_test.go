@@ -609,6 +609,52 @@ func (f *fakeStore) UpdatePushDeviceLatestEvent(ctx context.Context, id, lastEve
 }
 func (f *fakeStore) DeletePushDevice(ctx context.Context, id string) error { return nil }
 
+func (f *fakeStore) GetPodBySlugOrID(ctx context.Context, ref string) (model.Pod, error) {
+	return model.Pod{}, nil
+}
+
+func (f *fakeStore) CreateSSHPairCode(ctx context.Context, code model.SSHPairCode) (model.SSHPairCode, error) {
+	return model.SSHPairCode{}, nil
+}
+
+func (f *fakeStore) ConsumeSSHPairCode(ctx context.Context, codeHash string, now time.Time) (model.SSHPairCode, error) {
+	return model.SSHPairCode{}, nil
+}
+
+func (f *fakeStore) CreateSSHClient(ctx context.Context, client model.SSHClient) (model.SSHClient, error) {
+	return client, nil
+}
+
+func (f *fakeStore) GetSSHClient(ctx context.Context, id string) (model.SSHClient, error) {
+	return model.SSHClient{}, nil
+}
+
+func (f *fakeStore) ListSSHClientsByUser(ctx context.Context, userID string) ([]model.SSHClient, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) TouchSSHClient(ctx context.Context, id string, at time.Time) error { return nil }
+
+func (f *fakeStore) DeleteSSHClient(ctx context.Context, id string) error { return nil }
+
+func (f *fakeStore) CreateSSHAuthorizedKey(ctx context.Context, key model.SSHAuthorizedKey) (model.SSHAuthorizedKey, error) {
+	return key, nil
+}
+
+func (f *fakeStore) GetSSHAuthorizedKey(ctx context.Context, id string) (model.SSHAuthorizedKey, error) {
+	return model.SSHAuthorizedKey{}, nil
+}
+
+func (f *fakeStore) GetSSHAuthorizedKeyByFingerprint(ctx context.Context, userID, fingerprint string) (model.SSHAuthorizedKey, error) {
+	return model.SSHAuthorizedKey{}, nil
+}
+
+func (f *fakeStore) ListSSHAuthorizedKeys(ctx context.Context, userID string) ([]model.SSHAuthorizedKey, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) DeleteSSHAuthorizedKey(ctx context.Context, id string) error { return nil }
+
 func TestBlobStoreEncryptedPod(t *testing.T) {
 	dir := t.TempDir()
 	b := NewBlobStore(dir, 12*1024)

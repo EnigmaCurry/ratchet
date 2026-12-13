@@ -35,6 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         ca-certificates \
         openssh-client \
+        openssh-server \
         iproute2 \
         dnsutils \
         git \

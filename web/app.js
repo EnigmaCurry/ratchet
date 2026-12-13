@@ -1190,6 +1190,13 @@ function renderHeader() {
             <span class="mi-sub">${vaultReady ? `${me.webauthn_count} hardware key${me.webauthn_count === 1 ? "" : "s"}` : "Vault not configured"}</span>
           </span>
         </button>
+        <button type="button" class="user-menu-item" role="menuitem" data-action="open-ssh-access">
+          <span class="mi-icon" aria-hidden="true">🖥</span>
+          <span class="mi-text">
+            <span class="mi-title">SSH Access</span>
+            <span class="mi-sub">Pair workstations &amp; manage SSH keys</span>
+          </span>
+        </button>
         <button type="button" class="user-menu-item" role="menuitem" data-action="open-image-settings">
           <span class="mi-icon" aria-hidden="true">🎨</span>
           <span class="mi-text">
@@ -7374,6 +7381,22 @@ function previewNewPodDefaults(displayName) {
   return { displayPlaceholder: defaultDisplay, slugPlaceholder: `${base}-${k}` };
 }
 
+// Compact hint for the Pod Settings SSH toggle: shows the SSH host and the
+// canonical Zed / Emacs TRAMP / OpenSSH connection strings for this Pod.
+function renderSSHHostHint(slug, encrypted) {
+  const host = `${slug || "pod"}.ratchet`;
+  return `
+    <div class="ssh-host-hint">
+      <div class="small muted" style="margin:8px 0 6px 2px">SSH host: <code class="mono">${esc(host)}</code></div>
+      <div class="code-block" style="margin:0">
+        <pre><code>ssh ${esc(host)}
+zed ssh://${esc(host)}/workspace
+/ssh:${esc(host)}:/workspace/</code></pre>
+      </div>
+      ${encrypted ? `<div class="small muted" style="margin:6px 0 0 2px">Encrypted Pods still require a FIDO2 hardware-key unlock before SSH connects.</div>` : ""}
+    </div>`;
+}
+
 // Active "restore workspace from backup" selection on the New Pod modal. Reset
 // cleanly every time `openPodModal` runs.
 let newPodRestore = {
@@ -7555,6 +7578,15 @@ function openPodModal(existing, opts = {}) {
         }
       </div>
       <div data-pane="access" ${activeTab === "access" ? "" : "hidden"}>
+        <div class="ssh-access-block" style="margin-bottom:16px">
+          <label class="toggle" style="margin-bottom:8px">
+            <input type="checkbox" name="ssh_enabled" id="pod-ssh-enabled-cb" ${p.ssh_enabled ? "checked" : ""}>
+            <span class="track"></span>
+            <span class="label">Enable SSH Access (ProxyCommand)</span>
+          </label>
+          <div class="small muted" style="margin:2px 0 0 2px">Opt-in native <code>ssh</code> / SFTP / rsync into this Pod over Ratchet's HTTPS ingress — no exposed port 22. Encrypted Pods still require a FIDO2 hardware-key unlock.</div>
+          <div id="pod-ssh-hint" hidden></div>
+        </div>
         <label class="toggle" style="margin-bottom:8px">
           <input type="checkbox" name="privileged" ${p.privileged ? "checked" : ""}>
           <span class="track"></span>
@@ -7617,6 +7649,25 @@ function openPodModal(existing, opts = {}) {
           encOpts.hidden = !encCb.checked;
         });
       }
+      const sshCb = root.querySelector("#pod-ssh-enabled-cb");
+      const slugInp = root.querySelector("#pod-slug-input");
+      const sshHintEl = root.querySelector("#pod-ssh-hint");
+      const sshSlug = () => String((slugInp && slugInp.value) || "").trim() || String(p.slug || "").trim() || (isNew && slugInp ? String(slugInp.placeholder || "").trim() : "");
+      const syncSSHHint = () => {
+        if (!sshHintEl) return;
+        const enabled = sshCb ? sshCb.checked : Boolean(p.ssh_enabled);
+        const slug = sshSlug();
+        if (enabled || (!isNew && slug)) {
+          sshHintEl.innerHTML = renderSSHHostHint(slug, Boolean(p.encrypted));
+          sshHintEl.hidden = false;
+        } else {
+          sshHintEl.innerHTML = "";
+          sshHintEl.hidden = true;
+        }
+      };
+      if (sshCb) sshCb.addEventListener("change", syncSSHHint);
+      if (slugInp) slugInp.addEventListener("input", syncSSHHint);
+      syncSSHHint();
       const form = root.querySelector("form");
       if (form) {
         form.addEventListener(
@@ -7637,6 +7688,7 @@ function openPodModal(existing, opts = {}) {
         if (nameInp && slugInp) {
           nameInp.addEventListener("input", () => {
             slugInp.placeholder = previewNewPodDefaults(nameInp.value).slugPlaceholder;
+            syncSSHHint();
           });
         }
 
@@ -11658,6 +11710,56 @@ async function refreshPods() {
   if (state.selectedBotId) await loadThread(state.selectedBotId);
 }
 
+// ---- `?unlock=<pod_slug>` deep link -----------------------------------------
+// Invoked once at initial startup (after `refreshPods`) so a locked encrypted
+// Pod reached via the `ratchet ssh-proxy` browser-unlock fallback opens its
+// FIDO unlock flow automatically. The query param is scrubbed so a reload does
+// not re-trigger the flow.
+async function handleUnlockDeepLink() {
+  let raw = "";
+  try {
+    raw = new URLSearchParams(window.location.search).get("unlock") || "";
+  } catch {
+    return;
+  }
+  if (!raw) return;
+
+  // Clear `?unlock=...` from the URL bar before doing anything else.
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("unlock");
+    window.history.replaceState(window.history.state || null, "", url.pathname + url.search + url.hash);
+  } catch {
+    /* ignore malformed URLs */
+  }
+
+  const slug = raw.trim();
+  const pod = state.pods.find((p) => p.slug === slug || p.id === slug);
+  if (!pod) return;
+
+  if (pod.encrypted && isPodLocked(pod)) {
+    state.selectedBotId = null;
+    state.selectedLockedPodId = pod.id;
+    state.mountedBotId = null;
+    persistSelectedBot();
+    renderSidebar();
+    renderMain();
+    openUnlockPodModal(pod.id);
+    return;
+  }
+
+  const bots = activePodBots(pod);
+  if (bots.length > 0) {
+    state.selectedBotId = bots[0].id;
+    state.selectedLockedPodId = null;
+    state.mountedBotId = null;
+    persistSelectedBot();
+    renderSidebar();
+    renderMain();
+    await loadThread(bots[0].id);
+  }
+}
+
 async function loadThread(botId, opts = {}) {
   const pod = findPodForBot(botId);
   if (pod && isPodLocked(pod)) {
@@ -12110,6 +12212,8 @@ function collectPod(form) {
       .map((s) => s.trim())
       .filter(Boolean),
   };
+  const sshCb = form.querySelector('[name="ssh_enabled"]');
+  if (sshCb) out.ssh_enabled = sshCb.checked;
   if (form.querySelector('[name="env"]')) {
     out.env = kvToObj(get("env"));
   }
@@ -13237,6 +13341,267 @@ async function removePushDevice(deviceId) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// SSH Access (ProxyCommand) modal
+// ---------------------------------------------------------------------------
+
+const SSH_SSHCONFIG_SNIPPET = `Host *.ratchet
+  User ratchet
+  ProxyCommand ratchet ssh-proxy %h
+  ControlMaster auto
+  ControlPath ~/.ssh/cm-ratchet-%r@%h:%p
+  ControlPersist 5m
+  ServerAliveInterval 30`;
+
+let sshPairState = { code: "", serverUrl: "", expiresAt: 0, label: "", timer: 0 };
+
+async function openSSHAccessModal() {
+  openModal("SSH Access · Workstations & Keys", `<div class="muted small"><span class="spinner"></span> Loading…</div>`, {
+    wide: true,
+    onMount: (root) => reloadSSHAccessBody(root),
+  });
+}
+
+async function reloadSSHAccessBody(root) {
+  const bodyEl = (root || $("#modal-root")).querySelector(".modal-body");
+  if (!bodyEl) return;
+  try {
+    const [clientsRes, keysRes] = await Promise.all([api("/api/ssh/clients"), api("/api/ssh/keys")]);
+    const clients = Array.isArray(clientsRes && clientsRes.clients) ? clientsRes.clients : [];
+    const keys = Array.isArray(keysRes && keysRes.keys) ? keysRes.keys : [];
+    bodyEl.innerHTML = renderSSHAccessBody(clients, keys);
+    startSSHPairCountdown();
+  } catch (e) {
+    bodyEl.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+  }
+}
+
+function sshCopyBlock(lang, source) {
+  return `<div class="code-block"><div class="code-block-head"><span class="code-lang">${esc(lang || "code")}</span><button type="button" class="code-copy" data-action="copy-code" title="Copy code">Copy</button></div><pre><code>${esc(source)}</code></pre></div>`;
+}
+
+function renderSSHAccessBody(clients, keys) {
+  return `
+    <section class="notif-section">
+      <h3 class="notif-h">🖥 Paired Workstations &amp; Setup</h3>
+      <div id="ssh-pair-slot">${renderSSHPairSection()}</div>
+      <div style="margin-top:14px">
+        <div class="small muted" style="margin-bottom:6px; font-weight:700; text-transform:uppercase; letter-spacing:0.3px">Paired workstations</div>
+        <div id="ssh-clients-slot">${renderSSHClientsList(clients)}</div>
+      </div>
+    </section>
+    <section class="notif-section">
+      <h3 class="notif-h">🔑 SSH Public Keys</h3>
+      <div id="ssh-keys-slot">${renderSSHKeysList(keys)}</div>
+      ${renderSSHKeyAddForm()}
+    </section>`;
+}
+
+function renderSSHPairSection() {
+  const st = sshPairState;
+  if (st.code) {
+    const cli = `ratchet ssh-login ${st.serverUrl} --code ${st.code}`;
+    return `
+      <div class="pair-result-body">
+        <div class="pair-code-row">
+          <code class="pair-code mono" id="ssh-pair-code-text">${esc(st.code)}</code>
+          <button type="button" class="btn ghost small" data-action="copy-ssh-pair-code">Copy</button>
+        </div>
+        <div class="muted small" id="ssh-pair-countdown">Expires in …</div>
+        <div style="width:100%; margin-top:4px">
+          <div class="small muted" style="margin-bottom:6px">Run this once on the workstation, then append the snippet below to <code>~/.ssh/config</code>:</div>
+          ${sshCopyBlock("shell", cli)}
+        </div>
+        <details class="ssh-config-details" style="width:100%">
+          <summary>~/.ssh/config snippet</summary>
+          <div style="margin-top:8px">${sshCopyBlock("sshconfig", SSH_SSHCONFIG_SNIPPET)}</div>
+        </details>
+      </div>`;
+  }
+  return `
+    <div class="muted small" style="margin-bottom:10px; line-height:1.5">
+      Generate a 5-minute single-use pairing code to link this workstation via <code>ratchet ssh-login</code>. Each paired workstation gets its own revocable credential — never your admin API token.
+    </div>
+    <div class="pair-form-row">
+      <input type="text" id="ssh-pair-label-input" class="pair-label mono" placeholder="Workstation label (optional, e.g. MacBook Pro)" spellcheck="false" autocomplete="off" />
+      <button type="button" class="btn primary" data-action="generate-ssh-pair-code">Generate Pair Code</button>
+    </div>`;
+}
+
+function renderSSHClientsList(clients) {
+  if (!clients.length) {
+    return `<div class="muted small">No paired workstations yet. Generate a pair code above to connect your first workstation.</div>`;
+  }
+  return `<div class="list">${clients
+    .map((c) => {
+      const active = c.status === "active";
+      const lastUsed = c.last_used_at ? fmtDate(c.last_used_at) : "Never";
+      const created = c.created_at ? fmtDate(c.created_at) : "";
+      return `
+      <div class="list-item">
+        <div class="grow">
+          <div class="title">${esc(c.name || "Workstation")} <span class="pill ${active ? "active" : "idle"}">${active ? "Active" : esc(c.status || "Inactive")}</span></div>
+          <div class="sub">Last used ${esc(lastUsed)}${created ? ` · Added ${esc(created)}` : ""}</div>
+        </div>
+        <button type="button" class="btn small danger" data-action="revoke-ssh-client" data-client-id="${escAttr(c.id)}">Revoke</button>
+      </div>`;
+    })
+    .join("")}</div>`;
+}
+
+function fmtSSHFingerprint(fp) {
+  const s = String(fp || "").trim();
+  if (!s) return "";
+  return /^SHA256:/i.test(s) ? s : `SHA256:${s}`;
+}
+
+function renderSSHKeysList(keys) {
+  if (!keys.length) {
+    return `<div class="muted small">No SSH public keys enrolled yet. Add one below to authenticate into Pods with your OpenSSH private key.</div>`;
+  }
+  return `<div class="list">${keys
+    .map((k) => {
+      const created = k.created_at ? fmtDate(k.created_at) : "";
+      return `
+      <div class="list-item">
+        <div class="grow">
+          <div class="title">${esc(k.name || "SSH Key")}</div>
+          <div class="sub mono">${esc(fmtSSHFingerprint(k.fingerprint))}</div>
+          ${created ? `<div class="sub">Added ${esc(created)}</div>` : ""}
+        </div>
+        <button type="button" class="btn small danger" data-action="delete-ssh-key" data-key-id="${escAttr(k.id)}">Delete</button>
+      </div>`;
+    })
+    .join("")}</div>`;
+}
+
+function renderSSHKeyAddForm() {
+  return `
+    <form data-form="ssh-add-key" style="margin-top:14px">
+      <div class="small muted" style="margin-bottom:8px; font-weight:700; text-transform:uppercase; letter-spacing:0.3px">Add SSH Key</div>
+      ${field("Key name", `<input type="text" name="name" placeholder="e.g. MacBook Pro" spellcheck="false" autocomplete="off" />`)}
+      ${field(
+        "Public key",
+        `<textarea name="public_key" rows="3" class="mono" placeholder="ssh-ed25519 AAAA… comment" spellcheck="false" autocomplete="off"></textarea>`,
+        "Paste the single-line contents of ~/.ssh/id_ed25519.pub"
+      )}
+      <div class="ssh-key-form-error fido-meta-error" hidden></div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px">
+        <button type="submit" class="btn primary">Add SSH Key</button>
+      </div>
+    </form>`;
+}
+
+async function generateSSHPairCode() {
+  const labelInput = $("#ssh-pair-label-input");
+  const label = labelInput ? String(labelInput.value || "").trim() : "";
+  const slot = $("#ssh-pair-slot");
+  if (slot) slot.innerHTML = `<div class="muted small"><span class="spinner"></span> Generating pair code…</div>`;
+  try {
+    const res = await api("/api/ssh/pair-code", { method: "POST", body: label ? { label } : {} });
+    sshPairState = {
+      code: res.code || "",
+      serverUrl: res.server_url || "",
+      expiresAt: Date.parse(res.expires_at) || 0,
+      label,
+      timer: sshPairState.timer,
+    };
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+  const slotNow = $("#ssh-pair-slot");
+  if (slotNow) slotNow.innerHTML = renderSSHPairSection();
+  startSSHPairCountdown();
+}
+
+function stopSSHPairCountdown() {
+  if (sshPairState.timer) {
+    clearInterval(sshPairState.timer);
+    sshPairState.timer = 0;
+  }
+}
+
+function startSSHPairCountdown() {
+  stopSSHPairCountdown();
+  const el = $("#ssh-pair-countdown");
+  if (!el) return;
+  const tick = () => {
+    const ms = (sshPairState.expiresAt || 0) - Date.now();
+    if (ms <= 0) {
+      el.textContent = "Pair code expired — generate a new one.";
+      stopSSHPairCountdown();
+      return;
+    }
+    const s = Math.ceil(ms / 1000);
+    const mm = Math.floor(s / 60);
+    const ss = s % 60;
+    el.textContent = `Expires in ${mm}:${String(ss).padStart(2, "0")}`;
+  };
+  tick();
+  sshPairState.timer = setInterval(tick, 1000);
+}
+
+async function revokeSSHClient(clientId) {
+  if (!clientId) return;
+  if (!confirm("Revoke this workstation? Its active SSH sessions will be terminated immediately.")) return;
+  try {
+    await api(`/api/ssh/clients/${encodeURIComponent(clientId)}`, { method: "DELETE" });
+    toast("Workstation revoked", "ok");
+    await reloadSSHAccessBody($("#modal-root"));
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+async function deleteSSHKey(keyId) {
+  if (!keyId) return;
+  if (!confirm("Delete this SSH public key? You will no longer be able to authenticate into Pods with its private key.")) return;
+  try {
+    await api(`/api/ssh/keys/${encodeURIComponent(keyId)}`, { method: "DELETE" });
+    toast("SSH key deleted", "ok");
+    await reloadSSHAccessBody($("#modal-root"));
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+async function addSSHKey(form) {
+  const fd = new FormData(form);
+  const name = String(fd.get("name") || "").trim();
+  const publicKey = String(fd.get("public_key") || "").trim();
+  const errEl = form.querySelector(".ssh-key-form-error");
+  const setError = (msg) => {
+    if (!errEl) return;
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    } else {
+      errEl.textContent = "";
+      errEl.hidden = true;
+    }
+  };
+  setError("");
+  if (!name) {
+    setError("Please enter a name for this key.");
+    return;
+  }
+  if (!publicKey) {
+    setError("Please paste your SSH public key.");
+    return;
+  }
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/ssh/keys", { method: "POST", body: { name, public_key: publicKey } });
+    toast("SSH public key enrolled", "ok");
+    await reloadSSHAccessBody($("#modal-root"));
+  } catch (e) {
+    setError(e.message || String(e));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 const DEFAULT_TTS_PRONUNCIATIONS = [
   { term: "doctl", spoken: "Doe cuttle" },
   { term: "d.rymcg.tech", spoken: "D dot rye mik Jee dot tech" },
@@ -13343,6 +13708,7 @@ async function handleFormSubmit(form) {
   if (kind === "account-image-settings") return saveAccountImageSettings(form);
   if (kind === "tts-pronunciations") return saveTtsPronunciations(form);
   if (kind === "notification-prefs") return saveNotificationPrefs(form);
+  if (kind === "ssh-add-key") return addSSHKey(form);
 }
 
 // ---------------------------------------------------------------------------
@@ -17274,6 +17640,10 @@ document.addEventListener("click", (e) => {
       closeUserMenu();
       void openNotificationsModal();
       break;
+    case "open-ssh-access":
+      closeUserMenu();
+      void openSSHAccessModal();
+      break;
     case "chat-zoom-dec":
       applyChatTextScale(chatTextScale - 0.1, { persist: true, showHud: true });
       break;
@@ -17288,6 +17658,18 @@ document.addEventListener("click", (e) => {
       break;
     case "copy-pair-code":
       copyToClipboard(notifPairState.code || "");
+      break;
+    case "generate-ssh-pair-code":
+      void generateSSHPairCode();
+      break;
+    case "copy-ssh-pair-code":
+      copyToClipboard(sshPairState.code || "");
+      break;
+    case "revoke-ssh-client":
+      void revokeSSHClient(el.dataset.clientId || "");
+      break;
+    case "delete-ssh-key":
+      void deleteSSHKey(el.dataset.keyId || "");
       break;
     case "send-test-push":
       void sendTestPush(el.dataset.deviceId || "");
@@ -18675,6 +19057,7 @@ async function init() {
   }
   await refreshPods();
   await refreshLogs();
+  await handleUnlockDeepLink();
 }
 
 init();

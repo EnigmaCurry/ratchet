@@ -36,6 +36,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
@@ -471,6 +472,12 @@ type fakeSandbox struct {
 	stopKilled    int
 	stopErr       error
 	stopCalls     int
+
+	sshEnsureErr  error
+	sshServeErr   error
+	sshServeCalls int
+	sshServedPods []string
+	sshServedKeys [][]string
 }
 
 type killReq struct {
@@ -816,6 +823,25 @@ func (f *fakeSandbox) ServePodTerminal(ctx context.Context, pod model.Pod, start
 			}
 		}
 	}
+}
+
+func (f *fakeSandbox) EnsurePodRunning(_ context.Context, _ model.Pod) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sshEnsureErr != nil {
+		return "", f.sshEnsureErr
+	}
+	return "fake-container-id", nil
+}
+
+func (f *fakeSandbox) ServePodSSH(_ context.Context, pod model.Pod, authorizedKeys []string) (*sandbox.SSHSession, error) {
+	f.mu.Lock()
+	f.sshServeCalls++
+	f.sshServedPods = append(f.sshServedPods, pod.ID)
+	f.sshServedKeys = append(f.sshServedKeys, append([]string(nil), authorizedKeys...))
+	serveErr := f.sshServeErr
+	f.mu.Unlock()
+	return nil, serveErr
 }
 
 func TestInterviewReplyAndMediaEndpoints(t *testing.T) {
