@@ -6,12 +6,12 @@ import android.os.Bundle
 import com.google.androidbrowserhelper.trusted.LauncherActivity
 
 /**
- * Fullscreen Trusted Web Activity shell for the Ratchet web UI.
+ * Trusted Web Activity / Chrome Custom Tab shell for the Ratchet web UI.
  *
- * Overrides [getLaunchingUrl] so that incoming notification / App-Link intents
- * launch the TWA directly to their deep link (e.g. `https://<host>/#/bot/<id>`)
- * only when the URL is on the configured host; otherwise it falls back to the
- * configured `https://<host>/` home page.
+ * Uses the runtime-configured server origin from [RatchetConfig.currentOrigin]
+ * (stored in [PushStore], with optional build-time default). Incoming
+ * notification intents deep-link directly to `https://<origin>/#/bot/<id>` when
+ * they match the configured origin.
  */
 class RatchetTwaActivity : LauncherActivity() {
 
@@ -27,11 +27,15 @@ class RatchetTwaActivity : LauncherActivity() {
     }
 
     override fun getLaunchingUrl(): Uri {
+        val configuredOrigin = RatchetConfig.currentOrigin(this)
         val data = intent.data
-        if (data != null && data.scheme == "https" && data.host == RatchetConfig.host) {
-            return data
+        if (data != null && data.scheme.equals("https", ignoreCase = true)) {
+            if (configuredOrigin == null || RatchetConfig.isSameOrigin(data.toString(), configuredOrigin)) {
+                return data
+            }
         }
-        return Uri.parse("https://${RatchetConfig.host}/")
+        val origin = configuredOrigin ?: "about:blank"
+        return Uri.parse(if (origin == "about:blank") origin else "$origin/")
     }
 
     /** Opening the app marks prior events as caught up and re-arms the backstop. */

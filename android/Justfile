@@ -117,7 +117,7 @@ deploy variant="debug": (build variant) _check-adb
     echo "Installing $apk onto adb device..."
     adb install -r "$apk"
     echo "Launching $app_id..."
-    adb shell am start -n "$app_id/tech.rymcg.ratchet.RatchetTwaActivity" >/dev/null
+    adb shell am start -n "$app_id/tech.rymcg.ratchet.EntryActivity" >/dev/null
 
 # Print SHA-256 signing-cert fingerprint for RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS (kind: debug | release)
 fingerprint kind="debug": _check-env

@@ -155,11 +155,15 @@ object PushStore {
         remove(c, K_PENDING_LABEL)
     }
 
-    /** Removes all paired credentials and pending state (does not delete the keystore key). */
+    /**
+     * Removes paired push credentials and pending state while preserving the
+     * configured Ratchet server URL (`K_ORIGIN`) so the app still opens your
+     * server after unpairing push notifications.
+     */
     fun clear(c: Context) {
         val editor = prefs(c).edit()
         for (key in listOf(
-            K_ORIGIN, K_DEVICE_ID, K_DEVICE_SECRET, K_LABEL, K_ENDPOINT,
+            K_DEVICE_ID, K_DEVICE_SECRET, K_LABEL, K_ENDPOINT,
             K_UA_PUB, K_UA_PRIV, K_AUTH,
             K_PENDING_CODE, K_PENDING_ORIGIN, K_PENDING_LABEL,
             K_LAST_EVENT_ID, K_LAST_EVENT_AT,

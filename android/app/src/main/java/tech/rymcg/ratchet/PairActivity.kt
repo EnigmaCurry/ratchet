@@ -61,14 +61,15 @@ class PairActivity : AppCompatActivity() {
             setStatus(getString(R.string.pair_failed, "missing origin or code"))
             return
         }
-        if (!RatchetConfig.isValidHttpsUrl(origin)) {
+        val normalizedOrigin = RatchetConfig.normalizeOrigin(origin)
+        if (normalizedOrigin == null) {
             setStatus(getString(R.string.pair_failed, "origin must be https://<host>"))
             return
         }
 
         requestNotificationPermissionIfNeeded()
 
-        PushStore.setPendingOrigin(this, origin)
+        PushStore.setPendingOrigin(this, normalizedOrigin)
         PushStore.setPendingPairCode(this, code)
         PushStore.setPendingLabel(this, label)
 
@@ -175,8 +176,10 @@ class PairActivity : AppCompatActivity() {
     }
 
     private fun launchTwa() {
+        val origin = RatchetConfig.currentOrigin(this) ?: return
         val intent = Intent(this, RatchetTwaActivity::class.java).apply {
-            data = Uri.parse(RatchetConfig.origin + "/")
+            action = Intent.ACTION_VIEW
+            data = Uri.parse("$origin/")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         startActivity(intent)

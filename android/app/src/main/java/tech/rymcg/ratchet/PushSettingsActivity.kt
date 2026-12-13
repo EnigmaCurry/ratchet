@@ -1,6 +1,7 @@
 package tech.rymcg.ratchet
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Button
 import android.widget.EditText
@@ -9,8 +10,11 @@ import androidx.appcompat.app.AppCompatActivity
 import org.unifiedpush.android.connector.UnifiedPush
 
 /**
- * Shows pairing status and exposes manual pairing (desktop-to-phone, without a
- * QR scanner), distributor re-registration and unpairing.
+ * Server URL configuration & UnifiedPush settings.
+ *
+ * Shown automatically on first launch when no server URL is configured, and
+ * reachable anytime via the launcher shortcut ("Server & Push") or Android's
+ * app notification settings.
  */
 class PushSettingsActivity : AppCompatActivity() {
 
@@ -18,22 +22,49 @@ class PushSettingsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_push_settings)
 
-        val origin = findViewById<EditText>(R.id.settings_origin)
-        val code = findViewById<EditText>(R.id.settings_code)
+        val originInput = findViewById<EditText>(R.id.settings_origin)
+        val codeInput = findViewById<EditText>(R.id.settings_code)
         val status = findViewById<TextView>(R.id.settings_status)
         val detail = findViewById<TextView>(R.id.settings_detail)
 
-        origin.setText(PushStore.getOrigin(this) ?: RatchetConfig.origin)
+        originInput.setText(RatchetConfig.currentOrigin(this).orEmpty())
+
+        findViewById<Button>(R.id.settings_open).setOnClickListener {
+            val normalized = RatchetConfig.normalizeOrigin(originInput.text.toString())
+            if (normalized == null) {
+                detail.text = getString(R.string.settings_invalid_origin)
+                return@setOnClickListener
+            }
+
+            // If switching to a different Ratchet instance while paired to an old one,
+            // unregister the old device cleanly so notifications don't mix instances.
+            val previousOrigin = PushStore.getOrigin(this)
+            if (previousOrigin != null && previousOrigin != normalized && PushStore.isPaired(this)) {
+                unpairCurrentServerOnly()
+            }
+
+            PushStore.setOrigin(this, normalized)
+            originInput.setText(normalized)
+            startActivity(
+                Intent(this, RatchetTwaActivity::class.java).apply {
+                    action = Intent.ACTION_VIEW
+                    data = Uri.parse("$normalized/")
+                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                },
+            )
+            finish()
+        }
 
         findViewById<Button>(R.id.settings_pair).setOnClickListener {
-            val o = origin.text.toString().trim()
-            val c = code.text.toString().trim()
-            if (o.isBlank() || c.isBlank()) {
+            val normalized = RatchetConfig.normalizeOrigin(originInput.text.toString())
+            val c = codeInput.text.toString().trim()
+            if (normalized == null || c.isBlank()) {
                 detail.text = getString(R.string.settings_enter_origin_code)
             } else {
+                PushStore.setOrigin(this, normalized)
                 startActivity(
                     Intent(this, PairActivity::class.java)
-                        .putExtra(PairActivity.EXTRA_ORIGIN, o)
+                        .putExtra(PairActivity.EXTRA_ORIGIN, normalized)
                         .putExtra(PairActivity.EXTRA_CODE, c),
                 )
             }
@@ -57,27 +88,31 @@ class PushSettingsActivity : AppCompatActivity() {
     }
 
     private fun refreshStatus(status: TextView, detail: TextView) {
-        val origin = PushStore.getOrigin(this)
+        val origin = RatchetConfig.currentOrigin(this)
         val deviceId = PushStore.getDeviceId(this)
         val distributor = UnifiedPush.getSavedDistributor(this)
 
         if (PushStore.isPaired(this)) {
             status.text = getString(R.string.settings_status_paired)
             detail.text = buildString {
-                append("origin: ").append(origin ?: "(none)").append('\n')
+                append("server: ").append(origin ?: "(not set)").append('\n')
                 append("device: ").append(deviceId ?: "(none)").append('\n')
                 append("distributor: ").append(distributor ?: "(none)")
             }
         } else {
-            status.text = getString(R.string.settings_status_unpaired)
+            status.text = if (origin == null) {
+                getString(R.string.settings_status_setup)
+            } else {
+                getString(R.string.settings_status_unpaired)
+            }
             detail.text = buildString {
-                append("origin: ").append(origin ?: "(none)").append('\n')
+                append("server: ").append(origin ?: "(not set)").append('\n')
                 append("distributor: ").append(distributor ?: "(none)")
             }
         }
     }
 
-    private fun unpair() {
+    private fun unpairCurrentServerOnly() {
         val origin = PushStore.getOrigin(this)
         val deviceId = PushStore.getDeviceId(this)
         val secret = PushStore.getDeviceSecret(this)
@@ -95,6 +130,10 @@ class PushSettingsActivity : AppCompatActivity() {
         PushStore.clear(this)
         UnifiedPush.unregisterApp(this)
         PushBackstopWorker.cancel(this)
+    }
+
+    private fun unpair() {
+        unpairCurrentServerOnly()
         refreshStatus(findViewById(R.id.settings_status), findViewById(R.id.settings_detail))
     }
 }

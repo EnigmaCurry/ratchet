@@ -15,7 +15,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:textAppearance="?attr/textAppearanceHeadline6"
-            android:text="@string/settings_status_unpaired" />
+            android:text="@string/settings_status_setup" />
 
         <TextView
             android:id="@+id/settings_detail"
@@ -38,13 +38,20 @@
             android:layout_height="wrap_content"
             android:inputType="textUri"
             android:autofillHints="url"
-            android:hint="https://ratchet.d.rymcg.tech"
+            android:hint="https://ratchet.example.com"
             android:imeOptions="actionNext" />
+
+        <Button
+            android:id="@+id/settings_open"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/settings_open" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
+            android:layout_marginTop="28dp"
             android:text="@string/settings_code_label"
             android:textAppearance="?attr/textAppearanceBody2" />
 
@@ -53,14 +60,14 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:inputType="text"
-            android:hint="••••-••••-••••"
+            android:hint="Pairing code from Ratchet Notifications modal"
             android:imeOptions="actionDone" />
 
         <Button
             android:id="@+id/settings_pair"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="24dp"
+            android:layout_marginTop="12dp"
             android:text="@string/settings_pair" />
 
         <Button

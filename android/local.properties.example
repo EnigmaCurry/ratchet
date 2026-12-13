@@ -6,11 +6,16 @@
 # sdk.dir=/path/to/Android/Sdk
 
 # ---------------------------------------------------------------------------
-# Ratchet application configuration (overrides gradle.properties defaults).
-# Equivalent environment variables: RATCHET_HOST, RATCHET_APPLICATION_ID.
+# Ratchet application configuration (optional).
+# Leave RATCHET_HOSTS unset to build a universal shareable APK that asks for
+# your Ratchet server URL on first launch.
+# Set comma-separated RATCHET_HOSTS (or RATCHET_HOST) to pre-declare Digital
+# Asset Links for fullscreen URL-bar-free TWA on those hosts (the first host
+# also becomes the default initial server URL).
+# Equivalent environment variables: RATCHET_HOSTS, RATCHET_HOST, RATCHET_APPLICATION_ID.
 # ---------------------------------------------------------------------------
-RATCHET_HOST=ratchet.d.rymcg.tech
-RATCHET_APPLICATION_ID=tech.rymcg.ratchet
+# RATCHET_HOSTS=ratchet.example.com
+# RATCHET_APPLICATION_ID=tech.rymcg.ratchet
 
 # ---------------------------------------------------------------------------
 # Release signing (only needed for `./gradlew assembleRelease` and for

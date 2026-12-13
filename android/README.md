@@ -6,8 +6,10 @@ microphone, etc.) and adds native push notifications via **UnifiedPush** (defaul
 distributor: **ntfy**). Push bodies are end-to-end encrypted with **RFC 8291
 (`aes128gcm`)**, so the relay never sees chat snippets or bot names.
 
-This directory is a self-contained Gradle project. The only build-time coupling
-to the rest of the monorepo is the hostname (`RATCHET_HOST`) baked into the APK.
+This directory is a self-contained Gradle project. **By default it builds a
+universal, shareable APK with no hardcoded server URL**: on first launch it
+prompts for your Ratchet instance URL (`https://...`), and you can switch
+instances anytime via long-press → **Server & Push**.
 
 ---
 
@@ -39,21 +41,38 @@ No FCM / Google Play Services is required.
 
 ---
 
-## Configuration
+## Configuration (Universal APK vs. Fullscreen TWA)
 
-Three override levels, highest precedence first:
+### Universal shareable APK (default)
 
-| Source | Example |
-| :--- | :--- |
-| Environment variables | `RATCHET_HOST=ratchet.example.com ./gradlew assembleDebug` |
-| `android/local.properties` | `RATCHET_HOST=ratchet.example.com` (machine-specific, git-ignored) |
-| `android/gradle.properties` | project defaults (`ratchet.d.rymcg.tech`) |
+Leave `RATCHET_HOSTS` empty (the default in `gradle.properties`). Anyone can
+install the same APK, enter their own `https://...` Ratchet server URL on first
+launch, and pair push notifications via UnifiedPush.
 
-Configurable values:
+> **Chrome Custom Tab vs. URL-bar-free TWA:** Chrome only hides the top URL bar
+> when *both* the server's `/.well-known/assetlinks.json` **and** the signed
+> APK's compiled `asset_statements` declare each other. A universal APK works
+> with any server in a **Chrome Custom Tab** (same Chrome engine, `oauth2-proxy`
+> cookies, WebAuthn PRF hardware-key unlock, WebGL2, `xterm.js`, mic dictation,
+> UnifiedPush, and `#/bot/<id>` deep links), showing only Chrome's slim top URL
+> bar.
+
+### Optional build-time `RATCHET_HOSTS` (hide Chrome URL bar on known hosts)
+
+If you want true URL-bar-free fullscreen TWA for one or more specific instances,
+pass comma-separated `RATCHET_HOSTS` (or a single `RATCHET_HOST`) via env vars
+or `android/local.properties`:
+
+```bash
+RATCHET_HOSTS=ratchet.example.com,ratchet2.example.com just build
+```
+
+The first host also becomes the default initial server URL, while still letting
+you switch to any other Ratchet server at runtime.
 
 | Property | Default | Purpose |
 | :--- | :--- | :--- |
-| `RATCHET_HOST` | `ratchet.d.rymcg.tech` | Origin baked into `DEFAULT_URL`, the App Links intent filter, the DAL statement, and `BuildConfig`. |
+| `RATCHET_HOSTS` (or `RATCHET_HOST`) | *(empty — universal APK)* | Optional comma-separated hosts pre-declared in `asset_statements` for URL-bar-free fullscreen TWA. |
 | `RATCHET_APPLICATION_ID` | `tech.rymcg.ratchet` | Android application id. Must match the server's `RATCHET_ANDROID_PACKAGE`. |
 | `RATCHET_KEYSTORE_PATH` | *(empty)* | Release signing keystore (`.jks`/`.keystore`). |
 | `RATCHET_KEYSTORE_PASSWORD` | *(empty)* | Keystore password. |

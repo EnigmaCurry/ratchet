@@ -33,7 +33,22 @@ fun resolve(name: String, default: String): String {
     return default
 }
 
-val ratchetHost = resolve("RATCHET_HOST", "ratchet.d.rymcg.tech")
+// Optional comma-separated list of trusted hosts for build-time Digital Asset
+// Links (fullscreen TWA without URL bar). Leaving this empty produces a
+// universal shareable APK that prompts for any Ratchet server URL at runtime.
+val rawHosts = resolve("RATCHET_HOSTS", resolve("RATCHET_HOST", ""))
+val trustedHosts = rawHosts
+    .split(",")
+    .map {
+        it.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .trimEnd('/')
+    }
+    .filter { it.isNotBlank() }
+    .distinct()
+
+val defaultOrigin = trustedHosts.firstOrNull()?.let { "https://$it" } ?: ""
 val ratchetApplicationId = resolve("RATCHET_APPLICATION_ID", "tech.rymcg.ratchet")
 
 // Release signing (all four values must be present to enable release signing).
@@ -53,21 +68,22 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
-        // Used by AndroidManifest.xml for the TWA DEFAULT_URL and App Links host.
-        manifestPlaceholders["ratchetHost"] = ratchetHost
+        // Optional initial origin when RATCHET_HOSTS / RATCHET_HOST is provided
+        // at build time; empty for universal shareable APKs.
+        buildConfigField("String", "DEFAULT_ORIGIN", "\"$defaultOrigin\"")
 
-        // Used by RatchetConfig.kt to build the default origin.
-        buildConfigField("String", "RATCHET_HOST", "\"$ratchetHost\"")
-
-        // Digital Asset Links statement for Chrome's TWA verification. Kept in
-        // lock-step with the configured host so App Links / TWA validation works
-        // for any RATCHET_HOST (matches the server-side RATCHET_ANDROID_PACKAGE).
-        resValue(
-            "string",
-            "asset_statements",
-            "[{\"relation\":[\"delegate_permission/common.handle_all_urls\"]," +
-                "\"target\":{\"namespace\":\"web\",\"site\":\"https://$ratchetHost\"}}]",
-        )
+        // Digital Asset Links statements consumed by Chrome for fullscreen TWA
+        // verification on any build-time-declared hosts (empty JSON array for
+        // universal APKs, which still work in Chrome Custom Tabs for any host).
+        val statementsJson = trustedHosts.joinToString(
+            prefix = "[",
+            postfix = "]",
+            separator = ",",
+        ) { host ->
+            "{\"relation\":[\"delegate_permission/common.handle_all_urls\"]," +
+                "\"target\":{\"namespace\":\"web\",\"site\":\"https://$host\"}}"
+        }
+        resValue("string", "asset_statements", statementsJson)
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

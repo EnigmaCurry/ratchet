@@ -49,7 +49,7 @@ object NotificationHelper {
         ensureChannels(context)
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
 
-        val origin = PushStore.getOrigin(context) ?: RatchetConfig.origin
+        val origin = RatchetConfig.currentOrigin(context) ?: return
         val deepUrl = if (payload.deepLink.startsWith("http")) {
             payload.deepLink
         } else {

@@ -2,11 +2,11 @@
 <resources>
     <string name="app_name">Ratchet</string>
     <string name="pair_title">Pair Android Device</string>
-    <string name="push_settings_title">Push Settings</string>
+    <string name="push_settings_title">Server &amp; Push Settings</string>
 
     <!-- Launcher shortcut -->
-    <string name="shortcut_push_settings_short">Push Settings</string>
-    <string name="shortcut_push_settings_long">Ratchet push notifications</string>
+    <string name="shortcut_push_settings_short">Server &amp; Push</string>
+    <string name="shortcut_push_settings_long">Ratchet server &amp; push settings</string>
 
     <!-- Notification channels -->
     <string name="channel_alerts_name">Alerts</string>
@@ -26,14 +26,17 @@
     <string name="pair_install_fdroid">F-Droid</string>
     <string name="pair_install_play">Play Store</string>
 
-    <!-- Settings screen -->
-    <string name="settings_status_paired">Status: paired</string>
-    <string name="settings_status_unpaired">Status: not paired</string>
-    <string name="settings_origin_label">Server origin (https://host)</string>
-    <string name="settings_code_label">Pairing code</string>
-    <string name="settings_pair">Pair</string>
-    <string name="settings_reregister">Re-register</string>
-    <string name="settings_unpair">Unpair device</string>
+    <!-- Settings / setup screen -->
+    <string name="settings_status_setup">Connect to a Ratchet server</string>
+    <string name="settings_status_paired">Push status: paired</string>
+    <string name="settings_status_unpaired">Push status: not paired</string>
+    <string name="settings_origin_label">Ratchet server URL (https://host)</string>
+    <string name="settings_open">Save &amp; Open Ratchet</string>
+    <string name="settings_code_label">Manual pairing code (optional — or pair from inside Ratchet)</string>
+    <string name="settings_pair">Pair Push Notifications</string>
+    <string name="settings_reregister">Re-register UnifiedPush</string>
+    <string name="settings_unpair">Unpair Push Notifications</string>
     <string name="settings_reregister_requested">Re-register requested with the active distributor.</string>
-    <string name="settings_enter_origin_code">Enter the server origin and pairing code.</string>
+    <string name="settings_invalid_origin">Enter a valid https:// server URL (e.g. https://ratchet.example.com).</string>
+    <string name="settings_enter_origin_code">Enter a valid https:// server URL and pairing code.</string>
 </resources>
