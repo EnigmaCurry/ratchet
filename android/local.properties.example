@@ -1,0 +1,25 @@
+# Copy this file to `local.properties` and adjust for your machine.
+# `local.properties` is machine-specific and MUST NOT be committed
+# (it is already covered by android/.gitignore).
+
+## Android SDK location (usually auto-detected; uncomment if needed).
+# sdk.dir=/path/to/Android/Sdk
+
+# ---------------------------------------------------------------------------
+# Ratchet application configuration (overrides gradle.properties defaults).
+# Equivalent environment variables: RATCHET_HOST, RATCHET_APPLICATION_ID.
+# ---------------------------------------------------------------------------
+RATCHET_HOST=ratchet.d.rymcg.tech
+RATCHET_APPLICATION_ID=tech.rymcg.ratchet
+
+# ---------------------------------------------------------------------------
+# Release signing (only needed for `./gradlew assembleRelease` and for
+# publishing the fingerprint into RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS).
+# If any of these is empty/unset, the release build is left unsigned.
+# Equivalent environment variables: RATCHET_KEYSTORE_PATH,
+# RATCHET_KEYSTORE_PASSWORD, RATCHET_KEY_ALIAS, RATCHET_KEY_PASSWORD.
+# ---------------------------------------------------------------------------
+# RATCHET_KEYSTORE_PATH=/absolute/path/to/ratchet-release.jks
+# RATCHET_KEYSTORE_PASSWORD=changeit
+# RATCHET_KEY_ALIAS=ratchet
+# RATCHET_KEY_PASSWORD=changeit

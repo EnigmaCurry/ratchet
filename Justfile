@@ -143,3 +143,32 @@ sandbox-image:
 # Remove local build artifacts
 clean:
     rm -rf bin dist-tmp
+
+# ===========================================================================
+# Android App (android/ — Kotlin TWA + UnifiedPush)
+# ===========================================================================
+
+# Build the Ratchet Android debug + release APKs in android/
+android-build:
+    cd android && ./gradlew assembleDebug assembleRelease
+
+# Print the SHA-256 signing-cert fingerprint for RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS
+android-fingerprint:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd android
+    KEYSTORE="${RATCHET_KEYSTORE_PATH:-}"
+    STOREPASS="${RATCHET_KEYSTORE_PASSWORD:-}"
+    ALIAS="${RATCHET_KEY_ALIAS:-}"
+    KEYPASS="${RATCHET_KEY_PASSWORD:-}"
+    if [ -f local.properties ]; then
+      [ -z "$KEYSTORE" ] && KEYSTORE="$(sed -n 's/^RATCHET_KEYSTORE_PATH=//p' local.properties | tail -n1)"
+      [ -z "$STOREPASS" ] && STOREPASS="$(sed -n 's/^RATCHET_KEYSTORE_PASSWORD=//p' local.properties | tail -n1)"
+      [ -z "$ALIAS" ] && ALIAS="$(sed -n 's/^RATCHET_KEY_ALIAS=//p' local.properties | tail -n1)"
+      [ -z "$KEYPASS" ] && KEYPASS="$(sed -n 's/^RATCHET_KEY_PASSWORD=//p' local.properties | tail -n1)"
+    fi
+    if [ -z "$KEYSTORE" ]; then
+      echo "error: RATCHET_KEYSTORE_PATH not set (set it in android/local.properties or the environment)" >&2
+      exit 1
+    fi
+    keytool -list -v -keystore "$KEYSTORE" -storepass "$STOREPASS" ${ALIAS:+-alias "$ALIAS"} ${KEYPASS:+-keypass "$KEYPASS"} | awk '/SHA256:/{sub(/^[[:space:]]*SHA256:[[:space:]]*/, ""); print; exit}'

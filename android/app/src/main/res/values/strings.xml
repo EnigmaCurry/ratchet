@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ratchet</string>
+    <string name="pair_title">Pair Android Device</string>
+    <string name="push_settings_title">Push Settings</string>
+
+    <!-- Launcher shortcut -->
+    <string name="shortcut_push_settings_short">Push Settings</string>
+    <string name="shortcut_push_settings_long">Ratchet push notifications</string>
+
+    <!-- Notification channels -->
+    <string name="channel_alerts_name">Alerts</string>
+    <string name="channel_alerts_desc">Security alerts and urgent banners</string>
+    <string name="channel_action_name">Action required</string>
+    <string name="channel_action_desc">Questions and secret-access requests needing your input</string>
+    <string name="channel_replies_name">Replies</string>
+    <string name="channel_replies_desc">Assistant replies and test notifications</string>
+
+    <!-- Pair screen -->
+    <string name="pair_working">Waiting for the UnifiedPush distributor to deliver an endpoint…</string>
+    <string name="pair_no_distributor">No UnifiedPush distributor is installed.\n\nInstall ntfy from F-Droid or the Play Store, then return here and try again.</string>
+    <string name="pair_choose_distributor">Choose a UnifiedPush distributor</string>
+    <string name="pair_success">Paired successfully.</string>
+    <string name="pair_failed">Pairing failed: %1$s</string>
+    <string name="pair_cancel">Cancel</string>
+    <string name="pair_install_fdroid">F-Droid</string>
+    <string name="pair_install_play">Play Store</string>
+
+    <!-- Settings screen -->
+    <string name="settings_status_paired">Status: paired</string>
+    <string name="settings_status_unpaired">Status: not paired</string>
+    <string name="settings_origin_label">Server origin (https://host)</string>
+    <string name="settings_code_label">Pairing code</string>
+    <string name="settings_pair">Pair</string>
+    <string name="settings_reregister">Re-register</string>
+    <string name="settings_unpair">Unpair device</string>
+    <string name="settings_reregister_requested">Re-register requested with the active distributor.</string>
+    <string name="settings_enter_origin_code">Enter the server origin and pairing code.</string>
+</resources>
