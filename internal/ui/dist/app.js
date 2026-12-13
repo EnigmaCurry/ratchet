@@ -1594,6 +1594,16 @@ function deselectArchivedOrRemovedBot(botId, preferredPodId) {
   if (pick && !getThread(pick.id).loaded) loadThread(pick.id, { scroll: "bottom" });
 }
 
+let avatarTvPopped = false;
+let avatarTvPopHoldTimer = null;
+
+function clearAvatarTvPopTimer() {
+  if (avatarTvPopHoldTimer) {
+    clearTimeout(avatarTvPopHoldTimer);
+    avatarTvPopHoldTimer = null;
+  }
+}
+
 // Refresh the TV lower-third text/attributes only — never recreate the canvas.
 function syncAvatarTVMeta() {
   const tv = window.avatarTV;
@@ -1603,6 +1613,7 @@ function syncAvatarTVMeta() {
   const selPod = sel ? findPodForBot(sel.id) : null;
   const lockedSel = Boolean(selPod && isPodLocked(selPod));
   const sp = ttsPlayer.speaking && ttsPlayer.current;
+  const collapsed = sidebarCollapsed();
   let label = "STANDBY";
   let channelNum = 1;
   let headId = "ratchet";
@@ -1648,9 +1659,30 @@ function syncAvatarTVMeta() {
     botId = sel.id;
     podId = sel.pod_id;
   }
+
+  // Momentarily pop the corner TV screen larger while a bot TTS summary speaks
+  // with the sidebar collapsed (leaving the full sidebar closed).
+  const shouldPopNow = Boolean(sp && !isPreview && collapsed);
+  if (shouldPopNow) {
+    clearAvatarTvPopTimer();
+    avatarTvPopped = true;
+  } else if (!collapsed) {
+    clearAvatarTvPopTimer();
+    avatarTvPopped = false;
+  } else if (avatarTvPopped && ttsPlayer.queue.length === 0 && !avatarTvPopHoldTimer) {
+    avatarTvPopHoldTimer = setTimeout(() => {
+      avatarTvPopHoldTimer = null;
+      avatarTvPopped = false;
+      syncAvatarTVMeta();
+    }, 500);
+  }
+  const popped = Boolean(collapsed && avatarTvPopped);
+  document.body.classList.toggle("avatar-tv-speaking-pop", popped);
+
   tv.syncMeta({
     speaking: Boolean(sp),
-    collapsed: sidebarCollapsed(),
+    collapsed,
+    popped,
     queueDepth: sp ? ttsPlayer.queue.length : 0,
     botId,
     podId,
@@ -1669,7 +1701,7 @@ function mountAvatarTV() {
   try {
     window.avatarTV.mount($("#avatar-tv-dock"));
     window.avatarTV.setSampleSpeech(sampleSpeech);
-    window.avatarTV.setSidebarCollapsedCb(sidebarCollapsed);
+    window.avatarTV.setSidebarCollapsedCb(() => sidebarCollapsed() && !avatarTvPopped);
     syncAvatarTVMeta();
   } catch {
     /* the TV degrades gracefully */
@@ -2546,7 +2578,11 @@ function stopTtsPlayback(opts = {}) {
     }
   }
   ttsPlayer.activeSources.clear();
-  if (opts.clearQueue !== false) ttsPlayer.queue = [];
+  if (opts.clearQueue !== false) {
+    ttsPlayer.queue = [];
+    clearAvatarTvPopTimer();
+    avatarTvPopped = false;
+  }
   notifyTtsUnlocked();
   ttsPlayer.current = null;
   ttsPlayer.speaking = false;
