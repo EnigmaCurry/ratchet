@@ -3010,6 +3010,80 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 
 /* ------------------------------------------------------------------ toasts */
 .toast-root { position: fixed; bottom: 68px; right: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 200; pointer-events: none; }
+
+/* Disconnected / reconnecting modal (above modals so stale state cannot be mistaken for live) */
+.disconnect-root {
+  position: fixed;
+  inset: 0;
+  z-index: 960;
+  background: rgba(7, 10, 16, 0.78);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.disconnect-root[hidden] { display: none; }
+.disconnect-card {
+  width: 100%;
+  max-width: 380px;
+  background: var(--bg-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 22px 24px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+.disconnect-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.disconnect-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--red);
+  box-shadow: 0 0 10px rgba(248, 81, 73, 0.7);
+  flex: 0 0 auto;
+}
+.disconnect-card.restoring .disconnect-dot {
+  background: var(--accent);
+  box-shadow: 0 0 10px rgba(79, 156, 249, 0.7);
+}
+.disconnect-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+}
+.disconnect-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+.disconnect-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-faint);
+  margin-top: 2px;
+}
+.disconnect-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
 .toast {
   padding: 10px 16px;
   border-radius: 8px;

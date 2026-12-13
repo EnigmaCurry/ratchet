@@ -467,6 +467,9 @@ async function api(path, opts = {}) {
   const res = await fetch(path, init);
   const text = await res.text();
   if (!res.ok) {
+    if (res.status === 401) {
+      markSessionExpired();
+    }
     let msg = `${res.status} ${res.statusText}`;
     if (text) {
       try {
@@ -5807,6 +5810,9 @@ async function postTranscribe(blob, filename, language, mode) {
   // Do NOT set a manual Content-Type header — the browser adds the multipart boundary.
   const res = await fetch("/api/transcribe", { method: "POST", body: fd });
   if (!res.ok) {
+    if (res.status === 401) {
+      markSessionExpired();
+    }
     let msg = `${res.status} ${res.statusText}`;
     try {
       const j = await res.json();
@@ -16064,35 +16070,321 @@ function setupWorkspaceTreeResizer() {
 }
 
 // ---------------------------------------------------------------------------
-// 10. SSE live stream
+// 10. SSE live stream + automatic reconnect & disconnected modal
 // ---------------------------------------------------------------------------
 
-function connectSSE() {
-  const es = new EventSource("/api/events");
-  state.sse = "connecting";
+const SSE_BACKOFF_MS = [2000, 3000, 5000, 8000, 10000];
+const SSE_STALE_TIMEOUT_MS = 45000; // server emits `event: ping` every 15s
+const SSE_DISCONNECT_GRACE_MS = 1500;
+
+let sseSource = null;
+let sseEverConnected = false;
+let sseLastActivityAt = 0;
+let sseReconnectTimer = 0;
+let sseModalGraceTimer = 0;
+let sseReconnectAttempt = 0;
+let sseDisconnectReason = ""; // "" | "offline" | "auth" | "network"
+let sseRestoring = false;
+let sseProbeInFlight = false;
+let sseWatchdogStarted = false;
+
+function disconnectRootEl() {
+  let el = $("#disconnect-root");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "disconnect-root";
+    el.className = "disconnect-root";
+    el.setAttribute("role", "dialog");
+    el.setAttribute("aria-modal", "true");
+    el.setAttribute("aria-labelledby", "disconnect-title");
+    el.hidden = true;
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+function isDisconnectModalVisible() {
+  const el = $("#disconnect-root");
+  return Boolean(el && !el.hidden);
+}
+
+function renderDisconnectModal() {
+  const root = disconnectRootEl();
+  const isAuth = sseDisconnectReason === "auth";
+  const isOffline = sseDisconnectReason === "offline" || (typeof navigator !== "undefined" && navigator.onLine === false);
+  const title = sseRestoring
+    ? "Restoring live state…"
+    : isAuth
+      ? "Session expired"
+      : isOffline
+        ? "Offline"
+        : "Disconnected from Ratchet";
+  const desc = sseRestoring
+    ? "Connection restored. Refreshing bots and messages…"
+    : isAuth
+      ? "Your login session expired while this tab was idle. Sign in again to restore live updates."
+      : isOffline
+        ? "Your device appears to be offline. Waiting for the network to return so live state can sync."
+        : "The live connection to the server was lost, so the messages behind this dialog may be out of date.";
+  const statusText = sseRestoring
+    ? "Syncing latest messages…"
+    : isAuth
+      ? "Checking session in background…"
+      : sseReconnectAttempt > 0
+        ? `Reconnecting automatically (attempt ${sseReconnectAttempt})…`
+        : "Reconnecting automatically…";
+  const primaryBtn = isAuth
+    ? `<button type="button" class="btn primary" data-action="disconnect-reload">Sign in again</button>`
+    : `<button type="button" class="btn primary" data-action="disconnect-retry" ${sseRestoring ? "disabled" : ""}>Retry now</button>`;
+  const secondaryBtn = isAuth
+    ? `<button type="button" class="btn ghost" data-action="disconnect-retry">Check again</button>`
+    : `<button type="button" class="btn ghost" data-action="disconnect-reload">Reload page</button>`;
+
+  root.innerHTML = `
+    <div class="disconnect-card ${sseRestoring ? "restoring" : ""}">
+      <div class="disconnect-head">
+        <span class="disconnect-dot" aria-hidden="true"></span>
+        <h2 class="disconnect-title" id="disconnect-title">${esc(title)}</h2>
+      </div>
+      <p class="disconnect-desc">${esc(desc)}</p>
+      <div class="disconnect-status">
+        <span class="spinner" aria-hidden="true"></span>
+        <span>${esc(statusText)}</span>
+      </div>
+      <div class="disconnect-actions">
+        ${primaryBtn}
+        ${secondaryBtn}
+      </div>
+    </div>`;
+  root.hidden = false;
+}
+
+function hideDisconnectModal() {
+  clearTimeout(sseModalGraceTimer);
+  sseModalGraceTimer = 0;
+  sseRestoring = false;
+  const el = $("#disconnect-root");
+  if (el) {
+    el.hidden = true;
+    el.innerHTML = "";
+  }
+}
+
+function showDisconnectModalSoon(immediate = false) {
+  if (immediate || isDisconnectModalVisible()) {
+    clearTimeout(sseModalGraceTimer);
+    sseModalGraceTimer = 0;
+    renderDisconnectModal();
+    return;
+  }
+  if (sseModalGraceTimer) return;
+  sseModalGraceTimer = setTimeout(() => {
+    sseModalGraceTimer = 0;
+    if (state.sse !== "open" || sseRestoring) {
+      renderDisconnectModal();
+    }
+  }, SSE_DISCONNECT_GRACE_MS);
+}
+
+function closeSSESource() {
+  if (sseSource) {
+    try {
+      sseSource.close();
+    } catch {
+      /* ignore */
+    }
+    sseSource = null;
+  }
+}
+
+function markSessionExpired() {
+  if (sseDisconnectReason === "auth" && isDisconnectModalVisible()) return;
+  sseDisconnectReason = "auth";
+  closeSSESource();
+  state.sse = "closed";
   renderHeader();
   syncLatestPill();
+  showDisconnectModalSoon(true);
+  scheduleSSEReconnect();
+}
+
+function scheduleSSEReconnect(delayOverrideMs) {
+  if (sseReconnectTimer) return;
+  const idx = Math.min(sseReconnectAttempt, SSE_BACKOFF_MS.length - 1);
+  const delay = typeof delayOverrideMs === "number" ? delayOverrideMs : SSE_BACKOFF_MS[idx];
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = 0;
+    void attemptSSEReconnect();
+  }, delay);
+}
+
+async function attemptSSEReconnect(opts = {}) {
+  if (sseProbeInFlight) return;
+  clearTimeout(sseReconnectTimer);
+  sseReconnectTimer = 0;
+  if (opts.resetBackoff) sseReconnectAttempt = 0;
+
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    sseDisconnectReason = "offline";
+    state.sse = "closed";
+    renderHeader();
+    syncLatestPill();
+    showDisconnectModalSoon(true);
+    scheduleSSEReconnect(4000);
+    return;
+  }
+
+  sseProbeInFlight = true;
+  sseReconnectAttempt += 1;
+  if (isDisconnectModalVisible()) renderDisconnectModal();
+
+  let probeOk = false;
+  try {
+    const res = await fetch("/api/me", { method: "GET", cache: "no-store" });
+    if (res.status === 401) {
+      sseDisconnectReason = "auth";
+      state.sse = "closed";
+      renderHeader();
+      syncLatestPill();
+      showDisconnectModalSoon(true);
+    } else if (res.ok) {
+      probeOk = true;
+      sseDisconnectReason = "";
+    } else {
+      sseDisconnectReason = "network";
+      showDisconnectModalSoon(true);
+    }
+  } catch {
+    sseDisconnectReason =
+      typeof navigator !== "undefined" && navigator.onLine === false ? "offline" : "network";
+    showDisconnectModalSoon(true);
+  } finally {
+    sseProbeInFlight = false;
+  }
+
+  if (probeOk) {
+    connectSSE();
+  } else {
+    scheduleSSEReconnect();
+  }
+}
+
+async function restoreLiveStateAfterReconnect() {
+  sseRestoring = true;
+  if (isDisconnectModalVisible()) renderDisconnectModal();
+  try {
+    // Drop stale partial stream buffers; loadThread() re-hydrates any active
+    // server-side live stream snapshot cleanly.
+    state.streams.clear();
+    await Promise.allSettled([refreshMeSilent(), syncOnResume(), refreshLogs()]);
+    sendPresence();
+  } finally {
+    sseRestoring = false;
+    if (state.sse === "open") {
+      hideDisconnectModal();
+    } else if (isDisconnectModalVisible()) {
+      renderDisconnectModal();
+    }
+    syncLatestPill();
+  }
+}
+
+function handleSSEDisconnected(reason, immediateModal = false) {
+  closeSSESource();
+  if (reason) sseDisconnectReason = reason;
+  state.sse = "closed";
+  renderHeader();
+  syncLatestPill();
+  showDisconnectModalSoon(immediateModal);
+  scheduleSSEReconnect();
+}
+
+function ensureSSEWatchdog() {
+  if (sseWatchdogStarted) return;
+  sseWatchdogStarted = true;
+  setInterval(() => {
+    if (document.hidden) return;
+    if (state.sse === "open" && sseLastActivityAt > 0 && Date.now() - sseLastActivityAt > SSE_STALE_TIMEOUT_MS) {
+      handleSSEDisconnected("network", true);
+    }
+  }, 15000);
+  window.addEventListener("offline", () => {
+    handleSSEDisconnected("offline", true);
+  });
+  window.addEventListener("online", () => {
+    if (state.sse !== "open") {
+      void attemptSSEReconnect({ resetBackoff: true });
+    }
+  });
+}
+
+function connectSSE() {
+  ensureSSEWatchdog();
+  clearTimeout(sseReconnectTimer);
+  sseReconnectTimer = 0;
+  closeSSESource();
+
+  const es = new EventSource("/api/events");
+  sseSource = es;
+  const wasDisconnected = sseEverConnected || isDisconnectModalVisible();
+  if (!wasDisconnected) {
+    state.sse = "connecting";
+    renderHeader();
+    syncLatestPill();
+  }
+
+  const touch = () => {
+    sseLastActivityAt = Date.now();
+  };
+
   es.onopen = () => {
-    const wasClosed = state.sse === "closed";
+    if (es !== sseSource) return;
+    touch();
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = 0;
+    clearTimeout(sseModalGraceTimer);
+    sseModalGraceTimer = 0;
+    const needsRestore = sseEverConnected && (state.sse === "closed" || isDisconnectModalVisible());
+    sseEverConnected = true;
+    sseReconnectAttempt = 0;
+    sseDisconnectReason = "";
     state.sse = "open";
     renderHeader();
-    if (wasClosed) {
-      syncOnResume();
-      refreshLogs();
+    if (needsRestore) {
+      void restoreLiveStateAfterReconnect();
     } else {
+      hideDisconnectModal();
       syncLatestPill();
     }
   };
   es.onerror = () => {
-    if (state.sse !== "closed") {
-      state.sse = "closed";
-      renderHeader();
-      syncLatestPill();
+    if (es !== sseSource) return;
+    const permanentlyClosed = es.readyState === EventSource.CLOSED;
+    const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    state.sse = "closed";
+    renderHeader();
+    syncLatestPill();
+    if (permanentlyClosed || offline) {
+      // Browser EventSource stops retrying on 401/502/503 or non-SSE responses;
+      // take over with our own probe + backoff reconnect loop.
+      handleSSEDisconnected(offline ? "offline" : "network", true);
+    } else {
+      showDisconnectModalSoon(false);
+      // If browser's native retry hasn't recovered after a short window,
+      // switch to our probe + backoff loop so it never stalls silently.
+      scheduleSSEReconnect(3000);
     }
   };
-  const onData = (data) => handleSSEEvent(data);
+  const onData = (data) => {
+    if (es !== sseSource) return;
+    touch();
+    handleSSEEvent(data);
+  };
+  es.addEventListener("ping", () => {
+    if (es === sseSource) touch();
+  });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_updated", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "tts_speak", "pods_reordered", "bots_reordered"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "tts_speak", "pods_reordered", "bots_reordered"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -16560,6 +16852,12 @@ document.addEventListener("click", (e) => {
       break;
     case "scroll-latest":
       scrollToLatest();
+      break;
+    case "disconnect-retry":
+      void attemptSSEReconnect({ resetBackoff: true });
+      break;
+    case "disconnect-reload":
+      location.reload();
       break;
     case "jump-turn-prev":
       jumpUserTurn(-1);
@@ -18117,7 +18415,19 @@ async function init() {
         const pod = selectedPod();
         if (pod && !isPodLocked(pod)) markBotRead(state.selectedBotId);
       }
-      if (hiddenMs >= 2000 || state.sse !== "open") {
+      const sseStale =
+        state.sse !== "open" ||
+        !sseSource ||
+        sseSource.readyState === EventSource.CLOSED ||
+        (sseLastActivityAt > 0 && Date.now() - sseLastActivityAt > SSE_STALE_TIMEOUT_MS);
+      if (sseStale) {
+        closeSSESource();
+        state.sse = "closed";
+        renderHeader();
+        syncLatestPill();
+        showDisconnectModalSoon(false);
+        void attemptSSEReconnect({ resetBackoff: true });
+      } else if (hiddenMs >= 2000) {
         syncOnResume();
       }
     } else {

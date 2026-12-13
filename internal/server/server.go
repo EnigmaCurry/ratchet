@@ -688,7 +688,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-keepalive.C:
-			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			_, _ = fmt.Fprint(w, "event: ping\ndata: {}\n\n")
 			flusher.Flush()
 		case ev, open := <-ch:
 			if !open {
