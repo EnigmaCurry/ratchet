@@ -1039,6 +1039,37 @@ function hydrateVisuals(root, pod) {
 // 3. Header & sidebar
 // ---------------------------------------------------------------------------
 
+function closePaneMenu(opts = {}) {
+  if (!state.paneMenuOpen) return;
+  state.paneMenuOpen = false;
+  const pop = $("#pane-dropdown-popover");
+  const btn = $("#pane-dropdown-btn");
+  if (pop) pop.hidden = true;
+  if (btn) {
+    btn.classList.remove("open");
+    btn.setAttribute("aria-expanded", "false");
+  }
+  popMobileBackLayer("pane-menu", Boolean(opts.fromPopstate));
+}
+
+function togglePaneMenu() {
+  state.paneMenuOpen = !state.paneMenuOpen;
+  if (state.paneMenuOpen) closeUserMenu();
+  const pop = $("#pane-dropdown-popover");
+  const btn = $("#pane-dropdown-btn");
+  if (pop && btn) {
+    pop.hidden = !state.paneMenuOpen;
+    btn.classList.toggle("open", state.paneMenuOpen);
+    btn.setAttribute("aria-expanded", state.paneMenuOpen ? "true" : "false");
+  } else {
+    renderHeader();
+  }
+  if (isNarrowWorkspace()) {
+    if (state.paneMenuOpen) pushMobileBackLayer("pane-menu");
+    else popMobileBackLayer("pane-menu");
+  }
+}
+
 function closeUserMenu(opts = {}) {
   if (!state.userMenuOpen) return;
   state.userMenuOpen = false;
@@ -1054,6 +1085,7 @@ function closeUserMenu(opts = {}) {
 
 function toggleUserMenu() {
   state.userMenuOpen = !state.userMenuOpen;
+  if (state.userMenuOpen) closePaneMenu();
   const pop = $("#user-menu-popover");
   const btn = $("#user-email-btn");
   if (pop && btn) {
@@ -1330,6 +1362,7 @@ function setMobileActivePane(pane, opts = {}) {
   if (!opts.skipLayout) {
     applyWorkspaceLayout();
     syncWorkspacePane();
+    renderHeader();
     if (selectedBot()) updateThreadHead(selectedBot());
   }
 }
@@ -13287,7 +13320,9 @@ function applyWorkspaceTreeSplit(host) {
 }
 
 function renderWsTopSwitcher(pod) {
-  if (isNarrowWorkspace()) return renderPaneSwitcher();
+  // In narrow/phone single-pane mode the top header already renders the view
+  // switcher above #workspace-pane, so omit the duplicate pane-level bar.
+  if (isNarrowWorkspace()) return "";
   return `
     <div class="ws-view-bar">
       ${renderWsViewPill()}
@@ -13310,11 +13345,33 @@ function renderPaneSwitcher() {
   const dot = state.unreadShownFile ? `<span class="pane-dot"></span>` : "";
   const pod = selectedPod();
   const live = Boolean(pod && pod.vm_status && pod.vm_status.tmux_active);
+  const cur = state.mobileActivePane || "chat";
+  if (workspaceBreakpoint() === "phone") {
+    const open = Boolean(state.paneMenuOpen);
+    const curLabel = cur === "files" ? "📁 Files" : cur === "terminal" ? "&gt;_ Term" : "💬 Chat";
+    const triggerDot = cur !== "files" && state.unreadShownFile
+      ? `<span class="pane-dot"></span>`
+      : cur === "terminal" && live
+        ? `<span class="pane-dot live"></span>`
+        : "";
+    return `
+      <div class="pane-dropdown-wrap">
+        <button type="button" id="pane-dropdown-btn" class="pane-dropdown-btn ${open ? "open" : ""}" data-action="toggle-pane-menu" aria-haspopup="menu" aria-expanded="${open}" title="Switch view">
+          <span class="pane-dropdown-label">${curLabel}${triggerDot}</span>
+          <span class="pane-dropdown-caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="pane-dropdown-popover" id="pane-dropdown-popover" role="menu" ${open ? "" : "hidden"}>
+          <button type="button" class="pane-dropdown-item ${cur === "chat" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="chat"><span>💬 Chat</span></button>
+          <button type="button" class="pane-dropdown-item ${cur === "files" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="files"><span>📁 Files</span>${dot}</button>
+          <button type="button" class="pane-dropdown-item ${cur === "terminal" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="terminal"><span>&gt;_ Terminal</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>
+        </div>
+      </div>`;
+  }
   return `
     <div class="pane-switcher">
-      <button type="button" class="pane-switcher-btn ${state.mobileActivePane === "chat" ? "active" : ""}" data-action="set-mobile-pane" data-pane="chat">💬 Chat</button>
-      <button type="button" class="pane-switcher-btn ${state.mobileActivePane === "files" ? "active" : ""}" data-action="set-mobile-pane" data-pane="files">📁 Files${dot}</button>
-      <button type="button" class="pane-switcher-btn ${state.mobileActivePane === "terminal" ? "active" : ""}" data-action="set-mobile-pane" data-pane="terminal">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
+      <button type="button" class="pane-switcher-btn ${cur === "chat" ? "active" : ""}" data-action="set-mobile-pane" data-pane="chat">💬 Chat</button>
+      <button type="button" class="pane-switcher-btn ${cur === "files" ? "active" : ""}" data-action="set-mobile-pane" data-pane="files">📁 Files${dot}</button>
+      <button type="button" class="pane-switcher-btn ${cur === "terminal" ? "active" : ""}" data-action="set-mobile-pane" data-pane="terminal">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
     </div>`;
 }
 
@@ -16210,6 +16267,7 @@ function downloadText(filename, text, mime) {
 document.addEventListener("click", (e) => {
   if (!e.target.closest(".composer-menu-wrap")) closeComposerMenus();
   if (!e.target.closest(".user-menu-wrap")) closeUserMenu();
+  if (!e.target.closest(".pane-dropdown-wrap")) closePaneMenu();
   // Clickable /workspace/... links open straight in the side-by-side File Viewer
   // instead of navigating (or opening a new browser tab).
   const anchor = e.target.closest("a[href]");
@@ -16247,7 +16305,11 @@ document.addEventListener("click", (e) => {
       jumpUserTurn(1);
       break;
     // /workspace File Browser & Viewer (and Pod-wide tmux Terminal)
+    case "toggle-pane-menu":
+      togglePaneMenu();
+      break;
     case "set-mobile-pane": {
+      closePaneMenu();
       setMobileActivePane(el.dataset.pane);
       break;
     }
@@ -17609,6 +17671,8 @@ function setupMobileSidebarGestures() {
       }
     } else if (top === "user-menu") {
       closeUserMenu({ fromPopstate: true });
+    } else if (top === "pane-menu") {
+      closePaneMenu({ fromPopstate: true });
     } else if (top === "composer-menu") {
       closeComposerMenus({ fromPopstate: true });
     } else if (top === "drawer") {
