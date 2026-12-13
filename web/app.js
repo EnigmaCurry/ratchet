@@ -2868,9 +2868,15 @@ function renderComposerSettingsMenu(bot) {
   const autoSub = sttOn
     ? "Send automatically after voice transcription"
     : "Send automatically after voice transcription (voice input not configured)";
+  const touchLike = isMobileDrawerViewport() || (typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches);
+  const pttTitle = touchLike ? "🎙 Push to talk" : "🎙 Push to talk (Space)";
   const pttSub = sttOn
-    ? "Hold Spacebar when unfocused to talk (Esc unfocuses input)"
-    : "Hold Spacebar when unfocused to talk (voice input not configured)";
+    ? (twaMessagePort
+        ? "Hold 🎙 mic button or Volume Up/Down to talk (quick tap still adjusts volume)"
+        : touchLike
+          ? "Hold 🎙 mic button to talk (or Spacebar with keyboard)"
+          : "Hold Spacebar when unfocused to talk (Esc unfocuses input)")
+    : "Hold to talk (voice input not configured)";
   const ttsOn = ttsServerEnabled();
   const botTts = Boolean(bot && bot.tts_enabled);
   return `
@@ -2880,7 +2886,7 @@ function renderComposerSettingsMenu(bot) {
       <span class="mi-switch"><span class="mi-switch-knob"></span></span>
     </button>
     <button type="button" class="composer-menu-toggle voice-ptt ${pttOn ? "active" : ""}" data-action="voice-push-to-talk" role="switch" aria-checked="${pttOn ? "true" : "false"}">
-      <span class="mi-main"><span>🎙 Push to talk (Space)</span><span class="mi-sub">${pttSub}</span></span>
+      <span class="mi-main"><span>${pttTitle}</span><span class="mi-sub">${pttSub}</span></span>
       <span class="mi-switch"><span class="mi-switch-knob"></span></span>
     </button>
     <button type="button" class="composer-menu-toggle tts-auto ${botTts ? "active" : ""}" data-action="bot-tts-toggle" data-bot-id="${escAttr(bot.id)}" role="switch" aria-checked="${botTts ? "true" : "false"}" ${!ttsOn ? "disabled" : ""}>
@@ -5091,10 +5097,121 @@ const voice = {
   inflight: false,
   inflightPromise: null,
   anchor: null, // {kind, findInput, start, end, needsSpace, botId}
-  ptt: false, // true when current session was started via Spacebar push-to-talk
+  ptt: false, // true when current session was started via push-to-talk
+  pttSource: null, // "space" | "volume" | "mic" | null
 };
 
 let pttSpaceHeld = false;
+let pttVolumeHeld = false;
+let pttMicHeld = false;
+let suppressMicClickUntil = 0;
+let twaMessagePort = null;
+
+function syncTwaPttArm() {
+  if (!twaMessagePort) return;
+  const armed = Boolean(pushToTalkEnabled() && sttEnabled() && !document.hidden);
+  try {
+    twaMessagePort.postMessage(JSON.stringify({ type: "ptt-arm", armed }));
+  } catch {
+    /* ignore detached port */
+  }
+}
+
+function handleTwaBridgeMessage(raw) {
+  let msg = null;
+  if (typeof raw === "string") {
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+  } else if (raw && typeof raw === "object") {
+    msg = raw;
+  }
+  if (!msg || typeof msg.type !== "string") return;
+  if (msg.type === "bridge-ready") {
+    syncTwaPttArm();
+    return;
+  }
+  if (msg.type === "ptt-start") {
+    if (!pushToTalkEnabled() || !sttEnabled()) return;
+    const bot = selectedBot();
+    const pod = selectedPod();
+    if (!bot || !pod || isPodLocked(pod)) return;
+    closeComposerMenus();
+    if (voice.state === "idle") {
+      pttVolumeHeld = true;
+      startVoice({ kind: "composer", botId: bot.id }, { ptt: true, pttSource: "volume" });
+    }
+    return;
+  }
+  if (msg.type === "ptt-stop") {
+    const wasHeld = pttVolumeHeld;
+    pttVolumeHeld = false;
+    if ((wasHeld || voice.pttSource === "volume") && voice.ptt && (voice.state === "recording" || voice.state === "requesting")) {
+      finishVoice(true);
+    }
+    return;
+  }
+  if (msg.type === "ptt-cancel") {
+    pttVolumeHeld = false;
+    if (voice.ptt && voice.pttSource === "volume" && (voice.state === "recording" || voice.state === "requesting")) {
+      finishVoice(false);
+    }
+  }
+}
+
+function setupTwaPttBridge() {
+  window.addEventListener("message", (event) => {
+    const port = event.ports && event.ports[0];
+    if (!port) return;
+    twaMessagePort = port;
+    port.onmessage = (portEvent) => handleTwaBridgeMessage(portEvent.data);
+    if (typeof port.start === "function") port.start();
+    syncTwaPttArm();
+  });
+}
+
+function setupMicHoldToTalk() {
+  const appEl = document.getElementById("app");
+  if (!appEl) return;
+
+  appEl.addEventListener("contextmenu", (e) => {
+    if (e.target && typeof e.target.closest === "function" && e.target.closest("#voice-mic-btn")) {
+      e.preventDefault();
+    }
+  });
+
+  appEl.addEventListener("touchstart", (e) => {
+    if (!pushToTalkEnabled() || !sttEnabled()) return;
+    if (e.touches.length !== 1) return;
+    const btn = e.target && typeof e.target.closest === "function" ? e.target.closest("#voice-mic-btn") : null;
+    if (!btn || btn.disabled) return;
+    if (voice.state !== "idle") return;
+    const bot = selectedBot();
+    const pod = selectedPod();
+    if (!bot || !pod || isPodLocked(pod)) return;
+    e.preventDefault();
+    closeComposerMenus();
+    pttMicHeld = true;
+    btn.classList.add("ptt-holding");
+    startVoice({ kind: "composer", botId: bot.id }, { ptt: true, pttSource: "mic" });
+  }, { passive: false });
+
+  const endMicHold = () => {
+    if (!pttMicHeld) return;
+    pttMicHeld = false;
+    suppressMicClickUntil = Date.now() + 450;
+    const btn = $("#voice-mic-btn");
+    if (btn) btn.classList.remove("ptt-holding");
+    if (voice.ptt && voice.pttSource === "mic" && (voice.state === "recording" || voice.state === "requesting")) {
+      finishVoice(true);
+    }
+  };
+
+  window.addEventListener("touchend", endMicHold, { passive: true });
+  window.addEventListener("touchcancel", endMicHold, { passive: true });
+}
 
 function sttEnabled() {
   return !!(state.me && state.me.stt_enabled);
@@ -5112,8 +5229,11 @@ function pushToTalkEnabled() {
 }
 function setPushToTalk(v) {
   storageSet("ratchet.pushToTalk", v ? "on" : "off");
+  syncTwaPttArm();
   if (!v && voice.ptt && (voice.state === "recording" || voice.state === "requesting")) {
     pttSpaceHeld = false;
+    pttVolumeHeld = false;
+    pttMicHeld = false;
     finishVoice(false);
   }
 }
@@ -5200,15 +5320,19 @@ function voiceReset() {
   voice.target = null;
   voice.cancelled = false;
   voice.ptt = false;
+  voice.pttSource = null;
   renderVoiceUI();
 }
 
 function renderVoiceBar() {
   if (voice.state === "recording") {
     const doneLabel = voiceAutoSend() ? "Transcribe & Send" : "🎙 Done";
-    const pttHint = voice.ptt
-      ? `<span class="voice-ptt-hint">${voiceAutoSend() ? "Release Space to send" : "Release Space when done"}</span>`
-      : "";
+    let pttHint = "";
+    if (voice.ptt) {
+      const releaseTarget =
+        voice.pttSource === "volume" ? "Volume" : voice.pttSource === "mic" ? "mic" : "Space";
+      pttHint = `<span class="voice-ptt-hint">${voiceAutoSend() ? `Release ${releaseTarget} to send` : `Release ${releaseTarget} when done`}</span>`;
+    }
     const bars = Array.from({ length: 16 }, () => '<span class="voice-bar"></span>').join("");
     return `
       <div class="voice-bar-card recording">
@@ -5237,7 +5361,8 @@ function updateVoiceMicButton() {
   btn.classList.toggle("recording", voice.state === "recording");
   btn.classList.toggle("transcribing", voice.state === "transcribing");
   btn.classList.toggle("requesting", voice.state === "requesting");
-  btn.disabled = voice.state === "transcribing" || voice.state === "requesting";
+  btn.classList.toggle("ptt-holding", pttMicHeld);
+  btn.disabled = voice.state === "transcribing" || (voice.state === "requesting" && !pttMicHeld);
   btn.textContent = voice.state === "recording" ? "⏹" : "🎙";
   const title = voiceMicTitle();
   btn.title = title;
@@ -5270,8 +5395,11 @@ function updatePushToTalkButton() {
 }
 
 function toggleVoice(target) {
+  if (Date.now() < suppressMicClickUntil) return;
   if (voice.state === "recording") {
     pttSpaceHeld = false;
+    pttVolumeHeld = false;
+    pttMicHeld = false;
     finishVoice(true);
     return;
   }
@@ -5294,6 +5422,7 @@ async function startVoice(target, opts = {}) {
     stopTtsPlayback();
   }
   voice.ptt = Boolean(opts.ptt);
+  voice.pttSource = opts.ptt ? (opts.pttSource || "space") : null;
   voice.target = target;
   voice.chunks = [];
   voice.pcmChunks = [];
@@ -9539,6 +9668,7 @@ async function refreshMeSilent() {
   try {
     state.me = await api("/api/me");
     renderHeader();
+    syncTwaPttArm();
   } catch {
     /* ignore */
   }
@@ -17513,8 +17643,10 @@ window.addEventListener("keyup", (e) => {
 });
 
 window.addEventListener("blur", () => {
-  if (pttSpaceHeld || voice.ptt) {
+  if (pttSpaceHeld || pttVolumeHeld || pttMicHeld || voice.ptt) {
     pttSpaceHeld = false;
+    pttVolumeHeld = false;
+    pttMicHeld = false;
     if (voice.ptt) {
       if (voice.state === "recording") finishVoice(true);
       else if (voice.state === "requesting") finishVoice(false);
@@ -17876,6 +18008,8 @@ async function init() {
   mountAvatarTV();
   setupChatPinchZoom();
   setupMobileSidebarGestures();
+  setupTwaPttBridge();
+  setupMicHoldToTalk();
   window.addEventListener("resize", syncResponsiveWorkspaceMode);
   let lastMobileViewportH = window.innerHeight;
   let mobileKeyboardWasOpen = false;
@@ -17918,7 +18052,14 @@ async function init() {
         const pod = selectedPod();
         if (pod && !isPodLocked(pod)) markBotRead(state.selectedBotId);
       }
+    } else if (pttVolumeHeld || pttMicHeld) {
+      pttVolumeHeld = false;
+      pttMicHeld = false;
+      if (voice.ptt && (voice.state === "recording" || voice.state === "requesting")) {
+        finishVoice(voice.state === "recording");
+      }
     }
+    syncTwaPttArm();
     sendPresence();
   });
   window.addEventListener("focus", () => sendPresence());
@@ -17986,6 +18127,7 @@ async function init() {
   try {
     state.me = await api("/api/me");
     renderHeader();
+    syncTwaPttArm();
   } catch {
     /* the header degrades gracefully without /api/me */
   }

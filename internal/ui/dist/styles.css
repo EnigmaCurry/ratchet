@@ -2193,9 +2193,18 @@ button.turn-live-status:hover {
 .composer textarea:focus { border-color: var(--accent-soft); box-shadow: 0 0 0 3px rgba(79, 156, 249, 0.14); }
 
 /* Voice input */
-.voice-btn { padding: 5px 11px; font-size: 14px; line-height: 1.4; min-height: 40px; }
+.voice-btn {
+  padding: 5px 11px;
+  font-size: 14px;
+  line-height: 1.4;
+  min-height: 40px;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+}
 #send-btn { min-height: 40px; }
-.voice-btn.recording { border-color: var(--red); color: var(--red); background: rgba(248, 81, 73, 0.12); animation: pulse 1.1s infinite; }
+.voice-btn.recording, .voice-btn.ptt-holding { border-color: var(--red); color: var(--red); background: rgba(248, 81, 73, 0.12); animation: pulse 1.1s infinite; }
 .voice-btn.transcribing, .voice-btn.requesting { opacity: 0.55; cursor: default; }
 .voice-btn.stt-disabled { opacity: 0.45; color: var(--text-faint); border-color: var(--border); cursor: not-allowed; }
 

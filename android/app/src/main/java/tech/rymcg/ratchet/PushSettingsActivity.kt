@@ -3,6 +3,7 @@ package tech.rymcg.ratchet
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
@@ -79,6 +80,10 @@ class PushSettingsActivity : AppCompatActivity() {
             unpair()
         }
 
+        findViewById<Button>(R.id.settings_volume_ptt_open).setOnClickListener {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+
         refreshStatus(status, detail)
     }
 
@@ -91,6 +96,12 @@ class PushSettingsActivity : AppCompatActivity() {
         val origin = RatchetConfig.currentOrigin(this)
         val deviceId = PushStore.getDeviceId(this)
         val distributor = UnifiedPush.getSavedDistributor(this)
+        val pttStatus = findViewById<TextView>(R.id.settings_volume_ptt_status)
+        pttStatus.text = if (VolumePttService.isEnabled(this)) {
+            getString(R.string.settings_volume_ptt_enabled)
+        } else {
+            getString(R.string.settings_volume_ptt_disabled)
+        }
 
         if (PushStore.isPaired(this)) {
             status.text = getString(R.string.settings_status_paired)

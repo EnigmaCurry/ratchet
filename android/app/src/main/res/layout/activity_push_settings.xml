@@ -84,6 +84,28 @@
             android:layout_marginTop="8dp"
             android:text="@string/settings_unpair" />
 
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="28dp"
+            android:text="@string/settings_volume_ptt_label"
+            android:textAppearance="?attr/textAppearanceHeadline6" />
+
+        <TextView
+            android:id="@+id/settings_volume_ptt_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:textAppearance="?attr/textAppearanceBody2"
+            android:lineSpacingExtra="4dp" />
+
+        <Button
+            android:id="@+id/settings_volume_ptt_open"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="@string/settings_volume_ptt_btn" />
+
     </LinearLayout>
 
 </ScrollView>

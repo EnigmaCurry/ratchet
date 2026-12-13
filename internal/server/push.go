@@ -97,7 +97,10 @@ func (s *Server) handleAssetLinks(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	writeJSON(w, http.StatusOK, []assetLinksStatement{{
-		Relation: []string{"delegate_permission/common.handle_all_urls"},
+		Relation: []string{
+			"delegate_permission/common.handle_all_urls",
+			"delegate_permission/common.use_as_origin",
+		},
 		Target: assetLinksTarget{
 			Namespace:              "android_app",
 			PackageName:            s.deps.Cfg.AndroidPackage,

@@ -2,24 +2,30 @@ package tech.rymcg.ratchet
 
 import android.net.Uri
 import android.os.Bundle
-import com.google.androidbrowserhelper.trusted.LauncherActivity
+import androidx.appcompat.app.AppCompatActivity
 
 /**
- * Trusted Web Activity / Chrome Custom Tab shell for the Ratchet web UI.
+ * Trusted Web Activity / Chrome Custom Tab trampoline for the Ratchet web UI.
  *
- * Uses the runtime-configured server origin from [RatchetConfig.currentOrigin]
- * (stored in [PushStore], with optional build-time default). Incoming
- * notification intents deep-link directly to `https://<origin>/#/bot/<id>` when
- * they match the configured origin.
+ * Delegates to [TwaPostMessageBridge] so every launch (app icon, pairing, and
+ * notification deep links) reuses a single verified Custom Tabs session with an
+ * active `postMessage` channel for hardware Volume-button Push-to-Talk.
  */
-class RatchetTwaActivity : LauncherActivity() {
+class RatchetTwaActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         onAppOpened()
+
+        val targetUrl = resolveLaunchingUrl()
+        TwaPostMessageBridge.launch(this, targetUrl) {
+            if (!isFinishing && !isDestroyed) {
+                finish()
+            }
+        }
     }
 
-    override fun getLaunchingUrl(): Uri {
+    private fun resolveLaunchingUrl(): Uri {
         val configuredOrigin = RatchetConfig.currentOrigin(this)
         val data = intent.data
         if (data != null && data.scheme.equals("https", ignoreCase = true)) {

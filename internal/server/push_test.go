@@ -128,7 +128,7 @@ func TestAssetLinksConfiguredAndUnconfigured(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
 		t.Fatalf("decode assetlinks: %v", err)
 	}
-	if len(doc) != 1 || doc[0].Target.PackageName != "tech.rymcg.ratchet" || len(doc[0].Target.SHA256CertFingerprints) != 2 {
+	if len(doc) != 1 || doc[0].Target.PackageName != "tech.rymcg.ratchet" || len(doc[0].Target.SHA256CertFingerprints) != 2 || len(doc[0].Relation) != 2 {
 		t.Fatalf("unexpected assetlinks doc: %+v", doc)
 	}
 }

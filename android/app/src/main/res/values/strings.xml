@@ -39,4 +39,13 @@
     <string name="settings_reregister_requested">Re-register requested with the active distributor.</string>
     <string name="settings_invalid_origin">Enter a valid https:// server URL (e.g. https://ratchet.example.com).</string>
     <string name="settings_enter_origin_code">Enter a valid https:// server URL and pairing code.</string>
+    <string name="settings_volume_ptt_label">Hardware Volume Push-to-Talk</string>
+    <string name="settings_volume_ptt_btn">Open Accessibility Settings</string>
+    <string name="settings_volume_ptt_enabled">Enabled — hold Volume Up or Down while Ratchet is open with Push to talk on (quick tap still changes volume).</string>
+    <string name="settings_volume_ptt_disabled">Disabled — enable "Ratchet Volume Push-to-Talk" in Android Accessibility Settings to hold Volume Up/Down as Push-to-Talk. (On GrapheneOS/Android 13+, first tap App Info → ⋮ → Allow restricted settings.)</string>
+
+    <!-- Accessibility service (hardware Volume PTT) -->
+    <string name="volume_ptt_service_label">Ratchet Volume Push-to-Talk</string>
+    <string name="volume_ptt_service_summary">Hold Volume Up or Down for Push-to-Talk while Ratchet is open</string>
+    <string name="volume_ptt_service_desc">Lets you hold Volume Up or Volume Down as a Push-to-Talk button when Ratchet is visible with Push-to-Talk enabled. Quick presses still change media volume normally, and screen content is never read.</string>
 </resources>

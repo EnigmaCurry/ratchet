@@ -130,7 +130,7 @@ android {
             postfix = "]",
             separator = ",",
         ) { host ->
-            """{\"relation\":[\"delegate_permission/common.handle_all_urls\"],\"target\":{\"namespace\":\"web\",\"site\":\"https://$host\"}}"""
+            """{\"relation\":[\"delegate_permission/common.handle_all_urls\",\"delegate_permission/common.use_as_origin\"],\"target\":{\"namespace\":\"web\",\"site\":\"https://$host\"}}"""
         }
         resValue("string", "asset_statements", statementsJson)
 
@@ -177,8 +177,9 @@ android {
 }
 
 dependencies {
-    // Trusted Web Activity shell (LauncherActivity).
+    // Trusted Web Activity shell + Custom Tabs postMessage bridge.
     implementation("com.google.androidbrowserhelper:androidbrowserhelper:2.5.0")
+    implementation("androidx.browser:browser:1.8.0")
 
     // UnifiedPush connector (2.x: onNewEndpoint(endpoint: String), onMessage(message: ByteArray)).
     implementation("org.unifiedpush.android:connector:2.5.0")
