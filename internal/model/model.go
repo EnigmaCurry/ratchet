@@ -698,6 +698,7 @@ type TTSSpeakPayload struct {
 	Voice string `json:"voice,omitempty"`
 	Phase string `json:"phase,omitempty"` // "opening" | "followup" | "fallback"
 	Seq   int64  `json:"seq,omitempty"`
+	TS    string `json:"ts,omitempty"` // RFC 3339 UTC creation timestamp for client live-only staleness filtering
 }
 
 // Store persists all Control Plane entities in SQLite (WAL + FTS5).

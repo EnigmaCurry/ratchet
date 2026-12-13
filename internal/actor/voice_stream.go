@@ -128,6 +128,7 @@ func (e *Engine) emitFallbackTTSSummary(ctx context.Context, pod model.Pod, bot 
 			Voice: e.ttsVoiceFor(bot),
 			Phase: "fallback",
 			Seq:   savedAsst.Seq,
+			TS:    time.Now().UTC().Format(time.RFC3339),
 		},
 	})
 }

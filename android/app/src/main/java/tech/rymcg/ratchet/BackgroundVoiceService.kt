@@ -21,6 +21,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -52,6 +53,7 @@ class BackgroundVoiceService : Service() {
         val text: String,
         val voice: String,
         val botName: String,
+        val enqueuedAtMs: Long = System.currentTimeMillis(),
     )
 
     private val queue = LinkedBlockingQueue<Announcement>()
@@ -118,6 +120,7 @@ class BackgroundVoiceService : Service() {
             wakeLock?.acquire(MAX_WAKELOCK_MS)
             while (true) {
                 val item = queue.poll(300, TimeUnit.MILLISECONDS) ?: break
+                if (System.currentTimeMillis() - item.enqueuedAtMs > MAX_LIVE_AGE_MS) continue
                 if (!shouldSpeakNow(this)) continue
                 speakOne(item)
             }
@@ -351,18 +354,20 @@ class BackgroundVoiceService : Service() {
         private const val NOTIF_ID = 4201
         private const val MAX_QUEUE_SIZE = 4
         private const val MAX_WAKELOCK_MS = 45_000L
+        private const val MAX_LIVE_AGE_MS = 60_000L
 
         private const val EXTRA_TEXT = "tech.rymcg.ratchet.extra.VOICE_TEXT"
         private const val EXTRA_VOICE = "tech.rymcg.ratchet.extra.VOICE_NAME"
         private const val EXTRA_BOT_NAME = "tech.rymcg.ratchet.extra.VOICE_BOT_NAME"
 
         /**
-         * Enqueues a background spoken announcement if the user's mode and
-         * current device state (headphones, DND, ringer, call, TWA visibility)
-         * allow speaking right now.
+         * Enqueues a background spoken announcement if the notification is live
+         * (not backlog flushed after reconnect) and the user's mode + device
+         * state (headphones, DND, ringer, call, TWA visibility) allow speaking.
          */
         fun enqueue(context: Context, payload: PushPayload) {
             if (payload.redacted || payload.spokenText.isBlank()) return
+            if (isPayloadStale(payload.ts)) return
             if (!shouldSpeakNow(context)) return
 
             val intent = Intent(context, BackgroundVoiceService::class.java).apply {
@@ -412,6 +417,16 @@ class BackgroundVoiceService : Service() {
                 return false
             }
             return true
+        }
+
+        private fun isPayloadStale(ts: String): Boolean {
+            if (ts.isBlank()) return false
+            return try {
+                val ageMs = System.currentTimeMillis() - Instant.parse(ts).toEpochMilli()
+                ageMs > MAX_LIVE_AGE_MS
+            } catch (_: Exception) {
+                false
+            }
         }
 
         private fun hasHeadphonesConnected(am: AudioManager): Boolean {

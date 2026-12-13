@@ -300,6 +300,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 						Text:  spoken,
 						Voice: currentVoice,
 						Phase: phase,
+						TS:    time.Now().UTC().Format(time.RFC3339),
 					},
 				})
 			})

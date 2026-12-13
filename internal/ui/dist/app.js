@@ -2695,14 +2695,44 @@ async function playTtsItem(item) {
   await streamPcmChunks(resp, controller);
 }
 
+const TTS_LIVE_MAX_AGE_MS = 15000;
+
+function parseTtsPayloadTs(payload) {
+  if (!payload || !payload.ts) return 0;
+  const ms = Date.parse(String(payload.ts));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function isTtsEventStale(payload) {
+  const ts = parseTtsPayloadTs(payload);
+  return ts > 0 && Date.now() - ts > TTS_LIVE_MAX_AGE_MS;
+}
+
+function pruneStaleTtsQueue(opts = {}) {
+  if (!ttsPlayer.queue.length) return;
+  const now = Date.now();
+  const dropAllAuto = Boolean(opts.dropAllAuto);
+  ttsPlayer.queue = ttsPlayer.queue.filter((it) => {
+    if (!it || it.kind === "preview") return true;
+    if (dropAllAuto) return false;
+    const refTs = it.eventTs || it.enqueuedAt || 0;
+    return refTs > 0 && now - refTs <= TTS_LIVE_MAX_AGE_MS;
+  });
+}
+
 let ttsPumping = false;
 async function ttsPump() {
   if (ttsPumping) return;
   ttsPumping = true;
   try {
     while (ttsPlayer.queue.length) {
+      pruneStaleTtsQueue();
+      if (!ttsPlayer.queue.length) break;
       const ctx = await ensureTtsContext();
       if (!ctx) break;
+      // Re-prune after waiting on AudioContext unlock: never replay a backlog
+      // that accumulated while audio was suspended or the phone was asleep.
+      pruneStaleTtsQueue();
       if (!ttsPlayer.queue.length) break;
       if (ttsPlayer.queue[0] && ttsPlayer.queue[0].kind !== "preview") {
         if (Date.now() - lastClaimedAt < 35) {
@@ -2783,6 +2813,11 @@ function cancelPodSpeech(podId) {
 function enqueueTtsCue(bot, payload) {
   if (!bot || !payload) return;
   if (!isPrimaryAudioTab()) return;
+  // Live-only: never speak backlog cues drained from a stale/frozen socket or
+  // while restoring state, and never pile up cues while hidden with suspended audio.
+  if (isTtsEventStale(payload)) return;
+  if (sseRestoring || state.syncingOnResume || state.sse !== "open") return;
+  if (document.hidden && (!ttsPlayer.ctx || ttsPlayer.ctx.state !== "running")) return;
   const text = String(payload.text || "").trim();
   if (!text) return;
   const voiceName = String(payload.voice || bot.tts_voice || "").trim();
@@ -2794,6 +2829,8 @@ function enqueueTtsCue(bot, payload) {
   } catch {
     /* ignore */
   }
+  const now = Date.now();
+  const eventTs = parseTtsPayloadTs(payload) || now;
   ttsPlayer.queue.push({
     kind: "direct",
     botId: bot.id,
@@ -2804,6 +2841,8 @@ function enqueueTtsCue(bot, payload) {
     voice: voiceName === "default" ? "" : voiceName,
     text,
     summary: text,
+    enqueuedAt: now,
+    eventTs,
     headId: normalizeAvatarHead(bot.avatar_head),
     avatarConfig: bot.avatar_config || "",
   });
@@ -16271,6 +16310,7 @@ async function attemptSSEReconnect(opts = {}) {
 
 async function restoreLiveStateAfterReconnect() {
   sseRestoring = true;
+  pruneStaleTtsQueue({ dropAllAuto: true });
   if (isDisconnectModalVisible()) renderDisconnectModal();
   try {
     // Drop stale partial stream buffers; loadThread() re-hydrates any active
@@ -18420,7 +18460,11 @@ async function init() {
         !sseSource ||
         sseSource.readyState === EventSource.CLOSED ||
         (sseLastActivityAt > 0 && Date.now() - sseLastActivityAt > SSE_STALE_TIMEOUT_MS);
+      if (hiddenMs >= 2000) {
+        pruneStaleTtsQueue({ dropAllAuto: true });
+      }
       if (sseStale) {
+        pruneStaleTtsQueue({ dropAllAuto: true });
         closeSSESource();
         state.sse = "closed";
         renderHeader();
