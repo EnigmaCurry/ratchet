@@ -1213,7 +1213,7 @@ function renderHeader() {
   updateTtsSpeakingPill();
 }
 
-const mobileBackStack = []; // LIFO of "pane" | "drawer" history sentinels
+const mobileBackStack = []; // LIFO of "pane" | "ws" | "drawer" history sentinels
 let ignoringBackPops = 0;
 let pendingBackRestoreHash = "";
 
@@ -1222,7 +1222,7 @@ function isMobileDrawerViewport() {
 }
 
 function pushMobileBackLayer(kind) {
-  if (mobileBackStack.includes(kind)) return;
+  if (kind !== "ws" && mobileBackStack.includes(kind)) return;
   try {
     history.pushState({ ratchetBack: kind }, "", location.href);
     mobileBackStack.push(kind);
@@ -1231,20 +1231,51 @@ function pushMobileBackLayer(kind) {
   }
 }
 
-function popMobileBackLayer(kind, fromPopstate = false) {
-  const idx = mobileBackStack.indexOf(kind);
-  if (idx === -1) return;
-  mobileBackStack.splice(idx, 1);
-  if (fromPopstate) return;
+function unwindHistorySteps(count) {
+  if (count <= 0) return;
   pendingBackRestoreHash = state.selectedBotId
     ? "#/bot/" + encodeURIComponent(state.selectedBotId)
     : location.hash;
   ignoringBackPops += 1;
   try {
-    history.back();
+    history.go(-count);
   } catch {
     ignoringBackPops = Math.max(0, ignoringBackPops - 1);
     if (ignoringBackPops === 0) pendingBackRestoreHash = "";
+  }
+}
+
+function popMobileBackLayer(kind, fromPopstate = false) {
+  const idx = mobileBackStack.lastIndexOf(kind);
+  if (idx === -1) return;
+  mobileBackStack.splice(idx, 1);
+  if (fromPopstate) return;
+  unwindHistorySteps(1);
+}
+
+function popMobileBackPredicate(pred, fromPopstate = false) {
+  let removed = 0;
+  for (let i = mobileBackStack.length - 1; i >= 0; i--) {
+    if (pred(mobileBackStack[i])) {
+      mobileBackStack.splice(i, 1);
+      removed += 1;
+    }
+  }
+  if (!fromPopstate && removed > 0) {
+    unwindHistorySteps(removed);
+  }
+}
+
+function popMobileWsLayers(maxCount = Infinity, fromPopstate = false) {
+  let removed = 0;
+  for (let i = mobileBackStack.length - 1; i >= 0 && removed < maxCount; i--) {
+    if (mobileBackStack[i] === "ws") {
+      mobileBackStack.splice(i, 1);
+      removed += 1;
+    }
+  }
+  if (!fromPopstate && removed > 0) {
+    unwindHistorySteps(removed);
   }
 }
 
@@ -1258,7 +1289,9 @@ function setMobileActivePane(pane, opts = {}) {
     if (next !== "chat" && prev === "chat") {
       pushMobileBackLayer("pane");
     } else if (next === "chat" && prev !== "chat") {
-      popMobileBackLayer("pane", Boolean(opts.fromPopstate));
+      popMobileBackPredicate((k) => k === "pane" || k === "ws", Boolean(opts.fromPopstate));
+    } else if (next === "terminal" && prev === "files") {
+      popMobileWsLayers(Infinity, Boolean(opts.fromPopstate));
     }
   }
 
@@ -13891,10 +13924,16 @@ function closeWorkspaceFile(ws) {
   ws._enteredGalleryFromTree = false;
 }
 
+function pathDepth(p) {
+  return String(p || "").split("/").filter(Boolean).length;
+}
+
 function openWorkspaceTarget(podId, targetPath, opts = {}) {
   if (!podId) return;
   const p = normalizeWorkspaceDirPath(targetPath || "/workspace");
-  if (isNarrowWorkspace()) {
+  const narrow = isNarrowWorkspace();
+  const wasInFiles = narrow && state.mobileActivePane === "files";
+  if (narrow) {
     if (opts.reveal) {
       setMobileActivePane("files", { skipLayout: true });
     }
@@ -13903,7 +13942,9 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
     persistWorkspaceView();
   }
   const ws = getWsState(podId);
-  const prevWasTree = !ws.filePath && !ws.dirPath;
+  const prevDir = ws.dirPath;
+  const prevFile = ws.filePath;
+  const prevWasTree = !prevFile && !prevDir;
   const prevEnteredGalleryFromTree = Boolean(ws._enteredGalleryFromTree);
   const isDir = Boolean(opts.isDir) || p === "/workspace";
 
@@ -13926,11 +13967,27 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
     closeWorkspaceFile(ws);
     ws.dirPath = p;
     ws._enteredGalleryFromTree = prevWasTree ? p !== "/workspace" : prevEnteredGalleryFromTree;
+    if (wasInFiles && !opts.fromBack) {
+      if (prevFile) {
+        // Jumping from a file viewer to an ancestor directory via breadcrumb.
+        const stepsUp = Math.max(1, pathDepth(prevFile) - pathDepth(p));
+        popMobileWsLayers(stepsUp);
+      } else if (prevWasTree) {
+        pushMobileBackLayer("ws");
+      } else if (p !== prevDir) {
+        const diff = pathDepth(p) - pathDepth(prevDir);
+        if (diff > 0) pushMobileBackLayer("ws");
+        else if (diff < 0) popMobileWsLayers(-diff);
+      }
+    }
     if (!ws.dirEntries.has(p)) void ensureWorkspaceDir(podId, p);
     renderWorkspacePaneIfVisible(podId);
   } else {
     ws._openedFileFromTree = prevWasTree;
     ws._enteredGalleryFromTree = prevWasTree ? false : prevEnteredGalleryFromTree;
+    if (wasInFiles && !opts.fromBack && p !== prevFile) {
+      pushMobileBackLayer("ws");
+    }
     loadWorkspaceFile(podId, p, { startLine: opts.startLine || 0, endLine: opts.endLine || opts.startLine || 0 });
   }
   if (selectedBot()) updateThreadHead(selectedBot());
@@ -13939,14 +13996,18 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
 function openWorkspaceDirectory(podId, dirPath, opts = {}) {
   if (!podId) return;
   const normalized = normalizeWorkspaceDirPath(dirPath || "/workspace");
-  if (isNarrowWorkspace()) {
+  const narrow = isNarrowWorkspace();
+  const wasInFiles = narrow && state.mobileActivePane === "files";
+  if (narrow) {
     setMobileActivePane("files", { skipLayout: true });
   } else {
     state.workspaceView = "files";
     persistWorkspaceView();
   }
   const ws = getWsState(podId);
-  const prevWasTree = !ws.filePath && !ws.dirPath;
+  const prevDir = ws.dirPath;
+  const prevFile = ws.filePath;
+  const prevWasTree = !prevFile && !prevDir;
   const prevEnteredGalleryFromTree = Boolean(ws._enteredGalleryFromTree);
   closeWorkspaceFile(ws);
   ws.dirPath = normalized;
@@ -13955,6 +14016,18 @@ function openWorkspaceDirectory(podId, dirPath, opts = {}) {
     : prevWasTree
       ? normalized !== "/workspace"
       : prevEnteredGalleryFromTree;
+  if (wasInFiles && !opts.fromBack) {
+    if (prevFile) {
+      const stepsUp = Math.max(1, pathDepth(prevFile) - pathDepth(normalized));
+      popMobileWsLayers(stepsUp);
+    } else if (prevWasTree) {
+      pushMobileBackLayer("ws");
+    } else if (normalized !== prevDir) {
+      const diff = pathDepth(normalized) - pathDepth(prevDir);
+      if (diff > 0) pushMobileBackLayer("ws");
+      else if (diff < 0) popMobileWsLayers(-diff);
+    }
+  }
   const dirs = [];
   let cur = parentDir(normalized);
   while (cur && cur !== "/workspace") {
@@ -13991,7 +14064,7 @@ function stepBackInMobileFiles() {
       closeWorkspaceFile(ws);
       renderWorkspacePaneIfVisible(pod.id);
     } else {
-      openWorkspaceDirectory(pod.id, parent, { preserveGalleryOrigin: true });
+      openWorkspaceDirectory(pod.id, parent, { preserveGalleryOrigin: true, fromBack: true });
     }
     return true;
   }
@@ -14001,7 +14074,7 @@ function stepBackInMobileFiles() {
       closeWorkspaceFile(ws);
       renderWorkspacePaneIfVisible(pod.id);
     } else {
-      openWorkspaceDirectory(pod.id, parent, { preserveGalleryOrigin: true });
+      openWorkspaceDirectory(pod.id, parent, { preserveGalleryOrigin: true, fromBack: true });
     }
     return true;
   }
@@ -16208,6 +16281,7 @@ document.addEventListener("click", (e) => {
       const ws = pod && getWsState(pod.id);
       if (ws) {
         closeWorkspaceFile(ws);
+        if (isNarrowWorkspace()) popMobileWsLayers(Infinity);
         renderWorkspacePaneIfVisible(pod.id);
       }
       break;
@@ -16218,6 +16292,10 @@ document.addEventListener("click", (e) => {
       const pane = $("#workspace-pane");
       if (ws) {
         ws.showTreeInCompactViewer = !ws.showTreeInCompactViewer;
+        if (isNarrowWorkspace() && state.mobileActivePane === "files") {
+          if (ws.showTreeInCompactViewer) pushMobileBackLayer("ws");
+          else popMobileWsLayers(1);
+        }
         if (pane) applyWorkspacePaneClasses(pane, pod, ws);
       }
       break;
@@ -16640,15 +16718,21 @@ document.addEventListener("click", (e) => {
       if (p) openPodModal(p);
       break;
     }
-    case "select-bot":
+    case "select-bot": {
       selectBot(el.dataset.botId);
-      if (isMobileDrawerViewport() && !sidebarCollapsed()) {
+      const closingDrawer = isMobileDrawerViewport() && !sidebarCollapsed();
+      const closingPane = isNarrowWorkspace() && state.mobileActivePane !== "chat";
+      if (closingDrawer && closingPane) {
+        setSidebarCollapsed(true, { skipHistory: true });
+        setMobileActivePane("chat", { skipHistory: true });
+        popMobileBackPredicate((k) => k === "drawer" || k === "pane" || k === "ws");
+      } else if (closingDrawer) {
         setSidebarCollapsed(true);
-      }
-      if (isNarrowWorkspace() && state.mobileActivePane !== "chat") {
+      } else if (closingPane) {
         setMobileActivePane("chat");
       }
       break;
+    }
     case "new-bot": {
       const p = state.pods.find((x) => x.id === el.dataset.podId);
       if (p && isPodLocked(p)) {
@@ -17477,12 +17561,16 @@ function setupMobileSidebarGestures() {
       if (!sidebarCollapsed()) {
         setSidebarCollapsed(true, { fromPopstate: true });
       }
+    } else if (top === "ws") {
+      if (state.mobileActivePane === "files") {
+        if (!stepBackInMobileFiles()) {
+          // Already at root; fall through to Chat.
+          popMobileBackPredicate((k) => k === "pane" || k === "ws", true);
+          setMobileActivePane("chat", { fromPopstate: true });
+        }
+      }
     } else if (top === "pane") {
-      if (state.mobileActivePane === "files" && stepBackInMobileFiles()) {
-        // Still inside the Files browser (popped a file or subdirectory); re-arm
-        // the pane sentinel so the next Back keeps stepping up to Chat.
-        pushMobileBackLayer("pane");
-      } else if (state.mobileActivePane !== "chat") {
+      if (state.mobileActivePane !== "chat") {
         setMobileActivePane("chat", { fromPopstate: true });
       }
     }
