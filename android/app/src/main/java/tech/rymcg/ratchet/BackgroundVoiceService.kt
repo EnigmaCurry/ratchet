@@ -1,5 +1,6 @@
 package tech.rymcg.ratchet
 
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
@@ -28,6 +29,7 @@ import java.io.InputStreamReader
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -548,6 +550,9 @@ class BackgroundVoiceService : Service() {
 
         private val mainHandler = Handler(Looper.getMainLooper())
         private val demoRunning = AtomicBoolean(false)
+        private val inlineExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "RatchetInlineVoice").apply { isDaemon = true }
+        }
 
         @Volatile
         private var currentDemoLine: String = ""
@@ -619,7 +624,8 @@ class BackgroundVoiceService : Service() {
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {
-                Log.w(TAG, "could not start foreground Assistant TTS", e)
+                Log.w(TAG, "foreground startForegroundService denied (${e.javaClass.simpleName}); speaking inline")
+                speakInlineFallback(context.applicationContext, text, voice, botName)
             }
         }
 
@@ -640,35 +646,263 @@ class BackgroundVoiceService : Service() {
          * (not backlog flushed after reconnect) and the user's mode + device
          * state (headphones, DND, ringer, call, TWA visibility) allow speaking.
          *
+         * On Android 12–15 when the phone is locked and battery usage is not
+         * Unrestricted, `startForegroundService()` from a BroadcastReceiver can
+         * throw `ForegroundServiceStartNotAllowedException`. In that case we
+         * fall back seamlessly to speaking inline on a dedicated worker thread
+         * (using a bounded `PARTIAL_WAKE_LOCK` and `USAGE_ASSISTANT`), while
+         * waiting up to 7s inside the caller's `goAsync()` window so Android
+         * keeps the process alive without risking a broadcast ANR timeout.
+         *
          * @return true if background speech was started (so the caller can
          *         post the tray notification silently instead of playing a
          *         competing notification chime over the speech).
          */
-        fun enqueue(context: Context, payload: PushPayload): Boolean {
-            if (payload.redacted || payload.spokenText.isBlank()) return false
-            if (isPayloadStale(payload.ts)) return false
-            if (!shouldSpeakNow(context)) return false
+        fun willSpeak(context: Context, payload: PushPayload): Boolean =
+            !payload.redacted &&
+                payload.spokenText.isNotBlank() &&
+                !isPayloadStale(payload.ts) &&
+                shouldSpeakNow(context)
 
-            val intent = Intent(context, BackgroundVoiceService::class.java).apply {
+        fun enqueue(context: Context, payload: PushPayload): Boolean {
+            if (!willSpeak(context, payload)) return false
+
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, BackgroundVoiceService::class.java).apply {
                 putExtra(EXTRA_TEXT, payload.spokenText)
                 putExtra(EXTRA_VOICE, payload.ttsVoice)
                 putExtra(EXTRA_BOT_NAME, payload.botName)
             }
             return try {
-                ContextCompat.startForegroundService(context, intent)
+                ContextCompat.startForegroundService(appCtx, intent)
                 true
             } catch (e: Exception) {
-                Log.w(TAG, "could not start BackgroundVoiceService (check battery unrestricted)", e)
-                false
+                Log.w(TAG, "startForegroundService denied (${e.javaClass.simpleName}); speaking inline via Assistant stream")
+                speakInlineFallback(appCtx, payload.spokenText, payload.ttsVoice, payload.botName)
+                true
             }
+        }
+
+        /**
+         * Fallback path when Android 12+ blocks `startForegroundService()` from
+         * a background BroadcastReceiver (e.g. phone locked without Unrestricted
+         * battery). Streams Phonon PCM (or local Android TTS) directly on
+         * `USAGE_ASSISTANT` and waits up to 7s so `goAsync()` keeps the process
+         * warm without approaching Android's 10s broadcast timeout.
+         */
+        private fun speakInlineFallback(context: Context, text: String, voice: String, botName: String) {
+            val done = CountDownLatch(1)
+            inlineExecutor.execute {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ratchet:InlineVoice")
+                try {
+                    wakeLock?.acquire(30_000L)
+                    speakBlockingStateless(context, text, voice, botName)
+                } catch (e: Exception) {
+                    Log.w(TAG, "inline background voice failed", e)
+                } finally {
+                    try {
+                        if (wakeLock?.isHeld == true) wakeLock.release()
+                    } catch (_: Exception) {
+                        // ignore
+                    }
+                    done.countDown()
+                }
+            }
+            try {
+                done.await(7, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                // ignore
+            }
+        }
+
+        private fun speakBlockingStateless(context: Context, text: String, voice: String, botName: String) {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(false)
+                .setOnAudioFocusChangeListener { }
+                .build()
+            if (am.requestAudioFocus(focusReq) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return
+            try {
+                val spokeRemote = tryStreamPhononOnce(context, text, voice, attrs)
+                if (!spokeRemote) {
+                    val fallbackText = if (botName.isNotBlank() && !text.startsWith(botName, ignoreCase = true)) {
+                        "$botName. $text"
+                    } else {
+                        text
+                    }
+                    speakLocalTtsOnce(context, fallbackText, attrs)
+                }
+            } finally {
+                am.abandonAudioFocusRequest(focusReq)
+            }
+        }
+
+        private fun tryStreamPhononOnce(
+            context: Context,
+            text: String,
+            voice: String,
+            attrs: AudioAttributes,
+        ): Boolean {
+            val origin = PushStore.getOrigin(context) ?: return false
+            val deviceId = PushStore.getDeviceId(context) ?: return false
+            val secret = PushStore.getDeviceSecret(context) ?: return false
+            var track: AudioTrack? = null
+            return try {
+                PushApiClient.streamTts(origin, deviceId, secret, text, voice).use { stream ->
+                    val sampleRate = stream.sampleRateHz
+                    val minBuf = AudioTrack.getMinBufferSize(
+                        sampleRate,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                    ).coerceAtLeast(4096)
+                    val bufSize = (minBuf * 2).coerceAtLeast(8192)
+                    val audioTrack = AudioTrack.Builder()
+                        .setAudioAttributes(attrs)
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build(),
+                        )
+                        .setBufferSizeInBytes(bufSize)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                    track = audioTrack
+                    val readBuf = ByteArray(4096)
+                    var hasCarry = false
+                    var carryByte: Byte = 0
+                    var totalBytes = 0L
+                    var started = false
+                    while (true) {
+                        val n = stream.body.read(readBuf)
+                        if (n <= 0) break
+                        val chunk: ByteArray
+                        val chunkLen: Int
+                        if (hasCarry) {
+                            chunk = ByteArray(n + 1)
+                            chunk[0] = carryByte
+                            System.arraycopy(readBuf, 0, chunk, 1, n)
+                            chunkLen = n + 1
+                            hasCarry = false
+                        } else {
+                            chunk = readBuf
+                            chunkLen = n
+                        }
+                        val evenLen = chunkLen and 1.inv()
+                        if (chunkLen != evenLen) {
+                            carryByte = chunk[evenLen]
+                            hasCarry = true
+                        }
+                        if (evenLen <= 0) continue
+                        if (!started) {
+                            audioTrack.play()
+                            started = true
+                        }
+                        var offset = 0
+                        while (offset < evenLen) {
+                            val written = audioTrack.write(chunk, offset, evenLen - offset)
+                            if (written < 0) throw IllegalStateException("AudioTrack.write failed: $written")
+                            offset += written
+                            totalBytes += written
+                        }
+                    }
+                    if (started && totalBytes > 0) {
+                        val bytesPerMs = (sampleRate * 2) / 1000
+                        val drainMs = (bufSize / bytesPerMs.coerceAtLeast(1)).toLong().coerceIn(150L, 600L)
+                        try {
+                            Thread.sleep(drainMs)
+                        } catch (_: InterruptedException) {
+                            // ignore
+                        }
+                        audioTrack.stop()
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "inline Phonon stream failed, falling back to local TTS: ${e.message}")
+                false
+            } finally {
+                try {
+                    track?.release()
+                } catch (_: Exception) {
+                    // ignore
+                }
+            }
+        }
+
+        private fun speakLocalTtsOnce(context: Context, text: String, attrs: AudioAttributes) {
+            val ready = CountDownLatch(1)
+            var ok = false
+            var tts: TextToSpeech? = null
+            tts = TextToSpeech(context.applicationContext) { status ->
+                ok = (status == TextToSpeech.SUCCESS)
+                ready.countDown()
+            }
+            ready.await(4, TimeUnit.SECONDS)
+            if (!ok) {
+                try {
+                    tts.shutdown()
+                } catch (_: Exception) {
+                    // ignore
+                }
+                return
+            }
+            val utteranceId = UUID.randomUUID().toString()
+            val done = CountDownLatch(1)
+            try {
+                tts.setAudioAttributes(attrs)
+                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String?) {}
+                    override fun onDone(id: String?) {
+                        if (id == utteranceId) done.countDown()
+                    }
+                    @Deprecated("Deprecated in Android API")
+                    override fun onError(id: String?) {
+                        if (id == utteranceId) done.countDown()
+                    }
+                    override fun onError(id: String?, errorCode: Int) {
+                        if (id == utteranceId) done.countDown()
+                    }
+                })
+                if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId) == TextToSpeech.SUCCESS) {
+                    done.await(20, TimeUnit.SECONDS)
+                }
+            } finally {
+                try {
+                    tts.stop()
+                    tts.shutdown()
+                } catch (_: Exception) {
+                    // ignore
+                }
+            }
+        }
+
+        /** True only when Ratchet's TWA is open AND the screen is awake and unlocked. */
+        fun isTwaVisiblyInteractive(context: Context): Boolean {
+            if (!TwaPostMessageBridge.isTwaVisible()) return false
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null && !pm.isInteractive) return false
+            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (km != null && km.isKeyguardLocked) return false
+            return true
         }
 
         fun shouldSpeakNow(context: Context): Boolean {
             val mode = PushStore.getVoiceAnnounceMode(context)
             if (mode == PushStore.VOICE_MODE_OFF) return false
 
-            // Avoid double-speaking when Ratchet's TWA is already visibly open.
-            if (TwaPostMessageBridge.isTwaVisible()) return false
+            // Avoid double-speaking only when the user is actually looking at Ratchet
+            // (unlocked screen + visible TWA), never while the phone is locked/asleep.
+            if (isTwaVisiblyInteractive(context)) return false
 
             val nm = context.getSystemService(NotificationManager::class.java)
             if (nm != null) {

@@ -84,16 +84,18 @@ class RatchetPushReceiver : MessagingReceiver() {
             Base64Url.decode(auth),
         )
         val payload = PushPayload.fromJson(String(plain, Charsets.UTF_8))
-        val speakingInBg = BackgroundVoiceService.enqueue(context, payload)
-        // Silence the Android notification chime whenever TTS will speak this
-        // message (either via BackgroundVoiceService or live in the visible TWA)
-        // so the chime never talks over the speech. Non-TTS bots keep their
-        // normal notification sound.
-        val speakingInWeb = TwaPostMessageBridge.isTwaVisible() &&
+        val speakingInWeb = BackgroundVoiceService.isTwaVisiblyInteractive(context) &&
             !payload.redacted &&
             payload.spokenText.isNotBlank()
-        NotificationHelper.show(context, payload, silent = speakingInBg || speakingInWeb)
+        // Check eligibility before starting playback so we can post the tray
+        // notification immediately and silently (no chime over speech, and no
+        // delay waiting for inline speech fallback to finish first).
+        val willSpeakInBg = !speakingInWeb && BackgroundVoiceService.willSpeak(context, payload)
+        NotificationHelper.show(context, payload, silent = willSpeakInBg || speakingInWeb)
         PushStore.markEventSeen(context, payload.id, payload.ts)
+        if (willSpeakInBg) {
+            BackgroundVoiceService.enqueue(context, payload)
+        }
     }
 
     private fun completeRegistration(
