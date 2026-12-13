@@ -1039,7 +1039,7 @@ function hydrateVisuals(root, pod) {
 // 3. Header & sidebar
 // ---------------------------------------------------------------------------
 
-function closeUserMenu() {
+function closeUserMenu(opts = {}) {
   if (!state.userMenuOpen) return;
   state.userMenuOpen = false;
   const pop = $("#user-menu-popover");
@@ -1049,6 +1049,7 @@ function closeUserMenu() {
     btn.classList.remove("open");
     btn.setAttribute("aria-expanded", "false");
   }
+  popMobileBackLayer("user-menu", Boolean(opts.fromPopstate));
 }
 
 function toggleUserMenu() {
@@ -1061,6 +1062,10 @@ function toggleUserMenu() {
     btn.setAttribute("aria-expanded", state.userMenuOpen ? "true" : "false");
   } else {
     renderHeader();
+  }
+  if (isNarrowWorkspace()) {
+    if (state.userMenuOpen) pushMobileBackLayer("user-menu");
+    else popMobileBackLayer("user-menu");
   }
 }
 
@@ -1213,25 +1218,20 @@ function renderHeader() {
   updateTtsSpeakingPill();
 }
 
-const mobileBackStack = []; // LIFO of "pane" | "ws" | "drawer" history sentinels
+const mobileBackStack = []; // LIFO of "pane" | "ws" | "drawer" | "user-menu" | "composer-menu" | "modal"
 let ignoringBackPops = 0;
 let pendingBackRestoreHash = "";
+let pendingUnwindSteps = 0;
+let pendingUnwindScheduled = false;
 
 function isMobileDrawerViewport() {
   return window.innerWidth <= 640;
 }
 
-function pushMobileBackLayer(kind) {
-  if (kind !== "ws" && mobileBackStack.includes(kind)) return;
-  try {
-    history.pushState({ ratchetBack: kind }, "", location.href);
-    mobileBackStack.push(kind);
-  } catch {
-    /* ignore sandboxed history restrictions */
-  }
-}
-
-function unwindHistorySteps(count) {
+function flushPendingUnwind() {
+  pendingUnwindScheduled = false;
+  const count = pendingUnwindSteps;
+  pendingUnwindSteps = 0;
   if (count <= 0) return;
   pendingBackRestoreHash = state.selectedBotId
     ? "#/bot/" + encodeURIComponent(state.selectedBotId)
@@ -1242,6 +1242,38 @@ function unwindHistorySteps(count) {
   } catch {
     ignoringBackPops = Math.max(0, ignoringBackPops - 1);
     if (ignoringBackPops === 0) pendingBackRestoreHash = "";
+  }
+}
+
+function pushMobileBackLayer(kind) {
+  if (kind !== "ws" && mobileBackStack.includes(kind)) return;
+  // If an earlier layer was just closed in the same turn (e.g. closing the User
+  // Menu popover and opening a Settings modal on the same tap), reuse its
+  // history slot in-place instead of racing history.back() with pushState().
+  if (pendingUnwindSteps > 0) {
+    pendingUnwindSteps -= 1;
+    mobileBackStack.push(kind);
+    try {
+      history.replaceState({ ratchetBack: kind }, "", location.href);
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  try {
+    history.pushState({ ratchetBack: kind }, "", location.href);
+    mobileBackStack.push(kind);
+  } catch {
+    /* ignore sandboxed history restrictions */
+  }
+}
+
+function unwindHistorySteps(count) {
+  if (count <= 0) return;
+  pendingUnwindSteps += count;
+  if (!pendingUnwindScheduled) {
+    pendingUnwindScheduled = true;
+    queueMicrotask(flushPendingUnwind);
   }
 }
 
@@ -4464,11 +4496,13 @@ function renderComposer(bot) {
     </div>`;
 }
 
-function closeComposerMenus() {
+function closeComposerMenus(opts = {}) {
+  let wasOpen = false;
   const active = document.activeElement;
   for (const menuId of ["composer-attach-menu", "composer-settings-menu"]) {
     const menu = $("#" + menuId);
     if (menu) {
+      if (!menu.hidden) wasOpen = true;
       if (active && menu.contains(active) && typeof active.blur === "function") active.blur();
       menu.hidden = true;
     }
@@ -4481,6 +4515,7 @@ function closeComposerMenus() {
       btn.classList.remove("menu-open");
     }
   }
+  if (wasOpen) popMobileBackLayer("composer-menu", Boolean(opts.fromPopstate));
 }
 
 function toggleComposerMenu(menuId, btnId) {
@@ -4501,6 +4536,10 @@ function toggleComposerMenu(menuId, btnId) {
   if (btn) {
     btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
     btn.classList.toggle("menu-open", willOpen);
+  }
+  if (isNarrowWorkspace()) {
+    if (willOpen) pushMobileBackLayer("composer-menu");
+    else popMobileBackLayer("composer-menu");
   }
 }
 
@@ -5661,6 +5700,7 @@ function openDrawStudio(opts = {}) {
   draw.image = null;
 
   const root = $("#modal-root");
+  if (isNarrowWorkspace()) pushMobileBackLayer("modal");
   root.innerHTML = `
     <div class="draw-backdrop">
       <div class="modal draw-modal" role="dialog" aria-modal="true">
@@ -6800,6 +6840,7 @@ function isFormOrInteractiveElement(el) {
 
 function openModal(title, bodyHTML, opts = {}) {
   stopPodTopPolling();
+  if (isNarrowWorkspace()) pushMobileBackLayer("modal");
   const root = $("#modal-root");
   root.innerHTML = `
     <div class="modal-backdrop">
@@ -6815,18 +6856,22 @@ function openModal(title, bodyHTML, opts = {}) {
   if (opts.onMount) opts.onMount(root, root.querySelector(".modal"));
 }
 
-function closeModal() {
+function closeModal(opts = {}) {
   stopPodTopPolling();
   if (state.previewAvatarHead || state.previewAvatarConfig) {
     state.previewAvatarHead = "";
     state.previewAvatarConfig = "";
     syncAvatarTVMeta();
   }
-  $("#modal-root").innerHTML = "";
+  const root = $("#modal-root");
+  const hadModal = Boolean(root && root.childElementCount > 0);
+  if (root) root.innerHTML = "";
+  if (hadModal) popMobileBackLayer("modal", Boolean(opts.fromPopstate));
 }
 
 function openImageLightbox(src) {
   stopPodTopPolling();
+  if (isNarrowWorkspace()) pushMobileBackLayer("modal");
   const root = $("#modal-root");
   root.innerHTML = `
     <div class="lightbox-backdrop">
@@ -6841,6 +6886,7 @@ function openImageLightbox(src) {
 
 function openSVGLightbox(svg) {
   stopPodTopPolling();
+  if (isNarrowWorkspace()) pushMobileBackLayer("modal");
   const root = $("#modal-root");
   root.innerHTML = `
     <div class="lightbox-backdrop">
@@ -17557,7 +17603,15 @@ function setupMobileSidebarGestures() {
       return;
     }
     const top = mobileBackStack.pop();
-    if (top === "drawer") {
+    if (top === "modal") {
+      if (isModalOpen()) {
+        closeModal({ fromPopstate: true });
+      }
+    } else if (top === "user-menu") {
+      closeUserMenu({ fromPopstate: true });
+    } else if (top === "composer-menu") {
+      closeComposerMenus({ fromPopstate: true });
+    } else if (top === "drawer") {
       if (!sidebarCollapsed()) {
         setSidebarCollapsed(true, { fromPopstate: true });
       }
