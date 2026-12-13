@@ -58,9 +58,45 @@
     <string name="settings_bg_voice_demo_start">Start Voice Demo (Loop)</string>
     <string name="settings_bg_voice_demo_stop">Stop Voice Demo</string>
     <string name="settings_bg_voice_demo_hint">Speaking on Assistant stream — press Volume Up/Down now to set voice volume.</string>
-    <string name="settings_battery_btn">Open App Battery Settings</string>
+    <string name="settings_battery_btn">Allow Unrestricted Battery</string>
+    <string name="settings_battery_btn_manage">Open App Battery Settings</string>
     <string name="settings_battery_unrestricted">Battery: Unrestricted (background voice + music ducking enabled)</string>
-    <string name="settings_battery_restricted">Battery: Optimized (tap below → App battery usage → Unrestricted for reliable locked-screen voice &amp; music ducking)</string>
+    <string name="settings_battery_restricted">Battery: Optimized (required: Unrestricted for locked-screen voice &amp; music ducking on Android 15+)</string>
+    <string name="settings_run_wizard">Run Setup Wizard</string>
+
+    <!-- First-run Setup Wizard -->
+    <string name="wizard_title">Ratchet Setup</string>
+    <string name="wizard_step_counter">Step %1$d of %2$d</string>
+    <string name="wizard_back">Back</string>
+    <string name="wizard_skip">Skip</string>
+    <string name="wizard_next">Next</string>
+    <string name="wizard_finish">Open Ratchet</string>
+
+    <string name="wizard_step1_title">Connect to your Ratchet server</string>
+    <string name="wizard_step1_desc">Enter the https:// address of your Ratchet instance. You can change this anytime from Server &amp; Push Settings.</string>
+
+    <string name="wizard_step2_title">Notifications &amp; Push</string>
+    <string name="wizard_step2_desc">Allow Android notifications so Ratchet can alert you when bots reply asynchronously via UnifiedPush (ntfy).</string>
+    <string name="wizard_notif_granted">✓ Notifications allowed</string>
+    <string name="wizard_notif_needed">Notifications are not allowed yet.</string>
+    <string name="wizard_notif_btn">Allow Notifications</string>
+    <string name="wizard_dist_found">✓ Push distributor ready: %1$s</string>
+    <string name="wizard_dist_missing">No UnifiedPush distributor detected. Install ntfy if you want background push notifications.</string>
+    <string name="wizard_dist_install_btn">Install ntfy (F-Droid)</string>
+    <string name="wizard_pair_tip">Once inside Ratchet, open your User Menu → Notifications &amp; Android App to pair this device in one tap.</string>
+
+    <string name="wizard_step3_title">Unrestricted Battery for Locked-Screen Voice</string>
+    <string name="wizard_step3_desc">Android 15 blocks background voice services and silently mutes spoken bot replies while the screen is locked unless Ratchet has Unrestricted battery usage.\n\nAllowing Unrestricted battery lets Ratchet wake cleanly on push notifications, speak voice summaries aloud, and duck music or podcasts — it does not keep the CPU awake when idle.</string>
+    <string name="wizard_battery_granted">✓ Unrestricted battery enabled — locked-screen voice is ready</string>
+    <string name="wizard_battery_needed">Battery is currently Optimized — tap below and choose Allow.</string>
+    <string name="wizard_battery_allow_btn">Allow Unrestricted Battery</string>
+    <string name="wizard_battery_manual_btn">Open App Info (Manual)</string>
+
+    <string name="wizard_step4_title">Voice &amp; Volume Setup</string>
+    <string name="wizard_step4_desc">Choose when Ratchet should speak incoming voice summaries aloud. Voice uses Android\'s dedicated Assistant volume stream (separate from Media).</string>
+    <string name="wizard_ptt_heading">Optional: Hardware Volume Push-to-Talk</string>
+    <string name="wizard_ptt_enabled">✓ Volume Push-to-Talk enabled</string>
+    <string name="wizard_ptt_optional">Optional — enable "Ratchet Volume Push-to-Talk" in Accessibility Settings to hold Volume Up/Down to talk.</string>
 
     <!-- Accessibility service (hardware Volume PTT) -->
     <string name="volume_ptt_service_label">Ratchet Volume Push-to-Talk</string>

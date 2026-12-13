@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:allowBackup="false"
@@ -80,6 +81,17 @@
                     android:host="pair" />
             </intent-filter>
         </activity>
+
+        <!--
+          First-run setup wizard guiding server URL, notifications, unrestricted
+          battery (required on Android 15+ for locked-screen voice), and voice
+          volume configuration.
+        -->
+        <activity
+            android:name=".SetupWizardActivity"
+            android:exported="false"
+            android:label="@string/wizard_title"
+            android:theme="@style/Theme.Ratchet" />
 
         <!--
           Server URL & push notification settings. Shown on first launch when no

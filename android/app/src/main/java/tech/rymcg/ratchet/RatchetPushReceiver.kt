@@ -1,6 +1,7 @@
 package tech.rymcg.ratchet
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import org.unifiedpush.android.connector.MessagingReceiver
 
@@ -87,13 +88,22 @@ class RatchetPushReceiver : MessagingReceiver() {
         val speakingInWeb = BackgroundVoiceService.isTwaVisiblyInteractive(context) &&
             !payload.redacted &&
             payload.spokenText.isNotBlank()
-        // Check eligibility before starting playback so we can post the tray
-        // notification immediately and silently (no chime over speech, and no
-        // delay waiting for inline speech fallback to finish first).
-        val willSpeakInBg = !speakingInWeb && BackgroundVoiceService.willSpeak(context, payload)
-        NotificationHelper.show(context, payload, silent = willSpeakInBg || speakingInWeb)
+        // Try launching the mediaPlayback FGS first (returns in <1ms). If FGS
+        // succeeds, silence the tray notification so no chime competes with
+        // speech. If FGS is denied on Android 15+, AudioHardening mutes non-FGS
+        // background AudioTrack anyway — so let the normal notification chime
+        // play instead of swallowing the alert into total silence.
+        val eligibleForBgVoice = !speakingInWeb && BackgroundVoiceService.willSpeak(context, payload)
+        val fgsStarted = eligibleForBgVoice &&
+            BackgroundVoiceService.tryStartForegroundService(context, payload)
+        val willSpeakInlineLegacy = eligibleForBgVoice && !fgsStarted && Build.VERSION.SDK_INT < 35
+        NotificationHelper.show(
+            context,
+            payload,
+            silent = fgsStarted || willSpeakInlineLegacy || speakingInWeb,
+        )
         PushStore.markEventSeen(context, payload.id, payload.ts)
-        if (willSpeakInBg) {
+        if (willSpeakInlineLegacy) {
             BackgroundVoiceService.enqueue(context, payload)
         }
     }

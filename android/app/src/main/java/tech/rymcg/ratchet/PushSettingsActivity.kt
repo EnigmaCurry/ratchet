@@ -1,10 +1,8 @@
 package tech.rymcg.ratchet
 
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
 import android.widget.Button
@@ -112,11 +110,15 @@ class PushSettingsActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.settings_battery_open).setOnClickListener {
-            startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                    data = Uri.fromParts("package", packageName, null)
-                },
-            )
+            if (SetupWizardActivity.isBatteryUnrestricted(this)) {
+                SetupWizardActivity.openAppDetails(this)
+            } else {
+                SetupWizardActivity.requestUnrestrictedBattery(this)
+            }
+        }
+
+        findViewById<Button>(R.id.settings_run_wizard).setOnClickListener {
+            startActivity(Intent(this, SetupWizardActivity::class.java))
         }
 
         refreshStatus(status, detail)
@@ -172,13 +174,15 @@ class PushSettingsActivity : AppCompatActivity() {
         } else {
             getString(R.string.settings_volume_ptt_disabled)
         }
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val unrestricted = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        val unrestricted = SetupWizardActivity.isBatteryUnrestricted(this)
         findViewById<TextView>(R.id.settings_battery_status).text = if (unrestricted) {
             getString(R.string.settings_battery_unrestricted)
         } else {
             getString(R.string.settings_battery_restricted)
         }
+        findViewById<Button>(R.id.settings_battery_open).setText(
+            if (unrestricted) R.string.settings_battery_btn_manage else R.string.settings_battery_btn,
+        )
 
         if (PushStore.isPaired(this)) {
             status.text = getString(R.string.settings_status_paired)

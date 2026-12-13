@@ -34,10 +34,11 @@ object PushStore {
     private const val K_PENDING_ORIGIN = "pendingOrigin"
     private const val K_PENDING_LABEL = "pendingLabel"
 
-    // Not secret; stored in plaintext (used for push backstop deduplication & audio prefs).
+    // Not secret; stored in plaintext (used for push backstop deduplication, setup & audio prefs).
     private const val K_LAST_EVENT_ID = "lastSeenEventId"
     private const val K_LAST_EVENT_AT = "lastSeenEventAt"
     private const val K_VOICE_ANNOUNCE_MODE = "voiceAnnounceMode"
+    private const val K_SETUP_COMPLETED = "setupCompleted"
 
     const val VOICE_MODE_HEADPHONES = "headphones"
     const val VOICE_MODE_ALWAYS = "always"
@@ -155,6 +156,14 @@ object PushStore {
             else -> VOICE_MODE_HEADPHONES
         }
         putPlain(c, K_VOICE_ANNOUNCE_MODE, normalized)
+    }
+
+    /** True once the user has completed or dismissed the first-run setup wizard. */
+    fun isSetupCompleted(c: Context): Boolean =
+        prefs(c).getBoolean(K_SETUP_COMPLETED, false)
+
+    fun setSetupCompleted(c: Context, completed: Boolean) {
+        prefs(c).edit().putBoolean(K_SETUP_COMPLETED, completed).apply()
     }
 
     /** Records a seen event id/timestamp (no-ops on blank values). */

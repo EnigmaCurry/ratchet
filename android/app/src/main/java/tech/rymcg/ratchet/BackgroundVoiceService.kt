@@ -665,9 +665,14 @@ class BackgroundVoiceService : Service() {
                 !isPayloadStale(payload.ts) &&
                 shouldSpeakNow(context)
 
-        fun enqueue(context: Context, payload: PushPayload): Boolean {
+        /**
+         * Attempts to start the `mediaPlayback` foreground service synchronously.
+         * Returns true if Android allowed the foreground service launch, or false
+         * if blocked (e.g. `ForegroundServiceStartNotAllowedException` when
+         * battery usage is Optimized).
+         */
+        fun tryStartForegroundService(context: Context, payload: PushPayload): Boolean {
             if (!willSpeak(context, payload)) return false
-
             val appCtx = context.applicationContext
             val intent = Intent(appCtx, BackgroundVoiceService::class.java).apply {
                 putExtra(EXTRA_TEXT, payload.spokenText)
@@ -678,10 +683,23 @@ class BackgroundVoiceService : Service() {
                 ContextCompat.startForegroundService(appCtx, intent)
                 true
             } catch (e: Exception) {
-                Log.w(TAG, "startForegroundService denied (${e.javaClass.simpleName}); speaking inline via Assistant stream")
-                speakInlineFallback(appCtx, payload.spokenText, payload.ttsVoice, payload.botName)
-                true
+                Log.w(TAG, "startForegroundService denied (${e.javaClass.simpleName})")
+                false
             }
+        }
+
+        fun enqueue(context: Context, payload: PushPayload): Boolean {
+            if (tryStartForegroundService(context, payload)) return true
+            if (!willSpeak(context, payload)) return false
+            if (Build.VERSION.SDK_INT >= 35) {
+                // On Android 15+, AudioHardening silently mutes non-FGS background
+                // AudioTrack playback. Return false so the caller lets the normal
+                // notification chime play instead of silencing everything.
+                Log.w(TAG, "skipping inline playback on Android 15+ without FGS (enable Unrestricted battery)")
+                return false
+            }
+            speakInlineFallback(context.applicationContext, payload.spokenText, payload.ttsVoice, payload.botName)
+            return true
         }
 
         /**
