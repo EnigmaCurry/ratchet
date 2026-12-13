@@ -36,6 +36,8 @@ import java.lang.ref.WeakReference
 object TwaPostMessageBridge {
     private const val TAG = "TwaPostMessageBridge"
     private const val SESSION_ID = 96375
+    private const val MAX_CHANNEL_ATTEMPTS = 3
+    private const val CHANNEL_REQUEST_COOLDOWN_MS = 15_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -49,6 +51,10 @@ object TwaPostMessageBridge {
     private var boundOrigin: Uri? = null
     private var relationshipValidated: Boolean = false
     private var channelReady: Boolean = false
+    private var channelRequested: Boolean = false
+    private var lastChannelRequestMs: Long = 0L
+    private var channelAttempts: Int = 0
+    private var sawNavigationStarted: Boolean = false
 
     @Volatile
     private var pttArmed: Boolean = false
@@ -93,6 +99,8 @@ object TwaPostMessageBridge {
                 boundOrigin = origin
                 relationshipValidated = false
                 channelReady = false
+                channelRequested = false
+                channelAttempts = 0
                 setArmed(false)
                 currentSession.validateRelationship(
                     CustomTabsService.RELATION_USE_AS_ORIGIN,
@@ -155,7 +163,7 @@ object TwaPostMessageBridge {
             Log.d(TAG, "onRelationshipValidationResult relation=$relation origin=$requestedOrigin ok=$result")
             if (relation == CustomTabsService.RELATION_USE_AS_ORIGIN) {
                 relationshipValidated = result
-                if (result && !channelReady) {
+                if (result && !channelReady && !channelRequested) {
                     requestChannel()
                 }
             }
@@ -163,13 +171,30 @@ object TwaPostMessageBridge {
 
         override fun onNavigationEvent(navigationEvent: Int, extras: Bundle?) {
             when (navigationEvent) {
+                NAVIGATION_STARTED -> {
+                    sawNavigationStarted = true
+                }
                 NAVIGATION_FINISHED -> {
                     twaVisible = true
-                    requestChannel()
+                    val wasDocNav = sawNavigationStarted
+                    sawNavigationStarted = false
+                    if (!channelReady && !channelRequested && relationshipValidated) {
+                        requestChannel()
+                    } else if (channelReady && wasDocNav) {
+                        // Verify existing channel is still alive after a real document reload;
+                        // only re-request if postMessage reports the port actually closed.
+                        if (!postJson("""{"type":"bridge-ready"}""")) {
+                            channelReady = false
+                            channelRequested = false
+                            requestChannel()
+                        }
+                    }
                 }
                 TAB_SHOWN -> {
                     twaVisible = true
-                    if (!channelReady) requestChannel()
+                    if (!channelReady && !channelRequested && relationshipValidated) {
+                        requestChannel()
+                    }
                 }
                 TAB_HIDDEN -> {
                     twaVisible = false
@@ -183,6 +208,8 @@ object TwaPostMessageBridge {
         override fun onMessageChannelReady(extras: Bundle?) {
             Log.d(TAG, "postMessage channel ready")
             channelReady = true
+            channelRequested = false
+            channelAttempts = 0
             // First postMessage delivers the MessagePort to the page's window `message` listener.
             postJson("""{"type":"bridge-ready"}""")
         }
@@ -212,6 +239,9 @@ object TwaPostMessageBridge {
             session = newSession
             relationshipValidated = false
             channelReady = false
+            channelRequested = false
+            channelAttempts = 0
+            sawNavigationStarted = false
             setArmed(false)
 
             val act = pendingActivity?.get()
@@ -249,6 +279,9 @@ object TwaPostMessageBridge {
             session = null
             relationshipValidated = false
             channelReady = false
+            channelRequested = false
+            channelAttempts = 0
+            sawNavigationStarted = false
             twaVisible = false
             setArmed(false)
         }
@@ -259,10 +292,22 @@ object TwaPostMessageBridge {
     private fun requestChannel() {
         val s = session ?: return
         val origin = boundOrigin ?: return
+        if (!relationshipValidated || channelReady || channelRequested) return
+        val now = System.currentTimeMillis()
+        // Never storm Vanadium with repeated bindService(PostMessageService) calls.
+        if (channelAttempts >= MAX_CHANNEL_ATTEMPTS) return
+        if (lastChannelRequestMs > 0L && now - lastChannelRequestMs < CHANNEL_REQUEST_COOLDOWN_MS) return
+        channelRequested = true
+        lastChannelRequestMs = now
+        channelAttempts += 1
         try {
             val ok = s.requestPostMessageChannel(origin, origin, Bundle())
-            Log.d(TAG, "requestPostMessageChannel($origin) = $ok (validated=$relationshipValidated)")
+            Log.d(TAG, "requestPostMessageChannel($origin) = $ok (attempt=$channelAttempts)")
+            if (!ok) {
+                channelRequested = false
+            }
         } catch (e: Exception) {
+            channelRequested = false
             Log.w(TAG, "requestPostMessageChannel failed", e)
         }
     }

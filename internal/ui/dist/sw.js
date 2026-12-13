@@ -12,8 +12,3 @@ self.addEventListener("install", () => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
 });
-
-self.addEventListener("fetch", () => {
-  // Intentionally no respondWith(): the default network fetch handles the
-  // request. No Cache API, no stale responses, no caching of sensitive data.
-});
