@@ -134,7 +134,7 @@ function syncResponsiveWorkspaceMode() {
   // When crossing from side-by-side down into single-pane mode, hide the
   // file browser so the chat log stays visible and unsquashed.
   if ((breakpoint === "narrow" || breakpoint === "phone") && wasSideBySide) {
-    state.mobileActivePane = "chat";
+    setMobileActivePane("chat", { skipLayout: true, skipHistory: true });
   }
   if ((prevBreakpoint === "phone") !== (breakpoint === "phone")) {
     renderHeader();
@@ -1213,12 +1213,60 @@ function renderHeader() {
   updateTtsSpeakingPill();
 }
 
-let mobileSidebarHistoryPushed = false;
-let ignoringDrawerPop = false;
-let pendingDrawerRestoreHash = "";
+const mobileBackStack = []; // LIFO of "pane" | "drawer" history sentinels
+let ignoringBackPops = 0;
+let pendingBackRestoreHash = "";
 
 function isMobileDrawerViewport() {
   return window.innerWidth <= 640;
+}
+
+function pushMobileBackLayer(kind) {
+  if (mobileBackStack.includes(kind)) return;
+  try {
+    history.pushState({ ratchetBack: kind }, "", location.href);
+    mobileBackStack.push(kind);
+  } catch {
+    /* ignore sandboxed history restrictions */
+  }
+}
+
+function popMobileBackLayer(kind, fromPopstate = false) {
+  const idx = mobileBackStack.indexOf(kind);
+  if (idx === -1) return;
+  mobileBackStack.splice(idx, 1);
+  if (fromPopstate) return;
+  pendingBackRestoreHash = state.selectedBotId
+    ? "#/bot/" + encodeURIComponent(state.selectedBotId)
+    : location.hash;
+  ignoringBackPops += 1;
+  try {
+    history.back();
+  } catch {
+    ignoringBackPops = Math.max(0, ignoringBackPops - 1);
+    if (ignoringBackPops === 0) pendingBackRestoreHash = "";
+  }
+}
+
+function setMobileActivePane(pane, opts = {}) {
+  const next = pane === "files" || pane === "terminal" ? pane : "chat";
+  const prev = state.mobileActivePane;
+  state.mobileActivePane = next;
+  if (next === "chat") state.unreadShownFile = false;
+
+  if (!opts.skipHistory && isNarrowWorkspace()) {
+    if (next !== "chat" && prev === "chat") {
+      pushMobileBackLayer("pane");
+    } else if (next === "chat" && prev !== "chat") {
+      popMobileBackLayer("pane", Boolean(opts.fromPopstate));
+    }
+  }
+
+  if (!opts.skipLayout) {
+    applyWorkspaceLayout();
+    syncWorkspacePane();
+    if (selectedBot()) updateThreadHead(selectedBot());
+  }
 }
 
 function sidebarCollapsed() {
@@ -1232,27 +1280,10 @@ function setSidebarCollapsed(v, opts = {}) {
   // Sync a lightweight history sentinel when opening/closing the phone drawer
   // so Android's system Back gesture dismisses the drawer instead of exiting.
   if (!opts.skipHistory) {
-    if (!v && wasCollapsed && isMobileDrawerViewport() && !mobileSidebarHistoryPushed) {
-      try {
-        history.pushState({ ratchetDrawer: true }, "", location.href);
-        mobileSidebarHistoryPushed = true;
-      } catch {
-        /* ignore sandboxed history restrictions */
-      }
-    } else if (v && mobileSidebarHistoryPushed) {
-      mobileSidebarHistoryPushed = false;
-      if (!opts.fromPopstate) {
-        pendingDrawerRestoreHash = state.selectedBotId
-          ? "#/bot/" + encodeURIComponent(state.selectedBotId)
-          : location.hash;
-        ignoringDrawerPop = true;
-        try {
-          history.back();
-        } catch {
-          ignoringDrawerPop = false;
-          pendingDrawerRestoreHash = "";
-        }
-      }
+    if (!v && wasCollapsed && isMobileDrawerViewport()) {
+      pushMobileBackLayer("drawer");
+    } else if (v) {
+      popMobileBackLayer("drawer", Boolean(opts.fromPopstate));
     }
   }
 
@@ -13835,9 +13866,7 @@ function syncWorkspacePane() {
 
 function setWorkspaceView(view, opts = {}) {
   if (isNarrowWorkspace()) {
-    if (view === "files" || view === "terminal") state.mobileActivePane = view;
-    else state.mobileActivePane = "chat";
-    if (state.mobileActivePane === "chat") state.unreadShownFile = false;
+    setMobileActivePane(view === "files" || view === "terminal" ? view : "chat", { skipLayout: true });
   } else {
     if (!opts.force && view === state.workspaceView) view = "hidden";
     state.workspaceView = view;
@@ -13865,8 +13894,7 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
   const p = normalizeWorkspaceDirPath(targetPath || "/workspace");
   if (isNarrowWorkspace()) {
     if (opts.reveal) {
-      state.mobileActivePane = "files";
-      state.unreadShownFile = false;
+      setMobileActivePane("files", { skipLayout: true });
     }
   } else {
     state.workspaceView = "files";
@@ -13905,8 +13933,7 @@ function openWorkspaceDirectory(podId, dirPath) {
   if (!podId) return;
   const normalized = normalizeWorkspaceDirPath(dirPath || "/workspace");
   if (isNarrowWorkspace()) {
-    state.mobileActivePane = "files";
-    state.unreadShownFile = false;
+    setMobileActivePane("files", { skipLayout: true });
   } else {
     state.workspaceView = "files";
     persistWorkspaceView();
@@ -16049,13 +16076,7 @@ document.addEventListener("click", (e) => {
       break;
     // /workspace File Browser & Viewer (and Pod-wide tmux Terminal)
     case "set-mobile-pane": {
-      const pane = el.dataset.pane;
-      if (pane === "files" || pane === "terminal") state.mobileActivePane = pane;
-      else state.mobileActivePane = "chat";
-      if (state.mobileActivePane === "chat") state.unreadShownFile = false;
-      applyWorkspaceLayout();
-      syncWorkspacePane();
-      if (selectedBot()) updateThreadHead(selectedBot());
+      setMobileActivePane(el.dataset.pane);
       break;
     }
     case "set-workspace-view":
@@ -16570,6 +16591,9 @@ document.addEventListener("click", (e) => {
       selectBot(el.dataset.botId);
       if (isMobileDrawerViewport() && !sidebarCollapsed()) {
         setSidebarCollapsed(true);
+      }
+      if (isNarrowWorkspace() && state.mobileActivePane !== "chat") {
+        setMobileActivePane("chat");
       }
       break;
     case "new-bot": {
@@ -17377,25 +17401,32 @@ function setupMobileSidebarGestures() {
     });
   }
 
-  // Android Back gesture / browser Back button dismisses the open phone drawer.
+  // Android Back gesture / browser Back button unwinds one mobile layer at a
+  // time (drawer -> Files/Terminal -> Chat) and only exits from the Chat log.
   window.addEventListener("popstate", () => {
-    if (ignoringDrawerPop) {
-      ignoringDrawerPop = false;
-      const targetHash = pendingDrawerRestoreHash;
-      pendingDrawerRestoreHash = "";
-      if (targetHash && location.hash !== targetHash) {
-        try {
-          history.replaceState(null, "", targetHash);
-        } catch {
-          /* ignore */
+    if (ignoringBackPops > 0) {
+      ignoringBackPops -= 1;
+      if (ignoringBackPops === 0 && pendingBackRestoreHash) {
+        const targetHash = pendingBackRestoreHash;
+        pendingBackRestoreHash = "";
+        if (location.hash !== targetHash) {
+          try {
+            history.replaceState(null, "", targetHash);
+          } catch {
+            /* ignore */
+          }
         }
       }
       return;
     }
-    if (mobileSidebarHistoryPushed) {
-      mobileSidebarHistoryPushed = false;
+    const top = mobileBackStack.pop();
+    if (top === "drawer") {
       if (!sidebarCollapsed()) {
         setSidebarCollapsed(true, { fromPopstate: true });
+      }
+    } else if (top === "pane") {
+      if (state.mobileActivePane !== "chat") {
+        setMobileActivePane("chat", { fromPopstate: true });
       }
     }
   });
@@ -17540,7 +17571,7 @@ async function init() {
   // Repeat notification taps inside an already-open TWA navigate to
   // #/bot/<id>; switch the active bot live without a full reload.
   window.addEventListener("hashchange", () => {
-    if (ignoringDrawerPop) return;
+    if (ignoringBackPops > 0) return;
     const id = deepLinkBotIdFromHash();
     if (!id) return;
     const pod = findPodForBot(id);
