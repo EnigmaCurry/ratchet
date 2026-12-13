@@ -13887,6 +13887,8 @@ function closeWorkspaceFile(ws) {
   ws.startLine = 0;
   ws.endLine = 0;
   ws.showTreeInCompactViewer = false;
+  ws._openedFileFromTree = false;
+  ws._enteredGalleryFromTree = false;
 }
 
 function openWorkspaceTarget(podId, targetPath, opts = {}) {
@@ -13901,6 +13903,8 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
     persistWorkspaceView();
   }
   const ws = getWsState(podId);
+  const prevWasTree = !ws.filePath && !ws.dirPath;
+  const prevEnteredGalleryFromTree = Boolean(ws._enteredGalleryFromTree);
   const isDir = Boolean(opts.isDir) || p === "/workspace";
 
   // Auto-expand every ancestor so the target row is visible in the tree.
@@ -13921,15 +13925,18 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
   if (isDir) {
     closeWorkspaceFile(ws);
     ws.dirPath = p;
+    ws._enteredGalleryFromTree = prevWasTree ? p !== "/workspace" : prevEnteredGalleryFromTree;
     if (!ws.dirEntries.has(p)) void ensureWorkspaceDir(podId, p);
     renderWorkspacePaneIfVisible(podId);
   } else {
+    ws._openedFileFromTree = prevWasTree;
+    ws._enteredGalleryFromTree = prevWasTree ? false : prevEnteredGalleryFromTree;
     loadWorkspaceFile(podId, p, { startLine: opts.startLine || 0, endLine: opts.endLine || opts.startLine || 0 });
   }
   if (selectedBot()) updateThreadHead(selectedBot());
 }
 
-function openWorkspaceDirectory(podId, dirPath) {
+function openWorkspaceDirectory(podId, dirPath, opts = {}) {
   if (!podId) return;
   const normalized = normalizeWorkspaceDirPath(dirPath || "/workspace");
   if (isNarrowWorkspace()) {
@@ -13939,8 +13946,15 @@ function openWorkspaceDirectory(podId, dirPath) {
     persistWorkspaceView();
   }
   const ws = getWsState(podId);
+  const prevWasTree = !ws.filePath && !ws.dirPath;
+  const prevEnteredGalleryFromTree = Boolean(ws._enteredGalleryFromTree);
   closeWorkspaceFile(ws);
   ws.dirPath = normalized;
+  ws._enteredGalleryFromTree = opts.preserveGalleryOrigin
+    ? prevEnteredGalleryFromTree
+    : prevWasTree
+      ? normalized !== "/workspace"
+      : prevEnteredGalleryFromTree;
   const dirs = [];
   let cur = parentDir(normalized);
   while (cur && cur !== "/workspace") {
@@ -13953,6 +13967,45 @@ function openWorkspaceDirectory(podId, dirPath) {
   applyWorkspaceLayout();
   renderWorkspacePaneIfVisible(podId);
   if (selectedBot()) updateThreadHead(selectedBot());
+}
+
+// Step backward one level inside the narrow/phone Files browser (compact tree
+// overlay -> file viewer -> parent directory -> workspace tree). Returns true
+// when consumed inside Files, or false when already at the Files root so Back
+// should return to the Chat log.
+function stepBackInMobileFiles() {
+  const pod = selectedPod();
+  if (!pod) return false;
+  const ws = getWsState(pod.id);
+  if (!ws) return false;
+  if (ws.showTreeInCompactViewer) {
+    ws.showTreeInCompactViewer = false;
+    const pane = $("#workspace-pane");
+    if (pane) applyWorkspacePaneClasses(pane, pod, ws);
+    return true;
+  }
+  if (ws.filePath) {
+    const fromTree = Boolean(ws._openedFileFromTree);
+    const parent = parentDir(ws.filePath);
+    if (fromTree) {
+      closeWorkspaceFile(ws);
+      renderWorkspacePaneIfVisible(pod.id);
+    } else {
+      openWorkspaceDirectory(pod.id, parent, { preserveGalleryOrigin: true });
+    }
+    return true;
+  }
+  if (ws.dirPath) {
+    const parent = parentDir(ws.dirPath);
+    if (ws.dirPath === "/workspace" || (parent === "/workspace" && ws._enteredGalleryFromTree)) {
+      closeWorkspaceFile(ws);
+      renderWorkspacePaneIfVisible(pod.id);
+    } else {
+      openWorkspaceDirectory(pod.id, parent, { preserveGalleryOrigin: true });
+    }
+    return true;
+  }
+  return false;
 }
 
 async function fetchWorkspaceDir(podId, dirPath) {
@@ -17425,7 +17478,11 @@ function setupMobileSidebarGestures() {
         setSidebarCollapsed(true, { fromPopstate: true });
       }
     } else if (top === "pane") {
-      if (state.mobileActivePane !== "chat") {
+      if (state.mobileActivePane === "files" && stepBackInMobileFiles()) {
+        // Still inside the Files browser (popped a file or subdirectory); re-arm
+        // the pane sentinel so the next Back keeps stepping up to Chat.
+        pushMobileBackLayer("pane");
+      } else if (state.mobileActivePane !== "chat") {
         setMobileActivePane("chat", { fromPopstate: true });
       }
     }
