@@ -13,10 +13,10 @@ func TestDefaultPronunciations(t *testing.T) {
 	if len(d) != 2 {
 		t.Fatalf("defaults = %+v", d)
 	}
-	if d[0].Term != "doctl" || d[0].Spoken != "DOUGH-CUDDLE" {
+	if d[0].Term != "doctl" || d[0].Spoken != "Doe cuttle" {
 		t.Errorf("defaults[0] = %+v", d[0])
 	}
-	if d[1].Term != "d.rymcg.tech" || d[1].Spoken != "DEE-DOT-RYE-MIC-GEE-DOT-TECH" {
+	if d[1].Term != "d.rymcg.tech" || d[1].Spoken != "D dot rye mik Jee dot tech" {
 		t.Errorf("defaults[1] = %+v", d[1])
 	}
 	// Fresh slice each call.
@@ -34,18 +34,18 @@ func TestApplyPronunciations(t *testing.T) {
 		rules []model.TTSPronunciationRule
 		want  string
 	}{
-		{"default doctl", "Deploy with doctl", defaults, "Deploy with DOUGH-CUDDLE"},
-		{"default domain", "Deploy to d.rymcg.tech", defaults, "Deploy to DEE-DOT-RYE-MIC-GEE-DOT-TECH"},
-		{"both defaults", "Deploy with doctl to d.rymcg.tech.", defaults, "Deploy with DOUGH-CUDDLE to DEE-DOT-RYE-MIC-GEE-DOT-TECH."},
-		{"uppercase", "DOCTL", defaults, "DOUGH-CUDDLE"},
-		{"mixed case", "Doctl", defaults, "DOUGH-CUDDLE"},
-		{"uppercase domain", "D.RYMCG.TECH", defaults, "DEE-DOT-RYE-MIC-GEE-DOT-TECH"},
-		{"parens", "(doctl)", defaults, "(DOUGH-CUDDLE)"},
-		{"trailing comma", "doctl,", defaults, "DOUGH-CUDDLE,"},
-		{"trailing dot domain", "d.rymcg.tech.", defaults, "DEE-DOT-RYE-MIC-GEE-DOT-TECH."},
-		{"subdomain prefix", "sub.d.rymcg.tech", defaults, "sub.DEE-DOT-RYE-MIC-GEE-DOT-TECH"},
-		{"ratchet host", "https://ratchet.d.rymcg.tech/api", defaults, "https://ratchet.DEE-DOT-RYE-MIC-GEE-DOT-TECH/api"},
-		{"apostrophe", "doctl's", defaults, "DOUGH-CUDDLE's"},
+		{"default doctl", "Deploy with doctl", defaults, "Deploy with Doe cuttle"},
+		{"default domain", "Deploy to d.rymcg.tech", defaults, "Deploy to D dot rye mik Jee dot tech"},
+		{"both defaults", "Deploy with doctl to d.rymcg.tech.", defaults, "Deploy with Doe cuttle to D dot rye mik Jee dot tech."},
+		{"uppercase", "DOCTL", defaults, "Doe cuttle"},
+		{"mixed case", "Doctl", defaults, "Doe cuttle"},
+		{"uppercase domain", "D.RYMCG.TECH", defaults, "D dot rye mik Jee dot tech"},
+		{"parens", "(doctl)", defaults, "(Doe cuttle)"},
+		{"trailing comma", "doctl,", defaults, "Doe cuttle,"},
+		{"trailing dot domain", "d.rymcg.tech.", defaults, "D dot rye mik Jee dot tech."},
+		{"subdomain prefix", "sub.d.rymcg.tech", defaults, "sub.D dot rye mik Jee dot tech"},
+		{"ratchet host", "https://ratchet.d.rymcg.tech/api", defaults, "https://ratchet.D dot rye mik Jee dot tech/api"},
+		{"apostrophe", "doctl's", defaults, "Doe cuttle's"},
 		{"no match inside word", "ad.rymcg.tech", defaults, "ad.rymcg.tech"},
 		{"no match longer tld", "d.rymcg.technology", defaults, "d.rymcg.technology"},
 		{"no match doc in undocumented", "undocumented", []model.TTSPronunciationRule{{Term: "doc", Spoken: "DOCUMENT"}}, "undocumented"},

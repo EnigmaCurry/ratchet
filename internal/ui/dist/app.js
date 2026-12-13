@@ -13238,8 +13238,8 @@ async function removePushDevice(deviceId) {
 }
 
 const DEFAULT_TTS_PRONUNCIATIONS = [
-  { term: "doctl", spoken: "DOUGH-CUDDLE" },
-  { term: "d.rymcg.tech", spoken: "DEE-DOT-RYE-MIC-GEE-DOT-TECH" },
+  { term: "doctl", spoken: "Doe cuttle" },
+  { term: "d.rymcg.tech", spoken: "D dot rye mik Jee dot tech" },
 ];
 let cachedTtsPronunciationDefaults = DEFAULT_TTS_PRONUNCIATIONS;
 
@@ -13249,7 +13249,7 @@ function renderTtsPronunciationRow(rule = {}) {
     <div class="tts-pron-row">
       <input type="text" name="pron_term" class="tts-pron-term mono" value="${escAttr(rule.term || "")}" placeholder="doctl" spellcheck="false" autocomplete="off" aria-label="Term or word" />
       <span class="tts-pron-eq" aria-hidden="true">=</span>
-      <input type="text" name="pron_spoken" class="tts-pron-spoken" value="${escAttr(rule.spoken || "")}" placeholder="DOUGH-CUDDLE" spellcheck="false" autocomplete="off" aria-label="Phonetic pronunciation" />
+      <input type="text" name="pron_spoken" class="tts-pron-spoken" value="${escAttr(rule.spoken || "")}" placeholder="Doe cuttle" spellcheck="false" autocomplete="off" aria-label="Phonetic pronunciation" />
       <button type="button" class="btn small ghost tts-pron-play" data-action="preview-tts-pron-row" ${!ttsOn ? `disabled title="Phonon TTS is not configured on the server"` : `title="Hear this phonetic pronunciation"`} aria-label="Preview pronunciation">▶</button>
       <button type="button" class="icon-btn tts-pron-remove" data-action="remove-tts-pron-row" title="Remove rule" aria-label="Remove rule">×</button>
     </div>`;

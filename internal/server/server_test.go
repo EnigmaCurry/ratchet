@@ -4932,11 +4932,11 @@ func TestAccountTTSPronunciationsAndSpeakSubstitution(t *testing.T) {
 	if r.IsCustom {
 		t.Fatalf("initial is_custom = true")
 	}
-	if len(r.Rules) != 2 || r.Rules[0].Term != "doctl" || r.Rules[0].Spoken != "DOUGH-CUDDLE" ||
-		r.Rules[1].Term != "d.rymcg.tech" || r.Rules[1].Spoken != "DEE-DOT-RYE-MIC-GEE-DOT-TECH" {
+	if len(r.Rules) != 2 || r.Rules[0].Term != "doctl" || r.Rules[0].Spoken != "Doe cuttle" ||
+		r.Rules[1].Term != "d.rymcg.tech" || r.Rules[1].Spoken != "D dot rye mik Jee dot tech" {
 		t.Fatalf("initial rules = %+v", r.Rules)
 	}
-	if len(r.Defaults) != 2 || r.Defaults[0].Spoken != "DOUGH-CUDDLE" {
+	if len(r.Defaults) != 2 || r.Defaults[0].Spoken != "Doe cuttle" {
 		t.Fatalf("initial defaults = %+v", r.Defaults)
 	}
 
@@ -4945,7 +4945,7 @@ func TestAccountTTSPronunciationsAndSpeakSubstitution(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("speak: %d %s", rec.Code, rec.Body.String())
 	}
-	if ft.lastReq.Text != "Deploy with DOUGH-CUDDLE to DEE-DOT-RYE-MIC-GEE-DOT-TECH." {
+	if ft.lastReq.Text != "Deploy with Doe cuttle to D dot rye mik Jee dot tech." {
 		t.Fatalf("speak text = %q", ft.lastReq.Text)
 	}
 
@@ -4959,7 +4959,7 @@ func TestAccountTTSPronunciationsAndSpeakSubstitution(t *testing.T) {
 	}
 
 	// 4. PUT pronunciations: remove doctl, keep d.rymcg.tech, add kubectl.
-	rec = do(http.MethodPut, "/api/account/tts-pronunciations", `{"rules":[{"term":"d.rymcg.tech","spoken":"DEE-DOT-RYE-MIC-GEE-DOT-TECH"},{"term":"kubectl","spoken":"KUBE-CONTROL"}]}`)
+	rec = do(http.MethodPut, "/api/account/tts-pronunciations", `{"rules":[{"term":"d.rymcg.tech","spoken":"D dot rye mik Jee dot tech"},{"term":"kubectl","spoken":"KUBE-CONTROL"}]}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT pronunciations: %d %s", rec.Code, rec.Body.String())
 	}

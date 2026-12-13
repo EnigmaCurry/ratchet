@@ -228,7 +228,7 @@ type BotLiveState struct {
 }
 
 // TTSPronunciationRule maps a written term (e.g. "doctl") to its preferred
-// spoken form (e.g. "DOUGH-CUDDLE") for the global TTS pronunciation guide.
+// spoken form (e.g. "Doe cuttle") for the global TTS pronunciation guide.
 type TTSPronunciationRule struct {
 	Term   string `json:"term"`
 	Spoken string `json:"spoken"`

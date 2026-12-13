@@ -13,8 +13,8 @@ import (
 // a fresh slice (safe for callers to mutate).
 func DefaultPronunciations() []model.TTSPronunciationRule {
 	return []model.TTSPronunciationRule{
-		{Term: "doctl", Spoken: "DOUGH-CUDDLE"},
-		{Term: "d.rymcg.tech", Spoken: "DEE-DOT-RYE-MIC-GEE-DOT-TECH"},
+		{Term: "doctl", Spoken: "Doe cuttle"},
+		{Term: "d.rymcg.tech", Spoken: "D dot rye mik Jee dot tech"},
 	}
 }
 
