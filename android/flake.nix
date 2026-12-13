@@ -65,7 +65,7 @@
               echo "Ratchet Android dev shell ready"
               echo "  JAVA_HOME:    $JAVA_HOME"
               echo "  ANDROID_HOME: $ANDROID_HOME"
-              echo "  Commands:     ./gradlew test | ./gradlew assembleDebug | ./gradlew assembleRelease"
+              echo "  Commands:     just build | just deploy | just test | just fingerprint | just logs"
             '';
           };
         });

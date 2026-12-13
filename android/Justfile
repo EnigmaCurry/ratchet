@@ -1,0 +1,170 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# List available Android recipes
+default:
+    @just --list
+
+# Verify JDK + Android SDK are available (reminds to run `nix develop` first)
+[private]
+_check-env:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    missing=()
+    command -v java >/dev/null 2>&1 || missing+=("java")
+    [ -n "${JAVA_HOME:-}" ] || missing+=("JAVA_HOME")
+    [ -n "${ANDROID_HOME:-}" ] && [ -d "${ANDROID_HOME}" ] || missing+=("ANDROID_HOME")
+    if [ ${#missing[@]} -gt 0 ]; then
+      echo "error: Android build environment is not ready (missing: ${missing[*]})." >&2
+      echo "" >&2
+      echo "Run \`nix develop\` inside android/ first:" >&2
+      echo "  cd android && nix develop" >&2
+      echo "" >&2
+      echo "Then re-run your \`just\` command (or set JAVA_HOME and ANDROID_HOME manually)." >&2
+      exit 1
+    fi
+
+# Verify adb is available and a target device is connected
+[private]
+_check-adb:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v adb >/dev/null 2>&1; then
+      echo "error: \`adb\` not found on PATH." >&2
+      echo "Run \`nix develop\` inside android/ first (or add Android platform-tools to PATH)." >&2
+      exit 1
+    fi
+    if [ -n "${ANDROID_SERIAL:-}" ]; then
+      state="$(adb -s "$ANDROID_SERIAL" get-state 2>/dev/null || true)"
+      if [ "$state" != "device" ]; then
+        echo "error: adb device '$ANDROID_SERIAL' is not ready (state: ${state:-not found})." >&2
+        adb devices -l >&2
+        exit 1
+      fi
+      exit 0
+    fi
+    mapfile -t ready < <(adb devices | awk 'NR>1 && $2=="device" {print $1}')
+    if [ ${#ready[@]} -eq 0 ]; then
+      echo "error: no authorized adb device connected." >&2
+      adb devices -l >&2
+      echo "Connect your test device with USB debugging enabled (or run \`adb connect ...\`) and retry." >&2
+      exit 1
+    fi
+    if [ ${#ready[@]} -gt 1 ]; then
+      echo "error: multiple adb devices connected (${ready[*]})." >&2
+      adb devices -l >&2
+      echo "Pick one with: ANDROID_SERIAL=<serial> just deploy" >&2
+      exit 1
+    fi
+
+# Run JVM unit tests (including RFC 8291 PushCryptoTest)
+test: _check-env
+    ./gradlew test
+
+# Build the Android APK (variant: debug | release, default: debug)
+build variant="debug": _check-env
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{variant}}" in
+      debug)
+        ./gradlew assembleDebug
+        echo "Built: app/build/outputs/apk/debug/app-debug.apk"
+        ;;
+      release)
+        ./gradlew assembleRelease
+        if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+          echo "Built: app/build/outputs/apk/release/app-release.apk"
+        else
+          echo "Built (unsigned): app/build/outputs/apk/release/app-release-unsigned.apk"
+        fi
+        ;;
+      *)
+        echo "error: unknown variant '{{variant}}' (expected 'debug' or 'release')" >&2
+        exit 1
+        ;;
+    esac
+
+# Build the APK, install it onto the connected adb device, and launch it
+deploy variant="debug": (build variant) _check-adb
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{variant}}" in
+      debug)
+        apk="app/build/outputs/apk/debug/app-debug.apk"
+        ;;
+      release)
+        apk="app/build/outputs/apk/release/app-release.apk"
+        if [ ! -f "$apk" ]; then
+          echo "error: signed release APK not found at $apk." >&2
+          echo "Configure RATCHET_KEYSTORE_* in android/local.properties (or env) to sign release builds, or run \`just deploy debug\`." >&2
+          exit 1
+        fi
+        ;;
+      *)
+        echo "error: unknown variant '{{variant}}' (expected 'debug' or 'release')" >&2
+        exit 1
+        ;;
+    esac
+
+    app_id="${RATCHET_APPLICATION_ID:-}"
+    if [ -z "$app_id" ] && [ -f local.properties ]; then
+      app_id="$(sed -n 's/^RATCHET_APPLICATION_ID=//p' local.properties | tail -n1 | tr -d '[:space:]')"
+    fi
+    if [ -z "$app_id" ] && [ -f gradle.properties ]; then
+      app_id="$(sed -n 's/^RATCHET_APPLICATION_ID=//p' gradle.properties | tail -n1 | tr -d '[:space:]')"
+    fi
+    app_id="${app_id:-tech.rymcg.ratchet}"
+
+    echo "Installing $apk onto adb device..."
+    adb install -r "$apk"
+    echo "Launching $app_id..."
+    adb shell am start -n "$app_id/tech.rymcg.ratchet.RatchetTwaActivity" >/dev/null
+
+# Print SHA-256 signing-cert fingerprint for RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS (kind: debug | release)
+fingerprint kind="debug": _check-env
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{kind}}" in
+      debug)
+        keystore="$HOME/.android/debug.keystore"
+        if [ ! -f "$keystore" ]; then
+          echo "error: $keystore does not exist yet — run \`just build\` once first to generate it." >&2
+          exit 1
+        fi
+        keytool -list -v -keystore "$keystore" -alias androiddebugkey -storepass android \
+          | awk '/SHA256:/{sub(/^[[:space:]]*SHA256:[[:space:]]*/, ""); print; exit}'
+        ;;
+      release)
+        keystore="${RATCHET_KEYSTORE_PATH:-}"
+        storepass="${RATCHET_KEYSTORE_PASSWORD:-}"
+        alias="${RATCHET_KEY_ALIAS:-}"
+        keypass="${RATCHET_KEY_PASSWORD:-}"
+        if [ -f local.properties ]; then
+          [ -z "$keystore" ] && keystore="$(sed -n 's/^RATCHET_KEYSTORE_PATH=//p' local.properties | tail -n1)"
+          [ -z "$storepass" ] && storepass="$(sed -n 's/^RATCHET_KEYSTORE_PASSWORD=//p' local.properties | tail -n1)"
+          [ -z "$alias" ] && alias="$(sed -n 's/^RATCHET_KEY_ALIAS=//p' local.properties | tail -n1)"
+          [ -z "$keypass" ] && keypass="$(sed -n 's/^RATCHET_KEY_PASSWORD=//p' local.properties | tail -n1)"
+        fi
+        if [ -z "$keystore" ]; then
+          echo "error: RATCHET_KEYSTORE_PATH not set (set it in android/local.properties or the environment)" >&2
+          exit 1
+        fi
+        keytool -list -v -keystore "$keystore" -storepass "$storepass" ${alias:+-alias "$alias"} ${keypass:+-keypass "$keypass"} \
+          | awk '/SHA256:/{sub(/^[[:space:]]*SHA256:[[:space:]]*/, ""); print; exit}'
+        ;;
+      *)
+        echo "error: unknown kind '{{kind}}' (expected 'debug' or 'release')" >&2
+        exit 1
+        ;;
+    esac
+
+# List connected adb devices
+devices: _check-adb
+    adb devices -l
+
+# Stream Ratchet-related Android logcat output from the connected adb device
+logs: _check-adb
+    adb logcat -s RatchetPushReceiver:V PushBackstopWorker:V PairActivity:V RatchetTwaActivity:V PushApiClient:V PushStore:V AndroidRuntime:E
+
+# Clean Gradle build outputs
+clean: _check-env
+    ./gradlew clean

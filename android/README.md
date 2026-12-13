@@ -22,8 +22,11 @@ Gradle override automatically:
 ```bash
 cd android
 nix develop
-./gradlew test
-./gradlew assembleDebug
+just test
+just build          # builds debug APK (or `just build release`)
+just deploy         # builds, installs via adb, and launches on your device
+just fingerprint    # prints debug SHA-256 fingerprint (or `just fingerprint release`)
+just logs           # tails Ratchet logcat tags
 ```
 
 ### Manual setup
