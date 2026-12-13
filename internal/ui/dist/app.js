@@ -1186,6 +1186,15 @@ function renderHeader() {
           ${errCount > 0 ? `<span class="logs-count">${errCount}</span>` : ""}
         </button>
         <div class="user-menu-sep" role="separator"></div>
+        <div class="user-menu-zoom-row">
+          <span class="user-menu-zoom-label">Text size</span>
+          <span class="user-menu-zoom-controls">
+            <button type="button" class="user-menu-zoom-btn" data-action="chat-zoom-dec" aria-label="Decrease chat text size">−</button>
+            <button type="button" class="user-menu-zoom-btn" id="user-menu-zoom-val" data-action="chat-zoom-reset" title="Reset text size to 100%">${Math.round(chatTextScale * 100)}%</button>
+            <button type="button" class="user-menu-zoom-btn" data-action="chat-zoom-inc" aria-label="Increase chat text size">+</button>
+          </span>
+        </div>
+        <div class="user-menu-sep" role="separator"></div>
         <div class="user-menu-status" title="${escAttr(sseTitle)}">
           <div class="user-menu-status-head">
             <span class="conn-pill ${state.sse}"><span class="lamp"></span></span>
@@ -16251,6 +16260,15 @@ document.addEventListener("click", (e) => {
       closeUserMenu();
       void openNotificationsModal();
       break;
+    case "chat-zoom-dec":
+      applyChatTextScale(chatTextScale - 0.1, { persist: true, showHud: true });
+      break;
+    case "chat-zoom-inc":
+      applyChatTextScale(chatTextScale + 0.1, { persist: true, showHud: true });
+      break;
+    case "chat-zoom-reset":
+      applyChatTextScale(1, { persist: true, showHud: true });
+      break;
     case "generate-pair-code":
       void generatePairCode();
       break;
@@ -17166,6 +17184,147 @@ function copyToClipboard(text) {
 }
 
 // ---------------------------------------------------------------------------
+// Chat text pinch-to-zoom & scale persistence
+// ---------------------------------------------------------------------------
+
+const CHAT_TEXT_SCALE_KEY = "ratchet.chatTextScale";
+const CHAT_TEXT_SCALE_MIN = 0.75;
+const CHAT_TEXT_SCALE_MAX = 1.65;
+let chatTextScale = hydrateChatTextScale();
+let chatZoomHudTimer = null;
+
+function hydrateChatTextScale() {
+  try {
+    const raw = parseFloat(localStorage.getItem(CHAT_TEXT_SCALE_KEY) || "1");
+    if (Number.isFinite(raw)) {
+      return Math.min(CHAT_TEXT_SCALE_MAX, Math.max(CHAT_TEXT_SCALE_MIN, Math.round(raw * 100) / 100));
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  return 1;
+}
+
+function ensureChatZoomHud() {
+  let el = document.getElementById("chat-zoom-hud");
+  if (!el) {
+    el = document.createElement("button");
+    el.type = "button";
+    el.id = "chat-zoom-hud";
+    el.className = "chat-zoom-hud";
+    el.dataset.action = "chat-zoom-reset";
+    el.title = "Reset chat text size to 100%";
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+function showChatZoomHud(scale) {
+  const el = ensureChatZoomHud();
+  const pct = Math.round(scale * 100);
+  el.innerHTML = pct === 100
+    ? `<span>Text ${pct}%</span>`
+    : `<span>Text ${pct}%</span><span class="hud-reset">Reset</span>`;
+  el.classList.add("visible");
+  if (chatZoomHudTimer) clearTimeout(chatZoomHudTimer);
+  chatZoomHudTimer = setTimeout(() => {
+    chatZoomHudTimer = null;
+    el.classList.remove("visible");
+  }, 1200);
+}
+
+function applyChatTextScale(next, opts = {}) {
+  let clamped = Math.min(CHAT_TEXT_SCALE_MAX, Math.max(CHAT_TEXT_SCALE_MIN, next));
+  if (opts.snap && Math.abs(clamped - 1) < 0.03) clamped = 1;
+  clamped = Math.round(clamped * 100) / 100;
+  chatTextScale = clamped;
+  document.documentElement.style.setProperty("--chat-text-scale", String(clamped));
+  const menuVal = document.getElementById("user-menu-zoom-val");
+  if (menuVal) menuVal.textContent = `${Math.round(clamped * 100)}%`;
+  if (opts.persist) {
+    try {
+      localStorage.setItem(CHAT_TEXT_SCALE_KEY, String(clamped));
+    } catch {
+      /* ignore */
+    }
+  }
+  if (opts.showHud) showChatZoomHud(clamped);
+}
+
+function setupChatPinchZoom() {
+  applyChatTextScale(chatTextScale, { persist: false, showHud: false });
+  const appEl = document.getElementById("app");
+  if (!appEl) return;
+
+  let active = false;
+  let startDist = 0;
+  let startScale = 1;
+  let pendingScale = null;
+  let rafId = 0;
+
+  const isExcludedTarget = (target) => {
+    if (!target || typeof target.closest !== "function") return false;
+    return Boolean(
+      target.closest("#modal-root, .lightbox, .draw-stage, .ws-xterm-stage, canvas.draw-canvas")
+    );
+  };
+
+  const touchDist = (t1, t2) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+
+  const flush = () => {
+    rafId = 0;
+    if (pendingScale === null) return;
+    const sc = pendingScale;
+    pendingScale = null;
+    applyChatTextScale(sc, { persist: false, showHud: true, snap: true });
+  };
+
+  appEl.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 2) {
+      active = false;
+      return;
+    }
+    if (isExcludedTarget(e.target)) return;
+    const d = touchDist(e.touches[0], e.touches[1]);
+    if (d < 10) return;
+    active = true;
+    startDist = d;
+    startScale = chatTextScale;
+    e.preventDefault();
+  }, { passive: false });
+
+  appEl.addEventListener("touchmove", (e) => {
+    if (!active || e.touches.length !== 2) return;
+    e.preventDefault();
+    const d = touchDist(e.touches[0], e.touches[1]);
+    if (d <= 0 || startDist <= 0) return;
+    const ratio = Math.pow(d / startDist, 0.85);
+    pendingScale = startScale * ratio;
+    if (!rafId) rafId = requestAnimationFrame(flush);
+  }, { passive: false });
+
+  const endPinch = (e) => {
+    if (!active) return;
+    if (e.touches && e.touches.length >= 2) return;
+    active = false;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (pendingScale !== null) {
+      const sc = pendingScale;
+      pendingScale = null;
+      applyChatTextScale(sc, { persist: true, showHud: true, snap: true });
+    } else {
+      applyChatTextScale(chatTextScale, { persist: true, showHud: true, snap: true });
+    }
+  };
+
+  appEl.addEventListener("touchend", endPinch, { passive: true });
+  appEl.addEventListener("touchcancel", endPinch, { passive: true });
+}
+
+// ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 
@@ -17188,6 +17347,7 @@ async function init() {
   lastWorkspaceBreakpoint = workspaceBreakpoint();
   state.mobileActivePane = "chat";
   mountAvatarTV();
+  setupChatPinchZoom();
   window.addEventListener("resize", syncResponsiveWorkspaceMode);
   window.addEventListener("resize", () => {
     const ta = $("#composer-input");
