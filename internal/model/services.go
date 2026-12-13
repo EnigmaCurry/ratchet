@@ -95,6 +95,26 @@ Use even, neutral diffuse albedo lighting (no harsh directional shadows or specu
 	return spec + "\n\nCharacter appearance to paint: " + prompt
 }
 
+// GoldeneyeTorsoUVPrompt wraps a character-appearance prompt with the canonical
+// GOLDENEYE_TORSO_UV_V1 unfolded upper-torso/cloth UV-atlas contract so an image
+// model produces a flat 2D torso texture (coat collar, lapels, undershirt
+// V-chest, shoulders) rather than a 3D portrait, head, or character sheet.
+func GoldeneyeTorsoUVPrompt(prompt string) string {
+	const spec = `The output MUST be a full-bleed 1024x1024 unwrapped 2D upper-torso cloth/armor UV texture atlas (GOLDENEYE_TORSO_UV_V1, origin top-left: u in [0,1] left-to-right, v in [0,1] top-to-bottom), filling the ENTIRE square edge-to-edge. It is a flat, unfolded upper torso, NOT a 3D perspective figure, NOT a multi-view character sheet, NOT a head/face texture, and NOT a framed portrait.
+
+NO FACE, NO HEAD, NO HAIR, NO EYES: paint ONLY the torso, coat/jacket, collar, lapels, undershirt V-chest, and shoulders. ABSOLUTELY NO BACKGROUND, NO TEXT, NO WATERMARK, NO BORDER OR FRAME.
+
+STRICT 1:1 UV TEMPLATE REPAINT: When a reference torso UV template image is supplied, lock every region (collar strip, lapel notches, undershirt V-panel, shoulder seam shading) to the EXACT same pixel positions and scale as the reference torso UV template image. Do NOT shift, scale, or re-frame.
+
+Clear visual percentage layout (all percentages measured from the top edge, left-to-right):
+- v = 0.00..0.30 across u = 0.06..0.94: the unfolded stood-up outer & inner coat/jacket collar strip. Left lapel notch at u = 0.08, left jaw collar wing at u = 0.26, rear collar center at u = 0.50, right jaw collar wing at u = 0.74, right lapel notch at u = 0.92. Top collar rim highlight at v = 0.02, collar-to-shoulder seam at v = 0.28.
+- u = 0.34..0.66, v = 0.30..0.78: the front-center undershirt / ribbed tactical turtleneck / dress-shirt & tie / chest core panel. v = 0.30..0.46 is the throat collar ring; v = 0.46..0.78 is the front V-opening between the coat lapels.
+- u = 0.00..0.34 and u = 0.66..1.00, v = 0.30..1.00 (plus v = 0.78..1.00 lower torso): the left & right outer coat/jacket lapels (lapel edges along u ≈ 0.33 and u ≈ 0.67), broad low-poly shoulders, fabric/leather folds, seams, and upper back.
+
+Use even, neutral diffuse albedo lighting (no harsh directional shadows or specular glare).`
+	return spec + "\n\nCharacter torso/clothing appearance to paint: " + prompt
+}
+
 // SecretTargetInfo is the result of a zero-exposure secret preflight: it never
 // carries secret bytes, only whether a target path exists, its kind, whether it
 // can be atomically written by the sandbox user (1000:1000), and its size.

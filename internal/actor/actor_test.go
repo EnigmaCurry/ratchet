@@ -1453,6 +1453,175 @@ loop:
 	}
 }
 
+func TestGenerateImageToolGoldeneyeTorsoApply(t *testing.T) {
+	env, ctx := newTestEnv(t)
+
+	pod := model.Pod{ID: "pod-1", Slug: "p1", DisplayName: "p1", CreatedBy: "user@example.com"}
+	if _, err := env.store.CreatePod(ctx, pod); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot := env.addBot("bot-1", "pod-1", "worker")
+
+	fig := &fakeImageGen{result: model.ImageGenResult{Data: []byte("PNG-BYTES"), MIME: "image/png"}}
+	env.engine.deps.ImageGen = fig
+	if err := env.store.UpsertUserSettings(ctx, model.UserSettings{
+		User:         "user@example.com",
+		ImageBaseURL: "http://img:8080/v1",
+		ImageAPIKey:  "sk-test",
+		ImageModel:   "gpt-image-1",
+	}); err != nil {
+		t.Fatalf("UpsertUserSettings: %v", err)
+	}
+
+	sub, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "chain-1", hop: 0}
+	out, err := env.engine.toolGenerateImage(tc, map[string]any{
+		"prompt":                     "a weathered black trenchcoat over a ribbed grey turtleneck",
+		"goldeneye_torso_uv_texture": true,
+		"apply_to_my_avatar":         true,
+	})
+	if err != nil {
+		t.Fatalf("toolGenerateImage torso: %v", err)
+	}
+	if !strings.Contains(out, "Goldeneye avatar torso texture") {
+		t.Fatalf("unexpected output: %q", out)
+	}
+
+	// Prompt wrapped with the torso atlas, high fidelity, 1024, default torso ref.
+	if !strings.Contains(fig.lastReq.Prompt, "GOLDENEYE_TORSO_UV_V1") {
+		t.Fatalf("prompt not wrapped: %q", fig.lastReq.Prompt)
+	}
+	if fig.lastReq.Size != "1024x1024" {
+		t.Fatalf("size = %q", fig.lastReq.Size)
+	}
+	if fig.lastReq.InputFidelity != "high" {
+		t.Fatalf("InputFidelity = %q", fig.lastReq.InputFidelity)
+	}
+	if len(fig.lastReq.ReferenceImage) == 0 {
+		t.Fatalf("ReferenceImage empty; want default torso template")
+	}
+	if _, err := png.Decode(strings.NewReader(string(fig.lastReq.ReferenceImage))); err != nil {
+		t.Fatalf("default torso ReferenceImage is not a valid PNG: %v", err)
+	}
+
+	// Bot switched to goldeneye with torsoTexture (and NOT face texture) set.
+	got, err := env.store.GetBot(ctx, "bot-1")
+	if err != nil {
+		t.Fatalf("GetBot: %v", err)
+	}
+	if got.AvatarHead != model.AvatarHeadGoldeneye {
+		t.Fatalf("avatar_head = %q", got.AvatarHead)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(got.AvatarConfig), &cfg); err != nil {
+		t.Fatalf("avatar_config invalid: %v (%q)", err, got.AvatarConfig)
+	}
+	if torso, _ := cfg["torsoTexture"].(string); !strings.Contains(torso, "/api/pods/") {
+		t.Fatalf("torsoTexture = %v", cfg["torsoTexture"])
+	}
+	if _, ok := cfg["texture"]; ok {
+		t.Fatalf("face texture unexpectedly set: %v", cfg["texture"])
+	}
+
+	// A bot_updated SSE event was broadcast.
+	sawBotUpdated := false
+loop:
+	for {
+		select {
+		case ev := <-sub:
+			if ev.Type == "bot_updated" && ev.BotID == "bot-1" {
+				sawBotUpdated = true
+			}
+		case <-time.After(20 * time.Millisecond):
+			break loop
+		}
+	}
+	if !sawBotUpdated {
+		t.Fatalf("expected bot_updated SSE event")
+	}
+
+	// Mutually exclusive with the face UV texture flag.
+	if _, err := env.engine.toolGenerateImage(tc, map[string]any{
+		"prompt":                     "x",
+		"goldeneye_uv_texture":       true,
+		"goldeneye_torso_uv_texture": true,
+	}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("expected mutually exclusive error, got %v", err)
+	}
+}
+
+func TestConfigureAvatarTorsoFields(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := model.Pod{ID: "pod-1", Slug: "p1", DisplayName: "p1", CreatedBy: "user@example.com"}
+	if _, err := env.store.CreatePod(ctx, pod); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot := env.addBot("bot-1", "pod-1", "worker")
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "chain-1", hop: 0}
+
+	if _, err := env.engine.toolConfigureAvatar(tc, map[string]any{
+		"action":       "update",
+		"avatar_head":  "goldeneye",
+		"torso_preset": "denton",
+		"torso_style":  "trenchcoat",
+	}); err != nil {
+		t.Fatalf("configure_avatar torso: %v", err)
+	}
+
+	got, err := env.store.GetBot(ctx, "bot-1")
+	if err != nil {
+		t.Fatalf("GetBot: %v", err)
+	}
+	if got.AvatarHead != model.AvatarHeadGoldeneye {
+		t.Fatalf("avatar_head = %q, want goldeneye", got.AvatarHead)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(got.AvatarConfig), &cfg); err != nil {
+		t.Fatalf("avatar_config invalid: %v", err)
+	}
+	if cfg["torsoPreset"] != "denton" || cfg["torsoStyle"] != "trenchcoat" {
+		t.Fatalf("torso cfg = %v / %v", cfg["torsoPreset"], cfg["torsoStyle"])
+	}
+
+	// torso_style="auto" deletes torsoStyle while keeping torsoPreset.
+	if _, err := env.engine.toolConfigureAvatar(tc, map[string]any{
+		"action":      "update",
+		"torso_style": "auto",
+	}); err != nil {
+		t.Fatalf("configure_avatar torso auto: %v", err)
+	}
+	got, err = env.store.GetBot(ctx, "bot-1")
+	if err != nil {
+		t.Fatalf("GetBot (auto): %v", err)
+	}
+	cfg = map[string]any{}
+	if err := json.Unmarshal([]byte(got.AvatarConfig), &cfg); err != nil {
+		t.Fatalf("avatar_config invalid (auto): %v", err)
+	}
+	if _, ok := cfg["torsoStyle"]; ok {
+		t.Fatalf("torsoStyle not deleted on auto: %v", cfg["torsoStyle"])
+	}
+	if cfg["torsoPreset"] != "denton" {
+		t.Fatalf("torsoPreset = %v", cfg["torsoPreset"])
+	}
+
+	// torso_texture_path clears torsoTexture when explicitly empty.
+	if _, err := env.engine.toolConfigureAvatar(tc, map[string]any{
+		"action":             "update",
+		"torso_texture_path": "",
+	}); err != nil {
+		t.Fatalf("configure_avatar torso_texture_path clear: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	cfg = map[string]any{}
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if _, ok := cfg["torsoTexture"]; ok {
+		t.Fatalf("torsoTexture not cleared: %v", cfg["torsoTexture"])
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Zero-Exposure Secret Input & Explicit-Dismissal Alerts
 // ---------------------------------------------------------------------------

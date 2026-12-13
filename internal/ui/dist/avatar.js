@@ -1864,6 +1864,8 @@ class RatchetBeamRenderer {
     this.dispatch = 1.5;
     this.yaw = 0;
     this.pitch = 0;
+    this.gazeX = 0;
+    this.gazeY = 0;
     this.bobZ = 0;
     this.ratchetTeethAdvanced = 0.14;
     this.thickness = 1;
@@ -1889,12 +1891,13 @@ class RatchetBeamRenderer {
 
   anchor(p) {
     const q = this.headMorph ? morphHead3D(p, this.headMorph) : p;
-    const x = q[0], y = q[1], z = q[2] || 0;
-    const depth = z * Math.cos(this.yaw) - (x - 621) * Math.sin(this.yaw);
-    return [
-      621 + (x - 621) * Math.cos(this.yaw) + z * Math.sin(this.yaw),
-      425 + this.bobZ + (y - 425) * Math.cos(this.pitch) + depth * Math.sin(this.pitch),
-    ];
+    const vx0 = q[0] - 621, vy0 = q[1] - 425, vz0 = q[2] || 0;
+    const sy = Math.sin(this.yaw), cy = Math.cos(this.yaw);
+    const nx = cy * vx0 - sy * vz0;
+    const nz = sy * vx0 + cy * vz0;
+    const sp = Math.sin(this.pitch), cp = Math.cos(this.pitch);
+    const ny = cp * vy0 - sp * nz;
+    return [nx + 621, ny + 425 + this.bobZ];
   }
 
   beam(a, b, c, r = 2.7, k = 1) {
@@ -1932,16 +1935,26 @@ class RatchetBeamRenderer {
   ring(x, y, r, m, angle = 0) {
     return Array.from({ length: m }, (_, i) => [x + r * Math.cos(angle + (2 * Math.PI * i) / m), y + r * Math.sin(angle + (2 * Math.PI * i) / m)]);
   }
-  eye(a, b, c, d, h) {
+  eye(a, b, c, d, h, side = 1) {
     const es = this.headMorph ? this.headMorph.eyeScale || 1 : 1;
     const ehs = this.headMorph ? this.headMorph.eyeHeightScale || 1 : 1;
     const ecx = (a[0] + b[0] + c[0] + d[0]) / 4;
     const ecy = (a[1] + b[1] + c[1] + d[1]) / 4;
-    const scaleP = (p) => [ecx + (p[0] - ecx) * es, ecy + (p[1] - ecy) * es * ehs, p[2]];
+    const gx = (this.gazeX || 0) * 14;
+    const gy = -(this.gazeY || 0) * 9;
+    const scaleP = (p) => [ecx + (p[0] - ecx) * es + gx, ecy + (p[1] - ecy) * es * ehs + gy, p[2]];
     const sa = scaleP(a), sb = scaleP(b), sc = scaleP(c), sd = scaleP(d);
     const mid = mixArr(mixArr(sa, sb, 0.5), mixArr(sd, sc, 0.5), 0.5)[1];
     const lift = (p) => [p[0], mid + (p[1] - mid) * h, p[2]];
-    for (let i = 0; i <= 16; i++) this.beam(lift(mixArr(sa, sd, i / 16)), lift(mixArr(sb, sc, i / 16)), this.palette.highlight, 1.65, 0.39);
+    // u=0 is outer corner, u=1 is inner corner; slide pupil focus toward gazeX.
+    const pupilU = clamp(0.5 - side * (this.gazeX || 0) * 0.34, 0.12, 0.88);
+    const gazeMag = Math.min(1, Math.hypot(this.gazeX || 0, this.gazeY || 0));
+    for (let i = 0; i <= 16; i++) {
+      const u = i / 16;
+      const focus = Math.exp(-(((u - pupilU) / 0.22) ** 2));
+      const gain = 0.34 + 0.08 * (1 - gazeMag) + 0.48 * focus * (0.35 + 0.65 * gazeMag);
+      this.beam(lift(mixArr(sa, sd, u)), lift(mixArr(sb, sc, u)), this.palette.highlight, 1.65 + 0.45 * focus * gazeMag, gain);
+    }
   }
 
   // Exact physical sawtooth ratchet wheel + spring-loaded locking pawl on crown.
@@ -2034,7 +2047,7 @@ class RatchetBeamRenderer {
       trace(this.palette.primary, [[312, 305, -21], [328, 277, -28], [361, 277, -53], [382, 309, -70], [382, 337, -71], [393, 337, -81], [393, 368, -86], [403, 368, -92], [403, 418, -92], [393, 418, -86], [393, 451, -81], [382, 451, -71], [382, 478, -70], [361, 510, -53], [328, 510, -28], [306, 474, -16]]);
       trace(this.palette.primary, [[302, 356, 0], [346, 356, -15], [346, 426, -15], [302, 426, 0]]);
       for (let j = 0; j < 3; j++) trace(this.palette.accent, [[316, 372 + j * 18], [333, 372 + j * 18]], 2, 0.38 + 0.6 * this.openJaw + 0.2 * Math.sin(this.t * 6 - j));
-      this.eye(P(220, 335, 109), P(51, 358, 209), P(84, 397, 194), P(188, 382, 136), blink);
+      this.eye(P(220, 335, 109), P(51, 358, 209), P(84, 397, 194), P(188, 382, 136), blink, s);
       trace(this.palette.primary, [[219, 429, 125], [226, 515, 108], [173, 592 + jaw, 153], [0, 610 + jaw, 214]]);
       trace(this.palette.secondary, [[173, 592 + jaw, 153], [135, 641 + jaw, 123], [0, 648 + jaw, 180]]);
       trace(this.palette.primary, [[255, 558, 17], [197, 612 + jaw * 0.48, 63], [135, 641 + jaw, 123]]);
@@ -2087,8 +2100,11 @@ class RatchetBeamRenderer {
     this.openJaw = state.open || 0;
     this.roundness = state.round || 0;
     this.dispatch = state.dispatch != null ? state.dispatch : 1.5;
-    this.yaw = state.yaw || 0;
-    this.pitch = state.pitch || 0;
+    // Match Cyber/Goldeneye screen-space orientation: +state.yaw turns right, -state.pitch tilts up.
+    this.yaw = -(state.yaw || 0);
+    this.pitch = -(state.pitch || 0);
+    this.gazeX = clamp(Number(state.gazeSmoothX != null ? state.gazeSmoothX : state.gazeX) || 0, -1, 1);
+    this.gazeY = clamp(Number(state.gazeSmoothY != null ? state.gazeSmoothY : state.gazeY) || 0, -1, 1);
     this.bobZ = state.bobZ != null ? state.bobZ : 0;
     this.ratchetTeethAdvanced = state.ratchetTeethAdvanced != null ? state.ratchetTeethAdvanced : 0.14;
     this.thickness = compact ? 1.22 : 1;
@@ -2447,6 +2463,56 @@ let fallbackViseme = { key: "", pos: 0, text: "" };
 const reduce = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 const snap = (v, q) => Math.round(v / q) * q;
 
+// TV-confined pointer tracking: eyes and head track the mouse ONLY while the
+// pointer hovers inside #avatar-tv (in both maximized and minimized TV modes).
+let tvPointerInside = false;
+let tvPointerClientX = -1;
+let tvPointerClientY = -1;
+const tvPointerTarget = { x: 0, y: 0 };
+const tvPointerSmooth = { x: 0, y: 0 };
+let tvHoverMix = 0;
+let lastCompactState = null;
+let lastRenderedGazeX = 0;
+let lastRenderedGazeY = 0;
+
+function updateTVPointerFromClient(clientX, clientY) {
+  if (!tvEl || !Number.isFinite(clientX) || !Number.isFinite(clientY)) {
+    tvPointerInside = false;
+    return false;
+  }
+  const rect = tvEl.getBoundingClientRect();
+  if (
+    rect.width <= 0 ||
+    rect.height <= 0 ||
+    clientX < rect.left ||
+    clientX > rect.right ||
+    clientY < rect.top ||
+    clientY > rect.bottom
+  ) {
+    tvPointerInside = false;
+    return false;
+  }
+  tvPointerTarget.x = clamp(((clientX - rect.left) / rect.width) * 2 - 1, -1, 1);
+  tvPointerTarget.y = clamp(1 - ((clientY - rect.top) / rect.height) * 2, -1, 1);
+  tvPointerInside = true;
+  return true;
+}
+
+function getTrackingState() {
+  return {
+    hovering: tvPointerInside,
+    hoverMix: tvHoverMix,
+    targetX: tvPointerTarget.x,
+    targetY: tvPointerTarget.y,
+    smoothX: tvPointerSmooth.x,
+    smoothY: tvPointerSmooth.y,
+    yaw: rot.y,
+    pitch: rot.x,
+    gazeX: lastRenderedGazeX,
+    gazeY: lastRenderedGazeY,
+  };
+}
+
 // Idle crown ratchet: step exactly one tooth every 2.2s via a crisp mechanical
 // detent (ease-out over the first 16% of the cycle, then hold the settled tooth).
 function ratchetIdleTeeth(T) {
@@ -2521,11 +2587,18 @@ function frame(now) {
   rafId = null;
   if (!isVisible()) return;
   rafId = requestAnimationFrame(frame);
-  if (now - last < 48) return;
+  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 ? 16 : 48;
+  if (now - last < minFrameMs) return;
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
   t += dt;
   const compact = sidebarCb ? !!sidebarCb() : false;
+  if (compact !== lastCompactState) {
+    lastCompactState = compact;
+    if (tvPointerInside) {
+      updateTVPointerFromClient(tvPointerClientX, tvPointerClientY);
+    }
+  }
 
   if (channelSwitchUntil && now >= channelSwitchUntil && tvEl) {
     tvEl.classList.remove("is-channel-switch");
@@ -2615,15 +2688,32 @@ function frame(now) {
   }
   const m = reduce ? 0 : 1;
   gaze(dt, talking);
-  rot.x = snap(m * (0.03 * Math.sin(t * 0.5) - aim.y * 0.06 - S.talk * 0.03 * Math.sin(t * 5.3)), 0.02);
-  rot.y = snap(lerp(0.12, 0.03, S.talk) + m * (lerp(0.14, 0.05, S.talk) * Math.sin(t * 0.33) + aim.x * lerp(0.17, 0.1, S.talk) + S.talk * 0.04 * Math.sin(t * 2.7)), 0.03);
-  rot.z = snap(-0.03 + m * (0.03 * Math.sin(t * 0.27) + S.talk * 0.02 * Math.sin(t * 3.1)), 0.02);
+  let idleRotX = snap(m * (0.03 * Math.sin(t * 0.5) - aim.y * 0.06 - S.talk * 0.03 * Math.sin(t * 5.3)), 0.02);
+  let idleRotY = snap(lerp(0.12, 0.03, S.talk) + m * (lerp(0.14, 0.05, S.talk) * Math.sin(t * 0.33) + aim.x * lerp(0.17, 0.1, S.talk) + S.talk * 0.04 * Math.sin(t * 2.7)), 0.03);
+  let idleRotZ = snap(-0.03 + m * (0.03 * Math.sin(t * 0.27) + S.talk * 0.02 * Math.sin(t * 3.1)), 0.02);
   if (hold > 0) {
     hold -= dt;
-    rot.x = held.x;
-    rot.y = held.y + (Math.floor(hold * 18) % 2 ? 0.06 : 0);
-    rot.z = held.z;
+    idleRotX = held.x;
+    idleRotY = held.y + (Math.floor(hold * 18) % 2 ? 0.06 : 0);
+    idleRotZ = held.z;
   }
+
+  if (tvPointerInside && !reduce) {
+    const kp = Math.min(1, dt * 15);
+    tvPointerSmooth.x += (tvPointerTarget.x - tvPointerSmooth.x) * kp;
+    tvPointerSmooth.y += (tvPointerTarget.y - tvPointerSmooth.y) * kp;
+    tvHoverMix += (1 - tvHoverMix) * Math.min(1, dt * 12);
+  } else {
+    tvHoverMix += (0 - tvHoverMix) * Math.min(1, dt * 5.5);
+    if (tvHoverMix < 0.002) tvHoverMix = 0;
+  }
+
+  const hoverPitch = -tvPointerSmooth.y * 0.26;
+  const hoverYaw = tvPointerSmooth.x * 0.36;
+  const hoverRoll = -tvPointerSmooth.x * 0.04;
+  rot.x = lerp(idleRotX, hoverPitch, tvHoverMix);
+  rot.y = lerp(idleRotY, hoverYaw, tvHoverMix);
+  rot.z = lerp(idleRotZ, hoverRoll, tvHoverMix);
 
   blinkT -= dt;
   if (blinkT <= 0) {
@@ -2633,10 +2723,18 @@ function frame(now) {
   blink = Math.max(0, blink - dt);
   const blinkU = blink > 0 ? 1 : 0;
   const blinkSmooth = blink > 0 ? Math.sin(clamp(blink / 0.15, 0, 1) * Math.PI) : 0;
-  const gazeX = clamp(snap(look.x * 1.4 - rot.y * 3, 0.5), -1, 1);
-  const gazeY = clamp(snap(look.y + rot.x * 4, 0.5), -1, 1);
-  const gazeSmoothX = clamp(aim.x * 1.1 - rot.y * 1.8, -1, 1);
-  const gazeSmoothY = clamp(aim.y * 0.9 + rot.x * 2.0, -1, 1);
+  const idleGazeX = clamp(snap(look.x * 1.4 - idleRotY * 3, 0.5), -1, 1);
+  const idleGazeY = clamp(snap(look.y + idleRotX * 4, 0.5), -1, 1);
+  const idleGazeSmoothX = clamp(aim.x * 1.1 - idleRotY * 1.8, -1, 1);
+  const idleGazeSmoothY = clamp(aim.y * 0.9 + idleRotX * 2.0, -1, 1);
+  const hoverGazeX = clamp(tvPointerSmooth.x, -1, 1);
+  const hoverGazeY = clamp(tvPointerSmooth.y, -1, 1);
+  const gazeX = clamp(lerp(idleGazeX, hoverGazeX, tvHoverMix), -1, 1);
+  const gazeY = clamp(lerp(idleGazeY, hoverGazeY, tvHoverMix), -1, 1);
+  const gazeSmoothX = clamp(lerp(idleGazeSmoothX, hoverGazeX, tvHoverMix), -1, 1);
+  const gazeSmoothY = clamp(lerp(idleGazeSmoothY, hoverGazeY, tvHoverMix), -1, 1);
+  lastRenderedGazeX = gazeSmoothX;
+  lastRenderedGazeY = gazeSmoothY;
 
   const lv = talking ? (Math.random() < 0.5 ? 1 : 0.45) : 0.6 + 0.4 * Math.round(0.5 + 0.5 * Math.sin(t * 2));
   const amber = [lv, 0.77 * lv, 0.19 * lv];
@@ -2687,10 +2785,16 @@ function paintCurrentState() {
   if (!renderer) return;
   const blinkU = blink > 0 ? 1 : 0;
   const blinkSmooth = blink > 0 ? Math.sin(clamp(blink / 0.15, 0, 1) * Math.PI) : 0;
-  const gazeX = clamp(snap(look.x * 1.4 - rot.y * 3, 0.5), -1, 1);
-  const gazeY = clamp(snap(look.y + rot.x * 4, 0.5), -1, 1);
-  const gazeSmoothX = clamp(aim.x * 1.1 - rot.y * 1.8, -1, 1);
-  const gazeSmoothY = clamp(aim.y * 0.9 + rot.x * 2.0, -1, 1);
+  const idleGazeX = clamp(snap(look.x * 1.4 - rot.y * 3, 0.5), -1, 1);
+  const idleGazeY = clamp(snap(look.y + rot.x * 4, 0.5), -1, 1);
+  const idleGazeSmoothX = clamp(aim.x * 1.1 - rot.y * 1.8, -1, 1);
+  const idleGazeSmoothY = clamp(aim.y * 0.9 + rot.x * 2.0, -1, 1);
+  const hoverGazeX = clamp(tvPointerSmooth.x, -1, 1);
+  const hoverGazeY = clamp(tvPointerSmooth.y, -1, 1);
+  const gazeX = clamp(lerp(idleGazeX, hoverGazeX, tvHoverMix), -1, 1);
+  const gazeY = clamp(lerp(idleGazeY, hoverGazeY, tvHoverMix), -1, 1);
+  const gazeSmoothX = clamp(lerp(idleGazeSmoothX, hoverGazeX, tvHoverMix), -1, 1);
+  const gazeSmoothY = clamp(lerp(idleGazeSmoothY, hoverGazeY, tvHoverMix), -1, 1);
   const lv = 0.6 + 0.4 * Math.round(0.5 + 0.5 * Math.sin(t * 2));
   const amber = [lv, 0.77 * lv, 0.19 * lv];
   const R9 = mat3FromEulerXYZ(rot.x, rot.y, rot.z);
@@ -2990,6 +3094,28 @@ function mount(container) {
     }
   });
 
+  const onTVPointer = (e) => {
+    if (e.pointerType === "touch") return;
+    tvPointerClientX = e.clientX;
+    tvPointerClientY = e.clientY;
+    if (updateTVPointerFromClient(e.clientX, e.clientY)) {
+      start();
+    }
+  };
+  tvEl.addEventListener("pointerenter", onTVPointer);
+  tvEl.addEventListener("pointermove", onTVPointer);
+  tvEl.addEventListener("pointerleave", () => {
+    tvPointerInside = false;
+  });
+  tvEl.addEventListener("pointercancel", () => {
+    tvPointerInside = false;
+  });
+  if (typeof window !== "undefined") {
+    window.addEventListener("blur", () => {
+      tvPointerInside = false;
+    });
+  }
+
   rot.x = 0;
   rot.y = 0.12;
   rot.z = -0.03;
@@ -3056,6 +3182,11 @@ function syncMeta(meta) {
       : `Click to hide sidebar (Ctrl+B)`;
     tvEl.title = tip;
     tvEl.setAttribute("aria-label", tip);
+    if (tvPointerInside) {
+      requestAnimationFrame(() => {
+        if (tvPointerInside) updateTVPointerFromClient(tvPointerClientX, tvPointerClientY);
+      });
+    }
   }
 
   nameEl.hidden = hasOwnNameplate;
@@ -3103,6 +3234,8 @@ function setSidebarCollapsedCb(fn) {
 
 function destroy() {
   stop();
+  tvPointerInside = false;
+  tvHoverMix = 0;
   if (renderer && typeof renderer.dispose === "function") renderer.dispose();
   renderer = null;
   if (tvEl && tvEl.parentNode) tvEl.parentNode.innerHTML = "";
@@ -3117,6 +3250,7 @@ const avatarTV = {
   syncMeta,
   paintThumbnails,
   getStaticAvatarDataURL,
+  getTrackingState,
   destroy,
   isVisible,
 };
@@ -3125,8 +3259,12 @@ if (typeof window !== "undefined") {
   window.avatarTV = avatarTV;
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) stop();
-      else start();
+      if (document.hidden) {
+        tvPointerInside = false;
+        stop();
+      } else {
+        start();
+      }
     });
   }
 }

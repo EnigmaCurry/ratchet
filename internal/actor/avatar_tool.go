@@ -27,8 +27,10 @@ var (
 // goldeneyePresets and goldeneyeShapes enumerate the Goldeneye base character
 // presets and 3D skull morph shapes exposed by configure_avatar.
 var (
-	goldeneyePresets = []string{"agent", "veteran", "scientist", "operative", "diplomat", "template"}
-	goldeneyeShapes  = []string{"square", "oval", "long", "round"}
+	goldeneyePresets      = []string{"agent", "veteran", "scientist", "operative", "diplomat", "template"}
+	goldeneyeShapes       = []string{"square", "oval", "long", "round"}
+	goldeneyeTorsoPresets = []string{"auto", "denton", "agent", "veteran", "scientist", "elder"}
+	goldeneyeTorsoStyles  = []string{"auto", "trenchcoat", "suit", "armor", "coat"}
 )
 
 // toolConfigureAvatar inspects (action="get") or updates (action="update") this
@@ -262,6 +264,52 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 		}
 	}
 
+	// Goldeneye upper-torso cloth preset / style / custom torso texture.
+	if v := strings.TrimSpace(strArg(args, "torso_preset")); v != "" {
+		hasGoldeneyeFields = true
+		if !containsString(goldeneyeTorsoPresets, v) {
+			return "", fmt.Errorf("torso_preset must be one of %v", goldeneyeTorsoPresets)
+		}
+		if v == "auto" {
+			delete(cfgMap, "torsoPreset")
+		} else {
+			cfgMap["torsoPreset"] = v
+		}
+	}
+	if v := strings.TrimSpace(strArg(args, "torso_style")); v != "" {
+		hasGoldeneyeFields = true
+		if !containsString(goldeneyeTorsoStyles, v) {
+			return "", fmt.Errorf("torso_style must be one of %v", goldeneyeTorsoStyles)
+		}
+		if v == "auto" {
+			delete(cfgMap, "torsoStyle")
+		} else {
+			cfgMap["torsoStyle"] = v
+		}
+	}
+	if argPresent(args, "torso_texture_path") {
+		tp := strings.TrimSpace(strArg(args, "torso_texture_path"))
+		if tp == "" || tp == "clear" || tp == "reset" {
+			hasGoldeneyeFields = true
+			delete(cfgMap, "torsoTexture")
+		} else {
+			hasGoldeneyeFields = true
+			cleanTex, err := resolveSecretPath(fresh, tp)
+			if err != nil {
+				return "", err
+			}
+			raw, err := e.deps.Sandbox.ReadFileBytes(tc.ctx, tc.pod, cleanTex, 64)
+			if err != nil {
+				return "", err
+			}
+			if len(raw) == 0 {
+				return "", fmt.Errorf("torso texture file is empty or missing")
+			}
+			cfgMap["torsoTexture"] = fmt.Sprintf("/api/pods/%s/files?path=%s&raw=1&v=%d",
+				url.PathEscape(tc.pod.ID), url.QueryEscape(cleanTex), time.Now().Unix())
+		}
+	}
+
 	// auto_align_texture: detect facial landmarks, strip any clothing/collar,
 	// and warp the target texture onto GOLDENEYE_UV_V1, then apply it.
 	if boolArg(args, "auto_align_texture", false) {
@@ -294,7 +342,8 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 		if err != nil {
 			return "", err
 		}
-		aligned, err := imagegen.AlignGoldeneyeUVTexture(tc.ctx, raw, imagegen.GoldeneyeAlignOptions{OutSize: 1024})
+		baseURL, apiKey, _, _ := e.resolveAccountImageGen(tc.ctx, tc.pod)
+		aligned, err := imagegen.AlignGoldeneyeUVTexture(tc.ctx, raw, e.goldeneyeAlignOptions(baseURL, apiKey))
 		if err != nil {
 			return "", fmt.Errorf("auto-align texture: %w", err)
 		}

@@ -438,6 +438,21 @@
       </section>
 
       <section class="card">
+        <h2 class="card-title"><span>Upper Torso &amp; Collar</span><span>GOLDENEYE_TORSO_UV_V1</span></h2>
+        <div class="btn-grid" id="torso-preset-buttons" style="margin-bottom:8px;"></div>
+        <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-bottom:4px;">Collar silhouette</div>
+        <div class="btn-grid-4" id="torso-style-buttons" style="margin-bottom:9px;"></div>
+        <div class="btn-grid">
+          <label class="file-label">
+            Upload Torso UV
+            <input type="file" id="torso-tex-upload" accept="image/png,image/webp,image/jpeg" hidden />
+          </label>
+          <button type="button" id="btn-dl-torso-tex">Save Torso UV</button>
+        </div>
+        <p class="hint" id="torso-preset-desc"></p>
+      </section>
+
+      <section class="card">
         <h2 class="card-title">
           <span>Character Definition JSON</span>
           <button type="button" id="btn-copy-json" style="padding:2px 6px;font-size:10px;">Copy</button>
@@ -502,7 +517,11 @@
       </section>
 
       <section class="card uv-preview-box">
-        <h2 class="card-title"><span>2D UV Atlas Inspector</span><span>GOLDENEYE_UV_V1</span></h2>
+        <h2 class="card-title"><span>2D UV Atlas Inspector</span><span id="uv-layer-label">GOLDENEYE_UV_V1</span></h2>
+        <div class="btn-grid" id="uv-layer-buttons" style="margin-bottom:6px;">
+          <button type="button" data-uv-layer="head" class="active">Head UV</button>
+          <button type="button" data-uv-layer="torso">Torso UV</button>
+        </div>
         <div class="btn-grid-4" id="uv-mode-buttons">
           <button type="button" data-uv="active" class="active">Active</button>
           <button type="button" data-uv="overlay">+Wire</button>
@@ -538,12 +557,17 @@
       UV_ATLAS_VERSION,
       GOLDENEYE_SHAPES,
       GOLDENEYE_PRESETS,
+      GOLDENEYE_TORSO_PRESETS,
+      GOLDENEYE_TORSO_STYLES,
       createGoldeneyeHead,
       getGoldeneyeMeshData,
       paintGoldeneyePreset,
       paintGoldeneyeTemplate,
       paintGoldeneyeWireframe,
       paintGoldeneyeLandmarks,
+      paintGoldeneyeTorsoPreset,
+      paintGoldeneyeTorsoWireframe,
+      resolveTorsoPresetId,
       exportGoldeneyeReferenceAssets,
       normalizeShapeWeights,
     } from "./goldeneye.js";
@@ -561,15 +585,26 @@
       renderOptions: { shading: "flat", backdrop: "studio" },
     });
 
+    // Open with the full head + UV-mapped upper torso bust framed in view.
+    head.setRenderOptions({ showCollar: true });
+    head.setCamera({ dist: 5.05, y: -0.30 });
+    head.setTorsoPreset("agent");
+
     // Studio state
     let activePresetId = "agent";
     let customUploadedSource = null;
     let customTextureName = "";
     let rawWeights = { ...GOLDENEYE_PRESETS.agent.shapeWeights };
     let uvMode = "active";
+    let uvLayer = "head"; // "head" (GOLDENEYE_UV_V1) | "torso" (GOLDENEYE_TORSO_UV_V1)
     let autoIdle = true;
     let simSpeak = false;
-    let showCollar = false;
+    let showCollar = true;
+    let torsoAuto = true;
+    let activeTorsoPresetId = "denton";
+    let activeTorsoStyleId = "trenchcoat";
+    let customTorsoSource = null;
+    let customTorsoName = "";
 
     const manualExpr = {
       jawOpen: 0, mouthWide: 0, mouthRound: 0, smile: 0,
@@ -579,7 +614,8 @@
 
     let orbitYaw = 0.14;
     let orbitPitch = 0.03;
-    let camDist = 4.30;
+    let camDist = 5.05;
+    let camY = -0.30;
 
     // 1. Build Preset Buttons
     const presetOrder = ["agent", "veteran", "scientist", "operative", "diplomat", "template"];
@@ -596,6 +632,9 @@
       document.getElementById("eye-color").value = p.eyeColor;
       document.getElementById("eye-hex").textContent = p.eyeColor;
       presetDescEl.textContent = p.description;
+      if (torsoAuto) {
+        applyTorsoPreset(resolveTorsoPresetId(p.id), true);
+      }
       syncPresetButtons();
       syncWeightSliders();
       syncShapeButtons();
@@ -737,6 +776,98 @@
       updateJSONBox();
     });
 
+    // 3b. Upper Torso & Collar Studio (GOLDENEYE_TORSO_UV_V1)
+    const torsoPresetButtonsWrap = document.getElementById("torso-preset-buttons");
+    const torsoStyleButtonsWrap = document.getElementById("torso-style-buttons");
+    const torsoDescEl = document.getElementById("torso-preset-desc");
+
+    function syncTorsoButtons() {
+      for (const btn of torsoPresetButtonsWrap.querySelectorAll("button")) {
+        const id = btn.dataset.torsoPreset;
+        btn.classList.toggle("active", !customTorsoSource && (id === "auto" ? torsoAuto : id === activeTorsoPresetId));
+      }
+      for (const btn of torsoStyleButtonsWrap.querySelectorAll("button")) {
+        btn.classList.toggle("active", btn.dataset.torsoStyle === activeTorsoStyleId);
+      }
+    }
+
+    function applyTorsoPreset(id, isAuto = false) {
+      const tid = GOLDENEYE_TORSO_PRESETS[id] ? id : "denton";
+      torsoAuto = isAuto;
+      activeTorsoPresetId = tid;
+      customTorsoSource = null;
+      customTorsoName = "";
+      head.setTorsoPreset(tid);
+      activeTorsoStyleId = GOLDENEYE_TORSO_PRESETS[tid].collarStyle;
+      torsoDescEl.textContent = GOLDENEYE_TORSO_PRESETS[tid].description;
+      syncTorsoButtons();
+      paintUVPreview();
+      updateJSONBox();
+    }
+
+    function applyTorsoStyle(styleId) {
+      if (!GOLDENEYE_TORSO_STYLES.includes(styleId)) return;
+      activeTorsoStyleId = styleId;
+      head.setTorsoStyle(styleId);
+      syncTorsoButtons();
+      updateJSONBox();
+    }
+
+    const torsoPresetOrder = ["auto", "denton", "agent", "veteran", "scientist", "elder"];
+    for (const id of torsoPresetOrder) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.torsoPreset = id;
+      btn.textContent = id === "auto" ? "Auto" : GOLDENEYE_TORSO_PRESETS[id].label;
+      btn.addEventListener("click", () => {
+        if (id === "auto") applyTorsoPreset(resolveTorsoPresetId(activePresetId), true);
+        else applyTorsoPreset(id, false);
+      });
+      torsoPresetButtonsWrap.appendChild(btn);
+    }
+
+    for (const [sid, label] of [["trenchcoat", "Trench"], ["suit", "Suit"], ["armor", "Armor"], ["coat", "Coat"]]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.torsoStyle = sid;
+      btn.textContent = label;
+      btn.addEventListener("click", () => applyTorsoStyle(sid));
+      torsoStyleButtonsWrap.appendChild(btn);
+    }
+
+    function loadTorsoUploadedFile(file) {
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          customTorsoSource = img;
+          customTorsoName = file.name || "custom-torso.png";
+          torsoAuto = false;
+          head.setTorsoTexture(img);
+          torsoDescEl.textContent = `Custom uploaded torso texture: ${customTorsoName} (${img.naturalWidth}×${img.naturalHeight})`;
+          syncTorsoButtons();
+          paintUVPreview();
+          updateJSONBox();
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    document.getElementById("torso-tex-upload").addEventListener("change", (e) => {
+      loadTorsoUploadedFile(e.target.files && e.target.files[0]);
+    });
+
+    document.getElementById("btn-dl-torso-tex").addEventListener("click", () => {
+      const src = customTorsoSource || paintGoldeneyeTorsoPreset(activeTorsoPresetId, 1024, false);
+      const c = document.createElement("canvas");
+      c.width = 1024;
+      c.height = 1024;
+      c.getContext("2d").drawImage(src, 0, 0, 1024, 1024);
+      triggerDownload(c.toDataURL("image/png"), `${customTorsoName ? "custom-torso" : activeTorsoPresetId}-torso-uv-1024.png`);
+    });
+
     // 4. All 10 Facial Animation Sliders
     const EXPR_SPECS = [
       ["jawOpen", 0, 1, 0.01],
@@ -840,8 +971,12 @@
     btnCollar.addEventListener("click", () => {
       showCollar = !showCollar;
       btnCollar.classList.toggle("active", showCollar);
+      camDist = showCollar ? 5.05 : 4.30;
+      camY = showCollar ? -0.30 : -0.04;
       head.setRenderOptions({ showCollar });
+      head.setCamera({ dist: camDist, y: camY });
     });
+    btnCollar.classList.add("active");
 
     const btnFlat = document.getElementById("btn-shade-flat");
     const btnGouraud = document.getElementById("btn-shade-gouraud");
@@ -879,9 +1014,28 @@
     // 7. 2D UV Atlas Inspector
     const wireOverlayCanvas = paintGoldeneyeWireframe(512);
     const landmarksPreviewCanvas = paintGoldeneyeLandmarks(512);
+    const torsoWireOverlayCanvas = paintGoldeneyeTorsoWireframe(512);
 
     function paintUVPreview() {
       uvCtx.clearRect(0, 0, 512, 512);
+      document.getElementById("uv-layer-label").textContent = uvLayer === "torso" ? "GOLDENEYE_TORSO_UV_V1" : "GOLDENEYE_UV_V1";
+      if (uvLayer === "torso") {
+        if (uvMode === "wireframe") {
+          uvCtx.drawImage(torsoWireOverlayCanvas, 0, 0, 512, 512);
+          return;
+        }
+        if (uvMode === "landmarks") {
+          uvCtx.drawImage(paintGoldeneyeTorsoPreset("template", 512, false), 0, 0, 512, 512);
+          uvCtx.drawImage(torsoWireOverlayCanvas, 0, 0, 512, 512);
+          return;
+        }
+        const src = customTorsoSource || paintGoldeneyeTorsoPreset(activeTorsoPresetId, 1024, true);
+        uvCtx.drawImage(src, 0, 0, 512, 512);
+        if (uvMode === "overlay") {
+          uvCtx.drawImage(torsoWireOverlayCanvas, 0, 0, 512, 512);
+        }
+        return;
+      }
       if (uvMode === "wireframe") {
         uvCtx.drawImage(wireOverlayCanvas, 0, 0, 512, 512);
         return;
@@ -896,6 +1050,15 @@
         uvCtx.drawImage(wireOverlayCanvas, 0, 0, 512, 512);
       }
     }
+
+    document.querySelectorAll("#uv-layer-buttons button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#uv-layer-buttons button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        uvLayer = btn.dataset.uvLayer;
+        paintUVPreview();
+      });
+    });
 
     document.querySelectorAll("#uv-mode-buttons button").forEach((btn) => {
       btn.addEventListener("click", () => {

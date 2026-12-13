@@ -98,15 +98,16 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 		toolDef("view_image", "Load an image file (PNG, JPEG, GIF, or WebP) from this Pod's /workspace into your multimodal vision input so you can visually inspect its contents.", objSchema(map[string]any{
 			"path": strProp("Path to the image inside /workspace (e.g. /workspace/uploads/diagram.png or relative to default_cwd)."),
 		}, "path")),
-		toolDef("generate_image", "Generate or edit an image (or a 1024x1024 Goldeneye 3D character UV head texture) using the account's OpenAI-compatible image pipeline and save it into /workspace.", objSchema(map[string]any{
-			"prompt":               strProp("Detailed visual description of the image (or character appearance when goldeneye_uv_texture=true)."),
-			"output_path":          strProp("Destination path in /workspace (optional; defaults to /workspace/images/generated-<timestamp>.png)."),
-			"reference_image_path": strProp("Optional /workspace/... PNG/JPEG/WebP reference image for image-to-image editing or UV template repainting (uses /images/edits)."),
-			"size":                 strEnumProp("Output dimensions.", []string{"1024x1024", "1536x1024", "1024x1536"}),
-			"goldeneye_uv_texture": boolProp("When true, wraps prompt with the canonical GOLDENEYE_UV_V1 unfolded face-pelt UV-atlas specification (1024x1024 neutral diffuse albedo, closed neutral mouth, exact SCALP/FRONT/LEFT_PROFILE/RIGHT_PROFILE/NECK alignment) to produce a 3D character skin texture."),
-			"apply_to_my_avatar":   boolProp("When true (with goldeneye_uv_texture=true), automatically switches this bot's avatar_head to 'goldeneye' and sets its texture to the generated /workspace image!"),
+		toolDef("generate_image", "Generate or edit an image (or a 1024x1024 Goldeneye 3D character UV head or upper-torso texture) using the account's OpenAI-compatible image pipeline and save it into /workspace.", objSchema(map[string]any{
+			"prompt":                     strProp("Detailed visual description of the image (or character appearance when goldeneye_uv_texture=true; character torso/clothing appearance when goldeneye_torso_uv_texture=true)."),
+			"output_path":                strProp("Destination path in /workspace (optional; defaults to /workspace/images/generated-<timestamp>.png)."),
+			"reference_image_path":       strProp("Optional /workspace/... PNG/JPEG/WebP reference image for image-to-image editing or UV template repainting (uses /images/edits)."),
+			"size":                       strEnumProp("Output dimensions.", []string{"1024x1024", "1536x1024", "1024x1536"}),
+			"goldeneye_uv_texture":       boolProp("When true, wraps prompt with the canonical GOLDENEYE_UV_V1 unfolded face-pelt UV-atlas specification (1024x1024 neutral diffuse albedo, closed neutral mouth, exact SCALP/FRONT/LEFT_PROFILE/RIGHT_PROFILE/NECK alignment) to produce a 3D character skin texture."),
+			"goldeneye_torso_uv_texture": boolProp("When true, wraps prompt with the canonical GOLDENEYE_TORSO_UV_V1 unfolded upper-torso cloth/armor UV-atlas specification (1024x1024 neutral diffuse albedo, stood-up coat collar, lapels, undershirt V-chest, shoulders) to produce a 3D character torso texture."),
+			"apply_to_my_avatar":         boolProp("When true (with goldeneye_uv_texture=true or goldeneye_torso_uv_texture=true), automatically switches this bot's avatar_head to 'goldeneye' and sets its face or torso texture to the generated /workspace image!"),
 		}, "prompt")),
-		toolDef("configure_avatar", "Inspect or customize your own visual shader avatar on the user's TV display and sidebar badge. Supports switching between 'ratchet' (vector-CRT robot with selectable color themes, custom hex colors, head/torso morph shapes, built-in tech chest icons, or a custom SVG chest emblem you design), 'goldeneye' (3D low-poly character head with presets, face shapes, eye colors, and AI-painted GOLDENEYE_UV_V1 textures), and 'cyber' (pixel wireframe head).", objSchema(map[string]any{
+		toolDef("configure_avatar", "Inspect or customize your own visual shader avatar on the user's TV display and sidebar badge. Supports switching between 'ratchet' (vector-CRT robot with selectable color themes, custom hex colors, head/torso morph shapes, built-in tech chest icons, or a custom SVG chest emblem you design), 'goldeneye' (3D low-poly character head with presets, face shapes, eye colors, AI-painted GOLDENEYE_UV_V1 face and GOLDENEYE_TORSO_UV_V1 upper-torso textures), and 'cyber' (pixel wireframe head).", objSchema(map[string]any{
 			"action":             strEnumProp("Get current avatar settings & catalog, or update your avatar (default update).", []string{"get", "update"}),
 			"avatar_head":        strEnumProp("Active avatar shader head.", []string{"ratchet", "goldeneye", "cyber"}),
 			"ratchet_theme":      strEnumProp("Ratchet phosphor color theme ('random' picks a random theme).", []string{"classic", "amber-crt", "outrun", "cobalt", "crimson", "emerald-gold", "ultraviolet", "monochrome", "random"}),
@@ -132,6 +133,9 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"eye_color":          strProp("Goldeneye iris hex color (#RRGGBB)."),
 			"texture_path":       strProp("Path in /workspace to a 1024x1024 PNG/JPEG/WebP GOLDENEYE_UV_V1 texture atlas for Goldeneye (or 'clear' to reset to procedural preset)."),
 			"auto_align_texture": boolProp("When true with goldeneye texture_path (or existing Goldeneye custom texture), automatically detects facial landmarks, strips any clothing/collar, and warps the image to GOLDENEYE_UV_V1."),
+			"torso_preset":       strEnumProp("Goldeneye upper-torso cloth preset.", []string{"auto", "denton", "agent", "veteran", "scientist", "elder"}),
+			"torso_style":        strEnumProp("Goldeneye upper-torso cloth style.", []string{"auto", "trenchcoat", "suit", "armor", "coat"}),
+			"torso_texture_path": strProp("Path in /workspace to a 1024x1024 PNG/JPEG/WebP GOLDENEYE_TORSO_UV_V1 upper-torso texture atlas for Goldeneye (empty string clears torsoTexture)."),
 		}, "action")),
 		toolDef("manage_process", "List, read logs of, or kill background processes in this Pod.", objSchema(map[string]any{
 			"action":     strEnumProp("Operation to perform.", []string{"list", "logs", "kill"}),
@@ -439,6 +443,39 @@ func (e *Engine) resolveAccountImageGen(ctx context.Context, pod model.Pod) (bas
 	return baseURL, apiKey, imgModel, enabled
 }
 
+// goldeneyeAlignOptions builds the Goldeneye texture-alignment options, wiring
+// the account's image base URL/API key for the OpenAI vision pass and — when an
+// LLM vision model is configured — a FallbackVision that routes through the
+// control-plane LLM client with the numbered ruler inspection PNG (mirroring
+// Server.buildGoldeneyeAlignOptions).
+func (e *Engine) goldeneyeAlignOptions(baseURL, apiKey string) imagegen.GoldeneyeAlignOptions {
+	opts := imagegen.GoldeneyeAlignOptions{
+		OpenAIBaseURL: baseURL,
+		OpenAIAPIKey:  apiKey,
+		OutSize:       1024,
+	}
+	if e.deps.LLM != nil && strings.TrimSpace(e.deps.Cfg.LLMVisionModel) != "" {
+		visionModel := e.deps.Cfg.LLMVisionModel
+		opts.FallbackVision = func(ctx context.Context, rulerPNG []byte, prompt string) (string, error) {
+			zero := 0.0
+			resp, err := e.deps.LLM.CompleteStream(ctx, model.ChatRequest{
+				Model:       visionModel,
+				Temperature: &zero,
+				Messages: []model.ChatMessage{{
+					Role:      "user",
+					Content:   prompt,
+					ImageURLs: []string{"data:image/png;base64," + base64.StdEncoding.EncodeToString(rulerPNG)},
+				}},
+			}, func(model.StreamDelta) {})
+			if err != nil {
+				return "", err
+			}
+			return resp.Content, nil
+		}
+	}
+	return opts
+}
+
 // mergeAvatarConfig merges key/value pairs into a bot's avatar_config JSON
 // object, returning the compact JSON string.
 func mergeAvatarConfig(raw string, updates map[string]any) (string, error) {
@@ -472,9 +509,13 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 		return "", fmt.Errorf("prompt is required")
 	}
 	goldeneye := boolArg(args, "goldeneye_uv_texture", false)
+	goldeneyeTorso := boolArg(args, "goldeneye_torso_uv_texture", false)
 	applyAvatar := boolArg(args, "apply_to_my_avatar", false)
-	if applyAvatar && !goldeneye {
-		return "", fmt.Errorf("apply_to_my_avatar requires goldeneye_uv_texture=true")
+	if goldeneye && goldeneyeTorso {
+		return "", fmt.Errorf("goldeneye_uv_texture and goldeneye_torso_uv_texture are mutually exclusive")
+	}
+	if applyAvatar && !goldeneye && !goldeneyeTorso {
+		return "", fmt.Errorf("apply_to_my_avatar requires goldeneye_uv_texture=true or goldeneye_torso_uv_texture=true")
 	}
 
 	// Resolve the destination path strictly inside /workspace (and never
@@ -546,6 +587,16 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 		}
 		inputFidelity = "high"
 	}
+	if goldeneyeTorso {
+		size = "1024x1024"
+		finalPrompt = model.GoldeneyeTorsoUVPrompt(prompt)
+		if len(refImage) == 0 {
+			refImage, _ = imagegen.RenderGoldeneyeTorsoUVTemplatePNG(1024)
+			refName = "template.png"
+			refMIME = "image/png"
+		}
+		inputFidelity = "high"
+	}
 
 	res, err := e.deps.ImageGen.Generate(tc.ctx, model.ImageGenRequest{
 		BaseURL:        baseURL,
@@ -570,7 +621,7 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 	// decodable image (e.g. a unit-test fake returning non-image dummy bytes).
 	var aligned imagegen.GoldeneyeAlignResult
 	if goldeneye {
-		aligned, _ = imagegen.AlignGoldeneyeUVTexture(tc.ctx, res.Data, imagegen.GoldeneyeAlignOptions{OutSize: 1024})
+		aligned, _ = imagegen.AlignGoldeneyeUVTexture(tc.ctx, res.Data, e.goldeneyeAlignOptions(baseURL, apiKey))
 	}
 	writeData := res.Data
 	if goldeneye && len(aligned.PNG) > 0 {
@@ -587,16 +638,20 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 		if err != nil {
 			return "", err
 		}
-		updates := map[string]any{
-			"texture": fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(tc.pod.ID), url.QueryEscape(cleanOut), time.Now().UnixMilli()),
-		}
-		if aligned.DetectedEyeColor != "" {
-			var existing map[string]any
-			if strings.TrimSpace(fresh.AvatarConfig) != "" {
-				_ = json.Unmarshal([]byte(fresh.AvatarConfig), &existing)
-			}
-			if _, ok := existing["eyeColor"]; !ok {
-				updates["eyeColor"] = aligned.DetectedEyeColor
+		texURL := fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(tc.pod.ID), url.QueryEscape(cleanOut), time.Now().UnixMilli())
+		updates := map[string]any{}
+		if goldeneyeTorso {
+			updates["torsoTexture"] = texURL
+		} else {
+			updates["texture"] = texURL
+			if aligned.DetectedEyeColor != "" {
+				var existing map[string]any
+				if strings.TrimSpace(fresh.AvatarConfig) != "" {
+					_ = json.Unmarshal([]byte(fresh.AvatarConfig), &existing)
+				}
+				if _, ok := existing["eyeColor"]; !ok {
+					updates["eyeColor"] = aligned.DetectedEyeColor
+				}
 			}
 		}
 		cfg, err := mergeAvatarConfig(fresh.AvatarConfig, updates)
@@ -611,7 +666,11 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 		}
 		tc.bot = updated
 		e.publish(model.SSEEvent{Type: "bot_updated", PodID: tc.pod.ID, BotID: updated.ID, Payload: updated})
-		msg += " Applied as this bot's Goldeneye avatar texture."
+		if goldeneyeTorso {
+			msg += " Applied as this bot's Goldeneye avatar torso texture."
+		} else {
+			msg += " Applied as this bot's Goldeneye avatar texture."
+		}
 	}
 
 	return msg, nil

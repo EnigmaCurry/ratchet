@@ -124,6 +124,10 @@ var (
 	templateOnce     sync.Once
 	templateCachePNG []byte
 	templateCacheErr error
+
+	torsoTemplateOnce     sync.Once
+	torsoTemplateCachePNG []byte
+	torsoTemplateCacheErr error
 )
 
 // RenderGoldeneyeUVTemplatePNG renders a clean, high-clarity GOLDENEYE_UV_V1
@@ -140,6 +144,22 @@ func RenderGoldeneyeUVTemplatePNG(size int) ([]byte, error) {
 		return templateCachePNG, templateCacheErr
 	}
 	return renderGoldeneyeTemplatePNG(size)
+}
+
+// RenderGoldeneyeTorsoUVTemplatePNG renders a clean, high-clarity
+// GOLDENEYE_TORSO_UV_V1 neutral upper-torso/cloth diffuse-albedo atlas as a PNG.
+// size <= 0 defaults to 1024; the 1024 result is cached forever (sync.Once).
+func RenderGoldeneyeTorsoUVTemplatePNG(size int) ([]byte, error) {
+	if size <= 0 {
+		size = 1024
+	}
+	if size == 1024 {
+		torsoTemplateOnce.Do(func() {
+			torsoTemplateCachePNG, torsoTemplateCacheErr = renderGoldeneyeTorsoTemplatePNG(1024)
+		})
+		return torsoTemplateCachePNG, torsoTemplateCacheErr
+	}
+	return renderGoldeneyeTorsoTemplatePNG(size)
 }
 
 type rgbf struct{ r, g, b float64 }
@@ -363,6 +383,150 @@ func renderGoldeneyeTemplatePNG(size int) ([]byte, error) {
 	drawEar(gUVRightEarU)
 
 	_ = set
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// renderGoldeneyeTorsoTemplatePNG draws the procedural GOLDENEYE_TORSO_UV_V1
+// upper-torso/cloth diffuse-albedo atlas: a full-bleed coat with a stood-up
+// collar strip (v 0..0.30), a ribbed front undershirt V-panel (u 0.34..0.66,
+// v 0.30..0.78), and tailored left/right lapels + shoulders (u<0.34 / u>0.66).
+func renderGoldeneyeTorsoTemplatePNG(size int) ([]byte, error) {
+	if size <= 0 {
+		size = 1024
+	}
+	img := image.NewRGBA(image.Rect(0, 0, size, size))
+	px := func(v float64) int {
+		n := int(v * float64(size))
+		if n < 0 {
+			n = 0
+		}
+		if n >= size {
+			n = size - 1
+		}
+		return n
+	}
+	fillRect := func(u0, u1, v0, v1 float64, c rgbf) {
+		for y := px(v0); y <= px(v1); y++ {
+			for x := px(u0); x <= px(u1); x++ {
+				img.SetRGBA(x, y, c.rgba())
+			}
+		}
+	}
+	// Horizontal seam line spanning u0..u1 at v (2px tall).
+	hSeam := func(u0, u1, v float64, c rgbf) {
+		y := px(v)
+		for x := px(u0); x <= px(u1); x++ {
+			img.SetRGBA(x, y, c.rgba())
+			img.SetRGBA(x, y+1, c.rgba())
+		}
+	}
+	// Vertical seam line spanning v0..v1 at u (2px wide).
+	vSeam := func(u, v0, v1 float64, c rgbf) {
+		x := px(u)
+		for y := px(v0); y <= px(v1); y++ {
+			img.SetRGBA(x, y, c.rgba())
+			img.SetRGBA(x+1, y, c.rgba())
+		}
+	}
+	// Diagonal-ish shoulder fold: vertical bands of subtle shading.
+	shadeBand := func(u0, u1, v0, v1 float64, amount float64) {
+		for y := px(v0); y <= px(v1); y++ {
+			for x := px(u0); x <= px(u1); x++ {
+				c := img.RGBAAt(x, y)
+				img.SetRGBA(x, y, color.RGBA{
+					R: uint8(math.Max(0, float64(c.R)-amount*float64(c.R))),
+					G: uint8(math.Max(0, float64(c.G)-amount*float64(c.G))),
+					B: uint8(math.Max(0, float64(c.B)-amount*float64(c.B))),
+					A: 255,
+				})
+			}
+		}
+	}
+
+	coat := hexRGB("#2b2f36")
+	coatDark := hexRGB("#22262c")
+	coatLight := hexRGB("#343941")
+	collar := hexRGB("#1c2025")
+	collarRim := hexRGB("#3a4048")
+	undershirt := hexRGB("#4a4f56")
+	undershirtDark := hexRGB("#3f444a")
+	undershirtLight := hexRGB("#565c64")
+	seam := hexRGB("#15181c")
+
+	// 1. Full-bleed coat base (lapels + body + shoulders).
+	fillRect(0.00, 1.00, 0.00, 1.00, coat)
+
+	// 2. Unfolded stood-up collar strip (u 0.06..0.94, v 0..0.30).
+	fillRect(0.06, 0.94, 0.00, 0.30, collar)
+	fillRect(0.06, 0.94, 0.020, 0.022, collarRim) // top collar rim highlight
+	hSeam(0.06, 0.94, 0.278, seam)                // collar-to-shoulder seam
+	// Lapel notches and jaw collar wings.
+	vSeam(0.080, 0.20, 0.30, seam)
+	vSeam(0.920, 0.20, 0.30, seam)
+	shadeBand(0.240, 0.280, 0.06, 0.26, 0.12)
+	shadeBand(0.720, 0.760, 0.06, 0.26, 0.12)
+
+	// 3. Front-center undershirt / turtleneck V-panel.
+	fillRect(0.34, 0.66, 0.30, 0.78, undershirt)
+	// Ribbed vertical texture.
+	for x := px(0.34); x <= px(0.66); x++ {
+		if (x/4)%2 == 0 {
+			for y := px(0.30); y <= px(0.78); y++ {
+				img.SetRGBA(x, y, undershirtDark.rgba())
+			}
+		}
+	}
+	// Throat collar ring (v 0.30..0.46) slightly darker with a subtle highlight.
+	fillRect(0.34, 0.66, 0.30, 0.46, undershirtLight)
+	for x := px(0.34); x <= px(0.66); x++ {
+		if (x/4)%2 == 0 {
+			for y := px(0.30); y <= px(0.46); y++ {
+				img.SetRGBA(x, y, undershirtDark.rgba())
+			}
+		}
+	}
+	// V-opening edge lines (u 0.34..0.66 narrowing from v 0.46 to v 0.78).
+	for i := 0; i <= 40; i++ {
+		t := float64(i) / 40.0
+		uLo := 0.34 + 0.10*t
+		uHi := 0.66 - 0.10*t
+		y := px(0.46 + (0.78-0.46)*t)
+		img.SetRGBA(px(uLo), y, seam.rgba())
+		img.SetRGBA(px(uHi), y, seam.rgba())
+	}
+
+	// 4. Coat lapels + shoulders shading (u < 0.34 and u > 0.66).
+	vSeam(0.335, 0.30, 1.00, seam)
+	vSeam(0.665, 0.30, 1.00, seam)
+	// Shoulder seams / folds near the top of the lapels.
+	shadeBand(0.00, 0.12, 0.30, 0.42, 0.14)
+	shadeBand(0.88, 1.00, 0.30, 0.42, 0.14)
+	shadeBand(0.16, 0.30, 0.30, 0.40, 0.08)
+	shadeBand(0.70, 0.84, 0.30, 0.40, 0.08)
+	// Subtle vertical fabric folds on the outer lapels/body.
+	for _, u := range []float64{0.10, 0.20, 0.80, 0.90} {
+		shadeBand(u-0.015, u+0.015, 0.46, 1.00, 0.07)
+	}
+	// Lapel edge highlights.
+	for x := px(0.30); x <= px(0.34); x++ {
+		for y := px(0.30); y <= px(1.00); y++ {
+			img.SetRGBA(x, y, coatLight.rgba())
+		}
+	}
+	for x := px(0.66); x <= px(0.70); x++ {
+		for y := px(0.30); y <= px(1.00); y++ {
+			img.SetRGBA(x, y, coatLight.rgba())
+		}
+	}
+
+	// 5. Lower torso hem shading.
+	shadeBand(0.00, 1.00, 0.90, 1.00, 0.05)
+	_ = coatDark
+
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		return nil, err
@@ -614,38 +778,91 @@ func parseVisionLandmarks(text string) (GoldeneyeDetectedLandmarks, bool) {
 	if err := json.Unmarshal([]byte(obj), &v); err != nil {
 		return GoldeneyeDetectedLandmarks{}, false
 	}
+
+	// The prompt asks for [0..100] percentages, but some VLMs answer in [0..1]
+	// fractions. Detect the fraction form (all numeric values <= 1.05 with a
+	// plausible eye_v) and divide by 1 instead of 100 so we never divide by 100
+	// twice.
+	div := 100.0
+	allFractions := true
+	vals := []float64{
+		v.PeltLeftU, v.PeltRightU, v.LeftEarU, v.RightEarU,
+		v.LeftEyeOuterU, v.LeftEyeU, v.LeftEyeInnerU, v.CenterU,
+		v.RightEyeInnerU, v.RightEyeU, v.RightEyeOuterU,
+		v.MouthLeftU, v.MouthRightU,
+		v.HairTopV, v.HairlineV, v.BrowV, v.EyeTopV, v.EyeV, v.EyeBottomV,
+		v.NoseTipV, v.UpperLipTopV, v.MouthV, v.LowerLipBottomV, v.ChinV,
+		v.NeckSkinEndV, v.EarTopV, v.EarBottomV, v.SideNeckEndV,
+	}
+	for _, x := range vals {
+		if x > 1.05 {
+			allFractions = false
+			break
+		}
+	}
+	if allFractions && v.EyeV > 0.15 {
+		div = 1.0
+	}
+
 	lm := GoldeneyeDetectedLandmarks{
-		PeltLeftU:       v.PeltLeftU / 100,
-		PeltRightU:      v.PeltRightU / 100,
-		LeftEarU:        v.LeftEarU / 100,
-		RightEarU:       v.RightEarU / 100,
+		PeltLeftU:       v.PeltLeftU / div,
+		PeltRightU:      v.PeltRightU / div,
+		LeftEarU:        v.LeftEarU / div,
+		RightEarU:       v.RightEarU / div,
 		EarsPresent:     v.EarsPresent,
-		LeftEyeOuterU:   v.LeftEyeOuterU / 100,
-		LeftEyeU:        v.LeftEyeU / 100,
-		LeftEyeInnerU:   v.LeftEyeInnerU / 100,
-		CenterU:         v.CenterU / 100,
-		RightEyeInnerU:  v.RightEyeInnerU / 100,
-		RightEyeU:       v.RightEyeU / 100,
-		RightEyeOuterU:  v.RightEyeOuterU / 100,
-		MouthLeftU:      v.MouthLeftU / 100,
-		MouthRightU:     v.MouthRightU / 100,
-		HairTopV:        v.HairTopV / 100,
-		HairlineV:       v.HairlineV / 100,
-		BrowV:           v.BrowV / 100,
-		EyeTopV:         v.EyeTopV / 100,
-		EyeV:            v.EyeV / 100,
-		EyeBottomV:      v.EyeBottomV / 100,
-		NoseTipV:        v.NoseTipV / 100,
-		UpperLipTopV:    v.UpperLipTopV / 100,
-		MouthV:          v.MouthV / 100,
-		LowerLipBottomV: v.LowerLipBottomV / 100,
-		ChinV:           v.ChinV / 100,
-		NeckSkinEndV:    v.NeckSkinEndV / 100,
-		EarTopV:         v.EarTopV / 100,
-		EarBottomV:      v.EarBottomV / 100,
-		SideNeckEndV:    v.SideNeckEndV / 100,
+		LeftEyeOuterU:   v.LeftEyeOuterU / div,
+		LeftEyeU:        v.LeftEyeU / div,
+		LeftEyeInnerU:   v.LeftEyeInnerU / div,
+		CenterU:         v.CenterU / div,
+		RightEyeInnerU:  v.RightEyeInnerU / div,
+		RightEyeU:       v.RightEyeU / div,
+		RightEyeOuterU:  v.RightEyeOuterU / div,
+		MouthLeftU:      v.MouthLeftU / div,
+		MouthRightU:     v.MouthRightU / div,
+		HairTopV:        v.HairTopV / div,
+		HairlineV:       v.HairlineV / div,
+		BrowV:           v.BrowV / div,
+		EyeTopV:         v.EyeTopV / div,
+		EyeV:            v.EyeV / div,
+		EyeBottomV:      v.EyeBottomV / div,
+		NoseTipV:        v.NoseTipV / div,
+		UpperLipTopV:    v.UpperLipTopV / div,
+		MouthV:          v.MouthV / div,
+		LowerLipBottomV: v.LowerLipBottomV / div,
+		ChinV:           v.ChinV / div,
+		NeckSkinEndV:    v.NeckSkinEndV / div,
+		EarTopV:         v.EarTopV / div,
+		EarBottomV:      v.EarBottomV / div,
+		SideNeckEndV:    v.SideNeckEndV / div,
 	}
 	return lm, true
+}
+
+// isPlausibleVisionLandmarks rejects anatomically impossible VLM readouts (e.g.
+// nostrils reported as mouth_v, or [0..1] values not scaled) so a bad vision
+// result falls back to the deterministic heuristic.
+func isPlausibleVisionLandmarks(vlm GoldeneyeDetectedLandmarks) bool {
+	if vlm.EyeV < 0.20 || vlm.EyeV > 0.56 {
+		return false
+	}
+	eyeSpan := vlm.RightEyeU - vlm.LeftEyeU
+	if eyeSpan < 0.10 || eyeSpan > 0.34 {
+		return false
+	}
+	eyeToMouth := vlm.MouthV - vlm.EyeV
+	if eyeToMouth < 0.12 || eyeToMouth > 0.33 {
+		return false
+	}
+	if vlm.NoseTipV <= vlm.EyeV+0.04 || vlm.NoseTipV >= vlm.MouthV-0.03 {
+		return false
+	}
+	if vlm.ChinV < vlm.MouthV+0.05 {
+		return false
+	}
+	if vlm.NeckSkinEndV < vlm.ChinV+0.03 {
+		return false
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -898,17 +1115,15 @@ func DetectGoldeneyeLandmarksHeuristic(src image.Image) GoldeneyeDetectedLandmar
 	lm.PeltRightU = detectRightBorder(g)
 	lm.HairTopV = detectTopBorder(g)
 
-	// 4. Hairline (center band) and neck skin end.
+	// 4. Hairline (center band).
 	lm.HairlineV = detectHairline(g, skin)
-	lm.NeckSkinEndV = detectNeckEnd(g, skin, 0.40, 0.60, 0.48, 0.020)
-	lm.SideNeckEndV = detectSideNeckEnd(g, skin, 0.44)
 
-	// 5. Eye pair.
+	// 5. Eye pair (detected BEFORE the mouth and neck so the neck-end scan can
+	// be clamped strictly below the chin; the old top-down neck scan ran before
+	// EyeV/MouthV were known and mistook lips/beard for a collar on canonical
+	// scale pelts).
 	vLo := lm.HairlineV + 0.06
-	vHi := math.Min(lm.NeckSkinEndV-0.18, lm.HairlineV+0.36)
-	if vHi < vLo+0.05 {
-		vHi = vLo + 0.10
-	}
+	vHi := lm.HairlineV + 0.36
 	eyeV, du := detectEyes(g, skin, vLo, vHi)
 	lm.EyeV = eyeV
 	lm.LeftEyeU = 0.5 - du
@@ -925,15 +1140,18 @@ func DetectGoldeneyeLandmarksHeuristic(src image.Image) GoldeneyeDetectedLandmar
 	lm.LeftEyeOuterU = lm.LeftEyeU - outerOffset
 	lm.RightEyeOuterU = lm.RightEyeU + outerOffset
 
-	// 6. Mouth parting seam FIRST (local vertical contrast over the center band,
-	// NOT global s.lum - seamLum, which 5-o'clock jaw stubble defeats). The mouth
-	// anchors eyeToMouth, which then scales the eye/brow/lip vertical positions.
-	mLo := eyeV + 0.12
-	mHi := math.Min(lm.NeckSkinEndV-0.06, eyeV+0.28)
+	// 6. Mouth parting seam, scale-aware so it can never latch onto the nostrils.
+	// Estimate the eye-to-mouth distance from the interpupillary distance and the
+	// forehead height, then search a window strictly below the nostrils.
+	ipd := 2 * du
+	foreheadH := clampVal(eyeV-lm.HairlineV, 0.10, 0.24)
+	expectedETM := clampVal(0.60*ipd+0.52*foreheadH, 0.145, 0.260)
+	mLo := eyeV + 0.74*expectedETM
+	mHi := math.Min(0.92, eyeV+1.35*expectedETM)
 	if mHi < mLo+0.05 {
 		mHi = mLo + 0.08
 	}
-	lm.MouthV = detectMouth(g, skin, mLo, mHi, lm.CenterU)
+	lm.MouthV = detectMouth(g, skin, mLo, mHi, lm.CenterU, eyeV, expectedETM)
 	lm.MouthLeftU, lm.MouthRightU = measureMouthExtent(g, lm.MouthV, lm.CenterU, du)
 	eyeToMouth := lm.MouthV - eyeV
 	if eyeToMouth < 0.08 {
@@ -947,22 +1165,35 @@ func DetectGoldeneyeLandmarksHeuristic(src image.Image) GoldeneyeDetectedLandmar
 	// Brow band sampled over BOTH eyes (never the glabella at u=0.50).
 	lm.BrowV = detectBrow(g, eyeV, eyeToMouth, lm.LeftEyeU, lm.RightEyeU)
 
-	// 7. Nose tip / sub-nasal shadow, now scaled by the measured eye-to-mouth
-	// distance instead of fixed 0.055..0.135 offsets.
+	// 7. Nose tip / sub-nasal shadow, scaled by the measured eye-to-mouth distance.
 	nLo := eyeV + 0.42*eyeToMouth
 	nHi := eyeV + 0.66*eyeToMouth
 	if nHi < nLo+0.03 {
 		nHi = nLo + 0.04
 	}
-	lm.NoseTipV = detectNoseTip(g, nLo, nHi, eyeV+0.55*eyeToMouth)
+	lm.NoseTipV = detectNoseTip(g, nLo, nHi, eyeV+0.50*eyeToMouth)
 
-	// 8. Chin.
-	cLo := lm.MouthV + 0.065
-	cHi := math.Min(lm.NeckSkinEndV-0.01, lm.MouthV+0.19)
+	// 8. Neck skin end (BOTTOM-UP), now that EyeV & MouthV are known. The floor
+	// keeps NeckSkinEndV strictly below the chin so it can never sit inside the
+	// lips or philtrum even when the mouth estimate is noisy.
+	neckFloor := lm.MouthV + 0.48*eyeToMouth
+	lm.NeckSkinEndV = detectNeckEnd(g, skin, 0.40, 0.60, 0.015)
+	if lm.NeckSkinEndV < neckFloor {
+		lm.NeckSkinEndV = neckFloor
+	}
+	lm.SideNeckEndV = detectSideNeckEnd(g, skin)
+	if lm.SideNeckEndV < neckFloor {
+		lm.SideNeckEndV = neckFloor
+	}
+
+	// 9. Chin (needs the neck end for its upper clamp).
+	cLo := lm.MouthV + 0.38*eyeToMouth
+	cHi := math.Min(lm.NeckSkinEndV-0.02, lm.MouthV+0.68*eyeToMouth)
 	if cHi < cLo+0.02 {
 		cHi = cLo + 0.04
 	}
-	lm.ChinV = detectChin(g, cLo, cHi, eyeV, lm.MouthV, lm.NeckSkinEndV)
+	defChin := lm.MouthV + 0.51*eyeToMouth
+	lm.ChinV = detectChin(g, cLo, cHi, defChin)
 
 	// 9. Side pelt / ears, searched over [eyeV-0.02 .. MouthV] (NOT hardcoded
 	// 0.40..0.55, which misses ears on upward-shifted textures).
@@ -1054,6 +1285,42 @@ func isSkin(s skinStats, r, g, b float64) bool {
 	return lum >= s.lum*0.5 && lum <= s.lum*1.45 && dist <= s.std*4.0
 }
 
+// isNeckSkin is a more tolerant skin test for the lower neck/jaw bands used by
+// bottom-up collar detection. It accepts shaded or stubbled neck skin that the
+// forehead isSkin would reject, while still rejecting black/dark collars, bright
+// low-saturation shirts, cold/colored clothing, and large hue/RGB deviations.
+func isNeckSkin(s skinStats, r, g, b float64) bool {
+	lum := 0.299*r + 0.587*g + 0.114*b
+	if lum < 0.36*s.lum {
+		return false // pitch-black / dark collar or border
+	}
+	if lum > 1.55*s.lum {
+		// Bright white shirt: reject when the color is desaturated (a bright
+		// warm skin highlight keeps high saturation).
+		mx := math.Max(r, math.Max(g, b))
+		mn := math.Min(r, math.Min(g, b))
+		sat := 0.0
+		if mx > 0 {
+			sat = (mx - mn) / mx
+		}
+		if sat < 0.35 {
+			return false
+		}
+	}
+	if b > r || g > r+0.04 {
+		return false // cold/colored clothing (warm skin has R >= G >= B)
+	}
+	dr := r - s.r
+	dg := g - s.g
+	db := b - s.b
+	dist := math.Sqrt(dr*dr + dg*dg + db*db)
+	maxDist := s.std * 4.2
+	if maxDist < 0.24 {
+		maxDist = 0.24
+	}
+	return dist <= maxDist
+}
+
 func rowSkinFraction(g *fgrid, s skinStats, y int, uLo, uHi float64) float64 {
 	x0 := int(uLo * float64(g.w))
 	x1 := int(uHi * float64(g.w))
@@ -1067,6 +1334,31 @@ func rowSkinFraction(g *fgrid, s skinStats, y int, uLo, uHi float64) float64 {
 	for x := x0; x <= x1; x++ {
 		i := g.idx(x, y)
 		if isSkin(s, float64(g.r[i]), float64(g.g[i]), float64(g.b[i])) {
+			skin++
+		}
+		total++
+	}
+	if total == 0 {
+		return 0
+	}
+	return float64(skin) / float64(total)
+}
+
+// rowNeckSkinFraction is rowSkinFraction using the more tolerant isNeckSkin test,
+// for bottom-up neck/collar detection.
+func rowNeckSkinFraction(g *fgrid, s skinStats, y int, uLo, uHi float64) float64 {
+	x0 := int(uLo * float64(g.w))
+	x1 := int(uHi * float64(g.w))
+	if x0 < 0 {
+		x0 = 0
+	}
+	if x1 >= g.w {
+		x1 = g.w - 1
+	}
+	var skin, total int
+	for x := x0; x <= x1; x++ {
+		i := g.idx(x, y)
+		if isNeckSkin(s, float64(g.r[i]), float64(g.g[i]), float64(g.b[i])) {
 			skin++
 		}
 		total++
@@ -1160,45 +1452,60 @@ func detectHairline(g *fgrid, s skinStats) float64 {
 	return 0.25
 }
 
-func detectNeckEnd(g *fgrid, s skinStats, uLo, uHi, vStart, backoff float64) float64 {
-	y0 := int(vStart * float64(g.h))
+// detectNeckEnd scans BOTTOM-UP from v ≈ 0.99 to find the lowest bare neck skin.
+// It returns the v of the skin/collar boundary (minus backoff) when a collar is
+// present, or ≈0.995 when neck skin reaches the very bottom (no collar). Scanning
+// upward means it never walks through the mustache/lips/beard above the neck.
+func detectNeckEnd(g *fgrid, s skinStats, uLo, uHi, backoff float64) float64 {
+	yStart := int(0.99 * float64(g.h))
 	streak := 0
-	for y := y0; y < int(0.99*float64(g.h)); y++ {
-		if rowSkinFraction(g, s, y, uLo, uHi) < 0.40 {
+	for y := yStart; y >= 0; y-- {
+		if rowNeckSkinFraction(g, s, y, uLo, uHi) >= 0.45 {
 			streak++
 		} else {
 			streak = 0
 		}
-		if streak >= 3 {
-			v := float64(y-streak+1)/float64(g.h) - backoff
-			if v < 0.5 {
-				v = 0.5
+		if streak >= 4 {
+			bottom := y + streak - 1
+			if bottom >= yStart-3 {
+				// Neck skin extends to the bottom edge: no collar present.
+				return 0.995
 			}
-			return v
-		}
-	}
-	return 0.99
-}
-
-func detectSideNeckEnd(g *fgrid, s skinStats, vStart float64) float64 {
-	y0 := int(vStart * float64(g.h))
-	streak := 0
-	for y := y0; y < int(0.99*float64(g.h)); y++ {
-		f := 0.5 * (rowSkinFraction(g, s, y, 0.14, 0.24) + rowSkinFraction(g, s, y, 0.76, 0.86))
-		if f < 0.40 {
-			streak++
-		} else {
-			streak = 0
-		}
-		if streak >= 3 {
-			v := float64(y-streak+1)/float64(g.h) - 0.020
+			v := float64(bottom+1)/float64(g.h) - backoff
 			if v < 0.42 {
 				v = 0.42
 			}
 			return v
 		}
 	}
-	return 0.99
+	return 0.995
+}
+
+// detectSideNeckEnd mirrors detectNeckEnd over the side neck bands (u 0.14..0.24
+// and 0.76..0.86), also scanning bottom-up so it cannot stop at ear/jaw shading.
+func detectSideNeckEnd(g *fgrid, s skinStats) float64 {
+	yStart := int(0.99 * float64(g.h))
+	streak := 0
+	for y := yStart; y >= 0; y-- {
+		f := 0.5 * (rowNeckSkinFraction(g, s, y, 0.14, 0.24) + rowNeckSkinFraction(g, s, y, 0.76, 0.86))
+		if f >= 0.45 {
+			streak++
+		} else {
+			streak = 0
+		}
+		if streak >= 4 {
+			bottom := y + streak - 1
+			if bottom >= yStart-3 {
+				return 0.995
+			}
+			v := float64(bottom+1)/float64(g.h) - 0.020
+			if v < 0.42 {
+				v = 0.42
+			}
+			return v
+		}
+	}
+	return 0.995
 }
 
 // eyePairScore scores a candidate symmetric eye pair at (v, du), distinguishing
@@ -1268,16 +1575,36 @@ func detectBrow(g *fgrid, eyeV, eyeToMouth, leftEyeU, rightEyeU float64) float64
 	return float64(best) / float64(g.h)
 }
 
-func mouthScore(g *fgrid, s skinStats, v, centerU float64) float64 {
+func mouthScore(g *fgrid, s skinStats, v, centerU, eyeV, expectedETM float64) float64 {
 	// The parting seam is a narrow, very dark horizontal line with warm reddish
-	// lips above/below. Score it by LOCAL vertical contrast over the center band
-	// (not s.lum - seamLum, which 5-o'clock jaw stubble defeats), a horizontal
-	// edge gradient (lip corners), and lip redness (R - G).
-	localTrough := 0.5*(bandLum(g, v-0.016, centerU-0.06, centerU+0.06)+bandLum(g, v+0.016, centerU-0.06, centerU+0.06)) -
-		bandLum(g, v, centerU-0.06, centerU+0.06)
-	edge := horizEdge(g, v, centerU-0.06, centerU+0.06)
-	redness := rowRGminusG(g, v, centerU-0.06, centerU+0.06)
-	return 3.0*math.Max(0, localTrough) + 0.6*edge + 0.8*math.Max(0, redness)
+	// lips above/below. Score it with a multi-scale LOCAL vertical trough, a
+	// horizontal-line vertical gradient (|dL/dy|, not |dL/dx| which is high on
+	// two separate nostril holes), lip vermilion redness excess over baseline
+	// skin redness, a center-continuity anti-nostril guard, and a gentle
+	// anatomical prior around eyeV + expectedETM.
+	troughU0, troughU1 := centerU-0.065, centerU+0.065
+	troughNarrow := 0.5*(bandLum(g, v-0.012, troughU0, troughU1)+bandLum(g, v+0.012, troughU0, troughU1)) -
+		bandLum(g, v, troughU0, troughU1)
+	troughWide := 0.5*(bandLum(g, v-0.032, troughU0, troughU1)+bandLum(g, v+0.032, troughU0, troughU1)) -
+		bandLum(g, v, troughU0, troughU1)
+	localTrough := math.Max(0, 0.55*troughNarrow+0.45*troughWide)
+
+	// Horizontal lip seam has |dL/dy| >> |dL/dx|.
+	vEdge := vertEdge(g, centerU, v, 0.045)
+
+	lipU0, lipU1 := centerU-0.055, centerU+0.055
+	baseRG := s.r - s.g
+	lipRedExcess := math.Max(0, 0.5*(rowRGminusG(g, v-0.010, lipU0, lipU1)+rowRGminusG(g, v+0.010, lipU0, lipU1))-baseRG)
+
+	// A mouth seam is dark right through centerU, whereas two nostrils have a
+	// bright columella at centerU flanked by two black holes.
+	centerColumella := windowLum(g, centerU, v, 0.010) -
+		0.5*(windowLum(g, centerU-0.032, v, 0.010)+windowLum(g, centerU+0.032, v, 0.010))
+	nostrilPenalty := math.Max(0, centerColumella)
+
+	priorPenalty := 12.0 * (v - (eyeV + expectedETM)) * (v - (eyeV + expectedETM))
+
+	return 2.8*localTrough + 0.9*vEdge + 2.2*lipRedExcess - 2.0*nostrilPenalty - priorPenalty
 }
 
 // rowRGminusG returns the mean (R - G) redness across a horizontal band, used
@@ -1306,36 +1633,17 @@ func rowRGminusG(g *fgrid, v float64, uLo, uHi float64) float64 {
 	return (sumR - sumG) / float64(n)
 }
 
-func detectMouth(g *fgrid, s skinStats, vLo, vHi, centerU float64) float64 {
+func detectMouth(g *fgrid, s skinStats, vLo, vHi, centerU, eyeV, expectedETM float64) float64 {
 	best := vLo + (vHi-vLo)*0.5
 	bestSc := math.Inf(-1)
 	for v := vLo; v <= vHi; v += 0.004 {
-		sc := mouthScore(g, s, v, centerU)
+		sc := mouthScore(g, s, v, centerU, eyeV, expectedETM)
 		if sc > bestSc {
 			bestSc = sc
 			best = v
 		}
 	}
 	return best
-}
-
-func horizEdge(g *fgrid, v float64, uLo, uHi float64) float64 {
-	y := int(v * float64(g.h))
-	if y >= g.h {
-		y = g.h - 1
-	}
-	x0 := int(uLo * float64(g.w))
-	x1 := int(uHi * float64(g.w))
-	var sum float64
-	var n int
-	for x := x0; x < x1; x++ {
-		sum += math.Abs(float64(g.l[g.idx(x+1, y)] - g.l[g.idx(x, y)]))
-		n++
-	}
-	if n == 0 {
-		return 0
-	}
-	return sum / float64(n)
 }
 
 func measureMouthExtent(g *fgrid, mouthV, centerU, du float64) (float64, float64) {
@@ -1371,30 +1679,47 @@ func measureMouthExtent(g *fgrid, mouthV, centerU, du float64) (float64, float64
 }
 
 func detectNoseTip(g *fgrid, vLo, vHi, def float64) float64 {
+	// The nose tip is the sub-nasal shadow: a broad, slightly darkened band just
+	// ABOVE the nostrils. Score a local vertical trough plus vertical edge detail,
+	// with a quadratic preference toward the anatomical nose-tip default AND a
+	// columella penalty, so the two pitch-black nostril holes (bright center
+	// flanked by dark holes) can't hijack a raw minimum-luminance scan.
 	best := def
-	bestLum := math.Inf(1)
+	bestScore := math.Inf(-1)
 	for v := vLo; v <= vHi; v += 0.004 {
-		l := windowLum(g, 0.5, v, 0.04)
-		if l < bestLum {
-			bestLum = l
+		trough := 0.5*(bandLum(g, v-0.018, 0.44, 0.56)+bandLum(g, v+0.018, 0.44, 0.56)) -
+			bandLum(g, v, 0.44, 0.56)
+		e := vertEdge(g, 0.5, v, 0.03)
+		centerColumella := windowLum(g, 0.5, v, 0.010) -
+			0.5*(windowLum(g, 0.5-0.032, v, 0.010)+windowLum(g, 0.5+0.032, v, 0.010))
+		nostrilPenalty := math.Max(0, centerColumella)
+		d := v - def
+		score := 2.0*math.Max(0, trough) + 0.6*e - 30.0*d*d - 2.0*nostrilPenalty
+		if score > bestScore {
+			bestScore = score
 			best = v
 		}
 	}
 	return best
 }
 
-func detectChin(g *fgrid, vLo, vHi, eyeV, mouthV, neckEnd float64) float64 {
-	best := mouthV + 0.72*(mouthV-eyeV)
-	bestLum := math.Inf(1)
+func detectChin(g *fgrid, vLo, vHi, defChin float64) float64 {
+	// The chin crease is a horizontal shadow band. Score it by local trough plus
+	// vertical edge detail with a gentle quadratic preference toward the
+	// anatomical chin default, NOT a raw minimum-luminance scan that drifts down
+	// the neck's downward shading gradient to cHi.
+	best := defChin
+	bestScore := math.Inf(-1)
 	for v := vLo; v <= vHi; v += 0.004 {
-		l := windowLum(g, 0.5, v, 0.07)
-		if l < bestLum {
-			bestLum = l
+		trough := 0.5*(bandLum(g, v-0.020, 0.40, 0.60)+bandLum(g, v+0.020, 0.40, 0.60)) -
+			bandLum(g, v, 0.40, 0.60)
+		e := vertEdge(g, 0.5, v, 0.04)
+		d := v - defChin
+		score := 2.0*math.Max(0, trough) + 0.8*e - 18.0*d*d
+		if score > bestScore {
+			bestScore = score
 			best = v
 		}
-	}
-	if best >= neckEnd-0.015 {
-		best = neckEnd - 0.015
 	}
 	return best
 }
@@ -1849,7 +2174,14 @@ func warpGoldeneye(src image.Image, lm GoldeneyeDetectedLandmarks, outSize int) 
 
 func postWarpSanitize(img *image.RGBA, lm GoldeneyeDetectedLandmarks) *image.RGBA {
 	s := img.Bounds().Dx()
-	neckSkinEliminator(img, s)
+	// The collar eliminator is only meaningful when a collar was actually
+	// detected (neck skin ends well above the bottom edge). On a collar-free
+	// full-bleed pelt (bare neck to v=1.0) it must be skipped, otherwise a dark
+	// beard/jaw adjacent to the neck is mistaken for a collar and mirror-tiled
+	// down over the clean neck skin.
+	if lm.NeckSkinEndV < 0.95 {
+		neckSkinEliminator(img, s)
+	}
 	topCornerCleanup(img, s)
 	rearSeamSymmetricBlend(img, s)
 	return img
@@ -1922,11 +2254,25 @@ func neckSkinEliminator(img *image.RGBA, s int) {
 			dg := float64(c.G) - refG
 			db := float64(c.B) - refB
 			dist := math.Sqrt(dr*dr + dg*dg + db*db)
-			nonSkin := lum < 0.42*refLum || dist > 75 || float64(c.B) > float64(c.R)+14
+			// A warm, dark pixel is facial stubble/beard on the chin/jaw, NOT a
+			// collar; collars are very dark neutrals (black), cold (B > R), or
+			// bright saturated colors (gold/colored clothing).
+			warm := float64(c.R) >= float64(c.G) && float64(c.G) >= float64(c.B)
+			nonSkin := lum < 0.42*refLum || float64(c.B) > float64(c.R)+14
+			if !nonSkin && dist > 75 && !(warm && lum < 0.55*refLum) {
+				nonSkin = true
+			}
 			if nonSkin {
 				streak++
 				if streak >= 3 {
 					y0 = y - 2
+					break
+				}
+				// Bottom-edge polish: a dark collar speck in the last 3 rows
+				// cannot accumulate streak >= 3 before y == s, so scrub it
+				// immediately.
+				if y >= s-3 && lum < 0.42*refLum {
+					y0 = y - streak
 					break
 				}
 			} else {
@@ -2096,7 +2442,7 @@ func AlignGoldeneyeUVTexture(ctx context.Context, rawImage []byte, opts Goldeney
 		text, verr := openAIVision(subCtx, opts, rulerPNG, visionPrompt)
 		cancel()
 		if verr == nil {
-			if vlm, ok := parseVisionLandmarks(text); ok {
+			if vlm, ok := parseVisionLandmarks(text); ok && isPlausibleVisionLandmarks(vlm) {
 				lm = vlm
 				method = "vision"
 				detected = true
@@ -2110,7 +2456,7 @@ func AlignGoldeneyeUVTexture(ctx context.Context, rawImage []byte, opts Goldeney
 		text, verr := opts.FallbackVision(subCtx, rulerPNG, visionPrompt)
 		cancel()
 		if verr == nil {
-			if vlm, ok := parseVisionLandmarks(text); ok {
+			if vlm, ok := parseVisionLandmarks(text); ok && isPlausibleVisionLandmarks(vlm) {
 				lm = vlm
 				method = "vision"
 				detected = true

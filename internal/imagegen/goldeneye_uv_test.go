@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"io"
 	"math"
@@ -253,6 +254,55 @@ func TestRenderGoldeneyeUVTemplatePNG(t *testing.T) {
 	c = pxAt(img, 0.500, 0.12)
 	if c.R > 100 {
 		t.Fatalf("hair crown not dark: %+v", c)
+	}
+}
+
+func TestRenderGoldeneyeTorsoUVTemplatePNG(t *testing.T) {
+	raw, err := RenderGoldeneyeTorsoUVTemplatePNG(1024)
+	if err != nil {
+		t.Fatalf("RenderGoldeneyeTorsoUVTemplatePNG: %v", err)
+	}
+	img := decodeTestPNG(t, raw)
+	if img.Bounds().Dx() != 1024 || img.Bounds().Dy() != 1024 {
+		t.Fatalf("size = %dx%d, want 1024x1024", img.Bounds().Dx(), img.Bounds().Dy())
+	}
+
+	// Collar strip (u 0.06..0.94, v 0..0.30) is dark cloth, not bare skin.
+	c := pxAt(img, 0.50, 0.15)
+	if lumAt(img, 0.50, 0.15) > 90 {
+		t.Fatalf("collar strip not dark: %+v", c)
+	}
+	// Top collar rim highlight is brighter than the collar body.
+	if lumAt(img, 0.50, 0.021) <= lumAt(img, 0.50, 0.15) {
+		t.Fatalf("collar rim not highlighted: rim=%.0f body=%.0f", lumAt(img, 0.50, 0.021), lumAt(img, 0.50, 0.15))
+	}
+	// Collar-to-shoulder seam at v = 0.28 is darker than the collar above it.
+	if lumAt(img, 0.50, 0.279) >= lumAt(img, 0.50, 0.26) {
+		t.Fatalf("collar seam not dark: seam=%.0f above=%.0f", lumAt(img, 0.50, 0.279), lumAt(img, 0.50, 0.26))
+	}
+
+	// Front undershirt V-panel (u 0.34..0.66, v 0.30..0.78) is lighter than the
+	// dark outer coat lapels beside it.
+	if lumAt(img, 0.50, 0.55) <= lumAt(img, 0.20, 0.55) {
+		t.Fatalf("undershirt panel not lighter than coat lapel: panel=%.0f lapel=%.0f", lumAt(img, 0.50, 0.55), lumAt(img, 0.20, 0.55))
+	}
+
+	// Outer lapels (u < 0.34 / u > 0.66) are dark coat cloth to the bottom edge.
+	for _, u := range []float64{0.15, 0.85} {
+		for _, v := range []float64{0.55, 0.80, 0.95} {
+			if lumAt(img, u, v) > 100 {
+				t.Fatalf("lapel at (%.2f, %.2f) not dark coat: %+v", u, v, pxAt(img, u, v))
+			}
+		}
+	}
+
+	// No bare skin / no face anywhere: the whole atlas is dark cloth tones.
+	for _, u := range []float64{0.10, 0.30, 0.50, 0.70, 0.90} {
+		for _, v := range []float64{0.10, 0.40, 0.60, 0.90} {
+			if lumAt(img, u, v) > 130 {
+				t.Fatalf("torso template too bright (face/skin leak?) at (%.2f, %.2f): %+v", u, v, pxAt(img, u, v))
+			}
+		}
 	}
 }
 
@@ -548,4 +598,233 @@ func shiftedCollaredVisionJSON() string {
 		},
 	})
 	return string(resp)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical bearded/stubble pelt (d.ry failure mode) + idempotence regression.
+// ---------------------------------------------------------------------------
+
+// buildCanonicalBeardedPelt builds a 1024x1024 canonical-proportioned face pelt
+// reproducing the d.ry failure mode: eyes at v=0.440, two pitch-black nostrils
+// at v=0.580, dark 5-o'clock mustache/beard stubble across v=0.60..0.84, rosy
+// closed lips at v=0.650..0.715 with a parting seam at v=0.682, and bare neck
+// skin all the way to v=1.00 (no collar).
+func buildCanonicalBeardedPelt(size int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, size, size))
+	skinTop := hexRGB("#dcb094")
+	skinMid := hexRGB("#c79779")
+	skinNeck := hexRGB("#b38266")
+	for y := 0; y < size; y++ {
+		v := float64(y) / float64(size-1)
+		var c rgbf
+		if v < 0.5 {
+			c = lerpRGB(skinTop, skinMid, v/0.5)
+		} else {
+			c = lerpRGB(skinMid, skinNeck, (v-0.5)/0.5)
+		}
+		for x := 0; x < size; x++ {
+			img.SetRGBA(x, y, c.rgba())
+		}
+	}
+
+	hair := hexRGB("#463429")
+	testFillRect(img, size, 0.30, 0.70, 0.00, 0.250, hair)    // frontal crown
+	testFillRect(img, size, 0.245, 0.278, 0.250, 0.485, hair) // left sideburn
+	testFillRect(img, size, 0.722, 0.755, 0.250, 0.485, hair) // right sideburn
+	testFillRect(img, size, 0.00, 0.158, 0.00, 0.625, hair)   // rear occiput
+	testFillRect(img, size, 0.842, 1.00, 0.00, 0.625, hair)   // rear occiput
+
+	brow := hexRGB("#3b2b22")
+	testFillRect(img, size, 0.328, 0.444, 0.348, 0.380, brow)
+	testFillRect(img, size, 0.556, 0.672, 0.348, 0.380, brow)
+
+	sclera := hexRGB("#eceae4")
+	iris := hexRGB("#617d89")
+	pupil := hexRGB("#14181f")
+	testDrawEye(img, size, 0.393, 0.440, sclera, iris, pupil)
+	testDrawEye(img, size, 0.607, 0.440, sclera, iris, pupil)
+
+	// Sub-nasal shadow (nose tip) just above the nostrils.
+	testShadeEllipse(img, size, 0.500, 0.558, 0.06, 0.035, 0.10)
+	// Two pitch-black nostrils with a bright columella between them.
+	nostril := hexRGB("#120c09")
+	drawCircle(0.468, 0.580, 0.012, nostril, img, size)
+	drawCircle(0.532, 0.580, 0.012, nostril, img, size)
+	testFillRect(img, size, 0.494, 0.506, 0.572, 0.588, skinTop)
+
+	// Dark 5-o'clock mustache & beard stubble (darker than forehead skin so the
+	// old top-down detectNeckEnd would have fired at v≈0.62).
+	stubble := hexRGB("#5a4034")
+	testFillRect(img, size, 0.38, 0.62, 0.60, 0.84, stubble)
+
+	// Rosy closed lips on top of the stubble, with a dark parting seam.
+	lipUpper := hexRGB("#a1655c")
+	lipLower := hexRGB("#b6776d")
+	seam := hexRGB("#2d1513")
+	testFillRect(img, size, 0.408, 0.592, 0.650, 0.680, lipUpper)
+	testFillRect(img, size, 0.408, 0.592, 0.680, 0.685, seam)
+	testFillRect(img, size, 0.408, 0.592, 0.685, 0.715, lipLower)
+
+	// Subtle chin crease.
+	testShadeEllipse(img, size, 0.500, 0.798, 0.10, 0.015, 0.08)
+
+	// Side pelt ears (so EarsPresent == true and the side warp stays sane).
+	earFold := hexRGB("#9a6f56")
+	testFillRect(img, size, 0.155, 0.255, 0.388, 0.575, lerpRGB(skinMid, skinNeck, 0.5))
+	testFillRect(img, size, 0.185, 0.220, 0.410, 0.550, earFold)
+	testFillRect(img, size, 0.745, 0.845, 0.388, 0.575, lerpRGB(skinMid, skinNeck, 0.5))
+	testFillRect(img, size, 0.780, 0.815, 0.410, 0.550, earFold)
+
+	return img
+}
+
+func TestAlignCanonicalBeardedStubbleFaceAndIdempotence(t *testing.T) {
+	pelt := buildCanonicalBeardedPelt(1024)
+	raw := encodeTestPNG(pelt)
+
+	res, err := AlignGoldeneyeUVTexture(context.Background(), raw, GoldeneyeAlignOptions{OutSize: 1024})
+	if err != nil {
+		t.Fatalf("AlignGoldeneyeUVTexture (bearded canonical): %v", err)
+	}
+	if res.Method != "heuristic" {
+		t.Fatalf("method = %q, want heuristic", res.Method)
+	}
+	lm := res.Landmarks
+
+	if lm.NeckSkinEndV < 0.95 {
+		t.Fatalf("NeckSkinEndV = %.3f, want >= 0.95 (must NOT stop at mustache/lips)", lm.NeckSkinEndV)
+	}
+	if lm.NoseTipV < 0.54 || lm.NoseTipV > 0.61 {
+		t.Fatalf("NoseTipV = %.3f, want [0.54..0.61]", lm.NoseTipV)
+	}
+	if lm.MouthV < 0.655 || lm.MouthV > 0.705 {
+		t.Fatalf("MouthV = %.3f, want [0.655..0.705] (must NOT pick nostrils at 0.580)", lm.MouthV)
+	}
+	if lm.ChinV < 0.76 || lm.ChinV > 0.84 {
+		t.Fatalf("ChinV = %.3f, want [0.76..0.84]", lm.ChinV)
+	}
+
+	img := decodeTestPNG(t, res.PNG)
+
+	// Row v=0.680 must be a dark, continuous lip seam (not two black nostrils
+	// flanking a bright columella center).
+	if lumAt(img, 0.50, 0.680) > 130 {
+		t.Fatalf("center at (0.50, 0.680) is bright %.0f, want dark lip seam (not nostril columella)", lumAt(img, 0.50, 0.680))
+	}
+	for _, u := range []float64{0.44, 0.47, 0.53, 0.56} {
+		if lumAt(img, u, 0.680) > 150 {
+			t.Fatalf("lip seam not continuous at (%.2f, 0.680): lum %.0f", u, lumAt(img, u, 0.680))
+		}
+	}
+	// Lips must NOT be pushed down to v=0.90..1.00 (bottom stays warm neck skin).
+	for _, v := range []float64{0.90, 0.95, 0.98} {
+		if lumAt(img, 0.50, v) < 110 {
+			t.Fatalf("lips pushed to bottom at v=%.2f (lum %.0f)", v, lumAt(img, 0.50, v))
+		}
+	}
+
+	// Idempotence: re-aligning the aligned PNG must land on canonical V1.
+	res2, err := AlignGoldeneyeUVTexture(context.Background(), res.PNG, GoldeneyeAlignOptions{OutSize: 1024})
+	if err != nil {
+		t.Fatalf("AlignGoldeneyeUVTexture (idempotence): %v", err)
+	}
+	lm2 := res2.Landmarks
+	assertNear(t, "EyeV", lm2.EyeV, 0.445, 0.025)
+	assertNear(t, "NoseTipV", lm2.NoseTipV, 0.558, 0.025)
+	assertNear(t, "MouthV", lm2.MouthV, 0.680, 0.025)
+	assertNear(t, "ChinV", lm2.ChinV, 0.798, 0.025)
+
+	// Best-effort visual-verification artifacts for the coordinator.
+	saveGoldeneyeArtifact(t, "canonical-bearded.png", img)
+	saveGoldeneyeArtifact(t, "canonical-bearded-grid.png", goldeneyeGridOverlay(img))
+	if raw2 := readOptionalScratchGoldeneye(t); raw2 != nil {
+		resRaw, err := AlignGoldeneyeUVTexture(context.Background(), raw2, GoldeneyeAlignOptions{OutSize: 1024})
+		if err == nil {
+			imgRaw := decodeTestPNG(t, resRaw.PNG)
+			saveGoldeneyeArtifact(t, "recheck-first-user.png", imgRaw)
+			saveGoldeneyeArtifact(t, "recheck-first-user-grid.png", goldeneyeGridOverlay(imgRaw))
+		} else {
+			t.Logf("align raw-generated scratch texture: %v", err)
+		}
+	}
+}
+
+func assertNear(t *testing.T, name string, got, want, tol float64) {
+	t.Helper()
+	if math.Abs(got-want) > tol {
+		t.Fatalf("%s = %.3f, want %.3f ± %.3f", name, got, want, tol)
+	}
+}
+
+// goldeneyeGridOverlay draws the 5% grid and GOLDENEYE_UV_V1 target boxes used
+// by scratch/overlay.go so a human can visually verify the aligned landmarks.
+func goldeneyeGridOverlay(src image.Image) *image.RGBA {
+	b := src.Bounds()
+	out := image.NewRGBA(b)
+	draw.Draw(out, b, src, b.Min, draw.Src)
+	w, h := b.Dx(), b.Dy()
+	for i := 1; i < 20; i++ {
+		x := w * i / 20
+		y := h * i / 20
+		c := color.RGBA{90, 90, 90, 255}
+		if i%2 == 0 {
+			c = color.RGBA{0, 220, 255, 255}
+		}
+		for yy := 0; yy < h; yy++ {
+			out.SetRGBA(x, yy, c)
+		}
+		for xx := 0; xx < w; xx++ {
+			out.SetRGBA(xx, y, c)
+		}
+	}
+	drawBox := func(u0, v0, u1, v1 float64, c color.RGBA) {
+		x0, y0 := int(u0*float64(w)), int(v0*float64(h))
+		x1, y1 := int(u1*float64(w)), int(v1*float64(h))
+		for x := x0; x <= x1; x++ {
+			for dt := -1; dt <= 1; dt++ {
+				out.SetRGBA(x, y0+dt, c)
+				out.SetRGBA(x, y1+dt, c)
+			}
+		}
+		for y := y0; y <= y1; y++ {
+			for dt := -1; dt <= 1; dt++ {
+				out.SetRGBA(x0+dt, y, c)
+				out.SetRGBA(x1+dt, y, c)
+			}
+		}
+	}
+	green := color.RGBA{50, 255, 80, 255}
+	mag := color.RGBA{255, 40, 200, 255}
+	drawBox(0.340, 0.420, 0.444, 0.470, green)
+	drawBox(0.556, 0.420, 0.660, 0.470, green)
+	drawBox(0.328, 0.346, 0.444, 0.392, mag)
+	drawBox(0.556, 0.346, 0.672, 0.392, mag)
+	drawBox(0.442, 0.365, 0.558, 0.610, green)
+	drawBox(0.408, 0.645, 0.592, 0.715, mag)
+	drawBox(0.408, 0.679, 0.592, 0.681, green)
+	drawBox(0.426, 0.770, 0.574, 0.802, green)
+	drawBox(0.155, 0.388, 0.255, 0.575, mag)
+	drawBox(0.745, 0.388, 0.845, 0.575, mag)
+	return out
+}
+
+// goldeneyeReportDir is this worker's report directory, where visual
+// verification artifacts are written for the coordinator.
+const goldeneyeReportDir = "/home/ryan/git/vendor/enigmacurry/ratchet/.mj/clones/b36d1ce3a5ee8b7e2cf9670b704959c8/.mj/agents/b3d43dccf11d2057c5eb33ab63af2101"
+
+// saveGoldeneyeArtifact best-effort writes an image PNG into the report dir.
+func saveGoldeneyeArtifact(t *testing.T, name string, img image.Image) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Logf("encode artifact %s: %v", name, err)
+		return
+	}
+	if err := os.MkdirAll(goldeneyeReportDir, 0o755); err != nil {
+		t.Logf("mkdir report dir: %v", err)
+		return
+	}
+	if err := os.WriteFile(goldeneyeReportDir+"/"+name, buf.Bytes(), 0o644); err != nil {
+		t.Logf("write artifact %s: %v", name, err)
+	}
 }

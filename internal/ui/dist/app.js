@@ -1,5 +1,5 @@
 import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
-import { paintGoldeneyeTemplate } from "/goldeneye.js";
+import { paintGoldeneyeTemplate, paintGoldeneyeTorsoTemplate, GOLDENEYE_TORSO_PRESETS, GOLDENEYE_TORSO_STYLES } from "/goldeneye.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
 //
@@ -8116,7 +8116,7 @@ async function togglePodSkill(podId, cb) {
 
 // --- Bot modal -------------------------------------------------------------
 
-const GOLDENEYE_CONFIG_KEYS = ["preset", "shape", "eyeColor", "texture", "retro"];
+const GOLDENEYE_CONFIG_KEYS = ["preset", "shape", "eyeColor", "texture", "torsoPreset", "torsoStyle", "torsoTexture", "retro"];
 const RATCHET_CONFIG_KEYS = ["ratchetTheme", "ratchetColors", "headShape", "torsoShape", "ratchetMorph", "chestStyle", "chestIcon", "chestSvg", "title"];
 
 function parseAvatarConfigObject(raw) {
@@ -8221,8 +8221,11 @@ function parseBotGoldeneyeConfig(raw) {
   const shape = GOLDENEYE_SHAPES.includes(obj.shape) ? obj.shape : preset.shape || "oval";
   const eyeColor = /^#[0-9a-fA-F]{6}$/.test(String(obj.eyeColor || "")) ? obj.eyeColor : preset.eyeColor || "#617d89";
   const texture = typeof obj.texture === "string" ? obj.texture.trim() : "";
+  const torsoPreset = GOLDENEYE_TORSO_PRESETS[obj.torsoPreset] ? obj.torsoPreset : "auto";
+  const torsoStyle = GOLDENEYE_TORSO_STYLES.includes(obj.torsoStyle) ? obj.torsoStyle : "auto";
+  const torsoTexture = typeof obj.torsoTexture === "string" ? obj.torsoTexture.trim() : "";
   const retro = obj.retro && typeof obj.retro === "object" ? obj.retro : {};
-  return { preset: presetId, shape, eyeColor, texture, retro };
+  return { preset: presetId, shape, eyeColor, texture, torsoPreset, torsoStyle, torsoTexture, retro };
 }
 
 function resolveGoldeneyeTextureInput(rawVal, podId) {
@@ -8239,6 +8242,9 @@ function buildGoldeneyeConfigFromForm(form, podId) {
   const shapeSel = form.querySelector("#bot-ge-shape");
   const eyeInp = form.querySelector("#bot-ge-eye-color");
   const texInp = form.querySelector("#bot-ge-texture");
+  const torsoPresetSel = form.querySelector("#bot-ge-torso-preset");
+  const torsoStyleSel = form.querySelector("#bot-ge-torso-style");
+  const torsoTexInp = form.querySelector("#bot-ge-torso-texture");
   const nearestCb = form.querySelector('[name="ge_nearest"]');
   const snapCb = form.querySelector('[name="ge_snap_dither"]');
   const preset = presetSel && GOLDENEYE_PRESETS[presetSel.value] ? presetSel.value : "agent";
@@ -8247,6 +8253,12 @@ function buildGoldeneyeConfigFromForm(form, podId) {
   const texture = resolveGoldeneyeTextureInput(texInp ? texInp.value : "", podId);
   const cfg = { preset, shape, eyeColor };
   if (texture) cfg.texture = texture;
+  const torsoPreset = torsoPresetSel && GOLDENEYE_TORSO_PRESETS[torsoPresetSel.value] ? torsoPresetSel.value : "auto";
+  const torsoStyle = torsoStyleSel && GOLDENEYE_TORSO_STYLES.includes(torsoStyleSel.value) ? torsoStyleSel.value : "auto";
+  const torsoTexture = resolveGoldeneyeTextureInput(torsoTexInp ? torsoTexInp.value : "", podId);
+  if (torsoPreset !== "auto") cfg.torsoPreset = torsoPreset;
+  if (torsoStyle !== "auto") cfg.torsoStyle = torsoStyle;
+  if (torsoTexture) cfg.torsoTexture = torsoTexture;
   const nearest = Boolean(nearestCb && nearestCb.checked);
   const snap = Boolean(snapCb && snapCb.checked);
   if (nearest || snap) {
@@ -8351,6 +8363,72 @@ async function generateBotGoldeneyeTexture(botId) {
   }
 }
 
+async function generateBotGoldeneyeTorsoTexture(botId) {
+  const bot = findBot(botId);
+  if (!bot) return;
+  const form = $('#modal-root form[data-form="bot"]');
+  const promptInp = $("#bot-ge-torso-gen-prompt");
+  const btn = $("#bot-ge-torso-gen-btn");
+  const statusEl = $("#bot-ge-torso-gen-status");
+  const prompt = String((promptInp && promptInp.value) || "").trim();
+  if (!prompt) {
+    toast("Describe the outfit/torso first (e.g. 'black leather Deus Ex trenchcoat over dark ribbed turtleneck')", "error");
+    if (promptInp) promptInp.focus();
+    return;
+  }
+  const torsoStyle = (form && form.querySelector("#bot-ge-torso-style")?.value) || "auto";
+  let templateDataURL = "";
+  try {
+    const cv = paintGoldeneyeTorsoTemplate(1024);
+    if (cv && typeof cv.toDataURL === "function") {
+      templateDataURL = cv.toDataURL("image/png");
+    }
+  } catch {
+    /* optional reference template */
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "✨ Generating Torso UV…";
+  }
+  if (statusEl) {
+    statusEl.hidden = false;
+    statusEl.textContent = "Painting 1024×1024 GOLDENEYE_TORSO_UV_V1 outfit texture via account image pipeline…";
+  }
+  try {
+    const res = await api(`/api/bots/${encodeURIComponent(botId)}/avatar/generate-torso-texture`, {
+      method: "POST",
+      body: {
+        prompt,
+        torso_style: torsoStyle,
+        template_data_url: templateDataURL,
+      },
+    });
+    const texInp = $("#bot-ge-torso-texture");
+    if (texInp && res && res.texture_url) {
+      texInp.value = res.texture_url;
+      texInp.dispatchEvent(new Event("change"));
+    }
+    if (form) {
+      state.previewAvatarHead = "goldeneye";
+      state.previewAvatarConfig = JSON.stringify(buildGoldeneyeConfigFromForm(form, bot.pod_id));
+      syncAvatarTVMeta();
+    }
+    await refreshPods();
+    if (statusEl) {
+      statusEl.textContent = `Saved to ${(res && res.path) || "/workspace"} and applied to 3D torso!`;
+    }
+    toast("Goldeneye 3D torso texture generated & applied!", "ok");
+  } catch (e) {
+    if (statusEl) statusEl.textContent = e.message || String(e);
+    toast(e.message || String(e), "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "✨ Generate Torso Texture";
+    }
+  }
+}
+
 async function alignBotGoldeneyeTexture(botId) {
   const bot = findBot(botId);
   if (!bot) return;
@@ -8422,6 +8500,22 @@ function openBotModal(existing, podId, opts = {}) {
   const shapeOpts = GOLDENEYE_SHAPES.map(
     (s) => `<option value="${escAttr(s)}" ${s === ge.shape ? "selected" : ""}>${esc(s)}</option>`
   ).join("");
+  const torsoPresetOpts = [`<option value="auto" ${ge.torsoPreset === "auto" || !ge.torsoPreset ? "selected" : ""}>Auto (match character)</option>`]
+    .concat(
+      Object.values(GOLDENEYE_TORSO_PRESETS)
+        .filter((p) => p.id !== "template")
+        .map((p) => `<option value="${escAttr(p.id)}" ${p.id === ge.torsoPreset ? "selected" : ""}>${esc(p.label)}</option>`)
+    )
+    .join("");
+  const TORSO_STYLE_LABELS = [
+    ["trenchcoat", "Popped Trenchcoat Collar"],
+    ["suit", "Tailored Suit Lapels"],
+    ["armor", "Ballistic Gorget Armor"],
+    ["coat", "Upturned Coat Collar"],
+  ];
+  const torsoStyleOpts = [`<option value="auto" ${ge.torsoStyle === "auto" || !ge.torsoStyle ? "selected" : ""}>Auto (from outfit)</option>`]
+    .concat(TORSO_STYLE_LABELS.map(([id, label]) => `<option value="${escAttr(id)}" ${id === ge.torsoStyle ? "selected" : ""}>${esc(label)}</option>`))
+    .join("");
   const geAlignBtn = !isNew
     ? `<button type="button" class="btn small ghost" id="bot-ge-align-btn" data-action="align-bot-ge-texture" data-bot-id="${escAttr(b.id)}" title="Detect facial landmarks, remove any collar/border, and warp this texture to GOLDENEYE_UV_V1">🎯 Auto-Align</button>`
     : "";
@@ -8441,6 +8535,17 @@ function openBotModal(existing, podId, opts = {}) {
         `<div style="display:flex; gap:6px; align-items:center"><input type="text" name="ge_texture" id="bot-ge-texture" value="${escAttr(ge.texture)}" placeholder="/workspace/bots/${escAttr(b.name || "coder")}/goldeneye-texture.png (blank = built-in preset)" style="flex:1">${geAlignBtn}<button type="button" class="btn small ghost" data-action="clear-ge-texture">Clear</button></div>`,
         "Accepts any /workspace/… PNG/WebP UV atlas or /api/pods/… file URL"
       )}
+      <div style="border-top:1px solid var(--border); padding-top:10px; margin-top:8px">
+        <strong style="font-size:12px">🧥 Upper Torso &amp; Collar (<code>GOLDENEYE_TORSO_UV_V1</code>)</strong>
+        <div class="field-row" style="margin-top:6px">
+          ${field("Torso outfit preset", `<select name="ge_torso_preset" id="bot-ge-torso-preset">${torsoPresetOpts}</select>`)}
+          ${field("Collar silhouette", `<select name="ge_torso_style" id="bot-ge-torso-style">${torsoStyleOpts}</select>`)}
+        </div>
+        ${field(
+          "Custom 1024×1024 torso UV texture (optional)",
+          `<div style="display:flex; gap:6px; align-items:center"><input type="text" name="ge_torso_texture" id="bot-ge-torso-texture" value="${escAttr(ge.torsoTexture)}" placeholder="/workspace/bots/${escAttr(b.name || "coder")}/goldeneye-torso-texture.png (blank = built-in outfit)" style="flex:1"><button type="button" class="btn small ghost" data-action="clear-ge-torso-texture">Clear</button></div>`
+        )}
+      </div>
       <div style="display:flex; gap:14px; flex-wrap:wrap; margin:4px 0 10px">
         <label class="check-row" style="margin:0"><input type="checkbox" name="ge_nearest" ${geNearest ? "checked" : ""}> <span class="name">Retro 128px nearest-neighbor</span></label>
         <label class="check-row" style="margin:0"><input type="checkbox" name="ge_snap_dither" ${geSnap ? "checked" : ""}> <span class="name">N64 vertex snap &amp; Bayer dither</span></label>
@@ -8456,6 +8561,11 @@ function openBotModal(existing, podId, opts = {}) {
                  <button type="button" class="btn small primary" id="bot-ge-gen-btn" data-action="generate-bot-ge-texture" data-bot-id="${escAttr(b.id)}">✨ Generate Texture</button>
                </div>
                <div id="bot-ge-gen-status" class="small muted" style="margin-top:5px" hidden></div>
+               <div style="display:flex; gap:6px; align-items:center; margin-top:8px">
+                 <input type="text" id="bot-ge-torso-gen-prompt" placeholder="Describe outfit / torso (e.g. black leather Deus Ex trenchcoat over dark ribbed turtleneck)" style="flex:1">
+                 <button type="button" class="btn small primary" id="bot-ge-torso-gen-btn" data-action="generate-bot-ge-torso-texture" data-bot-id="${escAttr(b.id)}">✨ Generate Torso Texture</button>
+               </div>
+               <div id="bot-ge-torso-gen-status" class="small muted" style="margin-top:5px" hidden></div>
              </div>`
           : `<div class="small muted">Save this bot first to generate a custom AI UV texture directly into <code>/workspace/bots/…</code>, or ask the bot to call <code>generate_image(goldeneye_uv_texture=true, apply_to_my_avatar=true)</code>.</div>`
       }
@@ -8710,7 +8820,7 @@ function openBotModal(existing, podId, opts = {}) {
           syncModalAvatarPreview();
         });
       }
-      for (const sel of ["#bot-ge-shape", "#bot-ge-eye-color", "#bot-ge-texture", '[name="ge_nearest"]', '[name="ge_snap_dither"]']) {
+      for (const sel of ["#bot-ge-shape", "#bot-ge-eye-color", "#bot-ge-texture", "#bot-ge-torso-preset", "#bot-ge-torso-style", "#bot-ge-torso-texture", '[name="ge_nearest"]', '[name="ge_snap_dither"]']) {
         const inp = root.querySelector(sel);
         if (inp) {
           inp.addEventListener("change", syncModalAvatarPreview);
@@ -15452,8 +15562,20 @@ document.addEventListener("click", (e) => {
       }
       break;
     }
+    case "clear-ge-torso-texture": {
+      const texInp = $("#bot-ge-torso-texture");
+      if (texInp) {
+        texInp.value = "";
+        texInp.dispatchEvent(new Event("change"));
+      }
+      break;
+    }
     case "generate-bot-ge-texture": {
       if (el.dataset.botId) void generateBotGoldeneyeTexture(el.dataset.botId);
+      break;
+    }
+    case "generate-bot-ge-torso-texture": {
+      if (el.dataset.botId) void generateBotGoldeneyeTorsoTexture(el.dataset.botId);
       break;
     }
     case "align-bot-ge-texture": {

@@ -163,6 +163,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("PUT /api/bots/{botID}", s.handleUpdateBot)
 	authed.HandleFunc("POST /api/bots/{botID}/avatar/generate-texture", s.handleGenerateBotAvatarTexture)
 	authed.HandleFunc("POST /api/bots/{botID}/avatar/align-texture", s.handleAlignBotAvatarTexture)
+	authed.HandleFunc("POST /api/bots/{botID}/avatar/generate-torso-texture", s.handleGenerateBotAvatarTorsoTexture)
 	authed.HandleFunc("POST /api/bots/{botID}/archive", s.handleArchiveBot)
 	authed.HandleFunc("DELETE /api/bots/{botID}", s.handleDeleteBot)
 	authed.HandleFunc("POST /api/bots/{botID}/tts", s.handleUpdateBotTTS)
@@ -1882,6 +1883,135 @@ func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.R
 		"texture_url":        texURL,
 		"detected_eye_color": aligned.DetectedEyeColor,
 		"align_method":       aligned.Method,
+	})
+}
+
+// handleGenerateBotAvatarTorsoTexture generates a 1024x1024 GOLDENEYE_TORSO_UV_V1
+// upper-torso/cloth texture for a bot using the account's image-generation
+// settings, optionally repainting over the browser-supplied torso UV template.
+func (s *Server) handleGenerateBotAvatarTorsoTexture(w http.ResponseWriter, r *http.Request) {
+	bot, pod, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if s.deps.ImageGen == nil {
+		writeError(w, http.StatusServiceUnavailable, "image generation is not configured")
+		return
+	}
+	if s.deps.Sandbox == nil {
+		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
+		return
+	}
+	baseURL, apiKey, imgModel, enabled := s.resolveUserImageSettings(r.Context(), s.deps.UserFromContext(r.Context()))
+	if !enabled {
+		writeError(w, http.StatusBadRequest, "account image generation is not configured — ask the user to add their OpenAI-compatible API key in the top-right account menu → Image Generation")
+		return
+	}
+
+	var req struct {
+		Prompt          string `json:"prompt"`
+		TorsoStyle      string `json:"torso_style"`
+		TemplateDataURL string `json:"template_data_url"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		writeError(w, http.StatusBadRequest, "prompt is required")
+		return
+	}
+
+	var refImage []byte
+	refMIME := "image/png"
+	if tpl := strings.TrimSpace(req.TemplateDataURL); tpl != "" {
+		b64 := tpl
+		if i := strings.IndexByte(b64, ','); i >= 0 {
+			b64 = b64[i+1:]
+		}
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid template_data_url: "+err.Error())
+			return
+		}
+		refImage = raw
+		if mt := http.DetectContentType(raw); mt != "" {
+			refMIME = mt
+		}
+	}
+	if len(refImage) == 0 {
+		refImage, _ = imagegen.RenderGoldeneyeTorsoUVTemplatePNG(1024)
+		refMIME = "image/png"
+	}
+
+	res, err := s.deps.ImageGen.Generate(r.Context(), model.ImageGenRequest{
+		BaseURL:        baseURL,
+		APIKey:         apiKey,
+		Model:          imgModel,
+		Prompt:         model.GoldeneyeTorsoUVPrompt(prompt),
+		Size:           "1024x1024",
+		ReferenceImage: refImage,
+		ReferenceName:  "template.png",
+		ReferenceMIME:  refMIME,
+		InputFidelity:  "high",
+	})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	destPath := "/workspace/bots/" + bot.Name + "/goldeneye-torso.png"
+	if _, err := s.deps.Sandbox.WriteWorkspaceFile(r.Context(), pod, destPath, bytes.NewReader(res.Data)); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	texURL := fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(pod.ID), url.QueryEscape(destPath), time.Now().UnixMilli())
+
+	style := strings.ToLower(strings.TrimSpace(req.TorsoStyle))
+	updates := map[string]any{"torsoTexture": texURL}
+	switch style {
+	case "trenchcoat", "suit", "armor", "coat":
+		updates["torsoStyle"] = style
+	}
+	cfg, err := mergeAvatarConfigJSON(bot.AvatarConfig, updates)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if style == "auto" {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(cfg), &m); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		delete(m, "torsoStyle")
+		b, err := json.Marshal(m)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cfg = string(b)
+	}
+	bot.AvatarConfig = cfg
+	bot.AvatarHead = model.AvatarHeadGoldeneye
+
+	updated, err := s.deps.Store.UpdateBot(r.Context(), bot)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	s.applyBotLiveState(&updated)
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"path":           destPath,
+		"texture_url":    texURL,
+		"revised_prompt": res.RevisedPrompt,
+		"model":          res.Model,
 	})
 }
 

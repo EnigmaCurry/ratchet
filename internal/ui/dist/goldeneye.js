@@ -279,6 +279,116 @@ export const GOLDENEYE_PRESETS = Object.freeze({
 });
 
 // ---------------------------------------------------------------------------
+// GOLDENEYE_TORSO_UV_V1 — UV-Mapped Upper Torso & Popped Collar Atlas Contract
+// ---------------------------------------------------------------------------
+//
+// The head (GOLDENEYE_UV_V1) stays 100% unchanged and dedicated to bare head +
+// neck skin. The torso lives on a SECOND texture unit (uTorsoTex on TEXTURE1)
+// with its own 1024×1024 atlas: a stood-up collar band, a front-center
+// undershirt/turtleneck core, and left/right coat lapel + shoulder + back
+// panels — zero overlapping regions so procedural Canvas2D painting and
+// OpenAI /v1/images/edits repaints both wrap cleanly.
+
+export const TORSO_UV_ATLAS_VERSION = "GOLDENEYE_TORSO_UV_V1";
+
+export const GOLDENEYE_TORSO_STYLES = Object.freeze(["trenchcoat", "suit", "armor", "coat"]);
+
+// Per-style collar-pop / shoulder-bulk morph targets (uTorsoMorph.xy).
+const GOLDENEYE_TORSO_MORPH = Object.freeze({
+  trenchcoat: Object.freeze({ collarPop: 1.0, shoulderBulk: 0.55 }),
+  suit: Object.freeze({ collarPop: 0.22, shoulderBulk: 0.32 }),
+  armor: Object.freeze({ collarPop: 0.45, shoulderBulk: 1.0 }),
+  coat: Object.freeze({ collarPop: 0.55, shoulderBulk: 0.45 }),
+});
+
+export function goldeneyeTorsoMorphForStyle(style) {
+  return GOLDENEYE_TORSO_MORPH[style] || GOLDENEYE_TORSO_MORPH.trenchcoat;
+}
+
+export const GOLDENEYE_TORSO_PRESETS = Object.freeze({
+  denton: Object.freeze({
+    id: "denton",
+    label: "Nano-Aug Trenchcoat",
+    description: "Worn black/charcoal leather Deus Ex trenchcoat with blue-slate specular facets, stitched lapels, metallic collar clasps, and a dark ribbed tactical turtleneck.",
+    collarStyle: "trenchcoat",
+    coatBase: "#15171c", coatDark: "#0b0d10", coatLight: "#20242c", coatSpec: "#3a4a63",
+    lapel: "#1d2129", lapelHi: "#2c3542", seam: "#05070a",
+    undershirt: "#181b20", undershirtDark: "#0c0e11", undershirtHi: "#262b33",
+    accent: "#8a94a6", accentHi: "#b8c4d4",
+  }),
+  agent: Object.freeze({
+    id: "agent",
+    label: "00-Agent Suit",
+    description: "Deep charcoal/midnight dinner jacket with satin lapel facings, crisp white pleated dress shirt, and a dark silk tie.",
+    collarStyle: "suit",
+    coatBase: "#1a1d26", coatDark: "#0e1016", coatLight: "#252a37", coatSpec: "#4a4f63",
+    lapel: "#2e3444", lapelHi: "#4a5570", seam: "#0a0c12",
+    undershirt: "#e8e6e0", undershirtDark: "#c9c6bd", undershirtHi: "#f6f5f0",
+    accent: "#20242e", accentHi: "#3a4150",
+  }),
+  veteran: Object.freeze({
+    id: "veteran",
+    label: "Tactical Armor",
+    description: "Olive-drab & gunmetal faceted Kevlar chest plate, ballistic gorget throat guard, shoulder pauldron seams, and tactical webbing.",
+    collarStyle: "armor",
+    coatBase: "#3f4436", coatDark: "#262a1f", coatLight: "#4f5544", coatSpec: "#6a735c",
+    lapel: "#33382b", lapelHi: "#454c38", seam: "#14160f",
+    undershirt: "#2c3036", undershirtDark: "#1a1d21", undershirtHi: "#3a4048",
+    accent: "#7d8a96", accentHi: "#a9b8c4",
+  }),
+  scientist: Object.freeze({
+    id: "scientist",
+    label: "Research Lab Coat",
+    description: "Crisp off-white/cool-slate technical lab coat lapels over a dark teal/graphite mock-neck with a subtle breast pocket badge.",
+    collarStyle: "coat",
+    coatBase: "#e6e8e6", coatDark: "#c4c8c8", coatLight: "#f4f6f4", coatSpec: "#ffffff",
+    lapel: "#d8dcdc", lapelHi: "#eef1f1", seam: "#a9afb2",
+    undershirt: "#2a4a4c", undershirtDark: "#1c3436", undershirtHi: "#3a6164",
+    accent: "#7a8588", accentHi: "#aab6b8",
+  }),
+  elder: Object.freeze({
+    id: "elder",
+    label: "Envoy High Coat",
+    description: "Deep obsidian/burgundy ceremonial high-collar coat with subtle antique-gold trim piping and quilted dark silk undershirt.",
+    collarStyle: "trenchcoat",
+    coatBase: "#2a1620", coatDark: "#180b12", coatLight: "#3c2030", coatSpec: "#5a3246",
+    lapel: "#341a26", lapelHi: "#4a2636", seam: "#0d070b",
+    undershirt: "#1c1a20", undershirtDark: "#100e14", undershirtHi: "#2a2730",
+    accent: "#b8934a", accentHi: "#e0c47c",
+  }),
+  template: Object.freeze({
+    id: "template",
+    label: "Canonical Torso Template",
+    description: "Clean neutral mid-tone diffuse UV layout template for AI torso texture generation (clear region boundaries without text or harsh borders).",
+    collarStyle: "trenchcoat",
+    coatBase: "#8a8f98", coatDark: "#6b707a", coatLight: "#a4a9b2", coatSpec: "#b8bdc6",
+    lapel: "#92979f", lapelHi: "#a8adb5", seam: "#565b64",
+    undershirt: "#6f7680", undershirtDark: "#565d66", undershirtHi: "#89919c",
+    accent: "#9aa0aa", accentHi: "#b8bec6",
+  }),
+});
+
+// Maps the canonical character preset id (or a semantic alias) to its default
+// torso outfit. `cyber`/`operative` wear the Nano-Aug trenchcoat, `elder`/
+// `diplomat` wear the Envoy high coat, and `template` falls back to `denton`.
+const TORSO_PRESET_BY_CHARACTER = Object.freeze({
+  agent: "agent",
+  veteran: "veteran",
+  scientist: "scientist",
+  operative: "denton",
+  cyber: "denton",
+  diplomat: "elder",
+  elder: "elder",
+  template: "denton",
+});
+
+export function resolveTorsoPresetId(characterPresetId) {
+  const id = String(characterPresetId || "").trim().toLowerCase();
+  const mapped = TORSO_PRESET_BY_CHARACTER[id] || id;
+  return GOLDENEYE_TORSO_PRESETS[mapped] ? mapped : "denton";
+}
+
+// ---------------------------------------------------------------------------
 // Math & Normalization Helpers
 // ---------------------------------------------------------------------------
 
@@ -358,6 +468,20 @@ export function normalizeGoldeneyeConfig(raw) {
       : normalizeShapeWeights(preset.shapeWeights, preset.shape);
   const eyeColor = typeof obj.eyeColor === "string" && obj.eyeColor.trim() ? obj.eyeColor.trim() : preset.eyeColor;
   const texture = obj.texture || obj.textureUrl || null;
+  const torsoPreset =
+    obj.torsoPreset === "auto" || obj.torsoPreset == null || obj.torsoPreset === ""
+      ? resolveTorsoPresetId(presetId)
+      : GOLDENEYE_TORSO_PRESETS[obj.torsoPreset]
+        ? obj.torsoPreset
+        : resolveTorsoPresetId(presetId);
+  const torsoStyleDefault = GOLDENEYE_TORSO_PRESETS[torsoPreset].collarStyle;
+  const torsoStyle =
+    obj.torsoStyle === "auto" || obj.torsoStyle == null || obj.torsoStyle === ""
+      ? torsoStyleDefault
+      : GOLDENEYE_TORSO_STYLES.includes(obj.torsoStyle)
+        ? obj.torsoStyle
+        : torsoStyleDefault;
+  const torsoTexture = obj.torsoTexture || obj.torsoTexUrl || null;
   const ro = obj.renderOptions || obj.retro || {};
   const texResRaw = Number(ro.texResolution) || 1024;
   const texResolution = [64, 128, 256, 1024].includes(texResRaw) ? texResRaw : 1024;
@@ -367,6 +491,9 @@ export function normalizeGoldeneyeConfig(raw) {
     shapeWeights,
     eyeColor,
     texture,
+    torsoPreset,
+    torsoStyle,
+    torsoTexture,
     renderOptions: {
       shading: ro.shading === "gouraud" ? "gouraud" : "flat",
       nearest: ro.nearest !== undefined ? !!ro.nearest : false,
@@ -440,7 +567,8 @@ function makeOrbitViewModel(R9, pivot, camDist, camY, panX = 0) {
 //   - Left & right 3D eyeballs (128 tris total)
 //   - Left & right upper/lower 3D eyelids (16 tris total)
 //   - Inner oral cavity + upper/lower teeth rows (30 tris total)
-//   - Optional dark tactical collar/shoulders bust for #avatar-tv (32 tris)
+//   - UV-mapped upper torso + stood-up popped collar bust for #avatar-tv
+//     (156 tris: partId 7 outer coat/shoulders/collar, partId 8 undershirt core)
 
 const EYE_SOCKET_CENTER_R = [0.278, 0.051, 0.544];
 const EYE_RADII = [0.150, 0.114, 0.125];
@@ -1073,35 +1201,140 @@ export function getGoldeneyeMeshData() {
 
   const headTotalTriangleCount = rawTris.length;
 
-  // 7: Optional Tactical Suit Collar & Shoulders Bust (partId = 7, only drawn when showCollar=true)
+  // 7 & 8: Sculpted UV-Mapped Upper Torso + Stood-Up Popped Collar
+  //   partId 7 = outer coat / shoulders / collar outer + inner lining + top rim
+  //   partId 8 = undershirt turtleneck throat & chest V-core (inner-cavity AO)
+  // The bare skin neck cylinder (terminating y ~ -1.075, r ~0.45 around z ~ -0.12)
+  // penetrates cleanly into the undershirt turtleneck ring (y = -1.04) so there is
+  // never a sky/background gap at the neck junction regardless of head pose.
   {
-    const partId = 7;
     const N = 12;
-    const ringA = [], ringB = [], ringC = [];
-    for (let i = 0; i <= N; i++) {
-      const th = (i / N) * Math.PI * 2;
-      const s = Math.sin(th), c = Math.cos(th);
-      const ax = s * 0.455;
-      const az = -0.125 + c * 0.465;
-      const bx = s * 0.62;
-      const bz = -0.13 + c * 0.54;
-      const cx = s * 1.38;
-      const cz = -0.14 + c * 0.68;
-      const mkC = (x, y, z, vCoord) => ({
-        pos: [x, y, z],
-        sq: [0, 0, 0], lo: [0, 0, 0], ro: [0, 0, 0],
-        uv: [i / N, vCoord],
-        jaw: 0, mouth: 0, brow: 0, partId, weldTag: "collar",
-      });
-      ringA.push(mkC(ax, -1.06, az, 0.0));
-      ringB.push(mkC(bx, -1.20 - 0.06 * Math.max(0, c), bz, 0.35));
-      ringC.push(mkC(cx, -1.56 - 0.14 * Math.max(0, c), cz, 1.0));
+    const th = (i) => (i / N) * Math.PI * 2;
+
+    // Front V-notch: the coat front recedes toward the body, letting the
+    // undershirt chest core show through a real 3D V-opening between the lapels.
+    const coatNotch = (t) => {
+      const a = Math.min(Math.abs(t), 2 * Math.PI - Math.abs(t));
+      return lerp(0.52, 1.0, smoothstep(0.28, 1.2, a));
+    };
+    // Coat pelts unfold like the head: front lapel edge (u 0.66 / 0.34) -> back
+    // centerline seam (u 1.0 / 0.0).
+    const coatU = (t) => (t <= Math.PI ? lerp(0.66, 1.0, t / Math.PI) : lerp(0.34, 0.0, (t - Math.PI) / Math.PI));
+
+    const mk = (x, y, z, u, v, partId, weldTag, sq, lo) => ({
+      pos: [x, y, z],
+      sq: sq || [0, 0, 0],
+      lo: lo || [0, 0, 0],
+      ro: [0, 0, 0],
+      uv: [u, v],
+      jaw: 0, mouth: 0, brow: 0, partId, weldTag,
+    });
+
+    const addTri = (a, b, c, partId, zone, ref) => {
+      rawTris.push({ verts: orientOutward(a, b, c, ref), partId, zone });
+    };
+
+    // ---- Coat body (partId 7): full watertight lathe with faceted front V ----
+    {
+      const partId = 7;
+      const rings = [
+        { y: -1.08, rx: 0.52, zc: -0.12, rz: 0.52, v: 0.30, notch: false },
+        { y: -1.26, rx: 1.30, zc: -0.02, rz: 0.58, v: 0.55, notch: true },
+        { y: -1.76, rx: 1.32, zc: -0.02, rz: 0.58, v: 1.00, notch: true },
+      ];
+      const ringPts = [];
+      for (const spec of rings) {
+        const ring = [];
+        for (let i = 0; i <= N; i++) {
+          const t = th(i);
+          const s = Math.sin(t), c = Math.cos(t);
+          const nf = spec.notch ? coatNotch(t) : 1.0;
+          const x = s * spec.rx;
+          const z = spec.zc + c * spec.rz * nf;
+          const u = coatU(t);
+          const bulk = spec.y <= -1.26 ? 0.14 : 0.0;
+          const lo = [Math.sign(x) * bulk, 0, 0];
+          ring.push(mk(x, spec.y, z, u, spec.v, partId, "torsoCoat", null, lo));
+        }
+        ringPts.push(ring);
+      }
+      for (let r = 0; r < ringPts.length - 1; r++) {
+        const A = ringPts[r], B = ringPts[r + 1];
+        const yMid = (A[0].pos[1] + B[0].pos[1]) / 2;
+        for (let i = 0; i < N; i++) {
+          addTri(A[i], B[i], B[i + 1], partId, "torsoCoat", [0, yMid, -0.12]);
+          addTri(A[i], B[i + 1], A[i + 1], partId, "torsoCoat", [0, yMid, -0.12]);
+        }
+      }
     }
-    for (let i = 0; i < N; i++) {
-      rawTris.push({ verts: orientOutward(ringA[i], ringB[i], ringB[i + 1], [0, -1.15, -0.13]), partId, zone: "collar" });
-      rawTris.push({ verts: orientOutward(ringA[i], ringB[i + 1], ringA[i + 1], [0, -1.15, -0.13]), partId, zone: "collar" });
-      rawTris.push({ verts: orientOutward(ringB[i], ringC[i], ringC[i + 1], [0, -1.40, -0.13]), partId, zone: "collar" });
-      rawTris.push({ verts: orientOutward(ringB[i], ringC[i + 1], ringB[i + 1], [0, -1.40, -0.13]), partId, zone: "collar" });
+
+    // ---- Popped collar (partId 7): outer + inner + top rim, open in front V ----
+    // The collar base sits on the coat neckline (y = -1.08). The top rim is
+    // authored "laid flat" and the aMorphSquare delta pops it up to y ~ -0.66.
+    {
+      const partId = 7;
+      const zc = -0.12;
+      const baseY = -1.08, baseR = 0.52;
+      const flatY = -0.98, flatR = 0.50;
+      const popY = -0.66, popR = 0.58;
+      const flatYIn = -0.96, flatRIn = 0.42;
+      const popYIn = -0.66, popRIn = 0.46;
+
+      const base = [], outerTop = [], innerTop = [];
+      for (let i = 1; i <= N - 1; i++) {
+        const t = th(i);
+        const s = Math.sin(t), c = Math.cos(t);
+        const u = lerp(0.92, 0.08, (i - 1) / (N - 2));
+        base.push(mk(s * baseR, baseY, zc + c * baseR, u, 0.28, partId, "torsoCollarOut"));
+
+        const fx = s * flatR, fz = zc + c * flatR;
+        const px = s * popR, pz = zc + c * popR;
+        outerTop.push(mk(fx, flatY, fz, u, 0.02, partId, "torsoCollarOut", [px - fx, popY - flatY, pz - fz], null));
+
+        const fxi = s * flatRIn, fzi = zc + c * flatRIn;
+        const pxi = s * popRIn, pzi = zc + c * popRIn;
+        innerTop.push(mk(fxi, flatYIn, fzi, u, 0.03, partId, "torsoCollarIn", [pxi - fxi, popYIn - flatYIn, pzi - fzi], null));
+      }
+      const M = base.length; // N - 2 = 10 collar segments
+      for (let k = 0; k < M - 1; k++) {
+        addTri(base[k], outerTop[k], outerTop[k + 1], partId, "torsoCollarOut", [0, -0.9, zc]);
+        addTri(base[k], outerTop[k + 1], base[k + 1], partId, "torsoCollarOut", [0, -0.9, zc]);
+        addTri(base[k], innerTop[k + 1], innerTop[k], partId, "torsoCollarIn", [0, -0.9, 2.0]);
+        addTri(base[k], base[k + 1], innerTop[k + 1], partId, "torsoCollarIn", [0, -0.9, 2.0]);
+        addTri(outerTop[k], innerTop[k], innerTop[k + 1], partId, "torsoCollarRim", [0, -2.0, zc]);
+        addTri(outerTop[k], innerTop[k + 1], outerTop[k + 1], partId, "torsoCollarRim", [0, -2.0, zc]);
+      }
+    }
+
+    // ---- Undershirt turtleneck + chest V-core (partId 8): watertight core ----
+    {
+      const partId = 8;
+      const rings = [
+        { y: -1.04, rx: 0.47, zc: -0.12, rz: 0.47, v: 0.30 },
+        { y: -1.25, rx: 0.85, zc: -0.02, rz: 0.44, v: 0.46 },
+        { y: -1.74, rx: 1.34, zc: -0.02, rz: 0.48, v: 0.76 },
+      ];
+      const ringPts = [];
+      for (const spec of rings) {
+        const ring = [];
+        for (let i = 0; i <= N; i++) {
+          const t = th(i);
+          const s = Math.sin(t), c = Math.cos(t);
+          const x = s * spec.rx;
+          const z = spec.zc + c * spec.rz;
+          const u = 0.5 + 0.16 * Math.sin(t);
+          ring.push(mk(x, spec.y, z, u, spec.v, partId, "torsoUnder"));
+        }
+        ringPts.push(ring);
+      }
+      for (let r = 0; r < ringPts.length - 1; r++) {
+        const A = ringPts[r], B = ringPts[r + 1];
+        const yMid = (A[0].pos[1] + B[0].pos[1]) / 2;
+        for (let i = 0; i < N; i++) {
+          addTri(A[i], B[i], B[i + 1], partId, "undershirt", [0, yMid, -0.12]);
+          addTri(A[i], B[i + 1], A[i + 1], partId, "undershirt", [0, yMid, -0.12]);
+        }
+      }
     }
   }
 
@@ -1124,6 +1357,7 @@ export function getGoldeneyeMeshData() {
   const smoothAcc = new Map();
   const keys = new Array(vertCount);
   const skinUVTris = [];
+  const torsoUVTris = [];
 
   for (let t = 0; t < triCount; t++) {
     const tri = rawTris[t];
@@ -1139,6 +1373,12 @@ export function getGoldeneyeMeshData() {
     if (tri.partId === 0) {
       skinUVTris.push({
         uv: [v0.uv, v1.uv, v2.uv],
+        zone: tri.zone,
+      });
+    } else if (tri.partId === 7 || tri.partId === 8) {
+      torsoUVTris.push({
+        uv: [v0.uv, v1.uv, v2.uv],
+        partId: tri.partId,
         zone: tri.zone,
       });
     }
@@ -1219,6 +1459,7 @@ export function getGoldeneyeMeshData() {
     headVertexCount: headTotalTriangleCount * 3,
     totalVertexCount: vertCount,
     skinUVTris,
+    torsoUVTris,
     eyeCenterMorph,
     attributes: {
       aPos,
@@ -2015,6 +2256,351 @@ export function paintGoldeneyeLandmarks(size = 1024) {
 }
 
 // ---------------------------------------------------------------------------
+// Procedural 1024x1024 GOLDENEYE_TORSO_UV_V1 Atlas Generators
+// ---------------------------------------------------------------------------
+
+const torsoPresetCanvasCache = new Map();
+
+// 2D atlas layout (top-left origin, [0,1]x[0,1], zero overlapping regions):
+//   v 0.00..0.30  — stood-up outer & inner collar band (u 0.06..0.94)
+//   u 0.34..0.66  — front-center undershirt / turtleneck / shirt-tie core
+//   u 0.00..0.34 / 0.66..1.00 — left/right coat lapel, shoulder & back panels
+const TORSO_UV_REGIONS = Object.freeze({
+  collar: Object.freeze({ u0: 0.06, u1: 0.94, v0: 0.00, v1: 0.30 }),
+  undershirt: Object.freeze({ u0: 0.34, u1: 0.66, v0: 0.30, v1: 0.76 }),
+  leftCoat: Object.freeze({ u0: 0.00, u1: 0.34, v0: 0.30, v1: 1.00 }),
+  rightCoat: Object.freeze({ u0: 0.66, u1: 1.00, v0: 0.30, v1: 1.00 }),
+});
+
+export function paintGoldeneyeTorsoPreset(id = "denton", size = 1024, useCache = true) {
+  const pid = GOLDENEYE_TORSO_PRESETS[id] ? id : "denton";
+  const cacheKey = pid + "@" + size;
+  if (useCache && torsoPresetCanvasCache.has(cacheKey)) {
+    return torsoPresetCanvasCache.get(cacheKey);
+  }
+
+  const spec = GOLDENEYE_TORSO_PRESETS[pid];
+  const canvas = make2DCanvas(size);
+  const ctx = canvas.getContext("2d");
+  const S = size;
+  const px = (u) => u * S;
+  const py = (v) => v * S;
+  const R = TORSO_UV_REGIONS;
+
+  // 1. Base coat fill + vertical body gradient (shoulders light -> hem dark)
+  ctx.fillStyle = spec.coatBase;
+  ctx.fillRect(0, 0, S, S);
+  const baseGrad = ctx.createLinearGradient(0, py(0.28), 0, py(1.0));
+  baseGrad.addColorStop(0.0, spec.coatLight);
+  baseGrad.addColorStop(0.28, spec.coatBase);
+  baseGrad.addColorStop(0.72, spec.coatBase);
+  baseGrad.addColorStop(1.0, spec.coatDark);
+  ctx.fillStyle = baseGrad;
+  ctx.fillRect(0, 0, S, S);
+
+  // 2. Subtle late-90s micro-grain noise (symmetric across back seam u=0.5)
+  const rnd = seededRandom(pid.charCodeAt(0) * 991 + pid.length * 197);
+  ctx.save();
+  for (let i = 0; i < 1400; i++) {
+    const u = rnd() * 0.5;
+    const v = rnd();
+    const rad = (0.0014 + rnd() * 0.003) * S;
+    const light = rnd() > 0.5;
+    ctx.fillStyle = light ? rgbaStr(spec.coatLight, 0.06) : rgbaStr(spec.coatDark, 0.07);
+    for (const uu of [u, 1 - u]) {
+      if (v < 0.30 && (uu < 0.06 || uu > 0.94)) continue;
+      ctx.beginPath();
+      ctx.arc(px(uu), py(v), rad, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+
+  // 3. Diagonal leather/fabric folds radiating across shoulder panels
+  ctx.save();
+  ctx.lineCap = "round";
+  const foldSpec = (u0, u1, dir) => {
+    for (let k = 0; k < 9; k++) {
+      const t = k / 8;
+      const uu = lerp(u0, u1, t);
+      const vTop = 0.34 + 0.05 * Math.sin(t * 2.1);
+      const vBot = 0.98;
+      const x0 = px(uu);
+      const x1 = px(uu + dir * 0.16);
+      const y0 = py(vTop);
+      const y1 = py(vBot);
+      const grad = ctx.createLinearGradient(x0, y0, x1, y1);
+      grad.addColorStop(0, rgbaStr(spec.coatDark, 0));
+      grad.addColorStop(0.5, rgbaStr(spec.coatDark, 0.34));
+      grad.addColorStop(1, rgbaStr(spec.coatDark, 0));
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = S * (0.006 + 0.010 * (1 - t));
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+      // Occasional crisp specular facet (blue-slate leather sheen)
+      if (k % 3 === 0) {
+        ctx.strokeStyle = rgbaStr(spec.coatSpec, 0.22);
+        ctx.lineWidth = S * 0.0025;
+        ctx.beginPath();
+        ctx.moveTo(x0 + dir * S * 0.006, y0);
+        ctx.lineTo(x1 + dir * S * 0.010, y1);
+        ctx.stroke();
+      }
+    }
+  };
+  foldSpec(0.02, 0.31, +1); // left shoulder folds
+  foldSpec(0.69, 0.98, -1); // right shoulder folds
+  ctx.restore();
+
+  // 4. Stood-up collar band (u 0.06..0.94, v 0.00..0.30)
+  {
+    ctx.save();
+    // Outer band base with a top-rim highlight at v=0.02
+    const collarGrad = ctx.createLinearGradient(0, py(0.0), 0, py(0.30));
+    collarGrad.addColorStop(0.0, spec.coatDark);
+    collarGrad.addColorStop(0.06, spec.coatLight);
+    collarGrad.addColorStop(0.28, spec.coatBase);
+    collarGrad.addColorStop(1.0, spec.coatDark);
+    ctx.fillStyle = collarGrad;
+    ctx.fillRect(px(R.collar.u0), py(R.collar.v0), px(R.collar.u1 - R.collar.u0), py(R.collar.v1 - R.collar.v0));
+
+    // Inner collar hint (slightly darker AO just inside the rim)
+    ctx.fillStyle = rgbaStr(spec.coatDark, 0.35);
+    ctx.fillRect(px(R.collar.u0 + 0.015), py(0.045), px(0.88 - 0.015), py(0.14));
+
+    // Collar stitching lines (top rim + collar-to-shoulder seam)
+    ctx.strokeStyle = rgbaStr(spec.seam, 0.75);
+    ctx.lineWidth = Math.max(1, S * 0.0016);
+    ctx.setLineDash([S * 0.010, S * 0.006]);
+    ctx.beginPath();
+    ctx.moveTo(px(R.collar.u0), py(0.035));
+    ctx.lineTo(px(R.collar.u1), py(0.035));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = rgbaStr(spec.seam, 0.9);
+    ctx.lineWidth = Math.max(1.2, S * 0.002);
+    ctx.beginPath();
+    ctx.moveTo(px(R.collar.u0), py(0.28));
+    ctx.lineTo(px(R.collar.u1), py(0.28));
+    ctx.stroke();
+
+    // Lapel notch marks at u 0.08 / 0.92 and metallic clasp accents (trenchcoat)
+    if (spec.collarStyle === "trenchcoat" || spec.collarStyle === "coat") {
+      for (const s of [-1, 1]) {
+        const cu = 0.5 + s * 0.415;
+        ctx.fillStyle = rgbaStr(spec.accent, 0.9);
+        ctx.strokeStyle = rgbaStr(spec.accentHi, 0.9);
+        ctx.lineWidth = S * 0.0025;
+        ctx.beginPath();
+        ctx.roundRect
+          ? ctx.roundRect(px(cu - 0.018), py(0.135), S * 0.036, S * 0.05, S * 0.008)
+          : ctx.rect(px(cu - 0.018), py(0.135), S * 0.036, S * 0.05);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  // 5. Front-center undershirt / turtleneck / shirt-tie core (u 0.34..0.66)
+  {
+    ctx.save();
+    const su0 = R.undershirt.u0, su1 = R.undershirt.u1;
+    ctx.beginPath();
+    ctx.rect(px(su0), py(R.undershirt.v0), px(su1 - su0), py(R.undershirt.v1 - R.undershirt.v0));
+    ctx.clip();
+
+    // Base undershirt gradient
+    const underGrad = ctx.createLinearGradient(0, py(0.30), 0, py(0.76));
+    underGrad.addColorStop(0.0, spec.undershirtDark);
+    underGrad.addColorStop(0.24, spec.undershirt);
+    underGrad.addColorStop(1.0, spec.undershirtDark);
+    ctx.fillStyle = underGrad;
+    ctx.fillRect(px(su0), py(0.30), px(su1 - su0), py(0.46));
+
+    const isSuit = spec.collarStyle === "suit";
+    const isArmor = spec.collarStyle === "armor";
+
+    if (isSuit) {
+      // White pleated dress shirt front V
+      const shirtGrad = ctx.createLinearGradient(0, py(0.46), 0, py(0.76));
+      shirtGrad.addColorStop(0.0, spec.undershirtHi);
+      shirtGrad.addColorStop(1.0, spec.undershirtDark);
+      ctx.fillStyle = shirtGrad;
+      ctx.fillRect(px(su0), py(0.46), px(su1 - su0), py(0.30));
+      // Pleat lines
+      ctx.strokeStyle = rgbaStr("#b7b3a8", 0.5);
+      ctx.lineWidth = S * 0.0016;
+      for (let k = 1; k <= 4; k++) {
+        const uu = 0.5 + (k - 2.5) * 0.052;
+        ctx.beginPath();
+        ctx.moveTo(px(uu), py(0.50));
+        ctx.lineTo(px(uu), py(0.72));
+        ctx.stroke();
+      }
+      // Dark silk tie / knot (V center)
+      ctx.fillStyle = spec.accent;
+      ctx.beginPath();
+      ctx.moveTo(px(0.47), py(0.44));
+      ctx.lineTo(px(0.53), py(0.44));
+      ctx.lineTo(px(0.545), py(0.56));
+      ctx.lineTo(px(0.455), py(0.56));
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = rgbaStr(spec.accentHi, 0.35);
+      ctx.beginPath();
+      ctx.moveTo(px(0.475), py(0.44));
+      ctx.lineTo(px(0.49), py(0.44));
+      ctx.lineTo(px(0.49), py(0.60));
+      ctx.lineTo(px(0.475), py(0.60));
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      // Ribbed turtleneck (vertical ribs) for the throat band v 0.30..0.46
+      ctx.strokeStyle = rgbaStr(spec.undershirtDark, 0.7);
+      ctx.lineWidth = Math.max(1, S * 0.003);
+      for (let k = 0; k < 22; k++) {
+        const uu = 0.34 + (k + 0.5) * ((0.66 - 0.34) / 22);
+        ctx.beginPath();
+        ctx.moveTo(px(uu), py(0.30));
+        ctx.lineTo(px(uu), py(0.46));
+        ctx.stroke();
+      }
+      ctx.strokeStyle = rgbaStr(spec.undershirtHi, 0.16);
+      ctx.lineWidth = Math.max(1, S * 0.0014);
+      for (let k = 0; k < 22; k++) {
+        const uu = 0.34 + (k + 0.5) * ((0.66 - 0.34) / 22) + 0.0025;
+        ctx.beginPath();
+        ctx.moveTo(px(uu), py(0.30));
+        ctx.lineTo(px(uu), py(0.46));
+        ctx.stroke();
+      }
+
+      // Visible chest V-opening (v 0.46..0.76)
+      const chestGrad = ctx.createLinearGradient(0, py(0.46), 0, py(0.76));
+      chestGrad.addColorStop(0.0, spec.undershirt);
+      chestGrad.addColorStop(1.0, spec.undershirtDark);
+      ctx.fillStyle = chestGrad;
+      ctx.fillRect(px(su0), py(0.46), px(su1 - su0), py(0.30));
+
+      if (isArmor) {
+        // Ballistic gorget plates / tactical webbing
+        ctx.strokeStyle = rgbaStr(spec.accent, 0.55);
+        ctx.lineWidth = S * 0.003;
+        for (let k = 0; k < 3; k++) {
+          const vv = 0.52 + k * 0.07;
+          ctx.beginPath();
+          ctx.moveTo(px(0.345), py(vv));
+          ctx.lineTo(px(0.655), py(vv));
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Subtle collar-ring shadow right where the neck tucks in (top of v=0.30)
+    const ringShadow = ctx.createLinearGradient(0, py(0.30), 0, py(0.34));
+    ringShadow.addColorStop(0, rgbaStr("#000000", 0.55));
+    ringShadow.addColorStop(1, rgbaStr("#000000", 0));
+    ctx.fillStyle = ringShadow;
+    ctx.fillRect(px(su0), py(0.30), px(su1 - su0), py(0.04));
+    ctx.restore();
+  }
+
+  // 6. Lapel bevel highlights along the coat/undershirt boundary (u ~0.33 / 0.67)
+  ctx.save();
+  for (const s of [-1, 1]) {
+    const lu = 0.5 + s * 0.168;
+    const lapelGrad = ctx.createLinearGradient(px(lu - s * 0.02), 0, px(lu + s * 0.02), 0);
+    lapelGrad.addColorStop(0, rgbaStr(spec.lapelHi, 0.55));
+    lapelGrad.addColorStop(1, rgbaStr(spec.lapelHi, 0));
+    ctx.fillStyle = lapelGrad;
+    ctx.fillRect(px(lu - s * 0.02), py(0.32), px(0.04), py(0.53));
+    // Stitched lapel seam
+    ctx.strokeStyle = rgbaStr(spec.seam, 0.85);
+    ctx.lineWidth = Math.max(1.2, S * 0.002);
+    ctx.setLineDash([S * 0.007, S * 0.005]);
+    ctx.beginPath();
+    ctx.moveTo(px(lu), py(0.34));
+    ctx.lineTo(px(lu + s * 0.015), py(0.84));
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  ctx.restore();
+
+  // 7. Elder ceremonial gold trim piping
+  if (pid === "elder") {
+    ctx.save();
+    ctx.strokeStyle = rgbaStr(spec.accent, 0.7);
+    ctx.lineWidth = S * 0.004;
+    ctx.beginPath();
+    ctx.moveTo(px(0.30), py(0.30));
+    ctx.lineTo(px(0.13), py(0.86));
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(px(0.70), py(0.30));
+    ctx.lineTo(px(0.87), py(0.86));
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 8. Template mode: keep it a clean neutral diffuse layout with no text
+  if (pid === "template") {
+    ctx.fillStyle = spec.coatBase;
+    ctx.fillRect(0, 0, S, S);
+    ctx.fillStyle = spec.undershirt;
+    ctx.fillRect(px(R.undershirt.u0), py(R.undershirt.v0), px(R.undershirt.u1 - R.undershirt.u0), py(R.undershirt.v1 - R.undershirt.v0));
+    ctx.fillStyle = spec.coatLight;
+    ctx.fillRect(px(R.collar.u0), py(R.collar.v0), px(R.collar.u1 - R.collar.u0), py(R.collar.v1 - R.collar.v0));
+  }
+
+  if (useCache) torsoPresetCanvasCache.set(cacheKey, canvas);
+  return canvas;
+}
+
+export function paintGoldeneyeTorsoTemplate(size = 1024) {
+  return paintGoldeneyeTorsoPreset("template", size, false);
+}
+
+export function paintGoldeneyeTorsoWireframe(size = 1024, opts = {}) {
+  const mesh = getGoldeneyeMeshData();
+  const canvas = make2DCanvas(size);
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, size, size);
+
+  if (opts.background) {
+    ctx.fillStyle = opts.background;
+    ctx.fillRect(0, 0, size, size);
+  }
+
+  ctx.save();
+  ctx.strokeStyle = opts.strokeColor || "rgba(190, 128, 255, 0.9)";
+  ctx.lineWidth = Math.max(1, size * 0.0016);
+  ctx.lineJoin = "round";
+  for (const tri of mesh.torsoUVTris || []) {
+    const [[u0, v0], [u1, v1], [u2, v2]] = tri.uv;
+    ctx.beginPath();
+    ctx.moveTo(u0 * size, v0 * size);
+    ctx.lineTo(u1 * size, v1 * size);
+    ctx.lineTo(u2 * size, v2 * size);
+    ctx.closePath();
+    ctx.stroke();
+  }
+
+  // Region boundary guide (violet for collar, amber for undershirt)
+  ctx.strokeStyle = "rgba(255, 190, 74, 0.7)";
+  ctx.lineWidth = Math.max(1.5, size * 0.0025);
+  ctx.setLineDash([size * 0.012, size * 0.008]);
+  const R = TORSO_UV_REGIONS;
+  ctx.strokeRect(R.collar.u0 * size, R.collar.v0 * size, (R.collar.u1 - R.collar.u0) * size, (R.collar.v1 - R.collar.v0) * size);
+  ctx.strokeRect(R.undershirt.u0 * size, R.undershirt.v0 * size, (R.undershirt.u1 - R.undershirt.u0) * size, (R.undershirt.v1 - R.undershirt.v0) * size);
+  ctx.setLineDash([]);
+  ctx.restore();
+  return canvas;
+}
+
+// ---------------------------------------------------------------------------
 // Shaders (WebGL2 `#version 300 es` + WebGL1 ESSL 1.00)
 // ---------------------------------------------------------------------------
 
@@ -2056,6 +2642,11 @@ uniform mat4 uViewModel;
 uniform mat4 uProj;
 uniform mat3 uNormalMat;
 
+// Torso (partId > 6.5) — independent transform + collar-pop/shoulder-bulk morph
+uniform mat4 uTorsoViewModel;
+uniform mat3 uTorsoNormalMat;
+uniform vec2 uTorsoMorph; // x = collarPop, y = shoulderBulk
+
 // x = square, y = oval, z = long, w = round
 uniform vec4 uShapeWeights;
 
@@ -2091,11 +2682,17 @@ void main() {
   float browW = aAnim.z;
   float partId = aAnim.w;
 
-  // 1. Blend 4 anatomical head presets in vertex shader (identical topology & UVs)
-  vec3 q = aPos
-         + uShapeWeights.x * aMorphSquare
-         + uShapeWeights.z * aMorphLong
-         + uShapeWeights.w * aMorphRound;
+  // 1. Blend 4 anatomical head presets in vertex shader (identical topology & UVs).
+  //    Torso vertices (partId > 6.5) store collar-pop in aMorphSquare and
+  //    shoulder-bulk in aMorphLong instead — no shape/expression morphing there.
+  vec3 q = aPos;
+  if (partId > 6.5) {
+    q += uTorsoMorph.x * aMorphSquare + uTorsoMorph.y * aMorphLong;
+  } else {
+    q += uShapeWeights.x * aMorphSquare
+       + uShapeWeights.z * aMorphLong
+       + uShapeWeights.w * aMorphRound;
+  }
 
   vec3 nSmooth = aNormalSmooth;
   vec3 nFlat = aNormalFlat;
@@ -2173,10 +2770,17 @@ void main() {
     }
   }
 
-  vec4 mv = uViewModel * vec4(q, 1.0);
+  mat4 viewModel = uViewModel;
+  mat3 normalMat = uNormalMat;
+  if (partId > 6.5) {
+    viewModel = uTorsoViewModel;
+    normalMat = uTorsoNormalMat;
+  }
+
+  vec4 mv = viewModel * vec4(q, 1.0);
   vViewPos = mv.xyz;
-  vNormalSmooth = normalize(uNormalMat * nSmooth);
-  vNormalFlat = normalize(uNormalMat * nFlat);
+  vNormalSmooth = normalize(normalMat * nSmooth);
+  vNormalFlat = normalize(normalMat * nFlat);
 
   // Per-vertex Gouraud lighting (used when uFlat < 0.5)
   vec3 L = normalize(uLightDir);
@@ -2208,6 +2812,7 @@ function buildGoldeneyeFS(hasDerivatives) {
 precision highp float;
 
 uniform sampler2D uTex;
+uniform sampler2D uTorsoTex;
 uniform vec3 uEyeColor;
 uniform vec3 uLightDir;
 uniform float uAmbient;
@@ -2316,11 +2921,10 @@ void main() {
     float gum = mix(0.82, 1.0, smoothstep(0.0, 0.35, vUV.y));
     albedo = vec3(0.91, 0.89, 0.84) * gap * gum;
   } else {
-    // Optional dark tactical N64 agent suit collar & shoulders
-    float lapel = abs(vUV.x - 0.5) * 2.0;
-    vec3 suit = mix(vec3(0.11, 0.13, 0.17), vec3(0.16, 0.19, 0.24), smoothstep(0.0, 0.5, vUV.y));
-    if (lapel > 0.86 && vUV.y < 0.55) suit = vec3(0.78, 0.80, 0.84); // crisp shirt collar peek
-    albedo = suit;
+    // UV-mapped upper torso + popped collar (partId 7 outer, 8 inner/throat)
+    vec3 torsoCol = texture2D(uTorsoTex, clamp(uv, 0.001, 0.999)).rgb;
+    if (vPartId > 7.5) torsoCol *= 0.80; // inner collar lining & throat cavity AO
+    albedo = torsoCol;
   }
 
   vec3 color = albedo * lightFactor;
@@ -2331,7 +2935,7 @@ void main() {
     color = clamp(floor((color + d) * levels + 0.5) / levels, 0.0, 1.0);
   }
 
-  if (uWireframe > 0.5 && vPartId < 6.5) {
+  if (uWireframe > 0.5) {
     float edge = 0.0;
     ${
       hasDerivatives
@@ -2343,7 +2947,9 @@ void main() {
     float minB = min(vBary.x, min(vBary.y, vBary.z));
     edge = 1.0 - smoothstep(0.012, 0.032, minB);`
     }
-    vec3 wireCol = vPartId < 0.5 ? vec3(0.24, 0.95, 0.85) : vec3(1.0, 0.82, 0.30);
+    vec3 wireCol = vPartId < 0.5 ? vec3(0.24, 0.95, 0.85)
+      : vPartId > 6.5 ? vec3(0.78, 0.42, 0.95)
+      : vec3(1.0, 0.82, 0.30);
     color = mix(color, wireCol, edge * 0.82);
   }
 
@@ -2486,10 +3092,10 @@ export class GoldeneyeSharedRenderer {
     this.backdropProg = linkProgram(gl, bgVS, bgFS, [[0, "aQuadPos"]]);
 
     const uNames = [
-      "uViewModel", "uProj", "uNormalMat", "uShapeWeights",
+      "uViewModel", "uTorsoViewModel", "uProj", "uNormalMat", "uTorsoNormalMat", "uTorsoMorph", "uShapeWeights",
       "uExprA", "uExprB", "uGaze", "uEyeCenterR",
       "uLightDir", "uAmbient", "uDiffuse", "uFlat", "uSnapRes",
-      "uTex", "uEyeColor", "uAffine", "uQuantize", "uWireframe",
+      "uTex", "uTorsoTex", "uEyeColor", "uAffine", "uQuantize", "uWireframe",
     ];
     this.uniforms = {};
     for (const name of uNames) {
@@ -2615,6 +3221,97 @@ export class GoldeneyeSharedRenderer {
     return entry.glTex;
   }
 
+  // Torso texture resolver — mirrors resolveSourceToTexture but keys everything
+  // with `torso-preset:` / `torso-url:` / `torso-dom:` so head and torso entries
+  // never collide inside the shared this.texEntries cache.
+  resolveTorsoSourceToTexture(torsoSource, torsoPresetFallback, texResolution, nearest) {
+    const gl = this.gl;
+    const filter = nearest ? gl.NEAREST : gl.LINEAR;
+    const res = [64, 128, 256, 1024].includes(texResolution) ? texResolution : 1024;
+
+    let key = "";
+    let urlKey = "";
+    let readySource = null;
+
+    if (!torsoSource) {
+      const pid = GOLDENEYE_TORSO_PRESETS[torsoPresetFallback] ? torsoPresetFallback : "denton";
+      key = `torso-preset:${pid}`;
+      readySource = paintGoldeneyeTorsoPreset(pid, 1024, true);
+    } else if (typeof torsoSource === "string") {
+      if (GOLDENEYE_TORSO_PRESETS[torsoSource]) {
+        key = `torso-preset:${torsoSource}`;
+        readySource = paintGoldeneyeTorsoPreset(torsoSource, 1024, true);
+      } else {
+        key = `torso-url:${torsoSource}`;
+        urlKey = key;
+        const existing = this.texEntries.get(key);
+        if (existing && existing.loadedImage) {
+          readySource = existing.loadedImage;
+        } else {
+          if (!existing || (!existing.loading && !existing.failed)) {
+            this.startAsyncImageLoad(key, torsoSource);
+          }
+          const pid = GOLDENEYE_TORSO_PRESETS[torsoPresetFallback] ? torsoPresetFallback : "denton";
+          key = `torso-preset:${pid}`;
+          readySource = paintGoldeneyeTorsoPreset(pid, 1024, true);
+        }
+      }
+    } else if (typeof torsoSource === "object") {
+      if (!torsoSource.__goldeneyeUid) {
+        Object.defineProperty(torsoSource, "__goldeneyeUid", {
+          value: "obj_" + Math.random().toString(36).slice(2, 10) + "_" + Date.now(),
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      const isImg = typeof HTMLImageElement !== "undefined" && torsoSource instanceof HTMLImageElement;
+      if (isImg && (!torsoSource.complete || torsoSource.naturalWidth === 0)) {
+        const pid = GOLDENEYE_TORSO_PRESETS[torsoPresetFallback] ? torsoPresetFallback : "denton";
+        key = `torso-preset:${pid}`;
+        readySource = paintGoldeneyeTorsoPreset(pid, 1024, true);
+      } else {
+        key = `torso-dom:${torsoSource.__goldeneyeUid}:${torsoSource.__goldeneyeVer || 0}`;
+        readySource = torsoSource;
+      }
+    }
+
+    const gpuKey = `${key}@${res}`;
+    let entry = this.texEntries.get(gpuKey);
+    if (!entry || !entry.glTex) {
+      let uploadImg = readySource;
+      if (res < 1024) {
+        if (!this.downsampleCanvas) this.downsampleCanvas = make2DCanvas(res);
+        this.downsampleCanvas.width = res;
+        this.downsampleCanvas.height = res;
+        const dctx = this.downsampleCanvas.getContext("2d");
+        dctx.imageSmoothingEnabled = true;
+        dctx.imageSmoothingQuality = "medium";
+        dctx.clearRect(0, 0, res, res);
+        dctx.drawImage(readySource, 0, 0, res, res);
+        uploadImg = this.downsampleCanvas;
+      }
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadImg);
+      entry = { glTex: tex, filter };
+      this.texEntries.set(gpuKey, entry);
+    } else if (entry.filter !== filter) {
+      gl.bindTexture(gl.TEXTURE_2D, entry.glTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      entry.filter = filter;
+    }
+
+    this.pruneTextureCache(gpuKey, urlKey);
+
+    return entry.glTex;
+  }
+
   // Evict the oldest URL-backed cache records and release their GL textures once
   // the cache grows past maxTexEntries. Presets/DOM sources and the keys active
   // in this frame are never touched; in-flight image records are kept until they
@@ -2625,7 +3322,7 @@ export class GoldeneyeSharedRenderer {
     const gl = this.gl;
     for (const [key, entry] of this.texEntries) {
       if (this.texEntries.size <= max) break;
-      if (!key.startsWith("url:")) continue;
+      if (!key.startsWith("url:") && !key.startsWith("torso-url:")) continue;
       if (key === activeGpuKey || key === activeUrlKey) continue;
       if (entry && entry.loading) continue;
       this.texEntries.delete(key);
@@ -2722,10 +3419,28 @@ export class GoldeneyeSharedRenderer {
       !!ro.nearest
     );
 
+    const torsoTex = this.resolveTorsoSourceToTexture(
+      cfg.torsoTexture,
+      cfg.torsoPreset,
+      ro.texResolution || 1024,
+      !!ro.nearest
+    );
+
     const proj = makePerspective((fovDeg * Math.PI) / 180, aspect, 0.1, 50.0);
     const pivot = params.pivot || HEAD_PIVOT;
     const R9 = mat3FromYawPitchRoll(yaw, pitch, roll);
     const viewModel = makeOrbitViewModel(R9, pivot, camDist, camY, Number(params.panX) || 0);
+
+    // Independent torso transform: 360° orbit follow by default (Studio), or a
+    // subtle damped sway when `torsoFollow` is supplied (#avatar-tv keeps the
+    // world-space neck junction pinned under HEAD_PIVOT while the head turns).
+    let R9Torso = R9;
+    if (params.torsoFollow !== undefined) {
+      const tFollow = clamp(Number(params.torsoFollow), 0, 1);
+      R9Torso = mat3FromYawPitchRoll(yaw * tFollow, pitch * 0.18 * tFollow, roll * 0.12 * tFollow);
+    }
+    const torsoViewModel = makeOrbitViewModel(R9Torso, pivot, camDist, camY, Number(params.panX) || 0);
+    const torsoMorph = goldeneyeTorsoMorphForStyle(cfg.torsoStyle || "trenchcoat");
 
     const ec = this.mesh.eyeCenterMorph;
     const eyeRx = ec.ovalR[0] + sw.square * ec.squareDeltaR[0] + sw.long * ec.longDeltaR[0] + sw.round * ec.roundDeltaR[0];
@@ -2740,6 +3455,9 @@ export class GoldeneyeSharedRenderer {
     gl.uniformMatrix4fv(u.uProj, false, proj);
     gl.uniformMatrix4fv(u.uViewModel, false, viewModel);
     gl.uniformMatrix3fv(u.uNormalMat, false, R9);
+    gl.uniformMatrix4fv(u.uTorsoViewModel, false, torsoViewModel);
+    gl.uniformMatrix3fv(u.uTorsoNormalMat, false, R9Torso);
+    gl.uniform2f(u.uTorsoMorph, torsoMorph.collarPop, torsoMorph.shoulderBulk);
     gl.uniform4f(u.uShapeWeights, sw.square, sw.oval, sw.long, sw.round);
     gl.uniform4f(
       u.uExprA,
@@ -2771,6 +3489,10 @@ export class GoldeneyeSharedRenderer {
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.uniform1i(u.uTex, 0);
 
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, torsoTex);
+    gl.uniform1i(u.uTorsoTex, 1);
+
     for (const [loc, name, size] of HEAD_ATTRIB_LAYOUT) {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers[name]);
       gl.enableVertexAttribArray(loc);
@@ -2786,6 +3508,11 @@ export class GoldeneyeSharedRenderer {
       gl.disableVertexAttribArray(loc);
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    // Unbind BOTH texture units and restore TEXTURE0 so CompositeAvatarRenderer
+    // in avatar.js stays 100% clean.
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
@@ -2827,9 +3554,10 @@ export class GoldeneyeSharedRenderer {
       yaw: state.yaw !== undefined ? state.yaw : 0.08,
       pitch: state.pitch !== undefined ? state.pitch : 0,
       roll: state.roll !== undefined ? state.roll : 0,
-      camDist: compact ? 3.85 : 4.55,
-      camY: compact ? -0.02 : -0.16,
+      camDist: compact ? 3.85 : 5.15,
+      camY: compact ? -0.02 : -0.34,
       fovDeg: compact ? 29 : 31,
+      torsoFollow: 0.25,
       pivot: HEAD_PIVOT,
     });
   }
@@ -2975,6 +3703,44 @@ export function createGoldeneyeHead(target, initialConfig = {}) {
       return api;
     },
 
+    setTorsoPreset(presetId) {
+      const id = GOLDENEYE_TORSO_PRESETS[presetId] ? presetId : "denton";
+      const p = GOLDENEYE_TORSO_PRESETS[id];
+      config.torsoPreset = id;
+      config.torsoStyle = p.collarStyle;
+      config.torsoTexture = null;
+      dirty = true;
+      renderNow();
+      return api;
+    },
+
+    setTorsoStyle(style) {
+      if (GOLDENEYE_TORSO_STYLES.includes(style)) {
+        config.torsoStyle = style;
+        dirty = true;
+        renderNow();
+      }
+      return api;
+    },
+
+    setTorsoTexture(imageOrUrlOrCanvas) {
+      if (imageOrUrlOrCanvas && typeof imageOrUrlOrCanvas === "object") {
+        core.invalidateSource(imageOrUrlOrCanvas);
+      }
+      config.torsoTexture = imageOrUrlOrCanvas || null;
+      dirty = true;
+      renderNow();
+      return api;
+    },
+
+    getTorsoState() {
+      return {
+        torsoPreset: config.torsoPreset,
+        torsoStyle: config.torsoStyle,
+        hasTorsoTexture: !!config.torsoTexture,
+      };
+    },
+
     setShape(shapeName) {
       const sh = normalizeGoldeneyeShape(shapeName);
       config.shape = sh;
@@ -3067,6 +3833,8 @@ export function createGoldeneyeHead(target, initialConfig = {}) {
           shape: config.shape,
           shapeWeights: config.shapeWeights,
           eyeColor: config.eyeColor,
+          torsoPreset: config.torsoPreset,
+          torsoStyle: config.torsoStyle,
           renderOptions: config.renderOptions,
         })),
         expression: { ...expression },
