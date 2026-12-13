@@ -9,15 +9,40 @@ plugins {
 // Configuration resolution.
 //
 // Precedence (highest wins):
-//   1. environment variables (RATCHET_HOST, RATCHET_APPLICATION_ID, ...)
+//   1. environment variables (RATCHET_HOSTS, RATCHET_HOST, RATCHET_APPLICATION_ID, ...)
+//      (setting RATCHET_HOSTS="" explicitly forces a universal APK even if ../.env sets a host)
 //   2. android/local.properties (machine-specific)
 //   3. Gradle properties (android/gradle.properties)
+//   4. repo root ../.env (RATCHET_TRAEFIK_HOST, RATCHET_ANDROID_PACKAGE, ...)
 // ---------------------------------------------------------------------------
 
 val localProperties = Properties().apply {
     val file = rootProject.file("local.properties")
     if (file.exists()) {
         file.inputStream().use { load(it) }
+    }
+}
+
+val rootDotEnv: Map<String, String> = buildMap {
+    val file = rootProject.file("../.env")
+    if (file.exists()) {
+        file.forEachLine { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) return@forEachLine
+            val stripped = line.removePrefix("export ").trim()
+            val eq = stripped.indexOf('=')
+            if (eq <= 0) return@forEachLine
+            val k = stripped.substring(0, eq).trim()
+            var v = stripped.substring(eq + 1).trim()
+            if (v.length >= 2 && (
+                    (v.startsWith("\"") && v.endsWith("\"")) ||
+                        (v.startsWith("'") && v.endsWith("'"))
+                    )
+            ) {
+                v = v.substring(1, v.length - 1)
+            }
+            if (k.isNotEmpty()) put(k, v)
+        }
     }
 }
 
@@ -30,13 +55,26 @@ fun resolve(name: String, default: String): String {
     if (local.isNotBlank()) return local
     val gradle = (findProperty(name) as? String)?.trim().orEmpty()
     if (gradle.isNotBlank()) return gradle
+    val dotEnv = rootDotEnv[name]?.trim().orEmpty()
+    if (dotEnv.isNotBlank()) return dotEnv
     return default
 }
 
-// Optional comma-separated list of trusted hosts for build-time Digital Asset
-// Links (fullscreen TWA without URL bar). Leaving this empty produces a
-// universal shareable APK that prompts for any Ratchet server URL at runtime.
-val rawHosts = resolve("RATCHET_HOSTS", resolve("RATCHET_HOST", ""))
+// Comma-separated list of trusted hosts for build-time Digital Asset Links
+// (fullscreen TWA without URL bar). Automatically falls back to
+// RATCHET_TRAEFIK_HOST in repo root ../.env when present. Pass RATCHET_HOSTS=""
+// explicitly to build a universal shareable APK with no pre-verified host.
+val rawHosts = if (System.getenv().containsKey("RATCHET_HOSTS")) {
+    envOrBlank("RATCHET_HOSTS")
+} else {
+    resolve(
+        "RATCHET_HOSTS",
+        resolve(
+            "RATCHET_HOST",
+            resolve("RATCHET_TRAEFIK_HOST", ""),
+        ),
+    )
+}
 val trustedHosts = rawHosts
     .split(",")
     .map {
@@ -48,8 +86,17 @@ val trustedHosts = rawHosts
     .filter { it.isNotBlank() }
     .distinct()
 
+logger.lifecycle(
+    "Ratchet TWA hosts: ${
+        if (trustedHosts.isEmpty()) "(universal — runtime server setup)" else trustedHosts.joinToString(", ")
+    }",
+)
+
 val defaultOrigin = trustedHosts.firstOrNull()?.let { "https://$it" } ?: ""
-val ratchetApplicationId = resolve("RATCHET_APPLICATION_ID", "tech.rymcg.ratchet")
+val ratchetApplicationId = resolve(
+    "RATCHET_APPLICATION_ID",
+    resolve("RATCHET_ANDROID_PACKAGE", "tech.rymcg.ratchet"),
+)
 
 // Release signing (all four values must be present to enable release signing).
 val keystorePath = resolve("RATCHET_KEYSTORE_PATH", "")

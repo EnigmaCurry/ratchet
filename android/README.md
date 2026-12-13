@@ -43,11 +43,24 @@ No FCM / Google Play Services is required.
 
 ## Configuration (Universal APK vs. Fullscreen TWA)
 
-### Universal shareable APK (default)
+### Automatic host pickup from root `.env`
 
-Leave `RATCHET_HOSTS` empty (the default in `gradle.properties`). Anyone can
-install the same APK, enter their own `https://...` Ratchet server URL on first
-launch, and pair push notifications via UnifiedPush.
+When the repo root `../.env` sets `RATCHET_TRAEFIK_HOST` (and/or
+`RATCHET_ANDROID_PACKAGE`), `android/app/build.gradle.kts` automatically picks
+it up for build-time Digital Asset Links (`asset_statements`) and default
+origin—so `just build` / `just deploy` works with zero extra env vars.
+
+### Universal shareable APK
+
+To build a universal APK with no pre-verified host (even when `../.env` has
+`RATCHET_TRAEFIK_HOST` set), pass an empty `RATCHET_HOSTS=`:
+
+```bash
+RATCHET_HOSTS= just build release
+```
+
+Anyone can install the universal APK, enter their own `https://...` Ratchet
+server URL on first launch, and pair push notifications via UnifiedPush.
 
 > **Chrome Custom Tab vs. URL-bar-free TWA:** Chrome only hides the top URL bar
 > when *both* the server's `/.well-known/assetlinks.json` **and** the signed

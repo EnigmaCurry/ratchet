@@ -105,9 +105,12 @@ deploy variant="debug": (build variant) _check-adb
         ;;
     esac
 
-    app_id="${RATCHET_APPLICATION_ID:-}"
+    app_id="${RATCHET_APPLICATION_ID:-${RATCHET_ANDROID_PACKAGE:-}}"
     if [ -z "$app_id" ] && [ -f local.properties ]; then
       app_id="$(sed -n 's/^RATCHET_APPLICATION_ID=//p' local.properties | tail -n1 | tr -d '[:space:]')"
+    fi
+    if [ -z "$app_id" ] && [ -f ../.env ]; then
+      app_id="$(sed -n 's/^RATCHET_ANDROID_PACKAGE=//p' ../.env | tail -n1 | tr -d '[:space:]\"'\''')"
     fi
     if [ -z "$app_id" ] && [ -f gradle.properties ]; then
       app_id="$(sed -n 's/^RATCHET_APPLICATION_ID=//p' gradle.properties | tail -n1 | tr -d '[:space:]')"
