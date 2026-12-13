@@ -12,6 +12,16 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/styles.css" />
+  <script>
+    // Capture an early Android TWA postMessage MessagePort even if it arrives
+    // before the app.js ES module finishes loading.
+    window.addEventListener("message", function (e) {
+      if (e.ports && e.ports[0] && !window.__ratchetTwaAdopted) {
+        window.__ratchetTwaPort = e.ports[0];
+        window.__ratchetTwaInitData = e.data;
+      }
+    });
+  </script>
 </head>
 <body>
   <div id="app" class="app">

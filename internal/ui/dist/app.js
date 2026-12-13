@@ -5328,15 +5328,33 @@ function handleTwaBridgeMessage(raw) {
   }
 }
 
+function adoptTwaPort(port, initData) {
+  if (!port) return;
+  window.__ratchetTwaAdopted = true;
+  twaMessagePort = port;
+  port.onmessage = (portEvent) => handleTwaBridgeMessage(portEvent.data);
+  if (typeof port.start === "function") port.start();
+  if (initData) handleTwaBridgeMessage(initData);
+  try {
+    port.postMessage(JSON.stringify({ type: "bridge-ack" }));
+  } catch {
+    /* ignore */
+  }
+  syncTwaPttArm();
+}
+
 function setupTwaPttBridge() {
+  if (window.__ratchetTwaPort) {
+    const port = window.__ratchetTwaPort;
+    const initData = window.__ratchetTwaInitData;
+    window.__ratchetTwaPort = null;
+    window.__ratchetTwaInitData = null;
+    adoptTwaPort(port, initData);
+  }
   window.addEventListener("message", (event) => {
     const port = event.ports && event.ports[0];
     if (!port) return;
-    twaMessagePort = port;
-    port.onmessage = (portEvent) => handleTwaBridgeMessage(portEvent.data);
-    if (typeof port.start === "function") port.start();
-    if (event.data) handleTwaBridgeMessage(event.data);
-    syncTwaPttArm();
+    adoptTwaPort(port, event.data);
   });
 }
 

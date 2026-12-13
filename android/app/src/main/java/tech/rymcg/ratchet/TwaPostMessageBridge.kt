@@ -36,8 +36,8 @@ import java.lang.ref.WeakReference
 object TwaPostMessageBridge {
     private const val TAG = "TwaPostMessageBridge"
     private const val SESSION_ID = 96375
-    private const val MAX_CHANNEL_ATTEMPTS = 3
-    private const val CHANNEL_REQUEST_COOLDOWN_MS = 15_000L
+    private const val MAX_CHANNEL_ATTEMPTS_PER_NAV = 2
+    private const val CHANNEL_REQUEST_COOLDOWN_MS = 2_000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -52,9 +52,11 @@ object TwaPostMessageBridge {
     private var relationshipValidated: Boolean = false
     private var channelReady: Boolean = false
     private var channelRequested: Boolean = false
+    private var webAcked: Boolean = false
+    private var pageLoaded: Boolean = false
     private var lastChannelRequestMs: Long = 0L
     private var channelAttempts: Int = 0
-    private var sawNavigationStarted: Boolean = false
+    private var totalChannelRequests: Int = 0
 
     @Volatile
     private var pttArmed: Boolean = false
@@ -119,6 +121,8 @@ object TwaPostMessageBridge {
                 relationshipValidated = false
                 channelReady = false
                 channelRequested = false
+                webAcked = false
+                pageLoaded = false
                 channelAttempts = 0
                 setArmed(false)
                 currentSession.validateRelationship(
@@ -182,7 +186,7 @@ object TwaPostMessageBridge {
             Log.d(TAG, "onRelationshipValidationResult relation=$relation origin=$requestedOrigin ok=$result")
             if (relation == CustomTabsService.RELATION_USE_AS_ORIGIN) {
                 relationshipValidated = result
-                if (result && !channelReady && !channelRequested) {
+                if (result && pageLoaded && !webAcked && !channelRequested) {
                     requestChannel()
                 }
             }
@@ -191,29 +195,28 @@ object TwaPostMessageBridge {
         override fun onNavigationEvent(navigationEvent: Int, extras: Bundle?) {
             when (navigationEvent) {
                 NAVIGATION_STARTED -> {
-                    sawNavigationStarted = true
+                    // A genuine document navigation / reload destroys the old JS
+                    // MessagePort, so allow a single fresh channel handshake on
+                    // NAVIGATION_FINISHED. SPA pushState/hashchange do NOT fire
+                    // NAVIGATION_STARTED.
+                    webAcked = false
+                    pageLoaded = false
+                    channelReady = false
+                    channelRequested = false
+                    channelAttempts = 0
                 }
                 NAVIGATION_FINISHED -> {
                     twaVisible = true
-                    val wasDocNav = sawNavigationStarted
-                    sawNavigationStarted = false
-                    if (!channelReady && !channelRequested && relationshipValidated) {
+                    pageLoaded = true
+                    if (!webAcked && !channelRequested && relationshipValidated) {
                         requestChannel()
-                    } else if (channelReady && wasDocNav) {
-                        // Verify existing channel is still alive after a real document reload;
-                        // only re-request if postMessage reports the port actually closed.
-                        if (!postJson(bridgeReadyJson())) {
-                            channelReady = false
-                            channelRequested = false
-                            requestChannel()
-                        }
                     }
                 }
                 TAB_SHOWN -> {
                     twaVisible = true
-                    if (!channelReady && !channelRequested && relationshipValidated) {
+                    if (!webAcked && !channelRequested && relationshipValidated && pageLoaded) {
                         requestChannel()
-                    } else if (channelReady) {
+                    } else if (channelReady && webAcked) {
                         // Refresh capabilities (e.g. nativeTts after pairing).
                         postJson(bridgeReadyJson())
                     }
@@ -240,8 +243,16 @@ object TwaPostMessageBridge {
             try {
                 val obj = JSONObject(message)
                 when (obj.optString("type")) {
-                    "ptt-arm" -> setArmed(obj.optBoolean("armed", false))
+                    "bridge-ack" -> {
+                        webAcked = true
+                        Log.d(TAG, "web bridge acknowledged (nativeTts=${appContext?.let { PushStore.isPaired(it) } == true})")
+                    }
+                    "ptt-arm" -> {
+                        webAcked = true
+                        setArmed(obj.optBoolean("armed", false))
+                    }
                     "tts-speak" -> {
+                        webAcked = true
                         val ctx = appContext ?: return
                         val text = obj.optString("text").trim()
                         if (text.isNotEmpty()) {
@@ -279,8 +290,10 @@ object TwaPostMessageBridge {
             relationshipValidated = false
             channelReady = false
             channelRequested = false
+            webAcked = false
+            pageLoaded = false
             channelAttempts = 0
-            sawNavigationStarted = false
+            totalChannelRequests = 0
             setArmed(false)
 
             val act = pendingActivity?.get()
@@ -319,8 +332,10 @@ object TwaPostMessageBridge {
             relationshipValidated = false
             channelReady = false
             channelRequested = false
+            webAcked = false
+            pageLoaded = false
             channelAttempts = 0
-            sawNavigationStarted = false
+            totalChannelRequests = 0
             twaVisible = false
             setArmed(false)
         }
@@ -331,17 +346,18 @@ object TwaPostMessageBridge {
     private fun requestChannel() {
         val s = session ?: return
         val origin = boundOrigin ?: return
-        if (!relationshipValidated || channelReady || channelRequested) return
+        if (!relationshipValidated || webAcked || channelRequested) return
         val now = System.currentTimeMillis()
         // Never storm Vanadium with repeated bindService(PostMessageService) calls.
-        if (channelAttempts >= MAX_CHANNEL_ATTEMPTS) return
+        if (channelAttempts >= MAX_CHANNEL_ATTEMPTS_PER_NAV || totalChannelRequests >= 25) return
         if (lastChannelRequestMs > 0L && now - lastChannelRequestMs < CHANNEL_REQUEST_COOLDOWN_MS) return
         channelRequested = true
         lastChannelRequestMs = now
         channelAttempts += 1
+        totalChannelRequests += 1
         try {
             val ok = s.requestPostMessageChannel(origin, origin, Bundle())
-            Log.d(TAG, "requestPostMessageChannel($origin) = $ok (attempt=$channelAttempts)")
+            Log.d(TAG, "requestPostMessageChannel($origin) = $ok (attempt=$channelAttempts total=$totalChannelRequests)")
             if (!ok) {
                 channelRequested = false
             }
