@@ -53,6 +53,9 @@ object TwaPostMessageBridge {
     @Volatile
     private var pttArmed: Boolean = false
 
+    @Volatile
+    private var twaVisible: Boolean = false
+
     private var pendingActivity: WeakReference<Activity>? = null
     private var pendingUrl: Uri? = null
     private var pendingOnLaunched: (() -> Unit)? = null
@@ -65,6 +68,9 @@ object TwaPostMessageBridge {
 
     /** True only when the TWA postMessage channel is open AND the web app armed PTT. */
     fun isPttArmed(): Boolean = channelReady && pttArmed
+
+    /** True while the Ratchet TWA tab is visibly foregrounded on screen. */
+    fun isTwaVisible(): Boolean = twaVisible
 
     fun sendPttStart(): Boolean = postJson("""{"type":"ptt-start"}""")
 
@@ -158,12 +164,15 @@ object TwaPostMessageBridge {
         override fun onNavigationEvent(navigationEvent: Int, extras: Bundle?) {
             when (navigationEvent) {
                 NAVIGATION_FINISHED -> {
+                    twaVisible = true
                     requestChannel()
                 }
                 TAB_SHOWN -> {
+                    twaVisible = true
                     if (!channelReady) requestChannel()
                 }
                 TAB_HIDDEN -> {
+                    twaVisible = false
                     // Belt-and-suspenders: disarm immediately if the TWA is backgrounded
                     // or closed so hardware volume keys are never intercepted elsewhere.
                     setArmed(false)
@@ -240,6 +249,7 @@ object TwaPostMessageBridge {
             session = null
             relationshipValidated = false
             channelReady = false
+            twaVisible = false
             setArmed(false)
         }
     }

@@ -6,7 +6,10 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.Closeable
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
 
 class PushApiException(val statusCode: Int, message: String) :
@@ -21,6 +24,16 @@ data class BackstopCheck(
     val payload: PushPayload?,
 )
 
+class TtsStream(
+    val sampleRateHz: Int,
+    val body: InputStream,
+    private val response: Response,
+) : Closeable {
+    override fun close() {
+        response.close()
+    }
+}
+
 /**
  * OkHttp client for the unauthenticated, self-authenticated device endpoints
  * (`POST /api/push/device/register`, `PUT`/`DELETE /api/push/device/{id}`).
@@ -33,6 +46,13 @@ object PushApiClient {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    /** Tighter timeouts for background TTS streaming so local fallback triggers quickly offline. */
+    private val ttsClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
         .build()
 
     fun register(
@@ -151,6 +171,46 @@ object PushApiClient {
             val payload = obj.optJSONObject("payload")?.let { PushPayload.fromJson(it) }
             return BackstopCheck(hasEvent, eventId, eventAt, payload)
         }
+    }
+
+    /**
+     * Opens a streaming 16-bit signed mono PCM response from the generic
+     * device-authenticated `POST /api/push/device/{id}/tts` endpoint. Caller
+     * MUST close the returned [TtsStream].
+     */
+    fun streamTts(
+        origin: String,
+        deviceId: String,
+        deviceSecret: String,
+        text: String,
+        voice: String,
+    ): TtsStream {
+        val url = base(origin).newBuilder()
+            .addPathSegments("api/push/device")
+            .addPathSegment(deviceId)
+            .addPathSegment("tts")
+            .build()
+        val body = JSONObject()
+            .put("text", text)
+            .apply { if (voice.isNotBlank()) put("voice", voice) }
+            .toString()
+
+        val request = Request.Builder().url(url)
+            .header("Authorization", "Bearer $deviceSecret")
+            .post(body.toRequestBody(JSON))
+            .build()
+        val response = ttsClient.newCall(request).execute()
+        if (response.code != 200) {
+            val errText = response.use { it.body?.string().orEmpty() }
+            throw PushApiException(response.code, parseError(errText))
+        }
+        val responseBody = response.body ?: run {
+            response.close()
+            throw PushApiException(0, "empty TTS response body")
+        }
+        val sampleRate = response.header("X-TTS-Sample-Rate")?.trim()?.toIntOrNull()
+            ?.takeIf { it in 8000..48000 } ?: 24000
+        return TtsStream(sampleRate, responseBody.byteStream(), response)
     }
 
     // --- validation / helpers ------------------------------------------------

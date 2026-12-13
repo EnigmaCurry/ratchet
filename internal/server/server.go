@@ -123,6 +123,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/push/device/{id}", s.handlePushDeviceUpdate)
 	s.mux.HandleFunc("DELETE /api/push/device/{id}", s.handlePushDeviceDelete)
 	s.mux.HandleFunc("GET /api/push/device/{id}/check", s.handlePushDeviceCheck)
+	s.mux.HandleFunc("POST /api/push/device/{id}/tts", s.handlePushDeviceTTS)
 
 	// Authenticated routes protected by oauth2-proxy ForwardAuth middleware.
 	authed := http.NewServeMux()

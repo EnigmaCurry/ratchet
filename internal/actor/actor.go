@@ -440,12 +440,28 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 					e.spawnFallbackTTSSummary(pod, bot, savedAsst)
 				}
 				// Android push: a final assistant reply (no tool calls) is the
-				// "reply" notification trigger.
+				// "reply" notification trigger. Include a short plain-spoken
+				// summary + voice when spoken summaries are enabled on this bot.
 				if strings.TrimSpace(savedAsst.Content) != "" {
+					var spokenText, ttsVoice string
+					if bot.TTSEnabled {
+						if len(iterSpoken) > 0 {
+							spokenText = iterSpoken[0]
+						} else if isShortPlainSpokenText(savedAsst.Content) {
+							spokenText = cleanVoiceTagText(savedAsst.Content)
+						} else {
+							spokenText = extractPlainFallbackSummary(savedAsst.Content)
+						}
+						if spokenText != "" {
+							ttsVoice = e.ttsVoiceFor(bot)
+						}
+					}
 					e.notifyPush(ctx, pod, bot, model.PushEvent{
 						Kind:             "reply",
 						MessageSeq:       savedAsst.Seq,
 						Body:             savedAsst.Content,
+						SpokenText:       spokenText,
+						TTSVoice:         ttsVoice,
 						TriggerEventType: ev.EventType,
 					})
 				}

@@ -193,11 +193,17 @@ func buildPayload(ev model.PushEvent, locked, redactEncryptedPods bool) model.Pu
 		payload.BotName = ""
 		payload.Title = "Ratchet"
 		payload.Body = "New activity in an encrypted Pod"
+		payload.SpokenText = ""
+		payload.TTSVoice = ""
 		payload.DeepLink = "/"
 		payload.Redacted = true
 	} else {
 		payload.Title = payload.BotName + " · " + payload.PodName
 		payload.Body = stripPlainText(ev.Body)
+		payload.SpokenText = strings.TrimSpace(ev.SpokenText)
+		if payload.SpokenText != "" {
+			payload.TTSVoice = strings.TrimSpace(ev.TTSVoice)
+		}
 	}
 	return payload
 }
@@ -231,8 +237,11 @@ func (n *Notifier) SendTest(ctx context.Context, user, deviceID string) error {
 	now := time.Now().UTC()
 	payload := model.PushPayload{
 		V: 1, ID: uuid.NewString(), Kind: "test",
-		Title: "Ratchet", Body: "Test notification", DeepLink: "/",
-		TS: now.Format(time.RFC3339),
+		Title: "Ratchet", Body: "Test notification",
+		SpokenText: "Ratchet test notification.",
+		TTSVoice:   strings.TrimSpace(n.cfg.TTSDefaultVoice),
+		DeepLink:   "/",
+		TS:         now.Format(time.RFC3339),
 	}
 	return n.sendOne(ctx, dev, payload)
 }

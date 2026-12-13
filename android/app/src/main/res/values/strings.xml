@@ -15,6 +15,10 @@
     <string name="channel_action_desc">Questions and secret-access requests needing your input</string>
     <string name="channel_replies_name">Replies</string>
     <string name="channel_replies_desc">Assistant replies and test notifications</string>
+    <string name="channel_voice_service_name">Background voice playback</string>
+    <string name="channel_voice_service_desc">Temporary status shown briefly while speaking an announcement</string>
+    <string name="voice_service_notif_title">Ratchet</string>
+    <string name="voice_service_notif_text">Speaking notification…</string>
 
     <!-- Pair screen -->
     <string name="pair_working">Waiting for the UnifiedPush distributor to deliver an endpoint…</string>
@@ -43,6 +47,13 @@
     <string name="settings_volume_ptt_btn">Open Accessibility Settings</string>
     <string name="settings_volume_ptt_enabled">Enabled — hold Volume Up or Down while Ratchet is open with Push to talk on (quick tap still changes volume).</string>
     <string name="settings_volume_ptt_disabled">Disabled — enable "Ratchet Volume Push-to-Talk" in Android Accessibility Settings to hold Volume Up/Down as Push-to-Talk. (On GrapheneOS/Android 13+, first tap App Info → ⋮ → Allow restricted settings.)</string>
+
+    <!-- Background voice announcements -->
+    <string name="settings_bg_voice_label">Background Voice Announcements</string>
+    <string name="settings_bg_voice_desc">Announce incoming spoken summaries in the bot\'s Phonon voice (with on-device TTS fallback) while the screen is off or Ratchet is backgrounded. Respects DND, Silent/Vibrate, and calls. For fastest wake on GrapheneOS, set ntfy and Ratchet battery usage to Unrestricted.</string>
+    <string name="settings_bg_voice_headphones">Headphones / Bluetooth only (default)</string>
+    <string name="settings_bg_voice_always">Always (including phone speaker)</string>
+    <string name="settings_bg_voice_off">Off</string>
 
     <!-- Accessibility service (hardware Volume PTT) -->
     <string name="volume_ptt_service_label">Ratchet Volume Push-to-Talk</string>

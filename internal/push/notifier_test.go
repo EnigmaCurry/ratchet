@@ -395,3 +395,24 @@ func TestTransientRetryWithBackoff(t *testing.T) {
 		t.Fatalf("expected active/no error after retry success, got %+v", got)
 	}
 }
+
+func TestBuildPayloadSpokenTextAndRedaction(t *testing.T) {
+	ev := model.PushEvent{
+		Pod:        model.Pod{ID: "pod-1", Slug: "ops", DisplayName: "Ops", Encrypted: false},
+		Bot:        model.Bot{ID: "bot-1", Name: "helper", DisplayName: "Helper"},
+		Kind:       "reply",
+		Body:       "Full markdown reply",
+		SpokenText: "All servers are healthy.",
+		TTSVoice:   "Harper",
+	}
+	plain := buildPayload(ev, false, true)
+	if plain.SpokenText != "All servers are healthy." || plain.TTSVoice != "Harper" {
+		t.Fatalf("unencrypted payload missing spoken fields: %+v", plain)
+	}
+
+	ev.Pod.Encrypted = true
+	redacted := buildPayload(ev, true, true)
+	if !redacted.Redacted || redacted.SpokenText != "" || redacted.TTSVoice != "" {
+		t.Fatalf("locked encrypted payload leaked spoken fields: %+v", redacted)
+	}
+}

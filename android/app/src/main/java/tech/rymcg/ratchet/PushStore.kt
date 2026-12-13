@@ -34,9 +34,14 @@ object PushStore {
     private const val K_PENDING_ORIGIN = "pendingOrigin"
     private const val K_PENDING_LABEL = "pendingLabel"
 
-    // Not secret; stored in plaintext (used for push backstop deduplication).
+    // Not secret; stored in plaintext (used for push backstop deduplication & audio prefs).
     private const val K_LAST_EVENT_ID = "lastSeenEventId"
     private const val K_LAST_EVENT_AT = "lastSeenEventAt"
+    private const val K_VOICE_ANNOUNCE_MODE = "voiceAnnounceMode"
+
+    const val VOICE_MODE_HEADPHONES = "headphones"
+    const val VOICE_MODE_ALWAYS = "always"
+    const val VOICE_MODE_OFF = "off"
 
     // --- encrypted prefs primitives -----------------------------------------
 
@@ -134,6 +139,23 @@ object PushStore {
 
     fun getLastSeenEventAt(c: Context): String? = getPlain(c, K_LAST_EVENT_AT)
     fun setLastSeenEventAt(c: Context, v: String) = putPlain(c, K_LAST_EVENT_AT, v)
+
+    /** Background voice announcement policy ("headphones" default, "always", or "off"). */
+    fun getVoiceAnnounceMode(c: Context): String =
+        when (getPlain(c, K_VOICE_ANNOUNCE_MODE)) {
+            VOICE_MODE_ALWAYS -> VOICE_MODE_ALWAYS
+            VOICE_MODE_OFF -> VOICE_MODE_OFF
+            else -> VOICE_MODE_HEADPHONES
+        }
+
+    fun setVoiceAnnounceMode(c: Context, mode: String) {
+        val normalized = when (mode) {
+            VOICE_MODE_ALWAYS -> VOICE_MODE_ALWAYS
+            VOICE_MODE_OFF -> VOICE_MODE_OFF
+            else -> VOICE_MODE_HEADPHONES
+        }
+        putPlain(c, K_VOICE_ANNOUNCE_MODE, normalized)
+    }
 
     /** Records a seen event id/timestamp (no-ops on blank values). */
     fun markEventSeen(c: Context, eventId: String?, eventAt: String?) {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/push"
+	"github.com/EnigmaCurry/ratchet/internal/tts"
 	"github.com/google/uuid"
 )
 
@@ -518,6 +519,67 @@ func (s *Server) handlePushDeviceCheck(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"has_event": false})
+}
+
+// handlePushDeviceTTS synthesizes caller-supplied short text via Phonon TTS for
+// a paired Android device authenticated by Bearer device_secret. It is strictly
+// generic and stateless with respect to Pods/messages — the phone already
+// received the decrypted spoken summary via UnifiedPush and posts it back here
+// purely to stream audio in the bot's voice.
+func (s *Server) handlePushDeviceTTS(w http.ResponseWriter, r *http.Request) {
+	if s.deps.TTS == nil || !s.deps.TTS.Enabled() {
+		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured")
+		return
+	}
+	id := r.PathValue("id")
+	dev, err := s.deps.Store.GetPushDevice(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if !s.authenticateDevice(w, r, dev.DeviceSecretHash) {
+		return
+	}
+	if dev.Status != model.PushDeviceStatusActive {
+		writeError(w, http.StatusUnauthorized, "device is not active")
+		return
+	}
+
+	var req struct {
+		Text  string `json:"text"`
+		Voice string `json:"voice"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	spoken := capRunes(strings.TrimSpace(req.Text), 500)
+	if spoken == "" {
+		writeError(w, http.StatusBadRequest, "text cannot be empty")
+		return
+	}
+	rules := s.resolveTTSPronunciations(r.Context(), dev.User)
+	if rewritten := capRunes(strings.TrimSpace(tts.ApplyPronunciations(spoken, rules)), 500); rewritten != "" {
+		spoken = rewritten
+	}
+	voice := strings.TrimSpace(req.Voice)
+	if voice == "" {
+		voice = s.deps.TTS.DefaultVoice()
+	}
+
+	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice}
+	if err := s.deps.TTS.StreamSpeech(r.Context(), model.SpeechRequest{Text: spoken, Voice: voice, Format: "pcm"}, lw); err != nil {
+		if !lw.wroteHeader {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "tts", Message: "Device TTS synthesis failed", Details: err.Error()})
+			}
+			writeError(w, ttsErrorStatus(err), err.Error())
+		}
+		return
+	}
+	if !lw.wroteHeader {
+		lw.WriteHeader(http.StatusOK)
+	}
 }
 
 // authenticateDevice validates an Authorization: Bearer <device_secret> header

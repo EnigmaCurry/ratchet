@@ -86,6 +86,7 @@ class RatchetPushReceiver : MessagingReceiver() {
         val payload = PushPayload.fromJson(String(plain, Charsets.UTF_8))
         NotificationHelper.show(context, payload)
         PushStore.markEventSeen(context, payload.id, payload.ts)
+        BackgroundVoiceService.enqueue(context, payload)
     }
 
     private fun completeRegistration(

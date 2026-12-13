@@ -454,3 +454,98 @@ func TestNotificationPreferencesEndpoints(t *testing.T) {
 		t.Fatalf("expected persisted replies_mode off, got %q", prefs.RepliesMode)
 	}
 }
+
+func TestPushDeviceTTS(t *testing.T) {
+	st := newPushStore(t)
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", PushAllowPrivateURLs: true}
+	hub := actor.NewEventHub()
+	srvUnconfigured := newPushServer(t, cfg, st, hub, nil)
+
+	// Pair a device first.
+	rec := doReq(t, srvUnconfigured, http.MethodPost, "/api/push/pair-code", `{"label":"Pixel"}`, authHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("pair-code expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var pairResp struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &pairResp); err != nil {
+		t.Fatalf("decode pair: %v", err)
+	}
+	p256, authKey := testDeviceKeys(t)
+	regBody, _ := json.Marshal(map[string]string{
+		"code":     pairResp.Code,
+		"label":    "Pixel",
+		"endpoint": "https://ntfy.example/up-tts?up=1",
+		"p256dh":   p256,
+		"auth":     authKey,
+	})
+	rec = doReq(t, srvUnconfigured, http.MethodPost, "/api/push/device/register", string(regBody), nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var regResp struct {
+		DeviceID     string `json:"device_id"`
+		DeviceSecret string `json:"device_secret"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &regResp)
+
+	ttsPath := "/api/push/device/" + regResp.DeviceID + "/tts"
+	devHdr := func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+regResp.DeviceSecret) }
+
+	// Unconfigured TTS -> 503.
+	rec = doReq(t, srvUnconfigured, http.MethodPost, ttsPath, `{"text":"Hello"}`, devHdr)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured tts expected 503, got %d", rec.Code)
+	}
+
+	// Configured server with fake TTS engine.
+	ft := &fakeTTS{enabled: true, defaultVoice: "Harper", pcm: []byte{1, 2, 3, 4, 5, 6}}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Actor:           &fakeActor{st: st},
+		Hub:             hub,
+		Presence:        hub,
+		TTS:             ft,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+
+	// Missing / wrong bearer secret -> 401.
+	rec = doReq(t, srv, http.MethodPost, ttsPath, `{"text":"Hello"}`, nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing auth expected 401, got %d", rec.Code)
+	}
+	rec = doReq(t, srv, http.MethodPost, ttsPath, `{"text":"Hello"}`, func(r *http.Request) {
+		r.Header.Set("Authorization", "Bearer wrong")
+	})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad auth expected 401, got %d", rec.Code)
+	}
+
+	// Blank text -> 400.
+	rec = doReq(t, srv, http.MethodPost, ttsPath, `{"text":"   "}`, devHdr)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("blank text expected 400, got %d", rec.Code)
+	}
+
+	// Valid request -> 200 audio/pcm + X-TTS-Sample-Rate: 24000.
+	rec = doReq(t, srv, http.MethodPost, ttsPath, `{"text":"Build finished cleanly.","voice":"Clara"}`, devHdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid tts expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if sr := rec.Header().Get("X-TTS-Sample-Rate"); sr != "24000" {
+		t.Fatalf("X-TTS-Sample-Rate = %q, want 24000", sr)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "audio/pcm") {
+		t.Fatalf("Content-Type = %q, want audio/pcm", ct)
+	}
+	if len(rec.Body.Bytes()) != len(ft.pcm) {
+		t.Fatalf("body bytes = %d, want %d", len(rec.Body.Bytes()), len(ft.pcm))
+	}
+	if ft.lastReq.Voice != "Clara" || ft.lastReq.Text != "Build finished cleanly." {
+		t.Fatalf("unexpected TTS req: %+v", ft.lastReq)
+	}
+}

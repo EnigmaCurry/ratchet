@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Button
 import android.widget.EditText
+import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import org.unifiedpush.android.connector.UnifiedPush
@@ -82,6 +83,21 @@ class PushSettingsActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.settings_volume_ptt_open).setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+
+        val voiceGroup = findViewById<RadioGroup>(R.id.settings_bg_voice_group)
+        when (PushStore.getVoiceAnnounceMode(this)) {
+            PushStore.VOICE_MODE_ALWAYS -> voiceGroup.check(R.id.settings_bg_voice_always)
+            PushStore.VOICE_MODE_OFF -> voiceGroup.check(R.id.settings_bg_voice_off)
+            else -> voiceGroup.check(R.id.settings_bg_voice_headphones)
+        }
+        voiceGroup.setOnCheckedChangeListener { _, checkedId ->
+            val mode = when (checkedId) {
+                R.id.settings_bg_voice_always -> PushStore.VOICE_MODE_ALWAYS
+                R.id.settings_bg_voice_off -> PushStore.VOICE_MODE_OFF
+                else -> PushStore.VOICE_MODE_HEADPHONES
+            }
+            PushStore.setVoiceAnnounceMode(this, mode)
         }
 
         refreshStatus(status, detail)

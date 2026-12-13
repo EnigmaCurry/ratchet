@@ -140,6 +140,8 @@ type PushEvent struct {
 	Kind             string // "reply" | "interview" | "secret" | "alert"
 	MessageSeq       int64
 	Body             string // raw plaintext/markdown body (stripped + truncated by the notifier)
+	SpokenText       string // optional short plain-spoken summary for background TTS (only when bot TTSEnabled)
+	TTSVoice         string // optional Phonon voice name for background TTS
 	TriggerEventType string // originating mailbox event type (for async_only reply policy)
 }
 
@@ -156,6 +158,8 @@ type PushPayload struct {
 	MessageSeq int64  `json:"message_seq"`
 	Title      string `json:"title"`
 	Body       string `json:"body"`
+	SpokenText string `json:"spoken_text,omitempty"`
+	TTSVoice   string `json:"tts_voice,omitempty"`
 	DeepLink   string `json:"deep_link"`
 	Redacted   bool   `json:"redacted"`
 	TS         string `json:"ts"`
