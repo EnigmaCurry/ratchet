@@ -279,7 +279,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if !ttsActive || e.isPodLocked(pod) || turnCtx.Err() != nil {
 					return
 				}
-				if len(allSpoken) >= 4 || len(iterSpoken) > 2 {
+				if len(allSpoken) >= 3 || len(iterSpoken) > 1 {
 					return
 				}
 				for _, prev := range allSpoken {

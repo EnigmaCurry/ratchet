@@ -12,15 +12,18 @@ import (
 )
 
 // ttsSystemPromptSection is appended to a bot's system prefix when live spoken
-// voice output is configured. It teaches the model the two-beat inline <voice>
-// pattern without polluting the saved transcript (tags are stripped upstream).
+// voice output is configured. It teaches the model the single-cue inline
+// <voice> pattern (at most one opening cue per assistant message, plus one
+// final-outcome cue after multi-step tool calls) without polluting the saved
+// transcript (tags are stripped upstream).
 const ttsSystemPromptSection = `
 ## Live Spoken Voice Cues (<voice>)
 
 The user has live voice output enabled. Anything inside <voice>...</voice> is stripped from the chat bubble and spoken aloud immediately as it streams, while everything outside <voice>...</voice> renders normally as full Markdown.
 
-- Opening cue: at the very beginning (right after <think>), open with <voice>1 short plain-spoken sentence (10–25 words)</voice> stating the immediate high-level answer/headline — or, when starting a multi-step tool investigation, one brief sentence saying what you are checking. During intermediate tool-call iterations in the same turn, omit <voice> unless an unexpected finding changes direction.
-- Follow-up cue: after writing the full detailed response (or after tool calls finish), include a closing <voice>1 short plain-spoken sentence</voice> ONLY if something new came up (a new finding, caveat, outcome, or recommended next step not already covered by your opening <voice> line). Omit the closing <voice> tag on short replies or whenever the opening line already stated the full takeaway. Never repeat your opening sentence.
+- Exactly ONE opening cue per reply: at the very beginning of your message (right after <think>), open with <voice>1–2 short plain-spoken sentences (10–30 words)</voice> stating the high-level answer/takeaway — or, when starting a multi-step tool investigation, one brief sentence saying what you are checking.
+- NEVER add a second or closing <voice>...</voice> tag at the end of the same message. One <voice> tag per message is the strict maximum; do not recap or repeat what you already said.
+- Multi-step tool turns: during intermediate tool-call iterations in the same turn, omit <voice> unless an unexpected finding changes direction. Once all tool calls finish and you write your final answer, open that final message with ONE <voice>...</voice> tag reporting the new outcome (not repeating what you said before running the tools).
 - Spoken style inside <voice>...</voice>: natural first-person everyday spoken words only — NO Markdown, NO lists, NO code, NO backticks, NO file paths, NO URLs, NO tables, and NO commit hashes. Always still write the complete answer outside <voice>...</voice>. Write CLI tool names and domain names naturally as-is (for example doctl or d.rymcg.tech, without https:// or backticks) rather than spelling them out phonetically yourself — the TTS engine applies the user's pronunciation guide automatically.`
 
 // voiceTailReminder is appended to the final non-assistant prompt message right
@@ -28,9 +31,9 @@ The user has live voice output enabled. Anything inside <voice>...</voice> is st
 // whose <voice> tags were already stripped on save — do not drift the model.
 func voiceTailReminder(iter int, toolKickoffSpoken bool) string {
 	if iter > 0 && toolKickoffSpoken {
-		return "\n\n[Live voice active: omit <voice> if continuing routine tool calls; once ready to give your final answer, open or close with <voice>...</voice> reporting the new outcome in plain spoken words, with full Markdown outside <voice>.]"
+		return "\n\n[Live voice active: omit <voice> if continuing routine tool calls; once ready to give your final answer, open with ONE <voice>...</voice> tag reporting the new outcome in plain spoken words (never add a second closing <voice> tag), with full Markdown outside <voice>.]"
 	}
-	return "\n\n[Live voice active: open with <voice>...</voice> (1 short plain-spoken sentence), write your full response outside <voice>, and add a closing <voice>...</voice> at the end only if new findings or caveats came up that weren't in your opening line.]"
+	return "\n\n[Live voice active: open with ONE <voice>...</voice> tag (1–2 short plain-spoken sentences) at the very start, then write your full Markdown response outside <voice>. Never include a second or closing <voice> tag.]"
 }
 
 // ttsConfigured reports whether live spoken summaries are configured for a bot
@@ -570,8 +573,19 @@ func isShortPlainSpokenText(s string) bool {
 	return true
 }
 
-// isRedundantFollowupSpeech reports whether next duplicates prev (identical or
-// highly overlapping word sets) and should be suppressed.
+var voiceStopWords = map[string]struct{}{
+	"a": {}, "an": {}, "and": {}, "are": {}, "as": {}, "at": {}, "be": {}, "been": {},
+	"but": {}, "by": {}, "for": {}, "from": {}, "has": {}, "have": {}, "i": {}, "in": {},
+	"into": {}, "is": {}, "it": {}, "its": {}, "just": {}, "ll": {}, "m": {}, "me": {},
+	"my": {}, "now": {}, "of": {}, "on": {}, "or": {}, "our": {}, "re": {}, "s": {},
+	"so": {}, "t": {}, "that": {}, "the": {}, "their": {}, "there": {}, "they": {},
+	"this": {}, "to": {}, "up": {}, "ve": {}, "was": {}, "we": {}, "were": {}, "will": {},
+	"with": {}, "you": {}, "your": {},
+}
+
+// isRedundantFollowupSpeech reports whether next duplicates prev (identical,
+// high Jaccard overlap, or high content-word paraphrase overlap) and should be
+// suppressed.
 func isRedundantFollowupSpeech(prev, next string) bool {
 	next = strings.TrimSpace(next)
 	if next == "" {
@@ -600,10 +614,43 @@ func isRedundantFollowupSpeech(prev, next string) bool {
 	for w := range setA {
 		union[w] = struct{}{}
 	}
-	if len(union) >= 4 && float64(inter)/float64(len(union)) >= 0.78 {
+	if len(union) >= 4 && float64(inter)/float64(len(union)) >= 0.65 {
 		return true
 	}
+	// Compare content words (ignoring common stop words) using overlap
+	// coefficient so paraphrased recaps of the same facts are also caught.
+	ca := contentWordSet(a)
+	cb := contentWordSet(b)
+	minLen := len(ca)
+	if len(cb) < minLen {
+		minLen = len(cb)
+	}
+	if minLen >= 3 {
+		cInter := 0
+		for w := range cb {
+			if _, ok := ca[w]; ok {
+				cInter++
+			}
+		}
+		if float64(cInter)/float64(minLen) >= 0.60 {
+			return true
+		}
+	}
 	return false
+}
+
+func contentWordSet(words []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(words))
+	for _, w := range words {
+		if len(w) <= 1 {
+			continue
+		}
+		if _, stop := voiceStopWords[w]; stop {
+			continue
+		}
+		out[w] = struct{}{}
+	}
+	return out
 }
 
 func tokenizeWords(s string) []string {

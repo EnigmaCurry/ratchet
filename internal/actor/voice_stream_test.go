@@ -85,8 +85,17 @@ func TestRedundantFollowupSuppression(t *testing.T) {
 	if !isRedundantFollowupSpeech("I checked the logs and found a null pointer error in the handler.", "I checked the logs and found a null pointer error in the handler code.") {
 		t.Errorf("high-overlap followup not suppressed")
 	}
+	if !isRedundantFollowupSpeech(
+		"I updated the nginx config and restarted the service.",
+		"The nginx config has been updated and the service was restarted cleanly.",
+	) {
+		t.Errorf("paraphrased duplicate followup not suppressed")
+	}
 	if isRedundantFollowupSpeech("The build passed.", "One caveat: the deploy step needs manual approval.") {
 		t.Errorf("distinct followup wrongly suppressed")
+	}
+	if isRedundantFollowupSpeech("Checking the nginx logs now.", "Found the issue: the TLS certificate expired yesterday.") {
+		t.Errorf("distinct kickoff vs outcome wrongly suppressed")
 	}
 }
 
@@ -118,7 +127,9 @@ func TestActorTurnTwoBeatInlineVoiceAndFallback(t *testing.T) {
 		t.Fatalf("UpdateBot: %v", err)
 	}
 
-	// --- Turn 1: streaming two-beat inline voice. ---
+	// --- Turn 1: single-iteration reply with an accidental closing <voice> ---
+	// Only the opening cue is spoken (at most 1 <voice> per LLM iteration),
+	// while BOTH <voice> tags are still stripped from visible Markdown.
 	env.llm.deltas = []model.StreamDelta{
 		{ContentDelta: "<voice>Opening headline here.</voice>\n\n# Heading\n\nBody text with **bold**."},
 		{ContentDelta: "\n\n<voice>One extra follow-up caveat.</voice>"},
@@ -132,32 +143,23 @@ func TestActorTurnTwoBeatInlineVoiceAndFallback(t *testing.T) {
 	events := collectTurnEvents(t, ch, "Body text with")
 	unsub()
 
-	var opening, followup model.TTSSpeakPayload
-	sawOpening, sawFollowup := false, false
+	var opening model.TTSSpeakPayload
+	var spokenTurn1 []model.TTSSpeakPayload
 	openingIdx, msgCreatedIdx := -1, -1
 	for i, ev := range events {
 		if ev.Type == "tts_speak" {
 			p, _ := ev.Payload.(model.TTSSpeakPayload)
-			switch p.Phase {
-			case "opening":
-				if !sawOpening {
-					opening, sawOpening, openingIdx = p, true, i
-				}
-			case "followup":
-				if !sawFollowup {
-					followup, sawFollowup = p, true
-				}
+			spokenTurn1 = append(spokenTurn1, p)
+			if p.Phase == "opening" && openingIdx < 0 {
+				opening, openingIdx = p, i
 			}
 		}
 		if ev.Type == "message_created" {
 			msgCreatedIdx = i
 		}
 	}
-	if !sawOpening || opening.Voice != "Harper" || opening.Text != "Opening headline here." {
-		t.Errorf("turn1 opening tts_speak wrong: %+v", opening)
-	}
-	if !sawFollowup || followup.Text != "One extra follow-up caveat." {
-		t.Errorf("turn1 followup tts_speak wrong: %+v", followup)
+	if len(spokenTurn1) != 1 || opening.Voice != "Harper" || opening.Text != "Opening headline here." {
+		t.Errorf("turn1 expected exactly 1 opening tts_speak, got %+v", spokenTurn1)
 	}
 	if openingIdx < 0 || msgCreatedIdx < 0 || openingIdx >= msgCreatedIdx {
 		t.Errorf("opening tts_speak should arrive before message_created (opening=%d msg=%d)", openingIdx, msgCreatedIdx)
@@ -176,11 +178,45 @@ func TestActorTurnTwoBeatInlineVoiceAndFallback(t *testing.T) {
 			asstContent = m.Content
 		}
 	}
-	if asstContent == "" || strings.Contains(asstContent, "<voice") {
+	if asstContent == "" || strings.Contains(asstContent, "<voice") || strings.Contains(asstContent, "follow-up caveat") {
 		t.Errorf("turn1 persisted content not clean: %q", asstContent)
 	}
 	if !strings.HasPrefix(strings.TrimSpace(asstContent), "# Heading") {
 		t.Errorf("turn1 persisted content wrong: %q", asstContent)
+	}
+
+	// --- Turn 1b: multi-iteration tool turn DOES speak kickoff + final outcome ---
+	env.llm.deltas = nil
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{
+			Content:   "<voice>Checking the workspace files now.</voice>",
+			ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"ls"}`)},
+		},
+		{
+			Content: "<voice>All files look healthy and no errors were found.</voice>\n\nEverything is clean.\n\n<voice>Extra closing recap that must be suppressed.</voice>",
+		},
+	}
+	ch1b, unsub1b := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "turn one b"); err != nil {
+		t.Fatalf("SendUserMessage turn1b: %v", err)
+	}
+	events1b := collectTurnEvents(t, ch1b, "Everything is clean")
+	unsub1b()
+
+	var spoken1b []model.TTSSpeakPayload
+	for _, ev := range events1b {
+		if ev.Type == "tts_speak" {
+			spoken1b = append(spoken1b, ev.Payload.(model.TTSSpeakPayload))
+		}
+	}
+	if len(spoken1b) != 2 {
+		t.Fatalf("turn1b expected 2 tts_speak cues (kickoff + final), got %d: %+v", len(spoken1b), spoken1b)
+	}
+	if spoken1b[0].Phase != "opening" || spoken1b[0].Text != "Checking the workspace files now." {
+		t.Errorf("turn1b opening = %+v", spoken1b[0])
+	}
+	if spoken1b[1].Phase != "followup" || spoken1b[1].Text != "All files look healthy and no errors were found." {
+		t.Errorf("turn1b followup = %+v", spoken1b[1])
 	}
 
 	// --- Turn 2: model emits ONLY <voice> short answer. ---
