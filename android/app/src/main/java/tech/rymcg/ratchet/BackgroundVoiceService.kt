@@ -55,8 +55,10 @@ class BackgroundVoiceService : Service() {
     private data class Announcement(
         val text: String,
         val voice: String,
+        val botId: String = "",
         val botName: String,
         val force: Boolean = false,
+        val foreground: Boolean = false,
         val enqueuedAtMs: Long = System.currentTimeMillis(),
     )
 
@@ -81,6 +83,17 @@ class BackgroundVoiceService : Service() {
         if (action == ACTION_STOP_DEMO) {
             stopDemoLoopInternal()
             if (queue.isEmpty() && !workerRunning.get()) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
+
+        if (action == ACTION_STOP_ALL) {
+            queue.clear()
+            stopDemoLoopInternal()
+            TwaPostMessageBridge.sendTtsState(speaking = false)
+            if (!workerRunning.get()) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -123,13 +136,24 @@ class BackgroundVoiceService : Service() {
         } else {
             val text = intent?.getStringExtra(EXTRA_TEXT)?.trim().orEmpty()
             val voice = intent?.getStringExtra(EXTRA_VOICE)?.trim().orEmpty()
+            val botId = intent?.getStringExtra(EXTRA_BOT_ID)?.trim().orEmpty()
             val botName = intent?.getStringExtra(EXTRA_BOT_NAME)?.trim().orEmpty()
-            val forceSpeak = intent?.getBooleanExtra(EXTRA_FORCE, false) ?: false
+            val isForeground = action == ACTION_SPEAK_FOREGROUND
+            val forceSpeak = isForeground || (intent?.getBooleanExtra(EXTRA_FORCE, false) ?: false)
             if (text.isNotEmpty()) {
                 while (queue.size >= MAX_QUEUE_SIZE) {
                     queue.poll()
                 }
-                queue.offer(Announcement(text = text, voice = voice, botName = botName, force = forceSpeak))
+                queue.offer(
+                    Announcement(
+                        text = text,
+                        voice = voice,
+                        botId = botId,
+                        botName = botName,
+                        force = forceSpeak,
+                        foreground = isForeground,
+                    ),
+                )
             }
         }
 
@@ -289,6 +313,9 @@ class BackgroundVoiceService : Service() {
             Log.d(TAG, "audio focus not granted ($focusResult); skipping announcement")
             return
         }
+        if (item.foreground) {
+            TwaPostMessageBridge.sendTtsState(speaking = true, botId = item.botId, text = item.text)
+        }
         try {
             val spokeRemote = tryPlayPhononStream(item, attrs, isDemo)
             if (!spokeRemote && (!isDemo || demoRunning.get())) {
@@ -302,6 +329,9 @@ class BackgroundVoiceService : Service() {
                 speakLocalTts(fallbackText, attrs)
             }
         } finally {
+            if (item.foreground && queue.isEmpty()) {
+                TwaPostMessageBridge.sendTtsState(speaking = false, botId = item.botId)
+            }
             am.abandonAudioFocusRequest(focusReq)
         }
     }
@@ -507,9 +537,12 @@ class BackgroundVoiceService : Service() {
 
         private const val ACTION_START_DEMO = "tech.rymcg.ratchet.action.START_VOICE_DEMO"
         private const val ACTION_STOP_DEMO = "tech.rymcg.ratchet.action.STOP_VOICE_DEMO"
+        private const val ACTION_SPEAK_FOREGROUND = "tech.rymcg.ratchet.action.SPEAK_FOREGROUND"
+        private const val ACTION_STOP_ALL = "tech.rymcg.ratchet.action.STOP_ALL_VOICE"
 
         private const val EXTRA_TEXT = "tech.rymcg.ratchet.extra.VOICE_TEXT"
         private const val EXTRA_VOICE = "tech.rymcg.ratchet.extra.VOICE_NAME"
+        private const val EXTRA_BOT_ID = "tech.rymcg.ratchet.extra.VOICE_BOT_ID"
         private const val EXTRA_BOT_NAME = "tech.rymcg.ratchet.extra.VOICE_BOT_NAME"
         private const val EXTRA_FORCE = "tech.rymcg.ratchet.extra.VOICE_FORCE"
 
@@ -564,6 +597,41 @@ class BackgroundVoiceService : Service() {
             } catch (_: Exception) {
                 demoRunning.set(false)
                 notifyDemoState(false, "")
+            }
+        }
+
+        /** Speaks a live foreground TWA cue on the Assistant volume stream. */
+        fun speakForeground(
+            context: Context,
+            text: String,
+            voice: String,
+            botId: String,
+            botName: String,
+        ) {
+            if (text.isBlank()) return
+            val intent = Intent(context, BackgroundVoiceService::class.java).apply {
+                action = ACTION_SPEAK_FOREGROUND
+                putExtra(EXTRA_TEXT, text)
+                putExtra(EXTRA_VOICE, voice)
+                putExtra(EXTRA_BOT_ID, botId)
+                putExtra(EXTRA_BOT_NAME, botName)
+            }
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "could not start foreground Assistant TTS", e)
+            }
+        }
+
+        /** Aborts all queued and active TTS playback immediately (e.g. user started mic or tapped Stop). */
+        fun stopAll(context: Context) {
+            val intent = Intent(context, BackgroundVoiceService::class.java).apply {
+                action = ACTION_STOP_ALL
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+                // service not running
             }
         }
 

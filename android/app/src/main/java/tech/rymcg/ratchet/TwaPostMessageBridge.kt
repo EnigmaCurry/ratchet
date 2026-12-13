@@ -84,6 +84,25 @@ object TwaPostMessageBridge {
 
     fun sendPttCancel(): Boolean = postJson("""{"type":"ptt-cancel"}""")
 
+    fun sendTtsState(speaking: Boolean, botId: String = "", text: String = ""): Boolean {
+        val json = JSONObject()
+            .put("type", "tts-state")
+            .put("speaking", speaking)
+            .put("botId", botId)
+            .put("text", text)
+            .toString()
+        return postJson(json)
+    }
+
+    private fun bridgeReadyJson(): String {
+        val ctx = appContext
+        val nativeTts = ctx != null && PushStore.isPaired(ctx)
+        return JSONObject()
+            .put("type", "bridge-ready")
+            .put("nativeTts", nativeTts)
+            .toString()
+    }
+
     /**
      * Launches [url] in the verified TWA (or falls back to Custom Tabs / browser
      * if no TWA provider is installed) and invokes [onLaunched] once started.
@@ -183,7 +202,7 @@ object TwaPostMessageBridge {
                     } else if (channelReady && wasDocNav) {
                         // Verify existing channel is still alive after a real document reload;
                         // only re-request if postMessage reports the port actually closed.
-                        if (!postJson("""{"type":"bridge-ready"}""")) {
+                        if (!postJson(bridgeReadyJson())) {
                             channelReady = false
                             channelRequested = false
                             requestChannel()
@@ -194,6 +213,9 @@ object TwaPostMessageBridge {
                     twaVisible = true
                     if (!channelReady && !channelRequested && relationshipValidated) {
                         requestChannel()
+                    } else if (channelReady) {
+                        // Refresh capabilities (e.g. nativeTts after pairing).
+                        postJson(bridgeReadyJson())
                     }
                 }
                 TAB_HIDDEN -> {
@@ -211,7 +233,7 @@ object TwaPostMessageBridge {
             channelRequested = false
             channelAttempts = 0
             // First postMessage delivers the MessagePort to the page's window `message` listener.
-            postJson("""{"type":"bridge-ready"}""")
+            postJson(bridgeReadyJson())
         }
 
         override fun onPostMessage(message: String, extras: Bundle?) {
@@ -219,6 +241,23 @@ object TwaPostMessageBridge {
                 val obj = JSONObject(message)
                 when (obj.optString("type")) {
                     "ptt-arm" -> setArmed(obj.optBoolean("armed", false))
+                    "tts-speak" -> {
+                        val ctx = appContext ?: return
+                        val text = obj.optString("text").trim()
+                        if (text.isNotEmpty()) {
+                            BackgroundVoiceService.speakForeground(
+                                context = ctx,
+                                text = text,
+                                voice = obj.optString("voice").trim(),
+                                botId = obj.optString("botId").trim(),
+                                botName = obj.optString("botName").trim(),
+                            )
+                        }
+                    }
+                    "tts-stop" -> {
+                        val ctx = appContext ?: return
+                        BackgroundVoiceService.stopAll(ctx)
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "ignoring malformed web message: $message", e)

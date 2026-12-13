@@ -2529,6 +2529,11 @@ function sampleSpeech() {
     queueDepth: ttsPlayer.queue.length,
     analyserDead: false,
   };
+  if (ttsPlayer.nativeSpeaking) {
+    sp.hasActiveAudio = true;
+    sp.analyserDead = true;
+    return sp;
+  }
   if (ttsPlayer.activeSources.size > 0 && ttsPlayer.analyser && ttsPlayer.analyserTimeBuf && ttsPlayer.analyserFreqBuf) {
     const an = ttsPlayer.analyser;
     const timeBuf = ttsPlayer.analyserTimeBuf;
@@ -2792,9 +2797,13 @@ function stopTtsPlayback(opts = {}) {
     clearAvatarTvPopTimer();
     avatarTvPopped = false;
   }
+  if (ttsPlayer.nativeSpeaking || (twaMessagePort && twaNativeTtsAvailable)) {
+    stopTwaNativeTts();
+  }
   notifyTtsUnlocked();
   ttsPlayer.current = null;
   ttsPlayer.speaking = false;
+  ttsPlayer.nativeSpeaking = false;
   ttsPlayer.currentLabel = "";
   ttsPlayer.currentSummary = "";
   updateTtsSpeakingPill();
@@ -2831,7 +2840,7 @@ function enqueueTtsCue(bot, payload) {
   }
   const now = Date.now();
   const eventTs = parseTtsPayloadTs(payload) || now;
-  ttsPlayer.queue.push({
+  const item = {
     kind: "direct",
     botId: bot.id,
     podId: bot.pod_id,
@@ -2845,7 +2854,15 @@ function enqueueTtsCue(bot, payload) {
     eventTs,
     headId: normalizeAvatarHead(bot.avatar_head),
     avatarConfig: bot.avatar_config || "",
-  });
+  };
+  // Inside the verified Android TWA, route live foreground TTS through native
+  // Kotlin (BackgroundVoiceService) so it plays on Android's dedicated
+  // Assistant volume stream rather than Chromium WebAudio's Media stream.
+  if (useTwaNativeTts()) {
+    if (document.hidden) return; // Background pushes already speak via RatchetPushReceiver.
+    if (sendTwaNativeTts(item)) return;
+  }
+  ttsPlayer.queue.push(item);
   ttsPump();
 }
 
@@ -2856,23 +2873,25 @@ function playTtsCustomText(text, voice, opts = {}) {
   const label = (sel && (sel.display_name || sel.name)) || "Ratchet";
   claimPrimaryAudioTab("preview");
   stopTtsPlayback({ clearQueue: true });
+  const item = {
+    kind: "preview",
+    botId: (sel && sel.id) || "",
+    podId: (sel && sel.pod_id) || "",
+    botName: label,
+    label,
+    seq: 0,
+    voice: voice === "default" || !voice ? "" : voice,
+    text: clean,
+    summary: clean,
+    skipPronunciations: Boolean(opts.skipPronunciations),
+    headId: normalizeAvatarHead(sel && sel.avatar_head),
+    avatarConfig: (sel && sel.avatar_config) || state.previewAvatarConfig || "",
+  };
+  if (!opts.skipPronunciations && useTwaNativeTts() && sendTwaNativeTts(item)) {
+    return;
+  }
   unlockTtsAudioContext();
-  ttsPlayer.queue = [
-    {
-      kind: "preview",
-      botId: "",
-      podId: "",
-      botName: label,
-      label,
-      seq: 0,
-      voice: voice === "default" || !voice ? "" : voice,
-      text: clean,
-      summary: clean,
-      skipPronunciations: Boolean(opts.skipPronunciations),
-      headId: normalizeAvatarHead(sel && sel.avatar_head),
-      avatarConfig: (sel && sel.avatar_config) || state.previewAvatarConfig || "",
-    },
-  ];
+  ttsPlayer.queue = [item];
   ttsPump();
 }
 
@@ -2880,21 +2899,24 @@ function playTtsPreview(voice, displayName, headId, avatarConfig) {
   const label = displayName || "Ratchet";
   claimPrimaryAudioTab("preview");
   stopTtsPlayback({ clearQueue: true });
+  const item = {
+    kind: "preview",
+    botId: "",
+    podId: "",
+    botName: label,
+    label,
+    seq: 0,
+    voice: voice === "default" || !voice ? "" : voice,
+    text: `Hello! I am ${label}, ready to give you brief spoken updates.`,
+    summary: `Hello! I am ${label}, ready to give you brief spoken updates.`,
+    headId: normalizeAvatarHead(headId),
+    avatarConfig: avatarConfig || state.previewAvatarConfig || "",
+  };
+  if (useTwaNativeTts() && sendTwaNativeTts(item)) {
+    return;
+  }
   unlockTtsAudioContext();
-  ttsPlayer.queue = [
-    {
-      kind: "preview",
-      botId: "",
-      podId: "",
-      botName: label,
-      label,
-      seq: 0,
-      voice: voice === "default" || !voice ? "" : voice,
-      text: `Hello! I am ${label}, ready to give you brief spoken updates.`,
-      headId: normalizeAvatarHead(headId),
-      avatarConfig: avatarConfig || state.previewAvatarConfig || "",
-    },
-  ];
+  ttsPlayer.queue = [item];
   ttsPump();
 }
 
@@ -5176,6 +5198,76 @@ let pttVolumeHeld = false;
 let pttMicHeld = false;
 let suppressMicClickUntil = 0;
 let twaMessagePort = null;
+let twaNativeTtsAvailable = false;
+let twaNativeLastMeta = null;
+const twaNativeMetaByBot = new Map();
+
+function useTwaNativeTts() {
+  return Boolean(twaMessagePort && twaNativeTtsAvailable);
+}
+
+function sendTwaNativeTts(item) {
+  if (!useTwaNativeTts() || !item || !item.text) return false;
+  twaNativeLastMeta = item;
+  if (item.botId) twaNativeMetaByBot.set(item.botId, item);
+  try {
+    twaMessagePort.postMessage(
+      JSON.stringify({
+        type: "tts-speak",
+        text: item.text,
+        voice: item.voice || "",
+        botId: item.botId || "",
+        botName: item.botName || item.label || "",
+      }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function stopTwaNativeTts() {
+  if (!twaMessagePort) return;
+  try {
+    twaMessagePort.postMessage(JSON.stringify({ type: "tts-stop" }));
+  } catch {
+    /* ignore detached port */
+  }
+}
+
+function handleTwaNativeTtsState(msg) {
+  const speaking = Boolean(msg && msg.speaking);
+  const botId = String((msg && msg.botId) || "");
+  const text = String((msg && msg.text) || "");
+  if (speaking) {
+    const bot = botId ? findBot(botId) : null;
+    const cached = (botId && twaNativeMetaByBot.get(botId)) || twaNativeLastMeta;
+    const item = {
+      kind: (cached && cached.kind) || "direct",
+      botId: (bot && bot.id) || botId || (cached && cached.botId) || "",
+      podId: (bot && bot.pod_id) || (cached && cached.podId) || "",
+      botName: (bot && (bot.display_name || bot.name)) || (cached && cached.botName) || "Ratchet",
+      summary: text || (cached && cached.summary) || "",
+      text: text || (cached && cached.text) || "",
+      headId: bot ? normalizeAvatarHead(bot.avatar_head) : (cached && cached.headId) || "",
+      avatarConfig: (bot && bot.avatar_config) || (cached && cached.avatarConfig) || "",
+    };
+    ttsPlayer.current = item;
+    ttsPlayer.speaking = true;
+    ttsPlayer.nativeSpeaking = true;
+    ttsPlayer.currentLabel = item.botName;
+    ttsPlayer.currentSummary = item.summary;
+    ttsPlayer.speakingSince = Date.now();
+    updateTtsSpeakingPill();
+  } else if (ttsPlayer.nativeSpeaking) {
+    ttsPlayer.current = null;
+    ttsPlayer.speaking = false;
+    ttsPlayer.nativeSpeaking = false;
+    ttsPlayer.currentLabel = "";
+    ttsPlayer.currentSummary = "";
+    updateTtsSpeakingPill();
+  }
+}
 
 function syncTwaPttArm() {
   if (!twaMessagePort) return;
@@ -5200,7 +5292,12 @@ function handleTwaBridgeMessage(raw) {
   }
   if (!msg || typeof msg.type !== "string") return;
   if (msg.type === "bridge-ready") {
+    twaNativeTtsAvailable = Boolean(msg.nativeTts);
     syncTwaPttArm();
+    return;
+  }
+  if (msg.type === "tts-state") {
+    handleTwaNativeTtsState(msg);
     return;
   }
   if (msg.type === "ptt-start") {
@@ -5238,6 +5335,7 @@ function setupTwaPttBridge() {
     twaMessagePort = port;
     port.onmessage = (portEvent) => handleTwaBridgeMessage(portEvent.data);
     if (typeof port.start === "function") port.start();
+    if (event.data) handleTwaBridgeMessage(event.data);
     syncTwaPttArm();
   });
 }
