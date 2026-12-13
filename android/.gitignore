@@ -17,5 +17,6 @@ captures/
 .externalNativeBuild/
 .cxx/
 
-# OS noise
+# OS / Direnv noise
+.direnv/
 .DS_Store

@@ -13,6 +13,21 @@ to the rest of the monorepo is the hostname (`RATCHET_HOST`) baked into the APK.
 
 ## Prerequisites
 
+### Nix (`nix develop`, recommended on NixOS / Linux / macOS)
+
+A self-contained Nix flake in `android/flake.nix` provides JDK 17, Android SDK
+(API 35 + build-tools 35.0.0 / 34.0.0 + `adb`), `just`, and the NixOS `aapt2`
+Gradle override automatically:
+
+```bash
+cd android
+nix develop
+./gradlew test
+./gradlew assembleDebug
+```
+
+### Manual setup
+
 * JDK 17 (or newer)
 * Android SDK with **compileSdk 35** (Android Studio, or `ANDROID_HOME`/`local.properties`)
 * A device/emulator running **Android 8.0 (API 26)** or newer
