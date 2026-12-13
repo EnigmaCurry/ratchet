@@ -17931,7 +17931,22 @@ async function init() {
     if (!id) return;
     const pod = findPodForBot(id);
     if (pod && !isPodLocked(pod)) {
-      if (state.selectedBotId !== id) selectBot(id);
+      if (state.selectedBotId !== id) {
+        selectBot(id);
+      } else {
+        scrollToLatest();
+        markBotRead(id);
+      }
+      closeModal();
+      closeUserMenu();
+      closePaneMenu();
+      closeComposerMenus();
+      if (isMobileDrawerViewport() && !sidebarCollapsed()) {
+        setSidebarCollapsed(true);
+      }
+      if (state.mobileActivePane !== "chat") {
+        setMobileActivePane("chat");
+      }
       return;
     }
     const lockedPods = state.pods.filter((p) => isPodLocked(p));

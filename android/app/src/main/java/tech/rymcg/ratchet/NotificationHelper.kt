@@ -59,7 +59,7 @@ object NotificationHelper {
         val intent = Intent(context, RatchetTwaActivity::class.java).apply {
             action = Intent.ACTION_VIEW
             data = Uri.parse(deepUrl)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         val contentIntent = PendingIntent.getActivity(
             context,

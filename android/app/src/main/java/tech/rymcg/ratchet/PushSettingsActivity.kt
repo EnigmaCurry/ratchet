@@ -49,7 +49,7 @@ class PushSettingsActivity : AppCompatActivity() {
                 Intent(this, RatchetTwaActivity::class.java).apply {
                     action = Intent.ACTION_VIEW
                     data = Uri.parse("$normalized/")
-                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 },
             )
             finish()

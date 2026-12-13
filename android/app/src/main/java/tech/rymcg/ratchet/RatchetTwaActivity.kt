@@ -1,6 +1,5 @@
 package tech.rymcg.ratchet
 
-import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import com.google.androidbrowserhelper.trusted.LauncherActivity
@@ -17,12 +16,6 @@ class RatchetTwaActivity : LauncherActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        onAppOpened()
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
         onAppOpened()
     }
 

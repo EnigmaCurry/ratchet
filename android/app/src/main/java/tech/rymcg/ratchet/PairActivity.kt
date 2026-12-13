@@ -67,13 +67,24 @@ class PairActivity : AppCompatActivity() {
             return
         }
 
-        requestNotificationPermissionIfNeeded()
-
         PushStore.setPendingOrigin(this, normalizedOrigin)
         PushStore.setPendingPairCode(this, code)
         PushStore.setPendingLabel(this, label)
 
-        startDistributorFlow()
+        if (!requestNotificationPermissionIfNeeded()) {
+            startDistributorFlow()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_NOTIFICATIONS) {
+            startDistributorFlow()
+        }
     }
 
     override fun onResume() {
@@ -86,7 +97,7 @@ class PairActivity : AppCompatActivity() {
         receiverRegistered = true
 
         // Registration may have completed while we were paused/backgrounded.
-        if (PushStore.isPaired(this)) onPaired()
+        if (PushStore.getPendingPairCode(this) == null && PushStore.isPaired(this)) onPaired()
     }
 
     override fun onPause() {
@@ -152,7 +163,8 @@ class PairActivity : AppCompatActivity() {
         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
+    /** Returns true if a runtime permission dialog was launched and we should wait for its result. */
+    private fun requestNotificationPermissionIfNeeded(): Boolean {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -162,7 +174,9 @@ class PairActivity : AppCompatActivity() {
                 arrayOf(Manifest.permission.POST_NOTIFICATIONS),
                 REQ_NOTIFICATIONS,
             )
+            return true
         }
+        return false
     }
 
     private fun onPaired() {
@@ -180,7 +194,7 @@ class PairActivity : AppCompatActivity() {
         val intent = Intent(this, RatchetTwaActivity::class.java).apply {
             action = Intent.ACTION_VIEW
             data = Uri.parse("$origin/")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(intent)
     }

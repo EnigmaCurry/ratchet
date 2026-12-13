@@ -23,7 +23,7 @@ class EntryActivity : AppCompatActivity() {
             Intent(this, RatchetTwaActivity::class.java).apply {
                 action = Intent.ACTION_VIEW
                 data = Uri.parse("$origin/")
-                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         } else {
             Intent(this, PushSettingsActivity::class.java)

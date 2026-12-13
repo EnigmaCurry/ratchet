@@ -48,7 +48,6 @@
         <activity
             android:name=".RatchetTwaActivity"
             android:exported="false"
-            android:launchMode="singleTask"
             android:theme="@style/Theme.Ratchet.Launcher">
             <meta-data
                 android:name="android.support.customtabs.trusted.STATUS_BAR_COLOR"
