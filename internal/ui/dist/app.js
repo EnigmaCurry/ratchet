@@ -4035,10 +4035,28 @@ function emptyState() {
   return `<div class="empty"><div class="big">▸_</div><div>Select a bot, or create a Pod and a bot to get started.</div></div>`;
 }
 
+let turnNavScrollHideTimer = null;
+
+function bumpTurnNavScrollActive() {
+  const stage = $("#main .thread-stage");
+  if (!stage) return;
+  stage.classList.add("turn-nav-active");
+  if (turnNavScrollHideTimer) clearTimeout(turnNavScrollHideTimer);
+  turnNavScrollHideTimer = setTimeout(() => {
+    turnNavScrollHideTimer = null;
+    const curStage = $("#main .thread-stage");
+    if (curStage) curStage.classList.remove("turn-nav-active");
+  }, 1000);
+}
+
 // Mount the full thread skeleton with stable regions. Called only when the
 // selected bot changes (or on the very first selection) so the composer
 // textarea is never torn down while the user is typing.
 function mountThread(bot, pod, opts = {}) {
+  if (turnNavScrollHideTimer) {
+    clearTimeout(turnNavScrollHideTimer);
+    turnNavScrollHideTimer = null;
+  }
   $("#main").innerHTML = `
     <div class="thread">
       <div id="thread-banner-slot"></div>
@@ -4061,13 +4079,28 @@ function mountThread(bot, pod, opts = {}) {
   mountComposer(bot);
   const scrollEl = $("#thread-scroll");
   if (scrollEl) {
+    let lastScrollTop = scrollEl.scrollTop;
+    let userScrolled = false;
     scrollEl.addEventListener("scroll", () => {
       if (isNearBottom(scrollEl)) showLatestPill(false);
       scheduleUpdateTurnNav();
+      if (userScrolled && Math.abs(scrollEl.scrollTop - lastScrollTop) > 1) {
+        bumpTurnNavScrollActive();
+      }
+      lastScrollTop = scrollEl.scrollTop;
     });
-    scrollEl.addEventListener("wheel", clearTurnJumpPending, { passive: true });
-    scrollEl.addEventListener("touchstart", clearTurnJumpPending, { passive: true });
-    scrollEl.addEventListener("keydown", clearTurnJumpPending);
+    scrollEl.addEventListener("wheel", () => {
+      userScrolled = true;
+      clearTurnJumpPending();
+    }, { passive: true });
+    scrollEl.addEventListener("touchstart", () => {
+      userScrolled = true;
+      clearTurnJumpPending();
+    }, { passive: true });
+    scrollEl.addEventListener("keydown", () => {
+      userScrolled = true;
+      clearTurnJumpPending();
+    });
     if (turnNavObserver) turnNavObserver.disconnect();
     turnNavObserver = new ResizeObserver(() => scheduleUpdateTurnNav());
     turnNavObserver.observe(scrollEl);
@@ -4238,6 +4271,7 @@ function lastThreadElapsedAgo(targets) {
 function jumpUserTurn(dir) {
   const scrollEl = $("#thread-scroll");
   if (!scrollEl) return;
+  bumpTurnNavScrollActive();
   const targets = computeTurnTargets(scrollEl);
   if (!targets.length) return;
   const totalTurns = targets[0].totalTurns || targets.length;

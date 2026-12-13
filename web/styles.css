@@ -4188,9 +4188,30 @@ body.ws-narrow .ws-close-wide { display: none; }
     gap: 4px;
   }
   .draw-divider { display: none; }
-  .thread-scroll { padding: 14px 38px 20px 14px; }
-  .turn-nav-btn { width: 24px; height: 24px; right: 10px; }
-  .turn-nav-hud { right: 40px; height: 24px; font-size: 10.5px; padding: 0 8px; }
+  /* Full-width chat log on phones: turn-nav arrows float translucently over
+     the text while scrolling and fade completely away 1s after scroll stops. */
+  .thread-scroll { padding: 12px 12px 18px 12px; }
+  .turn-nav-btn {
+    width: 30px;
+    height: 30px;
+    right: 10px;
+    background: rgba(16, 20, 29, 0.52);
+    border-color: rgba(139, 152, 171, 0.32);
+    opacity: 0;
+    pointer-events: none;
+    transform: scale(0.92);
+    transition: opacity 0.25s ease, transform 0.2s ease, background 0.15s, border-color 0.15s;
+  }
+  .thread-stage.turn-nav-active .turn-nav-btn {
+    opacity: 0.58;
+    pointer-events: auto;
+    transform: scale(1);
+  }
+  .thread-stage.turn-nav-active .turn-nav-btn:hover,
+  .thread-stage.turn-nav-active .turn-nav-btn:active {
+    opacity: 0.92;
+  }
+  .turn-nav-hud { right: 46px; height: 26px; font-size: 10.5px; padding: 0 8px; }
   /* Two-row phone composer: full-width input above a compact button row. */
   .composer {
     padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
