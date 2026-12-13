@@ -32,3 +32,5 @@ web UI, Android TWA wrapper). See `README.md` for an overview and
 - **No co-author or attribution trailers.** Do not add `Co-Authored-By:`,
   "Generated with" lines, or similar to commit messages or PR descriptions.
 - One logical change per commit.
+- **Always push after committing to `master`:** `git push origin master`
+  right after each commit on `master`, without asking.
