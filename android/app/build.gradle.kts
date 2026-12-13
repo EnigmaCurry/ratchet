@@ -75,13 +75,15 @@ android {
         // Digital Asset Links statements consumed by Chrome for fullscreen TWA
         // verification on any build-time-declared hosts (empty JSON array for
         // universal APKs, which still work in Chrome Custom Tabs for any host).
+        // NOTE: Android's aapt2 strips unescaped double quotes inside XML
+        // <string> resources, so every JSON quote MUST be backslash-escaped
+        // (`\"`) in gradleResValues.xml to produce valid JSON at runtime.
         val statementsJson = trustedHosts.joinToString(
             prefix = "[",
             postfix = "]",
             separator = ",",
         ) { host ->
-            "{\"relation\":[\"delegate_permission/common.handle_all_urls\"]," +
-                "\"target\":{\"namespace\":\"web\",\"site\":\"https://$host\"}}"
+            """{\"relation\":[\"delegate_permission/common.handle_all_urls\"],\"target\":{\"namespace\":\"web\",\"site\":\"https://$host\"}}"""
         }
         resValue("string", "asset_statements", statementsJson)
 

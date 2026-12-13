@@ -163,7 +163,7 @@ devices: _check-adb
 
 # Stream Ratchet-related Android logcat output from the connected adb device
 logs: _check-adb
-    adb logcat -s RatchetPushReceiver:V PushBackstopWorker:V PairActivity:V RatchetTwaActivity:V PushApiClient:V PushStore:V AndroidRuntime:E
+    adb logcat -s RatchetPushReceiver:V PushBackstopWorker:V PairActivity:V RatchetTwaActivity:V PushApiClient:V PushStore:V OriginVerifier:V AndroidRuntime:E
 
 # Clean Gradle build outputs
 clean: _check-env
