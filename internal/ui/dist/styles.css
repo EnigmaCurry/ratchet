@@ -1084,6 +1084,9 @@ body.ws-resizing .ws-tree-resizer { background: rgba(79, 156, 249, 0.38); }
   bottom: 14px;
   left: 50%;
   transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   padding: 6px 14px;
   border-radius: 999px;
   border: 1px solid var(--accent-soft);
@@ -1096,6 +1099,18 @@ body.ws-resizing .ws-tree-resizer { background: rgba(79, 156, 249, 0.38); }
   z-index: 5;
 }
 .latest-pill:hover { background: var(--border-strong); }
+.latest-pill.is-loading {
+  border-color: var(--border-strong);
+  color: var(--text-dim);
+  cursor: default;
+  pointer-events: none;
+}
+.latest-pill .spinner {
+  width: 12px;
+  height: 12px;
+  border-width: 2px;
+  vertical-align: 0;
+}
 .latest-pill[hidden] { display: none; }
 
 .turn-nav-btn {

@@ -154,6 +154,7 @@ const state = {
   botStates: new Map(), // botId -> {state, current_activity, seq}
   sse: "connecting", // connecting | open | closed
   sseClientId: "", // client_id assigned by the server on the SSE "connected" event (presence heartbeat)
+  syncingOnResume: false, // true while proactively refreshing state after wake / notification deep link
   streams: new Map(), // botId -> {botId, content, reasoning, seq, hydrated, pendingDeltas} live assistant replies
   closedPods: new Set(),
   logs: [],
@@ -4147,18 +4148,45 @@ function updateThreadBanner(bot, pod) {
 function isNearBottom(el) {
   return el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
 }
+function isThreadSyncing() {
+  if (state.syncingOnResume) return true;
+  if (state.sse === "connecting") return true;
+  if (state.selectedBotId) {
+    const thread = state.threads.get(state.selectedBotId);
+    if (thread && thread.loading && !thread.loadingOlder) return true;
+  }
+  return false;
+}
 function showLatestPill(show) {
   const pill = $("#latest-pill");
   if (pill) pill.hidden = !show;
 }
 function syncLatestPill(el) {
+  const pill = $("#latest-pill");
+  if (!pill) return;
   const scrollEl = el || $("#thread-scroll");
   if (!scrollEl || scrollEl.querySelector(".thread-locked-screen")) {
-    showLatestPill(false);
+    pill.hidden = true;
     return;
   }
+  if (isThreadSyncing()) {
+    if (pill.dataset.mode !== "loading") {
+      pill.dataset.mode = "loading";
+      pill.classList.add("is-loading");
+      pill.disabled = true;
+      pill.innerHTML = `<span class="spinner" aria-hidden="true"></span><span>Loading…</span>`;
+    }
+    pill.hidden = false;
+    return;
+  }
+  if (pill.dataset.mode !== "latest") {
+    pill.dataset.mode = "latest";
+    pill.classList.remove("is-loading");
+    pill.disabled = false;
+    pill.textContent = "↓ Latest";
+  }
   const scrollable = scrollEl.scrollHeight - scrollEl.clientHeight > 48;
-  showLatestPill(scrollable && !isNearBottom(scrollEl));
+  pill.hidden = !(scrollable && !isNearBottom(scrollEl));
 }
 function scrollToLatest() {
   const el = $("#thread-scroll");
@@ -11483,7 +11511,14 @@ async function loadThread(botId, opts = {}) {
   const thread = getThread(botId);
   if (thread.loading) return;
   thread.loading = true;
-  if (state.selectedBotId === botId) renderMain({ scroll: opts.older ? "keep" : "bottom" });
+  thread.loadingOlder = Boolean(opts.older);
+  if (state.selectedBotId === botId) {
+    if (opts.older || !thread.loaded) {
+      renderMain({ scroll: opts.older ? "keep" : "bottom" });
+    } else {
+      syncLatestPill();
+    }
+  }
   try {
     const beforeSeq = opts.older ? thread.beforeSeq : 0;
     const res = await api(`/api/bots/${botId}/messages?before_seq=${encodeURIComponent(beforeSeq)}&limit=100`);
@@ -11556,9 +11591,31 @@ async function loadThread(botId, opts = {}) {
     toast(e.message, "error");
   } finally {
     thread.loading = false;
+    thread.loadingOlder = false;
   }
   if (state.selectedBotId === botId) renderMain({ scroll: opts.older ? "keep" : "bottom" });
   renderSidebar();
+}
+
+let resumeSyncPromise = null;
+function syncOnResume() {
+  state.syncingOnResume = true;
+  syncLatestPill();
+  if (resumeSyncPromise) return resumeSyncPromise;
+  resumeSyncPromise = (async () => {
+    try {
+      const targetBefore = state.selectedBotId;
+      await refreshPods();
+      if (state.selectedBotId && state.selectedBotId !== targetBefore) {
+        await loadThread(state.selectedBotId);
+      }
+    } finally {
+      resumeSyncPromise = null;
+      state.syncingOnResume = false;
+      syncLatestPill();
+    }
+  })();
+  return resumeSyncPromise;
 }
 
 function captureComposerDraft() {
@@ -16014,19 +16071,23 @@ function connectSSE() {
   const es = new EventSource("/api/events");
   state.sse = "connecting";
   renderHeader();
+  syncLatestPill();
   es.onopen = () => {
     const wasClosed = state.sse === "closed";
     state.sse = "open";
     renderHeader();
     if (wasClosed) {
-      refreshPods();
+      syncOnResume();
       refreshLogs();
+    } else {
+      syncLatestPill();
     }
   };
   es.onerror = () => {
     if (state.sse !== "closed") {
       state.sse = "closed";
       renderHeader();
+      syncLatestPill();
     }
   };
   const onData = (data) => handleSSEEvent(data);
@@ -18043,20 +18104,30 @@ async function init() {
   configureMermaid();
   initPrimaryAudioCoordinator();
 
-  // Clear unread for the selected bot when the tab becomes visible again, and
-  // report focused-tab presence so the server can suppress duplicate pushes.
+  // Clear unread for the selected bot when the tab becomes visible again,
+  // proactively refresh stale state after backgrounding (e.g. Android TWA wake),
+  // and report focused-tab presence so the server can suppress duplicate pushes.
+  let lastHiddenAt = 0;
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
+      const hiddenMs = lastHiddenAt > 0 ? Date.now() - lastHiddenAt : 0;
+      lastHiddenAt = 0;
       syncAutoLockWarnings();
       if (state.selectedBotId) {
         const pod = selectedPod();
         if (pod && !isPodLocked(pod)) markBotRead(state.selectedBotId);
       }
-    } else if (pttVolumeHeld || pttMicHeld) {
-      pttVolumeHeld = false;
-      pttMicHeld = false;
-      if (voice.ptt && (voice.state === "recording" || voice.state === "requesting")) {
-        finishVoice(voice.state === "recording");
+      if (hiddenMs >= 2000 || state.sse !== "open") {
+        syncOnResume();
+      }
+    } else {
+      lastHiddenAt = Date.now();
+      if (pttVolumeHeld || pttMicHeld) {
+        pttVolumeHeld = false;
+        pttMicHeld = false;
+        if (voice.ptt && (voice.state === "recording" || voice.state === "requesting")) {
+          finishVoice(voice.state === "recording");
+        }
       }
     }
     syncTwaPttArm();
@@ -18088,6 +18159,7 @@ async function init() {
       if (state.mobileActivePane !== "chat") {
         setMobileActivePane("chat");
       }
+      syncOnResume();
       return;
     }
     const lockedPods = state.pods.filter((p) => isPodLocked(p));
