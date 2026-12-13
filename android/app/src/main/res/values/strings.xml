@@ -58,6 +58,9 @@
     <string name="settings_bg_voice_demo_start">Start Voice Demo (Loop)</string>
     <string name="settings_bg_voice_demo_stop">Stop Voice Demo</string>
     <string name="settings_bg_voice_demo_hint">Speaking on Assistant stream — press Volume Up/Down now to set voice volume.</string>
+    <string name="settings_battery_btn">Open App Battery Settings</string>
+    <string name="settings_battery_unrestricted">Battery: Unrestricted (background voice + music ducking enabled)</string>
+    <string name="settings_battery_restricted">Battery: Optimized (tap below → App battery usage → Unrestricted for reliable locked-screen voice &amp; music ducking)</string>
 
     <!-- Accessibility service (hardware Volume PTT) -->
     <string name="volume_ptt_service_label">Ratchet Volume Push-to-Talk</string>

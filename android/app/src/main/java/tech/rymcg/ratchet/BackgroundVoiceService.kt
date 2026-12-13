@@ -310,10 +310,9 @@ class BackgroundVoiceService : Service() {
             .setOnAudioFocusChangeListener { /* short transient announcement */ }
             .build()
 
-        val focusResult = am.requestAudioFocus(focusReq)
-        if (focusResult != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            Log.d(TAG, "audio focus not granted ($focusResult); skipping announcement")
-            return
+        val focusGranted = am.requestAudioFocus(focusReq) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        if (!focusGranted) {
+            Log.d(TAG, "audio focus not granted; continuing Assistant playback without ducking")
         }
         if (item.foreground) {
             TwaPostMessageBridge.sendTtsState(speaking = true, botId = item.botId, text = item.text)
@@ -334,7 +333,9 @@ class BackgroundVoiceService : Service() {
             if (item.foreground && queue.isEmpty()) {
                 TwaPostMessageBridge.sendTtsState(speaking = false, botId = item.botId)
             }
-            am.abandonAudioFocusRequest(focusReq)
+            if (focusGranted) {
+                am.abandonAudioFocusRequest(focusReq)
+            }
         }
     }
 
@@ -727,7 +728,11 @@ class BackgroundVoiceService : Service() {
                 .setAcceptsDelayedFocusGain(false)
                 .setOnAudioFocusChangeListener { }
                 .build()
-            if (am.requestAudioFocus(focusReq) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return
+            // On Android 15, AudioHardening ignores background requestAudioFocus
+            // when the app isn't in a foreground service, but AudioTrack itself
+            // still plays cleanly on USAGE_ASSISTANT. Treat audio focus as
+            // best-effort ducking rather than a hard gate.
+            val focusGranted = am.requestAudioFocus(focusReq) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             try {
                 val spokeRemote = tryStreamPhononOnce(context, text, voice, attrs)
                 if (!spokeRemote) {
@@ -739,7 +744,9 @@ class BackgroundVoiceService : Service() {
                     speakLocalTtsOnce(context, fallbackText, attrs)
                 }
             } finally {
-                am.abandonAudioFocusRequest(focusReq)
+                if (focusGranted) {
+                    am.abandonAudioFocusRequest(focusReq)
+                }
             }
         }
 

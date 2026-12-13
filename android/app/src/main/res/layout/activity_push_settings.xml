@@ -162,6 +162,21 @@
             android:lineSpacingExtra="4dp"
             android:visibility="gone" />
 
+        <TextView
+            android:id="@+id/settings_battery_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:textAppearance="?attr/textAppearanceBody2"
+            android:lineSpacingExtra="4dp" />
+
+        <Button
+            android:id="@+id/settings_battery_open"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/settings_battery_btn" />
+
     </LinearLayout>
 
 </ScrollView>

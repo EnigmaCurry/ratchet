@@ -1,8 +1,10 @@
 package tech.rymcg.ratchet
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
 import android.widget.Button
@@ -109,6 +111,14 @@ class PushSettingsActivity : AppCompatActivity() {
             }
         }
 
+        findViewById<Button>(R.id.settings_battery_open).setOnClickListener {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", packageName, null)
+                },
+            )
+        }
+
         refreshStatus(status, detail)
     }
 
@@ -161,6 +171,13 @@ class PushSettingsActivity : AppCompatActivity() {
             getString(R.string.settings_volume_ptt_enabled)
         } else {
             getString(R.string.settings_volume_ptt_disabled)
+        }
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val unrestricted = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        findViewById<TextView>(R.id.settings_battery_status).text = if (unrestricted) {
+            getString(R.string.settings_battery_unrestricted)
+        } else {
+            getString(R.string.settings_battery_restricted)
         }
 
         if (PushStore.isPaired(this)) {
