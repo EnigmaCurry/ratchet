@@ -84,9 +84,16 @@ class RatchetPushReceiver : MessagingReceiver() {
             Base64Url.decode(auth),
         )
         val payload = PushPayload.fromJson(String(plain, Charsets.UTF_8))
-        NotificationHelper.show(context, payload)
+        val speakingInBg = BackgroundVoiceService.enqueue(context, payload)
+        // Silence the Android notification chime whenever TTS will speak this
+        // message (either via BackgroundVoiceService or live in the visible TWA)
+        // so the chime never talks over the speech. Non-TTS bots keep their
+        // normal notification sound.
+        val speakingInWeb = TwaPostMessageBridge.isTwaVisible() &&
+            !payload.redacted &&
+            payload.spokenText.isNotBlank()
+        NotificationHelper.show(context, payload, silent = speakingInBg || speakingInWeb)
         PushStore.markEventSeen(context, payload.id, payload.ts)
-        BackgroundVoiceService.enqueue(context, payload)
     }
 
     private fun completeRegistration(

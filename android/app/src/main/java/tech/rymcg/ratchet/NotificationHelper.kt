@@ -45,7 +45,7 @@ object NotificationHelper {
         )
     }
 
-    fun show(context: Context, payload: PushPayload) {
+    fun show(context: Context, payload: PushPayload, silent: Boolean = false) {
         ensureChannels(context)
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
 
@@ -97,6 +97,7 @@ object NotificationHelper {
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
 
+        if (silent) builder.setSilent(true)
         if (groupKey != null) builder.setGroup(groupKey)
 
         nm.notify(payload.id.hashCode(), builder.build())
@@ -125,6 +126,7 @@ object NotificationHelper {
             .setStyle(NotificationCompat.InboxStyle().setSummaryText("$count"))
             .setGroup(groupKey)
             .setGroupSummary(true)
+            .setSilent(true)
             .setAutoCancel(true)
             .setContentIntent(contentIntent)
             .build()

@@ -364,21 +364,27 @@ class BackgroundVoiceService : Service() {
          * Enqueues a background spoken announcement if the notification is live
          * (not backlog flushed after reconnect) and the user's mode + device
          * state (headphones, DND, ringer, call, TWA visibility) allow speaking.
+         *
+         * @return true if background speech was started (so the caller can
+         *         post the tray notification silently instead of playing a
+         *         competing notification chime over the speech).
          */
-        fun enqueue(context: Context, payload: PushPayload) {
-            if (payload.redacted || payload.spokenText.isBlank()) return
-            if (isPayloadStale(payload.ts)) return
-            if (!shouldSpeakNow(context)) return
+        fun enqueue(context: Context, payload: PushPayload): Boolean {
+            if (payload.redacted || payload.spokenText.isBlank()) return false
+            if (isPayloadStale(payload.ts)) return false
+            if (!shouldSpeakNow(context)) return false
 
             val intent = Intent(context, BackgroundVoiceService::class.java).apply {
                 putExtra(EXTRA_TEXT, payload.spokenText)
                 putExtra(EXTRA_VOICE, payload.ttsVoice)
                 putExtra(EXTRA_BOT_NAME, payload.botName)
             }
-            try {
+            return try {
                 ContextCompat.startForegroundService(context, intent)
+                true
             } catch (e: Exception) {
                 Log.w(TAG, "could not start BackgroundVoiceService (check battery unrestricted)", e)
+                false
             }
         }
 
