@@ -153,6 +153,7 @@ const state = {
   threads: new Map(), // botId -> {messages, checkpoints, pausedEvents, beforeSeq, hasMore, loaded, loading}
   botStates: new Map(), // botId -> {state, current_activity, seq}
   sse: "connecting", // connecting | open | closed
+  sseClientId: "", // client_id assigned by the server on the SSE "connected" event (presence heartbeat)
   streams: new Map(), // botId -> {botId, content, reasoning, seq, hydrated, pendingDeltas} live assistant replies
   closedPods: new Set(),
   logs: [],
@@ -1153,6 +1154,13 @@ function renderHeader() {
           <span class="mi-text">
             <span class="mi-title">Image Generation</span>
             <span class="mi-sub">${imgGenOn ? esc(`Enabled · ${imgGenModel}`) : "Optional OpenAI-compatible key"}</span>
+          </span>
+        </button>
+        <button type="button" class="user-menu-item" role="menuitem" data-action="open-notifications">
+          <span class="mi-icon" aria-hidden="true">🔔</span>
+          <span class="mi-text">
+            <span class="mi-title">Notifications &amp; Android App</span>
+            <span class="mi-sub">Push alerts, device pairing &amp; preferences</span>
           </span>
         </button>
         <button type="button" class="user-menu-item" role="menuitem" data-action="open-tts-pronunciations">
@@ -10875,7 +10883,10 @@ async function refreshPods() {
   }
   if (!state.selectedBotId || !selectedBot()) {
     const activeBots = state.pods.flatMap((p) => activePodBots(p));
-    const savedId = storageGet("ratchet.selectedBotId");
+    // A #/bot/<id> deep link (notification tap) takes precedence over the
+    // persisted selection so repeat taps always land on the intended bot.
+    const deepLinkId = deepLinkBotIdFromHash();
+    const savedId = deepLinkId || storageGet("ratchet.selectedBotId");
     const savedBot = savedId ? activeBots.find((b) => b.id === savedId) : null;
     const pick =
       savedBot ||
@@ -10887,9 +10898,21 @@ async function refreshPods() {
     if (pick) {
       state.selectedBotId = pick.id;
       state.selectedLockedPodId = null;
-    } else if (state.pods.length > 0) {
+    } else {
       state.selectedBotId = null;
-      if (!state.selectedLockedPodId || !state.pods.some((p) => p.id === state.selectedLockedPodId && isPodLocked(p))) {
+      // A deep link that points at a bot we cannot see most likely lives inside
+      // a locked encrypted Pod (whose bot roster is hidden while locked). Show
+      // the Pod's unlock screen and a helpful hint instead of failing silently.
+      if (deepLinkId && !savedBot) {
+        const lockedPods = state.pods.filter((p) => isPodLocked(p));
+        if (lockedPods.length > 0) {
+          state.selectedLockedPodId = lockedPods[0].id;
+          toast("That bot lives in a locked encrypted Pod — unlock it to open it", "warn");
+        } else {
+          toast(`Deep-linked bot not found`, "warn");
+        }
+      }
+      if (state.pods.length > 0 && (!state.selectedLockedPodId || !state.pods.some((p) => p.id === state.selectedLockedPodId && isPodLocked(p)))) {
         state.selectedLockedPodId = state.pods[0].id;
       }
     }
@@ -11004,6 +11027,43 @@ function captureComposerDraft() {
   }
 }
 
+// ---- Notification deep-link router (#/bot/<id>) ----------------------------
+// Returns the URL-decoded bot id from a `#/bot/<bot_id>` fragment, or null when
+// the fragment is absent or points elsewhere.
+function deepLinkBotIdFromHash() {
+  const h = (location.hash || "").slice(1); // strip the leading '#'
+  if (!h.startsWith("/bot/")) return null;
+  const raw = h.slice("/bot/".length);
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+// ---- Focused-tab presence heartbeat ----------------------------------------
+// Reports which bot this tab is actively viewing and whether it is visible, so
+// the server can suppress duplicate push notifications for the focused view.
+// Dedupes identical consecutive payloads to avoid spamming POST /api/presence.
+let lastPresencePayload = "";
+function sendPresence() {
+  if (!state.sseClientId) return;
+  const payload = {
+    client_id: state.sseClientId,
+    bot_id: state.selectedBotId || "",
+    visible: !document.hidden,
+  };
+  const key = JSON.stringify(payload);
+  if (key === lastPresencePayload) return;
+  lastPresencePayload = key;
+  void fetch("/api/presence", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: key,
+  }).catch(() => {});
+}
+
 function selectBot(botId) {
   if (state.unreadCountByBot.get(botId) > 0) markBotRead(botId);
   if (state.selectedBotId === botId) return;
@@ -11012,12 +11072,21 @@ function selectBot(botId) {
   state.selectedBotId = botId;
   state.selectedLockedPodId = null;
   persistSelectedBot();
+  // Keep the URL fragment in sync so notification deep links and browser
+  // history reflect the active bot. replaceState never fires "hashchange", so
+  // this cannot trigger a duplicate selection/reload.
+  try {
+    history.replaceState(null, "", "#/bot/" + encodeURIComponent(botId));
+  } catch {
+    /* some sandboxed/TWA contexts disallow history mutation */
+  }
   markBotRead(botId);
   state.mountedBotId = null; // force a fresh mount so the composer swaps drafts
   renderSidebar();
   renderMain({ scroll: "bottom" });
   const thread = getThread(botId);
   if (!thread.loaded) loadThread(botId, { scroll: "bottom" });
+  sendPresence();
 }
 
 async function stopBot(botId) {
@@ -11780,6 +11849,633 @@ async function clearAccountImageKey() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Zero-dependency QR code encoder — Byte mode, ECC L/M, Versions 1-10.
+//
+// Encodes a short string (the ratchet-push:// pairing URI) into a boolean
+// matrix so desktop-to-phone pairing works with no external CDN/library.
+// ---------------------------------------------------------------------------
+
+const QR_GF_EXP = new Uint8Array(512);
+const QR_GF_LOG = new Uint8Array(256);
+(() => {
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    QR_GF_EXP[i] = x;
+    QR_GF_LOG[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d; // GF(256), primitive polynomial x^8+x^4+x^3+x^2+1
+  }
+  for (let i = 255; i < 512; i++) QR_GF_EXP[i] = QR_GF_EXP[i - 255];
+})();
+
+function qrGfMul(a, b) {
+  if (a === 0 || b === 0) return 0;
+  return QR_GF_EXP[QR_GF_LOG[a] + QR_GF_LOG[b]];
+}
+
+function qrGenPoly(degree) {
+  let poly = [1];
+  for (let i = 0; i < degree; i++) {
+    const a = QR_GF_EXP[i]; // α^i
+    const next = new Array(poly.length + 1).fill(0);
+    for (let j = 0; j < poly.length; j++) {
+      next[j] ^= qrGfMul(poly[j], a);
+      next[j + 1] ^= poly[j];
+    }
+    poly = next;
+  }
+  return poly;
+}
+
+function qrRsRemainder(data, ecCount) {
+  // qrGenPoly returns the monic generator polynomial with ASCENDING
+  // coefficients ([g0, g1, ..., 1]); polynomial long division works on
+  // DESCENDING order ([1, g_{t-1}, ..., g0]), so reverse it here.
+  const gen = qrGenPoly(ecCount).slice().reverse();
+  const res = new Array(data.length + ecCount).fill(0);
+  for (let i = 0; i < data.length; i++) res[i] = data[i];
+  for (let i = 0; i < data.length; i++) {
+    const f = res[i];
+    if (f === 0) continue;
+    for (let j = 0; j < gen.length; j++) res[i + j] ^= qrGfMul(gen[j], f);
+  }
+  return res.slice(data.length);
+}
+
+// [version] -> ecl(0=L,1=M) -> { ec, groups: [[blockCount, dataPerBlock], ...] }
+const QR_BLOCKS = {
+  1: { 0: { ec: 7, groups: [[1, 19]] }, 1: { ec: 10, groups: [[1, 16]] } },
+  2: { 0: { ec: 10, groups: [[1, 34]] }, 1: { ec: 16, groups: [[1, 28]] } },
+  3: { 0: { ec: 15, groups: [[1, 55]] }, 1: { ec: 26, groups: [[1, 44]] } },
+  4: { 0: { ec: 20, groups: [[1, 80]] }, 1: { ec: 18, groups: [[2, 32]] } },
+  5: { 0: { ec: 26, groups: [[1, 108]] }, 1: { ec: 24, groups: [[2, 43]] } },
+  6: { 0: { ec: 18, groups: [[2, 68]] }, 1: { ec: 16, groups: [[4, 27]] } },
+  7: { 0: { ec: 20, groups: [[2, 78]] }, 1: { ec: 18, groups: [[4, 31]] } },
+  8: { 0: { ec: 24, groups: [[2, 97]] }, 1: { ec: 22, groups: [[2, 38], [2, 39]] } },
+  9: { 0: { ec: 30, groups: [[2, 116]] }, 1: { ec: 22, groups: [[3, 36], [2, 37]] } },
+  10: { 0: { ec: 18, groups: [[2, 68], [2, 69]] }, 1: { ec: 26, groups: [[4, 43], [1, 44]] } },
+};
+
+const QR_ALIGN = {
+  2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
+  7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+};
+
+function qrDataCodewords(version, ecl) {
+  return QR_BLOCKS[version][ecl].groups.reduce((s, g) => s + g[0] * g[1], 0);
+}
+
+function qrUtf8(str) {
+  const out = [];
+  for (const ch of String(str)) {
+    const cp = ch.codePointAt(0);
+    if (cp < 0x80) out.push(cp);
+    else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  }
+  return out;
+}
+
+function qrBuildDataCodewords(text, version, ecl) {
+  const bytes = qrUtf8(text);
+  const totalBits = qrDataCodewords(version, ecl) * 8;
+  const countBits = version < 10 ? 8 : 16;
+  const bits = [];
+  const push = (val, n) => {
+    for (let i = n - 1; i >= 0; i--) bits.push((val >>> i) & 1);
+  };
+  push(0x4, 4); // Byte mode indicator
+  push(bytes.length, countBits);
+  for (const b of bytes) push(b, 8);
+  // Terminator (up to 4 zero bits)
+  const term = Math.min(4, totalBits - bits.length);
+  push(0, term);
+  // Pad to a whole byte
+  while (bits.length % 8 !== 0) bits.push(0);
+  // Alternate pad codewords 0xEC / 0x11
+  const pads = [0xec, 0x11];
+  let p = 0;
+  while (bits.length < totalBits) {
+    push(pads[p & 1], 8);
+    p++;
+  }
+  const out = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let v = 0;
+    for (let j = 0; j < 8; j++) v = (v << 1) | bits[i + j];
+    out.push(v);
+  }
+  return out;
+}
+
+function qrInterleave(dataCodewords, version, ecl) {
+  const info = QR_BLOCKS[version][ecl];
+  const blocks = [];
+  let off = 0;
+  for (const g of info.groups) {
+    for (let i = 0; i < g[0]; i++) {
+      const d = dataCodewords.slice(off, off + g[1]);
+      off += g[1];
+      blocks.push({ d, ec: qrRsRemainder(d, info.ec) });
+    }
+  }
+  const out = [];
+  const maxD = blocks.reduce((m, b) => Math.max(m, b.d.length), 0);
+  for (let i = 0; i < maxD; i++) for (const b of blocks) if (i < b.d.length) out.push(b.d[i]);
+  for (let i = 0; i < info.ec; i++) for (const b of blocks) out.push(b.ec[i]);
+  return out;
+}
+
+function qrFormatBits(ecl, mask) {
+  const eclBits = ecl === 0 ? 1 : 0; // L = 01, M = 00
+  const data = (eclBits << 3) | mask;
+  let rem = data << 10;
+  for (let bit = 14; bit >= 10; bit--) if ((rem >>> bit) & 1) rem ^= 0x537 << (bit - 10);
+  return ((data << 10) | rem) ^ 0x5412;
+}
+
+function qrVersionBits(version) {
+  let rem = version << 12;
+  for (let bit = 17; bit >= 12; bit--) if ((rem >>> bit) & 1) rem ^= 0x1f25 << (bit - 12);
+  return (version << 12) | rem;
+}
+
+function qrMaskBit(mask, r, c) {
+  switch (mask) {
+    case 0: return (r + c) % 2 === 0;
+    case 1: return r % 2 === 0;
+    case 2: return c % 3 === 0;
+    case 3: return (r + c) % 3 === 0;
+    case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+    case 5: return ((r * c) % 2) + ((r * c) % 3) === 0;
+    case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+    case 7: return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+  }
+  return false;
+}
+
+function qrPenalty(m) {
+  const size = m.length;
+  let p = 0;
+  // N1: runs of same color (≥ 5)
+  for (let row = 0; row < size; row++) {
+    let sameCol = 0;
+    let sameRow = 0;
+    let lastCol = null;
+    let lastRow = null;
+    for (let col = 0; col < size; col++) {
+      const v1 = m[row][col];
+      if (v1 === lastCol) sameCol++;
+      else {
+        if (sameCol >= 5) p += 3 + (sameCol - 5);
+        lastCol = v1;
+        sameCol = 1;
+      }
+      const v2 = m[col][row];
+      if (v2 === lastRow) sameRow++;
+      else {
+        if (sameRow >= 5) p += 3 + (sameRow - 5);
+        lastRow = v2;
+        sameRow = 1;
+      }
+    }
+    if (sameCol >= 5) p += 3 + (sameCol - 5);
+    if (sameRow >= 5) p += 3 + (sameRow - 5);
+  }
+  // N2: 2x2 blocks of the same color
+  for (let row = 0; row < size - 1; row++) {
+    for (let col = 0; col < size - 1; col++) {
+      const s = (m[row][col] ? 1 : 0) + (m[row][col + 1] ? 1 : 0) + (m[row + 1][col] ? 1 : 0) + (m[row + 1][col + 1] ? 1 : 0);
+      if (s === 4 || s === 0) p += 3;
+    }
+  }
+  // N3: finder-like 1:1:3:1:1 pattern with 4 light modules on either side
+  // (detected as an 11-module window: 0000[1011101] or [1011101]0000).
+  for (let row = 0; row < size; row++) {
+    let bitsCol = 0;
+    let bitsRow = 0;
+    for (let col = 0; col < size; col++) {
+      bitsCol = ((bitsCol << 1) & 0x7ff) | (m[row][col] ? 1 : 0);
+      if (col >= 10 && (bitsCol === 0x5d0 || bitsCol === 0x05d)) p += 40;
+      bitsRow = ((bitsRow << 1) & 0x7ff) | (m[col][row] ? 1 : 0);
+      if (col >= 10 && (bitsRow === 0x5d0 || bitsRow === 0x05d)) p += 40;
+    }
+  }
+  // N4: dark-module proportion (10 points per 5% deviation from 50%)
+  let dark = 0;
+  for (const row of m) for (const v of row) if (v) dark++;
+  const k = Math.abs(Math.ceil((dark * 100) / (size * size) / 5) - 10);
+  p += k * 10;
+  return p;
+}
+
+function qrEncode(text, ecl) {
+  const bytes = qrUtf8(text);
+  let version = 0;
+  for (let v = 1; v <= 10; v++) {
+    const countBits = v < 10 ? 8 : 16;
+    if (4 + countBits + bytes.length * 8 <= qrDataCodewords(v, ecl) * 8) {
+      version = v;
+      break;
+    }
+  }
+  if (!version) throw new Error("Pairing URI too long to encode as a QR code");
+
+  const size = 17 + 4 * version;
+  const base = Array.from({ length: size }, () => new Array(size).fill(false));
+  const reserved = Array.from({ length: size }, () => new Array(size).fill(false));
+  const setFn = (r, c, v) => {
+    if (r >= 0 && c >= 0 && r < size && c < size) {
+      base[r][c] = v;
+      reserved[r][c] = true;
+    }
+  };
+
+  // Finder patterns + separators
+  for (const [r0, c0] of [[0, 0], [0, size - 7], [size - 7, 0]]) {
+    for (let r = -1; r <= 7; r++) {
+      for (let c = -1; c <= 7; c++) {
+        const rr = r0 + r;
+        const cc = c0 + c;
+        if (rr < 0 || cc < 0 || rr >= size || cc >= size) continue;
+        const inside = r >= 0 && r <= 6 && c >= 0 && c <= 6;
+        const dark = inside && (r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4));
+        setFn(rr, cc, dark);
+      }
+    }
+  }
+  // Timing patterns
+  for (let i = 8; i < size - 8; i++) {
+    setFn(6, i, i % 2 === 0);
+    setFn(i, 6, i % 2 === 0);
+  }
+  // Alignment patterns (version ≥ 2)
+  if (version >= 2) {
+    const pos = QR_ALIGN[version];
+    for (const r of pos) {
+      for (const c of pos) {
+        if ((r <= 8 && c <= 8) || (r <= 8 && c >= size - 8) || (r >= size - 8 && c <= 8)) continue;
+        for (let dr = -2; dr <= 2; dr++) {
+          for (let dc = -2; dc <= 2; dc++) {
+            setFn(r + dr, c + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+          }
+        }
+      }
+    }
+  }
+  // Dark module
+  setFn(size - 8, 8, true);
+
+  // Reserve format-info cells (values written per-mask below).
+  // Copy 1 hugs the top-left finder; copy 2 spans the top-right (row 8) and
+  // bottom-left (column 8) edges.
+  for (let i = 0; i <= 5; i++) setFn(i, 8, false); // bits 0-5: (0..5, 8)
+  setFn(7, 8, false); // bit 6
+  setFn(8, 8, false); // bit 7
+  setFn(8, 7, false); // bit 8
+  for (let i = 9; i < 15; i++) setFn(8, 14 - i, false); // bits 9-14: (8, 5..0)
+  for (let i = 0; i < 8; i++) setFn(8, size - 1 - i, false); // bits 0-7: (8, size-1..size-8)
+  for (let i = 8; i < 15; i++) setFn(size - 15 + i, 8, false); // bits 8-14: (size-7..size-1, 8)
+  // Reserve version-info cells (version ≥ 7)
+  if (version >= 7) {
+    for (let i = 0; i < 18; i++) {
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      setFn(a, b, false);
+      setFn(b, a, false);
+    }
+  }
+
+  // Build the codeword bit stream once
+  const codewords = qrInterleave(qrBuildDataCodewords(text, version, ecl), version, ecl);
+  const dataBits = [];
+  for (const cw of codewords) for (let i = 7; i >= 0; i--) dataBits.push((cw >>> i) & 1);
+
+  const writeFormat = (m, mask) => {
+    const fmt = qrFormatBits(ecl, mask);
+    // Copy 1 (around the top-left finder)
+    for (let i = 0; i <= 5; i++) m[i][8] = ((fmt >>> i) & 1) !== 0; // bits 0-5: (0..5, 8)
+    m[7][8] = ((fmt >>> 6) & 1) !== 0; // bit 6
+    m[8][8] = ((fmt >>> 7) & 1) !== 0; // bit 7
+    m[8][7] = ((fmt >>> 8) & 1) !== 0; // bit 8
+    for (let i = 9; i < 15; i++) m[8][14 - i] = ((fmt >>> i) & 1) !== 0; // bits 9-14: (8, 5..0)
+    // Copy 2 (top-right row 8, then bottom-left column 8)
+    for (let i = 0; i < 8; i++) m[8][size - 1 - i] = ((fmt >>> i) & 1) !== 0; // bits 0-7: (8, size-1..size-8)
+    for (let i = 8; i < 15; i++) m[size - 15 + i][8] = ((fmt >>> i) & 1) !== 0; // bits 8-14: (size-7..size-1, 8)
+    m[size - 8][8] = true; // dark module
+  };
+
+  const writeVersion = (m) => {
+    const vbits = qrVersionBits(version);
+    for (let i = 0; i < 18; i++) {
+      const bit = ((vbits >>> i) & 1) !== 0;
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      m[a][b] = bit;
+      m[b][a] = bit;
+    }
+  };
+
+  // Evaluate all 8 masks and keep the lowest-penalty matrix
+  let best = null;
+  let bestPenalty = Infinity;
+  for (let mask = 0; mask < 8; mask++) {
+    const m = base.map((row) => row.slice());
+    let i = 0;
+    for (let right = size - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (let vert = 0; vert < size; vert++) {
+        for (let j = 0; j < 2; j++) {
+          const c = right - j;
+          const upward = ((right + 1) & 2) === 0;
+          const r = upward ? size - 1 - vert : vert;
+          if (!reserved[r][c]) {
+            let bit = i < dataBits.length ? dataBits[i] !== 0 : false;
+            if (qrMaskBit(mask, r, c)) bit = !bit;
+            m[r][c] = bit;
+            i++;
+          }
+        }
+      }
+    }
+    writeFormat(m, mask);
+    if (version >= 7) writeVersion(m);
+    const pen = qrPenalty(m);
+    if (pen < bestPenalty) {
+      bestPenalty = pen;
+      best = m;
+    }
+  }
+  return best;
+}
+
+function qrSvg(matrix, scale = 4, margin = 4) {
+  const size = matrix.length;
+  const dim = (size + 2 * margin) * scale;
+  const cells = [];
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (matrix[r][c]) cells.push(`M${(c + margin) * scale},${(r + margin) * scale}h${scale}v${scale}h-${scale}z`);
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" width="${dim}" height="${dim}" shape-rendering="crispEdges" role="img" aria-label="Pairing QR code"><rect x="0" y="0" width="${dim}" height="${dim}" fill="#ffffff"/><path d="${cells.join("")}" fill="#000000"/></svg>`;
+}
+
+// ---------------------------------------------------------------------------
+// Notifications & Android App modal
+// ---------------------------------------------------------------------------
+
+let notifPairState = { code: "", pairUri: "", expiresAt: 0, label: "", timer: 0 };
+
+async function openNotificationsModal() {
+  openModal("Notifications & Android App", `<div class="muted small"><span class="spinner"></span> Loading…</div>`, {
+    wide: true,
+    onMount: (root) => reloadNotificationsBody(root),
+  });
+}
+
+async function reloadNotificationsBody(root) {
+  const bodyEl = (root || $("#modal-root")).querySelector(".modal-body");
+  if (!bodyEl) return;
+  let prefs = null;
+  let devices = [];
+  try {
+    const [p, d] = await Promise.all([api("/api/account/notifications"), api("/api/push/devices")]);
+    prefs = p;
+    devices = Array.isArray(d && d.devices) ? d.devices : [];
+  } catch (e) {
+    bodyEl.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+    return;
+  }
+  bodyEl.innerHTML = renderNotificationsBody(prefs, devices);
+  startPairCountdown();
+}
+
+function renderNotificationsBody(prefs, devices) {
+  return `
+    <section class="notif-section">
+      <h3 class="notif-h">📱 Pair Android App</h3>
+      <div id="notif-pair-slot">${renderPairSection()}</div>
+    </section>
+    <section class="notif-section">
+      <h3 class="notif-h">Paired Devices</h3>
+      <div id="notif-devices-slot">${renderDevicesList(devices)}</div>
+    </section>
+    <section class="notif-section">
+      <h3 class="notif-h">Notification Preferences</h3>
+      ${renderNotificationPrefsForm(prefs)}
+    </section>`;
+}
+
+function renderPairSection() {
+  const st = notifPairState;
+  if (st.pairUri) {
+    const qr = (() => {
+      try {
+        return qrSvg(qrEncode(st.pairUri, 1)); // ECC M
+      } catch {
+        try {
+          return qrSvg(qrEncode(st.pairUri, 0)); // ECC L fallback
+        } catch {
+          return `<div class="muted small">Pairing URI too long to render a QR code — use the copyable code below.</div>`;
+        }
+      }
+    })();
+    return `
+      <div class="pair-result">
+        <div class="pair-qr-wrap">${qr}</div>
+        <div class="pair-result-body">
+          <a class="btn primary" href="${escAttr(st.pairUri)}">📱 Open in Ratchet Android App</a>
+          <div class="pair-code-row">
+            <code class="pair-code mono" id="pair-code-text">${esc(st.code)}</code>
+            <button type="button" class="btn ghost small" data-action="copy-pair-code">Copy</button>
+          </div>
+          <div class="muted small" id="pair-countdown">Expires in …</div>
+          <div class="muted small">Scan the QR from <strong>Push Settings → Pair</strong> on another device, or copy the code into the Android app.</div>
+        </div>
+      </div>`;
+  }
+  return `
+    <div class="muted small" style="margin-bottom:10px; line-height:1.5">
+      Generate a single-use pairing code to link the Ratchet Android app (via UnifiedPush) to this account. The code expires after 5 minutes.
+    </div>
+    <div class="pair-form-row">
+      <input type="text" id="pair-label-input" class="pair-label mono" placeholder="Device label (optional, e.g. Pixel 9)" spellcheck="false" autocomplete="off" />
+      <button type="button" class="btn primary" data-action="generate-pair-code">Generate Pairing Code</button>
+    </div>`;
+}
+
+async function generatePairCode() {
+  const labelInput = $("#pair-label-input");
+  const label = labelInput ? String(labelInput.value || "").trim() : "";
+  const slot = $("#notif-pair-slot");
+  if (slot) slot.innerHTML = `<div class="muted small"><span class="spinner"></span> Generating pairing code…</div>`;
+  try {
+    const res = await api("/api/push/pair-code", { method: "POST", body: label ? { label } : {} });
+    notifPairState = {
+      code: res.code || "",
+      pairUri: res.pair_uri || "",
+      expiresAt: Date.parse(res.expires_at) || 0,
+      label,
+      timer: notifPairState.timer,
+    };
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+  const slotNow = $("#notif-pair-slot");
+  if (slotNow) slotNow.innerHTML = renderPairSection();
+  startPairCountdown();
+}
+
+function stopPairCountdown() {
+  if (notifPairState.timer) {
+    clearInterval(notifPairState.timer);
+    notifPairState.timer = 0;
+  }
+}
+
+function startPairCountdown() {
+  stopPairCountdown();
+  const el = $("#pair-countdown");
+  if (!el) return;
+  const tick = () => {
+    const ms = (notifPairState.expiresAt || 0) - Date.now();
+    if (ms <= 0) {
+      el.textContent = "Pairing code expired — generate a new one.";
+      stopPairCountdown();
+      return;
+    }
+    const s = Math.ceil(ms / 1000);
+    const mm = Math.floor(s / 60);
+    const ss = s % 60;
+    el.textContent = `Expires in ${mm}:${String(ss).padStart(2, "0")}`;
+  };
+  tick();
+  notifPairState.timer = setInterval(tick, 1000);
+}
+
+function renderDevicesList(devices) {
+  if (!devices.length) {
+    return `<div class="muted small">No paired devices yet. Pair the Android app above to receive push notifications.</div>`;
+  }
+  return `<div class="list">${devices
+    .map((d) => {
+      const active = d.status === "active";
+      const lastSent = d.last_sent_at ? fmtDate(d.last_sent_at) : "Never";
+      return `
+      <div class="list-item">
+        <div class="grow">
+          <div class="title">${esc(d.label || "Unnamed device")} <span class="pill ${active ? "active" : "idle"}">${active ? "Active" : "Expired"}</span></div>
+          <div class="sub">Last sent ${esc(lastSent)}${d.last_error ? ` · <span style="color:var(--red)">${esc(d.last_error)}</span>` : ""}</div>
+        </div>
+        <button type="button" class="btn small ghost" data-action="send-test-push" data-device-id="${escAttr(d.id)}">Send Test</button>
+        <button type="button" class="btn small danger" data-action="remove-push-device" data-device-id="${escAttr(d.id)}">Remove</button>
+      </div>`;
+    })
+    .join("")}</div>`;
+}
+
+function renderNotificationPrefsForm(prefs) {
+  const p = prefs || {};
+  const enabled = p.enabled !== false;
+  const repliesMode = p.replies_mode || "unfocused";
+  const alwaysPush = p.always_push_alerts !== false;
+  const redact = p.redact_encrypted_pods !== false;
+  const muted = new Set(Array.isArray(p.muted_bot_ids) ? p.muted_bot_ids.map(String) : []);
+  const bots = state.pods.flatMap((pod) => (isPodLocked(pod) ? [] : activePodBots(pod).map((b) => ({ id: b.id, name: b.display_name || b.name, pod: pod.display_name || pod.slug }))));
+  const muteRows = bots.length
+    ? `<div class="notif-mute-list">${bots
+        .map(
+          (b) => `<label class="check-row"><input type="checkbox" name="muted_bot_ids" value="${escAttr(b.id)}" ${muted.has(b.id) ? "checked" : ""} /><span><span class="name">${esc(b.name)}</span> <span class="desc">${esc(b.pod)}</span></span></label>`
+        )
+        .join("")}</div>`
+    : `<div class="muted small">Unlock encrypted Pods to mute notifications for their bots.</div>`;
+  return `
+    <form data-form="notification-prefs">
+      <label class="toggle">
+        <input type="checkbox" name="enabled" ${enabled ? "checked" : ""} />
+        <span class="track" aria-hidden="true"></span>
+        <span><span class="label">Enable push notifications</span><span class="sub" style="display:block">Deliver replies and alerts to your paired Android app.</span></span>
+      </label>
+      <div class="field" style="margin-top:14px">
+        <label for="notif-replies-mode">Reply notifications</label>
+        <select id="notif-replies-mode" name="replies_mode">
+          <option value="unfocused" ${repliesMode === "unfocused" ? "selected" : ""}>When not viewing the bot</option>
+          <option value="async_only" ${repliesMode === "async_only" ? "selected" : ""}>Async wakes only (webhook/cron/peer/exit)</option>
+          <option value="off" ${repliesMode === "off" ? "selected" : ""}>Off</option>
+        </select>
+        <div class="hint">Choose when a final assistant reply should push to your device.</div>
+      </div>
+      <label class="toggle" style="margin-top:4px">
+        <input type="checkbox" name="always_push_alerts" ${alwaysPush ? "checked" : ""} />
+        <span class="track" aria-hidden="true"></span>
+        <span><span class="label">Always push critical alerts</span><span class="sub" style="display:block">Send secret-exposure and interview alerts even when another tab is focused.</span></span>
+      </label>
+      <label class="toggle" style="margin-top:8px">
+        <input type="checkbox" name="redact_encrypted_pods" ${redact ? "checked" : ""} />
+        <span class="track" aria-hidden="true"></span>
+        <span><span class="label">Redact encrypted Pods</span><span class="sub" style="display:block">Never include Pod/bot names or message text in notifications for encrypted Pods.</span></span>
+      </label>
+      <div style="margin-top:14px">
+        <div class="small muted" style="margin-bottom:6px; font-weight:700; text-transform:uppercase; letter-spacing:0.3px">Muted bots</div>
+        ${muteRows}
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px">
+        <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+        <button type="submit" class="btn primary">Save Preferences</button>
+      </div>
+    </form>`;
+}
+
+async function saveNotificationPrefs(form) {
+  const fd = new FormData(form);
+  const muted = [...new Set(fd.getAll("muted_bot_ids").map(String))];
+  const body = {
+    enabled: fd.get("enabled") === "on",
+    replies_mode: String(fd.get("replies_mode") || "unfocused"),
+    always_push_alerts: fd.get("always_push_alerts") === "on",
+    redact_encrypted_pods: fd.get("redact_encrypted_pods") === "on",
+    muted_bot_ids: muted,
+  };
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/account/notifications", { method: "PUT", body });
+    toast("Notification preferences saved", "ok");
+    closeModal();
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function sendTestPush(deviceId) {
+  try {
+    await api(`/api/push/devices/${encodeURIComponent(deviceId)}/test`, { method: "POST" });
+    toast("Test push sent", "ok");
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+async function removePushDevice(deviceId) {
+  if (!confirm("Remove this paired device? It will stop receiving push notifications immediately.")) return;
+  try {
+    await api(`/api/push/devices/${encodeURIComponent(deviceId)}`, { method: "DELETE" });
+    toast("Device removed", "ok");
+    const slot = $("#notif-devices-slot");
+    if (slot) {
+      const d = await api("/api/push/devices");
+      slot.innerHTML = renderDevicesList(Array.isArray(d && d.devices) ? d.devices : []);
+    }
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
 const DEFAULT_TTS_PRONUNCIATIONS = [
   { term: "doctl", spoken: "DOUGH-CUDDLE" },
   { term: "d.rymcg.tech", spoken: "DEE-DOT-RYE-MIC-GEE-DOT-TECH" },
@@ -11885,6 +12581,7 @@ async function handleFormSubmit(form) {
   if (kind === "unlock-pod-recovery") return submitUnlockPodRecovery(form);
   if (kind === "account-image-settings") return saveAccountImageSettings(form);
   if (kind === "tts-pronunciations") return saveTtsPronunciations(form);
+  if (kind === "notification-prefs") return saveNotificationPrefs(form);
 }
 
 // ---------------------------------------------------------------------------
@@ -14691,6 +15388,9 @@ function handleSSEEvent(data) {
     return;
   }
   switch (ev && ev.type) {
+    case "connected":
+      handleSSEConnected(ev);
+      break;
     case "message_created":
       handleMessageCreated(ev);
       break;
@@ -14731,6 +15431,11 @@ function handleSSEEvent(data) {
       handleBotsReordered(ev);
       break;
   }
+}
+
+function handleSSEConnected(ev) {
+  state.sseClientId = (ev && ev.payload && ev.payload.client_id) || "";
+  sendPresence();
 }
 
 function handlePodsReordered(ev) {
@@ -15389,6 +16094,22 @@ document.addEventListener("click", (e) => {
     case "open-image-settings":
       closeUserMenu();
       void openAccountImageSettingsModal();
+      break;
+    case "open-notifications":
+      closeUserMenu();
+      void openNotificationsModal();
+      break;
+    case "generate-pair-code":
+      void generatePairCode();
+      break;
+    case "copy-pair-code":
+      copyToClipboard(notifPairState.code || "");
+      break;
+    case "send-test-push":
+      void sendTestPush(el.dataset.deviceId || "");
+      break;
+    case "remove-push-device":
+      void removePushDevice(el.dataset.deviceId || "");
       break;
     case "open-tts-pronunciations":
       closeUserMenu();
@@ -16285,6 +17006,12 @@ function copyToClipboard(text) {
 // ---------------------------------------------------------------------------
 
 async function init() {
+  // Register the minimal pass-through service worker so Chrome satisfies TWA /
+  // PWA installability. Failures are harmless (the app works without it).
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+
   // On phones, start with the sidebar collapsed when no preference exists so
   // the conversation opens directly to the content (☰ reveals the drawer).
   if (window.innerWidth <= 640 && storageGet("ratchet.sidebar") === null) {
@@ -16306,7 +17033,8 @@ async function init() {
   configureMermaid();
   initPrimaryAudioCoordinator();
 
-  // Clear unread for the selected bot when the tab becomes visible again.
+  // Clear unread for the selected bot when the tab becomes visible again, and
+  // report focused-tab presence so the server can suppress duplicate pushes.
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       syncAutoLockWarnings();
@@ -16314,6 +17042,32 @@ async function init() {
         const pod = selectedPod();
         if (pod && !isPodLocked(pod)) markBotRead(state.selectedBotId);
       }
+    }
+    sendPresence();
+  });
+  window.addEventListener("focus", () => sendPresence());
+  window.addEventListener("blur", () => sendPresence());
+  // Repeat notification taps inside an already-open TWA navigate to
+  // #/bot/<id>; switch the active bot live without a full reload.
+  window.addEventListener("hashchange", () => {
+    const id = deepLinkBotIdFromHash();
+    if (!id) return;
+    const pod = findPodForBot(id);
+    if (pod && !isPodLocked(pod)) {
+      if (state.selectedBotId !== id) selectBot(id);
+      return;
+    }
+    const lockedPods = state.pods.filter((p) => isPodLocked(p));
+    if (lockedPods.length > 0) {
+      state.selectedBotId = null;
+      state.selectedLockedPodId = lockedPods[0].id;
+      state.mountedBotId = null;
+      persistSelectedBot();
+      renderSidebar();
+      renderMain();
+      toast("That bot lives in a locked encrypted Pod — unlock it to open it", "warn");
+    } else {
+      toast(`Bot "${id}" not found`, "warn");
     }
   });
   setInterval(() => {
