@@ -22,6 +22,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/llm"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/push"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/skills"
@@ -84,6 +85,12 @@ func main() {
 	synthesizer := tts.NewClient(cfg.TTSBaseURL, cfg.TTSAPIKey, cfg.TTSDefaultVoice, nil)
 	imageGen := imagegen.NewClient(cfg.ImageBaseURL, cfg.ImageAPIKey, cfg.ImageModel, nil)
 
+	pushNotifier := push.NewNotifier(cfg, st, hub, func(pod model.Pod) bool {
+		locked, _ := vt.PodLockState(pod)
+		return locked
+	})
+	defer pushNotifier.Close()
+
 	engine := actor.NewEngine(actor.Deps{
 		Cfg:       cfg,
 		Store:     st,
@@ -101,7 +108,8 @@ func main() {
 			locked, _ := vt.PodLockState(pod)
 			return locked
 		},
-		PeekPodDEK: vt.PeekPodDEK,
+		PeekPodDEK:   vt.PeekPodDEK,
+		PushNotifier: pushNotifier,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -167,6 +175,8 @@ func main() {
 			UserFromContext: auth.UserFromContext,
 			VerifyWebhook:   auth.VerifyWebhook,
 			UIHandler:       ui.Handler(),
+			Presence:        hub,
+			Push:            pushNotifier,
 		}),
 		ReadHeaderTimeout: 15 * time.Second,
 	}

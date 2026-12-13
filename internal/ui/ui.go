@@ -99,6 +99,8 @@ func serveAsset(w http.ResponseWriter, r *http.Request, sub fs.FS, name string) 
 			w.Header().Set("Content-Type", "image/x-icon")
 		case ".png":
 			w.Header().Set("Content-Type", "image/png")
+		case ".webmanifest":
+			w.Header().Set("Content-Type", "application/manifest+json")
 		}
 	}
 

@@ -12,6 +12,9 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
+// errFakeNotFound is the fakeStore's sentinel for missing records.
+var errFakeNotFound = fmt.Errorf("store: not found")
+
 // ---------------------------------------------------------------------------
 // fakeStore: in-memory implementation of model.Store.
 // ---------------------------------------------------------------------------
@@ -43,22 +46,27 @@ type fakeStore struct {
 	skillSources map[string]model.SkillSource
 
 	userSettings map[string]model.UserSettings
+
+	pushDevices   map[string]model.PushDevice
+	pushPairCodes map[string]model.PushPairCode
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		pods:         map[string]model.Pod{},
-		bots:         map[string]model.Bot{},
-		messages:     map[string][]model.Message{},
-		mailbox:      map[string][]*model.MailboxEvent{},
-		byMBID:       map[string]*model.MailboxEvent{},
-		checkpoints:  map[string]model.Checkpoint{},
-		schedules:    map[string]model.Schedule{},
-		webhooks:     map[string]model.Webhook{},
-		cachedMemory: map[string]string{},
-		cachedSkills: map[string][]model.SkillMeta{},
-		skillSources: map[string]model.SkillSource{},
-		userSettings: map[string]model.UserSettings{},
+		pods:          map[string]model.Pod{},
+		bots:          map[string]model.Bot{},
+		messages:      map[string][]model.Message{},
+		mailbox:       map[string][]*model.MailboxEvent{},
+		byMBID:        map[string]*model.MailboxEvent{},
+		checkpoints:   map[string]model.Checkpoint{},
+		schedules:     map[string]model.Schedule{},
+		webhooks:      map[string]model.Webhook{},
+		cachedMemory:  map[string]string{},
+		cachedSkills:  map[string][]model.SkillMeta{},
+		skillSources:  map[string]model.SkillSource{},
+		userSettings:  map[string]model.UserSettings{},
+		pushDevices:   map[string]model.PushDevice{},
+		pushPairCodes: map[string]model.PushPairCode{},
 	}
 }
 
@@ -630,6 +638,132 @@ func (s *fakeStore) ResolveImageGenSettings(ctx context.Context, preferredUser s
 		}
 	}
 	return best, nil
+}
+
+func (s *fakeStore) CreatePushPairCode(ctx context.Context, code model.PushPairCode) (model.PushPairCode, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pushPairCodes[code.CodeHash] = code
+	return code, nil
+}
+
+func (s *fakeStore) ConsumePushPairCode(ctx context.Context, codeHash string) (model.PushPairCode, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pc, ok := s.pushPairCodes[codeHash]
+	if !ok || !pc.ExpiresAt.After(time.Now().UTC()) {
+		return model.PushPairCode{}, errFakeNotFound
+	}
+	delete(s.pushPairCodes, codeHash)
+	return pc, nil
+}
+
+func (s *fakeStore) PruneExpiredPushPairCodes(ctx context.Context) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for k, pc := range s.pushPairCodes {
+		if !pc.ExpiresAt.After(time.Now().UTC()) {
+			delete(s.pushPairCodes, k)
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (s *fakeStore) CreatePushDevice(ctx context.Context, dev model.PushDevice) (model.PushDevice, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pushDevices[dev.ID] = dev
+	return dev, nil
+}
+
+func (s *fakeStore) GetPushDevice(ctx context.Context, id string) (model.PushDevice, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dev, ok := s.pushDevices[id]
+	if !ok {
+		return model.PushDevice{}, errFakeNotFound
+	}
+	return dev, nil
+}
+
+func (s *fakeStore) ListPushDevicesByUser(ctx context.Context, user string) ([]model.PushDevice, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.PushDevice
+	for _, d := range s.pushDevices {
+		if d.User == user {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) ListActivePushDevices(ctx context.Context) ([]model.PushDevice, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.PushDevice
+	for _, d := range s.pushDevices {
+		if d.Status == model.PushDeviceStatusActive {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) UpdatePushDevice(ctx context.Context, dev model.PushDevice) (model.PushDevice, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dev.Status = model.PushDeviceStatusActive
+	dev.LastError = ""
+	dev.UpdatedAt = time.Now().UTC()
+	s.pushDevices[dev.ID] = dev
+	return dev, nil
+}
+
+func (s *fakeStore) MarkPushDeviceResult(ctx context.Context, id, status, lastError string, sentAt *time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dev, ok := s.pushDevices[id]
+	if !ok {
+		return errFakeNotFound
+	}
+	if status != "" {
+		dev.Status = status
+	}
+	dev.LastError = lastError
+	if sentAt != nil {
+		dev.LastSentAt = sentAt
+	}
+	dev.UpdatedAt = time.Now().UTC()
+	s.pushDevices[id] = dev
+	return nil
+}
+
+func (s *fakeStore) UpdatePushDeviceLatestEvent(ctx context.Context, id, lastEventID string, lastEventAt time.Time, lastPayloadJSON string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dev, ok := s.pushDevices[id]
+	if !ok {
+		return errFakeNotFound
+	}
+	dev.LastEventID = lastEventID
+	dev.LastEventAt = &lastEventAt
+	dev.LastPayloadJSON = lastPayloadJSON
+	dev.UpdatedAt = time.Now().UTC()
+	s.pushDevices[id] = dev
+	return nil
+}
+
+func (s *fakeStore) DeletePushDevice(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.pushDevices[id]; !ok {
+		return errFakeNotFound
+	}
+	delete(s.pushDevices, id)
+	return nil
 }
 
 // ---------------------------------------------------------------------------

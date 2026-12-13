@@ -72,6 +72,11 @@ type Config struct {
 	CompactHighPct       int
 	CompactLowPct        int
 	DefaultContextTokens int
+
+	// Android TWA & UnifiedPush
+	AndroidPackage                string
+	AndroidSHA256CertFingerprints []string
+	PushAllowPrivateURLs          bool
 }
 
 // FromEnv loads configuration from environment variables with sensible defaults.
@@ -189,7 +194,25 @@ func FromEnv() Config {
 		CompactHighPct:       envInt("RATCHET_COMPACT_HIGH_PCT", 75),
 		CompactLowPct:        envInt("RATCHET_COMPACT_LOW_PCT", 35),
 		DefaultContextTokens: envInt("RATCHET_DEFAULT_CONTEXT_WINDOW", 32768),
+
+		AndroidPackage:                envStr("RATCHET_ANDROID_PACKAGE", "tech.rymcg.ratchet"),
+		AndroidSHA256CertFingerprints: parseSHA256Fingerprints(os.Getenv("RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS")),
+		PushAllowPrivateURLs:          envBool("RATCHET_PUSH_ALLOW_PRIVATE_URLS", false),
 	}
+}
+
+// parseSHA256Fingerprints splits a comma-separated list of uppercase
+// colon-delimited SHA-256 fingerprints, trimming each entry and skipping
+// empties so both debug and release signing keys can coexist.
+func parseSHA256Fingerprints(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		fp := strings.TrimSpace(part)
+		if fp != "" {
+			out = append(out, fp)
+		}
+	}
+	return out
 }
 
 func loadTokenEnv(envKeys, fileEnvKeys []string) string {

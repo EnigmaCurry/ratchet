@@ -156,6 +156,7 @@ Registered directly on `s.mux` (no `oauth2-proxy` middleware) with per-IP rate l
 | `POST /api/push/device/register` | Single-use `code` (rate-limited, e.g. 5 failures / 15m per IP) | Validates and atomically consumes `code`; validates `endpoint` (SSRF check), `p256dh` (65-byte uncompressed P-256 point), and `auth` (16 bytes); inserts `push_devices` row with `SHA256(device_secret)`; returns `201 { device_id, device_secret }`. |
 | `PUT /api/push/device/{id}` | `Authorization: Bearer <device_secret>` (constant-time SHA-256 compare) | Rotates `endpoint`, `p256dh`, `auth`, or `label` when the UnifiedPush distributor invokes `onNewEndpoint`, resetting `status = "active"` and clearing `last_error`. |
 | `DELETE /api/push/device/{id}` | `Authorization: Bearer <device_secret>` | Self-unregisters the device when the user unpairs in Kotlin settings or UnifiedPush invokes `onUnregistered`. |
+| `GET /api/push/device/{id}/check` | `Authorization: Bearer <device_secret>` | Low-frequency hourly backstop check (`?last_event_id=...&since=...`). Returns `{ has_event: false }` or `{ has_event: true, event_id, event_at, payload }` for the device's latest already-redacted notification payload if UnifiedPush missed it. |
 
 ---
 
@@ -203,7 +204,8 @@ UnifiedPush relays (whether self-hosted `ntfy`, `ntfy.sh`, or a Play Store `ntfy
 
 * **URL validation:** UnifiedPush endpoints are validated on register, rotate, and send: must be `https://` and must not resolve to loopback, link-local, metadata (`169.254.169.254`), or private RFC1918/ULA addresses unless `RATCHET_PUSH_ALLOW_PRIVATE_URLS=true` is explicitly configured (for LAN/Tailscale self-hosted `ntfy`).
 * **Secret hygiene:** Endpoints are capability URLs—never written to `recordLog` (`internal/actor/engine.go`), stdout logs, or `GET /api/push/devices` responses (logs include only `device_id`, HTTP status, and target host).
-* **Non-blocking delivery & expiry:** Outbound push dispatch runs asynchronously on a bounded worker queue with a 10 s HTTP timeout so slow or unreachable push relays never stall `actor.go`. HTTP `404` or `410` marks the device `status = "expired"` and suppresses retries until the Kotlin app rotates the endpoint.
+* **Non-blocking delivery, transient retries & expiry:** Outbound push dispatch runs asynchronously on a bounded worker queue with a 10 s HTTP timeout so slow or unreachable push relays never stall `actor.go`. Transient network errors, HTTP `5xx`, and HTTP `429` (respecting `Retry-After`, capped at 30 s) retry up to 3 times with short exponential backoff (`2 s`, `5 s`, `15 s`). HTTP `404` or `410` immediately marks the device `status = "expired"` without retrying until the Kotlin app rotates the endpoint.
+* **Hourly WorkManager backstop:** Each `push_devices` row records only its latest already-filtered, encrypted-Pod-redacted notification (`last_event_id`, `last_event_at`, `last_payload_json`)—no full outbox table. A periodic 1-hour Android `WorkManager` job (`PushBackstopWorker`, network-connected) calls `GET /api/push/device/{id}/check?last_event_id=...&since=...`; if `ntfy` silently missed an event, it posts the notification locally and marks it seen, while staying a silent no-op whenever `ntfy` or foreground app opens already delivered it.
 
 ---
 

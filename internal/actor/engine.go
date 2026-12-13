@@ -19,20 +19,21 @@ import (
 // are interfaces from internal/model (or the plain config.Config value), so the
 // Engine never reaches into another package's concrete implementation.
 type Deps struct {
-	Cfg         config.Config
-	Store       model.Store
-	Sandbox     model.SandboxManager
-	LLM         model.LLMClient
-	Searcher    model.WebSearcher
-	Fetcher     model.WebFetcher
-	Skills      model.SkillManager
-	Blobs       model.BlobSpiller
-	Compactor   model.ContextCompactor
-	Hub         model.EventBroadcaster
-	Logs        model.LogStore
-	ImageGen    model.ImageGenerator
-	IsPodLocked func(pod model.Pod) bool
-	PeekPodDEK  func(podID string) ([]byte, bool)
+	Cfg          config.Config
+	Store        model.Store
+	Sandbox      model.SandboxManager
+	LLM          model.LLMClient
+	Searcher     model.WebSearcher
+	Fetcher      model.WebFetcher
+	Skills       model.SkillManager
+	Blobs        model.BlobSpiller
+	Compactor    model.ContextCompactor
+	Hub          model.EventBroadcaster
+	Logs         model.LogStore
+	ImageGen     model.ImageGenerator
+	IsPodLocked  func(pod model.Pod) bool
+	PeekPodDEK   func(podID string) ([]byte, bool)
+	PushNotifier model.PushNotifier
 }
 
 // Engine is the pod-scoped bot actor runner. It lazily spawns at most one turn
