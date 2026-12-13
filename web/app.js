@@ -4268,8 +4268,14 @@ function renderAll() {
 }
 
 function autosize(ta) {
+  if (!ta) return;
+  if (!ta.value) {
+    ta.style.height = "";
+    return;
+  }
   ta.style.height = "auto";
-  ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
+  const maxH = window.innerWidth <= 640 ? Math.min(132, Math.max(72, Math.round(window.innerHeight * 0.28))) : 200;
+  ta.style.height = Math.min(ta.scrollHeight, maxH) + "px";
 }
 
 // ---------------------------------------------------------------------------
@@ -17183,6 +17189,10 @@ async function init() {
   state.mobileActivePane = "chat";
   mountAvatarTV();
   window.addEventListener("resize", syncResponsiveWorkspaceMode);
+  window.addEventListener("resize", () => {
+    const ta = $("#composer-input");
+    if (ta) autosize(ta);
+  });
   setupWorkspaceResizer();
   setupWorkspaceTreeResizer();
   wireWorkspaceDragDrop();
