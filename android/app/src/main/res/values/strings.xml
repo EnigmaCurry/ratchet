@@ -19,6 +19,7 @@
     <string name="channel_voice_service_desc">Temporary status shown briefly while speaking an announcement</string>
     <string name="voice_service_notif_title">Ratchet</string>
     <string name="voice_service_notif_text">Speaking notification…</string>
+    <string name="voice_service_notif_demo">Voice demo playing (adjust Assistant volume)</string>
 
     <!-- Pair screen -->
     <string name="pair_working">Waiting for the UnifiedPush distributor to deliver an endpoint…</string>
@@ -50,11 +51,13 @@
 
     <!-- Background voice announcements -->
     <string name="settings_bg_voice_label">Background Voice Announcements</string>
-    <string name="settings_bg_voice_desc">Announce incoming spoken summaries in the bot\'s Phonon voice (with on-device TTS fallback) while the screen is off or Ratchet is backgrounded. Respects DND, Silent/Vibrate, and calls. For fastest wake on GrapheneOS, set ntfy and Ratchet battery usage to Unrestricted.</string>
+    <string name="settings_bg_voice_desc">Announces incoming spoken summaries on Android\'s dedicated Assistant volume stream (independent of Media) in the bot\'s Phonon voice, with on-device TTS fallback. Respects DND, Silent/Vibrate, and calls. Start the looping demo below and press your phone\'s Volume buttons to set the Assistant volume anytime.</string>
     <string name="settings_bg_voice_headphones">Headphones / Bluetooth only (default)</string>
     <string name="settings_bg_voice_always">Always (including phone speaker)</string>
     <string name="settings_bg_voice_off">Off</string>
-    <string name="settings_bg_voice_test">Test Voice &amp; Volume</string>
+    <string name="settings_bg_voice_demo_start">Start Voice Demo (Loop)</string>
+    <string name="settings_bg_voice_demo_stop">Stop Voice Demo</string>
+    <string name="settings_bg_voice_demo_hint">Speaking on Assistant stream — press Volume Up/Down now to set voice volume.</string>
 
     <!-- Accessibility service (hardware Volume PTT) -->
     <string name="volume_ptt_service_label">Ratchet Volume Push-to-Talk</string>

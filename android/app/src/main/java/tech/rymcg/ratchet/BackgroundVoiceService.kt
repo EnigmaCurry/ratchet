@@ -13,7 +13,9 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -21,6 +23,8 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -30,22 +34,21 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Short-lived `mediaPlayback` foreground service that announces incoming push
- * voice summaries while the phone is locked/asleep or Ratchet is backgrounded.
+ * voice summaries while the phone is locked/asleep or Ratchet is backgrounded,
+ * and also drives the looping Harvard-sentences Voice Demo in Settings so the
+ * user can adjust Android's dedicated Assistant volume stream anytime.
+ *
+ * Audio routing:
+ * - Uses `AudioAttributes.USAGE_ASSISTANT` + `CONTENT_TYPE_SPEECH` so Ratchet's
+ *   voice volume is independent of Media/Music volume, with transient ducking
+ *   audio focus (`AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`).
  *
  * Strategy (Option C):
  * 1. Primary: streams 16-bit mono PCM in the bot's Phonon voice from the
  *    generic `POST /api/push/device/{id}/tts` endpoint directly into an
- *    [AudioTrack] with transient ducking audio focus.
- * 2. Fallback: if Phonon fails or times out (e.g. tunnel / offline / TTS
- *    unconfigured), automatically falls back to Android's on-device
- *    [TextToSpeech] engine using the already-decrypted summary text.
- *
- * Guardrails:
- * - Honors the user's mode (`headphones` default, `always`, `off`).
- * - Skips whenever Ratchet's TWA is visibly open on screen (avoids double TTS).
- * - Skips during Do Not Disturb, active phone calls, and Silent/Vibrate mode
- *   (when not wearing headphones).
- * - Stops itself automatically as soon as the queue drains.
+ *    [AudioTrack].
+ * 2. Fallback: if Phonon fails/times out (or the device isn't paired yet),
+ *    automatically falls back to Android's on-device [TextToSpeech] engine.
  */
 class BackgroundVoiceService : Service() {
 
@@ -61,14 +64,40 @@ class BackgroundVoiceService : Service() {
     private val workerRunning = AtomicBoolean(false)
     private var localTts: TextToSpeech? = null
 
+    @Volatile
+    private var activeTrack: AudioTrack? = null
+
+    @Volatile
+    private var activeStream: TtsStream? = null
+
+    @Volatile
+    private var activeLocalLatch: CountDownLatch? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val action = intent?.action
+
+        if (action == ACTION_STOP_DEMO) {
+            stopDemoLoopInternal()
+            if (queue.isEmpty() && !workerRunning.get()) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
+
         ensureServiceChannel()
+        val isDemo = action == ACTION_START_DEMO
+        val notifText = if (isDemo) {
+            getString(R.string.voice_service_notif_demo)
+        } else {
+            getString(R.string.voice_service_notif_text)
+        }
         val notif = NotificationCompat.Builder(this, CHANNEL_SPEAKING)
             .setSmallIcon(R.drawable.ic_stat_ratchet)
             .setContentTitle(getString(R.string.voice_service_notif_title))
-            .setContentText(getString(R.string.voice_service_notif_text))
+            .setContentText(notifText)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setSilent(true)
             .setOngoing(true)
@@ -82,29 +111,36 @@ class BackgroundVoiceService : Service() {
             )
         } catch (e: Exception) {
             Log.w(TAG, "startForeground failed", e)
+            demoRunning.set(false)
+            notifyDemoState(false, "")
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val text = intent?.getStringExtra(EXTRA_TEXT)?.trim().orEmpty()
-        val voice = intent?.getStringExtra(EXTRA_VOICE)?.trim().orEmpty()
-        val botName = intent?.getStringExtra(EXTRA_BOT_NAME)?.trim().orEmpty()
-        val forceSpeak = intent?.getBooleanExtra(EXTRA_FORCE, false) ?: false
-        if (text.isNotEmpty()) {
-            // Bound queue so a burst of notifications never speaks endlessly.
-            while (queue.size >= MAX_QUEUE_SIZE) {
-                queue.poll()
+        if (isDemo) {
+            demoRunning.set(true)
+            notifyDemoState(true, "")
+        } else {
+            val text = intent?.getStringExtra(EXTRA_TEXT)?.trim().orEmpty()
+            val voice = intent?.getStringExtra(EXTRA_VOICE)?.trim().orEmpty()
+            val botName = intent?.getStringExtra(EXTRA_BOT_NAME)?.trim().orEmpty()
+            val forceSpeak = intent?.getBooleanExtra(EXTRA_FORCE, false) ?: false
+            if (text.isNotEmpty()) {
+                while (queue.size >= MAX_QUEUE_SIZE) {
+                    queue.poll()
+                }
+                queue.offer(Announcement(text = text, voice = voice, botName = botName, force = forceSpeak))
             }
-            queue.offer(Announcement(text = text, voice = voice, botName = botName, force = forceSpeak))
         }
 
         if (workerRunning.compareAndSet(false, true)) {
-            Thread({ drainQueue() }, "RatchetBgVoice").start()
+            Thread({ drainLoop() }, "RatchetBgVoice").start()
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        stopDemoLoopInternal()
         try {
             localTts?.stop()
             localTts?.shutdown()
@@ -115,29 +151,103 @@ class BackgroundVoiceService : Service() {
         super.onDestroy()
     }
 
-    private fun drainQueue() {
+    private fun stopDemoLoopInternal() {
+        val wasRunning = demoRunning.getAndSet(false)
+        if (wasRunning) {
+            notifyDemoState(false, "")
+        }
+        abortActivePlayback()
+    }
+
+    private fun abortActivePlayback() {
+        try {
+            activeStream?.close()
+        } catch (_: Exception) {
+            // ignore
+        }
+        try {
+            activeTrack?.pause()
+            activeTrack?.flush()
+            activeTrack?.stop()
+        } catch (_: Exception) {
+            // ignore
+        }
+        try {
+            localTts?.stop()
+        } catch (_: Exception) {
+            // ignore
+        }
+        activeLocalLatch?.countDown()
+    }
+
+    private fun drainLoop() {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ratchet:BgVoice")
+        var demoSentences: List<String> = emptyList()
+        var demoIdx = 0
         try {
             wakeLock?.acquire(MAX_WAKELOCK_MS)
             while (true) {
-                val item = queue.poll(300, TimeUnit.MILLISECONDS) ?: break
-                if (System.currentTimeMillis() - item.enqueuedAtMs > MAX_LIVE_AGE_MS) continue
-                if (!item.force && !shouldSpeakNow(this)) continue
-                speakOne(item)
+                // Prioritize real incoming announcements over demo sentences.
+                val queued = queue.poll()
+                if (queued != null) {
+                    if (System.currentTimeMillis() - queued.enqueuedAtMs > MAX_LIVE_AGE_MS) continue
+                    if (!queued.force && !shouldSpeakNow(this)) continue
+                    speakOne(queued, isDemo = false)
+                    continue
+                }
+
+                if (demoRunning.get()) {
+                    if (demoSentences.isEmpty()) {
+                        demoSentences = loadHarvardSentences().shuffled()
+                        demoIdx = 0
+                    }
+                    if (demoIdx >= demoSentences.size) {
+                        demoSentences = demoSentences.shuffled()
+                        demoIdx = 0
+                    }
+                    val sentence = demoSentences[demoIdx++]
+                    notifyDemoState(true, sentence)
+                    speakOne(
+                        Announcement(text = sentence, voice = "", botName = "", force = true),
+                        isDemo = true,
+                    )
+                    if (demoRunning.get()) {
+                        try {
+                            Thread.sleep(350L)
+                        } catch (_: InterruptedException) {
+                            // ignore
+                        }
+                    }
+                    continue
+                }
+
+                // Wait briefly for another queued item before shutting down.
+                val next = queue.poll(300, TimeUnit.MILLISECONDS)
+                if (next != null) {
+                    if (System.currentTimeMillis() - next.enqueuedAtMs <= MAX_LIVE_AGE_MS &&
+                        (next.force || shouldSpeakNow(this))
+                    ) {
+                        speakOne(next, isDemo = false)
+                    }
+                } else if (!demoRunning.get()) {
+                    break
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "background voice drain failed", e)
         } finally {
             workerRunning.set(false)
+            if (demoRunning.getAndSet(false)) {
+                notifyDemoState(false, "")
+            }
             try {
                 if (wakeLock?.isHeld == true) wakeLock.release()
             } catch (_: Exception) {
                 // ignore
             }
-            // If a new item arrived right before we released workerRunning, restart drain.
-            if (queue.isNotEmpty() && workerRunning.compareAndSet(false, true)) {
-                Thread({ drainQueue() }, "RatchetBgVoice").start()
+            if ((queue.isNotEmpty() || demoRunning.get()) && workerRunning.compareAndSet(false, true)) {
+                Thread({ drainLoop() }, "RatchetBgVoice").start()
             } else {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -145,7 +255,27 @@ class BackgroundVoiceService : Service() {
         }
     }
 
-    private fun speakOne(item: Announcement) {
+    private fun loadHarvardSentences(): List<String> {
+        val loaded = try {
+            resources.openRawResource(R.raw.harvard_sentences).use { stream ->
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).useLines { lines ->
+                    lines.map { it.trim() }.filter { it.isNotEmpty() }.toList()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "failed to load harvard_sentences", e)
+            emptyList()
+        }
+        return loaded.ifEmpty {
+            listOf(
+                "The birch canoe slid on the smooth planks.",
+                "Glue the sheet to the dark blue background.",
+                "It's easy to tell the depth of a well.",
+            )
+        }
+    }
+
+    private fun speakOne(item: Announcement, isDemo: Boolean) {
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val attrs = speechAudioAttributes()
         val focusReq = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
@@ -160,8 +290,8 @@ class BackgroundVoiceService : Service() {
             return
         }
         try {
-            val spokeRemote = tryPlayPhononStream(item, attrs)
-            if (!spokeRemote) {
+            val spokeRemote = tryPlayPhononStream(item, attrs, isDemo)
+            if (!spokeRemote && (!isDemo || demoRunning.get())) {
                 val fallbackText = if (item.botName.isNotBlank() &&
                     !item.text.startsWith(item.botName, ignoreCase = true)
                 ) {
@@ -180,7 +310,7 @@ class BackgroundVoiceService : Service() {
      * Streams Phonon 16-bit mono PCM from `POST /api/push/device/{id}/tts`
      * directly into an [AudioTrack]. Returns true if audio bytes were played.
      */
-    private fun tryPlayPhononStream(item: Announcement, attrs: AudioAttributes): Boolean {
+    private fun tryPlayPhononStream(item: Announcement, attrs: AudioAttributes, isDemo: Boolean): Boolean {
         val origin = PushStore.getOrigin(this) ?: return false
         val deviceId = PushStore.getDeviceId(this) ?: return false
         val secret = PushStore.getDeviceSecret(this) ?: return false
@@ -188,6 +318,7 @@ class BackgroundVoiceService : Service() {
         var track: AudioTrack? = null
         return try {
             PushApiClient.streamTts(origin, deviceId, secret, item.text, item.voice).use { stream ->
+                activeStream = stream
                 val sampleRate = stream.sampleRateHz
                 val minBuf = AudioTrack.getMinBufferSize(
                     sampleRate,
@@ -209,6 +340,7 @@ class BackgroundVoiceService : Service() {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
                 track = audioTrack
+                activeTrack = audioTrack
 
                 val readBuf = ByteArray(4096)
                 var hasCarry = false
@@ -217,6 +349,7 @@ class BackgroundVoiceService : Service() {
                 var started = false
 
                 while (true) {
+                    if (isDemo && !demoRunning.get()) break
                     val n = stream.body.read(readBuf)
                     if (n <= 0) break
 
@@ -247,6 +380,7 @@ class BackgroundVoiceService : Service() {
                     }
                     var offset = 0
                     while (offset < evenLen) {
+                        if (isDemo && !demoRunning.get()) break
                         val written = audioTrack.write(chunk, offset, evenLen - offset)
                         if (written < 0) {
                             throw IllegalStateException("AudioTrack.write failed: $written")
@@ -257,13 +391,14 @@ class BackgroundVoiceService : Service() {
                 }
 
                 if (started && totalBytes > 0) {
-                    // Wait briefly for the final audio buffer to drain before releasing focus.
-                    val bytesPerMs = (sampleRate * 2) / 1000
-                    val drainMs = (bufSize / bytesPerMs.coerceAtLeast(1)).toLong().coerceIn(150L, 600L)
-                    try {
-                        Thread.sleep(drainMs)
-                    } catch (_: InterruptedException) {
-                        // ignore
+                    if (!isDemo || demoRunning.get()) {
+                        val bytesPerMs = (sampleRate * 2) / 1000
+                        val drainMs = (bufSize / bytesPerMs.coerceAtLeast(1)).toLong().coerceIn(150L, 600L)
+                        try {
+                            Thread.sleep(drainMs)
+                        } catch (_: InterruptedException) {
+                            // ignore
+                        }
                     }
                     audioTrack.stop()
                     true
@@ -272,9 +407,13 @@ class BackgroundVoiceService : Service() {
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Phonon TTS stream failed, falling back to local TTS: ${e.message}")
+            if (!isDemo || demoRunning.get()) {
+                Log.w(TAG, "Phonon TTS stream failed, falling back to local TTS: ${e.message}")
+            }
             false
         } finally {
+            activeStream = null
+            activeTrack = null
             try {
                 track?.release()
             } catch (_: Exception) {
@@ -288,23 +427,28 @@ class BackgroundVoiceService : Service() {
         val tts = ensureLocalTts() ?: return
         val utteranceId = UUID.randomUUID().toString()
         val done = CountDownLatch(1)
-        tts.setAudioAttributes(attrs)
-        tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(id: String?) {}
-            override fun onDone(id: String?) {
-                if (id == utteranceId) done.countDown()
+        activeLocalLatch = done
+        try {
+            tts.setAudioAttributes(attrs)
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(id: String?) {}
+                override fun onDone(id: String?) {
+                    if (id == utteranceId) done.countDown()
+                }
+                @Deprecated("Deprecated in Android API")
+                override fun onError(id: String?) {
+                    if (id == utteranceId) done.countDown()
+                }
+                override fun onError(id: String?, errorCode: Int) {
+                    if (id == utteranceId) done.countDown()
+                }
+            })
+            val res = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            if (res == TextToSpeech.SUCCESS) {
+                done.await(25, TimeUnit.SECONDS)
             }
-            @Deprecated("Deprecated in Android API")
-            override fun onError(id: String?) {
-                if (id == utteranceId) done.countDown()
-            }
-            override fun onError(id: String?, errorCode: Int) {
-                if (id == utteranceId) done.countDown()
-            }
-        })
-        val res = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-        if (res == TextToSpeech.SUCCESS) {
-            done.await(25, TimeUnit.SECONDS)
+        } finally {
+            activeLocalLatch = null
         }
     }
 
@@ -330,13 +474,12 @@ class BackgroundVoiceService : Service() {
         return instance
     }
 
-    // Use USAGE_MEDIA (standard Media volume stream) rather than USAGE_ASSISTANT
-    // (whose hidden volume slider only appears while actively speaking), so the
-    // user can adjust volume anytime with the regular Android Media slider and
-    // it matches the web UI's TTS volume.
+    // Use USAGE_ASSISTANT so Ratchet gets Android's independent Assistant volume
+    // stream (separate from Media/music). The Voice Demo loop in Server & Push
+    // settings lets the user trigger Assistant playback anytime to adjust it.
     private fun speechAudioAttributes(): AudioAttributes =
         AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setUsage(AudioAttributes.USAGE_ASSISTANT)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
 
@@ -359,26 +502,68 @@ class BackgroundVoiceService : Service() {
         private const val CHANNEL_SPEAKING = "ratchet_voice_playback"
         private const val NOTIF_ID = 4201
         private const val MAX_QUEUE_SIZE = 4
-        private const val MAX_WAKELOCK_MS = 45_000L
+        private const val MAX_WAKELOCK_MS = 10 * 60_000L // up to 10 min for interactive demo loop
         private const val MAX_LIVE_AGE_MS = 60_000L
+
+        private const val ACTION_START_DEMO = "tech.rymcg.ratchet.action.START_VOICE_DEMO"
+        private const val ACTION_STOP_DEMO = "tech.rymcg.ratchet.action.STOP_VOICE_DEMO"
 
         private const val EXTRA_TEXT = "tech.rymcg.ratchet.extra.VOICE_TEXT"
         private const val EXTRA_VOICE = "tech.rymcg.ratchet.extra.VOICE_NAME"
         private const val EXTRA_BOT_NAME = "tech.rymcg.ratchet.extra.VOICE_BOT_NAME"
         private const val EXTRA_FORCE = "tech.rymcg.ratchet.extra.VOICE_FORCE"
 
-        /** Plays a short test phrase immediately (for dialing in Media volume in settings). */
-        fun speakTest(context: Context) {
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val demoRunning = AtomicBoolean(false)
+
+        @Volatile
+        private var currentDemoLine: String = ""
+
+        @Volatile
+        private var demoListener: ((running: Boolean, line: String) -> Unit)? = null
+
+        fun isDemoRunning(): Boolean = demoRunning.get()
+
+        fun currentDemoSentence(): String = currentDemoLine
+
+        fun setDemoListener(listener: ((running: Boolean, line: String) -> Unit)?) {
+            demoListener = listener
+            if (listener != null) {
+                val running = demoRunning.get()
+                val line = currentDemoLine
+                mainHandler.post { listener(running, line) }
+            }
+        }
+
+        private fun notifyDemoState(running: Boolean, line: String) {
+            currentDemoLine = if (running) line else ""
+            val listener = demoListener ?: return
+            mainHandler.post { listener(running, currentDemoLine) }
+        }
+
+        /** Starts the looping Harvard-sentences TTS demo on the Assistant stream. */
+        fun startDemo(context: Context) {
             val intent = Intent(context, BackgroundVoiceService::class.java).apply {
-                putExtra(EXTRA_TEXT, "Ratchet background voice test. Volume follows your Android Media slider.")
-                putExtra(EXTRA_VOICE, "")
-                putExtra(EXTRA_BOT_NAME, "")
-                putExtra(EXTRA_FORCE, true)
+                action = ACTION_START_DEMO
             }
             try {
                 ContextCompat.startForegroundService(context, intent)
             } catch (e: Exception) {
-                Log.w(TAG, "could not start BackgroundVoiceService test", e)
+                Log.w(TAG, "could not start BackgroundVoiceService demo", e)
+            }
+        }
+
+        /** Stops the looping Voice Demo immediately. */
+        fun stopDemo(context: Context) {
+            if (!demoRunning.get()) return
+            val intent = Intent(context, BackgroundVoiceService::class.java).apply {
+                action = ACTION_STOP_DEMO
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+                demoRunning.set(false)
+                notifyDemoState(false, "")
             }
         }
 

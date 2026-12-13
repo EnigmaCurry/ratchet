@@ -151,7 +151,16 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:text="@string/settings_bg_voice_test" />
+            android:text="@string/settings_bg_voice_demo_start" />
+
+        <TextView
+            android:id="@+id/settings_bg_voice_demo_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:textAppearance="?attr/textAppearanceBody2"
+            android:lineSpacingExtra="4dp"
+            android:visibility="gone" />
 
     </LinearLayout>
 

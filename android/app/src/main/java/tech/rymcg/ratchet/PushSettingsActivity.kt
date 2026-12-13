@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.RadioGroup
@@ -101,15 +102,54 @@ class PushSettingsActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.settings_bg_voice_test).setOnClickListener {
-            BackgroundVoiceService.speakTest(this)
+            if (BackgroundVoiceService.isDemoRunning()) {
+                BackgroundVoiceService.stopDemo(this)
+            } else {
+                BackgroundVoiceService.startDemo(this)
+            }
         }
 
         refreshStatus(status, detail)
     }
 
+    override fun onStart() {
+        super.onStart()
+        BackgroundVoiceService.setDemoListener { running, line ->
+            updateDemoUi(running, line)
+        }
+    }
+
+    override fun onStop() {
+        BackgroundVoiceService.setDemoListener(null)
+        if (BackgroundVoiceService.isDemoRunning()) {
+            BackgroundVoiceService.stopDemo(this)
+        }
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         refreshStatus(findViewById(R.id.settings_status), findViewById(R.id.settings_detail))
+        updateDemoUi(BackgroundVoiceService.isDemoRunning(), BackgroundVoiceService.currentDemoSentence())
+    }
+
+    private fun updateDemoUi(running: Boolean, currentSentence: String) {
+        val btn = findViewById<Button>(R.id.settings_bg_voice_test)
+        val status = findViewById<TextView>(R.id.settings_bg_voice_demo_status)
+        if (running) {
+            btn.setText(R.string.settings_bg_voice_demo_stop)
+            status.visibility = View.VISIBLE
+            status.text = buildString {
+                append(getString(R.string.settings_bg_voice_demo_hint))
+                if (currentSentence.isNotBlank()) {
+                    append("\n\n“").append(currentSentence).append("”")
+                }
+            }
+        } else {
+            btn.setText(R.string.settings_bg_voice_demo_start)
+            status.visibility = View.GONE
+            status.text = ""
+        }
     }
 
     private fun refreshStatus(status: TextView, detail: TextView) {
