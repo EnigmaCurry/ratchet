@@ -105,3 +105,7 @@ never touches the Control Plane disk.
   archive's `uv` flag is set, runs the `hmac-secret` assertion, and atomically
   writes the recovered `.7z` archive. `--prf-output-b64` supplies the 32-byte PRF
   output directly for automated tests (add `--credential-id` to select a slot).
+
+## License
+
+[MIT](LICENSE) © 2026 EnigmaCurry
