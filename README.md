@@ -11,6 +11,19 @@ OpenAI-compatible endpoint, with a local model as the first-class case.
 Nothing leaves your infrastructure unless a bot you instructed sends it
 there.
 
+<!-- SCREENSHOT: docs/images/chat.png
+     The desktop web UI with a bot mid-conversation: Pod sidebar on the left
+     (two or three Pods, one running, one locked), the bot's avatar TV in the
+     corner, and a chat showing a finished turn with its Thought / Steps
+     chips, some rendered Markdown (a table or Mermaid diagram), and the
+     composer. Dark theme, about 1600x1000, no real hostnames, emails or
+     secrets visible. When the file exists, uncomment:
+
+<p align="center">
+  <img src="docs/images/chat.png" alt="A conversation with a bot in the Ratchet web UI" width="900">
+</p>
+-->
+
 ## The idea
 
 Most agent tools are a session: you open one, work, and close it. Ratchet
@@ -83,6 +96,18 @@ treats an agent as a standing member of staff.
 - **Avatars.** Every bot has an animated face on a small CRT: a
   vector-phosphor robot with themes, head shapes and chest emblems, or a
   textured 3D head. Bots can restyle themselves.
+
+<!-- SCREENSHOT: docs/images/avatars.png
+     A row of four to six avatars side by side, cropped to the CRT TV set:
+     a few vector-phosphor robots in different themes (classic, outrun,
+     amber-crt), head shapes and chest emblems, and one or two textured 3D
+     heads. One image about 1600x500, or separate crops stitched together.
+     When the file exists, uncomment:
+
+<p align="center">
+  <img src="docs/images/avatars.png" alt="Ratchet bot avatars: vector-phosphor robots and textured 3D heads" width="900">
+</p>
+-->
 
 ## On your phone
 
