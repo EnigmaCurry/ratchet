@@ -1213,12 +1213,49 @@ function renderHeader() {
   updateTtsSpeakingPill();
 }
 
+let mobileSidebarHistoryPushed = false;
+let ignoringDrawerPop = false;
+let pendingDrawerRestoreHash = "";
+
+function isMobileDrawerViewport() {
+  return window.innerWidth <= 640;
+}
+
 function sidebarCollapsed() {
   return localStorage.getItem("ratchet.sidebar") === "collapsed";
 }
-function setSidebarCollapsed(v) {
+function setSidebarCollapsed(v, opts = {}) {
+  const wasCollapsed = document.body.classList.contains("sidebar-collapsed");
   localStorage.setItem("ratchet.sidebar", v ? "collapsed" : "open");
   document.body.classList.toggle("sidebar-collapsed", v);
+
+  // Sync a lightweight history sentinel when opening/closing the phone drawer
+  // so Android's system Back gesture dismisses the drawer instead of exiting.
+  if (!opts.skipHistory) {
+    if (!v && wasCollapsed && isMobileDrawerViewport() && !mobileSidebarHistoryPushed) {
+      try {
+        history.pushState({ ratchetDrawer: true }, "", location.href);
+        mobileSidebarHistoryPushed = true;
+      } catch {
+        /* ignore sandboxed history restrictions */
+      }
+    } else if (v && mobileSidebarHistoryPushed) {
+      mobileSidebarHistoryPushed = false;
+      if (!opts.fromPopstate) {
+        pendingDrawerRestoreHash = state.selectedBotId
+          ? "#/bot/" + encodeURIComponent(state.selectedBotId)
+          : location.hash;
+        ignoringDrawerPop = true;
+        try {
+          history.back();
+        } catch {
+          ignoringDrawerPop = false;
+          pendingDrawerRestoreHash = "";
+        }
+      }
+    }
+  }
+
   renderHeader();
   if (lastWorkspaceBreakpoint !== null) syncResponsiveWorkspaceMode();
   if (window.avatarTV) window.avatarTV.setVisible(!document.hidden);
@@ -16531,6 +16568,9 @@ document.addEventListener("click", (e) => {
     }
     case "select-bot":
       selectBot(el.dataset.botId);
+      if (isMobileDrawerViewport() && !sidebarCollapsed()) {
+        setSidebarCollapsed(true);
+      }
       break;
     case "new-bot": {
       const p = state.pods.find((x) => x.id === el.dataset.podId);
@@ -17324,6 +17364,127 @@ function setupChatPinchZoom() {
   appEl.addEventListener("touchcancel", endPinch, { passive: true });
 }
 
+function setupMobileSidebarGestures() {
+  const sidebar = document.getElementById("sidebar");
+  const backdrop = document.getElementById("sidebar-backdrop");
+  const tvDock = document.getElementById("avatar-tv-dock");
+
+  if (backdrop) {
+    backdrop.addEventListener("click", () => {
+      if (isMobileDrawerViewport() && !sidebarCollapsed()) {
+        setSidebarCollapsed(true);
+      }
+    });
+  }
+
+  // Android Back gesture / browser Back button dismisses the open phone drawer.
+  window.addEventListener("popstate", () => {
+    if (ignoringDrawerPop) {
+      ignoringDrawerPop = false;
+      const targetHash = pendingDrawerRestoreHash;
+      pendingDrawerRestoreHash = "";
+      if (targetHash && location.hash !== targetHash) {
+        try {
+          history.replaceState(null, "", targetHash);
+        } catch {
+          /* ignore */
+        }
+      }
+      return;
+    }
+    if (mobileSidebarHistoryPushed) {
+      mobileSidebarHistoryPushed = false;
+      if (!sidebarCollapsed()) {
+        setSidebarCollapsed(true, { fromPopstate: true });
+      }
+    }
+  });
+
+  if (!sidebar) return;
+
+  let tracking = false;
+  let swiping = false;
+  let startX = 0;
+  let startY = 0;
+  let startTime = 0;
+  let lastDx = 0;
+  let drawerWidth = 288;
+
+  const resetSwipeStyles = () => {
+    sidebar.classList.remove("is-swiping");
+    sidebar.style.transform = "";
+    if (backdrop) {
+      backdrop.classList.remove("is-swiping");
+      backdrop.style.opacity = "";
+    }
+  };
+
+  const onTouchStart = (e) => {
+    if (!isMobileDrawerViewport() || sidebarCollapsed()) return;
+    if (e.touches.length !== 1) {
+      if (swiping) resetSwipeStyles();
+      tracking = false;
+      swiping = false;
+      return;
+    }
+    tracking = true;
+    swiping = false;
+    startX = e.touches[0].clientX;
+    startY = e.touches[0].clientY;
+    startTime = Date.now();
+    lastDx = 0;
+    drawerWidth = Math.max(180, sidebar.getBoundingClientRect().width || 288);
+  };
+
+  const onTouchMove = (e) => {
+    if (!tracking || e.touches.length !== 1) return;
+    const dx = e.touches[0].clientX - startX;
+    const dy = e.touches[0].clientY - startY;
+    if (!swiping) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
+        // User is scrolling the sidebar vertically.
+        tracking = false;
+        return;
+      }
+      if (dx < -10 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+        swiping = true;
+        sidebar.classList.add("is-swiping");
+        if (backdrop) backdrop.classList.add("is-swiping");
+      } else {
+        return;
+      }
+    }
+    e.preventDefault();
+    lastDx = Math.min(0, dx);
+    sidebar.style.transform = `translateX(${lastDx}px)`;
+    if (backdrop) {
+      const progress = Math.max(0, Math.min(1, 1 + lastDx / drawerWidth));
+      backdrop.style.opacity = String(progress);
+    }
+  };
+
+  const onTouchEnd = () => {
+    if (!tracking) return;
+    tracking = false;
+    if (!swiping) return;
+    swiping = false;
+    const elapsed = Math.max(1, Date.now() - startTime);
+    const velocity = -lastDx / elapsed; // px/ms leftward
+    resetSwipeStyles();
+    if (-lastDx >= Math.min(84, drawerWidth * 0.25) || velocity >= 0.35) {
+      setSidebarCollapsed(true);
+    }
+  };
+
+  for (const el of [sidebar, backdrop, tvDock]) {
+    if (!el) continue;
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
@@ -17340,7 +17501,7 @@ async function init() {
   if (window.innerWidth <= 640 && storageGet("ratchet.sidebar") === null) {
     storageSet("ratchet.sidebar", "collapsed");
   }
-  setSidebarCollapsed(sidebarCollapsed());
+  setSidebarCollapsed(sidebarCollapsed(), { skipHistory: true });
   state.workspaceView = workspaceViewInitial();
   state.workspaceSplitPx = workspaceSplitPxInitial();
   state.workspaceTreePx = workspaceTreePxInitial();
@@ -17348,6 +17509,7 @@ async function init() {
   state.mobileActivePane = "chat";
   mountAvatarTV();
   setupChatPinchZoom();
+  setupMobileSidebarGestures();
   window.addEventListener("resize", syncResponsiveWorkspaceMode);
   window.addEventListener("resize", () => {
     const ta = $("#composer-input");
@@ -17378,6 +17540,7 @@ async function init() {
   // Repeat notification taps inside an already-open TWA navigate to
   // #/bot/<id>; switch the active bot live without a full reload.
   window.addEventListener("hashchange", () => {
+    if (ignoringDrawerPop) return;
     const id = deepLinkBotIdFromHash();
     if (!id) return;
     const pod = findPodForBot(id);

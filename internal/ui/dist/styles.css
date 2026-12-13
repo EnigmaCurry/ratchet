@@ -429,6 +429,7 @@ body.sidebar-collapsed .sidebar {
   overflow: hidden;
   pointer-events: none;
 }
+.sidebar-backdrop { display: none; }
 
 .sidebar-tv-spacer {
   flex: 0 0 auto;
@@ -4062,6 +4063,25 @@ body.ws-narrow .ws-close-wide { display: none; }
     opacity: 1;
     pointer-events: none;
     overflow: hidden;
+  }
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: rgba(4, 7, 13, 0.56);
+    opacity: 1;
+    pointer-events: auto;
+    transition: opacity 0.2s ease;
+    touch-action: none;
+  }
+  body.sidebar-collapsed .sidebar-backdrop {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .sidebar.is-swiping,
+  .sidebar-backdrop.is-swiping {
+    transition: none !important;
   }
   .user-email-btn { max-width: 190px; }
   .draw-divider { display: none; }
