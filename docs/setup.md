@@ -53,18 +53,32 @@ Supported `RATCHET_TLS_MODE` values:
 | `acme-dns` | Let's Encrypt DNS-01 via `acme-dns` CNAME delegation (no public port 443 required) | `:443` (or any port) |
 | `files` | Existing PEM cert/key files (`RATCHET_TLS_CERT_FILE`, `RATCHET_TLS_KEY_FILE`, reloadable via `SIGHUP`) | `:443` (or any port) |
 
-### First-boot passkey enrollment
+### First-boot passkey enrollment & inviting users
 
 When starting with an empty database in `fido` mode, Ratchet prints a single-use
-15-minute enrollment URL to the log (`https://<host>/login#bootstrap=<token>`).
+15-minute admin bootstrap URL to the log (`https://<host>/login#bootstrap=<token>`).
 Open it in your browser, enroll your first FIDO2 passkey, and add backup keys
-anytime from **Security → Login Passkeys** or via CLI:
+anytime from **Security → Login Passkeys**.
+
+There is **no open registration**. To add another user, an administrator mints a
+single-use invite link from **Account Menu → Users & Invites** or via CLI:
 
 ```bash
 ratchet --env-file /etc/ratchet/ratchet.env auth bootstrap
+ratchet --env-file /etc/ratchet/ratchet.env auth invite --username alice --role user --max-pods 4 --max-running-pods 2 --max-cpus 4 --max-memory-mb 4096
+ratchet --env-file /etc/ratchet/ratchet.env auth users
 ratchet --env-file /etc/ratchet/ratchet.env auth sessions
 ratchet --env-file /etc/ratchet/ratchet.env auth revoke-all
 ```
+
+Opening the invite URL (`/login#invite=<token>`) requires FIDO2 passkey
+registration as the first step, then redirects the new user to customize their
+username, display name, and email. Each user's Pods, bots, files, terminals,
+webhooks, SSE events, push notifications, and Vault keys are isolated by default.
+
+Global default per-user quotas (when a user's individual quota is `0`) can be
+set with `RATCHET_DEFAULT_USER_MAX_PODS`, `RATCHET_DEFAULT_USER_MAX_RUNNING_PODS`,
+`RATCHET_DEFAULT_USER_MAX_CPUS`, and `RATCHET_DEFAULT_USER_MAX_MEMORY_MB`.
 
 ## Option B: Docker Compose (`d.rymcg.tech` Traefik TCP TLS passthrough)
 
