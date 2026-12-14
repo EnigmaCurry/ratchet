@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -102,6 +103,11 @@ func main() {
 	}
 	sb.SetKeyring(vt)
 	st.SetKeyring(vt)
+	go func() {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sb.RuntimeInfo(probeCtx)
+	}()
 
 	llmClient := llm.NewClient(
 		cfg.LLMBaseURL,
@@ -267,12 +273,7 @@ func main() {
 					CreatedAt: time.Now().UTC(),
 					ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
 				}); cerr == nil {
-					setupURL := "/login#bootstrap=" + raw
-					if origin := cfg.EffectiveOrigin(); origin != "" {
-						setupURL = origin + setupURL
-					} else if addr := cfg.EffectiveListenAddr(); addr != "" {
-						setupURL = "https://" + addr + setupURL
-					}
+					setupURL := formatBootstrapSetupURL(cfg, raw)
 					log.Printf("ratchet: one-time setup token (expires in 15m): %s", setupURL)
 				} else {
 					log.Printf("ratchet [ERROR] mint bootstrap token: %v", cerr)
@@ -373,4 +374,31 @@ func runVaultReset(args []string) int {
 	}
 	fmt.Printf("Vault reset complete (removed %d WebAuthn key(s), %d Vault config(s), %d encrypted Pod(s)).\n", credsDel, vaultsDel, len(encPods))
 	return 0
+}
+
+// formatBootstrapSetupURL builds the HTTPS login URL printed for one-time FIDO2
+// bootstrap/enrollment tokens. Loopback IP literals (127.0.0.1 / ::1) and
+// wildcard bind addresses (0.0.0.0 / :: / "") are rewritten to "localhost"
+// because browsers reject IP literals as WebAuthn RP IDs.
+func formatBootstrapSetupURL(cfg config.Config, rawToken string) string {
+	suffix := "/login#bootstrap=" + rawToken
+	if origin := strings.TrimRight(cfg.EffectiveOrigin(), "/"); origin != "" {
+		return origin + suffix
+	}
+	addr := strings.TrimSpace(cfg.EffectiveListenAddr())
+	if addr == "" {
+		return suffix
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "https://" + addr + suffix
+	}
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "", "127.0.0.1", "::1", "0.0.0.0", "::":
+		host = "localhost"
+	}
+	if port == "" || port == "443" {
+		return "https://" + host + suffix
+	}
+	return "https://" + net.JoinHostPort(host, port) + suffix
 }

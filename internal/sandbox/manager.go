@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -80,9 +81,10 @@ type SandboxManager struct {
 
 	reapOnce sync.Once
 
-	rtMu     sync.Mutex
-	rtCached bool
-	rtInfo   RuntimeInfo
+	rtMu           sync.Mutex
+	rtCached       bool
+	rtInfo         RuntimeInfo
+	podmanWarnOnce sync.Once
 }
 
 // RuntimeInfo returns cached container engine metadata probed from GET /info,
@@ -112,6 +114,12 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 	m.rtInfo = info
 	m.rtCached = true
 	m.rtMu.Unlock()
+
+	if info.IsPodman() {
+		m.podmanWarnOnce.Do(func() {
+			log.Printf("ratchet [WARN] Podman container backend is EXPERIMENTAL (host=%s, rootless=%v); Docker is the primary supported backend and encrypted Pods or cgroup limits may behave differently on Podman", m.cfg.DockerHost, info.Rootless)
+		})
+	}
 	return info
 }
 
@@ -362,6 +370,9 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	var securityOpt []string
 	workDir := workspaceDir
 	if pod.Encrypted {
+		if rt.IsPodman() {
+			log.Printf("ratchet [WARN] starting encrypted Pod %q on EXPERIMENTAL Podman backend (gocryptfs FUSE inside userns is experimental)", pod.Slug)
+		}
 		binds = []string{vol + ":" + cipherDir}
 		capAdd = []string{"SYS_ADMIN"}
 		devices = []DeviceMapping{{

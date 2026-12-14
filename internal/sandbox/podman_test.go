@@ -1,12 +1,15 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -186,4 +189,36 @@ func TestInspectRuntimeAndPodmanHostConfig(t *testing.T) {
 		t.Fatalf("proxy fallback RuntimeInfo = %+v, want Docker defaults", rtProxy)
 	}
 	_ = model.Pod{}
+}
+
+func TestPodmanRuntimeLogsExperimentalWarningOnce(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "Libpod/5.2.0")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ServerVersion":   "5.2.0",
+			"CgroupVersion":   "2",
+			"SecurityOptions": []string{"name=rootless"},
+		})
+	}))
+	defer srv.Close()
+
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(prev)
+
+	mgr, err := NewManager(config.Config{DockerHost: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mgr.RuntimeInfo(context.Background())
+	_ = mgr.RuntimeInfo(context.Background())
+
+	out := buf.String()
+	if !strings.Contains(out, "Podman container backend is EXPERIMENTAL") {
+		t.Fatalf("expected experimental Podman warning in logs, got %q", out)
+	}
+	if strings.Count(out, "Podman container backend is EXPERIMENTAL") != 1 {
+		t.Fatalf("expected warning exactly once, got %q", out)
+	}
 }

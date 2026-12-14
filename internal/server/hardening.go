@@ -71,13 +71,17 @@ func (s *Server) expectedOrigin(r *http.Request) string {
 }
 
 // withSecurityHeaders wraps a handler with internet-facing HTTPS hardening headers.
+// HSTS is omitted in selfsigned mode so browsers allow bypassing the local
+// self-signed certificate warning during dev/LAN use.
 func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Strict-Transport-Security", "max-age=31536000")
+		if s.deps.Cfg.EffectiveTLSMode() != "selfsigned" {
+			h.Set("Strict-Transport-Security", "max-age=31536000")
+		}
 		next.ServeHTTP(w, r)
 	})
 }

@@ -122,3 +122,37 @@ func TestRunDoctorChecks(t *testing.T) {
 		t.Fatalf("unexpected doctor checks: %+v", checks)
 	}
 }
+
+func TestFormatBootstrapSetupURL(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  config.Config
+		want string
+	}{
+		{
+			name: "default selfsigned loopback IPv4 rewrites to localhost for WebAuthn",
+			cfg:  config.Config{TLSMode: "selfsigned", ListenAddr: "127.0.0.1:8443", ListenAddrExplicit: true},
+			want: "https://localhost:8443/login#bootstrap=tok123",
+		},
+		{
+			name: "IPv6 loopback rewrites to localhost",
+			cfg:  config.Config{TLSMode: "selfsigned", ListenAddr: "[::1]:8443", ListenAddrExplicit: true},
+			want: "https://localhost:8443/login#bootstrap=tok123",
+		},
+		{
+			name: "wildcard port rewrites to localhost",
+			cfg:  config.Config{TLSMode: "selfsigned", ListenAddr: ":8443", ListenAddrExplicit: true},
+			want: "https://localhost:8443/login#bootstrap=tok123",
+		},
+		{
+			name: "pinned PublicURL takes precedence",
+			cfg:  config.Config{TLSMode: "acme-alpn", PublicURL: "https://ratchet.example.com/", ListenAddr: ":8443", ListenAddrExplicit: true},
+			want: "https://ratchet.example.com/login#bootstrap=tok123",
+		},
+	}
+	for _, tc := range cases {
+		if got := formatBootstrapSetupURL(tc.cfg, "tok123"); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

@@ -34,7 +34,7 @@ func runSandboxBuild(args []string) int {
 	cfg := config.FromEnv()
 	fs := flag.NewFlagSet("sandbox build", flag.ContinueOnError)
 	tag := fs.String("tag", cfg.SandboxImage, "Image tag to build (default RATCHET_SANDBOX_IMAGE or ratchet-sandbox:latest)")
-	runtime := fs.String("runtime", cfg.ContainerRuntime, "Container CLI: auto, docker, or podman")
+	runtime := fs.String("runtime", cfg.ContainerRuntime, "Container CLI: auto, docker, or podman (experimental)")
 	dockerfilePath := fs.String("dockerfile", "", "Optional custom Dockerfile path (default: embedded ratchet-sandbox Dockerfile)")
 	noCache := fs.Bool("no-cache", false, "Pass --no-cache to container build")
 	fs.SetOutput(os.Stderr)
@@ -49,6 +49,9 @@ func runSandboxBuild(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ratchet sandbox build: %v\n", err)
 		return 1
+	}
+	if strings.Contains(strings.ToLower(filepath.Base(cliBin)), "podman") {
+		fmt.Fprintln(os.Stderr, "Warning: Podman backend is experimental; Docker is the primary supported backend.")
 	}
 
 	buildDir := ""

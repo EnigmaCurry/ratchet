@@ -85,10 +85,7 @@ func runAuthBootstrap(args []string) int {
 		return 1
 	}
 
-	setupURL := "/login#bootstrap=" + raw
-	if origin := cfg.EffectiveOrigin(); origin != "" {
-		setupURL = origin + setupURL
-	}
+	setupURL := formatBootstrapSetupURL(cfg, raw)
 	fmt.Printf("Bootstrap token (purpose=%s, user=%q, expires in %s):\n", purpose, owner, ttl)
 	fmt.Printf("  raw: %s\n", raw)
 	fmt.Printf("  url: %s\n", setupURL)

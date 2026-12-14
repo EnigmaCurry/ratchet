@@ -49,8 +49,8 @@ type Config struct {
 	WebAuthnRPID     string
 	WebAuthnOrigin   string
 
-	// Docker / Podman / Sandbox
-	ContainerRuntime   string // ""/"auto", "docker", "podman"
+	// Docker / Podman (experimental) / Sandbox
+	ContainerRuntime   string // ""/"auto", "docker", "podman" (experimental)
 	DockerHost         string
 	SandboxImage       string
 	DefaultIdleReapS   int

@@ -26,7 +26,7 @@ Commands:
   serve                         Run the Ratchet control plane daemon (default)
   init                          Interactive / scripted setup writing ratchet.env
   doctor                        Run preflight checks (config, auth, TLS, runtime, FUSE, LLM)
-  sandbox build|dockerfile      Build ratchet-sandbox image locally (Docker or Podman) without cloning
+  sandbox build|dockerfile      Build ratchet-sandbox image locally (Docker or experimental Podman) without cloning
   tls acme-dns register|check   Register acme-dns credentials or verify DNS CNAME
   service systemd               Print a hardened systemd service unit (--user for rootless)
   auth bootstrap|sessions|revoke-all
@@ -363,7 +363,7 @@ func runService(args []string) int {
 	}
 	cfg := config.FromEnv()
 	fs := flag.NewFlagSet("service systemd", flag.ContinueOnError)
-	userUnit := fs.Bool("user", false, "Generate a rootless systemd --user unit (ideal for rootless Podman)")
+	userUnit := fs.Bool("user", false, "Generate a rootless systemd --user unit (for experimental rootless Podman)")
 	binPath := fs.String("bin", "/usr/local/bin/ratchet", "Path to ratchet binary")
 	envFile := fs.String("env-file", filepath.Join(cfg.DataDir, "ratchet.env"), "Path to ratchet.env file")
 	dataDir := fs.String("data-dir", cfg.DataDir, "Path to Ratchet data directory")
@@ -581,8 +581,13 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 		add("container-runtime", "WARN", fmt.Sprintf("%s unreachable: %v%s", cfg.DockerHost, err, tip))
 	} else {
 		detail := fmt.Sprintf("%s reachable", cfg.DockerHost)
+		status := "PASS"
+		isPodman := strings.EqualFold(cfg.ContainerRuntime, "podman") || strings.Contains(strings.ToLower(cfg.DockerHost), "podman")
 		if dc, derr := sandbox.NewDockerClient(cfg.DockerHost); derr == nil {
 			if info, ierr := dc.InspectRuntime(ctx); ierr == nil {
+				if info.IsPodman() {
+					isPodman = true
+				}
 				mode := info.Kind
 				if info.Rootless {
 					mode += " (rootless)"
@@ -591,7 +596,11 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 					cfg.DockerHost, mode, info.CgroupVersion, info.SwapLimit, info.SELinux, info.AppArmor)
 			}
 		}
-		add("container-runtime", "PASS", detail)
+		if isPodman {
+			status = "WARN"
+			detail += " — Podman backend is EXPERIMENTAL"
+		}
+		add("container-runtime", status, detail)
 	}
 
 	// 6. /dev/fuse availability (for encrypted Pods)

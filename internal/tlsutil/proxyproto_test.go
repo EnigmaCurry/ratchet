@@ -234,3 +234,103 @@ func TestProxyProtocolUntrustedPeerCannotSpoofIP(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestInitTLSConfigALPNAndProxyProtoV2Handshake(t *testing.T) {
+	// 1. Verify initTLSConfig configures AltTLSALPNPort & ListenHost from the
+	// actual bound listener address without calling ManageSync yet, and keeps
+	// acme-tls/1 in NextProtos.
+	mgr := NewManager(config.Config{
+		TLSMode:       "acme-alpn",
+		TLSDomain:     "ratchet.example.com",
+		TLSStorageDir: t.TempDir(),
+	})
+	tlsCfg, domain, err := mgr.initTLSConfig("127.0.0.1:8443", "")
+	if err != nil {
+		t.Fatalf("initTLSConfig: %v", err)
+	}
+	if domain != "ratchet.example.com" {
+		t.Fatalf("domain = %q, want ratchet.example.com", domain)
+	}
+	if mgr.issuer == nil || mgr.issuer.AltTLSALPNPort != 8443 || mgr.issuer.ListenHost != "127.0.0.1" {
+		t.Fatalf("issuer ports/host = %+v, want ListenHost=127.0.0.1 AltTLSALPNPort=8443", mgr.issuer)
+	}
+	hasALPN := false
+	for _, p := range tlsCfg.NextProtos {
+		if p == "acme-tls/1" {
+			hasALPN = true
+			break
+		}
+	}
+	if !hasALPN {
+		t.Fatalf("tlsCfg.NextProtos = %v, missing acme-tls/1", tlsCfg.NextProtos)
+	}
+
+	// 2. Verify a TLS handshake requesting ALPN "acme-tls/1" arriving behind a
+	// HAProxy PROXY Protocol v2 header (Traefik TCP TLS passthrough) succeeds on
+	// ProxyProtoListener + tls.NewListener and preserves the proxied client IP.
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "alpn.crt")
+	keyPath := filepath.Join(dir, "alpn.key")
+	leaf := writeSelfSignedPair(t, certPath, keyPath, "localhost", time.Now().Add(time.Hour))
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawLn.Close()
+	ppLn, err := NewProxyProtoListener(rawLn, []string{"127.0.0.1/32"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alpnSrvTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"acme-tls/1", "h2", "http/1.1"},
+		Certificates: []tls.Certificate{pair},
+	}
+	tlsLn := tls.NewListener(ppLn, alpnSrvTLS)
+
+	gotPeerCh := make(chan string, 1)
+	go func() {
+		c, err := tlsLn.Accept()
+		if err != nil {
+			gotPeerCh <- "accept-err:" + err.Error()
+			return
+		}
+		defer c.Close()
+		tc := c.(*tls.Conn)
+		if err := tc.Handshake(); err != nil {
+			gotPeerCh <- "handshake-err:" + err.Error()
+			return
+		}
+		gotPeerCh <- tc.RemoteAddr().String() + "|" + tc.ConnectionState().NegotiatedProtocol
+	}()
+
+	rawConn, err := net.DialTimeout("tcp", rawLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	if _, err := rawConn.Write(encodeProxyV2IPv4(net.ParseIP("203.0.113.55"), net.ParseIP("10.0.0.5"), 51234, 443, nil)); err != nil {
+		t.Fatal(err)
+	}
+	clientTLS := tls.Client(rawConn, &tls.Config{
+		RootCAs:    pool,
+		ServerName: "localhost",
+		NextProtos: []string{"acme-tls/1"},
+	})
+	if err := clientTLS.Handshake(); err != nil {
+		t.Fatalf("acme-tls/1 handshake behind PROXY v2 failed: %v", err)
+	}
+	if got := clientTLS.ConnectionState().NegotiatedProtocol; got != "acme-tls/1" {
+		t.Fatalf("client negotiated protocol = %q, want acme-tls/1", got)
+	}
+	if peer := <-gotPeerCh; peer != "203.0.113.55:51234|acme-tls/1" {
+		t.Fatalf("server saw %q, want 203.0.113.55:51234|acme-tls/1", peer)
+	}
+}

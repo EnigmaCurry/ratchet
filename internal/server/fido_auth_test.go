@@ -538,11 +538,27 @@ func TestAuthStatusProxyModeAndSecurityHeaders(t *testing.T) {
 		t.Fatalf("default fido server accepted spoofed X-Forwarded-User: code=%d", rrSpoof.Code)
 	}
 
-	// Security headers are applied globally.
+	// Security headers are applied globally; HSTS is omitted in selfsigned mode
+	// and sent in ACME/files modes.
 	rr = doFidoJSON(t, srv, http.MethodGet, "/healthz", nil, nil, nil)
 	if rr.Header().Get("X-Content-Type-Options") != "nosniff" ||
 		rr.Header().Get("X-Frame-Options") != "DENY" ||
 		rr.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatalf("missing security headers: %v", rr.Header())
+	}
+	if hsts := rr.Header().Get("Strict-Transport-Security"); hsts != "" {
+		t.Fatalf("selfsigned mode should omit HSTS, got %q", hsts)
+	}
+
+	acmeSrv := server.New(server.Deps{
+		Cfg:             config.Config{AuthMode: "fido", TLSMode: "acme-alpn", PublicURL: "https://ratchet.example.com"},
+		Store:           st,
+		AuthMiddleware:  auth.SessionMiddleware(auth.SessionMiddlewareOptions{LookupSession: st.GetAuthSessionByTokenHash, TouchSession: st.TouchAuthSession}),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	rrACME := doFidoJSON(t, acmeSrv, http.MethodGet, "/healthz", nil, nil, nil)
+	if hsts := rrACME.Header().Get("Strict-Transport-Security"); hsts != "max-age=31536000" {
+		t.Fatalf("acme-alpn HSTS = %q, want max-age=31536000", hsts)
 	}
 }
