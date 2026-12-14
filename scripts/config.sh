@@ -304,6 +304,12 @@ ask_var "RATCHET_ACME_EMAIL" \
     "Email address for Let's Encrypt ACME account (recommended for acme-alpn/acme-dns)" \
     ""
 
+if [[ "$(dotenv_get "$ENV_FILE" "RATCHET_TLS_MODE")" == "acme-dns" ]]; then
+    ask_var "RATCHET_ACME_DNS_SERVER" \
+        "acme-dns API server URL for DNS-01 (public default, or your own acme-dns instance)" \
+        "https://auth.acme-dns.io"
+fi
+
 ask_var "RATCHET_LLM_BASE_URL" \
     "Bifrost / OpenAI-compatible LLM base URL" \
     "http://bifrost:8080/v1"
@@ -384,3 +390,12 @@ printf ' Configured %s (context=%s, host=%s, tls=passthrough/%s, auth=fido)\n' "
 printf '%s\n\n' '------------------------------------------------------------'
 printf "Remember to run the 'install' command to deploy your changes:\n\n"
 printf '   just install\n\n'
+if [[ "${FINAL_TLS:-}" == "acme-dns" ]]; then
+    printf 'TLS mode is acme-dns: `just install` registers with %s\n' "$(cur_or_default "RATCHET_ACME_DNS_SERVER" "https://auth.acme-dns.io")"
+    printf '(an existing registration is kept) and prints a CNAME record:\n\n'
+    printf '   _acme-challenge.%s CNAME <id>.<acme-dns-domain>.\n\n' "$FINAL_HOST"
+    printf 'Publish that record in DNS, then verify and restart:\n\n'
+    printf '   just acme-dns check\n'
+    printf '   just restart\n\n'
+    printf 'Run `just acme-dns` at any time to print the record again.\n\n'
+fi

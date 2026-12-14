@@ -52,6 +52,10 @@ sync-reinstall *args:
 destroy *args:
     bash ./scripts/deploy.sh destroy {{args}}
 
+# Start over with an empty instance (database, passkeys, pods) but keep the TLS certificate and acme-dns registration (prompts for confirmation)
+reset *args:
+    bash ./scripts/deploy.sh reset {{args}}
+
 # Start deployed services without rebuilding
 start *args:
     bash ./scripts/deploy.sh start {{args}}
@@ -79,6 +83,18 @@ logs *args:
 # Open https://$RATCHET_TRAEFIK_HOST in your browser
 open:
     bash ./scripts/deploy.sh open
+
+# Register acme-dns credentials in the ratchet-data volume (keeps existing ones) and print the CNAME, or `just acme-dns check`
+acme-dns *args:
+    bash ./scripts/deploy.sh acme-dns {{args}}
+
+# Print a one-time passkey enrollment URL from the running deployment (first login, or adding another passkey)
+bootstrap *args:
+    bash ./scripts/deploy.sh auth bootstrap {{args}}
+
+# Built-in FIDO2 auth admin on the running deployment: `just auth bootstrap|sessions|revoke-all`
+auth *args:
+    bash ./scripts/deploy.sh auth {{args}}
 
 # Break-glass zero-knowledge Vault reset on the target Docker context (e.g. if all hardware keys & recovery key were lost)
 vault-reset *args:

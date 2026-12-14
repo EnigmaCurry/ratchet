@@ -194,6 +194,14 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// In fido mode every new key is also a login passkey, so adding one must be
+	// authorized by an existing key. Login-only keys cannot step up (they hold no
+	// Vault slot): enable the Vault on one of them first.
+	if vcfg == nil && len(creds) > 0 && s.deps.Cfg.EffectiveAuthMode() == "fido" {
+		writeError(w, http.StatusConflict, "Enable the Vault on one of your existing keys first, then add more keys.")
+		return
+	}
+
 	var prfSalt string
 	if vcfg != nil {
 		if !s.deps.Vault.ValidStepUpToken(user, req.StepUpToken) {
@@ -366,31 +374,13 @@ func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred mo
 
 	if vcfg == nil {
 		// First key enrollment: initialize zero-knowledge P-256 Vault keypair + Offline Recovery Key.
-		priv, pubB64, gerr := vault.GenerateVaultKeypair()
+		priv, cfg, rk, gerr := newVaultKeypair(user, cred.PRFSaltB64)
 		if gerr != nil {
 			return model.WebAuthnCredential{}, "", http.StatusInternalServerError, gerr
 		}
 		vaultPriv = priv
 		defer vault.ZeroBytes(vaultPriv)
-
-		rk, rerr := vault.GenerateRecoveryKey()
-		if rerr != nil {
-			return model.WebAuthnCredential{}, "", http.StatusInternalServerError, rerr
-		}
-		recSalt, recWrapped, werr := vault.WrapVaultKeyWithRecovery(vaultPriv, user, rk)
-		if werr != nil {
-			return model.WebAuthnCredential{}, "", http.StatusInternalServerError, werr
-		}
-		now := time.Now().UTC()
-		newVaultCfg = &model.VaultConfig{
-			User:               user,
-			PublicKeyB64:       pubB64,
-			PRFSaltB64:         cred.PRFSaltB64,
-			RecoverySaltB64:    recSalt,
-			RecoveryWrappedKey: recWrapped,
-			RecoveryRotatedAt:  &now,
-			CreatedAt:          now,
-		}
+		newVaultCfg = &cfg
 		oneTimeRecovery = rk
 	} else {
 		// Backup key enrollment: unwrap existing Vault private key from step-up grant.
@@ -426,6 +416,59 @@ func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred mo
 		return model.WebAuthnCredential{}, "", http.StatusBadRequest, err
 	}
 	return saved, oneTimeRecovery, http.StatusCreated, nil
+}
+
+// newVaultKeypair generates a fresh zero-knowledge P-256 Vault keypair and a
+// one-time offline recovery key for user. The returned config holds the public
+// key and the recovery-wrapped private key; the caller must wrap the returned
+// private key under a hardware key PRF output and then zero it.
+func newVaultKeypair(user, prfSaltB64 string) (vaultPriv []byte, cfg model.VaultConfig, recoveryKey string, err error) {
+	priv, pubB64, err := vault.GenerateVaultKeypair()
+	if err != nil {
+		return nil, model.VaultConfig{}, "", err
+	}
+	rk, err := vault.GenerateRecoveryKey()
+	if err != nil {
+		vault.ZeroBytes(priv)
+		return nil, model.VaultConfig{}, "", err
+	}
+	recSalt, recWrapped, err := vault.WrapVaultKeyWithRecovery(priv, user, rk)
+	if err != nil {
+		vault.ZeroBytes(priv)
+		return nil, model.VaultConfig{}, "", err
+	}
+	now := time.Now().UTC()
+	return priv, model.VaultConfig{
+		User:               user,
+		PublicKeyB64:       pubB64,
+		PRFSaltB64:         prfSaltB64,
+		RecoverySaltB64:    recSalt,
+		RecoveryWrappedKey: recWrapped,
+		RecoveryRotatedAt:  &now,
+		CreatedAt:          now,
+	}, rk, nil
+}
+
+// initVaultForCredential creates the Vault for user (which must not have one
+// yet) with cred as its first PRF unlock slot: it saves the vault config and
+// returns the credential's wrapped key and the one-time recovery key.
+func (s *Server) initVaultForCredential(ctx context.Context, user string, cred model.WebAuthnCredential, prfOutputB64 string) (wrappedKey, recoveryKey string, err error) {
+	if strings.TrimSpace(prfOutputB64) == "" {
+		return "", "", errors.New("security key did not return a WebAuthn PRF output")
+	}
+	priv, cfg, rk, err := newVaultKeypair(user, cred.PRFSaltB64)
+	if err != nil {
+		return "", "", err
+	}
+	defer vault.ZeroBytes(priv)
+	wrapped, err := vault.WrapVaultKeyWithPRF(priv, user, cred.CredentialIDB64, prfOutputB64)
+	if err != nil {
+		return "", "", err
+	}
+	if err := s.deps.Store.SaveVaultConfig(ctx, cfg); err != nil {
+		return "", "", err
+	}
+	return wrapped, rk, nil
 }
 
 func (s *Server) handleWebAuthnAuthenticateBegin(w http.ResponseWriter, r *http.Request) {
@@ -896,4 +939,170 @@ func (s *Server) handleLockPod(w http.ResponseWriter, r *http.Request) {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: st})
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+// --- Enable Vault on a login-only key ---------------------------------------
+//
+// Every key should both sign in and unlock the Vault. A key can still end up
+// login-only (enrolled before the Vault existed, or re-enrolled with a CLI
+// token after losing all keys); these endpoints add its Vault slot with one
+// touch. If no Vault exists yet, this creates it (returning the recovery key);
+// otherwise a step-up grant carrying the Vault private key is required.
+
+type enableVaultRequest struct {
+	StepUpToken string                          `json:"step_up_token"`
+	ChallengeID string                          `json:"challenge_id"`
+	Credential  *model.WebAuthnAssertionPayload `json:"credential"`
+	PRFOutput   string                          `json:"prf_output"`
+}
+
+// loginOnlyCredential returns user's credential with row id credRowID if it
+// has no Vault slot yet.
+func (s *Server) loginOnlyCredential(ctx context.Context, user, credRowID string) (model.WebAuthnCredential, *model.VaultConfig, int, error) {
+	vcfg, creds, err := s.effectiveVaultConfig(ctx, user)
+	if err != nil {
+		return model.WebAuthnCredential{}, nil, http.StatusInternalServerError, err
+	}
+	for _, c := range creds {
+		if c.ID != credRowID {
+			continue
+		}
+		if strings.TrimSpace(c.WrappedKey) != "" {
+			return model.WebAuthnCredential{}, nil, http.StatusConflict, errors.New("this key already unlocks the Vault")
+		}
+		return c, vcfg, http.StatusOK, nil
+	}
+	return model.WebAuthnCredential{}, nil, http.StatusNotFound, errors.New("unknown security key")
+}
+
+func (s *Server) handleEnableVaultBegin(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Vault == nil {
+		writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
+		return
+	}
+	user := s.deps.UserFromContext(r.Context())
+	var req enableVaultRequest
+	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	cred, vcfg, status, err := s.loginOnlyCredential(r.Context(), user, r.PathValue("credID"))
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	var salt string
+	if vcfg != nil {
+		if priv, ok := s.deps.Vault.StepUpVaultKey(user, req.StepUpToken); !ok || len(priv) == 0 {
+			vault.ZeroBytes(priv)
+			writeError(w, http.StatusForbidden, "Verify a Vault key or your offline recovery key before enabling the Vault on this key.")
+			return
+		} else {
+			vault.ZeroBytes(priv)
+		}
+		salt = vcfg.PRFSaltB64
+	} else {
+		salt = cred.PRFSaltB64
+		if salt == "" {
+			if salt, err = vault.GeneratePRFSalt(); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+	}
+	rpID := s.resolveRPID(r)
+	chalB64, opts, err := vault.BuildAssertionOptionsWithUV(rpID, salt, cred.UserVerification, []model.WebAuthnCredential{cred})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	chalID := s.issueFidoChallenge("enable-vault:"+cred.ID, user, chalB64, rpID, cred.UserVerification, salt)
+	writeJSON(w, http.StatusOK, model.WebAuthnBeginResponse{
+		ChallengeID: chalID,
+		PRFSalt:     salt,
+		PublicKey:   opts,
+	})
+}
+
+func (s *Server) handleEnableVaultFinish(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Vault == nil {
+		writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
+		return
+	}
+	user := s.deps.UserFromContext(r.Context())
+	var req enableVaultRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	credRowID := r.PathValue("credID")
+	ch, err := s.consumeFidoChallenge(req.ChallengeID, "enable-vault:"+credRowID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if ch.user != user {
+		writeError(w, http.StatusForbidden, "challenge was issued for another account")
+		return
+	}
+	if req.Credential == nil {
+		writeError(w, http.StatusBadRequest, "missing webauthn credential assertion")
+		return
+	}
+	if strings.TrimSpace(req.PRFOutput) == "" {
+		writeError(w, http.StatusBadRequest, "Security key did not return a WebAuthn PRF output; it may not support FIDO2 hmac-secret.")
+		return
+	}
+	cred, vcfg, status, err := s.loginOnlyCredential(r.Context(), user, credRowID)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	assertedID, err := canonicalAssertionCredID(req.Credential)
+	if err != nil || assertedID != cred.CredentialIDB64 {
+		writeError(w, http.StatusBadRequest, "touched a different security key")
+		return
+	}
+	newCount, err := vault.VerifyAssertion(ch.challengeB64, ch.rpID, s.allowedOrigins(r), cred, *req.Credential)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var wrapped, recoveryKey string
+	if vcfg == nil {
+		cred.PRFSaltB64 = ch.prfSaltB64
+		wrapped, recoveryKey, err = s.initVaultForCredential(r.Context(), user, cred, req.PRFOutput)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else {
+		if ch.prfSaltB64 != vcfg.PRFSaltB64 {
+			writeError(w, http.StatusConflict, "the Vault changed during setup; try again")
+			return
+		}
+		priv, ok := s.deps.Vault.StepUpVaultKey(user, req.StepUpToken)
+		if !ok || len(priv) != 32 {
+			vault.ZeroBytes(priv)
+			writeError(w, http.StatusForbidden, "step-up authorization expired; verify a Vault key or your offline recovery key")
+			return
+		}
+		wrapped, err = vault.WrapVaultKeyWithPRF(priv, user, cred.CredentialIDB64, req.PRFOutput)
+		vault.ZeroBytes(priv)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if err := s.deps.Store.EnableWebAuthnCredentialVault(r.Context(), cred.ID, user, wrapped, ch.prfSaltB64); err != nil {
+		if vcfg == nil {
+			_ = s.deps.Store.DeleteVaultConfig(r.Context(), user)
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	_ = s.deps.Store.UpdateWebAuthnCredentialUsage(r.Context(), cred.ID, newCount, time.Now().UTC())
+	resp := map[string]any{"ok": true}
+	if recoveryKey != "" {
+		resp["recovery_key"] = recoveryKey
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

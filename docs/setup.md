@@ -57,8 +57,12 @@ Supported `RATCHET_TLS_MODE` values:
 
 When starting with an empty database in `fido` mode, Ratchet prints a single-use
 15-minute admin bootstrap URL to the log (`https://<host>/login#bootstrap=<token>`).
-Open it in your browser, enroll your first FIDO2 passkey, and add backup keys
-anytime from **Security → Login Passkeys**.
+Open it in your browser and enroll your first FIDO2 passkey. That first key
+becomes your login passkey and also creates the zero-knowledge Vault used by
+encrypted Pods, so one key does both. This needs a key with WebAuthn PRF
+(`hmac-secret`) support, such as a YubiKey 5. Keys on firmware older than 5.8
+ask for a second touch. Ratchet then shows a one-time offline recovery key:
+save it, because no copy is kept. Add backup keys any time from **Security**.
 
 There is **no open registration**. To add another user, an administrator mints a
 single-use invite link from **Account Menu → Users & Invites** or via CLI:
@@ -109,8 +113,18 @@ forwards encrypted TLS directly to Ratchet without terminating TLS or external
 SSO, so Ratchet manages its own dedicated-CN certificate and FIDO2
 authentication.
 
-After first install, run `just logs` to grab the one-time first-boot enrollment
-URL (or run `docker compose exec ratchet ratchet auth bootstrap`).
+With `RATCHET_TLS_MODE=acme-dns`, `just install` first registers acme-dns
+credentials into the `ratchet-data` volume (an existing registration is kept)
+and prints the `_acme-challenge` CNAME record. Ratchet places no ACME order
+until that record resolves. Until then it checks DNS every 30 seconds and logs
+the record it needs. If issuance fails, Ratchet keeps running and retries after
+5 minutes, doubling the wait each time up to 6 hours, so it stays inside Let's
+Encrypt's rate limits. `just acme-dns` prints the record again, and
+`just acme-dns check` checks that DNS resolves it.
+
+After first install, run `just bootstrap` to print a one-time enrollment URL
+(valid for 15 minutes) and open it to register your first login passkey. The
+URL is also in `just logs` from first boot.
 
 ## Operating (Compose)
 
@@ -123,7 +137,9 @@ URL (or run `docker compose exec ratchet ratchet auth bootstrap`).
 | `just reinstall` | Uninstall and install again, keeping all volumes |
 | `just sync-reinstall` | Watch upstream GitHub pushes via `gh`; pull and reinstall on each |
 | `just uninstall` | Remove the containers, keeping the data, cache and `ratchet-ws-*` volumes |
-| `just destroy` | Remove the volumes too (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
+| `just reset` | Start over with an empty instance: delete the database, passkeys, pods and their `ratchet-ws-*` workspaces, but keep `/data/tls` (certificate and acme-dns registration) and model caches. Asks first; refused when `RATCHET_INSTANCE_PROTECTION=true` |
+| `just destroy` | Remove every volume including the TLS certificate, plus all pod containers, workspaces and networks (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
+| `just bootstrap` | Print a one-time passkey enrollment URL |
 | `just vault-reset` | Break-glass reset of the encryption vault after total key loss |
 
 `just help` lists every recipe.

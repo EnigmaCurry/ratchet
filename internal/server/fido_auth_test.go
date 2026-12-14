@@ -562,3 +562,326 @@ func TestAuthStatusProxyModeAndSecurityHeaders(t *testing.T) {
 		t.Fatalf("acme-alpn HSTS = %q, want max-age=31536000", hsts)
 	}
 }
+
+func TestFIDOBootstrapAccountName(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := newFidoServer(t, st, vault.New())
+	ctx := context.Background()
+
+	mint := func() string {
+		raw, hash, err := auth.GenerateToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.CreateBootstrapToken(ctx, model.AuthBootstrapToken{
+			TokenHash: hash, User: "owner", Purpose: "bootstrap",
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	beginUser := func(tok, user string) (int, string) {
+		rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/bootstrap/begin", map[string]any{"token": tok, "user": user}, nil, nil)
+		var body struct {
+			User string `json:"user"`
+		}
+		if rr.Code == http.StatusOK {
+			decodeJSONBody(t, rr, &body)
+		}
+		return rr.Code, body.User
+	}
+
+	// First enrollment: the typed account name wins over the token's "owner".
+	if code, user := beginUser(mint(), "ryan"); code != http.StatusOK || user != "ryan" {
+		t.Fatalf("first enrollment with name: code=%d user=%q, want 200 ryan", code, user)
+	}
+	// Blank falls back to the token's user.
+	if code, user := beginUser(mint(), ""); code != http.StatusOK || user != "owner" {
+		t.Fatalf("first enrollment blank: code=%d user=%q, want 200 owner", code, user)
+	}
+	// Invalid names are rejected.
+	if code, _ := beginUser(mint(), "bad name/../x"); code != http.StatusBadRequest {
+		t.Fatalf("invalid name code=%d, want 400", code)
+	}
+
+	// Once an owner exists, further passkeys enroll for that owner only.
+	if _, err := st.CreateWebAuthnCredential(ctx, model.WebAuthnCredential{
+		User: "ryan", Name: "Login Key", CredentialIDB64: "cred-ryan",
+		PublicKeyAlg: -7, PublicKeyB64: "pkix", CanLogin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code, user := beginUser(mint(), ""); code != http.StatusOK || user != "ryan" {
+		t.Fatalf("enroll blank with owner: code=%d user=%q, want 200 ryan", code, user)
+	}
+	if code, _ := beginUser(mint(), "mallory"); code != http.StatusForbidden {
+		t.Fatalf("enroll other name with owner: code=%d, want 403", code)
+	}
+}
+
+// bootstrapEnroll runs bootstrap begin+finish for a fresh key, passing prfOutput
+// (may be empty) to finish, and returns the decoded finish response and cookie.
+func bootstrapEnroll(t *testing.T, st model.Store, srv http.Handler, key *fidoKey, prfOutput string) (map[string]any, *http.Cookie) {
+	t.Helper()
+	ctx := context.Background()
+	rawTok, tokHash, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateBootstrapToken(ctx, model.AuthBootstrapToken{
+		TokenHash: tokHash, User: "owner", Purpose: "bootstrap",
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/bootstrap/begin", map[string]any{"token": rawTok, "user": "ryan"}, nil, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("bootstrap/begin code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var begin struct {
+		ChallengeID string         `json:"challenge_id"`
+		PublicKey   map[string]any `json:"public_key"`
+	}
+	decodeJSONBody(t, rr, &begin)
+	chal, _ := begin.PublicKey["challenge"].(string)
+	cdJSON, attObj := key.buildRegistration(t, chal)
+	rr = doFidoJSON(t, srv, http.MethodPost, "/api/auth/bootstrap/finish", map[string]any{
+		"token":              rawTok,
+		"challenge_id":       begin.ChallengeID,
+		"key_name":           "YubiKey",
+		"credential_id":      base64.RawURLEncoding.EncodeToString(key.credID),
+		"client_data_json":   cdJSON,
+		"attestation_object": attObj,
+		"prf_output":         prfOutput,
+	}, nil, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("bootstrap/finish code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var fin map[string]any
+	decodeJSONBody(t, rr, &fin)
+	return fin, sessionCookie(t, rr)
+}
+
+// assertVaultUnlockable checks the Vault exists for user and that both the
+// passkey's PRF slot and the recovery key unwrap the same Vault private key.
+func assertVaultUnlockable(t *testing.T, st model.Store, user string, key *fidoKey, prfOutput, recoveryKey string) {
+	t.Helper()
+	ctx := context.Background()
+	vcfg, err := st.GetVaultConfig(ctx, user)
+	if err != nil || vcfg == nil {
+		t.Fatalf("vault config for %q: %v %v", user, vcfg, err)
+	}
+	credID := base64.RawURLEncoding.EncodeToString(key.credID)
+	stored, err := st.GetWebAuthnCredentialByCredID(ctx, credID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.WrappedKey == "" || !stored.CanLogin || stored.UserVerification != "required" || stored.PRFSaltB64 != vcfg.PRFSaltB64 {
+		t.Fatalf("stored cred = %+v (vault salt %q)", stored, vcfg.PRFSaltB64)
+	}
+	viaPRF, err := vault.UnwrapVaultKeyWithPRF(user, stored.CredentialIDB64, prfOutput, stored.WrappedKey)
+	if err != nil {
+		t.Fatalf("unwrap with PRF: %v", err)
+	}
+	viaRK, err := vault.UnwrapVaultKeyWithRecovery(user, recoveryKey, vcfg.RecoverySaltB64, vcfg.RecoveryWrappedKey)
+	if err != nil {
+		t.Fatalf("unwrap with recovery key: %v", err)
+	}
+	if string(viaPRF) != string(viaRK) {
+		t.Fatal("PRF and recovery slots unwrap different Vault keys")
+	}
+}
+
+func TestFIDOBootstrapInitializesVaultOneTouch(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := newFidoServer(t, st, vault.New())
+	key := newFidoKey(t)
+	prf := base64.RawURLEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+
+	fin, _ := bootstrapEnroll(t, st, srv, key, prf)
+	rk, _ := fin["recovery_key"].(string)
+	if rk == "" || fin["vault_activation"] != nil {
+		t.Fatalf("finish response = %v, want recovery_key and no vault_activation", fin)
+	}
+	assertVaultUnlockable(t, st, "ryan", key, prf, rk)
+}
+
+func TestFIDOBootstrapInitializesVaultTwoTouch(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := newFidoServer(t, st, vault.New())
+	key := newFidoKey(t)
+	prf := base64.RawURLEncoding.EncodeToString([]byte("fedcba9876543210fedcba9876543210"))
+
+	fin, cookie := bootstrapEnroll(t, st, srv, key, "")
+	if fin["recovery_key"] != nil {
+		t.Fatalf("unexpected recovery_key without PRF output: %v", fin)
+	}
+	act, _ := fin["vault_activation"].(map[string]any)
+	pk, _ := act["public_key"].(map[string]any)
+	chal, _ := pk["challenge"].(string)
+	chalID, _ := act["challenge_id"].(string)
+	if chal == "" || chalID == "" || pk["userVerification"] != "required" {
+		t.Fatalf("vault_activation = %v", act)
+	}
+
+	cd, authData, sig := key.buildAssertion(t, chal, 1)
+	body := map[string]any{
+		"challenge_id":       chalID,
+		"credential_id":      base64.RawURLEncoding.EncodeToString(key.credID),
+		"client_data_json":   cd,
+		"authenticator_data": authData,
+		"signature":          sig,
+		"prf_output":         prf,
+	}
+	origin := map[string]string{"Origin": fidoOrigin}
+
+	// Unauthenticated callers are rejected.
+	if rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/vault/activate", body, origin, nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("activate without session code=%d, want 401", rr.Code)
+	}
+	rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/vault/activate", body, origin, []*http.Cookie{cookie})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("activate code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var res struct {
+		RecoveryKey string `json:"recovery_key"`
+	}
+	decodeJSONBody(t, rr, &res)
+	if res.RecoveryKey == "" {
+		t.Fatal("activate returned no recovery key")
+	}
+	assertVaultUnlockable(t, st, "ryan", key, prf, res.RecoveryKey)
+
+	// The challenge is single-use.
+	if rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/vault/activate", body, origin, []*http.Cookie{cookie}); rr.Code != http.StatusBadRequest {
+		t.Fatalf("replayed activate code=%d, want 400", rr.Code)
+	}
+}
+
+// enableVault runs the enable-vault begin/finish ceremony for key and returns
+// the finish response code and decoded body.
+func enableVault(t *testing.T, st model.Store, srv http.Handler, cookie *http.Cookie, key *fidoKey, prf, stepUp string, signCount uint32) (int, map[string]any) {
+	t.Helper()
+	credID := base64.RawURLEncoding.EncodeToString(key.credID)
+	stored, err := st.GetWebAuthnCredentialByCredID(context.Background(), credID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := map[string]string{"Origin": fidoOrigin}
+	base := "/api/security/webauthn/" + stored.ID + "/enable-vault"
+	rr := doFidoJSON(t, srv, http.MethodPost, base+"/begin", map[string]any{"step_up_token": stepUp}, origin, []*http.Cookie{cookie})
+	if rr.Code != http.StatusOK {
+		return rr.Code, nil
+	}
+	var begin struct {
+		ChallengeID string         `json:"challenge_id"`
+		PublicKey   map[string]any `json:"public_key"`
+	}
+	decodeJSONBody(t, rr, &begin)
+	chal, _ := begin.PublicKey["challenge"].(string)
+	cd, authData, sig := key.buildAssertion(t, chal, signCount)
+	rr = doFidoJSON(t, srv, http.MethodPost, base+"/finish", map[string]any{
+		"challenge_id": begin.ChallengeID,
+		"credential": map[string]any{
+			"id":                 credID,
+			"raw_id":             credID,
+			"type":               "public-key",
+			"client_data_json":   cd,
+			"authenticator_data": authData,
+			"signature":          sig,
+		},
+		"prf_output":    prf,
+		"step_up_token": stepUp,
+	}, origin, []*http.Cookie{cookie})
+	var out map[string]any
+	if rr.Code == http.StatusOK {
+		decodeJSONBody(t, rr, &out)
+	}
+	return rr.Code, out
+}
+
+func TestEnableVaultOnLoginOnlyKeyCreatesVault(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := newFidoServer(t, st, vault.New())
+	key := newFidoKey(t)
+	prf := base64.RawURLEncoding.EncodeToString([]byte("aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb"))
+
+	// A login-only key (as enrolled before this release): skip the activation.
+	_, cookie := bootstrapEnroll(t, st, srv, key, "")
+
+	// Adding another key is refused until the Vault is enabled on this one.
+	rr := doFidoJSON(t, srv, http.MethodPost, "/api/security/webauthn/register/begin", map[string]any{}, map[string]string{"Origin": fidoOrigin}, []*http.Cookie{cookie})
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("register/begin with login-only keys code=%d, want 409 body=%s", rr.Code, rr.Body.String())
+	}
+
+	code, out := enableVault(t, st, srv, cookie, key, prf, "", 1)
+	rk, _ := out["recovery_key"].(string)
+	if code != http.StatusOK || rk == "" {
+		t.Fatalf("enable-vault code=%d out=%v, want 200 with recovery_key", code, out)
+	}
+	assertVaultUnlockable(t, st, "ryan", key, prf, rk)
+
+	// Enabling again is a conflict.
+	if code, _ := enableVault(t, st, srv, cookie, key, prf, "", 2); code != http.StatusConflict {
+		t.Fatalf("second enable-vault code=%d, want 409", code)
+	}
+}
+
+func TestEnableVaultOnLoginOnlyKeyJoinsExistingVault(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := newFidoServer(t, st, vault.New())
+	key1, key2 := newFidoKey(t), newFidoKey(t)
+	prf1 := base64.RawURLEncoding.EncodeToString([]byte("11111111111111111111111111111111"))
+	prf2 := base64.RawURLEncoding.EncodeToString([]byte("22222222222222222222222222222222"))
+
+	fin, cookie := bootstrapEnroll(t, st, srv, key1, prf1)
+	rk, _ := fin["recovery_key"].(string)
+	// Re-enroll with a CLI token (e.g. after losing key1): login-only.
+	fin2, _ := bootstrapEnroll(t, st, srv, key2, prf2)
+	if fin2["recovery_key"] != nil || fin2["vault_activation"] != nil {
+		t.Fatalf("second enrollment touched the existing Vault: %v", fin2)
+	}
+
+	// Without step-up the Vault slot cannot be added.
+	if code, _ := enableVault(t, st, srv, cookie, key2, prf2, "", 1); code != http.StatusForbidden {
+		t.Fatalf("enable-vault without step-up code=%d, want 403", code)
+	}
+
+	// Step up with the offline recovery key, then enable.
+	rr := doFidoJSON(t, srv, http.MethodPost, "/api/security/step-up", map[string]any{"method": "recovery", "recovery_key": rk}, map[string]string{"Origin": fidoOrigin}, []*http.Cookie{cookie})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("step-up code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var su struct {
+		StepUpToken string `json:"step_up_token"`
+	}
+	decodeJSONBody(t, rr, &su)
+	code, out := enableVault(t, st, srv, cookie, key2, prf2, su.StepUpToken, 1)
+	if code != http.StatusOK || out["recovery_key"] != nil {
+		t.Fatalf("enable-vault code=%d out=%v, want 200 without a new recovery key", code, out)
+	}
+	assertVaultUnlockable(t, st, "ryan", key2, prf2, rk)
+	assertVaultUnlockable(t, st, "ryan", key1, prf1, rk)
+}

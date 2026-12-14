@@ -266,6 +266,25 @@ func (s *SQLiteStore) UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrap
 	return nil
 }
 
+// EnableWebAuthnCredentialVault adds a Vault PRF slot (wrapped key + the
+// Vault's PRF salt) to an existing login-only credential owned by user.
+func (s *SQLiteStore) EnableWebAuthnCredentialVault(ctx context.Context, id, user, wrappedKey, prfSaltB64 string) error {
+	if strings.TrimSpace(wrappedKey) == "" || strings.TrimSpace(prfSaltB64) == "" {
+		return fmt.Errorf("store: wrapped_key and prf_salt_b64 must not be empty")
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE webauthn_credentials SET wrapped_key = ?, prf_salt_b64 = ? WHERE id = ? AND user = ? AND wrapped_key = ''`,
+		strings.TrimSpace(wrappedKey), strings.TrimSpace(prfSaltB64), id, strings.TrimSpace(user),
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // DeleteWebAuthnCredential removes a hardware security key owned by user.
 func (s *SQLiteStore) DeleteWebAuthnCredential(ctx context.Context, id, user string) error {
 	res, err := s.db.ExecContext(ctx,

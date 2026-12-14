@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -240,6 +241,10 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, "username is required to accept this invite")
 			return
 		}
+		if err := validateAccountName(username); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if _, err := s.deps.Store.GetUserByUsername(r.Context(), username); err == nil {
 			writeError(w, http.StatusConflict, "that username is already taken; choose another")
 			return
@@ -257,12 +262,18 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 			// Fallback: lookup by username or allow pre-users-table owner.
 			if byName, berr := s.deps.Store.GetUserByUsername(r.Context(), tok.User); berr == nil {
 				existing = byName
+			} else if owner, oerr := s.deps.Store.GetLoginOwnerUser(r.Context()); oerr == nil && owner != "" {
+				existing = model.User{ID: owner, Username: owner, Role: model.UserRoleAdmin}
 			} else {
 				existing = model.User{ID: tok.User, Username: tok.User, Role: model.UserRoleAdmin}
 			}
 		}
 		if existing.Disabled {
 			writeError(w, http.StatusForbidden, "account is disabled")
+			return
+		}
+		if reqUser != "" && !strings.EqualFold(reqUser, existing.Username) && reqUser != existing.ID {
+			writeError(w, http.StatusForbidden, fmt.Sprintf("login credentials are already enrolled for %q; leave the account name blank to add a passkey for it", existing.Username))
 			return
 		}
 		targetUserID = existing.ID
@@ -274,27 +285,41 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 			}
 		}
 	default: // "bootstrap" (initial admin setup)
-		if n, cerr := s.deps.Store.CountLoginCredentials(r.Context()); cerr == nil && n > 0 {
-			// Still allow bootstrap token if it targets the existing sole owner (back-compat).
-			owner, _ := s.deps.Store.GetLoginOwnerUser(r.Context())
-			if owner != "" && tok.User != "" && owner != tok.User {
-				writeError(w, http.StatusForbidden, "instance is already initialized; ask an admin for an invite link")
+		owner, oerr := s.deps.Store.GetLoginOwnerUser(r.Context())
+		if oerr != nil {
+			s.writeStoreError(w, oerr)
+			return
+		}
+		if owner != "" {
+			ownerUsername := owner
+			if u, uerr := s.deps.Store.GetUser(r.Context(), owner); uerr == nil && u.Username != "" {
+				ownerUsername = u.Username
+			}
+			if reqUser != "" && reqUser != owner && !strings.EqualFold(reqUser, ownerUsername) {
+				writeError(w, http.StatusForbidden, fmt.Sprintf("login credentials are already enrolled for %q; leave the account name blank to add a passkey for it", ownerUsername))
 				return
 			}
+			targetUserID = owner
+			username = ownerUsername
+		} else {
+			// First enrollment picks the owner's account name: typed name first,
+			// else token user, else RATCHET_OWNER_USER, else "owner".
+			username = strings.TrimSpace(reqUser)
+			if username == "" {
+				username = strings.TrimSpace(tok.User)
+			}
+			if username == "" {
+				username = strings.TrimSpace(s.deps.Cfg.OwnerUser)
+			}
+			if username == "" {
+				username = "owner"
+			}
+			if err := validateAccountName(username); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			targetUserID = username
 		}
-		username = strings.ToLower(strings.TrimSpace(tok.User))
-		if username == "" {
-			username = strings.ToLower(strings.TrimSpace(reqUser))
-		}
-		if username == "" {
-			username = strings.ToLower(strings.TrimSpace(s.deps.Cfg.OwnerUser))
-		}
-		if username == "" {
-			username = "owner"
-		}
-		// Keep legacy owner ID == username for first bootstrap user so existing
-		// fixtures and single-user tests match seamlessly.
-		targetUserID = username
 		role = model.UserRoleAdmin
 		if tok.Role != "" {
 			role = tok.Role
@@ -354,6 +379,9 @@ type authBootstrapFinishRequest struct {
 	ClientDataJSON    string   `json:"client_data_json"`
 	AttestationObject string   `json:"attestation_object"`
 	Transports        []string `json:"transports"`
+	// PRFOutput is the WebAuthn PRF result from create() (1-touch keys such as
+	// YubiKey 5.8+); empty when the key only evaluates PRF on get().
+	PRFOutput string `json:"prf_output"`
 }
 
 func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Request) {
@@ -448,6 +476,26 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 	cred.PRFSaltB64 = ch.prfSaltB64
 	cred.UserVerification = "required"
 	cred.CanLogin = true
+
+	// The first passkey also initializes the zero-knowledge Vault so a single
+	// hardware key serves both login and encrypted-Pod unlock. With a PRF output
+	// from create() this happens now; otherwise the client finishes it with one
+	// more touch via /api/auth/vault/activate.
+	setupVault := false
+	if s.deps.Vault != nil && ch.prfSaltB64 != "" {
+		if vcfg, _, verr := s.effectiveVaultConfig(r.Context(), userID); verr == nil && vcfg == nil {
+			setupVault = true
+		}
+	}
+	var recoveryKey string
+	if setupVault && strings.TrimSpace(req.PRFOutput) != "" {
+		wrapped, rk, verr := s.initVaultForCredential(r.Context(), userID, cred, req.PRFOutput)
+		if verr == nil {
+			cred.WrappedKey = wrapped
+			recoveryKey = rk
+		}
+	}
+
 	saved, err := s.deps.Store.CreateWebAuthnCredential(r.Context(), cred)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -457,13 +505,107 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":         true,
 		"user":       userID,
 		"username":   ch.username,
 		"role":       ch.role,
 		"credential": saved,
-	})
+	}
+	if recoveryKey != "" {
+		resp["recovery_key"] = recoveryKey
+	} else if setupVault {
+		chalB64, opts, berr := vault.BuildAssertionOptionsWithUV(ch.rpID, ch.prfSaltB64, saved.UserVerification, []model.WebAuthnCredential{saved})
+		if berr == nil {
+			resp["vault_activation"] = map[string]any{
+				"challenge_id": s.issueFidoChallenge("vault-activate", userID, chalB64, ch.rpID, saved.UserVerification, ch.prfSaltB64),
+				"public_key":   opts,
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+type authVaultActivateRequest struct {
+	ChallengeID       string `json:"challenge_id"`
+	CredentialID      string `json:"credential_id"`
+	ClientDataJSON    string `json:"client_data_json"`
+	AuthenticatorData string `json:"authenticator_data"`
+	Signature         string `json:"signature"`
+	UserHandle        string `json:"user_handle"`
+	PRFOutput         string `json:"prf_output"`
+}
+
+// handleAuthVaultActivate completes first-run Vault setup for a passkey that
+// only returns its PRF output on get() (YubiKey firmware before 5.8): it
+// verifies the assertion from the challenge issued by bootstrap/finish, then
+// creates the Vault with that passkey as its first unlock slot and returns the
+// one-time offline recovery key.
+func (s *Server) handleAuthVaultActivate(w http.ResponseWriter, r *http.Request) {
+	user := s.deps.UserFromContext(r.Context())
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var req authVaultActivateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ch, err := s.consumeFidoChallenge(req.ChallengeID, "vault-activate")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if ch.user != user {
+		writeError(w, http.StatusForbidden, "challenge was issued for another account")
+		return
+	}
+	if strings.TrimSpace(req.PRFOutput) == "" {
+		writeError(w, http.StatusBadRequest, "Security key did not return a WebAuthn PRF output; it may not support FIDO2 hmac-secret. You can still sign in, and set up the Vault later with a PRF-capable key under Security.")
+		return
+	}
+	vcfg, _, err := s.effectiveVaultConfig(r.Context(), user)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if vcfg != nil {
+		writeError(w, http.StatusConflict, "the Vault is already set up")
+		return
+	}
+	payload := model.WebAuthnAssertionPayload{
+		ID:                req.CredentialID,
+		RawID:             req.CredentialID,
+		ClientDataJSON:    req.ClientDataJSON,
+		AuthenticatorData: req.AuthenticatorData,
+		Signature:         req.Signature,
+		UserHandle:        req.UserHandle,
+	}
+	credIDB64, err := canonicalAssertionCredID(&payload)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	stored, err := s.deps.Store.GetWebAuthnCredentialByCredID(r.Context(), credIDB64)
+	if err != nil || stored.User != user || !stored.CanLogin || strings.TrimSpace(stored.WrappedKey) != "" || stored.PRFSaltB64 != ch.prfSaltB64 {
+		writeError(w, http.StatusBadRequest, "unknown security key for Vault setup")
+		return
+	}
+	newCount, err := vault.VerifyAssertion(ch.challengeB64, ch.rpID, s.allowedOrigins(r), stored, payload)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	wrapped, recoveryKey, err := s.initVaultForCredential(r.Context(), user, stored, req.PRFOutput)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.deps.Store.UpdateWebAuthnCredentialSlot(r.Context(), stored.ID, wrapped, stored.UserVerification); err != nil {
+		_ = s.deps.Store.DeleteVaultConfig(r.Context(), user)
+		s.writeStoreError(w, err)
+		return
+	}
+	_ = s.deps.Store.UpdateWebAuthnCredentialUsage(r.Context(), stored.ID, newCount, time.Now().UTC())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recovery_key": recoveryKey})
 }
 
 // --- Login -----------------------------------------------------------------
@@ -650,131 +792,19 @@ func (s *Server) handleAuthDeleteSession(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// --- Additional login passkeys (authenticated) ------------------------------
-
-type authKeysRegisterBeginRequest struct {
-	StepUpToken string `json:"step_up_token"`
-}
-
-func (s *Server) handleAuthKeysRegisterBegin(w http.ResponseWriter, r *http.Request) {
-	user := s.deps.UserFromContext(r.Context())
-	if user == "" {
-		writeError(w, http.StatusBadRequest, "authenticated user is required")
-		return
+// validateAccountName accepts a username or email address for the owner
+// account: 1-64 characters from letters, digits and . _ @ + -.
+func validateAccountName(name string) error {
+	if len(name) == 0 || len(name) > 64 {
+		return fmt.Errorf("account name must be 1-64 characters")
 	}
-	var req authKeysRegisterBeginRequest
-	if r.ContentLength != 0 {
-		if err := decodeJSON(r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
+	for _, c := range name {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.' || c == '_' || c == '@' || c == '+' || c == '-':
+		default:
+			return fmt.Errorf("account name may only contain letters, digits and . _ @ + -")
 		}
 	}
-	if s.deps.Cfg.EffectiveAuthMode() == "fido" {
-		if creds, err := s.deps.Store.ListLoginCredentialsForUser(r.Context(), user); err == nil && len(creds) > 0 {
-			if s.deps.Vault == nil || !s.deps.Vault.ValidStepUpToken(user, strings.TrimSpace(req.StepUpToken)) {
-				writeError(w, http.StatusForbidden, "Step-up verification required before enrolling another login passkey.")
-				return
-			}
-		}
-	}
-
-	var exclude []string
-	if loginCreds, lerr := s.deps.Store.ListLoginCredentialsForUser(r.Context(), user); lerr == nil {
-		for _, c := range loginCreds {
-			exclude = append(exclude, c.CredentialIDB64)
-		}
-	}
-	prfSalt, err := vault.GeneratePRFSalt()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	displayName := user
-	if u, uerr := s.deps.Store.GetUser(r.Context(), user); uerr == nil && u.Username != "" {
-		displayName = u.Username
-	}
-	rpID := s.resolveRPID(r)
-	chalB64, opts, err := vault.BuildLoginRegistrationOptions(rpID, "Ratchet", displayName, prfSalt, exclude)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	chalID := s.issueFidoChallenge("keys-register", user, chalB64, rpID, "required", prfSalt)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"challenge_id": chalID,
-		"user":         user,
-		"public_key":   opts,
-	})
-}
-
-type authKeysRegisterFinishRequest struct {
-	ChallengeID       string   `json:"challenge_id"`
-	KeyName           string   `json:"key_name"`
-	CredentialID      string   `json:"credential_id"`
-	ClientDataJSON    string   `json:"client_data_json"`
-	AttestationObject string   `json:"attestation_object"`
-	Transports        []string `json:"transports"`
-	StepUpToken       string   `json:"step_up_token"`
-}
-
-func (s *Server) handleAuthKeysRegisterFinish(w http.ResponseWriter, r *http.Request) {
-	user := s.deps.UserFromContext(r.Context())
-	if user == "" {
-		writeError(w, http.StatusBadRequest, "authenticated user is required")
-		return
-	}
-	var req authKeysRegisterFinishRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	ch, err := s.consumeFidoChallenge(req.ChallengeID, "keys-register")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if ch.user != user {
-		writeError(w, http.StatusForbidden, "challenge does not belong to the current user")
-		return
-	}
-	if s.deps.Cfg.EffectiveAuthMode() == "fido" {
-		if creds, cerr := s.deps.Store.ListLoginCredentialsForUser(r.Context(), user); cerr == nil && len(creds) > 0 {
-			if s.deps.Vault == nil || !s.deps.Vault.ValidStepUpToken(user, strings.TrimSpace(req.StepUpToken)) {
-				writeError(w, http.StatusForbidden, "Step-up verification required before enrolling another login passkey.")
-				return
-			}
-		}
-	}
-
-	payload := model.WebAuthnRegistrationPayload{
-		ID:                req.CredentialID,
-		RawID:             req.CredentialID,
-		ClientDataJSON:    req.ClientDataJSON,
-		AttestationObject: req.AttestationObject,
-		Transports:        req.Transports,
-	}
-	cred, regUV, err := vault.VerifyRegistrationWithFlags(ch.challengeB64, ch.rpID, s.allowedOrigins(r), payload)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if !regUV {
-		writeError(w, http.StatusBadRequest, "passkey user verification (PIN/biometric) is required")
-		return
-	}
-
-	cred.User = user
-	cred.Name = strings.TrimSpace(req.KeyName)
-	if cred.Name == "" {
-		cred.Name = "Passkey"
-	}
-	cred.PRFSaltB64 = ch.prfSaltB64
-	cred.UserVerification = "required"
-	cred.CanLogin = true
-	saved, err := s.deps.Store.CreateWebAuthnCredential(r.Context(), cred)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": user, "credential": saved})
+	return nil
 }
