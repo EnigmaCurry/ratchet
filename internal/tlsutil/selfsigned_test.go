@@ -53,7 +53,7 @@ func TestEnsureSelfSignedCertAndServe(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ok", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("dev-tls-ok")) })
 	done := make(chan error, 1)
-	go func() { done <- mgr.ServeListeners(ctx, ln, nil, mux) }()
+	go func() { done <- mgr.ServeListeners(ctx, ln, mux) }()
 
 	c := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
 	resp, err := c.Get("https://" + ln.Addr().String() + "/ok")

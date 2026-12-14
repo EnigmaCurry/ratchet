@@ -111,12 +111,12 @@ with its own revocable credential.
 
 - **Passkey login and built-in HTTPS.** Ratchet has no passwords and needs no
   reverse proxy or external SSO in front of it. It always serves HTTPS—with
-  automatic Let's Encrypt certificates (`acme-alpn`, `acme-dns`, or `acme`),
-  custom PEM files, or an automatic self-signed certificate for local
-  development—and signs you in with FIDO2/WebAuthn passkeys backed by
-  revocable `HttpOnly` sessions. When deployed behind Traefik, it uses TCP
-  TLS passthrough so Ratchet still terminates its own certificate and handles
-  authentication directly.
+  automatic Let's Encrypt certificates (`acme-alpn` or `acme-dns`), custom PEM
+  files, or an automatic self-signed certificate for local development—and
+  signs you in with FIDO2/WebAuthn passkeys backed by revocable `HttpOnly`
+  sessions. When deployed behind Traefik, it uses TCP TLS passthrough so
+  Ratchet still terminates its own certificate and handles authentication
+  directly.
 - **Isolation by construction.** Every Pod has its own volume, container
   and network, runs as an unprivileged user, and never gets the Docker
   socket. The model API key stays in the control plane and is never visible

@@ -284,9 +284,8 @@ func main() {
 
 	tlsMgr := tlsutil.NewManager(cfg)
 	listenAddr := cfg.EffectiveListenAddr()
-	httpAddr := cfg.EffectiveHTTPListenAddr()
-	log.Printf("ratchet control plane listening on %s (auth=%s, tls=%s, http_redirect=%q, docker=%s, llm=%s, model=%s, searxng=%v, stt=%v, tts=%v, dev_user=%v)",
-		listenAddr, cfg.EffectiveAuthMode(), cfg.EffectiveTLSMode(), httpAddr, cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
+	log.Printf("ratchet control plane listening on %s (auth=%s, tls=%s, docker=%s, llm=%s, model=%s, searxng=%v, stt=%v, tts=%v, dev_user=%v)",
+		listenAddr, cfg.EffectiveAuthMode(), cfg.EffectiveTLSMode(), cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
 	if err := tlsMgr.Serve(ctx, srv); err != nil {
 		log.Fatalf("ratchet: server error: %v", err)
 	}

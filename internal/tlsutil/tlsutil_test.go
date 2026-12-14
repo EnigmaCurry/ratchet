@@ -220,7 +220,7 @@ func TestFileCertReloaderRotationAndFallback(t *testing.T) {
 	}
 }
 
-func TestManagerServeHTTPSWSSAndRedirect(t *testing.T) {
+func TestManagerServeHTTPSAndWSS(t *testing.T) {
 	dir := t.TempDir()
 	certPath := filepath.Join(dir, "cert.pem")
 	keyPath := filepath.Join(dir, "key.pem")
@@ -230,10 +230,6 @@ func TestManagerServeHTTPSWSSAndRedirect(t *testing.T) {
 	pool.AddCert(leaf)
 
 	httpsLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +266,7 @@ func TestManagerServeHTTPSWSSAndRedirect(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- mgr.ServeListeners(ctx, httpsLn, httpLn, mux)
+		done <- mgr.ServeListeners(ctx, httpsLn, mux)
 	}()
 
 	// 1. HTTPS GET over HTTP/2 succeeds.
@@ -312,27 +308,6 @@ func TestManagerServeHTTPSWSSAndRedirect(t *testing.T) {
 	statusLine, err := br.ReadString('\n')
 	if err != nil || !strings.Contains(statusLine, "101 Switching Protocols") {
 		t.Fatalf("WSS handshake failed: status=%q err=%v", statusLine, err)
-	}
-
-	// 3. HTTP listener returns 308 redirect to HTTPS with the exact HTTPS port.
-	noFollow := &http.Client{
-		Timeout: 5 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	rHTTP, err := noFollow.Get("http://" + httpLn.Addr().String() + "/hello?x=1")
-	if err != nil {
-		t.Fatalf("HTTP redirect GET: %v", err)
-	}
-	_ = rHTTP.Body.Close()
-	if rHTTP.StatusCode != http.StatusPermanentRedirect {
-		t.Fatalf("HTTP status = %d, want 308", rHTTP.StatusCode)
-	}
-	loc := rHTTP.Header.Get("Location")
-	_, httpsPort, _ := net.SplitHostPort(httpsLn.Addr().String())
-	if !strings.HasPrefix(loc, "https://") || !strings.Contains(loc, ":"+httpsPort+"/hello?x=1") {
-		t.Fatalf("unexpected redirect Location %q (want port %s)", loc, httpsPort)
 	}
 
 	cancel()

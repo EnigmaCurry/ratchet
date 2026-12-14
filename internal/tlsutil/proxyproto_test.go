@@ -77,7 +77,7 @@ func TestProxyProtocolV2AndV1OverRealTLS(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- mgr.ServeListeners(ctx, ln, nil, mux)
+		done <- mgr.ServeListeners(ctx, ln, mux)
 	}()
 
 	doWithPrefix := func(prefix []byte) (string, error) {
@@ -189,7 +189,7 @@ func TestProxyProtocolUntrustedPeerCannotSpoofIP(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	go func() {
-		done <- mgr.ServeListeners(ctx, ln, nil, mux)
+		done <- mgr.ServeListeners(ctx, ln, mux)
 	}()
 
 	// Attacker on 127.0.0.1 prepends a forged PROXY v2 header -> NOT parsed, so
@@ -244,7 +244,7 @@ func TestInitTLSConfigALPNAndProxyProtoV2Handshake(t *testing.T) {
 		TLSDomain:     "ratchet.example.com",
 		TLSStorageDir: t.TempDir(),
 	})
-	tlsCfg, domain, err := mgr.initTLSConfig("127.0.0.1:8443", "")
+	tlsCfg, domain, err := mgr.initTLSConfig("127.0.0.1:8443")
 	if err != nil {
 		t.Fatalf("initTLSConfig: %v", err)
 	}

@@ -46,7 +46,7 @@ RATCHET_TLS_TEST_PRESET=from_file
 
 func TestConfigTLSModesAndDerivation(t *testing.T) {
 	// acme-dns with only RATCHET_TLS_DOMAIN derives EffectiveOrigin, EffectiveRPID,
-	// EffectiveListenAddr (:443), and empty HTTPListenAddr (no port 80 needed).
+	// and EffectiveListenAddr (:443).
 	cfg := Config{
 		AuthMode:  "fido",
 		TLSMode:   "acme-dns",
@@ -64,9 +64,6 @@ func TestConfigTLSModesAndDerivation(t *testing.T) {
 	if got := cfg.EffectiveListenAddr(); got != ":443" {
 		t.Fatalf("EffectiveListenAddr = %q, want :443", got)
 	}
-	if got := cfg.EffectiveHTTPListenAddr(); got != "" {
-		t.Fatalf("EffectiveHTTPListenAddr = %q, want empty for acme-dns", got)
-	}
 
 	// Non-443 explicit listen port propagates into derived origin.
 	cfgPort := Config{
@@ -80,31 +77,20 @@ func TestConfigTLSModesAndDerivation(t *testing.T) {
 		t.Fatalf("EffectiveOrigin non-443 = %q", got)
 	}
 
-	// acme HTTP-01 defaults HTTPListenAddr to :80.
-	cfgACME := Config{TLSMode: "acme", TLSDomain: "ratchet.example.com"}
-	if err := cfgACME.Validate(); err != nil {
-		t.Fatalf("Validate acme: %v", err)
-	}
-	if got := cfgACME.EffectiveHTTPListenAddr(); got != ":80" {
-		t.Fatalf("acme EffectiveHTTPListenAddr = %q, want :80", got)
-	}
-
-	// acme-alpn (TLS-ALPN-01) requires domain and leaves HTTPListenAddr empty (no port 80).
+	// acme-alpn (TLS-ALPN-01) requires a public domain.
 	cfgALPN := Config{AuthMode: "fido", TLSMode: "acme-alpn", TLSDomain: "ratchet.example.com", ProxyProtocolTrustedCIDRs: []string{"127.0.0.1", "172.16.0.0/12"}}
 	if err := cfgALPN.Validate(); err != nil {
 		t.Fatalf("Validate acme-alpn: %v", err)
 	}
-	if got := cfgALPN.EffectiveHTTPListenAddr(); got != "" {
-		t.Fatalf("acme-alpn EffectiveHTTPListenAddr = %q, want empty", got)
-	}
 
-	// Reject plain-HTTP TLSMode="off", http:// PublicURL, missing domain, localhost, IP, or bad PROXY Protocol CIDR.
+	// Reject plain-HTTP TLSMode="off" and removed HTTP-01 TLSMode="acme", http:// PublicURL, missing domain, localhost, IP, or bad PROXY Protocol CIDR.
 	for _, bad := range []Config{
 		{TLSMode: "off"},
+		{TLSMode: "acme", TLSDomain: "ratchet.example.com"},
 		{PublicURL: "http://localhost:8080"},
 		{TLSMode: "acme-dns"},
 		{TLSMode: "acme-alpn"},
-		{TLSMode: "acme", TLSDomain: "localhost"},
+		{TLSMode: "acme-alpn", TLSDomain: "localhost"},
 		{TLSMode: "acme-dns", TLSDomain: "192.0.2.10"},
 		{TLSMode: "files"},
 		{TLSMode: "files", TLSCertFile: "/tmp/cert.pem"},

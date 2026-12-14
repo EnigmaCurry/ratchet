@@ -50,8 +50,7 @@ Supported `RATCHET_TLS_MODE` values:
 | :--- | :--- | :--- |
 | `selfsigned` *(default)* | Auto-generated persistent self-signed ECDSA cert (local dev/LAN) | `127.0.0.1:8443` |
 | `acme-alpn` | Let's Encrypt TLS-ALPN-01 (works directly or through Traefik TCP TLS passthrough) | `:443` (or `:8443` behind passthrough) |
-| `acme-dns` | Let's Encrypt DNS-01 via `acme-dns` CNAME delegation (no public port 80/443 required) | `:443` (or any port) |
-| `acme` | Let's Encrypt HTTP-01 + TLS-ALPN-01 with HTTP→HTTPS redirect | `:80` + `:443` |
+| `acme-dns` | Let's Encrypt DNS-01 via `acme-dns` CNAME delegation (no public port 443 required) | `:443` (or any port) |
 | `files` | Existing PEM cert/key files (`RATCHET_TLS_CERT_FILE`, `RATCHET_TLS_KEY_FILE`, reloadable via `SIGHUP`) | `:443` (or any port) |
 
 ### First-boot passkey enrollment

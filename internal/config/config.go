@@ -25,10 +25,9 @@ type Config struct {
 	GlobalSkillsHostPath string
 
 	// TLS (HTTPS only and always: default selfsigned on 127.0.0.1:8443;
-	// set RATCHET_TLS_MODE=acme-dns|acme-alpn|acme|files for CA-signed certs)
-	TLSMode                   string // "" (selfsigned), "selfsigned", "acme-dns", "acme-alpn", "acme", "files"
+	// set RATCHET_TLS_MODE=acme-alpn|acme-dns|files for CA-signed certs)
+	TLSMode                   string // "" (selfsigned), "selfsigned", "acme-alpn", "acme-dns", "files"
 	TLSDomain                 string // trimmed lowercased
-	HTTPListenAddr            string // HTTP->HTTPS redirect / ACME HTTP-01 addr
 	ACMEEmail                 string
 	ACMEStaging               bool
 	ACMEDNSServer             string
@@ -174,7 +173,6 @@ func FromEnv() Config {
 
 		TLSMode:                   tlsMode,
 		TLSDomain:                 strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_TLS_DOMAIN"))),
-		HTTPListenAddr:            envStr("RATCHET_HTTP_LISTEN_ADDR", ""),
 		ACMEEmail:                 strings.TrimSpace(os.Getenv("RATCHET_ACME_EMAIL")),
 		ACMEStaging:               envBool("RATCHET_ACME_STAGING", false),
 		ACMEDNSServer:             envStr("RATCHET_ACME_DNS_SERVER", "https://auth.acme-dns.io"),
@@ -466,8 +464,6 @@ func (c Config) EffectiveTLSMode() string {
 		return "acme-dns"
 	case "acme-alpn":
 		return "acme-alpn"
-	case "acme":
-		return "acme"
 	case "files":
 		return "files"
 	default:
@@ -520,24 +516,11 @@ func (c Config) EffectiveListenAddr() string {
 			if c.ListenAddr == "" {
 				return "127.0.0.1:8443"
 			}
-		case "acme-dns", "acme-alpn", "acme", "files":
+		case "acme-dns", "acme-alpn", "files":
 			return ":443"
 		}
 	}
 	return c.ListenAddr
-}
-
-// EffectiveHTTPListenAddr returns the HTTP (redirect / ACME HTTP-01) listen
-// address. It defaults to :80 only for ACME HTTP-01 mode, and is empty for
-// acme-dns and files modes so those run cleanly without port 80.
-func (c Config) EffectiveHTTPListenAddr() string {
-	if a := strings.TrimSpace(c.HTTPListenAddr); a != "" {
-		return a
-	}
-	if c.EffectiveTLSMode() == "acme" {
-		return ":80"
-	}
-	return ""
 }
 
 // isLoopbackHost reports whether host is localhost, 127.0.0.1, or [::1].
@@ -581,13 +564,13 @@ func (c Config) Validate() error {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(c.TLSMode)) {
-	case "", "selfsigned", "acme-dns", "acme-alpn", "acme", "files":
+	case "", "selfsigned", "acme-alpn", "acme-dns", "files":
 	default:
-		return fmt.Errorf("config: unknown RATCHET_TLS_MODE %q (Ratchet serves HTTPS only; must be empty, \"selfsigned\", \"acme-dns\", \"acme-alpn\", \"acme\", or \"files\")", c.TLSMode)
+		return fmt.Errorf("config: unknown RATCHET_TLS_MODE %q (Ratchet serves HTTPS only; must be empty, \"selfsigned\", \"acme-alpn\", \"acme-dns\", or \"files\")", c.TLSMode)
 	}
 
 	switch c.EffectiveTLSMode() {
-	case "acme-dns", "acme-alpn", "acme":
+	case "acme-alpn", "acme-dns":
 		raw := c.tlsDomainCandidate()
 		if raw == "" {
 			return fmt.Errorf("config: RATCHET_TLS_MODE=%s requires RATCHET_TLS_DOMAIN (or RATCHET_PUBLIC_URL/RATCHET_WEBAUTHN_RP_ID with a public hostname)", c.EffectiveTLSMode())
