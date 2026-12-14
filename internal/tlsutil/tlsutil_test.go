@@ -315,3 +315,85 @@ func TestManagerServeHTTPSAndWSS(t *testing.T) {
 		t.Fatalf("ServeListeners shutdown err: %v", err)
 	}
 }
+
+func TestServeListenersWithH2Bounce(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "server.crt")
+	keyPath := filepath.Join(dir, "server.key")
+	leaf := writeSelfSignedPair(t, certPath, keyPath, "localhost", time.Now().Add(24*time.Hour))
+
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+
+	httpsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bounceLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = httpsLn.Close()
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ping", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("pong"))
+	})
+
+	cfg := config.Config{
+		TLSMode:     "files",
+		TLSCertFile: certPath,
+		TLSKeyFile:  keyPath,
+	}
+	mgr := NewManager(cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- mgr.ServeListenersWithBounce(ctx, httpsLn, bounceLn, mux)
+	}()
+
+	// Main HTTPS listener serves the real app.
+	h2Client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			ForceAttemptHTTP2: true,
+			TLSClientConfig:   &tls.Config{RootCAs: pool, ServerName: "localhost"},
+		},
+	}
+	resp, err := h2Client.Get("https://" + httpsLn.Addr().String() + "/ping")
+	if err != nil {
+		t.Fatalf("HTTPS GET: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "pong" {
+		t.Fatalf("HTTPS GET = %d %q", resp.StatusCode, string(body))
+	}
+
+	// Companion H2 bounce listener replies 421 Misdirected Request, no-store,
+	// and closes the connection so misdirected/coalesced HTTP/2 clients retry
+	// over a fresh TLS passthrough handshake.
+	plainClient := &http.Client{Timeout: 5 * time.Second}
+	bresp, err := plainClient.Get("http://" + bounceLn.Addr().String() + "/anything")
+	if err != nil {
+		t.Fatalf("bounce GET: %v", err)
+	}
+	_, _ = io.ReadAll(bresp.Body)
+	_ = bresp.Body.Close()
+	if bresp.StatusCode != http.StatusMisdirectedRequest {
+		t.Fatalf("bounce status = %d, want %d", bresp.StatusCode, http.StatusMisdirectedRequest)
+	}
+	if cc := bresp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("bounce Cache-Control = %q, want no-store", cc)
+	}
+	if !bresp.Close {
+		t.Fatalf("bounce response should close connection (Connection: close)")
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("ServeListenersWithBounce shutdown err: %v", err)
+	}
+}

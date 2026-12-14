@@ -102,3 +102,14 @@ func TestConfigTLSModesAndDerivation(t *testing.T) {
 		}
 	}
 }
+
+func TestH2BounceAddrFromEnv(t *testing.T) {
+	t.Setenv("RATCHET_H2_BOUNCE_ADDR", "")
+	if got := FromEnv().H2BounceAddr; got != "" {
+		t.Fatalf("default H2BounceAddr = %q, want empty", got)
+	}
+	t.Setenv("RATCHET_H2_BOUNCE_ADDR", " :8080 ")
+	if got := FromEnv().H2BounceAddr; got != ":8080" {
+		t.Fatalf("H2BounceAddr = %q, want :8080", got)
+	}
+}

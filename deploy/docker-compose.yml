@@ -55,6 +55,7 @@ services:
       - ratchet-data:/data
     environment:
       RATCHET_LISTEN_ADDR: ":8443"
+      RATCHET_H2_BOUNCE_ADDR: "${RATCHET_H2_BOUNCE_ADDR:-:8080}"
       RATCHET_DATA_DIR: "/data"
 
       # Docker / sandbox (via the internal socket proxy)
@@ -119,6 +120,17 @@ services:
       - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.service=${RATCHET_PROJECT_NAME:-ratchet}"
       - "traefik.tcp.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.server.port=8443"
       - "traefik.tcp.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.proxyProtocol.version=2"
+      # Companion HTTP router for requests that arrive on an already-terminated
+      # Traefik TLS/HTTP/2 connection (e.g. reused from a 404 during restart or
+      # coalesced from another wildcard subdomain). New TLS handshakes always hit
+      # the TCP passthrough router above first; misdirected HTTP/2 requests hit
+      # :8080 which returns 421 Misdirected Request so browsers transparently
+      # retry on a fresh TLS connection (RFC 9113 §9.1.2).
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce.tls=true"
+      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce.service=${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce"
+      - "traefik.http.services.${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce.loadbalancer.server.port=8080"
 
   # -------------------------------------------------------------------------
   # transcribe: Optional GPU speech-to-text service (CohereLabs/cohere-transcribe-2.0).

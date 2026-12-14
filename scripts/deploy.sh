@@ -214,42 +214,54 @@ active_target_label() {
     fi
 }
 
+deploy_stack() {
+    local force_recreate="$1"
+    shift
+    echo "==> Deploying ${PROJECT} to $(active_target_label) (host=${TRAEFIK_HOST}, tls=passthrough/${RATCHET_TLS_MODE:-acme-alpn}, auth=${RATCHET_AUTH_MODE:-fido})..."
+    if [[ -n "$LLM_NET" ]]; then
+        echo "==> Attaching ratchet control plane to external LLM Docker network '${LLM_NET}' (for ${RATCHET_LLM_BASE_URL})"
+    fi
+    echo "==> Building Pod sandbox image (${SANDBOX_IMG})..."
+    docker "${DOCKER_ARGS[@]}" build -f deploy/sandbox/Dockerfile -t "$SANDBOX_IMG" deploy/sandbox/
+    echo "==> Building Ratchet stack images..."
+    dc build
+    local acme_dns_cname=""
+    if [[ "${RATCHET_TLS_MODE:-acme-alpn}" == "acme-dns" ]]; then
+        echo "==> Ensuring acme-dns credentials exist in the ratchet-data volume..."
+        local acme_dns_out
+        acme_dns_out="$(dc run --rm --no-deps -T ratchet tls acme-dns register --if-missing)"
+        printf '%s\n' "$acme_dns_out"
+        acme_dns_cname="$(printf '%s\n' "$acme_dns_out" | grep -m1 '_acme-challenge\.' | sed 's/^[[:space:]]*//' || true)"
+    fi
+    echo "==> Starting Ratchet stack..."
+    if [[ "$force_recreate" == "1" ]]; then
+        dc up -d --force-recreate --remove-orphans "$@"
+    else
+        dc up -d --remove-orphans "$@"
+    fi
+    echo ""
+    dc ps
+    echo ""
+    echo "==> Ratchet deployed: https://${TRAEFIK_HOST}"
+    if [[ -n "$acme_dns_cname" ]]; then
+        echo ""
+        if dc run --rm --no-deps -T ratchet tls acme-dns check >/dev/null 2>&1; then
+            echo "==> acme-dns CNAME is published:"
+            echo "      ${acme_dns_cname}"
+        else
+            echo "==> ACTION REQUIRED: add this CNAME record to your DNS zone:"
+            echo ""
+            echo "      ${acme_dns_cname}"
+            echo ""
+            echo "    Ratchet cannot obtain its TLS certificate until it resolves."
+            echo "    Then run: just acme-dns check && just restart"
+        fi
+    fi
+}
+
 case "$ACTION" in
     install)
-        echo "==> Deploying ${PROJECT} to $(active_target_label) (host=${TRAEFIK_HOST}, tls=passthrough/${RATCHET_TLS_MODE:-acme-alpn}, auth=${RATCHET_AUTH_MODE:-fido})..."
-        if [[ -n "$LLM_NET" ]]; then
-            echo "==> Attaching ratchet control plane to external LLM Docker network '${LLM_NET}' (for ${RATCHET_LLM_BASE_URL})"
-        fi
-        echo "==> Building Pod sandbox image (${SANDBOX_IMG})..."
-        docker "${DOCKER_ARGS[@]}" build -f deploy/sandbox/Dockerfile -t "$SANDBOX_IMG" deploy/sandbox/
-        if [[ "${RATCHET_TLS_MODE:-acme-alpn}" == "acme-dns" ]]; then
-            echo "==> Building Ratchet control plane image..."
-            dc build ratchet
-            echo "==> Ensuring acme-dns credentials exist in the ratchet-data volume..."
-            acme_dns_out="$(dc run --rm --no-deps -T ratchet tls acme-dns register --if-missing)"
-            printf '%s\n' "$acme_dns_out"
-            acme_dns_cname="$(printf '%s\n' "$acme_dns_out" | grep -m1 '_acme-challenge\.' | sed 's/^[[:space:]]*//' || true)"
-        fi
-        echo "==> Building and starting Ratchet stack..."
-        dc up -d --build --remove-orphans "$@"
-        echo ""
-        dc ps
-        echo ""
-        echo "==> Ratchet deployed: https://${TRAEFIK_HOST}"
-        if [[ -n "${acme_dns_cname:-}" ]]; then
-            echo ""
-            if dc run --rm --no-deps -T ratchet tls acme-dns check >/dev/null 2>&1; then
-                echo "==> acme-dns CNAME is published:"
-                echo "      ${acme_dns_cname}"
-            else
-                echo "==> ACTION REQUIRED: add this CNAME record to your DNS zone:"
-                echo ""
-                echo "      ${acme_dns_cname}"
-                echo ""
-                echo "    Ratchet cannot obtain its TLS certificate until it resolves."
-                echo "    Then run: just acme-dns check && just restart"
-            fi
-        fi
+        deploy_stack 0 "$@"
         ;;
     start)
         dc up -d --no-build "$@"
@@ -267,8 +279,10 @@ case "$ACTION" in
         ;;
     reinstall)
         check_protection
-        "$0" uninstall "$@"
-        "$0" install "$@"
+        # Build new images BEFORE recreating containers so the live Ratchet
+        # container (and its Traefik TCP passthrough router) stays up throughout
+        # the build instead of dropping traffic for 30-120s.
+        deploy_stack 1 "$@"
         ;;
     destroy)
         check_protection

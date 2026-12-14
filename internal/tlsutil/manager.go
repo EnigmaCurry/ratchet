@@ -206,7 +206,25 @@ func newHardenedServer(addr string, handler http.Handler, tlsCfg *tls.Config) *h
 	}
 }
 
-// Serve binds the configured HTTPS listener and serves handler until ctx is
+// H2BounceHandler returns an http.Handler that answers every request with
+// HTTP 421 Misdirected Request and Connection: close. Mounted behind a
+// companion Traefik HTTP router for a TCP TLS-passthrough hostname, it tells
+// HTTP/2 clients (RFC 9113 §9.1.2) that reused or coalesced a
+// Traefik-terminated connection to transparently retry on a fresh TLS
+// connection so Traefik's HostSNI passthrough router can take over.
+func H2BounceHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Connection", "close")
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusMisdirectedRequest)
+		_, _ = w.Write([]byte("Misdirected Request: reconnect over TLS passthrough\n"))
+	})
+}
+
+// Serve binds the configured HTTPS listener (plus the optional H2 421 bounce
+// listener when H2BounceAddr is configured) and serves handler until ctx is
 // cancelled, gracefully shutting down within 10 seconds.
 // For ACME modes (acme-alpn / acme-dns), the HTTPS listener (including
 // ProxyProtoListener when configured) is bound and serving BEFORE ManageSync
@@ -220,9 +238,21 @@ func (m *Manager) Serve(ctx context.Context, handler http.Handler) error {
 		return fmt.Errorf("listen %q: %w", mainAddr, err)
 	}
 
-	err = m.ServeListeners(ctx, mainLn, handler)
+	var bounceLn net.Listener
+	if bounceAddr := strings.TrimSpace(m.cfg.H2BounceAddr); bounceAddr != "" {
+		bounceLn, err = net.Listen("tcp", bounceAddr)
+		if err != nil {
+			_ = mainLn.Close()
+			return fmt.Errorf("listen h2 bounce %q: %w", bounceAddr, err)
+		}
+	}
+
+	err = m.ServeListenersWithBounce(ctx, mainLn, bounceLn, handler)
 	if err != nil {
 		_ = mainLn.Close()
+		if bounceLn != nil {
+			_ = bounceLn.Close()
+		}
 	}
 	return err
 }
@@ -230,14 +260,20 @@ func (m *Manager) Serve(ctx context.Context, handler http.Handler) error {
 // ServeListeners serves handler on a pre-bound TCP listener (ideal for
 // ephemeral :0 port tests).
 func (m *Manager) ServeListeners(ctx context.Context, mainLn net.Listener, handler http.Handler) error {
+	return m.ServeListenersWithBounce(ctx, mainLn, nil, handler)
+}
+
+// ServeListenersWithBounce serves handler on mainLn and optionally serves
+// H2BounceHandler on bounceLn when non-nil.
+func (m *Manager) ServeListenersWithBounce(ctx context.Context, mainLn, bounceLn net.Listener, handler http.Handler) error {
 	tlsCfg, acmeDomain, err := m.initTLSConfig(mainLn.Addr().String())
 	if err != nil {
 		return err
 	}
-	return m.serveWithTLSConfig(ctx, mainLn, handler, tlsCfg, acmeDomain)
+	return m.serveWithTLSConfig(ctx, mainLn, bounceLn, handler, tlsCfg, acmeDomain)
 }
 
-func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn net.Listener, handler http.Handler, tlsCfg *tls.Config, acmeDomain string) error {
+func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn, bounceLn net.Listener, handler http.Handler, tlsCfg *tls.Config, acmeDomain string) error {
 	// Wrap the raw TCP listener OUTSIDE tls.NewListener so trusted proxies
 	// (e.g. Traefik TCP TLS passthrough with proxyProtocol.version=2) can
 	// convey real client IPs before the TLS handshake begins.
@@ -250,6 +286,18 @@ func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn net.Listener, h
 	}
 
 	mainSrv := newHardenedServer(mainLn.Addr().String(), handler, tlsCfg)
+
+	var bounceSrv *http.Server
+	if bounceLn != nil {
+		bounceSrv = &http.Server{
+			Addr:              bounceLn.Addr().String(),
+			Handler:           H2BounceHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       5 * time.Second,
+			MaxHeaderBytes:    16 << 10,
+		}
+		bounceSrv.SetKeepAlivesEnabled(false)
+	}
 
 	// Reload PEM files on SIGHUP when running in files mode.
 	if m.reloader != nil {
@@ -272,7 +320,7 @@ func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn net.Listener, h
 		}()
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		err := mainSrv.Serve(tls.NewListener(mainLn, tlsCfg))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -281,11 +329,22 @@ func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn net.Listener, h
 			errCh <- nil
 		}
 	}()
+	if bounceSrv != nil {
+		go func() {
+			err := bounceSrv.Serve(bounceLn)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("h2 bounce server: %w", err)
+			}
+		}()
+	}
 
 	shutdownAll := func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = mainSrv.Shutdown(shutCtx)
+		if bounceSrv != nil {
+			_ = bounceSrv.Shutdown(shutCtx)
+		}
 	}
 
 	// Obtain/manage ACME certificates AFTER the live listener is serving so
