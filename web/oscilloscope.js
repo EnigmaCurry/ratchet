@@ -25,9 +25,17 @@
 //   blink      the shared blink squashes the figure flat for an instant
 //   retuning   the idle figure holds one frequency ratio for a while, then
 //              tumbles and morphs into the next (IDLE_FIGURES)
-//   self-test  now and then the figure collapses to a spot, the spot sweeps
-//              out a flat line, a square calibration wave runs along it, and
-//              the figure comes back
+//   interlude  every so often the idle figure gives way for a few seconds
+//              to the next entry of INTERLUDES, either
+//                the self-test: the figure collapses to a spot, the spot
+//                  sweeps out a flat line, a square calibration wave runs
+//                  along it, and the figure comes back
+//                a doodle: the beam draws a star, a beating heart, a clicking
+//                  ratchet wheel or a winking face (DOODLES)
+//
+// A scope has one beam and cannot lift it, so every shape is a single closed
+// path. Where a doodle jumps between features (the face's eyes and mouth) the
+// beam crosses fast enough that the jump all but disappears.
 //
 // Like the Morse paddle, it is emitted as phosphor beams through whatever
 // renderer is passed in: the only thing required of `R` is
@@ -57,13 +65,64 @@ const HARMONICS = [
 const IDLE_FIGURES = [[1, 2], [2, 3], [1, 3], [3, 4], [3, 5]];
 const FIGURE_HOLD = 22; // seconds per idle figure, including the morph out of it
 const FIGURE_MORPH = 2.5; // seconds spent morphing into the next figure
-const SELF_TEST_FIRST = 31; // seconds on the clock at the first self-test
-const SELF_TEST_EVERY = 58; // seconds between self-tests
+const INTERLUDES = ["test", "star", "test", "heart", "test", "ratchet", "test", "face"];
+const INTERLUDE_FIRST = 31; // seconds on the clock at the first interlude
+const INTERLUDE_EVERY = 40; // seconds between interludes
 const SELF_TEST_LEN = 5; // seconds a self-test lasts
+const DOODLE_LEN = 6; // seconds a doodle lasts
 
 const smooth = (x) => {
   const u = clamp(x, 0, 1);
   return u * u * (3 - 2 * u);
+};
+
+// Doodles: (u, tu) -> [x, y], where u in [0, 1) runs once around the closed
+// path, tu is seconds since the doodle began, and x / y are in -1..1 with y
+// pointing down.
+const DOODLES = {
+  // Five-point star that rocks from side to side and twinkles.
+  star(u, tu) {
+    const rock = 0.22 * Math.sin(tu * 1.7);
+    const tip = 0.95 * (1 + 0.05 * Math.sin(tu * 7));
+    const k = u * 10;
+    const i = Math.floor(k);
+    const corner = (j) => {
+      const a = -Math.PI / 2 + (j * Math.PI) / 5 + rock;
+      const r = j % 2 ? 0.4 : tip;
+      return [r * Math.cos(a), r * Math.sin(a)];
+    };
+    const a = corner(i), b = corner(i + 1);
+    return [lerp(a[0], b[0], k - i), lerp(a[1], b[1], k - i)];
+  },
+  // Heart with a double "lub-dub" beat.
+  heart(u, tu) {
+    const s = u * TAU;
+    const phase = (tu * 1.15) % 1;
+    const beat = Math.exp(-40 * phase * phase) + 0.6 * Math.exp(-40 * (phase - 0.22) * (phase - 0.22));
+    const k = 0.056 * (1 + 0.09 * beat);
+    const sn = Math.sin(s);
+    return [16 * sn * sn * sn * k, -(13 * Math.cos(s) - 5 * Math.cos(2 * s) - 2 * Math.cos(3 * s) - Math.cos(4 * s) + 2.5) * k];
+  },
+  // Ratchet wheel: ten saw teeth that advance one tooth at a time.
+  ratchet(u, tu) {
+    const click = Math.floor(tu / 0.5);
+    const turn = ((click + smooth((tu / 0.5 - click) / 0.3)) * TAU) / 10;
+    const tooth = (u * 10) % 1;
+    const r = 0.6 + 0.32 * (tooth < 0.88 ? tooth / 0.88 : (1 - tooth) / 0.12);
+    return [r * Math.cos(u * TAU + turn), r * Math.sin(u * TAU + turn)];
+  },
+  // Face: left eye, right eye, then the smile out and back. The right eye
+  // winks halfway through.
+  face(u, tu) {
+    if (u < 0.5) {
+      const right = u >= 0.25;
+      const a = (right ? u - 0.25 : u) * 4 * TAU;
+      const wink = right ? 1 - 0.88 * smooth((tu - 2.5) / 0.25) * (1 - smooth((tu - 3.1) / 0.25)) : 1;
+      return [(right ? 0.4 : -0.4) + 0.15 * Math.cos(a), -0.32 + 0.15 * wink * Math.sin(a)];
+    }
+    const tri = 1 - 2 * Math.abs(4 * (u - 0.5) - 1);
+    return [0.55 * tri, 0.2 + 0.3 * (1 - tri * tri)];
+  },
 };
 
 // state: { t, compact, open, wide, round, browSmooth, blinkSmooth, gazeSmoothX,
@@ -147,15 +206,22 @@ export function emitOscilloscope(R, state) {
     const figA = pick(slot), figB = pick(slot + 1);
     const phiIdle = tt * 0.9 + 2.2 * (slot + morph);
 
-    // Self-test timeline (seconds into the test): 0-0.5 collapse to a spot,
-    // 0.5-1.1 the spot slides left, 1.1-2 it sweeps out a line, 2-4.2 a square
-    // wave runs along the line, 4.2-5 the figure returns.
-    const tu = (((tt - SELF_TEST_FIRST) % SELF_TEST_EVERY) + SELF_TEST_EVERY) % SELF_TEST_EVERY;
-    const test = tu < SELF_TEST_LEN ? wIdle * smooth(tu / 0.5) * (1 - smooth((tu - 4.2) / 0.8)) : 0;
+    // Interlude: which one is playing, how far in (tu, seconds), and how much
+    // of the idle figure it has replaced (show).
+    const turn = Math.floor((tt - INTERLUDE_FIRST) / INTERLUDE_EVERY);
+    const tu = tt - INTERLUDE_FIRST - turn * INTERLUDE_EVERY;
+    const doodle = DOODLES[INTERLUDES[((turn % INTERLUDES.length) + INTERLUDES.length) % INTERLUDES.length]];
+    const len = doodle ? DOODLE_LEN : SELF_TEST_LEN;
+    const fadeIn = doodle ? 0.8 : 0.5;
+    const fadeOut = doodle ? 1 : 0.8;
+    const show = tu < len ? wIdle * smooth(tu / fadeIn) * (1 - smooth((tu - (len - fadeOut)) / fadeOut)) : 0;
+    // Self-test timeline: 0-0.5 collapse to a spot, 0.5-1.1 the spot slides
+    // left, 1.1-2 it sweeps out a line, 2-4.2 a square wave runs along the
+    // line, 4.2-5 the figure returns.
     const spotX = -0.9 * Ax * smooth((tu - 0.5) / 0.6);
     const sweep = 0.9 * Ax * smooth((tu - 1.1) / 0.9);
     const square = 0.34 * Ay * smooth((tu - 2) / 0.3) * (1 - smooth((tu - 3.9) / 0.3));
-    const wobble = energy * (1 - 0.85 * test);
+    const wobble = energy * (1 - 0.85 * show);
 
     const pts = [];
     for (let i = 0; i < n; i++) {
@@ -165,11 +231,16 @@ export function emitOscilloscope(R, state) {
       // cos 2s = 1 - 2x^2 here: a parabola that lifts both corners of the mouth.
       let x = wMouth * mAx * Math.sin(s) + wIdle * 0.8 * Ax * ix + wThink * 0.82 * Ax * Math.sin(3 * s + phiThink);
       let y = wMouth * (mAy * Math.cos(s) + smile * Math.cos(2 * s)) + wIdle * 0.72 * Ay * iy + wThink * 0.82 * Ay * Math.sin(2 * s);
-      if (test > 0) {
+      if (show > 0 && doodle) {
+        // Doodles keep their proportions: both axes use the shorter one.
+        const d = doodle(i / n, tu);
+        x = lerp(x, 0.95 * Ay * d[0], show);
+        y = lerp(y, 0.95 * Ay * d[1], show);
+      } else if (show > 0) {
         // The test signal is drawn out and back along the same line.
         const tri = 1 - 2 * Math.abs(s / Math.PI - 1);
-        x = lerp(x, spotX + sweep * (tri + 1), test);
-        y = lerp(y, square * clamp(8 * Math.sin(4 * Math.PI * tri + tt * 1.5), -1, 1), test);
+        x = lerp(x, spotX + sweep * (tri + 1), show);
+        y = lerp(y, square * clamp(8 * Math.sin(4 * Math.PI * tri + tt * 1.5), -1, 1), show);
       }
       let qx = 0, qy = 0;
       for (let h = 0; h < harmonics.length; h++) {
@@ -198,15 +269,21 @@ export function emitOscilloscope(R, state) {
     for (let i = 0; i < n; i += stride) kept.push(pts[i]);
     const m = kept.length;
     const lens = [];
-    let maxLen = 1e-6;
+    let sum = 0;
     for (let i = 0; i < m; i++) {
       const a = kept[i], b = kept[(i + 1) % m];
       const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
       lens.push(len);
-      if (len > maxLen) maxLen = len;
+      sum += len;
     }
-    // A scope beam is brightest where it moves slowest.
-    for (let i = 0; i < m; i++) seg(kept[i], kept[(i + 1) % m], traceC, r, gain * (1.08 - 0.5 * (lens[i] / maxLen)));
+    // A scope beam is brightest where it moves slowest, and a jump many times
+    // faster than the rest of the path (between a doodle's features, or up a
+    // square wave's edge) leaves only a faint streak.
+    const fast = Math.max(2.5 * (sum / m), 1e-6);
+    for (let i = 0; i < m; i++) {
+      const jump = lens[i] > fast ? Math.pow(fast / lens[i], 1.5) : 1;
+      seg(kept[i], kept[(i + 1) % m], traceC, r, gain * jump * (1.08 - 0.5 * Math.min(1, lens[i] / fast)));
+    }
   };
   if (!compact) {
     drawTrace(tracePoints(t - 0.07), traceR * 0.8, 0.14);
