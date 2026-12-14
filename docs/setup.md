@@ -97,9 +97,12 @@ authentication.
 
 With `RATCHET_TLS_MODE=acme-dns`, `just install` first registers acme-dns
 credentials into the `ratchet-data` volume (an existing registration is kept)
-and prints the `_acme-challenge` CNAME record. Publish that record in DNS
-before the first certificate request. `just acme-dns` prints the record again,
-and `just acme-dns check` checks that DNS resolves it.
+and prints the `_acme-challenge` CNAME record. Ratchet places no ACME order
+until that record resolves. Until then it checks DNS every 30 seconds and logs
+the record it needs. If issuance fails, Ratchet keeps running and retries after
+5 minutes, doubling the wait each time up to 6 hours, so it stays inside Let's
+Encrypt's rate limits. `just acme-dns` prints the record again, and
+`just acme-dns check` checks that DNS resolves it.
 
 After first install, run `just logs` to grab the one-time first-boot enrollment
 URL (or run `docker compose exec ratchet ratchet auth bootstrap`).

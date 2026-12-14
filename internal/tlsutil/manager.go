@@ -27,6 +27,32 @@ type Manager struct {
 	reloader *FileCertReloader
 	issuer   *certmagic.ACMEIssuer
 	magic    *certmagic.Config
+
+	// acmeDNSCreds is set in acme-dns mode; used to gate issuance on the
+	// _acme-challenge CNAME being published.
+	acmeDNSCreds *ACMEDNSCredentials
+
+	// Overridable for tests.
+	resolver        CNAMEResolver
+	dnsPollInterval time.Duration
+	dnsLogInterval  time.Duration
+	retryBackoff    func(attempt int) time.Duration
+	manage          func(ctx context.Context, domain string) error
+}
+
+// obtainRetryBackoff returns the wait before retry number attempt (1-based)
+// after a failed certificate obtain: 5m, 10m, 20m, ... capped at 6h. This keeps
+// Ratchet well inside Let's Encrypt's "5 failed authorizations per identifier
+// per hour" limit instead of hammering the CA from a restart loop.
+func obtainRetryBackoff(attempt int) time.Duration {
+	d := 5 * time.Minute
+	for i := 1; i < attempt && d < 6*time.Hour; i++ {
+		d *= 2
+	}
+	if d > 6*time.Hour {
+		d = 6 * time.Hour
+	}
+	return d
 }
 
 // NewManager creates a TLS Manager from cfg.
@@ -124,6 +150,7 @@ func (m *Manager) initTLSConfig(listenAddr string) (*tls.Config, string, error) 
 			if creds.ServerURL == "" {
 				creds.ServerURL = m.cfg.ACMEDNSServer
 			}
+			m.acmeDNSCreds = &creds
 			tmpl.DisableTLSALPNChallenge = true
 			tmpl.DNS01Solver = &certmagic.DNS01Solver{
 				DNSManager: certmagic.DNSManager{
@@ -261,26 +288,11 @@ func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn net.Listener, h
 	// Obtain/manage ACME certificates AFTER the live listener is serving so
 	// certmagic delegates TLS-ALPN-01 challenges directly to our
 	// PROXY-protocol-aware listener instead of binding a raw socket without
-	// PROXY protocol support.
+	// PROXY protocol support. Issuance runs in the background: a failure is
+	// retried with backoff rather than exiting, because a container restart
+	// loop would re-hit the CA on every start and trip its rate limits.
 	if acmeDomain != "" {
-		manageErrCh := make(chan error, 1)
-		go func() {
-			manageErrCh <- m.magic.ManageSync(ctx, []string{acmeDomain})
-		}()
-		select {
-		case <-ctx.Done():
-			shutdownAll()
-			return nil
-		case runErr := <-errCh:
-			shutdownAll()
-			return runErr
-		case manageErr := <-manageErrCh:
-			if manageErr != nil {
-				shutdownAll()
-				return fmt.Errorf("tls %s: manage certificate for %q: %w", m.cfg.EffectiveTLSMode(), acmeDomain, manageErr)
-			}
-			log.Printf("ratchet: TLS certificate ready for %s (%s)", acmeDomain, m.cfg.EffectiveTLSMode())
-		}
+		go m.obtainLoop(ctx, acmeDomain)
 	}
 
 	var runErr error
@@ -291,4 +303,102 @@ func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn net.Listener, h
 
 	shutdownAll()
 	return runErr
+}
+
+// obtainLoop waits until issuance can plausibly succeed, then obtains/manages
+// the certificate for domain, retrying failures with obtainRetryBackoff until
+// it succeeds or ctx is cancelled.
+func (m *Manager) obtainLoop(ctx context.Context, domain string) {
+	mode := m.cfg.EffectiveTLSMode()
+	if m.acmeDNSCreds != nil && !m.hasStoredCert(ctx, domain) {
+		if !m.waitForACMEDNSCNAME(ctx, domain) {
+			return
+		}
+	}
+	manage := m.manage
+	if manage == nil {
+		manage = func(ctx context.Context, d string) error { return m.magic.ManageSync(ctx, []string{d}) }
+	}
+	backoff := m.retryBackoff
+	if backoff == nil {
+		backoff = obtainRetryBackoff
+	}
+	for attempt := 1; ; attempt++ {
+		err := manage(ctx, domain)
+		if err == nil {
+			log.Printf("ratchet: TLS certificate ready for %s (%s)", domain, mode)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		wait := backoff(attempt)
+		log.Printf("ratchet: tls %s: obtaining certificate for %q failed (attempt %d), retrying in %s: %v", mode, domain, attempt, wait, err)
+		if !sleepCtx(ctx, wait) {
+			return
+		}
+	}
+}
+
+// hasStoredCert reports whether a certificate for domain is already in
+// certmagic storage (in which case startup must not block on DNS checks).
+func (m *Manager) hasStoredCert(ctx context.Context, domain string) bool {
+	if m.magic == nil || m.issuer == nil {
+		return false
+	}
+	return m.magic.Storage.Exists(ctx, certmagic.StorageKeys.SiteCert(m.issuer.IssuerKey(), domain))
+}
+
+// waitForACMEDNSCNAME blocks until _acme-challenge.<domain> CNAMEs to the
+// registered acme-dns fulldomain, so no ACME order is placed (and no failed
+// authorization is counted against the rate limit) before DNS is ready.
+// Returns false if ctx is cancelled first.
+func (m *Manager) waitForACMEDNSCNAME(ctx context.Context, domain string) bool {
+	poll := m.dnsPollInterval
+	if poll <= 0 {
+		poll = 30 * time.Second
+	}
+	logEvery := m.dnsLogInterval
+	if logEvery <= 0 {
+		logEvery = 5 * time.Minute
+	}
+	creds := *m.acmeDNSCreds
+	if creds.Domain == "" {
+		creds.Domain = domain
+	}
+	var lastLog time.Time
+	for {
+		lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		actual, ok, err := CheckACMEDNSCNAME(lookupCtx, m.resolver, domain, creds.FullDomain)
+		cancel()
+		if ok {
+			log.Printf("ratchet: tls acme-dns: found _acme-challenge.%s -> %s; requesting certificate", domain, actual)
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		if lastLog.IsZero() || time.Since(lastLog) >= logEvery {
+			lastLog = time.Now()
+			found := "no CNAME found"
+			if err == nil && actual != "" {
+				found = fmt.Sprintf("found %q", actual)
+			}
+			log.Printf("ratchet: tls acme-dns: waiting for DNS (%s) before requesting a certificate; publish this record:\n    %s", found, creds.CNAMERecord())
+		}
+		if !sleepCtx(ctx, poll) {
+			return false
+		}
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
