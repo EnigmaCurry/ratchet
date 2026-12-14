@@ -37,6 +37,8 @@ const assets = [
   "icon-512.png",
   "icon-maskable-512.png",
   "sw.js",
+  "demo.js",
+  "demo-scenes.js",
 ];
 
 // Vendored UMD libraries served from /vendor/*.
