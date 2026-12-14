@@ -3192,10 +3192,6 @@ async function streamPcmChunks(resp, controller) {
         if (sampleCount > 0) {
           const floats = new Float32Array(sampleCount);
           const dv = new DataView(aligned.buffer, aligned.byteOffset, aligned.byteLength);
-          const audioBuf = ctx.createBuffer(1, sampleCount, sampleRate);
-          const src = ctx.createBufferSource();
-          src.buffer = audioBuf;
-          src.connect(getTtsOutputNode(ctx));
           const startAt = Math.max(ctx.currentTime + 0.025, nextStartTime);
           if (tl) {
             if (tl.audioStartTime === null) {
@@ -3228,7 +3224,14 @@ async function streamPcmChunks(resp, controller) {
             tl.frameEnergySum = fEnergy;
             tl.frameSampleCount = fCount;
           }
+          // Populate the AudioBuffer BEFORE assigning src.buffer: per Web Audio
+          // "acquire the content", assigning src.buffer snapshots the channel
+          // data immediately (e.g. in Firefox), so writing after plays silence.
+          const audioBuf = ctx.createBuffer(1, sampleCount, sampleRate);
           audioBuf.getChannelData(0).set(floats);
+          const src = ctx.createBufferSource();
+          src.buffer = audioBuf;
+          src.connect(getTtsOutputNode(ctx));
           src.start(startAt);
           nextStartTime = startAt + audioBuf.duration;
           if (tl) tl.scheduledEndTime = nextStartTime;
