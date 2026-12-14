@@ -712,17 +712,26 @@ func (m *SandboxManager) execInContainer(ctx context.Context, containerID string
 
 // RunBash executes a command in the pod, foregrounding fast commands and
 // auto-backgrounding those that exceed wait_seconds (or background: true).
+//
+// The per-pod mutex ps.mu is held only for the pod-state transitions (ensure,
+// detached-wrapper launch, and background job tracking). It is released during
+// the foreground exit-receipt polling loop so other same-pod operations
+// (RunBash, ReadFile, WriteFile, ManageProcess, ...) can run concurrently while
+// a foreground command is still executing. readFileRaw/cleanupProcs/exec only
+// need the already-captured containerID, never ps itself, so polling without
+// ps.mu is safe; if the container disappears mid-poll the exec returns an error
+// and RunBash exits cleanly.
 func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (model.BashResult, error) {
 	if podKey(req.Pod) == "" {
 		return model.BashResult{}, errors.New("sandbox: pod id/slug required")
 	}
 	ps := m.getPodState(podKey(req.Pod))
 	ps.mu.Lock()
-	defer ps.mu.Unlock()
 	ps.pod = req.Pod
 
 	containerID, err := m.ensureLocked(ctx, ps, req.Pod)
 	if err != nil {
+		ps.mu.Unlock()
 		return model.BashResult{}, err
 	}
 
@@ -756,11 +765,12 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 		WorkingDir: cwd,
 		Cmd:        []string{"bash", "-c", wrapper},
 	}, true); err != nil {
+		ps.mu.Unlock()
 		return model.BashResult{}, err
 	}
 
-	if req.Background {
-		m.trackJob(ps, &bgJob{
+	newJob := func() *bgJob {
+		return &bgJob{
 			ProcID:       procID,
 			PodID:        req.Pod.ID,
 			PodSlug:      req.Pod.Slug,
@@ -769,11 +779,19 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 			LogPath:      logPath,
 			NotifyOnExit: req.NotifyOnExit,
 			StartedAt:    time.Now(),
-		})
+		}
+	}
+
+	if req.Background {
+		m.trackJob(ps, newJob())
+		ps.mu.Unlock()
 		return model.BashResult{Backgrounded: true, ProcID: procID, LogPath: logPath}, nil
 	}
 
-	// Foreground: poll for the exit receipt up to wait_seconds.
+	// Foreground: release ps.mu and poll for the exit receipt up to wait_seconds.
+	// Concurrent same-pod operations are free to run while we wait.
+	ps.mu.Unlock()
+
 	deadline := time.Now().Add(time.Duration(waitSecs) * time.Second)
 	for {
 		exitContent, err := m.readFileRaw(ctx, containerID, exitPath)
@@ -788,16 +806,15 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 		}
 		if time.Now().After(deadline) {
 			partial, _ := m.readFileRaw(ctx, containerID, logPath)
-			m.trackJob(ps, &bgJob{
-				ProcID:       procID,
-				PodID:        req.Pod.ID,
-				PodSlug:      req.Pod.Slug,
-				BotID:        req.BotID,
-				Command:      req.Command,
-				LogPath:      logPath,
-				NotifyOnExit: req.NotifyOnExit,
-				StartedAt:    time.Now(),
-			})
+			// Promote to a tracked background job. Re-acquire ps.mu briefly and
+			// guard against the pod (or its jobs map) having been torn down while
+			// we polled without the lock.
+			ps.mu.Lock()
+			if ps.jobs == nil {
+				ps.jobs = map[string]*bgJob{}
+			}
+			m.trackJob(ps, newJob())
+			ps.mu.Unlock()
 			return model.BashResult{Backgrounded: true, ProcID: procID, LogPath: logPath, Output: partial}, nil
 		}
 		select {
@@ -808,8 +825,34 @@ func (m *SandboxManager) RunBash(ctx context.Context, req model.BashRequest) (mo
 	}
 }
 
+// trackJob records a background job in the pod state. Caller must hold ps.mu.
 func (m *SandboxManager) trackJob(ps *podState, job *bgJob) {
+	if ps.jobs == nil {
+		ps.jobs = map[string]*bgJob{}
+	}
 	ps.jobs[job.ProcID] = job
+}
+
+// ReassignBotJobs reassigns every active background job in the given pod from
+// fromBotID to toBotID, so a bot's still-running processes can follow it across
+// a task close handover. It returns the sorted ProcIDs of the reassigned jobs.
+// The pod argument is the pod key (its ID, or its slug when the ID is empty),
+// matching the podKey convention used by the rest of SandboxManager.
+func (m *SandboxManager) ReassignBotJobs(podKeyOrID, fromBotID, toBotID string) []string {
+	ps := m.getPodState(podKeyOrID)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	var reassigned []string
+	for _, job := range ps.jobs {
+		if job.BotID != fromBotID {
+			continue
+		}
+		job.BotID = toBotID
+		reassigned = append(reassigned, job.ProcID)
+	}
+	sort.Strings(reassigned)
+	return reassigned
 }
 
 // readFileRaw cats a file inside the container, returning empty when missing.

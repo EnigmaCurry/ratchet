@@ -1347,6 +1347,202 @@ func TestRunBashTimeoutBackgrounds(t *testing.T) {
 	}
 }
 
+func TestRunBashForegroundDoesNotSerializeSamePod(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	const slowDur = 5 * time.Second
+	started := make(chan struct{})
+	f.commandHandler = func(slug, cmd string) (string, int, time.Duration) {
+		if strings.HasPrefix(cmd, "slow") {
+			close(started)
+			return "slow-output", 0, slowDur
+		}
+		return "fast-output", 0, 0
+	}
+	pod := testPod("infra")
+
+	type result struct {
+		res model.BashResult
+		err error
+	}
+	slowDone := make(chan result, 1)
+	go func() {
+		res, err := m.RunBash(context.Background(), model.BashRequest{
+			Pod: pod, Command: "slow", WaitSeconds: 8,
+		})
+		slowDone <- result{res, err}
+	}()
+
+	// Wait until the slow command's detached wrapper has been launched (and the
+	// foreground RunBash has released ps.mu and entered its polling loop).
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow command never started")
+	}
+
+	// A second same-pod RunBash must acquire ps.mu and complete immediately,
+	// without waiting for the slow command to exit or time out.
+	fastStart := time.Now()
+	res, err := m.RunBash(context.Background(), model.BashRequest{
+		Pod: pod, Command: "fast", WaitSeconds: 5,
+	})
+	fastElapsed := time.Since(fastStart)
+	if err != nil {
+		t.Fatalf("fast RunBash: %v", err)
+	}
+	if res.Backgrounded {
+		t.Fatalf("fast RunBash unexpectedly backgrounded: %+v", res)
+	}
+	if res.Output != "fast-output" {
+		t.Errorf("fast output = %q", res.Output)
+	}
+	if fastElapsed >= 2*time.Second {
+		t.Fatalf("fast RunBash took %v; it should complete while the slow command is still running (ps.mu still held?)", fastElapsed)
+	}
+
+	// The slow command should still be running now; wait for it to finish
+	// (foreground result once its exit receipt appears).
+	select {
+	case slow := <-slowDone:
+		if slow.err != nil {
+			t.Fatalf("slow RunBash: %v", slow.err)
+		}
+		if slow.res.Backgrounded {
+			t.Fatalf("slow RunBash unexpectedly backgrounded: %+v", slow.res)
+		}
+		if slow.res.Output != "slow-output" {
+			t.Errorf("slow output = %q", slow.res.Output)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("slow RunBash did not finish")
+	}
+}
+
+func TestRunBashForegroundExitsCleanlyWhenContainerRemoved(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	started := make(chan struct{})
+	f.commandHandler = func(slug, cmd string) (string, int, time.Duration) {
+		if strings.HasPrefix(cmd, "slow") {
+			close(started)
+			return "", 0, 5 * time.Second
+		}
+		return "", 0, 0
+	}
+	pod := testPod("infra")
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.RunBash(context.Background(), model.BashRequest{
+			Pod: pod, Command: "slow", WaitSeconds: 10,
+		})
+		done <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("command never started")
+	}
+
+	// Remove the container out from under the foreground polling loop.
+	f.mu.Lock()
+	for name, c := range f.containers {
+		if name == "ratchet-pod-infra" {
+			delete(f.containers, name)
+			delete(f.byID, c.id)
+		}
+	}
+	f.mu.Unlock()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected an error once the container disappears mid-poll")
+		}
+		if !errors.Is(err, ErrNotFound) {
+			t.Errorf("error = %v, want ErrNotFound", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunBash hung after the container was removed mid-poll")
+	}
+}
+
+func TestReassignBotJobs(t *testing.T) {
+	m, _ := newTestManager(t, "", nil)
+	pod := testPod("infra")
+	ps := m.getPodState(podKey(pod))
+
+	// Seed tracked background jobs for two bots.
+	now := time.Now()
+	ps.mu.Lock()
+	ps.jobs["p1"] = &bgJob{ProcID: "p1", PodID: pod.ID, PodSlug: pod.Slug, BotID: "bot-A", Command: "a1", LogPath: "/workspace/.ratchet/procs/p1.log", StartedAt: now}
+	ps.jobs["p2"] = &bgJob{ProcID: "p2", PodID: pod.ID, PodSlug: pod.Slug, BotID: "bot-A", Command: "a2", LogPath: "/workspace/.ratchet/procs/p2.log", StartedAt: now}
+	ps.jobs["p3"] = &bgJob{ProcID: "p3", PodID: pod.ID, PodSlug: pod.Slug, BotID: "bot-B", Command: "b1", LogPath: "/workspace/.ratchet/procs/p3.log", StartedAt: now}
+	ps.jobs["p4"] = &bgJob{ProcID: "p4", PodID: pod.ID, PodSlug: pod.Slug, BotID: "bot-A", Command: "a3", LogPath: "/workspace/.ratchet/procs/p4.log", StartedAt: now}
+	ps.mu.Unlock()
+
+	reassigned := m.ReassignBotJobs(pod.ID, "bot-A", "bot-C")
+
+	// Sorted proc IDs of only bot-A's jobs.
+	want := []string{"p1", "p2", "p4"}
+	if len(reassigned) != len(want) {
+		t.Fatalf("reassigned = %v, want %v", reassigned, want)
+	}
+	for i := range want {
+		if reassigned[i] != want[i] {
+			t.Fatalf("reassigned = %v, want %v", reassigned, want)
+		}
+	}
+
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.jobs["p1"].BotID != "bot-C" || ps.jobs["p2"].BotID != "bot-C" || ps.jobs["p4"].BotID != "bot-C" {
+		t.Errorf("bot-A jobs not reassigned to bot-C")
+	}
+	if ps.jobs["p3"].BotID != "bot-B" {
+		t.Errorf("other bot's job touched: BotID = %q", ps.jobs["p3"].BotID)
+	}
+}
+
+func TestReassignBotJobsNotifiesNewBot(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	pod := testPod("infra")
+
+	// Boot a real (fake) container so monitorPass's exit-receipt `cat` exec has
+	// a live container to run against.
+	if err := m.EnsurePodResources(context.Background(), pod); err != nil {
+		t.Fatalf("EnsurePodResources: %v", err)
+	}
+
+	ps := m.getPodState(podKey(pod))
+	now := time.Now()
+	ps.mu.Lock()
+	ps.jobs["p1"] = &bgJob{ProcID: "p1", PodID: pod.ID, PodSlug: pod.Slug, BotID: "bot-A", Command: "a1", LogPath: "/workspace/.ratchet/procs/p1.log", NotifyOnExit: true, StartedAt: now}
+	ps.mu.Unlock()
+
+	f.setFS("/workspace/.ratchet/procs/p1.exit", "0")
+	f.setFS("/workspace/.ratchet/procs/p1.log", "tail output")
+
+	notices := make(chan model.ProcessExitNotice, 4)
+	m.SetExitCallback(func(n model.ProcessExitNotice) { notices <- n })
+
+	m.ReassignBotJobs(pod.ID, "bot-A", "bot-B")
+
+	m.monitorPass(context.Background())
+
+	select {
+	case n := <-notices:
+		if n.ProcID != "p1" {
+			t.Errorf("proc id = %q, want p1", n.ProcID)
+		}
+		if n.BotID != "bot-B" {
+			t.Errorf("notice BotID = %q, want bot-B after reassignment", n.BotID)
+		}
+	default:
+		t.Fatal("no exit notice delivered")
+	}
+}
+
 func TestRunBashNotifyOnExit(t *testing.T) {
 	m, f := newTestManager(t, "", nil)
 	f.commandHandler = func(slug, cmd string) (string, int, time.Duration) {
