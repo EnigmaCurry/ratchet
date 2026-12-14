@@ -52,6 +52,10 @@ sync-reinstall *args:
 destroy *args:
     bash ./scripts/deploy.sh destroy {{args}}
 
+# Start over with an empty instance (database, passkeys, pods) but keep the TLS certificate and acme-dns registration (prompts for confirmation)
+reset *args:
+    bash ./scripts/deploy.sh reset {{args}}
+
 # Start deployed services without rebuilding
 start *args:
     bash ./scripts/deploy.sh start {{args}}

@@ -119,7 +119,9 @@ URL is also in `just logs` from first boot.
 | `just reinstall` | Uninstall and install again, keeping all volumes |
 | `just sync-reinstall` | Watch upstream GitHub pushes via `gh`; pull and reinstall on each |
 | `just uninstall` | Remove the containers, keeping the data, cache and `ratchet-ws-*` volumes |
-| `just destroy` | Remove the volumes too (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
+| `just reset` | Start over with an empty instance: delete the database, passkeys, pods and their `ratchet-ws-*` workspaces, but keep `/data/tls` (certificate and acme-dns registration) and model caches. Asks first; refused when `RATCHET_INSTANCE_PROTECTION=true` |
+| `just destroy` | Remove every volume including the TLS certificate, plus all pod containers, workspaces and networks (asks first; refused when `RATCHET_INSTANCE_PROTECTION=true`) |
+| `just bootstrap` | Print a one-time passkey enrollment URL |
 | `just vault-reset` | Break-glass reset of the encryption vault after total key loss |
 
 `just help` lists every recipe.

@@ -176,6 +176,34 @@ check_protection() {
     esac
 }
 
+# Pod sandboxes are created by Ratchet through the Docker API (not Compose),
+# so `compose down` never removes them.
+list_pod_resources() {
+    docker "${DOCKER_ARGS[@]}" ps -a --format '{{.Names}}' 2>/dev/null | grep '^ratchet-pod-' | sed 's/^/  container /' || true
+    docker "${DOCKER_ARGS[@]}" volume ls -q 2>/dev/null | grep '^ratchet-ws-' | sed 's/^/  volume    /' || true
+    docker "${DOCKER_ARGS[@]}" network ls --format '{{.Name}}' 2>/dev/null | grep '^ratchet-net-' | sed 's/^/  network   /' || true
+}
+
+remove_pod_resources() {
+    local names
+    names="$(docker "${DOCKER_ARGS[@]}" ps -a --format '{{.Names}}' | grep '^ratchet-pod-' || true)"
+    [[ -n "$names" ]] && docker "${DOCKER_ARGS[@]}" rm -f $names >/dev/null
+    names="$(docker "${DOCKER_ARGS[@]}" volume ls -q | grep '^ratchet-ws-' || true)"
+    [[ -n "$names" ]] && docker "${DOCKER_ARGS[@]}" volume rm $names >/dev/null
+    names="$(docker "${DOCKER_ARGS[@]}" network ls --format '{{.Name}}' | grep '^ratchet-net-' || true)"
+    [[ -n "$names" ]] && docker "${DOCKER_ARGS[@]}" network rm $names >/dev/null
+    return 0
+}
+
+confirm() {
+    printf '%s [y/N]: ' "$1"
+    read -r ans
+    if [[ "${ans,,}" != "y" && "${ans,,}" != "yes" ]]; then
+        echo "Canceled."
+        exit 2
+    fi
+}
+
 active_target_label() {
     if [[ -n "${DOCKER_HOST:-}" ]]; then
         printf '%s' "$DOCKER_HOST"
@@ -244,14 +272,36 @@ case "$ACTION" in
         ;;
     destroy)
         check_protection
-        printf "Destroy ALL %s containers AND persistent volumes on %s? [y/N]: " "$PROJECT" "$(active_target_label)"
-        read -r ans
-        if [[ "${ans,,}" != "y" && "${ans,,}" != "yes" ]]; then
-            echo "Canceled."
-            exit 2
+        pods="$(list_pod_resources)"
+        if [[ -n "$pods" ]]; then
+            echo "Pod resources to delete:"
+            printf '%s\n' "$pods"
         fi
+        confirm "Destroy ALL ${PROJECT} containers AND persistent volumes (including the TLS certificate) on $(active_target_label)?"
         dc down -v "$@"
+        remove_pod_resources
         rm -f "$OVERRIDE_FILE"
+        ;;
+    reset)
+        # Start over with an empty instance but keep /data/tls (acme-dns
+        # registration, ACME account and issued certificate), so no new CNAME
+        # or certificate order is needed. Model caches are kept too.
+        check_protection
+        echo "Reset ${PROJECT} on $(active_target_label): delete the database, all users/passkeys,"
+        echo "bots, pods and their workspaces. Keeps /data/tls (certificate + acme-dns registration)."
+        pods="$(list_pod_resources)"
+        if [[ -n "$pods" ]]; then
+            echo "Pod resources to delete:"
+            printf '%s\n' "$pods"
+        fi
+        confirm "Reset ${PROJECT}?"
+        dc down --remove-orphans
+        remove_pod_resources
+        echo "==> Wiping ratchet-data volume (keeping /data/tls)..."
+        dc run --rm --no-deps -T --entrypoint sh ratchet -c \
+            'find /data -mindepth 1 -maxdepth 1 ! -name tls -exec rm -rf {} + && ls -A /data'
+        dc down --remove-orphans >/dev/null 2>&1 || true
+        echo "==> Reset complete. Run 'just install', then 'just bootstrap' to enroll your first passkey."
         ;;
     status|ps)
         dc ps -a "$@"
