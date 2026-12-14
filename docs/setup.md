@@ -104,8 +104,9 @@ the record it needs. If issuance fails, Ratchet keeps running and retries after
 Encrypt's rate limits. `just acme-dns` prints the record again, and
 `just acme-dns check` checks that DNS resolves it.
 
-After first install, run `just logs` to grab the one-time first-boot enrollment
-URL (or run `docker compose exec ratchet ratchet auth bootstrap`).
+After first install, run `just bootstrap` to print a one-time enrollment URL
+(valid for 15 minutes) and open it to register your first login passkey. The
+URL is also in `just logs` from first boot.
 
 ## Operating (Compose)
 

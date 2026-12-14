@@ -291,6 +291,11 @@ case "$ACTION" in
             *) echo "usage: just acme-dns [register|check]" >&2; exit 2 ;;
         esac
         ;;
+    auth)
+        # Built-in FIDO2 auth admin inside the running control plane:
+        # `just auth bootstrap [--ttl 15m]`, `just auth sessions`, `just auth revoke-all`.
+        dc exec ratchet /usr/local/bin/ratchet auth "$@"
+        ;;
     vault-reset)
         check_protection
         dc exec ratchet /usr/local/bin/ratchet vault-reset "$@"

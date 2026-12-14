@@ -84,6 +84,14 @@ open:
 acme-dns *args:
     bash ./scripts/deploy.sh acme-dns {{args}}
 
+# Print a one-time passkey enrollment URL from the running deployment (first login, or adding another passkey)
+bootstrap *args:
+    bash ./scripts/deploy.sh auth bootstrap {{args}}
+
+# Built-in FIDO2 auth admin on the running deployment: `just auth bootstrap|sessions|revoke-all`
+auth *args:
+    bash ./scripts/deploy.sh auth {{args}}
+
 # Break-glass zero-knowledge Vault reset on the target Docker context (e.g. if all hardware keys & recovery key were lost)
 vault-reset *args:
     bash ./scripts/deploy.sh vault-reset {{args}}
