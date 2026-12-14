@@ -134,3 +134,12 @@ func TestVoiceStyleQuietSpeaksWhenAsked(t *testing.T) {
 		t.Fatalf("quiet attention cue = %+v", spoken)
 	}
 }
+
+func TestVoiceStyleHaikuKeepsAllThreeLines(t *testing.T) {
+	haiku := "Tests pass, build is green. Two were skipped along the way. Nothing left to do."
+	_, _, spoken := styleTurn(t, "haiku", "haiku", "",
+		"<voice>Tests pass, build is green.\nTwo were skipped along the way.\nNothing left to do.</voice>\n\n# Summary\n\nBody text here.", "Body text here.")
+	if len(spoken) != 1 || spoken[0].Text != haiku {
+		t.Fatalf("haiku cue = %+v", spoken)
+	}
+}

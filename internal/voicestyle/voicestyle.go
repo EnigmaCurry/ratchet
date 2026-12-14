@@ -24,6 +24,9 @@ const (
 	Chatty  = "chatty"
 	Verbose = "verbose"
 	Radio   = "radio"
+	Next    = "next"
+	Heckler = "heckler"
+	Haiku   = "haiku"
 	Quiet   = "quiet"
 	Morse   = "morse"
 	Chime   = "chime"
@@ -119,6 +122,33 @@ var presets = []Style{
 		Editable:     true,
 		Renderer:     RendererTTS,
 		MaxSentences: 4, MaxRunes: 320,
+	},
+	{
+		ID: Next, Label: "Next step",
+		Description:  "Skips the recap and says only what you need to do next.",
+		Prompt:       "Skip the recap entirely. Say only the single next thing the user needs to do or decide, as one direct sentence in plain spoken words. If nothing is needed from them, say exactly that in a few words, such as: Nothing needed from you.",
+		CueHint:      "one sentence naming only the user's next step",
+		Editable:     true,
+		Renderer:     RendererTTS,
+		MaxSentences: 2, MaxRunes: 240, VerbatimRunes: 320,
+	},
+	{
+		ID: Heckler, Label: "Heckler",
+		Description:  "Reports the outcome as a heckler in the back row would: sarcastic, but accurate.",
+		Prompt:       "Deliver the outcome like a heckler in the back row: 1 to 3 short, dry, sarcastic jabs at the task, the code, or the situation. Playful, never cruel or crude, and never aimed at who the user is. The real outcome must still be unmistakable and every fact must be true.",
+		CueHint:      "1–3 short sarcastic heckles that still state the true outcome",
+		Editable:     true,
+		Renderer:     RendererTTS,
+		MaxSentences: 3, MaxRunes: 320,
+	},
+	{
+		ID: Haiku, Label: "Haiku",
+		Description: "The outcome as a haiku.",
+		Prompt:      "Say the outcome as one haiku: three short phrases of five, seven, and five syllables. End each phrase with a period so it is spoken with a pause. Nothing before or after the haiku.",
+		CueHint:     "one haiku: three phrases of 5, 7, and 5 syllables, each ending in a period",
+		Editable:    true,
+		Renderer:    RendererTTS,
+		MaxRunes:    160,
 	},
 	{
 		ID: Quiet, Label: "Quiet",

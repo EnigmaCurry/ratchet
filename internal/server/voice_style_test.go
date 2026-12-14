@@ -44,7 +44,7 @@ func TestBotVoiceStyleAPI(t *testing.T) {
 	for _, s := range voices.Styles {
 		ids[s.ID] = s
 	}
-	for _, want := range []string{"default", "terse", "chatty", "verbose", "radio", "quiet", "morse", "chime", "prompt"} {
+	for _, want := range []string{"default", "terse", "chatty", "verbose", "radio", "next", "heckler", "haiku", "quiet", "morse", "chime", "prompt"} {
 		if _, ok := ids[want]; !ok {
 			t.Errorf("style %q missing from /api/tts/voices", want)
 		}
