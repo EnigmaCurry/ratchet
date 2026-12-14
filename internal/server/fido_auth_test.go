@@ -562,3 +562,64 @@ func TestAuthStatusProxyModeAndSecurityHeaders(t *testing.T) {
 		t.Fatalf("acme-alpn HSTS = %q, want max-age=31536000", hsts)
 	}
 }
+
+func TestFIDOBootstrapAccountName(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	srv := newFidoServer(t, st, vault.New())
+	ctx := context.Background()
+
+	mint := func() string {
+		raw, hash, err := auth.GenerateToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.CreateBootstrapToken(ctx, model.AuthBootstrapToken{
+			TokenHash: hash, User: "owner", Purpose: "bootstrap",
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	beginUser := func(tok, user string) (int, string) {
+		rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/bootstrap/begin", map[string]any{"token": tok, "user": user}, nil, nil)
+		var body struct {
+			User string `json:"user"`
+		}
+		if rr.Code == http.StatusOK {
+			decodeJSONBody(t, rr, &body)
+		}
+		return rr.Code, body.User
+	}
+
+	// First enrollment: the typed account name wins over the token's "owner".
+	if code, user := beginUser(mint(), "ryan"); code != http.StatusOK || user != "ryan" {
+		t.Fatalf("first enrollment with name: code=%d user=%q, want 200 ryan", code, user)
+	}
+	// Blank falls back to the token's user.
+	if code, user := beginUser(mint(), ""); code != http.StatusOK || user != "owner" {
+		t.Fatalf("first enrollment blank: code=%d user=%q, want 200 owner", code, user)
+	}
+	// Invalid names are rejected.
+	if code, _ := beginUser(mint(), "bad name/../x"); code != http.StatusBadRequest {
+		t.Fatalf("invalid name code=%d, want 400", code)
+	}
+
+	// Once an owner exists, further passkeys enroll for that owner only.
+	if _, err := st.CreateWebAuthnCredential(ctx, model.WebAuthnCredential{
+		User: "ryan", Name: "Login Key", CredentialIDB64: "cred-ryan",
+		PublicKeyAlg: -7, PublicKeyB64: "pkix", CanLogin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code, user := beginUser(mint(), ""); code != http.StatusOK || user != "ryan" {
+		t.Fatalf("enroll blank with owner: code=%d user=%q, want 200 ryan", code, user)
+	}
+	if code, _ := beginUser(mint(), "mallory"); code != http.StatusForbidden {
+		t.Fatalf("enroll other name with owner: code=%d, want 403", code)
+	}
+}

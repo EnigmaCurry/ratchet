@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -173,24 +174,37 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	user := strings.TrimSpace(tok.User)
-	if user == "" {
-		user = strings.TrimSpace(req.User)
-	}
-	if user == "" {
-		user = strings.TrimSpace(s.deps.Cfg.OwnerUser)
-	}
-	if user == "" {
-		user = "owner"
-	}
 	owner, err := s.deps.Store.GetLoginOwnerUser(r.Context())
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	if owner != "" && owner != user {
-		writeError(w, http.StatusForbidden, "login credentials are already enrolled for another owner")
-		return
+	// Ratchet is single-owner. The first enrollment picks the owner's account
+	// name (typed name, else the token's user, else RATCHET_OWNER_USER); once an
+	// owner exists every further passkey is enrolled for that same account.
+	var user string
+	if owner != "" {
+		reqUser := strings.TrimSpace(req.User)
+		if reqUser != "" && reqUser != owner {
+			writeError(w, http.StatusForbidden, fmt.Sprintf("login credentials are already enrolled for %q; leave the account name blank to add a passkey for it", owner))
+			return
+		}
+		user = owner
+	} else {
+		user = strings.TrimSpace(req.User)
+		if user == "" {
+			user = strings.TrimSpace(tok.User)
+		}
+		if user == "" {
+			user = strings.TrimSpace(s.deps.Cfg.OwnerUser)
+		}
+		if user == "" {
+			user = "owner"
+		}
+		if err := validateAccountName(user); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	var exclude []string
@@ -577,4 +591,21 @@ func (s *Server) handleAuthKeysRegisterFinish(w http.ResponseWriter, r *http.Req
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": user, "credential": saved})
+}
+
+// validateAccountName accepts a username or email address for the owner
+// account: 1-64 characters from letters, digits and . _ @ + -.
+func validateAccountName(name string) error {
+	if len(name) == 0 || len(name) > 64 {
+		return fmt.Errorf("account name must be 1-64 characters")
+	}
+	for _, c := range name {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.' || c == '_' || c == '@' || c == '+' || c == '-':
+		default:
+			return fmt.Errorf("account name may only contain letters, digits and . _ @ + -")
+		}
+	}
+	return nil
 }
