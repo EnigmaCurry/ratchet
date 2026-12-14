@@ -20,11 +20,28 @@ func TestSanitizeMorse(t *testing.T) {
 	}
 }
 
-func TestMorseTimingIs20WPM(t *testing.T) {
-	// PARIS is 43 units plus a 7-unit word gap: the 50-unit standard word, so
-	// 20 of them take one minute at a 60 ms dit.
-	if got, want := MorseDuration("PARIS PARIS"), (43+7+43)*60; got != want {
-		t.Fatalf("MorseDuration = %d ms, want %d ms", got, want)
+func TestMorseTimingIsFarnsworth20Over15(t *testing.T) {
+	// Characters are keyed at 20 WPM: a 60 ms dit.
+	if ditMs() != 60 {
+		t.Fatalf("dit = %d ms, want 60", ditMs())
+	}
+	// Gaps are stretched so the overall speed is 15 WPM (ARRL Farnsworth
+	// timing): 337 ms between characters and 788 ms between words.
+	charGap, wordGap := morseGapsMs()
+	if charGap != 337 || wordGap != 788 {
+		t.Fatalf("gaps = %d/%d ms, want 337/788", charGap, wordGap)
+	}
+	// PARIS has 31 units of keying and four character gaps. With its word
+	// gap it must last one fifteenth of a minute, within integer rounding.
+	paris := 31*60 + 4*charGap
+	if got := MorseDuration("PARIS"); got != paris {
+		t.Fatalf("MorseDuration(PARIS) = %d ms, want %d", got, paris)
+	}
+	if word := paris + wordGap; word < 3990 || word > 4000 {
+		t.Fatalf("one PARIS word takes %d ms, want about 4000 (15 WPM)", word)
+	}
+	if got, want := MorseDuration("PARIS PARIS"), 2*paris+wordGap; got != want {
+		t.Fatalf("MorseDuration(PARIS PARIS) = %d ms, want %d", got, want)
 	}
 }
 

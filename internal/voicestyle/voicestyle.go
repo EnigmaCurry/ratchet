@@ -131,8 +131,8 @@ var presets = []Style{
 	},
 	{
 		ID: Morse, Label: "Morse",
-		Description: "No speech: a few telegraphic words keyed as Morse code at 20 WPM.",
-		Prompt:      "This is keyed as Morse code at 20 words per minute, so every word costs more than a second. Write 2 to 8 uppercase telegraphic words with no punctuation, outcome only. Common abbreviations are fine (OK, ERR, MSG, CFM, PSE). Example: BUILD OK 2 TESTS SKIPPED",
+		Description: "No speech: a few telegraphic words keyed as Morse code (20 WPM characters, Farnsworth-spaced to 15 WPM).",
+		Prompt:      "This is keyed as Morse code at about 15 words per minute, so every word costs several seconds. Write 2 to 8 uppercase telegraphic words with no punctuation, outcome only. Common abbreviations are fine (OK, ERR, MSG, CFM, PSE). Example: BUILD OK 2 TESTS SKIPPED",
 		CueHint:     "2–8 uppercase telegraphic words, no punctuation",
 		Renderer:    RendererMorse,
 		MaxRunes:    60,

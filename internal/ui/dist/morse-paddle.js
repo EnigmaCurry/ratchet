@@ -23,6 +23,10 @@ const mix3 = (a, b, f) => [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a
 export const MORSE_DIT_MS = 60;
 const DAH_MS = 3 * MORSE_DIT_MS;
 const LEAD_MS = 2 * MORSE_DIT_MS;
+// Farnsworth spacing, matching internal/tone: characters at 20 WPM, gaps
+// stretched for an overall 15 WPM.
+const CHAR_GAP_MS = 337;
+const WORD_GAP_MS = 788;
 // A tone run at least this long is a dah (dit = 60 ms, dah = 180 ms; the
 // envelope is only sampled once per animation frame, so leave slack).
 const DAH_MIN_MS = 115;
@@ -56,12 +60,12 @@ export function morseTimeline(text) {
         els.push({ t0: t, t1: t + (dah ? DAH_MS : MORSE_DIT_MS), dah });
         t += dah ? DAH_MS : MORSE_DIT_MS;
       }
-      pendingGap = 3 * MORSE_DIT_MS;
+      pendingGap = CHAR_GAP_MS;
       any = true;
     }
-    if (any) pendingGap = 7 * MORSE_DIT_MS;
+    if (any) pendingGap = WORD_GAP_MS;
   }
-  return { els, total: t + 7 * MORSE_DIT_MS };
+  return { els, total: t + WORD_GAP_MS };
 }
 
 export class MorseKeyer {

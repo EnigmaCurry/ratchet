@@ -22,8 +22,13 @@ const (
 	VoiceMorse = "morse"
 	VoiceChime = "chime"
 
-	// MorseWPM is the fixed sending speed (PARIS standard: dit = 1200/WPM ms).
+	// MorseWPM is the character speed (PARIS standard: dit = 1200/WPM ms).
 	MorseWPM = 20
+	// MorseEffectiveWPM is the overall speed. It is lower than MorseWPM
+	// (Farnsworth spacing): characters are keyed at full speed and only the
+	// gaps between characters and words are stretched, so each letter keeps
+	// its rhythm while the listener gets more time to copy it.
+	MorseEffectiveWPM = 15
 	// MorseHz is the sidetone pitch.
 	MorseHz = 650
 	// MorseMaxRunes bounds a single Morse transmission (about two minutes).
@@ -107,52 +112,69 @@ func capWords(s string, max int) string {
 	return strings.TrimSpace(cut)
 }
 
-// MorseDuration returns how long text takes to send at MorseWPM, in
-// milliseconds (excluding the short lead-in and tail silence).
+// MorseDuration returns how long text takes to send, in milliseconds
+// (excluding the short lead-in and tail silence).
 func MorseDuration(text string) int {
-	return morseUnits(SanitizeMorse(text)) * ditMs()
+	return morseMs(SanitizeMorse(text))
 }
 
 func ditMs() int { return 1200 / MorseWPM }
 
-func morseUnits(clean string) int {
-	units := 0
+// morseGapsMs returns the silence between characters and between words. At
+// equal speeds these are the standard 3 and 7 dits. With Farnsworth spacing
+// the extra time of the slower effective speed is spread over the 19 gap
+// units of the standard word PARIS (four 3-unit character gaps and one 7-unit
+// word gap), per the ARRL timing: t = (60c − 37.2s) / (s·c) seconds per word.
+func morseGapsMs() (charGap, wordGap int) {
+	if MorseEffectiveWPM >= MorseWPM {
+		return 3 * ditMs(), 7 * ditMs()
+	}
+	total := (60000*MorseWPM - 37200*MorseEffectiveWPM) / (MorseEffectiveWPM * MorseWPM)
+	return 3 * total / 19, 7 * total / 19
+}
+
+func morseMs(clean string) int {
+	dit := ditMs()
+	charGap, wordGap := morseGapsMs()
+	ms := 0
 	for wi, word := range strings.Fields(clean) {
 		if wi > 0 {
-			units += 7
+			ms += wordGap
 		}
 		for ci, r := range word {
 			if ci > 0 {
-				units += 3
+				ms += charGap
 			}
 			for ei, e := range morseTable[r] {
 				if ei > 0 {
-					units++
+					ms += dit
 				}
 				if e == '-' {
-					units += 3
+					ms += 3 * dit
 				} else {
-					units++
+					ms += dit
 				}
 			}
 		}
 	}
-	return units
+	return ms
 }
 
-// WriteMorsePCM keys text as Morse code at MorseWPM.
+// WriteMorsePCM keys text as Morse code: characters at MorseWPM, spaced out
+// to MorseEffectiveWPM.
 func WriteMorsePCM(w io.Writer, text string) error {
 	clean := SanitizeMorse(text)
 	dit := ditMs()
+	charGap, wordGap := morseGapsMs()
 	p := &pcmWriter{w: w}
 	p.silence(120)
 	for wi, word := range strings.Fields(clean) {
 		if wi > 0 {
-			p.silence(7 * dit)
+			p.silence(wordGap)
 		}
 		for ci, r := range word {
 			if ci > 0 {
-				p.silence(3 * dit)
+				p.silence(charGap)
 			}
 			for ei, e := range morseTable[r] {
 				if ei > 0 {
