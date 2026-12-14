@@ -13848,7 +13848,9 @@ async function reloadAdminUsersModalBody() {
     const invitesHtml = invites.length
       ? `<div class="list">${invites
           .map((inv) => {
-            const label = inv.user ? `@${inv.user}` : "Any username";
+            // Recovery links name the account by immutable user ID; show its username.
+            const target = inv.purpose === "enroll" ? users.find((u) => u.id === inv.user) : null;
+            const label = target ? `@${target.username}` : inv.user ? `@${inv.user}` : "Any username";
             const purposeBadge = inv.purpose === "enroll"
               ? `<span class="badge cred-vault">Recovery</span>`
               : `<span class="badge cred-login">${esc(inv.role || "user")}</span>`;

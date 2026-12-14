@@ -485,7 +485,15 @@ func (s *Server) handleAdminListInvites(w http.ResponseWriter, r *http.Request) 
 		s.writeStoreError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"invites": tokens})
+	// First-run bootstrap tokens are unusable once an admin exists (and are
+	// deleted when the first admin enrolls), so they are not invites.
+	invites := make([]model.AuthBootstrapToken, 0, len(tokens))
+	for _, t := range tokens {
+		if t.Purpose != "bootstrap" {
+			invites = append(invites, t)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"invites": invites})
 }
 
 func (s *Server) handleAdminDeleteInvite(w http.ResponseWriter, r *http.Request) {

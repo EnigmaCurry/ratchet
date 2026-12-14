@@ -539,6 +539,11 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if consumedTok.Purpose == "bootstrap" {
+		// The first admin exists: every other bootstrap token (one is minted
+		// and logged on each start until now) is dead, so remove them.
+		s.revokeBootstrapTokens(r.Context())
+	}
 	if _, err := s.issueSession(w, r, userID, saved.CredentialIDB64); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -956,4 +961,18 @@ func (s *Server) loginDecoySecret() []byte {
 		s.loginDecoyKey = key
 	})
 	return s.loginDecoyKey
+}
+
+// revokeBootstrapTokens deletes every pending first-run bootstrap token. Called
+// once the first admin passkey exists, after which they cannot be used.
+func (s *Server) revokeBootstrapTokens(ctx context.Context) {
+	pending, err := s.deps.Store.ListPendingBootstrapTokens(ctx, time.Now().UTC())
+	if err != nil {
+		return
+	}
+	for _, t := range pending {
+		if t.Purpose == "bootstrap" {
+			_ = s.deps.Store.DeleteBootstrapToken(ctx, t.ID)
+		}
+	}
 }

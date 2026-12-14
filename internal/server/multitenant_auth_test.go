@@ -263,3 +263,37 @@ func TestProfileRenameIsValidated(t *testing.T) {
 		t.Fatalf("username = %q, want ryan.m", prof.Username)
 	}
 }
+
+func TestFirstAdminEnrollmentRevokesOtherBootstrapTokens(t *testing.T) {
+	srv, st, _ := newMultiTenantFidoServer(t)
+	// The server logs a bootstrap token on start, and `just bootstrap` mints another.
+	logged := mintToken(t, st, "bootstrap", "owner", "")
+	used := mintToken(t, st, "bootstrap", "owner", "")
+
+	code, b := registrationBegin(t, srv, used, "ryan")
+	if code != http.StatusOK {
+		t.Fatalf("bootstrap begin code=%d", code)
+	}
+	code, _, cookies := registrationFinish(t, srv, used, b, newFidoKey(t))
+	if code != http.StatusOK {
+		t.Fatalf("bootstrap finish code=%d", code)
+	}
+	if _, err := st.GetBootstrapTokenByHash(context.Background(), auth.HashToken(logged)); err == nil {
+		t.Fatal("leftover bootstrap token was not deleted after the first admin enrolled")
+	}
+
+	// A bootstrap token minted any other way is still never listed as an invite.
+	mintToken(t, st, "bootstrap", "owner", "")
+	mintToken(t, st, "invite", "bob", "user")
+	rr := doFidoJSON(t, srv, http.MethodGet, "/api/admin/invites", nil, nil, cookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list invites code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var res struct {
+		Invites []model.AuthBootstrapToken `json:"invites"`
+	}
+	decodeJSONBody(t, rr, &res)
+	if len(res.Invites) != 1 || res.Invites[0].Purpose != "invite" {
+		t.Fatalf("invites = %+v, want only the real invite", res.Invites)
+	}
+}
