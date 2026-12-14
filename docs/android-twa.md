@@ -9,8 +9,8 @@ This document specifies Ratchet's Android client and asynchronous push-notificat
 | Option | Verdict | Why |
 | :--- | :--- | :--- |
 | **Full native Android rewrite** | Rejected | Ratchet's Web UI is ~24k lines of fast-moving, zero-dependency vanilla JS (`web/app.js`, `web/avatar.js`, `web/goldeneye.js`) with WebGL2/3D avatars, `xterm.js` tmux terminal, HTML5 canvas annotation studio, WebAudio 16 kHz dictation + 24 kHz PCM TTS, GFM/Mermaid, and `.7z.fido` WebCrypto export—and it already has a responsive phone layout (`640px` drawer + single-pane `chat \| files \| terminal` switcher). Rewriting it natively would double UI maintenance without improving core features. |
-| **Bare Android `WebView` / Capacitor** | Rejected | Ratchet requires **WebAuthn + PRF (`hmac-secret`)** for vault enrollment, encrypted-Pod unlock, step-up auth, and `.7z.fido` export, pinned to the web RP ID. Bare Android `WebView` lacks reliable WebAuthn PRF support, isolates cookies from Chrome, and is blocked by many OAuth identity providers behind `oauth2-proxy`. |
-| **Kotlin TWA + UnifiedPush (`ntfy`)** | **Chosen (V1)** | Chrome TWA renders the full responsive SPA full-screen (no URL bar) on the real web origin—giving full `oauth2-proxy` cookie sharing, WebAuthn PRF over NFC/USB/passkeys, microphone dictation, file pickers, WebGL2, and `xterm.js` for free—while the thin Kotlin shell owns native Android notification channels, per-bot grouping, deep-link routing, and UnifiedPush reception without any Google FCM dependency. |
+| **Bare Android `WebView` / Capacitor** | Rejected | Ratchet requires **WebAuthn + PRF (`hmac-secret`)** for FIDO2 login, vault enrollment, encrypted-Pod unlock, step-up auth, and `.7z.fido` export, pinned to the web RP ID. Bare Android `WebView` lacks reliable WebAuthn PRF support and isolates cookies from Chrome. |
+| **Kotlin TWA + UnifiedPush (`ntfy`)** | **Chosen (V1)** | Chrome TWA renders the full responsive SPA full-screen (no URL bar) on the real web origin—giving full FIDO2 session cookie sharing, WebAuthn passkeys & PRF over NFC/USB, microphone dictation, file pickers, WebGL2, and `xterm.js` for free—while the thin Kotlin shell owns native Android notification channels, per-bot grouping, deep-link routing, and UnifiedPush reception without any Google FCM dependency. |
 
 ### V1 Scope
 
@@ -23,13 +23,13 @@ This document specifies Ratchet's Android client and asynchronous push-notificat
 
 ```mermaid
 flowchart LR
-    subgraph Ingress["d.rymcg.tech Traefik HTTPS"]
-        AuthRoute["/ & /api/* (oauth2-proxy ForwardAuth)"]
-        PublicRoute["/.well-known/assetlinks.json & /api/push/device/* (priority 1000, no ForwardAuth)"]
+    subgraph Ingress["Direct HTTPS or Traefik TCP TLS Passthrough"]
+        TLS["Ratchet HTTPS Listener (in-app TLS + PROXY Protocol v2)"]
     end
 
     subgraph Control["Ratchet Go Control Plane"]
-        API["HTTP API + Dynamic assetlinks.json + Device Pairing"]
+        AuthMux["FIDO2 Session Auth (/ & /api/*)"]
+        PublicMux["Public/Self-Auth Mux (/.well-known/assetlinks.json & /api/push/device/*)"]
         Hub["EventHub + Focused Presence Tracker"]
         Notifier["PushNotifier (RFC 8291 aes128gcm encryptor)"]
         DB["SQLite: push_devices, push_pair_codes, user_settings"]
@@ -42,12 +42,11 @@ flowchart LR
     subgraph Phone["Android Device"]
         NtfyApp["ntfy App (UnifiedPush Distributor)"]
         Kotlin["Ratchet Kotlin App (RatchetPushReceiver, PairActivity, PushSettingsActivity)"]
-        TWA["Chrome TWA (Fullscreen SPA, WebAuthn PRF, oauth2-proxy cookies)"]
+        TWA["Chrome TWA (Fullscreen SPA, WebAuthn Passkey/PRF, FIDO2 session cookie)"]
     end
 
-    TWA -->|"HTTPS + proxy cookie"| AuthRoute --> API
-    Kotlin -->|"Pair / rotate / unregister (pair code or device_secret)"| PublicRoute --> API
-    API --> DB
+    TWA -->|"HTTPS + __Host-ratchet_session"| TLS --> AuthMux --> DB
+    Kotlin -->|"Pair / rotate / unregister (pair code or device_secret)"| TLS --> PublicMux --> DB
     Hub --> Notifier
     Notifier --> DB
     Notifier -->|"HTTPS POST (RFC 8291 ciphertext)"| NtfySrv
@@ -58,30 +57,16 @@ flowchart LR
 
 ---
 
-## 3. Edge Routing & Digital Asset Links (Traefik + Go)
+## 3. Routing & Digital Asset Links
 
-### 3.1 Traefik Bypass Routers (`deploy/docker-compose.yml`)
+### 3.1 Public vs. Authenticated Routes in Go (`internal/server/`)
 
-Android's Digital Asset Links (DAL) verifier fetches `https://<host>/.well-known/assetlinks.json` with `Accept: */*` and no cookies or `Sec-Fetch-*` headers. Today that falls through to the primary `forward-auth@docker` router and returns `401`. Similarly, the Kotlin background layer has no `oauth2-proxy` cookie jar and must reach its self-authenticated device endpoints directly.
+Android's Digital Asset Links (DAL) verifier fetches `https://<host>/.well-known/assetlinks.json` with `Accept: */*` and no cookies or `Sec-Fetch-*` headers. Similarly, the Kotlin background layer has no browser FIDO2 session cookie and reaches its self-authenticated device endpoints directly.
 
-Add two priority-`1000` routers alongside the existing `-webhooks` router in `deploy/docker-compose.yml`:
-
-```yaml
-# Public Android Digital Asset Links (priority 1000; fetched unauthenticated by Android/Chrome)
-- "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`) && Path(`/.well-known/assetlinks.json`)"
-- "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.priority=1000"
-- "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-- "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.service=${RATCHET_PROJECT_NAME:-ratchet}"
-
-# Public push device registration/rotation router (priority 1000; self-authenticated via one-time pair code or device_secret)
-- "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`) && PathPrefix(`/api/push/device/`)"
-- "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.priority=1000"
-- "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-- "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.service=${RATCHET_PROJECT_NAME:-ratchet}"
-```
+Because Ratchet always terminates its own HTTPS (directly as a standalone binary, or behind Traefik TCP TLS passthrough with `tls.passthrough=true`), no reverse-proxy bypass routers are needed: Ratchet registers `GET /.well-known/assetlinks.json` and `/api/push/device/*` directly on its unauthenticated root `s.mux`, while all UI and general `/api/*` routes sit behind Ratchet's FIDO2 session middleware.
 
 > [!IMPORTANT]
-> **Invariant Preserved:** General `/api/*` routes remain strictly behind `forward-auth@docker`. No general API bearer tokens are introduced; `/api/push/device/*` accepts only single-use pairing codes (for initial registration) or a device-scoped `device_secret` that can only update or delete that single `push_devices` row.
+> **Invariant Preserved:** General `/api/*` routes remain strictly behind FIDO2 session authentication + CSRF Origin checks. No general API bearer tokens are introduced; `/api/push/device/*` accepts only single-use pairing codes (for initial registration) or a device-scoped `device_secret` that can only update or delete that single `push_devices` row.
 
 ### 3.2 Dynamic `/.well-known/assetlinks.json` Handler (`internal/server/`)
 
@@ -117,7 +102,7 @@ Chrome TWA intentionally exposes **no JavaScript bridge** to the host Kotlin app
 
 ```mermaid
 sequenceDiagram
-    participant TWA as "Ratchet Web UI (authed via oauth2-proxy)"
+    participant TWA as "Ratchet Web UI (FIDO2 session)"
     participant Go as "Ratchet Go Control Plane"
     participant App as "Ratchet Kotlin App (PairActivity)"
     participant UP as "ntfy (UnifiedPush Distributor)"
@@ -135,7 +120,7 @@ sequenceDiagram
     App-->>TWA: Store credentials in Keystore-encrypted prefs, relaunch TWA
 ```
 
-### 4.1 Authenticated Control-Plane Endpoints (behind `oauth2-proxy`)
+### 4.1 Authenticated Control-Plane Endpoints (behind FIDO2 session auth)
 
 | Method & Path | Purpose |
 | :--- | :--- |
@@ -149,7 +134,7 @@ sequenceDiagram
 
 ### 4.2 Unauthenticated Device Endpoints (`/api/push/device/*`, self-authenticated)
 
-Registered directly on `s.mux` (no `oauth2-proxy` middleware) with per-IP rate limiting (matching `Vault.CheckRateLimit` in `internal/vault/vault.go`):
+Registered directly on `s.mux` (outside session-cookie middleware) with per-IP rate limiting (matching `Vault.CheckRateLimit` in `internal/vault/vault.go`):
 
 | Method & Path | Auth | Behavior |
 | :--- | :--- | :--- |
@@ -404,7 +389,7 @@ android/
    * `internal/store`: `push_devices`, `push_pair_codes`, `user_settings.push_prefs_json`.
    * `internal/push`: zero-dependency RFC 8291 `aes128gcm` encryptor, SSRF-checked async dispatcher, `404`/`410` expiry handling.
    * `internal/server`: `/.well-known/assetlinks.json`, `/api/push/pair-code`, `/api/push/devices*`, `/api/push/device/*`, `/api/account/notifications`.
-   * `deploy/docker-compose.yml`: priority-1000 `-assetlinks` and `-push-device` Traefik routers.
+   * `deploy/docker-compose.yml`: Traefik TCP TLS passthrough forwards all HTTPS paths directly to Ratchet without separate bypass routers.
 2. **Slice 2 — Focused Presence & Actor Notification Hooks:**
    * `internal/actor/hub.go`: SSE `client_id` + per-connection `{bot_id, visible}` presence map + `POST /api/presence`.
    * `internal/actor/actor.go`: hook `PushNotifier` at final reply (`:430`) and `interview_prompt` / `secret_prompt` / `user_alert` (`:501`), with explicit `vault.PodLockState` redaction.
@@ -418,7 +403,7 @@ android/
 ### End-to-End Verification Checklist
 
 * `curl -i https://<host>/.well-known/assetlinks.json` without cookies returns `200 application/json` (never `401` or `text/html`).
-* Installing the APK on Android launches Ratchet fullscreen with **no Chrome URL bar**, sharing Chrome's `oauth2-proxy` session and supporting WebAuthn PRF hardware-key unlock of an encrypted Pod.
+* Installing the APK on Android launches Ratchet fullscreen with **no Chrome URL bar**, sharing Chrome's FIDO2 login session cookie and supporting WebAuthn PRF hardware-key unlock of an encrypted Pod.
 * Tapping **Pair Android App** inside the TWA jumps to `PairActivity`, registers via `ntfy`, and shows the device as `Active` in the modal; **Send Test** delivers a decrypted notification.
 * Backgrounding the app and triggering a webhook / cron / `ask_questions` / `flag_alert` delivers the notification on the matching channel; tapping it opens the TWA directly to `#/bot/<bot_id>`.
 * Activity in a locked encrypted Pod delivers only the redacted generic notification (`title: "Ratchet"`, no pod/bot name or snippet).

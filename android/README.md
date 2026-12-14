@@ -1,7 +1,7 @@
 # Ratchet Android App (Kotlin TWA + UnifiedPush)
 
 A thin Kotlin **Trusted Web Activity (TWA)** shell that renders the Ratchet web UI
-full-screen in Chrome (sharing your `oauth2-proxy` session, WebAuthn PRF, WebGL2,
+full-screen in Chrome (sharing your FIDO2 login session cookie, WebAuthn PRF, WebGL2,
 microphone, etc.) and adds native push notifications via **UnifiedPush** (default
 distributor: **ntfy**). Push bodies are end-to-end encrypted with **RFC 8291
 (`aes128gcm`)**, so the relay never sees chat snippets or bot names.
@@ -65,7 +65,7 @@ server URL on first launch, and pair push notifications via UnifiedPush.
 > **Chrome Custom Tab vs. URL-bar-free TWA:** Chrome only hides the top URL bar
 > when *both* the server's `/.well-known/assetlinks.json` **and** the signed
 > APK's compiled `asset_statements` declare each other. A universal APK works
-> with any server in a **Chrome Custom Tab** (same Chrome engine, `oauth2-proxy`
+> with any server in a **Chrome Custom Tab** (same Chrome engine, FIDO2 session
 > cookies, WebAuthn PRF hardware-key unlock, WebGL2, `xterm.js`, mic dictation,
 > UnifiedPush, and `#/bot/<id>` deep links), showing only Chrome's slim top URL
 > bar.

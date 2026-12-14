@@ -3,21 +3,77 @@
 How to configure and deploy Ratchet. For what Ratchet is, see the
 [README](../README.md); for how it works, [design.md](design.md).
 
+Ratchet is always **HTTPS-only** and handles its own TLS certificates and
+FIDO2/WebAuthn passkey authentication. You can run it either as a **standalone
+single Go binary** (no reverse proxy required) or in **Docker Compose** behind
+Traefik TCP TLS passthrough.
+
 ## Requirements
 
-- A Docker host running [d.rymcg.tech](https://github.com/EnigmaCurry/d.rymcg.tech)
-  with Traefik and `oauth2-proxy` (`forward-auth@docker`).
+- A Docker host for Pod sandboxes (rootless Podman is also available as an
+  **experimental** backend; Docker is the primary supported backend).
 - An OpenAI-compatible LLM endpoint and its API key (`RATCHET_LLM_BASE_URL`,
   `RATCHET_LLM_API_KEY` or `RATCHET_LLM_API_KEY_FILE`).
-- On the machine you deploy from: `just`, and a Docker context for the
-  target host.
-- Optional: an NVIDIA GPU on the Docker host for speech-to-text, and a
-  SearXNG instance for `web_search`.
+- A FIDO2 passkey (hardware security key or platform authenticator) to sign in;
+  a hardware key with `hmac-secret` (WebAuthn PRF) is required for encrypted
+  Pods.
+- Optional: an NVIDIA GPU for speech-to-text, a SearXNG instance for
+  `web_search`, and an `acme-dns` server if you use DNS-01 certificates without
+  exposing ports 80/443 publicly.
 
-## Deploy
+## Option A: Standalone single binary (no reverse proxy)
+
+The static Go binary embeds the entire Web UI and the `ratchet-sandbox`
+Dockerfile:
 
 ```bash
-# Configure the target Docker context, Traefik host, and integration secrets
+# 1. Generate a standalone environment file (interactive or via flags)
+ratchet init --env-file /etc/ratchet/ratchet.env --domain ratchet.example.com --tls-mode acme-alpn
+
+# (If using --tls-mode acme-dns instead, register once and add the printed CNAME)
+ratchet --env-file /etc/ratchet/ratchet.env tls acme-dns register
+
+# 2. Build the Pod sandbox image locally without cloning the repo
+ratchet sandbox build
+
+# 3. Verify configuration, TLS setup, and container runtime
+ratchet --env-file /etc/ratchet/ratchet.env doctor
+
+# 4. Install a systemd unit (add --user for rootless systemd --user)
+ratchet service systemd --env-file /etc/ratchet/ratchet.env > /etc/systemd/system/ratchet.service
+systemctl enable --now ratchet
+```
+
+Supported `RATCHET_TLS_MODE` values:
+
+| Mode | How it gets a certificate | Ports needed |
+| :--- | :--- | :--- |
+| `selfsigned` *(default)* | Auto-generated persistent self-signed ECDSA cert (local dev/LAN) | `127.0.0.1:8443` |
+| `acme-alpn` | Let's Encrypt TLS-ALPN-01 (works directly or through Traefik TCP TLS passthrough) | `:443` (or `:8443` behind passthrough) |
+| `acme-dns` | Let's Encrypt DNS-01 via `acme-dns` CNAME delegation (no public port 80/443 required) | `:443` (or any port) |
+| `acme` | Let's Encrypt HTTP-01 + TLS-ALPN-01 with HTTP→HTTPS redirect | `:80` + `:443` |
+| `files` | Existing PEM cert/key files (`RATCHET_TLS_CERT_FILE`, `RATCHET_TLS_KEY_FILE`, reloadable via `SIGHUP`) | `:443` (or any port) |
+
+### First-boot passkey enrollment
+
+When starting with an empty database in `fido` mode, Ratchet prints a single-use
+15-minute enrollment URL to the log (`https://<host>/login#bootstrap=<token>`).
+Open it in your browser, enroll your first FIDO2 passkey, and add backup keys
+anytime from **Security → Login Passkeys** or via CLI:
+
+```bash
+ratchet --env-file /etc/ratchet/ratchet.env auth bootstrap
+ratchet --env-file /etc/ratchet/ratchet.env auth sessions
+ratchet --env-file /etc/ratchet/ratchet.env auth revoke-all
+```
+
+## Option B: Docker Compose (`d.rymcg.tech` Traefik TCP TLS passthrough)
+
+On the machine you deploy from, ensure `just` and a Docker context for the
+target host are available:
+
+```bash
+# Configure the target Docker context, domain, TLS mode, and integration secrets
 just config
 
 # Deploy the stack to the configured Docker context
@@ -25,18 +81,25 @@ just install
 ```
 
 `just config` is an interactive wizard that writes `.env`. It defaults to
-the active Docker context, probes the target for Traefik, `oauth2-proxy`
-and SearXNG, and keeps earlier values when run again. `.env.example` lists
-every setting with comments. `just config-edit` opens `.env` in your
-editor and `just config-render` prints the rendered Compose configuration.
+the active Docker context, probes the target for Traefik, Bifrost, and SearXNG,
+and keeps earlier values when run again. `.env.example` lists every setting with
+comments. `just config-edit` opens `.env` in your editor and `just config-render`
+prints the rendered Compose configuration.
 
-`just install` builds the sandbox image, the control plane image and any
-enabled sidecars on the target Docker context, and brings the stack up
-behind Traefik. See [deploy/docker-compose.yml](../deploy/docker-compose.yml)
-for the full stack: the `ratchet` control plane, `docker-socket-proxy`, the
-`oauth2-proxy` ForwardAuth router, and the `/api/webhooks/*` bypass router.
+`just install` builds the sandbox image, the control plane image, and any
+enabled sidecars on the target Docker context, and brings up the stack in
+[deploy/docker-compose.yml](../deploy/docker-compose.yml): the `ratchet`
+control plane (`:8443`, `RATCHET_AUTH_MODE=fido`, `RATCHET_TLS_MODE=acme-alpn`),
+`docker-socket-proxy`, and a Traefik **TCP TLS passthrough** router
+(`HostSNI(...)`, `tls.passthrough=true`, `proxyProtocol.version=2`). Traefik
+forwards encrypted TLS directly to Ratchet without terminating TLS or external
+SSO, so Ratchet manages its own dedicated-CN certificate and FIDO2
+authentication.
 
-## Operating
+After first install, run `just logs` to grab the one-time first-boot enrollment
+URL (or run `docker compose exec ratchet ratchet auth bootstrap`).
+
+## Operating (Compose)
 
 | Command | What it does |
 | :--- | :--- |
