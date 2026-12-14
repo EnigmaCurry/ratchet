@@ -107,8 +107,9 @@ func (s *Server) requirePodAccess(w http.ResponseWriter, r *http.Request, podID 
 		return model.Pod{}, model.User{}, false
 	}
 	if !allowed {
-		// Unowned legacy test fixtures (OwnerUserID == "") remain accessible.
-		if strings.TrimSpace(pod.OwnerUserID) != "" {
+		// A legacy Pod with no owner is reachable only by active admins, never
+		// by every tenant; everything else stays 404 to prevent probing.
+		if strings.TrimSpace(pod.OwnerUserID) != "" || !u.IsAdmin() {
 			writeError(w, http.StatusNotFound, "not found")
 			return model.Pod{}, model.User{}, false
 		}
@@ -209,9 +210,15 @@ func (s *Server) handleUpdateAccountProfile(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	username := strings.TrimSpace(req.Username)
+	username := strings.ToLower(strings.TrimSpace(req.Username))
 	if username == "" {
 		username = u.Username
+	} else if username != u.Username {
+		// Same rules as invites and first-run setup.
+		if err := validateAccountName(username); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	updated, err := s.deps.Store.UpdateUserProfile(r.Context(), u.ID, username, req.DisplayName, req.Email)
 	if err != nil {

@@ -328,8 +328,13 @@ func (s *SQLiteStore) CheckPodAccess(ctx context.Context, userID, podID string, 
 	return model.PodRoleAtLeast(role, minRole), nil
 }
 
-// ListPodsForUser returns all Pods accessible to userID (via pod_members),
-// ordered by sort_order, created_at, slug.
+// unownedPodVisibleSQL matches a legacy Pod with no owner (owner_user_id = ”)
+// only for an active admin, bound to the user ID parameter. Unowned Pods are
+// never shared with every tenant.
+const unownedPodVisibleSQL = `(p.owner_user_id = '' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0))`
+
+// ListPodsForUser returns all Pods accessible to userID (via pod_members, or
+// unowned legacy Pods for active admins), ordered by sort_order, created_at, slug.
 func (s *SQLiteStore) ListPodsForUser(ctx context.Context, userID string) ([]model.Pod, error) {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
@@ -339,9 +344,9 @@ func (s *SQLiteStore) ListPodsForUser(ctx context.Context, userID string) ([]mod
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+prefixedCols+` FROM pods p
 		 LEFT JOIN pod_members pm ON pm.pod_id = p.id AND pm.user_id = ?
-		 WHERE pm.user_id IS NOT NULL OR p.owner_user_id = ''
+		 WHERE pm.user_id IS NOT NULL OR `+unownedPodVisibleSQL+`
 		 ORDER BY p.sort_order ASC, p.created_at ASC, p.slug ASC`,
-		userID,
+		userID, userID,
 	)
 	if err != nil {
 		return nil, err
@@ -370,9 +375,9 @@ func (s *SQLiteStore) GetPodBySlugForUser(ctx context.Context, userID, slug stri
 	row := s.db.QueryRowContext(ctx,
 		`SELECT `+prefixedCols+` FROM pods p
 		 LEFT JOIN pod_members pm ON pm.pod_id = p.id AND pm.user_id = ?
-		 WHERE (pm.user_id IS NOT NULL OR p.owner_user_id = '') AND p.slug = ?
+		 WHERE (pm.user_id IS NOT NULL OR `+unownedPodVisibleSQL+`) AND p.slug = ?
 		 LIMIT 1`,
-		userID, slug,
+		userID, userID, slug,
 	)
 	var pod model.Pod
 	if err := s.scanPod(row, &pod); err != nil {
@@ -426,8 +431,8 @@ func (s *SQLiteStore) ReorderPodsForUser(ctx context.Context, userID string, pod
 	defer tx.Rollback()
 
 	rows, err := tx.QueryContext(ctx,
-		`SELECT p.id FROM pods p LEFT JOIN pod_members pm ON pm.pod_id = p.id AND pm.user_id = ? WHERE pm.user_id IS NOT NULL OR p.owner_user_id = '' ORDER BY p.sort_order ASC, p.created_at ASC, p.slug ASC`,
-		userID,
+		`SELECT p.id FROM pods p LEFT JOIN pod_members pm ON pm.pod_id = p.id AND pm.user_id = ? WHERE pm.user_id IS NOT NULL OR `+unownedPodVisibleSQL+` ORDER BY p.sort_order ASC, p.created_at ASC, p.slug ASC`,
+		userID, userID,
 	)
 	if err != nil {
 		return err

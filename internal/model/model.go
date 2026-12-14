@@ -993,6 +993,7 @@ type Store interface {
 	CreateBootstrapToken(ctx context.Context, t AuthBootstrapToken) (AuthBootstrapToken, error)
 	GetBootstrapTokenByHash(ctx context.Context, tokenHash string) (AuthBootstrapToken, error)
 	ConsumeBootstrapToken(ctx context.Context, tokenHash string, now time.Time) (AuthBootstrapToken, error)
+	ReleaseBootstrapToken(ctx context.Context, tokenHash string, consumedAt time.Time) error
 	ListPendingBootstrapTokens(ctx context.Context, now time.Time) ([]AuthBootstrapToken, error)
 	DeleteBootstrapToken(ctx context.Context, id string) error
 	ListLoginCredentials(ctx context.Context) ([]WebAuthnCredential, error)

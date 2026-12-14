@@ -572,19 +572,20 @@ func TestFIDOBootstrapAccountName(t *testing.T) {
 	srv := newFidoServer(t, st, vault.New())
 	ctx := context.Background()
 
-	mint := func() string {
+	mintFor := func(purpose, user string) string {
 		raw, hash, err := auth.GenerateToken()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := st.CreateBootstrapToken(ctx, model.AuthBootstrapToken{
-			TokenHash: hash, User: "owner", Purpose: "bootstrap",
+			TokenHash: hash, User: user, Purpose: purpose,
 			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
 		}); err != nil {
 			t.Fatal(err)
 		}
 		return raw
 	}
+	mint := func() string { return mintFor("bootstrap", "owner") }
 	beginUser := func(tok, user string) (int, string) {
 		rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/bootstrap/begin", map[string]any{"token": tok, "user": user}, nil, nil)
 		var body struct {
@@ -609,18 +610,32 @@ func TestFIDOBootstrapAccountName(t *testing.T) {
 		t.Fatalf("invalid name code=%d, want 400", code)
 	}
 
-	// Once an owner exists, further passkeys enroll for that owner only.
+	// Once an account exists, bootstrap tokens are dead (the server logs one on
+	// every start while none exists); a recovery token adds passkeys to the
+	// account it names, and only that one.
 	if _, err := st.CreateWebAuthnCredential(ctx, model.WebAuthnCredential{
 		User: "ryan", Name: "Login Key", CredentialIDB64: "cred-ryan",
 		PublicKeyAlg: -7, PublicKeyB64: "pkix", CanLogin: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if code, user := beginUser(mint(), ""); code != http.StatusOK || user != "ryan" {
+	leftover := mint()
+	if code, _ := beginUser(leftover, ""); code != http.StatusUnauthorized {
+		t.Fatalf("leftover bootstrap token after setup: code=%d, want 401", code)
+	}
+	if rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/invite/inspect", map[string]any{"token": leftover}, nil, nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("inspect leftover bootstrap token: code=%d, want 401", rr.Code)
+	}
+	if code, user := beginUser(mintFor("enroll", "ryan"), ""); code != http.StatusOK || user != "ryan" {
 		t.Fatalf("enroll blank with owner: code=%d user=%q, want 200 ryan", code, user)
 	}
-	if code, _ := beginUser(mint(), "mallory"); code != http.StatusForbidden {
+	if code, _ := beginUser(mintFor("enroll", "ryan"), "mallory"); code != http.StatusForbidden {
 		t.Fatalf("enroll other name with owner: code=%d, want 403", code)
+	}
+	// A recovery token naming no account is rejected, never redirected to
+	// another account (such as the oldest passkey's owner).
+	if code, _ := beginUser(mintFor("enroll", "nobody"), ""); code != http.StatusUnauthorized {
+		t.Fatalf("enroll for unknown account: code=%d, want 401", code)
 	}
 }
 
@@ -628,13 +643,20 @@ func TestFIDOBootstrapAccountName(t *testing.T) {
 // (may be empty) to finish, and returns the decoded finish response and cookie.
 func bootstrapEnroll(t *testing.T, st model.Store, srv http.Handler, key *fidoKey, prfOutput string) (map[string]any, *http.Cookie) {
 	t.Helper()
+	return enrollWithToken(t, st, srv, key, prfOutput, "bootstrap", "owner")
+}
+
+// enrollWithToken mints a token of the given purpose for tokUser and runs the
+// bootstrap begin+finish ceremony with it (typing the account name "ryan").
+func enrollWithToken(t *testing.T, st model.Store, srv http.Handler, key *fidoKey, prfOutput, purpose, tokUser string) (map[string]any, *http.Cookie) {
+	t.Helper()
 	ctx := context.Background()
 	rawTok, tokHash, err := auth.GenerateToken()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.CreateBootstrapToken(ctx, model.AuthBootstrapToken{
-		TokenHash: tokHash, User: "owner", Purpose: "bootstrap",
+		TokenHash: tokHash, User: tokUser, Purpose: purpose,
 		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
 	}); err != nil {
 		t.Fatal(err)
@@ -858,8 +880,8 @@ func TestEnableVaultOnLoginOnlyKeyJoinsExistingVault(t *testing.T) {
 
 	fin, cookie := bootstrapEnroll(t, st, srv, key1, prf1)
 	rk, _ := fin["recovery_key"].(string)
-	// Re-enroll with a CLI token (e.g. after losing key1): login-only.
-	fin2, _ := bootstrapEnroll(t, st, srv, key2, prf2)
+	// Re-enroll with a recovery token (e.g. after losing key1): login-only.
+	fin2, _ := enrollWithToken(t, st, srv, key2, prf2, "enroll", "ryan")
 	if fin2["recovery_key"] != nil || fin2["vault_activation"] != nil {
 		t.Fatalf("second enrollment touched the existing Vault: %v", fin2)
 	}

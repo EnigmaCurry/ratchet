@@ -121,3 +121,32 @@ func TestUsersAndPodMembersMultiTenant(t *testing.T) {
 		t.Fatalf("DeleteBootstrapToken: %v", err)
 	}
 }
+
+func TestReleaseBootstrapToken(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := st.CreateBootstrapToken(ctx, model.AuthBootstrapToken{
+		TokenHash: "h1", User: "", Purpose: "invite", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := st.ConsumeBootstrapToken(ctx, "h1", now)
+	if err != nil || tok.ConsumedAt == nil {
+		t.Fatalf("consume: %+v %v", tok, err)
+	}
+	// Only the recorded consumption can be released.
+	if err := st.ReleaseBootstrapToken(ctx, "h1", tok.ConsumedAt.Add(time.Second)); err == nil {
+		t.Fatal("released a consumption with the wrong timestamp")
+	}
+	if err := st.ReleaseBootstrapToken(ctx, "h1", *tok.ConsumedAt); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if _, err := st.ConsumeBootstrapToken(ctx, "h1", now.Add(time.Second)); err != nil {
+		t.Fatalf("consume after release: %v", err)
+	}
+}

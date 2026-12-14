@@ -83,7 +83,9 @@ func (e *sshTestEnv) addClient(t *testing.T, id, user, secret string) {
 
 func (e *sshTestEnv) addPod(t *testing.T, slug string, sshEnabled, encrypted bool) model.Pod {
 	t.Helper()
+	// Owned by the SSH client's user: unowned Pods are admin-only.
 	p, err := e.st.CreatePod(context.Background(), model.Pod{
+		OwnerUserID:  "ryan@rymcg.tech",
 		Slug:         slug,
 		DisplayName:  slug,
 		SSHEnabled:   sshEnabled,

@@ -84,6 +84,8 @@ type Server struct {
 	pushRateLimit    *ipRateLimiter
 	sshRateLimit     *ipRateLimiter
 	authRateLimit    *ipRateLimiter
+	loginDecoyOnce   sync.Once
+	loginDecoyKey    []byte
 	webhookRateLimit *ipRateLimiter
 	podSSH           *podSSHManager
 

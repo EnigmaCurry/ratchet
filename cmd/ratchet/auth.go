@@ -59,30 +59,19 @@ func runAuthBootstrap(args []string) int {
 	}
 	defer st.Close()
 
-	owner := strings.TrimSpace(*user)
-	if owner == "" {
-		owner = strings.TrimSpace(cfg.OwnerUser)
-	}
-	if owner == "" {
-		owner = "owner"
-	}
-
-	purpose := "bootstrap"
-	if n, cerr := st.CountLoginCredentials(ctx); cerr == nil && n > 0 {
-		purpose = "enroll"
-		if u, uerr := st.GetUserByUsername(ctx, owner); uerr == nil {
-			owner = u.ID
-		} else if _, uerr := st.GetUser(ctx, owner); uerr != nil {
-			// Fall back to first admin if default "owner" wasn't found by username.
-			if users, lerr := st.ListUsers(ctx); lerr == nil {
-				for _, cand := range users {
-					if cand.Role == "admin" && !cand.Disabled {
-						owner = cand.ID
-						break
-					}
-				}
-			}
+	// An explicit --user (or RATCHET_OWNER_USER) must name an existing account;
+	// without one, a recovery token targets the first active admin.
+	target := strings.TrimSpace(*user)
+	explicit := target != ""
+	if !explicit {
+		if v, ok := os.LookupEnv("RATCHET_OWNER_USER"); ok && strings.TrimSpace(v) != "" {
+			target, explicit = strings.TrimSpace(v), true
 		}
+	}
+	purpose, owner, label, err := resolveBootstrapTarget(ctx, st, target, explicit, cfg.OwnerUser)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet auth bootstrap: %v\n", err)
+		return 1
 	}
 
 	raw, hash, err := auth.GenerateToken()
@@ -103,7 +92,11 @@ func runAuthBootstrap(args []string) int {
 	}
 
 	setupURL := formatBootstrapSetupURL(cfg, raw)
-	fmt.Printf("Bootstrap token (purpose=%s, user=%q, expires in %s):\n", purpose, owner, ttl)
+	if purpose == "enroll" {
+		fmt.Printf("Recovery token: adds a passkey to the existing account %s (expires in %s):\n", label, ttl)
+	} else {
+		fmt.Printf("Bootstrap token: creates the first admin account %s (expires in %s):\n", label, ttl)
+	}
 	fmt.Printf("  raw: %s\n", raw)
 	fmt.Printf("  url: %s\n", setupURL)
 	return 0
@@ -274,4 +267,66 @@ func runAuthUsers(args []string) int {
 			u.ID, u.Username, u.Role, status, quota, u.DisplayName)
 	}
 	return 0
+}
+
+// resolveBootstrapTarget decides what `ratchet auth bootstrap` mints. With no
+// login passkey yet it is a first-run "bootstrap" token whose user is only the
+// suggested admin name. Otherwise it is a recovery ("enroll") token bound to an
+// existing account's immutable ID: the explicitly named account (by username
+// or ID), or the first active admin when none was named. An explicit name that
+// matches no account is an error, never a fallback to another account.
+func resolveBootstrapTarget(ctx context.Context, st *store.SQLiteStore, target string, explicit bool, defaultOwner string) (purpose, userID, label string, err error) {
+	n, err := st.CountLoginCredentials(ctx)
+	if err != nil {
+		return "", "", "", err
+	}
+	if n == 0 {
+		name := target
+		if name == "" {
+			name = strings.TrimSpace(defaultOwner)
+		}
+		if name == "" {
+			name = "owner"
+		}
+		return "bootstrap", name, fmt.Sprintf("(suggested username %q)", name), nil
+	}
+
+	users, err := st.ListUsers(ctx)
+	if err != nil {
+		return "", "", "", err
+	}
+	describe := func(u model.User) string {
+		return fmt.Sprintf("%q (id %s, role %s)", u.Username, u.ID, u.Role)
+	}
+	if explicit {
+		u, uerr := st.GetUserByUsername(ctx, target)
+		if uerr != nil {
+			u, uerr = st.GetUser(ctx, target)
+		}
+		if uerr == nil {
+			if u.Disabled {
+				return "", "", "", fmt.Errorf("account %s is disabled", describe(u))
+			}
+			return "enroll", u.ID, describe(u), nil
+		}
+		// A database from before the users table: its sole legacy owner has
+		// passkeys but no user row until the next sign-in.
+		if len(users) == 0 {
+			if owner, oerr := st.GetLoginOwnerUser(ctx); oerr == nil && owner == target {
+				return "enroll", owner, fmt.Sprintf("%q", owner), nil
+			}
+		}
+		return "", "", "", fmt.Errorf("no account named %q; list accounts with `ratchet auth users`", target)
+	}
+	for _, u := range users {
+		if u.Role == model.UserRoleAdmin && !u.Disabled {
+			return "enroll", u.ID, describe(u), nil
+		}
+	}
+	if len(users) == 0 {
+		if owner, oerr := st.GetLoginOwnerUser(ctx); oerr == nil && owner != "" {
+			return "enroll", owner, fmt.Sprintf("%q", owner), nil
+		}
+	}
+	return "", "", "", fmt.Errorf("no active admin account found; pass --user NAME")
 }

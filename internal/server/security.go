@@ -233,6 +233,14 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// In fido mode this key also becomes a login passkey (finalizeKeyEnrollment),
+	// so make it discoverable like the first-run passkey.
+	if s.deps.Cfg.EffectiveAuthMode() == "fido" {
+		vault.PreferDiscoverable(opts)
+		if u, uerr := s.deps.Store.GetUser(r.Context(), user); uerr == nil {
+			vault.SetUserName(opts, u.Username)
+		}
+	}
 	chalID, err := s.deps.Vault.IssueWebAuthnChallengeWithUV(user, "register", chalB64, prfSalt, rpID, uvMode)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

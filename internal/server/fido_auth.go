@@ -1,11 +1,18 @@
 package server
 
 import (
+	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -177,10 +184,23 @@ func (s *Server) handleAuthInviteInspect(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	username := tok.User
-	if tok.Purpose == "enroll" {
-		if u, uerr := s.deps.Store.GetUser(r.Context(), tok.User); uerr == nil {
-			username = u.Username
+	switch tok.Purpose {
+	case "bootstrap":
+		if done, derr := s.firstRunComplete(r.Context()); derr != nil || done {
+			if derr != nil {
+				s.writeStoreError(w, derr)
+				return
+			}
+			writeError(w, http.StatusUnauthorized, errFirstRunComplete)
+			return
 		}
+	case "enroll":
+		u, uerr := s.resolveEnrollTarget(r.Context(), tok.User)
+		if uerr != nil {
+			writeError(w, http.StatusUnauthorized, "this recovery link is for an account that does not exist")
+			return
+		}
+		username = u.Username
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"valid":      true,
@@ -257,16 +277,14 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 		targetUserID = randomFidoID() + randomFidoID()
 	case "enroll":
 		// Recovery enrollment for an existing user (bound strictly to tok.User).
-		existing, uerr := s.deps.Store.GetUser(r.Context(), tok.User)
+		existing, uerr := s.resolveEnrollTarget(r.Context(), tok.User)
 		if uerr != nil {
-			// Fallback: lookup by username or allow pre-users-table owner.
-			if byName, berr := s.deps.Store.GetUserByUsername(r.Context(), tok.User); berr == nil {
-				existing = byName
-			} else if owner, oerr := s.deps.Store.GetLoginOwnerUser(r.Context()); oerr == nil && owner != "" {
-				existing = model.User{ID: owner, Username: owner, Role: model.UserRoleAdmin}
-			} else {
-				existing = model.User{ID: tok.User, Username: tok.User, Role: model.UserRoleAdmin}
+			if errors.Is(uerr, errUnknownEnrollTarget) {
+				writeError(w, http.StatusUnauthorized, "this recovery link is for an account that does not exist")
+				return
 			}
+			s.writeStoreError(w, uerr)
+			return
 		}
 		if existing.Disabled {
 			writeError(w, http.StatusForbidden, "account is disabled")
@@ -285,50 +303,37 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 			}
 		}
 	default: // "bootstrap" (initial admin setup)
-		owner, oerr := s.deps.Store.GetLoginOwnerUser(r.Context())
-		if oerr != nil {
-			s.writeStoreError(w, oerr)
+		// A bootstrap token only ever creates the first admin. The server mints
+		// one on every start while no passkey exists (and logs it), so leftover
+		// tokens must not reach any account once setup is done; adding a passkey
+		// to an existing account takes a recovery ("enroll") token instead.
+		if done, derr := s.firstRunComplete(r.Context()); derr != nil || done {
+			if derr != nil {
+				s.writeStoreError(w, derr)
+				return
+			}
+			writeError(w, http.StatusUnauthorized, errFirstRunComplete)
 			return
 		}
-		if owner != "" {
-			ownerUsername := owner
-			if u, uerr := s.deps.Store.GetUser(r.Context(), owner); uerr == nil && u.Username != "" {
-				ownerUsername = u.Username
-			}
-			if reqUser != "" && reqUser != owner && !strings.EqualFold(reqUser, ownerUsername) {
-				writeError(w, http.StatusForbidden, fmt.Sprintf("login credentials are already enrolled for %q; leave the account name blank to add a passkey for it", ownerUsername))
-				return
-			}
-			targetUserID = owner
-			username = ownerUsername
-		} else {
-			// First enrollment picks the owner's account name: typed name first,
-			// else token user, else RATCHET_OWNER_USER, else "owner".
-			username = strings.TrimSpace(reqUser)
-			if username == "" {
-				username = strings.TrimSpace(tok.User)
-			}
-			if username == "" {
-				username = strings.TrimSpace(s.deps.Cfg.OwnerUser)
-			}
-			if username == "" {
-				username = "owner"
-			}
-			if err := validateAccountName(username); err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			targetUserID = username
+		// The first admin's account name: typed name first, else the token's
+		// user, else RATCHET_OWNER_USER, else "owner". No passkey exists yet, so
+		// there is nothing to exclude.
+		username = strings.TrimSpace(reqUser)
+		if username == "" {
+			username = strings.TrimSpace(tok.User)
 		}
+		if username == "" {
+			username = strings.TrimSpace(s.deps.Cfg.OwnerUser)
+		}
+		if username == "" {
+			username = "owner"
+		}
+		if err := validateAccountName(username); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		targetUserID = username
 		role = model.UserRoleAdmin
-		if tok.Role != "" {
-			role = tok.Role
-		}
-		if creds, lerr := s.deps.Store.ListLoginCredentialsForUser(r.Context(), targetUserID); lerr == nil {
-			for _, c := range creds {
-				exclude = append(exclude, c.CredentialIDB64)
-			}
-		}
 	}
 
 	prfSalt, err := vault.GeneratePRFSalt()
@@ -337,11 +342,12 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 		return
 	}
 	rpID := s.resolveRPID(r)
-	chalB64, opts, err := vault.BuildLoginRegistrationOptions(rpID, "Ratchet", username, prfSalt, exclude)
+	chalB64, opts, err := vault.BuildLoginRegistrationOptions(rpID, "Ratchet", targetUserID, prfSalt, exclude)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	vault.SetUserName(opts, username)
 	chalID := randomFidoID()
 	s.fidoMu.Lock()
 	s.fidoChals[chalID] = &fidoChallenge{
@@ -423,11 +429,42 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// Re-check what begin checked: a concurrent ceremony may have finished
+	// first. Checking before consuming keeps a failed attempt from burning the
+	// token.
+	switch ch.tokenPurpose {
+	case "bootstrap":
+		if done, derr := s.firstRunComplete(r.Context()); derr != nil || done {
+			if derr != nil {
+				s.writeStoreError(w, derr)
+				return
+			}
+			writeError(w, http.StatusConflict, errFirstRunComplete)
+			return
+		}
+	case "invite":
+		if _, uerr := s.deps.Store.GetUserByUsername(r.Context(), ch.username); uerr == nil {
+			writeError(w, http.StatusConflict, "that username was just taken; choose another")
+			return
+		}
+	}
+
 	// Strictly single-use: consume the token before persisting anything.
-	consumedTok, err := s.deps.Store.ConsumeBootstrapToken(r.Context(), auth.HashToken(req.Token), time.Now().UTC())
+	tokHash := auth.HashToken(req.Token)
+	consumedTok, err := s.deps.Store.ConsumeBootstrapToken(r.Context(), tokHash, time.Now().UTC())
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "invalid or already-used invite or bootstrap token")
 		return
+	}
+	if consumedTok.Purpose != ch.tokenPurpose {
+		writeError(w, http.StatusUnauthorized, "token does not match this registration")
+		return
+	}
+	// releaseToken hands the token back when nothing was enrolled with it.
+	releaseToken := func() {
+		if consumedTok.ConsumedAt != nil {
+			_ = s.deps.Store.ReleaseBootstrapToken(r.Context(), tokHash, *consumedTok.ConsumedAt)
+		}
 	}
 
 	userID := ch.user
@@ -444,7 +481,8 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 			MaxTotalMemoryMB: ch.maxTotalMemoryMB,
 		})
 		if uerr != nil {
-			writeError(w, http.StatusConflict, uerr.Error())
+			releaseToken()
+			writeError(w, http.StatusConflict, "that username was just taken; choose another")
 			return
 		}
 		userID = created.ID
@@ -642,11 +680,7 @@ func (s *Server) handleAuthLoginBegin(w http.ResponseWriter, r *http.Request) {
 	//   for discoverable passkey login.
 	var allowCreds []model.WebAuthnCredential
 	if uname := strings.TrimSpace(req.Username); uname != "" {
-		if u, uerr := s.deps.Store.GetUserByUsername(r.Context(), uname); uerr == nil && !u.Disabled {
-			allowCreds, _ = s.deps.Store.ListLoginCredentialsForUser(r.Context(), u.ID)
-		} else if u, uerr := s.deps.Store.GetUser(r.Context(), uname); uerr == nil && !u.Disabled {
-			allowCreds, _ = s.deps.Store.ListLoginCredentialsForUser(r.Context(), u.ID)
-		}
+		allowCreds = s.usernameLoginCredentials(r.Context(), uname)
 	} else {
 		userCount, _ := s.deps.Store.CountUsers(r.Context())
 		if userCount <= 1 {
@@ -807,4 +841,119 @@ func validateAccountName(name string) error {
 		}
 	}
 	return nil
+}
+
+// errFirstRunComplete is returned for a bootstrap token used after the first
+// admin passkey exists.
+const errFirstRunComplete = "first-run setup is already complete; ask an admin for a recovery link, or run `ratchet auth bootstrap` (`just bootstrap`) on the host"
+
+// firstRunComplete reports whether any login passkey exists, after which
+// bootstrap tokens are no longer accepted.
+func (s *Server) firstRunComplete(ctx context.Context) (bool, error) {
+	n, err := s.deps.Store.CountLoginCredentials(ctx)
+	return n > 0, err
+}
+
+var errUnknownEnrollTarget = errors.New("recovery token names an unknown account")
+
+// resolveEnrollTarget finds the existing account a recovery ("enroll") token is
+// bound to, by immutable user ID or else by username. A database from before
+// the users table existed has login passkeys but no user rows yet; only while
+// that is the case is a token naming its sole legacy owner accepted. Any other
+// unknown name is rejected rather than guessed.
+func (s *Server) resolveEnrollTarget(ctx context.Context, tokUser string) (model.User, error) {
+	tokUser = strings.TrimSpace(tokUser)
+	if tokUser == "" {
+		return model.User{}, errUnknownEnrollTarget
+	}
+	if u, err := s.deps.Store.GetUser(ctx, tokUser); err == nil {
+		return u, nil
+	}
+	if u, err := s.deps.Store.GetUserByUsername(ctx, tokUser); err == nil {
+		return u, nil
+	}
+	n, err := s.deps.Store.CountUsers(ctx)
+	if err != nil {
+		return model.User{}, err
+	}
+	if n == 0 {
+		owner, err := s.deps.Store.GetLoginOwnerUser(ctx)
+		if err != nil {
+			return model.User{}, err
+		}
+		if owner != "" && owner == tokUser {
+			return model.User{ID: owner, Username: owner, Role: model.UserRoleAdmin}, nil
+		}
+	}
+	return model.User{}, errUnknownEnrollTarget
+}
+
+// usernameLoginCredentials returns allowCredentials for a username-first login.
+// An unknown or disabled username gets stable decoy credential IDs instead of
+// an empty list, so the response does not reveal whether the account exists.
+// Transports are omitted for real credentials too so both look alike.
+func (s *Server) usernameLoginCredentials(ctx context.Context, uname string) []model.WebAuthnCredential {
+	u, err := s.deps.Store.GetUserByUsername(ctx, uname)
+	if err != nil {
+		u, err = s.deps.Store.GetUser(ctx, uname)
+	}
+	if err == nil && !u.Disabled {
+		if creds, lerr := s.deps.Store.ListLoginCredentialsForUser(ctx, u.ID); lerr == nil && len(creds) > 0 {
+			out := make([]model.WebAuthnCredential, len(creds))
+			for i, c := range creds {
+				out[i] = model.WebAuthnCredential{CredentialIDB64: c.CredentialIDB64}
+			}
+			return out
+		}
+	}
+	return s.decoyLoginCredentials(uname)
+}
+
+// decoyLoginCredentials derives one or two 64-byte credential IDs (the length
+// of a non-resident YubiKey credential ID) from HMAC(key, username). The key is
+// kept in the data directory so the decoys stay the same across restarts.
+func (s *Server) decoyLoginCredentials(uname string) []model.WebAuthnCredential {
+	key := s.loginDecoySecret()
+	norm := strings.ToLower(strings.TrimSpace(uname))
+	mac := func(parts ...string) []byte {
+		h := hmac.New(sha256.New, key)
+		for _, p := range parts {
+			h.Write([]byte(p))
+			h.Write([]byte{0})
+		}
+		return h.Sum(nil)
+	}
+	count := 1 + int(mac("ratchet-login-decoy-count", norm)[0]%2)
+	out := make([]model.WebAuthnCredential, 0, count)
+	for i := 0; i < count; i++ {
+		idx := strconv.Itoa(i)
+		id := append(mac("ratchet-login-decoy-id", norm, idx, "a"), mac("ratchet-login-decoy-id", norm, idx, "b")...)
+		out = append(out, model.WebAuthnCredential{CredentialIDB64: base64.RawURLEncoding.EncodeToString(id)})
+	}
+	return out
+}
+
+// loginDecoySecret loads (or creates, 0600) <data dir>/auth/login-decoy.key,
+// falling back to a per-process random key when the data dir is unusable.
+func (s *Server) loginDecoySecret() []byte {
+	s.loginDecoyOnce.Do(func() {
+		if dir := strings.TrimSpace(s.deps.Cfg.DataDir); dir != "" {
+			path := filepath.Join(dir, "auth", "login-decoy.key")
+			if b, err := os.ReadFile(path); err == nil && len(b) == 32 {
+				s.loginDecoyKey = b
+				return
+			}
+			key := make([]byte, 32)
+			if _, err := rand.Read(key); err == nil {
+				if os.MkdirAll(filepath.Dir(path), 0o700) == nil && os.WriteFile(path, key, 0o600) == nil {
+					s.loginDecoyKey = key
+					return
+				}
+			}
+		}
+		key := make([]byte, 32)
+		_, _ = rand.Read(key)
+		s.loginDecoyKey = key
+	})
+	return s.loginDecoyKey
 }

@@ -75,6 +75,14 @@ ratchet --env-file /etc/ratchet/ratchet.env auth sessions
 ratchet --env-file /etc/ratchet/ratchet.env auth revoke-all
 ```
 
+`auth bootstrap` (`just bootstrap` for Docker) creates the first admin on an
+empty instance. After that it prints a **recovery link** that adds a passkey to
+an existing account: the first active admin by default, or the account named by
+`--user NAME` (username or user ID). An unknown or disabled `--user` is an
+error, never a fallback to another account, and the output names the target
+account so you can check it before sharing the link. Bootstrap tokens (including
+the ones the server logs at startup) stop working once the first passkey exists.
+
 Opening the invite URL (`/login#invite=<token>`) requires FIDO2 passkey
 registration as the first step, then redirects the new user to customize their
 username, display name, and email. Each user's Pods, bots, files, terminals,

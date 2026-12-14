@@ -331,3 +331,20 @@ func (s *SQLiteStore) ConsumeBootstrapToken(ctx context.Context, tokenHash strin
 	}
 	return s.GetBootstrapTokenByHash(ctx, tokenHash)
 }
+
+// ReleaseBootstrapToken undoes ConsumeBootstrapToken when nothing could be
+// enrolled with the token (e.g. the invited username was taken meanwhile). It
+// only clears the consumption recorded at consumedAt, never a later one.
+func (s *SQLiteStore) ReleaseBootstrapToken(ctx context.Context, tokenHash string, consumedAt time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE auth_bootstrap_tokens SET consumed_at = NULL WHERE token_hash = ? AND consumed_at = ?`,
+		strings.TrimSpace(tokenHash), toNanos(consumedAt),
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}

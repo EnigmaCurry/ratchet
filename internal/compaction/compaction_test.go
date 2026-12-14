@@ -603,6 +603,10 @@ func (f *fakeStore) CreateBootstrapToken(ctx context.Context, t model.AuthBootst
 func (f *fakeStore) GetBootstrapTokenByHash(ctx context.Context, tokenHash string) (model.AuthBootstrapToken, error) {
 	return model.AuthBootstrapToken{}, nil
 }
+func (f *fakeStore) ReleaseBootstrapToken(ctx context.Context, tokenHash string, consumedAt time.Time) error {
+	return nil
+}
+
 func (f *fakeStore) ConsumeBootstrapToken(ctx context.Context, tokenHash string, now time.Time) (model.AuthBootstrapToken, error) {
 	return model.AuthBootstrapToken{}, nil
 }

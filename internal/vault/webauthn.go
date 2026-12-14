@@ -132,6 +132,35 @@ func BuildRegistrationOptionsWithUV(rpID, rpName, user, prfSaltB64, userVerifica
 	return chalB64, opts, nil
 }
 
+// SetUserName sets the account name an authenticator shows for the credential
+// (user.name and user.displayName), keeping user.id: callers derive user.id from
+// the immutable user ID so every passkey of an account shares one opaque user
+// handle that survives username changes.
+func SetUserName(opts map[string]any, name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	if u, ok := opts["user"].(map[string]any); ok {
+		u["name"] = name
+		u["displayName"] = name
+		opts["user"] = u
+	}
+}
+
+// PreferDiscoverable asks for a discoverable (resident) credential when the
+// authenticator can store one, so the passkey can sign in without a username
+// (needed on multi-user instances, where login offers no credential list). It
+// still registers on authenticators whose resident slots are full. Per WebAuthn
+// L2, requireResidentKey is true only when residentKey is "required".
+func PreferDiscoverable(opts map[string]any) {
+	if sel, ok := opts["authenticatorSelection"].(map[string]any); ok {
+		sel["residentKey"] = "preferred"
+		sel["requireResidentKey"] = false
+		opts["authenticatorSelection"] = sel
+	}
+}
+
 // BuildLoginRegistrationOptions constructs PublicKeyCredentialCreationOptions
 // for the built-in FIDO2 login passkey: residentKey preferred, userVerification
 // required, and a PRF eval extension so PRF support is probed cleanly.
@@ -140,11 +169,7 @@ func BuildLoginRegistrationOptions(rpID, rpName, user, prfSaltB64 string, exclud
 	if err != nil {
 		return "", nil, err
 	}
-	if sel, ok := opts["authenticatorSelection"].(map[string]any); ok {
-		sel["residentKey"] = "preferred"
-		sel["requireResidentKey"] = true
-		opts["authenticatorSelection"] = sel
-	}
+	PreferDiscoverable(opts)
 	if prfSaltB64 != "" {
 		opts["extensions"] = map[string]any{
 			"prf": map[string]any{
