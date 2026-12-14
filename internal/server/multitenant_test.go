@@ -204,14 +204,26 @@ func TestMultiTenantInviteOnboardingAndProfileCustomization(t *testing.T) {
 		t.Fatalf("reused invite inspect expected 401/403, got %d body=%s", rr.Code, rr.Body.String())
 	}
 
-	// 7) Alice customizes her account profile; immutable ID stays intact.
+	// 7) Alice customizes her display name and email; her username is fixed
+	//    and only an admin can rename her. The immutable ID stays intact.
 	rr = doFidoJSON(t, srv, http.MethodPut, "/api/account/profile", map[string]string{
-		"username":     "alice_dev",
+		"username": "alice_dev",
+	}, originHdr, aliceCookies)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("self rename expected 403, got %d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = doFidoJSON(t, srv, http.MethodPut, "/api/account/profile", map[string]string{
 		"display_name": "Alice Developer",
 		"email":        "alice@example.com",
 	}, originHdr, aliceCookies)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("PUT /api/account/profile status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = doFidoJSON(t, srv, http.MethodPut, "/api/admin/users/"+aliceID, map[string]string{
+		"username": "alice_dev",
+	}, originHdr, adminCookies)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("admin rename status=%d body=%s", rr.Code, rr.Body.String())
 	}
 	rr = doFidoJSON(t, srv, http.MethodGet, "/api/me", nil, nil, aliceCookies)
 	var aliceMe model.MeResponse
@@ -220,10 +232,10 @@ func TestMultiTenantInviteOnboardingAndProfileCustomization(t *testing.T) {
 		t.Fatalf("unexpected alice /api/me after profile update: %+v", aliceMe)
 	}
 
-	// Username collision with admin ("owner") returns 409 Conflict.
-	rr = doFidoJSON(t, srv, http.MethodPut, "/api/account/profile", map[string]string{
-		"username": "owner",
-	}, originHdr, aliceCookies)
+	// Renaming onto another account's username returns 409 Conflict.
+	rr = doFidoJSON(t, srv, http.MethodPut, "/api/admin/users/"+aliceID, map[string]string{
+		"username": adminMe.Username,
+	}, originHdr, adminCookies)
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("username collision expected 409, got %d body=%s", rr.Code, rr.Body.String())
 	}

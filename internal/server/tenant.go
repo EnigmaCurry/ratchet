@@ -210,17 +210,13 @@ func (s *Server) handleUpdateAccountProfile(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	username := strings.ToLower(strings.TrimSpace(req.Username))
-	if username == "" {
-		username = u.Username
-	} else if username != u.Username {
-		// Same rules as invites and first-run setup.
-		if err := validateAccountName(username); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
+	// The username is fixed once chosen at sign-up; only an admin can rename an
+	// account. Sending the current username (or none) is accepted.
+	if username := strings.ToLower(strings.TrimSpace(req.Username)); username != "" && username != u.Username {
+		writeError(w, http.StatusForbidden, "usernames can only be changed by an admin")
+		return
 	}
-	updated, err := s.deps.Store.UpdateUserProfile(r.Context(), u.ID, username, req.DisplayName, req.Email)
+	updated, err := s.deps.Store.UpdateUserProfile(r.Context(), u.ID, u.Username, req.DisplayName, req.Email)
 	if err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			writeError(w, http.StatusConflict, err.Error())
@@ -284,6 +280,16 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wasActiveAdmin := target.IsAdmin()
+	newUsername := ""
+	if req.Username != nil {
+		if name := strings.ToLower(strings.TrimSpace(*req.Username)); name != "" && name != target.Username {
+			if code, err := s.checkNewUsername(r.Context(), name, target.ID); err != nil {
+				writeError(w, code, err.Error())
+				return
+			}
+			newUsername = name
+		}
+	}
 	if req.Role != nil {
 		role := strings.ToLower(strings.TrimSpace(*req.Role))
 		if role != model.UserRoleAdmin && role != model.UserRoleUser {
@@ -337,6 +343,21 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if newUsername != "" {
+		// A display name left at its default (the old username) follows the rename.
+		displayName := target.DisplayName
+		if displayName == target.Username {
+			displayName = newUsername
+		}
+		if _, err := s.deps.Store.UpdateUserProfile(r.Context(), target.ID, newUsername, displayName, target.Email); err != nil {
+			if strings.Contains(err.Error(), "already exists") {
+				writeError(w, http.StatusConflict, "that username is already taken; choose another")
+				return
+			}
+			s.writeStoreError(w, err)
+			return
+		}
+	}
 	updated, err := s.deps.Store.UpdateUserAdmin(r.Context(), target)
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -383,6 +404,13 @@ func (s *Server) handleAdminCreateInvite(w http.ResponseWriter, r *http.Request)
 	if role != model.UserRoleUser && role != model.UserRoleAdmin {
 		writeError(w, http.StatusBadRequest, "role must be \"user\" or \"admin\"")
 		return
+	}
+	if suggested := strings.ToLower(strings.TrimSpace(req.Username)); suggested != "" {
+		// Catch a bad suggested name now rather than when the invitee opens the link.
+		if code, err := s.checkNewUsername(r.Context(), suggested, ""); err != nil {
+			writeError(w, code, err.Error())
+			return
+		}
 	}
 	ttl := time.Duration(req.TTLSeconds) * time.Second
 	if ttl <= 0 {

@@ -1518,7 +1518,7 @@ function renderHeader() {
           <span class="mi-icon" aria-hidden="true">👤</span>
           <span class="mi-text">
             <span class="mi-title">Account Profile</span>
-            <span class="mi-sub">${esc(me && me.username ? `@${me.username}${me.email ? " · " + me.email : ""}` : "Customize username, display name & quotas")}</span>
+            <span class="mi-sub">${esc(me && me.username ? `@${me.username}${me.email ? " · " + me.email : ""}` : "Display name, email & quotas")}</span>
           </span>
         </button>
         ${admin ? `
@@ -13756,10 +13756,10 @@ async function openAccountProfileModal({ welcome = false } = {}) {
       ? `<span class="badge role-admin">Admin</span>`
       : `<span class="badge">User</span>`;
     mb.innerHTML = `
-      ${welcome ? `<div class="admin-banner" style="margin-bottom:14px"><strong>Your passkey is registered and you're signed in.</strong> Customize your username, display name, or email below — you can update these anytime from the account menu.</div>` : ""}
+      ${welcome ? `<div class="admin-banner" style="margin-bottom:14px"><strong>Your passkey is registered and you're signed in.</strong> Set your display name and email below — you can update these anytime from the account menu. Your username was set at sign-up.</div>` : ""}
       <form data-form="account-profile">
         <div class="field-row">
-          ${field("Username", `<input type="text" name="username" value="${escAttr(p.username || "")}" required spellcheck="false" autocomplete="username">`, "Unique handle used for sign-in and mentions.")}
+          ${field("Username", `<input type="text" value="${escAttr(p.username || "")}" readonly disabled spellcheck="false" autocomplete="username">`, "Used for sign-in and mentions. Only an admin can change it.")}
           ${field("Display name", `<input type="text" name="display_name" value="${escAttr(p.display_name || "")}" placeholder="${escAttr(p.username || "")}">`, "Shown in the header and chat threads.")}
         </div>
         ${field("Email (optional)", `<input type="email" name="email" value="${escAttr(p.email || "")}" placeholder="you@example.com">`, "Optional contact email on your profile.")}
@@ -13783,15 +13783,11 @@ async function openAccountProfileModal({ welcome = false } = {}) {
 
 async function saveAccountProfile(form) {
   const fd = new FormData(form);
+  // The username is read-only here; only display name and email are saved.
   const body = {
-    username: String(fd.get("username") || "").trim(),
     display_name: String(fd.get("display_name") || "").trim(),
     email: String(fd.get("email") || "").trim(),
   };
-  if (!body.username) {
-    toast("Username cannot be empty", "error");
-    return;
-  }
   const btn = form.querySelector('button[type="submit"]');
   if (btn) btn.disabled = true;
   try {
@@ -14011,6 +14007,7 @@ function openAdminEditUserModal(userId) {
   const body = `
     <form data-form="admin-edit-user" data-user-id="${escAttr(u.id)}">
       <div class="muted small" style="margin-bottom:12px">Editing <strong>${esc(u.display_name || u.username)}</strong> (<span class="mono">@${esc(u.username)}</span>)</div>
+      ${field("Username", `<input type="text" name="username" value="${escAttr(u.username || "")}" required spellcheck="false" autocomplete="off">`, "Renaming keeps the account's passkeys, Pods and data. Passkey pickers may keep showing the old name.")}
       <div class="field-row">
         ${field("Role", `<select name="role"><option value="user" ${u.role !== "admin" ? "selected" : ""}>User</option><option value="admin" ${u.role === "admin" ? "selected" : ""}>Admin</option></select>`)}
         <div class="field" style="display:flex; align-items:flex-end; padding-bottom:6px">
@@ -14041,6 +14038,7 @@ async function saveAdminEditUser(form) {
   const userId = form.dataset.userId;
   const fd = new FormData(form);
   const body = {
+    username: String(fd.get("username") || "").trim().toLowerCase(),
     role: String(fd.get("role") || "user").trim(),
     disabled: Boolean(form.querySelector('[name="disabled"]')?.checked),
     max_pods: Math.max(0, parseInt(String(fd.get("max_pods") || "0"), 10) || 0),
@@ -14051,7 +14049,18 @@ async function saveAdminEditUser(form) {
   const btn = form.querySelector('button[type="submit"]');
   if (btn) btn.disabled = true;
   try {
+    if (!body.username) {
+      toast("Username cannot be empty", "error");
+      if (btn) btn.disabled = false;
+      return;
+    }
     await api(`/api/admin/users/${encodeURIComponent(userId)}`, { method: "PUT", body });
+    if (userId === (state.me && state.me.user)) {
+      try {
+        updateMe(await api("/api/me"));
+        renderHeader();
+      } catch { /* ignore */ }
+    }
     toast("User updated", "ok");
     await openAdminUsersModal();
   } catch (e) {

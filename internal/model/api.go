@@ -50,7 +50,9 @@ type AccountProfileResponse struct {
 
 // AccountProfileUpdateRequest is sent to PUT /api/account/profile.
 type AccountProfileUpdateRequest struct {
-	Username    string `json:"username"`
+	// Username is read-only for the account itself: omit it, or send the
+	// current value. Admins rename accounts via AdminUpdateUserRequest.
+	Username    string `json:"username,omitempty"`
 	DisplayName string `json:"display_name"`
 	Email       string `json:"email"`
 }
@@ -65,6 +67,7 @@ type AdminUserSummary struct {
 
 // AdminUpdateUserRequest is sent to PUT /api/admin/users/{id}.
 type AdminUpdateUserRequest struct {
+	Username         *string  `json:"username,omitempty"`
 	Role             *string  `json:"role,omitempty"`
 	Disabled         *bool    `json:"disabled,omitempty"`
 	MaxPods          *int     `json:"max_pods,omitempty"`

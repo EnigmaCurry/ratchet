@@ -278,7 +278,8 @@ func TestFIDOBootstrapLoginSessionAndLogout(t *testing.T) {
 	}
 	var me model.MeResponse
 	decodeJSONBody(t, rr, &me)
-	if me.User != "owner" || me.AuthMode != "fido" {
+	// The account is named "owner" but its user ID is opaque.
+	if me.Username != "owner" || me.User == "owner" || me.User == "" || me.AuthMode != "fido" {
 		t.Fatalf("me = %+v", me)
 	}
 
@@ -691,6 +692,16 @@ func enrollWithToken(t *testing.T, st model.Store, srv http.Handler, key *fidoKe
 
 // assertVaultUnlockable checks the Vault exists for user and that both the
 // passkey's PRF slot and the recovery key unwrap the same Vault private key.
+// userIDOf returns the immutable user ID of the account named username.
+func userIDOf(t *testing.T, st model.Store, username string) string {
+	t.Helper()
+	u, err := st.GetUserByUsername(context.Background(), username)
+	if err != nil {
+		t.Fatalf("GetUserByUsername(%q): %v", username, err)
+	}
+	return u.ID
+}
+
 func assertVaultUnlockable(t *testing.T, st model.Store, user string, key *fidoKey, prfOutput, recoveryKey string) {
 	t.Helper()
 	ctx := context.Background()
@@ -734,7 +745,7 @@ func TestFIDOBootstrapInitializesVaultOneTouch(t *testing.T) {
 	if rk == "" || fin["vault_activation"] != nil {
 		t.Fatalf("finish response = %v, want recovery_key and no vault_activation", fin)
 	}
-	assertVaultUnlockable(t, st, "ryan", key, prf, rk)
+	assertVaultUnlockable(t, st, userIDOf(t, st, "ryan"), key, prf, rk)
 }
 
 func TestFIDOBootstrapInitializesVaultTwoTouch(t *testing.T) {
@@ -785,7 +796,7 @@ func TestFIDOBootstrapInitializesVaultTwoTouch(t *testing.T) {
 	if res.RecoveryKey == "" {
 		t.Fatal("activate returned no recovery key")
 	}
-	assertVaultUnlockable(t, st, "ryan", key, prf, res.RecoveryKey)
+	assertVaultUnlockable(t, st, userIDOf(t, st, "ryan"), key, prf, res.RecoveryKey)
 
 	// The challenge is single-use.
 	if rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/vault/activate", body, origin, []*http.Cookie{cookie}); rr.Code != http.StatusBadRequest {
@@ -859,7 +870,7 @@ func TestEnableVaultOnLoginOnlyKeyCreatesVault(t *testing.T) {
 	if code != http.StatusOK || rk == "" {
 		t.Fatalf("enable-vault code=%d out=%v, want 200 with recovery_key", code, out)
 	}
-	assertVaultUnlockable(t, st, "ryan", key, prf, rk)
+	assertVaultUnlockable(t, st, userIDOf(t, st, "ryan"), key, prf, rk)
 
 	// Enabling again is a conflict.
 	if code, _ := enableVault(t, st, srv, cookie, key, prf, "", 2); code != http.StatusConflict {
@@ -904,6 +915,6 @@ func TestEnableVaultOnLoginOnlyKeyJoinsExistingVault(t *testing.T) {
 	if code != http.StatusOK || out["recovery_key"] != nil {
 		t.Fatalf("enable-vault code=%d out=%v, want 200 without a new recovery key", code, out)
 	}
-	assertVaultUnlockable(t, st, "ryan", key2, prf2, rk)
-	assertVaultUnlockable(t, st, "ryan", key1, prf1, rk)
+	assertVaultUnlockable(t, st, userIDOf(t, st, "ryan"), key2, prf2, rk)
+	assertVaultUnlockable(t, st, userIDOf(t, st, "ryan"), key1, prf1, rk)
 }

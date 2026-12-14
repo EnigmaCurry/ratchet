@@ -261,12 +261,8 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, "username is required to accept this invite")
 			return
 		}
-		if err := validateAccountName(username); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if _, err := s.deps.Store.GetUserByUsername(r.Context(), username); err == nil {
-			writeError(w, http.StatusConflict, "that username is already taken; choose another")
+		if code, err := s.checkNewUsername(r.Context(), username, ""); err != nil {
+			writeError(w, code, err.Error())
 			return
 		}
 		role = tok.Role
@@ -332,7 +328,9 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		targetUserID = username
+		// Like every other account, the first admin gets an opaque immutable ID,
+		// so user IDs and usernames never share a namespace.
+		targetUserID = randomFidoID() + randomFidoID()
 		role = model.UserRoleAdmin
 	}
 
@@ -975,4 +973,37 @@ func (s *Server) revokeBootstrapTokens(ctx context.Context) {
 			_ = s.deps.Store.DeleteBootstrapToken(ctx, t.ID)
 		}
 	}
+}
+
+// reservedUsernames cannot be taken by invitees or renames, so nobody can pose
+// as the operator or a system identity. The first admin may still choose one.
+var reservedUsernames = map[string]bool{
+	"admin": true, "administrator": true, "root": true, "system": true,
+	"support": true, "security": true, "ratchet": true, "owner": true,
+	"superuser": true, "sysadmin": true, "staff": true, "help": true,
+	"abuse": true, "postmaster": true, "webmaster": true, "hostmaster": true,
+	"noreply": true, "no-reply": true, "nobody": true, "everyone": true,
+	"all": true, "here": true, "channel": true,
+}
+
+// checkNewUsername validates a username being newly claimed by an invitee or
+// an admin rename (selfID is the account being renamed, "" for a new one). It
+// returns the HTTP status to use on failure. A username must follow the account
+// name rules, must not be reserved, and must not equal another account's
+// username or immutable user ID: lookups accept either, so overlap would let
+// one account shadow another.
+func (s *Server) checkNewUsername(ctx context.Context, username, selfID string) (int, error) {
+	if err := validateAccountName(username); err != nil {
+		return http.StatusBadRequest, err
+	}
+	if u, err := s.deps.Store.GetUserByUsername(ctx, username); err == nil && u.ID != selfID {
+		return http.StatusConflict, errors.New("that username is already taken; choose another")
+	}
+	if u, err := s.deps.Store.GetUser(ctx, username); err == nil && u.ID != selfID {
+		return http.StatusConflict, errors.New("that username is already taken; choose another")
+	}
+	if reservedUsernames[strings.ToLower(username)] {
+		return http.StatusBadRequest, fmt.Errorf("the username %q is reserved; choose another", username)
+	}
+	return 0, nil
 }

@@ -154,7 +154,7 @@ func TestSecurityKeyRegistrationIsDiscoverableInFidoMode(t *testing.T) {
 		t.Fatalf("authenticatorSelection = %v, want discoverable-preferred", sel)
 	}
 	user, _ := b.PublicKey["user"].(map[string]any)
-	if user["name"] != "ryan" || user["id"] != webauthnUserHandle("ryan") {
+	if user["name"] != "ryan" || user["id"] != webauthnUserHandle(userIDOf(t, st, "ryan")) {
 		t.Fatalf("webauthn user = %v, want name ryan with the account's user handle", user)
 	}
 }
@@ -244,23 +244,59 @@ func TestUnownedPodsAreAdminOnly(t *testing.T) {
 	}
 }
 
-func TestProfileRenameIsValidated(t *testing.T) {
+func TestUsernameIsReadOnlyExceptForAdmins(t *testing.T) {
 	srv, st, _ := newMultiTenantFidoServer(t)
-	_, cookies := bootstrapAdmin(t, srv, st, "ryan", newFidoKey(t))
+	adminID, adminCookies := bootstrapAdmin(t, srv, st, "ryan", newFidoKey(t))
+	bobID, bobCookies := registerWithToken(t, srv, mintToken(t, st, "invite", "", "user"), "bob", "Key", newFidoKey(t))
 	origin := map[string]string{"Origin": fidoOrigin}
-	if rr := doFidoJSON(t, srv, http.MethodPut, "/api/account/profile", map[string]any{"username": "bad name/x"}, origin, cookies); rr.Code != http.StatusBadRequest {
-		t.Fatalf("invalid rename code=%d, want 400", rr.Code)
+
+	// First admin: opaque immutable ID, like every other account.
+	if adminID == "ryan" || len(adminID) < 32 {
+		t.Fatalf("first admin ID = %q, want an opaque random ID", adminID)
 	}
-	rr := doFidoJSON(t, srv, http.MethodPut, "/api/account/profile", map[string]any{"username": "Ryan.M"}, origin, cookies)
+
+	// A user cannot rename themselves, but can still edit display name and email
+	// (sending the current username is fine).
+	if rr := doFidoJSON(t, srv, http.MethodPut, "/api/account/profile", map[string]any{"username": "robert"}, origin, bobCookies); rr.Code != http.StatusForbidden {
+		t.Fatalf("self rename code=%d, want 403", rr.Code)
+	}
+	rr := doFidoJSON(t, srv, http.MethodPut, "/api/account/profile", map[string]any{"username": "bob", "display_name": "Bob B", "email": "bob@example.com"}, origin, bobCookies)
 	if rr.Code != http.StatusOK {
-		t.Fatalf("valid rename code=%d body=%s", rr.Code, rr.Body.String())
+		t.Fatalf("profile update code=%d body=%s", rr.Code, rr.Body.String())
 	}
-	var prof struct {
-		Username string `json:"username"`
+
+	rename := func(name string) int {
+		t.Helper()
+		return doFidoJSON(t, srv, http.MethodPut, "/api/admin/users/"+bobID, map[string]any{"username": name}, origin, adminCookies).Code
 	}
-	decodeJSONBody(t, rr, &prof)
-	if prof.Username != "ryan.m" {
-		t.Fatalf("username = %q, want ryan.m", prof.Username)
+	for name, want := range map[string]int{
+		"bad name/x": http.StatusBadRequest, // account name rules
+		"admin":      http.StatusBadRequest, // reserved
+		"Support":    http.StatusBadRequest, // reserved, any case
+		"ryan":       http.StatusConflict,   // another account's username
+		adminID:      http.StatusConflict,   // another account's user ID
+	} {
+		if code := rename(name); code != want {
+			t.Errorf("admin rename to %q code=%d, want %d", name, code, want)
+		}
+	}
+	if code := rename("Robert"); code != http.StatusOK {
+		t.Fatalf("admin rename code=%d, want 200", code)
+	}
+	u, err := st.GetUser(context.Background(), bobID)
+	if err != nil || u.Username != "robert" || u.DisplayName != "Bob B" || u.Email != "bob@example.com" {
+		t.Fatalf("after rename: %+v %v (want username robert, profile kept)", u, err)
+	}
+
+	// Invites apply the same rules, both when minted and when accepted.
+	if rr := doFidoJSON(t, srv, http.MethodPost, "/api/admin/invites", map[string]any{"username": "root"}, origin, adminCookies); rr.Code != http.StatusBadRequest {
+		t.Fatalf("invite with reserved suggested name code=%d, want 400", rr.Code)
+	}
+	if code, _ := registrationBegin(t, srv, mintToken(t, st, "invite", "", "user"), "admin"); code != http.StatusBadRequest {
+		t.Fatalf("accept invite as reserved name code=%d, want 400", code)
+	}
+	if code, _ := registrationBegin(t, srv, mintToken(t, st, "invite", "", "user"), adminID); code != http.StatusConflict {
+		t.Fatalf("accept invite as another user's ID code=%d, want 409", code)
 	}
 }
 

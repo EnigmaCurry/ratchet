@@ -83,9 +83,12 @@ error, never a fallback to another account, and the output names the target
 account so you can check it before sharing the link. Bootstrap tokens (including
 the ones the server logs at startup) stop working once the first passkey exists.
 
-Opening the invite URL (`/login#invite=<token>`) requires FIDO2 passkey
-registration as the first step, then redirects the new user to customize their
-username, display name, and email. Each user's Pods, bots, files, terminals,
+Opening the invite URL (`/login#invite=<token>`) asks the new user to choose a
+username and register a FIDO2 passkey, then lets them set a display name and
+email. The username is fixed after sign-up; an admin can rename an account from
+**Users & Invites → Edit**. Usernames must not match another account's
+username or user ID, and names such as `admin`, `root`, `owner` and `support`
+are reserved (the first admin may still pick one). Each user's Pods, bots, files, terminals,
 webhooks, SSE events, push notifications, and Vault keys are isolated by default.
 
 Global default per-user quotas (when a user's individual quota is `0`) can be
