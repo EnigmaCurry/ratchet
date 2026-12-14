@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -27,6 +26,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/skills"
 	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/tlsutil"
 	"github.com/EnigmaCurry/ratchet/internal/transcribe"
 	"github.com/EnigmaCurry/ratchet/internal/tts"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
@@ -35,19 +35,42 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "vault-reset" {
-		os.Exit(runVaultReset(os.Args[2:]))
+	// Pre-load optional --env-file (or RATCHET_ENV_FILE) before dispatching any
+	// subcommand so all commands (serve, auth, tls, doctor, vault-reset) share
+	// consistent environment resolution.
+	args, envFile := stripEnvFileFlag(os.Args[1:])
+	if envFile == "" {
+		envFile = strings.TrimSpace(os.Getenv("RATCHET_ENV_FILE"))
 	}
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
+	if envFile != "" {
+		if err := config.LoadEnvFile(envFile); err != nil {
+			log.Fatalf("ratchet: load env file %q: %v", envFile, err)
+		}
+	}
+
+	if len(args) > 0 {
+		switch args[0] {
+		case "help", "-h", "--help":
+			printUsage(os.Stdout)
+			return
+		case "vault-reset":
+			os.Exit(runVaultReset(args[1:]))
 		case "ssh-login":
-			os.Exit(runSSHLogin(os.Args[2:]))
+			os.Exit(runSSHLogin(args[1:]))
 		case "ssh-config":
-			os.Exit(runSSHConfig(os.Args[2:]))
+			os.Exit(runSSHConfig(args[1:]))
 		case "ssh-proxy":
-			os.Exit(runSSHProxy(os.Args[2:]))
+			os.Exit(runSSHProxy(args[1:]))
 		case "auth":
-			os.Exit(runAuth(os.Args[2:]))
+			os.Exit(runAuth(args[1:]))
+		case "init":
+			os.Exit(runInit(args[1:]))
+		case "tls":
+			os.Exit(runTLS(args[1:]))
+		case "service":
+			os.Exit(runService(args[1:]))
+		case "doctor":
+			os.Exit(runDoctor(args[1:]))
 		case "serve":
 			// same daemon boot as bare `ratchet`
 		}
@@ -254,25 +277,13 @@ func main() {
 		}
 	}
 
-	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           srv,
-		ReadHeaderTimeout: 15 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    64 << 10,
-	}
-
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
-	}()
-
-	log.Printf("ratchet control plane listening on %s (docker=%s, llm=%s, model=%s, searxng=%v, stt=%v, tts=%v, dev_user=%v)",
-		cfg.ListenAddr, cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("ratchet: http server error: %v", err)
+	tlsMgr := tlsutil.NewManager(cfg)
+	listenAddr := cfg.EffectiveListenAddr()
+	httpAddr := cfg.EffectiveHTTPListenAddr()
+	log.Printf("ratchet control plane listening on %s (auth=%s, tls=%s, http_redirect=%q, docker=%s, llm=%s, model=%s, searxng=%v, stt=%v, tts=%v, dev_user=%v)",
+		listenAddr, cfg.EffectiveAuthMode(), cfg.EffectiveTLSMode(), httpAddr, cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
+	if err := tlsMgr.Serve(ctx, srv); err != nil {
+		log.Fatalf("ratchet: server error: %v", err)
 	}
 }
 

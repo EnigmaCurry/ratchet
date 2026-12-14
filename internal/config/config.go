@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,11 +17,24 @@ import (
 // Config holds daemon-level settings loaded from environment variables.
 type Config struct {
 	ListenAddr           string
+	ListenAddrExplicit   bool
 	DataDir              string
 	DBPath               string
 	BlobsDir             string
 	GlobalSkillsDir      string
 	GlobalSkillsHostPath string
+
+	// TLS (in-app automatic certificates via certmagic + acme-dns / HTTP-01 / BYO files)
+	TLSMode                string // ""/"off", "acme-dns", "acme", "files" (lowercased)
+	TLSDomain              string // trimmed lowercased
+	HTTPListenAddr         string // HTTP->HTTPS redirect / ACME HTTP-01 addr
+	ACMEEmail              string
+	ACMEStaging            bool
+	ACMEDNSServer          string
+	ACMEDNSCredentialsFile string
+	TLSCertFile            string
+	TLSKeyFile             string
+	TLSStorageDir          string
 
 	// Auth (oauth2-proxy ForwardAuth via Traefik) & Zero-Knowledge Pod Vault
 	AuthUserHeader   string
@@ -89,6 +103,9 @@ type Config struct {
 // FromEnv loads configuration from environment variables with sensible defaults.
 func FromEnv() Config {
 	dataDir := envStr("RATCHET_DATA_DIR", "/data")
+	listenAddr := envStr("RATCHET_LISTEN_ADDR", ":8080")
+	listenAddrExplicit := strings.TrimSpace(os.Getenv("RATCHET_LISTEN_ADDR")) != ""
+	tlsMode := strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_TLS_MODE")))
 	dockerHost := envStr("RATCHET_DOCKER_HOST", os.Getenv("DOCKER_HOST"))
 	if dockerHost == "" {
 		dockerHost = resolveDockerContextHost()
@@ -149,12 +166,24 @@ func FromEnv() Config {
 	}
 
 	return Config{
-		ListenAddr:           envStr("RATCHET_LISTEN_ADDR", ":8080"),
+		ListenAddr:           listenAddr,
+		ListenAddrExplicit:   listenAddrExplicit,
 		DataDir:              dataDir,
 		DBPath:               envStr("RATCHET_DB_PATH", filepath.Join(dataDir, "ratchet.db")),
 		BlobsDir:             filepath.Join(dataDir, "blobs"),
 		GlobalSkillsDir:      filepath.Join(dataDir, "skills"),
 		GlobalSkillsHostPath: os.Getenv("RATCHET_GLOBAL_SKILLS_HOST_PATH"),
+
+		TLSMode:                tlsMode,
+		TLSDomain:              strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_TLS_DOMAIN"))),
+		HTTPListenAddr:         envStr("RATCHET_HTTP_LISTEN_ADDR", ""),
+		ACMEEmail:              strings.TrimSpace(os.Getenv("RATCHET_ACME_EMAIL")),
+		ACMEStaging:            envBool("RATCHET_ACME_STAGING", false),
+		ACMEDNSServer:          envStr("RATCHET_ACME_DNS_SERVER", "https://auth.acme-dns.io"),
+		ACMEDNSCredentialsFile: envStr("RATCHET_ACME_DNS_CREDENTIALS_FILE", filepath.Join(dataDir, "tls", "acme-dns.json")),
+		TLSCertFile:            strings.TrimSpace(os.Getenv("RATCHET_TLS_CERT_FILE")),
+		TLSKeyFile:             strings.TrimSpace(os.Getenv("RATCHET_TLS_KEY_FILE")),
+		TLSStorageDir:          envStr("RATCHET_TLS_STORAGE_DIR", filepath.Join(dataDir, "tls", "certmagic")),
 
 		AuthUserHeader:   envStr("RATCHET_AUTH_USER_HEADER", "X-Auth-Request-Email"),
 		DevUser:          strings.TrimSpace(os.Getenv("RATCHET_DEV_USER")),
@@ -399,6 +428,17 @@ func (c Config) EffectiveOrigin() string {
 			return u.Scheme + "://" + strings.ToLower(u.Host)
 		}
 	}
+	// No explicit origin: derive one from in-app TLS when enabled.
+	if c.EffectiveTLSMode() != "off" {
+		if d := c.EffectiveTLSDomain(); d != "" {
+			origin := "https://" + d
+			addr := c.EffectiveListenAddr()
+			if _, port, err := net.SplitHostPort(addr); err == nil && port != "" && port != "443" {
+				origin += ":" + port
+			}
+			return origin
+		}
+	}
 	return ""
 }
 
@@ -416,6 +456,77 @@ func (c Config) EffectiveRPID() string {
 		return ""
 	}
 	return strings.ToLower(u.Hostname())
+}
+
+// EffectiveTLSMode resolves the active TLS strategy.
+func (c Config) EffectiveTLSMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.TLSMode)) {
+	case "acme-dns":
+		return "acme-dns"
+	case "acme":
+		return "acme"
+	case "files":
+		return "files"
+	default:
+		return "off"
+	}
+}
+
+// tlsDomainCandidate returns the raw TLS domain, derived from TLSDomain or the
+// hostname of PublicURL/WebAuthnOrigin/WebAuthnRPID, WITHOUT calling
+// EffectiveOrigin/EffectiveRPID (avoiding mutual recursion) and WITHOUT
+// filtering loopback/IP literals.
+func (c Config) tlsDomainCandidate() string {
+	if d := strings.ToLower(strings.TrimSpace(c.TLSDomain)); d != "" {
+		return d
+	}
+	for _, rawURL := range []string{c.PublicURL, c.WebAuthnOrigin} {
+		if p := strings.TrimSpace(rawURL); p != "" {
+			if u, err := url.Parse(p); err == nil && u.Host != "" {
+				if h := strings.ToLower(strings.TrimSpace(u.Hostname())); h != "" {
+					return h
+				}
+			}
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(c.WebAuthnRPID))
+}
+
+// EffectiveTLSDomain returns the TLS certificate domain, excluding empty,
+// localhost, and raw IP literals (which ACME cannot issue for).
+func (c Config) EffectiveTLSDomain() string {
+	d := c.tlsDomainCandidate()
+	if d == "" || isLoopbackHost(d) || isIPLiteral(d) {
+		return ""
+	}
+	return d
+}
+
+// isIPLiteral reports whether host is a raw IPv4 or IPv6 address.
+func isIPLiteral(host string) bool {
+	return net.ParseIP(strings.Trim(host, "[]")) != nil
+}
+
+// EffectiveListenAddr returns the HTTPS listen address when TLS is enabled and
+// RATCHET_LISTEN_ADDR was not explicitly set, otherwise the configured address.
+func (c Config) EffectiveListenAddr() string {
+	if c.EffectiveTLSMode() != "off" && !c.ListenAddrExplicit {
+		return ":443"
+	}
+	return c.ListenAddr
+}
+
+// EffectiveHTTPListenAddr returns the HTTP (redirect / ACME HTTP-01) listen
+// address. It defaults to :80 only for ACME HTTP-01 mode, and is empty for
+// acme-dns and files modes so those run cleanly without port 80.
+func (c Config) EffectiveHTTPListenAddr() string {
+	if a := strings.TrimSpace(c.HTTPListenAddr); a != "" {
+		return a
+	}
+	if c.EffectiveTLSMode() == "acme" {
+		return ":80"
+	}
+	return ""
 }
 
 // isLoopbackHost reports whether host is localhost, 127.0.0.1, or [::1].
@@ -463,6 +574,27 @@ func (c Config) Validate() error {
 		return fmt.Errorf("config: unknown RATCHET_AUTH_MODE %q (must be empty, \"proxy\", \"fido\", or \"dev\")", c.AuthMode)
 	}
 
+	switch strings.ToLower(strings.TrimSpace(c.TLSMode)) {
+	case "", "off", "acme-dns", "acme", "files":
+	default:
+		return fmt.Errorf("config: unknown RATCHET_TLS_MODE %q (must be empty, \"off\", \"acme-dns\", \"acme\", or \"files\")", c.TLSMode)
+	}
+
+	switch c.EffectiveTLSMode() {
+	case "acme-dns", "acme":
+		raw := c.tlsDomainCandidate()
+		if raw == "" {
+			return fmt.Errorf("config: RATCHET_TLS_MODE=%s requires RATCHET_TLS_DOMAIN (or RATCHET_PUBLIC_URL/RATCHET_WEBAUTHN_RP_ID with a public hostname)", c.EffectiveTLSMode())
+		}
+		if isLoopbackHost(raw) || isIPLiteral(raw) {
+			return fmt.Errorf("config: RATCHET_TLS_MODE=%s cannot use localhost or IP address %q as the ACME domain", c.EffectiveTLSMode(), raw)
+		}
+	case "files":
+		if strings.TrimSpace(c.TLSCertFile) == "" || strings.TrimSpace(c.TLSKeyFile) == "" {
+			return fmt.Errorf("config: RATCHET_TLS_MODE=files requires RATCHET_TLS_CERT_FILE and RATCHET_TLS_KEY_FILE")
+		}
+	}
+
 	if p := strings.TrimSpace(c.PublicURL); p != "" {
 		u, err := url.Parse(p)
 		if err != nil || u.Host == "" {
@@ -491,6 +623,52 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(c.DevUser) == "" {
 			return fmt.Errorf("config: RATCHET_AUTH_MODE=dev requires RATCHET_DEV_USER")
 		}
+	}
+	return nil
+}
+
+// LoadEnvFile parses a KEY=VALUE file and calls os.Setenv ONLY for keys not
+// already present in the process environment, so explicit environment variables
+// always win over file-provided values. It supports full-line `#` comments, an
+// optional `export ` prefix, and single- or double-quoted values.
+func LoadEnvFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		if len(val) >= 2 {
+			if (val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'') {
+				val = val[1 : len(val)-1]
+			}
+		}
+		if _, exists := os.LookupEnv(key); exists {
+			continue
+		}
+		_ = os.Setenv(key, val)
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("config: parse env file %q: line %d: %w", path, lineNo, err)
 	}
 	return nil
 }

@@ -1,0 +1,655 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/tlsutil"
+)
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, `Usage: ratchet [--env-file PATH] <command> [flags]
+
+Commands:
+  serve                         Run the Ratchet control plane daemon (default)
+  init                          Interactive / scripted setup writing ratchet.env
+  doctor                        Run preflight checks (config, auth, TLS, runtime, FUSE, LLM)
+  tls acme-dns register|check   Register acme-dns credentials or verify DNS CNAME
+  service systemd               Print a hardened systemd service unit (--user for rootless)
+  auth bootstrap|sessions|revoke-all
+                                Manage built-in FIDO2 bootstrap tokens and login sessions
+  ssh-login|ssh-config|ssh-proxy
+                                Pair workstation and tunnel SSH-over-WebSocket into Pods
+  vault-reset                   Reset zero-knowledge Vault configuration
+  help                          Show this help message`)
+}
+
+// stripEnvFileFlag extracts --env-file PATH or --env-file=PATH from args while
+// leaving all other arguments intact (except for `init`, which handles
+// --env-file as its output destination).
+func stripEnvFileFlag(args []string) (rest []string, envFile string) {
+	if len(args) > 0 && args[0] == "init" {
+		return args, ""
+	}
+	rest = make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--env-file" && i+1 < len(args) {
+			envFile = strings.TrimSpace(args[i+1])
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--env-file=") {
+			envFile = strings.TrimSpace(strings.TrimPrefix(a, "--env-file="))
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return rest, envFile
+}
+
+// ---------------------------------------------------------------------------
+// ratchet init
+// ---------------------------------------------------------------------------
+
+type initOptions struct {
+	EnvFile       string
+	DataDir       string
+	Domain        string
+	TLSMode       string
+	ACMEDNSServer string
+	ACMEEmail     string
+	ACMEStaging   bool
+	AuthMode      string
+	OwnerUser     string
+	ListenAddr    string
+	LLMURL        string
+	LLMKey        string
+	LLMModel      string
+	DockerHost    string
+	SkipRegister  bool
+	NonInteract   bool
+	HTTPClient    *http.Client
+}
+
+func runInit(args []string) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	var opt initOptions
+	fs.StringVar(&opt.EnvFile, "env-file", "", "Output env file path (default <data-dir>/ratchet.env)")
+	fs.StringVar(&opt.DataDir, "data-dir", "", "Ratchet data directory (default ~/.local/share/ratchet or /var/lib/ratchet)")
+	fs.StringVar(&opt.Domain, "domain", "", "Public hostname (e.g. ratchet.example.com)")
+	fs.StringVar(&opt.TLSMode, "tls-mode", "acme-dns", "TLS mode: acme-dns, acme, files, or off")
+	fs.StringVar(&opt.ACMEDNSServer, "acme-dns-server", "https://auth.acme-dns.io", "acme-dns API server URL")
+	fs.StringVar(&opt.ACMEEmail, "acme-email", "", "Contact email for Let's Encrypt notifications")
+	fs.BoolVar(&opt.ACMEStaging, "acme-staging", false, "Use Let's Encrypt staging CA")
+	fs.StringVar(&opt.AuthMode, "auth-mode", "fido", "Auth mode: fido or proxy")
+	fs.StringVar(&opt.OwnerUser, "owner-user", "owner", "Default owner username/email for FIDO bootstrap")
+	fs.StringVar(&opt.ListenAddr, "listen-addr", "", "HTTPS/HTTP listen address (default :443 when TLS on, :8080 when off)")
+	fs.StringVar(&opt.LLMURL, "llm-url", "https://api.openai.com/v1", "OpenAI-compatible LLM base URL")
+	fs.StringVar(&opt.LLMKey, "llm-key", "", "LLM API key / bearer token")
+	fs.StringVar(&opt.LLMModel, "llm-model", "gpt-4o", "Default LLM model name")
+	fs.StringVar(&opt.DockerHost, "docker-host", "", "Container runtime socket/host (auto-detected if empty)")
+	fs.BoolVar(&opt.SkipRegister, "skip-register", false, "Skip automatic acme-dns registration")
+	fs.BoolVar(&opt.NonInteract, "non-interactive", false, "Use flags/defaults without interactive prompts")
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if err := executeInit(context.Background(), opt, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet init: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func defaultInitDataDir() string {
+	if os.Geteuid() == 0 {
+		return "/var/lib/ratchet"
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".local", "share", "ratchet")
+	}
+	return "/data"
+}
+
+func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writer) error {
+	if opt.DataDir == "" {
+		opt.DataDir = defaultInitDataDir()
+	}
+
+	if !opt.NonInteract {
+		br := bufio.NewReader(in)
+		ask := func(label, def string) string {
+			if def != "" {
+				fmt.Fprintf(out, "%s [%s]: ", label, def)
+			} else {
+				fmt.Fprintf(out, "%s: ", label)
+			}
+			line, _ := br.ReadString('\n')
+			line = strings.TrimSpace(line)
+			if line == "" {
+				return def
+			}
+			return line
+		}
+		fmt.Fprintln(out, "Ratchet Standalone Single-Binary Setup")
+		fmt.Fprintln(out, "--------------------------------------")
+		opt.DataDir = ask("Data directory", opt.DataDir)
+		opt.AuthMode = strings.ToLower(ask("Auth mode (fido | proxy)", opt.AuthMode))
+		if opt.AuthMode == "fido" {
+			opt.OwnerUser = ask("Owner email/username", opt.OwnerUser)
+		}
+		opt.TLSMode = strings.ToLower(ask("TLS mode (acme-dns | acme | files | off)", opt.TLSMode))
+		if opt.TLSMode != "off" {
+			opt.Domain = strings.ToLower(ask("Public domain (e.g. ratchet.example.com)", opt.Domain))
+		}
+		if opt.TLSMode == "acme-dns" {
+			opt.ACMEDNSServer = ask("acme-dns server URL", opt.ACMEDNSServer)
+		}
+		if opt.TLSMode == "acme" || opt.TLSMode == "acme-dns" {
+			opt.ACMEEmail = ask("Let's Encrypt contact email (optional)", opt.ACMEEmail)
+		}
+		opt.LLMURL = ask("LLM API base URL", opt.LLMURL)
+		opt.LLMKey = ask("LLM API key (optional)", opt.LLMKey)
+		opt.LLMModel = ask("Default LLM model", opt.LLMModel)
+	}
+
+	if opt.EnvFile == "" {
+		opt.EnvFile = filepath.Join(opt.DataDir, "ratchet.env")
+	}
+	if err := os.MkdirAll(filepath.Dir(opt.EnvFile), 0o700); err != nil {
+		return fmt.Errorf("create env dir: %w", err)
+	}
+
+	credsPath := filepath.Join(opt.DataDir, "tls", "acme-dns.json")
+	var cnameLine string
+	if opt.TLSMode == "acme-dns" && opt.Domain != "" && !opt.SkipRegister {
+		if _, err := os.Stat(credsPath); os.IsNotExist(err) {
+			creds, err := tlsutil.RegisterACMEDNS(ctx, opt.HTTPClient, opt.ACMEDNSServer, opt.Domain, nil)
+			if err != nil {
+				return fmt.Errorf("register acme-dns: %w", err)
+			}
+			if err := tlsutil.SaveACMEDNSCredentials(credsPath, creds); err != nil {
+				return fmt.Errorf("save acme-dns credentials: %w", err)
+			}
+			cnameLine = creds.CNAMERecord()
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintln(&b, "# Ratchet standalone configuration generated by `ratchet init`")
+	fmt.Fprintf(&b, "RATCHET_DATA_DIR=%s\n", envQuote(opt.DataDir))
+	fmt.Fprintf(&b, "RATCHET_AUTH_MODE=%s\n", envQuote(opt.AuthMode))
+	if opt.OwnerUser != "" {
+		fmt.Fprintf(&b, "RATCHET_OWNER_USER=%s\n", envQuote(opt.OwnerUser))
+	}
+	fmt.Fprintf(&b, "RATCHET_TLS_MODE=%s\n", envQuote(opt.TLSMode))
+	if opt.Domain != "" {
+		fmt.Fprintf(&b, "RATCHET_TLS_DOMAIN=%s\n", envQuote(opt.Domain))
+		publicURL := "https://" + opt.Domain
+		if opt.ListenAddr != "" {
+			if _, port, err := net.SplitHostPort(opt.ListenAddr); err == nil && port != "" && port != "443" {
+				publicURL += ":" + port
+			}
+		}
+		fmt.Fprintf(&b, "RATCHET_PUBLIC_URL=%s\n", envQuote(publicURL))
+	}
+	if opt.ListenAddr != "" {
+		fmt.Fprintf(&b, "RATCHET_LISTEN_ADDR=%s\n", envQuote(opt.ListenAddr))
+	}
+	if opt.TLSMode == "acme-dns" {
+		fmt.Fprintf(&b, "RATCHET_ACME_DNS_SERVER=%s\n", envQuote(opt.ACMEDNSServer))
+		fmt.Fprintf(&b, "RATCHET_ACME_DNS_CREDENTIALS_FILE=%s\n", envQuote(credsPath))
+	}
+	if opt.ACMEEmail != "" {
+		fmt.Fprintf(&b, "RATCHET_ACME_EMAIL=%s\n", envQuote(opt.ACMEEmail))
+	}
+	if opt.ACMEStaging {
+		fmt.Fprintln(&b, "RATCHET_ACME_STAGING=true")
+	}
+	if opt.DockerHost != "" {
+		fmt.Fprintf(&b, "RATCHET_DOCKER_HOST=%s\n", envQuote(opt.DockerHost))
+	}
+	if opt.LLMURL != "" {
+		fmt.Fprintf(&b, "RATCHET_LLM_BASE_URL=%s\n", envQuote(opt.LLMURL))
+	}
+	if opt.LLMKey != "" {
+		fmt.Fprintf(&b, "RATCHET_LLM_API_KEY=%s\n", envQuote(opt.LLMKey))
+	}
+	if opt.LLMModel != "" {
+		fmt.Fprintf(&b, "RATCHET_LLM_DEFAULT_MODEL=%s\n", envQuote(opt.LLMModel))
+	}
+
+	tmp := opt.EnvFile + ".tmp"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+		return fmt.Errorf("write %q: %w", tmp, err)
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, opt.EnvFile); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("rename %q: %w", opt.EnvFile, err)
+	}
+
+	fmt.Fprintf(out, "\nWrote configuration to %s (mode 0600).\n", opt.EnvFile)
+	if cnameLine != "" {
+		fmt.Fprintln(out, "\nAdd this DNS CNAME record once so Let's Encrypt can validate via acme-dns:")
+		fmt.Fprintf(out, "  %s\n", cnameLine)
+		fmt.Fprintf(out, "\nVerify propagation with:\n  ratchet --env-file %s tls acme-dns check\n", opt.EnvFile)
+	}
+	fmt.Fprintln(out, "\nNext steps:")
+	fmt.Fprintf(out, "  1. ratchet --env-file %s doctor\n", opt.EnvFile)
+	fmt.Fprintf(out, "  2. ratchet service systemd --env-file %s --data-dir %s\n", opt.EnvFile, opt.DataDir)
+	fmt.Fprintf(out, "  3. ratchet --env-file %s serve\n", opt.EnvFile)
+	return nil
+}
+
+func envQuote(v string) string {
+	if strings.ContainsAny(v, " \t#\"'") {
+		return `"` + strings.ReplaceAll(v, `"`, `\"`) + `"`
+	}
+	return v
+}
+
+// ---------------------------------------------------------------------------
+// ratchet tls acme-dns <register|check>
+// ---------------------------------------------------------------------------
+
+func runTLS(args []string) int {
+	if len(args) < 2 || args[0] != "acme-dns" {
+		fmt.Fprintln(os.Stderr, "usage: ratchet tls acme-dns <register|check> [flags]")
+		return 2
+	}
+	switch args[1] {
+	case "register":
+		return runTLSAcmeDNSRegister(args[2:])
+	case "check":
+		return runTLSAcmeDNSCheck(args[2:])
+	default:
+		fmt.Fprintf(os.Stderr, "ratchet tls acme-dns: unknown subcommand %q\n", args[1])
+		return 2
+	}
+}
+
+func runTLSAcmeDNSRegister(args []string) int {
+	cfg := config.FromEnv()
+	fs := flag.NewFlagSet("tls acme-dns register", flag.ContinueOnError)
+	server := fs.String("server", cfg.ACMEDNSServer, "acme-dns API server URL")
+	domain := fs.String("domain", cfg.EffectiveTLSDomain(), "Domain to obtain TLS certificate for")
+	outPath := fs.String("out", cfg.ACMEDNSCredentialsFile, "Output JSON credentials path")
+	allowFrom := fs.String("allow-from", "", "Optional comma-separated CIDR allowlist for acme-dns /update")
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	var cidrs []string
+	for _, p := range strings.Split(*allowFrom, ",") {
+		if s := strings.TrimSpace(p); s != "" {
+			cidrs = append(cidrs, s)
+		}
+	}
+	creds, err := tlsutil.RegisterACMEDNS(context.Background(), nil, *server, *domain, cidrs)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet tls acme-dns register: %v\n", err)
+		return 1
+	}
+	if err := tlsutil.SaveACMEDNSCredentials(*outPath, creds); err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet tls acme-dns register: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Saved acme-dns credentials to %s (0600).\n", *outPath)
+	fmt.Println("Add this CNAME record to your DNS zone:")
+	fmt.Printf("  %s\n", creds.CNAMERecord())
+	return 0
+}
+
+func runTLSAcmeDNSCheck(args []string) int {
+	cfg := config.FromEnv()
+	fs := flag.NewFlagSet("tls acme-dns check", flag.ContinueOnError)
+	domain := fs.String("domain", cfg.EffectiveTLSDomain(), "Domain to verify")
+	file := fs.String("file", cfg.ACMEDNSCredentialsFile, "acme-dns credentials JSON path")
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	creds, err := tlsutil.LoadACMEDNSCredentials(*file)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ratchet tls acme-dns check: %v\n", err)
+		return 1
+	}
+	dom := strings.TrimSpace(*domain)
+	if dom == "" {
+		dom = creds.Domain
+	}
+	actual, ok, err := tlsutil.CheckACMEDNSCNAME(context.Background(), nil, dom, creds.FullDomain)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "FAIL: lookup _acme-challenge.%s: %v\nExpected: %s\n", dom, err, creds.CNAMERecord())
+		return 1
+	}
+	if !ok {
+		fmt.Fprintf(os.Stderr, "FAIL: _acme-challenge.%s points to %q, expected %q\n", dom, actual, creds.FullDomain)
+		return 1
+	}
+	fmt.Printf("PASS: _acme-challenge.%s -> %s\n", dom, actual)
+	return 0
+}
+
+// ---------------------------------------------------------------------------
+// ratchet service systemd
+// ---------------------------------------------------------------------------
+
+func runService(args []string) int {
+	if len(args) == 0 || args[0] != "systemd" {
+		fmt.Fprintln(os.Stderr, "usage: ratchet service systemd [--user] [--bin PATH] [--env-file PATH] [--data-dir PATH]")
+		return 2
+	}
+	cfg := config.FromEnv()
+	fs := flag.NewFlagSet("service systemd", flag.ContinueOnError)
+	userUnit := fs.Bool("user", false, "Generate a rootless systemd --user unit (ideal for rootless Podman)")
+	binPath := fs.String("bin", "/usr/local/bin/ratchet", "Path to ratchet binary")
+	envFile := fs.String("env-file", filepath.Join(cfg.DataDir, "ratchet.env"), "Path to ratchet.env file")
+	dataDir := fs.String("data-dir", cfg.DataDir, "Path to Ratchet data directory")
+	serviceUser := fs.String("service-user", "ratchet", "System user for system-wide systemd unit")
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	fmt.Print(renderSystemdUnit(*userUnit, *binPath, *envFile, *dataDir, *serviceUser))
+	return 0
+}
+
+func renderSystemdUnit(userUnit bool, binPath, envFile, dataDir, serviceUser string) string {
+	if userUnit {
+		return fmt.Sprintf(`# Rootless user service (~/.config/systemd/user/ratchet.service)
+# Enable with:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ratchet.service
+#   loginctl enable-linger "$USER"
+# Tip: to bind :443 without root, either run on :8443 or set:
+#   sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
+
+[Unit]
+Description=Ratchet Control Plane (rootless)
+After=network-online.target podman.socket
+Wants=network-online.target podman.socket
+
+[Service]
+Type=simple
+EnvironmentFile=%s
+ExecStart=%s serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+`, envFile, binPath)
+	}
+	return fmt.Sprintf(`# System service (/etc/systemd/system/ratchet.service)
+# Enable with:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now ratchet.service
+
+[Unit]
+Description=Ratchet Control Plane
+After=network-online.target docker.service podman.socket
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=%s
+Group=%s
+EnvironmentFile=%s
+ExecStart=%s serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%s
+
+[Install]
+WantedBy=multi-user.target
+`, serviceUser, serviceUser, envFile, binPath, dataDir)
+}
+
+// ---------------------------------------------------------------------------
+// ratchet doctor
+// ---------------------------------------------------------------------------
+
+type doctorCheck struct {
+	Name   string
+	Status string // PASS, WARN, FAIL
+	Detail string
+}
+
+type doctorDeps struct {
+	Resolver   tlsutil.CNAMEResolver
+	HTTPClient *http.Client
+	FusePath   string
+}
+
+func runDoctor(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg := config.FromEnv()
+	checks := runDoctorChecks(context.Background(), cfg, doctorDeps{})
+	failed := false
+	for _, c := range checks {
+		fmt.Printf("[%s] %-22s %s\n", c.Status, c.Name, c.Detail)
+		if c.Status == "FAIL" {
+			failed = true
+		}
+	}
+	if failed {
+		return 1
+	}
+	return 0
+}
+
+func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []doctorCheck {
+	var checks []doctorCheck
+	add := func(name, status, detail string) {
+		checks = append(checks, doctorCheck{Name: name, Status: status, Detail: detail})
+	}
+
+	// 1. Config validation
+	if err := cfg.Validate(); err != nil {
+		add("config", "FAIL", err.Error())
+	} else {
+		add("config", "PASS", fmt.Sprintf("auth=%s tls=%s listen=%s", cfg.EffectiveAuthMode(), cfg.EffectiveTLSMode(), cfg.EffectiveListenAddr()))
+	}
+
+	// 2. Data dir writability
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		add("data-dir", "FAIL", fmt.Sprintf("cannot create %q: %v", cfg.DataDir, err))
+	} else {
+		probe := filepath.Join(cfg.DataDir, ".doctor-write-probe")
+		if err := os.WriteFile(probe, []byte("ok"), 0o600); err != nil {
+			add("data-dir", "FAIL", fmt.Sprintf("%q not writable: %v", cfg.DataDir, err))
+		} else {
+			_ = os.Remove(probe)
+			add("data-dir", "PASS", fmt.Sprintf("%s writable", cfg.DataDir))
+		}
+	}
+
+	// 3. Auth mode & enrolled FIDO keys
+	if cfg.EffectiveAuthMode() == "fido" {
+		st, err := store.Open(cfg.DBPath)
+		if err != nil {
+			add("fido-auth", "FAIL", fmt.Sprintf("open db %q: %v", cfg.DBPath, err))
+		} else {
+			n, cerr := st.CountLoginCredentials(ctx)
+			_ = st.Close()
+			if cerr != nil {
+				add("fido-auth", "FAIL", cerr.Error())
+			} else if n == 0 {
+				add("fido-auth", "WARN", "0 login passkeys enrolled (run `ratchet auth bootstrap` or start daemon for one-time URL)")
+			} else {
+				add("fido-auth", "PASS", fmt.Sprintf("%d login passkey(s) enrolled (rp_id=%s)", n, cfg.EffectiveRPID()))
+			}
+		}
+	} else {
+		add("auth", "PASS", fmt.Sprintf("mode=%s", cfg.EffectiveAuthMode()))
+	}
+
+	// 4. TLS readiness
+	switch cfg.EffectiveTLSMode() {
+	case "off":
+		add("tls", "PASS", "disabled (plain HTTP)")
+	case "acme-dns":
+		creds, err := tlsutil.LoadACMEDNSCredentials(cfg.ACMEDNSCredentialsFile)
+		if err != nil {
+			add("tls-acme-dns", "FAIL", fmt.Sprintf("missing/invalid %s (%v) — run `ratchet tls acme-dns register`", cfg.ACMEDNSCredentialsFile, err))
+		} else {
+			dom := cfg.EffectiveTLSDomain()
+			if dom == "" {
+				dom = creds.Domain
+			}
+			actual, ok, cerr := tlsutil.CheckACMEDNSCNAME(ctx, deps.Resolver, dom, creds.FullDomain)
+			if cerr != nil {
+				add("tls-acme-dns", "WARN", fmt.Sprintf("credentials OK; CNAME lookup _acme-challenge.%s failed (%v); expected %s", dom, cerr, creds.CNAMERecord()))
+			} else if !ok {
+				add("tls-acme-dns", "FAIL", fmt.Sprintf("_acme-challenge.%s CNAME=%q, expected %q", dom, actual, creds.FullDomain))
+			} else {
+				add("tls-acme-dns", "PASS", fmt.Sprintf("_acme-challenge.%s -> %s", dom, actual))
+			}
+		}
+	case "acme":
+		dom := cfg.EffectiveTLSDomain()
+		if dom == "" {
+			add("tls-acme", "FAIL", "no public domain configured")
+		} else {
+			add("tls-acme", "PASS", fmt.Sprintf("domain=%s http=%s staging=%v", dom, cfg.EffectiveHTTPListenAddr(), cfg.ACMEStaging))
+		}
+	case "files":
+		rel, err := tlsutil.NewFileCertReloader(cfg.TLSCertFile, cfg.TLSKeyFile)
+		if err != nil {
+			add("tls-files", "FAIL", err.Error())
+		} else if exp, eerr := rel.CertExpiry(); eerr == nil {
+			days := int(time.Until(exp).Hours() / 24)
+			if time.Now().After(exp) {
+				add("tls-files", "FAIL", fmt.Sprintf("certificate EXPIRED at %s", exp.Format(time.RFC3339)))
+			} else if days < 14 {
+				add("tls-files", "WARN", fmt.Sprintf("certificate expires in %d day(s) (%s)", days, exp.Format(time.RFC3339)))
+			} else {
+				add("tls-files", "PASS", fmt.Sprintf("valid, expires in %d day(s) (%s)", days, exp.Format(time.RFC3339)))
+			}
+		} else {
+			add("tls-files", "PASS", "certificate and key loaded")
+		}
+	}
+
+	// 5. Container runtime socket reachability
+	if err := pingContainerRuntime(ctx, cfg.DockerHost); err != nil {
+		add("container-runtime", "WARN", fmt.Sprintf("%s unreachable: %v", cfg.DockerHost, err))
+	} else {
+		add("container-runtime", "PASS", fmt.Sprintf("%s reachable", cfg.DockerHost))
+	}
+
+	// 6. /dev/fuse availability (for encrypted Pods)
+	fusePath := deps.FusePath
+	if fusePath == "" {
+		fusePath = "/dev/fuse"
+	}
+	if _, err := os.Stat(fusePath); err != nil {
+		add("fuse", "WARN", fmt.Sprintf("%s unavailable (encrypted Pods require FUSE)", fusePath))
+	} else {
+		add("fuse", "PASS", fmt.Sprintf("%s present", fusePath))
+	}
+
+	// 7. LLM endpoint reachability (best-effort)
+	if strings.TrimSpace(cfg.LLMBaseURL) == "" {
+		add("llm", "WARN", "RATCHET_LLM_BASE_URL not configured")
+	} else {
+		httpc := deps.HTTPClient
+		if httpc == nil {
+			httpc = &http.Client{Timeout: 3 * time.Second}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cfg.LLMBaseURL, "/")+"/models", nil)
+		if err == nil {
+			if cfg.LLMAPIKey != "" {
+				req.Header.Set("Authorization", "Bearer "+cfg.LLMAPIKey)
+			}
+			resp, derr := httpc.Do(req)
+			if derr != nil {
+				add("llm", "WARN", fmt.Sprintf("%s unreachable: %v", cfg.LLMBaseURL, derr))
+			} else {
+				_ = resp.Body.Close()
+				add("llm", "PASS", fmt.Sprintf("%s responded HTTP %d", cfg.LLMBaseURL, resp.StatusCode))
+			}
+		}
+	}
+
+	return checks
+}
+
+func pingContainerRuntime(ctx context.Context, host string) error {
+	host = strings.TrimSpace(host)
+	if strings.HasPrefix(host, "unix://") {
+		sockPath := strings.TrimPrefix(host, "unix://")
+		c := &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(dctx, "unix", sockPath)
+				},
+			},
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/_ping", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		return nil
+	}
+	if strings.HasPrefix(host, "tcp://") || strings.HasPrefix(host, "http://") || strings.HasPrefix(host, "https://") {
+		u := host
+		if strings.HasPrefix(u, "tcp://") {
+			u = "http://" + strings.TrimPrefix(u, "tcp://")
+		}
+		c := &http.Client{Timeout: 3 * time.Second}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(u, "/")+"/_ping", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		return nil
+	}
+	return fmt.Errorf("unsupported ping scheme for %q", host)
+}
