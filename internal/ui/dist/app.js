@@ -4323,18 +4323,18 @@ function renderTurnHeaderAndDrawers(cfg) {
       statusRow = `<button type="button" class="turn-live-status running" data-action="toggle-activity" data-key="${escAttr(actKey)}" title="Click to inspect tool steps"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(runningEntry.toolName) + " " + runningEntry.summary)}</span></button>`;
     } else if (cfg.botState === "running_tool" && cfg.currentActivity) {
       statusRow = `<div class="turn-live-status running"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(cfg.currentActivity) + " " + cfg.currentActivity)}</span></div>`;
-    } else {
-      const label = cfg.botState === "compacting" ? "Compacting context…" : "Thinking…";
-      const meta = count > 0 ? `<span class="turn-live-meta">· ${count} step${count === 1 ? "" : "s"} run</span>` : "";
-      statusRow = hasThought
-        ? `<button type="button" class="turn-live-status thinking" data-action="toggle-thought" data-key="${escAttr(thoughtKey)}" title="Click to expand full thoughts"><span class="turn-live-dot"></span><span class="turn-live-verb">${esc(label)}</span>${meta}</button>`
-        : `<div class="turn-live-status thinking"><span class="turn-live-dot"></span><span class="turn-live-verb">${esc(label)}</span>${meta}</div>`;
     }
-    liveBox = `
+    // While the bot is only thinking (or compacting), the turn bar's chip
+    // already says so; the box then carries just the live thought text and is
+    // omitted until there is some. The first reasoning delta re-renders the
+    // timeline (see #stream-thought-chip), which brings the box in.
+    if (statusRow || hasThought) {
+      liveBox = `
       <div class="turn-live-box" id="turn-live-box">
         ${statusRow}
         <div class="turn-live-thought mono" id="stream-thought-live" data-prior-thoughts="${escAttr(priorThoughtText)}" ${hasThought ? "" : "hidden"}>${esc(thoughtText)}</div>
       </div>`;
+    }
   }
 
   return `${bar}${drawers}${failures}${liveBox}`;
