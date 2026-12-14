@@ -994,6 +994,12 @@ func (m *SandboxManager) ReadFileBytes(ctx context.Context, pod model.Pod, path 
 		return nil, err
 	}
 	if code != 0 {
+		// `test -f` exits 1 silently when the path is missing or not a regular
+		// file. Report that as "not found" so HTTP callers answer 404 instead
+		// of logging a server error for a stale image link.
+		if code == 1 && strings.TrimSpace(string(stderr)) == "" {
+			return nil, fmt.Errorf("sandbox: file not found: %s", path)
+		}
 		return nil, fmt.Errorf("sandbox: read %s failed (exit %d): %s", path, code, string(stderr))
 	}
 	data := stdout // raw bytes, preserved 1:1 (no whitespace/newline trimming)
