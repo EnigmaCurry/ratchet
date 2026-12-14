@@ -428,6 +428,7 @@ func TestEndToEndFullStack(t *testing.T) {
 		if err := eng.Start(ctx); err != nil {
 			t.Fatalf("eng.Start: %v", err)
 		}
+		cfg.AuthMode = "proxy"
 		hs := httptest.NewServer(server.New(server.Deps{
 			Cfg:             cfg,
 			Store:           st,

@@ -12,11 +12,12 @@ func TestEffectiveAuthMode(t *testing.T) {
 		in   string
 		want string
 	}{
-		{"", "proxy"},
+		{"", "fido"},
 		{"proxy", "proxy"},
 		{"fido", "fido"},
 		{"dev", "dev"},
 		{"FIDO", "fido"},
+		{" PROXY ", "proxy"},
 		{" Dev ", "dev"},
 	}
 	for _, tc := range cases {
@@ -29,8 +30,8 @@ func TestEffectiveAuthMode(t *testing.T) {
 
 func TestTrustProxyHeaders(t *testing.T) {
 	empty := config.Config{AuthMode: ""}
-	if !empty.TrustProxyHeaders() {
-		t.Fatal("empty auth mode should trust proxy headers")
+	if empty.TrustProxyHeaders() {
+		t.Fatal("empty auth mode (default fido) must not trust proxy headers")
 	}
 	proxy := config.Config{AuthMode: "proxy"}
 	if !proxy.TrustProxyHeaders() {

@@ -33,11 +33,11 @@ func TestResolveContainerHostAndRuntimeValidation(t *testing.T) {
 	}
 
 	// Unknown RATCHET_CONTAINER_RUNTIME rejected by Validate().
-	if err := (Config{ContainerRuntime: "lxc"}).Validate(); err == nil {
+	if err := (Config{ContainerRuntime: "lxc", ListenAddr: "127.0.0.1:8080"}).Validate(); err == nil {
 		t.Fatalf("expected error for unknown ContainerRuntime")
 	}
 	for _, okMode := range []string{"", "auto", "docker", "podman"} {
-		if err := (Config{ContainerRuntime: okMode}).Validate(); err != nil {
+		if err := (Config{ContainerRuntime: okMode, ListenAddr: "127.0.0.1:8080"}).Validate(); err != nil {
 			t.Fatalf("Validate(ContainerRuntime=%q) unexpected err: %v", okMode, err)
 		}
 	}

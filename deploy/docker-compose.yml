@@ -95,7 +95,10 @@ services:
       RATCHET_SEARXNG_URL: "${RATCHET_SEARXNG_URL:-}"
       RATCHET_SEARXNG_AUTH_HEADER: "${RATCHET_SEARXNG_AUTH_HEADER:-}"
 
-      # Auth: identity header forwarded by Traefik oauth2-proxy (forward-auth@docker)
+      # Auth: proxy mode explicitly trusts identity headers forwarded by Traefik oauth2-proxy (forward-auth@docker).
+      # Standalone bare-binary Ratchet defaults to RATCHET_AUTH_MODE=fido (never trusting forwarded headers).
+      RATCHET_AUTH_MODE: "${RATCHET_AUTH_MODE:-proxy}"
+      RATCHET_TLS_MODE: "${RATCHET_TLS_MODE:-off}"
       RATCHET_AUTH_USER_HEADER: "${RATCHET_AUTH_USER_HEADER:-X-Auth-Request-Email}"
       RATCHET_MAX_BOT_HOPS: "${RATCHET_MAX_BOT_HOPS:-12}"
 

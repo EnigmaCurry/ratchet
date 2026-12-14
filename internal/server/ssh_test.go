@@ -49,6 +49,7 @@ func newSSHTestEnv(t *testing.T) *sshTestEnv {
 	}
 	t.Cleanup(func() { st.Close() })
 	cfg := config.Config{
+		AuthMode:         "proxy",
 		AuthUserHeader:   "X-Forwarded-User",
 		DefaultIdleReapS: 120,
 		DataDir:          tmp,

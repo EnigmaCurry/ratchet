@@ -499,7 +499,8 @@ func TestAuthStatusProxyModeAndSecurityHeaders(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer st.Close()
-	cfg := config.Config{AuthMode: "", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	// Explicit proxy mode: /api/auth/status reports auth_mode=proxy and security headers apply.
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -516,6 +517,25 @@ func TestAuthStatusProxyModeAndSecurityHeaders(t *testing.T) {
 	decodeJSONBody(t, rr, &status)
 	if status["auth_mode"] != "proxy" || status["initialized"] != true {
 		t.Fatalf("status = %+v", status)
+	}
+
+	// Default (unset AuthMode) is secure-by-default "fido" (never trusts X-Forwarded-*).
+	defaultSrv := server.New(server.Deps{
+		Cfg:             config.Config{ListenAddr: "127.0.0.1:8080"},
+		Store:           st,
+		AuthMiddleware:  auth.SessionMiddleware(auth.SessionMiddlewareOptions{LookupSession: st.GetAuthSessionByTokenHash, TouchSession: st.TouchAuthSession}),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	rrDef := doFidoJSON(t, defaultSrv, http.MethodGet, "/api/auth/status", nil, nil, nil)
+	var defStatus map[string]any
+	decodeJSONBody(t, rrDef, &defStatus)
+	if defStatus["auth_mode"] != "fido" {
+		t.Fatalf("default auth_mode = %+v, want fido", defStatus)
+	}
+	rrSpoof := doFidoJSON(t, defaultSrv, http.MethodGet, "/api/me", nil, map[string]string{"X-Forwarded-User": "admin@evil.example"}, nil)
+	if rrSpoof.Code != http.StatusUnauthorized {
+		t.Fatalf("default fido server accepted spoofed X-Forwarded-User: code=%d", rrSpoof.Code)
 	}
 
 	// Security headers are applied globally.

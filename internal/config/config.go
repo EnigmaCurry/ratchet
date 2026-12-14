@@ -36,10 +36,10 @@ type Config struct {
 	TLSKeyFile             string
 	TLSStorageDir          string
 
-	// Auth (oauth2-proxy ForwardAuth via Traefik) & Zero-Knowledge Pod Vault
+	// Auth (default: built-in single-owner FIDO2/WebAuthn; set RATCHET_AUTH_MODE=proxy for Traefik/oauth2-proxy) & Zero-Knowledge Pod Vault
 	AuthUserHeader   string
 	DevUser          string
-	AuthMode         string // "" (proxy), "proxy", "fido", "dev"
+	AuthMode         string // "" (fido), "fido", "proxy", "dev"
 	PublicURL        string // canonical internet-facing origin (https://...)
 	OwnerUser        string // default owner for built-in FIDO2 single-owner login
 	SessionTTLS      int    // FIDO2 login session lifetime (seconds)
@@ -104,7 +104,7 @@ type Config struct {
 // FromEnv loads configuration from environment variables with sensible defaults.
 func FromEnv() Config {
 	dataDir := envStr("RATCHET_DATA_DIR", "/data")
-	listenAddr := envStr("RATCHET_LISTEN_ADDR", ":8080")
+	listenAddr := envStr("RATCHET_LISTEN_ADDR", "127.0.0.1:8080")
 	listenAddrExplicit := strings.TrimSpace(os.Getenv("RATCHET_LISTEN_ADDR")) != ""
 	tlsMode := strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_TLS_MODE")))
 	containerRuntime := strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_CONTAINER_RUNTIME")))
@@ -395,17 +395,19 @@ func sessionTTLS() int {
 	return n
 }
 
-// EffectiveAuthMode resolves the active authentication strategy. The empty
-// string (historical default) maps to "proxy" so existing deployments keep the
-// exact oauth2-proxy behavior.
+// EffectiveAuthMode resolves the active authentication strategy. Unset
+// defaults to "fido" (secure-by-default bare-binary mode: never trusts
+// forwarded identity/host/IP headers or RATCHET_DEV_USER). Reverse-proxy
+// deployments (e.g. Traefik + oauth2-proxy) must explicitly set
+// RATCHET_AUTH_MODE=proxy.
 func (c Config) EffectiveAuthMode() string {
 	switch strings.ToLower(strings.TrimSpace(c.AuthMode)) {
-	case "fido":
-		return "fido"
+	case "proxy":
+		return "proxy"
 	case "dev":
 		return "dev"
 	default:
-		return "proxy"
+		return "fido"
 	}
 }
 

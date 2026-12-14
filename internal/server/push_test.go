@@ -40,6 +40,9 @@ func newPushStore(t *testing.T) *store.SQLiteStore {
 
 func newPushServer(t *testing.T, cfg config.Config, st *store.SQLiteStore, hub *actor.EventHub, pn model.PushNotifier) *server.Server {
 	t.Helper()
+	if cfg.AuthMode == "" {
+		cfg.AuthMode = "proxy"
+	}
 	fa := &fakeActor{st: st}
 	return server.New(server.Deps{
 		Cfg:             cfg,
@@ -500,6 +503,7 @@ func TestPushDeviceTTS(t *testing.T) {
 	}
 
 	// Configured server with fake TTS engine.
+	cfg.AuthMode = "proxy"
 	ft := &fakeTTS{enabled: true, defaultVoice: "Harper", pcm: []byte{1, 2, 3, 4, 5, 6}}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
