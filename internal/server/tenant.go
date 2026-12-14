@@ -138,9 +138,13 @@ func (s *Server) requireBotAccess(w http.ResponseWriter, r *http.Request, botID 
 		s.writeStoreError(w, err)
 		return model.Bot{}, model.Pod{}, model.User{}, false
 	}
-	if !allowed && strings.TrimSpace(pod.OwnerUserID) != "" {
-		writeError(w, http.StatusNotFound, "not found")
-		return model.Bot{}, model.Pod{}, model.User{}, false
+	if !allowed {
+		// A legacy Pod with no owner is reachable only by active admins, never
+		// by every tenant; everything else stays 404 to prevent probing.
+		if strings.TrimSpace(pod.OwnerUserID) != "" || !u.IsAdmin() {
+			writeError(w, http.StatusNotFound, "not found")
+			return model.Bot{}, model.Pod{}, model.User{}, false
+		}
 	}
 	return bot, pod, u, true
 }
@@ -166,9 +170,13 @@ func (s *Server) requireWebhookAccess(w http.ResponseWriter, r *http.Request, we
 		s.writeStoreError(w, err)
 		return model.Webhook{}, model.Pod{}, model.User{}, false
 	}
-	if !allowed && strings.TrimSpace(pod.OwnerUserID) != "" {
-		writeError(w, http.StatusNotFound, "not found")
-		return model.Webhook{}, model.Pod{}, model.User{}, false
+	if !allowed {
+		// A legacy Pod with no owner is reachable only by active admins, never
+		// by every tenant; everything else stays 404 to prevent probing.
+		if strings.TrimSpace(pod.OwnerUserID) != "" || !u.IsAdmin() {
+			writeError(w, http.StatusNotFound, "not found")
+			return model.Webhook{}, model.Pod{}, model.User{}, false
+		}
 	}
 	return wh, pod, u, true
 }

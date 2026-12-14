@@ -6402,3 +6402,79 @@ func TestListBotSpeech(t *testing.T) {
 		t.Fatalf("locked encrypted speech = %d, want 423: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestUnownedPodBotAndWebhookAdminOnly(t *testing.T) {
+	srv, st, _ := newMultiTenantFidoServer(t)
+	_, adminCookies := bootstrapAdmin(t, srv, st, "ryan", newFidoKey(t))
+	_, userCookies := registerWithToken(t, srv, mintToken(t, st, "invite", "", "user"), "bob", "Key", newFidoKey(t))
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "legacy", DisplayName: "legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod.OwnerUserID != "" {
+		t.Fatalf("fixture pod has owner %q", pod.OwnerUserID)
+	}
+	bot, err := st.CreateBot(context.Background(), model.Bot{PodID: pod.ID, Name: "legacybot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, err := st.CreateWebhook(context.Background(), model.Webhook{Slug: "legacy-wh", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := map[string]string{"Origin": fidoOrigin}
+
+	// A non-admin tenant user must not reach a legacy owner-less Pod's bot or
+	// webhook: both resolve through the Pod and must return 404 (no probing).
+	if rr := doFidoJSON(t, srv, http.MethodGet, "/api/bots/"+bot.ID, nil, nil, userCookies); rr.Code != http.StatusNotFound {
+		t.Fatalf("non-admin GET bot on unowned pod code=%d, want 404", rr.Code)
+	}
+	if rr := doFidoJSON(t, srv, http.MethodPut, "/api/webhooks/"+wh.ID, map[string]any{"enabled": true}, origin, userCookies); rr.Code != http.StatusNotFound {
+		t.Fatalf("non-admin PUT webhook on unowned pod code=%d, want 404", rr.Code)
+	}
+
+	// An active admin can still reach both.
+	if rr := doFidoJSON(t, srv, http.MethodGet, "/api/bots/"+bot.ID, nil, nil, adminCookies); rr.Code != http.StatusOK {
+		t.Fatalf("admin GET bot on unowned pod code=%d, want 200", rr.Code)
+	}
+	if rr := doFidoJSON(t, srv, http.MethodPut, "/api/webhooks/"+wh.ID, map[string]any{"enabled": true}, origin, adminCookies); rr.Code != http.StatusOK {
+		t.Fatalf("admin PUT webhook on unowned pod code=%d, want 200", rr.Code)
+	}
+}
+
+func TestUnownedPodExplicitMemberHasNormalAccess(t *testing.T) {
+	srv, st, _ := newMultiTenantFidoServer(t)
+	_, _ = bootstrapAdmin(t, srv, st, "ryan", newFidoKey(t))
+	bobID, bobCookies := registerWithToken(t, srv, mintToken(t, st, "invite", "", "user"), "bob", "Key", newFidoKey(t))
+
+	pod, err := st.CreatePod(context.Background(), model.Pod{Slug: "legacy", DisplayName: "legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := st.CreateBot(context.Background(), model.Bot{PodID: pod.ID, Name: "legacybot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, err := st.CreateWebhook(context.Background(), model.Webhook{Slug: "legacy-wh", PodID: pod.ID, TargetBotID: bot.ID, SecretMode: "bearer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := map[string]string{"Origin": fidoOrigin}
+
+	// Before membership bob is a stranger to the unowned Pod and gets 404.
+	if rr := doFidoJSON(t, srv, http.MethodGet, "/api/bots/"+bot.ID, nil, nil, bobCookies); rr.Code != http.StatusNotFound {
+		t.Fatalf("non-member GET bot code=%d, want 404", rr.Code)
+	}
+
+	// An explicit pod member keeps normal access even though the Pod has no owner.
+	if err := st.SetPodMember(context.Background(), pod.ID, bobID, model.PodRoleEditor); err != nil {
+		t.Fatal(err)
+	}
+	if rr := doFidoJSON(t, srv, http.MethodGet, "/api/bots/"+bot.ID, nil, nil, bobCookies); rr.Code != http.StatusOK {
+		t.Fatalf("member GET bot code=%d, want 200", rr.Code)
+	}
+	if rr := doFidoJSON(t, srv, http.MethodPut, "/api/webhooks/"+wh.ID, map[string]any{"enabled": true}, origin, bobCookies); rr.Code != http.StatusOK {
+		t.Fatalf("member PUT webhook code=%d, want 200", rr.Code)
+	}
+}
