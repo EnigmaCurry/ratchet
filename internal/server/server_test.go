@@ -4654,6 +4654,32 @@ func TestSpeakBotMessageShortFastPath(t *testing.T) {
 	if got, _ := url.PathUnescape(rec.Header().Get("X-TTS-Summary")); got != "All tests passed." {
 		t.Fatalf("X-TTS-Summary = %q, want %q", got, "All tests passed.")
 	}
+
+	// Multi-line bold / multi-sentence joke also takes the verbatim fast path
+	// with 0 LLM calls and preserves the full punchline.
+	jokeMsg, err := st.AppendMessage(ctx, model.Message{
+		BotID:   bot.ID,
+		PodID:   pod.ID,
+		Role:    "assistant",
+		Content: "Knock, knock!\nWho's there?\nLettuce.\nLettuce who?\n**Lettuce in, it's cold out here!**",
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage joke: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/bots/"+bot.ID+"/messages/"+fmt.Sprint(jokeMsg.Seq)+"/speech", nil)
+	req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("joke speech expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if llm.CallCount() != 0 {
+		t.Fatalf("joke LLM calls = %d, want 0 (fast path)", llm.CallCount())
+	}
+	wantJoke := "Knock, knock! Who's there? Lettuce. Lettuce who? Lettuce in, it's cold out here!"
+	if got, _ := url.PathUnescape(rec.Header().Get("X-TTS-Summary")); got != wantJoke {
+		t.Fatalf("joke X-TTS-Summary = %q, want %q", got, wantJoke)
+	}
 }
 
 func TestSpeakBotMessageLockedPodReturns423(t *testing.T) {

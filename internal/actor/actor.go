@@ -258,6 +258,36 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		var contentSB, reasoningSB strings.Builder
 		var rawStreamed bool
 		var voiceFilter *voiceTagStreamFilter
+		var pendingVoice string
+		var iterSpokenEmitted bool
+		var iterEffectiveSpoken string
+
+		emitSpokenCue := func(spoken string) {
+			spoken = strings.TrimSpace(spoken)
+			if spoken == "" {
+				return
+			}
+			if !ttsActive || e.isPodLocked(pod) || turnCtx.Err() != nil {
+				return
+			}
+			if len(allSpoken) >= 3 || iterSpokenEmitted {
+				return
+			}
+			for _, prev := range allSpoken {
+				if isRedundantFollowupSpeech(prev, spoken) {
+					return
+				}
+			}
+			phase := "opening"
+			if len(allSpoken) > 0 {
+				phase = "followup"
+			}
+			iterSpokenEmitted = true
+			iterEffectiveSpoken = spoken
+			allSpoken = append(allSpoken, spoken)
+			e.emitTTSSpeak(ctx, pod, bot, spoken, currentVoice, phase, 0)
+		}
+
 		emitVisible := func(s string) {
 			if s == "" {
 				return
@@ -273,6 +303,15 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			}
 			e.liveMu.Unlock()
 			e.publish(model.SSEEvent{Type: "token_delta", PodID: pod.ID, BotID: bot.ID, Payload: tokenDeltaPayload{Delta: s, Seq: seq}})
+			// Release a held opening <voice> cue immediately once visible output
+			// crosses the short-plain boundary (e.g. heading, code fence, list,
+			// table, inline code, URL, path, or >320 runes) so TTS starts while
+			// the rest of a long/formatted reply streams.
+			if pendingVoice != "" && strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenText(contentSB.String()) {
+				cue := pendingVoice
+				pendingVoice = ""
+				emitSpokenCue(cue)
+			}
 		}
 		if ttsActive || systemHasVoicePrompt {
 			voiceFilter = newVoiceTagStreamFilter(emitVisible, func(spoken string) {
@@ -283,17 +322,15 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if len(allSpoken) >= 3 || len(iterSpoken) > 1 {
 					return
 				}
-				for _, prev := range allSpoken {
-					if isRedundantFollowupSpeech(prev, spoken) {
-						return
-					}
+				// Hold the opening cue briefly while visible output might still
+				// turn out to be a short plain-spoken reply (such as a joke); if
+				// it does, we speak the visible reply verbatim at iteration end
+				// so chat log and spoken summary can never diverge.
+				if strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenText(contentSB.String()) {
+					emitSpokenCue(spoken)
+				} else {
+					pendingVoice = spoken
 				}
-				phase := "opening"
-				if len(allSpoken) > 0 {
-					phase = "followup"
-				}
-				allSpoken = append(allSpoken, spoken)
-				e.emitTTSSpeak(ctx, pod, bot, spoken, currentVoice, phase, 0)
 			})
 		}
 		resp, lerr := e.deps.LLM.CompleteStream(turnCtx, req, func(d model.StreamDelta) {
@@ -385,7 +422,17 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		// <voice>...</voice> with nothing outside, surface the spoken text as the
 		// chat bubble content instead of triggering empty-response handling.
 		if (ttsActive || systemHasVoicePrompt) && len(resp.ToolCalls) == 0 && strings.TrimSpace(resp.Content) == "" && len(iterSpoken) > 0 {
-			resp.Content = strings.Join(iterSpoken, " ")
+			resp.Content = iterSpoken[0]
+		}
+		if pendingVoice != "" {
+			cue := pendingVoice
+			pendingVoice = ""
+			if len(resp.ToolCalls) == 0 && isShortPlainSpokenText(resp.Content) {
+				if verbatim := cleanShortSpokenText(resp.Content); verbatim != "" {
+					cue = verbatim
+				}
+			}
+			emitSpokenCue(cue)
 		}
 		if resp.Content == "" && resp.ReasoningContent == "" && len(resp.ToolCalls) == 0 {
 			e.clearLiveStream(pod.ID, bot.ID)
@@ -424,12 +471,13 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 
 		if len(resp.ToolCalls) == 0 {
-			// Post-turn fallback: when the model omitted <voice> entirely on a
-			// final answer, synthesize a spoken summary asynchronously.
+			// Post-turn fallback: when the model omitted <voice> on a final
+			// answer (including short plain-spoken replies meant to be spoken
+			// verbatim), synthesize or speak it asynchronously.
 			if saved {
 				bot = e.refreshBotTTSState(ctx, bot.ID, bot)
-				if e.isBotTTSActive(pod, bot) && len(allSpoken) == 0 && strings.TrimSpace(savedAsst.Content) != "" {
-					e.spawnFallbackTTSSummary(pod, bot, savedAsst)
+				if e.isBotTTSActive(pod, bot) && !iterSpokenEmitted && len(allSpoken) < 3 && strings.TrimSpace(savedAsst.Content) != "" {
+					e.spawnFallbackTTSSummary(pod, bot, savedAsst, allSpoken)
 				}
 				// Android push: a final assistant reply (no tool calls) is the
 				// "reply" notification trigger. Include a short plain-spoken
@@ -437,10 +485,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if strings.TrimSpace(savedAsst.Content) != "" {
 					var spokenText, ttsVoice string
 					if bot.TTSEnabled {
-						if len(iterSpoken) > 0 {
-							spokenText = iterSpoken[0]
+						if iterEffectiveSpoken != "" {
+							spokenText = iterEffectiveSpoken
 						} else if isShortPlainSpokenText(savedAsst.Content) {
-							spokenText = cleanVoiceTagText(savedAsst.Content)
+							spokenText = cleanShortSpokenText(savedAsst.Content)
 						} else {
 							spokenText = extractPlainFallbackSummary(savedAsst.Content)
 						}

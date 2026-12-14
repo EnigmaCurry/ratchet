@@ -22,19 +22,21 @@ const ttsSystemPromptSection = `
 
 The user has live voice output enabled. Anything inside <voice>...</voice> is stripped from the chat bubble and spoken aloud immediately as it streams, while everything outside <voice>...</voice> renders normally as full Markdown.
 
-- Exactly ONE opening cue per reply: at the very beginning of your message (right after <think>), open with <voice>1–2 short plain-spoken sentences (10–30 words)</voice> stating the high-level answer/takeaway — or, when starting a multi-step tool investigation, one brief sentence saying what you are checking.
-- NEVER add a second or closing <voice>...</voice> tag at the end of the same message. One <voice> tag per message is the strict maximum; do not recap or repeat what you already said.
-- Multi-step tool turns: during intermediate tool-call iterations in the same turn, omit <voice> unless an unexpected finding changes direction. Once all tool calls finish and you write your final answer, open that final message with ONE <voice>...</voice> tag reporting the new outcome (not repeating what you said before running the tools).
-- Spoken style inside <voice>...</voice>: natural first-person everyday spoken words only — NO Markdown, NO lists, NO code, NO backticks, NO file paths, NO URLs, NO tables, and NO commit hashes. Always still write the complete answer outside <voice>...</voice>. Write CLI tool names and domain names naturally as-is (for example doctl or d.rymcg.tech, without https:// or backticks) rather than spelling them out phonetically yourself — the TTS engine applies the user's pronunciation guide automatically.`
+- Short plain-spoken replies (such as a joke, riddle, greeting, haiku, or brief 1–2 sentence direct answer with no Markdown formatting, code, tables, lists, URLs, or file paths): OMIT <voice> completely and write the reply once as plain text — it will be spoken aloud verbatim automatically. Never write one version in <voice> and a different version in the chat body.
+- Longer or formatted replies (and multi-step tool kickoffs): open at the very beginning of your message (right after <think>) with ONE <voice>1–2 short plain-spoken sentences (10–30 words)</voice> tag stating the high-level answer/takeaway — or, when starting a multi-step tool investigation, one brief sentence saying what you are checking.
+- Strict consistency: whenever you use <voice>...</voice>, it MUST summarize or match the EXACT same answer, facts, joke, or outcome that you write outside <voice>...</voice>. NEVER tell a different joke, give a different example, or invent different content inside <voice> vs the written reply.
+- NEVER add a second or closing <voice>...</voice> tag in the same message. One <voice> tag per message is the strict maximum.
+- Multi-step tool turns: during intermediate tool-call iterations in the same turn, omit <voice> unless an unexpected finding changes direction. Once all tool calls finish and you write your final answer, either write a short plain-spoken reply directly without <voice> (spoken verbatim), or open a longer/formatted final message with ONE <voice>...</voice> tag reporting the new outcome (not repeating what you said before running the tools).
+- Spoken style inside <voice>...</voice>: natural first-person everyday spoken words only — NO Markdown, NO lists, NO code, NO backticks, NO file paths, NO URLs, NO tables, and NO commit hashes. Always still write the complete answer outside <voice>...</voice> whenever you use <voice> for a formatted or longer reply. Write CLI tool names and domain names naturally as-is (for example doctl or d.rymcg.tech, without https:// or backticks) rather than spelling them out phonetically yourself — the TTS engine applies the user's pronunciation guide automatically.`
 
 // voiceTailReminder is appended to the final non-assistant prompt message right
 // before each LLM call (on a shallow copy) so historical assistant messages —
 // whose <voice> tags were already stripped on save — do not drift the model.
 func voiceTailReminder(iter int, toolKickoffSpoken bool) string {
 	if iter > 0 && toolKickoffSpoken {
-		return "\n\n[Live voice active: omit <voice> if continuing routine tool calls; once ready to give your final answer, open with ONE <voice>...</voice> tag reporting the new outcome in plain spoken words (never add a second closing <voice> tag), with full Markdown outside <voice>.]"
+		return "\n\n[Live voice active: omit <voice> if continuing routine tool calls; when giving your final answer, either write a short plain-spoken reply directly without <voice> (spoken verbatim) or open a longer/formatted reply with ONE <voice>...</voice> tag matching the exact same outcome written outside <voice>. Never add a second closing <voice> tag.]"
 	}
-	return "\n\n[Live voice active: open with ONE <voice>...</voice> tag (1–2 short plain-spoken sentences) at the very start, then write your full Markdown response outside <voice>. Never include a second or closing <voice> tag.]"
+	return "\n\n[Live voice active: for a short plain-spoken reply (like a joke, greeting, or brief 1–2 sentence answer with no code/tables/lists), omit <voice> and write the reply once so it is spoken verbatim. For a longer/formatted reply or tool kickoff, open with ONE <voice>...</voice> tag (1–2 short plain-spoken sentences) matching the EXACT same content written outside <voice> — never tell a different joke or give different content in <voice> vs the chat reply, and never add a second <voice> tag.]"
 }
 
 // ttsConfigured reports whether live spoken summaries are configured for a bot
@@ -95,13 +97,16 @@ func (e *Engine) injectVoiceReminder(chatMsgs []model.ChatMessage, iter int, too
 
 // spawnFallbackTTSSummary launches the post-turn fallback summarizer on a
 // tracked goroutine (15s timeout) so runTurn / EndTurn is never blocked.
-func (e *Engine) spawnFallbackTTSSummary(pod model.Pod, bot model.Bot, savedAsst model.Message) {
+// priorSpoken lists any earlier cues spoken in the same turn (e.g. a tool
+// kickoff) so redundant recaps are still suppressed.
+func (e *Engine) spawnFallbackTTSSummary(pod model.Pod, bot model.Bot, savedAsst model.Message, priorSpoken []string) {
+	prior := append([]string(nil), priorSpoken...)
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
 		ctx, cancel := context.WithTimeout(e.baseCtx, 15*time.Second)
 		defer cancel()
-		e.emitFallbackTTSSummary(ctx, pod, bot, savedAsst)
+		e.emitFallbackTTSSummary(ctx, pod, bot, savedAsst, prior)
 	}()
 }
 
@@ -147,15 +152,20 @@ func (e *Engine) emitTTSSpeak(ctx context.Context, pod model.Pod, bot model.Bot,
 
 // emitFallbackTTSSummary publishes a synthesized spoken summary for a final
 // answer that omitted <voice> entirely.
-func (e *Engine) emitFallbackTTSSummary(ctx context.Context, pod model.Pod, bot model.Bot, savedAsst model.Message) {
+func (e *Engine) emitFallbackTTSSummary(ctx context.Context, pod model.Pod, bot model.Bot, savedAsst model.Message, priorSpoken []string) {
 	var summary string
 	if isShortPlainSpokenText(savedAsst.Content) {
-		summary = cleanVoiceTagText(savedAsst.Content)
+		summary = cleanShortSpokenText(savedAsst.Content)
 	} else {
 		summary = e.summarizeForFallbackSpeech(ctx, pod, bot, savedAsst.Content)
 	}
 	if strings.TrimSpace(summary) == "" {
 		return
+	}
+	for _, prev := range priorSpoken {
+		if isRedundantFollowupSpeech(prev, summary) {
+			return
+		}
 	}
 	if e.isPodLocked(pod) || ctx.Err() != nil {
 		return
@@ -178,8 +188,8 @@ func (e *Engine) summarizeForFallbackSpeech(ctx context.Context, pod model.Pod, 
 		MaxTokens:       1024,
 		ReasoningEffort: "low",
 		Messages: []model.ChatMessage{
-			{Role: "system", Content: "You summarize a chat reply into one or two short, plain-spoken sentences for text-to-speech output."},
-			{Role: "user", Content: "Summarize the following reply into one or two short, plain-spoken sentences (no Markdown, no lists, no code, no URLs, no file paths):\n\n" + excerpt},
+			{Role: "system", Content: "You summarize a chat reply into one or two short, plain-spoken sentences for text-to-speech output. Stay strictly faithful to the reply's exact content—never invent new facts, examples, or a different joke."},
+			{Role: "user", Content: "Summarize the following reply into one or two short, plain-spoken sentences (no Markdown, no lists, no code, no URLs, no file paths), staying strictly faithful to its exact content:\n\n" + excerpt},
 		},
 	}
 	resp, err := e.deps.LLM.CompleteStream(ctx, req, func(model.StreamDelta) {})
@@ -507,7 +517,8 @@ var (
 	reImage            = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
 	reLink             = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
 	reURL              = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s]+`)
-	reFilePath         = regexp.MustCompile(`(?:/|\.{1,2}/)[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*`)
+	reFilePath         = regexp.MustCompile(`(?:^|[\s("'` + "`" + `])(?:\.{1,2}/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*|/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)+)`)
+	reNumberedItem     = regexp.MustCompile(`^\d+[.)]\s`)
 	reWS               = regexp.MustCompile(`\s+`)
 )
 
@@ -526,10 +537,10 @@ func cleanVoiceTagText(s string) string {
 	s = reURL.ReplaceAllString(s, " ")
 	s = reFilePath.ReplaceAllString(s, " ")
 	s = strings.NewReplacer(
-		"**", " ",
-		"__", " ",
-		"~~", " ",
-		"*", " ",
+		"**", "",
+		"__", "",
+		"~~", "",
+		"*", "",
 		"_", " ",
 		"`", " ",
 		"#", " ",
@@ -541,6 +552,25 @@ func cleanVoiceTagText(s string) string {
 	s = reWS.ReplaceAllString(s, " ")
 	s = strings.TrimSpace(s)
 	s = capToSentences(s, 2)
+	if runes := []rune(s); len(runes) > 320 {
+		s = strings.TrimSpace(string(runes[:320]))
+	}
+	return s
+}
+
+// cleanShortSpokenText prepares a short plain-spoken reply (already verified
+// by isShortPlainSpokenText) for verbatim TTS playback: it strips lightweight
+// inline emphasis, collapses line breaks and whitespace, and preserves all
+// sentences (e.g. multi-line or 3-sentence jokes) up to the 320-rune ceiling.
+func cleanShortSpokenText(s string) string {
+	s = strings.NewReplacer(
+		"**", "",
+		"__", "",
+		"~~", "",
+		"*", "",
+	).Replace(s)
+	s = reWS.ReplaceAllString(s, " ")
+	s = strings.TrimSpace(s)
 	if runes := []rune(s); len(runes) > 320 {
 		s = strings.TrimSpace(string(runes[:320]))
 	}
@@ -569,40 +599,41 @@ func capToSentences(s string, max int) string {
 }
 
 // isShortPlainSpokenText reports whether content is short enough and free of
-// code fences/tables/headings/lists/URLs/paths to be spoken verbatim as a
-// fallback summary without an LLM summarization pass.
+// code fences/tables/headings/lists/links/URLs/paths/inline code to be spoken
+// verbatim without a separate <voice> cue or LLM summarization pass.
+// Lightweight inline emphasis (**bold**, *italic*) and multi-line short prose
+// (such as a joke setup + punchline, haiku, or knock-knock joke) are allowed.
 func isShortPlainSpokenText(s string) bool {
-	if utf8.RuneCountInString(s) > 200 {
+	s = strings.TrimSpace(s)
+	if s == "" || utf8.RuneCountInString(s) > 320 {
 		return false
 	}
-	if strings.Count(s, "\n") > 1 {
-		return false
-	}
-	if strings.Contains(s, "```") || strings.Contains(s, "~~~") || strings.Contains(s, "|") {
+	if strings.Contains(s, "```") || strings.Contains(s, "~~~") || strings.Contains(s, "|") || strings.Contains(s, "`") || strings.Contains(s, "](") {
 		return false
 	}
 	if reURL.MatchString(s) || reFilePath.MatchString(s) {
 		return false
 	}
+	nonEmpty := 0
 	for _, line := range strings.Split(s, "\n") {
 		t := strings.TrimSpace(line)
 		if t == "" {
 			continue
 		}
-		if strings.HasPrefix(t, "#") || strings.HasPrefix(t, ">") ||
+		nonEmpty++
+		if nonEmpty > 6 {
+			return false
+		}
+		if strings.HasPrefix(t, "# ") || strings.HasPrefix(t, "##") || strings.HasPrefix(t, ">") ||
 			strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") ||
-			strings.HasPrefix(t, "+ ") || strings.HasPrefix(t, "```") ||
-			strings.HasPrefix(t, "~~~") {
+			strings.HasPrefix(t, "+ ") {
 			return false
 		}
-		if len(t) >= 2 && t[0] >= '0' && t[0] <= '9' && (t[1] == '.' || t[1] == ')') {
-			return false
-		}
-		if strings.Contains(t, "**") || strings.Contains(t, "__") || strings.Contains(t, "`") {
+		if reNumberedItem.MatchString(t) {
 			return false
 		}
 	}
-	return true
+	return nonEmpty > 0
 }
 
 var voiceStopWords = map[string]struct{}{

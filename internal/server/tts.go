@@ -20,13 +20,14 @@ const ttsSummaryCacheCap = 256
 
 // speechSummarySystemPrompt instructs the LLM to produce a brief, plain-spoken
 // voice summary of an assistant reply.
-const speechSummarySystemPrompt = "You write the brief spoken voice summary for an AI assistant, like a starship officer reporting an outcome aloud. Summarize the assistant's reply in 1 or 2 short, natural, first-person sentences (under 35 words total) stating ONLY the high-level answer, outcome, or status. Plain everyday spoken words only: NO markdown, NO bullet points, NO code, NO file paths, NO URLs, NO tables, NO commit hashes, and NO surrounding quotes."
+const speechSummarySystemPrompt = "You write the brief spoken voice summary for an AI assistant, like a starship officer reporting an outcome aloud. Summarize the assistant's reply in 1 or 2 short, natural, first-person sentences (under 35 words total) stating ONLY the high-level answer, outcome, or status. Stay strictly faithful to the reply's exact content—never invent different facts, examples, or jokes. Plain everyday spoken words only: NO markdown, NO bullet points, NO code, NO file paths, NO URLs, NO tables, NO commit hashes, and NO surrounding quotes."
 
 var (
 	thinkBlockRe       = regexp.MustCompile(`(?s)<think>.*?</think>`)
-	urlRe              = regexp.MustCompile(`https?://[^\s]+`)
+	urlRe              = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s]+`)
 	mdLinkRe           = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
-	filePathRe         = regexp.MustCompile(`(?:^|[\s("'])/[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+`)
+	filePathRe         = regexp.MustCompile(`(?:^|[\s("'` + "`" + `])(?:\.{1,2}/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*|/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)+)`)
+	numberedItemRe     = regexp.MustCompile(`^\d+[.)]\s`)
 	inlineSpokenTermRe = regexp.MustCompile("`([A-Za-z0-9][A-Za-z0-9._+-]{0,63})`")
 )
 
@@ -470,7 +471,7 @@ func (s *Server) summarizeMessageForSpeech(ctx context.Context, pod model.Pod, b
 
 	// Fast path: already-concise plain spoken text needs no LLM round-trip.
 	if isAlreadyConciseSpokenText(msg.Content) {
-		if cleaned := cleanSpokenSummary(msg.Content); cleaned != "" {
+		if cleaned := cleanConciseSpokenText(msg.Content); cleaned != "" {
 			return cleaned, nil
 		}
 	}
@@ -511,42 +512,53 @@ func (s *Server) summarizeMessageForSpeech(ctx context.Context, pod model.Pod, b
 }
 
 // isAlreadyConciseSpokenText reports whether text is already short, plain prose
-// that can be spoken without an LLM summarization pass.
+// that can be spoken verbatim without an LLM summarization pass.
 func isAlreadyConciseSpokenText(text string) bool {
-	text = strings.TrimSpace(text)
-	if len([]rune(text)) > 200 {
+	text = strings.TrimSpace(thinkBlockRe.ReplaceAllString(text, " "))
+	if text == "" || len([]rune(text)) > 320 {
+		return false
+	}
+	if strings.Contains(text, "```") || strings.Contains(text, "~~~") || strings.Contains(text, "|") || strings.Contains(text, "`") || strings.Contains(text, "](") {
+		return false
+	}
+	if urlRe.MatchString(text) || filePathRe.MatchString(text) {
 		return false
 	}
 	nonEmpty := 0
 	for _, l := range strings.Split(text, "\n") {
-		if strings.TrimSpace(l) != "" {
-			nonEmpty++
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		nonEmpty++
+		if nonEmpty > 6 {
+			return false
+		}
+		if strings.HasPrefix(t, "# ") || strings.HasPrefix(t, "##") || strings.HasPrefix(t, ">") ||
+			strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") ||
+			strings.HasPrefix(t, "+ ") {
+			return false
+		}
+		if numberedItemRe.MatchString(t) {
+			return false
 		}
 	}
-	if nonEmpty > 2 {
-		return false
-	}
-	if strings.Contains(text, "```") || strings.Contains(text, "|") || strings.Contains(text, "#") {
-		return false
-	}
-	if strings.Contains(text, "- ") || strings.Contains(text, "1. ") {
-		return false
-	}
-	if strings.Contains(text, "http://") || strings.Contains(text, "https://") {
-		return false
-	}
-	if strings.Contains(text, "/workspace") || hasMultiSlashPath(text) {
-		return false
-	}
-	return true
+	return nonEmpty > 0
 }
 
-func hasMultiSlashPath(s string) bool {
-	first := strings.IndexByte(s, '/')
-	if first < 0 {
-		return false
-	}
-	return strings.IndexByte(s[first+1:], '/') >= 0
+// cleanConciseSpokenText prepares an already-concise plain-spoken reply for
+// verbatim playback: strips think blocks and lightweight inline emphasis,
+// collapses whitespace, and preserves all sentences up to 320 runes.
+func cleanConciseSpokenText(raw string) string {
+	s := thinkBlockRe.ReplaceAllString(raw, " ")
+	s = strings.NewReplacer(
+		"**", "",
+		"__", "",
+		"~~", "",
+		"*", "",
+	).Replace(s)
+	s = strings.Join(strings.Fields(s), " ")
+	return capRunes(s, 320)
 }
 
 // cleanSpokenSummary strips think blocks, markdown formatting, code, tables,

@@ -113,6 +113,10 @@ func TestCleanVoiceTagTextUnwrapsSpokenTerms(t *testing.T) {
 	if strings.Contains(got, "`") {
 		t.Errorf("backticks remain: %q", got)
 	}
+	got2 := cleanVoiceTagText("It runs 24/7 with a **yes/no** toggle and *zero* downtime!")
+	if got2 != "It runs 24/7 with a yes/no toggle and zero downtime!" {
+		t.Errorf("cleanVoiceTagText mangled ratios/emphasis: %q", got2)
+	}
 }
 
 func TestActorTurnTwoBeatInlineVoiceAndFallback(t *testing.T) {
@@ -193,14 +197,14 @@ func TestActorTurnTwoBeatInlineVoiceAndFallback(t *testing.T) {
 			ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"ls"}`)},
 		},
 		{
-			Content: "<voice>All files look healthy and no errors were found.</voice>\n\nEverything is clean.\n\n<voice>Extra closing recap that must be suppressed.</voice>",
+			Content: "<voice>All files look healthy and no errors were found.</voice>\n\n# Workspace Check\n\nEverything in `/workspace` is clean.\n\n<voice>Extra closing recap that must be suppressed.</voice>",
 		},
 	}
 	ch1b, unsub1b := env.hub.Subscribe()
 	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "turn one b"); err != nil {
 		t.Fatalf("SendUserMessage turn1b: %v", err)
 	}
-	events1b := collectTurnEvents(t, ch1b, "Everything is clean")
+	events1b := collectTurnEvents(t, ch1b, "Everything in `/workspace` is clean")
 	unsub1b()
 
 	var spoken1b []model.TTSSpeakPayload
@@ -363,7 +367,7 @@ func TestActorSpeechEventsPersist(t *testing.T) {
 
 	// --- Inline <voice> persists a speech event with a non-zero ID. ---
 	env.llm.deltas = []model.StreamDelta{
-		{ContentDelta: "<voice>Opening headline here.</voice>\n\nBody text here."},
+		{ContentDelta: "<voice>Opening headline here.</voice>\n\n# Summary\n\nBody text here."},
 	}
 	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: ""}}
 	ch, unsub := env.hub.Subscribe()
@@ -412,5 +416,128 @@ func TestActorSpeechEventsPersist(t *testing.T) {
 	}
 	if !foundFallback {
 		t.Fatalf("fallback speech event not persisted with matching ID: %+v", evs)
+	}
+}
+
+func TestActorShortPlainReplyConsistency(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-joke", "joke")
+	bot := env.addBot("bot-joke", pod.ID, "joke")
+
+	env.engine.deps.Cfg.TTSBaseURL = "http://phonon:8880/v1"
+	bot.TTSEnabled = true
+	bot.TTSVoice = "Harper"
+	if _, err := env.store.UpdateBot(context.Background(), bot); err != nil {
+		t.Fatalf("UpdateBot: %v", err)
+	}
+
+	// 1. Regression: if the LLM puts Joke A inside <voice> and Joke B as a
+	// short plain reply outside <voice>, spoken audio MUST match Joke B
+	// (the chat log) verbatim and NEVER speak Joke A.
+	env.llm.deltas = []model.StreamDelta{
+		{ContentDelta: "<voice>Why do programmers prefer dark mode? Because light attracts bugs!</voice>\n\n"},
+		{ContentDelta: "Why did the scarecrow win an award?\n\n"},
+		{ContentDelta: "**Because he was outstanding in his field!**"},
+	}
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: ""}}
+	ch1, unsub1 := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "tell me a joke"); err != nil {
+		t.Fatalf("SendUserMessage joke1: %v", err)
+	}
+	events1 := collectTurnEvents(t, ch1, "scarecrow")
+	unsub1()
+
+	var spoken1 []model.TTSSpeakPayload
+	for _, ev := range events1 {
+		if ev.Type == "tts_speak" {
+			spoken1 = append(spoken1, ev.Payload.(model.TTSSpeakPayload))
+		}
+	}
+	wantSpoken1 := "Why did the scarecrow win an award? Because he was outstanding in his field!"
+	if len(spoken1) != 1 || spoken1[0].Text != wantSpoken1 {
+		t.Fatalf("joke1 expected single verbatim spoken joke %q, got %+v", wantSpoken1, spoken1)
+	}
+	if strings.Contains(spoken1[0].Text, "dark mode") {
+		t.Fatalf("joke1 leaked divergent <voice> joke: %+v", spoken1[0])
+	}
+
+	// 2. Multi-line / multi-sentence knock-knock joke omitting <voice> must be
+	// spoken verbatim in full (punchline preserved, no 2-sentence truncation,
+	// no extra LLM summarization call).
+	env.llm.deltas = nil
+	knockKnock := "Knock, knock!\nWho's there?\nLettuce.\nLettuce who?\nLettuce in, it's cold out here!"
+	beforeReqs := len(env.llm.requestsFor(bot.Model))
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: knockKnock}}
+	ch2, unsub2 := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "tell me a knock-knock joke"); err != nil {
+		t.Fatalf("SendUserMessage joke2: %v", err)
+	}
+	_ = collectTurnEvents(t, ch2, "Lettuce in")
+	fb2, _ := waitForTTSSpeakPhase(t, ch2, "fallback")
+	unsub2()
+
+	wantSpoken2 := "Knock, knock! Who's there? Lettuce. Lettuce who? Lettuce in, it's cold out here!"
+	if fb2.Text != wantSpoken2 {
+		t.Fatalf("joke2 fallback = %q, want %q", fb2.Text, wantSpoken2)
+	}
+	if gotReqs := len(env.llm.requestsFor(bot.Model)) - beforeReqs; gotReqs != 1 {
+		t.Fatalf("joke2 expected 1 LLM call (no summarizer call), got %d", gotReqs)
+	}
+
+	// 3. Multi-step tool turn: kickoff uses <voice>, final short plain answer
+	// omits <voice> -> BOTH kickoff and final answer (preserving "24/7") speak.
+	env.llm.deltas = nil
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{
+			Content:   "<voice>Checking the service status now.</voice>",
+			ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo ok"}`)},
+		},
+		{
+			Content: "The service is up and running 24/7 with no errors.",
+		},
+	}
+	ch3, unsub3 := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "check status"); err != nil {
+		t.Fatalf("SendUserMessage tool+short: %v", err)
+	}
+	events3 := collectTurnEvents(t, ch3, "running 24/7")
+	fb3, _ := waitForTTSSpeakPhase(t, ch3, "fallback")
+	unsub3()
+
+	var opening3 []model.TTSSpeakPayload
+	for _, ev := range events3 {
+		if ev.Type == "tts_speak" {
+			opening3 = append(opening3, ev.Payload.(model.TTSSpeakPayload))
+		}
+	}
+	if len(opening3) != 1 || opening3[0].Text != "Checking the service status now." {
+		t.Fatalf("tool+short kickoff wrong: %+v", opening3)
+	}
+	if fb3.Text != "The service is up and running 24/7 with no errors." {
+		t.Fatalf("tool+short final fallback = %q", fb3.Text)
+	}
+
+	// 4. Short reply containing inline code / file path MUST still use the
+	// <voice> cue rather than speaking raw code/paths aloud.
+	env.llm.deltas = []model.StreamDelta{
+		{ContentDelta: "<voice>Edit the Ratchet config file to change that setting.</voice>\n\n"},
+		{ContentDelta: "Edit `/etc/ratchet/config.toml`."},
+	}
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: ""}}
+	ch4, unsub4 := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "where is the config"); err != nil {
+		t.Fatalf("SendUserMessage code-path: %v", err)
+	}
+	events4 := collectTurnEvents(t, ch4, "/etc/ratchet/config.toml")
+	unsub4()
+
+	var spoken4 []model.TTSSpeakPayload
+	for _, ev := range events4 {
+		if ev.Type == "tts_speak" {
+			spoken4 = append(spoken4, ev.Payload.(model.TTSSpeakPayload))
+		}
+	}
+	if len(spoken4) != 1 || spoken4[0].Text != "Edit the Ratchet config file to change that setting." {
+		t.Fatalf("code-path reply should speak <voice> cue, got %+v", spoken4)
 	}
 }
