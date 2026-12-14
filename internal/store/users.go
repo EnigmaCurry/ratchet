@@ -338,8 +338,8 @@ func (s *SQLiteStore) ListPodsForUser(ctx context.Context, userID string) ([]mod
 	prefixedCols := prefixColumns("p.", podColumns)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+prefixedCols+` FROM pods p
-		 INNER JOIN pod_members pm ON pm.pod_id = p.id
-		 WHERE pm.user_id = ?
+		 LEFT JOIN pod_members pm ON pm.pod_id = p.id AND pm.user_id = ?
+		 WHERE pm.user_id IS NOT NULL OR p.owner_user_id = ''
 		 ORDER BY p.sort_order ASC, p.created_at ASC, p.slug ASC`,
 		userID,
 	)
@@ -369,8 +369,8 @@ func (s *SQLiteStore) GetPodBySlugForUser(ctx context.Context, userID, slug stri
 	prefixedCols := prefixColumns("p.", podColumns)
 	row := s.db.QueryRowContext(ctx,
 		`SELECT `+prefixedCols+` FROM pods p
-		 INNER JOIN pod_members pm ON pm.pod_id = p.id
-		 WHERE pm.user_id = ? AND p.slug = ?
+		 LEFT JOIN pod_members pm ON pm.pod_id = p.id AND pm.user_id = ?
+		 WHERE (pm.user_id IS NOT NULL OR p.owner_user_id = '') AND p.slug = ?
 		 LIMIT 1`,
 		userID, slug,
 	)
@@ -426,7 +426,7 @@ func (s *SQLiteStore) ReorderPodsForUser(ctx context.Context, userID string, pod
 	defer tx.Rollback()
 
 	rows, err := tx.QueryContext(ctx,
-		`SELECT p.id FROM pods p INNER JOIN pod_members pm ON pm.pod_id = p.id WHERE pm.user_id = ? ORDER BY p.sort_order ASC, p.created_at ASC, p.slug ASC`,
+		`SELECT p.id FROM pods p LEFT JOIN pod_members pm ON pm.pod_id = p.id AND pm.user_id = ? WHERE pm.user_id IS NOT NULL OR p.owner_user_id = '' ORDER BY p.sort_order ASC, p.created_at ASC, p.slug ASC`,
 		userID,
 	)
 	if err != nil {

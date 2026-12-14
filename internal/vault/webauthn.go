@@ -185,6 +185,18 @@ func BuildAssertionOptionsWithUV(rpID, prfSaltB64, userVerification string, cred
 	if len(creds) == 0 {
 		return "", nil, errors.New("webauthn: no security keys enrolled")
 	}
+	return buildAssertionOptions(rpID, prfSaltB64, userVerification, creds)
+}
+
+// BuildLoginAssertionOptions constructs PublicKeyCredentialRequestOptions JSON
+// for built-in FIDO2 login. Unlike BuildAssertionOptionsWithUV (for Vault unlock),
+// creds may be empty so browsers can use discoverable (resident) passkeys on
+// multi-tenant instances without leaking credential IDs across users.
+func BuildLoginAssertionOptions(rpID, userVerification string, creds []model.WebAuthnCredential) (string, map[string]any, error) {
+	return buildAssertionOptions(rpID, "", userVerification, creds)
+}
+
+func buildAssertionOptions(rpID, prfSaltB64, userVerification string, creds []model.WebAuthnCredential) (string, map[string]any, error) {
 	chal := make([]byte, 32)
 	if _, err := rand.Read(chal); err != nil {
 		return "", nil, err

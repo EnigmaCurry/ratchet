@@ -135,6 +135,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
 	if s.deps.Cfg.EffectiveAuthMode() == "fido" {
 		s.mux.HandleFunc("GET /login", s.handleLoginPage)
+		s.mux.HandleFunc("POST /api/auth/invite/inspect", s.handleAuthInviteInspect)
 		s.mux.HandleFunc("POST /api/auth/bootstrap/begin", s.handleAuthBootstrapBegin)
 		s.mux.HandleFunc("POST /api/auth/bootstrap/finish", s.handleAuthBootstrapFinish)
 		s.mux.HandleFunc("POST /api/auth/login/begin", s.handleAuthLoginBegin)
@@ -164,16 +165,27 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/ssh/pods/{podRef}/unlock/finish", s.handleSSHUnlockFinish)
 	s.mux.HandleFunc("GET /api/ssh/pods/{podRef}/connect", s.handleSSHPodConnect)
 
-	// Authenticated routes protected by oauth2-proxy ForwardAuth middleware.
+	// Authenticated routes (FIDO2 session cookie / dev / proxy middleware + CSRF guard).
 	authed := http.NewServeMux()
 	authed.HandleFunc("GET /api/me", s.handleMe)
 
-	// Built-in FIDO2 login session management (cookie-authenticated in fido mode).
+	// Built-in FIDO2 login session management & self-service account profile.
 	authed.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 	authed.HandleFunc("GET /api/auth/sessions", s.handleAuthSessions)
 	authed.HandleFunc("DELETE /api/auth/sessions/{id}", s.handleAuthDeleteSession)
 	authed.HandleFunc("POST /api/auth/keys/register/begin", s.handleAuthKeysRegisterBegin)
 	authed.HandleFunc("POST /api/auth/keys/register/finish", s.handleAuthKeysRegisterFinish)
+	authed.HandleFunc("GET /api/account/profile", s.handleGetAccountProfile)
+	authed.HandleFunc("PUT /api/account/profile", s.handleUpdateAccountProfile)
+
+	// Admin-only user, invite, and quota management.
+	authed.HandleFunc("GET /api/admin/users", s.withAdmin(s.handleAdminListUsers))
+	authed.HandleFunc("PUT /api/admin/users/{id}", s.withAdmin(s.handleAdminUpdateUser))
+	authed.HandleFunc("DELETE /api/admin/users/{id}/sessions", s.withAdmin(s.handleAdminRevokeUserSessions))
+	authed.HandleFunc("POST /api/admin/users/{id}/recovery-link", s.withAdmin(s.handleAdminCreateRecoveryLink))
+	authed.HandleFunc("GET /api/admin/invites", s.withAdmin(s.handleAdminListInvites))
+	authed.HandleFunc("POST /api/admin/invites", s.withAdmin(s.handleAdminCreateInvite))
+	authed.HandleFunc("DELETE /api/admin/invites/{id}", s.withAdmin(s.handleAdminDeleteInvite))
 
 	authed.HandleFunc("GET /api/account/image-settings", s.handleGetAccountImageSettings)
 	authed.HandleFunc("PUT /api/account/image-settings", s.handleUpdateAccountImageSettings)
@@ -181,8 +193,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/account/tts-pronunciations", s.handleGetAccountTTSPronunciations)
 	authed.HandleFunc("PUT /api/account/tts-pronunciations", s.handleUpdateAccountTTSPronunciations)
 	authed.HandleFunc("GET /api/events", s.handleSSE)
-	authed.HandleFunc("GET /api/logs", s.handleListLogs)
-	authed.HandleFunc("DELETE /api/logs", s.handleClearLogs)
+	authed.HandleFunc("GET /api/logs", s.withAdmin(s.handleListLogs))
+	authed.HandleFunc("DELETE /api/logs", s.withAdmin(s.handleClearLogs))
 	authed.HandleFunc("POST /api/transcribe", s.handleTranscribe)
 	authed.HandleFunc("GET /api/tts/voices", s.handleListTTSVoices)
 	authed.HandleFunc("POST /api/tts/speak", s.handleTTSSpeak)
@@ -196,7 +208,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("PUT /api/account/notifications", s.handleUpdateNotifications)
 	authed.HandleFunc("POST /api/presence", s.handlePresence)
 
-	// SSH access (browser-authenticated management endpoints behind oauth2-proxy)
+	// SSH access (browser-authenticated management endpoints)
 	authed.HandleFunc("POST /api/ssh/pair-code", s.handleSSHPairCode)
 	authed.HandleFunc("GET /api/ssh/clients", s.handleListSSHClients)
 	authed.HandleFunc("DELETE /api/ssh/clients/{id}", s.handleDeleteSSHClient)
@@ -204,28 +216,28 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/ssh/keys", s.handleCreateSSHKey)
 	authed.HandleFunc("DELETE /api/ssh/keys/{id}", s.handleDeleteSSHKey)
 
-	// Pods
+	// Pods (strictly tenant-isolated via pod_members ACL seam)
 	authed.HandleFunc("GET /api/pods", s.handleListPods)
 	authed.HandleFunc("POST /api/pods", s.handleCreatePod)
 	authed.HandleFunc("PUT /api/pods/order", s.handleReorderPods)
-	authed.HandleFunc("GET /api/pods/{podID}", s.handleGetPod)
-	authed.HandleFunc("PUT /api/pods/{podID}", s.handleUpdatePod)
-	authed.HandleFunc("DELETE /api/pods/{podID}", s.handleDeletePod)
-	authed.HandleFunc("GET /api/pods/{podID}/vm", s.handleGetPodVM)
-	authed.HandleFunc("POST /api/pods/{podID}/vm/reset", s.handleResetPodVM)
-	authed.HandleFunc("GET /api/pods/{podID}/container", s.handleGetPodVM)
-	authed.HandleFunc("POST /api/pods/{podID}/container/reset", s.handleResetPodVM)
-	authed.HandleFunc("GET /api/pods/{podID}/top", s.handleGetPodTop)
-	authed.HandleFunc("GET /api/pods/{podID}/binaries", s.handleListPodBinaries)
-	authed.HandleFunc("GET /api/pods/{podID}/builtin-system-prompt", s.handleGetBuiltinSystemPrompt)
-	authed.HandleFunc("POST /api/pods/{podID}/processes/{pid}/kill", s.handleKillPodPID)
-	authed.HandleFunc("POST /api/pods/{podID}/unlock", s.handleUnlockPod)
-	authed.HandleFunc("POST /api/pods/{podID}/lock", s.handleLockPod)
-	authed.HandleFunc("GET /api/pods/{podID}/terminal/status", s.handleGetPodTerminalStatus)
-	authed.HandleFunc("GET /api/pods/{podID}/terminal/ws", s.handlePodTerminalWS)
-	authed.HandleFunc("POST /api/pods/{podID}/terminal/stop", s.handleStopPodTerminal)
-	authed.HandleFunc("POST /api/pods/{podID}/unlock/reup", s.handleReupPodUnlock)
-	authed.HandleFunc("POST /api/pods/{podID}/unlock/reup/begin", s.handleReupPodUnlockBegin)
+	authed.HandleFunc("GET /api/pods/{podID}", s.withPodAccess(model.PodRoleViewer, s.handleGetPod))
+	authed.HandleFunc("PUT /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePod))
+	authed.HandleFunc("DELETE /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleDeletePod))
+	authed.HandleFunc("GET /api/pods/{podID}/vm", s.withPodAccess(model.PodRoleViewer, s.handleGetPodVM))
+	authed.HandleFunc("POST /api/pods/{podID}/vm/reset", s.withPodAccess(model.PodRoleEditor, s.handleResetPodVM))
+	authed.HandleFunc("GET /api/pods/{podID}/container", s.withPodAccess(model.PodRoleViewer, s.handleGetPodVM))
+	authed.HandleFunc("POST /api/pods/{podID}/container/reset", s.withPodAccess(model.PodRoleEditor, s.handleResetPodVM))
+	authed.HandleFunc("GET /api/pods/{podID}/top", s.withPodAccess(model.PodRoleViewer, s.handleGetPodTop))
+	authed.HandleFunc("GET /api/pods/{podID}/binaries", s.withPodAccess(model.PodRoleViewer, s.handleListPodBinaries))
+	authed.HandleFunc("GET /api/pods/{podID}/builtin-system-prompt", s.withPodAccess(model.PodRoleViewer, s.handleGetBuiltinSystemPrompt))
+	authed.HandleFunc("POST /api/pods/{podID}/processes/{pid}/kill", s.withPodAccess(model.PodRoleEditor, s.handleKillPodPID))
+	authed.HandleFunc("POST /api/pods/{podID}/unlock", s.withPodAccess(model.PodRoleOwner, s.handleUnlockPod))
+	authed.HandleFunc("POST /api/pods/{podID}/lock", s.withPodAccess(model.PodRoleOwner, s.handleLockPod))
+	authed.HandleFunc("GET /api/pods/{podID}/terminal/status", s.withPodAccess(model.PodRoleViewer, s.handleGetPodTerminalStatus))
+	authed.HandleFunc("GET /api/pods/{podID}/terminal/ws", s.withPodAccess(model.PodRoleEditor, s.handlePodTerminalWS))
+	authed.HandleFunc("POST /api/pods/{podID}/terminal/stop", s.withPodAccess(model.PodRoleEditor, s.handleStopPodTerminal))
+	authed.HandleFunc("POST /api/pods/{podID}/unlock/reup", s.withPodAccess(model.PodRoleOwner, s.handleReupPodUnlock))
+	authed.HandleFunc("POST /api/pods/{podID}/unlock/reup/begin", s.withPodAccess(model.PodRoleOwner, s.handleReupPodUnlockBegin))
 
 	// Zero-Knowledge Vault Security (WebAuthn PRF hardware keys & Offline Recovery Key)
 	authed.HandleFunc("GET /api/security/status", s.handleSecurityStatus)
@@ -238,46 +250,46 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/security/recovery/rotate", s.handleRotateRecoveryKey)
 	authed.HandleFunc("DELETE /api/security/webauthn/{credID}", s.handleDeleteWebAuthn)
 
-	// Bots
-	authed.HandleFunc("GET /api/pods/{podID}/bots", s.handleListPodBots)
-	authed.HandleFunc("POST /api/pods/{podID}/bots", s.handleCreateBot)
-	authed.HandleFunc("PUT /api/pods/{podID}/bots/order", s.handleReorderPodBots)
-	authed.HandleFunc("GET /api/bots/{botID}", s.handleGetBot)
-	authed.HandleFunc("PUT /api/bots/{botID}", s.handleUpdateBot)
-	authed.HandleFunc("POST /api/bots/{botID}/avatar/generate-texture", s.handleGenerateBotAvatarTexture)
-	authed.HandleFunc("POST /api/bots/{botID}/avatar/align-texture", s.handleAlignBotAvatarTexture)
-	authed.HandleFunc("POST /api/bots/{botID}/avatar/generate-torso-texture", s.handleGenerateBotAvatarTorsoTexture)
-	authed.HandleFunc("POST /api/bots/{botID}/archive", s.handleArchiveBot)
-	authed.HandleFunc("DELETE /api/bots/{botID}", s.handleDeleteBot)
-	authed.HandleFunc("POST /api/bots/{botID}/tts", s.handleUpdateBotTTS)
-	authed.HandleFunc("GET /api/bots/{botID}/messages", s.handleGetMessages)
-	authed.HandleFunc("POST /api/bots/{botID}/messages", s.handleSendMessage)
-	authed.HandleFunc("POST /api/bots/{botID}/messages/{seq}/speech", s.handleSpeakBotMessage)
-	authed.HandleFunc("GET /api/bots/{botID}/speech", s.handleListBotSpeech)
-	authed.HandleFunc("POST /api/bots/{botID}/interview-reply", s.handleSubmitInterviewReply)
-	authed.HandleFunc("POST /api/bots/{botID}/secret", s.handleSubmitSecret)
-	authed.HandleFunc("POST /api/bots/{botID}/alerts/{alertID}/dismiss", s.handleDismissBotAlert)
-	authed.HandleFunc("POST /api/bots/{botID}/stop", s.handleStopBot)
-	authed.HandleFunc("POST /api/bots/{botID}/resume-hops", s.handleResumeHops)
-	authed.HandleFunc("POST /api/bots/{botID}/compact", s.handleCompactBot)
-	authed.HandleFunc("GET /api/bots/{botID}/schedules", s.handleListSchedules)
-	authed.HandleFunc("DELETE /api/bots/{botID}/schedules/{scheduleID}", s.handleCancelSchedule)
+	// Bots (strictly tenant-isolated via pod_members ACL seam)
+	authed.HandleFunc("GET /api/pods/{podID}/bots", s.withPodAccess(model.PodRoleViewer, s.handleListPodBots))
+	authed.HandleFunc("POST /api/pods/{podID}/bots", s.withPodAccess(model.PodRoleEditor, s.handleCreateBot))
+	authed.HandleFunc("PUT /api/pods/{podID}/bots/order", s.withPodAccess(model.PodRoleEditor, s.handleReorderPodBots))
+	authed.HandleFunc("GET /api/bots/{botID}", s.withBotAccess(model.PodRoleViewer, s.handleGetBot))
+	authed.HandleFunc("PUT /api/bots/{botID}", s.withBotAccess(model.PodRoleEditor, s.handleUpdateBot))
+	authed.HandleFunc("POST /api/bots/{botID}/avatar/generate-texture", s.withBotAccess(model.PodRoleEditor, s.handleGenerateBotAvatarTexture))
+	authed.HandleFunc("POST /api/bots/{botID}/avatar/align-texture", s.withBotAccess(model.PodRoleEditor, s.handleAlignBotAvatarTexture))
+	authed.HandleFunc("POST /api/bots/{botID}/avatar/generate-torso-texture", s.withBotAccess(model.PodRoleEditor, s.handleGenerateBotAvatarTorsoTexture))
+	authed.HandleFunc("POST /api/bots/{botID}/archive", s.withBotAccess(model.PodRoleEditor, s.handleArchiveBot))
+	authed.HandleFunc("DELETE /api/bots/{botID}", s.withBotAccess(model.PodRoleEditor, s.handleDeleteBot))
+	authed.HandleFunc("POST /api/bots/{botID}/tts", s.withBotAccess(model.PodRoleEditor, s.handleUpdateBotTTS))
+	authed.HandleFunc("GET /api/bots/{botID}/messages", s.withBotAccess(model.PodRoleViewer, s.handleGetMessages))
+	authed.HandleFunc("POST /api/bots/{botID}/messages", s.withBotAccess(model.PodRoleEditor, s.handleSendMessage))
+	authed.HandleFunc("POST /api/bots/{botID}/messages/{seq}/speech", s.withBotAccess(model.PodRoleViewer, s.handleSpeakBotMessage))
+	authed.HandleFunc("GET /api/bots/{botID}/speech", s.withBotAccess(model.PodRoleViewer, s.handleListBotSpeech))
+	authed.HandleFunc("POST /api/bots/{botID}/interview-reply", s.withBotAccess(model.PodRoleEditor, s.handleSubmitInterviewReply))
+	authed.HandleFunc("POST /api/bots/{botID}/secret", s.withBotAccess(model.PodRoleEditor, s.handleSubmitSecret))
+	authed.HandleFunc("POST /api/bots/{botID}/alerts/{alertID}/dismiss", s.withBotAccess(model.PodRoleEditor, s.handleDismissBotAlert))
+	authed.HandleFunc("POST /api/bots/{botID}/stop", s.withBotAccess(model.PodRoleEditor, s.handleStopBot))
+	authed.HandleFunc("POST /api/bots/{botID}/resume-hops", s.withBotAccess(model.PodRoleEditor, s.handleResumeHops))
+	authed.HandleFunc("POST /api/bots/{botID}/compact", s.withBotAccess(model.PodRoleEditor, s.handleCompactBot))
+	authed.HandleFunc("GET /api/bots/{botID}/schedules", s.withBotAccess(model.PodRoleViewer, s.handleListSchedules))
+	authed.HandleFunc("DELETE /api/bots/{botID}/schedules/{scheduleID}", s.withBotAccess(model.PodRoleEditor, s.handleCancelSchedule))
 
 	// Pod files & media
-	authed.HandleFunc("GET /api/pods/{podID}/files", s.handleGetPodFile)
-	authed.HandleFunc("GET /api/pods/{podID}/workspace/list", s.handleListWorkspace)
-	authed.HandleFunc("GET /api/pods/{podID}/workspace/view", s.handleViewWorkspaceFile)
-	authed.HandleFunc("GET /api/pods/{podID}/workspace/export", s.handleExportWorkspace)
-	authed.HandleFunc("POST /api/pods/{podID}/workspace/import", s.handleImportWorkspace)
-	authed.HandleFunc("POST /api/pods/{podID}/workspace/upload", s.handleUploadWorkspaceFile)
-	authed.HandleFunc("POST /api/pods/{podID}/media", s.handleUploadMedia)
-	authed.HandleFunc("GET /api/pods/{podID}/media/{filename}", s.handleGetMedia)
+	authed.HandleFunc("GET /api/pods/{podID}/files", s.withPodAccess(model.PodRoleViewer, s.handleGetPodFile))
+	authed.HandleFunc("GET /api/pods/{podID}/workspace/list", s.withPodAccess(model.PodRoleViewer, s.handleListWorkspace))
+	authed.HandleFunc("GET /api/pods/{podID}/workspace/view", s.withPodAccess(model.PodRoleViewer, s.handleViewWorkspaceFile))
+	authed.HandleFunc("GET /api/pods/{podID}/workspace/export", s.withPodAccess(model.PodRoleOwner, s.handleExportWorkspace))
+	authed.HandleFunc("POST /api/pods/{podID}/workspace/import", s.withPodAccess(model.PodRoleOwner, s.handleImportWorkspace))
+	authed.HandleFunc("POST /api/pods/{podID}/workspace/upload", s.withPodAccess(model.PodRoleEditor, s.handleUploadWorkspaceFile))
+	authed.HandleFunc("POST /api/pods/{podID}/media", s.withPodAccess(model.PodRoleEditor, s.handleUploadMedia))
+	authed.HandleFunc("GET /api/pods/{podID}/media/{filename}", s.withPodAccess(model.PodRoleViewer, s.handleGetMedia))
 
 	// Webhook management (authenticated)
-	authed.HandleFunc("GET /api/pods/{podID}/webhooks", s.handleListPodWebhooks)
-	authed.HandleFunc("POST /api/pods/{podID}/webhooks", s.handleCreateWebhook)
-	authed.HandleFunc("PUT /api/webhooks/{webhookID}", s.handleUpdateWebhook)
-	authed.HandleFunc("DELETE /api/webhooks/{webhookID}", s.handleDeleteWebhook)
+	authed.HandleFunc("GET /api/pods/{podID}/webhooks", s.withPodAccess(model.PodRoleViewer, s.handleListPodWebhooks))
+	authed.HandleFunc("POST /api/pods/{podID}/webhooks", s.withPodAccess(model.PodRoleEditor, s.handleCreateWebhook))
+	authed.HandleFunc("PUT /api/webhooks/{webhookID}", s.withWebhookAccess(model.PodRoleEditor, s.handleUpdateWebhook))
+	authed.HandleFunc("DELETE /api/webhooks/{webhookID}", s.withWebhookAccess(model.PodRoleEditor, s.handleDeleteWebhook))
 
 	// Skills management
 	authed.HandleFunc("GET /api/skills", s.handleListSkills)
@@ -311,6 +323,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	sttEnabled := s.deps.Transcriber != nil && s.deps.Transcriber.Enabled()
 	ttsEnabled := s.deps.TTS != nil && s.deps.TTS.Enabled()
 	user := s.deps.UserFromContext(r.Context())
+	u := s.resolveUserReadOnly(r.Context(), user)
 	autoLockS := s.deps.Cfg.DefaultAutoLockS
 	if autoLockS <= 0 {
 		autoLockS = model.DefaultAutoLockSeconds
@@ -326,6 +339,14 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	_, _, imageModel, imageGenEnabled := s.resolveUserImageSettings(r.Context(), user)
 	resp := model.MeResponse{
 		User:                   user,
+		Username:               u.Username,
+		DisplayName:            u.DisplayName,
+		Email:                  u.Email,
+		Role:                   u.Role,
+		MaxPods:                s.effectiveUserMaxPods(u),
+		MaxRunningPods:         firstPosInt(u.MaxRunningPods, s.deps.Cfg.DefaultUserMaxRunningPods),
+		MaxTotalCPUs:           firstPosFloat(u.MaxTotalCPUs, s.deps.Cfg.DefaultUserMaxCPUs),
+		MaxTotalMemoryMB:       firstPosInt64(u.MaxTotalMemoryMB, s.deps.Cfg.DefaultUserMaxMemoryMB),
 		AuthMode:               s.deps.Cfg.EffectiveAuthMode(),
 		SearXNGEnabled:         s.deps.SearXNGEnabled,
 		STTEnabled:             sttEnabled,
@@ -723,8 +744,13 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	var clientID string
 	var ch <-chan model.SSEEvent
 	var unsub func()
-	if s.deps.Presence != nil {
-		clientID, ch, unsub = s.deps.Presence.SubscribeClient(s.deps.UserFromContext(r.Context()))
+	u := s.resolveUserReadOnly(r.Context(), s.deps.UserFromContext(r.Context()))
+	if roleSub, ok := s.deps.Presence.(interface {
+		SubscribeClientWithRole(userID string, isAdmin bool) (string, <-chan model.SSEEvent, func())
+	}); ok {
+		clientID, ch, unsub = roleSub.SubscribeClientWithRole(u.ID, u.IsAdmin())
+	} else if s.deps.Presence != nil {
+		clientID, ch, unsub = s.deps.Presence.SubscribeClient(u.ID)
 	} else {
 		ch, unsub = s.deps.Hub.Subscribe()
 	}
@@ -775,7 +801,7 @@ func (s *Server) podVMStatus(ctx context.Context, pod model.Pod) model.PodVMStat
 		PodID:         pod.ID,
 		PodSlug:       pod.Slug,
 		State:         "reaped",
-		ContainerName: "ratchet-pod-" + pod.Slug,
+		ContainerName: sandbox.PodContainerName(pod),
 		Image:         pod.SandboxImage,
 	}
 	s.overlayVaultLockState(pod, &st)
@@ -861,7 +887,11 @@ func (s *Server) applyBotLiveState(b *model.Bot) {
 }
 
 func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
-	pods, err := s.deps.Store.ListPods(r.Context())
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
+	pods, err := s.deps.Store.ListPodsForUser(r.Context(), u.ID)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -894,8 +924,12 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// handleReorderPods persists a new drag-and-drop ordering for all Pods.
+// handleReorderPods persists a new drag-and-drop ordering for the user's Pods.
 func (s *Server) handleReorderPods(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
 	var req model.ReorderPodsRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -905,12 +939,12 @@ func (s *Server) handleReorderPods(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "pod_ids must not be empty")
 		return
 	}
-	if err := s.deps.Store.ReorderPods(r.Context(), req.PodIDs); err != nil {
+	if err := s.deps.Store.ReorderPodsForUser(r.Context(), u.ID, req.PodIDs); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
 	if s.deps.Hub != nil {
-		s.deps.Hub.Publish(model.SSEEvent{Type: "pods_reordered", Payload: map[string]any{"pod_ids": req.PodIDs}})
+		s.deps.Hub.Publish(model.SSEEvent{Type: "pods_reordered", UserID: u.ID, Payload: map[string]any{"pod_ids": req.PodIDs}})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pod_ids": req.PodIDs})
 }
@@ -1005,7 +1039,7 @@ func slugifyPodName(s string) string {
 	return strings.Trim(b.String(), "-")
 }
 
-func (s *Server) resolveNewPodSlugAndName(ctx context.Context, req *model.Pod) error {
+func (s *Server) resolveNewPodSlugAndName(ctx context.Context, userID string, req *model.Pod) error {
 	req.Slug = strings.TrimSpace(req.Slug)
 	req.DisplayName = strings.TrimSpace(req.DisplayName)
 	if req.Slug != "" {
@@ -1015,7 +1049,7 @@ func (s *Server) resolveNewPodSlugAndName(ctx context.Context, req *model.Pod) e
 		return nil
 	}
 
-	pods, err := s.deps.Store.ListPods(ctx)
+	pods, err := s.deps.Store.ListPodsForUser(ctx, userID)
 	if err != nil {
 		return err
 	}
@@ -1059,12 +1093,26 @@ func (s *Server) resolveNewPodSlugAndName(ctx context.Context, req *model.Pod) e
 }
 
 func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
 	var body podMutationRequest
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	req := body.Pod
+	if req.Privileged && !u.IsAdmin() {
+		writeError(w, http.StatusForbidden, "only admins may create privileged Pods")
+		return
+	}
+	if maxPods := s.effectiveUserMaxPods(u); maxPods > 0 {
+		if count, cerr := s.deps.Store.CountPodsByOwner(r.Context(), u.ID); cerr == nil && count >= maxPods {
+			writeError(w, http.StatusTooManyRequests, fmt.Sprintf("pod quota reached (%d/%d)", count, maxPods))
+			return
+		}
+	}
 	if body.EnvPtr != nil {
 		req.Env = *body.EnvPtr
 	}
@@ -1085,12 +1133,13 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.resolveNewPodSlugAndName(r.Context(), &req); err != nil {
+	if err := s.resolveNewPodSlugAndName(r.Context(), u.ID, &req); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
 	req.ID = uuid.NewString()
-	req.CreatedBy = s.deps.UserFromContext(r.Context())
+	req.OwnerUserID = u.ID
+	req.CreatedBy = u.ID
 	if strings.TrimSpace(req.SandboxImage) == "" {
 		req.SandboxImage = s.deps.Cfg.SandboxImage
 	}
@@ -1217,6 +1266,10 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.currentUser(w, r)
+	if !ok {
+		return
+	}
 	existing, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -1228,6 +1281,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := body.Pod
+	if req.Privileged && !existing.Privileged && !u.IsAdmin() {
+		writeError(w, http.StatusForbidden, "only admins may enable privileged Pods")
+		return
+	}
 	if body.CPULimitPtr != nil {
 		req.CPULimit = *body.CPULimitPtr
 	} else {
@@ -3538,18 +3595,16 @@ func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
 	var podPtr *model.Pod
 	var botPtr *model.Bot
 	if botID != "" {
-		b, err := s.deps.Store.GetBot(r.Context(), botID)
-		if err != nil {
-			s.writeStoreError(w, err)
+		b, p, _, ok := s.requireBotAccess(w, r, botID, model.PodRoleViewer)
+		if !ok {
 			return
 		}
 		botPtr = &b
-		podID = b.PodID
-	}
-	if podID != "" {
-		p, err := s.deps.Store.GetPod(r.Context(), podID)
-		if err != nil {
-			s.writeStoreError(w, err)
+		podPtr = &p
+		podID = p.ID
+	} else if podID != "" {
+		p, _, ok := s.requirePodAccess(w, r, podID, model.PodRoleViewer)
+		if !ok {
 			return
 		}
 		podPtr = &p
@@ -3582,10 +3637,6 @@ func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInstallSkill(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Skills == nil {
-		writeError(w, http.StatusServiceUnavailable, "skills manager unavailable")
-		return
-	}
 	var req model.InstallSkillRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -3596,12 +3647,19 @@ func (s *Server) handleInstallSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	var podPtr *model.Pod
 	if req.Scope == "pod" {
-		p, err := s.deps.Store.GetPod(r.Context(), req.PodID)
-		if err != nil {
-			s.writeStoreError(w, err)
+		p, _, ok := s.requirePodAccess(w, r, req.PodID, model.PodRoleEditor)
+		if !ok {
 			return
 		}
 		podPtr = &p
+	} else {
+		if _, ok := s.requireAdmin(w, r); !ok {
+			return
+		}
+	}
+	if s.deps.Skills == nil {
+		writeError(w, http.StatusServiceUnavailable, "skills manager unavailable")
+		return
 	}
 	src, err := s.deps.Skills.InstallFromGit(r.Context(), req, podPtr)
 	if err != nil {
@@ -3616,7 +3674,20 @@ func (s *Server) handleUpdateSkillSource(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusServiceUnavailable, "skills manager unavailable")
 		return
 	}
-	src, err := s.deps.Skills.UpdateSource(r.Context(), r.PathValue("sourceID"))
+	sourceID := r.PathValue("sourceID")
+	existing, err := s.deps.Store.GetSkillSource(r.Context(), sourceID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if existing.Scope == "pod" {
+		if _, _, ok := s.requirePodAccess(w, r, existing.PodID, model.PodRoleEditor); !ok {
+			return
+		}
+	} else if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	src, err := s.deps.Skills.UpdateSource(r.Context(), sourceID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -3629,7 +3700,20 @@ func (s *Server) handleDeleteSkillSource(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusServiceUnavailable, "skills manager unavailable")
 		return
 	}
-	if err := s.deps.Skills.RemoveSource(r.Context(), r.PathValue("sourceID")); err != nil {
+	sourceID := r.PathValue("sourceID")
+	existing, err := s.deps.Store.GetSkillSource(r.Context(), sourceID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if existing.Scope == "pod" {
+		if _, _, ok := s.requirePodAccess(w, r, existing.PodID, model.PodRoleEditor); !ok {
+			return
+		}
+	} else if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	if err := s.deps.Skills.RemoveSource(r.Context(), sourceID); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -3655,6 +3739,10 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	if errors.Is(err, model.ErrPodLocked) {
 		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
+		return
+	}
+	if errors.Is(err, model.ErrUserQuotaExceeded) {
+		writeError(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
 	msg := err.Error()

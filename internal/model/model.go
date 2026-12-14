@@ -497,9 +497,9 @@ type AuthSession struct {
 type AuthBootstrapToken struct {
 	ID               string     `json:"id"`
 	TokenHash        string     `json:"-"`
-	User             string     `json:"user"`      // suggested username for bootstrap/invite, or target user ID for enroll
-	Purpose          string     `json:"purpose"`   // "bootstrap" | "invite" | "enroll"
-	Role             string     `json:"role"`      // "admin" | "user" (for bootstrap/invite)
+	User             string     `json:"user"`    // suggested username for bootstrap/invite, or target user ID for enroll
+	Purpose          string     `json:"purpose"` // "bootstrap" | "invite" | "enroll"
+	Role             string     `json:"role"`    // "admin" | "user" (for bootstrap/invite)
 	InvitedBy        string     `json:"invited_by,omitempty"`
 	MaxPods          int        `json:"max_pods,omitempty"`
 	MaxRunningPods   int        `json:"max_running_pods,omitempty"`

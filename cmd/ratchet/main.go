@@ -102,6 +102,31 @@ func main() {
 		log.Fatalf("ratchet: init sandbox manager (%s): %v", cfg.DockerHost, err)
 	}
 	sb.SetKeyring(vt)
+	sb.SetUserQuotaLookup(func(ctx context.Context, userID string) (sandbox.UserQuota, error) {
+		u, uerr := st.GetUser(ctx, userID)
+		if uerr != nil {
+			return sandbox.UserQuota{
+				MaxRunningPods:   cfg.DefaultUserMaxRunningPods,
+				MaxTotalCPUs:     cfg.DefaultUserMaxCPUs,
+				MaxTotalMemoryMB: cfg.DefaultUserMaxMemoryMB,
+			}, nil
+		}
+		q := sandbox.UserQuota{
+			MaxRunningPods:   u.MaxRunningPods,
+			MaxTotalCPUs:     u.MaxTotalCPUs,
+			MaxTotalMemoryMB: u.MaxTotalMemoryMB,
+		}
+		if q.MaxRunningPods <= 0 {
+			q.MaxRunningPods = cfg.DefaultUserMaxRunningPods
+		}
+		if q.MaxTotalCPUs <= 0 {
+			q.MaxTotalCPUs = cfg.DefaultUserMaxCPUs
+		}
+		if q.MaxTotalMemoryMB <= 0 {
+			q.MaxTotalMemoryMB = cfg.DefaultUserMaxMemoryMB
+		}
+		return q, nil
+	})
 	st.SetKeyring(vt)
 	go func() {
 		probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -127,6 +152,10 @@ func main() {
 	}, vt)
 	compactor := compaction.NewCompactor(st, llmClient, cfg.CompactHighPct, cfg.CompactLowPct, cfg.DefaultContextTokens)
 	hub := actor.NewEventHub()
+	hub.SetPodAccessChecker(func(userID, podID string) bool {
+		ok, cerr := st.CheckPodAccess(context.Background(), userID, podID, model.PodRoleViewer)
+		return cerr == nil && ok
+	})
 	logBuf := actor.NewLogBuffer(200, hub)
 
 	transcriber := transcribe.NewClient(cfg.STTBaseURL, cfg.STTAPIKey, cfg.STTModel, cfg.STTLanguage, cfg.STTTranscriptMode, nil)
@@ -166,6 +195,13 @@ func main() {
 		authMiddleware = auth.SessionMiddleware(auth.SessionMiddlewareOptions{
 			LookupSession: st.GetAuthSessionByTokenHash,
 			TouchSession:  st.TouchAuthSession,
+			CheckUserActive: func(ctx context.Context, userID string) bool {
+				u, uerr := st.GetUser(ctx, userID)
+				if uerr != nil {
+					return true
+				}
+				return !u.Disabled
+			},
 			SecureCookies: cfg.SecureCookies(),
 		})
 	case "dev":
@@ -314,12 +350,17 @@ func runVaultReset(args []string) int {
 		return 1
 	}
 	targetUser := strings.TrimSpace(*user)
+	if targetUser != "" {
+		if u, uerr := st.GetUserByUsername(ctx, targetUser); uerr == nil {
+			targetUser = u.ID
+		}
+	}
 	var encPods []model.Pod
 	for _, p := range pods {
 		if !p.Encrypted {
 			continue
 		}
-		if targetUser == "" || p.CreatedBy == targetUser {
+		if targetUser == "" || p.OwnerUserID == targetUser || p.CreatedBy == targetUser {
 			encPods = append(encPods, p)
 		}
 	}
@@ -380,7 +421,15 @@ func runVaultReset(args []string) int {
 // wildcard bind addresses (0.0.0.0 / :: / "") are rewritten to "localhost"
 // because browsers reject IP literals as WebAuthn RP IDs.
 func formatBootstrapSetupURL(cfg config.Config, rawToken string) string {
-	suffix := "/login#bootstrap=" + rawToken
+	return formatAuthTokenURL(cfg, "bootstrap", rawToken)
+}
+
+func formatInviteSetupURL(cfg config.Config, rawToken string) string {
+	return formatAuthTokenURL(cfg, "invite", rawToken)
+}
+
+func formatAuthTokenURL(cfg config.Config, fragmentKey, rawToken string) string {
+	suffix := "/login#" + fragmentKey + "=" + rawToken
 	if origin := strings.TrimRight(cfg.EffectiveOrigin(), "/"); origin != "" {
 		return origin + suffix
 	}

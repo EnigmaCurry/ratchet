@@ -50,11 +50,11 @@ func (s *Server) allowedOrigins(r *http.Request) []string {
 	return out
 }
 
-func (s *Server) hasAnyEncryptedPods(ctx context.Context) bool {
+func (s *Server) hasAnyEncryptedPods(ctx context.Context, user string) bool {
 	if s.deps.Store == nil {
 		return false
 	}
-	pods, err := s.deps.Store.ListPods(ctx)
+	pods, err := s.deps.Store.ListPodsForUser(ctx, user)
 	if err != nil {
 		return false
 	}
@@ -83,7 +83,7 @@ func (s *Server) effectiveVaultConfig(ctx context.Context, user string) (*model.
 	}
 	// A login-only passkey (WrappedKey == "") must never keep an orphaned empty
 	// Vault row alive: only vault-wrapped keys count as Vault unlock factors.
-	if vcfg != nil && len(vaultWrappedCredentials(creds)) == 0 && !s.hasAnyEncryptedPods(ctx) {
+	if vcfg != nil && len(vaultWrappedCredentials(creds)) == 0 && !s.hasAnyEncryptedPods(ctx, user) {
 		_ = s.deps.Store.DeleteVaultConfig(ctx, user)
 		vcfg = nil
 	}
@@ -759,7 +759,7 @@ func (s *Server) handleDeleteWebAuthn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(creds) <= 1 {
-		if pods, perr := s.deps.Store.ListPods(r.Context()); perr == nil {
+		if pods, perr := s.deps.Store.ListPodsForUser(r.Context(), user); perr == nil {
 			for _, p := range pods {
 				if p.Encrypted {
 					writeError(w, http.StatusBadRequest, "Cannot remove your last hardware security key while encrypted Pods exist. Enroll a backup key first.")
@@ -773,7 +773,7 @@ func (s *Server) handleDeleteWebAuthn(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	if remaining, lerr := s.deps.Store.ListWebAuthnCredentials(r.Context(), user); lerr == nil && len(remaining) == 0 && !s.hasAnyEncryptedPods(r.Context()) {
+	if remaining, lerr := s.deps.Store.ListWebAuthnCredentials(r.Context(), user); lerr == nil && len(remaining) == 0 && !s.hasAnyEncryptedPods(r.Context(), user) {
 		_ = s.deps.Store.DeleteVaultConfig(r.Context(), user)
 	}
 	w.WriteHeader(http.StatusNoContent)
