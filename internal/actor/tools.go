@@ -109,7 +109,7 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 		}, "prompt")),
 		toolDef("configure_avatar", "Inspect or customize your own visual shader avatar on the user's TV display and sidebar badge. Supports switching between 'ratchet' (vector-CRT robot with selectable color themes, custom hex colors, head/torso morph shapes, built-in tech chest icons, or a custom SVG chest emblem you design), 'goldeneye' (3D low-poly character head with presets, face shapes, eye colors, AI-painted GOLDENEYE_UV_V1 face and GOLDENEYE_TORSO_UV_V1 upper-torso textures), and 'cyber' (pixel wireframe head).", objSchema(map[string]any{
 			"action":             strEnumProp("Get current avatar settings & catalog, or update your avatar (default update).", []string{"get", "update"}),
-			"avatar_head":        strEnumProp("Active avatar shader head ('paddle' is a vector Morse iambic paddle with no further options).", []string{"ratchet", "goldeneye", "cyber", "paddle"}),
+			"avatar_head":        strEnumProp("Active avatar shader head ('paddle' is a vector Morse iambic paddle and 'oscilloscope' a vector X-Y scope that draws your voice as a Lissajous trace; neither has further options).", []string{"ratchet", "goldeneye", "cyber", "paddle", "oscilloscope"}),
 			"ratchet_theme":      strEnumProp("Ratchet phosphor color theme ('random' picks a random theme).", []string{"classic", "amber-crt", "outrun", "cobalt", "crimson", "emerald-gold", "ultraviolet", "monochrome", "random"}),
 			"primary_color":      strProp("Optional Ratchet primary chassis beam hex color (#RRGGBB), or 'clear' to use theme default."),
 			"secondary_color":    strProp("Optional Ratchet secondary trim beam hex color (#RRGGBB), or 'clear'."),

@@ -129,10 +129,11 @@ const (
 // Bot avatar head styles. The zero value "" is valid and means the default
 // ("ratchet") to the UI.
 const (
-	AvatarHeadRatchet   = "ratchet"
-	AvatarHeadCyber     = "cyber"
-	AvatarHeadGoldeneye = "goldeneye"
-	AvatarHeadPaddle    = "paddle"
+	AvatarHeadRatchet      = "ratchet"
+	AvatarHeadCyber        = "cyber"
+	AvatarHeadGoldeneye    = "goldeneye"
+	AvatarHeadPaddle       = "paddle"
+	AvatarHeadOscilloscope = "oscilloscope"
 )
 
 // RatchetColorThemes enumerates the canonical phosphor color themes for the

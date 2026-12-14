@@ -38,6 +38,7 @@ import {
   compileSvgToBeams,
 } from "./ratchet-custom.js";
 import { MorseKeyer, emitMorsePaddle } from "./morse-paddle.js";
+import { emitOscilloscope } from "./oscilloscope.js";
 
 // ---------------------------------------------------------------------------
 // Tiny vector / matrix math (three.js is intentionally not imported)
@@ -1670,12 +1671,14 @@ class Canvas2DRenderer {
     const hid = normalizeAvatarHead(state.headId);
     if (hid === "cyber") this.renderCyber(state);
     else if (hid === "goldeneye") this.renderGoldeneye(state);
-    else if (hid === "paddle") this.renderPaddle(state);
+    else if (hid === "paddle") this.renderFlatBeams(state, emitMorsePaddle);
+    else if (hid === "oscilloscope") this.renderFlatBeams(state, emitOscilloscope);
     else this.renderRatchet(state);
   }
 
-  // Morse paddle: stroke the same vector beams the WebGL path emits.
-  renderPaddle(state) {
+  // Flat beam heads (Morse paddle, oscilloscope): stroke the same vector beams
+  // the WebGL path emits.
+  renderFlatBeams(state, emitHead) {
     const c = this.ctx;
     const w = this.canvas.width || RES, h = this.canvas.height || RES;
     const ox = 640, oy = state.compact ? 365 : 690, sc = state.compact ? 425 : 700;
@@ -1683,7 +1686,7 @@ class Canvas2DRenderer {
     c.fillStyle = "#000";
     c.fillRect(0, 0, w, h);
     c.lineCap = "round";
-    emitMorsePaddle({
+    emitHead({
       beam: (a, b, col, r = 2.7, k = 1) => {
         const A = px(a), B = px(b);
         c.strokeStyle = `rgb(${col.map((v) => Math.round(255 * clamp(v * k, 0, 1))).join(",")})`;
@@ -2133,11 +2136,13 @@ class RatchetBeamRenderer {
     this.ratchetTeethAdvanced = state.ratchetTeethAdvanced != null ? state.ratchetTeethAdvanced : 0.14;
     this.thickness = compact ? 1.22 : 1;
     this.vertCount = 0;
-    if (normalizeAvatarHead(state.headId) === "paddle") {
-      // Morse paddle: flat pre-projected beams through the same phosphor pipeline.
+    const flatHead = normalizeAvatarHead(state.headId);
+    if (flatHead === "paddle" || flatHead === "oscilloscope") {
+      // Flat pre-projected beams through the same phosphor pipeline.
       this.head = 0;
       this.thickness = 1;
-      emitMorsePaddle(this, state);
+      if (flatHead === "paddle") emitMorsePaddle(this, state);
+      else emitOscilloscope(this, state);
       return;
     }
     if (compact) {
@@ -2345,18 +2350,21 @@ const AVATAR_HEADS = [
   { id: "cyber", label: "cyber", hasOwnNameplate: false },
   { id: "goldeneye", label: "goldeneye (3D low-poly)", hasOwnNameplate: false },
   { id: "paddle", label: "paddle (Morse iambic key)", hasOwnNameplate: false },
+  { id: "oscilloscope", label: "oscilloscope (Lissajous trace)", hasOwnNameplate: false },
 ];
 
 // Normalize any stored / legacy head id down to one of the catalog entries:
 //   "goldeneye", "goldeneye-007", "lowpoly" -> "goldeneye"
 //   "cyber", "wirehead-facet", "wirehead-smooth" -> "cyber"
 //   "paddle" -> "paddle" (vector Morse iambic paddle)
+//   "oscilloscope" -> "oscilloscope" (vector X-Y scope, voice as a Lissajous trace)
 //   "" (unset), "default", "ratchet", or anything unknown -> "ratchet" (default)
 function normalizeAvatarHead(id) {
   const v = String(id || "").trim().toLowerCase();
   if (v === "goldeneye" || v === "goldeneye-007" || v === "lowpoly") return "goldeneye";
   if (v === "cyber" || v === "wirehead-facet" || v === "wirehead-smooth") return "cyber";
   if (v === "paddle") return "paddle";
+  if (v === "oscilloscope") return "oscilloscope";
   return "ratchet";
 }
 
@@ -2489,6 +2497,7 @@ let t = 0;
 // (for the speaking thumbnail) the sidebar avatars.
 let speakingBotId = "";
 let botBusyFlag = false;
+let busyMix = 0; // smoothed botBusyFlag for heads that animate "thinking"
 let ratchetRun = 0; // continuously advancing crown rotation while talking/busy
 let ratchetIdleT = 0; // idle clock driving the 1-tooth-per-2.2s detent click
 let ratchetDispatch = 1.5; // chest hex-to-minibots dispatch wave phase (>=1 = settled)
@@ -2639,8 +2648,10 @@ function frame(now) {
   rafId = null;
   if (!isVisible()) return;
   rafId = requestAnimationFrame(frame);
-  // The Morse paddle keys 60 ms dits, so it needs full frame rate while talking.
-  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && currentHeadId === "paddle") ? 16 : 48;
+  // The Morse paddle keys 60 ms dits, and the oscilloscope trace follows the
+  // voice directly, so both need full frame rate while talking.
+  const fastHead = currentHeadId === "paddle" || currentHeadId === "oscilloscope";
+  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && fastHead) ? 16 : 48;
   if (now - last < minFrameMs) return;
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
@@ -2718,6 +2729,7 @@ function frame(now) {
   S.round += (tgt[2] - S.round) * k;
   S.talk += ((talking ? 1 : 0) - S.talk) * Math.min(1, dt * 4);
   S.brow *= Math.exp(-dt * 3);
+  busyMix += ((botBusyFlag ? 1 : 0) - busyMix) * Math.min(1, dt * 3);
   if (tvEl) tvEl.classList.toggle("talk", talking);
   if (dockEl) dockEl.classList.toggle("talk", talking);
   if (glitchT > 0 && (glitchT -= dt) <= 0) {
@@ -2837,6 +2849,8 @@ function frame(now) {
       dispatch: ratchetDispatch,
       keyDit: paddleKeyer.dit,
       keyDah: paddleKeyer.dah,
+      talk: S.talk,
+      busy: busyMix,
     });
   } catch {
     /* a transient GL error must never break the UI loop */
@@ -2898,6 +2912,8 @@ function paintCurrentState() {
       dispatch: ratchetDispatch,
       keyDit: paddleKeyer.dit,
       keyDah: paddleKeyer.dah,
+      talk: S.talk,
+      busy: busyMix,
     });
   } catch {
     /* ignore transient GL error */
@@ -3077,6 +3093,7 @@ function paintThumbnails() {
     const st = thumbState(hid, S.open, S.wide, S.round, cfg);
     st.keyDit = paddleKeyer.dit;
     st.keyDah = paddleKeyer.dah;
+    st.talk = S.talk;
     thumbRenderer.render(st);
     stampThumb(speakingCanvas);
   }
