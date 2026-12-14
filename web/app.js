@@ -803,7 +803,293 @@ function processAlerts(root) {
   }
 }
 
-// ---- Code blocks: header strip + copy, Mermaid & SVG cards ------------------
+// ---- Code blocks: header strip + copy, syntax highlighting, Mermaid & SVG ---
+
+const HIGHLIGHT_MAX_CHARS = 250000;
+const HIGHLIGHT_MAX_LINE_CHARS = 4000;
+const highlightedFileCache = new Map(); // `${lang}\0${normalized}` -> string[]
+
+const CODE_EXT_LANG = {
+  js: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  jsx: "javascript",
+  ts: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  tsx: "typescript",
+  go: "go",
+  py: "python",
+  pyi: "python",
+  pyw: "python",
+  rs: "rust",
+  c: "c",
+  h: "c",
+  cc: "cpp",
+  cpp: "cpp",
+  cxx: "cpp",
+  hh: "cpp",
+  hpp: "cpp",
+  hxx: "cpp",
+  cu: "cpp",
+  cuh: "cpp",
+  cs: "csharp",
+  java: "java",
+  kt: "kotlin",
+  kts: "kotlin",
+  swift: "swift",
+  m: "objectivec",
+  mm: "objectivec",
+  rb: "ruby",
+  gemspec: "ruby",
+  php: "php",
+  phtml: "php",
+  pl: "perl",
+  pm: "perl",
+  lua: "lua",
+  r: "r",
+  sh: "bash",
+  bash: "bash",
+  zsh: "bash",
+  ksh: "bash",
+  ash: "bash",
+  sql: "sql",
+  ddl: "sql",
+  dml: "sql",
+  json: "json",
+  jsonc: "json",
+  json5: "json",
+  webmanifest: "json",
+  ipynb: "json",
+  yml: "yaml",
+  yaml: "yaml",
+  toml: "ini",
+  ini: "ini",
+  cfg: "ini",
+  conf: "ini",
+  properties: "ini",
+  service: "ini",
+  socket: "ini",
+  timer: "ini",
+  desktop: "ini",
+  xml: "xml",
+  html: "xml",
+  htm: "xml",
+  xhtml: "xml",
+  svg: "xml",
+  plist: "xml",
+  csproj: "xml",
+  xsl: "xml",
+  xslt: "xml",
+  vue: "xml",
+  svelte: "xml",
+  css: "css",
+  scss: "scss",
+  less: "less",
+  md: "markdown",
+  markdown: "markdown",
+  mdx: "markdown",
+  diff: "diff",
+  patch: "diff",
+  graphql: "graphql",
+  gql: "graphql",
+  nix: "nix",
+  mk: "makefile",
+  just: "makefile",
+  dockerfile: "dockerfile",
+  wat: "wasm",
+  wast: "wasm",
+  vb: "vbnet",
+  vbs: "vbnet",
+};
+
+const CODE_BASENAME_LANG = {
+  dockerfile: "dockerfile",
+  containerfile: "dockerfile",
+  makefile: "makefile",
+  gnumakefile: "makefile",
+  justfile: "makefile",
+  rakefile: "ruby",
+  gemfile: "ruby",
+  vagrantfile: "ruby",
+  "flake.lock": "json",
+  "cargo.lock": "ini",
+  ".bashrc": "bash",
+  ".bash_profile": "bash",
+  ".bash_aliases": "bash",
+  ".profile": "bash",
+  ".zshrc": "bash",
+  ".zprofile": "bash",
+  ".env": "ini",
+  ".editorconfig": "ini",
+  ".gitconfig": "ini",
+};
+
+const CODE_LANG_LABELS = {
+  bash: "Shell",
+  c: "C",
+  cpp: "C++",
+  csharp: "C#",
+  css: "CSS",
+  diff: "Diff",
+  dockerfile: "Dockerfile",
+  go: "Go",
+  graphql: "GraphQL",
+  ini: "INI",
+  java: "Java",
+  javascript: "JavaScript",
+  json: "JSON",
+  kotlin: "Kotlin",
+  less: "Less",
+  lua: "Lua",
+  makefile: "Makefile",
+  markdown: "Markdown",
+  nix: "Nix",
+  objectivec: "Objective-C",
+  perl: "Perl",
+  php: "PHP",
+  python: "Python",
+  r: "R",
+  ruby: "Ruby",
+  rust: "Rust",
+  scss: "SCSS",
+  shell: "Shell",
+  sql: "SQL",
+  swift: "Swift",
+  typescript: "TypeScript",
+  vbnet: "VB.NET",
+  wasm: "WebAssembly",
+  xml: "XML",
+  yaml: "YAML",
+};
+
+function resolveHljsLanguage(lang) {
+  if (!window.hljs || !lang) return "";
+  const clean = String(lang).trim().toLowerCase();
+  if (!clean || clean === "plaintext" || clean === "text" || clean === "txt") return "";
+  if (window.hljs.getLanguage(clean)) return clean;
+  const mapped = CODE_EXT_LANG[clean];
+  if (mapped && window.hljs.getLanguage(mapped)) return mapped;
+  return "";
+}
+
+function detectCodeLanguage(filePath, content) {
+  if (!window.hljs) return null;
+  const rawName = String(filePath || "").split("/").pop() || "";
+  const lowerName = rawName.toLowerCase();
+  const dot = lowerName.lastIndexOf(".");
+  const ext = dot > 0 ? lowerName.slice(dot + 1) : "";
+
+  let lang = "";
+  let label = "";
+  if (CODE_BASENAME_LANG[lowerName]) {
+    lang = CODE_BASENAME_LANG[lowerName];
+    if (lowerName === "justfile") label = "Justfile";
+    else if (lowerName === "cargo.lock") label = "TOML";
+  } else if (lowerName.startsWith("dockerfile.") || lowerName.startsWith("containerfile.")) {
+    lang = "dockerfile";
+  } else if (lowerName.startsWith(".env.")) {
+    lang = "ini";
+    label = "Env";
+  } else if (ext && CODE_EXT_LANG[ext]) {
+    lang = CODE_EXT_LANG[ext];
+    if (ext === "toml") label = "TOML";
+    else if (ext === "html" || ext === "htm" || ext === "xhtml") label = "HTML";
+    else if (ext === "svg") label = "SVG";
+    else if (ext === "jsx") label = "JSX";
+    else if (ext === "tsx") label = "TSX";
+    else if (ext === "just") label = "Justfile";
+  } else if (!ext && content) {
+    // Fallback to shebang line for extensionless scripts (e.g. scripts/foo).
+    const firstLine = String(content).slice(0, 160).split(/\r?\n/, 1)[0] || "";
+    if (firstLine.startsWith("#!")) {
+      const m = firstLine.match(/\b(python3?|bash|sh|zsh|dash|ash|node|deno|bun|ruby|perl|lua|php)\b/i);
+      if (m) {
+        const interp = m[1].toLowerCase();
+        if (interp.startsWith("python")) lang = "python";
+        else if (interp === "node" || interp === "deno" || interp === "bun") lang = "javascript";
+        else if (interp === "ruby" || interp === "perl" || interp === "lua" || interp === "php") lang = interp;
+        else lang = "bash";
+      }
+    }
+  }
+
+  const resolved = resolveHljsLanguage(lang);
+  if (!resolved) return null;
+  return { lang: resolved, label: label || CODE_LANG_LABELS[resolved] || resolved.toUpperCase() };
+}
+
+// Split highlight.js HTML into one balanced HTML string per line, closing any
+// open <span> tags before each newline and reopening them on the next line so
+// multi-line comments, strings, and template literals stay intact inside per-line
+// `.fv-line` rows.
+function splitHighlightedHTMLByLine(html) {
+  const lines = [];
+  const openTags = [];
+  let cur = "";
+  const re = /<span\b[^>]*>|<\/span>|\n/g;
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    if (m.index > lastIdx) cur += html.slice(lastIdx, m.index);
+    const tok = m[0];
+    if (tok === "\n") {
+      if (openTags.length) cur += "</span>".repeat(openTags.length);
+      lines.push(cur);
+      cur = openTags.join("");
+    } else if (tok === "</span>") {
+      if (openTags.length) {
+        openTags.pop();
+        cur += tok;
+      }
+    } else {
+      openTags.push(tok);
+      cur += tok;
+    }
+    lastIdx = re.lastIndex;
+  }
+  if (lastIdx < html.length) cur += html.slice(lastIdx);
+  if (openTags.length) cur += "</span>".repeat(openTags.length);
+  lines.push(cur);
+  return lines;
+}
+
+function highlightSourceLines(content, filePath) {
+  const normalized = String(content ?? "").replace(/\r\n?/g, "\n");
+  const plainLines = normalized.split("\n");
+  const detected = detectCodeLanguage(filePath, normalized);
+  if (!detected) return { lang: "", label: "", highlighted: false, lines: plainLines };
+  if (normalized.length > HIGHLIGHT_MAX_CHARS) {
+    return { lang: detected.lang, label: detected.label, highlighted: false, lines: plainLines };
+  }
+  for (let i = 0; i < plainLines.length; i++) {
+    if (plainLines[i].length > HIGHLIGHT_MAX_LINE_CHARS) {
+      return { lang: detected.lang, label: detected.label, highlighted: false, lines: plainLines };
+    }
+  }
+  const cacheKey = detected.lang + "\0" + normalized;
+  if (highlightedFileCache.has(cacheKey)) {
+    const cached = highlightedFileCache.get(cacheKey);
+    highlightedFileCache.delete(cacheKey);
+    highlightedFileCache.set(cacheKey, cached);
+    return { lang: detected.lang, label: detected.label, highlighted: true, lines: cached };
+  }
+  try {
+    const rawHtml = window.hljs.highlight(normalized, { language: detected.lang, ignoreIllegals: true }).value;
+    const split = splitHighlightedHTMLByLine(rawHtml);
+    if (split.length === plainLines.length) {
+      highlightedFileCache.set(cacheKey, split);
+      if (highlightedFileCache.size > 8) {
+        const oldest = highlightedFileCache.keys().next().value;
+        highlightedFileCache.delete(oldest);
+      }
+      return { lang: detected.lang, label: detected.label, highlighted: true, lines: split };
+    }
+  } catch {
+    /* fall back to escaped plain text */
+  }
+  return { lang: detected.lang, label: detected.label, highlighted: false, lines: plainLines };
+}
 
 function getCodeLang(code) {
   const m = (code.className || "").match(/language-([\w#+\-./]+)/);
@@ -813,12 +1099,23 @@ function getCodeLang(code) {
 function buildCodeBlock(lang, source) {
   const el = document.createElement("div");
   el.className = "code-block";
+  const resolved = resolveHljsLanguage(lang);
+  let bodyHTML = esc(source);
+  let codeClass = lang ? `language-${escAttr(lang)}` : "";
+  if (resolved && source.length <= 100000) {
+    try {
+      bodyHTML = window.hljs.highlight(source, { language: resolved, ignoreIllegals: true }).value;
+      codeClass = codeClass ? `${codeClass} hljs` : "hljs";
+    } catch {
+      bodyHTML = esc(source);
+    }
+  }
   el.innerHTML = `
     <div class="code-block-head">
       <span class="code-lang">${esc(lang || "code")}</span>
       <button type="button" class="code-copy" data-action="copy-code" title="Copy code">Copy</button>
     </div>
-    <pre><code${lang ? ` class="language-${escAttr(lang)}"` : ""}>${esc(source)}</code></pre>`;
+    <pre><code${codeClass ? ` class="${codeClass}"` : ""}>${bodyHTML}</code></pre>`;
   return el;
 }
 
@@ -14992,14 +15289,17 @@ function renderWorkspaceTreeHeader(pod, ws) {
 }
 
 function renderLineNumberedCode(content, ws) {
-  const lines = String(content ?? "").split("\n");
+  const filePath = (ws && ws.file && (ws.file.path || ws.file.name)) || (ws && ws.filePath) || "";
+  const res = highlightSourceLines(content, filePath);
+  const codeCls = res.highlighted ? "fv-code hljs" : "fv-code";
   return `
     <div class="ws-viewer-scroll fv-scroll">
-      <div class="fv-lines">${lines
-        .map((lineText, i) => {
+      <div class="fv-lines">${res.lines
+        .map((line, i) => {
           const n = i + 1;
           const inHl = ws.startLine > 0 && n >= ws.startLine && n <= (ws.endLine || ws.startLine);
-          return `<div class="fv-line ${inHl ? "highlighted" : ""}" id="fv-line-${n}"><span class="fv-ln" data-action="ws-click-line" data-line="${n}">${n}</span><span class="fv-code">${esc(lineText) || " "}</span></div>`;
+          const body = res.highlighted ? line || " " : esc(line) || " ";
+          return `<div class="fv-line ${inHl ? "highlighted" : ""}" id="fv-line-${n}"><span class="fv-ln" data-action="ws-click-line" data-line="${n}">${n}</span><span class="${codeCls}">${body}</span></div>`;
         })
         .join("")}</div>
     </div>`;
@@ -15077,6 +15377,11 @@ function renderViewerHeader(ws, pod) {
   const treeToggle = breakpoint === "medium" || breakpoint === "phone"
     ? `<button type="button" class="btn small ghost" data-action="ws-toggle-tree" title="${breakpoint === "phone" ? "Back to tree" : "Toggle tree"}">${breakpoint === "phone" ? "← Tree" : "🌲 Tree"}</button>`
     : "";
+  const langInfo =
+    f && f.content != null && (f.kind === "text" || ((isMarkdown || isSvg) && ws.mdView === "raw"))
+      ? detectCodeLanguage(f.path || f.name || ws.filePath, f.content)
+      : null;
+  const langBadge = langInfo ? `<span class="ws-file-lang">${esc(langInfo.label)}</span>` : "";
   return `
     <div class="ws-viewer-header">
       <div class="ws-viewer-breadcrumb">
@@ -15085,6 +15390,7 @@ function renderViewerHeader(ws, pod) {
       </div>
       <div class="ws-file-toolbar">
         <span class="ws-file-size">${f ? fmtBytes(f.total_size) : ""}</span>
+        ${langBadge}
         <span class="ws-line-badge-slot">${lineBadge}</span>
         <span class="ws-file-toolbar-spacer"></span>
         ${showMdToggle ? `<div class="ws-seg">${tabs.map(([v, l]) => `<button type="button" class="ws-seg-btn ${ws.mdView === v ? "active" : ""}" data-action="ws-set-md-view" data-view="${v}">${l}</button>`).join("")}</div>` : ""}

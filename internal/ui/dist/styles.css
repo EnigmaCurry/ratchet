@@ -4048,6 +4048,16 @@ body.ws-narrow .ws-close-wide { display: none; }
   background: var(--bg-1);
 }
 .ws-file-size { font-family: var(--mono); font-size: 11.5px; color: var(--text-faint); }
+.ws-file-lang {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-2);
+  color: var(--text-dim);
+}
 .ws-file-toolbar-spacer { flex: 1 1 auto; }
 .ws-line-badge-slot { display: inline-flex; gap: 4px; align-items: center; }
 .fv-line-badge { font-family: var(--mono); }
@@ -4089,6 +4099,51 @@ body.ws-narrow .ws-close-wide { display: none; }
 }
 .fv-ln:hover { color: var(--accent); }
 .fv-code { flex: 1 1 auto; padding: 0 12px; white-space: pre; color: var(--text-dim); }
+.fv-code.hljs { color: #d6dde8; }
+
+/* Syntax highlighting tokens (highlight.js, GitHub Dark harmonious palette) */
+.hljs { color: #d6dde8; }
+.hljs-comment,
+.hljs-quote { color: #7d8ea6; font-style: italic; }
+.hljs-doctag,
+.hljs-keyword,
+.hljs-meta .hljs-keyword,
+.hljs-template-tag,
+.hljs-template-variable,
+.hljs-type,
+.hljs-variable.language_ { color: #ff7b72; }
+.hljs-title,
+.hljs-title.class_,
+.hljs-title.class_.inherited__,
+.hljs-title.function_ { color: #d2a8ff; }
+.hljs-attr,
+.hljs-attribute,
+.hljs-literal,
+.hljs-meta,
+.hljs-number,
+.hljs-operator,
+.hljs-property,
+.hljs-selector-attr,
+.hljs-selector-class,
+.hljs-selector-id,
+.hljs-variable { color: #79c0ff; }
+.hljs-meta .hljs-string,
+.hljs-regexp,
+.hljs-string { color: #a5d6ff; }
+.hljs-built_in,
+.hljs-symbol { color: #ffa657; }
+.hljs-name,
+.hljs-selector-pseudo,
+.hljs-selector-tag { color: #7ee787; }
+.hljs-params,
+.hljs-subst { color: #e6edf3; }
+.hljs-punctuation { color: #9ab0c9; }
+.hljs-section { color: #79c0ff; font-weight: 700; }
+.hljs-bullet { color: #f2cc60; }
+.hljs-emphasis { color: #e6edf3; font-style: italic; }
+.hljs-strong { color: #e6edf3; font-weight: 700; }
+.hljs-addition { color: #aff5b4; background: rgba(63, 185, 80, 0.16); border-radius: 2px; }
+.hljs-deletion { color: #ffdcd7; background: rgba(248, 81, 73, 0.16); border-radius: 2px; }
 .fv-truncated-banner {
   padding: 6px 12px;
   background: rgba(227, 179, 65, 0.12);
