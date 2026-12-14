@@ -145,7 +145,7 @@ func buildShiftedCollaredPelt(size int) *image.RGBA {
 	seam := hexRGB("#2d1513")
 	testFillRect(img, size, 0.408, 0.592, 0.432, 0.466, lipUpper)
 	testFillRect(img, size, 0.408, 0.592, 0.466, 0.501, lipLower)
-	testFillRect(img, size, 0.408, 0.592, 0.466, 0.466, seam)
+	testFillRect(img, size, 0.408, 0.592, 0.464, 0.468, seam)
 
 	testShadeEllipse(img, size, 0.500, 0.575, 0.110, 0.015, 0.12)
 
@@ -508,16 +508,24 @@ func TestAlignGoldeneyeUVTextureShiftedAndCollaredPelt(t *testing.T) {
 // mockVisionRT intercepts the OpenAI /chat/completions call and validates the
 // numbered ruler PNG was sent.
 type mockVisionRT struct {
-	t    *testing.T
-	resp string
-	mu   sync.Mutex
-	got  bool
+	t         *testing.T
+	resp      string
+	mu        sync.Mutex
+	got       bool
+	detail    string
+	detailSet bool
 }
 
 func (m *mockVisionRT) receivedRulerPNG() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.got
+}
+
+func (m *mockVisionRT) imageDetail() (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.detail, m.detailSet
 }
 
 func (m *mockVisionRT) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -530,7 +538,8 @@ func (m *mockVisionRT) RoundTrip(req *http.Request) (*http.Response, error) {
 			Content []struct {
 				Type     string `json:"type"`
 				ImageURL *struct {
-					URL string `json:"url"`
+					URL    string `json:"url"`
+					Detail string `json:"detail"`
 				} `json:"image_url"`
 			} `json:"content"`
 		} `json:"messages"`
@@ -560,6 +569,10 @@ func (m *mockVisionRT) RoundTrip(req *http.Request) (*http.Response, error) {
 			if _, err := png.Decode(bytes.NewReader(raw)); err != nil {
 				m.t.Fatalf("ruler PNG invalid: %v", err)
 			}
+			m.mu.Lock()
+			m.detail = part.ImageURL.Detail
+			m.detailSet = true
+			m.mu.Unlock()
 			found = true
 		}
 	}
@@ -826,5 +839,332 @@ func saveGoldeneyeArtifact(t *testing.T, name string, img image.Image) {
 	}
 	if err := os.WriteFile(goldeneyeReportDir+"/"+name, buf.Bytes(), 0o644); err != nil {
 		t.Logf("write artifact %s: %v", name, err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// GoldenEye UV alignment fixes: parroted-vision rejection, jittered-vision
+// refinement, prompt/detail hygiene, and textured-hair corner cleanup.
+// ---------------------------------------------------------------------------
+
+// canonicalVisionJSON returns the exact GOLDENEYE_UV_V1 canonical coordinates as
+// a [0..100] vision response — the failure mode where a small VLM parrots the
+// canonical numbers instead of reading the actual (shifted) image.
+func canonicalVisionJSON() string {
+	inner, _ := json.Marshal(map[string]any{
+		"pelt_left_u": 0, "pelt_right_u": 100,
+		"left_ear_u": 20, "right_ear_u": 80, "ears_present": true,
+		"left_eye_outer_u": 34, "left_eye_u": 39, "left_eye_inner_u": 44, "center_u": 50,
+		"right_eye_inner_u": 56, "right_eye_u": 61, "right_eye_outer_u": 66,
+		"mouth_left_u": 41, "mouth_right_u": 59,
+		"hair_top_v": 2, "hairline_v": 25, "brow_v": 36,
+		"eye_top_v": 42, "eye_v": 45, "eye_bottom_v": 47,
+		"nose_tip_v": 56, "upper_lip_top_v": 65, "mouth_v": 68, "lower_lip_bottom_v": 72,
+		"chin_v": 80, "neck_skin_end_center_v": 99, "ear_top_v": 39, "ear_bottom_v": 57,
+		"neck_skin_end_side_v": 99,
+	})
+	resp, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{
+			{"message": map[string]any{"content": string(inner)}},
+		},
+	})
+	return string(resp)
+}
+
+// jitteredVisionJSON returns the true buildShiftedCollaredPelt landmarks jittered
+// by ~2% (still inside the vision-verification local windows), which must be
+// accepted and refined back onto the true landmarks.
+func jitteredVisionJSON() string {
+	inner, _ := json.Marshal(map[string]any{
+		"pelt_left_u": 0, "pelt_right_u": 100,
+		"left_ear_u": 20.8, "right_ear_u": 79.2, "ears_present": true,
+		"left_eye_outer_u": 37.9, "left_eye_u": 43.6, "left_eye_inner_u": 48.6, "center_u": 50,
+		"right_eye_inner_u": 51.4, "right_eye_u": 58.0, "right_eye_outer_u": 62.1,
+		"mouth_left_u": 41.6, "mouth_right_u": 58.4,
+		"hair_top_v": 1.6, "hairline_v": 15.8, "brow_v": 27.4,
+		"eye_top_v": 29.0, "eye_v": 31.0, "eye_bottom_v": 32.2,
+		"nose_tip_v": 39.4, "upper_lip_top_v": 43.5, "mouth_v": 47.5, "lower_lip_bottom_v": 50.3,
+		"chin_v": 57.7, "neck_skin_end_center_v": 72, "ear_top_v": 28.6, "ear_bottom_v": 43.4,
+		"neck_skin_end_side_v": 62,
+	})
+	resp, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{
+			{"message": map[string]any{"content": string(inner)}},
+		},
+	})
+	return string(resp)
+}
+
+// darkRegionCentroid returns the darkness-weighted centroid of the near-darkest
+// pixels in the box — the center of a flat dark disc (pupil/seam), not its top
+// edge. This is the right way to measure "where a pupil/mouth seam landed".
+func darkRegionCentroid(img image.Image, u0, u1, v0, v1 float64) (float64, float64) {
+	b := img.Bounds()
+	x0 := int(u0 * float64(b.Dx()))
+	x1 := int(u1 * float64(b.Dx()))
+	y0 := int(v0 * float64(b.Dy()))
+	y1 := int(v1 * float64(b.Dy()))
+	minL := math.Inf(1)
+	for y := y0; y <= y1; y++ {
+		for x := x0; x <= x1; x++ {
+			r, g, bl, _ := img.At(x, y).RGBA()
+			l := 0.299*float64(r>>8) + 0.587*float64(g>>8) + 0.114*float64(bl>>8)
+			if l < minL {
+				minL = l
+			}
+		}
+	}
+	thresh := minL + 30
+	var sumW, sumU, sumV float64
+	for y := y0; y <= y1; y++ {
+		for x := x0; x <= x1; x++ {
+			r, g, bl, _ := img.At(x, y).RGBA()
+			l := 0.299*float64(r>>8) + 0.587*float64(g>>8) + 0.114*float64(bl>>8)
+			if l <= thresh {
+				w := (thresh - l) * (thresh - l)
+				sumW += w
+				sumU += w * float64(x)
+				sumV += w * float64(y)
+			}
+		}
+	}
+	if sumW == 0 {
+		return u0, v0
+	}
+	return (sumU / sumW) / float64(b.Dx()), (sumV / sumW) / float64(b.Dy())
+}
+
+// buildImg1LikePelt builds a 1024x1024 misaligned face pelt mimicking the real
+// OpenAI-generated /tmp/img1.png failure: tan skin, dark hair, low brows at
+// v≈0.33, eyes at v≈0.371 (u 0.409/0.591), mouth at v≈0.592 (u 0.420..0.580),
+// chin at v≈0.725, hairline at v≈0.181, and bare neck skin to v=1.0 (no collar).
+func buildImg1LikePelt(size int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, size, size))
+	skinTop := hexRGB("#dcb094")
+	skinMid := hexRGB("#c79779")
+	skinNeck := hexRGB("#b38266")
+	for y := 0; y < size; y++ {
+		v := float64(y) / float64(size-1)
+		var c rgbf
+		if v < 0.5 {
+			c = lerpRGB(skinTop, skinMid, v/0.5)
+		} else {
+			c = lerpRGB(skinMid, skinNeck, (v-0.5)/0.5)
+		}
+		for x := 0; x < size; x++ {
+			img.SetRGBA(x, y, c.rgba())
+		}
+	}
+
+	hair := hexRGB("#2c2019")
+	testFillRect(img, size, 0.30, 0.70, 0.00, 0.181, hair)
+	testFillRect(img, size, 0.00, 0.16, 0.00, 0.50, hair)
+	testFillRect(img, size, 0.84, 1.00, 0.00, 0.50, hair)
+	testFillRect(img, size, 0.245, 0.278, 0.181, 0.40, hair)
+	testFillRect(img, size, 0.722, 0.755, 0.181, 0.40, hair)
+
+	// Low-set brows.
+	brow := hexRGB("#3b2b22")
+	testFillRect(img, size, 0.350, 0.440, 0.318, 0.342, brow)
+	testFillRect(img, size, 0.560, 0.650, 0.318, 0.342, brow)
+
+	// Eyes at v≈0.371, u 0.409/0.591.
+	sclera := hexRGB("#eceae4")
+	iris := hexRGB("#4a7d8f")
+	pupil := hexRGB("#14181f")
+	testDrawEye(img, size, 0.409, 0.371, sclera, iris, pupil)
+	testDrawEye(img, size, 0.591, 0.371, sclera, iris, pupil)
+
+	// Nose tip sub-nasal shadow and two nostril shadows.
+	testShadeEllipse(img, size, 0.500, 0.514, 0.050, 0.030, 0.16)
+	testShadeEllipse(img, size, 0.462, 0.528, 0.022, 0.012, 0.30)
+	testShadeEllipse(img, size, 0.538, 0.528, 0.022, 0.012, 0.30)
+
+	// Mouth at v≈0.592 spanning u 0.420..0.580 (half-width 0.080).
+	lipUpper := hexRGB("#a1655c")
+	lipLower := hexRGB("#b6776d")
+	seam := hexRGB("#2d1513")
+	testFillRect(img, size, 0.420, 0.580, 0.560, 0.590, lipUpper)
+	testFillRect(img, size, 0.420, 0.580, 0.594, 0.624, lipLower)
+	testFillRect(img, size, 0.420, 0.580, 0.590, 0.594, seam)
+
+	// Chin crease at v≈0.725.
+	testShadeEllipse(img, size, 0.500, 0.725, 0.10, 0.015, 0.10)
+
+	// Side pelt ears (so EarsPresent == true).
+	earFold := hexRGB("#9a6f56")
+	testFillRect(img, size, 0.155, 0.255, 0.388, 0.575, lerpRGB(skinMid, skinNeck, 0.5))
+	testFillRect(img, size, 0.185, 0.220, 0.410, 0.550, earFold)
+	testFillRect(img, size, 0.745, 0.845, 0.388, 0.575, lerpRGB(skinMid, skinNeck, 0.5))
+	testFillRect(img, size, 0.780, 0.815, 0.410, 0.550, earFold)
+
+	return img
+}
+
+func TestGoldeneyeVisionPromptHasNoCanonicalCoordsAndHighDetail(t *testing.T) {
+	if strings.Contains(visionPrompt, `"eye_v": 45`) {
+		t.Fatalf("visionPrompt still parrots canonical eye_v 45")
+	}
+	if strings.Contains(visionPrompt, `"mouth_v": 68`) {
+		t.Fatalf("visionPrompt still parrots canonical mouth_v 68")
+	}
+	// The prompt must still enumerate the exact 29-key contract.
+	for _, key := range []string{
+		"pelt_left_u", "pelt_right_u", "left_ear_u", "right_ear_u", "ears_present",
+		"left_eye_outer_u", "left_eye_u", "left_eye_inner_u", "center_u",
+		"right_eye_inner_u", "right_eye_u", "right_eye_outer_u",
+		"mouth_left_u", "mouth_right_u", "hair_top_v", "hairline_v", "brow_v",
+		"eye_top_v", "eye_v", "eye_bottom_v", "nose_tip_v", "upper_lip_top_v",
+		"mouth_v", "lower_lip_bottom_v", "chin_v", "neck_skin_end_center_v",
+		"ear_top_v", "ear_bottom_v", "neck_skin_end_side_v",
+	} {
+		if !strings.Contains(visionPrompt, `"`+key+`"`) {
+			t.Fatalf("visionPrompt missing key %q", key)
+		}
+	}
+
+	// openAIVision must send "detail": "high" in the image_url payload.
+	rulerPNG := renderInspectionPNG(buildShiftedCollaredPelt(256), 768)
+	visionRT := &mockVisionRT{t: t, resp: shiftedCollaredVisionJSON()}
+	_, err := openAIVision(context.Background(), GoldeneyeAlignOptions{
+		OpenAIBaseURL: "https://api.openai.com/v1",
+		OpenAIAPIKey:  "sk-test",
+		HTTPClient:    &http.Client{Transport: visionRT},
+	}, rulerPNG, visionPrompt)
+	if err != nil {
+		t.Fatalf("openAIVision: %v", err)
+	}
+	detail, ok := visionRT.imageDetail()
+	if !ok || detail != "high" {
+		t.Fatalf("image_url detail = %q (set=%v), want %q", detail, ok, "high")
+	}
+}
+
+func TestAlignGoldeneyeUVTextureRejectsParrotedVision(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pelt *image.RGBA
+	}{
+		{"shiftedCollared", buildShiftedCollaredPelt(1024)},
+		{"img1Like", buildImg1LikePelt(1024)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := encodeTestPNG(tc.pelt)
+			visionRT := &mockVisionRT{t: t, resp: canonicalVisionJSON()}
+			httpc := &http.Client{Transport: visionRT}
+			res, err := AlignGoldeneyeUVTexture(context.Background(), raw, GoldeneyeAlignOptions{
+				OpenAIBaseURL: "https://api.openai.com/v1",
+				OpenAIAPIKey:  "sk-test",
+				HTTPClient:    httpc,
+				OutSize:       1024,
+			})
+			if err != nil {
+				t.Fatalf("AlignGoldeneyeUVTexture: %v", err)
+			}
+			if res.Method != "heuristic" {
+				t.Fatalf("method = %q, want heuristic (parroted vision must be rejected)", res.Method)
+			}
+			img := decodeTestPNG(t, res.PNG)
+
+			// Pupils land within ±0.008 of (0.393/0.607, 0.445).
+			lu, lv := darkRegionCentroid(img, 0.373, 0.413, 0.425, 0.465)
+			assertNear(t, "left pupil u", lu, 0.393, 0.008)
+			assertNear(t, "left pupil v", lv, 0.445, 0.008)
+			ru, rv := darkRegionCentroid(img, 0.587, 0.627, 0.425, 0.465)
+			assertNear(t, "right pupil u", ru, 0.607, 0.008)
+			assertNear(t, "right pupil v", rv, 0.445, 0.008)
+
+			// Mouth seam lands within ±0.008 of 0.680.
+			_, mv := darkRegionCentroid(img, 0.40, 0.60, 0.66, 0.70)
+			assertNear(t, "mouth v", mv, 0.680, 0.008)
+
+			// Mouth width is NOT over-stretched (source mouthHalf ~0.092).
+			mouthHalf := 0.5 * (res.Landmarks.MouthRightU - res.Landmarks.MouthLeftU)
+			assertNear(t, "mouthHalf", mouthHalf, 0.092, 0.018)
+		})
+	}
+}
+
+func TestAlignGoldeneyeUVTextureRefinesJitteredVision(t *testing.T) {
+	pelt := buildShiftedCollaredPelt(1024)
+	raw := encodeTestPNG(pelt)
+	visionRT := &mockVisionRT{t: t, resp: jitteredVisionJSON()}
+	httpc := &http.Client{Transport: visionRT}
+	res, err := AlignGoldeneyeUVTexture(context.Background(), raw, GoldeneyeAlignOptions{
+		OpenAIBaseURL: "https://api.openai.com/v1",
+		OpenAIAPIKey:  "sk-test",
+		HTTPClient:    httpc,
+		OutSize:       1024,
+	})
+	if err != nil {
+		t.Fatalf("AlignGoldeneyeUVTexture: %v", err)
+	}
+	if res.Method != "vision" {
+		t.Fatalf("method = %q, want vision (accurate-but-jittered vision must be accepted)", res.Method)
+	}
+	img := decodeTestPNG(t, res.PNG)
+
+	lu, lv := darkRegionCentroid(img, 0.373, 0.413, 0.425, 0.465)
+	assertNear(t, "left pupil u", lu, 0.393, 0.008)
+	assertNear(t, "left pupil v", lv, 0.445, 0.008)
+	ru, rv := darkRegionCentroid(img, 0.587, 0.627, 0.425, 0.465)
+	assertNear(t, "right pupil u", ru, 0.607, 0.008)
+	assertNear(t, "right pupil v", rv, 0.445, 0.008)
+	_, mv := darkRegionCentroid(img, 0.40, 0.60, 0.66, 0.70)
+	assertNear(t, "mouth v", mv, 0.680, 0.008)
+}
+
+func TestTopCornerCleanupPreservesDarkTexturedHair(t *testing.T) {
+	s := 512
+
+	// (a) Dark textured hair (lum 10..20, strand variation) must be preserved —
+	// it must not be overwritten into flat horizontal stripes.
+	img := image.NewRGBA(image.Rect(0, 0, s, s))
+	for y := 0; y < int(0.12*float64(s)); y++ {
+		for x := 0; x < int(0.08*float64(s)); x++ {
+			v := byte(10 + (x*7+y*3)%11)
+			img.SetRGBA(x, y, color.RGBA{v, v + 1, v, 255})
+		}
+	}
+	before := img.RGBAAt(4, 4)
+	topCornerCleanup(img, s)
+	if after := img.RGBAAt(4, 4); after != before {
+		t.Fatalf("textured hair pixel was overwritten: before=%+v after=%+v", before, after)
+	}
+	var distinct int
+	first := img.RGBAAt(0, 4)
+	for x := 1; x < int(0.08*float64(s)); x++ {
+		if img.RGBAAt(x, 4) != first {
+			distinct++
+		}
+	}
+	if distinct == 0 {
+		t.Fatalf("corner row was flattened into a constant stripe")
+	}
+
+	// (b) A flat #000000 corner frame IS cleaned via mirror-copy (not left black).
+	img2 := image.NewRGBA(image.Rect(0, 0, s, s))
+	for y := 0; y < s; y++ {
+		for x := 0; x < s; x++ {
+			img2.SetRGBA(x, y, color.RGBA{120, 120, 120, 255})
+		}
+	}
+	for y := 0; y < int(0.12*float64(s)); y++ {
+		for x := 0; x < int(0.08*float64(s)); x++ {
+			img2.SetRGBA(x, y, color.RGBA{0, 0, 0, 255})
+		}
+	}
+	brown := color.RGBA{0x5a, 0x40, 0x34, 255}
+	for y := 0; y < int(0.12*float64(s)); y++ {
+		for x := int(0.10 * float64(s)); x < int(0.20*float64(s)); x++ {
+			img2.SetRGBA(x, y, brown)
+		}
+	}
+	topCornerCleanup(img2, s)
+	if c := img2.RGBAAt(4, 4); c.R <= 8 && c.G <= 8 && c.B <= 8 {
+		t.Fatalf("flat black corner frame not cleaned: %+v", c)
+	}
+	if c := img2.RGBAAt(int(0.02*float64(s)), 4); c != brown {
+		t.Fatalf("cleaned corner not mirror-copied hair: got %+v want %+v", c, brown)
 	}
 }

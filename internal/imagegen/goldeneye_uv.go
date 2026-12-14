@@ -566,19 +566,21 @@ func drawCircle(cu, cv, r float64, c rgbf, img *image.RGBA, size int) {
 // directly off the cyan ruler grid overlaid on the inspection PNG.
 const visionPrompt = `You are a precise face-pelt landmark annotator. This image is a flat 2D unfolded human head-skin UV texture (a "face pelt") with a cyan percentage ruler grid overlaid on top. The grid lines mark exact percentages: every thick cyan line is a multiple of 10 (10, 20, 30 ... 90), and thin lines mark 5% steps, with the numbers 10..90 printed along the top/bottom/left/right margins. u% increases left-to-right, v% increases top-to-bottom.
 
-Return STRICT JSON ONLY (no markdown, no commentary) with these keys, each a number in the range 0..100 EXCEPT ears_present (boolean true/false). Use the ruler grid to read exact [0..100] percentages:
+Return STRICT JSON ONLY (no markdown, no commentary) with EXACTLY these 29 keys. Every value is a number in the range 0..100 EXCEPT ears_present (boolean true/false). The <number>/<boolean> placeholders below are NOT example values: there are deliberately NO numeric examples, because any typical/default/canonical coordinate you might copy is wrong for this specific image. Read every value off the cyan ruler grid:
 {
- "pelt_left_u": 0, "pelt_right_u": 100,
- "left_ear_u": 20, "right_ear_u": 80, "ears_present": true,
- "left_eye_outer_u": 34, "left_eye_u": 39, "left_eye_inner_u": 44,
- "center_u": 50, "right_eye_inner_u": 56, "right_eye_u": 61, "right_eye_outer_u": 66,
- "mouth_left_u": 41, "mouth_right_u": 59,
- "hair_top_v": 2, "hairline_v": 25, "brow_v": 36,
- "eye_top_v": 42, "eye_v": 45, "eye_bottom_v": 47,
- "nose_tip_v": 56, "upper_lip_top_v": 65, "mouth_v": 68, "lower_lip_bottom_v": 72,
- "chin_v": 80, "neck_skin_end_center_v": 99, "ear_top_v": 39, "ear_bottom_v": 57,
- "neck_skin_end_side_v": 99
+ "pelt_left_u": <number>, "pelt_right_u": <number>,
+ "left_ear_u": <number>, "right_ear_u": <number>, "ears_present": <boolean>,
+ "left_eye_outer_u": <number>, "left_eye_u": <number>, "left_eye_inner_u": <number>,
+ "center_u": <number>, "right_eye_inner_u": <number>, "right_eye_u": <number>, "right_eye_outer_u": <number>,
+ "mouth_left_u": <number>, "mouth_right_u": <number>,
+ "hair_top_v": <number>, "hairline_v": <number>, "brow_v": <number>,
+ "eye_top_v": <number>, "eye_v": <number>, "eye_bottom_v": <number>,
+ "nose_tip_v": <number>, "upper_lip_top_v": <number>, "mouth_v": <number>, "lower_lip_bottom_v": <number>,
+ "chin_v": <number>, "neck_skin_end_center_v": <number>, "ear_top_v": <number>, "ear_bottom_v": <number>,
+ "neck_skin_end_side_v": <number>
 }
+
+MEASURE, NEVER GUESS: each number must be the percentage where that feature ACTUALLY sits against the thick cyan 10% lines and the thin 5% lines in THIS specific image, not a typical, default, or canonical coordinate. Trust the pixels you see, not any memorized face proportions.
 
 IMPORTANT: "neck_skin_end_center_v" and "neck_skin_end_side_v" are the LOWEST v% (largest v value) of bare human neck/throat skin — strictly ABOVE any shirt, jacket, armor, collar, necklace, or dark border frame. If such clothing/border is present, report the skin edge just above it, NOT the bottom edge. If there is no clothing and skin reaches the bottom, report 100.`
 
@@ -883,7 +885,8 @@ func openAIVision(ctx context.Context, opts GoldeneyeAlignOptions, rulerPNG []by
 				"content": []any{
 					map[string]any{"type": "text", "text": prompt},
 					map[string]any{"type": "image_url", "image_url": map[string]any{
-						"url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(rulerPNG),
+						"url":    "data:image/png;base64," + base64.StdEncoding.EncodeToString(rulerPNG),
+						"detail": "high",
 					}},
 				},
 			},
@@ -1104,11 +1107,16 @@ type skinStats struct {
 // DetectGoldeneyeLandmarksHeuristic runs the pure-Go deterministic detector.
 func DetectGoldeneyeLandmarksHeuristic(src image.Image) GoldeneyeDetectedLandmarks {
 	g := newFGrid(src, 512)
-	lm := GoldeneyeDetectedLandmarks{}
-
-	// 2. Central facial skin color distribution (u 0.38..0.62, v 0.22..0.52),
-	//    excluding the darkest 25% (hair/brow/pupil) and brightest 5% (specular).
 	skin := estimateSkin(g)
+	return detectGoldeneyeLandmarksHeuristicGrid(g, skin)
+}
+
+// detectGoldeneyeLandmarksHeuristicGrid runs the deterministic detector against
+// a pre-built fgrid and central-skin distribution. It is factored out so the
+// vision-verification path can compute the heuristic landmarks exactly once and
+// share them with AlignGoldeneyeUVTexture without duplicating work.
+func detectGoldeneyeLandmarksHeuristicGrid(g *fgrid, skin skinStats) GoldeneyeDetectedLandmarks {
+	lm := GoldeneyeDetectedLandmarks{}
 
 	// 3. Outer dark/uniform border margins.
 	lm.PeltLeftU = detectLeftBorder(g)
@@ -1550,7 +1558,122 @@ func detectEyes(g *fgrid, s skinStats, vLo, vHi float64) (float64, float64) {
 			}
 		}
 	}
-	return bestV, bestDU
+	return refineEyeCenters(g, bestV, bestDU)
+}
+
+// refineEyeCenters refines a coarse symmetric eye-center estimate (eyeV, du) to
+// sub-pixel accuracy by independently locating each eye's dark iris/pupil core
+// and re-averaging. The refinement shift is sanity-clamped so it can never jump
+// from a true pupil up to an eyebrow or lash line.
+func refineEyeCenters(g *fgrid, eyeV, du float64) (float64, float64) {
+	lx, rx := 0.5-du, 0.5+du
+	lu, lv := refineEyeCenter(g, lx, eyeV)
+	ru, rv := refineEyeCenter(g, rx, eyeV)
+	refV := 0.5 * (lv + rv)
+	refDU := 0.5 * ((0.5 - lu) + (ru - 0.5))
+
+	dV := refV - eyeV
+	if dV > 0.018 {
+		refV = eyeV + 0.018
+	} else if dV < -0.018 {
+		refV = eyeV - 0.018
+	}
+	dDU := refDU - du
+	if dDU > 0.016 {
+		refDU = du + 0.016
+	} else if dDU < -0.016 {
+		refDU = du - 0.016
+	}
+	return refV, refDU
+}
+
+// refineEyeCenter locates the dark iris/pupil core around a coarse eye center
+// (cu, cv): it finds the darkest 3x3 patch in a tight ±0.022 window, then takes
+// the darkness-weighted centroid of pixels at or below the adaptive dark-core
+// threshold, restricted to ±0.018 of that darkest patch so lashes/brows cannot
+// pull the centroid off the pupil.
+func refineEyeCenter(g *fgrid, cu, cv float64) (float64, float64) {
+	x0 := int((cu - 0.022) * float64(g.w))
+	x1 := int((cu + 0.022) * float64(g.w))
+	y0 := int((cv - 0.022) * float64(g.h))
+	y1 := int((cv + 0.022) * float64(g.h))
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 >= g.w {
+		x1 = g.w - 1
+	}
+	if y1 >= g.h {
+		y1 = g.h - 1
+	}
+
+	minL := math.Inf(1)
+	var lums []float64
+	for y := y0; y <= y1; y++ {
+		for x := x0; x <= x1; x++ {
+			l := float64(g.l[g.idx(x, y)])
+			lums = append(lums, l)
+			if l < minL {
+				minL = l
+			}
+		}
+	}
+	if len(lums) == 0 {
+		return cu, cv
+	}
+	sort.Float64s(lums)
+	hiL := lums[int(float64(len(lums))*0.75)]
+	if hiL <= minL {
+		hiL = minL + 0.05
+	}
+	thresh := minL + 0.25*(hiL-minL)
+
+	// Darkest 3x3 patch center.
+	bestPX, bestPY := -1, -1
+	bestPLum := math.Inf(1)
+	for y := y0; y+2 <= y1; y++ {
+		for x := x0; x+2 <= x1; x++ {
+			var s float64
+			for dy := 0; dy < 3; dy++ {
+				for dx := 0; dx < 3; dx++ {
+					s += float64(g.l[g.idx(x+dx, y+dy)])
+				}
+			}
+			s /= 9
+			if s < bestPLum {
+				bestPLum = s
+				bestPX = x + 1
+				bestPY = y + 1
+			}
+		}
+	}
+	if bestPX < 0 {
+		return cu, cv
+	}
+
+	r := 0.018 * float64(g.w)
+	var sumW, sumU, sumV float64
+	for y := y0; y <= y1; y++ {
+		for x := x0; x <= x1; x++ {
+			if math.Abs(float64(x-bestPX)) > r || math.Abs(float64(y-bestPY)) > r {
+				continue
+			}
+			l := float64(g.l[g.idx(x, y)])
+			if l <= thresh {
+				w := (thresh - l) * (thresh - l)
+				sumW += w
+				sumU += w * float64(x)
+				sumV += w * float64(y)
+			}
+		}
+	}
+	if sumW <= 0 {
+		return cu, cv
+	}
+	return (sumU / sumW) / float64(g.w), (sumV / sumW) / float64(g.h)
 }
 
 func detectBrow(g *fgrid, eyeV, eyeToMouth, leftEyeU, rightEyeU float64) float64 {
@@ -1575,13 +1698,11 @@ func detectBrow(g *fgrid, eyeV, eyeToMouth, leftEyeU, rightEyeU float64) float64
 	return float64(best) / float64(g.h)
 }
 
-func mouthScore(g *fgrid, s skinStats, v, centerU, eyeV, expectedETM float64) float64 {
-	// The parting seam is a narrow, very dark horizontal line with warm reddish
-	// lips above/below. Score it with a multi-scale LOCAL vertical trough, a
-	// horizontal-line vertical gradient (|dL/dy|, not |dL/dx| which is high on
-	// two separate nostril holes), lip vermilion redness excess over baseline
-	// skin redness, a center-continuity anti-nostril guard, and a gentle
-	// anatomical prior around eyeV + expectedETM.
+// mouthEvidenceScore is the pixel-only evidence that a horizontal mouth parting
+// seam sits at v (local vertical trough + vertical edge + lip redness excess -
+// nostril columella penalty). It deliberately omits the anatomical prior so it
+// can be used to verify/refine a VLM readout against actual image pixels.
+func mouthEvidenceScore(g *fgrid, s skinStats, v, centerU float64) float64 {
 	troughU0, troughU1 := centerU-0.065, centerU+0.065
 	troughNarrow := 0.5*(bandLum(g, v-0.012, troughU0, troughU1)+bandLum(g, v+0.012, troughU0, troughU1)) -
 		bandLum(g, v, troughU0, troughU1)
@@ -1602,9 +1723,18 @@ func mouthScore(g *fgrid, s skinStats, v, centerU, eyeV, expectedETM float64) fl
 		0.5*(windowLum(g, centerU-0.032, v, 0.010)+windowLum(g, centerU+0.032, v, 0.010))
 	nostrilPenalty := math.Max(0, centerColumella)
 
-	priorPenalty := 12.0 * (v - (eyeV + expectedETM)) * (v - (eyeV + expectedETM))
+	return 2.8*localTrough + 0.9*vEdge + 2.2*lipRedExcess - 2.0*nostrilPenalty
+}
 
-	return 2.8*localTrough + 0.9*vEdge + 2.2*lipRedExcess - 2.0*nostrilPenalty - priorPenalty
+func mouthScore(g *fgrid, s skinStats, v, centerU, eyeV, expectedETM float64) float64 {
+	// The parting seam is a narrow, very dark horizontal line with warm reddish
+	// lips above/below. Score it with a multi-scale LOCAL vertical trough, a
+	// horizontal-line vertical gradient (|dL/dy|, not |dL/dx| which is high on
+	// two separate nostril holes), lip vermilion redness excess over baseline
+	// skin redness, a center-continuity anti-nostril guard, and a gentle
+	// anatomical prior around eyeV + expectedETM.
+	priorPenalty := 12.0 * (v - (eyeV + expectedETM)) * (v - (eyeV + expectedETM))
+	return mouthEvidenceScore(g, s, v, centerU) - priorPenalty
 }
 
 // rowRGminusG returns the mean (R - G) redness across a horizontal band, used
@@ -1647,35 +1777,187 @@ func detectMouth(g *fgrid, s skinStats, vLo, vHi, centerU, eyeV, expectedETM flo
 }
 
 func measureMouthExtent(g *fgrid, mouthV, centerU, du float64) (float64, float64) {
-	y := int(mouthV * float64(g.h))
-	if y >= g.h {
-		y = g.h - 1
-	}
-	// Find the dark seam extent around the center using a threshold relative to
-	// the row's own luminance (robust to overall texture brightness).
-	rowLum := bandLum(g, mouthV, centerU-0.14, centerU+0.14)
-	thresh := rowLum - 0.10
-	if thresh < 0.30 {
-		thresh = 0.30
-	}
-	var left, right float64
-	for d := 0.04; d <= 0.12; d += 0.005 {
-		if windowLum(g, centerU-d, mouthV, 0.012) < thresh {
-			left = centerU - d
+	// Minimum luminance in a thin vertical strip around the mouth row, averaged
+	// over a tiny 3-pixel horizontal span to suppress noise while still finding
+	// the thin tapered mouth corners.
+	stripMin := func(u float64) float64 {
+		y0 := int((mouthV - 0.006) * float64(g.h))
+		y1 := int((mouthV + 0.006) * float64(g.h))
+		if y0 < 0 {
+			y0 = 0
 		}
-		if windowLum(g, centerU+d, mouthV, 0.012) < thresh {
-			right = centerU + d
+		if y1 >= g.h {
+			y1 = g.h - 1
+		}
+		x0 := int((u - 0.003) * float64(g.w))
+		x1 := int((u + 0.003) * float64(g.w))
+		if x0 < 0 {
+			x0 = 0
+		}
+		if x1 >= g.w {
+			x1 = g.w - 1
+		}
+		mn := math.Inf(1)
+		for y := y0; y <= y1; y++ {
+			var s float64
+			var n int
+			for x := x0; x <= x1; x++ {
+				s += float64(g.l[g.idx(x, y)])
+				n++
+			}
+			if n == 0 {
+				continue
+			}
+			if s/float64(n) < mn {
+				mn = s / float64(n)
+			}
+		}
+		return mn
+	}
+
+	// Local surround skin above and below the seam row.
+	surround := func(u float64) float64 {
+		return 0.5 * (bandLum(g, mouthV-0.028, u-0.006, u+0.006) + bandLum(g, mouthV+0.028, u-0.006, u+0.006))
+	}
+
+	centerDrop := surround(centerU) - stripMin(centerU)
+	if centerDrop < 0.01 {
+		centerDrop = 0.01
+	}
+
+	// Walk outward from the center until the dark parting seam terminates (a
+	// small 1-step gap tolerance rides over tiny lip creases).
+	measureHalf := func(dir float64) float64 {
+		last := 0.0
+		gaps := 0
+		for d := 0.010; d <= 0.125; d += 0.002 {
+			u := centerU + dir*d
+			if surround(u)-stripMin(u) >= 0.28*centerDrop {
+				last = d
+				gaps = 0
+			} else {
+				gaps++
+				if gaps > 1 {
+					break
+				}
+			}
+		}
+		return last
+	}
+	leftHalf := measureHalf(-1)
+	rightHalf := measureHalf(1)
+
+	// Clamp to anatomically safe bounds relative to the eye half-span du so a
+	// thin seam can never stretch the lips > 1.5x horizontally.
+	lo := clampVal(du*0.74, 0.058, 0.090)
+	hi := clampVal(du*1.32, 0.085, 0.125)
+	defHalf := clampVal(du*0.92, lo, hi)
+	if leftHalf <= 0 && rightHalf <= 0 {
+		return centerU - defHalf, centerU + defHalf
+	}
+	if leftHalf <= 0 {
+		leftHalf = rightHalf
+	}
+	if rightHalf <= 0 {
+		rightHalf = leftHalf
+	}
+	half := clampVal(0.5*(leftHalf+rightHalf), lo, hi)
+	return centerU - half, centerU + half
+}
+
+// bestLocalEyeScore searches a small window around (v, du) for the best local
+// eye-pair peak, returning (bestV, bestDU, bestScore).
+func bestLocalEyeScore(g *fgrid, s skinStats, v, du float64) (float64, float64, float64) {
+	bestV, bestDU := v, du
+	best := math.Inf(-1)
+	for dv := -0.030; dv <= 0.030; dv += 0.002 {
+		for ddu := -0.020; ddu <= 0.020; ddu += 0.002 {
+			vv := v + dv
+			d := du + ddu
+			if vv < 0.04 || vv > 0.96 || d < 0.03 || d > 0.20 {
+				continue
+			}
+			sc := eyePairScore(g, s, vv, d)
+			if sc > best {
+				best = sc
+				bestV = vv
+				bestDU = d
+			}
 		}
 	}
-	// Default proportionally to intercanthal width when corner contrast is subtle.
-	half := clampVal(du*0.92, 0.055, 0.092)
-	if left == 0 {
-		left = centerU - half
+	return bestV, bestDU, best
+}
+
+// bestLocalMouthScore searches a small vertical window around v for the best
+// pixel-only mouth-seam evidence, returning (bestV, bestScore).
+func bestLocalMouthScore(g *fgrid, s skinStats, v, centerU float64) (float64, float64) {
+	bestV := v
+	best := math.Inf(-1)
+	for dv := -0.028; dv <= 0.028; dv += 0.002 {
+		vv := v + dv
+		if vv < 0.04 || vv > 0.96 {
+			continue
+		}
+		sc := mouthEvidenceScore(g, s, vv, centerU)
+		if sc > best {
+			best = sc
+			bestV = vv
+		}
 	}
-	if right == 0 {
-		right = centerU + half
+	return bestV, best
+}
+
+// verifyAndRefineVisionLandmarks cross-checks a VLM readout against actual image
+// pixels and, when accepted, refines its eye centers and mouth seam to local
+// sub-pixel peaks. It returns false to reject a readout that parroted canonical
+// coordinates or otherwise missed the real features, so the caller falls back
+// to the deterministic heuristic.
+func verifyAndRefineVisionLandmarks(g *fgrid, skin skinStats, vlm, hlm GoldeneyeDetectedLandmarks) (GoldeneyeDetectedLandmarks, bool) {
+	vlmDU := 0.5 * (vlm.RightEyeU - vlm.LeftEyeU)
+	bestEyeV, bestEyeDU, vlmEyeScore := bestLocalEyeScore(g, skin, vlm.EyeV, vlmDU)
+
+	hlmDU := 0.5 * (hlm.RightEyeU - hlm.LeftEyeU)
+	_, _, hlmEyeScore := bestLocalEyeScore(g, skin, hlm.EyeV, hlmDU)
+
+	// If the heuristic found strong eyes but the VLM's best local eye peak is far
+	// weaker, the VLM parroted canonical coords (landing on cheek skin) instead of
+	// the real eyes.
+	if hlmEyeScore > 0.18 && (vlmEyeScore < 0.50*hlmEyeScore || vlmEyeScore < 0.06) {
+		return vlm, false
 	}
-	return left, right
+
+	// Refine the accepted eye centers sub-pixel and shift the eye-opening and
+	// eye-corner bounds consistently with the refined centers.
+	eyeV, du := refineEyeCenters(g, bestEyeV, bestEyeDU)
+	dEyeV := eyeV - vlm.EyeV
+	dLeftU := (0.5 - du) - vlm.LeftEyeU
+	dRightU := (0.5 + du) - vlm.RightEyeU
+	vlm.EyeV = eyeV
+	vlm.EyeTopV += dEyeV
+	vlm.EyeBottomV += dEyeV
+	vlm.LeftEyeU = 0.5 - du
+	vlm.RightEyeU = 0.5 + du
+	vlm.LeftEyeOuterU += dLeftU
+	vlm.LeftEyeInnerU += dLeftU
+	vlm.RightEyeInnerU += dRightU
+	vlm.RightEyeOuterU += dRightU
+
+	// Mouth verification: compare the VLM's best local seam evidence against the
+	// heuristic's seam evidence at the heuristic's mouth row.
+	bestMouthV, vlmMouthEv := bestLocalMouthScore(g, skin, vlm.MouthV, vlm.CenterU)
+	hlmMouthEv := mouthEvidenceScore(g, skin, hlm.MouthV, hlm.CenterU)
+	if hlmMouthEv > 0.12 && math.Abs(vlm.MouthV-hlm.MouthV) > 0.035 && vlmMouthEv < 0.45*hlmMouthEv {
+		return vlm, false
+	}
+
+	// Snap the mouth seam to the refined local peak and shift the lip bounds by
+	// the same small delta.
+	dMouthV := bestMouthV - vlm.MouthV
+	vlm.MouthV = bestMouthV
+	vlm.UpperLipTopV += dMouthV
+	vlm.LowerLipBottomV += dMouthV
+
+	return vlm, true
 }
 
 func detectNoseTip(g *fgrid, vLo, vHi, def float64) float64 {
@@ -1890,6 +2172,17 @@ func sanitizeLandmarks(lm GoldeneyeDetectedLandmarks) GoldeneyeDetectedLandmarks
 	lm.RightEyeOuterU = 0.5 * (lm.RightEyeOuterU + (center + (center - lm.LeftEyeOuterU)))
 	lm.MouthLeftU = 0.5 * (lm.MouthLeftU + (center - (lm.MouthRightU - center)))
 	lm.MouthRightU = 0.5 * (lm.MouthRightU + (center + (center - lm.MouthLeftU)))
+
+	// Soft safety floor: the mouth half-width must stay >= 0.68 * eye half-span
+	// so neither Vision nor the heuristic can ever produce a frog-stretched
+	// (>1.5x) mouth from a narrow mouth estimate.
+	du := 0.5 * (lm.RightEyeU - lm.LeftEyeU)
+	mouthHalf := 0.5 * (lm.MouthRightU - lm.MouthLeftU)
+	if mouthHalf < 0.68*du {
+		mouthHalf = 0.68 * du
+		lm.MouthLeftU = center - mouthHalf
+		lm.MouthRightU = center + mouthHalf
+	}
 
 	// Hard guard against a noisy VLM inner-canthus readout ever pinching the nose
 	// bridge: the inner canthi must stay at least 0.42*du away from the face
@@ -2119,7 +2412,15 @@ func warpGoldeneye(src image.Image, lm GoldeneyeDetectedLandmarks, outSize int) 
 	mUScalp := newPCHIP(uScalpDst, uScalpSrc)
 
 	// Front-face vertical mapping: v_dst -> v_src.
-	vFrontDst := []float64{0.000, 0.110, gUVHairline, gUVBrow, gUVEyeTop, gUVEye, gUVEyeBottom,
+	// The brow destination is adaptive: cap the vertical stretch between BrowV
+	// and EyeTopV at 1.45 so naturally low-set brows (small EyeTopV - BrowV)
+	// are not smeared 2.5x thick into the upper eyelids. High brows still map to
+	// gUVBrow; low brows move down toward gUVEyeTop-0.026 (still above the
+	// 0.408 upper-eyelid sampling band and never above gUVBrow).
+	srcGap := lm.EyeTopV - lm.BrowV
+	browDst := clampVal(gUVEyeTop-srcGap*1.45, gUVBrow, gUVEyeTop-0.026)
+
+	vFrontDst := []float64{0.000, 0.110, gUVHairline, browDst, gUVEyeTop, gUVEye, gUVEyeBottom,
 		0.572, gUVUpperLipTop, gUVMouth, gUVLowerLipBottom, gUVChin, 0.920, 1.000}
 	hairMidV := lm.HairTopV + 0.38*(lm.HairlineV-lm.HairTopV)
 	neckMidV := lm.ChinV + 0.68*(lm.NeckSkinEndV-lm.ChinV)
@@ -2354,28 +2655,77 @@ func clampByte(v float64) float64 {
 	return v
 }
 
-// topCornerCleanup removes dark corner frame remnants in v < 0.12 using
-// adjacent hair pixels.
+// topCornerCleanup removes dark rounded-frame corner remnants in v < 0.12. It
+// only touches a pixel that is near-pure-black AND whose 3x3 neighborhood has
+// near-zero color range (a flat black border, not textured hair), and it
+// mirror-copies from the nearest clean hair column instead of repeating one
+// constant pixel horizontally.
 func topCornerCleanup(img *image.RGBA, s int) {
+	cleanLeft := int(0.10 * float64(s))
+	cleanRight := s - 1 - int(0.10*float64(s))
 	for y := 0; y < int(0.12*float64(s)); y++ {
 		for x := 0; x < int(0.08*float64(s)); x++ {
-			c := img.RGBAAt(x, y)
-			lum := 0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B)
-			if lum < 18 {
-				// Replace with nearest hair pixel to the right.
-				src := img.RGBAAt(int(0.10*float64(s)), y)
-				img.SetRGBA(x, y, src)
+			if !isFlatBlackCorner(img, x, y, s) {
+				continue
 			}
+			srcX := 2*cleanLeft - x
+			if srcX >= s {
+				srcX = s - 1
+			}
+			img.SetRGBA(x, y, img.RGBAAt(srcX, y))
 		}
 		for x := s - int(0.08*float64(s)); x < s; x++ {
-			c := img.RGBAAt(x, y)
-			lum := 0.299*float64(c.R) + 0.587*float64(c.G) + 0.114*float64(c.B)
-			if lum < 18 {
-				src := img.RGBAAt(s-1-int(0.10*float64(s)), y)
-				img.SetRGBA(x, y, src)
+			if !isFlatBlackCorner(img, x, y, s) {
+				continue
+			}
+			srcX := 2*cleanRight - x
+			if srcX < 0 {
+				srcX = 0
+			}
+			img.SetRGBA(x, y, img.RGBAAt(srcX, y))
+		}
+	}
+}
+
+// isFlatBlackCorner reports whether (x,y) is a near-pure-black pixel whose 3x3
+// neighborhood is also near-zero color range — i.e. a flat uniform black border
+// frame corner, not dark textured hair (which has strand-level variation).
+func isFlatBlackCorner(img *image.RGBA, x, y, s int) bool {
+	c := img.RGBAAt(x, y)
+	if c.R > 8 || c.G > 8 || c.B > 8 {
+		return false
+	}
+	minR, maxR := c.R, c.R
+	minG, maxG := c.G, c.G
+	minB, maxB := c.B, c.B
+	for dy := -1; dy <= 1; dy++ {
+		for dx := -1; dx <= 1; dx++ {
+			xx, yy := x+dx, y+dy
+			if xx < 0 || yy < 0 || xx >= s || yy >= s {
+				continue
+			}
+			p := img.RGBAAt(xx, yy)
+			if p.R < minR {
+				minR = p.R
+			}
+			if p.R > maxR {
+				maxR = p.R
+			}
+			if p.G < minG {
+				minG = p.G
+			}
+			if p.G > maxG {
+				maxG = p.G
+			}
+			if p.B < minB {
+				minB = p.B
+			}
+			if p.B > maxB {
+				maxB = p.B
 			}
 		}
 	}
+	return (maxR-minR)+(maxG-minG)+(maxB-minB) <= 6
 }
 
 // rearSeamSymmetricBlend makes out(u,v) identical to out(1-u,v) for u <= 0.090
@@ -2430,6 +2780,12 @@ func AlignGoldeneyeUVTexture(ctx context.Context, rawImage []byte, opts Goldeney
 
 	rulerPNG := renderInspectionPNG(src, 768)
 
+	// Deterministic pixel landmarks are always computed (once), both to seed the
+	// Tier 2 fallback and to cross-check the vision readout against real pixels.
+	g := newFGrid(src, 512)
+	skin := estimateSkin(g)
+	hlm := detectGoldeneyeLandmarksHeuristicGrid(g, skin)
+
 	var lm GoldeneyeDetectedLandmarks
 	method := "heuristic"
 	detected := false
@@ -2443,9 +2799,11 @@ func AlignGoldeneyeUVTexture(ctx context.Context, rawImage []byte, opts Goldeney
 		cancel()
 		if verr == nil {
 			if vlm, ok := parseVisionLandmarks(text); ok && isPlausibleVisionLandmarks(vlm) {
-				lm = vlm
-				method = "vision"
-				detected = true
+				if refined, ok := verifyAndRefineVisionLandmarks(g, skin, vlm, hlm); ok {
+					lm = refined
+					method = "vision"
+					detected = true
+				}
 			}
 		}
 	}
@@ -2457,16 +2815,18 @@ func AlignGoldeneyeUVTexture(ctx context.Context, rawImage []byte, opts Goldeney
 		cancel()
 		if verr == nil {
 			if vlm, ok := parseVisionLandmarks(text); ok && isPlausibleVisionLandmarks(vlm) {
-				lm = vlm
-				method = "vision"
-				detected = true
+				if refined, ok := verifyAndRefineVisionLandmarks(g, skin, vlm, hlm); ok {
+					lm = refined
+					method = "vision"
+					detected = true
+				}
 			}
 		}
 	}
 
-	// Tier 2: pure-Go heuristic (always available, zero network).
+	// Tier 2: pure-Go heuristic (already computed above, zero network).
 	if !detected {
-		lm = DetectGoldeneyeLandmarksHeuristic(src)
+		lm = hlm
 		method = "heuristic"
 	}
 
