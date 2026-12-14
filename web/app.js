@@ -8368,6 +8368,7 @@ function isFormOrInteractiveElement(el) {
 }
 
 function openModal(title, bodyHTML, opts = {}) {
+  flushBotAutosaveOnTeardown();
   stopPodTopPolling();
   state.speechHistoryModalBotId = "";
   if (isNarrowWorkspace()) pushMobileBackLayer("modal");
@@ -8387,6 +8388,7 @@ function openModal(title, bodyHTML, opts = {}) {
 }
 
 function closeModal(opts = {}) {
+  flushBotAutosaveOnTeardown();
   stopPodTopPolling();
   state.speechHistoryModalBotId = "";
   if (state.previewAvatarHead || state.previewAvatarConfig) {
@@ -10513,7 +10515,7 @@ function openBotModal(existing, podId, opts = {}) {
                 : `<button type="button" class="btn ghost bot-archive-btn" data-action="archive-bot-from-modal" data-bot-id="${escAttr(b.id)}" data-from-pod-bots="${opts.fromPodBots ? "1" : "0"}">Archive Bot</button>`
               : ""
           }
-          <button type="submit" class="btn primary">${isNew ? "Create Bot" : "Save Changes"}</button>
+          ${isNew ? `<button type="submit" class="btn primary">Create Bot</button>` : `<span class="hint" id="bot-autosave-status" role="status" aria-live="polite" style="align-self:center">Changes save automatically</span>`}
         </div>
       </div>
     </form>`;
@@ -10710,6 +10712,7 @@ function openBotModal(existing, podId, opts = {}) {
       // Refresh the Phonon voice catalog while preserving the currently
       // selected voice (including a custom voice name not in the catalog).
       const refreshVoiceStyles = wireBotVoiceStyle(root, b);
+      if (!isNew) wireBotAutosave(root.querySelector('form[data-form="bot"]'));
       fetchTtsVoices().then(() => {
         if (refreshVoiceStyles) refreshVoiceStyles();
         const sel = root.querySelector("#bot-tts-voice-select");
@@ -13742,8 +13745,9 @@ async function savePod(form) {
   }
 }
 
-async function saveBot(form) {
-  const podId = form.dataset.podId;
+// Builds the full PUT/POST body for the Bot Settings form, including the
+// skills selection.
+function collectBotBody(form) {
   const botId = form.dataset.botId || "";
   const body = collectBot(form);
   const skillSection = form.querySelector("[data-skill-section]");
@@ -13757,23 +13761,123 @@ async function saveBot(form) {
     const ex = findBot(botId);
     body.disabled_skills = ex ? ex.disabled_skills || [] : [];
   }
+  return body;
+}
+
+// ---- Bot Settings autosave --------------------------------------------------
+// An existing bot's settings have no Save button: every edit is saved shortly
+// after it is made. Saves are serialized, skipped when nothing changed, and
+// flushed when the modal closes.
+
+const BOT_AUTOSAVE_TYPING_MS = 900;
+const BOT_AUTOSAVE_CHANGE_MS = 250;
+// These fields rename the bot (and its /workspace/bots/<name> directory), so
+// they are saved when the field is committed, never mid-typing.
+const BOT_AUTOSAVE_COMMIT_ONLY = new Set(["name", "display_name"]);
+
+let botAutosave = null; // { form, botId, lastJSON, timer, saving, again, savedAny }
+
+function setBotAutosaveStatus(text, isError) {
+  const el = document.querySelector("#bot-autosave-status");
+  if (!el) return;
+  el.textContent = text;
+  el.style.color = isError ? "var(--danger, #e5484d)" : "";
+}
+
+function wireBotAutosave(form) {
+  if (!form || !form.dataset.botId) return;
+  const st = { form, botId: form.dataset.botId, lastJSON: JSON.stringify(collectBotBody(form)), timer: 0, saving: false, again: false, savedAny: false };
+  botAutosave = st;
+  const schedule = (ms) => {
+    clearTimeout(st.timer);
+    st.timer = setTimeout(() => void runBotAutosave(st), ms);
+  };
+  form.addEventListener("input", (e) => {
+    const name = (e.target && e.target.name) || "";
+    if (BOT_AUTOSAVE_COMMIT_ONLY.has(name)) return;
+    const typing = e.target && (e.target.tagName === "TEXTAREA" || (e.target.tagName === "INPUT" && /^(text|number|search|url|)$/.test(e.target.type || "")));
+    schedule(typing ? BOT_AUTOSAVE_TYPING_MS : BOT_AUTOSAVE_CHANGE_MS);
+  });
+  form.addEventListener("change", () => schedule(BOT_AUTOSAVE_CHANGE_MS));
+  // Buttons inside the form (randomize, presets, clear, icon pills…) change
+  // fields from script without firing input events.
+  form.addEventListener("click", (e) => {
+    if (e.target && e.target.closest("button")) schedule(BOT_AUTOSAVE_CHANGE_MS);
+  });
+}
+
+async function runBotAutosave(st) {
+  clearTimeout(st.timer);
+  st.timer = 0;
+  if (st.saving) {
+    st.again = true;
+    return;
+  }
+  // The form may already be detached (flush on close); its field values are
+  // still readable.
+  const body = collectBotBody(st.form);
+  if (!body.name) {
+    if (botAutosave === st) setBotAutosaveStatus("Name (slug) is required", true);
+    return;
+  }
+  const json = JSON.stringify(body);
+  if (json === st.lastJSON) return;
+  st.saving = true;
+  if (botAutosave === st) setBotAutosaveStatus("Saving…");
+  try {
+    const updated = await api(`/api/bots/${st.botId}`, { method: "PUT", body });
+    st.lastJSON = json;
+    st.savedAny = true;
+    // The bot_updated event refreshes the visible UI; keep the rest of the
+    // local record (model, prompts, skills…) current as well.
+    const bot = findBot(st.botId);
+    if (bot && updated && typeof updated === "object") Object.assign(bot, updated);
+    if (botAutosave === st) setBotAutosaveStatus("Saved");
+  } catch (e) {
+    if (botAutosave === st) setBotAutosaveStatus("Not saved: " + (e.message || e), true);
+    toast(e.message || String(e), "error");
+  } finally {
+    st.saving = false;
+    if (st.again) {
+      st.again = false;
+      void runBotAutosave(st);
+    }
+  }
+}
+
+// Called before the modal's contents are replaced or cleared: saves any edit
+// still waiting on its timer, then refreshes the Pod list once if this modal
+// saved anything.
+function flushBotAutosaveOnTeardown() {
+  const st = botAutosave;
+  if (!st) return;
+  botAutosave = null;
+  void runBotAutosave(st).then(() => {
+    if (st.savedAny) void refreshPods();
+  });
+}
+
+async function saveBot(form) {
+  const podId = form.dataset.podId;
+  const botId = form.dataset.botId || "";
+  if (botId) {
+    // Existing bots autosave; submitting (Enter) just saves immediately.
+    if (botAutosave && botAutosave.form === form) await runBotAutosave(botAutosave);
+    return;
+  }
+  const body = collectBotBody(form);
   let created = null;
   try {
-    if (!botId && !body.name && body.display_name) {
+    if (!body.name && body.display_name) {
       body.name = slugifyPodInput(body.display_name);
     }
     if (!body.name) {
       toast("Name (slug) is required", "error");
       return;
     }
-    if (botId) {
-      await api(`/api/bots/${botId}`, { method: "PUT", body });
-      toast("Bot updated", "ok");
-    } else {
-      created = await api(`/api/pods/${podId}/bots`, { method: "POST", body });
-      if (state.closedPods.delete(podId)) persistClosedPods();
-      toast("Bot created", "ok");
-    }
+    created = await api(`/api/pods/${podId}/bots`, { method: "POST", body });
+    if (state.closedPods.delete(podId)) persistClosedPods();
+    toast("Bot created", "ok");
     closeModal();
     await refreshPods();
     if (created && created.id) selectBot(created.id);
