@@ -109,8 +109,14 @@ with its own revocable credential.
 
 ## Security
 
-- **Sign-in at the edge.** Ratchet has no login screen or passwords of its
-  own; it sits behind `oauth2-proxy` single sign-on on Traefik.
+- **Passkey login and built-in HTTPS.** Ratchet has no passwords and needs no
+  reverse proxy or external SSO in front of it. It always serves HTTPS—with
+  automatic Let's Encrypt certificates (`acme-alpn`, `acme-dns`, or `acme`),
+  custom PEM files, or an automatic self-signed certificate for local
+  development—and signs you in with FIDO2/WebAuthn passkeys backed by
+  revocable `HttpOnly` sessions. When deployed behind Traefik, it uses TCP
+  TLS passthrough so Ratchet still terminates its own certificate and handles
+  authentication directly.
 - **Isolation by construction.** Every Pod has its own volume, container
   and network, runs as an unprivileged user, and never gets the Docker
   socket. The model API key stays in the control plane and is never visible
@@ -128,16 +134,20 @@ with its own revocable credential.
 
 ## What you need
 
-- A Docker host. Ratchet is built for the
-  [d.rymcg.tech](https://github.com/EnigmaCurry/d.rymcg.tech) ecosystem and
-  uses its Traefik and `oauth2-proxy`.
+- A Docker host for Pod sandboxes (rootless Podman is also available as an
+  experimental backend). The Ratchet control plane itself can run either as a
+  standalone single Go binary (`ratchet init`, `ratchet sandbox build`,
+  `ratchet service systemd`) or in Docker Compose behind Traefik TCP TLS
+  passthrough (as in [d.rymcg.tech](https://github.com/EnigmaCurry/d.rymcg.tech)).
+- A FIDO2 passkey (hardware security key or platform authenticator) to sign
+  in; a hardware key with `hmac-secret` (WebAuthn PRF) is required if you
+  enable encrypted Pods.
 - An OpenAI-compatible LLM endpoint with tool calling. It is developed
   against a local Qwen model served by `llama.cpp`, and its scheduling,
   tool schemas and context compaction are tuned for that: one GPU shared
   fairly between many bots, with your interactive turns first in the queue.
 - Optional: a GPU for speech-to-text, a SearXNG instance for web search, an
-  image generation API key, a FIDO2 key with `hmac-secret` for encrypted
-  Pods.
+  image generation API key.
 
 Ratchet is a single Go binary with the web UI embedded, and SQLite for
 storage. It is a young project built for one operator and their own bots;
