@@ -11073,35 +11073,39 @@ function renderSecurityModalBody(sec) {
       </div>`
     : "";
 
+  // In fido mode every key both signs in and unlocks the Vault. A key can
+  // still be login-only (enrolled before the Vault existed, or re-enrolled with
+  // a CLI token after losing all keys); it gets an "Enable Vault" button.
+  const loginOnlyCount = keys.filter((k) => fidoMode && k.can_login && !k.vault_enabled).length;
   const keyList = keys.length
     ? `<div class="list">${keys
         .map((k) => {
-          const uv = k.user_verification || "preferred";
-          const uvLabel = uv === "required" ? "FIDO2 PRF · PIN enforced" : "FIDO2 PRF (hmac-secret)";
           const lastLoginKey = Boolean(fidoMode && k.can_login && loginKeyCount <= 1);
-          const badges = [
-            k.can_login ? `<span class="badge cred-login">Login</span>` : "",
-            k.vault_enabled ? `<span class="badge cred-vault">Vault</span>` : "",
-          ]
-            .filter(Boolean)
-            .join("");
+          const loginOnly = Boolean(fidoMode && k.can_login && !k.vault_enabled);
           return `
           <div class="list-item">
             <div class="grow">
-              <div class="title">🔑 ${esc(k.name || "Security Key")} ${badges}</div>
-              <div class="sub">${esc(uvLabel)} · Added ${esc(fmtDate(k.created_at))}${k.last_used_at ? " · Last used " + esc(fmtDate(k.last_used_at)) : ""}</div>
-              ${lastLoginKey ? `<div class="small muted" style="margin-top:4px">This is your only login passkey — it cannot be removed.</div>` : ""}
+              <div class="title">🔑 ${esc(k.name || "Security Key")} ${loginOnly ? `<span class="badge cred-login">Login only</span>` : ""}</div>
+              <div class="sub">Added ${esc(fmtDate(k.created_at))}${k.last_used_at ? " · Last used " + esc(fmtDate(k.last_used_at)) : ""}${k.user_verification === "required" ? " · PIN required" : ""}</div>
+              ${loginOnly ? `<div class="small muted" style="margin-top:4px">This key signs you in but cannot unlock encrypted Pods yet.</div>` : ""}
+              ${lastLoginKey ? `<div class="small muted" style="margin-top:4px">This is your only key, so it cannot be removed. Add a backup key first.</div>` : ""}
             </div>
             <div style="display:flex; gap:6px; align-items:center">
-              <button type="button" class="btn small danger" data-action="delete-webauthn-key" data-cred-id="${escAttr(k.id)}" ${lastLoginKey ? `disabled title="Cannot remove your last login passkey"` : ""}>Remove</button>
+              ${loginOnly ? `<button type="button" class="btn small primary" data-action="enable-vault-key" data-cred-id="${escAttr(k.id)}">Enable Vault</button>` : ""}
+              <button type="button" class="btn small danger" data-action="delete-webauthn-key" data-cred-id="${escAttr(k.id)}" ${lastLoginKey ? `disabled title="Cannot remove your only key"` : ""}>Remove</button>
             </div>
           </div>`;
         })
         .join("")}</div>`
-    : `<div class="muted small">No hardware keys registered yet. Register your YubiKey 5 / SoloKey / FIDO2 key below to initialize your zero-knowledge Vault.</div>`;
-  const vaultNote = !initialized && keys.length
-    ? `<div class="small muted" style="margin-top:10px">The Vault is not set up: the keys above are login-only. Register a PRF-capable key below to create the Vault. A key already listed above cannot be registered again; use a different key, or <code>just reset</code> and enroll again so your first key sets up the Vault.</div>`
-    : "";
+    : `<div class="muted small">No security keys registered yet. Register your YubiKey 5 / SoloKey / FIDO2 key below.</div>`;
+  // Adding keys needs an existing Vault key to authorize it; with only
+  // login-only keys, enable the Vault on one of them first.
+  const canAddKey = !(fidoMode && !initialized && keys.length > 0);
+  const vaultNote = !canAddKey
+    ? `<div class="small muted" style="margin-top:10px">Encrypted Pods need the Vault. Click <b>Enable Vault</b> on your key above (one touch). You will be shown a one-time offline recovery key to save.</div>`
+    : loginOnlyCount
+      ? `<div class="small muted" style="margin-top:10px">Click <b>Enable Vault</b> on login-only keys so every key can also unlock encrypted Pods.</div>`
+      : "";
 
   const recoverySection = initialized
     ? `
@@ -11121,17 +11125,6 @@ function renderSecurityModalBody(sec) {
   const fidoSections = fidoMode
     ? `
     <div class="vault-card" style="margin-top:14px">
-      <div style="font-weight:600; margin-bottom:8px">🔑 Login Passkeys (FIDO2)</div>
-      <div class="small muted" style="margin-bottom:10px">Passkeys that can sign you in to Ratchet. Adding another login passkey requires step-up verification with an existing key or your offline recovery key.</div>
-      <div style="display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap">
-        <div class="grow" style="min-width:200px">
-          ${field("Key label", `<input type="text" id="login-passkey-name" placeholder="Login Passkey">`)}
-        </div>
-        <button type="button" class="btn primary" style="margin-bottom:12px" id="add-login-passkey-btn" data-action="add-login-passkey">+ Add Login Passkey</button>
-      </div>
-      <div id="add-login-passkey-status" class="small muted" style="margin-top:6px"></div>
-    </div>
-    <div class="vault-card" style="margin-top:14px">
       <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap">
         <div style="font-weight:600">🖥 Active Sessions</div>
         <button type="button" class="btn small" data-action="sign-out-others">Sign out other devices</button>
@@ -11142,27 +11135,34 @@ function renderSecurityModalBody(sec) {
 
   return `
     <div class="muted small" style="margin-bottom:12px">
-      Encrypted Pod volume keys are wrapped to a zero-knowledge P-256 Vault key using <b>WebAuthn PRF (<code>hmac-secret</code>)</b> hardware security keys and an offline 256-bit recovery key. The server never holds a key capable of decrypting locked Pods at rest.
+      ${fidoMode ? "Your security keys sign you in and unlock encrypted Pods." : "Your security keys unlock encrypted Pods."} Keep a backup key and your offline recovery key somewhere safe: Ratchet cannot decrypt locked Pods without one of them.
     </div>
     ${rkBanner}
     <div class="vault-card">
-      <div style="font-weight:600; margin-bottom:8px">Hardware Security Keys (WebAuthn PRF / FIDO2)</div>
+      <div style="font-weight:600; margin-bottom:8px">🔑 Security Keys</div>
       ${keyList}
       ${vaultNote}
-      <form data-form="register-webauthn" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border)">
+      ${
+        canAddKey
+          ? `<form data-form="register-webauthn" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border)">
         <div style="display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap">
           <div class="grow" style="min-width:200px">
-            ${field("Key label", `<input type="text" name="key_name" placeholder="${initialized ? "Backup YubiKey 5" : "Primary YubiKey 5C"}">`)}
+            ${field("Key label", `<input type="text" name="key_name" placeholder="${keys.length ? "Backup YubiKey 5" : "Primary YubiKey 5C"}">`)}
           </div>
-          <button type="submit" class="btn primary" style="margin-bottom:12px" id="webauthn-reg-btn">🔑 ${initialized ? "Add Backup Vault Key" : "Set Up Vault with Hardware Key"}</button>
+          <button type="submit" class="btn primary" style="margin-bottom:12px" id="webauthn-reg-btn">+ ${keys.length ? "Add Backup Key" : "Add Key"}</button>
         </div>
-        <label class="toggle" style="margin-top:2px">
-          <input type="checkbox" name="require_pin">
-          <span class="track"></span>
-          <span class="label small muted">Strictly enforce FIDO2 PIN verification (reject keys without a PIN configured)</span>
-        </label>
+        <details class="small muted" style="margin-top:2px">
+          <summary>Advanced</summary>
+          <label class="toggle" style="margin-top:6px">
+            <input type="checkbox" name="require_pin">
+            <span class="track"></span>
+            <span class="label small muted">Always require the key's FIDO2 PIN to unlock encrypted Pods (rejects keys without a PIN)</span>
+          </label>
+        </details>
         <div id="webauthn-reg-status" class="small muted" style="margin-top:6px"></div>
-      </form>
+      </form>`
+          : ""
+      }
     </div>
     ${recoverySection}
     ${fidoSections}
@@ -11180,7 +11180,7 @@ function renderSecurityModalBody(sec) {
 }
 
 async function openSecurityModal() {
-  openModal("Vault Security · WebAuthn PRF & Recovery", `<div class="muted small"><span class="spinner"></span> Loading…</div>`, {
+  openModal("Security", `<div class="muted small"><span class="spinner"></span> Loading…</div>`, {
     onMount: async (root) => {
       await reloadSecurityModalBody(root);
     },
@@ -11262,55 +11262,6 @@ async function signOut() {
   location.replace("/login");
 }
 
-async function enrollLoginPasskey(sec) {
-  if (!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create)) {
-    toast("WebAuthn is unavailable in this browser context (requires HTTPS or localhost).", "error");
-    return;
-  }
-  const loginKeys = ((sec && sec.webauthn) || []).filter((k) => k.can_login);
-  const btn = $("#add-login-passkey-btn");
-  const statusEl = $("#add-login-passkey-status");
-  const nameEl = $("#login-passkey-name");
-  const setStatus = (m) => {
-    if (statusEl) statusEl.textContent = m || "";
-  };
-  if (btn) btn.disabled = true;
-  try {
-    let stepTok = "";
-    if (loginKeys.length > 0) {
-      setStatus("Authorize with an existing passkey or offline recovery key…");
-      stepTok = await ensureStepUpViaTouchOrPrompt();
-    }
-    setStatus("Touch your security key to register it…");
-    const begin = await api("/api/auth/keys/register/begin", {
-      method: "POST",
-      body: { step_up_token: stepTok || "" },
-    });
-    const created = await navigator.credentials.create({ publicKey: decodeCreationOptions(begin.public_key) });
-    if (!created) throw new Error("Passkey registration was cancelled.");
-    const reg = serializeRegistration(created);
-    await api("/api/auth/keys/register/finish", {
-      method: "POST",
-      body: {
-        challenge_id: begin.challenge_id,
-        key_name: (nameEl && nameEl.value ? nameEl.value : "").trim() || "Login Passkey",
-        credential_id: reg.raw_id,
-        client_data_json: reg.client_data_json,
-        attestation_object: reg.attestation_object,
-        transports: reg.transports,
-        step_up_token: stepTok || "",
-      },
-    });
-    toast("Login passkey added", "ok");
-    await reloadSecurityModalBody($("#modal-root"));
-  } catch (e) {
-    setStatus("");
-    toast(e.message || String(e), "error");
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
 async function revokeSession(sessionId) {
   if (!sessionId) return;
   if (!confirm("Sign out this device?")) return;
@@ -11365,8 +11316,49 @@ async function handleRegisterWebAuthnForm(form) {
   }
 }
 
+// Adds a Vault slot to a login-only key with one touch. Creates the Vault (and
+// shows the one-time recovery key) if none exists yet; otherwise an existing
+// Vault key or the recovery key authorizes it first.
+async function enableVaultOnKey(credId) {
+  if (!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.get)) {
+    toast("WebAuthn is unavailable in this browser context (requires HTTPS or localhost).", "error");
+    return;
+  }
+  try {
+    let stepTok = "";
+    if (state.me && state.me.vault_initialized) {
+      stepTok = await ensureStepUpViaTouchOrPrompt();
+    }
+    const base = `/api/security/webauthn/${encodeURIComponent(credId)}/enable-vault`;
+    const begin = await api(`${base}/begin`, { method: "POST", body: { step_up_token: stepTok } });
+    toast("Touch this security key to enable the Vault on it…");
+    const cred = await navigator.credentials.get({ publicKey: decodeRequestOptions(begin.public_key) });
+    if (!cred) throw new Error("Security key touch was cancelled.");
+    const { output } = extractPRFOutput(cred);
+    if (!output) {
+      throw new Error("Security key did not return WebAuthn PRF output. Ensure it supports FIDO2 hmac-secret (e.g. YubiKey 5).");
+    }
+    const res = await api(`${base}/finish`, {
+      method: "POST",
+      body: {
+        challenge_id: begin.challenge_id,
+        credential: serializeAssertion(cred),
+        prf_output: output,
+        step_up_token: stepTok,
+      },
+    });
+    if (res && res.recovery_key) {
+      state.oneTimeRecoveryKey = res.recovery_key;
+    }
+    toast("Vault enabled on this key", "ok");
+    await reloadSecurityModalBody($("#modal-root"));
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
 async function deleteWebAuthnKey(credId) {
-  if (!confirm("Remove this hardware security key from your Vault?")) return;
+  if (!confirm("Remove this security key? It will no longer sign you in or unlock encrypted Pods.")) return;
   try {
     const stepTok = await ensureStepUpViaTouchOrPrompt();
     await api(`/api/security/webauthn/${encodeURIComponent(credId)}`, {
@@ -19179,8 +19171,8 @@ document.addEventListener("click", (e) => {
     case "delete-webauthn-key":
       deleteWebAuthnKey(el.dataset.credId);
       break;
-    case "add-login-passkey":
-      void enrollLoginPasskey(securityStatus);
+    case "enable-vault-key":
+      void enableVaultOnKey(el.dataset.credId);
       break;
     case "revoke-session":
       void revokeSession(el.dataset.sessionId || "");

@@ -624,6 +624,9 @@ func (s *fakeStore) UpdateWebAuthnCredentialUsage(ctx context.Context, id string
 func (s *fakeStore) UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappedKey, userVerification string) error {
 	return nil
 }
+func (s *fakeStore) EnableWebAuthnCredentialVault(ctx context.Context, id, user, wrappedKey, prfSaltB64 string) error {
+	return nil
+}
 func (s *fakeStore) DeleteWebAuthnCredential(ctx context.Context, id, user string) error {
 	return nil
 }

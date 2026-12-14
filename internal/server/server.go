@@ -172,8 +172,6 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 	authed.HandleFunc("GET /api/auth/sessions", s.handleAuthSessions)
 	authed.HandleFunc("DELETE /api/auth/sessions/{id}", s.handleAuthDeleteSession)
-	authed.HandleFunc("POST /api/auth/keys/register/begin", s.handleAuthKeysRegisterBegin)
-	authed.HandleFunc("POST /api/auth/keys/register/finish", s.handleAuthKeysRegisterFinish)
 	authed.HandleFunc("POST /api/auth/vault/activate", s.handleAuthVaultActivate)
 
 	authed.HandleFunc("GET /api/account/image-settings", s.handleGetAccountImageSettings)
@@ -238,6 +236,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/security/step-up", s.handleSecurityStepUp)
 	authed.HandleFunc("POST /api/security/recovery/rotate", s.handleRotateRecoveryKey)
 	authed.HandleFunc("DELETE /api/security/webauthn/{credID}", s.handleDeleteWebAuthn)
+	authed.HandleFunc("POST /api/security/webauthn/{credID}/enable-vault/begin", s.handleEnableVaultBegin)
+	authed.HandleFunc("POST /api/security/webauthn/{credID}/enable-vault/finish", s.handleEnableVaultFinish)
 
 	// Bots
 	authed.HandleFunc("GET /api/pods/{podID}/bots", s.handleListPodBots)

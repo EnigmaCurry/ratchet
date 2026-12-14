@@ -865,6 +865,7 @@ type Store interface {
 	GetWebAuthnCredentialByCredID(ctx context.Context, credIDB64 string) (WebAuthnCredential, error)
 	UpdateWebAuthnCredentialUsage(ctx context.Context, id string, signCount uint32, usedAt time.Time) error
 	UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappedKey, userVerification string) error
+	EnableWebAuthnCredentialVault(ctx context.Context, id, user, wrappedKey, prfSaltB64 string) error
 	DeleteWebAuthnCredential(ctx context.Context, id, user string) error
 
 	// FIDO2 login sessions
