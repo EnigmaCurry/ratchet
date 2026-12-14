@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/store"
 	"github.com/EnigmaCurry/ratchet/internal/tlsutil"
 )
@@ -25,6 +26,7 @@ Commands:
   serve                         Run the Ratchet control plane daemon (default)
   init                          Interactive / scripted setup writing ratchet.env
   doctor                        Run preflight checks (config, auth, TLS, runtime, FUSE, LLM)
+  sandbox build|dockerfile      Build ratchet-sandbox image locally (Docker or Podman) without cloning
   tls acme-dns register|check   Register acme-dns credentials or verify DNS CNAME
   service systemd               Print a hardened systemd service unit (--user for rootless)
   auth bootstrap|sessions|revoke-all
@@ -561,11 +563,26 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 		}
 	}
 
-	// 5. Container runtime socket reachability
+	// 5. Container runtime socket reachability & capability inspection
 	if err := pingContainerRuntime(ctx, cfg.DockerHost); err != nil {
-		add("container-runtime", "WARN", fmt.Sprintf("%s unreachable: %v", cfg.DockerHost, err))
+		tip := ""
+		if strings.Contains(cfg.DockerHost, "podman") || cfg.ContainerRuntime == "podman" {
+			tip = " (enable with `systemctl --user enable --now podman.socket`)"
+		}
+		add("container-runtime", "WARN", fmt.Sprintf("%s unreachable: %v%s", cfg.DockerHost, err, tip))
 	} else {
-		add("container-runtime", "PASS", fmt.Sprintf("%s reachable", cfg.DockerHost))
+		detail := fmt.Sprintf("%s reachable", cfg.DockerHost)
+		if dc, derr := sandbox.NewDockerClient(cfg.DockerHost); derr == nil {
+			if info, ierr := dc.InspectRuntime(ctx); ierr == nil {
+				mode := info.Kind
+				if info.Rootless {
+					mode += " (rootless)"
+				}
+				detail = fmt.Sprintf("%s [%s, cgroup=v%s, swap_limit=%v, selinux=%v, apparmor=%v]",
+					cfg.DockerHost, mode, info.CgroupVersion, info.SwapLimit, info.SELinux, info.AppArmor)
+			}
+		}
+		add("container-runtime", "PASS", detail)
 	}
 
 	// 6. /dev/fuse availability (for encrypted Pods)

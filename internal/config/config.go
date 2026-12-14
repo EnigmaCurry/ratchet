@@ -47,7 +47,8 @@ type Config struct {
 	WebAuthnRPID     string
 	WebAuthnOrigin   string
 
-	// Docker / Sandbox
+	// Docker / Podman / Sandbox
+	ContainerRuntime   string // ""/"auto", "docker", "podman"
 	DockerHost         string
 	SandboxImage       string
 	DefaultIdleReapS   int
@@ -106,13 +107,8 @@ func FromEnv() Config {
 	listenAddr := envStr("RATCHET_LISTEN_ADDR", ":8080")
 	listenAddrExplicit := strings.TrimSpace(os.Getenv("RATCHET_LISTEN_ADDR")) != ""
 	tlsMode := strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_TLS_MODE")))
-	dockerHost := envStr("RATCHET_DOCKER_HOST", os.Getenv("DOCKER_HOST"))
-	if dockerHost == "" {
-		dockerHost = resolveDockerContextHost()
-	}
-	if dockerHost == "" {
-		dockerHost = "unix:///var/run/docker.sock"
-	}
+	containerRuntime := strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_CONTAINER_RUNTIME")))
+	dockerHost := resolveContainerHost(containerRuntime)
 
 	maxConc := envInt("RATCHET_LLM_MAX_CONCURRENT", envInt("LLM_MAX_CONCURRENT", 1))
 	if maxConc < 1 {
@@ -195,6 +191,7 @@ func FromEnv() Config {
 		WebAuthnRPID:     strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_RP_ID")),
 		WebAuthnOrigin:   strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_ORIGIN")), "/"),
 
+		ContainerRuntime:   containerRuntime,
 		DockerHost:         dockerHost,
 		SandboxImage:       envStr("RATCHET_SANDBOX_IMAGE", "ratchet-sandbox:latest"),
 		DefaultIdleReapS:   envInt("RATCHET_IDLE_REAP_SECONDS", envInt("IDLE_REAP_GRACE_SECONDS", 120)),
@@ -574,6 +571,12 @@ func (c Config) Validate() error {
 		return fmt.Errorf("config: unknown RATCHET_AUTH_MODE %q (must be empty, \"proxy\", \"fido\", or \"dev\")", c.AuthMode)
 	}
 
+	switch strings.ToLower(strings.TrimSpace(c.ContainerRuntime)) {
+	case "", "auto", "docker", "podman":
+	default:
+		return fmt.Errorf("config: unknown RATCHET_CONTAINER_RUNTIME %q (must be empty, \"auto\", \"docker\", or \"podman\")", c.ContainerRuntime)
+	}
+
 	switch strings.ToLower(strings.TrimSpace(c.TLSMode)) {
 	case "", "off", "acme-dns", "acme", "files":
 	default:
@@ -671,4 +674,59 @@ func LoadEnvFile(path string) error {
 		return fmt.Errorf("config: parse env file %q: line %d: %w", path, lineNo, err)
 	}
 	return nil
+}
+
+// resolveContainerHost resolves the Docker/Podman API socket or endpoint
+// honoring explicit env vars, Docker contexts, and rootless Podman sockets.
+func resolveContainerHost(runtime string) string {
+	for _, k := range []string{"RATCHET_DOCKER_HOST", "RATCHET_CONTAINER_HOST", "DOCKER_HOST", "CONTAINER_HOST"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	podmanSock := findPodmanSocket()
+	switch strings.ToLower(strings.TrimSpace(runtime)) {
+	case "podman":
+		if podmanSock != "" {
+			return "unix://" + podmanSock
+		}
+		if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
+			return "unix://" + filepath.Join(xdg, "podman", "podman.sock")
+		}
+		return "unix://" + filepath.Join("/run/user", strconv.Itoa(os.Getuid()), "podman", "podman.sock")
+	case "docker":
+		if h := resolveDockerContextHost(); h != "" {
+			return h
+		}
+		return "unix:///var/run/docker.sock"
+	default:
+		if h := resolveDockerContextHost(); h != "" {
+			return h
+		}
+		if _, err := os.Stat("/var/run/docker.sock"); err == nil {
+			return "unix:///var/run/docker.sock"
+		}
+		if podmanSock != "" {
+			return "unix://" + podmanSock
+		}
+		return "unix:///var/run/docker.sock"
+	}
+}
+
+func findPodmanSocket() string {
+	var candidates []string
+	if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
+		candidates = append(candidates, filepath.Join(xdg, "podman", "podman.sock"))
+	}
+	uidSock := filepath.Join("/run/user", strconv.Itoa(os.Getuid()), "podman", "podman.sock")
+	if len(candidates) == 0 || candidates[0] != uidSock {
+		candidates = append(candidates, uidSock)
+	}
+	candidates = append(candidates, "/run/podman/podman.sock")
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
 }

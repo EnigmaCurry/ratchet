@@ -71,6 +71,8 @@ func main() {
 			os.Exit(runService(args[1:]))
 		case "doctor":
 			os.Exit(runDoctor(args[1:]))
+		case "sandbox":
+			os.Exit(runSandbox(args[1:]))
 		case "serve":
 			// same daemon boot as bare `ratchet`
 		}
