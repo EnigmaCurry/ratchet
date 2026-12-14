@@ -198,8 +198,9 @@ case "$ACTION" in
             echo "==> Building Ratchet control plane image..."
             dc build ratchet
             echo "==> Ensuring acme-dns credentials exist in the ratchet-data volume..."
-            dc run --rm --no-deps ratchet tls acme-dns register --if-missing
-            echo "==> Make sure the CNAME record above is published in DNS before the first certificate is issued."
+            acme_dns_out="$(dc run --rm --no-deps -T ratchet tls acme-dns register --if-missing)"
+            printf '%s\n' "$acme_dns_out"
+            acme_dns_cname="$(printf '%s\n' "$acme_dns_out" | grep -m1 '_acme-challenge\.' | sed 's/^[[:space:]]*//' || true)"
         fi
         echo "==> Building and starting Ratchet stack..."
         dc up -d --build --remove-orphans "$@"
@@ -207,6 +208,20 @@ case "$ACTION" in
         dc ps
         echo ""
         echo "==> Ratchet deployed: https://${TRAEFIK_HOST}"
+        if [[ -n "${acme_dns_cname:-}" ]]; then
+            echo ""
+            if dc run --rm --no-deps -T ratchet tls acme-dns check >/dev/null 2>&1; then
+                echo "==> acme-dns CNAME is published:"
+                echo "      ${acme_dns_cname}"
+            else
+                echo "==> ACTION REQUIRED: add this CNAME record to your DNS zone:"
+                echo ""
+                echo "      ${acme_dns_cname}"
+                echo ""
+                echo "    Ratchet cannot obtain its TLS certificate until it resolves."
+                echo "    Then run: just acme-dns check && just restart"
+            fi
+        fi
         ;;
     start)
         dc up -d --no-build "$@"
