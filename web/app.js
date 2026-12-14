@@ -192,6 +192,9 @@ const state = {
   ttsVoices: null, // string[] voice catalog fetched from /api/tts/voices
   previewAvatarHead: "", // transient head shown while the Bot Settings avatar picker is open
   previewAvatarConfig: "", // transient goldeneye config shown while editing Bot Settings
+  speechHistory: new Map(), // botId -> { events, hasMore, loaded, loading, loadingOlder }
+  speechHistoryModalBotId: "", // bot whose Spoken History modal is currently open
+  lastInterruptedCaptionByBot: new Map(), // botId -> last words actually spoken before an interruption
 };
 
 // ---- Persisted UI state (localStorage, best-effort) -------------------------
@@ -558,6 +561,12 @@ function fmtDate(iso) {
   if (isNaN(d)) return String(iso);
   return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
+function fmtFullWhen(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return "";
+  return d.toLocaleString();
+}
 
 // Compact elapsed time for the turn-nav HUD flash ("5m12s ago", "2h04m ago").
 function fmtTurnElapsedAgo(iso) {
@@ -816,7 +825,293 @@ function processAlerts(root) {
   }
 }
 
-// ---- Code blocks: header strip + copy, Mermaid & SVG cards ------------------
+// ---- Code blocks: header strip + copy, syntax highlighting, Mermaid & SVG ---
+
+const HIGHLIGHT_MAX_CHARS = 250000;
+const HIGHLIGHT_MAX_LINE_CHARS = 4000;
+const highlightedFileCache = new Map(); // `${lang}\0${normalized}` -> string[]
+
+const CODE_EXT_LANG = {
+  js: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  jsx: "javascript",
+  ts: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  tsx: "typescript",
+  go: "go",
+  py: "python",
+  pyi: "python",
+  pyw: "python",
+  rs: "rust",
+  c: "c",
+  h: "c",
+  cc: "cpp",
+  cpp: "cpp",
+  cxx: "cpp",
+  hh: "cpp",
+  hpp: "cpp",
+  hxx: "cpp",
+  cu: "cpp",
+  cuh: "cpp",
+  cs: "csharp",
+  java: "java",
+  kt: "kotlin",
+  kts: "kotlin",
+  swift: "swift",
+  m: "objectivec",
+  mm: "objectivec",
+  rb: "ruby",
+  gemspec: "ruby",
+  php: "php",
+  phtml: "php",
+  pl: "perl",
+  pm: "perl",
+  lua: "lua",
+  r: "r",
+  sh: "bash",
+  bash: "bash",
+  zsh: "bash",
+  ksh: "bash",
+  ash: "bash",
+  sql: "sql",
+  ddl: "sql",
+  dml: "sql",
+  json: "json",
+  jsonc: "json",
+  json5: "json",
+  webmanifest: "json",
+  ipynb: "json",
+  yml: "yaml",
+  yaml: "yaml",
+  toml: "ini",
+  ini: "ini",
+  cfg: "ini",
+  conf: "ini",
+  properties: "ini",
+  service: "ini",
+  socket: "ini",
+  timer: "ini",
+  desktop: "ini",
+  xml: "xml",
+  html: "xml",
+  htm: "xml",
+  xhtml: "xml",
+  svg: "xml",
+  plist: "xml",
+  csproj: "xml",
+  xsl: "xml",
+  xslt: "xml",
+  vue: "xml",
+  svelte: "xml",
+  css: "css",
+  scss: "scss",
+  less: "less",
+  md: "markdown",
+  markdown: "markdown",
+  mdx: "markdown",
+  diff: "diff",
+  patch: "diff",
+  graphql: "graphql",
+  gql: "graphql",
+  nix: "nix",
+  mk: "makefile",
+  just: "makefile",
+  dockerfile: "dockerfile",
+  wat: "wasm",
+  wast: "wasm",
+  vb: "vbnet",
+  vbs: "vbnet",
+};
+
+const CODE_BASENAME_LANG = {
+  dockerfile: "dockerfile",
+  containerfile: "dockerfile",
+  makefile: "makefile",
+  gnumakefile: "makefile",
+  justfile: "makefile",
+  rakefile: "ruby",
+  gemfile: "ruby",
+  vagrantfile: "ruby",
+  "flake.lock": "json",
+  "cargo.lock": "ini",
+  ".bashrc": "bash",
+  ".bash_profile": "bash",
+  ".bash_aliases": "bash",
+  ".profile": "bash",
+  ".zshrc": "bash",
+  ".zprofile": "bash",
+  ".env": "ini",
+  ".editorconfig": "ini",
+  ".gitconfig": "ini",
+};
+
+const CODE_LANG_LABELS = {
+  bash: "Shell",
+  c: "C",
+  cpp: "C++",
+  csharp: "C#",
+  css: "CSS",
+  diff: "Diff",
+  dockerfile: "Dockerfile",
+  go: "Go",
+  graphql: "GraphQL",
+  ini: "INI",
+  java: "Java",
+  javascript: "JavaScript",
+  json: "JSON",
+  kotlin: "Kotlin",
+  less: "Less",
+  lua: "Lua",
+  makefile: "Makefile",
+  markdown: "Markdown",
+  nix: "Nix",
+  objectivec: "Objective-C",
+  perl: "Perl",
+  php: "PHP",
+  python: "Python",
+  r: "R",
+  ruby: "Ruby",
+  rust: "Rust",
+  scss: "SCSS",
+  shell: "Shell",
+  sql: "SQL",
+  swift: "Swift",
+  typescript: "TypeScript",
+  vbnet: "VB.NET",
+  wasm: "WebAssembly",
+  xml: "XML",
+  yaml: "YAML",
+};
+
+function resolveHljsLanguage(lang) {
+  if (!window.hljs || !lang) return "";
+  const clean = String(lang).trim().toLowerCase();
+  if (!clean || clean === "plaintext" || clean === "text" || clean === "txt") return "";
+  if (window.hljs.getLanguage(clean)) return clean;
+  const mapped = CODE_EXT_LANG[clean];
+  if (mapped && window.hljs.getLanguage(mapped)) return mapped;
+  return "";
+}
+
+function detectCodeLanguage(filePath, content) {
+  if (!window.hljs) return null;
+  const rawName = String(filePath || "").split("/").pop() || "";
+  const lowerName = rawName.toLowerCase();
+  const dot = lowerName.lastIndexOf(".");
+  const ext = dot > 0 ? lowerName.slice(dot + 1) : "";
+
+  let lang = "";
+  let label = "";
+  if (CODE_BASENAME_LANG[lowerName]) {
+    lang = CODE_BASENAME_LANG[lowerName];
+    if (lowerName === "justfile") label = "Justfile";
+    else if (lowerName === "cargo.lock") label = "TOML";
+  } else if (lowerName.startsWith("dockerfile.") || lowerName.startsWith("containerfile.")) {
+    lang = "dockerfile";
+  } else if (lowerName.startsWith(".env.")) {
+    lang = "ini";
+    label = "Env";
+  } else if (ext && CODE_EXT_LANG[ext]) {
+    lang = CODE_EXT_LANG[ext];
+    if (ext === "toml") label = "TOML";
+    else if (ext === "html" || ext === "htm" || ext === "xhtml") label = "HTML";
+    else if (ext === "svg") label = "SVG";
+    else if (ext === "jsx") label = "JSX";
+    else if (ext === "tsx") label = "TSX";
+    else if (ext === "just") label = "Justfile";
+  } else if (!ext && content) {
+    // Fallback to shebang line for extensionless scripts (e.g. scripts/foo).
+    const firstLine = String(content).slice(0, 160).split(/\r?\n/, 1)[0] || "";
+    if (firstLine.startsWith("#!")) {
+      const m = firstLine.match(/\b(python3?|bash|sh|zsh|dash|ash|node|deno|bun|ruby|perl|lua|php)\b/i);
+      if (m) {
+        const interp = m[1].toLowerCase();
+        if (interp.startsWith("python")) lang = "python";
+        else if (interp === "node" || interp === "deno" || interp === "bun") lang = "javascript";
+        else if (interp === "ruby" || interp === "perl" || interp === "lua" || interp === "php") lang = interp;
+        else lang = "bash";
+      }
+    }
+  }
+
+  const resolved = resolveHljsLanguage(lang);
+  if (!resolved) return null;
+  return { lang: resolved, label: label || CODE_LANG_LABELS[resolved] || resolved.toUpperCase() };
+}
+
+// Split highlight.js HTML into one balanced HTML string per line, closing any
+// open <span> tags before each newline and reopening them on the next line so
+// multi-line comments, strings, and template literals stay intact inside per-line
+// `.fv-line` rows.
+function splitHighlightedHTMLByLine(html) {
+  const lines = [];
+  const openTags = [];
+  let cur = "";
+  const re = /<span\b[^>]*>|<\/span>|\n/g;
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    if (m.index > lastIdx) cur += html.slice(lastIdx, m.index);
+    const tok = m[0];
+    if (tok === "\n") {
+      if (openTags.length) cur += "</span>".repeat(openTags.length);
+      lines.push(cur);
+      cur = openTags.join("");
+    } else if (tok === "</span>") {
+      if (openTags.length) {
+        openTags.pop();
+        cur += tok;
+      }
+    } else {
+      openTags.push(tok);
+      cur += tok;
+    }
+    lastIdx = re.lastIndex;
+  }
+  if (lastIdx < html.length) cur += html.slice(lastIdx);
+  if (openTags.length) cur += "</span>".repeat(openTags.length);
+  lines.push(cur);
+  return lines;
+}
+
+function highlightSourceLines(content, filePath) {
+  const normalized = String(content ?? "").replace(/\r\n?/g, "\n");
+  const plainLines = normalized.split("\n");
+  const detected = detectCodeLanguage(filePath, normalized);
+  if (!detected) return { lang: "", label: "", highlighted: false, lines: plainLines };
+  if (normalized.length > HIGHLIGHT_MAX_CHARS) {
+    return { lang: detected.lang, label: detected.label, highlighted: false, lines: plainLines };
+  }
+  for (let i = 0; i < plainLines.length; i++) {
+    if (plainLines[i].length > HIGHLIGHT_MAX_LINE_CHARS) {
+      return { lang: detected.lang, label: detected.label, highlighted: false, lines: plainLines };
+    }
+  }
+  const cacheKey = detected.lang + "\0" + normalized;
+  if (highlightedFileCache.has(cacheKey)) {
+    const cached = highlightedFileCache.get(cacheKey);
+    highlightedFileCache.delete(cacheKey);
+    highlightedFileCache.set(cacheKey, cached);
+    return { lang: detected.lang, label: detected.label, highlighted: true, lines: cached };
+  }
+  try {
+    const rawHtml = window.hljs.highlight(normalized, { language: detected.lang, ignoreIllegals: true }).value;
+    const split = splitHighlightedHTMLByLine(rawHtml);
+    if (split.length === plainLines.length) {
+      highlightedFileCache.set(cacheKey, split);
+      if (highlightedFileCache.size > 8) {
+        const oldest = highlightedFileCache.keys().next().value;
+        highlightedFileCache.delete(oldest);
+      }
+      return { lang: detected.lang, label: detected.label, highlighted: true, lines: split };
+    }
+  } catch {
+    /* fall back to escaped plain text */
+  }
+  return { lang: detected.lang, label: detected.label, highlighted: false, lines: plainLines };
+}
 
 function getCodeLang(code) {
   const m = (code.className || "").match(/language-([\w#+\-./]+)/);
@@ -826,12 +1121,23 @@ function getCodeLang(code) {
 function buildCodeBlock(lang, source) {
   const el = document.createElement("div");
   el.className = "code-block";
+  const resolved = resolveHljsLanguage(lang);
+  let bodyHTML = esc(source);
+  let codeClass = lang ? `language-${escAttr(lang)}` : "";
+  if (resolved && source.length <= 100000) {
+    try {
+      bodyHTML = window.hljs.highlight(source, { language: resolved, ignoreIllegals: true }).value;
+      codeClass = codeClass ? `${codeClass} hljs` : "hljs";
+    } catch {
+      bodyHTML = esc(source);
+    }
+  }
   el.innerHTML = `
     <div class="code-block-head">
       <span class="code-lang">${esc(lang || "code")}</span>
       <button type="button" class="code-copy" data-action="copy-code" title="Copy code">Copy</button>
     </div>
-    <pre><code${lang ? ` class="language-${escAttr(lang)}"` : ""}>${esc(source)}</code></pre>`;
+    <pre><code${codeClass ? ` class="${codeClass}"` : ""}>${bodyHTML}</code></pre>`;
   return el;
 }
 
@@ -1531,10 +1837,15 @@ function purgeLockedPodClientState(podId) {
     state.pendingAttachments.delete(botId);
     // Never show unread badges for a locked Pod.
     state.unreadCountByBot.delete(botId);
+    // Drop any cached spoken-statement history for this now-locked Pod.
+    state.speechHistory.delete(botId);
+    state.lastInterruptedCaptionByBot.delete(botId);
+    if (state.speechHistoryModalBotId === botId) closeModal();
   }
 
   // Purge any queued/in-flight spoken summaries for this (now locked) Pod.
   cancelPodSpeech(podId);
+  for (const bot of bots) state.lastInterruptedCaptionByBot.delete(bot.id);
   persistUnreadCountByBot();
   syncUnreadDocumentTitle();
 
@@ -1897,6 +2208,26 @@ function syncAvatarTVMeta() {
   const popped = Boolean(collapsed && avatarTvPopped);
   document.body.classList.toggle("avatar-tv-speaking-pop", popped);
 
+  // Two-line caption: live transcription while speaking, otherwise the most
+  // recently persisted spoken statement for the shown (unlocked) bot.
+  let captionText = "";
+  let captionLive = false;
+  if (sp && !isPreview) {
+    captionLive = true;
+    captionText = String(ttsPlayer.currentSummary || sp.summary || sp.text || "").trim();
+  } else if (!isPreview && botId) {
+    captionLive = false;
+    const interrupted = state.lastInterruptedCaptionByBot.get(botId);
+    if (interrupted) {
+      captionText = interrupted;
+    } else {
+      const bucket = state.speechHistory.get(botId);
+      const latest = bucket && bucket.events.length ? bucket.events[bucket.events.length - 1] : null;
+      captionText = latest ? String(latest.text || "") : "";
+      if (!bucket || !bucket.loaded) ensureSpeechHistoryLoaded(botId);
+    }
+  }
+
   tv.syncMeta({
     speaking: Boolean(sp),
     collapsed,
@@ -1911,6 +2242,10 @@ function syncAvatarTVMeta() {
     isPreview,
     jumpable: Boolean(sp && !isPreview && botId && botId !== state.selectedBotId),
     botBusy: Boolean(!sp && sel && !lockedSel && isBotActive(sel)),
+    captionText,
+    captionLive,
+    captionBotId: !isPreview ? botId : "",
+    captionBotLabel: label,
   });
 }
 
@@ -2151,6 +2486,8 @@ const ttsPlayer = {
   analyserFreqBuf: null,
   analyserSeenSignal: 0, // 1 once a real RMS signal has been observed this turn
   speakingSince: 0, // epoch ms when the current item started speaking
+  utteranceId: 0, // monotonically increasing per-utterance id
+  timeline: null, // per-word spoken timeline (built when an item starts speaking)
 };
 
 const ttsAutoSpokenSet = new Set(); // "botId:seq" already auto-spoken (SSE dedupe)
@@ -2513,6 +2850,7 @@ function updateTtsSpeakingPill() {
     prevBtn.textContent = isPreviewing ? "■ Stop" : "▶ Preview";
   }
   syncAvatarTVMeta();
+  syncSpeechHistoryModalState();
   const host = $("#tts-speaking-pill");
   if (!host) return;
   if (ttsPlayer.speaking && ttsPlayer.current) {
@@ -2548,11 +2886,156 @@ function getTtsOutputNode(ctx) {
   return ttsPlayer.analyser;
 }
 
+// --- Per-word spoken timeline (synced to live PCM energy / native elapsed) ---
+
+const WORD_PAUSE_WEIGHT_SMALL = 1.2;
+const WORD_PAUSE_WEIGHT_LARGE = 2.5;
+const SPEECH_WORDS_PER_SEC = 17.5; // rough syllables/sec used to estimate total active time
+
+function stripWordPunct(token) {
+  return String(token || "").replace(/^[\s\p{P}\p{S}]+|[\s\p{P}\p{S}]+$/gu, "");
+}
+
+function computeWordWeight(token, isFinal) {
+  const tok = String(token || "");
+  const core = stripWordPunct(tok);
+  const probe = core || tok;
+  let base;
+  if (/^[A-Z]{2,5}$/.test(probe)) {
+    // Acronyms like SSH/API are read character-by-character.
+    base = probe.length * 2.6;
+  } else if (/^[0-9]+$/.test(probe)) {
+    // Digit runs like 42 are read digit-by-digit.
+    base = probe.length * 2.6;
+  } else {
+    const syllables = Math.max(1, (probe.match(/[aeiouy]+/gi) || []).length);
+    base = 0.8 + probe.length * 0.55 + syllables * 1.1;
+  }
+  if (isFinal) return base;
+  const last = tok.slice(-1);
+  if (/[,;:\u2014\u2013]/.test(last)) return base + WORD_PAUSE_WEIGHT_SMALL;
+  if (/[.!?\u2026]/.test(last)) return base + WORD_PAUSE_WEIGHT_LARGE;
+  return base;
+}
+
+function buildSpeechTimeline(text) {
+  const tokens = String(text || "").match(/\S+/g) || [];
+  const weights = tokens.map((t, i) => computeWordWeight(t, i === tokens.length - 1));
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+  let acc = 0;
+  const words = tokens.map((t, i) => {
+    const w = weights[i];
+    const entry = { text: t, startW: acc, endW: acc + w };
+    acc += w;
+    return entry;
+  });
+  return { words, totalWeight };
+}
+
+function createSpeechTimeline(text, utteranceId) {
+  const built = buildSpeechTimeline(text);
+  return {
+    utteranceId,
+    utteranceKey: utteranceId + "\0" + text,
+    words: built.words,
+    wordTexts: built.words.map((w) => w.text),
+    totalWeight: built.totalWeight,
+    frameSec: 0.02,
+    samplesPerFrame: 0,
+    cumActive: [],
+    audioStartTime: null,
+    scheduledEndTime: 0,
+    readerDone: false,
+    seenVoice: false,
+    lastVoicedFrame: 0,
+    hangover: 0,
+    maxRevealedWords: 0,
+    nextFrameIndex: 0,
+    frameEnergySum: 0,
+    frameSampleCount: 0,
+  };
+}
+
+// Finalize one 20ms energy frame and fold its active-speech contribution into
+// the cumulative active-time timeline. `energy` is the summed squared sample
+// values and `count` the number of samples in the frame.
+function finalizeSpeechFrame(tl, energy, count) {
+  const rms = count > 0 ? Math.sqrt(energy / count) : 0;
+  const voiced = rms > 0.012;
+  if (voiced) {
+    tl.seenVoice = true;
+    tl.hangover = 3; // ~60ms so voiceless consonants inside words stay active
+    tl.lastVoicedFrame = tl.nextFrameIndex;
+  }
+  let add;
+  if (!tl.seenVoice) add = 0;
+  else if (voiced || tl.hangover > 0) add = tl.frameSec;
+  else add = tl.frameSec * 0.12;
+  if (!voiced && tl.hangover > 0) tl.hangover -= 1;
+  const prev = tl.cumActive.length ? tl.cumActive[tl.cumActive.length - 1] : 0;
+  const frameIdx = tl.nextFrameIndex;
+  tl.cumActive[frameIdx] = prev + add;
+  tl.nextFrameIndex = frameIdx + 1;
+}
+
+function interpolateCumActive(tl, exactFrame) {
+  const arr = tl.cumActive;
+  if (!arr || arr.length === 0) return 0;
+  if (exactFrame <= 0) return 0;
+  const idx = Math.floor(exactFrame);
+  if (idx >= arr.length - 1) return arr[arr.length - 1];
+  const frac = exactFrame - idx;
+  return arr[idx] + (arr[idx + 1] - arr[idx]) * frac;
+}
+
+function computeSpokenWordCount(tl, nowCtxTime, isNative) {
+  if (!tl || !tl.words || tl.words.length === 0) return 0;
+  let activeNow;
+  let totalActive;
+  if (isNative) {
+    const elapsed = Math.max(0, (Date.now() - (ttsPlayer.speakingSince || Date.now())) / 1000 - 0.12);
+    activeNow = elapsed;
+    totalActive = tl.totalWeight / SPEECH_WORDS_PER_SEC;
+  } else {
+    if (tl.audioStartTime === null || nowCtxTime < tl.audioStartTime) return 0;
+    if (tl.readerDone && nowCtxTime >= tl.scheduledEndTime - 0.04) {
+      tl.maxRevealedWords = tl.words.length;
+      return tl.words.length;
+    }
+    const exactFrame = (nowCtxTime - tl.audioStartTime) / tl.frameSec;
+    activeNow = interpolateCumActive(tl, exactFrame);
+    if (!tl.seenVoice || activeNow <= 0) return 0;
+    if (tl.readerDone) {
+      if (tl.lastVoicedFrame > 0) totalActive = tl.cumActive[tl.lastVoicedFrame] || 0;
+      else totalActive = tl.cumActive[tl.cumActive.length - 1] || 0;
+    } else {
+      const estTotalActive = tl.totalWeight / SPEECH_WORDS_PER_SEC;
+      totalActive = Math.max(estTotalActive, activeNow * 1.15);
+    }
+  }
+  if (activeNow <= 0) return tl.maxRevealedWords;
+  const progress = Math.min(1, Math.max(0, activeNow / Math.max(0.05, totalActive)));
+  let count = 1; // word 0 revealed as soon as activeNow > 0
+  for (let i = 1; i < tl.words.length; i++) {
+    const w = tl.words[i];
+    const thresh = (w.startW + 0.12 * (w.endW - w.startW)) / tl.totalWeight;
+    if (progress >= thresh) count = i + 1;
+    else break;
+  }
+  if (count < tl.maxRevealedWords) count = tl.maxRevealedWords;
+  tl.maxRevealedWords = Math.max(tl.maxRevealedWords, count);
+  return Math.min(tl.maxRevealedWords, tl.words.length);
+}
+
 // Live speech sampler consumed by avatarTV's render loop at 20 FPS. Returns
 // null when idle; otherwise a snapshot of the current utterance's audio state.
 function sampleSpeech() {
   if (!ttsPlayer.speaking || !ttsPlayer.current) return null;
   const item = ttsPlayer.current;
+  const tl = ttsPlayer.timeline;
+  const wordCount = tl && tl.words && tl.words.length
+    ? computeSpokenWordCount(tl, ttsPlayer.nativeSpeaking ? 0 : (ttsPlayer.ctx ? ttsPlayer.ctx.currentTime : 0), Boolean(ttsPlayer.nativeSpeaking))
+    : 0;
   const sp = {
     speaking: true,
     hasActiveAudio: ttsPlayer.activeSources.size > 0,
@@ -2567,6 +3050,10 @@ function sampleSpeech() {
     text: ttsPlayer.currentSummary || item.summary || item.text || "",
     queueDepth: ttsPlayer.queue.length,
     analyserDead: false,
+    utteranceKey: tl ? tl.utteranceKey : "",
+    words: tl && Array.isArray(tl.wordTexts) ? tl.wordTexts : [],
+    wordCount,
+    totalWords: tl && Array.isArray(tl.wordTexts) ? tl.wordTexts.length : 0,
   };
   if (ttsPlayer.nativeSpeaking) {
     sp.hasActiveAudio = true;
@@ -2609,9 +3096,23 @@ function sampleSpeech() {
 async function streamPcmChunks(resp, controller) {
   const ctx = ttsPlayer.ctx;
   const sampleRate = parseInt(resp.headers.get("X-TTS-Sample-Rate") || "24000", 10) || 24000;
+  const tl = ttsPlayer.timeline;
+  if (tl) tl.samplesPerFrame = Math.max(1, Math.round(sampleRate * 0.02));
   const rawSummary = resp.headers.get("X-TTS-Summary");
   if (rawSummary) {
-    ttsPlayer.currentSummary = safeDecodeURIComponent(rawSummary);
+    const decoded = safeDecodeURIComponent(rawSummary);
+    if (decoded !== ttsPlayer.currentSummary) {
+      ttsPlayer.currentSummary = decoded;
+      // The server may normalize the summary text; rebuild per-word weights so
+      // the caption tracks the text that is actually being spoken.
+      if (tl && ttsPlayer.current && ttsPlayer.current.kind !== "preview") {
+        const rebuilt = buildSpeechTimeline(decoded);
+        tl.words = rebuilt.words;
+        tl.wordTexts = rebuilt.words.map((w) => w.text);
+        tl.totalWeight = rebuilt.totalWeight;
+        tl.utteranceKey = tl.utteranceId + "\0" + decoded;
+      }
+    }
     updateTtsSpeakingPill();
   }
   if (!resp.body || !resp.body.getReader) throw new Error("TTS response has no streaming body");
@@ -2633,6 +3134,7 @@ async function streamPcmChunks(resp, controller) {
   const onSourceEnded = () => {
     if (readerDone && sources.size === 0) resolveFinished();
   };
+  const samplesPerFrame = tl ? tl.samplesPerFrame : Math.max(1, Math.round(sampleRate * 0.02));
   try {
     for (;;) {
       if (controller.signal.aborted) {
@@ -2665,15 +3167,46 @@ async function streamPcmChunks(resp, controller) {
         if (sampleCount > 0) {
           const floats = new Float32Array(sampleCount);
           const dv = new DataView(aligned.buffer, aligned.byteOffset, aligned.byteLength);
-          for (let i = 0; i < sampleCount; i++) floats[i] = dv.getInt16(i * 2, true) / 32768;
           const audioBuf = ctx.createBuffer(1, sampleCount, sampleRate);
-          audioBuf.getChannelData(0).set(floats);
           const src = ctx.createBufferSource();
           src.buffer = audioBuf;
           src.connect(getTtsOutputNode(ctx));
           const startAt = Math.max(ctx.currentTime + 0.025, nextStartTime);
+          if (tl) {
+            if (tl.audioStartTime === null) {
+              tl.audioStartTime = startAt;
+            } else {
+              // Network stall: fill the scheduling gap with silent frames so
+              // frame indices stay aligned with (ctx.currentTime - audioStartTime).
+              const gapSec = startAt - nextStartTime;
+              if (gapSec > 0) {
+                const gapFrames = Math.round(gapSec / tl.frameSec);
+                for (let g = 0; g < gapFrames; g++) finalizeSpeechFrame(tl, 0, samplesPerFrame);
+              }
+            }
+          }
+          // Convert int16 -> float while folding energy into 20ms frames.
+          let fEnergy = tl ? tl.frameEnergySum : 0;
+          let fCount = tl ? tl.frameSampleCount : 0;
+          for (let i = 0; i < sampleCount; i++) {
+            const s = dv.getInt16(i * 2, true) / 32768;
+            floats[i] = s;
+            fEnergy += s * s;
+            fCount += 1;
+            if (fCount >= samplesPerFrame) {
+              if (tl) finalizeSpeechFrame(tl, fEnergy, fCount);
+              fEnergy = 0;
+              fCount = 0;
+            }
+          }
+          if (tl) {
+            tl.frameEnergySum = fEnergy;
+            tl.frameSampleCount = fCount;
+          }
+          audioBuf.getChannelData(0).set(floats);
           src.start(startAt);
           nextStartTime = startAt + audioBuf.duration;
+          if (tl) tl.scheduledEndTime = nextStartTime;
           sources.add(src);
           src.onended = () => {
             sources.delete(src);
@@ -2692,6 +3225,14 @@ async function streamPcmChunks(resp, controller) {
     }
   }
   readerDone = true;
+  if (tl) {
+    if (tl.frameSampleCount > 0) {
+      finalizeSpeechFrame(tl, tl.frameEnergySum, tl.frameSampleCount);
+      tl.frameEnergySum = 0;
+      tl.frameSampleCount = 0;
+    }
+    tl.readerDone = true;
+  }
   if (sources.size === 0) resolveFinished();
   return finishedPromise;
 }
@@ -2701,7 +3242,7 @@ async function playTtsItem(item) {
   ttsPlayer.abortController = controller;
   let resp;
   try {
-    if (item.kind === "preview" || item.kind === "direct") {
+    if (item.kind === "preview" || item.kind === "direct" || item.kind === "audition") {
       const speakPayload = { text: item.text, voice: item.voice || undefined };
       if (item.skipPronunciations) speakPayload.skip_pronunciations = true;
       resp = await fetch("/api/tts/speak", {
@@ -2757,7 +3298,7 @@ function pruneStaleTtsQueue(opts = {}) {
   const now = Date.now();
   const dropAllAuto = Boolean(opts.dropAllAuto);
   ttsPlayer.queue = ttsPlayer.queue.filter((it) => {
-    if (!it || it.kind === "preview") return true;
+    if (!it || it.kind === "preview" || it.kind === "audition") return true;
     if (dropAllAuto) return false;
     const refTs = it.eventTs || it.enqueuedAt || 0;
     return refTs > 0 && now - refTs <= TTS_LIVE_MAX_AGE_MS;
@@ -2778,7 +3319,7 @@ async function ttsPump() {
       // that accumulated while audio was suspended or the phone was asleep.
       pruneStaleTtsQueue();
       if (!ttsPlayer.queue.length) break;
-      if (ttsPlayer.queue[0] && ttsPlayer.queue[0].kind !== "preview") {
+      if (ttsPlayer.queue[0] && ttsPlayer.queue[0].kind !== "preview" && ttsPlayer.queue[0].kind !== "audition") {
         if (Date.now() - lastClaimedAt < 35) {
           await new Promise((r) => setTimeout(r, 25));
         }
@@ -2794,18 +3335,25 @@ async function ttsPump() {
       ttsPlayer.currentSummary = item.summary || item.text || "";
       ttsPlayer.speakingSince = Date.now();
       ttsPlayer.analyserSeenSignal = 0;
+      ttsPlayer.utteranceId = (ttsPlayer.utteranceId || 0) + 1;
+      ttsPlayer.timeline = createSpeechTimeline(ttsPlayer.currentSummary, ttsPlayer.utteranceId);
       updateTtsSpeakingPill();
       try {
         await playTtsItem(item);
       } catch (err) {
         if (!(err && err.name === "AbortError")) toast(err.message || "TTS playback failed", "error");
       } finally {
+        // A naturally-completed live summary clears any earlier interrupted caption.
+        if (ttsPlayer.current === item && item.botId && item.kind !== "preview" && item.kind !== "audition") {
+          state.lastInterruptedCaptionByBot.delete(item.botId);
+        }
         ttsPlayer.current = null;
         ttsPlayer.speaking = false;
         ttsPlayer.currentLabel = "";
         ttsPlayer.currentSummary = "";
         ttsPlayer.abortController = null;
         ttsPlayer.activeSources.clear();
+        ttsPlayer.timeline = null;
         updateTtsSpeakingPill();
       }
     }
@@ -2815,6 +3363,22 @@ async function ttsPump() {
 }
 
 function stopTtsPlayback(opts = {}) {
+  // Capture the words actually spoken so far when interrupting a live summary,
+  // so the idle caption can show the last word he said before being stopped.
+  const tl = ttsPlayer.timeline;
+  const cur = ttsPlayer.current;
+  if (
+    tl &&
+    cur &&
+    cur.kind !== "preview" &&
+    cur.kind !== "audition" &&
+    cur.botId &&
+    tl.maxRevealedWords > 0 &&
+    tl.maxRevealedWords < tl.words.length
+  ) {
+    const spoken = tl.words.slice(0, tl.maxRevealedWords).map((w) => w.text).join(" ");
+    if (spoken) state.lastInterruptedCaptionByBot.set(cur.botId, spoken);
+  }
   if (ttsPlayer.abortController) {
     try {
       ttsPlayer.abortController.abort();
@@ -2845,6 +3409,7 @@ function stopTtsPlayback(opts = {}) {
   ttsPlayer.nativeSpeaking = false;
   ttsPlayer.currentLabel = "";
   ttsPlayer.currentSummary = "";
+  ttsPlayer.timeline = null;
   updateTtsSpeakingPill();
 }
 
@@ -2903,6 +3468,385 @@ function enqueueTtsCue(bot, payload) {
   }
   ttsPlayer.queue.push(item);
   ttsPump();
+}
+
+// ---------------------------------------------------------------------------
+// Per-bot spoken-statement history (live SSE capture + lazy backend fetch)
+// ---------------------------------------------------------------------------
+
+function getSpeechBucket(botId) {
+  if (!state.speechHistory.has(botId)) {
+    state.speechHistory.set(botId, { events: [], hasMore: false, loaded: false, loading: false, loadingOlder: false });
+  }
+  return state.speechHistory.get(botId);
+}
+
+function speechEntryKey(ev) {
+  if (!ev) return "";
+  return ev.id ? "id:" + ev.id : "tmp:" + (ev.created_at || "") + ":" + (ev.phase || "") + ":" + (ev.text || "");
+}
+
+function normalizeSpeechEntry(ev) {
+  return {
+    id: Number(ev.id) || 0,
+    bot_id: ev.bot_id || "",
+    pod_id: ev.pod_id || "",
+    text: String(ev.text ?? ""),
+    voice: String(ev.voice ?? ""),
+    phase: String(ev.phase ?? ""),
+    seq: Number(ev.seq) || 0,
+    created_at: ev.created_at || new Date().toISOString(),
+  };
+}
+
+function sortSpeechEvents(events) {
+  events.sort((a, b) => {
+    const ai = Number(a.id) > 0 ? Number(a.id) : Infinity;
+    const bi = Number(b.id) > 0 ? Number(b.id) : Infinity;
+    if (ai !== bi) return ai - bi;
+    const at = a.created_at ? Date.parse(String(a.created_at)) : 0;
+    const bt = b.created_at ? Date.parse(String(b.created_at)) : 0;
+    return at - bt;
+  });
+}
+
+function mergeSpeechEvents(botId, incomingEvents) {
+  const bucket = getSpeechBucket(botId);
+  if (!Array.isArray(incomingEvents) || incomingEvents.length === 0) return bucket;
+  for (const inc of incomingEvents) {
+    if (!inc || typeof inc !== "object") continue;
+    const incId = Number(inc.id) || 0;
+    const incText = String(inc.text ?? "");
+    const incPhase = String(inc.phase ?? "");
+    const incTs = inc.created_at ? Date.parse(String(inc.created_at)) : NaN;
+
+    if (incId > 0) {
+      // A server-persisted event: replace an identical already-present id, or
+      // promote a matching live/local entry (id==0) with the same text+phase
+      // recorded within ~15 seconds.
+      const existingIdx = bucket.events.findIndex((e) => Number(e.id) === incId);
+      if (existingIdx >= 0) {
+        bucket.events[existingIdx] = normalizeSpeechEntry(inc);
+        continue;
+      }
+      const localIdx = bucket.events.findIndex((e) => {
+        if (Number(e.id) > 0) return false;
+        if (String(e.phase ?? "") !== incPhase) return false;
+        if (String(e.text ?? "") !== incText) return false;
+        const eTs = e.created_at ? Date.parse(String(e.created_at)) : NaN;
+        if (Number.isFinite(eTs) && Number.isFinite(incTs)) {
+          return Math.abs(incTs - eTs) <= 15000;
+        }
+        return true; // no timestamps: still collapse on exact text+phase match
+      });
+      if (localIdx >= 0) bucket.events.splice(localIdx, 1);
+      bucket.events.push(normalizeSpeechEntry(inc));
+      continue;
+    }
+
+    // Live/local entry: dedupe by created_at + phase + text.
+    const dup = bucket.events.some((e) => {
+      if (String(e.created_at ?? "") !== String(inc.created_at ?? "")) return false;
+      if (String(e.phase ?? "") !== incPhase) return false;
+      return String(e.text ?? "") === incText;
+    });
+    if (!dup) bucket.events.push(normalizeSpeechEntry(inc));
+  }
+  sortSpeechEvents(bucket.events);
+  return bucket;
+}
+
+function recordLiveSpeechEvent(bot, payload) {
+  if (!bot || !payload) return;
+  const text = String(payload.text || "").trim();
+  if (!text) return;
+  // A fresh live statement supersedes any earlier interrupted caption.
+  state.lastInterruptedCaptionByBot.delete(bot.id);
+  const entry = {
+    id: Number(payload.id) || 0,
+    bot_id: bot.id,
+    pod_id: bot.pod_id,
+    text,
+    voice: String(payload.voice || bot.tts_voice || ""),
+    phase: String(payload.phase || ""),
+    seq: Number(payload.seq) || 0,
+    created_at: payload.ts || new Date().toISOString(),
+  };
+  mergeSpeechEvents(bot.id, [entry]);
+  syncAvatarTVMeta();
+  if (state.speechHistoryModalBotId === bot.id) syncSpeechHistoryModalList();
+}
+
+async function loadSpeechHistory(botId, opts = {}) {
+  const { beforeId = 0, limit = 100, force = false } = opts || {};
+  const bot = findBot(botId);
+  if (!bot) return false;
+  const pod = findPodForBot(botId);
+  if (pod && isPodLocked(pod)) return false;
+  const bucket = getSpeechBucket(botId);
+  if (bucket.loading || bucket.loadingOlder) return false;
+  if (!force && beforeId === 0 && bucket.loaded) return true;
+  if (beforeId > 0) bucket.loadingOlder = true;
+  else bucket.loading = true;
+  try {
+    const oldestBefore = bucket.events.length ? Number(bucket.events[0].id) || 0 : 0;
+    const qs = `limit=${limit}${beforeId > 0 ? `&before_id=${beforeId}` : ""}`;
+    const res = await api(`/api/bots/${encodeURIComponent(botId)}/speech?${qs}`);
+    const returned = res && Array.isArray(res.events) ? res.events : [];
+    const firstReturned = returned.length ? Number(returned[0].id) || 0 : 0;
+    if (returned.length) mergeSpeechEvents(botId, returned);
+    if (beforeId > 0 || !bucket.loaded) {
+      bucket.hasMore = Boolean(res && res.has_more);
+    } else if (!(oldestBefore > 0 && firstReturned > 0 && oldestBefore < firstReturned)) {
+      bucket.hasMore = Boolean(res && res.has_more);
+    }
+    bucket.loaded = true;
+  } catch (e) {
+    // A locked Pod 423s; drop any plaintext we might hold for it.
+    if (e && e.status === 423) {
+      state.speechHistory.delete(botId);
+      if (state.speechHistoryModalBotId === botId) closeModal();
+    }
+    return false;
+  } finally {
+    bucket.loading = false;
+    bucket.loadingOlder = false;
+  }
+  syncAvatarTVMeta();
+  if (state.speechHistoryModalBotId === botId) {
+    syncSpeechHistoryModalList({ preserveScroll: beforeId > 0 });
+  }
+  return true;
+}
+
+function ensureSpeechHistoryLoaded(botId) {
+  if (!botId) return;
+  const bot = findBot(botId);
+  if (!bot) return;
+  const pod = findPodForBot(botId);
+  if (pod && isPodLocked(pod)) return;
+  const bucket = getSpeechBucket(botId);
+  if (bucket.loaded || bucket.loading || bucket.loadingOlder) return;
+  void loadSpeechHistory(botId);
+}
+
+async function loadOlderSpeechHistory(botId) {
+  const bucket = getSpeechBucket(botId);
+  if (!bucket.hasMore || bucket.loadingOlder || bucket.loading) return;
+  const oldest = bucket.events[0];
+  const beforeId = oldest && Number(oldest.id) > 0 ? Number(oldest.id) : 0;
+  if (!beforeId) return;
+  const promise = loadSpeechHistory(botId, { beforeId, limit: 100 });
+  syncSpeechHistoryModalList({ preserveScroll: true }); // reflect "Loading older…" without jumping
+  await promise;
+}
+
+function renderSpeechLogRowHTML(botId, ev) {
+  const key = speechEntryKey(ev);
+  const isPlaying = Boolean(
+    ttsPlayer.speaking &&
+      ttsPlayer.current &&
+      ttsPlayer.current.kind === "audition" &&
+      ttsPlayer.current.speechKey === key
+  );
+  const fullTime = fmtFullWhen(ev.created_at);
+  const shortTime = fmtShortWhen(ev.created_at);
+  const voice = String(ev.voice || "");
+  return `
+    <button type="button" class="speech-log-row ${isPlaying ? "is-playing" : ""}" data-action="audition-speech" data-bot-id="${escAttr(botId)}" data-speech-key="${escAttr(key)}" title="${escAttr(fullTime)}">
+      <span class="speech-log-play" aria-hidden="true">${isPlaying ? "■" : "▶"}</span>
+      <span class="speech-log-meta">
+        <span class="speech-log-time" title="${escAttr(fullTime)}">${esc(shortTime)}</span>
+        ${voice ? `<span class="speech-log-voice">${esc(voice)}</span>` : ""}
+      </span>
+      <span class="speech-log-text">${esc(ev.text)}</span>
+    </button>`;
+}
+
+function renderSpeechLogListHTML(botId, bucket) {
+  if (!bucket.loaded && bucket.loading && bucket.events.length === 0) {
+    return `<div class="speech-log-empty">Loading spoken history…</div>`;
+  }
+  if (bucket.events.length === 0) {
+    return `<div class="speech-log-empty">No spoken statements yet.</div>`;
+  }
+  const parts = [];
+  if (bucket.hasMore) {
+    parts.push(
+      bucket.loadingOlder
+        ? `<div class="speech-log-older-loading">Loading older…</div>`
+        : `<button type="button" class="speech-log-older" data-action="load-older-speech" data-bot-id="${escAttr(botId)}">Load older statements</button>`
+    );
+  }
+  for (const ev of bucket.events) parts.push(renderSpeechLogRowHTML(botId, ev));
+  return parts.join("");
+}
+
+function updateSpeechLogToolbar(botId, modal) {
+  const bucket = getSpeechBucket(botId);
+  const countEl = modal.querySelector("#speech-log-count");
+  const stopBtn = modal.querySelector(".speech-log-stop");
+  if (countEl) countEl.textContent = `${bucket.events.length} statement${bucket.events.length === 1 ? "" : "s"}`;
+  if (stopBtn) {
+    const speaking = Boolean(ttsPlayer.speaking && ttsPlayer.current);
+    stopBtn.hidden = !speaking;
+    stopBtn.disabled = !speaking;
+  }
+}
+
+function syncSpeechHistoryModalList(opts = {}) {
+  const botId = state.speechHistoryModalBotId;
+  if (!botId) return;
+  const modal = document.querySelector(".speech-log-modal");
+  if (!modal) return;
+  const body = modal.querySelector(".modal-body");
+  const listEl = modal.querySelector("#speech-log-list");
+  const bucket = getSpeechBucket(botId);
+  const prevScrollHeight = body ? body.scrollHeight : 0;
+  const prevScrollTop = body ? body.scrollTop : 0;
+  const wasNearBottom = body ? prevScrollHeight - prevScrollTop - body.clientHeight < 96 : false;
+  if (listEl) listEl.innerHTML = renderSpeechLogListHTML(botId, bucket);
+  updateSpeechLogToolbar(botId, modal);
+  if (body) {
+    if (opts.preserveScroll) {
+      body.scrollTop = prevScrollTop + (body.scrollHeight - prevScrollHeight);
+    } else if (opts.scrollToBottom || wasNearBottom) {
+      body.scrollTop = body.scrollHeight;
+    }
+  }
+}
+
+function syncSpeechHistoryModalState() {
+  const botId = state.speechHistoryModalBotId;
+  if (!botId) return;
+  const modal = document.querySelector(".speech-log-modal");
+  if (!modal) return;
+  const playingKey =
+    ttsPlayer.speaking && ttsPlayer.current && ttsPlayer.current.kind === "audition"
+      ? ttsPlayer.current.speechKey || ""
+      : "";
+  modal.querySelectorAll(".speech-log-row").forEach((row) => {
+    const active = Boolean(playingKey && row.dataset.speechKey === playingKey);
+    row.classList.toggle("is-playing", active);
+    const play = row.querySelector(".speech-log-play");
+    if (play) play.textContent = active ? "■" : "▶";
+  });
+  updateSpeechLogToolbar(botId, modal);
+}
+
+function openSpeechHistoryModal(botId) {
+  const bot = findBot(botId);
+  if (!bot) return;
+  const pod = findPodForBot(botId);
+  if (pod && isPodLocked(pod)) {
+    toast("Pod is locked", "error");
+    return;
+  }
+  const bucket = getSpeechBucket(bot.id);
+  const hint = ttsServerEnabled()
+    ? "Click any statement to audition it again."
+    : "TTS is not configured on this server.";
+  const bodyHTML = `
+    <div class="speech-log-toolbar">
+      <div class="speech-log-hint">${esc(hint)}</div>
+      <div class="speech-log-toolbar-right">
+        <span class="speech-log-count" id="speech-log-count"></span>
+        <button type="button" class="speech-log-stop" data-action="tts-stop" hidden>■ Stop</button>
+      </div>
+    </div>
+    <div id="speech-log-list"></div>`;
+  openModal(`Spoken History · ${bot.display_name || bot.name}`, bodyHTML, {
+    wide: true,
+    className: "speech-log-modal",
+    onMount(root, modal) {
+      state.speechHistoryModalBotId = bot.id;
+      // Kick off a forced refresh after mounting so any loading state renders cleanly.
+      void loadSpeechHistory(bot.id, { force: true });
+      const body = modal.querySelector(".modal-body");
+      const listEl = modal.querySelector("#speech-log-list");
+      if (listEl) listEl.innerHTML = renderSpeechLogListHTML(bot.id, bucket);
+      updateSpeechLogToolbar(bot.id, modal);
+      if (body) {
+        body.scrollTop = body.scrollHeight;
+        requestAnimationFrame(() => {
+          if (state.speechHistoryModalBotId === bot.id) body.scrollTop = body.scrollHeight;
+        });
+        body.addEventListener("scroll", () => {
+          if (body.scrollTop < 72) {
+            const b = getSpeechBucket(bot.id);
+            if (b.hasMore && !b.loadingOlder && !b.loading) void loadOlderSpeechHistory(bot.id);
+          }
+        });
+      }
+    },
+  });
+}
+
+function auditionSpeechFromEl(el) {
+  const botId = el.dataset.botId;
+  const speechKey = el.dataset.speechKey;
+  const bot = findBot(botId);
+  if (!bot || !speechKey) return;
+  const bucket = getSpeechBucket(botId);
+  const entry = bucket.events.find((e) => speechEntryKey(e) === speechKey);
+  if (!entry) return;
+  if (!ttsServerEnabled()) {
+    toast("Text-to-speech is not configured on this server", "error");
+    return;
+  }
+  if (
+    ttsPlayer.speaking &&
+    ttsPlayer.current &&
+    ttsPlayer.current.kind === "audition" &&
+    ttsPlayer.current.speechKey === speechKey
+  ) {
+    stopTtsPlayback({ clearQueue: true });
+    return;
+  }
+  auditionSpeechEntry(bot, entry, speechKey);
+}
+
+function auditionSpeechEntry(bot, entry, speechKey) {
+  claimPrimaryAudioTab("audition");
+  stopTtsPlayback({ clearQueue: true });
+  const voice =
+    entry.voice && entry.voice !== "default"
+      ? entry.voice
+      : bot.tts_voice && bot.tts_voice !== "default"
+        ? bot.tts_voice
+        : "";
+  const item = {
+    kind: "audition",
+    speechKey,
+    botId: bot.id,
+    podId: bot.pod_id,
+    botName: bot.display_name || bot.name,
+    label: bot.display_name || bot.name,
+    seq: entry.seq || 0,
+    phase: entry.phase || "",
+    voice,
+    text: entry.text,
+    summary: entry.text,
+    headId: normalizeAvatarHead(bot.avatar_head),
+    avatarConfig: bot.avatar_config || "",
+  };
+  if (useTwaNativeTts() && sendTwaNativeTts(item)) return;
+  unlockTtsAudioContext();
+  ttsPlayer.queue = [item];
+  ttsPump();
+}
+
+function purgeSpeechHistoryForPod(podId) {
+  const pod = state.pods.find((p) => p.id === podId);
+  const bots = (pod && pod.bots) || [];
+  for (const bot of bots) {
+    state.speechHistory.delete(bot.id);
+    state.lastInterruptedCaptionByBot.delete(bot.id);
+    if (state.speechHistoryModalBotId === bot.id) {
+      state.speechHistoryModalBotId = "";
+      closeModal();
+    }
+  }
 }
 
 function playTtsCustomText(text, voice, opts = {}) {
@@ -5281,16 +6225,24 @@ function handleTwaNativeTtsState(msg) {
   if (speaking) {
     const bot = botId ? findBot(botId) : null;
     const cached = (botId && twaNativeMetaByBot.get(botId)) || twaNativeLastMeta;
+    const summaryText = text || (cached && cached.summary) || (cached && cached.text) || "";
     const item = {
       kind: (cached && cached.kind) || "direct",
+      speechKey: (cached && cached.speechKey) || "",
       botId: (bot && bot.id) || botId || (cached && cached.botId) || "",
       podId: (bot && bot.pod_id) || (cached && cached.podId) || "",
       botName: (bot && (bot.display_name || bot.name)) || (cached && cached.botName) || "Ratchet",
-      summary: text || (cached && cached.summary) || "",
-      text: text || (cached && cached.text) || "",
+      summary: summaryText,
+      text: summaryText,
       headId: bot ? normalizeAvatarHead(bot.avatar_head) : (cached && cached.headId) || "",
       avatarConfig: (bot && bot.avatar_config) || (cached && cached.avatarConfig) || "",
     };
+    // Build a fresh per-word timeline for the native utterance (no PCM energy
+    // is available, so word reveal is driven by wall-clock elapsed time).
+    if (!ttsPlayer.nativeSpeaking || ttsPlayer.currentSummary !== summaryText) {
+      ttsPlayer.utteranceId = (ttsPlayer.utteranceId || 0) + 1;
+      ttsPlayer.timeline = createSpeechTimeline(summaryText, ttsPlayer.utteranceId);
+    }
     ttsPlayer.current = item;
     ttsPlayer.speaking = true;
     ttsPlayer.nativeSpeaking = true;
@@ -5299,11 +6251,15 @@ function handleTwaNativeTtsState(msg) {
     ttsPlayer.speakingSince = Date.now();
     updateTtsSpeakingPill();
   } else if (ttsPlayer.nativeSpeaking) {
+    if (ttsPlayer.current && ttsPlayer.current.botId && ttsPlayer.current.kind !== "preview" && ttsPlayer.current.kind !== "audition") {
+      state.lastInterruptedCaptionByBot.delete(ttsPlayer.current.botId);
+    }
     ttsPlayer.current = null;
     ttsPlayer.speaking = false;
     ttsPlayer.nativeSpeaking = false;
     ttsPlayer.currentLabel = "";
     ttsPlayer.currentSummary = "";
+    ttsPlayer.timeline = null;
     updateTtsSpeakingPill();
   }
 }
@@ -7302,6 +8258,7 @@ function isFormOrInteractiveElement(el) {
 
 function openModal(title, bodyHTML, opts = {}) {
   stopPodTopPolling();
+  state.speechHistoryModalBotId = "";
   if (isNarrowWorkspace()) pushMobileBackLayer("modal");
   const root = $("#modal-root");
   root.innerHTML = `
@@ -7320,6 +8277,7 @@ function openModal(title, bodyHTML, opts = {}) {
 
 function closeModal(opts = {}) {
   stopPodTopPolling();
+  state.speechHistoryModalBotId = "";
   if (state.previewAvatarHead || state.previewAvatarConfig) {
     state.previewAvatarHead = "";
     state.previewAvatarConfig = "";
@@ -10555,6 +11513,7 @@ function applyUnlockedPodState(podId, res) {
         renderHeader();
         renderMain();
         loadThread(pick.id, { scroll: "bottom" });
+        ensureSpeechHistoryLoaded(pick.id);
         const ws = getWsState(podId);
         ws.locked = false;
         ws.rootError = "";
@@ -12155,6 +13114,7 @@ function selectBot(botId) {
   renderMain({ scroll: "bottom" });
   const thread = getThread(botId);
   if (!thread.loaded) loadThread(botId, { scroll: "bottom" });
+  ensureSpeechHistoryLoaded(botId);
   sendPresence();
 }
 
@@ -12297,6 +13257,7 @@ async function deletePod(id) {
       closeModal();
       state.closedPods.delete(id);
       forgetPodUnread(pod);
+      purgeSpeechHistoryForPod(id);
       persistClosedPods();
       await refreshPods();
     } catch (e) {
@@ -12312,6 +13273,7 @@ async function deletePod(id) {
     closeModal();
     state.closedPods.delete(id);
     forgetPodUnread(pod);
+    purgeSpeechHistoryForPod(id);
     persistClosedPods();
     await refreshPods();
   } catch (e) {
@@ -12378,10 +13340,14 @@ async function deleteBot(id) {
     state.threads.delete(id);
     state.lastReadSeqByBot.delete(id);
     state.unreadCountByBot.delete(id);
+    state.speechHistory.delete(id);
+    state.lastInterruptedCaptionByBot.delete(id);
+    if (state.speechHistoryModalBotId === id) closeModal();
     persistLastReadSeqByBot();
     persistUnreadCountByBot();
     syncUnreadDocumentTitle();
     cancelBotSpeech(id);
+    state.lastInterruptedCaptionByBot.delete(id);
     if (state.composerDrafts.has(id)) {
       state.composerDrafts.delete(id);
       persistComposerDrafts();
@@ -14529,14 +15495,17 @@ function renderWorkspaceTreeHeader(pod, ws) {
 }
 
 function renderLineNumberedCode(content, ws) {
-  const lines = String(content ?? "").split("\n");
+  const filePath = (ws && ws.file && (ws.file.path || ws.file.name)) || (ws && ws.filePath) || "";
+  const res = highlightSourceLines(content, filePath);
+  const codeCls = res.highlighted ? "fv-code hljs" : "fv-code";
   return `
     <div class="ws-viewer-scroll fv-scroll">
-      <div class="fv-lines">${lines
-        .map((lineText, i) => {
+      <div class="fv-lines">${res.lines
+        .map((line, i) => {
           const n = i + 1;
           const inHl = ws.startLine > 0 && n >= ws.startLine && n <= (ws.endLine || ws.startLine);
-          return `<div class="fv-line ${inHl ? "highlighted" : ""}" id="fv-line-${n}"><span class="fv-ln" data-action="ws-click-line" data-line="${n}">${n}</span><span class="fv-code">${esc(lineText) || " "}</span></div>`;
+          const body = res.highlighted ? line || " " : esc(line) || " ";
+          return `<div class="fv-line ${inHl ? "highlighted" : ""}" id="fv-line-${n}"><span class="fv-ln" data-action="ws-click-line" data-line="${n}">${n}</span><span class="${codeCls}">${body}</span></div>`;
         })
         .join("")}</div>
     </div>`;
@@ -14614,6 +15583,11 @@ function renderViewerHeader(ws, pod) {
   const treeToggle = breakpoint === "medium" || breakpoint === "phone"
     ? `<button type="button" class="btn small ghost" data-action="ws-toggle-tree" title="${breakpoint === "phone" ? "Back to tree" : "Toggle tree"}">${breakpoint === "phone" ? "← Tree" : "🌲 Tree"}</button>`
     : "";
+  const langInfo =
+    f && f.content != null && (f.kind === "text" || ((isMarkdown || isSvg) && ws.mdView === "raw"))
+      ? detectCodeLanguage(f.path || f.name || ws.filePath, f.content)
+      : null;
+  const langBadge = langInfo ? `<span class="ws-file-lang">${esc(langInfo.label)}</span>` : "";
   return `
     <div class="ws-viewer-header">
       <div class="ws-viewer-breadcrumb">
@@ -14622,6 +15596,7 @@ function renderViewerHeader(ws, pod) {
       </div>
       <div class="ws-file-toolbar">
         <span class="ws-file-size">${f ? fmtBytes(f.total_size) : ""}</span>
+        ${langBadge}
         <span class="ws-line-badge-slot">${lineBadge}</span>
         <span class="ws-file-toolbar-spacer"></span>
         ${showMdToggle ? `<div class="ws-seg">${tabs.map(([v, l]) => `<button type="button" class="ws-seg-btn ${ws.mdView === v ? "active" : ""}" data-action="ws-set-md-view" data-view="${v}">${l}</button>`).join("")}</div>` : ""}
@@ -17257,10 +18232,15 @@ function handleBotsReordered(ev) {
 
 function handleTtsSpeakEvent(ev) {
   if (!ev || !ev.bot_id) return;
-  if (!ttsServerEnabled() || ssePodLocked(ev)) return;
+  if (ssePodLocked(ev)) return;
   const bot = findBot(ev.bot_id);
-  if (!bot || !bot.tts_enabled) return;
-  enqueueTtsCue(bot, ev.payload || {});
+  if (!bot) return;
+  const payload = ev.payload || {};
+  // Record every unlocked tts_speak event into the per-bot spoken history,
+  // regardless of the bot's tts_enabled toggle (which only gates playback).
+  if (String(payload.text || "").trim()) recordLiveSpeechEvent(bot, payload);
+  if (!ttsServerEnabled() || !bot.tts_enabled) return;
+  enqueueTtsCue(bot, payload);
 }
 
 function handleMessageCreated(ev) {
@@ -17460,12 +18440,16 @@ function handleBotDeleted(ev) {
   if (pod && Array.isArray(pod.bots)) pod.bots = pod.bots.filter((b) => b.id !== botId);
   state.threads.delete(botId);
   state.lastReadSeqByBot.delete(botId);
+  state.speechHistory.delete(botId);
+  state.lastInterruptedCaptionByBot.delete(botId);
+  if (state.speechHistoryModalBotId === botId) closeModal();
   persistLastReadSeqByBot();
   if (state.composerDrafts.has(botId)) {
     state.composerDrafts.delete(botId);
     persistComposerDrafts();
   }
   deselectArchivedOrRemovedBot(botId, podId);
+  state.lastInterruptedCaptionByBot.delete(botId);
   renderSidebar();
   refreshOpenPodBotsPane();
 }
@@ -18481,6 +19465,19 @@ document.addEventListener("click", (e) => {
     }
     case "tts-stop":
       stopTtsPlayback();
+      break;
+    case "open-speech-history": {
+      const botId = el.dataset.botId || state.selectedBotId || "";
+      if (botId) openSpeechHistoryModal(botId);
+      break;
+    }
+    case "load-older-speech": {
+      const botId = el.dataset.botId || state.speechHistoryModalBotId;
+      if (botId) void loadOlderSpeechHistory(botId);
+      break;
+    }
+    case "audition-speech":
+      auditionSpeechFromEl(el);
       break;
     case "voice-cancel":
       finishVoice(false);

@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -6236,5 +6237,119 @@ func TestPodArchiveFullExportAndImportRoundTrip(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(cfg.BlobsDir, podB.ID, "b1.txt")); string(got) != "spilled text" {
 		t.Fatalf("blob not restored: %q", got)
+	}
+}
+
+func TestListBotSpeech(t *testing.T) {
+	srv, st, vt := newTTSStoreServer(t, nil, nil)
+	ctx := context.Background()
+
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "speech", DisplayName: "Speech"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "speaker", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		authHdr(req)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	decode := func(rec *httptest.ResponseRecorder) model.SpeechHistoryResponse {
+		t.Helper()
+		var resp model.SpeechHistoryResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode speech history: %v", err)
+		}
+		return resp
+	}
+
+	// Empty bot -> 200 with non-nil empty events.
+	rec := get("/api/bots/" + bot.ID + "/speech")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty GET speech = %d: %s", rec.Code, rec.Body.String())
+	}
+	empty := decode(rec)
+	if empty.HasMore || empty.Events == nil || len(empty.Events) != 0 {
+		t.Fatalf("empty speech response = %+v", empty)
+	}
+
+	// Append events 1..5.
+	var ids []int64
+	for i := 1; i <= 5; i++ {
+		ev, err := st.AppendSpeechEvent(ctx, model.SpeechEvent{
+			BotID: bot.ID, PodID: pod.ID, Text: fmt.Sprintf("event-%d", i), Voice: "Harper", Phase: "opening", Seq: int64(i),
+		})
+		if err != nil {
+			t.Fatalf("AppendSpeechEvent %d: %v", i, err)
+		}
+		ids = append(ids, ev.ID)
+	}
+
+	// Full listing is chronological (oldest -> newest) and has_more=false.
+	rec = get("/api/bots/" + bot.ID + "/speech")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET speech = %d: %s", rec.Code, rec.Body.String())
+	}
+	full := decode(rec)
+	if full.HasMore || len(full.Events) != 5 {
+		t.Fatalf("full speech = %+v", full)
+	}
+	for i, ev := range full.Events {
+		if ev.Text != fmt.Sprintf("event-%d", i+1) {
+			t.Fatalf("speech order wrong at %d: %+v", i, full.Events)
+		}
+	}
+
+	// limit=2 -> newest two ascending, has_more=true.
+	rec = get("/api/bots/" + bot.ID + "/speech?limit=2")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET speech limit=2 = %d", rec.Code)
+	}
+	limited := decode(rec)
+	if !limited.HasMore || len(limited.Events) != 2 || limited.Events[0].Text != "event-4" || limited.Events[1].Text != "event-5" {
+		t.Fatalf("limited speech = %+v", limited)
+	}
+
+	// before_id pagination: events strictly older than event-3.
+	rec = get("/api/bots/" + bot.ID + "/speech?before_id=" + strconv.FormatInt(ids[2], 10))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET speech before_id = %d", rec.Code)
+	}
+	before := decode(rec)
+	if before.HasMore || len(before.Events) != 2 || before.Events[0].Text != "event-1" || before.Events[1].Text != "event-2" {
+		t.Fatalf("before_id speech = %+v", before)
+	}
+
+	// Unknown bot -> 404.
+	rec = get("/api/bots/nope/speech")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown bot speech = %d, want 404", rec.Code)
+	}
+
+	// Locked encrypted pod -> 423.
+	dek, _ := vault.GenerateDEK()
+	encPod, err := st.CreatePod(ctx, model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, EncryptedDEK: "sealed", AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("CreatePod encrypted: %v", err)
+	}
+	vt.UnlockPodWithDEK(encPod, dek)
+	encBot, err := st.CreateBot(ctx, model.Bot{PodID: encPod.ID, Name: "agent", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot encrypted: %v", err)
+	}
+	if _, err := st.AppendSpeechEvent(ctx, model.SpeechEvent{BotID: encBot.ID, PodID: encPod.ID, Text: "secret speech", Voice: "Harper", Phase: "opening"}); err != nil {
+		t.Fatalf("AppendSpeechEvent encrypted: %v", err)
+	}
+	vt.LockPod(encPod.ID)
+	rec = get("/api/bots/" + encBot.ID + "/speech")
+	if rec.Code != http.StatusLocked {
+		t.Fatalf("locked encrypted speech = %d, want 423: %s", rec.Code, rec.Body.String())
 	}
 }

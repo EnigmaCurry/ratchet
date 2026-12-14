@@ -67,6 +67,12 @@ type SpeechRequest struct {
 	SkipPronunciations bool   `json:"skip_pronunciations,omitempty"`
 }
 
+// SpeechHistoryResponse is returned by GET /api/bots/{botID}/speech.
+type SpeechHistoryResponse struct {
+	Events  []SpeechEvent `json:"events"`
+	HasMore bool          `json:"has_more"`
+}
+
 // TTSVoicesResponse is returned by GET /api/tts/voices.
 type TTSVoicesResponse struct {
 	Enabled      bool     `json:"enabled"`

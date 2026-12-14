@@ -724,11 +724,24 @@ type SSEEvent struct {
 // turn emits an inline <voice>...</voice> spoken cue (or a post-turn fallback
 // summary when TTS is enabled on the bot and no <voice> tag was emitted).
 type TTSSpeakPayload struct {
+	ID    int64  `json:"id,omitempty"`
 	Text  string `json:"text"`
 	Voice string `json:"voice,omitempty"`
 	Phase string `json:"phase,omitempty"` // "opening" | "followup" | "fallback"
 	Seq   int64  `json:"seq,omitempty"`
 	TS    string `json:"ts,omitempty"` // RFC 3339 UTC creation timestamp for client live-only staleness filtering
+}
+
+// SpeechEvent is a persisted spoken statement emitted by a bot via TTS.
+type SpeechEvent struct {
+	ID        int64     `json:"id"`
+	BotID     string    `json:"bot_id"`
+	PodID     string    `json:"pod_id"`
+	Text      string    `json:"text"`
+	Voice     string    `json:"voice,omitempty"`
+	Phase     string    `json:"phase,omitempty"` // "opening" | "followup" | "fallback"
+	Seq       int64     `json:"seq,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // Store persists all Control Plane entities in SQLite (WAL + FTS5).
@@ -764,6 +777,10 @@ type Store interface {
 	ListMessagesAfterSeq(ctx context.Context, botID string, afterSeq int64) ([]Message, error)
 	ListMessagesRange(ctx context.Context, botID string, startSeq int64, limit int) ([]Message, error)
 	SearchMessagesFTS(ctx context.Context, botID, query string, limit int) ([]Message, error)
+
+	// Speech history
+	AppendSpeechEvent(ctx context.Context, ev SpeechEvent) (SpeechEvent, error)
+	ListSpeechEvents(ctx context.Context, botID string, beforeID int64, limit int) ([]SpeechEvent, error)
 
 	// Checkpoints
 	CreateCheckpoint(ctx context.Context, cp Checkpoint) (Checkpoint, error)

@@ -41,7 +41,16 @@ const assets = [
 ];
 
 // Vendored UMD libraries served from /vendor/*.
-const vendorAssets = ["marked.min.js", "mermaid.min.js", "xterm.min.js", "xterm.css", "xterm-addon-fit.min.js"];
+const vendorAssets = [
+  "marked.min.js",
+  "mermaid.min.js",
+  "xterm.min.js",
+  "xterm.css",
+  "xterm-addon-fit.min.js",
+  "highlight.min.js",
+  "highlight-dockerfile.min.js",
+  "highlight-nix.min.js",
+];
 
 // Start from a clean slate so stale assets never linger in the embed.
 rmSync(outDir, { recursive: true, force: true });

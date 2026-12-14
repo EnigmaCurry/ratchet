@@ -348,3 +348,69 @@ func waitForTTSSpeakPhase(t *testing.T, ch <-chan model.SSEEvent, phase string) 
 		}
 	}
 }
+
+func TestActorSpeechEventsPersist(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-tts", "tts")
+	bot := env.addBot("bot-tts", pod.ID, "tts")
+
+	env.engine.deps.Cfg.TTSBaseURL = "http://phonon:8880/v1"
+	bot.TTSEnabled = true
+	bot.TTSVoice = "Harper"
+	if _, err := env.store.UpdateBot(context.Background(), bot); err != nil {
+		t.Fatalf("UpdateBot: %v", err)
+	}
+
+	// --- Inline <voice> persists a speech event with a non-zero ID. ---
+	env.llm.deltas = []model.StreamDelta{
+		{ContentDelta: "<voice>Opening headline here.</voice>\n\nBody text here."},
+	}
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: ""}}
+	ch, unsub := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "inline turn"); err != nil {
+		t.Fatalf("SendUserMessage inline: %v", err)
+	}
+	events := collectTurnEvents(t, ch, "Body text here.")
+	unsub()
+
+	var inline model.TTSSpeakPayload
+	for _, ev := range events {
+		if ev.Type == "tts_speak" {
+			inline = ev.Payload.(model.TTSSpeakPayload)
+		}
+	}
+	if inline.ID == 0 || inline.Text != "Opening headline here." {
+		t.Fatalf("inline tts_speak missing persisted ID: %+v", inline)
+	}
+	evs, _ := env.store.ListSpeechEvents(ctx, bot.ID, 0, 100)
+	if len(evs) != 1 || evs[0].ID != inline.ID || evs[0].Text != "Opening headline here." || evs[0].Phase != "opening" {
+		t.Fatalf("inline speech event not persisted: %+v", evs)
+	}
+
+	// --- Fallback summary persists a speech event with a non-zero ID. ---
+	env.llm.deltas = nil
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: "Here is the plain text answer."}}
+	ch2, unsub2 := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "fallback turn"); err != nil {
+		t.Fatalf("SendUserMessage fallback: %v", err)
+	}
+	fallback, fbEvents := waitForTTSSpeakPhase(t, ch2, "fallback")
+	unsub2()
+	_ = fbEvents
+	if fallback.ID == 0 || fallback.Text != "Here is the plain text answer." {
+		t.Fatalf("fallback tts_speak missing persisted ID: %+v", fallback)
+	}
+	evs, _ = env.store.ListSpeechEvents(ctx, bot.ID, 0, 100)
+	if len(evs) != 2 {
+		t.Fatalf("expected 2 persisted speech events, got %+v", evs)
+	}
+	foundFallback := false
+	for _, ev := range evs {
+		if ev.Phase == "fallback" && ev.Text == "Here is the plain text answer." && ev.ID == fallback.ID {
+			foundFallback = true
+		}
+	}
+	if !foundFallback {
+		t.Fatalf("fallback speech event not persisted with matching ID: %+v", evs)
+	}
+}

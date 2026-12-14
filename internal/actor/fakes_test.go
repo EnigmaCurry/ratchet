@@ -28,6 +28,9 @@ type fakeStore struct {
 	messages map[string][]model.Message // botID -> messages
 	seq      int64
 
+	speechEvents map[string][]model.SpeechEvent // botID -> speech events
+	speechID     int64
+
 	mailbox   map[string][]*model.MailboxEvent // botID -> events
 	mailboxID int64
 	byMBID    map[string]*model.MailboxEvent
@@ -56,6 +59,7 @@ func newFakeStore() *fakeStore {
 		pods:          map[string]model.Pod{},
 		bots:          map[string]model.Bot{},
 		messages:      map[string][]model.Message{},
+		speechEvents:  map[string][]model.SpeechEvent{},
 		mailbox:       map[string][]*model.MailboxEvent{},
 		byMBID:        map[string]*model.MailboxEvent{},
 		checkpoints:   map[string]model.Checkpoint{},
@@ -275,6 +279,31 @@ func (s *fakeStore) SearchMessagesFTS(ctx context.Context, botID, query string, 
 				break
 			}
 		}
+	}
+	return out, nil
+}
+
+func (s *fakeStore) AppendSpeechEvent(ctx context.Context, ev model.SpeechEvent) (model.SpeechEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.speechID++
+	ev.ID = s.speechID
+	s.speechEvents[ev.BotID] = append(s.speechEvents[ev.BotID], ev)
+	return ev, nil
+}
+
+func (s *fakeStore) ListSpeechEvents(ctx context.Context, botID string, beforeID int64, limit int) ([]model.SpeechEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.SpeechEvent
+	for _, ev := range s.speechEvents[botID] {
+		if beforeID > 0 && ev.ID >= beforeID {
+			continue
+		}
+		out = append(out, ev)
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
 	}
 	return out, nil
 }

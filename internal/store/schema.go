@@ -107,6 +107,19 @@ var schemaStatements = []string{
 		WHERE new.content NOT LIKE 'enc:v1:%' AND COALESCE((SELECT encrypted FROM pods WHERE id = new.pod_id), 0) = 0;
 	END;`,
 
+	`CREATE TABLE IF NOT EXISTS speech_events (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		bot_id     TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+		pod_id     TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+		text       TEXT NOT NULL DEFAULT '',
+		voice      TEXT NOT NULL DEFAULT '',
+		phase      TEXT NOT NULL DEFAULT '',
+		seq        INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL DEFAULT 0
+	);`,
+
+	`CREATE INDEX IF NOT EXISTS idx_speech_events_bot_id ON speech_events(bot_id, id DESC);`,
+
 	`CREATE TABLE IF NOT EXISTS checkpoints (
 		id                  TEXT PRIMARY KEY,
 		bot_id              TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,

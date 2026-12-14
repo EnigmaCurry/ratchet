@@ -253,6 +253,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/bots/{botID}/messages", s.handleGetMessages)
 	authed.HandleFunc("POST /api/bots/{botID}/messages", s.handleSendMessage)
 	authed.HandleFunc("POST /api/bots/{botID}/messages/{seq}/speech", s.handleSpeakBotMessage)
+	authed.HandleFunc("GET /api/bots/{botID}/speech", s.handleListBotSpeech)
 	authed.HandleFunc("POST /api/bots/{botID}/interview-reply", s.handleSubmitInterviewReply)
 	authed.HandleFunc("POST /api/bots/{botID}/secret", s.handleSubmitSecret)
 	authed.HandleFunc("POST /api/bots/{botID}/alerts/{alertID}/dismiss", s.handleDismissBotAlert)

@@ -30,6 +30,9 @@ func TestHandlerServesAssets(t *testing.T) {
 		{"/vendor/xterm.min.js", "javascript"},
 		{"/vendor/xterm-addon-fit.min.js", "javascript"},
 		{"/vendor/xterm.css", "text/css"},
+		{"/vendor/highlight.min.js", "javascript"},
+		{"/vendor/highlight-dockerfile.min.js", "javascript"},
+		{"/vendor/highlight-nix.min.js", "javascript"},
 	}
 	for _, c := range cases {
 		req := httptest.NewRequest(http.MethodGet, c.path, nil)

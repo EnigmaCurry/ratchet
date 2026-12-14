@@ -292,17 +292,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 					phase = "followup"
 				}
 				allSpoken = append(allSpoken, spoken)
-				e.publish(model.SSEEvent{
-					Type:  "tts_speak",
-					PodID: pod.ID,
-					BotID: bot.ID,
-					Payload: model.TTSSpeakPayload{
-						Text:  spoken,
-						Voice: currentVoice,
-						Phase: phase,
-						TS:    time.Now().UTC().Format(time.RFC3339),
-					},
-				})
+				e.emitTTSSpeak(ctx, pod, bot, spoken, currentVoice, phase, 0)
 			})
 		}
 		resp, lerr := e.deps.LLM.CompleteStream(turnCtx, req, func(d model.StreamDelta) {
