@@ -167,6 +167,9 @@ func (m *Manager) initTLSConfig(listenAddr string) (*tls.Config, string, error) 
 
 		tlsCfg := cmCfg.TLSConfig()
 		tlsCfg.MinVersion = tls.VersionTLS12
+		// certmagic only advertises acme-tls/1 (for TLS-ALPN-01); browsers need
+		// h2/http1.1 or the handshake fails with "no application protocol".
+		tlsCfg.NextProtos = append([]string{"h2", "http/1.1"}, tlsCfg.NextProtos...)
 		return tlsCfg, domain, nil
 
 	default:

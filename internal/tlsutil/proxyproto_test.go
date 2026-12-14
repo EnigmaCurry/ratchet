@@ -264,6 +264,9 @@ func TestInitTLSConfigALPNAndProxyProtoV2Handshake(t *testing.T) {
 	if !hasALPN {
 		t.Fatalf("tlsCfg.NextProtos = %v, missing acme-tls/1", tlsCfg.NextProtos)
 	}
+	if len(tlsCfg.NextProtos) < 2 || tlsCfg.NextProtos[0] != "h2" || tlsCfg.NextProtos[1] != "http/1.1" {
+		t.Fatalf("tlsCfg.NextProtos = %v, want h2 and http/1.1 first for browsers", tlsCfg.NextProtos)
+	}
 
 	// 2. Verify a TLS handshake requesting ALPN "acme-tls/1" arriving behind a
 	// HAProxy PROXY Protocol v2 header (Traefik TCP TLS passthrough) succeeds on
