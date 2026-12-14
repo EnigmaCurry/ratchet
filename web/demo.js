@@ -81,6 +81,18 @@
   };
   defineGlobal("localStorage", new MemoryStorage({ "ratchet.sidebar": "open" }));
   defineGlobal("sessionStorage", new MemoryStorage());
+  // Real localStorage writes from other Ratchet tabs still fire `storage`
+  // events on window even when window.localStorage is sandboxed. Without
+  // blocking them here, a background real Ratchet tab's 2s primary-audio
+  // heartbeat triggers demoteThisAudioTab() -> stopTtsPlayback() and kills
+  // demo TTS.
+  window.addEventListener(
+    "storage",
+    (e) => {
+      e.stopImmediatePropagation();
+    },
+    true,
+  );
   if (typeof window.BroadcastChannel === "function") {
     const RealBC = window.BroadcastChannel;
     // A private channel name per demo page: the demo tab is always its own
@@ -403,25 +415,35 @@
   // Voice: real server TTS, or a synthetic murmur that still drives lip-sync
   // -------------------------------------------------------------------------
   let realTts = null; // null = unknown, true/false once probed
+  let probePromise = null;
   async function probeRealTts() {
     if (opt.voice === "synth" || opt.voice === "off") return (realTts = false);
-    try {
-      const r = await realFetch("/api/me", { cache: "no-store" });
-      const me = r.ok ? await r.json() : null;
-      realTts = Boolean(me && me.tts_enabled);
-      console.info(`[demo] voice: ${realTts ? "server TTS" : "synthetic"} (/api/me ${r.status}, tts_enabled=${Boolean(me && me.tts_enabled)})`);
-    } catch (e) {
-      realTts = false;
-      console.info("[demo] voice: synthetic (no server reachable)", e && e.message);
-    }
-    return realTts;
+    if (realTts !== null) return realTts;
+    if (probePromise) return probePromise;
+    probePromise = (async () => {
+      try {
+        const r = await realFetch("/api/me", { cache: "no-store", credentials: "same-origin" });
+        const me = r.ok ? await r.json() : null;
+        realTts = Boolean(me && me.tts_enabled);
+        console.info(`[demo] voice: ${realTts ? "server TTS" : "synthetic"} (/api/me ${r.status}, tts_enabled=${Boolean(me && me.tts_enabled)})`);
+      } catch (e) {
+        realTts = false;
+        console.info("[demo] voice: synthetic (no server reachable)", e && e.message);
+      } finally {
+        probePromise = null;
+      }
+      return realTts;
+    })();
+    return probePromise;
   }
 
   function synthPcm(text) {
     // A soft, vowel-like murmur: harmonics of a gliding pitch, gated by a
     // syllable envelope. Quiet on purpose; captions carry the words.
+    const trimmed = String(text || "").trim();
+    if (!trimmed) return new Int16Array(0);
     const rate = 24000;
-    const words = String(text).trim().split(/\s+/).filter(Boolean).length || 1;
+    const words = trimmed.split(/\s+/).filter(Boolean).length || 1;
     const secs = Math.min(20, 0.35 + words * 0.3);
     const n = Math.floor(secs * rate);
     const out = new Int16Array(n);
@@ -466,12 +488,15 @@
       try {
         const r = await realFetch("/api/tts/speak", {
           method: "POST",
+          credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ text, voice: voice || undefined }),
           signal: init && init.signal,
         });
         console.info(`[demo] speak via server: ${r.status} ${r.headers.get("Content-Type") || ""} "${text.slice(0, 40)}"`);
         if (r.ok) return r;
+        const errText = await r.text().catch(() => "");
+        console.warn(`[demo] server TTS returned ${r.status}, falling back to synthetic voice:`, errText.slice(0, 200));
       } catch (e) {
         if (e && e.name === "AbortError") throw e;
         console.warn("[demo] server TTS request failed, using synthetic voice:", e && e.message);
@@ -1100,7 +1125,10 @@
       const btn = g.querySelector("#demo-play-btn");
       btn.focus();
       btn.addEventListener("click", () => {
-        g.remove();
+        // Hide immediately, remove after the click finishes bubbling to
+        // document's ttsUnlockOnGesture handler so WebAudio unlocks reliably.
+        g.style.display = "none";
+        queueMicrotask(() => g.remove());
         resolve();
       });
     });
