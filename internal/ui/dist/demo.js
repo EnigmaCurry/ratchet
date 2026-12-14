@@ -409,8 +409,10 @@
       const r = await realFetch("/api/me", { cache: "no-store" });
       const me = r.ok ? await r.json() : null;
       realTts = Boolean(me && me.tts_enabled);
-    } catch {
+      console.info(`[demo] voice: ${realTts ? "server TTS" : "synthetic"} (/api/me ${r.status}, tts_enabled=${Boolean(me && me.tts_enabled)})`);
+    } catch (e) {
       realTts = false;
+      console.info("[demo] voice: synthetic (no server reachable)", e && e.message);
     }
     return realTts;
   }
@@ -468,12 +470,15 @@
           body: JSON.stringify({ text, voice: voice || undefined }),
           signal: init && init.signal,
         });
+        console.info(`[demo] speak via server: ${r.status} ${r.headers.get("Content-Type") || ""} "${text.slice(0, 40)}"`);
         if (r.ok) return r;
       } catch (e) {
         if (e && e.name === "AbortError") throw e;
+        console.warn("[demo] server TTS request failed, using synthetic voice:", e && e.message);
       }
       if (opt.voice === "real") return json(503, { error: "TTS unavailable" });
     }
+    console.info(`[demo] speak via synthetic voice: "${text.slice(0, 40)}"`);
     return pcmResponse(text);
   }
 
