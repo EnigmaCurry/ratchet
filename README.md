@@ -79,7 +79,9 @@ treats an agent as a standing member of staff.
   canvas and attach it to your message.
 - **Voice both ways** (optional). Dictate with near-realtime speech-to-text;
   have replies read aloud as a short spoken summary, with a voice per bot
-  and a pronunciation list you can edit.
+  and a pronunciation list you can edit. Each bot also has a voice style:
+  terse, chatty, read the whole reply, radio brevity, quiet unless it needs
+  you, Morse code at 20 WPM, a plain chime, or a prompt you write yourself.
 - **Pod monitor.** See which Pods are running, their CPU and memory, an
   `htop`-style process list with kill, and per-Pod CPU and RAM limits.
 - **Avatars.** Every bot has an animated face on a small CRT: a

@@ -150,9 +150,20 @@ type SpeechHistoryResponse struct {
 
 // TTSVoicesResponse is returned by GET /api/tts/voices.
 type TTSVoicesResponse struct {
-	Enabled      bool     `json:"enabled"`
-	DefaultVoice string   `json:"default_voice"`
-	Voices       []string `json:"voices"`
+	Enabled      bool           `json:"enabled"`
+	DefaultVoice string         `json:"default_voice"`
+	Voices       []string       `json:"voices"`
+	Styles       []TTSStyleInfo `json:"styles"`
+}
+
+// TTSStyleInfo describes one selectable voice style (see internal/voicestyle).
+type TTSStyleInfo struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description"`
+	Prompt      string `json:"prompt"`   // preset spoken-style prompt ("" when the style has none)
+	Editable    bool   `json:"editable"` // editing the prompt turns the selection into the "prompt" style
+	Renderer    string `json:"renderer"` // "tts" | "morse" | "chime"
 }
 
 // AccountTTSPronunciationsResponse is returned by GET/PUT /api/account/tts-pronunciations.
@@ -171,8 +182,10 @@ type AccountTTSPronunciationsUpdateRequest struct {
 
 // BotTTSUpdateRequest is posted to POST /api/bots/{botID}/tts.
 type BotTTSUpdateRequest struct {
-	TTSEnabled *bool   `json:"tts_enabled,omitempty"`
-	TTSVoice   *string `json:"tts_voice,omitempty"`
+	TTSEnabled     *bool   `json:"tts_enabled,omitempty"`
+	TTSVoice       *string `json:"tts_voice,omitempty"`
+	TTSStyle       *string `json:"tts_style,omitempty"`
+	TTSStylePrompt *string `json:"tts_style_prompt,omitempty"`
 }
 
 // MessageSpeechRequest is posted to POST /api/bots/{botID}/messages/{seq}/speech.

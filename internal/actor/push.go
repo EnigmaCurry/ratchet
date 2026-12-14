@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/tone"
+	"github.com/EnigmaCurry/ratchet/internal/voicestyle"
 )
 
 // notifyPush forwards a push event to the optional PushNotifier, no-oping when
@@ -25,7 +27,12 @@ func (e *Engine) notifyToolPush(ctx context.Context, pod model.Pod, bot model.Bo
 		if !bot.TTSEnabled {
 			return "", ""
 		}
-		return cleanVoiceTagText(body), e.ttsVoiceFor(bot)
+		style := voiceStyleFor(bot)
+		if style.Renderer == voicestyle.RendererChime {
+			// Every tool prompt handled here needs the user's attention.
+			return tone.ChimeAsk, e.ttsVoiceFor(bot)
+		}
+		return style.Finalize(cleanVoiceTagText(body)), e.ttsVoiceFor(bot)
 	}
 	switch eventType {
 	case model.EventInterviewPrompt:

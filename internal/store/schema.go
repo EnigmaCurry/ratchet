@@ -68,6 +68,8 @@ var schemaStatements = []string{
 		temperature          REAL NOT NULL DEFAULT 0,
 		tts_enabled          INTEGER NOT NULL DEFAULT 0,
 		tts_voice            TEXT NOT NULL DEFAULT '',
+		tts_style            TEXT NOT NULL DEFAULT '',
+		tts_style_prompt     TEXT NOT NULL DEFAULT '',
 		avatar_head          TEXT NOT NULL DEFAULT '',
 		avatar_config        TEXT NOT NULL DEFAULT '',
 		context_window       INTEGER NOT NULL DEFAULT 0,

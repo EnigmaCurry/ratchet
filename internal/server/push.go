@@ -509,10 +509,6 @@ func (s *Server) handlePushDeviceCheck(w http.ResponseWriter, r *http.Request) {
 // received the decrypted spoken summary via UnifiedPush and posts it back here
 // purely to stream audio in the bot's voice.
 func (s *Server) handlePushDeviceTTS(w http.ResponseWriter, r *http.Request) {
-	if s.deps.TTS == nil || !s.deps.TTS.Enabled() {
-		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured")
-		return
-	}
 	id := r.PathValue("id")
 	dev, err := s.deps.Store.GetPushDevice(r.Context(), id)
 	if err != nil {
@@ -535,13 +531,21 @@ func (s *Server) handlePushDeviceTTS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	spoken := capRunes(strings.TrimSpace(req.Text), 500)
+	spoken := capRunes(strings.TrimSpace(req.Text), 1000)
 	if spoken == "" {
 		writeError(w, http.StatusBadRequest, "text cannot be empty")
 		return
 	}
+	// Morse and chime cues are synthesized here, not by the TTS backend.
+	if s.streamTone(w, req.Voice, spoken) {
+		return
+	}
+	if s.deps.TTS == nil || !s.deps.TTS.Enabled() {
+		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured")
+		return
+	}
 	rules := s.resolveTTSPronunciations(r.Context(), dev.User)
-	if rewritten := capRunes(strings.TrimSpace(tts.ApplyPronunciations(spoken, rules)), 500); rewritten != "" {
+	if rewritten := capRunes(strings.TrimSpace(tts.ApplyPronunciations(spoken, rules)), 1000); rewritten != "" {
 		spoken = rewritten
 	}
 	voice := strings.TrimSpace(req.Voice)

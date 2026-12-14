@@ -143,7 +143,10 @@ class BackgroundVoiceService : Service() {
             val isForeground = action == ACTION_SPEAK_FOREGROUND
             val forceSpeak = isForeground || (intent?.getBooleanExtra(EXTRA_FORCE, false) ?: false)
             if (text.isNotEmpty()) {
-                while (queue.size >= MAX_QUEUE_SIZE) {
+                // Foreground cues may be a long reply read aloud in many chunks
+                // (verbose voice style), so they get a deeper queue.
+                val maxQueue = if (isForeground) MAX_FOREGROUND_QUEUE_SIZE else MAX_QUEUE_SIZE
+                while (queue.size >= maxQueue) {
                     queue.poll()
                 }
                 queue.offer(
@@ -217,7 +220,7 @@ class BackgroundVoiceService : Service() {
                 // Prioritize real incoming announcements over demo sentences.
                 val queued = queue.poll()
                 if (queued != null) {
-                    if (System.currentTimeMillis() - queued.enqueuedAtMs > MAX_LIVE_AGE_MS) continue
+                    if (System.currentTimeMillis() - queued.enqueuedAtMs > maxLiveAgeMs(queued)) continue
                     if (!queued.force && !shouldSpeakNow(this)) continue
                     speakOne(queued, isDemo = false)
                     continue
@@ -251,7 +254,7 @@ class BackgroundVoiceService : Service() {
                 // Wait briefly for another queued item before shutting down.
                 val next = queue.poll(300, TimeUnit.MILLISECONDS)
                 if (next != null) {
-                    if (System.currentTimeMillis() - next.enqueuedAtMs <= MAX_LIVE_AGE_MS &&
+                    if (System.currentTimeMillis() - next.enqueuedAtMs <= maxLiveAgeMs(next) &&
                         (next.force || shouldSpeakNow(this))
                     ) {
                         speakOne(next, isDemo = false)
@@ -319,7 +322,9 @@ class BackgroundVoiceService : Service() {
         }
         try {
             val spokeRemote = tryPlayPhononStream(item, attrs, isDemo)
-            if (!spokeRemote && (!isDemo || demoRunning.get())) {
+            // Morse and chime cues have no spoken form: never fall back to
+            // reading their text with the on-device TTS engine.
+            if (!spokeRemote && !isToneVoice(item.voice) && (!isDemo || demoRunning.get())) {
                 val fallbackText = if (item.botName.isNotBlank() &&
                     !item.text.startsWith(item.botName, ignoreCase = true)
                 ) {
@@ -537,6 +542,16 @@ class BackgroundVoiceService : Service() {
         private const val MAX_QUEUE_SIZE = 4
         private const val MAX_WAKELOCK_MS = 10 * 60_000L // up to 10 min for interactive demo loop
         private const val MAX_LIVE_AGE_MS = 60_000L
+        private const val MAX_FOREGROUND_QUEUE_SIZE = 24
+        private const val MAX_FOREGROUND_LIVE_AGE_MS = 10 * 60_000L
+
+        /** Foreground cues wait their turn behind earlier chunks of the same reply. */
+        private fun maxLiveAgeMs(item: Announcement): Long =
+            if (item.foreground) MAX_FOREGROUND_LIVE_AGE_MS else MAX_LIVE_AGE_MS
+
+        /** Reserved voice names the server renders as tones instead of speech. */
+        private fun isToneVoice(voice: String): Boolean =
+            voice.equals("morse", ignoreCase = true) || voice.equals("chime", ignoreCase = true)
 
         private const val ACTION_START_DEMO = "tech.rymcg.ratchet.action.START_VOICE_DEMO"
         private const val ACTION_STOP_DEMO = "tech.rymcg.ratchet.action.STOP_VOICE_DEMO"
@@ -753,7 +768,7 @@ class BackgroundVoiceService : Service() {
             val focusGranted = am.requestAudioFocus(focusReq) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             try {
                 val spokeRemote = tryStreamPhononOnce(context, text, voice, attrs)
-                if (!spokeRemote) {
+                if (!spokeRemote && !isToneVoice(voice)) {
                     val fallbackText = if (botName.isNotBlank() && !text.startsWith(botName, ignoreCase = true)) {
                         "$botName. $text"
                     } else {
