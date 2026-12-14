@@ -124,6 +124,10 @@ transcribe-logs:
 build-ui:
     {{node}} web/build.mjs
 
+# Serve the avatar test harness from web/ at http://127.0.0.1:8787/harness/ (Node only: no Go build, no Docker)
+avatar-harness:
+    {{node}} web/harness/serve.mjs
+
 # Build the static single-binary Control Plane at bin/ratchet
 build: build-ui
     CGO_ENABLED=0 {{go}} build -trimpath -ldflags="-s -w" -o bin/ratchet ./cmd/ratchet

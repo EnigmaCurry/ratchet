@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ratchet avatar harness</title>
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml" />
+  <!-- The real app stylesheet, so the TV set looks exactly as it does in the SPA. -->
+  <link rel="stylesheet" href="../styles.css" />
+  <style>
+    /* Undo the SPA's fixed full-viewport layout for this plain page. */
+    html, body { height: auto; overflow: auto; }
+    body { padding: 16px 20px 40px; font-size: 13px; }
+    h1 { font-size: 15px; margin: 0 0 2px; letter-spacing: 0.03em; }
+    .sub { color: var(--text-dim); margin: 0 0 16px; }
+    .sub code, .readout { font-family: var(--mono); }
+    .layout { display: flex; gap: 28px; align-items: flex-start; flex-wrap: wrap; }
+    .stage { flex: 0 0 auto; min-width: 300px; }
+    #tv-zoom { display: inline-block; }
+    /* The dock is position: fixed in the app; keep it in the page flow here. */
+    #avatar-tv-dock {
+      position: relative !important;
+      top: 0 !important;
+      left: 0 !important;
+      width: var(--harness-tv-w, 283px) !important;
+    }
+    .panel { flex: 1 1 340px; max-width: 520px; display: grid; gap: 10px; }
+    .row { display: grid; grid-template-columns: 96px 1fr; gap: 10px; align-items: center; }
+    .row > label { color: var(--text-dim); }
+    .panel select, .panel input[type="text"], .panel textarea {
+      width: 100%;
+      background: var(--bg-2);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font: inherit;
+    }
+    .panel textarea { font-family: var(--mono); font-size: 12px; resize: vertical; }
+    .panel input[type="range"] { width: 100%; }
+    .checks { display: flex; gap: 16px; flex-wrap: wrap; }
+    .checks label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+    .src-only { display: none; }
+    .src-only.on { display: grid; }
+    .note { color: var(--text-faint); font-size: 12px; margin: 0; }
+    .note.err { color: var(--red); }
+    h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim); margin: 22px 0 8px; }
+    .thumbs { display: flex; gap: 14px; flex-wrap: wrap; align-items: flex-end; }
+    .thumb { display: grid; gap: 6px; justify-items: center; color: var(--text-dim); font-size: 11px; }
+    .thumbs.big .bot-avatar-badge { width: 96px; height: 96px; flex-basis: 96px; }
+    .thumb img { width: 96px; height: 96px; display: block; border-radius: 6px; border: 1px solid var(--border); }
+    .readout {
+      margin: 0;
+      padding: 8px 10px;
+      background: var(--bg-1);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text-dim);
+      font-size: 11.5px;
+      white-space: pre;
+      overflow-x: auto;
+    }
+  </style>
+</head>
+<body>
+  <h1>Ratchet avatar harness</h1>
+  <p class="sub">The real <code>web/avatar.js</code> TV set, driven by fake speech. Edits under <code>web/</code> reload this page.</p>
+
+  <div class="layout">
+    <div class="stage">
+      <div id="tv-zoom">
+        <div class="avatar-tv-dock" id="avatar-tv-dock"></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="row">
+        <label for="head">Head</label>
+        <select id="head"></select>
+      </div>
+      <div class="row">
+        <label for="mode">TV mode</label>
+        <select id="mode">
+          <option value="open">Sidebar open (283px, full render)</option>
+          <option value="mini">Sidebar collapsed (40px, compact render)</option>
+          <option value="pop">Speaking pop-out (196px, full render)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="zoom">Zoom</label>
+        <select id="zoom">
+          <option value="1">1×</option>
+          <option value="2">2×</option>
+          <option value="4">4×</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="src">Speech</label>
+        <select id="src">
+          <option value="none">Silent</option>
+          <option value="synth">Synthetic speech (from text)</option>
+          <option value="morse">Morse tone (from text)</option>
+          <option value="dead">No analyser (text visemes only)</option>
+          <option value="manual">Manual level</option>
+          <option value="mic">Microphone</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="text">Text</label>
+        <input type="text" id="text" spellcheck="false" />
+      </div>
+      <div class="row src-only" data-src="manual">
+        <label for="level">Level</label>
+        <input type="range" id="level" min="0" max="0.3" step="0.005" />
+      </div>
+      <div class="row src-only" data-src="manual">
+        <label for="bright">Brightness</label>
+        <input type="range" id="bright" min="0" max="1" step="0.01" />
+      </div>
+      <div class="row">
+        <label>Flags</label>
+        <div class="checks">
+          <label><input type="checkbox" id="busy" /> Bot busy (thinking)</label>
+          <label><input type="checkbox" id="nogl" /> No WebGL (2D fallback)</label>
+        </div>
+      </div>
+      <div class="row">
+        <label for="cfg">avatar_config</label>
+        <textarea id="cfg" rows="3" spellcheck="false" placeholder='{"ratchetTheme":"outrun"}'></textarea>
+      </div>
+      <p class="note" id="msg"></p>
+      <pre class="readout" id="readout"></pre>
+    </div>
+  </div>
+
+  <h2>Sidebar thumbnails (24px, as in the bot list)</h2>
+  <div id="sidebar-pods-slot">
+    <div class="thumbs" id="thumbs-small"></div>
+    <h2>Same thumbnails at 96px</h2>
+    <div class="thumbs big" id="thumbs-big"></div>
+  </div>
+
+  <h2>Static chat avatars</h2>
+  <div class="thumbs" id="statics"></div>
+
+  <script type="module" src="./harness.js"></script>
+</body>
+</html>

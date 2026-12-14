@@ -53,6 +53,22 @@ just sandbox-image
 `just transcribe-up`, `transcribe-down` and `transcribe-logs` run the
 standalone transcription service for use with `just run`.
 
+## Avatar harness
+
+`just avatar-harness` serves `web/` with a small Node script, with the real
+avatar TV set (`web/avatar.js`) at <http://127.0.0.1:8787/harness/>. It needs
+only Node: no Go build, no Docker, no running control plane.
+
+The page drives the avatar with fake speech (synthetic speech or a Morse tone
+generated from the text box, manual level sliders, or the microphone) and
+shows every head as a sidebar thumbnail and a static chat avatar. It can also
+switch to the collapsed 40px TV and to the Canvas2D fallback renderer. Each
+control is kept in the query string, and the page reloads when a file under
+`web/` changes.
+
+`web/harness/` is not copied into `internal/ui/dist/`, so it is not part of
+the shipped UI.
+
 ## Checks
 
 ```bash
