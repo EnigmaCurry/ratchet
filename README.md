@@ -11,18 +11,7 @@ OpenAI-compatible endpoint, with a local model as the first-class case.
 Nothing leaves your infrastructure unless a bot you instructed sends it
 there.
 
-<!-- SCREENSHOT: docs/images/chat.png
-     The desktop web UI with a bot mid-conversation: Pod sidebar on the left
-     (two or three Pods, one running, one locked), the bot's avatar TV in the
-     corner, and a chat showing a finished turn with its Thought / Steps
-     chips, some rendered Markdown (a table or Mermaid diagram), and the
-     composer. Dark theme, about 1600x1000, no real hostnames, emails or
-     secrets visible. When the file exists, uncomment:
-
-<p align="center">
-  <img src="docs/images/chat.png" alt="A conversation with a bot in the Ratchet web UI" width="900">
-</p>
--->
+<img width="1591" height="1433" alt="image" src="https://github.com/user-attachments/assets/d2dd5d64-435c-4c79-a78d-b50097717d0a" />
 
 ## The idea
 
@@ -97,17 +86,8 @@ treats an agent as a standing member of staff.
   vector-phosphor robot with themes, head shapes and chest emblems, or a
   textured 3D head. Bots can restyle themselves.
 
-<!-- SCREENSHOT: docs/images/avatars.png
-     A row of four to six avatars side by side, cropped to the CRT TV set:
-     a few vector-phosphor robots in different themes (classic, outrun,
-     amber-crt), head shapes and chest emblems, and one or two textured 3D
-     heads. One image about 1600x500, or separate crops stitched together.
-     When the file exists, uncomment:
+<img width="1080" height="1080" alt="image" src="https://github.com/user-attachments/assets/5fcd49d3-f402-42d7-8763-7ab30f607a2b" />
 
-<p align="center">
-  <img src="docs/images/avatars.png" alt="Ratchet bot avatars: vector-phosphor robots and textured 3D heads" width="900">
-</p>
--->
 
 ## On your phone
 
@@ -116,6 +96,9 @@ app: the same UI full-screen, plus push notifications when a bot replies,
 delivered through [UnifiedPush](https://unifiedpush.org/) (for example your
 own `ntfy`) and end-to-end encrypted. It supports push-to-talk on the
 volume key and spoken announcements in the background.
+
+<img width="2160" height="2400" alt="image" src="https://github.com/user-attachments/assets/bda3923a-2bca-4d24-8449-b0615b137b94" />
+
 
 ## From your editor
 
