@@ -70,16 +70,14 @@ func (s *Server) expectedOrigin(r *http.Request) string {
 	return scheme + "://" + host
 }
 
-// withSecurityHeaders wraps a handler with the internet-facing hardening headers.
+// withSecurityHeaders wraps a handler with internet-facing HTTPS hardening headers.
 func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
-		if (r.TLS != nil || s.deps.Cfg.SecureCookies()) && (!s.deps.Cfg.TrustProxyHeaders() || r.TLS != nil) {
-			h.Set("Strict-Transport-Security", "max-age=31536000")
-		}
+		h.Set("Strict-Transport-Security", "max-age=31536000")
 		next.ServeHTTP(w, r)
 	})
 }

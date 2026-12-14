@@ -35,13 +35,10 @@ func NewManager(cfg config.Config) *Manager {
 }
 
 // BuildTLSConfig initializes the active TLS strategy and returns the
-// *tls.Config to attach to the HTTPS server (or nil when TLSMode == "off").
+// *tls.Config to attach to the HTTPS server. Ratchet is always HTTPS-only.
 func (m *Manager) BuildTLSConfig(ctx context.Context) (*tls.Config, error) {
 	mode := m.cfg.EffectiveTLSMode()
 	switch mode {
-	case "off":
-		return nil, nil
-
 	case "selfsigned":
 		baseDir := filepath.Dir(strings.TrimSpace(m.cfg.TLSStorageDir))
 		if baseDir == "" || baseDir == "." {
@@ -273,12 +270,7 @@ func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn, httpLn net.Lis
 		}()
 	}
 	go func() {
-		var err error
-		if tlsCfg != nil {
-			err = mainSrv.Serve(tls.NewListener(mainLn, tlsCfg))
-		} else {
-			err = mainSrv.Serve(mainLn)
-		}
+		err := mainSrv.Serve(tls.NewListener(mainLn, tlsCfg))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		} else {

@@ -271,11 +271,7 @@ func main() {
 					if origin := cfg.EffectiveOrigin(); origin != "" {
 						setupURL = origin + setupURL
 					} else if addr := cfg.EffectiveListenAddr(); addr != "" {
-						scheme := "https"
-						if cfg.EffectiveTLSMode() == "off" {
-							scheme = "http"
-						}
-						setupURL = scheme + "://" + addr + setupURL
+						setupURL = "https://" + addr + setupURL
 					}
 					log.Printf("ratchet: one-time setup token (expires in 15m): %s", setupURL)
 				} else {

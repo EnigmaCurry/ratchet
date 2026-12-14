@@ -106,7 +106,7 @@ func TestRunDoctorChecks(t *testing.T) {
 		DBPath:    filepath.Join(dir, "ratchet.db"),
 		AuthMode:  "fido",
 		PublicURL: "https://ratchet.example.com",
-		TLSMode:   "off",
+		TLSMode:   "selfsigned",
 	}
 	checks := runDoctorChecks(context.Background(), cfg, doctorDeps{FusePath: filepath.Join(dir, "no-fuse")})
 	var foundConfig, foundFido bool

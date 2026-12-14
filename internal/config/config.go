@@ -24,9 +24,9 @@ type Config struct {
 	GlobalSkillsDir      string
 	GlobalSkillsHostPath string
 
-	// TLS (default: selfsigned so Ratchet never serves plain HTTP by default;
-	// set RATCHET_TLS_MODE=acme-dns|acme-alpn|acme|files for real certs, or "off" behind an HTTP proxy)
-	TLSMode                   string // "" (selfsigned), "selfsigned", "acme-dns", "acme-alpn", "acme", "files", "off"
+	// TLS (HTTPS only and always: default selfsigned on 127.0.0.1:8443;
+	// set RATCHET_TLS_MODE=acme-dns|acme-alpn|acme|files for CA-signed certs)
+	TLSMode                   string // "" (selfsigned), "selfsigned", "acme-dns", "acme-alpn", "acme", "files"
 	TLSDomain                 string // trimmed lowercased
 	HTTPListenAddr            string // HTTP->HTTPS redirect / ACME HTTP-01 addr
 	ACMEEmail                 string
@@ -106,7 +106,7 @@ type Config struct {
 // FromEnv loads configuration from environment variables with sensible defaults.
 func FromEnv() Config {
 	dataDir := envStr("RATCHET_DATA_DIR", "/data")
-	listenAddr := envStr("RATCHET_LISTEN_ADDR", "127.0.0.1:8080")
+	listenAddr := envStr("RATCHET_LISTEN_ADDR", "127.0.0.1:8443")
 	listenAddrExplicit := strings.TrimSpace(os.Getenv("RATCHET_LISTEN_ADDR")) != ""
 	tlsMode := strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_TLS_MODE")))
 	containerRuntime := strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_CONTAINER_RUNTIME")))
@@ -419,27 +419,25 @@ func (c Config) EffectiveAuthMode() string {
 // trusted. Only proxy mode trusts them.
 func (c Config) TrustProxyHeaders() bool { return c.EffectiveAuthMode() == "proxy" }
 
-// EffectiveOrigin returns the pinned internet-facing origin (scheme://host) to
-// use for WebAuthn origin checks and secure-cookie decisions.
+// EffectiveOrigin returns the pinned internet-facing origin (https://host) to
+// use for WebAuthn origin checks and CSRF validation.
 func (c Config) EffectiveOrigin() string {
 	if o := strings.TrimRight(strings.TrimSpace(c.WebAuthnOrigin), "/"); o != "" {
 		return o
 	}
 	if p := strings.TrimSpace(c.PublicURL); p != "" {
-		if u, err := url.Parse(p); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+		if u, err := url.Parse(p); err == nil && u.Scheme == "https" && u.Host != "" {
 			return u.Scheme + "://" + strings.ToLower(u.Host)
 		}
 	}
-	// No explicit origin: derive one from in-app TLS when enabled.
-	if c.EffectiveTLSMode() != "off" {
-		if d := c.EffectiveTLSDomain(); d != "" {
-			origin := "https://" + d
-			addr := c.EffectiveListenAddr()
-			if _, port, err := net.SplitHostPort(addr); err == nil && port != "" && port != "443" {
-				origin += ":" + port
-			}
-			return origin
+	// Derive from configured TLS domain.
+	if d := c.EffectiveTLSDomain(); d != "" {
+		origin := "https://" + d
+		addr := c.EffectiveListenAddr()
+		if _, port, err := net.SplitHostPort(addr); err == nil && port != "" && port != "443" {
+			origin += ":" + port
 		}
+		return origin
 	}
 	return ""
 }
@@ -460,13 +458,10 @@ func (c Config) EffectiveRPID() string {
 	return strings.ToLower(u.Hostname())
 }
 
-// EffectiveTLSMode resolves the active TLS strategy. Unset defaults to
-// "selfsigned" so Ratchet never serves plain HTTP unless explicitly opted out
-// via RATCHET_TLS_MODE=off (e.g. behind an HTTP reverse proxy).
+// EffectiveTLSMode resolves the active TLS strategy. Ratchet always serves
+// HTTPS; unset defaults to "selfsigned" for zero-config dev/LAN TLS.
 func (c Config) EffectiveTLSMode() string {
 	switch strings.ToLower(strings.TrimSpace(c.TLSMode)) {
-	case "off":
-		return "off"
 	case "acme-dns":
 		return "acme-dns"
 	case "acme-alpn":
@@ -515,14 +510,14 @@ func isIPLiteral(host string) bool {
 	return net.ParseIP(strings.Trim(host, "[]")) != nil
 }
 
-// EffectiveListenAddr returns the listen address: when RATCHET_LISTEN_ADDR is
-// not explicitly set, defaults to 127.0.0.1:8443 for selfsigned dev TLS, :443
-// for ACME/files TLS, and 127.0.0.1:8080 for explicit plain-HTTP mode.
+// EffectiveListenAddr returns the HTTPS listen address: when
+// RATCHET_LISTEN_ADDR is not explicitly set, defaults to 127.0.0.1:8443 for
+// selfsigned dev TLS and :443 for ACME/files TLS.
 func (c Config) EffectiveListenAddr() string {
 	if !c.ListenAddrExplicit {
 		switch c.EffectiveTLSMode() {
 		case "selfsigned":
-			if c.ListenAddr == "" || c.ListenAddr == "127.0.0.1:8080" {
+			if c.ListenAddr == "" {
 				return "127.0.0.1:8443"
 			}
 		case "acme-dns", "acme-alpn", "acme", "files":
@@ -566,22 +561,8 @@ func isLoopbackListenAddr(addr string) bool {
 	return isLoopbackHost(host)
 }
 
-// SecureCookies reports whether session cookies should carry the Secure flag.
+// SecureCookies always returns true because Ratchet always serves HTTPS.
 func (c Config) SecureCookies() bool {
-	if c.EffectiveTLSMode() != "off" {
-		return true
-	}
-	origin := c.EffectiveOrigin()
-	if origin == "" {
-		return !isLoopbackListenAddr(c.ListenAddr)
-	}
-	u, err := url.Parse(origin)
-	if err != nil {
-		return true
-	}
-	if u.Scheme == "http" && isLoopbackHost(u.Hostname()) {
-		return false
-	}
 	return true
 }
 
@@ -600,9 +581,9 @@ func (c Config) Validate() error {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(c.TLSMode)) {
-	case "", "off", "selfsigned", "acme-dns", "acme-alpn", "acme", "files":
+	case "", "selfsigned", "acme-dns", "acme-alpn", "acme", "files":
 	default:
-		return fmt.Errorf("config: unknown RATCHET_TLS_MODE %q (must be empty, \"off\", \"selfsigned\", \"acme-dns\", \"acme-alpn\", \"acme\", or \"files\")", c.TLSMode)
+		return fmt.Errorf("config: unknown RATCHET_TLS_MODE %q (Ratchet serves HTTPS only; must be empty, \"selfsigned\", \"acme-dns\", \"acme-alpn\", \"acme\", or \"files\")", c.TLSMode)
 	}
 
 	switch c.EffectiveTLSMode() {
@@ -637,10 +618,10 @@ func (c Config) Validate() error {
 	if p := strings.TrimSpace(c.PublicURL); p != "" {
 		u, err := url.Parse(p)
 		if err != nil || u.Host == "" {
-			return fmt.Errorf("config: RATCHET_PUBLIC_URL %q must be an absolute http(s) origin with a host", p)
+			return fmt.Errorf("config: RATCHET_PUBLIC_URL %q must be an absolute https:// origin with a host", p)
 		}
-		if u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
-			return fmt.Errorf("config: RATCHET_PUBLIC_URL must be https:// (or http://localhost/127.0.0.1/[::1]); got %q", p)
+		if u.Scheme != "https" {
+			return fmt.Errorf("config: RATCHET_PUBLIC_URL must use https:// (Ratchet is HTTPS-only); got %q", p)
 		}
 		if u.Path != "" && u.Path != "/" {
 			return fmt.Errorf("config: RATCHET_PUBLIC_URL must have no path; got %q", p)

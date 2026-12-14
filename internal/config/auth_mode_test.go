@@ -79,37 +79,17 @@ func TestEffectiveOriginAndRPID(t *testing.T) {
 }
 
 func TestSecureCookies(t *testing.T) {
-	// Default (unset TLSMode -> selfsigned HTTPS) always uses secure cookies.
-	def := config.Config{ListenAddr: "127.0.0.1:8443"}
-	if !def.SecureCookies() {
-		t.Fatal("default selfsigned TLS mode should always use secure cookies")
-	}
-	https := config.Config{PublicURL: "https://ratchet.example.com"}
-	if !https.SecureCookies() {
-		t.Fatal("https origin should use secure cookies")
-	}
-	// Plain HTTP on loopback requires explicit TLSMode="off".
-	localhost := config.Config{TLSMode: "off", PublicURL: "http://localhost:8080"}
-	if localhost.SecureCookies() {
-		t.Fatal("http localhost origin (TLSMode=off) should not use secure cookies")
-	}
-	loopback127 := config.Config{TLSMode: "off", PublicURL: "http://127.0.0.1:8080"}
-	if loopback127.SecureCookies() {
-		t.Fatal("http 127.0.0.1 origin (TLSMode=off) should not use secure cookies")
-	}
-	ipv6 := config.Config{TLSMode: "off", PublicURL: "http://[::1]:8080"}
-	if ipv6.SecureCookies() {
-		t.Fatal("http [::1] origin (TLSMode=off) should not use secure cookies")
-	}
-	// Empty origin with explicit TLSMode=off: loopback listen addr -> insecure.
-	loopback := config.Config{TLSMode: "off", ListenAddr: "127.0.0.1:8080"}
-	if loopback.SecureCookies() {
-		t.Fatal("loopback listen addr with TLSMode=off should not use secure cookies")
-	}
-	// Empty origin: non-loopback listen addr -> secure.
-	nonLoopback := config.Config{ListenAddr: ":443"}
-	if !nonLoopback.SecureCookies() {
-		t.Fatal("non-loopback listen addr with empty origin should use secure cookies")
+	// Ratchet is HTTPS-only, so session cookies are ALWAYS Secure.
+	for _, cfg := range []config.Config{
+		{},
+		{ListenAddr: "127.0.0.1:8443"},
+		{PublicURL: "https://ratchet.example.com"},
+		{TLSMode: "selfsigned", ListenAddr: "127.0.0.1:8443"},
+		{ListenAddr: ":443"},
+	} {
+		if !cfg.SecureCookies() {
+			t.Fatalf("SecureCookies(%+v) = false, want true (HTTPS-only)", cfg)
+		}
 	}
 }
 
