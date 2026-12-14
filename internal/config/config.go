@@ -36,10 +36,6 @@ type Config struct {
 	TLSKeyFile                string
 	TLSStorageDir             string
 	ProxyProtocolTrustedCIDRs []string // CIDRs/IPs allowed to send HAProxy PROXY Protocol v1/v2 (e.g. Traefik TLS passthrough)
-	// Optional container-internal HTTP address (e.g. ":8080") that replies
-	// 421 Misdirected Request + Connection: close so browsers stuck on a
-	// Traefik-terminated HTTP/2 connection retry over TLS passthrough.
-	H2BounceAddr string
 
 	// Auth (default: built-in single-owner FIDO2/WebAuthn; set RATCHET_AUTH_MODE=proxy for Traefik/oauth2-proxy) & Zero-Knowledge Pod Vault
 	AuthUserHeader   string
@@ -189,7 +185,6 @@ func FromEnv() Config {
 		TLSKeyFile:                strings.TrimSpace(os.Getenv("RATCHET_TLS_KEY_FILE")),
 		TLSStorageDir:             envStr("RATCHET_TLS_STORAGE_DIR", filepath.Join(dataDir, "tls", "certmagic")),
 		ProxyProtocolTrustedCIDRs: parseCSVList(os.Getenv("RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS")),
-		H2BounceAddr:              strings.TrimSpace(os.Getenv("RATCHET_H2_BOUNCE_ADDR")),
 
 		AuthUserHeader:   envStr("RATCHET_AUTH_USER_HEADER", "X-Auth-Request-Email"),
 		DevUser:          strings.TrimSpace(os.Getenv("RATCHET_DEV_USER")),

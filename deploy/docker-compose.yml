@@ -38,6 +38,33 @@ services:
       POST: "1"
 
   # -------------------------------------------------------------------------
+  # ratchet-edge: minimal always-on L4 TCP passthrough proxy that owns the
+  # Traefik HostSNI router labels so Traefik never drops the passthrough route
+  # while `ratchet` is rebuilt/recreated or stopped for backup. When `ratchet`
+  # is briefly down, connections close at TCP instead of falling through to
+  # Traefik's wildcard HTTP TLS terminator (which would otherwise trap browsers
+  # on a persistent HTTP/2 404 until a hard reload).
+  # -------------------------------------------------------------------------
+  ratchet-edge:
+    image: alpine/socat:latest
+    restart: unless-stopped
+    init: true
+    command:
+      - "TCP-LISTEN:8443,fork,reuseaddr,keepalive"
+      - "TCP:ratchet:8443,keepalive,connect-timeout=5"
+    networks:
+      default: {}
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${RATCHET_PROJECT_NAME:-ratchet}_default"
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.rule=HostSNI(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)"
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.tls.passthrough=true"
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.service=${RATCHET_PROJECT_NAME:-ratchet}"
+      - "traefik.tcp.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.server.port=8443"
+      - "traefik.tcp.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.proxyProtocol.version=2"
+
+  # -------------------------------------------------------------------------
   # ratchet: the control plane (UI, REST API, SSE, actor runner, scheduler).
   # -------------------------------------------------------------------------
   ratchet:
@@ -55,7 +82,6 @@ services:
       - ratchet-data:/data
     environment:
       RATCHET_LISTEN_ADDR: ":8443"
-      RATCHET_H2_BOUNCE_ADDR: "${RATCHET_H2_BOUNCE_ADDR:-:8080}"
       RATCHET_DATA_DIR: "/data"
 
       # Docker / sandbox (via the internal socket proxy)
@@ -112,25 +138,6 @@ services:
 
     labels:
       - "backup-volume.stop-during-backup=true"
-      - "traefik.enable=true"
-      - "traefik.docker.network=${RATCHET_PROJECT_NAME:-ratchet}_default"
-      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.rule=HostSNI(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)"
-      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.tls.passthrough=true"
-      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.service=${RATCHET_PROJECT_NAME:-ratchet}"
-      - "traefik.tcp.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.server.port=8443"
-      - "traefik.tcp.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.proxyProtocol.version=2"
-      # Companion HTTP router for requests that arrive on an already-terminated
-      # Traefik TLS/HTTP/2 connection (e.g. reused from a 404 during restart or
-      # coalesced from another wildcard subdomain). New TLS handshakes always hit
-      # the TCP passthrough router above first; misdirected HTTP/2 requests hit
-      # :8080 which returns 421 Misdirected Request so browsers transparently
-      # retry on a fresh TLS connection (RFC 9113 §9.1.2).
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce.tls=true"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce.service=${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce"
-      - "traefik.http.services.${RATCHET_PROJECT_NAME:-ratchet}-h2-bounce.loadbalancer.server.port=8080"
 
   # -------------------------------------------------------------------------
   # transcribe: Optional GPU speech-to-text service (CohereLabs/cohere-transcribe-2.0).

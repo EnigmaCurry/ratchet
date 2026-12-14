@@ -235,7 +235,20 @@ deploy_stack() {
     fi
     echo "==> Starting Ratchet stack..."
     if [[ "$force_recreate" == "1" ]]; then
-        dc up -d --force-recreate --remove-orphans "$@"
+        if [[ $# -eq 0 ]]; then
+            # Update/start all services (keeping ratchet-edge running so Traefik
+            # never drops the HostSNI TCP passthrough router), then force-recreate
+            # ratchet itself if its container wasn't already replaced by a new build.
+            local before_id after_id
+            before_id="$(dc ps -q ratchet 2>/dev/null || true)"
+            dc up -d --remove-orphans
+            after_id="$(dc ps -q ratchet 2>/dev/null || true)"
+            if [[ -n "$before_id" && "$before_id" == "$after_id" ]]; then
+                dc up -d --no-deps --force-recreate ratchet
+            fi
+        else
+            dc up -d --force-recreate --remove-orphans "$@"
+        fi
     else
         dc up -d --remove-orphans "$@"
     fi
