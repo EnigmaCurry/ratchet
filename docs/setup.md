@@ -95,6 +95,12 @@ forwards encrypted TLS directly to Ratchet without terminating TLS or external
 SSO, so Ratchet manages its own dedicated-CN certificate and FIDO2
 authentication.
 
+With `RATCHET_TLS_MODE=acme-dns`, `just install` first registers acme-dns
+credentials into the `ratchet-data` volume (an existing registration is kept)
+and prints the `_acme-challenge` CNAME record. Publish that record in DNS
+before the first certificate request. `just acme-dns` prints the record again,
+and `just acme-dns check` checks that DNS resolves it.
+
 After first install, run `just logs` to grab the one-time first-boot enrollment
 URL (or run `docker compose exec ratchet ratchet auth bootstrap`).
 

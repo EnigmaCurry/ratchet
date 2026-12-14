@@ -194,6 +194,13 @@ case "$ACTION" in
         fi
         echo "==> Building Pod sandbox image (${SANDBOX_IMG})..."
         docker "${DOCKER_ARGS[@]}" build -f deploy/sandbox/Dockerfile -t "$SANDBOX_IMG" deploy/sandbox/
+        if [[ "${RATCHET_TLS_MODE:-acme-alpn}" == "acme-dns" ]]; then
+            echo "==> Building Ratchet control plane image..."
+            dc build ratchet
+            echo "==> Ensuring acme-dns credentials exist in the ratchet-data volume..."
+            dc run --rm --no-deps ratchet tls acme-dns register --if-missing
+            echo "==> Make sure the CNAME record above is published in DNS before the first certificate is issued."
+        fi
         echo "==> Building and starting Ratchet stack..."
         dc up -d --build --remove-orphans "$@"
         echo ""
@@ -259,6 +266,15 @@ case "$ACTION" in
         ;;
     config-render)
         dc config "$@"
+        ;;
+    acme-dns)
+        # `just acme-dns register` (keeps existing creds) or `just acme-dns check`.
+        sub="${1:-register}"; [[ $# -gt 0 ]] && shift
+        case "$sub" in
+            register) dc run --rm --no-deps ratchet tls acme-dns register --if-missing "$@" ;;
+            check) dc run --rm --no-deps ratchet tls acme-dns check "$@" ;;
+            *) echo "usage: just acme-dns [register|check]" >&2; exit 2 ;;
+        esac
         ;;
     vault-reset)
         check_protection

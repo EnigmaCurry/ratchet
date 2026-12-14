@@ -80,6 +80,10 @@ logs *args:
 open:
     bash ./scripts/deploy.sh open
 
+# Register acme-dns credentials in the ratchet-data volume (keeps existing ones) and print the CNAME, or `just acme-dns check`
+acme-dns *args:
+    bash ./scripts/deploy.sh acme-dns {{args}}
+
 # Break-glass zero-knowledge Vault reset on the target Docker context (e.g. if all hardware keys & recovery key were lost)
 vault-reset *args:
     bash ./scripts/deploy.sh vault-reset {{args}}

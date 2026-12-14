@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -296,9 +297,21 @@ func runTLSAcmeDNSRegister(args []string) int {
 	domain := fs.String("domain", cfg.EffectiveTLSDomain(), "Domain to obtain TLS certificate for")
 	outPath := fs.String("out", cfg.ACMEDNSCredentialsFile, "Output JSON credentials path")
 	allowFrom := fs.String("allow-from", "", "Optional comma-separated CIDR allowlist for acme-dns /update")
+	ifMissing := fs.Bool("if-missing", false, "Keep existing credentials at --out (print their CNAME) instead of registering again")
 	fs.SetOutput(os.Stderr)
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *ifMissing {
+		if existing, err := tlsutil.LoadACMEDNSCredentials(*outPath); err == nil {
+			fmt.Printf("acme-dns credentials already present at %s.\n", *outPath)
+			fmt.Println("Required CNAME record:")
+			fmt.Printf("  %s\n", existing.CNAMERecord())
+			return 0
+		} else if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "ratchet tls acme-dns register: %v\n", err)
+			return 1
+		}
 	}
 	var cidrs []string
 	for _, p := range strings.Split(*allowFrom, ",") {
