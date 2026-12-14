@@ -2423,7 +2423,12 @@ let liveEl = null;
 let queueEl = null;
 let captionEl = null;
 let captionTextEl = null;
+let captionViewportEl = null;
 let renderer = null;
+
+let captionResizeObserver = null;
+let lastCaptionRenderKey = null;
+let lastMetaIsPreview = false;
 
 let rafId = null;
 let visibleFlag = true;
@@ -2615,6 +2620,16 @@ function frame(now) {
     } catch {
       sp = null;
     }
+  }
+
+  // Drive the live word-by-word caption directly from the speech snapshot,
+  // only while maximized and only for non-preview utterances.
+  if (sp && sp.speaking && !lastMetaIsPreview && captionEl && !captionEl.hidden) {
+    renderCaptionWords(Array.isArray(sp.words) ? sp.words : [], sp.wordCount || 0, {
+      live: true,
+      placeholder: "…",
+      utteranceKey: sp.utteranceKey || "",
+    });
   }
 
   let talking = false;
@@ -3063,6 +3078,45 @@ function createRenderer() {
   });
 }
 
+// Pin the 2-line caption viewport to its bottom so the LAST spoken word is
+// always visible and older leading lines scroll off the top.
+function pinCaptionViewport() {
+  if (captionViewportEl) captionViewportEl.scrollTop = captionViewportEl.scrollHeight;
+}
+
+// Render the caption safely (text nodes only, never innerHTML). Live speaking
+// highlights the latest revealed word; idle renders the full text plain.
+function renderCaptionWords(words, count, opts = {}) {
+  const live = !!opts.live;
+  const placeholder = opts.placeholder || "";
+  const key = live
+    ? "L:" + (opts.utteranceKey || "") + ":" + count
+    : "I:" + placeholder + ":" + (Array.isArray(words) ? words.join(" ") : String(words || ""));
+  if (key === lastCaptionRenderKey) return;
+  lastCaptionRenderKey = key;
+  if (!captionEl || !captionTextEl || !captionViewportEl) return;
+  captionTextEl.textContent = "";
+  if (live && count === 0) {
+    captionTextEl.textContent = placeholder || "…";
+    captionEl.classList.toggle("is-waiting", true);
+  } else if (live && count > 0 && Array.isArray(words) && words.length) {
+    const shown = words.slice(0, Math.min(count, words.length));
+    const activeWord = shown[shown.length - 1];
+    const prefix = shown.slice(0, -1);
+    if (prefix.length) captionTextEl.appendChild(document.createTextNode(prefix.join(" ") + " "));
+    const span = document.createElement("span");
+    span.className = "avatar-tv-caption-word-active";
+    span.textContent = activeWord;
+    captionTextEl.appendChild(span);
+    captionEl.classList.toggle("is-waiting", false);
+  } else {
+    const text = Array.isArray(words) && words.length ? words.join(" ") : String(words || "");
+    captionTextEl.textContent = text || placeholder || "";
+    captionEl.classList.toggle("is-waiting", false);
+  }
+  pinCaptionViewport();
+}
+
 function mount(container) {
   if (!container || mounted) return;
   mounted = true;
@@ -3077,7 +3131,9 @@ function mount(container) {
     </div>
     <button type="button" class="avatar-tv-caption" id="avatar-tv-caption" data-action="open-speech-history" hidden>
       <span class="avatar-tv-caption-live-dot" aria-hidden="true"></span>
-      <span class="avatar-tv-caption-text"></span>
+      <span class="avatar-tv-caption-viewport">
+        <span class="avatar-tv-caption-text"></span>
+      </span>
     </button>`;
   tvEl = container.querySelector(".avatar-tv");
   screenEl = container.querySelector(".avatar-tv-screen");
@@ -3088,6 +3144,13 @@ function mount(container) {
   queueEl = container.querySelector(".avatar-tv-queue");
   captionEl = container.querySelector(".avatar-tv-caption");
   captionTextEl = container.querySelector(".avatar-tv-caption-text");
+  captionViewportEl = container.querySelector(".avatar-tv-caption-viewport");
+  lastCaptionRenderKey = null;
+
+  if (typeof ResizeObserver === "function" && captionViewportEl && !captionResizeObserver) {
+    captionResizeObserver = new ResizeObserver(() => pinCaptionViewport());
+    captionResizeObserver.observe(captionViewportEl);
+  }
 
   const initOwnPlate = avatarHeadHasOwnNameplate(currentHeadId);
   tvEl.classList.toggle("has-own-nameplate", initOwnPlate);
@@ -3235,19 +3298,23 @@ function syncMeta(meta) {
   const captionText = String(meta.captionText || "").trim();
   const captionLive = Boolean(meta.captionLive && captionText);
   const captionBotId = meta.captionBotId || "";
+  lastMetaIsPreview = !!meta.isPreview;
   if (captionEl && captionTextEl) {
     captionEl.hidden = !showCaption;
     captionEl.classList.toggle("is-speaking", captionLive);
     captionEl.classList.toggle("is-empty", !captionText);
     captionEl.dataset.botId = captionBotId;
     captionEl.disabled = !captionBotId;
-    if (captionText) {
-      captionTextEl.textContent = captionText;
-    } else if (captionBotId) {
-      captionTextEl.textContent = "No spoken statements yet";
-    } else {
-      captionTextEl.textContent = "Standby";
+    if (!captionLive) {
+      // Idle: render the full caption text (or a subtle placeholder) and pin
+      // the viewport to its bottom so the last spoken word stays at the end.
+      const idlePlaceholder = captionBotId ? "No spoken statements yet" : "Standby";
+      renderCaptionWords(captionText ? [captionText] : [], captionText ? 1 : 0, {
+        live: false,
+        placeholder: captionText ? "" : idlePlaceholder,
+      });
     }
+    if (showCaption) pinCaptionViewport();
     if (captionText && captionBotId) {
       const tip = `${captionText} — Click to view spoken history`;
       captionEl.title = tip;
@@ -3285,9 +3352,19 @@ function destroy() {
   tvHoverMix = 0;
   if (renderer && typeof renderer.dispose === "function") renderer.dispose();
   renderer = null;
+  if (captionResizeObserver) {
+    try {
+      captionResizeObserver.disconnect();
+    } catch {
+      /* no-op */
+    }
+    captionResizeObserver = null;
+  }
   if (tvEl && tvEl.parentNode) tvEl.parentNode.innerHTML = "";
   captionEl = null;
   captionTextEl = null;
+  captionViewportEl = null;
+  lastCaptionRenderKey = null;
   mounted = false;
 }
 

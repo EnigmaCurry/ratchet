@@ -193,6 +193,7 @@ const state = {
   previewAvatarConfig: "", // transient goldeneye config shown while editing Bot Settings
   speechHistory: new Map(), // botId -> { events, hasMore, loaded, loading, loadingOlder }
   speechHistoryModalBotId: "", // bot whose Spoken History modal is currently open
+  lastInterruptedCaptionByBot: new Map(), // botId -> last words actually spoken before an interruption
 };
 
 // ---- Persisted UI state (localStorage, best-effort) -------------------------
@@ -1509,11 +1510,13 @@ function purgeLockedPodClientState(podId) {
     state.unreadCountByBot.delete(botId);
     // Drop any cached spoken-statement history for this now-locked Pod.
     state.speechHistory.delete(botId);
+    state.lastInterruptedCaptionByBot.delete(botId);
     if (state.speechHistoryModalBotId === botId) closeModal();
   }
 
   // Purge any queued/in-flight spoken summaries for this (now locked) Pod.
   cancelPodSpeech(podId);
+  for (const bot of bots) state.lastInterruptedCaptionByBot.delete(bot.id);
   persistUnreadCountByBot();
   syncUnreadDocumentTitle();
 
@@ -1885,10 +1888,15 @@ function syncAvatarTVMeta() {
     captionText = String(ttsPlayer.currentSummary || sp.summary || sp.text || "").trim();
   } else if (!isPreview && botId) {
     captionLive = false;
-    const bucket = state.speechHistory.get(botId);
-    const latest = bucket && bucket.events.length ? bucket.events[bucket.events.length - 1] : null;
-    captionText = latest ? String(latest.text || "") : "";
-    if (!bucket || !bucket.loaded) ensureSpeechHistoryLoaded(botId);
+    const interrupted = state.lastInterruptedCaptionByBot.get(botId);
+    if (interrupted) {
+      captionText = interrupted;
+    } else {
+      const bucket = state.speechHistory.get(botId);
+      const latest = bucket && bucket.events.length ? bucket.events[bucket.events.length - 1] : null;
+      captionText = latest ? String(latest.text || "") : "";
+      if (!bucket || !bucket.loaded) ensureSpeechHistoryLoaded(botId);
+    }
   }
 
   tv.syncMeta({
@@ -2149,6 +2157,8 @@ const ttsPlayer = {
   analyserFreqBuf: null,
   analyserSeenSignal: 0, // 1 once a real RMS signal has been observed this turn
   speakingSince: 0, // epoch ms when the current item started speaking
+  utteranceId: 0, // monotonically increasing per-utterance id
+  timeline: null, // per-word spoken timeline (built when an item starts speaking)
 };
 
 const ttsAutoSpokenSet = new Set(); // "botId:seq" already auto-spoken (SSE dedupe)
@@ -2547,11 +2557,156 @@ function getTtsOutputNode(ctx) {
   return ttsPlayer.analyser;
 }
 
+// --- Per-word spoken timeline (synced to live PCM energy / native elapsed) ---
+
+const WORD_PAUSE_WEIGHT_SMALL = 1.2;
+const WORD_PAUSE_WEIGHT_LARGE = 2.5;
+const SPEECH_WORDS_PER_SEC = 17.5; // rough syllables/sec used to estimate total active time
+
+function stripWordPunct(token) {
+  return String(token || "").replace(/^[\s\p{P}\p{S}]+|[\s\p{P}\p{S}]+$/gu, "");
+}
+
+function computeWordWeight(token, isFinal) {
+  const tok = String(token || "");
+  const core = stripWordPunct(tok);
+  const probe = core || tok;
+  let base;
+  if (/^[A-Z]{2,5}$/.test(probe)) {
+    // Acronyms like SSH/API are read character-by-character.
+    base = probe.length * 2.6;
+  } else if (/^[0-9]+$/.test(probe)) {
+    // Digit runs like 42 are read digit-by-digit.
+    base = probe.length * 2.6;
+  } else {
+    const syllables = Math.max(1, (probe.match(/[aeiouy]+/gi) || []).length);
+    base = 0.8 + probe.length * 0.55 + syllables * 1.1;
+  }
+  if (isFinal) return base;
+  const last = tok.slice(-1);
+  if (/[,;:\u2014\u2013]/.test(last)) return base + WORD_PAUSE_WEIGHT_SMALL;
+  if (/[.!?\u2026]/.test(last)) return base + WORD_PAUSE_WEIGHT_LARGE;
+  return base;
+}
+
+function buildSpeechTimeline(text) {
+  const tokens = String(text || "").match(/\S+/g) || [];
+  const weights = tokens.map((t, i) => computeWordWeight(t, i === tokens.length - 1));
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+  let acc = 0;
+  const words = tokens.map((t, i) => {
+    const w = weights[i];
+    const entry = { text: t, startW: acc, endW: acc + w };
+    acc += w;
+    return entry;
+  });
+  return { words, totalWeight };
+}
+
+function createSpeechTimeline(text, utteranceId) {
+  const built = buildSpeechTimeline(text);
+  return {
+    utteranceId,
+    utteranceKey: utteranceId + "\0" + text,
+    words: built.words,
+    wordTexts: built.words.map((w) => w.text),
+    totalWeight: built.totalWeight,
+    frameSec: 0.02,
+    samplesPerFrame: 0,
+    cumActive: [],
+    audioStartTime: null,
+    scheduledEndTime: 0,
+    readerDone: false,
+    seenVoice: false,
+    lastVoicedFrame: 0,
+    hangover: 0,
+    maxRevealedWords: 0,
+    nextFrameIndex: 0,
+    frameEnergySum: 0,
+    frameSampleCount: 0,
+  };
+}
+
+// Finalize one 20ms energy frame and fold its active-speech contribution into
+// the cumulative active-time timeline. `energy` is the summed squared sample
+// values and `count` the number of samples in the frame.
+function finalizeSpeechFrame(tl, energy, count) {
+  const rms = count > 0 ? Math.sqrt(energy / count) : 0;
+  const voiced = rms > 0.012;
+  if (voiced) {
+    tl.seenVoice = true;
+    tl.hangover = 3; // ~60ms so voiceless consonants inside words stay active
+    tl.lastVoicedFrame = tl.nextFrameIndex;
+  }
+  let add;
+  if (!tl.seenVoice) add = 0;
+  else if (voiced || tl.hangover > 0) add = tl.frameSec;
+  else add = tl.frameSec * 0.12;
+  if (!voiced && tl.hangover > 0) tl.hangover -= 1;
+  const prev = tl.cumActive.length ? tl.cumActive[tl.cumActive.length - 1] : 0;
+  const frameIdx = tl.nextFrameIndex;
+  tl.cumActive[frameIdx] = prev + add;
+  tl.nextFrameIndex = frameIdx + 1;
+}
+
+function interpolateCumActive(tl, exactFrame) {
+  const arr = tl.cumActive;
+  if (!arr || arr.length === 0) return 0;
+  if (exactFrame <= 0) return 0;
+  const idx = Math.floor(exactFrame);
+  if (idx >= arr.length - 1) return arr[arr.length - 1];
+  const frac = exactFrame - idx;
+  return arr[idx] + (arr[idx + 1] - arr[idx]) * frac;
+}
+
+function computeSpokenWordCount(tl, nowCtxTime, isNative) {
+  if (!tl || !tl.words || tl.words.length === 0) return 0;
+  let activeNow;
+  let totalActive;
+  if (isNative) {
+    const elapsed = Math.max(0, (Date.now() - (ttsPlayer.speakingSince || Date.now())) / 1000 - 0.12);
+    activeNow = elapsed;
+    totalActive = tl.totalWeight / SPEECH_WORDS_PER_SEC;
+  } else {
+    if (tl.audioStartTime === null || nowCtxTime < tl.audioStartTime) return 0;
+    if (tl.readerDone && nowCtxTime >= tl.scheduledEndTime - 0.04) {
+      tl.maxRevealedWords = tl.words.length;
+      return tl.words.length;
+    }
+    const exactFrame = (nowCtxTime - tl.audioStartTime) / tl.frameSec;
+    activeNow = interpolateCumActive(tl, exactFrame);
+    if (!tl.seenVoice || activeNow <= 0) return 0;
+    if (tl.readerDone) {
+      if (tl.lastVoicedFrame > 0) totalActive = tl.cumActive[tl.lastVoicedFrame] || 0;
+      else totalActive = tl.cumActive[tl.cumActive.length - 1] || 0;
+    } else {
+      const estTotalActive = tl.totalWeight / SPEECH_WORDS_PER_SEC;
+      totalActive = Math.max(estTotalActive, activeNow * 1.15);
+    }
+  }
+  if (activeNow <= 0) return tl.maxRevealedWords;
+  const progress = Math.min(1, Math.max(0, activeNow / Math.max(0.05, totalActive)));
+  let count = 1; // word 0 revealed as soon as activeNow > 0
+  for (let i = 1; i < tl.words.length; i++) {
+    const w = tl.words[i];
+    const thresh = (w.startW + 0.12 * (w.endW - w.startW)) / tl.totalWeight;
+    if (progress >= thresh) count = i + 1;
+    else break;
+  }
+  if (count < tl.maxRevealedWords) count = tl.maxRevealedWords;
+  tl.maxRevealedWords = Math.max(tl.maxRevealedWords, count);
+  return Math.min(tl.maxRevealedWords, tl.words.length);
+}
+
 // Live speech sampler consumed by avatarTV's render loop at 20 FPS. Returns
 // null when idle; otherwise a snapshot of the current utterance's audio state.
 function sampleSpeech() {
   if (!ttsPlayer.speaking || !ttsPlayer.current) return null;
   const item = ttsPlayer.current;
+  const tl = ttsPlayer.timeline;
+  const wordCount = tl && tl.words && tl.words.length
+    ? computeSpokenWordCount(tl, ttsPlayer.nativeSpeaking ? 0 : (ttsPlayer.ctx ? ttsPlayer.ctx.currentTime : 0), Boolean(ttsPlayer.nativeSpeaking))
+    : 0;
   const sp = {
     speaking: true,
     hasActiveAudio: ttsPlayer.activeSources.size > 0,
@@ -2566,6 +2721,10 @@ function sampleSpeech() {
     text: ttsPlayer.currentSummary || item.summary || item.text || "",
     queueDepth: ttsPlayer.queue.length,
     analyserDead: false,
+    utteranceKey: tl ? tl.utteranceKey : "",
+    words: tl && Array.isArray(tl.wordTexts) ? tl.wordTexts : [],
+    wordCount,
+    totalWords: tl && Array.isArray(tl.wordTexts) ? tl.wordTexts.length : 0,
   };
   if (ttsPlayer.nativeSpeaking) {
     sp.hasActiveAudio = true;
@@ -2608,9 +2767,23 @@ function sampleSpeech() {
 async function streamPcmChunks(resp, controller) {
   const ctx = ttsPlayer.ctx;
   const sampleRate = parseInt(resp.headers.get("X-TTS-Sample-Rate") || "24000", 10) || 24000;
+  const tl = ttsPlayer.timeline;
+  if (tl) tl.samplesPerFrame = Math.max(1, Math.round(sampleRate * 0.02));
   const rawSummary = resp.headers.get("X-TTS-Summary");
   if (rawSummary) {
-    ttsPlayer.currentSummary = safeDecodeURIComponent(rawSummary);
+    const decoded = safeDecodeURIComponent(rawSummary);
+    if (decoded !== ttsPlayer.currentSummary) {
+      ttsPlayer.currentSummary = decoded;
+      // The server may normalize the summary text; rebuild per-word weights so
+      // the caption tracks the text that is actually being spoken.
+      if (tl && ttsPlayer.current && ttsPlayer.current.kind !== "preview") {
+        const rebuilt = buildSpeechTimeline(decoded);
+        tl.words = rebuilt.words;
+        tl.wordTexts = rebuilt.words.map((w) => w.text);
+        tl.totalWeight = rebuilt.totalWeight;
+        tl.utteranceKey = tl.utteranceId + "\0" + decoded;
+      }
+    }
     updateTtsSpeakingPill();
   }
   if (!resp.body || !resp.body.getReader) throw new Error("TTS response has no streaming body");
@@ -2632,6 +2805,7 @@ async function streamPcmChunks(resp, controller) {
   const onSourceEnded = () => {
     if (readerDone && sources.size === 0) resolveFinished();
   };
+  const samplesPerFrame = tl ? tl.samplesPerFrame : Math.max(1, Math.round(sampleRate * 0.02));
   try {
     for (;;) {
       if (controller.signal.aborted) {
@@ -2664,15 +2838,46 @@ async function streamPcmChunks(resp, controller) {
         if (sampleCount > 0) {
           const floats = new Float32Array(sampleCount);
           const dv = new DataView(aligned.buffer, aligned.byteOffset, aligned.byteLength);
-          for (let i = 0; i < sampleCount; i++) floats[i] = dv.getInt16(i * 2, true) / 32768;
           const audioBuf = ctx.createBuffer(1, sampleCount, sampleRate);
-          audioBuf.getChannelData(0).set(floats);
           const src = ctx.createBufferSource();
           src.buffer = audioBuf;
           src.connect(getTtsOutputNode(ctx));
           const startAt = Math.max(ctx.currentTime + 0.025, nextStartTime);
+          if (tl) {
+            if (tl.audioStartTime === null) {
+              tl.audioStartTime = startAt;
+            } else {
+              // Network stall: fill the scheduling gap with silent frames so
+              // frame indices stay aligned with (ctx.currentTime - audioStartTime).
+              const gapSec = startAt - nextStartTime;
+              if (gapSec > 0) {
+                const gapFrames = Math.round(gapSec / tl.frameSec);
+                for (let g = 0; g < gapFrames; g++) finalizeSpeechFrame(tl, 0, samplesPerFrame);
+              }
+            }
+          }
+          // Convert int16 -> float while folding energy into 20ms frames.
+          let fEnergy = tl ? tl.frameEnergySum : 0;
+          let fCount = tl ? tl.frameSampleCount : 0;
+          for (let i = 0; i < sampleCount; i++) {
+            const s = dv.getInt16(i * 2, true) / 32768;
+            floats[i] = s;
+            fEnergy += s * s;
+            fCount += 1;
+            if (fCount >= samplesPerFrame) {
+              if (tl) finalizeSpeechFrame(tl, fEnergy, fCount);
+              fEnergy = 0;
+              fCount = 0;
+            }
+          }
+          if (tl) {
+            tl.frameEnergySum = fEnergy;
+            tl.frameSampleCount = fCount;
+          }
+          audioBuf.getChannelData(0).set(floats);
           src.start(startAt);
           nextStartTime = startAt + audioBuf.duration;
+          if (tl) tl.scheduledEndTime = nextStartTime;
           sources.add(src);
           src.onended = () => {
             sources.delete(src);
@@ -2691,6 +2896,14 @@ async function streamPcmChunks(resp, controller) {
     }
   }
   readerDone = true;
+  if (tl) {
+    if (tl.frameSampleCount > 0) {
+      finalizeSpeechFrame(tl, tl.frameEnergySum, tl.frameSampleCount);
+      tl.frameEnergySum = 0;
+      tl.frameSampleCount = 0;
+    }
+    tl.readerDone = true;
+  }
   if (sources.size === 0) resolveFinished();
   return finishedPromise;
 }
@@ -2793,18 +3006,25 @@ async function ttsPump() {
       ttsPlayer.currentSummary = item.summary || item.text || "";
       ttsPlayer.speakingSince = Date.now();
       ttsPlayer.analyserSeenSignal = 0;
+      ttsPlayer.utteranceId = (ttsPlayer.utteranceId || 0) + 1;
+      ttsPlayer.timeline = createSpeechTimeline(ttsPlayer.currentSummary, ttsPlayer.utteranceId);
       updateTtsSpeakingPill();
       try {
         await playTtsItem(item);
       } catch (err) {
         if (!(err && err.name === "AbortError")) toast(err.message || "TTS playback failed", "error");
       } finally {
+        // A naturally-completed live summary clears any earlier interrupted caption.
+        if (ttsPlayer.current === item && item.botId && item.kind !== "preview" && item.kind !== "audition") {
+          state.lastInterruptedCaptionByBot.delete(item.botId);
+        }
         ttsPlayer.current = null;
         ttsPlayer.speaking = false;
         ttsPlayer.currentLabel = "";
         ttsPlayer.currentSummary = "";
         ttsPlayer.abortController = null;
         ttsPlayer.activeSources.clear();
+        ttsPlayer.timeline = null;
         updateTtsSpeakingPill();
       }
     }
@@ -2814,6 +3034,22 @@ async function ttsPump() {
 }
 
 function stopTtsPlayback(opts = {}) {
+  // Capture the words actually spoken so far when interrupting a live summary,
+  // so the idle caption can show the last word he said before being stopped.
+  const tl = ttsPlayer.timeline;
+  const cur = ttsPlayer.current;
+  if (
+    tl &&
+    cur &&
+    cur.kind !== "preview" &&
+    cur.kind !== "audition" &&
+    cur.botId &&
+    tl.maxRevealedWords > 0 &&
+    tl.maxRevealedWords < tl.words.length
+  ) {
+    const spoken = tl.words.slice(0, tl.maxRevealedWords).map((w) => w.text).join(" ");
+    if (spoken) state.lastInterruptedCaptionByBot.set(cur.botId, spoken);
+  }
   if (ttsPlayer.abortController) {
     try {
       ttsPlayer.abortController.abort();
@@ -2844,6 +3080,7 @@ function stopTtsPlayback(opts = {}) {
   ttsPlayer.nativeSpeaking = false;
   ttsPlayer.currentLabel = "";
   ttsPlayer.currentSummary = "";
+  ttsPlayer.timeline = null;
   updateTtsSpeakingPill();
 }
 
@@ -2994,6 +3231,8 @@ function recordLiveSpeechEvent(bot, payload) {
   if (!bot || !payload) return;
   const text = String(payload.text || "").trim();
   if (!text) return;
+  // A fresh live statement supersedes any earlier interrupted caption.
+  state.lastInterruptedCaptionByBot.delete(bot.id);
   const entry = {
     id: Number(payload.id) || 0,
     bot_id: bot.id,
@@ -3273,6 +3512,7 @@ function purgeSpeechHistoryForPod(podId) {
   const bots = (pod && pod.bots) || [];
   for (const bot of bots) {
     state.speechHistory.delete(bot.id);
+    state.lastInterruptedCaptionByBot.delete(bot.id);
     if (state.speechHistoryModalBotId === bot.id) {
       state.speechHistoryModalBotId = "";
       closeModal();
@@ -5656,17 +5896,24 @@ function handleTwaNativeTtsState(msg) {
   if (speaking) {
     const bot = botId ? findBot(botId) : null;
     const cached = (botId && twaNativeMetaByBot.get(botId)) || twaNativeLastMeta;
+    const summaryText = text || (cached && cached.summary) || (cached && cached.text) || "";
     const item = {
       kind: (cached && cached.kind) || "direct",
       speechKey: (cached && cached.speechKey) || "",
       botId: (bot && bot.id) || botId || (cached && cached.botId) || "",
       podId: (bot && bot.pod_id) || (cached && cached.podId) || "",
       botName: (bot && (bot.display_name || bot.name)) || (cached && cached.botName) || "Ratchet",
-      summary: text || (cached && cached.summary) || "",
-      text: text || (cached && cached.text) || "",
+      summary: summaryText,
+      text: summaryText,
       headId: bot ? normalizeAvatarHead(bot.avatar_head) : (cached && cached.headId) || "",
       avatarConfig: (bot && bot.avatar_config) || (cached && cached.avatarConfig) || "",
     };
+    // Build a fresh per-word timeline for the native utterance (no PCM energy
+    // is available, so word reveal is driven by wall-clock elapsed time).
+    if (!ttsPlayer.nativeSpeaking || ttsPlayer.currentSummary !== summaryText) {
+      ttsPlayer.utteranceId = (ttsPlayer.utteranceId || 0) + 1;
+      ttsPlayer.timeline = createSpeechTimeline(summaryText, ttsPlayer.utteranceId);
+    }
     ttsPlayer.current = item;
     ttsPlayer.speaking = true;
     ttsPlayer.nativeSpeaking = true;
@@ -5675,11 +5922,15 @@ function handleTwaNativeTtsState(msg) {
     ttsPlayer.speakingSince = Date.now();
     updateTtsSpeakingPill();
   } else if (ttsPlayer.nativeSpeaking) {
+    if (ttsPlayer.current && ttsPlayer.current.botId && ttsPlayer.current.kind !== "preview" && ttsPlayer.current.kind !== "audition") {
+      state.lastInterruptedCaptionByBot.delete(ttsPlayer.current.botId);
+    }
     ttsPlayer.current = null;
     ttsPlayer.speaking = false;
     ttsPlayer.nativeSpeaking = false;
     ttsPlayer.currentLabel = "";
     ttsPlayer.currentSummary = "";
+    ttsPlayer.timeline = null;
     updateTtsSpeakingPill();
   }
 }
@@ -12587,11 +12838,13 @@ async function deleteBot(id) {
     state.lastReadSeqByBot.delete(id);
     state.unreadCountByBot.delete(id);
     state.speechHistory.delete(id);
+    state.lastInterruptedCaptionByBot.delete(id);
     if (state.speechHistoryModalBotId === id) closeModal();
     persistLastReadSeqByBot();
     persistUnreadCountByBot();
     syncUnreadDocumentTitle();
     cancelBotSpeech(id);
+    state.lastInterruptedCaptionByBot.delete(id);
     if (state.composerDrafts.has(id)) {
       state.composerDrafts.delete(id);
       persistComposerDrafts();
@@ -17676,6 +17929,7 @@ function handleBotDeleted(ev) {
   state.threads.delete(botId);
   state.lastReadSeqByBot.delete(botId);
   state.speechHistory.delete(botId);
+  state.lastInterruptedCaptionByBot.delete(botId);
   if (state.speechHistoryModalBotId === botId) closeModal();
   persistLastReadSeqByBot();
   if (state.composerDrafts.has(botId)) {
@@ -17683,6 +17937,7 @@ function handleBotDeleted(ev) {
     persistComposerDrafts();
   }
   deselectArchivedOrRemovedBot(botId, podId);
+  state.lastInterruptedCaptionByBot.delete(botId);
   renderSidebar();
   refreshOpenPodBotsPane();
 }
