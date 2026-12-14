@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -40,6 +42,25 @@ func (m *Manager) BuildTLSConfig(ctx context.Context) (*tls.Config, error) {
 	case "off":
 		return nil, nil
 
+	case "selfsigned":
+		baseDir := filepath.Dir(strings.TrimSpace(m.cfg.TLSStorageDir))
+		if baseDir == "" || baseDir == "." {
+			baseDir = filepath.Join(m.cfg.DataDir, "tls")
+		}
+		var hosts []string
+		if d := m.cfg.EffectiveTLSDomain(); d != "" {
+			hosts = append(hosts, d)
+		}
+		cert, err := EnsureSelfSignedCert(filepath.Join(baseDir, "selfsigned.crt"), filepath.Join(baseDir, "selfsigned.key"), hosts)
+		if err != nil {
+			return nil, err
+		}
+		return &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{*cert},
+			NextProtos:   []string{"h2", "http/1.1"},
+		}, nil
+
 	case "files":
 		rel, err := NewFileCertReloader(m.cfg.TLSCertFile, m.cfg.TLSKeyFile)
 		if err != nil {
@@ -52,7 +73,7 @@ func (m *Manager) BuildTLSConfig(ctx context.Context) (*tls.Config, error) {
 			NextProtos:     []string{"h2", "http/1.1"},
 		}, nil
 
-	case "acme", "acme-dns":
+	case "acme", "acme-alpn", "acme-dns":
 		domain := m.cfg.EffectiveTLSDomain()
 		if domain == "" {
 			return nil, fmt.Errorf("tls %s: no valid public domain configured", mode)
@@ -84,7 +105,17 @@ func (m *Manager) BuildTLSConfig(ctx context.Context) (*tls.Config, error) {
 			Email:  strings.TrimSpace(m.cfg.ACMEEmail),
 			Agreed: true,
 		}
-		if mode == "acme-dns" {
+		if _, portStr, perr := net.SplitHostPort(m.cfg.EffectiveListenAddr()); perr == nil {
+			if p, nerr := strconv.Atoi(portStr); nerr == nil && p > 0 && p != 443 {
+				tmpl.AltTLSALPNPort = p
+			}
+		}
+		switch mode {
+		case "acme-alpn":
+			// TLS-ALPN-01 only: works directly through Traefik TCP TLS passthrough
+			// on :443 without needing port :80 or DNS API credentials.
+			tmpl.DisableHTTPChallenge = true
+		case "acme-dns":
 			creds, err := LoadACMEDNSCredentials(m.cfg.ACMEDNSCredentialsFile)
 			if err != nil {
 				return nil, fmt.Errorf("tls acme-dns: load credentials %q (run `ratchet tls acme-dns register` first): %w", m.cfg.ACMEDNSCredentialsFile, err)
@@ -195,6 +226,17 @@ func (m *Manager) ServeListeners(ctx context.Context, mainLn, httpLn net.Listene
 }
 
 func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn, httpLn net.Listener, handler http.Handler, tlsCfg *tls.Config) error {
+	// Wrap the raw TCP listener OUTSIDE tls.NewListener so trusted proxies
+	// (e.g. Traefik TCP TLS passthrough with proxyProtocol.version=2) can
+	// convey real client IPs before the TLS handshake begins.
+	if len(m.cfg.ProxyProtocolTrustedCIDRs) > 0 {
+		ppLn, err := NewProxyProtoListener(mainLn, m.cfg.ProxyProtocolTrustedCIDRs)
+		if err != nil {
+			return err
+		}
+		mainLn = ppLn
+	}
+
 	mainSrv := newHardenedServer(mainLn.Addr().String(), handler, tlsCfg)
 	var httpSrv *http.Server
 	if httpLn != nil && tlsCfg != nil {

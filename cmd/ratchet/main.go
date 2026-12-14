@@ -270,8 +270,12 @@ func main() {
 					setupURL := "/login#bootstrap=" + raw
 					if origin := cfg.EffectiveOrigin(); origin != "" {
 						setupURL = origin + setupURL
-					} else if cfg.EffectiveTLSMode() == "off" && cfg.EffectiveListenAddr() != "" {
-						setupURL = "http://" + cfg.EffectiveListenAddr() + setupURL
+					} else if addr := cfg.EffectiveListenAddr(); addr != "" {
+						scheme := "https"
+						if cfg.EffectiveTLSMode() == "off" {
+							scheme = "http"
+						}
+						setupURL = scheme + "://" + addr + setupURL
 					}
 					log.Printf("ratchet: one-time setup token (expires in 15m): %s", setupURL)
 				} else {

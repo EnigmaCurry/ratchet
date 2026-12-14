@@ -91,7 +91,7 @@ func runInit(args []string) int {
 	fs.StringVar(&opt.EnvFile, "env-file", "", "Output env file path (default <data-dir>/ratchet.env)")
 	fs.StringVar(&opt.DataDir, "data-dir", "", "Ratchet data directory (default ~/.local/share/ratchet or /var/lib/ratchet)")
 	fs.StringVar(&opt.Domain, "domain", "", "Public hostname (e.g. ratchet.example.com)")
-	fs.StringVar(&opt.TLSMode, "tls-mode", "acme-dns", "TLS mode: acme-dns, acme, files, or off")
+	fs.StringVar(&opt.TLSMode, "tls-mode", "acme-dns", "TLS mode: acme-dns, acme-alpn, acme, selfsigned, files, or off")
 	fs.StringVar(&opt.ACMEDNSServer, "acme-dns-server", "https://auth.acme-dns.io", "acme-dns API server URL")
 	fs.StringVar(&opt.ACMEEmail, "acme-email", "", "Contact email for Let's Encrypt notifications")
 	fs.BoolVar(&opt.ACMEStaging, "acme-staging", false, "Use Let's Encrypt staging CA")
@@ -153,14 +153,14 @@ func executeInit(ctx context.Context, opt initOptions, in io.Reader, out io.Writ
 		if opt.AuthMode == "fido" {
 			opt.OwnerUser = ask("Owner email/username", opt.OwnerUser)
 		}
-		opt.TLSMode = strings.ToLower(ask("TLS mode (acme-dns | acme | files | off)", opt.TLSMode))
+		opt.TLSMode = strings.ToLower(ask("TLS mode (acme-dns | acme-alpn | acme | files | off)", opt.TLSMode))
 		if opt.TLSMode != "off" {
 			opt.Domain = strings.ToLower(ask("Public domain (e.g. ratchet.example.com)", opt.Domain))
 		}
 		if opt.TLSMode == "acme-dns" {
 			opt.ACMEDNSServer = ask("acme-dns server URL", opt.ACMEDNSServer)
 		}
-		if opt.TLSMode == "acme" || opt.TLSMode == "acme-dns" {
+		if opt.TLSMode == "acme" || opt.TLSMode == "acme-alpn" || opt.TLSMode == "acme-dns" {
 			opt.ACMEEmail = ask("Let's Encrypt contact email (optional)", opt.ACMEEmail)
 		}
 		opt.LLMURL = ask("LLM API base URL", opt.LLMURL)
@@ -520,6 +520,8 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 	switch cfg.EffectiveTLSMode() {
 	case "off":
 		add("tls", "PASS", "disabled (plain HTTP)")
+	case "selfsigned":
+		add("tls-selfsigned", "PASS", "ACME disabled; using persisted self-signed certificate for dev/LAN HTTPS")
 	case "acme-dns":
 		creds, err := tlsutil.LoadACMEDNSCredentials(cfg.ACMEDNSCredentialsFile)
 		if err != nil {
@@ -537,6 +539,13 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 			} else {
 				add("tls-acme-dns", "PASS", fmt.Sprintf("_acme-challenge.%s -> %s", dom, actual))
 			}
+		}
+	case "acme-alpn":
+		dom := cfg.EffectiveTLSDomain()
+		if dom == "" {
+			add("tls-acme-alpn", "FAIL", "no public domain configured")
+		} else {
+			add("tls-acme-alpn", "PASS", fmt.Sprintf("domain=%s challenge=tls-alpn-01 staging=%v (compatible with Traefik TLS passthrough)", dom, cfg.ACMEStaging))
 		}
 	case "acme":
 		dom := cfg.EffectiveTLSDomain()

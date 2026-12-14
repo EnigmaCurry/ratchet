@@ -89,14 +89,25 @@ func TestConfigTLSModesAndDerivation(t *testing.T) {
 		t.Fatalf("acme EffectiveHTTPListenAddr = %q, want :80", got)
 	}
 
-	// Reject missing domain, localhost, or IP for ACME modes (and no recursion!).
+	// acme-alpn (TLS-ALPN-01) requires domain and leaves HTTPListenAddr empty (no port 80).
+	cfgALPN := Config{AuthMode: "fido", TLSMode: "acme-alpn", TLSDomain: "ratchet.example.com", ProxyProtocolTrustedCIDRs: []string{"127.0.0.1", "172.16.0.0/12"}}
+	if err := cfgALPN.Validate(); err != nil {
+		t.Fatalf("Validate acme-alpn: %v", err)
+	}
+	if got := cfgALPN.EffectiveHTTPListenAddr(); got != "" {
+		t.Fatalf("acme-alpn EffectiveHTTPListenAddr = %q, want empty", got)
+	}
+
+	// Reject missing domain, localhost, IP, or bad PROXY Protocol CIDR.
 	for _, bad := range []Config{
 		{TLSMode: "acme-dns"},
+		{TLSMode: "acme-alpn"},
 		{TLSMode: "acme", TLSDomain: "localhost"},
 		{TLSMode: "acme-dns", TLSDomain: "192.0.2.10"},
 		{TLSMode: "files"},
 		{TLSMode: "files", TLSCertFile: "/tmp/cert.pem"},
 		{TLSMode: "bogus"},
+		{ListenAddr: "127.0.0.1:8080", ProxyProtocolTrustedCIDRs: []string{"not-a-cidr"}},
 	} {
 		if err := bad.Validate(); err == nil {
 			t.Fatalf("expected error for invalid config %+v", bad)

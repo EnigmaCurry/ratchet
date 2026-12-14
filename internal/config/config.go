@@ -24,17 +24,19 @@ type Config struct {
 	GlobalSkillsDir      string
 	GlobalSkillsHostPath string
 
-	// TLS (in-app automatic certificates via certmagic + acme-dns / HTTP-01 / BYO files)
-	TLSMode                string // ""/"off", "acme-dns", "acme", "files" (lowercased)
-	TLSDomain              string // trimmed lowercased
-	HTTPListenAddr         string // HTTP->HTTPS redirect / ACME HTTP-01 addr
-	ACMEEmail              string
-	ACMEStaging            bool
-	ACMEDNSServer          string
-	ACMEDNSCredentialsFile string
-	TLSCertFile            string
-	TLSKeyFile             string
-	TLSStorageDir          string
+	// TLS (default: selfsigned so Ratchet never serves plain HTTP by default;
+	// set RATCHET_TLS_MODE=acme-dns|acme-alpn|acme|files for real certs, or "off" behind an HTTP proxy)
+	TLSMode                   string // "" (selfsigned), "selfsigned", "acme-dns", "acme-alpn", "acme", "files", "off"
+	TLSDomain                 string // trimmed lowercased
+	HTTPListenAddr            string // HTTP->HTTPS redirect / ACME HTTP-01 addr
+	ACMEEmail                 string
+	ACMEStaging               bool
+	ACMEDNSServer             string
+	ACMEDNSCredentialsFile    string
+	TLSCertFile               string
+	TLSKeyFile                string
+	TLSStorageDir             string
+	ProxyProtocolTrustedCIDRs []string // CIDRs/IPs allowed to send HAProxy PROXY Protocol v1/v2 (e.g. Traefik TLS passthrough)
 
 	// Auth (default: built-in single-owner FIDO2/WebAuthn; set RATCHET_AUTH_MODE=proxy for Traefik/oauth2-proxy) & Zero-Knowledge Pod Vault
 	AuthUserHeader   string
@@ -170,16 +172,17 @@ func FromEnv() Config {
 		GlobalSkillsDir:      filepath.Join(dataDir, "skills"),
 		GlobalSkillsHostPath: os.Getenv("RATCHET_GLOBAL_SKILLS_HOST_PATH"),
 
-		TLSMode:                tlsMode,
-		TLSDomain:              strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_TLS_DOMAIN"))),
-		HTTPListenAddr:         envStr("RATCHET_HTTP_LISTEN_ADDR", ""),
-		ACMEEmail:              strings.TrimSpace(os.Getenv("RATCHET_ACME_EMAIL")),
-		ACMEStaging:            envBool("RATCHET_ACME_STAGING", false),
-		ACMEDNSServer:          envStr("RATCHET_ACME_DNS_SERVER", "https://auth.acme-dns.io"),
-		ACMEDNSCredentialsFile: envStr("RATCHET_ACME_DNS_CREDENTIALS_FILE", filepath.Join(dataDir, "tls", "acme-dns.json")),
-		TLSCertFile:            strings.TrimSpace(os.Getenv("RATCHET_TLS_CERT_FILE")),
-		TLSKeyFile:             strings.TrimSpace(os.Getenv("RATCHET_TLS_KEY_FILE")),
-		TLSStorageDir:          envStr("RATCHET_TLS_STORAGE_DIR", filepath.Join(dataDir, "tls", "certmagic")),
+		TLSMode:                   tlsMode,
+		TLSDomain:                 strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_TLS_DOMAIN"))),
+		HTTPListenAddr:            envStr("RATCHET_HTTP_LISTEN_ADDR", ""),
+		ACMEEmail:                 strings.TrimSpace(os.Getenv("RATCHET_ACME_EMAIL")),
+		ACMEStaging:               envBool("RATCHET_ACME_STAGING", false),
+		ACMEDNSServer:             envStr("RATCHET_ACME_DNS_SERVER", "https://auth.acme-dns.io"),
+		ACMEDNSCredentialsFile:    envStr("RATCHET_ACME_DNS_CREDENTIALS_FILE", filepath.Join(dataDir, "tls", "acme-dns.json")),
+		TLSCertFile:               strings.TrimSpace(os.Getenv("RATCHET_TLS_CERT_FILE")),
+		TLSKeyFile:                strings.TrimSpace(os.Getenv("RATCHET_TLS_KEY_FILE")),
+		TLSStorageDir:             envStr("RATCHET_TLS_STORAGE_DIR", filepath.Join(dataDir, "tls", "certmagic")),
+		ProxyProtocolTrustedCIDRs: parseCSVList(os.Getenv("RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS")),
 
 		AuthUserHeader:   envStr("RATCHET_AUTH_USER_HEADER", "X-Auth-Request-Email"),
 		DevUser:          strings.TrimSpace(os.Getenv("RATCHET_DEV_USER")),
@@ -457,17 +460,23 @@ func (c Config) EffectiveRPID() string {
 	return strings.ToLower(u.Hostname())
 }
 
-// EffectiveTLSMode resolves the active TLS strategy.
+// EffectiveTLSMode resolves the active TLS strategy. Unset defaults to
+// "selfsigned" so Ratchet never serves plain HTTP unless explicitly opted out
+// via RATCHET_TLS_MODE=off (e.g. behind an HTTP reverse proxy).
 func (c Config) EffectiveTLSMode() string {
 	switch strings.ToLower(strings.TrimSpace(c.TLSMode)) {
+	case "off":
+		return "off"
 	case "acme-dns":
 		return "acme-dns"
+	case "acme-alpn":
+		return "acme-alpn"
 	case "acme":
 		return "acme"
 	case "files":
 		return "files"
 	default:
-		return "off"
+		return "selfsigned"
 	}
 }
 
@@ -506,11 +515,19 @@ func isIPLiteral(host string) bool {
 	return net.ParseIP(strings.Trim(host, "[]")) != nil
 }
 
-// EffectiveListenAddr returns the HTTPS listen address when TLS is enabled and
-// RATCHET_LISTEN_ADDR was not explicitly set, otherwise the configured address.
+// EffectiveListenAddr returns the listen address: when RATCHET_LISTEN_ADDR is
+// not explicitly set, defaults to 127.0.0.1:8443 for selfsigned dev TLS, :443
+// for ACME/files TLS, and 127.0.0.1:8080 for explicit plain-HTTP mode.
 func (c Config) EffectiveListenAddr() string {
-	if c.EffectiveTLSMode() != "off" && !c.ListenAddrExplicit {
-		return ":443"
+	if !c.ListenAddrExplicit {
+		switch c.EffectiveTLSMode() {
+		case "selfsigned":
+			if c.ListenAddr == "" || c.ListenAddr == "127.0.0.1:8080" {
+				return "127.0.0.1:8443"
+			}
+		case "acme-dns", "acme-alpn", "acme", "files":
+			return ":443"
+		}
 	}
 	return c.ListenAddr
 }
@@ -551,6 +568,9 @@ func isLoopbackListenAddr(addr string) bool {
 
 // SecureCookies reports whether session cookies should carry the Secure flag.
 func (c Config) SecureCookies() bool {
+	if c.EffectiveTLSMode() != "off" {
+		return true
+	}
 	origin := c.EffectiveOrigin()
 	if origin == "" {
 		return !isLoopbackListenAddr(c.ListenAddr)
@@ -580,13 +600,13 @@ func (c Config) Validate() error {
 	}
 
 	switch strings.ToLower(strings.TrimSpace(c.TLSMode)) {
-	case "", "off", "acme-dns", "acme", "files":
+	case "", "off", "selfsigned", "acme-dns", "acme-alpn", "acme", "files":
 	default:
-		return fmt.Errorf("config: unknown RATCHET_TLS_MODE %q (must be empty, \"off\", \"acme-dns\", \"acme\", or \"files\")", c.TLSMode)
+		return fmt.Errorf("config: unknown RATCHET_TLS_MODE %q (must be empty, \"off\", \"selfsigned\", \"acme-dns\", \"acme-alpn\", \"acme\", or \"files\")", c.TLSMode)
 	}
 
 	switch c.EffectiveTLSMode() {
-	case "acme-dns", "acme":
+	case "acme-dns", "acme-alpn", "acme":
 		raw := c.tlsDomainCandidate()
 		if raw == "" {
 			return fmt.Errorf("config: RATCHET_TLS_MODE=%s requires RATCHET_TLS_DOMAIN (or RATCHET_PUBLIC_URL/RATCHET_WEBAUTHN_RP_ID with a public hostname)", c.EffectiveTLSMode())
@@ -597,6 +617,20 @@ func (c Config) Validate() error {
 	case "files":
 		if strings.TrimSpace(c.TLSCertFile) == "" || strings.TrimSpace(c.TLSKeyFile) == "" {
 			return fmt.Errorf("config: RATCHET_TLS_MODE=files requires RATCHET_TLS_CERT_FILE and RATCHET_TLS_KEY_FILE")
+		}
+	}
+
+	for _, raw := range c.ProxyProtocolTrustedCIDRs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			if _, _, err := net.ParseCIDR(s); err != nil {
+				return fmt.Errorf("config: invalid RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS entry %q: %w", s, err)
+			}
+		} else if net.ParseIP(s) == nil {
+			return fmt.Errorf("config: invalid RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS entry %q (must be IP or CIDR)", s)
 		}
 	}
 
@@ -713,6 +747,16 @@ func resolveContainerHost(runtime string) string {
 		}
 		return "unix:///var/run/docker.sock"
 	}
+}
+
+func parseCSVList(raw string) []string {
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func findPodmanSocket() string {
