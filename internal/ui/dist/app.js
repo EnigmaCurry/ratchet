@@ -1562,6 +1562,13 @@ function renderHeader() {
           </span>
           ${errCount > 0 ? `<span class="logs-count">${errCount}</span>` : ""}
         </button>
+        <button type="button" class="user-menu-item" role="menuitem" data-action="open-demos">
+          <span class="mi-icon" aria-hidden="true">▶</span>
+          <span class="mi-text">
+            <span class="mi-title">Demos</span>
+            <span class="mi-sub">Self-playing tours of what bots can do</span>
+          </span>
+        </button>
         ${fidoMode ? `
         <div class="user-menu-sep" role="separator"></div>
         <button type="button" class="user-menu-item" role="menuitem" data-action="sign-out">
@@ -18861,6 +18868,12 @@ document.addEventListener("click", (e) => {
     case "open-logs":
       closeUserMenu();
       openLogsModal();
+      break;
+    case "open-demos":
+      // Demos run in their own tab against an in-page pretend server, so they
+      // never touch this session's Pods, bots or settings (see web/demo.js).
+      closeUserMenu();
+      window.open(`${location.pathname}?demo`, "_blank", "noopener");
       break;
     case "refresh-logs":
       refreshLogs().then(() => {
