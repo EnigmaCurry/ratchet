@@ -1435,8 +1435,9 @@ function toggleUserMenu() {
 
 function renderHeader() {
   const me = state.me;
-  const user = (me && me.user) || "…";
-  const errCount = unreadErrorCount();
+  const userLabel = displayNameForMe(me);
+  const admin = isAdmin();
+  const errCount = admin ? unreadErrorCount() : 0;
   const vaultReady = Boolean(me && me.has_unlock_factors);
   const fidoMode = state.authMode === "fido";
   const open = Boolean(state.userMenuOpen);
@@ -1507,11 +1508,27 @@ function renderHeader() {
     ${schedulesBadgeHtml}
     <div class="user-menu-wrap">
       <button type="button" id="user-email-btn" class="user-email-btn ${open ? "open" : ""}" data-action="toggle-user-menu" aria-haspopup="menu" aria-expanded="${open}">
-        <span class="user-email-text">${esc(user)}</span>
+        <span class="user-email-text">${esc(userLabel)}</span>
+        ${admin ? `<span class="badge role-admin" title="Administrator">Admin</span>` : ""}
         <span class="user-email-caret" aria-hidden="true">▾</span>
       </button>
       <div class="user-menu-popover" id="user-menu-popover" role="menu" ${open ? "" : "hidden"}>
         <button type="button" id="tts-speaking-pill" class="tts-speaking-pill user-menu-tts" data-action="" hidden title=""></button>
+        <button type="button" class="user-menu-item" role="menuitem" data-action="open-account-profile">
+          <span class="mi-icon" aria-hidden="true">👤</span>
+          <span class="mi-text">
+            <span class="mi-title">Account Profile</span>
+            <span class="mi-sub">${esc(me && me.username ? `@${me.username}${me.email ? " · " + me.email : ""}` : "Customize username, display name & quotas")}</span>
+          </span>
+        </button>
+        ${admin ? `
+        <button type="button" class="user-menu-item" role="menuitem" data-action="open-admin-users">
+          <span class="mi-icon" aria-hidden="true">👥</span>
+          <span class="mi-text">
+            <span class="mi-title">Users &amp; Invites</span>
+            <span class="mi-sub">Invite users, manage quotas &amp; recovery links</span>
+          </span>
+        </button>` : ""}
         <button type="button" class="user-menu-item" role="menuitem" data-action="open-security">
           <span class="mi-icon" aria-hidden="true">${vaultReady ? "🔑" : "🛡"}</span>
           <span class="mi-text">
@@ -1554,6 +1571,7 @@ function renderHeader() {
             <span class="mi-sub">Global workspace skills</span>
           </span>
         </button>
+        ${admin ? `
         <button type="button" class="user-menu-item ${errCount > 0 ? "logs-alert" : ""}" role="menuitem" data-action="open-logs">
           <span class="mi-icon" aria-hidden="true">📋</span>
           <span class="mi-text">
@@ -1561,7 +1579,7 @@ function renderHeader() {
             <span class="mi-sub">System &amp; error logs</span>
           </span>
           ${errCount > 0 ? `<span class="logs-count">${errCount}</span>` : ""}
-        </button>
+        </button>` : ""}
         <button type="button" class="user-menu-item" role="menuitem" data-action="open-demos">
           <span class="mi-icon" aria-hidden="true">▶</span>
           <span class="mi-text">
@@ -8584,6 +8602,7 @@ function openPodModal(existing, opts = {}) {
           <div class="small muted" style="margin:2px 0 0 2px">Opt-in native <code>ssh</code> / SFTP / rsync into this Pod over Ratchet's HTTPS ingress — no exposed port 22. Encrypted Pods still require a FIDO2 hardware-key unlock.</div>
           <div id="pod-ssh-hint" hidden></div>
         </div>
+        ${isAdmin() ? `
         <label class="toggle" style="margin-bottom:8px">
           <input type="checkbox" name="privileged" ${p.privileged ? "checked" : ""}>
           <span class="track"></span>
@@ -8597,7 +8616,7 @@ function openPodModal(existing, opts = {}) {
                 ? '<b style="color:var(--amber)">Restart required</b> — the change takes effect after a Control Plane restart.'
                 : "Changes require a Control Plane restart to take effect."
           }
-        </div>
+        </div>` : ""}
         <label class="toggle" style="margin-bottom:8px">
           <input type="checkbox" name="allow_privileged" ${p.allow_privileged_messages ? "checked" : ""}>
           <span class="track"></span>
@@ -9737,7 +9756,7 @@ function renderSkillChecks(skills) {
     .join("");
 }
 
-function renderSkillSources(sources) {
+function renderSkillSources(sources, readOnly = false) {
   if (!sources || !sources.length) return `<div class="muted small">No skill repositories installed.</div>`;
   return sources
     .map(
@@ -9747,8 +9766,9 @@ function renderSkillSources(sources) {
         <div class="title">${esc(s.name)}</div>
         <div class="sub mono">${esc(s.repo_url)}${s.ref ? " @" + esc(s.ref) : ""}</div>
       </div>
+      ${readOnly ? "" : `
       <button class="btn small ghost" data-action="update-source" data-source-id="${escAttr(s.id)}">Pull</button>
-      <button class="btn small danger" data-action="delete-source" data-source-id="${escAttr(s.id)}">Remove</button>
+      <button class="btn small danger" data-action="delete-source" data-source-id="${escAttr(s.id)}">Remove</button>`}
     </div>`
     )
     .join("");
@@ -10621,16 +10641,18 @@ function openBotModal(existing, podId, opts = {}) {
 // --- Global skills modal ----------------------------------------------------
 
 function openGlobalSkills() {
+  const admin = isAdmin();
   const body = `
-    <div class="muted small" style="margin-bottom:12px">Global skills live on the Control Plane under /data/skills and are bind-mounted read-only into every Pod sandbox.</div>
+    <div class="muted small" style="margin-bottom:12px">Global skills live on the Control Plane under /data/skills and are bind-mounted read-only into every Pod sandbox.${admin ? "" : " Global skills are managed by an instance administrator; you can still install Pod-level skills in Pod Settings."}</div>
     <div id="global-skill-list"><div class="muted small"><span class="spinner"></span> Loading…</div></div>
+    ${admin ? `
     <form data-form="install-skill" data-scope="global" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border)">
       <div class="field-row">
         ${field("Git repo URL", `<input type="text" name="repo_url" placeholder="https://github.com/EnigmaCurry/agent-skills">`)}
         ${field("Ref (optional)", `<input type="text" name="ref" placeholder="main">`)}
       </div>
       <button type="submit" class="btn primary small">Install global skill repo</button>
-    </form>
+    </form>` : ""}
     <div id="global-source-list" style="margin-top:14px"></div>`;
 
   openModal("Global Skills & Settings", body, {
@@ -10645,7 +10667,8 @@ function openGlobalSkills() {
             )
             .join("") || `<div class="muted small">No skills installed.</div>`}</div>`;
         root.querySelector("#global-source-list").innerHTML = `<div class="list">${renderSkillSources(
-          (res.sources || []).filter((s) => s.scope === "global")
+          (res.sources || []).filter((s) => s.scope === "global"),
+          !admin
         )}</div>`;
       } catch (e) {
         root.querySelector("#global-skill-list").innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
@@ -10911,6 +10934,15 @@ async function refreshMeSilent() {
   } catch {
     /* ignore */
   }
+}
+
+function isAdmin() {
+  return Boolean(state.me && state.me.role === "admin");
+}
+
+function displayNameForMe(me = state.me) {
+  if (!me) return "…";
+  return me.display_name || me.username || me.user || "…";
 }
 
 function updateMe(me) {
@@ -13377,6 +13409,7 @@ function collectPod(form) {
   const encCb = form.querySelector('[name="encrypted"]');
   const rawHours = get("auto_lock_hours");
   const hours = rawHours === "" ? 12 : Math.max(0.0167, parseFloat(rawHours) || 12);
+  const privCb = form.querySelector('[name="privileged"]');
   const out = {
     display_name: get("display_name"),
     slug: get("slug"),
@@ -13384,7 +13417,7 @@ function collectPod(form) {
     idle_reap_seconds: parseInt(get("idle_reap_seconds") || "120", 10) || 120,
     cpu_limit: rawCPU === "" ? 0 : Math.max(0, parseFloat(rawCPU) || 0),
     memory_limit_mb: rawMem === "" ? 0 : Math.max(0, parseInt(rawMem, 10) || 0),
-    privileged: form.querySelector('[name="privileged"]').checked,
+    privileged: privCb ? privCb.checked : false,
     allow_privileged_messages: form.querySelector('[name="allow_privileged"]').checked,
     allowed_privileged_pods: get("allowed_privileged_pods")
       .split(",")
@@ -13707,6 +13740,326 @@ async function installSkill(form) {
 async function openAccountImageSettingsModal() {
   openModal("Account · Image Generation", `<div class="muted small"><span class="spinner"></span> Loading image generation settings…</div>`);
   await reloadAccountImageSettingsModalBody();
+}
+
+// --- Account Profile & Admin Users/Invites modals ---------------------------
+
+function formatQuotaLimit(val, unit = "") {
+  const n = Number(val) || 0;
+  if (n <= 0) return "Unlimited";
+  return unit ? `${n} ${unit}` : String(n);
+}
+
+async function openAccountProfileModal({ welcome = false } = {}) {
+  openModal(welcome ? "Welcome to Ratchet — Customize Your Account" : "Account Profile", `<div class="muted small"><span class="spinner"></span> Loading account profile…</div>`);
+  const mb = $("#modal-root .modal-body");
+  if (!mb) return;
+  try {
+    const p = await api("/api/account/profile");
+    const roleBadge = p.role === "admin"
+      ? `<span class="badge role-admin">Admin</span>`
+      : `<span class="badge">User</span>`;
+    mb.innerHTML = `
+      ${welcome ? `<div class="admin-banner" style="margin-bottom:14px"><strong>Your passkey is registered and you're signed in.</strong> Customize your username, display name, or email below — you can update these anytime from the account menu.</div>` : ""}
+      <form data-form="account-profile">
+        <div class="field-row">
+          ${field("Username", `<input type="text" name="username" value="${escAttr(p.username || "")}" required spellcheck="false" autocomplete="username">`, "Unique handle used for sign-in and mentions.")}
+          ${field("Display name", `<input type="text" name="display_name" value="${escAttr(p.display_name || "")}" placeholder="${escAttr(p.username || "")}">`, "Shown in the header and chat threads.")}
+        </div>
+        ${field("Email (optional)", `<input type="email" name="email" value="${escAttr(p.email || "")}" placeholder="you@example.com">`, "Optional contact email on your profile.")}
+        <div class="profile-meta-box">
+          <div class="profile-meta-row"><span class="muted small">Role</span><span>${roleBadge}</span></div>
+          <div class="profile-meta-row"><span class="muted small">Account ID</span><span class="mono small muted">${esc(p.id || "")}</span></div>
+          <div class="profile-meta-row"><span class="muted small">Max Pods</span><span class="mono small">${esc(formatQuotaLimit(p.max_pods))}</span></div>
+          <div class="profile-meta-row"><span class="muted small">Max Running Pods</span><span class="mono small">${esc(formatQuotaLimit(p.max_running_pods))}</span></div>
+          <div class="profile-meta-row"><span class="muted small">Max Total CPUs</span><span class="mono small">${esc(formatQuotaLimit(p.max_total_cpus, "vCPU"))}</span></div>
+          <div class="profile-meta-row"><span class="muted small">Max Total Memory</span><span class="mono small">${esc(formatQuotaLimit(p.max_total_memory_mb, "MiB"))}</span></div>
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px">
+          <button type="button" class="btn ghost" data-action="close-modal">${welcome ? "Skip for now" : "Cancel"}</button>
+          <button type="submit" class="btn primary">Save Profile</button>
+        </div>
+      </form>`;
+  } catch (e) {
+    mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+  }
+}
+
+async function saveAccountProfile(form) {
+  const fd = new FormData(form);
+  const body = {
+    username: String(fd.get("username") || "").trim(),
+    display_name: String(fd.get("display_name") || "").trim(),
+    email: String(fd.get("email") || "").trim(),
+  };
+  if (!body.username) {
+    toast("Username cannot be empty", "error");
+    return;
+  }
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/account/profile", { method: "PUT", body });
+    try {
+      updateMe(await api("/api/me"));
+      renderHeader();
+    } catch { /* ignore */ }
+    toast("Profile updated", "ok");
+    closeModal();
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+let adminUsersCache = [];
+let adminLastLink = null; // { kind: "invite"|"recovery", url, label, expires_at }
+
+async function openAdminUsersModal() {
+  if (!isAdmin()) {
+    toast("Administrator role required", "error");
+    return;
+  }
+  adminLastLink = null;
+  openModal("Users & Invites", `<div class="muted small"><span class="spinner"></span> Loading users and invites…</div>`);
+  await reloadAdminUsersModalBody();
+}
+
+async function reloadAdminUsersModalBody() {
+  const mb = $("#modal-root .modal-body");
+  if (!mb) return;
+  try {
+    const [uRes, iRes] = await Promise.all([api("/api/admin/users"), api("/api/admin/invites")]);
+    const users = Array.isArray(uRes && uRes.users) ? uRes.users : [];
+    const invites = Array.isArray(iRes && iRes.invites) ? iRes.invites : [];
+    adminUsersCache = users;
+
+    const linkBanner = adminLastLink
+      ? `<div class="admin-link-box">
+          <div class="admin-link-head">
+            <strong>${esc(adminLastLink.label)}</strong>
+            <span class="muted small">Expires ${esc(fmtDate(adminLastLink.expires_at))}</span>
+          </div>
+          <div class="admin-link-row">
+            <input type="text" readonly class="mono small" id="admin-generated-url" value="${escAttr(adminLastLink.url)}">
+            <button type="button" class="btn primary small" data-action="copy-admin-link">Copy Link</button>
+          </div>
+          <div class="small muted">Single-use link. Send it directly to the recipient — they will register their FIDO2 passkey first.</div>
+        </div>`
+      : "";
+
+    const invitesHtml = invites.length
+      ? `<div class="list">${invites
+          .map((inv) => {
+            const label = inv.user ? `@${inv.user}` : "Any username";
+            const purposeBadge = inv.purpose === "enroll"
+              ? `<span class="badge cred-vault">Recovery</span>`
+              : `<span class="badge cred-login">${esc(inv.role || "user")}</span>`;
+            const quotaBits = [
+              inv.max_pods > 0 ? `pods≤${inv.max_pods}` : "",
+              inv.max_running_pods > 0 ? `run≤${inv.max_running_pods}` : "",
+              inv.max_total_cpus > 0 ? `cpu≤${inv.max_total_cpus}` : "",
+              inv.max_total_memory_mb > 0 ? `ram≤${inv.max_total_memory_mb}MiB` : "",
+            ].filter(Boolean).join(" · ");
+            return `<div class="list-item">
+              <div class="grow">
+                <div class="title">${esc(label)} ${purposeBadge}</div>
+                <div class="sub">Expires ${esc(fmtDate(inv.expires_at))}${quotaBits ? ` · ${esc(quotaBits)}` : ""}</div>
+              </div>
+              <button type="button" class="btn small danger" data-action="admin-delete-invite" data-invite-id="${escAttr(inv.id)}">Revoke</button>
+            </div>`;
+          })
+          .join("")}</div>`
+      : `<div class="muted small">No pending unused invites.</div>`;
+
+    const myID = (state.me && state.me.user) || "";
+    const usersHtml = users.length
+      ? `<div class="list">${users
+          .map((u) => {
+            const isSelf = u.id === myID;
+            const roleBadge = u.role === "admin"
+              ? `<span class="badge role-admin">Admin</span>`
+              : `<span class="badge">User</span>`;
+            const statusBadge = u.disabled
+              ? `<span class="badge role-disabled">Disabled</span>`
+              : "";
+            const selfBadge = isSelf ? `<span class="badge cred-current">You</span>` : "";
+            const quotaBits = [
+              `${u.pod_count || 0}${u.max_pods > 0 ? "/" + u.max_pods : ""} pods`,
+              `${u.credential_count || 0} key${u.credential_count === 1 ? "" : "s"}`,
+              `${u.session_count || 0} session${u.session_count === 1 ? "" : "s"}`,
+              u.max_running_pods > 0 ? `run≤${u.max_running_pods}` : "",
+              u.max_total_cpus > 0 ? `cpu≤${u.max_total_cpus}` : "",
+              u.max_total_memory_mb > 0 ? `ram≤${u.max_total_memory_mb}MiB` : "",
+            ].filter(Boolean).join(" · ");
+            return `<div class="list-item">
+              <div class="grow">
+                <div class="title">${esc(u.display_name || u.username)} <span class="muted small">@${esc(u.username)}</span> ${roleBadge}${statusBadge}${selfBadge}</div>
+                <div class="sub">${esc(quotaBits)}${u.email ? ` · ${esc(u.email)}` : ""}</div>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end">
+                <button type="button" class="btn small" data-action="admin-edit-user" data-user-id="${escAttr(u.id)}">Edit</button>
+                ${!u.disabled ? `<button type="button" class="btn small ghost" data-action="admin-recovery-link" data-user-id="${escAttr(u.id)}" title="Mint a one-time passkey recovery link">Recovery Link</button>` : ""}
+                ${u.session_count > 0 ? `<button type="button" class="btn small danger" data-action="admin-revoke-user-sessions" data-user-id="${escAttr(u.id)}">Sign Out</button>` : ""}
+              </div>
+            </div>`;
+          })
+          .join("")}</div>`
+      : `<div class="muted small">No users yet.</div>`;
+
+    mb.innerHTML = `
+      ${linkBanner}
+      <div class="admin-section">
+        <div class="admin-section-title">Invite a New User</div>
+        <div class="muted small" style="margin-bottom:10px">Single-use invite link. The recipient registers a FIDO2 passkey first, then customizes their account.</div>
+        <form data-form="admin-create-invite">
+          <div class="field-row">
+            ${field("Suggested username (optional)", `<input type="text" name="username" placeholder="alice" spellcheck="false">`)}
+            ${field("Role", `<select name="role"><option value="user" selected>User (isolated tenant)</option><option value="admin">Admin</option></select>`)}
+            ${field("Expires (hours)", `<input type="number" name="ttl_hours" min="1" max="720" value="24">`)}
+          </div>
+          <div class="field-row">
+            ${field("Max Pods (0 = default)", `<input type="number" name="max_pods" min="0" value="0">`)}
+            ${field("Max Running Pods", `<input type="number" name="max_running_pods" min="0" value="0">`)}
+            ${field("Max CPUs", `<input type="number" name="max_total_cpus" min="0" step="0.5" value="0">`)}
+            ${field("Max Memory (MiB)", `<input type="number" name="max_total_memory_mb" min="0" step="256" value="0">`)}
+          </div>
+          <button type="submit" class="btn primary small">Create Single-Use Invite Link</button>
+        </form>
+      </div>
+      <div class="admin-section">
+        <div class="admin-section-title">Pending Invites (${invites.length})</div>
+        ${invitesHtml}
+      </div>
+      <div class="admin-section">
+        <div class="admin-section-title">Users (${users.length})</div>
+        ${usersHtml}
+      </div>`;
+  } catch (e) {
+    mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+  }
+}
+
+async function createAdminInvite(form) {
+  const fd = new FormData(form);
+  const ttlHours = Math.max(1, parseInt(String(fd.get("ttl_hours") || "24"), 10) || 24);
+  const body = {
+    username: String(fd.get("username") || "").trim(),
+    role: String(fd.get("role") || "user").trim(),
+    ttl_seconds: ttlHours * 3600,
+    max_pods: Math.max(0, parseInt(String(fd.get("max_pods") || "0"), 10) || 0),
+    max_running_pods: Math.max(0, parseInt(String(fd.get("max_running_pods") || "0"), 10) || 0),
+    max_total_cpus: Math.max(0, parseFloat(String(fd.get("max_total_cpus") || "0")) || 0),
+    max_total_memory_mb: Math.max(0, parseInt(String(fd.get("max_total_memory_mb") || "0"), 10) || 0),
+  };
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/admin/invites", { method: "POST", body });
+    adminLastLink = {
+      kind: "invite",
+      url: res.url || "",
+      label: `Invite Link Created${res.username ? ` (@${res.username})` : ""}`,
+      expires_at: res.expires_at,
+    };
+    toast("Invite link created", "ok");
+    await reloadAdminUsersModalBody();
+  } catch (e) {
+    toast(e.message || String(e), "error");
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function revokeAdminInvite(inviteId) {
+  try {
+    await api(`/api/admin/invites/${encodeURIComponent(inviteId)}`, { method: "DELETE" });
+    toast("Invite revoked", "ok");
+    await reloadAdminUsersModalBody();
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+async function mintAdminRecoveryLink(userId) {
+  try {
+    const res = await api(`/api/admin/users/${encodeURIComponent(userId)}/recovery-link`, { method: "POST", body: {} });
+    adminLastLink = {
+      kind: "recovery",
+      url: res.url || "",
+      label: `Passkey Recovery Link (@${res.username || userId})`,
+      expires_at: res.expires_at,
+    };
+    toast("Recovery link created (expires in 30m)", "ok");
+    await reloadAdminUsersModalBody();
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+async function revokeAdminUserSessions(userId) {
+  try {
+    await api(`/api/admin/users/${encodeURIComponent(userId)}/sessions`, { method: "DELETE" });
+    toast("User sessions revoked", "ok");
+    await reloadAdminUsersModalBody();
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+function openAdminEditUserModal(userId) {
+  const u = adminUsersCache.find((x) => x.id === userId);
+  if (!u) return;
+  const body = `
+    <form data-form="admin-edit-user" data-user-id="${escAttr(u.id)}">
+      <div class="muted small" style="margin-bottom:12px">Editing <strong>${esc(u.display_name || u.username)}</strong> (<span class="mono">@${esc(u.username)}</span>)</div>
+      <div class="field-row">
+        ${field("Role", `<select name="role"><option value="user" ${u.role !== "admin" ? "selected" : ""}>User</option><option value="admin" ${u.role === "admin" ? "selected" : ""}>Admin</option></select>`)}
+        <div class="field" style="display:flex; align-items:flex-end; padding-bottom:6px">
+          <label class="toggle">
+            <input type="checkbox" name="disabled" ${u.disabled ? "checked" : ""}>
+            <span class="track"></span>
+            <span class="label">Account disabled (revokes all sessions)</span>
+          </label>
+        </div>
+      </div>
+      <div class="field-row">
+        ${field("Max Pods (0 = default)", `<input type="number" name="max_pods" min="0" value="${Number(u.max_pods) || 0}">`)}
+        ${field("Max Running Pods", `<input type="number" name="max_running_pods" min="0" value="${Number(u.max_running_pods) || 0}">`)}
+      </div>
+      <div class="field-row">
+        ${field("Max Total CPUs", `<input type="number" name="max_total_cpus" min="0" step="0.5" value="${Number(u.max_total_cpus) || 0}">`)}
+        ${field("Max Total Memory (MiB)", `<input type="number" name="max_total_memory_mb" min="0" step="256" value="${Number(u.max_total_memory_mb) || 0}">`)}
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px">
+        <button type="button" class="btn ghost" data-action="open-admin-users">Back</button>
+        <button type="submit" class="btn primary">Save User</button>
+      </div>
+    </form>`;
+  openModal(`Edit User · @${u.username}`, body);
+}
+
+async function saveAdminEditUser(form) {
+  const userId = form.dataset.userId;
+  const fd = new FormData(form);
+  const body = {
+    role: String(fd.get("role") || "user").trim(),
+    disabled: Boolean(form.querySelector('[name="disabled"]')?.checked),
+    max_pods: Math.max(0, parseInt(String(fd.get("max_pods") || "0"), 10) || 0),
+    max_running_pods: Math.max(0, parseInt(String(fd.get("max_running_pods") || "0"), 10) || 0),
+    max_total_cpus: Math.max(0, parseFloat(String(fd.get("max_total_cpus") || "0")) || 0),
+    max_total_memory_mb: Math.max(0, parseInt(String(fd.get("max_total_memory_mb") || "0"), 10) || 0),
+  };
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+  try {
+    await api(`/api/admin/users/${encodeURIComponent(userId)}`, { method: "PUT", body });
+    toast("User updated", "ok");
+    await openAdminUsersModal();
+  } catch (e) {
+    toast(e.message || String(e), "error");
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function reloadAccountImageSettingsModalBody() {
@@ -14945,6 +15298,9 @@ async function handleFormSubmit(form) {
   if (kind === "tts-pronunciations") return saveTtsPronunciations(form);
   if (kind === "notification-prefs") return saveNotificationPrefs(form);
   if (kind === "ssh-add-key") return addSSHKey(form);
+  if (kind === "account-profile") return saveAccountProfile(form);
+  if (kind === "admin-create-invite") return createAdminInvite(form);
+  if (kind === "admin-edit-user") return saveAdminEditUser(form);
 }
 
 // ---------------------------------------------------------------------------
@@ -18892,6 +19248,31 @@ document.addEventListener("click", (e) => {
       closeUserMenu();
       openSecurityModal();
       break;
+    case "open-account-profile":
+      closeUserMenu();
+      void openAccountProfileModal();
+      break;
+    case "open-admin-users":
+      closeUserMenu();
+      void openAdminUsersModal();
+      break;
+    case "copy-admin-link": {
+      const inp = $("#admin-generated-url");
+      if (inp && inp.value) copyToClipboard(inp.value);
+      break;
+    }
+    case "admin-delete-invite":
+      if (el.dataset.inviteId) void revokeAdminInvite(el.dataset.inviteId);
+      break;
+    case "admin-edit-user":
+      if (el.dataset.userId) openAdminEditUserModal(el.dataset.userId);
+      break;
+    case "admin-recovery-link":
+      if (el.dataset.userId) void mintAdminRecoveryLink(el.dataset.userId);
+      break;
+    case "admin-revoke-user-sessions":
+      if (el.dataset.userId) void revokeAdminUserSessions(el.dataset.userId);
+      break;
     case "sign-out":
       closeUserMenu();
       void signOut();
@@ -20342,8 +20723,17 @@ async function init() {
     /* the header degrades gracefully without /api/me */
   }
   await refreshPods();
-  await refreshLogs();
+  if (isAdmin()) await refreshLogs();
   await handleUnlockDeepLink();
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("welcome") === "1") {
+      params.delete("welcome");
+      const qs = params.toString();
+      history.replaceState(null, "", window.location.pathname + (qs ? `?${qs}` : "") + window.location.hash);
+      void openAccountProfileModal({ welcome: true });
+    }
+  } catch { /* ignore */ }
 }
 
 init();

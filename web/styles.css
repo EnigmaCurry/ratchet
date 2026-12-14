@@ -5433,4 +5433,83 @@ body.ws-narrow .ws-close-wide { display: none; }
 .badge.cred-login { border-color: rgba(126, 231, 135, 0.5); background: rgba(126, 231, 135, 0.12); color: var(--green); }
 .badge.cred-vault { border-color: rgba(180, 136, 249, 0.5); background: rgba(180, 136, 249, 0.12); color: var(--purple); }
 .badge.cred-current { border-color: rgba(79, 156, 249, 0.5); background: rgba(79, 156, 249, 0.12); color: var(--accent); }
+.badge.role-admin { border-color: rgba(227, 179, 65, 0.55); background: rgba(227, 179, 65, 0.14); color: var(--amber); }
+.badge.role-disabled { border-color: rgba(248, 81, 73, 0.55); background: rgba(248, 81, 73, 0.14); color: var(--red); }
 .list-item .title .badge { margin-left: 4px; vertical-align: middle; }
+.user-email-btn .badge.role-admin { margin-left: 4px; font-size: 10px; padding: 1px 5px; }
+
+/* ------------------------------------------------------------------ Account Profile & Admin Users/Invites */
+.profile-meta-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-0);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+}
+.profile-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.admin-banner {
+  padding: 10px 12px;
+  border: 1px solid rgba(79, 156, 249, 0.4);
+  border-radius: 8px;
+  background: rgba(79, 156, 249, 0.1);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.admin-link-box {
+  margin-bottom: 16px;
+  padding: 12px;
+  border: 1px solid rgba(126, 231, 135, 0.45);
+  border-radius: 8px;
+  background: rgba(126, 231, 135, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.admin-link-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.admin-link-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.admin-link-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-0);
+  color: var(--text);
+}
+.admin-section {
+  margin-bottom: 18px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.admin-section:last-child {
+  margin-bottom: 0;
+  padding-bottom: 0;
+  border-bottom: none;
+}
+.admin-section-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.35px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin-bottom: 8px;
+}
