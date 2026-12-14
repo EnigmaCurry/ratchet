@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -749,6 +750,16 @@ func (f *fakeSandbox) ResetPodVM(_ context.Context, pod model.Pod) error {
 	return nil
 }
 func (f *fakeSandbox) RemovePodResources(context.Context, model.Pod, bool) error { return nil }
+func (f *fakeSandbox) hasRename(oldName, newName string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, r := range f.renames {
+		if r.oldName == oldName && r.newName == newName {
+			return true
+		}
+	}
+	return false
+}
 func (f *fakeSandbox) RenameBotWorkspace(_ context.Context, pod model.Pod, oldName, newName string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -5956,6 +5967,15 @@ func TestArchiveBotEndpointAndTwoStepDelete(t *testing.T) {
 	if archived.ActiveScheduleCount != 0 {
 		t.Fatalf("archived ActiveScheduleCount = %d, want 0", archived.ActiveScheduleCount)
 	}
+	if !regexp.MustCompile(`^worker-archived-[0-9a-f]{6}$`).MatchString(archived.Name) {
+		t.Fatalf("archived bot name = %q, want worker-archived-<hex>", archived.Name)
+	}
+	if archived.DisplayName != "Worker" {
+		t.Fatalf("archived display name = %q, want unchanged", archived.DisplayName)
+	}
+	if !sb.hasRename("worker", archived.Name) {
+		t.Fatalf("expected workspace rename worker -> %s", archived.Name)
+	}
 	got, _ := st.GetBot(context.Background(), bot.ID)
 	if got.State != model.BotStateSleeping {
 		t.Fatalf("archived bot state = %q, want sleeping", got.State)
@@ -5984,6 +6004,9 @@ func TestArchiveBotEndpointAndTwoStepDelete(t *testing.T) {
 	}
 	if got.ActiveScheduleCount != 1 {
 		t.Fatalf("unarchived ActiveScheduleCount = %d, want 1", got.ActiveScheduleCount)
+	}
+	if got.Name != "worker" {
+		t.Fatalf("restored bot name = %q, want worker", got.Name)
 	}
 
 	// 5. Partial reorder with an archived bot present succeeds.

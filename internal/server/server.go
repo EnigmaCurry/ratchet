@@ -2257,6 +2257,33 @@ func (s *Server) handleAlignBotAvatarTexture(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+// archivedBotSuffixRe matches the random suffix archivedBotName appends.
+var archivedBotSuffixRe = regexp.MustCompile(`-archived-[0-9a-f]{6}$`)
+
+// maxBotNameLen keeps archived names within the restorable bot slug length.
+const maxBotNameLen = 63
+
+// archivedBotName returns name with a random "-archived-xxxxxx" suffix so the
+// original name is freed for a new bot. Any previous archive suffix is
+// replaced, and the base is truncated to keep the result within maxBotNameLen.
+func archivedBotName(name string) string {
+	base := archivedBotSuffixRe.ReplaceAllString(name, "")
+	suffix := "-archived-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:6]
+	if len(base)+len(suffix) > maxBotNameLen {
+		base = strings.TrimRight(base[:maxBotNameLen-len(suffix)], "-_")
+	}
+	return base + suffix
+}
+
+// unarchivedBotName strips an archive suffix added by archivedBotName.
+func unarchivedBotName(name string) (string, bool) {
+	if !archivedBotSuffixRe.MatchString(name) {
+		return name, false
+	}
+	base := archivedBotSuffixRe.ReplaceAllString(name, "")
+	return base, base != ""
+}
+
 func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 	botID := r.PathValue("botID")
 	bot, err := s.deps.Store.GetBot(r.Context(), botID)
@@ -2285,6 +2312,30 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 		bot.State = model.BotStateSleeping
 		bot.CurrentActivity = ""
 	}
+	// Archiving renames the bot with a random suffix so its name is freed for
+	// a new bot; restoring strips the suffix again when the original name is
+	// still free.
+	oldName := bot.Name
+	if req.Archived && !bot.Archived {
+		bot.Name = archivedBotName(bot.Name)
+	} else if !req.Archived && bot.Archived {
+		if base, ok := unarchivedBotName(bot.Name); ok {
+			free := true
+			if siblings, lerr := s.deps.Store.ListBotsByPod(r.Context(), bot.PodID); lerr == nil {
+				for _, sb := range siblings {
+					if sb.ID != bot.ID && sb.Name == base {
+						free = false
+						break
+					}
+				}
+			} else {
+				free = false
+			}
+			if free {
+				bot.Name = base
+			}
+		}
+	}
 	bot.Archived = req.Archived
 	if _, err := s.deps.Store.UpdateBot(r.Context(), bot); err != nil {
 		s.writeStoreError(w, err)
@@ -2294,6 +2345,9 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if oldName != updated.Name && s.deps.Sandbox != nil {
+		_ = s.deps.Sandbox.RenameBotWorkspace(r.Context(), pod, oldName, updated.Name)
 	}
 	s.applyBotLiveState(&updated)
 	if s.deps.Hub != nil {
