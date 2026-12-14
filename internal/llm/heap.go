@@ -1,6 +1,7 @@
 package llm
 
-// jobHeap is a min-heap ordered by (priority, arrival).
+// jobHeap is a min-heap ordered by (priority, fairTag, arrival) implementing
+// Start-Time Fair Queueing (SFQ) across tenants within each priority tier.
 type jobHeap []*job
 
 func (h jobHeap) Len() int { return len(h) }
@@ -8,6 +9,9 @@ func (h jobHeap) Len() int { return len(h) }
 func (h jobHeap) Less(i, j int) bool {
 	if h[i].priority != h[j].priority {
 		return h[i].priority < h[j].priority
+	}
+	if h[i].fairTag != h[j].fairTag {
+		return h[i].fairTag < h[j].fairTag
 	}
 	return h[i].arrival < h[j].arrival
 }

@@ -243,6 +243,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 		req := model.ChatRequest{
 			Priority:        priority,
+			UserID:          podOwnerID(pod),
 			Model:           modelName,
 			Messages:        msgs,
 			Tools:           e.toolDefinitions(pod, bot),
@@ -882,8 +883,15 @@ func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model
 	return builtin, nil
 }
 
+func podOwnerID(pod model.Pod) string {
+	if id := strings.TrimSpace(pod.OwnerUserID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(pod.CreatedBy)
+}
+
 // allowedCrossPodTargets lists <target_pod_slug>/<bot_name> for every bot in a
-// pod that allows privileged messages from this pod.
+// pod owned by the same tenant that allows privileged messages from this pod.
 func (e *Engine) allowedCrossPodTargets(ctx context.Context, pod model.Pod) []string {
 	pods, _ := e.deps.Store.ListPods(ctx)
 	bots, _ := e.deps.Store.ListAllBots(ctx)
@@ -892,9 +900,13 @@ func (e *Engine) allowedCrossPodTargets(ctx context.Context, pod model.Pod) []st
 		byPod[b.PodID] = append(byPod[b.PodID], b)
 	}
 
+	srcOwner := podOwnerID(pod)
 	var out []string
 	for _, tp := range pods {
 		if tp.ID == pod.ID || !tp.AllowPrivilegedMessages {
+			continue
+		}
+		if srcOwner != "" && podOwnerID(tp) != "" && podOwnerID(tp) != srcOwner {
 			continue
 		}
 		if len(tp.AllowedPrivilegedPods) > 0 && !containsString(tp.AllowedPrivilegedPods, pod.Slug) {

@@ -85,6 +85,11 @@ type SandboxManager struct {
 	rtCached       bool
 	rtInfo         RuntimeInfo
 	podmanWarnOnce sync.Once
+
+	quotaMu         sync.RWMutex
+	userQuotaLookup func(ctx context.Context, userID string) (UserQuota, error)
+	runningMu       sync.Mutex
+	runningPods     map[string]runningPodUsage
 }
 
 // RuntimeInfo returns cached container engine metadata probed from GET /info,
@@ -277,10 +282,6 @@ func (m *SandboxManager) getPodState(key string) *podState {
 	return ps
 }
 
-func volumeName(slug string) string    { return "ratchet-ws-" + slug }
-func networkName(slug string) string   { return "ratchet-net-" + slug }
-func containerName(slug string) string { return "ratchet-pod-" + slug }
-
 // EnsurePodResources boots the pod's volume, network and container on demand.
 func (m *SandboxManager) EnsurePodResources(ctx context.Context, pod model.Pod) error {
 	ps := m.getPodState(podKey(pod))
@@ -293,10 +294,9 @@ func (m *SandboxManager) EnsurePodResources(ctx context.Context, pod model.Pod) 
 
 // ensureLocked performs the idempotent boot sequence. Caller must hold ps.mu.
 func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod model.Pod) (string, error) {
-	slug := pod.Slug
-	vol := volumeName(slug)
-	netName := networkName(slug)
-	cname := containerName(slug)
+	vol := PodVolumeName(pod)
+	netName := PodNetworkName(pod)
+	cname := PodContainerName(pod)
 
 	var dek []byte
 	if pod.Encrypted {
@@ -308,6 +308,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 				_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
 			}
 			ps.containerID = ""
+			m.clearRunningPod(pod)
 			ps.idleSince = nil
 			resetStatsLocked(ps)
 			m.fireVMStatus(m.reapedStatus(pod))
@@ -326,7 +327,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		if !errors.Is(err, ErrNotFound) {
 			return "", fmt.Errorf("inspect network: %w", err)
 		}
-		if err := m.docker.CreateNetwork(ctx, netName, "bridge", map[string]string{"ratchet.pod": slug}); err != nil {
+		if err := m.docker.CreateNetwork(ctx, netName, "bridge", map[string]string{"ratchet.pod": podResourceKey(pod)}); err != nil {
 			return "", fmt.Errorf("create network: %w", err)
 		}
 	}
@@ -337,20 +338,29 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	if ps.containerID != "" {
 		if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
 			if insp.Config.User == sandboxUserSpec && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+				m.recordRunningPod(pod)
 				return insp.ID, nil
 			}
 			_ = m.docker.RemoveContainer(ctx, insp.ID, true)
 		}
 		ps.containerID = ""
+		m.clearRunningPod(pod)
 	}
 	if insp, err := m.docker.InspectContainer(ctx, cname); err == nil {
 		if insp.State.Running && insp.Config.User == sandboxUserSpec && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 			ps.containerID = insp.ID
+			m.recordRunningPod(pod)
 			return insp.ID, nil
 		}
 		// A stopped (or unmounted, or legacy-root) container would collide on
 		// create, so reap it first.
 		_ = m.docker.RemoveContainer(ctx, cname, true)
+	}
+
+	// Enforce per-user running-Pod, aggregate CPU, and aggregate memory quotas
+	// before creating a new sandbox container.
+	if err := m.checkUserQuotaForBoot(ctx, pod); err != nil {
+		return "", err
 	}
 
 	// 4. Create (pulling the image on 404) and start a fresh container.
@@ -426,12 +436,14 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		return "", fmt.Errorf("start container: %w", err)
 	}
 	ps.containerID = cid
+	m.recordRunningPod(pod)
 
 	// 5. If encrypted, initialize/mount gocryptfs piping the 256-bit DEK via stdin.
 	if pod.Encrypted {
 		if err := m.mountEncryptedWorkspace(ctx, cid, dek); err != nil {
 			_ = m.docker.RemoveContainer(ctx, cid, true)
 			ps.containerID = ""
+			m.clearRunningPod(pod)
 			return "", err
 		}
 	}
@@ -1434,7 +1446,7 @@ func (m *SandboxManager) ListPodBinaries(ctx context.Context, pod model.Pod, wak
 		}
 	}
 
-	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
 		res := empty()
 		res.PodID = pod.ID
@@ -2422,7 +2434,7 @@ func (m *SandboxManager) ReadRawFileIfActive(ctx context.Context, pod model.Pod,
 	if err != nil {
 		return "", false, err
 	}
-	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) {
 		return "", false, nil
 	}
@@ -2444,7 +2456,7 @@ func (m *SandboxManager) ListPodSkillFilesIfActive(ctx context.Context, pod mode
 	if locked, _ := m.podLockState(pod); locked {
 		return nil, false, nil
 	}
-	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) {
 		return nil, false, nil
 	}
@@ -2494,7 +2506,7 @@ func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.Po
 		return reaped, nil
 	}
 
-	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) {
 		return reaped, nil
 	}
@@ -2525,7 +2537,7 @@ func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podSt
 		PodID:         pod.ID,
 		PodSlug:       pod.Slug,
 		State:         "active",
-		ContainerName: containerName(pod.Slug),
+		ContainerName: PodContainerName(pod),
 		ContainerID:   cid,
 		Image:         image,
 	}
@@ -2650,7 +2662,7 @@ func (m *SandboxManager) reapedStatus(pod model.Pod) model.PodVMStatus {
 		PodID:            pod.ID,
 		PodSlug:          pod.Slug,
 		State:            "reaped",
-		ContainerName:    containerName(pod.Slug),
+		ContainerName:    PodContainerName(pod),
 		Image:            image,
 		CPULimit:         m.effectiveCPULimit(pod),
 		MemoryLimitMB:    memMB,
@@ -2861,7 +2873,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	if reaped := m.reapedStatus(pod); reaped.Locked {
 		return reaped, nil
 	}
-	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) {
 		return m.reapedStatus(pod), nil
 	}
@@ -2919,7 +2931,7 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 		PodID:            pod.ID,
 		PodSlug:          pod.Slug,
 		State:            "active",
-		ContainerName:    containerName(pod.Slug),
+		ContainerName:    PodContainerName(pod),
 		ContainerID:      insp.ID,
 		Image:            m.sandboxImage(pod),
 		ActiveTurns:      ps.activeTurns,
@@ -2981,7 +2993,7 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 		return err
 	}
 
-	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) {
 		return errors.New("sandbox: pod container is not running")
 	}
@@ -3016,7 +3028,7 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
-	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {
 		ps.containerID = ""
 		ps.idleSince = nil
@@ -3094,13 +3106,14 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
-	if err := m.docker.RemoveContainer(ctx, containerName(pod.Slug), true); err != nil {
+	if err := m.docker.RemoveContainer(ctx, PodContainerName(pod), true); err != nil {
 		return err
 	}
 	if ps.containerID != "" {
 		_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
 	}
 	ps.containerID = ""
+	m.clearRunningPod(pod)
 	ps.idleSince = nil
 	resetStatsLocked(ps)
 	for _, j := range ps.jobs {
@@ -3122,15 +3135,16 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
-	_ = m.docker.RemoveContainer(ctx, containerName(pod.Slug), true)
+	_ = m.docker.RemoveContainer(ctx, PodContainerName(pod), true)
 	if ps.containerID != "" {
 		_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
 	}
-	_ = m.docker.RemoveNetwork(ctx, networkName(pod.Slug))
+	_ = m.docker.RemoveNetwork(ctx, PodNetworkName(pod))
 	if removeVolume {
-		_ = m.docker.RemoveVolume(ctx, volumeName(pod.Slug))
+		_ = m.docker.RemoveVolume(ctx, PodVolumeName(pod))
 	}
 	ps.containerID = ""
+	m.clearRunningPod(pod)
 	ps.idleSince = nil
 	ps.jobs = map[string]*bgJob{}
 	resetStatsLocked(ps)
@@ -3320,7 +3334,7 @@ echo "$count"
 // resolveRunningContainerID returns the running container ID for pod (or "" if
 // reaped/stopped), recording it on ps so the reaper knows about it.
 func (m *SandboxManager) resolveRunningContainerID(ctx context.Context, pod model.Pod) (string, error) {
-	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) {
 		return "", nil
 	}
@@ -3345,7 +3359,7 @@ func (m *SandboxManager) PodTerminalActive(ctx context.Context, pod model.Pod) (
 			return false, nil
 		}
 	}
-	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
@@ -3486,7 +3500,7 @@ func (m *SandboxManager) StopPodTerminal(ctx context.Context, pod model.Pod) (in
 			return 0, nil
 		}
 	}
-	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) {
 		return 0, nil
 	}
@@ -3575,7 +3589,7 @@ func (m *SandboxManager) RenameBotWorkspace(ctx context.Context, pod model.Pod, 
 	defer ps.mu.Unlock()
 	ps.pod = pod
 
-	insp, err := m.docker.InspectContainer(ctx, containerName(pod.Slug))
+	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if err == nil && insp.State.Running && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 		return m.renameBotWorkspaceLocked(ctx, insp.ID, oldName, newName)
 	}
@@ -3774,6 +3788,7 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			ps.containerID = ""
+			m.clearRunningPod(ps.pod)
 			ps.idleSince = nil
 			resetStatsLocked(ps)
 			m.fireVMStatus(m.reapedStatus(ps.pod))
@@ -3797,6 +3812,7 @@ func (m *SandboxManager) reapPod(ctx context.Context, ps *podState) {
 	if time.Since(*ps.idleSince) >= dur {
 		_ = m.docker.RemoveContainer(ctx, cid, true)
 		ps.containerID = ""
+		m.clearRunningPod(ps.pod)
 		ps.idleSince = nil
 		resetStatsLocked(ps)
 		m.fireVMStatus(m.reapedStatus(ps.pod))

@@ -9,7 +9,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const podColumns = `id, slug, display_name, created_by, sandbox_image, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, ssh_enabled, auto_lock_seconds, sort_order, created_at`
+const podColumns = `id, owner_user_id, slug, display_name, created_by, sandbox_image, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, ssh_enabled, auto_lock_seconds, sort_order, created_at`
 
 func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	var envJSON, disabledJSON, allowedJSON string
@@ -21,11 +21,14 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	var sortOrder int
 	var createdAt int64
 	if err := sc.Scan(
-		&p.ID, &p.Slug, &p.DisplayName, &p.CreatedBy, &p.SandboxImage,
+		&p.ID, &p.OwnerUserID, &p.Slug, &p.DisplayName, &p.CreatedBy, &p.SandboxImage,
 		&envJSON, &disabledJSON, &privileged, &allowPriv, &allowedJSON, &idleReap,
 		&cpuLimit, &memLimitMB, &encrypted, &encryptedDEK, &sshEnabled, &autoLockS, &sortOrder, &createdAt,
 	); err != nil {
 		return err
+	}
+	if p.OwnerUserID == "" && p.CreatedBy != "" {
+		p.OwnerUserID = p.CreatedBy
 	}
 	p.Encrypted = encrypted != 0
 	p.EncryptedDEK = encryptedDEK
@@ -48,7 +51,8 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	return nil
 }
 
-// CreatePod inserts a new pod, generating an ID and timestamp when absent.
+// CreatePod inserts a new pod, generating an ID and timestamp when absent, and
+// registers the owning user in pod_members as 'owner'.
 func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, error) {
 	if err := validateSlugOrName(pod.Slug, "pod slug"); err != nil {
 		return model.Pod{}, err
@@ -56,12 +60,20 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	if pod.ID == "" {
 		pod.ID = newUUID()
 	}
+	pod.OwnerUserID = strings.TrimSpace(pod.OwnerUserID)
+	pod.CreatedBy = strings.TrimSpace(pod.CreatedBy)
+	if pod.OwnerUserID == "" && pod.CreatedBy != "" {
+		pod.OwnerUserID = pod.CreatedBy
+	}
+	if pod.CreatedBy == "" && pod.OwnerUserID != "" {
+		pod.CreatedBy = pod.OwnerUserID
+	}
 	if pod.CreatedAt.IsZero() {
 		pod.CreatedAt = nowUTC()
 	}
 
 	var existing string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM pods WHERE slug = ?`, pod.Slug).Scan(&existing)
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM pods WHERE owner_user_id = ? AND slug = ?`, pod.OwnerUserID, pod.Slug).Scan(&existing)
 	if err == nil {
 		return model.Pod{}, fmt.Errorf("store: pod slug %q already exists", pod.Slug)
 	}
@@ -74,13 +86,13 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 		return model.Pod{}, err
 	}
 	if pod.SortOrder == 0 {
-		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_order), 0) + 1 FROM pods`).Scan(&pod.SortOrder); err != nil {
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_order), 0) + 1 FROM pods WHERE owner_user_id = ?`, pod.OwnerUserID).Scan(&pod.SortOrder); err != nil {
 			return model.Pod{}, err
 		}
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		pod.ID, pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
+		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		pod.ID, pod.OwnerUserID, pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
@@ -93,6 +105,12 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 			return model.Pod{}, fmt.Errorf("store: pod slug %q already exists", pod.Slug)
 		}
 		return model.Pod{}, err
+	}
+	if pod.OwnerUserID != "" {
+		_, _ = s.db.ExecContext(ctx,
+			`INSERT OR IGNORE INTO pod_members (pod_id, user_id, role, created_at) VALUES (?, ?, ?, ?)`,
+			pod.ID, pod.OwnerUserID, string(model.PodRoleOwner), toNanos(pod.CreatedAt),
+		)
 	}
 	s.applyPrivileged(&pod)
 	return pod, nil
@@ -170,23 +188,27 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 		return model.Pod{}, err
 	}
 
-	var dupID string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM pods WHERE slug = ? AND id != ?`, pod.Slug, pod.ID).Scan(&dupID)
-	if err == nil {
-		return model.Pod{}, fmt.Errorf("store: pod slug %q already exists", pod.Slug)
-	}
-	if err != sql.ErrNoRows {
-		return model.Pod{}, err
-	}
-
+	var existingOwner string
 	var encInt int
 	var existingEnvRaw string
 	var existingSortOrder int
-	err = s.db.QueryRowContext(ctx, `SELECT encrypted, env_json, sort_order FROM pods WHERE id = ?`, pod.ID).Scan(&encInt, &existingEnvRaw, &existingSortOrder)
+	err := s.db.QueryRowContext(ctx, `SELECT owner_user_id, encrypted, env_json, sort_order FROM pods WHERE id = ?`, pod.ID).Scan(&existingOwner, &encInt, &existingEnvRaw, &existingSortOrder)
 	if err == sql.ErrNoRows {
 		return model.Pod{}, ErrNotFound
 	}
 	if err != nil {
+		return model.Pod{}, err
+	}
+	ownerForDup := existingOwner
+	if ownerForDup == "" {
+		ownerForDup = strings.TrimSpace(pod.OwnerUserID)
+	}
+	var dupID string
+	err = s.db.QueryRowContext(ctx, `SELECT id FROM pods WHERE owner_user_id = ? AND slug = ? AND id != ?`, ownerForDup, pod.Slug, pod.ID).Scan(&dupID)
+	if err == nil {
+		return model.Pod{}, fmt.Errorf("store: pod slug %q already exists", pod.Slug)
+	}
+	if err != sql.ErrNoRows {
 		return model.Pod{}, err
 	}
 	if pod.SortOrder == 0 {

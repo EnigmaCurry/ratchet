@@ -510,3 +510,86 @@ func TestFormatUpstreamHTTPErrorNonJSONSnippetCap(t *testing.T) {
 		t.Fatalf("snippet too long (%d bytes)", len(got))
 	}
 }
+
+func TestMultiTenantFairQueueingSFQ(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var mu sync.Mutex
+	var order []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		tag := ""
+		if len(body.Messages) > 0 {
+			tag = body.Messages[0].Content
+		}
+		if tag == "blocker" {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		mu.Lock()
+		order = append(order, tag)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "", "test-model", 1, 1024)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	// 1. Occupy the single GPU slot with Alice's blocker job.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = c.CompleteStream(ctx, model.ChatRequest{
+			Priority: model.PriorityUI, UserID: "alice",
+			Messages: []model.ChatMessage{{Role: "user", Content: "blocker"}},
+		}, nil)
+	}()
+	<-firstStarted
+
+	// 2. While slot is busy, Alice queues 3 interactive jobs, then Bob queues 2
+	// interactive jobs, plus Alice queues a background job.
+	enqueue := func(prio model.Priority, user, label string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = c.CompleteStream(ctx, model.ChatRequest{
+				Priority: prio, UserID: user,
+				Messages: []model.ChatMessage{{Role: "user", Content: label}},
+			}, nil)
+		}()
+		// Brief yield so goroutine enters CompleteStream in deterministic order.
+		time.Sleep(15 * time.Millisecond)
+	}
+	enqueue(model.PriorityExternal, "alice", "alice-bg")
+	enqueue(model.PriorityUI, "alice", "alice-1")
+	enqueue(model.PriorityUI, "alice", "alice-2")
+	enqueue(model.PriorityUI, "alice", "alice-3")
+	enqueue(model.PriorityUI, "bob", "bob-1")
+	enqueue(model.PriorityUI, "bob", "bob-2")
+
+	close(releaseFirst)
+	wg.Wait()
+
+	// Expected fair order:
+	// blocker (alice tag 0), then bob-1 (bob tag 0) runs BEFORE alice-1 (alice tag 1)
+	// because alice already consumed tag 0 with blocker! Then alice-1 (tag 1) & bob-2 (tag 1),
+	// then alice-2 (tag 2), alice-3 (tag 3), and finally alice-bg (lower priority).
+	want := []string{"blocker", "bob-1", "alice-1", "bob-2", "alice-2", "alice-3", "alice-bg"}
+	if len(order) != len(want) {
+		t.Fatalf("order = %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("order[%d] = %q, want %q (full order=%v)", i, order[i], want[i], order)
+		}
+	}
+}

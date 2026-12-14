@@ -3,9 +3,25 @@ package store
 // schemaStatements creates the full Slice 1 schema (Section 7 of docs/design.md)
 // plus the small helper cache tables and the FTS5 index with its sync triggers.
 var schemaStatements = []string{
+	`CREATE TABLE IF NOT EXISTS users (
+		id                  TEXT PRIMARY KEY,
+		username            TEXT NOT NULL UNIQUE,
+		display_name        TEXT NOT NULL DEFAULT '',
+		email               TEXT NOT NULL DEFAULT '',
+		role                TEXT NOT NULL DEFAULT 'user',
+		disabled            INTEGER NOT NULL DEFAULT 0,
+		max_pods            INTEGER NOT NULL DEFAULT 0,
+		max_running_pods    INTEGER NOT NULL DEFAULT 0,
+		max_total_cpus      REAL NOT NULL DEFAULT 0,
+		max_total_memory_mb INTEGER NOT NULL DEFAULT 0,
+		created_at          INTEGER NOT NULL DEFAULT 0,
+		updated_at          INTEGER NOT NULL DEFAULT 0
+	);`,
+
 	`CREATE TABLE IF NOT EXISTS pods (
 		id                          TEXT PRIMARY KEY,
-		slug                        TEXT NOT NULL UNIQUE,
+		owner_user_id               TEXT NOT NULL DEFAULT '',
+		slug                        TEXT NOT NULL,
 		display_name                TEXT NOT NULL DEFAULT '',
 		created_by                  TEXT NOT NULL DEFAULT '',
 		sandbox_image               TEXT NOT NULL DEFAULT '',
@@ -22,8 +38,22 @@ var schemaStatements = []string{
 		ssh_enabled                 INTEGER NOT NULL DEFAULT 0,
 		auto_lock_seconds           INTEGER NOT NULL DEFAULT 0,
 		sort_order                  INTEGER NOT NULL DEFAULT 0,
-		created_at                  INTEGER NOT NULL DEFAULT 0
+		created_at                  INTEGER NOT NULL DEFAULT 0,
+		UNIQUE(owner_user_id, slug)
 	);`,
+
+	// pod_members is the canonical authorization join table for Pod access.
+	// V1 inserts one 'owner' row per Pod; future multi-user Pod sharing adds
+	// 'editor'/'viewer' rows (and a sibling pod_key_slots table for encrypted
+	// Pods) without changing any ACL seam.
+	`CREATE TABLE IF NOT EXISTS pod_members (
+		pod_id     TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+		user_id    TEXT NOT NULL,
+		role       TEXT NOT NULL DEFAULT 'owner',
+		created_at INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (pod_id, user_id)
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_pod_members_user ON pod_members(user_id);`,
 
 	`CREATE TABLE IF NOT EXISTS bots (
 		id                   TEXT PRIMARY KEY,
@@ -224,13 +254,19 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);`,
 
 	`CREATE TABLE IF NOT EXISTS auth_bootstrap_tokens (
-		id          TEXT PRIMARY KEY,
-		token_hash  TEXT NOT NULL UNIQUE,
-		user        TEXT NOT NULL,
-		purpose     TEXT NOT NULL DEFAULT '',
-		created_at  INTEGER NOT NULL DEFAULT 0,
-		expires_at  INTEGER NOT NULL DEFAULT 0,
-		consumed_at INTEGER
+		id                  TEXT PRIMARY KEY,
+		token_hash          TEXT NOT NULL UNIQUE,
+		user                TEXT NOT NULL,
+		purpose             TEXT NOT NULL DEFAULT '',
+		role                TEXT NOT NULL DEFAULT '',
+		invited_by          TEXT NOT NULL DEFAULT '',
+		max_pods            INTEGER NOT NULL DEFAULT 0,
+		max_running_pods    INTEGER NOT NULL DEFAULT 0,
+		max_total_cpus      REAL NOT NULL DEFAULT 0,
+		max_total_memory_mb INTEGER NOT NULL DEFAULT 0,
+		created_at          INTEGER NOT NULL DEFAULT 0,
+		expires_at          INTEGER NOT NULL DEFAULT 0,
+		consumed_at         INTEGER
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_auth_bootstrap_user ON auth_bootstrap_tokens(user);`,
 	`CREATE INDEX IF NOT EXISTS idx_auth_bootstrap_expires ON auth_bootstrap_tokens(expires_at);`,

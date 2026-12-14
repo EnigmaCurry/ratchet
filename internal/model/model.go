@@ -31,6 +31,81 @@ var ErrInvalidArchive = errors.New("invalid or corrupted .7z archive")
 // ErrPathIsDirectory indicates a write was targeted at an existing directory.
 var ErrPathIsDirectory = errors.New("path is an existing directory")
 
+// ErrUserQuotaExceeded indicates a tenant exceeded their configured Pod,
+// running-container, CPU, or memory quota.
+var ErrUserQuotaExceeded = errors.New("user resource quota exceeded")
+
+// ErrUserDisabled indicates the authenticated user account has been disabled by an admin.
+var ErrUserDisabled = errors.New("user account is disabled")
+
+// User account roles.
+const (
+	UserRoleAdmin = "admin"
+	UserRoleUser  = "user"
+)
+
+// PodRole defines membership permissions on a Pod (designed to support future
+// multi-user Pods cleanly without changing schema or ACL seams).
+type PodRole string
+
+const (
+	PodRoleViewer PodRole = "viewer"
+	PodRoleEditor PodRole = "editor"
+	PodRoleOwner  PodRole = "owner"
+)
+
+// PodRoleRank returns the ordinal privilege rank of a PodRole.
+func PodRoleRank(r PodRole) int {
+	switch r {
+	case PodRoleViewer:
+		return 1
+	case PodRoleEditor:
+		return 2
+	case PodRoleOwner:
+		return 3
+	default:
+		return 0
+	}
+}
+
+// PodRoleAtLeast reports whether have satisfies the minimum required role need.
+func PodRoleAtLeast(have, need PodRole) bool {
+	return PodRoleRank(have) >= PodRoleRank(need) && PodRoleRank(need) > 0
+}
+
+// User represents a Ratchet tenant account. ID is immutable (used as the foreign
+// key across pod_members, vault_config, webauthn_credentials, sessions, etc.)
+// so Username, DisplayName, and Email can be freely customized by the user.
+type User struct {
+	ID               string    `json:"id"`
+	Username         string    `json:"username"`
+	DisplayName      string    `json:"display_name"`
+	Email            string    `json:"email,omitempty"`
+	Role             string    `json:"role"` // "admin" | "user"
+	Disabled         bool      `json:"disabled"`
+	MaxPods          int       `json:"max_pods"`            // 0 = unlimited / default
+	MaxRunningPods   int       `json:"max_running_pods"`    // 0 = unlimited / default
+	MaxTotalCPUs     float64   `json:"max_total_cpus"`      // 0 = unlimited / default
+	MaxTotalMemoryMB int64     `json:"max_total_memory_mb"` // 0 = unlimited / default
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// IsAdmin reports whether the user holds the admin role and is active.
+func (u User) IsAdmin() bool {
+	return !u.Disabled && strings.EqualFold(strings.TrimSpace(u.Role), UserRoleAdmin)
+}
+
+// PodMember records a user's membership and role on a Pod.
+// In single-owner Pods (current branch), creating a Pod inserts one "owner" row;
+// future multi-user Pod sharing adds additional members without changing ACL checks.
+type PodMember struct {
+	PodID     string    `json:"pod_id"`
+	UserID    string    `json:"user_id"`
+	Role      PodRole   `json:"role"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 // Priority levels for the global local-GPU LLM slot scheduler.
 type Priority int
 
@@ -158,6 +233,7 @@ const (
 // Pod represents an isolated workspace, container, network, and bot namespace.
 type Pod struct {
 	ID                      string            `json:"id"`
+	OwnerUserID             string            `json:"owner_user_id,omitempty"`
 	Slug                    string            `json:"slug"`
 	DisplayName             string            `json:"display_name"`
 	CreatedBy               string            `json:"created_by"`
@@ -415,16 +491,23 @@ type AuthSession struct {
 }
 
 // AuthBootstrapToken is a strictly single-use one-time token that bootstraps the
-// first FIDO2 login passkey (or enrolls additional login keys). TokenHash is the
+// first admin ("bootstrap"), invites a new tenant user ("invite"), or enrolls a
+// recovery FIDO2 passkey for an existing user ("enroll"). TokenHash is the
 // SHA-256 hex of the raw token and is never serialized.
 type AuthBootstrapToken struct {
-	ID         string     `json:"id"`
-	TokenHash  string     `json:"-"`
-	User       string     `json:"user"`
-	Purpose    string     `json:"purpose"` // "bootstrap" | "enroll"
-	CreatedAt  time.Time  `json:"created_at"`
-	ExpiresAt  time.Time  `json:"expires_at"`
-	ConsumedAt *time.Time `json:"consumed_at,omitempty"`
+	ID               string     `json:"id"`
+	TokenHash        string     `json:"-"`
+	User             string     `json:"user"`      // suggested username for bootstrap/invite, or target user ID for enroll
+	Purpose          string     `json:"purpose"`   // "bootstrap" | "invite" | "enroll"
+	Role             string     `json:"role"`      // "admin" | "user" (for bootstrap/invite)
+	InvitedBy        string     `json:"invited_by,omitempty"`
+	MaxPods          int        `json:"max_pods,omitempty"`
+	MaxRunningPods   int        `json:"max_running_pods,omitempty"`
+	MaxTotalCPUs     float64    `json:"max_total_cpus,omitempty"`
+	MaxTotalMemoryMB int64      `json:"max_total_memory_mb,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	ExpiresAt        time.Time  `json:"expires_at"`
+	ConsumedAt       *time.Time `json:"consumed_at,omitempty"`
 }
 
 // VaultConfig stores a user's zero-knowledge Vault P-256 ECDH public key (used
@@ -662,6 +745,7 @@ type ChatMessage struct {
 // ChatRequest configures a streaming or non-streaming completion request.
 type ChatRequest struct {
 	Priority        Priority
+	UserID          string // tenant user ID for fair per-user LLM slot scheduling
 	Model           string
 	Messages        []ChatMessage
 	Tools           []ToolDefinition
@@ -713,11 +797,15 @@ type FetchResult struct {
 }
 
 // SSEEvent is broadcast to connected Web UI clients for live updates.
+// UserID and AdminOnly control server-side tenant filtering and are never
+// serialized into the SSE JSON frame.
 type SSEEvent struct {
-	Type    string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, tts_speak, pods_reordered, bots_reordered
-	PodID   string `json:"pod_id,omitempty"`
-	BotID   string `json:"bot_id,omitempty"`
-	Payload any    `json:"payload"`
+	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, tts_speak, pods_reordered, bots_reordered
+	PodID     string `json:"pod_id,omitempty"`
+	BotID     string `json:"bot_id,omitempty"`
+	Payload   any    `json:"payload"`
+	UserID    string `json:"-"`
+	AdminOnly bool   `json:"-"`
 }
 
 // TTSSpeakPayload is broadcast as an SSE "tts_speak" event whenever an actor
@@ -748,16 +836,39 @@ type SpeechEvent struct {
 type Store interface {
 	Close() error
 
+	// Users & Multi-Tenant Membership
+	CreateUser(ctx context.Context, u User) (User, error)
+	GetUser(ctx context.Context, id string) (User, error)
+	GetUserByUsername(ctx context.Context, username string) (User, error)
+	EnsureUser(ctx context.Context, id, username, role string) (User, error)
+	ListUsers(ctx context.Context) ([]User, error)
+	UpdateUserProfile(ctx context.Context, id, username, displayName, email string) (User, error)
+	UpdateUserAdmin(ctx context.Context, u User) (User, error)
+	CountUsers(ctx context.Context) (int, error)
+	CountActiveAdmins(ctx context.Context) (int, error)
+
+	// Pod membership (future-proof multi-user Pod ACL seam)
+	SetPodMember(ctx context.Context, podID, userID string, role PodRole) error
+	RemovePodMember(ctx context.Context, podID, userID string) error
+	GetPodMemberRole(ctx context.Context, podID, userID string) (PodRole, error)
+	ListPodMembers(ctx context.Context, podID string) ([]PodMember, error)
+	CheckPodAccess(ctx context.Context, userID, podID string, minRole PodRole) (bool, error)
+
 	// Pods
 	CreatePod(ctx context.Context, pod Pod) (Pod, error)
 	GetPod(ctx context.Context, id string) (Pod, error)
 	GetPodBySlug(ctx context.Context, slug string) (Pod, error)
+	GetPodBySlugForUser(ctx context.Context, userID, slug string) (Pod, error)
 	GetPodBySlugOrID(ctx context.Context, ref string) (Pod, error)
+	GetPodBySlugOrIDForUser(ctx context.Context, userID, ref string) (Pod, error)
 	ListPods(ctx context.Context) ([]Pod, error)
+	ListPodsForUser(ctx context.Context, userID string) ([]Pod, error)
+	CountPodsByOwner(ctx context.Context, ownerUserID string) (int, error)
 	UpdatePod(ctx context.Context, pod Pod) (Pod, error)
 	DeletePod(ctx context.Context, id string) error
 	IsPodPrivilegedActive(podID string) bool
 	ReorderPods(ctx context.Context, podIDs []string) error
+	ReorderPodsForUser(ctx context.Context, userID string, podIDs []string) error
 
 	// Bots
 	CreateBot(ctx context.Context, bot Bot) (Bot, error)
@@ -877,11 +988,14 @@ type Store interface {
 	DeleteOtherAuthSessions(ctx context.Context, user, currentID string) error
 	PruneExpiredAuthSessions(ctx context.Context) (int, error)
 
-	// FIDO2 bootstrap tokens & login credentials
+	// FIDO2 bootstrap/invite tokens & login credentials
 	CreateBootstrapToken(ctx context.Context, t AuthBootstrapToken) (AuthBootstrapToken, error)
 	GetBootstrapTokenByHash(ctx context.Context, tokenHash string) (AuthBootstrapToken, error)
 	ConsumeBootstrapToken(ctx context.Context, tokenHash string, now time.Time) (AuthBootstrapToken, error)
+	ListPendingBootstrapTokens(ctx context.Context, now time.Time) ([]AuthBootstrapToken, error)
+	DeleteBootstrapToken(ctx context.Context, id string) error
 	ListLoginCredentials(ctx context.Context) ([]WebAuthnCredential, error)
+	ListLoginCredentialsForUser(ctx context.Context, user string) ([]WebAuthnCredential, error)
 	CountLoginCredentials(ctx context.Context) (int, error)
 	GetLoginOwnerUser(ctx context.Context) (string, error)
 	SetWebAuthnCredentialCanLogin(ctx context.Context, credID string, canLogin bool) error

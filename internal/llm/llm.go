@@ -25,15 +25,19 @@ type Client struct {
 	defaultMaxTokens int
 	httpc            *http.Client
 
-	mu   sync.Mutex
-	cond *sync.Cond
-	seq  uint64
-	heap jobHeap
-	act  int
+	mu         sync.Mutex
+	cond       *sync.Cond
+	seq        uint64
+	heap       jobHeap
+	act        int
+	vclock     map[model.Priority]uint64
+	userFinish map[model.Priority]map[string]uint64
 }
 
 type job struct {
 	priority model.Priority
+	fairTag  uint64
+	userID   string
 	arrival  uint64
 	canceled bool
 	ctx      context.Context
@@ -67,6 +71,8 @@ func NewClient(baseURL, apiKey, defaultModel string, maxConcurrent, defaultMaxTo
 		maxConcurrent:    maxConcurrent,
 		defaultMaxTokens: defaultMaxTokens,
 		httpc:            &http.Client{},
+		vclock:           map[model.Priority]uint64{},
+		userFinish:       map[model.Priority]map[string]uint64{},
 	}
 	c.cond = sync.NewCond(&c.mu)
 	go c.schedulerLoop()
@@ -78,8 +84,13 @@ var _ model.LLMClient = (*Client)(nil)
 // CompleteStream schedules the request according to priority and streams the
 // completion, calling onDelta for each content/reasoning delta.
 func (c *Client) CompleteStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
+	userID := strings.TrimSpace(req.UserID)
+	if userID == "" {
+		userID = "_default"
+	}
 	j := &job{
 		priority: req.Priority,
+		userID:   userID,
 		req:      req,
 		ctx:      ctx,
 		onDelta:  onDelta,
@@ -89,6 +100,17 @@ func (c *Client) CompleteStream(ctx context.Context, req model.ChatRequest, onDe
 	c.mu.Lock()
 	c.seq++
 	j.arrival = c.seq
+	byUser := c.userFinish[j.priority]
+	if byUser == nil {
+		byUser = map[string]uint64{}
+		c.userFinish[j.priority] = byUser
+	}
+	start := c.vclock[j.priority]
+	if last := byUser[userID]; last > start {
+		start = last
+	}
+	j.fairTag = start
+	byUser[userID] = start + 1
 	heapPush(&c.heap, j)
 	c.mu.Unlock()
 	c.cond.Broadcast()
@@ -127,6 +149,9 @@ func (c *Client) popPendingLocked() *job {
 	for c.heap.Len() > 0 {
 		j := heapPop(&c.heap)
 		if !j.canceled {
+			if j.fairTag > c.vclock[j.priority] {
+				c.vclock[j.priority] = j.fairTag
+			}
 			return j
 		}
 	}
