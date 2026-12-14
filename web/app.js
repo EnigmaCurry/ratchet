@@ -191,6 +191,8 @@ const state = {
   ttsVoices: null, // string[] voice catalog fetched from /api/tts/voices
   previewAvatarHead: "", // transient head shown while the Bot Settings avatar picker is open
   previewAvatarConfig: "", // transient goldeneye config shown while editing Bot Settings
+  speechHistory: new Map(), // botId -> { events, hasMore, loaded, loading, loadingOlder }
+  speechHistoryModalBotId: "", // bot whose Spoken History modal is currently open
 };
 
 // ---- Persisted UI state (localStorage, best-effort) -------------------------
@@ -535,6 +537,12 @@ function fmtDate(iso) {
   const d = new Date(iso);
   if (isNaN(d)) return String(iso);
   return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function fmtFullWhen(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return "";
+  return d.toLocaleString();
 }
 
 // Compact elapsed time for the turn-nav HUD flash ("5m12s ago", "2h04m ago").
@@ -1499,6 +1507,9 @@ function purgeLockedPodClientState(podId) {
     state.pendingAttachments.delete(botId);
     // Never show unread badges for a locked Pod.
     state.unreadCountByBot.delete(botId);
+    // Drop any cached spoken-statement history for this now-locked Pod.
+    state.speechHistory.delete(botId);
+    if (state.speechHistoryModalBotId === botId) closeModal();
   }
 
   // Purge any queued/in-flight spoken summaries for this (now locked) Pod.
@@ -1865,6 +1876,21 @@ function syncAvatarTVMeta() {
   const popped = Boolean(collapsed && avatarTvPopped);
   document.body.classList.toggle("avatar-tv-speaking-pop", popped);
 
+  // Two-line caption: live transcription while speaking, otherwise the most
+  // recently persisted spoken statement for the shown (unlocked) bot.
+  let captionText = "";
+  let captionLive = false;
+  if (sp && !isPreview) {
+    captionLive = true;
+    captionText = String(ttsPlayer.currentSummary || sp.summary || sp.text || "").trim();
+  } else if (!isPreview && botId) {
+    captionLive = false;
+    const bucket = state.speechHistory.get(botId);
+    const latest = bucket && bucket.events.length ? bucket.events[bucket.events.length - 1] : null;
+    captionText = latest ? String(latest.text || "") : "";
+    if (!bucket || !bucket.loaded) ensureSpeechHistoryLoaded(botId);
+  }
+
   tv.syncMeta({
     speaking: Boolean(sp),
     collapsed,
@@ -1879,6 +1905,10 @@ function syncAvatarTVMeta() {
     isPreview,
     jumpable: Boolean(sp && !isPreview && botId && botId !== state.selectedBotId),
     botBusy: Boolean(!sp && sel && !lockedSel && isBotActive(sel)),
+    captionText,
+    captionLive,
+    captionBotId: !isPreview ? botId : "",
+    captionBotLabel: label,
   });
 }
 
@@ -2481,6 +2511,7 @@ function updateTtsSpeakingPill() {
     prevBtn.textContent = isPreviewing ? "■ Stop" : "▶ Preview";
   }
   syncAvatarTVMeta();
+  syncSpeechHistoryModalState();
   const host = $("#tts-speaking-pill");
   if (!host) return;
   if (ttsPlayer.speaking && ttsPlayer.current) {
@@ -2669,7 +2700,7 @@ async function playTtsItem(item) {
   ttsPlayer.abortController = controller;
   let resp;
   try {
-    if (item.kind === "preview" || item.kind === "direct") {
+    if (item.kind === "preview" || item.kind === "direct" || item.kind === "audition") {
       const speakPayload = { text: item.text, voice: item.voice || undefined };
       if (item.skipPronunciations) speakPayload.skip_pronunciations = true;
       resp = await fetch("/api/tts/speak", {
@@ -2725,7 +2756,7 @@ function pruneStaleTtsQueue(opts = {}) {
   const now = Date.now();
   const dropAllAuto = Boolean(opts.dropAllAuto);
   ttsPlayer.queue = ttsPlayer.queue.filter((it) => {
-    if (!it || it.kind === "preview") return true;
+    if (!it || it.kind === "preview" || it.kind === "audition") return true;
     if (dropAllAuto) return false;
     const refTs = it.eventTs || it.enqueuedAt || 0;
     return refTs > 0 && now - refTs <= TTS_LIVE_MAX_AGE_MS;
@@ -2746,7 +2777,7 @@ async function ttsPump() {
       // that accumulated while audio was suspended or the phone was asleep.
       pruneStaleTtsQueue();
       if (!ttsPlayer.queue.length) break;
-      if (ttsPlayer.queue[0] && ttsPlayer.queue[0].kind !== "preview") {
+      if (ttsPlayer.queue[0] && ttsPlayer.queue[0].kind !== "preview" && ttsPlayer.queue[0].kind !== "audition") {
         if (Date.now() - lastClaimedAt < 35) {
           await new Promise((r) => setTimeout(r, 25));
         }
@@ -2871,6 +2902,382 @@ function enqueueTtsCue(bot, payload) {
   }
   ttsPlayer.queue.push(item);
   ttsPump();
+}
+
+// ---------------------------------------------------------------------------
+// Per-bot spoken-statement history (live SSE capture + lazy backend fetch)
+// ---------------------------------------------------------------------------
+
+function getSpeechBucket(botId) {
+  if (!state.speechHistory.has(botId)) {
+    state.speechHistory.set(botId, { events: [], hasMore: false, loaded: false, loading: false, loadingOlder: false });
+  }
+  return state.speechHistory.get(botId);
+}
+
+function speechEntryKey(ev) {
+  if (!ev) return "";
+  return ev.id ? "id:" + ev.id : "tmp:" + (ev.created_at || "") + ":" + (ev.phase || "") + ":" + (ev.text || "");
+}
+
+function normalizeSpeechEntry(ev) {
+  return {
+    id: Number(ev.id) || 0,
+    bot_id: ev.bot_id || "",
+    pod_id: ev.pod_id || "",
+    text: String(ev.text ?? ""),
+    voice: String(ev.voice ?? ""),
+    phase: String(ev.phase ?? ""),
+    seq: Number(ev.seq) || 0,
+    created_at: ev.created_at || new Date().toISOString(),
+  };
+}
+
+function sortSpeechEvents(events) {
+  events.sort((a, b) => {
+    const ai = Number(a.id) > 0 ? Number(a.id) : Infinity;
+    const bi = Number(b.id) > 0 ? Number(b.id) : Infinity;
+    if (ai !== bi) return ai - bi;
+    const at = a.created_at ? Date.parse(String(a.created_at)) : 0;
+    const bt = b.created_at ? Date.parse(String(b.created_at)) : 0;
+    return at - bt;
+  });
+}
+
+function mergeSpeechEvents(botId, incomingEvents) {
+  const bucket = getSpeechBucket(botId);
+  if (!Array.isArray(incomingEvents) || incomingEvents.length === 0) return bucket;
+  for (const inc of incomingEvents) {
+    if (!inc || typeof inc !== "object") continue;
+    const incId = Number(inc.id) || 0;
+    const incText = String(inc.text ?? "");
+    const incPhase = String(inc.phase ?? "");
+    const incTs = inc.created_at ? Date.parse(String(inc.created_at)) : NaN;
+
+    if (incId > 0) {
+      // A server-persisted event: replace an identical already-present id, or
+      // promote a matching live/local entry (id==0) with the same text+phase
+      // recorded within ~15 seconds.
+      const existingIdx = bucket.events.findIndex((e) => Number(e.id) === incId);
+      if (existingIdx >= 0) {
+        bucket.events[existingIdx] = normalizeSpeechEntry(inc);
+        continue;
+      }
+      const localIdx = bucket.events.findIndex((e) => {
+        if (Number(e.id) > 0) return false;
+        if (String(e.phase ?? "") !== incPhase) return false;
+        if (String(e.text ?? "") !== incText) return false;
+        const eTs = e.created_at ? Date.parse(String(e.created_at)) : NaN;
+        if (Number.isFinite(eTs) && Number.isFinite(incTs)) {
+          return Math.abs(incTs - eTs) <= 15000;
+        }
+        return true; // no timestamps: still collapse on exact text+phase match
+      });
+      if (localIdx >= 0) bucket.events.splice(localIdx, 1);
+      bucket.events.push(normalizeSpeechEntry(inc));
+      continue;
+    }
+
+    // Live/local entry: dedupe by created_at + phase + text.
+    const dup = bucket.events.some((e) => {
+      if (String(e.created_at ?? "") !== String(inc.created_at ?? "")) return false;
+      if (String(e.phase ?? "") !== incPhase) return false;
+      return String(e.text ?? "") === incText;
+    });
+    if (!dup) bucket.events.push(normalizeSpeechEntry(inc));
+  }
+  sortSpeechEvents(bucket.events);
+  return bucket;
+}
+
+function recordLiveSpeechEvent(bot, payload) {
+  if (!bot || !payload) return;
+  const text = String(payload.text || "").trim();
+  if (!text) return;
+  const entry = {
+    id: Number(payload.id) || 0,
+    bot_id: bot.id,
+    pod_id: bot.pod_id,
+    text,
+    voice: String(payload.voice || bot.tts_voice || ""),
+    phase: String(payload.phase || ""),
+    seq: Number(payload.seq) || 0,
+    created_at: payload.ts || new Date().toISOString(),
+  };
+  mergeSpeechEvents(bot.id, [entry]);
+  syncAvatarTVMeta();
+  if (state.speechHistoryModalBotId === bot.id) syncSpeechHistoryModalList();
+}
+
+async function loadSpeechHistory(botId, opts = {}) {
+  const { beforeId = 0, limit = 100, force = false } = opts || {};
+  const bot = findBot(botId);
+  if (!bot) return false;
+  const pod = findPodForBot(botId);
+  if (pod && isPodLocked(pod)) return false;
+  const bucket = getSpeechBucket(botId);
+  if (bucket.loading || bucket.loadingOlder) return false;
+  if (!force && beforeId === 0 && bucket.loaded) return true;
+  if (beforeId > 0) bucket.loadingOlder = true;
+  else bucket.loading = true;
+  try {
+    const oldestBefore = bucket.events.length ? Number(bucket.events[0].id) || 0 : 0;
+    const qs = `limit=${limit}${beforeId > 0 ? `&before_id=${beforeId}` : ""}`;
+    const res = await api(`/api/bots/${encodeURIComponent(botId)}/speech?${qs}`);
+    const returned = res && Array.isArray(res.events) ? res.events : [];
+    const firstReturned = returned.length ? Number(returned[0].id) || 0 : 0;
+    if (returned.length) mergeSpeechEvents(botId, returned);
+    if (beforeId > 0 || !bucket.loaded) {
+      bucket.hasMore = Boolean(res && res.has_more);
+    } else if (!(oldestBefore > 0 && firstReturned > 0 && oldestBefore < firstReturned)) {
+      bucket.hasMore = Boolean(res && res.has_more);
+    }
+    bucket.loaded = true;
+  } catch (e) {
+    // A locked Pod 423s; drop any plaintext we might hold for it.
+    if (e && e.status === 423) {
+      state.speechHistory.delete(botId);
+      if (state.speechHistoryModalBotId === botId) closeModal();
+    }
+    return false;
+  } finally {
+    bucket.loading = false;
+    bucket.loadingOlder = false;
+  }
+  syncAvatarTVMeta();
+  if (state.speechHistoryModalBotId === botId) {
+    syncSpeechHistoryModalList({ preserveScroll: beforeId > 0 });
+  }
+  return true;
+}
+
+function ensureSpeechHistoryLoaded(botId) {
+  if (!botId) return;
+  const bot = findBot(botId);
+  if (!bot) return;
+  const pod = findPodForBot(botId);
+  if (pod && isPodLocked(pod)) return;
+  const bucket = getSpeechBucket(botId);
+  if (bucket.loaded || bucket.loading || bucket.loadingOlder) return;
+  void loadSpeechHistory(botId);
+}
+
+async function loadOlderSpeechHistory(botId) {
+  const bucket = getSpeechBucket(botId);
+  if (!bucket.hasMore || bucket.loadingOlder || bucket.loading) return;
+  const oldest = bucket.events[0];
+  const beforeId = oldest && Number(oldest.id) > 0 ? Number(oldest.id) : 0;
+  if (!beforeId) return;
+  const promise = loadSpeechHistory(botId, { beforeId, limit: 100 });
+  syncSpeechHistoryModalList({ preserveScroll: true }); // reflect "Loading older…" without jumping
+  await promise;
+}
+
+function renderSpeechLogRowHTML(botId, ev) {
+  const key = speechEntryKey(ev);
+  const isPlaying = Boolean(
+    ttsPlayer.speaking &&
+      ttsPlayer.current &&
+      ttsPlayer.current.kind === "audition" &&
+      ttsPlayer.current.speechKey === key
+  );
+  const fullTime = fmtFullWhen(ev.created_at);
+  const shortTime = fmtShortWhen(ev.created_at);
+  const voice = String(ev.voice || "");
+  return `
+    <button type="button" class="speech-log-row ${isPlaying ? "is-playing" : ""}" data-action="audition-speech" data-bot-id="${escAttr(botId)}" data-speech-key="${escAttr(key)}" title="${escAttr(fullTime)}">
+      <span class="speech-log-play" aria-hidden="true">${isPlaying ? "■" : "▶"}</span>
+      <span class="speech-log-meta">
+        <span class="speech-log-time" title="${escAttr(fullTime)}">${esc(shortTime)}</span>
+        ${voice ? `<span class="speech-log-voice">${esc(voice)}</span>` : ""}
+      </span>
+      <span class="speech-log-text">${esc(ev.text)}</span>
+    </button>`;
+}
+
+function renderSpeechLogListHTML(botId, bucket) {
+  if (!bucket.loaded && bucket.loading && bucket.events.length === 0) {
+    return `<div class="speech-log-empty">Loading spoken history…</div>`;
+  }
+  if (bucket.events.length === 0) {
+    return `<div class="speech-log-empty">No spoken statements yet.</div>`;
+  }
+  const parts = [];
+  if (bucket.hasMore) {
+    parts.push(
+      bucket.loadingOlder
+        ? `<div class="speech-log-older-loading">Loading older…</div>`
+        : `<button type="button" class="speech-log-older" data-action="load-older-speech" data-bot-id="${escAttr(botId)}">Load older statements</button>`
+    );
+  }
+  for (const ev of bucket.events) parts.push(renderSpeechLogRowHTML(botId, ev));
+  return parts.join("");
+}
+
+function updateSpeechLogToolbar(botId, modal) {
+  const bucket = getSpeechBucket(botId);
+  const countEl = modal.querySelector("#speech-log-count");
+  const stopBtn = modal.querySelector(".speech-log-stop");
+  if (countEl) countEl.textContent = `${bucket.events.length} statement${bucket.events.length === 1 ? "" : "s"}`;
+  if (stopBtn) {
+    const speaking = Boolean(ttsPlayer.speaking && ttsPlayer.current);
+    stopBtn.hidden = !speaking;
+    stopBtn.disabled = !speaking;
+  }
+}
+
+function syncSpeechHistoryModalList(opts = {}) {
+  const botId = state.speechHistoryModalBotId;
+  if (!botId) return;
+  const modal = document.querySelector(".speech-log-modal");
+  if (!modal) return;
+  const body = modal.querySelector(".modal-body");
+  const listEl = modal.querySelector("#speech-log-list");
+  const bucket = getSpeechBucket(botId);
+  const prevScrollHeight = body ? body.scrollHeight : 0;
+  const prevScrollTop = body ? body.scrollTop : 0;
+  const wasNearBottom = body ? prevScrollHeight - prevScrollTop - body.clientHeight < 96 : false;
+  if (listEl) listEl.innerHTML = renderSpeechLogListHTML(botId, bucket);
+  updateSpeechLogToolbar(botId, modal);
+  if (body) {
+    if (opts.preserveScroll) {
+      body.scrollTop = prevScrollTop + (body.scrollHeight - prevScrollHeight);
+    } else if (opts.scrollToBottom || wasNearBottom) {
+      body.scrollTop = body.scrollHeight;
+    }
+  }
+}
+
+function syncSpeechHistoryModalState() {
+  const botId = state.speechHistoryModalBotId;
+  if (!botId) return;
+  const modal = document.querySelector(".speech-log-modal");
+  if (!modal) return;
+  const playingKey =
+    ttsPlayer.speaking && ttsPlayer.current && ttsPlayer.current.kind === "audition"
+      ? ttsPlayer.current.speechKey || ""
+      : "";
+  modal.querySelectorAll(".speech-log-row").forEach((row) => {
+    const active = Boolean(playingKey && row.dataset.speechKey === playingKey);
+    row.classList.toggle("is-playing", active);
+    const play = row.querySelector(".speech-log-play");
+    if (play) play.textContent = active ? "■" : "▶";
+  });
+  updateSpeechLogToolbar(botId, modal);
+}
+
+function openSpeechHistoryModal(botId) {
+  const bot = findBot(botId);
+  if (!bot) return;
+  const pod = findPodForBot(botId);
+  if (pod && isPodLocked(pod)) {
+    toast("Pod is locked", "error");
+    return;
+  }
+  const bucket = getSpeechBucket(bot.id);
+  const hint = ttsServerEnabled()
+    ? "Click any statement to audition it again."
+    : "TTS is not configured on this server.";
+  const bodyHTML = `
+    <div class="speech-log-toolbar">
+      <div class="speech-log-hint">${esc(hint)}</div>
+      <div class="speech-log-toolbar-right">
+        <span class="speech-log-count" id="speech-log-count"></span>
+        <button type="button" class="speech-log-stop" data-action="tts-stop" hidden>■ Stop</button>
+      </div>
+    </div>
+    <div id="speech-log-list"></div>`;
+  openModal(`Spoken History · ${bot.display_name || bot.name}`, bodyHTML, {
+    wide: true,
+    className: "speech-log-modal",
+    onMount(root, modal) {
+      state.speechHistoryModalBotId = bot.id;
+      // Kick off a forced refresh after mounting so any loading state renders cleanly.
+      void loadSpeechHistory(bot.id, { force: true });
+      const body = modal.querySelector(".modal-body");
+      const listEl = modal.querySelector("#speech-log-list");
+      if (listEl) listEl.innerHTML = renderSpeechLogListHTML(bot.id, bucket);
+      updateSpeechLogToolbar(bot.id, modal);
+      if (body) {
+        body.scrollTop = body.scrollHeight;
+        requestAnimationFrame(() => {
+          if (state.speechHistoryModalBotId === bot.id) body.scrollTop = body.scrollHeight;
+        });
+        body.addEventListener("scroll", () => {
+          if (body.scrollTop < 72) {
+            const b = getSpeechBucket(bot.id);
+            if (b.hasMore && !b.loadingOlder && !b.loading) void loadOlderSpeechHistory(bot.id);
+          }
+        });
+      }
+    },
+  });
+}
+
+function auditionSpeechFromEl(el) {
+  const botId = el.dataset.botId;
+  const speechKey = el.dataset.speechKey;
+  const bot = findBot(botId);
+  if (!bot || !speechKey) return;
+  const bucket = getSpeechBucket(botId);
+  const entry = bucket.events.find((e) => speechEntryKey(e) === speechKey);
+  if (!entry) return;
+  if (!ttsServerEnabled()) {
+    toast("Text-to-speech is not configured on this server", "error");
+    return;
+  }
+  if (
+    ttsPlayer.speaking &&
+    ttsPlayer.current &&
+    ttsPlayer.current.kind === "audition" &&
+    ttsPlayer.current.speechKey === speechKey
+  ) {
+    stopTtsPlayback({ clearQueue: true });
+    return;
+  }
+  auditionSpeechEntry(bot, entry, speechKey);
+}
+
+function auditionSpeechEntry(bot, entry, speechKey) {
+  claimPrimaryAudioTab("audition");
+  stopTtsPlayback({ clearQueue: true });
+  const voice =
+    entry.voice && entry.voice !== "default"
+      ? entry.voice
+      : bot.tts_voice && bot.tts_voice !== "default"
+        ? bot.tts_voice
+        : "";
+  const item = {
+    kind: "audition",
+    speechKey,
+    botId: bot.id,
+    podId: bot.pod_id,
+    botName: bot.display_name || bot.name,
+    label: bot.display_name || bot.name,
+    seq: entry.seq || 0,
+    phase: entry.phase || "",
+    voice,
+    text: entry.text,
+    summary: entry.text,
+    headId: normalizeAvatarHead(bot.avatar_head),
+    avatarConfig: bot.avatar_config || "",
+  };
+  if (useTwaNativeTts() && sendTwaNativeTts(item)) return;
+  unlockTtsAudioContext();
+  ttsPlayer.queue = [item];
+  ttsPump();
+}
+
+function purgeSpeechHistoryForPod(podId) {
+  const pod = state.pods.find((p) => p.id === podId);
+  const bots = (pod && pod.bots) || [];
+  for (const bot of bots) {
+    state.speechHistory.delete(bot.id);
+    if (state.speechHistoryModalBotId === bot.id) {
+      state.speechHistoryModalBotId = "";
+      closeModal();
+    }
+  }
 }
 
 function playTtsCustomText(text, voice, opts = {}) {
@@ -5251,6 +5658,7 @@ function handleTwaNativeTtsState(msg) {
     const cached = (botId && twaNativeMetaByBot.get(botId)) || twaNativeLastMeta;
     const item = {
       kind: (cached && cached.kind) || "direct",
+      speechKey: (cached && cached.speechKey) || "",
       botId: (bot && bot.id) || botId || (cached && cached.botId) || "",
       podId: (bot && bot.pod_id) || (cached && cached.podId) || "",
       botName: (bot && (bot.display_name || bot.name)) || (cached && cached.botName) || "Ratchet",
@@ -7270,6 +7678,7 @@ function isFormOrInteractiveElement(el) {
 
 function openModal(title, bodyHTML, opts = {}) {
   stopPodTopPolling();
+  state.speechHistoryModalBotId = "";
   if (isNarrowWorkspace()) pushMobileBackLayer("modal");
   const root = $("#modal-root");
   root.innerHTML = `
@@ -7288,6 +7697,7 @@ function openModal(title, bodyHTML, opts = {}) {
 
 function closeModal(opts = {}) {
   stopPodTopPolling();
+  state.speechHistoryModalBotId = "";
   if (state.previewAvatarHead || state.previewAvatarConfig) {
     state.previewAvatarHead = "";
     state.previewAvatarConfig = "";
@@ -10349,6 +10759,7 @@ function applyUnlockedPodState(podId, res) {
         renderHeader();
         renderMain();
         loadThread(pick.id, { scroll: "bottom" });
+        ensureSpeechHistoryLoaded(pick.id);
         const ws = getWsState(podId);
         ws.locked = false;
         ws.rootError = "";
@@ -11949,6 +12360,7 @@ function selectBot(botId) {
   renderMain({ scroll: "bottom" });
   const thread = getThread(botId);
   if (!thread.loaded) loadThread(botId, { scroll: "bottom" });
+  ensureSpeechHistoryLoaded(botId);
   sendPresence();
 }
 
@@ -12091,6 +12503,7 @@ async function deletePod(id) {
       closeModal();
       state.closedPods.delete(id);
       forgetPodUnread(pod);
+      purgeSpeechHistoryForPod(id);
       persistClosedPods();
       await refreshPods();
     } catch (e) {
@@ -12106,6 +12519,7 @@ async function deletePod(id) {
     closeModal();
     state.closedPods.delete(id);
     forgetPodUnread(pod);
+    purgeSpeechHistoryForPod(id);
     persistClosedPods();
     await refreshPods();
   } catch (e) {
@@ -12172,6 +12586,8 @@ async function deleteBot(id) {
     state.threads.delete(id);
     state.lastReadSeqByBot.delete(id);
     state.unreadCountByBot.delete(id);
+    state.speechHistory.delete(id);
+    if (state.speechHistoryModalBotId === id) closeModal();
     persistLastReadSeqByBot();
     persistUnreadCountByBot();
     syncUnreadDocumentTitle();
@@ -17051,10 +17467,15 @@ function handleBotsReordered(ev) {
 
 function handleTtsSpeakEvent(ev) {
   if (!ev || !ev.bot_id) return;
-  if (!ttsServerEnabled() || ssePodLocked(ev)) return;
+  if (ssePodLocked(ev)) return;
   const bot = findBot(ev.bot_id);
-  if (!bot || !bot.tts_enabled) return;
-  enqueueTtsCue(bot, ev.payload || {});
+  if (!bot) return;
+  const payload = ev.payload || {};
+  // Record every unlocked tts_speak event into the per-bot spoken history,
+  // regardless of the bot's tts_enabled toggle (which only gates playback).
+  if (String(payload.text || "").trim()) recordLiveSpeechEvent(bot, payload);
+  if (!ttsServerEnabled() || !bot.tts_enabled) return;
+  enqueueTtsCue(bot, payload);
 }
 
 function handleMessageCreated(ev) {
@@ -17254,6 +17675,8 @@ function handleBotDeleted(ev) {
   if (pod && Array.isArray(pod.bots)) pod.bots = pod.bots.filter((b) => b.id !== botId);
   state.threads.delete(botId);
   state.lastReadSeqByBot.delete(botId);
+  state.speechHistory.delete(botId);
+  if (state.speechHistoryModalBotId === botId) closeModal();
   persistLastReadSeqByBot();
   if (state.composerDrafts.has(botId)) {
     state.composerDrafts.delete(botId);
@@ -18262,6 +18685,19 @@ document.addEventListener("click", (e) => {
     }
     case "tts-stop":
       stopTtsPlayback();
+      break;
+    case "open-speech-history": {
+      const botId = el.dataset.botId || state.selectedBotId || "";
+      if (botId) openSpeechHistoryModal(botId);
+      break;
+    }
+    case "load-older-speech": {
+      const botId = el.dataset.botId || state.speechHistoryModalBotId;
+      if (botId) void loadOlderSpeechHistory(botId);
+      break;
+    }
+    case "audition-speech":
+      auditionSpeechFromEl(el);
       break;
     case "voice-cancel":
       finishVoice(false);

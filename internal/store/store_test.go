@@ -2186,3 +2186,181 @@ func TestArchivedBotStoreBehavior(t *testing.T) {
 		t.Fatalf("active bot survived pod delete: %v", err)
 	}
 }
+
+func TestSpeechEventsStore(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	pod := mustCreatePod(t, s, "speech")
+	bot := mustCreateBot(t, s, pod.ID, "speaker")
+
+	// Append three events; IDs are assigned in insertion order (1,2,3).
+	ev1, err := s.AppendSpeechEvent(ctx, model.SpeechEvent{BotID: bot.ID, PodID: pod.ID, Text: "first", Voice: "Harper", Phase: "opening", Seq: 1})
+	if err != nil {
+		t.Fatalf("AppendSpeechEvent 1: %v", err)
+	}
+	ev2, err := s.AppendSpeechEvent(ctx, model.SpeechEvent{BotID: bot.ID, PodID: pod.ID, Text: "second", Voice: "Harper", Phase: "followup", Seq: 2})
+	if err != nil {
+		t.Fatalf("AppendSpeechEvent 2: %v", err)
+	}
+	ev3, err := s.AppendSpeechEvent(ctx, model.SpeechEvent{BotID: bot.ID, PodID: pod.ID, Text: "third", Voice: "Zoey", Phase: "fallback", Seq: 3})
+	if err != nil {
+		t.Fatalf("AppendSpeechEvent 3: %v", err)
+	}
+	if ev1.ID == 0 || ev2.ID == 0 || ev3.ID == 0 || !(ev1.ID < ev2.ID && ev2.ID < ev3.ID) {
+		t.Fatalf("expected ascending non-zero IDs, got %d %d %d", ev1.ID, ev2.ID, ev3.ID)
+	}
+
+	// Ascending order (oldest -> newest).
+	all, err := s.ListSpeechEvents(ctx, bot.ID, 0, 100)
+	if err != nil {
+		t.Fatalf("ListSpeechEvents: %v", err)
+	}
+	if len(all) != 3 || all[0].Text != "first" || all[1].Text != "second" || all[2].Text != "third" {
+		t.Fatalf("ListSpeechEvents order = %+v", all)
+	}
+
+	// limit returns the newest N in ascending order.
+	recent, err := s.ListSpeechEvents(ctx, bot.ID, 0, 2)
+	if err != nil || len(recent) != 2 || recent[0].Text != "second" || recent[1].Text != "third" {
+		t.Fatalf("ListSpeechEvents limit = %+v, %v", recent, err)
+	}
+
+	// beforeID returns strictly older events in ascending order.
+	older, err := s.ListSpeechEvents(ctx, bot.ID, ev3.ID, 10)
+	if err != nil || len(older) != 2 || older[0].Text != "first" || older[1].Text != "second" {
+		t.Fatalf("ListSpeechEvents beforeID = %+v, %v", older, err)
+	}
+	oldest, err := s.ListSpeechEvents(ctx, bot.ID, ev2.ID, 10)
+	if err != nil || len(oldest) != 1 || oldest[0].Text != "first" {
+		t.Fatalf("ListSpeechEvents beforeID ev2 = %+v, %v", oldest, err)
+	}
+
+	// limit <= 0 returns an empty non-nil slice.
+	empty, err := s.ListSpeechEvents(ctx, bot.ID, 0, 0)
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("ListSpeechEvents limit 0 = %v, %v", empty, err)
+	}
+
+	// Deleting the bot cascades to speech_events.
+	if err := s.DeleteBot(ctx, bot.ID); err != nil {
+		t.Fatalf("DeleteBot: %v", err)
+	}
+	afterDelete, err := s.ListSpeechEvents(ctx, bot.ID, 0, 100)
+	if err != nil || len(afterDelete) != 0 {
+		t.Fatalf("ListSpeechEvents after bot delete = %+v, %v", afterDelete, err)
+	}
+}
+
+func TestSpeechEventsEncryptedSealingAndLock(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ratchet.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	vt := vault.New()
+	dek, _ := vault.GenerateDEK()
+	pod, err := s.CreatePod(ctx, model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, EncryptedDEK: "sealed-dek", AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("create encrypted pod: %v", err)
+	}
+	vt.UnlockPodWithDEK(pod, dek)
+	s.SetKeyring(vt)
+	bot, err := s.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "agent", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("create bot: %v", err)
+	}
+
+	secret := "spoken-secret-xyz"
+	ev, err := s.AppendSpeechEvent(ctx, model.SpeechEvent{BotID: bot.ID, PodID: pod.ID, Text: secret, Voice: "Harper", Phase: "opening", Seq: 1})
+	if err != nil {
+		t.Fatalf("AppendSpeechEvent: %v", err)
+	}
+	if ev.Text != secret || ev.ID == 0 {
+		t.Fatalf("AppendSpeechEvent returned non-plaintext/zero id: %+v", ev)
+	}
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	defer raw.Close()
+	var stored string
+	if err := raw.QueryRow(`SELECT text FROM speech_events WHERE id = ?`, ev.ID).Scan(&stored); err != nil {
+		t.Fatalf("raw speech_events.text: %v", err)
+	}
+	if !vault.IsEncryptedPodText(stored) || strings.Contains(stored, secret) {
+		t.Fatalf("speech_events.text not sealed: %q", stored)
+	}
+
+	evs, err := s.ListSpeechEvents(ctx, bot.ID, 0, 100)
+	if err != nil || len(evs) != 1 || evs[0].Text != secret {
+		t.Fatalf("ListSpeechEvents = %+v, %v", evs, err)
+	}
+
+	vt.LockPod(pod.ID)
+	if _, err := s.AppendSpeechEvent(ctx, model.SpeechEvent{BotID: bot.ID, PodID: pod.ID, Text: "locked"}); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("AppendSpeechEvent locked = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.ListSpeechEvents(ctx, bot.ID, 0, 100); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("ListSpeechEvents locked = %v, want ErrPodLocked", err)
+	}
+}
+
+func TestMigrateLegacyPlaintextSpeechEvents(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ratchet.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	pod, err := s.CreatePod(ctx, model.Pod{Slug: "legacy-secret", Encrypted: true, AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("create pod: %v", err)
+	}
+	bot, err := s.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "agent", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("create bot: %v", err)
+	}
+
+	// Insert legacy plaintext speech rows directly, bypassing the write path.
+	if _, err := s.db.Exec(
+		`INSERT INTO speech_events (bot_id, pod_id, text, voice, phase, seq, created_at) VALUES (?,?,?,?,?,?,?)`,
+		bot.ID, pod.ID, "legacy speech", "Harper", "opening", 7, toNanos(nowUTC())); err != nil {
+		t.Fatalf("insert legacy speech: %v", err)
+	}
+
+	dek, _ := vault.GenerateDEK()
+	vt := vault.New()
+	vt.UnlockPodWithDEK(pod, dek)
+	s.SetKeyring(vt)
+
+	if err := s.MigrateEncryptedPod(ctx, pod.ID); err != nil {
+		t.Fatalf("MigrateEncryptedPod: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	defer raw.Close()
+	var stored string
+	if err := raw.QueryRow(`SELECT text FROM speech_events`).Scan(&stored); err != nil {
+		t.Fatalf("raw speech_events.text: %v", err)
+	}
+	if !vault.IsEncryptedPodText(stored) {
+		t.Fatalf("speech_events.text not sealed after migrate: %q", stored)
+	}
+
+	evs, err := s.ListSpeechEvents(ctx, bot.ID, 0, 100)
+	if err != nil || len(evs) != 1 || evs[0].Text != "legacy speech" {
+		t.Fatalf("ListSpeechEvents after migrate = %+v, %v", evs, err)
+	}
+}

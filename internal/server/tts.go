@@ -338,6 +338,37 @@ func (s *Server) handleTTSSpeak(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handleListBotSpeech(w http.ResponseWriter, r *http.Request) {
+	bot, _, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	var beforeID int64
+	if v := r.URL.Query().Get("before_id"); v != "" {
+		beforeID, _ = strconv.ParseInt(v, 10, 64)
+	}
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	events, err := s.deps.Store.ListSpeechEvents(r.Context(), bot.ID, beforeID, limit+1)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	hasMore := false
+	if len(events) > limit {
+		hasMore = true
+		events = events[1:]
+	}
+	if events == nil {
+		events = []model.SpeechEvent{}
+	}
+	writeJSON(w, http.StatusOK, model.SpeechHistoryResponse{Events: events, HasMore: hasMore})
+}
+
 func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 	if s.deps.TTS == nil || !s.deps.TTS.Enabled() {
 		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL)")

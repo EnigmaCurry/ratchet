@@ -180,6 +180,9 @@ func (s *SQLiteStore) MigrateEncryptedPod(ctx context.Context, podID string) err
 	if err := s.migrateSchedules(ctx, podID, dek); err != nil {
 		return err
 	}
+	if err := s.migrateSpeechEvents(ctx, podID, dek); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -471,6 +474,53 @@ func (s *SQLiteStore) migrateSchedules(ctx context.Context, podID string, dek []
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE schedules SET prompt = ? WHERE id = ?`, prompt, r.id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) migrateSpeechEvents(ctx context.Context, podID string, dek []byte) error {
+	type row struct {
+		id   int64
+		text string
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, text FROM speech_events
+		 WHERE pod_id = ? AND text NOT LIKE ?`,
+		podID, "enc:v1:%")
+	if err != nil {
+		return err
+	}
+	var pending []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.text); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, r := range pending {
+		text := r.text
+		if !vault.IsEncryptedPodText(text) && text != "" {
+			if text, err = vault.SealPodText(dek, podID, "speech_events.text", text); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE speech_events SET text = ? WHERE id = ?`, text, r.id); err != nil {
 			return err
 		}
 	}

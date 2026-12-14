@@ -2421,6 +2421,8 @@ let barEl = null;
 let stopEl = null;
 let liveEl = null;
 let queueEl = null;
+let captionEl = null;
+let captionTextEl = null;
 let renderer = null;
 
 let rafId = null;
@@ -3072,7 +3074,11 @@ function mount(container) {
         <span class="avatar-tv-name">STANDBY</span>
         <button type="button" class="avatar-tv-stop" data-action="tts-stop" title="Stop speech" aria-label="Stop speech" hidden>■</button>
       </div>
-    </div>`;
+    </div>
+    <button type="button" class="avatar-tv-caption" id="avatar-tv-caption" data-action="open-speech-history" hidden>
+      <span class="avatar-tv-caption-live-dot" aria-hidden="true"></span>
+      <span class="avatar-tv-caption-text"></span>
+    </button>`;
   tvEl = container.querySelector(".avatar-tv");
   screenEl = container.querySelector(".avatar-tv-screen");
   nameEl = container.querySelector(".avatar-tv-name");
@@ -3080,6 +3086,8 @@ function mount(container) {
   stopEl = container.querySelector(".avatar-tv-stop");
   liveEl = container.querySelector(".avatar-tv-live");
   queueEl = container.querySelector(".avatar-tv-queue");
+  captionEl = container.querySelector(".avatar-tv-caption");
+  captionTextEl = container.querySelector(".avatar-tv-caption-text");
 
   const initOwnPlate = avatarHeadHasOwnNameplate(currentHeadId);
   tvEl.classList.toggle("has-own-nameplate", initOwnPlate);
@@ -3219,6 +3227,40 @@ function syncMeta(meta) {
   liveEl.hidden = !speaking || isMini;
   queueEl.hidden = queueDepth <= 0;
   queueEl.textContent = queueDepth > 0 ? "+" + queueDepth : "";
+
+  // Two-line live transcription caption directly beneath the TV set. Shown
+  // only when the sidebar is maximized; the live dot pulses only while speech
+  // is actively playing.
+  const showCaption = !collapsed;
+  const captionText = String(meta.captionText || "").trim();
+  const captionLive = Boolean(meta.captionLive && captionText);
+  const captionBotId = meta.captionBotId || "";
+  if (captionEl && captionTextEl) {
+    captionEl.hidden = !showCaption;
+    captionEl.classList.toggle("is-speaking", captionLive);
+    captionEl.classList.toggle("is-empty", !captionText);
+    captionEl.dataset.botId = captionBotId;
+    captionEl.disabled = !captionBotId;
+    if (captionText) {
+      captionTextEl.textContent = captionText;
+    } else if (captionBotId) {
+      captionTextEl.textContent = "No spoken statements yet";
+    } else {
+      captionTextEl.textContent = "Standby";
+    }
+    if (captionText && captionBotId) {
+      const tip = `${captionText} — Click to view spoken history`;
+      captionEl.title = tip;
+      captionEl.setAttribute("aria-label", tip);
+    } else if (captionBotId) {
+      const tip = "No spoken statements yet — Click to view spoken history";
+      captionEl.title = tip;
+      captionEl.setAttribute("aria-label", tip);
+    } else {
+      captionEl.title = "";
+      captionEl.removeAttribute("aria-label");
+    }
+  }
 }
 
 function setVisible(v) {
@@ -3244,6 +3286,8 @@ function destroy() {
   if (renderer && typeof renderer.dispose === "function") renderer.dispose();
   renderer = null;
   if (tvEl && tvEl.parentNode) tvEl.parentNode.innerHTML = "";
+  captionEl = null;
+  captionTextEl = null;
   mounted = false;
 }
 

@@ -386,6 +386,12 @@ func (f *fakeStore) ListMessagesRange(ctx context.Context, botID string, startSe
 func (f *fakeStore) SearchMessagesFTS(ctx context.Context, botID, query string, limit int) ([]model.Message, error) {
 	return nil, nil
 }
+func (f *fakeStore) AppendSpeechEvent(ctx context.Context, ev model.SpeechEvent) (model.SpeechEvent, error) {
+	return ev, nil
+}
+func (f *fakeStore) ListSpeechEvents(ctx context.Context, botID string, beforeID int64, limit int) ([]model.SpeechEvent, error) {
+	return nil, nil
+}
 
 func (f *fakeStore) CreateCheckpoint(ctx context.Context, cp model.Checkpoint) (model.Checkpoint, error) {
 	return cp, nil

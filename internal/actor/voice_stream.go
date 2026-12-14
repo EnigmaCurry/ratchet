@@ -2,6 +2,7 @@ package actor
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 	"time"
@@ -104,6 +105,46 @@ func (e *Engine) spawnFallbackTTSSummary(pod model.Pod, bot model.Bot, savedAsst
 	}()
 }
 
+// emitTTSSpeak persists a spoken statement to speech history (best-effort) and
+// publishes the corresponding tts_speak SSE event with the persisted row ID.
+func (e *Engine) emitTTSSpeak(ctx context.Context, pod model.Pod, bot model.Bot, text, voice, phase string, seq int64) {
+	now := time.Now().UTC()
+	var id int64
+	ts := now
+	if e.deps.Store != nil {
+		saved, err := e.deps.Store.AppendSpeechEvent(ctx, model.SpeechEvent{
+			BotID:     bot.ID,
+			PodID:     pod.ID,
+			Text:      text,
+			Voice:     voice,
+			Phase:     phase,
+			Seq:       seq,
+			CreatedAt: now,
+		})
+		if err == nil {
+			id = saved.ID
+			ts = saved.CreatedAt
+		} else if ctx.Err() != nil || errors.Is(err, model.ErrPodLocked) {
+			return
+		} else {
+			e.recordLog("error", "tts", pod, bot, "Failed to persist speech event", err.Error())
+		}
+	}
+	e.publish(model.SSEEvent{
+		Type:  "tts_speak",
+		PodID: pod.ID,
+		BotID: bot.ID,
+		Payload: model.TTSSpeakPayload{
+			ID:    id,
+			Text:  text,
+			Voice: voice,
+			Phase: phase,
+			Seq:   seq,
+			TS:    ts.Format(time.RFC3339),
+		},
+	})
+}
+
 // emitFallbackTTSSummary publishes a synthesized spoken summary for a final
 // answer that omitted <voice> entirely.
 func (e *Engine) emitFallbackTTSSummary(ctx context.Context, pod model.Pod, bot model.Bot, savedAsst model.Message) {
@@ -119,18 +160,7 @@ func (e *Engine) emitFallbackTTSSummary(ctx context.Context, pod model.Pod, bot 
 	if e.isPodLocked(pod) || ctx.Err() != nil {
 		return
 	}
-	e.publish(model.SSEEvent{
-		Type:  "tts_speak",
-		PodID: pod.ID,
-		BotID: bot.ID,
-		Payload: model.TTSSpeakPayload{
-			Text:  summary,
-			Voice: e.ttsVoiceFor(bot),
-			Phase: "fallback",
-			Seq:   savedAsst.Seq,
-			TS:    time.Now().UTC().Format(time.RFC3339),
-		},
-	})
+	e.emitTTSSpeak(ctx, pod, bot, summary, e.ttsVoiceFor(bot), "fallback", savedAsst.Seq)
 }
 
 // summarizeForFallbackSpeech asks the LLM for a 1–2 sentence plain-spoken
