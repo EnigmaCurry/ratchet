@@ -3005,16 +3005,27 @@ func TestEncryptedPodMountUsesRootAndForceOwner1000(t *testing.T) {
 	if !strings.Contains(mountExec.Cmd[2], "-allow_other") {
 		t.Errorf("mount script missing -allow_other: %q", mountExec.Cmd[2])
 	}
-	if !strings.Contains(mountExec.Cmd[2], "-force_owner 1000:1000") {
-		t.Errorf("mount script missing -force_owner 1000:1000: %q", mountExec.Cmd[2])
-	}
-	// gocryptfs creates ciphertext with the caller's credentials, so the
-	// ciphertext dir must belong to the sandbox user, before the mount.
+	// gocryptfs itself runs as the sandbox user: as root it switches to each
+	// caller's credentials per operation, which fails with EPERM under
+	// concurrent load. The key goes in on stdin, which uid 1000 cannot reopen
+	// as /dev/stdin.
 	script := mountExec.Cmd[2]
+	if !strings.Contains(script, "setpriv --reuid=1000 --regid=1000 --clear-groups") ||
+		!strings.Contains(script, "asuser gocryptfs -q -allow_other") ||
+		!strings.Contains(script, "asuser gocryptfs -init") {
+		t.Errorf("mount script must run gocryptfs (init and mount) as 1000:1000: %q", script)
+	}
+	if strings.Contains(script, "-force_owner") || strings.Contains(script, "-passfile /dev/stdin") {
+		t.Errorf("mount script still uses root-mode gocryptfs options: %q", script)
+	}
+	// The ciphertext dir and mountpoint must belong to the sandbox user before the mount.
 	chownAt := strings.Index(script, "chown -h 1000:1000 /var/lib/ratchet-cipher")
 	mountAt := strings.Index(script, "gocryptfs -q -allow_other")
 	if chownAt < 0 || mountAt < 0 || chownAt > mountAt {
 		t.Errorf("mount script must chown /var/lib/ratchet-cipher to 1000:1000 before mounting: %q", script)
+	}
+	if at := strings.Index(script, "chown -h 1000:1000 /workspace"); at < 0 || at > mountAt {
+		t.Errorf("mount script must chown the /workspace mountpoint to 1000:1000 before mounting: %q", script)
 	}
 
 	// A bot/file exec after the mount must be unprivileged.

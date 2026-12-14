@@ -511,19 +511,28 @@ if [ -z "$key" ]; then
   echo "empty volume encryption key" >&2
   exit 1
 fi
-if [ ! -f /var/lib/ratchet-cipher/gocryptfs.conf ]; then
-  printf '%s\n' "$key" | gocryptfs -init -q -scryptn 10 -passfile /dev/stdin /var/lib/ratchet-cipher
-fi
-# gocryptfs (running as root with -allow_other) creates ciphertext files with
-# the calling user's credentials, so the unprivileged 1000:1000 sandbox user
-# must own the ciphertext directory or every create in /workspace fails with
-# EACCES. -force_owner only changes what stat() shows. Fix a root-owned volume
-# once (fresh, or created before this fix); later boots skip it in one stat.
+# gocryptfs runs as the unprivileged 1000:1000 sandbox user, not root. As root
+# with -allow_other it switches to each caller's credentials per operation,
+# and under concurrent load (uv, pip, cargo) creates and mkdirs then fail at
+# random with EPERM. As the owner of the files it needs no switching. The
+# ciphertext directory and the mountpoint must belong to 1000:1000; fix a
+# volume made by an older root-run gocryptfs once (later boots skip it in one
+# stat), and always re-own the two files gocryptfs -init creates. The key goes
+# in on stdin (gocryptfs reads a non-terminal stdin): uid 1000 cannot reopen
+# root's pipe through /dev/stdin.
 if [ "$(stat -c '%u:%g' /var/lib/ratchet-cipher)" != "1000:1000" ]; then
   chown -hR --from=0:0 1000:1000 /var/lib/ratchet-cipher
   chown -h 1000:1000 /var/lib/ratchet-cipher
 fi
-printf '%s\n' "$key" | gocryptfs -q -allow_other -force_owner 1000:1000 -noprealloc -passfile /dev/stdin /var/lib/ratchet-cipher /workspace
+chown -h 1000:1000 /workspace
+asuser() { setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all "$@"; }
+if [ ! -f /var/lib/ratchet-cipher/gocryptfs.conf ]; then
+  printf '%s\n' "$key" | asuser gocryptfs -init -q -scryptn 10 /var/lib/ratchet-cipher
+fi
+for f in /var/lib/ratchet-cipher/gocryptfs.conf /var/lib/ratchet-cipher/gocryptfs.diriv; do
+  [ ! -e "$f" ] || chown -h 1000:1000 "$f"
+done
+printf '%s\n' "$key" | asuser gocryptfs -q -allow_other -noprealloc /var/lib/ratchet-cipher /workspace
 `
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		AttachStdin:  true,
