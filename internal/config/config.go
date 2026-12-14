@@ -4,6 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,6 +25,10 @@ type Config struct {
 	// Auth (oauth2-proxy ForwardAuth via Traefik) & Zero-Knowledge Pod Vault
 	AuthUserHeader   string
 	DevUser          string
+	AuthMode         string // "" (proxy), "proxy", "fido", "dev"
+	PublicURL        string // canonical internet-facing origin (https://...)
+	OwnerUser        string // default owner for built-in FIDO2 single-owner login
+	SessionTTLS      int    // FIDO2 login session lifetime (seconds)
 	DefaultAutoLockS int
 	WebAuthnRPID     string
 	WebAuthnOrigin   string
@@ -151,6 +158,10 @@ func FromEnv() Config {
 
 		AuthUserHeader:   envStr("RATCHET_AUTH_USER_HEADER", "X-Auth-Request-Email"),
 		DevUser:          strings.TrimSpace(os.Getenv("RATCHET_DEV_USER")),
+		AuthMode:         strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_AUTH_MODE"))),
+		PublicURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_PUBLIC_URL")), "/"),
+		OwnerUser:        envStr("RATCHET_OWNER_USER", "owner"),
+		SessionTTLS:      sessionTTLS(),
 		DefaultAutoLockS: autoLockS,
 		WebAuthnRPID:     strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_RP_ID")),
 		WebAuthnOrigin:   strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_ORIGIN")), "/"),
@@ -347,4 +358,139 @@ func envBool(key string, def bool) bool {
 	default:
 		return def
 	}
+}
+
+// sessionTTLS resolves the FIDO2 login session lifetime with a 300s floor.
+func sessionTTLS() int {
+	n := envInt("RATCHET_SESSION_TTL_SECONDS", 7*24*3600)
+	if n < 300 {
+		n = 300
+	}
+	return n
+}
+
+// EffectiveAuthMode resolves the active authentication strategy. The empty
+// string (historical default) maps to "proxy" so existing deployments keep the
+// exact oauth2-proxy behavior.
+func (c Config) EffectiveAuthMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.AuthMode)) {
+	case "fido":
+		return "fido"
+	case "dev":
+		return "dev"
+	default:
+		return "proxy"
+	}
+}
+
+// TrustProxyHeaders reports whether reverse-proxy forwarding headers
+// (X-Forwarded-For / X-Real-IP / X-Forwarded-Host / X-Forwarded-Proto) may be
+// trusted. Only proxy mode trusts them.
+func (c Config) TrustProxyHeaders() bool { return c.EffectiveAuthMode() == "proxy" }
+
+// EffectiveOrigin returns the pinned internet-facing origin (scheme://host) to
+// use for WebAuthn origin checks and secure-cookie decisions.
+func (c Config) EffectiveOrigin() string {
+	if o := strings.TrimRight(strings.TrimSpace(c.WebAuthnOrigin), "/"); o != "" {
+		return o
+	}
+	if p := strings.TrimSpace(c.PublicURL); p != "" {
+		if u, err := url.Parse(p); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			return u.Scheme + "://" + strings.ToLower(u.Host)
+		}
+	}
+	return ""
+}
+
+// EffectiveRPID returns the WebAuthn RP ID (hostname without port, lowercased).
+func (c Config) EffectiveRPID() string {
+	if rp := strings.TrimSpace(c.WebAuthnRPID); rp != "" {
+		return strings.ToLower(rp)
+	}
+	origin := c.EffectiveOrigin()
+	if origin == "" {
+		return ""
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+// isLoopbackHost reports whether host is localhost, 127.0.0.1, or [::1].
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	switch h {
+	case "localhost", "127.0.0.1", "[::1]", "::1":
+		return true
+	}
+	return false
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	if addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	return isLoopbackHost(host)
+}
+
+// SecureCookies reports whether session cookies should carry the Secure flag.
+func (c Config) SecureCookies() bool {
+	origin := c.EffectiveOrigin()
+	if origin == "" {
+		return !isLoopbackListenAddr(c.ListenAddr)
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return true
+	}
+	if u.Scheme == "http" && isLoopbackHost(u.Hostname()) {
+		return false
+	}
+	return true
+}
+
+// Validate rejects unsafe or contradictory authentication configuration.
+func (c Config) Validate() error {
+	switch strings.ToLower(strings.TrimSpace(c.AuthMode)) {
+	case "", "proxy", "fido", "dev":
+	default:
+		return fmt.Errorf("config: unknown RATCHET_AUTH_MODE %q (must be empty, \"proxy\", \"fido\", or \"dev\")", c.AuthMode)
+	}
+
+	if p := strings.TrimSpace(c.PublicURL); p != "" {
+		u, err := url.Parse(p)
+		if err != nil || u.Host == "" {
+			return fmt.Errorf("config: RATCHET_PUBLIC_URL %q must be an absolute http(s) origin with a host", p)
+		}
+		if u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
+			return fmt.Errorf("config: RATCHET_PUBLIC_URL must be https:// (or http://localhost/127.0.0.1/[::1]); got %q", p)
+		}
+		if u.Path != "" && u.Path != "/" {
+			return fmt.Errorf("config: RATCHET_PUBLIC_URL must have no path; got %q", p)
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("config: RATCHET_PUBLIC_URL must have no query or fragment; got %q", p)
+		}
+	}
+
+	switch c.EffectiveAuthMode() {
+	case "fido":
+		if strings.TrimSpace(c.DevUser) != "" {
+			return fmt.Errorf("config: RATCHET_DEV_USER cannot be set when RATCHET_AUTH_MODE=fido")
+		}
+		if c.EffectiveOrigin() == "" && !isLoopbackListenAddr(c.ListenAddr) {
+			return fmt.Errorf("config: RATCHET_AUTH_MODE=fido requires RATCHET_PUBLIC_URL or RATCHET_WEBAUTHN_ORIGIN to pin the origin/RP ID (listen addr %q is not loopback)", c.ListenAddr)
+		}
+	case "dev":
+		if strings.TrimSpace(c.DevUser) == "" {
+			return fmt.Errorf("config: RATCHET_AUTH_MODE=dev requires RATCHET_DEV_USER")
+		}
+	}
+	return nil
 }

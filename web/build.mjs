@@ -22,6 +22,7 @@ const vendorDir = join(outDir, "vendor");
 // written as web/<name>.js and listed is copied verbatim (no bundling).
 const assets = [
   "index.html",
+  "login.html",
   "app.js",
   "avatar.js",
   "ratchet-font.js",

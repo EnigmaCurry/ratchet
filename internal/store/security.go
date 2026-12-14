@@ -10,7 +10,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const webAuthnColumns = `id, user, name, credential_id, public_key_alg, public_key_b64, prf_salt_b64, wrapped_key, user_verification, sign_count, transports_json, created_at, last_used_at`
+const webAuthnColumns = `id, user, name, credential_id, public_key_alg, public_key_b64, prf_salt_b64, wrapped_key, can_login, user_verification, sign_count, transports_json, created_at, last_used_at`
 
 func normalizeStoredUV(uv string) string {
 	switch strings.ToLower(strings.TrimSpace(uv)) {
@@ -25,17 +25,20 @@ func normalizeStoredUV(uv string) string {
 
 func scanWebAuthnCred(sc rowScanner, c *model.WebAuthnCredential) error {
 	var signCount int64
+	var canLogin int64
 	var transportsJSON string
 	var createdAt int64
 	var lastUsed sql.NullInt64
 	if err := sc.Scan(
 		&c.ID, &c.User, &c.Name, &c.CredentialIDB64,
-		&c.PublicKeyAlg, &c.PublicKeyB64, &c.PRFSaltB64, &c.WrappedKey, &c.UserVerification, &signCount,
+		&c.PublicKeyAlg, &c.PublicKeyB64, &c.PRFSaltB64, &c.WrappedKey, &canLogin, &c.UserVerification, &signCount,
 		&transportsJSON, &createdAt, &lastUsed,
 	); err != nil {
 		return err
 	}
 	c.UserVerification = normalizeStoredUV(c.UserVerification)
+	c.CanLogin = canLogin != 0
+	c.VaultEnabled = strings.TrimSpace(c.WrappedKey) != ""
 	if signCount >= 0 {
 		c.SignCount = uint32(signCount)
 	}
@@ -142,7 +145,9 @@ func (s *SQLiteStore) AdminResetVault(ctx context.Context, user string) (credsDe
 	return c, v, nil
 }
 
-// CreateWebAuthnCredential enrolls a hardware PRF security key for a user.
+// CreateWebAuthnCredential enrolls a hardware security key for a user. A
+// credential with an empty WrappedKey is a login-only passkey (can_login); one
+// with a non-empty WrappedKey also serves as a Vault-unlock factor.
 func (s *SQLiteStore) CreateWebAuthnCredential(ctx context.Context, cred model.WebAuthnCredential) (model.WebAuthnCredential, error) {
 	cred.User = strings.TrimSpace(cred.User)
 	if cred.User == "" {
@@ -150,9 +155,6 @@ func (s *SQLiteStore) CreateWebAuthnCredential(ctx context.Context, cred model.W
 	}
 	if strings.TrimSpace(cred.CredentialIDB64) == "" || strings.TrimSpace(cred.PublicKeyB64) == "" {
 		return model.WebAuthnCredential{}, fmt.Errorf("store: webauthn credential_id and public_key are required")
-	}
-	if strings.TrimSpace(cred.WrappedKey) == "" {
-		return model.WebAuthnCredential{}, fmt.Errorf("store: webauthn PRF wrapped_key is required")
 	}
 	if cred.ID == "" {
 		cred.ID = newUUID()
@@ -164,14 +166,18 @@ func (s *SQLiteStore) CreateWebAuthnCredential(ctx context.Context, cred model.W
 		cred.CreatedAt = nowUTC()
 	}
 	cred.UserVerification = normalizeStoredUV(cred.UserVerification)
+	canLogin := 0
+	if cred.CanLogin {
+		canLogin = 1
+	}
 	var lastUsed any
 	if cred.LastUsedAt != nil && !cred.LastUsedAt.IsZero() {
 		lastUsed = toNanos(*cred.LastUsedAt)
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO webauthn_credentials (`+webAuthnColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO webauthn_credentials (`+webAuthnColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		cred.ID, cred.User, cred.Name, cred.CredentialIDB64,
-		cred.PublicKeyAlg, cred.PublicKeyB64, cred.PRFSaltB64, cred.WrappedKey, cred.UserVerification, int64(cred.SignCount),
+		cred.PublicKeyAlg, cred.PublicKeyB64, cred.PRFSaltB64, cred.WrappedKey, canLogin, cred.UserVerification, int64(cred.SignCount),
 		marshalStringSlice(cred.Transports), toNanos(cred.CreatedAt), lastUsed,
 	)
 	if err != nil {
@@ -273,4 +279,70 @@ func (s *SQLiteStore) DeleteWebAuthnCredential(ctx context.Context, id, user str
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetWebAuthnCredentialCanLogin toggles whether an enrolled credential may
+// authenticate the built-in FIDO2 login session.
+func (s *SQLiteStore) SetWebAuthnCredentialCanLogin(ctx context.Context, credID string, canLogin bool) error {
+	v := 0
+	if canLogin {
+		v = 1
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE webauthn_credentials SET can_login = ? WHERE id = ?`,
+		v, credID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListLoginCredentials returns every credential that may authenticate the
+// built-in FIDO2 login session (across all users; single-owner invariant).
+func (s *SQLiteStore) ListLoginCredentials(ctx context.Context) ([]model.WebAuthnCredential, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+webAuthnColumns+` FROM webauthn_credentials WHERE can_login = 1 ORDER BY created_at ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.WebAuthnCredential{}
+	for rows.Next() {
+		var c model.WebAuthnCredential
+		if err := scanWebAuthnCred(rows, &c); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// CountLoginCredentials returns the number of login-enabled credentials.
+func (s *SQLiteStore) CountLoginCredentials(ctx context.Context) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM webauthn_credentials WHERE can_login = 1`).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// GetLoginOwnerUser returns the owning user of the first login credential ("" if
+// none are enrolled yet), enforcing the single-owner rule.
+func (s *SQLiteStore) GetLoginOwnerUser(ctx context.Context) (string, error) {
+	var user string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT user FROM webauthn_credentials WHERE can_login = 1 ORDER BY created_at ASC LIMIT 1`,
+	).Scan(&user)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return user, nil
 }

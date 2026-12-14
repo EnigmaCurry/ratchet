@@ -107,3 +107,102 @@ func serveAsset(w http.ResponseWriter, r *http.Request, sub fs.FS, name string) 
 	http.ServeContent(w, r, name, st.ModTime(), bytes.NewReader(data))
 	return nil
 }
+
+// publicAssetNames lists the brand/PWA assets served without authentication on
+// /login and inside the Android TWA.
+var publicAssetNames = map[string]bool{
+	"favicon.svg":           true,
+	"favicon.ico":           true,
+	"apple-touch-icon.png":  true,
+	"manifest.webmanifest":  true,
+	"icon-192.png":          true,
+	"icon-512.png":          true,
+	"icon-maskable-512.png": true,
+}
+
+func distSub() fs.FS {
+	sub, err := fs.Sub(distFS, "dist")
+	if err != nil {
+		panic(err)
+	}
+	return sub
+}
+
+// ServePublicAsset returns a handler serving one whitelisted public asset by
+// name (404 for anything else, including path traversal).
+func ServePublicAsset(name string) http.Handler {
+	sub := distSub()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !publicAssetNames[name] {
+			http.NotFound(w, r)
+			return
+		}
+		if err := serveAsset(w, r, sub, name); err != nil {
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// PublicAssetHandler serves the whitelisted public brand/PWA assets for /login
+// and the TWA.
+func PublicAssetHandler() http.Handler {
+	sub := distSub()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if !publicAssetNames[name] {
+			http.NotFound(w, r)
+			return
+		}
+		if err := serveAsset(w, r, sub, name); err != nil {
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// LoginHandler serves the FIDO2 login page (dist/login.html) or a clean built-in
+// fallback when the frontend build has not produced it yet.
+func LoginHandler() http.Handler {
+	sub := distSub()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := serveAsset(w, r, sub, "login.html"); err == nil {
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, fallbackLoginHTML)
+	})
+}
+
+const fallbackLoginHTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in — Ratchet</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>
+:root { color-scheme: dark; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+  background: #0b0f14; color: #d7e0e8; font: 16px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+main { max-width: 28rem; padding: 2rem; text-align: center; }
+h1 { font-size: 1.4rem; letter-spacing: 0.04em; }
+button { margin-top: 1.5rem; padding: 0.8rem 1.6rem; font: inherit; cursor: pointer;
+  background: #16c79a; color: #06251f; border: 0; border-radius: 6px; }
+p.hint { opacity: 0.7; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>Ratchet</h1>
+<p class="hint">Sign in with your passkey to continue.</p>
+<button id="login" type="button">Sign in with passkey</button>
+</main>
+<script>
+document.getElementById('login').addEventListener('click', function () {
+  location.reload();
+});
+</script>
+</body>
+</html>
+`

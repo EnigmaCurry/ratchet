@@ -5104,3 +5104,9 @@ body.ws-narrow .ws-close-wide { display: none; }
   border-color: var(--accent-soft);
   background: var(--bg-2);
 }
+
+/* ------------------------------------------------------------------ FIDO2 login passkey & session badges (Security modal) */
+.badge.cred-login { border-color: rgba(126, 231, 135, 0.5); background: rgba(126, 231, 135, 0.12); color: var(--green); }
+.badge.cred-vault { border-color: rgba(180, 136, 249, 0.5); background: rgba(180, 136, 249, 0.12); color: var(--purple); }
+.badge.cred-current { border-color: rgba(79, 156, 249, 0.5); background: rgba(79, 156, 249, 0.12); color: var(--accent); }
+.list-item .title .badge { margin-left: 4px; vertical-align: middle; }

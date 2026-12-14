@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -56,25 +55,8 @@ func (l *ipRateLimiter) record(key string) {
 }
 
 // clientIP derives the remote client IP from reverse-proxy headers, falling
-// back to the connection's remote address.
-func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if idx := strings.IndexByte(xff, ','); idx >= 0 {
-			xff = xff[:idx]
-		}
-		if ip := strings.TrimSpace(xff); ip != "" {
-			return ip
-		}
-	}
-	if xr := strings.TrimSpace(r.Header.Get("X-Real-IP")); xr != "" {
-		return xr
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
+// back to the connection's remote address. Moved to hardening.go as a method
+// that only trusts forwarding headers in proxy mode; see (*Server).clientIP.
 
 // assetLinksStatement is one entry in the Digital Asset Links JSON document.
 type assetLinksStatement struct {
@@ -340,7 +322,7 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 // handlePushDeviceRegister consumes a single-use pairing code and creates a
 // paired device, returning its device_id and device_secret (shown once).
 func (s *Server) handlePushDeviceRegister(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if !s.pushRateLimit.allowed(ip) {
 		writeError(w, http.StatusTooManyRequests, "too many pairing attempts; try again later")
 		return

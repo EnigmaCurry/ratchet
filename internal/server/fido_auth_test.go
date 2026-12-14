@@ -1,0 +1,528 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/auth"
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/server"
+	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/ui"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
+)
+
+// --- minimal CBOR encoding helpers (mirrors vault test helpers) -------------
+
+func cborUint(major byte, n uint64) []byte {
+	switch {
+	case n < 24:
+		return []byte{(major << 5) | byte(n)}
+	case n <= 0xff:
+		return []byte{(major << 5) | 24, byte(n)}
+	case n <= 0xffff:
+		return []byte{(major << 5) | 25, byte(n >> 8), byte(n)}
+	default:
+		b := make([]byte, 5)
+		b[0] = (major << 5) | 26
+		binary.BigEndian.PutUint32(b[1:], uint32(n))
+		return b
+	}
+}
+func cborNeg(n int) []byte     { return cborUint(1, uint64(-1-n)) }
+func cborBstr(b []byte) []byte { return append(cborUint(2, uint64(len(b))), b...) }
+func cborTstr(s string) []byte { return append(cborUint(3, uint64(len(s))), s...) }
+
+const (
+	fidoOrigin = "https://ratchet.example.com"
+	fidoRPID   = "ratchet.example.com"
+)
+
+func newFidoServer(t *testing.T, st model.Store, vt *vault.Vault) *server.Server {
+	t.Helper()
+	cfg := config.Config{
+		AuthMode:    "fido",
+		PublicURL:   fidoOrigin,
+		OwnerUser:   "owner",
+		SessionTTLS: 300,
+		ListenAddr:  "127.0.0.1:8080",
+	}
+	return server.New(server.Deps{
+		Cfg:   cfg,
+		Store: st,
+		Vault: vt,
+		AuthMiddleware: auth.SessionMiddleware(auth.SessionMiddlewareOptions{
+			LookupSession: st.GetAuthSessionByTokenHash,
+			TouchSession:  st.TouchAuthSession,
+			SecureCookies: cfg.SecureCookies(),
+		}),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+}
+
+type fidoKey struct {
+	priv   *ecdsa.PrivateKey
+	credID []byte
+}
+
+func newFidoKey(t *testing.T) *fidoKey {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	return &fidoKey{priv: priv, credID: []byte("cred-" + randomTestSuffix())}
+}
+
+func randomTestSuffix() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// buildRegistration builds a valid WebAuthn registration ceremony for a P-256 key.
+func (k *fidoKey) buildRegistration(t *testing.T, challengeB64 string) (clientDataJSONB64, attestationObjectB64 string) {
+	t.Helper()
+	xBytes := make([]byte, 32)
+	yBytes := make([]byte, 32)
+	k.priv.PublicKey.X.FillBytes(xBytes)
+	k.priv.PublicKey.Y.FillBytes(yBytes)
+
+	var cose bytes.Buffer
+	cose.Write(cborUint(5, 5))
+	cose.Write(cborUint(0, 1))
+	cose.Write(cborUint(0, 2))
+	cose.Write(cborUint(0, 3))
+	cose.Write(cborNeg(-7))
+	cose.Write(cborNeg(-1))
+	cose.Write(cborUint(0, 1))
+	cose.Write(cborNeg(-2))
+	cose.Write(cborBstr(xBytes))
+	cose.Write(cborNeg(-3))
+	cose.Write(cborBstr(yBytes))
+
+	rpHash := sha256.Sum256([]byte(fidoRPID))
+	var authData bytes.Buffer
+	authData.Write(rpHash[:])
+	authData.WriteByte(0x01 | 0x04 | 0x40) // UP | UV | AT
+	_ = binary.Write(&authData, binary.BigEndian, uint32(0))
+	authData.Write(make([]byte, 16))
+	_ = binary.Write(&authData, binary.BigEndian, uint16(len(k.credID)))
+	authData.Write(k.credID)
+	authData.Write(cose.Bytes())
+
+	var attObj bytes.Buffer
+	attObj.Write(cborUint(5, 2))
+	attObj.Write(cborTstr("fmt"))
+	attObj.Write(cborTstr("none"))
+	attObj.Write(cborTstr("authData"))
+	attObj.Write(cborBstr(authData.Bytes()))
+
+	clientCreate, _ := json.Marshal(map[string]string{
+		"type":      "webauthn.create",
+		"challenge": challengeB64,
+		"origin":    fidoOrigin,
+	})
+	return base64.RawURLEncoding.EncodeToString(clientCreate), base64.RawURLEncoding.EncodeToString(attObj.Bytes())
+}
+
+// buildAssertion builds a valid WebAuthn assertion for the key with UV set.
+func (k *fidoKey) buildAssertion(t *testing.T, challengeB64 string, signCount uint32) (clientDataJSONB64, authenticatorDataB64, signatureB64 string) {
+	t.Helper()
+	clientGet, _ := json.Marshal(map[string]string{
+		"type":      "webauthn.get",
+		"challenge": challengeB64,
+		"origin":    fidoOrigin,
+	})
+	rpHash := sha256.Sum256([]byte(fidoRPID))
+	var authData bytes.Buffer
+	authData.Write(rpHash[:])
+	authData.WriteByte(0x01 | 0x04) // UP | UV
+	_ = binary.Write(&authData, binary.BigEndian, signCount)
+
+	clientHash := sha256.Sum256(clientGet)
+	signed := append(append([]byte(nil), authData.Bytes()...), clientHash[:]...)
+	digest := sha256.Sum256(signed)
+	sig, err := ecdsa.SignASN1(rand.Reader, k.priv, digest[:])
+	if err != nil {
+		t.Fatalf("ecdsa.SignASN1: %v", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(clientGet),
+		base64.RawURLEncoding.EncodeToString(authData.Bytes()),
+		base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func doFidoJSON(t *testing.T, srv http.Handler, method, path string, body any, headers map[string]string, cookies []*http.Cookie) *httptest.ResponseRecorder {
+	t.Helper()
+	var rd *bytes.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		rd = bytes.NewReader(b)
+	} else {
+		rd = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, path, rd)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	return rr
+}
+
+func decodeJSONBody(t *testing.T, rr *httptest.ResponseRecorder, dst any) {
+	t.Helper()
+	if err := json.Unmarshal(rr.Body.Bytes(), dst); err != nil {
+		t.Fatalf("decode body %q: %v", rr.Body.String(), err)
+	}
+}
+
+func sessionCookie(t *testing.T, rr *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == "__Host-ratchet_session" || c.Name == "ratchet_session" {
+			return c
+		}
+	}
+	t.Fatalf("no session cookie in response (cookies=%v)", rr.Result().Cookies())
+	return nil
+}
+
+func TestFIDOBootstrapLoginSessionAndLogout(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	vt := vault.New()
+	srv := newFidoServer(t, st, vt)
+	ctx := context.Background()
+
+	// Mint a bootstrap token.
+	rawTok, tokHash, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateBootstrapToken(ctx, model.AuthBootstrapToken{
+		TokenHash: tokHash, User: "owner", Purpose: "bootstrap",
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+	}); err != nil {
+		t.Fatalf("CreateBootstrapToken: %v", err)
+	}
+
+	key := newFidoKey(t)
+
+	// 1. bootstrap begin.
+	rr := doFidoJSON(t, srv, http.MethodPost, "/api/auth/bootstrap/begin", map[string]any{"token": rawTok}, nil, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("bootstrap/begin code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var begin struct {
+		ChallengeID string         `json:"challenge_id"`
+		User        string         `json:"user"`
+		PublicKey   map[string]any `json:"public_key"`
+	}
+	decodeJSONBody(t, rr, &begin)
+	if begin.User != "owner" {
+		t.Fatalf("bootstrap user = %q", begin.User)
+	}
+	chal, _ := begin.PublicKey["challenge"].(string)
+	if chal == "" {
+		t.Fatalf("missing challenge in public_key: %v", begin.PublicKey)
+	}
+
+	// 2. bootstrap finish.
+	cdJSON, attObj := key.buildRegistration(t, chal)
+	rr = doFidoJSON(t, srv, http.MethodPost, "/api/auth/bootstrap/finish", map[string]any{
+		"token":              rawTok,
+		"challenge_id":       begin.ChallengeID,
+		"key_name":           "YubiKey",
+		"credential_id":      base64.RawURLEncoding.EncodeToString(key.credID),
+		"client_data_json":   cdJSON,
+		"attestation_object": attObj,
+		"transports":         []string{"usb"},
+	}, nil, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("bootstrap/finish code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	cookie := sessionCookie(t, rr)
+
+	// 3. Authenticated API works with the session cookie.
+	rr = doFidoJSON(t, srv, http.MethodGet, "/api/me", nil, nil, []*http.Cookie{cookie})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("/api/me code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var me model.MeResponse
+	decodeJSONBody(t, rr, &me)
+	if me.User != "owner" || me.AuthMode != "fido" {
+		t.Fatalf("me = %+v", me)
+	}
+
+	// 4. Security status shows can_login=true, vault_enabled=false.
+	rr = doFidoJSON(t, srv, http.MethodGet, "/api/security/status", nil, nil, []*http.Cookie{cookie})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("security/status code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var sec model.SecurityStatusResponse
+	decodeJSONBody(t, rr, &sec)
+	if sec.AuthMode != "fido" || len(sec.WebAuthn) != 1 || !sec.WebAuthn[0].CanLogin || sec.WebAuthn[0].VaultEnabled {
+		t.Fatalf("security status = %+v", sec)
+	}
+
+	// 5. Login flow (fresh ceremony after logout later): begin.
+	rr = doFidoJSON(t, srv, http.MethodPost, "/api/auth/login/begin", nil, nil, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("login/begin code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var loginBegin struct {
+		ChallengeID string         `json:"challenge_id"`
+		PublicKey   map[string]any `json:"public_key"`
+	}
+	decodeJSONBody(t, rr, &loginBegin)
+	loginChal, _ := loginBegin.PublicKey["challenge"].(string)
+
+	cdGet, authData, sig := key.buildAssertion(t, loginChal, 1)
+	rr = doFidoJSON(t, srv, http.MethodPost, "/api/auth/login/finish", map[string]any{
+		"challenge_id":       loginBegin.ChallengeID,
+		"credential_id":      base64.RawURLEncoding.EncodeToString(key.credID),
+		"client_data_json":   cdGet,
+		"authenticator_data": authData,
+		"signature":          sig,
+	}, nil, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("login/finish code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	loginCookie := sessionCookie(t, rr)
+
+	// 6. Logout revokes the session.
+	rr = doFidoJSON(t, srv, http.MethodPost, "/api/auth/logout", nil, map[string]string{"Origin": fidoOrigin}, []*http.Cookie{loginCookie})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("logout code=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// 7. Reusing the revoked cookie is rejected.
+	rr = doFidoJSON(t, srv, http.MethodGet, "/api/me", nil, nil, []*http.Cookie{loginCookie})
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("reused revoked cookie code=%d, want 401", rr.Code)
+	}
+}
+
+func TestFIDOCSRFOriginGuard(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	vt := vault.New()
+	srv := newFidoServer(t, st, vt)
+	ctx := context.Background()
+
+	// Mint a valid session directly.
+	raw, hash, err := auth.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if _, err := st.CreateAuthSession(ctx, model.AuthSession{
+		TokenHash: hash, User: "owner", CreatedAt: now, ExpiresAt: now.Add(time.Hour), LastSeenAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cookie := &http.Cookie{Name: "__Host-ratchet_session", Value: raw, Path: "/", HttpOnly: true}
+
+	// Cross-origin POST rejected.
+	rr := doFidoJSON(t, srv, http.MethodPost, "/api/pods", map[string]any{"slug": "x"}, map[string]string{
+		"Origin": "https://evil.example.com",
+	}, []*http.Cookie{cookie})
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin POST code=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// Missing Origin + Sec-Fetch-Site rejected.
+	rr = doFidoJSON(t, srv, http.MethodPost, "/api/pods", map[string]any{"slug": "x"}, nil, []*http.Cookie{cookie})
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("missing origin+sec-fetch-site POST code=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// Same-origin POST with Sec-Fetch-Site is allowed (reaches handler: pod created).
+	rr = doFidoJSON(t, srv, http.MethodPost, "/api/pods", map[string]any{"slug": "ok-pod"}, map[string]string{
+		"Origin":         fidoOrigin,
+		"Sec-Fetch-Site": "same-origin",
+	}, []*http.Cookie{cookie})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("same-origin POST code=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestFIDORefuseDeleteLastLoginKey(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	vt := vault.New()
+	srv := newFidoServer(t, st, vt)
+	ctx := context.Background()
+
+	cred, err := st.CreateWebAuthnCredential(ctx, model.WebAuthnCredential{
+		User: "owner", Name: "Login Key", CredentialIDB64: "cred-login-last",
+		PublicKeyAlg: -7, PublicKeyB64: "pkix", CanLogin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Session + step-up token.
+	raw, hash, _ := auth.GenerateToken()
+	now := time.Now().UTC()
+	if _, err := st.CreateAuthSession(ctx, model.AuthSession{
+		TokenHash: hash, User: "owner", CreatedAt: now, ExpiresAt: now.Add(time.Hour), LastSeenAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stepTok, _, err := vt.IssueStepUpToken("owner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rr := doFidoJSON(t, srv, http.MethodDelete, "/api/security/webauthn/"+cred.ID, nil, map[string]string{
+		"Origin": fidoOrigin, "X-Step-Up-Token": stepTok,
+	}, []*http.Cookie{{Name: "__Host-ratchet_session", Value: raw, Path: "/", HttpOnly: true}})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("delete last login key code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), "login passkey") {
+		t.Fatalf("unexpected body: %s", rr.Body.String())
+	}
+}
+
+func TestFIDOLoginOnlyKeyCoexistsWithVault(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	vt := vault.New()
+	srv := newFidoServer(t, st, vt)
+	ctx := context.Background()
+
+	// Login-only key + vault-wrapped key for the same owner.
+	if _, err := st.CreateWebAuthnCredential(ctx, model.WebAuthnCredential{
+		User: "owner", Name: "Login Key", CredentialIDB64: "cred-login-coexist",
+		PublicKeyAlg: -7, PublicKeyB64: "pkix", CanLogin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateWebAuthnCredential(ctx, model.WebAuthnCredential{
+		User: "owner", Name: "Vault Key", CredentialIDB64: "cred-vault-coexist",
+		PublicKeyAlg: -7, PublicKeyB64: "pkix2", WrappedKey: "wrapped-slot", CanLogin: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveVaultConfig(ctx, model.VaultConfig{
+		User: "owner", PublicKeyB64: "pub", PRFSaltB64: "salt", RecoverySaltB64: "rs", RecoveryWrappedKey: "rw",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, hash, _ := auth.GenerateToken()
+	now := time.Now().UTC()
+	if _, err := st.CreateAuthSession(ctx, model.AuthSession{
+		TokenHash: hash, User: "owner", CreatedAt: now, ExpiresAt: now.Add(time.Hour), LastSeenAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cookie := []*http.Cookie{{Name: "__Host-ratchet_session", Value: raw, Path: "/", HttpOnly: true}}
+
+	rr := doFidoJSON(t, srv, http.MethodGet, "/api/security/status", nil, nil, cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("security/status code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var sec model.SecurityStatusResponse
+	decodeJSONBody(t, rr, &sec)
+	if !sec.VaultInitialized || !sec.HasUnlockFactors {
+		t.Fatalf("expected vault initialized with unlock factors, got %+v", sec)
+	}
+	if len(sec.WebAuthn) != 2 {
+		t.Fatalf("expected 2 credentials, got %+v", sec.WebAuthn)
+	}
+	byID := map[string]model.WebAuthnCredential{}
+	for _, c := range sec.WebAuthn {
+		byID[c.CredentialIDB64] = c
+	}
+	if byID["cred-login-coexist"].VaultEnabled || !byID["cred-login-coexist"].CanLogin {
+		t.Fatalf("login-only key flags wrong: %+v", byID["cred-login-coexist"])
+	}
+	if !byID["cred-vault-coexist"].VaultEnabled {
+		t.Fatalf("vault key should be vault_enabled: %+v", byID["cred-vault-coexist"])
+	}
+
+	// Archive keyring must only include the vault-wrapped key.
+	rr = doFidoJSON(t, srv, http.MethodGet, "/api/security/archive-keyring", nil, nil, cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("archive-keyring code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var akr model.ArchiveKeyringResponse
+	decodeJSONBody(t, rr, &akr)
+	if len(akr.Credentials) != 1 || akr.Credentials[0].CredentialIDB64 != "cred-vault-coexist" {
+		t.Fatalf("archive keyring = %+v", akr.Credentials)
+	}
+}
+
+func TestAuthStatusProxyModeAndSecurityHeaders(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfg := config.Config{AuthMode: "", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+
+	rr := doFidoJSON(t, srv, http.MethodGet, "/api/auth/status", nil, nil, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var status map[string]any
+	decodeJSONBody(t, rr, &status)
+	if status["auth_mode"] != "proxy" || status["initialized"] != true {
+		t.Fatalf("status = %+v", status)
+	}
+
+	// Security headers are applied globally.
+	rr = doFidoJSON(t, srv, http.MethodGet, "/healthz", nil, nil, nil)
+	if rr.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		rr.Header().Get("X-Frame-Options") != "DENY" ||
+		rr.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing security headers: %v", rr.Header())
+	}
+}

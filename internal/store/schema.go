@@ -186,6 +186,7 @@ var schemaStatements = []string{
 		public_key_b64    TEXT NOT NULL,
 		prf_salt_b64      TEXT NOT NULL DEFAULT '',
 		wrapped_key       TEXT NOT NULL DEFAULT '',
+		can_login         INTEGER NOT NULL DEFAULT 0,
 		user_verification TEXT NOT NULL DEFAULT 'preferred',
 		sign_count        INTEGER NOT NULL DEFAULT 0,
 		transports_json   TEXT NOT NULL DEFAULT '[]',
@@ -194,6 +195,32 @@ var schemaStatements = []string{
 	);`,
 
 	`CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user);`,
+
+	`CREATE TABLE IF NOT EXISTS auth_sessions (
+		id            TEXT PRIMARY KEY,
+		token_hash    TEXT NOT NULL UNIQUE,
+		user          TEXT NOT NULL,
+		credential_id TEXT NOT NULL DEFAULT '',
+		user_agent    TEXT NOT NULL DEFAULT '',
+		ip            TEXT NOT NULL DEFAULT '',
+		created_at    INTEGER NOT NULL DEFAULT 0,
+		expires_at    INTEGER NOT NULL DEFAULT 0,
+		last_seen_at  INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user);`,
+	`CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);`,
+
+	`CREATE TABLE IF NOT EXISTS auth_bootstrap_tokens (
+		id          TEXT PRIMARY KEY,
+		token_hash  TEXT NOT NULL UNIQUE,
+		user        TEXT NOT NULL,
+		purpose     TEXT NOT NULL DEFAULT '',
+		created_at  INTEGER NOT NULL DEFAULT 0,
+		expires_at  INTEGER NOT NULL DEFAULT 0,
+		consumed_at INTEGER
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_auth_bootstrap_user ON auth_bootstrap_tokens(user);`,
+	`CREATE INDEX IF NOT EXISTS idx_auth_bootstrap_expires ON auth_bootstrap_tokens(expires_at);`,
 
 	`CREATE INDEX IF NOT EXISTS idx_messages_bot_seq ON messages(bot_id, seq);`,
 	`CREATE INDEX IF NOT EXISTS idx_mailbox_status ON mailbox_events(bot_id, status);`,

@@ -46,10 +46,17 @@ func main() {
 			os.Exit(runSSHConfig(os.Args[2:]))
 		case "ssh-proxy":
 			os.Exit(runSSHProxy(os.Args[2:]))
+		case "auth":
+			os.Exit(runAuth(os.Args[2:]))
+		case "serve":
+			// same daemon boot as bare `ratchet`
 		}
 	}
 
 	cfg := config.FromEnv()
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("ratchet: invalid configuration: %v", err)
+	}
 
 	for _, dir := range []string{cfg.DataDir, cfg.BlobsDir, cfg.GlobalSkillsDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -122,6 +129,20 @@ func main() {
 		PushNotifier: pushNotifier,
 	})
 
+	var authMiddleware func(http.Handler) http.Handler
+	switch cfg.EffectiveAuthMode() {
+	case "fido":
+		authMiddleware = auth.SessionMiddleware(auth.SessionMiddlewareOptions{
+			LookupSession: st.GetAuthSessionByTokenHash,
+			TouchSession:  st.TouchAuthSession,
+			SecureCookies: cfg.SecureCookies(),
+		})
+	case "dev":
+		authMiddleware = auth.DevMiddleware(cfg.DevUser)
+	default:
+		authMiddleware = auth.Middleware(cfg.AuthUserHeader, cfg.DevUser)
+	}
+
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -136,7 +157,7 @@ func main() {
 		TTS:             synthesizer,
 		ImageGen:        imageGen,
 		SearXNGEnabled:  searcher.Enabled(),
-		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, cfg.DevUser),
+		AuthMiddleware:  authMiddleware,
 		UserFromContext: auth.UserFromContext,
 		VerifyWebhook:   auth.VerifyWebhook,
 		UIHandler:       ui.Handler(),
@@ -188,10 +209,57 @@ func main() {
 		log.Fatalf("ratchet: start actor engine: %v", err)
 	}
 
+	if cfg.EffectiveAuthMode() == "fido" {
+		// Hourly cleanup of expired login sessions and consumed bootstrap tokens.
+		go func() {
+			t := time.NewTicker(time.Hour)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if n, err := st.PruneExpiredAuthSessions(ctx); err != nil {
+						log.Printf("ratchet [ERROR] prune auth sessions: %v", err)
+					} else if n > 0 {
+						log.Printf("ratchet: pruned %d expired auth session(s)/token(s)", n)
+					}
+				}
+			}
+		}()
+
+		if n, err := st.CountLoginCredentials(ctx); err == nil && n == 0 {
+			raw, hash, terr := auth.GenerateToken()
+			if terr == nil {
+				user := strings.TrimSpace(cfg.OwnerUser)
+				if user == "" {
+					user = "owner"
+				}
+				if _, cerr := st.CreateBootstrapToken(ctx, model.AuthBootstrapToken{
+					TokenHash: hash,
+					User:      user,
+					Purpose:   "bootstrap",
+					CreatedAt: time.Now().UTC(),
+					ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+				}); cerr == nil {
+					setupURL := "/login#bootstrap=" + raw
+					if origin := cfg.EffectiveOrigin(); origin != "" {
+						setupURL = origin + setupURL
+					}
+					log.Printf("ratchet: one-time setup token (expires in 15m): %s", setupURL)
+				} else {
+					log.Printf("ratchet [ERROR] mint bootstrap token: %v", cerr)
+				}
+			}
+		}
+	}
+
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv,
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	go func() {

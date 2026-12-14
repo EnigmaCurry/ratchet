@@ -28,6 +28,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
+	"github.com/EnigmaCurry/ratchet/internal/ui"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 	"github.com/google/uuid"
 )
@@ -80,9 +81,14 @@ type Server struct {
 	ttsSummaries    map[string]string
 	ttsSummaryOrder []string
 
-	pushRateLimit *ipRateLimiter
-	sshRateLimit  *ipRateLimiter
-	podSSH        *podSSHManager
+	pushRateLimit    *ipRateLimiter
+	sshRateLimit     *ipRateLimiter
+	authRateLimit    *ipRateLimiter
+	webhookRateLimit *ipRateLimiter
+	podSSH           *podSSHManager
+
+	fidoMu    sync.Mutex
+	fidoChals map[string]*fidoChallenge
 }
 
 // New constructs a Server with all routes registered.
@@ -99,18 +105,21 @@ func New(deps Deps) *Server {
 		}
 	}
 	s := &Server{
-		deps:          deps,
-		mux:           http.NewServeMux(),
-		pushRateLimit: newIPRateLimiter(5, 15*time.Minute),
-		sshRateLimit:  newIPRateLimiter(5, 15*time.Minute),
-		podSSH:        newPodSSHManager(),
+		deps:             deps,
+		mux:              http.NewServeMux(),
+		pushRateLimit:    newIPRateLimiter(5, 15*time.Minute),
+		sshRateLimit:     newIPRateLimiter(5, 15*time.Minute),
+		authRateLimit:    newIPRateLimiter(20, 5*time.Minute),
+		webhookRateLimit: newIPRateLimiter(120, time.Minute),
+		podSSH:           newPodSSHManager(),
+		fidoChals:        map[string]*fidoChallenge{},
 	}
 	s.registerRoutes()
 	return s
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(w, r)
+	s.withSecurityHeaders(s.mux).ServeHTTP(w, r)
 }
 
 func (s *Server) registerRoutes() {
@@ -120,6 +129,23 @@ func (s *Server) registerRoutes() {
 
 	// Public Android Digital Asset Links (fetched unauthenticated by Android/Chrome).
 	s.mux.HandleFunc("GET /.well-known/assetlinks.json", s.handleAssetLinks)
+
+	// Built-in FIDO2 login & session status (always registered; bootstrap/login
+	// endpoints only registered in fido mode).
+	s.mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	if s.deps.Cfg.EffectiveAuthMode() == "fido" {
+		s.mux.HandleFunc("GET /login", s.handleLoginPage)
+		s.mux.HandleFunc("POST /api/auth/bootstrap/begin", s.handleAuthBootstrapBegin)
+		s.mux.HandleFunc("POST /api/auth/bootstrap/finish", s.handleAuthBootstrapFinish)
+		s.mux.HandleFunc("POST /api/auth/login/begin", s.handleAuthLoginBegin)
+		s.mux.HandleFunc("POST /api/auth/login/finish", s.handleAuthLoginFinish)
+		for _, name := range []string{
+			"favicon.svg", "favicon.ico", "apple-touch-icon.png",
+			"manifest.webmanifest", "icon-192.png", "icon-512.png", "icon-maskable-512.png",
+		} {
+			s.mux.Handle("GET /"+name, ui.ServePublicAsset(name))
+		}
+	}
 
 	// Public push device endpoints (self-authenticated via one-time pair code or
 	// device_secret; rate-limited per client IP).
@@ -141,6 +167,14 @@ func (s *Server) registerRoutes() {
 	// Authenticated routes protected by oauth2-proxy ForwardAuth middleware.
 	authed := http.NewServeMux()
 	authed.HandleFunc("GET /api/me", s.handleMe)
+
+	// Built-in FIDO2 login session management (cookie-authenticated in fido mode).
+	authed.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+	authed.HandleFunc("GET /api/auth/sessions", s.handleAuthSessions)
+	authed.HandleFunc("DELETE /api/auth/sessions/{id}", s.handleAuthDeleteSession)
+	authed.HandleFunc("POST /api/auth/keys/register/begin", s.handleAuthKeysRegisterBegin)
+	authed.HandleFunc("POST /api/auth/keys/register/finish", s.handleAuthKeysRegisterFinish)
+
 	authed.HandleFunc("GET /api/account/image-settings", s.handleGetAccountImageSettings)
 	authed.HandleFunc("PUT /api/account/image-settings", s.handleUpdateAccountImageSettings)
 	authed.HandleFunc("POST /api/account/image-settings/models", s.handleListAccountImageModels)
@@ -264,7 +298,7 @@ func (s *Server) registerRoutes() {
 		})
 	}
 
-	protected := s.deps.AuthMiddleware(authed)
+	protected := s.deps.AuthMiddleware(s.csrfGuard(authed))
 	s.mux.Handle("/", protected)
 }
 
@@ -291,6 +325,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	_, _, imageModel, imageGenEnabled := s.resolveUserImageSettings(r.Context(), user)
 	resp := model.MeResponse{
 		User:                   user,
+		AuthMode:               s.deps.Cfg.EffectiveAuthMode(),
 		SearXNGEnabled:         s.deps.SearXNGEnabled,
 		STTEnabled:             sttEnabled,
 		TTSEnabled:             ttsEnabled,
@@ -3424,6 +3459,11 @@ func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
+	if ip := s.clientIP(r); !s.webhookRateLimit.allowed(ip) {
+		writeError(w, http.StatusTooManyRequests, "too many webhook deliveries; try again later")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	wh, err := s.deps.Store.GetWebhookBySlug(r.Context(), r.PathValue("slug"))
 	if err != nil {
 		s.writeStoreError(w, err)

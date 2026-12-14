@@ -5,14 +5,17 @@ package auth
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
@@ -150,4 +153,123 @@ func VerifyWebhook(wh model.Webhook, headers http.Header, body []byte) error {
 	default:
 		return fmt.Errorf("webhook: unknown secret_mode %q", wh.SecretMode)
 	}
+}
+
+// DevMiddleware authenticates every request as devUser for explicit `dev` mode.
+// Unlike Middleware it NEVER consults forwarded identity headers.
+func DevMiddleware(devUser string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(WithUser(r.Context(), strings.TrimSpace(devUser))))
+		})
+	}
+}
+
+type sessionCtxKey struct{}
+
+// WithSessionID stores the current login session ID in the context.
+func WithSessionID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, sessionCtxKey{}, id)
+}
+
+// SessionIDFromContext returns the current login session ID, or "" if absent.
+func SessionIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(sessionCtxKey{}).(string)
+	return id
+}
+
+// SessionCookieName returns the session cookie name. The __Host- prefix enforces
+// Secure + Path=/ + no Domain attributes in browsers and is only used for https.
+func SessionCookieName(secure bool) string {
+	if secure {
+		return "__Host-ratchet_session"
+	}
+	return "ratchet_session"
+}
+
+// GenerateToken returns a 32-byte random base64url token plus its SHA-256 hex hash.
+func GenerateToken() (raw, hash string, err error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", "", err
+	}
+	raw = base64.RawURLEncoding.EncodeToString(b)
+	return raw, HashToken(raw), nil
+}
+
+// HashToken returns the SHA-256 hex digest of a raw token.
+func HashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// SessionMiddlewareOptions wires the session lookup/touch calls and cookie policy
+// into SessionMiddleware.
+type SessionMiddlewareOptions struct {
+	LookupSession func(ctx context.Context, tokenHash string) (model.AuthSession, error)
+	TouchSession  func(ctx context.Context, id string, at time.Time) error
+	SecureCookies bool
+}
+
+// SessionMiddleware authenticates requests via the FIDO2 session cookie. It
+// NEVER reads X-Forwarded-* / X-Auth-Request-* headers and NEVER falls back to a
+// dev user.
+func SessionMiddleware(opts SessionMiddlewareOptions) func(http.Handler) http.Handler {
+	if opts.LookupSession == nil {
+		opts.LookupSession = func(context.Context, string) (model.AuthSession, error) {
+			return model.AuthSession{}, errors.New("auth: session lookup not configured")
+		}
+	}
+	cookieName := SessionCookieName(opts.SecureCookies)
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if c, err := r.Cookie(cookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+				sess, lerr := opts.LookupSession(r.Context(), HashToken(c.Value))
+				if lerr == nil && time.Now().Before(sess.ExpiresAt) {
+					ctx := WithSessionID(WithUser(r.Context(), sess.User), sess.ID)
+					if opts.TouchSession != nil && time.Since(sess.LastSeenAt) > 60*time.Second {
+						_ = opts.TouchSession(r.Context(), sess.ID, time.Now().UTC())
+					}
+					next.ServeHTTP(w, r.WithContext(ctx))
+					return
+				}
+			}
+
+			// Unauthenticated: JSON 401 for API/WebSocket/non-HTML clients, or a
+			// login redirect for HTML document navigations.
+			isAPI := strings.HasPrefix(r.URL.Path, "/api/")
+			isWS := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+			acceptsHTML := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
+			if isAPI || isWS || !acceptsHTML || r.Method != http.MethodGet {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"error":     "unauthorized",
+					"auth_mode": "fido",
+					"login_url": "/login",
+				})
+				return
+			}
+
+			dest := "/login"
+			if next := safeNextPath(r); next != "" {
+				dest = "/login?next=" + next
+			}
+			http.Redirect(w, r, dest, http.StatusFound)
+		})
+	}
+}
+
+// safeNextPath returns a safe relative path for the ?next= redirect parameter,
+// or "" when the request URI is not a plain same-origin path.
+func safeNextPath(r *http.Request) string {
+	uri := r.URL.RequestURI()
+	if !strings.HasPrefix(uri, "/") || strings.HasPrefix(uri, "//") {
+		return ""
+	}
+	if uri == "/login" || strings.HasPrefix(uri, "/login?") {
+		return ""
+	}
+	return uri
 }

@@ -601,6 +601,42 @@ func (s *fakeStore) DeleteWebAuthnCredential(ctx context.Context, id, user strin
 
 func (s *fakeStore) MigrateEncryptedPod(ctx context.Context, podID string) error { return nil }
 
+// --- FIDO2 login session / bootstrap stubs (unused by these tests) ---------
+
+func (s *fakeStore) CreateAuthSession(ctx context.Context, sess model.AuthSession) (model.AuthSession, error) {
+	return sess, nil
+}
+func (s *fakeStore) GetAuthSessionByTokenHash(ctx context.Context, tokenHash string) (model.AuthSession, error) {
+	return model.AuthSession{}, nil
+}
+func (s *fakeStore) TouchAuthSession(ctx context.Context, id string, at time.Time) error { return nil }
+func (s *fakeStore) ListAuthSessions(ctx context.Context, user string) ([]model.AuthSession, error) {
+	return nil, nil
+}
+func (s *fakeStore) DeleteAuthSession(ctx context.Context, id, user string) error { return nil }
+func (s *fakeStore) DeleteAllAuthSessions(ctx context.Context, user string) error { return nil }
+func (s *fakeStore) DeleteOtherAuthSessions(ctx context.Context, user, currentID string) error {
+	return nil
+}
+func (s *fakeStore) PruneExpiredAuthSessions(ctx context.Context) (int, error) { return 0, nil }
+func (s *fakeStore) CreateBootstrapToken(ctx context.Context, t model.AuthBootstrapToken) (model.AuthBootstrapToken, error) {
+	return t, nil
+}
+func (s *fakeStore) GetBootstrapTokenByHash(ctx context.Context, tokenHash string) (model.AuthBootstrapToken, error) {
+	return model.AuthBootstrapToken{}, nil
+}
+func (s *fakeStore) ConsumeBootstrapToken(ctx context.Context, tokenHash string, now time.Time) (model.AuthBootstrapToken, error) {
+	return model.AuthBootstrapToken{}, nil
+}
+func (s *fakeStore) ListLoginCredentials(ctx context.Context) ([]model.WebAuthnCredential, error) {
+	return nil, nil
+}
+func (s *fakeStore) CountLoginCredentials(ctx context.Context) (int, error) { return 0, nil }
+func (s *fakeStore) GetLoginOwnerUser(ctx context.Context) (string, error)  { return "", nil }
+func (s *fakeStore) SetWebAuthnCredentialCanLogin(ctx context.Context, credID string, canLogin bool) error {
+	return nil
+}
+
 func (s *fakeStore) GetUserSettings(ctx context.Context, user string) (*model.UserSettings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

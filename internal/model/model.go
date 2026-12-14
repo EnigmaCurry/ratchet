@@ -391,11 +391,40 @@ type WebAuthnCredential struct {
 	PublicKeyB64     string     `json:"-"`                           // base64 PKIX public key bytes
 	PRFSaltB64       string     `json:"-"`                           // base64url 32-byte PRF salt
 	WrappedKey       string     `json:"-"`                           // AES-256-GCM wrapped Vault private key under PRF output
+	CanLogin         bool       `json:"can_login"`                   // true when this key may authenticate the FIDO2 login session
+	VaultEnabled     bool       `json:"vault_enabled"`               // derived: true when WrappedKey is non-empty (a Vault-unlock factor)
 	UserVerification string     `json:"user_verification,omitempty"` // "discouraged" (touch-only, default) | "required" (PIN) | "preferred" (legacy)
 	SignCount        uint32     `json:"sign_count"`
 	Transports       []string   `json:"transports,omitempty"`
 	CreatedAt        time.Time  `json:"created_at"`
 	LastUsedAt       *time.Time `json:"last_used_at,omitempty"`
+}
+
+// AuthSession is a persistent, revocable FIDO2 login session. TokenHash is the
+// SHA-256 hex of the session cookie value and is never serialized to clients.
+type AuthSession struct {
+	ID           string    `json:"id"`
+	TokenHash    string    `json:"-"`
+	User         string    `json:"user"`
+	CredentialID string    `json:"credential_id,omitempty"`
+	UserAgent    string    `json:"user_agent,omitempty"`
+	IP           string    `json:"ip,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	LastSeenAt   time.Time `json:"last_seen_at"`
+}
+
+// AuthBootstrapToken is a strictly single-use one-time token that bootstraps the
+// first FIDO2 login passkey (or enrolls additional login keys). TokenHash is the
+// SHA-256 hex of the raw token and is never serialized.
+type AuthBootstrapToken struct {
+	ID         string     `json:"id"`
+	TokenHash  string     `json:"-"`
+	User       string     `json:"user"`
+	Purpose    string     `json:"purpose"` // "bootstrap" | "enroll"
+	CreatedAt  time.Time  `json:"created_at"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	ConsumedAt *time.Time `json:"consumed_at,omitempty"`
 }
 
 // VaultConfig stores a user's zero-knowledge Vault P-256 ECDH public key (used
@@ -820,6 +849,25 @@ type Store interface {
 	UpdateWebAuthnCredentialUsage(ctx context.Context, id string, signCount uint32, usedAt time.Time) error
 	UpdateWebAuthnCredentialSlot(ctx context.Context, id, wrappedKey, userVerification string) error
 	DeleteWebAuthnCredential(ctx context.Context, id, user string) error
+
+	// FIDO2 login sessions
+	CreateAuthSession(ctx context.Context, s AuthSession) (AuthSession, error)
+	GetAuthSessionByTokenHash(ctx context.Context, tokenHash string) (AuthSession, error)
+	TouchAuthSession(ctx context.Context, id string, at time.Time) error
+	ListAuthSessions(ctx context.Context, user string) ([]AuthSession, error)
+	DeleteAuthSession(ctx context.Context, id, user string) error
+	DeleteAllAuthSessions(ctx context.Context, user string) error
+	DeleteOtherAuthSessions(ctx context.Context, user, currentID string) error
+	PruneExpiredAuthSessions(ctx context.Context) (int, error)
+
+	// FIDO2 bootstrap tokens & login credentials
+	CreateBootstrapToken(ctx context.Context, t AuthBootstrapToken) (AuthBootstrapToken, error)
+	GetBootstrapTokenByHash(ctx context.Context, tokenHash string) (AuthBootstrapToken, error)
+	ConsumeBootstrapToken(ctx context.Context, tokenHash string, now time.Time) (AuthBootstrapToken, error)
+	ListLoginCredentials(ctx context.Context) ([]WebAuthnCredential, error)
+	CountLoginCredentials(ctx context.Context) (int, error)
+	GetLoginOwnerUser(ctx context.Context) (string, error)
+	SetWebAuthnCredentialCanLogin(ctx context.Context, credID string, canLogin bool) error
 
 	// MigrateEncryptedPod re-encrypts legacy plaintext rows for an encrypted Pod
 	// and scrubs its FTS entries. No-op for unencrypted Pods; requires an
