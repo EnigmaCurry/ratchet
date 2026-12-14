@@ -8,13 +8,13 @@ This document specifies native remote SSH access to Ratchet Pods for **Emacs TRA
 
 ### Goals
 - **Native editor ergonomics:** Full `exec`, PTY, SFTP, and local TCP forwarding so **Zed Remote** (`zed ssh://my-pod.ratchet/workspace`) and **Emacs TRAMP** (`/ssh:my-pod.ratchet:/workspace/` with `eglot`, `magit`, `rg`, `compile`, `vterm`) work natively over OpenSSH `ControlMaster`.
-- **Port-443-only ingress:** No exposed port `22` on the host or Docker containers. All traffic traverses the existing Traefik HTTPS endpoint (`wss://<host>/api/ssh/pods/<slug>/connect`) using the same self-authenticated priority-1000 bypass-router pattern as `/api/push/device/*`.
+- **Port-443-only ingress:** No exposed port `22` on the host or Docker containers. All traffic traverses Ratchet's HTTPS endpoint (`wss://<host>/api/ssh/pods/<slug>/connect`)—either directly on the standalone binary or via Traefik TCP TLS passthrough—using the same self-authenticated public mux pattern as `/api/push/device/*`.
 - **Headless FIDO2 unlock for encrypted Pods:** When an encrypted Pod is locked, `ratchet ssh-proxy` catches `423 Locked`, triggers a desktop notification and blinks your already-enrolled USB FIDO2 key over CTAP2 (`hmac-secret`, touch-only), unwraps the Pod DEK via Ratchet's existing WebAuthn PRF vault verifier, wakes the Pod, and transparently upgrades to SSH—no terminal prompt or browser tab required.
 - **Zero-root, daemonless Pod SSH:** No background `sshd` daemon and no root privileges inside Pod containers. Each SSH connection executes `sshd -i` (inetd mode) as `ratchet` (`1000:1000`) over a `docker exec` non-TTY multiplexed stream (`Tty: false`), preserving `/workspace/home/.ssh/ratchet_host_ed25519_key` across stateless container reaps.
 - **Zero new Go dependencies & `CGO_ENABLED=0` static builds:** Pure-Go RFC 6455 WebSocket client and pure-Go Linux `/dev/hidraw*` CTAP2 `hmac-secret` implementation (with `fido2-assert` and browser `?unlock=<slug>` fallbacks) keep `go.mod` lean and cross-compilation static.
 - **Strict security boundaries:**
   - Opt-in per Pod (`pods.ssh_enabled`, default `false`).
-  - Scoped, revocable workstation credentials (`ssh_clients`) paired via 5-minute single-use pair codes (`ssh_pair_codes`)—never general admin API tokens and never `oauth2-proxy` cookie extraction.
+  - Scoped, revocable workstation credentials (`ssh_clients`) paired via 5-minute single-use pair codes (`ssh_pair_codes`)—never general admin API tokens and never browser session cookie extraction.
   - Revoking a workstation immediately closes all active SSH tunnels belonging to that workstation.
   - FIDO auto-lockout and manual `Lock Pod` immediately terminate active SSH sessions and unmount `gocryptfs`.
   - SSH activity never silently extends a Pod's FIDO auto-lockout countdown.
@@ -59,7 +59,7 @@ sequenceDiagram
 ```
 
 ### Layer 0 — One-Time Workstation Pairing
-1. In the browser UI (**User Menu → SSH Access**, authenticated by `oauth2-proxy`), the operator clicks **Generate Pair Code**. Ratchet creates a 128-bit random URL-safe code, stores only its SHA-256 digest in `ssh_pair_codes` with a 5-minute TTL, and displays the code along with a copyable `ratchet ssh-login` command.
+1. In the browser UI (**User Menu → SSH Access**, authenticated by your FIDO2 login session), the operator clicks **Generate Pair Code**. Ratchet creates a 128-bit random URL-safe code, stores only its SHA-256 digest in `ssh_pair_codes` with a 5-minute TTL, and displays the code along with a copyable `ratchet ssh-login` command.
 2. On the workstation, the operator runs:
    ```bash
    ratchet ssh-login https://ratchet.d.rymcg.tech --code <pair-code>
@@ -174,7 +174,7 @@ Migrations follow Ratchet's idempotent `schemaStatements` + `ALTER TABLE` patter
 
 ## 4. HTTP & WebSocket API Reference
 
-### 4.1 Browser-Authenticated Endpoints (behind `oauth2-proxy`)
+### 4.1 Browser-Authenticated Endpoints (behind FIDO2 session auth)
 | Method & Path | Purpose |
 | :--- | :--- |
 | `POST /api/ssh/pair-code` | Mint a 5-minute single-use workstation pair code `{code, expires_at, server_url}`. |
@@ -184,8 +184,8 @@ Migrations follow Ratchet's idempotent `schemaStatements` + `ALTER TABLE` patter
 | `POST /api/ssh/keys` | Enroll a validated OpenSSH public key (`{name, public_key}`). |
 | `DELETE /api/ssh/keys/{id}` | Delete an enrolled SSH public key. |
 
-### 4.2 Self-Authenticated Workstation Endpoints (priority-1000 Traefik bypass)
-Traefik routes `PathPrefix('/api/ssh/client/') || PathPrefix('/api/ssh/pods/')` at priority `1000` directly to Ratchet without `forward-auth@docker`.
+### 4.2 Self-Authenticated Workstation Endpoints (root mux)
+Ratchet registers `/api/ssh/client/*` and `/api/ssh/pods/*` directly on its root `s.mux` (outside browser session-cookie middleware) so `ratchet ssh-login` and `ratchet ssh-proxy` authenticate with pairing codes or `Bearer <client_id>.<client_secret>` directly over HTTPS (standalone or via Traefik TCP TLS passthrough).
 
 | Method & Path | Auth | Purpose |
 | :--- | :--- | :--- |

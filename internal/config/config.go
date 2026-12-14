@@ -1,9 +1,13 @@
 package config
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,20 +17,39 @@ import (
 // Config holds daemon-level settings loaded from environment variables.
 type Config struct {
 	ListenAddr           string
+	ListenAddrExplicit   bool
 	DataDir              string
 	DBPath               string
 	BlobsDir             string
 	GlobalSkillsDir      string
 	GlobalSkillsHostPath string
 
-	// Auth (oauth2-proxy ForwardAuth via Traefik) & Zero-Knowledge Pod Vault
+	// TLS (HTTPS only and always: default selfsigned on 127.0.0.1:8443;
+	// set RATCHET_TLS_MODE=acme-alpn|acme-dns|files for CA-signed certs)
+	TLSMode                   string // "" (selfsigned), "selfsigned", "acme-alpn", "acme-dns", "files"
+	TLSDomain                 string // trimmed lowercased
+	ACMEEmail                 string
+	ACMEStaging               bool
+	ACMEDNSServer             string
+	ACMEDNSCredentialsFile    string
+	TLSCertFile               string
+	TLSKeyFile                string
+	TLSStorageDir             string
+	ProxyProtocolTrustedCIDRs []string // CIDRs/IPs allowed to send HAProxy PROXY Protocol v1/v2 (e.g. Traefik TLS passthrough)
+
+	// Auth (default: built-in single-owner FIDO2/WebAuthn; set RATCHET_AUTH_MODE=proxy for Traefik/oauth2-proxy) & Zero-Knowledge Pod Vault
 	AuthUserHeader   string
 	DevUser          string
+	AuthMode         string // "" (fido), "fido", "proxy", "dev"
+	PublicURL        string // canonical internet-facing origin (https://...)
+	OwnerUser        string // default owner for built-in FIDO2 single-owner login
+	SessionTTLS      int    // FIDO2 login session lifetime (seconds)
 	DefaultAutoLockS int
 	WebAuthnRPID     string
 	WebAuthnOrigin   string
 
-	// Docker / Sandbox
+	// Docker / Podman (experimental) / Sandbox
+	ContainerRuntime   string // ""/"auto", "docker", "podman" (experimental)
 	DockerHost         string
 	SandboxImage       string
 	DefaultIdleReapS   int
@@ -82,13 +105,11 @@ type Config struct {
 // FromEnv loads configuration from environment variables with sensible defaults.
 func FromEnv() Config {
 	dataDir := envStr("RATCHET_DATA_DIR", "/data")
-	dockerHost := envStr("RATCHET_DOCKER_HOST", os.Getenv("DOCKER_HOST"))
-	if dockerHost == "" {
-		dockerHost = resolveDockerContextHost()
-	}
-	if dockerHost == "" {
-		dockerHost = "unix:///var/run/docker.sock"
-	}
+	listenAddr := envStr("RATCHET_LISTEN_ADDR", "127.0.0.1:8443")
+	listenAddrExplicit := strings.TrimSpace(os.Getenv("RATCHET_LISTEN_ADDR")) != ""
+	tlsMode := strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_TLS_MODE")))
+	containerRuntime := strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_CONTAINER_RUNTIME")))
+	dockerHost := resolveContainerHost(containerRuntime)
 
 	maxConc := envInt("RATCHET_LLM_MAX_CONCURRENT", envInt("LLM_MAX_CONCURRENT", 1))
 	if maxConc < 1 {
@@ -142,19 +163,36 @@ func FromEnv() Config {
 	}
 
 	return Config{
-		ListenAddr:           envStr("RATCHET_LISTEN_ADDR", ":8080"),
+		ListenAddr:           listenAddr,
+		ListenAddrExplicit:   listenAddrExplicit,
 		DataDir:              dataDir,
 		DBPath:               envStr("RATCHET_DB_PATH", filepath.Join(dataDir, "ratchet.db")),
 		BlobsDir:             filepath.Join(dataDir, "blobs"),
 		GlobalSkillsDir:      filepath.Join(dataDir, "skills"),
 		GlobalSkillsHostPath: os.Getenv("RATCHET_GLOBAL_SKILLS_HOST_PATH"),
 
+		TLSMode:                   tlsMode,
+		TLSDomain:                 strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_TLS_DOMAIN"))),
+		ACMEEmail:                 strings.TrimSpace(os.Getenv("RATCHET_ACME_EMAIL")),
+		ACMEStaging:               envBool("RATCHET_ACME_STAGING", false),
+		ACMEDNSServer:             envStr("RATCHET_ACME_DNS_SERVER", "https://auth.acme-dns.io"),
+		ACMEDNSCredentialsFile:    envStr("RATCHET_ACME_DNS_CREDENTIALS_FILE", filepath.Join(dataDir, "tls", "acme-dns.json")),
+		TLSCertFile:               strings.TrimSpace(os.Getenv("RATCHET_TLS_CERT_FILE")),
+		TLSKeyFile:                strings.TrimSpace(os.Getenv("RATCHET_TLS_KEY_FILE")),
+		TLSStorageDir:             envStr("RATCHET_TLS_STORAGE_DIR", filepath.Join(dataDir, "tls", "certmagic")),
+		ProxyProtocolTrustedCIDRs: parseCSVList(os.Getenv("RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS")),
+
 		AuthUserHeader:   envStr("RATCHET_AUTH_USER_HEADER", "X-Auth-Request-Email"),
 		DevUser:          strings.TrimSpace(os.Getenv("RATCHET_DEV_USER")),
+		AuthMode:         strings.ToLower(strings.TrimSpace(os.Getenv("RATCHET_AUTH_MODE"))),
+		PublicURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_PUBLIC_URL")), "/"),
+		OwnerUser:        envStr("RATCHET_OWNER_USER", "owner"),
+		SessionTTLS:      sessionTTLS(),
 		DefaultAutoLockS: autoLockS,
 		WebAuthnRPID:     strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_RP_ID")),
 		WebAuthnOrigin:   strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_ORIGIN")), "/"),
 
+		ContainerRuntime:   containerRuntime,
 		DockerHost:         dockerHost,
 		SandboxImage:       envStr("RATCHET_SANDBOX_IMAGE", "ratchet-sandbox:latest"),
 		DefaultIdleReapS:   envInt("RATCHET_IDLE_REAP_SECONDS", envInt("IDLE_REAP_GRACE_SECONDS", 120)),
@@ -347,4 +385,358 @@ func envBool(key string, def bool) bool {
 	default:
 		return def
 	}
+}
+
+// sessionTTLS resolves the FIDO2 login session lifetime with a 300s floor.
+func sessionTTLS() int {
+	n := envInt("RATCHET_SESSION_TTL_SECONDS", 7*24*3600)
+	if n < 300 {
+		n = 300
+	}
+	return n
+}
+
+// EffectiveAuthMode resolves the active authentication strategy. Unset
+// defaults to "fido" (secure-by-default bare-binary mode: never trusts
+// forwarded identity/host/IP headers or RATCHET_DEV_USER). Reverse-proxy
+// deployments (e.g. Traefik + oauth2-proxy) must explicitly set
+// RATCHET_AUTH_MODE=proxy.
+func (c Config) EffectiveAuthMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.AuthMode)) {
+	case "proxy":
+		return "proxy"
+	case "dev":
+		return "dev"
+	default:
+		return "fido"
+	}
+}
+
+// TrustProxyHeaders reports whether reverse-proxy forwarding headers
+// (X-Forwarded-For / X-Real-IP / X-Forwarded-Host / X-Forwarded-Proto) may be
+// trusted. Only proxy mode trusts them.
+func (c Config) TrustProxyHeaders() bool { return c.EffectiveAuthMode() == "proxy" }
+
+// EffectiveOrigin returns the pinned internet-facing origin (https://host) to
+// use for WebAuthn origin checks and CSRF validation.
+func (c Config) EffectiveOrigin() string {
+	if o := strings.TrimRight(strings.TrimSpace(c.WebAuthnOrigin), "/"); o != "" {
+		return o
+	}
+	if p := strings.TrimSpace(c.PublicURL); p != "" {
+		if u, err := url.Parse(p); err == nil && u.Scheme == "https" && u.Host != "" {
+			return u.Scheme + "://" + strings.ToLower(u.Host)
+		}
+	}
+	// Derive from configured TLS domain.
+	if d := c.EffectiveTLSDomain(); d != "" {
+		origin := "https://" + d
+		addr := c.EffectiveListenAddr()
+		if _, port, err := net.SplitHostPort(addr); err == nil && port != "" && port != "443" {
+			origin += ":" + port
+		}
+		return origin
+	}
+	return ""
+}
+
+// EffectiveRPID returns the WebAuthn RP ID (hostname without port, lowercased).
+func (c Config) EffectiveRPID() string {
+	if rp := strings.TrimSpace(c.WebAuthnRPID); rp != "" {
+		return strings.ToLower(rp)
+	}
+	origin := c.EffectiveOrigin()
+	if origin == "" {
+		return ""
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+// EffectiveTLSMode resolves the active TLS strategy. Ratchet always serves
+// HTTPS; unset defaults to "selfsigned" for zero-config dev/LAN TLS.
+func (c Config) EffectiveTLSMode() string {
+	switch strings.ToLower(strings.TrimSpace(c.TLSMode)) {
+	case "acme-dns":
+		return "acme-dns"
+	case "acme-alpn":
+		return "acme-alpn"
+	case "files":
+		return "files"
+	default:
+		return "selfsigned"
+	}
+}
+
+// tlsDomainCandidate returns the raw TLS domain, derived from TLSDomain or the
+// hostname of PublicURL/WebAuthnOrigin/WebAuthnRPID, WITHOUT calling
+// EffectiveOrigin/EffectiveRPID (avoiding mutual recursion) and WITHOUT
+// filtering loopback/IP literals.
+func (c Config) tlsDomainCandidate() string {
+	if d := strings.ToLower(strings.TrimSpace(c.TLSDomain)); d != "" {
+		return d
+	}
+	for _, rawURL := range []string{c.PublicURL, c.WebAuthnOrigin} {
+		if p := strings.TrimSpace(rawURL); p != "" {
+			if u, err := url.Parse(p); err == nil && u.Host != "" {
+				if h := strings.ToLower(strings.TrimSpace(u.Hostname())); h != "" {
+					return h
+				}
+			}
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(c.WebAuthnRPID))
+}
+
+// EffectiveTLSDomain returns the TLS certificate domain, excluding empty,
+// localhost, and raw IP literals (which ACME cannot issue for).
+func (c Config) EffectiveTLSDomain() string {
+	d := c.tlsDomainCandidate()
+	if d == "" || isLoopbackHost(d) || isIPLiteral(d) {
+		return ""
+	}
+	return d
+}
+
+// isIPLiteral reports whether host is a raw IPv4 or IPv6 address.
+func isIPLiteral(host string) bool {
+	return net.ParseIP(strings.Trim(host, "[]")) != nil
+}
+
+// EffectiveListenAddr returns the HTTPS listen address: when
+// RATCHET_LISTEN_ADDR is not explicitly set, defaults to 127.0.0.1:8443 for
+// selfsigned dev TLS and :443 for ACME/files TLS.
+func (c Config) EffectiveListenAddr() string {
+	if !c.ListenAddrExplicit {
+		switch c.EffectiveTLSMode() {
+		case "selfsigned":
+			if c.ListenAddr == "" {
+				return "127.0.0.1:8443"
+			}
+		case "acme-dns", "acme-alpn", "files":
+			return ":443"
+		}
+	}
+	return c.ListenAddr
+}
+
+// isLoopbackHost reports whether host is localhost, 127.0.0.1, or [::1].
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	switch h {
+	case "localhost", "127.0.0.1", "[::1]", "::1":
+		return true
+	}
+	return false
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	if addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	return isLoopbackHost(host)
+}
+
+// SecureCookies always returns true because Ratchet always serves HTTPS.
+func (c Config) SecureCookies() bool {
+	return true
+}
+
+// Validate rejects unsafe or contradictory authentication configuration.
+func (c Config) Validate() error {
+	switch strings.ToLower(strings.TrimSpace(c.AuthMode)) {
+	case "", "proxy", "fido", "dev":
+	default:
+		return fmt.Errorf("config: unknown RATCHET_AUTH_MODE %q (must be empty, \"proxy\", \"fido\", or \"dev\")", c.AuthMode)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(c.ContainerRuntime)) {
+	case "", "auto", "docker", "podman":
+	default:
+		return fmt.Errorf("config: unknown RATCHET_CONTAINER_RUNTIME %q (must be empty, \"auto\", \"docker\", or \"podman\")", c.ContainerRuntime)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(c.TLSMode)) {
+	case "", "selfsigned", "acme-alpn", "acme-dns", "files":
+	default:
+		return fmt.Errorf("config: unknown RATCHET_TLS_MODE %q (Ratchet serves HTTPS only; must be empty, \"selfsigned\", \"acme-alpn\", \"acme-dns\", or \"files\")", c.TLSMode)
+	}
+
+	switch c.EffectiveTLSMode() {
+	case "acme-alpn", "acme-dns":
+		raw := c.tlsDomainCandidate()
+		if raw == "" {
+			return fmt.Errorf("config: RATCHET_TLS_MODE=%s requires RATCHET_TLS_DOMAIN (or RATCHET_PUBLIC_URL/RATCHET_WEBAUTHN_RP_ID with a public hostname)", c.EffectiveTLSMode())
+		}
+		if isLoopbackHost(raw) || isIPLiteral(raw) {
+			return fmt.Errorf("config: RATCHET_TLS_MODE=%s cannot use localhost or IP address %q as the ACME domain", c.EffectiveTLSMode(), raw)
+		}
+	case "files":
+		if strings.TrimSpace(c.TLSCertFile) == "" || strings.TrimSpace(c.TLSKeyFile) == "" {
+			return fmt.Errorf("config: RATCHET_TLS_MODE=files requires RATCHET_TLS_CERT_FILE and RATCHET_TLS_KEY_FILE")
+		}
+	}
+
+	for _, raw := range c.ProxyProtocolTrustedCIDRs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			if _, _, err := net.ParseCIDR(s); err != nil {
+				return fmt.Errorf("config: invalid RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS entry %q: %w", s, err)
+			}
+		} else if net.ParseIP(s) == nil {
+			return fmt.Errorf("config: invalid RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS entry %q (must be IP or CIDR)", s)
+		}
+	}
+
+	if p := strings.TrimSpace(c.PublicURL); p != "" {
+		u, err := url.Parse(p)
+		if err != nil || u.Host == "" {
+			return fmt.Errorf("config: RATCHET_PUBLIC_URL %q must be an absolute https:// origin with a host", p)
+		}
+		if u.Scheme != "https" {
+			return fmt.Errorf("config: RATCHET_PUBLIC_URL must use https:// (Ratchet is HTTPS-only); got %q", p)
+		}
+		if u.Path != "" && u.Path != "/" {
+			return fmt.Errorf("config: RATCHET_PUBLIC_URL must have no path; got %q", p)
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("config: RATCHET_PUBLIC_URL must have no query or fragment; got %q", p)
+		}
+	}
+
+	switch c.EffectiveAuthMode() {
+	case "fido":
+		if strings.TrimSpace(c.DevUser) != "" {
+			return fmt.Errorf("config: RATCHET_DEV_USER cannot be set when RATCHET_AUTH_MODE=fido")
+		}
+		if c.EffectiveOrigin() == "" && !isLoopbackListenAddr(c.ListenAddr) {
+			return fmt.Errorf("config: RATCHET_AUTH_MODE=fido requires RATCHET_PUBLIC_URL or RATCHET_WEBAUTHN_ORIGIN to pin the origin/RP ID (listen addr %q is not loopback)", c.ListenAddr)
+		}
+	case "dev":
+		if strings.TrimSpace(c.DevUser) == "" {
+			return fmt.Errorf("config: RATCHET_AUTH_MODE=dev requires RATCHET_DEV_USER")
+		}
+	}
+	return nil
+}
+
+// LoadEnvFile parses a KEY=VALUE file and calls os.Setenv ONLY for keys not
+// already present in the process environment, so explicit environment variables
+// always win over file-provided values. It supports full-line `#` comments, an
+// optional `export ` prefix, and single- or double-quoted values.
+func LoadEnvFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		if len(val) >= 2 {
+			if (val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'') {
+				val = val[1 : len(val)-1]
+			}
+		}
+		if _, exists := os.LookupEnv(key); exists {
+			continue
+		}
+		_ = os.Setenv(key, val)
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("config: parse env file %q: line %d: %w", path, lineNo, err)
+	}
+	return nil
+}
+
+// resolveContainerHost resolves the Docker/Podman API socket or endpoint
+// honoring explicit env vars, Docker contexts, and rootless Podman sockets.
+func resolveContainerHost(runtime string) string {
+	for _, k := range []string{"RATCHET_DOCKER_HOST", "RATCHET_CONTAINER_HOST", "DOCKER_HOST", "CONTAINER_HOST"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	podmanSock := findPodmanSocket()
+	switch strings.ToLower(strings.TrimSpace(runtime)) {
+	case "podman":
+		if podmanSock != "" {
+			return "unix://" + podmanSock
+		}
+		if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
+			return "unix://" + filepath.Join(xdg, "podman", "podman.sock")
+		}
+		return "unix://" + filepath.Join("/run/user", strconv.Itoa(os.Getuid()), "podman", "podman.sock")
+	case "docker":
+		if h := resolveDockerContextHost(); h != "" {
+			return h
+		}
+		return "unix:///var/run/docker.sock"
+	default:
+		if h := resolveDockerContextHost(); h != "" {
+			return h
+		}
+		if _, err := os.Stat("/var/run/docker.sock"); err == nil {
+			return "unix:///var/run/docker.sock"
+		}
+		if podmanSock != "" {
+			return "unix://" + podmanSock
+		}
+		return "unix:///var/run/docker.sock"
+	}
+}
+
+func parseCSVList(raw string) []string {
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func findPodmanSocket() string {
+	var candidates []string
+	if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
+		candidates = append(candidates, filepath.Join(xdg, "podman", "podman.sock"))
+	}
+	uidSock := filepath.Join("/run/user", strconv.Itoa(os.Getuid()), "podman", "podman.sock")
+	if len(candidates) == 0 || candidates[0] != uidSock {
+		candidates = append(candidates, uidSock)
+	}
+	candidates = append(candidates, "/run/podman/podman.sock")
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
 }

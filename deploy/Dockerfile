@@ -43,6 +43,6 @@ COPY --from=build /out/ratchet /usr/local/bin/ratchet
 
 WORKDIR /data
 USER ratchet
-EXPOSE 8080
+EXPOSE 8443
 
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/ratchet"]

@@ -251,6 +251,11 @@ func (s *SQLiteStore) migrate() error {
 			return fmt.Errorf("store: migrate webauthn_credentials.user_verification: %w", err)
 		}
 	}
+	if _, err := s.db.Exec(`ALTER TABLE webauthn_credentials ADD COLUMN can_login INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("store: migrate webauthn_credentials.can_login: %w", err)
+		}
+	}
 
 	// Scrub any pre-existing FTS rows that duplicate plaintext message bodies of
 	// encrypted Pods (recreating the triggers above does not rewrite the index).

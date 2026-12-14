@@ -147,6 +147,7 @@ func (s *Server) handleReupPodUnlockBegin(w http.ResponseWriter, r *http.Request
 		}
 	} else {
 		creds, _ := s.deps.Store.ListWebAuthnCredentials(r.Context(), user)
+		creds = vaultWrappedCredentials(creds)
 		if len(creds) == 0 {
 			writeError(w, http.StatusBadRequest, "No hardware security keys are enrolled for this account.")
 			return
@@ -307,6 +308,11 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 	}
 	if v, e := strconv.Atoi(r.URL.Query().Get("rows")); e == nil && v >= 1 && v <= 500 {
 		rows = v
+	}
+
+	requireOrigin := s.deps.Cfg.EffectiveAuthMode() == "fido"
+	if !s.checkWebSocketOrigin(w, r, requireOrigin) {
+		return
 	}
 
 	ws, err := upgradeWebSocket(w, r)

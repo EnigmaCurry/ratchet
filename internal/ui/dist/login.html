@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0b0e14" />
+  <title>Sign in — Ratchet</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <style>
+    :root {
+      --bg-0: #0b0e14;
+      --bg-1: #10141d;
+      --bg-2: #151a25;
+      --bg-3: #1c2332;
+      --border: #232b3a;
+      --border-strong: #2e3949;
+      --text: #e6edf3;
+      --text-dim: #8b98ab;
+      --text-faint: #5d6a7d;
+      --accent: #4f9cf9;
+      --accent-soft: #2b5b8f;
+      --green: #7ee787;
+      --amber: #e3b341;
+      --red: #f85149;
+      --mono: "SFMono-Regular", "JetBrains Mono", "Fira Code", ui-monospace, Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", "Helvetica Neue", Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: radial-gradient(1200px 700px at 50% -10%, #141b28 0%, var(--bg-0) 55%) fixed, var(--bg-0);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+    body {
+      display: grid;
+      place-items: center;
+      padding: 32px 16px;
+      min-height: 100vh;
+      min-height: 100dvh;
+    }
+    .card {
+      width: 100%;
+      max-width: 26rem;
+      padding: 28px 26px 26px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: linear-gradient(180deg, var(--bg-1), var(--bg-0));
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 6px;
+    }
+    .logo-mark { width: 26px; height: 26px; flex: 0 0 auto; }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      letter-spacing: 0.04em;
+      font-weight: 700;
+    }
+    .subtitle {
+      margin: 0 0 20px;
+      color: var(--text-dim);
+      font-size: 13px;
+    }
+    .subtitle code, .hint code {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--bg-2);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 5px;
+      color: var(--text);
+    }
+    .error {
+      display: block;
+      margin: 0 0 16px;
+      padding: 10px 12px;
+      border: 1px solid rgba(248, 81, 73, 0.5);
+      border-radius: 8px;
+      background: rgba(248, 81, 73, 0.12);
+      color: #ffb4af;
+      font-size: 12.5px;
+      overflow-wrap: anywhere;
+    }
+    .status {
+      display: block;
+      margin: 14px 0 0;
+      color: var(--text-dim);
+      font-size: 12px;
+      min-height: 18px;
+      text-align: center;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      padding: 12px 16px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-2);
+      color: var(--text);
+      font: inherit;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--bg-3); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn.primary:hover { background: #3f8de4; }
+    .link {
+      display: inline-block;
+      margin-top: 14px;
+      width: 100%;
+      background: none;
+      border: 0;
+      padding: 0;
+      color: var(--text-faint);
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      text-align: center;
+    }
+    .link:hover { color: var(--text-dim); }
+    .link.left { text-align: left; margin-top: 12px; }
+    .field {
+      display: block;
+      margin: 0 0 14px;
+    }
+    .field label {
+      display: block;
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+      text-transform: uppercase;
+      color: var(--text-dim);
+      margin-bottom: 6px;
+    }
+    .field input {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-0);
+      color: var(--text);
+      font: inherit;
+      font-size: 13.5px;
+    }
+    .field input:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(79, 156, 249, 0.15);
+    }
+    .field .hint {
+      display: block;
+      margin-top: 5px;
+      color: var(--text-faint);
+      font-size: 11px;
+    }
+    .divider {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 18px 0 6px;
+      color: var(--text-faint);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+    }
+    .divider::before, .divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+    .hint { color: var(--text-faint); font-size: 11.5px; margin: 10px 0 0; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="card" role="main">
+    <div class="brand">
+      <svg class="logo-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="4.4" stroke="#4f9cf9" stroke-width="2"/>
+        <path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M18.7 5.3l-1.8 1.8M7.1 16.9l-1.8 1.8" stroke="#4f9cf9" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+      <h1>Ratchet</h1>
+    </div>
+    <p class="subtitle">Sign in with your FIDO2 security key / passkey to continue.</p>
+
+    <div id="error" class="error" role="alert" hidden></div>
+
+    <section id="signin-view">
+      <button type="button" id="signin-btn" class="btn primary">🔑 Sign in with Security Key / Passkey</button>
+      <button type="button" id="show-bootstrap" class="link">Lost your key? Enroll with CLI bootstrap token</button>
+    </section>
+
+    <section id="enroll-view" hidden>
+      <form id="enroll-form" novalidate>
+        <div class="field">
+          <label for="token">Bootstrap token</label>
+          <input type="text" id="token" name="token" autocomplete="off" spellcheck="false" placeholder="ratchet-bootstrap-…" />
+        </div>
+        <div class="field">
+          <label for="user">Account name / email (optional)</label>
+          <input type="text" id="user" name="user" autocomplete="username" placeholder="owner" />
+          <span class="hint">Defaults to the bootstrap token's account when left blank.</span>
+        </div>
+        <div class="field">
+          <label for="key_name">Key label</label>
+          <input type="text" id="key_name" name="key_name" value="Primary Security Key" autocomplete="off" />
+        </div>
+        <button type="submit" id="register-btn" class="btn primary">🔑 Register Security Key / Passkey</button>
+      </form>
+      <button type="button" id="show-signin" class="link left" hidden>Already have a key? Sign in</button>
+      <div class="divider">First-run bootstrap</div>
+      <p class="hint">Run <code>ratchet auth bootstrap</code> on the host to print a one-time enrollment token, then paste it above to register your first login passkey.</p>
+    </section>
+
+    <p id="status" class="status" aria-live="polite"></p>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var $ = function (sel) { return document.querySelector(sel); };
+
+      // --- base64url helpers -------------------------------------------------
+      function b64UrlToBuf(s) {
+        var norm = String(s || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+        var pad = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+        var bin = atob(pad);
+        var out = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+      }
+      function bufToB64Url(buf) {
+        if (!buf) return "";
+        var bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+        var bin = "";
+        for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      }
+
+      function decodeCreationOptions(pk) {
+        var opts = Object.assign({}, pk, {
+          challenge: b64UrlToBuf(pk.challenge),
+          user: Object.assign({}, pk.user, { id: b64UrlToBuf(pk.user.id) }),
+          excludeCredentials: (pk.excludeCredentials || []).map(function (c) {
+            return Object.assign({}, c, { id: b64UrlToBuf(c.id) });
+          }),
+        });
+        if (pk.extensions && pk.extensions.prf && pk.extensions.prf.eval && pk.extensions.prf.eval.first) {
+          opts.extensions = {
+            prf: { eval: { first: b64UrlToBuf(pk.extensions.prf.eval.first) } },
+          };
+        }
+        return opts;
+      }
+
+      function decodeRequestOptions(pk) {
+        var opts = Object.assign({}, pk, {
+          challenge: b64UrlToBuf(pk.challenge),
+          allowCredentials: (pk.allowCredentials || []).map(function (c) {
+            return Object.assign({}, c, { id: b64UrlToBuf(c.id) });
+          }),
+        });
+        if (pk.extensions && pk.extensions.prf && pk.extensions.prf.eval && pk.extensions.prf.eval.first) {
+          opts.extensions = {
+            prf: { eval: { first: b64UrlToBuf(pk.extensions.prf.eval.first) } },
+          };
+        }
+        return opts;
+      }
+
+      // --- ?next= handling --------------------------------------------------
+      function safeNext() {
+        var params = new URLSearchParams(window.location.search);
+        var raw = (params.get("next") || "").trim();
+        if (raw && raw.charAt(0) === "/" && raw.slice(0, 2) !== "//") {
+          var pathOnly = raw.split(/[?#]/)[0];
+          if (pathOnly !== "/login" && pathOnly !== "/login/") return raw;
+        }
+        return "/";
+      }
+
+      // --- #bootstrap= handling (kept in JS memory only) --------------------
+      var bootstrapToken = "";
+      if (window.location.hash) {
+        var m = window.location.hash.match(/^#bootstrap=([\s\S]*)$/);
+        if (m) {
+          try { bootstrapToken = decodeURIComponent(m[1]); } catch (e) { bootstrapToken = m[1]; }
+          history.replaceState(null, "", window.location.pathname + window.location.search);
+        }
+      }
+
+      var initialized = false;
+
+      function setError(msg) {
+        var el = $("#error");
+        if (msg) { el.textContent = msg; el.hidden = false; }
+        else { el.textContent = ""; el.hidden = true; }
+      }
+      function setStatus(msg) {
+        $("#status").textContent = msg || "";
+      }
+      function setBusy(busy) {
+        $("#signin-btn").disabled = busy;
+        $("#register-btn").disabled = busy;
+        if (busy) {
+          $("#signin-btn").textContent = "Waiting for your key…";
+          $("#register-btn").textContent = "Waiting for your key…";
+        } else {
+          $("#signin-btn").textContent = "🔑 Sign in with Security Key / Passkey";
+          $("#register-btn").textContent = "🔑 Register Security Key / Passkey";
+        }
+      }
+
+      function showSignInView() {
+        $("#signin-view").hidden = false;
+        $("#enroll-view").hidden = true;
+        $("#show-signin").hidden = true;
+        setError("");
+        setStatus("");
+      }
+      function showEnrollView() {
+        $("#signin-view").hidden = true;
+        $("#enroll-view").hidden = false;
+        $("#show-signin").hidden = !initialized;
+        $("#token").value = bootstrapToken || "";
+        setError("");
+        setStatus("");
+      }
+
+      function postJSON(url, body) {
+        return fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(body || {}),
+        }).then(function (res) {
+          return res.text().then(function (text) {
+            var data = null;
+            if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
+            if (!res.ok) {
+              var msg = res.status + " " + res.statusText;
+              if (data && typeof data === "object" && (data.error || data.message)) msg = data.error || data.message;
+              var err = new Error(msg);
+              err.status = res.status;
+              throw err;
+            }
+            return data;
+          });
+        });
+      }
+
+      function webAuthnUnavailable() {
+        return !(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create && navigator.credentials.get);
+      }
+
+      // Friendlier messages for the common WebAuthn failure modes.
+      function friendlyError(err) {
+        var name = err && err.name;
+        if (err && err.status === 429) {
+          return "Too many attempts — please wait a few minutes and try again.";
+        }
+        if (name === "NotAllowedError" || name === "AbortError") {
+          return "Passkey prompt was cancelled or timed out. Tap the button again to retry.";
+        }
+        if (err && typeof err.message === "string" && err.message) return err.message;
+        return String(err || "Something went wrong.");
+      }
+
+      function handleAuthError(err) {
+        setError(friendlyError(err));
+      }
+
+      // --- First-run / enroll passkey --------------------------------------
+      async function registerPasskey() {
+        if (webAuthnUnavailable()) {
+          setError("WebAuthn is unavailable in this browser context. Ratchet login requires HTTPS (or localhost) and a FIDO2 security key / passkey.");
+          return;
+        }
+        var token = ($("#token").value || "").trim();
+        var user = ($("#user").value || "").trim();
+        var keyName = ($("#key_name").value || "").trim() || "Primary Security Key";
+        if (!token) { setError("A bootstrap token is required to register a passkey."); return; }
+        setBusy(true);
+        setError("");
+        try {
+          setStatus("Requesting passkey registration…");
+          var begin = await postJSON("/api/auth/bootstrap/begin", { token: token, user: user, key_name: keyName });
+          setStatus("Touch your security key to register it…");
+          var cred = await navigator.credentials.create({ publicKey: decodeCreationOptions(begin.public_key) });
+          if (!cred) throw new Error("Passkey registration was cancelled.");
+          var transports = (typeof cred.response.getTransports === "function" ? (cred.response.getTransports() || []) : []);
+          var fin = await postJSON("/api/auth/bootstrap/finish", {
+            token: token,
+            challenge_id: begin.challenge_id,
+            key_name: keyName,
+            credential_id: bufToB64Url(cred.rawId),
+            client_data_json: bufToB64Url(cred.response.clientDataJSON),
+            attestation_object: bufToB64Url(cred.response.attestationObject),
+            transports: transports,
+          });
+          if (fin && fin.ok) {
+            setStatus("Passkey registered — redirecting…");
+            window.location.replace(safeNext());
+          } else {
+            throw new Error("Passkey registration did not complete.");
+          }
+        } catch (err) {
+          handleAuthError(err);
+        } finally {
+          setBusy(false);
+          setStatus("");
+        }
+      }
+
+      // --- Sign in ----------------------------------------------------------
+      async function signIn() {
+        if (webAuthnUnavailable()) {
+          setError("WebAuthn is unavailable in this browser context. Ratchet login requires HTTPS (or localhost) and a FIDO2 security key / passkey.");
+          return;
+        }
+        setBusy(true);
+        setError("");
+        try {
+          setStatus("Requesting sign-in…");
+          var begin = await postJSON("/api/auth/login/begin", {});
+          setStatus("Touch your security key to sign in…");
+          var cred = await navigator.credentials.get({ publicKey: decodeRequestOptions(begin.public_key) });
+          if (!cred) throw new Error("Sign-in was cancelled.");
+          var fin = await postJSON("/api/auth/login/finish", {
+            challenge_id: begin.challenge_id,
+            credential_id: bufToB64Url(cred.rawId),
+            client_data_json: bufToB64Url(cred.response.clientDataJSON),
+            authenticator_data: bufToB64Url(cred.response.authenticatorData),
+            signature: bufToB64Url(cred.response.signature),
+            user_handle: cred.response.userHandle ? bufToB64Url(cred.response.userHandle) : "",
+          });
+          if (fin && fin.ok) {
+            setStatus("Signed in — redirecting…");
+            window.location.replace(safeNext());
+          } else {
+            throw new Error("Sign-in did not complete.");
+          }
+        } catch (err) {
+          handleAuthError(err);
+        } finally {
+          setBusy(false);
+          setStatus("");
+        }
+      }
+
+      $("#enroll-form").addEventListener("submit", function (e) {
+        e.preventDefault();
+        registerPasskey();
+      });
+      $("#signin-btn").addEventListener("click", signIn);
+      $("#show-bootstrap").addEventListener("click", showEnrollView);
+      $("#show-signin").addEventListener("click", showSignInView);
+
+      // --- Boot -------------------------------------------------------------
+      (async function init() {
+        try {
+          var res = await fetch("/api/auth/status", { cache: "no-store", credentials: "same-origin" });
+          var data = await res.json();
+          if (data.authenticated === true) { window.location.replace(safeNext()); return; }
+          if (data.auth_mode !== "fido") { window.location.replace(safeNext()); return; }
+          initialized = data.initialized === true;
+          if (bootstrapToken || !initialized) {
+            showEnrollView();
+          } else {
+            showSignInView();
+          }
+        } catch (e) {
+          setError("Unable to reach the Ratchet control plane: " + (e && e.message ? e.message : String(e)));
+        }
+      })();
+    })();
+  </script>
+</body>
+</html>

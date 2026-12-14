@@ -3,10 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -27,6 +27,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/skills"
 	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/tlsutil"
 	"github.com/EnigmaCurry/ratchet/internal/transcribe"
 	"github.com/EnigmaCurry/ratchet/internal/tts"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
@@ -35,21 +36,53 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "vault-reset" {
-		os.Exit(runVaultReset(os.Args[2:]))
+	// Pre-load optional --env-file (or RATCHET_ENV_FILE) before dispatching any
+	// subcommand so all commands (serve, auth, tls, doctor, vault-reset) share
+	// consistent environment resolution.
+	args, envFile := stripEnvFileFlag(os.Args[1:])
+	if envFile == "" {
+		envFile = strings.TrimSpace(os.Getenv("RATCHET_ENV_FILE"))
 	}
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
+	if envFile != "" {
+		if err := config.LoadEnvFile(envFile); err != nil {
+			log.Fatalf("ratchet: load env file %q: %v", envFile, err)
+		}
+	}
+
+	if len(args) > 0 {
+		switch args[0] {
+		case "help", "-h", "--help":
+			printUsage(os.Stdout)
+			return
+		case "vault-reset":
+			os.Exit(runVaultReset(args[1:]))
 		case "ssh-login":
-			os.Exit(runSSHLogin(os.Args[2:]))
+			os.Exit(runSSHLogin(args[1:]))
 		case "ssh-config":
-			os.Exit(runSSHConfig(os.Args[2:]))
+			os.Exit(runSSHConfig(args[1:]))
 		case "ssh-proxy":
-			os.Exit(runSSHProxy(os.Args[2:]))
+			os.Exit(runSSHProxy(args[1:]))
+		case "auth":
+			os.Exit(runAuth(args[1:]))
+		case "init":
+			os.Exit(runInit(args[1:]))
+		case "tls":
+			os.Exit(runTLS(args[1:]))
+		case "service":
+			os.Exit(runService(args[1:]))
+		case "doctor":
+			os.Exit(runDoctor(args[1:]))
+		case "sandbox":
+			os.Exit(runSandbox(args[1:]))
+		case "serve":
+			// same daemon boot as bare `ratchet`
 		}
 	}
 
 	cfg := config.FromEnv()
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("ratchet: invalid configuration: %v", err)
+	}
 
 	for _, dir := range []string{cfg.DataDir, cfg.BlobsDir, cfg.GlobalSkillsDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -70,6 +103,11 @@ func main() {
 	}
 	sb.SetKeyring(vt)
 	st.SetKeyring(vt)
+	go func() {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = sb.RuntimeInfo(probeCtx)
+	}()
 
 	llmClient := llm.NewClient(
 		cfg.LLMBaseURL,
@@ -122,6 +160,20 @@ func main() {
 		PushNotifier: pushNotifier,
 	})
 
+	var authMiddleware func(http.Handler) http.Handler
+	switch cfg.EffectiveAuthMode() {
+	case "fido":
+		authMiddleware = auth.SessionMiddleware(auth.SessionMiddlewareOptions{
+			LookupSession: st.GetAuthSessionByTokenHash,
+			TouchSession:  st.TouchAuthSession,
+			SecureCookies: cfg.SecureCookies(),
+		})
+	case "dev":
+		authMiddleware = auth.DevMiddleware(cfg.DevUser)
+	default:
+		authMiddleware = auth.Middleware(cfg.AuthUserHeader, cfg.DevUser)
+	}
+
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -136,7 +188,7 @@ func main() {
 		TTS:             synthesizer,
 		ImageGen:        imageGen,
 		SearXNGEnabled:  searcher.Enabled(),
-		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, cfg.DevUser),
+		AuthMiddleware:  authMiddleware,
 		UserFromContext: auth.UserFromContext,
 		VerifyWebhook:   auth.VerifyWebhook,
 		UIHandler:       ui.Handler(),
@@ -188,23 +240,54 @@ func main() {
 		log.Fatalf("ratchet: start actor engine: %v", err)
 	}
 
-	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           srv,
-		ReadHeaderTimeout: 15 * time.Second,
+	if cfg.EffectiveAuthMode() == "fido" {
+		// Hourly cleanup of expired login sessions and consumed bootstrap tokens.
+		go func() {
+			t := time.NewTicker(time.Hour)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if n, err := st.PruneExpiredAuthSessions(ctx); err != nil {
+						log.Printf("ratchet [ERROR] prune auth sessions: %v", err)
+					} else if n > 0 {
+						log.Printf("ratchet: pruned %d expired auth session(s)/token(s)", n)
+					}
+				}
+			}
+		}()
+
+		if n, err := st.CountLoginCredentials(ctx); err == nil && n == 0 {
+			raw, hash, terr := auth.GenerateToken()
+			if terr == nil {
+				user := strings.TrimSpace(cfg.OwnerUser)
+				if user == "" {
+					user = "owner"
+				}
+				if _, cerr := st.CreateBootstrapToken(ctx, model.AuthBootstrapToken{
+					TokenHash: hash,
+					User:      user,
+					Purpose:   "bootstrap",
+					CreatedAt: time.Now().UTC(),
+					ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+				}); cerr == nil {
+					setupURL := formatBootstrapSetupURL(cfg, raw)
+					log.Printf("ratchet: one-time setup token (expires in 15m): %s", setupURL)
+				} else {
+					log.Printf("ratchet [ERROR] mint bootstrap token: %v", cerr)
+				}
+			}
+		}
 	}
 
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
-	}()
-
-	log.Printf("ratchet control plane listening on %s (docker=%s, llm=%s, model=%s, searxng=%v, stt=%v, tts=%v, dev_user=%v)",
-		cfg.ListenAddr, cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("ratchet: http server error: %v", err)
+	tlsMgr := tlsutil.NewManager(cfg)
+	listenAddr := cfg.EffectiveListenAddr()
+	log.Printf("ratchet control plane listening on %s (auth=%s, tls=%s, docker=%s, llm=%s, model=%s, searxng=%v, stt=%v, tts=%v, dev_user=%v)",
+		listenAddr, cfg.EffectiveAuthMode(), cfg.EffectiveTLSMode(), cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
+	if err := tlsMgr.Serve(ctx, srv); err != nil {
+		log.Fatalf("ratchet: server error: %v", err)
 	}
 }
 
@@ -290,4 +373,31 @@ func runVaultReset(args []string) int {
 	}
 	fmt.Printf("Vault reset complete (removed %d WebAuthn key(s), %d Vault config(s), %d encrypted Pod(s)).\n", credsDel, vaultsDel, len(encPods))
 	return 0
+}
+
+// formatBootstrapSetupURL builds the HTTPS login URL printed for one-time FIDO2
+// bootstrap/enrollment tokens. Loopback IP literals (127.0.0.1 / ::1) and
+// wildcard bind addresses (0.0.0.0 / :: / "") are rewritten to "localhost"
+// because browsers reject IP literals as WebAuthn RP IDs.
+func formatBootstrapSetupURL(cfg config.Config, rawToken string) string {
+	suffix := "/login#bootstrap=" + rawToken
+	if origin := strings.TrimRight(cfg.EffectiveOrigin(), "/"); origin != "" {
+		return origin + suffix
+	}
+	addr := strings.TrimSpace(cfg.EffectiveListenAddr())
+	if addr == "" {
+		return suffix
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "https://" + addr + suffix
+	}
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "", "127.0.0.1", "::1", "0.0.0.0", "::":
+		host = "localhost"
+	}
+	if port == "" || port == "443" {
+		return "https://" + host + suffix
+	}
+	return "https://" + net.JoinHostPort(host, port) + suffix
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -79,6 +80,47 @@ type SandboxManager struct {
 	procSeq atomic.Int64
 
 	reapOnce sync.Once
+
+	rtMu           sync.Mutex
+	rtCached       bool
+	rtInfo         RuntimeInfo
+	podmanWarnOnce sync.Once
+}
+
+// RuntimeInfo returns cached container engine metadata probed from GET /info,
+// honoring any explicit RATCHET_CONTAINER_RUNTIME override and gracefully
+// falling back to Docker defaults when /info is blocked by docker-socket-proxy.
+func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
+	m.rtMu.Lock()
+	if m.rtCached {
+		info := m.rtInfo
+		m.rtMu.Unlock()
+		return info
+	}
+	m.rtMu.Unlock()
+
+	info, err := m.docker.InspectRuntime(ctx)
+	if err != nil {
+		info = DefaultDockerRuntimeInfo()
+	}
+	switch strings.ToLower(strings.TrimSpace(m.cfg.ContainerRuntime)) {
+	case "podman":
+		info.Kind = "podman"
+	case "docker":
+		info.Kind = "docker"
+	}
+
+	m.rtMu.Lock()
+	m.rtInfo = info
+	m.rtCached = true
+	m.rtMu.Unlock()
+
+	if info.IsPodman() {
+		m.podmanWarnOnce.Do(func() {
+			log.Printf("ratchet [WARN] Podman container backend is EXPERIMENTAL (host=%s, rootless=%v); Docker is the primary supported backend and encrypted Pods or cgroup limits may behave differently on Podman", m.cfg.DockerHost, info.Rootless)
+		})
+	}
+	return info
 }
 
 type podState struct {
@@ -320,12 +362,17 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		image = "ratchet-sandbox:latest"
 	}
 
+	rt := m.RuntimeInfo(ctx)
+
 	var binds []string
 	var capAdd []string
 	var devices []DeviceMapping
 	var securityOpt []string
 	workDir := workspaceDir
 	if pod.Encrypted {
+		if rt.IsPodman() {
+			log.Printf("ratchet [WARN] starting encrypted Pod %q on EXPERIMENTAL Podman backend (gocryptfs FUSE inside userns is experimental)", pod.Slug)
+		}
 		binds = []string{vol + ":" + cipherDir}
 		capAdd = []string{"SYS_ADMIN"}
 		devices = []DeviceMapping{{
@@ -333,7 +380,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 			PathInContainer:   "/dev/fuse",
 			CgroupPermissions: "rwm",
 		}}
-		securityOpt = []string{"apparmor:unconfined"}
+		securityOpt = rt.EncryptedSecurityOpts()
 		workDir = "/"
 	} else {
 		binds = []string{vol + ":/workspace"}
@@ -344,10 +391,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 
 	memBytes := podMemoryBytes(m.effectiveMemoryLimitMB(pod))
 	nanoCPUs := podNanoCPUs(m.effectiveCPULimit(pod))
-	var memSwap int64
-	if memBytes > 0 {
-		memSwap = memBytes * 2
-	}
+	memSwap := rt.MemorySwapFor(memBytes)
 
 	cc := ContainerCreateConfig{
 		Image:      image,
@@ -356,7 +400,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		Cmd:        []string{"sleep", "infinity"},
 		User:       sandboxUserSpec,
 		HostConfig: HostConfig{
-			Init:        true,
+			Init:        rt.UseInit(),
 			NetworkMode: netName,
 			Binds:       binds,
 			CapAdd:      capAdd,
@@ -2764,12 +2808,12 @@ func isSystemAnchorProc(pid int, cmd string) bool {
 	norm := strings.Join(fields, " ")
 	switch norm {
 	case "sleep infinity", "/bin/sleep infinity", "/usr/bin/sleep infinity",
-		"[docker-init]", "[tini]", "[sleep]", "[gocryptfs]":
+		"[docker-init]", "[tini]", "[catatonit]", "[sleep]", "[gocryptfs]":
 		return true
 	}
 	bin := fields[0]
 	base := filepath.Base(bin)
-	if base == "docker-init" || bin == "/dev/init" || base == "gocryptfs" || strings.Contains(norm, cipherDir) {
+	if base == "docker-init" || base == "catatonit" || bin == "/dev/init" || base == "gocryptfs" || strings.Contains(norm, cipherDir) {
 		return true
 	}
 	if base == "logger" && isGocryptfsLoggerArgs(fields[1:]) {
@@ -2948,7 +2992,7 @@ func (m *SandboxManager) KillPodPID(ctx context.Context, pod model.Pod, pid int,
 		return errors.New("sandbox: pod container is not running")
 	}
 
-	script := fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null | awk '{$1=$1;print}'); case "$c" in "sleep infinity"|"/bin/sleep infinity"|"/usr/bin/sleep infinity"|tini|"tini --"|"tini "*"sleep infinity"|"/usr/bin/tini"|"/usr/bin/tini --"|"/usr/bin/tini "*"sleep infinity"|docker-init*|"/sbin/docker-init"*|"/dev/init"*|gocryptfs*|"/usr/bin/gocryptfs"*|*"/var/lib/ratchet-cipher"*|logger*"gocryptfs"*|"/usr/bin/logger"*"gocryptfs"*|"/bin/logger"*"gocryptfs"*) echo "cannot kill container init/anchor process" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
+	script := fmt.Sprintf(`c=$(tr '\0' ' ' < /proc/%d/cmdline 2>/dev/null | awk '{$1=$1;print}'); case "$c" in "sleep infinity"|"/bin/sleep infinity"|"/usr/bin/sleep infinity"|tini|"tini --"|"tini "*"sleep infinity"|"/usr/bin/tini"|"/usr/bin/tini --"|"/usr/bin/tini "*"sleep infinity"|docker-init*|"/sbin/docker-init"*|catatonit*|"/usr/libexec/podman/catatonit"*|"/usr/bin/catatonit"*|"/dev/init"*|gocryptfs*|"/usr/bin/gocryptfs"*|*"/var/lib/ratchet-cipher"*|logger*"gocryptfs"*|"/usr/bin/logger"*"gocryptfs"*|"/bin/logger"*"gocryptfs"*) echo "cannot kill container init/anchor process" >&2; exit 1 ;; esac; kill -s %s -%d 2>/dev/null || kill -s %s %d 2>/dev/null`, pid, sig, pid, sig, pid)
 	_, stderr, code, err := m.execInContainer(ctx, insp.ID, ExecConfig{
 		AttachStdout: true,
 		AttachStderr: true,
@@ -3015,10 +3059,11 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 		return nil
 	}
 
+	rt := m.RuntimeInfo(ctx)
 	upd := ContainerResourcesUpdate{}
 	if wantMem > 0 && wantMem != curMem {
 		upd.Memory = wantMem
-		upd.MemorySwap = wantMem * 2
+		upd.MemorySwap = rt.MemorySwapFor(wantMem)
 	}
 	if wantNano > 0 && wantNano != curNano {
 		upd.NanoCPUs = wantNano

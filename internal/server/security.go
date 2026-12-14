@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -16,34 +15,37 @@ import (
 )
 
 func (s *Server) resolveRPID(r *http.Request) string {
+	if !s.deps.Cfg.TrustProxyHeaders() {
+		// fido/dev mode: pin the RP ID from config (origin host or explicit
+		// RATCHET_WEBAUTHN_RP_ID), never from X-Forwarded-Host.
+		if rp := s.deps.Cfg.EffectiveRPID(); rp != "" {
+			return rp
+		}
+		if host := normalizeHost(r.Host); host != "" {
+			return host
+		}
+		return "localhost"
+	}
+
+	// proxy mode: preserve historical behavior (explicit RP ID, then
+	// X-Forwarded-Host, then r.Host).
 	if rp := strings.TrimSpace(s.deps.Cfg.WebAuthnRPID); rp != "" {
-		return rp
+		return strings.ToLower(rp)
 	}
-	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-	if i := strings.IndexByte(host, ','); i >= 0 {
-		host = strings.TrimSpace(host[:i])
-	}
+	host := firstHeaderValue(r, "X-Forwarded-Host")
 	if host == "" {
 		host = strings.TrimSpace(r.Host)
-	}
-	if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
-		host = h
 	}
 	if host == "" {
 		return "localhost"
 	}
-	return strings.ToLower(host)
+	return normalizeHost(host)
 }
 
 func (s *Server) allowedOrigins(r *http.Request) []string {
 	var out []string
-	if o := strings.TrimSpace(s.deps.Cfg.WebAuthnOrigin); o != "" {
+	if o := strings.TrimRight(s.deps.Cfg.EffectiveOrigin(), "/"); o != "" {
 		out = append(out, o)
-	}
-	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
-		// Origin itself is verified against rpId inside vault.VerifyRegistration/VerifyAssertion;
-		// explicit WebAuthnOrigin takes precedence when configured.
-		_ = orig
 	}
 	return out
 }
@@ -79,11 +81,25 @@ func (s *Server) effectiveVaultConfig(ctx context.Context, user string) (*model.
 	if creds == nil {
 		creds = []model.WebAuthnCredential{}
 	}
-	if vcfg != nil && len(creds) == 0 && !s.hasAnyEncryptedPods(ctx) {
+	// A login-only passkey (WrappedKey == "") must never keep an orphaned empty
+	// Vault row alive: only vault-wrapped keys count as Vault unlock factors.
+	if vcfg != nil && len(vaultWrappedCredentials(creds)) == 0 && !s.hasAnyEncryptedPods(ctx) {
 		_ = s.deps.Store.DeleteVaultConfig(ctx, user)
 		vcfg = nil
 	}
 	return vcfg, creds, nil
+}
+
+// vaultWrappedCredentials filters to credentials that carry a PRF-wrapped Vault
+// key slot (i.e. can actually unlock encrypted Pods).
+func vaultWrappedCredentials(creds []model.WebAuthnCredential) []model.WebAuthnCredential {
+	out := make([]model.WebAuthnCredential, 0, len(creds))
+	for _, c := range creds {
+		if strings.TrimSpace(c.WrappedKey) != "" {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (s *Server) handleSecurityStatus(w http.ResponseWriter, r *http.Request) {
@@ -95,11 +111,16 @@ func (s *Server) handleSecurityStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := model.SecurityStatusResponse{
 		User:              user,
+		AuthMode:          s.deps.Cfg.EffectiveAuthMode(),
 		RPID:              s.resolveRPID(r),
 		VaultInitialized:  vcfg != nil,
-		HasUnlockFactors:  vcfg != nil && len(creds) > 0,
+		HasUnlockFactors:  vcfg != nil && len(vaultWrappedCredentials(creds)) > 0,
 		WebAuthn:          creds,
 		RecoveryKeyActive: vcfg != nil && strings.TrimSpace(vcfg.RecoveryWrappedKey) != "",
+	}
+	// Expose derived login/vault factor flags on every credential.
+	for i := range resp.WebAuthn {
+		resp.WebAuthn[i].VaultEnabled = strings.TrimSpace(resp.WebAuthn[i].WrappedKey) != ""
 	}
 	if vcfg != nil {
 		created := vcfg.CreatedAt
@@ -137,9 +158,10 @@ func (s *Server) handleArchiveKeyring(w http.ResponseWriter, r *http.Request) {
 		resp.PBKDF2Iter = 100000
 	}
 
-	if len(creds) > 0 {
-		resp.Credentials = make([]model.ArchiveKeyringCredential, 0, len(creds))
-		for _, c := range creds {
+	vaultCreds := vaultWrappedCredentials(creds)
+	if len(vaultCreds) > 0 {
+		resp.Credentials = make([]model.ArchiveKeyringCredential, 0, len(vaultCreds))
+		for _, c := range vaultCreds {
 			prfSalt := c.PRFSaltB64
 			if strings.TrimSpace(prfSalt) == "" && vcfg != nil {
 				prfSalt = vcfg.PRFSaltB64
@@ -388,6 +410,12 @@ func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred mo
 	}
 	cred.WrappedKey = wrappedPRF
 
+	// In fido mode a freshly enrolled Vault key is also a login passkey so one
+	// YubiKey serves both login and Vault unlock.
+	if s.deps.Cfg.EffectiveAuthMode() == "fido" {
+		cred.CanLogin = true
+	}
+
 	if newVaultCfg != nil {
 		if err := s.deps.Store.SaveVaultConfig(ctx, *newVaultCfg); err != nil {
 			return model.WebAuthnCredential{}, "", http.StatusInternalServerError, err
@@ -416,6 +444,7 @@ func (s *Server) handleWebAuthnAuthenticateBegin(w http.ResponseWriter, r *http.
 		s.writeStoreError(w, err)
 		return
 	}
+	creds = vaultWrappedCredentials(creds)
 	if vcfg == nil || len(creds) == 0 {
 		writeError(w, http.StatusBadRequest, "No hardware security keys are enrolled for this account.")
 		return
@@ -489,6 +518,10 @@ func (s *Server) unwrapUserVaultKey(
 		if err != nil || stored.User != user {
 			s.deps.Vault.RecordFailure(user)
 			return nil, nil, http.StatusUnauthorized, errors.New("unknown security key")
+		}
+		if strings.TrimSpace(stored.WrappedKey) == "" {
+			s.deps.Vault.RecordFailure(user)
+			return nil, nil, http.StatusUnauthorized, errors.New("this passkey is for login only and cannot unlock the Vault")
 		}
 		newCount, gotUV, err := vault.VerifyAssertionWithFlags(ch.ChallengeB64, ch.RPID, s.allowedOrigins(r), stored, *assertion)
 		if err != nil {
@@ -572,6 +605,45 @@ func (s *Server) handleSecurityStepUp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if s.deps.Vault == nil {
+		writeError(w, http.StatusServiceUnavailable, "vault keyring unavailable")
+		return
+	}
+	if err := s.deps.Vault.CheckRateLimit(user); err != nil {
+		writeError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+
+	// Login-only passkeys (WrappedKey == "") still prove possession and complete
+	// step-up verification, issuing a step-up grant without Vault key material.
+	if strings.EqualFold(strings.TrimSpace(req.Method), "webauthn") && req.Credential != nil {
+		credIDB64, cidErr := canonicalAssertionCredID(req.Credential)
+		if cidErr == nil {
+			if stored, gerr := s.deps.Store.GetWebAuthnCredentialByCredID(r.Context(), credIDB64); gerr == nil && stored.User == user && strings.TrimSpace(stored.WrappedKey) == "" {
+				ch, cerr := s.deps.Vault.ConsumeWebAuthnChallenge(req.ChallengeID, user, "authenticate")
+				if cerr != nil {
+					s.deps.Vault.RecordFailure(user)
+					writeError(w, http.StatusUnauthorized, cerr.Error())
+					return
+				}
+				newCount, gotUV, verr := vault.VerifyAssertionWithFlags(ch.ChallengeB64, ch.RPID, s.allowedOrigins(r), stored, *req.Credential)
+				if verr != nil || !gotUV {
+					s.deps.Vault.RecordFailure(user)
+					writeError(w, http.StatusUnauthorized, "step-up verification failed")
+					return
+				}
+				_ = s.deps.Store.UpdateWebAuthnCredentialUsage(r.Context(), stored.ID, newCount, time.Now().UTC())
+				tok, exp, terr := s.deps.Vault.IssueStepUpToken(user, nil)
+				if terr != nil {
+					writeError(w, http.StatusInternalServerError, terr.Error())
+					return
+				}
+				writeJSON(w, http.StatusOK, model.StepUpVerifyResponse{StepUpToken: tok, ExpiresAt: exp})
+				return
+			}
+		}
+	}
+
 	vaultPriv, pinMig, status, err := s.unwrapUserVaultKey(r.Context(), r, user, "", req.Method, req.ChallengeID, req.MigrationID, req.Credential, req.PRFOutput, req.RecoveryKey)
 	if err != nil {
 		writeError(w, status, err.Error())
@@ -667,6 +739,24 @@ func (s *Server) handleDeleteWebAuthn(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	// In fido mode, never allow deleting the last login passkey.
+	if s.deps.Cfg.EffectiveAuthMode() == "fido" {
+		targetID := r.PathValue("credID")
+		loginCount := 0
+		var targetCanLogin bool
+		for i := range creds {
+			if creds[i].CanLogin {
+				loginCount++
+			}
+			if creds[i].ID == targetID {
+				targetCanLogin = creds[i].CanLogin
+			}
+		}
+		if targetCanLogin && loginCount <= 1 {
+			writeError(w, http.StatusBadRequest, "Cannot remove your last login passkey.")
+			return
+		}
 	}
 	if len(creds) <= 1 {
 		if pods, perr := s.deps.Store.ListPods(r.Context()); perr == nil {

@@ -7,17 +7,15 @@
 #
 # Topology (matching d.rymcg.tech host-network Traefik):
 #   * `default`         — standard per-project Compose bridge network; gives `ratchet`
-#                         outbound HTTPS and lets host-network Traefik reach `:8080`
-#                         without publishing any host port or creating an external network.
+#                         outbound HTTPS and lets host-network Traefik forward encrypted
+#                         TLS connections directly to `:8443` via TCP TLS passthrough.
 #   * `ratchet-control` — internal-only network isolating `docker-socket-proxy` and the
 #                         optional `transcribe` sidecar.
 #
-# Ingress enters exclusively via Traefik HTTPS (`websecure`):
-#   1. `<project>`          — API / SSE / XHR behind `forward-auth@docker` (clean 401).
-#   2. `<project>-browser`  — document navigations (priority 750) behind `forward-auth@docker`
-#                             with 401 -> 302 login redirect via `oauth2-proxy@docker`.
-#   3. `<project>-webhooks` — `/api/webhooks/*` (priority 1000) bypassing `forward-auth@docker`
-#                             (verified by Ratchet's Bearer / HMAC-SHA256 check).
+# Ingress enters exclusively via Traefik TCP TLS passthrough (`websecure`) with
+# HAProxy PROXY Protocol v2 for real client IP visibility. Ratchet always terminates
+# its own TLS certificate (acme-alpn / acme-dns / files / selfsigned) and handles
+# built-in FIDO2/WebAuthn authentication directly (no oauth2-proxy).
 
 services:
   # -------------------------------------------------------------------------
@@ -56,7 +54,7 @@ services:
     volumes:
       - ratchet-data:/data
     environment:
-      RATCHET_LISTEN_ADDR: ":8080"
+      RATCHET_LISTEN_ADDR: ":8443"
       RATCHET_DATA_DIR: "/data"
 
       # Docker / sandbox (via the internal socket proxy)
@@ -95,8 +93,15 @@ services:
       RATCHET_SEARXNG_URL: "${RATCHET_SEARXNG_URL:-}"
       RATCHET_SEARXNG_AUTH_HEADER: "${RATCHET_SEARXNG_AUTH_HEADER:-}"
 
-      # Auth: identity header forwarded by Traefik oauth2-proxy (forward-auth@docker)
-      RATCHET_AUTH_USER_HEADER: "${RATCHET_AUTH_USER_HEADER:-X-Auth-Request-Email}"
+      # Auth & TLS: HTTPS-only with built-in FIDO2/WebAuthn auth and Traefik TCP TLS passthrough.
+      RATCHET_AUTH_MODE: "${RATCHET_AUTH_MODE:-fido}"
+      RATCHET_TLS_MODE: "${RATCHET_TLS_MODE:-acme-alpn}"
+      RATCHET_TLS_DOMAIN: "${RATCHET_TLS_DOMAIN:-${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}}"
+      RATCHET_PUBLIC_URL: "${RATCHET_PUBLIC_URL:-https://${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}}"
+      RATCHET_ACME_EMAIL: "${RATCHET_ACME_EMAIL:-}"
+      RATCHET_ACME_STAGING: "${RATCHET_ACME_STAGING:-false}"
+      RATCHET_ACME_DNS_SERVER: "${RATCHET_ACME_DNS_SERVER:-https://auth.acme-dns.io}"
+      RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS: "${RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS:-127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16,::1/128}"
       RATCHET_MAX_BOT_HOPS: "${RATCHET_MAX_BOT_HOPS:-12}"
 
       # Android TWA + UnifiedPush (Digital Asset Links + push SSRF policy)
@@ -108,48 +113,12 @@ services:
       - "backup-volume.stop-during-backup=true"
       - "traefik.enable=true"
       - "traefik.docker.network=${RATCHET_PROJECT_NAME:-ratchet}_default"
-      - "traefik.http.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.server.port=8080"
-
-      # Primary API / SSE / XHR router (protected by forward-auth@docker; returns 401 when unauthenticated)
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.middlewares=forward-auth@docker${RATCHET_OAUTH2_GROUP_MW_SUFFIX:-}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}.service=${RATCHET_PROJECT_NAME:-ratchet}"
-
-      # Browser document navigation router (401 -> 302 login redirect via oauth2-proxy@docker)
-      - "traefik.http.middlewares.${RATCHET_PROJECT_NAME:-ratchet}-oauth2-errors.errors.status=401"
-      - "traefik.http.middlewares.${RATCHET_PROJECT_NAME:-ratchet}-oauth2-errors.errors.service=oauth2-proxy@docker"
-      - "traefik.http.middlewares.${RATCHET_PROJECT_NAME:-ratchet}-oauth2-errors.errors.query=/oauth2/start?rd={url}"
-      - "traefik.http.middlewares.${RATCHET_PROJECT_NAME:-ratchet}-oauth2-errors.errors.statusrewrites.401=302"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-browser.rule=(Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)) && !Method(`OPTIONS`) && (Header(`Sec-Fetch-Mode`, `navigate`) || Header(`Sec-Fetch-Dest`, `document`) || (HeaderRegexp(`Accept`, `text/html`) && !HeaderRegexp(`Sec-Fetch-Mode`, `.+`)))"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-browser.priority=750"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-browser.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-browser.middlewares=${RATCHET_PROJECT_NAME:-ratchet}-oauth2-errors@docker,forward-auth@docker${RATCHET_OAUTH2_GROUP_MW_SUFFIX:-}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-browser.service=${RATCHET_PROJECT_NAME:-ratchet}"
-
-      # Public webhook router (priority 1000 > browser router 750; bypasses forward-auth, verified via Bearer/HMAC)
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`) && PathPrefix(`/api/webhooks/`)"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.priority=1000"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-webhooks.service=${RATCHET_PROJECT_NAME:-ratchet}"
-
-      # Public Android Digital Asset Links (priority 1000; fetched unauthenticated by Android/Chrome)
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`) && Path(`/.well-known/assetlinks.json`)"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.priority=1000"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-assetlinks.service=${RATCHET_PROJECT_NAME:-ratchet}"
-
-      # Public push device registration/rotation router (priority 1000; self-authenticated via one-time pair code or device_secret)
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`) && PathPrefix(`/api/push/device/`)"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.priority=1000"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-push-device.service=${RATCHET_PROJECT_NAME:-ratchet}"
-
-      # Public SSH workstation router (priority 1000; self-authenticated via one-time pair code or Bearer client_id.client_secret)
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-ssh.rule=Host(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`) && (PathPrefix(`/api/ssh/client/`) || Path(`/api/ssh/pods`) || PathPrefix(`/api/ssh/pods/`))"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-ssh.priority=1000"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-ssh.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
-      - "traefik.http.routers.${RATCHET_PROJECT_NAME:-ratchet}-ssh.service=${RATCHET_PROJECT_NAME:-ratchet}"
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.rule=HostSNI(`${RATCHET_TRAEFIK_HOST:-ratchet.d.rymcg.tech}`)"
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.tls.passthrough=true"
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.service=${RATCHET_PROJECT_NAME:-ratchet}"
+      - "traefik.tcp.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.server.port=8443"
+      - "traefik.tcp.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.proxyProtocol.version=2"
 
   # -------------------------------------------------------------------------
   # transcribe: Optional GPU speech-to-text service (CohereLabs/cohere-transcribe-2.0).

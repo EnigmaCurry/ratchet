@@ -158,6 +158,7 @@ func TestServerAuthPodsBotsWebhooksAndUI(t *testing.T) {
 	defer st.Close()
 
 	cfg := config.Config{
+		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Forwarded-User",
 		SandboxImage:         "ratchet-sandbox:latest",
 		DefaultIdleReapS:     120,
@@ -342,7 +343,7 @@ func TestLiveStateOverlayAndThreadLiveBlock(t *testing.T) {
 			Seq:       7,
 		},
 	}}
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -854,6 +855,7 @@ func TestInterviewReplyAndMediaEndpoints(t *testing.T) {
 	defer st.Close()
 
 	cfg := config.Config{
+		AuthMode:       "proxy",
 		AuthUserHeader: "X-Forwarded-User",
 		DataDir:        tmp,
 		MaxBotHops:     12,
@@ -1037,7 +1039,7 @@ func (f *fakeLogs) Clear() {
 }
 
 func newTranscribeServer(tr model.Transcriber, logs model.LogStore) *server.Server {
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	return server.New(server.Deps{
 		Cfg:             cfg,
 		Transcriber:     tr,
@@ -1132,7 +1134,7 @@ func TestTranscribeDisabled(t *testing.T) {
 }
 
 func TestMeVisionModel(t *testing.T) {
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", LLMVisionModel: "llava-v1.6-vicuna", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", LLMVisionModel: "llava-v1.6-vicuna", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
@@ -1170,7 +1172,7 @@ func TestPodTopAndKillRoutes(t *testing.T) {
 
 	sb := newFakeSandbox()
 	sb.topStatus = model.PodVMStatus{PodID: pod.ID, PodSlug: pod.Slug, State: "active", CPUPercent: 12.5, MemoryBytes: 1048576}
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -1244,7 +1246,7 @@ func TestPodBinariesEndpoint(t *testing.T) {
 	}
 
 	sb := newFakeSandbox()
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -1393,7 +1395,7 @@ func TestDeleteLastBotSleepsPodVM(t *testing.T) {
 
 	sb := newFakeSandbox()
 	fa := &fakeActor{st: st}
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -1459,6 +1461,7 @@ func TestPodResourceLimitsAndContainerResetRoutes(t *testing.T) {
 
 	sb := newFakeSandbox()
 	cfg := config.Config{
+		AuthMode:           "proxy",
 		AuthUserHeader:     "X-Forwarded-User",
 		DefaultIdleReapS:   120,
 		DefaultPodCPUs:     1.5,
@@ -1740,6 +1743,7 @@ func TestZeroKnowledgeVaultWebAuthnPRFAndEncryptedPodUnlock(t *testing.T) {
 
 	vt := vault.New()
 	cfg := config.Config{
+		AuthMode:         "proxy",
 		AuthUserHeader:   "X-Auth-Request-Email",
 		SandboxImage:     "ratchet-sandbox:latest",
 		DefaultIdleReapS: 120,
@@ -1987,6 +1991,7 @@ func TestWebAuthnPreferredCTAP2AndU2FRejection(t *testing.T) {
 
 	vt := vault.New()
 	cfg := config.Config{
+		AuthMode:         "proxy",
 		AuthUserHeader:   "X-Auth-Request-Email",
 		SandboxImage:     "ratchet-sandbox:latest",
 		DefaultIdleReapS: 120,
@@ -2097,6 +2102,7 @@ func TestCreatePodOptionalSlugAutoDerivesAndDefaults(t *testing.T) {
 	defer st.Close()
 
 	cfg := config.Config{
+		AuthMode:         "proxy",
 		AuthUserHeader:   "X-Forwarded-User",
 		SandboxImage:     "ratchet-sandbox:latest",
 		DefaultIdleReapS: 120,
@@ -2174,6 +2180,7 @@ func TestCreatePodAutoCreatesDefaultBot(t *testing.T) {
 	defer st.Close()
 
 	cfg := config.Config{
+		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Forwarded-User",
 		LLMDefaultModel:      "Qwen4-35B-A3B",
 		DefaultContextTokens: 32768,
@@ -2259,6 +2266,7 @@ func TestCreatePodAutoCreatesDefaultBotEncrypted(t *testing.T) {
 	seedVaultConfig(t, st, user)
 
 	cfg := config.Config{
+		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Forwarded-User",
 		LLMDefaultModel:      "Qwen4-35B-A3B",
 		DefaultContextTokens: 32768,
@@ -2329,7 +2337,7 @@ func TestUpdateBotRenameMigratesSkillsAndWorkspace(t *testing.T) {
 	}
 
 	sb := newFakeSandbox()
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -2410,6 +2418,7 @@ func TestWebhooksRejectedOnEncryptedPods(t *testing.T) {
 	seedVaultConfig(t, st, user)
 
 	cfg := config.Config{
+		AuthMode:         "proxy",
 		AuthUserHeader:   "X-Forwarded-User",
 		SandboxImage:     "ratchet-sandbox:latest",
 		DefaultIdleReapS: 120,
@@ -2493,7 +2502,7 @@ func TestWorkspaceListEndpoint(t *testing.T) {
 	}
 	defer st.Close()
 
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
 	sb := newFakeSandbox()
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
@@ -2588,7 +2597,7 @@ func TestWorkspaceViewEndpoint(t *testing.T) {
 	}
 	defer st.Close()
 
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
 	sb := newFakeSandbox()
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
@@ -2682,6 +2691,7 @@ func TestWorkspaceExportEndpoint(t *testing.T) {
 
 	vt := vault.New()
 	cfg := config.Config{
+		AuthMode:         "proxy",
 		AuthUserHeader:   "X-Forwarded-User",
 		WebAuthnRPID:     "ratchet.d.rymcg.tech",
 		DefaultAutoLockS: 43200,
@@ -2799,6 +2809,7 @@ func TestWorkspaceImportEndpoint(t *testing.T) {
 
 	vt := vault.New()
 	cfg := config.Config{
+		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Forwarded-User",
 		WebAuthnRPID:         "ratchet.d.rymcg.tech",
 		DefaultAutoLockS:     43200,
@@ -2913,7 +2924,7 @@ func TestGetPodFileContentDispositionFilename(t *testing.T) {
 	}
 	defer st.Close()
 
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
 	sb := newFakeSandbox()
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
@@ -2978,6 +2989,7 @@ func TestWorkspaceFileUploadEndpoint(t *testing.T) {
 
 	vt := vault.New()
 	cfg := config.Config{
+		AuthMode:         "proxy",
 		AuthUserHeader:   "X-Forwarded-User",
 		DefaultAutoLockS: 43200,
 		MaxBotHops:       12,
@@ -3071,6 +3083,7 @@ func TestPodTerminalStatusStopAndReup(t *testing.T) {
 
 	vt := vault.New()
 	cfg := config.Config{
+		AuthMode:         "proxy",
 		AuthUserHeader:   "X-Forwarded-User",
 		DefaultAutoLockS: 43200,
 		MaxBotHops:       12,
@@ -3494,6 +3507,7 @@ func TestPodTerminalWebSocketEndToEnd(t *testing.T) {
 	defer st.Close()
 
 	cfg := config.Config{
+		AuthMode:         "proxy",
 		AuthUserHeader:   "X-Forwarded-User",
 		DefaultAutoLockS: 43200,
 		MaxBotHops:       12,
@@ -3675,6 +3689,7 @@ func TestEncryptedPodChatMediaAndLockIsolation(t *testing.T) {
 	}
 
 	cfg := config.Config{
+		AuthMode:       "proxy",
 		AuthUserHeader: "X-Forwarded-User",
 		DataDir:        filepath.Join(tmp, "data"),
 		BlobsDir:       filepath.Join(tmp, "blobs"),
@@ -3884,6 +3899,7 @@ func newTTSStoreServer(t *testing.T, synth model.Synthesizer, llm model.LLMClien
 	t.Cleanup(func() { st.Close() })
 	vt := vault.New()
 	cfg := config.Config{
+		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Forwarded-User",
 		MaxBotHops:           12,
 		LLMDefaultModel:      "Qwen4-35B-A3B",
@@ -3905,7 +3921,7 @@ func newTTSStoreServer(t *testing.T, synth model.Synthesizer, llm model.LLMClien
 
 func TestMeReportsTTSEnabledAndDefaultVoice(t *testing.T) {
 	ft := &fakeTTS{enabled: true, defaultVoice: "Harper"}
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		TTS:             ft,
@@ -3954,7 +3970,7 @@ func TestTTSVoicesAndSpeak(t *testing.T) {
 		voices:       []string{"default", "Harper", "Zoey"},
 		pcm:          []byte("PCM-BYTES"),
 	}
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		TTS:             ft,
@@ -4259,6 +4275,7 @@ func TestEncryptedPodAndBotEnvHTTP(t *testing.T) {
 
 	vt := vault.New()
 	cfg := config.Config{
+		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Forwarded-User",
 		SandboxImage:         "ratchet-sandbox:latest",
 		DefaultIdleReapS:     120,
@@ -4721,6 +4738,7 @@ func TestArchiveKeyringEndpoint(t *testing.T) {
 	}
 
 	cfg := config.Config{
+		AuthMode:       "proxy",
 		AuthUserHeader: "X-Forwarded-User",
 		WebAuthnRPID:   "ratchet.example.com",
 	}
@@ -4804,7 +4822,7 @@ func TestAccountImageSettingsMaskingAndPreserveKey(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer st.Close()
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -5095,7 +5113,7 @@ func TestBotGoldeneyeAvatarConfigAndGenerateTextureEndpoint(t *testing.T) {
 
 	fig := &fakeImageGen{result: model.ImageGenResult{Data: serverTestPNG, MIME: "image/png"}}
 	sb := newFakeSandbox()
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -5205,7 +5223,7 @@ func TestBotGoldeneyeGenerateTorsoTextureEndpoint(t *testing.T) {
 	}}
 	sb := newFakeSandbox()
 	hub := &fakeHub{}
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -5361,7 +5379,7 @@ func TestBotGoldeneyeAlignTextureAndGenerateAlignment(t *testing.T) {
 	sb := newFakeSandbox()
 	sb.bytes["/workspace/textures/source.png"] = templatePNG
 	fig := &fakeImageGen{result: model.ImageGenResult{Data: templatePNG, MIME: "image/png"}}
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -5484,7 +5502,7 @@ func TestSecretAlertAndBuiltinPromptEndpoints(t *testing.T) {
 	}
 	defer st.Close()
 
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
 	fa := &fakeActor{st: st}
 	sb := newFakeSandbox()
 	hub := &fakeHub{}
@@ -5599,7 +5617,7 @@ func TestReorderPodsAndBotsEndpoints(t *testing.T) {
 	}
 	defer st.Close()
 
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12, LLMDefaultModel: "Qwen4-35B-A3B", DefaultContextTokens: 32768}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12, LLMDefaultModel: "Qwen4-35B-A3B", DefaultContextTokens: 32768}
 	fa := &fakeActor{st: st}
 	sb := newFakeSandbox()
 	hub := &fakeHub{}
@@ -5738,7 +5756,7 @@ func TestCreateBotAvatarThemeAndLargeConfig(t *testing.T) {
 	}
 	defer st.Close()
 
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12, LLMDefaultModel: "Qwen4-35B-A3B", DefaultContextTokens: 32768}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12, LLMDefaultModel: "Qwen4-35B-A3B", DefaultContextTokens: 32768}
 	fa := &fakeActor{st: st}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
@@ -5846,7 +5864,7 @@ func TestArchiveBotEndpointAndTwoStepDelete(t *testing.T) {
 	}
 	defer st.Close()
 
-	cfg := config.Config{AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12}
 	fa := &fakeActor{st: st}
 	sb := newFakeSandbox()
 	hub := &fakeHub{}
@@ -5985,6 +6003,7 @@ func TestPodArchiveFullExportAndImportRoundTrip(t *testing.T) {
 	defer st.Close()
 
 	cfg := config.Config{
+		AuthMode:             "proxy",
 		AuthUserHeader:       "X-Forwarded-User",
 		DataDir:              filepath.Join(tmp, "data"),
 		BlobsDir:             filepath.Join(tmp, "blobs"),

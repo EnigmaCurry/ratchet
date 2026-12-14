@@ -1,6 +1,6 @@
 # Ratchet: Self-Hosted Multi-Bot Agent System Design
 
-Ratchet is an always-on, self-hosted multi-bot agent platform modeled after Grok Bot's ergonomics—stateless compute attached to persistent `/workspace` volumes, **Pods** that group bots around isolated workspaces, one continuous conversation thread per bot, peer bot-to-bot delegation on your behalf, built-in web research, user-installable `SKILL.md` skills, `oauth2-proxy` SSO via Traefik, and UI + webhook wakeups—purpose-built to run in the `d.rymcg.tech` ecosystem against local **`Qwen4-35B-A3B` (`llama.cpp` behind `bifrost`)**.
+Ratchet is an always-on, self-hosted multi-bot agent platform modeled after Grok Bot's ergonomics—stateless compute attached to persistent `/workspace` volumes, **Pods** that group bots around isolated workspaces, one continuous conversation thread per bot, peer bot-to-bot delegation on your behalf, built-in web research, user-installable `SKILL.md` skills, built-in HTTPS-only TLS with FIDO2/WebAuthn passkey authentication, and UI + webhook wakeups—runnable either as a **standalone single Go binary** or in Docker Compose behind Traefik TCP TLS passthrough (`d.rymcg.tech`) against local **`Qwen4-35B-A3B` (`llama.cpp` behind `bifrost`)**.
 
 ---
 
@@ -8,9 +8,9 @@ Ratchet is an always-on, self-hosted multi-bot agent platform modeled after Grok
 
 | Dimension | V1 Architecture Choice |
 | :--- | :--- |
-| **Authentication** | **Delegated to `d.rymcg.tech` `oauth2-proxy`** (Traefik ForwardAuth protecting `/` and `/api/*`, forwarding identity headers such as `X-Forwarded-User` / `X-Forwarded-Email`), with a higher-priority Traefik route letting `/api/webhooks/*` bypass `oauth2-proxy` and authenticate via per-webhook bearer token or HMAC-SHA256. |
-| **Pods (Isolation Unit)** | Bots live inside **Pods**. Each Pod owns its own isolated persistent `/workspace` Docker volume, its own stateless sandbox container, and its own bot namespace. **Core rule:** bots cannot see or message bots in another Pod. Optionally, a Pod may be configured to accept messages from **privileged Pods** (a per-Pod setting that requires a Ratchet restart to take effect); workspaces, containers, networks, and blobs remain strictly isolated. *(Matches Podman/K8s pod semantics with zero Docker CLI/API collision.)* |
-| **Pod Sandbox Lifecycle** | **Per-Pod boot-on-demand, hold-while-busy, reap-when-empty:** a Pod's stateless Docker container (`ratchet-pod-<slug>`) stays up indefinitely while *any* process runs inside it; once all processes exit, only that Pod's container is reaped, restarting fresh with its `/workspace` volume on the next wakeup. |
+| **Authentication & TLS** | **HTTPS-only, built-in single-owner FIDO2/WebAuthn passkey login + in-app TLS:** Ratchet never serves plain HTTP (not even port 80) and needs no reverse proxy or external SSO. It terminates its own TLS certificate via `certmagic` (`acme-alpn` TLS-ALPN-01, `acme-dns` DNS-01 via `libdns`, PEM `files` with `SIGHUP` reload, or automatic `selfsigned` for local dev), accepts optional trusted-CIDR HAProxy PROXY Protocol v1/v2 for Traefik TCP TLS passthrough, and authenticates the operator with FIDO2 passkeys (`__Host-ratchet_session` `HttpOnly; Secure; SameSite=Lax`, SQLite sessions, 15-minute single-use bootstrap tokens, strict `Origin`/`Sec-Fetch-Site` CSRF and WebSocket `Origin` checks, per-IP rate limits, and zero trust in forwarded identity headers by default). |
+| **Pods (Isolation Unit)** | Bots live inside **Pods**. Each Pod owns its own isolated persistent `/workspace` container volume, its own stateless sandbox container, and its own bot namespace. **Core rule:** bots cannot see or message bots in another Pod. Optionally, a Pod may be configured to accept messages from **privileged Pods** (a per-Pod setting that requires a Ratchet restart to take effect); workspaces, containers, networks, and blobs remain strictly isolated. *(Docker is the primary supported container backend; rootless Podman is available as an **experimental** backend and logs an explicit warning when used.)* |
+| **Pod Sandbox Lifecycle** | **Per-Pod boot-on-demand, hold-while-busy, reap-when-empty:** a Pod's stateless sandbox container (`ratchet-pod-<slug>`) stays up indefinitely while *any* process runs inside it; once all processes exit, only that Pod's container is reaped, restarting fresh with its `/workspace` volume on the next wakeup. |
 | **Thread Model** | **One continuous, lifelong thread per bot.** UI messages, same-pod peer orders, webhooks, timers, and background exit notices all land as attributed events in that single timeline. No multi-bot group rooms in V1. |
 | **Authority & Delegation** | Bots given orders by you can send orders to sibling bots in the same Pod **on your behalf** (`send_bot_message`), and perform any external action (`drtctl`, `doctl`, `ssh`, `curl`, `gh`) permitted by credentials in that Pod's `/workspace` or bot/pod env. Bots in a **privileged Pod** may also message bots in other Pods that explicitly allow privileged-Pod messages. |
 | **Web Research** | **Core bot capability:** `web_fetch` reads and converts web pages to clean Markdown/text (with automatic blob spilling), and `web_search` delegates to a self-hosted **`d.rymcg.tech` SearXNG** instance when configured (or can be extended/replaced via user-installed skills). |
@@ -18,24 +18,23 @@ Ratchet is an always-on, self-hosted multi-bot agent platform modeled after Grok
 | **Model Backend** | Token-authenticated OpenAI-compatible API targeting **`Qwen4-35B-A3B` via `llama.cpp` behind `bifrost`** (`Authorization: Bearer <token>`), including a global local-GPU slot scheduler across all pods, `reasoning_content` handling, GBNF-safe tool schemas, and KV-cache-preserving compaction. |
 | **Voice Input (STT)** | **Server-side speech-to-text via [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)** (`deploy/transcribe/` Transformers + FastAPI `/v1/audio/transcriptions` container on `mrfusion-docker-nvidia`, `transcript_mode="clean"` dictation, ~4.5 GB BF16 VRAM with optional idle auto-unload, reachable over `http(s)://` or `ssh://` via Ratchet's `POST /api/transcribe` proxy). |
 | **Encrypted Workspaces** | **Opt-in zero-knowledge Pod volume & SQLite encryption (`gocryptfs` + WebAuthn PRF `hmac-secret`):** Encrypted Pods store only AES-256-GCM ciphertext in `ratchet-ws-<slug>` as well as in SQLite/disk for chat messages, spilled blobs, attachments, compaction checkpoints, cached memory/skills, schedules, and Pod/Bot `env_json` environment variables. Each Pod's 256-bit DEK is ECIES-sealed to a P-256 Vault public key whose private key exists at rest **only** wrapped under hardware security key PRF outputs (`webauthn_credentials.wrapped_key`) and a one-time offline 256-bit recovery key (`RATCHET-RK-...`)—never a server-held master key. Unlocked DEKs live only in Go RAM and auto-lock **12 hours** after FIDO authentication (configurable per Pod, extendable with the unlocking security key, with an automatic warning under **20%** time left) or on any Ratchet restart. |
-| **Android App & Push Notifications** | **Thin Kotlin Trusted Web Activity (TWA) in `android/` + UnifiedPush (`ntfy` distributor) with RFC 8291 end-to-end payload encryption:** Runs the existing responsive Web UI full-screen inside Chrome TWA (preserving `oauth2-proxy` cookies, WebAuthn PRF unlock, WebGL2 avatars, `xterm.js`, and dictation) while a minimal Kotlin shell owns UnifiedPush reception, notification channels/grouping, `#/bot/<id>` deep links, and one-tap/QR device pairing without introducing general API tokens. Locked/encrypted Pods emit redacted notices. See [docs/android-twa.md](android-twa.md). |
-| **Remote SSH Access (`ProxyCommand`)** | **Native SSH-over-WebSocket (`ratchet ssh-proxy`) with headless USB FIDO2 CTAP2 `hmac-secret` unlock:** Enables Emacs TRAMP, Zed Remote, `sftp`, and `rsync` over port `443` via paired workstation credentials (`/api/ssh/pods/{slug}/connect`, priority-1000 Traefik bypass) and unprivileged per-connection `sshd -i` (`1000:1000`, `Tty: false`, persistent `/workspace/home/.ssh/ratchet_host_ed25519_key`). Opt-in per Pod (`ssh_enabled`); locked encrypted Pods return `423` and unlock headlessly via pure-Go CTAP2 `hmac-secret` (with `fido2-assert` and browser `?unlock=<slug>` fallbacks) while preserving FIDO auto-lockout teardown. See [docs/ssh-access.md](ssh-access.md). |
+| **Android App & Push Notifications** | **Thin Kotlin Trusted Web Activity (TWA) in `android/` + UnifiedPush (`ntfy` distributor) with RFC 8291 end-to-end payload encryption:** Runs the existing responsive Web UI full-screen inside Chrome TWA (preserving FIDO2 session cookies, WebAuthn passkeys & PRF unlock, WebGL2 avatars, `xterm.js`, and dictation) while a minimal Kotlin shell owns UnifiedPush reception, notification channels/grouping, `#/bot/<id>` deep links, and one-tap/QR device pairing without introducing general API tokens. Locked/encrypted Pods emit redacted notices. See [docs/android-twa.md](android-twa.md). |
+| **Remote SSH Access (`ProxyCommand`)** | **Native SSH-over-WebSocket (`ratchet ssh-proxy`) with headless USB FIDO2 CTAP2 `hmac-secret` unlock:** Enables Emacs TRAMP, Zed Remote, `sftp`, and `rsync` over port `443` via paired workstation credentials (`/api/ssh/pods/{slug}/connect` on Ratchet's self-authenticated root mux) and unprivileged per-connection `sshd -i` (`1000:1000`, `Tty: false`, persistent `/workspace/home/.ssh/ratchet_host_ed25519_key`). Opt-in per Pod (`ssh_enabled`); locked encrypted Pods return `423` and unlock headlessly via pure-Go CTAP2 `hmac-secret` (with `fido2-assert` and browser `?unlock=<slug>` fallbacks) while preserving FIDO auto-lockout teardown. See [docs/ssh-access.md](ssh-access.md). |
 
 ---
 
-## 2. Container, Pod & Network Topology (`d.rymcg.tech`)
+## 2. Container, Pod & Network Topology
 
 ```mermaid
 flowchart LR
-    subgraph Ingress["d.rymcg.tech Traefik HTTPS"]
-        WebUI["Web UI & API (/ & /api/* via oauth2-proxy ForwardAuth)"]
-        HookIn["Webhook Ingress (/api/webhooks/*, bypasses oauth2-proxy)"]
+    subgraph Ingress["HTTPS Ingress (Direct or Traefik TCP Passthrough)"]
+        TLSIn["Direct HTTPS (:443) or Traefik HostSNI TCP Passthrough + PROXY Protocol v2"]
     end
 
-    subgraph Control["Ratchet Control Plane"]
-        CP["ratchet Daemon (UI, API, Actor Runner, Scheduler)"]
-        DataVol["/data Volume (SQLite WAL + FTS5 + Blobs + Global Skills)"]
-        Proxy["docker-socket-proxy (CONTAINERS, EXEC, VOLUMES, NETWORKS)"]
+    subgraph Control["Ratchet Control Plane (Single Go Binary or Compose Container)"]
+        CP["ratchet Daemon (In-App TLS, FIDO2 Auth, UI, API, Actor Runner, Scheduler)"]
+        DataVol["/data (SQLite WAL + FTS5 + TLS Certs + Blobs + Global Skills)"]
+        Proxy["Docker Socket / docker-socket-proxy (or experimental Podman socket)"]
     end
 
     subgraph PodA["Pod: infra (Stateless Sandbox + Volume)"]
@@ -48,15 +47,14 @@ flowchart LR
         WSB["ratchet-ws-webapp (/workspace)"]
     end
 
-    subgraph External["d.rymcg.tech & Cloud"]
-        LLM["bifrost (Bearer-Token OpenAI API -> Qwen4-35B-A3B / llama.cpp)"]
-        STT["cohere-transcribe-2.0 (/v1/audio/transcriptions on mrfusion-docker-nvidia)"]
+    subgraph External["Services & Cloud"]
+        LLM["bifrost / OpenAI-compatible LLM (Qwen4-35B-A3B / llama.cpp)"]
+        STT["cohere-transcribe-2.0 (/v1/audio/transcriptions)"]
         SXNG["SearXNG (optional web_search backend)"]
         DO["DigitalOcean API & Droplets (doctl / ssh / drtctl)"]
     end
 
-    WebUI --> CP
-    HookIn --> CP
+    TLSIn -->|"Encrypted TLS (browser, webhooks, SSH-WS, push)"| CP
     CP --> DataVol
     CP --> Proxy
     Proxy -. "create / exec / inspect / rm" .-> SBA
@@ -71,7 +69,7 @@ flowchart LR
 
 > [!IMPORTANT]
 > **Hard Pod & Control Plane Boundaries:**
-> 1. **Control Plane vs. Pods:** `ratchet.db` (pods, bots, transcripts, webhook secrets) and `bifrost` bearer tokens live in `/data` / Control Plane env—never inside any Pod's `/workspace`. No Pod container mounts the Docker socket. In production on `d.rymcg.tech`, the Control Plane publishes no host ports; host-network Traefik routes to `ratchet`'s project bridge (`ratchet_default`) behind `forward-auth@docker` (`oauth2-proxy`) so authentication cannot be bypassed.
+> 1. **Control Plane vs. Pods:** `ratchet.db` (pods, bots, transcripts, auth sessions, webhook secrets), TLS private keys, and LLM bearer tokens live in `/data` / Control Plane env—never inside any Pod's `/workspace`. No Pod container mounts the Docker/Podman socket. Ratchet always terminates its own HTTPS and enforces FIDO2 authentication directly (never trusting `X-Forwarded-*` headers by default); in Compose deployments on `d.rymcg.tech`, host-network Traefik forwards raw encrypted TLS to `ratchet:8443` via TCP `HostSNI` passthrough + HAProxy PROXY Protocol v2.
 > 2. **Pod vs. Pod:** Each Pod gets its own Docker volume (`ratchet-ws-<pod_slug>`), container (`ratchet-pod-<pod_slug>`), isolated bridge network (blocking lateral container-to-container traffic between pods), and Control Plane ACLs (bots, messages, and spilled tool blobs are strictly scoped by `pod_id`). High-privilege credentials like DigitalOcean tokens and `drtctl` SSH keys placed in the `infra` Pod are completely unreachable from other Pods. Even when a Pod opts in to receive Control Plane messages from a **privileged Pod**, no filesystem, volume, container, network, or blob access ever crosses Pod boundaries.
 
 ### Persistent `/workspace` Layout (Inside Each Pod)
@@ -139,11 +137,21 @@ stateDiagram-v2
 
 ## 4. Ingress Auth, Pod-Scoped Bot Actors & Peer Delegation
 
-### 4.1 Ingress Authentication (`d.rymcg.tech` `oauth2-proxy`)
-- **Edge SSO via Traefik ForwardAuth:** All Web UI, REST API, and SSE routes (`/` and `/api/*`, excluding `/api/webhooks/*`) sit behind the existing `d.rymcg.tech` `oauth2-proxy` Traefik middleware. Ratchet stores no passwords or local login sessions and renders no login screen.
-- **Forwarded Identity Headers:** Ratchet extracts the authenticated user from Traefik's forwarded header (`X-Forwarded-User`, falling back to `X-Auth-Request-User` / `X-Forwarded-Email`, overridable via `RATCHET_AUTH_USER_HEADER`) for attribution (`created_by`, message sender metadata). Requests missing a valid identity header are rejected with `401 Unauthorized` unless `RATCHET_DEV_USER` is explicitly set for local development outside Traefik.
-- **Network Trust Boundary:** Because Ratchet trusts forwarded headers from Traefik, the Control Plane container does not publish a host port in production and connects only to the internal Traefik Docker network (never to Pod sandbox networks).
-- **Webhook Ingress:** A higher-priority Traefik router maps `/api/webhooks/*` directly to Ratchet *without* the `oauth2-proxy` middleware; Ratchet verifies each webhook's dedicated bearer token or `X-Hub-Signature-256` HMAC secret before enqueueing a `webhook_event`.
+### 4.1 Ingress Authentication, HTTPS-Only TLS & Hardening
+- **Always-HTTPS In-App TLS (`internal/tlsutil/`):** Ratchet never serves plain HTTP. `RATCHET_TLS_MODE` selects one of:
+  - `selfsigned` *(default)*: generates and persists a local ECDSA P-256 self-signed certificate under `$RATCHET_DATA_DIR/tls/` (`localhost`, `127.0.0.1`, `::1`, plus any configured domain) on `127.0.0.1:8443` for zero-config local dev/LAN use (omitting HSTS so browsers allow clicking through locally).
+  - `acme-alpn`: Let's Encrypt **TLS-ALPN-01** via `certmagic`, working directly on `:443` or behind Traefik TCP TLS passthrough (`:8443`) without needing port `:80` or DNS credentials.
+  - `acme-dns`: Let's Encrypt **DNS-01** via a pure-Go `libdns` `acme-dns` client (`ratchet tls acme-dns register`), issuing publicly trusted certs even behind NAT/firewalls without exposing port 443.
+  - `files`: operator-supplied PEM certificate/key files (`RATCHET_TLS_CERT_FILE` / `RATCHET_TLS_KEY_FILE`) with atomic reload on `SIGHUP`.
+- **Trusted-CIDR HAProxy PROXY Protocol v1/v2 (`internal/tlsutil/proxyproto.go`):** When `RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS` is set (as in `deploy/docker-compose.yml` behind Traefik TCP TLS passthrough), `ProxyProtoListener` wraps the raw TCP listener *outside* `tls.NewListener` and is started *before* `certmagic.ManageSync`—so both real client IPs and first-boot `acme-tls/1` handshakes work cleanly through Traefik while untrusted peers can never spoof IPs.
+- **Built-In Single-Owner FIDO2/WebAuthn Login (`RATCHET_AUTH_MODE=fido`, default):**
+  - First boot with zero login credentials mints a single-use 15-minute bootstrap token (`auth_bootstrap_tokens`, stored hashed) and prints a WebAuthn-ready enrollment URL (`https://localhost:8443/login#bootstrap=<token>` or `https://<public-host>/login#bootstrap=<token>`). Additional tokens and session management are available via `ratchet auth bootstrap|sessions|revoke-all`.
+  - Passkeys are stored in `webauthn_credentials` with `can_login = 1` (reusing Ratchet's hand-rolled WebAuthn/CBOR verifier); authentication issues opaque 256-bit tokens stored as SHA-256 hashes in `auth_sessions` and delivered in a `__Host-ratchet_session` (`HttpOnly; Secure; SameSite=Lax; Path=/`) cookie. Removing the last login passkey is refused so the operator cannot lock themselves out.
+  - Default `fido` mode never trusts `X-Forwarded-*` headers; `RATCHET_AUTH_MODE=dev` + `RATCHET_DEV_USER` is permitted only on loopback listeners for fast local development.
+- **Internet-Facing HTTP Hardening (`internal/server/hardening.go`):**
+  - State-changing cookie-authenticated requests enforce strict `Origin` and `Sec-Fetch-Site` CSRF validation against the pinned origin (`RATCHET_PUBLIC_URL` / `RATCHET_WEBAUTHN_ORIGIN` / `RATCHET_TLS_DOMAIN`).
+  - WebSocket upgrades verify the `Origin` header before hijacking; login/bootstrap/device endpoints enforce per-IP rate limiting; responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and (on non-selfsigned modes) `Strict-Transport-Security`.
+- **Self-Authenticated Root Endpoints:** `/healthz`, `/.well-known/assetlinks.json`, `/login`, `/api/auth/*`, `/api/webhooks/*` (per-webhook bearer token or `X-Hub-Signature-256` HMAC), `/api/push/device/*`, and `/api/ssh/client/*` + `/api/ssh/pods/*` are mounted on Ratchet's root `s.mux` outside session-cookie middleware, requiring no external reverse-proxy bypass rules.
 
 ### 4.2 Pod-Scoped Bots, Privileged Pods & Single Eternal Thread
 - **Namespace:** Bot names are scoped to their Pod (`(pod_id, name)` unique), so both `webapp` and `mobile` Pods can each have their own `coder` and `tester` bots.
@@ -318,7 +326,9 @@ Each bot's visual avatar is driven by `avatar_head` plus a single `avatar_config
 
 - **`pods`**: `id` (PK), `slug` (UNIQUE, e.g. `infra`), `display_name`, `created_by`, `sandbox_image`, `env_json` (`enc:v1:...` AES-256-GCM sealed under the Pod DEK on encrypted Pods), `disabled_skills_json`, `privileged` (boolean, default `false`; latched at daemon startup—changes require restart), `allow_privileged_messages` (boolean, default `false`), `allowed_privileged_pods_json` (optional JSON array of privileged pod slugs; empty allows any active privileged pod when enabled), `idle_reap_seconds`, `cpu_limit` (max CPU cores, `0` = unlimited), `memory_limit_mb` (max RAM in MiB, `0` = unlimited), `encrypted` (boolean, opt-in default `false`), `encrypted_dek` (P-256 ECIES-sealed 256-bit Pod DEK), `auto_lock_seconds` (FIDO auth auto-lockout duration in seconds, default `43200` / `12h`), `created_at`.
 - **`vault_config`**: `user` (PK), `public_key_b64` (65-byte uncompressed P-256 Vault public key), `prf_salt_b64` (32-byte WebAuthn PRF salt), `recovery_wrapped_key` (PBKDF2-HMAC-SHA256 + AES-256-GCM wrapped Vault private key), `created_at`, `updated_at`.
-- **`webauthn_credentials`**: `id` (credential ID PK), `user`, `name`, `public_key_cose` (CBOR COSE public key), `sign_count`, `prf_salt_b64`, `wrapped_key` (HKDF-PRF + AES-256-GCM wrapped Vault private key), `user_verification` (`preferred` CTAP2 default | `required` strict PIN), `transports_json`, `created_at`, `last_used_at`.
+- **`webauthn_credentials`**: `id` (credential ID PK), `user`, `name`, `public_key_cose` (CBOR COSE public key), `sign_count`, `prf_salt_b64`, `wrapped_key` (HKDF-PRF + AES-256-GCM wrapped Vault private key, empty for login-only keys), `can_login` (boolean, `1` for FIDO2 login passkeys), `user_verification` (`preferred` CTAP2 default | `required` strict PIN), `transports_json`, `created_at`, `last_used_at`.
+- **`auth_sessions`**: `id` (PK), `token_hash` (UNIQUE SHA-256 of cookie secret), `user`, `credential_id`, `user_agent`, `ip`, `created_at`, `expires_at`, `last_seen_at`, `revoked_at`.
+- **`auth_bootstrap_tokens`**: `id` (PK), `token_hash` (UNIQUE SHA-256), `user`, `purpose` (`bootstrap` | `enroll`), `created_at`, `expires_at`, `consumed_at`.
 - **`user_settings`**: `user` (PK), `image_base_url` (optional OpenAI-compatible image endpoint override), `image_api_key` (account-level API key usable by any bot for `generate_image` / UV avatar painting, never exposed in Pod container env vars or GET responses), `image_model` (default `gpt-image-1`), `tts_pronunciations_json` (global Phonon TTS phonetic word & domain replacement rules, pre-populated with defaults such as `doctl` $\rightarrow$ `Doe cuttle` and `d.rymcg.tech` $\rightarrow$ `D dot rye mik Jee dot tech` and editable/removable by the user), `updated_at`.
 - **`bots`**: `id` (PK), `pod_id` (FK), `name` (`UNIQUE(pod_id, name)`), `display_name`, `description`, `system_prompt`, `model`, `vision_model`, `reasoning_effort`, `temperature`, `context_window`, `default_cwd`, `env_json` (`enc:v1:...` AES-256-GCM sealed under the Pod DEK on encrypted Pods), `disabled_skills_json`, `tts_enabled`, `tts_voice`, `avatar_head` (`ratchet`, `cyber`, `goldeneye`), `avatar_config` (JSON — Ratchet vector-CRT theme/morph/chest config **and** Goldeneye 3D morph/texture/retro config coexisting in one object), `archived` (boolean, default `false` — hides the bot from the sidebar/roster, pauses turns/schedules/webhooks, and unlocks permanent deletion), `sort_order`, `active_schedule_count` (count of `enabled` schedules on active bots, broadcast via `bot_updated`), `active_checkpoint_id`, `state`, `created_at`.
 - **`skill_sources`**: `id` (PK), `scope` (`global`, `pod`), `pod_id` (nullable FK), `name`, `repo_url`, `ref`, `local_path`, `updated_at` (tracks UI-installed Git skill repositories for one-click updates/removal).
@@ -334,7 +344,7 @@ Each bot's visual avatar is driven by `avatar_head` plus a single `avatar_config
 ## 8. Web UI (Grouped by Pod) & `drtctl` Workflow
 
 ### Web Interface Layout
-- **Authenticated Header:** Displays the current user email/username forwarded by `oauth2-proxy` (`X-Auth-Request-Email` / `X-Forwarded-Email`, automatically upgrading opaque OIDC `sub` hashes), plus a **`🔑/🛡 Security`** modal for enrolling WebAuthn PRF hardware keys (primary + backup YubiKeys) and rotating the offline 256-bit recovery key. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the email address and opens the **Active Schedules** modal (view/cancel across all Pods).
+- **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal for managing **Login Passkeys** (`+ Add Login Passkey`, guarded by step-up verification and refusal to delete the last login key), **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions), and encrypted-Pod **Vault Keys** (enrolling WebAuthn PRF hardware keys and rotating the offline 256-bit recovery key). When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
 - **Left Sidebar — Grouped by Pod:**
   ```text
   [Ratchet]                                  [+ New Pod]
@@ -378,21 +388,30 @@ Each bot's visual avatar is driven by `avatar_head` plus a single `avatar_config
 
 ---
 
-## 9. Recommended Tech Stack & Build Plan
+## 9. Tech Stack & Deployment Workflows
 
 > [!NOTE]
-> **Recommended Stack — Go Single-Binary Control Plane + Embedded Web UI:**
-> A **Go** daemon (`net/http` + SSE, `oauth2-proxy` identity header middleware, SQLite WAL/FTS5, Docker Engine SDK managing per-pod containers/volumes/networks, `embed.FS` bundling a reactive Preact/React + Tailwind SPA) ships as one ~20 MB container image and idles at ~20 MB RAM regardless of how many sleeping Pods and Bots you define.
+> **Stack — Static Pure-Go Single-Binary Control Plane + Embedded Web UI & Sandbox Dockerfile:**
+> A `CGO_ENABLED=0` **Go** daemon (`net/http` + SSE, `certmagic` + `libdns` in-app HTTPS TLS, trusted-CIDR PROXY Protocol v1/v2, hand-rolled WebAuthn/CBOR/CTAP2 login & Vault crypto, pure-Go SQLite WAL/FTS5 via `modernc.org/sqlite`, hand-rolled Docker/Podman REST client managing per-pod containers/volumes/networks, and `embed.FS` bundling both the zero-dependency Web UI and `ratchet-sandbox` Dockerfile) compiles to a single ~29 MB static binary and idles at ~20–30 MB RAM regardless of how many sleeping Pods and Bots you define.
 
 ### Vertical Implementation Slices
-1. **Slice 1 — Pods/Bots Schema, Identity Middleware & `bifrost` Client:** SQLite WAL/FTS5 schema, `oauth2-proxy` identity header middleware (with explicit `RATCHET_DEV_USER` local fallback), Pod + Bot CRUD, and token-authenticated `Qwen4-35B-A3B` streaming client against `bifrost` with `reasoning_content` support and global slot semaphore.
-2. **Slice 2 — Multi-Pod `SandboxManager` & Stateless Image:** `ratchet-sandbox` Dockerfile, per-pod volume/network/container creation (`ratchet-pod-<slug>`), foreground/background `bash` runner, and per-pod zero-process auto-reaper.
+1. **Slice 1 — Pods/Bots Schema, Built-In FIDO2 Auth, In-App TLS & `bifrost` Client:** SQLite WAL/FTS5 schema, built-in single-owner FIDO2/WebAuthn login & session middleware (with explicit loopback-only `RATCHET_AUTH_MODE=dev` local fallback), HTTPS-only `certmagic` TLS manager (`selfsigned` / `acme-alpn` / `acme-dns` / `files` + PROXY Protocol v1/v2), Pod + Bot CRUD, and token-authenticated `Qwen4-35B-A3B` streaming client against `bifrost` with `reasoning_content` support and global slot semaphore.
+2. **Slice 2 — Multi-Pod `SandboxManager` & Stateless Image:** Embedded `ratchet-sandbox` Dockerfile (`ratchet sandbox build|dockerfile`), per-pod volume/network/container creation (`ratchet-pod-<slug>`), foreground/background `bash` runner, per-pod zero-process auto-reaper, Docker primary backend, and experimental rootless Podman support.
 3. **Slice 3 — Pod-Scoped Actor Runner, Tools, Web Research, Skills & Webhooks:** Per-bot event loop, mid-turn mailbox delivery, 11 GBNF-safe tools with strict `pod_id` isolation (including SearXNG `web_search` + readability `web_fetch`), layered `SKILL.md` discovery & Git installer, intra-pod `send_bot_message` + restart-latched privileged-Pod cross-pod ACLs + loop breaker, webhooks, and cron/timers.
 4. **Slice 4 — Two-Tier Compaction:** Pod-scoped >12 KB blob spilling (shell output + `web_fetch`) + 75%/35% watermark structured compactor + `search_transcript`.
-5. **Slice 5 — Pod-Grouped Web UI & `d.rymcg.tech` Packaging:** Pod-grouped sidebar with per-pod container status pills, live SSE chat timeline, Pod/Bot/Skills/Webhook modals, and production `docker-compose.yml` for `d.rymcg.tech`'s host-network Traefik (`forward-auth@docker` + `oauth2-proxy@docker` `401 -> 302` browser login router, optional `headauth` OIDC group filter, and priority-1000 `/api/webhooks/*` bypass router).
+5. **Slice 5 — Pod-Grouped Web UI & Deployment Packaging:** Standalone `/login` passkey ceremony page, Pod-grouped sidebar with per-pod container status pills, live SSE chat timeline, Pod/Bot/Skills/Webhook/Security modals, standalone CLI (`ratchet init`, `ratchet tls acme-dns register`, `ratchet auth`, `ratchet doctor`, `ratchet service systemd`), and production `deploy/docker-compose.yml` for `d.rymcg.tech`'s host-network Traefik using TCP TLS passthrough (`HostSNI`, `tls.passthrough=true`, `proxyProtocol.version=2`).
 
-### `d.rymcg.tech`-Style `Justfile` Deployment Workflow
-Ratchet mirrors the `d.rymcg.tech` operator lifecycle using `Justfile` (automatically loading `.env` via `set dotenv-load := true`):
-- **`just config`** (`scripts/config.sh`): Interactive `.env` wizard (defaulting to the active `docker context`, probing the target Docker daemon for `traefik`, `oauth2-proxy` / `forward-auth@docker`, `TRAEFIK_ROOT_DOMAIN`, and `searxng`, and preserving prior values/secrets on re-run) configuring `RATCHET_DOCKER_CONTEXT`, `RATCHET_TRAEFIK_HOST`, optional `RATCHET_OAUTH2_AUTHORIZED_GROUP`, `RATCHET_LLM_*`, optional GPU `RATCHET_ENABLE_TRANSCRIBE` (`CohereLabs/cohere-transcribe-2.0`), `RATCHET_SEARXNG_URL`, and `RATCHET_INSTANCE_PROTECTION` (plus `just config-dist`, `just config-edit`, and `just config-render`).
-- **`just install`** (`scripts/deploy.sh`): Builds `ratchet-sandbox:latest`, the Control Plane image, and (when `RATCHET_ENABLE_TRANSCRIBE=true`) the GPU `transcribe` profile directly on the configured Docker context and brings up the stack behind host-network Traefik (`forward-auth@docker`).
+### Standalone Single-Binary CLI Workflow
+Run Ratchet directly on any Linux host with Docker (or experimental rootless Podman) and zero reverse proxy:
+- `ratchet init --env-file ... --domain ... --tls-mode acme-alpn|acme-dns|files|selfsigned`
+- `ratchet --env-file ... tls acme-dns register` (for DNS-01 CNAME delegation)
+- `ratchet sandbox build` (builds `ratchet-sandbox:latest` from the embedded Dockerfile)
+- `ratchet --env-file ... doctor` (verifies config, data dir, TLS readiness, FIDO2 keys, container runtime, FUSE, and LLM reachability)
+- `ratchet service systemd [--user] --env-file ...` (prints a hardened systemd unit)
+- `ratchet --env-file ... auth bootstrap|sessions|revoke-all`
+
+### `d.rymcg.tech`-Style `Justfile` Compose Workflow
+Ratchet also ships a `Justfile` Compose workflow (automatically loading `.env` via `set dotenv-load := true`):
+- **`just config`** (`scripts/config.sh`): Interactive `.env` wizard (defaulting to the active `docker context`, probing the target Docker daemon for `traefik`, `bifrost`, `TRAEFIK_ROOT_DOMAIN`, and `searxng`, and preserving prior values/secrets on re-run) configuring `RATCHET_DOCKER_CONTEXT`, `RATCHET_TRAEFIK_HOST`, `RATCHET_TLS_MODE` (`acme-alpn` default), `RATCHET_ACME_EMAIL`, `RATCHET_LLM_*`, optional GPU `RATCHET_ENABLE_TRANSCRIBE` (`CohereLabs/cohere-transcribe-2.0`), `RATCHET_SEARXNG_URL`, and `RATCHET_INSTANCE_PROTECTION` (plus `just config-dist`, `just config-edit`, and `just config-render`).
+- **`just install`** (`scripts/deploy.sh`): Builds `ratchet-sandbox:latest`, the Control Plane image, and (when `RATCHET_ENABLE_TRANSCRIBE=true`) the GPU `transcribe` profile directly on the configured Docker context and brings up the stack behind host-network Traefik TCP TLS passthrough (`proxyProtocol.version=2`).
 - **Lifecycle Targets:** `just start`, `just stop`, `just restart`, `just status` / `just ps`, `just logs`, `just open`, `just uninstall` (removes containers while keeping `ratchet-data`, `ratchet-hf-cache`, and `ratchet-ws-*` volumes intact), `just reinstall`, and `just destroy` (confirmation-gated volume teardown, guarded by `RATCHET_INSTANCE_PROTECTION`).

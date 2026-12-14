@@ -373,7 +373,7 @@ func (s *Server) handleDeleteSSHKey(w http.ResponseWriter, r *http.Request) {
 // handleSSHClientRegister exchanges a single-use pair code for a workstation
 // credential, optionally enrolling the workstation's SSH public key.
 func (s *Server) handleSSHClientRegister(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if !s.sshRateLimit.allowed(ip) {
 		writeError(w, http.StatusTooManyRequests, "too many pairing attempts; try again later")
 		return
@@ -536,6 +536,7 @@ func (s *Server) handleSSHUnlockBegin(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	creds = vaultWrappedCredentials(creds)
 	if vcfg == nil || len(creds) == 0 {
 		writeError(w, http.StatusBadRequest, "No hardware security keys are enrolled for this account.")
 		return
@@ -726,6 +727,12 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 	authorizedKeys := make([]string, 0, len(keys))
 	for _, k := range keys {
 		authorizedKeys = append(authorizedKeys, k.PublicKey)
+	}
+
+	// A present Origin must exact-match (browser CSWSH); absent (CLI ssh-proxy)
+	// is allowed.
+	if !s.checkWebSocketOrigin(w, r, false) {
+		return
 	}
 
 	ws, err := upgradeWebSocket(w, r)

@@ -146,6 +146,7 @@ function syncResponsiveWorkspaceMode() {
 
 const state = {
   me: null,
+  authMode: "proxy", // "proxy" | "fido" | "dev" — from /api/me.auth_mode
   pods: [], // []model.PodWithDetails
   selectedBotId: null,
   selectedLockedPodId: null, // locked Pod whose lock screen is shown in #main (while pod.bots === [])
@@ -471,7 +472,20 @@ async function api(path, opts = {}) {
   const text = await res.text();
   if (!res.ok) {
     if (res.status === 401) {
-      markSessionExpired();
+      let bodyAuthFido = false;
+      if (text) {
+        try {
+          const j = JSON.parse(text);
+          if (j && typeof j === "object") bodyAuthFido = j.auth_mode === "fido";
+        } catch {
+          /* not json */
+        }
+      }
+      if (bodyAuthFido || state.authMode === "fido") {
+        redirectToFidoLogin();
+      } else {
+        markSessionExpired();
+      }
     }
     let msg = `${res.status} ${res.statusText}`;
     if (text) {
@@ -492,6 +506,14 @@ async function api(path, opts = {}) {
   } catch {
     return text;
   }
+}
+
+// In fido auth mode a 401 means the login session expired (or never existed);
+// bounce to the built-in passkey login page and remember where we were headed.
+function redirectToFidoLogin() {
+  if (location.pathname === "/login" || location.pathname === "/login/") return;
+  const next = encodeURIComponent(location.pathname + location.search + location.hash);
+  location.replace(`/login?next=${next}`);
 }
 
 function toast(msg, kind = "") {
@@ -1416,6 +1438,7 @@ function renderHeader() {
   const user = (me && me.user) || "…";
   const errCount = unreadErrorCount();
   const vaultReady = Boolean(me && me.has_unlock_factors);
+  const fidoMode = state.authMode === "fido";
   const open = Boolean(state.userMenuOpen);
   const collapsed = sidebarCollapsed();
   const bot = selectedBot();
@@ -1546,6 +1569,15 @@ function renderHeader() {
             <span class="mi-sub">Self-playing tours of what bots can do</span>
           </span>
         </button>
+        ${fidoMode ? `
+        <div class="user-menu-sep" role="separator"></div>
+        <button type="button" class="user-menu-item" role="menuitem" data-action="sign-out">
+          <span class="mi-icon" aria-hidden="true">↪</span>
+          <span class="mi-text">
+            <span class="mi-title">Sign Out</span>
+            <span class="mi-sub">End this FIDO2 login session</span>
+          </span>
+        </button>` : ""}
         <div class="user-menu-sep" role="separator"></div>
         <div class="user-menu-zoom-row">
           <span class="user-menu-zoom-label">Text size</span>
@@ -10737,6 +10769,7 @@ let unlockModalCallback = null;
 let unlockModalPodId = "";
 let unlockModalMode = "webauthn"; // webauthn | recovery
 let unlockInflight = false;
+let securityStatus = null; // latest /api/security/status payload (used by fido passkey actions)
 
 function b64UrlToBuf(s) {
   const norm = String(s || "").trim().replace(/-/g, "+").replace(/_/g, "/");
@@ -10872,12 +10905,17 @@ function activeStepUpToken() {
 
 async function refreshMeSilent() {
   try {
-    state.me = await api("/api/me");
+    updateMe(await api("/api/me"));
     renderHeader();
     syncTwaPttArm();
   } catch {
     /* ignore */
   }
+}
+
+function updateMe(me) {
+  state.me = me;
+  state.authMode = (me && me.auth_mode) || "proxy";
 }
 
 async function runWebAuthnPRFAssertion() {
@@ -11017,6 +11055,8 @@ async function ensureStepUpViaTouchOrPrompt() {
 function renderSecurityModalBody(sec) {
   const keys = sec.webauthn || [];
   const initialized = Boolean(sec.vault_initialized);
+  const fidoMode = state.authMode === "fido" || sec.auth_mode === "fido";
+  const loginKeyCount = keys.filter((k) => k.can_login).length;
   const rkBanner = state.oneTimeRecoveryKey
     ? `
       <div class="vault-recovery-reveal">
@@ -11038,14 +11078,22 @@ function renderSecurityModalBody(sec) {
         .map((k) => {
           const uv = k.user_verification || "preferred";
           const uvLabel = uv === "required" ? "FIDO2 PRF · PIN enforced" : "FIDO2 PRF (hmac-secret)";
+          const lastLoginKey = Boolean(fidoMode && k.can_login && loginKeyCount <= 1);
+          const badges = [
+            k.can_login ? `<span class="badge cred-login">Login</span>` : "",
+            k.vault_enabled ? `<span class="badge cred-vault">Vault</span>` : "",
+          ]
+            .filter(Boolean)
+            .join("");
           return `
           <div class="list-item">
             <div class="grow">
-              <div class="title">🔑 ${esc(k.name || "Security Key")}</div>
+              <div class="title">🔑 ${esc(k.name || "Security Key")} ${badges}</div>
               <div class="sub">${esc(uvLabel)} · Added ${esc(fmtDate(k.created_at))}${k.last_used_at ? " · Last used " + esc(fmtDate(k.last_used_at)) : ""}</div>
+              ${lastLoginKey ? `<div class="small muted" style="margin-top:4px">This is your only login passkey — it cannot be removed.</div>` : ""}
             </div>
             <div style="display:flex; gap:6px; align-items:center">
-              <button type="button" class="btn small danger" data-action="delete-webauthn-key" data-cred-id="${escAttr(k.id)}">Remove</button>
+              <button type="button" class="btn small danger" data-action="delete-webauthn-key" data-cred-id="${escAttr(k.id)}" ${lastLoginKey ? `disabled title="Cannot remove your last login passkey"` : ""}>Remove</button>
             </div>
           </div>`;
         })
@@ -11065,6 +11113,28 @@ function renderSecurityModalBody(sec) {
           <button type="button" class="btn small" data-action="rotate-recovery-key">↻ Rotate Recovery Key</button>
         </div>
       </div>`
+    : "";
+
+  const fidoSections = fidoMode
+    ? `
+    <div class="vault-card" style="margin-top:14px">
+      <div style="font-weight:600; margin-bottom:8px">🔑 Login Passkeys (FIDO2)</div>
+      <div class="small muted" style="margin-bottom:10px">Passkeys that can sign you in to Ratchet. Adding another login passkey requires step-up verification with an existing key or your offline recovery key.</div>
+      <div style="display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap">
+        <div class="grow" style="min-width:200px">
+          ${field("Key label", `<input type="text" id="login-passkey-name" placeholder="Login Passkey">`)}
+        </div>
+        <button type="button" class="btn primary" style="margin-bottom:12px" id="add-login-passkey-btn" data-action="add-login-passkey">+ Add Login Passkey</button>
+      </div>
+      <div id="add-login-passkey-status" class="small muted" style="margin-top:6px"></div>
+    </div>
+    <div class="vault-card" style="margin-top:14px">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap">
+        <div style="font-weight:600">🖥 Active Sessions</div>
+        <button type="button" class="btn small" data-action="sign-out-others">Sign out other devices</button>
+      </div>
+      <div id="active-sessions-list" class="muted small" style="margin-top:10px"><span class="spinner"></span> Loading…</div>
+    </div>`
     : "";
 
   return `
@@ -11091,6 +11161,7 @@ function renderSecurityModalBody(sec) {
       </form>
     </div>
     ${recoverySection}
+    ${fidoSections}
     <div class="vault-card" style="margin-top:14px">
       <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap">
         <div>
@@ -11117,10 +11188,145 @@ async function reloadSecurityModalBody(root) {
   if (!bodyEl) return;
   try {
     const sec = await api("/api/security/status");
+    securityStatus = sec;
     await refreshMeSilent();
     bodyEl.innerHTML = renderSecurityModalBody(sec);
+    if (state.authMode === "fido" || sec.auth_mode === "fido") {
+      void reloadActiveSessions();
+    }
   } catch (e) {
     bodyEl.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
+  }
+}
+
+function summarizeUserAgent(ua) {
+  const s = String(ua || "").trim();
+  if (!s) return "Unknown device";
+  let browser = s;
+  if (/Edg\//.test(s)) browser = "Microsoft Edge";
+  else if (/Chrome\//.test(s) && !/Chromium\//.test(s)) browser = "Chrome";
+  else if (/Firefox\//.test(s)) browser = "Firefox";
+  else if (/Safari\//.test(s) && !/Chrome\//.test(s)) browser = "Safari";
+  else if (/Chromium\//.test(s)) browser = "Chromium";
+  let os = "";
+  if (/Android/.test(s)) os = "Android";
+  else if (/iPhone|iPad|iOS/.test(s)) os = "iOS";
+  else if (/Windows/.test(s)) os = "Windows";
+  else if (/Mac OS X|Macintosh/.test(s)) os = "macOS";
+  else if (/Linux/.test(s)) os = "Linux";
+  return os ? `${browser} · ${os}` : browser;
+}
+
+function renderActiveSessions(sessions) {
+  if (!sessions || !sessions.length) {
+    return `<div class="muted small">No other active sessions.</div>`;
+  }
+  return `<div class="list">${sessions
+    .map((s) => {
+      const ua = summarizeUserAgent(s.user_agent);
+      return `
+    <div class="list-item">
+      <div class="grow">
+        <div class="title">${s.current ? "🟢 This device" : `💻 ${esc(ua)}`}</div>
+        <div class="sub">${esc(ua)}${s.ip ? " · " + esc(s.ip) : ""} · Last seen ${esc(fmtDate(s.last_seen_at))} · Expires ${esc(fmtDate(s.expires_at))}</div>
+      </div>
+      <div style="display:flex; gap:6px; align-items:center">
+        ${s.current ? `<span class="badge cred-current">Current</span>` : `<button type="button" class="btn small danger" data-action="revoke-session" data-session-id="${escAttr(s.id)}">Revoke</button>`}
+      </div>
+    </div>`;
+    })
+    .join("")}</div>`;
+}
+
+async function reloadActiveSessions() {
+  const host = $("#active-sessions-list");
+  if (!host) return;
+  try {
+    const data = await api("/api/auth/sessions");
+    host.innerHTML = renderActiveSessions(data && data.sessions ? data.sessions : []);
+  } catch (e) {
+    host.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
+  }
+}
+
+async function signOut() {
+  try {
+    await api("/api/auth/logout", { method: "POST", body: {} });
+  } catch {
+    /* the server clears the session cookie regardless; keep navigating */
+  }
+  location.replace("/login");
+}
+
+async function enrollLoginPasskey(sec) {
+  if (!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create)) {
+    toast("WebAuthn is unavailable in this browser context (requires HTTPS or localhost).", "error");
+    return;
+  }
+  const loginKeys = ((sec && sec.webauthn) || []).filter((k) => k.can_login);
+  const btn = $("#add-login-passkey-btn");
+  const statusEl = $("#add-login-passkey-status");
+  const nameEl = $("#login-passkey-name");
+  const setStatus = (m) => {
+    if (statusEl) statusEl.textContent = m || "";
+  };
+  if (btn) btn.disabled = true;
+  try {
+    let stepTok = "";
+    if (loginKeys.length > 0) {
+      setStatus("Authorize with an existing passkey or offline recovery key…");
+      stepTok = await ensureStepUpViaTouchOrPrompt();
+    }
+    setStatus("Touch your security key to register it…");
+    const begin = await api("/api/auth/keys/register/begin", {
+      method: "POST",
+      body: { step_up_token: stepTok || "" },
+    });
+    const created = await navigator.credentials.create({ publicKey: decodeCreationOptions(begin.public_key) });
+    if (!created) throw new Error("Passkey registration was cancelled.");
+    const reg = serializeRegistration(created);
+    await api("/api/auth/keys/register/finish", {
+      method: "POST",
+      body: {
+        challenge_id: begin.challenge_id,
+        key_name: (nameEl && nameEl.value ? nameEl.value : "").trim() || "Login Passkey",
+        credential_id: reg.raw_id,
+        client_data_json: reg.client_data_json,
+        attestation_object: reg.attestation_object,
+        transports: reg.transports,
+        step_up_token: stepTok || "",
+      },
+    });
+    toast("Login passkey added", "ok");
+    await reloadSecurityModalBody($("#modal-root"));
+  } catch (e) {
+    setStatus("");
+    toast(e.message || String(e), "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function revokeSession(sessionId) {
+  if (!sessionId) return;
+  if (!confirm("Sign out this device?")) return;
+  try {
+    await api(`/api/auth/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+    toast("Session revoked", "ok");
+    await reloadActiveSessions();
+  } catch (e) {
+    toast(e.message || String(e), "error");
+  }
+}
+
+async function signOutOtherDevices() {
+  if (!confirm("Sign out all other devices?")) return;
+  try {
+    await api("/api/auth/sessions/others", { method: "DELETE" });
+    toast("Other devices signed out", "ok");
+    await reloadActiveSessions();
+  } catch (e) {
+    toast(e.message || String(e), "error");
   }
 }
 
@@ -13653,7 +13859,7 @@ async function saveAccountImageSettings(form) {
   try {
     await api("/api/account/image-settings", { method: "PUT", body });
     try {
-      state.me = await api("/api/me");
+      updateMe(await api("/api/me"));
     } catch {
       /* ignore */
     }
@@ -13675,7 +13881,7 @@ async function clearAccountImageKey() {
       body: { image_base_url: baseURL, image_model: model, clear_api_key: true },
     });
     try {
-      state.me = await api("/api/me");
+      updateMe(await api("/api/me"));
     } catch {
       /* ignore */
     }
@@ -18686,6 +18892,10 @@ document.addEventListener("click", (e) => {
       closeUserMenu();
       openSecurityModal();
       break;
+    case "sign-out":
+      closeUserMenu();
+      void signOut();
+      break;
     case "open-image-settings":
       closeUserMenu();
       void openAccountImageSettingsModal();
@@ -18964,6 +19174,15 @@ document.addEventListener("click", (e) => {
       break;
     case "delete-webauthn-key":
       deleteWebAuthnKey(el.dataset.credId);
+      break;
+    case "add-login-passkey":
+      void enrollLoginPasskey(securityStatus);
+      break;
+    case "revoke-session":
+      void revokeSession(el.dataset.sessionId || "");
+      break;
+    case "sign-out-others":
+      void signOutOtherDevices();
       break;
     case "rotate-recovery-key":
       rotateRecoveryKey();
@@ -20116,7 +20335,7 @@ async function init() {
   renderAll();
   connectSSE();
   try {
-    state.me = await api("/api/me");
+    updateMe(await api("/api/me"));
     renderHeader();
     syncTwaPttArm();
   } catch {

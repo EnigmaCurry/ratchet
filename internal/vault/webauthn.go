@@ -132,8 +132,32 @@ func BuildRegistrationOptionsWithUV(rpID, rpName, user, prfSaltB64, userVerifica
 	return chalB64, opts, nil
 }
 
-// BuildAssertionOptions constructs PublicKeyCredentialRequestOptions JSON
-// requesting the WebAuthn PRF (`hmac-secret`) output for prfSaltB64.
+// BuildLoginRegistrationOptions constructs PublicKeyCredentialCreationOptions
+// for the built-in FIDO2 login passkey: residentKey preferred, userVerification
+// required, and a PRF eval extension so PRF support is probed cleanly.
+func BuildLoginRegistrationOptions(rpID, rpName, user, prfSaltB64 string, excludeCredIDs []string) (string, map[string]any, error) {
+	chalB64, opts, err := BuildRegistrationOptionsWithUV(rpID, rpName, user, prfSaltB64, "required", excludeCredIDs)
+	if err != nil {
+		return "", nil, err
+	}
+	if sel, ok := opts["authenticatorSelection"].(map[string]any); ok {
+		sel["residentKey"] = "preferred"
+		sel["requireResidentKey"] = true
+		opts["authenticatorSelection"] = sel
+	}
+	if prfSaltB64 != "" {
+		opts["extensions"] = map[string]any{
+			"prf": map[string]any{
+				"eval": map[string]any{
+					"first": prfSaltB64,
+				},
+			},
+		}
+	}
+	return chalB64, opts, nil
+}
+
+// BuildAssertionOptions constructs PublicKeyCredentialRequestOptions JSON// requesting the WebAuthn PRF (`hmac-secret`) output for prfSaltB64.
 // Defaults to "preferred" (ensuring CTAP2 `hmac-secret` negotiation on YubiKey 5
 // in Firefox and Chromium), honoring "required" or "discouraged" only when every
 // allowed credential explicitly shares that policy.

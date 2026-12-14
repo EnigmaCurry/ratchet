@@ -279,12 +279,6 @@ if [[ "$SERVER_REACHABLE" -eq 1 ]]; then
     else
         printf '  ! Warning: Traefik container not found on context %s\n' "$CFG_CTX"
     fi
-    if [[ "$SERVER_HAS_OAUTH2_PROXY" -eq 1 ]]; then
-        printf '  ✓ Detected oauth2-proxy (forward-auth@docker) on context %s\n' "$CFG_CTX"
-    else
-        printf '  ! Warning: oauth2-proxy (forward-auth@docker) not found on context %s\n' "$CFG_CTX"
-        printf '    Install https://github.com/EnigmaCurry/d.rymcg.tech/tree/master/oauth2-proxy before exposing Ratchet.\n'
-    fi
     if [[ "$SERVER_HAS_BIFROST" -eq 1 ]]; then
         printf '  ✓ Detected Bifrost on context %s (network=%s — http://bifrost:8080/v1 auto-linked on install)\n' "$CFG_CTX" "${SERVER_BIFROST_NET:-bifrost_default}"
     fi
@@ -299,11 +293,15 @@ if [[ -n "$SERVER_ROOT_DOMAIN" ]]; then
 fi
 
 ask_var "RATCHET_TRAEFIK_HOST" \
-    "Enter the Ratchet domain name" \
+    "Enter the Ratchet domain name (Traefik TCP TLS passthrough)" \
     "$DEFAULT_TRAEFIK_HOST"
 
-ask_var "RATCHET_OAUTH2_AUTHORIZED_GROUP" \
-    "Optional OIDC group allowed via forward-auth@docker (e.g. admins or org:team; leave empty for any authenticated user)" \
+ask_var "RATCHET_TLS_MODE" \
+    "In-app TLS mode (acme-alpn | acme-dns | files | selfsigned)" \
+    "acme-alpn"
+
+ask_var "RATCHET_ACME_EMAIL" \
+    "Email address for Let's Encrypt ACME account (recommended for acme-alpn/acme-dns)" \
     ""
 
 ask_var "RATCHET_LLM_BASE_URL" \
@@ -380,8 +378,9 @@ dotenv_set "$ENV_FILE" "RATCHET_TRAEFIK_ENTRYPOINT" "$(cur_or_default "RATCHET_T
 chmod 600 "$ENV_FILE" 2>/dev/null || true
 
 FINAL_HOST="$(dotenv_get "$ENV_FILE" "RATCHET_TRAEFIK_HOST")"
+FINAL_TLS="$(dotenv_get "$ENV_FILE" "RATCHET_TLS_MODE")"
 printf '\n------------------------------------------------------------\n'
-printf ' Configured %s (context=%s, host=%s, auth=forward-auth@docker)\n' "$ENV_FILE" "$CFG_CTX" "$FINAL_HOST"
+printf ' Configured %s (context=%s, host=%s, tls=passthrough/%s, auth=fido)\n' "$ENV_FILE" "$CFG_CTX" "$FINAL_HOST" "${FINAL_TLS:-acme-alpn}"
 printf '%s\n\n' '------------------------------------------------------------'
 printf "Remember to run the 'install' command to deploy your changes:\n\n"
 printf '   just install\n\n'

@@ -5,6 +5,7 @@ import "time"
 // MeResponse is returned by GET /api/me.
 type MeResponse struct {
 	User                   string  `json:"user"`
+	AuthMode               string  `json:"auth_mode"`
 	SearXNGEnabled         bool    `json:"searxng_enabled"`
 	STTEnabled             bool    `json:"stt_enabled"`
 	STTModel               string  `json:"stt_model,omitempty"`
@@ -262,6 +263,7 @@ type TranscribeResponse struct {
 // SecurityStatusResponse is returned by GET /api/security/status.
 type SecurityStatusResponse struct {
 	User              string               `json:"user"`
+	AuthMode          string               `json:"auth_mode"`
 	RPID              string               `json:"rp_id,omitempty"`
 	VaultInitialized  bool                 `json:"vault_initialized"`
 	HasUnlockFactors  bool                 `json:"has_unlock_factors"`
