@@ -109,14 +109,18 @@ with its own revocable credential.
 
 ## Security
 
-- **Passkey login and built-in HTTPS.** Ratchet has no passwords and needs no
-  reverse proxy or external SSO in front of it. It always serves HTTPS—with
-  automatic Let's Encrypt certificates (`acme-alpn` or `acme-dns`), custom PEM
-  files, or an automatic self-signed certificate for local development—and
-  signs you in with FIDO2/WebAuthn passkeys backed by revocable `HttpOnly`
-  sessions. When deployed behind Traefik, it uses TCP TLS passthrough so
-  Ratchet still terminates its own certificate and handles authentication
-  directly.
+- **Invite-only multi-tenant accounts, passkey login, and built-in HTTPS.**
+  Ratchet has no passwords and no open registration. The first administrator
+  bootstraps with a one-time FIDO2 passkey link and can invite additional users
+  via single-use invite links (requiring FIDO2 passkey registration first, then
+  self-service profile customization). Tenant isolation is the default: each
+  user only sees and controls their own Pods, bots, files, terminals, SSH keys,
+  push devices, and live SSE streams, with optional per-user resource quotas and
+  fair per-user LLM queueing. It always serves HTTPS—with automatic Let's
+  Encrypt certificates (`acme-alpn` or `acme-dns`), custom PEM files, or an
+  automatic self-signed certificate for local development—and when deployed
+  behind Traefik uses TCP TLS passthrough so Ratchet still terminates its own
+  certificate and handles authentication directly.
 - **Isolation by construction.** Every Pod has its own volume, container
   and network, runs as an unprivileged user, and never gets the Docker
   socket. The model API key stays in the control plane and is never visible
@@ -150,8 +154,8 @@ with its own revocable credential.
   image generation API key.
 
 Ratchet is a single Go binary with the web UI embedded, and SQLite for
-storage. It is a young project built for one operator and their own bots;
-expect it to change.
+storage. It is a young project built for self-hosted personal and small-team
+deployments with invite-only tenant isolation; expect it to change.
 
 ## Documentation
 

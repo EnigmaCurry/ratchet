@@ -173,6 +173,7 @@ func (e *Engine) summarizeForFallbackSpeech(ctx context.Context, pod model.Pod, 
 	}
 	req := model.ChatRequest{
 		Priority:        model.PriorityUI,
+		UserID:          podOwnerID(pod),
 		Model:           e.modelFor(bot),
 		MaxTokens:       1024,
 		ReasoningEffort: "low",

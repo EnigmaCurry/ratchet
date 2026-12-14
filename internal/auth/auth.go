@@ -206,9 +206,10 @@ func HashToken(raw string) string {
 // SessionMiddlewareOptions wires the session lookup/touch calls and cookie policy
 // into SessionMiddleware.
 type SessionMiddlewareOptions struct {
-	LookupSession func(ctx context.Context, tokenHash string) (model.AuthSession, error)
-	TouchSession  func(ctx context.Context, id string, at time.Time) error
-	SecureCookies bool
+	LookupSession   func(ctx context.Context, tokenHash string) (model.AuthSession, error)
+	TouchSession    func(ctx context.Context, id string, at time.Time) error
+	CheckUserActive func(ctx context.Context, userID string) bool
+	SecureCookies   bool
 }
 
 // SessionMiddleware authenticates requests via the FIDO2 session cookie. It
@@ -227,6 +228,16 @@ func SessionMiddleware(opts SessionMiddlewareOptions) func(http.Handler) http.Ha
 			if c, err := r.Cookie(cookieName); err == nil && strings.TrimSpace(c.Value) != "" {
 				sess, lerr := opts.LookupSession(r.Context(), HashToken(c.Value))
 				if lerr == nil && time.Now().Before(sess.ExpiresAt) {
+					if opts.CheckUserActive != nil && !opts.CheckUserActive(r.Context(), sess.User) {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusForbidden)
+						_ = json.NewEncoder(w).Encode(map[string]string{
+							"error":     "account is disabled",
+							"auth_mode": "fido",
+							"login_url": "/login",
+						})
+						return
+					}
 					ctx := WithSessionID(WithUser(r.Context(), sess.User), sess.ID)
 					if opts.TouchSession != nil && time.Since(sess.LastSeenAt) > 60*time.Second {
 						_ = opts.TouchSession(r.Context(), sess.ID, time.Now().UTC())

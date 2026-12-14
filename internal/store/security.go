@@ -321,10 +321,31 @@ func (s *SQLiteStore) SetWebAuthnCredentialCanLogin(ctx context.Context, credID 
 }
 
 // ListLoginCredentials returns every credential that may authenticate the
-// built-in FIDO2 login session (across all users; single-owner invariant).
+// built-in FIDO2 login session across all users.
 func (s *SQLiteStore) ListLoginCredentials(ctx context.Context) ([]model.WebAuthnCredential, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+webAuthnColumns+` FROM webauthn_credentials WHERE can_login = 1 ORDER BY created_at ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.WebAuthnCredential{}
+	for rows.Next() {
+		var c model.WebAuthnCredential
+		if err := scanWebAuthnCred(rows, &c); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ListLoginCredentialsForUser returns a specific user's login-enabled FIDO2 credentials.
+func (s *SQLiteStore) ListLoginCredentialsForUser(ctx context.Context, user string) ([]model.WebAuthnCredential, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+webAuthnColumns+` FROM webauthn_credentials WHERE user = ? AND can_login = 1 ORDER BY created_at ASC`,
+		strings.TrimSpace(user),
 	)
 	if err != nil {
 		return nil, err

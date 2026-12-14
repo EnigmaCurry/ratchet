@@ -119,7 +119,29 @@ func (n *Notifier) NotifyBotEvent(ctx context.Context, ev model.PushEvent) {
 		locked = n.isPodLocked(ev.Pod)
 	}
 
+	// Strict multi-tenant isolation: only notify users who are members of the
+	// Pod (via pod_members, falling back to OwnerUserID/CreatedBy). When a Pod
+	// has no owner/members (legacy unit test fixtures), allow all active devices.
+	allowedUsers := map[string]bool{}
+	if ev.Pod.ID != "" {
+		if members, merr := n.store.ListPodMembers(ctx, ev.Pod.ID); merr == nil {
+			for _, m := range members {
+				if m.UserID != "" {
+					allowedUsers[m.UserID] = true
+				}
+			}
+		}
+	}
+	if u := strings.TrimSpace(ev.Pod.OwnerUserID); u != "" {
+		allowedUsers[u] = true
+	} else if u := strings.TrimSpace(ev.Pod.CreatedBy); u != "" {
+		allowedUsers[u] = true
+	}
+
 	for _, dev := range devices {
+		if len(allowedUsers) > 0 && !allowedUsers[dev.User] {
+			continue
+		}
 		prefs := model.DefaultPushPreferences()
 		if us, err := n.store.GetUserSettings(ctx, dev.User); err == nil && us != nil {
 			prefs = model.NormalizePushPreferences(us.PushPrefsJSON)
@@ -127,7 +149,7 @@ func (n *Notifier) NotifyBotEvent(ctx context.Context, ev model.PushEvent) {
 		if !prefs.Enabled || containsString(prefs.MutedBotIDs, ev.Bot.ID) {
 			continue
 		}
-		if !n.shouldSend(ev, prefs) {
+		if !n.shouldSendForUser(dev.User, ev, prefs) {
 			continue
 		}
 		payload := buildPayload(ev, locked, prefs.RedactEncryptedPods)
@@ -145,8 +167,28 @@ func (n *Notifier) NotifyBotEvent(ctx context.Context, ev model.PushEvent) {
 	}
 }
 
+type userPresenceChecker interface {
+	IsBotFocusedByUser(userID, botID string) bool
+}
+
+func (n *Notifier) shouldSendForUser(userID string, ev model.PushEvent, prefs model.PushPreferences) bool {
+	focused := false
+	if n.focus != nil {
+		if upc, ok := n.focus.(userPresenceChecker); ok && strings.TrimSpace(userID) != "" {
+			focused = upc.IsBotFocusedByUser(userID, ev.Bot.ID)
+		} else {
+			focused = n.focus.IsBotFocused(ev.Bot.ID)
+		}
+	}
+	return evalShouldSend(focused, ev, prefs)
+}
+
 func (n *Notifier) shouldSend(ev model.PushEvent, prefs model.PushPreferences) bool {
 	focused := n.focus != nil && n.focus.IsBotFocused(ev.Bot.ID)
+	return evalShouldSend(focused, ev, prefs)
+}
+
+func evalShouldSend(focused bool, ev model.PushEvent, prefs model.PushPreferences) bool {
 	switch ev.Kind {
 	case "reply":
 		switch prefs.RepliesMode {

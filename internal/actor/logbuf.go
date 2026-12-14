@@ -67,10 +67,11 @@ func (b *LogBuffer) Record(entry model.LogEntry) model.LogEntry {
 
 	if b.hub != nil {
 		b.hub.Publish(model.SSEEvent{
-			Type:    "log_entry",
-			PodID:   entry.PodID,
-			BotID:   entry.BotID,
-			Payload: entry,
+			Type:      "log_entry",
+			PodID:     entry.PodID,
+			BotID:     entry.BotID,
+			Payload:   entry,
+			AdminOnly: true,
 		})
 	}
 	return entry

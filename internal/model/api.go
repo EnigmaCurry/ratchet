@@ -5,6 +5,14 @@ import "time"
 // MeResponse is returned by GET /api/me.
 type MeResponse struct {
 	User                   string  `json:"user"`
+	Username               string  `json:"username,omitempty"`
+	DisplayName            string  `json:"display_name,omitempty"`
+	Email                  string  `json:"email,omitempty"`
+	Role                   string  `json:"role,omitempty"`
+	MaxPods                int     `json:"max_pods,omitempty"`
+	MaxRunningPods         int     `json:"max_running_pods,omitempty"`
+	MaxTotalCPUs           float64 `json:"max_total_cpus,omitempty"`
+	MaxTotalMemoryMB       int64   `json:"max_total_memory_mb,omitempty"`
 	AuthMode               string  `json:"auth_mode"`
 	SearXNGEnabled         bool    `json:"searxng_enabled"`
 	STTEnabled             bool    `json:"stt_enabled"`
@@ -25,6 +33,70 @@ type MeResponse struct {
 	WebAuthnCount          int     `json:"webauthn_count"`
 	ImageGenEnabled        bool    `json:"image_gen_enabled"`
 	ImageGenModel          string  `json:"image_gen_model,omitempty"`
+}
+
+// AccountProfileResponse is returned by GET/PUT /api/account/profile.
+type AccountProfileResponse struct {
+	ID               string  `json:"id"`
+	Username         string  `json:"username"`
+	DisplayName      string  `json:"display_name"`
+	Email            string  `json:"email"`
+	Role             string  `json:"role"`
+	MaxPods          int     `json:"max_pods"`
+	MaxRunningPods   int     `json:"max_running_pods"`
+	MaxTotalCPUs     float64 `json:"max_total_cpus"`
+	MaxTotalMemoryMB int64   `json:"max_total_memory_mb"`
+}
+
+// AccountProfileUpdateRequest is sent to PUT /api/account/profile.
+type AccountProfileUpdateRequest struct {
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Email       string `json:"email"`
+}
+
+// AdminUserSummary is returned by GET /api/admin/users.
+type AdminUserSummary struct {
+	User
+	PodCount        int `json:"pod_count"`
+	SessionCount    int `json:"session_count"`
+	CredentialCount int `json:"credential_count"`
+}
+
+// AdminUpdateUserRequest is sent to PUT /api/admin/users/{id}.
+type AdminUpdateUserRequest struct {
+	Role             *string  `json:"role,omitempty"`
+	Disabled         *bool    `json:"disabled,omitempty"`
+	MaxPods          *int     `json:"max_pods,omitempty"`
+	MaxRunningPods   *int     `json:"max_running_pods,omitempty"`
+	MaxTotalCPUs     *float64 `json:"max_total_cpus,omitempty"`
+	MaxTotalMemoryMB *int64   `json:"max_total_memory_mb,omitempty"`
+}
+
+// AdminCreateInviteRequest is sent to POST /api/admin/invites.
+type AdminCreateInviteRequest struct {
+	Username         string  `json:"username,omitempty"`
+	Role             string  `json:"role,omitempty"` // "user" (default) | "admin"
+	TTLSeconds       int     `json:"ttl_seconds,omitempty"`
+	MaxPods          int     `json:"max_pods,omitempty"`
+	MaxRunningPods   int     `json:"max_running_pods,omitempty"`
+	MaxTotalCPUs     float64 `json:"max_total_cpus,omitempty"`
+	MaxTotalMemoryMB int64   `json:"max_total_memory_mb,omitempty"`
+}
+
+// AdminInviteResponse is returned by POST /api/admin/invites and POST /api/admin/users/{id}/recovery-link.
+type AdminInviteResponse struct {
+	ID               string    `json:"id"`
+	Purpose          string    `json:"purpose"`
+	Username         string    `json:"username,omitempty"`
+	Role             string    `json:"role,omitempty"`
+	Token            string    `json:"token"`
+	URL              string    `json:"url"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	MaxPods          int       `json:"max_pods,omitempty"`
+	MaxRunningPods   int       `json:"max_running_pods,omitempty"`
+	MaxTotalCPUs     float64   `json:"max_total_cpus,omitempty"`
+	MaxTotalMemoryMB int64     `json:"max_total_memory_mb,omitempty"`
 }
 
 // AccountImageSettingsResponse is returned by GET/PUT /api/account/image-settings.

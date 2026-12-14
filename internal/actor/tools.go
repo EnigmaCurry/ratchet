@@ -1085,9 +1085,12 @@ func (e *Engine) toolSendBotMessage(tc toolCtx, args map[string]any) (string, er
 	return fmt.Sprintf("Message sent to %q.", toBot), nil
 }
 
-// crossPodAllowed enforces the two-sided privileged cross-pod ACL. It returns
-// (allowed, senderIsPrivileged).
+// crossPodAllowed enforces the two-sided privileged cross-pod ACL strictly
+// within the same tenant. It returns (allowed, senderIsPrivileged).
 func (e *Engine) crossPodAllowed(tc toolCtx, targetPod model.Pod, targetBot model.Bot) (bool, bool) {
+	if srcOwner, dstOwner := podOwnerID(tc.pod), podOwnerID(targetPod); srcOwner != "" && dstOwner != "" && srcOwner != dstOwner {
+		return false, false
+	}
 	// (a) Sender pod is privileged-active AND target pod opted in.
 	if e.deps.Store.IsPodPrivilegedActive(tc.pod.ID) &&
 		targetPod.AllowPrivilegedMessages &&

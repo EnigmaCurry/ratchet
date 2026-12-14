@@ -16,16 +16,23 @@ import (
 )
 
 // fidoChallenge is a short-lived, single-use server-issued WebAuthn challenge for
-// the built-in FIDO2 login / bootstrap / passkey-enrollment ceremonies.
+// the built-in FIDO2 login / bootstrap / invite / passkey-enrollment ceremonies.
 type fidoChallenge struct {
-	id           string
-	purpose      string // "bootstrap-register" | "login" | "keys-register"
-	user         string
-	challengeB64 string
-	rpID         string
-	uv           string
-	prfSaltB64   string
-	expiresAt    time.Time
+	id               string
+	purpose          string // "bootstrap-register" | "login" | "keys-register"
+	tokenPurpose     string // "bootstrap" | "invite" | "enroll"
+	user             string // immutable user ID (or target user ID for enroll)
+	username         string // chosen/suggested username for bootstrap/invite
+	role             string // "admin" | "user"
+	maxPods          int
+	maxRunningPods   int
+	maxTotalCPUs     float64
+	maxTotalMemoryMB int64
+	challengeB64     string
+	rpID             string
+	uv               string
+	prfSaltB64       string
+	expiresAt        time.Time
 }
 
 func randomFidoID() string {
@@ -143,12 +150,54 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	ui.LoginHandler().ServeHTTP(w, r)
 }
 
-// --- Bootstrap (first login passkey) ---------------------------------------
+// handleAuthInviteInspect validates an unconsumed invite/bootstrap/enroll token
+// without consuming it so /login can render the appropriate onboarding view.
+func (s *Server) handleAuthInviteInspect(w http.ResponseWriter, r *http.Request) {
+	ip := s.clientIP(r)
+	if !s.authRateLimit.allowed(ip) {
+		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Token = strings.TrimSpace(req.Token)
+	if req.Token == "" {
+		writeError(w, http.StatusBadRequest, "token is required")
+		return
+	}
+	tok, err := s.deps.Store.GetBootstrapTokenByHash(r.Context(), auth.HashToken(req.Token))
+	if err != nil || tok.ConsumedAt != nil || time.Now().After(tok.ExpiresAt) {
+		writeError(w, http.StatusUnauthorized, "invalid or expired invite token")
+		return
+	}
+	username := tok.User
+	if tok.Purpose == "enroll" {
+		if u, uerr := s.deps.Store.GetUser(r.Context(), tok.User); uerr == nil {
+			username = u.Username
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"valid":      true,
+		"purpose":    tok.Purpose,
+		"username":   username,
+		"role":       tok.Role,
+		"expires_at": tok.ExpiresAt,
+	})
+}
+
+// --- Bootstrap / Invite / Recovery Enroll (FIDO registration first) ---------
 
 type authBootstrapBeginRequest struct {
-	Token   string `json:"token"`
-	User    string `json:"user"`
-	KeyName string `json:"key_name"`
+	Token    string `json:"token"`
+	User     string `json:"user"`
+	Username string `json:"username"`
+	KeyName  string `json:"key_name"`
 }
 
 func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request) {
@@ -165,69 +214,159 @@ func (s *Server) handleAuthBootstrapBegin(w http.ResponseWriter, r *http.Request
 	}
 	req.Token = strings.TrimSpace(req.Token)
 	if req.Token == "" {
-		writeError(w, http.StatusBadRequest, "bootstrap token is required")
+		writeError(w, http.StatusBadRequest, "invite or bootstrap token is required")
 		return
 	}
 	tok, err := s.deps.Store.GetBootstrapTokenByHash(r.Context(), auth.HashToken(req.Token))
 	if err != nil || tok.ConsumedAt != nil || time.Now().After(tok.ExpiresAt) {
-		writeError(w, http.StatusUnauthorized, "invalid or expired bootstrap token")
+		writeError(w, http.StatusUnauthorized, "invalid or expired invite or bootstrap token")
 		return
 	}
 
-	owner, err := s.deps.Store.GetLoginOwnerUser(r.Context())
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
+	reqUser := strings.TrimSpace(req.Username)
+	if reqUser == "" {
+		reqUser = strings.TrimSpace(req.User)
 	}
-	// Ratchet is single-owner. The first enrollment picks the owner's account
-	// name (typed name, else the token's user, else RATCHET_OWNER_USER); once an
-	// owner exists every further passkey is enrolled for that same account.
-	var user string
-	if owner != "" {
-		reqUser := strings.TrimSpace(req.User)
-		if reqUser != "" && reqUser != owner {
-			writeError(w, http.StatusForbidden, fmt.Sprintf("login credentials are already enrolled for %q; leave the account name blank to add a passkey for it", owner))
+
+	var targetUserID, username, role string
+	var exclude []string
+
+	switch tok.Purpose {
+	case "invite":
+		username = strings.ToLower(strings.TrimSpace(reqUser))
+		if username == "" {
+			username = strings.ToLower(strings.TrimSpace(tok.User))
+		}
+		if username == "" {
+			writeError(w, http.StatusBadRequest, "username is required to accept this invite")
 			return
 		}
-		user = owner
-	} else {
-		user = strings.TrimSpace(req.User)
-		if user == "" {
-			user = strings.TrimSpace(tok.User)
-		}
-		if user == "" {
-			user = strings.TrimSpace(s.deps.Cfg.OwnerUser)
-		}
-		if user == "" {
-			user = "owner"
-		}
-		if err := validateAccountName(user); err != nil {
+		if err := validateAccountName(username); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-	}
-
-	var exclude []string
-	if loginCreds, lerr := s.deps.Store.ListLoginCredentials(r.Context()); lerr == nil {
-		for _, c := range loginCreds {
-			exclude = append(exclude, c.CredentialIDB64)
+		if _, err := s.deps.Store.GetUserByUsername(r.Context(), username); err == nil {
+			writeError(w, http.StatusConflict, "that username is already taken; choose another")
+			return
+		}
+		role = tok.Role
+		if role == "" {
+			role = model.UserRoleUser
+		}
+		// New immutable user ID assigned once invite completes.
+		targetUserID = randomFidoID() + randomFidoID()
+	case "enroll":
+		// Recovery enrollment for an existing user (bound strictly to tok.User).
+		existing, uerr := s.deps.Store.GetUser(r.Context(), tok.User)
+		if uerr != nil {
+			// Fallback: lookup by username or allow pre-users-table owner.
+			if byName, berr := s.deps.Store.GetUserByUsername(r.Context(), tok.User); berr == nil {
+				existing = byName
+			} else if owner, oerr := s.deps.Store.GetLoginOwnerUser(r.Context()); oerr == nil && owner != "" {
+				existing = model.User{ID: owner, Username: owner, Role: model.UserRoleAdmin}
+			} else {
+				existing = model.User{ID: tok.User, Username: tok.User, Role: model.UserRoleAdmin}
+			}
+		}
+		if existing.Disabled {
+			writeError(w, http.StatusForbidden, "account is disabled")
+			return
+		}
+		if reqUser != "" && !strings.EqualFold(reqUser, existing.Username) && reqUser != existing.ID {
+			writeError(w, http.StatusForbidden, fmt.Sprintf("login credentials are already enrolled for %q; leave the account name blank to add a passkey for it", existing.Username))
+			return
+		}
+		targetUserID = existing.ID
+		username = existing.Username
+		role = existing.Role
+		if creds, lerr := s.deps.Store.ListLoginCredentialsForUser(r.Context(), targetUserID); lerr == nil {
+			for _, c := range creds {
+				exclude = append(exclude, c.CredentialIDB64)
+			}
+		}
+	default: // "bootstrap" (initial admin setup)
+		owner, oerr := s.deps.Store.GetLoginOwnerUser(r.Context())
+		if oerr != nil {
+			s.writeStoreError(w, oerr)
+			return
+		}
+		if owner != "" {
+			ownerUsername := owner
+			if u, uerr := s.deps.Store.GetUser(r.Context(), owner); uerr == nil && u.Username != "" {
+				ownerUsername = u.Username
+			}
+			if reqUser != "" && reqUser != owner && !strings.EqualFold(reqUser, ownerUsername) {
+				writeError(w, http.StatusForbidden, fmt.Sprintf("login credentials are already enrolled for %q; leave the account name blank to add a passkey for it", ownerUsername))
+				return
+			}
+			targetUserID = owner
+			username = ownerUsername
+		} else {
+			// First enrollment picks the owner's account name: typed name first,
+			// else token user, else RATCHET_OWNER_USER, else "owner".
+			username = strings.TrimSpace(reqUser)
+			if username == "" {
+				username = strings.TrimSpace(tok.User)
+			}
+			if username == "" {
+				username = strings.TrimSpace(s.deps.Cfg.OwnerUser)
+			}
+			if username == "" {
+				username = "owner"
+			}
+			if err := validateAccountName(username); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			targetUserID = username
+		}
+		role = model.UserRoleAdmin
+		if tok.Role != "" {
+			role = tok.Role
+		}
+		if creds, lerr := s.deps.Store.ListLoginCredentialsForUser(r.Context(), targetUserID); lerr == nil {
+			for _, c := range creds {
+				exclude = append(exclude, c.CredentialIDB64)
+			}
 		}
 	}
+
 	prfSalt, err := vault.GeneratePRFSalt()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	rpID := s.resolveRPID(r)
-	chalB64, opts, err := vault.BuildLoginRegistrationOptions(rpID, "Ratchet", user, prfSalt, exclude)
+	chalB64, opts, err := vault.BuildLoginRegistrationOptions(rpID, "Ratchet", username, prfSalt, exclude)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	chalID := s.issueFidoChallenge("bootstrap-register", user, chalB64, rpID, "required", prfSalt)
+	chalID := randomFidoID()
+	s.fidoMu.Lock()
+	s.fidoChals[chalID] = &fidoChallenge{
+		id:               chalID,
+		purpose:          "bootstrap-register",
+		tokenPurpose:     tok.Purpose,
+		user:             targetUserID,
+		username:         username,
+		role:             role,
+		maxPods:          tok.MaxPods,
+		maxRunningPods:   tok.MaxRunningPods,
+		maxTotalCPUs:     tok.MaxTotalCPUs,
+		maxTotalMemoryMB: tok.MaxTotalMemoryMB,
+		challengeB64:     chalB64,
+		rpID:             rpID,
+		uv:               "required",
+		prfSaltB64:       prfSalt,
+		expiresAt:        time.Now().UTC().Add(3 * time.Minute),
+	}
+	s.fidoMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"challenge_id": chalID,
-		"user":         user,
+		"user":         username,
+		"purpose":      tok.Purpose,
+		"role":         role,
 		"public_key":   opts,
 	})
 }
@@ -259,7 +398,7 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 	}
 	req.Token = strings.TrimSpace(req.Token)
 	if req.Token == "" {
-		writeError(w, http.StatusBadRequest, "bootstrap token is required")
+		writeError(w, http.StatusBadRequest, "invite or bootstrap token is required")
 		return
 	}
 	ch, err := s.consumeFidoChallenge(req.ChallengeID, "bootstrap-register")
@@ -285,12 +424,51 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Strictly single-use: consume the token before persisting anything.
-	if _, err := s.deps.Store.ConsumeBootstrapToken(r.Context(), auth.HashToken(req.Token), time.Now().UTC()); err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid or already-used bootstrap token")
+	consumedTok, err := s.deps.Store.ConsumeBootstrapToken(r.Context(), auth.HashToken(req.Token), time.Now().UTC())
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid or already-used invite or bootstrap token")
 		return
 	}
 
-	cred.User = ch.user
+	userID := ch.user
+	switch consumedTok.Purpose {
+	case "invite":
+		created, uerr := s.deps.Store.CreateUser(r.Context(), model.User{
+			ID:               userID,
+			Username:         ch.username,
+			DisplayName:      ch.username,
+			Role:             ch.role,
+			MaxPods:          ch.maxPods,
+			MaxRunningPods:   ch.maxRunningPods,
+			MaxTotalCPUs:     ch.maxTotalCPUs,
+			MaxTotalMemoryMB: ch.maxTotalMemoryMB,
+		})
+		if uerr != nil {
+			writeError(w, http.StatusConflict, uerr.Error())
+			return
+		}
+		userID = created.ID
+	case "enroll":
+		ensured, uerr := s.deps.Store.EnsureUser(r.Context(), userID, ch.username, ch.role)
+		if uerr != nil {
+			writeError(w, http.StatusInternalServerError, uerr.Error())
+			return
+		}
+		if ensured.Disabled {
+			writeError(w, http.StatusForbidden, "account is disabled")
+			return
+		}
+		userID = ensured.ID
+	default: // "bootstrap"
+		ensured, uerr := s.deps.Store.EnsureUser(r.Context(), userID, ch.username, model.UserRoleAdmin)
+		if uerr != nil {
+			writeError(w, http.StatusInternalServerError, uerr.Error())
+			return
+		}
+		userID = ensured.ID
+	}
+
+	cred.User = userID
 	cred.Name = strings.TrimSpace(req.KeyName)
 	if cred.Name == "" {
 		cred.Name = "Passkey"
@@ -305,13 +483,13 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 	// more touch via /api/auth/vault/activate.
 	setupVault := false
 	if s.deps.Vault != nil && ch.prfSaltB64 != "" {
-		if vcfg, _, verr := s.effectiveVaultConfig(r.Context(), ch.user); verr == nil && vcfg == nil {
+		if vcfg, _, verr := s.effectiveVaultConfig(r.Context(), userID); verr == nil && vcfg == nil {
 			setupVault = true
 		}
 	}
 	var recoveryKey string
 	if setupVault && strings.TrimSpace(req.PRFOutput) != "" {
-		wrapped, rk, verr := s.initVaultForCredential(r.Context(), ch.user, cred, req.PRFOutput)
+		wrapped, rk, verr := s.initVaultForCredential(r.Context(), userID, cred, req.PRFOutput)
 		if verr == nil {
 			cred.WrappedKey = wrapped
 			recoveryKey = rk
@@ -323,18 +501,24 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, err := s.issueSession(w, r, ch.user, saved.CredentialIDB64); err != nil {
+	if _, err := s.issueSession(w, r, userID, saved.CredentialIDB64); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	resp := map[string]any{"ok": true, "user": ch.user, "credential": saved}
+	resp := map[string]any{
+		"ok":         true,
+		"user":       userID,
+		"username":   ch.username,
+		"role":       ch.role,
+		"credential": saved,
+	}
 	if recoveryKey != "" {
 		resp["recovery_key"] = recoveryKey
 	} else if setupVault {
 		chalB64, opts, berr := vault.BuildAssertionOptionsWithUV(ch.rpID, ch.prfSaltB64, saved.UserVerification, []model.WebAuthnCredential{saved})
 		if berr == nil {
 			resp["vault_activation"] = map[string]any{
-				"challenge_id": s.issueFidoChallenge("vault-activate", ch.user, chalB64, ch.rpID, saved.UserVerification, ch.prfSaltB64),
+				"challenge_id": s.issueFidoChallenge("vault-activate", userID, chalB64, ch.rpID, saved.UserVerification, ch.prfSaltB64),
 				"public_key":   opts,
 			}
 		}
@@ -426,23 +610,52 @@ func (s *Server) handleAuthVaultActivate(w http.ResponseWriter, r *http.Request)
 
 // --- Login -----------------------------------------------------------------
 
+type authLoginBeginRequest struct {
+	Username string `json:"username,omitempty"`
+}
+
 func (s *Server) handleAuthLoginBegin(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	if !s.authRateLimit.allowed(ip) {
 		writeError(w, http.StatusTooManyRequests, "too many attempts; try again later")
 		return
 	}
-	loginCreds, err := s.deps.Store.ListLoginCredentials(r.Context())
+	var req authLoginBeginRequest
+	if r.ContentLength != 0 && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		_ = decodeJSON(r, &req)
+	}
+	totalCreds, err := s.deps.Store.CountLoginCredentials(r.Context())
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
-	if len(loginCreds) == 0 {
+	if totalCreds == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "no login keys enrolled", "initialized": false})
 		return
 	}
+
+	// Never leak all tenants' credential IDs on a multi-user instance:
+	// - If username is supplied, return only that user's credentials (empty if unknown).
+	// - Otherwise, if only <= 1 user exists, include their credentials for smooth
+	//   non-resident hardware key UX; with 2+ users, pass empty allowCredentials
+	//   for discoverable passkey login.
+	var allowCreds []model.WebAuthnCredential
+	if uname := strings.TrimSpace(req.Username); uname != "" {
+		if u, uerr := s.deps.Store.GetUserByUsername(r.Context(), uname); uerr == nil && !u.Disabled {
+			allowCreds, _ = s.deps.Store.ListLoginCredentialsForUser(r.Context(), u.ID)
+		} else if u, uerr := s.deps.Store.GetUser(r.Context(), uname); uerr == nil && !u.Disabled {
+			allowCreds, _ = s.deps.Store.ListLoginCredentialsForUser(r.Context(), u.ID)
+		}
+	} else {
+		userCount, _ := s.deps.Store.CountUsers(r.Context())
+		if userCount <= 1 {
+			allowCreds, _ = s.deps.Store.ListLoginCredentials(r.Context())
+		}
+	}
+
 	rpID := s.resolveRPID(r)
-	chalB64, opts, err := vault.BuildAssertionOptionsWithUV(rpID, "", "required", loginCreds)
+	chalB64, opts, err := vault.BuildLoginAssertionOptions(rpID, "required", allowCreds)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -500,6 +713,10 @@ func (s *Server) handleAuthLoginFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	if !stored.CanLogin {
 		writeError(w, http.StatusUnauthorized, "this passkey is not enabled for login")
+		return
+	}
+	if u, uerr := s.deps.Store.GetUser(r.Context(), stored.User); uerr == nil && u.Disabled {
+		writeError(w, http.StatusForbidden, "account is disabled")
 		return
 	}
 	newCount, gotUV, err := vault.VerifyAssertionWithFlags(ch.challengeB64, ch.rpID, s.allowedOrigins(r), stored, payload)

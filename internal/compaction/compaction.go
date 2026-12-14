@@ -623,8 +623,19 @@ func (c *Compactor) summarize(ctx context.Context, bot model.Bot, prev *model.Ch
 		}
 	}
 
+	var userID string
+	if c.store != nil {
+		if p, err := c.store.GetPod(ctx, bot.PodID); err == nil {
+			if p.OwnerUserID != "" {
+				userID = p.OwnerUserID
+			} else {
+				userID = p.CreatedBy
+			}
+		}
+	}
 	req := model.ChatRequest{
 		Priority: priority,
+		UserID:   userID,
 		Model:    bot.Model,
 		Messages: []model.ChatMessage{{Role: "user", Content: sb.String()}},
 	}

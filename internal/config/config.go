@@ -49,15 +49,19 @@ type Config struct {
 	WebAuthnOrigin   string
 
 	// Docker / Podman (experimental) / Sandbox
-	ContainerRuntime   string // ""/"auto", "docker", "podman" (experimental)
-	DockerHost         string
-	SandboxImage       string
-	DefaultIdleReapS   int
-	ReaperIntervalS    int
-	DefaultPodCPUs     float64
-	DefaultPodMemoryMB int64
-	MaxPodCPUs         float64
-	MaxPodMemoryMB     int64
+	ContainerRuntime          string // ""/"auto", "docker", "podman" (experimental)
+	DockerHost                string
+	SandboxImage              string
+	DefaultIdleReapS          int
+	ReaperIntervalS           int
+	DefaultPodCPUs            float64
+	DefaultPodMemoryMB        int64
+	MaxPodCPUs                float64
+	MaxPodMemoryMB            int64
+	DefaultUserMaxPods        int
+	DefaultUserMaxRunningPods int
+	DefaultUserMaxCPUs        float64
+	DefaultUserMaxMemoryMB    int64
 
 	// LLM (token-authenticated OpenAI-compatible bifrost / llama.cpp)
 	LLMBaseURL       string
@@ -192,15 +196,19 @@ func FromEnv() Config {
 		WebAuthnRPID:     strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_RP_ID")),
 		WebAuthnOrigin:   strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_ORIGIN")), "/"),
 
-		ContainerRuntime:   containerRuntime,
-		DockerHost:         dockerHost,
-		SandboxImage:       envStr("RATCHET_SANDBOX_IMAGE", "ratchet-sandbox:latest"),
-		DefaultIdleReapS:   envInt("RATCHET_IDLE_REAP_SECONDS", envInt("IDLE_REAP_GRACE_SECONDS", 120)),
-		ReaperIntervalS:    envInt("RATCHET_REAPER_INTERVAL_SECONDS", 30),
-		DefaultPodCPUs:     envFloat("RATCHET_POD_DEFAULT_CPUS", 0),
-		DefaultPodMemoryMB: envInt64("RATCHET_POD_DEFAULT_MEMORY_MB", 0),
-		MaxPodCPUs:         envFloat("RATCHET_POD_MAX_CPUS", 0),
-		MaxPodMemoryMB:     envInt64("RATCHET_POD_MAX_MEMORY_MB", 0),
+		ContainerRuntime:          containerRuntime,
+		DockerHost:                dockerHost,
+		SandboxImage:              envStr("RATCHET_SANDBOX_IMAGE", "ratchet-sandbox:latest"),
+		DefaultIdleReapS:          envInt("RATCHET_IDLE_REAP_SECONDS", envInt("IDLE_REAP_GRACE_SECONDS", 120)),
+		ReaperIntervalS:           envInt("RATCHET_REAPER_INTERVAL_SECONDS", 30),
+		DefaultPodCPUs:            envFloat("RATCHET_POD_DEFAULT_CPUS", 0),
+		DefaultPodMemoryMB:        envInt64("RATCHET_POD_DEFAULT_MEMORY_MB", 0),
+		MaxPodCPUs:                envFloat("RATCHET_POD_MAX_CPUS", 0),
+		MaxPodMemoryMB:            envInt64("RATCHET_POD_MAX_MEMORY_MB", 0),
+		DefaultUserMaxPods:        envInt("RATCHET_DEFAULT_USER_MAX_PODS", 0),
+		DefaultUserMaxRunningPods: envInt("RATCHET_DEFAULT_USER_MAX_RUNNING_PODS", 0),
+		DefaultUserMaxCPUs:        envFloat("RATCHET_DEFAULT_USER_MAX_CPUS", 0),
+		DefaultUserMaxMemoryMB:    envInt64("RATCHET_DEFAULT_USER_MAX_MEMORY_MB", 0),
 
 		LLMBaseURL:       strings.TrimRight(llmBaseURL, "/"),
 		LLMAPIKey:        llmAPIKey,

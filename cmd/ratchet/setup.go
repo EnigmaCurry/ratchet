@@ -30,8 +30,8 @@ Commands:
   sandbox build|dockerfile      Build ratchet-sandbox image locally (Docker or experimental Podman) without cloning
   tls acme-dns register|check   Register acme-dns credentials or verify DNS CNAME
   service systemd               Print a hardened systemd service unit (--user for rootless)
-  auth bootstrap|sessions|revoke-all
-                                Manage built-in FIDO2 bootstrap tokens and login sessions
+  auth bootstrap|invite|users|sessions|revoke-all
+                                Manage FIDO2 setup tokens, invites, users, and login sessions
   ssh-login|ssh-config|ssh-proxy
                                 Pair workstation and tunnel SSH-over-WebSocket into Pods
   vault-reset                   Reset zero-knowledge Vault configuration

@@ -451,12 +451,13 @@ func (s *Server) handleSSHClientRegister(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// handleSSHListPods lists the Pods available to an authenticated SSH client.
+// handleSSHListPods lists the Pods accessible to an authenticated SSH client.
 func (s *Server) handleSSHListPods(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticateSSHClient(w, r); !ok {
+	client, ok := s.authenticateSSHClient(w, r)
+	if !ok {
 		return
 	}
-	pods, err := s.deps.Store.ListPods(r.Context())
+	pods, err := s.deps.Store.ListPodsForUser(r.Context(), client.UserID)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -477,10 +478,11 @@ func (s *Server) handleSSHListPods(w http.ResponseWriter, r *http.Request) {
 
 // handleSSHPodStatus reports a Pod's SSH/lock state for an SSH client.
 func (s *Server) handleSSHPodStatus(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authenticateSSHClient(w, r); !ok {
+	client, ok := s.authenticateSSHClient(w, r)
+	if !ok {
 		return
 	}
-	pod, err := s.deps.Store.GetPodBySlugOrID(r.Context(), r.PathValue("podRef"))
+	pod, err := s.deps.Store.GetPodBySlugOrIDForUser(r.Context(), client.UserID, r.PathValue("podRef"))
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -515,7 +517,7 @@ func (s *Server) handleSSHUnlockBegin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
-	pod, err := s.deps.Store.GetPodBySlugOrID(r.Context(), r.PathValue("podRef"))
+	pod, err := s.deps.Store.GetPodBySlugOrIDForUser(r.Context(), client.UserID, r.PathValue("podRef"))
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -615,7 +617,7 @@ func (s *Server) handleSSHUnlockFinish(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
-	pod, err := s.deps.Store.GetPodBySlugOrID(r.Context(), r.PathValue("podRef"))
+	pod, err := s.deps.Store.GetPodBySlugOrIDForUser(r.Context(), client.UserID, r.PathValue("podRef"))
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -689,7 +691,7 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	pod, err := s.deps.Store.GetPodBySlugOrID(r.Context(), r.PathValue("podRef"))
+	pod, err := s.deps.Store.GetPodBySlugOrIDForUser(r.Context(), client.UserID, r.PathValue("podRef"))
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

@@ -198,13 +198,14 @@ func (s *SQLiteStore) PruneExpiredAuthSessions(ctx context.Context) (int, error)
 	return total, nil
 }
 
-const bootstrapTokenColumns = `id, token_hash, user, purpose, created_at, expires_at, consumed_at`
+const bootstrapTokenColumns = `id, token_hash, user, purpose, role, invited_by, max_pods, max_running_pods, max_total_cpus, max_total_memory_mb, created_at, expires_at, consumed_at`
 
 func scanBootstrapToken(sc rowScanner, t *model.AuthBootstrapToken) error {
 	var createdAt, expiresAt int64
 	var consumedAt sql.NullInt64
 	if err := sc.Scan(
-		&t.ID, &t.TokenHash, &t.User, &t.Purpose,
+		&t.ID, &t.TokenHash, &t.User, &t.Purpose, &t.Role, &t.InvitedBy,
+		&t.MaxPods, &t.MaxRunningPods, &t.MaxTotalCPUs, &t.MaxTotalMemoryMB,
 		&createdAt, &expiresAt, &consumedAt,
 	); err != nil {
 		return err
@@ -218,10 +219,13 @@ func scanBootstrapToken(sc rowScanner, t *model.AuthBootstrapToken) error {
 	return nil
 }
 
-// CreateBootstrapToken inserts a one-time bootstrap/enroll token.
+// CreateBootstrapToken inserts a one-time bootstrap, invite, or enroll token.
 func (s *SQLiteStore) CreateBootstrapToken(ctx context.Context, t model.AuthBootstrapToken) (model.AuthBootstrapToken, error) {
 	t.User = strings.TrimSpace(t.User)
-	if t.User == "" {
+	if strings.TrimSpace(t.Purpose) == "" {
+		t.Purpose = "bootstrap"
+	}
+	if t.User == "" && t.Purpose != "invite" {
 		return model.AuthBootstrapToken{}, fmt.Errorf("store: bootstrap token user must not be empty")
 	}
 	if strings.TrimSpace(t.TokenHash) == "" {
@@ -236,18 +240,60 @@ func (s *SQLiteStore) CreateBootstrapToken(ctx context.Context, t model.AuthBoot
 	if t.ExpiresAt.IsZero() {
 		t.ExpiresAt = t.CreatedAt.Add(15 * time.Minute)
 	}
-	if strings.TrimSpace(t.Purpose) == "" {
-		t.Purpose = "bootstrap"
+	if t.Role == "" {
+		if t.Purpose == "bootstrap" {
+			t.Role = model.UserRoleAdmin
+		} else if t.Purpose == "invite" {
+			t.Role = model.UserRoleUser
+		}
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO auth_bootstrap_tokens (`+bootstrapTokenColumns+`) VALUES (?,?,?,?,?,?,?)`,
-		t.ID, t.TokenHash, t.User, t.Purpose,
+		`INSERT INTO auth_bootstrap_tokens (`+bootstrapTokenColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		t.ID, t.TokenHash, t.User, t.Purpose, t.Role, strings.TrimSpace(t.InvitedBy),
+		t.MaxPods, t.MaxRunningPods, t.MaxTotalCPUs, t.MaxTotalMemoryMB,
 		toNanos(t.CreatedAt), toNanos(t.ExpiresAt), nil,
 	)
 	if err != nil {
 		return model.AuthBootstrapToken{}, err
 	}
 	return t, nil
+}
+
+// ListPendingBootstrapTokens returns unconsumed, unexpired bootstrap/invite/enroll
+// tokens ordered newest-first (for admin invite management).
+func (s *SQLiteStore) ListPendingBootstrapTokens(ctx context.Context, now time.Time) ([]model.AuthBootstrapToken, error) {
+	if now.IsZero() {
+		now = nowUTC()
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+bootstrapTokenColumns+` FROM auth_bootstrap_tokens WHERE consumed_at IS NULL AND expires_at > ? ORDER BY created_at DESC`,
+		toNanos(now),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.AuthBootstrapToken{}
+	for rows.Next() {
+		var t model.AuthBootstrapToken
+		if err := scanBootstrapToken(rows, &t); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// DeleteBootstrapToken revokes a pending invite/bootstrap token by ID.
+func (s *SQLiteStore) DeleteBootstrapToken(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM auth_bootstrap_tokens WHERE id = ?`, strings.TrimSpace(id))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // GetBootstrapTokenByHash looks up a bootstrap token by hash.

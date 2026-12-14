@@ -82,6 +82,17 @@
       border-radius: 5px;
       color: var(--text);
     }
+    .banner {
+      margin: 0 0 16px;
+      padding: 10px 12px;
+      border: 1px solid rgba(79, 156, 249, 0.4);
+      border-radius: 8px;
+      background: rgba(79, 156, 249, 0.1);
+      color: #cfe4ff;
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .banner strong { color: #fff; }
     .error {
       display: block;
       margin: 0 0 16px;
@@ -167,6 +178,10 @@
       border-color: var(--accent);
       box-shadow: 0 0 0 3px rgba(79, 156, 249, 0.15);
     }
+    .field input[readonly] {
+      opacity: 0.72;
+      cursor: default;
+    }
     .field .hint {
       display: block;
       margin-top: 5px;
@@ -218,35 +233,45 @@
       </svg>
       <h1>Ratchet</h1>
     </div>
-    <p class="subtitle">Sign in with your FIDO2 security key / passkey to continue.</p>
+    <p id="subtitle" class="subtitle">Sign in with your FIDO2 security key / passkey to continue.</p>
 
+    <div id="info-banner" class="banner" hidden></div>
     <div id="error" class="error" role="alert" hidden></div>
 
     <section id="signin-view">
-      <button type="button" id="signin-btn" class="btn primary">🔑 Sign in with Security Key / Passkey</button>
-      <button type="button" id="show-bootstrap" class="link">Lost your key? Enroll with CLI bootstrap token</button>
+      <form id="signin-form" novalidate>
+        <div class="field">
+          <label for="login-username">Username (optional)</label>
+          <input type="text" id="login-username" name="username" autocomplete="username webauthn" spellcheck="false" placeholder="Leave blank for discoverable passkey" />
+          <span class="hint">Required only if your hardware security key does not store a discoverable passkey.</span>
+        </div>
+        <button type="submit" id="signin-btn" class="btn primary">🔑 Sign in with Security Key / Passkey</button>
+      </form>
+      <button type="button" id="show-bootstrap" class="link">Have an invite or recovery token?</button>
     </section>
 
     <section id="enroll-view" hidden>
       <form id="enroll-form" novalidate>
-        <div class="field">
-          <label for="token">Bootstrap token</label>
-          <input type="text" id="token" name="token" autocomplete="off" spellcheck="false" placeholder="ratchet-bootstrap-…" />
+        <div class="field" id="token-field">
+          <label for="token" id="token-label">Invite or bootstrap token</label>
+          <input type="text" id="token" name="token" autocomplete="off" spellcheck="false" placeholder="Paste single-use invite or bootstrap token" />
+        </div>
+        <div class="field" id="user-field">
+          <label for="user" id="user-label">Username</label>
+          <input type="text" id="user" name="user" autocomplete="username" spellcheck="false" placeholder="owner" />
+          <span class="hint" id="user-hint">You can customize your display name, username, and email after registering your passkey.</span>
         </div>
         <div class="field">
-          <label for="user">Account name / email (optional)</label>
-          <input type="text" id="user" name="user" autocomplete="username" placeholder="owner" />
-          <span class="hint">Sets your account name on first enrollment (blank uses the token's account, normally "owner"). Leave blank when adding another passkey.</span>
-        </div>
-        <div class="field">
-          <label for="key_name">Key label</label>
+          <label for="key_name">Passkey label</label>
           <input type="text" id="key_name" name="key_name" value="Primary Security Key" autocomplete="off" />
         </div>
         <button type="submit" id="register-btn" class="btn primary">🔑 Register Security Key / Passkey</button>
       </form>
       <button type="button" id="show-signin" class="link left" hidden>Already have a key? Sign in</button>
-      <div class="divider">First-run bootstrap</div>
-      <p class="hint">Run <code>just bootstrap</code> (Docker) or <code>ratchet auth bootstrap</code> on the host to print a one-time enrollment token, then paste it above. Your first key becomes your login passkey and also unlocks the encrypted Vault; you will be shown a one-time offline recovery key to save.</p>
+      <div id="bootstrap-help">
+        <div class="divider">Invite-only access</div>
+        <p class="hint">Ratchet accounts are created by single-use invite links from an administrator, or run <code>just bootstrap</code> / <code>ratchet auth bootstrap</code> for first-run setup. Your first key becomes your login passkey and also unlocks the encrypted Vault; you will be shown a one-time offline recovery key to save.</p>
+      </div>
     </section>
 
     <section id="vault-view" hidden>
@@ -329,32 +354,43 @@
       }
 
       // --- ?next= handling --------------------------------------------------
-      function safeNext() {
+      function explicitNext() {
         var params = new URLSearchParams(window.location.search);
         var raw = (params.get("next") || "").trim();
         if (raw && raw.charAt(0) === "/" && raw.slice(0, 2) !== "//") {
           var pathOnly = raw.split(/[?#]/)[0];
           if (pathOnly !== "/login" && pathOnly !== "/login/") return raw;
         }
-        return "/";
+        return "";
+      }
+      function safeNext(defaultPath) {
+        return explicitNext() || defaultPath || "/";
       }
 
-      // --- #bootstrap= handling (kept in JS memory only) --------------------
-      var bootstrapToken = "";
+      // --- #invite= and #bootstrap= handling (kept in JS memory only) -------
+      var urlToken = "";
+      var urlTokenKind = "";
       if (window.location.hash) {
-        var m = window.location.hash.match(/^#bootstrap=([\s\S]*)$/);
+        var m = window.location.hash.match(/^#(invite|bootstrap)=([\s\S]*)$/);
         if (m) {
-          try { bootstrapToken = decodeURIComponent(m[1]); } catch (e) { bootstrapToken = m[1]; }
+          urlTokenKind = m[1];
+          try { urlToken = decodeURIComponent(m[2]); } catch (e) { urlToken = m[2]; }
           history.replaceState(null, "", window.location.pathname + window.location.search);
         }
       }
 
       var initialized = false;
+      var activeTokenPurpose = "";
 
       function setError(msg) {
         var el = $("#error");
         if (msg) { el.textContent = msg; el.hidden = false; }
         else { el.textContent = ""; el.hidden = true; }
+      }
+      function setBanner(html) {
+        var el = $("#info-banner");
+        if (html) { el.innerHTML = html; el.hidden = false; }
+        else { el.innerHTML = ""; el.hidden = true; }
       }
       function setStatus(msg) {
         $("#status").textContent = msg || "";
@@ -367,7 +403,9 @@
           $("#register-btn").textContent = "Waiting for your key…";
         } else {
           $("#signin-btn").textContent = "🔑 Sign in with Security Key / Passkey";
-          $("#register-btn").textContent = "🔑 Register Security Key / Passkey";
+          $("#register-btn").textContent = activeTokenPurpose === "invite"
+            ? "🔑 Register Passkey & Activate Account"
+            : "🔑 Register Security Key / Passkey";
         }
       }
 
@@ -375,15 +413,69 @@
         $("#signin-view").hidden = false;
         $("#enroll-view").hidden = true;
         $("#show-signin").hidden = true;
+        $("#subtitle").textContent = "Sign in with your FIDO2 security key / passkey to continue.";
+        setBanner("");
         setError("");
         setStatus("");
       }
-      function showEnrollView() {
+
+      function applyTokenMeta(meta) {
+        activeTokenPurpose = (meta && meta.purpose) || "";
+        var userInput = $("#user");
+        var tokenField = $("#token-field");
+        var helpEl = $("#bootstrap-help");
+
+        if (activeTokenPurpose === "invite") {
+          var roleText = meta.role === "admin" ? " (Administrator)" : "";
+          $("#subtitle").textContent = "Step 1: Register a FIDO2 security key or passkey to activate your account.";
+          setBanner("<strong>You've been invited to Ratchet" + roleText + ".</strong> Register your passkey first, then you can customize your account profile.");
+          tokenField.hidden = Boolean(urlToken);
+          helpEl.hidden = true;
+          $("#user-label").textContent = "Choose a username";
+          $("#user-hint").textContent = "You can change your username, display name, and email anytime after signing in.";
+          userInput.readOnly = false;
+          userInput.placeholder = "e.g. alice";
+          if (meta.username && !userInput.value) userInput.value = meta.username;
+          $("#register-btn").textContent = "🔑 Register Passkey & Activate Account";
+        } else if (activeTokenPurpose === "enroll") {
+          $("#subtitle").textContent = "Register a recovery FIDO2 passkey for your existing account.";
+          setBanner("<strong>Passkey Recovery</strong>" + (meta.username ? " for <code>" + meta.username.replace(/[<>&"]/g, "") + "</code>" : "") + ".");
+          tokenField.hidden = Boolean(urlToken);
+          helpEl.hidden = true;
+          $("#user-label").textContent = "Account";
+          $("#user-hint").textContent = "This recovery link adds a new login passkey to the existing account.";
+          if (meta.username) {
+            userInput.value = meta.username;
+            userInput.readOnly = true;
+          }
+          $("#register-btn").textContent = "🔑 Register Recovery Passkey";
+        } else if (activeTokenPurpose === "bootstrap") {
+          $("#subtitle").textContent = "First-run administrator setup — register your first FIDO2 passkey.";
+          setBanner("<strong>Admin Bootstrap.</strong> This first passkey creates the administrator account.");
+          tokenField.hidden = Boolean(urlToken);
+          helpEl.hidden = false;
+          $("#user-label").textContent = "Admin username";
+          userInput.readOnly = false;
+          userInput.placeholder = meta.username || "owner";
+          if (meta.username && !userInput.value) userInput.value = meta.username;
+          $("#register-btn").textContent = "🔑 Register Admin Passkey";
+        } else {
+          $("#subtitle").textContent = "Register a FIDO2 passkey with a single-use invite, recovery, or bootstrap token.";
+          setBanner("");
+          tokenField.hidden = false;
+          helpEl.hidden = false;
+          userInput.readOnly = false;
+          $("#user-label").textContent = "Username";
+          $("#register-btn").textContent = "🔑 Register Security Key / Passkey";
+        }
+      }
+
+      function showEnrollView(meta) {
         $("#signin-view").hidden = true;
         $("#enroll-view").hidden = false;
         $("#show-signin").hidden = !initialized;
-        $("#token").value = bootstrapToken || "";
-        setError("");
+        $("#token").value = urlToken || $("#token").value || "";
+        applyTokenMeta(meta || null);
         setStatus("");
       }
 
@@ -448,7 +540,10 @@
           $("#vault-skip").hidden = false;
           $("#vault-skip-text").textContent = skipReason;
         }
-        cont.addEventListener("click", function () { window.location.replace(safeNext()); });
+        cont.addEventListener("click", function () {
+          var dest = activeTokenPurpose === "invite" ? safeNext("/?welcome=1") : safeNext("/");
+          window.location.replace(dest);
+        });
       }
 
       async function activateVault(act) {
@@ -471,7 +566,6 @@
         return !(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create && navigator.credentials.get);
       }
 
-      // Friendlier messages for the common WebAuthn failure modes.
       function friendlyError(err) {
         var name = err && err.name;
         if (err && err.status === 429) {
@@ -488,7 +582,7 @@
         setError(friendlyError(err));
       }
 
-      // --- First-run / enroll passkey --------------------------------------
+      // --- First-run / invite / recovery enroll passkey ---------------------
       async function registerPasskey() {
         if (webAuthnUnavailable()) {
           setError("WebAuthn is unavailable in this browser context. Ratchet login requires HTTPS (or localhost) and a FIDO2 security key / passkey.");
@@ -497,12 +591,12 @@
         var token = ($("#token").value || "").trim();
         var user = ($("#user").value || "").trim();
         var keyName = ($("#key_name").value || "").trim() || "Primary Security Key";
-        if (!token) { setError("A bootstrap token is required to register a passkey."); return; }
+        if (!token) { setError("A single-use invite or bootstrap token is required to register a passkey."); return; }
         setBusy(true);
         setError("");
         try {
           setStatus("Requesting passkey registration…");
-          var begin = await postJSON("/api/auth/bootstrap/begin", { token: token, user: user, key_name: keyName });
+          var begin = await postJSON("/api/auth/bootstrap/begin", { token: token, user: user, username: user, key_name: keyName });
           setStatus("Touch your security key to register it…");
           var cred = await navigator.credentials.create({ publicKey: decodeCreationOptions(begin.public_key) });
           if (!cred) throw new Error("Passkey registration was cancelled.");
@@ -533,7 +627,8 @@
               return;
             }
             setStatus("Passkey registered — redirecting…");
-            window.location.replace(safeNext());
+            var dest = activeTokenPurpose === "invite" ? safeNext("/?welcome=1") : safeNext("/");
+            window.location.replace(dest);
           } else {
             throw new Error("Passkey registration did not complete.");
           }
@@ -551,11 +646,12 @@
           setError("WebAuthn is unavailable in this browser context. Ratchet login requires HTTPS (or localhost) and a FIDO2 security key / passkey.");
           return;
         }
+        var username = ($("#login-username").value || "").trim();
         setBusy(true);
         setError("");
         try {
           setStatus("Requesting sign-in…");
-          var begin = await postJSON("/api/auth/login/begin", {});
+          var begin = await postJSON("/api/auth/login/begin", username ? { username: username } : {});
           setStatus("Touch your security key to sign in…");
           var cred = await navigator.credentials.get({ publicKey: decodeRequestOptions(begin.public_key) });
           if (!cred) throw new Error("Sign-in was cancelled.");
@@ -569,7 +665,7 @@
           });
           if (fin && fin.ok) {
             setStatus("Signed in — redirecting…");
-            window.location.replace(safeNext());
+            window.location.replace(safeNext("/"));
           } else {
             throw new Error("Sign-in did not complete.");
           }
@@ -585,8 +681,14 @@
         e.preventDefault();
         registerPasskey();
       });
-      $("#signin-btn").addEventListener("click", signIn);
-      $("#show-bootstrap").addEventListener("click", showEnrollView);
+      $("#signin-form").addEventListener("submit", function (e) {
+        e.preventDefault();
+        signIn();
+      });
+      $("#show-bootstrap").addEventListener("click", function () {
+        setError("");
+        showEnrollView(null);
+      });
       $("#show-signin").addEventListener("click", showSignInView);
 
       // --- Boot -------------------------------------------------------------
@@ -594,11 +696,22 @@
         try {
           var res = await fetch("/api/auth/status", { cache: "no-store", credentials: "same-origin" });
           var data = await res.json();
-          if (data.authenticated === true) { window.location.replace(safeNext()); return; }
-          if (data.auth_mode !== "fido") { window.location.replace(safeNext()); return; }
+          if (data.authenticated === true) { window.location.replace(safeNext("/")); return; }
+          if (data.auth_mode !== "fido") { window.location.replace(safeNext("/")); return; }
           initialized = data.initialized === true;
-          if (bootstrapToken || !initialized) {
-            showEnrollView();
+          if (urlToken) {
+            try {
+              var meta = await postJSON("/api/auth/invite/inspect", { token: urlToken });
+              showEnrollView(meta);
+            } catch (err) {
+              urlToken = "";
+              showEnrollView(null);
+              setError(urlTokenKind === "invite"
+                ? "This invite link is invalid, expired, or has already been used. Ask your administrator for a new invite."
+                : friendlyError(err));
+            }
+          } else if (!initialized) {
+            showEnrollView({ purpose: "bootstrap" });
           } else {
             showSignInView();
           }

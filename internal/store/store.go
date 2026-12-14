@@ -221,6 +221,7 @@ func (s *SQLiteStore) migrate() error {
 		name string
 		sql  string
 	}{
+		{"pods.owner_user_id", `ALTER TABLE pods ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT ''`},
 		{"pods.cpu_limit", `ALTER TABLE pods ADD COLUMN cpu_limit REAL NOT NULL DEFAULT 0`},
 		{"pods.memory_limit_mb", `ALTER TABLE pods ADD COLUMN memory_limit_mb INTEGER NOT NULL DEFAULT 0`},
 		{"pods.encrypted", `ALTER TABLE pods ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0`},
@@ -228,6 +229,12 @@ func (s *SQLiteStore) migrate() error {
 		{"pods.ssh_enabled", `ALTER TABLE pods ADD COLUMN ssh_enabled INTEGER NOT NULL DEFAULT 0`},
 		{"pods.auto_lock_seconds", `ALTER TABLE pods ADD COLUMN auto_lock_seconds INTEGER NOT NULL DEFAULT 0`},
 		{"pods.sort_order", `ALTER TABLE pods ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`},
+		{"auth_bootstrap_tokens.role", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN role TEXT NOT NULL DEFAULT ''`},
+		{"auth_bootstrap_tokens.invited_by", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN invited_by TEXT NOT NULL DEFAULT ''`},
+		{"auth_bootstrap_tokens.max_pods", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN max_pods INTEGER NOT NULL DEFAULT 0`},
+		{"auth_bootstrap_tokens.max_running_pods", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN max_running_pods INTEGER NOT NULL DEFAULT 0`},
+		{"auth_bootstrap_tokens.max_total_cpus", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN max_total_cpus REAL NOT NULL DEFAULT 0`},
+		{"auth_bootstrap_tokens.max_total_memory_mb", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN max_total_memory_mb INTEGER NOT NULL DEFAULT 0`},
 		{"bots.tts_enabled", `ALTER TABLE bots ADD COLUMN tts_enabled INTEGER NOT NULL DEFAULT 0`},
 		{"bots.tts_voice", `ALTER TABLE bots ADD COLUMN tts_voice TEXT NOT NULL DEFAULT ''`},
 		{"bots.avatar_head", `ALTER TABLE bots ADD COLUMN avatar_head TEXT NOT NULL DEFAULT ''`},
@@ -256,6 +263,11 @@ func (s *SQLiteStore) migrate() error {
 			return fmt.Errorf("store: migrate webauthn_credentials.can_login: %w", err)
 		}
 	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_pods_owner ON pods(owner_user_id)`); err != nil {
+		return fmt.Errorf("store: migrate idx_pods_owner: %w", err)
+	}
+	_, _ = s.db.Exec(`UPDATE pods SET owner_user_id = created_by WHERE owner_user_id = '' AND created_by != ''`)
+	_, _ = s.db.Exec(`INSERT OR IGNORE INTO pod_members (pod_id, user_id, role, created_at) SELECT id, owner_user_id, 'owner', created_at FROM pods WHERE owner_user_id != ''`)
 
 	// Scrub any pre-existing FTS rows that duplicate plaintext message bodies of
 	// encrypted Pods (recreating the triggers above does not rewrite the index).

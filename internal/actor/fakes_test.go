@@ -668,6 +668,60 @@ func (s *fakeStore) GetLoginOwnerUser(ctx context.Context) (string, error)  { re
 func (s *fakeStore) SetWebAuthnCredentialCanLogin(ctx context.Context, credID string, canLogin bool) error {
 	return nil
 }
+func (s *fakeStore) CreateUser(ctx context.Context, u model.User) (model.User, error) { return u, nil }
+func (s *fakeStore) GetUser(ctx context.Context, id string) (model.User, error) {
+	return model.User{}, errFakeNotFound
+}
+func (s *fakeStore) GetUserByUsername(ctx context.Context, username string) (model.User, error) {
+	return model.User{}, errFakeNotFound
+}
+func (s *fakeStore) EnsureUser(ctx context.Context, id, username, role string) (model.User, error) {
+	return model.User{ID: id, Username: username, Role: role}, nil
+}
+func (s *fakeStore) ListUsers(ctx context.Context) ([]model.User, error) { return nil, nil }
+func (s *fakeStore) UpdateUserProfile(ctx context.Context, id, username, displayName, email string) (model.User, error) {
+	return model.User{ID: id, Username: username, DisplayName: displayName, Email: email}, nil
+}
+func (s *fakeStore) UpdateUserAdmin(ctx context.Context, u model.User) (model.User, error) {
+	return u, nil
+}
+func (s *fakeStore) CountUsers(ctx context.Context) (int, error)        { return 0, nil }
+func (s *fakeStore) CountActiveAdmins(ctx context.Context) (int, error) { return 0, nil }
+func (s *fakeStore) SetPodMember(ctx context.Context, podID, userID string, role model.PodRole) error {
+	return nil
+}
+func (s *fakeStore) RemovePodMember(ctx context.Context, podID, userID string) error { return nil }
+func (s *fakeStore) GetPodMemberRole(ctx context.Context, podID, userID string) (model.PodRole, error) {
+	return model.PodRoleOwner, nil
+}
+func (s *fakeStore) ListPodMembers(ctx context.Context, podID string) ([]model.PodMember, error) {
+	return nil, nil
+}
+func (s *fakeStore) CheckPodAccess(ctx context.Context, userID, podID string, minRole model.PodRole) (bool, error) {
+	return true, nil
+}
+func (s *fakeStore) GetPodBySlugForUser(ctx context.Context, userID, slug string) (model.Pod, error) {
+	return s.GetPodBySlug(ctx, slug)
+}
+func (s *fakeStore) GetPodBySlugOrIDForUser(ctx context.Context, userID, ref string) (model.Pod, error) {
+	return s.GetPodBySlugOrID(ctx, ref)
+}
+func (s *fakeStore) ListPodsForUser(ctx context.Context, userID string) ([]model.Pod, error) {
+	return s.ListPods(ctx)
+}
+func (s *fakeStore) CountPodsByOwner(ctx context.Context, ownerUserID string) (int, error) {
+	return 0, nil
+}
+func (s *fakeStore) ReorderPodsForUser(ctx context.Context, userID string, podIDs []string) error {
+	return nil
+}
+func (s *fakeStore) ListPendingBootstrapTokens(ctx context.Context, now time.Time) ([]model.AuthBootstrapToken, error) {
+	return nil, nil
+}
+func (s *fakeStore) DeleteBootstrapToken(ctx context.Context, id string) error { return nil }
+func (s *fakeStore) ListLoginCredentialsForUser(ctx context.Context, user string) ([]model.WebAuthnCredential, error) {
+	return nil, nil
+}
 
 func (s *fakeStore) GetUserSettings(ctx context.Context, user string) (*model.UserSettings, error) {
 	s.mu.Lock()
