@@ -174,6 +174,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("DELETE /api/auth/sessions/{id}", s.handleAuthDeleteSession)
 	authed.HandleFunc("POST /api/auth/keys/register/begin", s.handleAuthKeysRegisterBegin)
 	authed.HandleFunc("POST /api/auth/keys/register/finish", s.handleAuthKeysRegisterFinish)
+	authed.HandleFunc("POST /api/auth/vault/activate", s.handleAuthVaultActivate)
 
 	authed.HandleFunc("GET /api/account/image-settings", s.handleGetAccountImageSettings)
 	authed.HandleFunc("PUT /api/account/image-settings", s.handleUpdateAccountImageSettings)

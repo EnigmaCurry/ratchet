@@ -240,6 +240,9 @@ type authBootstrapFinishRequest struct {
 	ClientDataJSON    string   `json:"client_data_json"`
 	AttestationObject string   `json:"attestation_object"`
 	Transports        []string `json:"transports"`
+	// PRFOutput is the WebAuthn PRF result from create() (1-touch keys such as
+	// YubiKey 5.8+); empty when the key only evaluates PRF on get().
+	PRFOutput string `json:"prf_output"`
 }
 
 func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Request) {
@@ -295,6 +298,26 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 	cred.PRFSaltB64 = ch.prfSaltB64
 	cred.UserVerification = "required"
 	cred.CanLogin = true
+
+	// The first passkey also initializes the zero-knowledge Vault so a single
+	// hardware key serves both login and encrypted-Pod unlock. With a PRF output
+	// from create() this happens now; otherwise the client finishes it with one
+	// more touch via /api/auth/vault/activate.
+	setupVault := false
+	if s.deps.Vault != nil && ch.prfSaltB64 != "" {
+		if vcfg, _, verr := s.effectiveVaultConfig(r.Context(), ch.user); verr == nil && vcfg == nil {
+			setupVault = true
+		}
+	}
+	var recoveryKey string
+	if setupVault && strings.TrimSpace(req.PRFOutput) != "" {
+		wrapped, rk, verr := s.initVaultForCredential(r.Context(), ch.user, cred, req.PRFOutput)
+		if verr == nil {
+			cred.WrappedKey = wrapped
+			recoveryKey = rk
+		}
+	}
+
 	saved, err := s.deps.Store.CreateWebAuthnCredential(r.Context(), cred)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -304,7 +327,101 @@ func (s *Server) handleAuthBootstrapFinish(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": ch.user, "credential": saved})
+	resp := map[string]any{"ok": true, "user": ch.user, "credential": saved}
+	if recoveryKey != "" {
+		resp["recovery_key"] = recoveryKey
+	} else if setupVault {
+		chalB64, opts, berr := vault.BuildAssertionOptionsWithUV(ch.rpID, ch.prfSaltB64, saved.UserVerification, []model.WebAuthnCredential{saved})
+		if berr == nil {
+			resp["vault_activation"] = map[string]any{
+				"challenge_id": s.issueFidoChallenge("vault-activate", ch.user, chalB64, ch.rpID, saved.UserVerification, ch.prfSaltB64),
+				"public_key":   opts,
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+type authVaultActivateRequest struct {
+	ChallengeID       string `json:"challenge_id"`
+	CredentialID      string `json:"credential_id"`
+	ClientDataJSON    string `json:"client_data_json"`
+	AuthenticatorData string `json:"authenticator_data"`
+	Signature         string `json:"signature"`
+	UserHandle        string `json:"user_handle"`
+	PRFOutput         string `json:"prf_output"`
+}
+
+// handleAuthVaultActivate completes first-run Vault setup for a passkey that
+// only returns its PRF output on get() (YubiKey firmware before 5.8): it
+// verifies the assertion from the challenge issued by bootstrap/finish, then
+// creates the Vault with that passkey as its first unlock slot and returns the
+// one-time offline recovery key.
+func (s *Server) handleAuthVaultActivate(w http.ResponseWriter, r *http.Request) {
+	user := s.deps.UserFromContext(r.Context())
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var req authVaultActivateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ch, err := s.consumeFidoChallenge(req.ChallengeID, "vault-activate")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if ch.user != user {
+		writeError(w, http.StatusForbidden, "challenge was issued for another account")
+		return
+	}
+	if strings.TrimSpace(req.PRFOutput) == "" {
+		writeError(w, http.StatusBadRequest, "Security key did not return a WebAuthn PRF output; it may not support FIDO2 hmac-secret. You can still sign in, and set up the Vault later with a PRF-capable key under Security.")
+		return
+	}
+	vcfg, _, err := s.effectiveVaultConfig(r.Context(), user)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if vcfg != nil {
+		writeError(w, http.StatusConflict, "the Vault is already set up")
+		return
+	}
+	payload := model.WebAuthnAssertionPayload{
+		ID:                req.CredentialID,
+		RawID:             req.CredentialID,
+		ClientDataJSON:    req.ClientDataJSON,
+		AuthenticatorData: req.AuthenticatorData,
+		Signature:         req.Signature,
+		UserHandle:        req.UserHandle,
+	}
+	credIDB64, err := canonicalAssertionCredID(&payload)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	stored, err := s.deps.Store.GetWebAuthnCredentialByCredID(r.Context(), credIDB64)
+	if err != nil || stored.User != user || !stored.CanLogin || strings.TrimSpace(stored.WrappedKey) != "" || stored.PRFSaltB64 != ch.prfSaltB64 {
+		writeError(w, http.StatusBadRequest, "unknown security key for Vault setup")
+		return
+	}
+	newCount, err := vault.VerifyAssertion(ch.challengeB64, ch.rpID, s.allowedOrigins(r), stored, payload)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	wrapped, recoveryKey, err := s.initVaultForCredential(r.Context(), user, stored, req.PRFOutput)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.deps.Store.UpdateWebAuthnCredentialSlot(r.Context(), stored.ID, wrapped, stored.UserVerification); err != nil {
+		_ = s.deps.Store.DeleteVaultConfig(r.Context(), user)
+		s.writeStoreError(w, err)
+		return
+	}
+	_ = s.deps.Store.UpdateWebAuthnCredentialUsage(r.Context(), stored.ID, newCount, time.Now().UTC())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "recovery_key": recoveryKey})
 }
 
 // --- Login -----------------------------------------------------------------

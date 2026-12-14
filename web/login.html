@@ -190,6 +190,22 @@
       background: var(--border);
     }
     .hint { color: var(--text-faint); font-size: 11.5px; margin: 10px 0 0; }
+    .rk-title { font-weight: 600; color: var(--amber); margin: 0 0 6px; }
+    .rk-text { color: var(--text-dim); font-size: 12.5px; line-height: 1.5; margin: 0 0 10px; }
+    .rk-code {
+      font-family: var(--mono);
+      font-size: 13px;
+      word-break: break-all;
+      padding: 10px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--amber);
+      background: var(--bg-0);
+      color: var(--text);
+      user-select: all;
+    }
+    .rk-actions { display: flex; gap: 8px; margin: 10px 0; }
+    .rk-actions .btn { flex: 1; }
+    .rk-ack { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; color: var(--text-dim); margin: 6px 0 12px; }
     [hidden] { display: none !important; }
   </style>
 </head>
@@ -230,7 +246,29 @@
       </form>
       <button type="button" id="show-signin" class="link left" hidden>Already have a key? Sign in</button>
       <div class="divider">First-run bootstrap</div>
-      <p class="hint">Run <code>ratchet auth bootstrap</code> on the host to print a one-time enrollment token, then paste it above to register your first login passkey.</p>
+      <p class="hint">Run <code>just bootstrap</code> (Docker) or <code>ratchet auth bootstrap</code> on the host to print a one-time enrollment token, then paste it above. Your first key becomes your login passkey and also unlocks the encrypted Vault; you will be shown a one-time offline recovery key to save.</p>
+    </section>
+
+    <section id="vault-view" hidden>
+      <div id="rk-box" hidden>
+        <p class="rk-title">⚠ Save your offline recovery key</p>
+        <p class="rk-text">
+          Your security key now also unlocks Ratchet's encrypted Vault. Ratchet <b>never stores a copy</b> of this
+          recovery key: if you lose every enrolled hardware key, it is the <b>only</b> way to decrypt encrypted Pods.
+          It is shown once. Store it offline (password manager or paper).
+        </p>
+        <div id="rk-code" class="rk-code"></div>
+        <div class="rk-actions">
+          <button type="button" id="rk-copy" class="btn">Copy</button>
+          <button type="button" id="rk-download" class="btn">↓ Download .txt</button>
+        </div>
+        <label class="rk-ack"><input type="checkbox" id="rk-saved" /> <span>I saved my recovery key somewhere safe and offline.</span></label>
+      </div>
+      <div id="vault-skip" hidden>
+        <p class="rk-title">Vault not set up</p>
+        <p id="vault-skip-text" class="rk-text"></p>
+      </div>
+      <button type="button" id="vault-continue" class="btn primary">Continue to Ratchet</button>
     </section>
 
     <p id="status" class="status" aria-live="polite"></p>
@@ -371,6 +409,64 @@
         });
       }
 
+      function prfOutputOf(cred) {
+        try {
+          var ext = cred && typeof cred.getClientExtensionResults === "function" ? cred.getClientExtensionResults() : null;
+          var first = ext && ext.prf && ext.prf.results && ext.prf.results.first;
+          return first ? bufToB64Url(first) : "";
+        } catch (e) {
+          return "";
+        }
+      }
+
+      // --- After first enrollment: recovery key / vault outcome --------------
+      function showVaultView(recoveryKey, skipReason) {
+        $("#signin-view").hidden = true;
+        $("#enroll-view").hidden = true;
+        $("#show-signin").hidden = true;
+        $(".subtitle").hidden = true;
+        $("#vault-view").hidden = false;
+        var cont = $("#vault-continue");
+        if (recoveryKey) {
+          $("#rk-box").hidden = false;
+          $("#rk-code").textContent = recoveryKey;
+          cont.disabled = true;
+          $("#rk-saved").addEventListener("change", function () { cont.disabled = !this.checked; });
+          $("#rk-copy").addEventListener("click", function () {
+            navigator.clipboard.writeText(recoveryKey).then(function () { setStatus("Recovery key copied."); }, function () { setStatus("Copy failed; select the key and copy it manually."); });
+          });
+          $("#rk-download").addEventListener("click", function () {
+            var text = "Ratchet offline Vault recovery key\n" + window.location.host + "\n\n" + recoveryKey + "\n";
+            var a = document.createElement("a");
+            a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+            a.download = "ratchet-recovery-key.txt";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+          });
+        } else {
+          $("#vault-skip").hidden = false;
+          $("#vault-skip-text").textContent = skipReason;
+        }
+        cont.addEventListener("click", function () { window.location.replace(safeNext()); });
+      }
+
+      async function activateVault(act) {
+        setStatus("Touch your security key once more to set up the encrypted Vault…");
+        var cred = await navigator.credentials.get({ publicKey: decodeRequestOptions(act.public_key) });
+        if (!cred) throw new Error("Vault setup was cancelled.");
+        var res = await postJSON("/api/auth/vault/activate", {
+          challenge_id: act.challenge_id,
+          credential_id: bufToB64Url(cred.rawId),
+          client_data_json: bufToB64Url(cred.response.clientDataJSON),
+          authenticator_data: bufToB64Url(cred.response.authenticatorData),
+          signature: bufToB64Url(cred.response.signature),
+          user_handle: cred.response.userHandle ? bufToB64Url(cred.response.userHandle) : "",
+          prf_output: prfOutputOf(cred),
+        });
+        return res && res.recovery_key ? res.recovery_key : "";
+      }
+
       function webAuthnUnavailable() {
         return !(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create && navigator.credentials.get);
       }
@@ -419,8 +515,23 @@
             client_data_json: bufToB64Url(cred.response.clientDataJSON),
             attestation_object: bufToB64Url(cred.response.attestationObject),
             transports: transports,
+            prf_output: prfOutputOf(cred),
           });
           if (fin && fin.ok) {
+            if (fin.recovery_key) {
+              showVaultView(fin.recovery_key, "");
+              return;
+            }
+            if (fin.vault_activation) {
+              // Signed in already; a failure here only skips Vault setup.
+              try {
+                var rk = await activateVault(fin.vault_activation);
+                showVaultView(rk, rk ? "" : "The Vault could not be set up.");
+              } catch (verr) {
+                showVaultView("", friendlyError(verr) + " Your passkey is registered and you are signed in. Set up the Vault later under Security.");
+              }
+              return;
+            }
             setStatus("Passkey registered — redirecting…");
             window.location.replace(safeNext());
           } else {

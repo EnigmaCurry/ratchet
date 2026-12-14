@@ -57,8 +57,13 @@ Supported `RATCHET_TLS_MODE` values:
 
 When starting with an empty database in `fido` mode, Ratchet prints a single-use
 15-minute enrollment URL to the log (`https://<host>/login#bootstrap=<token>`).
-Open it in your browser, enroll your first FIDO2 passkey, and add backup keys
-anytime from **Security → Login Passkeys** or via CLI:
+Open it in your browser and enroll your first FIDO2 passkey. That first key
+becomes your login passkey and also creates the zero-knowledge Vault used by
+encrypted Pods, so one key does both. This needs a key with WebAuthn PRF
+(`hmac-secret`) support, such as a YubiKey 5. Keys on firmware older than 5.8
+ask for a second touch. Ratchet then shows a one-time offline recovery key:
+save it, because no copy is kept. Add backup keys any time from **Security**
+or via CLI:
 
 ```bash
 ratchet --env-file /etc/ratchet/ratchet.env auth bootstrap

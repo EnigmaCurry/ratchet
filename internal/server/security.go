@@ -366,31 +366,13 @@ func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred mo
 
 	if vcfg == nil {
 		// First key enrollment: initialize zero-knowledge P-256 Vault keypair + Offline Recovery Key.
-		priv, pubB64, gerr := vault.GenerateVaultKeypair()
+		priv, cfg, rk, gerr := newVaultKeypair(user, cred.PRFSaltB64)
 		if gerr != nil {
 			return model.WebAuthnCredential{}, "", http.StatusInternalServerError, gerr
 		}
 		vaultPriv = priv
 		defer vault.ZeroBytes(vaultPriv)
-
-		rk, rerr := vault.GenerateRecoveryKey()
-		if rerr != nil {
-			return model.WebAuthnCredential{}, "", http.StatusInternalServerError, rerr
-		}
-		recSalt, recWrapped, werr := vault.WrapVaultKeyWithRecovery(vaultPriv, user, rk)
-		if werr != nil {
-			return model.WebAuthnCredential{}, "", http.StatusInternalServerError, werr
-		}
-		now := time.Now().UTC()
-		newVaultCfg = &model.VaultConfig{
-			User:               user,
-			PublicKeyB64:       pubB64,
-			PRFSaltB64:         cred.PRFSaltB64,
-			RecoverySaltB64:    recSalt,
-			RecoveryWrappedKey: recWrapped,
-			RecoveryRotatedAt:  &now,
-			CreatedAt:          now,
-		}
+		newVaultCfg = &cfg
 		oneTimeRecovery = rk
 	} else {
 		// Backup key enrollment: unwrap existing Vault private key from step-up grant.
@@ -426,6 +408,59 @@ func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred mo
 		return model.WebAuthnCredential{}, "", http.StatusBadRequest, err
 	}
 	return saved, oneTimeRecovery, http.StatusCreated, nil
+}
+
+// newVaultKeypair generates a fresh zero-knowledge P-256 Vault keypair and a
+// one-time offline recovery key for user. The returned config holds the public
+// key and the recovery-wrapped private key; the caller must wrap the returned
+// private key under a hardware key PRF output and then zero it.
+func newVaultKeypair(user, prfSaltB64 string) (vaultPriv []byte, cfg model.VaultConfig, recoveryKey string, err error) {
+	priv, pubB64, err := vault.GenerateVaultKeypair()
+	if err != nil {
+		return nil, model.VaultConfig{}, "", err
+	}
+	rk, err := vault.GenerateRecoveryKey()
+	if err != nil {
+		vault.ZeroBytes(priv)
+		return nil, model.VaultConfig{}, "", err
+	}
+	recSalt, recWrapped, err := vault.WrapVaultKeyWithRecovery(priv, user, rk)
+	if err != nil {
+		vault.ZeroBytes(priv)
+		return nil, model.VaultConfig{}, "", err
+	}
+	now := time.Now().UTC()
+	return priv, model.VaultConfig{
+		User:               user,
+		PublicKeyB64:       pubB64,
+		PRFSaltB64:         prfSaltB64,
+		RecoverySaltB64:    recSalt,
+		RecoveryWrappedKey: recWrapped,
+		RecoveryRotatedAt:  &now,
+		CreatedAt:          now,
+	}, rk, nil
+}
+
+// initVaultForCredential creates the Vault for user (which must not have one
+// yet) with cred as its first PRF unlock slot: it saves the vault config and
+// returns the credential's wrapped key and the one-time recovery key.
+func (s *Server) initVaultForCredential(ctx context.Context, user string, cred model.WebAuthnCredential, prfOutputB64 string) (wrappedKey, recoveryKey string, err error) {
+	if strings.TrimSpace(prfOutputB64) == "" {
+		return "", "", errors.New("security key did not return a WebAuthn PRF output")
+	}
+	priv, cfg, rk, err := newVaultKeypair(user, cred.PRFSaltB64)
+	if err != nil {
+		return "", "", err
+	}
+	defer vault.ZeroBytes(priv)
+	wrapped, err := vault.WrapVaultKeyWithPRF(priv, user, cred.CredentialIDB64, prfOutputB64)
+	if err != nil {
+		return "", "", err
+	}
+	if err := s.deps.Store.SaveVaultConfig(ctx, cfg); err != nil {
+		return "", "", err
+	}
+	return wrapped, rk, nil
 }
 
 func (s *Server) handleWebAuthnAuthenticateBegin(w http.ResponseWriter, r *http.Request) {

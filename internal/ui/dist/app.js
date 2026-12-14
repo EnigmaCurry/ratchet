@@ -11099,6 +11099,9 @@ function renderSecurityModalBody(sec) {
         })
         .join("")}</div>`
     : `<div class="muted small">No hardware keys registered yet. Register your YubiKey 5 / SoloKey / FIDO2 key below to initialize your zero-knowledge Vault.</div>`;
+  const vaultNote = !initialized && keys.length
+    ? `<div class="small muted" style="margin-top:10px">The Vault is not set up: the keys above are login-only. Register a PRF-capable key below to create the Vault. A key already listed above cannot be registered again; use a different key, or <code>just reset</code> and enroll again so your first key sets up the Vault.</div>`
+    : "";
 
   const recoverySection = initialized
     ? `
@@ -11145,12 +11148,13 @@ function renderSecurityModalBody(sec) {
     <div class="vault-card">
       <div style="font-weight:600; margin-bottom:8px">Hardware Security Keys (WebAuthn PRF / FIDO2)</div>
       ${keyList}
+      ${vaultNote}
       <form data-form="register-webauthn" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border)">
         <div style="display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap">
           <div class="grow" style="min-width:200px">
-            ${field("Key label", `<input type="text" name="key_name" placeholder="${keys.length ? "Backup YubiKey 5" : "Primary YubiKey 5C"}">`)}
+            ${field("Key label", `<input type="text" name="key_name" placeholder="${initialized ? "Backup YubiKey 5" : "Primary YubiKey 5C"}">`)}
           </div>
-          <button type="submit" class="btn primary" style="margin-bottom:12px" id="webauthn-reg-btn">🔑 ${keys.length ? "Add Backup Key" : "Register Hardware Key"}</button>
+          <button type="submit" class="btn primary" style="margin-bottom:12px" id="webauthn-reg-btn">🔑 ${initialized ? "Add Backup Vault Key" : "Set Up Vault with Hardware Key"}</button>
         </div>
         <label class="toggle" style="margin-top:2px">
           <input type="checkbox" name="require_pin">
