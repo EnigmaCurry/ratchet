@@ -21,11 +21,12 @@
   --radius: 8px;
   --header-h: 52px;
   --sidebar-w: 288px;
-  --tv-big-size: calc(var(--sidebar-w) - 24px);
+  --tv-margin: 2px;
+  --tv-big-size: calc(var(--sidebar-w) - 5px);
   --tv-small-size: 40px;
   --tv-pop-size: min(196px, 48vw);
-  --tv-caption-h: 44px;
-  --tv-caption-gap: 6px;
+  --tv-caption-h: 47px;
+  --tv-caption-min-h: 47px;
   --chat-text-scale: 1;
 }
 
@@ -435,7 +436,7 @@ body.sidebar-collapsed .sidebar {
 
 .sidebar-tv-spacer {
   flex: 0 0 auto;
-  height: calc(var(--tv-big-size) + var(--tv-caption-gap) + var(--tv-caption-h) + 20px);
+  height: calc(var(--tv-big-size) + var(--tv-caption-h) + var(--tv-margin) * 2 + 1px);
   border-bottom: 1px solid var(--border);
   background: linear-gradient(180deg, #080b12, var(--bg-1));
 }
@@ -449,72 +450,67 @@ body.sidebar-collapsed .sidebar {
 /* ----------------------------------------------------- avatar "TV set" */
 .avatar-tv-dock {
   position: fixed;
-  top: 10px;
-  left: 12px;
+  top: var(--tv-margin);
+  left: var(--tv-margin);
   width: var(--tv-big-size);
   height: auto;
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: var(--tv-caption-gap);
+  gap: 0;
+  background: #03040a;
+  border: 1px solid rgba(63, 240, 255, 0.28);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px #000, 0 4px 18px rgba(0, 0, 0, 0.55), 0 0 16px rgba(63, 240, 255, 0.1);
   z-index: 65;
   transition: width 0.2s cubic-bezier(0.2, 0.8, 0.2, 1),
               top 0.2s cubic-bezier(0.2, 0.8, 0.2, 1),
-              left 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+              left 0.2s cubic-bezier(0.2, 0.8, 0.2, 1),
+              border-color 0.15s, box-shadow 0.15s, border-radius 0.2s ease;
+}
+.avatar-tv-dock:hover {
+  border-color: rgba(63, 240, 255, 0.52);
+  box-shadow: 0 0 0 1px #000, 0 4px 18px rgba(0, 0, 0, 0.6), 0 0 18px rgba(63, 240, 255, 0.22);
+}
+.avatar-tv-dock.talk {
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 1px #000, 0 4px 18px rgba(0, 0, 0, 0.55), 0 0 20px rgba(63, 240, 255, 0.45);
+}
+body.is-resizing-caption,
+body.is-resizing-caption * {
+  cursor: ns-resize !important;
+  user-select: none !important;
+}
+body.is-resizing-caption .avatar-tv-dock {
+  transition: none;
 }
 body.sidebar-collapsed .avatar-tv-dock {
   top: 6px;
   left: 10px;
   width: var(--tv-small-size);
+  border-radius: 7px;
+  box-shadow: 0 0 0 1px #000, 0 2px 10px rgba(0, 0, 0, 0.55), 0 0 12px rgba(63, 240, 255, 0.14);
 }
 body.sidebar-collapsed.avatar-tv-speaking-pop .avatar-tv-dock {
   top: 10px;
   left: 10px;
   width: var(--tv-pop-size);
+  border-radius: 10px;
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 1px #000, 0 10px 30px rgba(0, 0, 0, 0.72), 0 0 24px rgba(63, 240, 255, 0.42);
   z-index: 75;
 }
 
 .avatar-tv {
   position: relative;
   flex: 0 0 auto;
-  width: var(--tv-big-size);
-  height: var(--tv-big-size);
+  width: 100%;
+  aspect-ratio: 1 / 1;
   background: #03040a;
-  border: 1px solid rgba(63, 240, 255, 0.28);
-  border-radius: 10px;
   overflow: hidden;
   cursor: pointer;
   user-select: none;
-  box-shadow: 0 0 0 1px #000, 0 4px 18px rgba(0, 0, 0, 0.55), 0 0 16px rgba(63, 240, 255, 0.1);
-  transition: width 0.2s cubic-bezier(0.2, 0.8, 0.2, 1),
-              height 0.2s cubic-bezier(0.2, 0.8, 0.2, 1),
-              border-color 0.15s, box-shadow 0.15s, border-radius 0.2s ease;
-}
-body.sidebar-collapsed:not(.avatar-tv-speaking-pop) .avatar-tv {
-  width: var(--tv-small-size);
-  height: var(--tv-small-size);
-}
-body.sidebar-collapsed.avatar-tv-speaking-pop .avatar-tv {
-  width: var(--tv-pop-size);
-  height: var(--tv-pop-size);
-}
-.avatar-tv:hover {
-  border-color: rgba(63, 240, 255, 0.55);
-  box-shadow: 0 0 0 1px #000, 0 4px 18px rgba(0, 0, 0, 0.6), 0 0 18px rgba(63, 240, 255, 0.24);
-}
-.avatar-tv.is-mini,
-body.sidebar-collapsed:not(.avatar-tv-speaking-pop) .avatar-tv {
-  border-radius: 7px;
-  box-shadow: 0 0 0 1px #000, 0 2px 10px rgba(0, 0, 0, 0.55), 0 0 12px rgba(63, 240, 255, 0.14);
-}
-body.sidebar-collapsed.avatar-tv-speaking-pop .avatar-tv {
-  border-radius: 10px;
-  border-color: var(--cyan);
-  box-shadow: 0 0 0 1px #000, 0 10px 30px rgba(0, 0, 0, 0.72), 0 0 24px rgba(63, 240, 255, 0.42);
-}
-.avatar-tv.talk {
-  border-color: var(--cyan);
-  box-shadow: 0 0 0 1px #000, 0 4px 18px rgba(0, 0, 0, 0.55), 0 0 20px rgba(63, 240, 255, 0.45);
 }
 .avatar-tv-screen {
   position: absolute;
@@ -644,20 +640,36 @@ body.sidebar-collapsed:not(.avatar-tv-speaking-pop) .avatar-tv-live {
 }
 .avatar-tv-stop[hidden] { display: none; }
 
-/* Two-line live transcription caption directly beneath the TV set. */
-.avatar-tv-caption {
+/* Integrated live transcription strip inside the lower bezel of the TV set. */
+.avatar-tv-caption-shell {
   flex: 0 0 auto;
   width: 100%;
   height: var(--tv-caption-h);
-  padding: 5px 8px;
-  border-radius: 8px;
+  min-height: var(--tv-caption-min-h);
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  background: linear-gradient(180deg, #050811, #070b16);
+  border-top: 1px solid rgba(63, 240, 255, 0.18);
+  transition: border-top-color 0.15s, background 0.15s;
+}
+.avatar-tv-caption-shell[hidden] { display: none; }
+body.sidebar-collapsed .avatar-tv-caption-shell { display: none; }
+.avatar-tv-dock.talk .avatar-tv-caption-shell {
+  border-top-color: rgba(63, 240, 255, 0.42);
+}
+
+.avatar-tv-caption {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  padding: 4px 8px 2px;
+  border: none;
+  border-radius: 0;
+  display: flex;
+  align-items: flex-start;
   gap: 6px;
   text-align: left;
-  background: #060912;
-  border: 1px solid rgba(63, 240, 255, 0.24);
-  box-shadow: 0 0 0 1px #000, 0 3px 12px rgba(0, 0, 0, 0.45);
+  background: transparent;
   cursor: pointer;
   color: var(--text);
   font-family: inherit;
@@ -665,15 +677,14 @@ body.sidebar-collapsed:not(.avatar-tv-speaking-pop) .avatar-tv-live {
   margin: 0;
   -webkit-appearance: none;
   appearance: none;
-  transition: border-color 0.15s, box-shadow 0.15s, opacity 0.15s;
+  transition: background 0.15s, opacity 0.15s;
 }
 .avatar-tv-caption:hover:not(:disabled) {
-  border-color: rgba(63, 240, 255, 0.55);
-  box-shadow: 0 0 0 1px #000, 0 3px 12px rgba(0, 0, 0, 0.5), 0 0 14px rgba(63, 240, 255, 0.2);
+  background: rgba(63, 240, 255, 0.05);
 }
 .avatar-tv-caption:focus-visible {
   outline: 2px solid var(--cyan);
-  outline-offset: 1px;
+  outline-offset: -2px;
 }
 .avatar-tv-caption:disabled {
   cursor: default;
@@ -683,8 +694,6 @@ body.sidebar-collapsed:not(.avatar-tv-speaking-pop) .avatar-tv-live {
 body.sidebar-collapsed .avatar-tv-caption { display: none; }
 
 .avatar-tv-caption.is-speaking {
-  border-color: var(--cyan);
-  box-shadow: 0 0 0 1px #000, 0 3px 12px rgba(0, 0, 0, 0.5), 0 0 14px rgba(63, 240, 255, 0.35);
   color: #e6fbff;
 }
 
@@ -692,6 +701,7 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
   flex: 0 0 auto;
   width: 7px;
   height: 7px;
+  margin-top: 4.5px;
   border-radius: 50%;
   background: var(--cyan);
   display: none;
@@ -708,7 +718,8 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
 .avatar-tv-caption-viewport {
   flex: 1 1 auto;
   min-width: 0;
-  max-height: 32px;
+  height: 100%;
+  max-height: 100%;
   overflow: hidden;
 }
 .avatar-tv-caption-text {
@@ -732,6 +743,38 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
 .avatar-tv-caption.is-empty .avatar-tv-caption-text {
   color: var(--text-faint);
   font-style: italic;
+}
+
+/* Bottom drag handle integrated along the lower edge of the transcription box. */
+.avatar-tv-caption-resizer {
+  flex: 0 0 auto;
+  height: 8px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+  background: transparent;
+}
+.avatar-tv-caption-resizer:focus-visible {
+  outline: 1px solid var(--cyan);
+  outline-offset: -1px;
+}
+.avatar-tv-caption-grip {
+  width: 28px;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(63, 240, 255, 0.25);
+  transition: background 0.15s, width 0.15s, box-shadow 0.15s;
+}
+.avatar-tv-caption-resizer:hover .avatar-tv-caption-grip,
+.avatar-tv-caption-resizer.is-dragging .avatar-tv-caption-grip,
+.avatar-tv-caption-resizer:focus-visible .avatar-tv-caption-grip {
+  width: 40px;
+  background: var(--cyan);
+  box-shadow: 0 0 8px rgba(63, 240, 255, 0.55);
 }
 
 .sidebar-head {
@@ -2065,7 +2108,7 @@ button.turn-live-status:hover {
 }
 
 /* ---------------------------------------------------------------- composer */
-.composer { flex: 0 0 auto; padding: 8px 18px 11px; border-top: 1px solid var(--border); background: var(--bg-1); }
+.composer { flex: 0 0 auto; padding: 5px; border-top: 1px solid var(--border); background: var(--bg-1); }
 .composer.drag-over { outline: 2px dashed var(--accent); outline-offset: -2px; }
 
 .composer-menu-wrap { position: relative; flex: 0 0 auto; }
@@ -4547,7 +4590,7 @@ body.ws-narrow .ws-close-wide { display: none; }
 @media (max-width: 640px) {
   .header-bot-desc,
   .header-error-label { display: none; }
-  :root { --tv-big-size: min(calc(min(288px, 86vw) - 24px), 204px); }
+  :root { --tv-big-size: min(calc(min(var(--sidebar-w), 86vw) - 5px), 220px); }
   /* Sidebar becomes a fixed full-height left slide-over drawer; clicking the
      always-visible top-left TV set (or Ratchet logo) toggles it open/closed. */
   .sidebar {
@@ -4638,7 +4681,7 @@ body.ws-narrow .ws-close-wide { display: none; }
      - Focused (keyboard open): [textarea] takes 100% width; all buttons hidden (Enter sends)
      - Has text & keyboard closed (e.g. after dictation): Send appears on the row */
   .composer {
-    padding: 7px 10px calc(7px + env(safe-area-inset-bottom, 0px));
+    padding: 5px 5px calc(5px + env(safe-area-inset-bottom, 0px));
   }
   .composer-inner {
     flex-wrap: nowrap;

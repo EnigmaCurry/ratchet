@@ -2414,6 +2414,7 @@ function viseme(ch) {
 // ---------------------------------------------------------------------------
 
 let mounted = false;
+let dockEl = null;
 let tvEl = null;
 let screenEl = null;
 let nameEl = null;
@@ -2421,12 +2422,21 @@ let barEl = null;
 let stopEl = null;
 let liveEl = null;
 let queueEl = null;
+let captionShellEl = null;
 let captionEl = null;
 let captionTextEl = null;
 let captionViewportEl = null;
+let captionResizerEl = null;
 let renderer = null;
 
+const TV_CAPTION_STORAGE_KEY = "ratchet.tvCaptionHeight";
+const TV_CAPTION_MIN_H = 47; // 1px divider + 4px/2px pad + 32px (2 lines @ 16px) + 8px resizer
+const TV_CAPTION_MAX_H = 480;
+const TV_CAPTION_LINE_H = 16;
+
+let preferredCaptionH = TV_CAPTION_MIN_H;
 let captionResizeObserver = null;
+let onWindowResizeCaption = null;
 let lastCaptionRenderKey = null;
 let lastMetaIsPreview = false;
 
@@ -2671,6 +2681,7 @@ function frame(now) {
   S.talk += ((talking ? 1 : 0) - S.talk) * Math.min(1, dt * 4);
   S.brow *= Math.exp(-dt * 3);
   if (tvEl) tvEl.classList.toggle("talk", talking);
+  if (dockEl) dockEl.classList.toggle("talk", talking);
   if (glitchT > 0 && (glitchT -= dt) <= 0) {
     if (tvEl) tvEl.classList.remove("gl");
   }
@@ -3078,10 +3089,167 @@ function createRenderer() {
   });
 }
 
-// Pin the 2-line caption viewport to its bottom so the LAST spoken word is
-// always visible and older leading lines scroll off the top.
+// Pin the caption viewport to its bottom so the LAST spoken word is always
+// visible and older leading lines scroll off the top.
 function pinCaptionViewport() {
   if (captionViewportEl) captionViewportEl.scrollTop = captionViewportEl.scrollHeight;
+}
+
+function readStoredCaptionHeight() {
+  try {
+    const raw = localStorage.getItem(TV_CAPTION_STORAGE_KEY);
+    if (raw != null) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= TV_CAPTION_MIN_H) return Math.round(n);
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  return TV_CAPTION_MIN_H;
+}
+
+function maxCaptionHeight() {
+  const tvRect = tvEl ? tvEl.getBoundingClientRect() : null;
+  const tvH = tvRect && tvRect.height > 60 ? tvRect.height : 283;
+  const winH = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
+  return Math.max(TV_CAPTION_MIN_H, Math.min(TV_CAPTION_MAX_H, Math.floor(winH - tvH - 120)));
+}
+
+function applyCaptionHeight(h, { persist = false } = {}) {
+  const maxH = maxCaptionHeight();
+  const n = Number(h);
+  const clamped = Number.isFinite(n)
+    ? Math.max(TV_CAPTION_MIN_H, Math.min(maxH, Math.round(n)))
+    : TV_CAPTION_MIN_H;
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.style.setProperty("--tv-caption-h", `${clamped}px`);
+  }
+  if (captionResizerEl) {
+    captionResizerEl.setAttribute("aria-valuemin", String(TV_CAPTION_MIN_H));
+    captionResizerEl.setAttribute("aria-valuemax", String(maxH));
+    captionResizerEl.setAttribute("aria-valuenow", String(clamped));
+  }
+  if (persist) {
+    preferredCaptionH = clamped;
+    try {
+      localStorage.setItem(TV_CAPTION_STORAGE_KEY, String(clamped));
+    } catch {
+      /* ignore storage errors */
+    }
+  }
+  pinCaptionViewport();
+  return clamped;
+}
+
+function bindCaptionResizer() {
+  if (!captionResizerEl || !captionShellEl) return;
+
+  let dragging = false;
+  let activePointerId = null;
+  let startY = 0;
+  let startH = TV_CAPTION_MIN_H;
+
+  const onMove = (e) => {
+    if (!dragging || (activePointerId != null && e.pointerId !== activePointerId)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    applyCaptionHeight(startH + (e.clientY - startY), { persist: false });
+  };
+
+  const onUp = (e) => {
+    if (!dragging || (activePointerId != null && e.pointerId !== activePointerId)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    endDrag(e.clientY, true);
+  };
+
+  const onCancel = (e) => {
+    if (!dragging || (activePointerId != null && e.pointerId !== activePointerId)) return;
+    endDrag(e.clientY, true);
+  };
+
+  const endDrag = (clientY, commit) => {
+    if (!dragging) return;
+    dragging = false;
+    const pid = activePointerId;
+    activePointerId = null;
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+    }
+    if (pid != null && captionResizerEl && captionResizerEl.hasPointerCapture && captionResizerEl.hasPointerCapture(pid)) {
+      try {
+        captionResizerEl.releasePointerCapture(pid);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof document !== "undefined" && document.body) {
+      document.body.classList.remove("is-resizing-caption");
+    }
+    if (captionResizerEl) captionResizerEl.classList.remove("is-dragging");
+    if (commit && Number.isFinite(clientY)) {
+      applyCaptionHeight(startH + (clientY - startY), { persist: true });
+    }
+  };
+
+  // Prevent touch-dragging the resize grip from triggering the mobile sidebar
+  // swipe listener attached to #avatar-tv-dock.
+  captionResizerEl.addEventListener("touchstart", (e) => {
+    e.stopPropagation();
+  }, { passive: true });
+
+  captionResizerEl.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragging = true;
+    activePointerId = e.pointerId;
+    startY = e.clientY;
+    startH = captionShellEl.getBoundingClientRect().height || preferredCaptionH || TV_CAPTION_MIN_H;
+    if (captionResizerEl.setPointerCapture) {
+      try {
+        captionResizerEl.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+    }
+    if (typeof document !== "undefined" && document.body) {
+      document.body.classList.add("is-resizing-caption");
+    }
+    captionResizerEl.classList.add("is-dragging");
+  });
+
+  captionResizerEl.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+
+  captionResizerEl.addEventListener("dblclick", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    applyCaptionHeight(TV_CAPTION_MIN_H, { persist: true });
+  });
+
+  captionResizerEl.addEventListener("keydown", (e) => {
+    const curH = captionShellEl.getBoundingClientRect().height || preferredCaptionH || TV_CAPTION_MIN_H;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      applyCaptionHeight(curH + TV_CAPTION_LINE_H, { persist: true });
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      applyCaptionHeight(curH - TV_CAPTION_LINE_H, { persist: true });
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      applyCaptionHeight(TV_CAPTION_MIN_H, { persist: true });
+    }
+  });
 }
 
 // Render the caption safely (text nodes only, never innerHTML). Live speaking
@@ -3120,6 +3288,7 @@ function renderCaptionWords(words, count, opts = {}) {
 function mount(container) {
   if (!container || mounted) return;
   mounted = true;
+  dockEl = container;
   container.innerHTML = `
     <div class="avatar-tv" id="avatar-tv" data-action="toggle-sidebar" role="button" tabindex="0" title="Toggle sidebar (Ctrl+B)" aria-label="Toggle sidebar">
       <div class="avatar-tv-screen"></div>
@@ -3129,12 +3298,17 @@ function mount(container) {
         <button type="button" class="avatar-tv-stop" data-action="tts-stop" title="Stop speech" aria-label="Stop speech" hidden>■</button>
       </div>
     </div>
-    <button type="button" class="avatar-tv-caption" id="avatar-tv-caption" data-action="open-speech-history" hidden>
-      <span class="avatar-tv-caption-live-dot" aria-hidden="true"></span>
-      <span class="avatar-tv-caption-viewport">
-        <span class="avatar-tv-caption-text"></span>
-      </span>
-    </button>`;
+    <div class="avatar-tv-caption-shell" hidden>
+      <button type="button" class="avatar-tv-caption" id="avatar-tv-caption" data-action="open-speech-history" hidden>
+        <span class="avatar-tv-caption-live-dot" aria-hidden="true"></span>
+        <span class="avatar-tv-caption-viewport">
+          <span class="avatar-tv-caption-text"></span>
+        </span>
+      </button>
+      <div class="avatar-tv-caption-resizer" id="avatar-tv-caption-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize transcription area" title="Drag down to expand transcription (double-click to reset)" tabindex="0">
+        <span class="avatar-tv-caption-grip" aria-hidden="true"></span>
+      </div>
+    </div>`;
   tvEl = container.querySelector(".avatar-tv");
   screenEl = container.querySelector(".avatar-tv-screen");
   nameEl = container.querySelector(".avatar-tv-name");
@@ -3142,10 +3316,20 @@ function mount(container) {
   stopEl = container.querySelector(".avatar-tv-stop");
   liveEl = container.querySelector(".avatar-tv-live");
   queueEl = container.querySelector(".avatar-tv-queue");
+  captionShellEl = container.querySelector(".avatar-tv-caption-shell");
   captionEl = container.querySelector(".avatar-tv-caption");
   captionTextEl = container.querySelector(".avatar-tv-caption-text");
   captionViewportEl = container.querySelector(".avatar-tv-caption-viewport");
+  captionResizerEl = container.querySelector(".avatar-tv-caption-resizer");
   lastCaptionRenderKey = null;
+
+  preferredCaptionH = readStoredCaptionHeight();
+  applyCaptionHeight(preferredCaptionH, { persist: false });
+  bindCaptionResizer();
+  if (typeof window !== "undefined") {
+    onWindowResizeCaption = () => applyCaptionHeight(preferredCaptionH, { persist: false });
+    window.addEventListener("resize", onWindowResizeCaption);
+  }
 
   if (typeof ResizeObserver === "function" && captionViewportEl && !captionResizeObserver) {
     captionResizeObserver = new ResizeObserver(() => pinCaptionViewport());
@@ -3291,14 +3475,15 @@ function syncMeta(meta) {
   queueEl.hidden = queueDepth <= 0;
   queueEl.textContent = queueDepth > 0 ? "+" + queueDepth : "";
 
-  // Two-line live transcription caption directly beneath the TV set. Shown
-  // only when the sidebar is maximized; the live dot pulses only while speech
-  // is actively playing.
+  // Integrated live transcription strip inside the lower bezel of the TV set.
+  // Shown only when the sidebar is maximized; the live dot pulses only while
+  // speech is actively playing.
   const showCaption = !collapsed;
   const captionText = String(meta.captionText || "").trim();
   const captionLive = Boolean(meta.captionLive && captionText);
   const captionBotId = meta.captionBotId || "";
   lastMetaIsPreview = !!meta.isPreview;
+  if (captionShellEl) captionShellEl.hidden = !showCaption;
   if (captionEl && captionTextEl) {
     captionEl.hidden = !showCaption;
     captionEl.classList.toggle("is-speaking", captionLive);
@@ -3352,6 +3537,10 @@ function destroy() {
   tvHoverMix = 0;
   if (renderer && typeof renderer.dispose === "function") renderer.dispose();
   renderer = null;
+  if (onWindowResizeCaption && typeof window !== "undefined") {
+    window.removeEventListener("resize", onWindowResizeCaption);
+    onWindowResizeCaption = null;
+  }
   if (captionResizeObserver) {
     try {
       captionResizeObserver.disconnect();
@@ -3360,10 +3549,14 @@ function destroy() {
     }
     captionResizeObserver = null;
   }
+  if (dockEl) dockEl.classList.remove("talk");
   if (tvEl && tvEl.parentNode) tvEl.parentNode.innerHTML = "";
+  dockEl = null;
+  captionShellEl = null;
   captionEl = null;
   captionTextEl = null;
   captionViewportEl = null;
+  captionResizerEl = null;
   lastCaptionRenderKey = null;
   mounted = false;
 }
