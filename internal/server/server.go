@@ -1641,8 +1641,10 @@ func normalizeBotAvatarHead(raw string) (string, error) {
 		return model.AvatarHeadCyber, nil
 	case model.AvatarHeadGoldeneye:
 		return model.AvatarHeadGoldeneye, nil
+	case model.AvatarHeadPaddle:
+		return model.AvatarHeadPaddle, nil
 	default:
-		return "", fmt.Errorf("invalid avatar_head %q (must be %q, %q, or %q)", raw, model.AvatarHeadRatchet, model.AvatarHeadCyber, model.AvatarHeadGoldeneye)
+		return "", fmt.Errorf("invalid avatar_head %q (must be %q, %q, %q, or %q)", raw, model.AvatarHeadRatchet, model.AvatarHeadCyber, model.AvatarHeadGoldeneye, model.AvatarHeadPaddle)
 	}
 }
 
@@ -1676,6 +1678,10 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		req.DefaultCwd = "/workspace"
 	}
 	req.State = model.BotStateSleeping
+	if err := applyBotVoiceStyle(&req, &req.TTSStyle, &req.TTSStylePrompt); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	normalizedAvatarHead, err := normalizeBotAvatarHead(req.AvatarHead)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1715,13 +1721,15 @@ func (s *Server) handleGetBot(w http.ResponseWriter, r *http.Request) {
 // field can be distinguished from an explicit zero value.
 type botMutationRequest struct {
 	model.Bot
-	EnvPtr          *map[string]string `json:"env"`
-	TTSEnabledPtr   *bool              `json:"tts_enabled"`
-	TTSVoicePtr     *string            `json:"tts_voice"`
-	AvatarHeadPtr   *string            `json:"avatar_head"`
-	AvatarConfigPtr *string            `json:"avatar_config"`
-	TemperaturePtr  *float64           `json:"temperature"`
-	ArchivedPtr     *bool              `json:"archived"`
+	EnvPtr            *map[string]string `json:"env"`
+	TTSEnabledPtr     *bool              `json:"tts_enabled"`
+	TTSVoicePtr       *string            `json:"tts_voice"`
+	TTSStylePtr       *string            `json:"tts_style"`
+	TTSStylePromptPtr *string            `json:"tts_style_prompt"`
+	AvatarHeadPtr     *string            `json:"avatar_head"`
+	AvatarConfigPtr   *string            `json:"avatar_config"`
+	TemperaturePtr    *float64           `json:"temperature"`
+	ArchivedPtr       *bool              `json:"archived"`
 }
 
 func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
@@ -1761,6 +1769,8 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	// Preserve TTS, avatar head/config, and temperature whenever the request omitted the pointer.
 	req.TTSEnabled = existing.TTSEnabled
 	req.TTSVoice = existing.TTSVoice
+	req.TTSStyle = existing.TTSStyle
+	req.TTSStylePrompt = existing.TTSStylePrompt
 	req.AvatarHead = existing.AvatarHead
 	req.AvatarConfig = existing.AvatarConfig
 	req.Temperature = existing.Temperature
@@ -1772,6 +1782,13 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(req.TTSVoice, "default") {
 			req.TTSVoice = ""
 		}
+	}
+	if err := applyBotVoiceStyle(&req, body.TTSStylePtr, body.TTSStylePromptPtr); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.TTSStyle != existing.TTSStyle || req.TTSStylePrompt != existing.TTSStylePrompt {
+		s.purgeBotTTSSummaries(existing.ID)
 	}
 	if body.AvatarHeadPtr != nil {
 		normalizedAvatarHead, err := normalizeBotAvatarHead(*body.AvatarHeadPtr)

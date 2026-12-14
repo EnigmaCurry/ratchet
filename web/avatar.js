@@ -37,6 +37,7 @@ import {
   emitRatchetChestPlate,
   compileSvgToBeams,
 } from "./ratchet-custom.js";
+import { MorseKeyer, emitMorsePaddle } from "./morse-paddle.js";
 
 // ---------------------------------------------------------------------------
 // Tiny vector / matrix math (three.js is intentionally not imported)
@@ -1669,7 +1670,30 @@ class Canvas2DRenderer {
     const hid = normalizeAvatarHead(state.headId);
     if (hid === "cyber") this.renderCyber(state);
     else if (hid === "goldeneye") this.renderGoldeneye(state);
+    else if (hid === "paddle") this.renderPaddle(state);
     else this.renderRatchet(state);
+  }
+
+  // Morse paddle: stroke the same vector beams the WebGL path emits.
+  renderPaddle(state) {
+    const c = this.ctx;
+    const w = this.canvas.width || RES, h = this.canvas.height || RES;
+    const ox = 640, oy = state.compact ? 365 : 690, sc = state.compact ? 425 : 700;
+    const px = (p) => [((p[0] - ox) / sc + 1) * 0.5 * w, ((p[1] - oy) / sc + 1) * 0.5 * h];
+    c.fillStyle = "#000";
+    c.fillRect(0, 0, w, h);
+    c.lineCap = "round";
+    emitMorsePaddle({
+      beam: (a, b, col, r = 2.7, k = 1) => {
+        const A = px(a), B = px(b);
+        c.strokeStyle = `rgb(${col.map((v) => Math.round(255 * clamp(v * k, 0, 1))).join(",")})`;
+        c.lineWidth = Math.max(1, (r * 2 * w) / (sc * 2));
+        c.beginPath();
+        c.moveTo(A[0], A[1]);
+        c.lineTo(B[0] + 0.01, B[1]);
+        c.stroke();
+      },
+    }, state);
   }
 
   renderGoldeneye(state) {
@@ -2109,6 +2133,13 @@ class RatchetBeamRenderer {
     this.ratchetTeethAdvanced = state.ratchetTeethAdvanced != null ? state.ratchetTeethAdvanced : 0.14;
     this.thickness = compact ? 1.22 : 1;
     this.vertCount = 0;
+    if (normalizeAvatarHead(state.headId) === "paddle") {
+      // Morse paddle: flat pre-projected beams through the same phosphor pipeline.
+      this.head = 0;
+      this.thickness = 1;
+      emitMorsePaddle(this, state);
+      return;
+    }
     if (compact) {
       this.face();
     } else {
@@ -2313,16 +2344,19 @@ const AVATAR_HEADS = [
   { id: "ratchet", label: "ratchet (default)", hasOwnNameplate: true },
   { id: "cyber", label: "cyber", hasOwnNameplate: false },
   { id: "goldeneye", label: "goldeneye (3D low-poly)", hasOwnNameplate: false },
+  { id: "paddle", label: "paddle (Morse iambic key)", hasOwnNameplate: false },
 ];
 
 // Normalize any stored / legacy head id down to one of the catalog entries:
 //   "goldeneye", "goldeneye-007", "lowpoly" -> "goldeneye"
 //   "cyber", "wirehead-facet", "wirehead-smooth" -> "cyber"
+//   "paddle" -> "paddle" (vector Morse iambic paddle)
 //   "" (unset), "default", "ratchet", or anything unknown -> "ratchet" (default)
 function normalizeAvatarHead(id) {
   const v = String(id || "").trim().toLowerCase();
   if (v === "goldeneye" || v === "goldeneye-007" || v === "lowpoly") return "goldeneye";
   if (v === "cyber" || v === "wirehead-facet" || v === "wirehead-smooth") return "cyber";
+  if (v === "paddle") return "paddle";
   return "ratchet";
 }
 
@@ -2460,6 +2494,7 @@ let ratchetIdleT = 0; // idle clock driving the 1-tooth-per-2.2s detent click
 let ratchetDispatch = 1.5; // chest hex-to-minibots dispatch wave phase (>=1 = settled)
 let ratchetDispatchTimer = 0;
 let wasSpeakingRatchet = false;
+const paddleKeyer = new MorseKeyer(); // dit/dah squeeze amounts for the "paddle" head
 
 const S = { open: 0, wide: 0, round: 0, brow: 0, talk: 0 };
 const look = { x: 0, y: 0 };
@@ -2604,7 +2639,8 @@ function frame(now) {
   rafId = null;
   if (!isVisible()) return;
   rafId = requestAnimationFrame(frame);
-  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 ? 16 : 48;
+  // The Morse paddle keys 60 ms dits, so it needs full frame rate while talking.
+  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && currentHeadId === "paddle") ? 16 : 48;
   if (now - last < minFrameMs) return;
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
@@ -2673,6 +2709,8 @@ function frame(now) {
     lastSpeakingBotId = null;
     prevRms = 0;
   }
+
+  paddleKeyer.update(dt, sp);
 
   const k = Math.min(1, dt * 22);
   S.open += (tgt[0] - S.open) * k;
@@ -2797,6 +2835,8 @@ function frame(now) {
       bobZ: 4 * Math.sin(t * 2.2),
       ratchetTeethAdvanced,
       dispatch: ratchetDispatch,
+      keyDit: paddleKeyer.dit,
+      keyDah: paddleKeyer.dah,
     });
   } catch {
     /* a transient GL error must never break the UI loop */
@@ -2856,6 +2896,8 @@ function paintCurrentState() {
       bobZ: 4 * Math.sin(t * 2.2),
       ratchetTeethAdvanced: ratchetRun + ratchetIdleTeeth(ratchetIdleT),
       dispatch: ratchetDispatch,
+      keyDit: paddleKeyer.dit,
+      keyDah: paddleKeyer.dah,
     });
   } catch {
     /* ignore transient GL error */
@@ -3032,7 +3074,10 @@ function paintThumbnails() {
   if (speakingCanvas) {
     const hid = normalizeAvatarHead(speakingCanvas.dataset.headId);
     const cfg = hid === "goldeneye" || hid === "ratchet" ? (speakingCanvas.dataset.avatarConfig || "") : null;
-    thumbRenderer.render(thumbState(hid, S.open, S.wide, S.round, cfg));
+    const st = thumbState(hid, S.open, S.wide, S.round, cfg);
+    st.keyDit = paddleKeyer.dit;
+    st.keyDah = paddleKeyer.dah;
+    thumbRenderer.render(st);
     stampThumb(speakingCanvas);
   }
 

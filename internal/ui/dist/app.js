@@ -190,6 +190,7 @@ const state = {
   unreadCountByBot: new Map(), // botId -> unread count (persisted, only >0 entries kept)
   countedUnreadSeqs: new Set(), // "botId:seq" already counted toward unread (SSE dedupe)
   ttsVoices: null, // string[] voice catalog fetched from /api/tts/voices
+  ttsStyles: null, // voice style presets ({id,label,description,prompt,editable,renderer}) from /api/tts/voices
   previewAvatarHead: "", // transient head shown while the Bot Settings avatar picker is open
   previewAvatarConfig: "", // transient goldeneye config shown while editing Bot Settings
   speechHistory: new Map(), // botId -> { events, hasMore, loaded, loading, loadingOlder }
@@ -2467,6 +2468,7 @@ async function fetchTtsVoices() {
     const voices = list.filter((v) => v !== "default");
     voices.unshift("default");
     state.ttsVoices = voices;
+    if (res && Array.isArray(res.styles) && res.styles.length) state.ttsStyles = res.styles;
   } catch {
     state.ttsVoices = FALLBACK_PHONON_VOICES.slice();
   }
@@ -2482,6 +2484,78 @@ function renderVoiceOptions(selectedVoice) {
     opts = `<option value="${escAttr(sel)}" selected>${esc(sel)}</option>` + opts;
   }
   return opts;
+}
+
+// --- Voice styles (how spoken summaries are written and rendered) -----------
+
+// Used until the preset list arrives from the server.
+const FALLBACK_VOICE_STYLES = [{ id: "default", label: "Default", description: "", prompt: "", editable: false, renderer: "tts" }];
+
+function voiceStyles() {
+  return state.ttsStyles || FALLBACK_VOICE_STYLES;
+}
+
+function findVoiceStyle(id) {
+  const want = id || "default";
+  return voiceStyles().find((s) => s.id === want) || null;
+}
+
+function renderVoiceStyleOptions(selectedStyle) {
+  const styles = voiceStyles();
+  const sel = selectedStyle || "default";
+  let opts = styles.map((s) => `<option value="${escAttr(s.id)}" ${s.id === sel ? "selected" : ""}>${esc(s.label)}</option>`).join("");
+  // Preserve the bot's style while the preset list is still loading.
+  if (!styles.some((s) => s.id === sel)) {
+    opts = `<option value="${escAttr(sel)}" selected>${esc(sel)}</option>` + opts;
+  }
+  return opts;
+}
+
+// Keeps the Bot Settings voice-style selector, its hint, and the style prompt
+// box in step: choosing a preset fills the box with that preset's prompt, and
+// editing the box turns the selection into the "prompt" (custom) style.
+function wireBotVoiceStyle(root, bot) {
+  const sel = root.querySelector("#bot-tts-style-select");
+  const ta = root.querySelector("#bot-tts-style-prompt");
+  const hint = root.querySelector("#bot-tts-style-hint");
+  if (!sel || !ta) return;
+  let customDraft = (bot && bot.tts_style === "prompt" && bot.tts_style_prompt) || "";
+  const sync = () => {
+    const style = findVoiceStyle(sel.value);
+    if (hint) hint.textContent = style ? style.description : "";
+    if (sel.value === "prompt") {
+      ta.value = customDraft;
+      ta.readOnly = false;
+      ta.hidden = false;
+      ta.placeholder = "Describe how the bot should speak: length, tone, and what to include. Leave blank to use the default wording.";
+      return;
+    }
+    ta.placeholder = "";
+    ta.value = style ? style.prompt || "" : "";
+    ta.readOnly = !(style && style.editable);
+    ta.hidden = !ta.value;
+  };
+  sel.addEventListener("change", sync);
+  ta.addEventListener("input", () => {
+    if (sel.value === "prompt") {
+      customDraft = ta.value;
+      return;
+    }
+    const style = findVoiceStyle(sel.value);
+    if (!style || !style.editable || ta.value === (style.prompt || "")) return;
+    // An edited preset becomes a custom prompt.
+    customDraft = ta.value;
+    sel.value = "prompt";
+    const custom = findVoiceStyle("prompt");
+    if (hint) hint.textContent = custom ? custom.description : "";
+  });
+  sync();
+  return () => {
+    const current = sel.value || "default";
+    sel.innerHTML = renderVoiceStyleOptions(current);
+    sel.value = current;
+    sync();
+  };
 }
 
 function safeDecodeURIComponent(s) {
@@ -3309,6 +3383,7 @@ async function playTtsItem(item) {
 }
 
 const TTS_LIVE_MAX_AGE_MS = 15000;
+const TTS_READ_ALOUD_MAX_AGE_MS = 10 * 60 * 1000;
 
 function parseTtsPayloadTs(payload) {
   if (!payload || !payload.ts) return 0;
@@ -3329,6 +3404,9 @@ function pruneStaleTtsQueue(opts = {}) {
     if (!it || it.kind === "preview" || it.kind === "audition") return true;
     if (dropAllAuto) return false;
     const refTs = it.eventTs || it.enqueuedAt || 0;
+    // A reply being read aloud (verbose style) queues faster than it plays;
+    // its chunks were live when enqueued and must not expire while waiting.
+    if (it.phase === "read") return refTs > 0 && now - refTs <= TTS_READ_ALOUD_MAX_AGE_MS;
     return refTs > 0 && now - refTs <= TTS_LIVE_MAX_AGE_MS;
   });
 }
@@ -3462,7 +3540,12 @@ function enqueueTtsCue(bot, payload) {
   const text = String(payload.text || "").trim();
   if (!text) return;
   const voiceName = String(payload.voice || bot.tts_voice || "").trim();
-  const dedupeKey = `${bot.id}:${payload.seq || 0}:${payload.phase || "cue"}:${text}`;
+  // Read-aloud chunks (verbose style) are keyed by their speech-event ID: the
+  // same sentence may legitimately be spoken again later in a long reply.
+  const dedupeKey =
+    payload.phase === "read" && payload.id
+      ? `${bot.id}:read:${payload.id}`
+      : `${bot.id}:${payload.seq || 0}:${payload.phase || "cue"}:${text}`;
   if (ttsAutoSpokenSet.has(dedupeKey)) return;
   rememberTtsSpoken(dedupeKey);
   try {
@@ -4240,18 +4323,18 @@ function renderTurnHeaderAndDrawers(cfg) {
       statusRow = `<button type="button" class="turn-live-status running" data-action="toggle-activity" data-key="${escAttr(actKey)}" title="Click to inspect tool steps"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(runningEntry.toolName) + " " + runningEntry.summary)}</span></button>`;
     } else if (cfg.botState === "running_tool" && cfg.currentActivity) {
       statusRow = `<div class="turn-live-status running"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(cfg.currentActivity) + " " + cfg.currentActivity)}</span></div>`;
-    } else {
-      const label = cfg.botState === "compacting" ? "Compacting context…" : "Thinking…";
-      const meta = count > 0 ? `<span class="turn-live-meta">· ${count} step${count === 1 ? "" : "s"} run</span>` : "";
-      statusRow = hasThought
-        ? `<button type="button" class="turn-live-status thinking" data-action="toggle-thought" data-key="${escAttr(thoughtKey)}" title="Click to expand full thoughts"><span class="turn-live-dot"></span><span class="turn-live-verb">${esc(label)}</span>${meta}</button>`
-        : `<div class="turn-live-status thinking"><span class="turn-live-dot"></span><span class="turn-live-verb">${esc(label)}</span>${meta}</div>`;
     }
-    liveBox = `
+    // While the bot is only thinking (or compacting), the turn bar's chip
+    // already says so; the box then carries just the live thought text and is
+    // omitted until there is some. The first reasoning delta re-renders the
+    // timeline (see #stream-thought-chip), which brings the box in.
+    if (statusRow || hasThought) {
+      liveBox = `
       <div class="turn-live-box" id="turn-live-box">
         ${statusRow}
         <div class="turn-live-thought mono" id="stream-thought-live" data-prior-thoughts="${escAttr(priorThoughtText)}" ${hasThought ? "" : "hidden"}>${esc(thoughtText)}</div>
       </div>`;
+    }
   }
 
   return `${bar}${drawers}${failures}${liveBox}`;
@@ -8285,6 +8368,7 @@ function isFormOrInteractiveElement(el) {
 }
 
 function openModal(title, bodyHTML, opts = {}) {
+  flushBotAutosaveOnTeardown();
   stopPodTopPolling();
   state.speechHistoryModalBotId = "";
   if (isNarrowWorkspace()) pushMobileBackLayer("modal");
@@ -8304,6 +8388,7 @@ function openModal(title, bodyHTML, opts = {}) {
 }
 
 function closeModal(opts = {}) {
+  flushBotAutosaveOnTeardown();
   stopPodTopPolling();
   state.speechHistoryModalBotId = "";
   if (state.previewAvatarHead || state.previewAvatarConfig) {
@@ -10353,6 +10438,12 @@ function openBotModal(existing, podId, opts = {}) {
           ${field("Voice (Phonon TTS)", `<div style="display:flex; gap:6px; align-items:center"><select name="tts_voice" id="bot-tts-voice-select" style="flex:1">${renderVoiceOptions(b.tts_voice)}</select><button type="button" class="btn small" id="bot-tts-preview-btn" data-action="preview-bot-voice" ${!ttsServerEnabled() ? `disabled title="Phonon TTS is not configured on the server"` : `title="Hear a sample in this voice"`}>▶ Preview</button></div>`)}
           ${field("Avatar (TV shader)", `<select name="avatar_head" id="bot-avatar-head-select">${AVATAR_HEADS.map((h) => `<option value="${escAttr(h.id)}" ${h.id === avatarHead ? "selected" : ""}>${esc(h.label)}</option>`).join("")}</select>`, "Shader head shown on the TV set and beside this bot in the sidebar")}
         </div>
+        <div class="field">
+          <label>Voice style</label>
+          <select name="tts_style" id="bot-tts-style-select">${renderVoiceStyleOptions(b.tts_style)}</select>
+          <div class="hint" id="bot-tts-style-hint"></div>
+          <textarea name="tts_style_prompt" id="bot-tts-style-prompt" rows="3" style="margin-top:6px" spellcheck="true"></textarea>
+        </div>
         ${goldeneyePanel}
         ${ratchetPanel}
         <div class="field">
@@ -10424,7 +10515,7 @@ function openBotModal(existing, podId, opts = {}) {
                 : `<button type="button" class="btn ghost bot-archive-btn" data-action="archive-bot-from-modal" data-bot-id="${escAttr(b.id)}" data-from-pod-bots="${opts.fromPodBots ? "1" : "0"}">Archive Bot</button>`
               : ""
           }
-          <button type="submit" class="btn primary">${isNew ? "Create Bot" : "Save Changes"}</button>
+          ${isNew ? `<button type="submit" class="btn primary">Create Bot</button>` : `<span class="hint" id="bot-autosave-status" role="status" aria-live="polite" style="align-self:center">Changes save automatically</span>`}
         </div>
       </div>
     </form>`;
@@ -10620,7 +10711,10 @@ function openBotModal(existing, podId, opts = {}) {
       }
       // Refresh the Phonon voice catalog while preserving the currently
       // selected voice (including a custom voice name not in the catalog).
+      const refreshVoiceStyles = wireBotVoiceStyle(root, b);
+      if (!isNew) wireBotAutosave(root.querySelector('form[data-form="bot"]'));
       fetchTtsVoices().then(() => {
+        if (refreshVoiceStyles) refreshVoiceStyles();
         const sel = root.querySelector("#bot-tts-voice-select");
         if (!sel) return;
         const current = sel.value || "default";
@@ -13472,6 +13566,8 @@ function collectBot(form) {
     default_cwd: get("default_cwd"),
     tts_enabled: existing ? Boolean(existing.tts_enabled) : false,
     tts_voice: get("tts_voice") === "default" ? "" : get("tts_voice"),
+    tts_style: get("tts_style") === "default" ? "" : get("tts_style"),
+    tts_style_prompt: get("tts_style") === "prompt" ? get("tts_style_prompt") : "",
     avatar_head: head,
     avatar_config: avatarConfig,
   };
@@ -13649,8 +13745,9 @@ async function savePod(form) {
   }
 }
 
-async function saveBot(form) {
-  const podId = form.dataset.podId;
+// Builds the full PUT/POST body for the Bot Settings form, including the
+// skills selection.
+function collectBotBody(form) {
   const botId = form.dataset.botId || "";
   const body = collectBot(form);
   const skillSection = form.querySelector("[data-skill-section]");
@@ -13664,23 +13761,123 @@ async function saveBot(form) {
     const ex = findBot(botId);
     body.disabled_skills = ex ? ex.disabled_skills || [] : [];
   }
+  return body;
+}
+
+// ---- Bot Settings autosave --------------------------------------------------
+// An existing bot's settings have no Save button: every edit is saved shortly
+// after it is made. Saves are serialized, skipped when nothing changed, and
+// flushed when the modal closes.
+
+const BOT_AUTOSAVE_TYPING_MS = 900;
+const BOT_AUTOSAVE_CHANGE_MS = 250;
+// These fields rename the bot (and its /workspace/bots/<name> directory), so
+// they are saved when the field is committed, never mid-typing.
+const BOT_AUTOSAVE_COMMIT_ONLY = new Set(["name", "display_name"]);
+
+let botAutosave = null; // { form, botId, lastJSON, timer, saving, again, savedAny }
+
+function setBotAutosaveStatus(text, isError) {
+  const el = document.querySelector("#bot-autosave-status");
+  if (!el) return;
+  el.textContent = text;
+  el.style.color = isError ? "var(--danger, #e5484d)" : "";
+}
+
+function wireBotAutosave(form) {
+  if (!form || !form.dataset.botId) return;
+  const st = { form, botId: form.dataset.botId, lastJSON: JSON.stringify(collectBotBody(form)), timer: 0, saving: false, again: false, savedAny: false };
+  botAutosave = st;
+  const schedule = (ms) => {
+    clearTimeout(st.timer);
+    st.timer = setTimeout(() => void runBotAutosave(st), ms);
+  };
+  form.addEventListener("input", (e) => {
+    const name = (e.target && e.target.name) || "";
+    if (BOT_AUTOSAVE_COMMIT_ONLY.has(name)) return;
+    const typing = e.target && (e.target.tagName === "TEXTAREA" || (e.target.tagName === "INPUT" && /^(text|number|search|url|)$/.test(e.target.type || "")));
+    schedule(typing ? BOT_AUTOSAVE_TYPING_MS : BOT_AUTOSAVE_CHANGE_MS);
+  });
+  form.addEventListener("change", () => schedule(BOT_AUTOSAVE_CHANGE_MS));
+  // Buttons inside the form (randomize, presets, clear, icon pills…) change
+  // fields from script without firing input events.
+  form.addEventListener("click", (e) => {
+    if (e.target && e.target.closest("button")) schedule(BOT_AUTOSAVE_CHANGE_MS);
+  });
+}
+
+async function runBotAutosave(st) {
+  clearTimeout(st.timer);
+  st.timer = 0;
+  if (st.saving) {
+    st.again = true;
+    return;
+  }
+  // The form may already be detached (flush on close); its field values are
+  // still readable.
+  const body = collectBotBody(st.form);
+  if (!body.name) {
+    if (botAutosave === st) setBotAutosaveStatus("Name (slug) is required", true);
+    return;
+  }
+  const json = JSON.stringify(body);
+  if (json === st.lastJSON) return;
+  st.saving = true;
+  if (botAutosave === st) setBotAutosaveStatus("Saving…");
+  try {
+    const updated = await api(`/api/bots/${st.botId}`, { method: "PUT", body });
+    st.lastJSON = json;
+    st.savedAny = true;
+    // The bot_updated event refreshes the visible UI; keep the rest of the
+    // local record (model, prompts, skills…) current as well.
+    const bot = findBot(st.botId);
+    if (bot && updated && typeof updated === "object") Object.assign(bot, updated);
+    if (botAutosave === st) setBotAutosaveStatus("Saved");
+  } catch (e) {
+    if (botAutosave === st) setBotAutosaveStatus("Not saved: " + (e.message || e), true);
+    toast(e.message || String(e), "error");
+  } finally {
+    st.saving = false;
+    if (st.again) {
+      st.again = false;
+      void runBotAutosave(st);
+    }
+  }
+}
+
+// Called before the modal's contents are replaced or cleared: saves any edit
+// still waiting on its timer, then refreshes the Pod list once if this modal
+// saved anything.
+function flushBotAutosaveOnTeardown() {
+  const st = botAutosave;
+  if (!st) return;
+  botAutosave = null;
+  void runBotAutosave(st).then(() => {
+    if (st.savedAny) void refreshPods();
+  });
+}
+
+async function saveBot(form) {
+  const podId = form.dataset.podId;
+  const botId = form.dataset.botId || "";
+  if (botId) {
+    // Existing bots autosave; submitting (Enter) just saves immediately.
+    if (botAutosave && botAutosave.form === form) await runBotAutosave(botAutosave);
+    return;
+  }
+  const body = collectBotBody(form);
   let created = null;
   try {
-    if (!botId && !body.name && body.display_name) {
+    if (!body.name && body.display_name) {
       body.name = slugifyPodInput(body.display_name);
     }
     if (!body.name) {
       toast("Name (slug) is required", "error");
       return;
     }
-    if (botId) {
-      await api(`/api/bots/${botId}`, { method: "PUT", body });
-      toast("Bot updated", "ok");
-    } else {
-      created = await api(`/api/pods/${podId}/bots`, { method: "POST", body });
-      if (state.closedPods.delete(podId)) persistClosedPods();
-      toast("Bot created", "ok");
-    }
+    created = await api(`/api/pods/${podId}/bots`, { method: "POST", body });
+    if (state.closedPods.delete(podId)) persistClosedPods();
+    toast("Bot created", "ok");
     closeModal();
     await refreshPods();
     if (created && created.id) selectBot(created.id);
@@ -18784,7 +18981,7 @@ function handleBotUpdated(ev) {
   if (!botId) return;
   const bot = findBot(botId);
   if (!bot) return;
-  for (const key of ["tts_enabled", "tts_voice", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq", "active_schedule_count", "archived"]) {
+  for (const key of ["tts_enabled", "tts_voice", "tts_style", "tts_style_prompt", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq", "active_schedule_count", "archived"]) {
     if (payload[key] !== undefined) bot[key] = payload[key];
   }
   renderSidebar();

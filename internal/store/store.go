@@ -237,6 +237,8 @@ func (s *SQLiteStore) migrate() error {
 		{"auth_bootstrap_tokens.max_total_memory_mb", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN max_total_memory_mb INTEGER NOT NULL DEFAULT 0`},
 		{"bots.tts_enabled", `ALTER TABLE bots ADD COLUMN tts_enabled INTEGER NOT NULL DEFAULT 0`},
 		{"bots.tts_voice", `ALTER TABLE bots ADD COLUMN tts_voice TEXT NOT NULL DEFAULT ''`},
+		{"bots.tts_style", `ALTER TABLE bots ADD COLUMN tts_style TEXT NOT NULL DEFAULT ''`},
+		{"bots.tts_style_prompt", `ALTER TABLE bots ADD COLUMN tts_style_prompt TEXT NOT NULL DEFAULT ''`},
 		{"bots.avatar_head", `ALTER TABLE bots ADD COLUMN avatar_head TEXT NOT NULL DEFAULT ''`},
 		{"bots.avatar_config", `ALTER TABLE bots ADD COLUMN avatar_config TEXT NOT NULL DEFAULT ''`},
 		{"bots.sort_order", `ALTER TABLE bots ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`},

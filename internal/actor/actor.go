@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/tone"
+	"github.com/EnigmaCurry/ratchet/internal/voicestyle"
 )
 
 // coreOperatingInstructions is the static Ratchet operating block that always
@@ -226,7 +228,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	// Live voice state across the whole turn (and per LLM iteration).
 	var allSpoken []string
 	toolKickoffSpoken := false
-	systemHasVoicePrompt := e.ttsConfigured(bot)
+	systemHasVoicePrompt := e.ttsConfigured(bot) && !voiceStyleFor(bot).ReadAloud
 	iter := -1
 
 	for {
@@ -242,6 +244,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		// tts_voice change is picked up cleanly.
 		bot = e.refreshBotTTSState(ctx, bot.ID, bot)
 		ttsActive := e.isBotTTSActive(pod, bot)
+		style := voiceStyleFor(bot)
 		iterSpoken := []string(nil)
 		currentVoice := e.ttsVoiceFor(bot)
 
@@ -251,7 +254,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 		msgs := chatMsgs
 		if ttsActive {
-			msgs = e.injectVoiceReminder(chatMsgs, iter, toolKickoffSpoken)
+			msgs = e.injectVoiceReminder(chatMsgs, style, iter, toolKickoffSpoken)
 		}
 		req := model.ChatRequest{
 			Priority:        priority,
@@ -270,12 +273,13 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		var contentSB, reasoningSB strings.Builder
 		var rawStreamed bool
 		var voiceFilter *voiceTagStreamFilter
+		var reader *voicestyle.ReadAloudChunker
 		var pendingVoice string
 		var iterSpokenEmitted bool
 		var iterEffectiveSpoken string
 
 		emitSpokenCue := func(spoken string) {
-			spoken = strings.TrimSpace(spoken)
+			spoken = style.Finalize(spoken)
 			if spoken == "" {
 				return
 			}
@@ -285,9 +289,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			if len(allSpoken) >= 3 || iterSpokenEmitted {
 				return
 			}
-			for _, prev := range allSpoken {
-				if isRedundantFollowupSpeech(prev, spoken) {
-					return
+			if style.Renderer != voicestyle.RendererChime {
+				for _, prev := range allSpoken {
+					if isRedundantFollowupSpeech(prev, spoken) {
+						return
+					}
 				}
 			}
 			phase := "opening"
@@ -319,14 +325,28 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			// crosses the short-plain boundary (e.g. heading, code fence, list,
 			// table, inline code, URL, path, or >320 runes) so TTS starts while
 			// the rest of a long/formatted reply streams.
-			if pendingVoice != "" && strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenText(contentSB.String()) {
+			if pendingVoice != "" && !style.FinalOnly && strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenTextMax(contentSB.String(), style.VerbatimRunes) {
 				cue := pendingVoice
 				pendingVoice = ""
 				emitSpokenCue(cue)
 			}
+			if reader != nil {
+				reader.Write(s)
+			}
 		}
-		if ttsActive || systemHasVoicePrompt {
-			voiceFilter = newVoiceTagStreamFilter(emitVisible, func(spoken string) {
+		if ttsActive && style.ReadAloud {
+			// Verbose style: the written reply itself is read aloud, paragraph
+			// by paragraph, as it streams — no <voice> cues, no summary.
+			reader = voicestyle.NewReadAloudChunker(func(chunk string) {
+				if e.isPodLocked(pod) || turnCtx.Err() != nil {
+					return
+				}
+				iterSpokenEmitted = true
+				e.emitTTSSpeak(ctx, pod, bot, chunk, currentVoice, "read", 0)
+			})
+		}
+		if systemHasVoicePrompt || (ttsActive && !style.ReadAloud) {
+			voiceFilter = newStyledVoiceTagStreamFilter(style, emitVisible, func(spoken string) {
 				iterSpoken = append(iterSpoken, spoken)
 				if !ttsActive || e.isPodLocked(pod) || turnCtx.Err() != nil {
 					return
@@ -338,7 +358,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				// turn out to be a short plain-spoken reply (such as a joke); if
 				// it does, we speak the visible reply verbatim at iteration end
 				// so chat log and spoken summary can never diverge.
-				if strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenText(contentSB.String()) {
+				// Final-only styles (chime) hold the cue until the iteration ends
+				// so nothing sounds on a tool kickoff.
+				if !style.FinalOnly && strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenTextMax(contentSB.String(), style.VerbatimRunes) {
 					emitSpokenCue(spoken)
 				} else {
 					pendingVoice = spoken
@@ -414,6 +436,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		} else if resp.Content == "" && contentSB.Len() > 0 {
 			resp.Content = contentSB.String()
 		}
+		if reader != nil {
+			if !rawStreamed && voiceFilter == nil {
+				reader.Write(resp.Content)
+			}
+			reader.Flush()
+		}
 		if resp.ReasoningContent == "" && reasoningSB.Len() > 0 {
 			resp.ReasoningContent = reasoningSB.String()
 		}
@@ -439,12 +467,14 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		if pendingVoice != "" {
 			cue := pendingVoice
 			pendingVoice = ""
-			if len(resp.ToolCalls) == 0 && isShortPlainSpokenText(resp.Content) {
+			if len(resp.ToolCalls) == 0 && isShortPlainSpokenTextMax(resp.Content, style.VerbatimRunes) {
 				if verbatim := cleanShortSpokenText(resp.Content); verbatim != "" {
 					cue = verbatim
 				}
 			}
-			emitSpokenCue(cue)
+			if !style.FinalOnly || len(resp.ToolCalls) == 0 {
+				emitSpokenCue(cue)
+			}
 		}
 		if resp.Content == "" && resp.ReasoningContent == "" && len(resp.ToolCalls) == 0 {
 			e.clearLiveStream(pod.ID, bot.ID)
@@ -497,12 +527,23 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if strings.TrimSpace(savedAsst.Content) != "" {
 					var spokenText, ttsVoice string
 					if bot.TTSEnabled {
-						if iterEffectiveSpoken != "" {
+						pushStyle := voiceStyleFor(bot)
+						switch {
+						case pushStyle.ReadAloud:
+							// Background playback gets the opening of the reply.
+							if chunks := voicestyle.ReadAloudChunks(savedAsst.Content); len(chunks) > 0 {
+								spokenText = chunks[0]
+							}
+						case iterEffectiveSpoken != "":
 							spokenText = iterEffectiveSpoken
-						} else if isShortPlainSpokenText(savedAsst.Content) {
+						case pushStyle.ExplicitOnly:
+							// Quiet style: the bot chose not to speak.
+						case pushStyle.Renderer == voicestyle.RendererChime:
+							spokenText = tone.ChimeOK
+						case isShortPlainSpokenTextMax(savedAsst.Content, pushStyle.VerbatimRunes):
 							spokenText = cleanShortSpokenText(savedAsst.Content)
-						} else {
-							spokenText = extractPlainFallbackSummary(savedAsst.Content)
+						default:
+							spokenText = pushStyle.Finalize(cleanVoiceTextFor(pushStyle, savedAsst.Content))
 						}
 						if spokenText != "" {
 							ttsVoice = e.ttsVoiceFor(bot)
@@ -835,8 +876,10 @@ func (e *Engine) BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot mod
 	// Live spoken voice cues: teach the model the inline <voice> two-beat
 	// pattern whenever TTS is configured on this bot.
 	if e.ttsConfigured(bot) {
-		b.WriteString(ttsSystemPromptSection)
-		b.WriteString("\n")
+		if section := voiceStyleFor(bot).SystemPromptSection(); section != "" {
+			b.WriteString(section)
+			b.WriteString("\n")
+		}
 	}
 
 	// Pod Roster (same-pod siblings, sorted by name).

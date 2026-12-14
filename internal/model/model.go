@@ -132,6 +132,7 @@ const (
 	AvatarHeadRatchet   = "ratchet"
 	AvatarHeadCyber     = "cyber"
 	AvatarHeadGoldeneye = "goldeneye"
+	AvatarHeadPaddle    = "paddle"
 )
 
 // RatchetColorThemes enumerates the canonical phosphor color themes for the
@@ -271,6 +272,8 @@ type Bot struct {
 	Temperature         float64           `json:"temperature"`
 	TTSEnabled          bool              `json:"tts_enabled"`
 	TTSVoice            string            `json:"tts_voice"`
+	TTSStyle            string            `json:"tts_style"`        // voice style ID ("" = default); see internal/voicestyle
+	TTSStylePrompt      string            `json:"tts_style_prompt"` // custom spoken-style prompt (used when TTSStyle is "prompt")
 	AvatarHead          string            `json:"avatar_head"`
 	AvatarConfig        string            `json:"avatar_config,omitempty"`
 	LatestReplySeq      int64             `json:"latest_reply_seq,omitempty"`

@@ -424,6 +424,8 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			Temperature:     bundle.Bot.Temperature,
 			TTSEnabled:      bundle.Bot.TTSEnabled,
 			TTSVoice:        bundle.Bot.TTSVoice,
+			TTSStyle:        bundle.Bot.TTSStyle,
+			TTSStylePrompt:  bundle.Bot.TTSStylePrompt,
 			AvatarHead:      bundle.Bot.AvatarHead,
 			AvatarConfig:    bundle.Bot.AvatarConfig,
 			ContextWindow:   bundle.Bot.ContextWindow,

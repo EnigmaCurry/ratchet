@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -12,15 +13,13 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/tone"
 	"github.com/EnigmaCurry/ratchet/internal/tts"
+	"github.com/EnigmaCurry/ratchet/internal/voicestyle"
 )
 
 // ttsSummaryCacheCap bounds the in-memory spoken-summary cache.
 const ttsSummaryCacheCap = 256
-
-// speechSummarySystemPrompt instructs the LLM to produce a brief, plain-spoken
-// voice summary of an assistant reply.
-const speechSummarySystemPrompt = "You write the brief spoken voice summary for an AI assistant, like a starship officer reporting an outcome aloud. Summarize the assistant's reply in 1 or 2 short, natural, first-person sentences (under 35 words total) stating ONLY the high-level answer, outcome, or status. Stay strictly faithful to the reply's exact content—never invent different facts, examples, or jokes. Plain everyday spoken words only: NO markdown, NO bullet points, NO code, NO file paths, NO URLs, NO tables, NO commit hashes, and NO surrounding quotes."
 
 var (
 	thinkBlockRe       = regexp.MustCompile(`(?s)<think>.*?</think>`)
@@ -127,10 +126,18 @@ func (s *Server) handleUpdateBotTTS(w http.ResponseWriter, r *http.Request) {
 			existing.TTSVoice = ""
 		}
 	}
+	if err := applyBotVoiceStyle(&existing, req.TTSStyle, req.TTSStylePrompt); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	updated, err := s.deps.Store.UpdateBot(r.Context(), existing)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if req.TTSStyle != nil || req.TTSStylePrompt != nil {
+		// Cached spoken summaries were written in the previous style.
+		s.purgeBotTTSSummaries(updated.ID)
 	}
 	s.applyBotLiveState(&updated)
 	if pod, perr := s.deps.Store.GetPod(r.Context(), updated.PodID); perr == nil && s.isPodLocked(pod) {
@@ -140,6 +147,63 @@ func (s *Server) handleUpdateBotTTS(w http.ResponseWriter, r *http.Request) {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// applyBotVoiceStyle validates and applies an optional voice-style change to
+// bot. A nil pointer leaves that field untouched. The custom prompt is kept
+// only for the "prompt" style.
+func applyBotVoiceStyle(bot *model.Bot, style, prompt *string) error {
+	if style != nil {
+		id, ok := voicestyle.Normalize(*style)
+		if !ok {
+			return fmt.Errorf("unknown voice style %q", strings.TrimSpace(*style))
+		}
+		bot.TTSStyle = id
+	}
+	if prompt != nil {
+		bot.TTSStylePrompt = voicestyle.NormalizePrompt(*prompt)
+	}
+	if bot.TTSStyle != voicestyle.Custom {
+		bot.TTSStylePrompt = ""
+	}
+	return nil
+}
+
+// ttsStyleInfos lists the selectable voice styles for the settings UI.
+func ttsStyleInfos() []model.TTSStyleInfo {
+	presets := voicestyle.Presets()
+	out := make([]model.TTSStyleInfo, 0, len(presets))
+	for _, p := range presets {
+		out = append(out, model.TTSStyleInfo{
+			ID: p.ID, Label: p.Label, Description: p.Description,
+			Prompt: p.Prompt, Editable: p.Editable, Renderer: p.Renderer,
+		})
+	}
+	return out
+}
+
+// streamTone answers a speech request addressed to a reserved tone voice
+// (Morse or chime) with locally synthesized PCM. It reports false, writing
+// nothing, when voice is an ordinary TTS voice.
+func (s *Server) streamTone(w http.ResponseWriter, voice, text string) bool {
+	if !tone.IsToneVoice(voice) {
+		return false
+	}
+	voice = strings.ToLower(strings.TrimSpace(voice))
+	spoken := text
+	if voice == tone.VoiceMorse {
+		spoken = tone.SanitizeMorse(text)
+	} else {
+		spoken = tone.ClassifyChime(text)
+	}
+	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice, summary: truncateHeaderSummary(spoken)}
+	if _, err := tone.Render(lw, voice, spoken); err != nil {
+		return true // client went away mid-stream
+	}
+	if !lw.wroteHeader {
+		lw.WriteHeader(http.StatusOK)
+	}
+	return true
 }
 
 func (s *Server) handleListTTSVoices(w http.ResponseWriter, r *http.Request) {
@@ -161,6 +225,7 @@ func (s *Server) handleListTTSVoices(w http.ResponseWriter, r *http.Request) {
 		Enabled:      enabled,
 		DefaultVoice: defVoice,
 		Voices:       voices,
+		Styles:       ttsStyleInfos(),
 	})
 }
 
@@ -297,10 +362,6 @@ func (lw *lazyPCMResponseWriter) Flush() {
 }
 
 func (s *Server) handleTTSSpeak(w http.ResponseWriter, r *http.Request) {
-	if s.deps.TTS == nil || !s.deps.TTS.Enabled() {
-		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL)")
-		return
-	}
 	var req model.SpeechRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -309,6 +370,14 @@ func (s *Server) handleTTSSpeak(w http.ResponseWriter, r *http.Request) {
 	req.Text = capRunes(strings.TrimSpace(req.Text), 1000)
 	if req.Text == "" {
 		writeError(w, http.StatusBadRequest, "text cannot be empty")
+		return
+	}
+	// Morse and chime cues are synthesized here, not by the TTS backend.
+	if s.streamTone(w, req.Voice, req.Text) {
+		return
+	}
+	if s.deps.TTS == nil || !s.deps.TTS.Enabled() {
+		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL)")
 		return
 	}
 	if !req.SkipPronunciations {
@@ -371,12 +440,13 @@ func (s *Server) handleListBotSpeech(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
-	if s.deps.TTS == nil || !s.deps.TTS.Enabled() {
-		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL)")
-		return
-	}
 	bot, pod, ok := s.requireUnlockedBot(w, r)
 	if !ok {
+		return
+	}
+	style := voicestyle.Resolve(bot.TTSStyle, bot.TTSStylePrompt)
+	if style.Renderer == voicestyle.RendererTTS && (s.deps.TTS == nil || !s.deps.TTS.Enabled()) {
+		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL)")
 		return
 	}
 	seq, err := strconv.ParseInt(r.PathValue("seq"), 10, 64)
@@ -405,14 +475,32 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	summary, err := s.summarizeMessageForSpeech(r.Context(), pod, bot, msg)
-	if err != nil {
-		s.writeStoreError(w, err)
+	// The verbose style reads the message itself; every other style speaks a
+	// summary written in that style.
+	var chunks []string
+	if style.ReadAloud {
+		chunks = voicestyle.ReadAloudChunks(thinkBlockRe.ReplaceAllString(msg.Content, " "))
+	} else {
+		summary, err := s.summarizeMessageForSpeech(r.Context(), pod, bot, style, msg)
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		chunks = []string{summary}
+	}
+	if len(chunks) == 0 {
+		writeError(w, http.StatusBadRequest, "message has nothing to speak")
+		return
+	}
+	caption := truncateHeaderSummary(strings.Join(chunks, " "))
+
+	if style.Renderer != voicestyle.RendererTTS {
+		s.streamTone(w, style.Voice(""), chunks[0])
 		return
 	}
 
 	voice := strings.TrimSpace(req.Voice)
-	if voice == "" {
+	if voice == "" || tone.IsToneVoice(voice) {
 		voice = strings.TrimSpace(bot.TTSVoice)
 	}
 	if voice == "" {
@@ -423,21 +511,25 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rules := s.resolveTTSPronunciations(r.Context(), s.deps.UserFromContext(r.Context()))
-	spokenText := capRunes(strings.TrimSpace(tts.ApplyPronunciations(summary, rules)), 1000)
-	if spokenText == "" {
-		spokenText = summary
-	}
-
-	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice, summary: truncateHeaderSummary(summary)}
-	if err := s.deps.TTS.StreamSpeech(r.Context(), model.SpeechRequest{Text: spokenText, Voice: voice, Format: "pcm"}, lw); err != nil {
-		if !lw.wroteHeader {
-			if s.deps.Logs != nil {
-				s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "tts", Message: "TTS synthesis failed", Details: err.Error()})
+	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice, summary: caption}
+	// Chunks are synthesized one after another into the same PCM stream.
+	for _, chunk := range chunks {
+		spokenText := capRunes(strings.TrimSpace(tts.ApplyPronunciations(chunk, rules)), 1000)
+		if spokenText == "" {
+			spokenText = chunk
+		}
+		if err := s.deps.TTS.StreamSpeech(r.Context(), model.SpeechRequest{Text: spokenText, Voice: voice, Format: "pcm"}, lw); err != nil {
+			if !lw.wroteHeader {
+				if s.deps.Logs != nil {
+					s.deps.Logs.Record(model.LogEntry{Level: "error", Source: "tts", Message: "TTS synthesis failed", Details: err.Error()})
+				}
+				writeError(w, ttsErrorStatus(err), err.Error())
 			}
-			writeError(w, ttsErrorStatus(err), err.Error())
 			return
 		}
-		return
+		if s.isPodLocked(pod) {
+			return
+		}
 	}
 	if !lw.wroteHeader {
 		lw.WriteHeader(http.StatusOK)
@@ -459,7 +551,12 @@ func ttsErrorStatus(err error) int {
 
 // --- spoken summary generation ---------------------------------------------
 
-func (s *Server) summarizeMessageForSpeech(ctx context.Context, pod model.Pod, bot model.Bot, msg model.Message) (string, error) {
+func (s *Server) summarizeMessageForSpeech(ctx context.Context, pod model.Pod, bot model.Bot, style voicestyle.Style, msg model.Message) (string, error) {
+	// The quiet style only decides when the bot speaks unprompted; an explicit
+	// request to hear a message gets the default summary.
+	if style.ExplicitOnly {
+		style = voicestyle.Resolve(voicestyle.Default, "")
+	}
 	key := bot.ID + ":" + strconv.FormatInt(msg.Seq, 10)
 
 	// Consult the RAM cache only while the pod is unlocked.
@@ -470,7 +567,7 @@ func (s *Server) summarizeMessageForSpeech(ctx context.Context, pod model.Pod, b
 	}
 
 	// Fast path: already-concise plain spoken text needs no LLM round-trip.
-	if isAlreadyConciseSpokenText(msg.Content) {
+	if isAlreadyConciseSpokenTextMax(msg.Content, style.VerbatimRunes) {
 		if cleaned := cleanConciseSpokenText(msg.Content); cleaned != "" {
 			return cleaned, nil
 		}
@@ -487,18 +584,21 @@ func (s *Server) summarizeMessageForSpeech(ctx context.Context, pod model.Pod, b
 			MaxTokens:       1024,
 			Tools:           nil,
 			Messages: []model.ChatMessage{
-				{Role: "system", Content: speechSummarySystemPrompt},
+				{Role: "system", Content: style.SummarizerSystemPrompt()},
 				{Role: "user", Content: "Assistant reply to summarize aloud:\n\n" + condensed},
 			},
 		}, func(model.StreamDelta) {})
 		cancel()
 		if lerr == nil {
-			summary = cleanSpokenSummary(resp.Content)
+			summary = cleanSpokenSummaryLimits(resp.Content, style.MaxSentences, style.MaxRunes)
 		}
 	}
 
 	if summary == "" {
-		summary = extractFallbackSpokenSummary(msg.Content)
+		summary = extractFallbackSpokenSummary(msg.Content, style.MaxSentences, style.MaxRunes)
+	}
+	if finalized := style.Finalize(summary); finalized != "" {
+		summary = finalized
 	}
 
 	// Re-verify the pod is still unlocked; if it locked mid-flight, do not
@@ -514,8 +614,14 @@ func (s *Server) summarizeMessageForSpeech(ctx context.Context, pod model.Pod, b
 // isAlreadyConciseSpokenText reports whether text is already short, plain prose
 // that can be spoken verbatim without an LLM summarization pass.
 func isAlreadyConciseSpokenText(text string) bool {
+	return isAlreadyConciseSpokenTextMax(text, 320)
+}
+
+// isAlreadyConciseSpokenTextMax is isAlreadyConciseSpokenText with a voice
+// style's verbatim threshold (0 = never verbatim).
+func isAlreadyConciseSpokenTextMax(text string, maxRunes int) bool {
 	text = strings.TrimSpace(thinkBlockRe.ReplaceAllString(text, " "))
-	if text == "" || len([]rune(text)) > 320 {
+	if maxRunes <= 0 || text == "" || len([]rune(text)) > maxRunes {
 		return false
 	}
 	if strings.Contains(text, "```") || strings.Contains(text, "~~~") || strings.Contains(text, "|") || strings.Contains(text, "`") || strings.Contains(text, "](") {
@@ -565,6 +671,15 @@ func cleanConciseSpokenText(raw string) string {
 // URLs and file paths, then collapses whitespace and caps to 2 sentences / 320
 // characters.
 func cleanSpokenSummary(raw string) string {
+	return cleanSpokenSummaryLimits(raw, 2, 320)
+}
+
+// cleanSpokenSummaryLimits is cleanSpokenSummary with a voice style's budget
+// (maxSentences 0 = no sentence cap; maxRunes 0 = 320).
+func cleanSpokenSummaryLimits(raw string, maxSentences, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = 320
+	}
 	s := thinkBlockRe.ReplaceAllString(raw, " ")
 	s = mdLinkRe.ReplaceAllString(s, "$1")
 	s = urlRe.ReplaceAllString(s, " ")
@@ -602,8 +717,10 @@ func cleanSpokenSummary(raw string) string {
 	s = strings.ReplaceAll(s, "*", "")
 
 	s = strings.Join(strings.Fields(s), " ")
-	s = capSentences(s, 2)
-	return capRunes(s, 320)
+	if maxSentences > 0 {
+		s = capSentences(s, maxSentences)
+	}
+	return capRunes(s, maxRunes)
 }
 
 // condenseForSpeechPrompt reduces a large reply into the head + tail needed for
@@ -663,7 +780,7 @@ func collapseTablesToMarker(s string) string {
 
 // extractFallbackSpokenSummary deterministically turns a reply into 1-2 spoken
 // sentences without an LLM.
-func extractFallbackSpokenSummary(content string) string {
+func extractFallbackSpokenSummary(content string, maxSentences, maxRunes int) string {
 	s := stripFencedBlocksToMarker(content)
 	s = collapseTablesToMarker(s)
 	s = strings.ReplaceAll(s, "[code block]", " ")
@@ -686,7 +803,7 @@ func extractFallbackSpokenSummary(content string) string {
 		}
 		prose = append(prose, trimmed)
 	}
-	joined := cleanSpokenSummary(strings.Join(prose, " "))
+	joined := cleanSpokenSummaryLimits(strings.Join(prose, " "), maxSentences, maxRunes)
 	if joined == "" {
 		return "I finished the response."
 	}
