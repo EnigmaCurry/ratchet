@@ -3008,6 +3008,14 @@ func TestEncryptedPodMountUsesRootAndForceOwner1000(t *testing.T) {
 	if !strings.Contains(mountExec.Cmd[2], "-force_owner 1000:1000") {
 		t.Errorf("mount script missing -force_owner 1000:1000: %q", mountExec.Cmd[2])
 	}
+	// gocryptfs creates ciphertext with the caller's credentials, so the
+	// ciphertext dir must belong to the sandbox user, before the mount.
+	script := mountExec.Cmd[2]
+	chownAt := strings.Index(script, "chown -h 1000:1000 /var/lib/ratchet-cipher")
+	mountAt := strings.Index(script, "gocryptfs -q -allow_other")
+	if chownAt < 0 || mountAt < 0 || chownAt > mountAt {
+		t.Errorf("mount script must chown /var/lib/ratchet-cipher to 1000:1000 before mounting: %q", script)
+	}
 
 	// A bot/file exec after the mount must be unprivileged.
 	if err := m.WriteFile(ctx, pod, "/workspace/x.txt", "hi"); err != nil {

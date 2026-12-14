@@ -502,6 +502,15 @@ fi
 if [ ! -f /var/lib/ratchet-cipher/gocryptfs.conf ]; then
   printf '%s\n' "$key" | gocryptfs -init -q -scryptn 10 -passfile /dev/stdin /var/lib/ratchet-cipher
 fi
+# gocryptfs (running as root with -allow_other) creates ciphertext files with
+# the calling user's credentials, so the unprivileged 1000:1000 sandbox user
+# must own the ciphertext directory or every create in /workspace fails with
+# EACCES. -force_owner only changes what stat() shows. Fix a root-owned volume
+# once (fresh, or created before this fix); later boots skip it in one stat.
+if [ "$(stat -c '%u:%g' /var/lib/ratchet-cipher)" != "1000:1000" ]; then
+  chown -hR --from=0:0 1000:1000 /var/lib/ratchet-cipher
+  chown -h 1000:1000 /var/lib/ratchet-cipher
+fi
 printf '%s\n' "$key" | gocryptfs -q -allow_other -force_owner 1000:1000 -noprealloc -passfile /dev/stdin /var/lib/ratchet-cipher /workspace
 `
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
@@ -607,8 +616,8 @@ func sortedEnv(m map[string]string) []string {
 // relabels a legacy root-owned /workspace volume to the unprivileged 1000:1000
 // user and records a sentinel so every later boot short-circuits in two stat
 // syscalls. `chown -hR --from=0:0` never follows symlinks out of /workspace and
-// only touches root-owned inodes. It is never run for encrypted Pods: gocryptfs
-// already presents the whole mount as 1000:1000 via -force_owner.
+// only touches root-owned inodes. It is never run for encrypted Pods: their
+// mount script gives the ciphertext directory to 1000:1000 instead.
 const ownershipScript = `set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
