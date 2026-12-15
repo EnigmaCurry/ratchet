@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -17,29 +16,6 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
-
-// fakeStdinDeframer strips the 8-byte stream headers the client puts on exec
-// stdin, yielding the payload.
-type fakeStdinDeframer struct {
-	r       io.Reader
-	pending int
-}
-
-func (d *fakeStdinDeframer) Read(p []byte) (int, error) {
-	for d.pending == 0 {
-		var hdr [8]byte
-		if _, err := io.ReadFull(d.r, hdr[:]); err != nil {
-			return 0, err
-		}
-		d.pending = int(binary.BigEndian.Uint32(hdr[4:8]))
-	}
-	if len(p) > d.pending {
-		p = p[:d.pending]
-	}
-	n, err := d.r.Read(p)
-	d.pending -= n
-	return n, err
-}
 
 // fakeStdoutFramer frames each write as a stdout (stream 1) frame and flushes.
 type fakeStdoutFramer struct {
@@ -108,6 +84,9 @@ func TestDialPodPortRelaysBothWays(t *testing.T) {
 		if _, err := io.ReadFull(conn, got); err != nil {
 			t.Fatalf("read reply to %q: %v", msg, err)
 		}
+		// The relay sees stdin exactly as the daemon received it, so this
+		// also fails if the tunnel ever frames its writes: the 8-byte stream
+		// header would come back ahead of the payload.
 		if string(got) != strings.ToUpper(msg) {
 			t.Fatalf("reply = %q, want %q", got, strings.ToUpper(msg))
 		}

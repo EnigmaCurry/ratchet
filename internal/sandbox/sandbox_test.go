@@ -95,7 +95,8 @@ type fakeDocker struct {
 	commandHandler func(slug, command string) (output string, exitCode int, duration time.Duration)
 
 	// streamHandler, when set, serves an attached exec interactively instead of
-	// the read-all-stdin-then-run path. It gets the de-framed stdin and a writer
+	// the read-all-stdin-then-run path. It gets stdin exactly as the client sent
+	// it (a real daemon passes those bytes to the process unchanged) and a writer
 	// that frames stdout, and returns false to decline the exec.
 	streamHandler func(cfg ExecConfig, stdin io.Reader, stdout io.Writer) bool
 
@@ -575,7 +576,7 @@ func (f *fakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request, id 
 	f.mu.Lock()
 	streamHandler := f.streamHandler
 	f.mu.Unlock()
-	if streamHandler != nil && streamHandler(ex.cfg, &fakeStdinDeframer{r: bufrw}, &fakeStdoutFramer{w: bufrw}) {
+	if streamHandler != nil && streamHandler(ex.cfg, bufrw, &fakeStdoutFramer{w: bufrw}) {
 		f.mu.Lock()
 		ex.running = false
 		f.mu.Unlock()

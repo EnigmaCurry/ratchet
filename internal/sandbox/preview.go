@@ -134,7 +134,12 @@ func (m *SandboxManager) DialPodPort(ctx context.Context, pod model.Pod, port in
 	if containerID == "" {
 		return nil, ErrPodNotRunning
 	}
+	return m.dialContainerPort(ctx, containerID, podKey(pod), port)
+}
 
+// dialContainerPort starts the relay exec in containerID and waits for it to
+// report whether it connected to the port.
+func (m *SandboxManager) dialContainerPort(ctx context.Context, containerID, name string, port int) (net.Conn, error) {
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
 		AttachStdin:  true,
 		AttachStdout: true,
@@ -170,7 +175,7 @@ func (m *SandboxManager) DialPodPort(ctx context.Context, pod model.Pod, port in
 	}
 	switch status {
 	case podPortStatusOK:
-		return &podPortConn{stream: stream, podKey: podKey(pod), port: port}, nil
+		return &podPortConn{stream: stream, podKey: name, port: port}, nil
 	case podPortStatusRefused:
 		_ = stream.Close()
 		return nil, ErrPodPortRefused
@@ -219,9 +224,16 @@ type podPortConn struct {
 	port   int
 }
 
-func (c *podPortConn) Read(p []byte) (int, error)  { return c.stream.Stdout().Read(p) }
-func (c *podPortConn) Write(p []byte) (int, error) { return c.stream.Stdin().Write(p) }
-func (c *podPortConn) Close() error                { return c.stream.Close() }
+func (c *podPortConn) Read(p []byte) (int, error) { return c.stream.Stdout().Read(p) }
+func (c *podPortConn) Close() error               { return c.stream.Close() }
+
+// Write sends p to the relay's stdin as raw bytes on the hijacked connection.
+// It deliberately does not use execStream.Stdin(): that writer prefixes every
+// write with an 8-byte stream header, but Docker and Podman only frame the
+// attach stream from daemon to client and pass client bytes to the process
+// unchanged. Measured against both (TestDialContainerPortLive), a framed
+// request line reaches the Pod's server with the header in front of it.
+func (c *podPortConn) Write(p []byte) (int, error) { return c.stream.conn.Write(p) }
 
 func (c *podPortConn) LocalAddr() net.Addr { return podPortAddr("ratchet") }
 func (c *podPortConn) RemoteAddr() net.Addr {
