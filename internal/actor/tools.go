@@ -235,9 +235,10 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 				"query":     strProp("Case-insensitive substring filter (optional)."),
 				"limit":     intProp("Maximum messages to return (default 20)."),
 			})),
-			toolDef("complete_task", "Complete this task with a summary. TERMINAL: no further tool calls run this turn. Record durable facts for the parent in facts (MEMORY.md is read-only for tasks).", objSchema(map[string]any{
-				"summary": strProp("Concise summary of what the task accomplished."),
-				"facts":   strProp("Optional durable facts to record for the parent."),
+			toolDef("complete_task", "Complete this task and return its deliverable to the parent bot. TERMINAL: no further tool calls run this turn. Record durable facts for the parent in facts (MEMORY.md is read-only for tasks).", objSchema(map[string]any{
+				"summary": strProp("Concise one-line summary of what the task accomplished (shown on timeline cards)."),
+				"output":  strProp("The full deliverable / answer / produced content to hand back to the parent bot (e.g. the story, report, findings, code, or file paths). The parent bot only sees what is returned here — include the complete result, not just a summary."),
+				"facts":   strProp("Optional durable facts for the parent to consider recording in MEMORY.md."),
 			}, "summary")),
 		)
 	} else if e.EnableStartTask {

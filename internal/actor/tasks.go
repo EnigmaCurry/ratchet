@@ -18,6 +18,14 @@ const (
 	taskSnapshotMsgChars     = 600
 )
 
+// complete_task output capture bounds: an auto-captured assistant deliverable is
+// capped tighter than an explicit output so an unverified stream never balloons
+// the parent's wake-up prompt.
+const (
+	maxAutoOutputChars     = 12000
+	maxExplicitOutputChars = 24000
+)
+
 // jobReassigner is the optional SandboxManager capability the Engine uses to
 // hand a task's still-running background jobs over to its parent on close.
 type jobReassigner interface {
@@ -72,6 +80,27 @@ func displayTaskTitle(t model.Bot) string {
 		return s
 	}
 	return t.Name
+}
+
+// stripVoiceTags removes inline <voice>...</voice> spoken cues from assistant
+// text so an auto-captured task deliverable is the visible content, not a TTS
+// cue. It preserves all visible Markdown and newlines.
+func stripVoiceTags(s string) string {
+	var sb strings.Builder
+	f := newVoiceTagStreamFilter(func(visible string) { sb.WriteString(visible) }, func(string) {})
+	f.Write(s)
+	f.Flush()
+	return strings.TrimSpace(sb.String())
+}
+
+// boundOutput caps a task deliverable to maxChars runes, appending a clear
+// read_task pointer when truncation occurs.
+func boundOutput(output string, maxChars int, taskID string) string {
+	runes := []rune(output)
+	if len(runes) <= maxChars {
+		return output
+	}
+	return string(runes[:maxChars]) + fmt.Sprintf("\n\n[Task output truncated to %d characters — call read_task(task_id=%q) for the full result.]", maxChars, taskID)
 }
 
 // scheduleIDs extracts the IDs of cancelled schedules for task_event reporting.
@@ -137,7 +166,7 @@ func (e *Engine) taskSystemSection(ctx context.Context, bot model.Bot) string {
 	b.WriteString("Parent: " + parentName + "\n")
 	b.WriteString("Task rules:\n")
 	b.WriteString("- MEMORY.md is read-only for tasks: you cannot call memory_update. Record durable facts for the parent by passing them in complete_task's facts field.\n")
-	b.WriteString("- When the task is done, call complete_task with a concise summary (and optional facts). complete_task ends this turn and stops any further tool calls.\n")
+	b.WriteString("- When the task is done, call complete_task with the complete deliverable in the output field (plus a concise summary and optional facts). The parent bot only sees what you pass in output — never rely on it re-reading your transcript. complete_task ends this turn and stops any further tool calls.\n")
 	return b.String()
 }
 
@@ -514,7 +543,31 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	if summary == "" {
 		return "", fmt.Errorf("summary is required")
 	}
+	output := strings.TrimSpace(strArg(args, "output"))
 	facts := strings.TrimSpace(strArg(args, "facts"))
+
+	// Automatic fallback capture: when the task did not pass an explicit
+	// output, surface its deliverable from the same step's assistant text (or,
+	// failing that, the most recent non-empty assistant message) so the parent
+	// receives the actual work instead of only a summary.
+	if output == "" {
+		if t := strings.TrimSpace(stripVoiceTags(tc.assistantText)); t != "" {
+			output = t
+		} else if msgs, err := e.deps.Store.ListMessagesAfterSeq(tc.ctx, tc.bot.ID, 0); err == nil {
+			for i := len(msgs) - 1; i >= 0; i-- {
+				if msgs[i].Role != "assistant" {
+					continue
+				}
+				if t := strings.TrimSpace(stripVoiceTags(msgs[i].Content)); t != "" {
+					output = t
+					break
+				}
+			}
+		}
+		output = boundOutput(output, maxAutoOutputChars, tc.bot.ID)
+	} else {
+		output = boundOutput(output, maxExplicitOutputChars, tc.bot.ID)
+	}
 
 	fresh, err := e.deps.Store.GetBot(tc.ctx, tc.bot.ID)
 	if err != nil {
@@ -535,8 +588,11 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	}
 
 	result := summary
+	if output != "" {
+		result += "\n\n" + output
+	}
 	if facts != "" {
-		result = summary + "\n\n" + facts
+		result += "\n\n" + facts
 	}
 	if _, err := e.deps.Store.CloseTask(tc.ctx, tc.bot.ID, result); err != nil {
 		return "", err
@@ -547,6 +603,7 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 		TaskID:          tc.bot.ID,
 		TaskTitle:       displayTaskTitle(tc.bot),
 		Summary:         summary,
+		Output:          output,
 		Facts:           facts,
 		CancelledTimers: scheduleIDs(cancelled),
 		HandedOverProcs: procIDs,

@@ -505,6 +505,7 @@ type TaskEventPayload struct {
 	TaskTitle       string   `json:"task_title,omitempty"`
 	Action          string   `json:"action"` // started | completed | closed | reopened | titled
 	Summary         string   `json:"summary,omitempty"`
+	Output          string   `json:"output,omitempty"`
 	Facts           string   `json:"facts,omitempty"`
 	CancelledTimers []string `json:"cancelled_timers,omitempty"`
 	HandedOverProcs []string `json:"handed_over_procs,omitempty"`
@@ -532,8 +533,14 @@ func (p TaskEventPayload) FormatForPrompt() string {
 	if s := strings.TrimSpace(p.Summary); s != "" {
 		fmt.Fprintf(&b, " %s", s)
 	}
+	if o := strings.TrimSpace(p.Output); o != "" {
+		fmt.Fprintf(&b, "\nTask output:\n%s", o)
+	}
 	if f := strings.TrimSpace(p.Facts); f != "" {
-		fmt.Fprintf(&b, " Facts: %s", f)
+		fmt.Fprintf(&b, "\nFacts: %s", f)
+	}
+	if action == TaskActionCompleted {
+		fmt.Fprintf(&b, "\n[This task just completed. Present or build on the task's actual returned output above — never invent, discard, or rewrite the task's work. If the output above looks truncated or you need the full transcript, call read_task(task_id=%q).]", p.TaskID)
 	}
 	return b.String()
 }

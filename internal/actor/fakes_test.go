@@ -1670,6 +1670,8 @@ func (f *fakeCompactor) BuildPromptMessages(systemPrefix string, cp *model.Check
 		if m.EventType == model.EventBotMessage {
 			crossPod := m.SenderPodID != "" && m.PodID != "" && m.SenderPodID != m.PodID
 			content = model.FormatBotMessagePrompt(m.Sender, m.SenderPodSlug, crossPod, content)
+		} else if m.EventType == model.EventTaskEvent {
+			content = model.FormatTaskEventContent(m.Content)
 		}
 		out = append(out, model.ChatMessage{Role: m.Role, Content: content, ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID})
 	}

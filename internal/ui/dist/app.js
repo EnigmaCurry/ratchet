@@ -5233,6 +5233,7 @@ function renderTaskBottomSummaryCard(bot, thread) {
   let html = `<div class="task-completion-card">`;
   html += `<div class="task-completion-head"><span class="task-event-badge ${badgeCls}">${badgeLabel}</span><span class="task-completion-title">${esc(taskTitle(bot))}</span></div>`;
   if (summary) html += `<div class="task-completion-summary">${renderCompactText(summary)}</div>`;
+  if (payload && payload.output) html += `<details class="task-completion-output"><summary>Task output</summary><div class="task-completion-output-body">${renderCompactText(payload.output)}</div></details>`;
   if (payload && payload.facts) html += `<div class="task-event-facts"><span class="task-event-facts-label">Facts</span>${renderCompactText(payload.facts)}</div>`;
   html += renderTaskEventMetaRows(payload || {});
   html += `<div class="task-completion-actions"><button type="button" class="btn small" data-action="task-reopen" data-task-id="${escAttr(bot.id)}">↻ Reopen</button></div>`;

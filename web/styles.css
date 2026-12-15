@@ -5846,6 +5846,27 @@ body.ws-narrow .ws-close-wide { display: none; }
 .task-completion-head { display: flex; align-items: center; gap: 8px; }
 .task-completion-title { font-weight: 700; color: var(--text); font-size: 13px; }
 .task-completion-summary { margin-top: 6px; font-size: 13px; color: var(--text); line-height: 1.45; overflow-wrap: anywhere; }
+.task-completion-output { margin-top: 8px; }
+.task-completion-output summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  color: var(--accent, #4f9cf9);
+}
+.task-completion-output-body {
+  margin-top: 6px;
+  padding: 8px 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  max-height: 420px;
+  overflow-y: auto;
+}
 .task-completion-actions { margin-top: 8px; }
 
 /* Task-owned schedule rows. */

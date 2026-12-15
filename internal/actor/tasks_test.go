@@ -493,6 +493,192 @@ func TestCompleteTaskDoubleCompleteGuardAndNotATask(t *testing.T) {
 	}
 }
 
+// parentWakeupPromptContains reports whether any LLM request for modelName
+// carries want in one of its prompt messages (the parent's wake-up turn, which
+// shares the parent's model with the task's own turn).
+func parentWakeupPromptContains(env *testEnv, t *testing.T, modelName, want string) bool {
+	t.Helper()
+	reqs := env.llm.requestsFor(modelName)
+	for _, r := range reqs {
+		for _, m := range r.Messages {
+			if strings.Contains(m.Content, want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestCompleteTaskExplicitOutputIntoParentWakeup(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	task := env.addTask("task-1", parent.ID, "tell the story")
+
+	env.llm.byModel[parent.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("complete_task", `{"summary":"story shipped","output":"Once upon a time, Winnie the Pooh sat down for honey.","facts":"delivered the Morse story"}`)}},
+		{Content: "noted"},
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, task.ID, "ryan", "write it"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		tk, _ := env.store.GetBot(ctx, task.ID)
+		return tk.TaskStatus == model.TaskStatusClosed
+	}, "task closed")
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "parent acknowledgment turn")
+
+	// The parent's wake-up prompt must carry the full deliverable, not just the summary.
+	if !parentWakeupPromptContains(env, t, parent.Model, "Once upon a time, Winnie the Pooh sat down for honey.") {
+		t.Errorf("parent wake-up prompt missing full task output; requests=%+v", env.llm.requestsFor(parent.Model))
+	}
+	// task_result also retains the output for read_task / list_tasks.
+	closed, _ := env.store.GetBot(ctx, task.ID)
+	if !strings.Contains(closed.TaskResult, "Once upon a time, Winnie the Pooh sat down for honey.") {
+		t.Errorf("task_result missing output: %q", closed.TaskResult)
+	}
+}
+
+func TestCompleteTaskAutoFallbackCapturesDeliverable(t *testing.T) {
+	t.Run("same-turn assistant text", func(t *testing.T) {
+		env, ctx := newTestEnv(t)
+		pod := env.addPod("pod-1", "pod1")
+		parent := env.addBot("bot-parent", pod.ID, "parent")
+		task := env.addTask("task-1", parent.ID, "write the story")
+
+		// The model writes the deliverable as visible text in the SAME step it
+		// calls complete_task (with no explicit output).
+		env.llm.byModel[parent.Model] = []model.ChatResponse{
+			{ToolCalls: []model.ToolCall{toolCall("complete_task", `{"summary":"done"}`)}, Content: "Once upon a time, the same-turn story."},
+			{Content: "noted"},
+		}
+
+		if _, err := env.engine.SendUserMessage(ctx, task.ID, "ryan", "write it"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, func() bool {
+			tk, _ := env.store.GetBot(ctx, task.ID)
+			return tk.TaskStatus == model.TaskStatusClosed
+		}, "task closed")
+		waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "parent acknowledgment turn")
+
+		if !parentWakeupPromptContains(env, t, parent.Model, "Once upon a time, the same-turn story.") {
+			t.Errorf("same-turn fallback did not deliver assistant text to parent; requests=%+v", env.llm.requestsFor(parent.Model))
+		}
+	})
+
+	t.Run("previous-turn assistant message", func(t *testing.T) {
+		env, ctx := newTestEnv(t)
+		pod := env.addPod("pod-1", "pod1")
+		parent := env.addBot("bot-parent", pod.ID, "parent")
+		task := env.addTask("task-1", parent.ID, "write the story")
+
+		// The deliverable was already written in a prior assistant turn.
+		env.store.AppendMessage(ctx, model.Message{BotID: task.ID, PodID: pod.ID, Role: "assistant", EventType: model.EventAssistant, Content: "Once upon a time, the previous-turn story."})
+
+		env.llm.byModel[parent.Model] = []model.ChatResponse{
+			{ToolCalls: []model.ToolCall{toolCall("complete_task", `{"summary":"done"}`)}},
+			{Content: "noted"},
+		}
+
+		if _, err := env.engine.SendUserMessage(ctx, task.ID, "ryan", "finish"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, func() bool {
+			tk, _ := env.store.GetBot(ctx, task.ID)
+			return tk.TaskStatus == model.TaskStatusClosed
+		}, "task closed")
+		waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "parent acknowledgment turn")
+
+		if !parentWakeupPromptContains(env, t, parent.Model, "Once upon a time, the previous-turn story.") {
+			t.Errorf("previous-turn fallback did not deliver prior assistant message to parent; requests=%+v", env.llm.requestsFor(parent.Model))
+		}
+	})
+}
+
+func TestTaskEventMidTurnInjectionFormatsOutput(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+
+	// The parent starts a turn whose first iteration runs a blocking bash tool;
+	// the task_event arrives mid-turn (after the initial prompt is built) and
+	// must be injected as a readable prompt line, not raw JSON.
+	env.sandbox.releaseBash = make(chan struct{})
+	env.llm.byModel[parent.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo hi"}`)}},
+		{Content: "acknowledged"},
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, parent.ID, "ryan", "go"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 1 }, "parent first iteration started")
+
+	rawTaskEvent := `{"task_id":"task-1","task_title":"Tell story","action":"completed","summary":"done","output":"Once upon a time, the injected story."}`
+	teMsg, _ := env.store.AppendMessage(ctx, model.Message{BotID: parent.ID, PodID: pod.ID, Role: "user", EventType: model.EventTaskEvent, Sender: "task:task-1", ChainID: "chain-te", HopCount: 1, Content: rawTaskEvent})
+	tePayload, _ := json.Marshal(inboxPayload{Content: teMsg.Content, Sender: teMsg.Sender, AlreadyAppended: true})
+	env.store.EnqueueMailbox(ctx, model.MailboxEvent{BotID: parent.ID, PodID: pod.ID, EventType: model.EventTaskEvent, Payload: tePayload, ChainID: "chain-te", HopCount: 1, Status: model.MailboxPending, CreatedAt: time.Now().UTC()})
+
+	close(env.sandbox.releaseBash)
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "parent injected task_event mid-turn")
+
+	reqs := env.llm.requestsFor(parent.Model)
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(reqs))
+	}
+	foundOutput := false
+	for _, m := range reqs[1].Messages {
+		if strings.Contains(m.Content, "Once upon a time, the injected story.") {
+			foundOutput = true
+		}
+		if strings.Contains(m.Content, `"task_id"`) {
+			t.Errorf("mid-turn injection leaked raw JSON task_event: %q", m.Content)
+		}
+	}
+	if !foundOutput {
+		t.Errorf("mid-turn injection missing task output; messages=%+v", reqs[1].Messages)
+	}
+}
+
+func TestCompleteTaskOutputTruncationIncludesReadTaskHint(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	task := env.addTask("task-1", parent.ID, "do a thing")
+	eff := env.engine.effectiveBot(ctx, task)
+
+	big := strings.Repeat("a", 25000)
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: eff, chainID: "c", hop: 0}
+	if _, err := env.engine.toolCompleteTask(tc, map[string]any{"summary": "big output", "output": big}); err != nil {
+		t.Fatal(err)
+	}
+
+	evs := taskEvents(env, parent.ID)
+	var completed *model.TaskEventPayload
+	for i := range evs {
+		if evs[i].Action == model.TaskActionCompleted {
+			completed = &evs[i]
+		}
+	}
+	if completed == nil {
+		t.Fatalf("missing completed task_event on parent: %+v", evs)
+	}
+	if !strings.HasPrefix(completed.Output, strings.Repeat("a", maxExplicitOutputChars)) {
+		t.Errorf("explicit output not truncated to %d chars (len=%d)", maxExplicitOutputChars, len(completed.Output))
+	}
+	if !strings.Contains(completed.Output, `read_task(task_id="task-1")`) {
+		t.Errorf("truncated output missing read_task hint: %q", completed.Output[maxExplicitOutputChars:])
+	}
+
+	// task_result also retains the truncated output + hint.
+	closed, _ := env.store.GetBot(ctx, task.ID)
+	if !strings.Contains(closed.TaskResult, `read_task(task_id="task-1")`) {
+		t.Errorf("task_result missing read_task hint: %q", closed.TaskResult)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // send_bot_message routing + task stamping.
 // ---------------------------------------------------------------------------
