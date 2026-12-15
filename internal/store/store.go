@@ -263,6 +263,7 @@ func (s *SQLiteStore) migrate() error {
 		{"push_devices.last_event_id", `ALTER TABLE push_devices ADD COLUMN last_event_id TEXT NOT NULL DEFAULT ''`},
 		{"push_devices.last_event_at", `ALTER TABLE push_devices ADD COLUMN last_event_at TEXT`},
 		{"push_devices.last_payload_json", `ALTER TABLE push_devices ADD COLUMN last_payload_json TEXT NOT NULL DEFAULT ''`},
+		{"mailbox_events.request_id", `ALTER TABLE mailbox_events ADD COLUMN request_id TEXT NOT NULL DEFAULT ''`},
 	} {
 		if _, err := s.db.Exec(alter.sql); err != nil {
 			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
@@ -287,6 +288,14 @@ func (s *SQLiteStore) migrate() error {
 	// created after the ALTER TABLE migrations (not in schemaStatements).
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_bots_parent ON bots(parent_bot_id)`); err != nil {
 		return fmt.Errorf("store: migrate idx_bots_parent: %w", err)
+	}
+	// Created after ALTER TABLE mailbox_events ADD COLUMN request_id so both
+	// fresh and legacy DBs receive the partial unique index cleanly.
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_bot_request_id ON mailbox_events(bot_id, request_id) WHERE request_id != ''`); err != nil {
+		return fmt.Errorf("store: migrate idx_mailbox_bot_request_id: %w", err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM mailbox_events WHERE status = ?`, model.MailboxAdmitting); err != nil {
+		return fmt.Errorf("store: migrate clean admitting mailbox_events: %w", err)
 	}
 	_, _ = s.db.Exec(`UPDATE pods SET owner_user_id = created_by WHERE owner_user_id = '' AND created_by != ''`)
 	_, _ = s.db.Exec(`INSERT OR IGNORE INTO pod_members (pod_id, user_id, role, created_at) SELECT id, owner_user_id, 'owner', created_at FROM pods WHERE owner_user_id != ''`)

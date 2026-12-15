@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2941,5 +2942,269 @@ func TestResolveToolErrorToolExecutionScopingAndSSE(t *testing.T) {
 	}
 	if !sawTaskSSE {
 		t.Fatalf("expected message_updated SSE event for taskA tool resolution, got %+v", taskEvents)
+	}
+}
+
+func TestDeliverWebhookIdempotencySequentialAndConcurrent(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-wh-idem", "webapp")
+	bot := env.addBot("bot-wh-idem", pod.ID, "coder")
+
+	wh1 := model.Webhook{ID: "wh-1", Slug: "github-main", PodID: pod.ID, TargetBotID: bot.ID, PromptTemplate: "Event: {{payload}}", Enabled: true}
+	wh2 := model.Webhook{ID: "wh-2", Slug: "github-aux", PodID: pod.ID, TargetBotID: bot.ID, PromptTemplate: "Aux: {{payload}}", Enabled: true}
+	if _, err := env.store.CreateWebhook(ctx, wh1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.CreateWebhook(ctx, wh2); err != nil {
+		t.Fatal(err)
+	}
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{Content: "turn 1"},
+		{Content: "turn 2"},
+		{Content: "turn 3"},
+		{Content: "turn 4"},
+	}
+
+	sub, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	// 1. Concurrent replay of the exact same webhook delivery ID produces 1 mailbox row,
+	// 1 webhook_event message, 1 message_created SSE for webhook_event, and 1 bot wake.
+	const callers = 16
+	start := make(chan struct{})
+	mbs := make([]model.MailboxEvent, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := 0; i < callers; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			<-start
+			mbs[i], errs[i] = env.engine.DeliverWebhook(
+				ctx,
+				wh1,
+				map[string]string{"X-GitHub-Delivery": "deliv-123"},
+				`{"action":"opened"}`,
+				"",
+			)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	admitted := 0
+	deduped := 0
+	firstID := ""
+	for i := 0; i < callers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("caller %d DeliverWebhook err: %v", i, errs[i])
+		}
+		if mbs[i].RequestID != "webhook:wh-1:deliv-123" {
+			t.Fatalf("caller %d RequestID = %q, want webhook:wh-1:deliv-123", i, mbs[i].RequestID)
+		}
+		if firstID == "" {
+			firstID = mbs[i].ID
+		} else if mbs[i].ID != firstID {
+			t.Fatalf("caller %d ID = %q, want %q", i, mbs[i].ID, firstID)
+		}
+		if mbs[i].Deduplicated {
+			deduped++
+		} else {
+			admitted++
+		}
+	}
+	if admitted != 1 || deduped != callers-1 {
+		t.Fatalf("admitted=%d deduped=%d, want 1 and %d", admitted, deduped, callers-1)
+	}
+
+	waitFor(t, func() bool {
+		env.store.mu.Lock()
+		defer env.store.mu.Unlock()
+		return len(env.store.mailbox[bot.ID]) == 1 && env.store.mailbox[bot.ID][0].Status == model.MailboxDone
+	}, "single webhook turn completed")
+
+	// Sequential replay after turn completion (via both DeliverWebhook and TriggerWebhook) is also a no-op.
+	seqDup, err := env.engine.DeliverWebhook(ctx, wh1, map[string]string{"x-github-delivery": "  deliv-123  "}, `{"action":"opened"}`, "")
+	if err != nil {
+		t.Fatalf("sequential DeliverWebhook replay: %v", err)
+	}
+	if !seqDup.Deduplicated || seqDup.ID != firstID {
+		t.Fatalf("seqDup = %+v, want Deduplicated=true ID=%s", seqDup, firstID)
+	}
+	trigID, err := env.engine.TriggerWebhook(ctx, wh1, map[string]string{"X-GitHub-Delivery": "deliv-123"}, `{"action":"opened"}`)
+	if err != nil || trigID != firstID {
+		t.Fatalf("TriggerWebhook replay = (%q, %v), want (%q, nil)", trigID, err, firstID)
+	}
+
+	if got := env.llm.requestCount(); got != 1 {
+		t.Fatalf("LLM request count = %d, want 1", got)
+	}
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	whMsgCount := 0
+	for _, m := range msgs {
+		if m.EventType == model.EventWebhook {
+			whMsgCount++
+		}
+	}
+	if whMsgCount != 1 {
+		t.Fatalf("persisted webhook_event messages = %d, want 1 (all=%+v)", whMsgCount, msgs)
+	}
+	whSSECount := 0
+	for _, ev := range drainEvents(t, sub) {
+		if ev.Type == "message_created" {
+			if m, ok := ev.Payload.(model.Message); ok && m.EventType == model.EventWebhook {
+				whSSECount++
+			}
+		}
+	}
+	if whSSECount != 1 {
+		t.Fatalf("webhook_event message_created SSE count = %d, want 1", whSSECount)
+	}
+
+	// 2. Different webhook targeting the SAME bot with the same raw delivery ID does NOT collide.
+	mbWh2, err := env.engine.DeliverWebhook(ctx, wh2, map[string]string{"X-GitHub-Delivery": "deliv-123"}, `{"action":"aux"}`, "")
+	if err != nil {
+		t.Fatalf("wh2 DeliverWebhook: %v", err)
+	}
+	if mbWh2.Deduplicated || mbWh2.ID == firstID || mbWh2.RequestID != "webhook:wh-2:deliv-123" {
+		t.Fatalf("expected distinct admission for wh2, got %+v", mbWh2)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "wh2 turn")
+
+	// 3. Different delivery ID and omitted header on wh1 still enqueue normally.
+	mbNext, err := env.engine.DeliverWebhook(ctx, wh1, map[string]string{"X-GitHub-Delivery": "deliv-456"}, `{"action":"synchronize"}`, "")
+	if err != nil || mbNext.Deduplicated || mbNext.ID == firstID {
+		t.Fatalf("distinct delivery ID failed: %+v, %v", mbNext, err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 3 }, "deliv-456 turn")
+
+	mbNoHdr, err := env.engine.DeliverWebhook(ctx, wh1, nil, `{"action":"closed"}`, "")
+	if err != nil || mbNoHdr.Deduplicated || mbNoHdr.RequestID != "" {
+		t.Fatalf("omitted header delivery failed: %+v, %v", mbNoHdr, err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 4 }, "no-header turn")
+}
+
+func TestDeliverWebhookRollsBackAdmittingReservationOnAppendFailure(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-wh-rb", "webapp")
+	bot := env.addBot("bot-wh-rb", pod.ID, "coder")
+	wh := model.Webhook{ID: "wh-rb", Slug: "github-rb", PodID: pod.ID, TargetBotID: bot.ID, PromptTemplate: "Event: {{payload}}", Enabled: true}
+	if _, err := env.store.CreateWebhook(ctx, wh); err != nil {
+		t.Fatal(err)
+	}
+	env.llm.byModel[bot.Model] = []model.ChatResponse{
+		{Content: "recovered turn 1"},
+		{Content: "recovered turn 2"},
+		{Content: "recovered turn 3"},
+		{Content: "recovered turn 4"},
+	}
+
+	sub, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	// 1. First delivery fails in AppendMessage -> reservation row MUST be deleted
+	// (never left as 'failed'), zero messages/SSE/wakes, and a subsequent retry
+	// with the same X-GitHub-Delivery succeeds cleanly.
+	env.store.mu.Lock()
+	env.store.failNextAppend = fmt.Errorf("simulated append failure")
+	env.store.mu.Unlock()
+
+	if _, err := env.engine.DeliverWebhook(ctx, wh, map[string]string{"X-GitHub-Delivery": "deliv-rb-1"}, `{"seq":1}`, ""); err == nil {
+		t.Fatal("expected DeliverWebhook error when AppendMessage fails")
+	}
+	env.store.mu.Lock()
+	mbLenAfterFail := len(env.store.mailbox[bot.ID])
+	msgLenAfterFail := len(env.store.messages[bot.ID])
+	env.store.mu.Unlock()
+	if mbLenAfterFail != 0 || msgLenAfterFail != 0 {
+		t.Fatalf("expected clean rollback after AppendMessage failure, got mailbox=%d messages=%d", mbLenAfterFail, msgLenAfterFail)
+	}
+	if got := env.llm.requestCount(); got != 0 {
+		t.Fatalf("expected 0 LLM turns after failed admission, got %d", got)
+	}
+
+	// Retry the exact same delivery ID -> must NOT be falsely deduplicated.
+	retried, err := env.engine.DeliverWebhook(ctx, wh, map[string]string{"X-GitHub-Delivery": "deliv-rb-1"}, `{"seq":1}`, "")
+	if err != nil {
+		t.Fatalf("retry DeliverWebhook after AppendMessage failure: %v", err)
+	}
+	if retried.Deduplicated || retried.ID == "" || retried.RequestID != "webhook:wh-rb:deliv-rb-1" {
+		t.Fatalf("expected fresh admission on retry, got %+v", retried)
+	}
+	waitFor(t, func() bool {
+		env.store.mu.Lock()
+		defer env.store.mu.Unlock()
+		return len(env.store.mailbox[bot.ID]) == 1 && env.store.mailbox[bot.ID][0].Status == model.MailboxDone
+	}, "retried webhook turn completed")
+	if got := env.llm.requestCount(); got != 1 {
+		t.Fatalf("LLM request count after retry = %d, want 1", got)
+	}
+
+	// 2. Double failure (AppendMessage fails AND DeleteAdmittingMailboxEvent also fails)
+	// leaves 'admitting' (not 'failed'), and the next healthy retry cleans up the
+	// unmaterialized 'admitting' row and delivers cleanly.
+	env.store.mu.Lock()
+	env.store.failNextAppend = fmt.Errorf("simulated append outage")
+	env.store.failNextDeleteAdmit = fmt.Errorf("simulated delete outage")
+	env.store.mu.Unlock()
+
+	if _, err := env.engine.DeliverWebhook(ctx, wh, map[string]string{"X-GitHub-Delivery": "deliv-rb-2"}, `{"seq":2}`, ""); err == nil {
+		t.Fatal("expected DeliverWebhook error on double outage")
+	}
+	env.store.mu.Lock()
+	if len(env.store.mailbox[bot.ID]) != 2 || env.store.mailbox[bot.ID][1].Status != model.MailboxAdmitting {
+		st := env.store.mailbox[bot.ID]
+		env.store.mu.Unlock()
+		t.Fatalf("expected uncleaned reservation to remain in 'admitting' (not 'failed'), got %+v", st)
+	}
+	env.store.mu.Unlock()
+
+	retried2, err := env.engine.DeliverWebhook(ctx, wh, map[string]string{"X-GitHub-Delivery": "deliv-rb-2"}, `{"seq":2}`, "")
+	if err != nil || retried2.Deduplicated {
+		t.Fatalf("retry after double outage = (%+v, %v), want fresh admission", retried2, err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "second recovered turn")
+
+	// 3. Transient single-shot failure in UpdateMailboxStatus(..., MailboxPending)
+	// after AppendMessage succeeded recovers via immediate retry with 1 message and 1 turn.
+	_ = drainEvents(t, sub)
+	env.store.mu.Lock()
+	env.store.failNextUpdateStatus = fmt.Errorf("transient busy on status promotion")
+	env.store.mu.Unlock()
+
+	promoted, err := env.engine.DeliverWebhook(ctx, wh, map[string]string{"X-GitHub-Delivery": "deliv-rb-3"}, `{"seq":3}`, "")
+	if err != nil || promoted.Deduplicated {
+		t.Fatalf("DeliverWebhook with transient UpdateMailboxStatus error = (%+v, %v)", promoted, err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 3 }, "promoted turn")
+
+	// 4. Persistent failure of BOTH UpdateMailboxStatus attempts on first call leaves
+	// the already-materialized message + 'admitting' row promotable; the caller's next
+	// retry promotes it to 'pending' and wakes the bot WITHOUT duplicating the message!
+	env.store.mu.Lock()
+	env.store.failNextUpdateStatus = fmt.Errorf("persistent status update outage")
+	env.store.failNextUpdateStatusCount = 2
+	env.store.mu.Unlock()
+
+	if _, err := env.engine.DeliverWebhook(ctx, wh, map[string]string{"X-GitHub-Delivery": "deliv-rb-4"}, `{"seq":4}`, ""); err == nil {
+		t.Fatal("expected DeliverWebhook error when both status promotion attempts fail")
+	}
+	promotedOnRetry, err := env.engine.DeliverWebhook(ctx, wh, map[string]string{"X-GitHub-Delivery": "deliv-rb-4"}, `{"seq":4}`, "")
+	if err != nil || promotedOnRetry.Deduplicated {
+		t.Fatalf("expected retry to promote materialized admitting row, got (%+v, %v)", promotedOnRetry, err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 4 }, "cross-call promoted turn")
+
+	msgs, _ := env.store.ListMessages(ctx, bot.ID, 0, 0)
+	whMsgs := 0
+	for _, m := range msgs {
+		if m.EventType == model.EventWebhook {
+			whMsgs++
+		}
+	}
+	if whMsgs != 4 {
+		t.Fatalf("total persisted webhook_event messages = %d, want 4", whMsgs)
 	}
 }

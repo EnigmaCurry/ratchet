@@ -837,7 +837,8 @@ func relocateTurnEventsToTail(recent []model.Message, afterSeq int64, ev *model.
 			continue
 		}
 
-		// Fallback when MessageSeq == 0 (legacy row or synthetic unit-test event).
+		// Fallback when MessageSeq == 0 (idempotent request_id admission reserved
+		// before AppendMessage, legacy row, or synthetic unit-test event).
 		if strings.TrimSpace(p.Content) == "" {
 			continue
 		}

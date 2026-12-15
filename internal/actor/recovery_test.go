@@ -1278,3 +1278,184 @@ func TestMidStreamInboundMessageDuringNonToolReplyIsAnsweredInTurn2(t *testing.T
 		t.Fatalf("Turn 3 final message must be user Question 3, got %+v", t3Msgs[len(t3Msgs)-1])
 	}
 }
+
+func TestMidStreamIdempotentWebhookDuringNonToolReplyAndPostRecoveryDedup(t *testing.T) {
+	h := newRealRecoveryHarness(t)
+	ctx := context.Background()
+
+	pod, err := h.st.CreatePod(ctx, model.Pod{ID: "pod-wh-mid", Slug: "wh-mid", DisplayName: "Webhook Mid Stream"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot, err := h.st.CreateBot(ctx, model.Bot{
+		ID:    "bot-wh-mid",
+		PodID: pod.ID,
+		Name:  "deployer",
+		Model: "wh-stream-model",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, err := h.st.CreateWebhook(ctx, model.Webhook{
+		ID:             "wh-mid-1",
+		Slug:           "gh-hook",
+		PodID:          pod.ID,
+		TargetBotID:    bot.ID,
+		PromptTemplate: "Deploy webhook payload: {{payload}}",
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	turn1InStream := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+	h.llm.byModel["wh-stream-model"] = []model.ChatResponse{
+		{Content: "Answer 1 to Question 1"},
+		{Content: "Handled mid-stream idempotent webhook"},
+		{Content: "Recovered crashed webhook turn cleanly"},
+	}
+	h.llm.onCall = func(call int, _ model.ChatRequest) {
+		if call == 1 {
+			close(turn1InStream)
+			<-releaseTurn1
+		}
+	}
+
+	eng := h.newEngine()
+	runCtx, cancel := context.WithCancel(context.Background())
+	if err := eng.Start(runCtx); err != nil {
+		cancel()
+		t.Fatalf("Engine.Start: %v", err)
+	}
+
+	// 1. Start Turn 1 ("Question 1") and block inside CompleteStream.
+	if _, err := eng.SendUserMessage(runCtx, bot.ID, "ryan", "Question 1"); err != nil {
+		cancel()
+		t.Fatalf("SendUserMessage Q1: %v", err)
+	}
+	<-turn1InStream
+
+	// 2. While Turn 1 is streaming, deliver an idempotent webhook (RequestID != "",
+	//    so MailboxAdmitting is reserved before AppendMessage and MessageSeq == 0),
+	//    followed immediately by a duplicate retry with the same delivery header.
+	hdrs := map[string]string{"X-GitHub-Delivery": "deliv-midstream-1"}
+	mb1, err := eng.DeliverWebhook(runCtx, wh, hdrs, `{"sha":"deadbeef"}`, "")
+	if err != nil {
+		cancel()
+		t.Fatalf("DeliverWebhook 1: %v", err)
+	}
+	if mb1.Deduplicated || mb1.RequestID != "webhook:wh-mid-1:deliv-midstream-1" {
+		cancel()
+		t.Fatalf("unexpected mb1: %+v", mb1)
+	}
+	var mb1Payload inboxPayload
+	if err := json.Unmarshal(mb1.Payload, &mb1Payload); err != nil {
+		cancel()
+		t.Fatalf("unmarshal mb1 payload: %v", err)
+	}
+	if !mb1Payload.AlreadyAppended || mb1Payload.MessageSeq != 0 {
+		cancel()
+		t.Fatalf("expected AlreadyAppended=true and MessageSeq=0 on request_id admission, got %+v", mb1Payload)
+	}
+
+	mbDup, err := eng.DeliverWebhook(runCtx, wh, hdrs, `{"sha":"deadbeef"}`, "")
+	if err != nil {
+		cancel()
+		t.Fatalf("DeliverWebhook duplicate: %v", err)
+	}
+	if !mbDup.Deduplicated || mbDup.ID != mb1.ID {
+		cancel()
+		t.Fatalf("expected deduplicated webhook event %s, got %+v", mb1.ID, mbDup)
+	}
+
+	// 3. Release Turn 1: Turn 1 commits Answer 1 (seq 3 > webhook msg seq 2), and
+	//    Turn 2 must relocate the MessageSeq==0 webhook envelope to the tail after Answer 1.
+	close(releaseTurn1)
+	waitFor(t, func() bool {
+		b, gerr := h.st.GetBot(ctx, bot.ID)
+		return len(h.llm.requestsFor("wh-stream-model")) >= 2 && gerr == nil && b.State == model.BotStateSleeping
+	}, "Turn 1 and mid-stream webhook Turn 2 completed")
+
+	reqs := h.llm.requestsFor("wh-stream-model")
+	if len(reqs) != 2 {
+		cancel()
+		t.Fatalf("expected 2 LLM turns, got %d", len(reqs))
+	}
+	t2Msgs := reqs[1].Messages
+	if len(t2Msgs) != 4 {
+		cancel()
+		t.Fatalf("expected 4 prompt messages in Turn 2 [system, Q1, A1, webhook], got %d: %+v", len(t2Msgs), t2Msgs)
+	}
+	if t2Msgs[2].Role != "assistant" || t2Msgs[2].Content != "Answer 1 to Question 1" {
+		cancel()
+		t.Fatalf("Turn 2 msg[2] should be Answer 1, got %+v", t2Msgs[2])
+	}
+	if t2Msgs[3].Role != "user" || !strings.Contains(t2Msgs[3].Content, `Deploy webhook payload: {"sha":"deadbeef"}`) {
+		cancel()
+		t.Fatalf("Turn 2 msg[3] (final) must be relocated webhook envelope, got %+v", t2Msgs[3])
+	}
+	cancel()
+
+	// 4. Simulate a crashed webhook turn with RequestID != "" left in status='processing'
+	//    with an unanswered tool call; verify RecoverInterruptedTurns preserves idempotency
+	//    so a post-restart retry of the same delivery ID is still deduplicated.
+	crashedEnv := `<event type="webhook_event" pod="wh-mid" from="gh-hook" time="2026-12-15T05:00:00Z">Deploy webhook payload: {"sha":"cafebabe"}</event>`
+	if _, err := h.st.AppendMessage(ctx, model.Message{
+		BotID: bot.ID, PodID: pod.ID, Role: "user", EventType: model.EventWebhook,
+		Sender: "gh-hook", ChainID: "chain-wh-crash", Content: crashedEnv,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.st.AppendMessage(ctx, model.Message{
+		BotID: bot.ID, PodID: pod.ID, Role: "assistant", EventType: model.EventAssistant,
+		ChainID: "chain-wh-crash",
+		ToolCalls: []model.ToolCall{{
+			ID:       "tc_wh_1",
+			Type:     "function",
+			Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"./deploy.sh"}`},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	crashedMBPayload, _ := json.Marshal(inboxPayload{
+		Content:         crashedEnv,
+		Sender:          "gh-hook",
+		AlreadyAppended: true,
+	})
+	crashedMB, err := h.st.EnqueueMailbox(ctx, model.MailboxEvent{
+		ID:        "mb-wh-crashed",
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		RequestID: "webhook:wh-mid-1:deliv-crashed-1",
+		EventType: model.EventWebhook,
+		Payload:   crashedMBPayload,
+		ChainID:   "chain-wh-crash",
+		Status:    model.MailboxProcessing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng2 := h.newEngine()
+	runCtx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	if err := eng2.Start(runCtx2); err != nil {
+		t.Fatalf("eng2.Start: %v", err)
+	}
+	waitFor(t, func() bool {
+		b, gerr := h.st.GetBot(ctx, bot.ID)
+		return len(h.llm.requestsFor("wh-stream-model")) >= 3 && gerr == nil && b.State == model.BotStateSleeping
+	}, "Restart recovery completed for crashed webhook turn")
+
+	postRecoveryReplay, err := eng2.DeliverWebhook(runCtx2, wh, map[string]string{"X-GitHub-Delivery": "deliv-crashed-1"}, `{"sha":"cafebabe"}`, "")
+	if err != nil {
+		t.Fatalf("post-recovery DeliverWebhook replay: %v", err)
+	}
+	if !postRecoveryReplay.Deduplicated || postRecoveryReplay.ID != crashedMB.ID || postRecoveryReplay.Status != model.MailboxDone {
+		t.Fatalf("expected post-recovery replay to deduplicate against done row %s, got %+v", crashedMB.ID, postRecoveryReplay)
+	}
+	if got := len(h.llm.requestsFor("wh-stream-model")); got != 3 {
+		t.Fatalf("expected post-recovery deduplicated replay not to wake LLM again, got %d total calls", got)
+	}
+}

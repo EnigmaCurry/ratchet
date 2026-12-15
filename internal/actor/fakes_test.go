@@ -55,6 +55,12 @@ type fakeStore struct {
 
 	pushDevices   map[string]model.PushDevice
 	pushPairCodes map[string]model.PushPairCode
+
+	// Optional fault-injection hooks for admission rollback / recovery tests.
+	failNextAppend            error
+	failNextUpdateStatus      error
+	failNextUpdateStatusCount int
+	failNextDeleteAdmit       error
 }
 
 func newFakeStore() *fakeStore {
@@ -228,6 +234,11 @@ func (s *fakeStore) ReorderPodBots(ctx context.Context, podID string, botIDs []s
 func (s *fakeStore) AppendMessage(ctx context.Context, m model.Message) (model.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failNextAppend != nil {
+		err := s.failNextAppend
+		s.failNextAppend = nil
+		return model.Message{}, err
+	}
 	s.seq++
 	m.Seq = s.seq
 	s.messages[m.BotID] = append(s.messages[m.BotID], m)
@@ -435,6 +446,20 @@ func (s *fakeStore) ListCheckpoints(ctx context.Context, botID string) ([]model.
 func (s *fakeStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent) (model.MailboxEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ev.RequestID = strings.TrimSpace(ev.RequestID)
+	ev.Deduplicated = false
+	if ev.Status == "" {
+		ev.Status = model.MailboxPending
+	}
+	if ev.RequestID != "" {
+		for _, existing := range s.mailbox[ev.BotID] {
+			if existing.RequestID == ev.RequestID {
+				dup := *existing
+				dup.Deduplicated = true
+				return dup, nil
+			}
+		}
+	}
 	s.mailboxID++
 	if ev.ID == "" {
 		ev.ID = fmt.Sprintf("mb-%d", s.mailboxID)
@@ -482,9 +507,42 @@ func (s *fakeStore) DrainPendingMailbox(ctx context.Context, botID string) ([]mo
 func (s *fakeStore) UpdateMailboxStatus(ctx context.Context, id, status string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failNextUpdateStatus != nil {
+		err := s.failNextUpdateStatus
+		if s.failNextUpdateStatusCount > 1 {
+			s.failNextUpdateStatusCount--
+		} else {
+			s.failNextUpdateStatus = nil
+			s.failNextUpdateStatusCount = 0
+		}
+		return err
+	}
 	if ev, ok := s.byMBID[id]; ok {
 		ev.Status = status
 	}
+	return nil
+}
+func (s *fakeStore) DeleteAdmittingMailboxEvent(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failNextDeleteAdmit != nil {
+		err := s.failNextDeleteAdmit
+		s.failNextDeleteAdmit = nil
+		return err
+	}
+	ev, ok := s.byMBID[id]
+	if !ok || ev.Status != model.MailboxAdmitting {
+		return nil
+	}
+	delete(s.byMBID, id)
+	evs := s.mailbox[ev.BotID]
+	filtered := make([]*model.MailboxEvent, 0, len(evs))
+	for _, cur := range evs {
+		if cur.ID != id {
+			filtered = append(filtered, cur)
+		}
+	}
+	s.mailbox[ev.BotID] = filtered
 	return nil
 }
 func (s *fakeStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
