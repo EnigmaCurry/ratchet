@@ -218,6 +218,16 @@ const (
 	EventAlertDismissed    = "alert_dismissed"
 	EventSystemNotice      = "system_notice"
 	EventErrorNotice       = "error_notice"
+	EventTaskEvent         = "task_event"
+)
+
+// Task event actions carried in a task_event payload.
+const (
+	TaskActionStarted   = "started"
+	TaskActionCompleted = "completed"
+	TaskActionClosed    = "closed"
+	TaskActionReopened  = "reopened"
+	TaskActionTitled    = "titled"
 )
 
 // FormatBotMessagePrompt prepends an explicit peer-bot attribution header to an
@@ -456,6 +466,59 @@ type TaskChain struct {
 	TaskID    string    `json:"task_id"`
 	PodID     string    `json:"pod_id"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// TaskEventPayload is the structured JSON payload of a task_event message,
+// appended to a bot's thread on every task lifecycle transition. TaskID is a
+// clean top-level field so downstream consumers (pod archive remapping, task
+// cards in the UI) can find it without decoding nested structures.
+type TaskEventPayload struct {
+	TaskID          string   `json:"task_id"`
+	TaskTitle       string   `json:"task_title,omitempty"`
+	Action          string   `json:"action"` // started | completed | closed | reopened | titled
+	Summary         string   `json:"summary,omitempty"`
+	Facts           string   `json:"facts,omitempty"`
+	CancelledTimers []string `json:"cancelled_timers,omitempty"`
+	HandedOverProcs []string `json:"handed_over_procs,omitempty"`
+}
+
+// FormatForPrompt renders a concise human-readable one-line summary of the
+// event for inclusion in an LLM prompt. The persisted DB message content stays
+// the raw JSON so Slice 4 archive remapping and Slice 5 UI cards can read the
+// structured fields directly.
+func (p TaskEventPayload) FormatForPrompt() string {
+	action := strings.TrimSpace(p.Action)
+	if action == "" {
+		action = "updated"
+	}
+	title := strings.TrimSpace(p.TaskTitle)
+	if title == "" {
+		title = p.TaskID
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Task event: task %q %s", title, action)
+	if p.TaskID != "" {
+		fmt.Fprintf(&b, " (id=%s)", p.TaskID)
+	}
+	b.WriteString("]")
+	if s := strings.TrimSpace(p.Summary); s != "" {
+		fmt.Fprintf(&b, " %s", s)
+	}
+	if f := strings.TrimSpace(p.Facts); f != "" {
+		fmt.Fprintf(&b, " Facts: %s", f)
+	}
+	return b.String()
+}
+
+// FormatTaskEventContent renders a task_event message's raw JSON payload as a
+// concise human-readable line for prompt building. If the content is not valid
+// task_event JSON it is returned unchanged.
+func FormatTaskEventContent(raw string) string {
+	var p TaskEventPayload
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return raw
+	}
+	return p.FormatForPrompt()
 }
 
 // SkillSource tracks a UI-installed Git skill repository.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +42,8 @@ type fakeStore struct {
 	schedules map[string]model.Schedule
 	schedID   int64
 
+	taskChains map[string]model.TaskChain
+
 	webhooks map[string]model.Webhook
 	whID     int64
 
@@ -64,6 +67,7 @@ func newFakeStore() *fakeStore {
 		byMBID:        map[string]*model.MailboxEvent{},
 		checkpoints:   map[string]model.Checkpoint{},
 		schedules:     map[string]model.Schedule{},
+		taskChains:    map[string]model.TaskChain{},
 		webhooks:      map[string]model.Webhook{},
 		cachedMemory:  map[string]string{},
 		cachedSkills:  map[string][]model.SkillMeta{},
@@ -155,7 +159,7 @@ func (s *fakeStore) GetBotByPodAndName(ctx context.Context, podID, name string) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, b := range s.bots {
-		if b.PodID == podID && b.Name == name {
+		if b.PodID == podID && b.Name == name && !b.IsTask() {
 			return b, nil
 		}
 	}
@@ -166,7 +170,7 @@ func (s *fakeStore) ListBotsByPod(ctx context.Context, podID string) ([]model.Bo
 	defer s.mu.Unlock()
 	var out []model.Bot
 	for _, b := range s.bots {
-		if b.PodID == podID {
+		if b.PodID == podID && !b.IsTask() {
 			out = append(out, b)
 		}
 	}
@@ -177,7 +181,9 @@ func (s *fakeStore) ListAllBots(ctx context.Context) ([]model.Bot, error) {
 	defer s.mu.Unlock()
 	out := make([]model.Bot, 0, len(s.bots))
 	for _, b := range s.bots {
-		out = append(out, b)
+		if !b.IsTask() {
+			out = append(out, b)
+		}
 	}
 	return out, nil
 }
@@ -541,43 +547,188 @@ func (s *fakeStore) CancelSchedule(ctx context.Context, id, botID string) error 
 	return fmt.Errorf("schedule %q not found for bot", id)
 }
 func (s *fakeStore) CancelSchedulesByBot(ctx context.Context, botID string) ([]model.Schedule, error) {
-	return nil, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.Schedule
+	for id, sc := range s.schedules {
+		if sc.BotID == botID && sc.Enabled {
+			out = append(out, sc)
+			delete(s.schedules, id)
+		}
+	}
+	return out, nil
+}
+func (s *fakeStore) nextTaskSeq(parentBotID string) int {
+	max := 0
+	for _, b := range s.bots {
+		if b.IsTask() && b.ParentBotID == parentBotID && b.TaskSeq > max {
+			max = b.TaskSeq
+		}
+	}
+	return max + 1
 }
 func (s *fakeStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if parent, ok := s.bots[task.ParentBotID]; ok {
+		task.PodID = parent.PodID
+	}
+	if task.ID == "" {
+		task.ID = fmt.Sprintf("task-%d", len(s.bots)+1)
+	}
+	task.Kind = model.BotKindTask
+	task.TaskStatus = model.TaskStatusOpen
+	task.TaskSeq = s.nextTaskSeq(task.ParentBotID)
+	task.State = model.BotStateSleeping
+	if task.CreatedAt.IsZero() {
+		task.CreatedAt = time.Now().UTC()
+	}
+	if task.Name == "" {
+		task.Name = fmt.Sprintf("%s--t%d", task.ParentBotID, task.TaskSeq)
+	}
+	s.bots[task.ID] = task
 	return task, nil
 }
+func (s *fakeStore) listTasks(filter func(model.Bot) bool) []model.Bot {
+	var out []model.Bot
+	for _, b := range s.bots {
+		if b.IsTask() && filter(b) {
+			out = append(out, b)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].TaskSeq < out[j].TaskSeq })
+	return out
+}
 func (s *fakeStore) ListTasksByParent(ctx context.Context, parentBotID string) ([]model.Bot, error) {
-	return nil, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listTasks(func(b model.Bot) bool { return b.ParentBotID == parentBotID }), nil
 }
 func (s *fakeStore) ListTasksByPod(ctx context.Context, podID string) ([]model.Bot, error) {
-	return nil, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listTasks(func(b model.Bot) bool { return b.PodID == podID }), nil
 }
 func (s *fakeStore) UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (model.Bot, error) {
-	return model.Bot{}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[taskID]
+	if !ok {
+		return model.Bot{}, errFakeNotFound
+	}
+	b.TaskTitle = title
+	b.TaskTitleManual = titleManual
+	b.TaskDescription = description
+	s.bots[taskID] = b
+	return b, nil
 }
 func (s *fakeStore) UpdateTaskTitle(ctx context.Context, taskID, title string, manual bool) (model.Bot, error) {
-	return model.Bot{}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[taskID]
+	if !ok {
+		return model.Bot{}, errFakeNotFound
+	}
+	if !manual && b.TaskTitleManual {
+		return b, nil
+	}
+	b.TaskTitle = title
+	if manual {
+		b.TaskTitleManual = true
+	}
+	s.bots[taskID] = b
+	return b, nil
 }
 func (s *fakeStore) CloseTask(ctx context.Context, taskID, result string) (model.Bot, error) {
-	return model.Bot{}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[taskID]
+	if !ok {
+		return model.Bot{}, errFakeNotFound
+	}
+	b.TaskStatus = model.TaskStatusClosed
+	now := time.Now().UTC()
+	b.TaskClosedAt = &now
+	b.TaskResult = result
+	s.bots[taskID] = b
+	return b, nil
 }
 func (s *fakeStore) ReopenTask(ctx context.Context, taskID string) (model.Bot, error) {
-	return model.Bot{}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[taskID]
+	if !ok {
+		return model.Bot{}, errFakeNotFound
+	}
+	b.TaskStatus = model.TaskStatusOpen
+	b.TaskClosedAt = nil
+	s.bots[taskID] = b
+	return b, nil
 }
 func (s *fakeStore) SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (model.Bot, error) {
-	return model.Bot{}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[taskID]
+	if !ok {
+		return model.Bot{}, errFakeNotFound
+	}
+	b.TaskContextSnapshot = snapshot
+	s.bots[taskID] = b
+	return b, nil
 }
 func (s *fakeStore) RecordTaskChain(ctx context.Context, chainID, taskID, podID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.taskChains[chainID]; !ok {
+		s.taskChains[chainID] = model.TaskChain{ChainID: chainID, TaskID: taskID, PodID: podID, CreatedAt: time.Now().UTC()}
+	}
 	return nil
 }
 func (s *fakeStore) LookupTaskByChain(ctx context.Context, chainID string) (model.Bot, error) {
-	return model.Bot{}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tc, ok := s.taskChains[chainID]
+	if !ok {
+		return model.Bot{}, errFakeNotFound
+	}
+	b, ok := s.bots[tc.TaskID]
+	if !ok {
+		return model.Bot{}, errFakeNotFound
+	}
+	return b, nil
 }
 func (s *fakeStore) ListTaskChainsByPod(ctx context.Context, podID string) ([]model.TaskChain, error) {
-	return nil, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []model.TaskChain
+	for _, tc := range s.taskChains {
+		if tc.PodID == podID {
+			out = append(out, tc)
+		}
+	}
+	return out, nil
 }
 func (s *fakeStore) SearchBotHistory(ctx context.Context, botID string, startSeq, endSeq int64, limit int, query string) ([]model.Message, error) {
-	return nil, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	needle := strings.ToLower(strings.TrimSpace(query))
+	var out []model.Message
+	for _, m := range s.messages[botID] {
+		if startSeq > 0 && m.Seq < startSeq {
+			continue
+		}
+		if endSeq > 0 && m.Seq > endSeq {
+			continue
+		}
+		if needle != "" && !strings.Contains(strings.ToLower(m.Content), needle) && !strings.Contains(strings.ToLower(m.ReasoningContent), needle) {
+			continue
+		}
+		out = append(out, m)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 func (s *fakeStore) CreateSkillSource(ctx context.Context, src model.SkillSource) (model.SkillSource, error) {
@@ -628,6 +779,10 @@ func (s *fakeStore) SaveCachedMemory(ctx context.Context, botID, content string)
 func (s *fakeStore) GetCachedMemory(ctx context.Context, botID string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Mirror the real store: a task reads its parent bot's cached MEMORY.md.
+	if b, ok := s.bots[botID]; ok && b.IsTask() && b.ParentBotID != "" {
+		botID = b.ParentBotID
+	}
 	return s.cachedMemory[botID], nil
 }
 func (s *fakeStore) SaveCachedPodSkills(ctx context.Context, podID, botName string, skills []model.SkillMeta) error {
@@ -1009,6 +1164,10 @@ type fakeSandbox struct {
 	secretUnwritable map[string]bool
 	secretWrites     []string
 
+	// ReassignBotJobs (optional jobReassigner capability).
+	reassignedCalls []reassignCall
+	reassignedProcs []string
+
 	beginCalls map[string]int
 	endCalls   map[string]int
 	exitCB     func(model.ProcessExitNotice)
@@ -1227,6 +1386,22 @@ func (f *fakeSandbox) WriteWorkspaceFile(ctx context.Context, pod model.Pod, pat
 	f.writtenFiles[path] = string(b)
 	return int64(len(b)), nil
 }
+
+type reassignCall struct {
+	podKeyOrID string
+	fromBotID  string
+	toBotID    string
+}
+
+// ReassignBotJobs implements the optional jobReassigner capability used by the
+// Engine to hand a task's background jobs to its parent on close.
+func (f *fakeSandbox) ReassignBotJobs(podKeyOrID, fromBotID, toBotID string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reassignedCalls = append(f.reassignedCalls, reassignCall{podKeyOrID, fromBotID, toBotID})
+	return append([]string(nil), f.reassignedProcs...)
+}
+
 func (f *fakeSandbox) BeginTurn(podID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

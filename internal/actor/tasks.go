@@ -1,0 +1,581 @@
+package actor
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// Task snapshot bounds: a task's frozen parent context is capped so it never
+// balloons the static system prefix or leaks unbounded history into the child.
+const (
+	taskSnapshotMessageLimit = 40
+	taskSnapshotMaxChars     = 16000
+	taskSnapshotMsgChars     = 600
+)
+
+// jobReassigner is the optional SandboxManager capability the Engine uses to
+// hand a task's still-running background jobs over to its parent on close.
+type jobReassigner interface {
+	ReassignBotJobs(podKeyOrID, fromBotID, toBotID string) []string
+}
+
+// effectiveBot overlays a parent bot's live configuration onto a task row while
+// preserving the task's own identity fields (ID, Name, Kind, ParentBotID, task
+// text/metadata, State, ActiveCheckpointID). A real bot is returned unchanged.
+func (e *Engine) effectiveBot(ctx context.Context, bot model.Bot) model.Bot {
+	if !bot.IsTask() || bot.ParentBotID == "" || e.deps.Store == nil {
+		return bot
+	}
+	parent, err := e.deps.Store.GetBot(ctx, bot.ParentBotID)
+	if err != nil {
+		return bot
+	}
+	bot.Model = parent.Model
+	bot.VisionModel = parent.VisionModel
+	bot.ReasoningEffort = parent.ReasoningEffort
+	bot.Temperature = parent.Temperature
+	bot.ContextWindow = parent.ContextWindow
+	bot.SystemPrompt = parent.SystemPrompt
+	bot.Env = parent.Env
+	bot.DisabledSkills = parent.DisabledSkills
+	bot.TTSEnabled = parent.TTSEnabled
+	bot.TTSVoice = parent.TTSVoice
+	bot.TTSStyle = parent.TTSStyle
+	bot.TTSStylePrompt = parent.TTSStylePrompt
+	bot.AvatarHead = parent.AvatarHead
+	bot.AvatarConfig = parent.AvatarConfig
+	bot.DefaultCwd = parent.DefaultCwd
+	return bot
+}
+
+// WorkspaceBotName returns the name used for filesystem-scoped resources
+// (MEMORY.md paths, skills, avatars): a task resolves to its parent's live
+// name, while a real bot returns its own name.
+func (e *Engine) WorkspaceBotName(ctx context.Context, bot model.Bot) string {
+	if bot.IsTask() && bot.ParentBotID != "" && e.deps.Store != nil {
+		if parent, err := e.deps.Store.GetBot(ctx, bot.ParentBotID); err == nil && strings.TrimSpace(parent.Name) != "" {
+			return parent.Name
+		}
+	}
+	return bot.Name
+}
+
+// displayTaskTitle returns the task's pinned title, falling back to its
+// internal name while the title is still empty (pre-auto-title).
+func displayTaskTitle(t model.Bot) string {
+	if s := strings.TrimSpace(t.TaskTitle); s != "" {
+		return s
+	}
+	return t.Name
+}
+
+// scheduleIDs extracts the IDs of cancelled schedules for task_event reporting.
+func scheduleIDs(scs []model.Schedule) []string {
+	out := make([]string, 0, len(scs))
+	for _, sc := range scs {
+		out = append(out, sc.ID)
+	}
+	return out
+}
+
+// captureTaskSnapshot builds a bounded, frozen snapshot of the parent's recent
+// context (active checkpoint summary + recent turns) for a newly created task.
+func (e *Engine) captureTaskSnapshot(ctx context.Context, parent model.Bot) string {
+	var b strings.Builder
+	if parent.ActiveCheckpointID != "" {
+		if cp, err := e.deps.Store.GetCheckpoint(ctx, parent.ActiveCheckpointID); err == nil && strings.TrimSpace(cp.SummaryMarkdown) != "" {
+			b.WriteString("## Parent Checkpoint Summary\n")
+			b.WriteString(strings.TrimSpace(cp.SummaryMarkdown))
+			b.WriteString("\n\n")
+		}
+	}
+	if msgs, err := e.deps.Store.ListMessages(ctx, parent.ID, 0, taskSnapshotMessageLimit); err == nil && len(msgs) > 0 {
+		b.WriteString("## Recent Parent Context\n")
+		for _, m := range msgs {
+			content := m.Content
+			if len(content) > taskSnapshotMsgChars {
+				content = content[:taskSnapshotMsgChars] + "..."
+			}
+			fmt.Fprintf(&b, "[seq %d] %s: %s\n", m.Seq, m.Role, strings.ReplaceAll(content, "\n", " "))
+		}
+	}
+	out := b.String()
+	if len(out) > taskSnapshotMaxChars {
+		out = out[:taskSnapshotMaxChars] + "\n...(snapshot truncated)"
+	}
+	return out
+}
+
+// taskSystemSection renders the task-specific trailing part of a task's static
+// system prefix: the frozen snapshot and a Current Task section carrying the
+// task identity and its read-only MEMORY.md / complete_task policies.
+func (e *Engine) taskSystemSection(ctx context.Context, bot model.Bot) string {
+	var b strings.Builder
+	if snap := strings.TrimSpace(bot.TaskContextSnapshot); snap != "" {
+		b.WriteString("\n## Frozen Context Snapshot\n")
+		b.WriteString(snap)
+		b.WriteString("\n")
+	}
+	parentName := e.WorkspaceBotName(ctx, bot)
+	if parentName == "" {
+		parentName = bot.ParentBotID
+	}
+	b.WriteString("\n## Current Task\n")
+	b.WriteString("You are a task child of bot " + parentName + ".\n")
+	b.WriteString("Task ID: " + bot.ID + "\n")
+	if t := strings.TrimSpace(bot.TaskTitle); t != "" {
+		b.WriteString("Title: " + t + "\n")
+	}
+	if d := strings.TrimSpace(bot.TaskDescription); d != "" {
+		b.WriteString("Description: " + d + "\n")
+	}
+	b.WriteString("Parent: " + parentName + "\n")
+	b.WriteString("Task rules:\n")
+	b.WriteString("- MEMORY.md is read-only for tasks: you cannot call memory_update. Record durable facts for the parent by passing them in complete_task's facts field.\n")
+	b.WriteString("- When the task is done, call complete_task with a concise summary (and optional facts). complete_task ends this turn and stops any further tool calls.\n")
+	return b.String()
+}
+
+// appendTaskEvent persists a structured task_event message on bot's thread and
+// broadcasts it as message_created. It is informational only: it never enqueues
+// a mailbox wakeup.
+func (e *Engine) appendTaskEvent(ctx context.Context, pod model.Pod, bot model.Bot, payload model.TaskEventPayload) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	saved, err := e.deps.Store.AppendMessage(ctx, model.Message{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		Role:      "user",
+		EventType: model.EventTaskEvent,
+		Sender:    "task:" + payload.TaskID,
+		Content:   string(raw),
+		CreatedAt: time.Now().UTC(),
+	})
+	if err == nil {
+		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+	}
+}
+
+// reopenTask flips a closed task back open, logs a reopened task_event on the
+// parent, and broadcasts bot_updated.
+func (e *Engine) reopenTask(ctx context.Context, task model.Bot) (model.Bot, error) {
+	reopened, err := e.deps.Store.ReopenTask(ctx, task.ID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	pod, perr := e.deps.Store.GetPod(ctx, task.PodID)
+	if perr != nil {
+		pod = model.Pod{ID: task.PodID}
+	}
+	if parent, gerr := e.deps.Store.GetBot(ctx, task.ParentBotID); gerr == nil {
+		e.appendTaskEvent(ctx, pod, parent, model.TaskEventPayload{
+			Action:    model.TaskActionReopened,
+			TaskID:    task.ID,
+			TaskTitle: displayTaskTitle(reopened),
+		})
+	}
+	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: reopened.ID, Payload: reopened})
+	return reopened, nil
+}
+
+// CreateTask creates a task child of parentBotID, freezes the parent's recent
+// context into the task, logs a started task_event on the parent, broadcasts
+// bot_created, and enqueues the initial work prompt. hop is the initial task
+// turn's hop count: 0 for a user-initiated task, else the delegating caller's
+// hop+1 (bot-initiated via start_task).
+func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description, prompt string, hop int) (model.Bot, error) {
+	parent, err := e.deps.Store.GetBot(ctx, parentBotID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if parent.IsTask() {
+		return model.Bot{}, fmt.Errorf("task parent %q is not a bot", parentBotID)
+	}
+	pod, err := e.deps.Store.GetPod(ctx, parent.PodID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if e.isPodLocked(pod) {
+		return model.Bot{}, model.ErrPodLocked
+	}
+	if strings.TrimSpace(prompt) == "" {
+		prompt = description
+	}
+	title = strings.TrimSpace(title)
+
+	task, err := e.deps.Store.CreateTask(ctx, model.Bot{
+		ParentBotID:     parent.ID,
+		TaskTitle:       title,
+		TaskTitleManual: title != "",
+		TaskDescription: description,
+	})
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if snapshot := e.captureTaskSnapshot(ctx, parent); snapshot != "" {
+		if updated, serr := e.deps.Store.SetTaskContextSnapshot(ctx, task.ID, snapshot); serr == nil {
+			task = updated
+		}
+	}
+
+	e.appendTaskEvent(ctx, pod, parent, model.TaskEventPayload{
+		Action:    model.TaskActionStarted,
+		TaskID:    task.ID,
+		TaskTitle: displayTaskTitle(task),
+		Summary:   description,
+	})
+	e.publish(model.SSEEvent{Type: "bot_created", PodID: pod.ID, BotID: task.ID, Payload: task})
+
+	chainID := newChainID()
+	_ = e.deps.Store.RecordTaskChain(ctx, chainID, task.ID, pod.ID)
+	eventType := model.EventUserMessage
+	sender := "user"
+	if hop > 0 {
+		eventType = model.EventBotMessage
+		sender = e.WorkspaceBotName(ctx, task)
+	}
+	if _, _, derr := e.deliver(ctx, pod, task, deliverSpec{
+		eventType:     eventType,
+		content:       prompt,
+		sender:        sender,
+		senderPodID:   pod.ID,
+		senderPodSlug: pod.Slug,
+		hopCount:      hop,
+		chainID:       chainID,
+	}); derr != nil {
+		return task, derr
+	}
+	return task, nil
+}
+
+// CloseTask is a user-initiated task close: it cancels the task's in-flight LLM
+// turn, cancels its schedules, hands its running background jobs over to the
+// parent, marks it closed, logs a closed task_event on both threads, and
+// broadcasts bot_updated.
+func (e *Engine) CloseTask(ctx context.Context, taskID string) (model.Bot, error) {
+	task, err := e.deps.Store.GetBot(ctx, taskID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if !task.IsTask() {
+		return model.Bot{}, fmt.Errorf("bot %q is not a task", taskID)
+	}
+	if task.TaskStatus == model.TaskStatusClosed {
+		return task, nil
+	}
+	parent, err := e.deps.Store.GetBot(ctx, task.ParentBotID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	pod, err := e.deps.Store.GetPod(ctx, task.PodID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+
+	e.mu.Lock()
+	if cancel := e.cancels[taskID]; cancel != nil {
+		cancel()
+	}
+	e.mu.Unlock()
+
+	cancelled, _ := e.deps.Store.CancelSchedulesByBot(ctx, taskID)
+	var procIDs []string
+	if r, ok := e.deps.Sandbox.(jobReassigner); ok {
+		procIDs = r.ReassignBotJobs(pod.ID, taskID, parent.ID)
+	}
+
+	closed, err := e.deps.Store.CloseTask(ctx, taskID, "")
+	if err != nil {
+		return model.Bot{}, err
+	}
+
+	payload := model.TaskEventPayload{
+		Action:          model.TaskActionClosed,
+		TaskID:          taskID,
+		TaskTitle:       displayTaskTitle(task),
+		CancelledTimers: scheduleIDs(cancelled),
+		HandedOverProcs: procIDs,
+	}
+	e.appendTaskEvent(ctx, pod, task, payload)
+	e.appendTaskEvent(ctx, pod, parent, payload)
+
+	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: closed.ID, Payload: closed})
+	return closed, nil
+}
+
+// ReopenTask reopens a closed task, logs a reopened task_event on the parent,
+// and broadcasts bot_updated.
+func (e *Engine) ReopenTask(ctx context.Context, taskID string) (model.Bot, error) {
+	task, err := e.deps.Store.GetBot(ctx, taskID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if !task.IsTask() {
+		return model.Bot{}, fmt.Errorf("bot %q is not a task", taskID)
+	}
+	return e.reopenTask(ctx, task)
+}
+
+// maybeAutoTitleTask generates a short title for an untiled task after its
+// first completed turn, using a low-priority, no-tools LLM call. Manual titles
+// are never touched.
+func (e *Engine) maybeAutoTitleTask(ctx context.Context, pod model.Pod, bot model.Bot) {
+	if !bot.IsTask() || bot.TaskTitleManual || strings.TrimSpace(bot.TaskTitle) != "" {
+		return
+	}
+	if e.deps.LLM == nil {
+		return
+	}
+	var b strings.Builder
+	b.WriteString("Write a very short title (2-6 words) for this task. Respond with only the title, no quotes, no punctuation.\n\n")
+	if d := strings.TrimSpace(bot.TaskDescription); d != "" {
+		b.WriteString("Description: " + d + "\n\n")
+	}
+	if msgs, err := e.deps.Store.ListMessages(ctx, bot.ID, 0, 12); err == nil && len(msgs) > 0 {
+		b.WriteString("Recent context:\n")
+		for _, m := range msgs {
+			content := m.Content
+			if len(content) > 300 {
+				content = content[:300] + "..."
+			}
+			fmt.Fprintf(&b, "- %s: %s\n", m.Role, strings.ReplaceAll(content, "\n", " "))
+		}
+	}
+
+	e.setState(ctx, pod.ID, bot.ID, model.BotStateThinking, "Generating task title")
+	var title string
+	resp, err := e.deps.LLM.CompleteStream(ctx, model.ChatRequest{
+		Priority: model.PriorityCompaction,
+		UserID:   podOwnerID(pod),
+		Model:    e.modelFor(bot),
+		Messages: []model.ChatMessage{{Role: "user", Content: b.String()}},
+	}, func(d model.StreamDelta) {
+		title += d.ContentDelta
+	})
+	if err != nil {
+		return
+	}
+	if title == "" {
+		title = resp.Content
+	}
+	if title = sanitizeTaskTitle(title); title == "" {
+		return
+	}
+	updated, err := e.deps.Store.UpdateTaskTitle(ctx, bot.ID, title, false)
+	if err != nil {
+		return
+	}
+	e.appendTaskEvent(ctx, pod, bot, model.TaskEventPayload{
+		Action:    model.TaskActionTitled,
+		TaskID:    bot.ID,
+		TaskTitle: title,
+	})
+	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: bot.ID, Payload: updated})
+}
+
+// sanitizeTaskTitle trims an auto-generated title down to a clean, short label.
+func sanitizeTaskTitle(raw string) string {
+	t := strings.TrimSpace(raw)
+	t = strings.Trim(t, "\"'`*_#[]()\n\t ")
+	t = strings.Join(strings.Fields(t), " ")
+	t = strings.TrimRight(t, ".:;,!?")
+	if len(t) > 80 {
+		t = t[:80]
+	}
+	return t
+}
+
+// routeTaskTarget applies the incoming send_bot_message routing rules: an
+// explicit reply_to_task override first, then the chain→task mapping, else the
+// target bot unchanged. Closed or missing tasks fall back to the parent, and a
+// sender never routes back onto itself (a task messaging its own parent on its
+// own chain delivers to the parent, not back onto the task).
+func (e *Engine) routeTaskTarget(ctx context.Context, targetBot model.Bot, senderBotID, replyToTask, chainID string) model.Bot {
+	if replyToTask != "" {
+		if t, err := e.deps.Store.GetBot(ctx, replyToTask); err == nil && t.ID != "" &&
+			t.IsTask() && t.ParentBotID == targetBot.ID && t.TaskStatus == model.TaskStatusOpen &&
+			t.ID != senderBotID {
+			return t
+		}
+		return targetBot
+	}
+	if chainID != "" {
+		if t, err := e.deps.Store.LookupTaskByChain(ctx, chainID); err == nil && t.ID != "" &&
+			t.IsTask() && t.ParentBotID == targetBot.ID && t.TaskStatus == model.TaskStatusOpen &&
+			t.ID != senderBotID {
+			return t
+		}
+	}
+	return targetBot
+}
+
+// --- Task tools -------------------------------------------------------------
+
+func (e *Engine) toolListTasks(tc *toolCtx, _ map[string]any) (string, error) {
+	parentID := tc.bot.ID
+	if tc.bot.IsTask() {
+		parentID = tc.bot.ParentBotID
+	}
+	tasks, err := e.deps.Store.ListTasksByParent(tc.ctx, parentID)
+	if err != nil {
+		return "", err
+	}
+	if len(tasks) == 0 {
+		return "No tasks.", nil
+	}
+	var b strings.Builder
+	for _, t := range tasks {
+		title := displayTaskTitle(t)
+		fmt.Fprintf(&b, "- id=%s title=%q status=%s", t.ID, title, t.TaskStatus)
+		if d := strings.TrimSpace(t.TaskDescription); d != "" {
+			fmt.Fprintf(&b, " description=%q", d)
+		}
+		fmt.Fprintf(&b, " created=%s", t.CreatedAt.Format(time.RFC3339))
+		if t.TaskClosedAt != nil {
+			fmt.Fprintf(&b, " closed=%s", t.TaskClosedAt.Format(time.RFC3339))
+		}
+		if r := strings.TrimSpace(t.TaskResult); r != "" {
+			if len(r) > 120 {
+				r = r[:120] + "..."
+			}
+			fmt.Fprintf(&b, " result=%q", r)
+		}
+		b.WriteString("\n")
+	}
+	return b.String(), nil
+}
+
+func (e *Engine) toolReadTask(tc *toolCtx, args map[string]any) (string, error) {
+	taskID := strArg(args, "task_id")
+	if strings.TrimSpace(taskID) == "" {
+		return "", fmt.Errorf("task_id is required")
+	}
+	task, err := e.deps.Store.GetBot(tc.ctx, taskID)
+	if err != nil {
+		return "", fmt.Errorf("task %q not found", taskID)
+	}
+	parentID := tc.bot.ID
+	if tc.bot.IsTask() {
+		parentID = tc.bot.ParentBotID
+	}
+	if !task.IsTask() || task.ParentBotID != parentID {
+		return "", fmt.Errorf("task %q is not under this bot's parent", taskID)
+	}
+	return e.searchHistory(tc, taskID, args)
+}
+
+func (e *Engine) toolReadParentHistory(tc *toolCtx, args map[string]any) (string, error) {
+	if !tc.bot.IsTask() {
+		return "", fmt.Errorf("read_parent_history is only available to tasks")
+	}
+	return e.searchHistory(tc, tc.bot.ParentBotID, args)
+}
+
+func (e *Engine) searchHistory(tc *toolCtx, botID string, args map[string]any) (string, error) {
+	msgs, err := e.deps.Store.SearchBotHistory(tc.ctx, botID,
+		int64(intArg(args, "start_seq", 0)),
+		int64(intArg(args, "end_seq", 0)),
+		intArg(args, "limit", 20),
+		strArg(args, "query"),
+	)
+	if err != nil {
+		return "", err
+	}
+	return formatTranscript(msgs), nil
+}
+
+func (e *Engine) toolStartTask(tc *toolCtx, args map[string]any) (string, error) {
+	if tc.bot.IsTask() {
+		return "", fmt.Errorf("start_task is only available to bots (a task cannot spawn child tasks)")
+	}
+	description := strings.TrimSpace(strArg(args, "description"))
+	if description == "" {
+		return "", fmt.Errorf("description is required")
+	}
+	task, err := e.CreateTask(tc.ctx, tc.bot.ID, strArg(args, "title"), description, strArg(args, "prompt"), tc.hop+1)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Task created: id=%s title=%q", task.ID, displayTaskTitle(task)), nil
+}
+
+func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, error) {
+	if !tc.bot.IsTask() {
+		return "", fmt.Errorf("complete_task is only available to tasks")
+	}
+	summary := strings.TrimSpace(strArg(args, "summary"))
+	if summary == "" {
+		return "", fmt.Errorf("summary is required")
+	}
+	facts := strings.TrimSpace(strArg(args, "facts"))
+
+	fresh, err := e.deps.Store.GetBot(tc.ctx, tc.bot.ID)
+	if err != nil {
+		return "", err
+	}
+	if fresh.TaskStatus == model.TaskStatusClosed {
+		return "", fmt.Errorf("task is already closed")
+	}
+	parent, err := e.deps.Store.GetBot(tc.ctx, tc.bot.ParentBotID)
+	if err != nil {
+		return "", err
+	}
+
+	cancelled, _ := e.deps.Store.CancelSchedulesByBot(tc.ctx, tc.bot.ID)
+	var procIDs []string
+	if r, ok := e.deps.Sandbox.(jobReassigner); ok {
+		procIDs = r.ReassignBotJobs(tc.pod.ID, tc.bot.ID, parent.ID)
+	}
+
+	result := summary
+	if facts != "" {
+		result = summary + "\n\n" + facts
+	}
+	if _, err := e.deps.Store.CloseTask(tc.ctx, tc.bot.ID, result); err != nil {
+		return "", err
+	}
+
+	payload := model.TaskEventPayload{
+		Action:          model.TaskActionCompleted,
+		TaskID:          tc.bot.ID,
+		TaskTitle:       displayTaskTitle(tc.bot),
+		Summary:         summary,
+		Facts:           facts,
+		CancelledTimers: scheduleIDs(cancelled),
+		HandedOverProcs: procIDs,
+	}
+	// Persist the completion task_event on the task's own thread (Slice 5's
+	// bottom summary card reads it here).
+	e.appendTaskEvent(tc.ctx, tc.pod, tc.bot, payload)
+
+	// Wake the parent by delivering the SAME task_event through deliver on a
+	// FRESH chain carrying hop+1 forward, so there is exactly one task_event
+	// message on the parent timeline and a later reopen cannot hijack
+	// parent<->sibling threads.
+	if nextHop := tc.hop + 1; nextHop <= e.maxHops() {
+		raw, _ := json.Marshal(payload)
+		_, _, _ = e.deliver(tc.ctx, tc.pod, parent, deliverSpec{
+			eventType:     model.EventTaskEvent,
+			content:       string(raw),
+			sender:        e.WorkspaceBotName(tc.ctx, tc.bot),
+			senderPodID:   tc.pod.ID,
+			senderPodSlug: tc.pod.Slug,
+			authority:     "delegated_user",
+			hopCount:      nextHop,
+			chainID:       newChainID(),
+			task:          tc.bot.ID,
+		})
+	}
+
+	// Terminal: stop any further tool calls this turn. The turn's own context is
+	// deliberately NOT cancelled — only a user Close cancels an active turn.
+	tc.completeTask = true
+	return fmt.Sprintf("Task completed. Result: %s", summary), nil
+}

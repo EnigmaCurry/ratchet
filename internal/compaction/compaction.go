@@ -412,6 +412,10 @@ func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.C
 		if m.EventType == model.EventBotMessage {
 			crossPod := m.SenderPodID != "" && m.PodID != "" && m.SenderPodID != m.PodID
 			content = model.FormatBotMessagePrompt(m.Sender, m.SenderPodSlug, crossPod, content)
+		} else if m.EventType == model.EventTaskEvent {
+			// task_event rows are persisted as raw JSON (for archive remapping /
+			// UI cards); render a readable summary for the model instead.
+			content = model.FormatTaskEventContent(m.Content)
 		}
 		cm := model.ChatMessage{
 			Role:       m.Role,

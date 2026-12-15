@@ -230,6 +230,26 @@ func TestBuildPromptMessagesAnnotatesBotMessages(t *testing.T) {
 	}
 }
 
+func TestBuildPromptMessagesRendersTaskEvents(t *testing.T) {
+	c := NewCompactor(nil, nil, 75, 35, 32768)
+	recent := []model.Message{
+		{
+			Seq: 1, PodID: "pod-web", Role: "user", EventType: model.EventTaskEvent,
+			Sender: "task:t1", Content: `{"task_id":"t1","task_title":"Ship it","action":"completed","summary":"deployed","facts":"v2"}`,
+		},
+	}
+	msgs := c.BuildPromptMessages("SYSTEM", nil, recent)
+	if len(msgs) != 2 { // system + the single user-role task_event
+		t.Fatalf("len = %d, want 2", len(msgs))
+	}
+	if !strings.Contains(msgs[1].Content, "Ship it") || !strings.Contains(msgs[1].Content, "deployed") {
+		t.Fatalf("task_event not rendered readably: %q", msgs[1].Content)
+	}
+	if strings.Contains(msgs[1].Content, `"task_id"`) {
+		t.Fatalf("task_event prompt leaked raw JSON: %q", msgs[1].Content)
+	}
+}
+
 func TestChooseSplitToolCallBoundary(t *testing.T) {
 	c := NewCompactor(nil, nil, 75, 35, 32768)
 	msgs := []model.Message{

@@ -1,0 +1,891 @@
+package actor
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+func (e *testEnv) addTask(id, parentID, description string) model.Bot {
+	task := model.Bot{ID: id, ParentBotID: parentID, TaskDescription: description}
+	created, err := e.store.CreateTask(context.Background(), task)
+	if err != nil {
+		panic(err)
+	}
+	return created
+}
+
+func taskEvents(env *testEnv, botID string) []model.TaskEventPayload {
+	msgs, _ := env.store.ListMessages(context.Background(), botID, 0, 0)
+	var out []model.TaskEventPayload
+	for _, m := range msgs {
+		if m.EventType != model.EventTaskEvent {
+			continue
+		}
+		var p model.TaskEventPayload
+		if json.Unmarshal([]byte(m.Content), &p) == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// effectiveBot / WorkspaceBotName / memory policy.
+// ---------------------------------------------------------------------------
+
+func TestEffectiveBotOverlaysParentConfig(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	parent.Model = "parent-model"
+	parent.VisionModel = "parent-vision"
+	parent.ReasoningEffort = "high"
+	parent.Temperature = 0.7
+	parent.ContextWindow = 32000
+	parent.SystemPrompt = "You are parent."
+	parent.Env = map[string]string{"FOO": "bar"}
+	parent.DisabledSkills = []string{"web_search"}
+	parent.TTSEnabled = true
+	parent.TTSVoice = "nova"
+	parent.TTSStyle = "chime"
+	parent.AvatarHead = model.AvatarHeadCyber
+	parent.AvatarConfig = `{"a":1}`
+	parent.DefaultCwd = "/workspace/parent"
+	if _, err := env.store.UpdateBot(ctx, parent); err != nil {
+		t.Fatal(err)
+	}
+
+	task := env.addTask("task-1", parent.ID, "do a thing")
+
+	eff := env.engine.effectiveBot(ctx, task)
+	// Identity preserved.
+	if eff.ID != task.ID || eff.Name != task.Name || eff.Kind != model.BotKindTask || eff.ParentBotID != parent.ID {
+		t.Fatalf("task identity not preserved: %+v", eff)
+	}
+	if eff.TaskDescription != "do a thing" {
+		t.Errorf("task description lost: %q", eff.TaskDescription)
+	}
+	// Live config overlaid.
+	if eff.Model != "parent-model" || eff.VisionModel != "parent-vision" || eff.ReasoningEffort != "high" {
+		t.Errorf("model overlay wrong: model=%q vision=%q reasoning=%q", eff.Model, eff.VisionModel, eff.ReasoningEffort)
+	}
+	if eff.Temperature != 0.7 || eff.ContextWindow != 32000 || eff.SystemPrompt != "You are parent." {
+		t.Errorf("config overlay wrong: %+v", eff)
+	}
+	if eff.Env["FOO"] != "bar" || len(eff.DisabledSkills) != 1 || eff.DisabledSkills[0] != "web_search" {
+		t.Errorf("env/skills overlay wrong: %+v", eff)
+	}
+	if !eff.TTSEnabled || eff.TTSVoice != "nova" || eff.TTSStyle != "chime" {
+		t.Errorf("tts overlay wrong: %+v", eff)
+	}
+	if eff.AvatarHead != model.AvatarHeadCyber || eff.AvatarConfig != `{"a":1}` || eff.DefaultCwd != "/workspace/parent" {
+		t.Errorf("avatar/cwd overlay wrong: %+v", eff)
+	}
+
+	if got := env.engine.WorkspaceBotName(ctx, task); got != "parent" {
+		t.Errorf("WorkspaceBotName(task) = %q, want parent", got)
+	}
+	if got := env.engine.WorkspaceBotName(ctx, parent); got != "parent" {
+		t.Errorf("WorkspaceBotName(bot) = %q, want parent", got)
+	}
+}
+
+func TestTaskMemoryPolicyAndParentCachedMemory(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	if err := env.store.SaveCachedMemory(ctx, parent.ID, "parent memory content"); err != nil {
+		t.Fatal(err)
+	}
+	task := env.addTask("task-1", parent.ID, "do a thing")
+
+	eff := env.engine.effectiveBot(ctx, task)
+
+	// memory_update is omitted from the task tool list.
+	defs := env.engine.toolDefinitions(pod, eff)
+	if hasTool(defs, "memory_update") {
+		t.Errorf("task tool list should omit memory_update")
+	}
+	// ... but the task tools are present.
+	for _, name := range []string{"list_tasks", "read_task", "read_parent_history", "complete_task"} {
+		if !hasTool(defs, name) {
+			t.Errorf("task tool list missing %q", name)
+		}
+	}
+
+	// Execution guard rejects memory_update for a task.
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: eff}
+	if _, err := env.engine.dispatchTool(tc, "memory_update", map[string]any{"action": "read"}); err == nil || !strings.Contains(err.Error(), "read-only") {
+		t.Errorf("expected read-only memory error, got %v", err)
+	}
+
+	// Parent cached memory resolves transparently for the task.
+	if got, err := env.store.GetCachedMemory(ctx, task.ID); err != nil || got != "parent memory content" {
+		t.Errorf("task cached memory = %q, %v; want parent content", got, err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Frozen snapshot / static prefix / roster exclusion.
+// ---------------------------------------------------------------------------
+
+func TestTaskSystemPrefixFrozenSnapshotAndRosterExclusion(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	sibling := env.addBot("bot-sibling", pod.ID, "sibling")
+
+	// Parent checkpoint + a couple of messages to freeze.
+	cp, _ := env.store.CreateCheckpoint(ctx, model.Checkpoint{BotID: parent.ID, SummaryMarkdown: "parent summary", CoveredThroughSeq: 0})
+	parent.ActiveCheckpointID = cp.ID
+	env.store.UpdateBot(ctx, parent)
+	env.store.AppendMessage(ctx, model.Message{BotID: parent.ID, PodID: pod.ID, Role: "user", Content: "recent context", Seq: 1})
+
+	task := env.addTask("task-1", parent.ID, "do a thing")
+	if task.TaskContextSnapshot == "" {
+		// Snapshot is captured on CreateTask, not on raw store.CreateTask.
+		t.Log("snapshot empty for raw store.CreateTask (expected); capturing via engine.CreateTask")
+	}
+	// Use engine.CreateTask to capture the frozen snapshot.
+	task, err := env.engine.CreateTask(ctx, parent.ID, "Fix the bug", "fix the deploy bug", "please fix it", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eff := env.engine.effectiveBot(ctx, task)
+	prefix, err := env.engine.buildSystemPrefix(ctx, pod, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prefix, "## Frozen Context Snapshot") {
+		t.Errorf("task prefix missing frozen snapshot section")
+	}
+	if !strings.Contains(prefix, "parent summary") {
+		t.Errorf("task prefix missing parent checkpoint summary")
+	}
+	if !strings.Contains(prefix, "## Current Task") || !strings.Contains(prefix, task.ID) || !strings.Contains(prefix, "Fix the bug") {
+		t.Errorf("task prefix missing current-task section: %q", prefix)
+	}
+	if !strings.Contains(prefix, "read-only for tasks") || !strings.Contains(prefix, "complete_task") {
+		t.Errorf("task prefix missing read-only MEMORY.md / complete_task policy")
+	}
+
+	// Parent's static prefix keeps NO open tasks (preserves KV cache).
+	parentPrefix, err := env.engine.buildSystemPrefix(ctx, pod, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(parentPrefix, task.ID) || strings.Contains(parentPrefix, "Fix the bug") {
+		t.Errorf("parent static prefix should not mention open tasks")
+	}
+
+	// Pod Roster excludes tasks (and the parent/sibling are both real bots).
+	if !strings.Contains(prefix, "Pod Roster") {
+		t.Errorf("task prefix missing Pod Roster")
+	}
+	if strings.Contains(prefix, task.Name) {
+		t.Errorf("Pod Roster should not include the task's internal name")
+	}
+	// The roster should list the sibling real bot.
+	if !strings.Contains(prefix, sibling.Name) {
+		t.Errorf("Pod Roster missing sibling bot %q", sibling.Name)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// start_task gating + tool dispatch.
+// ---------------------------------------------------------------------------
+
+func TestStartTaskGatedOffByDefault(t *testing.T) {
+	env, _ := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+
+	defs := env.engine.toolDefinitions(pod, parent)
+	if hasTool(defs, "start_task") {
+		t.Errorf("start_task should be gated off by default")
+	}
+	for _, name := range []string{"list_tasks", "read_task"} {
+		if !hasTool(defs, name) {
+			t.Errorf("bot tool list missing %q", name)
+		}
+	}
+
+	// Enabling the flag registers it.
+	env.engine.EnableStartTask = true
+	defs = env.engine.toolDefinitions(pod, parent)
+	if !hasTool(defs, "start_task") {
+		t.Errorf("start_task should be registered when enabled")
+	}
+}
+
+func TestStartTaskCreatesTaskAndEnqueuesInitialWork(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	env.engine.EnableStartTask = true
+	// Give the parent some context so the frozen snapshot is non-empty.
+	env.store.AppendMessage(ctx, model.Message{BotID: parent.ID, PodID: pod.ID, Role: "user", Content: "recent parent context"})
+
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: parent, chainID: "chain-1", hop: 2}
+	out, err := env.engine.toolStartTask(tc, map[string]any{
+		"description": "deploy the app",
+		"title":       "Deploy app",
+		"prompt":      "run the deploy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Task created") {
+		t.Errorf("unexpected start_task result: %q", out)
+	}
+
+	tasks, err := env.store.ListTasksByParent(ctx, parent.ID)
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d (err=%v)", len(tasks), err)
+	}
+	task := tasks[0]
+	if task.TaskTitle != "Deploy app" || !task.TaskTitleManual {
+		t.Errorf("task title/manual wrong: %+v", task)
+	}
+	if task.TaskContextSnapshot == "" {
+		t.Errorf("task snapshot should be captured")
+	}
+	// Parent got a "started" task_event.
+	evs := taskEvents(env, parent.ID)
+	if len(evs) != 1 || evs[0].Action != model.TaskActionStarted || evs[0].TaskID != task.ID {
+		t.Errorf("parent started task_event wrong: %+v", evs)
+	}
+	// Initial work was delivered at hop+1 on a fresh chain (assert on the
+	// persisted message rather than racing the mailbox slice).
+	msgs, _ := env.store.ListMessages(ctx, task.ID, 0, 0)
+	var initial *model.Message
+	for i := range msgs {
+		if msgs[i].EventType == model.EventBotMessage {
+			initial = &msgs[i]
+		}
+	}
+	if initial == nil {
+		t.Fatalf("no initial work message on task thread")
+	}
+	if initial.HopCount != 3 {
+		t.Errorf("initial work hop = %d, want 3", initial.HopCount)
+	}
+	// The chain is recorded so replies route back to the task.
+	got, err := env.store.LookupTaskByChain(ctx, initial.ChainID)
+	if err != nil || got.ID != task.ID {
+		t.Errorf("chain not recorded for task: %+v (err=%v)", got, err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// list_tasks / read_task / read_parent_history.
+// ---------------------------------------------------------------------------
+
+func TestTaskListReadTools(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+
+	task := env.addTask("task-1", parent.ID, "first task")
+	env.store.UpdateTaskTitle(ctx, task.ID, "First Task", true)
+
+	// list_tasks as the parent.
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: parent}
+	out, err := env.engine.toolListTasks(tc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, task.ID) || !strings.Contains(out, "First Task") || !strings.Contains(out, "open") {
+		t.Errorf("list_tasks output wrong: %q", out)
+	}
+
+	// read_task scoped to the parent.
+	env.store.AppendMessage(ctx, model.Message{BotID: task.ID, PodID: pod.ID, Role: "user", Content: "hello from task"})
+	out, err = env.engine.toolReadTask(tc, map[string]any{"task_id": task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "hello from task") {
+		t.Errorf("read_task output wrong: %q", out)
+	}
+
+	// read_task rejects a task from another parent.
+	other := env.addBot("bot-other", pod.ID, "other")
+	otherTask := env.addTask("task-other", other.ID, "other task")
+	if _, err := env.engine.toolReadTask(tc, map[string]any{"task_id": otherTask.ID}); err == nil {
+		t.Errorf("read_task should reject a task under another parent")
+	}
+
+	// read_parent_history is task-only.
+	env.store.AppendMessage(ctx, model.Message{BotID: parent.ID, PodID: pod.ID, Role: "user", Content: "parent context"})
+	taskTC := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: env.engine.effectiveBot(ctx, task)}
+	out, err = env.engine.toolReadParentHistory(taskTC, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "parent context") {
+		t.Errorf("read_parent_history output wrong: %q", out)
+	}
+	if _, err := env.engine.toolReadParentHistory(tc, nil); err == nil {
+		t.Errorf("read_parent_history should be rejected for a real bot")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// complete_task.
+// ---------------------------------------------------------------------------
+
+func TestCompleteTaskTerminalAndHandover(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	task := env.addTask("task-1", parent.ID, "do a thing")
+
+	// A schedule owned by the task and a running background job to hand over.
+	sc, _ := env.store.CreateSchedule(ctx, model.Schedule{BotID: task.ID, Prompt: "tick", Enabled: true})
+	env.sandbox.reassignedProcs = []string{"proc-1", "proc-2"}
+
+	// The task's turn calls complete_task; the parent's wakeup turn then
+	// acknowledges it (both use the parent's effective model).
+	env.llm.byModel[parent.Model] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{toolCall("complete_task", `{"summary":"shipped it","facts":"deployed v2"}`)}},
+		{Content: "noted"},
+	}
+
+	msg, err := env.engine.SendUserMessage(ctx, task.ID, "ryan", "please finish")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		t, _ := env.store.GetBot(ctx, task.ID)
+		return t.TaskStatus == model.TaskStatusClosed
+	}, "task closed")
+	waitFor(t, func() bool { return env.llm.requestCount() == 2 }, "parent acknowledgment turn")
+
+	closed, _ := env.store.GetBot(ctx, task.ID)
+	if !strings.Contains(closed.TaskResult, "shipped it") || !strings.Contains(closed.TaskResult, "deployed v2") {
+		t.Errorf("task result wrong: %q", closed.TaskResult)
+	}
+
+	// Schedule cancelled.
+	if _, err := env.store.GetSchedule(ctx, sc.ID); err == nil {
+		t.Errorf("task schedule should be cancelled")
+	}
+	// Background jobs handed over to the parent.
+	if len(env.sandbox.reassignedCalls) != 1 {
+		t.Fatalf("expected 1 ReassignBotJobs call, got %d", len(env.sandbox.reassignedCalls))
+	}
+	rc := env.sandbox.reassignedCalls[0]
+	if rc.fromBotID != task.ID || rc.toBotID != parent.ID {
+		t.Errorf("ReassignBotJobs args wrong: %+v", rc)
+	}
+
+	// Parent completed task_event carries timers + procs.
+	pevs := taskEvents(env, parent.ID)
+	var completed *model.TaskEventPayload
+	for i := range pevs {
+		if pevs[i].Action == model.TaskActionCompleted {
+			completed = &pevs[i]
+		}
+	}
+	if completed == nil {
+		t.Fatalf("parent missing completed task_event: %+v", pevs)
+	}
+	if len(completed.CancelledTimers) != 1 || completed.CancelledTimers[0] != sc.ID {
+		t.Errorf("cancelled timers wrong: %+v", completed.CancelledTimers)
+	}
+	if len(completed.HandedOverProcs) != 2 {
+		t.Errorf("handed over procs wrong: %+v", completed.HandedOverProcs)
+	}
+
+	// The task's own thread also carries a completion task_event (Slice 5
+	// bottom summary card).
+	tevs := taskEvents(env, task.ID)
+	foundTaskCompleted := false
+	for i := range tevs {
+		if tevs[i].Action == model.TaskActionCompleted {
+			foundTaskCompleted = true
+		}
+	}
+	if !foundTaskCompleted {
+		t.Errorf("task thread missing completed task_event: %+v", tevs)
+	}
+
+	// Parent woke up with a single task_event (not a separate bot_message),
+	// carrying hop+1 on a fresh chain (task's turn hop was 0).
+	var parentTE *model.Message
+	parentMsgs, _ := env.store.ListMessages(ctx, parent.ID, 0, 0)
+	for i := range parentMsgs {
+		if parentMsgs[i].EventType == model.EventTaskEvent {
+			parentTE = &parentMsgs[i]
+		}
+	}
+	if parentTE == nil {
+		t.Fatalf("parent not woken with task_event")
+	}
+	if parentTE.HopCount != 1 {
+		t.Errorf("parent wakeup hop = %d, want 1", parentTE.HopCount)
+	}
+	if parentTE.ChainID == msg.ChainID {
+		t.Errorf("parent wakeup should use a FRESH chain, not the task's turn chain")
+	}
+	// No stray EventBotMessage completion should remain on the parent timeline.
+	for i := range parentMsgs {
+		if parentMsgs[i].EventType == model.EventBotMessage && strings.Contains(parentMsgs[i].Content, "shipped it") {
+			t.Errorf("complete_task must not also enqueue a bot_message completion")
+		}
+	}
+
+	// The completion was terminal: exactly two LLM calls (task complete_task,
+	// then the parent's acknowledgment) and no further task iteration.
+	if env.llm.requestCount() != 2 {
+		t.Errorf("expected 2 LLM calls (task + parent ack), got %d", env.llm.requestCount())
+	}
+}
+
+func TestCompleteTaskDoubleCompleteGuardAndNotATask(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	task := env.addTask("task-1", parent.ID, "do a thing")
+	eff := env.engine.effectiveBot(ctx, task)
+
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: eff, chainID: "c", hop: 0}
+
+	// First completion succeeds.
+	if _, err := env.engine.toolCompleteTask(tc, map[string]any{"summary": "done"}); err != nil {
+		t.Fatalf("first complete_task: %v", err)
+	}
+	if !tc.completeTask {
+		t.Errorf("complete_task should mark the turn terminal")
+	}
+	// Second completion is refused.
+	if _, err := env.engine.toolCompleteTask(tc, map[string]any{"summary": "again"}); err == nil || !strings.Contains(err.Error(), "already closed") {
+		t.Errorf("double complete should be refused, got %v", err)
+	}
+	// complete_task on a real bot is refused.
+	botTC := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: parent}
+	if _, err := env.engine.toolCompleteTask(botTC, map[string]any{"summary": "x"}); err == nil {
+		t.Errorf("complete_task on a real bot should be refused")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// send_bot_message routing + task stamping.
+// ---------------------------------------------------------------------------
+
+func TestSendBotMessageTaskStampingAndChainRouting(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	sibling := env.addBot("bot-sibling", pod.ID, "sibling")
+	task := env.addTask("task-1", parent.ID, "do a thing")
+	eff := env.engine.effectiveBot(ctx, task)
+
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: eff, chainID: "task-chain", hop: 2}
+	out, err := env.engine.toolSendBotMessage(*tc, map[string]any{"to_bot": "sibling", "message": "please help"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = out
+
+	// The sibling received a task-stamped envelope: from=parent, task=taskID
+	// (assert on the persisted message, not the live mailbox slice).
+	msgs, _ := env.store.ListMessages(ctx, sibling.ID, 0, 0)
+	var mb *model.Message
+	for i := range msgs {
+		if msgs[i].EventType == model.EventBotMessage {
+			mb = &msgs[i]
+		}
+	}
+	if mb == nil {
+		t.Fatalf("sibling not messaged")
+	}
+	if mb.Sender != "parent" {
+		t.Errorf("sender should be parent name, got %q", mb.Sender)
+	}
+	if !strings.Contains(mb.Content, `from="parent"`) || !strings.Contains(mb.Content, `task="task-1"`) {
+		t.Errorf("task-stamped envelope missing from/task attrs: %q", mb.Content)
+	}
+	// The chain was recorded so replies route back to the task.
+	got, err := env.store.LookupTaskByChain(ctx, "task-chain")
+	if err != nil || got.ID != task.ID {
+		t.Errorf("chain not recorded: %+v (err=%v)", got, err)
+	}
+	// A sibling replying to the parent on that chain (task speaks as parent)
+	// routes back to the task.
+	if routed := env.engine.routeTaskTarget(ctx, parent, sibling.ID, "", "task-chain"); routed.ID != task.ID {
+		t.Errorf("chain routing should return task, got %+v", routed)
+	}
+	// A sibling replying with an explicit reply_to_task also routes to the task.
+	if routed := env.engine.routeTaskTarget(ctx, parent, sibling.ID, task.ID, ""); routed.ID != task.ID {
+		t.Errorf("reply_to_task routing should return task, got %+v", routed)
+	}
+}
+
+func TestTaskMessagesOwnParentDeliversToParent(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	task := env.addTask("task-1", parent.ID, "do a thing")
+	eff := env.engine.effectiveBot(ctx, task)
+
+	// The task's own chain maps to itself (RecordTaskChain on every outgoing
+	// message). Messaging its own parent must deliver to the parent, not bounce
+	// back onto the task.
+	if err := env.store.RecordTaskChain(ctx, "task-chain", task.ID, pod.ID); err != nil {
+		t.Fatal(err)
+	}
+	if routed := env.engine.routeTaskTarget(ctx, parent, task.ID, "", "task-chain"); routed.ID != parent.ID {
+		t.Errorf("task messaging its own parent should route to the parent, got %+v", routed)
+	}
+
+	// Full tool path: the parent receives the message.
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: eff, chainID: "task-chain", hop: 2}
+	if _, err := env.engine.toolSendBotMessage(*tc, map[string]any{"to_bot": "parent", "message": "status update"}); err != nil {
+		t.Fatal(err)
+	}
+	parentMsgs, _ := env.store.ListMessages(ctx, parent.ID, 0, 0)
+	found := false
+	for i := range parentMsgs {
+		if parentMsgs[i].EventType == model.EventBotMessage && strings.Contains(parentMsgs[i].Content, "status update") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("parent should receive the task's message")
+	}
+}
+
+func TestRouteTaskTargetReplyToTaskOverrideAndClosedFallback(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	openTask := env.addTask("task-open", parent.ID, "open")
+	closedTask := env.addTask("task-closed", parent.ID, "closed")
+	if _, err := env.store.CloseTask(ctx, closedTask.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	// reply_to_task override routes to an open task.
+	if got := env.engine.routeTaskTarget(ctx, parent, "sender", openTask.ID, "unrelated-chain"); got.ID != openTask.ID {
+		t.Errorf("reply_to_task should route to open task, got %+v", got)
+	}
+	// reply_to_task for a closed task falls back to the parent.
+	if got := env.engine.routeTaskTarget(ctx, parent, "sender", closedTask.ID, ""); got.ID != parent.ID {
+		t.Errorf("closed task should fall back to parent, got %+v", got)
+	}
+	// reply_to_task for a missing task falls back to parent.
+	if got := env.engine.routeTaskTarget(ctx, parent, "sender", "missing", ""); got.ID != parent.ID {
+		t.Errorf("missing task should fall back to parent, got %+v", got)
+	}
+	// chain routing for an open task.
+	if err := env.store.RecordTaskChain(ctx, "chain-open", openTask.ID, pod.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := env.engine.routeTaskTarget(ctx, parent, "sender", "", "chain-open"); got.ID != openTask.ID {
+		t.Errorf("chain routing should route to open task, got %+v", got)
+	}
+	// chain routing for a closed task falls back to parent.
+	if err := env.store.RecordTaskChain(ctx, "chain-closed", closedTask.ID, pod.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := env.engine.routeTaskTarget(ctx, parent, "sender", "", "chain-closed"); got.ID != parent.ID {
+		t.Errorf("closed chain task should fall back to parent, got %+v", got)
+	}
+	// no routing info routes to the target normally.
+	if got := env.engine.routeTaskTarget(ctx, parent, "sender", "", "unknown-chain"); got.ID != parent.ID {
+		t.Errorf("no routing should return target, got %+v", got)
+	}
+	// a sender never routes back onto itself.
+	if got := env.engine.routeTaskTarget(ctx, parent, openTask.ID, openTask.ID, ""); got.ID != parent.ID {
+		t.Errorf("sender must never route onto itself, got %+v", got)
+	}
+	if got := env.engine.routeTaskTarget(ctx, parent, openTask.ID, "", "chain-open"); got.ID != parent.ID {
+		t.Errorf("sender's own chain must never route onto itself, got %+v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// User Close vs mailbox guard.
+// ---------------------------------------------------------------------------
+
+func TestCloseTaskCancelsTurnSchedulesAndJobs(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	task := env.addTask("task-1", parent.ID, "do a thing")
+
+	sc, _ := env.store.CreateSchedule(ctx, model.Schedule{BotID: task.ID, Prompt: "tick", Enabled: true})
+	env.sandbox.reassignedProcs = []string{"proc-9"}
+
+	// Start a blocking turn so CloseTask cancels an active turn context.
+	env.llm.blocking = true
+	if _, err := env.engine.SendUserMessage(ctx, task.ID, "ryan", "start working"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return env.llm.requestCount() == 1 }, "blocking turn started")
+
+	closed, err := env.engine.CloseTask(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closed.TaskStatus != model.TaskStatusClosed {
+		t.Errorf("task should be closed")
+	}
+	if _, err := env.store.GetSchedule(ctx, sc.ID); err == nil {
+		t.Errorf("task schedule should be cancelled")
+	}
+	if len(env.sandbox.reassignedCalls) != 1 || env.sandbox.reassignedCalls[0].fromBotID != task.ID || env.sandbox.reassignedCalls[0].toBotID != parent.ID {
+		t.Errorf("jobs not handed over: %+v", env.sandbox.reassignedCalls)
+	}
+	// closed task_event on both parent and task threads.
+	if evs := taskEvents(env, parent.ID); len(evs) != 1 || evs[0].Action != model.TaskActionClosed {
+		t.Errorf("parent closed event wrong: %+v", evs)
+	}
+	if evs := taskEvents(env, task.ID); len(evs) != 1 || evs[0].Action != model.TaskActionClosed {
+		t.Errorf("task closed event wrong: %+v", evs)
+	}
+}
+
+func TestMailboxGuardBlocksNonUserAndAutoReopensOnUserMessage(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	task := env.addTask("task-1", parent.ID, "do a thing")
+	if _, err := env.store.CloseTask(ctx, task.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-user enqueue to a closed task is blocked.
+	closed, _ := env.store.GetBot(ctx, task.ID)
+	if _, _, err := env.engine.deliver(ctx, pod, closed, deliverSpec{eventType: model.EventBotMessage, content: "hi", sender: "sibling", hopCount: 1, chainID: "c1"}); err == nil {
+		t.Errorf("non-user enqueue to closed task should be blocked")
+	}
+
+	// A user message auto-reopens and enqueues at hop 0 on a fresh chain.
+	msg, err := env.engine.SendUserMessage(ctx, task.ID, "ryan", "reopen please")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.HopCount != 0 {
+		t.Errorf("user message should enqueue at hop 0, got %d", msg.HopCount)
+	}
+	reopened, _ := env.store.GetBot(ctx, task.ID)
+	if reopened.TaskStatus != model.TaskStatusOpen || reopened.TaskClosedAt != nil {
+		t.Errorf("task should be reopened: %+v", reopened)
+	}
+	if evs := taskEvents(env, parent.ID); len(evs) != 1 || evs[0].Action != model.TaskActionReopened {
+		t.Errorf("parent reopened event wrong: %+v", evs)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Auto-title.
+// ---------------------------------------------------------------------------
+
+func TestAutoTitleAfterFirstTurn(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	task := env.addTask("task-1", parent.ID, "deploy the api service")
+
+	env.llm.byModel[parent.Model] = []model.ChatResponse{
+		{Content: "deploy finished"}, // first turn final answer
+		{Content: "Deploy the API"},  // auto-title
+	}
+
+	if _, err := env.engine.SendUserMessage(ctx, task.ID, "ryan", "deploy it"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		t, _ := env.store.GetBot(ctx, task.ID)
+		return t.TaskTitle != ""
+	}, "task auto-titled")
+
+	got, _ := env.store.GetBot(ctx, task.ID)
+	if got.TaskTitle != "Deploy the API" {
+		t.Errorf("auto title = %q, want %q", got.TaskTitle, "Deploy the API")
+	}
+	if evs := taskEvents(env, task.ID); len(evs) != 1 || evs[0].Action != model.TaskActionTitled {
+		t.Errorf("titled event wrong: %+v", evs)
+	}
+}
+
+func TestAutoTitleRespectsManualTitle(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	task := env.addTask("task-1", parent.ID, "deploy")
+	if _, err := env.store.UpdateTaskTitle(ctx, task.ID, "Manual Title", true); err != nil {
+		t.Fatal(err)
+	}
+
+	env.llm.byModel[parent.Model] = []model.ChatResponse{{Content: "done"}}
+
+	if _, err := env.engine.SendUserMessage(ctx, task.ID, "ryan", "go"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		msgs, _ := env.store.ListMessages(ctx, task.ID, 0, 0)
+		for _, m := range msgs {
+			if m.Role == "assistant" {
+				return true
+			}
+		}
+		return false
+	}, "task turn completed")
+
+	got, _ := env.store.GetBot(ctx, task.ID)
+	if got.TaskTitle != "Manual Title" {
+		t.Errorf("manual title should be preserved, got %q", got.TaskTitle)
+	}
+	// Exactly one LLM call: no auto-title fired.
+	if env.llm.requestCount() != 1 {
+		t.Errorf("expected 1 LLM call (no auto-title), got %d", env.llm.requestCount())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Startup transient-state healing for tasks.
+// ---------------------------------------------------------------------------
+
+func TestStartupHealsTaskTransientState(t *testing.T) {
+	store := newFakeStore()
+	sandbox := newFakeSandbox()
+	ctx := context.Background()
+
+	pod, _ := store.CreatePod(ctx, model.Pod{ID: "pod-1", Slug: "pod1"})
+	parent, _ := store.CreateBot(ctx, model.Bot{ID: "bot-parent", PodID: pod.ID, Name: "parent"})
+	task, _ := store.CreateTask(ctx, model.Bot{ID: "task-1", ParentBotID: parent.ID, TaskDescription: "x"})
+	if err := store.UpdateBotState(ctx, task.ID, model.BotStateRunningTool); err != nil {
+		t.Fatal(err)
+	}
+	// A durable waiting_input task is left untouched.
+	task2, _ := store.CreateTask(ctx, model.Bot{ID: "task-2", ParentBotID: parent.ID, TaskDescription: "y"})
+	if err := store.UpdateBotState(ctx, task2.ID, model.BotStateWaitingInput); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := NewEngine(Deps{
+		Cfg:     config.Config{MaxBotHops: 12},
+		Store:   store,
+		Sandbox: sandbox,
+		LLM:     newFakeLLM(),
+	})
+	ctx2, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := engine.Start(ctx2); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := store.GetBot(ctx, task.ID)
+	if got.State != model.BotStateSleeping {
+		t.Errorf("transient task state should heal to sleeping, got %q", got.State)
+	}
+	got2, _ := store.GetBot(ctx, task2.ID)
+	if got2.State != model.BotStateWaitingInput {
+		t.Errorf("waiting_input task should be preserved, got %q", got2.State)
+	}
+}
+
+// TestBatchedMultiChainSiblingReplyRouting covers the batched multi-chain
+// sibling turn: the sibling receives a parent message on chain A and a
+// task-stamped message on chain B in one turn, echoes reply_to_task for the
+// task (landing on the task) and a plain reply on chain A (landing on parent).
+func TestBatchedMultiChainSiblingReplyRouting(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	sibling := env.addBot("bot-sibling", pod.ID, "sibling")
+	task := env.addTask("task-1", parent.ID, "do a thing")
+
+	now := time.Now().UTC()
+	envA := formatEnvelope(model.EventBotMessage, pod.Slug, "parent", pod.Slug, "delegated_user", false, 1, 12, "", "", "", now, "parent says hi")
+	msgA, _ := env.store.AppendMessage(ctx, model.Message{BotID: sibling.ID, PodID: pod.ID, Role: "user", EventType: model.EventBotMessage, Sender: "parent", SenderPodID: pod.ID, SenderPodSlug: pod.Slug, ChainID: "chain-A", HopCount: 1, Content: envA})
+	envB := formatEnvelope(model.EventBotMessage, pod.Slug, "parent", pod.Slug, "delegated_user", false, 1, 12, "", "", task.ID, now, "task says hi")
+	msgB, _ := env.store.AppendMessage(ctx, model.Message{BotID: sibling.ID, PodID: pod.ID, Role: "user", EventType: model.EventBotMessage, Sender: "parent", SenderPodID: pod.ID, SenderPodSlug: pod.Slug, ChainID: "chain-B", HopCount: 1, Content: envB})
+
+	// Enqueue both mailbox events (already appended) and wake the sibling once.
+	for _, m := range []model.Message{msgA, msgB} {
+		payload, _ := json.Marshal(inboxPayload{Content: m.Content, Sender: m.Sender, SenderPodID: m.SenderPodID, SenderPodSlug: m.SenderPodSlug, AlreadyAppended: true})
+		env.store.EnqueueMailbox(ctx, model.MailboxEvent{BotID: sibling.ID, PodID: pod.ID, SenderPodID: pod.ID, EventType: model.EventBotMessage, Payload: payload, ChainID: m.ChainID, HopCount: m.HopCount, Status: model.MailboxPending, CreatedAt: now})
+	}
+	env.engine.wake(sibling.ID)
+
+	// Sibling echoes reply_to_task on the task-stamped reply; the chain-A reply
+	// omits it.
+	env.llm.byModel["sibling-model"] = []model.ChatResponse{
+		{ToolCalls: []model.ToolCall{
+			toolCall("send_bot_message", `{"to_bot":"parent","message":"re: task","reply_to_task":"task-1"}`),
+			toolCall("send_bot_message", `{"to_bot":"parent","message":"re: chain A"}`),
+		}},
+		{Content: "replied"},
+	}
+
+	waitFor(t, func() bool {
+		tmsgs, _ := env.store.ListMessages(ctx, task.ID, 0, 0)
+		for _, m := range tmsgs {
+			if m.EventType == model.EventBotMessage && strings.Contains(m.Content, "re: task") {
+				return true
+			}
+		}
+		return false
+	}, "task received echoed reply")
+	waitFor(t, func() bool {
+		pmsgs, _ := env.store.ListMessages(ctx, parent.ID, 0, 0)
+		for _, m := range pmsgs {
+			if m.EventType == model.EventBotMessage && strings.Contains(m.Content, "re: chain A") {
+				return true
+			}
+		}
+		return false
+	}, "parent received chain-A reply")
+
+	// The parent must NOT receive the task reply, and the task must NOT receive
+	// the chain-A reply.
+	tmsgs, _ := env.store.ListMessages(ctx, task.ID, 0, 0)
+	for _, m := range tmsgs {
+		if m.EventType == model.EventBotMessage && strings.Contains(m.Content, "re: chain A") {
+			t.Errorf("chain-A reply should land on the parent, not the task")
+		}
+	}
+	pmsgs, _ := env.store.ListMessages(ctx, parent.ID, 0, 0)
+	for _, m := range pmsgs {
+		if m.EventType == model.EventBotMessage && strings.Contains(m.Content, "re: task") {
+			t.Errorf("task reply should land on the task, not the parent")
+		}
+	}
+}
+
+// TestTaskEventFormatAndPriority covers the envelope + priority handling for
+// the new task_event type and its readable prompt rendering.
+func TestTaskEventFormatAndPriority(t *testing.T) {
+	if got := priorityForEventType(model.EventTaskEvent); got != model.PriorityExternal {
+		t.Errorf("task_event priority = %v, want %v", got, model.PriorityExternal)
+	}
+	env := formatEnvelope(model.EventTaskEvent, "pod1", "ratchet", "", "authority", false, 0, 12, "", "", "", time.Now(), `{"task_id":"t1"}`)
+	if !strings.Contains(env, `type="task_event"`) {
+		t.Errorf("task_event envelope wrong: %q", env)
+	}
+	// A task-stamped bot message carries both from and task attributes.
+	stamped := formatEnvelope(model.EventBotMessage, "pod1", "parent", "pod1", "delegated_user", false, 2, 12, "", "", "task-9", time.Now(), "hi")
+	if !strings.Contains(stamped, `from="parent"`) || !strings.Contains(stamped, `task="task-9"`) {
+		t.Errorf("task-stamped envelope wrong: %q", stamped)
+	}
+	// task_event JSON is rendered readably for prompts (not raw JSON).
+	readable := model.FormatTaskEventContent(`{"task_id":"t1","task_title":"Ship it","action":"completed","summary":"deployed"}`)
+	if !strings.Contains(readable, `Ship it`) || !strings.Contains(readable, "deployed") {
+		t.Errorf("task_event prompt rendering wrong: %q", readable)
+	}
+	if strings.Contains(readable, `"task_id"`) {
+		t.Errorf("task_event prompt rendering should not leak raw JSON keys: %q", readable)
+	}
+}
