@@ -135,6 +135,7 @@ const (
 	AvatarHeadPaddle       = "paddle"
 	AvatarHeadOscilloscope = "oscilloscope"
 	AvatarHeadCRT          = "crt"
+	AvatarHeadEcho         = "echo"
 )
 
 // RatchetColorThemes enumerates the canonical phosphor color themes for the
@@ -154,6 +155,10 @@ var RatchetColorThemes = []string{
 // single phosphor color on a dark screen (the "crt" and "oscilloscope" heads).
 // The first is the default.
 var PhosphorThemes = []string{"green", "amber", "greyscale", "purple"}
+
+// EchoThemes enumerates the color themes of the "echo" avatar head. The first
+// is the default.
+var EchoThemes = []string{"cyan", "green", "amber", "greyscale", "purple", "crimson"}
 
 // RatchetHeadShapes enumerates the 3D head morph presets for the ratchet avatar.
 var RatchetHeadShapes = []string{"standard", "warden", "titan", "scout", "visor", "savant"}

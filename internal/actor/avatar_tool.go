@@ -64,10 +64,10 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 	explicitHead := avatarHeadArg != ""
 	if explicitHead {
 		switch avatarHeadArg {
-		case model.AvatarHeadRatchet, model.AvatarHeadGoldeneye, model.AvatarHeadCyber, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT:
+		case model.AvatarHeadRatchet, model.AvatarHeadGoldeneye, model.AvatarHeadCyber, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT, model.AvatarHeadEcho:
 			fresh.AvatarHead = avatarHeadArg
 		default:
-			return "", fmt.Errorf("avatar_head must be 'ratchet', 'goldeneye', 'cyber', 'paddle', 'oscilloscope', or 'crt'")
+			return "", fmt.Errorf("avatar_head must be 'ratchet', 'goldeneye', 'cyber', 'paddle', 'oscilloscope', 'crt', or 'echo'")
 		}
 	}
 
@@ -93,6 +93,14 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 			return "", fmt.Errorf("crt_theme must be one of %v", model.PhosphorThemes)
 		}
 		cfgMap["crtTheme"] = v
+	}
+
+	// echo_theme: the color theme of the "echo" head.
+	if v := strings.ToLower(strings.TrimSpace(strArg(args, "echo_theme"))); v != "" {
+		if !containsString(model.EchoThemes, v) {
+			return "", fmt.Errorf("echo_theme must be one of %v", model.EchoThemes)
+		}
+		cfgMap["echoTheme"] = v
 	}
 
 	// oscilloscope_theme: the phosphor color theme of the "oscilloscope" head.
@@ -426,6 +434,7 @@ func avatarSummary(bot model.Bot) (string, error) {
 		"avatar_config":     cfg,
 		"ratchet_themes":    model.RatchetColorThemes,
 		"phosphor_themes":   model.PhosphorThemes,
+		"echo_themes":       model.EchoThemes,
 		"head_shapes":       model.RatchetHeadShapes,
 		"torso_shapes":      model.RatchetTorsoShapes,
 		"chest_styles":      model.RatchetChestStyles,

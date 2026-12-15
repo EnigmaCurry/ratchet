@@ -40,7 +40,8 @@ import {
 import { MorseKeyer, emitMorsePaddle } from "./morse-paddle.js";
 import { emitOscilloscope } from "./oscilloscope.js";
 import { CrtHeadRenderer, drawCrtHead2D, CRT_RES, CRT_COMPACT_RES } from "./crt-head.js";
-import { PHOSPHOR_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemeId } from "./phosphor-themes.js";
+import { emitEcho } from "./echo.js";
+import { PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId } from "./phosphor-themes.js";
 
 // ---------------------------------------------------------------------------
 // Tiny vector / matrix math (three.js is intentionally not imported)
@@ -1675,11 +1676,12 @@ class Canvas2DRenderer {
     else if (hid === "goldeneye") this.renderGoldeneye(state);
     else if (hid === "paddle") this.renderFlatBeams(state, emitMorsePaddle);
     else if (hid === "oscilloscope") this.renderFlatBeams(state, emitOscilloscope);
+    else if (hid === "echo") this.renderFlatBeams(state, emitEcho);
     else if (hid === "crt") drawCrtHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else this.renderRatchet(state);
   }
 
-  // Flat beam heads (Morse paddle, oscilloscope): stroke the same vector beams
+  // Flat beam heads (Morse paddle, oscilloscope, echo): stroke the same vector beams
   // the WebGL path emits.
   renderFlatBeams(state, emitHead) {
     const c = this.ctx;
@@ -2140,11 +2142,12 @@ class RatchetBeamRenderer {
     this.thickness = compact ? 1.22 : 1;
     this.vertCount = 0;
     const flatHead = normalizeAvatarHead(state.headId);
-    if (flatHead === "paddle" || flatHead === "oscilloscope") {
+    if (flatHead === "paddle" || flatHead === "oscilloscope" || flatHead === "echo") {
       // Flat pre-projected beams through the same phosphor pipeline.
       this.head = 0;
       this.thickness = 1;
       if (flatHead === "paddle") emitMorsePaddle(this, state);
+      else if (flatHead === "echo") emitEcho(this, state);
       else emitOscilloscope(this, state);
       return;
     }
@@ -2371,6 +2374,7 @@ const AVATAR_HEADS = [
   { id: "paddle", label: "paddle (Morse iambic key)", hasOwnNameplate: false },
   { id: "oscilloscope", label: "oscilloscope (Lissajous trace)", hasOwnNameplate: false },
   { id: "crt", label: "crt (robot with a CRT head)", hasOwnNameplate: false },
+  { id: "echo", label: "echo (sliced hologram head)", hasOwnNameplate: false },
 ];
 
 // Normalize any stored / legacy head id down to one of the catalog entries:
@@ -2379,6 +2383,7 @@ const AVATAR_HEADS = [
 //   "paddle" -> "paddle" (vector Morse iambic paddle)
 //   "oscilloscope" -> "oscilloscope" (vector X-Y scope, voice as a Lissajous trace)
 //   "crt", "crt-head" -> "crt" (low-poly robot with a pixel face on a CRT head)
+//   "echo" -> "echo" (holographic head rebuilt from stacked scan slices)
 //   "" (unset), "default", "ratchet", or anything unknown -> "ratchet" (default)
 function normalizeAvatarHead(id) {
   const v = String(id || "").trim().toLowerCase();
@@ -2387,6 +2392,7 @@ function normalizeAvatarHead(id) {
   if (v === "paddle") return "paddle";
   if (v === "oscilloscope") return "oscilloscope";
   if (v === "crt" || v === "crt-head") return "crt";
+  if (v === "echo") return "echo";
   return "ratchet";
 }
 
@@ -2670,9 +2676,9 @@ function frame(now) {
   rafId = null;
   if (!isVisible()) return;
   rafId = requestAnimationFrame(frame);
-  // The Morse paddle keys 60 ms dits, and the oscilloscope trace follows the
-  // voice directly, so both need full frame rate while talking.
-  const fastHead = currentHeadId === "paddle" || currentHeadId === "oscilloscope";
+  // The Morse paddle keys 60 ms dits, and the oscilloscope trace and echo's
+  // slices follow the voice directly, so they need full frame rate while talking.
+  const fastHead = currentHeadId === "paddle" || currentHeadId === "oscilloscope" || currentHeadId === "echo";
   const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && fastHead) ? 16 : 48;
   if (now - last < minFrameMs) return;
   const dt = Math.min((now - last) / 1000, 0.1);
@@ -2992,7 +2998,7 @@ function avatarLookConfig(headId, avatarConfig) {
   const key = PHOSPHOR_THEME_KEYS[norm];
   if (key) {
     const theme = phosphorThemeId(avatarConfig, norm);
-    return theme === "green" ? "" : JSON.stringify({ [key]: theme });
+    return theme === phosphorThemesFor(norm)[0].id ? "" : JSON.stringify({ [key]: theme });
   }
   return "";
 }
@@ -3701,8 +3707,8 @@ export {
   GOLDENEYE_PRESETS,
   GOLDENEYE_SHAPES,
   RATCHET_THEMES,
-  PHOSPHOR_THEMES,
   PHOSPHOR_THEME_KEYS,
+  phosphorThemesFor,
   phosphorThemeId,
   RATCHET_HEAD_SHAPES,
   RATCHET_TORSO_SHAPES,

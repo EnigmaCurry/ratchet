@@ -2192,6 +2192,22 @@ func TestConfigureAvatarTool(t *testing.T) {
 		t.Fatalf("oscilloscope head = %q, cfg = %v", got.AvatarHead, cfg)
 	}
 
+	// Echo has its own theme list.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{
+		"avatar_head": "echo",
+		"echo_theme":  "crimson",
+	}); err != nil {
+		t.Fatalf("configure_avatar echo: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if got.AvatarHead != model.AvatarHeadEcho || cfg["echoTheme"] != "crimson" {
+		t.Fatalf("echo head = %q, cfg = %v", got.AvatarHead, cfg)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"crt_theme": "cyan"}); err == nil {
+		t.Fatal("configure_avatar accepted an echo-only theme for crt_theme")
+	}
+
 	// A bot_updated SSE event was broadcast for the bot.
 	sawBotUpdated := false
 loop:

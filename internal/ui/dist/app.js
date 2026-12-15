@@ -1,4 +1,4 @@
-import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
+import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
 import { paintGoldeneyeTemplate, paintGoldeneyeTorsoTemplate, GOLDENEYE_TORSO_PRESETS, GOLDENEYE_TORSO_STYLES } from "/goldeneye.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -9905,6 +9905,15 @@ async function togglePodSkill(podId, cb) {
 const GOLDENEYE_CONFIG_KEYS = ["preset", "shape", "eyeColor", "texture", "torsoPreset", "torsoStyle", "torsoTexture", "retro"];
 const RATCHET_CONFIG_KEYS = ["ratchetTheme", "ratchetColors", "headShape", "torsoShape", "ratchetMorph", "chestStyle", "chestIcon", "chestSvg", "title"];
 
+// <option>s for the colour themes a phosphor head offers, with the bot's
+// current theme for that head selected.
+function phosphorThemeOptions(head, avatarConfig) {
+  const current = phosphorThemeId(avatarConfig || "", head);
+  return phosphorThemesFor(head)
+    .map((t) => `<option value="${escAttr(t.id)}" ${t.id === current ? "selected" : ""}>${esc(t.label)}</option>`)
+    .join("");
+}
+
 // Writes the colour theme picked in the bot form into `cfg`, for the heads
 // whose only option is a phosphor colour theme.
 function applyPhosphorThemeFromForm(cfg, form, head) {
@@ -10427,10 +10436,9 @@ function openBotModal(existing, podId, opts = {}) {
       </div>
     </div>`;
 
-  const phosphorTheme = phosphorThemeId(b.avatar_config || "", avatarHead);
   const phosphorPanel = `
     <div id="bot-phosphor-panel" class="vault-pod-box" style="margin:6px 0 12px" ${PHOSPHOR_THEME_KEYS[avatarHead] ? "" : "hidden"}>
-      ${field("Color theme", `<select name="phosphor_theme" id="bot-phosphor-theme">${PHOSPHOR_THEMES.map((t) => `<option value="${escAttr(t.id)}" ${t.id === phosphorTheme ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select>`)}
+      ${field("Color theme", `<select name="phosphor_theme" id="bot-phosphor-theme">${phosphorThemeOptions(avatarHead, b.avatar_config)}</select>`)}
     </div>`;
 
   const pod = state.pods.find((p) => p.id === podId) || null;
@@ -10622,12 +10630,12 @@ function openBotModal(existing, podId, opts = {}) {
         syncAvatarTVMeta();
       };
       if (avatarSel) {
-        // A bot keeps a separate theme for each phosphor head, so the picker
-        // follows the head that is selected.
+        // Each phosphor head has its own themes and a bot keeps a separate
+        // choice for each, so the picker follows the head that is selected.
         avatarSel.addEventListener("change", () => {
           const head = normalizeAvatarHead(avatarSel.value);
           if (phosphorSel && PHOSPHOR_THEME_KEYS[head]) {
-            phosphorSel.value = phosphorThemeId(existing ? existing.avatar_config : "", head);
+            phosphorSel.innerHTML = phosphorThemeOptions(head, existing ? existing.avatar_config : "");
           }
           syncModalAvatarPreview();
         });
