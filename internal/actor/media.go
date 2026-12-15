@@ -148,10 +148,12 @@ func (e *Engine) syncPodMediaToSandbox(ctx context.Context, pod model.Pod, bot m
 		return
 	}
 	booted := false
+	var synced []string
 	for _, f := range files {
 		dest := "/workspace/uploads/" + f.Filename
 		active, err := e.deps.Sandbox.WriteFileBytesIfActive(ctx, pod, dest, f.Data)
 		if err == nil && active {
+			synced = append(synced, dest)
 			continue
 		}
 		if !booted {
@@ -163,7 +165,12 @@ func (e *Engine) syncPodMediaToSandbox(ctx context.Context, pod model.Pod, bot m
 				Command:     "mkdir -p /workspace/uploads",
 				WaitSeconds: 30,
 			})
-			_, _ = e.deps.Sandbox.WriteFileBytesIfActive(ctx, pod, dest, f.Data)
+			if active, err := e.deps.Sandbox.WriteFileBytesIfActive(ctx, pod, dest, f.Data); err == nil && active {
+				synced = append(synced, dest)
+			}
 		}
+	}
+	if len(synced) > 0 {
+		e.publishWorkspaceChanged(pod, bot.ID, synced, "media_sync")
 	}
 }

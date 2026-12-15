@@ -378,6 +378,7 @@ func (e *Engine) toolBash(tc toolCtx, args map[string]any) (string, error) {
 	if res.Backgrounded {
 		return fmt.Sprintf("Background process started: proc_id=%s log=%s", res.ProcID, res.LogPath), nil
 	}
+	e.publishWorkspaceChanged(tc.pod, tc.bot.ID, nil, "bash")
 	inline, blobID, _ := e.spill(tc.pod.ID, res.Output)
 	var b strings.Builder
 	fmt.Fprintf(&b, "exit_code: %d\n", res.ExitCode)
@@ -704,6 +705,7 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 	if _, err := e.deps.Sandbox.WriteWorkspaceFile(tc.ctx, tc.pod, cleanOut, bytes.NewReader(writeData)); err != nil {
 		return "", err
 	}
+	e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{cleanOut}, "generate_image")
 
 	msg := fmt.Sprintf("Generated image saved to %s (%s, %d bytes).", cleanOut, res.MIME, len(writeData))
 
@@ -750,12 +752,28 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 	return msg, nil
 }
 
+func normalizeWorkspaceEventPath(bot model.Bot, rawPath string) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		base := bot.DefaultCwd
+		if base == "" {
+			base = "/workspace"
+		}
+		p = filepath.Join(base, p)
+	}
+	return filepath.Clean(p)
+}
+
 func (e *Engine) toolWriteFile(tc toolCtx, args map[string]any) (string, error) {
 	path := strArg(args, "path")
 	content := strArg(args, "content")
 	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path is required")
 	}
+	cleanPath := normalizeWorkspaceEventPath(tc.bot, path)
 	if boolArg(args, "append", false) {
 		existing, rerr := e.deps.Sandbox.ReadFileBytes(tc.ctx, tc.pod, path, 16*1024*1024)
 		if rerr != nil {
@@ -771,18 +789,22 @@ func (e *Engine) toolWriteFile(tc toolCtx, args map[string]any) (string, error) 
 		if err := e.deps.Sandbox.WriteFile(tc.ctx, tc.pod, path, combined); err != nil {
 			return "", err
 		}
+		e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{cleanPath}, "write_file")
 		return fmt.Sprintf("Appended %d bytes to %s (total %d bytes).", len(content), path, len(combined)), nil
 	}
 	if err := e.deps.Sandbox.WriteFile(tc.ctx, tc.pod, path, content); err != nil {
 		return "", err
 	}
+	e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{cleanPath}, "write_file")
 	return fmt.Sprintf("Wrote %d bytes to %s.", len(content), path), nil
 }
 
 func (e *Engine) toolEditFile(tc toolCtx, args map[string]any) (string, error) {
-	if err := e.deps.Sandbox.EditFile(tc.ctx, tc.pod, strArg(args, "path"), strArg(args, "target"), strArg(args, "replacement")); err != nil {
+	rawPath := strArg(args, "path")
+	if err := e.deps.Sandbox.EditFile(tc.ctx, tc.pod, rawPath, strArg(args, "target"), strArg(args, "replacement")); err != nil {
 		return "", err
 	}
+	e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{normalizeWorkspaceEventPath(tc.bot, rawPath)}, "edit_file")
 	return "Edit applied.", nil
 }
 
@@ -860,6 +882,9 @@ func (e *Engine) toolManageProcess(tc toolCtx, args map[string]any) (string, err
 	out, err := e.deps.Sandbox.ManageProcess(tc.ctx, tc.pod, action, procID, tail)
 	if err != nil {
 		return "", err
+	}
+	if action == "kill" {
+		e.publishWorkspaceChanged(tc.pod, tc.bot.ID, nil, "manage_process")
 	}
 	inline, blobID, _ := e.spill(tc.pod.ID, out)
 	if blobID != "" {
@@ -1234,6 +1259,7 @@ func (e *Engine) toolMemoryUpdate(tc toolCtx, args map[string]any) (string, erro
 			return "", err
 		}
 		_ = e.deps.Store.SaveCachedMemory(tc.ctx, tc.bot.ID, content)
+		e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{memPath}, "memory_update")
 		return "MEMORY.md updated.", nil
 	default:
 		return "", fmt.Errorf("unknown action %q", action)
