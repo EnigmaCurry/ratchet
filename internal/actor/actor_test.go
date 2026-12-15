@@ -2250,6 +2250,15 @@ func TestConfigureAvatarTool(t *testing.T) {
 		t.Fatal("configure_avatar accepted an unknown axiom_projection")
 	}
 
+	// Crease is selectable and has no options of its own.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"avatar_head": "crease"}); err != nil {
+		t.Fatalf("configure_avatar crease: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	if got.AvatarHead != model.AvatarHeadCrease {
+		t.Fatalf("crease head = %q", got.AvatarHead)
+	}
+
 	// A bot_updated SSE event was broadcast for the bot.
 	sawBotUpdated := false
 loop:

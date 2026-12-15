@@ -42,6 +42,7 @@ import { emitOscilloscope } from "./oscilloscope.js";
 import { CrtHeadRenderer, drawCrtHead2D, CRT_RES, CRT_COMPACT_RES } from "./crt-head.js";
 import { NixieHeadRenderer, drawNixieHead2D, NIXIE_COMPACT_RES } from "./nixie-head.js";
 import { TraceHeadRenderer, drawTraceHead2D, TRACE_COMPACT_RES } from "./trace-head.js";
+import { CreaseHeadRenderer, drawCreaseHead2D, CREASE_COMPACT_RES, creaseTurning } from "./crease-head.js";
 import { emitEcho } from "./echo.js";
 import { emitAxiom } from "./axiom.js";
 import { PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId } from "./phosphor-themes.js";
@@ -1684,6 +1685,7 @@ class Canvas2DRenderer {
     else if (hid === "crt") drawCrtHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else if (hid === "nixie") drawNixieHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else if (hid === "trace") drawTraceHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
+    else if (hid === "crease") drawCreaseHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else this.renderRatchet(state);
   }
 
@@ -2222,6 +2224,7 @@ class CompositeAvatarRenderer {
     this.crt = null;
     this.nixie = null;
     this.trace = null;
+    this.crease = null;
     this.fallback2d = null;
     this.lastKey = "";
     this.onBakeDone = null;
@@ -2261,6 +2264,7 @@ class CompositeAvatarRenderer {
     this.crt = null;
     this.nixie = null;
     this.trace = null;
+    this.crease = null;
     this.fallback2d = null;
     if (gl) {
       try {
@@ -2306,14 +2310,20 @@ class CompositeAvatarRenderer {
         if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] trace head init failed:", err);
         this.trace = null;
       }
+      try {
+        this.crease = new CreaseHeadRenderer(this.canvas, gl);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] crease head init failed:", err);
+        this.crease = null;
+      }
     }
-    if (!this.cyber && !this.ratchet && !this.goldeneye && !this.crt && !this.nixie && !this.trace) {
+    if (!this.cyber && !this.ratchet && !this.goldeneye && !this.crt && !this.nixie && !this.trace && !this.crease) {
       this.fallback2d = new Canvas2DRenderer(this.canvas);
     }
   }
 
   isWebGL() {
-    return !!(this.gl && (this.cyber || this.ratchet || this.goldeneye || this.crt || this.nixie || this.trace));
+    return !!(this.gl && (this.cyber || this.ratchet || this.goldeneye || this.crt || this.nixie || this.trace || this.crease));
   }
 
   render(state) {
@@ -2335,6 +2345,8 @@ class CompositeAvatarRenderer {
       if (this.nixie) this.nixie.render(state);
     } else if (headId === "trace") {
       if (this.trace) this.trace.render(state);
+    } else if (headId === "crease") {
+      if (this.crease) this.crease.render(state);
     } else if (this.ratchet) {
       this.ratchet.render(state);
     }
@@ -2371,6 +2383,12 @@ class CompositeAvatarRenderer {
     } else if (headId === "trace") {
       // Smooth, and sharp enough for the circuit traces to read.
       const sz = compact ? TRACE_COMPACT_RES : Math.min(640, Math.max(320, Math.round(300 * (window.devicePixelRatio || 1))));
+      this.canvas.width = sz;
+      this.canvas.height = sz;
+      this.canvas.classList.remove("is-pixelated");
+    } else if (headId === "crease") {
+      // Smooth, and sharp enough for the crease lines to read.
+      const sz = compact ? CREASE_COMPACT_RES : Math.min(720, Math.max(320, Math.round(320 * (window.devicePixelRatio || 1))));
       this.canvas.width = sz;
       this.canvas.height = sz;
       this.canvas.classList.remove("is-pixelated");
@@ -2416,6 +2434,7 @@ const AVATAR_HEADS = [
   { id: "echo", label: "echo (sliced hologram head)", hasOwnNameplate: false },
   { id: "nixie", label: "nixie (vacuum-tube robot head)", hasOwnNameplate: false },
   { id: "trace", label: "trace (transparent circuitry head)", hasOwnNameplate: false },
+  { id: "crease", label: "crease (kinetic origami sculpture)", hasOwnNameplate: false },
   { id: "axiom", label: "axiom (nested geometric solids)", hasOwnNameplate: false },
 ];
 
@@ -2429,6 +2448,7 @@ const AVATAR_HEADS = [
 //   "nixie" -> "nixie" (hanging electromechanical head with vacuum-tube eyes)
 //   "trace" -> "trace" (transparent head with its circuitry on show)
 //   "axiom" -> "axiom" (four nested Platonic solids, no face)
+//   "crease" -> "crease" (folding origami sculpture, no face)
 //   "" (unset), "default", "ratchet", or anything unknown -> "ratchet" (default)
 function normalizeAvatarHead(id) {
   const v = String(id || "").trim().toLowerCase();
@@ -2440,6 +2460,7 @@ function normalizeAvatarHead(id) {
   if (v === "echo") return "echo";
   if (v === "nixie") return "nixie";
   if (v === "trace") return "trace";
+  if (v === "crease") return "crease";
   if (v === "axiom") return "axiom";
   return "ratchet";
 }
@@ -2726,9 +2747,11 @@ function frame(now) {
   rafId = requestAnimationFrame(frame);
   // The Morse paddle keys 60 ms dits, and the oscilloscope trace and echo's
   // slices follow the voice directly, so they need full frame rate while talking.
-  const fastHead = currentHeadId === "paddle" || currentHeadId === "oscilloscope" || currentHeadId === "echo" || currentHeadId === "nixie" || currentHeadId === "trace" || currentHeadId === "axiom";
-  // Trace's and axiom's signals race round while they think, which needs it too.
-  const racing = (currentHeadId === "trace" || currentHeadId === "axiom") && busyMix > 0.05;
+  const fastHead = currentHeadId === "paddle" || currentHeadId === "oscilloscope" || currentHeadId === "echo" || currentHeadId === "nixie" || currentHeadId === "trace" || currentHeadId === "axiom" || currentHeadId === "crease";
+  // Trace's and axiom's signals race round while they think, and crease's
+  // folds circle its wings, which needs it too. So does crease turning right
+  // round, which it also does when left alone.
+  const racing = ((currentHeadId === "trace" || currentHeadId === "axiom" || currentHeadId === "crease") && busyMix > 0.05) || (currentHeadId === "crease" && creaseTurning());
   const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && fastHead) || racing ? 16 : 48;
   if (now - last < minFrameMs) return;
   const dt = Math.min((now - last) / 1000, 0.1);
