@@ -711,3 +711,106 @@ func TestPodArchiveTaskRoundTrip(t *testing.T) {
 		t.Fatalf("post-restore task name collided: %q", task3.Name)
 	}
 }
+
+func TestPodArchivePreservesResolvedToolErrors(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{
+		AuthMode:             "proxy",
+		AuthUserHeader:       "X-Forwarded-User",
+		DataDir:              filepath.Join(tmp, "data"),
+		BlobsDir:             filepath.Join(tmp, "blobs"),
+		LLMDefaultModel:      "llm-default",
+		DefaultContextTokens: 4096,
+		MaxBotHops:           12,
+	}
+	sb := newFakeSandbox()
+	fa := &fakeActor{st: st}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Actor:           fa,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("X-Forwarded-User", taskTestUser)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	ctx := context.Background()
+
+	podA, err := st.CreatePod(ctx, model.Pod{Slug: "srcres", DisplayName: "Src Res"})
+	if err != nil {
+		t.Fatalf("CreatePod A: %v", err)
+	}
+	botA, err := st.CreateBot(ctx, model.Bot{PodID: podA.ID, Name: "builder", DisplayName: "Builder", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot A: %v", err)
+	}
+	if _, err := st.AppendMessage(ctx, model.Message{
+		BotID:      botA.ID,
+		PodID:      podA.ID,
+		Role:       "tool",
+		EventType:  model.EventToolResult,
+		Content:    "exit_code: 1\nmissing dependency",
+		ToolCallID: "call_resolved",
+	}); err != nil {
+		t.Fatalf("AppendMessage resolved: %v", err)
+	}
+	if _, err := st.AppendMessage(ctx, model.Message{
+		BotID:      botA.ID,
+		PodID:      podA.ID,
+		Role:       "tool",
+		EventType:  model.EventToolResult,
+		Content:    "error: still broken",
+		ToolCallID: "call_unresolved",
+	}); err != nil {
+		t.Fatalf("AppendMessage unresolved: %v", err)
+	}
+	if _, err := st.MarkToolErrorResolved(ctx, botA.ID, "call_resolved", "Fixed via /api/pods/"+podA.ID+"/files"); err != nil {
+		t.Fatalf("MarkToolErrorResolved: %v", err)
+	}
+
+	rec := do(http.MethodGet, "/api/pods/"+podA.ID+"/workspace/export", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export = %d: %s", rec.Code, rec.Body.String())
+	}
+	archiveBytes := append([]byte(nil), rec.Body.Bytes()...)
+
+	podB, err := st.CreatePod(ctx, model.Pod{Slug: "dstres", DisplayName: "Dst Res"})
+	if err != nil {
+		t.Fatalf("CreatePod B: %v", err)
+	}
+	rec = do(http.MethodPost, "/api/pods/"+podB.ID+"/workspace/import", string(archiveBytes))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	restoredBot, err := st.GetBotByPodAndName(ctx, podB.ID, "builder")
+	if err != nil {
+		t.Fatalf("GetBotByPodAndName B: %v", err)
+	}
+	msgs, err := st.ListMessages(ctx, restoredBot.ID, 0, 10)
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("ListMessages restored = %+v, %v", msgs, err)
+	}
+	if !msgs[0].ToolErrorResolved || msgs[0].ToolErrorResolution != "Fixed via /api/pods/"+podB.ID+"/files" {
+		t.Fatalf("restored resolved tool message mismatch: %+v", msgs[0])
+	}
+	if msgs[1].ToolErrorResolved || msgs[1].ToolErrorResolution != "" {
+		t.Fatalf("restored unresolved tool message mismatch: %+v", msgs[1])
+	}
+}

@@ -10,9 +10,11 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
+const messageSelectCols = `SELECT m.seq, m.bot_id, m.pod_id, m.role, m.event_type, m.sender, m.sender_pod_id, m.chain_id, m.hop_count, m.content, m.reasoning_content, m.tool_calls_json, m.tool_call_id, m.tool_error_resolved, m.tool_error_resolution, m.blob_id, m.token_estimate, m.created_at, p.slug, COALESCE((SELECT ep.encrypted FROM pods ep WHERE ep.id = m.pod_id), 0)`
+
 // messageSelect joins pods for SenderPodSlug. SenderPodID/SenderPodSlug are
 // NULL when empty.
-const messageSelect = `SELECT m.seq, m.bot_id, m.pod_id, m.role, m.event_type, m.sender, m.sender_pod_id, m.chain_id, m.hop_count, m.content, m.reasoning_content, m.tool_calls_json, m.tool_call_id, m.blob_id, m.token_estimate, m.created_at, p.slug
+const messageSelect = messageSelectCols + `
 FROM messages m LEFT JOIN pods p ON p.id = m.sender_pod_id `
 
 func scanMessage(sc rowScanner, m *model.Message) error {
@@ -20,18 +22,25 @@ func scanMessage(sc rowScanner, m *model.Message) error {
 }
 
 // scanMessageWithDEK scans a message row and, when dek is non-nil, decrypts the
-// sealed content/reasoning/tool_calls columns before unmarshaling tool calls.
+// sealed content/reasoning/tool_calls/tool_error_resolution columns before
+// unmarshaling tool calls. If the Pod is encrypted and dek is nil (a locked-pod
+// scan), text fields fail closed to empty while keeping tool_error_resolved.
 func scanMessageWithDEK(sc rowScanner, m *model.Message, dek []byte, podID string) error {
 	var senderPodID, senderPodSlug sql.NullString
 	var toolCallsJSON string
+	var toolErrorResolvedInt int
+	var rawResolution string
 	var createdAt int64
+	var podEncryptedInt int
 	if err := sc.Scan(
 		&m.Seq, &m.BotID, &m.PodID, &m.Role, &m.EventType, &m.Sender, &senderPodID,
 		&m.ChainID, &m.HopCount, &m.Content, &m.ReasoningContent, &toolCallsJSON,
-		&m.ToolCallID, &m.BlobID, &m.TokenEstimate, &createdAt, &senderPodSlug,
+		&m.ToolCallID, &toolErrorResolvedInt, &rawResolution, &m.BlobID, &m.TokenEstimate, &createdAt, &senderPodSlug,
+		&podEncryptedInt,
 	); err != nil {
 		return err
 	}
+	m.ToolErrorResolved = toolErrorResolvedInt != 0
 	if dek != nil {
 		var err error
 		if m.Content, err = vault.OpenPodText(dek, podID, "messages.content", m.Content); err != nil {
@@ -45,6 +54,20 @@ func scanMessageWithDEK(sc rowScanner, m *model.Message, dek []byte, podID strin
 				return err
 			}
 		}
+		if m.ToolErrorResolution, err = vault.OpenPodText(dek, podID, messageToolErrorResolutionScope, rawResolution); err != nil {
+			return err
+		}
+	} else if podEncryptedInt != 0 {
+		// Locked encrypted Pod: fail closed on all textual columns (never leak
+		// ciphertext or legacy unmigrated plaintext), preserving the boolean flag.
+		m.Content = ""
+		m.ReasoningContent = ""
+		toolCallsJSON = "[]"
+		m.ToolErrorResolution = ""
+	} else if vault.IsEncryptedPodText(rawResolution) {
+		m.ToolErrorResolution = ""
+	} else {
+		m.ToolErrorResolution = rawResolution
 	}
 	m.SenderPodID = senderPodID.String
 	m.SenderPodSlug = senderPodSlug.String
@@ -111,6 +134,11 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 	content := msg.Content
 	reasoning := msg.ReasoningContent
 	toolCallsJSON := marshalToolCalls(msg.ToolCalls)
+	resolution := msg.ToolErrorResolution
+	resolvedInt := 0
+	if msg.ToolErrorResolved {
+		resolvedInt = 1
+	}
 	if encFlag {
 		if content, err = vault.SealPodText(dek, msg.PodID, "messages.content", content); err != nil {
 			return model.Message{}, err
@@ -125,14 +153,17 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 		} else {
 			toolCallsJSON = "[]"
 		}
+		if resolution, err = vault.SealPodText(dek, msg.PodID, messageToolErrorResolutionScope, resolution); err != nil {
+			return model.Message{}, err
+		}
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO messages (bot_id, pod_id, role, event_type, sender, sender_pod_id, chain_id, hop_count, content, reasoning_content, tool_calls_json, tool_call_id, blob_id, token_estimate, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO messages (bot_id, pod_id, role, event_type, sender, sender_pod_id, chain_id, hop_count, content, reasoning_content, tool_calls_json, tool_call_id, tool_error_resolved, tool_error_resolution, blob_id, token_estimate, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		msg.BotID, msg.PodID, msg.Role, msg.EventType, msg.Sender, nullableString(msg.SenderPodID),
 		msg.ChainID, msg.HopCount, content, reasoning, toolCallsJSON,
-		msg.ToolCallID, msg.BlobID, msg.TokenEstimate, toNanos(msg.CreatedAt),
+		msg.ToolCallID, resolvedInt, resolution, msg.BlobID, msg.TokenEstimate, toNanos(msg.CreatedAt),
 	)
 	if err != nil {
 		return model.Message{}, err
@@ -143,6 +174,85 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 	}
 	msg.Seq = seq
 	return msg, nil
+}
+
+// MarkToolErrorResolved marks the tool-result message matching toolCallID on
+// botID as resolved with an optional resolution note (sealing the note for
+// encrypted Pods). It rejects unknown bots, missing or cross-bot toolCallIDs,
+// non-tool messages, and locked encrypted Pods.
+func (s *SQLiteStore) MarkToolErrorResolved(ctx context.Context, botID, toolCallID, resolution string) (model.Message, error) {
+	if strings.TrimSpace(botID) == "" {
+		return model.Message{}, fmt.Errorf("store: bot_id must not be empty")
+	}
+	if strings.TrimSpace(toolCallID) == "" {
+		return model.Message{}, fmt.Errorf("store: tool_call_id must not be empty")
+	}
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		return model.Message{}, err
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return model.Message{}, err
+	}
+	defer vault.ZeroBytes(dek)
+
+	candidates, err := s.queryMessages(ctx, dek, podID,
+		messageSelect+`WHERE m.bot_id = ? AND m.tool_call_id = ? ORDER BY m.seq DESC`,
+		botID, toolCallID,
+	)
+	if err != nil {
+		return model.Message{}, err
+	}
+	if len(candidates) == 0 {
+		return model.Message{}, fmt.Errorf("store: tool call %q not found for bot %q: %w", toolCallID, botID, ErrNotFound)
+	}
+	var target *model.Message
+	for i := range candidates {
+		if candidates[i].Role == "tool" {
+			target = &candidates[i]
+			break
+		}
+	}
+	if target == nil {
+		return model.Message{}, fmt.Errorf("store: message for tool_call_id %q has role %q, want \"tool\": %w", toolCallID, candidates[0].Role, ErrNotFound)
+	}
+
+	storedResolution := resolution
+	if encFlag {
+		if storedResolution, err = vault.SealPodText(dek, podID, messageToolErrorResolutionScope, resolution); err != nil {
+			return model.Message{}, err
+		}
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE messages SET tool_error_resolved = 1, tool_error_resolution = ? WHERE seq = ? AND bot_id = ? AND role = 'tool'`,
+		storedResolution, target.Seq, botID,
+	); err != nil {
+		return model.Message{}, err
+	}
+	target.ToolErrorResolved = true
+	target.ToolErrorResolution = resolution
+	return *target, nil
+}
+
+// listMessagesRedactedWhenLocked reads a bot's messages in ascending seq order,
+// decrypting when unlocked and redacting textual columns (including
+// tool_error_resolution) to empty while keeping non-secret flags such as
+// tool_error_resolved when the Pod is locked.
+func (s *SQLiteStore) listMessagesRedactedWhenLocked(ctx context.Context, botID string) ([]model.Message, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			return []model.Message{}, nil
+		}
+		return nil, err
+	}
+	_, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		dek = nil
+	}
+	defer vault.ZeroBytes(dek)
+	return s.queryMessages(ctx, dek, podID, messageSelect+`WHERE m.bot_id = ? ORDER BY m.seq ASC`, botID)
 }
 
 // ListMessages returns messages for a bot in ascending seq order. A
@@ -242,7 +352,7 @@ func (s *SQLiteStore) SearchMessagesFTS(ctx context.Context, botID, query string
 		if match == "" {
 			return []model.Message{}, nil
 		}
-		const q = `SELECT m.seq, m.bot_id, m.pod_id, m.role, m.event_type, m.sender, m.sender_pod_id, m.chain_id, m.hop_count, m.content, m.reasoning_content, m.tool_calls_json, m.tool_call_id, m.blob_id, m.token_estimate, m.created_at, p.slug
+		const q = messageSelectCols + `
 FROM messages_fts f
 JOIN messages m ON m.seq = f.rowid
 LEFT JOIN pods p ON p.id = m.sender_pod_id
