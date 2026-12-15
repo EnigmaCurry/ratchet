@@ -1007,11 +1007,12 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
   transition: background 0.12s;
 }
 .ws-resizer:hover,
-body.ws-resizing .ws-resizer { background: rgba(79, 156, 249, 0.35); }
+.ws-resizer.is-dragging { background: rgba(79, 156, 249, 0.35); }
 .ws-resizer[hidden] { display: none; }
 body.ws-resizing { cursor: col-resize; user-select: none; }
+body.ws-resizing.ws-resizing-row { cursor: row-resize; }
 
-/* Stable 3-part pane skeleton: top switcher + files host + terminal host. */
+/* Stable pane skeleton: top switcher + split body (files host + resizer + terminal host). */
 .ws-top-switcher {
   flex: 0 0 auto;
   border-bottom: 1px solid var(--border);
@@ -1028,14 +1029,52 @@ body.ws-resizing { cursor: col-resize; user-select: none; }
   width: 100%;
 }
 .ws-view-close { margin-left: auto; font-size: 14px; padding: 0 6px; }
+.ws-split-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+#workspace-pane.mode-split.split-horizontal .ws-split-body { flex-direction: column; }
+#workspace-pane.mode-split.split-vertical .ws-split-body { flex-direction: row; }
+
 .ws-files-host {
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: row;
+  overflow: hidden;
 }
 .ws-files-host[hidden] { display: none; }
+
+.ws-split-resizer {
+  flex: 0 0 6px;
+  background: var(--bg-2);
+  position: relative;
+  z-index: 4;
+  transition: background 0.12s;
+}
+.ws-split-resizer[hidden] { display: none; }
+#workspace-pane.mode-split.split-horizontal .ws-split-resizer {
+  height: 6px;
+  width: 100%;
+  cursor: row-resize;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+#workspace-pane.mode-split.split-vertical .ws-split-resizer {
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+}
+.ws-split-resizer:hover,
+.ws-split-resizer.is-dragging { background: rgba(79, 156, 249, 0.38); }
+
 .ws-terminal-host {
   flex: 1 1 auto;
   min-width: 0;
@@ -1043,13 +1082,26 @@ body.ws-resizing { cursor: col-resize; user-select: none; }
   display: flex;
   flex-direction: column;
   background: var(--bg-0);
+  overflow: hidden;
 }
 .ws-terminal-host[hidden] { display: none; }
 
-/* Terminal mode default width (only when the user hasn't set a custom split). */
-body:not(.ws-narrow) #workspace-pane.mode-terminal:not(.has-custom-split) {
+/* Terminal & Split default widths (only when the user hasn't set a custom split). */
+body:not(.ws-narrow) #workspace-pane.mode-terminal:not(.has-custom-split),
+body:not(.ws-narrow) #workspace-pane.mode-split.split-horizontal:not(.has-custom-split) {
   flex: 0 0 clamp(420px, 34vw, 620px);
   width: clamp(420px, 34vw, 620px);
+  max-width: calc(100% - 420px);
+}
+body:not(.ws-narrow) #workspace-pane[data-breakpoint="wide"].mode-split.split-horizontal.has-file:not(.has-custom-split) {
+  flex: 0 0 calc(232px + clamp(380px, 27vw, 520px));
+  width: calc(232px + clamp(380px, 27vw, 520px));
+  max-width: calc(100% - 420px);
+}
+body:not(.ws-narrow) #workspace-pane.mode-split.split-vertical:not(.has-custom-split) {
+  flex: 0 0 clamp(640px, 54vw, 1080px);
+  width: clamp(640px, 54vw, 1080px);
+  max-width: calc(100% - 420px);
 }
 
 /* Single-pane mode (body.ws-narrow): only one of Chat / Files is visible at 100% width. */
@@ -1079,7 +1131,7 @@ body.ws-narrow .ws-top-switcher { display: none; }
   transition: background 0.12s;
 }
 .ws-tree-resizer:hover,
-body.ws-resizing .ws-tree-resizer { background: rgba(79, 156, 249, 0.38); }
+.ws-tree-resizer.is-dragging { background: rgba(79, 156, 249, 0.38); }
 .ws-tree-resizer + .ws-viewer-col { border-left: none; }
 
 /* Responsive tree + viewer column sizing (breakpoint is set from JS). */
@@ -1098,6 +1150,15 @@ body.ws-resizing .ws-tree-resizer { background: rgba(79, 156, 249, 0.38); }
 #workspace-pane[data-breakpoint="narrow"].has-file .ws-tree-rail { flex: 0 0 232px; width: 232px; min-width: 232px; max-width: calc(100% - 126px); }
 #workspace-pane[data-breakpoint="narrow"].has-file .ws-viewer-col { flex: 1 1 0%; width: auto; min-width: 120px; }
 #workspace-pane[data-breakpoint="narrow"]:not(.has-file) .ws-tree-rail { flex: 1 1 100%; width: 100%; }
+
+/* Compact file viewer mode (medium screens, phones, or narrow split column). */
+#workspace-pane:not(.ws-files-compact) .ws-tree-toggle-btn,
+#workspace-pane:not(.ws-files-compact) .ws-tree-preview-btn { display: none; }
+#workspace-pane.ws-files-compact.has-file .ws-tree-resizer { display: none; }
+#workspace-pane.ws-files-compact.has-file:not(.tree-visible) .ws-tree-rail { display: none; }
+#workspace-pane.ws-files-compact.has-file .ws-viewer-col { flex: 1 1 100%; width: 100%; min-width: 0; border-left: none; }
+#workspace-pane.ws-files-compact.has-file.tree-visible .ws-tree-rail { display: flex; flex: 1 1 100%; width: 100%; min-width: 0; max-width: none; }
+#workspace-pane.ws-files-compact.has-file.tree-visible .ws-viewer-col { display: none; }
 
 /* Phone (<=640px): tree or viewer fill the pane one at a time. */
 #workspace-pane[data-breakpoint="phone"] .ws-tree-resizer { display: none; }
@@ -4132,7 +4193,42 @@ body:not(.ws-narrow) .pane-switcher { display: none; }
   white-space: nowrap;
 }
 .ws-view-pill-btn:hover { color: var(--text); }
-.ws-view-pill-btn.active { background: var(--bg-3); color: var(--accent); }
+.ws-view-pill-btn.active {
+  background: var(--bg-3);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px rgba(79, 156, 249, 0.28);
+}
+
+/* Split orientation toggle button (Horizontal stacked vs Vertical side-by-side). */
+.ws-orient-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg-0);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 9px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  transition: color 0.12s, border-color 0.12s, background 0.12s;
+}
+.ws-orient-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--accent);
+  background: var(--bg-3);
+}
+.ws-orient-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ws-orient-icon {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
 
 /* Zero-flicker safeguard: with the right sidebar open on wide/medium screens the
    Files/Terminal pill lives only in #ws-top-switcher, never in the top bar. */
@@ -4227,10 +4323,13 @@ body.ws-narrow .ws-close-wide { display: none; }
 .ws-entry-size { flex: 0 0 auto; color: var(--text-faint); font-size: 11.5px; font-family: var(--mono); }
 
 .ws-locked {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   gap: 10px;
   padding: 32px 20px;
   text-align: center;
@@ -4451,10 +4550,13 @@ body.ws-narrow .ws-close-wide { display: none; }
   border-top: 1px solid var(--border);
 }
 .ws-binary {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   gap: 8px;
   padding: 40px 20px;
   text-align: center;
@@ -4474,7 +4576,8 @@ body.ws-narrow .ws-close-wide { display: none; }
   gap: 6px;
 }
 .ws-tree-switcher-row { display: flex; }
-.ws-tree-title-row { display: flex; align-items: center; min-width: 0; }
+.ws-tree-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ws-tree-preview-btn { flex: 0 0 auto; }
 .ws-tree-title {
   display: flex;
   align-items: center;
@@ -4973,10 +5076,12 @@ body.ws-narrow .ws-close-wide { display: none; }
 /* ---------------------------------------------------- Pod tmux terminal */
 .term-off {
   flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   gap: 10px;
   padding: 24px 18px;
   text-align: center;
