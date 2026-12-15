@@ -7,6 +7,10 @@
 // ear. nixie-rig.js decides where every part is each frame; this file only
 // draws them.
 //
+// avatar_config {"nixieTheme": "amber" | "green" | "cyan" | "purple" |
+// "crimson" | "greyscale"} picks the colour everything glows in; "greyscale"
+// also drains the colour from the casing and the room.
+//
 // Three passes: the painted parts (flat shaded, posterised), then the glowing
 // electrodes (added on top, each with its own brightness), then the glass.
 //
@@ -14,6 +18,7 @@
 //   drawNixieHead2D    flat Canvas2D stand-in for when WebGL is unavailable
 
 import { MOUTH_SEGS, PUPIL_COUNT, createNixieSim, nixieChannels } from "./nixie-rig.js";
+import { phosphorThemeId } from "./phosphor-themes.js";
 
 export const NIXIE_COMPACT_RES = 128; // thumbnails and the collapsed TV
 
@@ -31,8 +36,18 @@ const STEEL = [0.46, 0.46, 0.44];
 const COPPER = [0.66, 0.3, 0.14];
 const BRASS = [0.58, 0.44, 0.2];
 const LAMP = [1, 1, 1]; // a lit surface: its colour is only how bright it is
-const AMBER = [1.0, 0.42, 0.05];
-const HOT = [1.0, 0.86, 0.6];
+
+// Per-theme colours: the glow of an electrode, the white heat at its core, and
+// the tint the glass picks up. `sat` 0 turns the whole picture grey.
+const PALETTES = {
+  amber: { glow: [1.0, 0.42, 0.05], hot: [1.0, 0.86, 0.6], tint: [0.55, 0.42, 0.3], sat: 1 },
+  green: { glow: [0.16, 1.0, 0.3], hot: [0.78, 1.0, 0.82], tint: [0.3, 0.5, 0.36], sat: 1 },
+  cyan: { glow: [0.08, 0.72, 1.0], hot: [0.76, 0.95, 1.0], tint: [0.3, 0.45, 0.55], sat: 1 },
+  purple: { glow: [0.7, 0.38, 1.0], hot: [0.92, 0.82, 1.0], tint: [0.42, 0.32, 0.55], sat: 1 },
+  crimson: { glow: [1.0, 0.17, 0.2], hot: [1.0, 0.72, 0.66], tint: [0.55, 0.3, 0.3], sat: 1 },
+  greyscale: { glow: [0.8, 0.82, 0.8], hot: [1.0, 1.0, 1.0], tint: [0.45, 0.45, 0.45], sat: 0 },
+};
+const paletteFor = (state) => PALETTES[phosphorThemeId(state.avatarConfig, "nixie")] || PALETTES.amber;
 
 // ---------------------------------------------------------------------------
 // Layout. Units: the head is about 2.6 wide; +x right, +y up, +z toward the
@@ -493,11 +508,13 @@ const paintFS = `
 precision mediump float;
 uniform vec3 uAmber;
 uniform float uGlow;
+uniform float uSat;
 varying vec3 vN;
 varying vec3 vCol;
 varying vec3 vObj;
 varying float vKind;
 float hash(vec3 p) { return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }
+vec3 tone(vec3 c) { return mix(vec3(dot(c, vec3(0.299, 0.587, 0.114))), c, uSat); }
 void main() {
   if (vKind > 0.5) {
     gl_FragColor = vec4(uAmber * vCol.r * uGlow, 1.0);
@@ -519,7 +536,7 @@ void main() {
   col += vec3(1.0, 0.97, 0.9) * step(0.55, spec) * 0.12 * (0.4 + enamel);
   // Cool light from behind on the left.
   col += vec3(0.07, 0.1, 0.15) * max(dot(N, normalize(vec3(-0.8, 0.3, -0.3))), 0.0);
-  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor = vec4(tone(col), 1.0);
 }`;
 
 const glowVS = `
@@ -573,6 +590,8 @@ void main() {
 
 const glassFS = `
 precision mediump float;
+uniform vec3 uTint;
+uniform float uSat;
 varying vec3 vN;
 void main() {
   vec3 N = normalize(vN);
@@ -580,7 +599,7 @@ void main() {
   float edge = pow(1.0 - N.z, 2.2);
   float spec = pow(max(dot(N, normalize(vec3(0.38, 0.6, 0.72))), 0.0), 60.0);
   float shine = step(0.5, spec) * 0.75 + step(0.12, spec) * 0.12;
-  vec3 col = vec3(1.0, 0.96, 0.88) * shine + vec3(0.55, 0.42, 0.3) * edge * 0.4;
+  vec3 col = mix(vec3(0.95), vec3(1.0, 0.96, 0.88), uSat) * shine + uTint * edge * 0.4;
   gl_FragColor = vec4(col, clamp(shine + edge * 0.3 + 0.03, 0.0, 1.0));
 }`;
 
@@ -598,6 +617,8 @@ const backdropFS = `
 precision mediump float;
 uniform float uTime;
 uniform float uPlain;
+uniform vec3 uLamp;
+uniform float uSat;
 varying vec2 vP;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 void main() {
@@ -624,16 +645,16 @@ void main() {
     vec2 id = floor(cells);
     vec2 f = fract(cells) - 0.5;
     float lamp = rack * step(1.0, id.y) * step(id.y, 4.0) * step(abs(f.x), 0.2) * step(abs(f.y), 0.2) * step(0.55, hash(id));
-    col += vec3(0.9, 0.45, 0.08) * lamp * (0.3 + 0.25 * step(0.5, fract(uTime * (0.2 + 0.4 * hash(id + 3.0)))));
+    col += uLamp * 0.9 * lamp * (0.3 + 0.25 * step(0.5, fract(uTime * (0.2 + 0.4 * hash(id + 3.0)))));
 
     col = mix(col, vec3(0.026, 0.027, 0.031), step(0.74, uv.x) * step(uv.y, 0.115));
     for (int i = 0; i < 2; i++) {
       vec2 d = uv - vec2(0.87 + 0.08 * float(i), 0.185);
       col = mix(col, vec3(0.05, 0.043, 0.036), 0.8 * step(abs(d.x), 0.028) * step(abs(d.y), 0.07));
-      col += vec3(0.9, 0.4, 0.08) * exp(-dot(d * vec2(1.0, 0.6), d * vec2(1.0, 0.6)) * 900.0) * 0.45;
+      col += uLamp * 0.9 * exp(-dot(d * vec2(1.0, 0.6), d * vec2(1.0, 0.6)) * 900.0) * 0.45;
     }
   }
-  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor = vec4(mix(vec3(dot(col, vec3(0.299, 0.587, 0.114))), col, uSat), 1.0);
 }`;
 
 function compile(gl, type, src) {
@@ -692,16 +713,16 @@ export class NixieHeadRenderer {
     this.sim = createNixieSim();
 
     this.paintProg = link(gl, paintVS, paintFS);
-    this.paintU = uniforms(gl, this.paintProg, ["uProj", "uView", "uModel", "uRot", "uAmber", "uGlow"]);
+    this.paintU = uniforms(gl, this.paintProg, ["uProj", "uView", "uModel", "uRot", "uAmber", "uGlow", "uSat"]);
     this.paintA = ["aPos", "aNrm", "aCol", "aKind"].map((n) => gl.getAttribLocation(this.paintProg, n));
     this.glowProg = link(gl, glowVS, glowFS);
     this.glowU = uniforms(gl, this.glowProg, ["uProj", "uView", "uModel", "uAmber", "uHot"]);
     this.glowA = ["aPos", "aLoc", "aLvl"].map((n) => gl.getAttribLocation(this.glowProg, n));
     this.glassProg = link(gl, glassVS, glassFS);
-    this.glassU = uniforms(gl, this.glassProg, ["uProj", "uView", "uModel", "uRot"]);
+    this.glassU = uniforms(gl, this.glassProg, ["uProj", "uView", "uModel", "uRot", "uTint", "uSat"]);
     this.glassA = ["aPos", "aNrm"].map((n) => gl.getAttribLocation(this.glassProg, n));
     this.backdropProg = link(gl, backdropVS, backdropFS);
-    this.backdropU = uniforms(gl, this.backdropProg, ["uTime", "uPlain"]);
+    this.backdropU = uniforms(gl, this.backdropProg, ["uTime", "uPlain", "uLamp", "uSat"]);
     this.backdropA = gl.getAttribLocation(this.backdropProg, "aPos");
 
     const mesh = buildNixie();
@@ -730,6 +751,7 @@ export class NixieHeadRenderer {
     const ch = nixieChannels(state, compact ? null : this.sim);
     const m = partMatrices(ch);
     const view = compact ? VIEW_COMPACT : VIEW_FULL;
+    const pal = paletteFor(state);
 
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.disable(gl.BLEND);
@@ -743,6 +765,8 @@ export class NixieHeadRenderer {
     gl.useProgram(this.backdropProg);
     gl.uniform1f(this.backdropU.uTime, state.t || 0);
     gl.uniform1f(this.backdropU.uPlain, compact ? 1 : 0);
+    gl.uniform3fv(this.backdropU.uLamp, pal.glow);
+    gl.uniform1f(this.backdropU.uSat, pal.sat);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
     gl.enableVertexAttribArray(this.backdropA);
     gl.vertexAttribPointer(this.backdropA, 2, gl.FLOAT, false, 0, 0);
@@ -769,7 +793,8 @@ export class NixieHeadRenderer {
     gl.useProgram(this.paintProg);
     gl.uniformMatrix4fv(this.paintU.uProj, false, PROJ);
     gl.uniformMatrix4fv(this.paintU.uView, false, view);
-    gl.uniform3fv(this.paintU.uAmber, AMBER);
+    gl.uniform3fv(this.paintU.uAmber, pal.glow);
+    gl.uniform1f(this.paintU.uSat, pal.sat);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.paintBuf);
     bind(this.paintA, [3, 3, 3, 1], STRIDE);
     for (const name of PAINT_ORDER) {
@@ -798,8 +823,8 @@ export class NixieHeadRenderer {
     gl.useProgram(this.glowProg);
     gl.uniformMatrix4fv(this.glowU.uProj, false, PROJ);
     gl.uniformMatrix4fv(this.glowU.uView, false, view);
-    gl.uniform3fv(this.glowU.uAmber, AMBER);
-    gl.uniform3fv(this.glowU.uHot, HOT);
+    gl.uniform3fv(this.glowU.uAmber, pal.glow);
+    gl.uniform3fv(this.glowU.uHot, pal.hot);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.glowBuf);
     bind(this.glowA.slice(0, 2), [3, 3], GLOW_STRIDE);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.levelBuf);
@@ -818,6 +843,8 @@ export class NixieHeadRenderer {
     gl.useProgram(this.glassProg);
     gl.uniformMatrix4fv(this.glassU.uProj, false, PROJ);
     gl.uniformMatrix4fv(this.glassU.uView, false, view);
+    gl.uniform3fv(this.glassU.uTint, pal.tint);
+    gl.uniform1f(this.glassU.uSat, pal.sat);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.glassBuf);
     bind(this.glassA, [3, 3], GLASS_STRIDE);
     for (const name of GLASS_ORDER) {
@@ -849,8 +876,12 @@ export function drawNixieHead2D(ctx, w, h, state) {
   const ch = nixieChannels(state, compact ? null : fallbackSim);
   slotLevels(ch, fallbackLevel, fallbackHot);
   const u = w / (compact ? 3.7 : 4.2); // one model unit, in pixels
-  const css = (c, k = 1) => `rgb(${c.map((x) => Math.round(255 * Math.min(1, x * k))).join(",")})`;
-  const lit = (level) => css(AMBER.map((x, i) => x + (HOT[i] - x) * Math.max(0, level - 1)), Math.min(1, level));
+  const pal = paletteFor(state);
+  const css = (c, k = 1) => {
+    const grey = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    return `rgb(${c.map((x) => Math.round(255 * Math.min(1, (grey + (x - grey) * pal.sat) * k))).join(",")})`;
+  };
+  const lit = (level) => css(pal.glow.map((x, i) => x + (pal.hot[i] - x) * Math.max(0, level - 1)), Math.min(1, level));
 
   ctx.save();
   ctx.fillStyle = "#07080a";
@@ -901,7 +932,7 @@ export function drawNixieHead2D(ctx, w, h, state) {
     } else {
       poly([[0, -0.3], [0.42, -0.3], [0.52, -0.2], [0.52, 0.2], [0.42, 0.3], [0, 0.3]], IVORY_HI, 0.92);
       rect(0.12, -0.21, 0.45, 0.21, GRAPHITE);
-      for (let i = 0; i < 5; i++) rect(0.16, -0.165 + i * 0.075, 0.41, -0.135 + i * 0.075, AMBER, 0.25 + 0.6 * ear.glow);
+      for (let i = 0; i < 5; i++) rect(0.16, -0.165 + i * 0.075, 0.41, -0.135 + i * 0.075, pal.glow, 0.25 + 0.6 * ear.glow);
     }
     ctx.restore();
   }

@@ -1,5 +1,5 @@
-// Colour themes for the avatar heads that are a single phosphor colour on a
-// dark screen. Each head keeps its own choice in avatar_config under its own
+// Colour themes for the avatar heads that glow in a single colour (a phosphor
+// screen, a hologram, or the neon in a tube). Each head keeps its own choice in avatar_config under its own
 // key, and maps the theme id to its own palette.
 
 // crt and oscilloscope
@@ -20,13 +20,24 @@ export const ECHO_THEMES = [
   { id: "crimson", label: "Crimson" },
 ];
 
+// nixie
+export const NIXIE_THEMES = [
+  { id: "amber", label: "Amber neon" },
+  { id: "green", label: "Green" },
+  { id: "cyan", label: "Cyan" },
+  { id: "purple", label: "Purple" },
+  { id: "crimson", label: "Crimson" },
+  { id: "greyscale", label: "Greyscale" },
+];
+
 // avatar_config key that holds each head's theme.
-export const PHOSPHOR_THEME_KEYS = { crt: "crtTheme", oscilloscope: "scopeTheme", echo: "echoTheme" };
+export const PHOSPHOR_THEME_KEYS = { crt: "crtTheme", oscilloscope: "scopeTheme", echo: "echoTheme", nixie: "nixieTheme" };
 
 // The themes a head offers; the first is its default. Empty for heads that
 // have no phosphor theme.
 export function phosphorThemesFor(headId) {
   if (headId === "echo") return ECHO_THEMES;
+  if (headId === "nixie") return NIXIE_THEMES;
   return PHOSPHOR_THEME_KEYS[headId] ? PHOSPHOR_THEMES : [];
 }
 

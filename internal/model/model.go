@@ -161,6 +161,10 @@ var PhosphorThemes = []string{"green", "amber", "greyscale", "purple"}
 // is the default.
 var EchoThemes = []string{"cyan", "green", "amber", "greyscale", "purple", "crimson"}
 
+// NixieThemes enumerates the color themes of the "nixie" avatar head. The
+// first is its default.
+var NixieThemes = []string{"amber", "green", "cyan", "purple", "crimson", "greyscale"}
+
 // RatchetHeadShapes enumerates the 3D head morph presets for the ratchet avatar.
 var RatchetHeadShapes = []string{"standard", "warden", "titan", "scout", "visor", "savant"}
 

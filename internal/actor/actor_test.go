@@ -2208,12 +2208,20 @@ func TestConfigureAvatarTool(t *testing.T) {
 		t.Fatal("configure_avatar accepted an echo-only theme for crt_theme")
 	}
 
-	// Nixie has no options of its own.
-	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"avatar_head": "nixie"}); err != nil {
+	// Nixie has its own theme list too.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{
+		"avatar_head": "nixie",
+		"nixie_theme": "cyan",
+	}); err != nil {
 		t.Fatalf("configure_avatar nixie: %v", err)
 	}
-	if got, _ = env.store.GetBot(ctx, "bot-1"); got.AvatarHead != model.AvatarHeadNixie {
-		t.Fatalf("nixie head = %q", got.AvatarHead)
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if got.AvatarHead != model.AvatarHeadNixie || cfg["nixieTheme"] != "cyan" || cfg["echoTheme"] != "crimson" {
+		t.Fatalf("nixie head = %q, cfg = %v", got.AvatarHead, cfg)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"nixie_theme": "teal"}); err == nil {
+		t.Fatal("configure_avatar accepted an unknown nixie_theme")
 	}
 
 	// A bot_updated SSE event was broadcast for the bot.

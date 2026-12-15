@@ -103,6 +103,14 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 		cfgMap["echoTheme"] = v
 	}
 
+	// nixie_theme: the glow color theme of the "nixie" head.
+	if v := strings.ToLower(strings.TrimSpace(strArg(args, "nixie_theme"))); v != "" {
+		if !containsString(model.NixieThemes, v) {
+			return "", fmt.Errorf("nixie_theme must be one of %v", model.NixieThemes)
+		}
+		cfgMap["nixieTheme"] = v
+	}
+
 	// oscilloscope_theme: the phosphor color theme of the "oscilloscope" head.
 	if v := strings.ToLower(strings.TrimSpace(strArg(args, "oscilloscope_theme"))); v != "" {
 		if !containsString(model.PhosphorThemes, v) {
@@ -435,6 +443,7 @@ func avatarSummary(bot model.Bot) (string, error) {
 		"ratchet_themes":    model.RatchetColorThemes,
 		"phosphor_themes":   model.PhosphorThemes,
 		"echo_themes":       model.EchoThemes,
+		"nixie_themes":      model.NixieThemes,
 		"head_shapes":       model.RatchetHeadShapes,
 		"torso_shapes":      model.RatchetTorsoShapes,
 		"chest_styles":      model.RatchetChestStyles,
