@@ -227,3 +227,57 @@ func (s *SQLiteStore) CancelSchedule(ctx context.Context, id, botID string) erro
 	}
 	return nil
 }
+
+// CancelSchedulesByBot cancels every enabled schedule owned by botID and returns
+// the cancelled schedules for downstream reporting. Prompt decryption is
+// best-effort: while the Pod is locked the prompts are returned empty (fail
+// closed) but the schedules are still cancelled.
+func (s *SQLiteStore) CancelSchedulesByBot(ctx context.Context, botID string) ([]model.Schedule, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+scheduleColumns+` FROM schedules WHERE bot_id = ? AND enabled = 1 ORDER BY next_run_at ASC`, botID)
+	if err != nil {
+		return nil, err
+	}
+	scs := []model.Schedule{}
+	for rows.Next() {
+		var sc model.Schedule
+		if err := scanSchedule(rows, &sc); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		scs = append(scs, sc)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(scs) == 0 {
+		return scs, nil
+	}
+
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM schedules WHERE bot_id = ? AND enabled = 1`, botID); err != nil {
+		return nil, err
+	}
+
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		// Bot gone mid-flight: still return the cancelled list with raw prompts.
+		return scs, nil
+	}
+	encFlag, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		// Locked: redact prompts rather than failing the cancel.
+		for i := range scs {
+			scs[i].Prompt = ""
+		}
+		return scs, nil
+	}
+	defer vault.ZeroBytes(dek)
+	if encFlag {
+		for i := range scs {
+			if scs[i].Prompt, err = vault.OpenPodText(dek, podID, "schedules.prompt", scs[i].Prompt); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return scs, nil
+}

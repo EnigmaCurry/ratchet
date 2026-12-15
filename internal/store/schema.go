@@ -80,9 +80,28 @@ var schemaStatements = []string{
 		state                TEXT NOT NULL DEFAULT 'sleeping',
 		sort_order           INTEGER NOT NULL DEFAULT 0,
 		archived             INTEGER NOT NULL DEFAULT 0,
+		kind                 TEXT NOT NULL DEFAULT 'bot',
+		parent_bot_id        TEXT NOT NULL DEFAULT '',
+		task_title           TEXT NOT NULL DEFAULT '',
+		task_title_manual    INTEGER NOT NULL DEFAULT 0,
+		task_description     TEXT NOT NULL DEFAULT '',
+		task_status          TEXT NOT NULL DEFAULT '',
+		task_seq             INTEGER NOT NULL DEFAULT 0,
+		task_closed_at       INTEGER NOT NULL DEFAULT 0,
+		task_result          TEXT NOT NULL DEFAULT '',
+		task_context_snapshot TEXT NOT NULL DEFAULT '',
+		next_task_seq        INTEGER NOT NULL DEFAULT 0,
 		created_at           INTEGER NOT NULL DEFAULT 0,
 		UNIQUE(pod_id, name)
 	);`,
+
+	`CREATE TABLE IF NOT EXISTS task_chains (
+		chain_id   TEXT PRIMARY KEY,
+		task_id    TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+		pod_id     TEXT NOT NULL,
+		created_at INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_task_chains_task ON task_chains(task_id);`,
 
 	`CREATE TABLE IF NOT EXISTS skill_sources (
 		id         TEXT PRIMARY KEY,

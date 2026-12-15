@@ -460,6 +460,45 @@ func (f *fakeStore) UpdateScheduleAfterRun(ctx context.Context, id string, nextR
 	return nil
 }
 func (f *fakeStore) CancelSchedule(ctx context.Context, id, botID string) error { return nil }
+func (f *fakeStore) CancelSchedulesByBot(ctx context.Context, botID string) ([]model.Schedule, error) {
+	return nil, nil
+}
+func (f *fakeStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot, error) {
+	return task, nil
+}
+func (f *fakeStore) ListTasksByParent(ctx context.Context, parentBotID string) ([]model.Bot, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListTasksByPod(ctx context.Context, podID string) ([]model.Bot, error) {
+	return nil, nil
+}
+func (f *fakeStore) UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) UpdateTaskTitle(ctx context.Context, taskID, title string, manual bool) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) CloseTask(ctx context.Context, taskID, result string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) ReopenTask(ctx context.Context, taskID string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) RecordTaskChain(ctx context.Context, chainID, taskID, podID string) error {
+	return nil
+}
+func (f *fakeStore) LookupTaskByChain(ctx context.Context, chainID string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) ListTaskChainsByPod(ctx context.Context, podID string) ([]model.TaskChain, error) {
+	return nil, nil
+}
+func (f *fakeStore) SearchBotHistory(ctx context.Context, botID string, startSeq, endSeq int64, limit int, query string) ([]model.Message, error) {
+	return nil, nil
+}
 
 func (f *fakeStore) CreateSkillSource(ctx context.Context, src model.SkillSource) (model.SkillSource, error) {
 	f.sources[src.ID] = src

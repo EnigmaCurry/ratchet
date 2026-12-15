@@ -540,6 +540,45 @@ func (s *fakeStore) CancelSchedule(ctx context.Context, id, botID string) error 
 	}
 	return fmt.Errorf("schedule %q not found for bot", id)
 }
+func (s *fakeStore) CancelSchedulesByBot(ctx context.Context, botID string) ([]model.Schedule, error) {
+	return nil, nil
+}
+func (s *fakeStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot, error) {
+	return task, nil
+}
+func (s *fakeStore) ListTasksByParent(ctx context.Context, parentBotID string) ([]model.Bot, error) {
+	return nil, nil
+}
+func (s *fakeStore) ListTasksByPod(ctx context.Context, podID string) ([]model.Bot, error) {
+	return nil, nil
+}
+func (s *fakeStore) UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (s *fakeStore) UpdateTaskTitle(ctx context.Context, taskID, title string, manual bool) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (s *fakeStore) CloseTask(ctx context.Context, taskID, result string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (s *fakeStore) ReopenTask(ctx context.Context, taskID string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (s *fakeStore) SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (s *fakeStore) RecordTaskChain(ctx context.Context, chainID, taskID, podID string) error {
+	return nil
+}
+func (s *fakeStore) LookupTaskByChain(ctx context.Context, chainID string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (s *fakeStore) ListTaskChainsByPod(ctx context.Context, podID string) ([]model.TaskChain, error) {
+	return nil, nil
+}
+func (s *fakeStore) SearchBotHistory(ctx context.Context, botID string, startSeq, endSeq int64, limit int, query string) ([]model.Message, error) {
+	return nil, nil
+}
 
 func (s *fakeStore) CreateSkillSource(ctx context.Context, src model.SkillSource) (model.SkillSource, error) {
 	s.mu.Lock()

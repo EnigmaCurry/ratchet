@@ -7,6 +7,55 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
+// Distinct AAD scopes for the four encrypted bot task fields, matching the
+// repo's "pod-text-v1:<podID>:<scope>" AAD convention (see vault.SealPodText).
+const (
+	taskTitleScope       = "bots.task_title"
+	taskDescriptionScope = "bots.task_description"
+	taskResultScope      = "bots.task_result"
+	taskContextScope     = "bots.task_context_snapshot"
+)
+
+// decodeTaskTextField decodes a stored task TEXT field, decrypting it for
+// encrypted Pods. While an encrypted Pod is locked it fails closed by returning
+// "" (so task reads still succeed without leaking ciphertext or legacy
+// plaintext). It errors only when the Pod is unlocked but the sealed ciphertext
+// cannot be opened.
+func (s *SQLiteStore) decodeTaskTextField(podID string, encrypted bool, scope, raw string) (string, error) {
+	if !encrypted {
+		return raw, nil
+	}
+	_, dek, err := s.resolveDEK(podID, true)
+	if err != nil {
+		return "", nil
+	}
+	defer vault.ZeroBytes(dek)
+	plain, err := vault.OpenPodText(dek, podID, scope, raw)
+	if err != nil {
+		return "", err
+	}
+	return plain, nil
+}
+
+// sealTaskTextField seals a single task TEXT field for an encrypted Pod,
+// preserving the existing ciphertext while locked and the new value is empty
+// (so non-secret updates still succeed), and failing closed with
+// model.ErrPodLocked while locked and the new value is non-empty.
+func (s *SQLiteStore) sealTaskTextField(podID string, encrypted bool, scope, value, existingRaw string) (string, error) {
+	if !encrypted {
+		return value, nil
+	}
+	_, dek, err := s.resolveDEK(podID, true)
+	if err == nil {
+		defer vault.ZeroBytes(dek)
+		return vault.SealPodText(dek, podID, scope, value)
+	}
+	if value != "" {
+		return "", model.ErrPodLocked
+	}
+	return existingRaw, nil
+}
+
 // decodeEnvColumn decodes a stored env_json column into a map, decrypting it for
 // encrypted Pods. While an encrypted Pod is locked it fails closed by returning
 // an empty non-nil map (so Pod/Bot metadata reads still succeed) and NEVER leaks
@@ -135,6 +184,74 @@ func (s *SQLiteStore) migrateEnvConfigs(ctx context.Context, podID string, dek [
 	return tx.Commit()
 }
 
+// migrateTaskFields seals legacy plaintext bot task fields for an unlocked
+// encrypted Pod. Empty fields are left empty and already-sealed fields are
+// untouched.
+func (s *SQLiteStore) migrateTaskFields(ctx context.Context, podID string, dek []byte) error {
+	type row struct {
+		id, title, desc, result, snapshot string
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, task_title, task_description, task_result, task_context_snapshot FROM bots
+		 WHERE pod_id = ?
+		   AND (task_title NOT LIKE ? OR task_description NOT LIKE ? OR task_result NOT LIKE ? OR task_context_snapshot NOT LIKE ?)`,
+		podID, "enc:v1:%", "enc:v1:%", "enc:v1:%", "enc:v1:%")
+	if err != nil {
+		return err
+	}
+	var pending []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.title, &r.desc, &r.result, &r.snapshot); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, r := range pending {
+		title, desc, result, snapshot := r.title, r.desc, r.result, r.snapshot
+		if !vault.IsEncryptedPodText(title) && title != "" {
+			if title, err = vault.SealPodText(dek, podID, taskTitleScope, title); err != nil {
+				return err
+			}
+		}
+		if !vault.IsEncryptedPodText(desc) && desc != "" {
+			if desc, err = vault.SealPodText(dek, podID, taskDescriptionScope, desc); err != nil {
+				return err
+			}
+		}
+		if !vault.IsEncryptedPodText(result) && result != "" {
+			if result, err = vault.SealPodText(dek, podID, taskResultScope, result); err != nil {
+				return err
+			}
+		}
+		if !vault.IsEncryptedPodText(snapshot) && snapshot != "" {
+			if snapshot, err = vault.SealPodText(dek, podID, taskContextScope, snapshot); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE bots SET task_title = ?, task_description = ?, task_result = ?, task_context_snapshot = ? WHERE id = ?`,
+			title, desc, result, snapshot, r.id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // MigrateEncryptedPod re-encrypts any legacy plaintext rows for an encrypted
 // Pod and scrubs its FTS entries. It is a no-op for unencrypted Pods and fails
 // closed with model.ErrPodLocked while the Pod is locked.
@@ -156,6 +273,9 @@ func (s *SQLiteStore) MigrateEncryptedPod(ctx context.Context, podID string) err
 	defer vault.ZeroBytes(dek)
 
 	if err := s.migrateEnvConfigs(ctx, podID, dek); err != nil {
+		return err
+	}
+	if err := s.migrateTaskFields(ctx, podID, dek); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx,
