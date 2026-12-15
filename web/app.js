@@ -11377,6 +11377,7 @@ function openBotModal(existing, podId, opts = {}) {
   const botActive = !isNew ? isBotActive(b) : false;
   const botTabs = [
     ["general", "General"],
+    ["avatar", "Avatar"],
     ["model", "Model"],
     ["runtime", "Runtime"],
     ["skills", "Skills"],
@@ -11391,6 +11392,18 @@ function openBotModal(existing, podId, opts = {}) {
           ${field("Display name", `<input type="text" name="display_name" id="bot-display-name-input" value="${escAttr(b.display_name || "")}" placeholder="Coder">`)}
         </div>
         ${field("Description (Pod Roster)", `<input type="text" name="description" value="${escAttr(b.description || "")}" placeholder="Writes and edits code in /workspace/projects">`)}
+        <div class="field">
+          <details class="builtin-prompt">
+            <summary>Built-in Ratchet system prompt</summary>
+            <div class="builtin-prompt-body">
+              <textarea id="bot-builtin-system-prompt" class="builtin-system-prompt" rows="12" readonly spellcheck="false">Loading built-in system prompt…</textarea>
+              <div class="hint">Always included first (covers sandbox rules, secret tools, mandatory secret-exposure alerts, Pod roster, skills index, and MEMORY.md).</div>
+            </div>
+          </details>
+        </div>
+        ${field("Custom system prompt (appended below built-in prompt)", `<textarea name="system_prompt" rows="5" placeholder="Optional bot-specific role, persona, workflows, or project conventions…">${esc(b.system_prompt || "")}</textarea>`, "Concatenated onto the built-in Ratchet system prompt above.")}
+      </div>
+      <div data-pane="avatar" hidden>
         <div class="field-row">
           ${field("Voice (Phonon TTS)", `<div style="display:flex; gap:6px; align-items:center"><select name="tts_voice" id="bot-tts-voice-select" style="flex:1">${renderVoiceOptions(b.tts_voice)}</select><button type="button" class="btn small" id="bot-tts-preview-btn" data-action="preview-bot-voice" ${!ttsServerEnabled() ? `disabled title="Phonon TTS is not configured on the server"` : `title="Hear a sample in this voice"`}>▶ Preview</button></div>`)}
           ${field("Avatar (TV shader)", `<select name="avatar_head" id="bot-avatar-head-select">${AVATAR_HEADS.filter((h) => h.id !== "shader" || h.id === avatarHead || (state.me && state.me.avatar_shaders_enabled)).map((h) => `<option value="${escAttr(h.id)}" ${h.id === avatarHead ? "selected" : ""}>${esc(h.label)}</option>`).join("")}</select>`, "Shader head shown on the TV set and beside this bot in the sidebar")}
@@ -11404,15 +11417,6 @@ function openBotModal(existing, podId, opts = {}) {
         ${goldeneyePanel}
         ${ratchetPanel}
         ${phosphorPanel}
-        <div class="field">
-          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:5px">
-            <label style="margin-bottom:0">Built-in Ratchet system prompt (read-only)</label>
-            <button type="button" class="btn ghost small" data-action="toggle-builtin-prompt-tall">Expand</button>
-          </div>
-          <textarea id="bot-builtin-system-prompt" class="builtin-system-prompt" rows="7" readonly spellcheck="false">Loading built-in system prompt…</textarea>
-          <div class="hint">Always included first (covers sandbox rules, secret tools, mandatory secret-exposure alerts, Pod roster, skills index, and MEMORY.md).</div>
-        </div>
-        ${field("Custom system prompt (appended below built-in prompt)", `<textarea name="system_prompt" rows="5" placeholder="Optional bot-specific role, persona, workflows, or project conventions…">${esc(b.system_prompt || "")}</textarea>`, "Concatenated onto the built-in Ratchet system prompt above.")}
       </div>
       <div data-pane="model" hidden>
         <div class="field-row">
@@ -21184,6 +21188,8 @@ document.addEventListener("click", (e) => {
       if (bot) {
         openBotModal(bot, bot.pod_id);
         setTimeout(() => {
+          const avatarTab = document.querySelector('#modal-root .tab[data-tab="avatar"]');
+          if (avatarTab) switchTab(avatarTab);
           const sel = $("#bot-tts-voice-select");
           if (sel) sel.focus();
         }, 0);
@@ -21350,13 +21356,6 @@ document.addEventListener("click", (e) => {
     case "jump-alert-msg":
       jumpToAlertMsg(el.dataset.seq);
       break;
-    case "toggle-builtin-prompt-tall": {
-      const ta = $("#bot-builtin-system-prompt");
-      if (!ta) break;
-      const tall = ta.classList.toggle("is-tall");
-      el.textContent = tall ? "Collapse" : "Expand";
-      break;
-    }
     // Drawing studio
     case "draw-tool": {
       draw.tool = el.dataset.tool;

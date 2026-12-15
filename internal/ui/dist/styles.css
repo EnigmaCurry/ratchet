@@ -3067,7 +3067,20 @@ button.turn-live-status:hover {
   padding: 8px 10px;
   resize: vertical;
 }
-.builtin-system-prompt.is-tall { min-height: 300px; }
+.builtin-prompt summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  user-select: none;
+  padding: 2px 0;
+  list-style-position: inside;
+}
+.builtin-prompt summary:hover { color: var(--text); }
+.builtin-prompt summary:focus-visible { outline: none; color: var(--accent); box-shadow: 0 1px 0 var(--accent-soft); }
+.builtin-prompt-body { margin-top: 6px; }
 
 input[type="text"], input[type="number"], input[type="password"], input[type="url"], textarea, select {
   width: 100%;
