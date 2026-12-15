@@ -40,3 +40,35 @@ never touches the Control Plane disk.
   archive's `uv` flag is set, runs the `hmac-secret` assertion, and atomically
   writes the recovered `.7z` archive. `--prf-output-b64` supplies the 32-byte PRF
   output directly for automated tests (add `--credential-id` to select a slot).
+
+## Restoring a Pod Archive with Nested Bot Tasks
+
+A Pod workspace archive embeds a versioned manifest
+(`/workspace/.ratchet-pod-archive.json`) that restore (`POST /api/pods/{podID}/workspace/import`)
+reads back to recreate the Pod's settings, bots, tasks, schedules, checkpoints,
+cached memory, and full chat history. Restoring a Pod that contains nested bot
+tasks is order-sensitive:
+
+- **Task rows travel in their own roster.** The manifest carries `bots[]` (real
+  bots) plus a separate `tasks[]` roster; each task bundle preserves its
+  `task_seq`, `task_status`, `task_closed_at`, `task_result`, and the frozen
+  `task_context_snapshot`.
+- **Parent-first restore.** Real bots are recreated first (in `sort_order`),
+  building an old→new bot-ID map; tasks are restored second and their
+  `parent_bot_id` is remapped through that map (a task whose parent is missing
+  is skipped).
+- **`-restored-N` dedup cascade.** A bot whose name already exists in the target
+  Pod is renamed `<name>-restored-<i>` (starting at `i = 2`); each task's
+  internal `<parent>--t<N>` slug is re-derived from the deduplicated parent name.
+- **ID remapping stays consistent.** Restored tasks receive fresh UUIDs;
+  persisted `task_event` message payloads have their `task_id` rewritten to the
+  new ID, and both the `task_chains` rows and every message `chain_id` are
+  rewritten to fresh UUIDs so a restored Pod's chain→task routing never collides
+  with a still-live source Pod.
+- **`next_task_seq` sync.** Restoring tasks bumps each parent's `next_task_seq`
+  past its highest restored `task_seq`, so a task created after restore never
+  reuses a restored sequence number.
+- **Re-encryption under the target Pod's DEK.** Task titles, descriptions,
+  results, snapshots, and all message content are sealed with the *target* Pod's
+  data-encryption key on restore — restoring into an encrypted Pod yields
+  ciphertext (never plaintext), and restoring into a plain Pod yields plaintext.

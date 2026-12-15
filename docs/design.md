@@ -11,7 +11,7 @@ Ratchet is an always-on, self-hosted multi-bot agent platform modeled after Grok
 | **Authentication & TLS** | **HTTPS-only, built-in single-owner FIDO2/WebAuthn passkey login + in-app TLS:** Ratchet never serves plain HTTP (not even port 80) and needs no reverse proxy or external SSO. It terminates its own TLS certificate via `certmagic` (`acme-alpn` TLS-ALPN-01, `acme-dns` DNS-01 via `libdns`, PEM `files` with `SIGHUP` reload, or automatic `selfsigned` for local dev), accepts optional trusted-CIDR HAProxy PROXY Protocol v1/v2 for Traefik TCP TLS passthrough, and authenticates the operator with FIDO2 passkeys (`__Host-ratchet_session` `HttpOnly; Secure; SameSite=Lax`, SQLite sessions, 15-minute single-use bootstrap tokens, strict `Origin`/`Sec-Fetch-Site` CSRF and WebSocket `Origin` checks, per-IP rate limits, and zero trust in forwarded identity headers by default). |
 | **Pods (Isolation Unit)** | Bots live inside **Pods**. Each Pod owns its own isolated persistent `/workspace` container volume, its own stateless sandbox container, and its own bot namespace. **Core rule:** bots cannot see or message bots in another Pod. Optionally, a Pod may be configured to accept messages from **privileged Pods** (a per-Pod setting that requires a Ratchet restart to take effect); workspaces, containers, networks, and blobs remain strictly isolated. *(Docker is the primary supported container backend; rootless Podman is available as an **experimental** backend and logs an explicit warning when used.)* |
 | **Pod Sandbox Lifecycle** | **Per-Pod boot-on-demand, hold-while-busy, reap-when-empty:** a Pod's stateless sandbox container (`ratchet-pod-<slug>`) stays up indefinitely while *any* process runs inside it; once all processes exit, only that Pod's container is reaped, restarting fresh with its `/workspace` volume on the next wakeup. |
-| **Thread Model** | **One continuous, lifelong thread per bot.** UI messages, same-pod peer orders, webhooks, timers, and background exit notices all land as attributed events in that single timeline. No multi-bot group rooms in V1. |
+| **Thread Model** | **One continuous, lifelong thread per bot, plus nested per-bot tasks.** UI messages, same-pod peer orders, webhooks, timers, and background exit notices all land as attributed events in that single timeline. A bot can additionally delegate work to **child tasks** — independent, single-level-nested threads that share the parent's `/workspace` and inherit its live configuration while keeping their own open/closed lifecycle. No multi-bot group rooms in V1. |
 | **Authority & Delegation** | Bots given orders by you can send orders to sibling bots in the same Pod **on your behalf** (`send_bot_message`), and perform any external action (`drtctl`, `doctl`, `ssh`, `curl`, `gh`) permitted by credentials in that Pod's `/workspace` or bot/pod env. Bots in a **privileged Pod** may also message bots in other Pods that explicitly allow privileged-Pod messages. |
 | **Web Research** | **Core bot capability:** `web_fetch` reads and converts web pages to clean Markdown/text (with automatic blob spilling), and `web_search` delegates to a self-hosted **`d.rymcg.tech` SearXNG** instance when configured (or can be extended/replaced via user-installed skills). |
 | **Extensible Skills** | **User-installable `SKILL.md` packages** (following the standard `skills/<name>/SKILL.md` convention with progressive disclosure), installable globally (`/data/skills`), per Pod (`/workspace/skills`), or per Bot (`/workspace/bots/<name>/skills`). |
@@ -157,6 +157,7 @@ stateDiagram-v2
 ### 4.2 Pod-Scoped Bots, Privileged Pods & Single Eternal Thread
 - **Namespace:** Bot names are scoped to their Pod (`(pod_id, name)` unique), so both `webapp` and `mobile` Pods can each have their own `coder` and `tester` bots.
 - **Zero-Cost Sleep:** Each bot has one lifelong thread and sleeps at 0 CPU / 0 tokens until woken by an event in `mailbox_events`.
+- **Nested Task Threads (single level):** A real bot can delegate work to **child tasks** — each a second row in `bots` (`kind = "task"`) living beside its parent in the same Pod. Tasks share the parent's `/workspace` and inherit its live configuration (model, system prompt, env, skills, avatar, TTS) at turn time, while keeping their own thread, title/description, and an independent open/closed lifecycle. Nesting is strictly one level: a task cannot create its own child tasks. *(Full detail in §8.)*
 - **Core Rule — Strict Intra-Pod Messaging (Default):**
   - Every bot's system prompt includes the **Pod Roster** listing *only* the bots in its own Pod (`name` + 1-line `description`).
   - **Built-in + Custom Prompt Composition:** Ratchet's built-in system prompt (core operating & security instructions — including the `request_secret_file` / `request_secret_env` zero-exposure secret tools and the mandatory `flag_alert` secret-exposure alerting rules — plus the Pod Roster, Allowed Cross-Pod Targets, Skills Index, and pinned `MEMORY.md`) always comes first; the bot's editable custom `system_prompt` is concatenated after it under `## Bot Custom Instructions`. The full built-in prompt is viewable read-only in Bot Settings (`GET /api/pods/{podID}/builtin-system-prompt`), directly above the editable custom-prompt textarea, so the user can see exactly what is already covered.
@@ -196,6 +197,7 @@ sequenceDiagram
   </event>
   ```
   *(When a message originates from an authorized privileged Pod, `from_pod` identifies the sender's Pod and `privileged="true"` is included so the recipient knows to reply via `<from_pod>/<from>`.)*
+- **Task-Stamped Envelopes & Batched Reply Routing:** When a task messages a sibling (or its parent), the envelope carries `from="<parent>"` and `task="<taskID>"` — a task always sends as its parent and stamps its own ID. The receiving model is instructed to echo that `task` attribute back as `send_bot_message(reply_to_task="<taskID>")`, so batched multi-chain replies return to the correct task; every outbound task chain is also persisted in `task_chains`, so replies route back even without an explicit echo. *(Full detail in §8.)*
 - **Runaway Loop Breaker:** Autonomous bot-to-bot chains (both intra-pod and cross-pod) increment `hop` up to `MAX_BOT_HOPS` (default `12`, reset on any human `user_message`), pausing further hops with a UI resume button so bots cannot infinitely loop on your GPU.
 
 ### 4.4 Opt-In Zero-Knowledge Encrypted Pod Workspaces (WebAuthn PRF + Offline Recovery Key)
@@ -335,7 +337,8 @@ Each bot's visual avatar is driven by `avatar_head` plus a single `avatar_config
 - **`auth_sessions`**: `id` (PK), `token_hash` (UNIQUE SHA-256 of cookie secret), `user`, `credential_id`, `user_agent`, `ip`, `created_at`, `expires_at`, `last_seen_at`, `revoked_at`.
 - **`auth_bootstrap_tokens`**: `id` (PK), `token_hash` (UNIQUE SHA-256), `user` (suggested username for `bootstrap`/`invite`, or target `users.id` for `enroll`), `purpose` (`bootstrap` | `invite` | `enroll`), `role` (`admin` | `user`), `invited_by`, `max_pods`, `max_running_pods`, `max_total_cpus`, `max_total_memory_mb`, `created_at`, `expires_at`, `consumed_at`.
 - **`user_settings`**: `user` (PK), `image_base_url` (optional OpenAI-compatible image endpoint override), `image_api_key` (account-level API key usable by any bot for `generate_image` / UV avatar painting, never exposed in Pod container env vars or GET responses), `image_model` (default `gpt-image-1`), `tts_pronunciations_json` (global Phonon TTS phonetic word & domain replacement rules, pre-populated with defaults such as `doctl` $\rightarrow$ `Doe cuttle` and `d.rymcg.tech` $\rightarrow$ `D dot rye mik Jee dot tech` and editable/removable by the user), `updated_at`.
-- **`bots`**: `id` (PK), `pod_id` (FK), `name` (`UNIQUE(pod_id, name)`), `display_name`, `description`, `system_prompt`, `model`, `vision_model`, `reasoning_effort`, `temperature`, `context_window`, `default_cwd`, `env_json` (`enc:v1:...` AES-256-GCM sealed under the Pod DEK on encrypted Pods), `disabled_skills_json`, `tts_enabled`, `tts_voice`, `tts_style` (voice style ID, `''` = default; see `internal/voicestyle`), `tts_style_prompt` (custom spoken-style prompt, kept only for the `prompt` style), `avatar_head` (`ratchet`, `cyber`, `goldeneye`), `avatar_config` (JSON — Ratchet vector-CRT theme/morph/chest config **and** Goldeneye 3D morph/texture/retro config coexisting in one object), `archived` (boolean, default `false` — hides the bot from the sidebar/roster, pauses turns/schedules/webhooks, and unlocks permanent deletion), `sort_order`, `active_schedule_count` (count of `enabled` schedules on active bots, broadcast via `bot_updated`), `active_checkpoint_id`, `state`, `created_at`.
+- **`bots`**: `id` (PK), `pod_id` (FK), `name` (`UNIQUE(pod_id, name)`), `display_name`, `description`, `system_prompt`, `model`, `vision_model`, `reasoning_effort`, `temperature`, `context_window`, `default_cwd`, `env_json` (`enc:v1:...` AES-256-GCM sealed under the Pod DEK on encrypted Pods), `disabled_skills_json`, `tts_enabled`, `tts_voice`, `tts_style` (voice style ID, `''` = default; see `internal/voicestyle`), `tts_style_prompt` (custom spoken-style prompt, kept only for the `prompt` style), `avatar_head` (`ratchet`, `cyber`, `goldeneye`), `avatar_config` (JSON — Ratchet vector-CRT theme/morph/chest config **and** Goldeneye 3D morph/texture/retro config coexisting in one object), `archived` (boolean, default `false` — hides the bot from the sidebar/roster, pauses turns/schedules/webhooks, and unlocks permanent deletion), `sort_order`, `active_schedule_count` (count of `enabled` schedules on active bots, broadcast via `bot_updated`), `active_checkpoint_id`, `state`, `kind` (`bot` \| `task`), `parent_bot_id` (empty for real bots; the owning parent's ID for tasks), `task_title` (`enc:v1:...` under AAD `bots.task_title` on encrypted Pods), `task_title_manual` (boolean — a manually-pinned title is never auto-overwritten), `task_description` (`enc:v1:...` under AAD `bots.task_description`), `task_status` (`open` \| `closed`), `task_seq` (monotonic per-parent sequence, never reused), `task_closed_at` (Unix nanos; `0` while open), `task_result` (`enc:v1:...` under AAD `bots.task_result`), `task_context_snapshot` (`enc:v1:...` under AAD `bots.task_context_snapshot`; frozen parent context, never serialized to API JSON), `next_task_seq` (the parent's next `task_seq` allocator), `created_at`. Indexed by `idx_bots_parent(parent_bot_id)` (created in the migration path so it exists for both fresh and pre-task databases).
+- **`task_chains`**: `chain_id` (PK), `task_id` (`REFERENCES bots(id) ON DELETE CASCADE`), `pod_id`, `created_at` — maps a message `chain_id` to the task that owns it so inbound replies route back to the owning task; indexed by `idx_task_chains_task(task_id)`.
 - **`skill_sources`**: `id` (PK), `scope` (`global`, `pod`), `pod_id` (nullable FK), `name`, `repo_url`, `ref`, `local_path`, `updated_at` (tracks UI-installed Git skill repositories for one-click updates/removal).
 - **`messages`**: `seq` (AUTOINCREMENT PK), `bot_id` (FK), `pod_id` (FK), `role`, `event_type`, `sender`, `sender_pod_id` (nullable FK), `chain_id`, `hop_count`, `content`, `reasoning_content`, `tool_calls_json`, `tool_call_id`, `blob_id`, `token_estimate`, `created_at`.
 - **`messages_fts`**: SQLite FTS5 virtual table indexing `messages(content)` filtered by `bot_id`.
@@ -346,7 +349,290 @@ Each bot's visual avatar is driven by `avatar_head` plus a single `avatar_config
 
 ---
 
-## 8. Web UI (Grouped by Pod) & `drtctl` Workflow
+## 8. Bot Tasks (Nested Task Threads)
+
+A real bot can delegate work to **child tasks**: independent threads nested one
+level under their parent. A task is a second row in `bots` (`kind = "task"`)
+carrying an internal `<parent>--t<N>` slug, its own `task_status`, and its own
+timeline of messages. Tasks share the parent's Pod and `/workspace`, and at turn
+time inherit the parent's **live** configuration (`effectiveBot`), so edits to a
+parent's model, system prompt, env, skills, avatar, or TTS flow straight into
+every in-flight and future task turn without copying config.
+
+### 8.1 Task Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Open: "create"
+    Open --> Closed: "close / complete_task"
+    Closed --> Open: "reopen / user_message"
+    Closed --> Deleted: "DELETE (204)"
+    Deleted --> [*]
+    note right of Open: DELETE while open returns 409
+    note right of Closed: parent archive/unarchive preserves each task's Open/Closed status
+```
+
+- **`open` ↔ `closed`:** A task starts `open`; `complete_task` (the LLM) or a
+  user **Close** marks it `closed` and records `task_closed_at` + `task_result`.
+  **Reopen** (or a new user message — see §8.5) flips it back `open`, clearing
+  `task_closed_at` while retaining the prior result as history.
+- **Parent archive/unarchive is status-preserving:** archiving (or restoring) a
+  parent cascades only its `name` and `archived` flag to child tasks
+  (`cascadeParentNameToTasks`); each task's own `open`/`closed` status is left
+  untouched. A task of an archived parent is hidden from the sidebar, and
+  reopening one whose parent is archived returns `409`.
+- **Permanent delete is closed-only:** `DELETE /api/bots/{taskID}` on an open
+  task returns `409` ("task must be closed before it can be permanently
+  deleted"); a closed task deletes with `204` (its messages, mailbox,
+  `task_chains`, and caches cascade). Deleting a parent cascades to its tasks.
+
+### 8.2 Task Execution & Multi-Turn Routing
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Parent as "Parent bot"
+    participant Task as "Task (parent--tN)"
+    participant Store as "SQLite (bots, task_chains)"
+    participant Sibling as "Sibling bot"
+
+    User->>Parent: "create task (title, description, prompt)"
+    Parent->>Store: "CreateTask + freeze parent snapshot (checkpoint + ≤40 msgs, ≤16 KB)"
+    Parent->>Task: "deliver(prompt) chain=c1 hop=0 (or hop+1 via start_task)"
+    Note over Task: "run turn(s) with effectiveBot(parent config)"
+    Task->>Store: "RecordTaskChain(c1, task_id)"
+    Task->>Sibling: "send_bot_message(from=parent, task=taskID, chain=c1)"
+    Sibling->>Task: "reply on chain c1 (reply_to_task echo / task_chains lookup)"
+    Task->>Store: "complete_task: CloseTask + CancelSchedulesByBot + ReassignBotJobs→parent"
+    Task->>Parent: "task_event (completed) on fresh chain=c2, hop+1"
+```
+
+- **Creation freezes a bounded parent snapshot.** `CreateTask` calls
+  `captureTaskSnapshot`: the parent's active checkpoint summary plus its most
+  recent turns (up to `40` messages, each truncated to `600` chars, the whole
+  snapshot capped at `16,000` chars). The snapshot is stored in
+  `task_context_snapshot` and rendered at the top of the task's static prefix
+  under `## Frozen Context Snapshot`, followed by a `## Current Task` section
+  carrying the task identity, title/description, and its rules.
+- **Sibling messaging is task-stamped.** A task sending `send_bot_message` sends
+  **as its parent** (`from="<parent>"`) and stamps its own ID (`task="<taskID>"`),
+  recording the outbound `chain_id` in `task_chains` on every send. The receiving
+  model is instructed (in the core operating instructions) to echo that `task`
+  attribute back as `reply_to_task="<taskID>"`, so batched multi-chain turns
+  reply to the correct task.
+- **`complete_task` is terminal.** It cancels the task's schedules, hands its
+  still-running background jobs to the parent, closes the task with
+  `summary` (+ optional `facts`), persists a `completed` `task_event` on the
+  task's own thread, and — when the hop budget allows — delivers that same
+  `task_event` to the parent on a **fresh `chain_id`** carrying `hop+1`
+  (`authority="delegated_user"`), waking the parent exactly once.
+
+### 8.3 Config Inheritance & Shared Workspace
+
+- **`effectiveBot` (live overlay):** before every LLM iteration, a task's parent
+  is re-read and its live `Model`, `VisionModel`, `ReasoningEffort`,
+  `Temperature`, `ContextWindow`, `SystemPrompt`, `Env`, `DisabledSkills`,
+  `TTSEnabled`, `TTSVoice`, `TTSStyle`, `TTSStylePrompt`, `AvatarHead`,
+  `AvatarConfig`, and `DefaultCwd` are overlaid onto the task row. The task's own
+  identity fields (`ID`, `Name`, `Kind`, `ParentBotID`, task text/metadata,
+  `State`, `ActiveCheckpointID`) are preserved. A real bot is returned unchanged.
+- **`WorkspaceBotName`:** filesystem-scoped resources — `/workspace/bots/<name>/`
+  (MEMORY.md), per-bot skills, and avatars — resolve to the **parent's live
+  name** for a task, never the internal `<parent>--t<N>` slug, so a task and its
+  parent share one workspace directory.
+- **Avatar & TTS are inherited** from the parent via `effectiveBot`; there is no
+  per-task avatar/TTS configuration.
+- **Read-only `MEMORY.md` is a tool-level policy, not a sandbox boundary.** The
+  `memory_update` tool is simply omitted from a task's tool list, and its
+  dispatcher refuses it with an explicit error should it ever be invoked — the
+  sandbox filesystem itself is untouched. Instead, a task **reads** its parent's
+  memory (the `cached_bot_memory` lookup resolves `parent_bot_id`, and the
+  prompt's `## Pinned Memory (MEMORY.md)` section reads the parent's
+  `/workspace/bots/<parent>/MEMORY.md`), and passes **durable facts** to the
+  parent via `complete_task(summary, facts)` rather than writing memory itself.
+
+### 8.4 Task Tools
+
+| Tool | Availability & Flat Parameters |
+| :--- | :--- |
+| `start_task` | Real bots only (a task cannot spawn its own children). Params: `description` (required), `title` (optional), `prompt` (optional, defaults to `description`). Creates the task and delivers the initial prompt at `hop+1` (a bot-initiated delegation). |
+| `list_tasks` | Lists this bot's child tasks (or, for a task, its parent's tasks) with `id`, `title`, `status`, `description`, `created`, `closed`, and a truncated `result`. |
+| `read_task` | Reads the transcript of a task under this bot's parent (bounded, optional `start_seq` / `end_seq` / `query` / `limit`, default `20`) via `SearchBotHistory`. |
+| `read_parent_history` | Task-only. Reads the parent bot's history with the same bounded `start_seq` / `end_seq` / `query` / `limit` arguments. |
+| `complete_task` | Task-only and terminal. Params: `summary` (required), `facts` (optional). Closes the task, cancels its schedules, hands jobs to the parent, and ends the turn with no further tool calls. |
+
+- **Frozen context & static prefix:** the task's `task_context_snapshot` is baked
+  into its static prefix (never re-derived from the live parent), keeping the
+  prefix byte-stable for the turn and for compaction.
+- **Roster & prefix exclusion (KV-cache preservation):** tasks are never listed
+  in a parent's Pod Roster, offered as `send_bot_message` targets, woken at
+  daemon startup, or included in cross-pod target rosters (`ListBotsByPod` /
+  `ListAllBots` / `GetBotByPodAndName` all filter `kind = "bot"`). A parent's
+  static system prefix therefore never contains task rows, so creating, opening,
+  or closing tasks never invalidates a parent's `llama.cpp` KV prefix cache.
+- **Auto-title after turn 1:** after an untitled task's first completed turn
+  (`maybeAutoTitleTask`), a low-priority, no-tools LLM call generates a short
+  2–6 word title. Auto-titling is skipped when the turn was cancelled or just
+  completed the task, and `task_title_manual` (set when a user or
+  `start_task(title=…)` supplied a title) is always respected —
+  `UpdateTaskTitle(manual=false)` leaves a manually-pinned title untouched.
+
+### 8.5 Concurrency & Close Cleanup
+
+- **Per-pod sandbox mutex released during foreground polling:** `RunBash` holds
+  the per-pod `ps.mu` only across pod-state transitions (ensure, launch, job
+  tracking) and **releases it during the foreground exit-receipt polling loop**,
+  so other same-pod operations (`bash`, `read_file`, `write_file`,
+  `manage_process`, …) run concurrently while a foreground command is still
+  executing.
+- **User Close cancels the active turn; `complete_task` does not.** A user
+  **Close** (`POST /api/bots/{taskID}/close`) cancels the task's in-flight LLM
+  stream/tool call via its `e.cancels` entry. `complete_task` instead ends the
+  turn cleanly by setting the terminal `tc.completeTask` flag — it deliberately
+  does **not** cancel its own turn context, so the tool result and any post-turn
+  bookkeeping complete normally.
+- **Schedules are cancelled on close/completion** via `CancelSchedulesByBot`,
+  which deletes every enabled schedule owned by the task and returns the
+  cancelled list (prompts redacted while the Pod is locked) for the
+  `cancelled_timers` report.
+- **Running background jobs are handed to the parent** via
+  `SandboxManager.ReassignBotJobs(podID, taskID, parentID)`, which rewrites each
+  job's `BotID` **under `ps.mu`** and returns the sorted `ProcID`s for the
+  `handed_over_procs` report. **Note:** these handed-over jobs live in the
+  **in-memory `ps.jobs` map** and do **not** survive a daemon restart — this is
+  pre-existing Ratchet behavior for all tracked background jobs, not something
+  introduced by tasks.
+- **Closed tasks block non-user wakeups; user messages auto-reopen at hop 0.**
+  `deliver` rejects non-user events (`bot_message`, `webhook`, `timer`,
+  `process_event`, `task_event`) for a closed task with `"task is closed"`. A
+  `user_message` (or `interview_response`) instead auto-reopens the task and
+  re-enqueues at `hop 0` on a **fresh chain**.
+
+### 8.6 Automatic Chain Reply Routing
+
+- **`task_chains` is durable** (SQLite), so chain→task routing survives daemon
+  restarts.
+- **Resolution order** in `routeTaskTarget`: an explicit `reply_to_task`
+  override first, then the inbound `chain_id` → `task_chains` lookup; a closed or
+  missing task falls back to the parent bot, and a sender never routes back onto
+  itself (a task messaging its own parent on its own chain delivers to the
+  parent, not back to the task). A match is only valid when the task is `open`,
+  belongs to the resolved target's parent, and is not the sender.
+- **Fresh `chain_id` on completion wake-up:** the parent is woken on a brand-new
+  `chain_id` (never the task's own chains), so a later reopen cannot hijack
+  parent ↔ sibling threads.
+
+### 8.7 HTTP API & SSE
+
+| Endpoint | Method | Effect |
+| :--- | :--- | :--- |
+| `/api/bots/{botID}/tasks` | `GET` | List a real bot's child tasks (viewer). A task ID is rejected `400` ("tasks cannot have child tasks"). |
+| `/api/bots/{botID}/tasks` | `POST` | Create a task child (`TaskCreateRequest`: `title`, `description`, `prompt`). `400` for a task parent; `409` if the parent is archived; `423` if locked; `201` with the task on success. |
+| `/api/bots/{botID}/close` | `POST` | User-initiated close (cancels turn, schedules, hands jobs over). `200` with the updated task. |
+| `/api/bots/{botID}/reopen` | `POST` | Reopen a closed task. `409` if the parent is archived. |
+| `/api/bots/{botID}` | `PUT` | On a task, only `task_title` and `task_description` are mutable; any other field is rejected `400`. Setting a title pins `task_title_manual`. |
+| `/api/bots/{botID}` | `DELETE` | Closed tasks only: `409` while open, `204` on success. |
+
+- **Nested `bot.tasks[]`:** `GET /api/pods`, `GET /api/pods/{id}`, and
+  `GET /api/pods/{id}/bots` attach each real bot's task roster under
+  `bot.tasks[]` (ordered by `task_seq`). The roster is **hidden (nil) while an
+  encrypted Pod is locked** so task metadata/ciphertext never leaks.
+- **SSE:** task lifecycle broadcasts reuse the bot lifecycle events —
+  `bot_created` (task creation), `bot_updated` (close/reopen/title/live-state),
+  and `bot_deleted` (whose payload carries `parent_bot_id`). Structured
+  `task_event` messages (`started` / `completed` / `closed` / `reopened` /
+  `titled`) are appended to the relevant threads and broadcast as ordinary
+  `message_created` frames.
+- **`ScheduleListItem` task metadata:** `GET /api/bots/{botID}/schedules`
+  enriches each schedule with `bot_kind`, and (for task-owned schedules)
+  `parent_bot_id`, `task_title`, and `task_seq`, so the UI can group a task's
+  schedules under its parent.
+
+### 8.8 Encryption
+
+- **Four distinct AAD scopes** (`vault.SealPodText`): `bots.task_title`,
+  `bots.task_description`, `bots.task_result`, and `bots.task_context_snapshot`.
+  `task_title_manual`, `task_status`, `task_seq`, `task_closed_at`, and
+  `next_task_seq` are stored plaintext (lifecycle metadata only).
+- **Fail-closed locked reads/writes:** while an encrypted Pod is locked,
+  `decodeTaskTextField` returns `""` (reads still succeed, leaking neither
+  ciphertext nor legacy plaintext), and `sealTaskTextField` returns
+  `ErrPodLocked` only when a non-empty value is being written — an empty value
+  preserves the existing sealed ciphertext so non-secret updates still succeed.
+- **`MigrateEncryptedPod`** seals legacy plaintext task fields (and everything
+  else) when an unlocked encrypted Pod is migrated, and is a no-op for
+  unencrypted Pods / `ErrPodLocked` while locked.
+- **`SearchBotHistory` decrypts in Go** (encrypted Pods are never FTS-indexed),
+  returning `ErrPodLocked` while locked; the task tools `read_task` /
+  `read_parent_history` ride on it.
+- **Locked-pod hiding of `bot.tasks[]`:** `attachNestedTasks` short-circuits
+  while locked, so Pod/Bot listings never expose sealed task text or metadata.
+
+### 8.9 Push Notifications
+
+- **Title:** `<parent> › <task title>` for a task reply, falling back to
+  `Task #<seq>` while the title is still empty (`taskDisplayTitle`).
+- **Deep link:** `/#/bot/<taskID>` (the task's own ID).
+- **Inherited mute:** a task inherits its parent's `MutedBotIDs` entry — muting
+  a bot silences its tasks too.
+- **Task-thread focus suppression:** a focused tab on the task suppresses its
+  reply pushes (per-user presence via `IsBotFocusedByUser`).
+- **Locked-pod redacted fallback:** for an encrypted Pod that is locked (or
+  `redact_encrypted_pods` is set), the payload is zeroed to a generic redacted
+  notice **before** any task title is read, so a locked encrypted Pod never
+  leaks ciphertext `task_title` into a push title.
+
+### 8.10 Backup / Restore (`pod_archive.go`)
+
+Pod archives export task rows as a separate `tasks[]` roster (alongside
+`task_chains[]`), and restore them **after** real bots:
+
+- **Parent-first restore:** real bots are recreated first (in `sort_order`),
+  building the old→new `parent_bot_id` map; tasks restore second, remapping
+  `parent_bot_id` through it.
+- **`-restored-N` dedup cascade:** a bot name already present in the target Pod
+  is deduplicated to `<name>-restored-<i>` (starting at `i = 2`); task internal
+  names are re-derived as `<deduped-parent>--t<N>`.
+- **`task_event` `task_id` remap:** persisted `task_event` message JSON is
+  rewritten (`remapTaskEventContent`) so `task_id` points at the restored task.
+- **Consistent `task_chains` + `messages.chain_id` remap:** both the
+  `task_chains` rows and every message `chain_id` are rewritten to fresh UUIDs,
+  keeping a restored Pod's chain→task routing independent of the (possibly still
+  live) source Pod.
+- **`next_task_seq` sync:** `RestoreTask` bumps the parent's `next_task_seq`
+  ahead of every restored `task_seq`, so tasks created after restore never reuse
+  a restored sequence.
+- **Re-encryption under the target Pod DEK:** `RestoreTask` seals the task text
+  fields and `AppendMessage` seals message content with the **target** Pod's DEK
+  (AAD scopes unchanged), so restoring into an encrypted Pod yields ciphertext,
+  not plaintext.
+
+### 8.11 Web UI
+
+- **Context menu replaces the gear icon:** each bot row and task row carries a
+  `⋯` button opening a portal context menu. The **bot menu** offers *New Task /
+  Settings / Archive | Unarchive*; the **task menu** offers *Rename / Close |
+  Reopen / Parent Settings / Delete* (Delete only while closed).
+- **Nested, non-draggable task rows:** open tasks render indented under their
+  parent (`task-row`), with a status dot and thinking indicator; unlike bot rows
+  they are **not** draggable, so Pod/Bot drag-reorder only ever moves real bots.
+- **Persisted closed-tasks toggle:** a `N closed tasks` disclosure (state kept in
+  `localStorage` under `ratchet.closedTasks.<botID>`) expands the closed-task
+  rows.
+- **Task thread header & `task_event` cards:** the header shows a
+  `parent › task title` breadcrumb, an Open/Closed pill, description, and a
+  Close/Reopen button. Structured `task_event` cards render on both the parent
+  and task threads (Started / Completed / Closed / Reopened / Renamed), with a
+  non-clickable `(deleted)` card when the task no longer exists and a bottom
+  **completion card** on a closed task's own thread (summary + facts + Reopen).
+- **Whitelisted composer slash commands:** the composer matches only the
+  whitelisted `/task` and `/interview` commands (plus autocomplete); any other
+  `/`-prefixed text (`/workspace/…`, `/etc/hosts`, `/unknown`) is passed straight
+  through to the bot as an ordinary message and never rejected.
+
+---
+
+## 9. Web UI (Grouped by Pod) & `drtctl` Workflow
 
 ### Web Interface Layout
 - **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal with one **Security Keys** list: in `fido` mode every key both signs in and unlocks the Vault. Adding a backup key requires step-up verification, and the last key cannot be removed. A key that is still login-only (enrolled before the Vault existed, or re-enrolled with a CLI token after losing every key) shows an **Enable Vault** button that adds its Vault slot with one touch. The modal also has **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions) and offline 256-bit recovery key rotation. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
@@ -393,7 +679,7 @@ Each bot's visual avatar is driven by `avatar_head` plus a single `avatar_config
 
 ---
 
-## 9. Tech Stack & Deployment Workflows
+## 10. Tech Stack & Deployment Workflows
 
 > [!NOTE]
 > **Stack — Static Pure-Go Single-Binary Control Plane + Embedded Web UI & Sandbox Dockerfile:**

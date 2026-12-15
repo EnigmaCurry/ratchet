@@ -45,6 +45,11 @@ treats an agent as a standing member of staff.
   on your behalf and get the answer back as a message. A hop limit stops
   two bots from looping on your GPU. Messaging across Pods is off by
   default and needs opt-in on both sides.
+- **Delegate to child tasks.** A bot can split work into nested task threads
+  that sit under it in the sidebar. A task runs in the same Pod and
+  `/workspace`, inherits its parent's live model, prompt, skills, avatar and
+  voice, and reports back a summary (with optional durable facts) when it is
+  done. Tasks are one level deep — a task cannot have tasks of its own.
 - **Research the web.** Fetch pages as clean Markdown, and search through
   your own SearXNG instance if you have one.
 - **Wake on a schedule or an event.** One-shot timers and cron schedules a
@@ -72,6 +77,11 @@ treats an agent as a standing member of staff.
 - **Chat** with live streaming, the model's thinking and tool steps
   collapsed behind each turn, full GitHub-flavoured Markdown, and a Stop
   button.
+- **Bot tasks.** Start a task from a bot's `⋯` menu or by typing `/task` in
+  the composer. Tasks appear nested under their bot with an Open/Closed pill,
+  a close/reopen button, and their own thread; closed tasks tuck behind a
+  per-bot toggle. Tasks share their parent's workspace and can run while other
+  bots and tasks in the Pod are working.
 - **Files and terminal.** Browse and preview a Pod's workspace, upload
   files into it, view image folders as a gallery, and open a `tmux`
   terminal in the Pod, all in the browser.
