@@ -145,9 +145,32 @@ func (s *SQLiteStore) SaveCachedMemory(ctx context.Context, botID, content strin
 	return err
 }
 
-// GetCachedMemory returns a bot's cached MEMORY.md (empty on miss).
+// resolveMemoryOwner maps a botID to the ID whose cached_bot_memory should be
+// read: a task reads its parent bot's pinned MEMORY.md, so its parent_bot_id is
+// resolved here. A missing or regular bot passes through unchanged.
+func (s *SQLiteStore) resolveMemoryOwner(ctx context.Context, botID string) (string, error) {
+	var kind, parent string
+	if err := s.db.QueryRowContext(ctx, `SELECT kind, parent_bot_id FROM bots WHERE id = ?`, botID).Scan(&kind, &parent); err != nil {
+		if err == sql.ErrNoRows {
+			return botID, nil
+		}
+		return "", err
+	}
+	if kind == model.BotKindTask && parent != "" {
+		return parent, nil
+	}
+	return botID, nil
+}
+
+// GetCachedMemory returns a bot's cached MEMORY.md (empty on miss). A task
+// reads its parent bot's memory via parent_bot_id, preserving locked-pod
+// redaction (ErrPodLocked while the parent's Pod is locked).
 func (s *SQLiteStore) GetCachedMemory(ctx context.Context, botID string) (string, error) {
-	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	owner, err := s.resolveMemoryOwner(ctx, botID)
+	if err != nil {
+		return "", err
+	}
+	podID, encrypted, err := s.botPodEncryption(ctx, owner)
 	if err != nil {
 		if err == ErrNotFound {
 			encrypted = false
@@ -162,7 +185,7 @@ func (s *SQLiteStore) GetCachedMemory(ctx context.Context, botID string) (string
 	defer vault.ZeroBytes(dek)
 
 	var content string
-	err = s.db.QueryRowContext(ctx, `SELECT content FROM cached_bot_memory WHERE bot_id = ?`, botID).Scan(&content)
+	err = s.db.QueryRowContext(ctx, `SELECT content FROM cached_bot_memory WHERE bot_id = ?`, owner).Scan(&content)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}

@@ -2,14 +2,46 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, tts_style, tts_style_prompt, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, archived, created_at`
+const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, tts_style, tts_style_prompt, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, archived, created_at, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot`
+
+// maxTaskNameLen keeps task internal names within the restorable bot slug
+// length (63 chars, matching the server's archivedBotName limit).
+const maxTaskNameLen = 63
+
+// taskInternalName computes a task's internal slug "<parent>--t<N>", truncated
+// to maxTaskNameLen. When the parent prefix is too long, the base is shortened
+// and a stable 6-hex hash of the FULL parent name is inserted so two distinct
+// long parents sharing a prefix never collide.
+func taskInternalName(parentName string, seq int) string {
+	suffix := fmt.Sprintf("--t%d", seq)
+	if len(parentName)+len(suffix) <= maxTaskNameLen {
+		return parentName + suffix
+	}
+	hash := shortNameHash(parentName)
+	keep := maxTaskNameLen - len(suffix) - len(hash) - 1 // "-" separator
+	if keep < 0 {
+		keep = 0
+	}
+	base := parentName
+	if len(base) > keep {
+		base = strings.TrimRight(base[:keep], "-_")
+	}
+	return base + "-" + hash + suffix
+}
+
+func shortNameHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:3])
+}
 
 // latestReplySeqExpr derives a bot's highest "reply" message seq without
 // decrypting anything: even encrypted Pods keep role/event_type, non-empty
@@ -48,10 +80,15 @@ func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 	var archivedInt int
 	var createdAt int64
 	var podEncrypted int
+	var taskTitleRaw, taskDescRaw, taskResultRaw, taskSnapshotRaw string
+	var taskTitleManualInt int
+	var taskSeq int
+	var taskClosedAt int64
 	if err := sc.Scan(
 		&b.ID, &b.PodID, &b.Name, &b.DisplayName, &b.Description, &b.SystemPrompt,
 		&b.Model, &b.VisionModel, &b.ReasoningEffort, &b.Temperature, &b.TTSEnabled, &b.TTSVoice, &b.TTSStyle, &b.TTSStylePrompt, &b.AvatarHead, &b.AvatarConfig, &b.ContextWindow, &b.DefaultCwd,
 		&envJSON, &disabledJSON, &b.ActiveCheckpointID, &b.State, &sortOrder, &archivedInt, &createdAt,
+		&b.Kind, &b.ParentBotID, &taskTitleRaw, &taskTitleManualInt, &taskDescRaw, &b.TaskStatus, &taskSeq, &taskClosedAt, &taskResultRaw, &taskSnapshotRaw,
 		&b.LatestReplySeq,
 		&b.ActiveScheduleCount,
 		&podEncrypted,
@@ -67,9 +104,32 @@ func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 	b.SortOrder = sortOrder
 	b.Archived = archivedInt != 0
 	b.CreatedAt = fromNanos(createdAt)
+
+	encrypted := podEncrypted != 0
+	if b.TaskTitle, err = s.decodeTaskTextField(b.PodID, encrypted, taskTitleScope, taskTitleRaw); err != nil {
+		return err
+	}
+	if b.TaskDescription, err = s.decodeTaskTextField(b.PodID, encrypted, taskDescriptionScope, taskDescRaw); err != nil {
+		return err
+	}
+	if b.TaskResult, err = s.decodeTaskTextField(b.PodID, encrypted, taskResultScope, taskResultRaw); err != nil {
+		return err
+	}
+	if b.TaskContextSnapshot, err = s.decodeTaskTextField(b.PodID, encrypted, taskContextScope, taskSnapshotRaw); err != nil {
+		return err
+	}
+	b.TaskTitleManual = taskTitleManualInt != 0
+	b.TaskSeq = taskSeq
+	if taskClosedAt != 0 {
+		t := fromNanos(taskClosedAt)
+		b.TaskClosedAt = &t
+	}
 	return nil
 }
 
+// botNameExists reports whether any bot OR task in podID already uses name.
+// Tasks are deliberately included so a regular bot can never collide with a
+// task's internal "<parent>--t<N>" name.
 func (s *SQLiteStore) botNameExists(ctx context.Context, podID, name, exceptID string) (bool, error) {
 	q := `SELECT id FROM bots WHERE pod_id = ? AND name = ?`
 	var args []any = []any{podID, name}
@@ -119,17 +179,19 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 		return model.Bot{}, err
 	}
 	if bot.SortOrder == 0 {
-		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_order), 0) + 1 FROM bots WHERE pod_id = ?`, bot.PodID).Scan(&bot.SortOrder); err != nil {
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_order), 0) + 1 FROM bots WHERE pod_id = ? AND kind = ?`, bot.PodID, model.BotKindBot).Scan(&bot.SortOrder); err != nil {
 			return model.Bot{}, err
 		}
 	}
 
+	bot.Kind = model.BotKindBot
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		bot.ID, bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
 		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.TTSStyle, bot.TTSStylePrompt, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
 		envJSON, marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, bot.SortOrder, boolInt(bot.Archived), toNanos(bot.CreatedAt),
+		bot.Kind, "", "", 0, "", "", 0, 0, "", "",
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -153,9 +215,11 @@ func (s *SQLiteStore) GetBot(ctx context.Context, id string) (model.Bot, error) 
 	return bot, nil
 }
 
-// GetBotByPodAndName returns a bot by its (pod_id, name) unique key.
+// GetBotByPodAndName returns a real bot by its (pod_id, name) unique key.
+// Tasks are excluded: a task is looked up via LookupTaskByChain or the task
+// list methods, never by its internal name.
 func (s *SQLiteStore) GetBotByPodAndName(ctx context.Context, podID, name string) (model.Bot, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.pod_id = ? AND bots.name = ?`, podID, name)
+	row := s.db.QueryRowContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.pod_id = ? AND bots.name = ? AND bots.kind = ?`, podID, name, model.BotKindBot)
 	var bot model.Bot
 	if err := s.scanBot(row, &bot); err != nil {
 		if err == sql.ErrNoRows {
@@ -166,9 +230,10 @@ func (s *SQLiteStore) GetBotByPodAndName(ctx context.Context, podID, name string
 	return bot, nil
 }
 
-// ListBotsByPod returns the bots in a pod ordered by sort_order, created_at, then name.
+// ListBotsByPod returns the real bots (excluding tasks) in a pod ordered by
+// sort_order, created_at, then name.
 func (s *SQLiteStore) ListBotsByPod(ctx context.Context, podID string) ([]model.Bot, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.pod_id = ? ORDER BY bots.sort_order ASC, bots.created_at ASC, bots.name ASC`, podID)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.pod_id = ? AND bots.kind = ? ORDER BY bots.sort_order ASC, bots.created_at ASC, bots.name ASC`, podID, model.BotKindBot)
 	if err != nil {
 		return nil, err
 	}
@@ -184,9 +249,12 @@ func (s *SQLiteStore) ListBotsByPod(ctx context.Context, podID string) ([]model.
 	return bots, rows.Err()
 }
 
-// ListAllBots returns every bot ordered by pod_id, sort_order, then name.
+// ListAllBots returns every real bot (excluding tasks) ordered by pod_id,
+// sort_order, then name. Both callers (engine startup state healing and the
+// allowed cross-pod target roster) operate on real bots only, so tasks are
+// deliberately excluded rather than being woken or offered as message targets.
 func (s *SQLiteStore) ListAllBots(ctx context.Context) ([]model.Bot, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+botSelect()+` FROM bots ORDER BY bots.pod_id ASC, bots.sort_order ASC, bots.created_at ASC, bots.name ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.kind = ? ORDER BY bots.pod_id ASC, bots.sort_order ASC, bots.created_at ASC, bots.name ASC`, model.BotKindBot)
 	if err != nil {
 		return nil, err
 	}
@@ -214,6 +282,9 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 	prev, err := s.GetBot(ctx, bot.ID)
 	if err != nil {
 		return model.Bot{}, err
+	}
+	if prev.IsTask() {
+		return model.Bot{}, fmt.Errorf("store: cannot UpdateBot task %q; use UpdateTaskMetadata/UpdateTaskTitle/CloseTask/ReopenTask", bot.ID)
 	}
 
 	exists, err := s.botNameExists(ctx, bot.PodID, bot.Name, bot.ID)
@@ -244,7 +315,13 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 		return model.Bot{}, err
 	}
 
-	res, err := s.db.ExecContext(ctx,
+	// The parent UPDATE and the child-task cascade run in one transaction so a
+	// name collision during rename/archive/unarchive rolls back atomically.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	res, err := tx.ExecContext(ctx,
 		`UPDATE bots SET pod_id=?, name=?, display_name=?, description=?, system_prompt=?, model=?, vision_model=?, reasoning_effort=?, temperature=?, tts_enabled=?, tts_voice=?, tts_style=?, tts_style_prompt=?, avatar_head=?, avatar_config=?, context_window=?, default_cwd=?, env_json=?, disabled_skills_json=?, active_checkpoint_id=?, state=?, archived=?, sort_order=? WHERE id=?`,
 		bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
 		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.TTSStyle, bot.TTSStylePrompt, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
@@ -252,13 +329,27 @@ func (s *SQLiteStore) UpdateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 		bot.State, boolInt(bot.Archived), bot.SortOrder, bot.ID,
 	)
 	if err != nil {
+		tx.Rollback()
 		if isUniqueViolation(err) {
 			return model.Bot{}, fmt.Errorf("store: bot name %q already exists in pod %q", bot.Name, bot.PodID)
 		}
 		return model.Bot{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		tx.Rollback()
 		return model.Bot{}, ErrNotFound
+	}
+
+	// Cascade a parent rename/archive/unarchive to its child tasks, preserving
+	// each task's own open/closed status (only name and archived change).
+	if prev.Name != bot.Name || prev.Archived != bot.Archived {
+		if err := cascadeParentNameToTasks(ctx, tx, bot.ID, bot.Name, bot.Archived); err != nil {
+			tx.Rollback()
+			return model.Bot{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Bot{}, err
 	}
 
 	// A bot rename migrates its cached skill paths to the new /workspace/bots/<name>.
@@ -312,18 +403,23 @@ func (s *SQLiteStore) SetBotActiveCheckpoint(ctx context.Context, botID, checkpo
 }
 
 // DeleteBot removes a bot (messages, mailbox, checkpoints cascade) plus the
-// caches and FTS rows that have no FK to bots.
+// caches and FTS rows that have no FK to bots. Deleting a parent bot also
+// cascades to its child tasks and their dependent data/caches.
 func (s *SQLiteStore) DeleteBot(ctx context.Context, id string) error {
-	var podID, name string
-	if err := s.db.QueryRowContext(ctx, `SELECT pod_id, name FROM bots WHERE id = ?`, id).Scan(&podID, &name); err != nil {
+	var podID string
+	if err := s.db.QueryRowContext(ctx, `SELECT pod_id FROM bots WHERE id = ?`, id).Scan(&podID); err != nil {
 		if err == sql.ErrNoRows {
 			return ErrNotFound
 		}
 		return err
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM cached_bot_memory WHERE bot_id = ?`, id)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM messages_fts WHERE bot_id = ?`, id)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM cached_pod_skills WHERE pod_id = ? AND bot_name = ?`, podID, name)
+	// Clear caches and FTS rows for the bot and any child tasks (none of these
+	// tables has a FK to bots).
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM cached_bot_memory WHERE bot_id IN (SELECT id FROM bots WHERE id = ? OR parent_bot_id = ?)`, id, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM messages_fts WHERE bot_id IN (SELECT id FROM bots WHERE id = ? OR parent_bot_id = ?)`, id, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM cached_pod_skills WHERE pod_id = ? AND bot_name IN (SELECT name FROM bots WHERE id = ? OR parent_bot_id = ?)`, podID, id, id)
+	// Child tasks first so their messages/mailbox/task_chains cascade.
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM bots WHERE parent_bot_id = ? AND kind = ?`, id, model.BotKindTask)
 	res, err := s.db.ExecContext(ctx, `DELETE FROM bots WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -353,7 +449,7 @@ func (s *SQLiteStore) ReorderPodBots(ctx context.Context, podID string, botIDs [
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM bots WHERE pod_id = ? ORDER BY sort_order ASC, created_at ASC, name ASC`, podID)
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM bots WHERE pod_id = ? AND kind = ? ORDER BY sort_order ASC, created_at ASC, name ASC`, podID, model.BotKindBot)
 	if err != nil {
 		return err
 	}
@@ -399,4 +495,400 @@ func (s *SQLiteStore) ReorderPodBots(ctx context.Context, podID string, botIDs [
 		}
 	}
 	return tx.Commit()
+}
+
+// --- Bot tasks -------------------------------------------------------------
+
+// dbExecer is the subset of *sql.DB and *sql.Tx used by the cascade so it can
+// run inside UpdateBot's transaction.
+type dbExecer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// cascadeParentNameToTasks renames a parent bot's child tasks to follow the
+// parent's new name (and mirrors its archived flag), preserving each task's own
+// task_status untouched.
+func cascadeParentNameToTasks(ctx context.Context, exe dbExecer, parentBotID, newParentName string, archived bool) error {
+	rows, err := exe.QueryContext(ctx, `SELECT id, task_seq FROM bots WHERE parent_bot_id = ? AND kind = ?`, parentBotID, model.BotKindTask)
+	if err != nil {
+		return err
+	}
+	type child struct {
+		id  string
+		seq int
+	}
+	children := []child{}
+	for rows.Next() {
+		var c child
+		if err := rows.Scan(&c.id, &c.seq); err != nil {
+			rows.Close()
+			return err
+		}
+		children = append(children, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, c := range children {
+		name := taskInternalName(newParentName, c.seq)
+		if _, err := exe.ExecContext(ctx, `UPDATE bots SET name = ?, archived = ? WHERE id = ?`, name, boolInt(archived), c.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CreateTask inserts a task child for a parent bot, allocating a monotonic
+// task_seq that is never reused even after the highest closed task is deleted.
+func (s *SQLiteStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot, error) {
+	if task.ParentBotID == "" {
+		return model.Bot{}, fmt.Errorf("store: task parent_bot_id must not be empty")
+	}
+	parent, err := s.GetBot(ctx, task.ParentBotID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if parent.IsTask() {
+		return model.Bot{}, fmt.Errorf("store: task parent %q is not a bot", task.ParentBotID)
+	}
+	encrypted, err := s.podEncrypted(ctx, parent.PodID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	titleRaw, err := s.sealTaskTextField(parent.PodID, encrypted, taskTitleScope, task.TaskTitle, "")
+	if err != nil {
+		return model.Bot{}, err
+	}
+	descRaw, err := s.sealTaskTextField(parent.PodID, encrypted, taskDescriptionScope, task.TaskDescription, "")
+	if err != nil {
+		return model.Bot{}, err
+	}
+	// A fresh task starts with no result and no frozen context snapshot.
+	resultRaw, err := s.sealTaskTextField(parent.PodID, encrypted, taskResultScope, "", "")
+	if err != nil {
+		return model.Bot{}, err
+	}
+	snapshotRaw, err := s.sealTaskTextField(parent.PodID, encrypted, taskContextScope, "", "")
+	if err != nil {
+		return model.Bot{}, err
+	}
+
+	if task.ID == "" {
+		task.ID = newUUID()
+	}
+	if task.CreatedAt.IsZero() {
+		task.CreatedAt = nowUTC()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	defer tx.Rollback()
+	var nextSeq int
+	if err := tx.QueryRowContext(ctx, `SELECT next_task_seq FROM bots WHERE id = ?`, task.ParentBotID).Scan(&nextSeq); err != nil {
+		return model.Bot{}, err
+	}
+	seq := nextSeq + 1
+	if _, err := tx.ExecContext(ctx, `UPDATE bots SET next_task_seq = ? WHERE id = ?`, seq, task.ParentBotID); err != nil {
+		return model.Bot{}, err
+	}
+	name := taskInternalName(parent.Name, seq)
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		task.ID, parent.PodID, name, model.BotKindTask, task.ParentBotID,
+		titleRaw, boolInt(task.TaskTitleManual), descRaw, model.TaskStatusOpen, seq, 0, resultRaw, snapshotRaw, toNanos(task.CreatedAt),
+	); err != nil {
+		return model.Bot{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Bot{}, err
+	}
+
+	task.PodID = parent.PodID
+	task.Name = name
+	task.Kind = model.BotKindTask
+	task.TaskStatus = model.TaskStatusOpen
+	task.TaskSeq = seq
+	task.TaskClosedAt = nil
+	task.TaskResult = ""
+	task.TaskContextSnapshot = ""
+	task.State = model.BotStateSleeping
+	return task, nil
+}
+
+// RestoreTask inserts a fully-populated task row during Pod archive restore,
+// preserving the original task_seq, status, closed_at, result and frozen
+// snapshot, remapping parent_bot_id, and bumping the parent's next_task_seq so a
+// task created after restore never reuses a restored seq. The internal name is
+// derived from the parent's CURRENT (already deduped) name.
+func (s *SQLiteStore) RestoreTask(ctx context.Context, task model.Bot) (model.Bot, error) {
+	if task.ParentBotID == "" {
+		return model.Bot{}, fmt.Errorf("store: task parent_bot_id must not be empty")
+	}
+	parent, err := s.GetBot(ctx, task.ParentBotID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if parent.IsTask() {
+		return model.Bot{}, fmt.Errorf("store: task parent %q is not a bot", task.ParentBotID)
+	}
+	if task.TaskSeq <= 0 {
+		return model.Bot{}, fmt.Errorf("store: restored task must carry a positive task_seq")
+	}
+	encrypted, err := s.podEncrypted(ctx, parent.PodID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	titleRaw, err := s.sealTaskTextField(parent.PodID, encrypted, taskTitleScope, task.TaskTitle, "")
+	if err != nil {
+		return model.Bot{}, err
+	}
+	descRaw, err := s.sealTaskTextField(parent.PodID, encrypted, taskDescriptionScope, task.TaskDescription, "")
+	if err != nil {
+		return model.Bot{}, err
+	}
+	resultRaw, err := s.sealTaskTextField(parent.PodID, encrypted, taskResultScope, task.TaskResult, "")
+	if err != nil {
+		return model.Bot{}, err
+	}
+	snapshotRaw, err := s.sealTaskTextField(parent.PodID, encrypted, taskContextScope, task.TaskContextSnapshot, "")
+	if err != nil {
+		return model.Bot{}, err
+	}
+
+	if task.ID == "" {
+		task.ID = newUUID()
+	}
+	if task.CreatedAt.IsZero() {
+		task.CreatedAt = nowUTC()
+	}
+	if task.TaskStatus != model.TaskStatusOpen && task.TaskStatus != model.TaskStatusClosed {
+		task.TaskStatus = model.TaskStatusOpen
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	defer tx.Rollback()
+	name := taskInternalName(parent.Name, task.TaskSeq)
+	var closedAt int64
+	if task.TaskClosedAt != nil {
+		closedAt = toNanos(*task.TaskClosedAt)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, archived, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		task.ID, parent.PodID, name, model.BotKindTask, task.ParentBotID,
+		titleRaw, boolInt(task.TaskTitleManual), descRaw, task.TaskStatus, task.TaskSeq, closedAt, resultRaw, snapshotRaw, boolInt(parent.Archived), toNanos(task.CreatedAt),
+	); err != nil {
+		return model.Bot{}, err
+	}
+	// Keep the parent's next_task_seq ahead of every restored seq.
+	if _, err := tx.ExecContext(ctx, `UPDATE bots SET next_task_seq = ? WHERE id = ? AND next_task_seq < ?`, task.TaskSeq, task.ParentBotID, task.TaskSeq); err != nil {
+		return model.Bot{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Bot{}, err
+	}
+
+	task.PodID = parent.PodID
+	task.Name = name
+	task.Kind = model.BotKindTask
+	task.Archived = parent.Archived
+	task.State = model.BotStateSleeping
+	return task, nil
+}
+
+// ListTasksByParent returns a parent bot's tasks ordered by task_seq.
+func (s *SQLiteStore) ListTasksByParent(ctx context.Context, parentBotID string) ([]model.Bot, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.kind = ? AND bots.parent_bot_id = ? ORDER BY bots.task_seq ASC`, model.BotKindTask, parentBotID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	tasks := []model.Bot{}
+	for rows.Next() {
+		var b model.Bot
+		if err := s.scanBot(rows, &b); err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, b)
+	}
+	return tasks, rows.Err()
+}
+
+// ListTasksByPod returns every task in a pod ordered by task_seq.
+func (s *SQLiteStore) ListTasksByPod(ctx context.Context, podID string) ([]model.Bot, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+botSelect()+` FROM bots WHERE bots.kind = ? AND bots.pod_id = ? ORDER BY bots.task_seq ASC`, model.BotKindTask, podID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	tasks := []model.Bot{}
+	for rows.Next() {
+		var b model.Bot
+		if err := s.scanBot(rows, &b); err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, b)
+	}
+	return tasks, rows.Err()
+}
+
+// UpdateTaskMetadata sets a task's title, title_manual flag, and description.
+func (s *SQLiteStore) UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (model.Bot, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, taskID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	var kind, titleRaw, descRaw string
+	if err := s.db.QueryRowContext(ctx, `SELECT kind, task_title, task_description FROM bots WHERE id = ?`, taskID).Scan(&kind, &titleRaw, &descRaw); err != nil {
+		if err == sql.ErrNoRows {
+			return model.Bot{}, ErrNotFound
+		}
+		return model.Bot{}, err
+	}
+	if kind != model.BotKindTask {
+		return model.Bot{}, fmt.Errorf("store: bot %q is not a task", taskID)
+	}
+	titleRaw, err = s.sealTaskTextField(podID, encrypted, taskTitleScope, title, titleRaw)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	descRaw, err = s.sealTaskTextField(podID, encrypted, taskDescriptionScope, description, descRaw)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE bots SET task_title = ?, task_title_manual = ?, task_description = ? WHERE id = ?`, titleRaw, boolInt(titleManual), descRaw, taskID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return model.Bot{}, ErrNotFound
+	}
+	return s.GetBot(ctx, taskID)
+}
+
+// UpdateTaskTitle sets a task's title. Auto-generated titles (manual=false)
+// leave a manually-pinned title untouched; manual=true always overrides and
+// pins the title.
+func (s *SQLiteStore) UpdateTaskTitle(ctx context.Context, taskID, title string, manual bool) (model.Bot, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, taskID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	var kind string
+	var manualInt int
+	var titleRaw string
+	if err := s.db.QueryRowContext(ctx, `SELECT kind, task_title_manual, task_title FROM bots WHERE id = ?`, taskID).Scan(&kind, &manualInt, &titleRaw); err != nil {
+		if err == sql.ErrNoRows {
+			return model.Bot{}, ErrNotFound
+		}
+		return model.Bot{}, err
+	}
+	if kind != model.BotKindTask {
+		return model.Bot{}, fmt.Errorf("store: bot %q is not a task", taskID)
+	}
+	if !manual && manualInt != 0 {
+		// A manually-pinned title is left untouched by auto updates.
+		return s.GetBot(ctx, taskID)
+	}
+	titleRaw, err = s.sealTaskTextField(podID, encrypted, taskTitleScope, title, titleRaw)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	newManual := manualInt
+	if manual {
+		newManual = 1
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE bots SET task_title = ?, task_title_manual = ? WHERE id = ?`, titleRaw, newManual, taskID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return model.Bot{}, ErrNotFound
+	}
+	return s.GetBot(ctx, taskID)
+}
+
+// CloseTask marks a task closed, records closed_at, and stores its result.
+func (s *SQLiteStore) CloseTask(ctx context.Context, taskID, result string) (model.Bot, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, taskID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	var kind, resultRaw string
+	if err := s.db.QueryRowContext(ctx, `SELECT kind, task_result FROM bots WHERE id = ?`, taskID).Scan(&kind, &resultRaw); err != nil {
+		if err == sql.ErrNoRows {
+			return model.Bot{}, ErrNotFound
+		}
+		return model.Bot{}, err
+	}
+	if kind != model.BotKindTask {
+		return model.Bot{}, fmt.Errorf("store: bot %q is not a task", taskID)
+	}
+	resultRaw, err = s.sealTaskTextField(podID, encrypted, taskResultScope, result, resultRaw)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE bots SET task_status = ?, task_closed_at = ?, task_result = ? WHERE id = ?`, model.TaskStatusClosed, toNanos(nowUTC()), resultRaw, taskID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return model.Bot{}, ErrNotFound
+	}
+	return s.GetBot(ctx, taskID)
+}
+
+// ReopenTask marks a task open and clears its closed_at (the prior result is
+// retained as history).
+func (s *SQLiteStore) ReopenTask(ctx context.Context, taskID string) (model.Bot, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE bots SET task_status = ?, task_closed_at = 0 WHERE id = ? AND kind = ?`, model.TaskStatusOpen, taskID, model.BotKindTask)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var kind string
+		if err := s.db.QueryRowContext(ctx, `SELECT kind FROM bots WHERE id = ?`, taskID).Scan(&kind); err == sql.ErrNoRows {
+			return model.Bot{}, ErrNotFound
+		}
+		return model.Bot{}, fmt.Errorf("store: bot %q is not a task", taskID)
+	}
+	return s.GetBot(ctx, taskID)
+}
+
+// SetTaskContextSnapshot stores a task's frozen conversation context.
+func (s *SQLiteStore) SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (model.Bot, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, taskID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	var kind, raw string
+	if err := s.db.QueryRowContext(ctx, `SELECT kind, task_context_snapshot FROM bots WHERE id = ?`, taskID).Scan(&kind, &raw); err != nil {
+		if err == sql.ErrNoRows {
+			return model.Bot{}, ErrNotFound
+		}
+		return model.Bot{}, err
+	}
+	if kind != model.BotKindTask {
+		return model.Bot{}, fmt.Errorf("store: bot %q is not a task", taskID)
+	}
+	raw, err = s.sealTaskTextField(podID, encrypted, taskContextScope, snapshot, raw)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE bots SET task_context_snapshot = ? WHERE id = ?`, raw, taskID)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return model.Bot{}, ErrNotFound
+	}
+	return s.GetBot(ctx, taskID)
 }

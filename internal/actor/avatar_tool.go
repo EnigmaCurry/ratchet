@@ -49,6 +49,16 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 		return "", fmt.Errorf("action must be 'get' or 'update'")
 	}
 
+	// A task inherits its avatar live from the parent and can inspect (get) but
+	// never mutate it; mutation would both fail UpdateBot and leak the synthetic
+	// "<parent>--t<N>" slug into asset paths.
+	if tc.bot.IsTask() {
+		if action == "get" {
+			return avatarSummary(e.effectiveBot(tc.ctx, tc.bot), e.deps.Cfg.AvatarShaders)
+		}
+		return "", fmt.Errorf("tasks inherit their avatar from the parent bot; configure the parent bot's avatar instead")
+	}
+
 	fresh, err := e.deps.Store.GetBot(tc.ctx, tc.bot.ID)
 	if err != nil {
 		return "", err

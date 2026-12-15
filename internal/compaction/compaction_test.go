@@ -230,6 +230,26 @@ func TestBuildPromptMessagesAnnotatesBotMessages(t *testing.T) {
 	}
 }
 
+func TestBuildPromptMessagesRendersTaskEvents(t *testing.T) {
+	c := NewCompactor(nil, nil, 75, 35, 32768)
+	recent := []model.Message{
+		{
+			Seq: 1, PodID: "pod-web", Role: "user", EventType: model.EventTaskEvent,
+			Sender: "task:t1", Content: `{"task_id":"t1","task_title":"Ship it","action":"completed","summary":"deployed","facts":"v2"}`,
+		},
+	}
+	msgs := c.BuildPromptMessages("SYSTEM", nil, recent)
+	if len(msgs) != 2 { // system + the single user-role task_event
+		t.Fatalf("len = %d, want 2", len(msgs))
+	}
+	if !strings.Contains(msgs[1].Content, "Ship it") || !strings.Contains(msgs[1].Content, "deployed") {
+		t.Fatalf("task_event not rendered readably: %q", msgs[1].Content)
+	}
+	if strings.Contains(msgs[1].Content, `"task_id"`) {
+		t.Fatalf("task_event prompt leaked raw JSON: %q", msgs[1].Content)
+	}
+}
+
 func TestChooseSplitToolCallBoundary(t *testing.T) {
 	c := NewCompactor(nil, nil, 75, 35, 32768)
 	msgs := []model.Message{
@@ -527,6 +547,48 @@ func (f *fakeStore) UpdateScheduleAfterRun(ctx context.Context, id string, nextR
 	return nil
 }
 func (f *fakeStore) CancelSchedule(ctx context.Context, id, botID string) error { return nil }
+func (f *fakeStore) CancelSchedulesByBot(ctx context.Context, botID string) ([]model.Schedule, error) {
+	return nil, nil
+}
+func (f *fakeStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot, error) {
+	return task, nil
+}
+func (f *fakeStore) RestoreTask(ctx context.Context, task model.Bot) (model.Bot, error) {
+	return task, nil
+}
+func (f *fakeStore) ListTasksByParent(ctx context.Context, parentBotID string) ([]model.Bot, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListTasksByPod(ctx context.Context, podID string) ([]model.Bot, error) {
+	return nil, nil
+}
+func (f *fakeStore) UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) UpdateTaskTitle(ctx context.Context, taskID, title string, manual bool) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) CloseTask(ctx context.Context, taskID, result string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) ReopenTask(ctx context.Context, taskID string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) RecordTaskChain(ctx context.Context, chainID, taskID, podID string) error {
+	return nil
+}
+func (f *fakeStore) LookupTaskByChain(ctx context.Context, chainID string) (model.Bot, error) {
+	return model.Bot{}, nil
+}
+func (f *fakeStore) ListTaskChainsByPod(ctx context.Context, podID string) ([]model.TaskChain, error) {
+	return nil, nil
+}
+func (f *fakeStore) SearchBotHistory(ctx context.Context, botID string, startSeq, endSeq int64, limit int, query string) ([]model.Message, error) {
+	return nil, nil
+}
 func (f *fakeStore) CreateSkillSource(ctx context.Context, src model.SkillSource) (model.SkillSource, error) {
 	return src, nil
 }

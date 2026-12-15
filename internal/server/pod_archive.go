@@ -32,6 +32,8 @@ type podArchiveManifest struct {
 	SourcePodID string                `json:"source_pod_id"`
 	Pod         podArchivePodMeta     `json:"pod"`
 	Bots        []podArchiveBotBundle `json:"bots"`
+	Tasks       []podArchiveBotBundle `json:"tasks,omitempty"`
+	TaskChains  []model.TaskChain     `json:"task_chains,omitempty"`
 	Blobs       map[string]string     `json:"blobs,omitempty"`
 	Media       map[string][]byte     `json:"media,omitempty"`
 }
@@ -46,14 +48,15 @@ type podArchivePodMeta struct {
 	AutoLockSeconds int               `json:"auto_lock_seconds"`
 }
 
-// podArchiveBotBundle is the full config + chat history of one bot.
+// podArchiveBotBundle is the full config + chat history of one bot or task.
 type podArchiveBotBundle struct {
-	Bot                model.Bot          `json:"bot"`
-	Messages           []model.Message    `json:"messages"`
-	Checkpoints        []model.Checkpoint `json:"checkpoints"`
-	ActiveCheckpointID string             `json:"active_checkpoint_id,omitempty"`
-	Schedules          []model.Schedule   `json:"schedules"`
-	CachedMemory       string             `json:"cached_memory,omitempty"`
+	Bot                 model.Bot          `json:"bot"`
+	Messages            []model.Message    `json:"messages"`
+	Checkpoints         []model.Checkpoint `json:"checkpoints"`
+	ActiveCheckpointID  string             `json:"active_checkpoint_id,omitempty"`
+	Schedules           []model.Schedule   `json:"schedules"`
+	CachedMemory        string             `json:"cached_memory,omitempty"`
+	TaskContextSnapshot string             `json:"task_context_snapshot,omitempty"`
 }
 
 // podArchiveDEK returns the Pod's 32-byte DEK when encrypted (ErrPodLocked while
@@ -101,21 +104,18 @@ func (s *Server) buildPodArchiveManifest(ctx context.Context, pod model.Pod) ([]
 
 	if bots, err := s.deps.Store.ListBotsByPod(ctx, pod.ID); err == nil {
 		for _, b := range bots {
-			bundle := podArchiveBotBundle{Bot: b, ActiveCheckpointID: b.ActiveCheckpointID}
-			if msgs, err := s.collectAllMessages(ctx, b.ID); err == nil {
-				bundle.Messages = msgs
-			}
-			if cps, err := s.deps.Store.ListCheckpoints(ctx, b.ID); err == nil {
-				bundle.Checkpoints = cps
-			}
-			if scs, err := s.deps.Store.ListSchedulesByBot(ctx, b.ID); err == nil {
-				bundle.Schedules = scs
-			}
-			if mem, err := s.deps.Store.GetCachedMemory(ctx, b.ID); err == nil {
-				bundle.CachedMemory = mem
-			}
-			m.Bots = append(m.Bots, bundle)
+			m.Bots = append(m.Bots, s.collectBotBundle(ctx, b))
 		}
+	}
+	// Task rows (kind == "task") are exported as a separate roster so restore can
+	// recreate parents first, then remap parent_bot_id and task_chains.
+	if tasks, err := s.deps.Store.ListTasksByPod(ctx, pod.ID); err == nil {
+		for _, t := range tasks {
+			m.Tasks = append(m.Tasks, s.collectBotBundle(ctx, t))
+		}
+	}
+	if chains, err := s.deps.Store.ListTaskChainsByPod(ctx, pod.ID); err == nil {
+		m.TaskChains = chains
 	}
 
 	if blobs, err := s.collectPodBlobs(pod, dek); err == nil {
@@ -126,6 +126,27 @@ func (s *Server) buildPodArchiveManifest(ctx context.Context, pod model.Pod) ([]
 	}
 
 	return json.Marshal(m)
+}
+
+// collectBotBundle assembles the full export bundle for a single bot or task.
+func (s *Server) collectBotBundle(ctx context.Context, b model.Bot) podArchiveBotBundle {
+	bundle := podArchiveBotBundle{Bot: b, ActiveCheckpointID: b.ActiveCheckpointID}
+	if msgs, err := s.collectAllMessages(ctx, b.ID); err == nil {
+		bundle.Messages = msgs
+	}
+	if cps, err := s.deps.Store.ListCheckpoints(ctx, b.ID); err == nil {
+		bundle.Checkpoints = cps
+	}
+	if scs, err := s.deps.Store.ListSchedulesByBot(ctx, b.ID); err == nil {
+		bundle.Schedules = scs
+	}
+	if mem, err := s.deps.Store.GetCachedMemory(ctx, b.ID); err == nil {
+		bundle.CachedMemory = mem
+	}
+	if b.IsTask() {
+		bundle.TaskContextSnapshot = b.TaskContextSnapshot
+	}
+	return bundle
 }
 
 // collectAllMessages returns a bot's full message history in ascending Seq order.
@@ -319,6 +340,19 @@ func (s *Server) rewritePodArchiveSource(m *podArchiveManifest, pod model.Pod) {
 			b.Checkpoints[j].SummaryMarkdown = sm
 		}
 	}
+	for i := range m.Tasks {
+		b := &m.Tasks[i]
+		for j := range b.Messages {
+			c := b.Messages[j].Content
+			rewrite(&c)
+			b.Messages[j].Content = c
+		}
+		for j := range b.Checkpoints {
+			sm := b.Checkpoints[j].SummaryMarkdown
+			rewrite(&sm)
+			b.Checkpoints[j].SummaryMarkdown = sm
+		}
+	}
 }
 
 // restorePodArchiveFromWorkspace reads the manifest (if any) from a freshly
@@ -393,7 +427,25 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		}
 	}
 
-	// 4. Restore each bot in SortOrder order.
+	// 4. Pre-allocate restored task IDs and fresh task-chain IDs so persisted
+	// task_event message payloads, message chain_ids and task_chains can be
+	// remapped while parents restore. Fresh chain IDs keep a restored Pod's
+	// chain→task routing independent of the (possibly still live) source Pod.
+	newTaskID := map[string]string{}
+	for _, tb := range m.Tasks {
+		if tb.Bot.ID != "" {
+			newTaskID[tb.Bot.ID] = uuid.NewString()
+		}
+	}
+	newChainID := map[string]string{}
+	for _, c := range m.TaskChains {
+		if c.ChainID != "" {
+			newChainID[c.ChainID] = uuid.NewString()
+		}
+	}
+
+	// 5. Restore each real bot in SortOrder order (parents before child tasks).
+	parentID := map[string]string{}
 	for _, bundle := range m.Bots {
 		name := bundle.Bot.Name
 		if name == "" {
@@ -441,61 +493,139 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 		if err != nil {
 			return nil, err
 		}
-
-		seqMap := map[int64]int64{}
-		for _, msg := range bundle.Messages {
-			m := msg
-			m.Seq = 0
-			m.BotID = created.ID
-			m.PodID = pod.ID
-			appended, err := s.deps.Store.AppendMessage(ctx, m)
-			if err != nil {
-				return nil, err
-			}
-			seqMap[msg.Seq] = appended.Seq
+		parentID[bundle.Bot.ID] = created.ID
+		if err := s.restoreBundleData(ctx, pod, created, bundle, newTaskID, newChainID); err != nil {
+			return nil, err
 		}
-
-		for _, cp := range bundle.Checkpoints {
-			covered := remapSeq(seqMap, cp.CoveredThroughSeq)
-			saved, err := s.deps.Store.CreateCheckpoint(ctx, model.Checkpoint{
-				ID:                uuid.NewString(),
-				BotID:             created.ID,
-				CoveredThroughSeq: covered,
-				SummaryMarkdown:   cp.SummaryMarkdown,
-				TokenEstimate:     cp.TokenEstimate,
-				CreatedAt:         cp.CreatedAt,
-			})
-			if err != nil {
-				return nil, err
-			}
-			if cp.ID == bundle.ActiveCheckpointID {
-				_ = s.deps.Store.SetBotActiveCheckpoint(ctx, created.ID, saved.ID)
-			}
-		}
-
-		for _, sc := range bundle.Schedules {
-			if _, err := s.deps.Store.CreateSchedule(ctx, model.Schedule{
-				ID:        uuid.NewString(),
-				BotID:     created.ID,
-				Kind:      sc.Kind,
-				Spec:      sc.Spec,
-				Prompt:    sc.Prompt,
-				NextRunAt: sc.NextRunAt,
-				Enabled:   sc.Enabled,
-				CreatedAt: sc.CreatedAt,
-			}); err != nil {
-				return nil, err
-			}
-		}
-
-		if bundle.CachedMemory != "" {
-			_ = s.deps.Store.SaveCachedMemory(ctx, created.ID, bundle.CachedMemory)
-		}
-
 		restoredBots = append(restoredBots, name)
 	}
 
+	// 6. Restore child tasks, remapping parent_bot_id and preserving task_seq,
+	// status, closed_at, result and snapshot. RestoreTask derives the internal
+	// "<deduped-parent>--t<N>" name from the parent's deduped name.
+	for _, tb := range m.Tasks {
+		if tb.Bot.ID == "" {
+			continue
+		}
+		parent := parentID[tb.Bot.ParentBotID]
+		if parent == "" {
+			continue
+		}
+		task := model.Bot{
+			ID:                  newTaskID[tb.Bot.ID],
+			PodID:               pod.ID,
+			ParentBotID:         parent,
+			TaskTitle:           tb.Bot.TaskTitle,
+			TaskTitleManual:     tb.Bot.TaskTitleManual,
+			TaskDescription:     tb.Bot.TaskDescription,
+			TaskStatus:          tb.Bot.TaskStatus,
+			TaskSeq:             tb.Bot.TaskSeq,
+			TaskClosedAt:        tb.Bot.TaskClosedAt,
+			TaskResult:          tb.Bot.TaskResult,
+			TaskContextSnapshot: tb.TaskContextSnapshot,
+			CreatedAt:           tb.Bot.CreatedAt,
+		}
+		created, err := s.deps.Store.RestoreTask(ctx, task)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.restoreBundleData(ctx, pod, created, tb, newTaskID, newChainID); err != nil {
+			return nil, err
+		}
+	}
+
+	// 7. Restore task_chains with remapped task_id, pod_id and chain_id.
+	for _, c := range m.TaskChains {
+		if newID := newTaskID[c.TaskID]; newID != "" {
+			chainID := c.ChainID
+			if n := newChainID[c.ChainID]; n != "" {
+				chainID = n
+			}
+			if err := s.deps.Store.RecordTaskChain(ctx, chainID, newID, pod.ID); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	return restoredBots, nil
+}
+
+// restoreBundleData replays a bot/task bundle's messages (remapping persisted
+// task_event TaskIDs and task-owned chain IDs), checkpoints, schedules and
+// cached memory against a newly restored bot record.
+func (s *Server) restoreBundleData(ctx context.Context, pod model.Pod, created model.Bot, bundle podArchiveBotBundle, newTaskID, newChainID map[string]string) error {
+	seqMap := map[int64]int64{}
+	for _, msg := range bundle.Messages {
+		m := msg
+		m.Seq = 0
+		m.BotID = created.ID
+		m.PodID = pod.ID
+		if n := newChainID[m.ChainID]; n != "" {
+			m.ChainID = n
+		}
+		if m.EventType == model.EventTaskEvent {
+			m.Content = remapTaskEventContent(m.Content, newTaskID)
+		}
+		appended, err := s.deps.Store.AppendMessage(ctx, m)
+		if err != nil {
+			return err
+		}
+		seqMap[msg.Seq] = appended.Seq
+	}
+
+	for _, cp := range bundle.Checkpoints {
+		covered := remapSeq(seqMap, cp.CoveredThroughSeq)
+		saved, err := s.deps.Store.CreateCheckpoint(ctx, model.Checkpoint{
+			ID:                uuid.NewString(),
+			BotID:             created.ID,
+			CoveredThroughSeq: covered,
+			SummaryMarkdown:   cp.SummaryMarkdown,
+			TokenEstimate:     cp.TokenEstimate,
+			CreatedAt:         cp.CreatedAt,
+		})
+		if err != nil {
+			return err
+		}
+		if cp.ID == bundle.ActiveCheckpointID {
+			_ = s.deps.Store.SetBotActiveCheckpoint(ctx, created.ID, saved.ID)
+		}
+	}
+
+	for _, sc := range bundle.Schedules {
+		if _, err := s.deps.Store.CreateSchedule(ctx, model.Schedule{
+			ID:        uuid.NewString(),
+			BotID:     created.ID,
+			Kind:      sc.Kind,
+			Spec:      sc.Spec,
+			Prompt:    sc.Prompt,
+			NextRunAt: sc.NextRunAt,
+			Enabled:   sc.Enabled,
+			CreatedAt: sc.CreatedAt,
+		}); err != nil {
+			return err
+		}
+	}
+
+	if bundle.CachedMemory != "" {
+		_ = s.deps.Store.SaveCachedMemory(ctx, created.ID, bundle.CachedMemory)
+	}
+	return nil
+}
+
+// remapTaskEventContent rewrites a persisted task_event message's TaskID from
+// the old task ID to its restored ID.
+func remapTaskEventContent(content string, newTaskID map[string]string) string {
+	var p model.TaskEventPayload
+	if err := json.Unmarshal([]byte(content), &p); err != nil || p.TaskID == "" {
+		return content
+	}
+	if newID := newTaskID[p.TaskID]; newID != "" {
+		p.TaskID = newID
+		if out, err := json.Marshal(p); err == nil {
+			return string(out)
+		}
+	}
+	return content
 }
 
 // remapSeq maps an old message seq to its replayed seq, falling back to the

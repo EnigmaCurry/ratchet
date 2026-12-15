@@ -1,0 +1,138 @@
+package server
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// attachNestedTasks populates each real bot's Tasks slice from the Pod's task
+// roster. While an encrypted Pod is locked it leaves every Tasks slice nil so
+// task metadata (and, for encrypted Pods, sealed task text) is never leaked in
+// Pod/Bot listings.
+func (s *Server) attachNestedTasks(ctx context.Context, pod model.Pod, bots []model.Bot) error {
+	if s.isPodLocked(pod) {
+		return nil
+	}
+	tasks, err := s.deps.Store.ListTasksByPod(ctx, pod.ID)
+	if err != nil {
+		return err
+	}
+	byParent := map[string][]model.Bot{}
+	for _, t := range tasks {
+		s.applyBotLiveState(&t)
+		byParent[t.ParentBotID] = append(byParent[t.ParentBotID], t)
+	}
+	for i := range bots {
+		bots[i].Tasks = byParent[bots[i].ID]
+	}
+	return nil
+}
+
+// handleListTasks returns the child tasks of a real bot. A task ID is rejected
+// (400) because tasks cannot themselves be parents.
+func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	bot, _, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if bot.IsTask() {
+		writeError(w, http.StatusBadRequest, "tasks cannot have child tasks")
+		return
+	}
+	tasks, err := s.deps.Store.ListTasksByParent(r.Context(), bot.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if tasks == nil {
+		tasks = []model.Bot{}
+	}
+	for i := range tasks {
+		s.applyBotLiveState(&tasks[i])
+	}
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+// handleCreateTask creates a task child of a real, unarchived bot and returns
+// the created task JSON. User-initiated tasks start at hop 0.
+func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
+	bot, _, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if bot.IsTask() {
+		writeError(w, http.StatusBadRequest, "tasks cannot have child tasks")
+		return
+	}
+	if bot.Archived {
+		writeError(w, http.StatusConflict, "bot is archived — restore it in Pod Settings -> Bots first")
+		return
+	}
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
+		return
+	}
+	var req model.TaskCreateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	task, err := s.deps.Actor.CreateTask(r.Context(), bot.ID, req.Title, req.Description, req.Prompt, 0)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, task)
+}
+
+// handleCloseTask closes a task via the engine (which cancels its active turn,
+// schedules, and hands running jobs to the parent) and returns the updated task.
+func (s *Server) handleCloseTask(w http.ResponseWriter, r *http.Request) {
+	bot, _, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if !bot.IsTask() {
+		writeError(w, http.StatusBadRequest, "bot is not a task")
+		return
+	}
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
+		return
+	}
+	updated, err := s.deps.Actor.CloseTask(r.Context(), bot.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// handleReopenTask reopens a closed task and returns the updated task. A task
+// whose parent is archived cannot be reopened (tasks follow parent archive).
+func (s *Server) handleReopenTask(w http.ResponseWriter, r *http.Request) {
+	bot, _, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if !bot.IsTask() {
+		writeError(w, http.StatusBadRequest, "bot is not a task")
+		return
+	}
+	if parent, err := s.deps.Store.GetBot(r.Context(), bot.ParentBotID); err == nil && parent.Archived {
+		writeError(w, http.StatusConflict, "parent bot is archived — restore it in Pod Settings -> Bots first")
+		return
+	}
+	if s.deps.Actor == nil {
+		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
+		return
+	}
+	updated, err := s.deps.Actor.ReopenTask(r.Context(), bot.ID)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}

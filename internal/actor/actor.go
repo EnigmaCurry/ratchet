@@ -63,6 +63,7 @@ Rules:
 - Inbound turns carry an <event type="..." from="..."> envelope identifying who sent the message:
   * <event type="user_message" ...> was typed by the human user in chat.
   * <event type="bot_message" from="<bot>" from_pod="<pod>" ...> was sent by another bot via send_bot_message — NOT by the human user. Always recognize that "<bot>" (or "<pod>/<bot>" across pods) is a peer bot rather than the human user, and call send_bot_message if you need to reply back to that bot (your plain assistant response appears in your own chat thread, not in the sending bot's mailbox).
+- When a message arrives with a task-stamped envelope (attribute task="<id>"), echo that id back as reply_to_task="<id>" in your send_bot_message reply, so batched multi-chain replies return to the correct task.
 - Keep MEMORY.md updated with durable facts using memory_update.
 - Use search_transcript to recall your own history and web_search/web_fetch for
   research.
@@ -170,6 +171,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		return
 	}
 
+	// A task runs with its parent's live configuration overlaid onto its own
+	// identity (model, context window, system prompt, TTS, avatar, env, ...).
+	bot = e.effectiveBot(ctx, bot)
+
 	turnCtx, cancel := context.WithCancel(ctx)
 	e.mu.Lock()
 	e.cancels[botID] = cancel
@@ -221,6 +226,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 	priority := priorityForEventType(ev.EventType)
 	suspendedForInterview := false
+	completedThisTurn := false
 	visionWarned := false
 	truncationRetries := 0
 	turnMaxTokens := e.maxTokens()
@@ -241,8 +247,9 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		e.setState(ctx, pod.ID, bot.ID, model.BotStateThinking, "")
 
 		// Refresh bot TTS state so a mid-turn toggle of spoken summaries or a
-		// tts_voice change is picked up cleanly.
-		bot = e.refreshBotTTSState(ctx, bot.ID, bot)
+		// tts_voice change is picked up cleanly. A task re-overlays its parent's
+		// live config after the refresh.
+		bot = e.effectiveBot(ctx, e.refreshBotTTSState(ctx, bot.ID, bot))
 		ttsActive := e.isBotTTSActive(pod, bot)
 		style := voiceStyleFor(bot)
 		iterSpoken := []string(nil)
@@ -517,7 +524,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			// answer (including short plain-spoken replies meant to be spoken
 			// verbatim), synthesize or speak it asynchronously.
 			if saved {
-				bot = e.refreshBotTTSState(ctx, bot.ID, bot)
+				bot = e.effectiveBot(ctx, e.refreshBotTTSState(ctx, bot.ID, bot))
 				if e.isBotTTSActive(pod, bot) && !iterSpokenEmitted && len(allSpoken) < 3 && strings.TrimSpace(savedAsst.Content) != "" {
 					e.spawnFallbackTTSSummary(pod, bot, savedAsst, allSpoken)
 				}
@@ -620,6 +627,16 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedTool})
 			e.notifyToolPush(ctx, pod, bot, savedTool, eventType, tc)
 			chatMsgs = append(chatMsgs, model.ChatMessage{Role: "tool", Content: result, ToolCallID: call.ID})
+			if tc.completeTask {
+				completedThisTurn = true
+				break
+			}
+		}
+		if tc.completeTask {
+			// complete_task is terminal: end the turn with no further LLM or
+			// tool iteration. The turn context stays live (only user Close
+			// cancels it); the defer below cleans it up normally.
+			break
 		}
 
 		// Inject any workspace images loaded via view_image this turn as
@@ -687,6 +704,13 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	}
 
 	_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+
+	// Auto-title an untiled task after its first completed turn. Skipped when
+	// the turn just completed the task via complete_task (its summary already
+	// stands in for a title) or when the turn was cancelled.
+	if turnCtx.Err() == nil && !completedThisTurn {
+		e.maybeAutoTitleTask(ctx, pod, bot)
+	}
 
 	// Post-turn compaction watermark check.
 	e.maybeCompact(ctx, pod, bot, systemPrefix, checkpoint)
@@ -855,7 +879,7 @@ func priorityForEventType(eventType string) model.Priority {
 		return model.PriorityUI
 	case model.EventBotMessage, model.EventProcessExit:
 		return model.PriorityPeerOrProc
-	case model.EventWebhook, model.EventTimer:
+	case model.EventWebhook, model.EventTimer, model.EventTaskEvent:
 		return model.PriorityExternal
 	default:
 		return model.PriorityUI
@@ -928,7 +952,11 @@ func (e *Engine) BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot mod
 	// Skills index (skipped while the Pod is locked so its resolution never
 	// touches the active sandbox or cached plaintext).
 	if e.deps.Skills != nil && !e.isPodLocked(pod) {
-		skills, _ := e.deps.Skills.ResolveForBot(ctx, pod, bot)
+		// Skills live under the parent's workspace name for a task, not the
+		// task's internal "<parent>--t<N>" slug.
+		skillsBot := bot
+		skillsBot.Name = e.WorkspaceBotName(ctx, bot)
+		skills, _ := e.deps.Skills.ResolveForBot(ctx, pod, skillsBot)
 		enabled := make([]model.SkillMeta, 0, len(skills))
 		for _, sk := range skills {
 			if sk.Enabled {
@@ -946,16 +974,24 @@ func (e *Engine) BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot mod
 
 	// Pinned MEMORY.md: redacted when locked, empty when no bot name is known,
 	// else read from the active sandbox or the cached copy.
+	workspaceName := e.WorkspaceBotName(ctx, bot)
 	b.WriteString("\n## Pinned Memory (MEMORY.md)\n")
 	switch {
 	case e.isPodLocked(pod):
 		b.WriteString("(locked — unlock Pod to view MEMORY.md)\n")
-	case bot.ID == "" || strings.TrimSpace(bot.Name) == "":
+	case bot.ID == "" || strings.TrimSpace(workspaceName) == "":
 		b.WriteString("(empty)\n")
 	default:
-		memPath := "/workspace/bots/" + bot.Name + "/MEMORY.md"
+		memPath := "/workspace/bots/" + workspaceName + "/MEMORY.md"
+		// A task reads its parent's MEMORY.md; the cache write must target the
+		// parent's ID too (tasks read cached memory via parent_bot_id), never the
+		// task's own ID.
+		memOwner := bot.ID
+		if bot.IsTask() && bot.ParentBotID != "" {
+			memOwner = bot.ParentBotID
+		}
 		if content, active, err := e.deps.Sandbox.ReadRawFileIfActive(ctx, pod, memPath); active && err == nil {
-			_ = e.deps.Store.SaveCachedMemory(ctx, bot.ID, content)
+			_ = e.deps.Store.SaveCachedMemory(ctx, memOwner, content)
 			b.WriteString(strings.TrimSpace(content))
 			b.WriteString("\n")
 		} else {
@@ -980,10 +1016,17 @@ func (e *Engine) buildSystemPrefix(ctx context.Context, pod model.Pod, bot model
 	if err != nil {
 		return "", err
 	}
-	if custom := strings.TrimSpace(bot.SystemPrompt); custom != "" {
-		return builtin + "\n## Bot Custom Instructions\n" + custom + "\n", nil
+	var b strings.Builder
+	b.WriteString(builtin)
+	if bot.IsTask() {
+		b.WriteString(e.taskSystemSection(ctx, bot))
 	}
-	return builtin, nil
+	if custom := strings.TrimSpace(bot.SystemPrompt); custom != "" {
+		b.WriteString("\n## Bot Custom Instructions\n")
+		b.WriteString(custom)
+		b.WriteString("\n")
+	}
+	return b.String(), nil
 }
 
 func podOwnerID(pod model.Pod) string {
@@ -1033,7 +1076,7 @@ func containsString(list []string, s string) bool {
 }
 
 // formatEnvelope renders the Section 4.3 XML event envelope.
-func formatEnvelope(eventType, podSlug, from, fromPodSlug, authority string, privileged bool, hop, maxHops int, interviewID, secretID string, at time.Time, content string) string {
+func formatEnvelope(eventType, podSlug, from, fromPodSlug, authority string, privileged bool, hop, maxHops int, interviewID, secretID, task string, at time.Time, content string) string {
 	var b strings.Builder
 	b.WriteString("<event")
 	writeAttr(&b, "type", eventType)
@@ -1060,6 +1103,9 @@ func formatEnvelope(eventType, podSlug, from, fromPodSlug, authority string, pri
 	}
 	if secretID != "" {
 		writeAttr(&b, "secret_id", secretID)
+	}
+	if task != "" {
+		writeAttr(&b, "task", task)
 	}
 	writeAttr(&b, "time", at.UTC().Format(time.RFC3339))
 	b.WriteString(">")
@@ -1124,6 +1170,11 @@ type toolCtx struct {
 	// alertOut, when non-nil, holds the UserAlert produced by a flag_alert call.
 	// Unlike interviewOut/secretOut it does NOT suspend the turn.
 	alertOut *model.UserAlert
+
+	// completeTask, set by complete_task, marks the turn terminal: no further
+	// tool calls execute and no further LLM iteration runs. The turn's own
+	// context is never cancelled by it (only a user Close cancels an active turn).
+	completeTask bool
 
 	// pendingMedia holds Pod media files referenced in the conversation that
 	// should be synced into /workspace/uploads/ before sandbox tools run.

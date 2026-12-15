@@ -47,6 +47,12 @@ type Engine struct {
 	wg      sync.WaitGroup
 	started bool
 
+	// EnableStartTask gates the start_task LLM tool registration. It defaults to
+	// true (set in NewEngine) so live servers let bots delegate work to tasks;
+	// tests can still construct an Engine and flip it false to exercise the
+	// gated path. The handler itself is always implemented.
+	EnableStartTask bool
+
 	// liveMu guards the in-memory live turn state for every bot, keyed by botID.
 	// liveSeq is a monotonic counter bumped on every live-state mutation so a
 	// client can order snapshots and detect staleness across reloads.
@@ -69,11 +75,12 @@ type liveBotEntry struct {
 // NewEngine builds an Engine from its dependencies.
 func NewEngine(deps Deps) *Engine {
 	return &Engine{
-		deps:    deps,
-		running: make(map[string]bool),
-		cancels: make(map[string]context.CancelFunc),
-		baseCtx: context.Background(),
-		live:    make(map[string]*liveBotEntry),
+		deps:            deps,
+		running:         make(map[string]bool),
+		cancels:         make(map[string]context.CancelFunc),
+		baseCtx:         context.Background(),
+		live:            make(map[string]*liveBotEntry),
+		EnableStartTask: true,
 	}
 }
 
@@ -99,16 +106,17 @@ func (e *Engine) Start(ctx context.Context) error {
 	// reply, never be silently reset to sleeping.
 	if bots, err := e.deps.Store.ListAllBots(ctx); err == nil {
 		for _, b := range bots {
-			if b.Archived {
-				continue
-			}
-			switch b.State {
-			case model.BotStateThinking, model.BotStateRunningTool, model.BotStateCompacting:
-				next := model.BotStateSleeping
-				if paused, perr := e.deps.Store.ListPausedMailbox(ctx, b.ID); perr == nil && len(paused) > 0 {
-					next = model.BotStatePausedHops
+			e.healBotTransientState(ctx, b)
+		}
+	}
+	// ListAllBots returns real bots only; also heal any task rows stuck in a
+	// transient state (thinking/running_tool/compacting) from a prior daemon run.
+	if pods, perr := e.deps.Store.ListPods(ctx); perr == nil {
+		for _, p := range pods {
+			if tasks, terr := e.deps.Store.ListTasksByPod(ctx, p.ID); terr == nil {
+				for _, t := range tasks {
+					e.healBotTransientState(ctx, t)
 				}
-				_ = e.deps.Store.UpdateBotState(ctx, b.ID, next)
 			}
 		}
 	}
@@ -125,6 +133,24 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// healBotTransientState resets a bot (or task) stuck in a transient runtime
+// state from a previous daemon run back to an idle state, preserving
+// paused_hops when paused mailbox work exists. Durable states (sleeping,
+// paused_hops, waiting_input) are left untouched.
+func (e *Engine) healBotTransientState(ctx context.Context, b model.Bot) {
+	if b.Archived {
+		return
+	}
+	switch b.State {
+	case model.BotStateThinking, model.BotStateRunningTool, model.BotStateCompacting:
+		next := model.BotStateSleeping
+		if paused, perr := e.deps.Store.ListPausedMailbox(ctx, b.ID); perr == nil && len(paused) > 0 {
+			next = model.BotStatePausedHops
+		}
+		_ = e.deps.Store.UpdateBotState(ctx, b.ID, next)
+	}
 }
 
 // scheduleLoop wakes due one-shot timers and cron schedules every second.
@@ -233,8 +259,30 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 	if e.isPodLocked(pod) {
 		return model.Message{}, model.MailboxEvent{}, model.ErrPodLocked
 	}
+	// Mailbox guard for tasks: a closed task never accepts non-user wakeups; a
+	// user message auto-reopens it and re-enqueues at hop 0 on a fresh chain.
+	if bot.IsTask() && bot.TaskStatus == model.TaskStatusClosed {
+		switch spec.eventType {
+		case model.EventUserMessage, model.EventInterviewResponse:
+			reopened, rerr := e.reopenTask(ctx, bot)
+			if rerr != nil {
+				return model.Message{}, model.MailboxEvent{}, rerr
+			}
+			bot = reopened
+			spec.hopCount = 0
+			spec.chainID = newChainID()
+		default:
+			return model.Message{}, model.MailboxEvent{}, fmt.Errorf("task %q is closed", bot.ID)
+		}
+	}
 	now := time.Now().UTC()
-	env := formatEnvelope(spec.eventType, pod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, spec.hopCount, e.maxHops(), spec.interviewID, spec.secretID, now, spec.content)
+	// A task_event is persisted as the structured JSON payload itself (not an
+	// XML envelope) so Slice 4 archive remapping and Slice 5 UI cards can read
+	// it directly; the prompt builder renders it readably later.
+	content := spec.content
+	if spec.eventType != model.EventTaskEvent {
+		content = formatEnvelope(spec.eventType, pod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, spec.hopCount, e.maxHops(), spec.interviewID, spec.secretID, spec.task, now, spec.content)
+	}
 
 	msg := model.Message{
 		BotID:         bot.ID,
@@ -246,7 +294,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		SenderPodSlug: spec.senderPodSlug,
 		ChainID:       spec.chainID,
 		HopCount:      spec.hopCount,
-		Content:       env,
+		Content:       content,
 		CreatedAt:     now,
 	}
 	saved, err := e.deps.Store.AppendMessage(ctx, msg)
@@ -256,7 +304,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 	e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
 
 	payload, _ := json.Marshal(inboxPayload{
-		Content:         env,
+		Content:         content,
 		Sender:          spec.sender,
 		SenderPodID:     spec.senderPodID,
 		SenderPodSlug:   spec.senderPodSlug,
@@ -287,8 +335,11 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 // message: it is only materialized (appended + broadcast) once an operator
 // resumes the bot's hops.
 func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot model.Bot, spec deliverSpec, nextHop int) error {
+	if targetBot.IsTask() && targetBot.TaskStatus == model.TaskStatusClosed {
+		return fmt.Errorf("task %q is closed", targetBot.ID)
+	}
 	now := time.Now().UTC()
-	env := formatEnvelope(spec.eventType, targetPod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, nextHop, e.maxHops(), spec.interviewID, spec.secretID, now, spec.content)
+	env := formatEnvelope(spec.eventType, targetPod.Slug, spec.sender, spec.senderPodSlug, spec.authority, spec.privileged, nextHop, e.maxHops(), spec.interviewID, spec.secretID, spec.task, now, spec.content)
 	payload, _ := json.Marshal(inboxPayload{
 		Content:         env,
 		Sender:          spec.sender,
@@ -534,6 +585,10 @@ func (e *Engine) CompactBot(ctx context.Context, botID string) (*model.Checkpoin
 		return nil, fmt.Errorf("compactor unavailable")
 	}
 
+	// A task compacts with its parent's live configuration (context window and
+	// model) and its own frozen-snapshot + current-task static prefix.
+	bot = e.effectiveBot(ctx, bot)
+
 	e.mu.Lock()
 	if e.running[botID] {
 		e.mu.Unlock()
@@ -766,6 +821,7 @@ type deliverSpec struct {
 	chainID       string
 	interviewID   string
 	secretID      string
+	task          string
 }
 
 // inboxPayload is the JSON body of a mailbox event's Payload.

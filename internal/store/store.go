@@ -243,6 +243,17 @@ func (s *SQLiteStore) migrate() error {
 		{"bots.avatar_config", `ALTER TABLE bots ADD COLUMN avatar_config TEXT NOT NULL DEFAULT ''`},
 		{"bots.sort_order", `ALTER TABLE bots ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`},
 		{"bots.archived", `ALTER TABLE bots ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`},
+		{"bots.kind", `ALTER TABLE bots ADD COLUMN kind TEXT NOT NULL DEFAULT 'bot'`},
+		{"bots.parent_bot_id", `ALTER TABLE bots ADD COLUMN parent_bot_id TEXT NOT NULL DEFAULT ''`},
+		{"bots.task_title", `ALTER TABLE bots ADD COLUMN task_title TEXT NOT NULL DEFAULT ''`},
+		{"bots.task_title_manual", `ALTER TABLE bots ADD COLUMN task_title_manual INTEGER NOT NULL DEFAULT 0`},
+		{"bots.task_description", `ALTER TABLE bots ADD COLUMN task_description TEXT NOT NULL DEFAULT ''`},
+		{"bots.task_status", `ALTER TABLE bots ADD COLUMN task_status TEXT NOT NULL DEFAULT ''`},
+		{"bots.task_seq", `ALTER TABLE bots ADD COLUMN task_seq INTEGER NOT NULL DEFAULT 0`},
+		{"bots.task_closed_at", `ALTER TABLE bots ADD COLUMN task_closed_at INTEGER NOT NULL DEFAULT 0`},
+		{"bots.task_result", `ALTER TABLE bots ADD COLUMN task_result TEXT NOT NULL DEFAULT ''`},
+		{"bots.task_context_snapshot", `ALTER TABLE bots ADD COLUMN task_context_snapshot TEXT NOT NULL DEFAULT ''`},
+		{"bots.next_task_seq", `ALTER TABLE bots ADD COLUMN next_task_seq INTEGER NOT NULL DEFAULT 0`},
 		{"user_settings.tts_pronunciations_json", `ALTER TABLE user_settings ADD COLUMN tts_pronunciations_json TEXT NOT NULL DEFAULT ''`},
 		{"user_settings.push_prefs_json", `ALTER TABLE user_settings ADD COLUMN push_prefs_json TEXT NOT NULL DEFAULT '{}'`},
 		{"push_devices.last_event_id", `ALTER TABLE push_devices ADD COLUMN last_event_id TEXT NOT NULL DEFAULT ''`},
@@ -267,6 +278,11 @@ func (s *SQLiteStore) migrate() error {
 	}
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_pods_owner ON pods(owner_user_id)`); err != nil {
 		return fmt.Errorf("store: migrate idx_pods_owner: %w", err)
+	}
+	// The parent_bot_id column is added above for existing DBs, so the index is
+	// created after the ALTER TABLE migrations (not in schemaStatements).
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_bots_parent ON bots(parent_bot_id)`); err != nil {
+		return fmt.Errorf("store: migrate idx_bots_parent: %w", err)
 	}
 	_, _ = s.db.Exec(`UPDATE pods SET owner_user_id = created_by WHERE owner_user_id = '' AND created_by != ''`)
 	_, _ = s.db.Exec(`INSERT OR IGNORE INTO pod_members (pod_id, user_id, role, created_at) SELECT id, owner_user_id, 'owner', created_at FROM pods WHERE owner_user_id != ''`)

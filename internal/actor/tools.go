@@ -195,13 +195,10 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"offset":    intProp("Character offset to start reading from."),
 		}, "url")),
 		toolDef("send_bot_message", "Send an order or reply to another bot in this Pod (or a permitted cross-pod bot).", objSchema(map[string]any{
-			"to_bot":  strProp("Target bot name, or <pod_slug>/<bot_name> for a permitted cross-pod target."),
-			"message": strProp("The message to deliver."),
+			"to_bot":        strProp("Target bot name, or <pod_slug>/<bot_name> for a permitted cross-pod target."),
+			"message":       strProp("The message to deliver."),
+			"reply_to_task": strProp("Optional task id to route this reply to (echo it back from a task-stamped envelope's task attribute)."),
 		}, "to_bot", "message")),
-		toolDef("memory_update", "Read or update this bot's pinned /workspace/bots/<name>/MEMORY.md.", objSchema(map[string]any{
-			"action":  strEnumProp("read or write.", []string{"read", "write"}),
-			"content": strProp("New MEMORY.md content (for write)."),
-		}, "action")),
 		toolDef("search_transcript", "Search or page through this bot's lifelong history.", objSchema(map[string]any{
 			"query":     strProp("FTS5 search query."),
 			"start_seq": intProp("Starting message sequence for range reads."),
@@ -215,7 +212,41 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"prompt":        strProp("The prompt delivered when the schedule fires."),
 			"schedule_id":   strProp("Schedule id to cancel."),
 		}, "action")),
+		toolDef("list_tasks", "List this bot's child tasks (or, for a task, its parent's tasks) with id, title, status, description, timestamps, and result summary.", objSchema(map[string]any{})),
+		toolDef("read_task", "Read the transcript of a task under this bot's parent (bounded, with optional seq range / text query).", objSchema(map[string]any{
+			"task_id":   strProp("Task id to read."),
+			"start_seq": intProp("First message seq to include (optional)."),
+			"end_seq":   intProp("Last message seq to include (optional)."),
+			"query":     strProp("Case-insensitive substring filter (optional)."),
+			"limit":     intProp("Maximum messages to return (default 20)."),
+		}, "task_id")),
 	)
+	if !bot.IsTask() {
+		defs = append(defs, toolDef("memory_update", "Read or update this bot's pinned /workspace/bots/<name>/MEMORY.md.", objSchema(map[string]any{
+			"action":  strEnumProp("read or write.", []string{"read", "write"}),
+			"content": strProp("New MEMORY.md content (for write)."),
+		}, "action")))
+	}
+	if bot.IsTask() {
+		defs = append(defs,
+			toolDef("read_parent_history", "Read the parent bot's conversation history (task-only, bounded, with optional seq range / text query).", objSchema(map[string]any{
+				"start_seq": intProp("First message seq to include (optional)."),
+				"end_seq":   intProp("Last message seq to include (optional)."),
+				"query":     strProp("Case-insensitive substring filter (optional)."),
+				"limit":     intProp("Maximum messages to return (default 20)."),
+			})),
+			toolDef("complete_task", "Complete this task with a summary. TERMINAL: no further tool calls run this turn. Record durable facts for the parent in facts (MEMORY.md is read-only for tasks).", objSchema(map[string]any{
+				"summary": strProp("Concise summary of what the task accomplished."),
+				"facts":   strProp("Optional durable facts to record for the parent."),
+			}, "summary")),
+		)
+	} else if e.EnableStartTask {
+		defs = append(defs, toolDef("start_task", "Create a new child task under this bot (delegates work asynchronously).", objSchema(map[string]any{
+			"description": strProp("What the task should accomplish."),
+			"title":       strProp("Optional short title."),
+			"prompt":      strProp("Optional initial work prompt (defaults to description)."),
+		}, "description")))
+	}
 	return defs
 }
 
@@ -269,11 +300,24 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 	case "send_bot_message":
 		return e.toolSendBotMessage(*tc, args)
 	case "memory_update":
+		if tc.bot.IsTask() {
+			return "", fmt.Errorf("tasks cannot call memory_update (MEMORY.md is read-only for tasks); record durable facts via complete_task's facts field")
+		}
 		return e.toolMemoryUpdate(*tc, args)
 	case "search_transcript":
 		return e.toolSearchTranscript(*tc, args)
 	case "schedule_wake":
 		return e.toolScheduleWake(*tc, args)
+	case "list_tasks":
+		return e.toolListTasks(tc, args)
+	case "read_task":
+		return e.toolReadTask(tc, args)
+	case "read_parent_history":
+		return e.toolReadParentHistory(tc, args)
+	case "complete_task":
+		return e.toolCompleteTask(tc, args)
+	case "start_task":
+		return e.toolStartTask(tc, args)
 	default:
 		return "", fmt.Errorf("unknown tool %q", name)
 	}
@@ -524,6 +568,9 @@ func (e *Engine) toolGenerateImage(tc *toolCtx, args map[string]any) (string, er
 	}
 	if applyAvatar && !goldeneye && !goldeneyeTorso {
 		return "", fmt.Errorf("apply_to_my_avatar requires goldeneye_uv_texture=true or goldeneye_torso_uv_texture=true")
+	}
+	if tc.bot.IsTask() && applyAvatar {
+		return "", fmt.Errorf("tasks inherit their avatar from the parent bot; generate the texture and apply it to the parent bot instead")
 	}
 
 	// Resolve the destination path strictly inside /workspace (and never
@@ -1059,18 +1106,36 @@ func (e *Engine) toolSendBotMessage(tc toolCtx, args map[string]any) (string, er
 		privileged = priv
 	}
 
+	// Incoming task routing: reply_to_task override first, then the chain→task
+	// mapping; closed/missing tasks fall back to the parent bot.
+	targetBot = e.routeTaskTarget(tc.ctx, targetBot, tc.bot.ID, strArg(args, "reply_to_task"), tc.chainID)
+	if targetBot.Archived {
+		return "", fmt.Errorf("bot %q is archived; restore it in Pod Settings -> Bots before messaging it", targetBot.Name)
+	}
+
+	// A task sends as its parent (from="<parent>") and stamps its own id, and
+	// records the chain on every outgoing message so replies route back.
+	sender := tc.bot.Name
+	taskID := ""
+	if tc.bot.IsTask() {
+		sender = e.WorkspaceBotName(tc.ctx, tc.bot)
+		taskID = tc.bot.ID
+		_ = e.deps.Store.RecordTaskChain(tc.ctx, tc.chainID, tc.bot.ID, tc.pod.ID)
+	}
+
 	nextHop := tc.hop + 1
 	if nextHop > e.maxHops() {
 		if err := e.pauseHop(tc.ctx, targetPod, targetBot, deliverSpec{
 			eventType:     model.EventBotMessage,
 			content:       message,
-			sender:        tc.bot.Name,
+			sender:        sender,
 			senderPodID:   tc.pod.ID,
 			senderPodSlug: tc.pod.Slug,
 			authority:     "delegated_user",
 			privileged:    privileged,
 			hopCount:      nextHop,
 			chainID:       tc.chainID,
+			task:          taskID,
 		}, nextHop); err != nil {
 			return "", err
 		}
@@ -1080,13 +1145,14 @@ func (e *Engine) toolSendBotMessage(tc toolCtx, args map[string]any) (string, er
 	if _, _, err := e.deliver(tc.ctx, targetPod, targetBot, deliverSpec{
 		eventType:     model.EventBotMessage,
 		content:       message,
-		sender:        tc.bot.Name,
+		sender:        sender,
 		senderPodID:   tc.pod.ID,
 		senderPodSlug: tc.pod.Slug,
 		authority:     "delegated_user",
 		privileged:    privileged,
 		hopCount:      nextHop,
 		chainID:       tc.chainID,
+		task:          taskID,
 	}); err != nil {
 		return "", err
 	}

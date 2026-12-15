@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -405,14 +406,149 @@ func TestBuildPayloadSpokenTextAndRedaction(t *testing.T) {
 		SpokenText: "All servers are healthy.",
 		TTSVoice:   "Harper",
 	}
-	plain := buildPayload(ev, false, true)
+	plain := buildPayload(ev, false, true, nil)
 	if plain.SpokenText != "All servers are healthy." || plain.TTSVoice != "Harper" {
 		t.Fatalf("unencrypted payload missing spoken fields: %+v", plain)
 	}
 
 	ev.Pod.Encrypted = true
-	redacted := buildPayload(ev, true, true)
+	redacted := buildPayload(ev, true, true, nil)
 	if !redacted.Redacted || redacted.SpokenText != "" || redacted.TTSVoice != "" {
 		t.Fatalf("locked encrypted payload leaked spoken fields: %+v", redacted)
+	}
+}
+
+func TestTaskPushTitleDeepLinkAndMuteInheritance(t *testing.T) {
+	s := newDeviceStore(t)
+	rec := &pushRecorder{statusCode: http.StatusCreated}
+	srv := httptest.NewServer(http.HandlerFunc(rec.handler))
+	defer srv.Close()
+
+	_, uaPriv, authSecret := newDevice(t, s, "ryan@rymcg.tech", srv.URL)
+	n := NewNotifier(config.Config{PushAllowPrivateURLs: true}, s, &fakeFocus{focused: map[string]bool{}}, nil)
+	defer n.Close()
+
+	ctx := context.Background()
+	if _, err := s.CreatePod(ctx, model.Pod{ID: "pod-1", Slug: "infra", DisplayName: "Infra"}); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	if _, err := s.CreateBot(ctx, model.Bot{ID: "parent-1", PodID: "pod-1", Name: "ops", DisplayName: "Ops", State: model.BotStateSleeping}); err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	task, err := s.CreateTask(ctx, model.Bot{ParentBotID: "parent-1", TaskTitle: "Deploy backend", TaskDescription: "ship it"})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	n.NotifyBotEvent(ctx, model.PushEvent{
+		Pod: model.Pod{ID: "pod-1", Slug: "infra", DisplayName: "Infra"},
+		Bot: task, Kind: "reply", MessageSeq: 1, Body: "done",
+	})
+	waitFor(t, func() bool { return rec.count() == 1 }, "task push")
+
+	plain := decryptRFC8291(t, rec.lastBody(), uaPriv, authSecret)
+	var payload model.PushPayload
+	if err := json.Unmarshal(plain, &payload); err != nil {
+		t.Fatalf("decrypt payload: %v", err)
+	}
+	if payload.Title != "Ops › Deploy backend" {
+		t.Fatalf("task title = %q, want %q", payload.Title, "Ops › Deploy backend")
+	}
+	if payload.DeepLink != "/#/bot/"+task.ID {
+		t.Fatalf("task deep link = %q, want /#/bot/%s", payload.DeepLink, task.ID)
+	}
+
+	// Muting the PARENT bot also silences its tasks.
+	_ = s.UpsertUserSettings(ctx, model.UserSettings{
+		User:          "ryan@rymcg.tech",
+		PushPrefsJSON: `{"enabled":true,"muted_bot_ids":["parent-1"]}`,
+	})
+	n.NotifyBotEvent(ctx, model.PushEvent{
+		Pod: model.Pod{ID: "pod-1", Slug: "infra", DisplayName: "Infra"},
+		Bot: task, Kind: "reply", MessageSeq: 2, Body: "done again",
+	})
+	time.Sleep(50 * time.Millisecond)
+	if rec.count() != 1 {
+		t.Fatalf("expected parent-muted task suppressed, got %d posts", rec.count())
+	}
+}
+
+func TestTaskPushFocusSuppression(t *testing.T) {
+	s := newDeviceStore(t)
+	rec := &pushRecorder{statusCode: http.StatusCreated}
+	srv := httptest.NewServer(http.HandlerFunc(rec.handler))
+	defer srv.Close()
+
+	newDevice(t, s, "ryan@rymcg.tech", srv.URL)
+	ctx := context.Background()
+	if _, err := s.CreatePod(ctx, model.Pod{ID: "pod-1", Slug: "infra", DisplayName: "Infra"}); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	if _, err := s.CreateBot(ctx, model.Bot{ID: "parent-1", PodID: "pod-1", Name: "ops", DisplayName: "Ops", State: model.BotStateSleeping}); err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	task, err := s.CreateTask(ctx, model.Bot{ParentBotID: "parent-1", TaskTitle: "Deploy backend"})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	focus := &fakeFocus{focused: map[string]bool{task.ID: true}}
+	n := NewNotifier(config.Config{PushAllowPrivateURLs: true}, s, focus, nil)
+	defer n.Close()
+
+	n.NotifyBotEvent(ctx, model.PushEvent{
+		Pod: model.Pod{ID: "pod-1", Slug: "infra", DisplayName: "Infra"},
+		Bot: task, Kind: "reply", Body: "done", TriggerEventType: model.EventWebhook,
+	})
+	time.Sleep(50 * time.Millisecond)
+	if rec.count() != 0 {
+		t.Fatalf("expected focused task reply suppressed, got %d posts", rec.count())
+	}
+}
+
+func TestBuildPayloadTaskTitleAndLockedRedaction(t *testing.T) {
+	task := model.Bot{
+		ID: "task-1", Name: "ops--t1", Kind: model.BotKindTask, ParentBotID: "parent-1",
+		TaskTitle: "Deploy backend", TaskSeq: 1,
+	}
+	taskCtx := &taskNotificationCtx{parentName: "Ops", title: taskDisplayTitle(task)}
+
+	// Unencrypted task: title "<parent> › <task title>", deep link to the task.
+	p := buildPayload(model.PushEvent{
+		Pod: model.Pod{ID: "pod-1", Slug: "infra", DisplayName: "Infra"},
+		Bot: task, Kind: "reply", Body: "done",
+	}, false, true, taskCtx)
+	if p.Title != "Ops › Deploy backend" {
+		t.Fatalf("task title = %q, want %q", p.Title, "Ops › Deploy backend")
+	}
+	if p.DeepLink != "/#/bot/task-1" {
+		t.Fatalf("task deep link = %q, want /#/bot/task-1", p.DeepLink)
+	}
+
+	// Locked encrypted task: redacted notice, never the (possibly sealed) title.
+	ev := model.PushEvent{
+		Pod: model.Pod{ID: "pod-secret", Slug: "secret", Encrypted: true},
+		Bot: model.Bot{ID: "task-1", Name: "ops--t1", Kind: model.BotKindTask, ParentBotID: "parent-1", TaskTitle: "SHOULD-NOT-LEAK"},
+		Kind: "reply", Body: "secret output",
+	}
+	redacted := buildPayload(ev, true, true, &taskNotificationCtx{parentName: "Ops", title: taskDisplayTitle(ev.Bot)})
+	if !redacted.Redacted {
+		t.Fatalf("locked encrypted task not redacted: %+v", redacted)
+	}
+	if redacted.Title != "Ratchet" || redacted.DeepLink != "/" {
+		t.Fatalf("locked task leaked identity: %+v", redacted)
+	}
+	if strings.Contains(redacted.Title, "SHOULD-NOT-LEAK") || strings.Contains(redacted.Body, "secret") {
+		t.Fatalf("locked task leaked ciphertext/body: %+v", redacted)
+	}
+
+	// Empty title falls back to "Task #<seq>".
+	untitled := &taskNotificationCtx{parentName: "Ops", title: taskDisplayTitle(model.Bot{ID: "task-2", Name: "ops--t2", Kind: model.BotKindTask, ParentBotID: "parent-1", TaskSeq: 7})}
+	p2 := buildPayload(model.PushEvent{
+		Pod: model.Pod{ID: "pod-1", Slug: "infra"}, Bot: model.Bot{ID: "task-2", Kind: model.BotKindTask, ParentBotID: "parent-1"},
+		Kind: "reply", Body: "done",
+	}, false, true, untitled)
+	if p2.Title != "Ops › Task #7" {
+		t.Fatalf("untitled task title = %q, want %q", p2.Title, "Ops › Task #7")
 	}
 }

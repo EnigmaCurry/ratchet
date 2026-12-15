@@ -1,0 +1,671 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/auth"
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/server"
+	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/ui"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
+)
+
+const taskTestUser = "ryan@rymcg.tech"
+
+type taskTestEnv struct {
+	srv *server.Server
+	st  *store.SQLiteStore
+	fa  *fakeActor
+	hub *fakeHub
+	sb  *fakeSandbox
+	cfg config.Config
+}
+
+func newTaskTestEnv(t *testing.T) *taskTestEnv {
+	t.Helper()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cfg := config.Config{
+		AuthMode:             "proxy",
+		AuthUserHeader:       "X-Forwarded-User",
+		DataDir:              filepath.Join(tmp, "data"),
+		BlobsDir:             filepath.Join(tmp, "blobs"),
+		LLMDefaultModel:      "llm-default",
+		DefaultContextTokens: 4096,
+		MaxBotHops:           12,
+	}
+	fa := &fakeActor{st: st}
+	sb := newFakeSandbox()
+	hub := &fakeHub{}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Actor:           fa,
+		Hub:             hub,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	return &taskTestEnv{srv: srv, st: st, fa: fa, hub: hub, sb: sb, cfg: cfg}
+}
+
+func (e *taskTestEnv) do(t *testing.T, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var rd *strings.Reader
+	if body == "" {
+		rd = strings.NewReader("")
+	} else {
+		rd = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, rd)
+	req.Header.Set("X-Forwarded-User", taskTestUser)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	e.srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func (e *taskTestEnv) makePod(t *testing.T, slug string) model.Pod {
+	t.Helper()
+	p, err := e.st.CreatePod(context.Background(), model.Pod{Slug: slug, DisplayName: slug})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	return p
+}
+
+func (e *taskTestEnv) makeBot(t *testing.T, pod model.Pod, name string) model.Bot {
+	t.Helper()
+	b, err := e.st.CreateBot(context.Background(), model.Bot{PodID: pod.ID, Name: name, DisplayName: name, State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	return b
+}
+
+func (e *taskTestEnv) makeTask(t *testing.T, parent model.Bot, title string) model.Bot {
+	t.Helper()
+	task, err := e.st.CreateTask(context.Background(), model.Bot{
+		ParentBotID:     parent.ID,
+		TaskTitle:       title,
+		TaskTitleManual: title != "",
+		TaskDescription: "desc " + title,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	return task
+}
+
+func hasEvent(evs []model.SSEEvent, typ, botID string) bool {
+	for _, ev := range evs {
+		if ev.Type == typ && ev.BotID == botID {
+			return true
+		}
+	}
+	return false
+}
+
+func TestTaskHTTPEndpointsLifecycle(t *testing.T) {
+	e := newTaskTestEnv(t)
+	pod := e.makePod(t, "tasks")
+	parent := e.makeBot(t, pod, "ops")
+
+	// POST /api/bots/{botID}/tasks -> 201 with task JSON.
+	rec := e.do(t, http.MethodPost, "/api/bots/"+parent.ID+"/tasks", `{"title":"Ship it","description":"do the thing","prompt":"please ship"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create task = %d: %s", rec.Code, rec.Body.String())
+	}
+	var task model.Bot
+	if err := json.Unmarshal(rec.Body.Bytes(), &task); err != nil {
+		t.Fatalf("decode task: %v", err)
+	}
+	if task.Kind != model.BotKindTask || task.ParentBotID != parent.ID || task.TaskTitle != "Ship it" || !task.TaskTitleManual {
+		t.Fatalf("unexpected task: %+v", task)
+	}
+	if task.TaskSeq != 1 {
+		t.Fatalf("task_seq = %d, want 1", task.TaskSeq)
+	}
+
+	// GET /api/bots/{botID}/tasks lists the child.
+	rec = e.do(t, http.MethodGet, "/api/bots/"+parent.ID+"/tasks", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list tasks = %d: %s", rec.Code, rec.Body.String())
+	}
+	var tasks []model.Bot
+	if err := json.Unmarshal(rec.Body.Bytes(), &tasks); err != nil {
+		t.Fatalf("decode tasks: %v", err)
+	}
+	if len(tasks) != 1 || tasks[0].ID != task.ID {
+		t.Fatalf("unexpected task list: %+v", tasks)
+	}
+
+	// GET tasks on a task -> 400.
+	rec = e.do(t, http.MethodGet, "/api/bots/"+task.ID+"/tasks", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("list tasks on task = %d, want 400", rec.Code)
+	}
+
+	// POST close on a non-task -> 400.
+	rec = e.do(t, http.MethodPost, "/api/bots/"+parent.ID+"/close", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("close non-task = %d, want 400", rec.Code)
+	}
+
+	// POST close on the task -> 200 closed.
+	rec = e.do(t, http.MethodPost, "/api/bots/"+task.ID+"/close", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("close task = %d: %s", rec.Code, rec.Body.String())
+	}
+	var closed model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &closed)
+	if closed.TaskStatus != model.TaskStatusClosed {
+		t.Fatalf("task not closed: %+v", closed)
+	}
+
+	// POST reopen on a non-task -> 400.
+	rec = e.do(t, http.MethodPost, "/api/bots/"+parent.ID+"/reopen", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("reopen non-task = %d, want 400", rec.Code)
+	}
+
+	// Reopen -> 200 open.
+	rec = e.do(t, http.MethodPost, "/api/bots/"+task.ID+"/reopen", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reopen task = %d: %s", rec.Code, rec.Body.String())
+	}
+	var reopened model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &reopened)
+	if reopened.TaskStatus != model.TaskStatusOpen {
+		t.Fatalf("task not reopened: %+v", reopened)
+	}
+}
+
+func TestTaskCreateRejectsTaskAndArchivedParent(t *testing.T) {
+	e := newTaskTestEnv(t)
+	pod := e.makePod(t, "tasks2")
+	parent := e.makeBot(t, pod, "ops")
+	task := e.makeTask(t, parent, "child")
+
+	// Parent is a task -> 400.
+	rec := e.do(t, http.MethodPost, "/api/bots/"+task.ID+"/tasks", `{"title":"x"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("create under task = %d, want 400", rec.Code)
+	}
+
+	// Parent archived -> 409.
+	if _, err := e.st.UpdateBot(context.Background(), archivedBot(parent)); err != nil {
+		t.Fatalf("archive parent: %v", err)
+	}
+	rec = e.do(t, http.MethodPost, "/api/bots/"+parent.ID+"/tasks", `{"title":"x"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("create under archived = %d, want 409", rec.Code)
+	}
+}
+
+func archivedBot(b model.Bot) model.Bot {
+	b.Archived = true
+	return b
+}
+
+func TestTaskUpdateGuard(t *testing.T) {
+	e := newTaskTestEnv(t)
+	pod := e.makePod(t, "tasks3")
+	parent := e.makeBot(t, pod, "ops")
+	task := e.makeTask(t, parent, "Original")
+
+	// Title + description allowed.
+	rec := e.do(t, http.MethodPut, "/api/bots/"+task.ID, `{"task_title":"Renamed","task_description":"new desc"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT task title/desc = %d: %s", rec.Code, rec.Body.String())
+	}
+	var updated model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &updated)
+	if updated.TaskTitle != "Renamed" || !updated.TaskTitleManual || updated.TaskDescription != "new desc" {
+		t.Fatalf("task metadata not updated: %+v", updated)
+	}
+	// "titled" task_event appended + bot_updated broadcast.
+	msgs, err := e.st.ListMessages(context.Background(), task.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	foundTitled := false
+	for _, m := range msgs {
+		if m.EventType == model.EventTaskEvent {
+			var p model.TaskEventPayload
+			if json.Unmarshal([]byte(m.Content), &p) == nil && p.Action == model.TaskActionTitled && p.TaskTitle == "Renamed" {
+				foundTitled = true
+			}
+		}
+	}
+	if !foundTitled {
+		t.Fatalf("expected titled task_event on task thread: %+v", msgs)
+	}
+	if !hasEvent(e.hub.events(), "bot_updated", task.ID) {
+		t.Fatalf("expected bot_updated SSE")
+	}
+
+	// Disallowed field mutations -> 400 and no config change.
+	for _, body := range []string{
+		`{"model":"different-model"}`,
+		`{"name":"renamed-bot"}`,
+		`{"system_prompt":"evil"}`,
+		`{"env":{"K":"V"}}`,
+		`{"archived":true}`,
+		`{"display_name":"Changed"}`,
+	} {
+		rec := e.do(t, http.MethodPut, "/api/bots/"+task.ID, body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("PUT task %s = %d, want 400 (%s)", body, rec.Code, rec.Body.String())
+		}
+	}
+	got, _ := e.st.GetBot(context.Background(), task.ID)
+	if got.Name != task.Name || got.TaskTitle != "Renamed" {
+		t.Fatalf("task mutated by rejected update: %+v", got)
+	}
+
+	// TTS on a task -> 400.
+	rec = e.do(t, http.MethodPost, "/api/bots/"+task.ID+"/tts", `{"tts_enabled":true}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("TTS on task = %d, want 400", rec.Code)
+	}
+
+	// Archive on a task -> 400.
+	rec = e.do(t, http.MethodPost, "/api/bots/"+task.ID+"/archive", `{"archived":true}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("archive task = %d, want 400", rec.Code)
+	}
+
+	// Webhook targeting a task -> 400.
+	rec = e.do(t, http.MethodPost, "/api/pods/"+pod.ID+"/webhooks", `{"slug":"w","target_bot_id":"`+task.ID+`","prompt_template":"hi"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("webhook target task = %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// DELETE open task -> 409.
+	rec = e.do(t, http.MethodDelete, "/api/bots/"+task.ID, "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("delete open task = %d, want 409", rec.Code)
+	}
+
+	// Close then delete -> 204 + bot_deleted SSE with parent_bot_id.
+	if _, err := e.st.CloseTask(context.Background(), task.ID, "done"); err != nil {
+		t.Fatalf("CloseTask: %v", err)
+	}
+	rec = e.do(t, http.MethodDelete, "/api/bots/"+task.ID, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete closed task = %d: %s", rec.Code, rec.Body.String())
+	}
+	if !hasEvent(e.hub.events(), "bot_deleted", task.ID) {
+		t.Fatalf("expected bot_deleted SSE for task")
+	}
+	sawParent := false
+	for _, ev := range e.hub.events() {
+		if ev.Type == "bot_deleted" && ev.BotID == task.ID {
+			if p, ok := ev.Payload.(map[string]any); ok && p["parent_bot_id"] == parent.ID {
+				sawParent = true
+			}
+		}
+	}
+	if !sawParent {
+		t.Fatalf("bot_deleted SSE missing parent_bot_id")
+	}
+}
+
+func TestBotCreatedSSEOnRealBotCreation(t *testing.T) {
+	e := newTaskTestEnv(t)
+	pod := e.makePod(t, "tasks4")
+	rec := e.do(t, http.MethodPost, "/api/pods/"+pod.ID+"/bots", `{"name":"ops","display_name":"Ops"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create bot = %d: %s", rec.Code, rec.Body.String())
+	}
+	var bot model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &bot)
+	if !hasEvent(e.hub.events(), "bot_created", bot.ID) {
+		t.Fatalf("expected bot_created SSE for real bot")
+	}
+}
+
+func TestNestedTasksInPodListings(t *testing.T) {
+	e := newTaskTestEnv(t)
+	pod := e.makePod(t, "tasks5")
+	parent := e.makeBot(t, pod, "ops")
+	task := e.makeTask(t, parent, "Child task")
+
+	// GET /api/pods/{id}/bots: flat real bots with nested tasks.
+	rec := e.do(t, http.MethodGet, "/api/pods/"+pod.ID+"/bots", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list pod bots = %d: %s", rec.Code, rec.Body.String())
+	}
+	var bots []model.Bot
+	if err := json.Unmarshal(rec.Body.Bytes(), &bots); err != nil {
+		t.Fatalf("decode bots: %v", err)
+	}
+	if len(bots) != 1 || bots[0].ID != parent.ID {
+		t.Fatalf("top-level bots must stay flat (no tasks): %+v", bots)
+	}
+	if len(bots[0].Tasks) != 1 || bots[0].Tasks[0].ID != task.ID {
+		t.Fatalf("nested tasks missing: %+v", bots[0].Tasks)
+	}
+
+	// GET /api/pods/{id} also nests.
+	rec = e.do(t, http.MethodGet, "/api/pods/"+pod.ID, "")
+	var detail model.PodWithDetails
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode pod detail: %v", err)
+	}
+	if len(detail.Bots) != 1 || len(detail.Bots[0].Tasks) != 1 {
+		t.Fatalf("pod detail nested tasks missing: %+v", detail.Bots)
+	}
+
+	// GET /api/pods also nests.
+	rec = e.do(t, http.MethodGet, "/api/pods", "")
+	var pods []model.PodWithDetails
+	if err := json.Unmarshal(rec.Body.Bytes(), &pods); err != nil {
+		t.Fatalf("decode pods: %v", err)
+	}
+	if len(pods) != 1 || len(pods[0].Bots) != 1 || len(pods[0].Bots[0].Tasks) != 1 {
+		t.Fatalf("pods list nested tasks missing: %+v", pods)
+	}
+}
+
+func TestNestedTasksHiddenWhenPodLocked(t *testing.T) {
+	e := newTaskTestEnv(t)
+	vt := vault.New()
+	e.srv = server.New(server.Deps{
+		Cfg:             e.cfg,
+		Store:           e.st,
+		Sandbox:         e.sb,
+		Actor:           e.fa,
+		Hub:             e.hub,
+		Vault:           vt,
+		AuthMiddleware:  auth.Middleware(e.cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+
+	dek, _ := vault.GenerateDEK()
+	pod, err := e.st.CreatePod(context.Background(), model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, EncryptedDEK: "sealed", AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("CreatePod encrypted: %v", err)
+	}
+	vt.UnlockPodWithDEK(pod, dek)
+	parent := e.makeBot(t, pod, "ops")
+	e.makeTask(t, parent, "Secret task")
+
+	// Unlocked: tasks nested.
+	rec := e.do(t, http.MethodGet, "/api/pods/"+pod.ID+"/bots", "")
+	var bots []model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &bots)
+	if len(bots) != 1 || len(bots[0].Tasks) != 1 {
+		t.Fatalf("unlocked nested tasks missing: %+v", bots)
+	}
+
+	// Locked: bots empty, so no tasks leak.
+	vt.LockPod(pod.ID)
+	rec = e.do(t, http.MethodGet, "/api/pods/"+pod.ID+"/bots", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("locked list = %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bots); err != nil {
+		t.Fatalf("decode locked bots: %v", err)
+	}
+	if len(bots) != 0 {
+		t.Fatalf("locked pod leaked bots/tasks: %+v", bots)
+	}
+
+	// Task endpoints on a locked encrypted pod fail closed with 423.
+	if rec := e.do(t, http.MethodGet, "/api/bots/"+parent.ID+"/tasks", ""); rec.Code != http.StatusLocked {
+		t.Fatalf("locked list tasks = %d, want 423", rec.Code)
+	}
+	if rec := e.do(t, http.MethodPost, "/api/bots/"+parent.ID+"/tasks", `{"title":"x"}`); rec.Code != http.StatusLocked {
+		t.Fatalf("locked create task = %d, want 423", rec.Code)
+	}
+}
+
+func TestTaskSchedulesListingCarriesParentMetadata(t *testing.T) {
+	e := newTaskTestEnv(t)
+	pod := e.makePod(t, "tasks6")
+	parent := e.makeBot(t, pod, "ops")
+	task := e.makeTask(t, parent, "Timed task")
+	if _, err := e.st.CreateSchedule(context.Background(), model.Schedule{
+		BotID: task.ID, Kind: "cron", Spec: "0 * * * *", Prompt: "tick", Enabled: true, NextRunAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+
+	rec := e.do(t, http.MethodGet, "/api/bots/"+task.ID+"/schedules", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list schedules = %d: %s", rec.Code, rec.Body.String())
+	}
+	var list []model.ScheduleListItem
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode schedules: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("schedule count = %d, want 1", len(list))
+	}
+	if list[0].BotKind != model.BotKindTask || list[0].ParentBotID != parent.ID || list[0].TaskTitle != "Timed task" || list[0].TaskSeq != task.TaskSeq {
+		t.Fatalf("schedule task metadata missing: %+v", list[0])
+	}
+}
+
+func TestPodArchiveTaskRoundTrip(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfg := config.Config{
+		AuthMode:             "proxy",
+		AuthUserHeader:       "X-Forwarded-User",
+		DataDir:              filepath.Join(tmp, "data"),
+		BlobsDir:             filepath.Join(tmp, "blobs"),
+		LLMDefaultModel:      "llm-default",
+		DefaultContextTokens: 4096,
+		MaxBotHops:           12,
+	}
+	sb := newFakeSandbox()
+	fa := &fakeActor{st: st}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Actor:           fa,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		var rd *strings.Reader
+		if body == "" {
+			rd = strings.NewReader("")
+		} else {
+			rd = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		req.Header.Set("X-Forwarded-User", taskTestUser)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	ctx := context.Background()
+
+	// Source pod: parent "ops" with two tasks (seq 1 closed, seq 2 open).
+	podA, err := st.CreatePod(ctx, model.Pod{Slug: "srca", DisplayName: "Src A"})
+	if err != nil {
+		t.Fatalf("CreatePod A: %v", err)
+	}
+	parentA, err := st.CreateBot(ctx, model.Bot{PodID: podA.ID, Name: "ops", DisplayName: "Ops", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot A: %v", err)
+	}
+	task1, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentA.ID, TaskTitle: "Closed task", TaskDescription: "d1"})
+	if err != nil {
+		t.Fatalf("CreateTask1: %v", err)
+	}
+	if _, err := st.CloseTask(ctx, task1.ID, "done"); err != nil {
+		t.Fatalf("CloseTask: %v", err)
+	}
+	task2, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentA.ID, TaskTitle: "Open task", TaskDescription: "d2"})
+	if err != nil {
+		t.Fatalf("CreateTask2: %v", err)
+	}
+	if _, err := st.SetTaskContextSnapshot(ctx, task2.ID, "frozen context"); err != nil {
+		t.Fatalf("SetTaskContextSnapshot: %v", err)
+	}
+	// task_event message on the parent thread referencing task1.
+	evt, _ := json.Marshal(model.TaskEventPayload{Action: model.TaskActionStarted, TaskID: task1.ID, TaskTitle: "Closed task"})
+	if _, err := st.AppendMessage(ctx, model.Message{BotID: parentA.ID, PodID: podA.ID, Role: "user", EventType: model.EventTaskEvent, Sender: "task:" + task1.ID, Content: string(evt)}); err != nil {
+		t.Fatalf("AppendMessage task_event: %v", err)
+	}
+	// task_event on the task's own thread referencing task2.
+	evt2, _ := json.Marshal(model.TaskEventPayload{Action: model.TaskActionCompleted, TaskID: task2.ID, TaskTitle: "Open task"})
+	if _, err := st.AppendMessage(ctx, model.Message{BotID: task2.ID, PodID: podA.ID, Role: "user", EventType: model.EventTaskEvent, Sender: "task:" + task2.ID, Content: string(evt2)}); err != nil {
+		t.Fatalf("AppendMessage task_event2: %v", err)
+	}
+	chainID := "c9a2e9d8-193a-b3cf-a54f-755ef01d823d"
+	if err := st.RecordTaskChain(ctx, chainID, task2.ID, podA.ID); err != nil {
+		t.Fatalf("RecordTaskChain: %v", err)
+	}
+
+	// Export A.
+	rec := do(http.MethodGet, "/api/pods/"+podA.ID+"/workspace/export", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export = %d: %s", rec.Code, rec.Body.String())
+	}
+	archiveBytes := append([]byte(nil), rec.Body.Bytes()...)
+
+	// Dest pod with a NON-empty "ops" bot to force -restored-N dedup.
+	podB, err := st.CreatePod(ctx, model.Pod{Slug: "dstb", DisplayName: "Dst B"})
+	if err != nil {
+		t.Fatalf("CreatePod B: %v", err)
+	}
+	existingOps, err := st.CreateBot(ctx, model.Bot{PodID: podB.ID, Name: "ops", DisplayName: "Existing Ops", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot existing: %v", err)
+	}
+	if _, err := st.AppendMessage(ctx, model.Message{BotID: existingOps.ID, PodID: podB.ID, Role: "user", EventType: model.EventUserMessage, Content: "keep me"}); err != nil {
+		t.Fatalf("AppendMessage existing: %v", err)
+	}
+
+	rec = do(http.MethodPost, "/api/pods/"+podB.ID+"/workspace/import", string(archiveBytes))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Restored parent is deduped; tasks restored under it with deduped names.
+	bots, err := st.ListBotsByPod(ctx, podB.ID)
+	if err != nil {
+		t.Fatalf("ListBotsByPod B: %v", err)
+	}
+	if len(bots) != 2 {
+		t.Fatalf("pod B bot count = %d, want 2: %+v", len(bots), bots)
+	}
+	var restoredParent *model.Bot
+	for i := range bots {
+		if bots[i].Name == "ops-restored-2" {
+			restoredParent = &bots[i]
+		}
+	}
+	if restoredParent == nil {
+		t.Fatalf("restored parent missing: %+v", bots)
+	}
+
+	tasks, err := st.ListTasksByParent(ctx, restoredParent.ID)
+	if err != nil {
+		t.Fatalf("ListTasksByParent: %v", err)
+	}
+	if len(tasks) != 2 {
+		t.Fatalf("restored task count = %d, want 2: %+v", len(tasks), tasks)
+	}
+	bySeq := map[int]model.Bot{}
+	for _, tk := range tasks {
+		bySeq[tk.TaskSeq] = tk
+	}
+	if bySeq[1].Name != "ops-restored-2--t1" || bySeq[2].Name != "ops-restored-2--t2" {
+		t.Fatalf("task internal names wrong: %+v", tasks)
+	}
+	if bySeq[1].TaskStatus != model.TaskStatusClosed || bySeq[1].TaskResult != "done" {
+		t.Fatalf("closed task not preserved: %+v", bySeq[1])
+	}
+	if bySeq[2].TaskStatus != model.TaskStatusOpen || bySeq[2].TaskContextSnapshot != "frozen context" {
+		t.Fatalf("open task snapshot not preserved: %+v", bySeq[2])
+	}
+	if bySeq[1].ParentBotID != restoredParent.ID || bySeq[2].ParentBotID != restoredParent.ID {
+		t.Fatalf("parent_bot_id not remapped: %+v", tasks)
+	}
+
+	// task_event message on parent remapped to the restored task1 ID.
+	parentMsgs, err := st.ListMessages(ctx, restoredParent.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("ListMessages parent: %v", err)
+	}
+	foundRemapped := false
+	for _, m := range parentMsgs {
+		if m.EventType == model.EventTaskEvent {
+			var p model.TaskEventPayload
+			if json.Unmarshal([]byte(m.Content), &p) == nil && p.TaskID == bySeq[1].ID {
+				foundRemapped = true
+			}
+		}
+	}
+	if !foundRemapped {
+		t.Fatalf("parent task_event TaskID not remapped: %+v", parentMsgs)
+	}
+
+	// task_chains remapped: the restored pod has a fresh chain pointing at the
+	// restored task2 (old chain id is not reused, so source routing is intact).
+	chains, err := st.ListTaskChainsByPod(ctx, podB.ID)
+	if err != nil {
+		t.Fatalf("ListTaskChainsByPod: %v", err)
+	}
+	var restoredChain model.TaskChain
+	foundChain := false
+	for _, c := range chains {
+		if c.TaskID == bySeq[2].ID {
+			restoredChain = c
+			foundChain = true
+		}
+	}
+	if !foundChain || restoredChain.PodID != podB.ID {
+		t.Fatalf("restored task_chain missing/remapped wrong: %+v", chains)
+	}
+	chained, err := st.LookupTaskByChain(ctx, restoredChain.ChainID)
+	if err != nil || chained.ID != bySeq[2].ID {
+		t.Fatalf("task_chain not remapped: got %+v err %v", chained, err)
+	}
+
+	// Post-restore task creation never collides: next task gets seq 3.
+	task3, err := st.CreateTask(ctx, model.Bot{ParentBotID: restoredParent.ID, TaskTitle: "After restore"})
+	if err != nil {
+		t.Fatalf("CreateTask after restore: %v", err)
+	}
+	if task3.TaskSeq != 3 {
+		t.Fatalf("post-restore task_seq = %d, want 3", task3.TaskSeq)
+	}
+	if bytes.Equal([]byte(task3.Name), []byte(bySeq[1].Name)) || bytes.Equal([]byte(task3.Name), []byte(bySeq[2].Name)) {
+		t.Fatalf("post-restore task name collided: %q", task3.Name)
+	}
+}

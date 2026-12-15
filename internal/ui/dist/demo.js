@@ -168,6 +168,10 @@
     for (const p of world.pods) {
       const b = p.bots.find((x) => x.id === ref || x.name === ref);
       if (b) return { pod: p, bot: b };
+      for (const parent of p.bots) {
+        const t = (parent.tasks || []).find((x) => x.id === ref || x.name === ref);
+        if (t) return { pod: p, bot: t };
+      }
     }
     // pod/bot syntax
     if (typeof ref === "string" && ref.includes("/")) {
@@ -177,6 +181,42 @@
       if (b) return { pod: p, bot: b };
     }
     throw new Error(`[demo] unknown bot ${ref}`);
+  }
+
+  // Build a nested task bot row under its parent (Slice 5 task UI).
+  function buildTask(td, parentBot, slug, seq) {
+    const status = td.status === "closed" ? "closed" : "open";
+    return {
+      id: td.id || `demo-task-${slug}-${parentBot.name}-${seq}`,
+      pod_id: parentBot.pod_id,
+      name: `${parentBot.name}--t${seq}`,
+      kind: "task",
+      parent_bot_id: parentBot.id,
+      task_title: td.title || "",
+      task_title_manual: Boolean(td.title),
+      task_description: td.description || "",
+      task_status: status,
+      task_seq: seq,
+      task_closed_at: status === "closed" ? td.closed_at || nowISO() : null,
+      task_result: td.result || "",
+      model: parentBot.model,
+      state: "sleeping",
+      archived: false,
+      active_schedule_count: 0,
+      created_at: new Date(Date.now() - 86400000).toISOString(),
+    };
+  }
+
+  // A task_event message persists its structured JSON payload directly (no
+  // <event> envelope), matching the control plane.
+  function taskEventMsg(payload, at) {
+    return {
+      role: "user",
+      event_type: "task_event",
+      sender: "task:" + ((payload && payload.task_id) || ""),
+      content: JSON.stringify(payload || {}),
+      created_at: at || nowISO(),
+    };
   }
 
   function vmStatus(pod, state) {
@@ -250,7 +290,7 @@
       (pd.bots || []).forEach((bd, bi) => {
         const name = bd.name || `bot-${bi + 1}`;
         const cfg = Object.assign({ ratchetTheme: "classic" }, bd.avatar || {});
-        pod.bots.push({
+        const bot = {
           id: `demo-bot-${slug}-${name}`,
           pod_id: pod.id,
           name,
@@ -273,7 +313,9 @@
           archived: false,
           active_schedule_count: 0,
           created_at: new Date(t0 - 86400000 * 2).toISOString(),
-        });
+        };
+        bot.tasks = (bd.tasks || []).map((td, ti) => buildTask(td, bot, slug, ti + 1));
+        pod.bots.push(bot);
       });
       const fm = new Map();
       for (const [path, content] of Object.entries(pd.files || {})) fm.set(normPath(path), String(content));
@@ -288,6 +330,7 @@
         t += 60000 + Math.random() * 30000;
         const at = new Date(t).toISOString();
         if (it.user != null) appendMessage(pod, bot, userMsg(pod, bot, "user_message", world.me.user, it.user, at), false);
+        else if (it.task_event) appendMessage(pod, bot, taskEventMsg(it.task_event, at), false);
         else if (it.event) appendMessage(pod, bot, userMsg(pod, bot, it.event, it.from || it.event, it.content || "", at), false);
         else if (it.bot != null)
           appendMessage(pod, bot, { role: "assistant", event_type: "assistant_reply", content: it.bot, reasoning_content: it.think || "", created_at: at }, false);
@@ -930,9 +973,10 @@
     // Select a bot in the sidebar with the cursor (no-op if already open).
     async openBot(botRef, opts = {}) {
       const { bot } = findBot(botRef);
-      const isOpen = () => document.querySelector("#composer-input") && document.querySelector("#composer-input").placeholder.includes(bot.display_name);
+      const label = bot.display_name || bot.task_title || bot.name || "";
+      const isOpen = () => document.querySelector("#composer-input") && document.querySelector("#composer-input").placeholder.includes(label);
       if (isOpen() && !opts.force) return;
-      const row = document.querySelector(`.bot-row[data-bot-id="${CSS.escape(bot.id)}"]`);
+      const row = document.querySelector(`.bot-row[data-bot-id="${CSS.escape(bot.id)}"], .task-row[data-bot-id="${CSS.escape(bot.id)}"]`);
       if (row) await director.click(row, { after: 400 });
       else location.hash = "#/bot/" + encodeURIComponent(bot.id);
       const t0 = Date.now();
@@ -943,6 +987,11 @@
       const { pod, bot } = findBot(botRef);
       const type = ev.type || "system_notice";
       return appendMessage(pod, bot, userMsg(pod, bot, type, ev.from || type, ev.content || "", null, { fromPod: ev.fromPod, hop: ev.hop }));
+    },
+    // Append a structured task_event card to a bot's (or task's) timeline.
+    taskEvent(botRef, payload) {
+      const { pod, bot } = findBot(botRef);
+      return appendMessage(pod, bot, taskEventMsg(payload));
     },
     vm(podRef, state, extra) {
       const pod = findPod(podRef);

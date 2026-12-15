@@ -44,6 +44,10 @@ type ActorService interface {
 	ResumeBotHops(ctx context.Context, botID string) (int, error)
 	CompactBot(ctx context.Context, botID string) (*model.Checkpoint, error)
 	LiveState(botID string) (model.BotLiveState, bool)
+	// Bot tasks (Slice 4).
+	CreateTask(ctx context.Context, parentBotID, title, description, prompt string, hop int) (model.Bot, error)
+	CloseTask(ctx context.Context, taskID string) (model.Bot, error)
+	ReopenTask(ctx context.Context, taskID string) (model.Bot, error)
 }
 
 // Deps bundles the dependencies required by the Ratchet HTTP server.
@@ -278,6 +282,12 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/bots/{botID}/compact", s.withBotAccess(model.PodRoleEditor, s.handleCompactBot))
 	authed.HandleFunc("GET /api/bots/{botID}/schedules", s.withBotAccess(model.PodRoleViewer, s.handleListSchedules))
 	authed.HandleFunc("DELETE /api/bots/{botID}/schedules/{scheduleID}", s.withBotAccess(model.PodRoleEditor, s.handleCancelSchedule))
+
+	// Bot tasks (Slice 4): child-task CRUD under a real parent bot.
+	authed.HandleFunc("GET /api/bots/{botID}/tasks", s.withBotAccess(model.PodRoleViewer, s.handleListTasks))
+	authed.HandleFunc("POST /api/bots/{botID}/tasks", s.withBotAccess(model.PodRoleEditor, s.handleCreateTask))
+	authed.HandleFunc("POST /api/bots/{botID}/close", s.withBotAccess(model.PodRoleEditor, s.handleCloseTask))
+	authed.HandleFunc("POST /api/bots/{botID}/reopen", s.withBotAccess(model.PodRoleEditor, s.handleReopenTask))
 
 	// Pod files & media
 	authed.HandleFunc("GET /api/pods/{podID}/files", s.withPodAccess(model.PodRoleViewer, s.handleGetPodFile))
@@ -930,6 +940,10 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 				s.applyBotLiveState(&bots[i])
 			}
 		}
+		if err := s.attachNestedTasks(r.Context(), p, bots); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
 		out = append(out, model.PodWithDetails{
 			Pod:      p,
 			VMStatus: vm,
@@ -1270,6 +1284,10 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 		for i := range bots {
 			s.applyBotLiveState(&bots[i])
 		}
+	}
+	if err := s.attachNestedTasks(r.Context(), pod, bots); err != nil {
+		s.writeStoreError(w, err)
+		return
 	}
 	vm := s.podVMStatus(r.Context(), pod)
 	pod.Locked = vm.Locked
@@ -1638,6 +1656,10 @@ func (s *Server) handleListPodBots(w http.ResponseWriter, r *http.Request) {
 	for i := range bots {
 		s.applyBotLiveState(&bots[i])
 	}
+	if err := s.attachNestedTasks(r.Context(), pod, bots); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, bots)
 }
 
@@ -1727,6 +1749,9 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_created", PodID: created.PodID, BotID: created.ID, Payload: created})
+	}
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -1764,6 +1789,10 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	existing, err := s.deps.Store.GetBot(r.Context(), r.PathValue("botID"))
 	if err != nil {
 		s.writeStoreError(w, err)
+		return
+	}
+	if existing.IsTask() {
+		s.handleUpdateTask(w, r, existing)
 		return
 	}
 	var body botMutationRequest
@@ -1876,6 +1905,85 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
 	}
 
+	writeJSON(w, http.StatusOK, updated)
+}
+
+// handleUpdateTask handles PUT /api/bots/{botID} for a task record. Tasks inherit
+// their live config from the parent, so only task_title and task_description are
+// mutable; any other field is rejected with 400 and UpdateBot is never called on
+// a task (the store also refuses it defensively). A title change is logged as a
+// "titled" task_event on the task's own thread and broadcast as bot_updated.
+func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request, existing model.Bot) {
+	if pod, perr := s.deps.Store.GetPod(r.Context(), existing.PodID); perr == nil && s.isPodLocked(pod) {
+		s.writeStoreError(w, model.ErrPodLocked)
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		writeError(w, http.StatusBadRequest, "empty request body")
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	for k := range fields {
+		if k != "task_title" && k != "task_description" {
+			writeError(w, http.StatusBadRequest, "task mutation is not allowed for field "+k+" (only task_title and task_description may change)")
+			return
+		}
+	}
+	var body struct {
+		TaskTitle       *string `json:"task_title"`
+		TaskDescription *string `json:"task_description"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	title := existing.TaskTitle
+	titleManual := existing.TaskTitleManual
+	description := existing.TaskDescription
+	if body.TaskTitle != nil {
+		title = strings.TrimSpace(*body.TaskTitle)
+		titleManual = true
+	}
+	if body.TaskDescription != nil {
+		description = strings.TrimSpace(*body.TaskDescription)
+	}
+
+	updated, err := s.deps.Store.UpdateTaskMetadata(r.Context(), existing.ID, title, titleManual, description)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	if title != existing.TaskTitle {
+		payload := model.TaskEventPayload{Action: model.TaskActionTitled, TaskID: existing.ID, TaskTitle: title}
+		if rawPayload, merr := json.Marshal(payload); merr == nil {
+			if saved, aerr := s.deps.Store.AppendMessage(r.Context(), model.Message{
+				BotID:     existing.ID,
+				PodID:     existing.PodID,
+				Role:      "user",
+				EventType: model.EventTaskEvent,
+				Sender:    "task:" + existing.ID,
+				Content:   string(rawPayload),
+				CreatedAt: time.Now().UTC(),
+			}); aerr == nil && s.deps.Hub != nil {
+				s.deps.Hub.Publish(model.SSEEvent{Type: "message_created", PodID: existing.PodID, BotID: existing.ID, Payload: saved})
+			}
+		}
+	}
+	s.applyBotLiveState(&updated)
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -2407,6 +2515,10 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	if bot.IsTask() {
+		writeError(w, http.StatusBadRequest, "tasks archive/unarchive only via their parent bot")
+		return
+	}
 	pod, err := s.deps.Store.GetPod(r.Context(), bot.PodID)
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -2483,8 +2595,14 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, model.ErrPodLocked)
 		return
 	}
-	// Two-step permanent delete: a bot must be archived before it can be removed.
-	if !bot.Archived {
+	// Two-step permanent delete: a bot must be archived, and a task must be
+	// closed, before either can be removed.
+	if bot.IsTask() {
+		if bot.TaskStatus != model.TaskStatusClosed {
+			writeError(w, http.StatusConflict, "task must be closed before it can be permanently deleted")
+			return
+		}
+	} else if !bot.Archived {
 		writeError(w, http.StatusConflict, "bot must be archived before it can be permanently deleted")
 		return
 	}
@@ -2502,8 +2620,9 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 			PodID: bot.PodID,
 			BotID: bot.ID,
 			Payload: map[string]any{
-				"id":     bot.ID,
-				"pod_id": bot.PodID,
+				"id":            bot.ID,
+				"pod_id":        bot.PodID,
+				"parent_bot_id": bot.ParentBotID,
 			},
 		})
 	}
@@ -3506,6 +3625,11 @@ func sanitizeStem(name string) string {
 }
 
 func (s *Server) handleStopBot(w http.ResponseWriter, r *http.Request) {
+	// Tasks are intentionally NOT special-cased here: StopBot cancels the
+	// in-flight turn (LLM stream / tool call) keyed by botID and restores the
+	// sleeping state without touching task_status, so stopping an active turn on
+	// a task is safe and never corrupts task state. A task with no active turn
+	// simply reports stopped=false.
 	stopped := false
 	if s.deps.Actor != nil {
 		stopped = s.deps.Actor.StopBot(r.PathValue("botID"))
@@ -3550,7 +3674,8 @@ func (s *Server) handleCompactBot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.requireUnlockedBot(w, r); !ok {
+	bot, _, ok := s.requireUnlockedBot(w, r)
+	if !ok {
 		return
 	}
 	list, err := s.deps.Store.ListSchedulesByBot(r.Context(), r.PathValue("botID"))
@@ -3558,10 +3683,17 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
-	if list == nil {
-		list = []model.Schedule{}
+	out := make([]model.ScheduleListItem, 0, len(list))
+	for _, sc := range list {
+		item := model.ScheduleListItem{Schedule: sc, BotKind: bot.Kind}
+		if bot.IsTask() {
+			item.ParentBotID = bot.ParentBotID
+			item.TaskTitle = bot.TaskTitle
+			item.TaskSeq = bot.TaskSeq
+		}
+		out = append(out, item)
 	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleCancelSchedule(w http.ResponseWriter, r *http.Request) {
@@ -3616,6 +3748,10 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "target_bot_id must belong to this pod")
 		return
 	}
+	if bot.IsTask() {
+		writeError(w, http.StatusBadRequest, "webhook target cannot be a task")
+		return
+	}
 	req.ID = ""
 	req.PodID = pod.ID
 	if req.SecretMode == "" {
@@ -3660,6 +3796,10 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		bot, err := s.deps.Store.GetBot(r.Context(), req.TargetBotID)
 		if err != nil || bot.PodID != existing.PodID {
 			writeError(w, http.StatusBadRequest, "target_bot_id must belong to this pod")
+			return
+		}
+		if bot.IsTask() {
+			writeError(w, http.StatusBadRequest, "webhook target cannot be a task")
 			return
 		}
 	}

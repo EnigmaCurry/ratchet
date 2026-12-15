@@ -126,6 +126,20 @@ const (
 	BotStateWaitingInput = "waiting_input"
 )
 
+// Bot kinds. A task is a child record of a parent Bot that lives in the same
+// bots table but carries a distinct internal "<parent>--t<N>" name and an
+// independent open/closed lifecycle.
+const (
+	BotKindBot  = "bot"
+	BotKindTask = "task"
+)
+
+// Task lifecycle statuses.
+const (
+	TaskStatusOpen   = "open"
+	TaskStatusClosed = "closed"
+)
+
 // Bot avatar head styles. The zero value "" is valid and means the default
 // ("ratchet") to the UI.
 const (
@@ -226,6 +240,16 @@ const (
 	EventAlertDismissed    = "alert_dismissed"
 	EventSystemNotice      = "system_notice"
 	EventErrorNotice       = "error_notice"
+	EventTaskEvent         = "task_event"
+)
+
+// Task event actions carried in a task_event payload.
+const (
+	TaskActionStarted   = "started"
+	TaskActionCompleted = "completed"
+	TaskActionClosed    = "closed"
+	TaskActionReopened  = "reopened"
+	TaskActionTitled    = "titled"
 )
 
 // FormatBotMessagePrompt prepends an explicit peer-bot attribution header to an
@@ -318,7 +342,31 @@ type Bot struct {
 	Archived            bool              `json:"archived"`
 	ActiveScheduleCount int               `json:"active_schedule_count"`
 	CreatedAt           time.Time         `json:"created_at"`
+
+	// Tasks is the nested child-task roster attached to a real Bot by the Pod
+	// and Bot listing endpoints (GET /api/pods, /api/pods/{id}, /api/pods/{id}/bots).
+	// It is never populated on a task itself and is omitted while an encrypted
+	// Pod is locked so task metadata/ciphertext never leaks.
+	Tasks []Bot `json:"tasks,omitempty"`
+
+	// Task fields (populated when Kind == BotKindTask). Name is the internal
+	// "<parent>--t<N>" slug; the four textual fields are encrypted at rest for
+	// encrypted Pods. TaskContextSnapshot is frozen context and must never be
+	// exposed in API JSON, hence json:"-".
+	Kind                string     `json:"kind"`
+	ParentBotID         string     `json:"parent_bot_id,omitempty"`
+	TaskTitle           string     `json:"task_title,omitempty"`
+	TaskTitleManual     bool       `json:"task_title_manual,omitempty"`
+	TaskDescription     string     `json:"task_description,omitempty"`
+	TaskStatus          string     `json:"task_status,omitempty"`
+	TaskSeq             int        `json:"task_seq,omitempty"`
+	TaskClosedAt        *time.Time `json:"task_closed_at,omitempty"`
+	TaskResult          string     `json:"task_result,omitempty"`
+	TaskContextSnapshot string     `json:"-"`
 }
+
+// IsTask reports whether the record is a task rather than a regular Bot.
+func (b Bot) IsTask() bool { return b.Kind == BotKindTask }
 
 // BotLiveState is the ephemeral, in-memory snapshot of a bot's in-flight turn:
 // its runtime state, current activity, accumulated streaming content/reasoning,
@@ -437,6 +485,68 @@ type Schedule struct {
 	NextRunAt time.Time `json:"next_run_at"`
 	Enabled   bool      `json:"enabled"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// TaskChain records a message chain_id owned by a task so inbound replies on
+// that chain can be routed back to the owning task.
+type TaskChain struct {
+	ChainID   string    `json:"chain_id"`
+	TaskID    string    `json:"task_id"`
+	PodID     string    `json:"pod_id"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// TaskEventPayload is the structured JSON payload of a task_event message,
+// appended to a bot's thread on every task lifecycle transition. TaskID is a
+// clean top-level field so downstream consumers (pod archive remapping, task
+// cards in the UI) can find it without decoding nested structures.
+type TaskEventPayload struct {
+	TaskID          string   `json:"task_id"`
+	TaskTitle       string   `json:"task_title,omitempty"`
+	Action          string   `json:"action"` // started | completed | closed | reopened | titled
+	Summary         string   `json:"summary,omitempty"`
+	Facts           string   `json:"facts,omitempty"`
+	CancelledTimers []string `json:"cancelled_timers,omitempty"`
+	HandedOverProcs []string `json:"handed_over_procs,omitempty"`
+}
+
+// FormatForPrompt renders a concise human-readable one-line summary of the
+// event for inclusion in an LLM prompt. The persisted DB message content stays
+// the raw JSON so Slice 4 archive remapping and Slice 5 UI cards can read the
+// structured fields directly.
+func (p TaskEventPayload) FormatForPrompt() string {
+	action := strings.TrimSpace(p.Action)
+	if action == "" {
+		action = "updated"
+	}
+	title := strings.TrimSpace(p.TaskTitle)
+	if title == "" {
+		title = p.TaskID
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Task event: task %q %s", title, action)
+	if p.TaskID != "" {
+		fmt.Fprintf(&b, " (id=%s)", p.TaskID)
+	}
+	b.WriteString("]")
+	if s := strings.TrimSpace(p.Summary); s != "" {
+		fmt.Fprintf(&b, " %s", s)
+	}
+	if f := strings.TrimSpace(p.Facts); f != "" {
+		fmt.Fprintf(&b, " Facts: %s", f)
+	}
+	return b.String()
+}
+
+// FormatTaskEventContent renders a task_event message's raw JSON payload as a
+// concise human-readable line for prompt building. If the content is not valid
+// task_event JSON it is returned unchanged.
+func FormatTaskEventContent(raw string) string {
+	var p TaskEventPayload
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return raw
+	}
+	return p.FormatForPrompt()
 }
 
 // SkillSource tracks a UI-installed Git skill repository.
@@ -914,12 +1024,36 @@ type Store interface {
 	DeleteBot(ctx context.Context, id string) error
 	ReorderPodBots(ctx context.Context, podID string, botIDs []string) error
 
+	// Bot tasks (Slice 2). Tasks are child rows of a parent Bot.
+	CreateTask(ctx context.Context, task Bot) (Bot, error)
+	// RestoreTask inserts a fully-populated task row during Pod archive restore,
+	// preserving task_seq, status, closed_at, result and snapshot, remapping
+	// parent_bot_id, and bumping the parent's next_task_seq so restored seqs are
+	// never reused by tasks created after restore.
+	RestoreTask(ctx context.Context, task Bot) (Bot, error)
+	ListTasksByParent(ctx context.Context, parentBotID string) ([]Bot, error)
+	ListTasksByPod(ctx context.Context, podID string) ([]Bot, error)
+	UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (Bot, error)
+	UpdateTaskTitle(ctx context.Context, taskID, title string, manual bool) (Bot, error)
+	CloseTask(ctx context.Context, taskID, result string) (Bot, error)
+	ReopenTask(ctx context.Context, taskID string) (Bot, error)
+	SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (Bot, error)
+
+	// Task chains (Slice 2).
+	RecordTaskChain(ctx context.Context, chainID, taskID, podID string) error
+	LookupTaskByChain(ctx context.Context, chainID string) (Bot, error)
+	ListTaskChainsByPod(ctx context.Context, podID string) ([]TaskChain, error)
+
 	// Messages & FTS5
 	AppendMessage(ctx context.Context, msg Message) (Message, error)
 	ListMessages(ctx context.Context, botID string, beforeSeq int64, limit int) ([]Message, error)
 	ListMessagesAfterSeq(ctx context.Context, botID string, afterSeq int64) ([]Message, error)
 	ListMessagesRange(ctx context.Context, botID string, startSeq int64, limit int) ([]Message, error)
 	SearchMessagesFTS(ctx context.Context, botID, query string, limit int) ([]Message, error)
+	// SearchBotHistory returns a bot's messages within an optional seq range,
+	// optionally filtered by a case-insensitive text query, bounded by limit.
+	// Encrypted Pods are decrypted in Go; locked Pods return ErrPodLocked.
+	SearchBotHistory(ctx context.Context, botID string, startSeq, endSeq int64, limit int, query string) ([]Message, error)
 
 	// Speech history
 	AppendSpeechEvent(ctx context.Context, ev SpeechEvent) (SpeechEvent, error)
@@ -955,6 +1089,10 @@ type Store interface {
 	ListDueSchedules(ctx context.Context, now time.Time) ([]Schedule, error)
 	UpdateScheduleAfterRun(ctx context.Context, id string, nextRun time.Time, enabled bool) error
 	CancelSchedule(ctx context.Context, id, botID string) error
+	// CancelSchedulesByBot cancels every enabled schedule owned by botID and
+	// returns the cancelled schedules for reporting (prompts redacted when the
+	// Pod is locked).
+	CancelSchedulesByBot(ctx context.Context, botID string) ([]Schedule, error)
 
 	// Skill Sources & Cache
 	CreateSkillSource(ctx context.Context, src SkillSource) (SkillSource, error)

@@ -284,6 +284,67 @@ func reverse(msgs []model.Message) {
 	}
 }
 
+// SearchBotHistory returns a bot's messages within an optional seq range
+// (startSeq/endSeq inclusive; <= 0 means unbounded), ordered ascending and
+// bounded by limit. When query is non-empty, results are further filtered by a
+// case-insensitive substring match against content or reasoning. Encrypted Pods
+// are decrypted in Go; a locked Pod returns model.ErrPodLocked.
+func (s *SQLiteStore) SearchBotHistory(ctx context.Context, botID string, startSeq, endSeq int64, limit int, query string) ([]model.Message, error) {
+	if limit <= 0 {
+		return []model.Message{}, nil
+	}
+	podID, encrypted, err := s.botPodEncryption(ctx, botID)
+	if err != nil {
+		if err == ErrNotFound {
+			return []model.Message{}, nil
+		}
+		return nil, err
+	}
+	_, dek, err := s.resolveDEK(podID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	defer vault.ZeroBytes(dek)
+
+	q := messageSelect + ` WHERE m.bot_id = ?`
+	args := []any{botID}
+	if startSeq > 0 {
+		q += ` AND m.seq >= ?`
+		args = append(args, startSeq)
+	}
+	if endSeq > 0 {
+		q += ` AND m.seq <= ?`
+		args = append(args, endSeq)
+	}
+	q += ` ORDER BY m.seq ASC`
+	// Only the no-query path can be capped in SQL; a text query must scan the
+	// whole seq range first so a match past the first `limit` rows is found,
+	// then filter-then-cap in Go (mirroring SearchMessagesFTS).
+	if strings.TrimSpace(query) == "" {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
+
+	msgs, err := s.queryMessages(ctx, dek, podID, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	needle := strings.ToLower(strings.TrimSpace(query))
+	if needle == "" {
+		return msgs, nil
+	}
+	out := []model.Message{}
+	for _, m := range msgs {
+		if strings.Contains(strings.ToLower(m.Content), needle) || strings.Contains(strings.ToLower(m.ReasoningContent), needle) {
+			out = append(out, m)
+			if len(out) == limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
 // sanitizeFTS5Query turns free-form user input into a whitespace-separated
 // list of double-quoted phrase tokens, so punctuation and FTS5 operators are
 // matched literally rather than parsed as query syntax.

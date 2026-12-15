@@ -358,13 +358,44 @@ function activePodBots(pod) {
 function archivedPodBots(pod) {
   return (pod && Array.isArray(pod.bots) ? pod.bots : []).filter((b) => Boolean(b.archived));
 }
+
+// ---- Tasks (kind === "task") are nested under their parent's `tasks[]`. ----
+
+function isTaskBot(b) {
+  return Boolean(b && b.kind === "task");
+}
+function nestedTasks(bot) {
+  return bot && Array.isArray(bot.tasks) ? bot.tasks : [];
+}
+function openTasksOf(bot) {
+  return nestedTasks(bot).filter((t) => t.task_status !== "closed");
+}
+function closedTasksOf(bot) {
+  return nestedTasks(bot).filter((t) => t.task_status === "closed");
+}
+function taskTitle(t) {
+  const s = String((t && t.task_title) || "").trim();
+  if (s) return s;
+  return "Task #" + (t && t.task_seq ? t.task_seq : "");
+}
+// Human label for any bot or task: task title (falling back to Task #<seq>) for
+// tasks, display name (falling back to the internal name) for real bots.
+function botLabel(b) {
+  if (!b) return "";
+  if (isTaskBot(b)) return taskTitle(b);
+  return b.display_name || b.name || "";
+}
+
 function selectedBot() {
   if (!state.selectedBotId) return null;
-  for (const pod of state.pods) {
-    const b = (pod.bots || []).find((x) => x.id === state.selectedBotId && !x.archived);
-    if (b) return b;
+  const b = findBot(state.selectedBotId);
+  if (!b || b.archived) return null;
+  // A task is selectable only while its parent is active (not archived).
+  if (isTaskBot(b)) {
+    const parent = findParentBot(b.id);
+    if (!parent || parent.archived) return null;
   }
-  return null;
+  return b;
 }
 function selectedPod() {
   const bot = selectedBot();
@@ -375,16 +406,34 @@ function selectedPod() {
   }
   return null;
 }
+// Unified lookup across real bots AND their nested tasks. Safe for drag-reorder,
+// pod-bot management and bot-pickers because those paths filter on `isTaskBot`.
 function findBot(id) {
+  if (!id) return null;
   for (const p of state.pods) {
-    const b = (p.bots || []).find((x) => x.id === id);
+    for (const b of p.bots || []) {
+      if (b.id === id) return b;
+      const t = nestedTasks(b).find((x) => x.id === id);
+      if (t) return t;
+    }
+  }
+  return null;
+}
+function findParentBot(taskId) {
+  const t = findBot(taskId);
+  if (!t || !isTaskBot(t)) return null;
+  for (const p of state.pods) {
+    const b = (p.bots || []).find((x) => x.id === t.parent_bot_id);
     if (b) return b;
   }
   return null;
 }
 function findPodForBot(botId) {
   for (const p of state.pods) {
-    if ((p.bots || []).some((x) => x.id === botId)) return p;
+    for (const b of p.bots || []) {
+      if (b.id === botId) return p;
+      if (nestedTasks(b).some((x) => x.id === botId)) return p;
+    }
   }
   return null;
 }
@@ -1453,14 +1502,28 @@ function renderHeader() {
   const imgGenOn = Boolean(me && me.image_gen_enabled);
   const imgGenModel = (me && me.image_gen_model) || "gpt-image-1";
   const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nImage Gen: ${imgGenOn ? imgGenModel : "not configured"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
+  const taskMenuBtn = bot && isTaskBot(bot)
+    ? `<button type="button" class="icon-btn header-bot-menu" data-action="task-menu" data-task-id="${escAttr(bot.id)}" title="Task menu" aria-label="Task menu" aria-haspopup="menu" aria-expanded="false">⋯</button>`
+    : "";
   const titleHtml =
     bot && pod
-      ? `
+      ? isTaskBot(bot)
+        ? `
+    <div class="header-bot-title task">
+      <button type="button" class="header-breadcrumb-parent" data-action="select-bot" data-bot-id="${escAttr(bot.parent_bot_id || "")}" title="${escAttr("Open parent bot")}">${esc(botLabel(findParentBot(bot.id)) || bot.parent_bot_id || "Parent")}</button>
+      <span class="header-title-sep" aria-hidden="true">›</span>
+      <span class="header-bot-name">${esc(taskTitle(bot))}</span>
+      ${taskStatusPillHTML(bot)}
+      ${collapsed ? taskMenuBtn : ""}
+      ${bot.task_description ? `<span class="header-bot-desc">${esc(bot.task_description)}</span>` : ""}
+    </div>
+    ${locked ? "" : renderStatePill(botState, bot)}`
+        : `
     <div class="header-bot-title">
       <span class="header-pod-name">${esc(pod.display_name || pod.slug)}</span>
       <span class="header-title-sep" aria-hidden="true">/</span>
       <span class="header-bot-name">${esc(bot.display_name || bot.name)}</span>
-      ${collapsed ? `<button type="button" class="icon-btn header-bot-settings" data-action="bot-settings" data-bot-id="${escAttr(bot.id)}" title="${escAttr(`Bot settings (${bot.display_name || bot.name})`)}" aria-label="${escAttr(`Bot settings (${bot.display_name || bot.name})`)}">⚙</button>` : ""}
+      ${collapsed ? `<button type="button" class="icon-btn header-bot-menu" data-action="bot-menu" data-bot-id="${escAttr(bot.id)}" title="${escAttr(`Bot menu (${botLabel(bot)})`)}" aria-label="${escAttr(`Bot menu (${botLabel(bot)})`)}" aria-haspopup="menu" aria-expanded="false">⋯</button>` : ""}
       ${bot.description ? `<span class="header-bot-desc">${esc(bot.description)}</span>` : ""}
     </div>
     ${locked ? "" : renderStatePill(botState, bot)}`
@@ -1471,9 +1534,16 @@ function renderHeader() {
       <span class="header-bot-desc">${POD_LOCKED_EMOJI} Locked</span>
     </div>`
         : "";
+  const taskCloseReopenBtn =
+    bot && isTaskBot(bot) && !locked
+      ? bot.task_status === "closed"
+        ? `<button type="button" class="btn small ghost" data-action="task-reopen" data-task-id="${escAttr(bot.id)}">↻ Reopen</button>`
+        : `<button type="button" class="btn small" data-action="task-close" data-task-id="${escAttr(bot.id)}">✓ Close</button>`
+      : "";
   const threadActionItems =
     bot && pod
       ? [
+          taskCloseReopenBtn,
           !isNarrowWorkspace() && state.workspaceView === "hidden" ? renderWsViewPill() : "",
           isNarrowWorkspace() ? renderPaneSwitcher() : "",
           !locked && botActive ? `<button type="button" class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : "",
@@ -1491,7 +1561,7 @@ function renderHeader() {
       <span class="header-error-label">${errCount === 1 ? "error" : "errors"}</span>
     </button>`
       : "";
-  const activeSchedCount = allBots().reduce((sum, x) => sum + (Number(x.active_schedule_count) || 0), 0);
+  const activeSchedCount = allThreads().reduce((sum, x) => sum + (Number(x.active_schedule_count) || 0), 0);
   const schedulesBadgeHtml =
     activeSchedCount >= 1
       ? `
@@ -2071,8 +2141,56 @@ function renderBotRow(bot) {
       <span class="bot-row-spacer"></span>
       ${activity ? `<span class="bot-activity">${esc(activity)}</span>` : ""}
       ${ttsBtn}
-      <button type="button" class="icon-btn bot-row-settings" data-action="bot-settings" data-bot-id="${escAttr(bot.id)}" title="Bot settings" aria-label="Bot settings">⚙</button>
+      <button type="button" class="icon-btn bot-row-ellipsis" data-action="bot-menu" data-bot-id="${escAttr(bot.id)}" title="Bot menu" aria-label="Bot menu" aria-haspopup="menu" aria-expanded="false">⋯</button>
     </div>`;
+}
+
+function renderTaskRow(task) {
+  const st = botStateOf(task);
+  const s = st.state || "sleeping";
+  const selected = state.selectedBotId === task.id;
+  const pod = findPodForBot(task.id);
+  const locked = Boolean(pod && isPodLocked(pod));
+  const closed = task.task_status === "closed";
+  const unread = locked ? 0 : state.unreadCountByBot.get(task.id) || 0;
+  const unreadBadge =
+    unread > 0
+      ? `<span class="bot-unread-badge" title="${unread} unread ${unread === 1 ? "message" : "messages"}">${unread > 99 ? "99+" : unread}</span>`
+      : "";
+  const thinking = s === "thinking" || s === "running_tool" || s === "compacting";
+  const activity = s === "sleeping" ? "" : st.current_activity || activityLabel(s);
+  return `
+    <div class="task-row ${selected ? "selected" : ""} ${closed ? "closed" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(task.id)}">
+      <span class="task-status-dot ${s}" ${activity ? `title="${escAttr(activity)}"` : ""}></span>
+      <span class="task-title">${esc(taskTitle(task))}</span>
+      ${closed ? taskStatusPillHTML(task) : thinking ? `<span class="task-thinking" aria-hidden="true">…</span>` : ""}
+      ${unreadBadge}
+      <span class="bot-row-spacer"></span>
+      <button type="button" class="icon-btn task-row-ellipsis" data-action="task-menu" data-task-id="${escAttr(task.id)}" title="Task menu" aria-label="Task menu" aria-haspopup="menu" aria-expanded="false">⋯</button>
+    </div>`;
+}
+
+function closedTasksKey(botId) {
+  return "ratchet.closedTasks." + botId;
+}
+
+function renderClosedTasksToggle(bot) {
+  const closed = closedTasksOf(bot);
+  if (!closed.length) return "";
+  const isOpen = storageGet(closedTasksKey(bot.id)) === "1";
+  return `
+    <button type="button" class="closed-tasks-toggle ${isOpen ? "open" : ""}" data-action="toggle-closed-tasks" data-bot-id="${escAttr(bot.id)}" aria-expanded="${isOpen ? "true" : "false"}">
+      <span class="closed-tasks-caret" aria-hidden="true">${isOpen ? "▾" : "▸"}</span>
+      <span>${closed.length} closed task${closed.length === 1 ? "" : "s"}</span>
+    </button>
+    ${isOpen ? `<div class="closed-tasks-list">${closed.map(renderTaskRow).join("")}</div>` : ""}`;
+}
+
+function renderBotWithTasks(bot) {
+  const open = openTasksOf(bot);
+  const closed = closedTasksOf(bot);
+  if (!open.length && !closed.length) return renderBotRow(bot);
+  return renderBotRow(bot) + open.map(renderTaskRow).join("") + renderClosedTasksToggle(bot);
 }
 
 function renderPodSection(pod) {
@@ -2081,11 +2199,11 @@ function renderPodSection(pod) {
   const vm = pod.vm_status || {};
   const priv = pod.privileged ? `<span class="pill privileged">Privileged</span>` : "";
   const restart = pod.privileged_restart_required ? `<span class="pill restart">Restart required</span>` : "";
-  const bots = locked ? "" : activePodBots(pod).map(renderBotRow).join("");
+  const bots = locked ? "" : activePodBots(pod).map(renderBotWithTasks).join("");
   const isSelectedLocked = locked && !selectedBot() && state.selectedLockedPodId === pod.id;
   let podUnread = 0;
   if (!locked) {
-    for (const b of activePodBots(pod)) podUnread += state.unreadCountByBot.get(b.id) || 0;
+    for (const b of podThreads(pod)) podUnread += state.unreadCountByBot.get(b.id) || 0;
   }
   const podUnreadBadge =
     !open && podUnread > 0
@@ -2124,8 +2242,284 @@ function renderSidebar() {
   if (window.avatarTV && window.avatarTV.paintThumbnails) window.avatarTV.paintThumbnails();
 }
 
+// Real bots only. Drag-reorder, pod-bot management and bot-pickers must use
+// this (NOT allThreads) so tasks are never treated as top-level bots.
 function allBots() {
   return state.pods.flatMap((p) => activePodBots(p));
+}
+// Every thread (real bots + nested open/closed tasks) in a stable sidebar order,
+// used by unified lookups, channel numbering and unread aggregation.
+function allThreads() {
+  const out = [];
+  for (const p of state.pods) {
+    for (const b of activePodBots(p)) {
+      out.push(b);
+      const tasks = nestedTasks(b).slice().sort((a, b) => (a.task_seq || 0) - (b.task_seq || 0));
+      for (const t of tasks) out.push(t);
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 3c. Portal-rendered context menu (never clipped by sidebar overflow)
+// ---------------------------------------------------------------------------
+
+let contextMenu = null; // { el, trigger, returnFocus }
+
+function contextMenuKeydown(e) {
+  const menu = contextMenu && contextMenu.el;
+  if (!menu) return;
+  const items = [...menu.querySelectorAll(".context-menu-item:not(:disabled)")];
+  if (!items.length) return;
+  const idx = items.indexOf(document.activeElement);
+  if (e.key === "Escape") {
+    e.preventDefault();
+    closeContextMenu();
+  } else if (e.key === "ArrowDown") {
+    e.preventDefault();
+    items[(idx + 1) % items.length].focus({ preventScroll: true });
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    items[(idx - 1 + items.length) % items.length].focus({ preventScroll: true });
+  } else if (e.key === "Tab") {
+    closeContextMenu();
+  }
+}
+
+function contextMenuScroll() {
+  closeContextMenu();
+}
+
+function closeContextMenu() {
+  if (!contextMenu) return;
+  const { el, trigger, returnFocus } = contextMenu;
+  contextMenu = null;
+  el.remove();
+  document.removeEventListener("keydown", contextMenuKeydown);
+  document.removeEventListener("scroll", contextMenuScroll, true);
+  window.removeEventListener("resize", contextMenuScroll);
+  trigger.classList.remove("is-open");
+  trigger.setAttribute("aria-expanded", "false");
+  if (returnFocus && typeof returnFocus.focus === "function") {
+    try {
+      returnFocus.focus({ preventScroll: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function openContextMenu(trigger, itemsHTML) {
+  if (contextMenu && contextMenu.trigger === trigger) {
+    closeContextMenu();
+    return;
+  }
+  closeContextMenu();
+  const menu = document.createElement("div");
+  menu.className = "context-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = itemsHTML;
+  document.body.appendChild(menu);
+  contextMenu = { el: menu, trigger, returnFocus: document.activeElement };
+  // Position via getBoundingClientRect with viewport edge clamping. `visibility`
+  // is briefly hidden so offsetWidth/Height are measured before paint.
+  const r = trigger.getBoundingClientRect();
+  menu.style.visibility = "hidden";
+  const mw = menu.offsetWidth;
+  const mh = menu.offsetHeight;
+  const pad = 8;
+  const vw = window.innerWidth || document.documentElement.clientWidth;
+  const vh = window.innerHeight || document.documentElement.clientHeight;
+  let left = r.left;
+  let top = r.bottom + 4;
+  if (left + mw > vw - pad) left = Math.max(pad, vw - mw - pad);
+  if (top + mh > vh - pad) top = Math.max(pad, r.top - mh - 4);
+  if (top + mh > vh - pad) top = Math.max(pad, vh - mh - pad);
+  menu.style.left = Math.round(Math.max(pad, left)) + "px";
+  menu.style.top = Math.round(Math.max(pad, top)) + "px";
+  menu.style.visibility = "";
+  trigger.classList.add("is-open");
+  trigger.setAttribute("aria-expanded", "true");
+  menu.addEventListener("click", () => {
+    // Run the delegated data-action first (same click bubble), then close.
+    setTimeout(closeContextMenu, 0);
+  });
+  document.addEventListener("keydown", contextMenuKeydown);
+  document.addEventListener("scroll", contextMenuScroll, true);
+  window.addEventListener("resize", contextMenuScroll);
+  const first = menu.querySelector(".context-menu-item:not(:disabled)");
+  if (first) first.focus({ preventScroll: true });
+}
+
+function contextMenuItemHTML(label, action, attrs = {}) {
+  const icon = attrs.icon ? `<span class="mi-icon" aria-hidden="true">${attrs.icon}</span>` : "";
+  const extra = attrs.extra || "";
+  return `<button type="button" class="context-menu-item ${attrs.danger ? "danger" : ""}" role="menuitem" data-action="${escAttr(action)}" ${extra} ${attrs.disabled ? "disabled" : ""}>${icon}<span>${esc(label)}</span></button>`;
+}
+
+// ---------------------------------------------------------------------------
+// 3d. Task actions (create / close / reopen / rename / delete)
+// ---------------------------------------------------------------------------
+
+async function createTaskForBot(botId, { title, description, prompt }) {
+  const task = await api(`/api/bots/${encodeURIComponent(botId)}/tasks`, {
+    method: "POST",
+    body: { title, description, prompt },
+  });
+  return task;
+}
+
+async function closeTaskById(taskId) {
+  return await api(`/api/bots/${encodeURIComponent(taskId)}/close`, { method: "POST" });
+}
+
+async function reopenTaskById(taskId) {
+  return await api(`/api/bots/${encodeURIComponent(taskId)}/reopen`, { method: "POST" });
+}
+
+async function renameTaskById(taskId, title) {
+  return await api(`/api/bots/${encodeURIComponent(taskId)}`, {
+    method: "PUT",
+    body: { task_title: title },
+  });
+}
+
+async function deleteTaskById(taskId) {
+  await api(`/api/bots/${encodeURIComponent(taskId)}`, { method: "DELETE" });
+}
+
+function openNewTaskModal(bot) {
+  if (!bot || isTaskBot(bot)) return;
+  openModal(`New Task · ${esc(botLabel(bot))}`, `
+    <form data-form="task-create" data-bot-id="${escAttr(bot.id)}">
+      ${field("Title (optional)", `<input type="text" name="title" placeholder="e.g. Investigate CI flake" autocomplete="off">`)}
+      ${field("Description / initial prompt", `<textarea name="description" rows="3" placeholder="What should this task do?" style="resize:vertical; min-height:64px"></textarea>`, "The task starts with this as its first work prompt.")}
+      <div class="modal-foot"><button type="submit" class="btn primary">Create Task</button></div>
+    </form>`, {
+    onMount: (root) => {
+      const inp = root.querySelector('input[name="title"]');
+      if (inp) setTimeout(() => inp.focus(), 0);
+    },
+  });
+}
+
+function openRenameTaskModal(task) {
+  if (!task || !isTaskBot(task)) return;
+  openModal("Rename Task", `
+    <form data-form="task-rename" data-task-id="${escAttr(task.id)}">
+      ${field("Title", `<input type="text" name="title" value="${escAttr(task.task_title || "")}" autocomplete="off">`)}
+      <div class="modal-foot"><button type="submit" class="btn primary">Save</button></div>
+    </form>`, {
+    onMount: (root) => {
+      const inp = root.querySelector('input[name="title"]');
+      if (inp) {
+        setTimeout(() => inp.focus(), 0);
+        inp.select();
+      }
+    },
+  });
+}
+
+async function saveNewTask(form) {
+  const botId = form.dataset.botId;
+  const fd = new FormData(form);
+  const title = String(fd.get("title") || "").trim();
+  const description = String(fd.get("description") || "").trim();
+  const prompt = description;
+  if (!description) {
+    toast("Enter a description or initial prompt", "warn");
+    return;
+  }
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+  try {
+    const task = await createTaskForBot(botId, { title, description, prompt });
+    toast("Task created", "ok");
+    closeModal();
+    if (task && task.id) selectBot(task.id);
+  } catch (e) {
+    toast(e.message, "error");
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function saveRenameTask(form) {
+  const taskId = form.dataset.taskId;
+  const title = String(new FormData(form).get("title") || "").trim();
+  if (!title) {
+    toast("Title cannot be empty", "warn");
+    return;
+  }
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
+  try {
+    await renameTaskById(taskId, title);
+    toast("Task renamed", "ok");
+    closeModal();
+  } catch (e) {
+    toast(e.message, "error");
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function taskCloseAction(taskId) {
+  try {
+    await closeTaskById(taskId);
+    toast("Task closed", "ok");
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function taskReopenAction(taskId) {
+  try {
+    await reopenTaskById(taskId);
+    toast("Task reopened", "ok");
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function taskDeleteAction(taskId) {
+  const task = findBot(taskId);
+  const label = isTaskBot(task) ? taskTitle(task) : "this task";
+  if (!confirm(`Permanently delete closed task "${label}" and its chat history? This cannot be undone.`)) return;
+  try {
+    await deleteTaskById(taskId);
+    toast("Task deleted", "ok");
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+function openBotMenu(trigger) {
+  const bot = findBot(trigger.dataset.botId);
+  if (!bot) return;
+  const items = [
+    contextMenuItemHTML("New Task", "new-task", { icon: "＋", extra: `data-bot-id="${escAttr(bot.id)}"`, disabled: Boolean(bot.archived) }),
+    contextMenuItemHTML("Settings", "bot-settings", { icon: "⚙", extra: `data-bot-id="${escAttr(bot.id)}"` }),
+    bot.archived
+      ? contextMenuItemHTML("Unarchive", "bot-menu-unarchive", { icon: "↩", extra: `data-bot-id="${escAttr(bot.id)}"` })
+      : contextMenuItemHTML("Archive", "bot-menu-archive", { icon: "🗄", extra: `data-bot-id="${escAttr(bot.id)}"` }),
+  ].join("");
+  openContextMenu(trigger, items);
+}
+
+function openTaskMenu(trigger) {
+  const task = findBot(trigger.dataset.taskId);
+  if (!task || !isTaskBot(task)) return;
+  const parent = findParentBot(task.id);
+  const isClosed = task.task_status === "closed";
+  const items = [
+    contextMenuItemHTML("Rename", "task-rename", { icon: "✎", extra: `data-task-id="${escAttr(task.id)}"` }),
+    isClosed
+      ? contextMenuItemHTML("Reopen", "task-reopen", { icon: "↻", extra: `data-task-id="${escAttr(task.id)}"` })
+      : contextMenuItemHTML("Close", "task-close", { icon: "✓", extra: `data-task-id="${escAttr(task.id)}"` }),
+    contextMenuItemHTML("Parent Settings", "parent-settings", { icon: "⚙", extra: `data-bot-id="${escAttr(parent ? parent.id : "")}"`, disabled: !parent }),
+    isClosed ? contextMenuItemHTML("Delete", "task-delete", { icon: "🗑", danger: true, extra: `data-task-id="${escAttr(task.id)}"` }) : "",
+  ].join("");
+  openContextMenu(trigger, items);
 }
 
 // This browser has tried a bot's own avatar shader: tell the server how it
@@ -2158,7 +2552,7 @@ function reportAvatarShader(result) {
 // Clear any selection, unread, speech, or stream state for a bot that was
 // archived or permanently deleted. Picks a sane active-bot replacement when the
 // affected bot was the one being viewed.
-function deselectArchivedOrRemovedBot(botId, preferredPodId) {
+function deselectArchivedOrRemovedBot(botId, preferredPodId, replacementId) {
   cancelBotSpeech(botId);
   state.streams.delete(botId);
   state.unreadCountByBot.delete(botId);
@@ -2166,7 +2560,12 @@ function deselectArchivedOrRemovedBot(botId, preferredPodId) {
   syncUnreadDocumentTitle();
   if (state.selectedBotId !== botId) return;
   const preferredPod = preferredPodId ? state.pods.find((p) => p.id === preferredPodId) : null;
-  const pick = (preferredPod && activePodBots(preferredPod)[0]) || allBots()[0] || null;
+  // A deleted task switches cleanly to its parent; everything else picks the
+  // first real bot in the preferred pod (or anywhere).
+  let pick = replacementId ? findBot(replacementId) : null;
+  if (!pick || (isTaskBot(pick) && (!findParentBot(pick.id) || findParentBot(pick.id).archived))) {
+    pick = (preferredPod && activePodBots(preferredPod)[0]) || allBots()[0] || null;
+  }
   state.selectedBotId = pick ? pick.id : null;
   state.mountedBotId = null;
   persistSelectedBot();
@@ -2174,6 +2573,16 @@ function deselectArchivedOrRemovedBot(botId, preferredPodId) {
   renderHeader();
   renderMain();
   if (pick && !getThread(pick.id).loaded) loadThread(pick.id, { scroll: "bottom" });
+}
+
+// When a real bot is archived, a child task of it can no longer be shown (the
+// task follows parent archive). If one is currently selected, switch away
+// cleanly so an orphaned task thread is never left mounted.
+function deselectChildTaskIfParentArchived(parentBotId, podId) {
+  if (!state.selectedBotId || !parentBotId) return;
+  const sel = findBot(state.selectedBotId);
+  if (!sel || !isTaskBot(sel) || sel.parent_bot_id !== parentBotId) return;
+  deselectArchivedOrRemovedBot(sel.id, podId);
 }
 
 let avatarTvPopped = false;
@@ -2190,7 +2599,7 @@ function clearAvatarTvPopTimer() {
 function syncAvatarTVMeta() {
   const tv = window.avatarTV;
   if (!tv) return;
-  const all = allBots();
+  const all = allThreads();
   const sel = selectedBot();
   const selPod = sel ? findPodForBot(sel.id) : null;
   const lockedSel = Boolean(selPod && isPodLocked(selPod));
@@ -2216,7 +2625,7 @@ function syncAvatarTVMeta() {
         channelNum = ch.channelNum;
         headId = normalizeAvatarHead((bot && bot.avatar_head) || sp.headId);
         avatarConfig = (bot && bot.avatar_config) || sp.avatarConfig || "";
-        label = bot.display_name || bot.name || sp.botName;
+        label = botLabel(bot) || sp.botName;
         botId = bot.id;
         podId = bot.pod_id;
       } else {
@@ -2230,14 +2639,14 @@ function syncAvatarTVMeta() {
     avatarConfig = state.previewAvatarConfig || "";
     const modalNameInput = document.querySelector('#modal-root form[data-form="bot"] input[name="display_name"], #modal-root form[data-form="bot"] input[name="name"]');
     const draftName = modalNameInput ? String(modalNameInput.value || "").trim() : "";
-    label = draftName || (sel && !lockedSel && (sel.display_name || sel.name)) || "Preview";
+    label = draftName || (sel && !lockedSel && botLabel(sel)) || "Preview";
     isPreview = true;
   } else if (sel && !lockedSel) {
     const ch = resolveBotChannel(sel, all);
     channelNum = ch.channelNum;
     headId = normalizeAvatarHead(sel.avatar_head);
     avatarConfig = sel.avatar_config || "";
-    label = sel.display_name || sel.name;
+    label = botLabel(sel);
     botId = sel.id;
     podId = sel.pod_id;
   }
@@ -2396,11 +2805,20 @@ function maxSeqInLoadedThread(botId) {
   return max;
 }
 
+function podThreads(pod) {
+  const out = [];
+  for (const b of activePodBots(pod)) {
+    out.push(b);
+    for (const t of nestedTasks(b)) out.push(t);
+  }
+  return out;
+}
+
 function syncUnreadDocumentTitle() {
   let total = 0;
   for (const p of state.pods) {
     if (isPodLocked(p)) continue;
-    for (const b of activePodBots(p)) total += state.unreadCountByBot.get(b.id) || 0;
+    for (const b of podThreads(p)) total += state.unreadCountByBot.get(b.id) || 0;
   }
   document.title = total > 0 ? `(${total}) Ratchet` : "Ratchet";
 }
@@ -2435,7 +2853,7 @@ function rememberCountedUnread(key) {
 function reconcileUnread() {
   for (const pod of state.pods) {
     if (isPodLocked(pod)) continue;
-    for (const bot of activePodBots(pod)) {
+    for (const bot of podThreads(pod)) {
       const latest = Number(bot.latest_reply_seq) || 0;
       if (!state.lastReadSeqByBot.has(bot.id)) {
         // First time this browser has ever seen this bot: baseline to `latest`
@@ -2466,6 +2884,11 @@ function forgetPodUnread(pod) {
     state.lastReadSeqByBot.delete(b.id);
     state.unreadCountByBot.delete(b.id);
     cancelBotSpeech(b.id);
+    for (const t of nestedTasks(b)) {
+      state.lastReadSeqByBot.delete(t.id);
+      state.unreadCountByBot.delete(t.id);
+      cancelBotSpeech(t.id);
+    }
   }
   persistLastReadSeqByBot();
   persistUnreadCountByBot();
@@ -4720,11 +5143,109 @@ function renderEventMessage(m, pod) {
     </div>`;
 }
 
+// --- task_event structured meta cards ---------------------------------------
+
+const TASK_ACTION_META = {
+  started: { label: "Started", cls: "started", icon: "▶" },
+  completed: { label: "Completed", cls: "completed", icon: "✓" },
+  closed: { label: "Closed", cls: "closed", icon: "■" },
+  reopened: { label: "Reopened", cls: "reopened", icon: "↻" },
+  titled: { label: "Renamed", cls: "titled", icon: "✎" },
+};
+
+function parseTaskEventPayload(m) {
+  try {
+    const p = JSON.parse(String(m && m.content) || "{}");
+    if (p && typeof p === "object") return p;
+  } catch {
+    /* not JSON: treat as empty */
+  }
+  return {};
+}
+
+// Plain-text (no Markdown) rendering for compact meta cards: escape then keep
+// newlines so long summaries stay legible without invoking the Markdown engine.
+function renderCompactText(s) {
+  return esc(String(s ?? "")).replace(/\n/g, "<br>");
+}
+
+function renderTaskEventMetaRows(p) {
+  const rows = [];
+  if (Array.isArray(p.cancelled_timers) && p.cancelled_timers.length) {
+    rows.push(`<div class="task-event-meta"><span class="task-event-meta-label">Cancelled timers</span>${esc(p.cancelled_timers.join(", "))}</div>`);
+  }
+  if (Array.isArray(p.handed_over_procs) && p.handed_over_procs.length) {
+    rows.push(`<div class="task-event-meta"><span class="task-event-meta-label">Handed-over procs</span>${esc(p.handed_over_procs.join(", "))}</div>`);
+  }
+  return rows.join("");
+}
+
+function renderTaskEventCard(m, pod, ctx = {}) {
+  const p = parseTaskEventPayload(m);
+  const action = String(p.action || "");
+  const meta = TASK_ACTION_META[action] || { label: action || "Updated", cls: "updated", icon: "•" };
+  const taskId = p.task_id || "";
+  const task = taskId ? findBot(taskId) : null;
+  const deleted = Boolean(taskId) && !task;
+  const title = (task && taskTitle(task)) || p.task_title || taskId;
+  const when = fmtShortWhen(m.created_at);
+  const badge = `<span class="task-event-badge ${meta.cls}"><span aria-hidden="true">${meta.icon}</span> ${esc(meta.label)}</span>`;
+  const titleHtml = `<span class="task-event-title">${esc(title)}</span>${deleted ? `<span class="task-event-deleted">(deleted)</span>` : ""}`;
+  let details = "";
+  if (p.summary) details += `<div class="task-event-summary">${renderCompactText(p.summary)}</div>`;
+  if (p.facts) details += `<div class="task-event-facts"><span class="task-event-facts-label">Facts</span>${renderCompactText(p.facts)}</div>`;
+  details += renderTaskEventMetaRows(p);
+  const whenHtml = when ? `<span class="task-event-when" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : "";
+  if (deleted) {
+    return `
+    <div class="msg task-event-card ${meta.cls} is-deleted" id="msg-${m.seq}">
+      <div class="task-event-head">${badge}${titleHtml}${whenHtml}</div>
+      ${details}
+    </div>`;
+  }
+  return `
+    <div class="msg task-event-card ${meta.cls}" id="msg-${m.seq}" data-action="select-bot" data-bot-id="${escAttr(taskId)}" role="button" tabindex="0" title="${escAttr("Open task")}">
+      <div class="task-event-head">${badge}${titleHtml}${whenHtml}</div>
+      ${details}
+    </div>`;
+}
+
+// Bottom-of-thread summary card for a closed/completed task's OWN thread, so a
+// `complete_task` that ends on a tool result still shows a clean summary with a
+// Reopen button (there is no final assistant bubble for it).
+function renderTaskBottomSummaryCard(bot, thread) {
+  if (!bot || !isTaskBot(bot) || bot.task_status !== "closed") return "";
+  let payload = null;
+  const evMsgs = (thread.messages || []).filter((m) => m.event_type === "task_event");
+  for (let i = evMsgs.length - 1; i >= 0; i--) {
+    const p = parseTaskEventPayload(evMsgs[i]);
+    if (p.action === "completed" || p.action === "closed") {
+      payload = p;
+      break;
+    }
+  }
+  const result = String(bot.task_result || "").trim();
+  if (!payload && !result) return "";
+  const completed = Boolean(payload && payload.action === "completed");
+  const badgeCls = completed ? "completed" : "closed";
+  const badgeLabel = completed ? "✓ Completed" : "■ Closed";
+  const summary = (payload && payload.summary) || result;
+  let html = `<div class="task-completion-card">`;
+  html += `<div class="task-completion-head"><span class="task-event-badge ${badgeCls}">${badgeLabel}</span><span class="task-completion-title">${esc(taskTitle(bot))}</span></div>`;
+  if (summary) html += `<div class="task-completion-summary">${renderCompactText(summary)}</div>`;
+  if (payload && payload.facts) html += `<div class="task-event-facts"><span class="task-event-facts-label">Facts</span>${renderCompactText(payload.facts)}</div>`;
+  html += renderTaskEventMetaRows(payload || {});
+  html += `<div class="task-completion-actions"><button type="button" class="btn small" data-action="task-reopen" data-task-id="${escAttr(bot.id)}">↻ Reopen</button></div>`;
+  html += `</div>`;
+  return html;
+}
+
 function renderMessage(m, pod, ctx = {}) {
   if (m.event_type === "secret_prompt") return renderSecretPrompt(m, pod, ctx);
   if (m.event_type === "secret_response") return renderEventMessage(m, pod);
   if (m.event_type === "user_alert") return renderUserAlert(m, pod, ctx);
   if (m.event_type === "alert_dismissed") return "";
+  if (m.event_type === "task_event") return renderTaskEventCard(m, pod, ctx);
   if (m.event_type === "interview_prompt") return renderInterviewPrompt(m, pod, ctx);
   if (m.event_type === "interview_response") return renderInterviewResponse(m, pod);
   if (m.event_type === "bot_message") return renderBotToBotMessage(m, pod);
@@ -5164,7 +5685,8 @@ function renderTimeline(bot, thread, pod) {
         currentActivity: botSt.current_activity || "",
       })
     : "";
-  return `${loadBtn}${loading}<div class="timeline">${body}${stream}</div>`;
+  const bottomCard = renderTaskBottomSummaryCard(bot, thread);
+  return `${loadBtn}${loading}<div class="timeline">${body}${stream}${bottomCard}</div>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -5187,6 +5709,11 @@ function renderStatePill(s, bot) {
   else if (s === "paused_hops") label = "Paused";
   else label = s;
   return `<span class="thread-state-pill ${esc(s)}"><span class="dot"></span>${esc(label)}</span>`;
+}
+
+function taskStatusPillHTML(task) {
+  const open = !task || task.task_status !== "closed";
+  return `<span class="task-status-pill ${open ? "open" : "closed"}">${open ? "Open" : "Closed"}</span>`;
 }
 
 function renderThreadHead(bot, s, isActive) {
@@ -5696,7 +6223,7 @@ function renderMain(opts = {}) {
           mountComposer(bot);
         } else {
           const ta = $("#composer-input");
-          if (ta) ta.placeholder = "Message " + (bot.display_name || bot.name) + "…";
+          if (ta) ta.placeholder = "Message " + botLabel(bot) + "…";
         }
       }
     }
@@ -5800,7 +6327,10 @@ function renderComposer(bot) {
             <button type="button" class="composer-menu-item" data-action="open-file-picker"><span class="mi-icon">📎</span><span>Add File</span></button>
           </div>
         </div>
-        <textarea id="composer-input" rows="1" enterkeyhint="send" placeholder="Message ${esc(bot.display_name || bot.name)}…"></textarea>
+        <div class="composer-input-wrap">
+          <textarea id="composer-input" rows="1" enterkeyhint="send" placeholder="Message ${esc(botLabel(bot))}…"></textarea>
+          <div class="slash-autocomplete" id="slash-autocomplete" role="listbox" aria-label="Slash commands" hidden></div>
+        </div>
         <div class="composer-menu-wrap">
           <button type="button" class="btn composer-icon-btn composer-settings-btn ${settingsActive ? "has-active" : ""}" id="composer-settings-btn" data-action="toggle-input-settings" aria-label="Input settings" title="Input settings" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4h4M10 4h4M2 8h1M11 8h3M2 12h7M13 12h1"/><circle cx="8" cy="4" r="1.7"/><circle cx="10" cy="8" r="1.7"/><circle cx="11" cy="12" r="1.7"/></svg></button>
           <div class="composer-popover right" id="composer-settings-menu" hidden>${renderComposerSettingsMenu(bot)}</div>
@@ -5871,6 +6401,7 @@ function mountComposer(bot) {
   }
   slot.hidden = false;
   slot.innerHTML = renderComposer(bot);
+  hideSlashAutocomplete();
   const ta = $("#composer-input");
   if (ta) {
     ta.value = state.composerDrafts.get(bot.id) || "";
@@ -5896,6 +6427,7 @@ function wireComposer(bot) {
   const sendBtn = $("#send-btn");
   if (ta) {
     ta.addEventListener("keydown", (e) => {
+      if (handleSlashAutocompleteKeydown(e, ta, bot.id)) return;
       if (e.key === "Escape" && voice.state !== "recording") {
         e.preventDefault();
         e.stopPropagation();
@@ -5903,26 +6435,41 @@ function wireComposer(bot) {
         ta.blur();
         return;
       }
-      if (e.key === "Enter" && !e.shiftKey) {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         submitComposer();
       }
     });
-    ta.addEventListener("input", () => {
+    ta.addEventListener("input", (e) => {
       autosize(ta);
       state.composerDrafts.set(bot.id, ta.value);
       persistComposerDrafts();
+      if (!(e && e.isComposing)) updateSlashAutocomplete(ta);
     });
+    ta.addEventListener("compositionend", () => updateSlashAutocomplete(ta));
     ta.addEventListener("focus", () => {
       closeComposerMenus();
       syncComposerMobileState();
       requestAnimationFrame(() => autosize(ta));
+      updateSlashAutocomplete(ta);
     });
     ta.addEventListener("blur", () => {
+      hideSlashAutocomplete();
       syncComposerMobileState();
       requestAnimationFrame(() => autosize(ta));
     });
     ta.addEventListener("paste", (e) => handleComposerPaste(e, bot));
+  }
+  const slashPop = $("#slash-autocomplete");
+  if (slashPop) {
+    slashPop.addEventListener("pointerdown", (e) => {
+      const item = e.target.closest("[data-slash-name]");
+      if (!item) return;
+      // Keep the composer focused so a tap on an item does not blur (and hide)
+      // the popup before the selection can be applied.
+      e.preventDefault();
+      completeSlashCommand(item.dataset.slashName, ta, bot.id);
+    });
   }
   if (sendBtn) sendBtn.addEventListener("click", submitComposer);
   if (fileInput)
@@ -6138,6 +6685,244 @@ function interviewKickoff(topic) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// 6a. Whitelisted slash-command registry, parser, and composer autocomplete
+// ---------------------------------------------------------------------------
+// A "slash command" is matched ONLY when the trimmed composer text begins with
+// "/" followed by an exact whitelisted command name and then either end-of-
+// string or whitespace. Anything else starting with "/" (`/workspace/foo`,
+// `/etc/hosts`, `/unknown`, `/taskfoo`, …) is an ordinary chat message and is
+// passed straight through to the bot unchanged.
+
+const SLASH_COMMANDS = [
+  {
+    name: "task",
+    usage: "/task <description>",
+    description: "Create a task from a prompt (bare /task opens the New Task form)",
+    run: runTaskCommand,
+  },
+  {
+    name: "interview",
+    usage: "/interview <topic>",
+    description: "Ask the bot to interview you before implementing",
+    run: runInterviewCommand,
+  },
+];
+
+const SLASH_CMD_RE = /^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i;
+
+// Parse a composer value into a whitelisted slash command, or null when it is
+// not a command (including arbitrary "/…" text that must pass through as chat).
+function parseSlashCommand(text) {
+  const raw = String(text ?? "");
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const m = trimmed.match(SLASH_CMD_RE);
+  if (!m) return null;
+  const name = (m[1] || "").toLowerCase();
+  const cmd = SLASH_COMMANDS.find((c) => c.name === name);
+  if (!cmd) return null;
+  return { cmd, name, args: (m[2] || "").trim(), raw, trimmed };
+}
+
+// Commands whose names share `prefix`, for the composer autocomplete popup.
+// Only a single leading slash token (no whitespace yet) is ever considered.
+function slashCommandCandidates(value) {
+  const v = String(value ?? "");
+  if (!v.startsWith("/") || /\s/.test(v)) return [];
+  const prefix = v.slice(1).toLowerCase();
+  return SLASH_COMMANDS.filter((c) => c.name.startsWith(prefix));
+}
+
+let slashTaskCreating = false;
+
+async function runTaskCommand(args, ctx) {
+  const { bot, pod, ta, rawText } = ctx;
+  const current = bot || selectedBot();
+  const parent = current && isTaskBot(current) ? findParentBot(current.id) : current;
+
+  if (!parent) {
+    toast("Select a bot to create a task", "warn");
+    return { handled: true };
+  }
+  if (parent.archived) {
+    toast("Parent bot is archived — restore it in Pod Settings → Bots first", "error");
+    return { handled: true };
+  }
+  if (pod && isPodLocked(pod)) {
+    // submitComposer already opens the unlock modal for a locked Pod; keep this
+    // guard so we never fire a guaranteed 423.
+    openUnlockPodModal(pod.id, () => submitComposer());
+    return { handled: true };
+  }
+  // Never let a `/task` silently drop (and orphan) attachments queued for the
+  // current thread. Ask the user to clear them or attach them in the new task.
+  if (getAttachments(bot.id).length > 0) {
+    toast("Remove pending attachments before running /task, or attach them inside the task thread.", "warn");
+    return { handled: true };
+  }
+
+  const clearComposer = () => {
+    ta.value = "";
+    state.composerDrafts.delete(bot.id);
+    persistComposerDrafts();
+    autosize(ta);
+    hideSlashAutocomplete();
+  };
+
+  // Bare "/task" opens the New Task form, same as the sidebar New Task action.
+  if (!args) {
+    clearComposer();
+    openNewTaskModal(parent);
+    return { handled: true };
+  }
+
+  if (slashTaskCreating) {
+    toast("Task creation already in progress…", "warn");
+    return { handled: true };
+  }
+
+  clearComposer();
+  slashTaskCreating = true;
+  try {
+    const task = await createTaskForBot(parent.id, { description: args, prompt: args });
+    toast("Task created", "ok");
+    if (task && task.id) selectBot(task.id);
+  } catch (e) {
+    toast(e.message, "error");
+    if (ta.value === "") {
+      ta.value = rawText;
+      state.composerDrafts.set(bot.id, rawText);
+      persistComposerDrafts();
+      autosize(ta);
+    }
+  } finally {
+    slashTaskCreating = false;
+  }
+  return { handled: true };
+}
+
+async function runInterviewCommand(args, ctx) {
+  // Preserve the existing /interview behavior: rewrite the message into the
+  // interview kickoff prompt and let the normal send path post it.
+  const raw = String((ctx && ctx.rawText) ?? "").trim();
+  return { text: interviewKickoff(args || raw) };
+}
+
+// --- Composer slash-command autocomplete popup ------------------------------
+
+const slashAC = { open: false, items: [], active: 0 };
+
+function renderSlashAutocomplete(items, active) {
+  return items
+    .map(
+      (c, i) => `
+      <button type="button" class="slash-cmd-item ${i === active ? "active" : ""}" role="option" aria-selected="${i === active ? "true" : "false"}" data-slash-name="${escAttr(c.name)}">
+        <span class="sc-line"><span class="sc-cmd">/${esc(c.name)}</span><span class="sc-usage">${esc(c.usage || "")}</span></span>
+        <span class="sc-desc">${esc(c.description || "")}</span>
+      </button>`
+    )
+    .join("");
+}
+
+function updateSlashAutocomplete(ta) {
+  const pop = $("#slash-autocomplete");
+  if (!pop) return;
+  const items = slashCommandCandidates(ta.value);
+  if (!items.length) {
+    hideSlashAutocomplete();
+    return;
+  }
+  if (slashAC.active >= items.length) slashAC.active = 0;
+  slashAC.open = true;
+  slashAC.items = items;
+  pop.innerHTML = renderSlashAutocomplete(items, slashAC.active);
+  pop.hidden = false;
+}
+
+function hideSlashAutocomplete() {
+  slashAC.open = false;
+  slashAC.items = [];
+  slashAC.active = 0;
+  const pop = $("#slash-autocomplete");
+  if (pop) {
+    pop.hidden = true;
+    pop.innerHTML = "";
+  }
+}
+
+function moveSlashSelection(delta) {
+  if (!slashAC.open || !slashAC.items.length) return;
+  const n = slashAC.items.length;
+  slashAC.active = (slashAC.active + delta + n) % n;
+  const pop = $("#slash-autocomplete");
+  if (pop) {
+    pop.innerHTML = renderSlashAutocomplete(slashAC.items, slashAC.active);
+    const activeEl = pop.querySelector(".slash-cmd-item.active");
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }
+}
+
+function completeSlashCommand(name, ta, botId) {
+  if (!name) return;
+  ta.value = "/" + name + " ";
+  hideSlashAutocomplete();
+  state.composerDrafts.set(botId, ta.value);
+  persistComposerDrafts();
+  autosize(ta);
+  ta.focus();
+  try {
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  } catch {
+    /* some input types do not support selection */
+  }
+}
+
+function handleSlashAutocompleteKeydown(e, ta, botId) {
+  if (e.isComposing) return false;
+  if (!slashAC.open) return false;
+  const items = slashCommandCandidates(ta.value);
+  if (!items.length) {
+    hideSlashAutocomplete();
+    return false;
+  }
+  switch (e.key) {
+    case "ArrowDown":
+      e.preventDefault();
+      moveSlashSelection(1);
+      return true;
+    case "ArrowUp":
+      e.preventDefault();
+      moveSlashSelection(-1);
+      return true;
+    case "Tab": {
+      e.preventDefault();
+      completeSlashCommand((items[slashAC.active] || items[0]).name, ta, botId);
+      return true;
+    }
+    case "Enter": {
+      if (e.shiftKey) return false;
+      e.preventDefault();
+      const parsed = parseSlashCommand(ta.value);
+      if (parsed && parsed.args === "") {
+        // Exact "/task" or "/interview" -> execute directly.
+        submitComposer();
+      } else {
+        completeSlashCommand((items[slashAC.active] || items[0]).name, ta, botId);
+      }
+      return true;
+    }
+    case "Escape":
+      e.preventDefault();
+      hideSlashAutocomplete();
+      return true;
+    default:
+      return false;
+  }
+}
+
 function startInterview() {
   const bot = selectedBot();
   if (!bot) return;
@@ -6191,9 +6976,11 @@ async function submitComposer() {
   }
 
   let text = rawText;
-  if (text.trim().startsWith("/interview")) {
-    const topic = text.trim().slice("/interview".length).trim();
-    text = interviewKickoff(topic || text.trim());
+  const slash = parseSlashCommand(rawText);
+  if (slash && typeof slash.cmd.run === "function") {
+    const res = await slash.cmd.run(slash.args, { bot, pod, ta, rawText });
+    if (!res || res.handled) return;
+    if (res.text != null) text = res.text;
   }
 
   const imageAtts = atts.filter((a) => !a || a.kind !== "file");
@@ -6216,6 +7003,7 @@ async function submitComposer() {
   const content = blocks.join("\n\n");
 
   ta.value = "";
+  hideSlashAutocomplete();
   autosize(ta);
   state.composerDrafts.delete(bot.id);
   persistComposerDrafts();
@@ -9069,6 +9857,13 @@ function renderPodBotManageRow(b, podId, { archived = false } = {}) {
   const sub = archived
     ? b.description || ""
     : b.description || shortModel(b.model || (state.me && state.me.default_model) || "");
+  const openTasks = openTasksOf(b).length;
+  const closedTasks = closedTasksOf(b).length;
+  const taskCount = openTasks + closedTasks;
+  const taskInfo =
+    taskCount > 0
+      ? `<div class="pod-bot-manage-sub muted small">${taskCount} task${taskCount === 1 ? "" : "s"}${closedTasks > 0 ? ` · ${closedTasks} closed` : ""}</div>`
+      : "";
   const actions = archived
     ? `<button type="button" class="btn small primary" data-action="set-bot-archived" data-bot-id="${escAttr(b.id)}" data-archived="0">Restore</button>
        <button type="button" class="btn small danger" data-action="delete-archived-bot" data-bot-id="${escAttr(b.id)}">Delete Permanently</button>`
@@ -9079,6 +9874,7 @@ function renderPodBotManageRow(b, podId, { archived = false } = {}) {
     <div class="pod-bot-manage-info">
       <div class="pod-bot-manage-name"><strong>${esc(b.display_name || b.name)}</strong> <span class="muted mono small">@${esc(b.name)}</span>${archived ? ' <span class="pill reaped">Archived</span>' : ""}</div>
       ${sub ? `<div class="pod-bot-manage-sub muted small">${esc(sub)}</div>` : ""}
+      ${taskInfo}
     </div>
     <div class="pod-bot-manage-actions">${actions}</div>
   </div>`;
@@ -10852,7 +11648,8 @@ function renderSchedulesListHtml(botId, scheds) {
       (s) => `
           <div class="list-item">
             <div class="grow">
-              <div class="title">${esc(s.kind)} · <span class="mono">${esc(s.spec)}</span></div>
+              <div class="title">${s.bot_kind === "task" ? `<span class="pill task-schedule-pill">Task #${esc(s.task_seq != null ? s.task_seq : "?")}</span> ` : ""}${esc(s.kind)} · <span class="mono">${esc(s.spec)}</span></div>
+              ${s.task_title ? `<div class="sub">${esc(s.task_title)}</div>` : ""}
               <div class="sub">${esc(s.prompt || "")}</div>
               <div class="sub">next run: ${fmtDate(s.next_run_at)}${s.enabled ? "" : " (disabled)"}</div>
             </div>
@@ -10888,7 +11685,7 @@ async function openSchedules(botId) {
 }
 
 function activeSchedulesBotList(forceBotId) {
-  const bots = allBots().filter((b) => {
+  const bots = allThreads().filter((b) => {
     const pod = findPodForBot(b.id);
     return pod && !isPodLocked(pod) && (Number(b.active_schedule_count) || 0) > 0;
   });
@@ -10934,7 +11731,11 @@ async function openActiveSchedulesModal(forceBotId) {
       for (const b of bots) {
         const pod = findPodForBot(b.id);
         const podName = pod ? pod.display_name || pod.slug : "";
-        const botName = b.display_name || b.name || b.id;
+        let botName = botLabel(b) || b.id;
+        if (isTaskBot(b)) {
+          const par = findParentBot(b.id);
+          botName = (par ? botLabel(par) + " › " : "") + botLabel(b);
+        }
         try {
           const res = await api(`/api/bots/${encodeURIComponent(b.id)}/schedules`);
           const scheds = Array.isArray(res) ? res : res && res.schedules ? res.schedules : [];
@@ -13037,10 +13838,16 @@ async function refreshPods() {
   if (!state.selectedBotId || !selectedBot()) {
     const activeBots = state.pods.flatMap((p) => activePodBots(p));
     // A #/bot/<id> deep link (notification tap) takes precedence over the
-    // persisted selection so repeat taps always land on the intended bot.
+    // persisted selection so repeat taps always land on the intended bot. It
+    // may name a task, so resolve via the unified lookup and then validate.
     const deepLinkId = deepLinkBotIdFromHash();
     const savedId = deepLinkId || storageGet("ratchet.selectedBotId");
-    const savedBot = savedId ? activeBots.find((b) => b.id === savedId) : null;
+    let savedBot = savedId ? findBot(savedId) : null;
+    if (savedBot && savedBot.archived) savedBot = null;
+    if (savedBot && isTaskBot(savedBot)) {
+      const par = findParentBot(savedBot.id);
+      if (!par || par.archived) savedBot = null;
+    }
     const pick =
       savedBot ||
       activeBots.find((b) => {
@@ -13401,7 +14208,7 @@ async function deleteSchedule(id, botId) {
     const b = findBot(botId);
     if (b) b.active_schedule_count = Math.max(0, (Number(b.active_schedule_count) || 0) - 1);
     renderHeader();
-    const totalActive = allBots().reduce((sum, x) => sum + (Number(x.active_schedule_count) || 0), 0);
+    const totalActive = allThreads().reduce((sum, x) => sum + (Number(x.active_schedule_count) || 0), 0);
     if (totalActive <= 0) {
       closeModal();
     } else {
@@ -13502,6 +14309,7 @@ async function setBotArchived(botId, archived, opts = {}) {
   const podId = (updated && updated.pod_id) || bot.pod_id || "";
   if (archived) {
     deselectArchivedOrRemovedBot(botId, podId);
+    deselectChildTaskIfParentArchived(botId, podId);
     toast("Bot archived", "ok");
   } else {
     if (!selectedBot()) selectBot(botId);
@@ -15571,6 +16379,8 @@ async function handleFormSubmit(form) {
   const kind = form.dataset.form;
   if (kind === "pod") return savePod(form);
   if (kind === "bot") return saveBot(form);
+  if (kind === "task-create") return saveNewTask(form);
+  if (kind === "task-rename") return saveRenameTask(form);
   if (kind === "webhook") return createWebhook(form);
   if (kind === "install-skill") return installSkill(form);
   if (kind === "register-webauthn") return handleRegisterWebAuthnForm(form);
@@ -18788,7 +19598,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "tts_speak", "pods_reordered", "bots_reordered"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "tts_speak", "pods_reordered", "bots_reordered"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -18815,6 +19625,9 @@ function handleSSEEvent(data) {
       break;
     case "bot_state":
       handleBotState(ev);
+      break;
+    case "bot_created":
+      handleBotCreated(ev);
       break;
     case "bot_updated":
       handleBotUpdated(ev);
@@ -19049,14 +19862,54 @@ function handleBotState(ev) {
   }
 }
 
+function handleBotCreated(ev) {
+  const payload = ev.payload || {};
+  const botId = ev.bot_id || payload.id;
+  const podId = ev.pod_id || payload.pod_id;
+  if (!botId || !podId) return;
+  const pod = state.pods.find((p) => p.id === podId);
+  if (!pod || isPodLocked(pod)) return;
+  if (!Array.isArray(pod.bots)) pod.bots = [];
+  if (isTaskBot(payload)) {
+    const parentId = payload.parent_bot_id;
+    const parent = pod.bots.find((b) => b.id === parentId);
+    if (parent) {
+      if (!Array.isArray(parent.tasks)) parent.tasks = [];
+      const i = parent.tasks.findIndex((t) => t.id === botId);
+      if (i >= 0) parent.tasks[i] = payload;
+      else parent.tasks.push(payload);
+      parent.tasks.sort((a, b) => (a.task_seq || 0) - (b.task_seq || 0));
+    }
+  } else {
+    const i = pod.bots.findIndex((b) => b.id === botId);
+    if (i >= 0) pod.bots[i] = payload;
+    else pod.bots.push(payload);
+  }
+  renderSidebar();
+  if (!state.userMenuOpen) renderHeader();
+  refreshOpenPodBotsPane();
+}
+
 function handleBotUpdated(ev) {
   const botId = ev.bot_id || (ev.payload && ev.payload.id);
   const payload = ev.payload || {};
   if (!botId) return;
   const bot = findBot(botId);
   if (!bot) return;
-  for (const key of ["tts_enabled", "tts_voice", "tts_style", "tts_style_prompt", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq", "active_schedule_count", "archived"]) {
-    if (payload[key] !== undefined) bot[key] = payload[key];
+  if (isTaskBot(bot)) {
+    // Task mutation: only task-identity/lifecycle/live fields change; never
+    // overwrite the parent bot's nested roster or the task's frozen context.
+    for (const key of ["task_title", "task_title_manual", "task_description", "task_status", "task_closed_at", "task_result", "task_seq", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
+      if (payload[key] !== undefined) bot[key] = payload[key];
+    }
+    const parent = findParentBot(bot.id);
+    if (parent && Array.isArray(parent.tasks)) parent.tasks.sort((a, b) => (a.task_seq || 0) - (b.task_seq || 0));
+  } else {
+    // Real-bot update. Only copy the mutable live/config keys; the payload for a
+    // real-bot update omits `tasks`, so the nested task roster is preserved.
+    for (const key of ["tts_enabled", "tts_voice", "tts_style", "tts_style_prompt", "avatar_head", "avatar_config", "display_name", "name", "description", "latest_reply_seq", "active_schedule_count", "archived"]) {
+      if (payload[key] !== undefined) bot[key] = payload[key];
+    }
   }
   renderSidebar();
   if (!state.userMenuOpen) renderHeader();
@@ -19072,7 +19925,11 @@ function handleBotUpdated(ev) {
       updateThreadTimeline(sel, pod, { scroll: "keep" });
     }
   }
-  if (bot.archived) deselectArchivedOrRemovedBot(botId, bot.pod_id || (ev.payload && ev.payload.pod_id));
+  if (bot.archived) {
+    const podId = bot.pod_id || (ev.payload && ev.payload.pod_id);
+    deselectArchivedOrRemovedBot(botId, podId);
+    deselectChildTaskIfParentArchived(botId, podId);
+  }
   refreshOpenPodBotsPane();
 }
 
@@ -19081,7 +19938,15 @@ function handleBotDeleted(ev) {
   if (!botId) return;
   const pod = findPodForBot(botId);
   const podId = (ev.payload && ev.payload.pod_id) || (pod && pod.id) || "";
-  if (pod && Array.isArray(pod.bots)) pod.bots = pod.bots.filter((b) => b.id !== botId);
+  const parentBotId = (ev.payload && ev.payload.parent_bot_id) || "";
+  if (pod && Array.isArray(pod.bots)) {
+    if (parentBotId) {
+      const parent = pod.bots.find((b) => b.id === parentBotId);
+      if (parent && Array.isArray(parent.tasks)) parent.tasks = parent.tasks.filter((t) => t.id !== botId);
+    } else {
+      pod.bots = pod.bots.filter((b) => b.id !== botId);
+    }
+  }
   state.threads.delete(botId);
   state.lastReadSeqByBot.delete(botId);
   state.speechHistory.delete(botId);
@@ -19092,8 +19957,14 @@ function handleBotDeleted(ev) {
     state.composerDrafts.delete(botId);
     persistComposerDrafts();
   }
-  deselectArchivedOrRemovedBot(botId, podId);
+  // A deleted task (always closed before delete) switches cleanly to its parent.
+  deselectArchivedOrRemovedBot(botId, podId, parentBotId || undefined);
   state.lastInterruptedCaptionByBot.delete(botId);
+  // If the parent is the thread on screen, re-render its timeline so historical
+  // task_event cards for the now-missing task flip to non-clickable "(deleted)".
+  if (parentBotId && state.selectedBotId === parentBotId) {
+    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "keep" });
+  }
   renderSidebar();
   refreshOpenPodBotsPane();
 }
@@ -19236,6 +20107,7 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest(".composer-menu-wrap")) closeComposerMenus();
   if (!e.target.closest(".user-menu-wrap")) closeUserMenu();
   if (!e.target.closest(".pane-dropdown-wrap")) closePaneMenu();
+  if (!e.target.closest(".context-menu") && !e.target.closest("[data-action='bot-menu'], [data-action='task-menu']")) closeContextMenu();
   // Clickable /workspace/... links open straight in the side-by-side File Viewer
   // instead of navigating (or opening a new browser tab).
   const anchor = e.target.closest("a[href]");
@@ -19875,6 +20747,12 @@ document.addEventListener("click", (e) => {
       }
       break;
     }
+    case "toggle-closed-tasks": {
+      const key = closedTasksKey(el.dataset.botId);
+      storageSet(key, storageGet(key) === "1" ? "0" : "1");
+      renderSidebar();
+      break;
+    }
     case "new-bot": {
       const p = state.pods.find((x) => x.id === el.dataset.podId);
       if (p && isPodLocked(p)) {
@@ -19887,6 +20765,46 @@ document.addEventListener("click", (e) => {
     case "bot-settings": {
       const b = findBot(el.dataset.botId);
       if (b) openBotModal(b, b.pod_id);
+      break;
+    }
+    case "bot-menu":
+      openBotMenu(el);
+      break;
+    case "task-menu":
+      openTaskMenu(el);
+      break;
+    case "new-task": {
+      const b = findBot(el.dataset.botId);
+      if (b) openNewTaskModal(b);
+      break;
+    }
+    case "bot-menu-archive": {
+      const b = findBot(el.dataset.botId);
+      if (b && !b.archived && confirm(`Archive bot "${botLabel(b)}"? It will be hidden from the sidebar and paused from turns and schedules.`)) {
+        void setBotArchived(b.id, true);
+      }
+      break;
+    }
+    case "bot-menu-unarchive":
+      void setBotArchived(el.dataset.botId, false);
+      break;
+    case "task-rename": {
+      const t = findBot(el.dataset.taskId);
+      if (t) openRenameTaskModal(t);
+      break;
+    }
+    case "task-close":
+      void taskCloseAction(el.dataset.taskId);
+      break;
+    case "task-reopen":
+      void taskReopenAction(el.dataset.taskId);
+      break;
+    case "task-delete":
+      void taskDeleteAction(el.dataset.taskId);
+      break;
+    case "parent-settings": {
+      const p = findBot(el.dataset.botId);
+      if (p) openBotModal(p, p.pod_id);
       break;
     }
     case "pod-bot-open-settings": {
@@ -20346,6 +21264,16 @@ document.addEventListener("submit", (e) => {
   if (!form) return;
   e.preventDefault();
   handleFormSubmit(form);
+});
+
+// Keyboard activation for clickable task_event cards (role="button" divs):
+// Enter/Space run the same delegated "select-bot" click.
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+  const card = e.target.closest ? e.target.closest('.msg.task-event-card[role="button"][data-action="select-bot"]') : null;
+  if (!card) return;
+  e.preventDefault();
+  card.click();
 });
 
 // Delegated gallery sort select (keeps the select's own change event simple).

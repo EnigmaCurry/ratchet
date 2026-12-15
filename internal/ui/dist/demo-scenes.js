@@ -246,4 +246,70 @@
       await d.wait(2400);
     },
   });
+
+  // ---------------------------------------------------------------------------
+  R.register({
+    id: "bot-tasks",
+    title: "Bot tasks",
+    description: "Bots delegate work to nested tasks: indented sidebar rows, lifecycle cards in the parent thread, and a dedicated task thread with a summary card.",
+    seconds: 30,
+    world: {
+      select: "pawl",
+      pods: [
+        {
+          name: "Studio",
+          slug: "studio",
+          bots: [
+            {
+              name: "pawl",
+              display_name: "Pawl",
+              description: "Hosts the demos",
+              avatar: { ratchetTheme: "classic", chestStyle: "waveform", title: "PAWL" },
+              tasks: [
+                { id: "task-ci-flake", title: "Investigate CI flake", description: "Find why the race test flakes on CI.", status: "open" },
+                {
+                  id: "task-readme",
+                  title: "Update README badges",
+                  description: "Refresh the CI status badges.",
+                  status: "closed",
+                  result: "Refreshed the CI status badges in README.md.",
+                },
+              ],
+            },
+            gear,
+          ],
+        },
+      ],
+      history: {
+        pawl: [
+          { user: "Morning. Anything queued up?" },
+          { task_event: { task_id: "task-ci-flake", task_title: "Investigate CI flake", action: "started", summary: "Find why the race test flakes on CI." } },
+          {
+            task_event: {
+              task_id: "task-readme",
+              task_title: "Update README badges",
+              action: "completed",
+              summary: "Refreshed the CI status badges in README.md.",
+              facts: "Badges now point at the new CI provider.",
+              cancelled_timers: ["s-9"],
+              handed_over_procs: ["p-21"],
+            },
+          },
+        ],
+      },
+    },
+    async play(d) {
+      d.caption("Tasks nest under their parent bot, indented in the sidebar.");
+      await d.wait(2800);
+      d.caption("Lifecycle events show as compact cards in the parent's timeline.");
+      await d.wait(2600);
+      d.caption("Clicking a task opens its own thread.");
+      await d.openBot("task-ci-flake");
+      await d.wait(3200);
+      d.caption("Closed tasks show a summary card with a Reopen button.");
+      await d.openBot("task-readme");
+      await d.wait(3600);
+      d.caption("");
+    },
+  });
 })();

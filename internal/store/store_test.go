@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2362,5 +2363,728 @@ func TestMigrateLegacyPlaintextSpeechEvents(t *testing.T) {
 	evs, err := s.ListSpeechEvents(ctx, bot.ID, 0, 100)
 	if err != nil || len(evs) != 1 || evs[0].Text != "legacy speech" {
 		t.Fatalf("ListSpeechEvents after migrate = %+v, %v", evs, err)
+	}
+}
+
+func mustCreateTask(t *testing.T, s *SQLiteStore, parent model.Bot, title string) model.Bot {
+	t.Helper()
+	task, err := s.CreateTask(context.Background(), model.Bot{ParentBotID: parent.ID, TaskTitle: title, TaskDescription: "desc " + title})
+	if err != nil {
+		t.Fatalf("create task %q: %v", title, err)
+	}
+	return task
+}
+
+func TestTaskSchemaMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "ratchet.db")
+
+	// Build a legacy DB (no task columns, no task_chains table) using the
+	// pre-migration bots schema.
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	stmts := []string{
+		`CREATE TABLE pods (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', sandbox_image TEXT NOT NULL DEFAULT '', env_json TEXT NOT NULL DEFAULT '{}', disabled_skills_json TEXT NOT NULL DEFAULT '[]', privileged INTEGER NOT NULL DEFAULT 0, allow_privileged_messages INTEGER NOT NULL DEFAULT 0, allowed_privileged_pods_json TEXT NOT NULL DEFAULT '[]', idle_reap_seconds INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE bots (
+			id                   TEXT PRIMARY KEY,
+			pod_id               TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+			name                 TEXT NOT NULL,
+			display_name         TEXT NOT NULL DEFAULT '',
+			description          TEXT NOT NULL DEFAULT '',
+			system_prompt        TEXT NOT NULL DEFAULT '',
+			model                TEXT NOT NULL DEFAULT '',
+			reasoning_effort     TEXT NOT NULL DEFAULT '',
+			temperature          REAL NOT NULL DEFAULT 0,
+			context_window       INTEGER NOT NULL DEFAULT 0,
+			default_cwd          TEXT NOT NULL DEFAULT '',
+			env_json             TEXT NOT NULL DEFAULT '{}',
+			disabled_skills_json TEXT NOT NULL DEFAULT '[]',
+			active_checkpoint_id TEXT NOT NULL DEFAULT '',
+			state                TEXT NOT NULL DEFAULT 'sleeping',
+			created_at           INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(pod_id, name)
+		)`,
+		`INSERT INTO pods (id, slug) VALUES ('pod-1', 'legacy')`,
+		`INSERT INTO bots (id, pod_id, name) VALUES ('bot-1', 'pod-1', 'ops')`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("legacy exec: %v", err)
+		}
+	}
+	_ = db.Close()
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open upgraded DB: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	got, err := s.GetBot(ctx, "bot-1")
+	if err != nil {
+		t.Fatalf("GetBot after migration: %v", err)
+	}
+	if got.Kind != model.BotKindBot || got.IsTask() {
+		t.Fatalf("migrated bot kind = %q", got.Kind)
+	}
+
+	// The new columns are writable: a task can be created and task_chains used.
+	task, err := s.CreateTask(ctx, model.Bot{ParentBotID: "bot-1", TaskTitle: "migrated task"})
+	if err != nil {
+		t.Fatalf("CreateTask after migration: %v", err)
+	}
+	if task.Name != "ops--t1" || task.TaskSeq != 1 {
+		t.Fatalf("migrated task = %+v", task)
+	}
+	if err := s.RecordTaskChain(ctx, "chain-1", task.ID, "pod-1"); err != nil {
+		t.Fatalf("RecordTaskChain after migration: %v", err)
+	}
+	byChain, err := s.LookupTaskByChain(ctx, "chain-1")
+	if err != nil || byChain.ID != task.ID {
+		t.Fatalf("LookupTaskByChain = %+v, %v", byChain, err)
+	}
+}
+
+func TestTaskNamingAndSlugTruncation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "tasks")
+	parent := mustCreateBot(t, s, pod.ID, "worker")
+
+	t1 := mustCreateTask(t, s, parent, "first")
+	if t1.Name != "worker--t1" || t1.TaskSeq != 1 || !t1.IsTask() || t1.TaskStatus != model.TaskStatusOpen {
+		t.Fatalf("task1 = %+v", t1)
+	}
+	t2 := mustCreateTask(t, s, parent, "second")
+	if t2.Name != "worker--t2" || t2.TaskSeq != 2 {
+		t.Fatalf("task2 = %+v", t2)
+	}
+
+	// Long parent names truncate to <=63 chars and remain slug-safe, with a
+	// stable hash disambiguating distinct long parents sharing a prefix.
+	longA := mustCreateBot(t, s, pod.ID, strings.Repeat("a", 62))
+	longB := mustCreateBot(t, s, pod.ID, strings.Repeat("a", 61)+"b")
+	la := mustCreateTask(t, s, longA, "x")
+	lb := mustCreateTask(t, s, longB, "x")
+	for _, name := range []string{la.Name, lb.Name} {
+		if len(name) > 63 {
+			t.Fatalf("task name %q exceeds 63 chars", name)
+		}
+		if err := validateSlugOrName(name, "task name"); err != nil {
+			t.Fatalf("task name %q not slug-safe: %v", name, err)
+		}
+	}
+	if la.Name == lb.Name {
+		t.Fatalf("distinct long parents collided on task name %q", la.Name)
+	}
+	// ListTasksByParent returns only the parent's tasks in seq order.
+	list, err := s.ListTasksByParent(ctx, parent.ID)
+	if err != nil || len(list) != 2 || list[0].Name != "worker--t1" || list[1].Name != "worker--t2" {
+		t.Fatalf("ListTasksByParent = %+v, %v", list, err)
+	}
+	// ListTasksByPod returns every task across parents.
+	all, err := s.ListTasksByPod(ctx, pod.ID)
+	if err != nil || len(all) != 4 {
+		t.Fatalf("ListTasksByPod len = %d, %v", len(all), err)
+	}
+}
+
+func TestTaskSeqMonotonicAndConcurrency(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "seq")
+	parent := mustCreateBot(t, s, pod.ID, "worker")
+
+	t1 := mustCreateTask(t, s, parent, "one")
+	t2 := mustCreateTask(t, s, parent, "two")
+	if _, err := s.CloseTask(ctx, t2.ID, "done"); err != nil {
+		t.Fatalf("CloseTask: %v", err)
+	}
+	// Deleting the highest closed task must not free its seq.
+	if err := s.DeleteBot(ctx, t2.ID); err != nil {
+		t.Fatalf("DeleteBot: %v", err)
+	}
+	t3 := mustCreateTask(t, s, parent, "three")
+	if t3.TaskSeq != 3 || t3.Name != "worker--t3" {
+		t.Fatalf("seq reused after delete: task3 = %+v", t3)
+	}
+	_ = t1
+
+	const n = 30
+	var wg sync.WaitGroup
+	seqs := make(chan int, n)
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			task, err := s.CreateTask(ctx, model.Bot{ParentBotID: parent.ID, TaskTitle: "conc"})
+			if err != nil {
+				errs <- err
+				return
+			}
+			seqs <- task.TaskSeq
+		}()
+	}
+	wg.Wait()
+	close(seqs)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent create: %v", err)
+	}
+	seen := map[int]bool{}
+	for seq := range seqs {
+		if seen[seq] {
+			t.Fatalf("duplicate task seq %d", seq)
+		}
+		seen[seq] = true
+	}
+	if len(seen) != n {
+		t.Fatalf("expected %d unique seqs, got %d", n, len(seen))
+	}
+}
+
+func TestTaskQueryAudits(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "audit")
+	parent := mustCreateBot(t, s, pod.ID, "worker")
+	other := mustCreateBot(t, s, pod.ID, "other")
+	task := mustCreateTask(t, s, parent, "do thing")
+
+	bots, err := s.ListBotsByPod(ctx, pod.ID)
+	if err != nil || len(bots) != 2 {
+		t.Fatalf("ListBotsByPod = %+v, %v (want 2 real bots, no task)", bots, err)
+	}
+	all, err := s.ListAllBots(ctx)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ListAllBots = %+v, %v (want 2 real bots, no task)", all, err)
+	}
+	// Task internal names are not resolvable as a bot by name.
+	if _, err := s.GetBotByPodAndName(ctx, pod.ID, task.Name); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetBotByPodAndName(task) = %v, want ErrNotFound", err)
+	}
+	// botNameExists includes tasks: a regular bot cannot steal a task name.
+	if _, err := s.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: task.Name}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected task-name collision on CreateBot, got %v", err)
+	}
+	// ReorderPodBots ignores tasks.
+	if err := s.ReorderPodBots(ctx, pod.ID, []string{other.ID, parent.ID}); err != nil {
+		t.Fatalf("ReorderPodBots: %v", err)
+	}
+	gt, err := s.GetBot(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetBot task: %v", err)
+	}
+	if gt.SortOrder != 0 {
+		t.Fatalf("task was reordered: sort_order = %d", gt.SortOrder)
+	}
+}
+
+func TestTaskParentCascades(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "cascade")
+	parent := mustCreateBot(t, s, pod.ID, "worker")
+	openTask := mustCreateTask(t, s, parent, "open one")
+	closedTask := mustCreateTask(t, s, parent, "closed one")
+	if _, err := s.CloseTask(ctx, closedTask.ID, "done"); err != nil {
+		t.Fatalf("CloseTask: %v", err)
+	}
+
+	// Normal rename cascades names, preserving statuses.
+	parent.Name = "renamed"
+	if _, err := s.UpdateBot(ctx, parent); err != nil {
+		t.Fatalf("rename parent: %v", err)
+	}
+	ot, _ := s.GetBot(ctx, openTask.ID)
+	ct, _ := s.GetBot(ctx, closedTask.ID)
+	if ot.Name != "renamed--t1" || ct.Name != "renamed--t2" {
+		t.Fatalf("rename cascade names = %q, %q", ot.Name, ct.Name)
+	}
+	if ot.TaskStatus != model.TaskStatusOpen || ct.TaskStatus != model.TaskStatusClosed {
+		t.Fatalf("rename changed statuses: %q %q", ot.TaskStatus, ct.TaskStatus)
+	}
+
+	// Archive parent cascades archived flag + names, preserving statuses.
+	parent, _ = s.GetBot(ctx, parent.ID)
+	parent.Archived = true
+	parent.Name = "renamed-archived-abc123"
+	if _, err := s.UpdateBot(ctx, parent); err != nil {
+		t.Fatalf("archive parent: %v", err)
+	}
+	ot, _ = s.GetBot(ctx, openTask.ID)
+	ct, _ = s.GetBot(ctx, closedTask.ID)
+	if !ot.Archived || !ct.Archived {
+		t.Fatalf("archive did not cascade archived flag: %+v %+v", ot, ct)
+	}
+	if ot.Name != "renamed-archived-abc123--t1" {
+		t.Fatalf("archive cascade name = %q", ot.Name)
+	}
+	if ot.TaskStatus != model.TaskStatusOpen || ct.TaskStatus != model.TaskStatusClosed {
+		t.Fatalf("archive changed statuses: %q %q", ot.TaskStatus, ct.TaskStatus)
+	}
+
+	// Unarchive parent restores names + archived=0, preserving statuses.
+	parent, _ = s.GetBot(ctx, parent.ID)
+	parent.Archived = false
+	parent.Name = "renamed"
+	if _, err := s.UpdateBot(ctx, parent); err != nil {
+		t.Fatalf("unarchive parent: %v", err)
+	}
+	ot, _ = s.GetBot(ctx, openTask.ID)
+	ct, _ = s.GetBot(ctx, closedTask.ID)
+	if ot.Archived || ct.Archived {
+		t.Fatalf("unarchive did not clear archived: %+v %+v", ot, ct)
+	}
+	if ot.Name != "renamed--t1" || ct.Name != "renamed--t2" {
+		t.Fatalf("unarchive cascade names = %q, %q", ot.Name, ct.Name)
+	}
+	if ot.TaskStatus != model.TaskStatusOpen || ct.TaskStatus != model.TaskStatusClosed {
+		t.Fatalf("unarchive changed statuses: %q %q", ot.TaskStatus, ct.TaskStatus)
+	}
+
+	// Attach dependent data to a child, then delete the parent.
+	appendMsg(t, s, openTask.ID, pod.ID, "task message")
+	_ = s.SaveCachedMemory(ctx, openTask.ID, "task memory")
+	if _, err := s.CreateSchedule(ctx, model.Schedule{BotID: openTask.ID, Kind: "once", NextRunAt: time.Now(), Enabled: true}); err != nil {
+		t.Fatalf("create task schedule: %v", err)
+	}
+	if err := s.RecordTaskChain(ctx, "chain-1", openTask.ID, pod.ID); err != nil {
+		t.Fatalf("RecordTaskChain: %v", err)
+	}
+
+	if err := s.DeleteBot(ctx, parent.ID); err != nil {
+		t.Fatalf("DeleteBot parent: %v", err)
+	}
+	if _, err := s.GetBot(ctx, openTask.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("open task survived parent delete: %v", err)
+	}
+	if _, err := s.GetBot(ctx, closedTask.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("closed task survived parent delete: %v", err)
+	}
+	if _, err := s.LookupTaskByChain(ctx, "chain-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("task chain survived cascade: %v", err)
+	}
+	if mem, _ := s.GetCachedMemory(ctx, openTask.ID); mem != "" {
+		t.Fatalf("task cached memory not cleared: %q", mem)
+	}
+}
+
+func TestTaskChainsCRUDAndDeleteCascade(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "chains")
+	parent := mustCreateBot(t, s, pod.ID, "worker")
+	task := mustCreateTask(t, s, parent, "t")
+
+	if err := s.RecordTaskChain(ctx, "chain-a", task.ID, pod.ID); err != nil {
+		t.Fatalf("RecordTaskChain a: %v", err)
+	}
+	if err := s.RecordTaskChain(ctx, "chain-b", task.ID, pod.ID); err != nil {
+		t.Fatalf("RecordTaskChain b: %v", err)
+	}
+	got, err := s.LookupTaskByChain(ctx, "chain-a")
+	if err != nil || got.ID != task.ID {
+		t.Fatalf("LookupTaskByChain = %+v, %v", got, err)
+	}
+	if _, err := s.LookupTaskByChain(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("LookupTaskByChain(missing) = %v, want ErrNotFound", err)
+	}
+	chains, err := s.ListTaskChainsByPod(ctx, pod.ID)
+	if err != nil || len(chains) != 2 {
+		t.Fatalf("ListTaskChainsByPod = %+v, %v", chains, err)
+	}
+	// Deleting the task cascades its chains.
+	if err := s.DeleteBot(ctx, task.ID); err != nil {
+		t.Fatalf("DeleteBot task: %v", err)
+	}
+	if _, err := s.LookupTaskByChain(ctx, "chain-a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("chain survived task delete: %v", err)
+	}
+}
+
+func TestCancelSchedulesByBot(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "cancel")
+	bot := mustCreateBot(t, s, pod.ID, "worker")
+	now := time.Now().UTC()
+
+	s1, err := s.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "once", Prompt: "a", NextRunAt: now.Add(-time.Minute), Enabled: true})
+	if err != nil {
+		t.Fatalf("create s1: %v", err)
+	}
+	s2, err := s.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "cron", Spec: "0 * * * *", Prompt: "b", NextRunAt: now.Add(time.Hour), Enabled: true})
+	if err != nil {
+		t.Fatalf("create s2: %v", err)
+	}
+	disabled, err := s.CreateSchedule(ctx, model.Schedule{BotID: bot.ID, Kind: "once", Prompt: "c", NextRunAt: now.Add(-time.Minute), Enabled: false})
+	if err != nil {
+		t.Fatalf("create disabled: %v", err)
+	}
+
+	cancelled, err := s.CancelSchedulesByBot(ctx, bot.ID)
+	if err != nil || len(cancelled) != 2 {
+		t.Fatalf("CancelSchedulesByBot = %+v, %v", cancelled, err)
+	}
+	if _, err := s.GetSchedule(ctx, s1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("s1 survived cancel: %v", err)
+	}
+	if _, err := s.GetSchedule(ctx, s2.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("s2 survived cancel: %v", err)
+	}
+	if _, err := s.GetSchedule(ctx, disabled.ID); err != nil {
+		t.Fatalf("disabled schedule wrongly removed: %v", err)
+	}
+	got, _ := s.GetBot(ctx, bot.ID)
+	if got.ActiveScheduleCount != 0 {
+		t.Fatalf("ActiveScheduleCount after cancel = %d, want 0", got.ActiveScheduleCount)
+	}
+}
+
+func TestTaskReadsParentCachedMemory(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "mem")
+	parent := mustCreateBot(t, s, pod.ID, "worker")
+	task := mustCreateTask(t, s, parent, "t")
+	if err := s.SaveCachedMemory(ctx, parent.ID, "parent memory"); err != nil {
+		t.Fatalf("SaveCachedMemory: %v", err)
+	}
+	mem, err := s.GetCachedMemory(ctx, task.ID)
+	if err != nil || mem != "parent memory" {
+		t.Fatalf("task parent memory = %q, %v", mem, err)
+	}
+
+	// Encrypted pod: task reads parent's decrypted memory; locked pod fails closed.
+	dbPath := filepath.Join(t.TempDir(), "ratchet.db")
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s2.Close()
+	vt := vault.New()
+	dek, _ := vault.GenerateDEK()
+	epod, err := s2.CreatePod(ctx, model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, EncryptedDEK: "sealed", AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("create encrypted pod: %v", err)
+	}
+	vt.UnlockPodWithDEK(epod, dek)
+	s2.SetKeyring(vt)
+	eparent := mustCreateBot(t, s2, epod.ID, "agent")
+	etask := mustCreateTask(t, s2, eparent, "t")
+	if err := s2.SaveCachedMemory(ctx, eparent.ID, "secret memory"); err != nil {
+		t.Fatalf("SaveCachedMemory encrypted: %v", err)
+	}
+	mem, err = s2.GetCachedMemory(ctx, etask.ID)
+	if err != nil || mem != "secret memory" {
+		t.Fatalf("encrypted task parent memory = %q, %v", mem, err)
+	}
+	vt.LockPod(epod.ID)
+	if _, err := s2.GetCachedMemory(ctx, etask.ID); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked parent memory = %v, want ErrPodLocked", err)
+	}
+}
+
+func TestSearchBotHistoryRangeAndText(t *testing.T) {
+	run := func(t *testing.T, name string, setup func(*testing.T) (*SQLiteStore, model.Pod, model.Bot)) {
+		t.Run(name, func(t *testing.T) {
+			s, pod, bot := setup(t)
+			ctx := context.Background()
+			for i := 1; i <= 5; i++ {
+				appendMsg(t, s, bot.ID, pod.ID, fmt.Sprintf("message %d", i))
+			}
+			rng, err := s.SearchBotHistory(ctx, bot.ID, 2, 4, 100, "")
+			if err != nil || len(rng) != 3 || rng[0].Seq != 2 || rng[2].Seq != 4 {
+				t.Fatalf("range = %+v, %v", rng, err)
+			}
+			hits, err := s.SearchBotHistory(ctx, bot.ID, 0, 0, 100, "MESSAGE 3")
+			if err != nil || len(hits) != 1 || hits[0].Seq != 3 {
+				t.Fatalf("text hits = %+v, %v", hits, err)
+			}
+			lim, err := s.SearchBotHistory(ctx, bot.ID, 0, 0, 2, "")
+			if err != nil || len(lim) != 2 || lim[0].Seq != 1 || lim[1].Seq != 2 {
+				t.Fatalf("limit = %+v, %v", lim, err)
+			}
+		})
+	}
+	run(t, "plain", func(t *testing.T) (*SQLiteStore, model.Pod, model.Bot) {
+		s := newTestStore(t)
+		pod := mustCreatePod(t, s, "hist")
+		bot := mustCreateBot(t, s, pod.ID, "worker")
+		return s, pod, bot
+	})
+	run(t, "encrypted_unlocked", func(t *testing.T) (*SQLiteStore, model.Pod, model.Bot) {
+		s, err := Open(filepath.Join(t.TempDir(), "ratchet.db"))
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		t.Cleanup(func() { s.Close() })
+		ctx := context.Background()
+		vt := vault.New()
+		dek, _ := vault.GenerateDEK()
+		pod, err := s.CreatePod(ctx, model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, EncryptedDEK: "sealed", AutoLockSeconds: 43200})
+		if err != nil {
+			t.Fatalf("create encrypted pod: %v", err)
+		}
+		vt.UnlockPodWithDEK(pod, dek)
+		s.SetKeyring(vt)
+		bot := mustCreateBot(t, s, pod.ID, "agent")
+		return s, pod, bot
+	})
+}
+
+func TestTaskEncryptionDistinctScopesAndLock(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ratchet.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	vt := vault.New()
+	dek, _ := vault.GenerateDEK()
+	pod, err := s.CreatePod(ctx, model.Pod{Slug: "secret", DisplayName: "Secret", Encrypted: true, EncryptedDEK: "sealed", AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("create encrypted pod: %v", err)
+	}
+	vt.UnlockPodWithDEK(pod, dek)
+	s.SetKeyring(vt)
+	parent := mustCreateBot(t, s, pod.ID, "agent")
+
+	// Identical plaintext across all four fields proves distinct AAD scopes.
+	secret := "same-secret-xyz"
+	task, err := s.CreateTask(ctx, model.Bot{ParentBotID: parent.ID, TaskTitle: secret, TaskDescription: secret})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if _, err := s.CloseTask(ctx, task.ID, secret); err != nil {
+		t.Fatalf("CloseTask: %v", err)
+	}
+	if _, err := s.SetTaskContextSnapshot(ctx, task.ID, secret); err != nil {
+		t.Fatalf("SetTaskContextSnapshot: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	defer raw.Close()
+	var title, desc, result, snapshot string
+	if err := raw.QueryRow(`SELECT task_title, task_description, task_result, task_context_snapshot FROM bots WHERE id = ?`, task.ID).Scan(&title, &desc, &result, &snapshot); err != nil {
+		t.Fatalf("raw task fields: %v", err)
+	}
+	for name, v := range map[string]string{"title": title, "desc": desc, "result": result, "snapshot": snapshot} {
+		if !vault.IsEncryptedPodText(v) {
+			t.Fatalf("task %s not encrypted: %q", name, v)
+		}
+		if strings.Contains(v, secret) {
+			t.Fatalf("task %s leaks plaintext: %q", name, v)
+		}
+	}
+	vals := []string{title, desc, result, snapshot}
+	for i := 0; i < len(vals); i++ {
+		for j := i + 1; j < len(vals); j++ {
+			if vals[i] == vals[j] {
+				t.Fatalf("task field AAD scopes not distinct: %d == %d", i, j)
+			}
+		}
+	}
+
+	// Unlocked reads return exact plaintext.
+	got, err := s.GetBot(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetBot: %v", err)
+	}
+	if got.TaskTitle != secret || got.TaskDescription != secret || got.TaskResult != secret || got.TaskContextSnapshot != secret {
+		t.Fatalf("unlocked task = %+v", got)
+	}
+	// TaskContextSnapshot must never serialize to JSON.
+	js, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(js), "task_context_snapshot") {
+		t.Fatalf("task_context_snapshot leaked into JSON: %s", js)
+	}
+
+	// Locked reads fail closed (empty fields, no plaintext).
+	vt.LockPod(pod.ID)
+	lb, err := s.GetBot(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("locked GetBot task: %v", err)
+	}
+	if lb.TaskTitle != "" || lb.TaskDescription != "" || lb.TaskResult != "" || lb.TaskContextSnapshot != "" {
+		t.Fatalf("locked task leaked plaintext: %+v", lb)
+	}
+	// Non-empty locked writes fail closed.
+	if _, err := s.UpdateTaskMetadata(ctx, task.ID, "new", true, "d"); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked UpdateTaskMetadata = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.UpdateTaskTitle(ctx, task.ID, "new", true); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked UpdateTaskTitle = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.CloseTask(ctx, task.ID, "r"); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked CloseTask = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.SetTaskContextSnapshot(ctx, task.ID, "s"); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked SetTaskContextSnapshot = %v, want ErrPodLocked", err)
+	}
+	// CreateTask with a secret title while locked also fails closed.
+	if _, err := s.CreateTask(ctx, model.Bot{ParentBotID: parent.ID, TaskTitle: "locked secret"}); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked CreateTask = %v, want ErrPodLocked", err)
+	}
+}
+
+func TestMigrateLegacyPlaintextTaskFields(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "ratchet.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	pod, err := s.CreatePod(ctx, model.Pod{Slug: "legacy-secret", Encrypted: true, AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("create pod: %v", err)
+	}
+	parent, err := s.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "agent", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("create bot: %v", err)
+	}
+	// Insert a legacy plaintext task row directly, bypassing the write path.
+	if _, err := s.db.Exec(
+		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_title, task_description, task_status, task_seq, task_result, task_context_snapshot, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		"task-1", pod.ID, "agent--t1", model.BotKindTask, parent.ID,
+		"legacy title", "legacy desc", model.TaskStatusOpen, 1, "legacy result", "legacy snapshot", toNanos(nowUTC()),
+	); err != nil {
+		t.Fatalf("insert legacy task: %v", err)
+	}
+
+	dek, _ := vault.GenerateDEK()
+	vt := vault.New()
+	vt.UnlockPodWithDEK(pod, dek)
+	s.SetKeyring(vt)
+	if err := s.MigrateEncryptedPod(ctx, pod.ID); err != nil {
+		t.Fatalf("MigrateEncryptedPod: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	defer raw.Close()
+	var title, desc, result, snapshot string
+	if err := raw.QueryRow(`SELECT task_title, task_description, task_result, task_context_snapshot FROM bots WHERE id = ?`, "task-1").Scan(&title, &desc, &result, &snapshot); err != nil {
+		t.Fatalf("raw migrated task: %v", err)
+	}
+	for name, v := range map[string]string{"title": title, "desc": desc, "result": result, "snapshot": snapshot} {
+		if !vault.IsEncryptedPodText(v) {
+			t.Fatalf("task %s not encrypted after migrate: %q", name, v)
+		}
+	}
+	got, err := s.GetBot(ctx, "task-1")
+	if err != nil {
+		t.Fatalf("GetBot migrated task: %v", err)
+	}
+	if got.TaskTitle != "legacy title" || got.TaskDescription != "legacy desc" || got.TaskResult != "legacy result" || got.TaskContextSnapshot != "legacy snapshot" {
+		t.Fatalf("migrated task mismatch: %+v", got)
+	}
+}
+
+func TestSearchBotHistoryFilterThenCap(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "histcap")
+	bot := mustCreateBot(t, s, pod.ID, "worker")
+	for i := 1; i <= 7; i++ {
+		appendMsg(t, s, bot.ID, pod.ID, fmt.Sprintf("message %d", i))
+	}
+	appendMsg(t, s, bot.ID, pod.ID, "a needle in a haystack")
+	appendMsg(t, s, bot.ID, pod.ID, "message 9")
+	appendMsg(t, s, bot.ID, pod.ID, "message 10")
+
+	// The only match sits at seq 8, beyond the first `limit`=3 rows of the
+	// [1,10] seq range; filter-then-cap must still return it.
+	hits, err := s.SearchBotHistory(ctx, bot.ID, 1, 10, 3, "needle")
+	if err != nil || len(hits) != 1 || hits[0].Seq != 8 {
+		t.Fatalf("filter-then-cap = %+v, %v (want seq 8)", hits, err)
+	}
+}
+
+func TestRecordTaskChainIdempotent(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "chains")
+	parent := mustCreateBot(t, s, pod.ID, "worker")
+	task := mustCreateTask(t, s, parent, "t")
+
+	if err := s.RecordTaskChain(ctx, "chain-dup", task.ID, pod.ID); err != nil {
+		t.Fatalf("RecordTaskChain first: %v", err)
+	}
+	// A second record of the same chain_id is a no-op, not a UNIQUE error.
+	if err := s.RecordTaskChain(ctx, "chain-dup", task.ID, pod.ID); err != nil {
+		t.Fatalf("RecordTaskChain second: %v", err)
+	}
+	chains, err := s.ListTaskChainsByPod(ctx, pod.ID)
+	if err != nil || len(chains) != 1 {
+		t.Fatalf("ListTaskChainsByPod = %+v, %v (want 1 row)", chains, err)
+	}
+}
+
+func TestUpdateBotRenameRollbackOnTaskCollision(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "rollback")
+	parent := mustCreateBot(t, s, pod.ID, "oldparent")
+	task := mustCreateTask(t, s, parent, "t")
+	if task.Name != "oldparent--t1" {
+		t.Fatalf("task name = %q", task.Name)
+	}
+	// Occupy the child's target internal name so the cascade collides.
+	mustCreateBot(t, s, pod.ID, "newparent--t1")
+
+	parent.Name = "newparent"
+	if _, err := s.UpdateBot(ctx, parent); err == nil {
+		t.Fatal("expected rename to fail on task name collision")
+	}
+	// The parent rename must have rolled back atomically.
+	got, err := s.GetBot(ctx, parent.ID)
+	if err != nil || got.Name != "oldparent" {
+		t.Fatalf("parent rename not rolled back: %+v, %v", got, err)
+	}
+	gt, err := s.GetBot(ctx, task.ID)
+	if err != nil || gt.Name != "oldparent--t1" {
+		t.Fatalf("child name not rolled back: %+v, %v", gt, err)
+	}
+}
+
+func TestUpdateBotRejectsTask(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "reject")
+	parent := mustCreateBot(t, s, pod.ID, "worker")
+	task := mustCreateTask(t, s, parent, "t")
+
+	task.DisplayName = "corrupted"
+	if _, err := s.UpdateBot(ctx, task); err == nil {
+		t.Fatal("expected UpdateBot to reject a task row")
+	} else if !strings.Contains(err.Error(), "UpdateTaskMetadata") {
+		t.Fatalf("error should point at the task updaters: %v", err)
+	}
+	got, err := s.GetBot(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetBot task: %v", err)
+	}
+	if got.Name != "worker--t1" || got.TaskStatus != model.TaskStatusOpen || got.DisplayName != "" {
+		t.Fatalf("task corrupted via UpdateBot: %+v", got)
 	}
 }
