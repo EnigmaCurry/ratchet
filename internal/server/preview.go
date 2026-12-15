@@ -319,6 +319,9 @@ func (p *previewProxy) dial(ctx context.Context, _, addr string) (net.Conn, erro
 		p.tunnels.closePod(pod.ID)
 		return nil, model.ErrPodLocked
 	}
+	if p.s.isPodInternalCDPPort(pod, port) {
+		return nil, sandbox.ErrPodPortRefused
+	}
 	gen, release, err := p.tunnels.reserve(pod.ID)
 	if err != nil {
 		return nil, err

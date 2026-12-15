@@ -130,6 +130,8 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 
 type podState struct {
 	mu          sync.Mutex
+	cdpMu       sync.Mutex
+	cdpPort     int
 	pod         model.Pod
 	containerID string
 	activeTurns int
@@ -3180,6 +3182,7 @@ func (m *SandboxManager) ResetPodVM(ctx context.Context, pod model.Pod) error {
 		_ = m.docker.RemoveContainer(ctx, ps.containerID, true)
 	}
 	ps.containerID = ""
+	ps.cdpPort = 0
 	m.clearRunningPod(pod)
 	ps.idleSince = nil
 	resetStatsLocked(ps)
@@ -3211,6 +3214,7 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 		_ = m.docker.RemoveVolume(ctx, PodVolumeName(pod))
 	}
 	ps.containerID = ""
+	ps.cdpPort = 0
 	m.clearRunningPod(pod)
 	ps.idleSince = nil
 	ps.jobs = map[string]*bgJob{}

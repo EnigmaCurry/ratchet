@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -98,6 +99,20 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"start_line": intProp("1-based first line to highlight (optional; overrides line)."),
 			"end_line":   intProp("1-based last line to highlight, inclusive (optional; defaults to start_line)."),
 		}, "path")),
+		toolDef("show_preview", "Open, navigate, resize, bookmark, or capture an exact-state PNG screenshot of a web server listening on a loopback port inside this Pod. Shares the Pod's live headless Chromium CDP session with the user's Preview pane.", objSchema(map[string]any{
+			"port":          intProp("Loopback port inside this Pod (1..65535). Required unless reusing the active live CDP preview session."),
+			"path":          strProp("Absolute URL path on the previewed loopback server (optional; defaults to '/')."),
+			"mode":          strEnumProp("Preview mode ('cdp' shares live headless Chrome state with the user; 'iframe' uses native iframe preview when configured; default 'cdp').", []string{"cdp", "iframe"}),
+			"viewport":      strEnumProp("Viewport preset: 'responsive' (fills tile), 'mobile' (390x844), 'tablet' (768x1024), 'laptop' (1280x800), or 'desktop' (1440x900).", []string{"responsive", "mobile", "tablet", "laptop", "desktop"}),
+			"width":         intProp("Custom fixed viewport width in CSS pixels (200..3840). Sets fixed viewport mode with default zoom 'fit'."),
+			"height":        intProp("Custom fixed viewport height in CSS pixels (200..3840). Sets fixed viewport mode with default zoom 'fit'."),
+			"zoom":          strProp("UI display zoom ('fit' or a percentage like '100' or '75%'; defaults to 'fit' when fixed size, never alters screenshot dimensions)."),
+			"bookmark_name": strProp("Optional bookmark name to create or update for (port, path) in this Pod's preview bookmarks."),
+			"screenshot":    strProp("Pass 'true' to save a zoom-independent PNG screenshot to /workspace/screenshots/<port>-<WxH>-<timestamp>.png, or pass a custom '/workspace/...png' output path."),
+			"full_page":     boolProp("Capture the full scrollable page height when taking a screenshot (default false)."),
+			"wait_ms":       intProp("Milliseconds to wait after navigation/resize before returning or capturing a screenshot (0..10000)."),
+			"open":          boolProp("Emit show_preview SSE so the user's Preview pane opens and tracks this live session (default true)."),
+		})),
 		toolDef("view_image", "Load an image file (PNG, JPEG, GIF, or WebP) from this Pod's /workspace into your multimodal vision input so you can visually inspect its contents.", objSchema(map[string]any{
 			"path": strProp("Path to the image inside /workspace (e.g. /workspace/uploads/diagram.png or relative to default_cwd)."),
 		}, "path")),
@@ -307,6 +322,8 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 		return e.toolEditFile(*tc, args)
 	case "show_file":
 		return e.toolShowFile(tc, args)
+	case "show_preview":
+		return e.toolShowPreview(tc, args)
 	case "manage_process":
 		return e.toolManageProcess(*tc, args)
 	case "ask_questions", "ask_question", "interview":
@@ -991,6 +1008,511 @@ func (e *Engine) toolShowFile(tc *toolCtx, args map[string]any) (string, error) 
 		return fmt.Sprintf("Displayed %s (%s) in the user's File Viewer.", cleanPath, strings.Join(targetParts, ", ")), nil
 	}
 	return fmt.Sprintf("Displayed %s in the user's File Viewer.", cleanPath), nil
+}
+
+const (
+	actorPreviewReservedPrefix = "/__ratchet_preview/"
+	actorPreviewMaxBookmarks   = 100
+	actorPreviewMaxNameLen     = 100
+	actorPreviewMaxPathLen     = 2048
+	actorDefaultPodCDPPort     = 9222
+)
+
+type actorPreviewBookmarkStore interface {
+	ListPreviewBookmarks(ctx context.Context, podID string) ([]model.PreviewBookmark, error)
+	CreatePreviewBookmark(ctx context.Context, b model.PreviewBookmark) (model.PreviewBookmark, error)
+	UpdatePreviewBookmark(ctx context.Context, b model.PreviewBookmark) error
+}
+
+func validActorPreviewPath(path string) bool {
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		return false
+	}
+	if len(path) > actorPreviewMaxPathLen || strings.HasPrefix(path, actorPreviewReservedPrefix) {
+		return false
+	}
+	for _, c := range path {
+		if c == '\\' || c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(path)
+	return err == nil && u.Scheme == "" && u.Host == ""
+}
+
+func optionalStrictIntArg(args map[string]any, key string) (int, bool, error) {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return 0, false, nil
+	}
+	switch val := v.(type) {
+	case int:
+		return val, true, nil
+	case int64:
+		return int(val), true, nil
+	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) || val != math.Trunc(val) {
+			return 0, true, fmt.Errorf("%s must be an integer", key)
+		}
+		return int(val), true, nil
+	case json.Number:
+		i, err := val.Int64()
+		if err != nil {
+			return 0, true, fmt.Errorf("%s must be an integer", key)
+		}
+		return int(i), true, nil
+	default:
+		return 0, true, fmt.Errorf("%s must be an integer", key)
+	}
+}
+
+func optionalStrictBoolArg(args map[string]any, key string, def bool) (bool, error) {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return def, nil
+	}
+	b, isBool := v.(bool)
+	if !isBool {
+		return false, fmt.Errorf("%s must be a boolean", key)
+	}
+	return b, nil
+}
+
+func parseShowPreviewZoom(v any) (string, error) {
+	if v == nil {
+		return "", nil
+	}
+	switch z := v.(type) {
+	case string:
+		s := strings.TrimSpace(z)
+		if s == "" {
+			return "", nil
+		}
+		if strings.EqualFold(s, "fit") {
+			return "fit", nil
+		}
+		numStr := strings.TrimSpace(strings.TrimSuffix(s, "%"))
+		pct, err := strconv.ParseFloat(numStr, 64)
+		if err != nil || math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 10 || pct > 400 {
+			return "", fmt.Errorf("zoom must be 'fit' or a percentage between 10 and 400")
+		}
+		return s, nil
+	case int:
+		if z < 10 || z > 400 {
+			return "", fmt.Errorf("zoom must be 'fit' or a percentage between 10 and 400")
+		}
+		return strconv.Itoa(z), nil
+	case int64:
+		if z < 10 || z > 400 {
+			return "", fmt.Errorf("zoom must be 'fit' or a percentage between 10 and 400")
+		}
+		return strconv.FormatInt(z, 10), nil
+	case float64:
+		if math.IsNaN(z) || math.IsInf(z, 0) || z < 10 || z > 400 {
+			return "", fmt.Errorf("zoom must be 'fit' or a percentage between 10 and 400")
+		}
+		if z == math.Trunc(z) {
+			return strconv.Itoa(int(z)), nil
+		}
+		return strconv.FormatFloat(z, 'f', -1, 64), nil
+	case json.Number:
+		pct, err := z.Float64()
+		if err != nil || math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 10 || pct > 400 {
+			return "", fmt.Errorf("zoom must be 'fit' or a percentage between 10 and 400")
+		}
+		return z.String(), nil
+	default:
+		return "", fmt.Errorf("zoom must be 'fit' or a percentage")
+	}
+}
+
+func parseShowPreviewScreenshotArg(raw any, defaultCwd string) (capture bool, cleanPath string, err error) {
+	if raw == nil {
+		return false, "", nil
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v, "", nil
+	case string:
+		s := strings.TrimSpace(v)
+		switch strings.ToLower(s) {
+		case "", "false", "0", "no":
+			return false, "", nil
+		case "true", "1", "yes":
+			return true, "", nil
+		}
+		for _, r := range s {
+			if r < 0x20 || r == 0x7f || r == '\\' {
+				return false, "", fmt.Errorf("screenshot path contains invalid characters")
+			}
+		}
+		for _, seg := range strings.Split(s, "/") {
+			if seg == ".." {
+				return false, "", fmt.Errorf("screenshot path must not contain '..'")
+			}
+		}
+		resolved := s
+		if !strings.HasPrefix(resolved, "/") {
+			base := strings.TrimSpace(defaultCwd)
+			if base == "" {
+				base = "/workspace"
+			}
+			resolved = filepath.Join(base, resolved)
+		}
+		clean := filepath.Clean(resolved)
+		if !strings.HasPrefix(clean, "/workspace/") {
+			return false, "", fmt.Errorf("screenshot path must be inside /workspace")
+		}
+		if clean == "/workspace/.ratchet" || strings.HasPrefix(clean, "/workspace/.ratchet/") {
+			return false, "", fmt.Errorf("screenshot path cannot target /workspace/.ratchet")
+		}
+		if !strings.EqualFold(filepath.Ext(clean), ".png") || strings.EqualFold(filepath.Base(clean), ".png") {
+			return false, "", fmt.Errorf("screenshot path must have a .png filename")
+		}
+		return true, clean, nil
+	default:
+		return false, "", fmt.Errorf("screenshot must be a boolean or a /workspace/...png path")
+	}
+}
+
+func (e *Engine) toolShowPreview(tc *toolCtx, args map[string]any) (string, error) {
+	if e.isPodLocked(tc.pod) {
+		return "", model.ErrPodLocked
+	}
+
+	port, hasPort, err := optionalStrictIntArg(args, "port")
+	if err != nil {
+		return "", err
+	}
+	if hasPort && (port < 1 || port > 65535) {
+		return "", fmt.Errorf("port must be between 1 and 65535")
+	}
+	if hasPort {
+		if pv, ok := e.previewController().(model.PreviewPortValidator); ok {
+			if err := pv.ValidatePreviewPort(tc.ctx, tc.pod, port); err != nil {
+				return "", err
+			}
+		} else if port == actorDefaultPodCDPPort {
+			return "", fmt.Errorf("port cannot target the internal CDP debugging endpoint")
+		}
+	}
+
+	var path string
+	if rawPath, ok := args["path"]; ok && rawPath != nil {
+		s, isStr := rawPath.(string)
+		if !isStr {
+			return "", fmt.Errorf("path must be a string")
+		}
+		path = strings.TrimSpace(s)
+		if path != "" && !validActorPreviewPath(path) {
+			return "", fmt.Errorf("path must be a valid absolute path starting with '/'")
+		}
+	}
+	if hasPort && path == "" {
+		path = "/"
+	}
+
+	mode := "cdp"
+	if rawMode, ok := args["mode"]; ok && rawMode != nil {
+		s, isStr := rawMode.(string)
+		if !isStr {
+			return "", fmt.Errorf("mode must be 'cdp' or 'iframe'")
+		}
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" {
+			if s != "cdp" && s != "iframe" {
+				return "", fmt.Errorf("mode must be 'cdp' or 'iframe'")
+			}
+			mode = s
+		}
+	}
+
+	var viewportMode, preset string
+	var presetW, presetH int
+	var mobile bool
+	if rawVP, ok := args["viewport"]; ok && rawVP != nil {
+		s, isStr := rawVP.(string)
+		if !isStr {
+			return "", fmt.Errorf("viewport must be a string preset")
+		}
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "":
+		case "responsive":
+			viewportMode = "responsive"
+		case "mobile":
+			viewportMode = "fixed"
+			preset = "mobile"
+			presetW, presetH = 390, 844
+			mobile = true
+		case "tablet":
+			viewportMode = "fixed"
+			preset = "tablet"
+			presetW, presetH = 768, 1024
+			mobile = true
+		case "laptop":
+			viewportMode = "fixed"
+			preset = "laptop"
+			presetW, presetH = 1280, 800
+		case "desktop":
+			viewportMode = "fixed"
+			preset = "desktop"
+			presetW, presetH = 1440, 900
+		default:
+			return "", fmt.Errorf("viewport must be one of: responsive, mobile, tablet, laptop, desktop")
+		}
+	}
+
+	width, hasWidth, err := optionalStrictIntArg(args, "width")
+	if err != nil {
+		return "", err
+	}
+	height, hasHeight, err := optionalStrictIntArg(args, "height")
+	if err != nil {
+		return "", err
+	}
+	if hasWidth && (width < 200 || width > 3840) {
+		return "", fmt.Errorf("width must be between 200 and 3840")
+	}
+	if hasHeight && (height < 200 || height > 3840) {
+		return "", fmt.Errorf("height must be between 200 and 3840")
+	}
+	if hasWidth != hasHeight && presetW == 0 {
+		return "", fmt.Errorf("both width and height (200..3840) must be provided for a fixed viewport")
+	}
+	if !hasWidth && presetW > 0 {
+		width = presetW
+	}
+	if !hasHeight && presetH > 0 {
+		height = presetH
+	}
+	if width > 0 && height > 0 {
+		viewportMode = "fixed"
+		if preset != "" && (width != presetW || height != presetH) {
+			preset = ""
+		}
+	}
+
+	zoom, err := parseShowPreviewZoom(args["zoom"])
+	if err != nil {
+		return "", err
+	}
+	if zoom == "" && viewportMode == "fixed" {
+		zoom = "fit"
+	}
+
+	var bookmarkName string
+	if rawBM, ok := args["bookmark_name"]; ok && rawBM != nil {
+		s, isStr := rawBM.(string)
+		if !isStr {
+			return "", fmt.Errorf("bookmark_name must be a string")
+		}
+		bookmarkName = strings.TrimSpace(s)
+		if bookmarkName != "" {
+			if utf8.RuneCountInString(bookmarkName) > actorPreviewMaxNameLen {
+				return "", fmt.Errorf("bookmark_name must be at most %d characters", actorPreviewMaxNameLen)
+			}
+			if strings.ContainsFunc(bookmarkName, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+				return "", fmt.Errorf("bookmark_name must not contain control characters")
+			}
+		}
+	}
+
+	captureScreenshot, screenshotPath, err := parseShowPreviewScreenshotArg(args["screenshot"], tc.bot.DefaultCwd)
+	if err != nil {
+		return "", err
+	}
+
+	fullPage, err := optionalStrictBoolArg(args, "full_page", false)
+	if err != nil {
+		return "", err
+	}
+	openUI, err := optionalStrictBoolArg(args, "open", true)
+	if err != nil {
+		return "", err
+	}
+	waitMs, hasWait, err := optionalStrictIntArg(args, "wait_ms")
+	if err != nil {
+		return "", err
+	}
+	if hasWait {
+		if waitMs < 0 {
+			waitMs = 0
+		} else if waitMs > 10000 {
+			waitMs = 10000
+		}
+	}
+
+	var driveRes model.PreviewDriveResult
+	if mode == "cdp" || captureScreenshot {
+		pc := e.previewController()
+		if pc == nil {
+			return "", fmt.Errorf("live CDP preview is not configured on this server")
+		}
+		driveRes, err = pc.DrivePodPreview(tc.ctx, tc.pod, model.PreviewDriveRequest{
+			Port:              port,
+			Path:              path,
+			Mode:              mode,
+			ViewportMode:      viewportMode,
+			Width:             width,
+			Height:            height,
+			DPR:               1,
+			Mobile:            mobile,
+			CaptureScreenshot: captureScreenshot,
+			ScreenshotPath:    screenshotPath,
+			FullPage:          fullPage,
+			WaitMs:            waitMs,
+		})
+		if err != nil {
+			return "", err
+		}
+	} else {
+		// Pure iframe mode without screenshot requires an explicit port.
+		if !hasPort || port < 1 || port > 65535 {
+			return "", fmt.Errorf("port (1..65535) is required when mode='iframe'")
+		}
+		if path == "" {
+			path = "/"
+		}
+		vpMode := viewportMode
+		if vpMode == "" {
+			vpMode = "responsive"
+		}
+		driveRes = model.PreviewDriveResult{
+			Port:         port,
+			Path:         path,
+			URL:          fmt.Sprintf("http://127.0.0.1:%d%s", port, path),
+			ViewportMode: vpMode,
+			Width:        width,
+			Height:       height,
+		}
+	}
+
+	if e.isPodLocked(tc.pod) {
+		return "", model.ErrPodLocked
+	}
+
+	var bookmarkID, bookmarkAction string
+	if bookmarkName != "" {
+		bmStore, ok := e.deps.Store.(actorPreviewBookmarkStore)
+		if !ok {
+			return "", fmt.Errorf("preview bookmarks are not supported by the current store")
+		}
+		existing, err := bmStore.ListPreviewBookmarks(tc.ctx, tc.pod.ID)
+		if err != nil {
+			return "", err
+		}
+		var matched *model.PreviewBookmark
+		for i := range existing {
+			if existing[i].Port == driveRes.Port && existing[i].Path == driveRes.Path {
+				matched = &existing[i]
+				break
+			}
+		}
+		if matched == nil {
+			for i := range existing {
+				if existing[i].Name == bookmarkName {
+					matched = &existing[i]
+					break
+				}
+			}
+		}
+		if matched != nil {
+			upd := *matched
+			upd.Name = bookmarkName
+			upd.Port = driveRes.Port
+			upd.Path = driveRes.Path
+			if err := bmStore.UpdatePreviewBookmark(tc.ctx, upd); err != nil {
+				return "", err
+			}
+			bookmarkID = upd.ID
+			bookmarkAction = "updated"
+		} else {
+			if len(existing) >= actorPreviewMaxBookmarks {
+				return "", fmt.Errorf("this Pod already has the maximum number of preview bookmarks (%d)", actorPreviewMaxBookmarks)
+			}
+			created, err := bmStore.CreatePreviewBookmark(tc.ctx, model.PreviewBookmark{
+				PodID: tc.pod.ID,
+				Name:  bookmarkName,
+				Port:  driveRes.Port,
+				Path:  driveRes.Path,
+			})
+			if err != nil {
+				return "", err
+			}
+			bookmarkID = created.ID
+			bookmarkAction = "created"
+		}
+	}
+
+	effectiveVPMode := driveRes.ViewportMode
+	if viewportMode != "" {
+		effectiveVPMode = viewportMode
+	}
+	if effectiveVPMode == "" {
+		effectiveVPMode = "responsive"
+	}
+	payloadW, payloadH := 0, 0
+	if effectiveVPMode == "fixed" {
+		payloadW = width
+		payloadH = height
+		if payloadW == 0 {
+			payloadW = driveRes.Width
+		}
+		if payloadH == 0 {
+			payloadH = driveRes.Height
+		}
+	}
+
+	if openUI && !e.isPodLocked(tc.pod) {
+		e.publish(model.SSEEvent{
+			Type:  "show_preview",
+			PodID: tc.pod.ID,
+			BotID: tc.bot.ID,
+			Payload: model.ShowPreviewPayload{
+				PodID:          tc.pod.ID,
+				BotID:          tc.bot.ID,
+				Port:           driveRes.Port,
+				Path:           driveRes.Path,
+				Mode:           mode,
+				ViewportMode:   effectiveVPMode,
+				Width:          payloadW,
+				Height:         payloadH,
+				Zoom:           zoom,
+				Preset:         preset,
+				BookmarkID:     bookmarkID,
+				BookmarkName:   bookmarkName,
+				ScreenshotPath: driveRes.ScreenshotPath,
+			},
+		})
+	}
+
+	var summary strings.Builder
+	if openUI {
+		fmt.Fprintf(&summary, "Opened Pod Preview (%s mode) at %s", mode, driveRes.URL)
+	} else {
+		fmt.Fprintf(&summary, "Updated live Pod Preview session (%s mode) at %s", mode, driveRes.URL)
+	}
+	if effectiveVPMode == "fixed" {
+		if preset != "" {
+			fmt.Fprintf(&summary, " [viewport: %s %dx%d, zoom: %s]", preset, payloadW, payloadH, zoom)
+		} else {
+			fmt.Fprintf(&summary, " [viewport: fixed %dx%d, zoom: %s]", payloadW, payloadH, zoom)
+		}
+	} else if zoom != "" {
+		fmt.Fprintf(&summary, " [viewport: responsive, zoom: %s]", zoom)
+	} else {
+		summary.WriteString(" [viewport: responsive]")
+	}
+	summary.WriteString(".")
+
+	if bookmarkID != "" {
+		fmt.Fprintf(&summary, "\nBookmark %s: %q -> port %d, path %s (id=%s).", bookmarkAction, bookmarkName, driveRes.Port, driveRes.Path, bookmarkID)
+	}
+	if driveRes.ScreenshotPath != "" {
+		fmt.Fprintf(&summary, "\nSaved screenshot: %s (%dx%d PNG, %d bytes). You can call view_image to visually inspect it or show_file to display it in the user's File Viewer.",
+			driveRes.ScreenshotPath, driveRes.ScreenshotWidth, driveRes.ScreenshotHeight, driveRes.ScreenshotBytes)
+	}
+	return summary.String(), nil
 }
 
 func (e *Engine) toolResolveToolError(tc *toolCtx, args map[string]any) (string, error) {

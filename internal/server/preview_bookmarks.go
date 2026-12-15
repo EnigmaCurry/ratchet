@@ -38,7 +38,7 @@ func (s *Server) requirePreviewBookmarks(w http.ResponseWriter, r *http.Request)
 		return model.Pod{}, nil, false
 	}
 	st := s.previewBookmarks()
-	if s.preview == nil || st == nil {
+	if (s.preview == nil && !s.previewCDPEnabled()) || st == nil {
 		writeError(w, http.StatusNotFound, "preview is not enabled")
 		return model.Pod{}, nil, false
 	}

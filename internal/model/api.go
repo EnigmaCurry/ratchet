@@ -34,7 +34,15 @@ type MeResponse struct {
 	ImageGenEnabled        bool    `json:"image_gen_enabled"`
 	ImageGenModel          string  `json:"image_gen_model,omitempty"`
 	AvatarShadersEnabled   bool    `json:"avatar_shaders_enabled"`
-	PreviewEnabled         bool    `json:"preview_enabled"` // Pod Preview is configured (RATCHET_PREVIEW_DOMAIN)
+	PreviewEnabled         bool    `json:"preview_enabled"`         // Pod Preview is configured (RATCHET_PREVIEW_DOMAIN)
+	PodPreviewEnabled      bool    `json:"pod_preview_enabled"`     // Native <iframe> & standalone tab preview enabled (RATCHET_PREVIEW_DOMAIN)
+	PodPreviewCDPEnabled   bool    `json:"pod_preview_cdp_enabled"` // Live Headless Chrome CDP preview enabled
+}
+
+// APIConfig is returned by GET /api/config to advertise server capabilities.
+type APIConfig struct {
+	PodPreviewEnabled    bool `json:"pod_preview_enabled"`     // true when RATCHET_PREVIEW_DOMAIN != "" (native <iframe> & standalone tab)
+	PodPreviewCDPEnabled bool `json:"pod_preview_cdp_enabled"` // true when Docker/sandbox Live Chrome CDP preview is available
 }
 
 // AccountProfileResponse is returned by GET/PUT /api/account/profile.

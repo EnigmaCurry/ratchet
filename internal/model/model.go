@@ -954,6 +954,24 @@ type ShowFilePayload struct {
 	EndLine   int    `json:"end_line,omitempty"`
 }
 
+// ShowPreviewPayload is the SSE payload emitted by the agent show_preview tool
+// so the Web UI opens or updates the Pod Preview pane.
+type ShowPreviewPayload struct {
+	PodID          string `json:"pod_id"`
+	BotID          string `json:"bot_id"`
+	Port           int    `json:"port"`
+	Path           string `json:"path"`
+	Mode           string `json:"mode"`          // "cdp" | "iframe"
+	ViewportMode   string `json:"viewport_mode"` // "responsive" | "fixed"
+	Width          int    `json:"width,omitempty"`
+	Height         int    `json:"height,omitempty"`
+	Zoom           string `json:"zoom,omitempty"`   // "fit" or percent string (e.g. "100")
+	Preset         string `json:"preset,omitempty"` // "mobile" | "tablet" | "laptop" | "desktop"
+	BookmarkID     string `json:"bookmark_id,omitempty"`
+	BookmarkName   string `json:"bookmark_name,omitempty"`
+	ScreenshotPath string `json:"screenshot_path,omitempty"`
+}
+
 // WorkspaceChangedPayload is the pod-scoped SSE payload emitted whenever a bot
 // tool or HTTP mutation modifies files or directories under /workspace. An
 // empty Paths slice signals a wildcard / unknown-scope mutation (e.g. bash or
@@ -1133,7 +1151,7 @@ type FetchResult struct {
 // UserID and AdminOnly control server-side tenant filtering and are never
 // serialized into the SSE JSON frame.
 type SSEEvent struct {
-	Type      string `json:"type"` // message_created, message_updated, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, workspace_changed, tts_speak, pods_reordered, bots_reordered
+	Type      string `json:"type"` // message_created, message_updated, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, show_preview, workspace_changed, tts_speak, pods_reordered, bots_reordered
 	PodID     string `json:"pod_id,omitempty"`
 	BotID     string `json:"bot_id,omitempty"`
 	Payload   any    `json:"payload"`

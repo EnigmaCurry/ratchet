@@ -56,6 +56,9 @@ type fakeStore struct {
 	pushDevices   map[string]model.PushDevice
 	pushPairCodes map[string]model.PushPairCode
 
+	previewBookmarks map[string][]model.PreviewBookmark
+	bookmarkSeq      int64
+
 	// Optional fault-injection hooks for admission rollback / recovery tests.
 	failNextAppend            error
 	failNextUpdateStatus      error
@@ -79,9 +82,49 @@ func newFakeStore() *fakeStore {
 		cachedSkills:  map[string][]model.SkillMeta{},
 		skillSources:  map[string]model.SkillSource{},
 		userSettings:  map[string]model.UserSettings{},
-		pushDevices:   map[string]model.PushDevice{},
-		pushPairCodes: map[string]model.PushPairCode{},
+		pushDevices:      map[string]model.PushDevice{},
+		pushPairCodes:    map[string]model.PushPairCode{},
+		previewBookmarks: map[string][]model.PreviewBookmark{},
 	}
+}
+
+func (s *fakeStore) ListPreviewBookmarks(_ context.Context, podID string) ([]model.PreviewBookmark, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := s.previewBookmarks[podID]
+	out := make([]model.PreviewBookmark, len(list))
+	copy(out, list)
+	return out, nil
+}
+
+func (s *fakeStore) CreatePreviewBookmark(_ context.Context, b model.PreviewBookmark) (model.PreviewBookmark, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b.ID == "" {
+		s.bookmarkSeq++
+		b.ID = fmt.Sprintf("bm-%d", s.bookmarkSeq)
+	}
+	if b.CreatedAt.IsZero() {
+		b.CreatedAt = time.Now().UTC()
+	}
+	b.SortOrder = len(s.previewBookmarks[b.PodID]) + 1
+	s.previewBookmarks[b.PodID] = append(s.previewBookmarks[b.PodID], b)
+	return b, nil
+}
+
+func (s *fakeStore) UpdatePreviewBookmark(_ context.Context, b model.PreviewBookmark) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := s.previewBookmarks[b.PodID]
+	for i := range list {
+		if list[i].ID == b.ID {
+			list[i].Name = b.Name
+			list[i].Port = b.Port
+			list[i].Path = b.Path
+			return nil
+		}
+	}
+	return errFakeNotFound
 }
 
 func (s *fakeStore) Close() error { return nil }

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -236,6 +237,10 @@ func (c *wsConn) CloseNormal(reason string) error {
 	_ = c.writeControl(0x8, payload)
 	return c.conn.Close()
 }
+
+// SetWriteDeadline sets the write deadline on the underlying socket. Setting a
+// short deadline also interrupts any stalled in-flight conn.Write holding wmu.
+func (c *wsConn) SetWriteDeadline(t time.Time) error { return c.conn.SetWriteDeadline(t) }
 
 // Close closes the underlying connection.
 func (c *wsConn) Close() error { return c.conn.Close() }

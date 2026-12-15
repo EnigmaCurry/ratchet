@@ -231,6 +231,7 @@ func main() {
 		Presence:        hub,
 		Push:            pushNotifier,
 	})
+	engine.SetPreviewController(srv)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -246,6 +247,7 @@ func main() {
 		}
 		srv.ClosePodSSHSessions(podID)
 		srv.ClosePodPreviewTunnels(podID)
+		srv.ClosePodCDPSessions(podID)
 		if bots, berr := st.ListBotsByPod(ctx, pod.ID); berr == nil {
 			for _, b := range bots {
 				engine.StopBot(b.ID)

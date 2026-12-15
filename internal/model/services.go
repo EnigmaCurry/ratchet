@@ -185,3 +185,48 @@ type LogStore interface {
 	List() []LogEntry
 	Clear()
 }
+
+// PreviewDriveRequest configures a bot-driven Pod preview navigation, viewport
+// override, and optional zoom-independent exact-state screenshot capture.
+type PreviewDriveRequest struct {
+	Port              int     // 0 = reuse active live CDP session port if open
+	Path              string  // "" = "/" (or reuse active live session path when Port == 0)
+	Mode              string  // "cdp" (default) | "iframe"
+	ViewportMode      string  // "" (keep/responsive) | "responsive" | "fixed"
+	Width             int     // 0 = keep current / default 1280
+	Height            int     // 0 = keep current / default 800
+	DPR               float64 // default 1
+	Mobile            bool
+	CaptureScreenshot bool
+	ScreenshotPath    string // optional custom /workspace/...png destination
+	FullPage          bool
+	WaitMs            int // clamped 0..10000
+}
+
+// PreviewDriveResult reports the resulting live preview state and any saved
+// screenshot metadata.
+type PreviewDriveResult struct {
+	Port             int
+	Path             string
+	URL              string
+	ViewportMode     string
+	Width            int
+	Height           int
+	ScreenshotPath   string
+	ScreenshotWidth  int
+	ScreenshotHeight int
+	ScreenshotBytes  int64
+}
+
+// PreviewController drives a Pod's shared live CDP preview session on behalf
+// of the show_preview bot tool without coupling internal/actor to internal/server.
+type PreviewController interface {
+	DrivePodPreview(ctx context.Context, pod Pod, req PreviewDriveRequest) (PreviewDriveResult, error)
+}
+
+// PreviewPortValidator is an optional capability on PreviewController used to
+// reject internal reserved ports (such as a Pod's active CDP debugging port)
+// even when show_preview runs in pure iframe mode.
+type PreviewPortValidator interface {
+	ValidatePreviewPort(ctx context.Context, pod Pod, port int) error
+}

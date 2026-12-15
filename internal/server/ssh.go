@@ -771,6 +771,7 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 						bg := context.Background()
 						s.podSSH.ClosePod(pod.ID)
 						s.ClosePodPreviewTunnels(pod.ID)
+						s.ClosePodCDPSessions(pod.ID)
 						if s.deps.Actor != nil && s.deps.Store != nil {
 							if bots, berr := s.deps.Store.ListBotsByPod(bg, pod.ID); berr == nil {
 								for _, b := range bots {
@@ -795,6 +796,7 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 		} else if errors.Is(err, model.ErrPodLocked) {
 			s.podSSH.ClosePod(pod.ID)
 			s.ClosePodPreviewTunnels(pod.ID)
+			s.ClosePodCDPSessions(pod.ID)
 			_ = ws.WriteJSON(map[string]any{"type": "locked"})
 		} else {
 			_ = ws.WriteJSON(map[string]any{"type": "error", "message": err.Error()})
