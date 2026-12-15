@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/store"
@@ -122,16 +124,19 @@ type previewProxy struct {
 	sandbox previewSandbox
 	store   previewStore
 	tunnels *previewTunnels
+	auth    *previewAuth
 	proxy   *httputil.ReverseProxy
 }
 
 type previewCtxKey struct{}
+type previewSessionCtxKey struct{}
 
 func newPreviewProxy(s *Server) *previewProxy {
 	p := &previewProxy{
 		s:       s,
 		domain:  s.deps.Cfg.PreviewDomain,
 		tunnels: newPreviewTunnels(),
+		auth:    newPreviewAuth(),
 	}
 	p.sandbox, _ = s.deps.Sandbox.(previewSandbox)
 	p.store, _ = s.deps.Store.(previewStore)
@@ -171,62 +176,73 @@ func (s *Server) requestHost(r *http.Request) string {
 }
 
 func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request, target previewTarget, ok bool) {
-	if !ok || strings.HasPrefix(r.URL.Path, previewReservedPrefix) {
+	if !ok {
 		p.writeError(w, r, http.StatusNotFound, "not_found", "Not found", "This preview address does not exist.", false)
 		return
 	}
+	// The reserved prefix belongs to the preview host itself and is never
+	// proxied, whatever the method.
+	reserved := strings.HasPrefix(r.URL.Path, previewReservedPrefix)
 	if p.sandbox == nil || p.store == nil {
 		p.writeError(w, r, http.StatusServiceUnavailable, "unavailable", "Preview unavailable", "This Ratchet instance cannot proxy into Pods.", false)
 		return
 	}
-	userID, ok := p.authenticate(r)
-	if !ok {
-		p.writeError(w, r, http.StatusForbidden, "auth_required", "Sign-in required", "Open this preview from Ratchet.", false)
-		return
-	}
+	// A hostname whose key matches no Pod answers exactly like one the
+	// caller has no session for, so hostnames cannot be used to probe for
+	// Pods.
 	pod, err := p.store.GetPodByPreviewKey(r.Context(), target.key)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
 			p.writeError(w, r, http.StatusInternalServerError, "error", "Preview error", "Could not look up this preview.", false)
 			return
 		}
+		p.writeAuthRequired(w, r)
+		return
+	}
+	if r.URL.Path == previewReservedPrefix+"enter" && r.Method == http.MethodGet {
+		p.serveEnter(w, r, pod, target)
+		return
+	}
+	if reserved {
 		p.writeError(w, r, http.StatusNotFound, "not_found", "Not found", "This preview address does not exist.", false)
 		return
 	}
-	// Owner only. A Pod the user cannot own answers exactly like one that
-	// does not exist, so preview hostnames cannot be used to probe for Pods.
-	allowed, err := p.s.deps.Store.CheckPodAccess(r.Context(), userID, pod.ID, model.PodRoleOwner)
-	if err != nil || !allowed {
-		p.writeError(w, r, http.StatusNotFound, "not_found", "Not found", "This preview address does not exist.", false)
+	// A valid session means: this Pod, this port, a login that still holds,
+	// and a user who still owns the Pod. All of it is re-checked per request.
+	sess, ok := p.authenticate(r, pod, target.port)
+	if !ok {
+		p.writeAuthRequired(w, r)
 		return
 	}
 	if p.s.isPodLocked(pod) {
 		p.writeError(w, r, http.StatusLocked, "pod_locked", "Pod is locked", "Unlock this Pod in Ratchet to preview it.", false)
 		return
 	}
-	p.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), previewCtxKey{}, target)))
+	ctx := context.WithValue(r.Context(), previewCtxKey{}, target)
+	ctx = context.WithValue(ctx, previewSessionCtxKey{}, sess)
+	p.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
-// authenticate identifies the user a preview request belongs to.
-//
-// Phase 1 has no preview session yet (the ticket handoff comes next), so the
-// only supported case is the dev bypass: in RATCHET_AUTH_MODE=dev every
-// request is the configured dev user, exactly as on the main host. Every
-// other mode is refused outright.
-func (p *previewProxy) authenticate(r *http.Request) (userID string, ok bool) {
-	cfg := p.s.deps.Cfg
-	if cfg.EffectiveAuthMode() != "dev" {
-		return "", false
+func (p *previewProxy) writeAuthRequired(w http.ResponseWriter, r *http.Request) {
+	p.writeError(w, r, http.StatusForbidden, "auth_required", "Sign-in required", "Open this preview from Ratchet.", false)
+}
+
+// originFor returns the browser origin of a preview target. Preview hostnames
+// are served by the same listener as the main app, so they share the main
+// origin's scheme and port.
+func (p *previewProxy) originFor(mainOrigin string, target previewTarget) string {
+	scheme, port := "https", ""
+	if u, err := url.Parse(mainOrigin); err == nil {
+		if u.Scheme != "" {
+			scheme = u.Scheme
+		}
+		port = u.Port()
 	}
-	dev := strings.TrimSpace(cfg.DevUser)
-	if dev == "" {
-		return "", false
+	origin := scheme + "://" + strconv.Itoa(target.port) + "-" + target.key + "." + p.domain
+	if port != "" {
+		origin += ":" + port
 	}
-	u, err := p.s.deps.Store.GetUser(r.Context(), dev)
-	if err != nil {
-		return "", false
-	}
-	return u.ID, true
+	return origin
 }
 
 // rewrite points the outbound request at the Pod's tunnel and makes it look,
@@ -257,6 +273,9 @@ func (p *previewProxy) rewrite(pr *httputil.ProxyRequest) {
 	// behind this port is untrusted and has no use for it.
 	pr.Out.Header.Set("X-Forwarded-Host", publicHost)
 	pr.Out.Header.Set("X-Forwarded-Proto", scheme)
+
+	// The preview cookies authenticate the owner to Ratchet, not to the Pod.
+	stripPreviewRequestCookies(pr.Out.Header)
 
 	// Dev servers check Origin (WebSocket upgrades) and Referer against their
 	// own address, so present the preview origin as the upstream one.
@@ -304,11 +323,16 @@ func (p *previewProxy) dial(ctx context.Context, _, addr string) (net.Conn, erro
 	return p.tunnels.track(pod.ID, conn), nil
 }
 
-// modifyResponse rewrites redirects the Pod's server addressed to itself
-// (http://localhost:<port>/...) into relative ones, so they stay on the
+// modifyResponse adjusts the Pod's response for where it is being shown:
+// framing is limited to Ratchet, the app's cookies are made to work (and
+// confined to this hostname), and redirects the Pod's server addressed to
+// itself (http://localhost:<port>/...) are made relative so they stay on the
 // preview hostname.
 func (p *previewProxy) modifyResponse(resp *http.Response) error {
 	target, _ := resp.Request.Context().Value(previewCtxKey{}).(previewTarget)
+	sess, _ := resp.Request.Context().Value(previewSessionCtxKey{}).(previewSession)
+	rewritePreviewFraming(resp.Header, sess.mainOrigin)
+	rewritePreviewSetCookies(resp.Header, sess.mode == previewModeIframe)
 	loc := resp.Header.Get("Location")
 	if loc == "" {
 		return nil
@@ -365,7 +389,12 @@ func (p *previewProxy) writeError(w http.ResponseWriter, r *http.Request, status
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	// The page's one script tells a framing Ratchet tab which error this is,
+	// so the app can react (mint a new ticket, offer to wake the Pod). The
+	// message carries only the code and status, nothing secret, so it is safe
+	// to post even when the main origin is not pinned in config.
+	nonce, _, _ := auth.GenerateToken()
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-"+nonce+"'")
 	h.Set("X-Ratchet-Preview-Error", code)
 	w.WriteHeader(status)
 	if r.Method == http.MethodHead {
@@ -375,12 +404,20 @@ func (p *previewProxy) writeError(w http.ResponseWriter, r *http.Request, status
 	if retry && r.Method == http.MethodGet {
 		refresh = `<meta http-equiv="refresh" content="3">`
 	}
+	parentOrigin := "*"
+	if o := strings.TrimRight(p.s.deps.Cfg.EffectiveOrigin(), "/"); o != "" {
+		parentOrigin = o
+	}
+	msg, _ := json.Marshal(map[string]any{"source": "ratchet-preview", "code": code, "status": status})
+	target, _ := json.Marshal(parentOrigin)
 	fmt.Fprintf(w, `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">%s
 <title>%s</title>
 <style>body{font:15px/1.5 system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#16181d;color:#d8dbe2}main{max-width:32rem;padding:2rem}h1{font-size:1.15rem;margin:0 0 .5rem}p{margin:0;color:#9aa1ad}</style>
-</head><body><main><h1>%s</h1><p>%s</p></main></body></html>
-`, refresh, html.EscapeString(title), html.EscapeString(title), html.EscapeString(detail))
+</head><body><main><h1>%s</h1><p>%s</p></main>
+<script nonce="%s">if (window.parent !== window) window.parent.postMessage(%s, %s);</script>
+</body></html>
+`, refresh, html.EscapeString(title), html.EscapeString(title), html.EscapeString(detail), nonce, msg, target)
 }
 
 // previewTunnels tracks every open exec tunnel by Pod. It enforces the per-Pod
@@ -492,11 +529,13 @@ func (c *previewTunnel) Close() error {
 	return c.err
 }
 
-// ClosePodPreviewTunnels closes every open preview connection into the Pod
-// (idle, in flight, WebSocket or streaming). Call it whenever the Pod is
-// locked, reset or deleted.
+// ClosePodPreviewTunnels ends every preview of the Pod: its preview sessions
+// and pending tickets are dropped, and every open connection into it (idle,
+// in flight, WebSocket or streaming) is closed. Call it whenever the Pod is
+// locked, reset or deleted. Previewing it again takes a new ticket.
 func (s *Server) ClosePodPreviewTunnels(podID string) {
 	if s.preview != nil {
+		s.preview.auth.dropPod(podID)
 		s.preview.tunnels.closePod(podID)
 	}
 }

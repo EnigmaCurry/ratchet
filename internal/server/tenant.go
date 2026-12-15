@@ -373,6 +373,9 @@ func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if updated.Disabled {
 		_ = s.deps.Store.DeleteAllAuthSessions(r.Context(), updated.ID)
+		// Disabling also ends the user's previews in proxy and dev modes,
+		// which have no login session to delete.
+		s.RevalidatePreviewSessions(r.Context())
 	}
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -390,6 +393,7 @@ func (s *Server) handleAdminRevokeUserSessions(w http.ResponseWriter, r *http.Re
 		s.writeStoreError(w, err)
 		return
 	}
+	s.RevalidatePreviewSessions(r.Context())
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

@@ -242,6 +242,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("PUT /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePod))
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleDeletePod))
 	authed.HandleFunc("GET /api/pods/{podID}/preview", s.handleGetPodPreview)
+	authed.HandleFunc("POST /api/pods/{podID}/preview/sessions", s.handleCreatePodPreviewSession)
+	authed.HandleFunc("POST /api/pods/{podID}/preview/keepalive", s.handlePodPreviewKeepalive)
 	authed.HandleFunc("GET /api/pods/{podID}/vm", s.withPodAccess(model.PodRoleViewer, s.handleGetPodVM))
 	authed.HandleFunc("POST /api/pods/{podID}/vm/reset", s.withPodAccess(model.PodRoleEditor, s.handleResetPodVM))
 	authed.HandleFunc("GET /api/pods/{podID}/container", s.withPodAccess(model.PodRoleViewer, s.handleGetPodVM))

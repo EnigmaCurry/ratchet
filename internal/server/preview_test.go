@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -83,12 +84,19 @@ type previewEnv struct {
 	srv     *server.Server
 	st      *store.SQLiteStore
 	sb      *previewSandbox
+	mode    string
 	userID  string
 	otherID string
+	// login is the main-host session cookie (fido mode only).
+	login   *http.Cookie
+	loginID string
 }
 
-// newPreviewEnv builds a dev-mode server with Preview enabled. authMode
-// overrides the auth mode ("" means dev).
+const previewMainOrigin = "https://ratchet.test"
+
+// newPreviewEnv builds a server with Preview enabled. authMode is "dev"
+// (the default for ""), "fido" or "proxy". In fido mode the test user has a
+// real login session, whose cookie main-host requests carry.
 func newPreviewEnv(t *testing.T, authMode string) *previewEnv {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
@@ -108,20 +116,53 @@ func newPreviewEnv(t *testing.T, authMode string) *previewEnv {
 	if err != nil {
 		t.Fatalf("EnsureUser other: %v", err)
 	}
-	sb := newPreviewSandbox()
-	srv := server.New(server.Deps{
-		Cfg: config.Config{
-			AuthMode:      authMode,
-			DevUser:       previewTestUser,
-			PreviewDomain: previewTestDomain,
-			ListenAddr:    "127.0.0.1:8443",
-		},
+	e := &previewEnv{t: t, st: st, sb: newPreviewSandbox(), mode: authMode, userID: u.ID, otherID: other.ID}
+	cfg := config.Config{
+		AuthMode:       authMode,
+		DevUser:        previewTestUser,
+		AuthUserHeader: "X-Auth-Request-Email",
+		PublicURL:      previewMainOrigin,
+		PreviewDomain:  previewTestDomain,
+		ListenAddr:     "127.0.0.1:443",
+		SessionTTLS:    3600,
+	}
+	var mw func(http.Handler) http.Handler
+	switch authMode {
+	case "fido":
+		mw = auth.SessionMiddleware(auth.SessionMiddlewareOptions{
+			LookupSession: st.GetAuthSessionByTokenHash,
+			TouchSession:  st.TouchAuthSession,
+			SecureCookies: true,
+		})
+		e.login, e.loginID = e.newLogin(u.ID)
+	case "proxy":
+		cfg.DevUser = ""
+		mw = auth.Middleware(cfg.AuthUserHeader, "")
+	default:
+		mw = auth.DevMiddleware(previewTestUser)
+	}
+	e.srv = server.New(server.Deps{
+		Cfg:             cfg,
 		Store:           st,
-		Sandbox:         sb,
-		AuthMiddleware:  auth.DevMiddleware(previewTestUser),
+		Sandbox:         e.sb,
+		AuthMiddleware:  mw,
 		UserFromContext: auth.UserFromContext,
 	})
-	return &previewEnv{t: t, srv: srv, st: st, sb: sb, userID: u.ID, otherID: other.ID}
+	return e
+}
+
+// newLogin creates a login session for userID and returns its cookie and ID.
+func (e *previewEnv) newLogin(userID string) (*http.Cookie, string) {
+	e.t.Helper()
+	raw, hash, err := auth.GenerateToken()
+	if err != nil {
+		e.t.Fatalf("GenerateToken: %v", err)
+	}
+	sess, err := e.st.CreateAuthSession(context.Background(), model.AuthSession{TokenHash: hash, User: userID})
+	if err != nil {
+		e.t.Fatalf("CreateAuthSession: %v", err)
+	}
+	return &http.Cookie{Name: auth.SessionCookieName(true), Value: raw}, sess.ID
 }
 
 // pod creates a Pod owned by ownerID and returns it with its preview key.
@@ -153,22 +194,108 @@ func previewHost(port int, key string) string {
 }
 
 // do sends one request to the server in-process, addressed to host.
-func (e *previewEnv) do(method, host, path string, mod func(*http.Request)) *httptest.ResponseRecorder {
+func (e *previewEnv) do(method, host, path string, mods ...func(*http.Request)) *httptest.ResponseRecorder {
 	e.t.Helper()
 	req := httptest.NewRequest(method, "http://"+host+path, nil)
 	req.Host = host
-	if mod != nil {
-		mod(req)
+	for _, mod := range mods {
+		if mod != nil {
+			mod(req)
+		}
 	}
 	rr := httptest.NewRecorder()
 	e.srv.ServeHTTP(rr, req)
 	return rr
 }
 
+func withCookies(cookies ...*http.Cookie) func(*http.Request) {
+	return func(r *http.Request) {
+		for _, c := range cookies {
+			if c != nil {
+				r.AddCookie(c)
+			}
+		}
+	}
+}
+
+// main sends an authenticated request to the main host the way the app would:
+// with the login (cookie or proxy header) and a same-origin Origin header.
+func (e *previewEnv) main(method, path, body string, login *http.Cookie) *httptest.ResponseRecorder {
+	e.t.Helper()
+	var rd io.Reader
+	if body != "" {
+		rd = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, previewMainOrigin+path, rd)
+	req.Host = "ratchet.test"
+	req.Header.Set("Origin", previewMainOrigin)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if login != nil {
+		req.AddCookie(login)
+	}
+	if e.mode == "proxy" {
+		req.Header.Set("X-Auth-Request-Email", previewTestUser)
+	}
+	rr := httptest.NewRecorder()
+	e.srv.ServeHTTP(rr, req)
+	return rr
+}
+
+// mint asks the main host for a preview ticket and returns the enter URL.
+func (e *previewEnv) mint(pod model.Pod, port int, path, mode string) *url.URL {
+	e.t.Helper()
+	body, _ := json.Marshal(map[string]any{"port": port, "path": path, "mode": mode})
+	rr := e.main(http.MethodPost, "/api/pods/"+pod.ID+"/preview/sessions", string(body), e.login)
+	if rr.Code != http.StatusOK {
+		e.t.Fatalf("mint ticket: %d %q", rr.Code, rr.Body.String())
+	}
+	var out struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		e.t.Fatalf("decode ticket: %v", err)
+	}
+	u, err := url.Parse(out.URL)
+	if err != nil {
+		e.t.Fatalf("parse ticket url %q: %v", out.URL, err)
+	}
+	return u
+}
+
+// enter redeems a ticket URL on its preview host.
+func (e *previewEnv) enter(u *url.URL) *httptest.ResponseRecorder {
+	e.t.Helper()
+	return e.do(http.MethodGet, u.Host, u.RequestURI())
+}
+
+// open runs the whole handoff for one Pod port and returns the preview cookie.
+func (e *previewEnv) open(pod model.Pod, port int, mode string) *http.Cookie {
+	e.t.Helper()
+	rr := e.enter(e.mint(pod, port, "/", mode))
+	if rr.Code != http.StatusSeeOther {
+		e.t.Fatalf("enter: %d %q", rr.Code, rr.Body.String())
+	}
+	cookies := rr.Result().Cookies()
+	if len(cookies) != 1 {
+		e.t.Fatalf("enter set %d cookies, want 1", len(cookies))
+	}
+	return cookies[0]
+}
+
 func wantPreviewError(t *testing.T, rr *httptest.ResponseRecorder, status int, code string) {
 	t.Helper()
 	if rr.Code != status || rr.Header().Get("X-Ratchet-Preview-Error") != code {
 		t.Fatalf("got %d %q, want %d %q (body %q)", rr.Code, rr.Header().Get("X-Ratchet-Preview-Error"), status, code, rr.Body.String())
+	}
+}
+
+// wantProxied fails unless the response came from the Pod's server.
+func wantProxied(t *testing.T, rr *httptest.ResponseRecorder) {
+	t.Helper()
+	if rr.Code != http.StatusOK || rr.Header().Get("X-Ratchet-Preview-Error") != "" {
+		t.Fatalf("not proxied: %d %q (body %q)", rr.Code, rr.Header().Get("X-Ratchet-Preview-Error"), rr.Body.String())
 	}
 }
 
@@ -186,15 +313,17 @@ func TestPreviewProxiesToThePodPort(t *testing.T) {
 	pod, key := e.pod("alpha", e.userID)
 	e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
 	host := previewHost(3000, key)
+	session := e.open(pod, 3000, "iframe")
 
-	rr := e.do(http.MethodGet, host, "/some/path?q=1", func(r *http.Request) {
+	rr := e.do(http.MethodGet, host, "/some/path?q=1", withCookies(session), func(r *http.Request) {
 		r.Header.Set("Origin", "http://"+host)
 		r.Header.Set("Referer", "http://"+host+"/page?x=1")
 		r.Header.Set("X-Forwarded-For", "203.0.113.9")
+		r.AddCookie(&http.Cookie{Name: "app_session", Value: "keep-me"})
+		r.AddCookie(&http.Cookie{Name: "__Host-ratchet-preview-tab", Value: "stale"})
+		r.AddCookie(&http.Cookie{Name: "__Host-ratchet_session", Value: "must-never-arrive"})
 	})
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, body %q", rr.Code, rr.Body.String())
-	}
+	wantProxied(t, rr)
 	var seen struct {
 		Path   string
 		Host   string
@@ -223,6 +352,10 @@ func TestPreviewProxiesToThePodPort(t *testing.T) {
 	if got := seen.Header.Get("X-Forwarded-For"); got != "" {
 		t.Errorf("upstream X-Forwarded-For = %q, want none", got)
 	}
+	// Ratchet's cookies stop at the proxy; the app's own pass through.
+	if got := seen.Header.Get("Cookie"); got != "app_session=keep-me" {
+		t.Errorf("upstream Cookie = %q, want only the app's cookie", got)
+	}
 	// The main app's framing ban must not be stamped on proxied pages.
 	if got := rr.Header().Get("X-Frame-Options"); got != "" {
 		t.Errorf("X-Frame-Options = %q on a proxied response, want none", got)
@@ -233,8 +366,9 @@ func TestPreviewLeavesAForeignOriginAlone(t *testing.T) {
 	e := newPreviewEnv(t, "")
 	pod, key := e.pod("alpha", e.userID)
 	e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+	session := e.open(pod, 3000, "iframe")
 
-	rr := e.do(http.MethodGet, previewHost(3000, key), "/", func(r *http.Request) {
+	rr := e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session), func(r *http.Request) {
 		r.Header.Set("Origin", "https://evil.example")
 	})
 	if !strings.Contains(rr.Body.String(), "https://evil.example") {
@@ -250,12 +384,13 @@ func TestPreviewNeverReusesATunnelAcrossPods(t *testing.T) {
 	podB, keyB := e.pod("beta", e.userID)
 	e.backend(podA, 3000, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "from A") }))
 	e.backend(podB, 3000, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "from B") }))
+	sessA, sessB := e.open(podA, 3000, "iframe"), e.open(podB, 3000, "iframe")
 
 	for i := 0; i < 3; i++ {
-		if got := e.do(http.MethodGet, previewHost(3000, keyA), "/", nil).Body.String(); got != "from A" {
+		if got := e.do(http.MethodGet, previewHost(3000, keyA), "/", withCookies(sessA)).Body.String(); got != "from A" {
 			t.Fatalf("round %d: pod A's hostname served %q", i, got)
 		}
-		if got := e.do(http.MethodGet, previewHost(3000, keyB), "/", nil).Body.String(); got != "from B" {
+		if got := e.do(http.MethodGet, previewHost(3000, keyB), "/", withCookies(sessB)).Body.String(); got != "from B" {
 			t.Fatalf("round %d: pod B's hostname served %q", i, got)
 		}
 	}
@@ -266,32 +401,195 @@ func TestPreviewNeverReusesATunnelAcrossPods(t *testing.T) {
 	}
 }
 
-func TestPreviewIsOwnerOnly(t *testing.T) {
+// A session is good for exactly the Pod and port its ticket named.
+func TestPreviewSessionIsBoundToItsPodAndPort(t *testing.T) {
 	e := newPreviewEnv(t, "")
-	pod, key := e.pod("theirs", e.otherID)
-	e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+	podA, keyA := e.pod("alpha", e.userID)
+	podB, keyB := e.pod("beta", e.userID)
+	for _, p := range []model.Pod{podA, podB} {
+		e.backend(p, 3000, http.HandlerFunc(echoHeaders))
+		e.backend(p, 4000, http.HandlerFunc(echoHeaders))
+	}
+	sessA := e.open(podA, 3000, "iframe")
 
-	// Another user's Pod answers exactly like a Pod that does not exist.
-	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", nil), http.StatusNotFound, "not_found")
-	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, "aaaaaaaaaaaaaaaa"), "/", nil), http.StatusNotFound, "not_found")
+	wantProxied(t, e.do(http.MethodGet, previewHost(3000, keyA), "/", withCookies(sessA)))
+	// The owner's own other Pod, and another port of the same Pod, both
+	// refuse it.
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, keyB), "/", withCookies(sessA)), http.StatusForbidden, "auth_required")
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(4000, keyA), "/", withCookies(sessA)), http.StatusForbidden, "auth_required")
+	// No cookie, a made-up cookie, and a hostname for no Pod all look alike.
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, keyA), "/"), http.StatusForbidden, "auth_required")
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, keyA), "/", withCookies(&http.Cookie{Name: sessA.Name, Value: "forged"})), http.StatusForbidden, "auth_required")
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, "aaaaaaaaaaaaaaaa"), "/", withCookies(sessA)), http.StatusForbidden, "auth_required")
+	if n := e.sb.totalDials(); n != 1 {
+		t.Fatalf("%d tunnels dialed, want 1 (only the authorized request)", n)
+	}
+}
+
+func TestPreviewTicketsAreOwnerOnly(t *testing.T) {
+	e := newPreviewEnv(t, "")
+	theirs, key := e.pod("theirs", e.otherID)
+	e.backend(theirs, 3000, http.HandlerFunc(echoHeaders))
+
+	// Another user's Pod: no ticket, and the same answer as a missing Pod.
+	rr := e.main(http.MethodPost, "/api/pods/"+theirs.ID+"/preview/sessions", `{"port":3000}`, e.login)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("ticket for another user's pod: %d %q, want 404", rr.Code, rr.Body.String())
+	}
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/"), http.StatusForbidden, "auth_required")
 	if n := e.sb.totalDials(); n != 0 {
 		t.Fatalf("%d tunnel(s) dialed for requests that were refused", n)
 	}
 }
 
-// Until preview sessions exist, only the dev bypass may reach a Pod. Every
-// other auth mode is refused before the Pod is even looked up.
-func TestPreviewRefusesNonDevAuthModes(t *testing.T) {
-	for _, mode := range []string{"fido", "proxy"} {
-		t.Run(mode, func(t *testing.T) {
-			e := newPreviewEnv(t, mode)
-			pod, key := e.pod("alpha", e.userID)
-			e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
-			wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", nil), http.StatusForbidden, "auth_required")
-			if n := e.sb.totalDials(); n != 0 {
-				t.Fatalf("%d tunnel(s) dialed in %s mode", n, mode)
+// The user is re-checked on every request, not just when the ticket is made.
+func TestPreviewEndsWhenTheUserIsDisabled(t *testing.T) {
+	e := newPreviewEnv(t, "")
+	pod, key := e.pod("alpha", e.userID)
+	e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+	session := e.open(pod, 3000, "iframe")
+	wantProxied(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)))
+
+	if _, err := e.st.UpdateUserAdmin(context.Background(), model.User{ID: e.userID, Username: previewTestUser, Role: model.UserRoleAdmin, Disabled: true}); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)), http.StatusForbidden, "auth_required")
+}
+
+func TestPreviewTicketRules(t *testing.T) {
+	e := newPreviewEnv(t, "")
+	pod, key := e.pod("alpha", e.userID)
+	other, otherKey := e.pod("beta", e.userID)
+	e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+	e.backend(other, 3000, http.HandlerFunc(echoHeaders))
+	now := time.Now()
+	e.srv.SetPreviewClock(func() time.Time { return now })
+
+	t.Run("single use", func(t *testing.T) {
+		u := e.mint(pod, 3000, "/start?x=1", "iframe")
+		first := e.enter(u)
+		if first.Code != http.StatusSeeOther || first.Header().Get("Location") != "/start?x=1" {
+			t.Fatalf("first use: %d Location %q", first.Code, first.Header().Get("Location"))
+		}
+		if first.Header().Get("Cache-Control") != "no-store" || first.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Errorf("enter must not be cached or leak the ticket by Referer: %v", first.Header())
+		}
+		wantPreviewError(t, e.enter(u), http.StatusForbidden, "auth_required")
+	})
+
+	t.Run("expires", func(t *testing.T) {
+		u := e.mint(pod, 3000, "/", "iframe")
+		now = now.Add(31 * time.Second)
+		wantPreviewError(t, e.enter(u), http.StatusForbidden, "auth_required")
+	})
+
+	t.Run("bound to its pod and port", func(t *testing.T) {
+		for _, host := range []string{previewHost(3000, otherKey), previewHost(4000, key)} {
+			u := e.mint(pod, 3000, "/", "iframe")
+			wantPreviewError(t, e.do(http.MethodGet, host, u.RequestURI()), http.StatusForbidden, "auth_required")
+			// Presenting it on the wrong host spent it.
+			wantPreviewError(t, e.enter(u), http.StatusForbidden, "auth_required")
+		}
+	})
+
+	t.Run("GET only", func(t *testing.T) {
+		u := e.mint(pod, 3000, "/", "iframe")
+		wantPreviewError(t, e.do(http.MethodPost, u.Host, u.RequestURI()), http.StatusNotFound, "not_found")
+	})
+
+	t.Run("next must stay on the preview host", func(t *testing.T) {
+		for _, next := range []string{"//evil.example", "/\\evil.example", "https://evil.example/", "evil", "/a\r\nSet-Cookie: x=1", "/a\nb"} {
+			// The API refuses to mint it...
+			body, _ := json.Marshal(map[string]any{"port": 3000, "path": next})
+			if rr := e.main(http.MethodPost, "/api/pods/"+pod.ID+"/preview/sessions", string(body), e.login); rr.Code != http.StatusBadRequest {
+				t.Errorf("mint with path %q: %d, want 400", next, rr.Code)
 			}
-		})
+			// ...and enter refuses it even on a genuine ticket whose next
+			// was swapped afterwards.
+			u := e.mint(pod, 3000, "/", "iframe")
+			q := u.Query()
+			q.Set("next", next)
+			u.RawQuery = q.Encode()
+			rr := e.enter(u)
+			wantPreviewError(t, rr, http.StatusForbidden, "auth_required")
+			if rr.Header().Get("Location") != "" || len(rr.Result().Cookies()) != 0 {
+				t.Errorf("next %q: refused enter still redirected or set a cookie", next)
+			}
+		}
+	})
+
+	t.Run("bad requests", func(t *testing.T) {
+		for _, body := range []string{`{"port":0}`, `{"port":65536}`, `{"port":3000,"mode":"popup"}`, `{"port":3000,"path":"/__ratchet_preview/enter"}`, `not json`} {
+			if rr := e.main(http.MethodPost, "/api/pods/"+pod.ID+"/preview/sessions", body, e.login); rr.Code != http.StatusBadRequest {
+				t.Errorf("mint %s: %d, want 400", body, rr.Code)
+			}
+		}
+	})
+}
+
+func TestPreviewCookiesPerMode(t *testing.T) {
+	e := newPreviewEnv(t, "")
+	pod, key := e.pod("alpha", e.userID)
+	e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+
+	iframe := e.open(pod, 3000, "iframe")
+	if iframe.Name != "__Host-ratchet-preview" || !iframe.HttpOnly || !iframe.Secure || iframe.Path != "/" || iframe.Domain != "" ||
+		iframe.SameSite != http.SameSiteNoneMode || !iframe.Partitioned {
+		t.Errorf("iframe cookie = %+v; want __Host-ratchet-preview, HttpOnly, Secure, Path=/, SameSite=None, Partitioned", iframe)
+	}
+	tab := e.open(pod, 3000, "tab")
+	if tab.Name != "__Host-ratchet-preview-tab" || !tab.HttpOnly || !tab.Secure || tab.Path != "/" || tab.Domain != "" ||
+		tab.SameSite != http.SameSiteLaxMode || tab.Partitioned {
+		t.Errorf("tab cookie = %+v; want __Host-ratchet-preview-tab, HttpOnly, Secure, Path=/, SameSite=Lax, not Partitioned", tab)
+	}
+
+	host := previewHost(3000, key)
+	// Each works alone, and a request carrying both (the same-site layout
+	// sends both) works too.
+	wantProxied(t, e.do(http.MethodGet, host, "/", withCookies(iframe)))
+	wantProxied(t, e.do(http.MethodGet, host, "/", withCookies(tab)))
+	wantProxied(t, e.do(http.MethodGet, host, "/", withCookies(iframe, tab)))
+	// A dead iframe cookie beside a live tab cookie must not block the tab.
+	wantProxied(t, e.do(http.MethodGet, host, "/", withCookies(&http.Cookie{Name: iframe.Name, Value: "stale"}, tab)))
+}
+
+func TestPreviewRewritesFramingAndCookies(t *testing.T) {
+	e := newPreviewEnv(t, "")
+	pod, key := e.pod("alpha", e.userID)
+	e.backend(pod, 3000, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		h := w.Header()
+		h.Set("X-Frame-Options", "DENY")
+		h.Add("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+		h.Add("Content-Security-Policy", "frame-ancestors 'self', script-src 'self'; Frame-Ancestors https://x.example")
+		h.Add("Set-Cookie", "sid=abc; Path=/; Domain=preview.test; SameSite=Strict; HttpOnly")
+		h.Add("Set-Cookie", "plain=1")
+		h.Add("Set-Cookie", "__Host-ratchet-preview=hijack; Path=/; Secure")
+		h.Add("Set-Cookie", "__Host-ratchet-preview-tab=hijack; Path=/; Secure")
+		h.Add("Set-Cookie", "__Host-ratchet_session=hijack; Path=/; Secure")
+	}))
+	host := previewHost(3000, key)
+
+	for mode, wantCookies := range map[string][]string{
+		// Framed: third-party context, so the app's SameSite is replaced.
+		"iframe": {"sid=abc; Path=/; HttpOnly; Secure; SameSite=None; Partitioned", "plain=1; Secure; SameSite=None; Partitioned"},
+		// Tab: first-party, so the app's SameSite stands.
+		"tab": {"sid=abc; Path=/; SameSite=Strict; HttpOnly; Secure", "plain=1; Secure"},
+	} {
+		rr := e.do(http.MethodGet, host, "/", withCookies(e.open(pod, 3000, mode)))
+		if got := rr.Header().Values("X-Frame-Options"); len(got) != 0 {
+			t.Errorf("%s: X-Frame-Options = %v, want none", mode, got)
+		}
+		// Every frame-ancestors the Pod sent is gone, in whichever header or
+		// comma-separated policy it was, and Ratchet's is the only one left.
+		wantCSP := []string{"default-src 'self'", "script-src 'self'", "frame-ancestors " + previewMainOrigin}
+		if got := rr.Header().Values("Content-Security-Policy"); strings.Join(got, " | ") != strings.Join(wantCSP, " | ") {
+			t.Errorf("%s: CSP = %q, want %q", mode, got, wantCSP)
+		}
+		// Domain is stripped (it would send the cookie to every other
+		// preview) and Ratchet's own cookie names cannot be set by a Pod.
+		if got := rr.Header().Values("Set-Cookie"); strings.Join(got, " | ") != strings.Join(wantCookies, " | ") {
+			t.Errorf("%s: Set-Cookie = %q, want %q", mode, got, wantCookies)
+		}
 	}
 }
 
@@ -299,26 +597,31 @@ func TestPreviewHostNeverServesTheMainApp(t *testing.T) {
 	e := newPreviewEnv(t, "")
 	pod, key := e.pod("alpha", e.userID)
 	e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+	session := e.open(pod, 3000, "iframe")
 
-	// On a valid target, /api/* and /healthz go to the Pod, not to Ratchet.
+	// On a valid target, /api/* and /healthz go to the Pod, not to Ratchet...
 	for _, path := range []string{"/api/me", "/healthz", "/api/pods"} {
-		rr := e.do(http.MethodGet, previewHost(3000, key), path, nil)
+		rr := e.do(http.MethodGet, previewHost(3000, key), path, withCookies(session))
 		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"host":"localhost:3000"`) {
 			t.Errorf("%s on a preview host was not proxied to the Pod: %d %q", path, rr.Code, rr.Body.String())
 		}
+		// ...and without a preview session they go nowhere, even with a
+		// valid main login cookie.
+		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), path, withCookies(e.login)), http.StatusForbidden, "auth_required")
 	}
 	// Anything else on the preview domain is a preview 404, never the app.
 	for _, host := range []string{previewTestDomain, "www." + previewTestDomain, "3000-short." + previewTestDomain} {
 		for _, path := range []string{"/", "/api/me", "/healthz"} {
-			wantPreviewError(t, e.do(http.MethodGet, host, path, nil), http.StatusNotFound, "not_found")
+			wantPreviewError(t, e.do(http.MethodGet, host, path, withCookies(session)), http.StatusNotFound, "not_found")
 		}
 	}
 	// The reserved prefix is never proxied.
 	before := e.sb.totalDials()
-	for _, path := range []string{"/__ratchet_preview/", "/__ratchet_preview/enter", "/__ratchet_preview/x/y"} {
-		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), path, nil), http.StatusNotFound, "not_found")
-		wantPreviewError(t, e.do(http.MethodPost, previewHost(3000, key), path, nil), http.StatusNotFound, "not_found")
+	for _, path := range []string{"/__ratchet_preview/", "/__ratchet_preview/other", "/__ratchet_preview/enter/x"} {
+		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), path, withCookies(session)), http.StatusNotFound, "not_found")
+		wantPreviewError(t, e.do(http.MethodPost, previewHost(3000, key), path, withCookies(session)), http.StatusNotFound, "not_found")
 	}
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/__ratchet_preview/enter", withCookies(session)), http.StatusForbidden, "auth_required")
 	if n := e.sb.totalDials(); n != before {
 		t.Fatalf("the reserved prefix reached the Pod (%d new dial(s))", n-before)
 	}
@@ -328,14 +631,16 @@ func TestMainHostNeverProxies(t *testing.T) {
 	e := newPreviewEnv(t, "")
 	pod, key := e.pod("alpha", e.userID)
 	e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+	session := e.open(pod, 3000, "iframe")
+	before := e.sb.totalDials()
 
-	rr := e.do(http.MethodGet, "ratchet.test", "/healthz", nil)
+	rr := e.do(http.MethodGet, "ratchet.test", "/healthz", withCookies(session))
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ok":true`) {
 		t.Fatalf("main host /healthz = %d %q", rr.Code, rr.Body.String())
 	}
 	// Outside proxy mode X-Forwarded-Host is not trusted, so it cannot steer
 	// a main-host request into the preview handler...
-	rr = e.do(http.MethodGet, "ratchet.test", "/healthz", func(r *http.Request) {
+	rr = e.do(http.MethodGet, "ratchet.test", "/healthz", withCookies(session), func(r *http.Request) {
 		r.Header.Set("X-Forwarded-Host", previewHost(3000, key))
 	})
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"ok":true`) {
@@ -346,17 +651,18 @@ func TestMainHostNeverProxies(t *testing.T) {
 		r.Header.Set("X-Forwarded-Host", "ratchet.test")
 	})
 	wantPreviewError(t, rr, http.StatusNotFound, "not_found")
-	if n := e.sb.totalDials(); n != 0 {
-		t.Fatalf("%d tunnel(s) dialed", n)
+	if n := e.sb.totalDials(); n != before {
+		t.Fatalf("%d tunnel(s) dialed", n-before)
 	}
 }
 
 func TestPreviewErrorPages(t *testing.T) {
 	e := newPreviewEnv(t, "")
 	pod, key := e.pod("alpha", e.userID)
+	session := e.open(pod, 4000, "iframe")
 
 	// Nothing listening: a retrying page, but only for GET.
-	rr := e.do(http.MethodGet, previewHost(4000, key), "/", nil)
+	rr := e.do(http.MethodGet, previewHost(4000, key), "/", withCookies(session))
 	wantPreviewError(t, rr, http.StatusBadGateway, "port_refused")
 	if !strings.Contains(rr.Body.String(), `http-equiv="refresh"`) || !strings.Contains(rr.Body.String(), "port 4000") {
 		t.Errorf("refused page should name the port and retry: %q", rr.Body.String())
@@ -364,7 +670,11 @@ func TestPreviewErrorPages(t *testing.T) {
 	if rr.Header().Get("Cache-Control") != "no-store" {
 		t.Errorf("error pages must not be cached, Cache-Control = %q", rr.Header().Get("Cache-Control"))
 	}
-	rr = e.do(http.MethodPost, previewHost(4000, key), "/", nil)
+	// The page tells a framing Ratchet tab what went wrong, to that origin only.
+	if !strings.Contains(rr.Body.String(), `postMessage({"code":"port_refused","source":"ratchet-preview","status":502}, "`+previewMainOrigin+`")`) {
+		t.Errorf("error page should post its code to the Ratchet origin: %q", rr.Body.String())
+	}
+	rr = e.do(http.MethodPost, previewHost(4000, key), "/", withCookies(session))
 	wantPreviewError(t, rr, http.StatusBadGateway, "port_refused")
 	if strings.Contains(rr.Body.String(), `http-equiv="refresh"`) {
 		t.Error("a refused POST must not auto-retry")
@@ -373,7 +683,7 @@ func TestPreviewErrorPages(t *testing.T) {
 	e.sb.mu.Lock()
 	e.sb.asleep[pod.ID] = true
 	e.sb.mu.Unlock()
-	wantPreviewError(t, e.do(http.MethodGet, previewHost(4000, key), "/", nil), http.StatusServiceUnavailable, "pod_asleep")
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(4000, key), "/", withCookies(session)), http.StatusServiceUnavailable, "pod_asleep")
 }
 
 func TestPreviewKeepsRedirectsOnThePreviewHost(t *testing.T) {
@@ -383,6 +693,7 @@ func TestPreviewKeepsRedirectsOnThePreviewHost(t *testing.T) {
 		w.Header().Set("Location", r.URL.Query().Get("to"))
 		w.WriteHeader(http.StatusFound)
 	}))
+	session := e.open(pod, 3000, "iframe")
 	for to, want := range map[string]string{
 		"http://localhost:3000/login?next=%2F": "/login?next=%2F",
 		"http://127.0.0.1:3000":                "/",
@@ -391,7 +702,7 @@ func TestPreviewKeepsRedirectsOnThePreviewHost(t *testing.T) {
 		"http://localhost:9999/other-port": "http://localhost:9999/other-port",
 		"https://example.com/elsewhere":    "https://example.com/elsewhere",
 	} {
-		rr := e.do(http.MethodGet, previewHost(3000, key), "/?to="+strings.ReplaceAll(strings.ReplaceAll(to, "%", "%25"), "?", "%3F"), nil)
+		rr := e.do(http.MethodGet, previewHost(3000, key), "/?to="+url.QueryEscape(to), withCookies(session))
 		if got := rr.Header().Get("Location"); got != want {
 			t.Errorf("Location %q became %q, want %q", to, got, want)
 		}
@@ -399,7 +710,7 @@ func TestPreviewKeepsRedirectsOnThePreviewHost(t *testing.T) {
 }
 
 // previewRaw opens a raw connection to a real listener serving e.srv and
-// writes a request for host, for the upgrade and streaming tests.
+// writes a request, for the upgrade and streaming tests.
 func previewRaw(t *testing.T, e *previewEnv, request string) (net.Conn, *bufio.Reader) {
 	t.Helper()
 	front := httptest.NewServer(e.srv)
@@ -415,6 +726,8 @@ func previewRaw(t *testing.T, e *previewEnv, request string) (net.Conn, *bufio.R
 	}
 	return conn, bufio.NewReader(conn)
 }
+
+func cookieHeader(c *http.Cookie) string { return "Cookie: " + c.Name + "=" + c.Value + "\r\n" }
 
 func TestPreviewPassesWebSocketUpgrades(t *testing.T) {
 	e := newPreviewEnv(t, "")
@@ -437,8 +750,9 @@ func TestPreviewPassesWebSocketUpgrades(t *testing.T) {
 		_, _ = buf.WriteString(strings.ToUpper(line))
 		_ = buf.Flush()
 	}))
+	session := e.open(pod, 3000, "iframe")
 
-	conn, br := previewRaw(t, e, "GET /hmr HTTP/1.1\r\nHost: "+host+"\r\nOrigin: http://"+host+"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	conn, br := previewRaw(t, e, "GET /hmr HTTP/1.1\r\nHost: "+host+"\r\n"+cookieHeader(session)+"Origin: http://"+host+"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
 		t.Fatalf("read upgrade response: %v", err)
@@ -459,56 +773,199 @@ func TestPreviewPassesWebSocketUpgrades(t *testing.T) {
 	}
 }
 
-// Locking, resetting or deleting a Pod must end previews that are already
-// open, not just refuse new requests.
-func TestClosePodPreviewTunnelsEndsAnOpenStream(t *testing.T) {
-	e := newPreviewEnv(t, "")
-	pod, key := e.pod("alpha", e.userID)
-	other, otherKey := e.pod("beta", e.userID)
-	stream := func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "data: first\n\n")
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
+// openStream starts a server-sent-events response through the proxy and
+// returns its body once the first event has arrived.
+func openStream(t *testing.T, e *previewEnv, host string, session *http.Cookie) *bufio.Reader {
+	t.Helper()
+	_, br := previewRaw(t, e, "GET /events HTTP/1.1\r\nHost: "+host+"\r\n"+cookieHeader(session)+"\r\n")
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream response: %v, %v", resp, err)
 	}
-	e.backend(pod, 3000, http.HandlerFunc(stream))
-	e.backend(other, 3000, http.HandlerFunc(stream))
-
-	open := func(key string) *bufio.Reader {
-		_, br := previewRaw(t, e, "GET /events HTTP/1.1\r\nHost: "+previewHost(3000, key)+"\r\n\r\n")
-		resp, err := http.ReadResponse(br, nil)
-		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("stream response: %v, %v", resp, err)
-		}
-		body := bufio.NewReader(resp.Body)
-		// The first event arrives while the response is still open: the proxy
-		// flushes as it goes rather than buffering the stream.
-		if line, err := body.ReadString('\n'); err != nil || line != "data: first\n" {
-			t.Fatalf("first event = %q, %v", line, err)
-		}
-		_, _ = body.ReadString('\n') // the blank line that ends the event
-		return body
+	body := bufio.NewReader(resp.Body)
+	// The first event arrives while the response is still open: the proxy
+	// flushes as it goes rather than buffering the stream.
+	if line, err := body.ReadString('\n'); err != nil || line != "data: first\n" {
+		t.Fatalf("first event = %q, %v", line, err)
 	}
-	body := open(key)
-	otherBody := open(otherKey)
+	_, _ = body.ReadString('\n') // the blank line that ends the event
+	return body
+}
 
-	e.srv.ClosePodPreviewTunnels(pod.ID)
+func streamHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = io.WriteString(w, "data: first\n\n")
+	w.(http.Flusher).Flush()
+	<-r.Context().Done()
+}
 
-	ended := make(chan error, 1)
-	go func() { _, err := io.Copy(io.Discard, body); ended <- err }()
+func wantStreamEnds(t *testing.T, body *bufio.Reader, what string) {
+	t.Helper()
+	ended := make(chan struct{})
+	go func() { _, _ = io.Copy(io.Discard, body); close(ended) }()
 	select {
 	case <-ended:
 	case <-time.After(5 * time.Second):
-		t.Fatal("stream still open 5s after ClosePodPreviewTunnels")
+		t.Fatalf("stream still open 5s after %s", what)
 	}
+}
 
-	// The other Pod's stream is still open: reading it blocks.
-	stillOpen := make(chan struct{})
-	go func() { _, _ = otherBody.ReadByte(); close(stillOpen) }()
+func wantStreamOpen(t *testing.T, body *bufio.Reader, what string) {
+	t.Helper()
+	closed := make(chan struct{})
+	go func() { _, _ = body.ReadByte(); close(closed) }()
 	select {
-	case <-stillOpen:
-		t.Fatal("closing pod alpha's tunnels ended pod beta's stream")
+	case <-closed:
+		t.Fatalf("%s ended a stream it should not have", what)
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// Locking, resetting or deleting a Pod must end previews that are already
+// open, not just refuse new requests, and must leave other Pods alone.
+func TestClosePodPreviewTunnelsEndsThePreview(t *testing.T) {
+	e := newPreviewEnv(t, "")
+	pod, key := e.pod("alpha", e.userID)
+	other, otherKey := e.pod("beta", e.userID)
+	e.backend(pod, 3000, http.HandlerFunc(streamHandler))
+	e.backend(other, 3000, http.HandlerFunc(streamHandler))
+	session, otherSession := e.open(pod, 3000, "iframe"), e.open(other, 3000, "iframe")
+	body := openStream(t, e, previewHost(3000, key), session)
+	otherBody := openStream(t, e, previewHost(3000, otherKey), otherSession)
+
+	e.srv.ClosePodPreviewTunnels(pod.ID)
+
+	wantStreamEnds(t, body, "ClosePodPreviewTunnels")
+	wantStreamOpen(t, otherBody, "closing pod alpha")
+	// The session is gone too: previewing again takes a new ticket.
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)), http.StatusForbidden, "auth_required")
+	if n := e.srv.PreviewSessionCount(); n != 1 {
+		t.Fatalf("%d preview sessions left, want 1 (pod beta's)", n)
+	}
+}
+
+// In fido mode a preview lives exactly as long as the login it was opened
+// under: logging out ends it at once, open stream included.
+func TestPreviewEndsOnLogout(t *testing.T) {
+	e := newPreviewEnv(t, "fido")
+	pod, key := e.pod("alpha", e.userID)
+	e.backend(pod, 3000, http.HandlerFunc(streamHandler))
+	host := previewHost(3000, key)
+
+	// A second login of the same user, with its own preview of the same Pod.
+	otherLogin, _ := e.newLogin(e.userID)
+	session := e.open(pod, 3000, "iframe")
+	firstLogin := e.login
+	e.login = otherLogin
+	otherSession := e.open(pod, 3000, "tab")
+	e.login = firstLogin
+
+	body := openStream(t, e, host, session)
+	if rr := e.main(http.MethodPost, "/api/auth/logout", "", e.login); rr.Code != http.StatusOK {
+		t.Fatalf("logout: %d %q", rr.Code, rr.Body.String())
+	}
+	wantStreamEnds(t, body, "logout")
+	wantPreviewError(t, e.do(http.MethodGet, host, "/", withCookies(session)), http.StatusForbidden, "auth_required")
+
+	// The other login is untouched and its preview reconnects.
+	_ = openStream(t, e, host, otherSession)
+	if n := e.srv.PreviewSessionCount(); n != 1 {
+		t.Fatalf("%d preview sessions left, want 1", n)
+	}
+}
+
+func TestPreviewEndsWhenTheLoginIsRevokedOrExpires(t *testing.T) {
+	t.Run("session deleted from another device", func(t *testing.T) {
+		e := newPreviewEnv(t, "fido")
+		pod, key := e.pod("alpha", e.userID)
+		e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+		session := e.open(pod, 3000, "iframe")
+		otherLogin, _ := e.newLogin(e.userID)
+		if rr := e.main(http.MethodDelete, "/api/auth/sessions/"+e.loginID, "", otherLogin); rr.Code != http.StatusOK {
+			t.Fatalf("delete session: %d %q", rr.Code, rr.Body.String())
+		}
+		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)), http.StatusForbidden, "auth_required")
+		if n := e.srv.PreviewSessionCount(); n != 0 {
+			t.Fatalf("%d preview sessions left after revocation, want 0", n)
+		}
+	})
+
+	t.Run("login row removed with no hook", func(t *testing.T) {
+		// Whatever deletes the login (CLI revoke-all, pruning), the next
+		// request notices: the check is per request, not event-driven.
+		e := newPreviewEnv(t, "fido")
+		pod, key := e.pod("alpha", e.userID)
+		e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+		session := e.open(pod, 3000, "iframe")
+		wantProxied(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)))
+		if _, err := e.st.RevokeAllAuthSessions(context.Background()); err != nil {
+			t.Fatalf("RevokeAllAuthSessions: %v", err)
+		}
+		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)), http.StatusForbidden, "auth_required")
+	})
+
+	t.Run("login expires", func(t *testing.T) {
+		e := newPreviewEnv(t, "fido")
+		pod, key := e.pod("alpha", e.userID)
+		e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+		session := e.open(pod, 3000, "iframe")
+		// Logins last 7 days by default; no keepalive is needed in fido mode.
+		e.srv.SetPreviewClock(func() time.Time { return time.Now().Add(6 * time.Hour) })
+		wantProxied(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)))
+		e.srv.SetPreviewClock(func() time.Time { return time.Now().Add(8 * 24 * time.Hour) })
+		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)), http.StatusForbidden, "auth_required")
+	})
+}
+
+// Proxy and dev modes have no login row to check, so a preview lives only
+// while the main app keeps saying the user is still there.
+func TestPreviewKeepaliveOutsideFidoMode(t *testing.T) {
+	for _, mode := range []string{"dev", "proxy"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newPreviewEnv(t, mode)
+			pod, key := e.pod("alpha", e.userID)
+			e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+			host := previewHost(3000, key)
+			start := time.Now()
+			now := start
+			e.srv.SetPreviewClock(func() time.Time { return now })
+			session := e.open(pod, 3000, "iframe")
+
+			now = start.Add(4 * time.Minute)
+			wantProxied(t, e.do(http.MethodGet, host, "/", withCookies(session)))
+			// Using the preview does not extend it; only the main app can.
+			rr := e.main(http.MethodPost, "/api/pods/"+pod.ID+"/preview/keepalive", "", nil)
+			if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"sessions":1`) {
+				t.Fatalf("keepalive: %d %q", rr.Code, rr.Body.String())
+			}
+			now = start.Add(8 * time.Minute)
+			wantProxied(t, e.do(http.MethodGet, host, "/", withCookies(session)))
+			now = start.Add(10 * time.Minute)
+			wantPreviewError(t, e.do(http.MethodGet, host, "/", withCookies(session)), http.StatusForbidden, "auth_required")
+		})
+	}
+}
+
+// The ticket and keepalive endpoints sit behind the main app's CSRF guard, so
+// a page served from a Pod cannot mint itself a ticket for another Pod.
+func TestPreviewTicketEndpointRejectsCrossOriginCallers(t *testing.T) {
+	e := newPreviewEnv(t, "fido")
+	pod, key := e.pod("alpha", e.userID)
+	for _, origin := range []string{"https://" + previewHost(3000, key), "https://evil.example"} {
+		req := httptest.NewRequest(http.MethodPost, previewMainOrigin+"/api/pods/"+pod.ID+"/preview/sessions", strings.NewReader(`{"port":3000}`))
+		req.Host = "ratchet.test"
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Sec-Fetch-Site", "same-site")
+		req.AddCookie(e.login)
+		rr := httptest.NewRecorder()
+		e.srv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Errorf("ticket request from %s: %d, want 403", origin, rr.Code)
+		}
+	}
+	// And with no login at all there is no ticket.
+	if rr := e.main(http.MethodPost, "/api/pods/"+pod.ID+"/preview/sessions", `{"port":3000}`, nil); rr.Code != http.StatusUnauthorized {
+		t.Errorf("ticket request with no login: %d, want 401", rr.Code)
 	}
 }
 
@@ -517,7 +974,7 @@ func TestGetPodPreviewInfo(t *testing.T) {
 	pod, key := e.pod("alpha", e.userID)
 	theirs, _ := e.pod("theirs", e.otherID)
 
-	rr := e.do(http.MethodGet, "ratchet.test:8443", "/api/pods/"+pod.ID+"/preview", nil)
+	rr := e.main(http.MethodGet, "/api/pods/"+pod.ID+"/preview", "", nil)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d %q", rr.Code, rr.Body.String())
 	}
@@ -529,15 +986,17 @@ func TestGetPodPreviewInfo(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &info); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	// Preview shares the main listener, so it has the main origin's scheme and
-	// port (plain http here only because the test request carries no TLS).
-	want := "http://{port}-" + key + "." + previewTestDomain + ":8443"
+	want := "https://{port}-" + key + "." + previewTestDomain
 	if !info.Enabled || info.Domain != previewTestDomain || info.OriginTemplate != want {
 		t.Fatalf("info = %+v, want origin_template %q", info, want)
 	}
+	// The ticket URL is on that origin.
+	if u := e.mint(pod, 8080, "/x", "tab"); u.Scheme+"://"+u.Host != strings.Replace(want, "{port}", "8080", 1) || u.Query().Get("next") != "/x" {
+		t.Fatalf("ticket url = %s", u)
+	}
 
-	// Another user's Pod is not found, and gets no preview key as a side effect.
-	if rr := e.do(http.MethodGet, "ratchet.test:8443", "/api/pods/"+theirs.ID+"/preview", nil); rr.Code != http.StatusNotFound {
+	// Another user's Pod is not found.
+	if rr := e.main(http.MethodGet, "/api/pods/"+theirs.ID+"/preview", "", nil); rr.Code != http.StatusNotFound {
 		t.Fatalf("other user's pod status = %d, want 404", rr.Code)
 	}
 }
@@ -561,19 +1020,26 @@ func TestPreviewDisabledWithoutADomain(t *testing.T) {
 		AuthMiddleware:  auth.DevMiddleware(previewTestUser),
 		UserFromContext: auth.UserFromContext,
 	})
-
-	req := httptest.NewRequest(http.MethodGet, "/api/pods/"+pod.ID+"/preview", nil)
-	rr := httptest.NewRecorder()
-	srv.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK || strings.TrimSpace(rr.Body.String()) != `{"enabled":false}` {
-		t.Fatalf("disabled info = %d %q", rr.Code, rr.Body.String())
+	serve := func(method, host, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if host != "" {
+			req.Host = host
+		}
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		return rr
 	}
 
+	if rr := serve(http.MethodGet, "", "/api/pods/"+pod.ID+"/preview", ""); rr.Code != http.StatusOK || strings.TrimSpace(rr.Body.String()) != `{"enabled":false}` {
+		t.Fatalf("disabled info = %d %q", rr.Code, rr.Body.String())
+	}
+	for _, path := range []string{"/preview/sessions", "/preview/keepalive"} {
+		if rr := serve(http.MethodPost, "", "/api/pods/"+pod.ID+path, `{"port":3000}`); rr.Code != http.StatusNotFound {
+			t.Fatalf("%s with Preview disabled: %d, want 404", path, rr.Code)
+		}
+	}
 	// With no preview domain, a preview-shaped hostname is just the main app.
-	req = httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	req.Host = "3000-aaaaaaaaaaaaaaaa.preview.test"
-	rr = httptest.NewRecorder()
-	srv.ServeHTTP(rr, req)
+	rr := serve(http.MethodGet, "3000-aaaaaaaaaaaaaaaa.preview.test", "/healthz", "")
 	if rr.Code != http.StatusOK || rr.Header().Get("X-Ratchet-Preview-Error") != "" {
 		t.Fatalf("preview handler ran with Preview disabled: %d %q", rr.Code, rr.Body.String())
 	}

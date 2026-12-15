@@ -779,6 +779,8 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if sessionID := auth.SessionIDFromContext(r.Context()); sessionID != "" {
 		_ = s.deps.Store.DeleteAuthSession(r.Context(), sessionID, s.deps.UserFromContext(r.Context()))
 	}
+	// Previews opened under this login end with it.
+	s.RevalidatePreviewSessions(r.Context())
 	secure := s.deps.Cfg.SecureCookies()
 	http.SetCookie(w, &http.Cookie{
 		Name:     auth.SessionCookieName(secure),
@@ -826,6 +828,7 @@ func (s *Server) handleAuthDeleteSession(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	s.RevalidatePreviewSessions(r.Context())
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

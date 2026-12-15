@@ -77,3 +77,18 @@ func (s *SQLiteStore) GetPodByPreviewKey(ctx context.Context, key string) (model
 	s.applyPrivileged(&pod)
 	return pod, nil
 }
+
+// GetAuthSession returns a login session by its ID, or ErrNotFound. The
+// preview proxy uses it to check, on every request, that the login a preview
+// session was opened under still exists; expiry is the caller's to check.
+func (s *SQLiteStore) GetAuthSession(ctx context.Context, id string) (model.AuthSession, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+authSessionColumns+` FROM auth_sessions WHERE id = ?`, id)
+	var sess model.AuthSession
+	if err := scanAuthSession(row, &sess); err != nil {
+		if err == sql.ErrNoRows {
+			return model.AuthSession{}, ErrNotFound
+		}
+		return model.AuthSession{}, err
+	}
+	return sess, nil
+}
