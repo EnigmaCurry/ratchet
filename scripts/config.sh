@@ -310,6 +310,10 @@ if [[ "$(dotenv_get "$ENV_FILE" "RATCHET_TLS_MODE")" == "acme-dns" ]]; then
         "https://auth.acme-dns.io"
 fi
 
+ask_var "RATCHET_PREVIEW_DOMAIN" \
+    "Pod Preview domain, e.g. ratchet-preview.example.com (needs wildcard DNS and TLS mode acme-dns or files; blank to disable)" \
+    ""
+
 ask_var "RATCHET_LLM_BASE_URL" \
     "Bifrost / OpenAI-compatible LLM base URL" \
     "http://bifrost:8080/v1"
@@ -398,4 +402,20 @@ if [[ "${FINAL_TLS:-}" == "acme-dns" ]]; then
     printf '   just acme-dns check\n'
     printf '   just restart\n\n'
     printf 'Run `just acme-dns` at any time to print the record again.\n\n'
+fi
+FINAL_PREVIEW="$(dotenv_get "$ENV_FILE" "RATCHET_PREVIEW_DOMAIN")"
+if [[ -n "${FINAL_PREVIEW:-}" ]]; then
+    printf 'Pod Preview is on for %s. It needs:\n\n' "$FINAL_PREVIEW"
+    printf '   a wildcard DNS record   *.%s   pointing at this server\n' "$FINAL_PREVIEW"
+    if [[ "${FINAL_TLS:-}" == "acme-dns" ]]; then
+        printf '   a second CNAME          _acme-challenge.%s   (printed by `just install`)\n' "$FINAL_PREVIEW"
+    elif [[ "${FINAL_TLS:-}" == "files" ]]; then
+        printf '   a certificate that also covers *.%s\n' "$FINAL_PREVIEW"
+    fi
+    printf '\n'
+    if [[ "${FINAL_TLS:-acme-alpn}" == "acme-alpn" ]]; then
+        printf 'WARNING: RATCHET_TLS_MODE=acme-alpn cannot issue the wildcard certificate\n'
+        printf 'Pod Preview needs, and Ratchet will refuse to start. Run `just config`\n'
+        printf 'again and choose acme-dns (or files), or clear RATCHET_PREVIEW_DOMAIN.\n\n'
+    fi
 fi

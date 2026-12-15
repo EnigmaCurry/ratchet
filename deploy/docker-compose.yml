@@ -63,6 +63,14 @@ services:
       - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}.service=${RATCHET_PROJECT_NAME:-ratchet}"
       - "traefik.tcp.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.server.port=8443"
       - "traefik.tcp.services.${RATCHET_PROJECT_NAME:-ratchet}.loadbalancer.proxyProtocol.version=2"
+      # Pod Preview: every hostname shaped <port>-<key>.<RATCHET_PREVIEW_DOMAIN>
+      # goes to the same Ratchet listener, which terminates TLS with its
+      # wildcard certificate. With no preview domain set the rule names a
+      # reserved .invalid domain and never matches. (Traefik v3 regexp syntax.)
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}-preview.rule=HostSNIRegexp(`^[0-9]{1,5}-[a-z2-7]{16}[.]${RATCHET_PREVIEW_DOMAIN:-ratchet-preview.invalid}$$`)"
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}-preview.entrypoints=${RATCHET_TRAEFIK_ENTRYPOINT:-websecure}"
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}-preview.tls.passthrough=true"
+      - "traefik.tcp.routers.${RATCHET_PROJECT_NAME:-ratchet}-preview.service=${RATCHET_PROJECT_NAME:-ratchet}"
 
   # -------------------------------------------------------------------------
   # ratchet: the control plane (UI, REST API, SSE, actor runner, scheduler).
@@ -128,6 +136,8 @@ services:
       RATCHET_ACME_EMAIL: "${RATCHET_ACME_EMAIL:-}"
       RATCHET_ACME_STAGING: "${RATCHET_ACME_STAGING:-false}"
       RATCHET_ACME_DNS_SERVER: "${RATCHET_ACME_DNS_SERVER:-https://auth.acme-dns.io}"
+      # Optional Pod Preview domain (needs RATCHET_TLS_MODE=acme-dns or files).
+      RATCHET_PREVIEW_DOMAIN: "${RATCHET_PREVIEW_DOMAIN:-}"
       RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS: "${RATCHET_PROXY_PROTOCOL_TRUSTED_CIDRS:-127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16,::1/128}"
       RATCHET_MAX_BOT_HOPS: "${RATCHET_MAX_BOT_HOPS:-12}"
 
