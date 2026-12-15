@@ -229,6 +229,7 @@ func (s *SQLiteStore) migrate() error {
 		{"pods.ssh_enabled", `ALTER TABLE pods ADD COLUMN ssh_enabled INTEGER NOT NULL DEFAULT 0`},
 		{"pods.auto_lock_seconds", `ALTER TABLE pods ADD COLUMN auto_lock_seconds INTEGER NOT NULL DEFAULT 0`},
 		{"pods.sort_order", `ALTER TABLE pods ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`},
+		{"pods.preview_key", `ALTER TABLE pods ADD COLUMN preview_key TEXT NOT NULL DEFAULT ''`},
 		{"auth_bootstrap_tokens.role", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN role TEXT NOT NULL DEFAULT ''`},
 		{"auth_bootstrap_tokens.invited_by", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN invited_by TEXT NOT NULL DEFAULT ''`},
 		{"auth_bootstrap_tokens.max_pods", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN max_pods INTEGER NOT NULL DEFAULT 0`},
@@ -280,6 +281,11 @@ func (s *SQLiteStore) migrate() error {
 	}
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_pods_owner ON pods(owner_user_id)`); err != nil {
 		return fmt.Errorf("store: migrate idx_pods_owner: %w", err)
+	}
+	// preview_key is added above for existing DBs, so its index is created here.
+	// Partial: Pods that have never been previewed all hold the empty key.
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_pods_preview_key ON pods(preview_key) WHERE preview_key != ''`); err != nil {
+		return fmt.Errorf("store: migrate idx_pods_preview_key: %w", err)
 	}
 	// The parent_bot_id column is added above for existing DBs, so the index is
 	// created after the ALTER TABLE migrations (not in schemaStatements).

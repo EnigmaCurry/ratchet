@@ -48,6 +48,10 @@ type Config struct {
 	WebAuthnRPID     string
 	WebAuthnOrigin   string
 
+	// Pod Preview: owner-only HTTP proxy into a Pod, served on its own domain
+	// (one hostname per Pod and port under it). Empty disables the feature.
+	PreviewDomain string // trimmed lowercased, e.g. "ratchet-preview.example.com"
+
 	// Docker / Podman (experimental) / Sandbox
 	ContainerRuntime          string // ""/"auto", "docker", "podman" (experimental)
 	DockerHost                string
@@ -199,6 +203,7 @@ func FromEnv() Config {
 		DefaultAutoLockS: autoLockS,
 		WebAuthnRPID:     strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_RP_ID")),
 		WebAuthnOrigin:   strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_ORIGIN")), "/"),
+		PreviewDomain:    normalizePreviewDomain(os.Getenv("RATCHET_PREVIEW_DOMAIN")),
 
 		ContainerRuntime:          containerRuntime,
 		DockerHost:                dockerHost,
@@ -754,3 +759,27 @@ func findPodmanSocket() string {
 	}
 	return ""
 }
+
+// normalizePreviewDomain lowercases RATCHET_PREVIEW_DOMAIN and strips a
+// leading wildcard ("*.") or dots, any trailing dot, and any port, so
+// "*.Preview.Example.com." and "preview.example.com" configure the same
+// domain. A value that is empty, an IP literal or a loopback name disables
+// Pod Preview: preview hostnames are subdomains, which neither can have.
+func normalizePreviewDomain(raw string) string {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.Trim(d, ".")
+	if strings.ContainsAny(d, "/@ \t") {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(d); err == nil && h != "" {
+		d = h
+	}
+	if d == "" || strings.Contains(d, ":") || isIPLiteral(d) || isLoopbackHost(d) {
+		return ""
+	}
+	return d
+}
+
+// PreviewEnabled reports whether Pod Preview is configured.
+func (c Config) PreviewEnabled() bool { return c.PreviewDomain != "" }

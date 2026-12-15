@@ -38,6 +38,7 @@ var schemaStatements = []string{
 		ssh_enabled                 INTEGER NOT NULL DEFAULT 0,
 		auto_lock_seconds           INTEGER NOT NULL DEFAULT 0,
 		sort_order                  INTEGER NOT NULL DEFAULT 0,
+		preview_key                 TEXT NOT NULL DEFAULT '',
 		created_at                  INTEGER NOT NULL DEFAULT 0,
 		UNIQUE(owner_user_id, slug)
 	);`,
