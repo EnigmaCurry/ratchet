@@ -337,7 +337,7 @@ Each bot's visual avatar is driven by `avatar_head` plus a single `avatar_config
 - **`auth_sessions`**: `id` (PK), `token_hash` (UNIQUE SHA-256 of cookie secret), `user`, `credential_id`, `user_agent`, `ip`, `created_at`, `expires_at`, `last_seen_at`, `revoked_at`.
 - **`auth_bootstrap_tokens`**: `id` (PK), `token_hash` (UNIQUE SHA-256), `user` (suggested username for `bootstrap`/`invite`, or target `users.id` for `enroll`), `purpose` (`bootstrap` | `invite` | `enroll`), `role` (`admin` | `user`), `invited_by`, `max_pods`, `max_running_pods`, `max_total_cpus`, `max_total_memory_mb`, `created_at`, `expires_at`, `consumed_at`.
 - **`user_settings`**: `user` (PK), `image_base_url` (optional OpenAI-compatible image endpoint override), `image_api_key` (account-level API key usable by any bot for `generate_image` / UV avatar painting, never exposed in Pod container env vars or GET responses), `image_model` (default `gpt-image-1`), `tts_pronunciations_json` (global Phonon TTS phonetic word & domain replacement rules, pre-populated with defaults such as `doctl` $\rightarrow$ `Doe cuttle` and `d.rymcg.tech` $\rightarrow$ `D dot rye mik Jee dot tech` and editable/removable by the user), `updated_at`.
-- **`bots`**: `id` (PK), `pod_id` (FK), `name` (`UNIQUE(pod_id, name)`), `display_name`, `description`, `system_prompt`, `model`, `vision_model`, `reasoning_effort`, `temperature`, `context_window`, `default_cwd`, `env_json` (`enc:v1:...` AES-256-GCM sealed under the Pod DEK on encrypted Pods), `disabled_skills_json`, `tts_enabled`, `tts_voice`, `tts_style` (voice style ID, `''` = default; see `internal/voicestyle`), `tts_style_prompt` (custom spoken-style prompt, kept only for the `prompt` style), `avatar_head` (`ratchet`, `cyber`, `goldeneye`), `avatar_config` (JSON — Ratchet vector-CRT theme/morph/chest config **and** Goldeneye 3D morph/texture/retro config coexisting in one object), `archived` (boolean, default `false` — hides the bot from the sidebar/roster, pauses turns/schedules/webhooks, and unlocks permanent deletion), `sort_order`, `active_schedule_count` (count of `enabled` schedules on active bots, broadcast via `bot_updated`), `active_checkpoint_id`, `state`, `kind` (`bot` \| `task`), `parent_bot_id` (empty for real bots; the owning parent's ID for tasks), `task_title` (`enc:v1:...` under AAD `bots.task_title` on encrypted Pods), `task_title_manual` (boolean — a manually-pinned title is never auto-overwritten), `task_description` (`enc:v1:...` under AAD `bots.task_description`), `task_status` (`open` \| `closed`), `task_seq` (monotonic per-parent sequence, never reused), `task_closed_at` (Unix nanos; `0` while open), `task_result` (`enc:v1:...` under AAD `bots.task_result`), `task_context_snapshot` (`enc:v1:...` under AAD `bots.task_context_snapshot`; frozen parent context, never serialized to API JSON), `next_task_seq` (the parent's next `task_seq` allocator), `created_at`. Indexed by `idx_bots_parent(parent_bot_id)` (created in the migration path so it exists for both fresh and pre-task databases).
+- **`bots`**: `id` (PK), `pod_id` (FK), `name` (`UNIQUE(pod_id, name)`), `display_name`, `description`, `system_prompt`, `model`, `vision_model`, `reasoning_effort`, `temperature`, `context_window`, `default_cwd`, `env_json` (`enc:v1:...` AES-256-GCM sealed under the Pod DEK on encrypted Pods), `disabled_skills_json`, `tts_enabled`, `tts_voice`, `tts_style` (voice style ID, `''` = default; see `internal/voicestyle`), `tts_style_prompt` (custom spoken-style prompt, kept only for the `prompt` style), `avatar_head` (`ratchet`, `cyber`, `goldeneye`), `avatar_config` (JSON — Ratchet vector-CRT theme/morph/chest config **and** Goldeneye 3D morph/texture/retro config coexisting in one object), `archived` (boolean, default `false` — hides the bot from the sidebar/roster, pauses turns/schedules/webhooks, and unlocks permanent deletion), `sort_order`, `active_schedule_count` (count of `enabled` schedules on active bots, broadcast via `bot_updated`), `active_checkpoint_id`, `state`, `kind` (`bot` \| `task`), `parent_bot_id` (empty for real bots; the owning parent's ID for tasks), `task_title` (`enc:v1:...` under AAD `bots.task_title` on encrypted Pods), `task_title_manual` (boolean — a manually-pinned title is never auto-overwritten), `task_description` (`enc:v1:...` under AAD `bots.task_description`), `task_status` (`open` \| `closed`), `task_seq` (monotonic per-parent sequence, never reused), `task_closed_at` (Unix nanos; `0` while open), `task_result` (`enc:v1:...` under AAD `bots.task_result`), `task_context_snapshot` (`enc:v1:...` under AAD `bots.task_context_snapshot`; frozen parent context, never serialized to API JSON), `task_origin` (`''` | `user` | `bot` — a bot-initiated task created via `start_task` carries `bot`; an empty/legacy value is treated as user-origin so ongoing tasks never unexpectedly auto-wake their parent), `task_reported_to_parent` (boolean — set when the user explicitly reports a user-origin task back to its parent, authorizing the parent's `send_to_task` evaluation/send-back loop), `next_task_seq` (the parent's next `task_seq` allocator), `created_at`. Indexed by `idx_bots_parent(parent_bot_id)` (created in the migration path so it exists for both fresh and pre-task databases).
 - **`task_chains`**: `chain_id` (PK), `task_id` (`REFERENCES bots(id) ON DELETE CASCADE`), `pod_id`, `created_at` — maps a message `chain_id` to the task that owns it so inbound replies route back to the owning task; indexed by `idx_task_chains_task(task_id)`.
 - **`skill_sources`**: `id` (PK), `scope` (`global`, `pod`), `pod_id` (nullable FK), `name`, `repo_url`, `ref`, `local_path`, `updated_at` (tracks UI-installed Git skill repositories for one-click updates/removal).
 - **`messages`**: `seq` (AUTOINCREMENT PK), `bot_id` (FK), `pod_id` (FK), `role`, `event_type`, `sender`, `sender_pod_id` (nullable FK), `chain_id`, `hop_count`, `content`, `reasoning_content`, `tool_calls_json`, `tool_call_id`, `blob_id`, `token_estimate`, `created_at`.
@@ -372,10 +372,20 @@ stateDiagram-v2
     note right of Closed: parent archive/unarchive preserves each task's Open/Closed status
 ```
 
-- **`open` ↔ `closed`:** A task starts `open`; `complete_task` (the LLM) or a
-  user **Close** marks it `closed` and records `task_closed_at` + `task_result`.
-  **Reopen** (or a new user message — see §8.5) flips it back `open`, clearing
-  `task_closed_at` while retaining the prior result as history.
+- **`open` ↔ `closed`:** A task starts `open`; `complete_task` (the LLM, on a
+  bot-origin task only) or a user **Close** marks it `closed` and records
+  `task_closed_at` + `task_result`. A user **Close** is silent by default
+  (`notify_parent=false`) so ongoing/exploratory tasks close quietly without
+  waking the parent; the **Close & Notify Parent** option (`notify_parent=true`)
+  marks the task `task_reported_to_parent` and wakes the parent with the
+  deliverable. **Reopen** (or a new user message — see §8.5) flips it back
+  `open`, clearing `task_closed_at` while retaining the prior result as history.
+- **User-origin vs bot-origin tasks:** a task created via the HTTP API is
+  `user`-origin and is **verified and closed by the user** — it never
+  auto-completes or auto-notifies its parent. A task created via `start_task` is
+  `bot`-origin and auto-notifies its parent via `complete_task` when done. An
+  empty/legacy `task_origin` is treated as user-origin so existing tasks never
+  unexpectedly auto-wake their parent.
 - **Parent archive/unarchive is status-preserving:** archiving (or restoring) a
   parent cascades only its `name` and `archived` flag to child tasks
   (`cascadeParentNameToTasks`); each task's own `open`/`closed` status is left
@@ -456,10 +466,11 @@ sequenceDiagram
 | Tool | Availability & Flat Parameters |
 | :--- | :--- |
 | `start_task` | Real bots only (a task cannot spawn its own children). Params: `description` (required), `title` (optional), `prompt` (optional, defaults to `description`). Creates the task and delivers the initial prompt at `hop+1` (a bot-initiated delegation). |
+| `send_to_task` | Real bots only (registered when `EnableStartTask`). Params: `task_id` (required), `message` (required). Validates the task belongs to this parent and (for a `user`-origin task) that the user has reported it; reopens a closed task and delivers the parent's revision notes as an `EventBotMessage` (`sender = parent.Name`, `authority = "delegated_user"`) on a fresh chain at `hop+1`. |
 | `list_tasks` | Lists this bot's child tasks (or, for a task, its parent's tasks) with `id`, `title`, `status`, `description`, `created`, `closed`, and a truncated `result`. |
 | `read_task` | Reads the transcript of a task under this bot's parent (bounded, optional `start_seq` / `end_seq` / `query` / `limit`, default `20`) via `SearchBotHistory`. |
 | `read_parent_history` | Task-only. Reads the parent bot's history with the same bounded `start_seq` / `end_seq` / `query` / `limit` arguments. |
-| `complete_task` | Task-only and terminal. Params: `summary` (required), `facts` (optional). Closes the task, cancels its schedules, hands jobs to the parent, and ends the turn with no further tool calls. |
+| `complete_task` | Bot-origin tasks only and terminal (omitted and refused for `user`-origin tasks, which the user closes themselves). Params: `summary` (required), `output` (optional, auto-captured from the task's latest assistant message when omitted), `facts` (optional). Closes the task, cancels its schedules, hands jobs to the parent, persists a `completed` `task_event`, wakes the parent with the full deliverable, and ends the turn with no further tool calls. |
 
 - **Frozen context & static prefix:** the task's `task_context_snapshot` is baked
   into its static prefix (never re-derived from the live parent), keeping the
@@ -491,6 +502,15 @@ sequenceDiagram
   turn cleanly by setting the terminal `tc.completeTask` flag — it deliberately
   does **not** cancel its own turn context, so the tool result and any post-turn
   bookkeeping complete normally.
+- **Close & Notify Parent (evaluation/send-back loop).** `CloseTaskWithOptions`
+  with `notify_parent=true` cancels the turn, cancels schedules, hands jobs over,
+  auto-captures the task's latest non-empty assistant message as `output` when
+  none is supplied (bounded + `read_task` hint), marks the task
+  `task_reported_to_parent`, appends a `completed` `task_event` on the task
+  thread, and wakes the parent by delivering that same `task_event` on a fresh
+  `chain_id` at `hop=1`. The parent then evaluates the deliverable and — if
+  changes are needed — calls `send_to_task(task_id, message)`, which reopens a
+  closed task and delivers the revision notes back to it.
 - **Schedules are cancelled on close/completion** via `CancelSchedulesByBot`,
   which deletes every enabled schedule owned by the task and returns the
   cancelled list (prompts redacted while the Pod is locked) for the
@@ -528,7 +548,7 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | `/api/bots/{botID}/tasks` | `GET` | List a real bot's child tasks (viewer). A task ID is rejected `400` ("tasks cannot have child tasks"). |
 | `/api/bots/{botID}/tasks` | `POST` | Create a task child (`TaskCreateRequest`: `title`, `description`, `prompt`). `400` for a task parent; `409` if the parent is archived; `423` if locked; `201` with the task on success. |
-| `/api/bots/{botID}/close` | `POST` | User-initiated close (cancels turn, schedules, hands jobs over). `200` with the updated task. |
+| `/api/bots/{botID}/close` | `POST` | User-initiated close (cancels turn, schedules, hands jobs over). Optional JSON body `{ notify_parent, summary, output, facts }`; an empty body / `io.EOF` closes silently (`notify_parent=false`). `notify_parent=true` marks the task reported and wakes the parent with the deliverable. `200` with the updated task. |
 | `/api/bots/{botID}/reopen` | `POST` | Reopen a closed task. `409` if the parent is archived. |
 | `/api/bots/{botID}` | `PUT` | On a task, only `task_title` and `task_description` are mutable; any other field is rejected `400`. Setting a title pins `task_title_manual`. |
 | `/api/bots/{botID}` | `DELETE` | Closed tasks only: `409` while open, `204` on success. |
@@ -625,6 +645,13 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   and task threads (Started / Completed / Closed / Reopened / Renamed), with a
   non-clickable `(deleted)` card when the task no longer exists and a bottom
   **completion card** on a closed task's own thread (summary + facts + Reopen).
+- **Close Task modal:** both the task header Close button and the sidebar task
+  ellipsis menu Close open a **Close Task** modal with a `Notify parent bot`
+  checkbox (unchecked by default, so ongoing tasks close quietly with one
+  click). When checked, optional *Note / summary* and *Deliverable / output*
+  fields appear (the output placeholder notes the latest reply is auto-captured
+  when blank); the submit button reads *Close Task* or *Close & Notify Parent*
+  and posts `{ notify_parent, summary, output }`.
 - **Whitelisted composer slash commands:** the composer matches only the
   whitelisted `/task` and `/interview` commands (plus autocomplete); any other
   `/`-prefixed text (`/workspace/…`, `/etc/hosts`, `/unknown`) is passed straight

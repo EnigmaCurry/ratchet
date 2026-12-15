@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -89,6 +91,8 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 
 // handleCloseTask closes a task via the engine (which cancels its active turn,
 // schedules, and hands running jobs to the parent) and returns the updated task.
+// The optional JSON body carries model.TaskCloseOptions; an empty body / io.EOF
+// succeeds with NotifyParent=false for backward compatibility.
 func (s *Server) handleCloseTask(w http.ResponseWriter, r *http.Request) {
 	bot, _, ok := s.requireUnlockedBot(w, r)
 	if !ok {
@@ -102,7 +106,12 @@ func (s *Server) handleCloseTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "actor runner unavailable")
 		return
 	}
-	updated, err := s.deps.Actor.CloseTask(r.Context(), bot.ID)
+	var opts model.TaskCloseOptions
+	if err := decodeJSON(r, &opts); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := s.deps.Actor.CloseTaskWithOptions(r.Context(), bot.ID, opts)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

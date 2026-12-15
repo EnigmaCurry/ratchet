@@ -198,6 +198,42 @@ func TestTaskHTTPEndpointsLifecycle(t *testing.T) {
 	}
 }
 
+func TestTaskHTTPCloseWithOptions(t *testing.T) {
+	e := newTaskTestEnv(t)
+	pod := e.makePod(t, "closeopts")
+	parent := e.makeBot(t, pod, "ops")
+	task := e.makeTask(t, parent, "Report me")
+
+	// Empty body closes silently (NotifyParent=false) for backward compatibility.
+	rec := e.do(t, http.MethodPost, "/api/bots/"+task.ID+"/close", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("close empty body = %d: %s", rec.Code, rec.Body.String())
+	}
+	var closed model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &closed)
+	if closed.TaskStatus != model.TaskStatusClosed || closed.TaskReportedToParent {
+		t.Fatalf("silent close wrong: %+v", closed)
+	}
+
+	// Reopen, then close with notify_parent=true carrying a deliverable.
+	if _, err := e.st.ReopenTask(context.Background(), task.ID); err != nil {
+		t.Fatal(err)
+	}
+	rec = e.do(t, http.MethodPost, "/api/bots/"+task.ID+"/close", `{"notify_parent":true,"summary":"done","output":"the deliverable"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("close notify = %d: %s", rec.Code, rec.Body.String())
+	}
+	var reported model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &reported)
+	if reported.TaskStatus != model.TaskStatusClosed || !reported.TaskReportedToParent {
+		t.Fatalf("notify close wrong: %+v", reported)
+	}
+	got, err := e.st.GetBot(context.Background(), task.ID)
+	if err != nil || !got.TaskReportedToParent || !strings.Contains(got.TaskResult, "the deliverable") {
+		t.Fatalf("notify close not persisted: %+v, %v", got, err)
+	}
+}
+
 func TestTaskCreateRejectsTaskAndArchivedParent(t *testing.T) {
 	e := newTaskTestEnv(t)
 	pod := e.makePod(t, "tasks2")
@@ -521,12 +557,15 @@ func TestPodArchiveTaskRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBot A: %v", err)
 	}
-	task1, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentA.ID, TaskTitle: "Closed task", TaskDescription: "d1"})
+	task1, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentA.ID, TaskTitle: "Closed task", TaskDescription: "d1", TaskOrigin: model.TaskOriginBot})
 	if err != nil {
 		t.Fatalf("CreateTask1: %v", err)
 	}
 	if _, err := st.CloseTask(ctx, task1.ID, "done"); err != nil {
 		t.Fatalf("CloseTask: %v", err)
+	}
+	if err := st.MarkTaskReportedToParent(ctx, task1.ID); err != nil {
+		t.Fatalf("MarkTaskReportedToParent: %v", err)
 	}
 	task2, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentA.ID, TaskTitle: "Open task", TaskDescription: "d2"})
 	if err != nil {
@@ -609,6 +648,9 @@ func TestPodArchiveTaskRoundTrip(t *testing.T) {
 	}
 	if bySeq[1].TaskStatus != model.TaskStatusClosed || bySeq[1].TaskResult != "done" {
 		t.Fatalf("closed task not preserved: %+v", bySeq[1])
+	}
+	if !bySeq[1].IsBotStartedTask() || !bySeq[1].TaskReportedToParent {
+		t.Fatalf("task origin/reported not preserved across archive: %+v", bySeq[1])
 	}
 	if bySeq[2].TaskStatus != model.TaskStatusOpen || bySeq[2].TaskContextSnapshot != "frozen context" {
 		t.Fatalf("open task snapshot not preserved: %+v", bySeq[2])

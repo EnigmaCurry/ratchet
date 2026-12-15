@@ -253,6 +253,8 @@ func (s *SQLiteStore) migrate() error {
 		{"bots.task_closed_at", `ALTER TABLE bots ADD COLUMN task_closed_at INTEGER NOT NULL DEFAULT 0`},
 		{"bots.task_result", `ALTER TABLE bots ADD COLUMN task_result TEXT NOT NULL DEFAULT ''`},
 		{"bots.task_context_snapshot", `ALTER TABLE bots ADD COLUMN task_context_snapshot TEXT NOT NULL DEFAULT ''`},
+		{"bots.task_origin", `ALTER TABLE bots ADD COLUMN task_origin TEXT NOT NULL DEFAULT ''`},
+		{"bots.task_reported_to_parent", `ALTER TABLE bots ADD COLUMN task_reported_to_parent INTEGER NOT NULL DEFAULT 0`},
 		{"bots.next_task_seq", `ALTER TABLE bots ADD COLUMN next_task_seq INTEGER NOT NULL DEFAULT 0`},
 		{"user_settings.tts_pronunciations_json", `ALTER TABLE user_settings ADD COLUMN tts_pronunciations_json TEXT NOT NULL DEFAULT ''`},
 		{"user_settings.push_prefs_json", `ALTER TABLE user_settings ADD COLUMN push_prefs_json TEXT NOT NULL DEFAULT '{}'`},

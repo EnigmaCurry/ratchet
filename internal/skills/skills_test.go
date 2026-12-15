@@ -484,6 +484,9 @@ func (f *fakeStore) UpdateTaskTitle(ctx context.Context, taskID, title string, m
 func (f *fakeStore) CloseTask(ctx context.Context, taskID, result string) (model.Bot, error) {
 	return model.Bot{}, nil
 }
+func (f *fakeStore) MarkTaskReportedToParent(ctx context.Context, taskID string) error {
+	return nil
+}
 func (f *fakeStore) ReopenTask(ctx context.Context, taskID string) (model.Bot, error) {
 	return model.Bot{}, nil
 }

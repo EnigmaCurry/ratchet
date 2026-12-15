@@ -228,25 +228,31 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 		}, "action")))
 	}
 	if bot.IsTask() {
-		defs = append(defs,
-			toolDef("read_parent_history", "Read the parent bot's conversation history (task-only, bounded, with optional seq range / text query).", objSchema(map[string]any{
-				"start_seq": intProp("First message seq to include (optional)."),
-				"end_seq":   intProp("Last message seq to include (optional)."),
-				"query":     strProp("Case-insensitive substring filter (optional)."),
-				"limit":     intProp("Maximum messages to return (default 20)."),
-			})),
-			toolDef("complete_task", "Complete this task and return its deliverable to the parent bot. TERMINAL: no further tool calls run this turn. Record durable facts for the parent in facts (MEMORY.md is read-only for tasks).", objSchema(map[string]any{
+		defs = append(defs, toolDef("read_parent_history", "Read the parent bot's conversation history (task-only, bounded, with optional seq range / text query).", objSchema(map[string]any{
+			"start_seq": intProp("First message seq to include (optional)."),
+			"end_seq":   intProp("Last message seq to include (optional)."),
+			"query":     strProp("Case-insensitive substring filter (optional)."),
+			"limit":     intProp("Maximum messages to return (default 20)."),
+		})))
+		if bot.IsBotStartedTask() {
+			defs = append(defs, toolDef("complete_task", "Complete this task and return its deliverable to the parent bot. TERMINAL: no further tool calls run this turn. Record durable facts for the parent in facts (MEMORY.md is read-only for tasks).", objSchema(map[string]any{
 				"summary": strProp("Concise one-line summary of what the task accomplished (shown on timeline cards)."),
 				"output":  strProp("The full deliverable / answer / produced content to hand back to the parent bot (e.g. the story, report, findings, code, or file paths). The parent bot only sees what is returned here — include the complete result, not just a summary."),
 				"facts":   strProp("Optional durable facts for the parent to consider recording in MEMORY.md."),
-			}, "summary")),
-		)
+			}, "summary")))
+		}
 	} else if e.EnableStartTask {
-		defs = append(defs, toolDef("start_task", "Create a new child task under this bot (delegates work asynchronously).", objSchema(map[string]any{
-			"description": strProp("What the task should accomplish."),
-			"title":       strProp("Optional short title."),
-			"prompt":      strProp("Optional initial work prompt (defaults to description)."),
-		}, "description")))
+		defs = append(defs,
+			toolDef("start_task", "Create a new child task under this bot (delegates work asynchronously).", objSchema(map[string]any{
+				"description": strProp("What the task should accomplish."),
+				"title":       strProp("Optional short title."),
+				"prompt":      strProp("Optional initial work prompt (defaults to description)."),
+			}, "description")),
+			toolDef("send_to_task", "Evaluate a child task's reported output and send it back with revision notes or a follow-up message (reopening it if closed).", objSchema(map[string]any{
+				"task_id": strProp("Task id to send back to."),
+				"message": strProp("The revision notes / message to deliver to the task."),
+			}, "task_id", "message")),
+		)
 	}
 	return defs
 }
@@ -319,6 +325,8 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 		return e.toolCompleteTask(tc, args)
 	case "start_task":
 		return e.toolStartTask(tc, args)
+	case "send_to_task":
+		return e.toolSendToTask(tc, args)
 	default:
 		return "", fmt.Errorf("unknown tool %q", name)
 	}

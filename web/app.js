@@ -2370,8 +2370,8 @@ async function createTaskForBot(botId, { title, description, prompt }) {
   return task;
 }
 
-async function closeTaskById(taskId) {
-  return await api(`/api/bots/${encodeURIComponent(taskId)}/close`, { method: "POST" });
+async function closeTaskById(taskId, opts = {}) {
+  return await api(`/api/bots/${encodeURIComponent(taskId)}/close`, { method: "POST", body: opts });
 }
 
 async function reopenTaskById(taskId) {
@@ -2463,12 +2463,53 @@ async function saveRenameTask(form) {
   }
 }
 
-async function taskCloseAction(taskId) {
+function taskCloseAction(taskId) {
+  const task = findBot(taskId);
+  if (task && isTaskBot(task)) openCloseTaskModal(task);
+}
+
+function openCloseTaskModal(task) {
+  if (!task || !isTaskBot(task)) return;
+  const parent = findParentBot(task.id);
+  const parentName = parent ? botLabel(parent) : (task.parent_bot_id || "parent");
+  openModal("Close Task", `
+    <form data-form="task-close" data-task-id="${escAttr(task.id)}">
+      ${field("Notify parent", `<label class="check-row"><input type="checkbox" name="notify_parent" value="1" /><span>Notify parent bot (${esc(parentName)})</span></label>`, "Leave unchecked to close quietly without waking the parent.")}
+      <div class="task-close-notify-fields" hidden>
+        ${field("Note / summary for parent", `<input type="text" name="summary" placeholder="e.g. Shipped the requested change" autocomplete="off">`)}
+        ${field("Deliverable / output", `<textarea name="output" rows="4" placeholder="Leave blank to automatically include the task's latest reply" style="resize:vertical; min-height:64px"></textarea>`)}
+      </div>
+      <div class="modal-foot"><button type="submit" class="btn primary">Close Task</button></div>
+    </form>`, {
+    onMount: (root) => {
+      const cb = root.querySelector('input[name="notify_parent"]');
+      const fields = root.querySelector(".task-close-notify-fields");
+      const btn = root.querySelector('button[type="submit"]');
+      const sync = () => {
+        const on = cb && cb.checked;
+        if (fields) fields.hidden = !on;
+        if (btn) btn.textContent = on ? "Close & Notify Parent" : "Close Task";
+      };
+      if (cb) cb.addEventListener("change", sync);
+      sync();
+    },
+  });
+}
+
+async function saveCloseTask(form) {
+  const taskId = form.dataset.taskId;
+  const notifyParent = Boolean(form.querySelector('input[name="notify_parent"]')?.checked);
+  const summary = String(new FormData(form).get("summary") || "").trim();
+  const output = String(new FormData(form).get("output") || "").trim();
+  const btn = form.querySelector('button[type="submit"]');
+  if (btn) btn.disabled = true;
   try {
-    await closeTaskById(taskId);
-    toast("Task closed", "ok");
+    await closeTaskById(taskId, { notify_parent: notifyParent, summary, output });
+    toast(notifyParent ? "Task closed & parent notified" : "Task closed", "ok");
+    closeModal();
   } catch (e) {
     toast(e.message, "error");
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -16382,6 +16423,7 @@ async function handleFormSubmit(form) {
   if (kind === "bot") return saveBot(form);
   if (kind === "task-create") return saveNewTask(form);
   if (kind === "task-rename") return saveRenameTask(form);
+  if (kind === "task-close") return saveCloseTask(form);
   if (kind === "webhook") return createWebhook(form);
   if (kind === "install-skill") return installSkill(form);
   if (kind === "register-webauthn") return handleRegisterWebAuthnForm(form);

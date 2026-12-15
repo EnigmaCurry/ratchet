@@ -2445,6 +2445,73 @@ func TestTaskSchemaMigration(t *testing.T) {
 	if err != nil || byChain.ID != task.ID {
 		t.Fatalf("LookupTaskByChain = %+v, %v", byChain, err)
 	}
+
+	// task_origin / task_reported_to_parent default cleanly after migration.
+	if got.TaskOrigin != "" || got.TaskReportedToParent {
+		t.Fatalf("migrated bot origin/reported defaults wrong: %+v", got)
+	}
+	if err := s.MarkTaskReportedToParent(ctx, task.ID); err != nil {
+		t.Fatalf("MarkTaskReportedToParent after migration: %v", err)
+	}
+	reported, err := s.GetBot(ctx, task.ID)
+	if err != nil || !reported.TaskReportedToParent {
+		t.Fatalf("task not reported after MarkTaskReportedToParent: %+v, %v", reported, err)
+	}
+}
+
+func TestTaskOriginReportedToParentPersistence(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "origins")
+	parent := mustCreateBot(t, s, pod.ID, "worker")
+
+	// Bot-origin task persists task_origin=bot and the reported flag.
+	botTask, err := s.CreateTask(ctx, model.Bot{
+		ParentBotID: parent.ID, TaskTitle: "bot task",
+		TaskOrigin: model.TaskOriginBot, TaskReportedToParent: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBot, err := s.GetBot(ctx, botTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotBot.IsBotStartedTask() {
+		t.Fatalf("bot task origin = %q, want %q", gotBot.TaskOrigin, model.TaskOriginBot)
+	}
+	if !gotBot.TaskReportedToParent {
+		t.Fatalf("bot task reported flag not persisted")
+	}
+
+	// Empty/legacy origin is treated as user-origin (never auto-wakes).
+	userTask := mustCreateTask(t, s, parent, "user task")
+	if userTask.TaskOrigin != "" || userTask.IsBotStartedTask() {
+		t.Fatalf("user task origin should be empty/user-origin: %+v", userTask)
+	}
+	if err := s.MarkTaskReportedToParent(ctx, userTask.ID); err != nil {
+		t.Fatal(err)
+	}
+	gotUser, err := s.GetBot(ctx, userTask.ID)
+	if err != nil || !gotUser.TaskReportedToParent {
+		t.Fatalf("MarkTaskReportedToParent did not persist: %+v, %v", gotUser, err)
+	}
+
+	// RestoreTask round-trips both fields.
+	restored, err := s.RestoreTask(ctx, model.Bot{
+		ParentBotID: parent.ID, TaskTitle: "restored", TaskSeq: 99,
+		TaskOrigin: model.TaskOriginBot, TaskReportedToParent: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRestored, err := s.GetBot(ctx, restored.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotRestored.IsBotStartedTask() || !gotRestored.TaskReportedToParent {
+		t.Fatalf("restored task origin/reported not preserved: %+v", gotRestored)
+	}
 }
 
 func TestTaskNamingAndSlugTruncation(t *testing.T) {

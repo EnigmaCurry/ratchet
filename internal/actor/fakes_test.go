@@ -672,6 +672,17 @@ func (s *fakeStore) CloseTask(ctx context.Context, taskID, result string) (model
 	s.bots[taskID] = b
 	return b, nil
 }
+func (s *fakeStore) MarkTaskReportedToParent(ctx context.Context, taskID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[taskID]
+	if !ok {
+		return errFakeNotFound
+	}
+	b.TaskReportedToParent = true
+	s.bots[taskID] = b
+	return nil
+}
 func (s *fakeStore) ReopenTask(ctx context.Context, taskID string) (model.Bot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

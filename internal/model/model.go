@@ -134,6 +134,16 @@ const (
 	BotKindTask = "task"
 )
 
+// Task origins. A bot-initiated task (created via start_task) carries
+// TaskOriginBot and auto-notifies its parent on completion; a user-initiated
+// task (created via the HTTP API) carries TaskOriginUser and is verified and
+// closed by the user. An empty/legacy TaskOrigin is treated as user-origin so
+// ongoing tasks never unexpectedly auto-wake their parent.
+const (
+	TaskOriginUser = "user"
+	TaskOriginBot  = "bot"
+)
+
 // Task lifecycle statuses.
 const (
 	TaskStatusOpen   = "open"
@@ -353,20 +363,30 @@ type Bot struct {
 	// "<parent>--t<N>" slug; the four textual fields are encrypted at rest for
 	// encrypted Pods. TaskContextSnapshot is frozen context and must never be
 	// exposed in API JSON, hence json:"-".
-	Kind                string     `json:"kind"`
-	ParentBotID         string     `json:"parent_bot_id,omitempty"`
-	TaskTitle           string     `json:"task_title,omitempty"`
-	TaskTitleManual     bool       `json:"task_title_manual,omitempty"`
-	TaskDescription     string     `json:"task_description,omitempty"`
-	TaskStatus          string     `json:"task_status,omitempty"`
-	TaskSeq             int        `json:"task_seq,omitempty"`
-	TaskClosedAt        *time.Time `json:"task_closed_at,omitempty"`
-	TaskResult          string     `json:"task_result,omitempty"`
-	TaskContextSnapshot string     `json:"-"`
+	Kind                 string     `json:"kind"`
+	ParentBotID          string     `json:"parent_bot_id,omitempty"`
+	TaskTitle            string     `json:"task_title,omitempty"`
+	TaskTitleManual      bool       `json:"task_title_manual,omitempty"`
+	TaskDescription      string     `json:"task_description,omitempty"`
+	TaskStatus           string     `json:"task_status,omitempty"`
+	TaskSeq              int        `json:"task_seq,omitempty"`
+	TaskClosedAt         *time.Time `json:"task_closed_at,omitempty"`
+	TaskResult           string     `json:"task_result,omitempty"`
+	TaskContextSnapshot  string     `json:"-"`
+	TaskOrigin           string     `json:"task_origin,omitempty"`             // "user" | "bot" ("" = legacy/user-origin)
+	TaskReportedToParent bool       `json:"task_reported_to_parent,omitempty"` // user explicitly reported this task to its parent
 }
 
 // IsTask reports whether the record is a task rather than a regular Bot.
 func (b Bot) IsTask() bool { return b.Kind == BotKindTask }
+
+// IsBotStartedTask reports whether this is a task initiated by a bot (via
+// start_task) rather than by the user (HTTP API). Empty/legacy TaskOrigin is
+// treated as user-origin so ongoing tasks never unexpectedly auto-wake their
+// parent.
+func (b Bot) IsBotStartedTask() bool {
+	return b.IsTask() && b.TaskOrigin == TaskOriginBot
+}
 
 // BotLiveState is the ephemeral, in-memory snapshot of a bot's in-flight turn:
 // its runtime state, current activity, accumulated streaming content/reasoning,
@@ -509,6 +529,17 @@ type TaskEventPayload struct {
 	Facts           string   `json:"facts,omitempty"`
 	CancelledTimers []string `json:"cancelled_timers,omitempty"`
 	HandedOverProcs []string `json:"handed_over_procs,omitempty"`
+}
+
+// TaskCloseOptions configures an explicit user Close of a task. NotifyParent
+// opts into reporting the completion back to the parent bot (marking the task
+// reported and waking the parent); Summary/Output/Facts describe the deliverable
+// when it is reported.
+type TaskCloseOptions struct {
+	NotifyParent bool   `json:"notify_parent"`
+	Summary      string `json:"summary"`
+	Output       string `json:"output"`
+	Facts        string `json:"facts"`
 }
 
 // FormatForPrompt renders a concise human-readable one-line summary of the
@@ -1043,6 +1074,7 @@ type Store interface {
 	UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (Bot, error)
 	UpdateTaskTitle(ctx context.Context, taskID, title string, manual bool) (Bot, error)
 	CloseTask(ctx context.Context, taskID, result string) (Bot, error)
+	MarkTaskReportedToParent(ctx context.Context, taskID string) error
 	ReopenTask(ctx context.Context, taskID string) (Bot, error)
 	SetTaskContextSnapshot(ctx context.Context, taskID, snapshot string) (Bot, error)
 

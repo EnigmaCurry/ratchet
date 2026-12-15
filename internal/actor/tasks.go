@@ -165,8 +165,14 @@ func (e *Engine) taskSystemSection(ctx context.Context, bot model.Bot) string {
 	}
 	b.WriteString("Parent: " + parentName + "\n")
 	b.WriteString("Task rules:\n")
-	b.WriteString("- MEMORY.md is read-only for tasks: you cannot call memory_update. Record durable facts for the parent by passing them in complete_task's facts field.\n")
-	b.WriteString("- When the task is done, call complete_task with the complete deliverable in the output field (plus a concise summary and optional facts). The parent bot only sees what you pass in output — never rely on it re-reading your transcript. complete_task ends this turn and stops any further tool calls.\n")
+	if bot.IsBotStartedTask() {
+		b.WriteString("- MEMORY.md is read-only for tasks: you cannot call memory_update. Record durable facts for the parent by passing them in complete_task's facts field.\n")
+		b.WriteString("- When the task is done, call complete_task with the complete deliverable in the output field (plus a concise summary and optional facts). The parent bot only sees what you pass in output — never rely on it re-reading your transcript. complete_task ends this turn and stops any further tool calls.\n")
+	} else {
+		b.WriteString("- This is a user-started task thread under " + parentName + ". Some user-started tasks are ongoing and open-ended with no completion criteria: work interactively with the user and do not try to auto-close or notify the parent.\n")
+		b.WriteString("- You cannot call complete_task. The user verifies and closes this task themselves, so continue the conversation and let the user decide when it is finished.\n")
+		b.WriteString("- MEMORY.md is read-only for tasks: you cannot call memory_update.\n")
+	}
 	return b.String()
 }
 
@@ -239,11 +245,17 @@ func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description
 	}
 	title = strings.TrimSpace(title)
 
+	origin := model.TaskOriginUser
+	if hop > 0 {
+		origin = model.TaskOriginBot
+	}
+
 	task, err := e.deps.Store.CreateTask(ctx, model.Bot{
 		ParentBotID:     parent.ID,
 		TaskTitle:       title,
 		TaskTitleManual: title != "",
 		TaskDescription: description,
+		TaskOrigin:      origin,
 	})
 	if err != nil {
 		return model.Bot{}, err
@@ -284,11 +296,20 @@ func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description
 	return task, nil
 }
 
-// CloseTask is a user-initiated task close: it cancels the task's in-flight LLM
-// turn, cancels its schedules, hands its running background jobs over to the
-// parent, marks it closed, logs a closed task_event on both threads, and
-// broadcasts bot_updated.
+// CloseTask is a user-initiated silent task close (no parent notification),
+// kept for backward compatibility. It cancels the task's in-flight LLM turn,
+// cancels its schedules, hands its running background jobs over to the parent,
+// marks it closed, logs a closed task_event on both threads WITHOUT waking the
+// parent, and broadcasts bot_updated.
 func (e *Engine) CloseTask(ctx context.Context, taskID string) (model.Bot, error) {
+	return e.CloseTaskWithOptions(ctx, taskID, model.TaskCloseOptions{})
+}
+
+// CloseTaskWithOptions is the full user-initiated task close. NotifyParent
+// opts into reporting the completion back to the parent (marking the task
+// reported and waking the parent with the deliverable); otherwise the task
+// closes silently without waking the parent.
+func (e *Engine) CloseTaskWithOptions(ctx context.Context, taskID string, opts model.TaskCloseOptions) (model.Bot, error) {
 	task, err := e.deps.Store.GetBot(ctx, taskID)
 	if err != nil {
 		return model.Bot{}, err
@@ -308,6 +329,7 @@ func (e *Engine) CloseTask(ctx context.Context, taskID string) (model.Bot, error
 		return model.Bot{}, err
 	}
 
+	// Cancel the task's in-flight LLM turn (only a user Close cancels it).
 	e.mu.Lock()
 	if cancel := e.cancels[taskID]; cancel != nil {
 		cancel()
@@ -320,9 +342,43 @@ func (e *Engine) CloseTask(ctx context.Context, taskID string) (model.Bot, error
 		procIDs = r.ReassignBotJobs(pod.ID, taskID, parent.ID)
 	}
 
-	closed, err := e.deps.Store.CloseTask(ctx, taskID, "")
+	summary := strings.TrimSpace(opts.Summary)
+	output := strings.TrimSpace(opts.Output)
+	facts := strings.TrimSpace(opts.Facts)
+	notifyParent := opts.NotifyParent
+
+	if notifyParent {
+		// Automatically capture the task's latest assistant deliverable when the
+		// user did not supply one (mirrors complete_task's fallback).
+		if output == "" {
+			output = boundOutput(e.latestTaskAssistantOutput(ctx, taskID), maxAutoOutputChars, taskID)
+		} else {
+			output = boundOutput(output, maxExplicitOutputChars, taskID)
+		}
+		if summary == "" {
+			summary = "Task completed and reported by user"
+		}
+	} else {
+		summary, output, facts = "", "", ""
+	}
+
+	result := summary
+	if output != "" {
+		result += "\n\n" + output
+	}
+	if facts != "" {
+		result += "\n\n" + facts
+	}
+
+	closed, err := e.deps.Store.CloseTask(ctx, taskID, result)
 	if err != nil {
 		return model.Bot{}, err
+	}
+	if notifyParent {
+		if err := e.deps.Store.MarkTaskReportedToParent(ctx, taskID); err != nil {
+			return model.Bot{}, err
+		}
+		closed.TaskReportedToParent = true
 	}
 
 	payload := model.TaskEventPayload{
@@ -332,11 +388,60 @@ func (e *Engine) CloseTask(ctx context.Context, taskID string) (model.Bot, error
 		CancelledTimers: scheduleIDs(cancelled),
 		HandedOverProcs: procIDs,
 	}
+	if notifyParent {
+		payload.Action = model.TaskActionCompleted
+		payload.Summary = summary
+		payload.Output = output
+		payload.Facts = facts
+	}
+	// Persist the task_event on the task's own thread.
 	e.appendTaskEvent(ctx, pod, task, payload)
-	e.appendTaskEvent(ctx, pod, parent, payload)
+
+	if notifyParent {
+		// Wake the parent by delivering the SAME task_event on a fresh chain at
+		// hop 1, so the parent evaluates the deliverable (and can send it back
+		// with revision notes via send_to_task).
+		if nextHop := 1; nextHop <= e.maxHops() {
+			raw, _ := json.Marshal(payload)
+			_, _, _ = e.deliver(ctx, pod, parent, deliverSpec{
+				eventType:     model.EventTaskEvent,
+				content:       string(raw),
+				sender:        e.WorkspaceBotName(ctx, task),
+				senderPodID:   pod.ID,
+				senderPodSlug: pod.Slug,
+				authority:     "user",
+				hopCount:      nextHop,
+				chainID:       newChainID(),
+				task:          taskID,
+			})
+		}
+	} else {
+		// Silent close: log a closed task_event on the parent thread WITHOUT
+		// enqueuing any mailbox wakeup.
+		e.appendTaskEvent(ctx, pod, parent, payload)
+	}
 
 	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: closed.ID, Payload: closed})
 	return closed, nil
+}
+
+// latestTaskAssistantOutput returns the task's most recent non-empty assistant
+// message (visible text with <voice> cues stripped), used as the automatic
+// deliverable fallback when a user reports a task without an explicit output.
+func (e *Engine) latestTaskAssistantOutput(ctx context.Context, taskID string) string {
+	msgs, err := e.deps.Store.ListMessagesAfterSeq(ctx, taskID, 0)
+	if err != nil {
+		return ""
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != "assistant" {
+			continue
+		}
+		if t := strings.TrimSpace(stripVoiceTags(msgs[i].Content)); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 // ReopenTask reopens a closed task, logs a reopened task_event on the parent,
@@ -471,8 +576,9 @@ func (e *Engine) toolListTasks(tc *toolCtx, _ map[string]any) (string, error) {
 			fmt.Fprintf(&b, " closed=%s", t.TaskClosedAt.Format(time.RFC3339))
 		}
 		if r := strings.TrimSpace(t.TaskResult); r != "" {
-			if len(r) > 120 {
-				r = r[:120] + "..."
+			runes := []rune(r)
+			if len(runes) > 120 {
+				r = string(runes[:120]) + "..."
 			}
 			fmt.Fprintf(&b, " result=%q", r)
 		}
@@ -535,9 +641,67 @@ func (e *Engine) toolStartTask(tc *toolCtx, args map[string]any) (string, error)
 	return fmt.Sprintf("Task created: id=%s title=%q", task.ID, displayTaskTitle(task)), nil
 }
 
+func (e *Engine) toolSendToTask(tc *toolCtx, args map[string]any) (string, error) {
+	if tc.bot.IsTask() {
+		return "", fmt.Errorf("send_to_task is only available to bots (a task cannot send to a sibling task)")
+	}
+	taskID := strings.TrimSpace(strArg(args, "task_id"))
+	message := strings.TrimSpace(strArg(args, "message"))
+	if taskID == "" || message == "" {
+		return "", fmt.Errorf("task_id and message are required")
+	}
+	task, err := e.deps.Store.GetBot(tc.ctx, taskID)
+	if err != nil {
+		return "", fmt.Errorf("task %q not found", taskID)
+	}
+	if !task.IsTask() {
+		return "", fmt.Errorf("bot %q is not a task", taskID)
+	}
+	if task.ParentBotID != tc.bot.ID {
+		return "", fmt.Errorf("task %q is not a child of this bot", taskID)
+	}
+	// Authorization/origin guard: a user-origin task must have been explicitly
+	// reported to this parent before the parent may send it back.
+	if !task.IsBotStartedTask() && !task.TaskReportedToParent {
+		return "", fmt.Errorf("the user has not reported task %q to this parent yet; it cannot be sent back with revision notes", taskID)
+	}
+	// Reopen a closed task before delivering back to it.
+	if task.TaskStatus == model.TaskStatusClosed {
+		reopened, rerr := e.reopenTask(tc.ctx, task)
+		if rerr != nil {
+			return "", rerr
+		}
+		task = reopened
+	}
+	pod, err := e.deps.Store.GetPod(tc.ctx, task.PodID)
+	if err != nil {
+		return "", err
+	}
+	nextHop := tc.hop + 1
+	if nextHop > e.maxHops() {
+		return "", fmt.Errorf("MAX_BOT_HOPS (%d) reached; cannot send back to task", e.maxHops())
+	}
+	if _, _, err := e.deliver(tc.ctx, pod, task, deliverSpec{
+		eventType:     model.EventBotMessage,
+		content:       message,
+		sender:        tc.bot.Name,
+		senderPodID:   tc.pod.ID,
+		senderPodSlug: tc.pod.Slug,
+		authority:     "delegated_user",
+		hopCount:      nextHop,
+		chainID:       newChainID(),
+	}); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Sent revision notes back to task %q.", taskID), nil
+}
+
 func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, error) {
 	if !tc.bot.IsTask() {
 		return "", fmt.Errorf("complete_task is only available to tasks")
+	}
+	if !tc.bot.IsBotStartedTask() {
+		return "", fmt.Errorf("complete_task is not available to user-started tasks: these tasks are verified and closed by the user, so they never auto-close or auto-notify the parent")
 	}
 	summary := strings.TrimSpace(strArg(args, "summary"))
 	if summary == "" {
@@ -553,16 +717,8 @@ func (e *Engine) toolCompleteTask(tc *toolCtx, args map[string]any) (string, err
 	if output == "" {
 		if t := strings.TrimSpace(stripVoiceTags(tc.assistantText)); t != "" {
 			output = t
-		} else if msgs, err := e.deps.Store.ListMessagesAfterSeq(tc.ctx, tc.bot.ID, 0); err == nil {
-			for i := len(msgs) - 1; i >= 0; i-- {
-				if msgs[i].Role != "assistant" {
-					continue
-				}
-				if t := strings.TrimSpace(stripVoiceTags(msgs[i].Content)); t != "" {
-					output = t
-					break
-				}
-			}
+		} else {
+			output = e.latestTaskAssistantOutput(tc.ctx, tc.bot.ID)
 		}
 		output = boundOutput(output, maxAutoOutputChars, tc.bot.ID)
 	} else {

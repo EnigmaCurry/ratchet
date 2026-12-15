@@ -159,8 +159,32 @@ func (f *fakeActor) CreateTask(ctx context.Context, parentBotID, title, descript
 	})
 }
 
-func (f *fakeActor) CloseTask(ctx context.Context, taskID string) (model.Bot, error) {
-	return f.st.CloseTask(ctx, taskID, "")
+func (f *fakeActor) CloseTaskWithOptions(ctx context.Context, taskID string, opts model.TaskCloseOptions) (model.Bot, error) {
+	result := ""
+	if opts.NotifyParent {
+		summary := strings.TrimSpace(opts.Summary)
+		if summary == "" {
+			summary = "Task completed and reported by user"
+		}
+		result = summary
+		if out := strings.TrimSpace(opts.Output); out != "" {
+			result += "\n\n" + out
+		}
+		if facts := strings.TrimSpace(opts.Facts); facts != "" {
+			result += "\n\n" + facts
+		}
+	}
+	closed, err := f.st.CloseTask(ctx, taskID, result)
+	if err != nil {
+		return model.Bot{}, err
+	}
+	if opts.NotifyParent {
+		if err := f.st.MarkTaskReportedToParent(ctx, taskID); err != nil {
+			return model.Bot{}, err
+		}
+		closed.TaskReportedToParent = true
+	}
+	return closed, nil
 }
 
 func (f *fakeActor) ReopenTask(ctx context.Context, taskID string) (model.Bot, error) {
