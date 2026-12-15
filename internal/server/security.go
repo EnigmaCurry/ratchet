@@ -938,6 +938,7 @@ func (s *Server) handleLockPod(w http.ResponseWriter, r *http.Request) {
 	}
 	s.deps.Vault.LockPod(pod.ID)
 	s.podSSH.ClosePod(pod.ID)
+	s.ClosePodPreviewTunnels(pod.ID)
 	s.purgePodTTSSummaries(r.Context(), pod.ID)
 	if s.deps.Sandbox != nil {
 		_ = s.deps.Sandbox.ResetPodVM(r.Context(), pod)

@@ -245,6 +245,7 @@ func main() {
 			return
 		}
 		srv.ClosePodSSHSessions(podID)
+		srv.ClosePodPreviewTunnels(podID)
 		if bots, berr := st.ListBotsByPod(ctx, pod.ID); berr == nil {
 			for _, b := range bots {
 				engine.StopBot(b.ID)
