@@ -307,6 +307,7 @@ func runTLSAcmeDNSRegister(args []string) int {
 			fmt.Printf("acme-dns credentials already present at %s.\n", *outPath)
 			fmt.Println("Required CNAME record:")
 			fmt.Printf("  %s\n", existing.CNAMERecord())
+			printPreviewCNAME(cfg, existing)
 			return 0
 		} else if !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(os.Stderr, "ratchet tls acme-dns register: %v\n", err)
@@ -331,7 +332,20 @@ func runTLSAcmeDNSRegister(args []string) int {
 	fmt.Printf("Saved acme-dns credentials to %s (0600).\n", *outPath)
 	fmt.Println("Add this CNAME record to your DNS zone:")
 	fmt.Printf("  %s\n", creds.CNAMERecord())
+	printPreviewCNAME(cfg, creds)
 	return 0
+}
+
+// printPreviewCNAME prints the second record Pod Preview needs: the wildcard
+// certificate for RATCHET_PREVIEW_DOMAIN is validated through the same
+// acme-dns registration, at the preview domain's own _acme-challenge name.
+func printPreviewCNAME(cfg config.Config, creds tlsutil.ACMEDNSCredentials) {
+	if !cfg.PreviewEnabled() {
+		return
+	}
+	fmt.Printf("Pod Preview (%s) also needs:\n", cfg.PreviewWildcard())
+	fmt.Printf("  %s\n", creds.CNAMERecordFor(cfg.PreviewDomain))
+	fmt.Printf("and a wildcard address record pointing %s at this server.\n", cfg.PreviewWildcard())
 }
 
 func runTLSAcmeDNSCheck(args []string) int {
@@ -362,6 +376,21 @@ func runTLSAcmeDNSCheck(args []string) int {
 		return 1
 	}
 	fmt.Printf("PASS: _acme-challenge.%s -> %s\n", dom, actual)
+	// Pod Preview's wildcard certificate needs its own CNAME. Only checked
+	// when verifying the configured domain, not an explicit --domain.
+	if cfg.PreviewEnabled() && dom == cfg.EffectiveTLSDomain() {
+		pd := cfg.PreviewDomain
+		actual, ok, err := tlsutil.CheckACMEDNSCNAME(context.Background(), nil, pd, creds.FullDomain)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "FAIL: lookup _acme-challenge.%s (Pod Preview): %v\nExpected: %s\n", pd, err, creds.CNAMERecordFor(pd))
+			return 1
+		}
+		if !ok {
+			fmt.Fprintf(os.Stderr, "FAIL: _acme-challenge.%s (Pod Preview) points to %q, expected %q\n", pd, actual, creds.FullDomain)
+			return 1
+		}
+		fmt.Printf("PASS: _acme-challenge.%s -> %s (Pod Preview)\n", pd, actual)
+	}
 	return 0
 }
 
