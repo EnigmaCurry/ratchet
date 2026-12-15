@@ -4822,8 +4822,9 @@ function renderTurnHeaderAndDrawers(cfg) {
       `<button type="button" class="turn-chip thought ${thoughtOpen ? "open" : ""} ${thoughtActiveNow ? "streaming" : ""}" data-action="toggle-thought" data-key="${escAttr(thoughtKey)}"><span class="turn-chev">${thoughtOpen ? "▾" : "▸"}</span><span class="thought-chip-label">${thoughtActiveNow ? "Thinking…" : "Thought"}</span></button>`
     );
   } else if (cfg.inFlight && !cfg.hasContent) {
+    const compacting = cfg.botState === "compacting";
     chips.push(
-      `<span class="turn-chip thought streaming" id="stream-thought-chip" aria-live="polite"><span>${cfg.botState === "compacting" ? "Compacting…" : "Thinking…"}</span></span>`
+      `<span class="turn-chip thought streaming${compacting ? " compacting" : ""}" id="stream-thought-chip" aria-live="polite"><span>${compacting ? "Compacting…" : "Thinking…"}</span></span>`
     );
   }
   // Slot 2: ALWAYS Steps (never jumps left of Thought).
@@ -4871,14 +4872,16 @@ function renderTurnHeaderAndDrawers(cfg) {
       statusRow = `<button type="button" class="turn-live-status running" data-action="toggle-activity" data-key="${escAttr(actKey)}" title="Click to inspect tool steps"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(runningEntry.toolName) + " " + runningEntry.summary)}</span></button>`;
     } else if (cfg.botState === "running_tool" && cfg.currentActivity) {
       statusRow = `<div class="turn-live-status running"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(cfg.currentActivity) + " " + cfg.currentActivity)}</span></div>`;
+    } else if (cfg.botState === "compacting") {
+      statusRow = `<div class="turn-live-status compacting"><span class="turn-live-dot"></span><span class="turn-live-verb">Compacting</span><span class="turn-live-cmd mono">conversation…</span></div>`;
     }
-    // While the bot is only thinking (or compacting), the turn bar's chip
-    // already says so; the box then carries just the live thought text and is
-    // omitted until there is some. The first reasoning delta re-renders the
-    // timeline (see #stream-thought-chip), which brings the box in.
+    // While the bot is only thinking, the turn bar's chip already says so and the
+    // box carries just the live thought text (omitted until there is some). While
+    // compacting, the box carries a "Compacting conversation…" status row so the
+    // in-progress indicator has a distinct detail beyond the short chip label.
     if (statusRow || hasThought) {
       liveBox = `
-      <div class="turn-live-box" id="turn-live-box">
+      <div class="turn-live-box${cfg.botState === "compacting" ? " compacting" : ""}" id="turn-live-box">
         ${statusRow}
         <div class="turn-live-thought mono" id="stream-thought-live" data-prior-thoughts="${escAttr(priorThoughtText)}" ${hasThought ? "" : "hidden"}>${esc(thoughtText)}</div>
       </div>`;

@@ -140,6 +140,35 @@ func containsEventType(events []model.SSEEvent, typ string) bool {
 	return false
 }
 
+// assertBotStateSequence verifies that a bot_state SSE event with the transient
+// state was broadcast and that a later bot_state with the settled state closes
+// the sequence (so the UI's "compacting"/"thinking" indicator never sticks).
+func assertBotStateSequence(t *testing.T, events []model.SSEEvent, transient, settled string) {
+	t.Helper()
+	var sawTransient, sawSettled bool
+	for _, ev := range events {
+		if ev.Type != "bot_state" {
+			continue
+		}
+		p, ok := ev.Payload.(botStatePayload)
+		if !ok {
+			continue
+		}
+		switch p.State {
+		case transient:
+			sawTransient = true
+		case settled:
+			sawSettled = true
+		}
+	}
+	if !sawTransient {
+		t.Errorf("expected a bot_state %q SSE event, got %+v", transient, events)
+	}
+	if !sawSettled {
+		t.Errorf("expected a bot_state %q SSE event, got %+v", settled, events)
+	}
+}
+
 func toolCall(name, args string) model.ToolCall {
 	return model.ToolCall{ID: "call-" + name, Type: "function", Function: model.ToolCallFunction{Name: name, Arguments: args}}
 }
@@ -687,7 +716,11 @@ func TestCompactBotRestoresStateOnSuccessNoOpAndError(t *testing.T) {
 	pod := env.addPod("pod-infra", "infra")
 	bot := env.addBot("bot-ops", pod.ID, "ops")
 
-	// 1. Successful manual compaction sets checkpoint and returns state to sleeping.
+	ch, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	// 1. Successful manual compaction sets checkpoint, broadcasts a transient
+	// bot_state: compacting, and returns to sleeping.
 	cp, err := env.engine.CompactBot(ctx, bot.ID)
 	if err != nil || cp == nil {
 		t.Fatalf("CompactBot: cp=%+v err=%v", cp, err)
@@ -695,6 +728,7 @@ func TestCompactBotRestoresStateOnSuccessNoOpAndError(t *testing.T) {
 	if got, _ := env.store.GetBot(ctx, bot.ID); got.State != model.BotStateSleeping {
 		t.Fatalf("expected bot state sleeping after CompactBot, got %q", got.State)
 	}
+	assertBotStateSequence(t, drainEvents(t, ch), model.BotStateCompacting, model.BotStateSleeping)
 
 	// 2. No-op manual compaction (nothing new to compact) still restores sleeping.
 	env.compactor.compactNowNil = true
