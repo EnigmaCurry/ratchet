@@ -64,10 +64,10 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 	explicitHead := avatarHeadArg != ""
 	if explicitHead {
 		switch avatarHeadArg {
-		case model.AvatarHeadRatchet, model.AvatarHeadGoldeneye, model.AvatarHeadCyber, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT, model.AvatarHeadEcho, model.AvatarHeadNixie, model.AvatarHeadTrace:
+		case model.AvatarHeadRatchet, model.AvatarHeadGoldeneye, model.AvatarHeadCyber, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT, model.AvatarHeadEcho, model.AvatarHeadNixie, model.AvatarHeadTrace, model.AvatarHeadAxiom:
 			fresh.AvatarHead = avatarHeadArg
 		default:
-			return "", fmt.Errorf("avatar_head must be 'ratchet', 'goldeneye', 'cyber', 'paddle', 'oscilloscope', 'crt', 'echo', 'nixie', or 'trace'")
+			return "", fmt.Errorf("avatar_head must be 'ratchet', 'goldeneye', 'cyber', 'paddle', 'oscilloscope', 'crt', 'echo', 'nixie', 'trace', or 'axiom'")
 		}
 	}
 
@@ -109,6 +109,21 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 			return "", fmt.Errorf("nixie_theme must be one of %v", model.NixieThemes)
 		}
 		cfgMap["nixieTheme"] = v
+	}
+
+	// axiom_theme and axiom_projection: the colors of the "axiom" head, and
+	// whether it is drawn flat or with depth.
+	if v := strings.ToLower(strings.TrimSpace(strArg(args, "axiom_theme"))); v != "" {
+		if !containsString(model.AxiomThemes, v) {
+			return "", fmt.Errorf("axiom_theme must be one of %v", model.AxiomThemes)
+		}
+		cfgMap["axiomTheme"] = v
+	}
+	if v := strings.ToLower(strings.TrimSpace(strArg(args, "axiom_projection"))); v != "" {
+		if !containsString(model.AxiomProjections, v) {
+			return "", fmt.Errorf("axiom_projection must be one of %v", model.AxiomProjections)
+		}
+		cfgMap["axiomProjection"] = v
 	}
 
 	// oscilloscope_theme: the phosphor color theme of the "oscilloscope" head.
@@ -444,6 +459,8 @@ func avatarSummary(bot model.Bot) (string, error) {
 		"phosphor_themes":   model.PhosphorThemes,
 		"echo_themes":       model.EchoThemes,
 		"nixie_themes":      model.NixieThemes,
+		"axiom_themes":      model.AxiomThemes,
+		"axiom_projections": model.AxiomProjections,
 		"head_shapes":       model.RatchetHeadShapes,
 		"torso_shapes":      model.RatchetTorsoShapes,
 		"chest_styles":      model.RatchetChestStyles,

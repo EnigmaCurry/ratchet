@@ -138,6 +138,7 @@ const (
 	AvatarHeadEcho         = "echo"
 	AvatarHeadNixie        = "nixie"
 	AvatarHeadTrace        = "trace"
+	AvatarHeadAxiom        = "axiom"
 )
 
 // RatchetColorThemes enumerates the canonical phosphor color themes for the
@@ -165,6 +166,14 @@ var EchoThemes = []string{"cyan", "green", "amber", "greyscale", "purple", "crim
 // NixieThemes enumerates the color themes of the "nixie" avatar head. The
 // first is its default.
 var NixieThemes = []string{"amber", "green", "cyan", "purple", "crimson", "greyscale"}
+
+// AxiomThemes enumerates the color themes of the "axiom" avatar head. The
+// first is its default.
+var AxiomThemes = []string{"spectrum", "green", "amber", "purple", "crimson", "greyscale"}
+
+// AxiomProjections enumerates how the "axiom" avatar head is projected. The
+// first is its default.
+var AxiomProjections = []string{"orthographic", "perspective"}
 
 // RatchetHeadShapes enumerates the 3D head morph presets for the ratchet avatar.
 var RatchetHeadShapes = []string{"standard", "warden", "titan", "scout", "visor", "savant"}

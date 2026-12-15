@@ -43,6 +43,7 @@ import { CrtHeadRenderer, drawCrtHead2D, CRT_RES, CRT_COMPACT_RES } from "./crt-
 import { NixieHeadRenderer, drawNixieHead2D, NIXIE_COMPACT_RES } from "./nixie-head.js";
 import { TraceHeadRenderer, drawTraceHead2D, TRACE_COMPACT_RES } from "./trace-head.js";
 import { emitEcho } from "./echo.js";
+import { emitAxiom } from "./axiom.js";
 import { PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId } from "./phosphor-themes.js";
 
 // ---------------------------------------------------------------------------
@@ -1679,13 +1680,14 @@ class Canvas2DRenderer {
     else if (hid === "paddle") this.renderFlatBeams(state, emitMorsePaddle);
     else if (hid === "oscilloscope") this.renderFlatBeams(state, emitOscilloscope);
     else if (hid === "echo") this.renderFlatBeams(state, emitEcho);
+    else if (hid === "axiom") this.renderFlatBeams(state, emitAxiom);
     else if (hid === "crt") drawCrtHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else if (hid === "nixie") drawNixieHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else if (hid === "trace") drawTraceHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else this.renderRatchet(state);
   }
 
-  // Flat beam heads (Morse paddle, oscilloscope, echo): stroke the same vector beams
+  // Flat beam heads (Morse paddle, oscilloscope, echo, axiom): stroke the same vector beams
   // the WebGL path emits.
   renderFlatBeams(state, emitHead) {
     const c = this.ctx;
@@ -2146,12 +2148,13 @@ class RatchetBeamRenderer {
     this.thickness = compact ? 1.22 : 1;
     this.vertCount = 0;
     const flatHead = normalizeAvatarHead(state.headId);
-    if (flatHead === "paddle" || flatHead === "oscilloscope" || flatHead === "echo") {
+    if (flatHead === "paddle" || flatHead === "oscilloscope" || flatHead === "echo" || flatHead === "axiom") {
       // Flat pre-projected beams through the same phosphor pipeline.
       this.head = 0;
       this.thickness = 1;
       if (flatHead === "paddle") emitMorsePaddle(this, state);
       else if (flatHead === "echo") emitEcho(this, state);
+      else if (flatHead === "axiom") emitAxiom(this, state);
       else emitOscilloscope(this, state);
       return;
     }
@@ -2413,6 +2416,7 @@ const AVATAR_HEADS = [
   { id: "echo", label: "echo (sliced hologram head)", hasOwnNameplate: false },
   { id: "nixie", label: "nixie (vacuum-tube robot head)", hasOwnNameplate: false },
   { id: "trace", label: "trace (transparent circuitry head)", hasOwnNameplate: false },
+  { id: "axiom", label: "axiom (nested geometric solids)", hasOwnNameplate: false },
 ];
 
 // Normalize any stored / legacy head id down to one of the catalog entries:
@@ -2424,6 +2428,7 @@ const AVATAR_HEADS = [
 //   "echo" -> "echo" (holographic head rebuilt from stacked scan slices)
 //   "nixie" -> "nixie" (hanging electromechanical head with vacuum-tube eyes)
 //   "trace" -> "trace" (transparent head with its circuitry on show)
+//   "axiom" -> "axiom" (four nested Platonic solids, no face)
 //   "" (unset), "default", "ratchet", or anything unknown -> "ratchet" (default)
 function normalizeAvatarHead(id) {
   const v = String(id || "").trim().toLowerCase();
@@ -2435,6 +2440,7 @@ function normalizeAvatarHead(id) {
   if (v === "echo") return "echo";
   if (v === "nixie") return "nixie";
   if (v === "trace") return "trace";
+  if (v === "axiom") return "axiom";
   return "ratchet";
 }
 
@@ -2720,9 +2726,9 @@ function frame(now) {
   rafId = requestAnimationFrame(frame);
   // The Morse paddle keys 60 ms dits, and the oscilloscope trace and echo's
   // slices follow the voice directly, so they need full frame rate while talking.
-  const fastHead = currentHeadId === "paddle" || currentHeadId === "oscilloscope" || currentHeadId === "echo" || currentHeadId === "nixie" || currentHeadId === "trace";
-  // Trace's signals race round its boards while it thinks, which needs it too.
-  const racing = currentHeadId === "trace" && busyMix > 0.05;
+  const fastHead = currentHeadId === "paddle" || currentHeadId === "oscilloscope" || currentHeadId === "echo" || currentHeadId === "nixie" || currentHeadId === "trace" || currentHeadId === "axiom";
+  // Trace's and axiom's signals race round while they think, which needs it too.
+  const racing = (currentHeadId === "trace" || currentHeadId === "axiom") && busyMix > 0.05;
   const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && fastHead) || racing ? 16 : 48;
   if (now - last < minFrameMs) return;
   const dt = Math.min((now - last) / 1000, 0.1);

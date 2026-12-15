@@ -2233,6 +2233,23 @@ func TestConfigureAvatarTool(t *testing.T) {
 		t.Fatalf("trace head = %q", got.AvatarHead)
 	}
 
+	// Axiom takes a theme and a projection.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{
+		"avatar_head":      "axiom",
+		"axiom_theme":      "amber",
+		"axiom_projection": "perspective",
+	}); err != nil {
+		t.Fatalf("configure_avatar axiom: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if got.AvatarHead != model.AvatarHeadAxiom || cfg["axiomTheme"] != "amber" || cfg["axiomProjection"] != "perspective" || cfg["nixieTheme"] != "cyan" {
+		t.Fatalf("axiom head = %q, cfg = %v", got.AvatarHead, cfg)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"axiom_projection": "fisheye"}); err == nil {
+		t.Fatal("configure_avatar accepted an unknown axiom_projection")
+	}
+
 	// A bot_updated SSE event was broadcast for the bot.
 	sawBotUpdated := false
 loop:

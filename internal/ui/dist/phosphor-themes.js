@@ -30,14 +30,25 @@ export const NIXIE_THEMES = [
   { id: "greyscale", label: "Greyscale" },
 ];
 
+// axiom
+export const AXIOM_THEMES = [
+  { id: "spectrum", label: "Spectrum" },
+  { id: "green", label: "Green" },
+  { id: "amber", label: "Amber" },
+  { id: "purple", label: "Purple" },
+  { id: "crimson", label: "Crimson" },
+  { id: "greyscale", label: "Greyscale" },
+];
+
 // avatar_config key that holds each head's theme.
-export const PHOSPHOR_THEME_KEYS = { crt: "crtTheme", oscilloscope: "scopeTheme", echo: "echoTheme", nixie: "nixieTheme" };
+export const PHOSPHOR_THEME_KEYS = { crt: "crtTheme", oscilloscope: "scopeTheme", echo: "echoTheme", nixie: "nixieTheme", axiom: "axiomTheme" };
 
 // The themes a head offers; the first is its default. Empty for heads that
 // have no phosphor theme.
 export function phosphorThemesFor(headId) {
   if (headId === "echo") return ECHO_THEMES;
   if (headId === "nixie") return NIXIE_THEMES;
+  if (headId === "axiom") return AXIOM_THEMES;
   return PHOSPHOR_THEME_KEYS[headId] ? PHOSPHOR_THEMES : [];
 }
 
