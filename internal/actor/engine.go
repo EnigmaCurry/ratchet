@@ -18,6 +18,14 @@ import (
 // Deps bundles every dependency the actor Engine programs against. All of them
 // are interfaces from internal/model (or the plain config.Config value), so the
 // Engine never reaches into another package's concrete implementation.
+// PreviewController aliases model.PreviewController so callers in or above
+// internal/actor can reference it cleanly without importing internal/server.
+type (
+	PreviewController   = model.PreviewController
+	PreviewDriveRequest = model.PreviewDriveRequest
+	PreviewDriveResult  = model.PreviewDriveResult
+)
+
 type Deps struct {
 	Cfg          config.Config
 	Store        model.Store
@@ -31,6 +39,7 @@ type Deps struct {
 	Hub          model.EventBroadcaster
 	Logs         model.LogStore
 	ImageGen     model.ImageGenerator
+	Preview      model.PreviewController
 	IsPodLocked  func(pod model.Pod) bool
 	PeekPodDEK   func(podID string) ([]byte, bool)
 	PushNotifier model.PushNotifier
@@ -70,6 +79,9 @@ type Engine struct {
 	reqMu               sync.Mutex
 	inFlightReqs        map[string]chan struct{}
 	promotableAdmitting map[string]bool
+
+	previewMu sync.RWMutex
+	preview   model.PreviewController
 }
 
 // liveBotEntry holds the ephemeral in-flight state for a single bot.
@@ -94,7 +106,26 @@ func NewEngine(deps Deps) *Engine {
 		inFlightReqs:        make(map[string]chan struct{}),
 		promotableAdmitting: make(map[string]bool),
 		EnableStartTask:     true,
+		preview:             deps.Preview,
 	}
+}
+
+// SetPreviewController attaches or replaces the PreviewController used by the
+// show_preview bot tool (wired after Server construction).
+func (e *Engine) SetPreviewController(pc model.PreviewController) {
+	e.previewMu.Lock()
+	e.preview = pc
+	e.previewMu.Unlock()
+}
+
+func (e *Engine) previewController() model.PreviewController {
+	e.previewMu.RLock()
+	pc := e.preview
+	e.previewMu.RUnlock()
+	if pc != nil {
+		return pc
+	}
+	return e.deps.Preview
 }
 
 func (e *Engine) markAdmittingPromotable(mbID string) {

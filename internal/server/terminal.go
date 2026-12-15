@@ -328,6 +328,7 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 				s.podSSH.ClosePod(pod.ID)
 			}
 			s.ClosePodPreviewTunnels(pod.ID)
+			s.ClosePodCDPSessions(pod.ID)
 			_ = ws.WriteJSON(map[string]any{"type": "locked", "tmux_active": false})
 			_ = ws.CloseNormal("")
 			return
@@ -451,6 +452,7 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 					s.podSSH.ClosePod(pod.ID)
 				}
 				s.ClosePodPreviewTunnels(pod.ID)
+				s.ClosePodCDPSessions(pod.ID)
 				if s.deps.Actor != nil && s.deps.Store != nil {
 					if bots, berr := s.deps.Store.ListBotsByPod(bg, pod.ID); berr == nil {
 						for _, b := range bots {
@@ -496,6 +498,7 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 			s.podSSH.ClosePod(pod.ID)
 		}
 		s.ClosePodPreviewTunnels(pod.ID)
+		s.ClosePodCDPSessions(pod.ID)
 		_ = ws.WriteJSON(map[string]any{"type": "locked", "tmux_active": false})
 		_ = ws.CloseNormal("")
 	case result.err != nil && !result.stillActive:

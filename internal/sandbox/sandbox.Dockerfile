@@ -77,6 +77,19 @@ RUN ARCH="$(dpkg --print-architecture)" \
         | tar -xz -C /usr/local/bin doctl \
     && chmod 0755 /usr/local/bin/doctl
 
+# Headless Chromium (via Playwright, pinned to Node-18-compatible 1.58.2) for
+# Pod-local CDP preview and screenshots on both amd64 and arm64 (Ubuntu 24.04's
+# apt chromium-browser is a snap stub).
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser
+RUN mkdir -p /opt/ratchet-browser \
+    && PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser npx --yes playwright@1.58.2 install --with-deps chromium \
+    && CHROME_PATH="$(find /opt/ratchet-browser -type f -name chrome -perm -111 | sort | head -n 1)" \
+    && if [ -z "$CHROME_PATH" ]; then CHROME_PATH="$(find /opt/ratchet-browser -type f \( -name chrome-headless-shell -o -name headless_shell \) -perm -111 | sort | head -n 1)"; fi \
+    && test -n "$CHROME_PATH" \
+    && ln -sf "$CHROME_PATH" /usr/local/bin/ratchet-chromium \
+    && chmod -R a+rX /opt/ratchet-browser \
+    && rm -rf /root/.npm /root/.cache /tmp/* /var/lib/apt/lists/*
+
 # Dedicated unprivileged sandbox account (`ratchet`, UID/GID 1000:1000, no sudo)
 # + allow_other for gocryptfs FUSE mounts. Remove Ubuntu 24.04's built-in
 # `ubuntu` (1000:1000) account and any sudoers drop-ins so bots cannot escalate.

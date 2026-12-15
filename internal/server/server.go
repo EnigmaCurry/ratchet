@@ -95,7 +95,8 @@ type Server struct {
 	loginDecoyKey    []byte
 	webhookRateLimit *ipRateLimiter
 	podSSH           *podSSHManager
-	preview          *previewProxy // nil unless RATCHET_PREVIEW_DOMAIN is set
+	preview          *previewProxy      // nil unless RATCHET_PREVIEW_DOMAIN is set
+	previewCDP       *previewCDPManager // Pod-local headless Chromium CDP preview manager
 
 	fidoMu    sync.Mutex
 	fidoChals map[string]*fidoChallenge
@@ -126,6 +127,10 @@ func New(deps Deps) *Server {
 	}
 	if deps.Cfg.PreviewEnabled() {
 		s.preview = newPreviewProxy(s)
+	}
+	s.previewCDP = newPreviewCDPManager(s)
+	if pcSetter, ok := deps.Actor.(interface{ SetPreviewController(model.PreviewController) }); ok {
+		pcSetter.SetPreviewController(s)
 	}
 	s.registerRoutes()
 	return s
@@ -190,6 +195,7 @@ func (s *Server) registerRoutes() {
 	// Authenticated routes (FIDO2 session cookie / dev / proxy middleware + CSRF guard).
 	authed := http.NewServeMux()
 	authed.HandleFunc("GET /api/me", s.handleMe)
+	authed.HandleFunc("GET /api/config", s.handleConfig)
 
 	// Built-in FIDO2 login session management & self-service account profile.
 	authed.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
@@ -245,6 +251,8 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("PUT /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePod))
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleDeletePod))
 	authed.HandleFunc("GET /api/pods/{podID}/preview", s.handleGetPodPreview)
+	authed.HandleFunc("GET /api/pods/{podID}/preview/cdp", s.handlePodPreviewCDPWS)
+	authed.HandleFunc("POST /api/pods/{podID}/preview/screenshot", s.handlePodPreviewScreenshot)
 	authed.HandleFunc("POST /api/pods/{podID}/preview/sessions", s.handleCreatePodPreviewSession)
 	authed.HandleFunc("POST /api/pods/{podID}/preview/keepalive", s.handlePodPreviewKeepalive)
 	authed.HandleFunc("GET /api/pods/{podID}/preview/bookmarks", s.handleListPodPreviewBookmarks)
@@ -404,6 +412,8 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		ImageGenModel:          imageModel,
 		AvatarShadersEnabled:   s.deps.Cfg.AvatarShaders,
 		PreviewEnabled:         s.preview != nil,
+		PodPreviewEnabled:      s.preview != nil,
+		PodPreviewCDPEnabled:   s.previewCDPEnabled(),
 	}
 	if sttEnabled {
 		resp.STTModel = s.deps.Transcriber.Model()
@@ -1434,6 +1444,7 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	if updated.Locked {
 		s.podSSH.ClosePod(updated.ID)
 		s.ClosePodPreviewTunnels(updated.ID)
+		s.ClosePodCDPSessions(updated.ID)
 	}
 	if s.deps.Sandbox != nil {
 		_ = s.deps.Sandbox.ApplyPodLimits(r.Context(), updated)
@@ -1498,6 +1509,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 	}
 	s.podSSH.ClosePod(pod.ID)
 	s.ClosePodPreviewTunnels(pod.ID)
+	s.ClosePodCDPSessions(pod.ID)
 	if s.deps.Sandbox != nil {
 		_ = s.deps.Sandbox.RemovePodResources(r.Context(), pod, true)
 	}
@@ -1566,6 +1578,7 @@ func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
 	}
 	s.podSSH.ClosePod(pod.ID)
 	s.ClosePodPreviewTunnels(pod.ID)
+	s.ClosePodCDPSessions(pod.ID)
 	if s.deps.Sandbox != nil {
 		if err := s.deps.Sandbox.ResetPodVM(r.Context(), pod); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
@@ -2692,6 +2705,7 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 			if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil {
 				s.podSSH.ClosePod(pod.ID)
 				s.ClosePodPreviewTunnels(pod.ID)
+				s.ClosePodCDPSessions(pod.ID)
 				_ = s.deps.Sandbox.ResetPodVM(r.Context(), pod)
 				if s.deps.Hub != nil {
 					s.deps.Hub.Publish(model.SSEEvent{
@@ -3264,6 +3278,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			}
 			s.podSSH.ClosePod(pod.ID)
 			s.ClosePodPreviewTunnels(pod.ID)
+			s.ClosePodCDPSessions(pod.ID)
 			_ = s.deps.Sandbox.RemovePodResources(bg, pod, true)
 			_ = s.deps.Store.DeletePod(bg, pod.ID)
 			s.removePodDiskDirs(pod.ID)
@@ -3304,6 +3319,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			}
 			s.podSSH.ClosePod(pod.ID)
 			s.ClosePodPreviewTunnels(pod.ID)
+			s.ClosePodCDPSessions(pod.ID)
 			_ = s.deps.Sandbox.RemovePodResources(bg, pod, true)
 			_ = s.deps.Store.DeletePod(bg, pod.ID)
 			s.removePodDiskDirs(pod.ID)

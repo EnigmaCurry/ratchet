@@ -455,6 +455,10 @@ func (s *Server) handleCreatePodPreviewSession(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "port must be between 1 and 65535")
 		return
 	}
+	if s.isPodInternalCDPPort(pod, req.Port) {
+		writeError(w, http.StatusBadRequest, "port cannot target the internal CDP debugging endpoint")
+		return
+	}
 	if req.Path == "" {
 		req.Path = "/"
 	}
@@ -472,6 +476,7 @@ func (s *Server) handleCreatePodPreviewSession(w http.ResponseWriter, r *http.Re
 	}
 	if s.isPodLocked(pod) {
 		s.ClosePodPreviewTunnels(pod.ID)
+		s.ClosePodCDPSessions(pod.ID)
 		writeJSON(w, http.StatusLocked, map[string]any{"error": "Pod is locked", "code": "pod_locked"})
 		return
 	}
@@ -522,6 +527,7 @@ func (s *Server) handlePodPreviewKeepalive(w http.ResponseWriter, r *http.Reques
 	}
 	if s.isPodLocked(pod) {
 		s.ClosePodPreviewTunnels(pod.ID)
+		s.ClosePodCDPSessions(pod.ID)
 		writeJSON(w, http.StatusLocked, map[string]any{"error": "Pod is locked", "code": "pod_locked"})
 		return
 	}
@@ -535,5 +541,8 @@ func (s *Server) handlePodPreviewKeepalive(w http.ResponseWriter, r *http.Reques
 func (s *Server) RevalidatePreviewSessions(ctx context.Context) {
 	if s.preview != nil {
 		s.preview.revalidate(ctx)
+	}
+	if s.previewCDP != nil {
+		s.previewCDP.revalidate(ctx)
 	}
 }

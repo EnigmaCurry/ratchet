@@ -831,6 +831,12 @@ var killNegPIDRe = regexp.MustCompile(`-[0-9]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
+	if strings.Contains(script, "# ratchet-cdp-ensure") {
+		return "", "", 127
+	}
+	if strings.Contains(script, "# ratchet-cdp-stop") {
+		return "", "", 0
+	}
 	if strings.Contains(script, "/workspace/.ratchet/uid") && strings.Contains(script, "chown -hR --from=0:0") {
 		// Stage A hardened root ownership fixup (unencrypted Pods).
 		f.mu.Lock()
