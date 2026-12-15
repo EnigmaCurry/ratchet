@@ -2589,7 +2589,6 @@ let queueEl = null;
 let captionShellEl = null;
 let captionEl = null;
 let captionTextEl = null;
-let captionViewportEl = null;
 let captionResizerEl = null;
 let renderer = null;
 
@@ -2599,10 +2598,21 @@ const TV_CAPTION_MAX_H = 480;
 const TV_CAPTION_LINE_H = 16;
 
 let preferredCaptionH = TV_CAPTION_MIN_H;
-let captionResizeObserver = null;
 let onWindowResizeCaption = null;
 let lastCaptionRenderKey = null;
 let lastMetaIsPreview = false;
+
+// Rolling per-bot spoken transcription. Completed utterances are kept as plain
+// strings (never DOM nodes) so the caption DOM stays bounded no matter how long
+// a bot talks; each bot has its own bounded ring buffer so switching bots never
+// mixes one bot's speech into another's caption.
+const CAPTION_MAX_UTTERANCES = 12;
+const CAPTION_MAX_CHARS = 1600;
+let captionBufferBotId = ""; // bot whose rolling buffer is currently active
+let captionBuffers = new Map(); // botId -> string[] (oldest first)
+let captionLiveUtteranceId = ""; // stable id of the utterance being spoken now
+let captionLiveRevealed = ""; // words actually revealed so far (normalized)
+let captionLiveFinalized = false; // live utterance already committed to its buffer
 
 let rafId = null;
 let visibleFlag = true;
@@ -2807,12 +2817,42 @@ function frame(now) {
   }
 
   // Drive the live word-by-word caption directly from the speech snapshot,
-  // only while maximized and only for non-preview utterances.
+  // only while maximized and only for non-preview utterances. Completed
+  // utterances accumulate into a bounded per-bot rolling buffer (via
+  // finalizeCaptionLive) so a bot's recent spoken text is never cleared
+  // between utterances; auditions replay history without polluting the buffer.
   if (sp && sp.speaking && !lastMetaIsPreview && captionEl && !captionEl.hidden) {
-    renderCaptionWords(Array.isArray(sp.words) ? sp.words : [], sp.wordCount || 0, {
-      live: true,
+    const botId = sp.botId || "";
+    const key = sp.utteranceKey || "";
+    const words = Array.isArray(sp.words) ? sp.words : [];
+    const count = sp.wordCount || 0;
+    const track = sp.kind !== "audition";
+    if (track) {
+      const uid = captionUtteranceId(key);
+      if (botId !== captionBufferBotId) {
+        finalizeCaptionLive();
+        captionBufferBotId = botId;
+        captionLiveUtteranceId = "";
+        captionLiveRevealed = "";
+        captionLiveFinalized = false;
+      }
+      if (uid && uid !== captionLiveUtteranceId) {
+        // A genuinely new utterance. The server may rewrite the same
+        // utterance's summary text in place (Morse/chime normalization), which
+        // changes the key's text but keeps the same id; keying on the id means
+        // that rewrite is never treated as a second utterance.
+        finalizeCaptionLive();
+        captionLiveUtteranceId = uid;
+        captionLiveRevealed = "";
+        captionLiveFinalized = false;
+      }
+      if (uid && count > 0 && words.length) {
+        captionLiveRevealed = words.slice(0, Math.min(count, words.length)).join(" ");
+      }
+    }
+    renderCaptionLive(getCaptionBuffer(track ? captionBufferBotId : botId), words, count, {
       placeholder: "…",
-      utteranceKey: sp.utteranceKey || "",
+      utteranceKey: key,
     });
   }
 
@@ -3310,10 +3350,52 @@ function createRenderer() {
   });
 }
 
-// Pin the caption viewport to its bottom so the LAST spoken word is always
-// visible and older leading lines scroll off the top.
-function pinCaptionViewport() {
-  if (captionViewportEl) captionViewportEl.scrollTop = captionViewportEl.scrollHeight;
+// --- Rolling caption buffer -------------------------------------------------
+
+// utteranceKey is "<utteranceId>\0<text>"; the id prefix is stable across an
+// in-place summary rewrite (Morse/chime normalization), so the same utterance
+// is never counted twice.
+function captionUtteranceId(key) {
+  const k = String(key || "");
+  const i = k.indexOf("\0");
+  return i >= 0 ? k.slice(0, i) : k;
+}
+
+function getCaptionBuffer(botId) {
+  if (!botId) return [];
+  let buf = captionBuffers.get(botId);
+  if (!buf) {
+    buf = [];
+    captionBuffers.set(botId, buf);
+  }
+  return buf;
+}
+
+function trimCaptionBuffer(buf) {
+  while (buf.length > CAPTION_MAX_UTTERANCES) buf.shift();
+  let chars = 0;
+  for (const s of buf) chars += s.length + 1; // +1 for the joining newline
+  while (buf.length > 1 && chars > CAPTION_MAX_CHARS) {
+    chars -= buf[0].length + 1;
+    buf.shift();
+  }
+}
+
+function pushCaptionUtterance(botId, text) {
+  const t = String(text || "").replace(/\s+/g, " ").trim();
+  if (!t || !botId) return;
+  const buf = getCaptionBuffer(botId);
+  buf.push(t);
+  trimCaptionBuffer(buf);
+}
+
+// Commit the in-progress utterance into its bot's rolling buffer. Only words
+// that were actually revealed/spoken are committed, so a barge-in before the
+// first word (or an interrupted summary) never commits unvoiced text.
+function finalizeCaptionLive() {
+  if (!captionLiveUtteranceId || captionLiveFinalized) return;
+  if (captionLiveRevealed) pushCaptionUtterance(captionBufferBotId, captionLiveRevealed);
+  captionLiveFinalized = true;
 }
 
 function readStoredCaptionHeight() {
@@ -3358,7 +3440,6 @@ function applyCaptionHeight(h, { persist = false } = {}) {
       /* ignore storage errors */
     }
   }
-  pinCaptionViewport();
   return clamped;
 }
 
@@ -3473,37 +3554,49 @@ function bindCaptionResizer() {
   });
 }
 
-// Render the caption safely (text nodes only, never innerHTML). Live speaking
-// highlights the latest revealed word; idle renders the full text plain.
-function renderCaptionWords(words, count, opts = {}) {
-  const live = !!opts.live;
-  const placeholder = opts.placeholder || "";
-  const key = live
-    ? "L:" + (opts.utteranceKey || "") + ":" + count
-    : "I:" + placeholder + ":" + (Array.isArray(words) ? words.join(" ") : String(words || ""));
+// Render the caption safely (text nodes only, never innerHTML). The rolling
+// buffer is a bounded array of completed utterances joined by newlines; the
+// live utterance's already-revealed words follow it, with the latest word
+// wrapped for highlight. DOM nodes stay bounded (one text node + one active
+// word span).
+function renderCaptionIdle(history, fallbackText, placeholder) {
+  const text = history && history.length ? history.join("\n") : String(fallbackText || "").trim();
+  const key = "I:" + placeholder + ":" + text;
   if (key === lastCaptionRenderKey) return;
   lastCaptionRenderKey = key;
-  if (!captionEl || !captionTextEl || !captionViewportEl) return;
+  if (!captionEl || !captionTextEl) return;
   captionTextEl.textContent = "";
-  if (live && count === 0) {
-    captionTextEl.textContent = placeholder || "…";
+  captionTextEl.textContent = text || placeholder || "";
+  captionEl.classList.toggle("is-waiting", false);
+  captionEl.classList.toggle("is-empty", !text);
+}
+
+function renderCaptionLive(history, words, count, opts = {}) {
+  const placeholder = opts.placeholder || "…";
+  const key = "L:" + (opts.utteranceKey || "") + ":" + count + ":" + (history && history.length ? history.join("\u0001") : "");
+  if (key === lastCaptionRenderKey) return;
+  lastCaptionRenderKey = key;
+  if (!captionEl || !captionTextEl) return;
+  captionTextEl.textContent = "";
+  const historyStr = history && history.length ? history.join("\n") : "";
+  if (count === 0 || !Array.isArray(words) || !words.length) {
+    captionTextEl.textContent = historyStr ? historyStr + "\n" + placeholder : placeholder;
     captionEl.classList.toggle("is-waiting", true);
-  } else if (live && count > 0 && Array.isArray(words) && words.length) {
-    const shown = words.slice(0, Math.min(count, words.length));
-    const activeWord = shown[shown.length - 1];
-    const prefix = shown.slice(0, -1);
-    if (prefix.length) captionTextEl.appendChild(document.createTextNode(prefix.join(" ") + " "));
-    const span = document.createElement("span");
-    span.className = "avatar-tv-caption-word-active";
-    span.textContent = activeWord;
-    captionTextEl.appendChild(span);
-    captionEl.classList.toggle("is-waiting", false);
-  } else {
-    const text = Array.isArray(words) && words.length ? words.join(" ") : String(words || "");
-    captionTextEl.textContent = text || placeholder || "";
-    captionEl.classList.toggle("is-waiting", false);
+    captionEl.classList.toggle("is-empty", false);
+    return;
   }
-  pinCaptionViewport();
+  const shown = words.slice(0, Math.min(count, words.length));
+  const prefix = shown.slice(0, -1);
+  const activeWord = shown[shown.length - 1];
+  const prefixStr = prefix.join(" ");
+  const lead = historyStr ? (prefixStr ? historyStr + "\n" + prefixStr : historyStr + "\n") : prefixStr;
+  if (lead) captionTextEl.appendChild(document.createTextNode(lead + (prefixStr ? " " : "")));
+  const span = document.createElement("span");
+  span.className = "avatar-tv-caption-word-active";
+  span.textContent = activeWord;
+  captionTextEl.appendChild(span);
+  captionEl.classList.toggle("is-waiting", false);
+  captionEl.classList.toggle("is-empty", false);
 }
 
 function mount(container) {
@@ -3540,7 +3633,6 @@ function mount(container) {
   captionShellEl = container.querySelector(".avatar-tv-caption-shell");
   captionEl = container.querySelector(".avatar-tv-caption");
   captionTextEl = container.querySelector(".avatar-tv-caption-text");
-  captionViewportEl = container.querySelector(".avatar-tv-caption-viewport");
   captionResizerEl = container.querySelector(".avatar-tv-caption-resizer");
   lastCaptionRenderKey = null;
 
@@ -3550,11 +3642,6 @@ function mount(container) {
   if (typeof window !== "undefined") {
     onWindowResizeCaption = () => applyCaptionHeight(preferredCaptionH, { persist: false });
     window.addEventListener("resize", onWindowResizeCaption);
-  }
-
-  if (typeof ResizeObserver === "function" && captionViewportEl && !captionResizeObserver) {
-    captionResizeObserver = new ResizeObserver(() => pinCaptionViewport());
-    captionResizeObserver.observe(captionViewportEl);
   }
 
   const initOwnPlate = avatarHeadHasOwnNameplate(currentHeadId);
@@ -3698,7 +3785,9 @@ function syncMeta(meta) {
 
   // Integrated live transcription strip inside the lower bezel of the TV set.
   // Shown only when the sidebar is maximized; the live dot pulses only while
-  // speech is actively playing.
+  // speech is actively playing. Completed utterances accumulate into a bounded
+  // per-bot buffer so a bot's recent spoken text is never cleared between
+  // utterances, and switching bots shows that bot's own rolling transcription.
   const showCaption = !collapsed;
   const captionText = String(meta.captionText || "").trim();
   const captionLive = Boolean(meta.captionLive && captionText);
@@ -3708,19 +3797,31 @@ function syncMeta(meta) {
   if (captionEl && captionTextEl) {
     captionEl.hidden = !showCaption;
     captionEl.classList.toggle("is-speaking", captionLive);
-    captionEl.classList.toggle("is-empty", !captionText);
     captionEl.dataset.botId = captionBotId;
     captionEl.disabled = !captionBotId;
     if (!captionLive) {
-      // Idle: render the full caption text (or a subtle placeholder) and pin
-      // the viewport to its bottom so the last spoken word stays at the end.
+      // Idle: commit the utterance that just finished, switch to the shown
+      // bot's own buffer, then render its rolling spoken text (or a subtle
+      // placeholder). The buffer is the source of truth; captionText is only a
+      // fallback for a bot with no live speech this session (e.g. after a
+      // reload, where history is loaded from the backend).
+      finalizeCaptionLive();
+      if (captionBotId !== captionBufferBotId) {
+        captionBufferBotId = captionBotId;
+        captionLiveUtteranceId = "";
+        captionLiveRevealed = "";
+        captionLiveFinalized = false;
+      }
       const idlePlaceholder = captionBotId ? "No spoken statements yet" : "Standby";
-      renderCaptionWords(captionText ? [captionText] : [], captionText ? 1 : 0, {
-        live: false,
-        placeholder: captionText ? "" : idlePlaceholder,
-      });
+      renderCaptionIdle(getCaptionBuffer(captionBotId), captionText, idlePlaceholder);
+    } else if (captionBotId !== captionBufferBotId) {
+      // Speech is live but the frame loop hasn't adopted this bot yet (e.g.
+      // the caption was hidden when it began); adopt it without mixing buffers.
+      captionBufferBotId = captionBotId;
+      captionLiveUtteranceId = "";
+      captionLiveRevealed = "";
+      captionLiveFinalized = false;
     }
-    if (showCaption) pinCaptionViewport();
     if (captionText && captionBotId) {
       const tip = `${captionText} — Click to view spoken history`;
       captionEl.title = tip;
@@ -3762,21 +3863,12 @@ function destroy() {
     window.removeEventListener("resize", onWindowResizeCaption);
     onWindowResizeCaption = null;
   }
-  if (captionResizeObserver) {
-    try {
-      captionResizeObserver.disconnect();
-    } catch {
-      /* no-op */
-    }
-    captionResizeObserver = null;
-  }
   if (dockEl) dockEl.classList.remove("talk");
   if (tvEl && tvEl.parentNode) tvEl.parentNode.innerHTML = "";
   dockEl = null;
   captionShellEl = null;
   captionEl = null;
   captionTextEl = null;
-  captionViewportEl = null;
   captionResizerEl = null;
   lastCaptionRenderKey = null;
   mounted = false;
