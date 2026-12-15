@@ -187,6 +187,7 @@ function syncResponsiveWorkspaceMode() {
   const layoutKey = workspaceResponsiveLayoutKey();
   if (lastWorkspaceLayoutKey === layoutKey) {
     applyWorkspaceSplit();
+    syncResponsiveChatTiling();
     requestAnimationFrame(fitActiveTerminal);
     return;
   }
@@ -204,9 +205,20 @@ function syncResponsiveWorkspaceMode() {
   }
   applyWorkspaceLayout();
   syncWorkspacePane();
+  syncResponsiveChatTiling();
   if (selectedBot()) updateThreadHead(selectedBot());
   requestAnimationFrame(fitActiveTerminal);
 }
+
+// Tiling chat window thresholds & recursive binary split tree constants.
+const CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout";
+const CHAT_TILE_RATIO_MIN = 0.15;
+const CHAT_TILE_RATIO_MAX = 0.85;
+const CHAT_TILE_RESIZER_PX = 6;
+const MIN_CHAT_TILING_VIEWPORT_PX = 720;
+const MIN_CHAT_TILING_MAIN_PX = 640;
+const TILE_BOT_DRAG_MIME = "application/x-ratchet-tile-bot";
+let tileNodeSeq = 0;
 
 const state = {
   me: null,
@@ -214,7 +226,10 @@ const state = {
   pods: [], // []model.PodWithDetails
   selectedBotId: null,
   selectedLockedPodId: null, // locked Pod whose lock screen is shown in #main (while pod.bots === [])
-  mountedBotId: null, // which bot's full thread DOM is currently mounted
+  mountedBotId: null, // single-pane compat tracker (mirrors focused tile's botId)
+  tileRoot: null, // recursive binary split tree: Leaf {type:"leaf",id,botId,podId?} | Split {type:"split",id,dir:"horizontal"|"vertical",ratio,a,b}
+  focusedTileId: "", // leaf id inside tileRoot currently holding focus (drives selectedBotId, Avatar TV, Workspace, hash)
+  tileCollapsed: false, // true when viewport/#main is too narrow for splits (shows focused leaf only, preserving tileRoot)
   threads: new Map(), // botId -> {messages, checkpoints, pausedEvents, beforeSeq, hasMore, loaded, loading}
   botStates: new Map(), // botId -> {state, current_activity, seq}
   botLastActivity: new Map(), // botId -> last SSE activity timestamp (ms)
@@ -443,6 +458,537 @@ hydrateSetFromStorage("ratchet.readErrorLogs", state.readErrorLogKeys);
 state.tallDrawers = storageGet("ratchet.turnDrawersTall") === "1";
 hydrateComposerDrafts();
 hydrateUnreadState();
+
+// ---------------------------------------------------------------------------
+// 1b. Recursive Binary Split Tree (Tiling Chat Window)
+// ---------------------------------------------------------------------------
+// Tree node contract:
+//   Leaf:  { type: "leaf", id: string, botId: string, podId?: string }
+//   Split: { type: "split", id: string, dir: "horizontal" | "vertical", ratio: number, a: TileNode, b: TileNode }
+//
+// Split direction (`dir`) convention (layout axis of children `a` -> `b`):
+//   - dir === "horizontal": side-by-side columns — `a` is LEFT, `b` is RIGHT
+//                           (CSS flex-direction: row, col-resize vertical divider).
+//   - dir === "vertical":   stacked rows        — `a` is TOP,  `b` is BOTTOM
+//                           (CSS flex-direction: column, row-resize horizontal divider).
+//   `ratio` is clamped to [0.15, 0.85] and represents `a`'s share (`b` gets `1 - ratio`).
+
+function clampTileRatio(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0.5;
+  return Math.min(CHAT_TILE_RATIO_MAX, Math.max(CHAT_TILE_RATIO_MIN, n));
+}
+
+function nextTileNodeId(prefix = "tile") {
+  tileNodeSeq += 1;
+  return `${prefix}-${tileNodeSeq}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function createTileLeaf(botId, podId = "", id = "") {
+  const leaf = {
+    type: "leaf",
+    id: String(id || nextTileNodeId("leaf")),
+    botId: String(botId || ""),
+  };
+  if (podId) leaf.podId = String(podId);
+  return leaf;
+}
+
+function collectTileLeaves(node, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (node.type === "leaf") {
+    out.push(node);
+    return out;
+  }
+  if (node.type === "split") {
+    collectTileLeaves(node.a, out);
+    collectTileLeaves(node.b, out);
+  }
+  return out;
+}
+
+function findTileLeafById(node, tileId) {
+  if (!node || !tileId) return null;
+  if (node.type === "leaf") return node.id === tileId ? node : null;
+  if (node.type === "split") {
+    return findTileLeafById(node.a, tileId) || findTileLeafById(node.b, tileId);
+  }
+  return null;
+}
+
+function findTileLeafByBotId(node, botId) {
+  if (!node || !botId) return null;
+  if (node.type === "leaf") return node.botId === botId ? node : null;
+  if (node.type === "split") {
+    return findTileLeafByBotId(node.a, botId) || findTileLeafByBotId(node.b, botId);
+  }
+  return null;
+}
+
+function findTileSplitById(node, splitId) {
+  if (!node || !splitId || node.type !== "split") return null;
+  if (node.id === splitId) return node;
+  return findTileSplitById(node.a, splitId) || findTileSplitById(node.b, splitId);
+}
+
+function replaceTileNodeById(node, targetId, replacement) {
+  if (!node) return null;
+  if (node.id === targetId) return replacement;
+  if (node.type !== "split") return node;
+  const nextA = replaceTileNodeById(node.a, targetId, replacement);
+  const nextB = replaceTileNodeById(node.b, targetId, replacement);
+  if (nextA === node.a && nextB === node.b) return node;
+  return { ...node, a: nextA, b: nextB };
+}
+
+// Removes the leaf with `id === tileId` and lifts its surviving sibling in place
+// of the parent split so no orphaned/single-child split ever remains.
+function removeTileLeafById(node, tileId) {
+  if (!node) return null;
+  if (node.type === "leaf") return node.id === tileId ? null : node;
+  if (node.type !== "split") return null;
+  const nextA = removeTileLeafById(node.a, tileId);
+  const nextB = removeTileLeafById(node.b, tileId);
+  if (!nextA && !nextB) return null;
+  if (!nextA) return nextB;
+  if (!nextB) return nextA;
+  if (nextA === node.a && nextB === node.b) return node;
+  return { ...node, a: nextA, b: nextB };
+}
+
+function setTileSplitRatio(node, splitId, ratio) {
+  if (!node) return null;
+  const clamped = clampTileRatio(ratio);
+  if (node.type === "split") {
+    if (node.id === splitId) return { ...node, ratio: clamped };
+    const nextA = setTileSplitRatio(node.a, splitId, clamped);
+    const nextB = setTileSplitRatio(node.b, splitId, clamped);
+    if (nextA === node.a && nextB === node.b) return node;
+    return { ...node, a: nextA, b: nextB };
+  }
+  return node;
+}
+
+// Directional drop-zone math over a tile bounding rect:
+//   - Center ~50% (nx in [0.25, 0.75] AND ny in [0.25, 0.75]) -> "center"
+//   - Outer ~25% edges (with mitered corners choosing nearest edge) -> "top" | "bottom" | "left" | "right"
+function detectTileDropZone(rect, clientX, clientY) {
+  if (!rect) return "center";
+  const w = Math.max(1, Number(rect.width) || 1);
+  const h = Math.max(1, Number(rect.height) || 1);
+  const nx = Math.min(1, Math.max(0, (clientX - (Number(rect.left) || 0)) / w));
+  const ny = Math.min(1, Math.max(0, (clientY - (Number(rect.top) || 0)) / h));
+  if (nx >= 0.25 && nx <= 0.75 && ny >= 0.25 && ny <= 0.75) {
+    return "center";
+  }
+  const dists = [
+    ["top", ny],
+    ["bottom", 1 - ny],
+    ["left", nx],
+    ["right", 1 - nx],
+  ];
+  let bestZone = "center";
+  let bestDist = Infinity;
+  for (const [z, d] of dists) {
+    if (d < bestDist) {
+      bestDist = d;
+      bestZone = z;
+    }
+  }
+  return bestZone;
+}
+
+// Pure drop mutation on `root`:
+//   - Dropping a bot onto its own tile (any zone) is a no-op (keeps focus on that tile).
+//   - Dropping onto `zone === "center"` of another tile swaps if `botId` is already
+//     open in a different tile, or replaces `targetTile`'s bot if not yet open.
+//   - Dropping onto `"top" | "bottom" | "left" | "right"` moves `botId` (pruning its
+//     old leaf first if already open elsewhere) into a new 50/50 split on that edge.
+// Never leaves duplicate botIds in the tree.
+function applyTileDrop(root, focusedTileId, targetTileId, zone, botId, podId = "") {
+  const bid = String(botId || "");
+  if (!bid) return { root, focusedTileId, changed: false };
+  if (!root) {
+    const leaf = createTileLeaf(bid, podId);
+    return { root: leaf, focusedTileId: leaf.id, changed: true };
+  }
+  const target = findTileLeafById(root, targetTileId);
+  if (!target) return { root, focusedTileId, changed: false };
+  if (target.botId === bid) {
+    return { root, focusedTileId: target.id, changed: false };
+  }
+  const existing = findTileLeafByBotId(root, bid);
+  if (zone === "center") {
+    let nextRoot = root;
+    if (existing && existing.id !== target.id) {
+      // Swap the two open tiles cleanly without losing either pane or duplicating.
+      const swappedExisting = { ...existing, botId: target.botId };
+      if (target.podId) swappedExisting.podId = target.podId;
+      else delete swappedExisting.podId;
+      const swappedTarget = { ...target, botId: bid };
+      if (podId) swappedTarget.podId = String(podId);
+      else if (existing.podId) swappedTarget.podId = existing.podId;
+      else delete swappedTarget.podId;
+      nextRoot = replaceTileNodeById(nextRoot, existing.id, swappedExisting);
+      nextRoot = replaceTileNodeById(nextRoot, target.id, swappedTarget);
+    } else {
+      const replaced = { ...target, botId: bid };
+      if (podId) replaced.podId = String(podId);
+      else delete replaced.podId;
+      nextRoot = replaceTileNodeById(nextRoot, target.id, replaced);
+    }
+    return { root: nextRoot, focusedTileId: target.id, changed: true };
+  }
+
+  // Directional edge split: "left" | "right" | "top" | "bottom"
+  const workingRoot = existing ? removeTileLeafById(root, existing.id) : root;
+  const targetNow = findTileLeafById(workingRoot, targetTileId);
+  if (!targetNow) {
+    const fallback = createTileLeaf(bid, podId);
+    return { root: fallback, focusedTileId: fallback.id, changed: true };
+  }
+  // Preserve existing leaf ID when moving an already-open tile so its mounted DOM
+  // (scroll state, rendered visuals, unsent composer state) can re-parent intact.
+  const newLeaf = createTileLeaf(bid, podId || (existing && existing.podId) || "", existing ? existing.id : "");
+  const dir = zone === "left" || zone === "right" ? "horizontal" : "vertical";
+  const newFirst = zone === "left" || zone === "top";
+  const splitNode = {
+    type: "split",
+    id: nextTileNodeId("split"),
+    dir,
+    ratio: 0.5,
+    a: newFirst ? newLeaf : targetNow,
+    b: newFirst ? targetNow : newLeaf,
+  };
+  const nextRoot = replaceTileNodeById(workingRoot, targetTileId, splitNode);
+  return { root: nextRoot, focusedTileId: newLeaf.id, changed: true };
+}
+
+// Sidebar / link selection rule:
+//   - If `botId` is already open in any leaf, focus that existing leaf (no duplicate).
+//   - Otherwise, load `botId` into the focused (or first) leaf.
+function selectBotInTileTree(root, focusedTileId, botId, podId = "") {
+  const bid = String(botId || "");
+  if (!bid) return { root, focusedTileId, focusedExisting: false, prevBotId: "" };
+  if (!root) {
+    const leaf = createTileLeaf(bid, podId);
+    return { root: leaf, focusedTileId: leaf.id, focusedExisting: false, prevBotId: "" };
+  }
+  const existing = findTileLeafByBotId(root, bid);
+  if (existing) {
+    if (podId && existing.podId !== podId) {
+      const stamped = { ...existing, podId: String(podId) };
+      return {
+        root: replaceTileNodeById(root, existing.id, stamped),
+        focusedTileId: existing.id,
+        focusedExisting: true,
+        prevBotId: existing.botId,
+      };
+    }
+    return { root, focusedTileId: existing.id, focusedExisting: true, prevBotId: existing.botId };
+  }
+  const leaves = collectTileLeaves(root);
+  const target = findTileLeafById(root, focusedTileId) || leaves[0];
+  if (!target) {
+    const leaf = createTileLeaf(bid, podId);
+    return { root: leaf, focusedTileId: leaf.id, focusedExisting: false, prevBotId: "" };
+  }
+  const updated = { ...target, botId: bid };
+  if (podId) updated.podId = String(podId);
+  else delete updated.podId;
+  return {
+    root: replaceTileNodeById(root, target.id, updated),
+    focusedTileId: updated.id,
+    focusedExisting: false,
+    prevBotId: target.botId || "",
+  };
+}
+
+// Closes `tileId` when >1 tiles exist, lifting its sibling and choosing an
+// adjacent leaf when the closed tile held focus.
+function closeTileInTree(root, focusedTileId, tileId) {
+  const leaves = collectTileLeaves(root);
+  if (leaves.length <= 1) return { root, focusedTileId, closedLeaf: null };
+  const idx = leaves.findIndex((l) => l.id === tileId);
+  if (idx === -1) return { root, focusedTileId, closedLeaf: null };
+  const closedLeaf = leaves[idx];
+  const nextRoot = removeTileLeafById(root, tileId);
+  const nextLeaves = collectTileLeaves(nextRoot);
+  let nextFocusId = focusedTileId;
+  if (!nextLeaves.some((l) => l.id === nextFocusId)) {
+    const pick = nextLeaves[Math.min(idx, nextLeaves.length - 1)] || nextLeaves[0];
+    nextFocusId = pick ? pick.id : "";
+  }
+  return { root: nextRoot, focusedTileId: nextFocusId, closedLeaf };
+}
+
+// Validates and normalizes every leaf with `mapValidLeaf(leaf) -> Leaf | null`,
+// pruning any leaf that returns null and lifting surviving siblings cleanly.
+function pruneTileTree(node, mapValidLeaf) {
+  if (!node || typeof node !== "object") return null;
+  if (node.type === "leaf") {
+    return mapValidLeaf(node) || null;
+  }
+  if (node.type === "split") {
+    const nextA = pruneTileTree(node.a, mapValidLeaf);
+    const nextB = pruneTileTree(node.b, mapValidLeaf);
+    if (!nextA && !nextB) return null;
+    if (!nextA) return nextB;
+    if (!nextB) return nextA;
+    const dir = node.dir === "vertical" ? "vertical" : "horizontal";
+    const ratio = clampTileRatio(node.ratio);
+    if (nextA === node.a && nextB === node.b && dir === node.dir && ratio === node.ratio) {
+      return node;
+    }
+    return {
+      type: "split",
+      id: String(node.id || nextTileNodeId("split")),
+      dir,
+      ratio,
+      a: nextA,
+      b: nextB,
+    };
+  }
+  return null;
+}
+
+function sanitizeTileTreeFromJSON(rawNode, seenNodeIds = new Set(), seenKeys = new Set()) {
+  if (!rawNode || typeof rawNode !== "object") return null;
+  if (rawNode.type === "leaf") {
+    const botId = typeof rawNode.botId === "string" ? rawNode.botId.trim() : "";
+    const podId = typeof rawNode.podId === "string" ? rawNode.podId.trim() : "";
+    if (!botId && !podId) return null;
+    const dedupeKey = botId ? `bot:${botId}` : `pod:${podId}`;
+    if (seenKeys.has(dedupeKey)) return null;
+    seenKeys.add(dedupeKey);
+    let id = typeof rawNode.id === "string" ? rawNode.id.trim() : "";
+    if (!id || seenNodeIds.has(id)) id = nextTileNodeId("leaf");
+    seenNodeIds.add(id);
+    return createTileLeaf(botId, podId, id);
+  }
+  if (rawNode.type === "split") {
+    let id = typeof rawNode.id === "string" ? rawNode.id.trim() : "";
+    if (!id || seenNodeIds.has(id)) id = nextTileNodeId("split");
+    seenNodeIds.add(id);
+    const dir = rawNode.dir === "vertical" ? "vertical" : "horizontal";
+    const ratio = clampTileRatio(rawNode.ratio);
+    const a = sanitizeTileTreeFromJSON(rawNode.a, seenNodeIds, seenKeys);
+    const b = sanitizeTileTreeFromJSON(rawNode.b, seenNodeIds, seenKeys);
+    if (!a && !b) return null;
+    if (!a) return b;
+    if (!b) return a;
+    return { type: "split", id, dir, ratio, a, b };
+  }
+  return null;
+}
+
+function persistTileLayout() {
+  if (!state.tileRoot) {
+    storageRemove(CHAT_TILE_LAYOUT_KEY);
+    return;
+  }
+  storageSet(
+    CHAT_TILE_LAYOUT_KEY,
+    JSON.stringify({
+      v: 1,
+      tileRoot: state.tileRoot,
+      focusedTileId: state.focusedTileId || "",
+    })
+  );
+}
+
+function hydrateTileLayout() {
+  const raw = storageGet(CHAT_TILE_LAYOUT_KEY);
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return;
+    const root = sanitizeTileTreeFromJSON(parsed.tileRoot);
+    if (!root) return;
+    const leaves = collectTileLeaves(root);
+    if (!leaves.length) return;
+    const wantFocus = typeof parsed.focusedTileId === "string" ? parsed.focusedTileId : "";
+    const focusLeaf = leaves.find((l) => l.id === wantFocus) || leaves[0];
+    state.tileRoot = root;
+    state.focusedTileId = focusLeaf.id;
+    if (focusLeaf.botId) state.selectedBotId = focusLeaf.botId;
+  } catch {
+    /* malformed persisted layout: ignore */
+  }
+}
+
+hydrateTileLayout();
+
+function computeChatTilingCollapsed() {
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  if (vw <= MIN_CHAT_TILING_VIEWPORT_PX) return true;
+  if (isNarrowWorkspace()) {
+    return workspaceShellWidth() < MIN_CHAT_TILING_MAIN_PX;
+  }
+  const mainEl = $("#main");
+  if (mainEl && !mainEl.hidden && mainEl.clientWidth > 0) {
+    return mainEl.clientWidth < MIN_CHAT_TILING_MAIN_PX;
+  }
+  return workspaceShellWidth() < MIN_CHAT_TILING_MAIN_PX;
+}
+
+function getVisibleTileLeaves() {
+  const all = collectTileLeaves(state.tileRoot);
+  if (!all.length) return [];
+  if (state.tileCollapsed || all.length === 1) {
+    const focused = findTileLeafById(state.tileRoot, state.focusedTileId) || all[0];
+    return focused ? [focused] : [];
+  }
+  return all;
+}
+
+function isMultiTileActive() {
+  return getVisibleTileLeaves().length > 1;
+}
+
+function getVisibleTileBotIds() {
+  const ids = [];
+  for (const leaf of getVisibleTileLeaves()) {
+    if (!leaf.botId) continue;
+    const bot = findBot(leaf.botId);
+    if (!bot || bot.archived) continue;
+    if (isTaskBot(bot)) {
+      const par = findParentBot(bot.id);
+      if (!par || par.archived) continue;
+    }
+    const pod = findPodForBot(bot.id);
+    if (pod && isPodLocked(pod)) continue;
+    if (!ids.includes(bot.id)) ids.push(bot.id);
+  }
+  return ids;
+}
+
+function isBotVisibleInTiles(botId) {
+  return Boolean(botId) && getVisibleTileBotIds().includes(botId);
+}
+
+function syncFocusedSelectionFromTileTree() {
+  const leaves = collectTileLeaves(state.tileRoot);
+  if (!leaves.length) {
+    state.focusedTileId = "";
+    return;
+  }
+  let focusLeaf = findTileLeafById(state.tileRoot, state.focusedTileId);
+  if (!focusLeaf) {
+    focusLeaf = (state.selectedBotId && findTileLeafByBotId(state.tileRoot, state.selectedBotId)) || leaves[0];
+    state.focusedTileId = focusLeaf.id;
+  }
+  const pod = focusLeaf.podId
+    ? state.pods.find((p) => p.id === focusLeaf.podId)
+    : focusLeaf.botId
+      ? findPodForBot(focusLeaf.botId)
+      : null;
+  if (pod && isPodLocked(pod)) {
+    state.selectedBotId = null;
+    state.selectedLockedPodId = pod.id;
+  } else if (focusLeaf.botId) {
+    state.selectedBotId = focusLeaf.botId;
+    state.selectedLockedPodId = null;
+  }
+}
+
+// Reconciles `state.tileRoot` against `state.pods` (called after `/api/pods`,
+// bot archive/delete, task delete, or pod lock/unlock). Prunes deleted/archived
+// bots & tasks while keeping locked encrypted Pod tiles as scrubbed lock screens.
+function reconcileTileTreeWithPods(opts = {}) {
+  const seenKeys = new Set();
+  const pruned = pruneTileTree(state.tileRoot, (leaf) => {
+    const bot = leaf.botId ? findBot(leaf.botId) : null;
+    if (bot) {
+      if (bot.archived) return null;
+      if (isTaskBot(bot)) {
+        const par = findParentBot(bot.id);
+        if (!par || par.archived) return null;
+      }
+      const key = `bot:${bot.id}`;
+      if (seenKeys.has(key)) return null;
+      seenKeys.add(key);
+      const pod = findPodForBot(bot.id);
+      const podId = (pod && pod.id) || leaf.podId || "";
+      if (leaf.podId === podId) return leaf;
+      return createTileLeaf(bot.id, podId, leaf.id);
+    }
+    if (leaf.podId) {
+      const pod = state.pods.find((p) => p.id === leaf.podId);
+      if (pod && isPodLocked(pod)) {
+        const key = leaf.botId ? `bot:${leaf.botId}` : `pod:${pod.id}`;
+        if (seenKeys.has(key)) return null;
+        seenKeys.add(key);
+        return leaf;
+      }
+      if (pod && !isPodLocked(pod) && !leaf.botId) {
+        const pick = activePodBots(pod).find((b) => !seenKeys.has(`bot:${b.id}`));
+        if (pick) {
+          seenKeys.add(`bot:${pick.id}`);
+          return createTileLeaf(pick.id, pod.id, leaf.id);
+        }
+      }
+    }
+    return null;
+  });
+
+  state.tileRoot = pruned;
+  if (state.tileRoot) {
+    syncFocusedSelectionFromTileTree();
+    persistTileLayout();
+    persistSelectedBot();
+    return;
+  }
+
+  // Fallback when no valid tile survived (initial boot or last open bot removed).
+  state.focusedTileId = "";
+  const fallbackBotId = opts.fallbackBotId || state.selectedBotId || "";
+  let pick = fallbackBotId ? findBot(fallbackBotId) : null;
+  if (pick && (pick.archived || (isTaskBot(pick) && (!findParentBot(pick.id) || findParentBot(pick.id).archived)))) {
+    pick = null;
+  }
+  if (!pick && opts.preferredPodId) {
+    const prefPod = state.pods.find((p) => p.id === opts.preferredPodId);
+    if (prefPod && !isPodLocked(prefPod)) pick = activePodBots(prefPod)[0] || null;
+  }
+  if (!pick && !opts.allowEmptySelection) {
+    const activeBots = state.pods.flatMap((p) => (isPodLocked(p) ? [] : activePodBots(p)));
+    pick =
+      activeBots.find((b) => {
+        const s = botStateOf(b).state || b.state;
+        return s && s !== "sleeping";
+      }) ||
+      activeBots[0] ||
+      null;
+  }
+  if (pick) {
+    const pod = findPodForBot(pick.id);
+    const leaf = createTileLeaf(pick.id, pod ? pod.id : "");
+    state.tileRoot = leaf;
+    state.focusedTileId = leaf.id;
+    state.selectedBotId = pick.id;
+    state.selectedLockedPodId = null;
+  } else {
+    state.selectedBotId = null;
+  }
+  persistTileLayout();
+  persistSelectedBot();
+}
+
+function syncResponsiveChatTiling() {
+  const nextCollapsed = computeChatTilingCollapsed();
+  if (nextCollapsed === state.tileCollapsed) return;
+  state.tileCollapsed = nextCollapsed;
+  if (collectTileLeaves(state.tileRoot).length > 1) {
+    renderMain({ scroll: "keep" });
+    renderSidebar();
+    if (!nextCollapsed && !document.hidden) {
+      for (const id of getVisibleTileBotIds()) markBotRead(id);
+    }
+    void ensureVisibleTileThreadsLoaded();
+    sendPresence();
+  }
+}
 
 function activePodBots(pod) {
   return (pod && Array.isArray(pod.bots) ? pod.bots : []).filter((b) => !b.archived);
@@ -2211,14 +2757,39 @@ function purgeLockedPodClientState(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   if (pod) pod.env = {};
   const bots = (pod && pod.bots) || [];
-  const hadSelectedBot = bots.some(
-    (b) => b.id === state.selectedBotId || (Array.isArray(b.tasks) && b.tasks.some((t) => t.id === state.selectedBotId))
-  );
+  const allPodEntries = [];
+  for (const b of bots) {
+    allPodEntries.push(b);
+    for (const t of nestedTasks(b)) allPodEntries.push(t);
+  }
+  const podEntryIds = new Set(allPodEntries.map((x) => x.id));
+  // Stamp `podId` onto any open tile leaf displaying a bot/task from this Pod
+  // BEFORE `pod.bots = []` wipes the roster so the tile stays in place showing
+  // the scrubbed locked-Pod screen (and restores cleanly on unlock).
+  if (state.tileRoot && podEntryIds.size > 0) {
+    state.tileRoot = pruneTileTree(state.tileRoot, (leaf) => {
+      if (leaf.botId && podEntryIds.has(leaf.botId) && leaf.podId !== podId) {
+        return createTileLeaf(leaf.botId, podId, leaf.id);
+      }
+      return leaf;
+    });
+    persistTileLayout();
+  }
+  const hadSelectedBot =
+    (state.selectedBotId && podEntryIds.has(state.selectedBotId)) ||
+    Boolean(
+      state.tileRoot &&
+        (() => {
+          const fl = findTileLeafById(state.tileRoot, state.focusedTileId);
+          return fl && (fl.podId === podId || (fl.botId && podEntryIds.has(fl.botId)));
+        })()
+    );
   let draftChanged = false;
   let thoughtsChanged = false;
   let groupsChanged = false;
+  const allPodInterviewIds = new Set();
 
-  for (const bot of bots) {
+  for (const bot of allPodEntries) {
     bot.env = {};
     const botId = bot.id;
     // Collect message seqs (for th-/act- keys) and interview ids (for
@@ -2233,7 +2804,10 @@ function purgeLockedPodClientState(podId) {
         if (m && m.seq != null) seqs.add(String(m.seq));
         if (m && m.event_type === "interview_prompt") {
           const p = parseInterviewPrompt(m);
-          if (p && p.id) interviewIds.add(p.id);
+          if (p && p.id) {
+            interviewIds.add(p.id);
+            allPodInterviewIds.add(p.id);
+          }
         }
         if (m && m.event_type === "secret_prompt") {
           const p = parseSecretPrompt(m);
@@ -2253,7 +2827,11 @@ function purgeLockedPodClientState(podId) {
     if (state.openThoughts.delete("th-stream-" + botId)) thoughtsChanged = true;
     for (const seq of seqs) {
       if (state.openThoughts.delete("th-" + seq)) thoughtsChanged = true;
+      if (state.openThoughts.delete(`th:${botId}:${seq}`)) thoughtsChanged = true;
+      if (state.openThoughts.delete("th-act-" + seq)) thoughtsChanged = true;
+      if (state.openThoughts.delete(`th-act:${botId}:${seq}`)) thoughtsChanged = true;
       if (state.openGroups.delete("act-" + seq)) groupsChanged = true;
+      if (state.openGroups.delete(`act:${botId}:${seq}`)) groupsChanged = true;
     }
     for (const iid of interviewIds) state.interviewDrafts.delete(iid);
     for (const sid of secretIds) {
@@ -2291,17 +2869,75 @@ function purgeLockedPodClientState(podId) {
 
   // Purge any queued/in-flight spoken summaries for this (now locked) Pod.
   cancelPodSpeech(podId);
-  for (const bot of bots) state.lastInterruptedCaptionByBot.delete(bot.id);
+  for (const bot of allPodEntries) state.lastInterruptedCaptionByBot.delete(bot.id);
   persistUnreadCountByBot();
   syncUnreadDocumentTitle();
 
-  // Close voice dictation recording into a bot of this Pod.
+  // Identify every tile leaf belonging to this Pod across the ENTIRE split tree
+  // (including off-screen leaves when `state.tileCollapsed === true`).
+  const podLeafIds = new Set();
+  for (const leaf of collectTileLeaves(state.tileRoot)) {
+    if (leaf.podId === podId || (leaf.botId && podEntryIds.has(leaf.botId))) {
+      podLeafIds.add(leaf.id);
+    }
+  }
+
+  // Close voice dictation recording into any bot or interview card of this Pod
+  // (including unfocused tiles).
   if (voice.state !== "idle" && voice.target) {
     const sel = selectedBot();
+    const ivHost = voice.target.interviewId ? findInterviewHostEl(voice.target.interviewId) : null;
+    const ivTile = ivHost && typeof ivHost.closest === "function" ? ivHost.closest(".chat-tile") : null;
     const recordingIntoPodBot =
-      (voice.target.kind === "composer" && bots.some((b) => b.id === voice.target.botId)) ||
-      (voice.target.kind !== "composer" && sel && bots.some((b) => b.id === sel.id));
+      (voice.target.botId && podEntryIds.has(voice.target.botId)) ||
+      (voice.target.interviewId && allPodInterviewIds.has(voice.target.interviewId)) ||
+      Boolean(
+        ivTile &&
+          (podLeafIds.has(ivTile.dataset.tileId) ||
+            ivTile.dataset.podId === podId ||
+            (ivTile.dataset.botId && podEntryIds.has(ivTile.dataset.botId)))
+      ) ||
+      (voice.target.kind !== "composer" && !voice.target.interviewId && sel && podEntryIds.has(sel.id));
     if (recordingIntoPodBot) finishVoice(false);
+  }
+
+  // Scrub and dispose every cached tile DOM element in `mountedTileEls` for this
+  // Pod so zero plaintext message HTML or unsent `textarea.value` survives in
+  // detached DOM nodes while collapsed on narrow viewports.
+  let scrubbedAnyMountedTile = false;
+  for (const [cachedTileId, cachedTileEl] of [...mountedTileEls.entries()]) {
+    const matchLeaf = podLeafIds.has(cachedTileId);
+    const matchDataset =
+      cachedTileEl &&
+      cachedTileEl.dataset &&
+      (cachedTileEl.dataset.podId === podId ||
+        (cachedTileEl.dataset.botId && podEntryIds.has(cachedTileEl.dataset.botId)));
+    if (!matchLeaf && !matchDataset) continue;
+    scrubbedAnyMountedTile = true;
+    if (cachedTileEl) {
+      cachedTileEl.querySelectorAll("textarea, input").forEach((inp) => {
+        inp.value = "";
+        inp.removeAttribute("value");
+      });
+      const sc = cachedTileEl.querySelector(".thread-scroll");
+      if (sc) sc.innerHTML = "";
+      const compSlot = cachedTileEl.querySelector(".thread-composer-slot");
+      if (compSlot) {
+        compSlot.innerHTML = "";
+        compSlot.hidden = true;
+      }
+      const bannerSlot = cachedTileEl.querySelector(".thread-banner-slot");
+      if (bannerSlot) bannerSlot.innerHTML = "";
+      const headSlot = cachedTileEl.querySelector(".chat-tile-head");
+      if (headSlot) headSlot.innerHTML = "";
+      cachedTileEl.dataset.botId = "";
+      cachedTileEl.dataset.mountedKey = "";
+    }
+    disposeMountedTileEl(cachedTileId);
+  }
+  if (scrubbedAnyMountedTile || podLeafIds.size > 0) {
+    const mainEl = $("#main");
+    if (mainEl) delete mainEl.dataset.topologyKey;
   }
 
   if (draftChanged) persistComposerDrafts();
@@ -2501,8 +3137,9 @@ function renderBotRow(bot) {
     ? `<button type="button" class="icon-btn bot-tts-btn ${botTtsOn ? "is-on" : "is-off"}" data-action="bot-tts-toggle" data-bot-id="${escAttr(bot.id)}" aria-pressed="${botTtsOn ? "true" : "false"}" title="${escAttr(ttsTitle)}" aria-label="${escAttr(botTtsOn ? "Disable spoken summaries" : "Enable spoken summaries")}" ${!ttsServerOn ? "disabled" : ""}>${botTtsOn ? SPEAKER_ON_SVG : SPEAKER_OFF_SVG}</button>`
     : "";
   const headId = normalizeAvatarHead(bot.avatar_head);
+  const tiled = !selected && isMultiTileActive() && isBotVisibleInTiles(bot.id);
   return `
-    <div class="bot-row ${selected ? "selected" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(bot.id)}" draggable="true" data-bot-drag-id="${escAttr(bot.id)}" data-bot-pod-id="${escAttr(bot.pod_id)}">
+    <div class="bot-row ${selected ? "selected" : ""} ${tiled ? "is-tiled" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(bot.id)}" draggable="true" data-bot-drag-id="${escAttr(bot.id)}" data-bot-pod-id="${escAttr(bot.pod_id)}">
       <span class="bot-avatar-badge ${s}" ${activity ? `title="${escAttr(activity)}"` : ""}>
         <canvas class="bot-row-avatar ${headId === "cyber" ? "is-pixelated" : ""}" width="${headId === "cyber" ? 80 : 96}" height="${headId === "cyber" ? 80 : 96}" data-bot-id="${escAttr(bot.id)}" data-head-id="${escAttr(headId)}" data-avatar-config="${escAttr(bot.avatar_config || "")}"></canvas>
         <span class="status-dot ${s}"></span>
@@ -2521,6 +3158,7 @@ function renderTaskRow(task) {
   const st = botStateOf(task);
   const s = st.state || "sleeping";
   const selected = state.selectedBotId === task.id;
+  const tiled = !selected && isMultiTileActive() && isBotVisibleInTiles(task.id);
   const pod = findPodForBot(task.id);
   const locked = Boolean(pod && isPodLocked(pod));
   const closed = task.task_status === "closed";
@@ -2531,8 +3169,9 @@ function renderTaskRow(task) {
       : "";
   const thinking = s === "thinking" || s === "running_tool" || s === "compacting";
   const activity = s === "sleeping" ? "" : st.current_activity || activityLabel(s);
+  const podIdAttr = task.pod_id || (pod && pod.id) || "";
   return `
-    <div class="task-row ${selected ? "selected" : ""} ${closed ? "closed" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(task.id)}">
+    <div class="task-row ${selected ? "selected" : ""} ${tiled ? "is-tiled" : ""} ${closed ? "closed" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(task.id)}" draggable="true" data-task-drag-id="${escAttr(task.id)}" data-task-pod-id="${escAttr(podIdAttr)}">
       <span class="task-status-dot ${s}" ${activity ? `title="${escAttr(activity)}"` : ""}></span>
       <span class="task-title">${esc(taskTitle(task))}</span>
       ${closed ? taskStatusPillHTML(task) : thinking ? `<span class="task-thinking" aria-hidden="true">…</span>` : ""}
@@ -2734,11 +3373,57 @@ function contextMenuItemHTML(label, action, attrs = {}) {
 // 3d. Task actions (create / close / reopen / rename / delete)
 // ---------------------------------------------------------------------------
 
+function upsertBotOrTaskInPods(record, fallbackPodId = "") {
+  if (!record || typeof record !== "object") return false;
+  const botId = record.id;
+  if (!botId) return false;
+  const parentId = record.parent_bot_id || "";
+  let pod = null;
+  if (record.pod_id || fallbackPodId) {
+    pod = state.pods.find((p) => p.id === (record.pod_id || fallbackPodId)) || null;
+  }
+  if (!pod && parentId) {
+    pod = findPodForBot(parentId);
+  }
+  if (!pod || isPodLocked(pod)) return false;
+  if (!Array.isArray(pod.bots)) pod.bots = [];
+  if (isTaskBot(record) || parentId) {
+    const parent = pod.bots.find((b) => b.id === parentId);
+    if (!parent) return false;
+    if (!Array.isArray(parent.tasks)) parent.tasks = [];
+    const merged = { ...record, pod_id: record.pod_id || pod.id };
+    const i = parent.tasks.findIndex((t) => t.id === botId);
+    if (i >= 0) parent.tasks[i] = { ...parent.tasks[i], ...merged };
+    else parent.tasks.push(merged);
+    parent.tasks.sort((a, b) => (a.task_seq || 0) - (b.task_seq || 0));
+    if (merged.state) applyBotState(botId, merged.state, merged.current_activity, merged.state_seq);
+    return true;
+  }
+  const merged = { ...record, pod_id: record.pod_id || pod.id };
+  const i = pod.bots.findIndex((b) => b.id === botId);
+  if (i >= 0) pod.bots[i] = { ...pod.bots[i], ...merged };
+  else pod.bots.push(merged);
+  if (merged.state) applyBotState(botId, merged.state, merged.current_activity, merged.state_seq);
+  return true;
+}
+
 async function createTaskForBot(botId, { title, description, prompt }) {
   const task = await api(`/api/bots/${encodeURIComponent(botId)}/tasks`, {
     method: "POST",
     body: { title, description, prompt },
   });
+  if (task && task.id) {
+    const parentPod = findPodForBot(botId);
+    upsertBotOrTaskInPods(
+      {
+        kind: "task",
+        parent_bot_id: botId,
+        pod_id: parentPod ? parentPod.id : "",
+        ...task,
+      },
+      parentPod ? parentPod.id : ""
+    );
+  }
   return task;
 }
 
@@ -2962,40 +3647,64 @@ function reportAvatarShader(result) {
   }
 }
 
-// Clear any selection, unread, speech, or stream state for a bot that was
-// archived or permanently deleted. Picks a sane active-bot replacement when the
-// affected bot was the one being viewed.
+// Clear any selection, tile leaf, unread, speech, or stream state for a bot/task
+// that was archived or permanently deleted. Reclaims its tile cleanly (lifting
+// its surviving sibling in multi-tile mode, or picking a replacement active bot
+// when it was the sole open pane).
 function deselectArchivedOrRemovedBot(botId, preferredPodId, replacementId) {
   cancelBotSpeech(botId);
   state.streams.delete(botId);
   state.unreadCountByBot.delete(botId);
   persistUnreadCountByBot();
   syncUnreadDocumentTitle();
-  if (state.selectedBotId !== botId) return;
-  const preferredPod = preferredPodId ? state.pods.find((p) => p.id === preferredPodId) : null;
-  // A deleted task switches cleanly to its parent; everything else picks the
-  // first real bot in the preferred pod (or anywhere).
-  let pick = replacementId ? findBot(replacementId) : null;
-  if (!pick || (isTaskBot(pick) && (!findParentBot(pick.id) || findParentBot(pick.id).archived))) {
-    pick = (preferredPod && activePodBots(preferredPod)[0]) || allBots()[0] || null;
+  const inTiles = Boolean(findTileLeafByBotId(state.tileRoot, botId));
+  const wasSelected = state.selectedBotId === botId;
+  if (!wasSelected && !inTiles) return;
+
+  if (state.tileRoot) {
+    const leaf = findTileLeafByBotId(state.tileRoot, botId);
+    if (leaf) {
+      disposeMountedTileEl(leaf.id);
+      state.tileRoot = removeTileLeafById(state.tileRoot, leaf.id);
+    }
   }
-  state.selectedBotId = pick ? pick.id : null;
+  reconcileTileTreeWithPods({
+    fallbackBotId: replacementId || "",
+    preferredPodId: preferredPodId || "",
+  });
   state.mountedBotId = null;
-  persistSelectedBot();
+  if (state.selectedBotId) {
+    try {
+      history.replaceState(null, "", "#/bot/" + encodeURIComponent(state.selectedBotId));
+    } catch {
+      /* ignore */
+    }
+  }
   renderSidebar();
   renderHeader();
   renderMain();
-  if (pick && !getThread(pick.id).loaded) loadThread(pick.id, { scroll: "bottom" });
+  void ensureVisibleTileThreadsLoaded();
+  sendPresence();
 }
 
-// When a real bot is archived, a child task of it can no longer be shown (the
-// task follows parent archive). If one is currently selected, switch away
-// cleanly so an orphaned task thread is never left mounted.
+// When a real bot is archived, any child task of it can no longer be shown (the
+// task follows parent archive). Reclaim every tile showing a child task of that
+// parent so an orphaned task thread is never left mounted.
 function deselectChildTaskIfParentArchived(parentBotId, podId) {
-  if (!state.selectedBotId || !parentBotId) return;
-  const sel = findBot(state.selectedBotId);
-  if (!sel || !isTaskBot(sel) || sel.parent_bot_id !== parentBotId) return;
-  deselectArchivedOrRemovedBot(sel.id, podId);
+  if (!parentBotId) return;
+  const affectedIds = new Set();
+  if (state.selectedBotId) {
+    const sel = findBot(state.selectedBotId);
+    if (sel && isTaskBot(sel) && sel.parent_bot_id === parentBotId) affectedIds.add(sel.id);
+  }
+  for (const leaf of collectTileLeaves(state.tileRoot)) {
+    if (!leaf.botId) continue;
+    const b = findBot(leaf.botId);
+    if (b && isTaskBot(b) && b.parent_bot_id === parentBotId) affectedIds.add(b.id);
+  }
+  for (const tid of affectedIds) {
+    deselectArchivedOrRemovedBot(tid, podId);
+  }
 }
 
 let avatarTvPopped = false;
@@ -3276,7 +3985,7 @@ function reconcileUnread() {
         continue;
       }
       const lastRead = state.lastReadSeqByBot.get(bot.id) || 0;
-      if (bot.id === state.selectedBotId && !document.hidden) {
+      if (isBotVisibleInTiles(bot.id) && !document.hidden) {
         state.lastReadSeqByBot.set(bot.id, Math.max(lastRead, latest));
         state.unreadCountByBot.delete(bot.id);
       } else if (latest > lastRead && (state.unreadCountByBot.get(bot.id) || 0) === 0) {
@@ -4917,26 +5626,32 @@ function renderComposerSettingsMenu(bot) {
       <span class="mi-switch"><span class="mi-switch-knob"></span></span>
     </button>
     <button type="button" class="composer-menu-item" data-action="open-bot-voice-settings" data-bot-id="${escAttr(bot.id)}">
-      <span class="mi-icon">🗣</span><span class="mi-text"><span class="mi-title">Bot voice: <strong id="composer-bot-voice-label">${esc(bot.tts_voice || "default")}</strong></span><span class="mi-sub">Choose or preview voice in Bot settings…</span></span>
+      <span class="mi-icon">🗣</span><span class="mi-text"><span class="mi-title">Bot voice: <strong class="composer-bot-voice-label">${esc(bot.tts_voice || "default")}</strong></span><span class="mi-sub">Choose or preview voice in Bot settings…</span></span>
     </button>
     <button type="button" class="composer-menu-item" data-action="open-tts-pronunciations">
       <span class="mi-icon">📖</span><span class="mi-text"><span class="mi-title">Pronunciation guide…</span><span class="mi-sub">Global TTS phonetic replacements (doctl, domains…)</span></span>
     </button>`;
 }
 
-function updateInputSettingsButton() {
-  const bot = selectedBot();
-  const btn = $("#composer-settings-btn");
-  if (btn) btn.classList.toggle("has-active", composerSettingsActive(bot));
+function updateInputSettingsButton(botArg) {
+  const targets = botArg ? [botArg] : getVisibleTileBotIds().map((id) => findBot(id)).filter(Boolean);
+  if (!targets.length && selectedBot()) targets.push(selectedBot());
+  for (const b of targets) {
+    const tileEl = findTileElForBot(b.id);
+    const btn = tileEl ? tileEl.querySelector(".composer-settings-btn") : null;
+    if (btn) btn.classList.toggle("has-active", composerSettingsActive(b));
+  }
 }
 
-function updateComposerSettingsMenu() {
-  const bot = selectedBot();
-  const menu = $("#composer-settings-menu");
-  if (menu && bot) {
-    menu.innerHTML = renderComposerSettingsMenu(bot);
-    updateInputSettingsButton();
+function updateComposerSettingsMenu(botArg) {
+  const targets = botArg ? [botArg] : getVisibleTileBotIds().map((id) => findBot(id)).filter(Boolean);
+  if (!targets.length && selectedBot()) targets.push(selectedBot());
+  for (const b of targets) {
+    const tileEl = findTileElForBot(b.id);
+    const menu = tileEl ? tileEl.querySelector(".composer-settings-menu") : null;
+    if (menu) menu.innerHTML = renderComposerSettingsMenu(b);
   }
+  updateInputSettingsButton(botArg);
 }
 
 // ---------------------------------------------------------------------------
@@ -5129,8 +5844,10 @@ function renderTurnFailures(failedEntries, botId, turnKey) {
 function renderTurnHeaderAndDrawers(cfg) {
   const steps = cfg.steps || [];
   const hasSteps = steps.length > 0;
-  const actKey = hasSteps ? "act-" + steps[0].msg.seq : "";
-  const stepsOpen = hasSteps && state.openGroups.has(actKey);
+  const firstStepSeq = hasSteps ? steps[0].msg.seq : "";
+  const actKey = hasSteps ? (cfg.botId ? `act:${cfg.botId}:${firstStepSeq}` : `act-${firstStepSeq}`) : "";
+  const legacyActKey = hasSteps ? `act-${firstStepSeq}` : "";
+  const stepsOpen = hasSteps && (state.openGroups.has(actKey) || (legacyActKey && state.openGroups.has(legacyActKey)));
   const drawersTall = Boolean(state.tallDrawers);
   const pairOpts = { inFlight: Boolean(cfg.inFlight), interviewByCallId: cfg.interviewByCallId || null };
   const entries = hasSteps ? buildPairedSteps(steps, pairOpts) : [];
@@ -5145,8 +5862,9 @@ function renderTurnHeaderAndDrawers(cfg) {
   const priorThoughtText = collectTurnThoughts(steps, "");
   const thoughtText = collectTurnThoughts(steps, cfg.thoughtText || "");
   const hasThought = Boolean(thoughtText);
-  const thoughtKey = cfg.thoughtKey || (hasSteps ? "th-act-" + steps[0].msg.seq : "");
-  const thoughtOpen = Boolean(thoughtKey) && hasThought && state.openThoughts.has(thoughtKey);
+  const thoughtKey = cfg.thoughtKey || (hasSteps ? (cfg.botId ? `th-act:${cfg.botId}:${firstStepSeq}` : `th-act-${firstStepSeq}`) : "");
+  const legacyThoughtKey = cfg.legacyThoughtKey || (hasSteps ? `th-act-${firstStepSeq}` : "");
+  const thoughtOpen = Boolean(thoughtKey) && hasThought && (state.openThoughts.has(thoughtKey) || (legacyThoughtKey && state.openThoughts.has(legacyThoughtKey)));
   const thoughtActiveNow = Boolean(cfg.inFlight && !cfg.hasContent && (cfg.botState === "thinking" || cfg.thoughtStreaming));
   const stepsRunningNow = Boolean(cfg.inFlight && (cfg.botState === "running_tool" || toolEntries.some((e) => e.status === "running")));
 
@@ -5161,18 +5879,18 @@ function renderTurnHeaderAndDrawers(cfg) {
   // Slot 1: ALWAYS Thought / Thinking (never placed after Steps).
   if (hasThought) {
     chips.push(
-      `<button type="button" class="turn-chip thought ${thoughtOpen ? "open" : ""} ${thoughtActiveNow ? "streaming" : ""}" data-action="toggle-thought" data-key="${escAttr(thoughtKey)}"><span class="turn-chev">${thoughtOpen ? "▾" : "▸"}</span><span class="thought-chip-label">${thoughtActiveNow ? "Thinking…" : "Thought"}</span></button>`
+      `<button type="button" class="turn-chip thought ${thoughtOpen ? "open" : ""} ${thoughtActiveNow ? "streaming" : ""}" data-action="toggle-thought" data-key="${escAttr(thoughtKey)}" ${legacyThoughtKey ? `data-legacy-key="${escAttr(legacyThoughtKey)}"` : ""}><span class="turn-chev">${thoughtOpen ? "▾" : "▸"}</span><span class="thought-chip-label">${thoughtActiveNow ? "Thinking…" : "Thought"}</span></button>`
     );
   } else if (cfg.inFlight && !cfg.hasContent) {
     const compacting = cfg.botState === "compacting";
     chips.push(
-      `<span class="turn-chip thought streaming${compacting ? " compacting" : ""}" id="stream-thought-chip" aria-live="polite"><span>${compacting ? "Compacting…" : "Thinking…"}</span></span>`
+      `<span class="turn-chip thought streaming stream-thought-chip${compacting ? " compacting" : ""}" aria-live="polite"><span>${compacting ? "Compacting…" : "Thinking…"}</span></span>`
     );
   }
   // Slot 2: ALWAYS Steps (never jumps left of Thought).
   if (hasSteps) {
     chips.push(
-      `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-action="toggle-activity" data-key="${escAttr(actKey)}"><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-failed-pill">✕ ${failedCount} failed</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`
+      `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""}><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-failed-pill">✕ ${failedCount} failed</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`
     );
   }
   if (thoughtOpen || stepsOpen) {
@@ -5187,8 +5905,8 @@ function renderTurnHeaderAndDrawers(cfg) {
   const bar = chips.length ? `<div class="turn-bar ${subtleOnly ? "time-only" : ""}">${chips.join("")}</div>` : "";
   let drawers = "";
   if (thoughtOpen) {
-    const idAttr = cfg.streamThought ? ` id="stream-reasoning"` : "";
-    drawers += `<div class="turn-drawer thought ${drawersTall ? "tall" : ""}"${idAttr} data-thought-key="${escAttr(thoughtKey)}" data-prior-thoughts="${escAttr(priorThoughtText)}">${esc(thoughtText)}</div>`;
+    const streamCls = cfg.streamThought ? " stream-reasoning" : "";
+    drawers += `<div class="turn-drawer thought${streamCls} ${drawersTall ? "tall" : ""}" data-thought-key="${escAttr(thoughtKey)}" data-prior-thoughts="${escAttr(priorThoughtText)}">${esc(thoughtText)}</div>`;
   }
   if (stepsOpen) {
     drawers += `<div class="turn-drawer steps activity-strip ${stepsRunningNow ? "in-flight" : ""} ${drawersTall ? "tall" : ""}"><div class="activity-strip-body" data-strip-key="${escAttr(actKey)}" data-in-flight="${cfg.inFlight ? "1" : "0"}">${renderActivityStepDetails(steps, entries)}</div></div>`;
@@ -5211,21 +5929,17 @@ function renderTurnHeaderAndDrawers(cfg) {
     }
     let statusRow = "";
     if (runningEntry) {
-      statusRow = `<button type="button" class="turn-live-status running" data-action="toggle-activity" data-key="${escAttr(actKey)}" title="Click to inspect tool steps"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(runningEntry.toolName) + " " + runningEntry.summary)}</span></button>`;
+      statusRow = `<button type="button" class="turn-live-status running" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""} title="Click to inspect tool steps"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(runningEntry.toolName) + " " + runningEntry.summary)}</span></button>`;
     } else if (cfg.botState === "running_tool" && cfg.currentActivity) {
       statusRow = `<div class="turn-live-status running"><span class="turn-live-dot"></span><span class="turn-live-verb">Running</span><span class="turn-live-cmd mono">${esc(toolIcon(cfg.currentActivity) + " " + cfg.currentActivity)}</span></div>`;
     } else if (cfg.botState === "compacting") {
       statusRow = `<div class="turn-live-status compacting"><span class="turn-live-dot"></span><span class="turn-live-verb">Compacting</span><span class="turn-live-cmd mono">conversation…</span></div>`;
     }
-    // While the bot is only thinking, the turn bar's chip already says so and the
-    // box carries just the live thought text (omitted until there is some). While
-    // compacting, the box carries a "Compacting conversation…" status row so the
-    // in-progress indicator has a distinct detail beyond the short chip label.
     if (statusRow || hasThought) {
       liveBox = `
-      <div class="turn-live-box${cfg.botState === "compacting" ? " compacting" : ""}" id="turn-live-box">
+      <div class="turn-live-box${cfg.botState === "compacting" ? " compacting" : ""}">
         ${statusRow}
-        <div class="turn-live-thought mono" id="stream-thought-live" data-prior-thoughts="${escAttr(priorThoughtText)}" ${hasThought ? "" : "hidden"}>${esc(thoughtText)}</div>
+        <div class="turn-live-thought stream-thought-live mono" data-prior-thoughts="${escAttr(priorThoughtText)}" ${hasThought ? "" : "hidden"}>${esc(thoughtText)}</div>
       </div>`;
     }
   }
@@ -5532,7 +6246,7 @@ function renderUserMessage(m) {
   const body = renderMarkdown(unwrapEventContent(m.content));
   const when = fmtShortWhen(m.created_at);
   return `
-    <div class="msg user" id="msg-${m.seq}" data-created-at="${escAttr(m.created_at || "")}">
+    <div class="msg user" data-msg-seq="${m.seq}" data-created-at="${escAttr(m.created_at || "")}">
       <div class="user-bubble">${body}</div>
       ${when ? `<div class="msg-meta user-meta" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</div>` : ""}
     </div>`;
@@ -5544,12 +6258,13 @@ function renderAssistantTurn(m, steps = [], botId = "", opts = {}) {
     botId,
     turnKey: "msg-" + m.seq,
     thoughtText: m.reasoning_content || "",
-    thoughtKey: "th-" + m.seq,
+    thoughtKey: botId ? `th:${botId}:${m.seq}` : "th-" + m.seq,
+    legacyThoughtKey: "th-" + m.seq,
     createdAt: m.created_at,
     interviewByCallId: opts.interviewByCallId,
   });
   return `
-    <div class="msg assistant final" id="msg-${m.seq}">
+    <div class="msg assistant final" data-msg-seq="${m.seq}">
       ${head}
       <div class="msg-content">${renderMarkdown(m.content)}</div>
     </div>`;
@@ -5617,7 +6332,7 @@ function renderBotToBotMessage(m, pod) {
     ? `<button type="button" class="bot-inbound-who is-clickable" data-action="select-bot" data-bot-id="${escAttr(info.senderBot.id)}" title="${escAttr(`Open ${info.displayName}'s chat`)}">${whoInner}</button>`
     : `<div class="bot-inbound-who">${whoInner}</div>`;
   return `
-    <div class="msg bot-inbound ${info.isCrossPod ? "is-cross-pod" : ""}" id="msg-${m.seq}" data-sender-bot-id="${escAttr(info.senderBot ? info.senderBot.id : "")}">
+    <div class="msg bot-inbound ${info.isCrossPod ? "is-cross-pod" : ""}" data-msg-seq="${m.seq}" data-sender-bot-id="${escAttr(info.senderBot ? info.senderBot.id : "")}">
       <div class="bot-inbound-card">
         <div class="bot-inbound-head">
           ${whoHtml}
@@ -5634,7 +6349,7 @@ function renderEventMessage(m, pod) {
   const body = renderMarkdown(unwrapEventContent(m.content));
   const when = fmtShortWhen(m.created_at);
   return `
-    <div class="msg event-card ${cls}" id="msg-${m.seq}">
+    <div class="msg event-card ${cls}" data-msg-seq="${m.seq}">
       <div class="event-card-head">${badge}${when ? `<span title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : ""}</div>
       ${body ? `<div class="event-card-body">${body}</div>` : ""}
     </div>`;
@@ -5703,13 +6418,13 @@ function renderTaskEventCard(m, pod, ctx = {}) {
   const whenHtml = when ? `<span class="task-event-when" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : "";
   if (deleted) {
     return `
-    <div class="msg task-event-card ${meta.cls} is-deleted" id="msg-${m.seq}">
+    <div class="msg task-event-card ${meta.cls} is-deleted" data-msg-seq="${m.seq}">
       <div class="task-event-head">${badge}${titleHtml}${whenHtml}</div>
       ${details}
     </div>`;
   }
   return `
-    <div class="msg task-event-card ${meta.cls}" id="msg-${m.seq}">
+    <div class="msg task-event-card ${meta.cls}" data-msg-seq="${m.seq}">
       <div class="task-event-head" data-action="select-bot" data-bot-id="${escAttr(taskId)}" role="button" tabindex="0" aria-label="${escAttr("Open task")}" title="${escAttr("Open task")}">${badge}${titleHtml}${whenHtml}<span class="task-event-open" aria-hidden="true">Open task ›</span></div>
       ${details}
     </div>`;
@@ -6047,9 +6762,9 @@ function renderStreaming(s, trailingSteps = [], botId = "", opts = {}) {
     hasContent,
     interviewByCallId: opts.interviewByCallId,
   });
-  const prose = hasContent ? `<div class="msg-content"><div id="stream-content" class="stream-blocks">${streamBlocksHTML(s.content)}</div></div>` : "";
+  const prose = hasContent ? `<div class="msg-content"><div class="stream-content stream-blocks">${streamBlocksHTML(s.content)}</div></div>` : "";
   return `
-    <div class="msg assistant final" id="msg-stream">
+    <div class="msg assistant final msg-stream">
       ${head}
       ${prose}
     </div>`;
@@ -6246,8 +6961,9 @@ function renderThreadHead(bot, s, isActive) {
     </div>`;
 }
 
-function pauseBanner() {
-  const bot = selectedBot();
+function pauseBanner(botArg) {
+  const bot = botArg || selectedBot();
+  if (!bot) return "";
   const max = (state.me && state.me.max_bot_hops) || 12;
   return `
     <div class="pause-banner">
@@ -6261,97 +6977,347 @@ function emptyState() {
   return `<div class="empty"><div class="big">▸_</div><div>Select a bot, or create a Pod and a bot to get started.</div></div>`;
 }
 
-let turnNavScrollHideTimer = null;
+// ---- Mounted Chat Tile Registry & Scoped Lookup Helpers ---------------------
 
-function bumpTurnNavScrollActive() {
-  const stage = $("#main .thread-stage");
+const mountedTileEls = new Map(); // tileId -> <section class="chat-tile">
+const tileRuntimeState = new WeakMap(); // tileEl -> { turnJumpPending, turnNavObserver, turnNavRAF, turnNavHudTimer, turnNavScrollHideTimer }
+
+const SINGLE_PANE_LEGACY_IDS = [
+  [".thread-banner-slot", "thread-banner-slot"],
+  [".thread-scroll", "thread-scroll"],
+  [".turn-nav-hud", "turn-nav-hud"],
+  [".turn-nav-btn.up", "turn-nav-up"],
+  [".turn-nav-btn.down", "turn-nav-down"],
+  [".latest-pill", "latest-pill"],
+  [".thread-composer-slot", "thread-composer-slot"],
+  [".composer-file", "composer-file"],
+  [".composer-generic-file", "composer-generic-file"],
+  [".voice-bar-slot", "voice-bar-slot"],
+  [".composer-attachments", "composer-attachments"],
+  [".composer-plus-btn", "composer-plus-btn"],
+  [".composer-attach-menu", "composer-attach-menu"],
+  [".composer-input", "composer-input"],
+  [".slash-autocomplete", "slash-autocomplete"],
+  [".composer-settings-btn", "composer-settings-btn"],
+  [".composer-settings-menu", "composer-settings-menu"],
+  [".voice-btn", "voice-mic-btn"],
+  [".composer-send-btn", "send-btn"],
+  [".msg-stream", "msg-stream"],
+  [".stream-content", "stream-content"],
+  [".stream-reasoning", "stream-reasoning"],
+  [".stream-thought-live", "stream-thought-live"],
+  [".stream-thought-chip", "stream-thought-chip"],
+];
+
+function getTileRuntime(tileEl) {
+  let rt = tileRuntimeState.get(tileEl);
+  if (!rt) {
+    rt = {
+      turnJumpPending: null,
+      turnNavObserver: null,
+      turnNavRAF: 0,
+      turnNavHudTimer: 0,
+      turnNavScrollHideTimer: 0,
+    };
+    tileRuntimeState.set(tileEl, rt);
+  }
+  return rt;
+}
+
+function disposeMountedTileEl(tileId) {
+  const el = mountedTileEls.get(tileId);
+  if (!el) return;
+  const rt = tileRuntimeState.get(el);
+  if (rt) {
+    if (rt.turnNavObserver) {
+      try {
+        rt.turnNavObserver.disconnect();
+      } catch {
+        /* ignore */
+      }
+      rt.turnNavObserver = null;
+    }
+    if (rt.turnNavRAF) cancelAnimationFrame(rt.turnNavRAF);
+    if (rt.turnNavHudTimer) clearTimeout(rt.turnNavHudTimer);
+    if (rt.turnNavScrollHideTimer) clearTimeout(rt.turnNavScrollHideTimer);
+  }
+  mountedTileEls.delete(tileId);
+}
+
+function disposeAllMountedTileEls(keepIds = null) {
+  for (const id of [...mountedTileEls.keys()]) {
+    if (keepIds && keepIds.has(id)) continue;
+    disposeMountedTileEl(id);
+  }
+}
+
+function getTileElById(tileId) {
+  if (!tileId) return null;
+  const cached = mountedTileEls.get(tileId);
+  if (cached && cached.isConnected) return cached;
+  const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(tileId) : tileId;
+  return document.querySelector(`#main .chat-tile[data-tile-id="${escId}"]`);
+}
+
+function getFocusedTileEl() {
+  return (
+    getTileElById(state.focusedTileId) ||
+    document.querySelector("#main .chat-tile.is-focused") ||
+    document.querySelector("#main .chat-tile")
+  );
+}
+
+function findTileElForBot(botId) {
+  if (!botId) return null;
+  const leaf = findTileLeafByBotId(state.tileRoot, botId);
+  if (leaf) {
+    const el = getTileElById(leaf.id);
+    if (el) return el;
+  }
+  const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(botId) : botId;
+  return document.querySelector(`#main .chat-tile[data-bot-id="${escId}"]`);
+}
+
+function findComposerInputForBot(botId) {
+  const tileEl = findTileElForBot(botId);
+  return tileEl ? tileEl.querySelector(".composer-input") : null;
+}
+
+function resolveTileEl(node) {
+  if (node && node.classList && node.classList.contains("chat-tile")) return node;
+  if (node && typeof node.closest === "function") {
+    const t = node.closest(".chat-tile");
+    if (t) return t;
+  }
+  return getFocusedTileEl();
+}
+
+function botForTileEl(tileEl) {
+  const bid = tileEl && tileEl.dataset ? tileEl.dataset.botId : "";
+  return bid ? findBot(bid) : null;
+}
+
+function podForTileEl(tileEl) {
+  const b = botForTileEl(tileEl);
+  if (b) return findPodForBot(b.id);
+  const pid = tileEl && tileEl.dataset ? tileEl.dataset.podId : "";
+  if (pid) return state.pods.find((p) => p.id === pid) || null;
+  return null;
+}
+
+// Guarantees zero duplicate `id=` attributes in multi-tile mode while preserving
+// every legacy `#thread-scroll`, `#composer-input`, `#send-btn`, `#msg-stream`
+// ID uniquely when displaying a single pane.
+function syncSinglePaneLegacyIds() {
+  const mainEl = $("#main");
+  if (!mainEl) return;
+  const tiles = [...mainEl.querySelectorAll(".chat-tile")];
+  const multi = tiles.length > 1 || isMultiTileActive();
+  if (multi) {
+    for (const [sel, legacyId] of SINGLE_PANE_LEGACY_IDS) {
+      mainEl.querySelectorAll(sel).forEach((el) => {
+        if (el.id === legacyId) el.removeAttribute("id");
+      });
+    }
+    return;
+  }
+  const singleTile = tiles[0];
+  if (!singleTile) return;
+  for (const [sel, legacyId] of SINGLE_PANE_LEGACY_IDS) {
+    const el = singleTile.querySelector(sel);
+    if (el && el.id !== legacyId) el.id = legacyId;
+  }
+}
+
+function bumpTurnNavScrollActive(tileElArg) {
+  const tileEl = resolveTileEl(tileElArg);
+  const stage = tileEl ? tileEl.querySelector(".thread-stage") : $("#main .thread-stage");
   if (!stage) return;
   stage.classList.add("turn-nav-active");
-  if (turnNavScrollHideTimer) clearTimeout(turnNavScrollHideTimer);
-  turnNavScrollHideTimer = setTimeout(() => {
-    turnNavScrollHideTimer = null;
-    const curStage = $("#main .thread-stage");
+  if (!tileEl) return;
+  const rt = getTileRuntime(tileEl);
+  if (rt.turnNavScrollHideTimer) clearTimeout(rt.turnNavScrollHideTimer);
+  rt.turnNavScrollHideTimer = setTimeout(() => {
+    rt.turnNavScrollHideTimer = 0;
+    const curStage = tileEl.querySelector(".thread-stage");
     if (curStage) curStage.classList.remove("turn-nav-active");
   }, 1000);
 }
 
-// Mount the full thread skeleton with stable regions. Called only when the
-// selected bot changes (or on the very first selection) so the composer
-// textarea is never torn down while the user is typing.
-function mountThread(bot, pod, opts = {}) {
-  if (turnNavScrollHideTimer) {
-    clearTimeout(turnNavScrollHideTimer);
-    turnNavScrollHideTimer = null;
+function renderTileHeadHTML(leaf, bot, pod) {
+  const locked = Boolean(pod && isPodLocked(pod));
+  if (locked && pod) {
+    return `
+      <div class="chat-tile-badge locked">
+        <span class="tile-lock-icon" aria-hidden="true">${POD_LOCKED_EMOJI}</span>
+        <span class="tile-bot-name">${esc(pod.display_name || pod.slug)}</span>
+        <span class="tile-locked-pill">Locked</span>
+      </div>
+      <div class="chat-tile-actions">
+        <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close pane" aria-label="Close pane">×</button>
+      </div>`;
   }
-  $("#main").innerHTML = `
+  if (!bot) {
+    return `
+      <div class="chat-tile-badge"><span class="tile-bot-name muted">Empty pane</span></div>
+      <div class="chat-tile-actions">
+        <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close pane" aria-label="Close pane">×</button>
+      </div>`;
+  }
+  const st = botStateOf(bot);
+  const s = st.state || "sleeping";
+  const active = isBotActive(bot);
+  const isTask = isTaskBot(bot);
+  const parent = isTask ? findParentBot(bot.id) : null;
+  const dotCls = isTask ? "task-status-dot" : "status-dot";
+  const titleInner = isTask
+    ? `<span class="tile-parent-name" title="${escAttr(parent ? botLabel(parent) : "")}">${esc(parent ? botLabel(parent) : "Task")}</span><span class="tile-sep" aria-hidden="true">›</span><span class="tile-bot-name">${esc(taskTitle(bot))}</span>${bot.task_status === "closed" ? taskStatusPillHTML(bot) : ""}`
+    : `<span class="tile-bot-name">${esc(botLabel(bot))}</span>${pod ? `<span class="tile-pod-sub">${esc(pod.display_name || pod.slug)}</span>` : ""}`;
+  const stateChip = s !== "sleeping" ? renderStatePill(s, bot) : "";
+  const stopBtn = active
+    ? `<button type="button" class="btn danger small chat-tile-stop" data-action="stop" data-bot-id="${escAttr(bot.id)}" title="Stop turn">■</button>`
+    : "";
+  const menuBtn = isTask
+    ? `<button type="button" class="icon-btn chat-tile-menu" data-action="task-menu" data-task-id="${escAttr(bot.id)}" title="Task menu" aria-label="Task menu" aria-haspopup="menu" aria-expanded="false">⋯</button>`
+    : `<button type="button" class="icon-btn chat-tile-menu" data-action="bot-menu" data-bot-id="${escAttr(bot.id)}" title="Bot menu" aria-label="Bot menu" aria-haspopup="menu" aria-expanded="false">⋯</button>`;
+  return `
+    <div class="chat-tile-badge" title="${escAttr(isTask && parent ? `${botLabel(parent)} › ${taskTitle(bot)}` : botLabel(bot))}">
+      <span class="${dotCls} tile-status-dot ${escAttr(s)}"></span>
+      ${titleInner}
+      ${stateChip}
+    </div>
+    <div class="chat-tile-actions">
+      ${stopBtn}
+      ${menuBtn}
+      <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close pane" aria-label="Close pane">×</button>
+    </div>`;
+}
+
+function createTileShellEl(leafId) {
+  const sec = document.createElement("section");
+  sec.className = "chat-tile";
+  sec.dataset.tileId = leafId;
+  sec.innerHTML = `
+    <div class="chat-tile-head" draggable="true" hidden></div>
     <div class="thread">
-      <div id="thread-banner-slot"></div>
+      <div class="thread-banner-slot"></div>
       <div class="thread-stage">
-        <div class="thread-scroll" id="thread-scroll"></div>
-        <div class="turn-nav-hud" id="turn-nav-hud" hidden></div>
-        <button type="button" class="turn-nav-btn up" id="turn-nav-up" data-action="jump-turn-prev" title="Previous user turn" aria-label="Jump to previous user turn" hidden>
+        <div class="thread-scroll"></div>
+        <div class="turn-nav-hud" hidden></div>
+        <button type="button" class="turn-nav-btn up" data-action="jump-turn-prev" title="Previous user turn" aria-label="Jump to previous user turn" hidden>
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 10L8 5.5L12.5 10" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
-        <button type="button" class="turn-nav-btn down" id="turn-nav-down" data-action="jump-turn-next" title="Next user turn" aria-label="Jump to next user turn" hidden>
+        <button type="button" class="turn-nav-btn down" data-action="jump-turn-next" title="Next user turn" aria-label="Jump to next user turn" hidden>
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 6L8 10.5L12.5 6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
-        <button class="latest-pill" id="latest-pill" data-action="scroll-latest" hidden>↓ Latest</button>
+        <button type="button" class="latest-pill" data-action="scroll-latest" hidden>↓ Latest</button>
       </div>
-      <div id="thread-composer-slot"></div>
-    </div>`;
-  updateThreadHead(bot);
-  updateThreadBanner(bot, pod);
-  updateThreadTimeline(bot, pod, { scroll: opts.scroll ?? "bottom" });
-  mountComposer(bot);
-  const scrollEl = $("#thread-scroll");
+      <div class="thread-composer-slot"></div>
+    </div>
+    <div class="chat-tile-drop-overlay" hidden></div>`;
+
+  const scrollEl = sec.querySelector(".thread-scroll");
   if (scrollEl) {
+    const rt = getTileRuntime(sec);
     let lastScrollTop = scrollEl.scrollTop;
     let userScrolled = false;
     scrollEl.addEventListener("scroll", () => {
-      syncLatestPill(scrollEl);
-      scheduleUpdateTurnNav();
+      syncLatestPill(scrollEl, sec);
+      scheduleUpdateTurnNav(sec);
       if (userScrolled && Math.abs(scrollEl.scrollTop - lastScrollTop) > 1) {
-        bumpTurnNavScrollActive();
+        bumpTurnNavScrollActive(sec);
       }
       lastScrollTop = scrollEl.scrollTop;
     });
-    scrollEl.addEventListener("wheel", () => {
-      userScrolled = true;
-      clearTurnJumpPending();
-    }, { passive: true });
-    scrollEl.addEventListener("touchstart", () => {
-      userScrolled = true;
-      clearTurnJumpPending();
-    }, { passive: true });
+    scrollEl.addEventListener(
+      "wheel",
+      () => {
+        userScrolled = true;
+        clearTurnJumpPending(sec);
+      },
+      { passive: true }
+    );
+    scrollEl.addEventListener(
+      "touchstart",
+      () => {
+        userScrolled = true;
+        clearTurnJumpPending(sec);
+      },
+      { passive: true }
+    );
     scrollEl.addEventListener("keydown", () => {
       userScrolled = true;
-      clearTurnJumpPending();
+      clearTurnJumpPending(sec);
     });
-    if (turnNavObserver) turnNavObserver.disconnect();
-    turnNavObserver = new ResizeObserver(() => {
-      syncLatestPill(scrollEl);
-      scheduleUpdateTurnNav();
-    });
-    turnNavObserver.observe(scrollEl);
-    syncLatestPill(scrollEl);
+    if (typeof ResizeObserver !== "undefined") {
+      rt.turnNavObserver = new ResizeObserver(() => {
+        syncLatestPill(scrollEl, sec);
+        scheduleUpdateTurnNav(sec);
+      });
+      rt.turnNavObserver.observe(scrollEl);
+    }
   }
-  scheduleUpdateTurnNav();
+  mountedTileEls.set(leafId, sec);
+  return sec;
+}
+
+function updateTileHeadEl(tileEl, leaf, bot, pod) {
+  if (!tileEl) return;
+  const headEl = tileEl.querySelector(".chat-tile-head");
+  if (!headEl) return;
+  const multi = isMultiTileActive();
+  headEl.hidden = !multi;
+  if (!multi) {
+    headEl.innerHTML = "";
+    delete headEl.dataset.tileDragBotId;
+    return;
+  }
+  headEl.innerHTML = renderTileHeadHTML(leaf, bot, pod);
+  if (bot && !(pod && isPodLocked(pod))) {
+    headEl.dataset.tileDragBotId = bot.id;
+    headEl.draggable = true;
+  } else {
+    delete headEl.dataset.tileDragBotId;
+    headEl.draggable = false;
+  }
 }
 
 function updateThreadHead(_bot) {
   renderHeader();
+  if (_bot && isMultiTileActive()) {
+    const leaf = findTileLeafByBotId(state.tileRoot, _bot.id);
+    const tileEl = leaf ? getTileElById(leaf.id) : null;
+    if (tileEl && leaf) updateTileHeadEl(tileEl, leaf, _bot, findPodForBot(_bot.id));
+  }
 }
 
-function updateThreadBanner(bot, pod) {
-  const slot = $("#thread-banner-slot");
+function updateGlobalAutoLockBannerSlot() {
+  const mainEl = $("#main");
+  if (!mainEl) return;
+  const slot = mainEl.querySelector(".tiles-global-banner-slot");
   if (!slot) return;
+  if (!isMultiTileActive()) {
+    slot.innerHTML = "";
+    slot.hidden = true;
+    return;
+  }
   const autoLockHTML = computeExpiringUnlockedPods()
     .map((info) => renderAutoLockWarningBanner(info))
     .join("");
-  // A locked encrypted Pod renders a full-pane lock screen instead of the
-  // timeline, so suppress bot-scoped alerts and pause banners while locked,
-  // while still surfacing global <20% FIDO auto-lock warnings for any other
-  // unlocked encrypted Pods.
+  slot.innerHTML = autoLockHTML;
+  slot.hidden = !autoLockHTML;
+}
+
+function updateTileBanner(tileEl, bot, pod) {
+  if (!tileEl) return;
+  const slot = tileEl.querySelector(".thread-banner-slot");
+  if (!slot) return;
+  const includeGlobalAutoLock = !isMultiTileActive();
+  const autoLockHTML = includeGlobalAutoLock
+    ? computeExpiringUnlockedPods()
+        .map((info) => renderAutoLockWarningBanner(info))
+        .join("")
+    : "";
   if (!bot || isPodLocked(pod)) {
     slot.innerHTML = autoLockHTML;
     return;
@@ -6361,34 +7327,58 @@ function updateThreadBanner(bot, pod) {
   const paused = s === "paused_hops" || (thread.pausedEvents && thread.pausedEvents.length > 0);
   const { activeList } = computeActiveAlerts(thread);
   const alertHTML = activeList.map((item) => renderPinnedAlertBanner(bot, item)).join("");
-  slot.innerHTML = autoLockHTML + alertHTML + (paused ? pauseBanner() : "");
+  slot.innerHTML = autoLockHTML + alertHTML + (paused ? pauseBanner(bot) : "");
+}
+
+function updateThreadBanner(bot, pod, tileElArg = null) {
+  updateGlobalAutoLockBannerSlot();
+  const tileEl = tileElArg || (bot ? findTileElForBot(bot.id) : null) || getFocusedTileEl();
+  if (tileEl) {
+    updateTileBanner(tileEl, bot, pod);
+    return;
+  }
+  const fallbackSlot = $("#main .thread-banner-slot");
+  if (fallbackSlot) {
+    const autoLockHTML = computeExpiringUnlockedPods()
+      .map((info) => renderAutoLockWarningBanner(info))
+      .join("");
+    fallbackSlot.innerHTML = autoLockHTML;
+  }
 }
 
 function isNearBottom(el) {
   return el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
 }
-function isThreadSyncing() {
+function isThreadSyncing(botIdArg) {
   if (state.syncingOnResume) return true;
   if (state.sse === "connecting") return true;
-  if (state.selectedBotId) {
-    const thread = state.threads.get(state.selectedBotId);
+  const bid = botIdArg !== undefined ? botIdArg : state.selectedBotId;
+  if (bid) {
+    const thread = state.threads.get(bid);
     if (thread && thread.loading && !thread.loadingOlder) return true;
   }
   return false;
 }
-function showLatestPill(show) {
-  const pill = $("#latest-pill");
+function showLatestPill(show, tileElArg = null) {
+  const tileEl = resolveTileEl(tileElArg);
+  const pill = tileEl ? tileEl.querySelector(".latest-pill") : $("#main .latest-pill");
   if (pill) pill.hidden = !show;
 }
-function syncLatestPill(el) {
-  const pill = $("#latest-pill");
+function syncLatestPill(el, tileElArg = null) {
+  if (!el && !tileElArg && isMultiTileActive()) {
+    $$("#main .chat-tile").forEach((t) => syncLatestPill(null, t));
+    return;
+  }
+  const tileEl = tileElArg || (el ? resolveTileEl(el) : getFocusedTileEl());
+  const pill = tileEl ? tileEl.querySelector(".latest-pill") : $("#main .latest-pill");
   if (!pill) return;
-  const scrollEl = el || $("#thread-scroll");
+  const scrollEl = el || (tileEl ? tileEl.querySelector(".thread-scroll") : $("#main .thread-scroll"));
   if (!scrollEl || scrollEl.querySelector(".thread-locked-screen")) {
     pill.hidden = true;
     return;
   }
-  if (isThreadSyncing()) {
+  const botId = tileEl && tileEl.dataset ? tileEl.dataset.botId : state.selectedBotId;
+  if (isThreadSyncing(botId)) {
     if (pill.dataset.mode !== "loading") {
       pill.dataset.mode = "loading";
       pill.classList.add("is-loading");
@@ -6407,29 +7397,24 @@ function syncLatestPill(el) {
   const scrollable = scrollEl.scrollHeight - scrollEl.clientHeight > 48;
   pill.hidden = !(scrollable && !isNearBottom(scrollEl));
 }
-function scrollToLatest() {
-  const el = $("#thread-scroll");
+function scrollToLatest(tileElArg = null) {
+  const tileEl = resolveTileEl(tileElArg);
+  const el = tileEl ? tileEl.querySelector(".thread-scroll") : $("#main .thread-scroll");
   if (el) {
     el.scrollTop = el.scrollHeight;
-    showLatestPill(false);
+    showLatestPill(false, tileEl);
   }
 }
 
 // ---- User-turn thread margin navigation (↑ / ↓) -----------------------------
 const TURN_NAV_TOP_PAD = 14;
 const TURN_NAV_EPS = 6;
-let turnJumpPending = null; // { top, until } while a smooth jump is in flight
-let turnNavObserver = null;
-let turnNavRAF = 0;
 
-function clearTurnJumpPending() {
-  turnJumpPending = null;
+function clearTurnJumpPending(tileElArg = null) {
+  const tileEl = resolveTileEl(tileElArg);
+  if (tileEl) getTileRuntime(tileEl).turnJumpPending = null;
 }
 
-// Compute each user turn's clamped scroll destination. Clamping rawTop to
-// maxScroll is critical: a turn near the bottom can have rawTop > maxScroll, and
-// comparing against the unclamped value would leave the down arrow stuck on.
-// Each target carries its 1-based turnIndex and totalTurns for the HUD flash.
 function computeTurnTargets(scrollEl) {
   const targets = [];
   if (!scrollEl) return targets;
@@ -6445,9 +7430,6 @@ function computeTurnTargets(scrollEl) {
   return targets;
 }
 
-// Dedupe turns that share the exact same clamped targetTop (a bottom cluster
-// collapses to maxScroll) so prev/next stepping compares cleanly. When several
-// collapse to one top, keep the LAST turn's metadata (the most recent one).
 function dedupeTurnTargets(targets) {
   const seen = new Set();
   const out = [];
@@ -6466,24 +7448,24 @@ function dedupeTurnTargets(targets) {
 function turnNavStateForTop(scrollEl, targets, refTop) {
   const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
   const hasPrev = maxScroll > TURN_NAV_EPS && targets.some((t) => t.targetTop < refTop - TURN_NAV_EPS);
-  // `↓` stays available one extra step: from the last user turn's top down to
-  // the very bottom of the thread (an assistant reply may extend below it).
   const hasNext = targets.length > 0 && maxScroll > TURN_NAV_EPS && refTop < maxScroll - TURN_NAV_EPS;
   return { hasPrev, hasNext };
 }
 
-function updateTurnNav() {
-  const scrollEl = $("#thread-scroll");
-  const up = $("#turn-nav-up");
-  const down = $("#turn-nav-down");
-  const hud = $("#turn-nav-hud");
+function updateTurnNav(tileElArg = null) {
+  const tileEl = resolveTileEl(tileElArg);
+  if (!tileEl) return;
+  const scrollEl = tileEl.querySelector(".thread-scroll");
+  const up = tileEl.querySelector(".turn-nav-btn.up");
+  const down = tileEl.querySelector(".turn-nav-btn.down");
+  const hud = tileEl.querySelector(".turn-nav-hud");
   if (!scrollEl) return;
-  const pod = selectedPod();
+  const pod = podForTileEl(tileEl);
   if (pod && isPodLocked(pod)) {
     if (up) up.hidden = true;
     if (down) down.hidden = true;
     if (hud) hud.hidden = true;
-    const pill = $("#latest-pill");
+    const pill = tileEl.querySelector(".latest-pill");
     if (pill) pill.hidden = true;
     return;
   }
@@ -6493,37 +7475,38 @@ function updateTurnNav() {
   if (down) down.hidden = !hasNext;
 }
 
-function scheduleUpdateTurnNav() {
-  if (turnNavRAF) return;
-  turnNavRAF = requestAnimationFrame(() => {
-    turnNavRAF = 0;
-    updateTurnNav();
+function scheduleUpdateTurnNav(tileElArg = null) {
+  const tileEl = resolveTileEl(tileElArg);
+  if (!tileEl) return;
+  const rt = getTileRuntime(tileEl);
+  if (rt.turnNavRAF) return;
+  rt.turnNavRAF = requestAnimationFrame(() => {
+    rt.turnNavRAF = 0;
+    updateTurnNav(tileEl);
   });
 }
 
-let turnNavHudTimer = 0;
-function flashTurnNavHud(label, dir) {
-  const hud = $("#turn-nav-hud");
+function flashTurnNavHud(label, dir, tileElArg = null) {
+  const tileEl = resolveTileEl(tileElArg);
+  const hud = tileEl ? tileEl.querySelector(".turn-nav-hud") : null;
   if (!hud) return;
+  const rt = getTileRuntime(tileEl);
   hud.textContent = label;
   hud.dataset.pos = dir < 0 ? "up" : "down";
   hud.hidden = false;
   hud.classList.remove("visible");
-  // Force a reflow so the pop/fade animation restarts on rapid clicks.
   void hud.offsetWidth;
   hud.classList.add("visible");
-  if (turnNavHudTimer) clearTimeout(turnNavHudTimer);
-  turnNavHudTimer = setTimeout(() => {
+  if (rt.turnNavHudTimer) clearTimeout(rt.turnNavHudTimer);
+  rt.turnNavHudTimer = setTimeout(() => {
+    rt.turnNavHudTimer = 0;
     hud.hidden = true;
     hud.classList.remove("visible");
   }, 1150);
 }
 
-// Elapsed age for the extra `↓` step to the very bottom: prefer the thread's
-// very last message (an assistant reply below the final prompt), else the last
-// user turn's created_at.
-function lastThreadElapsedAgo(targets) {
-  const bot = selectedBot();
+function lastThreadElapsedAgo(targets, botArg = null) {
+  const bot = botArg || selectedBot();
   if (bot) {
     const thread = getThread(bot.id);
     const msgs = thread.messages || [];
@@ -6534,33 +7517,36 @@ function lastThreadElapsedAgo(targets) {
   return fmtTurnElapsedAgo(lastTurn && lastTurn.el && lastTurn.el.dataset ? lastTurn.el.dataset.createdAt : "");
 }
 
-function jumpUserTurn(dir) {
-  const scrollEl = $("#thread-scroll");
+function jumpUserTurn(dir, tileElArg = null) {
+  const tileEl = resolveTileEl(tileElArg);
+  if (!tileEl) return;
+  const scrollEl = tileEl.querySelector(".thread-scroll");
   if (!scrollEl) return;
-  bumpTurnNavScrollActive();
+  const rt = getTileRuntime(tileEl);
+  bumpTurnNavScrollActive(tileEl);
   const targets = computeTurnTargets(scrollEl);
   if (!targets.length) return;
   const totalTurns = targets[0].totalTurns || targets.length;
   const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
-  const inFlight = turnJumpPending && Date.now() < turnJumpPending.until;
-  const refTop = inFlight ? turnJumpPending.top : scrollEl.scrollTop;
+  const inFlight = rt.turnJumpPending && Date.now() < rt.turnJumpPending.until;
+  const refTop = inFlight ? rt.turnJumpPending.top : scrollEl.scrollTop;
+  const bot = botForTileEl(tileEl) || selectedBot();
 
   if (dir === 1) {
     const next = targets.find((t) => t.targetTop > refTop + TURN_NAV_EPS) || null;
     if (next) {
-      turnJumpPending = { top: next.targetTop, until: Date.now() + 700 };
+      rt.turnJumpPending = { top: next.targetTop, until: Date.now() + 700 };
       scrollEl.scrollTo({ top: next.targetTop, behavior: "smooth" });
       next.el.classList.add("turn-jump-flash");
       setTimeout(() => next.el.classList.remove("turn-jump-flash"), 700);
       const ago = fmtTurnElapsedAgo(next.el && next.el.dataset ? next.el.dataset.createdAt : "");
-      flashTurnNavHud(`${next.turnIndex}/${totalTurns}${ago ? " " + ago : ""}`, 1);
+      flashTurnNavHud(`${next.turnIndex}/${totalTurns}${ago ? " " + ago : ""}`, 1, tileEl);
     } else if (refTop < maxScroll - TURN_NAV_EPS) {
-      // No user turn below: one more click to the very bottom of the thread.
-      turnJumpPending = { top: maxScroll, until: Date.now() + 700 };
+      rt.turnJumpPending = { top: maxScroll, until: Date.now() + 700 };
       scrollEl.scrollTo({ top: maxScroll, behavior: "smooth" });
-      showLatestPill(false);
-      const lastAgo = lastThreadElapsedAgo(targets);
-      flashTurnNavHud(`${totalTurns}/${totalTurns} ↓${lastAgo ? " " + lastAgo : ""}`, 1);
+      showLatestPill(false, tileEl);
+      const lastAgo = lastThreadElapsedAgo(targets, bot);
+      flashTurnNavHud(`${totalTurns}/${totalTurns} ↓${lastAgo ? " " + lastAgo : ""}`, 1, tileEl);
     } else {
       return;
     }
@@ -6573,18 +7559,17 @@ function jumpUserTurn(dir) {
       }
     }
     if (!chosen) return;
-    turnJumpPending = { top: chosen.targetTop, until: Date.now() + 700 };
+    rt.turnJumpPending = { top: chosen.targetTop, until: Date.now() + 700 };
     scrollEl.scrollTo({ top: chosen.targetTop, behavior: "smooth" });
     chosen.el.classList.add("turn-jump-flash");
     setTimeout(() => chosen.el.classList.remove("turn-jump-flash"), 700);
     const ago = fmtTurnElapsedAgo(chosen.el && chosen.el.dataset ? chosen.el.dataset.createdAt : "");
-    flashTurnNavHud(`${chosen.turnIndex}/${totalTurns}${ago ? " " + ago : ""}`, -1);
+    flashTurnNavHud(`${chosen.turnIndex}/${totalTurns}${ago ? " " + ago : ""}`, -1, tileEl);
   }
 
-  // Reflect the destination immediately so rapid clicks keep stepping.
-  const { hasPrev, hasNext } = turnNavStateForTop(scrollEl, targets, turnJumpPending.top);
-  const up = $("#turn-nav-up");
-  const down = $("#turn-nav-down");
+  const { hasPrev, hasNext } = turnNavStateForTop(scrollEl, targets, rt.turnJumpPending.top);
+  const up = tileEl.querySelector(".turn-nav-btn.up");
+  const down = tileEl.querySelector(".turn-nav-btn.down");
   if (up) up.hidden = !hasPrev;
   if (down) down.hidden = !hasNext;
 }
@@ -6592,7 +7577,7 @@ function jumpUserTurn(dir) {
 // Auto-advance scroll while a reply streams, but keep the TOP of the turn
 // visible (pinned just below the top of the scroll area) once the response
 // grows taller than the viewport, so the user can read from line 1.
-function scrollForStreamingTurn(scrollEl, anchorEl) {
+function scrollForStreamingTurn(scrollEl, anchorEl, tileElArg = null) {
   if (!scrollEl || !anchorEl) return;
   const TOP_PAD = 12;
   const scrollRect = scrollEl.getBoundingClientRect();
@@ -6605,7 +7590,7 @@ function scrollForStreamingTurn(scrollEl, anchorEl) {
   if (nearBottom || belowTurn) {
     if (target > scrollEl.scrollTop) scrollEl.scrollTop = target;
   }
-  showLatestPill(!isNearBottom(scrollEl));
+  showLatestPill(!isNearBottom(scrollEl), tileElArg || resolveTileEl(scrollEl));
 }
 
 function snapshotActivityScroll(root) {
@@ -6638,25 +7623,34 @@ function restoreActivityScroll(root, snap) {
   });
   root.querySelectorAll(".turn-drawer.thought[data-thought-key]").forEach((el) => {
     const s = thoughts[el.dataset.thoughtKey];
+    const isStreamReasoning = el.classList.contains("stream-reasoning");
     if (!s) {
-      if (el.id === "stream-reasoning") el.scrollTop = el.scrollHeight;
+      if (isStreamReasoning) el.scrollTop = el.scrollHeight;
       return;
     }
-    if (s.atBottom && el.id === "stream-reasoning") el.scrollTop = el.scrollHeight;
+    if (s.atBottom && isStreamReasoning) el.scrollTop = el.scrollHeight;
     else el.scrollTop = s.scrollTop;
   });
-  const liveThought = root.querySelector("#stream-thought-live");
+  const liveThought = root.querySelector(".stream-thought-live");
   if (liveThought && !liveThought.hidden) {
     liveThought.scrollTop = liveThought.scrollHeight;
   }
 }
 
-function updateThreadTimeline(bot, pod, opts = {}) {
-  const scrollEl = $("#thread-scroll");
+function updateTileTimeline(tileEl, bot, pod, opts = {}) {
+  if (!tileEl) return;
+  const scrollEl = tileEl.querySelector(".thread-scroll");
   if (!scrollEl) return;
-  if (isPodLocked(pod)) {
+  if (!bot && (!pod || !isPodLocked(pod))) {
+    scrollEl.innerHTML = emptyState();
+    showLatestPill(false, tileEl);
+    return;
+  }
+  if (pod && isPodLocked(pod)) {
     scrollEl.innerHTML = renderLockedThreadScreen(pod, bot);
-    showLatestPill(false);
+    showLatestPill(false, tileEl);
+    updateTurnNav(tileEl);
+    syncSinglePaneLegacyIds();
     return;
   }
   const nearBottom = isNearBottom(scrollEl);
@@ -6667,73 +7661,304 @@ function updateThreadTimeline(bot, pod, opts = {}) {
   wireInterviews(scrollEl);
   wireSecrets(scrollEl);
   restoreActivityScroll(scrollEl, activitySnap);
+  syncSinglePaneLegacyIds();
   if (opts.scroll === "stream") {
-    const streamEl = scrollEl.querySelector("#msg-stream");
-    if (streamEl) scrollForStreamingTurn(scrollEl, streamEl);
+    const streamEl = scrollEl.querySelector(".msg-stream");
+    if (streamEl) scrollForStreamingTurn(scrollEl, streamEl, tileEl);
     else scrollEl.scrollTop = scrollEl.scrollHeight;
   } else if (opts.scroll === "assistant") {
-    const msgEl = opts.targetMsgSeq != null ? scrollEl.querySelector(`#msg-${opts.targetMsgSeq}`) : null;
-    if (msgEl) scrollForStreamingTurn(scrollEl, msgEl);
+    const msgEl = opts.targetMsgSeq != null ? scrollEl.querySelector(`[data-msg-seq="${opts.targetMsgSeq}"]`) : null;
+    if (msgEl) scrollForStreamingTurn(scrollEl, msgEl, tileEl);
     else scrollEl.scrollTop = scrollEl.scrollHeight;
   } else if (opts.scroll === "bottom") {
-    const streamEl = scrollEl.querySelector("#msg-stream");
+    const streamEl = scrollEl.querySelector(".msg-stream");
     if (streamEl) {
-      // Pinning the top of a streaming reply so it stays readable as it grows.
-      scrollForStreamingTurn(scrollEl, streamEl);
+      scrollForStreamingTurn(scrollEl, streamEl, tileEl);
     } else if (nearBottom) {
       scrollEl.scrollTop = scrollEl.scrollHeight;
     } else {
-      showLatestPill(true);
+      showLatestPill(true, tileEl);
     }
   } else {
     scrollEl.scrollTop = prevScroll;
   }
-  syncLatestPill(scrollEl);
-  scheduleUpdateTurnNav();
+  syncLatestPill(scrollEl, tileEl);
+  scheduleUpdateTurnNav(tileEl);
 }
 
-function renderMain(opts = {}) {
-  const bot = selectedBot();
-  const pod = selectedPod();
-  if (!bot && pod && isPodLocked(pod)) {
-    state.mountedBotId = null;
-    $("#main").innerHTML = `<div class="thread"><div id="thread-banner-slot"></div><div class="thread-stage"><div class="thread-scroll" id="thread-scroll">${renderLockedThreadScreen(pod)}</div></div></div>`;
-    updateThreadBanner(null, pod);
-    renderHeader();
-    applyWorkspaceLayout();
-    return;
+function updateThreadTimeline(bot, pod, opts = {}, tileElArg = null) {
+  const tileEl = tileElArg || (bot ? findTileElForBot(bot.id) : null) || getFocusedTileEl();
+  if (!tileEl) return;
+  updateTileTimeline(tileEl, bot, pod, opts);
+}
+
+function resolveLeafBotAndPod(leaf) {
+  const bot = leaf && leaf.botId ? findBot(leaf.botId) : null;
+  if (bot && !bot.archived) {
+    if (!isTaskBot(bot) || (findParentBot(bot.id) && !findParentBot(bot.id).archived)) {
+      const pod = findPodForBot(bot.id);
+      return { bot, pod };
+    }
   }
-  if (!bot || !pod) {
-    state.mountedBotId = null;
-    $("#main").innerHTML = `<div class="thread"><div id="thread-banner-slot"></div><div class="thread-stage">${emptyState()}</div></div>`;
-    updateThreadBanner(null, null);
-    renderHeader();
-    applyWorkspaceLayout();
-    return;
+  if (leaf && leaf.podId) {
+    const pod = state.pods.find((p) => p.id === leaf.podId) || null;
+    return { bot: null, pod };
   }
-  if (state.mountedBotId !== bot.id) {
-    state.mountedBotId = bot.id;
-    mountThread(bot, pod, opts);
-  } else {
-    updateThreadHead(bot);
-    updateThreadBanner(bot, pod);
-    updateThreadTimeline(bot, pod, opts);
-    const composerSlot = $("#thread-composer-slot");
+  return { bot: null, pod: null };
+}
+
+function computeTileTopologySignature(node) {
+  if (!node) return "empty";
+  if (node.type === "leaf") return `L(${node.id})`;
+  return `S(${node.id}:${node.dir}:${computeTileTopologySignature(node.a)},${computeTileTopologySignature(node.b)})`;
+}
+
+function buildSplitTreeDOM(node, multiTile, leafOptsMap) {
+  if (!node) return null;
+  if (node.type === "leaf") {
+    const tileEl = mountedTileEls.get(node.id) || createTileShellEl(node.id);
+    const leafOpts = (leafOptsMap && leafOptsMap.get(node.id)) || {};
+    reconcileMountedTileEl(tileEl, node, multiTile, leafOpts);
+    return tileEl;
+  }
+  const ratio = clampTileRatio(node.ratio);
+  const splitEl = document.createElement("div");
+  splitEl.className = `chat-tile-split dir-${node.dir}`;
+  splitEl.dataset.splitId = node.id;
+  splitEl.dataset.splitDir = node.dir;
+
+  const branchA = document.createElement("div");
+  branchA.className = "chat-tile-branch branch-a";
+  branchA.style.flex = `${ratio} ${ratio} 0%`;
+  const childA = buildSplitTreeDOM(node.a, multiTile, leafOptsMap);
+  if (childA) branchA.appendChild(childA);
+
+  const resizer = document.createElement("div");
+  resizer.className = `chat-tile-resizer dir-${node.dir}`;
+  resizer.dataset.resizerSplitId = node.id;
+  resizer.setAttribute("role", "separator");
+  resizer.setAttribute("aria-orientation", node.dir === "horizontal" ? "vertical" : "horizontal");
+  resizer.title = "Drag to resize panes (double-click to reset 50/50)";
+
+  const branchB = document.createElement("div");
+  branchB.className = "chat-tile-branch branch-b";
+  branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
+  const childB = buildSplitTreeDOM(node.b, multiTile, leafOptsMap);
+  if (childB) branchB.appendChild(childB);
+
+  splitEl.appendChild(branchA);
+  splitEl.appendChild(resizer);
+  splitEl.appendChild(branchB);
+  return splitEl;
+}
+
+function syncSplitRatiosInPlace(mainEl, node) {
+  if (!node || node.type !== "split" || !mainEl) return;
+  const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(node.id) : node.id;
+  const splitEl = mainEl.querySelector(`.chat-tile-split[data-split-id="${escId}"]`);
+  if (splitEl) {
+    const ratio = clampTileRatio(node.ratio);
+    const branchA = splitEl.children[0];
+    const branchB = splitEl.children[2];
+    if (branchA && branchA.classList.contains("branch-a")) branchA.style.flex = `${ratio} ${ratio} 0%`;
+    if (branchB && branchB.classList.contains("branch-b")) branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
+  }
+  syncSplitRatiosInPlace(mainEl, node.a);
+  syncSplitRatiosInPlace(mainEl, node.b);
+}
+
+function reconcileMountedTileEl(tileEl, leaf, multiTile, opts = {}) {
+  const { bot, pod } = resolveLeafBotAndPod(leaf);
+  const locked = Boolean(pod && isPodLocked(pod));
+  const focused = multiTile ? leaf.id === state.focusedTileId : true;
+  tileEl.classList.toggle("is-single", !multiTile);
+  tileEl.classList.toggle("is-focused", focused);
+  tileEl.dataset.tileId = leaf.id;
+  tileEl.dataset.botId = bot && !locked ? bot.id : "";
+  tileEl.dataset.podId = pod ? pod.id : leaf.podId || "";
+
+  updateTileHeadEl(tileEl, leaf, bot, pod);
+
+  const nextMountKey = locked && pod ? `locked:${pod.id}` : bot ? `bot:${bot.id}` : "empty";
+  const prevMountKey = tileEl.dataset.mountedKey || "";
+  const composerSlot = tileEl.querySelector(".thread-composer-slot");
+
+  if (prevMountKey !== nextMountKey) {
+    tileEl.dataset.mountedKey = nextMountKey;
+    updateTileBanner(tileEl, bot, pod);
+    updateTileTimeline(tileEl, bot, pod, { scroll: opts.scroll ?? "bottom" });
     if (composerSlot) {
-      if (isPodLocked(pod)) {
+      if (!bot || locked) {
         composerSlot.innerHTML = "";
         composerSlot.hidden = true;
       } else {
-        composerSlot.hidden = false;
-        if (!composerSlot.querySelector(".composer")) {
-          mountComposer(bot);
-        } else {
-          const ta = $("#composer-input");
-          if (ta) ta.placeholder = "Message " + botLabel(bot) + "…";
-        }
+        mountComposer(bot, tileEl);
+      }
+    }
+    return;
+  }
+
+  if (opts.skipContentRefresh) return;
+
+  updateTileBanner(tileEl, bot, pod);
+  updateTileTimeline(tileEl, bot, pod, opts);
+  if (composerSlot) {
+    if (!bot || locked) {
+      composerSlot.innerHTML = "";
+      composerSlot.hidden = true;
+    } else {
+      composerSlot.hidden = false;
+      if (!composerSlot.querySelector(".composer")) {
+        mountComposer(bot, tileEl);
+      } else {
+        const ta = composerSlot.querySelector(".composer-input");
+        if (ta) ta.placeholder = "Message " + botLabel(bot) + "…";
       }
     }
   }
+}
+
+function renderMain(opts = {}) {
+  const mainEl = $("#main");
+  if (!mainEl) return;
+
+  state.tileCollapsed = computeChatTilingCollapsed();
+
+  // Synchronize a single-leaf tileRoot when selectedBotId was set before tileRoot.
+  const selBot = selectedBot();
+  const selPod = selectedPod();
+  if (!state.tileRoot && selBot) {
+    const leaf = createTileLeaf(selBot.id, selPod ? selPod.id : "");
+    state.tileRoot = leaf;
+    state.focusedTileId = leaf.id;
+    persistTileLayout();
+  }
+
+  // Prune cached DOM elements for leaves that no longer exist in state.tileRoot
+  // (note: collapsed off-screen leaves keep their state in tileRoot, while dead
+  // leaves are disposed immediately).
+  const allTreeLeafIds = new Set(collectTileLeaves(state.tileRoot).map((l) => l.id));
+  disposeAllMountedTileEls(allTreeLeafIds);
+
+  const visibleLeaves = getVisibleTileLeaves();
+  if (!visibleLeaves.length) {
+    state.mountedBotId = null;
+    mainEl.classList.remove("is-multi-tile");
+    delete mainEl.dataset.topologyKey;
+    if (!selBot && selPod && isPodLocked(selPod)) {
+      mainEl.innerHTML = `<section class="chat-tile is-single is-focused" data-tile-id="locked-placeholder" data-pod-id="${escAttr(selPod.id)}"><div class="thread"><div class="thread-banner-slot" id="thread-banner-slot"></div><div class="thread-stage"><div class="thread-scroll" id="thread-scroll">${renderLockedThreadScreen(selPod)}</div></div></div><div class="chat-tile-drop-overlay" hidden></div></section>`;
+      updateTileBanner(mainEl.querySelector(".chat-tile"), null, selPod);
+    } else {
+      mainEl.innerHTML = `<section class="chat-tile is-single is-focused" data-tile-id="empty-placeholder"><div class="thread"><div class="thread-banner-slot" id="thread-banner-slot"></div><div class="thread-stage">${emptyState()}</div></div><div class="chat-tile-drop-overlay" hidden></div></section>`;
+      updateTileBanner(mainEl.querySelector(".chat-tile"), null, null);
+    }
+    renderHeader();
+    applyWorkspaceLayout();
+    return;
+  }
+
+  const multiTile = visibleLeaves.length > 1;
+  mainEl.classList.toggle("is-multi-tile", multiTile);
+  const renderRootNode = multiTile ? state.tileRoot : visibleLeaves[0];
+  const topoKey = `${multiTile ? "M" : "S"}:${computeTileTopologySignature(renderRootNode)}`;
+  state.mountedBotId = state.selectedBotId || null;
+
+  if (mainEl.dataset.topologyKey === topoKey) {
+    // Same split tree structure: update ratios and tiles in place with zero re-parenting!
+    if (multiTile) syncSplitRatiosInPlace(mainEl, renderRootNode);
+    for (const leaf of visibleLeaves) {
+      const tileEl = getTileElById(leaf.id);
+      if (tileEl) {
+        const leafOpts =
+          opts.onlyTileId && opts.onlyTileId !== leaf.id ? { skipContentRefresh: true } : opts;
+        reconcileMountedTileEl(tileEl, leaf, multiTile, leafOpts);
+      }
+    }
+    updateGlobalAutoLockBannerSlot();
+    syncSinglePaneLegacyIds();
+    renderHeader();
+    syncWorkspacePane();
+    return;
+  }
+
+  // Topology changed (split added, tile closed, or responsive collapse toggled):
+  // snapshot scroll & active focus on preserved tiles so re-parenting never jumps
+  // scrollTop to 0 or drops keyboard focus in an active composer textarea.
+  const scrollSnapshots = new Map();
+  let focusSnapshot = null;
+  if (document.activeElement && mainEl.contains(document.activeElement)) {
+    const ae = document.activeElement;
+    focusSnapshot = {
+      el: ae,
+      start: typeof ae.selectionStart === "number" ? ae.selectionStart : null,
+      end: typeof ae.selectionEnd === "number" ? ae.selectionEnd : null,
+    };
+  }
+  for (const [id, el] of mountedTileEls) {
+    if (!el.isConnected) continue;
+    const sc = el.querySelector(".thread-scroll");
+    if (sc) {
+      scrollSnapshots.set(id, {
+        scrollTop: sc.scrollTop,
+        nearBottom: isNearBottom(sc),
+        activitySnap: snapshotActivityScroll(sc),
+      });
+    }
+  }
+
+  const leafOptsMap = new Map();
+  for (const leaf of visibleLeaves) {
+    const hadSnap = scrollSnapshots.has(leaf.id);
+    leafOptsMap.set(leaf.id, hadSnap ? { skipContentRefresh: true } : { scroll: opts.scroll ?? "bottom" });
+  }
+
+  const treeDOM = buildSplitTreeDOM(renderRootNode, multiTile, leafOptsMap);
+  mainEl.innerHTML = "";
+  if (multiTile) {
+    const globalBanner = document.createElement("div");
+    globalBanner.className = "tiles-global-banner-slot";
+    globalBanner.hidden = true;
+    mainEl.appendChild(globalBanner);
+    const rootWrap = document.createElement("div");
+    rootWrap.className = "chat-tile-root";
+    if (treeDOM) rootWrap.appendChild(treeDOM);
+    mainEl.appendChild(rootWrap);
+  } else if (treeDOM) {
+    mainEl.appendChild(treeDOM);
+  }
+  mainEl.dataset.topologyKey = topoKey;
+
+  // Restore scroll positions and banner slots (since single <-> multi moves
+  // global auto-lock warnings between per-tile banner and global banner).
+  for (const leaf of visibleLeaves) {
+    const tileEl = getTileElById(leaf.id);
+    if (!tileEl) continue;
+    const { bot, pod } = resolveLeafBotAndPod(leaf);
+    updateTileBanner(tileEl, bot, pod);
+    const snap = scrollSnapshots.get(leaf.id);
+    const sc = tileEl.querySelector(".thread-scroll");
+    if (snap && sc) {
+      if (snap.nearBottom) sc.scrollTop = sc.scrollHeight;
+      else sc.scrollTop = snap.scrollTop;
+      restoreActivityScroll(sc, snap.activitySnap);
+      syncLatestPill(sc, tileEl);
+      scheduleUpdateTurnNav(tileEl);
+    }
+  }
+
+  updateGlobalAutoLockBannerSlot();
+  syncSinglePaneLegacyIds();
+  if (focusSnapshot && focusSnapshot.el && focusSnapshot.el.isConnected) {
+    try {
+      focusSnapshot.el.focus({ preventScroll: true });
+      if (focusSnapshot.start !== null && focusSnapshot.end !== null && typeof focusSnapshot.el.setSelectionRange === "function") {
+        focusSnapshot.el.setSelectionRange(focusSnapshot.start, focusSnapshot.end);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  renderHeader();
   syncWorkspacePane();
 }
 
@@ -6743,9 +7968,10 @@ function renderAll() {
   renderMain({ scroll: "bottom" });
 }
 
-function syncComposerMobileState() {
-  const composer = $("#thread-composer-slot .composer");
-  const ta = $("#composer-input");
+function syncComposerMobileState(taOrTileEl = null) {
+  const tileEl = resolveTileEl(taOrTileEl);
+  const composer = tileEl ? tileEl.querySelector(".thread-composer-slot .composer") : null;
+  const ta = composer ? composer.querySelector(".composer-input") : null;
   if (!composer || !ta) return;
   const botId = composer.dataset.botId || state.selectedBotId || "";
   const hasAtts = Boolean(botId && getAttachments(botId).length > 0);
@@ -6757,15 +7983,16 @@ function syncComposerMobileState() {
 
 function autosize(ta) {
   if (!ta) return;
+  const isComposerTa = ta.classList && ta.classList.contains("composer-input");
   if (!ta.value) {
     ta.style.height = "";
-    if (ta.id === "composer-input") syncComposerMobileState();
+    if (isComposerTa) syncComposerMobileState(ta);
     return;
   }
   ta.style.height = "auto";
   const maxH = window.innerWidth <= 640 ? Math.min(132, Math.max(72, Math.round(window.innerHeight * 0.28))) : 200;
   ta.style.height = Math.min(ta.scrollHeight, maxH) + "px";
-  if (ta.id === "composer-input") syncComposerMobileState();
+  if (isComposerTa) syncComposerMobileState(ta);
 }
 
 // ---------------------------------------------------------------------------
@@ -6812,37 +8039,36 @@ function voiceMicTitle() {
 }
 
 function renderComposer(bot) {
-  const draft = state.composerDrafts.get(bot.id) || "";
   const atts = getAttachments(bot.id);
   const sttOn = sttEnabled();
   const settingsActive = composerSettingsActive(bot);
   const micTitle = voiceMicTitle();
-  const micBtn = `<button type="button" class="btn voice-btn ${sttOn ? "" : "stt-disabled"}" id="voice-mic-btn" data-action="voice-toggle" aria-label="${escAttr(micTitle)}" title="${escAttr(micTitle)}">🎙</button>`;
+  const micBtn = `<button type="button" class="btn voice-btn ${sttOn ? "" : "stt-disabled"}" data-action="voice-toggle" aria-label="${escAttr(micTitle)}" title="${escAttr(micTitle)}">🎙</button>`;
   return `
     <div class="composer" data-bot-id="${escAttr(bot.id)}">
-      <input type="file" id="composer-file" accept="image/*" hidden />
-      <input type="file" id="composer-generic-file" multiple hidden />
-      <div id="voice-bar-slot" class="voice-bar-slot"></div>
-      <div id="composer-attachments" class="composer-attachments" ${atts.length ? "" : "hidden"}>${renderAttachmentChips(atts)}</div>
+      <input type="file" class="composer-file" accept="image/*" hidden />
+      <input type="file" class="composer-generic-file" multiple hidden />
+      <div class="voice-bar-slot"></div>
+      <div class="composer-attachments" ${atts.length ? "" : "hidden"}>${renderAttachmentChips(atts)}</div>
       <div class="composer-inner">
         <div class="composer-menu-wrap">
-          <button type="button" class="btn composer-icon-btn" id="composer-plus-btn" data-action="toggle-attach-menu" aria-label="Add attachment" title="Draw, attach image, or upload file" aria-expanded="false">+</button>
-          <div class="composer-popover left" id="composer-attach-menu" hidden>
+          <button type="button" class="btn composer-icon-btn composer-plus-btn" data-action="toggle-attach-menu" aria-label="Add attachment" title="Draw, attach image, or upload file" aria-expanded="false">+</button>
+          <div class="composer-popover left composer-attach-menu" hidden>
             <button type="button" class="composer-menu-item" data-action="open-draw"><span class="mi-icon">✏️</span><span>Draw</span></button>
             <button type="button" class="composer-menu-item" data-action="open-image-picker"><span class="mi-icon">🖼</span><span>Add Image</span></button>
             <button type="button" class="composer-menu-item" data-action="open-file-picker"><span class="mi-icon">📎</span><span>Add File</span></button>
           </div>
         </div>
         <div class="composer-input-wrap">
-          <textarea id="composer-input" rows="1" enterkeyhint="send" placeholder="Message ${esc(botLabel(bot))}…"></textarea>
-          <div class="slash-autocomplete" id="slash-autocomplete" role="listbox" aria-label="Slash commands" hidden></div>
+          <textarea class="composer-input" rows="1" enterkeyhint="send" placeholder="Message ${esc(botLabel(bot))}…"></textarea>
+          <div class="slash-autocomplete" role="listbox" aria-label="Slash commands" hidden></div>
         </div>
         <div class="composer-menu-wrap">
-          <button type="button" class="btn composer-icon-btn composer-settings-btn ${settingsActive ? "has-active" : ""}" id="composer-settings-btn" data-action="toggle-input-settings" aria-label="Input settings" title="Input settings" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4h4M10 4h4M2 8h1M11 8h3M2 12h7M13 12h1"/><circle cx="8" cy="4" r="1.7"/><circle cx="10" cy="8" r="1.7"/><circle cx="11" cy="12" r="1.7"/></svg></button>
-          <div class="composer-popover right" id="composer-settings-menu" hidden>${renderComposerSettingsMenu(bot)}</div>
+          <button type="button" class="btn composer-icon-btn composer-settings-btn ${settingsActive ? "has-active" : ""}" data-action="toggle-input-settings" aria-label="Input settings" title="Input settings" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4h4M10 4h4M2 8h1M11 8h3M2 12h7M13 12h1"/><circle cx="8" cy="4" r="1.7"/><circle cx="10" cy="8" r="1.7"/><circle cx="11" cy="12" r="1.7"/></svg></button>
+          <div class="composer-popover right composer-settings-menu" hidden>${renderComposerSettingsMenu(bot)}</div>
         </div>
         ${micBtn}
-        <button class="btn primary" id="send-btn" title="Enter or Ctrl+Enter to send · Shift+Enter for newline">Send</button>
+        <button class="btn primary composer-send-btn" title="Enter or Ctrl+Enter to send · Shift+Enter for newline">Send</button>
       </div>
     </div>`;
 }
@@ -6850,39 +8076,31 @@ function renderComposer(bot) {
 function closeComposerMenus(opts = {}) {
   let wasOpen = false;
   const active = document.activeElement;
-  for (const menuId of ["composer-attach-menu", "composer-settings-menu"]) {
-    const menu = $("#" + menuId);
-    if (menu) {
+  for (const menuCls of [".composer-attach-menu", ".composer-settings-menu"]) {
+    $$(`#main ${menuCls}`).forEach((menu) => {
       if (!menu.hidden) wasOpen = true;
       if (active && menu.contains(active) && typeof active.blur === "function") active.blur();
       menu.hidden = true;
-    }
+    });
   }
-  for (const btnId of ["composer-plus-btn", "composer-settings-btn"]) {
-    const btn = $("#" + btnId);
-    if (btn) {
-      if (active === btn && typeof btn.blur === "function") btn.blur();
+  for (const btnCls of [".composer-plus-btn", ".composer-settings-btn"]) {
+    $$(`#main ${btnCls}`).forEach((btn) => {
+      if (active === btn && typeof btn.blur === "function") active.blur();
       btn.setAttribute("aria-expanded", "false");
       btn.classList.remove("menu-open");
-    }
+    });
   }
   if (wasOpen) popMobileBackLayer("composer-menu", Boolean(opts.fromPopstate));
 }
 
-function toggleComposerMenu(menuId, btnId) {
-  const menu = $("#" + menuId);
-  const btn = $("#" + btnId);
+function toggleComposerMenu(menuCls, btnCls, triggerEl = null) {
+  const tileEl = resolveTileEl(triggerEl);
+  if (!tileEl) return;
+  const menu = tileEl.querySelector("." + menuCls);
+  const btn = tileEl.querySelector("." + btnCls);
   if (!menu) return;
-  const otherMenuId = menuId === "composer-attach-menu" ? "composer-settings-menu" : "composer-attach-menu";
-  const otherBtnId = menuId === "composer-attach-menu" ? "composer-settings-btn" : "composer-plus-btn";
-  const otherMenu = $("#" + otherMenuId);
-  if (otherMenu) otherMenu.hidden = true;
-  const otherBtn = $("#" + otherBtnId);
-  if (otherBtn) {
-    otherBtn.setAttribute("aria-expanded", "false");
-    otherBtn.classList.remove("menu-open");
-  }
   const willOpen = menu.hidden;
+  closeComposerMenus();
   menu.hidden = !willOpen;
   if (btn) {
     btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
@@ -6894,46 +8112,49 @@ function toggleComposerMenu(menuId, btnId) {
   }
 }
 
-function mountComposer(bot) {
-  const slot = $("#thread-composer-slot");
+function mountComposer(bot, tileElArg = null) {
+  const tileEl = tileElArg || findTileElForBot(bot.id) || getFocusedTileEl();
+  const slot = tileEl ? tileEl.querySelector(".thread-composer-slot") : null;
   if (!slot) return;
   const pod = findPodForBot(bot.id);
   if (isPodLocked(pod)) {
-    // No composer while the encrypted Pod is locked: hide it entirely so no
-    // prompt can be typed and no draft survives in the DOM.
     slot.innerHTML = "";
     slot.hidden = true;
     return;
   }
   slot.hidden = false;
   slot.innerHTML = renderComposer(bot);
+  syncSinglePaneLegacyIds();
   hideSlashAutocomplete();
-  const ta = $("#composer-input");
+  const ta = slot.querySelector(".composer-input");
   if (ta) {
     ta.value = state.composerDrafts.get(bot.id) || "";
     autosize(ta);
   }
-  wireComposer(bot);
+  wireComposer(bot, tileEl);
 }
 
 function updateComposerAttachments(bot) {
-  const host = $("#composer-attachments");
+  if (!bot) return;
+  const tileEl = findTileElForBot(bot.id);
+  const host = tileEl ? tileEl.querySelector(".composer-attachments") : null;
   if (!host) return;
   const atts = getAttachments(bot.id);
   host.innerHTML = renderAttachmentChips(atts);
   host.hidden = atts.length === 0;
-  syncComposerMobileState();
+  syncComposerMobileState(tileEl);
 }
 
-function wireComposer(bot) {
-  const composer = $("#thread-composer-slot .composer");
+function wireComposer(bot, tileElArg = null) {
+  const tileEl = tileElArg || findTileElForBot(bot.id) || getFocusedTileEl();
+  const composer = tileEl ? tileEl.querySelector(".thread-composer-slot .composer") : null;
   if (!composer) return;
-  const ta = $("#composer-input");
-  const fileInput = $("#composer-file");
-  const sendBtn = $("#send-btn");
+  const ta = composer.querySelector(".composer-input");
+  const fileInput = composer.querySelector(".composer-file");
+  const sendBtn = composer.querySelector(".composer-send-btn");
   if (ta) {
     ta.addEventListener("keydown", (e) => {
-      if (handleSlashAutocompleteKeydown(e, ta, bot.id)) return;
+      if (handleSlashAutocompleteKeydown(e, ta, bot.id, tileEl)) return;
       if (e.key === "Escape" && voice.state !== "recording") {
         e.preventDefault();
         e.stopPropagation();
@@ -6943,48 +8164,46 @@ function wireComposer(bot) {
       }
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
-        submitComposer();
+        void submitComposer(tileEl);
       }
     });
     ta.addEventListener("input", (e) => {
       autosize(ta);
       state.composerDrafts.set(bot.id, ta.value);
       persistComposerDrafts();
-      if (!(e && e.isComposing)) updateSlashAutocomplete(ta);
+      if (!(e && e.isComposing)) updateSlashAutocomplete(ta, tileEl);
     });
-    ta.addEventListener("compositionend", () => updateSlashAutocomplete(ta));
+    ta.addEventListener("compositionend", () => updateSlashAutocomplete(ta, tileEl));
     ta.addEventListener("focus", () => {
       closeComposerMenus();
-      syncComposerMobileState();
+      syncComposerMobileState(tileEl);
       requestAnimationFrame(() => autosize(ta));
-      updateSlashAutocomplete(ta);
+      updateSlashAutocomplete(ta, tileEl);
     });
     ta.addEventListener("blur", () => {
-      hideSlashAutocomplete();
-      syncComposerMobileState();
+      hideSlashAutocomplete(tileEl);
+      syncComposerMobileState(tileEl);
       requestAnimationFrame(() => autosize(ta));
     });
     ta.addEventListener("paste", (e) => handleComposerPaste(e, bot));
   }
-  const slashPop = $("#slash-autocomplete");
+  const slashPop = composer.querySelector(".slash-autocomplete");
   if (slashPop) {
     slashPop.addEventListener("pointerdown", (e) => {
       const item = e.target.closest("[data-slash-name]");
       if (!item) return;
-      // Keep the composer focused so a tap on an item does not blur (and hide)
-      // the popup before the selection can be applied.
       e.preventDefault();
-      completeSlashCommand(item.dataset.slashName, ta, bot.id);
+      completeSlashCommand(item.dataset.slashName, ta, bot.id, tileEl);
     });
   }
-  if (sendBtn) sendBtn.addEventListener("click", submitComposer);
+  if (sendBtn) sendBtn.addEventListener("click", () => void submitComposer(tileEl));
   if (fileInput)
     fileInput.addEventListener("change", () => {
       const f = fileInput.files && fileInput.files[0];
       if (f) attachFile(bot, f);
       fileInput.value = "";
     });
-  const genericFileInput = $("#composer-generic-file");
+  const genericFileInput = composer.querySelector(".composer-generic-file");
   if (genericFileInput) {
     genericFileInput.addEventListener("change", () => {
       const files = [...(genericFileInput.files || [])];
@@ -6993,15 +8212,15 @@ function wireComposer(bot) {
     });
   }
   composer.addEventListener("dragover", (e) => {
-    if (hasWsPathDrag(e)) return; // yield to the #main workspace-reference drop logic
+    if (hasWsPathDrag(e) || hasChatTileBotDrag(e)) return;
     e.preventDefault();
     composer.classList.add("drag-over");
   });
   composer.addEventListener("dragleave", (e) => {
-    if (!hasWsPathDrag(e)) composer.classList.remove("drag-over");
+    if (!hasWsPathDrag(e) && !hasChatTileBotDrag(e)) composer.classList.remove("drag-over");
   });
   composer.addEventListener("drop", (e) => {
-    if (hasWsPathDrag(e)) return; // yield to the #main workspace-reference drop logic
+    if (hasWsPathDrag(e) || hasChatTileBotDrag(e)) return;
     e.preventDefault();
     composer.classList.remove("drag-over");
     const dropped = [...(e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files : [])];
@@ -7046,7 +8265,7 @@ async function attachFile(bot, file) {
     toast("Please choose an image", "error");
     return;
   }
-  const pod = selectedPod();
+  const pod = (bot && findPodForBot(bot.id)) || selectedPod();
   if (!pod) {
     toast("No Pod context available", "error");
     return;
@@ -7123,7 +8342,7 @@ async function attachGenericFiles(bot, files) {
     };
     const atts = getAttachments(bot.id);
     atts.push(chip);
-    if (selectedBot() && selectedBot().id === bot.id) updateComposerAttachments(bot);
+    if (findTileElForBot(bot.id)) updateComposerAttachments(bot);
 
     let lastRender = 0;
     try {
@@ -7136,7 +8355,7 @@ async function attachGenericFiles(bot, files) {
         xhr.upload.onprogress = (ev) => {
           chip.pct = ev.lengthComputable ? Math.round((ev.loaded / Math.max(1, ev.total)) * 100) : -1;
           const now = Date.now();
-          if (now - lastRender > 90 && selectedBot() && selectedBot().id === bot.id) {
+          if (now - lastRender > 90 && findTileElForBot(bot.id)) {
             lastRender = now;
             updateComposerAttachments(bot);
           }
@@ -7160,13 +8379,13 @@ async function attachGenericFiles(bot, files) {
       chip.pct = 100;
       chip.xhr = null;
       okCount++;
-      if (selectedBot() && selectedBot().id === bot.id) updateComposerAttachments(bot);
+      if (findTileElForBot(bot.id)) updateComposerAttachments(bot);
     } catch (err) {
       chip.xhr = null;
       const cur = getAttachments(bot.id);
       const idx = cur.indexOf(chip);
       if (idx >= 0) cur.splice(idx, 1);
-      if (selectedBot() && selectedBot().id === bot.id) updateComposerAttachments(bot);
+      if (findTileElForBot(bot.id)) updateComposerAttachments(bot);
       if (!err || err.message !== "__aborted__") {
         toast(`Failed to upload ${name}: ${(err && err.message) || err}`, "error");
       }
@@ -7317,7 +8536,7 @@ async function runInterviewCommand(args, ctx) {
 
 // --- Composer slash-command autocomplete popup ------------------------------
 
-const slashAC = { open: false, items: [], active: 0 };
+const slashAC = { open: false, items: [], active: 0, tileEl: null };
 
 function renderSlashAutocomplete(items, active) {
   return items
@@ -7331,29 +8550,39 @@ function renderSlashAutocomplete(items, active) {
     .join("");
 }
 
-function updateSlashAutocomplete(ta) {
-  const pop = $("#slash-autocomplete");
+function updateSlashAutocomplete(ta, tileElArg = null) {
+  const tileEl = tileElArg || resolveTileEl(ta);
+  const pop = tileEl ? tileEl.querySelector(".slash-autocomplete") : null;
   if (!pop) return;
   const items = slashCommandCandidates(ta.value);
   if (!items.length) {
-    hideSlashAutocomplete();
+    hideSlashAutocomplete(tileEl);
     return;
+  }
+  if (slashAC.tileEl && slashAC.tileEl !== tileEl) {
+    hideSlashAutocomplete(slashAC.tileEl);
   }
   if (slashAC.active >= items.length) slashAC.active = 0;
   slashAC.open = true;
   slashAC.items = items;
+  slashAC.tileEl = tileEl;
   pop.innerHTML = renderSlashAutocomplete(items, slashAC.active);
   pop.hidden = false;
 }
 
-function hideSlashAutocomplete() {
-  slashAC.open = false;
-  slashAC.items = [];
-  slashAC.active = 0;
-  const pop = $("#slash-autocomplete");
-  if (pop) {
-    pop.hidden = true;
-    pop.innerHTML = "";
+function hideSlashAutocomplete(tileElArg = null) {
+  if (!tileElArg || slashAC.tileEl === tileElArg) {
+    slashAC.open = false;
+    slashAC.items = [];
+    slashAC.active = 0;
+    slashAC.tileEl = null;
+  }
+  const pops = tileElArg ? [tileElArg.querySelector(".slash-autocomplete")] : $$("#main .slash-autocomplete");
+  for (const pop of pops) {
+    if (pop) {
+      pop.hidden = true;
+      pop.innerHTML = "";
+    }
   }
 }
 
@@ -7361,7 +8590,8 @@ function moveSlashSelection(delta) {
   if (!slashAC.open || !slashAC.items.length) return;
   const n = slashAC.items.length;
   slashAC.active = (slashAC.active + delta + n) % n;
-  const pop = $("#slash-autocomplete");
+  const tileEl = slashAC.tileEl || getFocusedTileEl();
+  const pop = tileEl ? tileEl.querySelector(".slash-autocomplete") : null;
   if (pop) {
     pop.innerHTML = renderSlashAutocomplete(slashAC.items, slashAC.active);
     const activeEl = pop.querySelector(".slash-cmd-item.active");
@@ -7371,10 +8601,10 @@ function moveSlashSelection(delta) {
   }
 }
 
-function completeSlashCommand(name, ta, botId) {
-  if (!name) return;
+function completeSlashCommand(name, ta, botId, tileElArg = null) {
+  if (!name || !ta) return;
   ta.value = "/" + name + " ";
-  hideSlashAutocomplete();
+  hideSlashAutocomplete(tileElArg);
   state.composerDrafts.set(botId, ta.value);
   persistComposerDrafts();
   autosize(ta);
@@ -7386,12 +8616,14 @@ function completeSlashCommand(name, ta, botId) {
   }
 }
 
-function handleSlashAutocompleteKeydown(e, ta, botId) {
+function handleSlashAutocompleteKeydown(e, ta, botId, tileElArg = null) {
   if (e.isComposing) return false;
   if (!slashAC.open) return false;
+  const tileEl = tileElArg || resolveTileEl(ta);
+  if (slashAC.tileEl && tileEl && slashAC.tileEl !== tileEl) return false;
   const items = slashCommandCandidates(ta.value);
   if (!items.length) {
-    hideSlashAutocomplete();
+    hideSlashAutocomplete(tileEl);
     return false;
   }
   switch (e.key) {
@@ -7405,7 +8637,7 @@ function handleSlashAutocompleteKeydown(e, ta, botId) {
       return true;
     case "Tab": {
       e.preventDefault();
-      completeSlashCommand((items[slashAC.active] || items[0]).name, ta, botId);
+      completeSlashCommand((items[slashAC.active] || items[0]).name, ta, botId, tileEl);
       return true;
     }
     case "Enter": {
@@ -7413,26 +8645,26 @@ function handleSlashAutocompleteKeydown(e, ta, botId) {
       e.preventDefault();
       const parsed = parseSlashCommand(ta.value);
       if (parsed && parsed.args === "") {
-        // Exact "/task" or "/interview" -> execute directly.
-        submitComposer();
+        void submitComposer(tileEl);
       } else {
-        completeSlashCommand((items[slashAC.active] || items[0]).name, ta, botId);
+        completeSlashCommand((items[slashAC.active] || items[0]).name, ta, botId, tileEl);
       }
       return true;
     }
     case "Escape":
       e.preventDefault();
-      hideSlashAutocomplete();
+      hideSlashAutocomplete(tileEl);
       return true;
     default:
       return false;
   }
 }
 
-function startInterview() {
-  const bot = selectedBot();
+function startInterview(triggerEl = null) {
+  const tileEl = resolveTileEl(triggerEl);
+  const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
   if (!bot) return;
-  const ta = $("#composer-input");
+  const ta = (tileEl && tileEl.querySelector(".composer-input")) || findComposerInputForBot(bot.id);
   if (!ta) return;
   const text = (ta.value || "").trim();
   if (text) {
@@ -7461,11 +8693,12 @@ async function postMessage(botId, content) {
   }
 }
 
-async function submitComposer() {
-  const bot = selectedBot();
-  const pod = selectedPod();
+async function submitComposer(tileElArg = null) {
+  const tileEl = resolveTileEl(tileElArg);
+  const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
+  const pod = (bot && findPodForBot(bot.id)) || (tileEl && podForTileEl(tileEl)) || selectedPod();
   if (!bot) return;
-  const ta = $("#composer-input");
+  const ta = (tileEl && tileEl.querySelector(".composer-input")) || findComposerInputForBot(bot.id);
   if (!ta) return;
   const wasFocused = document.activeElement === ta;
   const rawText = ta.value;
@@ -7477,14 +8710,14 @@ async function submitComposer() {
     return;
   }
   if (pod && isPodLocked(pod)) {
-    openUnlockPodModal(pod.id, () => submitComposer());
+    openUnlockPodModal(pod.id, () => submitComposer(tileEl));
     return;
   }
 
   let text = rawText;
   const slash = parseSlashCommand(rawText);
   if (slash && typeof slash.cmd.run === "function") {
-    const res = await slash.cmd.run(slash.args, { bot, pod, ta, rawText });
+    const res = await slash.cmd.run(slash.args, { bot, pod, ta, rawText, tileEl });
     if (!res || res.handled) return;
     if (res.text != null) text = res.text;
   }
@@ -7509,7 +8742,7 @@ async function submitComposer() {
   const content = blocks.join("\n\n");
 
   ta.value = "";
-  hideSlashAutocomplete();
+  hideSlashAutocomplete(tileEl);
   autosize(ta);
   state.composerDrafts.delete(bot.id);
   persistComposerDrafts();
@@ -7518,10 +8751,6 @@ async function submitComposer() {
   markBotRead(bot.id);
   unlockTtsAudioContext();
 
-  // Optimistic "thinking" so the header/timeline flash immediately on Send,
-  // without waiting for a server round-trip. Keeping prev.seq with optimistic:true
-  // prevents an older /api/pods snapshot from clobbering it while any new turn
-  // event (seq > prev.seq) supersedes it immediately.
   const prevBotState = state.botStates.get(bot.id);
   state.botStates.set(bot.id, {
     state: "thinking",
@@ -7531,20 +8760,19 @@ async function submitComposer() {
   });
   renderSidebar();
   updateThreadHead(bot);
-  updateThreadBanner(bot, pod);
-  updateThreadTimeline(bot, pod, { scroll: "bottom" });
+  updateThreadBanner(bot, pod, tileEl);
+  updateThreadTimeline(bot, pod, { scroll: "bottom" }, tileEl);
 
   try {
     await postMessage(bot.id, content);
     if (ta && wasFocused) ta.focus();
   } catch (err) {
-    // Restore on failure so the user never loses their draft.
     if (prevBotState) state.botStates.set(bot.id, prevBotState);
     else state.botStates.delete(bot.id);
     renderSidebar();
     updateThreadHead(bot);
-    updateThreadBanner(bot, pod);
-    updateThreadTimeline(bot, pod, { scroll: "bottom" });
+    updateThreadBanner(bot, pod, tileEl);
+    updateThreadTimeline(bot, pod, { scroll: "bottom" }, tileEl);
     ta.value = rawText;
     state.composerDrafts.set(bot.id, rawText);
     persistComposerDrafts();
@@ -7554,8 +8782,8 @@ async function submitComposer() {
       pod.locked = true;
       if (pod.vm_status) pod.vm_status.locked = true;
       renderSidebar();
-      updateThreadBanner(bot, pod);
-      openUnlockPodModal(pod.id, () => submitComposer());
+      updateThreadBanner(bot, pod, tileEl);
+      openUnlockPodModal(pod.id, () => submitComposer(tileEl));
     }
   }
 }
@@ -7791,7 +9019,7 @@ function setupMicHoldToTalk() {
   if (!appEl) return;
 
   appEl.addEventListener("contextmenu", (e) => {
-    if (e.target && typeof e.target.closest === "function" && e.target.closest("#voice-mic-btn")) {
+    if (e.target && typeof e.target.closest === "function" && e.target.closest(".voice-btn")) {
       e.preventDefault();
     }
   });
@@ -7799,11 +9027,13 @@ function setupMicHoldToTalk() {
   appEl.addEventListener("touchstart", (e) => {
     if (!pushToTalkEnabled() || !sttEnabled()) return;
     if (e.touches.length !== 1) return;
-    const btn = e.target && typeof e.target.closest === "function" ? e.target.closest("#voice-mic-btn") : null;
+    const btn = e.target && typeof e.target.closest === "function" ? e.target.closest(".voice-btn") : null;
     if (!btn || btn.disabled) return;
     if (voice.state !== "idle") return;
-    const bot = selectedBot();
-    const pod = selectedPod();
+    const tileEl = resolveTileEl(btn);
+    if (tileEl && tileEl.dataset.tileId) focusTile(tileEl.dataset.tileId);
+    const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
+    const pod = (bot && findPodForBot(bot.id)) || selectedPod();
     if (!bot || !pod || isPodLocked(pod)) return;
     e.preventDefault();
     closeComposerMenus();
@@ -7816,8 +9046,7 @@ function setupMicHoldToTalk() {
     if (!pttMicHeld) return;
     pttMicHeld = false;
     suppressMicClickUntil = Date.now() + 450;
-    const btn = $("#voice-mic-btn");
-    if (btn) btn.classList.remove("ptt-holding");
+    $$("#main .voice-btn").forEach((btn) => btn.classList.remove("ptt-holding"));
     if (voice.ptt && voice.pttSource === "mic" && (voice.state === "recording" || voice.state === "requesting")) {
       finishVoice(true);
     }
@@ -7951,7 +9180,7 @@ function renderVoiceBar() {
     return `
       <div class="voice-bar-card recording">
         <span class="voice-rec-dot"></span>
-        <span class="voice-elapsed" id="voice-elapsed">0:00</span>
+        <span class="voice-elapsed">0:00</span>
         ${pttHint}
         <div class="voice-meter">${bars}</div>
         <button type="button" class="btn ghost small" data-action="voice-cancel">Cancel</button>
@@ -7967,25 +9196,54 @@ function renderVoiceBar() {
   return "";
 }
 
+function findInterviewHostEl(interviewId) {
+  if (!interviewId) return null;
+  const byId = document.getElementById("interview-" + interviewId);
+  if (byId) return byId;
+  const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(interviewId)) : String(interviewId);
+  return document.querySelector(`[data-interview-host="${escId}"]`);
+}
+
+function activeVoiceTileEl() {
+  if (voice.target && voice.target.interviewId) {
+    const host = findInterviewHostEl(voice.target.interviewId);
+    const tile = host && typeof host.closest === "function" ? host.closest(".chat-tile") : null;
+    if (tile) return tile;
+  }
+  if (voice.target && voice.target.botId) {
+    const t = findTileElForBot(voice.target.botId);
+    if (t) return t;
+  }
+  return getFocusedTileEl();
+}
+
 function updateVoiceMicButton() {
-  const btn = $("#voice-mic-btn");
-  if (!btn) return;
   const on = sttEnabled();
-  btn.classList.toggle("stt-disabled", !on);
-  btn.classList.toggle("recording", voice.state === "recording");
-  btn.classList.toggle("transcribing", voice.state === "transcribing");
-  btn.classList.toggle("requesting", voice.state === "requesting");
-  btn.classList.toggle("ptt-holding", pttMicHeld);
-  btn.disabled = voice.state === "transcribing" || (voice.state === "requesting" && !pttMicHeld);
-  btn.textContent = voice.state === "recording" ? "⏹" : "🎙";
+  const activeTile = voice.state !== "idle" ? activeVoiceTileEl() : null;
   const title = voiceMicTitle();
-  btn.title = title;
-  btn.setAttribute("aria-label", title);
+  $$("#main .chat-tile").forEach((tileEl) => {
+    const btn = tileEl.querySelector(".voice-btn");
+    if (!btn) return;
+    const isTarget = Boolean(activeTile && tileEl === activeTile);
+    btn.classList.toggle("stt-disabled", !on);
+    btn.classList.toggle("recording", isTarget && voice.state === "recording");
+    btn.classList.toggle("transcribing", isTarget && voice.state === "transcribing");
+    btn.classList.toggle("requesting", isTarget && voice.state === "requesting");
+    btn.classList.toggle("ptt-holding", isTarget && pttMicHeld);
+    btn.disabled = voice.state === "transcribing" || (voice.state === "requesting" && !pttMicHeld);
+    btn.textContent = isTarget && voice.state === "recording" ? "⏹" : "🎙";
+    btn.title = title;
+    btn.setAttribute("aria-label", title);
+  });
 }
 
 function renderVoiceUI() {
-  const slot = $("#voice-bar-slot");
-  if (slot) slot.innerHTML = renderVoiceBar();
+  const activeTile = voice.state !== "idle" ? activeVoiceTileEl() : null;
+  $$("#main .chat-tile").forEach((tileEl) => {
+    const slot = tileEl.querySelector(".voice-bar-slot");
+    if (!slot) return;
+    slot.innerHTML = activeTile && tileEl === activeTile ? renderVoiceBar() : "";
+  });
   updateVoiceMicButton();
 }
 
@@ -8018,9 +9276,10 @@ function toggleVoice(target) {
     return;
   }
   if (voice.state === "transcribing" || voice.state === "requesting") return;
-  const bot = selectedBot();
+  const ivHit = target && target.interviewId ? findPromptAndBot(target.interviewId) : null;
+  const bot = (target && target.botId && findBot(target.botId)) || (ivHit && ivHit.bot) || selectedBot();
   if (!bot) return;
-  startVoice(target || { kind: "composer", botId: bot.id });
+  startVoice(target ? { ...target, botId: target.botId || bot.id } : { kind: "composer", botId: bot.id });
 }
 
 async function startVoice(target, opts = {}) {
@@ -8204,7 +9463,9 @@ async function finishVoice(transcribe) {
     finalText = [voice.committedText, voice.partialText].filter(Boolean).join(" ").trim();
     applyLiveVoiceText(finalText || "");
     if (!finalText) toast("No speech detected");
-    else if (voiceAutoSend() && target && target.kind === "composer") submitComposer();
+    else if (voiceAutoSend() && target && target.kind === "composer") {
+      void submitComposer(target.botId ? findTileElForBot(target.botId) : null);
+    }
     voiceReset();
   } else {
     // No PCM captured (Web Audio unavailable): use the MediaRecorder blob.
@@ -8222,13 +9483,32 @@ async function finishVoice(transcribe) {
 
 function setupVoiceAnchor(target) {
   const kind = (target && target.kind) || "composer";
+  const ivHit = target && target.interviewId ? findPromptAndBot(target.interviewId) : null;
+  const targetBotId =
+    (target && target.botId) ||
+    (ivHit && ivHit.bot && ivHit.bot.id) ||
+    (selectedBot() && selectedBot().id) ||
+    "";
+  if (target && !target.botId && targetBotId) {
+    target.botId = targetBotId;
+  }
   let findInput;
   if (kind === "interview-other") {
-    findInput = () => document.querySelector(`[data-other-input="${target.qid}"]`);
+    const interviewId = (target && target.interviewId) || "";
+    const rawQid = String((target && target.qid) || "");
+    const escQid = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(rawQid) : rawQid;
+    findInput = () => {
+      const host = findInterviewHostEl(interviewId);
+      return host ? host.querySelector(`[data-other-input="${escQid}"]`) : null;
+    };
   } else if (kind === "interview-notes") {
-    findInput = () => document.querySelector("[data-notes-input]");
+    const interviewId = (target && target.interviewId) || "";
+    findInput = () => {
+      const host = findInterviewHostEl(interviewId);
+      return host ? host.querySelector("[data-notes-input]") : null;
+    };
   } else {
-    findInput = () => $("#composer-input");
+    findInput = () => findComposerInputForBot(targetBotId);
   }
   const input = findInput();
   const start = input ? (input.selectionStart ?? input.value.length) : 0;
@@ -8240,7 +9520,8 @@ function setupVoiceAnchor(target) {
     start,
     end,
     needsSpace: start > 0 && !/\s$/.test(before),
-    botId: (target && target.botId) || (selectedBot() && selectedBot().id),
+    botId: targetBotId,
+    interviewId: (target && target.interviewId) || "",
   };
 }
 
@@ -8415,8 +9696,10 @@ async function transcribeBlob(blob, ext) {
 
 function startVoiceTimer() {
   const update = () => {
-    const el = $("#voice-elapsed");
-    if (el) el.textContent = fmtVoiceElapsed(Date.now() - voice.startedAt);
+    const str = fmtVoiceElapsed(Date.now() - voice.startedAt);
+    $$("#main .voice-elapsed").forEach((el) => {
+      el.textContent = str;
+    });
   };
   update();
   voice.timerId = setInterval(update, 250);
@@ -8452,7 +9735,9 @@ function insertAtCursor(input, text) {
 }
 
 function insertIntoInterviewOther(text, interviewId, qid) {
-  const input = document.querySelector(`[data-other-input="${qid}"]`);
+  const host = findInterviewHostEl(interviewId);
+  const escQid = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(qid || "")) : String(qid || "");
+  const input = host ? host.querySelector(`[data-other-input="${escQid}"]`) : null;
   if (!input) return;
   const cur = input.value;
   const insert = cur && !/\s$/.test(cur) ? " " + text : text;
@@ -8463,7 +9748,8 @@ function insertIntoInterviewOther(text, interviewId, qid) {
 }
 
 function insertIntoInterviewNotes(text, interviewId) {
-  const ta = document.querySelector("[data-notes-input]");
+  const host = findInterviewHostEl(interviewId);
+  const ta = host ? host.querySelector("[data-notes-input]") : null;
   if (!ta) return;
   const cur = ta.value;
   const insert = cur && !/\s$/.test(cur) ? " " + text : text;
@@ -8490,17 +9776,17 @@ function handleTranscribedText(text, target) {
   }
   const botId = (target && target.botId) || (selectedBot() && selectedBot().id);
   if (!botId) return;
-  const isCurrent = state.selectedBotId === botId;
-  const ta = isCurrent ? $("#composer-input") : null;
+  const tileEl = findTileElForBot(botId);
+  const ta = tileEl ? tileEl.querySelector(".composer-input") : null;
   if (ta) {
     insertAtCursor(ta, t);
     state.composerDrafts.set(botId, ta.value);
     persistComposerDrafts();
     autosize(ta);
-    if (!isMobileDrawerViewport()) ta.focus();
-    if (auto) submitComposer();
+    if (!isMobileDrawerViewport() && state.selectedBotId === botId) ta.focus();
+    if (auto) void submitComposer(tileEl);
   } else {
-    // The bot was switched mid-transcription: preserve the text in its draft.
+    // The bot is no longer mounted in a visible tile: preserve the text in its draft.
     const cur = state.composerDrafts.get(botId) || "";
     state.composerDrafts.set(botId, cur && !/\s$/.test(cur) ? cur + " " + t : cur + t);
     persistComposerDrafts();
@@ -8922,7 +10208,7 @@ async function drawAttach() {
     getAttachments(bot.id).push(res);
     closeModal();
     updateComposerAttachments(bot);
-    const ta = $("#composer-input");
+    const ta = findComposerInputForBot(bot.id);
     if (ta) ta.focus();
     toast("Sketch attached", "ok");
   } catch (e) {
@@ -8944,17 +10230,37 @@ function parseInterviewPrompt(m) {
   return null;
 }
 
-function findPrompt(interviewId) {
-  const bot = selectedBot();
-  if (!bot) return null;
-  const thread = getThread(bot.id);
-  for (const m of thread.messages || []) {
-    if (m.event_type === "interview_prompt") {
-      const p = parseInterviewPrompt(m);
-      if (p && p.id === interviewId) return p;
+function findPromptAndBot(interviewId) {
+  if (!interviewId) return null;
+  const candidates = [];
+  const sel = selectedBot();
+  if (sel) candidates.push(sel.id);
+  for (const bid of getVisibleTileBotIds()) {
+    if (!candidates.includes(bid)) candidates.push(bid);
+  }
+  for (const bid of state.threads.keys()) {
+    if (!candidates.includes(bid)) candidates.push(bid);
+  }
+  for (const bid of candidates) {
+    const thread = state.threads.get(bid);
+    if (!thread) continue;
+    for (const m of thread.messages || []) {
+      if (m.event_type === "interview_prompt") {
+        const p = parseInterviewPrompt(m);
+        if (p && p.id === interviewId) {
+          const bot = findBot(bid);
+          const pod = bot ? findPodForBot(bot.id) : null;
+          return { prompt: p, bot, pod };
+        }
+      }
     }
   }
   return null;
+}
+
+function findPrompt(interviewId) {
+  const found = findPromptAndBot(interviewId);
+  return found ? found.prompt : null;
 }
 
 function getInterviewDraft(p) {
@@ -8989,7 +10295,7 @@ function renderInterviewPrompt(m, pod, ctx) {
   if (!p) return renderEventMessage(m, pod);
   const active = ctx.activeInterviewIds && ctx.activeInterviewIds.has(p.id);
   if (!active) {
-    return `<div class="msg interview-done" id="msg-${m.seq}"><div class="interview-completed"><span class="interview-check">✓</span><span>Interview completed · ${esc(p.title || "Clarifying Questions")}</span></div></div>`;
+    return `<div class="msg interview-done" data-msg-seq="${m.seq}"><div class="interview-completed"><span class="interview-check">✓</span><span>Interview completed · ${esc(p.title || "Clarifying Questions")}</span></div></div>`;
   }
   const d = getInterviewDraft(p);
   return `<div class="interview-host" id="interview-${escAttr(p.id)}" data-interview-host="${escAttr(p.id)}">${renderActiveInterview(p, d)}</div>`;
@@ -8999,7 +10305,7 @@ function renderInterviewResponse(m) {
   const body = renderMarkdown(unwrapEventContent(m.content));
   const when = fmtShortWhen(m.created_at);
   return `
-    <div class="msg interview-response" id="msg-${m.seq}" data-created-at="${escAttr(m.created_at || "")}">
+    <div class="msg interview-response" data-msg-seq="${m.seq}" data-created-at="${escAttr(m.created_at || "")}">
       <div class="turn-bar"><span class="event-badge interview">Interview Answers</span>${when ? `<span class="turn-time" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : ""}</div>
       <div class="msg-body">${body}</div>
     </div>`;
@@ -9178,7 +10484,7 @@ function wireInterviews(root) {
 function updateInterviewCard(id) {
   const p = findPrompt(id);
   if (!p) return;
-  const host = document.getElementById("interview-" + id);
+  const host = findInterviewHostEl(id);
   if (!host) return;
   const d = getInterviewDraft(p);
   host.innerHTML = renderActiveInterview(p, d);
@@ -9221,7 +10527,9 @@ function handleInterviewOther(el, rawTarget) {
   qd.useOther = true;
   if (!q.multi_select) qd.selected.clear();
   updateInterviewCard(id);
-  const input = document.querySelector(`[data-other-input="${qid}"]`);
+  const host = findInterviewHostEl(id);
+  const escQid = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(qid || "")) : String(qid || "");
+  const input = host ? host.querySelector(`[data-other-input="${escQid}"]`) : null;
   if (input) input.focus();
 }
 
@@ -9303,14 +10611,15 @@ function handleInterviewJumpUnresolved(el) {
 }
 
 async function submitInterview(id, opts = {}) {
-  const bot = selectedBot();
-  const pod = selectedPod();
+  const found = findPromptAndBot(id);
+  const bot = (found && found.bot) || selectedBot();
+  const pod = (found && found.pod) || (bot && findPodForBot(bot.id)) || selectedPod();
   if (!bot) return;
   if (pod && isPodLocked(pod)) {
     openUnlockPodModal(pod.id, () => submitInterview(id, opts));
     return;
   }
-  const p = findPrompt(id);
+  const p = found ? found.prompt : findPrompt(id);
   if (!p) return;
   const d = getInterviewDraft(p);
   if (d.submitting) return;
@@ -9406,17 +10715,37 @@ function parseUserAlert(m) {
   }
 }
 
-function findSecretPrompt(secretId) {
-  const bot = selectedBot();
-  if (!bot) return null;
-  const thread = getThread(bot.id);
-  for (const m of thread.messages || []) {
-    if (m.event_type === "secret_prompt") {
-      const p = parseSecretPrompt(m);
-      if (p && p.id === secretId) return p;
+function findSecretPromptAndBot(secretId) {
+  if (!secretId) return null;
+  const candidateIds = [];
+  const sel = selectedBot();
+  if (sel) candidateIds.push(sel.id);
+  for (const id of getVisibleTileBotIds()) {
+    if (!candidateIds.includes(id)) candidateIds.push(id);
+  }
+  for (const id of state.threads.keys()) {
+    if (!candidateIds.includes(id)) candidateIds.push(id);
+  }
+  for (const botId of candidateIds) {
+    const bot = findBot(botId);
+    if (!bot) continue;
+    const pod = findPodForBot(botId);
+    if (pod && isPodLocked(pod)) continue;
+    const thread = state.threads.get(botId);
+    if (!thread) continue;
+    for (const m of thread.messages || []) {
+      if (m.event_type === "secret_prompt") {
+        const p = parseSecretPrompt(m);
+        if (p && p.id === secretId) return { prompt: p, bot, pod, msg: m };
+      }
     }
   }
   return null;
+}
+
+function findSecretPrompt(secretId) {
+  const hit = findSecretPromptAndBot(secretId);
+  return hit ? hit.prompt : null;
 }
 
 function getSecretDraft(p) {
@@ -9426,8 +10755,8 @@ function getSecretDraft(p) {
   return state.secretDrafts.get(p.id);
 }
 
-function findMessageBySeq(seq) {
-  const bot = selectedBot();
+function findMessageBySeq(seq, botArg = null) {
+  const bot = botArg || selectedBot();
   if (!bot) return null;
   const thread = getThread(bot.id);
   const n = Number(seq);
@@ -9439,14 +10768,14 @@ function renderSecretPrompt(m, pod, ctx) {
   if (!p) return renderEventMessage(m, pod);
   const active = ctx.activeSecretIds && ctx.activeSecretIds.has(p.id);
   if (!active) {
-    return `<div class="msg secret-completed" id="msg-${m.seq}">🔐 Secret prompt: <strong>${esc(p.name)}</strong> → <code>${esc(p.path)}</code>${p.kind === "env" && p.var_name ? ` (<code>${esc(p.var_name)}</code>)` : ""}</div>`;
+    return `<div class="msg secret-completed" data-msg-seq="${m.seq}">🔐 Secret prompt: <strong>${esc(p.name)}</strong> → <code>${esc(p.path)}</code>${p.kind === "env" && p.var_name ? ` (<code>${esc(p.var_name)}</code>)` : ""}</div>`;
   }
-  return renderActiveSecretCard(m.seq, p);
+  return renderActiveSecretCard(m.seq, p, m);
 }
 
-function renderActiveSecretCard(seq, p) {
+function renderActiveSecretCard(seq, p, msgArg = null) {
   const d = getSecretDraft(p);
-  const msg = findMessageBySeq(seq);
+  const msg = msgArg || findMessageBySeq(seq);
   const when = fmtShortWhen(msg && msg.created_at);
   const kindTag = p.kind === "env" ? ".env Variable · 0600" : "Secret File · 0600";
   const varChip = p.kind === "env" && p.var_name && p.var_name !== p.name ? `<code class="secret-var-chip">${esc(p.var_name)}</code>` : "";
@@ -9472,7 +10801,7 @@ function renderActiveSecretCard(seq, p) {
   }
 
   return `
-    <div class="msg secret-card" id="msg-${seq}" data-secret-card="${escAttr(p.id)}">
+    <div class="msg secret-card" data-msg-seq="${seq}" data-secret-card="${escAttr(p.id)}">
       <div class="secret-head">
         <span class="secret-pill">🔐 Secure Secret Input</span>
         <span class="secret-kind-tag">${esc(kindTag)}</span>
@@ -9523,12 +10852,12 @@ function renderUserAlert(m, pod, ctx) {
   const active = ctx.activeAlertIds && ctx.activeAlertIds.has(alert.id);
   const dismissing = state.dismissingAlerts.has(alert.id);
   if (!active) {
-    return `<div class="msg alert-dismissed-pill" id="msg-${m.seq}"><span>${alertSeverityIcon(alert.severity)}</span> <span class="alert-dismissed-title">${esc(alert.title)}</span> <span class="muted">· Dismissed</span></div>`;
+    return `<div class="msg alert-dismissed-pill" data-msg-seq="${m.seq}"><span>${alertSeverityIcon(alert.severity)}</span> <span class="alert-dismissed-title">${esc(alert.title)}</span> <span class="muted">· Dismissed</span></div>`;
   }
   const when = fmtShortWhen(m.created_at || alert.created_at);
   const botId = m.bot_id || (selectedBot() && selectedBot().id) || "";
   return `
-    <div class="msg alert-card ${escAttr(alert.severity)}" id="msg-${m.seq}" data-alert-card="${escAttr(alert.id)}" role="alert">
+    <div class="msg alert-card ${escAttr(alert.severity)}" data-msg-seq="${m.seq}" data-alert-card="${escAttr(alert.id)}" role="alert">
       <div class="alert-card-head">
         <span class="alert-severity-icon">${alertSeverityIcon(alert.severity)}</span>
         <span class="alert-cat-pill ${escAttr(alert.severity)}">${esc(alertCategoryLabel(alert.category))}</span>
@@ -9573,13 +10902,14 @@ function wireSecrets(root) {
 }
 
 function updateSecretCard(secretId) {
-  const p = findSecretPrompt(secretId);
-  if (!p) return;
+  const hit = findSecretPromptAndBot(secretId);
+  if (!hit) return;
+  const { prompt: p, msg } = hit;
   const card = document.querySelector(`[data-secret-card="${CSS.escape(secretId)}"]`);
   if (!card) return;
-  const seq = Number(card.id.replace(/^msg-/, "")) || 0;
+  const seq = Number(card.dataset.msgSeq) || (msg && Number(msg.seq)) || 0;
   const tmp = document.createElement("div");
-  tmp.innerHTML = renderActiveSecretCard(seq, p).trim();
+  tmp.innerHTML = renderActiveSecretCard(seq, p, msg).trim();
   const newCard = tmp.firstElementChild;
   if (newCard) {
     card.replaceWith(newCard);
@@ -9588,16 +10918,14 @@ function updateSecretCard(secretId) {
 }
 
 async function submitSecretPrompt(secretId, opts = {}) {
-  const bot = selectedBot();
-  const pod = selectedPod();
-  if (!bot) return;
+  const hit = findSecretPromptAndBot(secretId);
+  if (!hit) return;
+  const { prompt: p, bot, pod } = hit;
   if (pod && isPodLocked(pod)) {
     openUnlockPodModal(pod.id, () => submitSecretPrompt(secretId, opts));
     return;
   }
   const cancelled = Boolean(opts.cancelled);
-  const p = findSecretPrompt(secretId);
-  if (!p) return;
   const d = getSecretDraft(p);
   if (d.submitting) return;
   if (!cancelled && !d.value) return;
@@ -9615,12 +10943,13 @@ async function submitSecretPrompt(secretId, opts = {}) {
       thread.messages.push(saved);
       thread.messages.sort((a, b) => a.seq - b.seq);
     }
+    const tileEl = findTileElForBot(bot.id);
     updateThreadHead(bot);
-    updateThreadBanner(bot, pod);
-    updateThreadTimeline(bot, pod, { scroll: "bottom" });
+    updateThreadBanner(bot, pod, tileEl);
+    updateThreadTimeline(bot, pod, { scroll: "bottom" }, tileEl);
     toast(cancelled ? "Secret declined" : "Secret saved", "ok");
   } catch (err) {
-    if (err.status === 423) {
+    if (err.status === 423 && pod) {
       d.submitting = false;
       updateSecretCard(secretId);
       openUnlockPodModal(pod.id, () => submitSecretPrompt(secretId, opts));
@@ -9635,8 +10964,13 @@ async function submitSecretPrompt(secretId, opts = {}) {
 async function dismissBotAlert(botId, alertId) {
   if (!botId || !alertId || state.dismissingAlerts.has(alertId)) return;
   state.dismissingAlerts.add(alertId);
-  updateThreadBanner(selectedBot(), selectedPod());
-  updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "keep" });
+  const bot = findBot(botId);
+  const pod = findPodForBot(botId);
+  const tileEl = findTileElForBot(botId);
+  if (bot && tileEl) {
+    updateThreadBanner(bot, pod, tileEl);
+    updateThreadTimeline(bot, pod, { scroll: "keep" }, tileEl);
+  }
   try {
     const saved = await api(`/api/bots/${encodeURIComponent(botId)}/alerts/${encodeURIComponent(alertId)}/dismiss`, { method: "POST", body: {} });
     const thread = getThread(botId);
@@ -9648,16 +10982,23 @@ async function dismissBotAlert(botId, alertId) {
     toast(err.message, "error");
   } finally {
     state.dismissingAlerts.delete(alertId);
-    updateThreadBanner(selectedBot(), selectedPod());
-    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "keep" });
+    const botNow = findBot(botId);
+    const podNow = findPodForBot(botId);
+    const tileNow = findTileElForBot(botId);
+    if (botNow && tileNow) {
+      updateThreadBanner(botNow, podNow, tileNow);
+      updateThreadTimeline(botNow, podNow, { scroll: "keep" }, tileNow);
+    }
     renderSidebar();
   }
 }
 
-function jumpToAlertMsg(seq) {
-  const scrollEl = $("#thread-scroll");
+function jumpToAlertMsg(seq, triggerEl = null) {
+  const tileEl = resolveTileEl(triggerEl);
+  const scrollEl = tileEl ? tileEl.querySelector(".thread-scroll") : $("#main .thread-scroll");
   if (!scrollEl) return;
-  const el = scrollEl.querySelector(`#msg-${seq}`);
+  const escSeq = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(seq)) : String(seq);
+  const el = scrollEl.querySelector(`[data-msg-seq="${escSeq}"]`);
   if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
@@ -13027,31 +14368,54 @@ function applyUnlockedPodState(podId, res) {
       pNow.env = fresh.env || {};
       if (Array.isArray(fresh.bots)) {
         pNow.bots = fresh.bots;
-        for (const b of pNow.bots) applyBotState(b.id, b.state, b.current_activity, b.state_seq);
+        for (const b of pNow.bots) {
+          applyBotState(b.id, b.state, b.current_activity, b.state_seq);
+          for (const t of nestedTasks(b)) applyBotState(t.id, t.state, t.current_activity, t.state_seq);
+        }
       }
       reconcileUnread();
       resetUnlockedWorkspaceState(podId);
 
-      // If this Pod was the one being viewed (an unlocked bot, or the locked-Pod
-      // lock screen), restore a bot selection and remount the decrypted thread.
-      if ((!selectedBot() || state.selectedLockedPodId === podId) && activePodBots(pNow).length > 0) {
+      const hadPodTile = collectTileLeaves(state.tileRoot).some((l) => l.podId === podId);
+      const focusedLeaf = findTileLeafById(state.tileRoot, state.focusedTileId);
+      const focusedOtherPod = Boolean(
+        focusedLeaf &&
+          ((focusedLeaf.podId && focusedLeaf.podId !== podId) ||
+            (focusedLeaf.botId &&
+              (() => {
+                const fp = findPodForBot(focusedLeaf.botId);
+                return fp && fp.id !== podId;
+              })()))
+      );
+      const wasViewingLockedPod =
+        state.selectedLockedPodId === podId ||
+        (!selectedBot() && !state.selectedLockedPodId && !focusedOtherPod);
+      if (wasViewingLockedPod && !hadPodTile && activePodBots(pNow).length > 0) {
         const savedId = storageGet("ratchet.selectedBotId");
         const pick = (savedId && activePodBots(pNow).find((b) => b.id === savedId)) || activePodBots(pNow)[0];
-        state.selectedLockedPodId = null;
-        state.selectedBotId = pick.id;
-        persistSelectedBot();
-        state.threads.delete(pick.id);
+        const sel = selectBotInTileTree(state.tileRoot, state.focusedTileId, pick.id, podId);
+        state.tileRoot = sel.root;
+        state.focusedTileId = sel.focusedTileId;
+      }
+      reconcileTileTreeWithPods({ preferredPodId: podId });
+      for (const bid of getVisibleTileBotIds()) {
+        const bp = findPodForBot(bid);
+        if (bp && bp.id === podId) state.threads.delete(bid);
+      }
+
+      if (wasViewingLockedPod || hadPodTile) {
         state.mountedBotId = null;
         renderSidebar();
         renderHeader();
         renderMain();
-        loadThread(pick.id, { scroll: "bottom" });
-        ensureSpeechHistoryLoaded(pick.id);
+        void ensureVisibleTileThreadsLoaded();
         syncWorkspacePane();
+        sendPresence();
       } else {
         renderSidebar();
         const curSelPod = selectedPod();
         if (curSelPod && curSelPod.id === podId) syncWorkspacePane();
+        sendPresence();
       }
     })
     .catch(() => {});
@@ -13123,19 +14487,21 @@ async function lockPod(podId) {
     pod.locked = true;
     if (st) pod.vm_status = st;
     purgeLockedPodClientState(podId);
+    const ws = state.workspaceByPod.get(podId);
+    if (ws) {
+      ws.locked = true;
+      ws.hydratedTree = false;
+    }
     renderSidebar();
     const selPod = selectedPod();
-    if (selPod && selPod.id === podId) {
+    const hasTiledLeaf = collectTileLeaves(state.tileRoot).some((l) => l.podId === podId);
+    if ((selPod && selPod.id === podId) || hasTiledLeaf) {
       state.mountedBotId = null;
       renderMain();
-      const ws = state.workspaceByPod.get(podId);
-      if (ws) {
-        ws.locked = true;
-        ws.hydratedTree = false;
-      }
       syncWorkspacePane();
       renderHeader();
     }
+    sendPresence();
     if (podTop.podId === podId) {
       closeModal();
     } else {
@@ -14336,6 +15702,30 @@ async function decryptFido7zWithRecoveryKey(file, parsed, opts = {}) {
 // Actions
 // ---------------------------------------------------------------------------
 
+let initialDeepLinkHandled = false;
+
+async function ensureVisibleTileThreadsLoaded(opts = {}) {
+  const botIds = getVisibleTileBotIds();
+  const jobs = [];
+  for (const botId of botIds) {
+    ensureSpeechHistoryLoaded(botId);
+    const thread = getThread(botId);
+    if (opts.force || (!thread.loaded && !thread.loading)) {
+      jobs.push(loadThread(botId, { scroll: opts.scroll || "bottom" }));
+    }
+  }
+  if (jobs.length) await Promise.all(jobs);
+}
+
+function syncBotHash(botId) {
+  if (!botId) return;
+  try {
+    history.replaceState(null, "", "#/bot/" + encodeURIComponent(botId));
+  } catch {
+    /* some sandboxed/TWA contexts disallow history mutation */
+  }
+}
+
 async function refreshPods() {
   try {
     const data = await api("/api/pods");
@@ -14343,6 +15733,9 @@ async function refreshPods() {
     for (const p of state.pods) {
       for (const b of p.bots || []) {
         applyBotState(b.id, b.state, b.current_activity, b.state_seq);
+        for (const t of nestedTasks(b)) {
+          applyBotState(t.id, t.state, t.current_activity, t.state_seq);
+        }
       }
     }
     for (const p of state.pods) {
@@ -14352,55 +15745,71 @@ async function refreshPods() {
     toast(e.message, "error");
     return;
   }
-  if (!state.selectedBotId || !selectedBot()) {
-    const activeBots = state.pods.flatMap((p) => activePodBots(p));
-    // A #/bot/<id> deep link (notification tap) takes precedence over the
-    // persisted selection so repeat taps always land on the intended bot. It
-    // may name a task, so resolve via the unified lookup and then validate.
-    const deepLinkId = deepLinkBotIdFromHash();
-    const savedId = deepLinkId || storageGet("ratchet.selectedBotId");
-    let savedBot = savedId ? findBot(savedId) : null;
-    if (savedBot && savedBot.archived) savedBot = null;
-    if (savedBot && isTaskBot(savedBot)) {
-      const par = findParentBot(savedBot.id);
-      if (!par || par.archived) savedBot = null;
+
+  // On initial boot, a `#/bot/<id>` deep link (notification tap) takes precedence
+  // over the persisted selection/focus so taps always land on the intended bot.
+  const isInitialBoot = !initialDeepLinkHandled;
+  initialDeepLinkHandled = true;
+  const deepLinkId = isInitialBoot ? deepLinkBotIdFromHash() : null;
+  let deepBotMissing = false;
+  if (deepLinkId) {
+    let deepBot = findBot(deepLinkId);
+    if (deepBot && deepBot.archived) deepBot = null;
+    if (deepBot && isTaskBot(deepBot)) {
+      const par = findParentBot(deepBot.id);
+      if (!par || par.archived) deepBot = null;
     }
-    const pick =
-      savedBot ||
-      activeBots.find((b) => {
-        const s = botStateOf(b).state || b.state;
-        return s && s !== "sleeping";
-      }) ||
-      activeBots[0];
-    if (pick) {
-      state.selectedBotId = pick.id;
+    if (deepBot) {
+      const pod = findPodForBot(deepBot.id);
+      const sel = selectBotInTileTree(state.tileRoot, state.focusedTileId, deepBot.id, pod ? pod.id : "");
+      state.tileRoot = sel.root;
+      state.focusedTileId = sel.focusedTileId;
+      state.selectedBotId = deepBot.id;
       state.selectedLockedPodId = null;
     } else {
-      state.selectedBotId = null;
-      // A deep link that points at a bot we cannot see most likely lives inside
-      // a locked encrypted Pod (whose bot roster is hidden while locked). Show
-      // the Pod's unlock screen and a helpful hint instead of failing silently.
-      if (deepLinkId && !savedBot) {
-        const lockedPods = state.pods.filter((p) => isPodLocked(p));
-        if (lockedPods.length > 0) {
-          state.selectedLockedPodId = lockedPods[0].id;
-          toast("That bot lives in a locked encrypted Pod — unlock it to open it", "warn");
-        } else {
-          toast(`Deep-linked bot not found`, "warn");
-        }
+      deepBotMissing = true;
+    }
+  }
+
+  const savedId = state.selectedBotId || storageGet("ratchet.selectedBotId") || "";
+  reconcileTileTreeWithPods({
+    fallbackBotId: savedId,
+    allowEmptySelection: deepBotMissing && !collectTileLeaves(state.tileRoot).length,
+  });
+
+  if (deepBotMissing) {
+    const lockedPods = state.pods.filter((p) => isPodLocked(p));
+    if (lockedPods.length > 0) {
+      if (!collectTileLeaves(state.tileRoot).length) {
+        state.selectedLockedPodId = lockedPods[0].id;
       }
-      if (state.pods.length > 0 && (!state.selectedLockedPodId || !state.pods.some((p) => p.id === state.selectedLockedPodId && isPodLocked(p)))) {
-        state.selectedLockedPodId = state.pods[0].id;
+      toast("That bot lives in a locked encrypted Pod — unlock it to open it", "warn");
+    } else {
+      toast("Deep-linked bot not found", "warn");
+      if (!collectTileLeaves(state.tileRoot).length) {
+        reconcileTileTreeWithPods({ fallbackBotId: savedId });
       }
+    }
+  }
+
+  if (!collectTileLeaves(state.tileRoot).length) {
+    state.selectedBotId = null;
+    if (
+      state.pods.length > 0 &&
+      (!state.selectedLockedPodId || !state.pods.some((p) => p.id === state.selectedLockedPodId && isPodLocked(p)))
+    ) {
+      state.selectedLockedPodId = state.pods[0].id;
     }
     state.mountedBotId = null;
     persistSelectedBot();
   }
+
   reconcileUnread();
   renderSidebar();
   renderMain();
   syncAutoLockWarnings({ skipSidebarRender: true, skipBannerRender: true });
-  if (state.selectedBotId) await loadThread(state.selectedBotId);
+  await ensureVisibleTileThreadsLoaded();
+  sendPresence();
 }
 
 // ---- `?unlock=<pod_slug>` deep link -----------------------------------------
@@ -14431,25 +15840,29 @@ async function handleUnlockDeepLink() {
   if (!pod) return;
 
   if (pod.encrypted && isPodLocked(pod)) {
-    state.selectedBotId = null;
-    state.selectedLockedPodId = pod.id;
-    state.mountedBotId = null;
-    persistSelectedBot();
-    renderSidebar();
-    renderMain();
+    const existingLeaf = collectTileLeaves(state.tileRoot).find((l) => l.podId === pod.id);
+    if (existingLeaf) {
+      focusTile(existingLeaf.id);
+    } else if (collectTileLeaves(state.tileRoot).length <= 1) {
+      const leaf = createTileLeaf("", pod.id);
+      state.tileRoot = leaf;
+      state.focusedTileId = leaf.id;
+      state.selectedBotId = null;
+      state.selectedLockedPodId = pod.id;
+      state.mountedBotId = null;
+      persistTileLayout();
+      persistSelectedBot();
+      renderSidebar();
+      renderMain();
+      sendPresence();
+    }
     openUnlockPodModal(pod.id);
     return;
   }
 
   const bots = activePodBots(pod);
   if (bots.length > 0) {
-    state.selectedBotId = bots[0].id;
-    state.selectedLockedPodId = null;
-    state.mountedBotId = null;
-    persistSelectedBot();
-    renderSidebar();
-    renderMain();
-    await loadThread(bots[0].id);
+    selectBot(bots[0].id);
   }
 }
 
@@ -14458,9 +15871,14 @@ async function loadThread(botId, opts = {}) {
   if (pod && isPodLocked(pod)) {
     // Locked encrypted Pod: never fetch (it would 423) and never keep plaintext.
     purgeLockedPodClientState(pod.id);
-    if (botId === state.selectedBotId) {
+    if (
+      botId === state.selectedBotId ||
+      findTileElForBot(botId) ||
+      collectTileLeaves(state.tileRoot).some((l) => l.podId === pod.id)
+    ) {
       state.mountedBotId = null;
       renderMain();
+      sendPresence();
     }
     return;
   }
@@ -14468,11 +15886,12 @@ async function loadThread(botId, opts = {}) {
   if (thread.loading) return;
   thread.loading = true;
   thread.loadingOlder = Boolean(opts.older);
-  if (state.selectedBotId === botId) {
+  const tileElBefore = findTileElForBot(botId);
+  if (tileElBefore) {
     if (opts.older || !thread.loaded) {
-      renderMain({ scroll: opts.older ? "keep" : "bottom" });
+      updateTileTimeline(tileElBefore, findBot(botId), pod, { scroll: opts.older ? "keep" : "bottom" });
     } else {
-      syncLatestPill();
+      syncLatestPill(null, tileElBefore);
     }
   }
   try {
@@ -14508,7 +15927,7 @@ async function loadThread(botId, opts = {}) {
     thread.hasMore = msgs.length >= 100;
     if (thread.messages.length) thread.beforeSeq = thread.messages[0].seq;
     thread.loaded = true;
-    if (state.selectedBotId === botId && !document.hidden) markBotRead(botId);
+    if (isBotVisibleInTiles(botId) && !document.hidden) markBotRead(botId);
 
     // Hydrate the live stream snapshot (before_seq=0 only) so a mid-turn reload
     // restores the in-flight reasoning/content buffers.
@@ -14548,10 +15967,14 @@ async function loadThread(botId, opts = {}) {
         }
         purgeLockedPodClientState(pod.id);
         renderSidebar();
-        if (botId === state.selectedBotId) {
+        if (
+          botId === state.selectedBotId ||
+          collectTileLeaves(state.tileRoot).some((l) => l.podId === pod.id)
+        ) {
           state.mountedBotId = null;
           renderMain();
         }
+        sendPresence();
         return; // normal locked state is not an error to toast
       }
     }
@@ -14560,38 +15983,77 @@ async function loadThread(botId, opts = {}) {
     thread.loading = false;
     thread.loadingOlder = false;
   }
-  if (state.selectedBotId === botId) renderMain({ scroll: opts.older ? "keep" : "bottom" });
+  const leafForBot = findTileLeafByBotId(state.tileRoot, botId);
+  const tileElAfter = (leafForBot && getTileElById(leafForBot.id)) || findTileElForBot(botId);
+  if (tileElAfter) {
+    const botNow = findBot(botId);
+    const podNow = findPodForBot(botId);
+    const leafNow =
+      leafForBot ||
+      findTileLeafById(state.tileRoot, tileElAfter.dataset.tileId) || {
+        id: tileElAfter.dataset.tileId,
+        botId,
+        podId: podNow ? podNow.id : "",
+      };
+    if (podNow && !leafNow.podId) {
+      leafNow.podId = podNow.id;
+      persistTileLayout();
+    }
+    const expectedKey = podNow && isPodLocked(podNow) ? `locked:${podNow.id}` : botNow ? `bot:${botNow.id}` : "empty";
+    const scrollMode = opts.older ? "keep" : opts.scroll || "bottom";
+    if (tileElAfter.dataset.mountedKey !== expectedKey) {
+      reconcileMountedTileEl(tileElAfter, leafNow, isMultiTileActive(), { scroll: scrollMode });
+      syncSinglePaneLegacyIds();
+      sendPresence();
+    } else {
+      updateTileHeadEl(tileElAfter, leafNow, botNow, podNow);
+      updateTileBanner(tileElAfter, botNow, podNow);
+      updateTileTimeline(tileElAfter, botNow, podNow, { scroll: scrollMode });
+    }
+    if (state.selectedBotId === botId) renderHeader();
+  }
   renderSidebar();
 }
 
 let resumeSyncPromise = null;
 function syncOnResume() {
   state.syncingOnResume = true;
-  syncLatestPill();
+  $$("#main .chat-tile").forEach((tileEl) => syncLatestPill(null, tileEl));
   if (resumeSyncPromise) return resumeSyncPromise;
   resumeSyncPromise = (async () => {
     try {
-      const targetBefore = state.selectedBotId;
       await refreshPods();
-      if (state.selectedBotId && state.selectedBotId !== targetBefore) {
-        await loadThread(state.selectedBotId);
-      }
+      await ensureVisibleTileThreadsLoaded({ force: true, scroll: "bottom" });
     } finally {
       resumeSyncPromise = null;
       state.syncingOnResume = false;
-      syncLatestPill();
+      $$("#main .chat-tile").forEach((tileEl) => syncLatestPill(null, tileEl));
     }
   })();
   return resumeSyncPromise;
 }
 
-function captureComposerDraft() {
-  const bot = selectedBot();
-  const ta = $("#composer-input");
-  if (bot && ta) {
-    state.composerDrafts.set(bot.id, ta.value);
+function captureComposerDraft(botIdArg = null) {
+  const bid = botIdArg || (selectedBot() && selectedBot().id) || "";
+  if (!bid) return;
+  const ta = findComposerInputForBot(bid);
+  if (ta) {
+    state.composerDrafts.set(bid, ta.value);
     persistComposerDrafts();
   }
+}
+
+function captureAllVisibleComposerDrafts() {
+  let changed = false;
+  $$("#main .composer[data-bot-id]").forEach((comp) => {
+    const bid = comp.dataset.botId;
+    const ta = comp.querySelector(".composer-input");
+    if (bid && ta) {
+      state.composerDrafts.set(bid, ta.value);
+      changed = true;
+    }
+  });
+  if (changed) persistComposerDrafts();
 }
 
 // ---- Notification deep-link router (#/bot/<id>) ----------------------------
@@ -14610,17 +16072,22 @@ function deepLinkBotIdFromHash() {
 }
 
 // ---- Focused-tab presence heartbeat ----------------------------------------
-// Reports which bot this tab is actively viewing and whether it is visible, so
-// the server can suppress duplicate push notifications for the focused view.
+// Reports ALL visible tile bot IDs (`visible_bot_ids`) alongside the primary
+// focused `bot_id` and tab visibility, so the server suppresses push
+// notifications for every visible chat tile in this tab.
 // Dedupes identical consecutive payloads to avoid spamming POST /api/presence.
 let lastPresencePayload = "";
 function sendPresence() {
   if (!state.sseClientId) return;
+  const visibleIds = getVisibleTileBotIds();
   const payload = {
     client_id: state.sseClientId,
     bot_id: state.selectedBotId || "",
     visible: !document.hidden,
   };
+  if (visibleIds.length > 0) {
+    payload.visible_bot_ids = visibleIds;
+  }
   const key = JSON.stringify(payload);
   if (key === lastPresencePayload) return;
   lastPresencePayload = key;
@@ -14631,29 +16098,145 @@ function sendPresence() {
   }).catch(() => {});
 }
 
+// Keeps automatic live TTS speech strictly on the focused tile when multiple
+// tiles are visible so concurrent replies never overlap or interleave speech.
+function pruneUnfocusedAutoTts() {
+  if (!isMultiTileActive()) return;
+  const focusBotId = state.selectedBotId || "";
+  ttsPlayer.queue = ttsPlayer.queue.filter(
+    (it) => !it || it.kind === "preview" || it.kind === "audition" || it.botId === focusBotId
+  );
+  if (
+    ttsPlayer.current &&
+    ttsPlayer.current.kind !== "preview" &&
+    ttsPlayer.current.kind !== "audition" &&
+    ttsPlayer.current.botId &&
+    ttsPlayer.current.botId !== focusBotId
+  ) {
+    stopTtsPlayback({ clearQueue: false });
+  }
+}
+
+function focusTile(tileId, opts = {}) {
+  const leaf = findTileLeafById(state.tileRoot, tileId);
+  if (!leaf) return;
+  if (state.focusedTileId === leaf.id) {
+    if (leaf.botId && state.unreadCountByBot.get(leaf.botId) > 0 && !document.hidden) {
+      markBotRead(leaf.botId);
+    }
+    if (opts.focusComposer) {
+      const ta = getTileElById(leaf.id)?.querySelector(".composer-input");
+      if (ta) ta.focus();
+    }
+    return;
+  }
+  state.focusedTileId = leaf.id;
+  syncFocusedSelectionFromTileTree();
+  state.mountedBotId = state.selectedBotId || null;
+  persistTileLayout();
+  persistSelectedBot();
+  if (state.selectedBotId) {
+    syncBotHash(state.selectedBotId);
+    if (!document.hidden) markBotRead(state.selectedBotId);
+    ensureSpeechHistoryLoaded(state.selectedBotId);
+  }
+  pruneUnfocusedAutoTts();
+
+  const mountedEl = getTileElById(leaf.id);
+  if (state.tileCollapsed || !mountedEl || !mountedEl.isConnected) {
+    renderSidebar();
+    renderMain({ scroll: "bottom" });
+    void ensureVisibleTileThreadsLoaded();
+  } else {
+    $$("#main .chat-tile").forEach((el) => {
+      el.classList.toggle("is-focused", el.dataset.tileId === leaf.id);
+    });
+    renderSidebar();
+    renderHeader();
+    syncWorkspacePane();
+  }
+  syncTwaPttArm();
+  sendPresence();
+  if (opts.focusComposer) {
+    const ta = getTileElById(leaf.id)?.querySelector(".composer-input");
+    if (ta) ta.focus();
+  }
+}
+
+function closeTile(tileId) {
+  const leaf = findTileLeafById(state.tileRoot, tileId);
+  if (!leaf) return;
+  if (collectTileLeaves(state.tileRoot).length <= 1) return;
+  if (leaf.botId) {
+    captureComposerDraft(leaf.botId);
+    if (voice.state !== "idle" && voice.target && voice.target.botId === leaf.botId) {
+      finishVoice(false);
+    }
+  }
+  const res = closeTileInTree(state.tileRoot, state.focusedTileId, tileId);
+  if (!res.closedLeaf) return;
+  state.tileRoot = res.root;
+  state.focusedTileId = res.focusedTileId;
+  disposeMountedTileEl(tileId);
+  syncFocusedSelectionFromTileTree();
+  state.mountedBotId = state.selectedBotId || null;
+  persistTileLayout();
+  persistSelectedBot();
+  if (state.selectedBotId) {
+    syncBotHash(state.selectedBotId);
+    if (!document.hidden) markBotRead(state.selectedBotId);
+    ensureSpeechHistoryLoaded(state.selectedBotId);
+  }
+  pruneUnfocusedAutoTts();
+  renderSidebar();
+  renderMain({ scroll: "keep" });
+  void ensureVisibleTileThreadsLoaded();
+  syncTwaPttArm();
+  sendPresence();
+}
+
 function selectBot(botId) {
+  if (!botId) return;
   if (state.unreadCountByBot.get(botId) > 0) markBotRead(botId);
-  if (state.selectedBotId === botId) return;
-  if (voice.state !== "idle") finishVoice(false);
-  captureComposerDraft();
+  const bot = findBot(botId);
+  const pod = bot ? findPodForBot(botId) : null;
+  const podId = pod ? pod.id : "";
+
+  const res = selectBotInTileTree(state.tileRoot, state.focusedTileId, botId, podId);
+  if (res.focusedExisting) {
+    state.tileRoot = res.root;
+    if (state.focusedTileId === res.focusedTileId && state.selectedBotId === botId) {
+      return;
+    }
+    focusTile(res.focusedTileId);
+    return;
+  }
+
+  if (res.prevBotId && res.prevBotId !== botId) {
+    if (voice.state !== "idle" && voice.target && voice.target.botId === res.prevBotId) {
+      finishVoice(false);
+    }
+    captureComposerDraft(res.prevBotId);
+  } else if (voice.state !== "idle") {
+    finishVoice(false);
+  }
+
+  state.tileRoot = res.root;
+  state.focusedTileId = res.focusedTileId;
   state.selectedBotId = botId;
   state.selectedLockedPodId = null;
+  state.mountedBotId = botId;
+  persistTileLayout();
   persistSelectedBot();
-  // Keep the URL fragment in sync so notification deep links and browser
-  // history reflect the active bot. replaceState never fires "hashchange", so
-  // this cannot trigger a duplicate selection/reload.
-  try {
-    history.replaceState(null, "", "#/bot/" + encodeURIComponent(botId));
-  } catch {
-    /* some sandboxed/TWA contexts disallow history mutation */
-  }
+  syncBotHash(botId);
   markBotRead(botId);
-  state.mountedBotId = null; // force a fresh mount so the composer swaps drafts
+  pruneUnfocusedAutoTts();
   renderSidebar();
-  renderMain({ scroll: "bottom" });
+  renderMain({ onlyTileId: state.focusedTileId, scroll: "bottom" });
   const thread = getThread(botId);
-  if (!thread.loaded) loadThread(botId, { scroll: "bottom" });
+  if (!thread.loaded) void loadThread(botId, { scroll: "bottom" });
   ensureSpeechHistoryLoaded(botId);
+  syncTwaPttArm();
   sendPresence();
 }
 
@@ -14876,6 +16459,7 @@ async function deleteBot(id) {
       state.selectedBotId = null;
       state.mountedBotId = null;
     }
+    reconcileTileTreeWithPods({ preferredPodId: pod ? pod.id : "" });
     state.streams.delete(id);
     state.threads.delete(id);
     state.lastReadSeqByBot.delete(id);
@@ -18515,6 +20099,7 @@ function setWorkspaceView(view, opts = {}) {
   }
   applyWorkspaceLayout();
   syncWorkspacePane();
+  syncResponsiveChatTiling();
   if (selectedBot()) updateThreadHead(selectedBot());
 }
 
@@ -19506,13 +21091,13 @@ function clearChatWorkspaceDropHighlight() {
   if (mainEl) {
     mainEl.classList.remove("ws-ref-drag-over");
     delete mainEl.dataset.wsDropHint;
+    mainEl.querySelectorAll(".composer.drag-over").forEach((c) => c.classList.remove("drag-over"));
   }
-  const composer = $("#thread-composer-slot .composer");
-  if (composer) composer.classList.remove("drag-over");
 }
 
-function insertWorkspaceRefIntoComposer(bot, refPath) {
-  const ta = $("#composer-input");
+function insertWorkspaceRefIntoComposer(bot, refPath, tileElArg = null) {
+  const tileEl = tileElArg || (bot ? findTileElForBot(bot.id) : null) || getFocusedTileEl();
+  const ta = tileEl ? tileEl.querySelector(".composer-input") : null;
   if (!ta) return;
   const token = `\`${refPath}\``;
   const focused = document.activeElement === ta;
@@ -19750,20 +21335,22 @@ function wireWorkspaceDragDrop() {
     clearChatWorkspaceDropHighlight();
   });
 
-  // Drop anywhere in the chat log / composer to insert a `/workspace/...` ref.
+  // Drop anywhere in a chat tile / composer to insert a `/workspace/...` ref into that tile's prompt.
   if (mainEl) {
     mainEl.addEventListener("dragover", (e) => {
       if (!hasWsPathDrag(e)) return;
-      const bot = selectedBot();
-      const pod = selectedPod();
+      const tileEl = (e.target && e.target.closest && e.target.closest(".chat-tile")) || getFocusedTileEl();
+      const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
+      const pod = (tileEl && podForTileEl(tileEl)) || selectedPod();
       if (!bot || !pod || isPodLocked(pod)) return;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
       mainEl.classList.add("ws-ref-drag-over");
-      const composer = $("#thread-composer-slot .composer");
+      mainEl.querySelectorAll(".composer.drag-over").forEach((c) => c.classList.remove("drag-over"));
+      const composer = tileEl ? tileEl.querySelector(".composer") : null;
       if (composer) composer.classList.add("drag-over");
       mainEl.dataset.wsDropHint = activeWsPathDrag
-        ? `Drop to reference ${activeWsPathDrag.refPath} in prompt`
+        ? `Drop to reference ${activeWsPathDrag.refPath} in ${botLabel(bot)} prompt`
         : "Drop to reference workspace path in prompt";
     });
 
@@ -19775,13 +21362,15 @@ function wireWorkspaceDragDrop() {
       if (!hasWsPathDrag(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      const bot = selectedBot();
-      const pod = selectedPod();
+      const tileEl = (e.target && e.target.closest && e.target.closest(".chat-tile")) || getFocusedTileEl();
+      if (tileEl && tileEl.dataset.tileId) focusTile(tileEl.dataset.tileId);
+      const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
+      const pod = (tileEl && podForTileEl(tileEl)) || selectedPod();
       const info = readWsPathDrag(e);
       clearChatWorkspaceDropHighlight();
       activeWsPathDrag = null;
       if (info && info.refPath && bot && pod && !isPodLocked(pod)) {
-        insertWorkspaceRefIntoComposer(bot, info.refPath);
+        insertWorkspaceRefIntoComposer(bot, info.refPath, tileEl);
       }
     });
   }
@@ -19897,34 +21486,110 @@ function podDropTarget(e, dragPodId) {
   return { section, before, targetId };
 }
 
+let activeChatTileDrag = null; // { botId: string }
+
+function hasChatTileBotDrag(e) {
+  if (activeChatTileDrag && activeChatTileDrag.botId) return true;
+  if (!e || !e.dataTransfer) return false;
+  const types = Array.from(e.dataTransfer.types || []);
+  return types.includes(TILE_BOT_DRAG_MIME) || types.includes(BOT_DRAG_MIME);
+}
+
+function readChatTileBotDragId(e) {
+  if (activeChatTileDrag && activeChatTileDrag.botId) return activeChatTileDrag.botId;
+  try {
+    if (e && e.dataTransfer) {
+      const id = e.dataTransfer.getData(TILE_BOT_DRAG_MIME) || e.dataTransfer.getData(BOT_DRAG_MIME);
+      if (id) return String(id).trim();
+    }
+  } catch {
+    /* ignore */
+  }
+  return "";
+}
+
+function tileDragLabelForBot(bot) {
+  if (!bot) return "chat";
+  if (isTaskBot(bot)) {
+    const par = findParentBot(bot.id);
+    return par ? `${botLabel(par)} › ${taskTitle(bot)}` : taskTitle(bot);
+  }
+  return botLabel(bot);
+}
+
+function clearAllTileDropOverlays(exceptTileEl = null) {
+  $$("#main .chat-tile-drop-overlay").forEach((ov) => {
+    if (exceptTileEl && ov.parentElement === exceptTileEl) return;
+    if (!ov.hidden) {
+      ov.hidden = true;
+      ov.innerHTML = "";
+      delete ov.dataset.zoneKey;
+    }
+  });
+}
+
+function renderTileDropOverlay(tileEl, zone, labelText, isNoop = false) {
+  if (!tileEl) return;
+  clearAllTileDropOverlays(tileEl);
+  const ov = tileEl.querySelector(".chat-tile-drop-overlay");
+  if (!ov) return;
+  const key = `${zone}|${isNoop ? "1" : "0"}|${labelText}`;
+  if (!ov.hidden && ov.dataset.zoneKey === key) return;
+  ov.dataset.zoneKey = key;
+  ov.hidden = false;
+  ov.innerHTML = `
+    <div class="chat-tile-drop-preview zone-${escAttr(zone)} ${isNoop ? "is-noop" : ""}">
+      <span class="chat-tile-drop-label">${esc(labelText)}</span>
+    </div>`;
+}
+
 function wireSidebarReorder() {
   const slot = document.getElementById("sidebar-pods-slot");
   if (!slot) return;
 
-  // Clicking + / ⚙ / 🔒 / TTS speaker must never start an accidental row drag.
-  document.addEventListener("pointerdown", (e) => {
-    lastPointerDownInIconBtn = Boolean(e.target && e.target.closest && e.target.closest("button, .icon-btn"));
-  }, true);
+  // Clicking + / ⚙ / 🔒 / TTS speaker / × must never start an accidental row/header drag.
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      lastPointerDownInIconBtn = Boolean(e.target && e.target.closest && e.target.closest("button, .icon-btn"));
+    },
+    true
+  );
 
   slot.addEventListener("dragstart", (e) => {
+    const taskRow = e.target && e.target.closest ? e.target.closest(".task-row[data-task-drag-id]") : null;
     const botRow = e.target && e.target.closest ? e.target.closest(".bot-row[data-bot-drag-id]") : null;
     const podRow = e.target && e.target.closest ? e.target.closest(".pod-row[data-pod-drag-id]") : null;
     if (lastPointerDownInIconBtn) {
       e.preventDefault();
       return;
     }
-    if (botRow) {
+    if (taskRow) {
+      const taskId = taskRow.dataset.taskDragId;
+      // Nested task rows can be dragged onto chat tiles to split/replace panes,
+      // while `activeSidebarDrag = null` ensures sidebar pod/bot reorder ignores them.
+      activeSidebarDrag = null;
+      activeChatTileDrag = { botId: taskId };
+      taskRow.classList.add("is-dragging");
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData(TILE_BOT_DRAG_MIME, taskId);
+      }
+    } else if (botRow) {
       const botId = botRow.dataset.botDragId;
       const podId = botRow.dataset.botPodId;
       activeSidebarDrag = { kind: "bot", botId, podId };
+      activeChatTileDrag = { botId };
       botRow.classList.add("is-dragging");
       if (e.dataTransfer) {
         e.dataTransfer.effectAllowed = "move";
         e.dataTransfer.setData(BOT_DRAG_MIME, botId);
+        e.dataTransfer.setData(TILE_BOT_DRAG_MIME, botId);
       }
     } else if (podRow) {
       const podId = podRow.dataset.podDragId;
       activeSidebarDrag = { kind: "pod", podId };
+      activeChatTileDrag = null;
       podRow.classList.add("is-dragging");
       if (e.dataTransfer) {
         e.dataTransfer.effectAllowed = "move";
@@ -19932,6 +21597,7 @@ function wireSidebarReorder() {
       }
     } else {
       activeSidebarDrag = null;
+      activeChatTileDrag = null;
     }
   });
 
@@ -19963,8 +21629,10 @@ function wireSidebarReorder() {
         const before = e.clientY < rect.top + rect.height / 2;
         e.preventDefault();
         if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-        clearSidebarReorderHighlights();
+        clearSidebarDropIndicators();
         targetRow.classList.add(before ? "drop-before" : "drop-after");
+      } else {
+        clearSidebarDropIndicators();
       }
     }
   });
@@ -19998,7 +21666,9 @@ function wireSidebarReorder() {
       }
     }
     clearSidebarReorderHighlights();
+    clearAllTileDropOverlays();
     activeSidebarDrag = null;
+    activeChatTileDrag = null;
     if (!beforeId && !afterId) return;
 
     try {
@@ -20031,7 +21701,243 @@ function wireSidebarReorder() {
 
   slot.addEventListener("dragend", () => {
     activeSidebarDrag = null;
+    activeChatTileDrag = null;
     clearSidebarReorderHighlights();
+    clearAllTileDropOverlays();
+  });
+}
+
+function wireChatTileDragAndFocus() {
+  const mainEl = $("#main");
+  if (!mainEl) return;
+
+  // Focus whichever tile the user clicks or focuses into (ignoring Close × and resizers).
+  mainEl.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (!e.target || typeof e.target.closest !== "function") return;
+      if (e.target.closest('[data-action="close-tile"]') || e.target.closest(".chat-tile-resizer")) return;
+      const tileEl = e.target.closest(".chat-tile[data-tile-id]");
+      if (tileEl && tileEl.dataset.tileId && findTileLeafById(state.tileRoot, tileEl.dataset.tileId)) {
+        focusTile(tileEl.dataset.tileId);
+      }
+    },
+    true
+  );
+
+  mainEl.addEventListener("focusin", (e) => {
+    if (!e.target || typeof e.target.closest !== "function") return;
+    if (e.target.closest('[data-action="close-tile"]')) return;
+    const tileEl = e.target.closest(".chat-tile[data-tile-id]");
+    if (tileEl && tileEl.dataset.tileId && findTileLeafById(state.tileRoot, tileEl.dataset.tileId)) {
+      focusTile(tileEl.dataset.tileId);
+    }
+  });
+
+  // Allow dragging an already-open tile header onto another tile to move or swap it.
+  mainEl.addEventListener("dragstart", (e) => {
+    const headEl = e.target && e.target.closest ? e.target.closest(".chat-tile-head[data-tile-drag-bot-id]") : null;
+    if (!headEl) return;
+    if (lastPointerDownInIconBtn) {
+      e.preventDefault();
+      return;
+    }
+    const botId = headEl.dataset.tileDragBotId;
+    if (!botId) {
+      e.preventDefault();
+      return;
+    }
+    activeChatTileDrag = { botId };
+    activeSidebarDrag = null;
+    const tileEl = headEl.closest(".chat-tile");
+    if (tileEl) tileEl.classList.add("is-tile-dragging");
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData(TILE_BOT_DRAG_MIME, botId);
+    }
+  });
+
+  document.addEventListener("dragend", () => {
+    activeChatTileDrag = null;
+    $$("#main .chat-tile.is-tile-dragging").forEach((el) => el.classList.remove("is-tile-dragging"));
+    clearAllTileDropOverlays();
+  });
+
+  mainEl.addEventListener("dragover", (e) => {
+    if (!hasChatTileBotDrag(e)) return;
+    const tileEl = (e.target && e.target.closest && e.target.closest(".chat-tile[data-tile-id]")) || getFocusedTileEl();
+    if (!tileEl) {
+      clearAllTileDropOverlays();
+      return;
+    }
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+
+    const dragBotId = readChatTileBotDragId(e);
+    const dragBot = dragBotId ? findBot(dragBotId) : null;
+    const labelName = dragBot ? tileDragLabelForBot(dragBot) : "Bot";
+    const hasTreeLeaves = collectTileLeaves(state.tileRoot).length > 0;
+    const rect = tileEl.getBoundingClientRect();
+    const rawZone = !hasTreeLeaves || state.tileCollapsed ? "center" : detectTileDropZone(rect, e.clientX, e.clientY);
+    const isSelf = Boolean(dragBotId && tileEl.dataset.botId === dragBotId);
+    if (isSelf) {
+      renderTileDropOverlay(tileEl, "center", `Already open: ${labelName}`, true);
+      return;
+    }
+    let label = `Replace with ${labelName}`;
+    if (rawZone === "top") label = `Split Top: ${labelName}`;
+    else if (rawZone === "bottom") label = `Split Bottom: ${labelName}`;
+    else if (rawZone === "left") label = `Split Left: ${labelName}`;
+    else if (rawZone === "right") label = `Split Right: ${labelName}`;
+    else {
+      const existingDragged = dragBotId ? findTileLeafByBotId(state.tileRoot, dragBotId) : null;
+      if (existingDragged && tileEl.dataset.botId) label = `Swap with ${labelName}`;
+    }
+    renderTileDropOverlay(tileEl, rawZone, label, false);
+  });
+
+  mainEl.addEventListener("dragleave", (e) => {
+    if (!e.relatedTarget || !mainEl.contains(e.relatedTarget)) {
+      clearAllTileDropOverlays();
+    }
+  });
+
+  mainEl.addEventListener("drop", (e) => {
+    if (!hasChatTileBotDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const dragBotId = readChatTileBotDragId(e);
+    const tileEl = (e.target && e.target.closest && e.target.closest(".chat-tile[data-tile-id]")) || getFocusedTileEl();
+    const rect = tileEl ? tileEl.getBoundingClientRect() : null;
+    const hasTreeLeaves = collectTileLeaves(state.tileRoot).length > 0;
+    const zone = !rect || !hasTreeLeaves || state.tileCollapsed ? "center" : detectTileDropZone(rect, e.clientX, e.clientY);
+
+    activeChatTileDrag = null;
+    activeSidebarDrag = null;
+    clearSidebarReorderHighlights();
+    $$("#main .chat-tile.is-tile-dragging").forEach((el) => el.classList.remove("is-tile-dragging"));
+    clearAllTileDropOverlays();
+
+    const dragBot = dragBotId ? findBot(dragBotId) : null;
+    if (!dragBot || dragBot.archived) return;
+    if (isTaskBot(dragBot)) {
+      const par = findParentBot(dragBot.id);
+      if (!par || par.archived) return;
+    }
+    const dragPod = findPodForBot(dragBot.id);
+    if (dragPod && isPodLocked(dragPod)) return;
+
+    captureAllVisibleComposerDrafts();
+
+    if (!hasTreeLeaves) {
+      const leaf = createTileLeaf(dragBot.id, dragPod ? dragPod.id : "");
+      state.tileRoot = leaf;
+      state.focusedTileId = leaf.id;
+    } else {
+      const targetTileId = (tileEl && tileEl.dataset.tileId) || state.focusedTileId;
+      const res = applyTileDrop(state.tileRoot, state.focusedTileId, targetTileId, zone, dragBot.id, dragPod ? dragPod.id : "");
+      if (!res.changed) {
+        if (res.focusedTileId && res.focusedTileId !== state.focusedTileId) {
+          focusTile(res.focusedTileId);
+        }
+        return;
+      }
+      state.tileRoot = res.root;
+      state.focusedTileId = res.focusedTileId;
+    }
+
+    syncFocusedSelectionFromTileTree();
+    state.mountedBotId = state.selectedBotId || null;
+    if (voice.state !== "idle" && voice.target && voice.target.botId && !isBotVisibleInTiles(voice.target.botId)) {
+      finishVoice(false);
+    }
+    persistTileLayout();
+    persistSelectedBot();
+    if (state.selectedBotId) syncBotHash(state.selectedBotId);
+    if (!document.hidden) {
+      for (const id of getVisibleTileBotIds()) markBotRead(id);
+    }
+    pruneUnfocusedAutoTts();
+    renderSidebar();
+    renderMain({ scroll: "bottom" });
+    void ensureVisibleTileThreadsLoaded({ scroll: "bottom" });
+    syncTwaPttArm();
+    sendPresence();
+  });
+}
+
+function setupChatTileResizers() {
+  const mainEl = $("#main");
+  if (!mainEl) return;
+  let activeDrag = null; // { handle, splitEl, splitId, dir, pointerId }
+
+  mainEl.addEventListener("pointerdown", (e) => {
+    const handle = e.target && e.target.closest ? e.target.closest(".chat-tile-resizer[data-resizer-split-id]") : null;
+    if (!handle) return;
+    const splitEl = handle.parentElement;
+    if (!splitEl || !splitEl.classList.contains("chat-tile-split")) return;
+    const splitId = handle.dataset.resizerSplitId;
+    const dir = splitEl.dataset.splitDir === "vertical" ? "vertical" : "horizontal";
+    e.preventDefault();
+    try {
+      handle.setPointerCapture(e.pointerId);
+    } catch {
+      /* noop */
+    }
+    activeDrag = { handle, splitEl, splitId, dir, pointerId: e.pointerId };
+    handle.classList.add("is-dragging");
+    document.body.classList.add("ws-resizing");
+    document.body.classList.toggle("ws-resizing-row", dir === "vertical");
+  });
+
+  window.addEventListener("pointermove", (e) => {
+    if (!activeDrag) return;
+    const { splitEl, splitId, dir } = activeDrag;
+    if (!splitEl.isConnected) return;
+    const rect = splitEl.getBoundingClientRect();
+    let raw = 0.5;
+    if (dir === "vertical") {
+      const avail = Math.max(1, rect.height - CHAT_TILE_RESIZER_PX);
+      raw = (e.clientY - rect.top - CHAT_TILE_RESIZER_PX / 2) / avail;
+    } else {
+      const avail = Math.max(1, rect.width - CHAT_TILE_RESIZER_PX);
+      raw = (e.clientX - rect.left - CHAT_TILE_RESIZER_PX / 2) / avail;
+    }
+    const ratio = clampTileRatio(raw);
+    state.tileRoot = setTileSplitRatio(state.tileRoot, splitId, ratio);
+    const branchA = splitEl.children[0];
+    const branchB = splitEl.children[2];
+    if (branchA && branchA.classList.contains("branch-a")) branchA.style.flex = `${ratio} ${ratio} 0%`;
+    if (branchB && branchB.classList.contains("branch-b")) branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
+  });
+
+  const endDrag = () => {
+    if (!activeDrag) return;
+    const { handle, pointerId } = activeDrag;
+    activeDrag = null;
+    try {
+      if (handle && typeof handle.releasePointerCapture === "function") {
+        handle.releasePointerCapture(pointerId);
+      }
+    } catch {
+      /* noop */
+    }
+    if (handle) handle.classList.remove("is-dragging");
+    document.body.classList.remove("ws-resizing", "ws-resizing-row");
+    persistTileLayout();
+  };
+
+  window.addEventListener("pointerup", endDrag);
+  window.addEventListener("pointercancel", endDrag);
+
+  mainEl.addEventListener("dblclick", (e) => {
+    const handle = e.target && e.target.closest ? e.target.closest(".chat-tile-resizer[data-resizer-split-id]") : null;
+    if (!handle) return;
+    const splitId = handle.dataset.resizerSplitId;
+    if (!splitId) return;
+    state.tileRoot = setTileSplitRatio(state.tileRoot, splitId, 0.5);
+    syncSplitRatiosInPlace(mainEl, state.tileRoot);
+    persistTileLayout();
   });
 }
 
@@ -20877,6 +22783,7 @@ function setupWorkspaceResizer() {
     const width = Math.round(rect.right - e.clientX);
     state.workspaceSplitPx = width;
     applyWorkspaceSplit(pane);
+    syncResponsiveChatTiling();
     requestAnimationFrame(fitActiveTerminal);
   });
   const endDrag = () => {
@@ -20892,6 +22799,7 @@ function setupWorkspaceResizer() {
     state.workspaceSplitPx = null;
     storageRemove("ratchet.workspaceSplitPx");
     applyWorkspaceSplit(pane);
+    syncResponsiveChatTiling();
     fitActiveTerminal();
     toast("Split reset to default width", "ok");
   });
@@ -21458,6 +23366,9 @@ function handleTtsSpeakEvent(ev) {
   // regardless of the bot's tts_enabled toggle (which only gates playback).
   if (String(payload.text || "").trim()) recordLiveSpeechEvent(bot, payload);
   if (!ttsServerEnabled() || !bot.tts_enabled) return;
+  // In multi-tile mode, keep automatic live speech strictly on the focused tile
+  // so concurrent replies across split panes never overlap or interleave speech.
+  if (isMultiTileActive() && bot.id !== state.selectedBotId) return;
   enqueueTtsCue(bot, payload);
 }
 
@@ -21509,8 +23420,9 @@ function handleMessageUpdated(ev) {
     }
   }
 
-  if (changed && state.selectedBotId === botId) {
-    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "keep" });
+  const tileEl = changed ? findTileElForBot(botId) : null;
+  if (tileEl) {
+    updateTileTimeline(tileEl, findBot(botId), findPodForBot(botId), { scroll: "keep" });
   }
 }
 
@@ -21537,7 +23449,7 @@ function handleMessageCreated(ev) {
     const streamKey = "th-stream-" + botId;
     if (isFinalReply && state.openThoughts.has(streamKey) && msg.seq) {
       state.openThoughts.delete(streamKey);
-      state.openThoughts.add("th-" + msg.seq);
+      state.openThoughts.add(`th:${botId}:${msg.seq}`);
       persistOpenThoughts();
     }
     state.streams.delete(botId);
@@ -21568,13 +23480,14 @@ function handleMessageCreated(ev) {
     if (aid) state.dismissingAlerts.delete(aid);
   }
 
-  // Unread notification (Part 1). Background turns (tab hidden or a different
-  // bot selected) increment the durable per-bot unread count.
+  // Unread notification (Part 1). Replies arriving on ANY visible tile while
+  // the tab is foregrounded are marked read immediately; background turns
+  // (tab hidden or bot not visible in any open tile) increment unread count.
   if (isUnreadEligibleMessage(msg)) {
     const b = findBot(botId);
     if (b && msg.seq > (b.latest_reply_seq || 0)) b.latest_reply_seq = msg.seq;
     const prevLastRead = state.lastReadSeqByBot.get(botId) || 0;
-    if (state.selectedBotId === botId && !document.hidden) {
+    if (isBotVisibleInTiles(botId) && !document.hidden) {
       markBotRead(botId, msg.seq);
     } else if (msg.seq > prevLastRead) {
       const key = botId + ":" + msg.seq;
@@ -21587,25 +23500,28 @@ function handleMessageCreated(ev) {
     }
   }
 
-  if (state.selectedBotId === botId) {
-    updateThreadHead(selectedBot());
-    updateThreadBanner(selectedBot(), selectedPod());
-    const isFinalAssistant =
-      (msg.role === "assistant" || msg.event_type === "assistant_reply") &&
-      !(Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0);
+  const tileEl = findTileElForBot(botId);
+  if (tileEl) {
+    const botNow = findBot(botId);
+    const podNow = findPodForBot(botId);
+    const leafNow = findTileLeafById(state.tileRoot, tileEl.dataset.tileId) || { id: tileEl.dataset.tileId, botId };
+    updateTileHeadEl(tileEl, leafNow, botNow, podNow);
+    updateTileBanner(tileEl, botNow, podNow);
     const scrollOpt = isFinalAssistant ? { scroll: "assistant", targetMsgSeq: msg.seq } : { scroll: "bottom" };
-    updateThreadTimeline(selectedBot(), selectedPod(), scrollOpt);
+    updateTileTimeline(tileEl, botNow, podNow, scrollOpt);
+    if (state.selectedBotId === botId) renderHeader();
   }
   renderSidebar();
 }
 
-function smartScroll() {
-  const el = $("#thread-scroll");
+function smartScroll(tileElArg = null) {
+  const tileEl = resolveTileEl(tileElArg);
+  const el = tileEl ? tileEl.querySelector(".thread-scroll") : null;
   if (!el) return;
-  const streamEl = $("#msg-stream");
-  if (streamEl) scrollForStreamingTurn(el, streamEl);
+  const streamEl = el.querySelector(".msg-stream");
+  if (streamEl) scrollForStreamingTurn(el, streamEl, tileEl);
   else if (isNearBottom(el)) el.scrollTop = el.scrollHeight;
-  else showLatestPill(true);
+  else showLatestPill(true, tileEl);
 }
 
 function handleTokenDelta(ev) {
@@ -21625,20 +23541,26 @@ function handleTokenDelta(ev) {
   stream.content += delta;
   if (evSeq > stream.seq) stream.seq = evSeq;
   applyBotState(botId, "thinking", "", evSeq);
-  if (botId === state.selectedBotId) {
+  if (!streamExisted) renderSidebar();
+  const tileEl = findTileElForBot(botId);
+  if (tileEl) {
+    const bot = findBot(botId);
+    const pod = findPodForBot(botId);
     if (!streamExisted || firstContent) {
-      updateThreadHead(selectedBot());
-      updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
+      const leaf = findTileLeafById(state.tileRoot, tileEl.dataset.tileId) || { id: tileEl.dataset.tileId, botId };
+      updateTileHeadEl(tileEl, leaf, bot, pod);
+      if (botId === state.selectedBotId) renderHeader();
+      updateTileTimeline(tileEl, bot, pod, { scroll: "bottom" });
     } else {
-      const el = $("#stream-content");
+      const el = tileEl.querySelector(".stream-content");
       if (el) {
         reconcileStreamContent(el, stream.content);
-        smartScroll();
+        smartScroll(tileEl);
       } else {
-        updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
+        updateTileTimeline(tileEl, bot, pod, { scroll: "bottom" });
       }
     }
-    scheduleUpdateTurnNav();
+    scheduleUpdateTurnNav(tileEl);
   }
 }
 
@@ -21659,29 +23581,35 @@ function handleReasoningDelta(ev) {
   stream.reasoning += delta;
   if (evSeq > stream.seq) stream.seq = evSeq;
   applyBotState(botId, "thinking", "", evSeq);
-  if (botId === state.selectedBotId) {
+  if (!streamExisted) renderSidebar();
+  const tileEl = findTileElForBot(botId);
+  if (tileEl) {
+    const bot = findBot(botId);
+    const pod = findPodForBot(botId);
     if (!streamExisted || first) {
-      updateThreadHead(selectedBot());
+      const leaf = findTileLeafById(state.tileRoot, tileEl.dataset.tileId) || { id: tileEl.dataset.tileId, botId };
+      updateTileHeadEl(tileEl, leaf, bot, pod);
+      if (botId === state.selectedBotId) renderHeader();
     }
-    const streamEl = $("#msg-stream");
-    const placeholderChip = $("#stream-thought-chip");
+    const streamEl = tileEl.querySelector(".msg-stream");
+    const placeholderChip = tileEl.querySelector(".stream-thought-chip");
     if (!streamEl || placeholderChip) {
-      updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
+      updateTileTimeline(tileEl, bot, pod, { scroll: "bottom" });
       return;
     }
-    const el = $("#stream-reasoning");
+    const el = tileEl.querySelector(".stream-reasoning");
     if (el) {
       const nearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
       el.textContent = combinePriorAndLiveThoughts(el.dataset.priorThoughts, stream.reasoning);
       if (nearEnd) el.scrollTop = el.scrollHeight;
     }
-    const liveEl = $("#stream-thought-live");
+    const liveEl = tileEl.querySelector(".stream-thought-live");
     if (liveEl) {
       liveEl.hidden = false;
       liveEl.textContent = combinePriorAndLiveThoughts(liveEl.dataset.priorThoughts, stream.reasoning);
       liveEl.scrollTop = liveEl.scrollHeight;
     }
-    smartScroll();
+    smartScroll(tileEl);
   }
 }
 
@@ -21691,10 +23619,17 @@ function handleBotState(ev) {
   const p = ev.payload || {};
   applyBotState(botId, p.state, p.current_activity ?? p.activity, p.seq);
   renderSidebar();
+  const tileEl = findTileElForBot(botId);
+  if (tileEl) {
+    const bot = findBot(botId);
+    const pod = findPodForBot(botId);
+    const leaf = findTileLeafById(state.tileRoot, tileEl.dataset.tileId) || { id: tileEl.dataset.tileId, botId };
+    updateTileHeadEl(tileEl, leaf, bot, pod);
+    updateTileBanner(tileEl, bot, pod);
+    updateTileTimeline(tileEl, bot, pod, { scroll: "bottom" });
+  }
   if (state.selectedBotId === botId) {
-    updateThreadHead(selectedBot());
-    updateThreadBanner(selectedBot(), selectedPod());
-    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
+    renderHeader();
   }
 }
 
@@ -21703,24 +23638,31 @@ function handleBotCreated(ev) {
   const botId = ev.bot_id || payload.id;
   const podId = ev.pod_id || payload.pod_id;
   if (!botId || !podId) return;
-  const pod = state.pods.find((p) => p.id === podId);
-  if (!pod || isPodLocked(pod)) return;
-  if (!Array.isArray(pod.bots)) pod.bots = [];
-  if (isTaskBot(payload)) {
-    const parentId = payload.parent_bot_id;
-    const parent = pod.bots.find((b) => b.id === parentId);
-    if (parent) {
-      if (!Array.isArray(parent.tasks)) parent.tasks = [];
-      const i = parent.tasks.findIndex((t) => t.id === botId);
-      if (i >= 0) parent.tasks[i] = payload;
-      else parent.tasks.push(payload);
-      parent.tasks.sort((a, b) => (a.task_seq || 0) - (b.task_seq || 0));
+  if (!upsertBotOrTaskInPods({ ...payload, id: botId, pod_id: podId }, podId)) return;
+
+  const leaf = findTileLeafByBotId(state.tileRoot, botId);
+  if (leaf) {
+    if (!leaf.podId && podId) {
+      leaf.podId = podId;
+      persistTileLayout();
     }
-  } else {
-    const i = pod.bots.findIndex((b) => b.id === botId);
-    if (i >= 0) pod.bots[i] = payload;
-    else pod.bots.push(payload);
+    const tileEl = getTileElById(leaf.id);
+    if (tileEl) {
+      reconcileMountedTileEl(tileEl, leaf, isMultiTileActive(), { scroll: "bottom" });
+      syncSinglePaneLegacyIds();
+    }
+    if (leaf.id === state.focusedTileId) {
+      syncFocusedSelectionFromTileTree();
+      state.mountedBotId = state.selectedBotId || null;
+      syncWorkspacePane();
+    }
+    const thread = getThread(botId);
+    if (!thread.loaded && !thread.loading) {
+      void loadThread(botId, { scroll: "bottom" });
+    }
+    sendPresence();
   }
+
   renderSidebar();
   if (!state.userMenuOpen) renderHeader();
   refreshOpenPodBotsPane();
@@ -21749,16 +23691,22 @@ function handleBotUpdated(ev) {
   }
   renderSidebar();
   if (!state.userMenuOpen) renderHeader();
-  const sel = selectedBot();
-  if (sel) {
-    const pod = findPodForBot(sel.id);
-    if (botId === sel.id) {
-      updateComposerSettingsMenu();
-      updateThreadHead(sel);
-      updateThreadBanner(sel, pod);
-      updateThreadTimeline(sel, pod, { scroll: "keep" });
-    } else if (document.querySelector(`.msg.bot-inbound[data-sender-bot-id="${CSS.escape(botId)}"]`)) {
-      updateThreadTimeline(sel, pod, { scroll: "keep" });
+  const tileEl = findTileElForBot(botId);
+  if (tileEl) {
+    const pod = findPodForBot(botId);
+    const leaf = findTileLeafById(state.tileRoot, tileEl.dataset.tileId) || { id: tileEl.dataset.tileId, botId };
+    updateComposerSettingsMenu(bot);
+    updateTileHeadEl(tileEl, leaf, bot, pod);
+    updateTileBanner(tileEl, bot, pod);
+    updateTileTimeline(tileEl, bot, pod, { scroll: "keep" });
+  }
+  const escSender = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(botId) : botId;
+  for (const leaf of getVisibleTileLeaves()) {
+    if (!leaf.botId || leaf.botId === botId) continue;
+    const otherTile = getTileElById(leaf.id);
+    if (otherTile && otherTile.querySelector(`.msg.bot-inbound[data-sender-bot-id="${escSender}"]`)) {
+      const otherBot = findBot(leaf.botId);
+      if (otherBot) updateTileTimeline(otherTile, otherBot, findPodForBot(otherBot.id), { scroll: "keep" });
     }
   }
   if (bot.archived) {
@@ -21796,10 +23744,12 @@ function handleBotDeleted(ev) {
   // A deleted task (always closed before delete) switches cleanly to its parent.
   deselectArchivedOrRemovedBot(botId, podId, parentBotId || undefined);
   state.lastInterruptedCaptionByBot.delete(botId);
-  // If the parent is the thread on screen, re-render its timeline so historical
+  // If the parent is visible in any tile, re-render its timeline so historical
   // task_event cards for the now-missing task flip to non-clickable "(deleted)".
-  if (parentBotId && state.selectedBotId === parentBotId) {
-    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "keep" });
+  const parentTile = parentBotId ? findTileElForBot(parentBotId) : null;
+  if (parentTile) {
+    const parentBot = findBot(parentBotId);
+    if (parentBot) updateTileTimeline(parentTile, parentBot, findPodForBot(parentBotId), { scroll: "keep" });
   }
   renderSidebar();
   refreshOpenPodBotsPane();
@@ -21819,22 +23769,24 @@ function handlePodVMStatus(ev) {
     const nowLocked = isPodLocked(pod);
     renderSidebar();
 
-    // Scrub chat state while locked, and drop the chat log + composer if the
-    // selected bot lives in this Pod.
+    // Scrub chat state while locked, and drop the chat log + composer on every
+    // tile showing a bot in this Pod.
     if (nowLocked) {
       purgeLockedPodClientState(podId);
+      const ws = state.workspaceByPod.get(podId);
+      if (ws) {
+        ws.locked = true;
+        ws.hydratedTree = false;
+      }
       const lockedSelPod = selectedPod();
-      if (lockedSelPod && lockedSelPod.id === podId) {
+      const hasTiledLeaf = collectTileLeaves(state.tileRoot).some((l) => l.podId === podId);
+      if ((lockedSelPod && lockedSelPod.id === podId) || hasTiledLeaf) {
         state.mountedBotId = null;
         renderMain();
-        const ws = state.workspaceByPod.get(podId);
-        if (ws) {
-          ws.locked = true;
-          ws.hydratedTree = false;
-        }
         syncWorkspacePane();
         renderHeader();
       }
+      sendPresence();
     }
 
     const selPod = selectedPod();
@@ -21852,7 +23804,13 @@ function handlePodVMStatus(ev) {
       }
     }
 
-    updateThreadBanner(selectedBot(), selPod);
+    updateGlobalAutoLockBannerSlot();
+    for (const leaf of getVisibleTileLeaves()) {
+      const tEl = getTileElById(leaf.id);
+      if (!tEl) continue;
+      const resolved = resolveLeafBotAndPod(leaf);
+      updateTileBanner(tEl, resolved.bot, resolved.pod);
+    }
     syncAutoLockWarnings({ skipSidebarRender: true, skipBannerRender: true });
     if (selPod && selPod.id === podId && selectedBot()) {
       if (nowLocked !== prevLocked) syncWorkspacePane();
@@ -21889,7 +23847,8 @@ function handleCheckpointCreated(ev) {
   if (ssePodLocked(ev)) return;
   const thread = getThread(botId);
   if (!thread.checkpoints.some((c) => c.id === cp.id)) thread.checkpoints.push(cp);
-  if (state.selectedBotId === botId) updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "bottom" });
+  const tileEl = findTileElForBot(botId);
+  if (tileEl) updateTileTimeline(tileEl, findBot(botId), findPodForBot(botId), { scroll: "bottom" });
 }
 
 function handleLogEntry(ev) {
@@ -22012,7 +23971,9 @@ document.addEventListener("click", (e) => {
     const parsed = parseWorkspaceHref(rawHref);
     if (parsed) {
       e.preventDefault();
-      const pod = selectedPod();
+      const tileEl = anchor.closest(".chat-tile");
+      if (tileEl && tileEl.dataset.tileId) focusTile(tileEl.dataset.tileId);
+      const pod = (tileEl && podForTileEl(tileEl)) || selectedPod();
       if (pod) {
         openWorkspaceTarget(pod.id, parsed.path, {
           startLine: parsed.startLine,
@@ -22031,6 +23992,9 @@ document.addEventListener("click", (e) => {
   if (!el) return;
   const action = el.dataset.action;
   switch (action) {
+    case "close-tile":
+      closeTile(el.dataset.tileId);
+      break;
     case "close-modal":
       closeModal();
       break;
@@ -22041,7 +24005,7 @@ document.addEventListener("click", (e) => {
       if (sidebarCollapsed()) setSidebarCollapsed(false);
       break;
     case "scroll-latest":
-      scrollToLatest();
+      scrollToLatest(el);
       break;
     case "disconnect-retry":
       void attemptSSEReconnect({ resetBackoff: true });
@@ -22050,10 +24014,10 @@ document.addEventListener("click", (e) => {
       location.reload();
       break;
     case "jump-turn-prev":
-      jumpUserTurn(-1);
+      jumpUserTurn(-1, el);
       break;
     case "jump-turn-next":
-      jumpUserTurn(1);
+      jumpUserTurn(1, el);
       break;
     // /workspace File Browser & Viewer (and Pod-wide tmux Terminal)
     case "toggle-pane-menu":
@@ -22796,27 +24760,42 @@ document.addEventListener("click", (e) => {
       break;
     case "toggle-thought": {
       const key = el.dataset.key;
-      if (state.openThoughts.has(key)) state.openThoughts.delete(key);
-      else state.openThoughts.add(key);
+      const legacyKey = el.dataset.legacyKey || "";
+      if (state.openThoughts.has(key) || (legacyKey && state.openThoughts.has(legacyKey))) {
+        state.openThoughts.delete(key);
+        if (legacyKey) state.openThoughts.delete(legacyKey);
+      } else {
+        state.openThoughts.add(key);
+      }
       persistOpenThoughts();
-      const bot = selectedBot();
-      if (bot) updateThreadTimeline(bot, selectedPod());
+      const tileEl = resolveTileEl(el);
+      const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
+      if (bot) updateThreadTimeline(bot, findPodForBot(bot.id), {}, tileEl);
       break;
     }
     case "toggle-activity": {
       const key = el.dataset.key;
-      if (state.openGroups.has(key)) state.openGroups.delete(key);
-      else state.openGroups.add(key);
+      const legacyKey = el.dataset.legacyKey || "";
+      if (state.openGroups.has(key) || (legacyKey && state.openGroups.has(legacyKey))) {
+        state.openGroups.delete(key);
+        if (legacyKey) state.openGroups.delete(legacyKey);
+      } else {
+        state.openGroups.add(key);
+      }
       persistOpenGroups();
-      const bot = selectedBot();
-      if (bot) updateThreadTimeline(bot, selectedPod());
+      const tileEl = resolveTileEl(el);
+      const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
+      if (bot) updateThreadTimeline(bot, findPodForBot(bot.id), {}, tileEl);
       break;
     }
     case "toggle-activity-tall": {
       state.tallDrawers = !state.tallDrawers;
       persistTallDrawers();
-      const bot = selectedBot();
-      if (bot) updateThreadTimeline(bot, selectedPod());
+      for (const leaf of getVisibleTileLeaves()) {
+        const tileEl = getTileElById(leaf.id);
+        const resolved = resolveLeafBotAndPod(leaf);
+        if (tileEl && resolved.bot) updateTileTimeline(tileEl, resolved.bot, resolved.pod);
+      }
       break;
     }
     case "toggle-tool-fail": {
@@ -22824,8 +24803,9 @@ document.addEventListener("click", (e) => {
       if (!key) break;
       if (state.openToolFailures.has(key)) state.openToolFailures.delete(key);
       else state.openToolFailures.add(key);
-      const bot = selectedBot();
-      if (bot) updateThreadTimeline(bot, selectedPod(), { scroll: "keep" });
+      const tileEl = resolveTileEl(el);
+      const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
+      if (bot) updateThreadTimeline(bot, findPodForBot(bot.id), { scroll: "keep" }, tileEl);
       break;
     }
     case "pod-tab":
@@ -22913,10 +24893,10 @@ document.addEventListener("click", (e) => {
       break;
     // Composer & media
     case "toggle-attach-menu":
-      toggleComposerMenu("composer-attach-menu", "composer-plus-btn");
+      toggleComposerMenu("composer-attach-menu", "composer-plus-btn", el);
       break;
     case "toggle-input-settings":
-      toggleComposerMenu("composer-settings-menu", "composer-settings-btn");
+      toggleComposerMenu("composer-settings-menu", "composer-settings-btn", el);
       break;
     case "open-draw":
       closeComposerMenus();
@@ -22924,22 +24904,27 @@ document.addEventListener("click", (e) => {
       break;
     case "open-image-picker": {
       closeComposerMenus();
-      const fi = $("#composer-file");
+      const tileEl = resolveTileEl(el);
+      const fi = tileEl ? tileEl.querySelector(".composer-file") : null;
       if (fi) fi.click();
       break;
     }
     case "open-file-picker": {
       closeComposerMenus();
-      const gfi = $("#composer-generic-file");
+      const tileEl = resolveTileEl(el);
+      const gfi = tileEl ? tileEl.querySelector(".composer-generic-file") : null;
       if (gfi) gfi.click();
       break;
     }
     case "start-interview":
-      startInterview();
+      startInterview(el);
       break;
-    case "voice-toggle":
-      toggleVoice();
+    case "voice-toggle": {
+      const tileEl = resolveTileEl(el);
+      const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
+      toggleVoice(bot ? { kind: "composer", botId: bot.id } : undefined);
       break;
+    }
     case "voice-auto-send":
       setVoiceAutoSend(!voiceAutoSend());
       updateVoiceAutoSendButton();
@@ -22959,12 +24944,12 @@ document.addEventListener("click", (e) => {
       const next = !Boolean(bot.tts_enabled);
       bot.tts_enabled = next;
       if (!next) cancelBotSpeech(botId);
-      updateComposerSettingsMenu();
+      updateComposerSettingsMenu(bot);
       renderSidebar();
       api(`/api/bots/${encodeURIComponent(botId)}/tts`, { method: "POST", body: { tts_enabled: next } }).catch((err) => {
         bot.tts_enabled = !next;
         cancelBotSpeech(botId);
-        updateComposerSettingsMenu();
+        updateComposerSettingsMenu(bot);
         renderSidebar();
         toast(err.message, "error");
       });
@@ -23022,21 +25007,38 @@ document.addEventListener("click", (e) => {
     case "voice-done":
       finishVoice(true);
       break;
-    case "voice-interview-other":
-      toggleVoice({ kind: "interview-other", interviewId: el.dataset.interviewId, qid: el.dataset.qid });
+    case "voice-interview-other": {
+      const tileBot = botForTileEl(resolveTileEl(el));
+      toggleVoice({
+        kind: "interview-other",
+        interviewId: el.dataset.interviewId,
+        qid: el.dataset.qid,
+        botId: (tileBot && tileBot.id) || "",
+      });
       break;
-    case "voice-interview-notes":
-      toggleVoice({ kind: "interview-notes", interviewId: el.dataset.interviewId });
+    }
+    case "voice-interview-notes": {
+      const tileBot = botForTileEl(resolveTileEl(el));
+      toggleVoice({
+        kind: "interview-notes",
+        interviewId: el.dataset.interviewId,
+        botId: (tileBot && tileBot.id) || "",
+      });
       break;
+    }
     case "annotate-attachment": {
-      const bot = selectedBot();
+      const tileEl = resolveTileEl(el);
+      const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
+      if (!bot) break;
       const atts = getAttachments(bot.id);
       const att = atts[parseInt(el.dataset.index, 10)];
       if (att && att.url) openDrawStudio({ imageSrc: att.url });
       break;
     }
     case "remove-attachment": {
-      const bot = selectedBot();
+      const tileEl = resolveTileEl(el);
+      const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
+      if (!bot) break;
       const atts = getAttachments(bot.id);
       const removed = atts.splice(parseInt(el.dataset.index, 10), 1)[0];
       if (removed && removed.xhr) {
@@ -23143,7 +25145,7 @@ document.addEventListener("click", (e) => {
       dismissBotAlert(el.dataset.botId, el.dataset.alertId);
       break;
     case "jump-alert-msg":
-      jumpToAlertMsg(el.dataset.seq);
+      jumpToAlertMsg(el.dataset.seq, el);
       break;
     // Drawing studio
     case "draw-tool": {
@@ -23367,12 +25369,23 @@ window.addEventListener("blur", () => {
 function togglePod(id) {
   const pod = state.pods.find((p) => p.id === id);
   if (pod && isPodLocked(pod)) {
-    state.selectedBotId = null;
-    state.selectedLockedPodId = id;
-    state.mountedBotId = null;
-    renderSidebar();
-    renderMain();
-    syncWorkspacePane();
+    const existingLeaf = collectTileLeaves(state.tileRoot).find((l) => l.podId === id);
+    if (existingLeaf) {
+      focusTile(existingLeaf.id);
+    } else if (collectTileLeaves(state.tileRoot).length <= 1) {
+      const leaf = createTileLeaf("", id);
+      state.tileRoot = leaf;
+      state.focusedTileId = leaf.id;
+      state.selectedBotId = null;
+      state.selectedLockedPodId = id;
+      state.mountedBotId = null;
+      persistTileLayout();
+      persistSelectedBot();
+      renderSidebar();
+      renderMain();
+      syncWorkspacePane();
+      sendPresence();
+    }
     openUnlockPodModal(id);
     return;
   }
@@ -23383,7 +25396,10 @@ function togglePod(id) {
 }
 
 function toggleCheckpoint(el) {
-  const summary = document.getElementById("cp-" + el.dataset.checkpointId);
+  const tileEl = resolveTileEl(el);
+  const cpId = "cp-" + el.dataset.checkpointId;
+  const escCpId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(cpId) : cpId;
+  const summary = (tileEl && tileEl.querySelector("#" + escCpId)) || document.getElementById(cpId);
   if (!summary) return;
   const hidden = summary.hidden;
   summary.hidden = !hidden;
@@ -23729,7 +25745,10 @@ async function init() {
   let mobileKeyboardWasOpen = false;
   const onViewportResizeForComposer = () => {
     const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
-    const ta = $("#composer-input");
+    const activeEl = document.activeElement;
+    const ta =
+      (activeEl && activeEl.classList && activeEl.classList.contains("composer-input") ? activeEl : null) ||
+      (getFocusedTileEl() && getFocusedTileEl().querySelector(".composer-input"));
     if (isMobileDrawerViewport() && ta && document.activeElement === ta) {
       if (lastMobileViewportH - h >= 120) {
         mobileKeyboardWasOpen = true;
@@ -23743,7 +25762,7 @@ async function init() {
       mobileKeyboardWasOpen = false;
     }
     lastMobileViewportH = h;
-    if (ta) autosize(ta);
+    $$("#main .composer-input").forEach((inp) => autosize(inp));
   };
   window.addEventListener("resize", onViewportResizeForComposer);
   if (window.visualViewport) {
@@ -23754,11 +25773,13 @@ async function init() {
   setupWorkspaceTreeResizer();
   wireWorkspaceDragDrop();
   wireSidebarReorder();
+  wireChatTileDragAndFocus();
+  setupChatTileResizers();
   configureMarkdown();
   configureMermaid();
   initPrimaryAudioCoordinator();
 
-  // Clear unread for the selected bot when the tab becomes visible again,
+  // Clear unread for all visible tiles when the tab becomes visible again,
   // proactively refresh stale state after backgrounding (e.g. Android TWA wake),
   // and report focused-tab presence so the server can suppress duplicate pushes.
   let lastHiddenAt = 0;
@@ -23767,9 +25788,8 @@ async function init() {
       const hiddenMs = lastHiddenAt > 0 ? Date.now() - lastHiddenAt : 0;
       lastHiddenAt = 0;
       syncAutoLockWarnings();
-      if (state.selectedBotId) {
-        const pod = selectedPod();
-        if (pod && !isPodLocked(pod)) markBotRead(state.selectedBotId);
+      for (const bid of getVisibleTileBotIds()) {
+        markBotRead(bid);
       }
       const sseStale =
         state.sse !== "open" ||
@@ -23823,7 +25843,7 @@ async function init() {
       if (state.selectedBotId !== id) {
         selectBot(id);
       } else {
-        scrollToLatest();
+        scrollToLatest(findTileElForBot(id));
         markBotRead(id);
       }
       closeModal();
@@ -23841,12 +25861,19 @@ async function init() {
     }
     const lockedPods = state.pods.filter((p) => isPodLocked(p));
     if (lockedPods.length > 0) {
-      state.selectedBotId = null;
-      state.selectedLockedPodId = lockedPods[0].id;
-      state.mountedBotId = null;
-      persistSelectedBot();
-      renderSidebar();
-      renderMain();
+      if (collectTileLeaves(state.tileRoot).length <= 1) {
+        const leaf = createTileLeaf("", lockedPods[0].id);
+        state.tileRoot = leaf;
+        state.focusedTileId = leaf.id;
+        state.selectedBotId = null;
+        state.selectedLockedPodId = lockedPods[0].id;
+        state.mountedBotId = null;
+        persistTileLayout();
+        persistSelectedBot();
+        renderSidebar();
+        renderMain();
+        sendPresence();
+      }
       toast("That bot lives in a locked encrypted Pod — unlock it to open it", "warn");
     } else {
       toast(`Bot "${id}" not found`, "warn");

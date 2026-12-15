@@ -1,6 +1,7 @@
 package actor
 
 import (
+	"strings"
 	"sync"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -21,10 +22,11 @@ const subscriberBuffer = 256
 const subscriberDeltaHeadroom = 3 // numerator over 4 (i.e. 3/4 capacity)
 
 // presenceSlot is the per-SSE-connection focused-view state. A client reports
-// which bot it is currently viewing and whether the tab is visible.
+// which bot(s) it is currently viewing (single pane or multi-tile) and whether
+// the tab is visible.
 type presenceSlot struct {
 	user    string
-	botID   string
+	botIDs  map[string]struct{}
 	visible bool
 }
 
@@ -209,23 +211,65 @@ func (h *EventHub) SubscribeClientWithRole(userID string, isAdmin bool) (string,
 	return clientID, ch, unsubscribe
 }
 
-// SetPresence records the focused bot visibility for an active client. Unknown
-// or already-closed client IDs are ignored.
-func (h *EventHub) SetPresence(clientID, botID string, visible bool) {
+// SetPresence records the visible bot(s) for an active client (union of botID
+// and visibleBotIDs, capped at model.MaxPresenceVisibleBots unique non-empty
+// IDs). The set is built outside h.mu so map allocation and string trimming
+// never block concurrent EventHub.Publish calls. Unknown or already-closed
+// client IDs are ignored.
+func (h *EventHub) SetPresence(clientID, botID string, visible bool, visibleBotIDs ...string) {
+	if clientID == "" {
+		return
+	}
+	capHint := 1 + len(visibleBotIDs)
+	if capHint > model.MaxPresenceVisibleBots {
+		capHint = model.MaxPresenceVisibleBots
+	}
+	var set map[string]struct{}
+	addID := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return
+		}
+		if set == nil {
+			set = make(map[string]struct{}, capHint)
+		}
+		if _, exists := set[id]; exists {
+			return
+		}
+		if len(set) >= model.MaxPresenceVisibleBots {
+			return
+		}
+		set[id] = struct{}{}
+	}
+	addID(botID)
+	for _, raw := range visibleBotIDs {
+		if len(set) >= model.MaxPresenceVisibleBots {
+			break
+		}
+		addID(raw)
+	}
+
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if slot, ok := h.presence[clientID]; ok {
-		slot.botID = botID
+		slot.botIDs = set
 		slot.visible = visible
 	}
+	h.mu.Unlock()
 }
 
 // IsBotFocused reports whether any active SSE client is visibly viewing botID.
 func (h *EventHub) IsBotFocused(botID string) bool {
+	botID = strings.TrimSpace(botID)
+	if botID == "" {
+		return false
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for _, slot := range h.presence {
-		if slot.visible && slot.botID == botID {
+		if !slot.visible {
+			continue
+		}
+		if _, ok := slot.botIDs[botID]; ok {
 			return true
 		}
 	}
@@ -235,10 +279,17 @@ func (h *EventHub) IsBotFocused(botID string) bool {
 // IsBotFocusedByUser reports whether userID has an active visible SSE client
 // currently viewing botID.
 func (h *EventHub) IsBotFocusedByUser(userID, botID string) bool {
+	botID = strings.TrimSpace(botID)
+	if botID == "" {
+		return false
+	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for _, slot := range h.presence {
-		if slot.visible && slot.user == userID && slot.botID == botID {
+		if !slot.visible || slot.user != userID {
+			continue
+		}
+		if _, ok := slot.botIDs[botID]; ok {
 			return true
 		}
 	}

@@ -978,7 +978,7 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
 .bot-row-settings { flex: 0 0 auto; }
 
 /* -------------------------------------------------------------------- main */
-.main { flex: 1 1 0%; min-width: 0; display: flex; flex-direction: column; }
+.main { flex: 1 1 0%; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
 
 /* ------------------------------------------------------- workspace pane */
 /* Slim tall quickbar by default; it widens to a two-column tree+viewer layout
@@ -2331,7 +2331,8 @@ button.turn-live-status:hover {
 .composer-icon-btn:hover { color: var(--text); border-color: var(--accent-soft); background: var(--bg-2); }
 .composer-icon-btn.menu-open { border-color: var(--accent-soft); color: var(--text); background: var(--bg-2); }
 .composer-icon-btn svg { display: block; }
-#composer-plus-btn { font-size: 18px; font-weight: 500; }
+#composer-plus-btn,
+.composer-plus-btn { font-size: 18px; font-weight: 500; }
 .composer-settings-btn.has-active { border-color: var(--accent-soft); color: var(--accent); background: rgba(79, 156, 249, 0.12); }
 
 .composer-popover {
@@ -2607,7 +2608,8 @@ button.turn-live-status:hover {
   -webkit-touch-callout: none;
   touch-action: manipulation;
 }
-#send-btn { min-height: 40px; }
+#send-btn,
+.composer-send-btn { min-height: 40px; }
 .voice-btn.recording, .voice-btn.ptt-holding { border-color: var(--red); color: var(--red); background: rgba(248, 81, 73, 0.12); animation: pulse 1.1s infinite; }
 .voice-btn.transcribing, .voice-btn.requesting { opacity: 0.55; cursor: default; }
 .voice-btn.stt-disabled { opacity: 0.45; color: var(--text-faint); border-color: var(--border); cursor: not-allowed; }
@@ -4372,7 +4374,8 @@ body.ws-narrow .ws-close-wide { display: none; }
   justify-content: center;
   margin-top: 6px;
 }
-#thread-composer-slot[hidden] { display: none; }
+#thread-composer-slot[hidden],
+.thread-composer-slot[hidden] { display: none; }
 
 .ws-file-toolbar {
   flex: 0 0 auto;
@@ -5022,17 +5025,21 @@ body.ws-narrow .ws-close-wide { display: none; }
     min-height: 36px;
     padding: 4px 9px;
   }
-  #send-btn {
+  #send-btn,
+  .composer-send-btn {
     display: none;
     min-height: 36px;
     padding: 6px 12px;
   }
-  .composer.has-content:not(.is-focused) #send-btn {
+  .composer.has-content:not(.is-focused) #send-btn,
+  .composer.has-content:not(.is-focused) .composer-send-btn {
     display: inline-flex;
   }
   .composer.is-focused .composer-menu-wrap,
   .composer.is-focused #voice-mic-btn,
-  .composer.is-focused #send-btn {
+  .composer.is-focused .voice-btn,
+  .composer.is-focused #send-btn,
+  .composer.is-focused .composer-send-btn {
     display: none;
   }
   .composer-popover.left {
@@ -6180,3 +6187,314 @@ body.ws-narrow .ws-close-wide { display: none; }
 
 /* Task-owned schedule rows. */
 .task-schedule-pill { color: var(--purple); border-color: rgba(180, 136, 249, 0.45); background: rgba(180, 136, 249, 0.12); }
+
+/* ------------------------------------------------------------------ */
+/* Tiling chat window (recursive binary splits, resizers & drop zones) */
+/* ------------------------------------------------------------------ */
+
+.task-row[draggable="true"] {
+  cursor: grab;
+}
+.task-row[draggable="true"]:active {
+  cursor: grabbing;
+}
+.task-row.is-dragging {
+  opacity: 0.45;
+}
+
+/* Secondary indicator on sidebar rows that are open in an unfocused tile */
+.bot-row.is-tiled:not(.selected),
+.task-row.is-tiled:not(.selected) {
+  background: rgba(79, 156, 249, 0.07);
+  box-shadow: inset 2px 0 0 0 rgba(79, 156, 249, 0.48);
+  color: var(--text);
+}
+
+.tiles-global-banner-slot {
+  flex: 0 0 auto;
+}
+.tiles-global-banner-slot[hidden] {
+  display: none;
+}
+
+.chat-tile-root {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-tile-split {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+.chat-tile-split.dir-horizontal {
+  flex-direction: row;
+}
+.chat-tile-split.dir-vertical {
+  flex-direction: column;
+}
+
+.chat-tile-branch {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-tile-resizer {
+  flex: 0 0 6px;
+  background: var(--bg-2);
+  position: relative;
+  z-index: 6;
+  transition: background 0.12s ease;
+  touch-action: none;
+}
+.chat-tile-resizer.dir-horizontal {
+  width: 6px;
+  cursor: col-resize;
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+}
+.chat-tile-resizer.dir-vertical {
+  height: 6px;
+  cursor: row-resize;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.chat-tile-resizer:hover,
+.chat-tile-resizer.is-dragging {
+  background: rgba(79, 156, 249, 0.42);
+}
+
+.chat-tile {
+  position: relative;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-0);
+}
+.chat-tile.is-tile-dragging {
+  opacity: 0.72;
+}
+
+/* Single-pane mode: zero visual chrome overhead (identical to legacy view) */
+.chat-tile.is-single {
+  box-shadow: none;
+}
+
+/* Multi-tile mode: compact per-tile header + crisp focus highlight */
+#main.is-multi-tile .chat-tile {
+  transition: box-shadow 0.12s ease;
+}
+#main.is-multi-tile .chat-tile.is-focused::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 12;
+  box-shadow: inset 0 0 0 1.5px rgba(79, 156, 249, 0.58);
+}
+
+.chat-tile-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 2px 6px 2px 10px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+}
+.chat-tile-head[hidden] {
+  display: none;
+}
+.chat-tile-head[draggable="true"] {
+  cursor: grab;
+}
+.chat-tile-head[draggable="true"]:active {
+  cursor: grabbing;
+}
+#main.is-multi-tile .chat-tile.is-focused > .chat-tile-head {
+  background: linear-gradient(90deg, rgba(79, 156, 249, 0.14) 0%, rgba(79, 156, 249, 0.04) 70%, var(--bg-1) 100%);
+  border-bottom-color: rgba(79, 156, 249, 0.36);
+}
+
+.chat-tile-badge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.chat-tile-badge .tile-status-dot {
+  flex: 0 0 auto;
+}
+.chat-tile-badge .tile-parent-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 140px;
+}
+.chat-tile-badge .tile-sep {
+  color: var(--text-faint);
+  font-size: 12px;
+  flex: 0 0 auto;
+}
+.chat-tile-badge .tile-bot-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#main.is-multi-tile .chat-tile.is-focused .chat-tile-badge .tile-bot-name {
+  color: var(--text);
+}
+.chat-tile-badge .tile-pod-sub {
+  font-size: 11px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-tile-badge .tile-pod-sub::before {
+  content: "· ";
+}
+.chat-tile-badge .tile-locked-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--amber);
+  border: 1px solid rgba(227, 179, 65, 0.42);
+  background: rgba(227, 179, 65, 0.1);
+}
+.chat-tile-badge .thread-state-pill {
+  padding: 1px 7px;
+  font-size: 10px;
+  flex: 0 0 auto;
+}
+
+.chat-tile-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+.chat-tile-stop {
+  padding: 1px 6px;
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+.chat-tile-menu,
+.chat-tile-close {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  line-height: 1;
+}
+.chat-tile-close:hover {
+  color: #fff;
+  background: rgba(248, 81, 73, 0.24);
+  border-color: rgba(248, 81, 73, 0.55);
+}
+
+#main.is-multi-tile .thread-scroll {
+  padding: 14px 40px 20px 14px;
+}
+
+/* Directional drag-and-drop split preview overlay */
+.chat-tile-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 45;
+  pointer-events: none;
+}
+.chat-tile-drop-overlay[hidden] {
+  display: none;
+}
+
+.chat-tile-drop-preview {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  border-radius: 10px;
+  border: 2px solid var(--accent);
+  background: rgba(79, 156, 249, 0.18);
+  box-shadow: inset 0 0 28px rgba(79, 156, 249, 0.18), 0 8px 28px rgba(0, 0, 0, 0.38);
+  backdrop-filter: blur(2px);
+  transition: top 0.08s ease, right 0.08s ease, bottom 0.08s ease, left 0.08s ease, width 0.08s ease, height 0.08s ease;
+}
+.chat-tile-drop-preview.zone-top {
+  top: 6px;
+  left: 6px;
+  right: 6px;
+  height: calc(50% - 9px);
+}
+.chat-tile-drop-preview.zone-bottom {
+  bottom: 6px;
+  left: 6px;
+  right: 6px;
+  height: calc(50% - 9px);
+}
+.chat-tile-drop-preview.zone-left {
+  top: 6px;
+  bottom: 6px;
+  left: 6px;
+  width: calc(50% - 9px);
+}
+.chat-tile-drop-preview.zone-right {
+  top: 6px;
+  bottom: 6px;
+  right: 6px;
+  width: calc(50% - 9px);
+}
+.chat-tile-drop-preview.zone-center {
+  inset: 6px;
+}
+.chat-tile-drop-preview.is-noop {
+  border-color: var(--border-strong);
+  border-style: dashed;
+  background: rgba(16, 20, 29, 0.34);
+  box-shadow: none;
+}
+
+.chat-tile-drop-label {
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(11, 15, 23, 0.92);
+  border: 1px solid rgba(79, 156, 249, 0.58);
+  color: #eef5ff;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.15px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+.chat-tile-drop-preview.is-noop .chat-tile-drop-label {
+  border-color: var(--border-strong);
+  color: var(--text-dim);
+}

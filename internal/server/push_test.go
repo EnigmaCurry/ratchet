@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -412,6 +413,123 @@ func TestPresenceEndpoint(t *testing.T) {
 	rec = doReq(t, srv, http.MethodPost, "/api/presence", `{"client_id":"nope","bot_id":"bot-1","visible":true}`, authHdr)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("unknown client presence expected 204, got %d", rec.Code)
+	}
+}
+
+func TestMultiBotPresenceEndpointAndClientExpiry(t *testing.T) {
+	st := newPushStore(t)
+	cfg := config.Config{AuthUserHeader: "X-Forwarded-User"}
+	hub := actor.NewEventHub()
+	srv := newPushServer(t, cfg, st, hub, nil)
+
+	clientA, _, unsubA := hub.SubscribeClient(testUser)
+	defer unsubA()
+	clientB, _, unsubB := hub.SubscribeClient(testUser)
+	defer unsubB()
+
+	// Tab A tiles bot-1 (focused), bot-2, and task-3; union of bot_id + visible_bot_ids is tracked.
+	rec := doReq(t, srv, http.MethodPost, "/api/presence",
+		`{"client_id":"`+clientA+`","bot_id":"bot-1","visible_bot_ids":["bot-2","task-3"],"visible":true}`,
+		authHdr)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("multi-bot presence expected 204, got %d: %s", rec.Code, rec.Body.String())
+	}
+	for _, id := range []string{"bot-1", "bot-2", "task-3"} {
+		if !hub.IsBotFocused(id) {
+			t.Fatalf("expected %s focused", id)
+		}
+		if !hub.IsBotFocusedByUser(testUser, id) {
+			t.Fatalf("expected %s focused by %s", id, testUser)
+		}
+		if hub.IsBotFocusedByUser("other@example.com", id) {
+			t.Fatalf("%s must not appear focused for unrelated user", id)
+		}
+	}
+	if hub.IsBotFocused("bot-4") {
+		t.Fatal("non-visible bot-4 must not be focused")
+	}
+
+	// Tab B views bot-4 via visible_bot_ids alone (omitting bot_id).
+	rec = doReq(t, srv, http.MethodPost, "/api/presence",
+		`{"client_id":"`+clientB+`","visible_bot_ids":["bot-4"],"visible":true}`,
+		authHdr)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("tab B presence expected 204, got %d", rec.Code)
+	}
+	if !hub.IsBotFocused("bot-4") {
+		t.Fatal("expected bot-4 focused from tab B")
+	}
+
+	// Tab A closes tile bot-2 (update replaces Tab A's visible set cleanly).
+	rec = doReq(t, srv, http.MethodPost, "/api/presence",
+		`{"client_id":"`+clientA+`","bot_id":"bot-1","visible_bot_ids":["bot-1","task-3"],"visible":true}`,
+		authHdr)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("update presence expected 204, got %d", rec.Code)
+	}
+	if hub.IsBotFocused("bot-2") {
+		t.Fatal("expected closed tile bot-2 unfocused after update")
+	}
+	if !hub.IsBotFocused("bot-1") || !hub.IsBotFocused("task-3") {
+		t.Fatal("expected remaining tiles bot-1 and task-3 still focused")
+	}
+
+	// Tab A hides (visible: false) -> Tab A's tiles clear while Tab B's bot-4 stays focused.
+	rec = doReq(t, srv, http.MethodPost, "/api/presence",
+		`{"client_id":"`+clientA+`","bot_id":"bot-1","visible_bot_ids":["bot-1","task-3"],"visible":false}`,
+		authHdr)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("hide presence expected 204, got %d", rec.Code)
+	}
+	if hub.IsBotFocused("bot-1") || hub.IsBotFocused("task-3") {
+		t.Fatal("expected Tab A tiles unfocused when tab hidden")
+	}
+	if !hub.IsBotFocused("bot-4") {
+		t.Fatal("expected Tab B bot-4 still focused")
+	}
+
+	// Tab B disconnects / expires -> bot-4 clears automatically.
+	unsubB()
+	if hub.IsBotFocused("bot-4") {
+		t.Fatal("expected bot-4 unfocused after Tab B SSE disconnect")
+	}
+
+	// Oversized visible_bot_ids payload (with blanks/duplicates + >MaxPresenceVisibleBots
+	// IDs) is capped cleanly at model.MaxPresenceVisibleBots unique non-empty IDs
+	// (always retaining primary bot_id).
+	clientC, _, unsubC := hub.SubscribeClient(testUser)
+	defer unsubC()
+	oversized := make([]string, 0, 200)
+	for i := 0; i < 40; i++ {
+		oversized = append(oversized, "", "   ")
+	}
+	for i := 0; i < model.MaxPresenceVisibleBots+20; i++ {
+		oversized = append(oversized, fmt.Sprintf("tile-bot-%03d", i))
+	}
+	bodyBytes, err := json.Marshal(model.PresenceRequest{
+		ClientID:      clientC,
+		BotID:         "primary-focused-bot",
+		VisibleBotIDs: oversized,
+		Visible:       true,
+	})
+	if err != nil {
+		t.Fatalf("marshal oversized presence: %v", err)
+	}
+	rec = doReq(t, srv, http.MethodPost, "/api/presence", string(bodyBytes), authHdr)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("oversized presence expected 204, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !hub.IsBotFocused("primary-focused-bot") {
+		t.Fatal("expected primary-focused-bot to remain tracked")
+	}
+	// Primary bot occupies 1 slot, so first MaxPresenceVisibleBots-1 unique tile IDs fit.
+	lastKept := fmt.Sprintf("tile-bot-%03d", model.MaxPresenceVisibleBots-2)
+	firstDropped := fmt.Sprintf("tile-bot-%03d", model.MaxPresenceVisibleBots-1)
+	if !hub.IsBotFocused(lastKept) {
+		t.Fatalf("expected %s within cap to be focused", lastKept)
+	}
+	if hub.IsBotFocused(firstDropped) {
+		t.Fatalf("expected %s beyond cap (%d) to be dropped", firstDropped, model.MaxPresenceVisibleBots)
 	}
 }
 

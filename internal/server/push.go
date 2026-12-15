@@ -296,17 +296,14 @@ func mergePushPreferences(existing model.PushPreferences, raw []byte) (model.Pus
 }
 
 // handlePresence updates the focused-view presence slot for an active SSE
-// client.
+// client, recording the union of bot_id and visible_bot_ids so multi-tile
+// layouts suppress notifications for every currently visible tile.
 func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Presence == nil {
 		writeError(w, http.StatusServiceUnavailable, "presence unavailable")
 		return
 	}
-	var req struct {
-		ClientID string `json:"client_id"`
-		BotID    string `json:"bot_id"`
-		Visible  bool   `json:"visible"`
-	}
+	var req model.PresenceRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -315,7 +312,34 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "client_id is required")
 		return
 	}
-	s.deps.Presence.SetPresence(req.ClientID, req.BotID, req.Visible)
+	var capped []string
+	if len(req.VisibleBotIDs) > 0 {
+		limit := len(req.VisibleBotIDs)
+		if limit > model.MaxPresenceVisibleBots {
+			limit = model.MaxPresenceVisibleBots
+		}
+		seen := make(map[string]struct{}, limit+1)
+		primary := strings.TrimSpace(req.BotID)
+		if primary != "" {
+			seen[primary] = struct{}{}
+		}
+		capped = make([]string, 0, limit)
+		for _, raw := range req.VisibleBotIDs {
+			id := strings.TrimSpace(raw)
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			if len(seen) >= model.MaxPresenceVisibleBots {
+				break
+			}
+			seen[id] = struct{}{}
+			capped = append(capped, id)
+		}
+	}
+	s.deps.Presence.SetPresence(req.ClientID, req.BotID, req.Visible, capped...)
 	w.WriteHeader(http.StatusNoContent)
 }
 

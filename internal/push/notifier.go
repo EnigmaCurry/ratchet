@@ -31,7 +31,8 @@ const (
 // initial attempt.
 var defaultBackoff = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second}
 
-// PresenceChecker reports whether any active SSE client is focused on a bot.
+// PresenceChecker reports whether any active SSE client is visibly viewing a
+// bot (including any open tile reported via PresenceRequest.VisibleBotIDs).
 type PresenceChecker interface {
 	IsBotFocused(botID string) bool
 }

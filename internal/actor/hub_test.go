@@ -1,6 +1,7 @@
 package actor
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -165,4 +166,38 @@ func TestEventHubConcurrentPublishAndUnsubscribeNoPanic(t *testing.T) {
 		unsub()
 	}
 	<-done
+}
+
+func TestEventHubSetPresenceCapDedupAndEmpty(t *testing.T) {
+	hub := NewEventHub()
+	clientID, _, unsub := hub.SubscribeClient("alice")
+	defer unsub()
+
+	// Empty IDs leave slot empty and unfocused.
+	hub.SetPresence(clientID, "   ", true, "", "  ")
+	if hub.IsBotFocused("   ") || hub.IsBotFocused("") {
+		t.Fatal("blank bot IDs must never register as focused")
+	}
+
+	// Duplicates and blanks do not consume cap slots; cap stops at MaxPresenceVisibleBots unique IDs.
+	ids := make([]string, 0, 150)
+	for i := 0; i < 30; i++ {
+		ids = append(ids, "", "  ", "bot-primary", "tile-000")
+	}
+	for i := 0; i < model.MaxPresenceVisibleBots+10; i++ {
+		ids = append(ids, fmt.Sprintf("tile-%03d", i))
+	}
+	hub.SetPresence(clientID, " bot-primary ", true, ids...)
+
+	if !hub.IsBotFocusedByUser("alice", "bot-primary") {
+		t.Fatal("expected bot-primary focused for alice")
+	}
+	lastKept := fmt.Sprintf("tile-%03d", model.MaxPresenceVisibleBots-2)
+	firstDropped := fmt.Sprintf("tile-%03d", model.MaxPresenceVisibleBots-1)
+	if !hub.IsBotFocusedByUser("alice", lastKept) {
+		t.Fatalf("expected %s within cap (%d) to be focused", lastKept, model.MaxPresenceVisibleBots)
+	}
+	if hub.IsBotFocusedByUser("alice", firstDropped) {
+		t.Fatalf("expected %s beyond cap (%d) to be dropped", firstDropped, model.MaxPresenceVisibleBots)
+	}
 }

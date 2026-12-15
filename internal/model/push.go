@@ -174,14 +174,29 @@ type PushNotifier interface {
 	Close() error
 }
 
+// MaxPresenceVisibleBots caps the number of unique visible bot IDs tracked per
+// SSE client slot so oversized presence payloads cannot allocate unbounded maps.
+const MaxPresenceVisibleBots = 64
+
+// PresenceRequest is the JSON payload for POST /api/presence.
+// VisibleBotIDs extends single-pane BotID to multi-tile views; PresenceTracker
+// tracks the union of BotID and VisibleBotIDs while Visible is true.
+type PresenceRequest struct {
+	ClientID      string   `json:"client_id"`
+	BotID         string   `json:"bot_id,omitempty"`
+	VisibleBotIDs []string `json:"visible_bot_ids,omitempty"`
+	Visible       bool     `json:"visible"`
+}
+
 // PresenceTracker extends EventBroadcaster with per-SSE-connection focused-view
 // presence tracking. *actor.EventHub implements both.
 type PresenceTracker interface {
 	// SubscribeClient registers a presence-capable SSE subscriber for user and
 	// returns its random client_id, receive channel, and idempotent unsubscribe.
 	SubscribeClient(user string) (clientID string, ch <-chan SSEEvent, unsubscribe func())
-	// SetPresence records the focused bot visibility for an active client.
-	SetPresence(clientID, botID string, visible bool)
+	// SetPresence records the visible bot(s) for an active client. The client's
+	// visible set is the union of botID and visibleBotIDs (empty IDs ignored).
+	SetPresence(clientID, botID string, visible bool, visibleBotIDs ...string)
 	// IsBotFocused reports whether any active client is visibly viewing botID.
 	IsBotFocused(botID string) bool
 }

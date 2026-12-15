@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/store"
@@ -550,5 +551,96 @@ func TestBuildPayloadTaskTitleAndLockedRedaction(t *testing.T) {
 	}, false, true, untitled)
 	if p2.Title != "Ops › Task #7" {
 		t.Fatalf("untitled task title = %q, want %q", p2.Title, "Ops › Task #7")
+	}
+}
+
+func TestMultiTilePresenceSuppressesAllVisibleTilesAndClearsOnUpdateOrDisconnect(t *testing.T) {
+	s := newDeviceStore(t)
+	rec := &pushRecorder{statusCode: http.StatusCreated}
+	srv := httptest.NewServer(http.HandlerFunc(rec.handler))
+	defer srv.Close()
+
+	const user = "ryan@rymcg.tech"
+	_, uaPriv, authSecret := newDevice(t, s, user, srv.URL)
+
+	ctx := context.Background()
+	pod := model.Pod{ID: "pod-1", Slug: "infra", DisplayName: "Infra", OwnerUserID: user}
+	if _, err := s.CreatePod(ctx, pod); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot1 := model.Bot{ID: "bot-1", PodID: pod.ID, Name: "ops", DisplayName: "Ops", State: model.BotStateSleeping}
+	bot2 := model.Bot{ID: "bot-2", PodID: pod.ID, Name: "ci", DisplayName: "CI", State: model.BotStateSleeping}
+	bot3 := model.Bot{ID: "bot-3", PodID: pod.ID, Name: "bg", DisplayName: "Background", State: model.BotStateSleeping}
+	for _, b := range []model.Bot{bot1, bot2, bot3} {
+		if _, err := s.CreateBot(ctx, b); err != nil {
+			t.Fatalf("CreateBot(%s): %v", b.ID, err)
+		}
+	}
+	task, err := s.CreateTask(ctx, model.Bot{ParentBotID: bot1.ID, TaskTitle: "Investigate latency"})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	hub := actor.NewEventHub()
+	clientID, _, unsub := hub.SubscribeClient(user)
+	defer unsub()
+
+	// Client tiles bot-1 (focused), bot-2, and task simultaneously; bot-3 is NOT visible.
+	hub.SetPresence(clientID, bot1.ID, true, bot1.ID, bot2.ID, task.ID)
+
+	n := NewNotifier(config.Config{PushAllowPrivateURLs: true}, s, hub, nil)
+	defer n.Close()
+
+	// Replies on ALL three visible tiles must be suppressed.
+	for _, visibleBot := range []model.Bot{bot1, bot2, task} {
+		n.NotifyBotEvent(ctx, model.PushEvent{
+			Pod: pod, Bot: visibleBot, Kind: "reply", Body: "tile update", TriggerEventType: model.EventWebhook,
+		})
+	}
+	time.Sleep(60 * time.Millisecond)
+	if rec.count() != 0 {
+		t.Fatalf("expected all 3 visible tiles suppressed, got %d push POSTs", rec.count())
+	}
+
+	// Non-visible bot-3 must still deliver a push notification.
+	n.NotifyBotEvent(ctx, model.PushEvent{
+		Pod: pod, Bot: bot3, Kind: "reply", MessageSeq: 10, Body: "background reply", TriggerEventType: model.EventWebhook,
+	})
+	waitFor(t, func() bool { return rec.count() == 1 }, "non-visible bot-3 push")
+	var p model.PushPayload
+	if err := json.Unmarshal(decryptRFC8291(t, rec.lastBody(), uaPriv, authSecret), &p); err != nil {
+		t.Fatalf("decrypt bot-3 payload: %v", err)
+	}
+	if p.BotID != bot3.ID {
+		t.Fatalf("expected push for bot-3, got %q", p.BotID)
+	}
+
+	// Closing bot-2's tile updates visible_bot_ids -> bot-2 now notifies, bot-1 & task remain suppressed.
+	hub.SetPresence(clientID, bot1.ID, true, bot1.ID, task.ID)
+	n.NotifyBotEvent(ctx, model.PushEvent{
+		Pod: pod, Bot: task, Kind: "reply", Body: "still tiled", TriggerEventType: model.EventWebhook,
+	})
+	n.NotifyBotEvent(ctx, model.PushEvent{
+		Pod: pod, Bot: bot2, Kind: "reply", MessageSeq: 11, Body: "now closed tile", TriggerEventType: model.EventWebhook,
+	})
+	waitFor(t, func() bool { return rec.count() == 2 }, "closed tile bot-2 push")
+	if err := json.Unmarshal(decryptRFC8291(t, rec.lastBody(), uaPriv, authSecret), &p); err != nil {
+		t.Fatalf("decrypt bot-2 payload: %v", err)
+	}
+	if p.BotID != bot2.ID {
+		t.Fatalf("expected push for bot-2, got %q", p.BotID)
+	}
+
+	// Client SSE connection closes (expiry) -> formerly focused bot-1 now notifies.
+	unsub()
+	n.NotifyBotEvent(ctx, model.PushEvent{
+		Pod: pod, Bot: bot1, Kind: "reply", MessageSeq: 12, Body: "after disconnect", TriggerEventType: model.EventWebhook,
+	})
+	waitFor(t, func() bool { return rec.count() == 3 }, "disconnected client bot-1 push")
+	if err := json.Unmarshal(decryptRFC8291(t, rec.lastBody(), uaPriv, authSecret), &p); err != nil {
+		t.Fatalf("decrypt bot-1 payload: %v", err)
+	}
+	if p.BotID != bot1.ID {
+		t.Fatalf("expected push for bot-1 after disconnect, got %q", p.BotID)
 	}
 }
