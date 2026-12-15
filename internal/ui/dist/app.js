@@ -18927,6 +18927,9 @@ const podPreview = {
   info: null, // GET /api/pods/{id}/preview for podId
   keepaliveTimer: null,
   lastAuthRetry: 0,
+  bookmarks: null, // null until loaded for podId
+  bookmarksOpen: false,
+  bookmarksError: "",
 };
 
 function podPreviewHost() {
@@ -18989,11 +18992,15 @@ function ensurePodPreviewDOM(host, pod) {
     detail: "",
     info: null,
     lastAuthRetry: 0,
+    bookmarks: null,
+    bookmarksOpen: false,
+    bookmarksError: "",
   });
   podPreview.seq += 1;
   host.dataset.podId = pod.id;
   host.innerHTML = `
     <form class="pod-preview-bar" autocomplete="off">
+      <button type="button" class="icon-btn" data-action="pod-preview-toggle-bookmarks" title="Bookmarks" aria-label="Preview bookmarks" aria-haspopup="true">★</button>
       <label class="pod-preview-port" title="Port inside the Pod (on 127.0.0.1)">
         <span>Port</span>
         <input type="number" name="port" min="1" max="65535" step="1" inputmode="numeric" placeholder="3000" value="${prefs.port ? prefs.port : ""}" aria-label="Pod port" />
@@ -19006,12 +19013,132 @@ function ensurePodPreviewDOM(host, pod) {
     <div class="pod-preview-body">
       <iframe class="pod-preview-frame" title="Pod preview" sandbox="${POD_PREVIEW_SANDBOX}" referrerpolicy="no-referrer" allow=""></iframe>
       <div class="pod-preview-overlay"></div>
+      <div class="pod-preview-bookmarks" hidden></div>
     </div>`;
-  host.querySelector("form.pod-preview-bar").addEventListener("submit", (e) => {
+  // Assigned, not added: the host element outlives each Pod's toolbar.
+  host.onsubmit = (e) => {
     e.preventDefault();
+    if (e.target.matches("form.pod-preview-bookmark-save")) {
+      void savePodPreviewBookmark(e.target);
+      return;
+    }
     const target = readPodPreviewForm();
     if (target) void loadPodPreview(pod.id, target.port, target.path);
-  });
+  };
+}
+
+// --- Bookmarks: saved port + path pairs, kept on the server per Pod ---------
+
+function renderPodPreviewBookmarks() {
+  const host = podPreviewHost();
+  const box = host && host.querySelector(".pod-preview-bookmarks");
+  if (!box) return;
+  box.hidden = !podPreview.bookmarksOpen;
+  if (!podPreview.bookmarksOpen) {
+    box.innerHTML = "";
+    return;
+  }
+  // Keep what the owner has typed into the name field across re-renders.
+  const typed = box.querySelector('input[name="name"]');
+  const draft = typed ? typed.value : "";
+  let list;
+  if (podPreview.bookmarksError) {
+    list = `<div class="pod-preview-bookmarks-note">${esc(podPreview.bookmarksError)}</div>`;
+  } else if (!podPreview.bookmarks) {
+    list = `<div class="pod-preview-bookmarks-note"><span class="spinner"></span> Loading…</div>`;
+  } else if (podPreview.bookmarks.length === 0) {
+    list = `<div class="pod-preview-bookmarks-note">No bookmarks yet.</div>`;
+  } else {
+    list = podPreview.bookmarks
+      .map(
+        (b) => `
+        <div class="pod-preview-bookmark">
+          <button type="button" class="pod-preview-bookmark-open" data-action="pod-preview-open-bookmark" data-bookmark-id="${escAttr(b.id)}" title="${escAttr(`Port ${b.port} ${b.path}`)}">
+            <span class="pod-preview-bookmark-name">${esc(b.name)}</span>
+            <span class="pod-preview-bookmark-target">:${esc(b.port)}${esc(b.path)}</span>
+          </button>
+          <button type="button" class="icon-btn" data-action="pod-preview-delete-bookmark" data-bookmark-id="${escAttr(b.id)}" title="Delete bookmark" aria-label="${escAttr(`Delete bookmark ${b.name}`)}">×</button>
+        </div>`,
+      )
+      .join("");
+  }
+  box.innerHTML = `
+    <div class="pod-preview-bookmarks-list">${list}</div>
+    <form class="pod-preview-bookmark-save" autocomplete="off">
+      <input type="text" name="name" maxlength="100" placeholder="Name for the current port and path" aria-label="Bookmark name" value="${escAttr(draft)}" />
+      <button type="submit" class="btn small">Save</button>
+    </form>`;
+}
+
+async function loadPodPreviewBookmarks() {
+  const podId = podPreview.podId;
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(podId)}/preview/bookmarks`);
+    if (podPreview.podId !== podId) return;
+    podPreview.bookmarks = (res && res.bookmarks) || [];
+    podPreview.bookmarksError = "";
+  } catch (err) {
+    if (podPreview.podId !== podId) return;
+    podPreview.bookmarks = null;
+    podPreview.bookmarksError = err && err.status === 423 ? "Unlock this Pod to see its bookmarks." : `Could not load bookmarks: ${(err && err.message) || err}`;
+  }
+  renderPodPreviewBookmarks();
+}
+
+function togglePodPreviewBookmarks(open) {
+  if (!podPreview.podId) return;
+  podPreview.bookmarksOpen = open === undefined ? !podPreview.bookmarksOpen : Boolean(open);
+  renderPodPreviewBookmarks();
+  // Reload each time it opens: bookmarks can change in another tab, and a
+  // Pod that was locked may have been unlocked since.
+  if (podPreview.bookmarksOpen) void loadPodPreviewBookmarks();
+}
+
+function openPodPreviewBookmark(id) {
+  const b = (podPreview.bookmarks || []).find((x) => x.id === id);
+  const host = podPreviewHost();
+  const form = host && host.querySelector("form.pod-preview-bar");
+  if (!b || !form) return;
+  form.elements.port.value = String(b.port);
+  form.elements.path.value = b.path;
+  togglePodPreviewBookmarks(false);
+  void loadPodPreview(podPreview.podId, b.port, normalizePodPreviewPath(b.path));
+}
+
+async function savePodPreviewBookmark(form) {
+  const podId = podPreview.podId;
+  const target = readPodPreviewForm();
+  if (!podId || !target) return;
+  const name = form.elements.name.value.trim();
+  if (!name) {
+    form.elements.name.focus();
+    return;
+  }
+  try {
+    await api(`/api/pods/${encodeURIComponent(podId)}/preview/bookmarks`, {
+      method: "POST",
+      body: { name, port: target.port, path: target.path },
+    });
+    form.elements.name.value = "";
+  } catch (err) {
+    toast(err && err.status === 423 ? "Unlock this Pod to save bookmarks" : `Could not save bookmark: ${(err && err.message) || err}`, "error");
+    return;
+  }
+  if (podPreview.podId === podId) await loadPodPreviewBookmarks();
+}
+
+async function deletePodPreviewBookmark(id) {
+  const podId = podPreview.podId;
+  if (!podId || !id) return;
+  try {
+    await api(`/api/pods/${encodeURIComponent(podId)}/preview/bookmarks/${encodeURIComponent(id)}`, { method: "DELETE" });
+  } catch (err) {
+    if (!err || err.status !== 404) {
+      toast(`Could not delete bookmark: ${(err && err.message) || err}`, "error");
+      return;
+    }
+  }
+  if (podPreview.podId === podId) await loadPodPreviewBookmarks();
 }
 
 // Read and validate the toolbar. Returns null (after a toast) on a bad port.
@@ -20708,6 +20835,15 @@ document.addEventListener("click", (e) => {
       break;
     case "pod-preview-open-tab":
       void openPodPreviewTab();
+      break;
+    case "pod-preview-toggle-bookmarks":
+      togglePodPreviewBookmarks();
+      break;
+    case "pod-preview-open-bookmark":
+      openPodPreviewBookmark(el.dataset.bookmarkId);
+      break;
+    case "pod-preview-delete-bookmark":
+      void deletePodPreviewBookmark(el.dataset.bookmarkId);
       break;
     case "open-pod-terminal": {
       const podId = el.dataset.podId;
