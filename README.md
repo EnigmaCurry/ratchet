@@ -85,6 +85,9 @@ treats an agent as a standing member of staff.
 - **Files and terminal.** Browse and preview a Pod's workspace, upload
   files into it, view image folders as a gallery, and open a `tmux`
   terminal in the Pod, all in the browser.
+- **Preview what a Pod serves** (optional). Open a web server running
+  inside a Pod next to the chat, on a separate domain that only you can
+  reach while signed in. See [setup](docs/setup.md#pod-preview).
 - **Draw to explain.** Sketch, or annotate a screenshot, on a built-in
   canvas and attach it to your message.
 - **Voice both ways** (optional). Dictate with near-realtime speech-to-text;
