@@ -571,7 +571,7 @@ func (p TaskEventPayload) FormatForPrompt() string {
 		fmt.Fprintf(&b, "\nFacts: %s", f)
 	}
 	if action == TaskActionCompleted {
-		fmt.Fprintf(&b, "\n[This task just completed. Present or build on the task's actual returned output above — never invent, discard, or rewrite the task's work. If the output above looks truncated or you need the full transcript, call read_task(task_id=%q).]", p.TaskID)
+		fmt.Fprintf(&b, "\n[This task just completed. The user already sees this task's completion card (summary, output, and facts) directly above in this thread, so do NOT repeat, quote, or copy-paste the task's deliverable verbatim. Instead, briefly acknowledge, evaluate, or comment on it, consolidate any durable facts into MEMORY.md if warranted, or call send_to_task(task_id=%q) if revisions are needed. Never invent or replace the task's work, and if the output above looks truncated or you need the full transcript, call read_task(task_id=%q).]", p.TaskID, p.TaskID)
 	}
 	return b.String()
 }

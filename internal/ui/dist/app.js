@@ -5290,6 +5290,14 @@ function renderTaskEventCard(m, pod, ctx = {}) {
   const titleHtml = `<span class="task-event-title">${esc(title)}</span>${deleted ? `<span class="task-event-deleted">(deleted)</span>` : ""}`;
   let details = "";
   if (p.summary) details += `<div class="task-event-summary">${renderCompactText(p.summary)}</div>`;
+  // Show the complete deliverable inside the green completion card when it is
+  // non-empty and differs (trimmed) from the summary, so the user sees it
+  // cleanly without the parent repeating it. Escaped via renderCompactText.
+  const summaryTrim = String(p.summary || "").trim();
+  const outputTrim = String(p.output || "").trim();
+  if (outputTrim && outputTrim !== summaryTrim) {
+    details += `<details open class="task-event-output"><summary>Deliverable</summary><div class="task-event-output-body">${renderCompactText(outputTrim)}</div></details>`;
+  }
   if (p.facts) details += `<div class="task-event-facts"><span class="task-event-facts-label">Facts</span>${renderCompactText(p.facts)}</div>`;
   details += renderTaskEventMetaRows(p);
   const whenHtml = when ? `<span class="task-event-when" title="${escAttr(fmtDate(m.created_at))}">${esc(when)}</span>` : "";
@@ -5301,8 +5309,8 @@ function renderTaskEventCard(m, pod, ctx = {}) {
     </div>`;
   }
   return `
-    <div class="msg task-event-card ${meta.cls}" id="msg-${m.seq}" data-action="select-bot" data-bot-id="${escAttr(taskId)}" role="button" tabindex="0" title="${escAttr("Open task")}">
-      <div class="task-event-head">${badge}${titleHtml}${whenHtml}</div>
+    <div class="msg task-event-card ${meta.cls}" id="msg-${m.seq}">
+      <div class="task-event-head" data-action="select-bot" data-bot-id="${escAttr(taskId)}" role="button" tabindex="0" aria-label="${escAttr("Open task")}" title="${escAttr("Open task")}">${badge}${titleHtml}${whenHtml}<span class="task-event-open" aria-hidden="true">Open task ›</span></div>
       ${details}
     </div>`;
 }
@@ -19829,10 +19837,11 @@ function handleMessageCreated(ev) {
     (msg.role === "assistant" || msg.event_type === "assistant_reply") &&
     !(Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0);
   const isErrorNotice = msg.event_type === "error_notice";
+  const taskEventPayload = msg.event_type === "task_event" ? parseTaskEventPayload(msg) || {} : null;
   const isTerminalTaskEvent =
-    msg.event_type === "task_event" &&
-    (String((parseTaskEventPayload(msg) || {}).action || "") === "completed" ||
-      String((parseTaskEventPayload(msg) || {}).action || "") === "closed");
+    taskEventPayload !== null &&
+    (String(taskEventPayload.action || "") === "completed" ||
+      String(taskEventPayload.action || "") === "closed");
   if (msg.role === "assistant" || msg.event_type === "assistant_reply" || msg.event_type === "error_notice") {
     const isFinalReply = !(Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0);
     const streamKey = "th-stream-" + botId;
@@ -19845,8 +19854,11 @@ function handleMessageCreated(ev) {
   }
   // A terminal message means the bot is no longer streaming or running a tool:
   // clear any stuck client-side busy state to sleeping so a dropped
-  // bot_state: sleeping can never leave a permanent "thinking" spinner.
-  if (isFinalAssistant || isErrorNotice || isTerminalTaskEvent) {
+  // bot_state: sleeping can never leave a permanent "thinking" spinner. For a
+  // terminal task_event, only settle the TASK itself (botId === task_id): the
+  // parent receives the same completed/closed event to wake it up and must not
+  // be prematurely settled back to sleeping.
+  if (isFinalAssistant || isErrorNotice || (isTerminalTaskEvent && taskEventPayload.task_id === botId)) {
     settleBotToSleeping(botId);
   }
   if (msg.event_type === "interview_response") {
@@ -20256,6 +20268,9 @@ document.addEventListener("click", (e) => {
       return;
     }
   }
+  // Selecting/copying text or toggling <details> inside a task deliverable
+  // output block must never trigger the card's select-bot navigation.
+  if (e.target.closest(".task-event-output")) return;
   const el = e.target.closest("[data-action]");
   if (!el) return;
   const action = el.dataset.action;
@@ -21400,11 +21415,11 @@ document.addEventListener("submit", (e) => {
   handleFormSubmit(form);
 });
 
-// Keyboard activation for clickable task_event cards (role="button" divs):
+// Keyboard activation for clickable task_event card headers (role="button" divs):
 // Enter/Space run the same delegated "select-bot" click.
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
-  const card = e.target.closest ? e.target.closest('.msg.task-event-card[role="button"][data-action="select-bot"]') : null;
+  const card = e.target.closest ? e.target.closest('.msg.task-event-card .task-event-head[role="button"][data-action="select-bot"]') : null;
   if (!card) return;
   e.preventDefault();
   card.click();

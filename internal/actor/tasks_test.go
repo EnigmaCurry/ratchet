@@ -1157,6 +1157,41 @@ func TestTaskEventFormatAndPriority(t *testing.T) {
 	}
 }
 
+// TestTaskEventFormatForPromptCompletionGuidance locks in the parent-directed
+// completion directive: it must include the full Output and the explicit
+// "already visible to the user / do not repeat verbatim" guidance, plus the
+// send_to_task and read_task hints.
+func TestTaskEventFormatForPromptCompletionGuidance(t *testing.T) {
+	p := model.TaskEventPayload{
+		TaskID:    "task-1",
+		TaskTitle: "Ship it",
+		Action:    model.TaskActionCompleted,
+		Summary:   "deployed v2",
+		Output:    "The full deliverable text.",
+		Facts:     "ran the deploy",
+	}
+	got := p.FormatForPrompt()
+
+	for _, want := range []string{
+		"Ship it",
+		"completed",
+		"deployed v2",                // Summary
+		"The full deliverable text.", // Output
+		"ran the deploy",             // Facts
+		"already sees this task's completion card",
+		"do NOT repeat, quote, or copy-paste the task's deliverable verbatim",
+		`send_to_task(task_id="task-1")`,
+		`read_task(task_id="task-1")`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("FormatForPrompt missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, `"task_id"`) {
+		t.Errorf("FormatForPrompt should not leak raw JSON keys: %s", got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Task origin semantics (user-origin vs bot-origin).
 // ---------------------------------------------------------------------------

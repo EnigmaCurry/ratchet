@@ -5779,8 +5779,8 @@ body.ws-narrow .ws-close-wide { display: none; }
   border: 1px solid var(--border);
   border-left: 3px solid var(--border-strong);
   color: var(--text-dim);
-  cursor: pointer;
-  user-select: none;
+  cursor: default;
+  user-select: text;
 }
 .msg.task-event-card:hover { border-left-color: var(--accent, #4f9cf9); background: var(--bg-2, #1c2431); }
 .msg.task-event-card.is-deleted { cursor: default; opacity: 0.8; }
@@ -5791,6 +5791,15 @@ body.ws-narrow .ws-close-wide { display: none; }
 .task-event-card.reopened { border-left-color: var(--cyan); }
 .task-event-card.titled { border-left-color: var(--purple); }
 .task-event-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.task-event-head[role="button"] { cursor: pointer; user-select: none; }
+.task-event-head[role="button"]:hover .task-event-title { color: var(--accent, #4f9cf9); }
+.task-event-head[role="button"]:focus-visible { outline: 2px solid var(--accent, #4f9cf9); outline-offset: 2px; border-radius: 4px; }
+.task-event-open {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent, #4f9cf9);
+  white-space: nowrap;
+}
 .task-event-badge {
   display: inline-flex;
   align-items: center;
@@ -5813,6 +5822,28 @@ body.ws-narrow .ws-close-wide { display: none; }
 .task-event-deleted { color: var(--text-faint); font-size: 11px; }
 .task-event-when { margin-left: auto; font-size: 11px; color: var(--text-faint); }
 .task-event-summary { margin-top: 4px; font-size: 12.5px; color: var(--text-dim); line-height: 1.4; overflow-wrap: anywhere; }
+.task-event-output { margin-top: 6px; }
+.task-event-output summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  color: var(--green);
+}
+.task-event-output-body {
+  margin-top: 6px;
+  padding: 8px 10px;
+  background: var(--bg-2, #1c2431);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  max-height: 420px;
+  overflow-y: auto;
+}
 .task-event-facts { margin-top: 4px; font-size: 12px; color: var(--text-dim); line-height: 1.4; overflow-wrap: anywhere; }
 .task-event-facts-label {
   display: inline-block;
