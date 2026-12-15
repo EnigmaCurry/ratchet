@@ -129,3 +129,23 @@ func (r *FileCertReloader) CertExpiry() (time.Time, error) {
 	}
 	return leaf.NotAfter, nil
 }
+
+// CoversHosts reports whether the currently loaded leaf certificate is valid
+// for all of the given DNS hostnames or wildcard patterns (e.g. "*.preview.example.com").
+func (r *FileCertReloader) CoversHosts(hosts ...string) bool {
+	r.mu.RLock()
+	cert := r.cert
+	r.mu.RUnlock()
+	if cert == nil || len(cert.Certificate) == 0 {
+		return false
+	}
+	leaf := cert.Leaf
+	if leaf == nil {
+		var err error
+		leaf, err = x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return false
+		}
+	}
+	return certCoversHosts(leaf, hosts)
+}

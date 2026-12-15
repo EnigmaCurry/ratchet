@@ -76,6 +76,11 @@ func (m *Manager) initTLSConfig(listenAddr string) (*tls.Config, string, error) 
 		if d := m.cfg.EffectiveTLSDomain(); d != "" {
 			hosts = append(hosts, d)
 		}
+		// Pod Preview: every preview hostname is under this wildcard. An
+		// existing certificate without it is regenerated.
+		if w := m.cfg.PreviewWildcard(); w != "" {
+			hosts = append(hosts, w)
+		}
 		cert, err := EnsureSelfSignedCert(filepath.Join(baseDir, "selfsigned.crt"), filepath.Join(baseDir, "selfsigned.key"), hosts)
 		if err != nil {
 			return nil, "", err
@@ -92,6 +97,12 @@ func (m *Manager) initTLSConfig(listenAddr string) (*tls.Config, string, error) 
 			return nil, "", err
 		}
 		m.reloader = rel
+		if w := m.cfg.PreviewWildcard(); w != "" {
+			// Not fatal: the files can be replaced and reloaded with SIGHUP.
+			if cert, cerr := rel.GetCertificate(nil); cerr != nil || cert == nil || !certCoversHosts(cert.Leaf, []string{w}) {
+				log.Printf("ratchet: tls files: WARNING: the certificate in %s does not cover %s, so Pod Preview hostnames will fail TLS; add that name to the certificate and reload (SIGHUP)", m.cfg.TLSCertFile, w)
+			}
+		}
 		return &tls.Config{
 			MinVersion:     tls.VersionTLS12,
 			GetCertificate: rel.GetCertificate,
@@ -186,8 +197,10 @@ func (m *Manager) BuildTLSConfig(ctx context.Context) (*tls.Config, error) {
 		return nil, err
 	}
 	if domain != "" {
-		if err := m.magic.ManageSync(ctx, []string{domain}); err != nil {
-			return nil, fmt.Errorf("tls %s: manage certificate for %q: %w", m.cfg.EffectiveTLSMode(), domain, err)
+		for _, d := range m.acmeNames(domain) {
+			if err := m.magic.ManageSync(ctx, []string{d}); err != nil {
+				return nil, fmt.Errorf("tls %s: manage certificate for %q: %w", m.cfg.EffectiveTLSMode(), d, err)
+			}
 		}
 	}
 	return tlsCfg, nil
@@ -295,7 +308,9 @@ func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn net.Listener, h
 	// retried with backoff rather than exiting, because a container restart
 	// loop would re-hit the CA on every start and trip its rate limits.
 	if acmeDomain != "" {
-		go m.obtainLoop(ctx, acmeDomain)
+		for _, d := range m.acmeNames(acmeDomain) {
+			go m.obtainLoop(ctx, d)
+		}
 	}
 
 	var runErr error
@@ -306,6 +321,19 @@ func (m *Manager) serveWithTLSConfig(ctx context.Context, mainLn net.Listener, h
 
 	shutdownAll()
 	return runErr
+}
+
+// acmeNames returns the names to obtain certificates for: the main domain
+// and, when Pod Preview is on, the preview wildcard. They are separate
+// certificates with separate obtain loops, so the main certificate is never
+// held up by preview DNS that is not published yet.
+func (m *Manager) acmeNames(domain string) []string {
+	names := []string{domain}
+	// Only DNS-01 can issue a wildcard (config.Validate rejects acme-alpn).
+	if w := m.cfg.PreviewWildcard(); w != "" && m.cfg.EffectiveTLSMode() == "acme-dns" {
+		names = append(names, w)
+	}
+	return names
 }
 
 // obtainLoop waits until issuance can plausibly succeed, then obtains/manages
@@ -356,7 +384,12 @@ func (m *Manager) hasStoredCert(ctx context.Context, domain string) bool {
 // registered acme-dns fulldomain, so no ACME order is placed (and no failed
 // authorization is counted against the rate limit) before DNS is ready.
 // Returns false if ctx is cancelled first.
+//
+// A wildcard is validated at its base name (*.example.com is challenged at
+// _acme-challenge.example.com), and every name shares the one acme-dns
+// registration: each just needs its own CNAME to the same fulldomain.
 func (m *Manager) waitForACMEDNSCNAME(ctx context.Context, domain string) bool {
+	domain = strings.TrimPrefix(domain, "*.")
 	poll := m.dnsPollInterval
 	if poll <= 0 {
 		poll = 30 * time.Second
@@ -366,9 +399,7 @@ func (m *Manager) waitForACMEDNSCNAME(ctx context.Context, domain string) bool {
 		logEvery = 5 * time.Minute
 	}
 	creds := *m.acmeDNSCreds
-	if creds.Domain == "" {
-		creds.Domain = domain
-	}
+	creds.Domain = domain // the record to publish is for the name being waited on
 	var lastLog time.Time
 	for {
 		lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

@@ -38,6 +38,7 @@ var schemaStatements = []string{
 		ssh_enabled                 INTEGER NOT NULL DEFAULT 0,
 		auto_lock_seconds           INTEGER NOT NULL DEFAULT 0,
 		sort_order                  INTEGER NOT NULL DEFAULT 0,
+		preview_key                 TEXT NOT NULL DEFAULT '',
 		created_at                  INTEGER NOT NULL DEFAULT 0,
 		UNIQUE(owner_user_id, slug)
 	);`,
@@ -210,6 +211,18 @@ var schemaStatements = []string{
 		last_triggered_at  INTEGER,
 		created_at         INTEGER NOT NULL DEFAULT 0
 	);`,
+
+	// name and path are sealed under the Pod's DEK for encrypted Pods.
+	`CREATE TABLE IF NOT EXISTS pod_preview_bookmarks (
+		id         TEXT PRIMARY KEY,
+		pod_id     TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+		name       TEXT NOT NULL,
+		port       INTEGER NOT NULL,
+		path       TEXT NOT NULL DEFAULT '/',
+		sort_order INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL DEFAULT 0
+	);`,
+	`CREATE INDEX IF NOT EXISTS idx_pod_preview_bookmarks_pod ON pod_preview_bookmarks(pod_id, sort_order);`,
 
 	`CREATE TABLE IF NOT EXISTS schedules (
 		id          TEXT PRIMARY KEY,

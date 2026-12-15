@@ -259,11 +259,12 @@ const state = {
   stepUpToken: "", // ephemeral 5-minute Vault step-up token for backup key edits
   stepUpExpiresAt: 0,
   oneTimeRecoveryKey: "", // shown once in Security modal after Vault init / key rotation
-  workspaceView: "files", // "hidden" | "files" | "terminal" | "split" (wide/medium screens)
+  workspaceView: "files", // "hidden" | "files" | "terminal" | "split" | "preview" (wide/medium screens)
   workspacePrimaryPane: "files", // "files" | "terminal" fallback when "split" is constrained to 1 pane
   workspaceSplitOrientation: "horizontal", // "horizontal" (stacked) | "vertical" (side-by-side)
   workspaceSplitRatio: null, // custom Files fraction (0.15..0.85) inside #ws-split-body (null = 0.5)
-  mobileActivePane: "chat", // "chat" | "files" | "terminal" on narrow windows/phones
+  mobileActivePane: "chat", // "chat" | "files" | "terminal" | "preview" on narrow windows/phones
+  podPreviewEnabled: false, // from /api/me.preview_enabled: the server has a preview domain
   unreadShownFile: false, // badge dot on the narrow Files tab when show_file fires off-screen
   workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
   workspaceTreePx: null, // custom pixel width of .ws-tree-rail (>= WS_TREE_MIN_PX; null = default)
@@ -403,7 +404,7 @@ function persistSelectedBot() {
 // "ratchet.filesPaneOpen" boolean flag).
 function workspaceViewInitial() {
   const v = storageGet("ratchet.workspaceView");
-  if (v === "hidden" || v === "files" || v === "terminal" || v === "split") return v;
+  if (v === "hidden" || v === "files" || v === "terminal" || v === "split" || v === "preview") return v;
   if (storageGet("ratchet.filesPaneOpen") === "0") return "hidden";
   return "files";
 }
@@ -2683,7 +2684,7 @@ function popMobileWsLayers(maxCount = Infinity, fromPopstate = false) {
 }
 
 function setMobileActivePane(pane, opts = {}) {
-  const next = pane === "files" || pane === "terminal" ? pane : "chat";
+  const next = pane === "files" || pane === "terminal" || pane === "preview" ? pane : "chat";
   const prev = state.mobileActivePane;
   state.mobileActivePane = next;
   if (next === "chat") state.unreadShownFile = false;
@@ -2693,7 +2694,7 @@ function setMobileActivePane(pane, opts = {}) {
       pushMobileBackLayer("pane");
     } else if (next === "chat" && prev !== "chat") {
       popMobileBackPredicate((k) => k === "pane" || k === "ws", Boolean(opts.fromPopstate));
-    } else if (next === "terminal" && prev === "files") {
+    } else if ((next === "terminal" || next === "preview") && prev === "files") {
       popMobileWsLayers(Infinity, Boolean(opts.fromPopstate));
     }
   }
@@ -2960,6 +2961,7 @@ function purgeLockedPodClientState(podId) {
     lockedWs.hydratedTree = false;
     lockedWs.hydratingTree = false;
   }
+  teardownPodPreviewForLock(podId);
   if (hadSelectedBot) {
     state.selectedBotId = null;
     state.selectedLockedPodId = podId;
@@ -13769,6 +13771,7 @@ function updateMe(me) {
   // Bots' own avatar shaders run only where the server allows them.
   avatarTV.setShadersAllowed(Boolean(me && me.avatar_shaders_enabled));
   state.authMode = (me && me.auth_mode) || "proxy";
+  state.podPreviewEnabled = Boolean(me && me.preview_enabled);
 }
 
 async function runWebAuthnPRFAssertion() {
@@ -18835,11 +18838,15 @@ function fileIcon(name) {
 // and temporarily resizes below `canSplitWorkspace()`, fall back cleanly to a
 // single pane without losing the saved "split" preference when widened again.
 function activeWorkspaceView() {
-  if (isNarrowWorkspace()) return state.mobileActivePane; // "chat" | "files" | "terminal"
-  if (state.workspaceView === "split" && !canSplitWorkspace()) {
+  // "chat" | "files" | "terminal" | "preview" on narrow screens, otherwise
+  // "hidden" | "files" | "terminal" | "split" | "preview".
+  const view = isNarrowWorkspace() ? state.mobileActivePane : state.workspaceView;
+  // A remembered Preview view on a server without Pod Preview shows Files.
+  if (view === "preview" && !state.podPreviewEnabled) return "files";
+  if (!isNarrowWorkspace() && view === "split" && !canSplitWorkspace()) {
     return state.workspacePrimaryPane === "terminal" ? "terminal" : "files";
   }
-  return state.workspaceView; // "hidden" | "files" | "terminal" | "split"
+  return view;
 }
 
 function isWorkspaceFilesVisible() {
@@ -18867,7 +18874,8 @@ function ensureWorkspacePaneDOM(pane) {
       <div id="ws-files-host" class="ws-files-host"></div>
       <div id="ws-split-resizer" class="ws-split-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize Files and Terminal split" title="Drag to resize Files / Terminal split (double-click to reset 50/50)" hidden></div>
       <div id="ws-terminal-host" class="ws-terminal-host" hidden></div>
-    </div>`;
+    </div>
+    <div id="ws-pod-preview-host" class="ws-pod-preview-host" hidden></div>`;
 }
 
 function applyWorkspaceLayout() {
@@ -18888,21 +18896,29 @@ function applyWorkspaceLayout() {
       const isSplit = view === "split";
       const isFiles = view === "files" || isSplit;
       const isTerminal = view === "terminal" || isSplit;
+      const isPreview = view === "preview";
       const orient = effectiveSplitOrientation();
       pane.classList.toggle("mode-terminal", view === "terminal");
       pane.classList.toggle("mode-files", view === "files");
       pane.classList.toggle("mode-split", isSplit);
+      pane.classList.toggle("mode-pod-preview", isPreview);
       pane.classList.toggle("split-horizontal", isSplit && orient === "horizontal");
       pane.classList.toggle("split-vertical", isSplit && orient === "vertical");
+      const splitBody = pane.querySelector("#ws-split-body");
       const filesHost = pane.querySelector("#ws-files-host");
       const splitResizer = pane.querySelector("#ws-split-resizer");
       const termHost = pane.querySelector("#ws-terminal-host");
+      // Hidden, never removed: the preview iframe keeps its page while the
+      // owner looks at Files, the Terminal or the chat (unless an encrypted Pod locks).
+      const previewHost = pane.querySelector("#ws-pod-preview-host");
+      if (splitBody) splitBody.hidden = !showPane || isPreview;
       if (filesHost) filesHost.hidden = !showPane || !isFiles;
       if (splitResizer) {
         splitResizer.hidden = !showPane || !isSplit;
         splitResizer.setAttribute("aria-orientation", orient === "vertical" ? "vertical" : "horizontal");
       }
       if (termHost) termHost.hidden = !showPane || !isTerminal;
+      if (previewHost) previewHost.hidden = !showPane || !isPreview;
       if (isFiles) applyWorkspacePaneClasses(pane, pod, getWsState(pod.id));
       else {
         pane.classList.remove("has-file", "tree-visible", "ws-files-compact");
@@ -19154,7 +19170,7 @@ function renderPaneSwitcher() {
   const cur = state.mobileActivePane || "chat";
   if (workspaceBreakpoint() === "phone") {
     const open = Boolean(state.paneMenuOpen);
-    const curLabel = cur === "files" ? "📁 Files" : cur === "terminal" ? "&gt;_ Term" : "💬 Chat";
+    const curLabel = cur === "files" ? "📁 Files" : cur === "terminal" ? "&gt;_ Term" : cur === "preview" ? "🌐 Preview" : "💬 Chat";
     const triggerDot = cur !== "files" && state.unreadShownFile
       ? `<span class="pane-dot"></span>`
       : cur === "terminal" && live
@@ -19170,6 +19186,7 @@ function renderPaneSwitcher() {
           <button type="button" class="pane-dropdown-item ${cur === "chat" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="chat"><span>💬 Chat</span></button>
           <button type="button" class="pane-dropdown-item ${cur === "files" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="files"><span>📁 Files</span>${dot}</button>
           <button type="button" class="pane-dropdown-item ${cur === "terminal" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="terminal"><span>&gt;_ Terminal</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>
+          ${state.podPreviewEnabled ? `<button type="button" class="pane-dropdown-item ${cur === "preview" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="preview"><span>🌐 Preview</span></button>` : ""}
         </div>
       </div>`;
   }
@@ -19178,6 +19195,7 @@ function renderPaneSwitcher() {
       <button type="button" class="pane-switcher-btn ${cur === "chat" ? "active" : ""}" data-action="set-mobile-pane" data-pane="chat">💬 Chat</button>
       <button type="button" class="pane-switcher-btn ${cur === "files" ? "active" : ""}" data-action="set-mobile-pane" data-pane="files">📁 Files${dot}</button>
       <button type="button" class="pane-switcher-btn ${cur === "terminal" ? "active" : ""}" data-action="set-mobile-pane" data-pane="terminal">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
+      ${state.podPreviewEnabled ? `<button type="button" class="pane-switcher-btn ${cur === "preview" ? "active" : ""}" data-action="set-mobile-pane" data-pane="preview">🌐 Preview</button>` : ""}
     </div>`;
 }
 
@@ -19190,6 +19208,7 @@ function renderWsViewPill() {
   const v = activeWorkspaceView();
   const filesOn = v === "files" || v === "split";
   const termOn = v === "terminal" || v === "split";
+  const previewOn = v === "preview";
   const canSplit = canSplitWorkspace();
   const filesTitle =
     filesOn && termOn
@@ -19207,10 +19226,12 @@ function renderWsViewPill() {
         : filesOn && canSplit
           ? "Show Terminal alongside Files"
           : "Show Terminal";
+  const previewTitle = previewOn ? "Hide Preview" : "Show Preview";
   return `
     <div class="ws-view-pill">
       <button type="button" class="ws-view-pill-btn ${filesOn ? "active" : ""}" data-action="set-workspace-view" data-view="files" aria-pressed="${filesOn}" title="${escAttr(filesTitle)}">📁 Files</button>
       <button type="button" class="ws-view-pill-btn ${termOn ? "active" : ""}" data-action="set-workspace-view" data-view="terminal" aria-pressed="${termOn}" title="${escAttr(termTitle)}">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
+      ${state.podPreviewEnabled ? `<button type="button" class="ws-view-pill-btn ${previewOn ? "active" : ""}" data-action="set-workspace-view" data-view="preview" aria-pressed="${previewOn}" title="${escAttr(previewTitle)}">🌐 Preview</button>` : ""}
     </div>`;
 }
 
@@ -19991,6 +20012,10 @@ function syncWorkspacePane() {
   const pane = $("#workspace-pane");
   if (!pane || !pod) return;
   if (pane.hidden) return;
+  if (activeWorkspaceView() === "preview") {
+    syncPodPreviewPane(pod);
+    return;
+  }
   if (isWorkspaceTerminalVisible()) {
     syncTerminalPane(pod);
   }
@@ -20055,9 +20080,13 @@ function syncWorkspacePane() {
 
 function setWorkspaceView(view, opts = {}) {
   if (isNarrowWorkspace()) {
-    setMobileActivePane(view === "files" || view === "terminal" ? view : "chat", { skipLayout: true });
+    setMobileActivePane(view === "files" || view === "terminal" || view === "preview" ? view : "chat", { skipLayout: true });
   } else if (view === "hidden") {
     state.workspaceView = "hidden";
+    persistWorkspaceView();
+  } else if (view === "preview") {
+    if (!state.podPreviewEnabled) return;
+    state.workspaceView = !opts.force && activeWorkspaceView() === "preview" ? "hidden" : "preview";
     persistWorkspaceView();
   } else if (view === "split") {
     state.workspaceView = canSplitWorkspace() ? "split" : state.workspacePrimaryPane || "files";
@@ -22327,6 +22356,524 @@ function fitTerminalCtrl(ctrl, opts = {}) {
   sendTerminalResize(ctrl, opts);
 }
 
+// ---------------------------------------------------------------------------
+// 9c. Pod Preview (owner-only proxy into a Pod port, framed from its own origin)
+// ---------------------------------------------------------------------------
+//
+// The page a Pod serves is untrusted, so it never shares an origin with this
+// app: each Pod port gets its own hostname under the preview domain, and the
+// iframe is sandboxed without allow-top-navigation. The app cannot read the
+// frame; all it hears back is the error code the proxy's own error pages post.
+
+const POD_PREVIEW_SANDBOX = "allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads";
+// In proxy and dev auth modes a preview session ends 5 minutes after the app
+// last vouched for the owner's login, so vouch well inside that.
+const POD_PREVIEW_KEEPALIVE_MS = 2 * 60 * 1000;
+const POD_PREVIEW_AUTH_RETRY_MS = 15 * 1000;
+
+// One Pod is previewed at a time; picking a bot in another Pod and opening
+// Preview there replaces it.
+const podPreview = {
+  podId: "",
+  port: 0,
+  path: "/",
+  origin: "", // origin of the page in the frame, to check messages against
+  status: "idle", // idle | loading | live | disabled | locked | asleep | unreachable | expired | error
+  detail: "",
+  seq: 0, // bumped per load so a slow response cannot overwrite a newer one
+  info: null, // GET /api/pods/{id}/preview for podId
+  keepaliveTimer: null,
+  lastAuthRetry: 0,
+  bookmarks: null, // null until loaded for podId
+  bookmarksOpen: false,
+  bookmarksError: "",
+};
+
+function podPreviewHost() {
+  const pane = $("#workspace-pane");
+  return pane ? pane.querySelector("#ws-pod-preview-host") : null;
+}
+
+function podPreviewFrame() {
+  const host = podPreviewHost();
+  return host ? host.querySelector("iframe.pod-preview-frame") : null;
+}
+
+// The last port and path the owner asked for, per Pod.
+function podPreviewPrefs(podId) {
+  try {
+    const p = JSON.parse(storageGet("ratchet.podPreview." + podId) || "null");
+    if (p && Number.isInteger(p.port) && p.port >= 1 && p.port <= 65535) {
+      return { port: p.port, path: normalizePodPreviewPath(p.path) };
+    }
+  } catch {
+    /* not json */
+  }
+  return { port: 0, path: "/" };
+}
+
+function normalizePodPreviewPath(path) {
+  let p = String(path || "").trim();
+  if (!p) return "/";
+  if (!p.startsWith("/")) p = "/" + p;
+  return p;
+}
+
+function stopPodPreviewKeepalive() {
+  if (podPreview.keepaliveTimer) clearInterval(podPreview.keepaliveTimer);
+  podPreview.keepaliveTimer = null;
+}
+
+function startPodPreviewKeepalive(podId) {
+  stopPodPreviewKeepalive();
+  podPreview.keepaliveTimer = setInterval(() => {
+    if (podPreview.podId !== podId) return;
+    api(`/api/pods/${encodeURIComponent(podId)}/preview/keepalive`, { method: "POST", body: {} }).catch(() => {
+      /* a failed keepalive shows up as an expired session in the frame */
+    });
+  }, POD_PREVIEW_KEEPALIVE_MS);
+}
+
+// Build the toolbar and the iframe once per Pod. Later updates only touch the
+// status overlay, so the framed page is never reloaded by a re-render.
+function ensurePodPreviewDOM(host, pod) {
+  if (host.dataset.podId === pod.id && host.querySelector("iframe.pod-preview-frame")) return;
+  stopPodPreviewKeepalive();
+  const prefs = podPreviewPrefs(pod.id);
+  Object.assign(podPreview, {
+    podId: pod.id,
+    port: prefs.port,
+    path: prefs.path,
+    origin: "",
+    status: "idle",
+    detail: "",
+    info: null,
+    lastAuthRetry: 0,
+    bookmarks: null,
+    bookmarksOpen: false,
+    bookmarksError: "",
+  });
+  podPreview.seq += 1;
+  host.dataset.podId = pod.id;
+  host.innerHTML = `
+    <form class="pod-preview-bar" autocomplete="off">
+      <button type="button" class="icon-btn" data-action="pod-preview-toggle-bookmarks" title="Bookmarks" aria-label="Preview bookmarks" aria-haspopup="true">★</button>
+      <label class="pod-preview-port" title="Port inside the Pod (on 127.0.0.1)">
+        <span>Port</span>
+        <input type="number" name="port" min="1" max="65535" step="1" inputmode="numeric" placeholder="3000" value="${prefs.port ? prefs.port : ""}" aria-label="Pod port" />
+      </label>
+      <input type="text" name="path" class="pod-preview-path" spellcheck="false" placeholder="/" value="${escAttr(prefs.path)}" aria-label="Path" title="Path to open. Links followed inside the page do not update this field." />
+      <button type="submit" class="btn small primary" title="Load this port and path">Go</button>
+      <button type="button" class="icon-btn" data-action="pod-preview-reload" title="Reload" aria-label="Reload preview">↻</button>
+      <button type="button" class="icon-btn" data-action="pod-preview-open-tab" title="Open in a new tab" aria-label="Open preview in a new tab">↗</button>
+    </form>
+    <div class="pod-preview-body">
+      <iframe class="pod-preview-frame" title="Pod preview" sandbox="${POD_PREVIEW_SANDBOX}" referrerpolicy="no-referrer" allow=""></iframe>
+      <div class="pod-preview-overlay"></div>
+      <div class="pod-preview-bookmarks" hidden></div>
+    </div>`;
+  // Assigned, not added: the host element outlives each Pod's toolbar.
+  host.onsubmit = (e) => {
+    e.preventDefault();
+    if (e.target.matches("form.pod-preview-bookmark-save")) {
+      void savePodPreviewBookmark(e.target);
+      return;
+    }
+    const target = readPodPreviewForm();
+    if (target) void loadPodPreview(pod.id, target.port, target.path);
+  };
+}
+
+// --- Bookmarks: saved port + path pairs, kept on the server per Pod ---------
+
+function renderPodPreviewBookmarks() {
+  const host = podPreviewHost();
+  const box = host && host.querySelector(".pod-preview-bookmarks");
+  if (!box) return;
+  box.hidden = !podPreview.bookmarksOpen;
+  if (!podPreview.bookmarksOpen) {
+    box.innerHTML = "";
+    return;
+  }
+  // Keep what the owner has typed into the name field across re-renders.
+  const typed = box.querySelector('input[name="name"]');
+  const draft = typed ? typed.value : "";
+  let list;
+  if (podPreview.bookmarksError) {
+    list = `<div class="pod-preview-bookmarks-note">${esc(podPreview.bookmarksError)}</div>`;
+  } else if (!podPreview.bookmarks) {
+    list = `<div class="pod-preview-bookmarks-note"><span class="spinner"></span> Loading…</div>`;
+  } else if (podPreview.bookmarks.length === 0) {
+    list = `<div class="pod-preview-bookmarks-note">No bookmarks yet.</div>`;
+  } else {
+    list = podPreview.bookmarks
+      .map(
+        (b) => `
+        <div class="pod-preview-bookmark">
+          <button type="button" class="pod-preview-bookmark-open" data-action="pod-preview-open-bookmark" data-bookmark-id="${escAttr(b.id)}" title="${escAttr(`Port ${b.port} ${b.path}`)}">
+            <span class="pod-preview-bookmark-name">${esc(b.name)}</span>
+            <span class="pod-preview-bookmark-target">:${esc(b.port)}${esc(b.path)}</span>
+          </button>
+          <button type="button" class="icon-btn" data-action="pod-preview-delete-bookmark" data-bookmark-id="${escAttr(b.id)}" title="Delete bookmark" aria-label="${escAttr(`Delete bookmark ${b.name}`)}">×</button>
+        </div>`,
+      )
+      .join("");
+  }
+  box.innerHTML = `
+    <div class="pod-preview-bookmarks-list">${list}</div>
+    <form class="pod-preview-bookmark-save" autocomplete="off">
+      <input type="text" name="name" maxlength="100" placeholder="Name for the current port and path" aria-label="Bookmark name" value="${escAttr(draft)}" />
+      <button type="submit" class="btn small">Save</button>
+    </form>`;
+}
+
+async function loadPodPreviewBookmarks() {
+  const podId = podPreview.podId;
+  const seq = podPreview.seq;
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(podId)}/preview/bookmarks`);
+    if (podPreview.podId !== podId || podPreview.seq !== seq || podPreview.status === "locked") return;
+    podPreview.bookmarks = (res && res.bookmarks) || [];
+    podPreview.bookmarksError = "";
+  } catch (err) {
+    if (podPreview.podId !== podId || podPreview.seq !== seq || podPreview.status === "locked") return;
+    podPreview.bookmarks = null;
+    podPreview.bookmarksError = err && err.status === 423 ? "Unlock this Pod to see its bookmarks." : `Could not load bookmarks: ${(err && err.message) || err}`;
+  }
+  renderPodPreviewBookmarks();
+}
+
+function togglePodPreviewBookmarks(open) {
+  if (!podPreview.podId) return;
+  const pod = state.pods.find((p) => p.id === podPreview.podId);
+  if ((pod && isPodLocked(pod)) || podPreview.status === "locked" || podPreview.status === "disabled") {
+    if (podPreview.bookmarksOpen) {
+      podPreview.bookmarksOpen = false;
+      renderPodPreviewBookmarks();
+    }
+    return;
+  }
+  podPreview.bookmarksOpen = open === undefined ? !podPreview.bookmarksOpen : Boolean(open);
+  renderPodPreviewBookmarks();
+  // Reload each time it opens: bookmarks can change in another tab, and a
+  // Pod that was locked may have been unlocked since.
+  if (podPreview.bookmarksOpen) void loadPodPreviewBookmarks();
+}
+
+function openPodPreviewBookmark(id) {
+  const b = (podPreview.bookmarks || []).find((x) => x.id === id);
+  const host = podPreviewHost();
+  const form = host && host.querySelector("form.pod-preview-bar");
+  if (!b || !form) return;
+  form.elements.port.value = String(b.port);
+  form.elements.path.value = b.path;
+  togglePodPreviewBookmarks(false);
+  void loadPodPreview(podPreview.podId, b.port, normalizePodPreviewPath(b.path));
+}
+
+async function savePodPreviewBookmark(form) {
+  const podId = podPreview.podId;
+  const target = readPodPreviewForm();
+  if (!podId || !target) return;
+  const name = form.elements.name.value.trim();
+  if (!name) {
+    form.elements.name.focus();
+    return;
+  }
+  try {
+    await api(`/api/pods/${encodeURIComponent(podId)}/preview/bookmarks`, {
+      method: "POST",
+      body: { name, port: target.port, path: target.path },
+    });
+    form.elements.name.value = "";
+  } catch (err) {
+    toast(err && err.status === 423 ? "Unlock this Pod to save bookmarks" : `Could not save bookmark: ${(err && err.message) || err}`, "error");
+    return;
+  }
+  if (podPreview.podId === podId) await loadPodPreviewBookmarks();
+}
+
+async function deletePodPreviewBookmark(id) {
+  const podId = podPreview.podId;
+  if (!podId || !id) return;
+  try {
+    await api(`/api/pods/${encodeURIComponent(podId)}/preview/bookmarks/${encodeURIComponent(id)}`, { method: "DELETE" });
+  } catch (err) {
+    if (!err || err.status !== 404) {
+      toast(`Could not delete bookmark: ${(err && err.message) || err}`, "error");
+      return;
+    }
+  }
+  if (podPreview.podId === podId) await loadPodPreviewBookmarks();
+}
+
+// Read and validate the toolbar. Returns null (after a toast) on a bad port.
+function readPodPreviewForm() {
+  const host = podPreviewHost();
+  const form = host && host.querySelector("form.pod-preview-bar");
+  if (!form) return null;
+  const port = Number(form.elements.port.value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    toast("Enter a port between 1 and 65535", "error");
+    form.elements.port.focus();
+    return null;
+  }
+  const path = normalizePodPreviewPath(form.elements.path.value);
+  form.elements.path.value = path;
+  return { port, path };
+}
+
+// Tear down any loaded preview iframe, keepalive timer, and cached plaintext
+// bookmarks for a Pod that has locked — even while #ws-pod-preview-host is
+// hidden behind Files, Terminal, Split, or Chat.
+function teardownPodPreviewForLock(podId) {
+  if (!podId || podPreview.podId !== podId) return;
+  podPreview.seq += 1;
+  stopPodPreviewKeepalive();
+  podPreview.origin = "";
+  podPreview.bookmarks = null;
+  podPreview.bookmarksOpen = false;
+  podPreview.bookmarksError = "";
+  renderPodPreviewBookmarks();
+  const frame = podPreviewFrame();
+  if (frame && frame.getAttribute("src") !== "about:blank") {
+    frame.src = "about:blank";
+  }
+  if (podPreview.status !== "locked") {
+    podPreview.status = "locked";
+    podPreview.detail = "";
+  }
+  renderPodPreviewOverlay();
+}
+
+function setPodPreviewStatus(status, detail = "") {
+  if (status === "locked") {
+    podPreview.status = "locked";
+    podPreview.detail = detail;
+    if (podPreview.podId) {
+      teardownPodPreviewForLock(podPreview.podId);
+      podPreview.detail = detail;
+    }
+    renderPodPreviewOverlay();
+    return;
+  }
+  podPreview.status = status;
+  podPreview.detail = detail;
+  if (status !== "live" && podPreview.bookmarksOpen) {
+    podPreview.bookmarksOpen = false;
+    renderPodPreviewBookmarks();
+  }
+  renderPodPreviewOverlay();
+}
+
+function renderPodPreviewOverlay() {
+  const host = podPreviewHost();
+  const bodyEl = host && host.querySelector(".pod-preview-body");
+  if (bodyEl) bodyEl.dataset.status = podPreview.status;
+  const overlay = host && host.querySelector(".pod-preview-overlay");
+  if (!overlay) return;
+  const podId = escAttr(podPreview.podId);
+  const retry = `<button type="button" class="btn small" data-action="pod-preview-reload">Try again</button>`;
+  const box = (icon, title, body, actions = "") => `
+    <div class="ws-locked">
+      <div class="ws-locked-icon">${icon}</div>
+      <div class="ws-locked-title">${title}</div>
+      ${body ? `<div class="pod-preview-note">${body}</div>` : ""}
+      ${actions ? `<div class="pod-preview-actions">${actions}</div>` : ""}
+    </div>`;
+  let html = "";
+  switch (podPreview.status) {
+    case "live":
+      break;
+    case "loading":
+      html = `<div class="ws-loading"><span class="spinner"></span> Opening port ${esc(podPreview.port)}…</div>`;
+      break;
+    case "disabled":
+      html = box("🌐", "Preview is not set up", "This Ratchet server has no preview domain configured.");
+      break;
+    case "locked":
+      html = box("🔒", "Encrypted Workspace Locked", "Unlock this Pod to preview it.",
+        `<button type="button" class="btn primary" data-action="open-unlock-pod" data-pod-id="${podId}">🔓 Unlock Pod</button>`);
+      break;
+    case "asleep":
+      html = box("💤", "The Pod is asleep", "Its container is not running, so nothing is listening. Start it from the Terminal, start your server, then try again.",
+        `<button type="button" class="btn small primary" data-action="set-workspace-view" data-view="terminal">&gt;_ Open Terminal</button>${retry}`);
+      break;
+    case "unreachable": {
+      const origin = podPreview.origin;
+      const domain = podPreview.info && podPreview.info.domain ? podPreview.info.domain : "";
+      html = box("⚠️", "Cannot reach the preview address",
+        `The browser could not connect to <code>${esc(origin)}</code>. Check that <code>*.${esc(domain)}</code> resolves to this server and that its certificate covers that name. With a self-signed certificate, open the address in a new tab, accept the certificate, then try again.`,
+        `<a class="btn small" href="${escAttr(origin)}/__ratchet_preview/ping" target="_blank" rel="noopener noreferrer">Open address ↗</a>${retry}`);
+      break;
+    }
+    case "expired":
+      html = box("⏳", "Preview session ended", "The preview could not confirm your Ratchet login.", retry);
+      break;
+    case "error":
+      html = box("⚠️", "Preview failed", esc(podPreview.detail || "Something went wrong."), retry);
+      break;
+    default:
+      html = box("🌐", "Preview a port in this Pod",
+        "Start an HTTP server inside the Pod on 127.0.0.1, enter its port above and press Go. Only you can open it, and only while you are signed in to Ratchet.");
+  }
+  overlay.innerHTML = html;
+  overlay.hidden = html === "";
+}
+
+// Point the iframe at a Pod port. Every load gets a fresh single-use ticket:
+// the frame opens the ticket URL, the preview origin swaps it for its own
+// cookie and redirects to the path.
+async function loadPodPreview(podId, port, path) {
+  const host = podPreviewHost();
+  if (!host || host.dataset.podId !== podId || podPreview.podId !== podId) return;
+  const seq = (podPreview.seq += 1);
+  const stale = () => seq !== podPreview.seq || podPreview.podId !== podId;
+  podPreview.port = port;
+  podPreview.path = path;
+  storageSet("ratchet.podPreview." + podId, JSON.stringify({ port, path }));
+  const pod = state.pods.find((p) => p.id === podId);
+  if (pod && isPodLocked(pod)) {
+    setPodPreviewStatus("locked");
+    return;
+  }
+  setPodPreviewStatus("loading");
+  const base = `/api/pods/${encodeURIComponent(podId)}/preview`;
+  try {
+    if (!podPreview.info) {
+      const info = await api(base);
+      if (stale()) return;
+      podPreview.info = info;
+    }
+    if (!podPreview.info || !podPreview.info.enabled) {
+      setPodPreviewStatus("disabled");
+      return;
+    }
+    // A frame that cannot connect (DNS, untrusted certificate) fails silently,
+    // so find out first. Any HTTP answer at all counts as reachable.
+    const origin = String(podPreview.info.origin_template || "").replace("{port}", String(port));
+    podPreview.origin = origin;
+    try {
+      await fetch(origin + "/__ratchet_preview/ping", { mode: "no-cors", credentials: "omit", cache: "no-store" });
+    } catch {
+      if (!stale()) setPodPreviewStatus("unreachable");
+      return;
+    }
+    if (stale()) return;
+    const res = await api(base + "/sessions", { method: "POST", body: { port, path, mode: "iframe" } });
+    if (stale()) return;
+    const frame = podPreviewFrame();
+    if (!frame) return;
+    podPreview.origin = res.origin || origin;
+    frame.src = res.url;
+    startPodPreviewKeepalive(podId);
+    setPodPreviewStatus("live");
+  } catch (err) {
+    if (stale()) return;
+    if (err && err.status === 423) setPodPreviewStatus("locked");
+    else setPodPreviewStatus("error", (err && err.message) || String(err));
+  }
+}
+
+// Reload from the toolbar's port and path (the app cannot see where the page
+// inside the frame has navigated to).
+function reloadPodPreview() {
+  if (!podPreview.podId) return;
+  const target = readPodPreviewForm();
+  if (target) void loadPodPreview(podPreview.podId, target.port, target.path);
+}
+
+// Open the same port in a browser tab of its own. A tab is first-party, so it
+// gets its own ticket and its own cookie rather than the iframe's.
+async function openPodPreviewTab() {
+  const podId = podPreview.podId;
+  if (!podId) return;
+  const target = readPodPreviewForm();
+  if (!target) return;
+  // Open the tab inside the click, before any await, or it is blocked as a popup.
+  const tab = window.open("about:blank", "_blank");
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(podId)}/preview/sessions`, {
+      method: "POST",
+      body: { port: target.port, path: target.path, mode: "tab" },
+    });
+    if (!tab) {
+      toast("The browser blocked the new tab", "error");
+      return;
+    }
+    tab.opener = null; // the Pod page must not get a handle on this app
+    tab.location.replace(res.url);
+    if (!podPreview.keepaliveTimer) startPodPreviewKeepalive(podId);
+  } catch (err) {
+    if (tab) tab.close();
+    toast(err && err.status === 423 ? "Unlock this Pod to preview it" : `Preview failed: ${(err && err.message) || err}`, "error");
+  }
+}
+
+function syncPodPreviewPane(pod) {
+  const host = podPreviewHost();
+  if (!host || host.hidden) return;
+  ensurePodPreviewDOM(host, pod);
+  if (isPodLocked(pod)) {
+    if (podPreview.status !== "locked") {
+      setPodPreviewStatus("locked");
+    } else {
+      teardownPodPreviewForLock(pod.id);
+    }
+    return;
+  }
+  if (podPreview.status === "locked") {
+    // Just unlocked: pick up where the owner left off.
+    if (podPreview.port) void loadPodPreview(pod.id, podPreview.port, podPreview.path);
+    else setPodPreviewStatus("idle");
+    return;
+  }
+  const frame = podPreviewFrame();
+  const src = frame && frame.getAttribute("src");
+  if (podPreview.status === "idle" && podPreview.port && (!src || src === "about:blank")) {
+    void loadPodPreview(pod.id, podPreview.port, podPreview.path);
+    return;
+  }
+  renderPodPreviewOverlay();
+}
+
+// The proxy's own error pages report their code to the framing app. Accept it
+// only from the current frame at the origin this app pointed it at; a page
+// served by the Pod has the same origin, so the worst it can do is fake one of
+// these states for its own preview.
+function onPodPreviewMessage(event) {
+  const frame = podPreviewFrame();
+  if (!frame || event.source !== frame.contentWindow) return;
+  if (!podPreview.origin || event.origin !== podPreview.origin) return;
+  const data = event.data;
+  if (!data || typeof data !== "object" || data.source !== "ratchet-preview") return;
+  switch (data.code) {
+    case "auth_required": {
+      // The preview cookie is gone or expired: get a new ticket, once.
+      const now = Date.now();
+      if (podPreview.port && now - podPreview.lastAuthRetry > POD_PREVIEW_AUTH_RETRY_MS) {
+        podPreview.lastAuthRetry = now;
+        void loadPodPreview(podPreview.podId, podPreview.port, podPreview.path);
+      } else {
+        setPodPreviewStatus("expired");
+      }
+      break;
+    }
+    case "pod_locked":
+      setPodPreviewStatus("locked");
+      break;
+    case "pod_asleep":
+      setPodPreviewStatus("asleep");
+      break;
+    default:
+      // Everything else (nothing listening, upstream errors) is explained by
+      // the page in the frame, which also retries by itself.
+      break;
+  }
+}
+
+if (typeof window !== "undefined") window.addEventListener("message", onPodPreviewMessage);
+
 function observeTerminalResize(ctrl) {
   if (!ctrl.xtermContainer) return;
   if (ctrl.resizeObserver) ctrl.resizeObserver.disconnect();
@@ -22364,6 +22911,7 @@ function handleTerminalLockedMessage(pod, ctrl) {
   pod.vm_status.locked = true;
   pod.locked = true;
   disposePodTerminal(pod.id, { status: "locked" });
+  teardownPodPreviewForLock(pod.id);
   renderSidebar();
   const pane = $("#workspace-pane");
   const host = pane && pane.querySelector("#ws-terminal-host");
@@ -23791,8 +24339,9 @@ function handlePodVMStatus(ev) {
 
     const selPod = selectedPod();
 
-    // Forceful close of a live terminal when an encrypted Pod locks.
+    // Forceful close of a live terminal and preview iframe when an encrypted Pod locks.
     if (nowLocked && !prevLocked) {
+      teardownPodPreviewForLock(podId);
       const ctrl = getTerminalCtrl(podId);
       const wasActive = Boolean(ctrl && ctrl.ws && (ctrl.status === "live" || ctrl.status === "connecting"));
       if (ctrl && (ctrl.ws || ctrl.term || ctrl.status === "detached")) {
@@ -24033,6 +24582,21 @@ document.addEventListener("click", (e) => {
       break;
     case "toggle-workspace-split-orientation":
       toggleWorkspaceSplitOrientation();
+      break;
+    case "pod-preview-reload":
+      reloadPodPreview();
+      break;
+    case "pod-preview-open-tab":
+      void openPodPreviewTab();
+      break;
+    case "pod-preview-toggle-bookmarks":
+      togglePodPreviewBookmarks();
+      break;
+    case "pod-preview-open-bookmark":
+      openPodPreviewBookmark(el.dataset.bookmarkId);
+      break;
+    case "pod-preview-delete-bookmark":
+      void deletePodPreviewBookmark(el.dataset.bookmarkId);
       break;
     case "open-pod-terminal": {
       const podId = el.dataset.podId;

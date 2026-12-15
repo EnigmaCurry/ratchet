@@ -245,6 +245,7 @@ func main() {
 			return
 		}
 		srv.ClosePodSSHSessions(podID)
+		srv.ClosePodPreviewTunnels(podID)
 		if bots, berr := st.ListBotsByPod(ctx, pod.ID); berr == nil {
 			for _, b := range bots {
 				engine.StopBot(b.ID)
@@ -322,6 +323,9 @@ func main() {
 	listenAddr := cfg.EffectiveListenAddr()
 	log.Printf("ratchet control plane listening on %s (auth=%s, tls=%s, docker=%s, llm=%s, model=%s, searxng=%v, stt=%v, tts=%v, dev_user=%v)",
 		listenAddr, cfg.EffectiveAuthMode(), cfg.EffectiveTLSMode(), cfg.DockerHost, cfg.LLMBaseURL, cfg.LLMDefaultModel, searcher.Enabled(), transcriber.Enabled(), synthesizer.Enabled(), cfg.DevUser != "")
+	if cfg.PreviewEnabled() {
+		log.Printf("ratchet: Pod Preview enabled on %s (needs wildcard DNS and a certificate for that name)", cfg.PreviewWildcard())
+	}
 	if err := tlsMgr.Serve(ctx, srv); err != nil {
 		log.Fatalf("ratchet: server error: %v", err)
 	}

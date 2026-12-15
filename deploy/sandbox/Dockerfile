@@ -37,6 +37,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         openssh-client \
         openssh-server \
         iproute2 \
+        socat \
         dnsutils \
         git \
         make \

@@ -231,7 +231,8 @@ deploy_stack() {
         local acme_dns_out
         acme_dns_out="$(dc run --rm --no-deps -T ratchet tls acme-dns register --if-missing)"
         printf '%s\n' "$acme_dns_out"
-        acme_dns_cname="$(printf '%s\n' "$acme_dns_out" | grep -m1 '_acme-challenge\.' | sed 's/^[[:space:]]*//' || true)"
+        # One record for the main domain, and a second one with Pod Preview on.
+        acme_dns_cname="$(printf '%s\n' "$acme_dns_out" | grep '_acme-challenge\.' | sed 's/^[[:space:]]*/      /' || true)"
     fi
     echo "==> Starting Ratchet stack..."
     if [[ "$force_recreate" == "1" ]]; then
@@ -259,14 +260,14 @@ deploy_stack() {
     if [[ -n "$acme_dns_cname" ]]; then
         echo ""
         if dc run --rm --no-deps -T ratchet tls acme-dns check >/dev/null 2>&1; then
-            echo "==> acme-dns CNAME is published:"
-            echo "      ${acme_dns_cname}"
+            echo "==> acme-dns CNAME records are published:"
+            echo "${acme_dns_cname}"
         else
-            echo "==> ACTION REQUIRED: add this CNAME record to your DNS zone:"
+            echo "==> ACTION REQUIRED: these CNAME records must be in your DNS zone:"
             echo ""
-            echo "      ${acme_dns_cname}"
+            echo "${acme_dns_cname}"
             echo ""
-            echo "    Ratchet cannot obtain its TLS certificate until it resolves."
+            echo "    Ratchet cannot obtain a TLS certificate for a name until its record resolves."
             echo "    Then run: just acme-dns check && just restart"
         fi
     fi

@@ -182,6 +182,70 @@ URL is also in `just logs` from first boot.
 - **Per-Pod resource limits:** `RATCHET_POD_DEFAULT_CPUS`,
   `RATCHET_POD_DEFAULT_MEMORY_MB`, and the ceilings `RATCHET_POD_MAX_CPUS`,
   `RATCHET_POD_MAX_MEMORY_MB`.
+- **Pod Preview:** set `RATCHET_PREVIEW_DOMAIN` to view HTTP servers running
+  inside your Pods; see [Pod Preview](#pod-preview) below.
+
+## Pod Preview
+
+Pods cannot publish ports. Pod Preview lets a Pod's owner open an HTTP server
+that is listening on `127.0.0.1` inside the Pod, in the **🌐 Preview** view of
+the workspace pane or in a browser tab. It is off until you set a preview
+domain.
+
+What a Pod serves is untrusted, so it is never served from Ratchet's own
+hostname. Each Pod port gets a hostname of its own,
+`<port>-<key>.<preview domain>`, and that takes three things:
+
+1. **A preview domain** that is not Ratchet's hostname and does not contain
+   it. Use a sibling such as `ratchet-preview.example.com` next to
+   `ratchet.example.com`. A name under a different registrable domain
+   isolates best, because then no cookie can be shared between the two.
+
+   ```
+   RATCHET_PREVIEW_DOMAIN=ratchet-preview.example.com
+   ```
+
+2. **Wildcard DNS.** `*.ratchet-preview.example.com` must resolve to the same
+   address as Ratchet itself.
+
+3. **A wildcard certificate** for `*.ratchet-preview.example.com`:
+
+   | `RATCHET_TLS_MODE` | What to do |
+   | --- | --- |
+   | `acme-dns` | Publish a second CNAME, `_acme-challenge.ratchet-preview.example.com`, pointing at the same acme-dns target as the first. `ratchet tls acme-dns register` (or `just acme-dns`) prints both records and `ratchet tls acme-dns check` (or `just acme-dns check`) verifies both. The main certificate does not wait for the preview one. |
+   | `files` | Supply a certificate that covers both names. Ratchet logs a warning at startup if it does not. |
+   | `selfsigned` | Nothing: the wildcard is added to the generated certificate. Browsers ask you to accept it once per preview hostname; the Preview view links to the address when it cannot connect. |
+   | `acme-alpn` | Not possible: TLS-ALPN-01 cannot issue wildcards, and Ratchet refuses to start. Switch to `acme-dns`. |
+
+With Docker Compose, `just config` asks for the preview domain and
+`just install` prints the DNS records. The Compose file already carries the
+Traefik router that passes preview hostnames through to Ratchet (it needs
+Traefik v3). Standalone, add `RATCHET_PREVIEW_DOMAIN` to `ratchet.env` and
+restart.
+
+Using it: start a server in the Pod on `127.0.0.1` (for example
+`python3 -m http.server 3000` in the Terminal view), open **🌐 Preview**,
+enter the port and press **Go**. **★** keeps bookmarks per Pod, and **↗**
+opens the page in a tab of its own.
+
+Things to know:
+
+- Only the Pod's owner can open a preview, and only while signed in to
+  Ratchet. It ends when you sign out, when your session is revoked, or when
+  the Pod is locked, reset or deleted.
+- A sleeping Pod is not woken by a preview. Start its container from the
+  Terminal first.
+- The server must listen on the Pod's loopback address and speak plain HTTP.
+  WebSockets and streaming responses work.
+- The Pod image needs `socat` or `python3` for the connection into the Pod.
+  The stock sandbox image has both; rebuild it (`just sandbox-image`, or
+  `just install`) if yours predates Pod Preview.
+- The path field shows what you asked for, not where the page has navigated
+  since: Ratchet cannot see inside the frame.
+- Preview pages run in a sandboxed frame that cannot navigate the Ratchet
+  tab. Camera, microphone and location are not available to them.
+- Safari and Firefox have not been tested with the framed view. If the frame
+  keeps asking you to sign in, use **↗** to open the page in its own tab.
 
 ## Related
 

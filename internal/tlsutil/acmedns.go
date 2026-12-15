@@ -40,6 +40,15 @@ func (c ACMEDNSCredentials) CNAMERecord() string {
 	return fmt.Sprintf("_acme-challenge.%s CNAME %s.", domain, full)
 }
 
+// CNAMERecordFor returns the CNAME record that lets this registration answer
+// DNS-01 challenges for another name, such as the Pod Preview wildcard. One
+// registration can serve any number of names; a wildcard is challenged at its
+// base name.
+func (c ACMEDNSCredentials) CNAMERecordFor(domain string) string {
+	c.Domain = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), "*.")
+	return c.CNAMERecord()
+}
+
 // CNAMEResolver abstracts DNS CNAME lookups for unit testing.
 type CNAMEResolver interface {
 	LookupCNAME(ctx context.Context, host string) (string, error)

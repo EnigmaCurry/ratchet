@@ -307,6 +307,7 @@ func runTLSAcmeDNSRegister(args []string) int {
 			fmt.Printf("acme-dns credentials already present at %s.\n", *outPath)
 			fmt.Println("Required CNAME record:")
 			fmt.Printf("  %s\n", existing.CNAMERecord())
+			printPreviewCNAME(cfg, existing)
 			return 0
 		} else if !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(os.Stderr, "ratchet tls acme-dns register: %v\n", err)
@@ -331,7 +332,20 @@ func runTLSAcmeDNSRegister(args []string) int {
 	fmt.Printf("Saved acme-dns credentials to %s (0600).\n", *outPath)
 	fmt.Println("Add this CNAME record to your DNS zone:")
 	fmt.Printf("  %s\n", creds.CNAMERecord())
+	printPreviewCNAME(cfg, creds)
 	return 0
+}
+
+// printPreviewCNAME prints the second record Pod Preview needs: the wildcard
+// certificate for RATCHET_PREVIEW_DOMAIN is validated through the same
+// acme-dns registration, at the preview domain's own _acme-challenge name.
+func printPreviewCNAME(cfg config.Config, creds tlsutil.ACMEDNSCredentials) {
+	if !cfg.PreviewEnabled() {
+		return
+	}
+	fmt.Printf("Pod Preview (%s) also needs:\n", cfg.PreviewWildcard())
+	fmt.Printf("  %s\n", creds.CNAMERecordFor(cfg.PreviewDomain))
+	fmt.Printf("and a wildcard address record pointing %s at this server.\n", cfg.PreviewWildcard())
 }
 
 func runTLSAcmeDNSCheck(args []string) int {
@@ -362,6 +376,21 @@ func runTLSAcmeDNSCheck(args []string) int {
 		return 1
 	}
 	fmt.Printf("PASS: _acme-challenge.%s -> %s\n", dom, actual)
+	// Pod Preview's wildcard certificate needs its own CNAME. Only checked
+	// when verifying the configured domain, not an explicit --domain.
+	if cfg.PreviewEnabled() && dom == cfg.EffectiveTLSDomain() {
+		pd := cfg.PreviewDomain
+		actual, ok, err := tlsutil.CheckACMEDNSCNAME(context.Background(), nil, pd, creds.FullDomain)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "FAIL: lookup _acme-challenge.%s (Pod Preview): %v\nExpected: %s\n", pd, err, creds.CNAMERecordFor(pd))
+			return 1
+		}
+		if !ok {
+			fmt.Fprintf(os.Stderr, "FAIL: _acme-challenge.%s (Pod Preview) points to %q, expected %q\n", pd, actual, creds.FullDomain)
+			return 1
+		}
+		fmt.Printf("PASS: _acme-challenge.%s -> %s (Pod Preview)\n", pd, actual)
+	}
 	return 0
 }
 
@@ -552,6 +581,17 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 			} else {
 				add("tls-acme-dns", "PASS", fmt.Sprintf("_acme-challenge.%s -> %s", dom, actual))
 			}
+			if cfg.PreviewEnabled() {
+				pd := cfg.PreviewDomain
+				pActual, pOK, pErr := tlsutil.CheckACMEDNSCNAME(ctx, deps.Resolver, pd, creds.FullDomain)
+				if pErr != nil {
+					add("tls-preview-acme-dns", "WARN", fmt.Sprintf("CNAME lookup _acme-challenge.%s failed (%v); expected %s", pd, pErr, creds.CNAMERecordFor(pd)))
+				} else if !pOK {
+					add("tls-preview-acme-dns", "FAIL", fmt.Sprintf("_acme-challenge.%s CNAME=%q, expected %q", pd, pActual, creds.FullDomain))
+				} else {
+					add("tls-preview-acme-dns", "PASS", fmt.Sprintf("_acme-challenge.%s -> %s (Pod Preview)", pd, pActual))
+				}
+			}
 		}
 	case "acme-alpn":
 		dom := cfg.EffectiveTLSDomain()
@@ -564,17 +604,27 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 		rel, err := tlsutil.NewFileCertReloader(cfg.TLSCertFile, cfg.TLSKeyFile)
 		if err != nil {
 			add("tls-files", "FAIL", err.Error())
-		} else if exp, eerr := rel.CertExpiry(); eerr == nil {
-			days := int(time.Until(exp).Hours() / 24)
-			if time.Now().After(exp) {
-				add("tls-files", "FAIL", fmt.Sprintf("certificate EXPIRED at %s", exp.Format(time.RFC3339)))
-			} else if days < 14 {
-				add("tls-files", "WARN", fmt.Sprintf("certificate expires in %d day(s) (%s)", days, exp.Format(time.RFC3339)))
-			} else {
-				add("tls-files", "PASS", fmt.Sprintf("valid, expires in %d day(s) (%s)", days, exp.Format(time.RFC3339)))
-			}
 		} else {
-			add("tls-files", "PASS", "certificate and key loaded")
+			if exp, eerr := rel.CertExpiry(); eerr == nil {
+				days := int(time.Until(exp).Hours() / 24)
+				if time.Now().After(exp) {
+					add("tls-files", "FAIL", fmt.Sprintf("certificate EXPIRED at %s", exp.Format(time.RFC3339)))
+				} else if days < 14 {
+					add("tls-files", "WARN", fmt.Sprintf("certificate expires in %d day(s) (%s)", days, exp.Format(time.RFC3339)))
+				} else {
+					add("tls-files", "PASS", fmt.Sprintf("valid, expires in %d day(s) (%s)", days, exp.Format(time.RFC3339)))
+				}
+			} else {
+				add("tls-files", "PASS", "certificate and key loaded")
+			}
+			if cfg.PreviewEnabled() {
+				w := cfg.PreviewWildcard()
+				if !rel.CoversHosts(w) {
+					add("tls-preview-files", "WARN", fmt.Sprintf("certificate %s does not cover %s (Pod Preview hostnames will fail TLS)", cfg.TLSCertFile, w))
+				} else {
+					add("tls-preview-files", "PASS", fmt.Sprintf("certificate covers %s (Pod Preview)", w))
+				}
+			}
 		}
 	}
 

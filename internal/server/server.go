@@ -95,6 +95,7 @@ type Server struct {
 	loginDecoyKey    []byte
 	webhookRateLimit *ipRateLimiter
 	podSSH           *podSSHManager
+	preview          *previewProxy // nil unless RATCHET_PREVIEW_DOMAIN is set
 
 	fidoMu    sync.Mutex
 	fidoChals map[string]*fidoChallenge
@@ -123,11 +124,23 @@ func New(deps Deps) *Server {
 		podSSH:           newPodSSHManager(),
 		fidoChals:        map[string]*fidoChallenge{},
 	}
+	if deps.Cfg.PreviewEnabled() {
+		s.preview = newPreviewProxy(s)
+	}
 	s.registerRoutes()
 	return s
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Preview hostnames are split off before the mux and before the main
+	// app's security headers: they serve only the Pod proxy, never the API or
+	// the app shell, and the main host never proxies.
+	if s.preview != nil {
+		if target, isPreview, ok := parsePreviewHost(s.requestHost(r), s.preview.domain); isPreview {
+			s.preview.ServeHTTP(w, r, target, ok)
+			return
+		}
+	}
 	s.withSecurityHeaders(s.mux).ServeHTTP(w, r)
 }
 
@@ -231,6 +244,13 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}", s.withPodAccess(model.PodRoleViewer, s.handleGetPod))
 	authed.HandleFunc("PUT /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePod))
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleDeletePod))
+	authed.HandleFunc("GET /api/pods/{podID}/preview", s.handleGetPodPreview)
+	authed.HandleFunc("POST /api/pods/{podID}/preview/sessions", s.handleCreatePodPreviewSession)
+	authed.HandleFunc("POST /api/pods/{podID}/preview/keepalive", s.handlePodPreviewKeepalive)
+	authed.HandleFunc("GET /api/pods/{podID}/preview/bookmarks", s.handleListPodPreviewBookmarks)
+	authed.HandleFunc("POST /api/pods/{podID}/preview/bookmarks", s.handleCreatePodPreviewBookmark)
+	authed.HandleFunc("PUT /api/pods/{podID}/preview/bookmarks/{bookmarkID}", s.handleUpdatePodPreviewBookmark)
+	authed.HandleFunc("DELETE /api/pods/{podID}/preview/bookmarks/{bookmarkID}", s.handleDeletePodPreviewBookmark)
 	authed.HandleFunc("GET /api/pods/{podID}/vm", s.withPodAccess(model.PodRoleViewer, s.handleGetPodVM))
 	authed.HandleFunc("POST /api/pods/{podID}/vm/reset", s.withPodAccess(model.PodRoleEditor, s.handleResetPodVM))
 	authed.HandleFunc("GET /api/pods/{podID}/container", s.withPodAccess(model.PodRoleViewer, s.handleGetPodVM))
@@ -383,6 +403,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		ImageGenEnabled:        imageGenEnabled,
 		ImageGenModel:          imageModel,
 		AvatarShadersEnabled:   s.deps.Cfg.AvatarShaders,
+		PreviewEnabled:         s.preview != nil,
 	}
 	if sttEnabled {
 		resp.STTModel = s.deps.Transcriber.Model()
@@ -1471,6 +1492,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Vault != nil {
 		s.deps.Vault.LockPod(pod.ID)
 	}
+	s.ClosePodPreviewTunnels(pod.ID)
 	if s.deps.Sandbox != nil {
 		_ = s.deps.Sandbox.RemovePodResources(r.Context(), pod, true)
 	}
@@ -1538,6 +1560,7 @@ func (s *Server) handleResetPodVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.podSSH.ClosePod(pod.ID)
+	s.ClosePodPreviewTunnels(pod.ID)
 	if s.deps.Sandbox != nil {
 		if err := s.deps.Sandbox.ResetPodVM(r.Context(), pod); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())

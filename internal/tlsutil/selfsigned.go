@@ -120,6 +120,10 @@ func certCoversHosts(leaf *x509.Certificate, hosts []string) bool {
 		if h == "" {
 			continue
 		}
+		// A wildcard is covered when a name under it verifies.
+		if rest, ok := strings.CutPrefix(h, "*."); ok {
+			h = "probe." + rest
+		}
 		if err := leaf.VerifyHostname(h); err != nil {
 			return false
 		}

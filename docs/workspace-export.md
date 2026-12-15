@@ -46,7 +46,8 @@ never touches the Control Plane disk.
 A Pod workspace archive embeds a versioned manifest
 (`/workspace/.ratchet-pod-archive.json`) that restore (`POST /api/pods/{podID}/workspace/import`)
 reads back to recreate the Pod's settings, bots, tasks, schedules, checkpoints,
-cached memory, and full chat history. Restoring a Pod that contains nested bot
+cached memory, Pod Preview bookmarks, and full chat history. The Pod's preview
+hostname key is not part of the archive: a restored Pod gets a new one. Restoring a Pod that contains nested bot
 tasks is order-sensitive:
 
 - **Task rows travel in their own roster.** The manifest carries `bots[]` (real

@@ -48,6 +48,10 @@ type Config struct {
 	WebAuthnRPID     string
 	WebAuthnOrigin   string
 
+	// Pod Preview: owner-only HTTP proxy into a Pod, served on its own domain
+	// (one hostname per Pod and port under it). Empty disables the feature.
+	PreviewDomain string // trimmed lowercased, e.g. "ratchet-preview.example.com"
+
 	// Docker / Podman (experimental) / Sandbox
 	ContainerRuntime          string // ""/"auto", "docker", "podman" (experimental)
 	DockerHost                string
@@ -199,6 +203,7 @@ func FromEnv() Config {
 		DefaultAutoLockS: autoLockS,
 		WebAuthnRPID:     strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_RP_ID")),
 		WebAuthnOrigin:   strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_WEBAUTHN_ORIGIN")), "/"),
+		PreviewDomain:    normalizePreviewDomain(os.Getenv("RATCHET_PREVIEW_DOMAIN")),
 
 		ContainerRuntime:          containerRuntime,
 		DockerHost:                dockerHost,
@@ -598,6 +603,10 @@ func (c Config) Validate() error {
 		}
 	}
 
+	if err := c.validatePreview(); err != nil {
+		return err
+	}
+
 	for _, raw := range c.ProxyProtocolTrustedCIDRs {
 		s := strings.TrimSpace(raw)
 		if s == "" {
@@ -753,4 +762,81 @@ func findPodmanSocket() string {
 		}
 	}
 	return ""
+}
+
+// normalizePreviewDomain lowercases RATCHET_PREVIEW_DOMAIN and strips a
+// leading wildcard ("*.") or dots, any trailing dot, and any port, so
+// "*.Preview.Example.com." and "preview.example.com" configure the same
+// domain. A value that is empty, an IP literal or a loopback name disables
+// Pod Preview: preview hostnames are subdomains, which neither can have.
+func normalizePreviewDomain(raw string) string {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.Trim(d, ".")
+	if strings.ContainsAny(d, "/@ \t") {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(d); err == nil && h != "" {
+		d = h
+	}
+	if d == "" || strings.Contains(d, ":") || isIPLiteral(d) || isLoopbackHost(d) {
+		return ""
+	}
+	return d
+}
+
+// PreviewEnabled reports whether Pod Preview is configured.
+func (c Config) PreviewEnabled() bool { return c.PreviewDomain != "" }
+
+// PreviewWildcard returns the wildcard name every preview hostname falls
+// under ("*.<preview domain>"), or "" when Pod Preview is off. It is the name
+// the TLS certificate has to cover.
+func (c Config) PreviewWildcard() string {
+	if c.PreviewDomain == "" {
+		return ""
+	}
+	return "*." + c.PreviewDomain
+}
+
+// validatePreview rejects preview settings that cannot work or are unsafe.
+func (c Config) validatePreview() error {
+	if !c.PreviewEnabled() {
+		return nil
+	}
+	// Every preview hostname is a different subdomain, so the certificate
+	// must be a wildcard, and TLS-ALPN-01 cannot issue one.
+	if c.EffectiveTLSMode() == "acme-alpn" {
+		return fmt.Errorf("config: RATCHET_PREVIEW_DOMAIN needs a wildcard certificate for %s, which RATCHET_TLS_MODE=acme-alpn cannot issue; use acme-dns or files (or unset RATCHET_PREVIEW_DOMAIN)", c.PreviewWildcard())
+	}
+	// Requests for the preview domain and everything under it go to the Pod
+	// proxy, never to the app. If Ratchet's own hostname were inside it, the
+	// app would be unreachable and would share a hostname space with
+	// untrusted Pod pages.
+	for _, host := range c.mainHostnames() {
+		if host == c.PreviewDomain || strings.HasSuffix(host, "."+c.PreviewDomain) {
+			return fmt.Errorf("config: RATCHET_PREVIEW_DOMAIN %q must not be, or contain, Ratchet's own hostname %q; use a separate name such as ratchet-preview.example.com", c.PreviewDomain, host)
+		}
+	}
+	return nil
+}
+
+// mainHostnames returns every hostname configured for the main app.
+func (c Config) mainHostnames() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(h string) {
+		h = strings.Trim(strings.ToLower(strings.TrimSpace(h)), ".")
+		if h != "" && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	add(c.TLSDomain)
+	add(c.WebAuthnRPID)
+	for _, raw := range []string{c.PublicURL, c.WebAuthnOrigin} {
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil {
+			add(u.Hostname())
+		}
+	}
+	return out
 }
