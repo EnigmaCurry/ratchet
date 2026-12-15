@@ -303,6 +303,9 @@ func (s *SQLiteStore) MigrateEncryptedPod(ctx context.Context, podID string) err
 	if err := s.migrateSpeechEvents(ctx, podID, dek); err != nil {
 		return err
 	}
+	if err := s.migratePreviewBookmarks(ctx, podID, dek); err != nil {
+		return err
+	}
 	return nil
 }
 

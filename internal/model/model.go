@@ -495,6 +495,19 @@ type Webhook struct {
 	CreatedAt       time.Time  `json:"created_at"`
 }
 
+// PreviewBookmark is a saved Pod Preview target: a port inside the Pod and a
+// path on it. It carries no address of its own; the preview hostname is
+// derived from the Pod it belongs to at the time it is opened.
+type PreviewBookmark struct {
+	ID        string    `json:"id"`
+	PodID     string    `json:"pod_id"`
+	Name      string    `json:"name"`
+	Port      int       `json:"port"`
+	Path      string    `json:"path"`
+	SortOrder int       `json:"sort_order"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 // Schedule defines a one-shot timer or recurring cron wakeup for a bot.
 type Schedule struct {
 	ID        string    `json:"id"`

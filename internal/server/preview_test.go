@@ -1071,3 +1071,91 @@ func TestPreviewDisabledWithoutADomain(t *testing.T) {
 		t.Fatalf("%d tunnel(s) dialed with Preview disabled", n)
 	}
 }
+
+func TestPreviewBookmarksAPI(t *testing.T) {
+	e := newPreviewEnv(t, "")
+	pod, _ := e.pod("alpha", e.userID)
+	theirs, _ := e.pod("theirs", e.otherID)
+	base := "/api/pods/" + pod.ID + "/preview/bookmarks"
+
+	rr := e.main(http.MethodPost, base, `{"name":"  App  ","port":3000}`, nil)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create = %d %q", rr.Code, rr.Body.String())
+	}
+	var created model.PreviewBookmark
+	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if created.ID == "" || created.Name != "App" || created.Port != 3000 || created.Path != "/" || created.PodID != pod.ID {
+		t.Fatalf("created = %+v", created)
+	}
+
+	for name, body := range map[string]string{
+		"no name":       `{"name":" ","port":3000}`,
+		"long name":     `{"name":"` + strings.Repeat("n", 101) + `","port":3000}`,
+		"control char":  `{"name":"a\nb","port":3000}`,
+		"port zero":     `{"name":"x","port":0}`,
+		"port too big":  `{"name":"x","port":65536}`,
+		"relative path": `{"name":"x","port":3000,"path":"docs"}`,
+		"other host":    `{"name":"x","port":3000,"path":"//evil.example/"}`,
+		"absolute url":  `{"name":"x","port":3000,"path":"https://evil.example/"}`,
+		"reserved path": `{"name":"x","port":3000,"path":"/__ratchet_preview/enter"}`,
+		"long path":     `{"name":"x","port":3000,"path":"/` + strings.Repeat("p", 2048) + `"}`,
+		"not json":      `nope`,
+	} {
+		if rr := e.main(http.MethodPost, base, body, nil); rr.Code != http.StatusBadRequest {
+			t.Errorf("create with %s = %d, want 400", name, rr.Code)
+		}
+		if rr := e.main(http.MethodPut, base+"/"+created.ID, body, nil); rr.Code != http.StatusBadRequest {
+			t.Errorf("update with %s = %d, want 400", name, rr.Code)
+		}
+	}
+
+	if rr := e.main(http.MethodPut, base+"/"+created.ID, `{"name":"Docs","port":8000,"path":"/docs?x=1"}`, nil); rr.Code != http.StatusOK {
+		t.Fatalf("update = %d %q", rr.Code, rr.Body.String())
+	}
+	rr = e.main(http.MethodGet, base, "", nil)
+	var list struct {
+		Bookmarks []model.PreviewBookmark `json:"bookmarks"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &list); err != nil || rr.Code != http.StatusOK {
+		t.Fatalf("list = %d %q (%v)", rr.Code, rr.Body.String(), err)
+	}
+	if len(list.Bookmarks) != 1 || list.Bookmarks[0].Name != "Docs" || list.Bookmarks[0].Port != 8000 || list.Bookmarks[0].Path != "/docs?x=1" {
+		t.Fatalf("list = %+v", list.Bookmarks)
+	}
+
+	// Another user's Pod does not exist as far as this user can tell, and a
+	// bookmark ID is no use through a different Pod.
+	other := "/api/pods/" + theirs.ID + "/preview/bookmarks"
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodGet, other, ""},
+		{http.MethodPost, other, `{"name":"x","port":3000}`},
+		{http.MethodPut, other + "/" + created.ID, `{"name":"x","port":3000}`},
+		{http.MethodDelete, other + "/" + created.ID, ""},
+	} {
+		if rr := e.main(c.method, c.path, c.body, nil); rr.Code != http.StatusNotFound {
+			t.Errorf("%s %s = %d, want 404", c.method, c.path, rr.Code)
+		}
+	}
+	if rr := e.main(http.MethodPut, base+"/no-such-id", `{"name":"x","port":3000}`, nil); rr.Code != http.StatusNotFound {
+		t.Errorf("update of an unknown bookmark = %d, want 404", rr.Code)
+	}
+
+	if rr := e.main(http.MethodDelete, base+"/"+created.ID, "", nil); rr.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d %q", rr.Code, rr.Body.String())
+	}
+	if rr := e.main(http.MethodDelete, base+"/"+created.ID, "", nil); rr.Code != http.StatusNotFound {
+		t.Fatalf("second delete = %d, want 404", rr.Code)
+	}
+
+	// The per-Pod cap.
+	for i := 0; i < 100; i++ {
+		if rr := e.main(http.MethodPost, base, `{"name":"b","port":3000}`, nil); rr.Code != http.StatusCreated {
+			t.Fatalf("create #%d = %d %q", i, rr.Code, rr.Body.String())
+		}
+	}
+	if rr := e.main(http.MethodPost, base, `{"name":"one too many","port":3000}`, nil); rr.Code != http.StatusConflict {
+		t.Fatalf("create past the cap = %d, want 409", rr.Code)
+	}
+}

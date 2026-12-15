@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
@@ -34,8 +35,11 @@ type podArchiveManifest struct {
 	Bots        []podArchiveBotBundle `json:"bots"`
 	Tasks       []podArchiveBotBundle `json:"tasks,omitempty"`
 	TaskChains  []model.TaskChain     `json:"task_chains,omitempty"`
-	Blobs       map[string]string     `json:"blobs,omitempty"`
-	Media       map[string][]byte     `json:"media,omitempty"`
+	// PreviewBookmarks are the Pod's saved preview targets. The Pod's preview
+	// key is deliberately not exported: a restored Pod gets a new one.
+	PreviewBookmarks []model.PreviewBookmark `json:"preview_bookmarks,omitempty"`
+	Blobs            map[string]string       `json:"blobs,omitempty"`
+	Media            map[string][]byte       `json:"media,omitempty"`
 }
 
 // podArchivePodMeta carries the subset of Pod settings preserved by a backup.
@@ -116,6 +120,12 @@ func (s *Server) buildPodArchiveManifest(ctx context.Context, pod model.Pod) ([]
 	}
 	if chains, err := s.deps.Store.ListTaskChainsByPod(ctx, pod.ID); err == nil {
 		m.TaskChains = chains
+	}
+	// Best-effort like the rest: a locked Pod exports without its bookmarks.
+	if st := s.previewBookmarks(); st != nil {
+		if list, err := st.ListPreviewBookmarks(ctx, pod.ID); err == nil {
+			m.PreviewBookmarks = list
+		}
 	}
 
 	if blobs, err := s.collectPodBlobs(pod, dek); err == nil {
@@ -544,6 +554,25 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				chainID = n
 			}
 			if err := s.deps.Store.RecordTaskChain(ctx, chainID, newID, pod.ID); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Preview bookmarks come back under new IDs on the target Pod (sealed
+	// under its DEK when it is encrypted). Entries that would not pass the
+	// bookmark API are dropped rather than trusted from the archive.
+	if st := s.previewBookmarks(); st != nil {
+		for i, b := range m.PreviewBookmarks {
+			if i >= previewBookmarkMaxPerPod {
+				break
+			}
+			name := strings.TrimSpace(b.Name)
+			if name == "" || utf8.RuneCountInString(name) > previewBookmarkMaxNameLen || b.Port < 1 || b.Port > 65535 ||
+				len(b.Path) > previewBookmarkMaxPathLen || !validPreviewPath(b.Path) || strings.HasPrefix(b.Path, previewReservedPrefix) {
+				continue
+			}
+			if _, err := st.CreatePreviewBookmark(ctx, model.PreviewBookmark{PodID: pod.ID, Name: name, Port: b.Port, Path: b.Path, CreatedAt: b.CreatedAt}); err != nil {
 				return nil, err
 			}
 		}

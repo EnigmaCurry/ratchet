@@ -6141,6 +6141,18 @@ func TestPodArchiveFullExportAndImportRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreatePod A: %v", err)
 	}
+	// Preview bookmarks travel with the archive; the Pod's preview key does not.
+	bmA, err := st.CreatePreviewBookmark(ctx, model.PreviewBookmark{PodID: podA.ID, Name: "App", Port: 3000, Path: "/dash?tab=1"})
+	if err != nil {
+		t.Fatalf("CreatePreviewBookmark: %v", err)
+	}
+	if _, err := st.CreatePreviewBookmark(ctx, model.PreviewBookmark{PodID: podA.ID, Name: "Docs", Port: 8000, Path: "/"}); err != nil {
+		t.Fatalf("CreatePreviewBookmark: %v", err)
+	}
+	keyA, err := st.EnsurePodPreviewKey(ctx, podA.ID)
+	if err != nil {
+		t.Fatalf("EnsurePodPreviewKey A: %v", err)
+	}
 	avA := `{"texture":"/api/pods/` + podA.ID + `/workspace/raw?path=%2Fworkspace%2Fbots%2Fcustom%2Ftex.png","shape":"oval"}`
 	botA1, err := st.CreateBot(ctx, model.Bot{
 		PodID: podA.ID, Name: "custom", DisplayName: "Custom", SortOrder: 1,
@@ -6220,6 +6232,25 @@ func TestPodArchiveFullExportAndImportRoundTrip(t *testing.T) {
 	rec = do(http.MethodPost, "/api/pods/"+podB.ID+"/workspace/import", string(archiveBytes))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("import B expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	bmsB, err := st.ListPreviewBookmarks(ctx, podB.ID)
+	if err != nil || len(bmsB) != 2 {
+		t.Fatalf("restored bookmarks = %+v, %v; want 2", bmsB, err)
+	}
+	if bmsB[0].Name != "App" || bmsB[0].Port != 3000 || bmsB[0].Path != "/dash?tab=1" || bmsB[1].Name != "Docs" || bmsB[1].Port != 8000 {
+		t.Fatalf("restored bookmarks = %+v", bmsB)
+	}
+	if bmsB[0].ID == bmA.ID || bmsB[0].PodID != podB.ID {
+		t.Fatalf("restored bookmark kept the source identity: %+v", bmsB[0])
+	}
+	if bmsA, _ := st.ListPreviewBookmarks(ctx, podA.ID); len(bmsA) != 2 {
+		t.Fatalf("source Pod's bookmarks changed: %+v", bmsA)
+	}
+	if strings.Contains(string(archiveBytes), keyA) {
+		t.Fatal("the archive contains the source Pod's preview key")
+	}
+	if keyB, err := st.EnsurePodPreviewKey(ctx, podB.ID); err != nil || keyB == keyA {
+		t.Fatalf("restored Pod's preview key = %q, %v; must differ from the source's", keyB, err)
 	}
 	var importResp struct {
 		RestoredBots   []string `json:"restored_bots"`
