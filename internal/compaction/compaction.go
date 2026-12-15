@@ -416,6 +416,8 @@ func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.C
 			// task_event rows are persisted as raw JSON (for archive remapping /
 			// UI cards); render a readable summary for the model instead.
 			content = model.FormatTaskEventContent(m.Content)
+		} else if m.Role == "tool" {
+			content = model.FormatToolResultForPrompt(m.Content, m.ToolCallID, m.ToolErrorResolved)
 		}
 		cm := model.ChatMessage{
 			Role:       m.Role,

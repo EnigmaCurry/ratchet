@@ -333,6 +333,9 @@ func (s *Server) rewritePodArchiveSource(m *podArchiveManifest, pod model.Pod) {
 			c := b.Messages[j].Content
 			rewrite(&c)
 			b.Messages[j].Content = c
+			res := b.Messages[j].ToolErrorResolution
+			rewrite(&res)
+			b.Messages[j].ToolErrorResolution = res
 		}
 		for j := range b.Checkpoints {
 			sm := b.Checkpoints[j].SummaryMarkdown
@@ -346,6 +349,9 @@ func (s *Server) rewritePodArchiveSource(m *podArchiveManifest, pod model.Pod) {
 			c := b.Messages[j].Content
 			rewrite(&c)
 			b.Messages[j].Content = c
+			res := b.Messages[j].ToolErrorResolution
+			rewrite(&res)
+			b.Messages[j].ToolErrorResolution = res
 		}
 		for j := range b.Checkpoints {
 			sm := b.Checkpoints[j].SummaryMarkdown
