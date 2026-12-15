@@ -790,8 +790,186 @@ function isWorkspacePath(href) {
   }
 }
 
-// Parse a /workspace link (or path) into { path, startLine, endLine }.
-// Supports `#L42`, `#L42-L55`, `#42`, and `:42` / `:42-55` suffixes.
+function decodeBasicEntities(s) {
+  return String(s ?? "")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'");
+}
+
+function extractInlinePlainText(tokens) {
+  if (!Array.isArray(tokens)) return "";
+  let out = "";
+  for (const t of tokens) {
+    if (!t || t.type === "html") continue;
+    if (Array.isArray(t.tokens) && t.tokens.length > 0) {
+      out += extractInlinePlainText(t.tokens);
+    } else if (typeof t.text === "string") {
+      out += t.text;
+    }
+  }
+  return out;
+}
+
+// GitHub-style heading slug body restricted strictly to `[a-z0-9-]` (empty if no ASCII alphanumerics).
+function slugifyHeadingRaw(text) {
+  return decodeBasicEntities(String(text ?? ""))
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9\s_-]/g, "")
+    .replace(/[\s_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function slugifyHeading(text) {
+  return slugifyHeadingRaw(text) || "section";
+}
+
+function createHeadingSlugger() {
+  const counts = new Map();
+  const used = new Set();
+  return function nextSlug(rawText) {
+    const base = slugifyHeading(rawText);
+    if (!counts.has(base) && !used.has(base)) {
+      counts.set(base, 0);
+      used.add(base);
+      return base;
+    }
+    let n = (counts.get(base) || 0) + 1;
+    while (used.has(`${base}-${n}`)) n += 1;
+    counts.set(base, n);
+    const slug = `${base}-${n}`;
+    used.add(slug);
+    return slug;
+  };
+}
+
+let activeHeadingSlugger = null;
+
+function renderHeadingHTML(depth, innerHTML, plainText, slugger) {
+  const level = Math.min(6, Math.max(1, Number(depth) || 1));
+  const slug = slugger ? slugger(plainText) : slugifyHeading(plainText);
+  const label = String(plainText || "").trim() || slug;
+  return `<h${level} class="md-heading" data-md-slug="${escAttr(slug)}">${innerHTML}<a class="md-heading-anchor" href="#${escAttr(slug)}" data-md-permalink="${escAttr(slug)}" aria-label="${escAttr(`Permalink to ${label}`)}" title="Permalink to section">#</a></h${level}>\n`;
+}
+
+function normalizeAnchorInput(raw) {
+  let s = String(raw ?? "").trim();
+  if (!s) return "";
+  s = s.replace(/^#+/, "").trim();
+  if (!s) return "";
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    /* keep raw when percent sequence is incomplete */
+  }
+  return s.replace(/^#+/, "").trim();
+}
+
+function findHeadingByAnchor(container, rawAnchor) {
+  if (!container) return null;
+  const cleaned = normalizeAnchorInput(rawAnchor);
+  if (!cleaned) return null;
+  const headings = [...container.querySelectorAll("h1, h2, h3, h4, h5, h6")];
+  if (!headings.length) return null;
+
+  const lower = cleaned.toLowerCase();
+  // 1. Exact slug / id match (preserves deduplicated suffixes like `heading-1`, `heading-2`).
+  for (const h of headings) {
+    const id = (h.dataset.mdSlug || h.id || "").toLowerCase();
+    if (id && id === lower) return h;
+  }
+
+  // 2. Slugified `anchor` text match (e.g. `anchor: "Getting Started"` -> `getting-started`).
+  const targetSlug = slugifyHeadingRaw(cleaned);
+  if (targetSlug) {
+    for (const h of headings) {
+      const id = (h.dataset.mdSlug || h.id || "").toLowerCase();
+      if (id && id === targetSlug) return h;
+    }
+  }
+
+  // 3. Kebab-tolerant fallback (e.g. `1-2-overview` vs `12-overview`) or plain-text match.
+  const compactTarget = targetSlug ? targetSlug.replace(/-/g, "") : "";
+  for (const h of headings) {
+    const id = (h.dataset.mdSlug || h.id || "").toLowerCase();
+    if (compactTarget && id && id.replace(/-/g, "") === compactTarget) return h;
+    const clone = h.cloneNode(true);
+    for (const a of clone.querySelectorAll(".md-heading-anchor")) a.remove();
+    if (clone.textContent.trim().toLowerCase() === lower) return h;
+  }
+  return null;
+}
+
+function flashTargetElement(el) {
+  if (!el) return;
+  if (el._targetFlashTimer) {
+    clearTimeout(el._targetFlashTimer);
+    el._targetFlashTimer = null;
+  }
+  el.classList.remove("target-flash");
+  // Force reflow so re-targeting the same heading or line replays the animation.
+  void el.offsetWidth;
+  el.classList.add("target-flash");
+  el._targetFlashTimer = setTimeout(() => {
+    el.classList.remove("target-flash");
+    el._targetFlashTimer = null;
+  }, 1400);
+}
+
+function scrollAndFlashHeading(headingEl) {
+  if (!headingEl) return;
+  if (typeof headingEl.scrollIntoView === "function") {
+    headingEl.scrollIntoView({ block: "start" });
+  }
+  flashTargetElement(headingEl);
+}
+
+function copyPermalinkBestEffort(linkText) {
+  if (!linkText) return;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard
+      .writeText(linkText)
+      .then(() => toast(`Copied ${linkText}`, "ok"))
+      .catch(() => {});
+  }
+}
+
+function splitShowFilePathTarget(rawPath, startLine = 0, endLine = 0, anchor = "") {
+  let path = String(rawPath || "").trim();
+  let sl = Number(startLine) || 0;
+  let el = Number(endLine) || 0;
+  let anc = normalizeAnchorInput(anchor || "");
+  const hashIdx = path.indexOf("#");
+  if (hashIdx > 0) {
+    const frag = path.slice(hashIdx + 1).trim();
+    path = path.slice(0, hashIdx).trim();
+    if (frag) {
+      const lm = frag.match(/^L(\d+)(?:-L?(\d+))?$/i);
+      if (lm) {
+        if (!sl) {
+          sl = parseInt(lm[1], 10) || 0;
+          if (!el && lm[2]) el = parseInt(lm[2], 10) || 0;
+        }
+      } else if (!anc) {
+        anc = normalizeAnchorInput(frag);
+      }
+    }
+  }
+  if (sl > 0 && el < sl) el = sl;
+  if (sl <= 0) {
+    sl = 0;
+    el = 0;
+  }
+  return { path, startLine: sl, endLine: el, anchor: anc };
+}
+
+// Parse a /workspace link (or path) into { path, startLine, endLine, anchor }.
+// Supports `#L42`, `#L42-L55`, `#42`, `:42` / `:42-55` suffixes, and `#section-slug` heading anchors.
 function parseWorkspaceHref(href) {
   const raw = String(href || "").trim();
   if (!raw) return null;
@@ -806,12 +984,16 @@ function parseWorkspaceHref(href) {
   if (path !== "/workspace" && !path.startsWith("/workspace/")) return null;
   let startLine = 0;
   let endLine = 0;
+  let anchor = "";
   const hash = u.hash || "";
   const hm = hash.match(/^#?L?(\d+)(?:-L?(\d+))?$/i);
   if (hm) {
     startLine = parseInt(hm[1], 10) || 0;
     endLine = hm[2] ? parseInt(hm[2], 10) || 0 : 0;
   } else {
+    if (hash && hash.length > 1) {
+      anchor = normalizeAnchorInput(hash);
+    }
     const pm = path.match(/^(.*):(\d+)(?:-(\d+))?$/);
     if (pm) {
       path = pm[1];
@@ -819,7 +1001,7 @@ function parseWorkspaceHref(href) {
       endLine = pm[3] ? parseInt(pm[3], 10) || 0 : 0;
     }
   }
-  return { path: path || "/workspace", startLine, endLine: endLine || startLine };
+  return { path: path || "/workspace", startLine, endLine: endLine || startLine, anchor };
 }
 
 function configureMarkdown() {
@@ -829,13 +1011,19 @@ function configureMarkdown() {
   renderer.html = function (token) {
     return esc(token && (token.text ?? token.raw) || "");
   };
+  renderer.heading = function (token) {
+    const inner = this.parser.parseInline(token.tokens || []);
+    const plain = token && Array.isArray(token.tokens) ? extractInlinePlainText(token.tokens) : (token && token.text) || "";
+    return renderHeadingHTML(token && token.depth, inner, plain, activeHeadingSlugger);
+  };
   renderer.link = function (token) {
     const href = sanitizeURL(token.href);
     const text = this.parser.parseInline(token.tokens || []);
     if (!href) return text;
     const title = token.title ? ` title="${escAttr(token.title)}"` : "";
-    if (isWorkspacePath(href)) {
-      // Keep workspace links in-app (no new tab): the global click listener opens them in the File Viewer.
+    if (isWorkspacePath(href) || (href.startsWith("#") && !href.startsWith("#/"))) {
+      // Keep workspace links and in-document #anchor links in-app (no new tab):
+      // the global click listener opens/scrolls them without clobbering #/bot/<id>.
       return `<a href="${escAttr(href)}"${title}>${text}</a>`;
     }
     return `<a href="${escAttr(href)}"${title} target="_blank" rel="noopener noreferrer">${text}</a>`;
@@ -869,18 +1057,24 @@ function configureMermaid() {
 function renderMarkdown(text) {
   const s = String(text ?? "");
   if (!s.trim()) return "";
-  if (window.marked) {
-    try {
-      return window.marked.parse(s);
-    } catch {
-      /* fall through to the safe fallback */
+  const prevSlugger = activeHeadingSlugger;
+  activeHeadingSlugger = createHeadingSlugger();
+  try {
+    if (window.marked) {
+      try {
+        return window.marked.parse(s);
+      } catch {
+        /* fall through to the safe fallback */
+      }
     }
+    return mdFallback(s, activeHeadingSlugger);
+  } finally {
+    activeHeadingSlugger = prevSlugger;
   }
-  return mdFallback(s);
 }
 
 // Minimal XSS-safe fallback used only if the marked bundle is unavailable.
-function mdFallback(text) {
+function mdFallback(text, slugger) {
   if (!text) return "";
   const inline = (s) => {
     s = esc(s);
@@ -891,7 +1085,14 @@ function mdFallback(text) {
   };
   return String(text)
     .split("\n")
-    .map((line) => (/^[-*+]\s+/.test(line.trim()) ? `<li>${inline(line.trim().replace(/^[-*+]\s+/, ""))}</li>` : `<p>${inline(line)}</p>`))
+    .map((line) => {
+      const trimmed = line.trim();
+      const hm = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+      if (hm) return renderHeadingHTML(hm[1].length, inline(hm[2]), hm[2], slugger);
+      return /^[-*+]\s+/.test(trimmed)
+        ? `<li>${inline(trimmed.replace(/^[-*+]\s+/, ""))}</li>`
+        : `<p>${inline(line)}</p>`;
+    })
     .join("");
 }
 
@@ -4982,11 +5183,15 @@ function toolSummary(name, args) {
     case "interview":
       return "ask_questions — interview prompt";
     case "show_file": {
-      const path = String(a.path || "");
-      const sl = a.start_line || a.line || 0;
-      const el = a.end_line || 0;
-      const line = sl ? `:${sl}${el && el > sl ? `-${el}` : ""}` : "";
-      return path ? `show_file — ${path}${line}` : "show_file";
+      const t = splitShowFilePathTarget(
+        a.path || a.file_path || "",
+        a.start_line || a.line || 0,
+        a.end_line || 0,
+        a.anchor || ""
+      );
+      const line = t.startLine ? `:${t.startLine}${t.endLine > t.startLine ? `-${t.endLine}` : ""}` : "";
+      const frag = t.anchor ? `#${t.anchor}` : "";
+      return t.path ? `show_file — ${t.path}${line}${frag}` : "show_file";
     }
     case "request_secret_file":
       return `request_secret_file — ${String(a.name || "secret").slice(0, 32)} → ${String(a.path || "").slice(0, 40)}`;
@@ -5087,9 +5292,16 @@ function buildPairedSteps(steps, opts = {}) {
           resolution,
         };
         if (name === "show_file") {
-          entry.path = rawArgs.path || rawArgs.file_path || "";
-          entry.startLine = rawArgs.start_line || rawArgs.line || 0;
-          entry.endLine = rawArgs.end_line || 0;
+          const t = splitShowFilePathTarget(
+            rawArgs.path || rawArgs.file_path || "",
+            rawArgs.start_line || rawArgs.line || 0,
+            rawArgs.end_line || 0,
+            rawArgs.anchor || ""
+          );
+          entry.path = t.path;
+          entry.startLine = t.startLine;
+          entry.endLine = t.endLine;
+          entry.anchor = t.anchor;
         }
         entries.push(entry);
       }
@@ -5152,7 +5364,7 @@ function renderPairedStepHeader(e) {
   }
   let openBtn = "";
   if (e.toolName === "show_file" && e.path) {
-    openBtn = `<button type="button" class="btn small ghost step-open" data-action="ws-open-target" data-path="${escAttr(e.path)}" data-start-line="${e.startLine || 0}" data-end-line="${e.endLine || 0}" title="Open in File Viewer">Open</button>`;
+    openBtn = `<button type="button" class="btn small ghost step-open" data-action="ws-open-target" data-path="${escAttr(e.path)}" data-start-line="${e.startLine || 0}" data-end-line="${e.endLine || 0}" data-anchor="${escAttr(e.anchor || "")}" title="Open in File Viewer">Open</button>`;
   }
   return `<div class="activity-step-head">#${e.index} ${esc(toolIcon(e.toolName) + " " + e.summary)}${openBtn}${status}</div>`;
 }
@@ -16687,6 +16899,9 @@ function getWsState(podId) {
       mdView: "rendered",
       startLine: 0,
       endLine: 0,
+      anchor: "",
+      _needsTargetScroll: false,
+      _loadReqId: 0,
       showTreeInCompactViewer: false,
       hydratedTree: false,
       hydratingTree: false,
@@ -16801,22 +17016,36 @@ function resolveWorkspaceRelative(filePath, rel) {
   const relStr = String(rel || "").trim();
   if (!relStr) return "/workspace";
   if (relStr.startsWith("/")) return relStr;
+  let pathPart = relStr;
+  let suffix = "";
+  const hashIdx = pathPart.indexOf("#");
+  if (hashIdx >= 0) {
+    suffix = pathPart.slice(hashIdx);
+    pathPart = pathPart.slice(0, hashIdx);
+  }
+  const queryIdx = pathPart.indexOf("?");
+  if (queryIdx >= 0) {
+    suffix = pathPart.slice(queryIdx) + suffix;
+    pathPart = pathPart.slice(0, queryIdx);
+  }
+  if (!pathPart) return String(filePath || "/workspace") + suffix;
   const dir = parentDir(filePath);
   const base = dir === "/workspace" ? [] : dir.replace(/^\/workspace\/?/, "").split("/").filter(Boolean);
   const out = [...base];
-  for (const part of relStr.split("/")) {
+  for (const part of pathPart.split("/")) {
     if (part === "" || part === ".") continue;
     if (part === "..") out.pop();
     else out.push(part);
   }
-  return "/workspace" + (out.length ? "/" + out.join("/") : "");
+  return "/workspace" + (out.length ? "/" + out.join("/") : "") + suffix;
 }
 
 function resolveWorkspaceAsset(src, filePath, pod) {
   const s = String(src || "").trim();
   if (!s) return s;
   if (/^(https?:|data:|\/)/i.test(s)) return s;
-  return `/api/pods/${encodeURIComponent(pod.id)}/files?path=${encodeURIComponent(resolveWorkspaceRelative(filePath, s))}`;
+  const resolvedPath = resolveWorkspaceRelative(filePath, s).split(/[?#]/)[0];
+  return `/api/pods/${encodeURIComponent(pod.id)}/files?path=${encodeURIComponent(resolvedPath)}`;
 }
 
 function resolveWorkspaceLink(href, filePath) {
@@ -17154,7 +17383,7 @@ function renderLineNumberedCode(content, ws) {
           const n = i + 1;
           const inHl = ws.startLine > 0 && n >= ws.startLine && n <= (ws.endLine || ws.startLine);
           const body = res.highlighted ? line || " " : esc(line) || " ";
-          return `<div class="fv-line ${inHl ? "highlighted" : ""}" id="fv-line-${n}"><span class="fv-ln" data-action="ws-click-line" data-line="${n}">${n}</span><span class="${codeCls}">${body}</span></div>`;
+          return `<div class="fv-line ${inHl ? "highlighted" : ""}" id="fv-line-${n}" data-line="${n}"><span class="fv-ln" data-action="ws-click-line" data-line="${n}">${n}</span><span class="${codeCls}">${body}</span></div>`;
         })
         .join("")}</div>
     </div>`;
@@ -17214,6 +17443,18 @@ function renderFileBody(ws, pod) {
   return renderTruncatedBanner(f) + renderLineNumberedCode(f.content, ws);
 }
 
+function renderViewerTargetBadge(ws) {
+  if (!ws) return "";
+  if (ws.file && ws.file.kind === "markdown" && ws.mdView === "rendered" && ws.anchor) {
+    const label = ws.anchor.length > 28 ? ws.anchor.slice(0, 28) + "…" : ws.anchor;
+    return `<button type="button" class="btn small ghost fv-line-badge" data-action="ws-jump-highlight" title="${escAttr(`Jump to #${ws.anchor}`)}">#${esc(label)}</button><button type="button" class="btn small ghost" data-action="ws-clear-highlight" title="Clear section target">×</button>`;
+  }
+  if (ws.startLine > 0) {
+    return `<button type="button" class="btn small ghost fv-line-badge" data-action="ws-jump-highlight" title="Jump to highlighted line">L${ws.startLine}${ws.endLine > ws.startLine ? "–" + ws.endLine : ""}</button><button type="button" class="btn small ghost" data-action="ws-clear-highlight" title="Clear highlight">×</button>`;
+  }
+  return "";
+}
+
 function renderViewerHeader(ws, pod) {
   const f = ws.file;
   const { dlName, dlHref } = workspaceFileDownloadAttrs(f);
@@ -17225,9 +17466,7 @@ function renderViewerHeader(ws, pod) {
     ? [["rendered", "Preview"], ["raw", "Raw"]]
     : [["rendered", "Rendered"], ["raw", "Raw"]];
   const copyBtn = f && f.content ? `<button type="button" class="btn small ghost" data-action="ws-copy" title="Copy content">Copy</button>` : "";
-  const lineBadge = ws.startLine > 0
-    ? `<button type="button" class="btn small ghost fv-line-badge" data-action="ws-jump-highlight" title="Jump to highlighted line">L${ws.startLine}${ws.endLine > ws.startLine ? "–" + ws.endLine : ""}</button><button type="button" class="btn small ghost" data-action="ws-clear-highlight" title="Clear highlight">×</button>`
-    : "";
+  const lineBadge = renderViewerTargetBadge(ws);
   const breakpoint = workspaceBreakpoint();
   const treeToggle = breakpoint === "medium" || breakpoint === "phone"
     ? `<button type="button" class="btn small ghost" data-action="ws-toggle-tree" title="${breakpoint === "phone" ? "Back to tree" : "Toggle tree"}">${breakpoint === "phone" ? "← Tree" : "🌲 Tree"}</button>`
@@ -17438,6 +17677,44 @@ function renderViewerContent(pod, ws) {
   return header + `<div class="ws-body"><div class="ws-loading"><span class="spinner"></span> Loading…</div></div>`;
 }
 
+function scrollAndFlashCodeLines(pane, startLine, endLine, shouldFlash = true) {
+  if (!pane || !(startLine > 0)) return false;
+  const last = endLine && endLine >= startLine ? endLine : startLine;
+  const lineEl = pane.querySelector(`#fv-line-${startLine}`);
+  if (!lineEl) return false;
+  if (typeof lineEl.scrollIntoView === "function") {
+    lineEl.scrollIntoView({ block: "center" });
+  }
+  if (shouldFlash) {
+    const cap = Math.min(last, startLine + 200);
+    for (let n = startLine; n <= cap; n++) {
+      const el = n === startLine ? lineEl : pane.querySelector(`#fv-line-${n}`);
+      if (el) flashTargetElement(el);
+    }
+  }
+  return true;
+}
+
+function scrollViewerToActiveTarget(pane, ws, opts = {}) {
+  if (!pane || !ws || !ws.file) return false;
+  const flash = opts.flash !== false;
+  if (ws.file.kind === "markdown" && ws.mdView === "rendered" && ws.anchor) {
+    const mdHost = pane.querySelector(".ws-md-rendered");
+    const heading = findHeadingByAnchor(mdHost, ws.anchor);
+    if (heading) {
+      if (typeof heading.scrollIntoView === "function") {
+        heading.scrollIntoView({ block: "start" });
+      }
+      if (flash) flashTargetElement(heading);
+      return true;
+    }
+  }
+  if (ws.startLine > 0) {
+    return scrollAndFlashCodeLines(pane, ws.startLine, ws.endLine, flash);
+  }
+  return false;
+}
+
 function postProcessViewer(pane, pod, ws) {
   if (ws.file && ws.file.kind === "markdown" && ws.mdView === "rendered") {
     const mdHost = pane.querySelector(".ws-md-rendered");
@@ -17446,10 +17723,10 @@ function postProcessViewer(pane, pod, ws) {
       hydrateVisuals(mdHost, pod);
     }
   }
-  if (ws.file && ws.startLine > 0) {
+  if (ws.file && ws._needsTargetScroll && (ws.anchor || ws.startLine > 0)) {
+    ws._needsTargetScroll = false;
     requestAnimationFrame(() => {
-      const lineEl = pane.querySelector(`#fv-line-${ws.startLine}`);
-      if (lineEl && lineEl.scrollIntoView) lineEl.scrollIntoView({ block: "center" });
+      scrollViewerToActiveTarget(pane, ws, { flash: true });
     });
   }
 }
@@ -17468,6 +17745,7 @@ function wsSignature(pod, ws) {
     ws.mdView,
     ws.startLine,
     ws.endLine,
+    ws.anchor || "",
     ws.showTreeInCompactViewer ? 1 : 0,
     ws.gallerySort,
     ws.galleryOrder,
@@ -17492,11 +17770,7 @@ function wsSignature(pod, ws) {
 function updateFileToolbarBadge(pane, ws) {
   const slot = pane && pane.querySelector(".ws-line-badge-slot");
   if (!slot) return;
-  if (ws.startLine > 0) {
-    slot.innerHTML = `<button type="button" class="btn small ghost fv-line-badge" data-action="ws-jump-highlight" title="Jump to highlighted line">L${ws.startLine}${ws.endLine > ws.startLine ? "–" + ws.endLine : ""}</button><button type="button" class="btn small ghost" data-action="ws-clear-highlight" title="Clear highlight">×</button>`;
-  } else {
-    slot.innerHTML = "";
-  }
+  slot.innerHTML = renderViewerTargetBadge(ws);
 }
 
 function workspaceFilesHost() {
@@ -17537,7 +17811,7 @@ function renderWorkspacePane(pod, ws) {
   const treeScroll = host.querySelector(".ws-tree-scroll");
   if (treeScroll) treeScroll.scrollTop = treeScrollTop;
   const viewerScroll = host.querySelector(".ws-viewer-scroll, .ws-md-wrap, .ws-image-stage");
-  if (viewerScroll) viewerScroll.scrollTop = viewerScrollTop;
+  if (viewerScroll && !ws._needsTargetScroll) viewerScroll.scrollTop = viewerScrollTop;
 
   postProcessViewer(host, pod, ws);
   revealWorkspacePath(host, ws);
@@ -17650,7 +17924,13 @@ function syncWorkspacePane() {
   if (ws.pendingTarget) {
     const t = ws.pendingTarget;
     ws.pendingTarget = null;
-    openWorkspaceTarget(pod.id, t.path, { startLine: t.startLine, endLine: t.endLine, isDir: t.isDir, reveal: true });
+    openWorkspaceTarget(pod.id, t.path, {
+      startLine: t.startLine,
+      endLine: t.endLine,
+      anchor: t.anchor || "",
+      isDir: t.isDir,
+      reveal: true,
+    });
     return;
   }
   const podLocked = isPodLocked(pod);
@@ -17695,6 +17975,8 @@ function closeWorkspaceFile(ws) {
   ws.mdView = "rendered";
   ws.startLine = 0;
   ws.endLine = 0;
+  ws.anchor = "";
+  ws._needsTargetScroll = false;
   ws.showTreeInCompactViewer = false;
   ws._openedFileFromTree = false;
   ws._enteredGalleryFromTree = false;
@@ -17764,7 +18046,11 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
     if (wasInFiles && !opts.fromBack && p !== prevFile) {
       pushMobileBackLayer("ws");
     }
-    loadWorkspaceFile(podId, p, { startLine: opts.startLine || 0, endLine: opts.endLine || opts.startLine || 0 });
+    loadWorkspaceFile(podId, p, {
+      startLine: opts.startLine || 0,
+      endLine: opts.endLine || opts.startLine || 0,
+      anchor: opts.anchor || "",
+    });
   }
   if (selectedBot()) updateThreadHead(selectedBot());
 }
@@ -17967,26 +18253,101 @@ function collapseAllWorkspaceFolders(podId) {
   renderWorkspaceTreeIfVisible(podId);
 }
 
+function applyViewerRetargetInPlace(podId) {
+  const pod = state.pods.find((p) => p.id === podId);
+  const selPod = selectedPod();
+  const pane = $("#workspace-pane");
+  if (!pod || !selPod || selPod.id !== podId || !pane || pane.hidden || activeWorkspaceView() !== "files") {
+    return false;
+  }
+  const host = workspaceFilesHost();
+  const ws = getWsState(podId);
+  if (!host || host.dataset.podId !== podId || !host.querySelector(".ws-viewer-col") || !ws.file) {
+    return false;
+  }
+  const isSvg = Boolean(
+    ws.file.kind === "image" &&
+      ws.file.content != null &&
+      /\.svg$/i.test(ws.file.name || ws.file.path || "")
+  );
+  const wantMdRendered = ws.file.kind === "markdown" && ws.mdView === "rendered";
+  const wantCodeLines =
+    ws.file.kind === "text" || ((ws.file.kind === "markdown" || isSvg) && ws.mdView === "raw");
+  if (wantMdRendered) {
+    if (!host.querySelector(".ws-md-rendered")) return false;
+  } else if (wantCodeLines) {
+    if (!host.querySelector(".fv-lines")) return false;
+  } else {
+    return false;
+  }
+  host.dataset.signature = wsSignature(pod, ws);
+  host.querySelectorAll(".fv-line").forEach((line) => {
+    const ln = parseInt(line.id.slice("fv-line-".length), 10);
+    const hl = ws.startLine > 0 && ln >= ws.startLine && ln <= (ws.endLine || ws.startLine);
+    line.classList.toggle("highlighted", hl);
+  });
+  updateFileToolbarBadge(host, ws);
+  if (ws._needsTargetScroll && (ws.anchor || ws.startLine > 0)) {
+    ws._needsTargetScroll = false;
+    requestAnimationFrame(() => {
+      scrollViewerToActiveTarget(host, ws, { flash: true });
+    });
+  }
+  return true;
+}
+
 async function loadWorkspaceFile(podId, filePath, opts = {}) {
   const pod = state.pods.find((x) => x.id === podId);
   const ws = getWsState(podId);
+  const reqId = (ws._loadReqId = (ws._loadReqId || 0) + 1);
+  const startLine = opts.startLine || 0;
+  const endLine = opts.endLine || startLine || 0;
+  const anchor = normalizeAnchorInput(opts.anchor || "");
+  const prevMdView = ws.mdView;
+  const sameOpenFile =
+    !opts.forceReload &&
+    ws.filePath === filePath &&
+    Boolean(ws.file) &&
+    !ws.fileLoading &&
+    !ws.fileError;
+
   ws.dirPath = "";
   ws.filePath = filePath;
-  ws.startLine = opts.startLine || 0;
-  ws.endLine = opts.endLine || 0;
+  ws.startLine = startLine;
+  ws.endLine = endLine;
+  ws.anchor = anchor;
   if (opts.mdView) ws.mdView = opts.mdView;
-  else if (opts.startLine > 0) ws.mdView = "raw";
+  else if (anchor) ws.mdView = "rendered";
+  else if (startLine > 0) ws.mdView = "raw";
   else ws.mdView = "rendered";
-  ws.fileLoading = true;
+  ws._needsTargetScroll = Boolean(anchor || startLine > 0);
   ws.fileError = "";
   ws.locked = false;
-  ws.file = null;
-  renderWorkspacePaneIfVisible(podId);
+
+  if (!sameOpenFile) {
+    ws.fileLoading = true;
+    ws.file = null;
+    renderWorkspacePaneIfVisible(podId);
+  }
+
   try {
     const res = await api(`/api/pods/${encodeURIComponent(podId)}/workspace/view?path=${encodeURIComponent(filePath)}`);
+    if (reqId !== ws._loadReqId) return;
+    const unchanged =
+      sameOpenFile &&
+      ws.file &&
+      ws.file.kind === res.kind &&
+      ws.file.content === res.content &&
+      ws.file.truncated === res.truncated &&
+      ws.file.total_size === res.total_size;
     ws.file = res;
     ws.fileLoading = false;
+    ws._needsTargetScroll = Boolean(anchor || startLine > 0);
+    if (unchanged && ws.mdView === prevMdView && applyViewerRetargetInPlace(podId)) {
+      return;
+    }
   } catch (e) {
+    if (reqId !== ws._loadReqId) return;
     const msg = e.message || String(e);
     ws.fileLoading = false;
     if (/directory/i.test(msg) || /400/.test(msg)) {
@@ -17995,6 +18356,7 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
       openWorkspaceTarget(podId, filePath, { isDir: true });
       return;
     }
+    ws.file = null;
     ws.fileError = msg;
     ws.locked = isPodLocked(pod) || /423|locked/i.test(msg);
   }
@@ -18007,14 +18369,29 @@ function handleShowFileEvent(ev) {
   const botId = ev.bot_id || p.bot_id;
   const path = p.path || "";
   if (!podId || !path) return;
+  const startLine = p.start_line || p.line || 0;
+  const endLine = p.end_line || startLine || 0;
+  const anchor = normalizeAnchorInput(p.anchor || "");
   const selPod = selectedPod();
   const isSelected = botId === state.selectedBotId || (!botId && selPod && selPod.id === podId);
   if (isSelected) {
-    openWorkspaceTarget(podId, path, { startLine: p.start_line || 0, endLine: p.end_line || 0, isDir: Boolean(p.is_dir), reveal: true });
+    openWorkspaceTarget(podId, path, {
+      startLine,
+      endLine,
+      anchor,
+      isDir: Boolean(p.is_dir),
+      reveal: true,
+    });
   } else {
     // Store for this Pod without hijacking the currently-viewed Pod.
     const ws = getWsState(podId);
-    ws.pendingTarget = { path, startLine: p.start_line || 0, endLine: p.end_line || 0, isDir: Boolean(p.is_dir) };
+    ws.pendingTarget = {
+      path,
+      startLine,
+      endLine,
+      anchor,
+      isDir: Boolean(p.is_dir),
+    };
     if (isNarrowWorkspace() && state.mobileActivePane === "chat") {
       state.unreadShownFile = true;
       if (selectedBot()) updateThreadHead(selectedBot());
@@ -20424,16 +20801,82 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest(".user-menu-wrap")) closeUserMenu();
   if (!e.target.closest(".pane-dropdown-wrap")) closePaneMenu();
   if (!e.target.closest(".context-menu") && !e.target.closest("[data-action='bot-menu'], [data-action='task-menu']")) closeContextMenu();
-  // Clickable /workspace/... links open straight in the side-by-side File Viewer
-  // instead of navigating (or opening a new browser tab).
+  // Markdown heading permalinks, in-document `#section` TOC links, and
+  // `/workspace/...` links all stay inside the app without clobbering `#/bot/<id>`.
   const anchor = e.target.closest("a[href]");
   if (anchor) {
-    const parsed = parseWorkspaceHref(anchor.getAttribute("href") || "");
+    const rawHref = (anchor.getAttribute("href") || "").trim();
+    if (anchor.classList.contains("md-heading-anchor")) {
+      e.preventDefault();
+      const heading = anchor.closest("h1, h2, h3, h4, h5, h6");
+      const slug = anchor.dataset.mdPermalink || (heading && heading.dataset.mdSlug) || "";
+      if (heading) scrollAndFlashHeading(heading);
+      const inViewer = Boolean(anchor.closest(".ws-md-rendered"));
+      if (inViewer) {
+        const pod = selectedPod();
+        const ws = pod && getWsState(pod.id);
+        const pane = $("#workspace-pane");
+        if (pod && ws && ws.filePath) {
+          ws.anchor = slug;
+          if (pane) updateFileToolbarBadge(pane, ws);
+          const host = workspaceFilesHost();
+          if (host) host.dataset.signature = wsSignature(pod, ws);
+        }
+        copyPermalinkBestEffort(ws && ws.filePath && slug ? `${ws.filePath}#${slug}` : slug ? `#${slug}` : "");
+      } else if (slug) {
+        copyPermalinkBestEffort(`#${slug}`);
+      }
+      return;
+    }
+    if (rawHref === "#") {
+      e.preventDefault();
+      const mdWrap = anchor.closest(".ws-md-wrap");
+      if (mdWrap) mdWrap.scrollTop = 0;
+      return;
+    }
+    if (rawHref.startsWith("#") && !rawHref.startsWith("#/") && rawHref.length > 1) {
+      e.preventDefault();
+      const mdRoot =
+        anchor.closest(
+          ".ws-md-rendered, .msg-content, .checkpoint-summary, .user-bubble, .event-card-body, .msg-body, .interview-q-text, .alert-banner-msg, .alert-card-body"
+        ) || anchor.parentElement;
+      const targetHeading = findHeadingByAnchor(mdRoot, rawHref);
+      if (targetHeading) {
+        scrollAndFlashHeading(targetHeading);
+        if (anchor.closest(".ws-md-rendered")) {
+          const pod = selectedPod();
+          const ws = pod && getWsState(pod.id);
+          const pane = $("#workspace-pane");
+          if (pod && ws && ws.filePath) {
+            ws.anchor = targetHeading.dataset.mdSlug || normalizeAnchorInput(rawHref);
+            if (pane) updateFileToolbarBadge(pane, ws);
+            const host = workspaceFilesHost();
+            if (host) host.dataset.signature = wsSignature(pod, ws);
+          }
+        }
+      } else if (anchor.closest(".ws-md-rendered")) {
+        const lm = rawHref.match(/^#L(\d+)(?:-L?(\d+))?$/i);
+        const pod = selectedPod();
+        const ws = pod && getWsState(pod.id);
+        if (lm && pod && ws && ws.filePath) {
+          const sl = parseInt(lm[1], 10) || 0;
+          const el2 = lm[2] ? parseInt(lm[2], 10) || sl : sl;
+          openWorkspaceTarget(pod.id, ws.filePath, { startLine: sl, endLine: el2, reveal: true });
+        }
+      }
+      return;
+    }
+    const parsed = parseWorkspaceHref(rawHref);
     if (parsed) {
       e.preventDefault();
       const pod = selectedPod();
       if (pod) {
-        openWorkspaceTarget(pod.id, parsed.path, { startLine: parsed.startLine, endLine: parsed.endLine, reveal: true });
+        openWorkspaceTarget(pod.id, parsed.path, {
+          startLine: parsed.startLine,
+          endLine: parsed.endLine,
+          anchor: parsed.anchor || "",
+          reveal: true,
+        });
       }
       return;
     }
@@ -20586,7 +21029,7 @@ document.addEventListener("click", (e) => {
         ws.dirErrors.clear();
         ws.hydratedTree = false;
         void hydrateWorkspaceTree(pod.id, { force: true });
-        if (ws.filePath) loadWorkspaceFile(pod.id, ws.filePath, { startLine: ws.startLine, endLine: ws.endLine, mdView: ws.mdView });
+        if (ws.filePath) loadWorkspaceFile(pod.id, ws.filePath, { startLine: ws.startLine, endLine: ws.endLine, anchor: ws.anchor, mdView: ws.mdView, forceReload: true });
         if (ws.dirPath) void ensureWorkspaceDir(pod.id, ws.dirPath);
       }
       break;
@@ -20596,6 +21039,9 @@ document.addEventListener("click", (e) => {
       const ws = pod && getWsState(pod.id);
       if (ws) {
         ws.mdView = el.dataset.view === "raw" ? "raw" : "rendered";
+        if ((ws.mdView === "raw" && ws.startLine > 0) || (ws.mdView === "rendered" && ws.anchor)) {
+          ws._needsTargetScroll = true;
+        }
         renderWorkspaceViewerIfVisible(pod.id);
       }
       break;
@@ -20612,6 +21058,7 @@ document.addEventListener("click", (e) => {
       if (!ws) break;
       const n = parseInt(el.dataset.line, 10) || 0;
       if (!n) break;
+      ws.anchor = "";
       if (e.shiftKey && ws.startLine > 0) {
         if (n >= ws.startLine) ws.endLine = n;
         else {
@@ -20630,6 +21077,8 @@ document.addEventListener("click", (e) => {
           line.classList.toggle("highlighted", hl);
         });
         updateFileToolbarBadge(pane, ws);
+        const host = workspaceFilesHost();
+        if (host && pod) host.dataset.signature = wsSignature(pod, ws);
       }
       break;
     }
@@ -20639,29 +21088,45 @@ document.addEventListener("click", (e) => {
       if (ws) {
         ws.startLine = 0;
         ws.endLine = 0;
+        ws.anchor = "";
+        ws._needsTargetScroll = false;
         const pane = $("#workspace-pane");
         if (pane) {
-          pane.querySelectorAll(".fv-line").forEach((line) => line.classList.remove("highlighted"));
+          pane.querySelectorAll(".fv-line").forEach((line) => line.classList.remove("highlighted", "target-flash"));
+          pane.querySelectorAll(".md-heading.target-flash").forEach((h) => h.classList.remove("target-flash"));
           updateFileToolbarBadge(pane, ws);
+          const host = workspaceFilesHost();
+          if (host && pod) host.dataset.signature = wsSignature(pod, ws);
         }
       }
       break;
     }
     case "ws-jump-highlight": {
-      const ws = selectedPod() && getWsState(selectedPod().id);
-      if (ws && ws.startLine > 0) {
-        const lineEl = $("#fv-line-" + ws.startLine);
-        if (lineEl) lineEl.scrollIntoView({ block: "center" });
+      const pod = selectedPod();
+      const ws = pod && getWsState(pod.id);
+      const pane = $("#workspace-pane");
+      if (ws && pane) {
+        scrollViewerToActiveTarget(pane, ws, { flash: true });
       }
       break;
     }
     case "ws-open-target": {
       const pod = selectedPod();
       if (pod) {
-        const path = el.dataset.path || "";
-        const sl = parseInt(el.dataset.startLine, 10) || 0;
-        const el2 = parseInt(el.dataset.endLine, 10) || 0;
-        if (path) openWorkspaceTarget(pod.id, path, { startLine: sl, endLine: el2, reveal: true });
+        const t = splitShowFilePathTarget(
+          el.dataset.path || "",
+          parseInt(el.dataset.startLine, 10) || 0,
+          parseInt(el.dataset.endLine, 10) || 0,
+          el.dataset.anchor || ""
+        );
+        if (t.path) {
+          openWorkspaceTarget(pod.id, t.path, {
+            startLine: t.startLine,
+            endLine: t.endLine,
+            anchor: t.anchor,
+            reveal: true,
+          });
+        }
       }
       break;
     }

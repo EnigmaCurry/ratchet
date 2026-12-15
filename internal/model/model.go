@@ -837,12 +837,14 @@ type WorkspaceFileViewResponse struct {
 }
 
 // ShowFilePayload is the SSE payload emitted by the agent show_file tool so the
-// Web UI opens the File Viewer (or File Browser) scrolled to a line range.
+// Web UI opens the File Viewer (or File Browser) scrolled to a section or line range.
 type ShowFilePayload struct {
 	PodID     string `json:"pod_id"`
 	BotID     string `json:"bot_id"`
 	Path      string `json:"path"`
 	IsDir     bool   `json:"is_dir,omitempty"`
+	Anchor    string `json:"anchor,omitempty"`
+	Line      int    `json:"line,omitempty"`
 	StartLine int    `json:"start_line,omitempty"`
 	EndLine   int    `json:"end_line,omitempty"`
 }
