@@ -3181,3 +3181,311 @@ func TestUpdateBotRejectsTask(t *testing.T) {
 		t.Fatalf("task corrupted via UpdateBot: %+v", got)
 	}
 }
+
+func TestMigrateLegacyMessagesAddsToolErrorResolutionColumns(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy-messages.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE pods (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', sandbox_image TEXT NOT NULL DEFAULT '', env_json TEXT NOT NULL DEFAULT '{}', disabled_skills_json TEXT NOT NULL DEFAULT '[]', privileged INTEGER NOT NULL DEFAULT 0, allow_privileged_messages INTEGER NOT NULL DEFAULT 0, allowed_privileged_pods_json TEXT NOT NULL DEFAULT '[]', idle_reap_seconds INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE bots (id TEXT PRIMARY KEY, pod_id TEXT NOT NULL, name TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', system_prompt TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', reasoning_effort TEXT NOT NULL DEFAULT '', temperature REAL NOT NULL DEFAULT 0, context_window INTEGER NOT NULL DEFAULT 0, default_cwd TEXT NOT NULL DEFAULT '', env_json TEXT NOT NULL DEFAULT '{}', disabled_skills_json TEXT NOT NULL DEFAULT '[]', active_checkpoint_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'sleeping', created_at INTEGER NOT NULL DEFAULT 0, UNIQUE(pod_id, name))`,
+		`CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL, pod_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT '', event_type TEXT NOT NULL DEFAULT '', sender TEXT NOT NULL DEFAULT '', sender_pod_id TEXT, chain_id TEXT NOT NULL DEFAULT '', hop_count INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL DEFAULT '', reasoning_content TEXT NOT NULL DEFAULT '', tool_calls_json TEXT NOT NULL DEFAULT '[]', tool_call_id TEXT NOT NULL DEFAULT '', blob_id TEXT NOT NULL DEFAULT '', token_estimate INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0)`,
+		`INSERT INTO pods (id, slug, created_at) VALUES ('pod-leg', 'leg', 1)`,
+		`INSERT INTO bots (id, pod_id, name, created_at) VALUES ('bot-leg', 'pod-leg', 'worker', 1)`,
+		`INSERT INTO messages (bot_id, pod_id, role, event_type, content, tool_call_id, created_at) VALUES ('bot-leg', 'pod-leg', 'tool', 'tool_result', 'exit_code: 1\nmissing pkg', 'call_legacy_1', 2)`,
+	} {
+		if _, err := raw.Exec(stmt); err != nil {
+			raw.Close()
+			t.Fatalf("seed legacy schema: %v", err)
+		}
+	}
+	raw.Close()
+
+	// Open twice to verify idempotent ALTER TABLE migration.
+	s1, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	s1.Close()
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	msgs, err := s.ListMessages(ctx, "bot-leg", 0, 10)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("ListMessages = %+v, %v", msgs, err)
+	}
+	if msgs[0].ToolErrorResolved || msgs[0].ToolErrorResolution != "" {
+		t.Fatalf("expected default unresolved state on migrated row, got %+v", msgs[0])
+	}
+
+	updated, err := s.MarkToolErrorResolved(ctx, "bot-leg", "call_legacy_1", "Installed package via mise")
+	if err != nil {
+		t.Fatalf("MarkToolErrorResolved: %v", err)
+	}
+	if !updated.ToolErrorResolved || updated.ToolErrorResolution != "Installed package via mise" {
+		t.Fatalf("unexpected updated message: %+v", updated)
+	}
+}
+
+func TestMarkToolErrorResolvedScopingAndRoleValidation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "resolve-scope")
+	botA := mustCreateBot(t, s, pod.ID, "alpha")
+	botB := mustCreateBot(t, s, pod.ID, "beta")
+
+	asstMsg, err := s.AppendMessage(ctx, model.Message{
+		BotID:     botA.ID,
+		PodID:     pod.ID,
+		Role:      "assistant",
+		EventType: model.EventAssistant,
+		ToolCalls: []model.ToolCall{{ID: "call_a1", Type: "function", Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"false"}`}}},
+	})
+	if err != nil {
+		t.Fatalf("append assistant: %v", err)
+	}
+	_ = asstMsg
+
+	toolMsg, err := s.AppendMessage(ctx, model.Message{
+		BotID:      botA.ID,
+		PodID:      pod.ID,
+		Role:       "tool",
+		EventType:  model.EventToolResult,
+		Content:    "exit_code: 1\ncommand failed searchabletoken",
+		ToolCallID: "call_a1",
+	})
+	if err != nil {
+		t.Fatalf("append tool: %v", err)
+	}
+
+	// Non-tool row carrying a tool_call_id must be rejected.
+	if _, err := s.AppendMessage(ctx, model.Message{
+		BotID:      botA.ID,
+		PodID:      pod.ID,
+		Role:       "user",
+		EventType:  model.EventUserMessage,
+		Content:    "not a tool result",
+		ToolCallID: "call_not_tool",
+	}); err != nil {
+		t.Fatalf("append user: %v", err)
+	}
+	if _, err := s.MarkToolErrorResolved(ctx, botA.ID, "call_not_tool", "note"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("non-tool MarkToolErrorResolved = %v, want ErrNotFound", err)
+	}
+
+	// Wrong-bot scoping must be rejected and leave botA's message untouched.
+	if _, err := s.MarkToolErrorResolved(ctx, botB.ID, "call_a1", "hijack"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("wrong-bot MarkToolErrorResolved = %v, want ErrNotFound", err)
+	}
+	// Unknown tool_call_id and empty args rejected.
+	if _, err := s.MarkToolErrorResolved(ctx, botA.ID, "call_missing", "note"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing tool_call_id = %v, want ErrNotFound", err)
+	}
+	if _, err := s.MarkToolErrorResolved(ctx, "", "call_a1", "note"); err == nil {
+		t.Fatal("expected error for empty botID")
+	}
+	if _, err := s.MarkToolErrorResolved(ctx, botA.ID, "   ", "note"); err == nil {
+		t.Fatal("expected error for empty toolCallID")
+	}
+
+	// Valid resolution on owning bot succeeds and round-trips across all message queries.
+	note := "Installed jq and reran build"
+	resolved, err := s.MarkToolErrorResolved(ctx, botA.ID, "call_a1", note)
+	if err != nil {
+		t.Fatalf("MarkToolErrorResolved: %v", err)
+	}
+	if resolved.Seq != toolMsg.Seq || !resolved.ToolErrorResolved || resolved.ToolErrorResolution != note {
+		t.Fatalf("MarkToolErrorResolved returned %+v", resolved)
+	}
+
+	checkSlice := func(label string, msgs []model.Message) {
+		t.Helper()
+		for _, m := range msgs {
+			if m.Seq == toolMsg.Seq {
+				if !m.ToolErrorResolved || m.ToolErrorResolution != note {
+					t.Fatalf("%s message = %+v, want resolved with %q", label, m, note)
+				}
+				return
+			}
+		}
+		t.Fatalf("%s did not return seq %d", label, toolMsg.Seq)
+	}
+	list, err := s.ListMessages(ctx, botA.ID, 0, 10)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	checkSlice("ListMessages", list)
+
+	after, err := s.ListMessagesAfterSeq(ctx, botA.ID, 0)
+	if err != nil {
+		t.Fatalf("ListMessagesAfterSeq: %v", err)
+	}
+	checkSlice("ListMessagesAfterSeq", after)
+
+	rng, err := s.ListMessagesRange(ctx, botA.ID, toolMsg.Seq, 1)
+	if err != nil {
+		t.Fatalf("ListMessagesRange: %v", err)
+	}
+	checkSlice("ListMessagesRange", rng)
+
+	fts, err := s.SearchMessagesFTS(ctx, botA.ID, "searchabletoken", 5)
+	if err != nil {
+		t.Fatalf("SearchMessagesFTS: %v", err)
+	}
+	checkSlice("SearchMessagesFTS", fts)
+
+	hist, err := s.SearchBotHistory(ctx, botA.ID, 0, 0, 10, "searchabletoken")
+	if err != nil {
+		t.Fatalf("SearchBotHistory: %v", err)
+	}
+	checkSlice("SearchBotHistory", hist)
+}
+
+func TestEncryptedPodToolErrorResolutionAADLockedAndMigration(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "enc-resolution.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	pod, err := s.CreatePod(ctx, model.Pod{Slug: "enc-res", Encrypted: true, AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	dek, err := vault.GenerateDEK()
+	if err != nil {
+		t.Fatalf("GenerateDEK: %v", err)
+	}
+	vt := vault.New()
+	vt.UnlockPodWithDEK(pod, dek)
+	s.SetKeyring(vt)
+
+	bot, err := s.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "agent", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	secret := "error: sensitive path /workspace/secrets/api.token missing"
+	msg, err := s.AppendMessage(ctx, model.Message{
+		BotID:      bot.ID,
+		PodID:      pod.ID,
+		Role:       "tool",
+		EventType:  model.EventToolResult,
+		Content:    secret,
+		ToolCallID: "call_enc_1",
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+
+	// Use the same plaintext string to verify distinct AAD scopes produce ciphertext
+	// bound strictly to "messages.tool_error_resolution" (cannot open under "messages.content").
+	updated, err := s.MarkToolErrorResolved(ctx, bot.ID, "call_enc_1", secret)
+	if err != nil {
+		t.Fatalf("MarkToolErrorResolved: %v", err)
+	}
+	if !updated.ToolErrorResolved || updated.ToolErrorResolution != secret {
+		t.Fatalf("updated = %+v", updated)
+	}
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	defer raw.Close()
+
+	var rawResolved int
+	var rawContent, rawResolution string
+	if err := raw.QueryRow(`SELECT tool_error_resolved, content, tool_error_resolution FROM messages WHERE seq = ?`, msg.Seq).Scan(&rawResolved, &rawContent, &rawResolution); err != nil {
+		t.Fatalf("raw query: %v", err)
+	}
+	if rawResolved != 1 {
+		t.Fatalf("raw tool_error_resolved = %d, want 1", rawResolved)
+	}
+	if !vault.IsEncryptedPodText(rawResolution) || strings.Contains(rawResolution, "sensitive") {
+		t.Fatalf("tool_error_resolution not sealed at rest: %q", rawResolution)
+	}
+	if _, err := vault.OpenPodText(dek, pod.ID, "messages.content", rawResolution); err == nil {
+		t.Fatal("tool_error_resolution opened under messages.content AAD scope; scopes must be distinct")
+	}
+	if gotPlain, err := vault.OpenPodText(dek, pod.ID, messageToolErrorResolutionScope, rawResolution); err != nil || gotPlain != secret {
+		t.Fatalf("OpenPodText(%s) = %q, %v", messageToolErrorResolutionScope, gotPlain, err)
+	}
+
+	// Unlocked ListMessages decrypts cleanly.
+	unlockedMsgs, err := s.ListMessages(ctx, bot.ID, 0, 10)
+	if err != nil || len(unlockedMsgs) != 1 {
+		t.Fatalf("unlocked ListMessages = %+v, %v", unlockedMsgs, err)
+	}
+	if !unlockedMsgs[0].ToolErrorResolved || unlockedMsgs[0].ToolErrorResolution != secret {
+		t.Fatalf("unlocked message = %+v", unlockedMsgs[0])
+	}
+
+	// Also insert a legacy unmigrated plaintext row directly into SQLite to verify
+	// locked-pod fail-closed redaction AND MigrateEncryptedPod sealing.
+	res, err := s.db.Exec(
+		`INSERT INTO messages (bot_id, pod_id, role, event_type, content, tool_call_id, tool_error_resolved, tool_error_resolution, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?)`,
+		bot.ID, pod.ID, "tool", model.EventToolResult, "error: legacy failure", "call_legacy_enc", 1, "legacy plaintext resolution", toNanos(nowUTC()),
+	)
+	if err != nil {
+		t.Fatalf("insert legacy plaintext message: %v", err)
+	}
+	legacySeq, _ := res.LastInsertId()
+
+	// Lock the pod: normal reads/writes return ErrPodLocked, and locked-safe row
+	// scans fail closed to empty resolution text while keeping ToolErrorResolved=true.
+	vt.LockPod(pod.ID)
+	if _, err := s.MarkToolErrorResolved(ctx, bot.ID, "call_enc_1", "while locked"); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked MarkToolErrorResolved = %v, want ErrPodLocked", err)
+	}
+	if _, err := s.ListMessages(ctx, bot.ID, 0, 10); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked ListMessages = %v, want ErrPodLocked", err)
+	}
+	redacted, err := s.listMessagesRedactedWhenLocked(ctx, bot.ID)
+	if err != nil || len(redacted) != 2 {
+		t.Fatalf("listMessagesRedactedWhenLocked = %+v, %v", redacted, err)
+	}
+	for _, rm := range redacted {
+		if !rm.ToolErrorResolved {
+			t.Fatalf("locked scan lost ToolErrorResolved boolean flag on seq %d: %+v", rm.Seq, rm)
+		}
+		if rm.ToolErrorResolution != "" || rm.Content != "" {
+			t.Fatalf("locked scan leaked text on seq %d: %+v", rm.Seq, rm)
+		}
+	}
+
+	// Unlock and run MigrateEncryptedPod: legacy plaintext tool_error_resolution is sealed.
+	vt.UnlockPodWithDEK(pod, dek)
+	if err := s.MigrateEncryptedPod(ctx, pod.ID); err != nil {
+		t.Fatalf("MigrateEncryptedPod: %v", err)
+	}
+	var migratedRes string
+	if err := raw.QueryRow(`SELECT tool_error_resolution FROM messages WHERE seq = ?`, legacySeq).Scan(&migratedRes); err != nil {
+		t.Fatalf("raw query migrated row: %v", err)
+	}
+	if !vault.IsEncryptedPodText(migratedRes) || strings.Contains(migratedRes, "legacy") {
+		t.Fatalf("legacy tool_error_resolution not encrypted after MigrateEncryptedPod: %q", migratedRes)
+	}
+	if gotPlain, err := vault.OpenPodText(dek, pod.ID, messageToolErrorResolutionScope, migratedRes); err != nil || gotPlain != "legacy plaintext resolution" {
+		t.Fatalf("migrated OpenPodText = %q, %v", gotPlain, err)
+	}
+	afterMigrate, err := s.ListMessages(ctx, bot.ID, 0, 10)
+	if err != nil || len(afterMigrate) != 2 {
+		t.Fatalf("ListMessages after migrate = %+v, %v", afterMigrate, err)
+	}
+	if !afterMigrate[1].ToolErrorResolved || afterMigrate[1].ToolErrorResolution != "legacy plaintext resolution" {
+		t.Fatalf("decrypted legacy row after migrate = %+v", afterMigrate[1])
+	}
+}

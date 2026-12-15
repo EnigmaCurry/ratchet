@@ -178,6 +178,10 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"severity": strEnumProp("Alert severity (default critical).", []string{"critical", "warning", "info"}),
 			"category": strEnumProp("Alert category (default secret_exposure).", []string{"secret_exposure", "security", "action_required", "notice"}),
 		}, "title", "message")),
+		toolDef("resolve_tool_error", "Mark an earlier failed tool call in this thread as resolved after you have diagnosed and fixed the underlying problem, collapsing its red error block in the user's timeline.", objSchema(map[string]any{
+			"tool_call_id": strProp("The tool_call_id of the earlier failed tool call in this thread."),
+			"resolution":   strProp("Optional concise one-line note describing how the error was resolved (e.g. 'Installed missing package and reran build')."),
+		}, "tool_call_id")),
 	}
 	if e.deps.Searcher != nil && e.deps.Searcher.Enabled() {
 		defs = append(defs, toolDef("web_search", "Search the web via SearXNG.", objSchema(map[string]any{
@@ -310,6 +314,8 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 		return e.toolRequestSecretEnv(tc, args)
 	case "flag_alert":
 		return e.toolFlagAlert(tc, args)
+	case "resolve_tool_error":
+		return e.toolResolveToolError(tc, args)
 	case "web_search":
 		return e.toolWebSearch(*tc, args)
 	case "web_fetch":
@@ -851,6 +857,30 @@ func (e *Engine) toolShowFile(tc *toolCtx, args map[string]any) (string, error) 
 		return fmt.Sprintf("Displayed %s (line %d) in the user's File Viewer.", cleanPath, startLine), nil
 	}
 	return fmt.Sprintf("Displayed %s in the user's File Viewer.", cleanPath), nil
+}
+
+func (e *Engine) toolResolveToolError(tc *toolCtx, args map[string]any) (string, error) {
+	toolCallID := strings.TrimSpace(strArg(args, "tool_call_id"))
+	if toolCallID == "" {
+		return "", fmt.Errorf("tool_call_id is required")
+	}
+	resolution := strings.TrimSpace(strArg(args, "resolution"))
+	updated, err := e.deps.Store.MarkToolErrorResolved(tc.ctx, tc.bot.ID, toolCallID, resolution)
+	if err != nil {
+		return "", err
+	}
+	if !e.isPodLocked(tc.pod) {
+		e.publish(model.SSEEvent{
+			Type:    "message_updated",
+			PodID:   tc.pod.ID,
+			BotID:   tc.bot.ID,
+			Payload: updated,
+		})
+	}
+	if resolution != "" {
+		return fmt.Sprintf("Marked tool error %s as resolved: %s", toolCallID, resolution), nil
+	}
+	return fmt.Sprintf("Marked tool error %s as resolved.", toolCallID), nil
 }
 
 func (e *Engine) toolManageProcess(tc toolCtx, args map[string]any) (string, error) {

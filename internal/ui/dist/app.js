@@ -4750,11 +4750,36 @@ function detectToolFailure(toolName, resultText) {
 
 function renderTurnFailures(failedEntries, botId, turnKey) {
   if (!failedEntries || !failedEntries.length) return "";
+  const allResolved = failedEntries.every((e) => e.resolved);
   const cards = failedEntries
     .map((e) => {
       const f = e.failure;
       const failKey = `tf:${botId || "bot"}:${turnKey}:${e.id || e.index}`;
       const open = state.openToolFailures.has(failKey);
+      if (e.resolved) {
+        const toolLabel = e.toolName ? `${toolIcon(e.toolName)} ${e.toolName}` : "↩ tool";
+        const noteText = e.resolution || "";
+        const fallbackSummary = !noteText && e.summary && e.summary !== e.toolName ? e.summary : "";
+        return `
+        <div class="tool-fail-card resolved ${open ? "open" : ""}" data-fail-key="${escAttr(failKey)}">
+          <button type="button" class="tool-fail-head tool-fail-resolved-head" data-action="toggle-tool-fail" data-key="${escAttr(failKey)}" aria-expanded="${open ? "true" : "false"}">
+            <span class="tool-fail-badge resolved">✓ Resolved</span>
+            <span class="tool-fail-resolved-tool mono">${esc(toolLabel)}</span>
+            ${noteText ? `<span class="tool-fail-resolution" title="${escAttr(noteText)}">— ${esc(noteText)}</span>` : fallbackSummary ? `<span class="tool-fail-resolution faint mono">${esc(fallbackSummary)}</span>` : ""}
+            <span class="tool-fail-chev" aria-hidden="true">${open ? "▾" : "▸"}</span>
+          </button>
+          ${
+            open
+              ? `<div class="tool-fail-detail resolved">
+                  ${noteText ? `<div class="activity-step-subhead">Resolution</div><div class="tool-fail-pre resolved-note">${esc(noteText)}</div>` : ""}
+                  ${e.argsText ? `<div class="activity-step-subhead">Args</div><div class="tool-fail-pre mono">${esc(e.argsText)}</div>` : ""}
+                  <div class="activity-step-subhead">Original Output${f && f.badge ? ` (${esc(f.badge)})` : ""}</div>
+                  <div class="tool-fail-pre mono">${esc(e.resultText || (f && f.detail) || (f && f.headline) || "")}</div>
+                </div>`
+              : ""
+          }
+        </div>`;
+      }
       const hasMore = Boolean(e.argsText || (f.detail && f.detail !== f.headline));
       const label = e.summary ? `${toolIcon(e.toolName)} ${e.summary}` : "↩ Tool error";
       return `
@@ -4777,7 +4802,7 @@ function renderTurnFailures(failedEntries, botId, turnKey) {
         </div>`;
     })
     .join("");
-  return `<div class="turn-failures" role="log" aria-label="Failed tool calls">${cards}</div>`;
+  return `<div class="turn-failures" role="log" aria-label="${allResolved ? "Resolved tool errors" : "Failed tool calls"}">${cards}</div>`;
 }
 
 // Renders a single compact one-line turn header combining datetime, Thinking
@@ -4795,8 +4820,9 @@ function renderTurnHeaderAndDrawers(cfg) {
   const entries = hasSteps ? buildPairedSteps(steps, pairOpts) : [];
   const toolEntries = entries.filter((e) => e.kind === "tool");
   const count = toolEntries.length > 0 ? toolEntries.length : entries.length;
-  const failedEntries = entries.filter((e) => e.status === "failed" && e.failure);
-  const failedCount = failedEntries.length;
+  const unresolvedFailedEntries = entries.filter((e) => e.status === "failed" && e.failure);
+  const failedEntries = entries.filter((e) => (e.status === "failed" || e.status === "resolved") && e.failure);
+  const failedCount = unresolvedFailedEntries.length;
   const toolKinds = hasSteps ? [...new Set(steps.flatMap((s) => stepToolLabels(s.msg)).filter(Boolean))] : [];
   const toolSummaryText = toolKinds.join(" · ");
 
@@ -4911,6 +4937,7 @@ function toolIcon(name) {
   const n = name || "";
   if (n === "request_secret_file" || n === "request_secret_env") return "🔐";
   if (n === "flag_alert") return "🚨";
+  if (n === "resolve_tool_error") return "✓";
   if (n === "bash") return "⚙️";
   if (n === "show_file") return "📂";
   if (/read/.test(n)) return "📄";
@@ -4967,6 +4994,12 @@ function toolSummary(name, args) {
       return `request_secret_env — ${String(a.var_name || a.name || "VAR").slice(0, 32)} in ${String(a.path || ".env").slice(0, 40)}`;
     case "flag_alert":
       return a.title ? `flag_alert — ${String(a.title).slice(0, 56)}` : "flag_alert";
+    case "resolve_tool_error":
+      return a.resolution
+        ? `resolve_tool_error — ${String(a.resolution).slice(0, 60)}`
+        : a.tool_call_id
+          ? `resolve_tool_error — ${String(a.tool_call_id).slice(0, 40)}`
+          : "resolve_tool_error";
     default: {
       const val = Object.values(a).find((v) => typeof v === "string" && v !== "");
       return val ? `${n} — ${String(val).slice(0, 60)}` : n;
@@ -4981,7 +5014,7 @@ function buildPairedSteps(steps, opts = {}) {
   const resultMap = new Map();
   for (const s of steps) {
     const m = s.msg;
-    if (m.role === "tool" && m.tool_call_id) resultMap.set(m.tool_call_id, m.content);
+    if (m.role === "tool" && m.tool_call_id) resultMap.set(m.tool_call_id, m);
   }
   const entries = [];
   const consumed = new Set();
@@ -5002,16 +5035,28 @@ function buildPairedSteps(steps, opts = {}) {
         } catch {
           rawArgs = {};
         }
-        const hasResult = id != null && resultMap.has(id);
+        const resultMsg = id != null && resultMap.has(id) ? resultMap.get(id) : null;
+        const hasResult = resultMsg != null;
         const iv = !hasResult && id != null && interviewByCallId ? interviewByCallId.get(id) : null;
         if (id != null) consumed.add(id);
         let status = "done";
-        let resultText = hasResult ? resultMap.get(id) : "";
+        let resultText = hasResult ? String(resultMsg.content ?? "") : "";
+        const resolved = Boolean(hasResult && resultMsg.tool_error_resolved);
+        const resolution = hasResult && resultMsg.tool_error_resolution ? String(resultMsg.tool_error_resolution).trim() : "";
         let pending = false;
         let failure = null;
         if (hasResult) {
           failure = detectToolFailure(name, resultText);
-          status = failure ? "failed" : "done";
+          if (!failure && resolved) {
+            const firstLine = resultText.split(/\r?\n/).find((l) => l.trim() !== "") || "Tool error";
+            failure = {
+              kind: "error",
+              badge: "error",
+              headline: firstLine.trim(),
+              detail: resultText || firstLine.trim(),
+            };
+          }
+          status = failure ? (resolved ? "resolved" : "failed") : "done";
         } else if (iv) {
           if (iv.status === "awaiting") {
             status = "awaiting";
@@ -5038,6 +5083,8 @@ function buildPairedSteps(steps, opts = {}) {
           pending,
           status,
           failure,
+          resolved,
+          resolution,
         };
         if (name === "show_file") {
           entry.path = rawArgs.path || rawArgs.file_path || "";
@@ -5048,15 +5095,30 @@ function buildPairedSteps(steps, opts = {}) {
       }
     } else if (m.role === "tool") {
       if (m.tool_call_id && consumed.has(m.tool_call_id)) continue; // already paired
-      const failure = detectToolFailure("", m.content);
+      const resolved = Boolean(m.tool_error_resolved);
+      const resolution = m.tool_error_resolution ? String(m.tool_error_resolution).trim() : "";
+      let failure = detectToolFailure("", m.content);
+      if (!failure && resolved) {
+        const raw = String(m.content ?? "");
+        const firstLine = raw.split(/\r?\n/).find((l) => l.trim() !== "") || "Tool error";
+        failure = {
+          kind: "error",
+          badge: "error",
+          headline: firstLine.trim(),
+          detail: raw || firstLine.trim(),
+        };
+      }
       entries.push({
         index: ++idx,
         kind: "orphan",
+        id: m.tool_call_id || `seq-${m.seq}`,
         text: m.content,
         resultText: m.content,
         toolCallId: m.tool_call_id,
-        status: failure ? "failed" : "done",
+        status: failure ? (resolved ? "resolved" : "failed") : "done",
         failure,
+        resolved,
+        resolution,
       });
     }
   }
@@ -5066,7 +5128,12 @@ function buildPairedSteps(steps, opts = {}) {
 function renderPairedStepHeader(e) {
   if (e.kind === "thought") return `<div class="activity-step-head thought">💭 Thought</div>`;
   if (e.kind === "orphan") {
-    const st = e.status === "failed" ? `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>` : "";
+    const st =
+      e.status === "failed"
+        ? `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`
+        : e.status === "resolved"
+          ? `<span class="step-status resolved">✓ resolved</span>`
+          : "";
     return `<div class="activity-step-head">↩ Tool result${st}</div>`;
   }
   let status;
@@ -5078,6 +5145,8 @@ function renderPairedStepHeader(e) {
     status = `<span class="step-status stopped">— stopped</span>`;
   } else if (e.status === "failed") {
     status = `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`;
+  } else if (e.status === "resolved") {
+    status = `<span class="step-status resolved">✓ resolved</span>`;
   } else {
     status = `<span class="step-status done">✓</span>`;
   }
@@ -5092,6 +5161,7 @@ function renderPairedStepBody(e) {
   if (e.kind === "thought") return `<div class="activity-step-body">${esc(e.text)}</div>`;
   if (e.kind === "orphan") return `<div class="activity-step-body mono ${e.status === "failed" ? "failed" : ""}">${esc(e.text)}</div>`;
   let html = "";
+  if (e.resolved && e.resolution) html += `<div class="activity-step-subhead">Resolution</div><div class="activity-step-body">${esc(e.resolution)}</div>`;
   if (e.argsText) html += `<div class="activity-step-subhead">Args</div><div class="activity-step-body mono">${esc(e.argsText)}</div>`;
   if (e.pending) html += `<div class="activity-step-body pending">…</div>`;
   else if (e.resultText) html += `<div class="activity-step-subhead">Result</div><div class="activity-step-body mono result ${e.status === "failed" ? "failed" : ""}">${esc(e.resultText)}</div>`;
@@ -5103,7 +5173,7 @@ function renderActivityStepDetails(steps, prebuiltEntries) {
   return entries
     .map(
       (e) => `
-    <div class="activity-step ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""}">
+    <div class="activity-step ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""} ${e.status === "resolved" ? "resolved" : ""}">
       ${renderPairedStepHeader(e)}
       ${renderPairedStepBody(e)}
     </div>`
@@ -14081,10 +14151,21 @@ async function loadThread(botId, opts = {}) {
       thread.messages = [...msgs, ...thread.messages];
     } else {
       // Race-free merge: don't clobber messages that arrived via message_created
-      // SSE while this GET was in flight.
+      // or tool_error_resolved updates from message_updated SSE while GET was in flight.
       const merged = new Map();
       for (const m of thread.messages) merged.set(m.seq, m);
-      for (const m of msgs) merged.set(m.seq, m);
+      for (const m of msgs) {
+        const prev = merged.get(m.seq);
+        if (prev && prev.tool_error_resolved && !m.tool_error_resolved) {
+          merged.set(m.seq, {
+            ...m,
+            tool_error_resolved: true,
+            tool_error_resolution: prev.tool_error_resolution || m.tool_error_resolution || "",
+          });
+        } else {
+          merged.set(m.seq, m);
+        }
+      }
       thread.messages = [...merged.values()].sort((a, b) => a.seq - b.seq);
       thread.checkpoints = [];
     }
@@ -19754,7 +19835,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "tts_speak", "pods_reordered", "bots_reordered"]) {
+  for (const name of ["message_created", "message_updated", "tool_error_resolved", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "tts_speak", "pods_reordered", "bots_reordered"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -19772,6 +19853,10 @@ function handleSSEEvent(data) {
       break;
     case "message_created":
       handleMessageCreated(ev);
+      break;
+    case "message_updated":
+    case "tool_error_resolved":
+      handleMessageUpdated(ev);
       break;
     case "token_delta":
       handleTokenDelta(ev);
@@ -19854,6 +19939,59 @@ function handleTtsSpeakEvent(ev) {
   if (String(payload.text || "").trim()) recordLiveSpeechEvent(bot, payload);
   if (!ttsServerEnabled() || !bot.tts_enabled) return;
   enqueueTtsCue(bot, payload);
+}
+
+function handleMessageUpdated(ev) {
+  const payload = (ev && ev.payload) || {};
+  const botId = (ev && ev.bot_id) || payload.bot_id;
+  if (!botId || !payload) return;
+  if (ssePodLocked(ev)) return;
+  const thread = getThread(botId);
+  const seq = Number(payload.seq) || 0;
+  const toolCallId = String(payload.tool_call_id || "");
+  const isResolved =
+    payload.tool_error_resolved !== undefined
+      ? Boolean(payload.tool_error_resolved)
+      : ev && ev.type === "tool_error_resolved"
+        ? true
+        : undefined;
+  const resolution =
+    payload.tool_error_resolution !== undefined
+      ? String(payload.tool_error_resolution || "")
+      : payload.resolution !== undefined
+        ? String(payload.resolution || "")
+        : undefined;
+
+  let changed = false;
+  for (let i = 0; i < thread.messages.length; i++) {
+    const m = thread.messages[i];
+    const matchSeq = seq > 0 && m.seq === seq;
+    const matchToolCall = !matchSeq && toolCallId && m.role === "tool" && m.tool_call_id === toolCallId;
+    if (matchSeq || matchToolCall) {
+      const next = { ...m, ...payload };
+      if (isResolved !== undefined) next.tool_error_resolved = isResolved;
+      if (resolution !== undefined) next.tool_error_resolution = resolution;
+      thread.messages[i] = next;
+      changed = true;
+      break;
+    }
+  }
+
+  if (isResolved) {
+    const prefix = "tf:" + botId + ":";
+    const suffixByCall = toolCallId ? ":" + toolCallId : "";
+    const suffixBySeq = seq > 0 ? ":seq-" + seq : "";
+    for (const k of [...state.openToolFailures]) {
+      if (!k.startsWith(prefix)) continue;
+      if ((suffixByCall && k.endsWith(suffixByCall)) || (suffixBySeq && k.endsWith(suffixBySeq))) {
+        state.openToolFailures.delete(k);
+      }
+    }
+  }
+
+  if (changed && state.selectedBotId === botId) {
+    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "keep" });
+  }
 }
 
 function handleMessageCreated(ev) {
