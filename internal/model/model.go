@@ -321,6 +321,12 @@ type Bot struct {
 	ActiveScheduleCount int               `json:"active_schedule_count"`
 	CreatedAt           time.Time         `json:"created_at"`
 
+	// Tasks is the nested child-task roster attached to a real Bot by the Pod
+	// and Bot listing endpoints (GET /api/pods, /api/pods/{id}, /api/pods/{id}/bots).
+	// It is never populated on a task itself and is omitted while an encrypted
+	// Pod is locked so task metadata/ciphertext never leaks.
+	Tasks []Bot `json:"tasks,omitempty"`
+
 	// Task fields (populated when Kind == BotKindTask). Name is the internal
 	// "<parent>--t<N>" slug; the four textual fields are encrypted at rest for
 	// encrypted Pods. TaskContextSnapshot is frozen context and must never be
@@ -998,6 +1004,11 @@ type Store interface {
 
 	// Bot tasks (Slice 2). Tasks are child rows of a parent Bot.
 	CreateTask(ctx context.Context, task Bot) (Bot, error)
+	// RestoreTask inserts a fully-populated task row during Pod archive restore,
+	// preserving task_seq, status, closed_at, result and snapshot, remapping
+	// parent_bot_id, and bumping the parent's next_task_seq so restored seqs are
+	// never reused by tasks created after restore.
+	RestoreTask(ctx context.Context, task Bot) (Bot, error)
 	ListTasksByParent(ctx context.Context, parentBotID string) ([]Bot, error)
 	ListTasksByPod(ctx context.Context, podID string) ([]Bot, error)
 	UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (Bot, error)

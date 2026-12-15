@@ -112,6 +112,10 @@ func (s *Server) handleUpdateBotTTS(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	if existing.IsTask() {
+		writeError(w, http.StatusBadRequest, "tasks inherit TTS live from their parent bot")
+		return
+	}
 	var req model.BotTTSUpdateRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

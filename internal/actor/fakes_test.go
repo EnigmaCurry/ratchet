@@ -589,6 +589,25 @@ func (s *fakeStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot, 
 	s.bots[task.ID] = task
 	return task, nil
 }
+func (s *fakeStore) RestoreTask(ctx context.Context, task model.Bot) (model.Bot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if parent, ok := s.bots[task.ParentBotID]; ok {
+		task.PodID = parent.PodID
+	}
+	if task.ID == "" {
+		task.ID = fmt.Sprintf("task-%d", len(s.bots)+1)
+	}
+	task.Kind = model.BotKindTask
+	if task.CreatedAt.IsZero() {
+		task.CreatedAt = time.Now().UTC()
+	}
+	if task.Name == "" {
+		task.Name = fmt.Sprintf("%s--t%d", task.ParentBotID, task.TaskSeq)
+	}
+	s.bots[task.ID] = task
+	return task, nil
+}
 func (s *fakeStore) listTasks(filter func(model.Bot) bool) []model.Bot {
 	var out []model.Bot
 	for _, b := range s.bots {

@@ -119,6 +119,17 @@ func (n *Notifier) NotifyBotEvent(ctx context.Context, ev model.PushEvent) {
 		locked = n.isPodLocked(ev.Pod)
 	}
 
+	// Resolve task notification context once: the title becomes
+	// "<parent> › <task title>" and the parent's muted status is inherited so
+	// muting a bot also silences its tasks.
+	var taskCtx *taskNotificationCtx
+	if ev.Bot.IsTask() {
+		taskCtx = &taskNotificationCtx{title: taskDisplayTitle(ev.Bot)}
+		if parent, err := n.store.GetBot(ctx, ev.Bot.ParentBotID); err == nil {
+			taskCtx.parentName = displayName(parent.DisplayName, parent.Name)
+		}
+	}
+
 	// Strict multi-tenant isolation: only notify users who are members of the
 	// Pod (via pod_members, falling back to OwnerUserID/CreatedBy). When a Pod
 	// has no owner/members (legacy unit test fixtures), allow all active devices.
@@ -149,10 +160,15 @@ func (n *Notifier) NotifyBotEvent(ctx context.Context, ev model.PushEvent) {
 		if !prefs.Enabled || containsString(prefs.MutedBotIDs, ev.Bot.ID) {
 			continue
 		}
+		// A task inherits its parent bot's mute so muting a bot silences its
+		// tasks too.
+		if ev.Bot.IsTask() && containsString(prefs.MutedBotIDs, ev.Bot.ParentBotID) {
+			continue
+		}
 		if !n.shouldSendForUser(dev.User, ev, prefs) {
 			continue
 		}
-		payload := buildPayload(ev, locked, prefs.RedactEncryptedPods)
+		payload := buildPayload(ev, locked, prefs.RedactEncryptedPods, taskCtx)
 		// Persist the (already filtered + redacted) latest event for the
 		// low-frequency /check backstop before enqueueing the actual send.
 		payloadJSON, _ := json.Marshal(payload)
@@ -212,7 +228,26 @@ func evalShouldSend(focused bool, ev model.PushEvent, prefs model.PushPreference
 	}
 }
 
-func buildPayload(ev model.PushEvent, locked, redactEncryptedPods bool) model.PushPayload {
+// taskNotificationCtx carries the resolved task notification context (parent
+// display name and task title) so a task reply's title can be
+// "<parent> › <task title>".
+type taskNotificationCtx struct {
+	parentName string
+	title      string
+}
+
+// taskDisplayTitle returns a task's pinned title, falling back to "Task #<seq>"
+// while the title is still empty. It never reads a sealed field as plaintext
+// (the store fails closed to "" for locked encrypted Pods, and buildPayload
+// short-circuits to the redacted notice before using this value anyway).
+func taskDisplayTitle(b model.Bot) string {
+	if t := strings.TrimSpace(b.TaskTitle); t != "" {
+		return t
+	}
+	return fmt.Sprintf("Task #%d", b.TaskSeq)
+}
+
+func buildPayload(ev model.PushEvent, locked, redactEncryptedPods bool, taskCtx *taskNotificationCtx) model.PushPayload {
 	now := time.Now().UTC()
 	payload := model.PushPayload{
 		V:          1,
@@ -229,6 +264,8 @@ func buildPayload(ev model.PushEvent, locked, redactEncryptedPods bool) model.Pu
 	}
 	if ev.Pod.Encrypted && (locked || redactEncryptedPods) {
 		// Zero pod/bot/content leakage for locked/redacted encrypted Pods.
+		// This branch runs BEFORE any task title is used, so a locked encrypted
+		// Pod never leaks a task_title into the push title.
 		payload.PodID = ""
 		payload.PodName = ""
 		payload.BotID = ""
@@ -240,7 +277,14 @@ func buildPayload(ev model.PushEvent, locked, redactEncryptedPods bool) model.Pu
 		payload.DeepLink = "/"
 		payload.Redacted = true
 	} else {
-		payload.Title = payload.BotName + " · " + payload.PodName
+		switch {
+		case taskCtx != nil && strings.TrimSpace(taskCtx.parentName) != "":
+			payload.Title = taskCtx.parentName + " › " + taskCtx.title
+		case taskCtx != nil:
+			payload.Title = taskCtx.title
+		default:
+			payload.Title = payload.BotName + " · " + payload.PodName
+		}
 		payload.Body = stripPlainText(ev.Body)
 		payload.SpokenText = strings.TrimSpace(ev.SpokenText)
 		if payload.SpokenText != "" {

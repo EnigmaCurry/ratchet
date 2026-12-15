@@ -466,6 +466,9 @@ func (f *fakeStore) CancelSchedulesByBot(ctx context.Context, botID string) ([]m
 func (f *fakeStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot, error) {
 	return task, nil
 }
+func (f *fakeStore) RestoreTask(ctx context.Context, task model.Bot) (model.Bot, error) {
+	return task, nil
+}
 func (f *fakeStore) ListTasksByParent(ctx context.Context, parentBotID string) ([]model.Bot, error) {
 	return nil, nil
 }

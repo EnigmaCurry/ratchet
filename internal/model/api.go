@@ -230,6 +230,25 @@ type SendMessageRequest struct {
 	Content string `json:"content"`
 }
 
+// TaskCreateRequest is posted to POST /api/bots/{botID}/tasks to create a task
+// child of a real bot. Prompt defaults to Description when omitted.
+type TaskCreateRequest struct {
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	Prompt      string `json:"prompt,omitempty"`
+}
+
+// ScheduleListItem is a Schedule enriched with its owning bot's task lineage so
+// the Web UI can group task schedules under their parent bot. BotKind is "bot"
+// or "task"; the task fields are populated only for task-owned schedules.
+type ScheduleListItem struct {
+	Schedule
+	BotKind     string `json:"bot_kind,omitempty"`
+	ParentBotID string `json:"parent_bot_id,omitempty"`
+	TaskTitle   string `json:"task_title,omitempty"`
+	TaskSeq     int    `json:"task_seq,omitempty"`
+}
+
 // SkillsListResponse is returned by GET /api/skills.
 type SkillsListResponse struct {
 	Skills  []SkillMeta   `json:"skills"`

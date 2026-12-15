@@ -150,6 +150,23 @@ func (f *fakeActor) LiveState(botID string) (model.BotLiveState, bool) {
 	return ls, ok
 }
 
+func (f *fakeActor) CreateTask(ctx context.Context, parentBotID, title, description, prompt string, hop int) (model.Bot, error) {
+	return f.st.CreateTask(ctx, model.Bot{
+		ParentBotID:     parentBotID,
+		TaskTitle:       title,
+		TaskTitleManual: title != "",
+		TaskDescription: description,
+	})
+}
+
+func (f *fakeActor) CloseTask(ctx context.Context, taskID string) (model.Bot, error) {
+	return f.st.CloseTask(ctx, taskID, "")
+}
+
+func (f *fakeActor) ReopenTask(ctx context.Context, taskID string) (model.Bot, error) {
+	return f.st.ReopenTask(ctx, taskID)
+}
+
 func TestServerAuthPodsBotsWebhooksAndUI(t *testing.T) {
 	tmp := t.TempDir()
 	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
