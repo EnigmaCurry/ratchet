@@ -31,10 +31,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/auth"
+	"github.com/EnigmaCurry/ratchet/internal/compaction"
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/imagegen"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -47,6 +51,7 @@ import (
 )
 
 type fakeActor struct {
+	mu          sync.Mutex
 	st          model.Store
 	lastWebhook string
 	stopped     map[string]bool
@@ -112,9 +117,23 @@ func (f *fakeActor) SubmitSecret(ctx context.Context, botID, sender string, req 
 	})
 }
 
-func (f *fakeActor) TriggerWebhook(_ context.Context, wh model.Webhook, _ map[string]string, rawBody string) (string, error) {
+func (f *fakeActor) DeliverWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody, requestID string) (model.MailboxEvent, error) {
+	f.mu.Lock()
 	f.lastWebhook = wh.Slug + ":" + rawBody
-	return "ev-123", nil
+	f.mu.Unlock()
+	if requestID == "" {
+		requestID = model.FormatWebhookRequestID(wh, model.ExtractWebhookDeliveryIDFromMap(headers))
+	}
+	if f.st != nil && wh.TargetBotID != "" {
+		return f.st.EnqueueMailbox(ctx, model.MailboxEvent{
+			BotID:     wh.TargetBotID,
+			PodID:     wh.PodID,
+			RequestID: requestID,
+			EventType: model.EventWebhook,
+			Payload:   json.RawMessage(`{}`),
+		})
+	}
+	return model.MailboxEvent{ID: "ev-123", RequestID: requestID}, nil
 }
 
 func (f *fakeActor) StopBot(botID string) bool {
@@ -6795,5 +6814,385 @@ func TestWorkspaceChangedSSEOnHTTPMutationsAndViewContentHash(t *testing.T) {
 	_ = json.Unmarshal(rec2.Body.Bytes(), &v2)
 	if v2.TotalSize != v1.TotalSize || v2.ContentHash == "" || v2.ContentHash == v1.ContentHash {
 		t.Fatalf("expected distinct content_hash on same-size image replacement: v1=%+v v2=%+v", v1, v2)
+	}
+}
+
+type webhookCountingLLM struct {
+	calls atomic.Int64
+}
+
+func (l *webhookCountingLLM) CompleteStream(_ context.Context, _ model.ChatRequest, _ func(model.StreamDelta)) (model.ChatResponse, error) {
+	n := l.calls.Add(1)
+	return model.ChatResponse{Content: fmt.Sprintf("handled webhook #%d", n), FinishReason: "stop"}, nil
+}
+
+func TestWebhookIngressIdempotencyHeadersAndConcurrency(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "ratchet.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("raw sql.Open: %v", err)
+	}
+	defer rawDB.Close()
+
+	cfg := config.Config{
+		AuthMode:             "proxy",
+		AuthUserHeader:       "X-Forwarded-User",
+		LLMDefaultModel:      "qwen-test",
+		LLMMaxTokens:         4096,
+		MaxBotHops:           12,
+		DefaultContextTokens: 32768,
+		DataDir:              tmp,
+	}
+	sb := newFakeSandbox()
+	hub := &fakeHub{}
+	llm := &webhookCountingLLM{}
+	comp := compaction.NewCompactor(st, llm, 80, 40, 32768)
+	engine := actor.NewEngine(actor.Deps{
+		Cfg:       cfg,
+		Store:     st,
+		Sandbox:   sb,
+		LLM:       llm,
+		Compactor: comp,
+		Hub:       hub,
+	})
+	engineCtx, cancelEngine := context.WithCancel(context.Background())
+	defer cancelEngine()
+	if err := engine.Start(engineCtx); err != nil {
+		t.Fatalf("engine.Start: %v", err)
+	}
+
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Actor:           engine,
+		Hub:             hub,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		VerifyWebhook:   auth.VerifyWebhook,
+		UIHandler:       ui.Handler(),
+	})
+
+	ctx := context.Background()
+	const user = "ryan@rymcg.tech"
+	if _, err := st.EnsureUser(ctx, user, user, model.UserRoleAdmin); err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "ci", DisplayName: "CI", OwnerUserID: user, CreatedBy: user})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	if err := st.SetPodMember(ctx, pod.ID, user, model.PodRoleOwner); err != nil {
+		t.Fatalf("SetPodMember: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{
+		PodID:         pod.ID,
+		Name:          "deployer",
+		DisplayName:   "Deployer",
+		Model:         "qwen-test",
+		ContextWindow: 32768,
+		State:         model.BotStateSleeping,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	const secret = "webhook-hmac-secret"
+	wh, err := st.CreateWebhook(ctx, model.Webhook{
+		Slug:           "gh-deploy",
+		PodID:          pod.ID,
+		TargetBotID:    bot.ID,
+		SecretMode:     "hmac_sha256",
+		SecretValue:    secret,
+		PromptTemplate: "Deploy {{payload}}",
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWebhook: %v", err)
+	}
+
+	type whResp struct {
+		Accepted     bool   `json:"accepted"`
+		EventID      string `json:"event_id"`
+		Deduplicated bool   `json:"deduplicated"`
+	}
+	postWebhook := func(payload []byte, hdrs map[string]string) (int, whResp, string) {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(payload)
+		sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		req := httptest.NewRequest(http.MethodPost, "/api/webhooks/gh-deploy", bytes.NewReader(payload))
+		req.Header.Set("X-Hub-Signature-256", sig)
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		var parsed whResp
+		_ = json.Unmarshal(rec.Body.Bytes(), &parsed)
+		return rec.Code, parsed, rec.Body.String()
+	}
+
+	waitForTurns := func(wantLLM int64, wantDone int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			var doneCount int
+			_ = rawDB.QueryRow(`SELECT COUNT(*) FROM mailbox_events WHERE bot_id = ? AND status = ?`, bot.ID, model.MailboxDone).Scan(&doneCount)
+			if llm.calls.Load() == wantLLM && doneCount == wantDone {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		var doneCount int
+		_ = rawDB.QueryRow(`SELECT COUNT(*) FROM mailbox_events WHERE bot_id = ? AND status = ?`, bot.ID, model.MailboxDone).Scan(&doneCount)
+		t.Fatalf("timed out waiting for turns: llm.calls=%d (want %d), done=%d (want %d)", llm.calls.Load(), wantLLM, doneCount, wantDone)
+	}
+
+	countMailboxRows := func() int {
+		t.Helper()
+		var n int
+		if err := rawDB.QueryRow(`SELECT COUNT(*) FROM mailbox_events WHERE bot_id = ?`, bot.ID).Scan(&n); err != nil {
+			t.Fatalf("count mailbox_events: %v", err)
+		}
+		return n
+	}
+	countWebhookMessages := func() int {
+		t.Helper()
+		msgs, err := st.ListMessagesAfterSeq(ctx, bot.ID, 0)
+		if err != nil {
+			t.Fatalf("ListMessagesAfterSeq: %v", err)
+		}
+		n := 0
+		for _, m := range msgs {
+			if m.EventType == model.EventWebhook {
+				n++
+			}
+		}
+		var rawN int
+		if err := rawDB.QueryRow(`SELECT COUNT(*) FROM messages WHERE bot_id = ? AND event_type = ?`, bot.ID, model.EventWebhook).Scan(&rawN); err != nil {
+			t.Fatalf("raw count webhook messages: %v", err)
+		}
+		if rawN != n {
+			t.Fatalf("raw SQLite webhook_event count %d != ListMessagesAfterSeq count %d", rawN, n)
+		}
+		return n
+	}
+	countWebhookSSE := func() int {
+		n := 0
+		for _, ev := range hub.events() {
+			if ev.Type == "message_created" && ev.BotID == bot.ID {
+				if m, ok := ev.Payload.(model.Message); ok && m.EventType == model.EventWebhook {
+					n++
+				}
+			}
+		}
+		return n
+	}
+
+	// 1. Concurrent storm of 16 identical requests with X-GitHub-Delivery: deliv-123
+	// followed by sequential replays must admit ONCE (1 mailbox row, 1 webhook_event
+	// message, 1 message_created SSE, 1 bot wake).
+	body := []byte(`{"ref":"refs/heads/main","sha":"abc123"}`)
+	const concurrent = 16
+	codes := make([]int, concurrent)
+	resps := make([]whResp, concurrent)
+	rawBodies := make([]string, concurrent)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(concurrent)
+	for i := 0; i < concurrent; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			<-start
+			codes[i], resps[i], rawBodies[i] = postWebhook(body, map[string]string{
+				"X-GitHub-Delivery": "deliv-123",
+			})
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	freshCount := 0
+	dedupCount := 0
+	eventID := ""
+	for i := 0; i < concurrent; i++ {
+		if codes[i] != http.StatusAccepted || !resps[i].Accepted || resps[i].EventID == "" {
+			t.Fatalf("worker %d response = (%d, %+v, %s)", i, codes[i], resps[i], rawBodies[i])
+		}
+		if eventID == "" {
+			eventID = resps[i].EventID
+		} else if resps[i].EventID != eventID {
+			t.Fatalf("worker %d event_id = %q, want %q", i, resps[i].EventID, eventID)
+		}
+		if resps[i].Deduplicated {
+			dedupCount++
+		} else {
+			freshCount++
+		}
+	}
+	if freshCount != 1 || dedupCount != concurrent-1 {
+		t.Fatalf("concurrent responses: fresh=%d deduplicated=%d (want 1 and %d)", freshCount, dedupCount, concurrent-1)
+	}
+
+	waitForTurns(1, 1)
+
+	// Record LastTriggeredAt after first admission; sequential deduplicated replay
+	// must NOT advance LastTriggeredAt.
+	whAfterFirst, err := st.GetWebhook(ctx, wh.ID)
+	if err != nil || whAfterFirst.LastTriggeredAt == nil {
+		t.Fatalf("GetWebhook after first admission: %+v, %v", whAfterFirst, err)
+	}
+	firstTriggeredAt := *whAfterFirst.LastTriggeredAt
+	time.Sleep(10 * time.Millisecond)
+
+	// Sequential replay after turn finished returns 202 Accepted with deduplicated=true
+	// and does not append a message, emit SSE, touch LastTriggeredAt, or wake the bot.
+	code, seqResp, seqRaw := postWebhook(body, map[string]string{
+		"X-GitHub-Delivery": "  deliv-123  ",
+	})
+	if code != http.StatusAccepted || !seqResp.Accepted || !seqResp.Deduplicated || seqResp.EventID != eventID {
+		t.Fatalf("sequential replay = (%d, %+v, %s), want 202 deduplicated=true event_id=%s", code, seqResp, seqRaw, eventID)
+	}
+	whAfterDup, err := st.GetWebhook(ctx, wh.ID)
+	if err != nil || whAfterDup.LastTriggeredAt == nil || !whAfterDup.LastTriggeredAt.Equal(firstTriggeredAt) {
+		t.Fatalf("LastTriggeredAt mutated on deduplicated retry: got %v, want %v", whAfterDup.LastTriggeredAt, firstTriggeredAt)
+	}
+
+	var storedReqID string
+	if err := rawDB.QueryRow(`SELECT request_id FROM mailbox_events WHERE id = ?`, eventID).Scan(&storedReqID); err != nil {
+		t.Fatalf("scan stored request_id: %v", err)
+	}
+	if want := "webhook:" + wh.ID + ":deliv-123"; storedReqID != want {
+		t.Fatalf("stored request_id = %q, want %q", storedReqID, want)
+	}
+	if got := countMailboxRows(); got != 1 {
+		t.Fatalf("mailbox_events count = %d, want 1", got)
+	}
+	if got := countWebhookMessages(); got != 1 {
+		t.Fatalf("webhook_event messages count = %d, want 1", got)
+	}
+	if got := countWebhookSSE(); got != 1 {
+		t.Fatalf("webhook_event SSE count = %d, want 1", got)
+	}
+	if got := llm.calls.Load(); got != 1 {
+		t.Fatalf("LLM calls = %d, want 1", got)
+	}
+
+	// 2. Verify header priority order (1..6) and length bounding (<= 256 bytes).
+	// When X-Forgejo-Delivery and lower-priority headers are both present, X-Forgejo-Delivery wins.
+	code, prioResp, prioRaw := postWebhook(body, map[string]string{
+		"X-GitHub-Delivery":   "   ", // empty trimmed -> skipped
+		"X-Forgejo-Delivery":  "fg-prio-1",
+		"X-Gitea-Delivery":    "gt-ignored",
+		"X-Gitlab-Event-UUID": "gl-ignored",
+		"X-Webhook-Delivery":  "wh-ignored",
+		"Idempotency-Key":     "ik-ignored",
+	})
+	if code != http.StatusAccepted || prioResp.Deduplicated {
+		t.Fatalf("priority initial = (%d, %+v, %s)", code, prioResp, prioRaw)
+	}
+	waitForTurns(2, 2)
+	// Replaying with ONLY X-Forgejo-Delivery: fg-prio-1 must deduplicate against prioResp.EventID!
+	code, prioDup, _ := postWebhook(body, map[string]string{"X-Forgejo-Delivery": "fg-prio-1"})
+	if code != http.StatusAccepted || !prioDup.Deduplicated || prioDup.EventID != prioResp.EventID {
+		t.Fatalf("X-Forgejo-Delivery priority replay = (%d, %+v), want deduplicated event_id=%s", code, prioDup, prioResp.EventID)
+	}
+
+	// Verify remaining headers in priority chain (Gitea, GitLab, X-Webhook-Delivery, Idempotency-Key) + >256-char bound.
+	overlongKey := strings.Repeat("k", 400)
+	for idx, tc := range []struct {
+		hdrs       map[string]string
+		wantSuffix string
+	}{
+		{map[string]string{"X-Gitea-Delivery": "gt-1", "Idempotency-Key": "other"}, "gt-1"},
+		{map[string]string{"X-Gitlab-Event-UUID": "gl-uuid-1", "Idempotency-Key": "other"}, "gl-uuid-1"},
+		{map[string]string{"X-Webhook-Delivery": "generic-wh-1", "Idempotency-Key": "other"}, "generic-wh-1"},
+		{map[string]string{"Idempotency-Key": overlongKey}, strings.Repeat("k", 256)},
+	} {
+		wantTurns := int64(3 + idx)
+		c1, r1, raw1 := postWebhook(body, tc.hdrs)
+		if c1 != http.StatusAccepted || r1.Deduplicated {
+			t.Fatalf("case %d initial = (%d, %+v, %s)", idx, c1, r1, raw1)
+		}
+		waitForTurns(wantTurns, int(wantTurns))
+
+		var gotReq string
+		if err := rawDB.QueryRow(`SELECT request_id FROM mailbox_events WHERE id = ?`, r1.EventID).Scan(&gotReq); err != nil {
+			t.Fatalf("case %d scan request_id: %v", idx, err)
+		}
+		if wantReq := "webhook:" + wh.ID + ":" + tc.wantSuffix; gotReq != wantReq {
+			t.Fatalf("case %d request_id = %q (len=%d), want %q", idx, gotReq, len(gotReq), wantReq)
+		}
+
+		c2, r2, _ := postWebhook(body, tc.hdrs)
+		if c2 != http.StatusAccepted || !r2.Deduplicated || r2.EventID != r1.EventID {
+			t.Fatalf("case %d replay = (%d, %+v), want deduplicated event_id=%s", idx, c2, r2, r1.EventID)
+		}
+	}
+
+	// 3. Multi-byte UTF-8 rune boundary truncation at byte 256 in BoundWebhookDeliveryID & HTTP ingress.
+	// 3-byte "€" starting at byte 255 straddles byte 256 (bytes 255..257) -> cut cleanly at 255 bytes.
+	utf8Straddle3 := strings.Repeat("a", 255) + "€tail"
+	if got := model.BoundWebhookDeliveryID(utf8Straddle3); len(got) != 255 || !utf8.ValidString(got) || got != strings.Repeat("a", 255) {
+		t.Fatalf("3-byte straddle BoundWebhookDeliveryID = len %d valid=%v %q", len(got), utf8.ValidString(got), got)
+	}
+	// 4-byte "🚀" starting at byte 252 fits exactly in 256 bytes; starting at 253 straddles byte 256 -> cut at 253.
+	utf8Exact4 := strings.Repeat("b", 252) + "🚀tail"
+	if got := model.BoundWebhookDeliveryID(utf8Exact4); len(got) != 256 || !utf8.ValidString(got) || got != strings.Repeat("b", 252)+"🚀" {
+		t.Fatalf("4-byte exact BoundWebhookDeliveryID = len %d valid=%v", len(got), utf8.ValidString(got))
+	}
+	utf8Straddle4 := strings.Repeat("c", 253) + "🚀tail"
+	if got := model.BoundWebhookDeliveryID(utf8Straddle4); len(got) != 253 || !utf8.ValidString(got) || got != strings.Repeat("c", 253) {
+		t.Fatalf("4-byte straddle BoundWebhookDeliveryID = len %d valid=%v", len(got), utf8.ValidString(got))
+	}
+	cUTF, rUTF, _ := postWebhook(body, map[string]string{"X-GitHub-Delivery": utf8Straddle3})
+	if cUTF != http.StatusAccepted || rUTF.Deduplicated {
+		t.Fatalf("UTF-8 straddle HTTP delivery = (%d, %+v)", cUTF, rUTF)
+	}
+	waitForTurns(7, 7)
+	var storedUTFReq string
+	if err := rawDB.QueryRow(`SELECT request_id FROM mailbox_events WHERE id = ?`, rUTF.EventID).Scan(&storedUTFReq); err != nil {
+		t.Fatalf("scan UTF-8 request_id: %v", err)
+	}
+	if !utf8.ValidString(storedUTFReq) || storedUTFReq != "webhook:"+wh.ID+":"+strings.Repeat("a", 255) {
+		t.Fatalf("stored UTF-8 request_id = %q (valid=%v)", storedUTFReq, utf8.ValidString(storedUTFReq))
+	}
+
+	// 4. Failed-auth (401) request MUST NOT poison X-GitHub-Delivery for a subsequent
+	// validly authenticated request carrying the same delivery ID.
+	badReq := httptest.NewRequest(http.MethodPost, "/api/webhooks/gh-deploy", bytes.NewReader(body))
+	badReq.Header.Set("X-Hub-Signature-256", "sha256=deadbeef")
+	badReq.Header.Set("X-GitHub-Delivery", "deliv-after-401")
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad signature expected 401, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+	cAuth, rAuth, rawAuth := postWebhook(body, map[string]string{"X-GitHub-Delivery": "deliv-after-401"})
+	if cAuth != http.StatusAccepted || !rAuth.Accepted || rAuth.Deduplicated {
+		t.Fatalf("valid delivery after 401 should not be poisoned: (%d, %+v, %s)", cAuth, rAuth, rawAuth)
+	}
+	waitForTurns(8, 8)
+
+	// 5. Omitted delivery headers allow repeated deliveries without deduplicating.
+	cNo1, rNo1, _ := postWebhook(body, nil)
+	cNo2, rNo2, _ := postWebhook(body, nil)
+	if cNo1 != http.StatusAccepted || cNo2 != http.StatusAccepted || rNo1.Deduplicated || rNo2.Deduplicated || rNo1.EventID == rNo2.EventID {
+		t.Fatalf("omitted headers = (%d %+v) and (%d %+v)", cNo1, rNo1, cNo2, rNo2)
+	}
+	waitForTurns(10, 10)
+	if got := countMailboxRows(); got != 10 {
+		t.Fatalf("final mailbox_events count = %d, want 10", got)
+	}
+	if got := countWebhookMessages(); got != 10 {
+		t.Fatalf("final webhook_event messages count = %d, want 10", got)
 	}
 }

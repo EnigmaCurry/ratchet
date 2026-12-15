@@ -41,7 +41,7 @@ type ActorService interface {
 	SubmitInterviewReply(ctx context.Context, botID, sender string, req model.InterviewReplyRequest) (model.Message, error)
 	SubmitSecret(ctx context.Context, botID, sender string, req model.SecretSubmitRequest) (model.Message, error)
 	BuiltinSystemPrompt(ctx context.Context, pod model.Pod, bot model.Bot) (string, error)
-	TriggerWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody string) (string, error)
+	DeliverWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody, requestID string) (model.MailboxEvent, error)
 	StopBot(botID string) bool
 	ResumeBotHops(ctx context.Context, botID string) (int, error)
 	CompactBot(ctx context.Context, botID string) (*model.Checkpoint, error)
@@ -3920,15 +3920,52 @@ func (s *Server) handleWebhookIngress(w http.ResponseWriter, r *http.Request) {
 			headers[k] = vals[0]
 		}
 	}
-	evID, err := s.deps.Actor.TriggerWebhook(r.Context(), wh, headers, string(body))
+	requestID := model.FormatWebhookRequestID(wh, extractWebhookDeliveryID(r.Header))
+	mb, err := s.deps.Actor.DeliverWebhook(r.Context(), wh, headers, string(body), requestID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
-		"accepted": true,
-		"event_id": evID,
+		"accepted":     true,
+		"event_id":     mb.ID,
+		"deduplicated": mb.Deduplicated,
 	})
+}
+
+// extractWebhookDeliveryID extracts a bounded delivery / idempotency identifier
+// from inbound HTTP headers following model.WebhookDeliveryHeaders priority.
+func extractWebhookDeliveryID(h http.Header) string {
+	if len(h) == 0 {
+		return ""
+	}
+	for _, candidate := range model.WebhookDeliveryHeaders {
+		for _, raw := range h.Values(candidate) {
+			if id := model.BoundWebhookDeliveryID(raw); id != "" {
+				return id
+			}
+		}
+		bestKey := ""
+		bestVal := ""
+		for k, vals := range h {
+			if !strings.EqualFold(k, candidate) {
+				continue
+			}
+			for _, raw := range vals {
+				if id := model.BoundWebhookDeliveryID(raw); id != "" {
+					if bestKey == "" || k < bestKey {
+						bestKey = k
+						bestVal = id
+					}
+					break
+				}
+			}
+		}
+		if bestVal != "" {
+			return bestVal
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {

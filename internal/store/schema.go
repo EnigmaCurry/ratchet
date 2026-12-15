@@ -189,6 +189,7 @@ var schemaStatements = []string{
 		bot_id        TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
 		pod_id        TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
 		sender_pod_id TEXT REFERENCES pods(id) ON DELETE SET NULL,
+		request_id    TEXT NOT NULL DEFAULT '',
 		event_type    TEXT NOT NULL DEFAULT '',
 		payload_json  TEXT NOT NULL DEFAULT '{}',
 		chain_id      TEXT NOT NULL DEFAULT '',
@@ -297,6 +298,8 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_auth_bootstrap_expires ON auth_bootstrap_tokens(expires_at);`,
 
 	`CREATE INDEX IF NOT EXISTS idx_messages_bot_seq ON messages(bot_id, seq);`,
+	// idx_mailbox_bot_request_id is created in migrate() right after ALTER TABLE
+	// mailbox_events ADD COLUMN request_id so existing DBs upgrade cleanly.
 	`CREATE INDEX IF NOT EXISTS idx_mailbox_status ON mailbox_events(bot_id, status);`,
 	`CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);`,
 	`CREATE INDEX IF NOT EXISTS idx_webhooks_pod ON webhooks(pod_id);`,

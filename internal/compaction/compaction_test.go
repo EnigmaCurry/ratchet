@@ -506,6 +506,9 @@ func (f *fakeStore) DrainPendingMailbox(ctx context.Context, botID string) ([]mo
 	return nil, nil
 }
 func (f *fakeStore) UpdateMailboxStatus(ctx context.Context, id, status string) error { return nil }
+func (f *fakeStore) DeleteAdmittingMailboxEvent(ctx context.Context, id string) error {
+	return nil
+}
 func (f *fakeStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
 	return nil, nil
 }
