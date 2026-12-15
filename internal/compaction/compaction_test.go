@@ -184,6 +184,151 @@ func TestBuildPromptMessagesToolToUserJinjaGuard(t *testing.T) {
 	}
 }
 
+func TestBuildPromptMessagesRestartRecoverySystemNotice(t *testing.T) {
+	c := NewCompactor(nil, nil, 75, 35, 32768)
+
+	// Case 1: synthetic interrupted tool result followed by user-role system_notice.
+	recent := []model.Message{
+		{Seq: 1, Role: "user", EventType: model.EventUserMessage, Content: "build project"},
+		{Seq: 2, Role: "assistant", EventType: model.EventAssistant, ToolCalls: []model.ToolCall{
+			{ID: "tc_crash", Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"make"}`}},
+		}},
+		{Seq: 3, Role: "tool", EventType: model.EventToolResult, ToolCallID: "tc_crash", Content: "error: tool call interrupted by Ratchet daemon restart; it was NOT automatically re-run."},
+		{Seq: 4, Role: "user", EventType: model.EventSystemNotice, Sender: "ratchet", Content: `<event type="system_notice" from="ratchet">[System notice: Your previous turn was interrupted by a Ratchet daemon restart.]</event>`},
+	}
+	msgs := c.BuildPromptMessages("SYSTEM", nil, recent)
+	if len(msgs) != 6 {
+		t.Fatalf("len = %d, want 6: %+v", len(msgs), msgs)
+	}
+	if msgs[3].Role != "tool" || !strings.Contains(msgs[3].Content, "[tool_call_id: tc_crash]") {
+		t.Fatalf("expected annotated interrupted tool result at index 3, got %+v", msgs[3])
+	}
+	if msgs[4].Role != "assistant" || msgs[4].Content != "Turn interrupted; reading system recovery notice." {
+		t.Fatalf("expected recovery assistant bridge at index 4, got %+v", msgs[4])
+	}
+	if msgs[5].Role != "user" || !strings.Contains(msgs[5].Content, "interrupted by a Ratchet daemon restart") {
+		t.Fatalf("expected recovery system_notice user message at index 5, got %+v", msgs[5])
+	}
+
+	// Case 2: mid-LLM interruption (user message followed directly by user-role system_notice) merges cleanly.
+	midLLM := []model.Message{
+		{Seq: 1, Role: "user", EventType: model.EventUserMessage, Content: "hello bot"},
+		{Seq: 2, Role: "user", EventType: model.EventSystemNotice, Sender: "ratchet", Content: "[System notice: Your previous turn was interrupted.]"},
+	}
+	merged := c.BuildPromptMessages("SYSTEM", nil, midLLM)
+	if len(merged) != 2 || merged[1].Role != "user" {
+		t.Fatalf("expected merged user message, got %+v", merged)
+	}
+	if !strings.Contains(merged[1].Content, "hello bot") || !strings.Contains(merged[1].Content, "Your previous turn was interrupted") {
+		t.Fatalf("merged content missing original prompt or recovery notice: %q", merged[1].Content)
+	}
+}
+
+func TestBuildPromptMessagesRelocatesInterleavedUserBeforeToolResult(t *testing.T) {
+	c := NewCompactor(nil, nil, 75, 35, 32768)
+
+	// Turn 1 also used sequential ID "call_0" so we verify Turn 2's tool result
+	// is paired only with Turn 2's assistant message.
+	recent := []model.Message{
+		{Seq: 1, Role: "user", EventType: model.EventUserMessage, Content: "turn 1"},
+		{Seq: 2, Role: "assistant", EventType: model.EventAssistant, ToolCalls: []model.ToolCall{
+			{ID: "call_0", Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"echo 1"}`}},
+		}},
+		{Seq: 3, Role: "tool", EventType: model.EventToolResult, ToolCallID: "call_0", Content: "1"},
+		{Seq: 4, Role: "assistant", EventType: model.EventAssistant, Content: "done 1"},
+
+		// Turn 2: call_0 completed, then an inbound user message was persisted at
+		// seq 8 while call_1 was running, then restart recovery synthesized call_1
+		// at seq 9 and appended system_notice at seq 10.
+		{Seq: 5, Role: "user", EventType: model.EventUserMessage, Content: "deploy prod"},
+		{Seq: 6, Role: "assistant", EventType: model.EventAssistant, ToolCalls: []model.ToolCall{
+			{ID: "call_0", Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"preflight"}`}},
+			{ID: "call_1", Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"deploy"}`}},
+		}},
+		{Seq: 7, Role: "tool", EventType: model.EventToolResult, ToolCallID: "call_0", Content: "preflight ok"},
+		{Seq: 8, Role: "user", EventType: model.EventUserMessage, Content: "how is the deploy going?"},
+		{Seq: 9, Role: "tool", EventType: model.EventToolResult, ToolCallID: "call_1", Content: "error: tool call interrupted by Ratchet daemon restart; it was NOT automatically re-run."},
+		{Seq: 10, Role: "user", EventType: model.EventSystemNotice, Sender: "ratchet", Content: "[System notice: Your previous turn was interrupted by a Ratchet daemon restart.]"},
+	}
+
+	msgs := c.BuildPromptMessages("SYSTEM", nil, recent)
+	// Expected layout:
+	// 0: system
+	// 1: user ("turn 1")
+	// 2: assistant (call_0)
+	// 3: tool (call_0 -> "1")
+	// 4: assistant ("done 1")
+	// 5: user ("deploy prod")
+	// 6: assistant (call_0, call_1)
+	// 7: tool (call_0 -> "preflight ok")
+	// 8: tool (call_1 -> "error: tool call interrupted...")
+	// 9: assistant ("Turn interrupted; reading system recovery notice.")
+	// 10: user ("how is the deploy going?\n\n[System notice: ...]")
+	if len(msgs) != 11 {
+		t.Fatalf("len = %d, want 11: %+v", len(msgs), msgs)
+	}
+	if msgs[3].Role != "tool" || msgs[3].Content != "1" {
+		t.Fatalf("turn 1 tool result corrupted: %+v", msgs[3])
+	}
+	if msgs[6].Role != "assistant" || len(msgs[6].ToolCalls) != 2 {
+		t.Fatalf("expected turn 2 assistant tool_calls at 6, got %+v", msgs[6])
+	}
+	if msgs[7].Role != "tool" || msgs[7].ToolCallID != "call_0" || msgs[7].Content != "preflight ok" {
+		t.Fatalf("expected call_0 tool result immediately at 7, got %+v", msgs[7])
+	}
+	if msgs[8].Role != "tool" || msgs[8].ToolCallID != "call_1" || !strings.Contains(msgs[8].Content, "[tool_call_id: call_1]") {
+		t.Fatalf("expected relocated call_1 interrupted tool result immediately at 8, got %+v", msgs[8])
+	}
+	if msgs[9].Role != "assistant" || msgs[9].Content != "Turn interrupted; reading system recovery notice." {
+		t.Fatalf("expected recovery assistant bridge at 9, got %+v", msgs[9])
+	}
+	if msgs[10].Role != "user" ||
+		!strings.Contains(msgs[10].Content, "how is the deploy going?") ||
+		!strings.Contains(msgs[10].Content, "Your previous turn was interrupted") {
+		t.Fatalf("expected merged interleaved user + recovery notice at 10, got %+v", msgs[10])
+	}
+}
+
+func TestChooseSplitNeverOrphansInterleavedToolResult(t *testing.T) {
+	c := NewCompactor(nil, nil, 75, 35, 32768)
+	msgs := []model.Message{
+		{Seq: 1, Role: "user", EventType: model.EventUserMessage, Content: strings.Repeat("u", 120)},
+		{Seq: 2, Role: "assistant", EventType: model.EventAssistant, Content: strings.Repeat("a", 80), ToolCalls: []model.ToolCall{
+			{ID: "tc_1", Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"make"}`}},
+		}},
+		{Seq: 3, Role: "user", EventType: model.EventUserMessage, Content: strings.Repeat("i", 80)}, // interleaved mid-tool user msg
+		{Seq: 4, Role: "tool", EventType: model.EventToolResult, ToolCallID: "tc_1", Content: "error: tool call interrupted by Ratchet daemon restart; " + strings.Repeat("t", 80)},
+		{Seq: 5, Role: "user", EventType: model.EventSystemNotice, Sender: "ratchet", Content: "[System notice: interrupted] " + strings.Repeat("n", 60)},
+		{Seq: 6, Role: "assistant", EventType: model.EventAssistant, Content: strings.Repeat("r", 80)},
+		{Seq: 7, Role: "user", EventType: model.EventUserMessage, Content: strings.Repeat("z", 80)},
+	}
+
+	groups := buildGroups(msgs, c.estimateMessage)
+	// Expected groups: [0..1), [1..4) covering assistant+interleaved_user+tool, [4..5), [5..6), [6..7).
+	if len(groups) != 5 || groups[1].start != 1 || groups[1].end != 4 {
+		t.Fatalf("expected indivisible group [1..4) for interleaved tool call, got %+v", groups)
+	}
+
+	for budget := 0; budget <= 600; budget += 5 {
+		split := chooseSplit(msgs, budget, c.estimateMessage)
+		if split == 1 || split == 2 || split == 3 {
+			t.Fatalf("budget=%d chose split=%d inside assistant..tool group [1..4), which would orphan seq 4 tool result", budget, split)
+		}
+		if split > 0 && split < len(msgs) {
+			cp := &model.Checkpoint{ID: "cp-test", CoveredThroughSeq: msgs[split-1].Seq, SummaryMarkdown: "summary"}
+			built := c.BuildPromptMessages("SYSTEM", cp, msgs)
+			if len(built) < 3 || built[2].Role != "user" {
+				t.Fatalf("budget=%d split=%d produced non-user first message after checkpoint: %+v", budget, split, built)
+			}
+			for idx, cm := range built {
+				if cm.Role == "tool" && (idx == 0 || (built[idx-1].Role != "assistant" && built[idx-1].Role != "tool")) {
+					t.Fatalf("budget=%d split=%d produced orphaned tool message at %d: %+v", budget, split, idx, built)
+				}
+			}
+		}
+	}
+}
+
 func TestBuildPromptMessagesAnnotatesBotMessages(t *testing.T) {
 	c := NewCompactor(nil, nil, 75, 35, 32768)
 	recent := []model.Message{
@@ -506,6 +651,9 @@ func (f *fakeStore) DrainPendingMailbox(ctx context.Context, botID string) ([]mo
 	return nil, nil
 }
 func (f *fakeStore) UpdateMailboxStatus(ctx context.Context, id, status string) error { return nil }
+func (f *fakeStore) DeleteAdmittingMailboxEvent(ctx context.Context, id string) error {
+	return nil
+}
 func (f *fakeStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
 	return nil, nil
 }
@@ -513,6 +661,12 @@ func (f *fakeStore) ResumePausedMailbox(ctx context.Context, botID string) (int,
 	return 0, nil
 }
 func (f *fakeStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListProcessingMailboxEvents(ctx context.Context) ([]model.MailboxEvent, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListProcessingMailboxEventsByPod(ctx context.Context, podID string) ([]model.MailboxEvent, error) {
 	return nil, nil
 }
 func (f *fakeStore) CreateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {

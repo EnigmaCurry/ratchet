@@ -667,14 +667,10 @@ func (s *Server) handleSSHUnlockFinish(w http.ResponseWriter, r *http.Request) {
 		_, _ = sm.EnsurePodRunning(r.Context(), pod)
 	}
 
+	s.onPodUnlocked(r.Context(), pod.ID)
 	st := s.podVMStatus(r.Context(), pod)
 	if s.deps.Hub != nil {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: st})
-	}
-	if waker, ok := s.deps.Actor.(interface {
-		WakePendingForPod(context.Context, string)
-	}); ok {
-		waker.WakePendingForPod(r.Context(), pod.ID)
 	}
 	writeJSON(w, http.StatusOK, model.SSHUnlockFinishResponse{
 		Unlocked:  true,

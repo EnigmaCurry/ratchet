@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // DefaultAutoLockSeconds is the default FIDO authentication auto-lockout
@@ -288,6 +289,7 @@ func FormatBotMessagePrompt(sender, senderPodSlug string, crossPod bool, rawCont
 
 // Mailbox event statuses.
 const (
+	MailboxAdmitting      = "admitting"
 	MailboxPending        = "pending"
 	MailboxProcessing     = "processing"
 	MailboxPausedHopLimit = "paused_hop_limit"
@@ -504,17 +506,106 @@ type Checkpoint struct {
 }
 
 // MailboxEvent is a durable queued wakeup for a bot.
+// Deduplicated is a transient admission flag set by EnqueueMailbox when an
+// existing (bot_id, request_id) row was returned instead of inserting a new row.
 type MailboxEvent struct {
-	ID          string          `json:"id"`
-	BotID       string          `json:"bot_id"`
-	PodID       string          `json:"pod_id"`
-	SenderPodID string          `json:"sender_pod_id,omitempty"`
-	EventType   string          `json:"event_type"`
-	Payload     json.RawMessage `json:"payload"`
-	ChainID     string          `json:"chain_id"`
-	HopCount    int             `json:"hop_count"`
-	Status      string          `json:"status"`
-	CreatedAt   time.Time       `json:"created_at"`
+	ID           string          `json:"id"`
+	BotID        string          `json:"bot_id"`
+	PodID        string          `json:"pod_id"`
+	SenderPodID  string          `json:"sender_pod_id,omitempty"`
+	RequestID    string          `json:"request_id,omitempty"`
+	EventType    string          `json:"event_type"`
+	Payload      json.RawMessage `json:"payload"`
+	ChainID      string          `json:"chain_id"`
+	HopCount     int             `json:"hop_count"`
+	Status       string          `json:"status"`
+	CreatedAt    time.Time       `json:"created_at"`
+	Deduplicated bool            `json:"-"`
+}
+
+// MaxWebhookDeliveryIDLen bounds extracted webhook delivery IDs before
+// namespacing into MailboxEvent.RequestID.
+const MaxWebhookDeliveryIDLen = 256
+
+// WebhookDeliveryHeaders lists the standard webhook delivery / idempotency
+// headers in strict priority order.
+var WebhookDeliveryHeaders = []string{
+	"X-GitHub-Delivery",
+	"X-Forgejo-Delivery",
+	"X-Gitea-Delivery",
+	"X-Gitlab-Event-UUID",
+	"X-Webhook-Delivery",
+	"Idempotency-Key",
+}
+
+// BoundWebhookDeliveryID trims a raw webhook delivery header value and bounds
+// it to MaxWebhookDeliveryIDLen bytes on a UTF-8 rune boundary.
+func BoundWebhookDeliveryID(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	if len(v) > MaxWebhookDeliveryIDLen {
+		cut := MaxWebhookDeliveryIDLen
+		for cut > 0 && !utf8.RuneStart(v[cut]) {
+			cut--
+		}
+		if cut == 0 {
+			cut = MaxWebhookDeliveryIDLen
+		}
+		v = strings.TrimSpace(v[:cut])
+	}
+	return v
+}
+
+// ExtractWebhookDeliveryIDFromMap extracts the highest-priority non-empty
+// delivery ID from a header map using case-insensitive header matching.
+func ExtractWebhookDeliveryIDFromMap(headers map[string]string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	for _, candidate := range WebhookDeliveryHeaders {
+		if raw, ok := headers[candidate]; ok {
+			if id := BoundWebhookDeliveryID(raw); id != "" {
+				return id
+			}
+		}
+		bestKey := ""
+		bestVal := ""
+		for k, raw := range headers {
+			if !strings.EqualFold(k, candidate) {
+				continue
+			}
+			if id := BoundWebhookDeliveryID(raw); id != "" {
+				if bestKey == "" || k < bestKey {
+					bestKey = k
+					bestVal = id
+				}
+			}
+		}
+		if bestVal != "" {
+			return bestVal
+		}
+	}
+	return ""
+}
+
+// FormatWebhookRequestID namespaces a bounded webhook delivery ID under the
+// webhook's ID (falling back to Slug when ID is unset) so distinct webhooks
+// targeting the same bot cannot collide on identical header values.
+func FormatWebhookRequestID(wh Webhook, deliveryID string) string {
+	id := BoundWebhookDeliveryID(deliveryID)
+	if id == "" {
+		return ""
+	}
+	scope := strings.TrimSpace(wh.ID)
+	if scope == "" {
+		scope = strings.TrimSpace(wh.Slug)
+	}
+	if scope == "" {
+		return "webhook:" + id
+	}
+	return "webhook:" + scope + ":" + id
 }
 
 // Webhook defines an inbound HTTP trigger mapped to a target bot in a Pod.
@@ -1158,9 +1249,12 @@ type Store interface {
 	ClaimNextMailbox(ctx context.Context, botID string) (*MailboxEvent, error)
 	DrainPendingMailbox(ctx context.Context, botID string) ([]MailboxEvent, error)
 	UpdateMailboxStatus(ctx context.Context, id, status string) error
+	DeleteAdmittingMailboxEvent(ctx context.Context, id string) error
 	ListPausedMailbox(ctx context.Context, botID string) ([]MailboxEvent, error)
 	ResumePausedMailbox(ctx context.Context, botID string) (int, error)
 	ListBotsWithPendingMailbox(ctx context.Context) ([]string, error)
+	ListProcessingMailboxEvents(ctx context.Context) ([]MailboxEvent, error)
+	ListProcessingMailboxEventsByPod(ctx context.Context, podID string) ([]MailboxEvent, error)
 
 	// Webhooks
 	CreateWebhook(ctx context.Context, wh Webhook) (Webhook, error)

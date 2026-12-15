@@ -3489,3 +3489,614 @@ func TestEncryptedPodToolErrorResolutionAADLockedAndMigration(t *testing.T) {
 		t.Fatalf("decrypted legacy row after migrate = %+v", afterMigrate[1])
 	}
 }
+
+func TestListProcessingMailboxEventsAndEncryptedLockedHandling(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	vt := vault.New()
+	s.SetKeyring(vt)
+
+	// 1. Plaintext Pod + bot.
+	plainPod := mustCreatePod(t, s, "plain-rec")
+	plainBot := mustCreateBot(t, s, plainPod.ID, "coder")
+
+	// 2. Encrypted Pod + bot (unlocked initially so we can enqueue & claim).
+	dek := make([]byte, 32)
+	for i := range dek {
+		dek[i] = byte(0x50 + i)
+	}
+	encPod, err := s.CreatePod(ctx, model.Pod{
+		ID:              "pod-enc-proc",
+		Slug:            "enc-rec",
+		DisplayName:     "Encrypted Recovery",
+		Encrypted:       true,
+		AutoLockSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatalf("CreatePod encrypted: %v", err)
+	}
+	vt.UnlockPodWithDEK(encPod, dek)
+	encBot := mustCreateBot(t, s, encPod.ID, "secbot")
+
+	base := time.Now().UTC().Add(-10 * time.Minute)
+	// Enqueue processing, pending, and admitting events on plainBot.
+	if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		ID:        "mb-plain-proc",
+		BotID:     plainBot.ID,
+		PodID:     plainPod.ID,
+		RequestID: "webhook:wh-plain:req-1",
+		EventType: model.EventUserMessage,
+		Payload:   json.RawMessage(`{"content":"plain-secret-1","already_appended":true}`),
+		ChainID:   "chain-plain",
+		HopCount:  1,
+		CreatedAt: base.Add(1 * time.Minute),
+	}); err != nil {
+		t.Fatalf("enqueue plain 1: %v", err)
+	}
+	if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		ID:        "mb-plain-pending",
+		BotID:     plainBot.ID,
+		PodID:     plainPod.ID,
+		EventType: model.EventUserMessage,
+		Payload:   json.RawMessage(`{"content":"plain-pending"}`),
+		CreatedAt: base.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("enqueue plain 2: %v", err)
+	}
+	if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		ID:        "mb-plain-admitting",
+		BotID:     plainBot.ID,
+		PodID:     plainPod.ID,
+		RequestID: "webhook:wh-plain:admitting-1",
+		EventType: model.EventWebhook,
+		Payload:   json.RawMessage(`{"content":"plain-admitting"}`),
+		Status:    model.MailboxAdmitting,
+		CreatedAt: base.Add(30 * time.Second),
+	}); err != nil {
+		t.Fatalf("enqueue plain admitting: %v", err)
+	}
+	claimedPlain, err := s.ClaimNextMailbox(ctx, plainBot.ID)
+	if err != nil || claimedPlain == nil || claimedPlain.ID != "mb-plain-proc" {
+		t.Fatalf("ClaimNextMailbox plain = %+v, %v", claimedPlain, err)
+	}
+
+	// Enqueue two events on encBot: first claimed -> processing, second marked done.
+	if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		ID:        "mb-enc-proc",
+		BotID:     encBot.ID,
+		PodID:     encPod.ID,
+		RequestID: "enc-req-proc-1",
+		EventType: model.EventBotMessage,
+		Payload:   json.RawMessage(`{"content":"top-secret-encrypted-payload","already_appended":false}`),
+		ChainID:   "chain-enc",
+		HopCount:  2,
+		CreatedAt: base.Add(3 * time.Minute),
+	}); err != nil {
+		t.Fatalf("enqueue enc 1: %v", err)
+	}
+	if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		ID:        "mb-enc-done",
+		BotID:     encBot.ID,
+		PodID:     encPod.ID,
+		EventType: model.EventUserMessage,
+		Payload:   json.RawMessage(`{"content":"already-done"}`),
+		Status:    model.MailboxDone,
+		CreatedAt: base.Add(4 * time.Minute),
+	}); err != nil {
+		t.Fatalf("enqueue enc 2: %v", err)
+	}
+	claimedEnc, err := s.ClaimNextMailbox(ctx, encBot.ID)
+	if err != nil || claimedEnc == nil || claimedEnc.ID != "mb-enc-proc" {
+		t.Fatalf("ClaimNextMailbox enc = %+v, %v", claimedEnc, err)
+	}
+
+	// While unlocked: ListProcessingMailboxEvents returns ONLY the processing rows
+	// (never admitting, pending, or done) in FIFO order with RequestID + decrypted payloads.
+	allUnlocked, err := s.ListProcessingMailboxEvents(ctx)
+	if err != nil {
+		t.Fatalf("ListProcessingMailboxEvents unlocked: %v", err)
+	}
+	if len(allUnlocked) != 2 || allUnlocked[0].ID != "mb-plain-proc" || allUnlocked[1].ID != "mb-enc-proc" {
+		t.Fatalf("unexpected unlocked processing events: %+v", allUnlocked)
+	}
+	if allUnlocked[0].RequestID != "webhook:wh-plain:req-1" || allUnlocked[1].RequestID != "enc-req-proc-1" {
+		t.Fatalf("expected RequestID scanned on processing events, got %q and %q", allUnlocked[0].RequestID, allUnlocked[1].RequestID)
+	}
+	if !strings.Contains(string(allUnlocked[1].Payload), "top-secret-encrypted-payload") {
+		t.Fatalf("expected decrypted payload when unlocked, got %s", allUnlocked[1].Payload)
+	}
+
+	byPlain, err := s.ListProcessingMailboxEventsByPod(ctx, plainPod.ID)
+	if err != nil || len(byPlain) != 1 || byPlain[0].ID != "mb-plain-proc" || byPlain[0].RequestID != "webhook:wh-plain:req-1" {
+		t.Fatalf("ListProcessingMailboxEventsByPod plain = %+v, %v", byPlain, err)
+	}
+
+	// Lock the encrypted Pod: neither global startup listing nor per-pod listing
+	// may error or leak ciphertext.
+	vt.LockPod(encPod.ID)
+	allWhileLocked, err := s.ListProcessingMailboxEvents(ctx)
+	if err != nil {
+		t.Fatalf("ListProcessingMailboxEvents while encrypted pod locked must not fail: %v", err)
+	}
+	if len(allWhileLocked) != 2 {
+		t.Fatalf("expected 2 processing events while locked, got %d: %+v", len(allWhileLocked), allWhileLocked)
+	}
+	if !strings.Contains(string(allWhileLocked[0].Payload), "plain-secret-1") {
+		t.Fatalf("plain pod payload lost while other pod locked: %s", allWhileLocked[0].Payload)
+	}
+	if string(allWhileLocked[1].Payload) != "{}" || strings.Contains(string(allWhileLocked[1].Payload), "enc:v1:") || strings.Contains(string(allWhileLocked[1].Payload), "top-secret") {
+		t.Fatalf("locked encrypted pod payload must fail closed to {}, got %s", allWhileLocked[1].Payload)
+	}
+	if allWhileLocked[1].BotID != encBot.ID || allWhileLocked[1].PodID != encPod.ID || allWhileLocked[1].RequestID != "enc-req-proc-1" || allWhileLocked[1].ChainID != "chain-enc" || allWhileLocked[1].HopCount != 2 {
+		t.Fatalf("locked encrypted pod metadata should stay intact: %+v", allWhileLocked[1])
+	}
+
+	byEncLocked, err := s.ListProcessingMailboxEventsByPod(ctx, encPod.ID)
+	if err != nil || len(byEncLocked) != 1 || string(byEncLocked[0].Payload) != "{}" || byEncLocked[0].RequestID != "enc-req-proc-1" {
+		t.Fatalf("ListProcessingMailboxEventsByPod locked = %+v, %v", byEncLocked, err)
+	}
+
+	// Unlock again: ListProcessingMailboxEventsByPod decrypts the payload cleanly.
+	vt.UnlockPodWithDEK(encPod, dek)
+	byEncUnlocked, err := s.ListProcessingMailboxEventsByPod(ctx, encPod.ID)
+	if err != nil || len(byEncUnlocked) != 1 || !strings.Contains(string(byEncUnlocked[0].Payload), "top-secret-encrypted-payload") || byEncUnlocked[0].RequestID != "enc-req-proc-1" {
+		t.Fatalf("ListProcessingMailboxEventsByPod unlocked = %+v, %v", byEncUnlocked, err)
+	}
+}
+
+func TestMigrateLegacyMailboxAddsRequestIDAndPartialUniqueIndex(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy-mailbox.db")
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE pods (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', sandbox_image TEXT NOT NULL DEFAULT '', env_json TEXT NOT NULL DEFAULT '{}', disabled_skills_json TEXT NOT NULL DEFAULT '[]', privileged INTEGER NOT NULL DEFAULT 0, allow_privileged_messages INTEGER NOT NULL DEFAULT 0, allowed_privileged_pods_json TEXT NOT NULL DEFAULT '[]', idle_reap_seconds INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0);`,
+		`CREATE TABLE bots (id TEXT PRIMARY KEY, pod_id TEXT NOT NULL, name TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', system_prompt TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', reasoning_effort TEXT NOT NULL DEFAULT '', temperature REAL NOT NULL DEFAULT 0, context_window INTEGER NOT NULL DEFAULT 0, default_cwd TEXT NOT NULL DEFAULT '', env_json TEXT NOT NULL DEFAULT '{}', disabled_skills_json TEXT NOT NULL DEFAULT '[]', active_checkpoint_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'sleeping', created_at INTEGER NOT NULL DEFAULT 0, UNIQUE(pod_id, name));`,
+		`CREATE TABLE mailbox_events (
+			id            TEXT PRIMARY KEY,
+			bot_id        TEXT NOT NULL,
+			pod_id        TEXT NOT NULL,
+			sender_pod_id TEXT,
+			event_type    TEXT NOT NULL DEFAULT '',
+			payload_json  TEXT NOT NULL DEFAULT '{}',
+			chain_id      TEXT NOT NULL DEFAULT '',
+			hop_count     INTEGER NOT NULL DEFAULT 0,
+			status        TEXT NOT NULL DEFAULT 'pending',
+			created_at    INTEGER NOT NULL DEFAULT 0
+		);`,
+		`INSERT INTO pods (id, slug, created_at) VALUES ('pod-leg', 'legacy', 1);`,
+		`INSERT INTO bots (id, pod_id, name, created_at) VALUES ('bot-leg', 'pod-leg', 'ops', 1);`,
+		// Multiple legacy rows for the same bot with no request_id column must migrate
+		// to request_id = '' without tripping the partial unique index.
+		`INSERT INTO mailbox_events (id, bot_id, pod_id, event_type, payload_json, status, created_at) VALUES ('ev-1', 'bot-leg', 'pod-leg', 'webhook_event', '{"n":1}', 'done', 1);`,
+		`INSERT INTO mailbox_events (id, bot_id, pod_id, event_type, payload_json, status, created_at) VALUES ('ev-2', 'bot-leg', 'pod-leg', 'webhook_event', '{"n":2}', 'pending', 2);`,
+	} {
+		if _, err := raw.Exec(stmt); err != nil {
+			raw.Close()
+			t.Fatalf("seed legacy mailbox schema: %v", err)
+		}
+	}
+	raw.Close()
+
+	s1, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open 1 legacy mailbox db: %v", err)
+	}
+	s1.Close()
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open 2 legacy mailbox db: %v", err)
+	}
+	defer s.Close()
+
+	var idxSQL string
+	if err := s.db.QueryRow(
+		`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_mailbox_bot_request_id'`,
+	).Scan(&idxSQL); err != nil {
+		t.Fatalf("idx_mailbox_bot_request_id missing after migrate: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(idxSQL), "unique") || !strings.Contains(idxSQL, "WHERE request_id != ''") {
+		t.Fatalf("unexpected idx_mailbox_bot_request_id definition: %s", idxSQL)
+	}
+
+	ctx := context.Background()
+	claimed, err := s.ClaimNextMailbox(ctx, "bot-leg")
+	if err != nil || claimed == nil || claimed.ID != "ev-2" || claimed.RequestID != "" {
+		t.Fatalf("ClaimNextMailbox legacy row = %+v, %v", claimed, err)
+	}
+
+	first, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     "bot-leg",
+		PodID:     "pod-leg",
+		RequestID: "webhook:wh-1:deliv-1",
+		EventType: model.EventWebhook,
+		Payload:   json.RawMessage(`{"migrated":true}`),
+	})
+	if err != nil {
+		t.Fatalf("EnqueueMailbox first after migrate: %v", err)
+	}
+	if first.Deduplicated || first.RequestID != "webhook:wh-1:deliv-1" {
+		t.Fatalf("unexpected first event: %+v", first)
+	}
+	dup, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     "bot-leg",
+		PodID:     "pod-leg",
+		RequestID: "webhook:wh-1:deliv-1",
+		EventType: model.EventWebhook,
+		Payload:   json.RawMessage(`{"migrated":"duplicate"}`),
+	})
+	if err != nil {
+		t.Fatalf("EnqueueMailbox duplicate after migrate: %v", err)
+	}
+	if !dup.Deduplicated || dup.ID != first.ID || string(dup.Payload) != `{"migrated":true}` {
+		t.Fatalf("unexpected duplicate event: %+v (want ID=%s)", dup, first.ID)
+	}
+}
+
+func TestMailboxIdempotentRequestIDAndConcurrency(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "idempotent")
+	botA := mustCreateBot(t, s, pod.ID, "alpha")
+	botB := mustCreateBot(t, s, pod.ID, "beta")
+
+	countForBot := func(botID string) int {
+		t.Helper()
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM mailbox_events WHERE bot_id = ?`, botID).Scan(&n); err != nil {
+			t.Fatalf("count mailbox_events: %v", err)
+		}
+		return n
+	}
+
+	// 1. Duplicate (bot_id, request_id) returns the existing event (even after status transitions).
+	ev1, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     botA.ID,
+		PodID:     pod.ID,
+		RequestID: "webhook:wh-1:deliv-abc",
+		EventType: model.EventWebhook,
+		Payload:   json.RawMessage(`{"seq":1}`),
+		ChainID:   "chain-orig",
+	})
+	if err != nil {
+		t.Fatalf("enqueue ev1: %v", err)
+	}
+	if ev1.Deduplicated || ev1.ID == "" || ev1.RequestID != "webhook:wh-1:deliv-abc" {
+		t.Fatalf("unexpected ev1: %+v", ev1)
+	}
+
+	ev1Dup, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     botA.ID,
+		PodID:     pod.ID,
+		RequestID: "  webhook:wh-1:deliv-abc  ",
+		EventType: model.EventWebhook,
+		Payload:   json.RawMessage(`{"seq":2}`),
+		ChainID:   "chain-retry",
+	})
+	if err != nil {
+		t.Fatalf("enqueue ev1Dup: %v", err)
+	}
+	if !ev1Dup.Deduplicated || ev1Dup.ID != ev1.ID || ev1Dup.ChainID != "chain-orig" || string(ev1Dup.Payload) != `{"seq":1}` {
+		t.Fatalf("ev1Dup = %+v, want existing ev1 (%+v)", ev1Dup, ev1)
+	}
+	if got := countForBot(botA.ID); got != 1 {
+		t.Fatalf("botA row count = %d, want 1", got)
+	}
+
+	// Claim and complete ev1; verify ClaimNextMailbox scanned RequestID and post-done retry still deduplicates.
+	claimed, err := s.ClaimNextMailbox(ctx, botA.ID)
+	if err != nil || claimed == nil || claimed.RequestID != "webhook:wh-1:deliv-abc" {
+		t.Fatalf("ClaimNextMailbox = %+v, %v", claimed, err)
+	}
+	if err := s.UpdateMailboxStatus(ctx, ev1.ID, model.MailboxDone); err != nil {
+		t.Fatalf("UpdateMailboxStatus done: %v", err)
+	}
+	ev1AfterDone, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		ID:        ev1.ID, // even replaying the identical ID + RequestID returns existing cleanly
+		BotID:     botA.ID,
+		PodID:     pod.ID,
+		RequestID: "webhook:wh-1:deliv-abc",
+		EventType: model.EventWebhook,
+		Payload:   json.RawMessage(`{"seq":3}`),
+	})
+	if err != nil {
+		t.Fatalf("enqueue after done: %v", err)
+	}
+	if !ev1AfterDone.Deduplicated || ev1AfterDone.ID != ev1.ID || ev1AfterDone.Status != model.MailboxDone {
+		t.Fatalf("ev1AfterDone = %+v", ev1AfterDone)
+	}
+	if got := countForBot(botA.ID); got != 1 {
+		t.Fatalf("botA row count after done retry = %d, want 1", got)
+	}
+
+	// 2. Same request_id on a DIFFERENT bot inserts a distinct row.
+	evOtherBot, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     botB.ID,
+		PodID:     pod.ID,
+		RequestID: "webhook:wh-1:deliv-abc",
+		EventType: model.EventWebhook,
+		Payload:   json.RawMessage(`{"bot":"beta"}`),
+	})
+	if err != nil {
+		t.Fatalf("enqueue botB same request_id: %v", err)
+	}
+	if evOtherBot.Deduplicated || evOtherBot.ID == ev1.ID {
+		t.Fatalf("expected distinct row for botB, got %+v (botA=%s)", evOtherBot, ev1.ID)
+	}
+	drainedB, err := s.DrainPendingMailbox(ctx, botB.ID)
+	if err != nil || len(drainedB) != 1 || drainedB[0].RequestID != "webhook:wh-1:deliv-abc" {
+		t.Fatalf("DrainPendingMailbox botB = %+v, %v", drainedB, err)
+	}
+
+	// 3. Empty (or whitespace-only) request_id allows unlimited events for the same bot.
+	for i := 0; i < 5; i++ {
+		reqID := ""
+		if i%2 == 1 {
+			reqID = "   "
+		}
+		evEmpty, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+			BotID:     botA.ID,
+			PodID:     pod.ID,
+			RequestID: reqID,
+			EventType: model.EventUserMessage,
+			Payload:   json.RawMessage(fmt.Sprintf(`{"empty":%d}`, i)),
+		})
+		if err != nil {
+			t.Fatalf("enqueue empty request_id %d: %v", i, err)
+		}
+		if evEmpty.Deduplicated || evEmpty.RequestID != "" {
+			t.Fatalf("unexpected empty request_id event %d: %+v", i, evEmpty)
+		}
+	}
+	if got := countForBot(botA.ID); got != 1+5 {
+		t.Fatalf("botA row count after 5 empty-request_id events = %d, want 6", got)
+	}
+	_, _ = s.DrainPendingMailbox(ctx, botA.ID)
+
+	// 4. ListPausedMailbox also scans RequestID cleanly.
+	pausedEv, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     botA.ID,
+		PodID:     pod.ID,
+		RequestID: "paused-req-1",
+		EventType: model.EventBotMessage,
+		Status:    model.MailboxPausedHopLimit,
+		HopCount:  12,
+	})
+	if err != nil || pausedEv.Deduplicated {
+		t.Fatalf("enqueue paused: %+v, %v", pausedEv, err)
+	}
+	pausedList, err := s.ListPausedMailbox(ctx, botA.ID)
+	if err != nil || len(pausedList) != 1 || pausedList[0].RequestID != "paused-req-1" {
+		t.Fatalf("ListPausedMailbox = %+v, %v", pausedList, err)
+	}
+
+	// 5. Encrypted Pod deduplication returns decrypted plaintext payload with Deduplicated=true.
+	vt := vault.New()
+	s.SetKeyring(vt)
+	encPod, err := s.CreatePod(ctx, model.Pod{Slug: "enc-dedup", Encrypted: true, AutoLockSeconds: 3600})
+	if err != nil {
+		t.Fatalf("CreatePod enc: %v", err)
+	}
+	dek := make([]byte, 32)
+	for i := range dek {
+		dek[i] = byte(i + 7)
+	}
+	vt.UnlockPodWithDEK(encPod, dek)
+	encBot := mustCreateBot(t, s, encPod.ID, "vaultbot")
+	encFirst, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     encBot.ID,
+		PodID:     encPod.ID,
+		RequestID: "enc-req-1",
+		EventType: model.EventTimer,
+		Payload:   json.RawMessage(`{"secret":"top-secret-payload"}`),
+	})
+	if err != nil || encFirst.Deduplicated {
+		t.Fatalf("encFirst = %+v, %v", encFirst, err)
+	}
+	encDup, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     encBot.ID,
+		PodID:     encPod.ID,
+		RequestID: "enc-req-1",
+		EventType: model.EventTimer,
+		Payload:   json.RawMessage(`{"secret":"other"}`),
+	})
+	if err != nil {
+		t.Fatalf("encDup err: %v", err)
+	}
+	if !encDup.Deduplicated || encDup.ID != encFirst.ID || string(encDup.Payload) != `{"secret":"top-secret-payload"}` {
+		t.Fatalf("encDup = %+v", encDup)
+	}
+	if got := countForBot(encBot.ID); got != 1 {
+		t.Fatalf("encBot row count = %d, want 1", got)
+	}
+
+	// 6. Concurrent goroutines calling EnqueueMailbox with the same (bot_id, request_id)
+	// produce exactly 1 row and zero errors under -race.
+	botRace := mustCreateBot(t, s, pod.ID, "racer")
+	const workers = 32
+	start := make(chan struct{})
+	results := make([]model.MailboxEvent, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			<-start
+			results[i], errs[i] = s.EnqueueMailbox(ctx, model.MailboxEvent{
+				BotID:     botRace.ID,
+				PodID:     pod.ID,
+				RequestID: "webhook:wh-race:deliv-concurrent-1",
+				EventType: model.EventWebhook,
+				Payload:   json.RawMessage(fmt.Sprintf(`{"worker":%d}`, i)),
+			})
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	insertedCount := 0
+	dedupCount := 0
+	winnerID := ""
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d EnqueueMailbox error: %v", i, errs[i])
+		}
+		if results[i].ID == "" {
+			t.Fatalf("worker %d returned empty ID", i)
+		}
+		if winnerID == "" {
+			winnerID = results[i].ID
+		} else if results[i].ID != winnerID {
+			t.Fatalf("worker %d returned ID %q, want %q", i, results[i].ID, winnerID)
+		}
+		if results[i].Deduplicated {
+			dedupCount++
+		} else {
+			insertedCount++
+		}
+	}
+	if insertedCount != 1 || dedupCount != workers-1 {
+		t.Fatalf("concurrent admission counts: inserted=%d deduplicated=%d (want 1 and %d)", insertedCount, dedupCount, workers-1)
+	}
+	if got := countForBot(botRace.ID); got != 1 {
+		t.Fatalf("botRace row count = %d, want 1", got)
+	}
+}
+
+func TestOpenCleansAdmittingMailboxRowsAndDeleteAdmittingHelper(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "admitting-cleanup.db")
+	ctx := context.Background()
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	pod := mustCreatePod(t, s, "admit-pod")
+	bot := mustCreateBot(t, s, pod.ID, "worker")
+
+	// 1. DeleteAdmittingMailboxEvent deletes ONLY status='admitting' rows and never
+	// deletes pending, processing, paused_hop_limit, or done rows.
+	admit1, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		RequestID: "req-rollback-1",
+		EventType: model.EventWebhook,
+		Status:    model.MailboxAdmitting,
+		Payload:   json.RawMessage(`{"attempt":1}`),
+	})
+	if err != nil || admit1.Deduplicated {
+		t.Fatalf("enqueue admit1: %+v, %v", admit1, err)
+	}
+	if err := s.DeleteAdmittingMailboxEvent(ctx, admit1.ID); err != nil {
+		t.Fatalf("DeleteAdmittingMailboxEvent: %v", err)
+	}
+	// Re-admitting the exact same request_id now inserts a fresh row (Deduplicated == false).
+	readmit1, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		RequestID: "req-rollback-1",
+		EventType: model.EventWebhook,
+		Status:    model.MailboxPending,
+		Payload:   json.RawMessage(`{"attempt":2}`),
+	})
+	if err != nil || readmit1.Deduplicated || readmit1.ID == admit1.ID {
+		t.Fatalf("expected fresh re-admission after DeleteAdmittingMailboxEvent, got %+v, %v", readmit1, err)
+	}
+	// Calling DeleteAdmittingMailboxEvent on a 'pending' row is a no-op.
+	if err := s.DeleteAdmittingMailboxEvent(ctx, readmit1.ID); err != nil {
+		t.Fatalf("DeleteAdmittingMailboxEvent on pending: %v", err)
+	}
+
+	// 2. Seed 'admitting' alongside 'pending' (readmit1), 'processing', and 'done',
+	// reopen the store, and verify ONLY 'admitting' is removed while the others remain.
+	procEv, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		RequestID: "req-processing",
+		EventType: model.EventWebhook,
+		Status:    model.MailboxProcessing,
+	})
+	if err != nil {
+		t.Fatalf("enqueue procEv: %v", err)
+	}
+	doneEv, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		RequestID: "req-done",
+		EventType: model.EventWebhook,
+		Status:    model.MailboxDone,
+	})
+	if err != nil {
+		t.Fatalf("enqueue doneEv: %v", err)
+	}
+	crashedAdmit, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		RequestID: "req-crashed-admit",
+		EventType: model.EventWebhook,
+		Status:    model.MailboxAdmitting,
+	})
+	if err != nil {
+		t.Fatalf("enqueue crashedAdmit: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	rows, err := reopened.db.Query(`SELECT id, request_id, status FROM mailbox_events WHERE bot_id = ? ORDER BY created_at ASC`, bot.ID)
+	if err != nil {
+		t.Fatalf("query mailbox_events: %v", err)
+	}
+	gotByID := map[string]string{}
+	for rows.Next() {
+		var id, reqID, st string
+		if err := rows.Scan(&id, &reqID, &st); err != nil {
+			rows.Close()
+			t.Fatalf("scan row: %v", err)
+		}
+		gotByID[id] = reqID + ":" + st
+	}
+	rows.Close()
+
+	if _, exists := gotByID[crashedAdmit.ID]; exists {
+		t.Fatalf("expected crashed admitting row %q to be deleted on Open, got %v", crashedAdmit.ID, gotByID)
+	}
+	if gotByID[readmit1.ID] != "req-rollback-1:"+model.MailboxPending ||
+		gotByID[procEv.ID] != "req-processing:"+model.MailboxProcessing ||
+		gotByID[doneEv.ID] != "req-done:"+model.MailboxDone {
+		t.Fatalf("unexpected preserved rows after Open: %v", gotByID)
+	}
+
+	// 'req-done' remains deduplicated, while 'req-crashed-admit' can be freshly admitted.
+	dupDone, err := reopened.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		RequestID: "req-done",
+		EventType: model.EventWebhook,
+	})
+	if err != nil || !dupDone.Deduplicated || dupDone.ID != doneEv.ID {
+		t.Fatalf("expected req-done to remain deduplicated, got %+v, %v", dupDone, err)
+	}
+	recovered, err := reopened.EnqueueMailbox(ctx, model.MailboxEvent{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		RequestID: "req-crashed-admit",
+		EventType: model.EventWebhook,
+	})
+	if err != nil || recovered.Deduplicated || recovered.ID == crashedAdmit.ID {
+		t.Fatalf("expected req-crashed-admit to re-admit cleanly after startup rollback, got %+v, %v", recovered, err)
+	}
+}

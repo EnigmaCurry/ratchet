@@ -39,13 +39,14 @@ type Deps struct {
 // Engine is the pod-scoped bot actor runner. It lazily spawns at most one turn
 // goroutine per bot, drains the durable mailbox, and runs LLM/tool turns.
 type Engine struct {
-	deps    Deps
-	mu      sync.Mutex
-	running map[string]bool               // botID -> a turn goroutine is active
-	cancels map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
-	baseCtx context.Context
-	wg      sync.WaitGroup
-	started bool
+	deps      Deps
+	mu        sync.Mutex
+	recoverMu sync.Mutex                    // serializes restart/unlock recovery passes
+	running   map[string]bool               // botID -> a turn goroutine (or recovery/compaction) is active
+	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
+	baseCtx   context.Context
+	wg        sync.WaitGroup
+	started   bool
 
 	// EnableStartTask gates the start_task LLM tool registration. It defaults to
 	// true (set in NewEngine) so live servers let bots delegate work to tasks;
@@ -59,6 +60,16 @@ type Engine struct {
 	liveMu  sync.RWMutex
 	liveSeq uint64
 	live    map[string]*liveBotEntry
+
+	// reqMu serializes concurrent deliver() admissions for the same
+	// (botID, requestID) pair so duplicate retries never race AppendMessage.
+	// promotableAdmitting tracks mailbox event IDs whose timeline Message has
+	// already been appended in this process if UpdateMailboxStatus(pending)
+	// transiently failed, allowing a subsequent retry to promote without
+	// duplicating the Message or waking a message-less reservation.
+	reqMu               sync.Mutex
+	inFlightReqs        map[string]chan struct{}
+	promotableAdmitting map[string]bool
 }
 
 // liveBotEntry holds the ephemeral in-flight state for a single bot.
@@ -75,12 +86,91 @@ type liveBotEntry struct {
 // NewEngine builds an Engine from its dependencies.
 func NewEngine(deps Deps) *Engine {
 	return &Engine{
-		deps:            deps,
-		running:         make(map[string]bool),
-		cancels:         make(map[string]context.CancelFunc),
-		baseCtx:         context.Background(),
-		live:            make(map[string]*liveBotEntry),
-		EnableStartTask: true,
+		deps:                deps,
+		running:             make(map[string]bool),
+		cancels:             make(map[string]context.CancelFunc),
+		baseCtx:             context.Background(),
+		live:                make(map[string]*liveBotEntry),
+		inFlightReqs:        make(map[string]chan struct{}),
+		promotableAdmitting: make(map[string]bool),
+		EnableStartTask:     true,
+	}
+}
+
+func (e *Engine) markAdmittingPromotable(mbID string) {
+	e.reqMu.Lock()
+	if e.promotableAdmitting == nil {
+		e.promotableAdmitting = make(map[string]bool)
+	}
+	e.promotableAdmitting[mbID] = true
+	e.reqMu.Unlock()
+}
+
+func (e *Engine) clearAdmittingPromotable(mbID string) {
+	e.reqMu.Lock()
+	delete(e.promotableAdmitting, mbID)
+	e.reqMu.Unlock()
+}
+
+func (e *Engine) isAdmittingPromotable(mbID string) bool {
+	e.reqMu.Lock()
+	ok := e.promotableAdmitting[mbID]
+	e.reqMu.Unlock()
+	return ok
+}
+
+// promoteAdmittingToPending transitions an already-materialized MailboxAdmitting
+// row to MailboxPending using a fresh bounded background context, retrying once
+// on transient store errors.
+func (e *Engine) promoteAdmittingToPending(mbID string) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := e.deps.Store.UpdateMailboxStatus(pctx, mbID, model.MailboxPending)
+		cancel()
+		if err == nil {
+			e.clearAdmittingPromotable(mbID)
+			return nil
+		}
+		if attempt == 1 {
+			return err
+		}
+	}
+	return nil
+}
+
+// acquireRequestSlot serializes concurrent deliver() calls for the same
+// (botID, requestID) key without blocking unrelated bots or request IDs.
+func (e *Engine) acquireRequestSlot(ctx context.Context, botID, requestID string) (func(), error) {
+	key := botID + "\x00" + requestID
+	for {
+		e.reqMu.Lock()
+		if e.inFlightReqs == nil {
+			e.inFlightReqs = make(map[string]chan struct{})
+		}
+		waitCh, busy := e.inFlightReqs[key]
+		if !busy {
+			ch := make(chan struct{})
+			e.inFlightReqs[key] = ch
+			e.reqMu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					e.reqMu.Lock()
+					delete(e.inFlightReqs, key)
+					close(ch)
+					e.reqMu.Unlock()
+				})
+			}, nil
+		}
+		e.reqMu.Unlock()
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
@@ -121,12 +211,16 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 	}
 
+	// Synthesize interrupted tool results and re-wake any turns left in
+	// "processing" from a previous daemon run (deferring locked encrypted Pods).
+	e.RecoverInterruptedTurns(ctx)
+
 	e.wg.Add(1)
 	go e.scheduleLoop(ctx)
 
 	if ids, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err == nil {
 		for _, id := range ids {
-			if b, berr := e.deps.Store.GetBot(ctx, id); berr == nil && b.Archived {
+			if b, berr := e.deps.Store.GetBot(ctx, id); berr == nil && (b.Archived || (b.IsTask() && b.TaskStatus == model.TaskStatusClosed)) {
 				continue
 			}
 			e.wake(id)
@@ -255,10 +349,20 @@ func (e *Engine) handleProcessExit(n model.ProcessExitNotice) {
 // deliver is the single, consistent inbound path: it formats the XML envelope,
 // appends the user-role Message (so the transcript and prompt are byte-stable),
 // broadcasts message_created, enqueues the mailbox event marked already
-// appended, and wakes the bot. Returns the persisted Message and MailboxEvent.
+// appended, and wakes the bot. When spec.requestID is non-empty, admission is
+// deduplicated on (bot_id, request_id) before appending any message, emitting
+// any SSE event, or waking the bot.
 func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec deliverSpec) (model.Message, model.MailboxEvent, error) {
 	if e.isPodLocked(pod) {
 		return model.Message{}, model.MailboxEvent{}, model.ErrPodLocked
+	}
+	reqID := strings.TrimSpace(spec.requestID)
+	if reqID != "" {
+		release, err := e.acquireRequestSlot(ctx, bot.ID, reqID)
+		if err != nil {
+			return model.Message{}, model.MailboxEvent{}, err
+		}
+		defer release()
 	}
 	// Mailbox guard for tasks: a closed task never accepts non-user wakeups; a
 	// user message auto-reopens it and re-enqueues at hop 0 on a fresh chain.
@@ -298,6 +402,90 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		Content:       content,
 		CreatedAt:     now,
 	}
+
+	if reqID != "" {
+		// Reserve (bot_id, request_id) in mailbox_events BEFORE AppendMessage so
+		// duplicate deliveries never append a second message, publish SSE, or wake
+		// the actor. MailboxAdmitting hides the row from ClaimNextMailbox /
+		// DrainPendingMailbox until AppendMessage has committed.
+		admitPayload, _ := json.Marshal(inboxPayload{
+			Content:         content,
+			Sender:          spec.sender,
+			SenderPodID:     spec.senderPodID,
+			SenderPodSlug:   spec.senderPodSlug,
+			Authority:       spec.authority,
+			Privileged:      spec.privileged,
+			AlreadyAppended: true,
+		})
+		mb := model.MailboxEvent{
+			BotID:       bot.ID,
+			PodID:       pod.ID,
+			SenderPodID: spec.senderPodID,
+			RequestID:   reqID,
+			EventType:   spec.eventType,
+			Payload:     admitPayload,
+			ChainID:     spec.chainID,
+			HopCount:    spec.hopCount,
+			Status:      model.MailboxAdmitting,
+			CreatedAt:   now,
+		}
+		enqueued, err := e.deps.Store.EnqueueMailbox(ctx, mb)
+		if err != nil {
+			return model.Message{}, model.MailboxEvent{}, err
+		}
+		if enqueued.Deduplicated {
+			if enqueued.Status != model.MailboxAdmitting {
+				return model.Message{}, enqueued, nil
+			}
+			// acquireRequestSlot guarantees no concurrent deliver() is mid-flight
+			// for (bot.ID, reqID). An 'admitting' row here means a previous attempt
+			// either (a) succeeded AppendMessage and failed promotion to 'pending',
+			// or (b) failed both AppendMessage and DeleteAdmittingMailboxEvent.
+			if e.isAdmittingPromotable(enqueued.ID) {
+				if err := e.promoteAdmittingToPending(enqueued.ID); err != nil {
+					return model.Message{}, model.MailboxEvent{}, err
+				}
+				enqueued.Status = model.MailboxPending
+				enqueued.Deduplicated = false
+				e.wake(bot.ID)
+				return model.Message{}, enqueued, nil
+			}
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+			derr := e.deps.Store.DeleteAdmittingMailboxEvent(cleanupCtx, enqueued.ID)
+			cancelCleanup()
+			if derr != nil {
+				return model.Message{}, model.MailboxEvent{}, derr
+			}
+			enqueued, err = e.deps.Store.EnqueueMailbox(ctx, mb)
+			if err != nil {
+				return model.Message{}, model.MailboxEvent{}, err
+			}
+			if enqueued.Deduplicated {
+				return model.Message{}, enqueued, nil
+			}
+		}
+		commitCtx, cancelCommit := context.WithTimeout(context.Background(), 10*time.Second)
+		saved, err := e.deps.Store.AppendMessage(commitCtx, msg)
+		cancelCommit()
+		if err != nil {
+			// Delete the uncommitted 'admitting' reservation so retries can
+			// re-admit cleanly; if delete itself fails, leave status='admitting'
+			// so startup migration rolls it back.
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = e.deps.Store.DeleteAdmittingMailboxEvent(cleanupCtx, enqueued.ID)
+			cancelCleanup()
+			return model.Message{}, model.MailboxEvent{}, err
+		}
+		e.markAdmittingPromotable(enqueued.ID)
+		e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
+		if err := e.promoteAdmittingToPending(enqueued.ID); err != nil {
+			return saved, model.MailboxEvent{}, err
+		}
+		enqueued.Status = model.MailboxPending
+		e.wake(bot.ID)
+		return saved, enqueued, nil
+	}
+
 	saved, err := e.deps.Store.AppendMessage(ctx, msg)
 	if err != nil {
 		return model.Message{}, model.MailboxEvent{}, err
@@ -312,6 +500,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		Authority:       spec.authority,
 		Privileged:      spec.privileged,
 		AlreadyAppended: true,
+		MessageSeq:      saved.Seq,
 	})
 	mb := model.MailboxEvent{
 		BotID:       bot.ID,
@@ -354,6 +543,7 @@ func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot mo
 		BotID:       targetBot.ID,
 		PodID:       targetPod.ID,
 		SenderPodID: spec.senderPodID,
+		RequestID:   strings.TrimSpace(spec.requestID),
 		EventType:   spec.eventType,
 		Payload:     payload,
 		ChainID:     spec.chainID,
@@ -361,10 +551,13 @@ func (e *Engine) pauseHop(ctx context.Context, targetPod model.Pod, targetBot mo
 		Status:      model.MailboxPausedHopLimit,
 		CreatedAt:   now,
 	}
-	if _, err := e.deps.Store.EnqueueMailbox(ctx, mb); err != nil {
+	enqueued, err := e.deps.Store.EnqueueMailbox(ctx, mb)
+	if err != nil {
 		return err
 	}
-	e.setState(ctx, targetPod.ID, targetBot.ID, model.BotStatePausedHops, "")
+	if !enqueued.Deduplicated {
+		e.setState(ctx, targetPod.ID, targetBot.ID, model.BotStatePausedHops, "")
+	}
 	return nil
 }
 
@@ -378,23 +571,31 @@ func (e *Engine) isPodLocked(pod model.Pod) bool {
 	return e.deps.IsPodLocked(pod)
 }
 
-// WakePendingForPod wakes any bots in podID that have pending mailbox events
-// queued while the Pod was locked.
+// WakePendingForPod wakes any bots or open tasks in podID that have pending
+// mailbox events queued while the Pod was locked.
 func (e *Engine) WakePendingForPod(ctx context.Context, podID string) {
-	bots, err := e.deps.Store.ListBotsByPod(ctx, podID)
-	if err != nil || len(bots) == 0 {
-		return
-	}
 	pending, err := e.deps.Store.ListBotsWithPendingMailbox(ctx)
 	if err != nil || len(pending) == 0 {
 		return
 	}
-	for _, b := range bots {
-		if b.Archived {
-			continue
+	if bots, berr := e.deps.Store.ListBotsByPod(ctx, podID); berr == nil {
+		for _, b := range bots {
+			if b.Archived {
+				continue
+			}
+			if containsString(pending, b.ID) {
+				e.wake(b.ID)
+			}
 		}
-		if containsString(pending, b.ID) {
-			e.wake(b.ID)
+	}
+	if tasks, terr := e.deps.Store.ListTasksByPod(ctx, podID); terr == nil {
+		for _, t := range tasks {
+			if t.Archived || t.TaskStatus == model.TaskStatusClosed {
+				continue
+			}
+			if containsString(pending, t.ID) {
+				e.wake(t.ID)
+			}
 		}
 	}
 }
@@ -491,32 +692,52 @@ func formatInterviewReplyMarkdown(req model.InterviewReplyRequest) string {
 	return b.String()
 }
 
-// TriggerWebhook renders the webhook prompt template, enqueues a webhook_event
-// with a fresh chain, touches the webhook trigger time, wakes the target bot,
-// and returns the enqueued mailbox event ID.
-func (e *Engine) TriggerWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody string) (string, error) {
+// DeliverWebhook renders the webhook prompt template, idempotently admits a
+// webhook_event keyed by requestID (extracting a standard webhook delivery ID
+// from headers when requestID is empty), and touches/wakes only on first
+// admission.
+func (e *Engine) DeliverWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody, requestID string) (model.MailboxEvent, error) {
 	bot, err := e.deps.Store.GetBot(ctx, wh.TargetBotID)
 	if err != nil {
-		return "", err
+		return model.MailboxEvent{}, err
 	}
 	pod, err := e.deps.Store.GetPod(ctx, bot.PodID)
 	if err != nil {
-		return "", err
+		return model.MailboxEvent{}, err
 	}
 	if pod.Encrypted {
-		return "", fmt.Errorf("actor: encrypted pods do not allow incoming webhooks")
+		return model.MailboxEvent{}, fmt.Errorf("actor: encrypted pods do not allow incoming webhooks")
+	}
+	reqID := strings.TrimSpace(requestID)
+	if reqID == "" {
+		reqID = model.FormatWebhookRequestID(wh, model.ExtractWebhookDeliveryIDFromMap(headers))
 	}
 	_, mb, err := e.deliver(ctx, pod, bot, deliverSpec{
 		eventType: model.EventWebhook,
 		content:   renderWebhookPrompt(wh.PromptTemplate, rawBody),
 		sender:    wh.Slug,
+		requestID: reqID,
 		hopCount:  0,
 		chainID:   newChainID(),
 	})
 	if err != nil {
+		return model.MailboxEvent{}, err
+	}
+	if !mb.Deduplicated {
+		_ = e.deps.Store.TouchWebhookTriggered(ctx, wh.ID, time.Now())
+	}
+	return mb, nil
+}
+
+// TriggerWebhook renders the webhook prompt template, enqueues a webhook_event
+// (idempotently when a standard delivery header is present), touches the
+// webhook trigger time on first admission, wakes the target bot, and returns
+// the mailbox event ID.
+func (e *Engine) TriggerWebhook(ctx context.Context, wh model.Webhook, headers map[string]string, rawBody string) (string, error) {
+	mb, err := e.DeliverWebhook(ctx, wh, headers, rawBody, "")
+	if err != nil {
 		return "", err
 	}
-	_ = e.deps.Store.TouchWebhookTriggered(ctx, wh.ID, time.Now())
 	return mb.ID, nil
 }
 
@@ -838,6 +1059,7 @@ type deliverSpec struct {
 	sender        string
 	senderPodID   string
 	senderPodSlug string
+	requestID     string
 	authority     string
 	privileged    bool
 	hopCount      int
@@ -856,4 +1078,5 @@ type inboxPayload struct {
 	Authority       string `json:"authority,omitempty"`
 	Privileged      bool   `json:"privileged,omitempty"`
 	AlreadyAppended bool   `json:"already_appended,omitempty"`
+	MessageSeq      int64  `json:"message_seq,omitempty"`
 }

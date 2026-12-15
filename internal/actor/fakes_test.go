@@ -55,6 +55,12 @@ type fakeStore struct {
 
 	pushDevices   map[string]model.PushDevice
 	pushPairCodes map[string]model.PushPairCode
+
+	// Optional fault-injection hooks for admission rollback / recovery tests.
+	failNextAppend            error
+	failNextUpdateStatus      error
+	failNextUpdateStatusCount int
+	failNextDeleteAdmit       error
 }
 
 func newFakeStore() *fakeStore {
@@ -228,6 +234,11 @@ func (s *fakeStore) ReorderPodBots(ctx context.Context, podID string, botIDs []s
 func (s *fakeStore) AppendMessage(ctx context.Context, m model.Message) (model.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failNextAppend != nil {
+		err := s.failNextAppend
+		s.failNextAppend = nil
+		return model.Message{}, err
+	}
 	s.seq++
 	m.Seq = s.seq
 	s.messages[m.BotID] = append(s.messages[m.BotID], m)
@@ -435,9 +446,34 @@ func (s *fakeStore) ListCheckpoints(ctx context.Context, botID string) ([]model.
 func (s *fakeStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent) (model.MailboxEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ev.RequestID = strings.TrimSpace(ev.RequestID)
+	ev.Deduplicated = false
+	if ev.Status == "" {
+		ev.Status = model.MailboxPending
+	}
+	if ev.RequestID != "" {
+		for _, existing := range s.mailbox[ev.BotID] {
+			if existing.RequestID == ev.RequestID {
+				dup := *existing
+				dup.Deduplicated = true
+				return dup, nil
+			}
+		}
+	}
 	s.mailboxID++
 	if ev.ID == "" {
 		ev.ID = fmt.Sprintf("mb-%d", s.mailboxID)
+	}
+	if ev.PodID == "" {
+		if b, ok := s.bots[ev.BotID]; ok {
+			ev.PodID = b.PodID
+		}
+	}
+	if ev.Status == "" {
+		ev.Status = model.MailboxPending
+	}
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = time.Now().UTC()
 	}
 	evPtr := ev
 	s.mailbox[ev.BotID] = append(s.mailbox[ev.BotID], &evPtr)
@@ -471,9 +507,42 @@ func (s *fakeStore) DrainPendingMailbox(ctx context.Context, botID string) ([]mo
 func (s *fakeStore) UpdateMailboxStatus(ctx context.Context, id, status string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failNextUpdateStatus != nil {
+		err := s.failNextUpdateStatus
+		if s.failNextUpdateStatusCount > 1 {
+			s.failNextUpdateStatusCount--
+		} else {
+			s.failNextUpdateStatus = nil
+			s.failNextUpdateStatusCount = 0
+		}
+		return err
+	}
 	if ev, ok := s.byMBID[id]; ok {
 		ev.Status = status
 	}
+	return nil
+}
+func (s *fakeStore) DeleteAdmittingMailboxEvent(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failNextDeleteAdmit != nil {
+		err := s.failNextDeleteAdmit
+		s.failNextDeleteAdmit = nil
+		return err
+	}
+	ev, ok := s.byMBID[id]
+	if !ok || ev.Status != model.MailboxAdmitting {
+		return nil
+	}
+	delete(s.byMBID, id)
+	evs := s.mailbox[ev.BotID]
+	filtered := make([]*model.MailboxEvent, 0, len(evs))
+	for _, cur := range evs {
+		if cur.ID != id {
+			filtered = append(filtered, cur)
+		}
+	}
+	s.mailbox[ev.BotID] = filtered
 	return nil
 }
 func (s *fakeStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
@@ -511,6 +580,43 @@ func (s *fakeStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string, e
 			}
 		}
 	}
+	return out, nil
+}
+func (s *fakeStore) ListProcessingMailboxEvents(ctx context.Context) ([]model.MailboxEvent, error) {
+	return s.listProcessingMailbox("")
+}
+func (s *fakeStore) ListProcessingMailboxEventsByPod(ctx context.Context, podID string) ([]model.MailboxEvent, error) {
+	return s.listProcessingMailbox(podID)
+}
+func (s *fakeStore) listProcessingMailbox(podID string) ([]model.MailboxEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []model.MailboxEvent{}
+	for _, evs := range s.mailbox {
+		for _, ev := range evs {
+			if ev.Status != model.MailboxProcessing {
+				continue
+			}
+			evPodID := ev.PodID
+			if evPodID == "" {
+				if b, ok := s.bots[ev.BotID]; ok {
+					evPodID = b.PodID
+				}
+			}
+			if podID != "" && evPodID != podID {
+				continue
+			}
+			cp := *ev
+			cp.PodID = evPodID
+			out = append(out, cp)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 
@@ -1574,6 +1680,7 @@ type fakeLLM struct {
 	deltas    []model.StreamDelta
 	blocking  bool
 	started   chan struct{}
+	onCall    func(call int, req model.ChatRequest)
 	callCount int
 	err       error
 	errs      []error // scripted per-call errors, consumed in order
@@ -1587,6 +1694,8 @@ func (f *fakeLLM) CompleteStream(ctx context.Context, req model.ChatRequest, onD
 	f.mu.Lock()
 	f.requests = append(f.requests, req)
 	f.callCount++
+	callNum := f.callCount
+	onCall := f.onCall
 	deltas := append([]model.StreamDelta(nil), f.deltas...)
 	blocking := f.blocking
 	started := f.started
@@ -1596,6 +1705,10 @@ func (f *fakeLLM) CompleteStream(ctx context.Context, req model.ChatRequest, onD
 		f.errs = f.errs[1:]
 	}
 	f.mu.Unlock()
+
+	if onCall != nil {
+		onCall(callNum, req)
+	}
 
 	if injectedErr != nil {
 		return model.ChatResponse{}, injectedErr

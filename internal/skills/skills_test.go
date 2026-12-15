@@ -417,6 +417,9 @@ func (f *fakeStore) DrainPendingMailbox(ctx context.Context, botID string) ([]mo
 	return nil, nil
 }
 func (f *fakeStore) UpdateMailboxStatus(ctx context.Context, id, status string) error { return nil }
+func (f *fakeStore) DeleteAdmittingMailboxEvent(ctx context.Context, id string) error {
+	return nil
+}
 func (f *fakeStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
 	return nil, nil
 }
@@ -424,6 +427,12 @@ func (f *fakeStore) ResumePausedMailbox(ctx context.Context, botID string) (int,
 	return 0, nil
 }
 func (f *fakeStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListProcessingMailboxEvents(ctx context.Context) ([]model.MailboxEvent, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListProcessingMailboxEventsByPod(ctx context.Context, podID string) ([]model.MailboxEvent, error) {
 	return nil, nil
 }
 

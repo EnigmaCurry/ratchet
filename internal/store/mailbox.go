@@ -4,19 +4,21 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
-const mailboxColumns = `id, bot_id, pod_id, sender_pod_id, event_type, payload_json, chain_id, hop_count, status, created_at`
+const mailboxColumns = `id, bot_id, pod_id, sender_pod_id, request_id, event_type, payload_json, chain_id, hop_count, status, created_at`
 
 func scanMailbox(sc rowScanner, ev *model.MailboxEvent) error {
 	var senderPodID sql.NullString
 	var payload string
 	var createdAt int64
 	if err := sc.Scan(
-		&ev.ID, &ev.BotID, &ev.PodID, &senderPodID, &ev.EventType, &payload,
+		&ev.ID, &ev.BotID, &ev.PodID, &senderPodID, &ev.RequestID, &ev.EventType, &payload,
 		&ev.ChainID, &ev.HopCount, &ev.Status, &createdAt,
 	); err != nil {
 		return err
@@ -28,6 +30,7 @@ func scanMailbox(sc rowScanner, ev *model.MailboxEvent) error {
 		ev.Payload = json.RawMessage(payload)
 	}
 	ev.CreatedAt = fromNanos(createdAt)
+	ev.Deduplicated = false
 	return nil
 }
 
@@ -45,8 +48,11 @@ func decryptMailboxPayload(ev *model.MailboxEvent, dek []byte, podID string) err
 	return nil
 }
 
-// EnqueueMailbox appends a mailbox wakeup event. For encrypted Pods the payload
-// is sealed at rest while the returned event keeps plaintext.
+// EnqueueMailbox appends a mailbox wakeup event. When ev.RequestID is non-empty
+// and (ev.BotID, ev.RequestID) already exists in mailbox_events, EnqueueMailbox
+// returns the existing event with Deduplicated=true instead of inserting a
+// duplicate row. For encrypted Pods the payload is sealed at rest while the
+// returned event keeps plaintext.
 func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent) (model.MailboxEvent, error) {
 	if ev.ID == "" {
 		ev.ID = newUUID()
@@ -57,6 +63,9 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 	if ev.Status == "" {
 		ev.Status = model.MailboxPending
 	}
+	ev.RequestID = strings.TrimSpace(ev.RequestID)
+	ev.Deduplicated = false
+
 	var encrypted bool
 	if ev.PodID == "" {
 		podID, enc, err := s.botPodEncryption(ctx, ev.BotID)
@@ -83,6 +92,7 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 	if len(payload) == 0 {
 		payload = json.RawMessage("{}")
 	}
+	ev.Payload = payload
 	payloadStr := string(payload)
 	if encFlag {
 		if payloadStr, err = vault.SealPodText(dek, ev.PodID, "mailbox.payload", payloadStr); err != nil {
@@ -90,12 +100,78 @@ func (s *SQLiteStore) EnqueueMailbox(ctx context.Context, ev model.MailboxEvent)
 		}
 	}
 
-	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO mailbox_events (`+mailboxColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		ev.ID, ev.BotID, ev.PodID, nullableString(ev.SenderPodID), ev.EventType,
+	if ev.RequestID == "" {
+		_, err = s.db.ExecContext(ctx,
+			`INSERT INTO mailbox_events (`+mailboxColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			ev.ID, ev.BotID, ev.PodID, nullableString(ev.SenderPodID), ev.RequestID, ev.EventType,
+			payloadStr, ev.ChainID, ev.HopCount, ev.Status, toNanos(ev.CreatedAt),
+		)
+		if err != nil {
+			return model.MailboxEvent{}, err
+		}
+		return ev, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.MailboxEvent{}, err
+	}
+	defer tx.Rollback()
+
+	var existing model.MailboxEvent
+	err = scanMailbox(tx.QueryRowContext(ctx,
+		`SELECT `+mailboxColumns+` FROM mailbox_events WHERE bot_id = ? AND request_id = ?`,
+		ev.BotID, ev.RequestID,
+	), &existing)
+	if err == nil {
+		if err := tx.Commit(); err != nil {
+			return model.MailboxEvent{}, err
+		}
+		if encFlag {
+			if err := decryptMailboxPayload(&existing, dek, existing.PodID); err != nil {
+				return model.MailboxEvent{}, err
+			}
+		}
+		existing.Deduplicated = true
+		return existing, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return model.MailboxEvent{}, err
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO mailbox_events (`+mailboxColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+		 ON CONFLICT(bot_id, request_id) WHERE request_id != '' DO NOTHING`,
+		ev.ID, ev.BotID, ev.PodID, nullableString(ev.SenderPodID), ev.RequestID, ev.EventType,
 		payloadStr, ev.ChainID, ev.HopCount, ev.Status, toNanos(ev.CreatedAt),
 	)
 	if err != nil {
+		return model.MailboxEvent{}, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return model.MailboxEvent{}, err
+	}
+	if n == 0 {
+		if err := scanMailbox(tx.QueryRowContext(ctx,
+			`SELECT `+mailboxColumns+` FROM mailbox_events WHERE bot_id = ? AND request_id = ?`,
+			ev.BotID, ev.RequestID,
+		), &existing); err != nil {
+			return model.MailboxEvent{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return model.MailboxEvent{}, err
+		}
+		if encFlag {
+			if err := decryptMailboxPayload(&existing, dek, existing.PodID); err != nil {
+				return model.MailboxEvent{}, err
+			}
+		}
+		existing.Deduplicated = true
+		return existing, nil
+	}
+
+	if err := tx.Commit(); err != nil {
 		return model.MailboxEvent{}, err
 	}
 	return ev, nil
@@ -224,6 +300,18 @@ func (s *SQLiteStore) UpdateMailboxStatus(ctx context.Context, id, status string
 	return nil
 }
 
+// DeleteAdmittingMailboxEvent removes an uncommitted MailboxAdmitting
+// reservation row when timeline message materialization fails, allowing retries
+// with the same (bot_id, request_id) to re-admit cleanly. Rows that have
+// already transitioned out of MailboxAdmitting are never deleted.
+func (s *SQLiteStore) DeleteAdmittingMailboxEvent(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM mailbox_events WHERE id = ? AND status = ?`,
+		id, model.MailboxAdmitting,
+	)
+	return err
+}
+
 // ListPausedMailbox returns a bot's paused_hop_limit events in FIFO order.
 func (s *SQLiteStore) ListPausedMailbox(ctx context.Context, botID string) ([]model.MailboxEvent, error) {
 	podID, encrypted, err := s.botPodEncryption(ctx, botID)
@@ -296,4 +384,98 @@ func (s *SQLiteStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string,
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+// ListProcessingMailboxEvents returns all mailbox events currently in status
+// "processing" across all Pods in FIFO order. Rows belonging to a locked
+// encrypted Pod never fail the query; their sealed Payload fails closed to "{}"
+// while preserving event metadata so startup recovery can defer locked Pods.
+func (s *SQLiteStore) ListProcessingMailboxEvents(ctx context.Context) ([]model.MailboxEvent, error) {
+	return s.listProcessingMailbox(ctx, "")
+}
+
+// ListProcessingMailboxEventsByPod returns all mailbox events currently in
+// status "processing" for podID in FIFO order. When podID is an encrypted Pod
+// that is currently locked, Payload fails closed to "{}" without error; when
+// unlocked, Payload is decrypted in place.
+func (s *SQLiteStore) ListProcessingMailboxEventsByPod(ctx context.Context, podID string) ([]model.MailboxEvent, error) {
+	return s.listProcessingMailbox(ctx, podID)
+}
+
+func (s *SQLiteStore) listProcessingMailbox(ctx context.Context, podID string) ([]model.MailboxEvent, error) {
+	const baseSelect = `SELECT m.id, m.bot_id, m.pod_id, m.sender_pod_id, m.request_id, m.event_type, m.payload_json, m.chain_id, m.hop_count, m.status, m.created_at, COALESCE(p.encrypted, 0)
+		FROM mailbox_events m
+		LEFT JOIN pods p ON p.id = m.pod_id `
+
+	var (
+		query string
+		args  []any
+	)
+	if podID == "" {
+		query = baseSelect + `WHERE m.status = ? ORDER BY m.created_at ASC, m.rowid ASC`
+		args = []any{model.MailboxProcessing}
+	} else {
+		query = baseSelect + `WHERE m.pod_id = ? AND m.status = ? ORDER BY m.created_at ASC, m.rowid ASC`
+		args = []any{podID, model.MailboxProcessing}
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	type rawRow struct {
+		ev        model.MailboxEvent
+		encrypted bool
+	}
+	var scanned []rawRow
+	for rows.Next() {
+		var r rawRow
+		var senderPodID sql.NullString
+		var payload string
+		var createdAt int64
+		var encInt int
+		if err := rows.Scan(
+			&r.ev.ID, &r.ev.BotID, &r.ev.PodID, &senderPodID, &r.ev.RequestID, &r.ev.EventType, &payload,
+			&r.ev.ChainID, &r.ev.HopCount, &r.ev.Status, &createdAt, &encInt,
+		); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.ev.SenderPodID = senderPodID.String
+		if payload == "" {
+			r.ev.Payload = json.RawMessage("{}")
+		} else {
+			r.ev.Payload = json.RawMessage(payload)
+		}
+		r.ev.CreatedAt = fromNanos(createdAt)
+		r.ev.Deduplicated = false
+		r.encrypted = encInt != 0
+		scanned = append(scanned, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	events := make([]model.MailboxEvent, 0, len(scanned))
+	for _, r := range scanned {
+		if r.encrypted {
+			_, dek, derr := s.resolveDEK(r.ev.PodID, true)
+			if derr != nil {
+				if errors.Is(derr, model.ErrPodLocked) {
+					r.ev.Payload = json.RawMessage("{}")
+					events = append(events, r.ev)
+					continue
+				}
+				return nil, derr
+			}
+			uerr := decryptMailboxPayload(&r.ev, dek, r.ev.PodID)
+			vault.ZeroBytes(dek)
+			if uerr != nil {
+				return nil, uerr
+			}
+		}
+		events = append(events, r.ev)
+	}
+	return events, nil
 }
