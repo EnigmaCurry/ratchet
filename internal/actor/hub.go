@@ -9,8 +9,16 @@ import (
 
 // subscriberBuffer is the size of each SSE subscriber channel. A slow browser
 // client (or a client that never drains its channel) must never block actor
-// execution, so publishes to a full channel are dropped.
-const subscriberBuffer = 128
+// execution, so publishes to a full channel are dropped (or, for critical
+// non-delta events, the subscriber is evicted — see Publish).
+const subscriberBuffer = 256
+
+// subscriberDeltaHeadroom is the fraction of a subscriber channel reserved for
+// critical non-delta events (bot_state, message_created, bot_updated, ...).
+// Streaming deltas (token_delta / reasoning_delta) are only enqueued while the
+// channel is below 3/4 full, so a burst of deltas can never crowd out the
+// trailing bot_state: sleeping event that clears the UI's "thinking" spinner.
+const subscriberDeltaHeadroom = 3 // numerator over 4 (i.e. 3/4 capacity)
 
 // presenceSlot is the per-SSE-connection focused-view state. A client reports
 // which bot it is currently viewing and whether the tab is visible.
@@ -25,6 +33,8 @@ type hubSubscriber struct {
 	userID   string
 	isAdmin  bool
 	unscoped bool
+	clientID string // "" for unscoped Subscribe() subscribers
+	once     sync.Once
 }
 
 // EventHub is a thread-safe pub/sub broadcaster implementing model.EventBroadcaster
@@ -55,7 +65,11 @@ func (h *EventHub) SetPodAccessChecker(fn func(userID, podID string) bool) {
 }
 
 // Publish fans the event out to every authorized subscriber without blocking.
-// If a subscriber's buffer is full the event is dropped for that subscriber only.
+// Streaming deltas (token_delta / reasoning_delta) are low priority and are
+// silently dropped once a subscriber's channel is more than 3/4 full, leaving
+// headroom for critical non-delta events. A critical event that still cannot be
+// enqueued (a genuinely stalled client) evicts that subscriber so its browser
+// EventSource reconnects and resyncs from the server.
 func (h *EventHub) Publish(ev model.SSEEvent) {
 	h.mu.RLock()
 	subs := make([]*hubSubscriber, 0, len(h.subs))
@@ -95,41 +109,77 @@ func (h *EventHub) Publish(ev model.SSEEvent) {
 		return true
 	}
 
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+	// Resolve authorization (which may hit the store) outside the lock so a slow
+	// pod-access lookup never blocks other publishers.
+	eligible := make([]*hubSubscriber, 0, len(subs))
 	for _, sub := range subs {
+		if canReceive(sub) {
+			eligible = append(eligible, sub)
+		}
+	}
+
+	delta := ev.Type == "token_delta" || ev.Type == "reasoning_delta"
+
+	// The send and any eviction happen under the write lock so a concurrent
+	// eviction/Unsubscribe (which also closes under this lock) can never race a
+	// send on a closed channel.
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, sub := range eligible {
 		if _, stillOpen := h.subs[sub.ch]; !stillOpen {
 			continue
 		}
-		if !canReceive(sub) {
+		if delta {
+			if len(sub.ch) >= cap(sub.ch)*subscriberDeltaHeadroom/4 {
+				// Drop the low-priority delta gracefully to preserve headroom.
+				continue
+			}
+			select {
+			case sub.ch <- ev:
+			default:
+				// Lost a race with a concurrent drain; dropping a delta is fine.
+			}
 			continue
 		}
 		select {
 		case sub.ch <- ev:
 		default:
-			// Slow consumer: drop rather than block the publisher.
+			// Critical event and the subscriber is genuinely stalled: evict it
+			// so the browser reconnects and resyncs rather than showing a stale
+			// UI forever.
+			h.evictLocked(sub)
 		}
 	}
+}
+
+// evictLocked removes sub from the hub and closes its channel exactly once. The
+// caller must hold h.mu (write lock). It is idempotent and shares the
+// subscriber's sync.Once with Unsubscribe, so a concurrent (or later)
+// Unsubscribe can never double-close the channel or panic.
+func (h *EventHub) evictLocked(sub *hubSubscriber) {
+	if _, ok := h.subs[sub.ch]; !ok {
+		return
+	}
+	delete(h.subs, sub.ch)
+	if sub.clientID != "" {
+		delete(h.presence, sub.clientID)
+	}
+	sub.once.Do(func() { close(sub.ch) })
 }
 
 // Subscribe returns a new buffered channel receiving all future events
 // (unscoped; intended for internal tests).
 func (h *EventHub) Subscribe() (<-chan model.SSEEvent, func()) {
 	ch := make(chan model.SSEEvent, subscriberBuffer)
+	sub := &hubSubscriber{ch: ch, unscoped: true}
 	h.mu.Lock()
-	h.subs[ch] = &hubSubscriber{ch: ch, unscoped: true}
+	h.subs[ch] = sub
 	h.mu.Unlock()
 
-	var once sync.Once
 	unsubscribe := func() {
-		once.Do(func() {
-			h.mu.Lock()
-			if _, ok := h.subs[ch]; ok {
-				delete(h.subs, ch)
-				close(ch)
-			}
-			h.mu.Unlock()
-		})
+		h.mu.Lock()
+		h.evictLocked(sub)
+		h.mu.Unlock()
 	}
 	return ch, unsubscribe
 }
@@ -145,22 +195,16 @@ func (h *EventHub) SubscribeClient(user string) (string, <-chan model.SSEEvent, 
 func (h *EventHub) SubscribeClientWithRole(userID string, isAdmin bool) (string, <-chan model.SSEEvent, func()) {
 	clientID := uuid.NewString()
 	ch := make(chan model.SSEEvent, subscriberBuffer)
+	sub := &hubSubscriber{ch: ch, userID: userID, isAdmin: isAdmin, clientID: clientID}
 	h.mu.Lock()
-	h.subs[ch] = &hubSubscriber{ch: ch, userID: userID, isAdmin: isAdmin}
+	h.subs[ch] = sub
 	h.presence[clientID] = &presenceSlot{user: userID}
 	h.mu.Unlock()
 
-	var once sync.Once
 	unsubscribe := func() {
-		once.Do(func() {
-			h.mu.Lock()
-			if _, ok := h.subs[ch]; ok {
-				delete(h.subs, ch)
-				close(ch)
-			}
-			delete(h.presence, clientID)
-			h.mu.Unlock()
-		})
+		h.mu.Lock()
+		h.evictLocked(sub)
+		h.mu.Unlock()
 	}
 	return clientID, ch, unsubscribe
 }

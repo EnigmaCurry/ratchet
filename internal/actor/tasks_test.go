@@ -936,6 +936,56 @@ func TestAutoTitleAfterFirstTurn(t *testing.T) {
 	}
 }
 
+func TestAutoTitleDoesNotFlashThinkingAfterReply(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-1", "pod1")
+	parent := env.addBot("bot-parent", pod.ID, "parent")
+	task := env.addTask("task-1", parent.ID, "deploy the api service")
+
+	env.llm.byModel[parent.Model] = []model.ChatResponse{
+		{Content: "deploy finished"}, // first turn final answer
+		{Content: "Deploy the API"},  // auto-title
+	}
+
+	ch, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	if _, err := env.engine.SendUserMessage(ctx, task.ID, "ryan", "deploy it"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		b, _ := env.store.GetBot(ctx, task.ID)
+		return b.TaskTitle != "" && b.State == model.BotStateSleeping
+	}, "task auto-titled and settled at sleeping")
+
+	events := drainEvents(t, ch)
+	for _, ev := range events {
+		if ev.Type != "bot_state" {
+			continue
+		}
+		p, ok := ev.Payload.(botStatePayload)
+		if !ok {
+			continue
+		}
+		if p.Activity == "Generating task title" {
+			t.Fatalf("auto-title must not flash thinking after the final reply: %+v", p)
+		}
+	}
+
+	// The last bot_state broadcast must settle cleanly at sleeping.
+	var lastState string
+	for _, ev := range events {
+		if ev.Type == "bot_state" {
+			if p, ok := ev.Payload.(botStatePayload); ok {
+				lastState = p.State
+			}
+		}
+	}
+	if lastState != model.BotStateSleeping {
+		t.Fatalf("final bot_state = %q, want sleeping", lastState)
+	}
+}
+
 func TestAutoTitleRespectsManualTitle(t *testing.T) {
 	env, ctx := newTestEnv(t)
 	pod := env.addPod("pod-1", "pod1")

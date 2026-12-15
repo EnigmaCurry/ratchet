@@ -153,6 +153,7 @@ const state = {
   mountedBotId: null, // which bot's full thread DOM is currently mounted
   threads: new Map(), // botId -> {messages, checkpoints, pausedEvents, beforeSeq, hasMore, loaded, loading}
   botStates: new Map(), // botId -> {state, current_activity, seq}
+  botLastActivity: new Map(), // botId -> last SSE activity timestamp (ms)
   sse: "connecting", // connecting | open | closed
   sseClientId: "", // client_id assigned by the server on the SSE "connected" event (presence heartbeat)
   syncingOnResume: false, // true while proactively refreshing state after wake / notification deep link
@@ -484,6 +485,61 @@ function applyBotState(botId, nextState, nextActivity, nextSeq) {
       state.streams.delete(botId);
     }
   }
+}
+
+// Settle a stuck client-side busy state to sleeping after a terminal message
+// (final assistant reply, error notice, or completed/closed task_event). It
+// preserves the current seq (dropping the optimistic flag) so any later real
+// bot_state with a higher seq still applies cleanly, and it only touches
+// thinking/running_tool — never compacting, waiting_input or paused_hops.
+function settleBotToSleeping(botId) {
+  const prev = state.botStates.get(botId);
+  if (!prev) return;
+  const busy = prev.state === "thinking" || prev.state === "running_tool";
+  if (!busy) return;
+  state.botStates.set(botId, {
+    state: "sleeping",
+    current_activity: "",
+    seq: prev.seq || 0,
+  });
+}
+
+function touchBotActivity(botId) {
+  if (!botId) return;
+  state.botLastActivity.set(botId, Date.now());
+}
+
+function anyBotBusy() {
+  for (const st of state.botStates.values()) {
+    if (st && (st.state === "thinking" || st.state === "running_tool" || st.state === "compacting")) return true;
+  }
+  return false;
+}
+
+// True when at least one bot appears to be thinking but has had zero SSE
+// activity for the stuck threshold (e.g. optimistic thinking after Send, or a
+// missed bot_state: sleeping).
+function anyBotStuckThinking() {
+  const now = Date.now();
+  for (const [botId, st] of state.botStates) {
+    if (!st || st.state !== "thinking") continue;
+    const last = state.botLastActivity.get(botId) || 0;
+    if (last === 0 || now - last >= STUCK_THINKING_ACTIVITY_MS) return true;
+  }
+  return false;
+}
+
+// Throttled reconciliation: refreshPods() re-reads authoritative bot state from
+// the server, so it must never be spammed (only fires while a bot looks busy or
+// stuck, and at most once per RECONCILE_THROTTLE_MS).
+const RECONCILE_THROTTLE_MS = 10000;
+const STUCK_THINKING_ACTIVITY_MS = 15000;
+let lastReconcileAt = 0;
+function reconcileBotStates() {
+  const now = Date.now();
+  if (now - lastReconcileAt < RECONCILE_THROTTLE_MS) return;
+  lastReconcileAt = now;
+  void refreshPods();
 }
 
 function getOrCreateStream(botId) {
@@ -19575,6 +19631,23 @@ function ensureSSEWatchdog() {
   });
 }
 
+// Periodic reconciliation safety net: every 15s, if any bot still appears to be
+// thinking with zero SSE activity for >= 15s (a stuck optimistic "thinking"
+// after Send, or a missed bot_state: sleeping), re-read ground truth via a
+// throttled refreshPods(). It does nothing when all bots are idle or actively
+// streaming.
+let stateReconcilerStarted = false;
+function ensureStateReconciler() {
+  if (stateReconcilerStarted) return;
+  stateReconcilerStarted = true;
+  setInterval(() => {
+    if (document.hidden) return;
+    if (anyBotStuckThinking()) {
+      reconcileBotStates();
+    }
+  }, 15000);
+}
+
 function connectSSE() {
   ensureSSEWatchdog();
   clearTimeout(sseReconnectTimer);
@@ -19751,6 +19824,15 @@ function handleMessageCreated(ev) {
   const thread = getThread(botId);
   if (!thread.messages.some((m) => m.seq === msg.seq)) thread.messages.push(msg);
   thread.messages.sort((a, b) => a.seq - b.seq);
+  touchBotActivity(botId);
+  const isFinalAssistant =
+    (msg.role === "assistant" || msg.event_type === "assistant_reply") &&
+    !(Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0);
+  const isErrorNotice = msg.event_type === "error_notice";
+  const isTerminalTaskEvent =
+    msg.event_type === "task_event" &&
+    (String((parseTaskEventPayload(msg) || {}).action || "") === "completed" ||
+      String((parseTaskEventPayload(msg) || {}).action || "") === "closed");
   if (msg.role === "assistant" || msg.event_type === "assistant_reply" || msg.event_type === "error_notice") {
     const isFinalReply = !(Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0);
     const streamKey = "th-stream-" + botId;
@@ -19760,6 +19842,12 @@ function handleMessageCreated(ev) {
       persistOpenThoughts();
     }
     state.streams.delete(botId);
+  }
+  // A terminal message means the bot is no longer streaming or running a tool:
+  // clear any stuck client-side busy state to sleeping so a dropped
+  // bot_state: sleeping can never leave a permanent "thinking" spinner.
+  if (isFinalAssistant || isErrorNotice || isTerminalTaskEvent) {
+    settleBotToSleeping(botId);
   }
   if (msg.event_type === "interview_response") {
     const iid = extractEventAttr(msg.content, "interview_id");
@@ -19822,6 +19910,7 @@ function handleTokenDelta(ev) {
   const botId = ev.bot_id;
   if (!botId) return;
   if (ssePodLocked(ev)) return;
+  touchBotActivity(botId);
   const p = ev.payload || {};
   const delta = p.delta ?? p.content_delta ?? p.content ?? "";
   if (!delta) return;
@@ -19855,6 +19944,7 @@ function handleReasoningDelta(ev) {
   const botId = ev.bot_id;
   if (!botId) return;
   if (ssePodLocked(ev)) return;
+  touchBotActivity(botId);
   const p = ev.payload || {};
   const delta = p.delta ?? p.reasoning_delta ?? p.reasoning ?? "";
   if (!delta) return;
@@ -19895,6 +19985,7 @@ function handleReasoningDelta(ev) {
 
 function handleBotState(ev) {
   const botId = ev.bot_id;
+  touchBotActivity(botId);
   const p = ev.payload || {};
   applyBotState(botId, p.state, p.current_activity ?? p.activity, p.seq);
   renderSidebar();
@@ -21891,6 +21982,13 @@ async function init() {
       } else if (hiddenMs >= 2000) {
         syncOnResume();
       }
+      // When the tab comes back into view while any bot still shows a busy
+      // state, reconcile against the server's ground truth (throttled) so a
+      // missed bot_state: sleeping can never survive a background/foreground
+      // cycle.
+      if (anyBotBusy()) {
+        reconcileBotStates();
+      }
     } else {
       lastHiddenAt = Date.now();
       if (pttVolumeHeld || pttMicHeld) {
@@ -21966,6 +22064,7 @@ async function init() {
   document.addEventListener("submit", ttsUnlockOnGesture);
 
   renderAll();
+  ensureStateReconciler();
   connectSSE();
   try {
     updateMe(await api("/api/me"));

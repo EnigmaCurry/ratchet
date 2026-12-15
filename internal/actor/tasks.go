@@ -483,7 +483,10 @@ func (e *Engine) maybeAutoTitleTask(ctx context.Context, pod model.Pod, bot mode
 		}
 	}
 
-	e.setState(ctx, pod.ID, bot.ID, model.BotStateThinking, "Generating task title")
+	// Auto-titling runs silently in the background: it must never re-assert
+	// BotStateThinking after the final assistant reply (which would leave a
+	// stale "thinking" spinner until the next bot_state arrives). The turn's
+	// own sleeping transition is handled by runActorLoop.
 	var title string
 	resp, err := e.deps.LLM.CompleteStream(ctx, model.ChatRequest{
 		Priority: model.PriorityCompaction,
