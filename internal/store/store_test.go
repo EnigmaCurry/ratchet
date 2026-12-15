@@ -3489,3 +3489,139 @@ func TestEncryptedPodToolErrorResolutionAADLockedAndMigration(t *testing.T) {
 		t.Fatalf("decrypted legacy row after migrate = %+v", afterMigrate[1])
 	}
 }
+
+func TestListProcessingMailboxEventsAndEncryptedLockedHandling(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	vt := vault.New()
+	s.SetKeyring(vt)
+
+	// 1. Plaintext Pod + bot.
+	plainPod := mustCreatePod(t, s, "plain-rec")
+	plainBot := mustCreateBot(t, s, plainPod.ID, "coder")
+
+	// 2. Encrypted Pod + bot (unlocked initially so we can enqueue & claim).
+	dek := make([]byte, 32)
+	for i := range dek {
+		dek[i] = byte(0x50 + i)
+	}
+	encPod, err := s.CreatePod(ctx, model.Pod{
+		ID:              "pod-enc-proc",
+		Slug:            "enc-rec",
+		DisplayName:     "Encrypted Recovery",
+		Encrypted:       true,
+		AutoLockSeconds: 3600,
+	})
+	if err != nil {
+		t.Fatalf("CreatePod encrypted: %v", err)
+	}
+	vt.UnlockPodWithDEK(encPod, dek)
+	encBot := mustCreateBot(t, s, encPod.ID, "secbot")
+
+	base := time.Now().UTC().Add(-10 * time.Minute)
+	// Enqueue two events on plainBot (claim first -> processing; leave second -> pending).
+	if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		ID:        "mb-plain-proc",
+		BotID:     plainBot.ID,
+		PodID:     plainPod.ID,
+		EventType: model.EventUserMessage,
+		Payload:   json.RawMessage(`{"content":"plain-secret-1","already_appended":true}`),
+		ChainID:   "chain-plain",
+		HopCount:  1,
+		CreatedAt: base.Add(1 * time.Minute),
+	}); err != nil {
+		t.Fatalf("enqueue plain 1: %v", err)
+	}
+	if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		ID:        "mb-plain-pending",
+		BotID:     plainBot.ID,
+		PodID:     plainPod.ID,
+		EventType: model.EventUserMessage,
+		Payload:   json.RawMessage(`{"content":"plain-pending"}`),
+		CreatedAt: base.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("enqueue plain 2: %v", err)
+	}
+	claimedPlain, err := s.ClaimNextMailbox(ctx, plainBot.ID)
+	if err != nil || claimedPlain == nil || claimedPlain.ID != "mb-plain-proc" {
+		t.Fatalf("ClaimNextMailbox plain = %+v, %v", claimedPlain, err)
+	}
+
+	// Enqueue two events on encBot: first claimed -> processing, second marked done.
+	if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		ID:        "mb-enc-proc",
+		BotID:     encBot.ID,
+		PodID:     encPod.ID,
+		EventType: model.EventBotMessage,
+		Payload:   json.RawMessage(`{"content":"top-secret-encrypted-payload","already_appended":false}`),
+		ChainID:   "chain-enc",
+		HopCount:  2,
+		CreatedAt: base.Add(3 * time.Minute),
+	}); err != nil {
+		t.Fatalf("enqueue enc 1: %v", err)
+	}
+	if _, err := s.EnqueueMailbox(ctx, model.MailboxEvent{
+		ID:        "mb-enc-done",
+		BotID:     encBot.ID,
+		PodID:     encPod.ID,
+		EventType: model.EventUserMessage,
+		Payload:   json.RawMessage(`{"content":"already-done"}`),
+		Status:    model.MailboxDone,
+		CreatedAt: base.Add(4 * time.Minute),
+	}); err != nil {
+		t.Fatalf("enqueue enc 2: %v", err)
+	}
+	claimedEnc, err := s.ClaimNextMailbox(ctx, encBot.ID)
+	if err != nil || claimedEnc == nil || claimedEnc.ID != "mb-enc-proc" {
+		t.Fatalf("ClaimNextMailbox enc = %+v, %v", claimedEnc, err)
+	}
+
+	// While unlocked: ListProcessingMailboxEvents returns both processing rows in FIFO order with decrypted payloads.
+	allUnlocked, err := s.ListProcessingMailboxEvents(ctx)
+	if err != nil {
+		t.Fatalf("ListProcessingMailboxEvents unlocked: %v", err)
+	}
+	if len(allUnlocked) != 2 || allUnlocked[0].ID != "mb-plain-proc" || allUnlocked[1].ID != "mb-enc-proc" {
+		t.Fatalf("unexpected unlocked processing events: %+v", allUnlocked)
+	}
+	if !strings.Contains(string(allUnlocked[1].Payload), "top-secret-encrypted-payload") {
+		t.Fatalf("expected decrypted payload when unlocked, got %s", allUnlocked[1].Payload)
+	}
+
+	byPlain, err := s.ListProcessingMailboxEventsByPod(ctx, plainPod.ID)
+	if err != nil || len(byPlain) != 1 || byPlain[0].ID != "mb-plain-proc" {
+		t.Fatalf("ListProcessingMailboxEventsByPod plain = %+v, %v", byPlain, err)
+	}
+
+	// Lock the encrypted Pod: neither global startup listing nor per-pod listing
+	// may error or leak ciphertext.
+	vt.LockPod(encPod.ID)
+	allWhileLocked, err := s.ListProcessingMailboxEvents(ctx)
+	if err != nil {
+		t.Fatalf("ListProcessingMailboxEvents while encrypted pod locked must not fail: %v", err)
+	}
+	if len(allWhileLocked) != 2 {
+		t.Fatalf("expected 2 processing events while locked, got %d: %+v", len(allWhileLocked), allWhileLocked)
+	}
+	if !strings.Contains(string(allWhileLocked[0].Payload), "plain-secret-1") {
+		t.Fatalf("plain pod payload lost while other pod locked: %s", allWhileLocked[0].Payload)
+	}
+	if string(allWhileLocked[1].Payload) != "{}" || strings.Contains(string(allWhileLocked[1].Payload), "enc:v1:") || strings.Contains(string(allWhileLocked[1].Payload), "top-secret") {
+		t.Fatalf("locked encrypted pod payload must fail closed to {}, got %s", allWhileLocked[1].Payload)
+	}
+	if allWhileLocked[1].BotID != encBot.ID || allWhileLocked[1].PodID != encPod.ID || allWhileLocked[1].ChainID != "chain-enc" || allWhileLocked[1].HopCount != 2 {
+		t.Fatalf("locked encrypted pod metadata should stay intact: %+v", allWhileLocked[1])
+	}
+
+	byEncLocked, err := s.ListProcessingMailboxEventsByPod(ctx, encPod.ID)
+	if err != nil || len(byEncLocked) != 1 || string(byEncLocked[0].Payload) != "{}" {
+		t.Fatalf("ListProcessingMailboxEventsByPod locked = %+v, %v", byEncLocked, err)
+	}
+
+	// Unlock again: ListProcessingMailboxEventsByPod decrypts the payload cleanly.
+	vt.UnlockPodWithDEK(encPod, dek)
+	byEncUnlocked, err := s.ListProcessingMailboxEventsByPod(ctx, encPod.ID)
+	if err != nil || len(byEncUnlocked) != 1 || !strings.Contains(string(byEncUnlocked[0].Payload), "top-secret-encrypted-payload") {
+		t.Fatalf("ListProcessingMailboxEventsByPod unlocked = %+v, %v", byEncUnlocked, err)
+	}
+}

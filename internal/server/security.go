@@ -897,14 +897,10 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	s.onPodUnlocked(r.Context(), pod.ID)
 	st := s.podVMStatus(r.Context(), pod)
 	if s.deps.Hub != nil {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: pod.ID, Payload: st})
-	}
-	if waker, ok := s.deps.Actor.(interface {
-		WakePendingForPod(context.Context, string)
-	}); ok {
-		waker.WakePendingForPod(r.Context(), pod.ID)
 	}
 	writeJSON(w, http.StatusOK, model.UnlockPodResponse{
 		PodID:         pod.ID,
@@ -912,6 +908,19 @@ func (s *Server) handleUnlockPod(w http.ResponseWriter, r *http.Request) {
 		UnlockedUntil: &until,
 		VMStatus:      st,
 	})
+}
+
+func (s *Server) onPodUnlocked(ctx context.Context, podID string) {
+	if s.deps.Actor == nil {
+		return
+	}
+	bg := context.WithoutCancel(ctx)
+	s.deps.Actor.RecoverPodInterruptedTurns(bg, podID)
+	if waker, ok := s.deps.Actor.(interface {
+		WakePendingForPod(context.Context, string)
+	}); ok {
+		waker.WakePendingForPod(bg, podID)
+	}
 }
 
 func (s *Server) handleLockPod(w http.ResponseWriter, r *http.Request) {

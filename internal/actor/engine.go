@@ -39,13 +39,14 @@ type Deps struct {
 // Engine is the pod-scoped bot actor runner. It lazily spawns at most one turn
 // goroutine per bot, drains the durable mailbox, and runs LLM/tool turns.
 type Engine struct {
-	deps    Deps
-	mu      sync.Mutex
-	running map[string]bool               // botID -> a turn goroutine is active
-	cancels map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
-	baseCtx context.Context
-	wg      sync.WaitGroup
-	started bool
+	deps      Deps
+	mu        sync.Mutex
+	recoverMu sync.Mutex                    // serializes restart/unlock recovery passes
+	running   map[string]bool               // botID -> a turn goroutine (or recovery/compaction) is active
+	cancels   map[string]context.CancelFunc // botID -> cancel func for the in-flight turn
+	baseCtx   context.Context
+	wg        sync.WaitGroup
+	started   bool
 
 	// EnableStartTask gates the start_task LLM tool registration. It defaults to
 	// true (set in NewEngine) so live servers let bots delegate work to tasks;
@@ -121,12 +122,16 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 	}
 
+	// Synthesize interrupted tool results and re-wake any turns left in
+	// "processing" from a previous daemon run (deferring locked encrypted Pods).
+	e.RecoverInterruptedTurns(ctx)
+
 	e.wg.Add(1)
 	go e.scheduleLoop(ctx)
 
 	if ids, err := e.deps.Store.ListBotsWithPendingMailbox(ctx); err == nil {
 		for _, id := range ids {
-			if b, berr := e.deps.Store.GetBot(ctx, id); berr == nil && b.Archived {
+			if b, berr := e.deps.Store.GetBot(ctx, id); berr == nil && (b.Archived || (b.IsTask() && b.TaskStatus == model.TaskStatusClosed)) {
 				continue
 			}
 			e.wake(id)
@@ -312,6 +317,7 @@ func (e *Engine) deliver(ctx context.Context, pod model.Pod, bot model.Bot, spec
 		Authority:       spec.authority,
 		Privileged:      spec.privileged,
 		AlreadyAppended: true,
+		MessageSeq:      saved.Seq,
 	})
 	mb := model.MailboxEvent{
 		BotID:       bot.ID,
@@ -378,23 +384,31 @@ func (e *Engine) isPodLocked(pod model.Pod) bool {
 	return e.deps.IsPodLocked(pod)
 }
 
-// WakePendingForPod wakes any bots in podID that have pending mailbox events
-// queued while the Pod was locked.
+// WakePendingForPod wakes any bots or open tasks in podID that have pending
+// mailbox events queued while the Pod was locked.
 func (e *Engine) WakePendingForPod(ctx context.Context, podID string) {
-	bots, err := e.deps.Store.ListBotsByPod(ctx, podID)
-	if err != nil || len(bots) == 0 {
-		return
-	}
 	pending, err := e.deps.Store.ListBotsWithPendingMailbox(ctx)
 	if err != nil || len(pending) == 0 {
 		return
 	}
-	for _, b := range bots {
-		if b.Archived {
-			continue
+	if bots, berr := e.deps.Store.ListBotsByPod(ctx, podID); berr == nil {
+		for _, b := range bots {
+			if b.Archived {
+				continue
+			}
+			if containsString(pending, b.ID) {
+				e.wake(b.ID)
+			}
 		}
-		if containsString(pending, b.ID) {
-			e.wake(b.ID)
+	}
+	if tasks, terr := e.deps.Store.ListTasksByPod(ctx, podID); terr == nil {
+		for _, t := range tasks {
+			if t.Archived || t.TaskStatus == model.TaskStatusClosed {
+				continue
+			}
+			if containsString(pending, t.ID) {
+				e.wake(t.ID)
+			}
 		}
 	}
 }
@@ -856,4 +870,5 @@ type inboxPayload struct {
 	Authority       string `json:"authority,omitempty"`
 	Privileged      bool   `json:"privileged,omitempty"`
 	AlreadyAppended bool   `json:"already_appended,omitempty"`
+	MessageSeq      int64  `json:"message_seq,omitempty"`
 }

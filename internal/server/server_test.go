@@ -47,10 +47,12 @@ import (
 )
 
 type fakeActor struct {
-	st          model.Store
-	lastWebhook string
-	stopped     map[string]bool
-	live        map[string]model.BotLiveState
+	mu            sync.Mutex
+	st            model.Store
+	lastWebhook   string
+	stopped       map[string]bool
+	live          map[string]model.BotLiveState
+	recoveredPods []string
 }
 
 func (f *fakeActor) SendUserMessage(ctx context.Context, botID, sender, content string) (model.Message, error) {
@@ -148,6 +150,12 @@ func (f *fakeActor) LiveState(botID string) (model.BotLiveState, bool) {
 	}
 	ls, ok := f.live[botID]
 	return ls, ok
+}
+
+func (f *fakeActor) RecoverPodInterruptedTurns(_ context.Context, podID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recoveredPods = append(f.recoveredPods, podID)
 }
 
 func (f *fakeActor) CreateTask(ctx context.Context, parentBotID, title, description, prompt string, hop int) (model.Bot, error) {

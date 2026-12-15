@@ -1161,6 +1161,8 @@ type Store interface {
 	ListPausedMailbox(ctx context.Context, botID string) ([]MailboxEvent, error)
 	ResumePausedMailbox(ctx context.Context, botID string) (int, error)
 	ListBotsWithPendingMailbox(ctx context.Context) ([]string, error)
+	ListProcessingMailboxEvents(ctx context.Context) ([]MailboxEvent, error)
+	ListProcessingMailboxEventsByPod(ctx context.Context, podID string) ([]MailboxEvent, error)
 
 	// Webhooks
 	CreateWebhook(ctx context.Context, wh Webhook) (Webhook, error)

@@ -99,8 +99,17 @@ Rules:
 // until the mailbox is empty, then transitions the bot to sleeping and exits,
 // dropping back to zero goroutines for this bot.
 func (e *Engine) runActorLoop(botID string) {
+	e.runActorLoopWithRecovery(botID, false)
+}
+
+func (e *Engine) runActorLoopRecovered(botID string) {
+	e.runActorLoopWithRecovery(botID, true)
+}
+
+func (e *Engine) runActorLoopWithRecovery(botID string, preRecovered bool) {
 	defer e.wg.Done()
 	ctx := e.baseCtx
+	checkedStranded := preRecovered
 
 	for {
 		if ctx.Err() != nil {
@@ -129,6 +138,11 @@ func (e *Engine) runActorLoop(botID string) {
 					e.mu.Unlock()
 				}
 			}
+		}
+
+		if !checkedStranded {
+			checkedStranded = true
+			e.recoverStrandedForClaimedBot(ctx, botID)
 		}
 
 		ev, err := e.deps.Store.ClaimNextMailbox(ctx, botID)
@@ -215,6 +229,29 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		return
 	}
 
+	// Coalesce any additional mailbox events already pending before snapshotting
+	// the transcript so pre-appended user messages read by ListMessagesAfterSeq
+	// below are claimed and completed in this turn rather than triggering an
+	// empty follow-up turn.
+	priority := priorityForEventType(ev.EventType)
+	preDrained, _ := e.deps.Store.DrainPendingMailbox(ctx, bot.ID)
+	for i := range preDrained {
+		if !payloadAlreadyAppended(&preDrained[i]) {
+			if merr := e.materializeEvent(ctx, pod, bot, &preDrained[i]); merr != nil {
+				continue
+			}
+		}
+		if p := priorityForEventType(preDrained[i].EventType); p < priority {
+			priority = p
+		}
+	}
+	finishTurnEvents := func(status string) {
+		_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, status)
+		for i := range preDrained {
+			_ = e.deps.Store.UpdateMailboxStatus(ctx, preDrained[i].ID, status)
+		}
+	}
+
 	// Build the initial prompt from the active checkpoint + recent messages.
 	checkpoint := e.loadCheckpoint(ctx, bot)
 	afterSeq := int64(0)
@@ -222,12 +259,12 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		afterSeq = checkpoint.CoveredThroughSeq
 	}
 	recent, _ := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, afterSeq)
+	recent = relocateTurnEventsToTail(recent, afterSeq, ev, preDrained)
 	chatMsgs := e.deps.Compactor.BuildPromptMessages(systemPrefix, checkpoint, recent)
 	var turnMedia []podMediaFile
 	chatMsgs, turnMedia = e.enrichMessagesWithPodMedia(pod, chatMsgs)
 	mediaSynced := false
 
-	priority := priorityForEventType(ev.EventType)
 	suspendedForInterview := false
 	completedThisTurn := false
 	visionWarned := false
@@ -243,7 +280,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	for {
 		iter++
 		if turnCtx.Err() != nil {
-			_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+			finishTurnEvents(model.MailboxDone)
 			return
 		}
 
@@ -404,7 +441,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			e.clearLiveStream(pod.ID, bot.ID)
 			if turnCtx.Err() != nil {
 				// User clicked Stop (or daemon shutting down): mark event done cleanly.
-				_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+				finishTurnEvents(model.MailboxDone)
 				return
 			}
 			if isTruncatedToolCallErr(lerr) && truncationRetries < maxTruncationRetries {
@@ -423,7 +460,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			summary := fmt.Sprintf("LLM request failed (model=%s, endpoint=%s)", modelName, e.deps.Cfg.LLMBaseURL)
 			e.recordLog("error", "llm", pod, bot, summary, lerr.Error())
 			e.appendErrorNotice(ctx, pod, bot, ev.ChainID, ev.HopCount, fmt.Sprintf("**%s**\n\n```\n%s\n```", summary, lerr.Error()))
-			_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxFailed)
+			finishTurnEvents(model.MailboxFailed)
 			return
 		}
 		if resp.VisionFallbackError != "" && !visionWarned {
@@ -599,7 +636,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			// Check immediately before publishing running_tool so a cancelled turn
 			// never writes a stale running_tool state after StopBot restored sleeping.
 			if turnCtx.Err() != nil {
-				_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+				finishTurnEvents(model.MailboxDone)
 				return
 			}
 			e.setState(ctx, pod.ID, bot.ID, model.BotStateRunningTool, call.Function.Name)
@@ -678,7 +715,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				// A new event is already queued (e.g. a fast interview reply):
 				// fall through and let the normal mid-turn injection process it.
 			} else {
-				_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+				finishTurnEvents(model.MailboxDone)
 				e.setState(ctx, pod.ID, bot.ID, model.BotStateWaitingInput, "Awaiting user answer")
 				return
 			}
@@ -713,7 +750,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		}
 	}
 
-	_ = e.deps.Store.UpdateMailboxStatus(ctx, ev.ID, model.MailboxDone)
+	finishTurnEvents(model.MailboxDone)
 
 	// Auto-title an untiled task after its first completed turn. Skipped when
 	// the turn just completed the task via complete_task (its summary already
@@ -724,6 +761,148 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 
 	// Post-turn compaction watermark check.
 	e.maybeCompact(ctx, pod, bot, systemPrefix, checkpoint)
+}
+
+// relocateTurnEventsToTail handles inbound AlreadyAppended events (such as a
+// SendUserMessage, send_bot_message, task_event, timer, or webhook) that were
+// persisted to SQLite while the previous turn's non-tool LLM response was still
+// streaming — giving the inbound user message a lower Seq than the previous
+// turn's assistant reply even though that turn never saw it. When the current
+// turn runs for those events, their Message rows are moved in-memory after the
+// latest assistant message so the LLM receives a valid causal prompt ending on
+// Role=="user" without duplicating rows in SQLite.
+func relocateTurnEventsToTail(recent []model.Message, afterSeq int64, ev *model.MailboxEvent, preDrained []model.MailboxEvent) []model.Message {
+	lastAsstIdx := -1
+	maxSeq := afterSeq
+	for i := range recent {
+		if recent[i].Seq > maxSeq {
+			maxSeq = recent[i].Seq
+		}
+		if recent[i].Role == "assistant" {
+			lastAsstIdx = i
+		}
+	}
+
+	turnEvents := make([]model.MailboxEvent, 0, 1+len(preDrained))
+	if ev != nil {
+		turnEvents = append(turnEvents, *ev)
+	}
+	turnEvents = append(turnEvents, preDrained...)
+
+	relocateIdx := make(map[int]bool)
+	matchedTailIdx := make(map[int]bool)
+	var syntheticTail []model.Message
+
+	for _, mev := range turnEvents {
+		p := parseInboxPayload(mev.Payload)
+		if !p.AlreadyAppended {
+			// Materialized immediately before ListMessagesAfterSeq; already at tail.
+			continue
+		}
+		if p.MessageSeq > 0 {
+			foundIdx := -1
+			for i := range recent {
+				if recent[i].Seq == p.MessageSeq {
+					foundIdx = i
+					break
+				}
+			}
+			if foundIdx >= 0 {
+				if lastAsstIdx >= 0 && foundIdx < lastAsstIdx {
+					relocateIdx[foundIdx] = true
+				} else {
+					matchedTailIdx[foundIdx] = true
+				}
+				continue
+			}
+			// MessageSeq was compacted into a checkpoint by the previous turn's
+			// post-turn compaction before this turn ran: re-surface in memory.
+			if strings.TrimSpace(p.Content) != "" {
+				maxSeq++
+				syntheticTail = append(syntheticTail, model.Message{
+					Seq:           maxSeq,
+					BotID:         mev.BotID,
+					PodID:         mev.PodID,
+					Role:          "user",
+					EventType:     mev.EventType,
+					Sender:        p.Sender,
+					SenderPodID:   p.SenderPodID,
+					SenderPodSlug: p.SenderPodSlug,
+					ChainID:       mev.ChainID,
+					HopCount:      mev.HopCount,
+					Content:       p.Content,
+					CreatedAt:     mev.CreatedAt,
+				})
+			}
+			continue
+		}
+
+		// Fallback when MessageSeq == 0 (legacy row or synthetic unit-test event).
+		if strings.TrimSpace(p.Content) == "" {
+			continue
+		}
+		alreadyAtTail := false
+		for i := lastAsstIdx + 1; i < len(recent); i++ {
+			if !matchedTailIdx[i] && recent[i].Role == "user" && recent[i].Content == p.Content {
+				matchedTailIdx[i] = true
+				alreadyAtTail = true
+				break
+			}
+		}
+		if alreadyAtTail {
+			continue
+		}
+		relocated := false
+		for i := lastAsstIdx - 1; i >= 0; i-- {
+			if !relocateIdx[i] && recent[i].Role == "user" && recent[i].Content == p.Content {
+				relocateIdx[i] = true
+				relocated = true
+				break
+			}
+		}
+		if !relocated && (lastAsstIdx >= 0 || len(recent) == 0) {
+			maxSeq++
+			syntheticTail = append(syntheticTail, model.Message{
+				Seq:           maxSeq,
+				BotID:         mev.BotID,
+				PodID:         mev.PodID,
+				Role:          "user",
+				EventType:     mev.EventType,
+				Sender:        p.Sender,
+				SenderPodID:   p.SenderPodID,
+				SenderPodSlug: p.SenderPodSlug,
+				ChainID:       mev.ChainID,
+				HopCount:      mev.HopCount,
+				Content:       p.Content,
+				CreatedAt:     mev.CreatedAt,
+			})
+		}
+	}
+
+	if len(relocateIdx) == 0 && len(syntheticTail) == 0 {
+		return recent
+	}
+
+	reordered := make([]model.Message, 0, len(recent)+len(syntheticTail))
+	if lastAsstIdx >= 0 {
+		for i := 0; i <= lastAsstIdx; i++ {
+			if !relocateIdx[i] {
+				reordered = append(reordered, recent[i])
+			}
+		}
+		for i := 0; i < lastAsstIdx; i++ {
+			if relocateIdx[i] {
+				reordered = append(reordered, recent[i])
+			}
+		}
+		for i := lastAsstIdx + 1; i < len(recent); i++ {
+			reordered = append(reordered, recent[i])
+		}
+	} else {
+		reordered = append(reordered, recent...)
+	}
+	reordered = append(reordered, syntheticTail...)
+	return reordered
 }
 
 // maybeCompact runs the compactor when the watermark (>=75%) is reached.

@@ -46,6 +46,7 @@ type ActorService interface {
 	ResumeBotHops(ctx context.Context, botID string) (int, error)
 	CompactBot(ctx context.Context, botID string) (*model.Checkpoint, error)
 	LiveState(botID string) (model.BotLiveState, bool)
+	RecoverPodInterruptedTurns(ctx context.Context, podID string)
 	// Bot tasks (Slice 4).
 	CreateTask(ctx context.Context, parentBotID, title, description, prompt string, hop int) (model.Bot, error)
 	CloseTaskWithOptions(ctx context.Context, taskID string, opts model.TaskCloseOptions) (model.Bot, error)

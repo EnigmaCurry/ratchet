@@ -426,6 +426,12 @@ func (f *fakeStore) ResumePausedMailbox(ctx context.Context, botID string) (int,
 func (f *fakeStore) ListBotsWithPendingMailbox(ctx context.Context) ([]string, error) {
 	return nil, nil
 }
+func (f *fakeStore) ListProcessingMailboxEvents(ctx context.Context) ([]model.MailboxEvent, error) {
+	return nil, nil
+}
+func (f *fakeStore) ListProcessingMailboxEventsByPod(ctx context.Context, podID string) ([]model.MailboxEvent, error) {
+	return nil, nil
+}
 
 func (f *fakeStore) CreateWebhook(ctx context.Context, wh model.Webhook) (model.Webhook, error) {
 	return wh, nil

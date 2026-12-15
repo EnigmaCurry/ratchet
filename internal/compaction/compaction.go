@@ -399,6 +399,7 @@ func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.C
 			Content: fmt.Sprintf("[Compacted History Checkpoint through seq %d]\n\n%s", checkpoint.CoveredThroughSeq, checkpoint.SummaryMarkdown),
 		})
 	}
+	var active []model.Message
 	for _, m := range recent {
 		if m.Seq <= covered {
 			continue
@@ -408,6 +409,11 @@ func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.C
 		if m.EventType == model.EventErrorNotice || m.Role == "system" {
 			continue
 		}
+		active = append(active, m)
+	}
+	active = orderToolResultsBeforeInterleaved(active)
+
+	for _, m := range active {
 		content := m.Content
 		if m.EventType == model.EventBotMessage {
 			crossPod := m.SenderPodID != "" && m.PodID != "" && m.SenderPodID != m.PodID
@@ -434,14 +440,87 @@ func (c *Compactor) BuildPromptMessages(systemPrefix string, checkpoint *model.C
 			out[len(out)-1].Content += "\n\n" + cm.Content
 			continue
 		}
+		// Merge adjacent plain assistant messages (e.g. on later turns after a
+		// mid-stream inbound user message received a lower seq than Turn 1's
+		// assistant reply, producing [user1, user2, asst1, asst2] in seq order)
+		// so strict alternating Jinja chat templates never see consecutive
+		// assistant roles.
+		if cm.Role == "assistant" && len(out) > 0 && out[len(out)-1].Role == "assistant" && len(out[len(out)-1].ToolCalls) == 0 {
+			switch {
+			case out[len(out)-1].Content == "":
+				out[len(out)-1].Content = cm.Content
+			case cm.Content != "":
+				out[len(out)-1].Content += "\n\n" + cm.Content
+			}
+			out[len(out)-1].ToolCalls = cm.ToolCalls
+			continue
+		}
 		// Strict Jinja guard: llama.cpp chat templates reject a user message
 		// that immediately follows a tool result without an assistant turn
 		// boundary. This happens when a turn suspended on an interview prompt
-		// (role="tool") and the user's reply arrives as the next user message.
+		// (role="tool") and the user's reply arrives as the next user message,
+		// or when an interleaved/recovery user message follows a tool result.
 		if cm.Role == "user" && len(out) > 0 && out[len(out)-1].Role == "tool" {
-			out = append(out, model.ChatMessage{Role: "assistant", Content: "Presented questions to user and awaiting answers."})
+			bridge := "Presented questions to user and awaiting answers."
+			if m.EventType == model.EventSystemNotice || strings.Contains(out[len(out)-1].Content, "interrupted by Ratchet daemon restart") {
+				bridge = "Turn interrupted; reading system recovery notice."
+			} else if m.EventType == model.EventTaskEvent {
+				bridge = "Tool execution complete; reading task event."
+			}
+			out = append(out, model.ChatMessage{Role: "assistant", Content: bridge})
 		}
 		out = append(out, cm)
+	}
+	return out
+}
+
+func matchesAssistantToolCall(asst, candidate model.Message) bool {
+	if candidate.Role != "tool" {
+		return false
+	}
+	tid := strings.TrimSpace(candidate.ToolCallID)
+	for _, tc := range asst.ToolCalls {
+		if strings.TrimSpace(tc.ID) == tid {
+			return true
+		}
+	}
+	return false
+}
+
+// orderToolResultsBeforeInterleaved ensures that whenever an inbound user/task
+// message was persisted to SQLite while a tool batch was in flight (or before
+// restart recovery synthesized an interrupted tool result), all matching
+// role=="tool" results before the next assistant message are placed immediately
+// after their assistant(tool_calls) message without dropping any interleaved
+// messages.
+func orderToolResultsBeforeInterleaved(msgs []model.Message) []model.Message {
+	if len(msgs) < 3 {
+		return msgs
+	}
+	out := make([]model.Message, 0, len(msgs))
+	i := 0
+	for i < len(msgs) {
+		m := msgs[i]
+		if m.Role != "assistant" || len(m.ToolCalls) == 0 {
+			out = append(out, m)
+			i++
+			continue
+		}
+		nextAsst := i + 1
+		for nextAsst < len(msgs) && msgs[nextAsst].Role != "assistant" {
+			nextAsst++
+		}
+		out = append(out, m)
+		var deferred []model.Message
+		for k := i + 1; k < nextAsst; k++ {
+			if matchesAssistantToolCall(m, msgs[k]) {
+				out = append(out, msgs[k])
+			} else {
+				deferred = append(deferred, msgs[k])
+			}
+		}
+		out = append(out, deferred...)
+		i = nextAsst
 	}
 	return out
 }
@@ -561,12 +640,21 @@ func buildGroups(msgs []model.Message, est func(model.Message) int) []msgGroup {
 	for i < len(msgs) {
 		m := msgs[i]
 		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
-			j := i + 1
-			for j < len(msgs) && msgs[j].Role == "tool" {
-				j++
+			end := i + 1
+			for end < len(msgs) && msgs[end].Role == "tool" {
+				end++
 			}
-			groups = append(groups, msgGroup{start: i, end: j, tokens: groupTokens(msgs[i:j], est)})
-			i = j
+			// Extend the group through the last matching tool result before the
+			// next assistant message so an interleaved user/task message persisted
+			// mid-tool-call never causes chooseSplit to separate assistant(ToolCalls)
+			// from its tool result.
+			for k := end; k < len(msgs) && msgs[k].Role != "assistant"; k++ {
+				if matchesAssistantToolCall(m, msgs[k]) {
+					end = k + 1
+				}
+			}
+			groups = append(groups, msgGroup{start: i, end: end, tokens: groupTokens(msgs[i:end], est)})
+			i = end
 		} else {
 			groups = append(groups, msgGroup{start: i, end: i + 1, tokens: est(m)})
 			i++
@@ -591,19 +679,29 @@ func groupTokens(msgs []model.Message, est func(model.Message) int) int {
 func chooseSplit(msgs []model.Message, maxTailTokens int, est func(model.Message) int) int {
 	groups := buildGroups(msgs, est)
 	split := len(msgs)
+	splitGroup := len(groups)
 	tailTokens := 0
 	for g := len(groups) - 1; g >= 0; g-- {
 		grp := groups[g]
 		if tailTokens+grp.tokens <= maxTailTokens {
 			tailTokens += grp.tokens
 			split = grp.start
+			splitGroup = g
 		} else {
 			break
 		}
 	}
 	if split > 0 {
-		for split < len(msgs) && (msgs[split].Role != "user" || msgs[split].EventType == model.EventErrorNotice) {
-			split++
+		for splitGroup < len(groups) {
+			startMsg := msgs[groups[splitGroup].start]
+			if startMsg.Role == "user" && startMsg.EventType != model.EventErrorNotice {
+				split = groups[splitGroup].start
+				break
+			}
+			splitGroup++
+			if splitGroup == len(groups) {
+				split = len(msgs)
+			}
 		}
 	}
 	return split
