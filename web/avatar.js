@@ -40,7 +40,13 @@ import {
 import { MorseKeyer, emitMorsePaddle } from "./morse-paddle.js";
 import { emitOscilloscope } from "./oscilloscope.js";
 import { CrtHeadRenderer, drawCrtHead2D, CRT_RES, CRT_COMPACT_RES } from "./crt-head.js";
-import { PHOSPHOR_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemeId } from "./phosphor-themes.js";
+import { NixieHeadRenderer, drawNixieHead2D, NIXIE_COMPACT_RES } from "./nixie-head.js";
+import { TraceHeadRenderer, drawTraceHead2D, TRACE_COMPACT_RES } from "./trace-head.js";
+import { CreaseHeadRenderer, drawCreaseHead2D, CREASE_COMPACT_RES, creaseTurning } from "./crease-head.js";
+import { ShaderHeadPresenter, drawShaderHead2D, shaderLookKey, shaderState, shaderInfo, setShadersAllowed, onShaderResult } from "./shader-head.js";
+import { emitEcho } from "./echo.js";
+import { emitAxiom } from "./axiom.js";
+import { PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId } from "./phosphor-themes.js";
 
 // ---------------------------------------------------------------------------
 // Tiny vector / matrix math (three.js is intentionally not imported)
@@ -1675,11 +1681,17 @@ class Canvas2DRenderer {
     else if (hid === "goldeneye") this.renderGoldeneye(state);
     else if (hid === "paddle") this.renderFlatBeams(state, emitMorsePaddle);
     else if (hid === "oscilloscope") this.renderFlatBeams(state, emitOscilloscope);
+    else if (hid === "echo") this.renderFlatBeams(state, emitEcho);
+    else if (hid === "axiom") this.renderFlatBeams(state, emitAxiom);
     else if (hid === "crt") drawCrtHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
+    else if (hid === "nixie") drawNixieHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
+    else if (hid === "trace") drawTraceHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
+    else if (hid === "crease") drawCreaseHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
+    else if (hid === "shader" && drawShaderHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state)) return;
     else this.renderRatchet(state);
   }
 
-  // Flat beam heads (Morse paddle, oscilloscope): stroke the same vector beams
+  // Flat beam heads (Morse paddle, oscilloscope, echo, axiom): stroke the same vector beams
   // the WebGL path emits.
   renderFlatBeams(state, emitHead) {
     const c = this.ctx;
@@ -2140,11 +2152,13 @@ class RatchetBeamRenderer {
     this.thickness = compact ? 1.22 : 1;
     this.vertCount = 0;
     const flatHead = normalizeAvatarHead(state.headId);
-    if (flatHead === "paddle" || flatHead === "oscilloscope") {
+    if (flatHead === "paddle" || flatHead === "oscilloscope" || flatHead === "echo" || flatHead === "axiom") {
       // Flat pre-projected beams through the same phosphor pipeline.
       this.head = 0;
       this.thickness = 1;
       if (flatHead === "paddle") emitMorsePaddle(this, state);
+      else if (flatHead === "echo") emitEcho(this, state);
+      else if (flatHead === "axiom") emitAxiom(this, state);
       else emitOscilloscope(this, state);
       return;
     }
@@ -2210,6 +2224,10 @@ class CompositeAvatarRenderer {
     this.ratchet = null;
     this.goldeneye = null;
     this.crt = null;
+    this.nixie = null;
+    this.trace = null;
+    this.crease = null;
+    this.shader = null;
     this.fallback2d = null;
     this.lastKey = "";
     this.onBakeDone = null;
@@ -2247,6 +2265,10 @@ class CompositeAvatarRenderer {
     this.ratchet = null;
     this.goldeneye = null;
     this.crt = null;
+    this.nixie = null;
+    this.trace = null;
+    this.crease = null;
+    this.shader = null;
     this.fallback2d = null;
     if (gl) {
       try {
@@ -2280,23 +2302,59 @@ class CompositeAvatarRenderer {
         if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] crt head init failed:", err);
         this.crt = null;
       }
+      try {
+        this.nixie = new NixieHeadRenderer(this.canvas, gl);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] nixie head init failed:", err);
+        this.nixie = null;
+      }
+      try {
+        this.trace = new TraceHeadRenderer(this.canvas, gl);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] trace head init failed:", err);
+        this.trace = null;
+      }
+      try {
+        this.crease = new CreaseHeadRenderer(this.canvas, gl);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] crease head init failed:", err);
+        this.crease = null;
+      }
+      try {
+        this.shader = new ShaderHeadPresenter(this.canvas, gl);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] shader head init failed:", err);
+        this.shader = null;
+      }
     }
-    if (!this.cyber && !this.ratchet && !this.goldeneye && !this.crt) {
+    if (!this.cyber && !this.ratchet && !this.goldeneye && !this.crt && !this.nixie && !this.trace && !this.crease) {
       this.fallback2d = new Canvas2DRenderer(this.canvas);
     }
   }
 
   isWebGL() {
-    return !!(this.gl && (this.cyber || this.ratchet || this.goldeneye || this.crt));
+    return !!(this.gl && (this.cyber || this.ratchet || this.goldeneye || this.crt || this.nixie || this.trace || this.crease));
   }
 
   render(state) {
-    const headId = normalizeAvatarHead(state.headId);
+    let headId = normalizeAvatarHead(state.headId);
     const compact = !!state.compact;
     if (this.fallback2d) {
       this.applySize(headId, compact);
       this.fallback2d.render(state);
       return;
+    }
+    if (headId === "shader") {
+      // A bot's own shader is drawn in a context of its own and copied in at
+      // whatever size it was given. With no frame to show (it is still being
+      // tried, was switched off, or is not allowed here) the default head stands in.
+      if (this.shader && this.shader.render(state)) {
+        this.lastKey = "shader";
+        this.canvas.classList.remove("is-pixelated");
+        return;
+      }
+      headId = "ratchet";
+      state = Object.assign({}, state, { headId });
     }
     this.applySize(headId, compact);
     if (headId === "cyber") {
@@ -2305,6 +2363,12 @@ class CompositeAvatarRenderer {
       if (this.goldeneye) this.goldeneye.renderAvatarState(state);
     } else if (headId === "crt") {
       if (this.crt) this.crt.render(state);
+    } else if (headId === "nixie") {
+      if (this.nixie) this.nixie.render(state);
+    } else if (headId === "trace") {
+      if (this.trace) this.trace.render(state);
+    } else if (headId === "crease") {
+      if (this.crease) this.crease.render(state);
     } else if (this.ratchet) {
       this.ratchet.render(state);
     }
@@ -2332,6 +2396,24 @@ class CompositeAvatarRenderer {
       this.canvas.width = sz;
       this.canvas.height = sz;
       this.canvas.classList.toggle("is-pixelated", !compact);
+    } else if (headId === "nixie") {
+      // Smooth, and sharp enough for the mouth's electrodes to read.
+      const sz = compact ? NIXIE_COMPACT_RES : Math.min(640, Math.max(320, Math.round(300 * (window.devicePixelRatio || 1))));
+      this.canvas.width = sz;
+      this.canvas.height = sz;
+      this.canvas.classList.remove("is-pixelated");
+    } else if (headId === "trace") {
+      // Smooth, and sharp enough for the circuit traces to read.
+      const sz = compact ? TRACE_COMPACT_RES : Math.min(640, Math.max(320, Math.round(300 * (window.devicePixelRatio || 1))));
+      this.canvas.width = sz;
+      this.canvas.height = sz;
+      this.canvas.classList.remove("is-pixelated");
+    } else if (headId === "crease") {
+      // Smooth, and sharp enough for the crease lines to read.
+      const sz = compact ? CREASE_COMPACT_RES : Math.min(720, Math.max(320, Math.round(320 * (window.devicePixelRatio || 1))));
+      this.canvas.width = sz;
+      this.canvas.height = sz;
+      this.canvas.classList.remove("is-pixelated");
     } else {
       const sz = compact ? 128 : Math.min(720, Math.max(320, Math.round(280 * (window.devicePixelRatio || 1))));
       this.canvas.width = sz;
@@ -2371,6 +2453,12 @@ const AVATAR_HEADS = [
   { id: "paddle", label: "paddle (Morse iambic key)", hasOwnNameplate: false },
   { id: "oscilloscope", label: "oscilloscope (Lissajous trace)", hasOwnNameplate: false },
   { id: "crt", label: "crt (robot with a CRT head)", hasOwnNameplate: false },
+  { id: "echo", label: "echo (sliced hologram head)", hasOwnNameplate: false },
+  { id: "nixie", label: "nixie (vacuum-tube robot head)", hasOwnNameplate: false },
+  { id: "trace", label: "trace (transparent circuitry head)", hasOwnNameplate: false },
+  { id: "crease", label: "crease (kinetic origami sculpture)", hasOwnNameplate: false },
+  { id: "axiom", label: "axiom (nested geometric solids)", hasOwnNameplate: false },
+  { id: "shader", label: "shader (written by the bot)", hasOwnNameplate: false },
 ];
 
 // Normalize any stored / legacy head id down to one of the catalog entries:
@@ -2379,6 +2467,12 @@ const AVATAR_HEADS = [
 //   "paddle" -> "paddle" (vector Morse iambic paddle)
 //   "oscilloscope" -> "oscilloscope" (vector X-Y scope, voice as a Lissajous trace)
 //   "crt", "crt-head" -> "crt" (low-poly robot with a pixel face on a CRT head)
+//   "echo" -> "echo" (holographic head rebuilt from stacked scan slices)
+//   "nixie" -> "nixie" (hanging electromechanical head with vacuum-tube eyes)
+//   "trace" -> "trace" (transparent head with its circuitry on show)
+//   "axiom" -> "axiom" (four nested Platonic solids, no face)
+//   "crease" -> "crease" (folding origami sculpture, no face)
+//   "shader" -> "shader" (a fragment shader the bot wrote, in avatar_config.shader)
 //   "" (unset), "default", "ratchet", or anything unknown -> "ratchet" (default)
 function normalizeAvatarHead(id) {
   const v = String(id || "").trim().toLowerCase();
@@ -2387,6 +2481,12 @@ function normalizeAvatarHead(id) {
   if (v === "paddle") return "paddle";
   if (v === "oscilloscope") return "oscilloscope";
   if (v === "crt" || v === "crt-head") return "crt";
+  if (v === "echo") return "echo";
+  if (v === "nixie") return "nixie";
+  if (v === "trace") return "trace";
+  if (v === "crease") return "crease";
+  if (v === "axiom") return "axiom";
+  if (v === "shader") return "shader";
   return "ratchet";
 }
 
@@ -2670,10 +2770,15 @@ function frame(now) {
   rafId = null;
   if (!isVisible()) return;
   rafId = requestAnimationFrame(frame);
-  // The Morse paddle keys 60 ms dits, and the oscilloscope trace follows the
-  // voice directly, so both need full frame rate while talking.
-  const fastHead = currentHeadId === "paddle" || currentHeadId === "oscilloscope";
-  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && fastHead) ? 16 : 48;
+  // The Morse paddle keys 60 ms dits, and the oscilloscope trace and echo's
+  // slices follow the voice directly, so they need full frame rate while talking.
+  const fastHead = currentHeadId === "paddle" || currentHeadId === "oscilloscope" || currentHeadId === "echo" || currentHeadId === "nixie" || currentHeadId === "trace" || currentHeadId === "axiom" || currentHeadId === "crease";
+  // Trace's and axiom's signals race round while they think, and crease's
+  // folds circle its wings, which needs it too. So does crease turning right
+  // round, which it also does when left alone.
+  const racing = ((currentHeadId === "trace" || currentHeadId === "axiom" || currentHeadId === "crease") && busyMix > 0.05) || (currentHeadId === "crease" && creaseTurning());
+  // A bot's own shader usually moves all the time, so it idles at 30 frames a second.
+  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && (fastHead || currentHeadId === "shader")) || racing ? 16 : currentHeadId === "shader" ? 32 : 48;
   if (now - last < minFrameMs) return;
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
@@ -2989,10 +3094,11 @@ function avatarLookConfig(headId, avatarConfig) {
     if (typeof avatarConfig === "string") return avatarConfig;
     return avatarConfig && typeof avatarConfig === "object" ? JSON.stringify(avatarConfig) : "";
   }
+  if (norm === "shader") return shaderLookKey(avatarConfig);
   const key = PHOSPHOR_THEME_KEYS[norm];
   if (key) {
     const theme = phosphorThemeId(avatarConfig, norm);
-    return theme === "green" ? "" : JSON.stringify({ [key]: theme });
+    return theme === phosphorThemesFor(norm)[0].id ? "" : JSON.stringify({ [key]: theme });
   }
   return "";
 }
@@ -3004,7 +3110,8 @@ function getStaticAvatarDataURL(headId, avatarConfig = null) {
   if (typeof document === "undefined") return "";
   const norm = normalizeAvatarHead(headId);
   const cfgStr = avatarLookConfig(norm, avatarConfig);
-  const bakedKey = norm === "cyber" ? (getRig("cyber").baked ? "1" : "0") : "1";
+  // (A shader head is the default head until its shader has been tried, and again if it fails.)
+  const bakedKey = norm === "cyber" ? (getRig("cyber").baked ? "1" : "0") : norm === "shader" ? shaderState(cfgStr) : "1";
   const cacheKey = norm + "\u0000" + cfgStr + "\u0000" + bakedKey;
   if (staticAvatarCache.has(cacheKey)) {
     return staticAvatarCache.get(cacheKey);
@@ -3044,6 +3151,23 @@ function refreshStaticAvatarsInDOM() {
   }
 }
 
+// A bot's shader has been tried: the still frame for thumbnails and chat
+// avatars is ready, or it failed and they go back to the default head. Either
+// way they are redrawn, and whoever is listening is told how it went.
+let shaderReportFn = null;
+onShaderResult((result) => {
+  staticAvatarCache.clear();
+  refreshStaticAvatarsInDOM();
+  if (mounted && isVisible()) paintThumbnails();
+  if (shaderReportFn) {
+    try {
+      shaderReportFn(result);
+    } catch {
+      /* no-op */
+    }
+  }
+});
+
 function thumbState(headId, open, wide, round, avatarConfig = null) {
   const norm = normalizeAvatarHead(headId);
   const cyber = norm === "cyber";
@@ -3069,7 +3193,7 @@ function thumbState(headId, open, wide, round, avatarConfig = null) {
     R9,
     MHead,
     amber: [0.7, 0.54, 0.13],
-    yaw: norm === "goldeneye" ? 0.10 : norm === "crt" ? 0.24 : 0,
+    yaw: norm === "goldeneye" ? 0.10 : norm === "crt" ? 0.24 : norm === "nixie" ? 0.2 : norm === "trace" ? 0.16 : 0,
     pitch: 0,
     roll: 0,
     bobZ: 0,
@@ -3669,6 +3793,13 @@ const avatarTV = {
   getTrackingState,
   destroy,
   isVisible,
+  // Bots' own shaders: whether this server lets them run, who hears how each
+  // one fared, and where the shader in an avatar_config stands.
+  setShadersAllowed,
+  setShaderReportFn(fn) {
+    shaderReportFn = typeof fn === "function" ? fn : null;
+  },
+  shaderInfo,
 };
 
 if (typeof window !== "undefined") {
@@ -3701,8 +3832,8 @@ export {
   GOLDENEYE_PRESETS,
   GOLDENEYE_SHAPES,
   RATCHET_THEMES,
-  PHOSPHOR_THEMES,
   PHOSPHOR_THEME_KEYS,
+  phosphorThemesFor,
   phosphorThemeId,
   RATCHET_HEAD_SHAPES,
   RATCHET_TORSO_SHAPES,

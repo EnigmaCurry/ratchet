@@ -169,6 +169,16 @@ URL is also in `just logs` from first boot.
 - **Android app and push:** `RATCHET_ANDROID_PACKAGE` and
   `RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS`; see
   [android-twa.md](android-twa.md) and [android/README.md](../android/README.md).
+- **Bot-written avatar shaders:** set `RATCHET_AVATAR_SHADERS=true` to let a
+  bot draw its own avatar with a GLSL fragment shader (`configure_avatar`'s
+  `shader_source`). It is off by default because the shader is code a bot
+  wrote, and it runs in the browser of everyone who looks at that bot. A
+  shader cannot read the page or reach the network; what it can do is draw
+  slowly. So the browser runs it in a WebGL context of its own, times it
+  before and while it is shown, gives a slow one fewer pixels and then
+  switches it off, and will not run again one that froze the page. The bot
+  is told the compile error or the size its shader runs at. Choosing another
+  head in Bot Settings always works, whatever the shader does.
 - **Per-Pod resource limits:** `RATCHET_POD_DEFAULT_CPUS`,
   `RATCHET_POD_DEFAULT_MEMORY_MB`, and the ceilings `RATCHET_POD_MAX_CPUS`,
   `RATCHET_POD_MAX_MEMORY_MB`.

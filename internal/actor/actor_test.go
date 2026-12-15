@@ -2179,6 +2179,148 @@ func TestConfigureAvatarTool(t *testing.T) {
 		t.Fatal("configure_avatar accepted an unknown crt_theme")
 	}
 
+	// The oscilloscope keeps its own theme, beside the crt one.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{
+		"avatar_head":        "oscilloscope",
+		"oscilloscope_theme": "purple",
+	}); err != nil {
+		t.Fatalf("configure_avatar oscilloscope: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if got.AvatarHead != model.AvatarHeadOscilloscope || cfg["scopeTheme"] != "purple" || cfg["crtTheme"] != "amber" {
+		t.Fatalf("oscilloscope head = %q, cfg = %v", got.AvatarHead, cfg)
+	}
+
+	// Echo has its own theme list.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{
+		"avatar_head": "echo",
+		"echo_theme":  "crimson",
+	}); err != nil {
+		t.Fatalf("configure_avatar echo: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if got.AvatarHead != model.AvatarHeadEcho || cfg["echoTheme"] != "crimson" {
+		t.Fatalf("echo head = %q, cfg = %v", got.AvatarHead, cfg)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"crt_theme": "cyan"}); err == nil {
+		t.Fatal("configure_avatar accepted an echo-only theme for crt_theme")
+	}
+
+	// Nixie has its own theme list too.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{
+		"avatar_head": "nixie",
+		"nixie_theme": "cyan",
+	}); err != nil {
+		t.Fatalf("configure_avatar nixie: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if got.AvatarHead != model.AvatarHeadNixie || cfg["nixieTheme"] != "cyan" || cfg["echoTheme"] != "crimson" {
+		t.Fatalf("nixie head = %q, cfg = %v", got.AvatarHead, cfg)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"nixie_theme": "teal"}); err == nil {
+		t.Fatal("configure_avatar accepted an unknown nixie_theme")
+	}
+
+	// Trace is a head with no options of its own.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"avatar_head": "trace"}); err != nil {
+		t.Fatalf("configure_avatar trace: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	if got.AvatarHead != model.AvatarHeadTrace {
+		t.Fatalf("trace head = %q", got.AvatarHead)
+	}
+
+	// Axiom takes a theme and a projection.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{
+		"avatar_head":      "axiom",
+		"axiom_theme":      "amber",
+		"axiom_projection": "perspective",
+	}); err != nil {
+		t.Fatalf("configure_avatar axiom: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if got.AvatarHead != model.AvatarHeadAxiom || cfg["axiomTheme"] != "amber" || cfg["axiomProjection"] != "perspective" || cfg["nixieTheme"] != "cyan" {
+		t.Fatalf("axiom head = %q, cfg = %v", got.AvatarHead, cfg)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"axiom_projection": "fisheye"}); err == nil {
+		t.Fatal("configure_avatar accepted an unknown axiom_projection")
+	}
+
+	// Crease is selectable and has no options of its own.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"avatar_head": "crease"}); err != nil {
+		t.Fatalf("configure_avatar crease: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	if got.AvatarHead != model.AvatarHeadCrease {
+		t.Fatalf("crease head = %q", got.AvatarHead)
+	}
+
+	// A shader head of the bot's own: refused unless the server allows it.
+	shader := "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  fragColor = vec4(fragCoord / iResolution.xy, uMouth.x, 1.0);\n}"
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": shader}); err == nil || !strings.Contains(err.Error(), "turned off") {
+		t.Fatalf("configure_avatar took a shader with shaders off: %v", err)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"avatar_head": "shader"}); err == nil {
+		t.Fatal("configure_avatar chose the shader head with shaders off")
+	}
+	env.engine.deps.Cfg.AvatarShaders = true
+	oldWait := shaderReportWait
+	shaderReportWait = 0
+	defer func() { shaderReportWait = oldWait }()
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"avatar_head": "shader"}); err == nil {
+		t.Fatal("configure_avatar chose the shader head with no shader")
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": "void main() { gl_FragColor = vec4(1.0); }"}); err == nil {
+		t.Fatal("configure_avatar took a shader that defines main()")
+	}
+	out, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": shader})
+	if err != nil {
+		t.Fatalf("configure_avatar shader: %v", err)
+	}
+	if !strings.Contains(out, "No browser has reported") || strings.Contains(out, "mainImage") {
+		t.Fatalf("shader result should note the missing report and leave the source out: %s", out)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	var shaderCfg map[string]any
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &shaderCfg)
+	shaderID := model.AvatarShaderID(shader + "\n")
+	if got.AvatarHead != model.AvatarHeadShader || shaderCfg["shader"] != shader+"\n" || shaderCfg["shaderId"] != shaderID {
+		t.Fatalf("shader not stored: head %q id %v want %s", got.AvatarHead, shaderCfg["shaderId"], shaderID)
+	}
+	if shaderCfg["ratchetTheme"] != "outrun" {
+		t.Fatalf("setting a shader lost the ratchet config: %v", shaderCfg["ratchetTheme"])
+	}
+	// A browser's report of that shader comes back in the tool result, and a
+	// report of some other shader is dropped when the source changes.
+	shaderCfg["shaderStatus"] = map[string]any{"id": shaderID, "ok": false, "stage": "compile", "message": "ERROR: line 2: 'wobble' : undeclared identifier"}
+	withStatus, _ := json.Marshal(shaderCfg)
+	got.AvatarConfig = string(withStatus)
+	if _, err = env.store.UpdateBot(ctx, got); err != nil {
+		t.Fatalf("UpdateBot: %v", err)
+	}
+	out, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": shader})
+	if err != nil || !strings.Contains(out, "undeclared identifier") || !strings.Contains(out, "switched off") {
+		t.Fatalf("shader result should carry the browser's report: %v %s", err, out)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": strings.Replace(shader, "uMouth.x", "uTalk", 1)}); err != nil {
+		t.Fatalf("configure_avatar second shader: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	if strings.Contains(got.AvatarConfig, "shaderStatus") {
+		t.Fatalf("a new shader kept the old one's report: %s", got.AvatarConfig)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": "clear"}); err != nil {
+		t.Fatalf("configure_avatar clear shader: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	if got.AvatarHead != model.AvatarHeadRatchet || strings.Contains(got.AvatarConfig, "shader") {
+		t.Fatalf("clearing the shader left head %q config %s", got.AvatarHead, got.AvatarConfig)
+	}
+
 	// A bot_updated SSE event was broadcast for the bot.
 	sawBotUpdated := false
 loop:

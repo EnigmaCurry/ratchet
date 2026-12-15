@@ -33,6 +33,7 @@ type MeResponse struct {
 	WebAuthnCount          int     `json:"webauthn_count"`
 	ImageGenEnabled        bool    `json:"image_gen_enabled"`
 	ImageGenModel          string  `json:"image_gen_model,omitempty"`
+	AvatarShadersEnabled   bool    `json:"avatar_shaders_enabled"`
 }
 
 // AccountProfileResponse is returned by GET/PUT /api/account/profile.

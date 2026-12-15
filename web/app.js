@@ -1,4 +1,4 @@
-import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
+import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
 import { paintGoldeneyeTemplate, paintGoldeneyeTorsoTemplate, GOLDENEYE_TORSO_PRESETS, GOLDENEYE_TORSO_STYLES } from "/goldeneye.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -2522,6 +2522,33 @@ function openTaskMenu(trigger) {
   openContextMenu(trigger, items);
 }
 
+// This browser has tried a bot's own avatar shader: tell the server how it
+// went (it runs, or the compile error, or that it was too slow), so that the
+// bot that wrote it can read the result and fix it. Only an editor of the
+// bot's pod may file a report; anyone else's is refused, which is fine.
+function reportAvatarShader(result) {
+  if (!result || !result.shaderId) return;
+  const needle = JSON.stringify(result.shaderId);
+  for (const bot of allBots()) {
+    const raw = bot.avatar_config || "";
+    if (!raw.includes(needle)) continue;
+    let cfg = null;
+    try {
+      cfg = JSON.parse(raw);
+    } catch {
+      cfg = null;
+    }
+    if (!cfg || cfg.shaderId !== result.shaderId) continue;
+    const was = cfg.shaderStatus;
+    if (was && was.id === result.shaderId && Boolean(was.ok) === result.ok && (result.ok ? was.resolution === result.resolution : was.stage === result.stage)) continue;
+    fetch(`/api/bots/${encodeURIComponent(bot.id)}/avatar/shader-report`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shader_id: result.shaderId, ok: result.ok, stage: result.stage, message: result.message, resolution: result.resolution, frame_ms: result.frameMs }),
+    }).catch(() => {});
+  }
+}
+
 // Clear any selection, unread, speech, or stream state for a bot that was
 // archived or permanently deleted. Picks a sane active-bot replacement when the
 // affected bot was the one being viewed.
@@ -2689,6 +2716,7 @@ function mountAvatarTV() {
   try {
     window.avatarTV.mount($("#avatar-tv-dock"));
     window.avatarTV.setSampleSpeech(sampleSpeech);
+    window.avatarTV.setShaderReportFn(reportAvatarShader);
     window.avatarTV.setSidebarCollapsedCb(() => sidebarCollapsed() && !avatarTvPopped);
     syncAvatarTVMeta();
   } catch {
@@ -10701,6 +10729,15 @@ async function togglePodSkill(podId, cb) {
 const GOLDENEYE_CONFIG_KEYS = ["preset", "shape", "eyeColor", "texture", "torsoPreset", "torsoStyle", "torsoTexture", "retro"];
 const RATCHET_CONFIG_KEYS = ["ratchetTheme", "ratchetColors", "headShape", "torsoShape", "ratchetMorph", "chestStyle", "chestIcon", "chestSvg", "title"];
 
+// <option>s for the colour themes a phosphor head offers, with the bot's
+// current theme for that head selected.
+function phosphorThemeOptions(head, avatarConfig) {
+  const current = phosphorThemeId(avatarConfig || "", head);
+  return phosphorThemesFor(head)
+    .map((t) => `<option value="${escAttr(t.id)}" ${t.id === current ? "selected" : ""}>${esc(t.label)}</option>`)
+    .join("");
+}
+
 // Writes the colour theme picked in the bot form into `cfg`, for the heads
 // whose only option is a phosphor colour theme.
 function applyPhosphorThemeFromForm(cfg, form, head) {
@@ -11223,10 +11260,9 @@ function openBotModal(existing, podId, opts = {}) {
       </div>
     </div>`;
 
-  const phosphorTheme = phosphorThemeId(b.avatar_config || "", avatarHead);
   const phosphorPanel = `
     <div id="bot-phosphor-panel" class="vault-pod-box" style="margin:6px 0 12px" ${PHOSPHOR_THEME_KEYS[avatarHead] ? "" : "hidden"}>
-      ${field("Color theme", `<select name="phosphor_theme" id="bot-phosphor-theme">${PHOSPHOR_THEMES.map((t) => `<option value="${escAttr(t.id)}" ${t.id === phosphorTheme ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select>`)}
+      ${field("Color theme", `<select name="phosphor_theme" id="bot-phosphor-theme">${phosphorThemeOptions(avatarHead, b.avatar_config)}</select>`)}
     </div>`;
 
   const pod = state.pods.find((p) => p.id === podId) || null;
@@ -11251,7 +11287,7 @@ function openBotModal(existing, podId, opts = {}) {
         ${field("Description (Pod Roster)", `<input type="text" name="description" value="${escAttr(b.description || "")}" placeholder="Writes and edits code in /workspace/projects">`)}
         <div class="field-row">
           ${field("Voice (Phonon TTS)", `<div style="display:flex; gap:6px; align-items:center"><select name="tts_voice" id="bot-tts-voice-select" style="flex:1">${renderVoiceOptions(b.tts_voice)}</select><button type="button" class="btn small" id="bot-tts-preview-btn" data-action="preview-bot-voice" ${!ttsServerEnabled() ? `disabled title="Phonon TTS is not configured on the server"` : `title="Hear a sample in this voice"`}>▶ Preview</button></div>`)}
-          ${field("Avatar (TV shader)", `<select name="avatar_head" id="bot-avatar-head-select">${AVATAR_HEADS.map((h) => `<option value="${escAttr(h.id)}" ${h.id === avatarHead ? "selected" : ""}>${esc(h.label)}</option>`).join("")}</select>`, "Shader head shown on the TV set and beside this bot in the sidebar")}
+          ${field("Avatar (TV shader)", `<select name="avatar_head" id="bot-avatar-head-select">${AVATAR_HEADS.filter((h) => h.id !== "shader" || h.id === avatarHead || (state.me && state.me.avatar_shaders_enabled)).map((h) => `<option value="${escAttr(h.id)}" ${h.id === avatarHead ? "selected" : ""}>${esc(h.label)}</option>`).join("")}</select>`, "Shader head shown on the TV set and beside this bot in the sidebar")}
         </div>
         <div class="field">
           <label>Voice style</label>
@@ -11418,12 +11454,12 @@ function openBotModal(existing, podId, opts = {}) {
         syncAvatarTVMeta();
       };
       if (avatarSel) {
-        // A bot keeps a separate theme for each phosphor head, so the picker
-        // follows the head that is selected.
+        // Each phosphor head has its own themes and a bot keeps a separate
+        // choice for each, so the picker follows the head that is selected.
         avatarSel.addEventListener("change", () => {
           const head = normalizeAvatarHead(avatarSel.value);
           if (phosphorSel && PHOSPHOR_THEME_KEYS[head]) {
-            phosphorSel.value = phosphorThemeId(existing ? existing.avatar_config : "", head);
+            phosphorSel.innerHTML = phosphorThemeOptions(head, existing ? existing.avatar_config : "");
           }
           syncModalAvatarPreview();
         });
@@ -11879,6 +11915,8 @@ function displayNameForMe(me = state.me) {
 
 function updateMe(me) {
   state.me = me;
+  // Bots' own avatar shaders run only where the server allows them.
+  avatarTV.setShadersAllowed(Boolean(me && me.avatar_shaders_enabled));
   state.authMode = (me && me.auth_mode) || "proxy";
 }
 

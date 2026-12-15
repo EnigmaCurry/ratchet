@@ -42,14 +42,21 @@
 // `R.beam([x0, y0], [x1, y1], [r, g, b], radius, gain)` in the same 1400-unit
 // ("ratchet") beam coordinate space the vector-CRT head uses.
 
+import { phosphorThemeId } from "./phosphor-themes.js";
+
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 const lerp = (a, b, f) => a + (b - a) * f;
 const mix3 = (a, b, f) => [lerp(a[0], b[0], f), lerp(a[1], b[1], f), lerp(a[2], b[2], f)];
 const TAU = Math.PI * 2;
 
-const GRID = [0.06, 0.55, 0.62];
-const TRACE = [0.22, 1.0, 0.5];
-const HOT = [0.9, 1.0, 0.72];
+// Colours per theme (avatar_config "scopeTheme"): the graticule, the trace,
+// and the trace at its loudest.
+const PALETTES = {
+  green: { grid: [0.06, 0.55, 0.62], trace: [0.22, 1.0, 0.5], hot: [0.9, 1.0, 0.72] },
+  amber: { grid: [0.62, 0.3, 0.05], trace: [1.0, 0.6, 0.12], hot: [1.0, 0.93, 0.66] },
+  greyscale: { grid: [0.36, 0.38, 0.4], trace: [0.8, 0.84, 0.82], hot: [1.0, 1.0, 1.0] },
+  purple: { grid: [0.3, 0.2, 0.68], trace: [0.72, 0.36, 1.0], hot: [0.97, 0.84, 1.0] },
+};
 
 // Squiggle harmonics: [cycles around the figure, travel speed (rad/s),
 // x phase, y phase, weight in dull speech, weight in bright speech].
@@ -126,7 +133,7 @@ const DOODLES = {
 };
 
 // state: { t, compact, open, wide, round, browSmooth, blinkSmooth, gazeSmoothX,
-//          gazeSmoothY, talk, busy }
+//          gazeSmoothY, talk, busy, avatarConfig }
 export function emitOscilloscope(R, state) {
   const st = state || {};
   const compact = !!st.compact;
@@ -141,6 +148,8 @@ export function emitOscilloscope(R, state) {
   const blink = clamp(st.blinkSmooth || 0, 0, 1);
   const gazeX = clamp(st.gazeSmoothX || 0, -1, 1);
   const gazeY = clamp(st.gazeSmoothY || 0, -1, 1); // positive looks up
+
+  const { grid: GRID, trace: TRACE, hot: HOT } = PALETTES[phosphorThemeId(st.avatarConfig, "oscilloscope")] || PALETTES.green;
 
   const W = compact ? 1.25 : 1;
   const seg = (a, b, c, r = 2.4, k = 1) => R.beam(a, b, c, r * W, k);

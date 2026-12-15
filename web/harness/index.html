@@ -128,6 +128,11 @@
         <label for="cfg">avatar_config</label>
         <textarea id="cfg" rows="3" spellcheck="false" placeholder='{"ratchetTheme":"outrun"}'></textarea>
       </div>
+      <div class="row">
+        <label for="shader">Shader (head "shader")</label>
+        <textarea id="shader" rows="6" spellcheck="false" placeholder="void mainImage(out vec4 fragColor, in vec2 fragCoord) { ... }"></textarea>
+      </div>
+      <p class="note" id="shader-status" style="white-space: pre-wrap"></p>
       <p class="note" id="msg"></p>
       <pre class="readout" id="readout"></pre>
     </div>
