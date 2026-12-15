@@ -93,6 +93,21 @@ const MIN_SIDE_BY_SIDE_SHELL_PX = 1100;
 // side-by-side with the tree rail; below it the viewer shows alone with a tree
 // toggle, so Chat is never squashed.
 const WIDE_WORKSPACE_SHELL_PX = 1460;
+// Simultaneous Files + Terminal split thresholds:
+// - Horizontal split (stacked: Files on top, Terminal on bottom) fits whenever
+//   Chat + Workspace sit side-by-side (>= 1100px shell) AND the viewport is
+//   tall enough (>= 560px) for both panes to show comfortable rows.
+// - Vertical split (side-by-side: Chat + Files + Terminal across 3 columns)
+//   requires wider horizontal room (>= 1360px shell) and >= 340px height.
+const MIN_SPLIT_HORIZONTAL_SHELL_PX = 1100;
+const MIN_SPLIT_HORIZONTAL_HEIGHT_PX = 560;
+const MIN_SPLIT_VERTICAL_SHELL_PX = 1360;
+const MIN_SPLIT_VERTICAL_HEIGHT_PX = 340;
+const WS_SPLIT_RESIZER_PX = 6;
+const WS_SPLIT_MIN_PANE_HEIGHT_PX = 140;
+const WS_SPLIT_MIN_FILES_WIDTH_PX = 240;
+const WS_SPLIT_MIN_TERM_WIDTH_PX = 280;
+const WS_FILES_SIDE_BY_SIDE_MIN_PX = 540;
 // File tree rail sizing when side-by-side with the preview column: initial
 // width is treated as the minimum, and widening the tree always preserves at
 // least a reachable sliver of the preview pane on the right.
@@ -100,6 +115,7 @@ const WS_TREE_MIN_PX = 232;
 const WS_PREVIEW_MIN_SLIVER_PX = 120;
 const WS_TREE_RESIZER_PX = 6;
 let lastWorkspaceBreakpoint = null;
+let lastWorkspaceLayoutKey = null;
 
 function workspaceShellWidth() {
   const w = window.innerWidth || document.documentElement.clientWidth || 0;
@@ -107,10 +123,45 @@ function workspaceShellWidth() {
   return Math.max(0, w - sidebarW);
 }
 
+function workspaceViewportHeight() {
+  return window.innerHeight || document.documentElement.clientHeight || 0;
+}
+
 function isNarrowWorkspace() {
   const w = window.innerWidth || document.documentElement.clientWidth || 0;
   if (w <= 640) return true;
   return workspaceShellWidth() < MIN_SIDE_BY_SIDE_SHELL_PX;
+}
+
+function canSplitWorkspaceHorizontal() {
+  if (isNarrowWorkspace()) return false;
+  return (
+    workspaceShellWidth() >= MIN_SPLIT_HORIZONTAL_SHELL_PX &&
+    workspaceViewportHeight() >= MIN_SPLIT_HORIZONTAL_HEIGHT_PX
+  );
+}
+
+function canSplitWorkspaceVertical() {
+  if (isNarrowWorkspace()) return false;
+  return (
+    workspaceShellWidth() >= MIN_SPLIT_VERTICAL_SHELL_PX &&
+    workspaceViewportHeight() >= MIN_SPLIT_VERTICAL_HEIGHT_PX
+  );
+}
+
+function canSplitWorkspace() {
+  return canSplitWorkspaceHorizontal() || canSplitWorkspaceVertical();
+}
+
+function canFlipSplitOrientation() {
+  return canSplitWorkspaceHorizontal() && canSplitWorkspaceVertical();
+}
+
+function effectiveSplitOrientation() {
+  if (state.workspaceSplitOrientation === "vertical") {
+    return canSplitWorkspaceVertical() ? "vertical" : "horizontal";
+  }
+  return canSplitWorkspaceHorizontal() ? "horizontal" : "vertical";
 }
 
 // Breakpoint buckets used to lay out the tree rail + file viewer columns.
@@ -122,15 +173,27 @@ function workspaceBreakpoint() {
   return "medium";
 }
 
+function workspaceResponsiveLayoutKey() {
+  return [
+    workspaceBreakpoint(),
+    canSplitWorkspace() ? 1 : 0,
+    canSplitWorkspaceHorizontal() ? 1 : 0,
+    canSplitWorkspaceVertical() ? 1 : 0,
+  ].join("|");
+}
+
 function syncResponsiveWorkspaceMode() {
   const breakpoint = workspaceBreakpoint();
-  if (lastWorkspaceBreakpoint === breakpoint) {
+  const layoutKey = workspaceResponsiveLayoutKey();
+  if (lastWorkspaceLayoutKey === layoutKey) {
     applyWorkspaceSplit();
+    requestAnimationFrame(fitActiveTerminal);
     return;
   }
   const prevBreakpoint = lastWorkspaceBreakpoint;
   const wasSideBySide = prevBreakpoint === "wide" || prevBreakpoint === "medium";
   lastWorkspaceBreakpoint = breakpoint;
+  lastWorkspaceLayoutKey = layoutKey;
   // When crossing from side-by-side down into single-pane mode, hide the
   // file browser so the chat log stays visible and unsquashed.
   if ((breakpoint === "narrow" || breakpoint === "phone") && wasSideBySide) {
@@ -142,6 +205,7 @@ function syncResponsiveWorkspaceMode() {
   applyWorkspaceLayout();
   syncWorkspacePane();
   if (selectedBot()) updateThreadHead(selectedBot());
+  requestAnimationFrame(fitActiveTerminal);
 }
 
 const state = {
@@ -180,7 +244,10 @@ const state = {
   stepUpToken: "", // ephemeral 5-minute Vault step-up token for backup key edits
   stepUpExpiresAt: 0,
   oneTimeRecoveryKey: "", // shown once in Security modal after Vault init / key rotation
-  workspaceView: "files", // "hidden" | "files" | "terminal" (wide/medium screens)
+  workspaceView: "files", // "hidden" | "files" | "terminal" | "split" (wide/medium screens)
+  workspacePrimaryPane: "files", // "files" | "terminal" fallback when "split" is constrained to 1 pane
+  workspaceSplitOrientation: "horizontal", // "horizontal" (stacked) | "vertical" (side-by-side)
+  workspaceSplitRatio: null, // custom Files fraction (0.15..0.85) inside #ws-split-body (null = 0.5)
   mobileActivePane: "chat", // "chat" | "files" | "terminal" on narrow windows/phones
   unreadShownFile: false, // badge dot on the narrow Files tab when show_file fires off-screen
   workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
@@ -321,12 +388,36 @@ function persistSelectedBot() {
 // "ratchet.filesPaneOpen" boolean flag).
 function workspaceViewInitial() {
   const v = storageGet("ratchet.workspaceView");
-  if (v === "hidden" || v === "files" || v === "terminal") return v;
+  if (v === "hidden" || v === "files" || v === "terminal" || v === "split") return v;
   if (storageGet("ratchet.filesPaneOpen") === "0") return "hidden";
   return "files";
 }
 function persistWorkspaceView() {
   storageSet("ratchet.workspaceView", state.workspaceView);
+}
+
+function workspacePrimaryPaneInitial(initialView) {
+  const v = storageGet("ratchet.workspacePrimaryPane");
+  if (v === "files" || v === "terminal") return v;
+  return initialView === "terminal" ? "terminal" : "files";
+}
+function persistWorkspacePrimaryPane() {
+  storageSet("ratchet.workspacePrimaryPane", state.workspacePrimaryPane);
+}
+
+function workspaceSplitOrientationInitial() {
+  const v = storageGet("ratchet.workspaceSplitOrientation");
+  return v === "vertical" ? "vertical" : "horizontal";
+}
+function persistWorkspaceSplitOrientation() {
+  storageSet("ratchet.workspaceSplitOrientation", state.workspaceSplitOrientation);
+}
+
+function workspaceSplitRatioInitial() {
+  const v = storageGet("ratchet.workspaceSplitRatio");
+  if (v === null || v === "") return null;
+  const n = parseFloat(v);
+  return Number.isFinite(n) && n >= 0.1 && n <= 0.9 ? Math.min(0.85, Math.max(0.15, n)) : null;
 }
 
 // Custom splitter width (integer pixels, or null when the user hasn't set one).
@@ -1600,7 +1691,7 @@ function renderHeader() {
     bot && pod
       ? [
           taskCloseReopenBtn,
-          !isNarrowWorkspace() && state.workspaceView === "hidden" ? renderWsViewPill() : "",
+          !isNarrowWorkspace() && activeWorkspaceView() === "hidden" ? renderWsViewPill() : "",
           isNarrowWorkspace() ? renderPaneSwitcher() : "",
           !locked && botActive ? `<button type="button" class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : "",
         ].filter(Boolean)
@@ -5840,7 +5931,7 @@ function renderThreadHead(bot, s, isActive) {
         ${modelFull ? `<span class="model-tag" title="${escAttr(modelFull)}">${esc(shortModel(modelFull))}</span>` : ""}
       </div>
       <div class="thread-actions">
-        ${!isNarrowWorkspace() && state.workspaceView === "hidden" ? renderWsViewPill() : ""}
+        ${!isNarrowWorkspace() && activeWorkspaceView() === "hidden" ? renderWsViewPill() : ""}
         ${isNarrowWorkspace() ? renderPaneSwitcher() : ""}
         ${locked ? "" : `<button class="btn small ghost" data-action="schedules" data-bot-id="${escAttr(bot.id)}">Schedules</button>`}
         ${locked ? "" : `<button class="btn small ghost" data-action="compact" data-bot-id="${escAttr(bot.id)}" ${isActive ? "disabled" : ""}>${s === "compacting" ? "Compacting…" : "Compact"}</button>`}
@@ -12644,7 +12735,7 @@ function applyUnlockedPodState(podId, res) {
         ws.mdView = "rendered";
         ws.startLine = 0;
         ws.endLine = 0;
-        if (activeWorkspaceView() === "files") hydrateWorkspaceTree(podId, { force: true });
+        if (isWorkspaceFilesVisible()) hydrateWorkspaceTree(podId, { force: true });
         syncWorkspacePane();
       } else {
         renderSidebar();
@@ -16773,22 +16864,44 @@ function fileIcon(name) {
   return "📄";
 }
 
-// Layout: side-by-side on wide, one-at-a-time selector on narrow.
-// The view the side panel is currently showing (accounting for narrow screens,
-// where `mobileActivePane` drives it instead of the wide `workspaceView`).
+// Layout: side-by-side (and optional Files + Terminal split) on wide/medium,
+// one-at-a-time selector on narrow. When the user prefers "split" on desktop
+// and temporarily resizes below `canSplitWorkspace()`, fall back cleanly to a
+// single pane without losing the saved "split" preference when widened again.
 function activeWorkspaceView() {
   if (isNarrowWorkspace()) return state.mobileActivePane; // "chat" | "files" | "terminal"
-  return state.workspaceView; // "hidden" | "files" | "terminal"
+  if (state.workspaceView === "split" && !canSplitWorkspace()) {
+    return state.workspacePrimaryPane === "terminal" ? "terminal" : "files";
+  }
+  return state.workspaceView; // "hidden" | "files" | "terminal" | "split"
 }
 
-// Build the stable 3-part DOM skeleton ONCE and never wipe it again, so xterm.js
-// and its WebSocket survive Files/Terminal switches and same-Pod bot switches.
+function isWorkspaceFilesVisible() {
+  const v = activeWorkspaceView();
+  return v === "files" || v === "split";
+}
+
+function isWorkspaceTerminalVisible() {
+  const v = activeWorkspaceView();
+  return v === "terminal" || v === "split";
+}
+
+function isWorkspaceSplitVisible() {
+  return activeWorkspaceView() === "split";
+}
+
+// Build the stable DOM skeleton ONCE and never wipe it again, so xterm.js and
+// its WebSocket survive Files/Terminal toggles, split orientation flips, and
+// same-Pod bot switches.
 function ensureWorkspacePaneDOM(pane) {
   if (pane.querySelector("#ws-top-switcher")) return;
   pane.innerHTML = `
     <div id="ws-top-switcher" class="ws-top-switcher"></div>
-    <div id="ws-files-host" class="ws-files-host"></div>
-    <div id="ws-terminal-host" class="ws-terminal-host" hidden></div>`;
+    <div id="ws-split-body" class="ws-split-body">
+      <div id="ws-files-host" class="ws-files-host"></div>
+      <div id="ws-split-resizer" class="ws-split-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize Files and Terminal split" title="Drag to resize Files / Terminal split (double-click to reset 50/50)" hidden></div>
+      <div id="ws-terminal-host" class="ws-terminal-host" hidden></div>
+    </div>`;
 }
 
 function applyWorkspaceLayout() {
@@ -16797,7 +16910,7 @@ function applyWorkspaceLayout() {
   const narrow = isNarrowWorkspace();
   const pod = selectedPod();
   const view = pod ? activeWorkspaceView() : "hidden";
-  const showPane = Boolean(pod) && (narrow ? state.mobileActivePane !== "chat" : state.workspaceView !== "hidden");
+  const showPane = Boolean(pod) && (narrow ? state.mobileActivePane !== "chat" : view !== "hidden");
 
   document.body.classList.toggle("ws-narrow", narrow);
   document.body.classList.toggle("ws-pane-open", showPane);
@@ -16806,24 +16919,37 @@ function applyWorkspaceLayout() {
     ensureWorkspacePaneDOM(pane);
     pane.hidden = !showPane;
     if (pod) {
-      const isTerminal = view === "terminal";
-      const isFiles = view === "files";
-      pane.classList.toggle("mode-terminal", isTerminal);
-      pane.classList.toggle("mode-files", isFiles);
+      const isSplit = view === "split";
+      const isFiles = view === "files" || isSplit;
+      const isTerminal = view === "terminal" || isSplit;
+      const orient = effectiveSplitOrientation();
+      pane.classList.toggle("mode-terminal", view === "terminal");
+      pane.classList.toggle("mode-files", view === "files");
+      pane.classList.toggle("mode-split", isSplit);
+      pane.classList.toggle("split-horizontal", isSplit && orient === "horizontal");
+      pane.classList.toggle("split-vertical", isSplit && orient === "vertical");
+      const filesHost = pane.querySelector("#ws-files-host");
+      const splitResizer = pane.querySelector("#ws-split-resizer");
+      const termHost = pane.querySelector("#ws-terminal-host");
+      if (filesHost) filesHost.hidden = !showPane || !isFiles;
+      if (splitResizer) {
+        splitResizer.hidden = !showPane || !isSplit;
+        splitResizer.setAttribute("aria-orientation", orient === "vertical" ? "vertical" : "horizontal");
+      }
+      if (termHost) termHost.hidden = !showPane || !isTerminal;
       if (isFiles) applyWorkspacePaneClasses(pane, pod, getWsState(pod.id));
       else {
-        pane.classList.remove("has-file", "tree-visible");
+        pane.classList.remove("has-file", "tree-visible", "ws-files-compact");
         pane.dataset.breakpoint = workspaceBreakpoint();
       }
       const switcher = pane.querySelector("#ws-top-switcher");
       if (switcher) switcher.innerHTML = renderWsTopSwitcher(pod);
-      const filesHost = pane.querySelector("#ws-files-host");
-      const termHost = pane.querySelector("#ws-terminal-host");
-      if (filesHost) filesHost.hidden = !showPane || !isFiles;
-      if (termHost) termHost.hidden = !showPane || !isTerminal;
-      // Reveal the terminal (fit + focus) once when it becomes visible.
-      if (termHost && isTerminal && showPane && termHost.dataset.wasHidden === "1") {
-        focusActiveTerminal();
+      // Reveal the terminal (fit + focus) once when it becomes visible; if it
+      // was already visible (e.g. Files toggled on/off or split orientation
+      // flipped), refit without stealing focus from the active control.
+      if (termHost && isTerminal && showPane) {
+        if (termHost.dataset.wasHidden === "1") focusActiveTerminal();
+        else requestAnimationFrame(fitActiveTerminal);
       }
       if (termHost) termHost.dataset.wasHidden = termHost.hidden ? "1" : "0";
     }
@@ -16840,7 +16966,8 @@ function applyWorkspaceLayout() {
 }
 
 // Apply (or clear) a custom pixel width for #workspace-pane. When unset, inline
-// width/flex are cleared so the CSS defaults (including Terminal's wider one) win.
+// width/flex are cleared so the CSS defaults (including Terminal's and Split's
+// wider defaults) win.
 function applyWorkspaceSplit(pane) {
   pane = pane || $("#workspace-pane");
   if (!pane) return;
@@ -16848,7 +16975,7 @@ function applyWorkspaceSplit(pane) {
     pane.classList.remove("has-custom-split");
     pane.style.width = "";
     pane.style.flex = "";
-    applyWorkspaceTreeSplit();
+    applyWorkspaceInnerSplit(pane);
     return;
   }
   const px = state.workspaceSplitPx;
@@ -16856,22 +16983,125 @@ function applyWorkspaceSplit(pane) {
     pane.classList.remove("has-custom-split");
     pane.style.width = "";
     pane.style.flex = "";
-    applyWorkspaceTreeSplit();
+    applyWorkspaceInnerSplit(pane);
     return;
   }
   const shell = document.querySelector(".shell");
   const shellWidth = shell ? shell.clientWidth : window.innerWidth || 0;
+  const isSplit = pane.classList.contains("mode-split");
+  const isSplitVertical = isSplit && pane.classList.contains("split-vertical");
   const hasSideBySideViewer =
     pane.classList.contains("mode-files") &&
     pane.classList.contains("has-file") &&
     pane.dataset.breakpoint === "wide";
-  const minPx = hasSideBySideViewer ? WS_TREE_MIN_PX + WS_TREE_RESIZER_PX + WS_PREVIEW_MIN_SLIVER_PX : 220;
+  let minPx = 220;
+  if (isSplitVertical) {
+    minPx = WS_SPLIT_MIN_FILES_WIDTH_PX + WS_SPLIT_RESIZER_PX + WS_SPLIT_MIN_TERM_WIDTH_PX;
+  } else if (isSplit) {
+    minPx = 340;
+  } else if (hasSideBySideViewer) {
+    minPx = WS_TREE_MIN_PX + WS_TREE_RESIZER_PX + WS_PREVIEW_MIN_SLIVER_PX;
+  }
   const maxPx = Math.max(minPx, shellWidth - 380);
   const clamped = Math.min(Math.max(px, minPx), maxPx);
   pane.classList.add("has-custom-split");
   pane.style.width = clamped + "px";
   pane.style.flex = "0 0 " + clamped + "px";
-  applyWorkspaceTreeSplit();
+  applyWorkspaceInnerSplit(pane);
+}
+
+// Apply (or clear) the inner Files / Terminal split ratio inside #ws-split-body
+// when both panes are visible simultaneously, clamping each pane to a sensible
+// minimum width (vertical side-by-side) or minimum height (horizontal stacked).
+function applyWorkspaceInnerSplit(pane) {
+  pane = pane || $("#workspace-pane");
+  if (!pane) return;
+  const bodyEl = pane.querySelector("#ws-split-body");
+  const filesHost = pane.querySelector("#ws-files-host");
+  const termHost = pane.querySelector("#ws-terminal-host");
+  if (!filesHost || !termHost) return;
+  const isSplit = !pane.hidden && pane.classList.contains("mode-split");
+  if (!isSplit || !bodyEl) {
+    filesHost.style.flex = "";
+    filesHost.style.width = "";
+    filesHost.style.height = "";
+    termHost.style.flex = "";
+    termHost.style.width = "";
+    termHost.style.height = "";
+    syncCompactFilesClass(pane);
+    applyWorkspaceTreeSplit(filesHost);
+    return;
+  }
+  const ratio = state.workspaceSplitRatio !== null ? state.workspaceSplitRatio : 0.5;
+  const isVertical = pane.classList.contains("split-vertical");
+  if (isVertical) {
+    filesHost.style.height = "";
+    termHost.style.height = "";
+    const totalW = bodyEl.clientWidth || pane.clientWidth || 0;
+    const availW = Math.max(0, totalW - WS_SPLIT_RESIZER_PX);
+    if (availW >= WS_SPLIT_MIN_FILES_WIDTH_PX + WS_SPLIT_MIN_TERM_WIDTH_PX) {
+      const targetPx = Math.round(availW * ratio);
+      const clampedPx = Math.min(
+        Math.max(targetPx, WS_SPLIT_MIN_FILES_WIDTH_PX),
+        availW - WS_SPLIT_MIN_TERM_WIDTH_PX
+      );
+      filesHost.style.width = clampedPx + "px";
+      filesHost.style.flex = "0 0 " + clampedPx + "px";
+    } else {
+      const pct = (ratio * 100).toFixed(2);
+      filesHost.style.width = "";
+      filesHost.style.flex = `0 0 calc(${pct}% - ${WS_SPLIT_RESIZER_PX / 2}px)`;
+    }
+    termHost.style.width = "";
+    termHost.style.flex = "1 1 0%";
+  } else {
+    filesHost.style.width = "";
+    termHost.style.width = "";
+    const totalH = bodyEl.clientHeight || 0;
+    const availH = Math.max(0, totalH - WS_SPLIT_RESIZER_PX);
+    if (availH >= WS_SPLIT_MIN_PANE_HEIGHT_PX * 2) {
+      const targetPx = Math.round(availH * ratio);
+      const clampedPx = Math.min(
+        Math.max(targetPx, WS_SPLIT_MIN_PANE_HEIGHT_PX),
+        availH - WS_SPLIT_MIN_PANE_HEIGHT_PX
+      );
+      filesHost.style.height = clampedPx + "px";
+      filesHost.style.flex = "0 0 " + clampedPx + "px";
+    } else {
+      const pct = (ratio * 100).toFixed(2);
+      filesHost.style.height = "";
+      filesHost.style.flex = `0 0 calc(${pct}% - ${WS_SPLIT_RESIZER_PX / 2}px)`;
+    }
+    termHost.style.height = "";
+    termHost.style.flex = "1 1 0%";
+  }
+  syncCompactFilesClass(pane);
+  applyWorkspaceTreeSplit(filesHost);
+}
+
+function isWorkspaceFilesCompact(pane, breakpoint) {
+  breakpoint = breakpoint || (pane && pane.dataset.breakpoint) || workspaceBreakpoint();
+  if (breakpoint === "medium" || breakpoint === "phone") return true;
+  if (breakpoint === "narrow") return false;
+  if (!pane || !pane.classList.contains("mode-split")) return false;
+  const filesHost = pane.querySelector("#ws-files-host");
+  const w = (filesHost && filesHost.clientWidth) || (pane && pane.clientWidth) || 0;
+  if (w > 0 && w < WS_FILES_SIDE_BY_SIDE_MIN_PX) return true;
+  return false;
+}
+
+function syncCompactFilesClass(pane) {
+  const pod = selectedPod();
+  if (!pane || !pod || !isWorkspaceFilesVisible()) return;
+  const ws = getWsState(pod.id);
+  const breakpoint = workspaceBreakpoint();
+  const hasFile = hasWorkspaceViewerOpen(ws);
+  pane.dataset.breakpoint = breakpoint;
+  pane.classList.toggle("has-file", hasFile);
+  const compact = isWorkspaceFilesCompact(pane, breakpoint);
+  const treeVisible = !hasFile || !compact || Boolean(ws && ws.showTreeInCompactViewer);
+  pane.classList.toggle("ws-files-compact", compact);
+  pane.classList.toggle("tree-visible", treeVisible);
 }
 
 // Apply (or clear) a custom pixel width for .ws-tree-rail inside #ws-files-host
@@ -16886,7 +17116,8 @@ function applyWorkspaceTreeSplit(host) {
   if (!rail) return;
   const viewer = host.querySelector(".ws-viewer-col");
   const bp = pane.dataset.breakpoint || workspaceBreakpoint();
-  const sideBySide = Boolean(viewer) && pane.classList.contains("has-file") && (bp === "wide" || bp === "narrow");
+  const compact = pane.classList.contains("ws-files-compact");
+  const sideBySide = Boolean(viewer) && pane.classList.contains("has-file") && !compact && (bp === "wide" || bp === "narrow");
   if (!sideBySide || state.workspaceTreePx === null) {
     rail.style.width = "";
     rail.style.flex = "";
@@ -16902,25 +17133,47 @@ function applyWorkspaceTreeSplit(host) {
   rail.style.flex = "0 0 " + clamped + "px";
 }
 
-function renderWsTopSwitcher(pod) {
+function renderWsSplitOrientationBtn() {
+  if (!isWorkspaceSplitVisible()) return "";
+  const orient = effectiveSplitOrientation();
+  const canFlip = canFlipSplitOrientation();
+  const isVert = orient === "vertical";
+  const icon = isVert
+    ? `<svg class="ws-orient-icon" width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><line x1="7" y1="1.5" x2="7" y2="12.5" stroke="currentColor" stroke-width="1.4"/></svg>`
+    : `<svg class="ws-orient-icon" width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><line x1="1.5" y1="7" x2="12.5" y2="7" stroke="currentColor" stroke-width="1.4"/></svg>`;
+  const label = isVert ? "Vertical" : "Horizontal";
+  const tip = isVert
+    ? canFlip
+      ? "Vertical split (Files & Terminal side-by-side) — click to switch to horizontal stacked split"
+      : "Vertical split (Files & Terminal side-by-side) — make window taller to allow stacked split"
+    : canFlip
+      ? "Horizontal split (Files top, Terminal bottom) — click to switch to vertical side-by-side split"
+      : "Horizontal split (Files top, Terminal bottom) — widen window to allow vertical side-by-side split";
+  return `<button type="button" class="ws-orient-btn" data-action="toggle-workspace-split-orientation" ${canFlip ? "" : "disabled"} title="${escAttr(tip)}" aria-label="${escAttr(tip)}">${icon}<span class="ws-orient-label">${label}</span></button>`;
+}
+
+function renderWsTopSwitcher(_pod) {
   // In narrow/phone single-pane mode the top header already renders the view
   // switcher above #workspace-pane, so omit the duplicate pane-level bar.
   if (isNarrowWorkspace()) return "";
   return `
     <div class="ws-view-bar">
       ${renderWsViewPill()}
+      ${renderWsSplitOrientationBtn()}
       <button type="button" class="icon-btn ws-view-close" data-action="set-workspace-view" data-view="hidden" title="Hide panel" aria-label="Hide panel">×</button>
     </div>`;
 }
 
-// Set the responsive classes (breakpoint, has-file, tree-visible) that drive
-// how the tree rail + viewer columns share the pane's width.
-function applyWorkspacePaneClasses(pane, pod, ws) {
+// Set the responsive classes (breakpoint, ws-files-compact, has-file, tree-visible)
+// that drive how the tree rail + viewer columns share the Files pane's width.
+function applyWorkspacePaneClasses(pane, _pod, ws) {
   const breakpoint = workspaceBreakpoint();
   const hasFile = hasWorkspaceViewerOpen(ws);
-  const treeVisible = !hasFile || breakpoint === "wide" || breakpoint === "narrow" || Boolean(ws && ws.showTreeInCompactViewer);
   pane.dataset.breakpoint = breakpoint;
   pane.classList.toggle("has-file", hasFile);
+  const compact = isWorkspaceFilesCompact(pane, breakpoint);
+  const treeVisible = !hasFile || !compact || Boolean(ws && ws.showTreeInCompactViewer);
+  pane.classList.toggle("ws-files-compact", compact);
   pane.classList.toggle("tree-visible", treeVisible);
 }
 
@@ -16958,15 +17211,36 @@ function renderPaneSwitcher() {
     </div>`;
 }
 
-// Compact segmented control for wide/medium thread-head + workspace top bar.
+// Compact Files / Terminal toggle control for wide/medium thread-head + workspace
+// top bar. When `canSplitWorkspace()` is true, Files and Terminal toggle
+// independently so both can be open simultaneously.
 function renderWsViewPill() {
   const pod = selectedPod();
   const live = Boolean(pod && pod.vm_status && pod.vm_status.tmux_active);
-  const v = state.workspaceView;
+  const v = activeWorkspaceView();
+  const filesOn = v === "files" || v === "split";
+  const termOn = v === "terminal" || v === "split";
+  const canSplit = canSplitWorkspace();
+  const filesTitle =
+    filesOn && termOn
+      ? "Hide Files (keep Terminal open)"
+      : filesOn
+        ? "Hide Files"
+        : termOn && canSplit
+          ? "Show Files alongside Terminal"
+          : "Show Files";
+  const termTitle =
+    termOn && filesOn
+      ? "Hide Terminal (keep Files open)"
+      : termOn
+        ? "Hide Terminal"
+        : filesOn && canSplit
+          ? "Show Terminal alongside Files"
+          : "Show Terminal";
   return `
     <div class="ws-view-pill">
-      <button type="button" class="ws-view-pill-btn ${v === "files" ? "active" : ""}" data-action="set-workspace-view" data-view="files">📁 Files</button>
-      <button type="button" class="ws-view-pill-btn ${v === "terminal" ? "active" : ""}" data-action="set-workspace-view" data-view="terminal">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
+      <button type="button" class="ws-view-pill-btn ${filesOn ? "active" : ""}" data-action="set-workspace-view" data-view="files" aria-pressed="${filesOn}" title="${escAttr(filesTitle)}">📁 Files</button>
+      <button type="button" class="ws-view-pill-btn ${termOn ? "active" : ""}" data-action="set-workspace-view" data-view="terminal" aria-pressed="${termOn}" title="${escAttr(termTitle)}">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
     </div>`;
 }
 
@@ -17048,12 +17322,14 @@ function renderTreeChildren(ws, dirPath, depth, rows) {
 
 function renderWorkspaceTreeHeader(pod, ws) {
   const rootActive = Boolean(ws && !ws.filePath && ws.dirPath === "/workspace");
+  const showPreviewBtn = Boolean(ws && ws.showTreeInCompactViewer && hasWorkspaceViewerOpen(ws));
   return `
     <div class="ws-tree-title-row">
       <div class="ws-tree-title">
         <span class="ws-tree-title-icon">📂</span>
         <span class="ws-tree-title-text ${rootActive ? "active" : ""}" data-action="ws-open-dir" data-path="/workspace" draggable="true" data-ws-drag-path="/workspace" data-ws-drag-kind="dir" title="Click to preview /workspace · Drag into chat to reference">/workspace</span>
       </div>
+      ${showPreviewBtn ? `<button type="button" class="btn small ghost ws-tree-preview-btn" data-action="ws-toggle-tree" title="Return to open preview">Preview →</button>` : ""}
     </div>
     <div class="ws-tree-actions-row">
       <button type="button" class="btn small ghost" data-action="ws-upload-pick" title="Upload files into /workspace">⬆ Upload</button>
@@ -17147,10 +17423,8 @@ function renderViewerHeader(ws, pod) {
   const lineBadge = ws.startLine > 0
     ? `<button type="button" class="btn small ghost fv-line-badge" data-action="ws-jump-highlight" title="Jump to highlighted line">L${ws.startLine}${ws.endLine > ws.startLine ? "–" + ws.endLine : ""}</button><button type="button" class="btn small ghost" data-action="ws-clear-highlight" title="Clear highlight">×</button>`
     : "";
-  const breakpoint = workspaceBreakpoint();
-  const treeToggle = breakpoint === "medium" || breakpoint === "phone"
-    ? `<button type="button" class="btn small ghost" data-action="ws-toggle-tree" title="${breakpoint === "phone" ? "Back to tree" : "Toggle tree"}">${breakpoint === "phone" ? "← Tree" : "🌲 Tree"}</button>`
-    : "";
+  const isPhone = workspaceBreakpoint() === "phone";
+  const treeToggle = `<button type="button" class="btn small ghost ws-tree-toggle-btn" data-action="ws-toggle-tree" title="${isPhone ? "Back to tree" : "Toggle tree"}">${isPhone ? "← Tree" : "🌲 Tree"}</button>`;
   const langInfo =
     f && f.content != null && (f.kind === "text" || ((isMarkdown || isSvg) && ws.mdView === "raw"))
       ? detectCodeLanguage(f.path || f.name || ws.filePath, f.content)
@@ -17223,11 +17497,8 @@ function renderDirectoryViewerHeader(ws, pod, entries) {
   const sort = ws.gallerySort || "name";
   const order = ws.galleryOrder || "asc";
   const zoom = ws.galleryZoom;
-  const breakpoint = workspaceBreakpoint();
-  const treeToggle =
-    breakpoint === "medium" || breakpoint === "phone"
-      ? `<button type="button" class="btn small ghost" data-action="ws-toggle-tree" title="${breakpoint === "phone" ? "Back to tree" : "Toggle tree"}">${breakpoint === "phone" ? "← Tree" : "🌲 Tree"}</button>`
-      : "";
+  const isPhone = workspaceBreakpoint() === "phone";
+  const treeToggle = `<button type="button" class="btn small ghost ws-tree-toggle-btn" data-action="ws-toggle-tree" title="${isPhone ? "Back to tree" : "Toggle tree"}">${isPhone ? "← Tree" : "🌲 Tree"}</button>`;
   return `
     <div class="ws-viewer-header">
       <div class="ws-viewer-breadcrumb">
@@ -17388,6 +17659,7 @@ function wsSignature(pod, ws) {
     ws.startLine,
     ws.endLine,
     ws.showTreeInCompactViewer ? 1 : 0,
+    workspaceBreakpoint() === "phone" ? 1 : 0,
     ws.gallerySort,
     ws.galleryOrder,
     ws.galleryZoom,
@@ -17523,15 +17795,17 @@ function renderWorkspacePaneIfVisible(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   const pane = $("#workspace-pane");
   if (!pod || !pane || pane.hidden) return;
-  if (activeWorkspaceView() !== "files") return;
+  if (!isWorkspaceFilesVisible()) return;
   renderWorkspacePane(pod, getWsState(podId));
+  applyWorkspaceSplit(pane);
+  if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
 }
 
 function renderWorkspaceTreeIfVisible(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   const pane = $("#workspace-pane");
   if (!pod || !pane || pane.hidden) return;
-  if (activeWorkspaceView() !== "files") return;
+  if (!isWorkspaceFilesVisible()) return;
   renderWorkspaceTree(pod, getWsState(podId));
 }
 
@@ -17539,7 +17813,7 @@ function renderWorkspaceViewerIfVisible(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   const pane = $("#workspace-pane");
   if (!pod || !pane || pane.hidden) return;
-  if (activeWorkspaceView() !== "files") return;
+  if (!isWorkspaceFilesVisible()) return;
   renderWorkspaceViewer(pod, getWsState(podId));
 }
 
@@ -17561,10 +17835,10 @@ function syncWorkspacePane() {
   const pane = $("#workspace-pane");
   if (!pane || !pod) return;
   if (pane.hidden) return;
-  if (activeWorkspaceView() === "terminal") {
+  if (isWorkspaceTerminalVisible()) {
     syncTerminalPane(pod);
-    return;
   }
+  if (!isWorkspaceFilesVisible()) return;
   const ws = getWsState(pod.id);
   if (ws.pendingTarget) {
     const t = ws.pendingTarget;
@@ -17595,14 +17869,72 @@ function syncWorkspacePane() {
 function setWorkspaceView(view, opts = {}) {
   if (isNarrowWorkspace()) {
     setMobileActivePane(view === "files" || view === "terminal" ? view : "chat", { skipLayout: true });
-  } else {
-    if (!opts.force && view === state.workspaceView) view = "hidden";
-    state.workspaceView = view;
+  } else if (view === "hidden") {
+    state.workspaceView = "hidden";
+    persistWorkspaceView();
+  } else if (view === "split") {
+    state.workspaceView = canSplitWorkspace() ? "split" : state.workspacePrimaryPane || "files";
+    persistWorkspaceView();
+  } else if (view === "files" || view === "terminal") {
+    const eff = activeWorkspaceView();
+    const filesOn = eff === "files" || eff === "split";
+    const termOn = eff === "terminal" || eff === "split";
+    const canSplit = canSplitWorkspace();
+    if (opts.force) {
+      state.workspacePrimaryPane = view;
+      persistWorkspacePrimaryPane();
+      if (canSplit) {
+        const nextFiles = view === "files" ? true : filesOn;
+        const nextTerm = view === "terminal" ? true : termOn;
+        state.workspaceView = nextFiles && nextTerm ? "split" : nextFiles ? "files" : "terminal";
+      } else {
+        state.workspaceView = view;
+      }
+    } else if (canSplit) {
+      const nextFiles = view === "files" ? !filesOn : filesOn;
+      const nextTerm = view === "terminal" ? !termOn : termOn;
+      if (view === "files" && nextFiles) state.workspacePrimaryPane = "files";
+      else if (view === "terminal" && nextTerm) state.workspacePrimaryPane = "terminal";
+      else if (nextFiles) state.workspacePrimaryPane = "files";
+      else if (nextTerm) state.workspacePrimaryPane = "terminal";
+      persistWorkspacePrimaryPane();
+      state.workspaceView = nextFiles && nextTerm ? "split" : nextFiles ? "files" : nextTerm ? "terminal" : "hidden";
+    } else {
+      if (eff === view) {
+        state.workspaceView = "hidden";
+      } else {
+        state.workspaceView = view;
+        state.workspacePrimaryPane = view;
+        persistWorkspacePrimaryPane();
+      }
+    }
     persistWorkspaceView();
   }
   applyWorkspaceLayout();
   syncWorkspacePane();
   if (selectedBot()) updateThreadHead(selectedBot());
+}
+
+function toggleWorkspaceSplitOrientation() {
+  if (!canFlipSplitOrientation()) return;
+  const cur = effectiveSplitOrientation();
+  state.workspaceSplitOrientation = cur === "vertical" ? "horizontal" : "vertical";
+  persistWorkspaceSplitOrientation();
+  applyWorkspaceLayout();
+  syncWorkspacePane();
+  requestAnimationFrame(fitActiveTerminal);
+}
+
+function ensureWorkspaceFilesOpen() {
+  state.workspacePrimaryPane = "files";
+  persistWorkspacePrimaryPane();
+  if (state.workspaceView === "files" || state.workspaceView === "split") return;
+  if (state.workspaceView === "terminal" && canSplitWorkspace()) {
+    state.workspaceView = "split";
+  } else {
+    state.workspaceView = "files";
+  }
+  persistWorkspaceView();
 }
 
 function closeWorkspaceFile(ws) {
@@ -17633,14 +17965,14 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
       setMobileActivePane("files", { skipLayout: true });
     }
   } else {
-    state.workspaceView = "files";
-    persistWorkspaceView();
+    ensureWorkspaceFilesOpen();
   }
   const ws = getWsState(podId);
   const prevDir = ws.dirPath;
   const prevFile = ws.filePath;
   const prevWasTree = !prevFile && !prevDir;
   const prevEnteredGalleryFromTree = Boolean(ws._enteredGalleryFromTree);
+  const wasShowingCompactTree = Boolean(ws.showTreeInCompactViewer);
   const isDir = Boolean(opts.isDir) || p === "/workspace";
 
   // Auto-expand every ancestor so the target row is visible in the tree.
@@ -17657,6 +17989,7 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
   for (const d of dirs) void ensureWorkspaceDir(podId, d);
 
   ws._revealPath = p;
+  ws.showTreeInCompactViewer = false;
   applyWorkspaceLayout();
   if (isDir) {
     closeWorkspaceFile(ws);
@@ -17664,24 +17997,32 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
     ws._enteredGalleryFromTree = prevWasTree ? p !== "/workspace" : prevEnteredGalleryFromTree;
     if (wasInFiles && !opts.fromBack) {
       if (prevFile) {
-        // Jumping from a file viewer to an ancestor directory via breadcrumb.
-        const stepsUp = Math.max(1, pathDepth(prevFile) - pathDepth(p));
+        // Jumping from a file viewer (or its compact tree overlay) to an ancestor directory.
+        const stepsUp = Math.max(1, pathDepth(prevFile) - pathDepth(p)) + (wasShowingCompactTree ? 1 : 0);
         popMobileWsLayers(stepsUp);
       } else if (prevWasTree) {
         pushMobileBackLayer("ws");
       } else if (p !== prevDir) {
-        const diff = pathDepth(p) - pathDepth(prevDir);
+        const diff = pathDepth(p) - pathDepth(prevDir) - (wasShowingCompactTree ? 1 : 0);
         if (diff > 0) pushMobileBackLayer("ws");
         else if (diff < 0) popMobileWsLayers(-diff);
+      } else if (wasShowingCompactTree) {
+        popMobileWsLayers(1);
       }
     }
     if (!ws.dirEntries.has(p)) void ensureWorkspaceDir(podId, p);
     renderWorkspacePaneIfVisible(podId);
   } else {
-    ws._openedFileFromTree = prevWasTree;
-    ws._enteredGalleryFromTree = prevWasTree ? false : prevEnteredGalleryFromTree;
-    if (wasInFiles && !opts.fromBack && p !== prevFile) {
-      pushMobileBackLayer("ws");
+    if (p !== prevFile) {
+      ws._openedFileFromTree = prevWasTree;
+      ws._enteredGalleryFromTree = prevWasTree ? false : prevEnteredGalleryFromTree;
+    }
+    if (wasInFiles && !opts.fromBack) {
+      if (p === prevFile) {
+        if (wasShowingCompactTree) popMobileWsLayers(1);
+      } else if (!wasShowingCompactTree) {
+        pushMobileBackLayer("ws");
+      }
     }
     loadWorkspaceFile(podId, p, { startLine: opts.startLine || 0, endLine: opts.endLine || opts.startLine || 0 });
   }
@@ -17696,14 +18037,14 @@ function openWorkspaceDirectory(podId, dirPath, opts = {}) {
   if (narrow) {
     setMobileActivePane("files", { skipLayout: true });
   } else {
-    state.workspaceView = "files";
-    persistWorkspaceView();
+    ensureWorkspaceFilesOpen();
   }
   const ws = getWsState(podId);
   const prevDir = ws.dirPath;
   const prevFile = ws.filePath;
   const prevWasTree = !prevFile && !prevDir;
   const prevEnteredGalleryFromTree = Boolean(ws._enteredGalleryFromTree);
+  const wasShowingCompactTree = Boolean(ws.showTreeInCompactViewer);
   closeWorkspaceFile(ws);
   ws.dirPath = normalized;
   ws._enteredGalleryFromTree = opts.preserveGalleryOrigin
@@ -17713,14 +18054,16 @@ function openWorkspaceDirectory(podId, dirPath, opts = {}) {
       : prevEnteredGalleryFromTree;
   if (wasInFiles && !opts.fromBack) {
     if (prevFile) {
-      const stepsUp = Math.max(1, pathDepth(prevFile) - pathDepth(normalized));
+      const stepsUp = Math.max(1, pathDepth(prevFile) - pathDepth(normalized)) + (wasShowingCompactTree ? 1 : 0);
       popMobileWsLayers(stepsUp);
     } else if (prevWasTree) {
       pushMobileBackLayer("ws");
     } else if (normalized !== prevDir) {
-      const diff = pathDepth(normalized) - pathDepth(prevDir);
+      const diff = pathDepth(normalized) - pathDepth(prevDir) - (wasShowingCompactTree ? 1 : 0);
       if (diff > 0) pushMobileBackLayer("ws");
       else if (diff < 0) popMobileWsLayers(-diff);
+    } else if (wasShowingCompactTree) {
+      popMobileWsLayers(1);
     }
   }
   const dirs = [];
@@ -17750,6 +18093,7 @@ function stepBackInMobileFiles() {
     ws.showTreeInCompactViewer = false;
     const pane = $("#workspace-pane");
     if (pane) applyWorkspacePaneClasses(pane, pod, ws);
+    renderWorkspaceTreeIfVisible(pod.id);
     return true;
   }
   if (ws.filePath) {
@@ -17891,6 +18235,7 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
   const ws = getWsState(podId);
   ws.dirPath = "";
   ws.filePath = filePath;
+  if (!opts.preserveCompactTree) ws.showTreeInCompactViewer = false;
   ws.startLine = opts.startLine || 0;
   ws.endLine = opts.endLine || 0;
   if (opts.mdView) ws.mdView = opts.mdView;
@@ -17933,6 +18278,7 @@ function handleShowFileEvent(ev) {
   } else {
     // Store for this Pod without hijacking the currently-viewed Pod.
     const ws = getWsState(podId);
+    ws.showTreeInCompactViewer = false;
     ws.pendingTarget = { path, startLine: p.start_line || 0, endLine: p.end_line || 0, isDir: Boolean(p.is_dir) };
     if (isNarrowWorkspace() && state.mobileActivePane === "chat") {
       state.unreadShownFile = true;
@@ -18269,7 +18615,7 @@ function wireWorkspaceDragDrop() {
   const pane = $("#workspace-pane");
   if (pane) {
     pane.addEventListener("dragover", (e) => {
-      if (activeWorkspaceView() !== "files") return;
+      if (!isWorkspaceFilesVisible()) return;
       const pod = selectedPod();
       if (!pod || isPodLocked(pod)) return;
       if (!hasExternalFileDrag(e)) return;
@@ -18298,7 +18644,7 @@ function wireWorkspaceDragDrop() {
     });
 
     pane.addEventListener("drop", (e) => {
-      if (activeWorkspaceView() !== "files") return;
+      if (!isWorkspaceFilesVisible()) return;
       const pod = selectedPod();
       if (!pod || isPodLocked(pod)) return;
       if (!hasExternalFileDrag(e)) return;
@@ -18534,6 +18880,8 @@ function createTerminalCtrl(podId) {
     pingTimer: 0,
     countdownTimer: 0,
     xtermContainer: null,
+    lastSentCols: 0,
+    lastSentRows: 0,
   };
 }
 
@@ -18581,6 +18929,8 @@ function disposePodTerminal(podId, opts = {}) {
     ctrl.fitAddon = null;
   }
   ctrl.xtermContainer = null;
+  ctrl.lastSentCols = 0;
+  ctrl.lastSentRows = 0;
   ctrl.status = opts.status || "off";
   if (opts.errorMsg !== undefined) ctrl.errorMsg = opts.errorMsg;
 }
@@ -18784,13 +19134,7 @@ function renderTerminalActive(host, pod, ctrl) {
     if (tb) tb.innerHTML = terminalToolbarHTML(pod, ctrl);
   }
   requestAnimationFrame(() => {
-    if (ctrl.fitAddon) {
-      try {
-        ctrl.fitAddon.fit();
-      } catch {
-        /* noop */
-      }
-    }
+    fitTerminalCtrl(ctrl);
     if (ctrl.term) ctrl.term.focus();
     startTerminalCountdown(ctrl, pod);
   });
@@ -18879,21 +19223,34 @@ function syncTerminalPane(pod) {
   renderTerminalHost(pod, host);
 }
 
+function sendTerminalResize(ctrl, opts = {}) {
+  if (!ctrl || !ctrl.term || !ctrl.ws || ctrl.ws.readyState !== WebSocket.OPEN) return;
+  const cols = ctrl.term.cols;
+  const rows = ctrl.term.rows;
+  if (!(cols > 0 && rows > 0)) return;
+  if (!opts.force && ctrl.lastSentCols === cols && ctrl.lastSentRows === rows) return;
+  ctrl.lastSentCols = cols;
+  ctrl.lastSentRows = rows;
+  ctrl.ws.send(JSON.stringify({ type: "resize", cols, rows }));
+}
+
+function fitTerminalCtrl(ctrl, opts = {}) {
+  if (!ctrl || !ctrl.term || !ctrl.fitAddon) return;
+  if (ctrl.xtermContainer && (ctrl.xtermContainer.clientWidth === 0 || ctrl.xtermContainer.clientHeight === 0)) return;
+  try {
+    ctrl.fitAddon.fit();
+  } catch {
+    /* noop */
+  }
+  sendTerminalResize(ctrl, opts);
+}
+
 function observeTerminalResize(ctrl) {
   if (!ctrl.xtermContainer) return;
   if (ctrl.resizeObserver) ctrl.resizeObserver.disconnect();
   ctrl.resizeObserver = new ResizeObserver(() => {
     requestAnimationFrame(() => {
-      if (!ctrl.term || !ctrl.fitAddon) return;
-      if (ctrl.xtermContainer && (ctrl.xtermContainer.clientWidth === 0 || ctrl.xtermContainer.clientHeight === 0)) return;
-      try {
-        ctrl.fitAddon.fit();
-      } catch {
-        /* noop */
-      }
-      if (ctrl.ws && ctrl.ws.readyState === WebSocket.OPEN && ctrl.term) {
-        ctrl.ws.send(JSON.stringify({ type: "resize", cols: ctrl.term.cols, rows: ctrl.term.rows }));
-      }
+      fitTerminalCtrl(ctrl);
     });
   });
   ctrl.resizeObserver.observe(ctrl.xtermContainer);
@@ -18903,16 +19260,7 @@ function fitActiveTerminal() {
   const pod = selectedPod();
   if (!pod) return;
   const ctrl = getTerminalCtrl(pod.id);
-  if (!ctrl || !ctrl.term || !ctrl.fitAddon) return;
-  if (ctrl.xtermContainer && (ctrl.xtermContainer.clientWidth === 0 || ctrl.xtermContainer.clientHeight === 0)) return;
-  try {
-    ctrl.fitAddon.fit();
-  } catch {
-    /* noop */
-  }
-  if (ctrl.ws && ctrl.ws.readyState === WebSocket.OPEN && ctrl.term) {
-    ctrl.ws.send(JSON.stringify({ type: "resize", cols: ctrl.term.cols, rows: ctrl.term.rows }));
-  }
+  fitTerminalCtrl(ctrl);
 }
 
 function focusActiveTerminal() {
@@ -18921,13 +19269,7 @@ function focusActiveTerminal() {
   const ctrl = getTerminalCtrl(pod.id);
   if (!ctrl || !ctrl.term) return;
   requestAnimationFrame(() => {
-    if (ctrl.fitAddon) {
-      try {
-        ctrl.fitAddon.fit();
-      } catch {
-        /* noop */
-      }
-    }
+    fitTerminalCtrl(ctrl);
     if (ctrl.term) ctrl.term.focus();
   });
 }
@@ -18963,13 +19305,7 @@ function handleTerminalTextMessage(pod, ctrl, data) {
       renderSidebar();
       updateTerminalToolbar(pod, ctrl);
       requestAnimationFrame(() => {
-        if (ctrl.fitAddon) {
-          try {
-            ctrl.fitAddon.fit();
-          } catch {
-            /* noop */
-          }
-        }
+        fitTerminalCtrl(ctrl, { force: true });
         if (ctrl.term) ctrl.term.focus();
         startTerminalCountdown(ctrl, pod);
       });
@@ -19121,9 +19457,17 @@ function connectPodTerminal(pod, mode) {
     });
   }
 
+  if (term.onResize) {
+    term.onResize(() => {
+      sendTerminalResize(ctrl);
+    });
+  }
+
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const cols = term.cols || 80;
   const rows = term.rows || 24;
+  ctrl.lastSentCols = cols;
+  ctrl.lastSentRows = rows;
   const wsUrl = `${proto}//${window.location.host}/api/pods/${encodeURIComponent(pod.id)}/terminal/ws?mode=${encodeURIComponent(mode)}&cols=${cols}&rows=${rows}`;
   let ws;
   try {
@@ -19138,6 +19482,7 @@ function connectPodTerminal(pod, mode) {
   ctrl.ws = ws;
 
   ws.onopen = () => {
+    fitTerminalCtrl(ctrl);
     ctrl.pingTimer = setInterval(() => {
       if (ctrl.ws && ctrl.ws.readyState === WebSocket.OPEN) ctrl.ws.send(JSON.stringify({ type: "ping" }));
     }, 25000);
@@ -19345,6 +19690,7 @@ function setupWorkspaceResizer() {
       /* noop */
     }
     dragging = true;
+    resizer.classList.add("is-dragging");
     document.body.classList.add("ws-resizing");
   });
   resizer.addEventListener("pointermove", (e) => {
@@ -19360,6 +19706,7 @@ function setupWorkspaceResizer() {
   const endDrag = () => {
     if (!dragging) return;
     dragging = false;
+    resizer.classList.remove("is-dragging");
     document.body.classList.remove("ws-resizing");
     if (state.workspaceSplitPx !== null) storageSet("ratchet.workspaceSplitPx", String(state.workspaceSplitPx));
   };
@@ -19371,6 +19718,75 @@ function setupWorkspaceResizer() {
     applyWorkspaceSplit(pane);
     fitActiveTerminal();
     toast("Split reset to default width", "ok");
+  });
+}
+
+function setupWorkspaceInnerResizer() {
+  const pane = $("#workspace-pane");
+  if (!pane) return;
+  let activeHandle = null;
+  pane.addEventListener("pointerdown", (e) => {
+    const handle = e.target && e.target.closest ? e.target.closest(".ws-split-resizer") : null;
+    if (!handle || !isWorkspaceSplitVisible()) return;
+    e.preventDefault();
+    try {
+      handle.setPointerCapture(e.pointerId);
+    } catch {
+      /* noop */
+    }
+    activeHandle = handle;
+    activeHandle.classList.add("is-dragging");
+    const isRow = effectiveSplitOrientation() === "horizontal";
+    document.body.classList.add("ws-resizing");
+    document.body.classList.toggle("ws-resizing-row", isRow);
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!activeHandle) return;
+    const bodyEl = pane.querySelector("#ws-split-body");
+    if (!bodyEl) return;
+    const rect = bodyEl.getBoundingClientRect();
+    const isVert = pane.classList.contains("split-vertical");
+    if (isVert) {
+      const availW = Math.max(1, rect.width - WS_SPLIT_RESIZER_PX);
+      if (availW <= 1) return;
+      const rawPx = e.clientX - rect.left;
+      const clampedPx =
+        availW >= WS_SPLIT_MIN_FILES_WIDTH_PX + WS_SPLIT_MIN_TERM_WIDTH_PX
+          ? Math.min(Math.max(rawPx, WS_SPLIT_MIN_FILES_WIDTH_PX), availW - WS_SPLIT_MIN_TERM_WIDTH_PX)
+          : Math.min(Math.max(rawPx, availW * 0.15), availW * 0.85);
+      state.workspaceSplitRatio = Math.min(0.85, Math.max(0.15, clampedPx / availW));
+    } else {
+      const availH = Math.max(1, rect.height - WS_SPLIT_RESIZER_PX);
+      if (availH <= 1) return;
+      const rawPx = e.clientY - rect.top;
+      const clampedPx =
+        availH >= WS_SPLIT_MIN_PANE_HEIGHT_PX * 2
+          ? Math.min(Math.max(rawPx, WS_SPLIT_MIN_PANE_HEIGHT_PX), availH - WS_SPLIT_MIN_PANE_HEIGHT_PX)
+          : Math.min(Math.max(rawPx, availH * 0.15), availH * 0.85);
+      state.workspaceSplitRatio = Math.min(0.85, Math.max(0.15, clampedPx / availH));
+    }
+    applyWorkspaceInnerSplit(pane);
+    requestAnimationFrame(fitActiveTerminal);
+  });
+  const endInnerDrag = () => {
+    if (!activeHandle) return;
+    activeHandle.classList.remove("is-dragging");
+    activeHandle = null;
+    document.body.classList.remove("ws-resizing", "ws-resizing-row");
+    if (state.workspaceSplitRatio !== null) {
+      storageSet("ratchet.workspaceSplitRatio", state.workspaceSplitRatio.toFixed(4));
+    }
+  };
+  window.addEventListener("pointerup", endInnerDrag);
+  window.addEventListener("pointercancel", endInnerDrag);
+  pane.addEventListener("dblclick", (e) => {
+    const handle = e.target && e.target.closest ? e.target.closest(".ws-split-resizer") : null;
+    if (!handle) return;
+    state.workspaceSplitRatio = null;
+    storageRemove("ratchet.workspaceSplitRatio");
+    applyWorkspaceInnerSplit(pane);
+    fitActiveTerminal();
+    toast("Files / Terminal split reset to 50/50", "ok");
   });
 }
 
@@ -19390,6 +19806,7 @@ function setupWorkspaceTreeResizer() {
       /* noop */
     }
     activeHandle = handle;
+    activeHandle.classList.add("is-dragging");
     document.body.classList.add("ws-resizing");
   });
   window.addEventListener("pointermove", (e) => {
@@ -19405,6 +19822,7 @@ function setupWorkspaceTreeResizer() {
   });
   const endTreeDrag = () => {
     if (!activeHandle) return;
+    activeHandle.classList.remove("is-dragging");
     activeHandle = null;
     document.body.classList.remove("ws-resizing");
     if (state.workspaceTreePx !== null) storageSet("ratchet.workspaceTreePx", String(state.workspaceTreePx));
@@ -20198,7 +20616,7 @@ function handlePodVMStatus(ev) {
     syncAutoLockWarnings({ skipSidebarRender: true, skipBannerRender: true });
     if (selPod && selPod.id === podId && selectedBot()) {
       if (nowLocked !== prevLocked) syncWorkspacePane();
-      else if (activeWorkspaceView() === "terminal") syncTerminalPane(selPod);
+      else if (isWorkspaceTerminalVisible()) syncTerminalPane(selPod);
     }
 
     // If tmux flipped on externally, drop a stale "off" cache so reopening the
@@ -20211,14 +20629,14 @@ function handlePodVMStatus(ev) {
       const ctrl = getTerminalCtrl(podId);
       if (ctrl && !ctrl.ws && !ctrl.term && ctrl.status === "detached") {
         ctrl.status = "off";
-        if (selPod && selPod.id === podId && activeWorkspaceView() === "terminal") {
+        if (selPod && selPod.id === podId && isWorkspaceTerminalVisible()) {
           renderTerminalHost(pod, null);
         }
       }
     }
     // Live toolbar countdown / keep-alive for a currently-visible terminal.
     const ctrl2 = getTerminalCtrl(podId);
-    if (ctrl2 && ctrl2.ws && ctrl2.term && selPod && selPod.id === podId && activeWorkspaceView() === "terminal") {
+    if (ctrl2 && ctrl2.ws && ctrl2.term && selPod && selPod.id === podId && isWorkspaceTerminalVisible()) {
       updateTerminalToolbar(pod, ctrl2);
     }
   }
@@ -20343,6 +20761,9 @@ document.addEventListener("click", (e) => {
     case "set-workspace-view":
       setWorkspaceView(el.dataset.view || "hidden");
       break;
+    case "toggle-workspace-split-orientation":
+      toggleWorkspaceSplitOrientation();
+      break;
     case "open-pod-terminal": {
       const podId = el.dataset.podId;
       const pod = state.pods.find((x) => x.id === podId);
@@ -20432,6 +20853,7 @@ document.addEventListener("click", (e) => {
           else popMobileWsLayers(1);
         }
         if (pane) applyWorkspacePaneClasses(pane, pod, ws);
+        renderWorkspaceTreeIfVisible(pod.id);
       }
       break;
     }
@@ -20448,7 +20870,7 @@ document.addEventListener("click", (e) => {
         ws.dirErrors.clear();
         ws.hydratedTree = false;
         void hydrateWorkspaceTree(pod.id, { force: true });
-        if (ws.filePath) loadWorkspaceFile(pod.id, ws.filePath, { startLine: ws.startLine, endLine: ws.endLine, mdView: ws.mdView });
+        if (ws.filePath) loadWorkspaceFile(pod.id, ws.filePath, { startLine: ws.startLine, endLine: ws.endLine, mdView: ws.mdView, preserveCompactTree: true });
         if (ws.dirPath) void ensureWorkspaceDir(pod.id, ws.dirPath);
       }
       break;
@@ -21950,9 +22372,13 @@ async function init() {
   }
   setSidebarCollapsed(sidebarCollapsed(), { skipHistory: true });
   state.workspaceView = workspaceViewInitial();
+  state.workspacePrimaryPane = workspacePrimaryPaneInitial(state.workspaceView);
+  state.workspaceSplitOrientation = workspaceSplitOrientationInitial();
+  state.workspaceSplitRatio = workspaceSplitRatioInitial();
   state.workspaceSplitPx = workspaceSplitPxInitial();
   state.workspaceTreePx = workspaceTreePxInitial();
   lastWorkspaceBreakpoint = workspaceBreakpoint();
+  lastWorkspaceLayoutKey = workspaceResponsiveLayoutKey();
   state.mobileActivePane = "chat";
   mountAvatarTV();
   setupChatPinchZoom();
@@ -21985,6 +22411,7 @@ async function init() {
     window.visualViewport.addEventListener("resize", onViewportResizeForComposer);
   }
   setupWorkspaceResizer();
+  setupWorkspaceInnerResizer();
   setupWorkspaceTreeResizer();
   wireWorkspaceDragDrop();
   wireSidebarReorder();
