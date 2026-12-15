@@ -826,14 +826,15 @@ type WorkspaceListResponse struct {
 
 // WorkspaceFileViewResponse is returned by GET /api/pods/{podID}/workspace/view.
 type WorkspaceFileViewResponse struct {
-	Path      string `json:"path"`
-	Name      string `json:"name"`
-	Kind      string `json:"kind"` // "markdown" | "image" | "text" | "binary"
-	MIME      string `json:"mime"`
-	Content   string `json:"content,omitempty"`
-	Truncated bool   `json:"truncated,omitempty"`
-	TotalSize int64  `json:"total_size"`
-	RawURL    string `json:"raw_url"`
+	Path        string `json:"path"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"` // "markdown" | "image" | "text" | "binary"
+	MIME        string `json:"mime"`
+	Content     string `json:"content,omitempty"`
+	ContentHash string `json:"content_hash,omitempty"`
+	Truncated   bool   `json:"truncated,omitempty"`
+	TotalSize   int64  `json:"total_size"`
+	RawURL      string `json:"raw_url"`
 }
 
 // ShowFilePayload is the SSE payload emitted by the agent show_file tool so the
@@ -847,6 +848,16 @@ type ShowFilePayload struct {
 	Line      int    `json:"line,omitempty"`
 	StartLine int    `json:"start_line,omitempty"`
 	EndLine   int    `json:"end_line,omitempty"`
+}
+
+// WorkspaceChangedPayload is the pod-scoped SSE payload emitted whenever a bot
+// tool or HTTP mutation modifies files or directories under /workspace. An
+// empty Paths slice signals a wildcard / unknown-scope mutation (e.g. bash or
+// archive import) requiring a full workspace refresh.
+type WorkspaceChangedPayload struct {
+	PodID  string   `json:"pod_id"`
+	Paths  []string `json:"paths,omitempty"`
+	Reason string   `json:"reason,omitempty"`
 }
 
 // PodPathDir describes one directory entry on a Pod container's effective PATH.
@@ -1018,7 +1029,7 @@ type FetchResult struct {
 // UserID and AdminOnly control server-side tenant filtering and are never
 // serialized into the SSE JSON frame.
 type SSEEvent struct {
-	Type      string `json:"type"` // message_created, message_updated, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, tts_speak, pods_reordered, bots_reordered
+	Type      string `json:"type"` // message_created, message_updated, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, workspace_changed, tts_speak, pods_reordered, bots_reordered
 	PodID     string `json:"pod_id,omitempty"`
 	BotID     string `json:"bot_id,omitempty"`
 	Payload   any    `json:"payload"`

@@ -2558,6 +2558,200 @@ func TestConfigureAvatarAutoAlignTexture(t *testing.T) {
 	}
 }
 
+func TestWorkspaceChangedSSEEmittedByTools(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := model.Pod{ID: "pod-1", Slug: "p1", DisplayName: "p1", CreatedBy: "user@example.com"}
+	if _, err := env.store.CreatePod(ctx, pod); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot := env.addBot("bot-1", "pod-1", "worker")
+	bot.DefaultCwd = "/workspace/sub"
+
+	env.engine.deps.ImageGen = &fakeImageGen{result: model.ImageGenResult{Data: []byte("PNG-BYTES"), MIME: "image/png"}}
+	if err := env.store.UpsertUserSettings(ctx, model.UserSettings{
+		User:         "user@example.com",
+		ImageBaseURL: "http://img:8080/v1",
+		ImageAPIKey:  "sk-test",
+		ImageModel:   "gpt-image-1",
+	}); err != nil {
+		t.Fatalf("UpsertUserSettings: %v", err)
+	}
+
+	sub, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	drainWorkspaceEvents := func() []model.WorkspaceChangedPayload {
+		var out []model.WorkspaceChangedPayload
+		for _, ev := range drainAvailable(sub) {
+			if ev.Type != "workspace_changed" {
+				continue
+			}
+			if ev.PodID != pod.ID {
+				t.Fatalf("ev.PodID = %q, want %q", ev.PodID, pod.ID)
+			}
+			p, ok := ev.Payload.(model.WorkspaceChangedPayload)
+			if !ok {
+				t.Fatalf("payload type = %T, want model.WorkspaceChangedPayload", ev.Payload)
+			}
+			out = append(out, p)
+		}
+		return out
+	}
+
+	tc := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: bot, chainID: "chain-1", hop: 0}
+
+	// 1. write_file (overwrite, append, relative path, and validation error).
+	if _, err := env.engine.toolWriteFile(*tc, map[string]any{"path": "/workspace/docs/../notes.md", "content": "v1"}); err != nil {
+		t.Fatalf("toolWriteFile: %v", err)
+	}
+	if _, err := env.engine.toolWriteFile(*tc, map[string]any{"path": "rel.txt", "content": "chunk", "append": true}); err != nil {
+		t.Fatalf("toolWriteFile append: %v", err)
+	}
+	if _, err := env.engine.toolWriteFile(*tc, map[string]any{"path": "", "content": "bad"}); err == nil {
+		t.Fatal("expected error for empty write_file path")
+	}
+	evts := drainWorkspaceEvents()
+	if len(evts) != 2 {
+		t.Fatalf("write_file workspace_changed count = %d, want 2: %+v", len(evts), evts)
+	}
+	if evts[0].Reason != "write_file" || len(evts[0].Paths) != 1 || evts[0].Paths[0] != "/workspace/notes.md" {
+		t.Fatalf("write_file[0] = %+v", evts[0])
+	}
+	if evts[1].Reason != "write_file" || len(evts[1].Paths) != 1 || evts[1].Paths[0] != "/workspace/sub/rel.txt" {
+		t.Fatalf("write_file[1] = %+v", evts[1])
+	}
+
+	// 2. edit_file.
+	if _, err := env.engine.toolEditFile(*tc, map[string]any{"path": "/workspace/src/main.go", "target": "a", "replacement": "b"}); err != nil {
+		t.Fatalf("toolEditFile: %v", err)
+	}
+	evts = drainWorkspaceEvents()
+	if len(evts) != 1 || evts[0].Reason != "edit_file" || len(evts[0].Paths) != 1 || evts[0].Paths[0] != "/workspace/src/main.go" {
+		t.Fatalf("edit_file events = %+v", evts)
+	}
+
+	// 3. memory_update: read emits nothing; write emits [memPath].
+	if _, err := env.engine.toolMemoryUpdate(*tc, map[string]any{"action": "read"}); err != nil {
+		t.Fatalf("toolMemoryUpdate read: %v", err)
+	}
+	if got := drainWorkspaceEvents(); len(got) != 0 {
+		t.Fatalf("memory_update read should not emit workspace_changed, got %+v", got)
+	}
+	if _, err := env.engine.toolMemoryUpdate(*tc, map[string]any{"action": "write", "content": "# Memory"}); err != nil {
+		t.Fatalf("toolMemoryUpdate write: %v", err)
+	}
+	evts = drainWorkspaceEvents()
+	if len(evts) != 1 || evts[0].Reason != "memory_update" || len(evts[0].Paths) != 1 || evts[0].Paths[0] != "/workspace/bots/worker/MEMORY.md" {
+		t.Fatalf("memory_update write events = %+v", evts)
+	}
+
+	// 4. generate_image.
+	if _, err := env.engine.toolGenerateImage(tc, map[string]any{
+		"prompt":      "diagram of control plane",
+		"output_path": "/workspace/images/arch.png",
+	}); err != nil {
+		t.Fatalf("toolGenerateImage: %v", err)
+	}
+	evts = drainWorkspaceEvents()
+	if len(evts) != 1 || evts[0].Reason != "generate_image" || len(evts[0].Paths) != 1 || evts[0].Paths[0] != "/workspace/images/arch.png" {
+		t.Fatalf("generate_image events = %+v", evts)
+	}
+
+	// 5. bash: foreground completion emits wildcard (empty Paths); background start and RunBash error do not.
+	env.sandbox.bashResult = model.BashResult{Backgrounded: false, Output: "ok\n", ExitCode: 0}
+	if _, err := env.engine.toolBash(*tc, map[string]any{"command": "touch /workspace/out.txt"}); err != nil {
+		t.Fatalf("toolBash foreground: %v", err)
+	}
+	evts = drainWorkspaceEvents()
+	if len(evts) != 1 || evts[0].Reason != "bash" || len(evts[0].Paths) != 0 {
+		t.Fatalf("bash foreground events = %+v, want 1 wildcard bash event", evts)
+	}
+
+	env.sandbox.bashResult = model.BashResult{Backgrounded: true, ProcID: "p1", LogPath: "/tmp/p1.log"}
+	if _, err := env.engine.toolBash(*tc, map[string]any{"command": "sleep 60", "background": true}); err != nil {
+		t.Fatalf("toolBash background: %v", err)
+	}
+	if got := drainWorkspaceEvents(); len(got) != 0 {
+		t.Fatalf("background bash launch should not emit workspace_changed before completion, got %+v", got)
+	}
+
+	env.sandbox.bashErr = fmt.Errorf("sandbox unavailable")
+	if _, err := env.engine.toolBash(*tc, map[string]any{"command": "ls"}); err == nil {
+		t.Fatal("expected toolBash error")
+	}
+	env.sandbox.bashErr = nil
+	if got := drainWorkspaceEvents(); len(got) != 0 {
+		t.Fatalf("failed bash execution should not emit workspace_changed, got %+v", got)
+	}
+
+	// 6. manage_process: list/logs do not emit; kill emits wildcard manage_process; process exit emits wildcard process_exit.
+	for _, roAction := range []string{"list", "logs"} {
+		if _, err := env.engine.toolManageProcess(*tc, map[string]any{"action": roAction, "proc_id": "p1"}); err != nil {
+			t.Fatalf("toolManageProcess %s: %v", roAction, err)
+		}
+	}
+	if got := drainWorkspaceEvents(); len(got) != 0 {
+		t.Fatalf("manage_process list/logs should not emit workspace_changed, got %+v", got)
+	}
+	if _, err := env.engine.toolManageProcess(*tc, map[string]any{"action": "kill", "proc_id": "p1"}); err != nil {
+		t.Fatalf("toolManageProcess kill: %v", err)
+	}
+	evts = drainWorkspaceEvents()
+	if len(evts) != 1 || evts[0].Reason != "manage_process" || len(evts[0].Paths) != 0 {
+		t.Fatalf("manage_process kill events = %+v", evts)
+	}
+
+	env.engine.handleProcessExit(model.ProcessExitNotice{
+		PodID:    pod.ID,
+		PodSlug:  pod.Slug,
+		BotID:    bot.ID,
+		ProcID:   "p1",
+		Command:  "make build",
+		ExitCode: 0,
+	})
+	evts = drainWorkspaceEvents()
+	if len(evts) != 1 || evts[0].Reason != "process_exit" || len(evts[0].Paths) != 0 {
+		t.Fatalf("handleProcessExit events = %+v", evts)
+	}
+}
+
+func TestWorkspaceChangedSSESuppressedWhenPodLocked(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	lockedPod := model.Pod{ID: "pod-locked", Slug: "plock", DisplayName: "Locked", Encrypted: true, CreatedBy: "user@example.com"}
+	if _, err := env.store.CreatePod(ctx, lockedPod); err != nil {
+		t.Fatalf("CreatePod locked: %v", err)
+	}
+	lockedBot := env.addBot("bot-locked", lockedPod.ID, "vaultworker")
+	env.engine.deps.IsPodLocked = func(p model.Pod) bool {
+		return p.ID == lockedPod.ID
+	}
+
+	sub, unsub := env.hub.Subscribe()
+	defer unsub()
+
+	lockedTC := &toolCtx{engine: env.engine, ctx: ctx, pod: lockedPod, bot: lockedBot, chainID: "chain-lock", hop: 0}
+
+	env.engine.publishWorkspaceChanged(lockedPod, lockedBot.ID, []string{"/workspace/secret.txt"}, "write_file")
+	_, _ = env.engine.toolWriteFile(*lockedTC, map[string]any{"path": "/workspace/secret.txt", "content": "top-secret"})
+	_, _ = env.engine.toolEditFile(*lockedTC, map[string]any{"path": "/workspace/secret.txt", "target": "top", "replacement": "very"})
+	env.sandbox.bashResult = model.BashResult{Backgrounded: false, Output: "ok\n", ExitCode: 0}
+	_, _ = env.engine.toolBash(*lockedTC, map[string]any{"command": "echo hi"})
+	env.engine.handleProcessExit(model.ProcessExitNotice{
+		PodID:    lockedPod.ID,
+		PodSlug:  lockedPod.Slug,
+		BotID:    lockedBot.ID,
+		ProcID:   "p2",
+		Command:  "echo done",
+		ExitCode: 0,
+	})
+
+	for _, ev := range drainAvailable(sub) {
+		if ev.Type == "workspace_changed" {
+			t.Fatalf("expected workspace_changed to be suppressed while IsPodLocked == true, got %+v", ev)
+		}
+	}
+}
+
 func TestResolveToolErrorToolExecutionScopingAndSSE(t *testing.T) {
 	env, ctx := newTestEnv(t)
 	pod := env.addPod("pod-res", "res")

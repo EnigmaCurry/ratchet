@@ -2211,7 +2211,9 @@ function purgeLockedPodClientState(podId) {
   const pod = state.pods.find((p) => p.id === podId);
   if (pod) pod.env = {};
   const bots = (pod && pod.bots) || [];
-  const hadSelectedBot = bots.some((b) => b.id === state.selectedBotId);
+  const hadSelectedBot = bots.some(
+    (b) => b.id === state.selectedBotId || (Array.isArray(b.tasks) && b.tasks.some((t) => t.id === state.selectedBotId))
+  );
   let draftChanged = false;
   let thoughtsChanged = false;
   let groupsChanged = false;
@@ -2308,10 +2310,32 @@ function purgeLockedPodClientState(podId) {
 
   // Wipe the bot roster from client memory so a locked Pod exposes zero bots.
   if (pod) pod.bots = [];
+  const lockedWs = state.workspaceByPod.get(podId);
+  if (lockedWs) {
+    cancelWorkspaceAutoRefresh(lockedWs);
+    closeWorkspaceFile(lockedWs);
+    lockedWs.dirEntries.clear();
+    lockedWs.dirErrors.clear();
+    lockedWs.loadingDirs.clear();
+    lockedWs.pendingTarget = null;
+    lockedWs._revealPath = null;
+    lockedWs.rootError = "";
+    lockedWs.locked = true;
+    lockedWs.hydratedTree = false;
+    lockedWs.hydratingTree = false;
+  }
   if (hadSelectedBot) {
     state.selectedBotId = null;
     state.selectedLockedPodId = podId;
     state.mountedBotId = null;
+  }
+  const filesHost = workspaceFilesHost();
+  const curSelPod = selectedPod();
+  if (curSelPod && curSelPod.id === podId) {
+    syncWorkspacePane();
+  } else if (filesHost && filesHost.dataset.podId === podId) {
+    if (curSelPod) syncWorkspacePane();
+    else if (pod) renderWorkspacePane(pod, getWsState(podId));
   }
 }
 
@@ -12965,6 +12989,22 @@ function openUnlockPodModal(podId, onUnlocked) {
   });
 }
 
+function resetUnlockedWorkspaceState(podId) {
+  const ws = getWsState(podId);
+  cancelWorkspaceAutoRefresh(ws);
+  closeWorkspaceFile(ws);
+  ws.locked = false;
+  ws.rootError = "";
+  ws.hydratedTree = false;
+  ws.hydratingTree = false;
+  ws.dirEntries.clear();
+  ws.dirErrors.clear();
+  ws.loadingDirs.clear();
+  ws.pendingTarget = null;
+  ws._revealPath = null;
+  return ws;
+}
+
 function applyUnlockedPodState(podId, res) {
   const pod = state.pods.find((p) => p.id === podId);
   if (pod) {
@@ -12975,6 +13015,7 @@ function applyUnlockedPodState(podId, res) {
       if (pod.vm_status.state === "locked") pod.vm_status.state = "reaped";
     }
   }
+  resetUnlockedWorkspaceState(podId);
   state.closedPods.delete(podId);
   persistClosedPods();
 
@@ -12989,6 +13030,7 @@ function applyUnlockedPodState(podId, res) {
         for (const b of pNow.bots) applyBotState(b.id, b.state, b.current_activity, b.state_seq);
       }
       reconcileUnread();
+      resetUnlockedWorkspaceState(podId);
 
       // If this Pod was the one being viewed (an unlocked bot, or the locked-Pod
       // lock screen), restore a bot selection and remount the decrypted thread.
@@ -13005,25 +13047,11 @@ function applyUnlockedPodState(podId, res) {
         renderMain();
         loadThread(pick.id, { scroll: "bottom" });
         ensureSpeechHistoryLoaded(pick.id);
-        const ws = getWsState(podId);
-        ws.locked = false;
-        ws.rootError = "";
-        ws.hydratedTree = false;
-        ws.dirEntries.clear();
-        ws.file = null;
-        ws.filePath = "";
-        ws.fileLoading = false;
-        ws.fileError = "";
-        ws.mdView = "rendered";
-        ws.startLine = 0;
-        ws.endLine = 0;
-        ws.anchor = "";
-        ws._needsTargetScroll = false;
-        ws.showTreeInCompactViewer = false;
-        if (isWorkspaceFilesVisible()) hydrateWorkspaceTree(podId, { force: true });
         syncWorkspacePane();
       } else {
         renderSidebar();
+        const curSelPod = selectedPod();
+        if (curSelPod && curSelPod.id === podId) syncWorkspacePane();
       }
     })
     .catch(() => {});
@@ -16972,6 +17000,28 @@ async function clearLogs() {
 const WS_DRAG_MIME = "application/x-ratchet-workspace-path";
 let activeWsPathDrag = null; // { path, refPath, isDir, podId } while dragging
 
+const WORKSPACE_AUTOREFRESH_DEBOUNCE_MS = 300;
+const WS_VIEWER_SCROLL_SEL = ".ws-viewer-scroll, .ws-md-wrap, .ws-image-stage, .ws-svg-preview, .ws-dir-gallery-scroll";
+
+function isDemoMode() {
+  if (typeof window !== "undefined" && window.RatchetDemo) return true;
+  try {
+    return new URLSearchParams(window.location.search).has("demo");
+  } catch {
+    return false;
+  }
+}
+
+function fastStringHash(s) {
+  let h = 2166136261;
+  const str = String(s || "");
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
 // Sidebar pod/bot reorder drag state (see wireSidebarReorder).
 const POD_DRAG_MIME = "application/x-ratchet-pod-drag";
 const BOT_DRAG_MIME = "application/x-ratchet-bot-drag";
@@ -16990,6 +17040,11 @@ function getWsState(podId) {
       file: null,
       fileLoading: false,
       fileError: "",
+      fileDeleted: false, // true when open filePath disappeared on disk (404)
+      fileCacheBust: 0, // bumped when file loads or mutates on disk (busts image/media URLs)
+      _openFileModTime: "", // last seen WorkspaceEntry.mod_time for open filePath
+      editorDirty: false, // dirty flag if an inline editor has unsaved edits
+      dirtyNoticeSig: "", // deduplicates disk-change warnings while editor is dirty
       mdView: "rendered",
       startLine: 0,
       endLine: 0,
@@ -17004,12 +17059,26 @@ function getWsState(podId) {
       pendingTarget: null,
       _revealPath: null,
       uploadStatus: null, // { active, text } while a drag-in/upload is running
+      autoRefreshTimer: 0,
+      autoRefreshWildcard: false,
+      autoRefreshPaths: new Set(),
+      autoRefreshing: false,
       gallerySort: storageGet("ratchet.wsGallerySort") || "name",
       galleryOrder: storageGet("ratchet.wsGalleryOrder") || "asc",
       galleryZoom: clampWorkspaceGalleryZoom(parseInt(storageGet("ratchet.wsGalleryZoom"), 10) || 168),
     });
   }
   return state.workspaceByPod.get(podId);
+}
+
+function cancelWorkspaceAutoRefresh(ws) {
+  if (!ws) return;
+  if (ws.autoRefreshTimer) {
+    clearTimeout(ws.autoRefreshTimer);
+    ws.autoRefreshTimer = 0;
+  }
+  ws.autoRefreshWildcard = false;
+  if (ws.autoRefreshPaths) ws.autoRefreshPaths.clear();
 }
 
 function clampWorkspaceGalleryZoom(n) {
@@ -17025,7 +17094,7 @@ function persistWorkspaceGalleryPrefs(ws) {
 }
 
 function hasWorkspaceViewerOpen(ws) {
-  return Boolean(ws && ((ws.filePath && (ws.file || ws.fileLoading || ws.fileError)) || ws.dirPath));
+  return Boolean(ws && ((ws.filePath && (ws.file || ws.fileLoading || ws.fileError || ws.fileDeleted)) || ws.dirPath));
 }
 
 // Directory that contains `p` (used for ancestor expansion and relative links).
@@ -17677,11 +17746,18 @@ function renderTruncatedBanner(file) {
   return `<div class="fv-truncated-banner">Showing first 1 MB of ${fmtBytes(file.total_size)} — Download raw file to view all.</div>`;
 }
 
-function renderImagePreview(file) {
-  const src = `${file.raw_url}${file.raw_url.includes("?") ? "&" : "?"}t=${Date.now()}`;
+function workspaceImagePreviewURL(file, ws) {
+  const raw = (file && file.raw_url) || "";
+  if (!raw) return "";
+  const ver = `${(file && file.content_hash) || ""}_${(file && file.total_size) || 0}_${(ws && ws.fileCacheBust) || 0}`;
+  return `${raw}${raw.includes("?") ? "&" : "?"}v=${encodeURIComponent(ver)}`;
+}
+
+function renderImagePreview(file, ws) {
+  const src = workspaceImagePreviewURL(file, ws);
   return `
     <div class="ws-image-stage">
-      <img src="${escAttr(src)}" alt="${escAttr(file.name || file.path)}" class="ws-preview-img" data-action="ws-open-image" data-src="${escAttr(file.raw_url)}" />
+      <img src="${escAttr(src)}" alt="${escAttr(file.name || file.path)}" class="ws-preview-img" data-action="ws-open-image" data-src="${escAttr(src)}" />
     </div>
     <div class="ws-image-caption">${esc(file.name || file.path)} · ${fmtBytes(file.total_size)}</div>`;
 }
@@ -17714,7 +17790,7 @@ function renderFileBody(ws, pod) {
   const f = ws.file;
   if (f.kind === "binary") return renderBinaryCard(f);
   const isSvg = f.kind === "image" && f.content != null && /\.svg$/i.test(f.name || f.path || "");
-  if (f.kind === "image" && !isSvg) return renderImagePreview(f);
+  if (f.kind === "image" && !isSvg) return renderImagePreview(f, ws);
   if (f.kind === "image" && isSvg) {
     if (ws.mdView === "raw") return renderTruncatedBanner(f) + renderLineNumberedCode(f.content, ws);
     return renderTruncatedBanner(f) + renderSVGPreview(f.content);
@@ -17854,8 +17930,10 @@ function renderDirectoryViewerHeader(ws, pod, entries) {
 }
 
 function renderGalleryImageCard(pod, ent) {
-  const rawUrl = `/api/pods/${encodeURIComponent(pod.id)}/files?path=${encodeURIComponent(ent.path)}`;
-  const dl = rawUrl + "&download=1";
+  const baseRawUrl = `/api/pods/${encodeURIComponent(pod.id)}/files?path=${encodeURIComponent(ent.path)}`;
+  const ver = `${ent.mod_time || ""}_${ent.size || 0}`;
+  const rawUrl = `${baseRawUrl}&v=${encodeURIComponent(ver)}`;
+  const dl = baseRawUrl + "&download=1";
   return `
     <div class="ws-gallery-card is-image" draggable="true" data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="file">
       <div class="ws-gallery-stage" data-action="ws-open-file" data-path="${escAttr(ent.path)}" title="${escAttr(ent.name)}">
@@ -17946,6 +18024,13 @@ function renderViewerContent(pod, ws) {
   if (ws.fileLoading) {
     return header + `<div class="ws-body"><div class="ws-loading"><span class="spinner"></span> Loading…</div></div>`;
   }
+  if (ws.fileDeleted) {
+    const name = String(ws.filePath || "").split("/").filter(Boolean).pop() || ws.filePath;
+    return (
+      header +
+      `<div class="ws-body"><div class="ws-empty ws-file-deleted"><div style="font-size:22px; margin-bottom:6px">🗑️</div><div><strong>${esc(name)}</strong> was deleted on disk.</div><div class="muted small" style="margin-top:4px">${esc(ws.filePath)}</div></div></div>`
+    );
+  }
   if (ws.fileError) {
     return header + `<div class="ws-body"><div class="ws-error">${esc(ws.fileError)}</div></div>`;
   }
@@ -17998,6 +18083,16 @@ function isViewerHiddenBehindCompactTree(pane, ws) {
   return pane.classList.contains("ws-files-compact") || pane.dataset.breakpoint === "phone";
 }
 
+function hasPendingViewerTargetScroll(pane, ws) {
+  return Boolean(
+    ws &&
+      ws._needsTargetScroll &&
+      ws.file &&
+      (ws.anchor || ws.startLine > 0) &&
+      !isViewerHiddenBehindCompactTree(pane || $("#workspace-pane"), ws)
+  );
+}
+
 function flushPendingViewerTargetScroll(hostOrPane, ws) {
   if (!hostOrPane || !ws || !ws.file || !ws._needsTargetScroll || !(ws.anchor || ws.startLine > 0)) {
     return;
@@ -18015,6 +18110,14 @@ function postProcessViewer(pane, pod, ws) {
     const mdHost = pane.querySelector(".ws-md-rendered");
     if (mdHost) {
       rewriteWorkspaceFileAssets(mdHost, ws.file, pod);
+      if (ws.fileCacheBust) {
+        for (const img of [...mdHost.querySelectorAll("img")]) {
+          const src = img.getAttribute("src") || "";
+          if (src.startsWith("/api/pods/") && src.includes("/files?") && !/[?&]v=/.test(src)) {
+            img.setAttribute("src", `${src}&v=${ws.fileCacheBust}`);
+          }
+        }
+      }
       hydrateVisuals(mdHost, pod);
     }
   }
@@ -18031,6 +18134,7 @@ function wsSignature(pod, ws) {
     ws.dirPath,
     ws.filePath,
     ws.fileLoading ? 1 : 0,
+    ws.fileDeleted ? 1 : 0,
     ws.fileError,
     ws.mdView,
     ws.startLine,
@@ -18053,7 +18157,17 @@ function wsSignature(pod, ws) {
     parts.push("err:" + k + ":" + ws.dirErrors.get(k));
   }
   if (ws.file) {
-    parts.push("file:" + JSON.stringify([ws.file.path, ws.file.kind, ws.file.truncated, ws.file.total_size, ws.file.content ? ws.file.content.length : 0]));
+    parts.push(
+      "file:" +
+        JSON.stringify([
+          ws.file.path,
+          ws.file.kind,
+          ws.file.truncated,
+          ws.file.total_size,
+          ws.file.content_hash || fastStringHash(ws.file.content),
+          ws.fileCacheBust || 0,
+        ])
+    );
   }
   return parts.join("|");
 }
@@ -18069,6 +18183,44 @@ function workspaceFilesHost() {
   return pane ? pane.querySelector("#ws-files-host") : null;
 }
 
+// Capture focus ONLY when focus currently sits inside `container`, so rebuilding
+// workspace DOM nodes neither steals focus from elsewhere (composer, terminal)
+// nor drops keyboard focus to document.body when a tree row was focused.
+function captureWorkspaceFocusWithin(container) {
+  const active = document.activeElement;
+  if (!container || !active || active === document.body || !container.contains(active)) return null;
+  if (active.matches("input, textarea, select, [contenteditable='true']")) return null;
+  const ds = active.dataset || {};
+  if (!ds.action && !ds.path) return null;
+  return {
+    action: ds.action || "",
+    path: ds.path || "",
+    view: ds.view || "",
+    line: ds.line || "",
+  };
+}
+
+function restoreWorkspaceFocusWithin(container, snap) {
+  if (!container || !snap) return;
+  const candidates = container.querySelectorAll("button, [tabindex]");
+  for (const el of candidates) {
+    const ds = el.dataset || {};
+    if (
+      (snap.action || "") === (ds.action || "") &&
+      (snap.path || "") === (ds.path || "") &&
+      (snap.view || "") === (ds.view || "") &&
+      (snap.line || "") === (ds.line || "")
+    ) {
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+  }
+}
+
 function renderWorkspacePane(pod, ws) {
   const pane = $("#workspace-pane");
   if (!pane) return;
@@ -18078,16 +18230,20 @@ function renderWorkspacePane(pod, ws) {
   const lockedNow = Boolean(ws.locked || isPodLocked(pod));
   const hasViewer = hasWorkspaceViewerOpen(ws);
 
-  // Preserve the tree + viewer scroll positions across a full rebuild.
+  // Preserve the tree + viewer scroll positions and in-pane focus across a full rebuild.
+  const focusSnap = captureWorkspaceFocusWithin(host);
   const oldTreeScroll = host.querySelector(".ws-tree-scroll");
-  const oldViewerScroll = host.querySelector(".ws-viewer-scroll, .ws-md-wrap, .ws-image-stage");
+  const oldViewerScroll = host.querySelector(WS_VIEWER_SCROLL_SEL);
   const treeScrollTop = oldTreeScroll ? oldTreeScroll.scrollTop : 0;
+  const treeScrollLeft = oldTreeScroll ? oldTreeScroll.scrollLeft : 0;
   const viewerScrollTop = oldViewerScroll ? oldViewerScroll.scrollTop : 0;
+  const viewerScrollLeft = oldViewerScroll ? oldViewerScroll.scrollLeft : 0;
 
   host.dataset.podId = pod.id;
   host.dataset.locked = String(lockedNow);
   host.dataset.signature = wsSignature(pod, ws);
   applyWorkspacePaneClasses(pane, pod, ws);
+  const jumpingToHighlight = hasPendingViewerTargetScroll(pane, ws);
 
   host.innerHTML = `
     <div class="ws-tree-rail">
@@ -18100,11 +18256,27 @@ function renderWorkspacePane(pod, ws) {
   applyWorkspaceTreeSplit(host);
 
   const treeScroll = host.querySelector(".ws-tree-scroll");
-  if (treeScroll) treeScroll.scrollTop = treeScrollTop;
-  const viewerScroll = host.querySelector(".ws-viewer-scroll, .ws-md-wrap, .ws-image-stage");
-  if (viewerScroll && !ws._needsTargetScroll) viewerScroll.scrollTop = viewerScrollTop;
+  if (treeScroll) {
+    treeScroll.scrollTop = treeScrollTop;
+    treeScroll.scrollLeft = treeScrollLeft;
+  }
+  const viewerScroll = host.querySelector(WS_VIEWER_SCROLL_SEL);
+  if (viewerScroll && !jumpingToHighlight) {
+    viewerScroll.scrollTop = viewerScrollTop;
+    viewerScroll.scrollLeft = viewerScrollLeft;
+  }
 
   postProcessViewer(host, pod, ws);
+  if (viewerScroll && !jumpingToHighlight && (viewerScrollTop > 0 || viewerScrollLeft > 0)) {
+    requestAnimationFrame(() => {
+      const cur = host.querySelector(WS_VIEWER_SCROLL_SEL);
+      if (cur) {
+        cur.scrollTop = viewerScrollTop;
+        cur.scrollLeft = viewerScrollLeft;
+      }
+    });
+  }
+  restoreWorkspaceFocusWithin(host, focusSnap);
   revealWorkspacePath(host, ws);
 }
 
@@ -18120,31 +18292,59 @@ function renderWorkspaceTree(pod, ws) {
     renderWorkspacePane(pod, ws);
     return;
   }
+  const focusSnap = captureWorkspaceFocusWithin(rail);
   host.dataset.signature = wsSignature(pod, ws);
   const pane = $("#workspace-pane");
   if (pane) applyWorkspacePaneClasses(pane, pod, ws);
   header.innerHTML = renderWorkspaceTreeHeader(pod, ws);
   const prevTop = scroll.scrollTop;
+  const prevLeft = scroll.scrollLeft;
   scroll.innerHTML = renderWorkspaceTreeRows(ws, pod);
   scroll.scrollTop = prevTop;
+  scroll.scrollLeft = prevLeft;
   syncWorkspaceUploadStatus(pod.id);
+  restoreWorkspaceFocusWithin(rail, focusSnap);
   revealWorkspacePath(host, ws);
 }
 
-// Update only the File Viewer column (preserving the tree rail untouched).
-function renderWorkspaceViewer(pod, ws) {
+// Update only the File Viewer column (preserving the tree rail and viewer scroll untouched).
+function renderWorkspaceViewer(pod, ws, opts = {}) {
   const host = workspaceFilesHost();
   if (!host) return;
   const col = host.querySelector(".ws-viewer-col");
   if (!col) {
     renderWorkspacePane(pod, ws);
+    const pane = $("#workspace-pane");
+    if (pane) applyWorkspaceSplit(pane);
+    if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
     return;
   }
+  const focusSnap = captureWorkspaceFocusWithin(col);
+  const oldScroll = col.querySelector(WS_VIEWER_SCROLL_SEL);
+  const prevTop = oldScroll ? oldScroll.scrollTop : 0;
+  const prevLeft = oldScroll ? oldScroll.scrollLeft : 0;
+
   host.dataset.signature = wsSignature(pod, ws);
   const pane = $("#workspace-pane");
   if (pane) applyWorkspacePaneClasses(pane, pod, ws);
+  const keepScroll = opts.preserveScroll !== false && !hasPendingViewerTargetScroll(pane, ws);
   col.innerHTML = renderViewerContent(pod, ws);
+  const newScroll = col.querySelector(WS_VIEWER_SCROLL_SEL);
+  if (newScroll && keepScroll) {
+    newScroll.scrollTop = prevTop;
+    newScroll.scrollLeft = prevLeft;
+  }
   postProcessViewer(host, pod, ws);
+  if (newScroll && keepScroll && (prevTop > 0 || prevLeft > 0)) {
+    requestAnimationFrame(() => {
+      const cur = col.querySelector(WS_VIEWER_SCROLL_SEL);
+      if (cur) {
+        cur.scrollTop = prevTop;
+        cur.scrollLeft = prevLeft;
+      }
+    });
+  }
+  restoreWorkspaceFocusWithin(col, focusSnap);
 }
 
 function revealWorkspacePath(host, ws) {
@@ -18166,29 +18366,27 @@ function revealWorkspacePath(host, ws) {
 }
 
 function renderWorkspacePaneIfVisible(podId) {
+  if (!isWorkspaceFilesVisibleForPod(podId)) return;
   const pod = state.pods.find((p) => p.id === podId);
   const pane = $("#workspace-pane");
-  if (!pod || !pane || pane.hidden) return;
-  if (!isWorkspaceFilesVisible()) return;
+  if (!pod || !pane) return;
   renderWorkspacePane(pod, getWsState(podId));
   applyWorkspaceSplit(pane);
   if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
 }
 
 function renderWorkspaceTreeIfVisible(podId) {
+  if (!isWorkspaceFilesVisibleForPod(podId)) return;
   const pod = state.pods.find((p) => p.id === podId);
-  const pane = $("#workspace-pane");
-  if (!pod || !pane || pane.hidden) return;
-  if (!isWorkspaceFilesVisible()) return;
+  if (!pod) return;
   renderWorkspaceTree(pod, getWsState(podId));
 }
 
-function renderWorkspaceViewerIfVisible(podId) {
+function renderWorkspaceViewerIfVisible(podId, opts = {}) {
+  if (!isWorkspaceFilesVisibleForPod(podId)) return;
   const pod = state.pods.find((p) => p.id === podId);
-  const pane = $("#workspace-pane");
-  if (!pod || !pane || pane.hidden) return;
-  if (!isWorkspaceFilesVisible()) return;
-  renderWorkspaceViewer(pod, getWsState(podId));
+  if (!pod) return;
+  renderWorkspaceViewer(pod, getWsState(podId), opts);
 }
 
 // After a tree mutation, refresh the rail only — unless the mutation surfaced a
@@ -18214,6 +18412,28 @@ function syncWorkspacePane() {
   }
   if (!isWorkspaceFilesVisible()) return;
   const ws = getWsState(pod.id);
+  const podLocked = isPodLocked(pod);
+  if (podLocked) {
+    cancelWorkspaceAutoRefresh(ws);
+    if (ws.filePath || ws.dirPath || ws.file || ws.anchor || ws._needsTargetScroll || ws.showTreeInCompactViewer) {
+      closeWorkspaceFile(ws);
+    }
+    ws.dirEntries.clear();
+    ws.dirErrors.clear();
+    ws.loadingDirs.clear();
+    ws.locked = true;
+    ws.hydratedTree = false;
+    ws.hydratingTree = false;
+    ws.pendingTarget = null;
+    ws._revealPath = null;
+    const host = workspaceFilesHost();
+    const sig = wsSignature(pod, ws);
+    if (host && host.dataset.podId === pod.id && host.dataset.signature === sig && host.innerHTML !== "") {
+      return;
+    }
+    renderWorkspacePane(pod, ws);
+    return;
+  }
   if (ws.pendingTarget) {
     const t = ws.pendingTarget;
     ws.pendingTarget = null;
@@ -18226,17 +18446,20 @@ function syncWorkspacePane() {
     });
     return;
   }
-  const podLocked = isPodLocked(pod);
   // If an encrypted Pod was just unlocked, clear the stale locked error and reload.
-  if (ws.locked && !podLocked && !ws.hydratingTree) {
+  if (ws.locked && !ws.hydratingTree) {
     ws.locked = false;
     ws.rootError = "";
     void hydrateWorkspaceTree(pod.id, { force: true });
     return;
   }
   if (!ws.hydratedTree && !ws.hydratingTree) {
+    cancelWorkspaceAutoRefresh(ws);
     void hydrateWorkspaceTree(pod.id);
     return;
+  }
+  if (!isDemoMode() && (ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && !ws.autoRefreshing) {
+    void flushWorkspaceAutoRefresh(pod.id);
   }
   const host = workspaceFilesHost();
   const sig = wsSignature(pod, ws);
@@ -18318,11 +18541,16 @@ function ensureWorkspaceFilesOpen() {
 }
 
 function closeWorkspaceFile(ws) {
+  ws._loadReqId = (ws._loadReqId || 0) + 1;
   ws.dirPath = "";
   ws.filePath = "";
   ws.file = null;
   ws.fileLoading = false;
   ws.fileError = "";
+  ws.fileDeleted = false;
+  ws._openFileModTime = "";
+  ws.editorDirty = false;
+  ws.dirtyNoticeSig = "";
   ws.mdView = "rendered";
   ws.startLine = 0;
   ws.endLine = 0;
@@ -18525,6 +18753,7 @@ async function hydrateWorkspaceTree(podId, opts = {}) {
     renderWorkspacePaneIfVisible(podId);
     return;
   }
+  cancelWorkspaceAutoRefresh(ws);
   ws.hydratingTree = true;
   ws.locked = false;
   ws.rootError = "";
@@ -18561,6 +18790,12 @@ async function hydrateWorkspaceTree(podId, opts = {}) {
   ws.hydratingTree = false;
   ws.hydratedTree = true;
   renderWorkspaceAfterMutation(podId);
+  if (!ws.locked && !isPodLocked(pod) && (ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isWorkspaceFilesVisibleForPod(podId)) {
+    ws.autoRefreshTimer = setTimeout(() => {
+      ws.autoRefreshTimer = 0;
+      void flushWorkspaceAutoRefresh(podId);
+    }, WORKSPACE_AUTOREFRESH_DEBOUNCE_MS);
+  }
 }
 
 async function ensureWorkspaceDir(podId, dirPath) {
@@ -18674,7 +18909,8 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
     ws.filePath === filePath &&
     Boolean(ws.file) &&
     !ws.fileLoading &&
-    !ws.fileError;
+    !ws.fileError &&
+    !ws.fileDeleted;
 
   ws.dirPath = "";
   ws.filePath = filePath;
@@ -18688,7 +18924,14 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
   else ws.mdView = "rendered";
   ws._needsTargetScroll = Boolean(anchor || startLine > 0);
   ws.fileError = "";
+  ws.fileDeleted = false;
+  ws.editorDirty = false;
+  ws.dirtyNoticeSig = "";
+  ws.fileCacheBust = Date.now();
   ws.locked = false;
+  const parentEntries = ws.dirEntries.get(parentDir(filePath));
+  const dirEnt = parentEntries ? parentEntries.find((e) => e.path === filePath) : null;
+  ws._openFileModTime = (dirEnt && dirEnt.mod_time) || "";
 
   if (!sameOpenFile) {
     ws.fileLoading = true;
@@ -18698,14 +18941,8 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
 
   try {
     const res = await api(`/api/pods/${encodeURIComponent(podId)}/workspace/view?path=${encodeURIComponent(filePath)}`);
-    if (reqId !== ws._loadReqId) return;
-    const unchanged =
-      sameOpenFile &&
-      ws.file &&
-      ws.file.kind === res.kind &&
-      ws.file.content === res.content &&
-      ws.file.truncated === res.truncated &&
-      ws.file.total_size === res.total_size;
+    if (reqId !== ws._loadReqId || ws.filePath !== filePath || isPodLocked(pod)) return;
+    const unchanged = sameOpenFile && ws.file && workspacePreviewUnchanged(ws.file, res);
     ws.file = res;
     ws.fileLoading = false;
     ws._needsTargetScroll = Boolean(anchor || startLine > 0);
@@ -18713,7 +18950,7 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
       return;
     }
   } catch (e) {
-    if (reqId !== ws._loadReqId) return;
+    if (reqId !== ws._loadReqId || ws.filePath !== filePath) return;
     const msg = e.message || String(e);
     ws.fileLoading = false;
     if (/directory/i.test(msg) || /400/.test(msg)) {
@@ -18727,6 +18964,466 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
     ws.locked = isPodLocked(pod) || /423|locked/i.test(msg);
   }
   renderWorkspacePaneIfVisible(podId);
+}
+
+// ---- Debounced event-driven workspace auto-refresh -------------------------
+
+function isWorkspaceFilesVisibleForPod(podId) {
+  const selPod = selectedPod();
+  if (!selPod || selPod.id !== podId) return false;
+  const pane = $("#workspace-pane");
+  if (!pane || pane.hidden) return false;
+  return isWorkspaceFilesVisible();
+}
+
+function workspaceEntriesSignature(entries) {
+  if (!Array.isArray(entries)) return "";
+  return entries
+    .map((e) => `${e.is_dir ? (e.empty ? "de" : "d") : "f"}:${e.path}:${e.size || 0}:${e.mod_time || ""}`)
+    .join("|");
+}
+
+function pathsAffectDirectory(changedPaths, dirPath) {
+  if (dirPath === "/workspace") return true;
+  for (const p of changedPaths) {
+    if (p === dirPath || parentDir(p) === dirPath || p.startsWith(dirPath + "/") || dirPath.startsWith(p + "/")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pathsAffectFile(changedPaths, filePath) {
+  for (const p of changedPaths) {
+    if (p === filePath || filePath.startsWith(p + "/") || p.startsWith(filePath + "/")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function workspacePreviewUnchanged(prevFile, nextFile) {
+  if (!prevFile || !nextFile) return false;
+  if (prevFile.path !== nextFile.path) return false;
+  if (prevFile.kind !== nextFile.kind) return false;
+  if (prevFile.mime !== nextFile.mime) return false;
+  if (prevFile.total_size !== nextFile.total_size) return false;
+  if (Boolean(prevFile.truncated) !== Boolean(nextFile.truncated)) return false;
+  if ((prevFile.content ?? "") !== (nextFile.content ?? "")) return false;
+  if ((prevFile.content_hash || "") !== (nextFile.content_hash || "")) return false;
+  return true;
+}
+
+// Detect unsaved edits in any inline file editor mounted inside .ws-viewer-col
+// (via explicit ws.editorDirty state or dirty DOM editor controls) so background
+// workspace changes never clobber user work in progress.
+function isWorkspacePreviewDirty(ws, host) {
+  if (!ws) return false;
+  if (ws.editorDirty || ws.dirty || (ws.editor && ws.editor.dirty)) return true;
+  const root = host || workspaceFilesHost();
+  if (!root) return false;
+  const col = root.querySelector(".ws-viewer-col");
+  if (!col) return false;
+  if (col.dataset.dirty === "true" || col.querySelector("[data-editor-dirty='true'], .ws-editor-dirty, .is-dirty")) {
+    return true;
+  }
+  const editable = col.querySelector("textarea, [contenteditable='true']");
+  if (editable) {
+    if (editable.dataset.dirty === "true") return true;
+    if (editable.tagName === "TEXTAREA" && editable.defaultValue !== undefined && editable.value !== editable.defaultValue) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function showWorkspaceDirtyDiskNotice(ws, message) {
+  toast(message, "warn");
+  const host = workspaceFilesHost();
+  const col = host && host.querySelector(".ws-viewer-col");
+  if (!col) return;
+  let banner = col.querySelector(".ws-dirty-disk-notice");
+  if (!banner) {
+    banner = document.createElement("div");
+    banner.className = "fv-truncated-banner ws-dirty-disk-notice";
+    const header = col.querySelector(".ws-viewer-header");
+    if (header) header.insertAdjacentElement("afterend", banner);
+    else col.prepend(banner);
+  }
+  banner.textContent = message;
+}
+
+function extractWorkspacePathFromFilesURL(podId, rawUrl) {
+  const s = String(rawUrl || "");
+  const prefix = `/api/pods/${encodeURIComponent(podId)}/files?`;
+  if (!s.startsWith(prefix)) return "";
+  try {
+    const q = new URLSearchParams(s.slice(prefix.length));
+    return normalizeWorkspaceDirPath(q.get("path") || "");
+  } catch {
+    return "";
+  }
+}
+
+function withBustedMediaURL(rawUrl, stamp) {
+  const s = String(rawUrl || "");
+  const qIdx = s.indexOf("?");
+  if (qIdx < 0) return `${s}?v=${stamp}`;
+  const base = s.slice(0, qIdx);
+  const params = new URLSearchParams(s.slice(qIdx + 1));
+  params.set("v", String(stamp));
+  return `${base}?${params.toString()}`;
+}
+
+// Bust browser cache on embedded workspace images / media inside a rendered
+// Markdown preview (and open lightbox) when referenced assets mutate on disk.
+function refreshEmbeddedWorkspaceMediaInViewer(pod, ws, wildcard, changedPaths) {
+  const stamp = Date.now();
+  const host = isWorkspaceFilesVisibleForPod(pod.id) ? workspaceFilesHost() : null;
+  const col = host && host.querySelector(".ws-viewer-col");
+  if (col) {
+    for (const media of [...col.querySelectorAll(".ws-md-rendered img, audio, video")]) {
+      const src = media.getAttribute("src") || "";
+      const mediaPath = extractWorkspacePathFromFilesURL(pod.id, src);
+      if (!mediaPath) continue;
+      if (!wildcard && !pathsAffectFile(changedPaths, mediaPath)) continue;
+      const nextSrc = withBustedMediaURL(src, stamp);
+      media.setAttribute("src", nextSrc);
+      if (typeof media.load === "function") {
+        try {
+          media.load();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+  const lbImg = $("#modal-root .lightbox-stage img");
+  if (lbImg) {
+    const lbSrc = lbImg.getAttribute("src") || "";
+    const lbPath = extractWorkspacePathFromFilesURL(pod.id, lbSrc);
+    if (lbPath && (wildcard || pathsAffectFile(changedPaths, lbPath))) {
+      lbImg.setAttribute("src", withBustedMediaURL(lbSrc, stamp));
+    }
+  }
+}
+
+function handlePreviewFileDeletedOnDisk(pod, ws, openPath) {
+  if (ws.filePath !== openPath) return;
+  if (isWorkspacePreviewDirty(ws)) {
+    const sig = "deleted:" + openPath;
+    if (ws.dirtyNoticeSig !== sig) {
+      ws.dirtyNoticeSig = sig;
+      const label = openPath.split("/").filter(Boolean).pop() || openPath;
+      showWorkspaceDirtyDiskNotice(ws, `${label} was deleted on disk — your unsaved edits were preserved.`);
+    }
+    return;
+  }
+  if (ws.fileDeleted && !ws.file && !ws.fileError) return;
+  ws.file = null;
+  ws.fileLoading = false;
+  ws.fileError = "";
+  ws.fileDeleted = true;
+  ws._openFileModTime = "";
+  renderWorkspaceViewerIfVisible(pod.id, { preserveScroll: false });
+}
+
+async function refreshOpenWorkspacePreview(pod, ws, openPath, wildcard, changedPaths) {
+  const matchesOpen = wildcard || pathsAffectFile(changedPaths, openPath);
+  if (!matchesOpen) {
+    if (ws.file && ws.file.kind === "markdown" && ws.mdView === "rendered") {
+      refreshEmbeddedWorkspaceMediaInViewer(pod, ws, false, changedPaths);
+    }
+    return;
+  }
+
+  const parent = parentDir(openPath);
+  if (ws.dirEntries.has(parent)) {
+    const ent = (ws.dirEntries.get(parent) || []).find((e) => e.path === openPath);
+    if (!ent) {
+      handlePreviewFileDeletedOnDisk(pod, ws, openPath);
+      return;
+    }
+  } else if (ws.fileDeleted && wildcard) {
+    // Avoid repeated 404 fetches on unrelated wildcard bash turns while a deep
+    // deleted path's top-level ancestor remains absent.
+    const rootEntries = ws.dirEntries.get("/workspace");
+    if (rootEntries && openPath.startsWith("/workspace/")) {
+      const topSeg = "/workspace/" + openPath.slice("/workspace/".length).split("/")[0];
+      if (!rootEntries.some((e) => e.path === topSeg)) {
+        return;
+      }
+    }
+  }
+
+  let nextFile;
+  try {
+    nextFile = await api(`/api/pods/${encodeURIComponent(pod.id)}/workspace/view?path=${encodeURIComponent(openPath)}`);
+  } catch (e) {
+    if (ws.filePath !== openPath || ws.fileLoading) return;
+    const status = e && e.status;
+    const msg = (e && (e.message || String(e))) || "error";
+    if (status === 423 || isPodLocked(pod) || /423|locked/i.test(msg)) {
+      ws.locked = true;
+      cancelWorkspaceAutoRefresh(ws);
+      renderWorkspacePaneIfVisible(pod.id);
+      return;
+    }
+    if (status === 404 || /404|not found/i.test(msg)) {
+      handlePreviewFileDeletedOnDisk(pod, ws, openPath);
+      return;
+    }
+    if ((status === 400 || /directory/i.test(msg)) && !isWorkspacePreviewDirty(ws)) {
+      closeWorkspaceFile(ws);
+      openWorkspaceTarget(pod.id, openPath, { isDir: true });
+      return;
+    }
+    if (!ws.file && !ws.fileDeleted) {
+      ws.fileError = msg;
+      renderWorkspaceViewerIfVisible(pod.id, { preserveScroll: true });
+    }
+    return;
+  }
+
+  if (ws.filePath !== openPath || ws.fileLoading || isPodLocked(pod)) return;
+
+  const parentEntries = ws.dirEntries.get(parent);
+  const dirEnt = parentEntries ? parentEntries.find((e) => e.path === openPath) : null;
+  const nextMtime = (dirEnt && dirEnt.mod_time) || "";
+  const prevMtime = ws._openFileModTime || "";
+  const mtimeChanged = Boolean(nextMtime && prevMtime && nextMtime !== prevMtime);
+  if (nextMtime) ws._openFileModTime = nextMtime;
+
+  const isRasterImage = nextFile.kind === "image" && !/\.svg$/i.test(nextFile.name || nextFile.path || "");
+  const unchanged = !ws.fileDeleted && workspacePreviewUnchanged(ws.file, nextFile) && !mtimeChanged;
+  if (unchanged && (wildcard || (!isRasterImage && !nextFile.truncated))) {
+    if (ws.file && ws.file.kind === "markdown" && ws.mdView === "rendered") {
+      refreshEmbeddedWorkspaceMediaInViewer(pod, ws, wildcard, changedPaths);
+    }
+    return;
+  }
+
+  if (isWorkspacePreviewDirty(ws)) {
+    const sig = `${nextFile.content_hash || ""}:${nextFile.total_size}:${fastStringHash(nextFile.content)}:${nextMtime}`;
+    if (ws.dirtyNoticeSig !== sig) {
+      ws.dirtyNoticeSig = sig;
+      const label = nextFile.name || openPath.split("/").filter(Boolean).pop() || openPath;
+      showWorkspaceDirtyDiskNotice(ws, `${label} changed on disk — your unsaved edits were preserved.`);
+    }
+    return;
+  }
+
+  const prevWasRaster =
+    !ws.fileDeleted &&
+    Boolean(ws.file) &&
+    ws.file.kind === "image" &&
+    !/\.svg$/i.test(ws.file.name || ws.file.path || "");
+
+  ws.file = nextFile;
+  ws.fileError = "";
+  ws.fileDeleted = false;
+  ws.dirtyNoticeSig = "";
+  ws.fileCacheBust = Date.now();
+
+  // In-place cache-busted swap for raster image previews avoids tearing down the
+  // <img> element (no blank flash while decoding) and preserves pan/scroll.
+  const host = workspaceFilesHost();
+  const imgEl = prevWasRaster && isRasterImage && host && isWorkspaceFilesVisibleForPod(pod.id)
+    ? host.querySelector(".ws-viewer-col .ws-preview-img")
+    : null;
+  if (imgEl) {
+    const newSrc = workspaceImagePreviewURL(nextFile, ws);
+    imgEl.src = newSrc;
+    imgEl.dataset.src = newSrc;
+    const capEl = host.querySelector(".ws-viewer-col .ws-image-caption");
+    if (capEl) capEl.textContent = `${nextFile.name || nextFile.path} · ${fmtBytes(nextFile.total_size)}`;
+    const sizeEl = host.querySelector(".ws-viewer-col .ws-file-size");
+    if (sizeEl) sizeEl.textContent = fmtBytes(nextFile.total_size);
+    host.dataset.signature = wsSignature(pod, ws);
+    refreshEmbeddedWorkspaceMediaInViewer(pod, ws, false, [openPath]);
+    return;
+  }
+
+  renderWorkspaceViewerIfVisible(pod.id, { preserveScroll: true });
+  refreshEmbeddedWorkspaceMediaInViewer(pod, ws, false, [openPath]);
+}
+
+async function flushWorkspaceAutoRefresh(podId) {
+  if (!podId || isDemoMode()) return;
+  const pod = state.pods.find((p) => p.id === podId);
+  const ws = state.workspaceByPod.get(podId);
+  if (!pod || !ws || isPodLocked(pod) || ws.locked) {
+    if (ws) cancelWorkspaceAutoRefresh(ws);
+    return;
+  }
+  if (!isWorkspaceFilesVisibleForPod(podId)) return;
+  if (ws.autoRefreshing || ws.hydratingTree || activeWsPathDrag || (ws.uploadStatus && ws.uploadStatus.active)) {
+    if ((ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isWorkspaceFilesVisibleForPod(podId)) {
+      ws.autoRefreshTimer = setTimeout(() => {
+        ws.autoRefreshTimer = 0;
+        void flushWorkspaceAutoRefresh(podId);
+      }, WORKSPACE_AUTOREFRESH_DEBOUNCE_MS);
+    }
+    return;
+  }
+  if (!ws.autoRefreshWildcard && ws.autoRefreshPaths.size === 0) return;
+
+  const wildcard = ws.autoRefreshWildcard;
+  const changedPaths = [...ws.autoRefreshPaths];
+  ws.autoRefreshWildcard = false;
+  ws.autoRefreshPaths.clear();
+  ws.autoRefreshing = true;
+
+  try {
+    const visibleDirs = new Set(["/workspace", ...ws.openDirs]);
+    if (ws.dirPath) visibleDirs.add(ws.dirPath);
+    if (ws.filePath) {
+      const fpParent = parentDir(ws.filePath);
+      if (ws.dirEntries.has(fpParent)) visibleDirs.add(fpParent);
+    }
+
+    const dirsToRefresh = [...visibleDirs].filter((d) =>
+      wildcard ? true : pathsAffectDirectory(changedPaths, d)
+    );
+
+    // Drop stale cached listings for collapsed folders not fetched in this pass
+    // so re-expanding them later loads fresh entries and `(empty)` badges update.
+    for (const cachedDir of [...ws.dirEntries.keys()]) {
+      if (visibleDirs.has(cachedDir)) continue;
+      if (wildcard || pathsAffectDirectory(changedPaths, cachedDir)) {
+        ws.dirEntries.delete(cachedDir);
+        ws.dirErrors.delete(cachedDir);
+      }
+    }
+
+    let treeChanged = false;
+    let activeDirGalleryChanged = false;
+
+    if (dirsToRefresh.length > 0) {
+      const results = await Promise.allSettled(dirsToRefresh.map((d) => fetchWorkspaceDir(podId, d)));
+      if (isPodLocked(pod)) {
+        cancelWorkspaceAutoRefresh(ws);
+        return;
+      }
+      for (let i = 0; i < dirsToRefresh.length; i++) {
+        const dirPath = dirsToRefresh[i];
+        const r = results[i];
+        if (r.status === "fulfilled") {
+          const nextEntries = filterInternalEntries(r.value);
+          const prevEntries = ws.dirEntries.get(dirPath);
+          if (
+            !prevEntries ||
+            ws.dirErrors.has(dirPath) ||
+            workspaceEntriesSignature(prevEntries) !== workspaceEntriesSignature(nextEntries)
+          ) {
+            ws.dirEntries.set(dirPath, nextEntries);
+            ws.dirErrors.delete(dirPath);
+            treeChanged = true;
+            if (ws.dirPath === dirPath) activeDirGalleryChanged = true;
+          }
+          if (ws.rootError && dirPath === "/workspace") {
+            ws.rootError = "";
+            treeChanged = true;
+          }
+        } else {
+          const err = r.reason;
+          const status = err && err.status;
+          const msg = (err && (err.message || String(err))) || "error";
+          if (status === 423 || isPodLocked(pod) || /423|locked/i.test(msg)) {
+            ws.locked = true;
+            cancelWorkspaceAutoRefresh(ws);
+            renderWorkspacePaneIfVisible(podId);
+            return;
+          }
+          if (status === 404 || /404|not found/i.test(msg)) {
+            if (dirPath !== "/workspace") {
+              const hadDir = ws.openDirs.has(dirPath) || ws.dirEntries.has(dirPath);
+              pruneOpenDir(ws, dirPath);
+              persistOpenDirsForPod(podId, ws.openDirs);
+              if (hadDir) treeChanged = true;
+              if (ws.dirPath === dirPath || ws.dirPath.startsWith(dirPath + "/")) {
+                ws.dirPath = "/workspace";
+                activeDirGalleryChanged = true;
+              }
+            }
+          } else if (ws.dirErrors.get(dirPath) !== msg) {
+            ws.dirErrors.set(dirPath, msg);
+            treeChanged = true;
+            if (ws.dirPath === dirPath) activeDirGalleryChanged = true;
+          }
+        }
+      }
+      ws.hydratedTree = true;
+    }
+
+    if (treeChanged) {
+      renderWorkspaceTreeIfVisible(podId);
+    }
+    if (activeDirGalleryChanged && ws.dirPath && !ws.filePath) {
+      renderWorkspaceViewerIfVisible(podId, { preserveScroll: true });
+    }
+
+    const openPath = ws.filePath;
+    if (openPath && !ws.fileLoading) {
+      await refreshOpenWorkspacePreview(pod, ws, openPath, wildcard, changedPaths);
+    }
+  } finally {
+    ws.autoRefreshing = false;
+    if ((ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isWorkspaceFilesVisibleForPod(podId)) {
+      ws.autoRefreshTimer = setTimeout(() => {
+        ws.autoRefreshTimer = 0;
+        void flushWorkspaceAutoRefresh(podId);
+      }, WORKSPACE_AUTOREFRESH_DEBOUNCE_MS);
+    }
+  }
+}
+
+function scheduleWorkspaceAutoRefresh(podId, paths) {
+  if (!podId || isDemoMode()) return;
+  const pod = state.pods.find((p) => p.id === podId);
+  if (!pod || isPodLocked(pod)) return;
+  const ws = getWsState(podId);
+  if (ws.locked) return;
+
+  const cleanPaths = [];
+  if (Array.isArray(paths)) {
+    for (const raw of paths) {
+      const s = String(raw || "").trim();
+      if (!s) continue;
+      cleanPaths.push(normalizeWorkspaceDirPath(s));
+    }
+  }
+  if (cleanPaths.length === 0) {
+    ws.autoRefreshWildcard = true;
+  } else {
+    for (const p of cleanPaths) ws.autoRefreshPaths.add(p);
+  }
+
+  if (!ws.hydratedTree && !ws.hydratingTree && !ws.filePath && !ws.dirPath) {
+    ws.autoRefreshWildcard = false;
+    ws.autoRefreshPaths.clear();
+    return;
+  }
+
+  if (!isWorkspaceFilesVisibleForPod(podId)) {
+    return;
+  }
+
+  if (ws.autoRefreshTimer) clearTimeout(ws.autoRefreshTimer);
+  ws.autoRefreshTimer = setTimeout(() => {
+    ws.autoRefreshTimer = 0;
+    void flushWorkspaceAutoRefresh(podId);
+  }, WORKSPACE_AUTOREFRESH_DEBOUNCE_MS);
+}
+
+function handleWorkspaceChangedEvent(ev) {
+  if (!ev || isDemoMode()) return;
+  if (ssePodLocked(ev)) return;
+  const p = ev.payload || {};
+  const podId = ev.pod_id || p.pod_id;
+  if (!podId) return;
+  const paths = Array.isArray(p.paths) ? p.paths : [];
+  scheduleWorkspaceAutoRefresh(podId, paths);
 }
 
 function handleShowFileEvent(ev) {
@@ -20527,6 +21224,10 @@ async function restoreLiveStateAfterReconnect() {
     // server-side live stream snapshot cleanly.
     state.streams.clear();
     await Promise.allSettled([refreshMeSilent(), syncOnResume(), refreshLogs()]);
+    const selPod = selectedPod();
+    if (selPod && !isPodLocked(selPod) && !isDemoMode()) {
+      scheduleWorkspaceAutoRefresh(selPod.id, []);
+    }
     sendPresence();
   } finally {
     sseRestoring = false;
@@ -20651,7 +21352,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "message_updated", "tool_error_resolved", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "tts_speak", "pods_reordered", "bots_reordered"]) {
+  for (const name of ["message_created", "message_updated", "tool_error_resolved", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -20703,6 +21404,9 @@ function handleSSEEvent(data) {
       break;
     case "show_file":
       handleShowFileEvent(ev);
+      break;
+    case "workspace_changed":
+      handleWorkspaceChangedEvent(ev);
       break;
     case "tts_speak":
       handleTtsSpeakEvent(ev);

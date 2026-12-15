@@ -464,6 +464,7 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 		if _, err := e.deps.Sandbox.WriteWorkspaceFile(tc.ctx, tc.pod, destPath, bytes.NewReader(aligned.PNG)); err != nil {
 			return "", err
 		}
+		e.publishWorkspaceChanged(tc.pod, tc.bot.ID, []string{destPath}, "configure_avatar")
 		cfgMap["texture"] = fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d",
 			url.PathEscape(tc.pod.ID), url.QueryEscape(destPath), time.Now().UnixMilli())
 	}

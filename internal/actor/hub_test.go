@@ -60,6 +60,48 @@ func TestEventHubDeltaFloodNeverDropsCriticalState(t *testing.T) {
 	}
 }
 
+func TestEventHubDeltaFloodNeverDropsWorkspaceChanged(t *testing.T) {
+	hub := NewEventHub()
+	ch, unsub := hub.Subscribe()
+	defer unsub()
+
+	for i := 0; i < 350; i++ {
+		kind := "token_delta"
+		if i%2 == 1 {
+			kind = "reasoning_delta"
+		}
+		hub.Publish(model.SSEEvent{
+			Type:    kind,
+			PodID:   "pod-1",
+			BotID:   "bot-1",
+			Payload: tokenDeltaPayload{Delta: "tok", Seq: uint64(i + 1)},
+		})
+	}
+	hub.Publish(model.SSEEvent{
+		Type:  "workspace_changed",
+		PodID: "pod-1",
+		BotID: "bot-1",
+		Payload: model.WorkspaceChangedPayload{
+			PodID:  "pod-1",
+			Paths:  []string{"/workspace/report.md"},
+			Reason: "write_file",
+		},
+	})
+
+	events := drainAvailable(ch)
+	if len(events) == 0 {
+		t.Fatal("expected buffered events, got none")
+	}
+	last := events[len(events)-1]
+	if last.Type != "workspace_changed" {
+		t.Fatalf("trailing event = %q, want workspace_changed (non-delta headroom must protect it)", last.Type)
+	}
+	p, ok := last.Payload.(model.WorkspaceChangedPayload)
+	if !ok || p.PodID != "pod-1" || p.Reason != "write_file" || len(p.Paths) != 1 || p.Paths[0] != "/workspace/report.md" {
+		t.Fatalf("trailing workspace_changed payload = %+v", last.Payload)
+	}
+}
+
 func TestEventHubEvictsStalledSubscriberAndUnsubscribeIsSafe(t *testing.T) {
 	hub := NewEventHub()
 	ch, unsub := hub.Subscribe()

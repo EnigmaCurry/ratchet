@@ -6622,3 +6622,178 @@ func TestBotAvatarShaderReport(t *testing.T) {
 		t.Fatalf("PUT bot with a bad shader: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestWorkspaceChangedSSEOnHTTPMutationsAndViewContentHash(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DataDir: tmp, MaxBotHops: 12}
+	sb := newFakeSandbox()
+	hub := &fakeHub{}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Actor:           &fakeActor{st: st},
+		Hub:             hub,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+
+	ctx := context.Background()
+	const user = "ryan@rymcg.tech"
+	if _, err := st.EnsureUser(ctx, user, user, model.UserRoleAdmin); err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "alpha", DisplayName: "Alpha", OwnerUserID: user, CreatedBy: user})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	if err := st.SetPodMember(ctx, pod.ID, user, model.PodRoleOwner); err != nil {
+		t.Fatalf("SetPodMember: %v", err)
+	}
+	encPod, err := st.CreatePod(ctx, model.Pod{Slug: "locked", DisplayName: "Locked", OwnerUserID: user, CreatedBy: user, Encrypted: true, AutoLockSeconds: 3600})
+	if err != nil {
+		t.Fatalf("CreatePod enc: %v", err)
+	}
+	if err := st.SetPodMember(ctx, encPod.ID, user, model.PodRoleOwner); err != nil {
+		t.Fatalf("SetPodMember enc: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{
+		PodID:         pod.ID,
+		Name:          "coder",
+		DisplayName:   "Coder",
+		Model:         "qwen",
+		ContextWindow: 8192,
+		DefaultCwd:    "/workspace",
+		State:         model.BotStateSleeping,
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	doRaw := func(method, path, contentType string, body []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		req.Header.Set("X-Forwarded-User", user)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	workspaceEventsSince := func(startIdx int) []model.WorkspaceChangedPayload {
+		all := hub.events()
+		var out []model.WorkspaceChangedPayload
+		for _, ev := range all[startIdx:] {
+			if ev.Type != "workspace_changed" {
+				continue
+			}
+			p, ok := ev.Payload.(model.WorkspaceChangedPayload)
+			if !ok {
+				t.Fatalf("workspace_changed payload = %T, want model.WorkspaceChangedPayload", ev.Payload)
+			}
+			out = append(out, p)
+		}
+		return out
+	}
+
+	// 1. Upload to locked pod (423) and invalid path (400) emit zero workspace_changed events.
+	mark := len(hub.events())
+	if rec := doRaw(http.MethodPost, "/api/pods/"+encPod.ID+"/workspace/upload?path=/workspace/a.txt", "application/octet-stream", []byte("hi")); rec.Code != http.StatusLocked {
+		t.Fatalf("locked upload code = %d, want 423", rec.Code)
+	}
+	if rec := doRaw(http.MethodPost, "/api/pods/"+pod.ID+"/workspace/upload?path=/workspace", "application/octet-stream", []byte("hi")); rec.Code != http.StatusBadRequest {
+		t.Fatalf("root upload code = %d, want 400", rec.Code)
+	}
+	if got := workspaceEventsSince(mark); len(got) != 0 {
+		t.Fatalf("failed uploads emitted workspace_changed: %+v", got)
+	}
+
+	// 2. Valid workspace file upload emits workspace_changed with cleaned path and reason "upload".
+	mark = len(hub.events())
+	rec := doRaw(http.MethodPost, "/api/pods/"+pod.ID+"/workspace/upload?path=/workspace/docs/../docs/spec.md", "application/octet-stream", []byte("# Spec v1\n"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload code = %d: %s", rec.Code, rec.Body.String())
+	}
+	evts := workspaceEventsSince(mark)
+	if len(evts) != 1 || evts[0].PodID != pod.ID || evts[0].Reason != "upload" || len(evts[0].Paths) != 1 || evts[0].Paths[0] != "/workspace/docs/spec.md" {
+		t.Fatalf("upload workspace_changed = %+v", evts)
+	}
+
+	// 3. Workspace archive import emits wildcard workspace_changed with reason "import".
+	mark = len(hub.events())
+	rec = doRaw(http.MethodPost, "/api/pods/"+pod.ID+"/workspace/import", "application/x-7z-compressed", []byte("7Z-ARCHIVE"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import code = %d: %s", rec.Code, rec.Body.String())
+	}
+	evts = workspaceEventsSince(mark)
+	if len(evts) != 1 || evts[0].PodID != pod.ID || evts[0].Reason != "import" || len(evts[0].Paths) != 0 {
+		t.Fatalf("import workspace_changed = %+v", evts)
+	}
+
+	// 4. Bot rename emits workspace_changed for old and new /workspace/bots/<name> directories.
+	mark = len(hub.events())
+	rec = doRaw(http.MethodPut, "/api/bots/"+bot.ID, "application/json", []byte(`{"name":"architect","display_name":"Architect"}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rename bot code = %d: %s", rec.Code, rec.Body.String())
+	}
+	evts = workspaceEventsSince(mark)
+	if len(evts) != 1 || evts[0].PodID != pod.ID || evts[0].Reason != "rename_bot" ||
+		len(evts[0].Paths) != 2 || evts[0].Paths[0] != "/workspace/bots/coder" || evts[0].Paths[1] != "/workspace/bots/architect" {
+		t.Fatalf("rename_bot workspace_changed = %+v", evts)
+	}
+
+	// 5. Bot archive emits workspace_changed for archived /workspace/bots/<name> rename.
+	mark = len(hub.events())
+	rec = doRaw(http.MethodPost, "/api/bots/"+bot.ID+"/archive", "application/json", []byte(`{"archived":true}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("archive bot code = %d: %s", rec.Code, rec.Body.String())
+	}
+	evts = workspaceEventsSince(mark)
+	if len(evts) != 1 || evts[0].PodID != pod.ID || evts[0].Reason != "archive_bot" ||
+		len(evts[0].Paths) != 2 || evts[0].Paths[0] != "/workspace/bots/architect" || !strings.HasPrefix(evts[0].Paths[1], "/workspace/bots/architect-archived-") {
+		t.Fatalf("archive_bot workspace_changed = %+v", evts)
+	}
+
+	// 6. Workspace view returns content_hash that detects same-size file replacements (including raster images).
+	sb.mu.Lock()
+	sb.bytes["/workspace/plot.png"] = []byte{0x89, 'P', 'N', 'G', 0x01, 0x02, 0x03, 0x04}
+	sb.mu.Unlock()
+	rec1 := doRaw(http.MethodGet, "/api/pods/"+pod.ID+"/workspace/view?path=/workspace/plot.png", "", nil)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("view1 code = %d: %s", rec1.Code, rec1.Body.String())
+	}
+	var v1 model.WorkspaceFileViewResponse
+	if err := json.Unmarshal(rec1.Body.Bytes(), &v1); err != nil {
+		t.Fatalf("decode v1: %v", err)
+	}
+	if v1.ContentHash == "" {
+		t.Fatal("expected non-empty content_hash in workspace/view response")
+	}
+
+	// Identical bytes -> identical content_hash.
+	rec1b := doRaw(http.MethodGet, "/api/pods/"+pod.ID+"/workspace/view?path=/workspace/plot.png", "", nil)
+	var v1b model.WorkspaceFileViewResponse
+	_ = json.Unmarshal(rec1b.Body.Bytes(), &v1b)
+	if v1b.ContentHash != v1.ContentHash {
+		t.Fatalf("identical file content_hash changed: %q vs %q", v1.ContentHash, v1b.ContentHash)
+	}
+
+	// Same byte length (8 bytes), different pixels -> different content_hash.
+	sb.mu.Lock()
+	sb.bytes["/workspace/plot.png"] = []byte{0x89, 'P', 'N', 'G', 0x09, 0x09, 0x09, 0x09}
+	sb.mu.Unlock()
+	rec2 := doRaw(http.MethodGet, "/api/pods/"+pod.ID+"/workspace/view?path=/workspace/plot.png", "", nil)
+	var v2 model.WorkspaceFileViewResponse
+	_ = json.Unmarshal(rec2.Body.Bytes(), &v2)
+	if v2.TotalSize != v1.TotalSize || v2.ContentHash == "" || v2.ContentHash == v1.ContentHash {
+		t.Fatalf("expected distinct content_hash on same-size image replacement: v1=%+v v2=%+v", v1, v2)
+	}
+}

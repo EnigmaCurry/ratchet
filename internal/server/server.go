@@ -3,8 +3,10 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -869,6 +871,27 @@ func (s *Server) isPodLocked(pod model.Pod) bool {
 	}
 	locked, _ := s.deps.Vault.PodLockState(pod)
 	return locked
+}
+
+func (s *Server) publishWorkspaceChanged(pod model.Pod, paths []string, reason string) {
+	if s.deps.Hub == nil || s.isPodLocked(pod) {
+		return
+	}
+	var cleaned []string
+	for _, p := range paths {
+		if c := strings.TrimSpace(p); c != "" {
+			cleaned = append(cleaned, c)
+		}
+	}
+	s.deps.Hub.Publish(model.SSEEvent{
+		Type:  "workspace_changed",
+		PodID: pod.ID,
+		Payload: model.WorkspaceChangedPayload{
+			PodID:  pod.ID,
+			Paths:  cleaned,
+			Reason: reason,
+		},
+	})
 }
 
 // requireUnlockedBot resolves a botID's bot+pod, writing a 404/423 response and
@@ -1897,7 +1920,9 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	// A rename migrates the bot's workspace directory (/workspace/bots/<name>).
 	if existing.Name != updated.Name && s.deps.Sandbox != nil {
 		if pod, perr := s.deps.Store.GetPod(r.Context(), updated.PodID); perr == nil {
-			_ = s.deps.Sandbox.RenameBotWorkspace(r.Context(), pod, existing.Name, updated.Name)
+			if rerr := s.deps.Sandbox.RenameBotWorkspace(r.Context(), pod, existing.Name, updated.Name); rerr == nil {
+				s.publishWorkspaceChanged(pod, []string{"/workspace/bots/" + existing.Name, "/workspace/bots/" + updated.Name}, "rename_bot")
+			}
 		}
 	}
 
@@ -2162,6 +2187,7 @@ func (s *Server) handleGenerateBotAvatarTexture(w http.ResponseWriter, r *http.R
 		s.writeStoreError(w, err)
 		return
 	}
+	s.publishWorkspaceChanged(pod, []string{destPath}, "avatar_texture")
 
 	shape := strings.TrimSpace(req.Shape)
 	if shape == "" {
@@ -2285,6 +2311,7 @@ func (s *Server) handleGenerateBotAvatarTorsoTexture(w http.ResponseWriter, r *h
 		s.writeStoreError(w, err)
 		return
 	}
+	s.publishWorkspaceChanged(pod, []string{destPath}, "avatar_torso_texture")
 
 	texURL := fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(pod.ID), url.QueryEscape(destPath), time.Now().UnixMilli())
 
@@ -2454,6 +2481,7 @@ func (s *Server) handleAlignBotAvatarTexture(w http.ResponseWriter, r *http.Requ
 		s.writeStoreError(w, err)
 		return
 	}
+	s.publishWorkspaceChanged(pod, []string{destPath}, "avatar_align_texture")
 	texURL := fmt.Sprintf("/api/pods/%s/files?path=%s&t=%d", url.PathEscape(pod.ID), url.QueryEscape(destPath), time.Now().UnixMilli())
 	cfg, err := mergeAvatarConfigJSON(bot.AvatarConfig, map[string]any{"texture": texURL})
 	if err != nil {
@@ -2575,7 +2603,9 @@ func (s *Server) handleArchiveBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if oldName != updated.Name && s.deps.Sandbox != nil {
-		_ = s.deps.Sandbox.RenameBotWorkspace(r.Context(), pod, oldName, updated.Name)
+		if rerr := s.deps.Sandbox.RenameBotWorkspace(r.Context(), pod, oldName, updated.Name); rerr == nil {
+			s.publishWorkspaceChanged(pod, []string{"/workspace/bots/" + oldName, "/workspace/bots/" + updated.Name}, "archive_bot")
+		}
 	}
 	s.applyBotLiveState(&updated)
 	if s.deps.Hub != nil {
@@ -2952,14 +2982,16 @@ func (s *Server) handleViewWorkspaceFile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	sum := sha256.Sum256(preview.Data)
 	rawURL := fmt.Sprintf("/api/pods/%s/files?path=%s", url.PathEscape(pod.ID), url.QueryEscape(cleanPath))
 	resp := model.WorkspaceFileViewResponse{
-		Path:      cleanPath,
-		Name:      filepath.Base(cleanPath),
-		Kind:      "binary",
-		MIME:      "application/octet-stream",
-		TotalSize: preview.TotalSize,
-		RawURL:    rawURL,
+		Path:        cleanPath,
+		Name:        filepath.Base(cleanPath),
+		Kind:        "binary",
+		MIME:        "application/octet-stream",
+		ContentHash: hex.EncodeToString(sum[:16]),
+		TotalSize:   preview.TotalSize,
+		RawURL:      rawURL,
 	}
 
 	if ct, isImg := mediaMIME(cleanPath); isImg {
@@ -3286,6 +3318,7 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		s.deps.Vault.TouchPod(pod.ID)
 	}
 	s.publishPodVMStatus(r.Context(), pod)
+	s.publishWorkspaceChanged(pod, nil, "import")
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pod_id":          pod.ID,
@@ -3358,6 +3391,7 @@ func (s *Server) handleUploadWorkspaceFile(w http.ResponseWriter, r *http.Reques
 		s.deps.Vault.TouchPod(pod.ID)
 	}
 	s.publishPodVMStatus(r.Context(), pod)
+	s.publishWorkspaceChanged(pod, []string{cleanPath}, "upload")
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"path": cleanPath,
@@ -3431,7 +3465,10 @@ func (s *Server) handleUploadMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.deps.Sandbox != nil {
-		_, _ = s.deps.Sandbox.WriteFileBytesIfActive(r.Context(), pod, "/workspace/uploads/"+savedName, raw)
+		dest := "/workspace/uploads/" + savedName
+		if active, werr := s.deps.Sandbox.WriteFileBytesIfActive(r.Context(), pod, dest, raw); active && werr == nil {
+			s.publishWorkspaceChanged(pod, []string{dest}, "upload_media")
+		}
 	}
 	url := "/api/pods/" + pod.ID + "/media/" + savedName
 	writeJSON(w, http.StatusCreated, model.UploadMediaResponse{
@@ -3979,6 +4016,13 @@ func (s *Server) handleInstallSkill(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if podPtr != nil {
+		paths := []string(nil)
+		if strings.HasPrefix(src.LocalPath, "/workspace/") {
+			paths = []string{src.LocalPath}
+		}
+		s.publishWorkspaceChanged(*podPtr, paths, "skill_install")
+	}
 	writeJSON(w, http.StatusCreated, src)
 }
 
@@ -3993,10 +4037,13 @@ func (s *Server) handleUpdateSkillSource(w http.ResponseWriter, r *http.Request)
 		s.writeStoreError(w, err)
 		return
 	}
+	var podPtr *model.Pod
 	if existing.Scope == "pod" {
-		if _, _, ok := s.requirePodAccess(w, r, existing.PodID, model.PodRoleEditor); !ok {
+		p, _, ok := s.requirePodAccess(w, r, existing.PodID, model.PodRoleEditor)
+		if !ok {
 			return
 		}
+		podPtr = &p
 	} else if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
@@ -4004,6 +4051,13 @@ func (s *Server) handleUpdateSkillSource(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if podPtr != nil {
+		paths := []string(nil)
+		if strings.HasPrefix(src.LocalPath, "/workspace/") {
+			paths = []string{src.LocalPath}
+		}
+		s.publishWorkspaceChanged(*podPtr, paths, "skill_update")
 	}
 	writeJSON(w, http.StatusOK, src)
 }
@@ -4019,16 +4073,26 @@ func (s *Server) handleDeleteSkillSource(w http.ResponseWriter, r *http.Request)
 		s.writeStoreError(w, err)
 		return
 	}
+	var podPtr *model.Pod
 	if existing.Scope == "pod" {
-		if _, _, ok := s.requirePodAccess(w, r, existing.PodID, model.PodRoleEditor); !ok {
+		p, _, ok := s.requirePodAccess(w, r, existing.PodID, model.PodRoleEditor)
+		if !ok {
 			return
 		}
+		podPtr = &p
 	} else if _, ok := s.requireAdmin(w, r); !ok {
 		return
 	}
 	if err := s.deps.Skills.RemoveSource(r.Context(), sourceID); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if podPtr != nil {
+		paths := []string(nil)
+		if strings.HasPrefix(existing.LocalPath, "/workspace/") {
+			paths = []string{existing.LocalPath}
+		}
+		s.publishWorkspaceChanged(*podPtr, paths, "skill_delete")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
