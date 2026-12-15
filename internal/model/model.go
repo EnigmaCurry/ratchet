@@ -140,6 +140,7 @@ const (
 	AvatarHeadTrace        = "trace"
 	AvatarHeadAxiom        = "axiom"
 	AvatarHeadCrease       = "crease"
+	AvatarHeadShader       = "shader" // a fragment shader the bot wrote: see avatar_shader.go
 )
 
 // RatchetColorThemes enumerates the canonical phosphor color themes for the

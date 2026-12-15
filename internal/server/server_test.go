@@ -6478,3 +6478,106 @@ func TestUnownedPodExplicitMemberHasNormalAccess(t *testing.T) {
 		t.Fatalf("member PUT webhook code=%d, want 200", rr.Code)
 	}
 }
+
+// A browser reports how a bot's own avatar shader fared; the report is kept
+// beside the shader for the bot to read, cleaned, and dropped if it is about
+// some other version of the source.
+func TestBotAvatarShaderReport(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "shade", DisplayName: "Shade", CreatedBy: "ryan@rymcg.tech"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	src := "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  fragColor = vec4(wobble);\n}\n"
+	id := model.AvatarShaderID(src)
+	cfgJSON, _ := json.Marshal(map[string]any{"ratchetTheme": "outrun", "shader": src, "shaderId": id})
+	bot, err := st.CreateBot(ctx, model.Bot{PodID: pod.ID, Name: "painter", DisplayName: "Painter", State: model.BotStateSleeping, AvatarHead: model.AvatarHeadShader, AvatarConfig: string(cfgJSON)})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", MaxBotHops: 12, AvatarShaders: true}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+		UIHandler:       ui.Handler(),
+	})
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		req.Header.Set("X-Forwarded-User", "ryan@rymcg.tech")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+	statusOf := func() map[string]any {
+		got, err := st.GetBot(ctx, bot.ID)
+		if err != nil {
+			t.Fatalf("GetBot: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(got.AvatarConfig), &m); err != nil {
+			t.Fatalf("avatar_config: %v", err)
+		}
+		if m["shader"] != src || m["ratchetTheme"] != "outrun" {
+			t.Fatalf("the report disturbed the rest of the config: %s", got.AvatarConfig)
+		}
+		status, _ := m["shaderStatus"].(map[string]any)
+		return status
+	}
+
+	// The server says whether shaders are allowed at all.
+	rec := do(http.MethodGet, "/api/me", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"avatar_shaders_enabled":true`) {
+		t.Fatalf("GET /api/me: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// A report of another version of the shader is ignored.
+	rec = do(http.MethodPost, "/api/bots/"+bot.ID+"/avatar/shader-report", `{"shader_id":"0000000000000000","ok":true,"resolution":512}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"recorded":false`) || statusOf() != nil {
+		t.Fatalf("a stale report was kept: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// A compile error is kept, cleaned of anything but plain text.
+	body, _ := json.Marshal(map[string]any{"shader_id": id, "ok": false, "stage": "compile", "message": "ERROR: line 2: 'wobble' : undeclared identifier\x1b[0mé", "resolution": 512})
+	rec = do(http.MethodPost, "/api/bots/"+bot.ID+"/avatar/shader-report", string(body))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"recorded":true`) {
+		t.Fatalf("POST shader-report: %d %s", rec.Code, rec.Body.String())
+	}
+	status := statusOf()
+	if status == nil || status["ok"] != false || status["stage"] != "compile" || status["id"] != id || status["message"] != "ERROR: line 2: 'wobble' : undeclared identifier[0m" {
+		t.Fatalf("compile report = %v", status)
+	}
+	if _, has := status["resolution"]; has {
+		t.Fatalf("a failed shader has no size: %v", status)
+	}
+
+	// A later report that it runs replaces it. An unknown stage is not kept.
+	rec = do(http.MethodPost, "/api/bots/"+bot.ID+"/avatar/shader-report", `{"shader_id":"`+id+`","ok":true,"stage":"nonsense","message":"ignored","resolution":384,"frame_ms":3.2}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST shader-report ok: %d %s", rec.Code, rec.Body.String())
+	}
+	status = statusOf()
+	if status == nil || status["ok"] != true || status["resolution"] != float64(384) || status["frameMs"] != 3.2 || status["stage"] != nil || status["message"] != nil {
+		t.Fatalf("ok report = %v", status)
+	}
+
+	// A shader that breaks the rules cannot be stored through the bot API either.
+	rec = do(http.MethodPut, "/api/bots/"+bot.ID, `{"avatar_config":"{\"shader\":\"void main() {}\"}"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("PUT bot with a bad shader: %d %s", rec.Code, rec.Body.String())
+	}
+}

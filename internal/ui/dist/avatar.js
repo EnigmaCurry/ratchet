@@ -43,6 +43,7 @@ import { CrtHeadRenderer, drawCrtHead2D, CRT_RES, CRT_COMPACT_RES } from "./crt-
 import { NixieHeadRenderer, drawNixieHead2D, NIXIE_COMPACT_RES } from "./nixie-head.js";
 import { TraceHeadRenderer, drawTraceHead2D, TRACE_COMPACT_RES } from "./trace-head.js";
 import { CreaseHeadRenderer, drawCreaseHead2D, CREASE_COMPACT_RES, creaseTurning } from "./crease-head.js";
+import { ShaderHeadPresenter, drawShaderHead2D, shaderLookKey, shaderState, shaderInfo, setShadersAllowed, onShaderResult } from "./shader-head.js";
 import { emitEcho } from "./echo.js";
 import { emitAxiom } from "./axiom.js";
 import { PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId } from "./phosphor-themes.js";
@@ -1686,6 +1687,7 @@ class Canvas2DRenderer {
     else if (hid === "nixie") drawNixieHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else if (hid === "trace") drawTraceHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else if (hid === "crease") drawCreaseHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
+    else if (hid === "shader" && drawShaderHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state)) return;
     else this.renderRatchet(state);
   }
 
@@ -2225,6 +2227,7 @@ class CompositeAvatarRenderer {
     this.nixie = null;
     this.trace = null;
     this.crease = null;
+    this.shader = null;
     this.fallback2d = null;
     this.lastKey = "";
     this.onBakeDone = null;
@@ -2265,6 +2268,7 @@ class CompositeAvatarRenderer {
     this.nixie = null;
     this.trace = null;
     this.crease = null;
+    this.shader = null;
     this.fallback2d = null;
     if (gl) {
       try {
@@ -2316,6 +2320,12 @@ class CompositeAvatarRenderer {
         if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] crease head init failed:", err);
         this.crease = null;
       }
+      try {
+        this.shader = new ShaderHeadPresenter(this.canvas, gl);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] shader head init failed:", err);
+        this.shader = null;
+      }
     }
     if (!this.cyber && !this.ratchet && !this.goldeneye && !this.crt && !this.nixie && !this.trace && !this.crease) {
       this.fallback2d = new Canvas2DRenderer(this.canvas);
@@ -2327,12 +2337,24 @@ class CompositeAvatarRenderer {
   }
 
   render(state) {
-    const headId = normalizeAvatarHead(state.headId);
+    let headId = normalizeAvatarHead(state.headId);
     const compact = !!state.compact;
     if (this.fallback2d) {
       this.applySize(headId, compact);
       this.fallback2d.render(state);
       return;
+    }
+    if (headId === "shader") {
+      // A bot's own shader is drawn in a context of its own and copied in at
+      // whatever size it was given. With no frame to show (it is still being
+      // tried, was switched off, or is not allowed here) the default head stands in.
+      if (this.shader && this.shader.render(state)) {
+        this.lastKey = "shader";
+        this.canvas.classList.remove("is-pixelated");
+        return;
+      }
+      headId = "ratchet";
+      state = Object.assign({}, state, { headId });
     }
     this.applySize(headId, compact);
     if (headId === "cyber") {
@@ -2436,6 +2458,7 @@ const AVATAR_HEADS = [
   { id: "trace", label: "trace (transparent circuitry head)", hasOwnNameplate: false },
   { id: "crease", label: "crease (kinetic origami sculpture)", hasOwnNameplate: false },
   { id: "axiom", label: "axiom (nested geometric solids)", hasOwnNameplate: false },
+  { id: "shader", label: "shader (written by the bot)", hasOwnNameplate: false },
 ];
 
 // Normalize any stored / legacy head id down to one of the catalog entries:
@@ -2449,6 +2472,7 @@ const AVATAR_HEADS = [
 //   "trace" -> "trace" (transparent head with its circuitry on show)
 //   "axiom" -> "axiom" (four nested Platonic solids, no face)
 //   "crease" -> "crease" (folding origami sculpture, no face)
+//   "shader" -> "shader" (a fragment shader the bot wrote, in avatar_config.shader)
 //   "" (unset), "default", "ratchet", or anything unknown -> "ratchet" (default)
 function normalizeAvatarHead(id) {
   const v = String(id || "").trim().toLowerCase();
@@ -2462,6 +2486,7 @@ function normalizeAvatarHead(id) {
   if (v === "trace") return "trace";
   if (v === "crease") return "crease";
   if (v === "axiom") return "axiom";
+  if (v === "shader") return "shader";
   return "ratchet";
 }
 
@@ -2752,7 +2777,8 @@ function frame(now) {
   // folds circle its wings, which needs it too. So does crease turning right
   // round, which it also does when left alone.
   const racing = ((currentHeadId === "trace" || currentHeadId === "axiom" || currentHeadId === "crease") && busyMix > 0.05) || (currentHeadId === "crease" && creaseTurning());
-  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && fastHead) || racing ? 16 : 48;
+  // A bot's own shader usually moves all the time, so it idles at 30 frames a second.
+  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && (fastHead || currentHeadId === "shader")) || racing ? 16 : currentHeadId === "shader" ? 32 : 48;
   if (now - last < minFrameMs) return;
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
@@ -3068,6 +3094,7 @@ function avatarLookConfig(headId, avatarConfig) {
     if (typeof avatarConfig === "string") return avatarConfig;
     return avatarConfig && typeof avatarConfig === "object" ? JSON.stringify(avatarConfig) : "";
   }
+  if (norm === "shader") return shaderLookKey(avatarConfig);
   const key = PHOSPHOR_THEME_KEYS[norm];
   if (key) {
     const theme = phosphorThemeId(avatarConfig, norm);
@@ -3083,7 +3110,8 @@ function getStaticAvatarDataURL(headId, avatarConfig = null) {
   if (typeof document === "undefined") return "";
   const norm = normalizeAvatarHead(headId);
   const cfgStr = avatarLookConfig(norm, avatarConfig);
-  const bakedKey = norm === "cyber" ? (getRig("cyber").baked ? "1" : "0") : "1";
+  // (A shader head is the default head until its shader has been tried, and again if it fails.)
+  const bakedKey = norm === "cyber" ? (getRig("cyber").baked ? "1" : "0") : norm === "shader" ? shaderState(cfgStr) : "1";
   const cacheKey = norm + "\u0000" + cfgStr + "\u0000" + bakedKey;
   if (staticAvatarCache.has(cacheKey)) {
     return staticAvatarCache.get(cacheKey);
@@ -3122,6 +3150,23 @@ function refreshStaticAvatarsInDOM() {
     }
   }
 }
+
+// A bot's shader has been tried: the still frame for thumbnails and chat
+// avatars is ready, or it failed and they go back to the default head. Either
+// way they are redrawn, and whoever is listening is told how it went.
+let shaderReportFn = null;
+onShaderResult((result) => {
+  staticAvatarCache.clear();
+  refreshStaticAvatarsInDOM();
+  if (mounted && isVisible()) paintThumbnails();
+  if (shaderReportFn) {
+    try {
+      shaderReportFn(result);
+    } catch {
+      /* no-op */
+    }
+  }
+});
 
 function thumbState(headId, open, wide, round, avatarConfig = null) {
   const norm = normalizeAvatarHead(headId);
@@ -3748,6 +3793,13 @@ const avatarTV = {
   getTrackingState,
   destroy,
   isVisible,
+  // Bots' own shaders: whether this server lets them run, who hears how each
+  // one fared, and where the shader in an avatar_config stands.
+  setShadersAllowed,
+  setShaderReportFn(fn) {
+    shaderReportFn = typeof fn === "function" ? fn : null;
+  },
+  shaderInfo,
 };
 
 if (typeof window !== "undefined") {

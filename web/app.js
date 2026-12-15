@@ -2128,6 +2128,33 @@ function allBots() {
   return state.pods.flatMap((p) => activePodBots(p));
 }
 
+// This browser has tried a bot's own avatar shader: tell the server how it
+// went (it runs, or the compile error, or that it was too slow), so that the
+// bot that wrote it can read the result and fix it. Only an editor of the
+// bot's pod may file a report; anyone else's is refused, which is fine.
+function reportAvatarShader(result) {
+  if (!result || !result.shaderId) return;
+  const needle = JSON.stringify(result.shaderId);
+  for (const bot of allBots()) {
+    const raw = bot.avatar_config || "";
+    if (!raw.includes(needle)) continue;
+    let cfg = null;
+    try {
+      cfg = JSON.parse(raw);
+    } catch {
+      cfg = null;
+    }
+    if (!cfg || cfg.shaderId !== result.shaderId) continue;
+    const was = cfg.shaderStatus;
+    if (was && was.id === result.shaderId && Boolean(was.ok) === result.ok && (result.ok ? was.resolution === result.resolution : was.stage === result.stage)) continue;
+    fetch(`/api/bots/${encodeURIComponent(bot.id)}/avatar/shader-report`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shader_id: result.shaderId, ok: result.ok, stage: result.stage, message: result.message, resolution: result.resolution, frame_ms: result.frameMs }),
+    }).catch(() => {});
+  }
+}
+
 // Clear any selection, unread, speech, or stream state for a bot that was
 // archived or permanently deleted. Picks a sane active-bot replacement when the
 // affected bot was the one being viewed.
@@ -2280,6 +2307,7 @@ function mountAvatarTV() {
   try {
     window.avatarTV.mount($("#avatar-tv-dock"));
     window.avatarTV.setSampleSpeech(sampleSpeech);
+    window.avatarTV.setShaderReportFn(reportAvatarShader);
     window.avatarTV.setSidebarCollapsedCb(() => sidebarCollapsed() && !avatarTvPopped);
     syncAvatarTVMeta();
   } catch {
@@ -10463,7 +10491,7 @@ function openBotModal(existing, podId, opts = {}) {
         ${field("Description (Pod Roster)", `<input type="text" name="description" value="${escAttr(b.description || "")}" placeholder="Writes and edits code in /workspace/projects">`)}
         <div class="field-row">
           ${field("Voice (Phonon TTS)", `<div style="display:flex; gap:6px; align-items:center"><select name="tts_voice" id="bot-tts-voice-select" style="flex:1">${renderVoiceOptions(b.tts_voice)}</select><button type="button" class="btn small" id="bot-tts-preview-btn" data-action="preview-bot-voice" ${!ttsServerEnabled() ? `disabled title="Phonon TTS is not configured on the server"` : `title="Hear a sample in this voice"`}>▶ Preview</button></div>`)}
-          ${field("Avatar (TV shader)", `<select name="avatar_head" id="bot-avatar-head-select">${AVATAR_HEADS.map((h) => `<option value="${escAttr(h.id)}" ${h.id === avatarHead ? "selected" : ""}>${esc(h.label)}</option>`).join("")}</select>`, "Shader head shown on the TV set and beside this bot in the sidebar")}
+          ${field("Avatar (TV shader)", `<select name="avatar_head" id="bot-avatar-head-select">${AVATAR_HEADS.filter((h) => h.id !== "shader" || h.id === avatarHead || (state.me && state.me.avatar_shaders_enabled)).map((h) => `<option value="${escAttr(h.id)}" ${h.id === avatarHead ? "selected" : ""}>${esc(h.label)}</option>`).join("")}</select>`, "Shader head shown on the TV set and beside this bot in the sidebar")}
         </div>
         <div class="field">
           <label>Voice style</label>
@@ -11086,6 +11114,8 @@ function displayNameForMe(me = state.me) {
 
 function updateMe(me) {
   state.me = me;
+  // Bots' own avatar shaders run only where the server allows them.
+  avatarTV.setShadersAllowed(Boolean(me && me.avatar_shaders_enabled));
   state.authMode = (me && me.auth_mode) || "proxy";
 }
 

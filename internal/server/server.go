@@ -261,6 +261,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("PUT /api/bots/{botID}", s.withBotAccess(model.PodRoleEditor, s.handleUpdateBot))
 	authed.HandleFunc("POST /api/bots/{botID}/avatar/generate-texture", s.withBotAccess(model.PodRoleEditor, s.handleGenerateBotAvatarTexture))
 	authed.HandleFunc("POST /api/bots/{botID}/avatar/align-texture", s.withBotAccess(model.PodRoleEditor, s.handleAlignBotAvatarTexture))
+	authed.HandleFunc("POST /api/bots/{botID}/avatar/shader-report", s.withBotAccess(model.PodRoleEditor, s.handleBotAvatarShaderReport))
 	authed.HandleFunc("POST /api/bots/{botID}/avatar/generate-torso-texture", s.withBotAccess(model.PodRoleEditor, s.handleGenerateBotAvatarTorsoTexture))
 	authed.HandleFunc("POST /api/bots/{botID}/archive", s.withBotAccess(model.PodRoleEditor, s.handleArchiveBot))
 	authed.HandleFunc("DELETE /api/bots/{botID}", s.withBotAccess(model.PodRoleEditor, s.handleDeleteBot))
@@ -368,6 +369,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		WebAuthnCount:          webauthnCount,
 		ImageGenEnabled:        imageGenEnabled,
 		ImageGenModel:          imageModel,
+		AvatarShadersEnabled:   s.deps.Cfg.AvatarShaders,
 	}
 	if sttEnabled {
 		resp.STTModel = s.deps.Transcriber.Model()
@@ -587,6 +589,16 @@ func validateAvatarConfig(raw string) error {
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return fmt.Errorf("avatar_config must be a valid JSON object")
+	}
+	// A bot's own shader is bounded however it got here.
+	if v, ok := m[model.AvatarShaderKey]; ok {
+		src, isStr := v.(string)
+		if !isStr {
+			return fmt.Errorf("avatar_config shader must be a string")
+		}
+		if err := model.ValidateAvatarShader(src); err != nil {
+			return fmt.Errorf("avatar_config shader: %w", err)
+		}
 	}
 	return nil
 }
@@ -1657,8 +1669,10 @@ func normalizeBotAvatarHead(raw string) (string, error) {
 		return model.AvatarHeadAxiom, nil
 	case model.AvatarHeadCrease:
 		return model.AvatarHeadCrease, nil
+	case model.AvatarHeadShader:
+		return model.AvatarHeadShader, nil
 	default:
-		return "", fmt.Errorf("invalid avatar_head %q (must be %q, %q, %q, %q, %q, %q, %q, %q, %q, %q, or %q)", raw, model.AvatarHeadRatchet, model.AvatarHeadCyber, model.AvatarHeadGoldeneye, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT, model.AvatarHeadEcho, model.AvatarHeadNixie, model.AvatarHeadTrace, model.AvatarHeadAxiom, model.AvatarHeadCrease)
+		return "", fmt.Errorf("invalid avatar_head %q (must be %q, %q, %q, %q, %q, %q, %q, %q, %q, %q, %q, or %q)", raw, model.AvatarHeadRatchet, model.AvatarHeadCyber, model.AvatarHeadGoldeneye, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT, model.AvatarHeadEcho, model.AvatarHeadNixie, model.AvatarHeadTrace, model.AvatarHeadAxiom, model.AvatarHeadCrease, model.AvatarHeadShader)
 	}
 }
 
@@ -2210,6 +2224,77 @@ func (s *Server) handleGenerateBotAvatarTorsoTexture(w http.ResponseWriter, r *h
 		"revised_prompt": res.RevisedPrompt,
 		"model":          res.Model,
 	})
+}
+
+// handleBotAvatarShaderReport records how a bot's own avatar shader fared in
+// the caller's browser, which is the only place it is ever compiled: whether it
+// runs, and if not, the compile error or how it was too slow. The report is
+// kept in avatar_config beside the shader, where configure_avatar shows it to
+// the bot. A report of some other version of the shader is ignored.
+func (s *Server) handleBotAvatarShaderReport(w http.ResponseWriter, r *http.Request) {
+	bot, _, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		ShaderID   string  `json:"shader_id"`
+		OK         bool    `json:"ok"`
+		Stage      string  `json:"stage"`
+		Message    string  `json:"message"`
+		Resolution int     `json:"resolution"`
+		FrameMS    float64 `json:"frame_ms"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cfg := map[string]any{}
+	if strings.TrimSpace(bot.AvatarConfig) != "" {
+		_ = json.Unmarshal([]byte(bot.AvatarConfig), &cfg)
+	}
+	src, _ := cfg[model.AvatarShaderKey].(string)
+	id, _ := cfg[model.AvatarShaderIDKey].(string)
+	if src == "" || id == "" || req.ShaderID != id {
+		writeJSON(w, http.StatusOK, map[string]any{"recorded": false})
+		return
+	}
+	status := model.AvatarShaderStatus{ID: id, OK: req.OK, At: time.Now().UTC().Format(time.RFC3339)}
+	if req.OK {
+		if req.Resolution > 0 && req.Resolution <= 4096 {
+			status.Resolution = req.Resolution
+		}
+		if req.FrameMS > 0 && req.FrameMS < 100000 {
+			status.FrameMS = req.FrameMS
+		}
+	} else {
+		status.Stage = "runtime"
+		for _, stage := range model.AvatarShaderStages {
+			if req.Stage == stage {
+				status.Stage = stage
+			}
+		}
+		status.Message = model.CleanAvatarShaderMessage(req.Message)
+	}
+	merged, err := mergeAvatarConfigJSON(bot.AvatarConfig, map[string]any{model.AvatarShaderStatusKey: status})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(merged) > 32768 {
+		writeError(w, http.StatusBadRequest, "avatar_config would exceed 32768 bytes")
+		return
+	}
+	bot.AvatarConfig = merged
+	updated, err := s.deps.Store.UpdateBot(r.Context(), bot)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	s.applyBotLiveState(&updated)
+	if s.deps.Hub != nil {
+		s.deps.Hub.Publish(model.SSEEvent{Type: "bot_updated", PodID: updated.PodID, BotID: updated.ID, Payload: updated})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recorded": true})
 }
 
 // handleAlignBotAvatarTexture re-aligns an existing source texture onto the

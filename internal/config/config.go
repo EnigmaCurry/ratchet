@@ -100,6 +100,10 @@ type Config struct {
 	CompactLowPct        int
 	DefaultContextTokens int
 
+	// Avatars: whether a bot may write its own avatar shader, which then runs
+	// (sandboxed and timed) in the browser of everyone who looks at that bot.
+	AvatarShaders bool
+
 	// Android TWA & UnifiedPush
 	AndroidPackage                string
 	AndroidSHA256CertFingerprints []string
@@ -234,6 +238,8 @@ func FromEnv() Config {
 		SearXNGURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_SEARXNG_URL")), "/"),
 		SearXNGAuthHeader: strings.TrimSpace(os.Getenv("RATCHET_SEARXNG_AUTH_HEADER")),
 		AllowPrivateFetch: envBool("RATCHET_ALLOW_PRIVATE_FETCH", false),
+
+		AvatarShaders: envBool("RATCHET_AVATAR_SHADERS", false),
 
 		MaxBotHops:           maxHops,
 		BlobSpillBytes:       envInt("RATCHET_BLOB_SPILL_BYTES", 12*1024),

@@ -22,6 +22,7 @@ const DEFAULTS = {
   busy: "0",
   gl: "1",
   cfg: "",
+  shader: "",
 };
 const MODES = {
   open: { width: 283, collapsed: false, popped: false },
@@ -33,10 +34,24 @@ const query = new URLSearchParams(location.search);
 const state = {};
 for (const [k, v] of Object.entries(DEFAULTS)) state[k] = query.has(k) ? query.get(k) : v;
 if (!MODES[state.mode]) state.mode = "open";
+// A shader is too long for the address bar: it is kept in localStorage instead.
+const SHADER_KEY = "ratchet.harness.shader";
+if (!query.has("shader")) {
+  try {
+    state.shader = localStorage.getItem(SHADER_KEY) || "";
+  } catch {
+    /* no storage */
+  }
+}
 
 function saveState() {
   const q = new URLSearchParams();
-  for (const [k, v] of Object.entries(DEFAULTS)) if (state[k] !== v) q.set(k, state[k]);
+  for (const [k, v] of Object.entries(DEFAULTS)) if (state[k] !== v && k !== "shader") q.set(k, state[k]);
+  try {
+    localStorage.setItem(SHADER_KEY, state.shader);
+  } catch {
+    /* no storage */
+  }
   const s = q.toString();
   history.replaceState(null, "", s ? "?" + s : location.pathname);
 }
@@ -217,16 +232,20 @@ function setMsg(text, isErr = false) {
 }
 
 // The avatar_config string exactly as a bot row would carry it ("" = default).
+// A shader typed into its own box is added as the config's `shader`, the way
+// configure_avatar's shader_source stores it.
 function currentConfig() {
   const raw = state.cfg.trim();
-  if (!raw) return "";
-  try {
-    JSON.parse(raw);
-    return raw;
-  } catch (err) {
-    setMsg("avatar_config is not valid JSON: " + err.message, true);
-    return "";
+  let cfg = null;
+  if (raw) {
+    try {
+      cfg = JSON.parse(raw);
+    } catch (err) {
+      setMsg("avatar_config is not valid JSON: " + err.message, true);
+    }
   }
+  if (!state.shader.trim()) return cfg ? raw : "";
+  return JSON.stringify(Object.assign({}, cfg && typeof cfg === "object" ? cfg : {}, { shader: state.shader, shaderId: "harness" }));
 }
 
 function buildThumbs() {
@@ -311,7 +330,7 @@ $("head").innerHTML = AVATAR_HEADS.map((h) => `<option value="${h.id}">${h.label
 if (!AVATAR_HEADS.some((h) => h.id === state.head)) state.head = DEFAULTS.head;
 buildThumbs();
 
-for (const key of ["head", "mode", "zoom", "text", "level", "bright", "busy", "cfg"]) bind(key, key);
+for (const key of ["head", "mode", "zoom", "text", "level", "bright", "busy", "cfg", "shader"]) bind(key, key);
 
 $("src").value = state.src;
 $("src").addEventListener("input", async () => {
@@ -336,6 +355,21 @@ $("nogl").addEventListener("input", () => {
   saveState();
   location.reload();
 });
+
+// Bots' own shaders are off unless the server allows them; here they are on.
+// Under the box: where the shader stands, and what would be reported to the bot.
+avatarTV.setShadersAllowed(true);
+setInterval(() => {
+  const info = state.shader.trim() ? avatarTV.shaderInfo(currentConfig()) : null;
+  $("shader-status").textContent = !info
+    ? ""
+    : info.state === "ok"
+      ? `Running at ${info.resolution} by ${info.resolution} pixels, about ${info.frameMs} ms a frame.`
+      : info.state === "failed"
+        ? `Switched off (${info.stage}): ${info.message}`
+        : state.head === "shader" ? "Being tried…" : "Choose the shader head to run it.";
+  $("shader-status").classList.toggle("err", !!info && info.state === "failed");
+}, 400);
 
 avatarTV.mount($("avatar-tv-dock"));
 avatarTV.setSampleSpeech(sampleSpeech);

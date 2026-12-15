@@ -33,6 +33,11 @@ var (
 	goldeneyeTorsoStyles  = []string{"auto", "trenchcoat", "suit", "armor", "coat"}
 )
 
+// shaderReportWait is how long configure_avatar waits, after a bot sets its
+// own shader, for a browser to say whether it compiles and runs. The bot gets
+// the compile error in the same tool result when somebody is watching.
+var shaderReportWait = 8 * time.Second
+
 // toolConfigureAvatar inspects (action="get") or updates (action="update") this
 // bot's own shader avatar head and avatar_config JSON.
 func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, error) {
@@ -50,7 +55,7 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 	}
 
 	if action == "get" {
-		return avatarSummary(fresh)
+		return avatarSummary(fresh, e.deps.Cfg.AvatarShaders)
 	}
 
 	cfgMap := map[string]any{}
@@ -64,10 +69,61 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 	explicitHead := avatarHeadArg != ""
 	if explicitHead {
 		switch avatarHeadArg {
-		case model.AvatarHeadRatchet, model.AvatarHeadGoldeneye, model.AvatarHeadCyber, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT, model.AvatarHeadEcho, model.AvatarHeadNixie, model.AvatarHeadTrace, model.AvatarHeadAxiom, model.AvatarHeadCrease:
+		case model.AvatarHeadRatchet, model.AvatarHeadGoldeneye, model.AvatarHeadCyber, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT, model.AvatarHeadEcho, model.AvatarHeadNixie, model.AvatarHeadTrace, model.AvatarHeadAxiom, model.AvatarHeadCrease, model.AvatarHeadShader:
 			fresh.AvatarHead = avatarHeadArg
 		default:
-			return "", fmt.Errorf("avatar_head must be 'ratchet', 'goldeneye', 'cyber', 'paddle', 'oscilloscope', 'crt', 'echo', 'nixie', 'trace', 'axiom', or 'crease'")
+			return "", fmt.Errorf("avatar_head must be 'ratchet', 'goldeneye', 'cyber', 'paddle', 'oscilloscope', 'crt', 'echo', 'nixie', 'trace', 'axiom', 'crease', or 'shader'")
+		}
+	}
+
+	// shader_source / shader_path: the bot's own fragment shader for the
+	// "shader" head. It is only stored here; each viewer's browser compiles
+	// it, times it and switches it off if it is too slow.
+	shaderSet := ""
+	shaderSrc := strArg(args, "shader_source")
+	shaderPath := strings.TrimSpace(strArg(args, "shader_path"))
+	if strings.TrimSpace(shaderSrc) != "" || shaderPath != "" || avatarHeadArg == model.AvatarHeadShader {
+		if !e.deps.Cfg.AvatarShaders {
+			return "", fmt.Errorf("custom avatar shaders are turned off on this server (the operator can allow them with RATCHET_AVATAR_SHADERS=true)")
+		}
+	}
+	if word := strings.ToLower(strings.TrimSpace(shaderSrc)); shaderPath == "" && (word == "clear" || word == "reset") {
+		delete(cfgMap, model.AvatarShaderKey)
+		delete(cfgMap, model.AvatarShaderIDKey)
+		delete(cfgMap, model.AvatarShaderStatusKey)
+		if !explicitHead && fresh.AvatarHead == model.AvatarHeadShader {
+			fresh.AvatarHead = model.AvatarHeadRatchet
+		}
+	} else if strings.TrimSpace(shaderSrc) != "" || shaderPath != "" {
+		if shaderPath != "" {
+			cleanPath, err := resolveSecretPath(fresh, shaderPath)
+			if err != nil {
+				return "", err
+			}
+			raw, err := e.deps.Sandbox.ReadFileBytes(tc.ctx, tc.pod, cleanPath, model.AvatarShaderMaxBytes+1)
+			if err != nil {
+				return "", err
+			}
+			shaderSrc = string(raw)
+		}
+		shaderSrc = strings.TrimSpace(strings.TrimPrefix(shaderSrc, "\ufeff")) + "\n"
+		if err := model.ValidateAvatarShader(shaderSrc); err != nil {
+			return "", fmt.Errorf("shader: %w", err)
+		}
+		shaderSet = model.AvatarShaderID(shaderSrc)
+		cfgMap[model.AvatarShaderKey] = shaderSrc
+		cfgMap[model.AvatarShaderIDKey] = shaderSet
+		// A report of this very source is still good; one of another is not.
+		if old, _ := cfgMap[model.AvatarShaderStatusKey].(map[string]any); old == nil || old["id"] != shaderSet {
+			delete(cfgMap, model.AvatarShaderStatusKey)
+		}
+		if !explicitHead {
+			fresh.AvatarHead = model.AvatarHeadShader
+		}
+	}
+	if fresh.AvatarHead == model.AvatarHeadShader && explicitHead {
+		if src, _ := cfgMap[model.AvatarShaderKey].(string); strings.TrimSpace(src) == "" {
+			return "", fmt.Errorf("avatar_head='shader' needs a shader: pass shader_source or shader_path")
 		}
 	}
 
@@ -438,6 +494,21 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 	if goldeneyeNote != "" {
 		resp["note"] = goldeneyeNote
 	}
+	if shaderSet != "" {
+		if status := e.awaitShaderReport(tc, saved.ID, shaderSet); status != nil {
+			resp["shader_status"] = status
+			if ok, _ := status["ok"].(bool); !ok {
+				resp["shader_note"] = "The shader was switched off in the browser and the default head is showing. Fix it and send shader_source again."
+			}
+		} else {
+			resp["shader_note"] = "Saved. No browser has reported on it yet: it is compiled and timed when someone views you. Call configure_avatar with action='get' later and read avatar_config.shaderStatus."
+		}
+		// The source is long and the caller has just sent it.
+		delete(cfgMap, model.AvatarShaderKey)
+		if trimmed, err := json.Marshal(cfgMap); err == nil {
+			resp["avatar_config"] = json.RawMessage(trimmed)
+		}
+	}
 	b, err := json.Marshal(resp)
 	if err != nil {
 		return "", err
@@ -445,9 +516,33 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 	return string(b), nil
 }
 
+// awaitShaderReport waits up to shaderReportWait for a browser to report how
+// the shader named id fared, and returns that report, or nil if none came.
+func (e *Engine) awaitShaderReport(tc *toolCtx, botID, id string) map[string]any {
+	deadline := time.Now().Add(shaderReportWait)
+	for {
+		if bot, err := e.deps.Store.GetBot(tc.ctx, botID); err == nil && strings.TrimSpace(bot.AvatarConfig) != "" {
+			cfg := map[string]any{}
+			if json.Unmarshal([]byte(bot.AvatarConfig), &cfg) == nil {
+				if status, _ := cfg[model.AvatarShaderStatusKey].(map[string]any); status != nil && status["id"] == id {
+					return status
+				}
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return nil
+		}
+		select {
+		case <-tc.ctx.Done():
+			return nil
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+}
+
 // avatarSummary renders a clean JSON summary of the bot's current avatar head,
 // parsed avatar_config, and the available ratchet/goldeneye catalogs.
-func avatarSummary(bot model.Bot) (string, error) {
+func avatarSummary(bot model.Bot, shadersAllowed bool) (string, error) {
 	cfg := map[string]any{}
 	if strings.TrimSpace(bot.AvatarConfig) != "" {
 		_ = json.Unmarshal([]byte(bot.AvatarConfig), &cfg)
@@ -467,6 +562,8 @@ func avatarSummary(bot model.Bot) (string, error) {
 		"chest_icons":       model.RatchetChestIcons,
 		"goldeneye_presets": goldeneyePresets,
 		"goldeneye_shapes":  goldeneyeShapes,
+		// Whether this server lets you write your own shader head (shader_source).
+		"avatar_shaders_enabled": shadersAllowed,
 	})
 	if err != nil {
 		return "", err

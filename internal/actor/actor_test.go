@@ -2259,6 +2259,68 @@ func TestConfigureAvatarTool(t *testing.T) {
 		t.Fatalf("crease head = %q", got.AvatarHead)
 	}
 
+	// A shader head of the bot's own: refused unless the server allows it.
+	shader := "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n  fragColor = vec4(fragCoord / iResolution.xy, uMouth.x, 1.0);\n}"
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": shader}); err == nil || !strings.Contains(err.Error(), "turned off") {
+		t.Fatalf("configure_avatar took a shader with shaders off: %v", err)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"avatar_head": "shader"}); err == nil {
+		t.Fatal("configure_avatar chose the shader head with shaders off")
+	}
+	env.engine.deps.Cfg.AvatarShaders = true
+	oldWait := shaderReportWait
+	shaderReportWait = 0
+	defer func() { shaderReportWait = oldWait }()
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"avatar_head": "shader"}); err == nil {
+		t.Fatal("configure_avatar chose the shader head with no shader")
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": "void main() { gl_FragColor = vec4(1.0); }"}); err == nil {
+		t.Fatal("configure_avatar took a shader that defines main()")
+	}
+	out, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": shader})
+	if err != nil {
+		t.Fatalf("configure_avatar shader: %v", err)
+	}
+	if !strings.Contains(out, "No browser has reported") || strings.Contains(out, "mainImage") {
+		t.Fatalf("shader result should note the missing report and leave the source out: %s", out)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	var shaderCfg map[string]any
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &shaderCfg)
+	shaderID := model.AvatarShaderID(shader + "\n")
+	if got.AvatarHead != model.AvatarHeadShader || shaderCfg["shader"] != shader+"\n" || shaderCfg["shaderId"] != shaderID {
+		t.Fatalf("shader not stored: head %q id %v want %s", got.AvatarHead, shaderCfg["shaderId"], shaderID)
+	}
+	if shaderCfg["ratchetTheme"] != "outrun" {
+		t.Fatalf("setting a shader lost the ratchet config: %v", shaderCfg["ratchetTheme"])
+	}
+	// A browser's report of that shader comes back in the tool result, and a
+	// report of some other shader is dropped when the source changes.
+	shaderCfg["shaderStatus"] = map[string]any{"id": shaderID, "ok": false, "stage": "compile", "message": "ERROR: line 2: 'wobble' : undeclared identifier"}
+	withStatus, _ := json.Marshal(shaderCfg)
+	got.AvatarConfig = string(withStatus)
+	if _, err = env.store.UpdateBot(ctx, got); err != nil {
+		t.Fatalf("UpdateBot: %v", err)
+	}
+	out, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": shader})
+	if err != nil || !strings.Contains(out, "undeclared identifier") || !strings.Contains(out, "switched off") {
+		t.Fatalf("shader result should carry the browser's report: %v %s", err, out)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": strings.Replace(shader, "uMouth.x", "uTalk", 1)}); err != nil {
+		t.Fatalf("configure_avatar second shader: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	if strings.Contains(got.AvatarConfig, "shaderStatus") {
+		t.Fatalf("a new shader kept the old one's report: %s", got.AvatarConfig)
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"shader_source": "clear"}); err != nil {
+		t.Fatalf("configure_avatar clear shader: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	if got.AvatarHead != model.AvatarHeadRatchet || strings.Contains(got.AvatarConfig, "shader") {
+		t.Fatalf("clearing the shader left head %q config %s", got.AvatarHead, got.AvatarConfig)
+	}
+
 	// A bot_updated SSE event was broadcast for the bot.
 	sawBotUpdated := false
 loop:
