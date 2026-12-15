@@ -545,12 +545,47 @@ function detectTileDropZone(rect, clientX, clientY) {
   return bestZone;
 }
 
+// Canonical structural shape of a chat tile tree: compares split `dir` and ordered
+// children (flattening collinear same-direction splits, which share the exact same
+// 2D pane topology up to ratios) and leaf identity (`botId`, or `podId` for
+// locked-pod placeholder leaves), ignoring ephemeral node `id`s and split `ratio`s.
+function chatTileTreeShape(node) {
+  if (!node || typeof node !== "object") return "";
+  if (node.type === "leaf") {
+    const botId = typeof node.botId === "string" ? node.botId.trim() : "";
+    const podId = typeof node.podId === "string" ? node.podId.trim() : "";
+    const ident = botId ? `bot:${botId}` : podId ? `pod:${podId}` : "";
+    return `L(${ident})`;
+  }
+  if (node.type === "split") {
+    const dir = node.dir === "vertical" ? "vertical" : "horizontal";
+    const parts = [];
+    const collect = (n) => {
+      if (n && typeof n === "object" && n.type === "split") {
+        const nDir = n.dir === "vertical" ? "vertical" : "horizontal";
+        if (nDir === dir) {
+          collect(n.a);
+          collect(n.b);
+          return;
+        }
+      }
+      parts.push(chatTileTreeShape(n));
+    };
+    collect(node.a);
+    collect(node.b);
+    return `S(${dir},${parts.join(",")})`;
+  }
+  return "";
+}
+
 // Pure drop mutation on `root`:
 //   - Dropping a bot onto its own tile (any zone) is a no-op (keeps focus on that tile).
 //   - Dropping onto `zone === "center"` of another tile swaps if `botId` is already
 //     open in a different tile, or replaces `targetTile`'s bot if not yet open.
 //   - Dropping onto `"top" | "bottom" | "left" | "right"` moves `botId` (pruning its
-//     old leaf first if already open elsewhere) into a new 50/50 split on that edge.
+//     old leaf first if already open elsewhere) into a new 50/50 split on that edge,
+//     unless the resulting layout is structurally isomorphic to `root` (a no-op that
+//     preserves `root`, `focusedTileId`, and existing split ratios untouched).
 // Never leaves duplicate botIds in the tree.
 function applyTileDrop(root, focusedTileId, targetTileId, zone, botId, podId = "") {
   const bid = String(botId || "");
@@ -584,6 +619,9 @@ function applyTileDrop(root, focusedTileId, targetTileId, zone, botId, podId = "
       else delete replaced.podId;
       nextRoot = replaceTileNodeById(nextRoot, target.id, replaced);
     }
+    if (chatTileTreeShape(nextRoot) === chatTileTreeShape(root)) {
+      return { root, focusedTileId, changed: false };
+    }
     return { root: nextRoot, focusedTileId: target.id, changed: true };
   }
 
@@ -592,13 +630,30 @@ function applyTileDrop(root, focusedTileId, targetTileId, zone, botId, podId = "
   const targetNow = findTileLeafById(workingRoot, targetTileId);
   if (!targetNow) {
     const fallback = createTileLeaf(bid, podId);
+    if (chatTileTreeShape(fallback) === chatTileTreeShape(root)) {
+      return { root, focusedTileId, changed: false };
+    }
     return { root: fallback, focusedTileId: fallback.id, changed: true };
+  }
+  const dir = zone === "left" || zone === "right" ? "horizontal" : "vertical";
+  const newFirst = zone === "left" || zone === "top";
+  if (existing) {
+    const simSplit = {
+      type: "split",
+      id: "sim-split",
+      dir,
+      ratio: 0.5,
+      a: newFirst ? existing : targetNow,
+      b: newFirst ? targetNow : existing,
+    };
+    const simRoot = replaceTileNodeById(workingRoot, targetTileId, simSplit);
+    if (chatTileTreeShape(simRoot) === chatTileTreeShape(root)) {
+      return { root, focusedTileId, changed: false };
+    }
   }
   // Preserve existing leaf ID when moving an already-open tile so its mounted DOM
   // (scroll state, rendered visuals, unsent composer state) can re-parent intact.
   const newLeaf = createTileLeaf(bid, podId || (existing && existing.podId) || "", existing ? existing.id : "");
-  const dir = zone === "left" || zone === "right" ? "horizontal" : "vertical";
-  const newFirst = zone === "left" || zone === "top";
   const splitNode = {
     type: "split",
     id: nextTileNodeId("split"),
@@ -608,7 +663,23 @@ function applyTileDrop(root, focusedTileId, targetTileId, zone, botId, podId = "
     b: newFirst ? targetNow : newLeaf,
   };
   const nextRoot = replaceTileNodeById(workingRoot, targetTileId, splitNode);
+  if (chatTileTreeShape(nextRoot) === chatTileTreeShape(root)) {
+    return { root, focusedTileId, changed: false };
+  }
   return { root: nextRoot, focusedTileId: newLeaf.id, changed: true };
+}
+
+// Pure simulation helper: returns true whenever dropping `draggedBotId` onto
+// `(targetTileId, zone)` does not change the layout or produces a tree structurally
+// isomorphic to `root` (without mutating state, ID counters, or localStorage).
+function isChatTileDropNoOp(root, draggedBotId, targetTileId, zone, podId = "") {
+  const savedSeq = tileNodeSeq;
+  try {
+    const res = applyTileDrop(root, "", targetTileId, zone, draggedBotId, podId);
+    return !res.changed || chatTileTreeShape(res.root) === chatTileTreeShape(root);
+  } finally {
+    tileNodeSeq = savedSeq;
+  }
 }
 
 // Sidebar / link selection rule:
@@ -959,11 +1030,11 @@ function isWorkspaceWideForAdaptiveSplit(opts = {}) {
   if (typeof opts.paneWidth === "number") {
     return opts.paneWidth >= WS_TILE_WIDE_SPLIT_MIN_PX;
   }
-  const pane = $("#workspace-pane");
+  const pane = typeof $ === "function" ? $("#workspace-pane") : null;
   if (pane && !pane.hidden && pane.clientWidth > 0) {
     return pane.clientWidth >= WS_TILE_WIDE_SPLIT_MIN_PX;
   }
-  if (state.workspaceSplitPx !== null) {
+  if (state && typeof state.workspaceSplitPx === "number") {
     return state.workspaceSplitPx >= WS_TILE_WIDE_SPLIT_MIN_PX;
   }
   return false;
@@ -1011,8 +1082,41 @@ function insertWsToolAdaptively(root, tool, opts = {}) {
   return sanitizeWsTileTree({ ...cur, ratio: rootRatio, [targetBranch]: childSplit }, { allowPreview });
 }
 
+// Canonical structural shape of a workspace tile tree: compares split `dir` and
+// ordered children (flattening collinear same-direction splits, which share the
+// exact same 2D pane topology up to ratios) and leaf `tool`, ignoring ephemeral
+// node `id`s and split `ratio`s.
+function wsTileTreeShape(node) {
+  if (!node || typeof node !== "object") return "";
+  if (node.type === "leaf") {
+    return `L(${String(node.tool || "")})`;
+  }
+  if (node.type === "split") {
+    const dir = node.dir === "horizontal" ? "horizontal" : "vertical";
+    const parts = [];
+    const collect = (n) => {
+      if (n && typeof n === "object" && n.type === "split") {
+        const nDir = n.dir === "horizontal" ? "horizontal" : "vertical";
+        if (nDir === dir) {
+          collect(n.a);
+          collect(n.b);
+          return;
+        }
+      }
+      parts.push(wsTileTreeShape(n));
+    };
+    collect(node.a);
+    collect(node.b);
+    return `S(${dir},${parts.join(",")})`;
+  }
+  return "";
+}
+
 function resolveWsTileDropPlan(root, targetTileId, rawZone, tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
+  const allowPreview =
+    opts.allowPreview !== undefined
+      ? Boolean(opts.allowPreview)
+      : isAnyPodPreviewEnabled() || Boolean(findWsTileLeafByTool(root, "preview"));
   const cur = sanitizeWsTileTree(root, { allowPreview });
   if (!isAllowedWsTool(tool, allowPreview)) {
     return { root: cur, changed: false, action: "invalid", previewZone: null, splitZone: null, target: null, existing: null };
@@ -1044,11 +1148,34 @@ function resolveWsTileDropPlan(root, targetTileId, rawZone, tool, opts = {}) {
     }
     return { root: cur, changed: true, action: "split", previewZone: adaptiveZone, splitZone: adaptiveZone, target, existing: null };
   }
+  if (existing) {
+    const working = removeWsTileLeafById(cur, existing.id);
+    const targetNow = findWsTileLeafById(working, target.id);
+    if (targetNow) {
+      const dir = zone === "left" || zone === "right" ? "horizontal" : "vertical";
+      const newFirst = zone === "left" || zone === "top";
+      const simSplit = {
+        type: "split",
+        id: "sim-ws-split",
+        dir,
+        ratio: 0.5,
+        a: newFirst ? existing : targetNow,
+        b: newFirst ? targetNow : existing,
+      };
+      const simRoot = replaceWsTileNodeById(working, targetNow.id, simSplit);
+      if (wsTileTreeShape(simRoot) === wsTileTreeShape(cur)) {
+        return { root: cur, changed: false, action: "isomorphic", previewZone: null, splitZone: null, target, existing };
+      }
+    }
+  }
   return { root: cur, changed: true, action: "split", previewZone: zone, splitZone: zone, target, existing };
 }
 
 function applyWsTileDrop(root, targetTileId, rawZone, tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
+  const allowPreview =
+    opts.allowPreview !== undefined
+      ? Boolean(opts.allowPreview)
+      : isAnyPodPreviewEnabled() || Boolean(findWsTileLeafByTool(root, "preview"));
   const plan = resolveWsTileDropPlan(root, targetTileId, rawZone, tool, opts);
   if (!plan.changed) {
     return { root: plan.root, changed: false, action: plan.action, previewZone: plan.previewZone };
@@ -1059,6 +1186,9 @@ function applyWsTileDrop(root, targetTileId, rawZone, tool, opts = {}) {
   }
   if (plan.action === "swap") {
     const swapped = sanitizeWsTileTree(swapWsTileLeaves(plan.root, plan.existing, plan.target), { allowPreview });
+    if (wsTileTreeShape(swapped) === wsTileTreeShape(plan.root)) {
+      return { root: plan.root, changed: false, action: "isomorphic", previewZone: null };
+    }
     return { root: swapped, changed: true, action: "swap", previewZone: "center" };
   }
   const sz = plan.splitZone || "bottom";
@@ -1066,7 +1196,11 @@ function applyWsTileDrop(root, targetTileId, rawZone, tool, opts = {}) {
   const targetNow = findWsTileLeafById(working, plan.target.id);
   if (!targetNow) {
     const leaf = plan.existing || createWsTileLeaf(tool);
-    return { root: sanitizeWsTileTree(leaf, { allowPreview }), changed: true, action: "open", previewZone: "center" };
+    const opened = sanitizeWsTileTree(leaf, { allowPreview });
+    if (wsTileTreeShape(opened) === wsTileTreeShape(plan.root)) {
+      return { root: plan.root, changed: false, action: "isomorphic", previewZone: null };
+    }
+    return { root: opened, changed: true, action: "open", previewZone: "center" };
   }
   const movedLeaf = plan.existing || createWsTileLeaf(tool);
   const dir = sz === "left" || sz === "right" ? "horizontal" : "vertical";
@@ -1080,7 +1214,25 @@ function applyWsTileDrop(root, targetTileId, rawZone, tool, opts = {}) {
     b: newFirst ? targetNow : movedLeaf,
   };
   const nextRoot = sanitizeWsTileTree(replaceWsTileNodeById(working, targetNow.id, splitNode), { allowPreview });
+  if (wsTileTreeShape(nextRoot) === wsTileTreeShape(plan.root)) {
+    return { root: plan.root, changed: false, action: "isomorphic", previewZone: null };
+  }
   return { root: nextRoot, changed: true, action: "split", previewZone: plan.previewZone };
+}
+
+// Pure simulation helper: returns true whenever dropping `draggedTool` onto
+// `(targetTileId, zone)` does not change the layout or produces a tree structurally
+// isomorphic to `root` (without mutating state, ID counters, or localStorage).
+function isWsTileDropNoOp(root, draggedTool, targetTileId, zone, opts = {}) {
+  const savedSeq = wsTileNodeSeq;
+  try {
+    const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : true;
+    const cur = sanitizeWsTileTree(root, { allowPreview });
+    const res = applyWsTileDrop(cur, targetTileId, zone, draggedTool, { ...opts, allowPreview });
+    return !res.changed || wsTileTreeShape(res.root) === wsTileTreeShape(cur);
+  } finally {
+    wsTileNodeSeq = savedSeq;
+  }
 }
 
 function persistWsTileLayout() {
@@ -22575,27 +22727,48 @@ function wireChatTileDragAndFocus() {
       clearAllTileDropOverlays();
       return;
     }
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
 
     const dragBotId = readChatTileBotDragId(e);
-    const dragBot = dragBotId ? findBot(dragBotId) : null;
+    if (!dragBotId) {
+      clearAllTileDropOverlays();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+      return;
+    }
+    const dragBot = findBot(dragBotId);
     const labelName = dragBot ? tileDragLabelForBot(dragBot) : "Bot";
     const hasTreeLeaves = collectTileLeaves(state.tileRoot).length > 0;
     const rect = tileEl.getBoundingClientRect();
     const rawZone = !hasTreeLeaves || state.tileCollapsed ? "center" : detectTileDropZone(rect, e.clientX, e.clientY);
-    const isSelf = Boolean(dragBotId && tileEl.dataset.botId === dragBotId);
+    const isSelf = Boolean(hasTreeLeaves && tileEl.dataset.botId === dragBotId);
     if (isSelf) {
+      if (tileEl.classList.contains("is-tile-dragging")) {
+        clearAllTileDropOverlays();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+        return;
+      }
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
       renderTileDropOverlay(tileEl, "center", `Already open: ${labelName}`, true);
       return;
     }
+
+    const targetTileId = tileEl.dataset.tileId || state.focusedTileId;
+    if (hasTreeLeaves && isChatTileDropNoOp(state.tileRoot, dragBotId, targetTileId, rawZone)) {
+      clearAllTileDropOverlays();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+      return;
+    }
+
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+
     let label = `Replace with ${labelName}`;
     if (rawZone === "top") label = `Split Top: ${labelName}`;
     else if (rawZone === "bottom") label = `Split Bottom: ${labelName}`;
     else if (rawZone === "left") label = `Split Left: ${labelName}`;
     else if (rawZone === "right") label = `Split Right: ${labelName}`;
     else {
-      const existingDragged = dragBotId ? findTileLeafByBotId(state.tileRoot, dragBotId) : null;
+      const existingDragged = findTileLeafByBotId(state.tileRoot, dragBotId);
       if (existingDragged && tileEl.dataset.botId) label = `Swap with ${labelName}`;
     }
     renderTileDropOverlay(tileEl, rawZone, label, false);
@@ -22632,14 +22805,17 @@ function wireChatTileDragAndFocus() {
     const dragPod = findPodForBot(dragBot.id);
     if (dragPod && isPodLocked(dragPod)) return;
 
-    captureAllVisibleComposerDrafts();
-
     if (!hasTreeLeaves) {
+      captureAllVisibleComposerDrafts();
       const leaf = createTileLeaf(dragBot.id, dragPod ? dragPod.id : "");
       state.tileRoot = leaf;
       state.focusedTileId = leaf.id;
     } else {
       const targetTileId = (tileEl && tileEl.dataset.tileId) || state.focusedTileId;
+      const isSelf = Boolean(tileEl && tileEl.dataset.botId === dragBot.id);
+      if (!isSelf && isChatTileDropNoOp(state.tileRoot, dragBot.id, targetTileId, zone, dragPod ? dragPod.id : "")) {
+        return;
+      }
       const res = applyTileDrop(state.tileRoot, state.focusedTileId, targetTileId, zone, dragBot.id, dragPod ? dragPod.id : "");
       if (!res.changed) {
         if (res.focusedTileId && res.focusedTileId !== state.focusedTileId) {
@@ -22647,6 +22823,7 @@ function wireChatTileDragAndFocus() {
         }
         return;
       }
+      captureAllVisibleComposerDrafts();
       state.tileRoot = res.root;
       state.focusedTileId = res.focusedTileId;
     }
@@ -26012,23 +26189,35 @@ function setupWorkspaceTileDragAndResizers() {
       clearAllWsTileDropOverlays();
       return;
     }
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
 
     const dragTool = readWsToolDrag(e);
     if (!isAllowedWsTool(dragTool)) {
       clearAllWsTileDropOverlays();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
       return;
     }
     const rect = tileEl.getBoundingClientRect();
     const rawZone = detectTileDropZone(rect, e.clientX, e.clientY);
-    const plan = resolveWsTileDropPlan(effectiveWsTileTree(), tileEl.dataset.wsTileId, rawZone, dragTool);
-    if (!plan.changed || !plan.previewZone) {
-      // Self-drop (A onto A) is a clean no-op with no overlay.
+    const allowPreview = isAnyPodPreviewEnabled();
+    const curTree = effectiveWsTileTree(state.wsTileRoot, allowPreview);
+    const targetTileId = tileEl.dataset.wsTileId;
+    if (isWsTileDropNoOp(curTree, dragTool, targetTileId, rawZone, { allowPreview })) {
+      // Self-drop or structurally isomorphic drop: clear overlay and do not offer drop.
       clearAllWsTileDropOverlays();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
       return;
     }
+    const plan = resolveWsTileDropPlan(curTree, targetTileId, rawZone, dragTool, { allowPreview });
+    if (!plan.changed || !plan.previewZone) {
+      clearAllWsTileDropOverlays();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+      return;
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+
     const dragLabel = wsToolMeta(dragTool).label;
     const targetLabel = plan.target ? wsToolMeta(plan.target.tool).label : "";
     let label = `Open ${dragLabel}`;
@@ -26065,7 +26254,11 @@ function setupWorkspaceTileDragAndResizers() {
     cleanupWsToolDragUI();
 
     if (!isAllowedWsTool(dragTool)) return;
-    const res = applyWsTileDrop(effectiveWsTileTree(), tileEl ? tileEl.dataset.wsTileId : "", rawZone, dragTool);
+    const allowPreview = isAnyPodPreviewEnabled();
+    const curTree = effectiveWsTileTree(state.wsTileRoot, allowPreview);
+    const targetTileId = tileEl ? tileEl.dataset.wsTileId : "";
+    if (isWsTileDropNoOp(curTree, dragTool, targetTileId, rawZone, { allowPreview })) return;
+    const res = applyWsTileDrop(curTree, targetTileId, rawZone, dragTool, { allowPreview });
     if (!res.changed) return;
     state.wsTileRoot = res.root;
     state.wsLastFocusedTool = dragTool;

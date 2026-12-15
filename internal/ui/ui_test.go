@@ -935,3 +935,469 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
 		t.Fatalf("Hybrid Pod Preview VM test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestIsomorphicTileDropSuppression(t *testing.T) {
+	h := Handler()
+	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d", rec.Code)
+	}
+	appJS := rec.Body.String()
+
+	for _, want := range []string{
+		"function wsTileTreeShape(node)",
+		"function isWsTileDropNoOp(root, draggedTool, targetTileId, zone",
+		"function chatTileTreeShape(node)",
+		"function isChatTileDropNoOp(root, draggedBotId, targetTileId, zone",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for isomorphic tile drop VM test")
+	}
+
+	sliceSection := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	section1b := sliceSection("// 1b. Recursive Binary Split Tree", "hydrateTileLayout();")
+	section1c := sliceSection("// 1c. Right Sidebar Singleton Tiling", "function computeChatTilingCollapsed()")
+	chatDragSection := sliceSection("function clearSidebarReorderHighlights()", "function setupChatTileResizers()")
+	wsDragSection := sliceSection("let activeWsToolDrag = null;", "function setupWorkspaceTreeResizer()")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add(...xs) { xs.forEach((x) => set.add(x)); },
+    remove(...xs) { xs.forEach((x) => set.delete(x)); },
+    toggle(x, force) {
+      const on = force === undefined ? !set.has(x) : Boolean(force);
+      if (on) set.add(x); else set.delete(x);
+      return on;
+    },
+    contains(x) { return set.has(x); },
+  };
+}
+
+function makeEventTarget() {
+  const listeners = new Map();
+  return {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatch(type, event) {
+      for (const fn of listeners.get(type) || []) fn(event);
+      return event;
+    },
+  };
+}
+
+function makeDataTransfer() {
+  const data = new Map();
+  return {
+    effectAllowed: "all",
+    dropEffect: "uninitialized",
+    get types() { return [...data.keys()]; },
+    setData(mime, val) { data.set(mime, String(val)); },
+    getData(mime) { return data.get(mime) || ""; },
+  };
+}
+
+function makeDragEvent(target, clientX, clientY, dataTransfer) {
+  return {
+    target,
+    clientX,
+    clientY,
+    dataTransfer,
+    defaultPrevented: false,
+    preventDefault() { this.defaultPrevented = true; },
+    stopPropagation() {},
+  };
+}
+
+const RECT = { left: 0, top: 0, width: 200, height: 200 };
+const ZONES_XY = {
+  top: [100, 10],
+  bottom: [100, 190],
+  left: [10, 100],
+  right: [190, 100],
+  center: [100, 100],
+};
+
+function makeWsTileEl(id, tool) {
+  const overlay = { hidden: true, innerHTML: "", dataset: {}, parentElement: null };
+  const headEl = {
+    dataset: { wsDragTool: tool },
+    classList: makeClassList(["ws-tile-head"]),
+    closest(sel) {
+      if (sel === ".ws-tile-head[data-ws-drag-tool]") return headEl;
+      if (sel === ".ws-tile" || sel === ".ws-tile[data-ws-tile-id]" || sel === ".ws-tile[data-ws-tool]") return tileEl;
+      return null;
+    },
+  };
+  const tileEl = {
+    dataset: { wsTileId: id, wsTool: tool },
+    classList: makeClassList(["ws-tile"]),
+    headEl,
+    overlay,
+    getBoundingClientRect: () => RECT,
+    querySelector(sel) { return sel === ".ws-tile-drop-overlay" ? overlay : null; },
+    closest(sel) {
+      if (sel === ".ws-tile" || sel === ".ws-tile[data-ws-tile-id]" || sel === ".ws-tile[data-ws-tool]") return tileEl;
+      return null;
+    },
+  };
+  overlay.parentElement = tileEl;
+  return tileEl;
+}
+
+const pillBtns = new Map();
+for (const tool of ["files", "terminal", "preview"]) {
+  const btn = {
+    dataset: { wsDragTool: tool },
+    classList: makeClassList(["ws-view-pill-btn"]),
+    closest(sel) { return sel === ".ws-view-pill-btn[data-ws-drag-tool]" ? btn : null; },
+  };
+  pillBtns.set(tool, btn);
+}
+
+function makeChatTileEl(id, botId) {
+  const overlay = { hidden: true, innerHTML: "", dataset: {}, parentElement: null };
+  const headEl = {
+    dataset: { tileDragBotId: botId },
+    classList: makeClassList(["chat-tile-head"]),
+    closest(sel) {
+      if (sel === ".chat-tile-head[data-tile-drag-bot-id]") return headEl;
+      if (sel === ".chat-tile" || sel === ".chat-tile[data-tile-id]") return tileEl;
+      return null;
+    },
+  };
+  const tileEl = {
+    dataset: { tileId: id, botId },
+    classList: makeClassList(["chat-tile"]),
+    headEl,
+    overlay,
+    getBoundingClientRect: () => RECT,
+    querySelector(sel) { return sel === ".chat-tile-drop-overlay" ? overlay : null; },
+    closest(sel) { return sel === ".chat-tile" || sel === ".chat-tile[data-tile-id]" ? tileEl : null; },
+  };
+  overlay.parentElement = tileEl;
+  return tileEl;
+}
+
+function makeSidebarBotRow(botId, podId = "pod-1") {
+  const row = {
+    dataset: { botDragId: botId, botPodId: podId },
+    classList: makeClassList(["bot-row"]),
+    getBoundingClientRect: () => ({ top: 0, left: 0, width: 200, height: 36 }),
+    closest(sel) { return sel === ".bot-row[data-bot-drag-id]" ? row : null; },
+  };
+  return row;
+}
+
+const wsPane = Object.assign(makeEventTarget(), {
+  hidden: false,
+  clientWidth: 480,
+  classList: makeClassList(),
+  tiles: [],
+  contains: () => true,
+  querySelector(sel) {
+    if (sel === ".ws-tile[data-ws-tile-id]") return this.tiles[0] || null;
+    if (sel === "#ws-tile-root") return this;
+    return null;
+  },
+});
+const shellEl = makeEventTarget();
+const mainEl = Object.assign(makeEventTarget(), {
+  hidden: false,
+  clientWidth: 960,
+  classList: makeClassList(),
+  tiles: [],
+  contains: () => true,
+});
+const sidebarSlot = Object.assign(makeEventTarget(), { contains: () => true });
+const docTarget = Object.assign(makeEventTarget(), {
+  hidden: false,
+  body: { classList: makeClassList() },
+  documentElement: { clientWidth: 1440 },
+  getElementById: (id) => (id === "sidebar-pods-slot" ? sidebarSlot : null),
+  querySelector: (sel) => (sel === ".shell" ? shellEl : null),
+  querySelectorAll: () => [],
+});
+const winTarget = Object.assign(makeEventTarget(), { innerWidth: 1440 });
+
+const store = new Map();
+let storageWrites = 0;
+let focusedCalls = [];
+const botsById = new Map([
+  ["bot-a", { id: "bot-a", name: "Alpha", pod_id: "pod-1" }],
+  ["bot-b", { id: "bot-b", name: "Bravo", pod_id: "pod-1" }],
+  ["bot-c", { id: "bot-c", name: "Charlie", pod_id: "pod-1" }],
+  ["bot-d", { id: "bot-d", name: "Delta", pod_id: "pod-1" }],
+]);
+const pod1 = { id: "pod-1", locked: false, bots: [...botsById.values()] };
+
+const sandbox = {
+  CHAT_TILE_LAYOUT_KEY: "ratchet.chatTileLayout",
+  CHAT_TILE_RATIO_MIN: 0.15,
+  CHAT_TILE_RATIO_MAX: 0.85,
+  CHAT_TILE_RESIZER_PX: 5,
+  WS_TILE_LAYOUT_KEY: "ratchet.wsTileLayout",
+  WS_TILE_RATIO_MIN: 0.15,
+  WS_TILE_RATIO_MAX: 0.85,
+  WS_TILE_WIDE_SPLIT_MIN_PX: 720,
+  WS_TILE_RESIZER_PX: 5,
+  WS_TOOL_DRAG_MIME: "application/x-ratchet-ws-tool",
+  TILE_BOT_DRAG_MIME: "application/x-ratchet-tile-bot",
+  BOT_DRAG_MIME: "application/x-ratchet-bot",
+  POD_DRAG_MIME: "application/x-ratchet-pod",
+  tileNodeSeq: 0,
+  wsTileNodeSeq: 0,
+  lastPointerDownInIconBtn: false,
+  activeSidebarDrag: null,
+  voice: { state: "idle", target: null },
+  window: winTarget,
+  document: docTarget,
+  requestAnimationFrame: (fn) => fn(),
+  state: {
+    pods: [pod1],
+    tileRoot: null,
+    focusedTileId: "",
+    tileCollapsed: false,
+    selectedBotId: "bot-a",
+    mountedBotId: "bot-a",
+    wsTileRoot: null,
+    wsLastFocusedTool: "files",
+    podPreviewEnabled: true,
+    podPreviewCdpEnabled: true,
+    workspaceSplitPx: null,
+  },
+  $: (sel) => (sel === "#workspace-pane" ? wsPane : sel === "#main" ? mainEl : null),
+  $$: (sel) => {
+    if (sel === "#workspace-pane .ws-tile-drop-overlay") return wsPane.tiles.map((t) => t.overlay);
+    if (sel === "#workspace-pane .ws-tile.is-tile-dragging") return wsPane.tiles.filter((t) => t.classList.contains("is-tile-dragging"));
+    if (sel === "#workspace-pane .ws-tile") return wsPane.tiles;
+    if (sel === ".ws-view-pill-btn.is-ws-dragging") return [...pillBtns.values()].filter((b) => b.classList.contains("is-ws-dragging"));
+    if (sel === "#main .chat-tile-drop-overlay") return mainEl.tiles.map((t) => t.overlay);
+    if (sel === "#main .chat-tile.is-tile-dragging") return mainEl.tiles.filter((t) => t.classList.contains("is-tile-dragging"));
+    return [];
+  },
+  esc: (s) => String(s ?? ""),
+  escAttr: (s) => String(s ?? ""),
+  storageGet: (k) => (store.has(k) ? store.get(k) : null),
+  storageSet: (k, v) => { storageWrites++; store.set(k, String(v)); },
+  storageRemove: (k) => { storageWrites++; store.delete(k); },
+  isNarrowWorkspace: () => false,
+  applyWorkspaceLayout: () => {},
+  syncWorkspacePane: () => {},
+  syncResponsiveChatTiling: () => {},
+  syncWsSplitRatiosInPlace: () => {},
+  syncFilesLayoutClasses: () => {},
+  fitActiveTerminal: () => {},
+  selectedBot: () => botsById.get(sandbox.state.selectedBotId) || null,
+  updateThreadHead: () => {},
+  findBot: (id) => botsById.get(id) || null,
+  isTaskBot: () => false,
+  findParentBot: () => null,
+  findPodForBot: (id) => (botsById.has(id) ? pod1 : null),
+  isPodLocked: (p) => Boolean(p && p.locked),
+  botLabel: (b) => (b && b.name) || "Bot",
+  taskTitle: (b) => (b && b.name) || "Task",
+  getFocusedTileEl: () => mainEl.tiles.find((t) => t.dataset.tileId === sandbox.state.focusedTileId) || mainEl.tiles[0] || null,
+  focusTile: (id) => { focusedCalls.push(id); sandbox.state.focusedTileId = id; },
+  captureAllVisibleComposerDrafts: () => {},
+  syncFocusedSelectionFromTileTree: () => {},
+  isBotVisibleInTiles: () => true,
+  finishVoice: () => {},
+  persistSelectedBot: () => {},
+  syncBotHash: () => {},
+  getVisibleTileBotIds: () => [],
+  markBotRead: () => {},
+  pruneUnfocusedAutoTts: () => {},
+  renderSidebar: () => {},
+  renderMain: () => {},
+  ensureVisibleTileThreadsLoaded: async () => {},
+  syncTwaPttArm: () => {},
+  sendPresence: () => {},
+  api: async () => ({}),
+  toast: () => {},
+  refreshPods: async () => {},
+};
+
+vm.createContext(sandbox);
+vm.runInContext(process.env.SECTION_1B, sandbox);
+vm.runInContext(process.env.SECTION_1C, sandbox);
+vm.runInContext(process.env.CHAT_DRAG, sandbox);
+vm.runInContext(process.env.WS_DRAG, sandbox);
+vm.runInContext("wireSidebarReorder(); wireChatTileDragAndFocus(); setupWorkspaceTileDragAndResizers();", sandbox);
+
+// 1. Workspace 2-tile vertical (resized 60/40) & horizontal:
+const wsV60 = {
+  type: "split", id: "ws-s1", dir: "vertical", ratio: 0.6,
+  a: { type: "leaf", id: "ws-f", tool: "files" },
+  b: { type: "leaf", id: "ws-t", tool: "terminal" },
+};
+const wsSeqBefore = sandbox.wsTileNodeSeq;
+assert.equal(sandbox.isWsTileDropNoOp(wsV60, "files", "ws-t", "top"), true);
+for (const z of ["center", "bottom", "left", "right"]) {
+  assert.equal(sandbox.isWsTileDropNoOp(wsV60, "files", "ws-t", z), false);
+}
+assert.equal(sandbox.isWsTileDropNoOp(wsV60, "terminal", "ws-f", "bottom"), true);
+
+const wsH65 = { ...wsV60, dir: "horizontal", ratio: 0.65 };
+assert.equal(sandbox.isWsTileDropNoOp(wsH65, "files", "ws-t", "left"), true);
+for (const z of ["center", "right", "top", "bottom"]) {
+  assert.equal(sandbox.isWsTileDropNoOp(wsH65, "files", "ws-t", z), false);
+}
+assert.equal(sandbox.wsTileNodeSeq, wsSeqBefore);
+
+// 2. Workspace 3-tile non-isomorphic vs isomorphic + unopened tool:
+const ws3TopSpan = {
+  type: "split", id: "s1", dir: "vertical", ratio: 0.5,
+  a: { type: "leaf", id: "ws-f", tool: "files" },
+  b: {
+    type: "split", id: "s2", dir: "horizontal", ratio: 0.5,
+    a: { type: "leaf", id: "ws-t", tool: "terminal" },
+    b: { type: "leaf", id: "ws-p", tool: "preview" },
+  },
+};
+assert.equal(sandbox.isWsTileDropNoOp(ws3TopSpan, "files", "ws-t", "top"), false);
+assert.equal(sandbox.isWsTileDropNoOp(ws3TopSpan, "terminal", "ws-p", "left"), true);
+
+const ws3LeftCol = {
+  type: "split", id: "s1", dir: "horizontal", ratio: 0.5,
+  a: {
+    type: "split", id: "s2", dir: "vertical", ratio: 0.5,
+    a: { type: "leaf", id: "ws-f", tool: "files" },
+    b: { type: "leaf", id: "ws-t", tool: "terminal" },
+  },
+  b: { type: "leaf", id: "ws-p", tool: "preview" },
+};
+assert.equal(sandbox.isWsTileDropNoOp(ws3LeftCol, "files", "ws-t", "top"), true);
+for (const z of ["top", "bottom", "left", "right", "center"]) {
+  assert.equal(sandbox.isWsTileDropNoOp(wsV60, "preview", "ws-t", z), false);
+}
+
+// 3. Workspace DOM dragover & drop (header drag + topbar pill drag):
+const filesTile = makeWsTileEl("ws-f", "files");
+const termTile = makeWsTileEl("ws-t", "terminal");
+wsPane.tiles = [filesTile, termTile];
+sandbox.state.wsTileRoot = wsV60;
+storageWrites = 0;
+
+for (const dragSource of [filesTile.headEl, pillBtns.get("files")]) {
+  const dt = makeDataTransfer();
+  docTarget.dispatch("dragstart", makeDragEvent(dragSource, 10, 10, dt));
+  const evValid = wsPane.dispatch("dragover", makeDragEvent(termTile, ...ZONES_XY.bottom, dt));
+  assert.equal(evValid.defaultPrevented, true);
+  assert.equal(termTile.overlay.hidden, false);
+
+  const evIso = wsPane.dispatch("dragover", makeDragEvent(termTile, ...ZONES_XY.top, dt));
+  assert.equal(evIso.defaultPrevented, false);
+  assert.equal(dt.dropEffect, "none");
+  assert.equal(termTile.overlay.hidden, true);
+
+  wsPane.dispatch("drop", makeDragEvent(termTile, ...ZONES_XY.top, dt));
+  assert.equal(sandbox.state.wsTileRoot.ratio, 0.6);
+  assert.equal(storageWrites, 0);
+  docTarget.dispatch("dragend", makeDragEvent(dragSource, 0, 0, dt));
+}
+
+// 4. Chat tiles 2-tile & 3-tile + DOM dragover/drop (header drag + sidebar bot drag + self-drop focus):
+const chat3TopSpan = {
+  type: "split", id: "cs1", dir: "vertical", ratio: 0.45,
+  a: { type: "leaf", id: "ca", botId: "bot-a" },
+  b: {
+    type: "split", id: "cs2", dir: "horizontal", ratio: 0.5,
+    a: { type: "leaf", id: "cb", botId: "bot-b" },
+    b: { type: "leaf", id: "cc", botId: "bot-c" },
+  },
+};
+assert.equal(sandbox.isChatTileDropNoOp(chat3TopSpan, "bot-a", "cb", "top"), false);
+assert.equal(sandbox.isChatTileDropNoOp(chat3TopSpan, "bot-b", "cc", "left"), true);
+
+const chat3LeftCol = {
+  type: "split", id: "cs1", dir: "horizontal", ratio: 0.5,
+  a: {
+    type: "split", id: "cs2", dir: "vertical", ratio: 0.6,
+    a: { type: "leaf", id: "ca", botId: "bot-a" },
+    b: { type: "leaf", id: "cb", botId: "bot-b" },
+  },
+  b: { type: "leaf", id: "cc", botId: "bot-c" },
+};
+assert.equal(sandbox.isChatTileDropNoOp(chat3LeftCol, "bot-a", "cb", "top"), true);
+
+const chatA = makeChatTileEl("ca", "bot-a");
+const chatB = makeChatTileEl("cb", "bot-b");
+mainEl.tiles = [chatA, chatB];
+sandbox.state.tileRoot = {
+  type: "split", id: "cs-h", dir: "horizontal", ratio: 0.7,
+  a: { type: "leaf", id: "ca", botId: "bot-a", podId: "pod-1" },
+  b: { type: "leaf", id: "cb", botId: "bot-b", podId: "pod-1" },
+};
+sandbox.state.focusedTileId = "cb";
+const sidebarRowA = makeSidebarBotRow("bot-a");
+
+for (const kind of ["head", "sidebar"]) {
+  const dt = makeDataTransfer();
+  if (kind === "head") mainEl.dispatch("dragstart", makeDragEvent(chatA.headEl, 10, 10, dt));
+  else sidebarSlot.dispatch("dragstart", makeDragEvent(sidebarRowA, 10, 10, dt));
+
+  const evValid = mainEl.dispatch("dragover", makeDragEvent(chatB, ...ZONES_XY.right, dt));
+  assert.equal(evValid.defaultPrevented, true);
+  assert.equal(chatB.overlay.hidden, false);
+
+  const evIso = mainEl.dispatch("dragover", makeDragEvent(chatB, ...ZONES_XY.left, dt));
+  assert.equal(evIso.defaultPrevented, false);
+  assert.equal(dt.dropEffect, "none");
+  assert.equal(chatB.overlay.hidden, true);
+
+  mainEl.dispatch("drop", makeDragEvent(chatB, ...ZONES_XY.left, dt));
+  assert.equal(sandbox.state.tileRoot.ratio, 0.7);
+  assert.equal(sandbox.state.focusedTileId, "cb");
+  assert.equal(storageWrites, 0);
+
+  docTarget.dispatch("dragend", makeDragEvent(chatA.headEl, 0, 0, dt));
+  sidebarSlot.dispatch("dragend", makeDragEvent(sidebarRowA, 0, 0, dt));
+}
+
+// Sidebar self-drop onto unfocused tile focuses it without resetting ratio:
+focusedCalls = [];
+const dtSelf = makeDataTransfer();
+sidebarSlot.dispatch("dragstart", makeDragEvent(sidebarRowA, 10, 10, dtSelf));
+mainEl.dispatch("drop", makeDragEvent(chatA, ...ZONES_XY.center, dtSelf));
+assert.deepEqual(focusedCalls, ["ca"]);
+assert.equal(sandbox.state.tileRoot.ratio, 0.7);
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"SECTION_1B="+section1b,
+		"SECTION_1C="+section1c,
+		"CHAT_DRAG="+chatDragSection,
+		"WS_DRAG="+wsDragSection,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Isomorphic tile drop VM test failed: %v\n%s", err, string(out))
+	}
+}
