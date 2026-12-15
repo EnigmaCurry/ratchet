@@ -79,6 +79,9 @@ func (m *podSSHManager) remove(podID, clientID string) {
 
 // ClosePod cancels every active SSH session for a Pod.
 func (m *podSSHManager) ClosePod(podID string) {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(m.byPod[podID]))
 	for clientID, cancel := range m.byPod[podID] {
@@ -99,6 +102,9 @@ func (m *podSSHManager) ClosePod(podID string) {
 
 // CloseClient cancels every active SSH session for a paired workstation.
 func (m *podSSHManager) CloseClient(clientID string) {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(m.byClient[clientID]))
 	for podID, cancel := range m.byClient[clientID] {
@@ -747,6 +753,7 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 	defer s.podSSH.remove(pod.ID, client.ID)
 
 	var lockoutFired atomic.Bool
+	lockoutDone := make(chan struct{})
 	if pod.Encrypted && s.deps.Vault != nil {
 		go func() {
 			t := time.NewTicker(2 * time.Second)
@@ -758,9 +765,12 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 				case <-t.C:
 					locked, _ := s.deps.Vault.PodLockState(pod)
 					if locked {
+						defer close(lockoutDone)
 						lockoutFired.Store(true)
 						cancel()
 						bg := context.Background()
+						s.podSSH.ClosePod(pod.ID)
+						s.ClosePodPreviewTunnels(pod.ID)
 						if s.deps.Actor != nil && s.deps.Store != nil {
 							if bots, berr := s.deps.Store.ListBotsByPod(bg, pod.ID); berr == nil {
 								for _, b := range bots {
@@ -779,7 +789,12 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 
 	session, err := sm.ServePodSSH(sshCtx, pod, authorizedKeys)
 	if err != nil {
-		if errors.Is(err, model.ErrPodLocked) {
+		if lockoutFired.Load() {
+			<-lockoutDone
+			_ = ws.WriteJSON(map[string]any{"type": "locked"})
+		} else if errors.Is(err, model.ErrPodLocked) {
+			s.podSSH.ClosePod(pod.ID)
+			s.ClosePodPreviewTunnels(pod.ID)
 			_ = ws.WriteJSON(map[string]any{"type": "locked"})
 		} else {
 			_ = ws.WriteJSON(map[string]any{"type": "error", "message": err.Error()})
@@ -829,6 +844,12 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 	keepalive := time.NewTicker(25 * time.Second)
 	defer keepalive.Stop()
 
+	awaitLockout := func() {
+		if lockoutFired.Load() {
+			<-lockoutDone
+		}
+	}
+
 	for {
 		select {
 		case err := <-outDone:
@@ -838,6 +859,7 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 				log.Printf("ratchet [DEBUG] ssh session %s/%s stdout ended: %v", pod.ID, client.ID, err)
 			}
 			_ = session.Wait()
+			awaitLockout()
 			_ = ws.CloseNormal("")
 			return
 		case <-inDone:
@@ -845,12 +867,14 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 			_ = stdin.Close()
 			_ = session.Close()
 			_ = session.Wait()
+			awaitLockout()
 			_ = ws.CloseNormal("")
 			return
 		case <-sshCtx.Done():
 			_ = stdin.Close()
 			_ = session.Close()
 			_ = session.Wait()
+			awaitLockout()
 			_ = ws.CloseNormal("")
 			return
 		case <-keepalive.C:
@@ -860,6 +884,7 @@ func (s *Server) handleSSHPodConnect(w http.ResponseWriter, r *http.Request) {
 			_ = stdin.Close()
 			_ = session.Close()
 			_ = session.Wait()
+			awaitLockout()
 			return
 		}
 	}

@@ -1431,6 +1431,10 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)
 	}
 	updated.Locked = s.isPodLocked(updated)
+	if updated.Locked {
+		s.podSSH.ClosePod(updated.ID)
+		s.ClosePodPreviewTunnels(updated.ID)
+	}
 	if s.deps.Sandbox != nil {
 		_ = s.deps.Sandbox.ApplyPodLimits(r.Context(), updated)
 		if updated.Locked {
@@ -1492,6 +1496,7 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Vault != nil {
 		s.deps.Vault.LockPod(pod.ID)
 	}
+	s.podSSH.ClosePod(pod.ID)
 	s.ClosePodPreviewTunnels(pod.ID)
 	if s.deps.Sandbox != nil {
 		_ = s.deps.Sandbox.RemovePodResources(r.Context(), pod, true)
@@ -2685,6 +2690,8 @@ func (s *Server) handleDeleteBot(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Sandbox != nil {
 		if remaining, err := s.deps.Store.ListBotsByPod(r.Context(), bot.PodID); err == nil && len(remaining) == 0 {
 			if pod, perr := s.deps.Store.GetPod(r.Context(), bot.PodID); perr == nil {
+				s.podSSH.ClosePod(pod.ID)
+				s.ClosePodPreviewTunnels(pod.ID)
 				_ = s.deps.Sandbox.ResetPodVM(r.Context(), pod)
 				if s.deps.Hub != nil {
 					s.deps.Hub.Publish(model.SSEEvent{
@@ -3255,6 +3262,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			if pod.Encrypted && s.deps.Vault != nil {
 				s.deps.Vault.LockPod(pod.ID)
 			}
+			s.podSSH.ClosePod(pod.ID)
+			s.ClosePodPreviewTunnels(pod.ID)
 			_ = s.deps.Sandbox.RemovePodResources(bg, pod, true)
 			_ = s.deps.Store.DeletePod(bg, pod.ID)
 			s.removePodDiskDirs(pod.ID)
@@ -3293,6 +3302,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			if pod.Encrypted && s.deps.Vault != nil {
 				s.deps.Vault.LockPod(pod.ID)
 			}
+			s.podSSH.ClosePod(pod.ID)
+			s.ClosePodPreviewTunnels(pod.ID)
 			_ = s.deps.Sandbox.RemovePodResources(bg, pod, true)
 			_ = s.deps.Store.DeletePod(bg, pod.ID)
 			s.removePodDiskDirs(pod.ID)

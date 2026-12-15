@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
 const (
@@ -84,6 +86,7 @@ type previewEnv struct {
 	srv     *server.Server
 	st      *store.SQLiteStore
 	sb      *previewSandbox
+	vt      *vault.Vault
 	mode    string
 	userID  string
 	otherID string
@@ -116,7 +119,7 @@ func newPreviewEnv(t *testing.T, authMode string) *previewEnv {
 	if err != nil {
 		t.Fatalf("EnsureUser other: %v", err)
 	}
-	e := &previewEnv{t: t, st: st, sb: newPreviewSandbox(), mode: authMode, userID: u.ID, otherID: other.ID}
+	e := &previewEnv{t: t, st: st, sb: newPreviewSandbox(), vt: vault.New(), mode: authMode, userID: u.ID, otherID: other.ID}
 	cfg := config.Config{
 		AuthMode:       authMode,
 		DevUser:        previewTestUser,
@@ -145,6 +148,7 @@ func newPreviewEnv(t *testing.T, authMode string) *previewEnv {
 		Cfg:             cfg,
 		Store:           st,
 		Sandbox:         e.sb,
+		Vault:           e.vt,
 		AuthMiddleware:  mw,
 		UserFromContext: auth.UserFromContext,
 	})
@@ -169,6 +173,27 @@ func (e *previewEnv) newLogin(userID string) (*http.Cookie, string) {
 func (e *previewEnv) pod(slug, ownerID string) (model.Pod, string) {
 	e.t.Helper()
 	pod, err := e.st.CreatePod(context.Background(), model.Pod{Slug: slug, DisplayName: slug, OwnerUserID: ownerID})
+	if err != nil {
+		e.t.Fatalf("CreatePod %s: %v", slug, err)
+	}
+	key, err := e.st.EnsurePodPreviewKey(context.Background(), pod.ID)
+	if err != nil {
+		e.t.Fatalf("EnsurePodPreviewKey: %v", err)
+	}
+	return pod, key
+}
+
+// encryptedPod creates an encrypted Pod owned by ownerID with autoLockSeconds
+// and returns it with its preview key (starting locked in e.vt).
+func (e *previewEnv) encryptedPod(slug, ownerID string, autoLockSeconds int) (model.Pod, string) {
+	e.t.Helper()
+	pod, err := e.st.CreatePod(context.Background(), model.Pod{
+		Slug:            slug,
+		DisplayName:     slug,
+		OwnerUserID:     ownerID,
+		Encrypted:       true,
+		AutoLockSeconds: autoLockSeconds,
+	})
 	if err != nil {
 		e.t.Fatalf("CreatePod %s: %v", slug, err)
 	}
@@ -858,6 +883,197 @@ func TestClosePodPreviewTunnelsEndsThePreview(t *testing.T) {
 	if n := e.srv.PreviewSessionCount(); n != 1 {
 		t.Fatalf("%d preview sessions left, want 1 (pod beta's)", n)
 	}
+}
+
+// When an encrypted Pod auto-locks (or is deleted) without handleLockPod being
+// called, revalidate must close active preview tunnels and drop all sessions
+// and pending tickets for that Pod, while leaving unlocked Pods untouched.
+func TestPreviewRevalidateClosesTunnelsAndDropsSessionsOnPodLock(t *testing.T) {
+	e := newPreviewEnv(t, "")
+	pod, key := e.encryptedPod("alpha-enc", e.userID, 1)
+	other, otherKey := e.pod("beta-open", e.userID)
+	e.backend(pod, 3000, http.HandlerFunc(streamHandler))
+	e.backend(other, 3000, http.HandlerFunc(streamHandler))
+
+	dek := bytes.Repeat([]byte{0x42}, 32)
+	e.vt.UnlockPodWithDEK(pod, dek)
+
+	iframeSess := e.open(pod, 3000, "iframe")
+	tabSess := e.open(pod, 3000, "tab")
+	pendingTicket := e.mint(pod, 3000, "/", "iframe")
+	otherSess := e.open(other, 3000, "iframe")
+
+	body := openStream(t, e, previewHost(3000, key), iframeSess)
+	otherBody := openStream(t, e, previewHost(3000, otherKey), otherSess)
+
+	// Wait for the 1s Vault TTL to expire without calling handleLockPod.
+	time.Sleep(1100 * time.Millisecond)
+
+	e.srv.RevalidatePreviewSessions(context.Background())
+
+	wantStreamEnds(t, body, "revalidate after encrypted Pod TTL expiry")
+	wantStreamOpen(t, otherBody, "revalidate on sibling unlocked Pod")
+
+	if n := e.srv.PreviewSessionCount(); n != 1 {
+		t.Fatalf("%d preview sessions left after revalidate, want 1 (pod beta's)", n)
+	}
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(iframeSess)), http.StatusForbidden, "auth_required")
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(tabSess)), http.StatusForbidden, "auth_required")
+	wantPreviewError(t, e.enter(pendingTicket), http.StatusForbidden, "auth_required")
+
+	// Lazy expiry inside revalidate must not starve Vault.SweepExpired().
+	if swept := e.vt.SweepExpired(); len(swept) != 1 || swept[0] != pod.ID {
+		t.Fatalf("Vault.SweepExpired() after revalidate = %v, want [%s]", swept, pod.ID)
+	}
+
+	// Deleting a Pod directly in the store and revalidating also tears down its
+	// active stream and drops its session.
+	delPod, delKey := e.pod("gamma-del", e.userID)
+	e.backend(delPod, 3000, http.HandlerFunc(streamHandler))
+	delSess := e.open(delPod, 3000, "iframe")
+	delBody := openStream(t, e, previewHost(3000, delKey), delSess)
+	if err := e.st.DeletePod(context.Background(), delPod.ID); err != nil {
+		t.Fatalf("DeletePod: %v", err)
+	}
+	e.srv.RevalidatePreviewSessions(context.Background())
+	wantStreamEnds(t, delBody, "revalidate after Pod deletion")
+	if n := e.srv.PreviewSessionCount(); n != 1 {
+		t.Fatalf("%d preview sessions left after deleting gamma, want 1 (pod beta's)", n)
+	}
+}
+
+// When previewProxy.ServeHTTP encounters a locked encrypted Pod, it must close
+// active preview tunnels and revoke preview sessions for that Pod before
+// returning 423 pod_locked.
+func TestPreviewServeHTTPClosesTunnelsAndDropsSessionsWhenPodLocked(t *testing.T) {
+	e := newPreviewEnv(t, "")
+	pod, key := e.encryptedPod("alpha-enc", e.userID, 1)
+	other, otherKey := e.pod("beta-open", e.userID)
+	host := previewHost(3000, key)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/events", streamHandler)
+	mux.HandleFunc("/", echoHeaders)
+	e.backend(pod, 3000, mux)
+	e.backend(other, 3000, http.HandlerFunc(streamHandler))
+
+	dek := bytes.Repeat([]byte{0x99}, 32)
+	e.vt.UnlockPodWithDEK(pod, dek)
+
+	iframeSess := e.open(pod, 3000, "iframe")
+	tabSess := e.open(pod, 3000, "tab")
+	otherSess := e.open(other, 3000, "iframe")
+
+	body := openStream(t, e, host, iframeSess)
+	otherBody := openStream(t, e, previewHost(3000, otherKey), otherSess)
+
+	// Let the 1s auto-lock expire without invoking handleLockPod.
+	time.Sleep(1100 * time.Millisecond)
+
+	// First request with a previously valid session observes the lock, closes
+	// all open tunnels and drops sessions for the Pod, and answers 423 pod_locked.
+	rr := e.do(http.MethodGet, host, "/", withCookies(iframeSess))
+	wantPreviewError(t, rr, http.StatusLocked, "pod_locked")
+	wantStreamEnds(t, body, "ServeHTTP on locked Pod")
+	wantStreamOpen(t, otherBody, "ServeHTTP lock teardown on sibling Pod")
+
+	if n := e.srv.PreviewSessionCount(); n != 1 {
+		t.Fatalf("%d preview sessions left after locked ServeHTTP, want 1 (pod beta's)", n)
+	}
+	// Both sessions for the locked Pod were revoked: even after re-unlocking,
+	// old preview cookies cannot be reused without minting a fresh ticket.
+	e.vt.UnlockPodWithDEK(pod, dek)
+	wantPreviewError(t, e.do(http.MethodGet, host, "/", withCookies(iframeSess)), http.StatusForbidden, "auth_required")
+	wantPreviewError(t, e.do(http.MethodGet, host, "/", withCookies(tabSess)), http.StatusForbidden, "auth_required")
+
+	freshSess := e.open(pod, 3000, "iframe")
+	wantProxied(t, e.do(http.MethodGet, host, "/", withCookies(freshSess)))
+}
+
+func TestPreviewClosedOnTerminalLockoutUpdatePodAndLastBotDelete(t *testing.T) {
+	t.Run("terminal WebSocket auto-lockout tears down active preview", func(t *testing.T) {
+		e := newPreviewEnv(t, "")
+		pod, key := e.encryptedPod("term-lock", e.userID, 1)
+		e.backend(pod, 3000, http.HandlerFunc(streamHandler))
+		e.vt.UnlockPodWithDEK(pod, bytes.Repeat([]byte{0x77}, 32))
+
+		sess := e.open(pod, 3000, "iframe")
+		body := openStream(t, e, previewHost(3000, key), sess)
+
+		ts := httptest.NewServer(e.srv)
+		defer ts.Close()
+		conn, br := wsTestDial(t, ts.URL, "/api/pods/"+pod.ID+"/terminal/ws?mode=start")
+		_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
+		if m := wsReadText(t, br); m["type"] != "ready" {
+			t.Fatalf("expected terminal ready, got %+v", m)
+		}
+
+		// Wait for the 1s TTL + 2s terminal lockout ticker.
+		_ = conn.SetReadDeadline(time.Now().Add(6 * time.Second))
+		for {
+			op, payload, err := wsReadFrameRaw(br)
+			if err != nil {
+				t.Fatalf("read terminal frame awaiting lockout: %v", err)
+			}
+			if op == 0x1 {
+				var msg map[string]any
+				if json.Unmarshal(payload, &msg) == nil && msg["type"] == "locked" {
+					break
+				}
+			}
+		}
+		wsReadClose(t, br)
+
+		wantStreamEnds(t, body, "terminal WebSocket auto-lockout")
+		if n := e.srv.PreviewSessionCount(); n != 0 {
+			t.Fatalf("%d preview sessions left after terminal lockout, want 0", n)
+		}
+	})
+
+	t.Run("handleUpdatePod on locked encrypted Pod tears down active preview", func(t *testing.T) {
+		e := newPreviewEnv(t, "")
+		pod, key := e.encryptedPod("upd-lock", e.userID, 60)
+		e.backend(pod, 3000, http.HandlerFunc(streamHandler))
+		e.vt.UnlockPodWithDEK(pod, bytes.Repeat([]byte{0x88}, 32))
+
+		sess := e.open(pod, 3000, "iframe")
+		body := openStream(t, e, previewHost(3000, key), sess)
+
+		e.vt.LockPod(pod.ID)
+		rr := e.main(http.MethodPut, "/api/pods/"+pod.ID, `{"display_name":"Renamed"}`, nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("PUT /api/pods/%s = %d %q", pod.ID, rr.Code, rr.Body.String())
+		}
+		wantStreamEnds(t, body, "handleUpdatePod while locked")
+		if n := e.srv.PreviewSessionCount(); n != 0 {
+			t.Fatalf("%d preview sessions left after locked UpdatePod, want 0", n)
+		}
+	})
+
+	t.Run("deleting last bot puts Pod VM to sleep and tears down active preview", func(t *testing.T) {
+		e := newPreviewEnv(t, "")
+		pod, key := e.pod("sleep-pod", e.userID)
+		bot, err := e.st.CreateBot(context.Background(), model.Bot{PodID: pod.ID, Name: "solo", DisplayName: "Solo"})
+		if err != nil {
+			t.Fatalf("CreateBot: %v", err)
+		}
+		e.backend(pod, 3000, http.HandlerFunc(streamHandler))
+
+		sess := e.open(pod, 3000, "iframe")
+		body := openStream(t, e, previewHost(3000, key), sess)
+
+		if rr := e.main(http.MethodPost, "/api/bots/"+bot.ID+"/archive", `{"archived":true}`, nil); rr.Code != http.StatusOK {
+			t.Fatalf("POST /api/bots/%s/archive = %d %q", bot.ID, rr.Code, rr.Body.String())
+		}
+		rr := e.main(http.MethodDelete, "/api/bots/"+bot.ID, "", nil)
+		if rr.Code != http.StatusNoContent {
+			t.Fatalf("DELETE /api/bots/%s = %d %q", bot.ID, rr.Code, rr.Body.String())
+		}
+		wantStreamEnds(t, body, "deleting last bot")
+		if n := e.srv.PreviewSessionCount(); n != 0 {
+			t.Fatalf("%d preview sessions left after deleting last bot, want 0", n)
+		}
+	})
 }
 
 // In fido mode a preview lives exactly as long as the login it was opened

@@ -81,6 +81,7 @@ type unlockedPodEntry struct {
 type Vault struct {
 	mu             sync.Mutex
 	unlocked       map[string]*unlockedPodEntry
+	expired        map[string]struct{}
 	challenges     map[string]WebAuthnChallenge
 	pendingRegs    map[string]PendingRegistration
 	slotMigrations map[string]PendingSlotMigration
@@ -95,6 +96,7 @@ type Vault struct {
 func New() *Vault {
 	return &Vault{
 		unlocked:       map[string]*unlockedPodEntry{},
+		expired:        map[string]struct{}{},
 		challenges:     map[string]WebAuthnChallenge{},
 		pendingRegs:    map[string]PendingRegistration{},
 		slotMigrations: map[string]PendingSlotMigration{},
@@ -102,6 +104,15 @@ func New() *Vault {
 		failedAttempts: map[string][]time.Time{},
 		nowFn:          time.Now,
 	}
+}
+
+func (v *Vault) markExpiredLocked(podID string, e *unlockedPodEntry) {
+	ZeroBytes(e.dek)
+	delete(v.unlocked, podID)
+	if v.expired == nil {
+		v.expired = map[string]struct{}{}
+	}
+	v.expired[podID] = struct{}{}
 }
 
 func (v *Vault) now() time.Time { return v.nowFn() }
@@ -128,6 +139,7 @@ func (v *Vault) unlockPodWithDEKAndOrigin(pod model.Pod, dek []byte, method, cre
 	if prev, ok := v.unlocked[pod.ID]; ok {
 		ZeroBytes(prev.dek)
 	}
+	delete(v.expired, pod.ID)
 	v.unlocked[pod.ID] = &unlockedPodEntry{
 		dek:             cp,
 		unlockedAt:      now,
@@ -173,8 +185,7 @@ func (v *Vault) PodUnlockOrigin(podID string) (method string, credIDB64 string, 
 		return "", "", false
 	}
 	if entryExpired(e, now) {
-		ZeroBytes(e.dek)
-		delete(v.unlocked, podID)
+		v.markExpiredLocked(podID, e)
 		return "", "", false
 	}
 	return e.unlockMethod, e.unlockCredID, true
@@ -196,6 +207,7 @@ func (v *Vault) SetPodUnlockOrigin(podID, method, credIDB64 string) {
 func (v *Vault) LockPod(podID string) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	delete(v.expired, podID)
 	e, ok := v.unlocked[podID]
 	if !ok {
 		return false
@@ -213,8 +225,7 @@ func (v *Vault) TouchPod(podID string) {
 	now := v.now().UTC()
 	v.mu.Lock()
 	if e, ok := v.unlocked[podID]; ok && entryExpired(e, now) {
-		ZeroBytes(e.dek)
-		delete(v.unlocked, podID)
+		v.markExpiredLocked(podID, e)
 	}
 	v.mu.Unlock()
 }
@@ -243,8 +254,7 @@ func (v *Vault) ReupPodUnlock(pod model.Pod, minDuration time.Duration) (time.Ti
 		return time.Time{}, model.ErrPodLocked
 	}
 	if entryExpired(e, now) {
-		ZeroBytes(e.dek)
-		delete(v.unlocked, pod.ID)
+		v.markExpiredLocked(pod.ID, e)
 		return time.Time{}, model.ErrPodLocked
 	}
 	e.unlockedAt = now
@@ -271,8 +281,7 @@ func (v *Vault) GetPodDEK(podID string) ([]byte, bool) {
 		return nil, false
 	}
 	if entryExpired(e, now) {
-		ZeroBytes(e.dek)
-		delete(v.unlocked, podID)
+		v.markExpiredLocked(podID, e)
 		return nil, false
 	}
 	cp := make([]byte, len(e.dek))
@@ -292,8 +301,7 @@ func (v *Vault) PeekPodDEK(podID string) ([]byte, bool) {
 		return nil, false
 	}
 	if entryExpired(e, now) {
-		ZeroBytes(e.dek)
-		delete(v.unlocked, podID)
+		v.markExpiredLocked(podID, e)
 		return nil, false
 	}
 	cp := make([]byte, len(e.dek))
@@ -330,8 +338,7 @@ func (v *Vault) PodLockState(pod model.Pod) (bool, *time.Time) {
 		return true, nil
 	}
 	if entryExpired(e, now) {
-		ZeroBytes(e.dek)
-		delete(v.unlocked, pod.ID)
+		v.markExpiredLocked(pod.ID, e)
 		return true, nil
 	}
 	autoS := effectiveAutoLockS(e.autoLockSeconds)
@@ -344,16 +351,22 @@ func (v *Vault) PodLockState(pod model.Pod) (bool, *time.Time) {
 }
 
 // SweepExpired wipes any unlocked Pod keys and ephemeral step-up grants that
-// have exceeded their TTL and returns the list of newly locked Pod IDs.
+// have exceeded their TTL and returns the list of newly locked Pod IDs
+// (including any Pods lazily expired since the previous sweep).
 func (v *Vault) SweepExpired() []string {
 	now := v.now().UTC()
 	v.mu.Lock()
-	var lockedIDs []string
 	for podID, e := range v.unlocked {
 		if entryExpired(e, now) {
-			ZeroBytes(e.dek)
-			delete(v.unlocked, podID)
+			v.markExpiredLocked(podID, e)
+		}
+	}
+	var lockedIDs []string
+	if len(v.expired) > 0 {
+		lockedIDs = make([]string, 0, len(v.expired))
+		for podID := range v.expired {
 			lockedIDs = append(lockedIDs, podID)
+			delete(v.expired, podID)
 		}
 	}
 	for id, ch := range v.challenges {

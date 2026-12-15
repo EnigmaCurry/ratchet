@@ -284,16 +284,39 @@ func (p *previewProxy) authenticate(r *http.Request, pod model.Pod, port int) (p
 	return previewSession{}, false
 }
 
+func (p *previewProxy) podLockedOrMissing(ctx context.Context, podID string) bool {
+	if p.s == nil || p.s.deps.Store == nil {
+		return true
+	}
+	pod, err := p.s.deps.Store.GetPod(ctx, podID)
+	if err != nil {
+		return true
+	}
+	return p.s.isPodLocked(pod)
+}
+
 // revalidate re-checks every open session and ends the ones whose login has
-// gone: the session is dropped and every tunnel into its Pod is closed, so
-// WebSockets and streams end too. A Pod's tunnels are shared by all of its
-// sessions, so a session that is still valid simply reconnects.
+// gone or whose Pod has locked or been deleted: the session is dropped and
+// every tunnel into its Pod is closed, so WebSockets and streams end too. A
+// Pod's tunnels are shared by all of its sessions, so a session that is still
+// valid simply reconnects.
 func (p *previewProxy) revalidate(ctx context.Context) {
 	closePods := map[string]bool{}
+	lockedPods := map[string]bool{}
 	for hash, sess := range p.auth.snapshot() {
-		if !p.sessionValid(ctx, sess) {
+		locked, checked := lockedPods[sess.podID]
+		if !checked {
+			locked = p.podLockedOrMissing(ctx, sess.podID)
+			lockedPods[sess.podID] = locked
+		}
+		if locked || !p.sessionValid(ctx, sess) {
 			p.auth.drop(hash)
 			closePods[sess.podID] = true
+		}
+	}
+	for podID, locked := range lockedPods {
+		if locked {
+			p.auth.dropPod(podID)
 		}
 	}
 	for podID := range closePods {
@@ -363,6 +386,12 @@ func (p *previewProxy) serveEnter(w http.ResponseWriter, r *http.Request, pod mo
 	sess := previewSession{userID: ticket.userID, authSessionID: ticket.authSessionID, podID: ticket.podID, lastUsed: p.auth.now(), keepaliveUntil: p.auth.now().Add(previewKeepaliveTTL)}
 	if !p.sessionValid(r.Context(), sess) {
 		p.writeError(w, r, http.StatusForbidden, "auth_required", "Sign-in required", "Open this preview from Ratchet.", false)
+		return
+	}
+	if p.s.isPodLocked(pod) {
+		p.auth.dropPod(pod.ID)
+		p.tunnels.closePod(pod.ID)
+		p.writeError(w, r, http.StatusLocked, "pod_locked", "Pod is locked", "Unlock this Pod in Ratchet to preview it.", false)
 		return
 	}
 	raw, err := p.auth.createSession(ticket)
@@ -442,6 +471,7 @@ func (s *Server) handleCreatePodPreviewSession(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if s.isPodLocked(pod) {
+		s.ClosePodPreviewTunnels(pod.ID)
 		writeJSON(w, http.StatusLocked, map[string]any{"error": "Pod is locked", "code": "pod_locked"})
 		return
 	}
@@ -488,6 +518,11 @@ func (s *Server) handlePodPreviewKeepalive(w http.ResponseWriter, r *http.Reques
 	}
 	if s.preview == nil {
 		writeError(w, http.StatusNotFound, "preview is not enabled")
+		return
+	}
+	if s.isPodLocked(pod) {
+		s.ClosePodPreviewTunnels(pod.ID)
+		writeJSON(w, http.StatusLocked, map[string]any{"error": "Pod is locked", "code": "pod_locked"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sessions": s.preview.auth.keepalive(u.ID, pod.ID)})

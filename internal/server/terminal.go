@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -325,6 +324,10 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 	// Refuse a locked encrypted Pod cleanly up-front.
 	if pod.Encrypted && s.deps.Vault != nil {
 		if locked, _ := s.deps.Vault.PodLockState(pod); locked {
+			if s.podSSH != nil {
+				s.podSSH.ClosePod(pod.ID)
+			}
+			s.ClosePodPreviewTunnels(pod.ID)
 			_ = ws.WriteJSON(map[string]any{"type": "locked", "tmux_active": false})
 			_ = ws.CloseNormal("")
 			return
@@ -334,38 +337,12 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 	termCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	var lockoutFired atomic.Bool
-
 	// Strict lockout enforcer: poll the Vault every 2s while the WS is open.
+	var lockoutC <-chan time.Time
 	if pod.Encrypted && s.deps.Vault != nil {
-		go func() {
-			t := time.NewTicker(2 * time.Second)
-			defer t.Stop()
-			for {
-				select {
-				case <-termCtx.Done():
-					return
-				case <-t.C:
-					locked, _ := s.deps.Vault.PodLockState(pod)
-					if locked {
-						lockoutFired.Store(true)
-						_ = ws.WriteJSON(map[string]any{"type": "locked", "tmux_active": false})
-						cancel()
-						bg := context.Background()
-						if s.deps.Actor != nil && s.deps.Store != nil {
-							if bots, berr := s.deps.Store.ListBotsByPod(bg, pod.ID); berr == nil {
-								for _, b := range bots {
-									s.deps.Actor.StopBot(b.ID)
-								}
-							}
-						}
-						_ = tm.ResetPodVM(bg, pod)
-						s.publishPodVMStatus(bg, pod)
-						return
-					}
-				}
-			}
-		}()
+		lockoutTicker := time.NewTicker(2 * time.Second)
+		defer lockoutTicker.Stop()
+		lockoutC = lockoutTicker.C
 	}
 
 	ptyStdinR, ptyStdinW := io.Pipe()
@@ -453,6 +430,7 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 
 	var result terminalResult
 	gotResult := false
+	lockoutFired := false
 	for !gotResult {
 		select {
 		case result = <-termDone:
@@ -460,8 +438,31 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 		case <-readDone:
 			// Client disconnected: tear down the terminal session.
 			cancel()
+			_ = ptyStdinW.Close()
 			result = <-termDone
 			gotResult = true
+		case <-lockoutC:
+			if locked, _ := s.deps.Vault.PodLockState(pod); locked {
+				lockoutFired = true
+				cancel()
+				_ = ptyStdinW.Close()
+				bg := context.Background()
+				if s.podSSH != nil {
+					s.podSSH.ClosePod(pod.ID)
+				}
+				s.ClosePodPreviewTunnels(pod.ID)
+				if s.deps.Actor != nil && s.deps.Store != nil {
+					if bots, berr := s.deps.Store.ListBotsByPod(bg, pod.ID); berr == nil {
+						for _, b := range bots {
+							s.deps.Actor.StopBot(b.ID)
+						}
+					}
+				}
+				_ = tm.ResetPodVM(bg, pod)
+				result = <-termDone
+				s.publishPodVMStatus(bg, pod)
+				gotResult = true
+			}
 		case <-keepalive.C:
 			_ = ws.WritePing()
 		case <-resizeKeepalive.C:
@@ -474,12 +475,14 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 			}
 		case <-r.Context().Done():
 			cancel()
+			_ = ptyStdinW.Close()
 			result = <-termDone
 			gotResult = true
 		}
 	}
 
-	if lockoutFired.Load() {
+	if lockoutFired {
+		_ = ws.WriteJSON(map[string]any{"type": "locked", "tmux_active": false})
 		_ = ws.CloseNormal("")
 		return
 	}
@@ -489,6 +492,10 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 		_ = ws.WriteJSON(map[string]any{"type": "inactive", "tmux_active": false})
 		_ = ws.CloseNormal("")
 	case errors.Is(result.err, model.ErrPodLocked):
+		if s.podSSH != nil {
+			s.podSSH.ClosePod(pod.ID)
+		}
+		s.ClosePodPreviewTunnels(pod.ID)
 		_ = ws.WriteJSON(map[string]any{"type": "locked", "tmux_active": false})
 		_ = ws.CloseNormal("")
 	case result.err != nil && !result.stillActive:

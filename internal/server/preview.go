@@ -219,6 +219,8 @@ func (p *previewProxy) ServeHTTP(w http.ResponseWriter, r *http.Request, target 
 		return
 	}
 	if p.s.isPodLocked(pod) {
+		p.auth.dropPod(pod.ID)
+		p.tunnels.closePod(pod.ID)
 		p.writeError(w, r, http.StatusLocked, "pod_locked", "Pod is locked", "Unlock this Pod in Ratchet to preview it.", false)
 		return
 	}
@@ -313,6 +315,8 @@ func (p *previewProxy) dial(ctx context.Context, _, addr string) (net.Conn, erro
 		return nil, err
 	}
 	if p.s.isPodLocked(pod) {
+		p.auth.dropPod(pod.ID)
+		p.tunnels.closePod(pod.ID)
 		return nil, model.ErrPodLocked
 	}
 	gen, release, err := p.tunnels.reserve(pod.ID)

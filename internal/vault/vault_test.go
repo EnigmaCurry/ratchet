@@ -529,3 +529,156 @@ func TestPodUnlockOriginAndSetPodUnlockOrigin(t *testing.T) {
 		t.Fatal("expected DEK wiped after expiry")
 	}
 }
+
+func TestLazyExpiryStillSweptAndClearedByLockOrUnlock(t *testing.T) {
+	v := New()
+	cur := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	v.nowFn = func() time.Time { return cur }
+
+	vaultPriv, vaultPubB64, err := GenerateVaultKeypair()
+	if err != nil {
+		t.Fatalf("GenerateVaultKeypair: %v", err)
+	}
+	defer ZeroBytes(vaultPriv)
+	dek, _ := GenerateDEK()
+	sealed, err := SealPodDEKToPublicKey(vaultPubB64, "pod-lazy", dek)
+	if err != nil {
+		t.Fatalf("SealPodDEKToPublicKey: %v", err)
+	}
+	pod := model.Pod{
+		ID:              "pod-lazy",
+		Slug:            "lazy",
+		Encrypted:       true,
+		EncryptedDEK:    sealed,
+		AutoLockSeconds: 60,
+	}
+
+	// 1. Every lazy-expiry touchpoint (PodLockState, GetPodDEK, PeekPodDEK,
+	//    TouchPod, PodUnlockOrigin, ReupPodUnlock) must record the Pod for
+	//    SweepExpired() rather than starving StartAutoLocker's onLock callback.
+	lazyChecks := []struct {
+		name  string
+		touch func()
+	}{
+		{
+			name: "PodLockState",
+			touch: func() {
+				if locked, _ := v.PodLockState(pod); !locked {
+					t.Fatal("PodLockState: expected locked after TTL")
+				}
+			},
+		},
+		{
+			name: "GetPodDEK",
+			touch: func() {
+				if _, ok := v.GetPodDEK(pod.ID); ok {
+					t.Fatal("GetPodDEK: expected locked after TTL")
+				}
+			},
+		},
+		{
+			name: "PeekPodDEK",
+			touch: func() {
+				if _, ok := v.PeekPodDEK(pod.ID); ok {
+					t.Fatal("PeekPodDEK: expected locked after TTL")
+				}
+			},
+		},
+		{
+			name:  "TouchPod",
+			touch: func() { v.TouchPod(pod.ID) },
+		},
+		{
+			name: "PodUnlockOrigin",
+			touch: func() {
+				if _, _, unlocked := v.PodUnlockOrigin(pod.ID); unlocked {
+					t.Fatal("PodUnlockOrigin: expected locked after TTL")
+				}
+			},
+		},
+		{
+			name: "ReupPodUnlock",
+			touch: func() {
+				if _, rerr := v.ReupPodUnlock(pod, 0); rerr != model.ErrPodLocked {
+					t.Fatalf("ReupPodUnlock: expected ErrPodLocked, got %v", rerr)
+				}
+			},
+		},
+	}
+
+	for _, tc := range lazyChecks {
+		v.UnlockPodWithDEK(pod, dek)
+		cur = cur.Add(61 * time.Second)
+		tc.touch()
+		// Touch multiple times after expiry to verify SweepExpired deduplicates.
+		_, _ = v.PodLockState(pod)
+		_, _ = v.GetPodDEK(pod.ID)
+
+		swept := v.SweepExpired()
+		if len(swept) != 1 || swept[0] != pod.ID {
+			t.Fatalf("%s: SweepExpired = %v, want [%s]", tc.name, swept, pod.ID)
+		}
+		if again := v.SweepExpired(); len(again) != 0 {
+			t.Fatalf("%s: second SweepExpired = %v, want empty", tc.name, again)
+		}
+	}
+
+	// 2. Concurrent expiry of a lazily-expired pod and an untouched expired pod
+	//    returns both deduplicated in a single SweepExpired call.
+	pod2 := model.Pod{ID: "pod-untouched", Slug: "untouched", Encrypted: true, AutoLockSeconds: 60}
+	v.UnlockPodWithDEK(pod, dek)
+	v.UnlockPodWithDEK(pod2, dek)
+	cur = cur.Add(61 * time.Second)
+	_, _ = v.PodLockState(pod) // lazy-expires pod only
+	sweptBoth := v.SweepExpired()
+	if len(sweptBoth) != 2 {
+		t.Fatalf("SweepExpired both = %v, want 2 pods", sweptBoth)
+	}
+
+	// 3. Explicit LockPod clears pending lazy expiry (whether called before or
+	//    after a lazy-expiry check).
+	v.UnlockPodWithDEK(pod, dek)
+	if !v.LockPod(pod.ID) {
+		t.Fatal("expected LockPod true while unlocked")
+	}
+	cur = cur.Add(61 * time.Second)
+	if swept := v.SweepExpired(); len(swept) != 0 {
+		t.Fatalf("SweepExpired after explicit LockPod = %v, want empty", swept)
+	}
+
+	v.UnlockPodWithDEK(pod, dek)
+	cur = cur.Add(61 * time.Second)
+	_, _ = v.PodLockState(pod) // moves pod.ID to v.expired
+	if v.LockPod(pod.ID) {
+		t.Fatal("expected LockPod false after lazy expiry")
+	}
+	if swept := v.SweepExpired(); len(swept) != 0 {
+		t.Fatalf("SweepExpired after lazy expiry + explicit LockPod = %v, want empty", swept)
+	}
+
+	// 4. Re-unlocking (via UnlockPodWithDEK or UnlockPodWithVaultKey) after lazy
+	//    expiry clears pending v.expired so SweepExpired does not falsely sweep
+	//    a freshly re-unlocked Pod.
+	v.UnlockPodWithDEK(pod, dek)
+	cur = cur.Add(61 * time.Second)
+	_, _ = v.GetPodDEK(pod.ID) // moves pod.ID to v.expired
+	v.UnlockPodWithDEK(pod, dek)
+	if swept := v.SweepExpired(); len(swept) != 0 {
+		t.Fatalf("SweepExpired after UnlockPodWithDEK = %v, want empty", swept)
+	}
+	if locked, _ := v.PodLockState(pod); locked {
+		t.Fatal("expected Pod still unlocked after SweepExpired")
+	}
+
+	cur = cur.Add(61 * time.Second)
+	_, _ = v.PodLockState(pod) // moves pod.ID to v.expired again
+	if _, err := v.UnlockPodWithVaultKey(pod, vaultPriv); err != nil {
+		t.Fatalf("UnlockPodWithVaultKey: %v", err)
+	}
+	if swept := v.SweepExpired(); len(swept) != 0 {
+		t.Fatalf("SweepExpired after UnlockPodWithVaultKey = %v, want empty", swept)
+	}
+	if locked, _ := v.PodLockState(pod); locked {
+		t.Fatal("expected Pod still unlocked after VaultKey unlock + SweepExpired")
+	}
+}
