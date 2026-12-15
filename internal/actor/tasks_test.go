@@ -202,14 +202,18 @@ func TestTaskSystemPrefixFrozenSnapshotAndRosterExclusion(t *testing.T) {
 // start_task gating + tool dispatch.
 // ---------------------------------------------------------------------------
 
-func TestStartTaskGatedOffByDefault(t *testing.T) {
+func TestStartTaskGatedByFlag(t *testing.T) {
 	env, _ := newTestEnv(t)
 	pod := env.addPod("pod-1", "pod1")
 	parent := env.addBot("bot-parent", pod.ID, "parent")
 
+	// NewEngine defaults EnableStartTask to true for live servers.
+	if !env.engine.EnableStartTask {
+		t.Errorf("EnableStartTask should default to true")
+	}
 	defs := env.engine.toolDefinitions(pod, parent)
-	if hasTool(defs, "start_task") {
-		t.Errorf("start_task should be gated off by default")
+	if !hasTool(defs, "start_task") {
+		t.Errorf("start_task should be registered by default")
 	}
 	for _, name := range []string{"list_tasks", "read_task"} {
 		if !hasTool(defs, name) {
@@ -217,7 +221,19 @@ func TestStartTaskGatedOffByDefault(t *testing.T) {
 		}
 	}
 
-	// Enabling the flag registers it.
+	// Explicitly gating it off removes the tool while leaving list/read intact.
+	env.engine.EnableStartTask = false
+	defs = env.engine.toolDefinitions(pod, parent)
+	if hasTool(defs, "start_task") {
+		t.Errorf("start_task should be gated off when EnableStartTask = false")
+	}
+	for _, name := range []string{"list_tasks", "read_task"} {
+		if !hasTool(defs, name) {
+			t.Errorf("bot tool list missing %q", name)
+		}
+	}
+
+	// Re-enabling registers it again.
 	env.engine.EnableStartTask = true
 	defs = env.engine.toolDefinitions(pod, parent)
 	if !hasTool(defs, "start_task") {

@@ -48,9 +48,9 @@ type Engine struct {
 	started bool
 
 	// EnableStartTask gates the start_task LLM tool registration. It defaults to
-	// false so bots cannot spawn tasks before the task UI lands (Slice 5 #8);
-	// tests and Slice 5 enable it explicitly. The handler itself is always
-	// implemented.
+	// true (set in NewEngine) so live servers let bots delegate work to tasks;
+	// tests can still construct an Engine and flip it false to exercise the
+	// gated path. The handler itself is always implemented.
 	EnableStartTask bool
 
 	// liveMu guards the in-memory live turn state for every bot, keyed by botID.
@@ -75,11 +75,12 @@ type liveBotEntry struct {
 // NewEngine builds an Engine from its dependencies.
 func NewEngine(deps Deps) *Engine {
 	return &Engine{
-		deps:    deps,
-		running: make(map[string]bool),
-		cancels: make(map[string]context.CancelFunc),
-		baseCtx: context.Background(),
-		live:    make(map[string]*liveBotEntry),
+		deps:            deps,
+		running:         make(map[string]bool),
+		cancels:         make(map[string]context.CancelFunc),
+		baseCtx:         context.Background(),
+		live:            make(map[string]*liveBotEntry),
+		EnableStartTask: true,
 	}
 }
 
