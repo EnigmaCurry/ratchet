@@ -1012,7 +1012,7 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
 body.ws-resizing { cursor: col-resize; user-select: none; }
 body.ws-resizing.ws-resizing-row { cursor: row-resize; }
 
-/* Stable pane skeleton: top switcher + split body (files host + resizer + terminal host). */
+/* Stable workspace pane skeleton: top tool switcher + recursive singleton tile root + off-layout parking container. */
 .ws-top-switcher {
   flex: 0 0 auto;
   border-bottom: 1px solid var(--border);
@@ -1029,17 +1029,238 @@ body.ws-resizing.ws-resizing-row { cursor: row-resize; }
   width: 100%;
 }
 .ws-view-close { margin-left: auto; font-size: 14px; padding: 0 6px; }
-.ws-split-body {
-  flex: 1 1 auto;
+
+.ws-tile-root {
+  flex: 1 1 0%;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
-.ws-split-body[hidden] { display: none; }
-#workspace-pane.mode-split.split-horizontal .ws-split-body { flex-direction: column; }
-#workspace-pane.mode-split.split-vertical .ws-split-body { flex-direction: row; }
+.ws-tile-root[hidden],
+.ws-tool-park,
+.ws-tool-park[hidden] {
+  display: none !important;
+}
+
+.ws-tile-split {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.ws-tile-split.dir-horizontal { flex-direction: row; }
+.ws-tile-split.dir-vertical { flex-direction: column; }
+
+.ws-tile-branch {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ws-tile-resizer {
+  flex: 0 0 6px;
+  background: var(--bg-2);
+  position: relative;
+  z-index: 6;
+  transition: background 0.12s ease;
+  touch-action: none;
+}
+.ws-tile-resizer.dir-horizontal {
+  width: 6px;
+  cursor: col-resize;
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+}
+.ws-tile-resizer.dir-vertical {
+  height: 6px;
+  cursor: row-resize;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.ws-tile-resizer:hover,
+.ws-tile-resizer.is-dragging {
+  background: rgba(79, 156, 249, 0.42);
+}
+
+.ws-tile {
+  position: relative;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-1);
+  overflow: hidden;
+}
+.ws-tile.is-tile-dragging {
+  opacity: 0.72;
+}
+#workspace-pane.is-ws-multi-tile .ws-tile.is-focused::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 12;
+  box-shadow: inset 0 0 0 1.5px rgba(79, 156, 249, 0.52);
+}
+
+.ws-tile-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 28px;
+  padding: 2px 6px 2px 10px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-drag: element;
+}
+.ws-tile-head[draggable="true"] { cursor: grab; }
+.ws-tile-head[draggable="true"]:active { cursor: grabbing; }
+#workspace-pane.is-ws-multi-tile .ws-tile.is-focused > .ws-tile-head {
+  background: linear-gradient(90deg, rgba(79, 156, 249, 0.14) 0%, rgba(79, 156, 249, 0.04) 70%, var(--bg-1) 100%);
+  border-bottom-color: rgba(79, 156, 249, 0.36);
+}
+body.ws-narrow .ws-tile-head {
+  display: none;
+}
+
+.ws-tile-badge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.ws-tile-icon {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  font-family: var(--mono);
+  color: var(--text-dim);
+}
+.ws-tile-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#workspace-pane.is-ws-multi-tile .ws-tile.is-focused .ws-tile-title,
+.ws-tile.is-single .ws-tile-title {
+  color: var(--text);
+}
+.ws-tile-status-slot {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.ws-tile-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+}
+.ws-tile-close {
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+}
+.ws-tile-close:hover {
+  color: #fff;
+  background: rgba(248, 81, 73, 0.24);
+  border-color: rgba(248, 81, 73, 0.55);
+}
+
+.ws-tile-body {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Directional drag-and-drop split & swap preview overlay for workspace tiles */
+.ws-tile-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 45;
+  pointer-events: none;
+}
+.ws-tile-drop-overlay[hidden] {
+  display: none;
+}
+.ws-tile-drop-preview {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  border-radius: 10px;
+  border: 2px solid var(--accent);
+  background: rgba(79, 156, 249, 0.18);
+  box-shadow: inset 0 0 24px rgba(79, 156, 249, 0.18), 0 8px 24px rgba(0, 0, 0, 0.38);
+  backdrop-filter: blur(2px);
+  transition: top 0.08s ease, right 0.08s ease, bottom 0.08s ease, left 0.08s ease, width 0.08s ease, height 0.08s ease;
+}
+.ws-tile-drop-preview.zone-top {
+  top: 6px;
+  left: 6px;
+  right: 6px;
+  height: calc(50% - 9px);
+}
+.ws-tile-drop-preview.zone-bottom {
+  bottom: 6px;
+  left: 6px;
+  right: 6px;
+  height: calc(50% - 9px);
+}
+.ws-tile-drop-preview.zone-left {
+  top: 6px;
+  bottom: 6px;
+  left: 6px;
+  width: calc(50% - 9px);
+}
+.ws-tile-drop-preview.zone-right {
+  top: 6px;
+  bottom: 6px;
+  right: 6px;
+  width: calc(50% - 9px);
+}
+.ws-tile-drop-preview.zone-center {
+  inset: 6px;
+}
+.ws-tile-drop-label {
+  max-width: calc(100% - 12px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(11, 15, 23, 0.92);
+  border: 1px solid rgba(79, 156, 249, 0.58);
+  color: #eef5ff;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.15px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
 
 .ws-files-host {
   flex: 1 1 auto;
@@ -1050,31 +1271,6 @@ body.ws-resizing.ws-resizing-row { cursor: row-resize; }
   overflow: hidden;
 }
 .ws-files-host[hidden] { display: none; }
-
-.ws-split-resizer {
-  flex: 0 0 6px;
-  background: var(--bg-2);
-  position: relative;
-  z-index: 4;
-  transition: background 0.12s;
-}
-.ws-split-resizer[hidden] { display: none; }
-#workspace-pane.mode-split.split-horizontal .ws-split-resizer {
-  height: 6px;
-  width: 100%;
-  cursor: row-resize;
-  border-top: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-}
-#workspace-pane.mode-split.split-vertical .ws-split-resizer {
-  width: 6px;
-  height: 100%;
-  cursor: col-resize;
-  border-left: 1px solid var(--border);
-  border-right: 1px solid var(--border);
-}
-.ws-split-resizer:hover,
-.ws-split-resizer.is-dragging { background: rgba(79, 156, 249, 0.38); }
 
 .ws-terminal-host {
   flex: 1 1 auto;
@@ -1181,36 +1377,45 @@ body.ws-resizing.ws-resizing-row { cursor: row-resize; }
 .pod-preview-note { max-width: 38ch; font-size: 12.5px; line-height: 1.5; color: var(--text-dim); overflow-wrap: anywhere; }
 .pod-preview-note code { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
 .pod-preview-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
-/* While the pane is being resized the frame would swallow the pointer. */
-body.ws-resizing .pod-preview-frame { pointer-events: none; }
+/* While resizers or workspace tiles/pills are being dragged, prevent cross-origin preview iframes from swallowing pointer/drop events. */
+body.ws-resizing .pod-preview-frame,
+body.ws-tool-dragging .pod-preview-frame {
+  pointer-events: none;
+}
 
-/* Preview, Terminal & Split default widths (only when the user hasn't set a custom split). */
-body:not(.ws-narrow) #workspace-pane.mode-pod-preview:not(.has-custom-split),
-body:not(.ws-narrow) #workspace-pane.mode-terminal:not(.has-custom-split),
-body:not(.ws-narrow) #workspace-pane.mode-split.split-horizontal:not(.has-custom-split) {
+/* Desktop default #workspace-pane widths (only when user hasn't dragged #workspace-resizer). */
+body:not(.ws-narrow) #workspace-pane.has-file:not(.files-docked):not(.has-horizontal-split):not(.has-custom-split) {
+  flex: 0 0 clamp(340px, 28vw, 430px);
+  width: clamp(340px, 28vw, 430px);
+  max-width: calc(100% - 420px);
+}
+body:not(.ws-narrow) #workspace-pane.mode-pod-preview:not(.has-horizontal-split):not(.has-custom-split),
+body:not(.ws-narrow) #workspace-pane.mode-terminal:not(.has-horizontal-split):not(.has-custom-split),
+body:not(.ws-narrow) #workspace-pane.has-vertical-split:not(.has-horizontal-split):not(.has-custom-split) {
   flex: 0 0 clamp(420px, 34vw, 620px);
   width: clamp(420px, 34vw, 620px);
   max-width: calc(100% - 420px);
 }
-body:not(.ws-narrow) #workspace-pane[data-breakpoint="wide"].mode-split.split-horizontal.has-file:not(.has-custom-split) {
-  flex: 0 0 calc(232px + clamp(380px, 27vw, 520px));
-  width: calc(232px + clamp(380px, 27vw, 520px));
+body:not(.ws-narrow) #workspace-pane.files-docked.has-file:not(.has-horizontal-split):not(.has-custom-split) {
+  flex: 0 0 calc(232px + clamp(360px, 27vw, 520px));
+  width: calc(232px + clamp(360px, 27vw, 520px));
   max-width: calc(100% - 420px);
 }
-body:not(.ws-narrow) #workspace-pane.mode-split.split-vertical:not(.has-custom-split) {
+body:not(.ws-narrow) #workspace-pane.has-horizontal-split:not(.has-custom-split) {
   flex: 0 0 clamp(640px, 54vw, 1080px);
   width: clamp(640px, 54vw, 1080px);
   max-width: calc(100% - 420px);
 }
 
-/* Single-pane mode (body.ws-narrow): only one of Chat / Files is visible at 100% width. */
+/* Single-pane mode (body.ws-narrow): only one of Chat / Files / Terminal / Preview is visible at 100% width. */
 body.ws-narrow .main { flex: 1 1 100%; min-width: 0; }
 body.ws-narrow .workspace-pane { flex: 1 1 100%; width: 100%; min-width: 0; max-width: none; border-left: none; }
 body.ws-narrow .ws-resizer { display: none; }
 body.ws-narrow .ws-top-switcher { display: none; }
 
-/* Tree rail (always present) + optional inner resizer + File Viewer column. */
+/* Tree column (always present) + optional inner resizer + File Viewer column. */
 .ws-tree-rail,
+.ws-tree-col,
 .ws-viewer-col {
   display: flex;
   flex-direction: column;
@@ -1228,45 +1433,81 @@ body.ws-narrow .ws-top-switcher { display: none; }
   position: relative;
   z-index: 4;
   transition: background 0.12s;
+  touch-action: none;
 }
 .ws-tree-resizer:hover,
 .ws-tree-resizer.is-dragging { background: rgba(79, 156, 249, 0.38); }
 .ws-tree-resizer + .ws-viewer-col { border-left: none; }
 
-/* Responsive tree + viewer column sizing (breakpoint is set from JS). */
-#workspace-pane[data-breakpoint="wide"].has-file:not(.has-custom-split) { flex: 0 0 calc(232px + clamp(380px, 27vw, 520px)); width: calc(232px + clamp(380px, 27vw, 520px)); }
-#workspace-pane[data-breakpoint="wide"].has-file .ws-tree-rail { flex: 0 0 232px; width: 232px; min-width: 232px; max-width: calc(100% - 126px); }
-#workspace-pane[data-breakpoint="wide"].has-file .ws-viewer-col { flex: 1 1 0%; width: auto; min-width: 120px; }
+/* Explicit Files tree/viewer layout driven by #ws-files-host classes (Auto / Docked / Toggle + Collapse). */
+#ws-files-host:not(.has-file) .ws-tree-rail {
+  display: flex;
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+}
+#ws-files-host:not(.has-file) .ws-tree-collapse-btn,
+#ws-files-host.files-layout-toggle .ws-tree-collapse-btn,
+#ws-files-host.files-layout-docked .ws-tree-preview-btn {
+  display: none;
+}
 
-#workspace-pane[data-breakpoint="medium"].has-file:not(.has-custom-split) { flex: 0 0 clamp(340px, 28vw, 430px); width: clamp(340px, 28vw, 430px); }
-#workspace-pane[data-breakpoint="medium"].has-file .ws-tree-resizer { display: none; }
-#workspace-pane[data-breakpoint="medium"].has-file:not(.tree-visible) .ws-tree-rail { display: none; }
-#workspace-pane[data-breakpoint="medium"].has-file .ws-viewer-col { flex: 1 1 100%; width: 100%; min-width: 0; border-left: none; }
-#workspace-pane[data-breakpoint="medium"].has-file.tree-visible .ws-tree-rail { display: flex; flex: 1 1 100%; width: 100%; }
-#workspace-pane[data-breakpoint="medium"].has-file.tree-visible .ws-viewer-col { display: none; }
+/* Docked side-by-side layout (tree expanded + file open). */
+#ws-files-host.has-file.files-layout-docked.tree-visible .ws-tree-rail {
+  display: flex;
+  flex: 0 0 clamp(148px, 38%, 232px);
+  width: clamp(148px, 38%, 232px);
+  min-width: 136px;
+  max-width: calc(100% - 126px);
+}
+#ws-files-host.has-file.files-layout-docked.tree-visible .ws-tree-resizer {
+  display: block;
+}
+#ws-files-host.has-file.files-layout-docked.tree-visible .ws-viewer-col {
+  display: flex;
+  flex: 1 1 0%;
+  width: auto;
+  min-width: 120px;
+}
 
-/* Narrow desktop/tablet (>640px): files mode is full-width; file -> tree + viewer side by side. */
-#workspace-pane[data-breakpoint="narrow"].has-file .ws-tree-rail { flex: 0 0 232px; width: 232px; min-width: 232px; max-width: calc(100% - 126px); }
-#workspace-pane[data-breakpoint="narrow"].has-file .ws-viewer-col { flex: 1 1 0%; width: auto; min-width: 120px; }
-#workspace-pane[data-breakpoint="narrow"]:not(.has-file) .ws-tree-rail { flex: 1 1 100%; width: 100%; }
+/* Single-column Files states: Toggle mode OR Docked mode with tree manually collapsed. */
+#ws-files-host.has-file:not(.is-side-by-side) .ws-tree-resizer {
+  display: none;
+}
+#ws-files-host.has-file:not(.is-side-by-side).tree-visible .ws-tree-rail {
+  display: flex;
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+}
+#ws-files-host.has-file:not(.is-side-by-side).tree-visible .ws-viewer-col {
+  display: none;
+}
+#ws-files-host.has-file:not(.tree-visible) .ws-tree-rail {
+  display: none;
+}
+#ws-files-host.has-file:not(.tree-visible) .ws-viewer-col {
+  display: flex;
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
+  border-left: none;
+}
 
-/* Compact file viewer mode (medium screens, phones, or narrow split column). */
-#workspace-pane:not(.ws-files-compact) .ws-tree-toggle-btn,
-#workspace-pane:not(.ws-files-compact) .ws-tree-preview-btn { display: none; }
-#workspace-pane.ws-files-compact.has-file .ws-tree-resizer { display: none; }
-#workspace-pane.ws-files-compact.has-file:not(.tree-visible) .ws-tree-rail { display: none; }
-#workspace-pane.ws-files-compact.has-file .ws-viewer-col { flex: 1 1 100%; width: 100%; min-width: 0; border-left: none; }
-#workspace-pane.ws-files-compact.has-file.tree-visible .ws-tree-rail { display: flex; flex: 1 1 100%; width: 100%; min-width: 0; max-width: none; }
-#workspace-pane.ws-files-compact.has-file.tree-visible .ws-viewer-col { display: none; }
+/* Show viewer-header tree expand/toggle button & mode control ONLY when tree rail is hidden. */
+#ws-files-host.tree-visible .ws-viewer-col .ws-tree-mode-seg,
+#ws-files-host.tree-visible .ws-viewer-col .ws-tree-toggle-btn {
+  display: none;
+}
 
-/* Phone (<=640px): tree or viewer fill the pane one at a time. */
-#workspace-pane[data-breakpoint="phone"] .ws-tree-resizer { display: none; }
-#workspace-pane[data-breakpoint="phone"] .ws-tree-rail { flex: 1 1 100%; width: 100%; }
-#workspace-pane[data-breakpoint="phone"] .ws-viewer-col { flex: 1 1 100%; width: 100%; border-left: none; }
-#workspace-pane[data-breakpoint="phone"].has-file .ws-tree-rail { display: none; }
-#workspace-pane[data-breakpoint="phone"].has-file.tree-visible .ws-tree-rail { display: flex; }
-#workspace-pane[data-breakpoint="phone"].has-file:not(.tree-visible) .ws-viewer-col { display: flex; }
-#workspace-pane[data-breakpoint="phone"].has-file.tree-visible .ws-viewer-col { display: none; }
+/* Phone (<=640px) always overrides to single-column toggle; hide desktop layout mode selector. */
+#ws-files-host[data-breakpoint="phone"] .ws-tree-mode-seg,
+#workspace-pane[data-breakpoint="phone"] .ws-tree-mode-seg,
+#ws-files-host[data-breakpoint="phone"] .ws-tree-collapse-btn {
+  display: none;
+}
 
 .empty {
   display: flex;
@@ -4292,7 +4533,11 @@ body:not(.ws-narrow) .pane-switcher { display: none; }
   border-radius: 5px;
   cursor: pointer;
   white-space: nowrap;
+  user-select: none;
+  -webkit-user-drag: element;
 }
+.ws-view-pill-btn[draggable="true"]:active { cursor: grabbing; }
+.ws-view-pill-btn.is-ws-dragging { opacity: 0.65; }
 .ws-view-pill-btn:hover { color: var(--text); }
 .ws-view-pill-btn.active {
   background: var(--bg-3);
@@ -4300,39 +4545,8 @@ body:not(.ws-narrow) .pane-switcher { display: none; }
   box-shadow: inset 0 0 0 1px rgba(79, 156, 249, 0.28);
 }
 
-/* Split orientation toggle button (Horizontal stacked vs Vertical side-by-side). */
-.ws-orient-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: 1px solid var(--border-strong);
-  border-radius: 7px;
-  background: var(--bg-0);
-  color: var(--text-dim);
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 4px 9px;
-  cursor: pointer;
-  white-space: nowrap;
-  flex: 0 0 auto;
-  transition: color 0.12s, border-color 0.12s, background 0.12s;
-}
-.ws-orient-btn:hover:not(:disabled) {
-  color: var(--text);
-  border-color: var(--accent);
-  background: var(--bg-3);
-}
-.ws-orient-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-.ws-orient-icon {
-  flex: 0 0 auto;
-  color: var(--accent);
-}
-
 /* Zero-flicker safeguard: with the right sidebar open on wide/medium screens the
-   Files/Terminal pill lives only in #ws-top-switcher, never in the top bar. */
+   Files/Terminal/Preview pill lives only in #ws-top-switcher, never in the top bar. */
 body.ws-pane-open:not(.ws-narrow) .header .ws-view-pill,
 body.ws-pane-open:not(.ws-narrow) .thread-head .ws-view-pill { display: none; }
 
@@ -4705,10 +4919,40 @@ body.ws-narrow .ws-close-wide { display: none; }
 .ws-tree-actions-row {
   display: flex;
   align-items: center;
-  gap: 5px;
+  justify-content: space-between;
+  gap: 4px;
   flex-wrap: wrap;
 }
-.ws-tree-refresh-btn { margin-left: auto; }
+.ws-tree-icon-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+}
+.ws-icon-only-btn {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  line-height: 1;
+}
+.ws-tree-mode-seg {
+  flex: 0 0 auto;
+  padding: 1px;
+  gap: 1px;
+}
+.ws-tree-mode-seg .ws-seg-btn {
+  font-size: 10.5px;
+  padding: 2px 5px;
+}
+.ws-viewer-close-btn {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+}
 
 .ws-tree-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; }
 .ws-tree-row {

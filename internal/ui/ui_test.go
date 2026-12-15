@@ -105,8 +105,14 @@ func TestPodPreviewLockTeardownAndSplitMerge(t *testing.T) {
 	}
 
 	css := getAsset("/styles.css")
-	if !strings.Contains(css, ".ws-split-body[hidden] { display: none; }") {
-		t.Error("styles.css missing .ws-split-body[hidden] { display: none; }")
+	if !strings.Contains(css, ".ws-tool-park[hidden]") {
+		t.Error("styles.css missing .ws-tool-park[hidden] off-layout parking rule")
+	}
+	if !strings.Contains(css, "body.ws-tool-dragging .pod-preview-frame") || !strings.Contains(css, "body.ws-resizing .pod-preview-frame") {
+		t.Error("styles.css missing preview iframe pointer-events protection during resizer and tile drags")
+	}
+	if strings.Contains(css, ".ws-orient-btn") {
+		t.Error("styles.css still contains obsolete .ws-orient-btn rules")
 	}
 	overlayIdx := strings.Index(css, ".pod-preview-overlay {")
 	if overlayIdx < 0 {
@@ -118,17 +124,27 @@ func TestPodPreviewLockTeardownAndSplitMerge(t *testing.T) {
 	}
 
 	appJS := getAsset("/app.js")
-	// Verify syncWorkspacePane dispatches to syncPodPreviewPane BEFORE the
-	// !isWorkspaceFilesVisible() early return.
+	if strings.Contains(appJS, "toggle-workspace-split-orientation") {
+		t.Error("app.js still contains obsolete toggle-workspace-split-orientation control")
+	}
+	// Verify syncWorkspacePane dispatches to BOTH syncPodPreviewPane and
+	// syncTerminalPane BEFORE the !isWorkspaceFilesVisible() early return,
+	// without returning early after syncPodPreviewPane (so all 3 singleton tiles
+	// sync simultaneously when open together).
 	syncIdx := strings.Index(appJS, "function syncWorkspacePane()")
 	if syncIdx < 0 {
 		t.Fatal("app.js missing syncWorkspacePane")
 	}
 	syncSlice := appJS[syncIdx : syncIdx+600]
 	previewSyncPos := strings.Index(syncSlice, "syncPodPreviewPane(pod)")
+	termSyncPos := strings.Index(syncSlice, "syncTerminalPane(pod)")
 	filesGuardPos := strings.Index(syncSlice, "if (!isWorkspaceFilesVisible()) return;")
-	if previewSyncPos < 0 || filesGuardPos < 0 || previewSyncPos > filesGuardPos {
-		t.Fatalf("syncPodPreviewPane must run before !isWorkspaceFilesVisible() return in syncWorkspacePane:\n%s", syncSlice)
+	if previewSyncPos < 0 || termSyncPos < 0 || filesGuardPos < 0 || previewSyncPos > termSyncPos || termSyncPos > filesGuardPos {
+		t.Fatalf("syncPodPreviewPane and syncTerminalPane must both run before !isWorkspaceFilesVisible() return in syncWorkspacePane:\n%s", syncSlice)
+	}
+	betweenPreviewAndTerm := syncSlice[previewSyncPos:termSyncPos]
+	if strings.Contains(betweenPreviewAndTerm, "return;") {
+		t.Fatalf("syncWorkspacePane must not return early after syncPodPreviewPane (breaks multi-tool tiling):\n%s", betweenPreviewAndTerm)
 	}
 
 	nodeBin := findNodeBinary()
@@ -300,5 +316,136 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
 	cmd.Env = append(os.Environ(), "SECTION_9C="+section9c)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Section 9c VM test failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestWorkspaceSingletonTilingAndFilesLayout(t *testing.T) {
+	h := Handler()
+	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d", rec.Code)
+	}
+	appJS := rec.Body.String()
+
+	// Verify Files header Upload and Collapse controls are icon-only with title and aria-label.
+	for _, action := range []string{`data-action="ws-upload-pick"`, `data-action="ws-collapse-all"`, `data-action="ws-toggle-tree-collapse"`} {
+		idx := strings.Index(appJS, action)
+		if idx < 0 {
+			t.Fatalf("app.js missing %s button", action)
+		}
+		lineStart := strings.LastIndex(appJS[:idx], "<button")
+		lineEnd := strings.Index(appJS[idx:], "</button>")
+		if lineStart < 0 || lineEnd < 0 {
+			t.Fatalf("could not locate button element around %s", action)
+		}
+		btnHTML := appJS[lineStart : idx+lineEnd+len("</button>")]
+		if !strings.Contains(btnHTML, `title="`) || !strings.Contains(btnHTML, `aria-label="`) {
+			t.Errorf("button %s must have title and aria-label:\n%s", action, btnHTML)
+		}
+		if strings.Contains(btnHTML, "Upload</button>") || strings.Contains(btnHTML, "Collapse</button>") {
+			t.Errorf("button %s must be icon-only without visible text label:\n%s", action, btnHTML)
+		}
+	}
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for Section 1c VM execution test")
+	}
+
+	startMarker := "// 1c. Right Sidebar Singleton Tiling"
+	endMarker := "function computeChatTilingCollapsed()"
+	sIdx := strings.Index(appJS, startMarker)
+	eIdx := strings.Index(appJS, endMarker)
+	if sIdx < 0 || eIdx < 0 || eIdx <= sIdx {
+		t.Fatalf("could not slice Section 1c from app.js (sIdx=%d, eIdx=%d)", sIdx, eIdx)
+	}
+	section1c := appJS[sIdx:eIdx]
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const store = new Map();
+const pane = { hidden: false, clientWidth: 480 };
+const sandbox = {
+  WS_TILE_LAYOUT_KEY: "ratchet.wsTileLayout",
+  WS_TILE_RATIO_MIN: 0.15,
+  WS_TILE_RATIO_MAX: 0.85,
+  WS_TILE_WIDE_SPLIT_MIN_PX: 720,
+  wsTileNodeSeq: 0,
+  state: {
+    wsTileRoot: null,
+    wsLastFocusedTool: "files",
+    podPreviewEnabled: true,
+    workspaceSplitPx: null,
+  },
+  $: (sel) => (sel === "#workspace-pane" ? pane : null),
+  storageGet: (k) => (store.has(k) ? store.get(k) : null),
+  storageSet: (k, v) => { store.set(k, String(v)); },
+  storageRemove: (k) => { store.delete(k); },
+  applyWorkspaceLayout: () => {},
+  syncWorkspacePane: () => {},
+  syncResponsiveChatTiling: () => {},
+  selectedBot: () => null,
+  updateThreadHead: () => {},
+};
+
+vm.createContext(sandbox);
+vm.runInContext(process.env.SECTION_1C, sandbox);
+
+// 1. Singleton invariant & unknown tool rejection.
+const dirty = vm.runInContext('sanitizeWsTileTree({ type: "split", dir: "horizontal", ratio: 0.99, a: { type: "leaf", tool: "files" }, b: { type: "split", dir: "vertical", ratio: 0.02, a: { type: "leaf", tool: "files" }, b: { type: "leaf", tool: "bogus" } } })', sandbox);
+assert.equal(dirty.type, "leaf");
+assert.equal(dirty.tool, "files");
+
+// 2. Adaptive click auto-arrangement (narrow vs wide) & close collapsing parent split.
+pane.clientWidth = 480;
+vm.runInContext('openWsTool("files")', sandbox);
+assert.equal(sandbox.state.wsTileRoot.type, "leaf");
+vm.runInContext('openWsTool("terminal")', sandbox);
+assert.equal(sandbox.state.wsTileRoot.type, "split");
+assert.equal(sandbox.state.wsTileRoot.dir, "vertical");
+pane.clientWidth = 820;
+vm.runInContext('openWsTool("preview")', sandbox);
+assert.equal(vm.runInContext('collectWsTileLeaves(state.wsTileRoot).length', sandbox), 3);
+assert.equal(sandbox.state.wsTileRoot.b.dir, "horizontal");
+
+// 3. Center drop swaps two open singleton tools; center drop of unopened tool splits adaptively without closing target.
+const swapped = vm.runInContext('applyWsTileDrop(state.wsTileRoot, "files", "center", "preview")', sandbox);
+assert.equal(swapped.changed, true);
+assert.equal(swapped.action, "swap");
+assert.deepEqual([...vm.runInContext('collectWsTileLeaves(' + JSON.stringify(swapped.root) + ').map(l => l.tool)', sandbox)], ["preview", "terminal", "files"]);
+
+vm.runInContext('closeWsTool("preview")', sandbox);
+assert.equal(vm.runInContext('collectWsTileLeaves(state.wsTileRoot).length', sandbox), 2);
+const pillDrop = vm.runInContext('applyWsTileDrop(state.wsTileRoot, "files", "center", "preview")', sandbox);
+assert.equal(pillDrop.changed, true);
+assert.equal(pillDrop.action, "split");
+assert.equal(vm.runInContext('collectWsTileLeaves(' + JSON.stringify(pillDrop.root) + ').length', sandbox), 3);
+
+// 4. Preview gating when podPreviewEnabled is false collapses cleanly without corrupting single-preview saved tree.
+sandbox.state.wsTileRoot = { type: "leaf", id: "p1", tool: "preview" };
+sandbox.state.podPreviewEnabled = false;
+assert.equal(vm.runInContext("effectiveWsTileTree()", sandbox), null);
+assert.equal(vm.runInContext('openWsTool("preview").changed', sandbox), false);
+
+// 5. Legacy localStorage migration ("split" + "vertical" -> horizontal a=files,b=terminal).
+store.clear();
+store.set("ratchet.workspaceView", "split");
+store.set("ratchet.workspaceSplitOrientation", "vertical");
+store.set("ratchet.workspaceSplitRatio", "0.35");
+vm.runInContext("hydrateWsTileLayout()", sandbox);
+assert.equal(sandbox.state.wsTileRoot.type, "split");
+assert.equal(sandbox.state.wsTileRoot.dir, "horizontal");
+assert.equal(sandbox.state.wsTileRoot.ratio, 0.35);
+assert.equal(sandbox.state.wsTileRoot.a.tool, "files");
+assert.equal(sandbox.state.wsTileRoot.b.tool, "terminal");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "SECTION_1C="+section1c)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Section 1c VM test failed: %v\n%s", err, string(out))
 	}
 }

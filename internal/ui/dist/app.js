@@ -93,25 +93,13 @@ const MIN_SIDE_BY_SIDE_SHELL_PX = 1100;
 // side-by-side with the tree rail; below it the viewer shows alone with a tree
 // toggle, so Chat is never squashed.
 const WIDE_WORKSPACE_SHELL_PX = 1460;
-// Simultaneous Files + Terminal split thresholds:
-// - Horizontal split (stacked: Files on top, Terminal on bottom) fits whenever
-//   Chat + Workspace sit side-by-side (>= 1100px shell) AND the viewport is
-//   tall enough (>= 560px) for both panes to show comfortable rows.
-// - Vertical split (side-by-side: Chat + Files + Terminal across 3 columns)
-//   requires wider horizontal room (>= 1360px shell) and >= 340px height.
-const MIN_SPLIT_HORIZONTAL_SHELL_PX = 1100;
-const MIN_SPLIT_HORIZONTAL_HEIGHT_PX = 560;
-const MIN_SPLIT_VERTICAL_SHELL_PX = 1360;
-const MIN_SPLIT_VERTICAL_HEIGHT_PX = 340;
-const WS_SPLIT_RESIZER_PX = 6;
-const WS_SPLIT_MIN_PANE_HEIGHT_PX = 140;
-const WS_SPLIT_MIN_FILES_WIDTH_PX = 240;
-const WS_SPLIT_MIN_TERM_WIDTH_PX = 280;
 const WS_FILES_SIDE_BY_SIDE_MIN_PX = 540;
-// File tree rail sizing when side-by-side with the preview column: initial
-// width is treated as the minimum, and widening the tree always preserves at
-// least a reachable sliver of the preview pane on the right.
-const WS_TREE_MIN_PX = 232;
+// File tree rail sizing when docked side-by-side with the file viewer column:
+// default width is 232px, draggable down to WS_TREE_MIN_PX (or WS_TREE_NARROW_MIN_PX
+// when docked inside a narrow tile) while preserving >= 120px of viewer on the right.
+const WS_TREE_DEFAULT_PX = 232;
+const WS_TREE_MIN_PX = 160;
+const WS_TREE_NARROW_MIN_PX = 136;
 const WS_PREVIEW_MIN_SLIVER_PX = 120;
 const WS_TREE_RESIZER_PX = 6;
 let lastWorkspaceBreakpoint = null;
@@ -133,38 +121,7 @@ function isNarrowWorkspace() {
   return workspaceShellWidth() < MIN_SIDE_BY_SIDE_SHELL_PX;
 }
 
-function canSplitWorkspaceHorizontal() {
-  if (isNarrowWorkspace()) return false;
-  return (
-    workspaceShellWidth() >= MIN_SPLIT_HORIZONTAL_SHELL_PX &&
-    workspaceViewportHeight() >= MIN_SPLIT_HORIZONTAL_HEIGHT_PX
-  );
-}
-
-function canSplitWorkspaceVertical() {
-  if (isNarrowWorkspace()) return false;
-  return (
-    workspaceShellWidth() >= MIN_SPLIT_VERTICAL_SHELL_PX &&
-    workspaceViewportHeight() >= MIN_SPLIT_VERTICAL_HEIGHT_PX
-  );
-}
-
-function canSplitWorkspace() {
-  return canSplitWorkspaceHorizontal() || canSplitWorkspaceVertical();
-}
-
-function canFlipSplitOrientation() {
-  return canSplitWorkspaceHorizontal() && canSplitWorkspaceVertical();
-}
-
-function effectiveSplitOrientation() {
-  if (state.workspaceSplitOrientation === "vertical") {
-    return canSplitWorkspaceVertical() ? "vertical" : "horizontal";
-  }
-  return canSplitWorkspaceHorizontal() ? "horizontal" : "vertical";
-}
-
-// Breakpoint buckets used to lay out the tree rail + file viewer columns.
+// Breakpoint buckets used for responsive shell/pane layout.
 function workspaceBreakpoint() {
   const w = window.innerWidth || document.documentElement.clientWidth || 0;
   if (w <= 640) return "phone";
@@ -176,9 +133,7 @@ function workspaceBreakpoint() {
 function workspaceResponsiveLayoutKey() {
   return [
     workspaceBreakpoint(),
-    canSplitWorkspace() ? 1 : 0,
-    canSplitWorkspaceHorizontal() ? 1 : 0,
-    canSplitWorkspaceVertical() ? 1 : 0,
+    isNarrowWorkspace() ? 1 : 0,
   ].join("|");
 }
 
@@ -187,6 +142,7 @@ function syncResponsiveWorkspaceMode() {
   const layoutKey = workspaceResponsiveLayoutKey();
   if (lastWorkspaceLayoutKey === layoutKey) {
     applyWorkspaceSplit();
+    syncFilesLayoutClasses();
     syncResponsiveChatTiling();
     requestAnimationFrame(fitActiveTerminal);
     return;
@@ -219,6 +175,19 @@ const MIN_CHAT_TILING_VIEWPORT_PX = 720;
 const MIN_CHAT_TILING_MAIN_PX = 640;
 const TILE_BOT_DRAG_MIME = "application/x-ratchet-tile-bot";
 let tileNodeSeq = 0;
+
+// Right sidebar singleton tiling (Files, Terminal, Preview) & Files tree layout constants.
+const WS_TILE_LAYOUT_KEY = "ratchet.wsTileLayout";
+const WS_TILE_RATIO_MIN = 0.15;
+const WS_TILE_RATIO_MAX = 0.85;
+const WS_TILE_RESIZER_PX = 6;
+const WS_TILE_WIDE_SPLIT_MIN_PX = 720;
+const WS_TOOL_DRAG_MIME = "application/x-ratchet-ws-tool";
+const WS_VALID_TOOLS = ["files", "terminal", "preview"];
+const FILES_TREE_MODE_KEY = "ratchet.filesTreeMode";
+const FILES_TREE_COLLAPSED_KEY = "ratchet.filesTreeCollapsed";
+const FILES_TREE_WIDTH_KEY = "ratchet.filesTreeWidth";
+let wsTileNodeSeq = 0;
 
 const state = {
   me: null,
@@ -259,15 +228,16 @@ const state = {
   stepUpToken: "", // ephemeral 5-minute Vault step-up token for backup key edits
   stepUpExpiresAt: 0,
   oneTimeRecoveryKey: "", // shown once in Security modal after Vault init / key rotation
-  workspaceView: "files", // "hidden" | "files" | "terminal" | "split" | "preview" (wide/medium screens)
-  workspacePrimaryPane: "files", // "files" | "terminal" fallback when "split" is constrained to 1 pane
-  workspaceSplitOrientation: "horizontal", // "horizontal" (stacked) | "vertical" (side-by-side)
-  workspaceSplitRatio: null, // custom Files fraction (0.15..0.85) inside #ws-split-body (null = 0.5)
+  wsTileRoot: null, // singleton binary split tree: null (hidden) | Leaf {type:"leaf",id,tool} | Split {type:"split",id,dir:"horizontal"|"vertical",ratio,a,b}
+  wsLastFocusedTool: "files", // "files" | "terminal" | "preview"
+  filesTreeMode: "auto", // "auto" | "docked" | "toggle" (persisted in ratchet.filesTreeMode)
+  filesTreeCollapsed: false, // true when docked tree rail is manually collapsed (persisted in ratchet.filesTreeCollapsed)
+  filesTreeWidth: null, // custom pixel width of .ws-tree-col in docked mode (persisted in ratchet.filesTreeWidth)
   mobileActivePane: "chat", // "chat" | "files" | "terminal" | "preview" on narrow windows/phones
   podPreviewEnabled: false, // from /api/me.preview_enabled: the server has a preview domain
   unreadShownFile: false, // badge dot on the narrow Files tab when show_file fires off-screen
   workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
-  workspaceTreePx: null, // custom pixel width of .ws-tree-rail (>= WS_TREE_MIN_PX; null = default)
+  workspaceTreePx: null, // mirror of filesTreeWidth for compatibility
   workspaceByPod: new Map(), // podId -> workspace pane state
   terminalsByPod: new Map(), // podId -> live terminal controller (xterm + WS)
   lastReadSeqByBot: new Map(), // botId -> seq last read/acknowledged by this browser
@@ -400,42 +370,6 @@ function persistSelectedBot() {
   else storageRemove("ratchet.selectedBotId");
 }
 
-// /workspace side panel view preference (backwards-compatible with the old
-// "ratchet.filesPaneOpen" boolean flag).
-function workspaceViewInitial() {
-  const v = storageGet("ratchet.workspaceView");
-  if (v === "hidden" || v === "files" || v === "terminal" || v === "split" || v === "preview") return v;
-  if (storageGet("ratchet.filesPaneOpen") === "0") return "hidden";
-  return "files";
-}
-function persistWorkspaceView() {
-  storageSet("ratchet.workspaceView", state.workspaceView);
-}
-
-function workspacePrimaryPaneInitial(initialView) {
-  const v = storageGet("ratchet.workspacePrimaryPane");
-  if (v === "files" || v === "terminal") return v;
-  return initialView === "terminal" ? "terminal" : "files";
-}
-function persistWorkspacePrimaryPane() {
-  storageSet("ratchet.workspacePrimaryPane", state.workspacePrimaryPane);
-}
-
-function workspaceSplitOrientationInitial() {
-  const v = storageGet("ratchet.workspaceSplitOrientation");
-  return v === "vertical" ? "vertical" : "horizontal";
-}
-function persistWorkspaceSplitOrientation() {
-  storageSet("ratchet.workspaceSplitOrientation", state.workspaceSplitOrientation);
-}
-
-function workspaceSplitRatioInitial() {
-  const v = storageGet("ratchet.workspaceSplitRatio");
-  if (v === null || v === "") return null;
-  const n = parseFloat(v);
-  return Number.isFinite(n) && n >= 0.1 && n <= 0.9 ? Math.min(0.85, Math.max(0.15, n)) : null;
-}
-
 // Custom splitter width (integer pixels, or null when the user hasn't set one).
 function workspaceSplitPxInitial() {
   const v = storageGet("ratchet.workspaceSplitPx");
@@ -444,11 +378,22 @@ function workspaceSplitPxInitial() {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function workspaceTreePxInitial() {
-  const v = storageGet("ratchet.workspaceTreePx");
+function filesTreeModeInitial() {
+  const v = storageGet(FILES_TREE_MODE_KEY);
+  return v === "docked" || v === "toggle" ? v : "auto";
+}
+
+function filesTreeCollapsedInitial() {
+  const v = storageGet(FILES_TREE_COLLAPSED_KEY);
+  return v === "1" || v === "true";
+}
+
+function filesTreeWidthInitial() {
+  let v = storageGet(FILES_TREE_WIDTH_KEY);
+  if (v === null || v === "") v = storageGet("ratchet.workspaceTreePx");
   if (v === null || v === "") return null;
   const n = parseInt(v, 10);
-  return Number.isFinite(n) && n >= WS_TREE_MIN_PX ? n : null;
+  return Number.isFinite(n) && n >= WS_TREE_NARROW_MIN_PX ? n : null;
 }
 
 // Restore persisted UI state on startup.
@@ -819,6 +764,463 @@ function hydrateTileLayout() {
 }
 
 hydrateTileLayout();
+
+// ---------------------------------------------------------------------------
+// 1c. Right Sidebar Singleton Tiling (Files, Terminal, Preview)
+// ---------------------------------------------------------------------------
+// Tree node contract (strict singleton binary split tree, max 3 leaves):
+//   Tools: "files" | "terminal" | "preview" ("preview" gated on state.podPreviewEnabled)
+//   Leaf:  { type: "leaf", id: string, tool: "files" | "terminal" | "preview" }
+//   Split: { type: "split", id: string, dir: "horizontal" | "vertical", ratio: number, a: WsTileNode, b: WsTileNode }
+//          (`horizontal` = `a` left / `b` right; `vertical` = `a` top / `b` bottom; `ratio` in [0.15, 0.85])
+//   Empty: null (hides #workspace-pane)
+
+function isValidWsTool(tool) {
+  return tool === "files" || tool === "terminal" || tool === "preview";
+}
+
+function isAllowedWsTool(tool, allowPreview = state.podPreviewEnabled) {
+  if (tool === "files" || tool === "terminal") return true;
+  if (tool === "preview") return Boolean(allowPreview);
+  return false;
+}
+
+function wsToolMeta(tool) {
+  if (tool === "terminal") return { icon: ">_", label: "Terminal", htmlLabel: "&gt;_ Terminal" };
+  if (tool === "preview") return { icon: "🌐", label: "Preview", htmlLabel: "🌐 Preview" };
+  return { icon: "📁", label: "Files", htmlLabel: "📁 Files" };
+}
+
+function clampWsTileRatio(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0.5;
+  return Math.min(WS_TILE_RATIO_MAX, Math.max(WS_TILE_RATIO_MIN, n));
+}
+
+function nextWsTileNodeId(prefix = "ws-tile") {
+  wsTileNodeSeq += 1;
+  return `${prefix}-${wsTileNodeSeq}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function createWsTileLeaf(tool, id = "") {
+  if (!isValidWsTool(tool)) return null;
+  return {
+    type: "leaf",
+    id: String(id || nextWsTileNodeId("ws-leaf")),
+    tool,
+  };
+}
+
+function collectWsTileLeaves(node, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (node.type === "leaf") {
+    out.push(node);
+    return out;
+  }
+  if (node.type === "split") {
+    collectWsTileLeaves(node.a, out);
+    collectWsTileLeaves(node.b, out);
+  }
+  return out;
+}
+
+function findWsTileLeafById(node, tileId) {
+  if (!node || !tileId) return null;
+  if (node.type === "leaf") return node.id === tileId ? node : null;
+  if (node.type === "split") {
+    return findWsTileLeafById(node.a, tileId) || findWsTileLeafById(node.b, tileId);
+  }
+  return null;
+}
+
+function findWsTileLeafByTool(node, tool) {
+  if (!node || !isValidWsTool(tool)) return null;
+  if (node.type === "leaf") return node.tool === tool ? node : null;
+  if (node.type === "split") {
+    return findWsTileLeafByTool(node.a, tool) || findWsTileLeafByTool(node.b, tool);
+  }
+  return null;
+}
+
+function hasHorizontalWsSplit(node) {
+  if (!node || typeof node !== "object") return false;
+  if (node.type === "split") {
+    if (node.dir === "horizontal") return true;
+    return hasHorizontalWsSplit(node.a) || hasHorizontalWsSplit(node.b);
+  }
+  return false;
+}
+
+function replaceWsTileNodeById(node, targetId, replacement) {
+  if (!node) return null;
+  if (node.id === targetId) return replacement;
+  if (node.type !== "split") return node;
+  const nextA = replaceWsTileNodeById(node.a, targetId, replacement);
+  const nextB = replaceWsTileNodeById(node.b, targetId, replacement);
+  if (nextA === node.a && nextB === node.b) return node;
+  return { ...node, a: nextA, b: nextB };
+}
+
+function removeWsTileLeafById(node, tileId) {
+  if (!node) return null;
+  if (node.type === "leaf") return node.id === tileId ? null : node;
+  if (node.type !== "split") return null;
+  const nextA = removeWsTileLeafById(node.a, tileId);
+  const nextB = removeWsTileLeafById(node.b, tileId);
+  if (!nextA && !nextB) return null;
+  if (!nextA) return nextB;
+  if (!nextB) return nextA;
+  if (nextA === node.a && nextB === node.b) return node;
+  return { ...node, a: nextA, b: nextB };
+}
+
+function swapWsTileLeaves(node, leafA, leafB) {
+  if (!node || !leafA || !leafB) return node;
+  if (node.type === "leaf") {
+    if (node.id === leafA.id) return leafB;
+    if (node.id === leafB.id) return leafA;
+    return node;
+  }
+  if (node.type === "split") {
+    const nextA = swapWsTileLeaves(node.a, leafA, leafB);
+    const nextB = swapWsTileLeaves(node.b, leafA, leafB);
+    if (nextA === node.a && nextB === node.b) return node;
+    return { ...node, a: nextA, b: nextB };
+  }
+  return node;
+}
+
+function setWsTileSplitRatio(node, splitId, ratio) {
+  if (!node) return null;
+  const clamped = clampWsTileRatio(ratio);
+  if (node.type === "split") {
+    if (node.id === splitId) return { ...node, ratio: clamped };
+    const nextA = setWsTileSplitRatio(node.a, splitId, clamped);
+    const nextB = setWsTileSplitRatio(node.b, splitId, clamped);
+    if (nextA === node.a && nextB === node.b) return node;
+    return { ...node, a: nextA, b: nextB };
+  }
+  return node;
+}
+
+// Validates and normalizes any workspace tile tree, rejecting unknown tools,
+// pruning duplicate singleton tools, optionally omitting "preview" when
+// allowPreview is false, and collapsing single-child splits cleanly.
+function sanitizeWsTileTree(rawNode, opts = {}) {
+  if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) return null;
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : true;
+  const seenNodeIds = opts.seenNodeIds || new Set();
+  const seenTools = opts.seenTools || new Set();
+  if (rawNode.type === "leaf") {
+    const tool = typeof rawNode.tool === "string" ? rawNode.tool.trim() : "";
+    if (!isAllowedWsTool(tool, allowPreview)) return null;
+    if (seenTools.has(tool)) return null;
+    seenTools.add(tool);
+    let id = typeof rawNode.id === "string" ? rawNode.id.trim() : "";
+    if (!id || seenNodeIds.has(id)) id = nextWsTileNodeId("ws-leaf");
+    seenNodeIds.add(id);
+    return { type: "leaf", id, tool };
+  }
+  if (rawNode.type === "split") {
+    let id = typeof rawNode.id === "string" ? rawNode.id.trim() : "";
+    if (!id || seenNodeIds.has(id)) id = nextWsTileNodeId("ws-split");
+    seenNodeIds.add(id);
+    const dir = rawNode.dir === "horizontal" ? "horizontal" : "vertical";
+    const ratio = clampWsTileRatio(rawNode.ratio);
+    const a = sanitizeWsTileTree(rawNode.a, { allowPreview, seenNodeIds, seenTools });
+    const b = sanitizeWsTileTree(rawNode.b, { allowPreview, seenNodeIds, seenTools });
+    if (!a && !b) return null;
+    if (!a) return b;
+    if (!b) return a;
+    if (
+      a === rawNode.a &&
+      b === rawNode.b &&
+      id === rawNode.id &&
+      dir === rawNode.dir &&
+      ratio === rawNode.ratio
+    ) {
+      return rawNode;
+    }
+    return { type: "split", id, dir, ratio, a, b };
+  }
+  return null;
+}
+
+function effectiveWsTileTree(root = state.wsTileRoot, allowPreview = state.podPreviewEnabled) {
+  return sanitizeWsTileTree(root, { allowPreview: Boolean(allowPreview) });
+}
+
+function isWorkspaceWideForAdaptiveSplit(opts = {}) {
+  if (typeof opts.paneWidth === "number") {
+    return opts.paneWidth >= WS_TILE_WIDE_SPLIT_MIN_PX;
+  }
+  const pane = $("#workspace-pane");
+  if (pane && !pane.hidden && pane.clientWidth > 0) {
+    return pane.clientWidth >= WS_TILE_WIDE_SPLIT_MIN_PX;
+  }
+  if (state.workspaceSplitPx !== null) {
+    return state.workspaceSplitPx >= WS_TILE_WIDE_SPLIT_MIN_PX;
+  }
+  return false;
+}
+
+function insertWsToolAdaptively(root, tool, opts = {}) {
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  const cur = sanitizeWsTileTree(root, { allowPreview });
+  if (!isAllowedWsTool(tool, allowPreview)) return cur;
+  if (findWsTileLeafByTool(cur, tool)) return cur;
+  const newLeaf = createWsTileLeaf(tool);
+  if (!cur) return newLeaf;
+  const isWide = isWorkspaceWideForAdaptiveSplit(opts);
+  if (cur.type === "leaf") {
+    const dir = isWide ? "horizontal" : "vertical";
+    return sanitizeWsTileTree(
+      {
+        type: "split",
+        id: nextWsTileNodeId("ws-split"),
+        dir,
+        ratio: 0.5,
+        a: cur,
+        b: newLeaf,
+      },
+      { allowPreview }
+    );
+  }
+  // 2 -> 3 tiles: split the larger/last leaf orthogonally when wide, or stack vertically when narrow.
+  const pickA = cur.a && cur.a.type === "leaf" && cur.ratio > 0.5;
+  const targetBranch = pickA ? "a" : "b";
+  const targetNode = cur[targetBranch];
+  const childDir = isWide ? (cur.dir === "horizontal" ? "vertical" : "horizontal") : "vertical";
+  const childSplit = {
+    type: "split",
+    id: nextWsTileNodeId("ws-split"),
+    dir: childDir,
+    ratio: 0.5,
+    a: targetNode,
+    b: newLeaf,
+  };
+  let rootRatio = cur.ratio;
+  if (!isWide && cur.dir === "vertical" && targetBranch === "b" && Math.abs(cur.ratio - 0.5) < 0.03) {
+    rootRatio = clampWsTileRatio(1 / 3);
+  }
+  return sanitizeWsTileTree({ ...cur, ratio: rootRatio, [targetBranch]: childSplit }, { allowPreview });
+}
+
+function resolveWsTileDropPlan(root, targetTileId, rawZone, tool, opts = {}) {
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  const cur = sanitizeWsTileTree(root, { allowPreview });
+  if (!isAllowedWsTool(tool, allowPreview)) {
+    return { root: cur, changed: false, action: "invalid", previewZone: null, splitZone: null, target: null, existing: null };
+  }
+  if (!cur) {
+    return { root: cur, changed: true, action: "open", previewZone: "center", splitZone: null, target: null, existing: null };
+  }
+  const target =
+    findWsTileLeafById(cur, targetTileId) ||
+    (isValidWsTool(targetTileId) ? findWsTileLeafByTool(cur, targetTileId) : null);
+  if (!target) {
+    return { root: cur, changed: false, action: "noop", previewZone: null, splitZone: null, target: null, existing: null };
+  }
+  if (target.tool === tool) {
+    return { root: cur, changed: false, action: "self", previewZone: null, splitZone: null, target, existing: target };
+  }
+  const existing = findWsTileLeafByTool(cur, tool);
+  const zone = rawZone === "top" || rawZone === "bottom" || rawZone === "left" || rawZone === "right" ? rawZone : "center";
+  if (zone === "center") {
+    if (existing) {
+      return { root: cur, changed: true, action: "swap", previewZone: "center", splitZone: null, target, existing };
+    }
+    // Unopened tool dropped onto center of open tile B: do NOT close B — adaptively split B
+    // so both stay open, and surface the exact adaptive split zone for the live drop overlay!
+    const isWide = isWorkspaceWideForAdaptiveSplit(opts);
+    let adaptiveZone = isWide ? "right" : "bottom";
+    if (isWide && cur.type === "split") {
+      adaptiveZone = cur.dir === "horizontal" ? "bottom" : "right";
+    }
+    return { root: cur, changed: true, action: "split", previewZone: adaptiveZone, splitZone: adaptiveZone, target, existing: null };
+  }
+  return { root: cur, changed: true, action: "split", previewZone: zone, splitZone: zone, target, existing };
+}
+
+function applyWsTileDrop(root, targetTileId, rawZone, tool, opts = {}) {
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  const plan = resolveWsTileDropPlan(root, targetTileId, rawZone, tool, opts);
+  if (!plan.changed) {
+    return { root: plan.root, changed: false, action: plan.action, previewZone: plan.previewZone };
+  }
+  if (plan.action === "open") {
+    const leaf = createWsTileLeaf(tool);
+    return { root: sanitizeWsTileTree(leaf, { allowPreview }), changed: true, action: "open", previewZone: "center" };
+  }
+  if (plan.action === "swap") {
+    const swapped = sanitizeWsTileTree(swapWsTileLeaves(plan.root, plan.existing, plan.target), { allowPreview });
+    return { root: swapped, changed: true, action: "swap", previewZone: "center" };
+  }
+  const sz = plan.splitZone || "bottom";
+  const working = plan.existing ? removeWsTileLeafById(plan.root, plan.existing.id) : plan.root;
+  const targetNow = findWsTileLeafById(working, plan.target.id);
+  if (!targetNow) {
+    const leaf = plan.existing || createWsTileLeaf(tool);
+    return { root: sanitizeWsTileTree(leaf, { allowPreview }), changed: true, action: "open", previewZone: "center" };
+  }
+  const movedLeaf = plan.existing || createWsTileLeaf(tool);
+  const dir = sz === "left" || sz === "right" ? "horizontal" : "vertical";
+  const newFirst = sz === "left" || sz === "top";
+  const splitNode = {
+    type: "split",
+    id: nextWsTileNodeId("ws-split"),
+    dir,
+    ratio: 0.5,
+    a: newFirst ? movedLeaf : targetNow,
+    b: newFirst ? targetNow : movedLeaf,
+  };
+  const nextRoot = sanitizeWsTileTree(replaceWsTileNodeById(working, targetNow.id, splitNode), { allowPreview });
+  return { root: nextRoot, changed: true, action: "split", previewZone: plan.previewZone };
+}
+
+function persistWsTileLayout() {
+  const focused = isValidWsTool(state.wsLastFocusedTool) ? state.wsLastFocusedTool : "files";
+  storageSet(
+    WS_TILE_LAYOUT_KEY,
+    JSON.stringify({
+      root: state.wsTileRoot,
+      lastFocusedTool: focused,
+    })
+  );
+}
+
+function migrateLegacyWsTileLayout() {
+  const legacyView = storageGet("ratchet.workspaceView");
+  const legacyPrimary = storageGet("ratchet.workspacePrimaryPane");
+  const legacyOrient = storageGet("ratchet.workspaceSplitOrientation");
+  const legacyRatioRaw = storageGet("ratchet.workspaceSplitRatio");
+  const parsedRatio = legacyRatioRaw !== null && legacyRatioRaw !== "" ? parseFloat(legacyRatioRaw) : NaN;
+  const ratio = Number.isFinite(parsedRatio) ? clampWsTileRatio(parsedRatio) : 0.5;
+
+  let view = legacyView;
+  if (!(view === "hidden" || view === "files" || view === "terminal" || view === "split" || view === "preview")) {
+    view = storageGet("ratchet.filesPaneOpen") === "0" ? "hidden" : "files";
+  }
+  if (view === "hidden") {
+    return {
+      root: null,
+      lastFocusedTool: legacyPrimary === "terminal" ? "terminal" : "files",
+    };
+  }
+  if (view === "files" || view === "terminal" || view === "preview") {
+    return {
+      root: createWsTileLeaf(view),
+      lastFocusedTool: view,
+    };
+  }
+  // Legacy #16 "split" used "vertical" for side-by-side and "horizontal" for stacked;
+  // map into #18/#29 split convention ("horizontal" = left/right, "vertical" = top/bottom).
+  const dir = legacyOrient === "vertical" ? "horizontal" : "vertical";
+  return {
+    root: {
+      type: "split",
+      id: nextWsTileNodeId("ws-split"),
+      dir,
+      ratio,
+      a: createWsTileLeaf("files"),
+      b: createWsTileLeaf("terminal"),
+    },
+    lastFocusedTool: legacyPrimary === "terminal" ? "terminal" : "files",
+  };
+}
+
+function hydrateWsTileLayout() {
+  const raw = storageGet(WS_TILE_LAYOUT_KEY);
+  if (raw !== null && raw !== "") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "root" in parsed) {
+        if (parsed.root === null || (typeof parsed.root === "object" && !Array.isArray(parsed.root))) {
+          state.wsTileRoot = parsed.root === null ? null : sanitizeWsTileTree(parsed.root, { allowPreview: true });
+          const leaves = collectWsTileLeaves(state.wsTileRoot);
+          state.wsLastFocusedTool =
+            isValidWsTool(parsed.lastFocusedTool) && (!leaves.length || leaves.some((l) => l.tool === parsed.lastFocusedTool))
+              ? parsed.lastFocusedTool
+              : (leaves[0] && leaves[0].tool) || "files";
+          return;
+        }
+      }
+    } catch {
+      /* corrupt JSON: fall through to legacy migration */
+    }
+  }
+  const migrated = migrateLegacyWsTileLayout();
+  state.wsTileRoot = migrated.root;
+  state.wsLastFocusedTool = migrated.lastFocusedTool;
+  persistWsTileLayout();
+}
+
+function openWsTool(tool, opts = {}) {
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  const cur = effectiveWsTileTree(state.wsTileRoot, allowPreview);
+  if (!isAllowedWsTool(tool, allowPreview)) {
+    return { root: cur, leaf: null, changed: false };
+  }
+  state.wsLastFocusedTool = tool;
+  const existing = findWsTileLeafByTool(cur, tool);
+  if (existing) {
+    persistWsTileLayout();
+    if (!opts.skipRender) {
+      applyWorkspaceLayout();
+      syncWorkspacePane();
+      if (selectedBot()) updateThreadHead(selectedBot());
+    }
+    return { root: cur, leaf: existing, changed: false };
+  }
+  const nextRoot = insertWsToolAdaptively(cur, tool, { ...opts, allowPreview });
+  state.wsTileRoot = nextRoot;
+  persistWsTileLayout();
+  if (!opts.skipRender) {
+    applyWorkspaceLayout();
+    syncWorkspacePane();
+    syncResponsiveChatTiling();
+    if (selectedBot()) updateThreadHead(selectedBot());
+  }
+  return { root: nextRoot, leaf: findWsTileLeafByTool(nextRoot, tool), changed: true };
+}
+
+function closeWsTool(tool, opts = {}) {
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  const cur = effectiveWsTileTree(state.wsTileRoot, allowPreview);
+  if (!isValidWsTool(tool)) {
+    return { root: cur, changed: false };
+  }
+  const existing = findWsTileLeafByTool(cur, tool);
+  if (!existing) {
+    return { root: cur, changed: false };
+  }
+  const nextRoot = sanitizeWsTileTree(removeWsTileLeafById(cur, existing.id), { allowPreview });
+  state.wsTileRoot = nextRoot;
+  const remaining = collectWsTileLeaves(nextRoot);
+  if (remaining.length > 0 && !remaining.some((l) => l.tool === state.wsLastFocusedTool)) {
+    state.wsLastFocusedTool = remaining[remaining.length - 1].tool;
+  }
+  persistWsTileLayout();
+  if (!opts.skipRender) {
+    applyWorkspaceLayout();
+    syncWorkspacePane();
+    syncResponsiveChatTiling();
+    if (selectedBot()) updateThreadHead(selectedBot());
+  }
+  return { root: nextRoot, changed: true };
+}
+
+function toggleWsTool(tool, opts = {}) {
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  if (!isAllowedWsTool(tool, allowPreview)) {
+    return { root: effectiveWsTileTree(state.wsTileRoot, allowPreview), changed: false };
+  }
+  const cur = effectiveWsTileTree(state.wsTileRoot, allowPreview);
+  if (findWsTileLeafByTool(cur, tool)) {
+    return closeWsTool(tool, opts);
+  }
+  return openWsTool(tool, opts);
+}
 
 function computeChatTilingCollapsed() {
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
@@ -2962,6 +3364,16 @@ function purgeLockedPodClientState(podId) {
     lockedWs.hydratingTree = false;
   }
   teardownPodPreviewForLock(podId);
+  const lockedTermCtrl = getTerminalCtrl(podId);
+  if (lockedTermCtrl && (lockedTermCtrl.ws || lockedTermCtrl.term || lockedTermCtrl.status === "detached")) {
+    disposePodTerminal(podId, { status: "locked" });
+  }
+  const paneEl = $("#workspace-pane");
+  const termHost = paneEl && paneEl.querySelector("#ws-terminal-host");
+  if (termHost && termHost.dataset.podId === podId) {
+    if (pod) renderTerminalLocked(termHost, pod);
+    else termHost.innerHTML = "";
+  }
   if (hadSelectedBot) {
     state.selectedBotId = null;
     state.selectedLockedPodId = podId;
@@ -2971,9 +3383,13 @@ function purgeLockedPodClientState(podId) {
   const curSelPod = selectedPod();
   if (curSelPod && curSelPod.id === podId) {
     syncWorkspacePane();
+    if (filesHost && filesHost.dataset.podId === podId && !isWorkspaceFilesVisible() && pod) {
+      renderWorkspacePane(pod, getWsState(podId));
+    }
   } else if (filesHost && filesHost.dataset.podId === podId) {
-    if (curSelPod) syncWorkspacePane();
+    if (curSelPod && isWorkspaceFilesVisible()) syncWorkspacePane();
     else if (pod) renderWorkspacePane(pod, getWsState(podId));
+    else filesHost.innerHTML = "";
   }
 }
 
@@ -8213,16 +8629,18 @@ function wireComposer(bot, tileElArg = null) {
       genericFileInput.value = "";
     });
   }
+  const isInternalNonAttachmentDrag = (e) =>
+    hasWsPathDrag(e) || hasChatTileBotDrag(e) || hasWsToolDrag(e) || Boolean(activeSidebarDrag);
   composer.addEventListener("dragover", (e) => {
-    if (hasWsPathDrag(e) || hasChatTileBotDrag(e)) return;
+    if (isInternalNonAttachmentDrag(e)) return;
     e.preventDefault();
     composer.classList.add("drag-over");
   });
   composer.addEventListener("dragleave", (e) => {
-    if (!hasWsPathDrag(e) && !hasChatTileBotDrag(e)) composer.classList.remove("drag-over");
+    if (!isInternalNonAttachmentDrag(e)) composer.classList.remove("drag-over");
   });
   composer.addEventListener("drop", (e) => {
-    if (hasWsPathDrag(e) || hasChatTileBotDrag(e)) return;
+    if (isInternalNonAttachmentDrag(e)) return;
     e.preventDefault();
     composer.classList.remove("drag-over");
     const dropped = [...(e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files : [])];
@@ -13771,7 +14189,12 @@ function updateMe(me) {
   // Bots' own avatar shaders run only where the server allows them.
   avatarTV.setShadersAllowed(Boolean(me && me.avatar_shaders_enabled));
   state.authMode = (me && me.auth_mode) || "proxy";
+  const prevPreview = state.podPreviewEnabled;
   state.podPreviewEnabled = Boolean(me && me.preview_enabled);
+  if (state.podPreviewEnabled !== prevPreview) {
+    applyWorkspaceLayout();
+    syncWorkspacePane();
+  }
 }
 
 async function runWebAuthnPRFAssertion() {
@@ -18833,49 +19256,208 @@ function fileIcon(name) {
   return "📄";
 }
 
-// Layout: side-by-side (and optional Files + Terminal split) on wide/medium,
-// one-at-a-time selector on narrow. When the user prefers "split" on desktop
-// and temporarily resizes below `canSplitWorkspace()`, fall back cleanly to a
-// single pane without losing the saved "split" preference when widened again.
-function activeWorkspaceView() {
-  // "chat" | "files" | "terminal" | "preview" on narrow screens, otherwise
-  // "hidden" | "files" | "terminal" | "split" | "preview".
-  const view = isNarrowWorkspace() ? state.mobileActivePane : state.workspaceView;
-  // A remembered Preview view on a server without Pod Preview shows Files.
-  if (view === "preview" && !state.podPreviewEnabled) return "files";
-  if (!isNarrowWorkspace() && view === "split" && !canSplitWorkspace()) {
-    return state.workspacePrimaryPane === "terminal" ? "terminal" : "files";
+// Workspace tool visibility & singleton tiling DOM reconciliation.
+// On desktop, up to 3 singleton tools ("files", "terminal", "preview") tile inside
+// #ws-tile-root while closed tool hosts park off-layout inside #ws-tool-park[hidden].
+// On narrow viewports, state.mobileActivePane selects one pane at a time while
+// preserving desktop state.wsTileRoot untouched.
+function getVisibleWsTools() {
+  if (isNarrowWorkspace()) {
+    const m = state.mobileActivePane;
+    if (m === "preview") return state.podPreviewEnabled ? ["preview"] : ["files"];
+    if (m === "files" || m === "terminal") return [m];
+    return [];
   }
-  return view;
+  return collectWsTileLeaves(effectiveWsTileTree()).map((l) => l.tool);
+}
+
+function activeWorkspaceView() {
+  if (isNarrowWorkspace()) {
+    const view = state.mobileActivePane || "chat";
+    if (view === "preview" && !state.podPreviewEnabled) return "files";
+    return view;
+  }
+  const tools = getVisibleWsTools();
+  if (tools.length === 0) return "hidden";
+  if (tools.length === 1) return tools[0];
+  return "split";
 }
 
 function isWorkspaceFilesVisible() {
-  const v = activeWorkspaceView();
-  return v === "files" || v === "split";
+  return getVisibleWsTools().includes("files");
 }
 
 function isWorkspaceTerminalVisible() {
-  const v = activeWorkspaceView();
-  return v === "terminal" || v === "split";
+  return getVisibleWsTools().includes("terminal");
+}
+
+function isWorkspacePreviewVisible() {
+  return getVisibleWsTools().includes("preview");
 }
 
 function isWorkspaceSplitVisible() {
-  return activeWorkspaceView() === "split";
+  return !isNarrowWorkspace() && getVisibleWsTools().length > 1;
 }
 
-// Build the stable DOM skeleton ONCE and never wipe it again, so xterm.js and
-// its WebSocket survive Files/Terminal toggles, split orientation flips, and
-// same-Pod bot switches.
+const wsTileElsByPane = new WeakMap(); // pane -> Map<tool, HTMLElement>
+
+// Build the stable DOM skeleton ONCE and never destroy #ws-files-host,
+// #ws-terminal-host, or #ws-pod-preview-host across tile splits, swaps, or closes,
+// so xterm.js WebSockets and Pod Preview iframes survive intact.
 function ensureWorkspacePaneDOM(pane) {
-  if (pane.querySelector("#ws-top-switcher")) return;
-  pane.innerHTML = `
-    <div id="ws-top-switcher" class="ws-top-switcher"></div>
-    <div id="ws-split-body" class="ws-split-body">
-      <div id="ws-files-host" class="ws-files-host"></div>
-      <div id="ws-split-resizer" class="ws-split-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize Files and Terminal split" title="Drag to resize Files / Terminal split (double-click to reset 50/50)" hidden></div>
-      <div id="ws-terminal-host" class="ws-terminal-host" hidden></div>
-    </div>
-    <div id="ws-pod-preview-host" class="ws-pod-preview-host" hidden></div>`;
+  if (!pane) return;
+  if (!pane.querySelector("#ws-top-switcher")) {
+    pane.innerHTML = `
+      <div id="ws-top-switcher" class="ws-top-switcher"></div>
+      <div id="ws-tile-root" class="ws-tile-root"></div>
+      <div id="ws-tool-park" class="ws-tool-park" hidden>
+        <div id="ws-files-host" class="ws-files-host" hidden></div>
+        <div id="ws-terminal-host" class="ws-terminal-host" hidden></div>
+        <div id="ws-pod-preview-host" class="ws-pod-preview-host" hidden></div>
+      </div>`;
+  }
+  const filesHost = pane.querySelector("#ws-files-host");
+  if (filesHost && !filesHost._hasFilesResizeObs && typeof ResizeObserver === "function") {
+    filesHost._hasFilesResizeObs = true;
+    const ro = new ResizeObserver(() => {
+      requestAnimationFrame(() => {
+        if (!pane.hidden && isWorkspaceFilesVisible()) {
+          syncFilesLayoutClasses(pane);
+        }
+      });
+    });
+    ro.observe(filesHost);
+  }
+}
+
+function getWsToolHostEl(pane, tool) {
+  if (!pane) return null;
+  if (tool === "files") return pane.querySelector("#ws-files-host");
+  if (tool === "terminal") return pane.querySelector("#ws-terminal-host");
+  if (tool === "preview") return pane.querySelector("#ws-pod-preview-host");
+  return null;
+}
+
+function getOrCreateWsTileEl(pane, tool) {
+  let map = wsTileElsByPane.get(pane);
+  if (!map) {
+    map = new Map();
+    wsTileElsByPane.set(pane, map);
+  }
+  let tileEl = map.get(tool);
+  if (!tileEl) {
+    const meta = wsToolMeta(tool);
+    tileEl = document.createElement("section");
+    tileEl.className = "ws-tile";
+    tileEl.dataset.wsTool = tool;
+    tileEl.innerHTML = `
+      <div class="ws-tile-head" draggable="true" data-ws-drag-tool="${escAttr(tool)}">
+        <div class="ws-tile-badge">
+          <span class="ws-tile-icon" aria-hidden="true">${meta.icon === ">_" ? "&gt;_" : esc(meta.icon)}</span>
+          <span class="ws-tile-title">${esc(meta.label)}</span>
+          <span class="ws-tile-status-slot"></span>
+        </div>
+        <div class="ws-tile-actions">
+          <button type="button" class="icon-btn ws-tile-close" data-action="close-ws-tool" data-tool="${escAttr(tool)}" title="${escAttr(`Close ${meta.label}`)}" aria-label="${escAttr(`Close ${meta.label}`)}">×</button>
+        </div>
+      </div>
+      <div class="ws-tile-body"></div>
+      <div class="ws-tile-drop-overlay" hidden></div>`;
+    map.set(tool, tileEl);
+  }
+  return tileEl;
+}
+
+function reconcileWsTileEl(pane, leaf, multiTile, pod) {
+  const tileEl = getOrCreateWsTileEl(pane, leaf.tool);
+  tileEl.dataset.wsTileId = leaf.id;
+  tileEl.dataset.wsTool = leaf.tool;
+  tileEl.classList.toggle("is-single", !multiTile);
+  tileEl.classList.toggle("is-focused", multiTile ? state.wsLastFocusedTool === leaf.tool : true);
+  const statusSlot = tileEl.querySelector(".ws-tile-status-slot");
+  if (statusSlot) {
+    const liveTmux = leaf.tool === "terminal" && Boolean(pod && pod.vm_status && pod.vm_status.tmux_active);
+    const wantStatus = liveTmux ? `<span class="pane-dot live" title="tmux session running"></span>` : "";
+    if (statusSlot.innerHTML !== wantStatus) statusSlot.innerHTML = wantStatus;
+  }
+  const bodyEl = tileEl.querySelector(".ws-tile-body");
+  const host = getWsToolHostEl(pane, leaf.tool);
+  if (host && bodyEl) {
+    if (host.parentElement !== bodyEl) bodyEl.appendChild(host);
+    host.hidden = false;
+  }
+  return tileEl;
+}
+
+function parkUnusedWsToolHosts(pane, mountedTools) {
+  const parkEl = pane && pane.querySelector("#ws-tool-park");
+  for (const tool of WS_VALID_TOOLS) {
+    if (mountedTools && mountedTools.has(tool)) continue;
+    const host = getWsToolHostEl(pane, tool);
+    if (host) {
+      host.hidden = true;
+      if (parkEl && host.parentElement !== parkEl) {
+        parkEl.appendChild(host);
+      }
+    }
+  }
+}
+
+function computeWsTileTopologySignature(node) {
+  if (!node) return "empty";
+  if (node.type === "leaf") return `L(${node.id}:${node.tool})`;
+  return `S(${node.id}:${node.dir}:${computeWsTileTopologySignature(node.a)},${computeWsTileTopologySignature(node.b)})`;
+}
+
+function buildWsSplitTreeDOM(pane, node, multiTile, pod) {
+  if (!node) return null;
+  if (node.type === "leaf") {
+    return reconcileWsTileEl(pane, node, multiTile, pod);
+  }
+  const ratio = clampWsTileRatio(node.ratio);
+  const splitEl = document.createElement("div");
+  splitEl.className = `ws-tile-split dir-${node.dir}`;
+  splitEl.dataset.wsSplitId = node.id;
+  splitEl.dataset.wsSplitDir = node.dir;
+
+  const branchA = document.createElement("div");
+  branchA.className = "ws-tile-branch branch-a";
+  branchA.style.flex = `${ratio} ${ratio} 0%`;
+  const childA = buildWsSplitTreeDOM(pane, node.a, multiTile, pod);
+  if (childA) branchA.appendChild(childA);
+
+  const resizer = document.createElement("div");
+  resizer.className = `ws-tile-resizer dir-${node.dir}`;
+  resizer.dataset.wsResizerSplitId = node.id;
+  resizer.setAttribute("role", "separator");
+  resizer.setAttribute("aria-orientation", node.dir === "horizontal" ? "vertical" : "horizontal");
+  resizer.title = "Drag to resize panes (double-click to reset 50/50)";
+
+  const branchB = document.createElement("div");
+  branchB.className = "ws-tile-branch branch-b";
+  branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
+  const childB = buildWsSplitTreeDOM(pane, node.b, multiTile, pod);
+  if (childB) branchB.appendChild(childB);
+
+  splitEl.appendChild(branchA);
+  splitEl.appendChild(resizer);
+  splitEl.appendChild(branchB);
+  return splitEl;
+}
+
+function syncWsSplitRatiosInPlace(container, node) {
+  if (!node || node.type !== "split" || !container) return;
+  const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(node.id) : node.id;
+  const splitEl = container.querySelector(`.ws-tile-split[data-ws-split-id="${escId}"]`);
+  if (splitEl) {
+    const ratio = clampWsTileRatio(node.ratio);
+    const branchA = splitEl.children[0];
+    const branchB = splitEl.children[2];
+    if (branchA && branchA.classList.contains("branch-a")) branchA.style.flex = `${ratio} ${ratio} 0%`;
+    if (branchB && branchB.classList.contains("branch-b")) branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
+  }
+  syncWsSplitRatiosInPlace(container, node.a);
+  syncWsSplitRatiosInPlace(container, node.b);
 }
 
 function applyWorkspaceLayout() {
@@ -18883,54 +19465,98 @@ function applyWorkspaceLayout() {
   const main = $("#main");
   const narrow = isNarrowWorkspace();
   const pod = selectedPod();
-  const view = pod ? activeWorkspaceView() : "hidden";
-  const showPane = Boolean(pod) && (narrow ? state.mobileActivePane !== "chat" : view !== "hidden");
+
+  let renderRoot = null;
+  if (pod) {
+    if (narrow) {
+      const m = state.mobileActivePane === "preview" && !state.podPreviewEnabled ? "files" : state.mobileActivePane;
+      if (m === "files" || m === "terminal" || m === "preview") {
+        renderRoot = { type: "leaf", id: `ws-mobile-${m}`, tool: m };
+      }
+    } else {
+      renderRoot = effectiveWsTileTree();
+    }
+  }
+  const showPane = Boolean(pod && renderRoot);
 
   document.body.classList.toggle("ws-narrow", narrow);
   document.body.classList.toggle("ws-pane-open", showPane);
 
   if (pane) {
     ensureWorkspacePaneDOM(pane);
+    const tileRootEl = pane.querySelector("#ws-tile-root");
+    const termHost = pane.querySelector("#ws-terminal-host");
+    const termWasHidden = !termHost || termHost.hidden || termHost.dataset.wasHidden === "1";
+
     pane.hidden = !showPane;
-    if (pod) {
-      const isSplit = view === "split";
-      const isFiles = view === "files" || isSplit;
-      const isTerminal = view === "terminal" || isSplit;
-      const isPreview = view === "preview";
-      const orient = effectiveSplitOrientation();
-      pane.classList.toggle("mode-terminal", view === "terminal");
-      pane.classList.toggle("mode-files", view === "files");
-      pane.classList.toggle("mode-split", isSplit);
-      pane.classList.toggle("mode-pod-preview", isPreview);
-      pane.classList.toggle("split-horizontal", isSplit && orient === "horizontal");
-      pane.classList.toggle("split-vertical", isSplit && orient === "vertical");
-      const splitBody = pane.querySelector("#ws-split-body");
-      const filesHost = pane.querySelector("#ws-files-host");
-      const splitResizer = pane.querySelector("#ws-split-resizer");
-      const termHost = pane.querySelector("#ws-terminal-host");
-      // Hidden, never removed: the preview iframe keeps its page while the
-      // owner looks at Files, the Terminal or the chat (unless an encrypted Pod locks).
-      const previewHost = pane.querySelector("#ws-pod-preview-host");
-      if (splitBody) splitBody.hidden = !showPane || isPreview;
-      if (filesHost) filesHost.hidden = !showPane || !isFiles;
-      if (splitResizer) {
-        splitResizer.hidden = !showPane || !isSplit;
-        splitResizer.setAttribute("aria-orientation", orient === "vertical" ? "vertical" : "horizontal");
+    if (!showPane || !renderRoot) {
+      parkUnusedWsToolHosts(pane, null);
+      if (tileRootEl && pane.dataset.wsTopologyKey !== "HIDDEN") {
+        while (tileRootEl.firstChild) tileRootEl.removeChild(tileRootEl.firstChild);
+        pane.dataset.wsTopologyKey = "HIDDEN";
       }
-      if (termHost) termHost.hidden = !showPane || !isTerminal;
-      if (previewHost) previewHost.hidden = !showPane || !isPreview;
-      if (isFiles) applyWorkspacePaneClasses(pane, pod, getWsState(pod.id));
-      else {
-        pane.classList.remove("has-file", "tree-visible", "ws-files-compact");
+      pane.classList.remove(
+        "is-ws-multi-tile",
+        "has-horizontal-split",
+        "has-vertical-split",
+        "mode-files",
+        "mode-terminal",
+        "mode-pod-preview",
+        "mode-split",
+        "has-file",
+        "tree-visible",
+        "ws-files-compact",
+        "files-docked"
+      );
+      pane.dataset.breakpoint = workspaceBreakpoint();
+      if (termHost) termHost.dataset.wasHidden = "1";
+    } else {
+      const leaves = collectWsTileLeaves(renderRoot);
+      const multiTile = !narrow && leaves.length > 1;
+      const mountedTools = new Set(leaves.map((l) => l.tool));
+      const hasHoriz = !narrow && hasHorizontalWsSplit(renderRoot);
+      const nextTopoKey = `${narrow ? "N" : "D"}:${multiTile ? "M" : "S"}:${computeWsTileTopologySignature(renderRoot)}`;
+
+      parkUnusedWsToolHosts(pane, mountedTools);
+
+      if (tileRootEl) {
+        if (pane.dataset.wsTopologyKey === nextTopoKey) {
+          if (multiTile) syncWsSplitRatiosInPlace(tileRootEl, renderRoot);
+          for (const leaf of leaves) reconcileWsTileEl(pane, leaf, multiTile, pod);
+        } else {
+          const treeDOM = buildWsSplitTreeDOM(pane, renderRoot, multiTile, pod);
+          while (tileRootEl.firstChild) tileRootEl.removeChild(tileRootEl.firstChild);
+          if (treeDOM) tileRootEl.appendChild(treeDOM);
+          pane.dataset.wsTopologyKey = nextTopoKey;
+        }
+      }
+
+      pane.classList.toggle("is-ws-multi-tile", multiTile);
+      pane.classList.toggle("has-horizontal-split", hasHoriz);
+      pane.classList.toggle("has-vertical-split", multiTile && !hasHoriz);
+      pane.classList.toggle("mode-files", leaves.length === 1 && leaves[0].tool === "files");
+      pane.classList.toggle("mode-terminal", mountedTools.has("terminal") && !hasHoriz);
+      pane.classList.toggle("mode-pod-preview", mountedTools.has("preview") && !hasHoriz);
+      pane.classList.toggle("mode-split", multiTile);
+
+      const switcher = pane.querySelector("#ws-top-switcher");
+      if (switcher) {
+        const nextSwitcher = renderWsTopSwitcher(pod);
+        if (switcher.dataset.renderedHtml !== nextSwitcher) {
+          switcher.dataset.renderedHtml = nextSwitcher;
+          switcher.innerHTML = nextSwitcher;
+        }
+      }
+
+      if (mountedTools.has("files")) {
+        syncFilesLayoutClasses(pane);
+      } else {
+        pane.classList.remove("has-file", "tree-visible", "ws-files-compact", "files-docked");
         pane.dataset.breakpoint = workspaceBreakpoint();
       }
-      const switcher = pane.querySelector("#ws-top-switcher");
-      if (switcher) switcher.innerHTML = renderWsTopSwitcher(pod);
-      // Reveal the terminal (fit + focus) once when it becomes visible; if it
-      // was already visible (e.g. Files toggled on/off or split orientation
-      // flipped), refit without stealing focus from the active control.
-      if (termHost && isTerminal && showPane) {
-        if (termHost.dataset.wasHidden === "1") focusActiveTerminal();
+
+      if (termHost && mountedTools.has("terminal")) {
+        if (termWasHidden) focusActiveTerminal();
         else requestAnimationFrame(fitActiveTerminal);
       }
       if (termHost) termHost.dataset.wasHidden = termHost.hidden ? "1" : "0";
@@ -18948,8 +19574,8 @@ function applyWorkspaceLayout() {
 }
 
 // Apply (or clear) a custom pixel width for #workspace-pane. When unset, inline
-// width/flex are cleared so the CSS defaults (including Terminal's and Split's
-// wider defaults) win.
+// width/flex are cleared so CSS defaults (including side-by-side horizontal split
+// and docked viewer widths) win.
 function applyWorkspaceSplit(pane) {
   pane = pane || $("#workspace-pane");
   if (!pane) return;
@@ -18957,7 +19583,7 @@ function applyWorkspaceSplit(pane) {
     pane.classList.remove("has-custom-split");
     pane.style.width = "";
     pane.style.flex = "";
-    applyWorkspaceInnerSplit(pane);
+    syncFilesLayoutClasses(pane);
     return;
   }
   const px = state.workspaceSplitPx;
@@ -18965,135 +19591,240 @@ function applyWorkspaceSplit(pane) {
     pane.classList.remove("has-custom-split");
     pane.style.width = "";
     pane.style.flex = "";
-    applyWorkspaceInnerSplit(pane);
+    syncFilesLayoutClasses(pane);
     return;
   }
   const shell = document.querySelector(".shell");
   const shellWidth = shell ? shell.clientWidth : window.innerWidth || 0;
-  const isSplit = pane.classList.contains("mode-split");
-  const isSplitVertical = isSplit && pane.classList.contains("split-vertical");
-  const hasSideBySideViewer =
-    pane.classList.contains("mode-files") &&
-    pane.classList.contains("has-file") &&
-    pane.dataset.breakpoint === "wide";
   let minPx = 220;
-  if (isSplitVertical) {
-    minPx = WS_SPLIT_MIN_FILES_WIDTH_PX + WS_SPLIT_RESIZER_PX + WS_SPLIT_MIN_TERM_WIDTH_PX;
-  } else if (isSplit) {
-    minPx = 340;
-  } else if (hasSideBySideViewer) {
-    minPx = WS_TREE_MIN_PX + WS_TREE_RESIZER_PX + WS_PREVIEW_MIN_SLIVER_PX;
+  if (pane.classList.contains("has-horizontal-split")) {
+    minPx = 480;
+  } else if (pane.classList.contains("is-ws-multi-tile")) {
+    minPx = 300;
+  } else if (pane.classList.contains("files-docked") && pane.classList.contains("has-file")) {
+    minPx = WS_TREE_NARROW_MIN_PX + WS_TREE_RESIZER_PX + WS_PREVIEW_MIN_SLIVER_PX;
   }
   const maxPx = Math.max(minPx, shellWidth - 380);
   const clamped = Math.min(Math.max(px, minPx), maxPx);
   pane.classList.add("has-custom-split");
   pane.style.width = clamped + "px";
   pane.style.flex = "0 0 " + clamped + "px";
-  applyWorkspaceInnerSplit(pane);
+  syncFilesLayoutClasses(pane);
 }
 
-// Apply (or clear) the inner Files / Terminal split ratio inside #ws-split-body
-// when both panes are visible simultaneously, clamping each pane to a sensible
-// minimum width (vertical side-by-side) or minimum height (horizontal stacked).
-function applyWorkspaceInnerSplit(pane) {
-  pane = pane || $("#workspace-pane");
-  if (!pane) return;
-  const bodyEl = pane.querySelector("#ws-split-body");
-  const filesHost = pane.querySelector("#ws-files-host");
-  const termHost = pane.querySelector("#ws-terminal-host");
-  if (!filesHost || !termHost) return;
-  const isSplit = !pane.hidden && pane.classList.contains("mode-split");
-  if (!isSplit || !bodyEl) {
-    filesHost.style.flex = "";
-    filesHost.style.width = "";
-    filesHost.style.height = "";
-    termHost.style.flex = "";
-    termHost.style.width = "";
-    termHost.style.height = "";
-    syncCompactFilesClass(pane);
-    applyWorkspaceTreeSplit(filesHost);
-    return;
-  }
-  const ratio = state.workspaceSplitRatio !== null ? state.workspaceSplitRatio : 0.5;
-  const isVertical = pane.classList.contains("split-vertical");
-  if (isVertical) {
-    filesHost.style.height = "";
-    termHost.style.height = "";
-    const totalW = bodyEl.clientWidth || pane.clientWidth || 0;
-    const availW = Math.max(0, totalW - WS_SPLIT_RESIZER_PX);
-    if (availW >= WS_SPLIT_MIN_FILES_WIDTH_PX + WS_SPLIT_MIN_TERM_WIDTH_PX) {
-      const targetPx = Math.round(availW * ratio);
-      const clampedPx = Math.min(
-        Math.max(targetPx, WS_SPLIT_MIN_FILES_WIDTH_PX),
-        availW - WS_SPLIT_MIN_TERM_WIDTH_PX
-      );
-      filesHost.style.width = clampedPx + "px";
-      filesHost.style.flex = "0 0 " + clampedPx + "px";
-    } else {
-      const pct = (ratio * 100).toFixed(2);
-      filesHost.style.width = "";
-      filesHost.style.flex = `0 0 calc(${pct}% - ${WS_SPLIT_RESIZER_PX / 2}px)`;
+// ---- Explicit Files Tree / File Viewer Layout (Auto / Docked / Toggle) ------
+
+const ICON_WS_UPLOAD = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 10.5V2.5M8 2.5L4.75 5.75M8 2.5L11.25 5.75M2.5 11v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const ICON_WS_COLLAPSE_ALL = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.25" y="2.25" width="11.5" height="11.5" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M5.25 8h5.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+const ICON_WS_TREE_COLLAPSE = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.75" y="2.25" width="12.5" height="11.5" rx="2" stroke="currentColor" stroke-width="1.4"/><line x1="6.25" y1="2.5" x2="6.25" y2="13.5" stroke="currentColor" stroke-width="1.3"/><path d="M11.25 6.25L9.25 8l2 1.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const ICON_WS_TREE_EXPAND = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.75" y="2.25" width="12.5" height="11.5" rx="2" stroke="currentColor" stroke-width="1.4"/><line x1="6.25" y1="2.5" x2="6.25" y2="13.5" stroke="currentColor" stroke-width="1.3"/><path d="M9.25 6.25L11.25 8l-2 1.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+function normalizeFilesTreeMode(mode) {
+  return mode === "docked" || mode === "toggle" ? mode : "auto";
+}
+
+function computeWsToolHorizontalShare(node, tool) {
+  if (!node || typeof node !== "object") return 0;
+  if (node.type === "leaf") return node.tool === tool ? 1 : 0;
+  if (node.type === "split") {
+    const shareA = computeWsToolHorizontalShare(node.a, tool);
+    if (shareA > 0) {
+      return node.dir === "horizontal" ? shareA * clampWsTileRatio(node.ratio) : shareA;
     }
-    termHost.style.width = "";
-    termHost.style.flex = "1 1 0%";
-  } else {
-    filesHost.style.width = "";
-    termHost.style.width = "";
-    const totalH = bodyEl.clientHeight || 0;
-    const availH = Math.max(0, totalH - WS_SPLIT_RESIZER_PX);
-    if (availH >= WS_SPLIT_MIN_PANE_HEIGHT_PX * 2) {
-      const targetPx = Math.round(availH * ratio);
-      const clampedPx = Math.min(
-        Math.max(targetPx, WS_SPLIT_MIN_PANE_HEIGHT_PX),
-        availH - WS_SPLIT_MIN_PANE_HEIGHT_PX
-      );
-      filesHost.style.height = clampedPx + "px";
-      filesHost.style.flex = "0 0 " + clampedPx + "px";
-    } else {
-      const pct = (ratio * 100).toFixed(2);
-      filesHost.style.height = "";
-      filesHost.style.flex = `0 0 calc(${pct}% - ${WS_SPLIT_RESIZER_PX / 2}px)`;
+    const shareB = computeWsToolHorizontalShare(node.b, tool);
+    if (shareB > 0) {
+      return node.dir === "horizontal" ? shareB * (1 - clampWsTileRatio(node.ratio)) : shareB;
     }
-    termHost.style.height = "";
-    termHost.style.flex = "1 1 0%";
   }
-  syncCompactFilesClass(pane);
-  applyWorkspaceTreeSplit(filesHost);
+  return 0;
+}
+
+function estimateFilesHostWidth(filesHost, pane, breakpoint) {
+  const directW = (filesHost && filesHost.clientWidth) || 0;
+  if (directW > 0) return directW;
+  if (breakpoint === "phone") return 0;
+  if (breakpoint === "narrow") return workspaceShellWidth();
+  const effTree = effectiveWsTileTree();
+  const share = computeWsToolHorizontalShare(effTree, "files") || 1;
+  const paneW = (pane && !pane.hidden && pane.clientWidth) || state.workspaceSplitPx || 0;
+  if (paneW > 0) return Math.floor(paneW * share);
+  if (hasHorizontalWsSplit(effTree)) {
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const approxPaneW = Math.min(1080, Math.max(640, Math.round(vw * 0.54)));
+    return Math.floor(approxPaneW * share);
+  }
+  return breakpoint === "wide" ? 640 : 400;
+}
+
+function computeEffectiveFilesLayout(filesHost, breakpoint) {
+  const bp = breakpoint || workspaceBreakpoint();
+  if (bp === "phone") return "toggle";
+  const mode = normalizeFilesTreeMode(state.filesTreeMode);
+  if (mode === "docked") return "docked";
+  if (mode === "toggle") return "toggle";
+  const pane = $("#workspace-pane");
+  const w = estimateFilesHostWidth(filesHost || workspaceFilesHost(), pane, bp);
+  return w >= WS_FILES_SIDE_BY_SIDE_MIN_PX ? "docked" : "toggle";
+}
+
+function computeFilesLayoutState(ws, filesHost, breakpoint) {
+  const bp = breakpoint || workspaceBreakpoint();
+  const mode = normalizeFilesTreeMode(state.filesTreeMode);
+  const effectiveLayout = computeEffectiveFilesLayout(filesHost, bp);
+  const hasFile = hasWorkspaceViewerOpen(ws);
+  let treeVisible = true;
+  if (hasFile) {
+    if (effectiveLayout === "docked") {
+      treeVisible = !state.filesTreeCollapsed;
+    } else {
+      treeVisible = Boolean(ws && ws.showTreeInCompactViewer);
+    }
+  }
+  const sideBySide = Boolean(hasFile && effectiveLayout === "docked" && treeVisible);
+  return {
+    breakpoint: bp,
+    mode,
+    effectiveLayout,
+    hasFile,
+    treeVisible,
+    sideBySide,
+    treeCollapsed: Boolean(state.filesTreeCollapsed),
+  };
 }
 
 function isWorkspaceFilesCompact(pane, breakpoint) {
-  breakpoint = breakpoint || (pane && pane.dataset.breakpoint) || workspaceBreakpoint();
-  if (breakpoint === "medium" || breakpoint === "phone") return true;
-  if (breakpoint === "narrow") return false;
-  if (!pane || !pane.classList.contains("mode-split")) return false;
-  const filesHost = pane.querySelector("#ws-files-host");
-  const w = (filesHost && filesHost.clientWidth) || (pane && pane.clientWidth) || 0;
-  if (w > 0 && w < WS_FILES_SIDE_BY_SIDE_MIN_PX) return true;
-  return false;
+  const filesHost = (pane && pane.querySelector("#ws-files-host")) || workspaceFilesHost();
+  return computeEffectiveFilesLayout(filesHost, breakpoint) === "toggle";
 }
 
-function syncCompactFilesClass(pane) {
+function syncFilesLayoutClasses(pane) {
+  pane = pane || $("#workspace-pane");
+  if (!pane) return;
   const pod = selectedPod();
-  if (!pane || !pod || !isWorkspaceFilesVisible()) return;
-  const ws = getWsState(pod.id);
+  const filesHost = pane.querySelector("#ws-files-host");
   const breakpoint = workspaceBreakpoint();
-  const hasFile = hasWorkspaceViewerOpen(ws);
   pane.dataset.breakpoint = breakpoint;
-  pane.classList.toggle("has-file", hasFile);
-  const compact = isWorkspaceFilesCompact(pane, breakpoint);
-  const treeVisible = !hasFile || !compact || Boolean(ws && ws.showTreeInCompactViewer);
+  if (!pod || !filesHost || !isWorkspaceFilesVisible()) {
+    applyWorkspaceTreeSplit(filesHost);
+    return;
+  }
+  const ws = getWsState(pod.id);
+  const layout = computeFilesLayoutState(ws, filesHost, breakpoint);
+  const compact = layout.effectiveLayout === "toggle";
+
+  filesHost.dataset.treeMode = layout.mode;
+  filesHost.dataset.effectiveLayout = layout.effectiveLayout;
+  filesHost.dataset.breakpoint = layout.breakpoint;
+  filesHost.classList.toggle("has-file", layout.hasFile);
+  filesHost.classList.toggle("files-layout-docked", layout.effectiveLayout === "docked");
+  filesHost.classList.toggle("files-layout-toggle", layout.effectiveLayout === "toggle");
+  filesHost.classList.toggle("ws-files-compact", compact);
+  filesHost.classList.toggle("tree-collapsed", layout.effectiveLayout === "docked" && layout.hasFile && layout.treeCollapsed);
+  filesHost.classList.toggle("tree-visible", layout.treeVisible);
+  filesHost.classList.toggle("is-side-by-side", layout.sideBySide);
+
+  pane.classList.toggle("has-file", layout.hasFile);
   pane.classList.toggle("ws-files-compact", compact);
-  pane.classList.toggle("tree-visible", treeVisible);
-  const host = workspaceFilesHost();
-  if (host && host.innerHTML !== "") {
-    flushPendingViewerTargetScroll(host, ws);
+  pane.classList.toggle("tree-visible", layout.treeVisible);
+  pane.classList.toggle(
+    "files-docked",
+    layout.breakpoint !== "phone" &&
+      (layout.mode === "docked" || (layout.mode === "auto" && layout.breakpoint === "wide"))
+  );
+
+  // Sync mode segmented buttons and tree expand/toggle tooltip in-place across live DOM.
+  filesHost.querySelectorAll('.ws-tree-mode-seg [data-action="ws-set-tree-mode"]').forEach((btn) => {
+    const active = btn.dataset.mode === layout.mode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+  filesHost.querySelectorAll(".ws-tree-toggle-btn").forEach((btn) => {
+    const tip =
+      layout.breakpoint === "phone"
+        ? "Back to file tree"
+        : layout.effectiveLayout === "docked"
+          ? "Expand file tree"
+          : "Show file tree";
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+    btn.setAttribute("aria-expanded", String(layout.treeVisible));
+  });
+
+  applyWorkspaceTreeSplit(filesHost);
+  if (filesHost.innerHTML !== "") {
+    flushPendingViewerTargetScroll(filesHost, ws);
   }
 }
 
-// Apply (or clear) a custom pixel width for .ws-tree-rail inside #ws-files-host
-// when the tree rail and file/directory viewer sit side-by-side. Initial width
-// (232px) is treated as the minimum, and widening always leaves >= 120px of
-// reachable preview pane on the right.
+function syncCompactFilesClass(pane) {
+  syncFilesLayoutClasses(pane);
+}
+
+function setFilesTreeMode(mode) {
+  const next = normalizeFilesTreeMode(mode);
+  state.filesTreeMode = next;
+  storageSet(FILES_TREE_MODE_KEY, next);
+  if (next === "docked" && state.filesTreeCollapsed) {
+    state.filesTreeCollapsed = false;
+    storageSet(FILES_TREE_COLLAPSED_KEY, "0");
+  }
+  const pod = selectedPod();
+  const ws = pod && getWsState(pod.id);
+  const pane = $("#workspace-pane");
+  if (pane) {
+    applyWorkspaceSplit(pane);
+  }
+  const host = workspaceFilesHost();
+  const effLayout = computeEffectiveFilesLayout(host);
+  const wasShowingCompactTree = Boolean(ws && ws.showTreeInCompactViewer);
+  const shouldExitCompactTree =
+    wasShowingCompactTree &&
+    ((next === "toggle" && hasWorkspaceViewerOpen(ws)) || effLayout === "docked");
+  if (ws && shouldExitCompactTree) {
+    ws.showTreeInCompactViewer = false;
+    if (isNarrowWorkspace() && state.mobileActivePane === "files") {
+      popMobileWsLayers(1);
+    }
+  }
+  if (pane) {
+    syncFilesLayoutClasses(pane);
+    applyWorkspaceSplit(pane);
+  }
+  if (pod && ws && shouldExitCompactTree) {
+    renderWorkspaceTreeIfVisible(pod.id);
+    if (host) flushPendingViewerTargetScroll(host, ws);
+  } else if (host && pod && ws) {
+    host.dataset.signature = wsSignature(pod, ws);
+  }
+  if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
+}
+
+function setFilesTreeCollapsed(collapsed) {
+  state.filesTreeCollapsed = Boolean(collapsed);
+  storageSet(FILES_TREE_COLLAPSED_KEY, state.filesTreeCollapsed ? "1" : "0");
+  const pane = $("#workspace-pane");
+  if (pane) syncFilesLayoutClasses(pane);
+  const pod = selectedPod();
+  const host = workspaceFilesHost();
+  if (host && pod) host.dataset.signature = wsSignature(pod, getWsState(pod.id));
+}
+
+function toggleFilesTreeCollapsed() {
+  setFilesTreeCollapsed(!state.filesTreeCollapsed);
+}
+
+function renderFilesTreeModeControl() {
+  const mode = normalizeFilesTreeMode(state.filesTreeMode);
+  return `
+    <div class="ws-seg ws-tree-mode-seg" role="group" aria-label="File tree layout mode">
+      <button type="button" class="ws-seg-btn ${mode === "auto" ? "active" : ""}" data-action="ws-set-tree-mode" data-mode="auto" aria-pressed="${mode === "auto"}" title="Auto layout: docked side-by-side when wide (≥540px), toggle when narrow">Auto</button>
+      <button type="button" class="ws-seg-btn ${mode === "docked" ? "active" : ""}" data-action="ws-set-tree-mode" data-mode="docked" aria-pressed="${mode === "docked"}" title="Docked layout: keep file tree and viewer side-by-side">Docked</button>
+      <button type="button" class="ws-seg-btn ${mode === "toggle" ? "active" : ""}" data-action="ws-set-tree-mode" data-mode="toggle" aria-pressed="${mode === "toggle"}" title="Toggle layout: switch between full-width tree and full-width viewer">Toggle</button>
+    </div>`;
+}
+
+// Apply (or clear) a custom pixel width for .ws-tree-rail/.ws-tree-col inside #ws-files-host
+// when the tree column and file/directory viewer sit side-by-side in docked layout.
 function applyWorkspaceTreeSplit(host) {
   const pane = $("#workspace-pane");
   host = host || workspaceFilesHost();
@@ -19101,41 +19832,23 @@ function applyWorkspaceTreeSplit(host) {
   const rail = host.querySelector(".ws-tree-rail");
   if (!rail) return;
   const viewer = host.querySelector(".ws-viewer-col");
-  const bp = pane.dataset.breakpoint || workspaceBreakpoint();
-  const compact = pane.classList.contains("ws-files-compact");
-  const sideBySide = Boolean(viewer) && pane.classList.contains("has-file") && !compact && (bp === "wide" || bp === "narrow");
-  if (!sideBySide || state.workspaceTreePx === null) {
+  const sideBySide = Boolean(viewer) && host.classList.contains("is-side-by-side");
+  const customPx = state.filesTreeWidth !== null ? state.filesTreeWidth : state.workspaceTreePx;
+  if (!sideBySide || customPx === null) {
     rail.style.width = "";
     rail.style.flex = "";
     return;
   }
   const hostWidth = host.clientWidth || pane.clientWidth || 0;
+  const minTreePx =
+    hostWidth > 0 && hostWidth < WS_FILES_SIDE_BY_SIDE_MIN_PX ? WS_TREE_NARROW_MIN_PX : WS_TREE_MIN_PX;
   const maxTreePx =
     hostWidth > 0
-      ? Math.max(WS_TREE_MIN_PX, Math.floor(hostWidth - WS_PREVIEW_MIN_SLIVER_PX - WS_TREE_RESIZER_PX))
-      : Math.max(WS_TREE_MIN_PX, state.workspaceTreePx);
-  const clamped = Math.min(Math.max(state.workspaceTreePx, WS_TREE_MIN_PX), maxTreePx);
+      ? Math.max(minTreePx, Math.floor(hostWidth - WS_PREVIEW_MIN_SLIVER_PX - WS_TREE_RESIZER_PX))
+      : Math.max(minTreePx, customPx);
+  const clamped = Math.min(Math.max(customPx, minTreePx), maxTreePx);
   rail.style.width = clamped + "px";
   rail.style.flex = "0 0 " + clamped + "px";
-}
-
-function renderWsSplitOrientationBtn() {
-  if (!isWorkspaceSplitVisible()) return "";
-  const orient = effectiveSplitOrientation();
-  const canFlip = canFlipSplitOrientation();
-  const isVert = orient === "vertical";
-  const icon = isVert
-    ? `<svg class="ws-orient-icon" width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><line x1="7" y1="1.5" x2="7" y2="12.5" stroke="currentColor" stroke-width="1.4"/></svg>`
-    : `<svg class="ws-orient-icon" width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><line x1="1.5" y1="7" x2="12.5" y2="7" stroke="currentColor" stroke-width="1.4"/></svg>`;
-  const label = isVert ? "Vertical" : "Horizontal";
-  const tip = isVert
-    ? canFlip
-      ? "Vertical split (Files & Terminal side-by-side) — click to switch to horizontal stacked split"
-      : "Vertical split (Files & Terminal side-by-side) — make window taller to allow stacked split"
-    : canFlip
-      ? "Horizontal split (Files top, Terminal bottom) — click to switch to vertical side-by-side split"
-      : "Horizontal split (Files top, Terminal bottom) — widen window to allow vertical side-by-side split";
-  return `<button type="button" class="ws-orient-btn" data-action="toggle-workspace-split-orientation" ${canFlip ? "" : "disabled"} title="${escAttr(tip)}" aria-label="${escAttr(tip)}">${icon}<span class="ws-orient-label">${label}</span></button>`;
 }
 
 function renderWsTopSwitcher(_pod) {
@@ -19145,22 +19858,12 @@ function renderWsTopSwitcher(_pod) {
   return `
     <div class="ws-view-bar">
       ${renderWsViewPill()}
-      ${renderWsSplitOrientationBtn()}
       <button type="button" class="icon-btn ws-view-close" data-action="set-workspace-view" data-view="hidden" title="Hide panel" aria-label="Hide panel">×</button>
     </div>`;
 }
 
-// Set the responsive classes (breakpoint, ws-files-compact, has-file, tree-visible)
-// that drive how the tree rail + viewer columns share the Files pane's width.
-function applyWorkspacePaneClasses(pane, _pod, ws) {
-  const breakpoint = workspaceBreakpoint();
-  const hasFile = hasWorkspaceViewerOpen(ws);
-  pane.dataset.breakpoint = breakpoint;
-  pane.classList.toggle("has-file", hasFile);
-  const compact = isWorkspaceFilesCompact(pane, breakpoint);
-  const treeVisible = !hasFile || !compact || Boolean(ws && ws.showTreeInCompactViewer);
-  pane.classList.toggle("ws-files-compact", compact);
-  pane.classList.toggle("tree-visible", treeVisible);
+function applyWorkspacePaneClasses(pane, _pod, _ws) {
+  syncFilesLayoutClasses(pane);
 }
 
 function renderPaneSwitcher() {
@@ -19199,39 +19902,30 @@ function renderPaneSwitcher() {
     </div>`;
 }
 
-// Compact Files / Terminal toggle control for wide/medium thread-head + workspace
-// top bar. When `canSplitWorkspace()` is true, Files and Terminal toggle
-// independently so both can be open simultaneously.
+// Topbar workspace tool pill (Files, Terminal, Preview). Each button toggles its
+// singleton workspace tile on click and is also draggable onto any workspace tile
+// for directional splitting or center-swap.
 function renderWsViewPill() {
   const pod = selectedPod();
   const live = Boolean(pod && pod.vm_status && pod.vm_status.tmux_active);
-  const v = activeWorkspaceView();
-  const filesOn = v === "files" || v === "split";
-  const termOn = v === "terminal" || v === "split";
-  const previewOn = v === "preview";
-  const canSplit = canSplitWorkspace();
-  const filesTitle =
-    filesOn && termOn
-      ? "Hide Files (keep Terminal open)"
-      : filesOn
-        ? "Hide Files"
-        : termOn && canSplit
-          ? "Show Files alongside Terminal"
-          : "Show Files";
-  const termTitle =
-    termOn && filesOn
-      ? "Hide Terminal (keep Files open)"
-      : termOn
-        ? "Hide Terminal"
-        : filesOn && canSplit
-          ? "Show Terminal alongside Files"
-          : "Show Terminal";
-  const previewTitle = previewOn ? "Hide Preview" : "Show Preview";
+  const openSet = new Set(isNarrowWorkspace() ? [] : getVisibleWsTools());
+  const filesOn = openSet.has("files");
+  const termOn = openSet.has("terminal");
+  const previewOn = openSet.has("preview");
+  const openCount = openSet.size;
+  const tipFor = (label, on) =>
+    on
+      ? openCount > 1
+        ? `Hide ${label} (or drag onto a tile to swap/split)`
+        : `Hide ${label}`
+      : openCount > 0
+        ? `Show ${label} alongside open panes (or drag onto a tile to place)`
+        : `Show ${label}`;
   return `
     <div class="ws-view-pill">
-      <button type="button" class="ws-view-pill-btn ${filesOn ? "active" : ""}" data-action="set-workspace-view" data-view="files" aria-pressed="${filesOn}" title="${escAttr(filesTitle)}">📁 Files</button>
-      <button type="button" class="ws-view-pill-btn ${termOn ? "active" : ""}" data-action="set-workspace-view" data-view="terminal" aria-pressed="${termOn}" title="${escAttr(termTitle)}">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
-      ${state.podPreviewEnabled ? `<button type="button" class="ws-view-pill-btn ${previewOn ? "active" : ""}" data-action="set-workspace-view" data-view="preview" aria-pressed="${previewOn}" title="${escAttr(previewTitle)}">🌐 Preview</button>` : ""}
+      <button type="button" class="ws-view-pill-btn ${filesOn ? "active" : ""}" draggable="true" data-ws-drag-tool="files" data-action="set-workspace-view" data-view="files" aria-pressed="${filesOn}" title="${escAttr(tipFor("Files", filesOn))}">📁 Files</button>
+      <button type="button" class="ws-view-pill-btn ${termOn ? "active" : ""}" draggable="true" data-ws-drag-tool="terminal" data-action="set-workspace-view" data-view="terminal" aria-pressed="${termOn}" title="${escAttr(tipFor("Terminal", termOn))}">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
+      ${state.podPreviewEnabled ? `<button type="button" class="ws-view-pill-btn ${previewOn ? "active" : ""}" draggable="true" data-ws-drag-tool="preview" data-action="set-workspace-view" data-view="preview" aria-pressed="${previewOn}" title="${escAttr(tipFor("Preview", previewOn))}">🌐 Preview</button>` : ""}
     </div>`;
 }
 
@@ -19313,7 +20007,8 @@ function renderTreeChildren(ws, dirPath, depth, rows) {
 
 function renderWorkspaceTreeHeader(pod, ws) {
   const rootActive = Boolean(ws && !ws.filePath && ws.dirPath === "/workspace");
-  const showPreviewBtn = Boolean(ws && ws.showTreeInCompactViewer && hasWorkspaceViewerOpen(ws));
+  const hasViewer = hasWorkspaceViewerOpen(ws);
+  const showPreviewBtn = Boolean(ws && ws.showTreeInCompactViewer && hasViewer);
   return `
     <div class="ws-tree-title-row">
       <div class="ws-tree-title">
@@ -19321,11 +20016,15 @@ function renderWorkspaceTreeHeader(pod, ws) {
         <span class="ws-tree-title-text ${rootActive ? "active" : ""}" data-action="ws-open-dir" data-path="/workspace" draggable="true" data-ws-drag-path="/workspace" data-ws-drag-kind="dir" title="Click to preview /workspace · Drag into chat to reference">/workspace</span>
       </div>
       ${showPreviewBtn ? `<button type="button" class="btn small ghost ws-tree-preview-btn" data-action="ws-toggle-tree" title="Return to open preview">Preview →</button>` : ""}
+      <button type="button" class="btn small ghost ws-icon-only-btn ws-tree-collapse-btn" data-action="ws-toggle-tree-collapse" title="Collapse file tree" aria-label="Collapse file tree" aria-expanded="true">${ICON_WS_TREE_COLLAPSE}</button>
     </div>
     <div class="ws-tree-actions-row">
-      <button type="button" class="btn small ghost" data-action="ws-upload-pick" title="Upload files into /workspace">⬆ Upload</button>
-      <button type="button" class="btn small ghost" data-action="ws-collapse-all" title="Collapse all folders">⊟ Collapse</button>
-      <button type="button" class="btn small ghost ws-tree-refresh-btn" data-action="ws-refresh" title="Refresh files">↻</button>
+      ${renderFilesTreeModeControl()}
+      <div class="ws-tree-icon-actions">
+        <button type="button" class="btn small ghost ws-icon-only-btn ws-upload-btn" data-action="ws-upload-pick" title="Upload files into /workspace" aria-label="Upload files into /workspace">${ICON_WS_UPLOAD}</button>
+        <button type="button" class="btn small ghost ws-icon-only-btn ws-collapse-all-btn" data-action="ws-collapse-all" title="Collapse all folders" aria-label="Collapse all folders">${ICON_WS_COLLAPSE_ALL}</button>
+        <button type="button" class="btn small ghost ws-icon-only-btn ws-tree-refresh-btn" data-action="ws-refresh" title="Refresh files" aria-label="Refresh files">↻</button>
+      </div>
     </div>`;
 }
 
@@ -19432,7 +20131,9 @@ function renderViewerHeader(ws, pod) {
   const copyBtn = f && f.content ? `<button type="button" class="btn small ghost" data-action="ws-copy" title="Copy content">Copy</button>` : "";
   const lineBadge = renderViewerTargetBadge(ws);
   const isPhone = workspaceBreakpoint() === "phone";
-  const treeToggle = `<button type="button" class="btn small ghost ws-tree-toggle-btn" data-action="ws-toggle-tree" title="${isPhone ? "Back to tree" : "Toggle tree"}">${isPhone ? "← Tree" : "🌲 Tree"}</button>`;
+  const effLayout = computeEffectiveFilesLayout();
+  const treeTip = isPhone ? "Back to file tree" : effLayout === "docked" ? "Expand file tree" : "Show file tree";
+  const treeToggle = `<button type="button" class="btn small ghost ws-icon-only-btn ws-tree-toggle-btn" data-action="ws-toggle-tree" title="${escAttr(treeTip)}" aria-label="${escAttr(treeTip)}">${ICON_WS_TREE_EXPAND}</button>`;
   const langInfo =
     f && f.content != null && (f.kind === "text" || ((isMarkdown || isSvg) && ws.mdView === "raw"))
       ? detectCodeLanguage(f.path || f.name || ws.filePath, f.content)
@@ -19441,8 +20142,11 @@ function renderViewerHeader(ws, pod) {
   return `
     <div class="ws-viewer-header">
       <div class="ws-viewer-breadcrumb">
+        ${treeToggle}
         <span class="ws-file-icon">${fileIcon(name)}</span>
         <div class="ws-crumbs">${renderViewerBreadcrumb(ws)}</div>
+        ${renderFilesTreeModeControl()}
+        <button type="button" class="btn small ghost ws-viewer-close-btn" data-action="ws-close-file" title="Close file" aria-label="Close file">×</button>
       </div>
       <div class="ws-file-toolbar">
         <span class="ws-file-size">${f ? fmtBytes(f.total_size) : ""}</span>
@@ -19451,9 +20155,7 @@ function renderViewerHeader(ws, pod) {
         <span class="ws-file-toolbar-spacer"></span>
         ${showMdToggle ? `<div class="ws-seg">${tabs.map(([v, l]) => `<button type="button" class="ws-seg-btn ${ws.mdView === v ? "active" : ""}" data-action="ws-set-md-view" data-view="${v}">${l}</button>`).join("")}</div>` : ""}
         ${copyBtn}
-        ${f ? `<a class="btn small ghost" href="${escAttr(dlHref)}" download="${escAttr(dlName)}" title="Download ${escAttr(dlName)}">⬇</a>` : ""}
-        ${treeToggle}
-        <button type="button" class="btn small ghost" data-action="ws-close-file" title="Close file">×</button>
+        ${f ? `<a class="btn small ghost" href="${escAttr(dlHref)}" download="${escAttr(dlName)}" title="Download ${escAttr(dlName)}" aria-label="Download ${escAttr(dlName)}">⬇</a>` : ""}
       </div>
     </div>`;
 }
@@ -19506,12 +20208,17 @@ function renderDirectoryViewerHeader(ws, pod, entries) {
   const order = ws.galleryOrder || "asc";
   const zoom = ws.galleryZoom;
   const isPhone = workspaceBreakpoint() === "phone";
-  const treeToggle = `<button type="button" class="btn small ghost ws-tree-toggle-btn" data-action="ws-toggle-tree" title="${isPhone ? "Back to tree" : "Toggle tree"}">${isPhone ? "← Tree" : "🌲 Tree"}</button>`;
+  const effLayout = computeEffectiveFilesLayout();
+  const treeTip = isPhone ? "Back to file tree" : effLayout === "docked" ? "Expand file tree" : "Show file tree";
+  const treeToggle = `<button type="button" class="btn small ghost ws-icon-only-btn ws-tree-toggle-btn" data-action="ws-toggle-tree" title="${escAttr(treeTip)}" aria-label="${escAttr(treeTip)}">${ICON_WS_TREE_EXPAND}</button>`;
   return `
     <div class="ws-viewer-header">
       <div class="ws-viewer-breadcrumb">
+        ${treeToggle}
         <span class="ws-file-icon">📂</span>
         <div class="ws-crumbs">${renderViewerBreadcrumb(ws)}</div>
+        ${renderFilesTreeModeControl()}
+        <button type="button" class="btn small ghost ws-viewer-close-btn" data-action="ws-close-file" title="Close directory preview" aria-label="Close directory preview">×</button>
       </div>
       <div class="ws-file-toolbar ws-dir-toolbar">
         <span class="ws-dir-summary">${esc(summary)}</span>
@@ -19528,8 +20235,6 @@ function renderDirectoryViewerHeader(ws, pod, entries) {
           <button type="button" class="icon-btn ws-zoom-step" data-action="ws-gallery-zoom-step" data-delta="32" aria-label="Larger thumbnails">+</button>
         </div>
         <span class="ws-file-toolbar-spacer"></span>
-        ${treeToggle}
-        <button type="button" class="btn small ghost" data-action="ws-close-file" title="Close directory preview">×</button>
       </div>
     </div>`;
 }
@@ -19684,7 +20389,12 @@ function scrollViewerToActiveTarget(pane, ws, opts = {}) {
 }
 
 function isViewerHiddenBehindCompactTree(pane, ws) {
-  if (!pane || !ws || !ws.showTreeInCompactViewer) return false;
+  if (!ws || !ws.showTreeInCompactViewer) return false;
+  const host = workspaceFilesHost();
+  if (host && host.dataset.effectiveLayout) {
+    return host.dataset.effectiveLayout === "toggle";
+  }
+  if (!pane) return false;
   return pane.classList.contains("ws-files-compact") || pane.dataset.breakpoint === "phone";
 }
 
@@ -19746,6 +20456,8 @@ function wsSignature(pod, ws) {
     ws.endLine,
     ws.anchor || "",
     ws.showTreeInCompactViewer ? 1 : 0,
+    normalizeFilesTreeMode(state.filesTreeMode),
+    state.filesTreeCollapsed ? 1 : 0,
     workspaceBreakpoint() === "phone" ? 1 : 0,
     ws.gallerySort,
     ws.galleryOrder,
@@ -19851,14 +20563,14 @@ function renderWorkspacePane(pod, ws) {
   const jumpingToHighlight = hasPendingViewerTargetScroll(pane, ws);
 
   host.innerHTML = `
-    <div class="ws-tree-rail">
+    <div class="ws-tree-rail ws-tree-col">
       <div class="ws-tree-header">${renderWorkspaceTreeHeader(pod, ws)}</div>
       ${renderWorkspaceUploadStatus(ws)}
       <div class="ws-tree-scroll">${renderWorkspaceTreeRows(ws, pod)}</div>
     </div>
-    ${hasViewer ? `<div class="ws-tree-resizer" id="ws-tree-resizer" role="separator" aria-orientation="vertical" aria-label="Resize file browser tree" title="Drag to widen file tree (double-click to reset)"></div><div class="ws-viewer-col">${renderViewerContent(pod, ws)}</div>` : ""}`;
+    ${hasViewer ? `<div class="ws-tree-resizer" id="ws-tree-resizer" role="separator" aria-orientation="vertical" aria-label="Resize file browser tree" title="Drag to resize file tree (double-click to reset)"></div><div class="ws-viewer-col">${renderViewerContent(pod, ws)}</div>` : ""}`;
 
-  applyWorkspaceTreeSplit(host);
+  syncFilesLayoutClasses(pane);
 
   const treeScroll = host.querySelector(".ws-tree-scroll");
   if (treeScroll) {
@@ -19893,7 +20605,8 @@ function renderWorkspaceTree(pod, ws) {
   const rail = host.querySelector(".ws-tree-rail");
   const header = rail && rail.querySelector(".ws-tree-header");
   const scroll = rail && rail.querySelector(".ws-tree-scroll");
-  if (!header || !scroll) {
+  const hasViewer = hasWorkspaceViewerOpen(ws);
+  if (!header || !scroll || host.dataset.podId !== pod.id || Boolean(host.querySelector(".ws-viewer-col")) !== hasViewer) {
     renderWorkspacePane(pod, ws);
     return;
   }
@@ -19917,7 +20630,7 @@ function renderWorkspaceViewer(pod, ws, opts = {}) {
   const host = workspaceFilesHost();
   if (!host) return;
   const col = host.querySelector(".ws-viewer-col");
-  if (!col) {
+  if (!col || host.dataset.podId !== pod.id) {
     renderWorkspacePane(pod, ws);
     const pane = $("#workspace-pane");
     if (pane) applyWorkspaceSplit(pane);
@@ -20012,9 +20725,8 @@ function syncWorkspacePane() {
   const pane = $("#workspace-pane");
   if (!pane || !pod) return;
   if (pane.hidden) return;
-  if (activeWorkspaceView() === "preview") {
+  if (isWorkspacePreviewVisible()) {
     syncPodPreviewPane(pod);
-    return;
   }
   if (isWorkspaceTerminalVisible()) {
     syncTerminalPane(pod);
@@ -20073,6 +20785,7 @@ function syncWorkspacePane() {
   const host = workspaceFilesHost();
   const sig = wsSignature(pod, ws);
   if (host && host.dataset.podId === pod.id && host.dataset.signature === sig && host.innerHTML !== "") {
+    syncFilesLayoutClasses(pane);
     return; // preserve scroll position, image preview, and text selection across chat updates
   }
   renderWorkspacePane(pod, ws);
@@ -20080,51 +20793,18 @@ function syncWorkspacePane() {
 
 function setWorkspaceView(view, opts = {}) {
   if (isNarrowWorkspace()) {
+    if (view === "preview" && !state.podPreviewEnabled) return;
     setMobileActivePane(view === "files" || view === "terminal" || view === "preview" ? view : "chat", { skipLayout: true });
   } else if (view === "hidden") {
-    state.workspaceView = "hidden";
-    persistWorkspaceView();
-  } else if (view === "preview") {
-    if (!state.podPreviewEnabled) return;
-    state.workspaceView = !opts.force && activeWorkspaceView() === "preview" ? "hidden" : "preview";
-    persistWorkspaceView();
+    state.wsTileRoot = null;
+    persistWsTileLayout();
   } else if (view === "split") {
-    state.workspaceView = canSplitWorkspace() ? "split" : state.workspacePrimaryPane || "files";
-    persistWorkspaceView();
-  } else if (view === "files" || view === "terminal") {
-    const eff = activeWorkspaceView();
-    const filesOn = eff === "files" || eff === "split";
-    const termOn = eff === "terminal" || eff === "split";
-    const canSplit = canSplitWorkspace();
-    if (opts.force) {
-      state.workspacePrimaryPane = view;
-      persistWorkspacePrimaryPane();
-      if (canSplit) {
-        const nextFiles = view === "files" ? true : filesOn;
-        const nextTerm = view === "terminal" ? true : termOn;
-        state.workspaceView = nextFiles && nextTerm ? "split" : nextFiles ? "files" : "terminal";
-      } else {
-        state.workspaceView = view;
-      }
-    } else if (canSplit) {
-      const nextFiles = view === "files" ? !filesOn : filesOn;
-      const nextTerm = view === "terminal" ? !termOn : termOn;
-      if (view === "files" && nextFiles) state.workspacePrimaryPane = "files";
-      else if (view === "terminal" && nextTerm) state.workspacePrimaryPane = "terminal";
-      else if (nextFiles) state.workspacePrimaryPane = "files";
-      else if (nextTerm) state.workspacePrimaryPane = "terminal";
-      persistWorkspacePrimaryPane();
-      state.workspaceView = nextFiles && nextTerm ? "split" : nextFiles ? "files" : nextTerm ? "terminal" : "hidden";
-    } else {
-      if (eff === view) {
-        state.workspaceView = "hidden";
-      } else {
-        state.workspaceView = view;
-        state.workspacePrimaryPane = view;
-        persistWorkspacePrimaryPane();
-      }
-    }
-    persistWorkspaceView();
+    openWsTool("files", { skipRender: true });
+    openWsTool("terminal", { skipRender: true });
+  } else if (isValidWsTool(view)) {
+    if (!isAllowedWsTool(view)) return;
+    if (opts.force) openWsTool(view, { skipRender: true });
+    else toggleWsTool(view, { skipRender: true });
   }
   applyWorkspaceLayout();
   syncWorkspacePane();
@@ -20132,26 +20812,8 @@ function setWorkspaceView(view, opts = {}) {
   if (selectedBot()) updateThreadHead(selectedBot());
 }
 
-function toggleWorkspaceSplitOrientation() {
-  if (!canFlipSplitOrientation()) return;
-  const cur = effectiveSplitOrientation();
-  state.workspaceSplitOrientation = cur === "vertical" ? "horizontal" : "vertical";
-  persistWorkspaceSplitOrientation();
-  applyWorkspaceLayout();
-  syncWorkspacePane();
-  requestAnimationFrame(fitActiveTerminal);
-}
-
 function ensureWorkspaceFilesOpen() {
-  state.workspacePrimaryPane = "files";
-  persistWorkspacePrimaryPane();
-  if (state.workspaceView === "files" || state.workspaceView === "split") return;
-  if (state.workspaceView === "terminal" && canSplitWorkspace()) {
-    state.workspaceView = "split";
-  } else {
-    state.workspaceView = "files";
-  }
-  persistWorkspaceView();
+  openWsTool("files", { skipRender: true });
 }
 
 function closeWorkspaceFile(ws) {
@@ -20215,6 +20877,7 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
   ws._revealPath = p;
   ws.showTreeInCompactViewer = false;
   applyWorkspaceLayout();
+  syncResponsiveChatTiling();
   if (isDir) {
     closeWorkspaceFile(ws);
     ws.dirPath = p;
@@ -20304,6 +20967,7 @@ function openWorkspaceDirectory(podId, dirPath, opts = {}) {
   persistOpenDirsForPod(podId, ws.openDirs);
   if (!ws.dirEntries.has(normalized)) void ensureWorkspaceDir(podId, normalized);
   applyWorkspaceLayout();
+  syncResponsiveChatTiling();
   renderWorkspacePaneIfVisible(podId);
   if (selectedBot()) updateThreadHead(selectedBot());
 }
@@ -21098,7 +21762,7 @@ function readWsPathDrag(e) {
 }
 
 function hasExternalFileDrag(e) {
-  return !hasWsPathDrag(e) && Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
+  return !hasWsPathDrag(e) && !hasWsToolDrag(e) && Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
 }
 
 function resolveWorkspaceUploadTargetDir(e, ws) {
@@ -22180,6 +22844,7 @@ function updateTerminalToolbar(pod, ctrl) {
 }
 
 function renderTerminalLocked(host, pod) {
+  if (pod) host.dataset.podId = pod.id;
   host.innerHTML = `
     <div class="ws-locked term-locked">
       <div class="ws-locked-icon">🔒</div>
@@ -22189,10 +22854,12 @@ function renderTerminalLocked(host, pod) {
 }
 
 function renderTerminalChecking(host, pod) {
+  if (pod) host.dataset.podId = pod.id;
   host.innerHTML = `<div class="ws-loading"><span class="spinner"></span> Checking tmux status…</div>`;
 }
 
 function renderTerminalOff(host, pod, opts = {}) {
+  if (pod) host.dataset.podId = pod.id;
   if (opts.locked) {
     renderTerminalLocked(host, pod);
     return;
@@ -22214,6 +22881,7 @@ function renderTerminalOff(host, pod, opts = {}) {
 }
 
 function renderTerminalDetached(host, pod, ctrl) {
+  if (pod) host.dataset.podId = pod.id;
   host.innerHTML = `
     <div class="term-off">
       <div class="term-off-icon">&gt;_</div>
@@ -22227,6 +22895,7 @@ function renderTerminalDetached(host, pod, ctrl) {
 }
 
 function renderTerminalActive(host, pod, ctrl) {
+  if (pod) host.dataset.podId = pod.id;
   const stage = host.querySelector("#ws-xterm-stage");
   if (!stage || !ctrl.term) {
     host.innerHTML = `
@@ -22697,7 +23366,7 @@ function renderPodPreviewOverlay() {
       break;
     case "asleep":
       html = box("💤", "The Pod is asleep", "Its container is not running, so nothing is listening. Start it from the Terminal, start your server, then try again.",
-        `<button type="button" class="btn small primary" data-action="set-workspace-view" data-view="terminal">&gt;_ Open Terminal</button>${retry}`);
+        `<button type="button" class="btn small primary" data-action="set-workspace-view" data-view="terminal" data-force="1">&gt;_ Open Terminal</button>${retry}`);
       break;
     case "unreachable": {
       const origin = podPreview.origin;
@@ -23009,6 +23678,7 @@ function connectPodTerminal(pod, mode) {
   ctrl.status = "connecting";
   ctrl.mode = mode;
   ctrl.errorMsg = "";
+  host.dataset.podId = pod.id;
 
   host.innerHTML = `
     <div class="term-session">
@@ -23353,72 +24023,305 @@ function setupWorkspaceResizer() {
   });
 }
 
-function setupWorkspaceInnerResizer() {
+let activeWsToolDrag = null; // { tool: "files" | "terminal" | "preview" } | null
+
+function hasWsToolDrag(e) {
+  if (activeWsToolDrag && activeWsToolDrag.tool) return true;
+  if (!e || !e.dataTransfer) return false;
+  return Array.from(e.dataTransfer.types || []).includes(WS_TOOL_DRAG_MIME);
+}
+
+function readWsToolDrag(e) {
+  if (activeWsToolDrag && isAllowedWsTool(activeWsToolDrag.tool)) return activeWsToolDrag.tool;
+  try {
+    if (e && e.dataTransfer) {
+      const t = String(e.dataTransfer.getData(WS_TOOL_DRAG_MIME) || "").trim();
+      if (isAllowedWsTool(t)) return t;
+    }
+  } catch {
+    /* ignore */
+  }
+  return "";
+}
+
+function clearAllWsTileDropOverlays(exceptTileEl = null) {
+  $$("#workspace-pane .ws-tile-drop-overlay").forEach((ov) => {
+    if (exceptTileEl && ov.parentElement === exceptTileEl) return;
+    if (!ov.hidden) {
+      ov.hidden = true;
+      ov.innerHTML = "";
+      delete ov.dataset.zoneKey;
+    }
+  });
+}
+
+function renderWsTileDropOverlay(tileEl, zone, labelText) {
+  if (!tileEl) return;
+  clearAllWsTileDropOverlays(tileEl);
+  const ov = tileEl.querySelector(".ws-tile-drop-overlay");
+  if (!ov) return;
+  const key = `${zone}|${labelText}`;
+  if (!ov.hidden && ov.dataset.zoneKey === key) return;
+  ov.dataset.zoneKey = key;
+  ov.hidden = false;
+  ov.innerHTML = `
+    <div class="ws-tile-drop-preview zone-${escAttr(zone)}">
+      <span class="ws-tile-drop-label">${esc(labelText)}</span>
+    </div>`;
+}
+
+let wsToolDragJustEndedAt = 0;
+
+function cleanupWsToolDragUI() {
+  if (activeWsToolDrag) wsToolDragJustEndedAt = Date.now();
+  activeWsToolDrag = null;
+  document.body.classList.remove("ws-tool-dragging");
+  $$("#workspace-pane .ws-tile.is-tile-dragging").forEach((el) => el.classList.remove("is-tile-dragging"));
+  $$(".ws-view-pill-btn.is-ws-dragging").forEach((el) => el.classList.remove("is-ws-dragging"));
+  clearAllWsTileDropOverlays();
+}
+
+function setupWorkspaceTileDragAndResizers() {
   const pane = $("#workspace-pane");
   if (!pane) return;
-  let activeHandle = null;
+  const shellEl = document.querySelector(".shell");
+  let lastWsTileHeadBtnDown = false;
+  let activeResizerDrag = null; // { handle, splitEl, splitId, dir, pointerId }
+
+  const markFocusedWsTool = (tool) => {
+    if (!isValidWsTool(tool) || isNarrowWorkspace()) return;
+    const changed = state.wsLastFocusedTool !== tool;
+    state.wsLastFocusedTool = tool;
+    if (pane.classList.contains("is-ws-multi-tile")) {
+      $$("#workspace-pane .ws-tile").forEach((el) => {
+        el.classList.toggle("is-focused", el.dataset.wsTool === tool);
+      });
+    }
+    if (changed) persistWsTileLayout();
+  };
+
+  pane.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (!e.target || typeof e.target.closest !== "function") return;
+      lastWsTileHeadBtnDown = Boolean(e.target.closest(".ws-tile-head button, .ws-tile-head .icon-btn"));
+      if (e.target.closest('[data-action="close-ws-tool"]') || e.target.closest(".ws-tile-resizer")) return;
+      const tileEl = e.target.closest(".ws-tile[data-ws-tool]");
+      if (tileEl && tileEl.dataset.wsTool) {
+        markFocusedWsTool(tileEl.dataset.wsTool);
+      }
+    },
+    true
+  );
+
+  pane.addEventListener("focusin", (e) => {
+    if (!e.target || typeof e.target.closest !== "function") return;
+    if (e.target.closest('[data-action="close-ws-tool"]')) return;
+    const tileEl = e.target.closest(".ws-tile[data-ws-tool]");
+    if (tileEl && tileEl.dataset.wsTool) {
+      markFocusedWsTool(tileEl.dataset.wsTool);
+    }
+  });
+
+  // Drag start from either a .ws-tile-head OR any topbar .ws-view-pill-btn.
+  document.addEventListener("dragstart", (e) => {
+    if (!e.target || typeof e.target.closest !== "function") return;
+    const pillBtn = e.target.closest(".ws-view-pill-btn[data-ws-drag-tool]");
+    const headEl = !pillBtn ? e.target.closest(".ws-tile-head[data-ws-drag-tool]") : null;
+    if (!pillBtn && !headEl) return;
+    if (isNarrowWorkspace() || (headEl && lastWsTileHeadBtnDown)) {
+      e.preventDefault();
+      return;
+    }
+    const tool = (pillBtn || headEl).dataset.wsDragTool;
+    if (!isAllowedWsTool(tool)) {
+      e.preventDefault();
+      return;
+    }
+    activeWsToolDrag = { tool };
+    activeSidebarDrag = null;
+    activeChatTileDrag = null;
+    document.body.classList.add("ws-tool-dragging");
+    if (pillBtn) pillBtn.classList.add("is-ws-dragging");
+    if (headEl) {
+      const tileEl = headEl.closest(".ws-tile");
+      if (tileEl) tileEl.classList.add("is-tile-dragging");
+    }
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData(WS_TOOL_DRAG_MIME, tool);
+    }
+  });
+
+  document.addEventListener("dragend", cleanupWsToolDragUI);
+
+  pane.addEventListener("dragover", (e) => {
+    if (!hasWsToolDrag(e) || isNarrowWorkspace()) return;
+    const tileEl =
+      (e.target && e.target.closest && e.target.closest(".ws-tile[data-ws-tile-id]")) ||
+      pane.querySelector(".ws-tile[data-ws-tile-id]");
+    if (!tileEl) {
+      clearAllWsTileDropOverlays();
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+
+    const dragTool = readWsToolDrag(e);
+    if (!isAllowedWsTool(dragTool)) {
+      clearAllWsTileDropOverlays();
+      return;
+    }
+    const rect = tileEl.getBoundingClientRect();
+    const rawZone = detectTileDropZone(rect, e.clientX, e.clientY);
+    const plan = resolveWsTileDropPlan(effectiveWsTileTree(), tileEl.dataset.wsTileId, rawZone, dragTool);
+    if (!plan.changed || !plan.previewZone) {
+      // Self-drop (A onto A) is a clean no-op with no overlay.
+      clearAllWsTileDropOverlays();
+      return;
+    }
+    const dragLabel = wsToolMeta(dragTool).label;
+    const targetLabel = plan.target ? wsToolMeta(plan.target.tool).label : "";
+    let label = `Open ${dragLabel}`;
+    if (plan.action === "swap") {
+      label = targetLabel ? `Swap with ${targetLabel}` : "Swap";
+    } else if (plan.previewZone === "top") {
+      label = `Split top · ${dragLabel}`;
+    } else if (plan.previewZone === "bottom") {
+      label = `Split bottom · ${dragLabel}`;
+    } else if (plan.previewZone === "left") {
+      label = `Split left · ${dragLabel}`;
+    } else if (plan.previewZone === "right") {
+      label = `Split right · ${dragLabel}`;
+    }
+    renderWsTileDropOverlay(tileEl, plan.previewZone, label);
+  });
+
+  pane.addEventListener("dragleave", (e) => {
+    if (!e.relatedTarget || !pane.contains(e.relatedTarget)) {
+      clearAllWsTileDropOverlays();
+    }
+  });
+
+  pane.addEventListener("drop", (e) => {
+    if (!hasWsToolDrag(e) || isNarrowWorkspace()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const dragTool = readWsToolDrag(e);
+    const tileEl =
+      (e.target && e.target.closest && e.target.closest(".ws-tile[data-ws-tile-id]")) ||
+      pane.querySelector(".ws-tile[data-ws-tile-id]");
+    const rect = tileEl ? tileEl.getBoundingClientRect() : null;
+    const rawZone = rect ? detectTileDropZone(rect, e.clientX, e.clientY) : "center";
+    cleanupWsToolDragUI();
+
+    if (!isAllowedWsTool(dragTool)) return;
+    const res = applyWsTileDrop(effectiveWsTileTree(), tileEl ? tileEl.dataset.wsTileId : "", rawZone, dragTool);
+    if (!res.changed) return;
+    state.wsTileRoot = res.root;
+    state.wsLastFocusedTool = dragTool;
+    persistWsTileLayout();
+    applyWorkspaceLayout();
+    syncWorkspacePane();
+    syncResponsiveChatTiling();
+    if (selectedBot()) updateThreadHead(selectedBot());
+  });
+
+  // Also allow dragging a topbar pill button into .shell when #workspace-pane is closed (0 -> 1).
+  if (shellEl) {
+    shellEl.addEventListener("dragover", (e) => {
+      if (!hasWsToolDrag(e) || isNarrowWorkspace()) return;
+      if (effectiveWsTileTree()) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    });
+    shellEl.addEventListener("drop", (e) => {
+      if (!hasWsToolDrag(e) || isNarrowWorkspace()) return;
+      if (effectiveWsTileTree()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const dragTool = readWsToolDrag(e);
+      cleanupWsToolDragUI();
+      if (isAllowedWsTool(dragTool)) openWsTool(dragTool);
+    });
+  }
+
+  // Draggable .ws-tile-resizer handles (clamped [0.15, 0.85], dblclick resets 0.5).
   pane.addEventListener("pointerdown", (e) => {
-    const handle = e.target && e.target.closest ? e.target.closest(".ws-split-resizer") : null;
-    if (!handle || !isWorkspaceSplitVisible()) return;
+    const handle = e.target && e.target.closest ? e.target.closest(".ws-tile-resizer[data-ws-resizer-split-id]") : null;
+    if (!handle) return;
+    const splitEl = handle.parentElement;
+    if (!splitEl || !splitEl.classList.contains("ws-tile-split")) return;
+    const splitId = handle.dataset.wsResizerSplitId;
+    const dir = splitEl.dataset.wsSplitDir === "vertical" ? "vertical" : "horizontal";
     e.preventDefault();
     try {
       handle.setPointerCapture(e.pointerId);
     } catch {
       /* noop */
     }
-    activeHandle = handle;
-    activeHandle.classList.add("is-dragging");
-    const isRow = effectiveSplitOrientation() === "horizontal";
+    activeResizerDrag = { handle, splitEl, splitId, dir, pointerId: e.pointerId };
+    handle.classList.add("is-dragging");
     document.body.classList.add("ws-resizing");
-    document.body.classList.toggle("ws-resizing-row", isRow);
+    document.body.classList.toggle("ws-resizing-row", dir === "vertical");
   });
+
   window.addEventListener("pointermove", (e) => {
-    if (!activeHandle) return;
-    const bodyEl = pane.querySelector("#ws-split-body");
-    if (!bodyEl) return;
-    const rect = bodyEl.getBoundingClientRect();
-    const isVert = pane.classList.contains("split-vertical");
-    if (isVert) {
-      const availW = Math.max(1, rect.width - WS_SPLIT_RESIZER_PX);
-      if (availW <= 1) return;
-      const rawPx = e.clientX - rect.left;
-      const clampedPx =
-        availW >= WS_SPLIT_MIN_FILES_WIDTH_PX + WS_SPLIT_MIN_TERM_WIDTH_PX
-          ? Math.min(Math.max(rawPx, WS_SPLIT_MIN_FILES_WIDTH_PX), availW - WS_SPLIT_MIN_TERM_WIDTH_PX)
-          : Math.min(Math.max(rawPx, availW * 0.15), availW * 0.85);
-      state.workspaceSplitRatio = Math.min(0.85, Math.max(0.15, clampedPx / availW));
+    if (!activeResizerDrag) return;
+    const { splitEl, splitId, dir } = activeResizerDrag;
+    if (!splitEl.isConnected) return;
+    const rect = splitEl.getBoundingClientRect();
+    let raw = 0.5;
+    if (dir === "vertical") {
+      const avail = Math.max(1, rect.height - WS_TILE_RESIZER_PX);
+      raw = (e.clientY - rect.top - WS_TILE_RESIZER_PX / 2) / avail;
     } else {
-      const availH = Math.max(1, rect.height - WS_SPLIT_RESIZER_PX);
-      if (availH <= 1) return;
-      const rawPx = e.clientY - rect.top;
-      const clampedPx =
-        availH >= WS_SPLIT_MIN_PANE_HEIGHT_PX * 2
-          ? Math.min(Math.max(rawPx, WS_SPLIT_MIN_PANE_HEIGHT_PX), availH - WS_SPLIT_MIN_PANE_HEIGHT_PX)
-          : Math.min(Math.max(rawPx, availH * 0.15), availH * 0.85);
-      state.workspaceSplitRatio = Math.min(0.85, Math.max(0.15, clampedPx / availH));
+      const avail = Math.max(1, rect.width - WS_TILE_RESIZER_PX);
+      raw = (e.clientX - rect.left - WS_TILE_RESIZER_PX / 2) / avail;
     }
-    applyWorkspaceInnerSplit(pane);
+    const ratio = clampWsTileRatio(raw);
+    state.wsTileRoot = setWsTileSplitRatio(state.wsTileRoot, splitId, ratio);
+    const branchA = splitEl.children[0];
+    const branchB = splitEl.children[2];
+    if (branchA && branchA.classList.contains("branch-a")) branchA.style.flex = `${ratio} ${ratio} 0%`;
+    if (branchB && branchB.classList.contains("branch-b")) branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
+    syncFilesLayoutClasses(pane);
     requestAnimationFrame(fitActiveTerminal);
   });
-  const endInnerDrag = () => {
-    if (!activeHandle) return;
-    activeHandle.classList.remove("is-dragging");
-    activeHandle = null;
-    document.body.classList.remove("ws-resizing", "ws-resizing-row");
-    if (state.workspaceSplitRatio !== null) {
-      storageSet("ratchet.workspaceSplitRatio", state.workspaceSplitRatio.toFixed(4));
+
+  const endResizerDrag = () => {
+    if (!activeResizerDrag) return;
+    const { handle, pointerId } = activeResizerDrag;
+    activeResizerDrag = null;
+    try {
+      if (handle && typeof handle.releasePointerCapture === "function") {
+        handle.releasePointerCapture(pointerId);
+      }
+    } catch {
+      /* noop */
     }
+    if (handle) handle.classList.remove("is-dragging");
+    document.body.classList.remove("ws-resizing", "ws-resizing-row");
+    persistWsTileLayout();
+    syncFilesLayoutClasses(pane);
+    requestAnimationFrame(fitActiveTerminal);
   };
-  window.addEventListener("pointerup", endInnerDrag);
-  window.addEventListener("pointercancel", endInnerDrag);
+
+  window.addEventListener("pointerup", endResizerDrag);
+  window.addEventListener("pointercancel", endResizerDrag);
+
   pane.addEventListener("dblclick", (e) => {
-    const handle = e.target && e.target.closest ? e.target.closest(".ws-split-resizer") : null;
+    const handle = e.target && e.target.closest ? e.target.closest(".ws-tile-resizer[data-ws-resizer-split-id]") : null;
     if (!handle) return;
-    state.workspaceSplitRatio = null;
-    storageRemove("ratchet.workspaceSplitRatio");
-    applyWorkspaceInnerSplit(pane);
-    fitActiveTerminal();
-    toast("Files / Terminal split reset to 50/50", "ok");
+    const splitId = handle.dataset.wsResizerSplitId;
+    if (!splitId) return;
+    state.wsTileRoot = setWsTileSplitRatio(state.wsTileRoot, splitId, 0.5);
+    const tileRootEl = pane.querySelector("#ws-tile-root") || pane;
+    syncWsSplitRatiosInPlace(tileRootEl, state.wsTileRoot);
+    persistWsTileLayout();
+    syncFilesLayoutClasses(pane);
+    requestAnimationFrame(fitActiveTerminal);
   });
 }
 
@@ -23448,8 +24351,11 @@ function setupWorkspaceTreeResizer() {
     const rect = host.getBoundingClientRect();
     if (rect.width <= 0) return;
     const rawWidth = Math.round(e.clientX - rect.left);
-    const maxTreePx = Math.max(WS_TREE_MIN_PX, Math.floor(rect.width - WS_PREVIEW_MIN_SLIVER_PX - WS_TREE_RESIZER_PX));
-    state.workspaceTreePx = Math.min(Math.max(rawWidth, WS_TREE_MIN_PX), maxTreePx);
+    const minTreePx = rect.width < WS_FILES_SIDE_BY_SIDE_MIN_PX ? WS_TREE_NARROW_MIN_PX : WS_TREE_MIN_PX;
+    const maxTreePx = Math.max(minTreePx, Math.floor(rect.width - WS_PREVIEW_MIN_SLIVER_PX - WS_TREE_RESIZER_PX));
+    const clamped = Math.min(Math.max(rawWidth, minTreePx), maxTreePx);
+    state.filesTreeWidth = clamped;
+    state.workspaceTreePx = clamped;
     applyWorkspaceTreeSplit(host);
   });
   const endTreeDrag = () => {
@@ -23457,17 +24363,22 @@ function setupWorkspaceTreeResizer() {
     activeHandle.classList.remove("is-dragging");
     activeHandle = null;
     document.body.classList.remove("ws-resizing");
-    if (state.workspaceTreePx !== null) storageSet("ratchet.workspaceTreePx", String(state.workspaceTreePx));
+    if (state.filesTreeWidth !== null) {
+      storageSet(FILES_TREE_WIDTH_KEY, String(state.filesTreeWidth));
+      storageSet("ratchet.workspaceTreePx", String(state.filesTreeWidth));
+    }
   };
   window.addEventListener("pointerup", endTreeDrag);
   window.addEventListener("pointercancel", endTreeDrag);
   pane.addEventListener("dblclick", (e) => {
     const handle = e.target && e.target.closest ? e.target.closest(".ws-tree-resizer") : null;
     if (!handle) return;
+    state.filesTreeWidth = null;
     state.workspaceTreePx = null;
+    storageRemove(FILES_TREE_WIDTH_KEY);
     storageRemove("ratchet.workspaceTreePx");
     applyWorkspaceTreeSplit();
-    toast("File tree reset to minimum width", "ok");
+    toast("File tree reset to default width", "ok");
   });
 }
 
@@ -24315,6 +25226,12 @@ function handlePodVMStatus(ev) {
     if (typeof p.locked === "boolean") pod.locked = p.locked;
     else if (p.state === "locked") pod.locked = true;
     const nowLocked = isPodLocked(pod);
+    const preLockTermCtrl = getTerminalCtrl(podId);
+    const wasTermActiveBeforeLock = Boolean(
+      preLockTermCtrl &&
+        preLockTermCtrl.ws &&
+        (preLockTermCtrl.status === "live" || preLockTermCtrl.status === "connecting")
+    );
     renderSidebar();
 
     // Scrub chat state while locked, and drop the chat log + composer on every
@@ -24343,13 +25260,14 @@ function handlePodVMStatus(ev) {
     if (nowLocked && !prevLocked) {
       teardownPodPreviewForLock(podId);
       const ctrl = getTerminalCtrl(podId);
-      const wasActive = Boolean(ctrl && ctrl.ws && (ctrl.status === "live" || ctrl.status === "connecting"));
       if (ctrl && (ctrl.ws || ctrl.term || ctrl.status === "detached")) {
         disposePodTerminal(podId, { status: "locked" });
-        const pane = $("#workspace-pane");
-        const host = pane && pane.querySelector("#ws-terminal-host");
-        if (host && !host.hidden && selPod && selPod.id === podId) renderTerminalLocked(host, pod);
-        if (wasActive) toast("Encrypted Pod reached lockout time and closed terminal", "error");
+      }
+      const pane = $("#workspace-pane");
+      const host = pane && pane.querySelector("#ws-terminal-host");
+      if (host && !host.hidden && selPod && selPod.id === podId) renderTerminalLocked(host, pod);
+      if (wasTermActiveBeforeLock) {
+        toast("Encrypted Pod reached lockout time and closed terminal", "error");
       }
     }
 
@@ -24578,10 +25496,17 @@ document.addEventListener("click", (e) => {
       break;
     }
     case "set-workspace-view":
-      setWorkspaceView(el.dataset.view || "hidden");
+      if (Date.now() - wsToolDragJustEndedAt < 80) break;
+      setWorkspaceView(el.dataset.view || "hidden", { force: el.dataset.force === "1" });
       break;
-    case "toggle-workspace-split-orientation":
-      toggleWorkspaceSplitOrientation();
+    case "close-ws-tool":
+      if (el.dataset.tool) closeWsTool(el.dataset.tool);
+      break;
+    case "ws-set-tree-mode":
+      if (el.dataset.mode) setFilesTreeMode(el.dataset.mode);
+      break;
+    case "ws-toggle-tree-collapse":
+      toggleFilesTreeCollapsed();
       break;
     case "pod-preview-reload":
       reloadPodPreview();
@@ -24681,15 +25606,22 @@ document.addEventListener("click", (e) => {
       const ws = pod && getWsState(pod.id);
       const pane = $("#workspace-pane");
       if (ws) {
-        ws.showTreeInCompactViewer = !ws.showTreeInCompactViewer;
-        if (isNarrowWorkspace() && state.mobileActivePane === "files") {
-          if (ws.showTreeInCompactViewer) pushMobileBackLayer("ws");
-          else popMobileWsLayers(1);
+        const effLayout = computeEffectiveFilesLayout();
+        if (effLayout === "docked") {
+          toggleFilesTreeCollapsed();
+          const host = workspaceFilesHost();
+          if (host) flushPendingViewerTargetScroll(host, ws);
+        } else {
+          ws.showTreeInCompactViewer = !ws.showTreeInCompactViewer;
+          if (isNarrowWorkspace() && state.mobileActivePane === "files") {
+            if (ws.showTreeInCompactViewer) pushMobileBackLayer("ws");
+            else popMobileWsLayers(1);
+          }
+          if (pane) syncFilesLayoutClasses(pane);
+          renderWorkspaceTreeIfVisible(pod.id);
+          const host = workspaceFilesHost();
+          if (host) flushPendingViewerTargetScroll(host, ws);
         }
-        if (pane) applyWorkspacePaneClasses(pane, pod, ws);
-        renderWorkspaceTreeIfVisible(pod.id);
-        const host = workspaceFilesHost();
-        if (host) flushPendingViewerTargetScroll(host, ws);
       }
       break;
     }
@@ -26290,12 +27222,12 @@ async function init() {
     storageSet("ratchet.sidebar", "collapsed");
   }
   setSidebarCollapsed(sidebarCollapsed(), { skipHistory: true });
-  state.workspaceView = workspaceViewInitial();
-  state.workspacePrimaryPane = workspacePrimaryPaneInitial(state.workspaceView);
-  state.workspaceSplitOrientation = workspaceSplitOrientationInitial();
-  state.workspaceSplitRatio = workspaceSplitRatioInitial();
+  hydrateWsTileLayout();
+  state.filesTreeMode = filesTreeModeInitial();
+  state.filesTreeCollapsed = filesTreeCollapsedInitial();
+  state.filesTreeWidth = filesTreeWidthInitial();
+  state.workspaceTreePx = state.filesTreeWidth;
   state.workspaceSplitPx = workspaceSplitPxInitial();
-  state.workspaceTreePx = workspaceTreePxInitial();
   lastWorkspaceBreakpoint = workspaceBreakpoint();
   lastWorkspaceLayoutKey = workspaceResponsiveLayoutKey();
   state.mobileActivePane = "chat";
@@ -26333,7 +27265,7 @@ async function init() {
     window.visualViewport.addEventListener("resize", onViewportResizeForComposer);
   }
   setupWorkspaceResizer();
-  setupWorkspaceInnerResizer();
+  setupWorkspaceTileDragAndResizers();
   setupWorkspaceTreeResizer();
   wireWorkspaceDragDrop();
   wireSidebarReorder();
