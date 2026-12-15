@@ -46,7 +46,10 @@ const (
 	previewTunnelHostSuffix = ".pod.invalid"
 )
 
-var errPreviewTooManyTunnels = errors.New("preview: too many open connections to this pod")
+var (
+	errPreviewTooManyTunnels = errors.New("preview: too many open connections to this pod")
+	errPreviewTunnelClosed   = errors.New("preview: pod preview closed during dial")
+)
 
 // previewSandbox is the slice of SandboxManager the preview proxy needs.
 // *sandbox.SandboxManager implements it; s.deps.Sandbox is type-asserted to it
@@ -89,6 +92,7 @@ func parsePreviewHost(host, domain string) (target previewTarget, isPreview, ok 
 	if domain == "" {
 		return previewTarget{}, false, false
 	}
+	host = strings.TrimRight(host, ".")
 	if host == domain {
 		return previewTarget{}, true, false
 	}
@@ -311,7 +315,7 @@ func (p *previewProxy) dial(ctx context.Context, _, addr string) (net.Conn, erro
 	if p.s.isPodLocked(pod) {
 		return nil, model.ErrPodLocked
 	}
-	release, err := p.tunnels.reserve(pod.ID)
+	gen, release, err := p.tunnels.reserve(pod.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +324,7 @@ func (p *previewProxy) dial(ctx context.Context, _, addr string) (net.Conn, erro
 		release()
 		return nil, err
 	}
-	return p.tunnels.track(pod.ID, conn), nil
+	return p.tunnels.track(pod.ID, gen, conn)
 }
 
 // modifyResponse adjusts the Pod's response for where it is being shown:
@@ -375,6 +379,8 @@ func (p *previewProxy) handleProxyError(w http.ResponseWriter, r *http.Request, 
 	case errors.Is(err, errPreviewTooManyTunnels):
 		p.writeError(w, r, http.StatusServiceUnavailable, "too_many_connections", "Too many connections",
 			"This Pod has too many open preview connections. Close some preview tabs and try again.", false)
+	case errors.Is(err, errPreviewTunnelClosed):
+		p.writeError(w, r, http.StatusForbidden, "auth_required", "Sign-in required", "Open this preview from Ratchet while signed in.", false)
 	default:
 		p.writeError(w, r, http.StatusBadGateway, "bad_gateway", "Preview error", "The connection to the Pod failed.", false)
 	}
@@ -431,7 +437,8 @@ type previewTunnels struct {
 }
 
 type previewPodTunnels struct {
-	reserved int // dials in progress, counted against the cap
+	gen      uint64 // incremented by closePod so in-flight dials fail closed
+	reserved int    // dials in progress, counted against the cap
 	conns    map[*previewTunnel]struct{}
 }
 
@@ -441,7 +448,7 @@ func newPreviewTunnels() *previewTunnels {
 
 // reserve claims a slot for a dial in progress. The caller must either call
 // release (dial failed) or track (dial succeeded), never both.
-func (t *previewTunnels) reserve(podID string) (release func(), err error) {
+func (t *previewTunnels) reserve(podID string) (gen uint64, release func(), err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	pt := t.byPod[podID]
@@ -450,26 +457,41 @@ func (t *previewTunnels) reserve(podID string) (release func(), err error) {
 		t.byPod[podID] = pt
 	}
 	if pt.reserved+len(pt.conns) >= previewMaxTunnelsPerPod {
-		return nil, errPreviewTooManyTunnels
+		return 0, nil, errPreviewTooManyTunnels
 	}
 	pt.reserved++
-	return func() {
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		pt.reserved--
-		t.dropIfEmptyLocked(podID, pt)
+	gen = pt.gen
+	var once sync.Once
+	return gen, func() {
+		once.Do(func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			pt.reserved--
+			t.dropIfEmptyLocked(podID, pt)
+		})
 	}, nil
 }
 
-// track converts a reservation into an open tunnel.
-func (t *previewTunnels) track(podID string, conn net.Conn) net.Conn {
+// track converts a reservation into an open tunnel. If closePod ran while the
+// dial was in flight (pt.gen != gen), the reservation is released, conn is
+// closed, and errPreviewTunnelClosed is returned.
+func (t *previewTunnels) track(podID string, gen uint64, conn net.Conn) (net.Conn, error) {
 	pc := &previewTunnel{Conn: conn, tunnels: t, podID: podID}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	pt := t.byPod[podID]
+	if pt == nil || pt.gen != gen {
+		if pt != nil {
+			pt.reserved--
+			t.dropIfEmptyLocked(podID, pt)
+		}
+		t.mu.Unlock()
+		_ = conn.Close()
+		return nil, errPreviewTunnelClosed
+	}
 	pt.reserved--
 	pt.conns[pc] = struct{}{}
-	return pc
+	t.mu.Unlock()
+	return pc, nil
 }
 
 func (t *previewTunnels) dropIfEmptyLocked(podID string, pt *previewPodTunnels) {
@@ -497,11 +519,13 @@ func (t *previewTunnels) count(podID string) int {
 	return 0
 }
 
-// closePod closes every open tunnel into the Pod.
+// closePod closes every open tunnel into the Pod and invalidates any dials in
+// flight so they fail closed on completion.
 func (t *previewTunnels) closePod(podID string) {
 	t.mu.Lock()
 	var conns []*previewTunnel
 	if pt := t.byPod[podID]; pt != nil {
+		pt.gen++
 		for pc := range pt.conns {
 			conns = append(conns, pc)
 		}

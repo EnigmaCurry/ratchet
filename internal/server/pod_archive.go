@@ -343,6 +343,9 @@ func (s *Server) rewritePodArchiveSource(m *podArchiveManifest, pod model.Pod) {
 			c := b.Messages[j].Content
 			rewrite(&c)
 			b.Messages[j].Content = c
+			res := b.Messages[j].ToolErrorResolution
+			rewrite(&res)
+			b.Messages[j].ToolErrorResolution = res
 		}
 		for j := range b.Checkpoints {
 			sm := b.Checkpoints[j].SummaryMarkdown
@@ -356,6 +359,9 @@ func (s *Server) rewritePodArchiveSource(m *podArchiveManifest, pod model.Pod) {
 			c := b.Messages[j].Content
 			rewrite(&c)
 			b.Messages[j].Content = c
+			res := b.Messages[j].ToolErrorResolution
+			rewrite(&res)
+			b.Messages[j].ToolErrorResolution = res
 		}
 		for j := range b.Checkpoints {
 			sm := b.Checkpoints[j].SummaryMarkdown
@@ -568,7 +574,8 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 				break
 			}
 			name := strings.TrimSpace(b.Name)
-			if name == "" || utf8.RuneCountInString(name) > previewBookmarkMaxNameLen || b.Port < 1 || b.Port > 65535 ||
+			if name == "" || utf8.RuneCountInString(name) > previewBookmarkMaxNameLen || hasPreviewBookmarkControlChar(name) ||
+				b.Port < 1 || b.Port > 65535 ||
 				len(b.Path) > previewBookmarkMaxPathLen || !validPreviewPath(b.Path) || strings.HasPrefix(b.Path, previewReservedPrefix) {
 				continue
 			}

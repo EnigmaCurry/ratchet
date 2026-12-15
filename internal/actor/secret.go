@@ -537,6 +537,7 @@ func (e *Engine) SubmitSecret(ctx context.Context, botID, sender string, req mod
 		for i := range data {
 			data[i] = 0
 		}
+		e.publishWorkspaceChanged(pod, bot.ID, []string{prompt.Path}, "secret_write")
 		content := fmt.Sprintf("Secret %q saved to `%s` (%d bytes, mode 0600). Do not read or print the raw secret value; invoke commands that consume `%s` directly.", prompt.Name, prompt.Path, writtenLen, prompt.Path)
 		return e.deliverSecretResponse(ctx, pod, bot, sender, prompt.ID, content)
 
@@ -580,6 +581,7 @@ func (e *Engine) SubmitSecret(ctx context.Context, botID, sender string, req mod
 		for i := range merged {
 			merged[i] = 0
 		}
+		e.publishWorkspaceChanged(pod, bot.ID, []string{prompt.Path}, "secret_write")
 		content := fmt.Sprintf("Secret variable `%s` (%s) saved in `%s` (value length: %d chars, mode 0600). Do not read or print the raw secret value; load or pass `%s` directly to commands.", prompt.VarName, prompt.Name, prompt.Path, valueLen, prompt.Path)
 		return e.deliverSecretResponse(ctx, pod, bot, sender, prompt.ID, content)
 

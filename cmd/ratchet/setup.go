@@ -581,6 +581,17 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 			} else {
 				add("tls-acme-dns", "PASS", fmt.Sprintf("_acme-challenge.%s -> %s", dom, actual))
 			}
+			if cfg.PreviewEnabled() {
+				pd := cfg.PreviewDomain
+				pActual, pOK, pErr := tlsutil.CheckACMEDNSCNAME(ctx, deps.Resolver, pd, creds.FullDomain)
+				if pErr != nil {
+					add("tls-preview-acme-dns", "WARN", fmt.Sprintf("CNAME lookup _acme-challenge.%s failed (%v); expected %s", pd, pErr, creds.CNAMERecordFor(pd)))
+				} else if !pOK {
+					add("tls-preview-acme-dns", "FAIL", fmt.Sprintf("_acme-challenge.%s CNAME=%q, expected %q", pd, pActual, creds.FullDomain))
+				} else {
+					add("tls-preview-acme-dns", "PASS", fmt.Sprintf("_acme-challenge.%s -> %s (Pod Preview)", pd, pActual))
+				}
+			}
 		}
 	case "acme-alpn":
 		dom := cfg.EffectiveTLSDomain()
@@ -593,17 +604,27 @@ func runDoctorChecks(ctx context.Context, cfg config.Config, deps doctorDeps) []
 		rel, err := tlsutil.NewFileCertReloader(cfg.TLSCertFile, cfg.TLSKeyFile)
 		if err != nil {
 			add("tls-files", "FAIL", err.Error())
-		} else if exp, eerr := rel.CertExpiry(); eerr == nil {
-			days := int(time.Until(exp).Hours() / 24)
-			if time.Now().After(exp) {
-				add("tls-files", "FAIL", fmt.Sprintf("certificate EXPIRED at %s", exp.Format(time.RFC3339)))
-			} else if days < 14 {
-				add("tls-files", "WARN", fmt.Sprintf("certificate expires in %d day(s) (%s)", days, exp.Format(time.RFC3339)))
-			} else {
-				add("tls-files", "PASS", fmt.Sprintf("valid, expires in %d day(s) (%s)", days, exp.Format(time.RFC3339)))
-			}
 		} else {
-			add("tls-files", "PASS", "certificate and key loaded")
+			if exp, eerr := rel.CertExpiry(); eerr == nil {
+				days := int(time.Until(exp).Hours() / 24)
+				if time.Now().After(exp) {
+					add("tls-files", "FAIL", fmt.Sprintf("certificate EXPIRED at %s", exp.Format(time.RFC3339)))
+				} else if days < 14 {
+					add("tls-files", "WARN", fmt.Sprintf("certificate expires in %d day(s) (%s)", days, exp.Format(time.RFC3339)))
+				} else {
+					add("tls-files", "PASS", fmt.Sprintf("valid, expires in %d day(s) (%s)", days, exp.Format(time.RFC3339)))
+				}
+			} else {
+				add("tls-files", "PASS", "certificate and key loaded")
+			}
+			if cfg.PreviewEnabled() {
+				w := cfg.PreviewWildcard()
+				if !rel.CoversHosts(w) {
+					add("tls-preview-files", "WARN", fmt.Sprintf("certificate %s does not cover %s (Pod Preview hostnames will fail TLS)", cfg.TLSCertFile, w))
+				} else {
+					add("tls-preview-files", "PASS", fmt.Sprintf("certificate covers %s (Pod Preview)", w))
+				}
+			}
 		}
 	}
 

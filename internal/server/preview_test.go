@@ -559,7 +559,7 @@ func TestPreviewRewritesFramingAndCookies(t *testing.T) {
 	e.backend(pod, 3000, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		h := w.Header()
 		h.Set("X-Frame-Options", "DENY")
-		h.Add("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+		h.Add("Content-Security-Policy", "default-src 'self'; frame-ancestors\t'none'")
 		h.Add("Content-Security-Policy", "frame-ancestors 'self', script-src 'self'; Frame-Ancestors https://x.example")
 		h.Add("Set-Cookie", "sid=abc; Path=/; Domain=preview.test; SameSite=Strict; HttpOnly")
 		h.Add("Set-Cookie", "plain=1")
@@ -599,18 +599,34 @@ func TestPreviewHostNeverServesTheMainApp(t *testing.T) {
 	e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
 	session := e.open(pod, 3000, "iframe")
 
-	// On a valid target, /api/* and /healthz go to the Pod, not to Ratchet...
-	for _, path := range []string{"/api/me", "/healthz", "/api/pods"} {
-		rr := e.do(http.MethodGet, previewHost(3000, key), path, withCookies(session))
-		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"host":"localhost:3000"`) {
-			t.Errorf("%s on a preview host was not proxied to the Pod: %d %q", path, rr.Code, rr.Body.String())
+	// On a valid target (including trailing-dot FQDN forms with or without :port),
+	// /api/* and /healthz go to the Pod, not to Ratchet...
+	for _, host := range []string{
+		previewHost(3000, key),
+		previewHost(3000, key) + ".",
+		previewHost(3000, key) + ".:443",
+	} {
+		for _, path := range []string{"/api/me", "/healthz", "/api/pods"} {
+			rr := e.do(http.MethodGet, host, path, withCookies(session))
+			if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"host":"localhost:3000"`) {
+				t.Errorf("%s on preview host %q was not proxied to the Pod: %d %q", path, host, rr.Code, rr.Body.String())
+			}
+			// ...and without a preview session they go nowhere, even with a
+			// valid main login cookie.
+			wantPreviewError(t, e.do(http.MethodGet, host, path, withCookies(e.login)), http.StatusForbidden, "auth_required")
 		}
-		// ...and without a preview session they go nowhere, even with a
-		// valid main login cookie.
-		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), path, withCookies(e.login)), http.StatusForbidden, "auth_required")
 	}
-	// Anything else on the preview domain is a preview 404, never the app.
-	for _, host := range []string{previewTestDomain, "www." + previewTestDomain, "3000-short." + previewTestDomain} {
+	// Anything else on the preview domain (including trailing-dot FQDN) is a
+	// preview 404, never the app.
+	for _, host := range []string{
+		previewTestDomain,
+		previewTestDomain + ".",
+		previewTestDomain + ".:443",
+		"www." + previewTestDomain,
+		"www." + previewTestDomain + ".",
+		"3000-short." + previewTestDomain,
+		"3000-short." + previewTestDomain + ".",
+	} {
 		for _, path := range []string{"/", "/api/me", "/healthz"} {
 			wantPreviewError(t, e.do(http.MethodGet, host, path, withCookies(session)), http.StatusNotFound, "not_found")
 		}
@@ -946,26 +962,79 @@ func TestPreviewKeepaliveOutsideFidoMode(t *testing.T) {
 	}
 }
 
-// The ticket and keepalive endpoints sit behind the main app's CSRF guard, so
-// a page served from a Pod cannot mint itself a ticket for another Pod.
+// The ticket, keepalive, and all other state-changing endpoints sit behind the
+// main app's CSRF guard across every auth mode (fido, proxy, and dev), so a
+// page served from a Pod cannot mint itself tickets or invoke control-plane writes.
 func TestPreviewTicketEndpointRejectsCrossOriginCallers(t *testing.T) {
-	e := newPreviewEnv(t, "fido")
-	pod, key := e.pod("alpha", e.userID)
-	for _, origin := range []string{"https://" + previewHost(3000, key), "https://evil.example"} {
-		req := httptest.NewRequest(http.MethodPost, previewMainOrigin+"/api/pods/"+pod.ID+"/preview/sessions", strings.NewReader(`{"port":3000}`))
-		req.Host = "ratchet.test"
-		req.Header.Set("Origin", origin)
-		req.Header.Set("Sec-Fetch-Site", "same-site")
-		req.AddCookie(e.login)
-		rr := httptest.NewRecorder()
-		e.srv.ServeHTTP(rr, req)
-		if rr.Code != http.StatusForbidden {
-			t.Errorf("ticket request from %s: %d, want 403", origin, rr.Code)
-		}
-	}
-	// And with no login at all there is no ticket.
-	if rr := e.main(http.MethodPost, "/api/pods/"+pod.ID+"/preview/sessions", `{"port":3000}`, nil); rr.Code != http.StatusUnauthorized {
-		t.Errorf("ticket request with no login: %d, want 401", rr.Code)
+	for _, mode := range []string{"fido", "proxy", "dev"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newPreviewEnv(t, mode)
+			pod, key := e.pod("alpha", e.userID)
+
+			attachAuth := func(req *http.Request) {
+				req.Host = "ratchet.test"
+				if e.login != nil {
+					req.AddCookie(e.login)
+				}
+				if mode == "proxy" {
+					req.Header.Set("X-Auth-Request-Email", previewTestUser)
+				}
+			}
+
+			// Cross-origin Origin headers (including a sibling preview host,
+			// an external site, and a sandboxed "null" origin) are rejected.
+			for _, origin := range []string{"https://" + previewHost(3000, key), "https://evil.example", "null"} {
+				for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+					req := httptest.NewRequest(method, previewMainOrigin+"/api/pods/"+pod.ID+"/preview/sessions", strings.NewReader(`{"port":3000}`))
+					attachAuth(req)
+					req.Header.Set("Origin", origin)
+					rr := httptest.NewRecorder()
+					e.srv.ServeHTTP(rr, req)
+					if rr.Code != http.StatusForbidden {
+						t.Errorf("%s %s from Origin=%s: %d, want 403", mode, method, origin, rr.Code)
+					}
+				}
+			}
+
+			// Cross-site and sibling-subdomain Sec-Fetch-Site values are
+			// rejected even if Origin is absent.
+			for _, site := range []string{"same-site", "cross-site"} {
+				req := httptest.NewRequest(http.MethodPost, previewMainOrigin+"/api/pods/"+pod.ID+"/preview/sessions", strings.NewReader(`{"port":3000}`))
+				attachAuth(req)
+				req.Header.Set("Sec-Fetch-Site", site)
+				rr := httptest.NewRecorder()
+				e.srv.ServeHTTP(rr, req)
+				if rr.Code != http.StatusForbidden {
+					t.Errorf("%s Sec-Fetch-Site=%s: %d, want 403", mode, site, rr.Code)
+				}
+			}
+
+			// Headerless callers (neither Origin nor Sec-Fetch-Site):
+			// rejected in fido mode, allowed for non-browser CLI callers in proxy/dev.
+			req := httptest.NewRequest(http.MethodPost, previewMainOrigin+"/api/pods/"+pod.ID+"/preview/sessions", strings.NewReader(`{"port":3000}`))
+			attachAuth(req)
+			rr := httptest.NewRecorder()
+			e.srv.ServeHTTP(rr, req)
+			wantCode := http.StatusOK
+			if mode == "fido" {
+				wantCode = http.StatusForbidden
+			}
+			if rr.Code != wantCode {
+				t.Errorf("%s headerless POST: %d (%s), want %d", mode, rr.Code, rr.Body.String(), wantCode)
+			}
+
+			// Unauthenticated requests still fail with 401 in fido and proxy modes.
+			if mode != "dev" {
+				unauth := httptest.NewRequest(http.MethodPost, previewMainOrigin+"/api/pods/"+pod.ID+"/preview/sessions", strings.NewReader(`{"port":3000}`))
+				unauth.Host = "ratchet.test"
+				unauth.Header.Set("Origin", previewMainOrigin)
+				rrUnauth := httptest.NewRecorder()
+				e.srv.ServeHTTP(rrUnauth, unauth)
+				if rrUnauth.Code != http.StatusUnauthorized {
+					t.Errorf("%s unauthenticated POST: %d, want 401", mode, rrUnauth.Code)
+				}
+			}
+		})
 	}
 }
 

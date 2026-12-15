@@ -15,7 +15,8 @@ func firstHeaderValue(r *http.Request, name string) string {
 	return v
 }
 
-// normalizeHost lowercases a Host header value and strips any port.
+// normalizeHost lowercases a Host header value and strips any port and
+// trailing FQDN dot(s).
 func normalizeHost(host string) string {
 	host = strings.TrimSpace(host)
 	if i := strings.IndexByte(host, ','); i >= 0 {
@@ -24,7 +25,7 @@ func normalizeHost(host string) string {
 	if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
 		host = h
 	}
-	return strings.ToLower(host)
+	return strings.TrimRight(strings.ToLower(host), ".")
 }
 
 // clientIP derives the client IP, trusting reverse-proxy forwarding headers ONLY
@@ -86,12 +87,14 @@ func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// csrfGuard enforces Origin / Sec-Fetch-Site checks on cookie-authenticated
-// ("fido") state-changing requests. It is a no-op in proxy/dev mode.
+// csrfGuard enforces Origin / Sec-Fetch-Site checks on state-changing requests
+// across all auth modes (fido, proxy, and dev) so cross-origin or sibling-site
+// pages (such as a previewed Pod port) cannot invoke control-plane writes.
+// Rejecting requests where both Origin and Sec-Fetch-Site are absent remains
+// scoped to cookie-authenticated ("fido") mode so headerless CLI and non-browser
+// callers keep working in proxy and dev modes.
 func (s *Server) csrfGuard(next http.Handler) http.Handler {
-	if s.deps.Cfg.EffectiveAuthMode() != "fido" {
-		return next
-	}
+	requireHeaders := s.deps.Cfg.EffectiveAuthMode() == "fido"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
@@ -110,7 +113,7 @@ func (s *Server) csrfGuard(next http.Handler) http.Handler {
 			writeError(w, http.StatusForbidden, "cross-site request rejected")
 			return
 		}
-		if origin == "" && secFetchSite == "" {
+		if requireHeaders && origin == "" && secFetchSite == "" {
 			writeError(w, http.StatusForbidden, "missing Origin and Sec-Fetch-Site headers")
 			return
 		}

@@ -64,7 +64,10 @@ func rewritePreviewFraming(h http.Header, mainOrigin string) {
 				if d == "" {
 					continue
 				}
-				name, _, _ := strings.Cut(d, " ")
+				name := d
+				if i := strings.IndexAny(d, " \t\r\n\f\v"); i >= 0 {
+					name = d[:i]
+				}
 				if strings.EqualFold(name, "frame-ancestors") {
 					continue
 				}

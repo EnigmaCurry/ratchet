@@ -238,6 +238,7 @@ func (e *Engine) handleProcessExit(n model.ProcessExitNotice) {
 	if err != nil {
 		return
 	}
+	e.publishWorkspaceChanged(pod, bot.ID, nil, "process_exit")
 	content := fmt.Sprintf("Background process %s (%s) exited with code %d.\nLog path: %s\n%s",
 		n.ProcID, n.Command, n.ExitCode, n.LogPath, strings.TrimSpace(n.TailOutput))
 	_, _, _ = e.deliver(ctx, pod, bot, deliverSpec{
@@ -752,6 +753,28 @@ func (e *Engine) publish(ev model.SSEEvent) {
 	if e.deps.Hub != nil {
 		e.deps.Hub.Publish(ev)
 	}
+}
+
+func (e *Engine) publishWorkspaceChanged(pod model.Pod, botID string, paths []string, reason string) {
+	if e.isPodLocked(pod) {
+		return
+	}
+	var cleaned []string
+	for _, p := range paths {
+		if c := strings.TrimSpace(p); c != "" {
+			cleaned = append(cleaned, c)
+		}
+	}
+	e.publish(model.SSEEvent{
+		Type:  "workspace_changed",
+		PodID: pod.ID,
+		BotID: botID,
+		Payload: model.WorkspaceChangedPayload{
+			PodID:  pod.ID,
+			Paths:  cleaned,
+			Reason: reason,
+		},
+	})
 }
 
 func (e *Engine) recordLog(level, source string, pod model.Pod, bot model.Bot, message, details string) {

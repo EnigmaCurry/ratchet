@@ -7,13 +7,14 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
-// Distinct AAD scopes for the four encrypted bot task fields, matching the
-// repo's "pod-text-v1:<podID>:<scope>" AAD convention (see vault.SealPodText).
+// Distinct AAD scopes for encrypted bot task and message resolution fields,
+// matching the repo's "pod-text-v1:<podID>:<scope>" AAD convention (see vault.SealPodText).
 const (
-	taskTitleScope       = "bots.task_title"
-	taskDescriptionScope = "bots.task_description"
-	taskResultScope      = "bots.task_result"
-	taskContextScope     = "bots.task_context_snapshot"
+	taskTitleScope                  = "bots.task_title"
+	taskDescriptionScope            = "bots.task_description"
+	taskResultScope                 = "bots.task_result"
+	taskContextScope                = "bots.task_context_snapshot"
+	messageToolErrorResolutionScope = "messages.tool_error_resolution"
 )
 
 // decodeTaskTextField decodes a stored task TEXT field, decrypting it for
@@ -314,21 +315,21 @@ func (s *SQLiteStore) MigrateEncryptedPod(ctx context.Context, podID string) err
 
 func (s *SQLiteStore) migrateMessages(ctx context.Context, podID string, dek []byte) error {
 	type row struct {
-		seq                    int64
-		content, reasoning, tc string
+		seq                                int64
+		content, reasoning, tc, resolution string
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT seq, content, reasoning_content, tool_calls_json FROM messages
+		`SELECT seq, content, reasoning_content, tool_calls_json, tool_error_resolution FROM messages
 		 WHERE pod_id = ?
-		   AND (content NOT LIKE ? OR reasoning_content NOT LIKE ? OR (tool_calls_json NOT LIKE ? AND tool_calls_json != '[]'))`,
-		podID, "enc:v1:%", "enc:v1:%", "enc:v1:%")
+		   AND (content NOT LIKE ? OR reasoning_content NOT LIKE ? OR (tool_calls_json NOT LIKE ? AND tool_calls_json != '[]') OR (tool_error_resolution NOT LIKE ? AND tool_error_resolution != ''))`,
+		podID, "enc:v1:%", "enc:v1:%", "enc:v1:%", "enc:v1:%")
 	if err != nil {
 		return err
 	}
 	var pending []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.seq, &r.content, &r.reasoning, &r.tc); err != nil {
+		if err := rows.Scan(&r.seq, &r.content, &r.reasoning, &r.tc, &r.resolution); err != nil {
 			rows.Close()
 			return err
 		}
@@ -348,7 +349,7 @@ func (s *SQLiteStore) migrateMessages(ctx context.Context, podID string, dek []b
 	}
 	defer tx.Rollback()
 	for _, r := range pending {
-		content, reasoning, tc := r.content, r.reasoning, r.tc
+		content, reasoning, tc, resolution := r.content, r.reasoning, r.tc, r.resolution
 		if !vault.IsEncryptedPodText(content) && content != "" {
 			if content, err = vault.SealPodText(dek, podID, "messages.content", content); err != nil {
 				return err
@@ -364,9 +365,14 @@ func (s *SQLiteStore) migrateMessages(ctx context.Context, podID string, dek []b
 				return err
 			}
 		}
+		if !vault.IsEncryptedPodText(resolution) && resolution != "" {
+			if resolution, err = vault.SealPodText(dek, podID, messageToolErrorResolutionScope, resolution); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE messages SET content = ?, reasoning_content = ?, tool_calls_json = ? WHERE seq = ?`,
-			content, reasoning, tc, r.seq); err != nil {
+			`UPDATE messages SET content = ?, reasoning_content = ?, tool_calls_json = ?, tool_error_resolution = ? WHERE seq = ?`,
+			content, reasoning, tc, resolution, r.seq); err != nil {
 			return err
 		}
 	}

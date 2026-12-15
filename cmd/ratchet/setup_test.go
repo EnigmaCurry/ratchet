@@ -12,7 +12,17 @@ import (
 	"testing"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/tlsutil"
 )
+
+type fakeCNAMEResolver map[string]string
+
+func (f fakeCNAMEResolver) LookupCNAME(_ context.Context, host string) (string, error) {
+	if v, ok := f[host]; ok {
+		return v, nil
+	}
+	return "", os.ErrNotExist
+}
 
 func TestRenderSystemdUnit(t *testing.T) {
 	sys := renderSystemdUnit(false, "/usr/local/bin/ratchet", "/var/lib/ratchet/ratchet.env", "/var/lib/ratchet", "ratchet")
@@ -121,6 +131,115 @@ func TestRunDoctorChecks(t *testing.T) {
 	if !foundConfig || !foundFido {
 		t.Fatalf("unexpected doctor checks: %+v", checks)
 	}
+}
+
+func TestRunDoctorChecksPreview(t *testing.T) {
+	t.Run("acme-dns checks preview CNAME", func(t *testing.T) {
+		dir := t.TempDir()
+		credsPath := filepath.Join(dir, "acmedns.json")
+		credsRaw, _ := json.Marshal(tlsutil.ACMEDNSCredentials{
+			Username:   "u",
+			Password:   "p",
+			FullDomain: "abc-123.auth.acme-dns.io",
+			SubDomain:  "abc-123",
+			ServerURL:  "https://auth.acme-dns.io",
+			Domain:     "ratchet.example.com",
+		})
+		if err := os.WriteFile(credsPath, credsRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := config.Config{
+			DataDir:                dir,
+			DBPath:                 filepath.Join(dir, "ratchet.db"),
+			AuthMode:               "dev",
+			DevUser:                "dev@localhost",
+			PublicURL:              "https://ratchet.example.com",
+			TLSDomain:              "ratchet.example.com",
+			PreviewDomain:          "preview.example.com",
+			TLSMode:                "acme-dns",
+			ACMEDNSCredentialsFile: credsPath,
+		}
+		findStatus := func(checks []doctorCheck, name string) string {
+			for _, c := range checks {
+				if c.Name == name {
+					return c.Status
+				}
+			}
+			return ""
+		}
+
+		// Mismatched preview CNAME -> FAIL.
+		checks := runDoctorChecks(context.Background(), cfg, doctorDeps{
+			FusePath: filepath.Join(dir, "no-fuse"),
+			Resolver: fakeCNAMEResolver{
+				"_acme-challenge.ratchet.example.com": "abc-123.auth.acme-dns.io.",
+				"_acme-challenge.preview.example.com": "wrong.auth.acme-dns.io.",
+			},
+		})
+		if got := findStatus(checks, "tls-acme-dns"); got != "PASS" {
+			t.Fatalf("tls-acme-dns = %q, want PASS (%+v)", got, checks)
+		}
+		if got := findStatus(checks, "tls-preview-acme-dns"); got != "FAIL" {
+			t.Fatalf("tls-preview-acme-dns = %q, want FAIL (%+v)", got, checks)
+		}
+
+		// Matching preview CNAME -> PASS.
+		checks = runDoctorChecks(context.Background(), cfg, doctorDeps{
+			FusePath: filepath.Join(dir, "no-fuse"),
+			Resolver: fakeCNAMEResolver{
+				"_acme-challenge.ratchet.example.com": "abc-123.auth.acme-dns.io.",
+				"_acme-challenge.preview.example.com": "abc-123.auth.acme-dns.io.",
+			},
+		})
+		if got := findStatus(checks, "tls-preview-acme-dns"); got != "PASS" {
+			t.Fatalf("tls-preview-acme-dns = %q, want PASS (%+v)", got, checks)
+		}
+	})
+
+	t.Run("files checks wildcard coverage", func(t *testing.T) {
+		dir := t.TempDir()
+		certNoWild := filepath.Join(dir, "nowild.crt")
+		keyNoWild := filepath.Join(dir, "nowild.key")
+		if _, err := tlsutil.EnsureSelfSignedCert(certNoWild, keyNoWild, []string{"ratchet.example.com"}); err != nil {
+			t.Fatal(err)
+		}
+		certWild := filepath.Join(dir, "wild.crt")
+		keyWild := filepath.Join(dir, "wild.key")
+		if _, err := tlsutil.EnsureSelfSignedCert(certWild, keyWild, []string{"ratchet.example.com", "*.preview.example.com"}); err != nil {
+			t.Fatal(err)
+		}
+		findStatus := func(checks []doctorCheck, name string) string {
+			for _, c := range checks {
+				if c.Name == name {
+					return c.Status
+				}
+			}
+			return ""
+		}
+
+		cfg := config.Config{
+			DataDir:       dir,
+			DBPath:        filepath.Join(dir, "ratchet.db"),
+			AuthMode:      "dev",
+			DevUser:       "dev@localhost",
+			PublicURL:     "https://ratchet.example.com",
+			PreviewDomain: "preview.example.com",
+			TLSMode:       "files",
+			TLSCertFile:   certNoWild,
+			TLSKeyFile:    keyNoWild,
+		}
+		checks := runDoctorChecks(context.Background(), cfg, doctorDeps{FusePath: filepath.Join(dir, "no-fuse")})
+		if got := findStatus(checks, "tls-preview-files"); got != "WARN" {
+			t.Fatalf("tls-preview-files without wildcard = %q, want WARN (%+v)", got, checks)
+		}
+
+		cfg.TLSCertFile = certWild
+		cfg.TLSKeyFile = keyWild
+		checks = runDoctorChecks(context.Background(), cfg, doctorDeps{FusePath: filepath.Join(dir, "no-fuse")})
+		if got := findStatus(checks, "tls-preview-files"); got != "PASS" {
+			t.Fatalf("tls-preview-files with wildcard = %q, want PASS (%+v)", got, checks)
+		}
+	})
 }
 
 func TestFormatBootstrapSetupURL(t *testing.T) {

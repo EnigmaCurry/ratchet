@@ -313,6 +313,20 @@ fi
 ask_var "RATCHET_PREVIEW_DOMAIN" \
     "Pod Preview domain, e.g. ratchet-preview.example.com (needs wildcard DNS and TLS mode acme-dns or files; blank to disable)" \
     ""
+PREVIEW_DOMAIN_VAL="$(dotenv_get "$ENV_FILE" "RATCHET_PREVIEW_DOMAIN")"
+if [[ -n "$PREVIEW_DOMAIN_VAL" ]]; then
+    # Normalize to match Go's normalizePreviewDomain (lowercase, strip whitespace,
+    # leading "*." / dots, and trailing dots) so Traefik's HostSNIRegexp matches.
+    PREVIEW_DOMAIN_NORM="${PREVIEW_DOMAIN_VAL,,}"
+    PREVIEW_DOMAIN_NORM="${PREVIEW_DOMAIN_NORM#"${PREVIEW_DOMAIN_NORM%%[![:space:]]*}"}"
+    PREVIEW_DOMAIN_NORM="${PREVIEW_DOMAIN_NORM%"${PREVIEW_DOMAIN_NORM##*[![:space:]]}"}"
+    PREVIEW_DOMAIN_NORM="${PREVIEW_DOMAIN_NORM#\*.}"
+    while [[ "$PREVIEW_DOMAIN_NORM" == .* ]]; do PREVIEW_DOMAIN_NORM="${PREVIEW_DOMAIN_NORM#.}"; done
+    while [[ "$PREVIEW_DOMAIN_NORM" == *. ]]; do PREVIEW_DOMAIN_NORM="${PREVIEW_DOMAIN_NORM%.}"; done
+    if [[ "$PREVIEW_DOMAIN_NORM" != "$PREVIEW_DOMAIN_VAL" ]]; then
+        dotenv_set "$ENV_FILE" "RATCHET_PREVIEW_DOMAIN" "$PREVIEW_DOMAIN_NORM"
+    fi
+fi
 
 ask_var "RATCHET_LLM_BASE_URL" \
     "Bifrost / OpenAI-compatible LLM base URL" \

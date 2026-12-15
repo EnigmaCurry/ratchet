@@ -45,6 +45,10 @@ func (s *Server) requirePreviewBookmarks(w http.ResponseWriter, r *http.Request)
 	return pod, st, true
 }
 
+func hasPreviewBookmarkControlChar(s string) bool {
+	return strings.ContainsFunc(s, func(c rune) bool { return c < 0x20 || c == 0x7f })
+}
+
 // decodePreviewBookmark reads and validates a bookmark body. The same rules
 // apply to its path as to a path a preview is opened at.
 func decodePreviewBookmark(w http.ResponseWriter, r *http.Request) (model.PreviewBookmark, bool) {
@@ -66,7 +70,7 @@ func decodePreviewBookmark(w http.ResponseWriter, r *http.Request) (model.Previe
 		writeError(w, http.StatusBadRequest, "name is required")
 	case utf8.RuneCountInString(req.Name) > previewBookmarkMaxNameLen:
 		writeError(w, http.StatusBadRequest, "name is too long")
-	case strings.ContainsFunc(req.Name, func(c rune) bool { return c < 0x20 || c == 0x7f }):
+	case hasPreviewBookmarkControlChar(req.Name):
 		writeError(w, http.StatusBadRequest, "name must not contain control characters")
 	case req.Port < 1 || req.Port > 65535:
 		writeError(w, http.StatusBadRequest, "port must be between 1 and 65535")
