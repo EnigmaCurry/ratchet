@@ -200,8 +200,12 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"reply_to_task": strProp("Optional task id to route this reply to (echo it back from a task-stamped envelope's task attribute)."),
 		}, "to_bot", "message")),
 		toolDef("search_transcript", "Search or page through this bot's lifelong history.", objSchema(map[string]any{
-			"query":     strProp("FTS5 search query."),
+			"query":     strProp("FTS5 search query (falls back to a case-insensitive substring search)."),
 			"start_seq": intProp("Starting message sequence for range reads."),
+			"end_seq":   intProp("Last message sequence for range reads (inclusive)."),
+			"seq":       intProp("Shortcut to read a single message by exact seq in FULL (implies full=true, start_seq=end_seq=seq, limit=1)."),
+			"full":      boolProp("Return full, newline-preserving message bodies (default false = match-centered preview)."),
+			"max_chars": intProp("Total rune budget in full mode (default 12000, max 32000)."),
 			"limit":     intProp("Maximum messages to return."),
 			"blob_id":   strProp("Read a spilled transcript blob by id instead of searching."),
 		})),
@@ -217,7 +221,10 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"task_id":   strProp("Task id to read."),
 			"start_seq": intProp("First message seq to include (optional)."),
 			"end_seq":   intProp("Last message seq to include (optional)."),
+			"seq":       intProp("Shortcut to read a single message by exact seq in FULL (implies full=true, start_seq=end_seq=seq, limit=1)."),
 			"query":     strProp("Case-insensitive substring filter (optional)."),
+			"full":      boolProp("Return full, newline-preserving message bodies (default false = match-centered preview)."),
+			"max_chars": intProp("Total rune budget in full mode (default 12000, max 32000)."),
 			"limit":     intProp("Maximum messages to return (default 20)."),
 		}, "task_id")),
 	)
@@ -231,7 +238,10 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 		defs = append(defs, toolDef("read_parent_history", "Read the parent bot's conversation history (task-only, bounded, with optional seq range / text query).", objSchema(map[string]any{
 			"start_seq": intProp("First message seq to include (optional)."),
 			"end_seq":   intProp("Last message seq to include (optional)."),
+			"seq":       intProp("Shortcut to read a single message by exact seq in FULL (implies full=true, start_seq=end_seq=seq, limit=1)."),
 			"query":     strProp("Case-insensitive substring filter (optional)."),
+			"full":      boolProp("Return full, newline-preserving message bodies (default false = match-centered preview)."),
+			"max_chars": intProp("Total rune budget in full mode (default 12000, max 32000)."),
 			"limit":     intProp("Maximum messages to return (default 20)."),
 		})))
 		if bot.IsBotStartedTask() {
@@ -1234,17 +1244,102 @@ func (e *Engine) toolSearchTranscript(tc toolCtx, args map[string]any) (string, 
 	if blobID := strArg(args, "blob_id"); blobID != "" {
 		return e.readBlob(tc.pod.ID, blobID, 0, 0)
 	}
+	opts := transcriptOptionsFromArgs(args)
+	startSeq := int64(intArg(args, "start_seq", 0))
+	endSeq := int64(intArg(args, "end_seq", 0))
+	limit := intArg(args, "limit", 20)
+	if seq := intArg(args, "seq", 0); seq > 0 {
+		startSeq, endSeq, limit = int64(seq), int64(seq), 1
+		opts.full = true
+	}
+
 	var msgs []model.Message
 	var err error
 	if query := strArg(args, "query"); query != "" {
-		msgs, err = e.deps.Store.SearchMessagesFTS(tc.ctx, tc.bot.ID, query, intArg(args, "limit", 20))
+		msgs, err = e.searchTranscriptWithQuery(tc, query, startSeq, endSeq, limit)
 	} else {
-		msgs, err = e.deps.Store.ListMessagesRange(tc.ctx, tc.bot.ID, int64(intArg(args, "start_seq", 1)), intArg(args, "limit", 20))
+		msgs, err = e.deps.Store.SearchBotHistory(tc.ctx, tc.bot.ID, startSeq, endSeq, limit, "")
 	}
 	if err != nil {
 		return "", err
 	}
-	return formatTranscript(msgs), nil
+	return formatTranscript(msgs, opts), nil
+}
+
+// searchTranscriptWithQuery runs FTS5 first, then falls back to / supplements
+// with a case-insensitive substring search so camelCase/compound substrings
+// (e.g. "DrQuinn" inside "DrQuinnQuellsQuantumQuirks#3") and FTS5-unfriendly
+// special characters are still found.
+func (e *Engine) searchTranscriptWithQuery(tc toolCtx, query string, startSeq, endSeq int64, limit int) ([]model.Message, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	fts, ftsErr := e.deps.Store.SearchMessagesFTS(tc.ctx, tc.bot.ID, query, limit)
+	if ftsErr != nil {
+		fts = nil
+	}
+	fts = filterSeqRange(fts, startSeq, endSeq)
+	if len(fts) >= limit {
+		fts = fts[:limit]
+		sort.Slice(fts, func(i, j int) bool { return fts[i].Seq < fts[j].Seq })
+		return fts, nil
+	}
+	hist, histErr := e.deps.Store.SearchBotHistory(tc.ctx, tc.bot.ID, startSeq, endSeq, limit, query)
+	if histErr != nil {
+		if len(fts) > 0 {
+			return fts, nil
+		}
+		return nil, histErr
+	}
+	return mergeDedupBySeq(fts, hist, limit), nil
+}
+
+// filterSeqRange narrows messages to the inclusive [startSeq, endSeq] range;
+// bounds <= 0 are treated as unbounded.
+func filterSeqRange(msgs []model.Message, startSeq, endSeq int64) []model.Message {
+	if startSeq <= 0 && endSeq <= 0 {
+		return msgs
+	}
+	out := make([]model.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if startSeq > 0 && m.Seq < startSeq {
+			continue
+		}
+		if endSeq > 0 && m.Seq > endSeq {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// mergeDedupBySeq combines two message lists, de-duplicating by Seq and
+// returning them in chronological (ascending) order capped at limit.
+func mergeDedupBySeq(primary, supplement []model.Message, limit int) []model.Message {
+	if limit <= 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(primary)+len(supplement))
+	out := make([]model.Message, 0, len(primary)+len(supplement))
+	for _, m := range primary {
+		if _, ok := seen[m.Seq]; ok {
+			continue
+		}
+		seen[m.Seq] = struct{}{}
+		out = append(out, m)
+	}
+	for _, m := range supplement {
+		if _, ok := seen[m.Seq]; ok {
+			continue
+		}
+		seen[m.Seq] = struct{}{}
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Seq < out[j].Seq })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 func (e *Engine) toolScheduleWake(tc toolCtx, args map[string]any) (string, error) {
@@ -1329,19 +1424,229 @@ func (e *Engine) readBlob(podID, blobID string, start, end int) (string, error) 
 	return e.deps.Blobs.ReadBlob(podID, blobID, start, end)
 }
 
-func formatTranscript(msgs []model.Message) string {
+// ---- transcript formatting -------------------------------------------------
+
+const (
+	// transcriptPreviewRunes is the preview window for single-line transcript
+	// previews (collapsed newlines). Kept in the 240-300 rune band.
+	transcriptPreviewRunes = 260
+	// transcriptMaxCharsDefault is the total rune budget for full-mode reads.
+	transcriptMaxCharsDefault = 12000
+	// transcriptMaxCharsCap is the hard ceiling for the full-mode rune budget.
+	transcriptMaxCharsCap = 32000
+)
+
+// transcriptOptions controls how a transcript tool result is formatted.
+type transcriptOptions struct {
+	full     bool
+	maxChars int
+	query    string
+}
+
+// transcriptOptionsFromArgs reads the shared seq/full/max_chars/query
+// parameters. A positive seq implies full mode; max_chars is defaulted and
+// clamped to the safe ceiling.
+func transcriptOptionsFromArgs(args map[string]any) transcriptOptions {
+	full := boolArg(args, "full", false)
+	if intArg(args, "seq", 0) > 0 {
+		full = true
+	}
+	maxChars := intArg(args, "max_chars", 0)
+	if maxChars <= 0 {
+		maxChars = transcriptMaxCharsDefault
+	}
+	if maxChars > transcriptMaxCharsCap {
+		maxChars = transcriptMaxCharsCap
+	}
+	return transcriptOptions{full: full, maxChars: maxChars, query: strArg(args, "query")}
+}
+
+// formatTranscript renders messages either as a match-centered single-line
+// preview or as full, newline-preserving bodies bounded by maxChars runes.
+// All slicing is rune-safe so multi-byte UTF-8 is never split.
+func formatTranscript(msgs []model.Message, opts transcriptOptions) string {
 	if len(msgs) == 0 {
 		return "No messages."
 	}
+	if opts.full {
+		return formatTranscriptFull(msgs, opts.maxChars)
+	}
+	return formatTranscriptPreview(msgs, opts.query)
+}
+
+// formatTranscriptPreview collapses newlines and truncates long messages to a
+// match-centered window so the query's matching text is always visible, with an
+// explicit truncation footer that tells the model exactly how to read the rest.
+func formatTranscriptPreview(msgs []model.Message, query string) string {
 	var b strings.Builder
 	for _, m := range msgs {
-		content := strings.ReplaceAll(m.Content, "\n", " ")
-		if len(content) > 200 {
-			content = content[:200] + "..."
+		collapsed := strings.ReplaceAll(m.Content, "\n", " ")
+		runes := []rune(collapsed)
+		content := collapsed
+		footer := ""
+		if len(runes) > transcriptPreviewRunes {
+			snippet, shown := centerOnMatch(runes, query, transcriptPreviewRunes)
+			content = snippet
+			footer = fmt.Sprintf(" [truncated: showing %d of %d chars — pass seq=%d or full=true for complete text]", shown, len(runes), m.Seq)
 		}
-		fmt.Fprintf(&b, "#%d [%s] %s: %s\n", m.Seq, m.Role, m.Sender, content)
+		fmt.Fprintf(&b, "#%d [%s] %s: %s%s\n", m.Seq, m.Role, m.Sender, content, footer)
 	}
 	return b.String()
+}
+
+// formatTranscriptFull renders full, newline-preserving bodies, enforcing a
+// single total maxChars rune budget across all returned messages, with a clear
+// footer noting what was cut and how to narrow the range or raise the budget.
+func formatTranscriptFull(msgs []model.Message, maxChars int) string {
+	var b strings.Builder
+	budget := maxChars
+	truncated := false
+	var truncatedNote string
+	var skipped []string
+	for _, m := range msgs {
+		header := fmt.Sprintf("#%d [%s] %s: ", m.Seq, m.Role, m.Sender)
+		hr := []rune(header)
+		content := m.Content // newlines preserved
+		cr := []rune(content)
+		cost := len(hr) + len(cr) + 1 // header + content + newline
+		if cost <= budget {
+			b.WriteString(header)
+			b.WriteString(content)
+			b.WriteByte('\n')
+			budget -= cost
+			continue
+		}
+		truncated = true
+		if budget <= 0 {
+			skipped = append(skipped, fmt.Sprintf("%d", m.Seq))
+			continue
+		}
+		avail := budget - len(hr) - 1
+		if avail < 0 {
+			avail = 0
+		}
+		b.WriteString(header)
+		b.WriteString(string(cr[:avail]))
+		b.WriteByte('\n')
+		truncatedNote = fmt.Sprintf(" seq %d cut to %d of %d runes", m.Seq, avail, len(cr))
+		budget = 0
+	}
+	if truncated {
+		b.WriteString("\n[truncated: full body exceeds max_chars=")
+		fmt.Fprintf(&b, "%d", maxChars)
+		if truncatedNote != "" {
+			b.WriteString(" —")
+			b.WriteString(truncatedNote)
+		}
+		if len(skipped) > 0 {
+			b.WriteString("; not shown: seq ")
+			b.WriteString(strings.Join(skipped, ", "))
+		}
+		b.WriteString(". Narrow seq/start_seq..end_seq or raise max_chars (up to ")
+		fmt.Fprintf(&b, "%d", transcriptMaxCharsCap)
+		b.WriteString(") to read the rest.]")
+	}
+	return b.String()
+}
+
+// centerOnMatch returns a window-sized snippet of runes centered on the first
+// case-insensitive match of a query token, with leading/trailing "..." as
+// appropriate, plus the number of content runes shown.
+func centerOnMatch(runes []rune, query string, window int) (string, int) {
+	n := len(runes)
+	if n <= window {
+		return string(runes), n
+	}
+	start, length := matchSpan(runes, query)
+	if start < 0 {
+		return string(runes[:window]) + "...", window
+	}
+	if length > window {
+		s, e := start, start+window
+		if e > n {
+			e = n
+		}
+		prefix, suffix := "", ""
+		if s > 0 {
+			prefix = "..."
+		}
+		if e < n {
+			suffix = "..."
+		}
+		return prefix + string(runes[s:e]) + suffix, e - s
+	}
+	s := start - (window-length)/2
+	if s < 0 {
+		s = 0
+	}
+	e := s + window
+	if e > n {
+		e = n
+		s = e - window
+		if s < 0 {
+			s = 0
+		}
+	}
+	// Ensure the whole match stays inside the window.
+	if start < s {
+		s = start
+		e = s + window
+	}
+	if start+length > e {
+		e = start + length
+		s = e - window
+		if s < 0 {
+			s = 0
+		}
+	}
+	prefix, suffix := "", ""
+	if s > 0 {
+		prefix = "..."
+	}
+	if e < n {
+		suffix = "..."
+	}
+	return prefix + string(runes[s:e]) + suffix, e - s
+}
+
+// matchSpan locates the first case-insensitive match of the first matching
+// whitespace-separated query token within runes, returning its start index and
+// rune length (or -1, 0 when no token matches).
+func matchSpan(runes []rune, query string) (int, int) {
+	tokens := strings.Fields(query)
+	if len(tokens) == 0 {
+		return -1, 0
+	}
+	lower := []rune(strings.ToLower(string(runes)))
+	for _, tok := range tokens {
+		// Strip surrounding quotes so FTS quoted phrases (e.g. `"foo bar"`)
+		// center on their content rather than the quote characters.
+		tok = strings.Trim(tok, `"`)
+		needle := []rune(strings.ToLower(tok))
+		if len(needle) == 0 {
+			continue
+		}
+		if i := indexRunes(lower, needle); i >= 0 {
+			return i, len(needle)
+		}
+	}
+	return -1, 0
+}
+
+func indexRunes(haystack, needle []rune) int {
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		match := true
+		for j := range needle {
+			if haystack[i+j] != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
 }
 
 func strArg(args map[string]any, key string) string {

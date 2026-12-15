@@ -617,16 +617,19 @@ func (e *Engine) toolReadParentHistory(tc *toolCtx, args map[string]any) (string
 }
 
 func (e *Engine) searchHistory(tc *toolCtx, botID string, args map[string]any) (string, error) {
-	msgs, err := e.deps.Store.SearchBotHistory(tc.ctx, botID,
-		int64(intArg(args, "start_seq", 0)),
-		int64(intArg(args, "end_seq", 0)),
-		intArg(args, "limit", 20),
-		strArg(args, "query"),
-	)
+	opts := transcriptOptionsFromArgs(args)
+	startSeq := int64(intArg(args, "start_seq", 0))
+	endSeq := int64(intArg(args, "end_seq", 0))
+	limit := intArg(args, "limit", 20)
+	if seq := intArg(args, "seq", 0); seq > 0 {
+		startSeq, endSeq, limit = int64(seq), int64(seq), 1
+		opts.full = true
+	}
+	msgs, err := e.deps.Store.SearchBotHistory(tc.ctx, botID, startSeq, endSeq, limit, strArg(args, "query"))
 	if err != nil {
 		return "", err
 	}
-	return formatTranscript(msgs), nil
+	return formatTranscript(msgs, opts), nil
 }
 
 func (e *Engine) toolStartTask(tc *toolCtx, args map[string]any) (string, error) {

@@ -722,6 +722,32 @@ func TestSearchMessagesFTS(t *testing.T) {
 	}
 }
 
+func TestSearchTranscriptSubstringFallbackStore(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	pod := mustCreatePod(t, s, "fallback")
+	bot := mustCreateBot(t, s, pod.ID, "agent")
+
+	appendMsg(t, s, bot.ID, pod.ID, "Comic-book | DrQuinnQuellsQuantumQuirks#3")
+
+	// FTS5 whole-token matching misses the camelCase substring ...
+	fts, err := s.SearchMessagesFTS(ctx, bot.ID, "DrQuinn", 10)
+	if err != nil {
+		t.Fatalf("SearchMessagesFTS: %v", err)
+	}
+	if len(fts) != 0 {
+		t.Fatalf("expected FTS to miss camelCase substring, got %+v", fts)
+	}
+	// ... while SearchBotHistory's case-insensitive substring match finds it.
+	hits, err := s.SearchBotHistory(ctx, bot.ID, 0, 0, 10, "DrQuinn")
+	if err != nil {
+		t.Fatalf("SearchBotHistory: %v", err)
+	}
+	if len(hits) != 1 || !strings.Contains(hits[0].Content, "DrQuinnQuellsQuantumQuirks#3") {
+		t.Fatalf("substring search = %+v, %v", hits, err)
+	}
+}
+
 func TestMailboxClaimDrainResume(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

@@ -277,9 +277,19 @@ func (s *fakeStore) ListMessagesRange(ctx context.Context, botID string, startSe
 func (s *fakeStore) SearchMessagesFTS(ctx context.Context, botID, query string, limit int) ([]model.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Emulate FTS5 whole-token matching (rather than plain substring) so the
+	// actor-level substring fallback can be exercised: camelCase substrings such
+	// as "DrQuinn" inside "DrQuinnQuellsQuantumQuirks#3" must NOT match here.
+	tokens := fakeFTSTokens(query)
+	if len(tokens) == 0 {
+		return []model.Message{}, nil
+	}
+	// Match the real store's newest-first ordering (ORDER BY seq DESC).
+	msgs := s.messages[botID]
 	var out []model.Message
-	for _, m := range s.messages[botID] {
-		if strings.Contains(m.Content, query) {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if containsAllTokensSet(fakeFTSTokenSet(m.Content), tokens) {
 			out = append(out, m)
 			if limit > 0 && len(out) >= limit {
 				break
@@ -287,6 +297,55 @@ func (s *fakeStore) SearchMessagesFTS(ctx context.Context, botID, query string, 
 		}
 	}
 	return out, nil
+}
+
+func fakeFTSTokens(s string) []string {
+	tokens := []string{}
+	for _, f := range strings.Fields(s) {
+		if !hasAlnumRunes(f) {
+			continue
+		}
+		tokens = append(tokens, strings.ToLower(f))
+	}
+	return tokens
+}
+
+func fakeFTSTokenSet(s string) map[string]bool {
+	set := map[string]bool{}
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			set[strings.ToLower(string(cur))] = true
+			cur = cur[:0]
+		}
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			cur = append(cur, r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return set
+}
+
+func containsAllTokensSet(set map[string]bool, tokens []string) bool {
+	for _, t := range tokens {
+		if !set[t] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasAlnumRunes(s string) bool {
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *fakeStore) AppendSpeechEvent(ctx context.Context, ev model.SpeechEvent) (model.SpeechEvent, error) {
