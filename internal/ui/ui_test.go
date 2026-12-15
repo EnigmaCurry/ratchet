@@ -425,11 +425,17 @@ assert.equal(pillDrop.changed, true);
 assert.equal(pillDrop.action, "split");
 assert.equal(vm.runInContext('collectWsTileLeaves(' + JSON.stringify(pillDrop.root) + ').length', sandbox), 3);
 
-// 4. Preview gating when podPreviewEnabled is false collapses cleanly without corrupting single-preview saved tree.
+// 4. Preview gating when both podPreviewEnabled and podPreviewCdpEnabled are false collapses cleanly without corrupting single-preview saved tree, while CDP-only mode allows Preview without RATCHET_PREVIEW_DOMAIN.
 sandbox.state.wsTileRoot = { type: "leaf", id: "p1", tool: "preview" };
 sandbox.state.podPreviewEnabled = false;
+sandbox.state.podPreviewCdpEnabled = false;
+assert.equal(vm.runInContext("isAnyPodPreviewEnabled()", sandbox), false);
 assert.equal(vm.runInContext("effectiveWsTileTree()", sandbox), null);
 assert.equal(vm.runInContext('openWsTool("preview").changed', sandbox), false);
+
+sandbox.state.podPreviewCdpEnabled = true;
+assert.equal(vm.runInContext("isAnyPodPreviewEnabled()", sandbox), true);
+assert.equal(vm.runInContext("effectiveWsTileTree().tool", sandbox), "preview");
 
 // 5. Legacy localStorage migration ("split" + "vertical" -> horizontal a=files,b=terminal).
 store.clear();
@@ -447,5 +453,485 @@ assert.equal(sandbox.state.wsTileRoot.b.tool, "terminal");
 	cmd.Env = append(os.Environ(), "SECTION_1C="+section1c)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Section 1c VM test failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestHybridPodPreviewCdpViewportAndShowPreview(t *testing.T) {
+	h := Handler()
+	getAsset := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	css := getAsset("/styles.css")
+	for _, want := range []string{
+		".pod-preview-stage.is-fixed",
+		".pod-preview-device-frame",
+		".pod-preview-surface",
+		".pod-preview-canvas",
+		"body.ws-resizing .pod-preview-canvas",
+		"body.ws-tool-dragging .pod-preview-canvas",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("styles.css missing hybrid preview rule %q", want)
+		}
+	}
+	barIdx := strings.Index(css, ".pod-preview-bar {")
+	if barIdx < 0 {
+		t.Fatal("styles.css missing .pod-preview-bar rule")
+	}
+	barEnd := strings.Index(css[barIdx:], "}")
+	if barEnd < 0 || !strings.Contains(css[barIdx:barIdx+barEnd], "flex-wrap: wrap;") {
+		t.Errorf(".pod-preview-bar must include flex-wrap: wrap for narrow tiles:\n%s", css[barIdx:barIdx+barEnd+1])
+	}
+
+	appJS := getAsset("/app.js")
+	for _, want := range []string{
+		`data-action="pod-preview-screenshot"`,
+		`title="Save device-size screenshot to /workspace/screenshots/"`,
+		`aria-label="Take screenshot"`,
+		`data-action="pod-preview-set-mode"`,
+		`"show_preview"`,
+		`handleShowPreviewEvent`,
+		`openPodPreviewStepTarget`,
+		`podForTileEl(tileEl)`,
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Errorf("app.js missing %q", want)
+		}
+	}
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for Hybrid Pod Preview VM test")
+	}
+
+	s1Start := strings.Index(appJS, "// 1c. Right Sidebar Singleton Tiling")
+	s1End := strings.Index(appJS, "function computeChatTilingCollapsed()")
+	s9Start := strings.Index(appJS, "// 9c. Pod Preview")
+	s9End := strings.Index(appJS, "function observeTerminalResize(ctrl)")
+	tsStart := strings.Index(appJS, "function toolIcon(name)")
+	tsEnd := strings.Index(appJS, "// Pair assistant tool_calls")
+	if s1Start < 0 || s1End <= s1Start || s9Start < 0 || s9End <= s9Start || tsStart < 0 || tsEnd <= tsStart {
+		t.Fatalf("failed to slice app.js sections (1c=%d..%d, 9c=%d..%d, toolSummary=%d..%d)", s1Start, s1End, s9Start, s9End, tsStart, tsEnd)
+	}
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const store = new Map();
+const toasts = [];
+const apiCalls = [];
+const wsInstances = [];
+let timers = new Map();
+let nextTimer = 1;
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add(...xs) { xs.forEach((x) => set.add(x)); },
+    remove(...xs) { xs.forEach((x) => set.delete(x)); },
+    toggle(x, force) {
+      const on = force === undefined ? !set.has(x) : Boolean(force);
+      if (on) set.add(x); else set.delete(x);
+      return on;
+    },
+    contains(x) { return set.has(x); },
+  };
+}
+
+const stage = { clientWidth: 600, clientHeight: 500, classList: makeClassList() };
+const deviceFrame = { style: {} };
+const surface = { style: {} };
+const frame = {
+  _src: "about:blank",
+  hidden: false,
+  contentWindow: {},
+  get src() { return this._src; },
+  set src(v) { this._src = v; },
+  getAttribute(k) { return k === "src" ? this._src : null; },
+};
+
+let clearCalls = 0;
+let drawCalls = 0;
+let focusedCanvas = false;
+let canvasRect = { left: 20, top: 40, width: 195, height: 422 };
+const canvasListeners = new Map();
+const canvasCtx = {
+  clearRect() { clearCalls++; },
+  drawImage() { drawCalls++; },
+};
+const canvas = {
+  width: 1,
+  height: 1,
+  hidden: true,
+  focus() { focusedCanvas = true; },
+  getContext(kind) { return kind === "2d" ? canvasCtx : null; },
+  getBoundingClientRect() { return canvasRect; },
+  addEventListener(type, fn) { canvasListeners.set(type, fn); },
+};
+
+const overlay = { innerHTML: "", hidden: true };
+const bookmarksBox = { innerHTML: "", hidden: true, querySelector() { return null; } };
+const bodyEl = { dataset: {} };
+const modeSegBtns = [
+  { dataset: { mode: "iframe" }, classList: makeClassList(), setAttribute() {} },
+  { dataset: { mode: "cdp" }, classList: makeClassList(), setAttribute() {} },
+];
+const modeSeg = { hidden: true, querySelectorAll() { return modeSegBtns; } };
+const tabBtn = { hidden: false, disabled: false };
+const shotBtn = { hidden: true, disabled: true, innerHTML: "📸", classList: makeClassList() };
+const backBtn = { hidden: true, disabled: true };
+const fwdBtn = { hidden: true, disabled: true };
+const vpToggle = { textContent: "Responsive", classList: makeClassList(), setAttribute() {} };
+const fitOpt = { value: "fit", textContent: "Fit" };
+const zoomSel = {
+  value: "fit",
+  querySelector(sel) {
+    if (sel === 'option[value="fit"]') return fitOpt;
+    if (["0.25","0.5","0.75","1","1.25","1.5"].some((v) => sel === 'option[value="' + v + '"]')) return {};
+    return null;
+  },
+  appendChild() {},
+};
+const customOpt = { hidden: true, textContent: "" };
+const presetSel = {
+  value: "responsive",
+  querySelector(sel) { return sel === 'option[value="custom"]' ? customOpt : null; },
+};
+const dimsWrap = { hidden: true };
+const zoomWrap = { hidden: true };
+const wInput = { value: "1280" };
+const hInput = { value: "800" };
+const form = {
+  elements: {
+    port: { value: "3000", focus() {} },
+    path: { value: "/app" },
+  },
+};
+
+const host = {
+  hidden: false,
+  dataset: {},
+  _html: "",
+  get innerHTML() { return this._html; },
+  set innerHTML(v) {
+    this._html = v;
+    delete canvas._hasPodPreviewEvents;
+  },
+  querySelector(sel) {
+    switch (sel) {
+      case ".pod-preview-body": return bodyEl;
+      case ".pod-preview-stage": return stage;
+      case ".pod-preview-device-frame": return deviceFrame;
+      case ".pod-preview-surface": return surface;
+      case "iframe.pod-preview-frame": return frame;
+      case "canvas.pod-preview-canvas": return canvas;
+      case ".pod-preview-overlay": return overlay;
+      case ".pod-preview-bookmarks": return bookmarksBox;
+      case "form.pod-preview-bar": return form;
+      case ".pod-preview-mode-seg": return modeSeg;
+      case '[data-action="pod-preview-open-tab"]': return tabBtn;
+      case '[data-action="pod-preview-screenshot"]': return shotBtn;
+      case '[data-action="pod-preview-back"]': return backBtn;
+      case '[data-action="pod-preview-forward"]': return fwdBtn;
+      case '[data-action="pod-preview-toggle-viewport-mode"]': return vpToggle;
+      case ".pod-preview-preset-select": return presetSel;
+      case ".pod-preview-zoom-select": return zoomSel;
+      case ".pod-preview-dims": return dimsWrap;
+      case ".pod-preview-zoom": return zoomWrap;
+      case 'input[name="vpWidth"]': return wInput;
+      case 'input[name="vpHeight"]': return hInput;
+      default: return null;
+    }
+  },
+};
+const pane = {
+  hidden: false,
+  clientWidth: 820,
+  querySelector(sel) { return sel === "#ws-pod-preview-host" ? host : null; },
+};
+
+class MockWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.sent = [];
+    this.closed = false;
+    wsInstances.push(this);
+  }
+  open() {
+    this.readyState = 1;
+    if (this.onopen) this.onopen();
+  }
+  receive(obj) {
+    if (this.onmessage) this.onmessage({ data: JSON.stringify(obj) });
+  }
+  send(data) {
+    this.sent.push(JSON.parse(data));
+  }
+  close(code, reason) {
+    this.closed = true;
+    this.closeCode = code;
+    this.readyState = 3;
+    if (this.onclose) this.onclose({ code, reason });
+  }
+}
+MockWebSocket.OPEN = 1;
+
+const pod1 = { id: "pod-1", encrypted: true, locked: false };
+const pod2 = { id: "pod-2", encrypted: false, locked: false };
+
+const sandbox = {
+  WS_TILE_LAYOUT_KEY: "ratchet.wsTileLayout",
+  WS_TILE_RATIO_MIN: 0.15,
+  WS_TILE_RATIO_MAX: 0.85,
+  WS_TILE_WIDE_SPLIT_MIN_PX: 720,
+  wsTileNodeSeq: 0,
+  WebSocket: MockWebSocket,
+  state: {
+    pods: [pod1, pod2],
+    selectedBotId: "bot-1",
+    wsTileRoot: null,
+    wsLastFocusedTool: "files",
+    podPreviewEnabled: false,
+    podPreviewCdpEnabled: true,
+    workspaceSplitPx: null,
+  },
+  $: (sel) => (sel === "#workspace-pane" ? pane : null),
+  esc: (s) => String(s ?? ""),
+  escAttr: (s) => String(s ?? ""),
+  storageGet: (k) => (store.has(k) ? store.get(k) : null),
+  storageSet: (k, v) => { store.set(k, String(v)); },
+  storageRemove: (k) => { store.delete(k); },
+  isPodLocked: (p) => Boolean(p && p.locked),
+  selectedPod: () => pod1,
+  selectedBot: () => ({ id: "bot-1", pod_id: "pod-1" }),
+  splitShowFilePathTarget: (path, startLine, endLine, anchor) => ({ path, startLine, endLine, anchor }),
+  ensureWorkspaceToolOpen: (tool) => sandbox.openWsTool(tool, { skipRender: true }),
+  applyWorkspaceLayout: () => {},
+  syncWorkspacePane: () => {},
+  syncResponsiveChatTiling: () => {},
+  updateThreadHead: () => {},
+  toast: (msg, kind) => { toasts.push({ msg, kind }); },
+  setInterval: (fn) => { const id = nextTimer++; timers.set(id, fn); return id; },
+  clearInterval: (id) => { timers.delete(id); },
+  setTimeout: (fn) => { const id = nextTimer++; timers.set(id, fn); return id; },
+  clearTimeout: (id) => { timers.delete(id); },
+  fetch: async () => ({ ok: true }),
+  api: (url, opts) => {
+    apiCalls.push({ url, opts });
+    if (url.endsWith("/preview")) {
+      return Promise.resolve({ enabled: true, domain: "preview.test", origin_template: "https://{port}-key.preview.test" });
+    }
+    if (url.endsWith("/preview/sessions")) {
+      return Promise.resolve({ origin: "https://3000-key.preview.test", url: "https://3000-key.preview.test/__ratchet_preview/enter?ticket=t1&next=%2Fapp" });
+    }
+    if (url.endsWith("/preview/screenshot")) {
+      return Promise.resolve({ path: "/workspace/screenshots/3000-390x844-http.png", width: 390, height: 844, bytes: 12000 });
+    }
+    if (url.endsWith("/preview/bookmarks")) {
+      return Promise.resolve({ bookmarks: [{ id: "bm-1", name: "Mobile Dashboard", port: 3000, path: "/dashboard" }] });
+    }
+    return Promise.resolve({});
+  },
+};
+
+vm.createContext(sandbox);
+vm.runInContext(process.env.SECTION_1C, sandbox);
+vm.runInContext(process.env.SECTION_9C, sandbox);
+vm.runInContext(process.env.SECTION_TS, sandbox);
+
+(async () => {
+  // 1. Standalone CDP capability discovery (no preview domain configured).
+  vm.runInContext("ensurePodPreviewDOM(podPreviewHost(), state.pods[0])", sandbox);
+  assert.equal(vm.runInContext("podPreview.mode", sandbox), "cdp", "CDP-only server defaults to cdp mode");
+  assert.equal(tabBtn.hidden, true, "standalone tab button hidden without preview domain");
+  assert.equal(shotBtn.hidden, false, "screenshot button visible when CDP enabled");
+  assert.equal(modeSeg.hidden, true, "mode switcher hidden when only one mode enabled");
+
+  // 2. Hybrid capability discovery (both enabled -> default iframe + visible mode switcher).
+  sandbox.state.podPreviewEnabled = true;
+  vm.runInContext("syncPodPreviewCapabilitiesUI()", sandbox);
+  assert.equal(vm.runInContext("podPreview.mode", sandbox), "iframe", "hybrid server defaults to iframe before explicit switch");
+  assert.equal(modeSeg.hidden, false, "mode switcher visible when both modes enabled");
+  assert.equal(tabBtn.hidden, false);
+
+  // 3. Presets, custom W×H clamping, rotate, Fit auto-zoom, manual zoom, and HTTP screenshot zoom-independence.
+  vm.runInContext('setPodPreviewPreset("mobile")', sandbox);
+  assert.equal(vm.runInContext("podPreview.viewportMode", sandbox), "fixed");
+  assert.equal(vm.runInContext("podPreview.width", sandbox), 390);
+  assert.equal(vm.runInContext("podPreview.height", sandbox), 844);
+  assert.equal(vm.runInContext("podPreview.zoom", sandbox), "fit");
+  // stage 600x500 vs 390x844 -> min(600/390, 500/844, 1) = 500/844 ≈ 0.5924
+  assert.equal(vm.runInContext("podPreview.effectiveScale", sandbox), 0.5924);
+  assert.equal(surface.style.width, "390px");
+  assert.equal(surface.style.height, "844px");
+  assert.equal(surface.style.transform, "scale(0.5924)");
+
+  // Manual zoom 50% in iframe mode -> HTTP screenshot still sends exact 390x844!
+  vm.runInContext('setPodPreviewZoom("50%")', sandbox);
+  assert.equal(vm.runInContext("podPreview.effectiveScale", sandbox), 0.5);
+  await vm.runInContext('loadPodPreview("pod-1", 3000, "/app")', sandbox);
+  assert.equal(timers.size, 1, "iframe keepalive active");
+  await vm.runInContext("capturePodPreviewScreenshot()", sandbox);
+  const httpShot = apiCalls.find((c) => c.url.endsWith("/preview/screenshot"));
+  assert.ok(httpShot, "iframe mode screenshot calls HTTP endpoint");
+  assert.equal(httpShot.opts.body.width, 390);
+  assert.equal(httpShot.opts.body.height, 844);
+  assert.ok(toasts.some((t) => t.msg.includes("3000-390x844-http.png (390x844)")));
+
+  // Rotate & custom dimension clamping (200..3840).
+  vm.runInContext("rotatePodPreviewViewport()", sandbox);
+  assert.equal(vm.runInContext("podPreview.width", sandbox), 844);
+  assert.equal(vm.runInContext("podPreview.height", sandbox), 390);
+  vm.runInContext("setPodPreviewDimensions(80, 9000)", sandbox);
+  assert.equal(vm.runInContext("podPreview.width", sandbox), 200);
+  assert.equal(vm.runInContext("podPreview.height", sandbox), 3840);
+  vm.runInContext('setPodPreviewPreset("mobile")', sandbox);
+
+  // 4. Switch from iframe -> cdp: blanks iframe, stops keepalive, connects WS, preserves port/path/viewport/zoom.
+  vm.runInContext('setPodPreviewMode("cdp")', sandbox);
+  assert.equal(frame.src, "about:blank", "switching to cdp blanks iframe");
+  assert.equal(timers.size, 0, "switching to cdp stops iframe keepalive");
+  assert.equal(wsInstances.length, 1);
+  const ws = wsInstances[0];
+  assert.ok(ws.url.includes("/api/pods/pod-1/preview/cdp?port=3000&path=%2Fapp"));
+  ws.open();
+  assert.equal(ws.sent[0].type, "viewport");
+  assert.equal(ws.sent[0].width, 390);
+  assert.equal(ws.sent[0].height, 844);
+  assert.equal(ws.sent[0].mobile, true);
+
+  // Changing UI zoom MUST NOT resend CDP viewport!
+  const sentBeforeZoom = ws.sent.length;
+  vm.runInContext("stepPodPreviewZoom(1)", sandbox);
+  assert.equal(ws.sent.length, sentBeforeZoom, "UI zoom change must not resend CDP viewport");
+
+  // Receive status, frame, pointer click (at 50% visual rect 195x422 -> maps to exact 390x844 center 195,422), key, history, screenshot.
+  ws.receive({ type: "status", status: "live", port: 3000, path: "/app" });
+  ws.receive({ type: "frame", data: "ZmFrZWpwZWc=", width: 390, height: 844, session_id: 1 });
+  assert.equal(canvas.width, 390);
+  assert.equal(canvas.height, 844);
+  assert.equal(drawCalls, 1);
+
+  canvasRect = { left: 20, top: 40, width: 195, height: 422 };
+  canvasListeners.get("pointerdown")({ clientX: 20 + 97.5, clientY: 40 + 211, button: 0, buttons: 1, detail: 1, shiftKey: true });
+  assert.equal(focusedCanvas, true, "pointerdown focuses canvas");
+  const mouseMsg = ws.sent[ws.sent.length - 1];
+  assert.equal(mouseMsg.type, "mouse");
+  assert.equal(mouseMsg.event, "mousePressed");
+  assert.equal(mouseMsg.x, 195);
+  assert.equal(mouseMsg.y, 422);
+  assert.equal(mouseMsg.modifiers, 8);
+
+  let keyPrevented = false;
+  canvasListeners.get("keydown")({ key: "Enter", code: "Enter", ctrlKey: false, altKey: true, preventDefault() { keyPrevented = true; }, stopPropagation() {} });
+  assert.equal(keyPrevented, true);
+  const keyMsg = ws.sent[ws.sent.length - 1];
+  assert.equal(keyMsg.type, "key");
+  assert.equal(keyMsg.event, "keyDown");
+  assert.equal(keyMsg.text, "\r");
+  assert.equal(keyMsg.windowsVirtualKeyCode, 13);
+  assert.equal(keyMsg.modifiers, 1);
+
+  vm.runInContext("podPreviewHistoryBack()", sandbox);
+  assert.equal(ws.sent[ws.sent.length - 1].type, "back");
+  vm.runInContext("podPreviewHistoryForward()", sandbox);
+  assert.equal(ws.sent[ws.sent.length - 1].type, "forward");
+  vm.runInContext("reloadPodPreview()", sandbox);
+  assert.equal(ws.sent[ws.sent.length - 1].type, "reload");
+
+  await vm.runInContext("capturePodPreviewScreenshot()", sandbox);
+  assert.equal(ws.sent[ws.sent.length - 1].type, "screenshot");
+  ws.receive({ type: "screenshot_saved", path: "/workspace/screenshots/3000-390x844-live.png", width: 390, height: 844, bytes: 9999 });
+  assert.ok(toasts.some((t) => t.msg === "Saved screenshot: 3000-390x844-live.png (390x844)"));
+
+  // 5. show_preview SSE opens Preview alongside open Files + Terminal without closing them, and ignores background Pods.
+  vm.runInContext('closeWsTool("preview", { skipRender: true })', sandbox);
+  vm.runInContext('openWsTool("files", { skipRender: true })', sandbox);
+  vm.runInContext('openWsTool("terminal", { skipRender: true })', sandbox);
+  assert.deepEqual([...vm.runInContext('collectWsTileLeaves(state.wsTileRoot).map((l) => l.tool)', sandbox)], ["files", "terminal"]);
+
+  // Unrelated pod-2 event ignored:
+  vm.runInContext('handleShowPreviewEvent({ type: "show_preview", pod_id: "pod-2", bot_id: "bot-2", payload: { pod_id: "pod-2", port: 9999, path: "/hijack", mode: "cdp" } })', sandbox);
+  assert.deepEqual([...vm.runInContext('collectWsTileLeaves(state.wsTileRoot).map((l) => l.tool)', sandbox)], ["files", "terminal"]);
+  assert.equal(vm.runInContext("podPreview.port", sandbox), 3000);
+
+  // Active pod-1 show_preview event opens Preview as 3rd tile, applies tablet preset, and NEVER sends duplicate {type:"navigate"} over open WS:
+  ws.sent.length = 0;
+  vm.runInContext('podPreview.bookmarks = [];', sandbox);
+  vm.runInContext('handleShowPreviewEvent({ type: "show_preview", pod_id: "pod-1", bot_id: "bot-1", payload: { pod_id: "pod-1", bot_id: "bot-1", port: 5173, path: "/dashboard", mode: "cdp", viewport_mode: "fixed", width: 768, height: 1024, preset: "tablet", zoom: "fit", bookmark_name: "Tablet Dash", screenshot_path: "/workspace/screenshots/5173-768x1024.png" } })', sandbox);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual([...vm.runInContext('collectWsTileLeaves(state.wsTileRoot).map((l) => l.tool)', sandbox)], ["files", "terminal", "preview"]);
+  assert.equal(ws.sent.filter((m) => m.type === "navigate").length, 0, "attachExisting show_preview must never send duplicate navigate");
+  assert.equal(vm.runInContext("podPreview.preset", sandbox), "tablet");
+  assert.equal(vm.runInContext("podPreview.width", sandbox), 768);
+  assert.equal(vm.runInContext("podPreview.height", sandbox), 1024);
+  assert.equal(vm.runInContext("podPreview.bookmarks.length", sandbox), 1, "bookmark_name triggers bookmark refresh");
+  assert.ok(toasts.some((t) => t.msg.includes("5173-768x1024.png")));
+
+  // Custom dimensions set mobile=false (only mobile/tablet presets set mobile=true):
+  vm.runInContext("setPodPreviewDimensions(412, 732)", sandbox);
+  assert.equal(ws.sent[ws.sent.length - 1].mobile, false, "custom W×H must set mobile=false");
+
+  // Historical step replay (openPodPreviewStepTarget) actively navigates (attachExisting=false):
+  ws.sent.length = 0;
+  vm.runInContext('openPodPreviewStepTarget(state.pods[0], { port: 8080, path: "/replay", mode: "cdp", preset: "mobile" })', sandbox);
+  assert.equal(ws.sent.filter((m) => m.type === "navigate" && m.port === 8080 && m.path === "/replay").length, 1);
+
+  // Unsubmitted toolbar port falls back to HTTP screenshot instead of zero-arg WS screenshot:
+  ws.receive({ type: "status", status: "live", port: 8080, path: "/replay" });
+  form.elements.port.value = "9090";
+  form.elements.path.value = "/other";
+  ws.sent.length = 0;
+  const httpShotsBefore = apiCalls.filter((c) => c.url.endsWith("/preview/screenshot")).length;
+  await vm.runInContext("capturePodPreviewScreenshot()", sandbox);
+  assert.equal(ws.sent.filter((m) => m.type === "screenshot").length, 0);
+  assert.equal(apiCalls.filter((c) => c.url.endsWith("/preview/screenshot")).length, httpShotsBefore + 1);
+
+  // Sleeping Pod receiving status:"stopped" shows "asleep" and does not reconnect-loop on syncPodPreviewPane:
+  pod1.vm_status = { state: "reaped" };
+  ws.receive({ type: "status", status: "stopped", error: "" });
+  assert.equal(vm.runInContext("podPreview.status", sandbox), "asleep");
+
+  // toolSummary formatting for show_preview:
+  const sum = vm.runInContext('toolSummary("show_preview", JSON.stringify({ port: 5173, path: "/dashboard", viewport: "mobile", screenshot: "true" }))', sandbox);
+  assert.equal(sum, "show_preview — :5173/dashboard (mobile) 📸");
+
+  // 6. teardownPodPreviewForLock while parked in #ws-tool-park[hidden] closes CDP WS, wipes canvas to 1×1, blanks iframe, clears bookmarks.
+  host.hidden = true;
+  pod1.locked = true;
+  const clearsBefore = clearCalls;
+  vm.runInContext('teardownPodPreviewForLock("pod-1")', sandbox);
+  assert.equal(ws.closed, true, "CDP WS must close on lock");
+  assert.equal(vm.runInContext("podPreview.cdpWs", sandbox), null);
+  assert.ok(clearCalls > clearsBefore, "canvas clearRect must run on lock");
+  assert.equal(canvas.width, 1, "canvas width reset to 1 so zero decrypted pixels remain");
+  assert.equal(canvas.height, 1, "canvas height reset to 1 so zero decrypted pixels remain");
+  assert.equal(frame.src, "about:blank");
+  assert.equal(vm.runInContext("podPreview.bookmarks", sandbox), null);
+  assert.equal(vm.runInContext("podPreview.status", sandbox), "locked");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"SECTION_1C="+appJS[s1Start:s1End],
+		"SECTION_9C="+appJS[s9Start:s9End],
+		"SECTION_TS="+appJS[tsStart:tsEnd],
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Hybrid Pod Preview VM test failed: %v\n%s", err, string(out))
 	}
 }

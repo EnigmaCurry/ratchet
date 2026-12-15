@@ -234,7 +234,8 @@ const state = {
   filesTreeCollapsed: false, // true when docked tree rail is manually collapsed (persisted in ratchet.filesTreeCollapsed)
   filesTreeWidth: null, // custom pixel width of .ws-tree-col in docked mode (persisted in ratchet.filesTreeWidth)
   mobileActivePane: "chat", // "chat" | "files" | "terminal" | "preview" on narrow windows/phones
-  podPreviewEnabled: false, // from /api/me.preview_enabled: the server has a preview domain
+  podPreviewEnabled: false, // from /api/config & /api/me: native <iframe> + standalone tab (RATCHET_PREVIEW_DOMAIN)
+  podPreviewCdpEnabled: false, // from /api/config & /api/me: shared live headless Chrome CDP mode
   unreadShownFile: false, // badge dot on the narrow Files tab when show_file fires off-screen
   workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
   workspaceTreePx: null, // mirror of filesTreeWidth for compatibility
@@ -769,17 +770,21 @@ hydrateTileLayout();
 // 1c. Right Sidebar Singleton Tiling (Files, Terminal, Preview)
 // ---------------------------------------------------------------------------
 // Tree node contract (strict singleton binary split tree, max 3 leaves):
-//   Tools: "files" | "terminal" | "preview" ("preview" gated on state.podPreviewEnabled)
+//   Tools: "files" | "terminal" | "preview" ("preview" gated on isAnyPodPreviewEnabled())
 //   Leaf:  { type: "leaf", id: string, tool: "files" | "terminal" | "preview" }
 //   Split: { type: "split", id: string, dir: "horizontal" | "vertical", ratio: number, a: WsTileNode, b: WsTileNode }
 //          (`horizontal` = `a` left / `b` right; `vertical` = `a` top / `b` bottom; `ratio` in [0.15, 0.85])
 //   Empty: null (hides #workspace-pane)
 
+function isAnyPodPreviewEnabled(st = state) {
+  return Boolean(st && (st.podPreviewEnabled || st.podPreviewCdpEnabled));
+}
+
 function isValidWsTool(tool) {
   return tool === "files" || tool === "terminal" || tool === "preview";
 }
 
-function isAllowedWsTool(tool, allowPreview = state.podPreviewEnabled) {
+function isAllowedWsTool(tool, allowPreview = isAnyPodPreviewEnabled()) {
   if (tool === "files" || tool === "terminal") return true;
   if (tool === "preview") return Boolean(allowPreview);
   return false;
@@ -946,7 +951,7 @@ function sanitizeWsTileTree(rawNode, opts = {}) {
   return null;
 }
 
-function effectiveWsTileTree(root = state.wsTileRoot, allowPreview = state.podPreviewEnabled) {
+function effectiveWsTileTree(root = state.wsTileRoot, allowPreview = isAnyPodPreviewEnabled()) {
   return sanitizeWsTileTree(root, { allowPreview: Boolean(allowPreview) });
 }
 
@@ -965,7 +970,7 @@ function isWorkspaceWideForAdaptiveSplit(opts = {}) {
 }
 
 function insertWsToolAdaptively(root, tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
   const cur = sanitizeWsTileTree(root, { allowPreview });
   if (!isAllowedWsTool(tool, allowPreview)) return cur;
   if (findWsTileLeafByTool(cur, tool)) return cur;
@@ -1007,7 +1012,7 @@ function insertWsToolAdaptively(root, tool, opts = {}) {
 }
 
 function resolveWsTileDropPlan(root, targetTileId, rawZone, tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
   const cur = sanitizeWsTileTree(root, { allowPreview });
   if (!isAllowedWsTool(tool, allowPreview)) {
     return { root: cur, changed: false, action: "invalid", previewZone: null, splitZone: null, target: null, existing: null };
@@ -1043,7 +1048,7 @@ function resolveWsTileDropPlan(root, targetTileId, rawZone, tool, opts = {}) {
 }
 
 function applyWsTileDrop(root, targetTileId, rawZone, tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
   const plan = resolveWsTileDropPlan(root, targetTileId, rawZone, tool, opts);
   if (!plan.changed) {
     return { root: plan.root, changed: false, action: plan.action, previewZone: plan.previewZone };
@@ -1156,7 +1161,7 @@ function hydrateWsTileLayout() {
 }
 
 function openWsTool(tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
   const cur = effectiveWsTileTree(state.wsTileRoot, allowPreview);
   if (!isAllowedWsTool(tool, allowPreview)) {
     return { root: cur, leaf: null, changed: false };
@@ -1185,7 +1190,7 @@ function openWsTool(tool, opts = {}) {
 }
 
 function closeWsTool(tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
   const cur = effectiveWsTileTree(state.wsTileRoot, allowPreview);
   if (!isValidWsTool(tool)) {
     return { root: cur, changed: false };
@@ -1211,7 +1216,7 @@ function closeWsTool(tool, opts = {}) {
 }
 
 function toggleWsTool(tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : state.podPreviewEnabled;
+  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
   if (!isAllowedWsTool(tool, allowPreview)) {
     return { root: effectiveWsTileTree(state.wsTileRoot, allowPreview), changed: false };
   }
@@ -1662,13 +1667,35 @@ function redirectToFidoLogin() {
   location.replace(`/login?next=${next}`);
 }
 
-function toast(msg, kind = "") {
+function toast(msg, kind = "", opts = null) {
   const root = $("#toast-root");
+  if (!root) return;
   const el = document.createElement("div");
-  el.className = `toast ${kind}`;
-  el.textContent = msg;
+  const hasAction = Boolean(opts && typeof opts.onAction === "function");
+  el.className = `toast ${kind}${hasAction ? " toast-actionable" : ""}`;
+  if (hasAction) {
+    const label = document.createElement("span");
+    label.className = "toast-msg";
+    label.textContent = msg;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn small ghost toast-action-btn";
+    btn.textContent = opts.actionLabel || "Open";
+    const run = (e) => {
+      if (e) e.stopPropagation();
+      el.remove();
+      opts.onAction();
+    };
+    btn.addEventListener("click", run);
+    el.addEventListener("click", run);
+    el.title = opts.title || "Click to open";
+    el.appendChild(label);
+    el.appendChild(btn);
+  } else {
+    el.textContent = msg;
+  }
   root.appendChild(el);
-  setTimeout(() => el.remove(), 5000);
+  setTimeout(() => el.remove(), hasAction ? 7000 : 5000);
 }
 
 // ---------------------------------------------------------------------------
@@ -6388,6 +6415,7 @@ function toolIcon(name) {
   if (n === "resolve_tool_error") return "✓";
   if (n === "bash") return "⚙️";
   if (n === "show_file") return "📂";
+  if (n === "show_preview") return "🌐";
   if (/read/.test(n)) return "📄";
   if (/write|edit/.test(n)) return "✏️";
   if (/search/.test(n)) return "🔎";
@@ -6439,6 +6467,23 @@ function toolSummary(name, args) {
       const line = t.startLine ? `:${t.startLine}${t.endLine > t.startLine ? `-${t.endLine}` : ""}` : "";
       const frag = t.anchor ? `#${t.anchor}` : "";
       return t.path ? `show_file — ${t.path}${line}${frag}` : "show_file";
+    }
+    case "show_preview": {
+      const portNum = Number(a.port);
+      const portPart = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? `:${portNum}` : "";
+      const pathPart = a.path ? normalizePodPreviewPath(a.path) : portPart ? "/" : "";
+      const vpPart =
+        a.viewport && a.viewport !== "responsive"
+          ? ` (${a.viewport})`
+          : Number(a.width) > 0 && Number(a.height) > 0
+            ? ` (${Math.round(Number(a.width))}×${Math.round(Number(a.height))})`
+            : a.viewport === "responsive"
+              ? " (responsive)"
+              : "";
+      const shotVal = a.screenshot !== undefined && a.screenshot !== null ? String(a.screenshot).trim().toLowerCase() : "";
+      const shotPart = shotVal && shotVal !== "false" && shotVal !== "0" ? " 📸" : "";
+      const desc = `${portPart}${pathPart}${vpPart}${shotPart}`.trim();
+      return desc ? `show_preview — ${desc}` : "show_preview";
     }
     case "request_secret_file":
       return `request_secret_file — ${String(a.name || "secret").slice(0, 32)} → ${String(a.path || "").slice(0, 40)}`;
@@ -6549,6 +6594,15 @@ function buildPairedSteps(steps, opts = {}) {
           entry.startLine = t.startLine;
           entry.endLine = t.endLine;
           entry.anchor = t.anchor;
+        } else if (name === "show_preview") {
+          const pNum = Number(rawArgs.port);
+          entry.previewPort = Number.isInteger(pNum) && pNum >= 1 && pNum <= 65535 ? pNum : 0;
+          entry.previewPath = rawArgs.path ? normalizePodPreviewPath(rawArgs.path) : "/";
+          entry.previewMode = typeof rawArgs.mode === "string" ? rawArgs.mode : "";
+          entry.previewPreset = typeof rawArgs.viewport === "string" ? rawArgs.viewport : "";
+          entry.previewWidth = Number(rawArgs.width) > 0 ? Math.round(Number(rawArgs.width)) : 0;
+          entry.previewHeight = Number(rawArgs.height) > 0 ? Math.round(Number(rawArgs.height)) : 0;
+          entry.previewZoom = rawArgs.zoom !== undefined && rawArgs.zoom !== null ? String(rawArgs.zoom) : "";
         }
         entries.push(entry);
       }
@@ -6612,6 +6666,8 @@ function renderPairedStepHeader(e) {
   let openBtn = "";
   if (e.toolName === "show_file" && e.path) {
     openBtn = `<button type="button" class="btn small ghost step-open" data-action="ws-open-target" data-path="${escAttr(e.path)}" data-start-line="${e.startLine || 0}" data-end-line="${e.endLine || 0}" data-anchor="${escAttr(e.anchor || "")}" title="Open in File Viewer">Open</button>`;
+  } else if (e.toolName === "show_preview" && e.previewPort > 0 && isAnyPodPreviewEnabled()) {
+    openBtn = `<button type="button" class="btn small ghost step-open" data-action="pod-preview-open-step" data-port="${e.previewPort}" data-path="${escAttr(e.previewPath || "/")}" data-mode="${escAttr(e.previewMode || "")}" data-preset="${escAttr(e.previewPreset || "")}" data-width="${e.previewWidth || 0}" data-height="${e.previewHeight || 0}" data-zoom="${escAttr(e.previewZoom || "")}" title="Open in Pod Preview">Open</button>`;
   }
   return `<div class="activity-step-head">#${e.index} ${esc(toolIcon(e.toolName) + " " + e.summary)}${openBtn}${status}</div>`;
 }
@@ -14165,8 +14221,18 @@ function activeStepUpToken() {
   return "";
 }
 
+async function refreshApiConfig() {
+  if (isDemoMode()) return;
+  try {
+    applyPodPreviewCapabilities(await api("/api/config"));
+  } catch {
+    /* ignore: /api/me also carries preview flags */
+  }
+}
+
 async function refreshMeSilent() {
   try {
+    void refreshApiConfig();
     updateMe(await api("/api/me"));
     renderHeader();
     syncTwaPttArm();
@@ -14184,16 +14250,44 @@ function displayNameForMe(me = state.me) {
   return me.display_name || me.username || me.user || "…";
 }
 
+function applyPodPreviewCapabilities(src, opts = {}) {
+  if (!src || typeof src !== "object") return false;
+  const prevIframe = state.podPreviewEnabled;
+  const prevCdp = state.podPreviewCdpEnabled;
+  if ("pod_preview_enabled" in src) {
+    state.podPreviewEnabled = Boolean(src.pod_preview_enabled);
+  } else if ("preview_enabled" in src) {
+    state.podPreviewEnabled = Boolean(src.preview_enabled);
+  }
+  if ("pod_preview_cdp_enabled" in src) {
+    state.podPreviewCdpEnabled = Boolean(src.pod_preview_cdp_enabled);
+  }
+  const changed = state.podPreviewEnabled !== prevIframe || state.podPreviewCdpEnabled !== prevCdp;
+  if (changed && !opts.skipRender) {
+    syncPodPreviewCapabilitiesUI();
+    applyWorkspaceLayout();
+    syncWorkspacePane();
+    if (selectedBot()) updateThreadHead(selectedBot());
+  }
+  return changed;
+}
+
 function updateMe(me) {
   state.me = me;
   // Bots' own avatar shaders run only where the server allows them.
   avatarTV.setShadersAllowed(Boolean(me && me.avatar_shaders_enabled));
   state.authMode = (me && me.auth_mode) || "proxy";
-  const prevPreview = state.podPreviewEnabled;
-  state.podPreviewEnabled = Boolean(me && me.preview_enabled);
-  if (state.podPreviewEnabled !== prevPreview) {
-    applyWorkspaceLayout();
-    syncWorkspacePane();
+  if (me && typeof me === "object") {
+    applyPodPreviewCapabilities(me);
+  } else {
+    const hadAny = state.podPreviewEnabled || state.podPreviewCdpEnabled;
+    state.podPreviewEnabled = false;
+    state.podPreviewCdpEnabled = false;
+    if (hadAny) {
+      syncPodPreviewCapabilitiesUI();
+      applyWorkspaceLayout();
+      syncWorkspacePane();
+    }
   }
 }
 
@@ -19264,7 +19358,7 @@ function fileIcon(name) {
 function getVisibleWsTools() {
   if (isNarrowWorkspace()) {
     const m = state.mobileActivePane;
-    if (m === "preview") return state.podPreviewEnabled ? ["preview"] : ["files"];
+    if (m === "preview") return isAnyPodPreviewEnabled() ? ["preview"] : ["files"];
     if (m === "files" || m === "terminal") return [m];
     return [];
   }
@@ -19274,7 +19368,7 @@ function getVisibleWsTools() {
 function activeWorkspaceView() {
   if (isNarrowWorkspace()) {
     const view = state.mobileActivePane || "chat";
-    if (view === "preview" && !state.podPreviewEnabled) return "files";
+    if (view === "preview" && !isAnyPodPreviewEnabled()) return "files";
     return view;
   }
   const tools = getVisibleWsTools();
@@ -19469,7 +19563,7 @@ function applyWorkspaceLayout() {
   let renderRoot = null;
   if (pod) {
     if (narrow) {
-      const m = state.mobileActivePane === "preview" && !state.podPreviewEnabled ? "files" : state.mobileActivePane;
+      const m = state.mobileActivePane === "preview" && !isAnyPodPreviewEnabled() ? "files" : state.mobileActivePane;
       if (m === "files" || m === "terminal" || m === "preview") {
         renderRoot = { type: "leaf", id: `ws-mobile-${m}`, tool: m };
       }
@@ -19889,7 +19983,7 @@ function renderPaneSwitcher() {
           <button type="button" class="pane-dropdown-item ${cur === "chat" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="chat"><span>💬 Chat</span></button>
           <button type="button" class="pane-dropdown-item ${cur === "files" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="files"><span>📁 Files</span>${dot}</button>
           <button type="button" class="pane-dropdown-item ${cur === "terminal" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="terminal"><span>&gt;_ Terminal</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>
-          ${state.podPreviewEnabled ? `<button type="button" class="pane-dropdown-item ${cur === "preview" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="preview"><span>🌐 Preview</span></button>` : ""}
+          ${isAnyPodPreviewEnabled() ? `<button type="button" class="pane-dropdown-item ${cur === "preview" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="preview"><span>🌐 Preview</span></button>` : ""}
         </div>
       </div>`;
   }
@@ -19898,7 +19992,7 @@ function renderPaneSwitcher() {
       <button type="button" class="pane-switcher-btn ${cur === "chat" ? "active" : ""}" data-action="set-mobile-pane" data-pane="chat">💬 Chat</button>
       <button type="button" class="pane-switcher-btn ${cur === "files" ? "active" : ""}" data-action="set-mobile-pane" data-pane="files">📁 Files${dot}</button>
       <button type="button" class="pane-switcher-btn ${cur === "terminal" ? "active" : ""}" data-action="set-mobile-pane" data-pane="terminal">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
-      ${state.podPreviewEnabled ? `<button type="button" class="pane-switcher-btn ${cur === "preview" ? "active" : ""}" data-action="set-mobile-pane" data-pane="preview">🌐 Preview</button>` : ""}
+      ${isAnyPodPreviewEnabled() ? `<button type="button" class="pane-switcher-btn ${cur === "preview" ? "active" : ""}" data-action="set-mobile-pane" data-pane="preview">🌐 Preview</button>` : ""}
     </div>`;
 }
 
@@ -19925,7 +20019,7 @@ function renderWsViewPill() {
     <div class="ws-view-pill">
       <button type="button" class="ws-view-pill-btn ${filesOn ? "active" : ""}" draggable="true" data-ws-drag-tool="files" data-action="set-workspace-view" data-view="files" aria-pressed="${filesOn}" title="${escAttr(tipFor("Files", filesOn))}">📁 Files</button>
       <button type="button" class="ws-view-pill-btn ${termOn ? "active" : ""}" draggable="true" data-ws-drag-tool="terminal" data-action="set-workspace-view" data-view="terminal" aria-pressed="${termOn}" title="${escAttr(tipFor("Terminal", termOn))}">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
-      ${state.podPreviewEnabled ? `<button type="button" class="ws-view-pill-btn ${previewOn ? "active" : ""}" draggable="true" data-ws-drag-tool="preview" data-action="set-workspace-view" data-view="preview" aria-pressed="${previewOn}" title="${escAttr(tipFor("Preview", previewOn))}">🌐 Preview</button>` : ""}
+      ${isAnyPodPreviewEnabled() ? `<button type="button" class="ws-view-pill-btn ${previewOn ? "active" : ""}" draggable="true" data-ws-drag-tool="preview" data-action="set-workspace-view" data-view="preview" aria-pressed="${previewOn}" title="${escAttr(tipFor("Preview", previewOn))}">🌐 Preview</button>` : ""}
     </div>`;
 }
 
@@ -20722,6 +20816,7 @@ function renderWorkspaceAfterMutation(podId) {
 function syncWorkspacePane() {
   applyWorkspaceLayout();
   const pod = selectedPod();
+  disposeOtherPodPreview(pod ? pod.id : "");
   const pane = $("#workspace-pane");
   if (!pane || !pod) return;
   if (pane.hidden) return;
@@ -20793,7 +20888,7 @@ function syncWorkspacePane() {
 
 function setWorkspaceView(view, opts = {}) {
   if (isNarrowWorkspace()) {
-    if (view === "preview" && !state.podPreviewEnabled) return;
+    if (view === "preview" && !isAnyPodPreviewEnabled()) return;
     setMobileActivePane(view === "files" || view === "terminal" || view === "preview" ? view : "chat", { skipLayout: true });
   } else if (view === "hidden") {
     state.wsTileRoot = null;
@@ -20812,8 +20907,25 @@ function setWorkspaceView(view, opts = {}) {
   if (selectedBot()) updateThreadHead(selectedBot());
 }
 
+function ensureWorkspaceToolOpen(tool, opts = {}) {
+  if (!isAllowedWsTool(tool)) return false;
+  if (isNarrowWorkspace()) {
+    if (opts.reveal !== false) {
+      setMobileActivePane(tool, { skipLayout: Boolean(opts.skipRender) });
+    }
+    if (!opts.skipRender) {
+      applyWorkspaceLayout();
+      syncWorkspacePane();
+      if (selectedBot()) updateThreadHead(selectedBot());
+    }
+    return true;
+  }
+  openWsTool(tool, opts);
+  return true;
+}
+
 function ensureWorkspaceFilesOpen() {
-  openWsTool("files", { skipRender: true });
+  ensureWorkspaceToolOpen("files", { skipRender: true });
 }
 
 function closeWorkspaceFile(ws) {
@@ -23026,19 +23138,46 @@ function fitTerminalCtrl(ctrl, opts = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// 9c. Pod Preview (owner-only proxy into a Pod port, framed from its own origin)
+// 9c. Pod Preview (Hybrid Native <iframe> + Live Headless Chrome CDP mode)
 // ---------------------------------------------------------------------------
 //
-// The page a Pod serves is untrusted, so it never shares an origin with this
-// app: each Pod port gets its own hostname under the preview domain, and the
-// iframe is sandboxed without allow-top-navigation. The app cannot read the
-// frame; all it hears back is the error code the proxy's own error pages post.
+// Two modes share one persistent #ws-pod-preview-host singleton across #29
+// workspace tile splits, swaps, and closes:
+//   - "iframe": owner-only subdomain proxy under RATCHET_PREVIEW_DOMAIN,
+//     sandboxed without allow-top-navigation.
+//   - "cdp": owner-only shared Pod-local headless Chromium streamed over
+//     WS /api/pods/{podId}/preview/cdp onto <canvas class="pod-preview-canvas">,
+//     working even when RATCHET_PREVIEW_DOMAIN is unset.
+// Both modes share the Chrome DevTools-style Responsive vs Fixed Device W×H
+// viewport stage (with Fit/manual display zoom) and zoom-independent PNG
+// screenshot capture into /workspace/screenshots/.
 
 const POD_PREVIEW_SANDBOX = "allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads";
 // In proxy and dev auth modes a preview session ends 5 minutes after the app
 // last vouched for the owner's login, so vouch well inside that.
 const POD_PREVIEW_KEEPALIVE_MS = 2 * 60 * 1000;
 const POD_PREVIEW_AUTH_RETRY_MS = 15 * 1000;
+const POD_PREVIEW_VIEWPORT_KEY = "ratchet.podPreviewViewport";
+const POD_PREVIEW_DIM_MIN = 200;
+const POD_PREVIEW_DIM_MAX = 3840;
+const POD_PREVIEW_DEFAULT_FIXED_W = 1280;
+const POD_PREVIEW_DEFAULT_FIXED_H = 800;
+const POD_PREVIEW_VIEWPORT_DEBOUNCE_MS = 120;
+const POD_PREVIEW_POINTER_MOVE_MS = 25;
+
+const POD_PREVIEW_DEVICE_PRESETS = {
+  responsive: { mode: "responsive", width: 0, height: 0, mobile: false, label: "Responsive" },
+  mobile: { mode: "fixed", width: 390, height: 844, mobile: true, label: "Mobile (390×844)" },
+  tablet: { mode: "fixed", width: 768, height: 1024, mobile: true, label: "Tablet (768×1024)" },
+  laptop: { mode: "fixed", width: 1280, height: 800, mobile: false, label: "Laptop (1280×800)" },
+  desktop: { mode: "fixed", width: 1440, height: 900, mobile: false, label: "Desktop (1440×900)" },
+};
+
+const POD_PREVIEW_ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5];
+
+// Safe timer/host bridges so Section 9c runs cleanly in minimal Node VM tests.
+const _ppSetTimeout = typeof setTimeout === "function" ? setTimeout : null;
+const _ppClearTimeout = typeof clearTimeout === "function" ? clearTimeout : null;
 
 // One Pod is previewed at a time; picking a bot in another Pod and opening
 // Preview there replaces it.
@@ -23046,6 +23185,8 @@ const podPreview = {
   podId: "",
   port: 0,
   path: "/",
+  mode: "iframe", // "iframe" | "cdp"
+  modeExplicit: false, // true once user or show_preview explicitly picked a mode
   origin: "", // origin of the page in the frame, to check messages against
   status: "idle", // idle | loading | live | disabled | locked | asleep | unreachable | expired | error
   detail: "",
@@ -23056,16 +23197,174 @@ const podPreview = {
   bookmarks: null, // null until loaded for podId
   bookmarksOpen: false,
   bookmarksError: "",
+  // Device viewport & UI display zoom (shared across iframe & CDP modes)
+  viewportHydrated: false,
+  viewportMode: "responsive", // "responsive" | "fixed"
+  preset: "responsive", // "responsive" | "mobile" | "tablet" | "laptop" | "desktop" | "custom"
+  width: POD_PREVIEW_DEFAULT_FIXED_W,
+  height: POD_PREVIEW_DEFAULT_FIXED_H,
+  zoom: "fit", // "fit" | number (0.25..2.0)
+  effectiveScale: 1,
+  stageWidth: 0,
+  stageHeight: 0,
+  stageResizeObserver: null,
+  // Live Chrome (CDP) WebSocket & screencast state
+  cdpWs: null,
+  cdpWsSeq: 0,
+  cdpFrameSeq: 0,
+  cdpPaintedFrameSeq: 0,
+  cdpCanvasEpoch: 0,
+  cdpFrameDecoding: false,
+  cdpPendingFrame: null,
+  cdpViewportTimer: null,
+  cdpLastSentViewportKey: "",
+  cdpAwaitViewportAck: false,
+  cdpViewportW: POD_PREVIEW_DEFAULT_FIXED_W,
+  cdpViewportH: POD_PREVIEW_DEFAULT_FIXED_H,
+  cdpRemotePort: 0,
+  cdpRemotePath: "/",
+  cdpStoppedByServer: false,
+  cdpLastMoveSentAt: 0,
+  screenshotBusy: false,
 };
+
+function podPreviewIframeAllowed() {
+  if (state && typeof state.podPreviewEnabled === "boolean") return state.podPreviewEnabled;
+  if (state && typeof state.podPreviewCdpEnabled === "boolean") return false;
+  return true; // fallback for minimal isolated Section 9c VM sandboxes
+}
+
+function podPreviewCdpAllowed() {
+  return Boolean(state && state.podPreviewCdpEnabled);
+}
+
+function podPreviewBothModesAllowed() {
+  return podPreviewIframeAllowed() && podPreviewCdpAllowed();
+}
+
+function defaultPodPreviewMode() {
+  if (podPreviewIframeAllowed()) return "iframe";
+  if (podPreviewCdpAllowed()) return "cdp";
+  return "iframe";
+}
+
+function resolvePodPreviewMode(requested) {
+  if (requested === "cdp" && podPreviewCdpAllowed()) return "cdp";
+  if (requested === "iframe" && podPreviewIframeAllowed()) return "iframe";
+  return defaultPodPreviewMode();
+}
 
 function podPreviewHost() {
   const pane = $("#workspace-pane");
-  return pane ? pane.querySelector("#ws-pod-preview-host") : null;
+  return (pane && pane.querySelector("#ws-pod-preview-host")) || $("#ws-pod-preview-host");
 }
 
 function podPreviewFrame() {
   const host = podPreviewHost();
   return host ? host.querySelector("iframe.pod-preview-frame") : null;
+}
+
+function podPreviewCanvas() {
+  const host = podPreviewHost();
+  return host ? host.querySelector("canvas.pod-preview-canvas") : null;
+}
+
+function podPreviewStage() {
+  const host = podPreviewHost();
+  return host ? host.querySelector(".pod-preview-stage") : null;
+}
+
+function clampPodPreviewDim(raw, fallback = POD_PREVIEW_DEFAULT_FIXED_W) {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(POD_PREVIEW_DIM_MAX, Math.max(POD_PREVIEW_DIM_MIN, n));
+}
+
+function inferPodPreviewPreset(viewportMode, width, height) {
+  if (viewportMode !== "fixed") return "responsive";
+  for (const [key, spec] of Object.entries(POD_PREVIEW_DEVICE_PRESETS)) {
+    if (spec.mode === "fixed" && spec.width === width && spec.height === height) {
+      return key;
+    }
+  }
+  return "custom";
+}
+
+function isPodPreviewMobileDevice(preset) {
+  return preset === "mobile" || preset === "tablet";
+}
+
+function isPodPreviewPodSleeping(pod) {
+  const st =
+    pod && pod.vm_status && typeof pod.vm_status.state === "string"
+      ? pod.vm_status.state.trim().toLowerCase()
+      : "";
+  return st === "stopped" || st === "reaped" || st === "sleeping" || st === "asleep";
+}
+
+function parsePodPreviewZoom(raw) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    const scale = raw > 4 ? raw / 100 : raw;
+    return Math.min(2, Math.max(0.25, Math.round(scale * 10000) / 10000));
+  }
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return null;
+  if (s === "fit" || s === "auto") return "fit";
+  const stripped = s.endsWith("%") ? s.slice(0, -1).trim() : s;
+  const num = parseFloat(stripped);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const scale = s.endsWith("%") || num > 4 ? num / 100 : num;
+  return Math.min(2, Math.max(0.25, Math.round(scale * 10000) / 10000));
+}
+
+function computePodPreviewFitScale(availW, availH, width, height) {
+  const w = clampPodPreviewDim(width, POD_PREVIEW_DEFAULT_FIXED_W);
+  const h = clampPodPreviewDim(height, POD_PREVIEW_DEFAULT_FIXED_H);
+  const aw = Number(availW);
+  const ah = Number(availH);
+  if (!(aw > 0 && ah > 0)) return 1;
+  const raw = Math.min(aw / w, ah / h, 1);
+  return Math.max(0.05, Math.round(raw * 10000) / 10000);
+}
+
+function hydratePodPreviewViewportPrefs(force = false) {
+  if (podPreview.viewportHydrated && !force) return;
+  podPreview.viewportHydrated = true;
+  try {
+    const saved = JSON.parse(storageGet(POD_PREVIEW_VIEWPORT_KEY) || "null");
+    if (saved && typeof saved === "object") {
+      const vpMode = saved.viewportMode === "fixed" ? "fixed" : "responsive";
+      const w = clampPodPreviewDim(saved.width, POD_PREVIEW_DEFAULT_FIXED_W);
+      const h = clampPodPreviewDim(saved.height, POD_PREVIEW_DEFAULT_FIXED_H);
+      const parsedZoom = parsePodPreviewZoom(saved.zoom);
+      podPreview.viewportMode = vpMode;
+      podPreview.width = w;
+      podPreview.height = h;
+      podPreview.preset =
+        typeof saved.preset === "string" && saved.preset in POD_PREVIEW_DEVICE_PRESETS && vpMode === POD_PREVIEW_DEVICE_PRESETS[saved.preset].mode
+          ? saved.preset
+          : inferPodPreviewPreset(vpMode, w, h);
+      podPreview.zoom = parsedZoom !== null ? parsedZoom : "fit";
+      return;
+    }
+  } catch {
+    /* ignore corrupt localStorage */
+  }
+}
+
+function persistPodPreviewViewportPrefs() {
+  storageSet(
+    POD_PREVIEW_VIEWPORT_KEY,
+    JSON.stringify({
+      viewportMode: podPreview.viewportMode,
+      preset: podPreview.preset,
+      width: podPreview.width,
+      height: podPreview.height,
+      zoom: podPreview.zoom,
+    })
+  );
 }
 
 // The last port and path the owner asked for, per Pod.
@@ -23096,23 +23395,814 @@ function stopPodPreviewKeepalive() {
 function startPodPreviewKeepalive(podId) {
   stopPodPreviewKeepalive();
   podPreview.keepaliveTimer = setInterval(() => {
-    if (podPreview.podId !== podId) return;
+    if (podPreview.podId !== podId || podPreview.mode !== "iframe") return;
     api(`/api/pods/${encodeURIComponent(podId)}/preview/keepalive`, { method: "POST", body: {} }).catch(() => {
       /* a failed keepalive shows up as an expired session in the frame */
     });
   }, POD_PREVIEW_KEEPALIVE_MS);
 }
 
-// Build the toolbar and the iframe once per Pod. Later updates only touch the
-// status overlay, so the framed page is never reloaded by a re-render.
+function isPodPreviewCdpWsOpen() {
+  const openState = typeof WebSocket !== "undefined" && typeof WebSocket.OPEN === "number" ? WebSocket.OPEN : 1;
+  return Boolean(podPreview.cdpWs && podPreview.cdpWs.readyState === openState);
+}
+
+function sendPodPreviewCdpMsg(msg) {
+  if (!isPodPreviewCdpWsOpen()) return false;
+  try {
+    podPreview.cdpWs.send(JSON.stringify(msg));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clearPodPreviewCanvas() {
+  podPreview.cdpCanvasEpoch += 1;
+  podPreview.cdpFrameSeq += 1;
+  podPreview.cdpPaintedFrameSeq = podPreview.cdpFrameSeq;
+  podPreview.cdpFrameDecoding = false;
+  podPreview.cdpPendingFrame = null;
+  const canvas = podPreviewCanvas();
+  if (!canvas) return;
+  const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+  if (ctx && typeof ctx.clearRect === "function") {
+    ctx.clearRect(0, 0, canvas.width || 1, canvas.height || 1);
+  }
+  canvas.width = 1;
+  canvas.height = 1;
+}
+
+function closePodPreviewCdpWs() {
+  podPreview.cdpWsSeq += 1;
+  if (podPreview.cdpViewportTimer && _ppClearTimeout) {
+    _ppClearTimeout(podPreview.cdpViewportTimer);
+  }
+  podPreview.cdpViewportTimer = null;
+  podPreview.cdpLastSentViewportKey = "";
+  podPreview.cdpAwaitViewportAck = false;
+  podPreview.screenshotBusy = false;
+  const ws = podPreview.cdpWs;
+  podPreview.cdpWs = null;
+  if (ws) {
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    try {
+      ws.close(1000, "client close");
+    } catch {
+      try {
+        ws.close();
+      } catch {
+        /* noop */
+      }
+    }
+  }
+}
+
+function currentPodPreviewLogicalViewport() {
+  if (podPreview.viewportMode === "fixed") {
+    const width = clampPodPreviewDim(podPreview.width, POD_PREVIEW_DEFAULT_FIXED_W);
+    const height = clampPodPreviewDim(podPreview.height, POD_PREVIEW_DEFAULT_FIXED_H);
+    return {
+      mode: "fixed",
+      width,
+      height,
+      dpr: 1,
+      mobile: isPodPreviewMobileDevice(podPreview.preset),
+    };
+  }
+  const stage = podPreviewStage();
+  const rawW = (stage && stage.clientWidth) || podPreview.stageWidth || POD_PREVIEW_DEFAULT_FIXED_W;
+  const rawH = (stage && stage.clientHeight) || podPreview.stageHeight || POD_PREVIEW_DEFAULT_FIXED_H;
+  return {
+    mode: "responsive",
+    width: clampPodPreviewDim(rawW, POD_PREVIEW_DEFAULT_FIXED_W),
+    height: clampPodPreviewDim(rawH, POD_PREVIEW_DEFAULT_FIXED_H),
+    dpr: 1,
+    mobile: false,
+  };
+}
+
+function sendPodPreviewCdpViewport(opts = {}) {
+  if (podPreview.mode !== "cdp" || !isPodPreviewCdpWsOpen()) return false;
+  const vp = currentPodPreviewLogicalViewport();
+  const key = `${vp.mode}:${vp.width}x${vp.height}:${vp.dpr}:${vp.mobile ? 1 : 0}`;
+  if (!opts.force && podPreview.cdpLastSentViewportKey === key) return false;
+  podPreview.cdpLastSentViewportKey = key;
+  podPreview.cdpAwaitViewportAck = true;
+  podPreview.cdpViewportW = vp.width;
+  podPreview.cdpViewportH = vp.height;
+  return sendPodPreviewCdpMsg({
+    type: "viewport",
+    mode: vp.mode,
+    width: vp.width,
+    height: vp.height,
+    dpr: vp.dpr,
+    mobile: vp.mobile,
+  });
+}
+
+function schedulePodPreviewResponsiveViewportSync() {
+  if (podPreview.mode !== "cdp" || podPreview.viewportMode !== "responsive") return;
+  if (podPreview.cdpViewportTimer && _ppClearTimeout) {
+    _ppClearTimeout(podPreview.cdpViewportTimer);
+  }
+  if (!_ppSetTimeout) {
+    sendPodPreviewCdpViewport();
+    return;
+  }
+  podPreview.cdpViewportTimer = _ppSetTimeout(() => {
+    podPreview.cdpViewportTimer = null;
+    sendPodPreviewCdpViewport();
+  }, POD_PREVIEW_VIEWPORT_DEBOUNCE_MS);
+}
+
+function applyPodPreviewStageLayout() {
+  const host = podPreviewHost();
+  if (!host) return;
+  const bodyEl = host.querySelector(".pod-preview-body");
+  const stage = host.querySelector(".pod-preview-stage");
+  const deviceFrame = host.querySelector(".pod-preview-device-frame");
+  const surface = host.querySelector(".pod-preview-surface");
+  const frame = host.querySelector("iframe.pod-preview-frame");
+  const canvas = host.querySelector("canvas.pod-preview-canvas");
+
+  if (bodyEl && bodyEl.dataset) {
+    bodyEl.dataset.mode = podPreview.mode;
+    bodyEl.dataset.viewportMode = podPreview.viewportMode;
+  }
+  if (frame) frame.hidden = podPreview.mode !== "iframe";
+  if (canvas) canvas.hidden = podPreview.mode !== "cdp";
+
+  const prevStageW = podPreview.stageWidth;
+  const prevStageH = podPreview.stageHeight;
+  const measuredW = (stage && stage.clientWidth) || 0;
+  const measuredH = (stage && stage.clientHeight) || 0;
+  const availW = measuredW || prevStageW || 0;
+  const availH = measuredH || prevStageH || 0;
+  if (measuredW > 0) podPreview.stageWidth = measuredW;
+  if (measuredH > 0) podPreview.stageHeight = measuredH;
+  const stageSizeChanged =
+    measuredW > 0 &&
+    measuredH > 0 &&
+    (measuredW !== prevStageW || measuredH !== prevStageH);
+
+  if (podPreview.viewportMode === "fixed") {
+    const w = clampPodPreviewDim(podPreview.width, POD_PREVIEW_DEFAULT_FIXED_W);
+    const h = clampPodPreviewDim(podPreview.height, POD_PREVIEW_DEFAULT_FIXED_H);
+    const isFit = podPreview.zoom === "fit";
+    const scale = isFit
+      ? computePodPreviewFitScale(availW, availH, w, h)
+      : typeof podPreview.zoom === "number"
+        ? podPreview.zoom
+        : 1;
+    podPreview.effectiveScale = scale;
+    if (stage && stage.classList) {
+      stage.classList.add("is-fixed");
+      stage.classList.toggle("is-zoom-fit", isFit);
+    }
+    if (deviceFrame && deviceFrame.style) {
+      deviceFrame.style.width = `${Math.max(1, Math.round(w * scale))}px`;
+      deviceFrame.style.height = `${Math.max(1, Math.round(h * scale))}px`;
+    }
+    if (surface && surface.style) {
+      surface.style.width = `${w}px`;
+      surface.style.height = `${h}px`;
+      surface.style.transform = `scale(${scale})`;
+      surface.style.transformOrigin = "top left";
+    }
+  } else {
+    podPreview.effectiveScale = 1;
+    if (stage && stage.classList) {
+      stage.classList.remove("is-fixed", "is-zoom-fit");
+    }
+    if (deviceFrame && deviceFrame.style) {
+      deviceFrame.style.width = "";
+      deviceFrame.style.height = "";
+    }
+    if (surface && surface.style) {
+      surface.style.width = "";
+      surface.style.height = "";
+      surface.style.transform = "";
+      surface.style.transformOrigin = "";
+    }
+    if (stageSizeChanged && podPreview.mode === "cdp" && isPodPreviewCdpWsOpen()) {
+      schedulePodPreviewResponsiveViewportSync();
+    }
+  }
+
+  syncPodPreviewZoomSelect(host);
+}
+
+function syncPodPreviewZoomSelect(hostArg) {
+  const host = hostArg || podPreviewHost();
+  if (!host || typeof host.querySelector !== "function") return;
+  const sel = host.querySelector(".pod-preview-zoom-select");
+  if (!sel) return;
+  const fitPct = Math.round((podPreview.effectiveScale || 1) * 100);
+  const fitOpt = sel.querySelector('option[value="fit"]');
+  if (fitOpt) {
+    fitOpt.textContent = podPreview.zoom === "fit" ? `Fit (${fitPct}%)` : "Fit";
+  }
+  const wantVal = podPreview.zoom === "fit" ? "fit" : String(podPreview.zoom);
+  if (wantVal !== "fit" && !sel.querySelector(`option[value="${wantVal}"]`)) {
+    let customOpt = sel.querySelector("option[data-custom-zoom]");
+    if (!customOpt && typeof document !== "undefined") {
+      customOpt = document.createElement("option");
+      customOpt.dataset.customZoom = "1";
+      sel.appendChild(customOpt);
+    }
+    if (customOpt) {
+      customOpt.value = wantVal;
+      customOpt.textContent = `${Math.round(Number(podPreview.zoom) * 100)}%`;
+    }
+  }
+  sel.value = wantVal;
+}
+
+function syncPodPreviewToolbar() {
+  const host = podPreviewHost();
+  if (!host || typeof host.querySelector !== "function") return;
+  const pod = state && Array.isArray(state.pods) ? state.pods.find((p) => p.id === podPreview.podId) : null;
+  const locked = Boolean((pod && isPodLocked(pod)) || podPreview.status === "locked");
+  const isCdp = podPreview.mode === "cdp";
+  const isFixed = podPreview.viewportMode === "fixed";
+  const bothModes = podPreviewBothModesAllowed();
+  const iframeAllowed = podPreviewIframeAllowed();
+  const cdpAllowed = podPreviewCdpAllowed();
+
+  const backBtn = host.querySelector('[data-action="pod-preview-back"]');
+  const fwdBtn = host.querySelector('[data-action="pod-preview-forward"]');
+  if (backBtn) {
+    backBtn.hidden = !isCdp;
+    backBtn.disabled = locked || !isPodPreviewCdpWsOpen();
+  }
+  if (fwdBtn) {
+    fwdBtn.hidden = !isCdp;
+    fwdBtn.disabled = locked || !isPodPreviewCdpWsOpen();
+  }
+
+  const tabBtn = host.querySelector('[data-action="pod-preview-open-tab"]');
+  if (tabBtn) {
+    tabBtn.hidden = !iframeAllowed;
+    tabBtn.disabled = locked;
+  }
+
+  const form = host.querySelector("form.pod-preview-bar");
+  const formPort = form && form.elements && form.elements.port ? Number(form.elements.port.value) : 0;
+  const hasValidPort =
+    (Number.isInteger(podPreview.port) && podPreview.port >= 1 && podPreview.port <= 65535) ||
+    (Number.isInteger(formPort) && formPort >= 1 && formPort <= 65535);
+
+  const shotBtn = host.querySelector('[data-action="pod-preview-screenshot"]');
+  if (shotBtn) {
+    shotBtn.hidden = !cdpAllowed;
+    shotBtn.disabled = locked || podPreview.screenshotBusy || !hasValidPort;
+    shotBtn.classList?.toggle("is-busy", podPreview.screenshotBusy);
+    const wantHtml = podPreview.screenshotBusy ? `<span class="spinner"></span>` : "📸";
+    if (shotBtn.innerHTML !== wantHtml) shotBtn.innerHTML = wantHtml;
+  }
+
+  const modeSeg = host.querySelector(".pod-preview-mode-seg");
+  if (modeSeg) {
+    modeSeg.hidden = !bothModes;
+    if (typeof modeSeg.querySelectorAll === "function") {
+      modeSeg.querySelectorAll('[data-action="pod-preview-set-mode"]').forEach((btn) => {
+        const active = btn.dataset.mode === podPreview.mode;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      });
+    }
+  }
+
+  const vpToggle = host.querySelector('[data-action="pod-preview-toggle-viewport-mode"]');
+  if (vpToggle) {
+    vpToggle.classList?.toggle("active", isFixed);
+    vpToggle.setAttribute?.("aria-pressed", String(isFixed));
+    vpToggle.textContent = isFixed ? "Fixed" : "Responsive";
+  }
+
+  const presetSel = host.querySelector(".pod-preview-preset-select");
+  if (presetSel) {
+    const customOpt = presetSel.querySelector('option[value="custom"]');
+    if (customOpt) {
+      customOpt.hidden = podPreview.preset !== "custom";
+      customOpt.textContent = `Custom (${podPreview.width}×${podPreview.height})`;
+    }
+    presetSel.value = podPreview.viewportMode === "fixed" ? podPreview.preset : "responsive";
+  }
+
+  const dimsWrap = host.querySelector(".pod-preview-dims");
+  if (dimsWrap) dimsWrap.hidden = !isFixed;
+
+  const wInput = host.querySelector('input[name="vpWidth"]');
+  const hInput = host.querySelector('input[name="vpHeight"]');
+  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+  if (wInput && activeEl !== wInput) wInput.value = String(podPreview.width);
+  if (hInput && activeEl !== hInput) hInput.value = String(podPreview.height);
+
+  const zoomWrap = host.querySelector(".pod-preview-zoom");
+  if (zoomWrap) zoomWrap.hidden = !isFixed;
+  syncPodPreviewZoomSelect(host);
+}
+
+function syncPodPreviewCapabilitiesUI() {
+  const desired = podPreview.modeExplicit
+    ? resolvePodPreviewMode(podPreview.mode)
+    : defaultPodPreviewMode();
+  if (desired !== podPreview.mode) {
+    setPodPreviewMode(desired, { fromCapabilitySync: true });
+    return;
+  }
+  applyPodPreviewStageLayout();
+  syncPodPreviewToolbar();
+}
+
+function applyPodPreviewViewportSpec(spec = {}, opts = {}) {
+  hydratePodPreviewViewportPrefs();
+  let changedViewport = false;
+  const prevMode = podPreview.viewportMode;
+  const prevW = podPreview.width;
+  const prevH = podPreview.height;
+  const prevPreset = podPreview.preset;
+
+  const rawPreset = typeof spec.preset === "string" ? spec.preset.trim().toLowerCase() : "";
+  if (rawPreset && rawPreset in POD_PREVIEW_DEVICE_PRESETS) {
+    const pSpec = POD_PREVIEW_DEVICE_PRESETS[rawPreset];
+    podPreview.viewportMode = pSpec.mode;
+    podPreview.preset = rawPreset;
+    if (pSpec.mode === "fixed") {
+      podPreview.width = pSpec.width;
+      podPreview.height = pSpec.height;
+      if (prevMode !== "fixed" && spec.zoom === undefined) {
+        podPreview.zoom = "fit";
+      }
+    }
+  } else if (spec.viewportMode === "responsive") {
+    podPreview.viewportMode = "responsive";
+    podPreview.preset = "responsive";
+  } else if (spec.viewportMode === "fixed" || Number(spec.width) > 0 || Number(spec.height) > 0) {
+    podPreview.viewportMode = "fixed";
+    if (prevMode !== "fixed" && spec.zoom === undefined) {
+      podPreview.zoom = "fit";
+    }
+  }
+
+  if (podPreview.viewportMode === "fixed") {
+    if (Number(spec.width) > 0 || spec.width !== undefined && spec.width !== null && spec.width !== "") {
+      if (Number.isFinite(Number(spec.width))) {
+        podPreview.width = clampPodPreviewDim(spec.width, podPreview.width);
+      }
+    }
+    if (Number(spec.height) > 0 || spec.height !== undefined && spec.height !== null && spec.height !== "") {
+      if (Number.isFinite(Number(spec.height))) {
+        podPreview.height = clampPodPreviewDim(spec.height, podPreview.height);
+      }
+    }
+    podPreview.preset = inferPodPreviewPreset("fixed", podPreview.width, podPreview.height);
+  }
+
+  if (spec.zoom !== undefined && spec.zoom !== null && spec.zoom !== "") {
+    const z = parsePodPreviewZoom(spec.zoom);
+    if (z !== null) podPreview.zoom = z;
+  }
+
+  changedViewport =
+    podPreview.viewportMode !== prevMode ||
+    podPreview.width !== prevW ||
+    podPreview.height !== prevH ||
+    podPreview.preset !== prevPreset;
+
+  if (!opts.skipPersist) persistPodPreviewViewportPrefs();
+  applyPodPreviewStageLayout();
+  syncPodPreviewToolbar();
+  if (changedViewport && !opts.skipCdpSend) {
+    sendPodPreviewCdpViewport();
+  }
+}
+
+function setPodPreviewPreset(presetKey) {
+  const key = String(presetKey || "").trim().toLowerCase();
+  if (key === "custom") {
+    applyPodPreviewViewportSpec({ viewportMode: "fixed", width: podPreview.width, height: podPreview.height });
+    return;
+  }
+  if (!(key in POD_PREVIEW_DEVICE_PRESETS)) return;
+  applyPodPreviewViewportSpec({ preset: key });
+}
+
+function togglePodPreviewViewportMode() {
+  if (podPreview.viewportMode === "fixed") {
+    applyPodPreviewViewportSpec({ viewportMode: "responsive" });
+  } else {
+    applyPodPreviewViewportSpec({
+      viewportMode: "fixed",
+      width: podPreview.width || POD_PREVIEW_DEFAULT_FIXED_W,
+      height: podPreview.height || POD_PREVIEW_DEFAULT_FIXED_H,
+    });
+  }
+}
+
+function setPodPreviewDimensions(width, height) {
+  applyPodPreviewViewportSpec({
+    viewportMode: "fixed",
+    width: clampPodPreviewDim(width, podPreview.width),
+    height: clampPodPreviewDim(height, podPreview.height),
+  });
+}
+
+function rotatePodPreviewViewport() {
+  if (podPreview.viewportMode !== "fixed") return;
+  setPodPreviewDimensions(podPreview.height, podPreview.width);
+}
+
+function setPodPreviewZoom(rawZoom) {
+  const z = parsePodPreviewZoom(rawZoom);
+  if (z === null) return;
+  podPreview.zoom = z;
+  persistPodPreviewViewportPrefs();
+  applyPodPreviewStageLayout();
+  syncPodPreviewToolbar();
+  // Note: UI display zoom intentionally NEVER resends CDP viewport metrics,
+  // keeping device emulation and PNG screenshots 100% zoom-independent.
+}
+
+function stepPodPreviewZoom(dir) {
+  if (podPreview.viewportMode !== "fixed" || !dir) return;
+  const cur = podPreview.zoom === "fit" ? podPreview.effectiveScale || 1 : Number(podPreview.zoom) || 1;
+  let next = cur;
+  if (dir > 0) {
+    const higher = POD_PREVIEW_ZOOM_STEPS.find((s) => s > cur + 0.01);
+    next = higher !== undefined ? higher : POD_PREVIEW_ZOOM_STEPS[POD_PREVIEW_ZOOM_STEPS.length - 1];
+  } else {
+    for (let i = POD_PREVIEW_ZOOM_STEPS.length - 1; i >= 0; i--) {
+      if (POD_PREVIEW_ZOOM_STEPS[i] < cur - 0.01) {
+        next = POD_PREVIEW_ZOOM_STEPS[i];
+        break;
+      }
+    }
+    if (next === cur) next = POD_PREVIEW_ZOOM_STEPS[0];
+  }
+  setPodPreviewZoom(next);
+}
+
+function setPodPreviewMode(nextMode, opts = {}) {
+  const resolved = resolvePodPreviewMode(nextMode);
+  if (!opts.fromCapabilitySync) {
+    podPreview.modeExplicit = true;
+  }
+  const prevMode = podPreview.mode;
+  podPreview.mode = resolved;
+
+  // Pick up any unsubmitted port/path currently typed in the toolbar before switching.
+  const host = podPreviewHost();
+  const form = host && typeof host.querySelector === "function" ? host.querySelector("form.pod-preview-bar") : null;
+  if (form && form.elements && form.elements.port) {
+    const typedPort = Number(form.elements.port.value);
+    if (Number.isInteger(typedPort) && typedPort >= 1 && typedPort <= 65535) {
+      podPreview.port = typedPort;
+      podPreview.path = normalizePodPreviewPath(form.elements.path ? form.elements.path.value : podPreview.path);
+    }
+  }
+
+  if (prevMode !== resolved) {
+    if (resolved === "iframe") {
+      closePodPreviewCdpWs();
+      clearPodPreviewCanvas();
+    } else {
+      stopPodPreviewKeepalive();
+      podPreview.origin = "";
+      const frame = podPreviewFrame();
+      if (frame && frame.getAttribute("src") !== "about:blank") {
+        frame.src = "about:blank";
+      }
+    }
+  }
+
+  applyPodPreviewStageLayout();
+  syncPodPreviewToolbar();
+
+  if (opts.skipNavigate || !podPreview.podId) return;
+  const pod = state && Array.isArray(state.pods) ? state.pods.find((p) => p.id === podPreview.podId) : null;
+  if (pod && isPodLocked(pod)) {
+    setPodPreviewStatus("locked");
+    return;
+  }
+  if (podPreview.port >= 1 && podPreview.port <= 65535) {
+    void loadPodPreview(podPreview.podId, podPreview.port, podPreview.path);
+  } else {
+    setPodPreviewStatus("idle");
+  }
+}
+
+// --- Coordinate mapping & CDP input forwarding ------------------------------
+
+function mapPodPreviewCanvasPoint(clientX, clientY, rect, viewportW, viewportH) {
+  const rw = rect && rect.width > 0 ? rect.width : viewportW || 1;
+  const rh = rect && rect.height > 0 ? rect.height : viewportH || 1;
+  const vw = viewportW > 0 ? viewportW : rw;
+  const vh = viewportH > 0 ? viewportH : rh;
+  const left = (rect && Number(rect.left)) || 0;
+  const top = (rect && Number(rect.top)) || 0;
+  const rawX = (Number(clientX) - left) * (vw / rw);
+  const rawY = (Number(clientY) - top) * (vh / rh);
+  const x = Math.min(vw, Math.max(0, Math.round(rawX * 100) / 100));
+  const y = Math.min(vh, Math.max(0, Math.round(rawY * 100) / 100));
+  return { x, y };
+}
+
+function cdpModifiersFromEvent(e) {
+  if (!e) return 0;
+  return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+}
+
+function cdpMouseButtonName(buttonNum) {
+  switch (buttonNum) {
+    case 0:
+      return "left";
+    case 1:
+      return "middle";
+    case 2:
+      return "right";
+    case 3:
+      return "back";
+    case 4:
+      return "forward";
+    default:
+      return "none";
+  }
+}
+
+function cdpVirtualKeyCodeFallback(key) {
+  switch (key) {
+    case "Backspace":
+      return 8;
+    case "Tab":
+      return 9;
+    case "Enter":
+      return 13;
+    case "Shift":
+      return 16;
+    case "Control":
+      return 17;
+    case "Alt":
+      return 18;
+    case "Escape":
+      return 27;
+    case " ":
+      return 32;
+    case "PageUp":
+      return 33;
+    case "PageDown":
+      return 34;
+    case "End":
+      return 35;
+    case "Home":
+      return 36;
+    case "ArrowLeft":
+      return 37;
+    case "ArrowUp":
+      return 38;
+    case "ArrowRight":
+      return 39;
+    case "ArrowDown":
+      return 40;
+    case "Delete":
+      return 46;
+    default:
+      if (typeof key === "string" && key.length === 1) {
+        return key.toUpperCase().charCodeAt(0);
+      }
+      return 0;
+  }
+}
+
+function isBrowserReservedShortcut(e) {
+  if (!e) return false;
+  const k = String(e.key || "").toLowerCase();
+  if (e.key === "F5" || e.key === "F11" || e.key === "F12") return true;
+  if (e.metaKey || e.ctrlKey) {
+    if (k === "r" || k === "l" || k === "t" || k === "w" || k === "n") return true;
+    if (e.shiftKey && (k === "i" || k === "j" || k === "c")) return true;
+  }
+  return false;
+}
+
+function activePodPreviewCdpCoordDims(canvas, rect) {
+  if (podPreview.viewportMode === "fixed") {
+    return {
+      width: clampPodPreviewDim(podPreview.width, POD_PREVIEW_DEFAULT_FIXED_W),
+      height: clampPodPreviewDim(podPreview.height, POD_PREVIEW_DEFAULT_FIXED_H),
+    };
+  }
+  const cw = (canvas && canvas.width > 1 && canvas.width) || podPreview.cdpViewportW || Math.round((rect && rect.width) || 0) || POD_PREVIEW_DEFAULT_FIXED_W;
+  const ch = (canvas && canvas.height > 1 && canvas.height) || podPreview.cdpViewportH || Math.round((rect && rect.height) || 0) || POD_PREVIEW_DEFAULT_FIXED_H;
+  return { width: cw, height: ch };
+}
+
+function forwardPodPreviewPointerEvent(type, e, canvasArg) {
+  if (podPreview.mode !== "cdp" || !isPodPreviewCdpWsOpen()) return false;
+  const canvas = canvasArg || podPreviewCanvas();
+  if (!canvas) return false;
+  if (type === "pointerdown" && typeof canvas.focus === "function") {
+    try {
+      canvas.focus({ preventScroll: true });
+    } catch {
+      canvas.focus();
+    }
+    if (typeof canvas.setPointerCapture === "function" && e.pointerId !== undefined) {
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore synthetic events */
+      }
+    }
+  } else if (type === "pointerup" && typeof canvas.releasePointerCapture === "function" && e.pointerId !== undefined) {
+    try {
+      canvas.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  } else if (type === "pointermove") {
+    const now = Date.now();
+    if (now - podPreview.cdpLastMoveSentAt < POD_PREVIEW_POINTER_MOVE_MS) return false;
+    podPreview.cdpLastMoveSentAt = now;
+  }
+
+  const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : null;
+  const dims = activePodPreviewCdpCoordDims(canvas, rect);
+  const pt = mapPodPreviewCanvasPoint(e.clientX, e.clientY, rect, dims.width, dims.height);
+  const modifiers = cdpModifiersFromEvent(e);
+
+  if (type === "wheel") {
+    if (typeof e.preventDefault === "function") e.preventDefault();
+    const mult = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
+    return sendPodPreviewCdpMsg({
+      type: "mouse",
+      event: "mouseWheel",
+      x: pt.x,
+      y: pt.y,
+      button: "none",
+      buttons: Number(e.buttons) || 0,
+      clickCount: 0,
+      deltaX: (Number(e.deltaX) || 0) * mult,
+      deltaY: (Number(e.deltaY) || 0) * mult,
+      modifiers,
+    });
+  }
+
+  const cdpEvent =
+    type === "pointerdown" ? "mousePressed" : type === "pointerup" ? "mouseReleased" : "mouseMoved";
+  const button =
+    type === "pointermove"
+      ? e.buttons
+        ? cdpMouseButtonName(0)
+        : "none"
+      : cdpMouseButtonName(typeof e.button === "number" ? e.button : 0);
+  const buttons =
+    typeof e.buttons === "number"
+      ? e.buttons
+      : type === "pointerdown"
+        ? 1
+        : 0;
+  const clickCount = type === "pointermove" ? 0 : Math.max(1, Number(e.detail) || 1);
+  return sendPodPreviewCdpMsg({
+    type: "mouse",
+    event: cdpEvent,
+    x: pt.x,
+    y: pt.y,
+    button,
+    buttons,
+    clickCount,
+    deltaX: 0,
+    deltaY: 0,
+    modifiers,
+  });
+}
+
+function forwardPodPreviewKeyEvent(type, e) {
+  if (podPreview.mode !== "cdp" || !isPodPreviewCdpWsOpen()) return false;
+  if (isBrowserReservedShortcut(e)) return false;
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  if (typeof e.stopPropagation === "function") e.stopPropagation();
+
+  const isDown = type === "keydown";
+  const key = String(e.key || "");
+  const code = String(e.code || "");
+  let text = "";
+  if (isDown && !e.ctrlKey && !e.metaKey) {
+    if (key === "Enter") text = "\r";
+    else if (key.length === 1) text = key;
+  }
+  const vk = Number(e.keyCode || e.which || cdpVirtualKeyCodeFallback(key)) || 0;
+  return sendPodPreviewCdpMsg({
+    type: "key",
+    event: isDown ? "keyDown" : "keyUp",
+    key,
+    code,
+    text,
+    windowsVirtualKeyCode: vk,
+    modifiers: cdpModifiersFromEvent(e),
+  });
+}
+
+function attachPodPreviewCanvasEvents(canvas) {
+  if (!canvas || canvas._hasPodPreviewEvents) return;
+  canvas._hasPodPreviewEvents = true;
+  if (typeof canvas.addEventListener !== "function") return;
+  canvas.addEventListener("pointerdown", (e) => {
+    forwardPodPreviewPointerEvent("pointerdown", e, canvas);
+  });
+  canvas.addEventListener("pointerup", (e) => {
+    forwardPodPreviewPointerEvent("pointerup", e, canvas);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    forwardPodPreviewPointerEvent("pointermove", e, canvas);
+  });
+  canvas.addEventListener(
+    "wheel",
+    (e) => {
+      forwardPodPreviewPointerEvent("wheel", e, canvas);
+    },
+    { passive: false }
+  );
+  canvas.addEventListener("contextmenu", (e) => {
+    if (podPreview.mode === "cdp" && isPodPreviewCdpWsOpen() && typeof e.preventDefault === "function") {
+      e.preventDefault();
+    }
+  });
+  canvas.addEventListener("keydown", (e) => {
+    forwardPodPreviewKeyEvent("keydown", e);
+  });
+  canvas.addEventListener("keyup", (e) => {
+    forwardPodPreviewKeyEvent("keyup", e);
+  });
+}
+
+function observePodPreviewStage(host) {
+  if (podPreview.stageResizeObserver) {
+    podPreview.stageResizeObserver.disconnect();
+    podPreview.stageResizeObserver = null;
+  }
+  if (typeof ResizeObserver !== "function" || !host || typeof host.querySelector !== "function") return;
+  const stage = host.querySelector(".pod-preview-stage");
+  if (!stage) return;
+  const ro = new ResizeObserver(() => {
+    const w = stage.clientWidth || 0;
+    const h = stage.clientHeight || 0;
+    if (w <= 0 || h <= 0) return;
+    const sizeChanged = w !== podPreview.stageWidth || h !== podPreview.stageHeight;
+    podPreview.stageWidth = w;
+    podPreview.stageHeight = h;
+    if (podPreview.viewportMode === "fixed") {
+      if (podPreview.zoom === "fit" && sizeChanged) {
+        applyPodPreviewStageLayout();
+      }
+    } else if (podPreview.mode === "cdp") {
+      const clampedW = clampPodPreviewDim(w, POD_PREVIEW_DEFAULT_FIXED_W);
+      const clampedH = clampPodPreviewDim(h, POD_PREVIEW_DEFAULT_FIXED_H);
+      if (sizeChanged || clampedW !== podPreview.cdpViewportW || clampedH !== podPreview.cdpViewportH) {
+        schedulePodPreviewResponsiveViewportSync();
+      }
+    }
+  });
+  ro.observe(stage);
+  podPreview.stageResizeObserver = ro;
+}
+
+function commitPodPreviewDimInputs(hostArg) {
+  const host = hostArg || podPreviewHost();
+  if (!host || typeof host.querySelector !== "function") return;
+  const wInput = host.querySelector('input[name="vpWidth"]');
+  const hInput = host.querySelector('input[name="vpHeight"]');
+  const nextW = clampPodPreviewDim(wInput ? wInput.value : podPreview.width, podPreview.width);
+  const nextH = clampPodPreviewDim(hInput ? hInput.value : podPreview.height, podPreview.height);
+  if (wInput) wInput.value = String(nextW);
+  if (hInput) hInput.value = String(nextH);
+  setPodPreviewDimensions(nextW, nextH);
+}
+
+// Build the toolbar, viewport stage, iframe, and live CDP canvas once per Pod.
+// Later updates only touch the stage sizing, toolbar controls, or status overlay,
+// so the framed page and CDP session survive workspace tile splits and swaps.
 function ensurePodPreviewDOM(host, pod) {
-  if (host.dataset.podId === pod.id && host.querySelector("iframe.pod-preview-frame")) return;
+  hydratePodPreviewViewportPrefs();
+  if (host.dataset.podId === pod.id && host.querySelector("iframe.pod-preview-frame")) {
+    syncPodPreviewCapabilitiesUI();
+    return;
+  }
   stopPodPreviewKeepalive();
+  closePodPreviewCdpWs();
+  clearPodPreviewCanvas();
   const prefs = podPreviewPrefs(pod.id);
+  const nextMode = podPreview.modeExplicit ? resolvePodPreviewMode(podPreview.mode) : defaultPodPreviewMode();
   Object.assign(podPreview, {
     podId: pod.id,
     port: prefs.port,
     path: prefs.path,
+    mode: nextMode,
     origin: "",
     status: "idle",
     detail: "",
@@ -23121,36 +24211,117 @@ function ensurePodPreviewDOM(host, pod) {
     bookmarks: null,
     bookmarksOpen: false,
     bookmarksError: "",
+    cdpRemotePort: 0,
+    cdpRemotePath: "/",
+    cdpStoppedByServer: false,
+    screenshotBusy: false,
   });
   podPreview.seq += 1;
   host.dataset.podId = pod.id;
   host.innerHTML = `
-    <form class="pod-preview-bar" autocomplete="off">
-      <button type="button" class="icon-btn" data-action="pod-preview-toggle-bookmarks" title="Bookmarks" aria-label="Preview bookmarks" aria-haspopup="true">★</button>
-      <label class="pod-preview-port" title="Port inside the Pod (on 127.0.0.1)">
-        <span>Port</span>
-        <input type="number" name="port" min="1" max="65535" step="1" inputmode="numeric" placeholder="3000" value="${prefs.port ? prefs.port : ""}" aria-label="Pod port" />
-      </label>
-      <input type="text" name="path" class="pod-preview-path" spellcheck="false" placeholder="/" value="${escAttr(prefs.path)}" aria-label="Path" title="Path to open. Links followed inside the page do not update this field." />
-      <button type="submit" class="btn small primary" title="Load this port and path">Go</button>
-      <button type="button" class="icon-btn" data-action="pod-preview-reload" title="Reload" aria-label="Reload preview">↻</button>
-      <button type="button" class="icon-btn" data-action="pod-preview-open-tab" title="Open in a new tab" aria-label="Open preview in a new tab">↗</button>
-    </form>
-    <div class="pod-preview-body">
-      <iframe class="pod-preview-frame" title="Pod preview" sandbox="${POD_PREVIEW_SANDBOX}" referrerpolicy="no-referrer" allow=""></iframe>
+    <div class="pod-preview-head">
+      <form class="pod-preview-bar" autocomplete="off">
+        <button type="button" class="icon-btn" data-action="pod-preview-toggle-bookmarks" title="Bookmarks" aria-label="Preview bookmarks" aria-haspopup="true">★</button>
+        <button type="button" class="icon-btn pod-preview-nav-btn" data-action="pod-preview-back" title="Back" aria-label="Back" hidden>←</button>
+        <button type="button" class="icon-btn pod-preview-nav-btn" data-action="pod-preview-forward" title="Forward" aria-label="Forward" hidden>→</button>
+        <label class="pod-preview-port" title="Port inside the Pod (on 127.0.0.1)">
+          <span>Port</span>
+          <input type="number" name="port" min="1" max="65535" step="1" inputmode="numeric" placeholder="3000" value="${prefs.port ? prefs.port : ""}" aria-label="Pod port" />
+        </label>
+        <input type="text" name="path" class="pod-preview-path" spellcheck="false" placeholder="/" value="${escAttr(prefs.path)}" aria-label="Path" title="Path to open." />
+        <button type="submit" class="btn small primary" title="Load this port and path">Go</button>
+        <button type="button" class="icon-btn" data-action="pod-preview-reload" title="Reload" aria-label="Reload preview">↻</button>
+        <button type="button" class="icon-btn pod-preview-screenshot-btn" data-action="pod-preview-screenshot" title="Save device-size screenshot to /workspace/screenshots/" aria-label="Take screenshot" hidden>📸</button>
+        <button type="button" class="icon-btn" data-action="pod-preview-open-tab" title="Open in a new tab" aria-label="Open preview in a new tab">↗</button>
+      </form>
+      <div class="pod-preview-subbar">
+        <div class="ws-seg pod-preview-mode-seg" role="group" aria-label="Preview mode" hidden>
+          <button type="button" class="ws-seg-btn ${nextMode === "iframe" ? "active" : ""}" data-action="pod-preview-set-mode" data-mode="iframe" aria-pressed="${nextMode === "iframe"}" title="Native sandboxed iframe (via preview domain)">Iframe</button>
+          <button type="button" class="ws-seg-btn ${nextMode === "cdp" ? "active" : ""}" data-action="pod-preview-set-mode" data-mode="cdp" aria-pressed="${nextMode === "cdp"}" title="Live headless Chrome inside Pod (CDP)">Live Chrome</button>
+        </div>
+        <button type="button" class="btn small ghost pod-preview-vp-toggle ${podPreview.viewportMode === "fixed" ? "active" : ""}" data-action="pod-preview-toggle-viewport-mode" aria-pressed="${podPreview.viewportMode === "fixed"}" title="Toggle Responsive vs Fixed Device viewport">${podPreview.viewportMode === "fixed" ? "Fixed" : "Responsive"}</button>
+        <select class="pod-preview-preset-select" aria-label="Device viewport preset" title="Device viewport preset">
+          <option value="responsive">Responsive</option>
+          <option value="mobile">Mobile (390×844)</option>
+          <option value="tablet">Tablet (768×1024)</option>
+          <option value="laptop">Laptop (1280×800)</option>
+          <option value="desktop">Desktop (1440×900)</option>
+          <option value="custom" ${podPreview.preset === "custom" ? "" : "hidden"}>Custom (${podPreview.width}×${podPreview.height})</option>
+        </select>
+        <div class="pod-preview-dims" ${podPreview.viewportMode === "fixed" ? "" : "hidden"}>
+          <input type="number" class="pod-preview-dim-input" name="vpWidth" min="200" max="3840" step="1" value="${podPreview.width}" aria-label="Viewport width" title="Viewport width (200–3840 px)" />
+          <span class="pod-preview-dim-sep" aria-hidden="true">×</span>
+          <input type="number" class="pod-preview-dim-input" name="vpHeight" min="200" max="3840" step="1" value="${podPreview.height}" aria-label="Viewport height" title="Viewport height (200–3840 px)" />
+          <button type="button" class="icon-btn pod-preview-rotate-btn" data-action="pod-preview-rotate" title="Rotate viewport (swap width and height)" aria-label="Rotate viewport">↻</button>
+        </div>
+        <div class="pod-preview-zoom" ${podPreview.viewportMode === "fixed" ? "" : "hidden"}>
+          <button type="button" class="icon-btn pod-preview-zoom-step" data-action="pod-preview-zoom-step" data-dir="-1" title="Zoom out" aria-label="Zoom out">−</button>
+          <select class="pod-preview-zoom-select" aria-label="Preview zoom" title="Display zoom (does not affect screenshot dimensions)">
+            <option value="fit">Fit</option>
+            <option value="0.25">25%</option>
+            <option value="0.5">50%</option>
+            <option value="0.75">75%</option>
+            <option value="1">100%</option>
+            <option value="1.25">125%</option>
+            <option value="1.5">150%</option>
+          </select>
+          <button type="button" class="icon-btn pod-preview-zoom-step" data-action="pod-preview-zoom-step" data-dir="1" title="Zoom in" aria-label="Zoom in">+</button>
+        </div>
+      </div>
+    </div>
+    <div class="pod-preview-body" data-mode="${escAttr(nextMode)}" data-viewport-mode="${escAttr(podPreview.viewportMode)}">
+      <div class="pod-preview-stage">
+        <div class="pod-preview-device-frame">
+          <div class="pod-preview-surface">
+            <iframe class="pod-preview-frame" title="Pod preview" sandbox="${POD_PREVIEW_SANDBOX}" referrerpolicy="no-referrer" allow="" ${nextMode === "iframe" ? "" : "hidden"}></iframe>
+            <canvas class="pod-preview-canvas" tabindex="0" aria-label="Live Chrome preview" ${nextMode === "cdp" ? "" : "hidden"}></canvas>
+          </div>
+        </div>
+      </div>
       <div class="pod-preview-overlay"></div>
       <div class="pod-preview-bookmarks" hidden></div>
     </div>`;
+
   // Assigned, not added: the host element outlives each Pod's toolbar.
   host.onsubmit = (e) => {
     e.preventDefault();
-    if (e.target.matches("form.pod-preview-bookmark-save")) {
+    if (e.target && typeof e.target.matches === "function" && e.target.matches("form.pod-preview-bookmark-save")) {
       void savePodPreviewBookmark(e.target);
       return;
     }
     const target = readPodPreviewForm();
-    if (target) void loadPodPreview(pod.id, target.port, target.path);
+    if (target) void loadPodPreview(podPreview.podId || pod.id, target.port, target.path);
   };
+  host.onchange = (e) => {
+    const t = e.target;
+    if (!t || !t.classList) return;
+    if (t.classList.contains("pod-preview-preset-select")) {
+      setPodPreviewPreset(t.value);
+    } else if (t.classList.contains("pod-preview-zoom-select")) {
+      setPodPreviewZoom(t.value);
+    } else if (t.classList.contains("pod-preview-dim-input")) {
+      commitPodPreviewDimInputs(host);
+    }
+  };
+  host.oninput = (e) => {
+    const t = e.target;
+    if (t && t.name === "port") {
+      syncPodPreviewToolbar();
+    }
+  };
+  host.onkeydown = (e) => {
+    const t = e.target;
+    if (t && t.classList && t.classList.contains("pod-preview-dim-input") && e.key === "Enter") {
+      e.preventDefault();
+      commitPodPreviewDimInputs(host);
+    }
+  };
+
+  const canvas = host.querySelector("canvas.pod-preview-canvas");
+  if (canvas) attachPodPreviewCanvasEvents(canvas);
+  observePodPreviewStage(host);
+  applyPodPreviewStageLayout();
+  syncPodPreviewToolbar();
 }
 
 // --- Bookmarks: saved port + path pairs, kept on the server per Pod ---------
@@ -23198,6 +24369,7 @@ function renderPodPreviewBookmarks() {
 
 async function loadPodPreviewBookmarks() {
   const podId = podPreview.podId;
+  if (!podId) return;
   const seq = podPreview.seq;
   try {
     const res = await api(`/api/pods/${encodeURIComponent(podId)}/preview/bookmarks`);
@@ -23292,14 +24464,18 @@ function readPodPreviewForm() {
   return { port, path };
 }
 
-// Tear down any loaded preview iframe, keepalive timer, and cached plaintext
-// bookmarks for a Pod that has locked — even while #ws-pod-preview-host is
-// hidden behind Files, Terminal, Split, or Chat.
+// Tear down any active CDP WebSocket, canvas pixel backing buffer, preview
+// iframe, keepalive timer, and cached plaintext bookmarks for a Pod that has
+// locked — even while #ws-pod-preview-host is parked in #ws-tool-park[hidden].
 function teardownPodPreviewForLock(podId) {
   if (!podId || podPreview.podId !== podId) return;
   podPreview.seq += 1;
   stopPodPreviewKeepalive();
+  closePodPreviewCdpWs();
+  clearPodPreviewCanvas();
   podPreview.origin = "";
+  podPreview.cdpRemotePort = 0;
+  podPreview.cdpRemotePath = "/";
   podPreview.bookmarks = null;
   podPreview.bookmarksOpen = false;
   podPreview.bookmarksError = "";
@@ -23312,6 +24488,7 @@ function teardownPodPreviewForLock(podId) {
     podPreview.status = "locked";
     podPreview.detail = "";
   }
+  syncPodPreviewToolbar();
   renderPodPreviewOverlay();
 }
 
@@ -23332,6 +24509,7 @@ function setPodPreviewStatus(status, detail = "") {
     podPreview.bookmarksOpen = false;
     renderPodPreviewBookmarks();
   }
+  syncPodPreviewToolbar();
   renderPodPreviewOverlay();
 }
 
@@ -23358,7 +24536,7 @@ function renderPodPreviewOverlay() {
       html = `<div class="ws-loading"><span class="spinner"></span> Opening port ${esc(podPreview.port)}…</div>`;
       break;
     case "disabled":
-      html = box("🌐", "Preview is not set up", "This Ratchet server has no preview domain configured.");
+      html = box("🌐", "Preview is not set up", "This Ratchet server has neither a preview domain nor Live Chrome preview enabled.");
       break;
     case "locked":
       html = box("🔒", "Encrypted Workspace Locked", "Unlock this Pod to preview it.",
@@ -23390,20 +24568,369 @@ function renderPodPreviewOverlay() {
   overlay.hidden = html === "";
 }
 
-// Point the iframe at a Pod port. Every load gets a fresh single-use ticket:
-// the frame opens the ticket URL, the preview origin swaps it for its own
-// cookie and redirects to the path.
-async function loadPodPreview(podId, port, path) {
-  const host = podPreviewHost();
-  if (!host || host.dataset.podId !== podId || podPreview.podId !== podId) return;
-  const seq = (podPreview.seq += 1);
-  const stale = () => seq !== podPreview.seq || podPreview.podId !== podId;
-  podPreview.port = port;
-  podPreview.path = path;
-  storageSet("ratchet.podPreview." + podId, JSON.stringify({ port, path }));
+function notifyPodPreviewScreenshotSaved(podId, savedPath, width, height) {
+  const cleanPath = String(savedPath || "").trim();
+  if (!cleanPath) return;
+  const base = cleanPath.split("/").filter(Boolean).pop() || cleanPath;
+  const dims = Number(width) > 0 && Number(height) > 0 ? ` (${Math.round(Number(width))}x${Math.round(Number(height))})` : "";
+  const msg = `Saved screenshot: ${base}${dims}`;
+  if (typeof openWorkspaceTarget === "function" && podId) {
+    toast(msg, "", {
+      actionLabel: "Open",
+      title: `Open ${cleanPath} in Files`,
+      onAction: () => openWorkspaceTarget(podId, cleanPath, { reveal: true }),
+    });
+  } else {
+    toast(msg);
+  }
+}
+
+function drawPodPreviewFrameSource(source, frameW, frameH) {
+  const canvas = podPreviewCanvas();
+  if (!canvas) return;
+  const w = Number(frameW) > 0 ? Math.round(Number(frameW)) : Number(source && (source.naturalWidth || source.width)) || 1;
+  const h = Number(frameH) > 0 ? Math.round(Number(frameH)) : Number(source && (source.naturalHeight || source.height)) || 1;
+  if (canvas.width !== w) canvas.width = w;
+  if (canvas.height !== h) canvas.height = h;
+  const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+  if (ctx && typeof ctx.drawImage === "function") {
+    ctx.drawImage(source, 0, 0, w, h);
+  }
+  if (podPreview.status === "loading") {
+    setPodPreviewStatus("live");
+  }
+}
+
+function decodeAndPaintPodPreviewFrame(item) {
+  if (!item || podPreview.mode !== "cdp" || podPreview.status === "locked") {
+    podPreview.cdpFrameDecoding = false;
+    podPreview.cdpPendingFrame = null;
+    return;
+  }
+  const { msg, fSeq, epoch } = item;
+  const w = Number(msg.width) || 0;
+  const h = Number(msg.height) || 0;
+  if (typeof Image === "function") {
+    podPreview.cdpFrameDecoding = true;
+    const img = new Image();
+    const finish = (ok) => {
+      if (epoch !== podPreview.cdpCanvasEpoch) return;
+      podPreview.cdpFrameDecoding = false;
+      if (ok && podPreview.mode === "cdp" && podPreview.status !== "locked" && fSeq > podPreview.cdpPaintedFrameSeq) {
+        podPreview.cdpPaintedFrameSeq = fSeq;
+        drawPodPreviewFrameSource(img, w, h);
+      }
+      const next = podPreview.cdpPendingFrame;
+      podPreview.cdpPendingFrame = null;
+      if (next && next.epoch === podPreview.cdpCanvasEpoch) {
+        decodeAndPaintPodPreviewFrame(next);
+      }
+    };
+    img.onload = () => finish(true);
+    img.onerror = () => finish(false);
+    img.src = "data:image/jpeg;base64," + msg.data;
+    return;
+  }
+  // Fallback for headless test environments without a global Image constructor.
+  if (epoch === podPreview.cdpCanvasEpoch && fSeq > podPreview.cdpPaintedFrameSeq) {
+    podPreview.cdpPaintedFrameSeq = fSeq;
+    drawPodPreviewFrameSource({ width: w || 1, height: h || 1, data: msg.data }, w, h);
+  }
+}
+
+function handlePodPreviewCdpFrame(msg) {
+  if (!msg || !msg.data || podPreview.mode !== "cdp" || podPreview.status === "locked") return;
+  const fSeq = (podPreview.cdpFrameSeq += 1);
+  const item = { msg, fSeq, epoch: podPreview.cdpCanvasEpoch };
+  if (podPreview.cdpFrameDecoding) {
+    // Conflate intermediate frames while an Image decode is in flight so stale frames are dropped without leaks.
+    podPreview.cdpPendingFrame = item;
+    return;
+  }
+  decodeAndPaintPodPreviewFrame(item);
+}
+
+function handlePodPreviewCdpMessage(podId, wsSeq, rawData) {
+  if (wsSeq !== podPreview.cdpWsSeq || podPreview.podId !== podId || podPreview.mode !== "cdp") return;
+  let msg;
+  try {
+    msg = typeof rawData === "string" ? JSON.parse(rawData) : rawData;
+  } catch {
+    return;
+  }
+  if (!msg || typeof msg !== "object") return;
+
+  switch (msg.type) {
+    case "status": {
+      const host = podPreviewHost();
+      const form = host && typeof host.querySelector === "function" ? host.querySelector("form.pod-preview-bar") : null;
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+
+      if (Number.isInteger(msg.port) && msg.port >= 1 && msg.port <= 65535) {
+        podPreview.cdpRemotePort = msg.port;
+        podPreview.port = msg.port;
+        if (form && form.elements && form.elements.port && activeEl !== form.elements.port) {
+          form.elements.port.value = String(msg.port);
+        }
+      }
+      if (typeof msg.path === "string" && msg.path) {
+        const cleanPath = normalizePodPreviewPath(msg.path);
+        podPreview.cdpRemotePath = cleanPath;
+        podPreview.path = cleanPath;
+        if (form && form.elements && form.elements.path && activeEl !== form.elements.path) {
+          form.elements.path.value = cleanPath;
+        }
+      }
+      if (podPreview.port >= 1 && podPreview.port <= 65535) {
+        storageSet("ratchet.podPreview." + podId, JSON.stringify({ port: podPreview.port, path: podPreview.path }));
+      }
+
+      // Sync viewport when driven externally (e.g. by a bot or another viewer tab)
+      // while active, without clobbering an in-flight local viewport override before server ack.
+      if (msg.viewport && typeof msg.viewport === "object" && (msg.status === "live" || msg.status === "connecting")) {
+        const rv = msg.viewport;
+        const rvMode = rv.mode === "fixed" ? "fixed" : "responsive";
+        const rvW = clampPodPreviewDim(rv.width, POD_PREVIEW_DEFAULT_FIXED_W);
+        const rvH = clampPodPreviewDim(rv.height, POD_PREVIEW_DEFAULT_FIXED_H);
+        const rvMobile = Boolean(rv.mobile);
+        const rvKey = `${rvMode}:${rvW}x${rvH}:${Number(rv.dpr) || 1}:${rvMobile ? 1 : 0}`;
+        if (podPreview.cdpAwaitViewportAck) {
+          if (rvKey === podPreview.cdpLastSentViewportKey) {
+            podPreview.cdpAwaitViewportAck = false;
+          }
+        } else if (rvKey !== podPreview.cdpLastSentViewportKey) {
+          podPreview.cdpLastSentViewportKey = rvKey;
+          podPreview.cdpViewportW = rvW;
+          podPreview.cdpViewportH = rvH;
+          const inferredPreset =
+            rvMode === "fixed" && rvMobile
+              ? rvW === 390 && rvH === 844
+                ? "mobile"
+                : rvW === 768 && rvH === 1024
+                  ? "tablet"
+                  : undefined
+              : undefined;
+          applyPodPreviewViewportSpec(
+            {
+              preset: inferredPreset,
+              viewportMode: rvMode,
+              width: rvMode === "fixed" ? rvW : undefined,
+              height: rvMode === "fixed" ? rvH : undefined,
+            },
+            { skipCdpSend: true }
+          );
+        } else {
+          podPreview.cdpViewportW = rvW;
+          podPreview.cdpViewportH = rvH;
+        }
+      }
+
+      if (msg.status === "locked") {
+        setPodPreviewStatus("locked");
+        return;
+      }
+      if (msg.status === "connecting") {
+        podPreview.cdpStoppedByServer = false;
+        setPodPreviewStatus("loading");
+        return;
+      }
+      if (msg.status === "live") {
+        podPreview.cdpStoppedByServer = false;
+        setPodPreviewStatus("live");
+        return;
+      }
+      if (msg.status === "stopped") {
+        podPreview.cdpStoppedByServer = true;
+        clearPodPreviewCanvas();
+        const curPod = state && Array.isArray(state.pods) ? state.pods.find((p) => p.id === podId) : null;
+        const errStr = msg.error ? String(msg.error) : "";
+        if (isPodPreviewPodSleeping(curPod) || (errStr && /asleep|not running|stopped|reaped/i.test(errStr))) {
+          setPodPreviewStatus("asleep", errStr);
+        } else {
+          setPodPreviewStatus("idle");
+        }
+        return;
+      }
+      if (msg.status === "error") {
+        podPreview.screenshotBusy = false;
+        if (msg.error && /asleep|not running|stopped|reaped/i.test(String(msg.error))) {
+          podPreview.cdpStoppedByServer = true;
+          setPodPreviewStatus("asleep", String(msg.error));
+        } else {
+          setPodPreviewStatus("error", msg.error || "Live Chrome preview failed.");
+        }
+      }
+      break;
+    }
+
+    case "frame":
+      handlePodPreviewCdpFrame(msg);
+      break;
+
+    case "screenshot_saved":
+      podPreview.screenshotBusy = false;
+      syncPodPreviewToolbar();
+      notifyPodPreviewScreenshotSaved(podId, msg.path, msg.width, msg.height);
+      break;
+  }
+}
+
+function connectPodPreviewCdp(podId, port, path, opts = {}) {
+  if (!podPreviewCdpAllowed()) {
+    setPodPreviewStatus("disabled");
+    return;
+  }
   const pod = state.pods.find((p) => p.id === podId);
   if (pod && isPodLocked(pod)) {
     setPodPreviewStatus("locked");
+    return;
+  }
+
+  const attachOnly = Boolean(opts.attachExisting);
+  const shouldSyncViewport = !attachOnly || Boolean(opts.syncViewport);
+  const cleanPath = normalizePodPreviewPath(path);
+  if (port >= 1 && port <= 65535) {
+    podPreview.port = port;
+    podPreview.path = cleanPath;
+    storageSet("ratchet.podPreview." + podId, JSON.stringify({ port, path: cleanPath }));
+  }
+
+  // Reuse an already-open WebSocket for this Pod instead of churning connections.
+  if (isPodPreviewCdpWsOpen() && podPreview.podId === podId) {
+    if (shouldSyncViewport) {
+      sendPodPreviewCdpViewport();
+    }
+    if (attachOnly) {
+      // Live show_preview SSE: the backend already navigated the shared Pod CDP
+      // session — never emit a duplicate { type: "navigate" } that would reload it!
+      syncPodPreviewToolbar();
+      renderPodPreviewOverlay();
+      return;
+    }
+    if (port >= 1 && port <= 65535) {
+      setPodPreviewStatus("loading");
+      sendPodPreviewCdpMsg({ type: "navigate", port, path: cleanPath });
+    }
+    return;
+  }
+
+  closePodPreviewCdpWs();
+  if (typeof WebSocket !== "function") {
+    setPodPreviewStatus("error", "WebSocket is unavailable in this environment.");
+    return;
+  }
+
+  const wsSeq = (podPreview.cdpWsSeq += 1);
+  if (port >= 1 && port <= 65535) {
+    setPodPreviewStatus("loading");
+  }
+
+  const loc = (typeof window !== "undefined" && window.location) || { protocol: "http:", host: "localhost" };
+  const proto = loc.protocol === "https:" ? "wss:" : "ws:";
+  let wsUrl = `${proto}//${loc.host}/api/pods/${encodeURIComponent(podId)}/preview/cdp`;
+  if (port >= 1 && port <= 65535 && !attachOnly) {
+    wsUrl += `?port=${encodeURIComponent(String(port))}&path=${encodeURIComponent(cleanPath)}`;
+  }
+
+  let ws;
+  try {
+    ws = new WebSocket(wsUrl);
+  } catch (err) {
+    setPodPreviewStatus("error", (err && err.message) || String(err));
+    return;
+  }
+  podPreview.cdpWs = ws;
+
+  ws.onopen = () => {
+    if (wsSeq !== podPreview.cdpWsSeq || podPreview.cdpWs !== ws || podPreview.podId !== podId) return;
+    const curPod = state.pods.find((p) => p.id === podId);
+    if (curPod && isPodLocked(curPod)) {
+      setPodPreviewStatus("locked");
+      return;
+    }
+    if (shouldSyncViewport) {
+      sendPodPreviewCdpViewport({ force: true });
+    }
+    syncPodPreviewToolbar();
+  };
+  ws.onmessage = (ev) => {
+    handlePodPreviewCdpMessage(podId, wsSeq, ev && ev.data !== undefined ? ev.data : ev);
+  };
+  ws.onerror = () => {
+    /* handled cleanly in onclose */
+  };
+  ws.onclose = () => {
+    if (wsSeq !== podPreview.cdpWsSeq || podPreview.cdpWs !== ws) return;
+    podPreview.cdpWs = null;
+    podPreview.cdpLastSentViewportKey = "";
+    podPreview.cdpAwaitViewportAck = false;
+    podPreview.screenshotBusy = false;
+    syncPodPreviewToolbar();
+    const curPod = state.pods.find((p) => p.id === podId);
+    if (curPod && isPodLocked(curPod)) {
+      setPodPreviewStatus("locked");
+      return;
+    }
+    if (isPodPreviewPodSleeping(curPod) && podPreview.status !== "locked") {
+      podPreview.cdpStoppedByServer = true;
+      setPodPreviewStatus("asleep");
+      return;
+    }
+    if (podPreview.status === "locked" || podPreview.status === "asleep" || podPreview.status === "idle") {
+      return;
+    }
+    setPodPreviewStatus("error", podPreview.detail || "Live Chrome connection closed.");
+  };
+}
+
+// Load (or navigate) the active preview mode ("iframe" or "cdp") at (port, path).
+async function loadPodPreview(podId, port, path, opts = {}) {
+  const host = podPreviewHost();
+  if (!host || host.dataset.podId !== podId || podPreview.podId !== podId) return;
+  podPreview.cdpStoppedByServer = false;
+  const cleanPath = normalizePodPreviewPath(path);
+  podPreview.port = port;
+  podPreview.path = cleanPath;
+  if (port >= 1 && port <= 65535) {
+    storageSet("ratchet.podPreview." + podId, JSON.stringify({ port, path: cleanPath }));
+  }
+
+  const form = typeof host.querySelector === "function" ? host.querySelector("form.pod-preview-bar") : null;
+  if (form && form.elements) {
+    if (form.elements.port && port >= 1 && port <= 65535) form.elements.port.value = String(port);
+    if (form.elements.path) form.elements.path.value = cleanPath;
+  }
+
+  const pod = state.pods.find((p) => p.id === podId);
+  if (pod && isPodLocked(pod)) {
+    setPodPreviewStatus("locked");
+    return;
+  }
+
+  const effectiveMode = podPreview.modeExplicit ? resolvePodPreviewMode(podPreview.mode) : resolvePodPreviewMode(podPreview.mode || defaultPodPreviewMode());
+  if (effectiveMode !== podPreview.mode) {
+    podPreview.mode = effectiveMode;
+    applyPodPreviewStageLayout();
+  }
+  syncPodPreviewToolbar();
+
+  if (podPreview.mode === "cdp") {
+    stopPodPreviewKeepalive();
+    podPreview.origin = "";
+    const frame = podPreviewFrame();
+    if (frame && frame.getAttribute("src") !== "about:blank") {
+      frame.src = "about:blank";
+    }
+    connectPodPreviewCdp(podId, port, cleanPath, opts);
+    return;
+  }
+
+  closePodPreviewCdpWs();
+  clearPodPreviewCanvas();
+  const seq = (podPreview.seq += 1);
+  const stale = () => seq !== podPreview.seq || podPreview.podId !== podId || podPreview.mode !== "iframe";
+  if (!podPreviewIframeAllowed()) {
+    setPodPreviewStatus("disabled");
     return;
   }
   setPodPreviewStatus("loading");
@@ -23429,7 +24956,7 @@ async function loadPodPreview(podId, port, path) {
       return;
     }
     if (stale()) return;
-    const res = await api(base + "/sessions", { method: "POST", body: { port, path, mode: "iframe" } });
+    const res = await api(base + "/sessions", { method: "POST", body: { port, path: cleanPath, mode: "iframe" } });
     if (stale()) return;
     const frame = podPreviewFrame();
     if (!frame) return;
@@ -23444,17 +24971,123 @@ async function loadPodPreview(podId, port, path) {
   }
 }
 
-// Reload from the toolbar's port and path (the app cannot see where the page
-// inside the frame has navigated to).
+// Reload the current preview (sends CDP Page.reload when already live on the
+// same port/path, or navigates/mints a session otherwise).
 function reloadPodPreview() {
   if (!podPreview.podId) return;
+  const host = podPreviewHost();
+  const form = host && typeof host.querySelector === "function" ? host.querySelector("form.pod-preview-bar") : null;
+  if (podPreview.mode === "cdp" && isPodPreviewCdpWsOpen() && podPreview.status === "live") {
+    const typedPort = form && form.elements && form.elements.port ? Number(form.elements.port.value) : podPreview.port;
+    const typedPath = form && form.elements && form.elements.path ? normalizePodPreviewPath(form.elements.path.value) : podPreview.path;
+    if (typedPort === podPreview.port && typedPath === podPreview.path) {
+      sendPodPreviewCdpMsg({ type: "reload" });
+      return;
+    }
+  }
   const target = readPodPreviewForm();
   if (target) void loadPodPreview(podPreview.podId, target.port, target.path);
+}
+
+function podPreviewHistoryBack() {
+  if (podPreview.mode === "cdp" && isPodPreviewCdpWsOpen()) {
+    sendPodPreviewCdpMsg({ type: "back" });
+  }
+}
+
+function podPreviewHistoryForward() {
+  if (podPreview.mode === "cdp" && isPodPreviewCdpWsOpen()) {
+    sendPodPreviewCdpMsg({ type: "forward" });
+  }
+}
+
+async function capturePodPreviewScreenshot() {
+  const podId = podPreview.podId;
+  if (!podId || !podPreviewCdpAllowed() || podPreview.screenshotBusy) return;
+  const pod = state.pods.find((p) => p.id === podId);
+  if ((pod && isPodLocked(pod)) || podPreview.status === "locked") {
+    toast("Unlock this Pod to capture screenshots", "error");
+    return;
+  }
+
+  const host = podPreviewHost();
+  const form = host && typeof host.querySelector === "function" ? host.querySelector("form.pod-preview-bar") : null;
+  const typedPort = form && form.elements && form.elements.port ? Number(form.elements.port.value) : NaN;
+  const hasTypedPort = Number.isInteger(typedPort) && typedPort >= 1 && typedPort <= 65535;
+  const typedPath =
+    form && form.elements && form.elements.path && form.elements.path.value !== undefined
+      ? normalizePodPreviewPath(form.elements.path.value)
+      : "";
+
+  let port = hasTypedPort ? typedPort : podPreview.port;
+  let path = hasTypedPort ? typedPath || podPreview.path || "/" : normalizePodPreviewPath(podPreview.path || "/");
+  if (!(port >= 1 && port <= 65535)) {
+    const target = readPodPreviewForm();
+    if (!target) return;
+    port = target.port;
+    path = target.path;
+  }
+
+  const activeRemotePort = podPreview.cdpRemotePort || podPreview.port;
+  const activeRemotePath = normalizePodPreviewPath(podPreview.cdpRemotePath || podPreview.path || "/");
+  const canCaptureLiveWs =
+    podPreview.mode === "cdp" &&
+    isPodPreviewCdpWsOpen() &&
+    podPreview.status === "live" &&
+    port === activeRemotePort &&
+    path === activeRemotePath;
+
+  // Live Chrome (CDP) mode with an active live session matching the toolbar's
+  // port and path: capture exact in-memory page state without reloading.
+  if (canCaptureLiveWs) {
+    podPreview.screenshotBusy = true;
+    syncPodPreviewToolbar();
+    if (!sendPodPreviewCdpMsg({ type: "screenshot" })) {
+      podPreview.screenshotBusy = false;
+      syncPodPreviewToolbar();
+      toast("Screenshot failed: Live Chrome WebSocket is not connected", "error");
+    }
+    return;
+  }
+
+  // Native <iframe> mode (or CDP WS not yet open): call POST /api/pods/{podId}/preview/screenshot
+  // using exact zoom-independent W×H (locked W×H in Fixed mode, stage W×H in Responsive mode).
+  const vp = currentPodPreviewLogicalViewport();
+  podPreview.screenshotBusy = true;
+  syncPodPreviewToolbar();
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(podId)}/preview/screenshot`, {
+      method: "POST",
+      body: {
+        port,
+        path,
+        width: vp.width,
+        height: vp.height,
+        dpr: 1,
+      },
+    });
+    if (podPreview.podId === podId && res && res.path) {
+      notifyPodPreviewScreenshotSaved(podId, res.path, res.width || vp.width, res.height || vp.height);
+    }
+  } catch (err) {
+    if (err && err.status === 423) {
+      setPodPreviewStatus("locked");
+      toast("Unlock this Pod to capture screenshots", "error");
+    } else {
+      toast(`Screenshot failed: ${(err && err.message) || err}`, "error");
+    }
+  } finally {
+    if (podPreview.podId === podId) {
+      podPreview.screenshotBusy = false;
+      syncPodPreviewToolbar();
+    }
+  }
 }
 
 // Open the same port in a browser tab of its own. A tab is first-party, so it
 // gets its own ticket and its own cookie rather than the iframe's.
 async function openPodPreviewTab() {
+  if (!podPreviewIframeAllowed()) return;
   const podId = podPreview.podId;
   if (!podId) return;
   const target = readPodPreviewForm();
@@ -23472,7 +25105,7 @@ async function openPodPreviewTab() {
     }
     tab.opener = null; // the Pod page must not get a handle on this app
     tab.location.replace(res.url);
-    if (!podPreview.keepaliveTimer) startPodPreviewKeepalive(podId);
+    if (!podPreview.keepaliveTimer && podPreview.mode === "iframe") startPodPreviewKeepalive(podId);
   } catch (err) {
     if (tab) tab.close();
     toast(err && err.status === 423 ? "Unlock this Pod to preview it" : `Preview failed: ${(err && err.message) || err}`, "error");
@@ -23483,6 +25116,8 @@ function syncPodPreviewPane(pod) {
   const host = podPreviewHost();
   if (!host || host.hidden) return;
   ensurePodPreviewDOM(host, pod);
+  applyPodPreviewStageLayout();
+  syncPodPreviewToolbar();
   if (isPodLocked(pod)) {
     if (podPreview.status !== "locked") {
       setPodPreviewStatus("locked");
@@ -23491,10 +25126,23 @@ function syncPodPreviewPane(pod) {
     }
     return;
   }
+  if (podPreview.suppressAutoLoad) {
+    renderPodPreviewOverlay();
+    return;
+  }
   if (podPreview.status === "locked") {
     // Just unlocked: pick up where the owner left off.
+    podPreview.cdpStoppedByServer = false;
     if (podPreview.port) void loadPodPreview(pod.id, podPreview.port, podPreview.path);
     else setPodPreviewStatus("idle");
+    return;
+  }
+  if (podPreview.mode === "cdp") {
+    if (podPreview.status === "idle" && podPreview.port && !isPodPreviewCdpWsOpen() && !podPreview.cdpStoppedByServer) {
+      void loadPodPreview(pod.id, podPreview.port, podPreview.path);
+      return;
+    }
+    renderPodPreviewOverlay();
     return;
   }
   const frame = podPreviewFrame();
@@ -23506,11 +25154,211 @@ function syncPodPreviewPane(pod) {
   renderPodPreviewOverlay();
 }
 
+function disposeOtherPodPreview(activePodId) {
+  if (!podPreview.podId || podPreview.podId === activePodId) return;
+  podPreview.seq += 1;
+  stopPodPreviewKeepalive();
+  closePodPreviewCdpWs();
+  clearPodPreviewCanvas();
+  podPreview.origin = "";
+  podPreview.cdpRemotePort = 0;
+  podPreview.cdpRemotePath = "/";
+  podPreview.cdpStoppedByServer = false;
+  podPreview.bookmarks = null;
+  podPreview.bookmarksOpen = false;
+  podPreview.bookmarksError = "";
+  renderPodPreviewBookmarks();
+  const frame = podPreviewFrame();
+  if (frame && frame.getAttribute("src") !== "about:blank") {
+    frame.src = "about:blank";
+  }
+  podPreview.podId = "";
+  podPreview.status = "idle";
+  podPreview.detail = "";
+  const host = podPreviewHost();
+  if (host && host.dataset) host.dataset.podId = "";
+}
+
+function isPodPreviewBotVisibleInChatTiles(botId) {
+  if (!botId || !state) return false;
+  if (botId === state.selectedBotId) return true;
+  if (state.tileCollapsed || typeof collectTileLeaves !== "function" || !state.tileRoot) return false;
+  return collectTileLeaves(state.tileRoot).some((l) => l && l.botId === botId);
+}
+
+// Replay a historical show_preview tool step on an explicit Pod by actively
+// navigating to (port, path) (`attachExisting: false`).
+function openPodPreviewStepTarget(pod, spec = {}) {
+  if (!pod || isPodLocked(pod)) return;
+  if (!podPreviewIframeAllowed() && !podPreviewCdpAllowed()) return;
+
+  const rawPort = Number(spec.port);
+  const hasPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535;
+  const cleanPath = spec.path ? normalizePodPreviewPath(spec.path) : "/";
+
+  const hasViewportFields =
+    Boolean(spec.preset) ||
+    Boolean(spec.viewport_mode) ||
+    Number(spec.width) > 0 ||
+    Number(spec.height) > 0 ||
+    (spec.zoom !== undefined && spec.zoom !== null && spec.zoom !== "");
+  if (hasViewportFields) {
+    applyPodPreviewViewportSpec(
+      {
+        preset: spec.preset,
+        viewportMode: spec.viewport_mode,
+        width: Number(spec.width) > 0 ? Number(spec.width) : undefined,
+        height: Number(spec.height) > 0 ? Number(spec.height) : undefined,
+        zoom: spec.zoom,
+      },
+      { skipCdpSend: true }
+    );
+  }
+
+  const nextMode = resolvePodPreviewMode(spec.mode || podPreview.mode || defaultPodPreviewMode());
+  podPreview.modeExplicit = true;
+  podPreview.mode = nextMode;
+
+  const portToOpen = hasPort ? rawPort : podPreview.port;
+  const pathToOpen = spec.path ? cleanPath : podPreview.path || "/";
+  if (portToOpen >= 1 && portToOpen <= 65535) {
+    storageSet("ratchet.podPreview." + pod.id, JSON.stringify({ port: portToOpen, path: pathToOpen }));
+  }
+
+  podPreview.suppressAutoLoad = true;
+  try {
+    if (typeof ensureWorkspaceToolOpen === "function") {
+      ensureWorkspaceToolOpen("preview");
+    } else if (typeof openWsTool === "function") {
+      openWsTool("preview");
+    }
+  } finally {
+    podPreview.suppressAutoLoad = false;
+  }
+
+  const host = podPreviewHost();
+  if (host) {
+    ensurePodPreviewDOM(host, pod);
+    setPodPreviewMode(nextMode, { skipNavigate: true });
+    if (portToOpen >= 1 && portToOpen <= 65535) {
+      void loadPodPreview(pod.id, portToOpen, pathToOpen, { attachExisting: false });
+    }
+  }
+}
+
+function handleShowPreviewEvent(ev) {
+  if (!ev) return;
+  if (typeof isDemoMode === "function" && isDemoMode()) return;
+  if (!podPreviewIframeAllowed() && !podPreviewCdpAllowed()) return;
+  if (typeof ssePodLocked === "function" && ssePodLocked(ev)) return;
+
+  const p = ev.payload || {};
+  const podId = ev.pod_id || p.pod_id || "";
+  const botId = ev.bot_id || p.bot_id || "";
+  if (!podId) return;
+
+  const targetPod = state && Array.isArray(state.pods) ? state.pods.find((x) => x.id === podId) : null;
+  if (targetPod && isPodLocked(targetPod)) return;
+
+  const selPod =
+    typeof selectedPod === "function"
+      ? selectedPod()
+      : state && state.selectedPodId && Array.isArray(state.pods)
+        ? state.pods.find((x) => x.id === state.selectedPodId) || null
+        : targetPod;
+
+  const rawPort = Number(p.port);
+  const hasPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535;
+  const cleanPath = p.path ? normalizePodPreviewPath(p.path) : "/";
+
+  const isSelectedPod = Boolean(selPod && selPod.id === podId);
+  const matchesVisibleBot =
+    !botId ||
+    !state ||
+    !state.selectedBotId ||
+    botId === state.selectedBotId ||
+    isPodPreviewBotVisibleInChatTiles(botId);
+
+  if (!isSelectedPod || !matchesVisibleBot) {
+    // Do not hijack the active Pod's Preview pane for background Pods/bots;
+    // quietly remember (port, path) for that Pod if valid.
+    if (hasPort) {
+      storageSet("ratchet.podPreview." + podId, JSON.stringify({ port: rawPort, path: cleanPath }));
+    }
+    return;
+  }
+
+  const hasExplicitDeviceViewport =
+    Boolean(p.preset) ||
+    Boolean(p.viewport_mode) ||
+    Number(p.width) > 0 ||
+    Number(p.height) > 0;
+  const hasZoomField = p.zoom !== undefined && p.zoom !== null && p.zoom !== "";
+  if (hasExplicitDeviceViewport || hasZoomField) {
+    applyPodPreviewViewportSpec(
+      {
+        preset: p.preset,
+        viewportMode: p.viewport_mode,
+        width: Number(p.width) > 0 ? Number(p.width) : undefined,
+        height: Number(p.height) > 0 ? Number(p.height) : undefined,
+        zoom: p.zoom,
+      },
+      { skipCdpSend: true }
+    );
+  }
+
+  const nextMode = resolvePodPreviewMode(p.mode || (podPreviewCdpAllowed() ? "cdp" : "iframe"));
+  podPreview.modeExplicit = true;
+  podPreview.mode = nextMode;
+
+  const portToOpen = hasPort ? rawPort : podPreview.port;
+  const pathToOpen = p.path ? cleanPath : podPreview.path || "/";
+  if (portToOpen >= 1 && portToOpen <= 65535) {
+    storageSet("ratchet.podPreview." + podId, JSON.stringify({ port: portToOpen, path: pathToOpen }));
+  }
+
+  podPreview.suppressAutoLoad = true;
+  try {
+    if (typeof ensureWorkspaceToolOpen === "function") {
+      ensureWorkspaceToolOpen("preview");
+    } else if (typeof openWsTool === "function") {
+      openWsTool("preview");
+    }
+  } finally {
+    podPreview.suppressAutoLoad = false;
+  }
+
+  const host = podPreviewHost();
+  if (host) {
+    ensurePodPreviewDOM(host, selPod);
+    setPodPreviewMode(nextMode, { skipNavigate: true });
+    if (portToOpen >= 1 && portToOpen <= 65535) {
+      void loadPodPreview(selPod.id, portToOpen, pathToOpen, {
+        attachExisting: nextMode === "cdp",
+        syncViewport: hasExplicitDeviceViewport,
+      });
+    } else if (nextMode === "cdp") {
+      connectPodPreviewCdp(selPod.id, 0, pathToOpen, {
+        attachExisting: true,
+        syncViewport: hasExplicitDeviceViewport,
+      });
+    }
+  }
+
+  if ((p.bookmark_id || p.bookmark_name) && (podPreview.bookmarksOpen || podPreview.bookmarks !== null)) {
+    void loadPodPreviewBookmarks();
+  }
+  if (p.screenshot_path) {
+    notifyPodPreviewScreenshotSaved(selPod.id, p.screenshot_path, Number(p.width) || 0, Number(p.height) || 0);
+  }
+}
+
 // The proxy's own error pages report their code to the framing app. Accept it
 // only from the current frame at the origin this app pointed it at; a page
 // served by the Pod has the same origin, so the worst it can do is fake one of
 // these states for its own preview.
 function onPodPreviewMessage(event) {
+  if (podPreview.mode !== "iframe") return;
   const frame = podPreviewFrame();
   if (!frame || event.source !== frame.contentWindow) return;
   if (!podPreview.origin || event.origin !== podPreview.origin) return;
@@ -24719,7 +26567,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "message_updated", "tool_error_resolved", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered"]) {
+  for (const name of ["message_created", "message_updated", "tool_error_resolved", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -24771,6 +26619,9 @@ function handleSSEEvent(data) {
       break;
     case "show_file":
       handleShowFileEvent(ev);
+      break;
+    case "show_preview":
+      handleShowPreviewEvent(ev);
       break;
     case "workspace_changed":
       handleWorkspaceChangedEvent(ev);
@@ -25511,9 +27362,47 @@ document.addEventListener("click", (e) => {
     case "pod-preview-reload":
       reloadPodPreview();
       break;
+    case "pod-preview-back":
+      podPreviewHistoryBack();
+      break;
+    case "pod-preview-forward":
+      podPreviewHistoryForward();
+      break;
     case "pod-preview-open-tab":
       void openPodPreviewTab();
       break;
+    case "pod-preview-screenshot":
+      void capturePodPreviewScreenshot();
+      break;
+    case "pod-preview-set-mode":
+      if (el.dataset.mode) setPodPreviewMode(el.dataset.mode);
+      break;
+    case "pod-preview-toggle-viewport-mode":
+      togglePodPreviewViewportMode();
+      break;
+    case "pod-preview-rotate":
+      rotatePodPreviewViewport();
+      break;
+    case "pod-preview-zoom-step":
+      stepPodPreviewZoom(Number(el.dataset.dir) || 0);
+      break;
+    case "pod-preview-open-step": {
+      if (!isAnyPodPreviewEnabled()) break;
+      const tileEl = typeof el.closest === "function" ? el.closest(".chat-tile") : null;
+      if (tileEl && tileEl.dataset && tileEl.dataset.tileId) focusTile(tileEl.dataset.tileId);
+      const pod = (tileEl && podForTileEl(tileEl)) || selectedPod();
+      if (!pod) break;
+      openPodPreviewStepTarget(pod, {
+        port: Number(el.dataset.port) || 0,
+        path: el.dataset.path || "/",
+        mode: el.dataset.mode || "",
+        preset: el.dataset.preset || "",
+        width: Number(el.dataset.width) || 0,
+        height: Number(el.dataset.height) || 0,
+        zoom: el.dataset.zoom || "",
+      });
+      break;
+    }
     case "pod-preview-toggle-bookmarks":
       togglePodPreviewBookmarks();
       break;
@@ -27397,6 +29286,7 @@ async function init() {
   renderAll();
   ensureStateReconciler();
   connectSSE();
+  void refreshApiConfig();
   try {
     updateMe(await api("/api/me"));
     renderHeader();
