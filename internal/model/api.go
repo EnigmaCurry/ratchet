@@ -34,6 +34,7 @@ type MeResponse struct {
 	ImageGenEnabled        bool    `json:"image_gen_enabled"`
 	ImageGenModel          string  `json:"image_gen_model,omitempty"`
 	AvatarShadersEnabled   bool    `json:"avatar_shaders_enabled"`
+	PreviewEnabled         bool    `json:"preview_enabled"` // Pod Preview is configured (RATCHET_PREVIEW_DOMAIN)
 }
 
 // AccountProfileResponse is returned by GET/PUT /api/account/profile.

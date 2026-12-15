@@ -999,6 +999,27 @@ func TestGetPodPreviewInfo(t *testing.T) {
 	if rr := e.main(http.MethodGet, "/api/pods/"+theirs.ID+"/preview", "", nil); rr.Code != http.StatusNotFound {
 		t.Fatalf("other user's pod status = %d, want 404", rr.Code)
 	}
+
+	// The app shows its Preview view only when /api/me says so.
+	if rr := e.main(http.MethodGet, "/api/me", "", nil); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"preview_enabled":true`) {
+		t.Fatalf("/api/me = %d %q, want preview_enabled true", rr.Code, rr.Body.String())
+	}
+}
+
+// Before it loads the frame, the app probes the preview origin with a no-cors
+// request that carries no cookie, to tell "cannot connect" (DNS, certificate)
+// from everything else. The probe must get an HTTP answer without a session,
+// must not reach the Pod, and must not be answered by the main app.
+func TestPreviewReachabilityProbeNeedsNoSession(t *testing.T) {
+	e := newPreviewEnv(t, "")
+	pod, key := e.pod("alpha", e.userID)
+	e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+
+	rr := e.do(http.MethodGet, previewHost(3000, key), "/__ratchet_preview/ping")
+	wantPreviewError(t, rr, http.StatusNotFound, "not_found")
+	if n := e.sb.totalDials(); n != 0 {
+		t.Fatalf("the probe dialled the Pod %d times", n)
+	}
 }
 
 func TestPreviewDisabledWithoutADomain(t *testing.T) {
@@ -1037,6 +1058,9 @@ func TestPreviewDisabledWithoutADomain(t *testing.T) {
 		if rr := serve(http.MethodPost, "", "/api/pods/"+pod.ID+path, `{"port":3000}`); rr.Code != http.StatusNotFound {
 			t.Fatalf("%s with Preview disabled: %d, want 404", path, rr.Code)
 		}
+	}
+	if rr := serve(http.MethodGet, "", "/api/me", ""); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"preview_enabled":false`) {
+		t.Fatalf("/api/me = %d %q, want preview_enabled false", rr.Code, rr.Body.String())
 	}
 	// With no preview domain, a preview-shaped hostname is just the main app.
 	rr := serve(http.MethodGet, "3000-aaaaaaaaaaaaaaaa.preview.test", "/healthz", "")

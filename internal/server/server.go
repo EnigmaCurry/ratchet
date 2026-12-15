@@ -396,6 +396,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		ImageGenEnabled:        imageGenEnabled,
 		ImageGenModel:          imageModel,
 		AvatarShadersEnabled:   s.deps.Cfg.AvatarShaders,
+		PreviewEnabled:         s.preview != nil,
 	}
 	if sttEnabled {
 		resp.STTModel = s.deps.Transcriber.Model()

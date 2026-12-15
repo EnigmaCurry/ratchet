@@ -1045,8 +1045,56 @@ body.ws-resizing { cursor: col-resize; user-select: none; }
   background: var(--bg-0);
 }
 .ws-terminal-host[hidden] { display: none; }
+.ws-pod-preview-host {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-0);
+}
+.ws-pod-preview-host[hidden] { display: none; }
+.pod-preview-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-2);
+}
+.pod-preview-bar input { padding: 3px 6px; font-size: 12px; font-family: var(--mono); }
+.pod-preview-port { display: flex; align-items: center; gap: 5px; flex: 0 0 auto; font-size: 11.5px; color: var(--text-dim); }
+.pod-preview-port input { width: 76px; }
+.pod-preview-path { flex: 1 1 auto; min-width: 0; }
+.pod-preview-body { position: relative; flex: 1 1 auto; min-height: 0; }
+.pod-preview-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  /* A page with no background of its own expects the browser's white. */
+  background: #fff;
+}
+.pod-preview-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  background: var(--bg-0);
+}
+.pod-preview-overlay[hidden] { display: none; }
+.pod-preview-note { max-width: 38ch; font-size: 12.5px; line-height: 1.5; color: var(--text-dim); overflow-wrap: anywhere; }
+.pod-preview-note code { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+.pod-preview-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+/* While the pane is being resized the frame would swallow the pointer. */
+body.ws-resizing .pod-preview-frame { pointer-events: none; }
 
 /* Terminal mode default width (only when the user hasn't set a custom split). */
+body:not(.ws-narrow) #workspace-pane.mode-pod-preview:not(.has-custom-split),
 body:not(.ws-narrow) #workspace-pane.mode-terminal:not(.has-custom-split) {
   flex: 0 0 clamp(420px, 34vw, 620px);
   width: clamp(420px, 34vw, 620px);
