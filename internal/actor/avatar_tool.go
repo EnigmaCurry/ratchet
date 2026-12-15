@@ -95,6 +95,14 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 		cfgMap["crtTheme"] = v
 	}
 
+	// oscilloscope_theme: the phosphor color theme of the "oscilloscope" head.
+	if v := strings.ToLower(strings.TrimSpace(strArg(args, "oscilloscope_theme"))); v != "" {
+		if !containsString(model.PhosphorThemes, v) {
+			return "", fmt.Errorf("oscilloscope_theme must be one of %v", model.PhosphorThemes)
+		}
+		cfgMap["scopeTheme"] = v
+	}
+
 	// Ratchet custom hex beam colors.
 	if ok, err := applyHexColorArg(args, cfgMap, "primary_color", "primary"); err != nil {
 		return "", err

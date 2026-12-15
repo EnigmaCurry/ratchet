@@ -1,7 +1,7 @@
 // Colour themes for the avatar heads that are a single phosphor colour on a
 // dark screen. Each head keeps its own choice in avatar_config under its own
-// key ("crtTheme" for the "crt" head), and maps the theme id to its own
-// palette.
+// key ("crtTheme" for the "crt" head, "scopeTheme" for the oscilloscope), and
+// maps the theme id to its own palette.
 
 export const PHOSPHOR_THEMES = [
   { id: "green", label: "Green phosphor" },
@@ -11,7 +11,7 @@ export const PHOSPHOR_THEMES = [
 ];
 
 // avatar_config key that holds each head's theme.
-export const PHOSPHOR_THEME_KEYS = { crt: "crtTheme" };
+export const PHOSPHOR_THEME_KEYS = { crt: "crtTheme", oscilloscope: "scopeTheme" };
 
 const ALIASES = {
   "amber-crt": "amber",

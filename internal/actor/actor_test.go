@@ -2179,6 +2179,19 @@ func TestConfigureAvatarTool(t *testing.T) {
 		t.Fatal("configure_avatar accepted an unknown crt_theme")
 	}
 
+	// The oscilloscope keeps its own theme, beside the crt one.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{
+		"avatar_head":        "oscilloscope",
+		"oscilloscope_theme": "purple",
+	}); err != nil {
+		t.Fatalf("configure_avatar oscilloscope: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if got.AvatarHead != model.AvatarHeadOscilloscope || cfg["scopeTheme"] != "purple" || cfg["crtTheme"] != "amber" {
+		t.Fatalf("oscilloscope head = %q, cfg = %v", got.AvatarHead, cfg)
+	}
+
 	// A bot_updated SSE event was broadcast for the bot.
 	sawBotUpdated := false
 loop:

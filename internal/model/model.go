@@ -151,8 +151,8 @@ var RatchetColorThemes = []string{
 }
 
 // PhosphorThemes enumerates the color themes of the avatar heads that are a
-// single phosphor color on a dark screen (the "crt" head). The first is the
-// default.
+// single phosphor color on a dark screen (the "crt" and "oscilloscope" heads).
+// The first is the default.
 var PhosphorThemes = []string{"green", "amber", "greyscale", "purple"}
 
 // RatchetHeadShapes enumerates the 3D head morph presets for the ratchet avatar.
