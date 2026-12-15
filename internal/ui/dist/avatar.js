@@ -41,6 +41,7 @@ import { MorseKeyer, emitMorsePaddle } from "./morse-paddle.js";
 import { emitOscilloscope } from "./oscilloscope.js";
 import { CrtHeadRenderer, drawCrtHead2D, CRT_RES, CRT_COMPACT_RES } from "./crt-head.js";
 import { NixieHeadRenderer, drawNixieHead2D, NIXIE_COMPACT_RES } from "./nixie-head.js";
+import { TraceHeadRenderer, drawTraceHead2D, TRACE_COMPACT_RES } from "./trace-head.js";
 import { emitEcho } from "./echo.js";
 import { PHOSPHOR_THEME_KEYS, phosphorThemesFor, phosphorThemeId } from "./phosphor-themes.js";
 
@@ -1680,6 +1681,7 @@ class Canvas2DRenderer {
     else if (hid === "echo") this.renderFlatBeams(state, emitEcho);
     else if (hid === "crt") drawCrtHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else if (hid === "nixie") drawNixieHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
+    else if (hid === "trace") drawTraceHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else this.renderRatchet(state);
   }
 
@@ -2216,6 +2218,7 @@ class CompositeAvatarRenderer {
     this.goldeneye = null;
     this.crt = null;
     this.nixie = null;
+    this.trace = null;
     this.fallback2d = null;
     this.lastKey = "";
     this.onBakeDone = null;
@@ -2254,6 +2257,7 @@ class CompositeAvatarRenderer {
     this.goldeneye = null;
     this.crt = null;
     this.nixie = null;
+    this.trace = null;
     this.fallback2d = null;
     if (gl) {
       try {
@@ -2293,14 +2297,20 @@ class CompositeAvatarRenderer {
         if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] nixie head init failed:", err);
         this.nixie = null;
       }
+      try {
+        this.trace = new TraceHeadRenderer(this.canvas, gl);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] trace head init failed:", err);
+        this.trace = null;
+      }
     }
-    if (!this.cyber && !this.ratchet && !this.goldeneye && !this.crt && !this.nixie) {
+    if (!this.cyber && !this.ratchet && !this.goldeneye && !this.crt && !this.nixie && !this.trace) {
       this.fallback2d = new Canvas2DRenderer(this.canvas);
     }
   }
 
   isWebGL() {
-    return !!(this.gl && (this.cyber || this.ratchet || this.goldeneye || this.crt || this.nixie));
+    return !!(this.gl && (this.cyber || this.ratchet || this.goldeneye || this.crt || this.nixie || this.trace));
   }
 
   render(state) {
@@ -2320,6 +2330,8 @@ class CompositeAvatarRenderer {
       if (this.crt) this.crt.render(state);
     } else if (headId === "nixie") {
       if (this.nixie) this.nixie.render(state);
+    } else if (headId === "trace") {
+      if (this.trace) this.trace.render(state);
     } else if (this.ratchet) {
       this.ratchet.render(state);
     }
@@ -2350,6 +2362,12 @@ class CompositeAvatarRenderer {
     } else if (headId === "nixie") {
       // Smooth, and sharp enough for the mouth's electrodes to read.
       const sz = compact ? NIXIE_COMPACT_RES : Math.min(640, Math.max(320, Math.round(300 * (window.devicePixelRatio || 1))));
+      this.canvas.width = sz;
+      this.canvas.height = sz;
+      this.canvas.classList.remove("is-pixelated");
+    } else if (headId === "trace") {
+      // Smooth, and sharp enough for the circuit traces to read.
+      const sz = compact ? TRACE_COMPACT_RES : Math.min(640, Math.max(320, Math.round(300 * (window.devicePixelRatio || 1))));
       this.canvas.width = sz;
       this.canvas.height = sz;
       this.canvas.classList.remove("is-pixelated");
@@ -2394,6 +2412,7 @@ const AVATAR_HEADS = [
   { id: "crt", label: "crt (robot with a CRT head)", hasOwnNameplate: false },
   { id: "echo", label: "echo (sliced hologram head)", hasOwnNameplate: false },
   { id: "nixie", label: "nixie (vacuum-tube robot head)", hasOwnNameplate: false },
+  { id: "trace", label: "trace (transparent circuitry head)", hasOwnNameplate: false },
 ];
 
 // Normalize any stored / legacy head id down to one of the catalog entries:
@@ -2404,6 +2423,7 @@ const AVATAR_HEADS = [
 //   "crt", "crt-head" -> "crt" (low-poly robot with a pixel face on a CRT head)
 //   "echo" -> "echo" (holographic head rebuilt from stacked scan slices)
 //   "nixie" -> "nixie" (hanging electromechanical head with vacuum-tube eyes)
+//   "trace" -> "trace" (transparent head with its circuitry on show)
 //   "" (unset), "default", "ratchet", or anything unknown -> "ratchet" (default)
 function normalizeAvatarHead(id) {
   const v = String(id || "").trim().toLowerCase();
@@ -2414,6 +2434,7 @@ function normalizeAvatarHead(id) {
   if (v === "crt" || v === "crt-head") return "crt";
   if (v === "echo") return "echo";
   if (v === "nixie") return "nixie";
+  if (v === "trace") return "trace";
   return "ratchet";
 }
 
@@ -2699,8 +2720,10 @@ function frame(now) {
   rafId = requestAnimationFrame(frame);
   // The Morse paddle keys 60 ms dits, and the oscilloscope trace and echo's
   // slices follow the voice directly, so they need full frame rate while talking.
-  const fastHead = currentHeadId === "paddle" || currentHeadId === "oscilloscope" || currentHeadId === "echo" || currentHeadId === "nixie";
-  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && fastHead) ? 16 : 48;
+  const fastHead = currentHeadId === "paddle" || currentHeadId === "oscilloscope" || currentHeadId === "echo" || currentHeadId === "nixie" || currentHeadId === "trace";
+  // Trace's signals race round its boards while it thinks, which needs it too.
+  const racing = currentHeadId === "trace" && busyMix > 0.05;
+  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && fastHead) || racing ? 16 : 48;
   if (now - last < minFrameMs) return;
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
@@ -3096,7 +3119,7 @@ function thumbState(headId, open, wide, round, avatarConfig = null) {
     R9,
     MHead,
     amber: [0.7, 0.54, 0.13],
-    yaw: norm === "goldeneye" ? 0.10 : norm === "crt" ? 0.24 : norm === "nixie" ? 0.2 : 0,
+    yaw: norm === "goldeneye" ? 0.10 : norm === "crt" ? 0.24 : norm === "nixie" ? 0.2 : norm === "trace" ? 0.16 : 0,
     pitch: 0,
     roll: 0,
     bobZ: 0,

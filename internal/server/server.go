@@ -1651,8 +1651,10 @@ func normalizeBotAvatarHead(raw string) (string, error) {
 		return model.AvatarHeadEcho, nil
 	case model.AvatarHeadNixie:
 		return model.AvatarHeadNixie, nil
+	case model.AvatarHeadTrace:
+		return model.AvatarHeadTrace, nil
 	default:
-		return "", fmt.Errorf("invalid avatar_head %q (must be %q, %q, %q, %q, %q, %q, %q, or %q)", raw, model.AvatarHeadRatchet, model.AvatarHeadCyber, model.AvatarHeadGoldeneye, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT, model.AvatarHeadEcho, model.AvatarHeadNixie)
+		return "", fmt.Errorf("invalid avatar_head %q (must be %q, %q, %q, %q, %q, %q, %q, %q, or %q)", raw, model.AvatarHeadRatchet, model.AvatarHeadCyber, model.AvatarHeadGoldeneye, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT, model.AvatarHeadEcho, model.AvatarHeadNixie, model.AvatarHeadTrace)
 	}
 }
 

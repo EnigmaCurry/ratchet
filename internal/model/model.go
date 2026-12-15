@@ -137,6 +137,7 @@ const (
 	AvatarHeadCRT          = "crt"
 	AvatarHeadEcho         = "echo"
 	AvatarHeadNixie        = "nixie"
+	AvatarHeadTrace        = "trace"
 )
 
 // RatchetColorThemes enumerates the canonical phosphor color themes for the

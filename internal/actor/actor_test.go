@@ -2224,6 +2224,15 @@ func TestConfigureAvatarTool(t *testing.T) {
 		t.Fatal("configure_avatar accepted an unknown nixie_theme")
 	}
 
+	// Trace is a head with no options of its own.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"avatar_head": "trace"}); err != nil {
+		t.Fatalf("configure_avatar trace: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	if got.AvatarHead != model.AvatarHeadTrace {
+		t.Fatalf("trace head = %q", got.AvatarHead)
+	}
+
 	// A bot_updated SSE event was broadcast for the bot.
 	sawBotUpdated := false
 loop:
