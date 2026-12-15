@@ -18326,6 +18326,14 @@ function clearSidebarReorderHighlights() {
   });
 }
 
+// Clears only the transient before/after insertion lines while the drag is
+// still in flight, leaving the dragged row's `is-dragging` ghost untouched.
+function clearSidebarDropIndicators() {
+  document.querySelectorAll("#sidebar-pods-slot .drop-before, #sidebar-pods-slot .drop-after").forEach((el) => {
+    el.classList.remove("drop-before", "drop-after");
+  });
+}
+
 function reorderIds(currentIds, dragId, beforeId, afterId) {
   const next = currentIds.filter((id) => id !== dragId);
   let insertAt = next.length;
@@ -18342,6 +18350,22 @@ function arraysEqual(a, b) {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
+}
+
+// Resolves the pod drop target under the cursor: the pod section plus whether
+// the pointer sits in the top (before) or bottom (after) half of that pod's
+// header row. Returns null for the dragged pod itself (or anything without a
+// header), so a self-drop never shows or commits a misleading indicator.
+function podDropTarget(e, dragPodId) {
+  const section = e.target && e.target.closest ? e.target.closest(".pod-section") : null;
+  if (!section) return null;
+  const row = section.querySelector(".pod-row[data-pod-drag-id]");
+  if (!row) return null;
+  const targetId = row.dataset.podDragId;
+  if (!targetId || targetId === dragPodId) return null;
+  const rect = row.getBoundingClientRect();
+  const before = e.clientY < rect.top + rect.height / 2;
+  return { section, before, targetId };
 }
 
 function wireSidebarReorder() {
@@ -18384,26 +18408,30 @@ function wireSidebarReorder() {
 
   slot.addEventListener("dragover", (e) => {
     if (!activeSidebarDrag) return;
-    let before = false;
-    let after = false;
     if (activeSidebarDrag.kind === "pod") {
-      const section = e.target && e.target.closest ? e.target.closest(".pod-section") : null;
-      if (section) {
-        const rect = section.getBoundingClientRect();
-        before = e.clientY < rect.top + rect.height / 2;
-        after = !before;
-        e.preventDefault();
-        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-        clearSidebarReorderHighlights();
-        const row = section.querySelector(".pod-row[data-pod-drag-id]");
-        if (row) row.classList.add(before ? "drop-before" : "drop-after");
+      const target = podDropTarget(e, activeSidebarDrag.podId);
+      if (target) {
+        const current = state.pods.map((p) => p.id);
+        const next = reorderIds(current, activeSidebarDrag.podId, target.before ? target.targetId : null, target.before ? null : target.targetId);
+        if (!arraysEqual(current, next)) {
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+          clearSidebarDropIndicators();
+          target.section.classList.add(target.before ? "drop-before" : "drop-after");
+          return;
+        }
       }
-    } else if (activeSidebarDrag.kind === "bot") {
+      // Dragged pod itself, an adjacent no-op slot, or no section under the
+      // cursor: show no indicator (and no drop affordance) to avoid a line that
+      // would not move anything.
+      clearSidebarDropIndicators();
+      return;
+    }
+    if (activeSidebarDrag.kind === "bot") {
       const targetRow = e.target && e.target.closest ? e.target.closest(".bot-row[data-bot-drag-id]") : null;
       if (targetRow && targetRow.dataset.botPodId === activeSidebarDrag.podId) {
         const rect = targetRow.getBoundingClientRect();
-        before = e.clientY < rect.top + rect.height / 2;
-        after = !before;
+        const before = e.clientY < rect.top + rect.height / 2;
         e.preventDefault();
         if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
         clearSidebarReorderHighlights();
@@ -18414,7 +18442,9 @@ function wireSidebarReorder() {
 
   slot.addEventListener("dragleave", (e) => {
     const related = e.relatedTarget;
-    if (!related || !slot.contains(related)) clearSidebarReorderHighlights();
+    // Clear only the insertion line when the cursor leaves the sidebar; the
+    // dragged row keeps its ghost until the drag actually ends (drop/dragend).
+    if (!related || !slot.contains(related)) clearSidebarDropIndicators();
   });
 
   slot.addEventListener("drop", async (e) => {
@@ -18422,17 +18452,12 @@ function wireSidebarReorder() {
     if (!drag) return;
     let beforeId = null;
     let afterId = null;
-    let targetSection = null;
     let targetRow = null;
     if (drag.kind === "pod") {
-      targetSection = e.target && e.target.closest ? e.target.closest(".pod-section") : null;
-      if (targetSection) {
-        const rect = targetSection.getBoundingClientRect();
-        const before = e.clientY < rect.top + rect.height / 2;
-        const row = targetSection.querySelector(".pod-row[data-pod-drag-id]");
-        const targetId = row ? row.dataset.podDragId : null;
-        if (before) beforeId = targetId;
-        else afterId = targetId;
+      const target = podDropTarget(e, drag.podId);
+      if (target) {
+        if (target.before) beforeId = target.targetId;
+        else afterId = target.targetId;
       }
     } else if (drag.kind === "bot") {
       targetRow = e.target && e.target.closest ? e.target.closest(".bot-row[data-bot-drag-id]") : null;
