@@ -1220,6 +1220,7 @@ func TestToolShowFile(t *testing.T) {
 
 	env.sandbox.mu.Lock()
 	env.sandbox.writtenFiles["/workspace/src/main.go"] = "package main\n"
+	env.sandbox.writtenFiles["/workspace/docs/guide.md"] = "# Guide\n\n## Getting Started\nHello\n"
 	env.sandbox.mu.Unlock()
 
 	ch, unsub := env.hub.Subscribe()
@@ -1245,13 +1246,83 @@ func TestToolShowFile(t *testing.T) {
 	}
 
 	// Existing file resolved relative to the bot's DefaultCwd, with `line`.
-	if _, err := env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "main.go", "line": 42}); err != nil {
+	res, err := env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "main.go", "line": 42})
+	if err != nil {
 		t.Fatalf("show_file: %v", err)
+	}
+	if !strings.Contains(res, "/workspace/src/main.go") || !strings.Contains(res, "line 42") {
+		t.Fatalf("unexpected confirmation message for line: %q", res)
 	}
 	if p := findShowFile(drainEvents(t, ch)); p == nil {
 		t.Fatal("expected show_file SSE event")
-	} else if p.PodID != pod.ID || p.BotID != bot.ID || p.Path != "/workspace/src/main.go" || p.StartLine != 42 || p.EndLine != 42 {
+	} else if p.PodID != pod.ID || p.BotID != bot.ID || p.Path != "/workspace/src/main.go" || p.Line != 42 || p.StartLine != 42 || p.EndLine != 42 || p.Anchor != "" {
 		t.Fatalf("unexpected show_file payload: %+v", p)
+	}
+
+	// `line: 0` is ignored cleanly (treated as no line target).
+	res, err = env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "main.go", "line": 0})
+	if err != nil {
+		t.Fatalf("show_file line=0: %v", err)
+	}
+	if strings.Contains(res, "line ") {
+		t.Fatalf("expected no line target in confirmation for line=0, got %q", res)
+	}
+	if p := findShowFile(drainEvents(t, ch)); p == nil {
+		t.Fatal("expected show_file SSE event for line=0")
+	} else if p.Line != 0 || p.StartLine != 0 || p.EndLine != 0 {
+		t.Fatalf("unexpected line=0 payload: %+v", p)
+	}
+
+	// Markdown `anchor` without leading `#`.
+	res, err = env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "/workspace/docs/guide.md", "anchor": "getting-started"})
+	if err != nil {
+		t.Fatalf("show_file anchor: %v", err)
+	}
+	if !strings.Contains(res, "/workspace/docs/guide.md") || !strings.Contains(res, "#getting-started") {
+		t.Fatalf("unexpected confirmation message for anchor: %q", res)
+	}
+	if p := findShowFile(drainEvents(t, ch)); p == nil {
+		t.Fatal("expected show_file SSE event for anchor")
+	} else if p.Path != "/workspace/docs/guide.md" || p.Anchor != "getting-started" || p.Line != 0 || p.StartLine != 0 {
+		t.Fatalf("unexpected anchor payload: %+v", p)
+	}
+
+	// Markdown `anchor` WITH leading `#` (stripped in payload).
+	res, err = env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "/workspace/docs/guide.md", "anchor": "#Getting Started"})
+	if err != nil {
+		t.Fatalf("show_file #anchor: %v", err)
+	}
+	if !strings.Contains(res, "#Getting Started") {
+		t.Fatalf("unexpected confirmation message for #anchor: %q", res)
+	}
+	if p := findShowFile(drainEvents(t, ch)); p == nil {
+		t.Fatal("expected show_file SSE event for #anchor")
+	} else if p.Anchor != "Getting Started" {
+		t.Fatalf("expected leading '#' stripped from anchor, got %+v", p)
+	}
+
+	// Both `anchor` and `line` provided together.
+	res, err = env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "/workspace/docs/guide.md", "anchor": "#getting-started", "line": float64(3)})
+	if err != nil {
+		t.Fatalf("show_file anchor+line: %v", err)
+	}
+	if !strings.Contains(res, "#getting-started") || !strings.Contains(res, "line 3") {
+		t.Fatalf("expected confirmation to mention both anchor and line, got %q", res)
+	}
+	if p := findShowFile(drainEvents(t, ch)); p == nil {
+		t.Fatal("expected show_file SSE event for anchor+line")
+	} else if p.Anchor != "getting-started" || p.Line != 3 || p.StartLine != 3 || p.EndLine != 3 {
+		t.Fatalf("unexpected anchor+line payload: %+v", p)
+	}
+
+	// Invalid `line` values (negative, fractional, non-numeric) are rejected cleanly with no SSE event.
+	for _, badLine := range []any{-1, float64(-5), 2.5, "not-a-line", true} {
+		if _, err := env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "main.go", "line": badLine}); err == nil {
+			t.Fatalf("expected error for invalid line=%v (%T)", badLine, badLine)
+		}
+		if containsEventType(drainEvents(t, ch), "show_file") {
+			t.Fatalf("no show_file SSE event expected for invalid line=%v", badLine)
+		}
 	}
 
 	// Absolute path with start_line/end_line.
@@ -1262,6 +1333,71 @@ func TestToolShowFile(t *testing.T) {
 		t.Fatal("expected show_file SSE event for range")
 	} else if p.StartLine != 10 || p.EndLine != 20 || p.Path != "/workspace/src/main.go" {
 		t.Fatalf("unexpected range payload: %+v", p)
+	}
+
+	// `#fragment` embedded directly in `path` falls back to splitting path + anchor/line.
+	res, err = env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "/workspace/docs/guide.md#getting-started"})
+	if err != nil {
+		t.Fatalf("show_file path#section: %v", err)
+	}
+	if !strings.Contains(res, "/workspace/docs/guide.md") || !strings.Contains(res, "#getting-started") {
+		t.Fatalf("unexpected confirmation for path#section: %q", res)
+	}
+	if p := findShowFile(drainEvents(t, ch)); p == nil {
+		t.Fatal("expected show_file SSE event for path#section")
+	} else if p.Path != "/workspace/docs/guide.md" || p.Anchor != "getting-started" || p.Line != 0 || p.StartLine != 0 {
+		t.Fatalf("unexpected path#section payload: %+v", p)
+	}
+
+	res, err = env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "main.go#L42"})
+	if err != nil {
+		t.Fatalf("show_file path#L42: %v", err)
+	}
+	if p := findShowFile(drainEvents(t, ch)); p == nil {
+		t.Fatal("expected show_file SSE event for path#L42")
+	} else if p.Path != "/workspace/src/main.go" || p.Line != 42 || p.StartLine != 42 || p.EndLine != 42 || p.Anchor != "" {
+		t.Fatalf("unexpected path#L42 payload: %+v", p)
+	}
+
+	// Literal filename containing `#` wins when the literal file exists on disk.
+	env.sandbox.mu.Lock()
+	env.sandbox.writtenFiles["/workspace/docs/issue#13.md"] = "# Issue 13\n"
+	env.sandbox.mu.Unlock()
+	if _, err := env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "/workspace/docs/issue#13.md"}); err != nil {
+		t.Fatalf("show_file literal # filename: %v", err)
+	}
+	if p := findShowFile(drainEvents(t, ch)); p == nil {
+		t.Fatal("expected show_file SSE event for literal # filename")
+	} else if p.Path != "/workspace/docs/issue#13.md" || p.Anchor != "" {
+		t.Fatalf("expected literal # filename to stay intact without splitting anchor, got %+v", p)
+	}
+
+	// Directory targets (`is_dir == true`) zero out Anchor, Line, StartLine, EndLine.
+	res, err = env.engine.dispatchTool(tc, "show_file", map[string]any{
+		"path":       "/workspace/docs",
+		"anchor":     "#getting-started",
+		"line":       12,
+		"start_line": 10,
+		"end_line":   20,
+	})
+	if err != nil {
+		t.Fatalf("show_file directory: %v", err)
+	}
+	if !strings.Contains(res, "Displayed directory /workspace/docs") {
+		t.Fatalf("unexpected directory confirmation: %q", res)
+	}
+	if p := findShowFile(drainEvents(t, ch)); p == nil {
+		t.Fatal("expected show_file SSE event for directory")
+	} else if !p.IsDir || p.Path != "/workspace/docs" || p.Anchor != "" || p.Line != 0 || p.StartLine != 0 || p.EndLine != 0 {
+		t.Fatalf("expected directory payload to zero out anchor/line targets, got %+v", p)
+	}
+
+	// `#fragment` split must still reject a pathPart that escapes `/workspace`.
+	if _, err := env.engine.dispatchTool(tc, "show_file", map[string]any{"path": "/workspace/../outside#../../workspace/docs/missing.md"}); err == nil || !strings.Contains(err.Error(), "inside /workspace") {
+		t.Fatalf("expected /workspace boundary error for crafted #fragment path, got %v", err)
+	}
+	if containsEventType(drainEvents(t, ch), "show_file") {
+		t.Fatal("no show_file event expected for out-of-workspace #fragment path")
 	}
 }
 

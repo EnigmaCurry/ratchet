@@ -1383,6 +1383,12 @@ func (f *fakeSandbox) ReadWorkspaceFile(ctx context.Context, pod model.Pod, path
 		if m, mok := f.memoryFiles[path]; mok {
 			v = m
 		} else {
+			dirPrefix := strings.TrimRight(path, "/") + "/"
+			for k := range f.writtenFiles {
+				if strings.HasPrefix(k, dirPrefix) {
+					return model.WorkspaceFilePreview{Path: path, IsDir: true}, nil
+				}
+			}
 			return model.WorkspaceFilePreview{}, fmt.Errorf("sandbox: file %s not found", path)
 		}
 	}

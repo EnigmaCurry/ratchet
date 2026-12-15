@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -89,9 +91,10 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"target":      strProp("Exact text to find and replace."),
 			"replacement": strProp("Replacement text."),
 		}, "path", "target", "replacement")),
-		toolDef("show_file", "Show a /workspace file (or directory) directly to the user in the UI File Viewer, optionally scrolled to and highlighting a line or line range.", objSchema(map[string]any{
+		toolDef("show_file", "Show a /workspace file (or directory) directly to the user in the UI File Viewer, optionally scrolled to and highlighting a Markdown section heading or a line / line range.", objSchema(map[string]any{
 			"path":       strProp("Path inside /workspace (e.g. /workspace/docs/report.md or /workspace/src/main.go)."),
-			"line":       intProp("1-based line number to scroll to and highlight (optional)."),
+			"anchor":     strProp("Markdown heading slug or heading text to scroll to (optional; leading '#' is stripped)."),
+			"line":       intProp("1-based line number to scroll to and highlight for code/text files (optional)."),
 			"start_line": intProp("1-based first line to highlight (optional; overrides line)."),
 			"end_line":   intProp("1-based last line to highlight, inclusive (optional; defaults to start_line)."),
 		}, "path")),
@@ -786,44 +789,143 @@ func (e *Engine) toolEditFile(tc toolCtx, args map[string]any) (string, error) {
 	return "Edit applied.", nil
 }
 
+// parseShowFileFragment interprets a trailing `#fragment` stripped from a
+// show_file path: `#L42` -> (anchor="", line=42, start=0, end=0),
+// `#L10-L20` / `#L10-20` -> (anchor="", line=0, start=10, end=20),
+// and `#section-slug` -> (anchor="section-slug", line=0, start=0, end=0).
+func parseShowFileFragment(rawFrag string) (fragAnchor string, fragLine, fragStart, fragEnd int) {
+	frag := strings.TrimSpace(rawFrag)
+	if frag == "" {
+		return "", 0, 0, 0
+	}
+	if unescaped, err := url.PathUnescape(frag); err == nil {
+		frag = unescaped
+	}
+	frag = strings.TrimSpace(strings.TrimLeft(frag, "#"))
+	if frag == "" {
+		return "", 0, 0, 0
+	}
+	if len(frag) >= 2 && (frag[0] == 'L' || frag[0] == 'l') {
+		rest := frag[1:]
+		if dash := strings.IndexByte(rest, '-'); dash > 0 {
+			left := rest[:dash]
+			right := strings.TrimPrefix(strings.TrimPrefix(rest[dash+1:], "L"), "l")
+			n1, err1 := strconv.Atoi(left)
+			n2, err2 := strconv.Atoi(right)
+			if err1 == nil && err2 == nil && n1 >= 1 && n2 >= 1 {
+				if n2 < n1 {
+					n2 = n1
+				}
+				return "", 0, n1, n2
+			}
+		} else if n1, err1 := strconv.Atoi(rest); err1 == nil && n1 >= 1 {
+			return "", n1, 0, 0
+		}
+	}
+	return frag, 0, 0, 0
+}
+
 func (e *Engine) toolShowFile(tc *toolCtx, args map[string]any) (string, error) {
 	rawPath := strings.TrimSpace(strArg(args, "path"))
 	if rawPath == "" {
 		return "", fmt.Errorf("path is required")
 	}
-	if !strings.HasPrefix(rawPath, "/") {
-		base := tc.bot.DefaultCwd
-		if base == "" {
-			base = "/workspace"
-		}
-		rawPath = filepath.Join(base, rawPath)
+	base := tc.bot.DefaultCwd
+	if base == "" {
+		base = "/workspace"
 	}
-	cleanPath := filepath.Clean(rawPath)
+	resolvedPath := rawPath
+	if !strings.HasPrefix(resolvedPath, "/") {
+		resolvedPath = filepath.Join(base, resolvedPath)
+	}
+	cleanPath := filepath.Clean(resolvedPath)
 	if cleanPath != "/workspace" && !strings.HasPrefix(cleanPath, "/workspace/") {
 		return "", fmt.Errorf("path must be inside /workspace")
 	}
 
+	if rawAnchorVal, ok := args["anchor"]; ok && rawAnchorVal != nil {
+		if _, isStr := rawAnchorVal.(string); !isStr {
+			return "", fmt.Errorf("anchor must be a string")
+		}
+	}
+	anchor := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(strArg(args, "anchor")), "#"))
+
+	line, err := optionalLineArg(args, "line")
+	if err != nil {
+		return "", err
+	}
+	startLine, err := optionalLineArg(args, "start_line")
+	if err != nil {
+		return "", err
+	}
+	endLine, err := optionalLineArg(args, "end_line")
+	if err != nil {
+		return "", err
+	}
+
 	preview := model.WorkspaceFilePreview{Path: cleanPath, IsDir: cleanPath == "/workspace"}
 	if cleanPath != "/workspace" {
-		var err error
 		preview, err = e.deps.Sandbox.ReadWorkspaceFile(tc.ctx, tc.pod, cleanPath, 64)
 		if err != nil {
-			return "", err
+			if idx := strings.Index(resolvedPath, "#"); idx >= 0 {
+				pathPart := strings.TrimSpace(resolvedPath[:idx])
+				fragPart := resolvedPath[idx+1:]
+				if pathPart != "" {
+					if !strings.HasPrefix(pathPart, "/") {
+						pathPart = filepath.Join(base, pathPart)
+					}
+					candidateClean := filepath.Clean(pathPart)
+					if candidateClean != "/workspace" && !strings.HasPrefix(candidateClean, "/workspace/") {
+						return "", fmt.Errorf("path must be inside /workspace")
+					}
+					var retryPreview model.WorkspaceFilePreview
+					var retryErr error
+					if candidateClean == "/workspace" {
+						retryPreview = model.WorkspaceFilePreview{Path: "/workspace", IsDir: true}
+					} else {
+						retryPreview, retryErr = e.deps.Sandbox.ReadWorkspaceFile(tc.ctx, tc.pod, candidateClean, 64)
+					}
+					if retryErr == nil {
+						cleanPath = candidateClean
+						preview = retryPreview
+						err = nil
+						fragAnchor, fragLine, fragStart, fragEnd := parseShowFileFragment(fragPart)
+						if fragAnchor != "" && anchor == "" {
+							anchor = fragAnchor
+						}
+						if fragLine > 0 && line == 0 && startLine == 0 {
+							line = fragLine
+						}
+						if fragStart > 0 && startLine == 0 && line == 0 {
+							startLine = fragStart
+							if endLine == 0 {
+								endLine = fragEnd
+							}
+						}
+					}
+				}
+			}
+			if err != nil {
+				return "", err
+			}
 		}
 	}
 
-	startLine := intArg(args, "start_line", 0)
-	if startLine <= 0 {
-		startLine = intArg(args, "line", 0)
+	if startLine == 0 {
+		startLine = line
 	}
-	if startLine < 0 {
-		startLine = 0
-	}
-	endLine := intArg(args, "end_line", 0)
 	if startLine > 0 && endLine < startLine {
 		endLine = startLine
 	}
 	if startLine == 0 {
+		endLine = 0
+	}
+
+	isDir := preview.IsDir || cleanPath == "/workspace"
+	if isDir {
+		anchor = ""
+		line = 0
+		startLine = 0
 		endLine = 0
 	}
 
@@ -835,20 +937,30 @@ func (e *Engine) toolShowFile(tc *toolCtx, args map[string]any) (string, error) 
 			PodID:     tc.pod.ID,
 			BotID:     tc.bot.ID,
 			Path:      cleanPath,
-			IsDir:     preview.IsDir || cleanPath == "/workspace",
+			IsDir:     isDir,
+			Anchor:    anchor,
+			Line:      line,
 			StartLine: startLine,
 			EndLine:   endLine,
 		},
 	})
 
-	if preview.IsDir || cleanPath == "/workspace" {
+	if isDir {
 		return fmt.Sprintf("Displayed directory %s in the user's File Browser.", cleanPath), nil
+	}
+	var targetParts []string
+	if anchor != "" {
+		targetParts = append(targetParts, fmt.Sprintf("section #%s", anchor))
 	}
 	if startLine > 0 {
 		if endLine > startLine {
-			return fmt.Sprintf("Displayed %s (lines %d-%d) in the user's File Viewer.", cleanPath, startLine, endLine), nil
+			targetParts = append(targetParts, fmt.Sprintf("lines %d-%d", startLine, endLine))
+		} else {
+			targetParts = append(targetParts, fmt.Sprintf("line %d", startLine))
 		}
-		return fmt.Sprintf("Displayed %s (line %d) in the user's File Viewer.", cleanPath, startLine), nil
+	}
+	if len(targetParts) > 0 {
+		return fmt.Sprintf("Displayed %s (%s) in the user's File Viewer.", cleanPath, strings.Join(targetParts, ", ")), nil
 	}
 	return fmt.Sprintf("Displayed %s in the user's File Viewer.", cleanPath), nil
 }
@@ -1656,6 +1768,37 @@ func strArg(args map[string]any, key string) string {
 		}
 	}
 	return ""
+}
+
+func optionalLineArg(args map[string]any, key string) (int, error) {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return 0, nil
+	}
+	var n int64
+	switch val := v.(type) {
+	case int:
+		n = int64(val)
+	case int64:
+		n = val
+	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) || val != math.Trunc(val) {
+			return 0, fmt.Errorf("%s must be an integer", key)
+		}
+		n = int64(val)
+	case json.Number:
+		i, err := val.Int64()
+		if err != nil {
+			return 0, fmt.Errorf("%s must be an integer", key)
+		}
+		n = i
+	default:
+		return 0, fmt.Errorf("%s must be an integer", key)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("%s must be >= 1 (got %d)", key, n)
+	}
+	return int(n), nil
 }
 
 func intArg(args map[string]any, key string, def int) int {
