@@ -2160,6 +2160,25 @@ func TestConfigureAvatarTool(t *testing.T) {
 		t.Fatalf("texture = %v", cfg["texture"])
 	}
 
+	// Switch to the crt head with a color theme; unknown themes are rejected.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{
+		"avatar_head": "crt",
+		"crt_theme":   "amber",
+	}); err != nil {
+		t.Fatalf("configure_avatar crt: %v", err)
+	}
+	got, _ = env.store.GetBot(ctx, "bot-1")
+	if got.AvatarHead != model.AvatarHeadCRT {
+		t.Fatalf("avatar_head = %q, want crt", got.AvatarHead)
+	}
+	_ = json.Unmarshal([]byte(got.AvatarConfig), &cfg)
+	if cfg["crtTheme"] != "amber" {
+		t.Fatalf("crtTheme = %v", cfg["crtTheme"])
+	}
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"crt_theme": "plaid"}); err == nil {
+		t.Fatal("configure_avatar accepted an unknown crt_theme")
+	}
+
 	// A bot_updated SSE event was broadcast for the bot.
 	sawBotUpdated := false
 loop:

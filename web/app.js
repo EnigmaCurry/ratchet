@@ -1,4 +1,4 @@
-import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
+import { avatarTV, getStaticAvatarDataURL, resolveBotChannel, normalizeAvatarHead, AVATAR_HEADS, GOLDENEYE_PRESETS, GOLDENEYE_SHAPES, RATCHET_THEMES, PHOSPHOR_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemeId, RATCHET_HEAD_SHAPES, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES, RATCHET_CHEST_ICONS, pickRandomRatchetTheme, normalizeRatchetConfig, resolveRatchetPalette, compileSvgToBeams } from "/avatar.js";
 import { paintGoldeneyeTemplate, paintGoldeneyeTorsoTemplate, GOLDENEYE_TORSO_PRESETS, GOLDENEYE_TORSO_STYLES } from "/goldeneye.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -9905,6 +9905,15 @@ async function togglePodSkill(podId, cb) {
 const GOLDENEYE_CONFIG_KEYS = ["preset", "shape", "eyeColor", "texture", "torsoPreset", "torsoStyle", "torsoTexture", "retro"];
 const RATCHET_CONFIG_KEYS = ["ratchetTheme", "ratchetColors", "headShape", "torsoShape", "ratchetMorph", "chestStyle", "chestIcon", "chestSvg", "title"];
 
+// Writes the colour theme picked in the bot form into `cfg`, for the heads
+// whose only option is a phosphor colour theme.
+function applyPhosphorThemeFromForm(cfg, form, head) {
+  const key = PHOSPHOR_THEME_KEYS[head];
+  const sel = form && form.querySelector("#bot-phosphor-theme");
+  if (key && sel) cfg[key] = sel.value;
+  return cfg;
+}
+
 function parseAvatarConfigObject(raw) {
   if (raw && typeof raw === "string") {
     try {
@@ -9970,8 +9979,10 @@ function syncBotModalAvatarPreview() {
   const head = normalizeAvatarHead(headSel.value);
   const gePanel = form.querySelector("#bot-goldeneye-panel");
   const ratPanel = form.querySelector("#bot-ratchet-panel");
+  const phosphorPanel = form.querySelector("#bot-phosphor-panel");
   if (gePanel) gePanel.hidden = head !== "goldeneye";
   if (ratPanel) ratPanel.hidden = head !== "ratchet";
+  if (phosphorPanel) phosphorPanel.hidden = !PHOSPHOR_THEME_KEYS[head];
   state.previewAvatarHead = head;
   const botId = form.dataset.botId || "";
   const existing = botId ? findBot(botId) : null;
@@ -9984,6 +9995,8 @@ function syncBotModalAvatarPreview() {
     for (const k of RATCHET_CONFIG_KEYS) delete baseCfg[k];
     Object.assign(baseCfg, buildRatchetConfigFromForm(form));
     state.previewAvatarConfig = JSON.stringify(baseCfg);
+  } else if (PHOSPHOR_THEME_KEYS[head]) {
+    state.previewAvatarConfig = JSON.stringify(applyPhosphorThemeFromForm(baseCfg, form, head));
   } else {
     state.previewAvatarConfig = "";
   }
@@ -10414,6 +10427,12 @@ function openBotModal(existing, podId, opts = {}) {
       </div>
     </div>`;
 
+  const phosphorTheme = phosphorThemeId(b.avatar_config || "", avatarHead);
+  const phosphorPanel = `
+    <div id="bot-phosphor-panel" class="vault-pod-box" style="margin:6px 0 12px" ${PHOSPHOR_THEME_KEYS[avatarHead] ? "" : "hidden"}>
+      ${field("Color theme", `<select name="phosphor_theme" id="bot-phosphor-theme">${PHOSPHOR_THEMES.map((t) => `<option value="${escAttr(t.id)}" ${t.id === phosphorTheme ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select>`)}
+    </div>`;
+
   const pod = state.pods.find((p) => p.id === podId) || null;
   const podLocked = Boolean(pod && isPodLocked(pod));
   const botSt = !isNew ? botStateOf(b).state || "sleeping" : "sleeping";
@@ -10446,6 +10465,7 @@ function openBotModal(existing, podId, opts = {}) {
         </div>
         ${goldeneyePanel}
         ${ratchetPanel}
+        ${phosphorPanel}
         <div class="field">
           <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:5px">
             <label style="margin-bottom:0">Built-in Ratchet system prompt (read-only)</label>
@@ -10576,11 +10596,14 @@ function openBotModal(existing, podId, opts = {}) {
       const avatarSel = root.querySelector("#bot-avatar-head-select");
       const gePanel = root.querySelector("#bot-goldeneye-panel");
       const ratPanel = root.querySelector("#bot-ratchet-panel");
+      const phosphorPanel = root.querySelector("#bot-phosphor-panel");
+      const phosphorSel = root.querySelector("#bot-phosphor-theme");
       const syncModalAvatarPreview = () => {
         if (!avatarSel) return;
         const head = normalizeAvatarHead(avatarSel.value);
         if (gePanel) gePanel.hidden = head !== "goldeneye";
         if (ratPanel) ratPanel.hidden = head !== "ratchet";
+        if (phosphorPanel) phosphorPanel.hidden = !PHOSPHOR_THEME_KEYS[head];
         state.previewAvatarHead = head;
         const baseCfg = parseAvatarConfigObject(existing ? existing.avatar_config : "");
         if (head === "goldeneye" && form) {
@@ -10591,14 +10614,25 @@ function openBotModal(existing, podId, opts = {}) {
           for (const k of RATCHET_CONFIG_KEYS) delete baseCfg[k];
           Object.assign(baseCfg, buildRatchetConfigFromForm(form));
           state.previewAvatarConfig = JSON.stringify(baseCfg);
+        } else if (PHOSPHOR_THEME_KEYS[head] && form) {
+          state.previewAvatarConfig = JSON.stringify(applyPhosphorThemeFromForm(baseCfg, form, head));
         } else {
           state.previewAvatarConfig = "";
         }
         syncAvatarTVMeta();
       };
       if (avatarSel) {
-        avatarSel.addEventListener("change", syncModalAvatarPreview);
+        // A bot keeps a separate theme for each phosphor head, so the picker
+        // follows the head that is selected.
+        avatarSel.addEventListener("change", () => {
+          const head = normalizeAvatarHead(avatarSel.value);
+          if (phosphorSel && PHOSPHOR_THEME_KEYS[head]) {
+            phosphorSel.value = phosphorThemeId(existing ? existing.avatar_config : "", head);
+          }
+          syncModalAvatarPreview();
+        });
       }
+      if (phosphorSel) phosphorSel.addEventListener("change", syncModalAvatarPreview);
       const gePresetSel = root.querySelector("#bot-ge-preset");
       if (gePresetSel) {
         gePresetSel.addEventListener("change", () => {
@@ -13550,6 +13584,8 @@ function collectBot(form) {
     for (const k of RATCHET_CONFIG_KEYS) delete baseCfg[k];
     Object.assign(baseCfg, buildRatchetConfigFromForm(form));
     avatarConfig = JSON.stringify(baseCfg);
+  } else if (PHOSPHOR_THEME_KEYS[head]) {
+    avatarConfig = JSON.stringify(applyPhosphorThemeFromForm(baseCfg, form, head));
   } else if (existing) {
     avatarConfig = existing.avatar_config || "";
   }

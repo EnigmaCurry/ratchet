@@ -39,6 +39,8 @@ import {
 } from "./ratchet-custom.js";
 import { MorseKeyer, emitMorsePaddle } from "./morse-paddle.js";
 import { emitOscilloscope } from "./oscilloscope.js";
+import { CrtHeadRenderer, drawCrtHead2D, CRT_RES, CRT_COMPACT_RES } from "./crt-head.js";
+import { PHOSPHOR_THEMES, PHOSPHOR_THEME_KEYS, phosphorThemeId } from "./phosphor-themes.js";
 
 // ---------------------------------------------------------------------------
 // Tiny vector / matrix math (three.js is intentionally not imported)
@@ -1673,6 +1675,7 @@ class Canvas2DRenderer {
     else if (hid === "goldeneye") this.renderGoldeneye(state);
     else if (hid === "paddle") this.renderFlatBeams(state, emitMorsePaddle);
     else if (hid === "oscilloscope") this.renderFlatBeams(state, emitOscilloscope);
+    else if (hid === "crt") drawCrtHead2D(c, this.canvas.width || RES, this.canvas.height || RES, state);
     else this.renderRatchet(state);
   }
 
@@ -2206,6 +2209,7 @@ class CompositeAvatarRenderer {
     this.cyber = null;
     this.ratchet = null;
     this.goldeneye = null;
+    this.crt = null;
     this.fallback2d = null;
     this.lastKey = "";
     this.onBakeDone = null;
@@ -2242,6 +2246,7 @@ class CompositeAvatarRenderer {
     this.cyber = null;
     this.ratchet = null;
     this.goldeneye = null;
+    this.crt = null;
     this.fallback2d = null;
     if (gl) {
       try {
@@ -2269,14 +2274,20 @@ class CompositeAvatarRenderer {
         if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] goldeneye head init failed:", err);
         this.goldeneye = null;
       }
+      try {
+        this.crt = new CrtHeadRenderer(this.canvas, gl);
+      } catch (err) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[avatarTV] crt head init failed:", err);
+        this.crt = null;
+      }
     }
-    if (!this.cyber && !this.ratchet && !this.goldeneye) {
+    if (!this.cyber && !this.ratchet && !this.goldeneye && !this.crt) {
       this.fallback2d = new Canvas2DRenderer(this.canvas);
     }
   }
 
   isWebGL() {
-    return !!(this.gl && (this.cyber || this.ratchet || this.goldeneye));
+    return !!(this.gl && (this.cyber || this.ratchet || this.goldeneye || this.crt));
   }
 
   render(state) {
@@ -2292,6 +2303,8 @@ class CompositeAvatarRenderer {
       if (this.cyber) this.cyber.render(state);
     } else if (headId === "goldeneye") {
       if (this.goldeneye) this.goldeneye.renderAvatarState(state);
+    } else if (headId === "crt") {
+      if (this.crt) this.crt.render(state);
     } else if (this.ratchet) {
       this.ratchet.render(state);
     }
@@ -2313,6 +2326,12 @@ class CompositeAvatarRenderer {
       this.canvas.width = sz;
       this.canvas.height = sz;
       this.canvas.classList.remove("is-pixelated");
+    } else if (headId === "crt") {
+      // Low-resolution pixel art on the full TV; smooth when shrunk to a badge.
+      const sz = compact ? CRT_COMPACT_RES : CRT_RES;
+      this.canvas.width = sz;
+      this.canvas.height = sz;
+      this.canvas.classList.toggle("is-pixelated", !compact);
     } else {
       const sz = compact ? 128 : Math.min(720, Math.max(320, Math.round(280 * (window.devicePixelRatio || 1))));
       this.canvas.width = sz;
@@ -2351,6 +2370,7 @@ const AVATAR_HEADS = [
   { id: "goldeneye", label: "goldeneye (3D low-poly)", hasOwnNameplate: false },
   { id: "paddle", label: "paddle (Morse iambic key)", hasOwnNameplate: false },
   { id: "oscilloscope", label: "oscilloscope (Lissajous trace)", hasOwnNameplate: false },
+  { id: "crt", label: "crt (robot with a CRT head)", hasOwnNameplate: false },
 ];
 
 // Normalize any stored / legacy head id down to one of the catalog entries:
@@ -2358,6 +2378,7 @@ const AVATAR_HEADS = [
 //   "cyber", "wirehead-facet", "wirehead-smooth" -> "cyber"
 //   "paddle" -> "paddle" (vector Morse iambic paddle)
 //   "oscilloscope" -> "oscilloscope" (vector X-Y scope, voice as a Lissajous trace)
+//   "crt", "crt-head" -> "crt" (low-poly robot with a pixel face on a CRT head)
 //   "" (unset), "default", "ratchet", or anything unknown -> "ratchet" (default)
 function normalizeAvatarHead(id) {
   const v = String(id || "").trim().toLowerCase();
@@ -2365,6 +2386,7 @@ function normalizeAvatarHead(id) {
   if (v === "cyber" || v === "wirehead-facet" || v === "wirehead-smooth") return "cyber";
   if (v === "paddle") return "paddle";
   if (v === "oscilloscope") return "oscilloscope";
+  if (v === "crt" || v === "crt-head") return "crt";
   return "ratchet";
 }
 
@@ -2851,6 +2873,7 @@ function frame(now) {
       keyDah: paddleKeyer.dah,
       talk: S.talk,
       busy: busyMix,
+      hover: tvHoverMix,
     });
   } catch {
     /* a transient GL error must never break the UI loop */
@@ -2914,6 +2937,7 @@ function paintCurrentState() {
       keyDah: paddleKeyer.dah,
       talk: S.talk,
       busy: busyMix,
+      hover: tvHoverMix,
     });
   } catch {
     /* ignore transient GL error */
@@ -2955,20 +2979,31 @@ function ensureThumbSource() {
   });
 }
 
+// The part of a bot's avatar_config that changes how its head is drawn, as a
+// string: the whole config for the heavily customisable heads, only the colour
+// theme for the phosphor heads (so bots that share a look share one cached
+// render), and nothing for the rest.
+function avatarLookConfig(headId, avatarConfig) {
+  const norm = normalizeAvatarHead(headId);
+  if (norm === "goldeneye" || norm === "ratchet") {
+    if (typeof avatarConfig === "string") return avatarConfig;
+    return avatarConfig && typeof avatarConfig === "object" ? JSON.stringify(avatarConfig) : "";
+  }
+  const key = PHOSPHOR_THEME_KEYS[norm];
+  if (key) {
+    const theme = phosphorThemeId(avatarConfig, norm);
+    return theme === "green" ? "" : JSON.stringify({ [key]: theme });
+  }
+  return "";
+}
+
 // Render and cache a static PNG data URL of any bot's avatar head (ratchet,
 // cyber, or goldeneye + avatarConfig) using the shared offscreen synthesizer
 // so inline chat cards show a zero-CPU static avatar image.
 function getStaticAvatarDataURL(headId, avatarConfig = null) {
   if (typeof document === "undefined") return "";
   const norm = normalizeAvatarHead(headId);
-  const cfgStr =
-    norm === "goldeneye" || norm === "ratchet"
-      ? typeof avatarConfig === "string"
-        ? avatarConfig
-        : avatarConfig && typeof avatarConfig === "object"
-          ? JSON.stringify(avatarConfig)
-          : ""
-      : "";
+  const cfgStr = avatarLookConfig(norm, avatarConfig);
   const bakedKey = norm === "cyber" ? (getRig("cyber").baked ? "1" : "0") : "1";
   const cacheKey = norm + "\u0000" + cfgStr + "\u0000" + bakedKey;
   if (staticAvatarCache.has(cacheKey)) {
@@ -3034,7 +3069,7 @@ function thumbState(headId, open, wide, round, avatarConfig = null) {
     R9,
     MHead,
     amber: [0.7, 0.54, 0.13],
-    yaw: norm === "goldeneye" ? 0.10 : 0,
+    yaw: norm === "goldeneye" ? 0.10 : norm === "crt" ? 0.24 : 0,
     pitch: 0,
     roll: 0,
     bobZ: 0,
@@ -3045,7 +3080,7 @@ function thumbState(headId, open, wide, round, avatarConfig = null) {
 
 function thumbCacheKeyForCanvas(cv) {
   const hid = normalizeAvatarHead(cv.dataset.headId);
-  const cfg = hid === "goldeneye" || hid === "ratchet" ? (cv.dataset.avatarConfig || "") : "";
+  const cfg = avatarLookConfig(hid, cv.dataset.avatarConfig || "");
   return hid + "\u0000" + cfg;
 }
 
@@ -3067,7 +3102,7 @@ function paintThumbnails() {
       speakingCanvas = cv;
     } else {
       const hid = normalizeAvatarHead(cv.dataset.headId);
-      const cfg = hid === "goldeneye" || hid === "ratchet" ? (cv.dataset.avatarConfig || "") : "";
+      const cfg = avatarLookConfig(hid, cv.dataset.avatarConfig || "");
       const key = hid + "\u0000" + cfg;
       let grp = calmGroups.get(key);
       if (!grp) {
@@ -3089,7 +3124,7 @@ function paintThumbnails() {
   // The speaking bot gets a live mouth.
   if (speakingCanvas) {
     const hid = normalizeAvatarHead(speakingCanvas.dataset.headId);
-    const cfg = hid === "goldeneye" || hid === "ratchet" ? (speakingCanvas.dataset.avatarConfig || "") : null;
+    const cfg = avatarLookConfig(hid, speakingCanvas.dataset.avatarConfig || "") || null;
     const st = thumbState(hid, S.open, S.wide, S.round, cfg);
     st.keyDit = paddleKeyer.dit;
     st.keyDah = paddleKeyer.dah;
@@ -3666,6 +3701,9 @@ export {
   GOLDENEYE_PRESETS,
   GOLDENEYE_SHAPES,
   RATCHET_THEMES,
+  PHOSPHOR_THEMES,
+  PHOSPHOR_THEME_KEYS,
+  phosphorThemeId,
   RATCHET_HEAD_SHAPES,
   RATCHET_TORSO_SHAPES,
   RATCHET_CHEST_STYLES,

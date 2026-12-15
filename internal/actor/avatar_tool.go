@@ -64,10 +64,10 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 	explicitHead := avatarHeadArg != ""
 	if explicitHead {
 		switch avatarHeadArg {
-		case model.AvatarHeadRatchet, model.AvatarHeadGoldeneye, model.AvatarHeadCyber, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope:
+		case model.AvatarHeadRatchet, model.AvatarHeadGoldeneye, model.AvatarHeadCyber, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT:
 			fresh.AvatarHead = avatarHeadArg
 		default:
-			return "", fmt.Errorf("avatar_head must be 'ratchet', 'goldeneye', 'cyber', 'paddle', or 'oscilloscope'")
+			return "", fmt.Errorf("avatar_head must be 'ratchet', 'goldeneye', 'cyber', 'paddle', 'oscilloscope', or 'crt'")
 		}
 	}
 
@@ -85,6 +85,14 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 		} else {
 			return "", fmt.Errorf("ratchet_theme must be one of %v or 'random'", model.RatchetColorThemes)
 		}
+	}
+
+	// crt_theme: the phosphor color theme of the "crt" head.
+	if v := strings.ToLower(strings.TrimSpace(strArg(args, "crt_theme"))); v != "" {
+		if !containsString(model.PhosphorThemes, v) {
+			return "", fmt.Errorf("crt_theme must be one of %v", model.PhosphorThemes)
+		}
+		cfgMap["crtTheme"] = v
 	}
 
 	// Ratchet custom hex beam colors.
@@ -409,6 +417,7 @@ func avatarSummary(bot model.Bot) (string, error) {
 		"avatar_head":       bot.AvatarHead,
 		"avatar_config":     cfg,
 		"ratchet_themes":    model.RatchetColorThemes,
+		"phosphor_themes":   model.PhosphorThemes,
 		"head_shapes":       model.RatchetHeadShapes,
 		"torso_shapes":      model.RatchetTorsoShapes,
 		"chest_styles":      model.RatchetChestStyles,
