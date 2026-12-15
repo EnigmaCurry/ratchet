@@ -2354,6 +2354,47 @@ button.turn-live-status:hover {
 }
 .composer textarea:focus { border-color: var(--accent-soft); box-shadow: 0 0 0 3px rgba(79, 156, 249, 0.14); }
 
+.composer-input-wrap { position: relative; flex: 1 1 auto; min-width: 0; }
+.composer .composer-input-wrap textarea { display: block; width: 100%; }
+
+/* Whitelisted slash-command autocomplete popup */
+.slash-autocomplete {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 60;
+  min-width: min(260px, calc(100vw - 24px));
+  max-width: min(360px, calc(100vw - 24px));
+  max-height: 240px;
+  overflow-y: auto;
+  background: var(--bg-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 5px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+.slash-autocomplete[hidden] { display: none; }
+.slash-cmd-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.slash-cmd-item:hover { background: var(--bg-3); }
+.slash-cmd-item.active { background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--accent-soft); }
+.slash-cmd-item .sc-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.slash-cmd-item .sc-cmd { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--accent); }
+.slash-cmd-item .sc-usage { font-family: var(--mono); font-size: 11px; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slash-cmd-item .sc-desc { font-size: 11px; color: var(--text-dim); line-height: 1.35; }
+
 /* Voice input */
 .voice-btn {
   padding: 5px 11px;

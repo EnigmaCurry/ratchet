@@ -6299,7 +6299,10 @@ function renderComposer(bot) {
             <button type="button" class="composer-menu-item" data-action="open-file-picker"><span class="mi-icon">📎</span><span>Add File</span></button>
           </div>
         </div>
-        <textarea id="composer-input" rows="1" enterkeyhint="send" placeholder="Message ${esc(botLabel(bot))}…"></textarea>
+        <div class="composer-input-wrap">
+          <textarea id="composer-input" rows="1" enterkeyhint="send" placeholder="Message ${esc(botLabel(bot))}…"></textarea>
+          <div class="slash-autocomplete" id="slash-autocomplete" role="listbox" aria-label="Slash commands" hidden></div>
+        </div>
         <div class="composer-menu-wrap">
           <button type="button" class="btn composer-icon-btn composer-settings-btn ${settingsActive ? "has-active" : ""}" id="composer-settings-btn" data-action="toggle-input-settings" aria-label="Input settings" title="Input settings" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4h4M10 4h4M2 8h1M11 8h3M2 12h7M13 12h1"/><circle cx="8" cy="4" r="1.7"/><circle cx="10" cy="8" r="1.7"/><circle cx="11" cy="12" r="1.7"/></svg></button>
           <div class="composer-popover right" id="composer-settings-menu" hidden>${renderComposerSettingsMenu(bot)}</div>
@@ -6370,6 +6373,7 @@ function mountComposer(bot) {
   }
   slot.hidden = false;
   slot.innerHTML = renderComposer(bot);
+  hideSlashAutocomplete();
   const ta = $("#composer-input");
   if (ta) {
     ta.value = state.composerDrafts.get(bot.id) || "";
@@ -6395,6 +6399,7 @@ function wireComposer(bot) {
   const sendBtn = $("#send-btn");
   if (ta) {
     ta.addEventListener("keydown", (e) => {
+      if (handleSlashAutocompleteKeydown(e, ta, bot.id)) return;
       if (e.key === "Escape" && voice.state !== "recording") {
         e.preventDefault();
         e.stopPropagation();
@@ -6402,26 +6407,41 @@ function wireComposer(bot) {
         ta.blur();
         return;
       }
-      if (e.key === "Enter" && !e.shiftKey) {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         submitComposer();
       }
     });
-    ta.addEventListener("input", () => {
+    ta.addEventListener("input", (e) => {
       autosize(ta);
       state.composerDrafts.set(bot.id, ta.value);
       persistComposerDrafts();
+      if (!(e && e.isComposing)) updateSlashAutocomplete(ta);
     });
+    ta.addEventListener("compositionend", () => updateSlashAutocomplete(ta));
     ta.addEventListener("focus", () => {
       closeComposerMenus();
       syncComposerMobileState();
       requestAnimationFrame(() => autosize(ta));
+      updateSlashAutocomplete(ta);
     });
     ta.addEventListener("blur", () => {
+      hideSlashAutocomplete();
       syncComposerMobileState();
       requestAnimationFrame(() => autosize(ta));
     });
     ta.addEventListener("paste", (e) => handleComposerPaste(e, bot));
+  }
+  const slashPop = $("#slash-autocomplete");
+  if (slashPop) {
+    slashPop.addEventListener("pointerdown", (e) => {
+      const item = e.target.closest("[data-slash-name]");
+      if (!item) return;
+      // Keep the composer focused so a tap on an item does not blur (and hide)
+      // the popup before the selection can be applied.
+      e.preventDefault();
+      completeSlashCommand(item.dataset.slashName, ta, bot.id);
+    });
   }
   if (sendBtn) sendBtn.addEventListener("click", submitComposer);
   if (fileInput)
@@ -6637,6 +6657,244 @@ function interviewKickoff(topic) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// 6a. Whitelisted slash-command registry, parser, and composer autocomplete
+// ---------------------------------------------------------------------------
+// A "slash command" is matched ONLY when the trimmed composer text begins with
+// "/" followed by an exact whitelisted command name and then either end-of-
+// string or whitespace. Anything else starting with "/" (`/workspace/foo`,
+// `/etc/hosts`, `/unknown`, `/taskfoo`, …) is an ordinary chat message and is
+// passed straight through to the bot unchanged.
+
+const SLASH_COMMANDS = [
+  {
+    name: "task",
+    usage: "/task <description>",
+    description: "Create a task from a prompt (bare /task opens the New Task form)",
+    run: runTaskCommand,
+  },
+  {
+    name: "interview",
+    usage: "/interview <topic>",
+    description: "Ask the bot to interview you before implementing",
+    run: runInterviewCommand,
+  },
+];
+
+const SLASH_CMD_RE = /^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i;
+
+// Parse a composer value into a whitelisted slash command, or null when it is
+// not a command (including arbitrary "/…" text that must pass through as chat).
+function parseSlashCommand(text) {
+  const raw = String(text ?? "");
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const m = trimmed.match(SLASH_CMD_RE);
+  if (!m) return null;
+  const name = (m[1] || "").toLowerCase();
+  const cmd = SLASH_COMMANDS.find((c) => c.name === name);
+  if (!cmd) return null;
+  return { cmd, name, args: (m[2] || "").trim(), raw, trimmed };
+}
+
+// Commands whose names share `prefix`, for the composer autocomplete popup.
+// Only a single leading slash token (no whitespace yet) is ever considered.
+function slashCommandCandidates(value) {
+  const v = String(value ?? "");
+  if (!v.startsWith("/") || /\s/.test(v)) return [];
+  const prefix = v.slice(1).toLowerCase();
+  return SLASH_COMMANDS.filter((c) => c.name.startsWith(prefix));
+}
+
+let slashTaskCreating = false;
+
+async function runTaskCommand(args, ctx) {
+  const { bot, pod, ta, rawText } = ctx;
+  const current = bot || selectedBot();
+  const parent = current && isTaskBot(current) ? findParentBot(current.id) : current;
+
+  if (!parent) {
+    toast("Select a bot to create a task", "warn");
+    return { handled: true };
+  }
+  if (parent.archived) {
+    toast("Parent bot is archived — restore it in Pod Settings → Bots first", "error");
+    return { handled: true };
+  }
+  if (pod && isPodLocked(pod)) {
+    // submitComposer already opens the unlock modal for a locked Pod; keep this
+    // guard so we never fire a guaranteed 423.
+    openUnlockPodModal(pod.id, () => submitComposer());
+    return { handled: true };
+  }
+  // Never let a `/task` silently drop (and orphan) attachments queued for the
+  // current thread. Ask the user to clear them or attach them in the new task.
+  if (getAttachments(bot.id).length > 0) {
+    toast("Remove pending attachments before running /task, or attach them inside the task thread.", "warn");
+    return { handled: true };
+  }
+
+  const clearComposer = () => {
+    ta.value = "";
+    state.composerDrafts.delete(bot.id);
+    persistComposerDrafts();
+    autosize(ta);
+    hideSlashAutocomplete();
+  };
+
+  // Bare "/task" opens the New Task form, same as the sidebar New Task action.
+  if (!args) {
+    clearComposer();
+    openNewTaskModal(parent);
+    return { handled: true };
+  }
+
+  if (slashTaskCreating) {
+    toast("Task creation already in progress…", "warn");
+    return { handled: true };
+  }
+
+  clearComposer();
+  slashTaskCreating = true;
+  try {
+    const task = await createTaskForBot(parent.id, { description: args, prompt: args });
+    toast("Task created", "ok");
+    if (task && task.id) selectBot(task.id);
+  } catch (e) {
+    toast(e.message, "error");
+    if (ta.value === "") {
+      ta.value = rawText;
+      state.composerDrafts.set(bot.id, rawText);
+      persistComposerDrafts();
+      autosize(ta);
+    }
+  } finally {
+    slashTaskCreating = false;
+  }
+  return { handled: true };
+}
+
+async function runInterviewCommand(args, ctx) {
+  // Preserve the existing /interview behavior: rewrite the message into the
+  // interview kickoff prompt and let the normal send path post it.
+  const raw = String((ctx && ctx.rawText) ?? "").trim();
+  return { text: interviewKickoff(args || raw) };
+}
+
+// --- Composer slash-command autocomplete popup ------------------------------
+
+const slashAC = { open: false, items: [], active: 0 };
+
+function renderSlashAutocomplete(items, active) {
+  return items
+    .map(
+      (c, i) => `
+      <button type="button" class="slash-cmd-item ${i === active ? "active" : ""}" role="option" aria-selected="${i === active ? "true" : "false"}" data-slash-name="${escAttr(c.name)}">
+        <span class="sc-line"><span class="sc-cmd">/${esc(c.name)}</span><span class="sc-usage">${esc(c.usage || "")}</span></span>
+        <span class="sc-desc">${esc(c.description || "")}</span>
+      </button>`
+    )
+    .join("");
+}
+
+function updateSlashAutocomplete(ta) {
+  const pop = $("#slash-autocomplete");
+  if (!pop) return;
+  const items = slashCommandCandidates(ta.value);
+  if (!items.length) {
+    hideSlashAutocomplete();
+    return;
+  }
+  if (slashAC.active >= items.length) slashAC.active = 0;
+  slashAC.open = true;
+  slashAC.items = items;
+  pop.innerHTML = renderSlashAutocomplete(items, slashAC.active);
+  pop.hidden = false;
+}
+
+function hideSlashAutocomplete() {
+  slashAC.open = false;
+  slashAC.items = [];
+  slashAC.active = 0;
+  const pop = $("#slash-autocomplete");
+  if (pop) {
+    pop.hidden = true;
+    pop.innerHTML = "";
+  }
+}
+
+function moveSlashSelection(delta) {
+  if (!slashAC.open || !slashAC.items.length) return;
+  const n = slashAC.items.length;
+  slashAC.active = (slashAC.active + delta + n) % n;
+  const pop = $("#slash-autocomplete");
+  if (pop) {
+    pop.innerHTML = renderSlashAutocomplete(slashAC.items, slashAC.active);
+    const activeEl = pop.querySelector(".slash-cmd-item.active");
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }
+}
+
+function completeSlashCommand(name, ta, botId) {
+  if (!name) return;
+  ta.value = "/" + name + " ";
+  hideSlashAutocomplete();
+  state.composerDrafts.set(botId, ta.value);
+  persistComposerDrafts();
+  autosize(ta);
+  ta.focus();
+  try {
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+  } catch {
+    /* some input types do not support selection */
+  }
+}
+
+function handleSlashAutocompleteKeydown(e, ta, botId) {
+  if (e.isComposing) return false;
+  if (!slashAC.open) return false;
+  const items = slashCommandCandidates(ta.value);
+  if (!items.length) {
+    hideSlashAutocomplete();
+    return false;
+  }
+  switch (e.key) {
+    case "ArrowDown":
+      e.preventDefault();
+      moveSlashSelection(1);
+      return true;
+    case "ArrowUp":
+      e.preventDefault();
+      moveSlashSelection(-1);
+      return true;
+    case "Tab": {
+      e.preventDefault();
+      completeSlashCommand((items[slashAC.active] || items[0]).name, ta, botId);
+      return true;
+    }
+    case "Enter": {
+      if (e.shiftKey) return false;
+      e.preventDefault();
+      const parsed = parseSlashCommand(ta.value);
+      if (parsed && parsed.args === "") {
+        // Exact "/task" or "/interview" -> execute directly.
+        submitComposer();
+      } else {
+        completeSlashCommand((items[slashAC.active] || items[0]).name, ta, botId);
+      }
+      return true;
+    }
+    case "Escape":
+      e.preventDefault();
+      hideSlashAutocomplete();
+      return true;
+    default:
+      return false;
+  }
+}
+
 function startInterview() {
   const bot = selectedBot();
   if (!bot) return;
@@ -6690,9 +6948,11 @@ async function submitComposer() {
   }
 
   let text = rawText;
-  if (text.trim().startsWith("/interview")) {
-    const topic = text.trim().slice("/interview".length).trim();
-    text = interviewKickoff(topic || text.trim());
+  const slash = parseSlashCommand(rawText);
+  if (slash && typeof slash.cmd.run === "function") {
+    const res = await slash.cmd.run(slash.args, { bot, pod, ta, rawText });
+    if (!res || res.handled) return;
+    if (res.text != null) text = res.text;
   }
 
   const imageAtts = atts.filter((a) => !a || a.kind !== "file");
@@ -6715,6 +6975,7 @@ async function submitComposer() {
   const content = blocks.join("\n\n");
 
   ta.value = "";
+  hideSlashAutocomplete();
   autosize(ta);
   state.composerDrafts.delete(bot.id);
   persistComposerDrafts();
