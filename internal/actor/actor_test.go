@@ -2208,6 +2208,14 @@ func TestConfigureAvatarTool(t *testing.T) {
 		t.Fatal("configure_avatar accepted an echo-only theme for crt_theme")
 	}
 
+	// Nixie has no options of its own.
+	if _, err = env.engine.toolConfigureAvatar(tc, map[string]any{"avatar_head": "nixie"}); err != nil {
+		t.Fatalf("configure_avatar nixie: %v", err)
+	}
+	if got, _ = env.store.GetBot(ctx, "bot-1"); got.AvatarHead != model.AvatarHeadNixie {
+		t.Fatalf("nixie head = %q", got.AvatarHead)
+	}
+
 	// A bot_updated SSE event was broadcast for the bot.
 	sawBotUpdated := false
 loop:

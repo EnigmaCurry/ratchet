@@ -64,10 +64,10 @@ func (e *Engine) toolConfigureAvatar(tc *toolCtx, args map[string]any) (string, 
 	explicitHead := avatarHeadArg != ""
 	if explicitHead {
 		switch avatarHeadArg {
-		case model.AvatarHeadRatchet, model.AvatarHeadGoldeneye, model.AvatarHeadCyber, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT, model.AvatarHeadEcho:
+		case model.AvatarHeadRatchet, model.AvatarHeadGoldeneye, model.AvatarHeadCyber, model.AvatarHeadPaddle, model.AvatarHeadOscilloscope, model.AvatarHeadCRT, model.AvatarHeadEcho, model.AvatarHeadNixie:
 			fresh.AvatarHead = avatarHeadArg
 		default:
-			return "", fmt.Errorf("avatar_head must be 'ratchet', 'goldeneye', 'cyber', 'paddle', 'oscilloscope', 'crt', or 'echo'")
+			return "", fmt.Errorf("avatar_head must be 'ratchet', 'goldeneye', 'cyber', 'paddle', 'oscilloscope', 'crt', 'echo', or 'nixie'")
 		}
 	}
 
