@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -438,23 +439,58 @@ type ToolCallFunction struct {
 
 // Message is one entry in a bot's lifelong conversation timeline.
 type Message struct {
-	Seq              int64      `json:"seq"`
-	BotID            string     `json:"bot_id"`
-	PodID            string     `json:"pod_id"`
-	Role             string     `json:"role"` // system, user, assistant, tool
-	EventType        string     `json:"event_type"`
-	Sender           string     `json:"sender"`
-	SenderPodID      string     `json:"sender_pod_id,omitempty"`
-	SenderPodSlug    string     `json:"sender_pod_slug,omitempty"`
-	ChainID          string     `json:"chain_id"`
-	HopCount         int        `json:"hop_count"`
-	Content          string     `json:"content"`
-	ReasoningContent string     `json:"reasoning_content,omitempty"`
-	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID       string     `json:"tool_call_id,omitempty"`
-	BlobID           string     `json:"blob_id,omitempty"`
-	TokenEstimate    int        `json:"token_estimate"`
-	CreatedAt        time.Time  `json:"created_at"`
+	Seq                 int64      `json:"seq"`
+	BotID               string     `json:"bot_id"`
+	PodID               string     `json:"pod_id"`
+	Role                string     `json:"role"` // system, user, assistant, tool
+	EventType           string     `json:"event_type"`
+	Sender              string     `json:"sender"`
+	SenderPodID         string     `json:"sender_pod_id,omitempty"`
+	SenderPodSlug       string     `json:"sender_pod_slug,omitempty"`
+	ChainID             string     `json:"chain_id"`
+	HopCount            int        `json:"hop_count"`
+	Content             string     `json:"content"`
+	ReasoningContent    string     `json:"reasoning_content,omitempty"`
+	ToolCalls           []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID          string     `json:"tool_call_id,omitempty"`
+	ToolErrorResolved   bool       `json:"tool_error_resolved,omitempty"`
+	ToolErrorResolution string     `json:"tool_error_resolution,omitempty"`
+	BlobID              string     `json:"blob_id,omitempty"`
+	TokenEstimate       int        `json:"token_estimate"`
+	CreatedAt           time.Time  `json:"created_at"`
+}
+
+// IsToolResultError reports whether a persisted tool-result content string
+// represents a tool failure ("error: ..." or a non-zero "exit_code: <N>").
+func IsToolResultError(content string) bool {
+	if strings.HasPrefix(content, "error: ") {
+		return true
+	}
+	if strings.HasPrefix(content, "exit_code:") {
+		rest := strings.TrimPrefix(content, "exit_code:")
+		if idx := strings.IndexAny(rest, "\r\n"); idx >= 0 {
+			rest = rest[:idx]
+		}
+		if code, err := strconv.Atoi(strings.TrimSpace(rest)); err == nil && code != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// FormatToolResultForPrompt appends a compact [tool_call_id: <id>] tag to an
+// unresolved failed tool result when building LLM ChatMessages (without
+// altering the persisted SQLite Message.Content) so models whose chat templates
+// omit wire tool_call_id metadata still see the exact ID for resolve_tool_error.
+func FormatToolResultForPrompt(content, toolCallID string, resolved bool) string {
+	id := strings.TrimSpace(toolCallID)
+	if resolved || id == "" || !IsToolResultError(content) {
+		return content
+	}
+	if strings.HasSuffix(content, "\n") {
+		return content + "[tool_call_id: " + id + "]"
+	}
+	return content + "\n[tool_call_id: " + id + "]"
 }
 
 // Checkpoint stores a structured compaction summary covering messages <= CoveredThroughSeq.
@@ -802,12 +838,14 @@ type WorkspaceFileViewResponse struct {
 }
 
 // ShowFilePayload is the SSE payload emitted by the agent show_file tool so the
-// Web UI opens the File Viewer (or File Browser) scrolled to a line range.
+// Web UI opens the File Viewer (or File Browser) scrolled to a section or line range.
 type ShowFilePayload struct {
 	PodID     string `json:"pod_id"`
 	BotID     string `json:"bot_id"`
 	Path      string `json:"path"`
 	IsDir     bool   `json:"is_dir,omitempty"`
+	Anchor    string `json:"anchor,omitempty"`
+	Line      int    `json:"line,omitempty"`
 	StartLine int    `json:"start_line,omitempty"`
 	EndLine   int    `json:"end_line,omitempty"`
 }
@@ -991,7 +1029,7 @@ type FetchResult struct {
 // UserID and AdminOnly control server-side tenant filtering and are never
 // serialized into the SSE JSON frame.
 type SSEEvent struct {
-	Type      string `json:"type"` // message_created, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, workspace_changed, tts_speak, pods_reordered, bots_reordered
+	Type      string `json:"type"` // message_created, message_updated, token_delta, reasoning_delta, bot_state, pod_vm_status, checkpoint_created, bot_updated, show_file, workspace_changed, tts_speak, pods_reordered, bots_reordered
 	PodID     string `json:"pod_id,omitempty"`
 	BotID     string `json:"bot_id,omitempty"`
 	Payload   any    `json:"payload"`
@@ -1096,6 +1134,7 @@ type Store interface {
 
 	// Messages & FTS5
 	AppendMessage(ctx context.Context, msg Message) (Message, error)
+	MarkToolErrorResolved(ctx context.Context, botID, toolCallID, resolution string) (Message, error)
 	ListMessages(ctx context.Context, botID string, beforeSeq int64, limit int) ([]Message, error)
 	ListMessagesAfterSeq(ctx context.Context, botID string, afterSeq int64) ([]Message, error)
 	ListMessagesRange(ctx context.Context, botID string, startSeq int64, limit int) ([]Message, error)

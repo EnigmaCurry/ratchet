@@ -93,6 +93,21 @@ const MIN_SIDE_BY_SIDE_SHELL_PX = 1100;
 // side-by-side with the tree rail; below it the viewer shows alone with a tree
 // toggle, so Chat is never squashed.
 const WIDE_WORKSPACE_SHELL_PX = 1460;
+// Simultaneous Files + Terminal split thresholds:
+// - Horizontal split (stacked: Files on top, Terminal on bottom) fits whenever
+//   Chat + Workspace sit side-by-side (>= 1100px shell) AND the viewport is
+//   tall enough (>= 560px) for both panes to show comfortable rows.
+// - Vertical split (side-by-side: Chat + Files + Terminal across 3 columns)
+//   requires wider horizontal room (>= 1360px shell) and >= 340px height.
+const MIN_SPLIT_HORIZONTAL_SHELL_PX = 1100;
+const MIN_SPLIT_HORIZONTAL_HEIGHT_PX = 560;
+const MIN_SPLIT_VERTICAL_SHELL_PX = 1360;
+const MIN_SPLIT_VERTICAL_HEIGHT_PX = 340;
+const WS_SPLIT_RESIZER_PX = 6;
+const WS_SPLIT_MIN_PANE_HEIGHT_PX = 140;
+const WS_SPLIT_MIN_FILES_WIDTH_PX = 240;
+const WS_SPLIT_MIN_TERM_WIDTH_PX = 280;
+const WS_FILES_SIDE_BY_SIDE_MIN_PX = 540;
 // File tree rail sizing when side-by-side with the preview column: initial
 // width is treated as the minimum, and widening the tree always preserves at
 // least a reachable sliver of the preview pane on the right.
@@ -100,6 +115,7 @@ const WS_TREE_MIN_PX = 232;
 const WS_PREVIEW_MIN_SLIVER_PX = 120;
 const WS_TREE_RESIZER_PX = 6;
 let lastWorkspaceBreakpoint = null;
+let lastWorkspaceLayoutKey = null;
 
 function workspaceShellWidth() {
   const w = window.innerWidth || document.documentElement.clientWidth || 0;
@@ -107,10 +123,45 @@ function workspaceShellWidth() {
   return Math.max(0, w - sidebarW);
 }
 
+function workspaceViewportHeight() {
+  return window.innerHeight || document.documentElement.clientHeight || 0;
+}
+
 function isNarrowWorkspace() {
   const w = window.innerWidth || document.documentElement.clientWidth || 0;
   if (w <= 640) return true;
   return workspaceShellWidth() < MIN_SIDE_BY_SIDE_SHELL_PX;
+}
+
+function canSplitWorkspaceHorizontal() {
+  if (isNarrowWorkspace()) return false;
+  return (
+    workspaceShellWidth() >= MIN_SPLIT_HORIZONTAL_SHELL_PX &&
+    workspaceViewportHeight() >= MIN_SPLIT_HORIZONTAL_HEIGHT_PX
+  );
+}
+
+function canSplitWorkspaceVertical() {
+  if (isNarrowWorkspace()) return false;
+  return (
+    workspaceShellWidth() >= MIN_SPLIT_VERTICAL_SHELL_PX &&
+    workspaceViewportHeight() >= MIN_SPLIT_VERTICAL_HEIGHT_PX
+  );
+}
+
+function canSplitWorkspace() {
+  return canSplitWorkspaceHorizontal() || canSplitWorkspaceVertical();
+}
+
+function canFlipSplitOrientation() {
+  return canSplitWorkspaceHorizontal() && canSplitWorkspaceVertical();
+}
+
+function effectiveSplitOrientation() {
+  if (state.workspaceSplitOrientation === "vertical") {
+    return canSplitWorkspaceVertical() ? "vertical" : "horizontal";
+  }
+  return canSplitWorkspaceHorizontal() ? "horizontal" : "vertical";
 }
 
 // Breakpoint buckets used to lay out the tree rail + file viewer columns.
@@ -122,15 +173,27 @@ function workspaceBreakpoint() {
   return "medium";
 }
 
+function workspaceResponsiveLayoutKey() {
+  return [
+    workspaceBreakpoint(),
+    canSplitWorkspace() ? 1 : 0,
+    canSplitWorkspaceHorizontal() ? 1 : 0,
+    canSplitWorkspaceVertical() ? 1 : 0,
+  ].join("|");
+}
+
 function syncResponsiveWorkspaceMode() {
   const breakpoint = workspaceBreakpoint();
-  if (lastWorkspaceBreakpoint === breakpoint) {
+  const layoutKey = workspaceResponsiveLayoutKey();
+  if (lastWorkspaceLayoutKey === layoutKey) {
     applyWorkspaceSplit();
+    requestAnimationFrame(fitActiveTerminal);
     return;
   }
   const prevBreakpoint = lastWorkspaceBreakpoint;
   const wasSideBySide = prevBreakpoint === "wide" || prevBreakpoint === "medium";
   lastWorkspaceBreakpoint = breakpoint;
+  lastWorkspaceLayoutKey = layoutKey;
   // When crossing from side-by-side down into single-pane mode, hide the
   // file browser so the chat log stays visible and unsquashed.
   if ((breakpoint === "narrow" || breakpoint === "phone") && wasSideBySide) {
@@ -142,6 +205,7 @@ function syncResponsiveWorkspaceMode() {
   applyWorkspaceLayout();
   syncWorkspacePane();
   if (selectedBot()) updateThreadHead(selectedBot());
+  requestAnimationFrame(fitActiveTerminal);
 }
 
 const state = {
@@ -180,7 +244,10 @@ const state = {
   stepUpToken: "", // ephemeral 5-minute Vault step-up token for backup key edits
   stepUpExpiresAt: 0,
   oneTimeRecoveryKey: "", // shown once in Security modal after Vault init / key rotation
-  workspaceView: "files", // "hidden" | "files" | "terminal" (wide/medium screens)
+  workspaceView: "files", // "hidden" | "files" | "terminal" | "split" (wide/medium screens)
+  workspacePrimaryPane: "files", // "files" | "terminal" fallback when "split" is constrained to 1 pane
+  workspaceSplitOrientation: "horizontal", // "horizontal" (stacked) | "vertical" (side-by-side)
+  workspaceSplitRatio: null, // custom Files fraction (0.15..0.85) inside #ws-split-body (null = 0.5)
   mobileActivePane: "chat", // "chat" | "files" | "terminal" on narrow windows/phones
   unreadShownFile: false, // badge dot on the narrow Files tab when show_file fires off-screen
   workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
@@ -321,12 +388,36 @@ function persistSelectedBot() {
 // "ratchet.filesPaneOpen" boolean flag).
 function workspaceViewInitial() {
   const v = storageGet("ratchet.workspaceView");
-  if (v === "hidden" || v === "files" || v === "terminal") return v;
+  if (v === "hidden" || v === "files" || v === "terminal" || v === "split") return v;
   if (storageGet("ratchet.filesPaneOpen") === "0") return "hidden";
   return "files";
 }
 function persistWorkspaceView() {
   storageSet("ratchet.workspaceView", state.workspaceView);
+}
+
+function workspacePrimaryPaneInitial(initialView) {
+  const v = storageGet("ratchet.workspacePrimaryPane");
+  if (v === "files" || v === "terminal") return v;
+  return initialView === "terminal" ? "terminal" : "files";
+}
+function persistWorkspacePrimaryPane() {
+  storageSet("ratchet.workspacePrimaryPane", state.workspacePrimaryPane);
+}
+
+function workspaceSplitOrientationInitial() {
+  const v = storageGet("ratchet.workspaceSplitOrientation");
+  return v === "vertical" ? "vertical" : "horizontal";
+}
+function persistWorkspaceSplitOrientation() {
+  storageSet("ratchet.workspaceSplitOrientation", state.workspaceSplitOrientation);
+}
+
+function workspaceSplitRatioInitial() {
+  const v = storageGet("ratchet.workspaceSplitRatio");
+  if (v === null || v === "") return null;
+  const n = parseFloat(v);
+  return Number.isFinite(n) && n >= 0.1 && n <= 0.9 ? Math.min(0.85, Math.max(0.15, n)) : null;
 }
 
 // Custom splitter width (integer pixels, or null when the user hasn't set one).
@@ -790,8 +881,186 @@ function isWorkspacePath(href) {
   }
 }
 
-// Parse a /workspace link (or path) into { path, startLine, endLine }.
-// Supports `#L42`, `#L42-L55`, `#42`, and `:42` / `:42-55` suffixes.
+function decodeBasicEntities(s) {
+  return String(s ?? "")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'");
+}
+
+function extractInlinePlainText(tokens) {
+  if (!Array.isArray(tokens)) return "";
+  let out = "";
+  for (const t of tokens) {
+    if (!t || t.type === "html") continue;
+    if (Array.isArray(t.tokens) && t.tokens.length > 0) {
+      out += extractInlinePlainText(t.tokens);
+    } else if (typeof t.text === "string") {
+      out += t.text;
+    }
+  }
+  return out;
+}
+
+// GitHub-style heading slug body restricted strictly to `[a-z0-9-]` (empty if no ASCII alphanumerics).
+function slugifyHeadingRaw(text) {
+  return decodeBasicEntities(String(text ?? ""))
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9\s_-]/g, "")
+    .replace(/[\s_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function slugifyHeading(text) {
+  return slugifyHeadingRaw(text) || "section";
+}
+
+function createHeadingSlugger() {
+  const counts = new Map();
+  const used = new Set();
+  return function nextSlug(rawText) {
+    const base = slugifyHeading(rawText);
+    if (!counts.has(base) && !used.has(base)) {
+      counts.set(base, 0);
+      used.add(base);
+      return base;
+    }
+    let n = (counts.get(base) || 0) + 1;
+    while (used.has(`${base}-${n}`)) n += 1;
+    counts.set(base, n);
+    const slug = `${base}-${n}`;
+    used.add(slug);
+    return slug;
+  };
+}
+
+let activeHeadingSlugger = null;
+
+function renderHeadingHTML(depth, innerHTML, plainText, slugger) {
+  const level = Math.min(6, Math.max(1, Number(depth) || 1));
+  const slug = slugger ? slugger(plainText) : slugifyHeading(plainText);
+  const label = String(plainText || "").trim() || slug;
+  return `<h${level} class="md-heading" data-md-slug="${escAttr(slug)}">${innerHTML}<a class="md-heading-anchor" href="#${escAttr(slug)}" data-md-permalink="${escAttr(slug)}" aria-label="${escAttr(`Permalink to ${label}`)}" title="Permalink to section">#</a></h${level}>\n`;
+}
+
+function normalizeAnchorInput(raw) {
+  let s = String(raw ?? "").trim();
+  if (!s) return "";
+  s = s.replace(/^#+/, "").trim();
+  if (!s) return "";
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    /* keep raw when percent sequence is incomplete */
+  }
+  return s.replace(/^#+/, "").trim();
+}
+
+function findHeadingByAnchor(container, rawAnchor) {
+  if (!container) return null;
+  const cleaned = normalizeAnchorInput(rawAnchor);
+  if (!cleaned) return null;
+  const headings = [...container.querySelectorAll("h1, h2, h3, h4, h5, h6")];
+  if (!headings.length) return null;
+
+  const lower = cleaned.toLowerCase();
+  // 1. Exact slug / id match (preserves deduplicated suffixes like `heading-1`, `heading-2`).
+  for (const h of headings) {
+    const id = (h.dataset.mdSlug || h.id || "").toLowerCase();
+    if (id && id === lower) return h;
+  }
+
+  // 2. Slugified `anchor` text match (e.g. `anchor: "Getting Started"` -> `getting-started`).
+  const targetSlug = slugifyHeadingRaw(cleaned);
+  if (targetSlug) {
+    for (const h of headings) {
+      const id = (h.dataset.mdSlug || h.id || "").toLowerCase();
+      if (id && id === targetSlug) return h;
+    }
+  }
+
+  // 3. Kebab-tolerant fallback (e.g. `1-2-overview` vs `12-overview`) or plain-text match.
+  const compactTarget = targetSlug ? targetSlug.replace(/-/g, "") : "";
+  for (const h of headings) {
+    const id = (h.dataset.mdSlug || h.id || "").toLowerCase();
+    if (compactTarget && id && id.replace(/-/g, "") === compactTarget) return h;
+    const clone = h.cloneNode(true);
+    for (const a of clone.querySelectorAll(".md-heading-anchor")) a.remove();
+    if (clone.textContent.trim().toLowerCase() === lower) return h;
+  }
+  return null;
+}
+
+function flashTargetElement(el) {
+  if (!el) return;
+  if (el._targetFlashTimer) {
+    clearTimeout(el._targetFlashTimer);
+    el._targetFlashTimer = null;
+  }
+  el.classList.remove("target-flash");
+  // Force reflow so re-targeting the same heading or line replays the animation.
+  void el.offsetWidth;
+  el.classList.add("target-flash");
+  el._targetFlashTimer = setTimeout(() => {
+    el.classList.remove("target-flash");
+    el._targetFlashTimer = null;
+  }, 1400);
+}
+
+function scrollAndFlashHeading(headingEl) {
+  if (!headingEl) return;
+  if (typeof headingEl.scrollIntoView === "function") {
+    headingEl.scrollIntoView({ block: "start" });
+  }
+  flashTargetElement(headingEl);
+}
+
+function copyPermalinkBestEffort(linkText) {
+  if (!linkText) return;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard
+      .writeText(linkText)
+      .then(() => toast(`Copied ${linkText}`, "ok"))
+      .catch(() => {});
+  }
+}
+
+function splitShowFilePathTarget(rawPath, startLine = 0, endLine = 0, anchor = "") {
+  let path = String(rawPath || "").trim();
+  let sl = Number(startLine) || 0;
+  let el = Number(endLine) || 0;
+  let anc = normalizeAnchorInput(anchor || "");
+  const hashIdx = path.indexOf("#");
+  if (hashIdx > 0) {
+    const frag = path.slice(hashIdx + 1).trim();
+    path = path.slice(0, hashIdx).trim();
+    if (frag) {
+      const lm = frag.match(/^L(\d+)(?:-L?(\d+))?$/i);
+      if (lm) {
+        if (!sl) {
+          sl = parseInt(lm[1], 10) || 0;
+          if (!el && lm[2]) el = parseInt(lm[2], 10) || 0;
+        }
+      } else if (!anc) {
+        anc = normalizeAnchorInput(frag);
+      }
+    }
+  }
+  if (sl > 0 && el < sl) el = sl;
+  if (sl <= 0) {
+    sl = 0;
+    el = 0;
+  }
+  return { path, startLine: sl, endLine: el, anchor: anc };
+}
+
+// Parse a /workspace link (or path) into { path, startLine, endLine, anchor }.
+// Supports `#L42`, `#L42-L55`, `#42`, `:42` / `:42-55` suffixes, and `#section-slug` heading anchors.
 function parseWorkspaceHref(href) {
   const raw = String(href || "").trim();
   if (!raw) return null;
@@ -806,12 +1075,16 @@ function parseWorkspaceHref(href) {
   if (path !== "/workspace" && !path.startsWith("/workspace/")) return null;
   let startLine = 0;
   let endLine = 0;
+  let anchor = "";
   const hash = u.hash || "";
   const hm = hash.match(/^#?L?(\d+)(?:-L?(\d+))?$/i);
   if (hm) {
     startLine = parseInt(hm[1], 10) || 0;
     endLine = hm[2] ? parseInt(hm[2], 10) || 0 : 0;
   } else {
+    if (hash && hash.length > 1) {
+      anchor = normalizeAnchorInput(hash);
+    }
     const pm = path.match(/^(.*):(\d+)(?:-(\d+))?$/);
     if (pm) {
       path = pm[1];
@@ -819,7 +1092,7 @@ function parseWorkspaceHref(href) {
       endLine = pm[3] ? parseInt(pm[3], 10) || 0 : 0;
     }
   }
-  return { path: path || "/workspace", startLine, endLine: endLine || startLine };
+  return { path: path || "/workspace", startLine, endLine: endLine || startLine, anchor };
 }
 
 function configureMarkdown() {
@@ -829,13 +1102,19 @@ function configureMarkdown() {
   renderer.html = function (token) {
     return esc(token && (token.text ?? token.raw) || "");
   };
+  renderer.heading = function (token) {
+    const inner = this.parser.parseInline(token.tokens || []);
+    const plain = token && Array.isArray(token.tokens) ? extractInlinePlainText(token.tokens) : (token && token.text) || "";
+    return renderHeadingHTML(token && token.depth, inner, plain, activeHeadingSlugger);
+  };
   renderer.link = function (token) {
     const href = sanitizeURL(token.href);
     const text = this.parser.parseInline(token.tokens || []);
     if (!href) return text;
     const title = token.title ? ` title="${escAttr(token.title)}"` : "";
-    if (isWorkspacePath(href)) {
-      // Keep workspace links in-app (no new tab): the global click listener opens them in the File Viewer.
+    if (isWorkspacePath(href) || (href.startsWith("#") && !href.startsWith("#/"))) {
+      // Keep workspace links and in-document #anchor links in-app (no new tab):
+      // the global click listener opens/scrolls them without clobbering #/bot/<id>.
       return `<a href="${escAttr(href)}"${title}>${text}</a>`;
     }
     return `<a href="${escAttr(href)}"${title} target="_blank" rel="noopener noreferrer">${text}</a>`;
@@ -869,18 +1148,24 @@ function configureMermaid() {
 function renderMarkdown(text) {
   const s = String(text ?? "");
   if (!s.trim()) return "";
-  if (window.marked) {
-    try {
-      return window.marked.parse(s);
-    } catch {
-      /* fall through to the safe fallback */
+  const prevSlugger = activeHeadingSlugger;
+  activeHeadingSlugger = createHeadingSlugger();
+  try {
+    if (window.marked) {
+      try {
+        return window.marked.parse(s);
+      } catch {
+        /* fall through to the safe fallback */
+      }
     }
+    return mdFallback(s, activeHeadingSlugger);
+  } finally {
+    activeHeadingSlugger = prevSlugger;
   }
-  return mdFallback(s);
 }
 
 // Minimal XSS-safe fallback used only if the marked bundle is unavailable.
-function mdFallback(text) {
+function mdFallback(text, slugger) {
   if (!text) return "";
   const inline = (s) => {
     s = esc(s);
@@ -891,7 +1176,14 @@ function mdFallback(text) {
   };
   return String(text)
     .split("\n")
-    .map((line) => (/^[-*+]\s+/.test(line.trim()) ? `<li>${inline(line.trim().replace(/^[-*+]\s+/, ""))}</li>` : `<p>${inline(line)}</p>`))
+    .map((line) => {
+      const trimmed = line.trim();
+      const hm = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+      if (hm) return renderHeadingHTML(hm[1].length, inline(hm[2]), hm[2], slugger);
+      return /^[-*+]\s+/.test(trimmed)
+        ? `<li>${inline(trimmed.replace(/^[-*+]\s+/, ""))}</li>`
+        : `<p>${inline(line)}</p>`;
+    })
     .join("");
 }
 
@@ -1600,7 +1892,7 @@ function renderHeader() {
     bot && pod
       ? [
           taskCloseReopenBtn,
-          !isNarrowWorkspace() && state.workspaceView === "hidden" ? renderWsViewPill() : "",
+          !isNarrowWorkspace() && activeWorkspaceView() === "hidden" ? renderWsViewPill() : "",
           isNarrowWorkspace() ? renderPaneSwitcher() : "",
           !locked && botActive ? `<button type="button" class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : "",
         ].filter(Boolean)
@@ -4774,11 +5066,36 @@ function detectToolFailure(toolName, resultText) {
 
 function renderTurnFailures(failedEntries, botId, turnKey) {
   if (!failedEntries || !failedEntries.length) return "";
+  const allResolved = failedEntries.every((e) => e.resolved);
   const cards = failedEntries
     .map((e) => {
       const f = e.failure;
       const failKey = `tf:${botId || "bot"}:${turnKey}:${e.id || e.index}`;
       const open = state.openToolFailures.has(failKey);
+      if (e.resolved) {
+        const toolLabel = e.toolName ? `${toolIcon(e.toolName)} ${e.toolName}` : "↩ tool";
+        const noteText = e.resolution || "";
+        const fallbackSummary = !noteText && e.summary && e.summary !== e.toolName ? e.summary : "";
+        return `
+        <div class="tool-fail-card resolved ${open ? "open" : ""}" data-fail-key="${escAttr(failKey)}">
+          <button type="button" class="tool-fail-head tool-fail-resolved-head" data-action="toggle-tool-fail" data-key="${escAttr(failKey)}" aria-expanded="${open ? "true" : "false"}">
+            <span class="tool-fail-badge resolved">✓ Resolved</span>
+            <span class="tool-fail-resolved-tool mono">${esc(toolLabel)}</span>
+            ${noteText ? `<span class="tool-fail-resolution" title="${escAttr(noteText)}">— ${esc(noteText)}</span>` : fallbackSummary ? `<span class="tool-fail-resolution faint mono">${esc(fallbackSummary)}</span>` : ""}
+            <span class="tool-fail-chev" aria-hidden="true">${open ? "▾" : "▸"}</span>
+          </button>
+          ${
+            open
+              ? `<div class="tool-fail-detail resolved">
+                  ${noteText ? `<div class="activity-step-subhead">Resolution</div><div class="tool-fail-pre resolved-note">${esc(noteText)}</div>` : ""}
+                  ${e.argsText ? `<div class="activity-step-subhead">Args</div><div class="tool-fail-pre mono">${esc(e.argsText)}</div>` : ""}
+                  <div class="activity-step-subhead">Original Output${f && f.badge ? ` (${esc(f.badge)})` : ""}</div>
+                  <div class="tool-fail-pre mono">${esc(e.resultText || (f && f.detail) || (f && f.headline) || "")}</div>
+                </div>`
+              : ""
+          }
+        </div>`;
+      }
       const hasMore = Boolean(e.argsText || (f.detail && f.detail !== f.headline));
       const label = e.summary ? `${toolIcon(e.toolName)} ${e.summary}` : "↩ Tool error";
       return `
@@ -4801,7 +5118,7 @@ function renderTurnFailures(failedEntries, botId, turnKey) {
         </div>`;
     })
     .join("");
-  return `<div class="turn-failures" role="log" aria-label="Failed tool calls">${cards}</div>`;
+  return `<div class="turn-failures" role="log" aria-label="${allResolved ? "Resolved tool errors" : "Failed tool calls"}">${cards}</div>`;
 }
 
 // Renders a single compact one-line turn header combining datetime, Thinking
@@ -4819,8 +5136,9 @@ function renderTurnHeaderAndDrawers(cfg) {
   const entries = hasSteps ? buildPairedSteps(steps, pairOpts) : [];
   const toolEntries = entries.filter((e) => e.kind === "tool");
   const count = toolEntries.length > 0 ? toolEntries.length : entries.length;
-  const failedEntries = entries.filter((e) => e.status === "failed" && e.failure);
-  const failedCount = failedEntries.length;
+  const unresolvedFailedEntries = entries.filter((e) => e.status === "failed" && e.failure);
+  const failedEntries = entries.filter((e) => (e.status === "failed" || e.status === "resolved") && e.failure);
+  const failedCount = unresolvedFailedEntries.length;
   const toolKinds = hasSteps ? [...new Set(steps.flatMap((s) => stepToolLabels(s.msg)).filter(Boolean))] : [];
   const toolSummaryText = toolKinds.join(" · ");
 
@@ -4935,6 +5253,7 @@ function toolIcon(name) {
   const n = name || "";
   if (n === "request_secret_file" || n === "request_secret_env") return "🔐";
   if (n === "flag_alert") return "🚨";
+  if (n === "resolve_tool_error") return "✓";
   if (n === "bash") return "⚙️";
   if (n === "show_file") return "📂";
   if (/read/.test(n)) return "📄";
@@ -4979,11 +5298,15 @@ function toolSummary(name, args) {
     case "interview":
       return "ask_questions — interview prompt";
     case "show_file": {
-      const path = String(a.path || "");
-      const sl = a.start_line || a.line || 0;
-      const el = a.end_line || 0;
-      const line = sl ? `:${sl}${el && el > sl ? `-${el}` : ""}` : "";
-      return path ? `show_file — ${path}${line}` : "show_file";
+      const t = splitShowFilePathTarget(
+        a.path || a.file_path || "",
+        a.start_line || a.line || 0,
+        a.end_line || 0,
+        a.anchor || ""
+      );
+      const line = t.startLine ? `:${t.startLine}${t.endLine > t.startLine ? `-${t.endLine}` : ""}` : "";
+      const frag = t.anchor ? `#${t.anchor}` : "";
+      return t.path ? `show_file — ${t.path}${line}${frag}` : "show_file";
     }
     case "request_secret_file":
       return `request_secret_file — ${String(a.name || "secret").slice(0, 32)} → ${String(a.path || "").slice(0, 40)}`;
@@ -4991,6 +5314,12 @@ function toolSummary(name, args) {
       return `request_secret_env — ${String(a.var_name || a.name || "VAR").slice(0, 32)} in ${String(a.path || ".env").slice(0, 40)}`;
     case "flag_alert":
       return a.title ? `flag_alert — ${String(a.title).slice(0, 56)}` : "flag_alert";
+    case "resolve_tool_error":
+      return a.resolution
+        ? `resolve_tool_error — ${String(a.resolution).slice(0, 60)}`
+        : a.tool_call_id
+          ? `resolve_tool_error — ${String(a.tool_call_id).slice(0, 40)}`
+          : "resolve_tool_error";
     default: {
       const val = Object.values(a).find((v) => typeof v === "string" && v !== "");
       return val ? `${n} — ${String(val).slice(0, 60)}` : n;
@@ -5005,7 +5334,7 @@ function buildPairedSteps(steps, opts = {}) {
   const resultMap = new Map();
   for (const s of steps) {
     const m = s.msg;
-    if (m.role === "tool" && m.tool_call_id) resultMap.set(m.tool_call_id, m.content);
+    if (m.role === "tool" && m.tool_call_id) resultMap.set(m.tool_call_id, m);
   }
   const entries = [];
   const consumed = new Set();
@@ -5026,16 +5355,28 @@ function buildPairedSteps(steps, opts = {}) {
         } catch {
           rawArgs = {};
         }
-        const hasResult = id != null && resultMap.has(id);
+        const resultMsg = id != null && resultMap.has(id) ? resultMap.get(id) : null;
+        const hasResult = resultMsg != null;
         const iv = !hasResult && id != null && interviewByCallId ? interviewByCallId.get(id) : null;
         if (id != null) consumed.add(id);
         let status = "done";
-        let resultText = hasResult ? resultMap.get(id) : "";
+        let resultText = hasResult ? String(resultMsg.content ?? "") : "";
+        const resolved = Boolean(hasResult && resultMsg.tool_error_resolved);
+        const resolution = hasResult && resultMsg.tool_error_resolution ? String(resultMsg.tool_error_resolution).trim() : "";
         let pending = false;
         let failure = null;
         if (hasResult) {
           failure = detectToolFailure(name, resultText);
-          status = failure ? "failed" : "done";
+          if (!failure && resolved) {
+            const firstLine = resultText.split(/\r?\n/).find((l) => l.trim() !== "") || "Tool error";
+            failure = {
+              kind: "error",
+              badge: "error",
+              headline: firstLine.trim(),
+              detail: resultText || firstLine.trim(),
+            };
+          }
+          status = failure ? (resolved ? "resolved" : "failed") : "done";
         } else if (iv) {
           if (iv.status === "awaiting") {
             status = "awaiting";
@@ -5062,25 +5403,49 @@ function buildPairedSteps(steps, opts = {}) {
           pending,
           status,
           failure,
+          resolved,
+          resolution,
         };
         if (name === "show_file") {
-          entry.path = rawArgs.path || rawArgs.file_path || "";
-          entry.startLine = rawArgs.start_line || rawArgs.line || 0;
-          entry.endLine = rawArgs.end_line || 0;
+          const t = splitShowFilePathTarget(
+            rawArgs.path || rawArgs.file_path || "",
+            rawArgs.start_line || rawArgs.line || 0,
+            rawArgs.end_line || 0,
+            rawArgs.anchor || ""
+          );
+          entry.path = t.path;
+          entry.startLine = t.startLine;
+          entry.endLine = t.endLine;
+          entry.anchor = t.anchor;
         }
         entries.push(entry);
       }
     } else if (m.role === "tool") {
       if (m.tool_call_id && consumed.has(m.tool_call_id)) continue; // already paired
-      const failure = detectToolFailure("", m.content);
+      const resolved = Boolean(m.tool_error_resolved);
+      const resolution = m.tool_error_resolution ? String(m.tool_error_resolution).trim() : "";
+      let failure = detectToolFailure("", m.content);
+      if (!failure && resolved) {
+        const raw = String(m.content ?? "");
+        const firstLine = raw.split(/\r?\n/).find((l) => l.trim() !== "") || "Tool error";
+        failure = {
+          kind: "error",
+          badge: "error",
+          headline: firstLine.trim(),
+          detail: raw || firstLine.trim(),
+        };
+      }
       entries.push({
         index: ++idx,
         kind: "orphan",
+        id: m.tool_call_id || `seq-${m.seq}`,
         text: m.content,
         resultText: m.content,
         toolCallId: m.tool_call_id,
-        status: failure ? "failed" : "done",
+        status: failure ? (resolved ? "resolved" : "failed") : "done",
         failure,
+        resolved,
+        resolution,
       });
     }
   }
@@ -5090,7 +5455,12 @@ function buildPairedSteps(steps, opts = {}) {
 function renderPairedStepHeader(e) {
   if (e.kind === "thought") return `<div class="activity-step-head thought">💭 Thought</div>`;
   if (e.kind === "orphan") {
-    const st = e.status === "failed" ? `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>` : "";
+    const st =
+      e.status === "failed"
+        ? `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`
+        : e.status === "resolved"
+          ? `<span class="step-status resolved">✓ resolved</span>`
+          : "";
     return `<div class="activity-step-head">↩ Tool result${st}</div>`;
   }
   let status;
@@ -5102,12 +5472,14 @@ function renderPairedStepHeader(e) {
     status = `<span class="step-status stopped">— stopped</span>`;
   } else if (e.status === "failed") {
     status = `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`;
+  } else if (e.status === "resolved") {
+    status = `<span class="step-status resolved">✓ resolved</span>`;
   } else {
     status = `<span class="step-status done">✓</span>`;
   }
   let openBtn = "";
   if (e.toolName === "show_file" && e.path) {
-    openBtn = `<button type="button" class="btn small ghost step-open" data-action="ws-open-target" data-path="${escAttr(e.path)}" data-start-line="${e.startLine || 0}" data-end-line="${e.endLine || 0}" title="Open in File Viewer">Open</button>`;
+    openBtn = `<button type="button" class="btn small ghost step-open" data-action="ws-open-target" data-path="${escAttr(e.path)}" data-start-line="${e.startLine || 0}" data-end-line="${e.endLine || 0}" data-anchor="${escAttr(e.anchor || "")}" title="Open in File Viewer">Open</button>`;
   }
   return `<div class="activity-step-head">#${e.index} ${esc(toolIcon(e.toolName) + " " + e.summary)}${openBtn}${status}</div>`;
 }
@@ -5116,6 +5488,7 @@ function renderPairedStepBody(e) {
   if (e.kind === "thought") return `<div class="activity-step-body">${esc(e.text)}</div>`;
   if (e.kind === "orphan") return `<div class="activity-step-body mono ${e.status === "failed" ? "failed" : ""}">${esc(e.text)}</div>`;
   let html = "";
+  if (e.resolved && e.resolution) html += `<div class="activity-step-subhead">Resolution</div><div class="activity-step-body">${esc(e.resolution)}</div>`;
   if (e.argsText) html += `<div class="activity-step-subhead">Args</div><div class="activity-step-body mono">${esc(e.argsText)}</div>`;
   if (e.pending) html += `<div class="activity-step-body pending">…</div>`;
   else if (e.resultText) html += `<div class="activity-step-subhead">Result</div><div class="activity-step-body mono result ${e.status === "failed" ? "failed" : ""}">${esc(e.resultText)}</div>`;
@@ -5127,7 +5500,7 @@ function renderActivityStepDetails(steps, prebuiltEntries) {
   return entries
     .map(
       (e) => `
-    <div class="activity-step ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""}">
+    <div class="activity-step ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""} ${e.status === "resolved" ? "resolved" : ""}">
       ${renderPairedStepHeader(e)}
       ${renderPairedStepBody(e)}
     </div>`
@@ -5864,7 +6237,7 @@ function renderThreadHead(bot, s, isActive) {
         ${modelFull ? `<span class="model-tag" title="${escAttr(modelFull)}">${esc(shortModel(modelFull))}</span>` : ""}
       </div>
       <div class="thread-actions">
-        ${!isNarrowWorkspace() && state.workspaceView === "hidden" ? renderWsViewPill() : ""}
+        ${!isNarrowWorkspace() && activeWorkspaceView() === "hidden" ? renderWsViewPill() : ""}
         ${isNarrowWorkspace() ? renderPaneSwitcher() : ""}
         ${locked ? "" : `<button class="btn small ghost" data-action="schedules" data-bot-id="${escAttr(bot.id)}">Schedules</button>`}
         ${locked ? "" : `<button class="btn small ghost" data-action="compact" data-bot-id="${escAttr(bot.id)}" ${isActive ? "disabled" : ""}>${s === "compacting" ? "Compacting…" : "Compact"}</button>`}
@@ -12677,7 +13050,8 @@ function applyUnlockedPodState(podId, res) {
         syncWorkspacePane();
       } else {
         renderSidebar();
-        if (isWorkspaceFilesVisibleForPod(podId)) syncWorkspacePane();
+        const curSelPod = selectedPod();
+        if (curSelPod && curSelPod.id === podId) syncWorkspacePane();
       }
     })
     .catch(() => {});
@@ -14111,10 +14485,21 @@ async function loadThread(botId, opts = {}) {
       thread.messages = [...msgs, ...thread.messages];
     } else {
       // Race-free merge: don't clobber messages that arrived via message_created
-      // SSE while this GET was in flight.
+      // or tool_error_resolved updates from message_updated SSE while GET was in flight.
       const merged = new Map();
       for (const m of thread.messages) merged.set(m.seq, m);
-      for (const m of msgs) merged.set(m.seq, m);
+      for (const m of msgs) {
+        const prev = merged.get(m.seq);
+        if (prev && prev.tool_error_resolved && !m.tool_error_resolved) {
+          merged.set(m.seq, {
+            ...m,
+            tool_error_resolved: true,
+            tool_error_resolution: prev.tool_error_resolution || m.tool_error_resolution || "",
+          });
+        } else {
+          merged.set(m.seq, m);
+        }
+      }
       thread.messages = [...merged.values()].sort((a, b) => a.seq - b.seq);
       thread.checkpoints = [];
     }
@@ -16658,12 +17043,14 @@ function getWsState(podId) {
       fileDeleted: false, // true when open filePath disappeared on disk (404)
       fileCacheBust: 0, // bumped when file loads or mutates on disk (busts image/media URLs)
       _openFileModTime: "", // last seen WorkspaceEntry.mod_time for open filePath
-      _jumpToHighlight: false, // true only on explicit open/jump to startLine > 0
       editorDirty: false, // dirty flag if an inline editor has unsaved edits
       dirtyNoticeSig: "", // deduplicates disk-change warnings while editor is dirty
       mdView: "rendered",
       startLine: 0,
       endLine: 0,
+      anchor: "",
+      _needsTargetScroll: false,
+      _loadReqId: 0,
       showTreeInCompactViewer: false,
       hydratedTree: false,
       hydratingTree: false,
@@ -16792,22 +17179,36 @@ function resolveWorkspaceRelative(filePath, rel) {
   const relStr = String(rel || "").trim();
   if (!relStr) return "/workspace";
   if (relStr.startsWith("/")) return relStr;
+  let pathPart = relStr;
+  let suffix = "";
+  const hashIdx = pathPart.indexOf("#");
+  if (hashIdx >= 0) {
+    suffix = pathPart.slice(hashIdx);
+    pathPart = pathPart.slice(0, hashIdx);
+  }
+  const queryIdx = pathPart.indexOf("?");
+  if (queryIdx >= 0) {
+    suffix = pathPart.slice(queryIdx) + suffix;
+    pathPart = pathPart.slice(0, queryIdx);
+  }
+  if (!pathPart) return String(filePath || "/workspace") + suffix;
   const dir = parentDir(filePath);
   const base = dir === "/workspace" ? [] : dir.replace(/^\/workspace\/?/, "").split("/").filter(Boolean);
   const out = [...base];
-  for (const part of relStr.split("/")) {
+  for (const part of pathPart.split("/")) {
     if (part === "" || part === ".") continue;
     if (part === "..") out.pop();
     else out.push(part);
   }
-  return "/workspace" + (out.length ? "/" + out.join("/") : "");
+  return "/workspace" + (out.length ? "/" + out.join("/") : "") + suffix;
 }
 
 function resolveWorkspaceAsset(src, filePath, pod) {
   const s = String(src || "").trim();
   if (!s) return s;
   if (/^(https?:|data:|\/)/i.test(s)) return s;
-  return `/api/pods/${encodeURIComponent(pod.id)}/files?path=${encodeURIComponent(resolveWorkspaceRelative(filePath, s))}`;
+  const resolvedPath = resolveWorkspaceRelative(filePath, s).split(/[?#]/)[0];
+  return `/api/pods/${encodeURIComponent(pod.id)}/files?path=${encodeURIComponent(resolvedPath)}`;
 }
 
 function resolveWorkspaceLink(href, filePath) {
@@ -16845,22 +17246,44 @@ function fileIcon(name) {
   return "📄";
 }
 
-// Layout: side-by-side on wide, one-at-a-time selector on narrow.
-// The view the side panel is currently showing (accounting for narrow screens,
-// where `mobileActivePane` drives it instead of the wide `workspaceView`).
+// Layout: side-by-side (and optional Files + Terminal split) on wide/medium,
+// one-at-a-time selector on narrow. When the user prefers "split" on desktop
+// and temporarily resizes below `canSplitWorkspace()`, fall back cleanly to a
+// single pane without losing the saved "split" preference when widened again.
 function activeWorkspaceView() {
   if (isNarrowWorkspace()) return state.mobileActivePane; // "chat" | "files" | "terminal"
-  return state.workspaceView; // "hidden" | "files" | "terminal"
+  if (state.workspaceView === "split" && !canSplitWorkspace()) {
+    return state.workspacePrimaryPane === "terminal" ? "terminal" : "files";
+  }
+  return state.workspaceView; // "hidden" | "files" | "terminal" | "split"
 }
 
-// Build the stable 3-part DOM skeleton ONCE and never wipe it again, so xterm.js
-// and its WebSocket survive Files/Terminal switches and same-Pod bot switches.
+function isWorkspaceFilesVisible() {
+  const v = activeWorkspaceView();
+  return v === "files" || v === "split";
+}
+
+function isWorkspaceTerminalVisible() {
+  const v = activeWorkspaceView();
+  return v === "terminal" || v === "split";
+}
+
+function isWorkspaceSplitVisible() {
+  return activeWorkspaceView() === "split";
+}
+
+// Build the stable DOM skeleton ONCE and never wipe it again, so xterm.js and
+// its WebSocket survive Files/Terminal toggles, split orientation flips, and
+// same-Pod bot switches.
 function ensureWorkspacePaneDOM(pane) {
   if (pane.querySelector("#ws-top-switcher")) return;
   pane.innerHTML = `
     <div id="ws-top-switcher" class="ws-top-switcher"></div>
-    <div id="ws-files-host" class="ws-files-host"></div>
-    <div id="ws-terminal-host" class="ws-terminal-host" hidden></div>`;
+    <div id="ws-split-body" class="ws-split-body">
+      <div id="ws-files-host" class="ws-files-host"></div>
+      <div id="ws-split-resizer" class="ws-split-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize Files and Terminal split" title="Drag to resize Files / Terminal split (double-click to reset 50/50)" hidden></div>
+      <div id="ws-terminal-host" class="ws-terminal-host" hidden></div>
+    </div>`;
 }
 
 function applyWorkspaceLayout() {
@@ -16869,7 +17292,7 @@ function applyWorkspaceLayout() {
   const narrow = isNarrowWorkspace();
   const pod = selectedPod();
   const view = pod ? activeWorkspaceView() : "hidden";
-  const showPane = Boolean(pod) && (narrow ? state.mobileActivePane !== "chat" : state.workspaceView !== "hidden");
+  const showPane = Boolean(pod) && (narrow ? state.mobileActivePane !== "chat" : view !== "hidden");
 
   document.body.classList.toggle("ws-narrow", narrow);
   document.body.classList.toggle("ws-pane-open", showPane);
@@ -16878,24 +17301,37 @@ function applyWorkspaceLayout() {
     ensureWorkspacePaneDOM(pane);
     pane.hidden = !showPane;
     if (pod) {
-      const isTerminal = view === "terminal";
-      const isFiles = view === "files";
-      pane.classList.toggle("mode-terminal", isTerminal);
-      pane.classList.toggle("mode-files", isFiles);
+      const isSplit = view === "split";
+      const isFiles = view === "files" || isSplit;
+      const isTerminal = view === "terminal" || isSplit;
+      const orient = effectiveSplitOrientation();
+      pane.classList.toggle("mode-terminal", view === "terminal");
+      pane.classList.toggle("mode-files", view === "files");
+      pane.classList.toggle("mode-split", isSplit);
+      pane.classList.toggle("split-horizontal", isSplit && orient === "horizontal");
+      pane.classList.toggle("split-vertical", isSplit && orient === "vertical");
+      const filesHost = pane.querySelector("#ws-files-host");
+      const splitResizer = pane.querySelector("#ws-split-resizer");
+      const termHost = pane.querySelector("#ws-terminal-host");
+      if (filesHost) filesHost.hidden = !showPane || !isFiles;
+      if (splitResizer) {
+        splitResizer.hidden = !showPane || !isSplit;
+        splitResizer.setAttribute("aria-orientation", orient === "vertical" ? "vertical" : "horizontal");
+      }
+      if (termHost) termHost.hidden = !showPane || !isTerminal;
       if (isFiles) applyWorkspacePaneClasses(pane, pod, getWsState(pod.id));
       else {
-        pane.classList.remove("has-file", "tree-visible");
+        pane.classList.remove("has-file", "tree-visible", "ws-files-compact");
         pane.dataset.breakpoint = workspaceBreakpoint();
       }
       const switcher = pane.querySelector("#ws-top-switcher");
       if (switcher) switcher.innerHTML = renderWsTopSwitcher(pod);
-      const filesHost = pane.querySelector("#ws-files-host");
-      const termHost = pane.querySelector("#ws-terminal-host");
-      if (filesHost) filesHost.hidden = !showPane || !isFiles;
-      if (termHost) termHost.hidden = !showPane || !isTerminal;
-      // Reveal the terminal (fit + focus) once when it becomes visible.
-      if (termHost && isTerminal && showPane && termHost.dataset.wasHidden === "1") {
-        focusActiveTerminal();
+      // Reveal the terminal (fit + focus) once when it becomes visible; if it
+      // was already visible (e.g. Files toggled on/off or split orientation
+      // flipped), refit without stealing focus from the active control.
+      if (termHost && isTerminal && showPane) {
+        if (termHost.dataset.wasHidden === "1") focusActiveTerminal();
+        else requestAnimationFrame(fitActiveTerminal);
       }
       if (termHost) termHost.dataset.wasHidden = termHost.hidden ? "1" : "0";
     }
@@ -16912,7 +17348,8 @@ function applyWorkspaceLayout() {
 }
 
 // Apply (or clear) a custom pixel width for #workspace-pane. When unset, inline
-// width/flex are cleared so the CSS defaults (including Terminal's wider one) win.
+// width/flex are cleared so the CSS defaults (including Terminal's and Split's
+// wider defaults) win.
 function applyWorkspaceSplit(pane) {
   pane = pane || $("#workspace-pane");
   if (!pane) return;
@@ -16920,7 +17357,7 @@ function applyWorkspaceSplit(pane) {
     pane.classList.remove("has-custom-split");
     pane.style.width = "";
     pane.style.flex = "";
-    applyWorkspaceTreeSplit();
+    applyWorkspaceInnerSplit(pane);
     return;
   }
   const px = state.workspaceSplitPx;
@@ -16928,22 +17365,129 @@ function applyWorkspaceSplit(pane) {
     pane.classList.remove("has-custom-split");
     pane.style.width = "";
     pane.style.flex = "";
-    applyWorkspaceTreeSplit();
+    applyWorkspaceInnerSplit(pane);
     return;
   }
   const shell = document.querySelector(".shell");
   const shellWidth = shell ? shell.clientWidth : window.innerWidth || 0;
+  const isSplit = pane.classList.contains("mode-split");
+  const isSplitVertical = isSplit && pane.classList.contains("split-vertical");
   const hasSideBySideViewer =
     pane.classList.contains("mode-files") &&
     pane.classList.contains("has-file") &&
     pane.dataset.breakpoint === "wide";
-  const minPx = hasSideBySideViewer ? WS_TREE_MIN_PX + WS_TREE_RESIZER_PX + WS_PREVIEW_MIN_SLIVER_PX : 220;
+  let minPx = 220;
+  if (isSplitVertical) {
+    minPx = WS_SPLIT_MIN_FILES_WIDTH_PX + WS_SPLIT_RESIZER_PX + WS_SPLIT_MIN_TERM_WIDTH_PX;
+  } else if (isSplit) {
+    minPx = 340;
+  } else if (hasSideBySideViewer) {
+    minPx = WS_TREE_MIN_PX + WS_TREE_RESIZER_PX + WS_PREVIEW_MIN_SLIVER_PX;
+  }
   const maxPx = Math.max(minPx, shellWidth - 380);
   const clamped = Math.min(Math.max(px, minPx), maxPx);
   pane.classList.add("has-custom-split");
   pane.style.width = clamped + "px";
   pane.style.flex = "0 0 " + clamped + "px";
-  applyWorkspaceTreeSplit();
+  applyWorkspaceInnerSplit(pane);
+}
+
+// Apply (or clear) the inner Files / Terminal split ratio inside #ws-split-body
+// when both panes are visible simultaneously, clamping each pane to a sensible
+// minimum width (vertical side-by-side) or minimum height (horizontal stacked).
+function applyWorkspaceInnerSplit(pane) {
+  pane = pane || $("#workspace-pane");
+  if (!pane) return;
+  const bodyEl = pane.querySelector("#ws-split-body");
+  const filesHost = pane.querySelector("#ws-files-host");
+  const termHost = pane.querySelector("#ws-terminal-host");
+  if (!filesHost || !termHost) return;
+  const isSplit = !pane.hidden && pane.classList.contains("mode-split");
+  if (!isSplit || !bodyEl) {
+    filesHost.style.flex = "";
+    filesHost.style.width = "";
+    filesHost.style.height = "";
+    termHost.style.flex = "";
+    termHost.style.width = "";
+    termHost.style.height = "";
+    syncCompactFilesClass(pane);
+    applyWorkspaceTreeSplit(filesHost);
+    return;
+  }
+  const ratio = state.workspaceSplitRatio !== null ? state.workspaceSplitRatio : 0.5;
+  const isVertical = pane.classList.contains("split-vertical");
+  if (isVertical) {
+    filesHost.style.height = "";
+    termHost.style.height = "";
+    const totalW = bodyEl.clientWidth || pane.clientWidth || 0;
+    const availW = Math.max(0, totalW - WS_SPLIT_RESIZER_PX);
+    if (availW >= WS_SPLIT_MIN_FILES_WIDTH_PX + WS_SPLIT_MIN_TERM_WIDTH_PX) {
+      const targetPx = Math.round(availW * ratio);
+      const clampedPx = Math.min(
+        Math.max(targetPx, WS_SPLIT_MIN_FILES_WIDTH_PX),
+        availW - WS_SPLIT_MIN_TERM_WIDTH_PX
+      );
+      filesHost.style.width = clampedPx + "px";
+      filesHost.style.flex = "0 0 " + clampedPx + "px";
+    } else {
+      const pct = (ratio * 100).toFixed(2);
+      filesHost.style.width = "";
+      filesHost.style.flex = `0 0 calc(${pct}% - ${WS_SPLIT_RESIZER_PX / 2}px)`;
+    }
+    termHost.style.width = "";
+    termHost.style.flex = "1 1 0%";
+  } else {
+    filesHost.style.width = "";
+    termHost.style.width = "";
+    const totalH = bodyEl.clientHeight || 0;
+    const availH = Math.max(0, totalH - WS_SPLIT_RESIZER_PX);
+    if (availH >= WS_SPLIT_MIN_PANE_HEIGHT_PX * 2) {
+      const targetPx = Math.round(availH * ratio);
+      const clampedPx = Math.min(
+        Math.max(targetPx, WS_SPLIT_MIN_PANE_HEIGHT_PX),
+        availH - WS_SPLIT_MIN_PANE_HEIGHT_PX
+      );
+      filesHost.style.height = clampedPx + "px";
+      filesHost.style.flex = "0 0 " + clampedPx + "px";
+    } else {
+      const pct = (ratio * 100).toFixed(2);
+      filesHost.style.height = "";
+      filesHost.style.flex = `0 0 calc(${pct}% - ${WS_SPLIT_RESIZER_PX / 2}px)`;
+    }
+    termHost.style.height = "";
+    termHost.style.flex = "1 1 0%";
+  }
+  syncCompactFilesClass(pane);
+  applyWorkspaceTreeSplit(filesHost);
+}
+
+function isWorkspaceFilesCompact(pane, breakpoint) {
+  breakpoint = breakpoint || (pane && pane.dataset.breakpoint) || workspaceBreakpoint();
+  if (breakpoint === "medium" || breakpoint === "phone") return true;
+  if (breakpoint === "narrow") return false;
+  if (!pane || !pane.classList.contains("mode-split")) return false;
+  const filesHost = pane.querySelector("#ws-files-host");
+  const w = (filesHost && filesHost.clientWidth) || (pane && pane.clientWidth) || 0;
+  if (w > 0 && w < WS_FILES_SIDE_BY_SIDE_MIN_PX) return true;
+  return false;
+}
+
+function syncCompactFilesClass(pane) {
+  const pod = selectedPod();
+  if (!pane || !pod || !isWorkspaceFilesVisible()) return;
+  const ws = getWsState(pod.id);
+  const breakpoint = workspaceBreakpoint();
+  const hasFile = hasWorkspaceViewerOpen(ws);
+  pane.dataset.breakpoint = breakpoint;
+  pane.classList.toggle("has-file", hasFile);
+  const compact = isWorkspaceFilesCompact(pane, breakpoint);
+  const treeVisible = !hasFile || !compact || Boolean(ws && ws.showTreeInCompactViewer);
+  pane.classList.toggle("ws-files-compact", compact);
+  pane.classList.toggle("tree-visible", treeVisible);
+  const host = workspaceFilesHost();
+  if (host && host.innerHTML !== "") {
+    flushPendingViewerTargetScroll(host, ws);
+  }
 }
 
 // Apply (or clear) a custom pixel width for .ws-tree-rail inside #ws-files-host
@@ -16958,7 +17502,8 @@ function applyWorkspaceTreeSplit(host) {
   if (!rail) return;
   const viewer = host.querySelector(".ws-viewer-col");
   const bp = pane.dataset.breakpoint || workspaceBreakpoint();
-  const sideBySide = Boolean(viewer) && pane.classList.contains("has-file") && (bp === "wide" || bp === "narrow");
+  const compact = pane.classList.contains("ws-files-compact");
+  const sideBySide = Boolean(viewer) && pane.classList.contains("has-file") && !compact && (bp === "wide" || bp === "narrow");
   if (!sideBySide || state.workspaceTreePx === null) {
     rail.style.width = "";
     rail.style.flex = "";
@@ -16974,25 +17519,47 @@ function applyWorkspaceTreeSplit(host) {
   rail.style.flex = "0 0 " + clamped + "px";
 }
 
-function renderWsTopSwitcher(pod) {
+function renderWsSplitOrientationBtn() {
+  if (!isWorkspaceSplitVisible()) return "";
+  const orient = effectiveSplitOrientation();
+  const canFlip = canFlipSplitOrientation();
+  const isVert = orient === "vertical";
+  const icon = isVert
+    ? `<svg class="ws-orient-icon" width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><line x1="7" y1="1.5" x2="7" y2="12.5" stroke="currentColor" stroke-width="1.4"/></svg>`
+    : `<svg class="ws-orient-icon" width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="11" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><line x1="1.5" y1="7" x2="12.5" y2="7" stroke="currentColor" stroke-width="1.4"/></svg>`;
+  const label = isVert ? "Vertical" : "Horizontal";
+  const tip = isVert
+    ? canFlip
+      ? "Vertical split (Files & Terminal side-by-side) — click to switch to horizontal stacked split"
+      : "Vertical split (Files & Terminal side-by-side) — make window taller to allow stacked split"
+    : canFlip
+      ? "Horizontal split (Files top, Terminal bottom) — click to switch to vertical side-by-side split"
+      : "Horizontal split (Files top, Terminal bottom) — widen window to allow vertical side-by-side split";
+  return `<button type="button" class="ws-orient-btn" data-action="toggle-workspace-split-orientation" ${canFlip ? "" : "disabled"} title="${escAttr(tip)}" aria-label="${escAttr(tip)}">${icon}<span class="ws-orient-label">${label}</span></button>`;
+}
+
+function renderWsTopSwitcher(_pod) {
   // In narrow/phone single-pane mode the top header already renders the view
   // switcher above #workspace-pane, so omit the duplicate pane-level bar.
   if (isNarrowWorkspace()) return "";
   return `
     <div class="ws-view-bar">
       ${renderWsViewPill()}
+      ${renderWsSplitOrientationBtn()}
       <button type="button" class="icon-btn ws-view-close" data-action="set-workspace-view" data-view="hidden" title="Hide panel" aria-label="Hide panel">×</button>
     </div>`;
 }
 
-// Set the responsive classes (breakpoint, has-file, tree-visible) that drive
-// how the tree rail + viewer columns share the pane's width.
-function applyWorkspacePaneClasses(pane, pod, ws) {
+// Set the responsive classes (breakpoint, ws-files-compact, has-file, tree-visible)
+// that drive how the tree rail + viewer columns share the Files pane's width.
+function applyWorkspacePaneClasses(pane, _pod, ws) {
   const breakpoint = workspaceBreakpoint();
   const hasFile = hasWorkspaceViewerOpen(ws);
-  const treeVisible = !hasFile || breakpoint === "wide" || breakpoint === "narrow" || Boolean(ws && ws.showTreeInCompactViewer);
   pane.dataset.breakpoint = breakpoint;
   pane.classList.toggle("has-file", hasFile);
+  const compact = isWorkspaceFilesCompact(pane, breakpoint);
+  const treeVisible = !hasFile || !compact || Boolean(ws && ws.showTreeInCompactViewer);
+  pane.classList.toggle("ws-files-compact", compact);
   pane.classList.toggle("tree-visible", treeVisible);
 }
 
@@ -17030,15 +17597,36 @@ function renderPaneSwitcher() {
     </div>`;
 }
 
-// Compact segmented control for wide/medium thread-head + workspace top bar.
+// Compact Files / Terminal toggle control for wide/medium thread-head + workspace
+// top bar. When `canSplitWorkspace()` is true, Files and Terminal toggle
+// independently so both can be open simultaneously.
 function renderWsViewPill() {
   const pod = selectedPod();
   const live = Boolean(pod && pod.vm_status && pod.vm_status.tmux_active);
-  const v = state.workspaceView;
+  const v = activeWorkspaceView();
+  const filesOn = v === "files" || v === "split";
+  const termOn = v === "terminal" || v === "split";
+  const canSplit = canSplitWorkspace();
+  const filesTitle =
+    filesOn && termOn
+      ? "Hide Files (keep Terminal open)"
+      : filesOn
+        ? "Hide Files"
+        : termOn && canSplit
+          ? "Show Files alongside Terminal"
+          : "Show Files";
+  const termTitle =
+    termOn && filesOn
+      ? "Hide Terminal (keep Files open)"
+      : termOn
+        ? "Hide Terminal"
+        : filesOn && canSplit
+          ? "Show Terminal alongside Files"
+          : "Show Terminal";
   return `
     <div class="ws-view-pill">
-      <button type="button" class="ws-view-pill-btn ${v === "files" ? "active" : ""}" data-action="set-workspace-view" data-view="files">📁 Files</button>
-      <button type="button" class="ws-view-pill-btn ${v === "terminal" ? "active" : ""}" data-action="set-workspace-view" data-view="terminal">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
+      <button type="button" class="ws-view-pill-btn ${filesOn ? "active" : ""}" data-action="set-workspace-view" data-view="files" aria-pressed="${filesOn}" title="${escAttr(filesTitle)}">📁 Files</button>
+      <button type="button" class="ws-view-pill-btn ${termOn ? "active" : ""}" data-action="set-workspace-view" data-view="terminal" aria-pressed="${termOn}" title="${escAttr(termTitle)}">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
     </div>`;
 }
 
@@ -17120,12 +17708,14 @@ function renderTreeChildren(ws, dirPath, depth, rows) {
 
 function renderWorkspaceTreeHeader(pod, ws) {
   const rootActive = Boolean(ws && !ws.filePath && ws.dirPath === "/workspace");
+  const showPreviewBtn = Boolean(ws && ws.showTreeInCompactViewer && hasWorkspaceViewerOpen(ws));
   return `
     <div class="ws-tree-title-row">
       <div class="ws-tree-title">
         <span class="ws-tree-title-icon">📂</span>
         <span class="ws-tree-title-text ${rootActive ? "active" : ""}" data-action="ws-open-dir" data-path="/workspace" draggable="true" data-ws-drag-path="/workspace" data-ws-drag-kind="dir" title="Click to preview /workspace · Drag into chat to reference">/workspace</span>
       </div>
+      ${showPreviewBtn ? `<button type="button" class="btn small ghost ws-tree-preview-btn" data-action="ws-toggle-tree" title="Return to open preview">Preview →</button>` : ""}
     </div>
     <div class="ws-tree-actions-row">
       <button type="button" class="btn small ghost" data-action="ws-upload-pick" title="Upload files into /workspace">⬆ Upload</button>
@@ -17145,7 +17735,7 @@ function renderLineNumberedCode(content, ws) {
           const n = i + 1;
           const inHl = ws.startLine > 0 && n >= ws.startLine && n <= (ws.endLine || ws.startLine);
           const body = res.highlighted ? line || " " : esc(line) || " ";
-          return `<div class="fv-line ${inHl ? "highlighted" : ""}" id="fv-line-${n}"><span class="fv-ln" data-action="ws-click-line" data-line="${n}">${n}</span><span class="${codeCls}">${body}</span></div>`;
+          return `<div class="fv-line ${inHl ? "highlighted" : ""}" id="fv-line-${n}" data-line="${n}"><span class="fv-ln" data-action="ws-click-line" data-line="${n}">${n}</span><span class="${codeCls}">${body}</span></div>`;
         })
         .join("")}</div>
     </div>`;
@@ -17212,6 +17802,18 @@ function renderFileBody(ws, pod) {
   return renderTruncatedBanner(f) + renderLineNumberedCode(f.content, ws);
 }
 
+function renderViewerTargetBadge(ws) {
+  if (!ws) return "";
+  if (ws.file && ws.file.kind === "markdown" && ws.mdView === "rendered" && ws.anchor) {
+    const label = ws.anchor.length > 28 ? ws.anchor.slice(0, 28) + "…" : ws.anchor;
+    return `<button type="button" class="btn small ghost fv-line-badge" data-action="ws-jump-highlight" title="${escAttr(`Jump to #${ws.anchor}`)}">#${esc(label)}</button><button type="button" class="btn small ghost" data-action="ws-clear-highlight" title="Clear section target">×</button>`;
+  }
+  if (ws.startLine > 0) {
+    return `<button type="button" class="btn small ghost fv-line-badge" data-action="ws-jump-highlight" title="Jump to highlighted line">L${ws.startLine}${ws.endLine > ws.startLine ? "–" + ws.endLine : ""}</button><button type="button" class="btn small ghost" data-action="ws-clear-highlight" title="Clear highlight">×</button>`;
+  }
+  return "";
+}
+
 function renderViewerHeader(ws, pod) {
   const f = ws.file;
   const { dlName, dlHref } = workspaceFileDownloadAttrs(f);
@@ -17223,13 +17825,9 @@ function renderViewerHeader(ws, pod) {
     ? [["rendered", "Preview"], ["raw", "Raw"]]
     : [["rendered", "Rendered"], ["raw", "Raw"]];
   const copyBtn = f && f.content ? `<button type="button" class="btn small ghost" data-action="ws-copy" title="Copy content">Copy</button>` : "";
-  const lineBadge = ws.startLine > 0
-    ? `<button type="button" class="btn small ghost fv-line-badge" data-action="ws-jump-highlight" title="Jump to highlighted line">L${ws.startLine}${ws.endLine > ws.startLine ? "–" + ws.endLine : ""}</button><button type="button" class="btn small ghost" data-action="ws-clear-highlight" title="Clear highlight">×</button>`
-    : "";
-  const breakpoint = workspaceBreakpoint();
-  const treeToggle = breakpoint === "medium" || breakpoint === "phone"
-    ? `<button type="button" class="btn small ghost" data-action="ws-toggle-tree" title="${breakpoint === "phone" ? "Back to tree" : "Toggle tree"}">${breakpoint === "phone" ? "← Tree" : "🌲 Tree"}</button>`
-    : "";
+  const lineBadge = renderViewerTargetBadge(ws);
+  const isPhone = workspaceBreakpoint() === "phone";
+  const treeToggle = `<button type="button" class="btn small ghost ws-tree-toggle-btn" data-action="ws-toggle-tree" title="${isPhone ? "Back to tree" : "Toggle tree"}">${isPhone ? "← Tree" : "🌲 Tree"}</button>`;
   const langInfo =
     f && f.content != null && (f.kind === "text" || ((isMarkdown || isSvg) && ws.mdView === "raw"))
       ? detectCodeLanguage(f.path || f.name || ws.filePath, f.content)
@@ -17302,11 +17900,8 @@ function renderDirectoryViewerHeader(ws, pod, entries) {
   const sort = ws.gallerySort || "name";
   const order = ws.galleryOrder || "asc";
   const zoom = ws.galleryZoom;
-  const breakpoint = workspaceBreakpoint();
-  const treeToggle =
-    breakpoint === "medium" || breakpoint === "phone"
-      ? `<button type="button" class="btn small ghost" data-action="ws-toggle-tree" title="${breakpoint === "phone" ? "Back to tree" : "Toggle tree"}">${breakpoint === "phone" ? "← Tree" : "🌲 Tree"}</button>`
-      : "";
+  const isPhone = workspaceBreakpoint() === "phone";
+  const treeToggle = `<button type="button" class="btn small ghost ws-tree-toggle-btn" data-action="ws-toggle-tree" title="${isPhone ? "Back to tree" : "Toggle tree"}">${isPhone ? "← Tree" : "🌲 Tree"}</button>`;
   return `
     <div class="ws-viewer-header">
       <div class="ws-viewer-breadcrumb">
@@ -17445,6 +18040,71 @@ function renderViewerContent(pod, ws) {
   return header + `<div class="ws-body"><div class="ws-loading"><span class="spinner"></span> Loading…</div></div>`;
 }
 
+function scrollAndFlashCodeLines(pane, startLine, endLine, shouldFlash = true) {
+  if (!pane || !(startLine > 0)) return false;
+  const last = endLine && endLine >= startLine ? endLine : startLine;
+  const lineEl = pane.querySelector(`#fv-line-${startLine}`);
+  if (!lineEl) return false;
+  if (typeof lineEl.scrollIntoView === "function") {
+    lineEl.scrollIntoView({ block: "center" });
+  }
+  if (shouldFlash) {
+    const cap = Math.min(last, startLine + 200);
+    for (let n = startLine; n <= cap; n++) {
+      const el = n === startLine ? lineEl : pane.querySelector(`#fv-line-${n}`);
+      if (el) flashTargetElement(el);
+    }
+  }
+  return true;
+}
+
+function scrollViewerToActiveTarget(pane, ws, opts = {}) {
+  if (!pane || !ws || !ws.file) return false;
+  const flash = opts.flash !== false;
+  if (ws.file.kind === "markdown" && ws.mdView === "rendered" && ws.anchor) {
+    const mdHost = pane.querySelector(".ws-md-rendered");
+    const heading = findHeadingByAnchor(mdHost, ws.anchor);
+    if (heading) {
+      if (typeof heading.scrollIntoView === "function") {
+        heading.scrollIntoView({ block: "start" });
+      }
+      if (flash) flashTargetElement(heading);
+      return true;
+    }
+  }
+  if (ws.startLine > 0) {
+    return scrollAndFlashCodeLines(pane, ws.startLine, ws.endLine, flash);
+  }
+  return false;
+}
+
+function isViewerHiddenBehindCompactTree(pane, ws) {
+  if (!pane || !ws || !ws.showTreeInCompactViewer) return false;
+  return pane.classList.contains("ws-files-compact") || pane.dataset.breakpoint === "phone";
+}
+
+function hasPendingViewerTargetScroll(pane, ws) {
+  return Boolean(
+    ws &&
+      ws._needsTargetScroll &&
+      ws.file &&
+      (ws.anchor || ws.startLine > 0) &&
+      !isViewerHiddenBehindCompactTree(pane || $("#workspace-pane"), ws)
+  );
+}
+
+function flushPendingViewerTargetScroll(hostOrPane, ws) {
+  if (!hostOrPane || !ws || !ws.file || !ws._needsTargetScroll || !(ws.anchor || ws.startLine > 0)) {
+    return;
+  }
+  const wsPane = $("#workspace-pane");
+  if (isViewerHiddenBehindCompactTree(wsPane, ws)) return;
+  ws._needsTargetScroll = false;
+  requestAnimationFrame(() => {
+    scrollViewerToActiveTarget(hostOrPane, ws, { flash: true });
+  });
+}
+
 function postProcessViewer(pane, pod, ws) {
   if (ws.file && ws.file.kind === "markdown" && ws.mdView === "rendered") {
     const mdHost = pane.querySelector(".ws-md-rendered");
@@ -17461,13 +18121,7 @@ function postProcessViewer(pane, pod, ws) {
       hydrateVisuals(mdHost, pod);
     }
   }
-  if (ws._jumpToHighlight && ws.file && ws.startLine > 0) {
-    ws._jumpToHighlight = false;
-    requestAnimationFrame(() => {
-      const lineEl = pane.querySelector(`#fv-line-${ws.startLine}`);
-      if (lineEl && lineEl.scrollIntoView) lineEl.scrollIntoView({ block: "center" });
-    });
-  }
+  flushPendingViewerTargetScroll(pane, ws);
 }
 
 function wsSignature(pod, ws) {
@@ -17485,7 +18139,9 @@ function wsSignature(pod, ws) {
     ws.mdView,
     ws.startLine,
     ws.endLine,
+    ws.anchor || "",
     ws.showTreeInCompactViewer ? 1 : 0,
+    workspaceBreakpoint() === "phone" ? 1 : 0,
     ws.gallerySort,
     ws.galleryOrder,
     ws.galleryZoom,
@@ -17519,11 +18175,7 @@ function wsSignature(pod, ws) {
 function updateFileToolbarBadge(pane, ws) {
   const slot = pane && pane.querySelector(".ws-line-badge-slot");
   if (!slot) return;
-  if (ws.startLine > 0) {
-    slot.innerHTML = `<button type="button" class="btn small ghost fv-line-badge" data-action="ws-jump-highlight" title="Jump to highlighted line">L${ws.startLine}${ws.endLine > ws.startLine ? "–" + ws.endLine : ""}</button><button type="button" class="btn small ghost" data-action="ws-clear-highlight" title="Clear highlight">×</button>`;
-  } else {
-    slot.innerHTML = "";
-  }
+  slot.innerHTML = renderViewerTargetBadge(ws);
 }
 
 function workspaceFilesHost() {
@@ -17586,12 +18238,12 @@ function renderWorkspacePane(pod, ws) {
   const treeScrollLeft = oldTreeScroll ? oldTreeScroll.scrollLeft : 0;
   const viewerScrollTop = oldViewerScroll ? oldViewerScroll.scrollTop : 0;
   const viewerScrollLeft = oldViewerScroll ? oldViewerScroll.scrollLeft : 0;
-  const jumpingToHighlight = Boolean(ws._jumpToHighlight && ws.file && ws.startLine > 0);
 
   host.dataset.podId = pod.id;
   host.dataset.locked = String(lockedNow);
   host.dataset.signature = wsSignature(pod, ws);
   applyWorkspacePaneClasses(pane, pod, ws);
+  const jumpingToHighlight = hasPendingViewerTargetScroll(pane, ws);
 
   host.innerHTML = `
     <div class="ws-tree-rail">
@@ -17662,17 +18314,20 @@ function renderWorkspaceViewer(pod, ws, opts = {}) {
   const col = host.querySelector(".ws-viewer-col");
   if (!col) {
     renderWorkspacePane(pod, ws);
+    const pane = $("#workspace-pane");
+    if (pane) applyWorkspaceSplit(pane);
+    if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
     return;
   }
   const focusSnap = captureWorkspaceFocusWithin(col);
   const oldScroll = col.querySelector(WS_VIEWER_SCROLL_SEL);
   const prevTop = oldScroll ? oldScroll.scrollTop : 0;
   const prevLeft = oldScroll ? oldScroll.scrollLeft : 0;
-  const keepScroll = opts.preserveScroll !== false && !Boolean(ws._jumpToHighlight && ws.file && ws.startLine > 0);
 
   host.dataset.signature = wsSignature(pod, ws);
   const pane = $("#workspace-pane");
   if (pane) applyWorkspacePaneClasses(pane, pod, ws);
+  const keepScroll = opts.preserveScroll !== false && !hasPendingViewerTargetScroll(pane, ws);
   col.innerHTML = renderViewerContent(pod, ws);
   const newScroll = col.querySelector(WS_VIEWER_SCROLL_SEL);
   if (newScroll && keepScroll) {
@@ -17713,8 +18368,11 @@ function revealWorkspacePath(host, ws) {
 function renderWorkspacePaneIfVisible(podId) {
   if (!isWorkspaceFilesVisibleForPod(podId)) return;
   const pod = state.pods.find((p) => p.id === podId);
-  if (!pod) return;
+  const pane = $("#workspace-pane");
+  if (!pod || !pane) return;
   renderWorkspacePane(pod, getWsState(podId));
+  applyWorkspaceSplit(pane);
+  if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
 }
 
 function renderWorkspaceTreeIfVisible(podId) {
@@ -17749,17 +18407,25 @@ function syncWorkspacePane() {
   const pane = $("#workspace-pane");
   if (!pane || !pod) return;
   if (pane.hidden) return;
-  if (activeWorkspaceView() === "terminal") {
+  if (isWorkspaceTerminalVisible()) {
     syncTerminalPane(pod);
-    return;
   }
+  if (!isWorkspaceFilesVisible()) return;
   const ws = getWsState(pod.id);
   const podLocked = isPodLocked(pod);
   if (podLocked) {
     cancelWorkspaceAutoRefresh(ws);
+    if (ws.filePath || ws.dirPath || ws.file || ws.anchor || ws._needsTargetScroll || ws.showTreeInCompactViewer) {
+      closeWorkspaceFile(ws);
+    }
+    ws.dirEntries.clear();
+    ws.dirErrors.clear();
+    ws.loadingDirs.clear();
     ws.locked = true;
     ws.hydratedTree = false;
+    ws.hydratingTree = false;
     ws.pendingTarget = null;
+    ws._revealPath = null;
     const host = workspaceFilesHost();
     const sig = wsSignature(pod, ws);
     if (host && host.dataset.podId === pod.id && host.dataset.signature === sig && host.innerHTML !== "") {
@@ -17771,7 +18437,13 @@ function syncWorkspacePane() {
   if (ws.pendingTarget) {
     const t = ws.pendingTarget;
     ws.pendingTarget = null;
-    openWorkspaceTarget(pod.id, t.path, { startLine: t.startLine, endLine: t.endLine, isDir: t.isDir, reveal: true });
+    openWorkspaceTarget(pod.id, t.path, {
+      startLine: t.startLine,
+      endLine: t.endLine,
+      anchor: t.anchor || "",
+      isDir: t.isDir,
+      reveal: true,
+    });
     return;
   }
   // If an encrypted Pod was just unlocked, clear the stale locked error and reload.
@@ -17800,9 +18472,45 @@ function syncWorkspacePane() {
 function setWorkspaceView(view, opts = {}) {
   if (isNarrowWorkspace()) {
     setMobileActivePane(view === "files" || view === "terminal" ? view : "chat", { skipLayout: true });
-  } else {
-    if (!opts.force && view === state.workspaceView) view = "hidden";
-    state.workspaceView = view;
+  } else if (view === "hidden") {
+    state.workspaceView = "hidden";
+    persistWorkspaceView();
+  } else if (view === "split") {
+    state.workspaceView = canSplitWorkspace() ? "split" : state.workspacePrimaryPane || "files";
+    persistWorkspaceView();
+  } else if (view === "files" || view === "terminal") {
+    const eff = activeWorkspaceView();
+    const filesOn = eff === "files" || eff === "split";
+    const termOn = eff === "terminal" || eff === "split";
+    const canSplit = canSplitWorkspace();
+    if (opts.force) {
+      state.workspacePrimaryPane = view;
+      persistWorkspacePrimaryPane();
+      if (canSplit) {
+        const nextFiles = view === "files" ? true : filesOn;
+        const nextTerm = view === "terminal" ? true : termOn;
+        state.workspaceView = nextFiles && nextTerm ? "split" : nextFiles ? "files" : "terminal";
+      } else {
+        state.workspaceView = view;
+      }
+    } else if (canSplit) {
+      const nextFiles = view === "files" ? !filesOn : filesOn;
+      const nextTerm = view === "terminal" ? !termOn : termOn;
+      if (view === "files" && nextFiles) state.workspacePrimaryPane = "files";
+      else if (view === "terminal" && nextTerm) state.workspacePrimaryPane = "terminal";
+      else if (nextFiles) state.workspacePrimaryPane = "files";
+      else if (nextTerm) state.workspacePrimaryPane = "terminal";
+      persistWorkspacePrimaryPane();
+      state.workspaceView = nextFiles && nextTerm ? "split" : nextFiles ? "files" : nextTerm ? "terminal" : "hidden";
+    } else {
+      if (eff === view) {
+        state.workspaceView = "hidden";
+      } else {
+        state.workspaceView = view;
+        state.workspacePrimaryPane = view;
+        persistWorkspacePrimaryPane();
+      }
+    }
     persistWorkspaceView();
   }
   applyWorkspaceLayout();
@@ -17810,7 +18518,30 @@ function setWorkspaceView(view, opts = {}) {
   if (selectedBot()) updateThreadHead(selectedBot());
 }
 
+function toggleWorkspaceSplitOrientation() {
+  if (!canFlipSplitOrientation()) return;
+  const cur = effectiveSplitOrientation();
+  state.workspaceSplitOrientation = cur === "vertical" ? "horizontal" : "vertical";
+  persistWorkspaceSplitOrientation();
+  applyWorkspaceLayout();
+  syncWorkspacePane();
+  requestAnimationFrame(fitActiveTerminal);
+}
+
+function ensureWorkspaceFilesOpen() {
+  state.workspacePrimaryPane = "files";
+  persistWorkspacePrimaryPane();
+  if (state.workspaceView === "files" || state.workspaceView === "split") return;
+  if (state.workspaceView === "terminal" && canSplitWorkspace()) {
+    state.workspaceView = "split";
+  } else {
+    state.workspaceView = "files";
+  }
+  persistWorkspaceView();
+}
+
 function closeWorkspaceFile(ws) {
+  ws._loadReqId = (ws._loadReqId || 0) + 1;
   ws.dirPath = "";
   ws.filePath = "";
   ws.file = null;
@@ -17818,12 +18549,13 @@ function closeWorkspaceFile(ws) {
   ws.fileError = "";
   ws.fileDeleted = false;
   ws._openFileModTime = "";
-  ws._jumpToHighlight = false;
   ws.editorDirty = false;
   ws.dirtyNoticeSig = "";
   ws.mdView = "rendered";
   ws.startLine = 0;
   ws.endLine = 0;
+  ws.anchor = "";
+  ws._needsTargetScroll = false;
   ws.showTreeInCompactViewer = false;
   ws._openedFileFromTree = false;
   ws._enteredGalleryFromTree = false;
@@ -17843,14 +18575,14 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
       setMobileActivePane("files", { skipLayout: true });
     }
   } else {
-    state.workspaceView = "files";
-    persistWorkspaceView();
+    ensureWorkspaceFilesOpen();
   }
   const ws = getWsState(podId);
   const prevDir = ws.dirPath;
   const prevFile = ws.filePath;
   const prevWasTree = !prevFile && !prevDir;
   const prevEnteredGalleryFromTree = Boolean(ws._enteredGalleryFromTree);
+  const wasShowingCompactTree = Boolean(ws.showTreeInCompactViewer);
   const isDir = Boolean(opts.isDir) || p === "/workspace";
 
   // Auto-expand every ancestor so the target row is visible in the tree.
@@ -17867,6 +18599,7 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
   for (const d of dirs) void ensureWorkspaceDir(podId, d);
 
   ws._revealPath = p;
+  ws.showTreeInCompactViewer = false;
   applyWorkspaceLayout();
   if (isDir) {
     closeWorkspaceFile(ws);
@@ -17874,26 +18607,38 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
     ws._enteredGalleryFromTree = prevWasTree ? p !== "/workspace" : prevEnteredGalleryFromTree;
     if (wasInFiles && !opts.fromBack) {
       if (prevFile) {
-        // Jumping from a file viewer to an ancestor directory via breadcrumb.
-        const stepsUp = Math.max(1, pathDepth(prevFile) - pathDepth(p));
+        // Jumping from a file viewer (or its compact tree overlay) to an ancestor directory.
+        const stepsUp = Math.max(1, pathDepth(prevFile) - pathDepth(p)) + (wasShowingCompactTree ? 1 : 0);
         popMobileWsLayers(stepsUp);
       } else if (prevWasTree) {
         pushMobileBackLayer("ws");
       } else if (p !== prevDir) {
-        const diff = pathDepth(p) - pathDepth(prevDir);
+        const diff = pathDepth(p) - pathDepth(prevDir) - (wasShowingCompactTree ? 1 : 0);
         if (diff > 0) pushMobileBackLayer("ws");
         else if (diff < 0) popMobileWsLayers(-diff);
+      } else if (wasShowingCompactTree) {
+        popMobileWsLayers(1);
       }
     }
     if (!ws.dirEntries.has(p)) void ensureWorkspaceDir(podId, p);
     renderWorkspacePaneIfVisible(podId);
   } else {
-    ws._openedFileFromTree = prevWasTree;
-    ws._enteredGalleryFromTree = prevWasTree ? false : prevEnteredGalleryFromTree;
-    if (wasInFiles && !opts.fromBack && p !== prevFile) {
-      pushMobileBackLayer("ws");
+    if (p !== prevFile) {
+      ws._openedFileFromTree = prevWasTree;
+      ws._enteredGalleryFromTree = prevWasTree ? false : prevEnteredGalleryFromTree;
     }
-    loadWorkspaceFile(podId, p, { startLine: opts.startLine || 0, endLine: opts.endLine || opts.startLine || 0 });
+    if (wasInFiles && !opts.fromBack) {
+      if (p === prevFile) {
+        if (wasShowingCompactTree) popMobileWsLayers(1);
+      } else if (!wasShowingCompactTree) {
+        pushMobileBackLayer("ws");
+      }
+    }
+    loadWorkspaceFile(podId, p, {
+      startLine: opts.startLine || 0,
+      endLine: opts.endLine || opts.startLine || 0,
+      anchor: opts.anchor || "",
+    });
   }
   if (selectedBot()) updateThreadHead(selectedBot());
 }
@@ -17906,14 +18651,14 @@ function openWorkspaceDirectory(podId, dirPath, opts = {}) {
   if (narrow) {
     setMobileActivePane("files", { skipLayout: true });
   } else {
-    state.workspaceView = "files";
-    persistWorkspaceView();
+    ensureWorkspaceFilesOpen();
   }
   const ws = getWsState(podId);
   const prevDir = ws.dirPath;
   const prevFile = ws.filePath;
   const prevWasTree = !prevFile && !prevDir;
   const prevEnteredGalleryFromTree = Boolean(ws._enteredGalleryFromTree);
+  const wasShowingCompactTree = Boolean(ws.showTreeInCompactViewer);
   closeWorkspaceFile(ws);
   ws.dirPath = normalized;
   ws._enteredGalleryFromTree = opts.preserveGalleryOrigin
@@ -17923,14 +18668,16 @@ function openWorkspaceDirectory(podId, dirPath, opts = {}) {
       : prevEnteredGalleryFromTree;
   if (wasInFiles && !opts.fromBack) {
     if (prevFile) {
-      const stepsUp = Math.max(1, pathDepth(prevFile) - pathDepth(normalized));
+      const stepsUp = Math.max(1, pathDepth(prevFile) - pathDepth(normalized)) + (wasShowingCompactTree ? 1 : 0);
       popMobileWsLayers(stepsUp);
     } else if (prevWasTree) {
       pushMobileBackLayer("ws");
     } else if (normalized !== prevDir) {
-      const diff = pathDepth(normalized) - pathDepth(prevDir);
+      const diff = pathDepth(normalized) - pathDepth(prevDir) - (wasShowingCompactTree ? 1 : 0);
       if (diff > 0) pushMobileBackLayer("ws");
       else if (diff < 0) popMobileWsLayers(-diff);
+    } else if (wasShowingCompactTree) {
+      popMobileWsLayers(1);
     }
   }
   const dirs = [];
@@ -17960,6 +18707,9 @@ function stepBackInMobileFiles() {
     ws.showTreeInCompactViewer = false;
     const pane = $("#workspace-pane");
     if (pane) applyWorkspacePaneClasses(pane, pod, ws);
+    renderWorkspaceTreeIfVisible(pod.id);
+    const host = workspaceFilesHost();
+    if (host) flushPendingViewerTargetScroll(host, ws);
     return true;
   }
   if (ws.filePath) {
@@ -18103,36 +18853,104 @@ function collapseAllWorkspaceFolders(podId) {
   renderWorkspaceTreeIfVisible(podId);
 }
 
+function applyViewerRetargetInPlace(podId) {
+  const pod = state.pods.find((p) => p.id === podId);
+  const selPod = selectedPod();
+  const pane = $("#workspace-pane");
+  if (!pod || !selPod || selPod.id !== podId || !pane || pane.hidden || !isWorkspaceFilesVisible()) {
+    return false;
+  }
+  const host = workspaceFilesHost();
+  const ws = getWsState(podId);
+  if (!host || host.dataset.podId !== podId || !host.querySelector(".ws-viewer-col") || !ws.file) {
+    return false;
+  }
+  const isSvg = Boolean(
+    ws.file.kind === "image" &&
+      ws.file.content != null &&
+      /\.svg$/i.test(ws.file.name || ws.file.path || "")
+  );
+  const wantMdRendered = ws.file.kind === "markdown" && ws.mdView === "rendered";
+  const wantCodeLines =
+    ws.file.kind === "text" || ((ws.file.kind === "markdown" || isSvg) && ws.mdView === "raw");
+  if (wantMdRendered) {
+    if (!host.querySelector(".ws-md-rendered")) return false;
+  } else if (wantCodeLines) {
+    if (!host.querySelector(".fv-lines")) return false;
+  } else {
+    return false;
+  }
+  applyWorkspacePaneClasses(pane, pod, ws);
+  if (!ws.showTreeInCompactViewer && host.querySelector(".ws-tree-preview-btn")) {
+    renderWorkspaceTree(pod, ws);
+  }
+  host.dataset.signature = wsSignature(pod, ws);
+  host.querySelectorAll(".fv-line").forEach((line) => {
+    const ln = parseInt(line.id.slice("fv-line-".length), 10);
+    const hl = ws.startLine > 0 && ln >= ws.startLine && ln <= (ws.endLine || ws.startLine);
+    line.classList.toggle("highlighted", hl);
+  });
+  updateFileToolbarBadge(host, ws);
+  revealWorkspacePath(host, ws);
+  flushPendingViewerTargetScroll(host, ws);
+  return true;
+}
+
 async function loadWorkspaceFile(podId, filePath, opts = {}) {
   const pod = state.pods.find((x) => x.id === podId);
   const ws = getWsState(podId);
+  const reqId = (ws._loadReqId = (ws._loadReqId || 0) + 1);
+  const startLine = opts.startLine || 0;
+  const endLine = opts.endLine || startLine || 0;
+  const anchor = normalizeAnchorInput(opts.anchor || "");
+  const prevMdView = ws.mdView;
+  const sameOpenFile =
+    !opts.forceReload &&
+    ws.filePath === filePath &&
+    Boolean(ws.file) &&
+    !ws.fileLoading &&
+    !ws.fileError &&
+    !ws.fileDeleted;
+
   ws.dirPath = "";
   ws.filePath = filePath;
-  ws.startLine = opts.startLine || 0;
-  ws.endLine = opts.endLine || 0;
-  ws._jumpToHighlight = Boolean(ws.startLine > 0);
+  if (!opts.preserveCompactTree) ws.showTreeInCompactViewer = false;
+  ws.startLine = startLine;
+  ws.endLine = endLine;
+  ws.anchor = anchor;
   if (opts.mdView) ws.mdView = opts.mdView;
-  else if (opts.startLine > 0) ws.mdView = "raw";
+  else if (anchor) ws.mdView = "rendered";
+  else if (startLine > 0) ws.mdView = "raw";
   else ws.mdView = "rendered";
-  ws.fileLoading = true;
+  ws._needsTargetScroll = Boolean(anchor || startLine > 0);
   ws.fileError = "";
   ws.fileDeleted = false;
   ws.editorDirty = false;
   ws.dirtyNoticeSig = "";
   ws.fileCacheBust = Date.now();
   ws.locked = false;
-  ws.file = null;
   const parentEntries = ws.dirEntries.get(parentDir(filePath));
   const dirEnt = parentEntries ? parentEntries.find((e) => e.path === filePath) : null;
   ws._openFileModTime = (dirEnt && dirEnt.mod_time) || "";
-  renderWorkspacePaneIfVisible(podId);
+
+  if (!sameOpenFile) {
+    ws.fileLoading = true;
+    ws.file = null;
+    renderWorkspacePaneIfVisible(podId);
+  }
+
   try {
     const res = await api(`/api/pods/${encodeURIComponent(podId)}/workspace/view?path=${encodeURIComponent(filePath)}`);
-    if (ws.filePath !== filePath) return;
+    if (reqId !== ws._loadReqId || ws.filePath !== filePath || isPodLocked(pod)) return;
+    const unchanged = sameOpenFile && ws.file && workspacePreviewUnchanged(ws.file, res);
     ws.file = res;
     ws.fileLoading = false;
+    ws._needsTargetScroll = Boolean(anchor || startLine > 0);
+    if (unchanged && ws.mdView === prevMdView && applyViewerRetargetInPlace(podId)) {
+      return;
+    }
   } catch (e) {
-    if (ws.filePath !== filePath) return;
+    if (reqId !== ws._loadReqId || ws.filePath !== filePath) return;
     const msg = e.message || String(e);
     ws.fileLoading = false;
     if (/directory/i.test(msg) || /400/.test(msg)) {
@@ -18141,6 +18959,7 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
       openWorkspaceTarget(podId, filePath, { isDir: true });
       return;
     }
+    ws.file = null;
     ws.fileError = msg;
     ws.locked = isPodLocked(pod) || /423|locked/i.test(msg);
   }
@@ -18154,7 +18973,7 @@ function isWorkspaceFilesVisibleForPod(podId) {
   if (!selPod || selPod.id !== podId) return false;
   const pane = $("#workspace-pane");
   if (!pane || pane.hidden) return false;
-  return activeWorkspaceView() === "files";
+  return isWorkspaceFilesVisible();
 }
 
 function workspaceEntriesSignature(entries) {
@@ -18613,14 +19432,30 @@ function handleShowFileEvent(ev) {
   const botId = ev.bot_id || p.bot_id;
   const path = p.path || "";
   if (!podId || !path) return;
+  const startLine = p.start_line || p.line || 0;
+  const endLine = p.end_line || startLine || 0;
+  const anchor = normalizeAnchorInput(p.anchor || "");
   const selPod = selectedPod();
   const isSelected = botId === state.selectedBotId || (!botId && selPod && selPod.id === podId);
   if (isSelected) {
-    openWorkspaceTarget(podId, path, { startLine: p.start_line || 0, endLine: p.end_line || 0, isDir: Boolean(p.is_dir), reveal: true });
+    openWorkspaceTarget(podId, path, {
+      startLine,
+      endLine,
+      anchor,
+      isDir: Boolean(p.is_dir),
+      reveal: true,
+    });
   } else {
     // Store for this Pod without hijacking the currently-viewed Pod.
     const ws = getWsState(podId);
-    ws.pendingTarget = { path, startLine: p.start_line || 0, endLine: p.end_line || 0, isDir: Boolean(p.is_dir) };
+    ws.showTreeInCompactViewer = false;
+    ws.pendingTarget = {
+      path,
+      startLine,
+      endLine,
+      anchor,
+      isDir: Boolean(p.is_dir),
+    };
     if (isNarrowWorkspace() && state.mobileActivePane === "chat") {
       state.unreadShownFile = true;
       if (selectedBot()) updateThreadHead(selectedBot());
@@ -18956,7 +19791,7 @@ function wireWorkspaceDragDrop() {
   const pane = $("#workspace-pane");
   if (pane) {
     pane.addEventListener("dragover", (e) => {
-      if (activeWorkspaceView() !== "files") return;
+      if (!isWorkspaceFilesVisible()) return;
       const pod = selectedPod();
       if (!pod || isPodLocked(pod)) return;
       if (!hasExternalFileDrag(e)) return;
@@ -18985,7 +19820,7 @@ function wireWorkspaceDragDrop() {
     });
 
     pane.addEventListener("drop", (e) => {
-      if (activeWorkspaceView() !== "files") return;
+      if (!isWorkspaceFilesVisible()) return;
       const pod = selectedPod();
       if (!pod || isPodLocked(pod)) return;
       if (!hasExternalFileDrag(e)) return;
@@ -19221,6 +20056,8 @@ function createTerminalCtrl(podId) {
     pingTimer: 0,
     countdownTimer: 0,
     xtermContainer: null,
+    lastSentCols: 0,
+    lastSentRows: 0,
   };
 }
 
@@ -19268,6 +20105,8 @@ function disposePodTerminal(podId, opts = {}) {
     ctrl.fitAddon = null;
   }
   ctrl.xtermContainer = null;
+  ctrl.lastSentCols = 0;
+  ctrl.lastSentRows = 0;
   ctrl.status = opts.status || "off";
   if (opts.errorMsg !== undefined) ctrl.errorMsg = opts.errorMsg;
 }
@@ -19471,13 +20310,7 @@ function renderTerminalActive(host, pod, ctrl) {
     if (tb) tb.innerHTML = terminalToolbarHTML(pod, ctrl);
   }
   requestAnimationFrame(() => {
-    if (ctrl.fitAddon) {
-      try {
-        ctrl.fitAddon.fit();
-      } catch {
-        /* noop */
-      }
-    }
+    fitTerminalCtrl(ctrl);
     if (ctrl.term) ctrl.term.focus();
     startTerminalCountdown(ctrl, pod);
   });
@@ -19566,21 +20399,34 @@ function syncTerminalPane(pod) {
   renderTerminalHost(pod, host);
 }
 
+function sendTerminalResize(ctrl, opts = {}) {
+  if (!ctrl || !ctrl.term || !ctrl.ws || ctrl.ws.readyState !== WebSocket.OPEN) return;
+  const cols = ctrl.term.cols;
+  const rows = ctrl.term.rows;
+  if (!(cols > 0 && rows > 0)) return;
+  if (!opts.force && ctrl.lastSentCols === cols && ctrl.lastSentRows === rows) return;
+  ctrl.lastSentCols = cols;
+  ctrl.lastSentRows = rows;
+  ctrl.ws.send(JSON.stringify({ type: "resize", cols, rows }));
+}
+
+function fitTerminalCtrl(ctrl, opts = {}) {
+  if (!ctrl || !ctrl.term || !ctrl.fitAddon) return;
+  if (ctrl.xtermContainer && (ctrl.xtermContainer.clientWidth === 0 || ctrl.xtermContainer.clientHeight === 0)) return;
+  try {
+    ctrl.fitAddon.fit();
+  } catch {
+    /* noop */
+  }
+  sendTerminalResize(ctrl, opts);
+}
+
 function observeTerminalResize(ctrl) {
   if (!ctrl.xtermContainer) return;
   if (ctrl.resizeObserver) ctrl.resizeObserver.disconnect();
   ctrl.resizeObserver = new ResizeObserver(() => {
     requestAnimationFrame(() => {
-      if (!ctrl.term || !ctrl.fitAddon) return;
-      if (ctrl.xtermContainer && (ctrl.xtermContainer.clientWidth === 0 || ctrl.xtermContainer.clientHeight === 0)) return;
-      try {
-        ctrl.fitAddon.fit();
-      } catch {
-        /* noop */
-      }
-      if (ctrl.ws && ctrl.ws.readyState === WebSocket.OPEN && ctrl.term) {
-        ctrl.ws.send(JSON.stringify({ type: "resize", cols: ctrl.term.cols, rows: ctrl.term.rows }));
-      }
+      fitTerminalCtrl(ctrl);
     });
   });
   ctrl.resizeObserver.observe(ctrl.xtermContainer);
@@ -19590,16 +20436,7 @@ function fitActiveTerminal() {
   const pod = selectedPod();
   if (!pod) return;
   const ctrl = getTerminalCtrl(pod.id);
-  if (!ctrl || !ctrl.term || !ctrl.fitAddon) return;
-  if (ctrl.xtermContainer && (ctrl.xtermContainer.clientWidth === 0 || ctrl.xtermContainer.clientHeight === 0)) return;
-  try {
-    ctrl.fitAddon.fit();
-  } catch {
-    /* noop */
-  }
-  if (ctrl.ws && ctrl.ws.readyState === WebSocket.OPEN && ctrl.term) {
-    ctrl.ws.send(JSON.stringify({ type: "resize", cols: ctrl.term.cols, rows: ctrl.term.rows }));
-  }
+  fitTerminalCtrl(ctrl);
 }
 
 function focusActiveTerminal() {
@@ -19608,13 +20445,7 @@ function focusActiveTerminal() {
   const ctrl = getTerminalCtrl(pod.id);
   if (!ctrl || !ctrl.term) return;
   requestAnimationFrame(() => {
-    if (ctrl.fitAddon) {
-      try {
-        ctrl.fitAddon.fit();
-      } catch {
-        /* noop */
-      }
-    }
+    fitTerminalCtrl(ctrl);
     if (ctrl.term) ctrl.term.focus();
   });
 }
@@ -19650,13 +20481,7 @@ function handleTerminalTextMessage(pod, ctrl, data) {
       renderSidebar();
       updateTerminalToolbar(pod, ctrl);
       requestAnimationFrame(() => {
-        if (ctrl.fitAddon) {
-          try {
-            ctrl.fitAddon.fit();
-          } catch {
-            /* noop */
-          }
-        }
+        fitTerminalCtrl(ctrl, { force: true });
         if (ctrl.term) ctrl.term.focus();
         startTerminalCountdown(ctrl, pod);
       });
@@ -19808,9 +20633,17 @@ function connectPodTerminal(pod, mode) {
     });
   }
 
+  if (term.onResize) {
+    term.onResize(() => {
+      sendTerminalResize(ctrl);
+    });
+  }
+
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const cols = term.cols || 80;
   const rows = term.rows || 24;
+  ctrl.lastSentCols = cols;
+  ctrl.lastSentRows = rows;
   const wsUrl = `${proto}//${window.location.host}/api/pods/${encodeURIComponent(pod.id)}/terminal/ws?mode=${encodeURIComponent(mode)}&cols=${cols}&rows=${rows}`;
   let ws;
   try {
@@ -19825,6 +20658,7 @@ function connectPodTerminal(pod, mode) {
   ctrl.ws = ws;
 
   ws.onopen = () => {
+    fitTerminalCtrl(ctrl);
     ctrl.pingTimer = setInterval(() => {
       if (ctrl.ws && ctrl.ws.readyState === WebSocket.OPEN) ctrl.ws.send(JSON.stringify({ type: "ping" }));
     }, 25000);
@@ -20032,6 +20866,7 @@ function setupWorkspaceResizer() {
       /* noop */
     }
     dragging = true;
+    resizer.classList.add("is-dragging");
     document.body.classList.add("ws-resizing");
   });
   resizer.addEventListener("pointermove", (e) => {
@@ -20047,6 +20882,7 @@ function setupWorkspaceResizer() {
   const endDrag = () => {
     if (!dragging) return;
     dragging = false;
+    resizer.classList.remove("is-dragging");
     document.body.classList.remove("ws-resizing");
     if (state.workspaceSplitPx !== null) storageSet("ratchet.workspaceSplitPx", String(state.workspaceSplitPx));
   };
@@ -20058,6 +20894,75 @@ function setupWorkspaceResizer() {
     applyWorkspaceSplit(pane);
     fitActiveTerminal();
     toast("Split reset to default width", "ok");
+  });
+}
+
+function setupWorkspaceInnerResizer() {
+  const pane = $("#workspace-pane");
+  if (!pane) return;
+  let activeHandle = null;
+  pane.addEventListener("pointerdown", (e) => {
+    const handle = e.target && e.target.closest ? e.target.closest(".ws-split-resizer") : null;
+    if (!handle || !isWorkspaceSplitVisible()) return;
+    e.preventDefault();
+    try {
+      handle.setPointerCapture(e.pointerId);
+    } catch {
+      /* noop */
+    }
+    activeHandle = handle;
+    activeHandle.classList.add("is-dragging");
+    const isRow = effectiveSplitOrientation() === "horizontal";
+    document.body.classList.add("ws-resizing");
+    document.body.classList.toggle("ws-resizing-row", isRow);
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!activeHandle) return;
+    const bodyEl = pane.querySelector("#ws-split-body");
+    if (!bodyEl) return;
+    const rect = bodyEl.getBoundingClientRect();
+    const isVert = pane.classList.contains("split-vertical");
+    if (isVert) {
+      const availW = Math.max(1, rect.width - WS_SPLIT_RESIZER_PX);
+      if (availW <= 1) return;
+      const rawPx = e.clientX - rect.left;
+      const clampedPx =
+        availW >= WS_SPLIT_MIN_FILES_WIDTH_PX + WS_SPLIT_MIN_TERM_WIDTH_PX
+          ? Math.min(Math.max(rawPx, WS_SPLIT_MIN_FILES_WIDTH_PX), availW - WS_SPLIT_MIN_TERM_WIDTH_PX)
+          : Math.min(Math.max(rawPx, availW * 0.15), availW * 0.85);
+      state.workspaceSplitRatio = Math.min(0.85, Math.max(0.15, clampedPx / availW));
+    } else {
+      const availH = Math.max(1, rect.height - WS_SPLIT_RESIZER_PX);
+      if (availH <= 1) return;
+      const rawPx = e.clientY - rect.top;
+      const clampedPx =
+        availH >= WS_SPLIT_MIN_PANE_HEIGHT_PX * 2
+          ? Math.min(Math.max(rawPx, WS_SPLIT_MIN_PANE_HEIGHT_PX), availH - WS_SPLIT_MIN_PANE_HEIGHT_PX)
+          : Math.min(Math.max(rawPx, availH * 0.15), availH * 0.85);
+      state.workspaceSplitRatio = Math.min(0.85, Math.max(0.15, clampedPx / availH));
+    }
+    applyWorkspaceInnerSplit(pane);
+    requestAnimationFrame(fitActiveTerminal);
+  });
+  const endInnerDrag = () => {
+    if (!activeHandle) return;
+    activeHandle.classList.remove("is-dragging");
+    activeHandle = null;
+    document.body.classList.remove("ws-resizing", "ws-resizing-row");
+    if (state.workspaceSplitRatio !== null) {
+      storageSet("ratchet.workspaceSplitRatio", state.workspaceSplitRatio.toFixed(4));
+    }
+  };
+  window.addEventListener("pointerup", endInnerDrag);
+  window.addEventListener("pointercancel", endInnerDrag);
+  pane.addEventListener("dblclick", (e) => {
+    const handle = e.target && e.target.closest ? e.target.closest(".ws-split-resizer") : null;
+    if (!handle) return;
+    state.workspaceSplitRatio = null;
+    storageRemove("ratchet.workspaceSplitRatio");
+    applyWorkspaceInnerSplit(pane);
+    fitActiveTerminal();
+    toast("Files / Terminal split reset to 50/50", "ok");
   });
 }
 
@@ -20077,6 +20982,7 @@ function setupWorkspaceTreeResizer() {
       /* noop */
     }
     activeHandle = handle;
+    activeHandle.classList.add("is-dragging");
     document.body.classList.add("ws-resizing");
   });
   window.addEventListener("pointermove", (e) => {
@@ -20092,6 +20998,7 @@ function setupWorkspaceTreeResizer() {
   });
   const endTreeDrag = () => {
     if (!activeHandle) return;
+    activeHandle.classList.remove("is-dragging");
     activeHandle = null;
     document.body.classList.remove("ws-resizing");
     if (state.workspaceTreePx !== null) storageSet("ratchet.workspaceTreePx", String(state.workspaceTreePx));
@@ -20445,7 +21352,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered"]) {
+  for (const name of ["message_created", "message_updated", "tool_error_resolved", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -20463,6 +21370,10 @@ function handleSSEEvent(data) {
       break;
     case "message_created":
       handleMessageCreated(ev);
+      break;
+    case "message_updated":
+    case "tool_error_resolved":
+      handleMessageUpdated(ev);
       break;
     case "token_delta":
       handleTokenDelta(ev);
@@ -20548,6 +21459,59 @@ function handleTtsSpeakEvent(ev) {
   if (String(payload.text || "").trim()) recordLiveSpeechEvent(bot, payload);
   if (!ttsServerEnabled() || !bot.tts_enabled) return;
   enqueueTtsCue(bot, payload);
+}
+
+function handleMessageUpdated(ev) {
+  const payload = (ev && ev.payload) || {};
+  const botId = (ev && ev.bot_id) || payload.bot_id;
+  if (!botId || !payload) return;
+  if (ssePodLocked(ev)) return;
+  const thread = getThread(botId);
+  const seq = Number(payload.seq) || 0;
+  const toolCallId = String(payload.tool_call_id || "");
+  const isResolved =
+    payload.tool_error_resolved !== undefined
+      ? Boolean(payload.tool_error_resolved)
+      : ev && ev.type === "tool_error_resolved"
+        ? true
+        : undefined;
+  const resolution =
+    payload.tool_error_resolution !== undefined
+      ? String(payload.tool_error_resolution || "")
+      : payload.resolution !== undefined
+        ? String(payload.resolution || "")
+        : undefined;
+
+  let changed = false;
+  for (let i = 0; i < thread.messages.length; i++) {
+    const m = thread.messages[i];
+    const matchSeq = seq > 0 && m.seq === seq;
+    const matchToolCall = !matchSeq && toolCallId && m.role === "tool" && m.tool_call_id === toolCallId;
+    if (matchSeq || matchToolCall) {
+      const next = { ...m, ...payload };
+      if (isResolved !== undefined) next.tool_error_resolved = isResolved;
+      if (resolution !== undefined) next.tool_error_resolution = resolution;
+      thread.messages[i] = next;
+      changed = true;
+      break;
+    }
+  }
+
+  if (isResolved) {
+    const prefix = "tf:" + botId + ":";
+    const suffixByCall = toolCallId ? ":" + toolCallId : "";
+    const suffixBySeq = seq > 0 ? ":seq-" + seq : "";
+    for (const k of [...state.openToolFailures]) {
+      if (!k.startsWith(prefix)) continue;
+      if ((suffixByCall && k.endsWith(suffixByCall)) || (suffixBySeq && k.endsWith(suffixBySeq))) {
+        state.openToolFailures.delete(k);
+      }
+    }
+  }
+
+  if (changed && state.selectedBotId === botId) {
+    updateThreadTimeline(selectedBot(), selectedPod(), { scroll: "keep" });
+  }
 }
 
 function handleMessageCreated(ev) {
@@ -20892,7 +21856,7 @@ function handlePodVMStatus(ev) {
     syncAutoLockWarnings({ skipSidebarRender: true, skipBannerRender: true });
     if (selPod && selPod.id === podId && selectedBot()) {
       if (nowLocked !== prevLocked) syncWorkspacePane();
-      else if (activeWorkspaceView() === "terminal") syncTerminalPane(selPod);
+      else if (isWorkspaceTerminalVisible()) syncTerminalPane(selPod);
     }
 
     // If tmux flipped on externally, drop a stale "off" cache so reopening the
@@ -20905,14 +21869,14 @@ function handlePodVMStatus(ev) {
       const ctrl = getTerminalCtrl(podId);
       if (ctrl && !ctrl.ws && !ctrl.term && ctrl.status === "detached") {
         ctrl.status = "off";
-        if (selPod && selPod.id === podId && activeWorkspaceView() === "terminal") {
+        if (selPod && selPod.id === podId && isWorkspaceTerminalVisible()) {
           renderTerminalHost(pod, null);
         }
       }
     }
     // Live toolbar countdown / keep-alive for a currently-visible terminal.
     const ctrl2 = getTerminalCtrl(podId);
-    if (ctrl2 && ctrl2.ws && ctrl2.term && selPod && selPod.id === podId && activeWorkspaceView() === "terminal") {
+    if (ctrl2 && ctrl2.ws && ctrl2.term && selPod && selPod.id === podId && isWorkspaceTerminalVisible()) {
       updateTerminalToolbar(pod, ctrl2);
     }
   }
@@ -20980,16 +21944,82 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest(".user-menu-wrap")) closeUserMenu();
   if (!e.target.closest(".pane-dropdown-wrap")) closePaneMenu();
   if (!e.target.closest(".context-menu") && !e.target.closest("[data-action='bot-menu'], [data-action='task-menu']")) closeContextMenu();
-  // Clickable /workspace/... links open straight in the side-by-side File Viewer
-  // instead of navigating (or opening a new browser tab).
+  // Markdown heading permalinks, in-document `#section` TOC links, and
+  // `/workspace/...` links all stay inside the app without clobbering `#/bot/<id>`.
   const anchor = e.target.closest("a[href]");
   if (anchor) {
-    const parsed = parseWorkspaceHref(anchor.getAttribute("href") || "");
+    const rawHref = (anchor.getAttribute("href") || "").trim();
+    if (anchor.classList.contains("md-heading-anchor")) {
+      e.preventDefault();
+      const heading = anchor.closest("h1, h2, h3, h4, h5, h6");
+      const slug = anchor.dataset.mdPermalink || (heading && heading.dataset.mdSlug) || "";
+      if (heading) scrollAndFlashHeading(heading);
+      const inViewer = Boolean(anchor.closest(".ws-md-rendered"));
+      if (inViewer) {
+        const pod = selectedPod();
+        const ws = pod && getWsState(pod.id);
+        const pane = $("#workspace-pane");
+        if (pod && ws && ws.filePath) {
+          ws.anchor = slug;
+          if (pane) updateFileToolbarBadge(pane, ws);
+          const host = workspaceFilesHost();
+          if (host) host.dataset.signature = wsSignature(pod, ws);
+        }
+        copyPermalinkBestEffort(ws && ws.filePath && slug ? `${ws.filePath}#${slug}` : slug ? `#${slug}` : "");
+      } else if (slug) {
+        copyPermalinkBestEffort(`#${slug}`);
+      }
+      return;
+    }
+    if (rawHref === "#") {
+      e.preventDefault();
+      const mdWrap = anchor.closest(".ws-md-wrap");
+      if (mdWrap) mdWrap.scrollTop = 0;
+      return;
+    }
+    if (rawHref.startsWith("#") && !rawHref.startsWith("#/") && rawHref.length > 1) {
+      e.preventDefault();
+      const mdRoot =
+        anchor.closest(
+          ".ws-md-rendered, .msg-content, .checkpoint-summary, .user-bubble, .event-card-body, .msg-body, .interview-q-text, .alert-banner-msg, .alert-card-body"
+        ) || anchor.parentElement;
+      const targetHeading = findHeadingByAnchor(mdRoot, rawHref);
+      if (targetHeading) {
+        scrollAndFlashHeading(targetHeading);
+        if (anchor.closest(".ws-md-rendered")) {
+          const pod = selectedPod();
+          const ws = pod && getWsState(pod.id);
+          const pane = $("#workspace-pane");
+          if (pod && ws && ws.filePath) {
+            ws.anchor = targetHeading.dataset.mdSlug || normalizeAnchorInput(rawHref);
+            if (pane) updateFileToolbarBadge(pane, ws);
+            const host = workspaceFilesHost();
+            if (host) host.dataset.signature = wsSignature(pod, ws);
+          }
+        }
+      } else if (anchor.closest(".ws-md-rendered")) {
+        const lm = rawHref.match(/^#L(\d+)(?:-L?(\d+))?$/i);
+        const pod = selectedPod();
+        const ws = pod && getWsState(pod.id);
+        if (lm && pod && ws && ws.filePath) {
+          const sl = parseInt(lm[1], 10) || 0;
+          const el2 = lm[2] ? parseInt(lm[2], 10) || sl : sl;
+          openWorkspaceTarget(pod.id, ws.filePath, { startLine: sl, endLine: el2, reveal: true });
+        }
+      }
+      return;
+    }
+    const parsed = parseWorkspaceHref(rawHref);
     if (parsed) {
       e.preventDefault();
       const pod = selectedPod();
       if (pod) {
-        openWorkspaceTarget(pod.id, parsed.path, { startLine: parsed.startLine, endLine: parsed.endLine, reveal: true });
+        openWorkspaceTarget(pod.id, parsed.path, {
+          startLine: parsed.startLine,
+          endLine: parsed.endLine,
+          anchor: parsed.anchor || "",
+          reveal: true,
+        });
       }
       return;
     }
@@ -21036,6 +22066,9 @@ document.addEventListener("click", (e) => {
     }
     case "set-workspace-view":
       setWorkspaceView(el.dataset.view || "hidden");
+      break;
+    case "toggle-workspace-split-orientation":
+      toggleWorkspaceSplitOrientation();
       break;
     case "open-pod-terminal": {
       const podId = el.dataset.podId;
@@ -21126,6 +22159,9 @@ document.addEventListener("click", (e) => {
           else popMobileWsLayers(1);
         }
         if (pane) applyWorkspacePaneClasses(pane, pod, ws);
+        renderWorkspaceTreeIfVisible(pod.id);
+        const host = workspaceFilesHost();
+        if (host) flushPendingViewerTargetScroll(host, ws);
       }
       break;
     }
@@ -21142,7 +22178,16 @@ document.addEventListener("click", (e) => {
         ws.dirErrors.clear();
         ws.hydratedTree = false;
         void hydrateWorkspaceTree(pod.id, { force: true });
-        if (ws.filePath) loadWorkspaceFile(pod.id, ws.filePath, { startLine: ws.startLine, endLine: ws.endLine, mdView: ws.mdView });
+        if (ws.filePath) {
+          loadWorkspaceFile(pod.id, ws.filePath, {
+            startLine: ws.startLine,
+            endLine: ws.endLine,
+            anchor: ws.anchor,
+            mdView: ws.mdView,
+            preserveCompactTree: true,
+            forceReload: true,
+          });
+        }
         if (ws.dirPath) void ensureWorkspaceDir(pod.id, ws.dirPath);
       }
       break;
@@ -21152,6 +22197,9 @@ document.addEventListener("click", (e) => {
       const ws = pod && getWsState(pod.id);
       if (ws) {
         ws.mdView = el.dataset.view === "raw" ? "raw" : "rendered";
+        if ((ws.mdView === "raw" && ws.startLine > 0) || (ws.mdView === "rendered" && ws.anchor)) {
+          ws._needsTargetScroll = true;
+        }
         renderWorkspaceViewerIfVisible(pod.id);
       }
       break;
@@ -21168,6 +22216,7 @@ document.addEventListener("click", (e) => {
       if (!ws) break;
       const n = parseInt(el.dataset.line, 10) || 0;
       if (!n) break;
+      ws.anchor = "";
       if (e.shiftKey && ws.startLine > 0) {
         if (n >= ws.startLine) ws.endLine = n;
         else {
@@ -21186,6 +22235,8 @@ document.addEventListener("click", (e) => {
           line.classList.toggle("highlighted", hl);
         });
         updateFileToolbarBadge(pane, ws);
+        const host = workspaceFilesHost();
+        if (host && pod) host.dataset.signature = wsSignature(pod, ws);
       }
       break;
     }
@@ -21195,29 +22246,45 @@ document.addEventListener("click", (e) => {
       if (ws) {
         ws.startLine = 0;
         ws.endLine = 0;
+        ws.anchor = "";
+        ws._needsTargetScroll = false;
         const pane = $("#workspace-pane");
         if (pane) {
-          pane.querySelectorAll(".fv-line").forEach((line) => line.classList.remove("highlighted"));
+          pane.querySelectorAll(".fv-line").forEach((line) => line.classList.remove("highlighted", "target-flash"));
+          pane.querySelectorAll(".md-heading.target-flash").forEach((h) => h.classList.remove("target-flash"));
           updateFileToolbarBadge(pane, ws);
+          const host = workspaceFilesHost();
+          if (host && pod) host.dataset.signature = wsSignature(pod, ws);
         }
       }
       break;
     }
     case "ws-jump-highlight": {
-      const ws = selectedPod() && getWsState(selectedPod().id);
-      if (ws && ws.startLine > 0) {
-        const lineEl = $("#fv-line-" + ws.startLine);
-        if (lineEl) lineEl.scrollIntoView({ block: "center" });
+      const pod = selectedPod();
+      const ws = pod && getWsState(pod.id);
+      const pane = $("#workspace-pane");
+      if (ws && pane) {
+        scrollViewerToActiveTarget(pane, ws, { flash: true });
       }
       break;
     }
     case "ws-open-target": {
       const pod = selectedPod();
       if (pod) {
-        const path = el.dataset.path || "";
-        const sl = parseInt(el.dataset.startLine, 10) || 0;
-        const el2 = parseInt(el.dataset.endLine, 10) || 0;
-        if (path) openWorkspaceTarget(pod.id, path, { startLine: sl, endLine: el2, reveal: true });
+        const t = splitShowFilePathTarget(
+          el.dataset.path || "",
+          parseInt(el.dataset.startLine, 10) || 0,
+          parseInt(el.dataset.endLine, 10) || 0,
+          el.dataset.anchor || ""
+        );
+        if (t.path) {
+          openWorkspaceTarget(pod.id, t.path, {
+            startLine: t.startLine,
+            endLine: t.endLine,
+            anchor: t.anchor,
+            reveal: true,
+          });
+        }
       }
       break;
     }
@@ -22644,9 +23711,13 @@ async function init() {
   }
   setSidebarCollapsed(sidebarCollapsed(), { skipHistory: true });
   state.workspaceView = workspaceViewInitial();
+  state.workspacePrimaryPane = workspacePrimaryPaneInitial(state.workspaceView);
+  state.workspaceSplitOrientation = workspaceSplitOrientationInitial();
+  state.workspaceSplitRatio = workspaceSplitRatioInitial();
   state.workspaceSplitPx = workspaceSplitPxInitial();
   state.workspaceTreePx = workspaceTreePxInitial();
   lastWorkspaceBreakpoint = workspaceBreakpoint();
+  lastWorkspaceLayoutKey = workspaceResponsiveLayoutKey();
   state.mobileActivePane = "chat";
   mountAvatarTV();
   setupChatPinchZoom();
@@ -22679,6 +23750,7 @@ async function init() {
     window.visualViewport.addEventListener("resize", onViewportResizeForComposer);
   }
   setupWorkspaceResizer();
+  setupWorkspaceInnerResizer();
   setupWorkspaceTreeResizer();
   wireWorkspaceDragDrop();
   wireSidebarReorder();

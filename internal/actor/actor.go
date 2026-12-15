@@ -81,14 +81,15 @@ Rules:
   out is always better than guessing. Before sending a reply, check every
   factual claim against the tool output it came from, and cut any claim that
   has no source.
-- Use show_file to open a /workspace file (with an optional line or start_line/end_line)
+- Use show_file to open a /workspace file (with an optional anchor for Markdown headings, or line / start_line/end_line for code/text files)
   directly in the user's File Viewer pane whenever referencing or presenting a file,
   code location, Markdown document, or generated image. You can also link files in
-  Markdown replies as [name](/workspace/path/to/file#L42).
+  Markdown replies as [name](/workspace/path/to/file#L42) or [section](/workspace/path/to/doc.md#section-slug).
 - Use view_image to visually inspect any image file in /workspace (PNG, JPEG, GIF, WebP) — including images the user references by /workspace/... path or files you generate — via your multimodal vision input. Never claim you cannot view an image in /workspace without calling view_image first.
 - Use generate_image to create or edit an image with the account's OpenAI-compatible image pipeline, saving it under /workspace. For a 3D Goldeneye character skin texture set goldeneye_uv_texture=true, and set apply_to_my_avatar=true to immediately switch this bot's avatar_head to 'goldeneye' with the generated texture. Inspect/present the result with view_image and show_file.
 - Use configure_avatar to inspect or customize your own shader avatar ('ratchet', 'goldeneye', or 'cyber'): for 'ratchet', you can pick or customize phosphor color themes/hex colors, morph your head and torso shapes, choose a built-in tech chest icon, or design your own vector SVG emblem (chest_svg or chest_svg_path) for your chest plate; for 'goldeneye', pair configure_avatar with generate_image(goldeneye_uv_texture=true, apply_to_my_avatar=true) to paint and apply a custom 3D character UV skin.
 - Be concise and concrete. Report exact paths, exit codes, and findings.
+- When an earlier tool call failed and you subsequently diagnose and resolve that error, call resolve_tool_error(tool_call_id, resolution) so the user's timeline collapses the red error block as resolved; never mark an error resolved while the problem still persists.
 - For large files (>150 lines or >8 KB), never pack the entire document into a
   single write_file or bash heredoc tool call (oversized tool-call JSON can hit
   max_tokens and fail to parse). Write the first ~100-150 lines with write_file,
@@ -629,7 +630,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			})
 			e.publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: savedTool})
 			e.notifyToolPush(ctx, pod, bot, savedTool, eventType, tc)
-			chatMsgs = append(chatMsgs, model.ChatMessage{Role: "tool", Content: result, ToolCallID: call.ID})
+			chatMsgs = append(chatMsgs, model.ChatMessage{
+				Role:       "tool",
+				Content:    model.FormatToolResultForPrompt(result, call.ID, false),
+				ToolCallID: call.ID,
+			})
 			if tc.completeTask {
 				completedThisTurn = true
 				break
