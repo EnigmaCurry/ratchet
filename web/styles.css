@@ -1383,6 +1383,8 @@ body.ws-resizing .ws-tree-resizer { background: rgba(79, 156, 249, 0.38); }
 .turn-chip.thought.streaming { color: var(--purple); animation: pulse 1.3s infinite; }
 span.turn-chip.thought.streaming { cursor: default; }
 span.turn-chip.thought.streaming:hover { background: transparent; border-color: transparent; color: var(--purple); }
+.turn-chip.thought.streaming.compacting { color: var(--cyan); }
+span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
 .turn-chip.steps { flex: 0 1 auto; overflow: hidden; }
 .turn-chip.steps:hover, .turn-chip.steps.open { background: var(--bg-2); border-color: var(--border-strong); color: var(--text); }
 .turn-chip.steps.in-flight { color: var(--accent); background: rgba(79, 156, 249, 0.08); border-color: rgba(79, 156, 249, 0.28); }
@@ -1553,6 +1555,7 @@ span.turn-chip.thought.streaming:hover { background: transparent; border-color: 
   background: rgba(16, 21, 31, 0.78);
   overflow: hidden;
 }
+.turn-live-box.compacting { border-left-color: rgba(57, 197, 207, 0.55); }
 .turn-live-status {
   width: 100%;
   display: flex;
@@ -1585,6 +1588,9 @@ button.turn-live-status:hover {
 .turn-live-status.running .turn-live-dot {
   background: var(--accent);
 }
+.turn-live-status.compacting .turn-live-dot {
+  background: var(--cyan);
+}
 .turn-live-verb {
   flex: 0 0 auto;
   font-weight: 700;
@@ -1592,6 +1598,9 @@ button.turn-live-status:hover {
 }
 .turn-live-status.running .turn-live-verb {
   color: var(--accent);
+}
+.turn-live-status.compacting .turn-live-verb {
+  color: var(--cyan);
 }
 .turn-live-cmd {
   flex: 1 1 auto;
