@@ -788,24 +788,6 @@
       setBotState(pod, bot, "sleeping");
       return json(200, { ok: true });
     }
-    if (method === "POST" && is("bots", "*", "resolve-tool-error")) {
-      let r;
-      try {
-        r = findBot(s[1]);
-      } catch {
-        return json(404, { error: "bot not found" });
-      }
-      const cid = String((body && body.tool_call_id) || "").trim();
-      if (!cid) return json(400, { error: "tool_call_id is required" });
-      const msgs = world.threads.get(r.bot.id) || [];
-      const target = [...msgs].reverse().find((x) => x.role === "tool" && x.tool_call_id === cid);
-      if (!target) return json(404, { error: "tool call not found" });
-      target.tool_error_resolved = true;
-      target.tool_error_resolution =
-        String((body && body.resolution) || "").trim().slice(0, 500) || "Marked resolved by user";
-      publish({ type: "message_updated", pod_id: r.pod.id, bot_id: r.bot.id, payload: target });
-      return json(200, target);
-    }
     if (method === "POST" && is("bots", "*", "messages", "*", "speech")) {
       const { bot } = findBot(s[1]);
       const m = (world.threads.get(bot.id) || []).find((x) => String(x.seq) === s[3]);

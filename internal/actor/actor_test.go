@@ -2792,11 +2792,10 @@ func TestWorkspaceChangedSSESuppressedWhenPodLocked(t *testing.T) {
 	}
 }
 
-func TestResolveToolErrorToolExecutionScopingAndSSE(t *testing.T) {
+func TestResolveToolErrorRemovedAndFailedToolsStayRaw(t *testing.T) {
 	env, ctx := newTestEnv(t)
 	pod := env.addPod("pod-res", "res")
 	botA := env.addBot("bot-a", pod.ID, "alpha")
-	botB := env.addBot("bot-b", pod.ID, "beta")
 	taskA, err := env.store.CreateTask(ctx, model.Bot{
 		ParentBotID:     botA.ID,
 		TaskTitle:       "Fix build",
@@ -2807,19 +2806,26 @@ func TestResolveToolErrorToolExecutionScopingAndSSE(t *testing.T) {
 		t.Fatalf("CreateTask: %v", err)
 	}
 
-	// Core prompt & tool availability checks (both bots and tasks get resolve_tool_error).
-	if !strings.Contains(coreOperatingInstructions, "resolve_tool_error") {
-		t.Fatal("coreOperatingInstructions must instruct bots to use resolve_tool_error")
+	// Core prompt & tool definitions must NOT expose or nudge resolve_tool_error.
+	if strings.Contains(coreOperatingInstructions, "resolve_tool_error") {
+		t.Fatal("coreOperatingInstructions must not mention resolve_tool_error")
 	}
-	if !hasTool(env.engine.toolDefinitions(pod, botA), "resolve_tool_error") {
-		t.Fatal("bot toolDefinitions missing resolve_tool_error")
+	if hasTool(env.engine.toolDefinitions(pod, botA), "resolve_tool_error") {
+		t.Fatal("bot toolDefinitions must not include resolve_tool_error")
 	}
-	if !hasTool(env.engine.toolDefinitions(pod, taskA), "resolve_tool_error") {
-		t.Fatal("task toolDefinitions missing resolve_tool_error")
+	if hasTool(env.engine.toolDefinitions(pod, taskA), "resolve_tool_error") {
+		t.Fatal("task toolDefinitions must not include resolve_tool_error")
 	}
 
-	sub, unsub := env.hub.Subscribe()
-	defer unsub()
+	// Direct execution of removed tool must fail as unknown tool.
+	tcA := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: botA, chainID: "c-a"}
+	if out := env.engine.executeTool(tcA, model.ToolCall{
+		ID:       "call_removed",
+		Type:     "function",
+		Function: model.ToolCallFunction{Name: "resolve_tool_error", Arguments: `{"tool_call_id":"call_fail_jq"}`},
+	}); !strings.HasPrefix(out, "error: unknown tool") {
+		t.Fatalf("expected unknown tool error for resolve_tool_error, got %q", out)
+	}
 
 	// Configure sandbox: first bash command fails with exit_code 127, second succeeds.
 	env.sandbox.onBash = func(req model.BashRequest) (model.BashResult, error) {
@@ -2829,7 +2835,6 @@ func TestResolveToolErrorToolExecutionScopingAndSSE(t *testing.T) {
 		return model.BashResult{ExitCode: 0, Output: "jq-1.7.1\n"}, nil
 	}
 
-	resolutionNote := "Installed jq via mise and verified version"
 	env.llm.byModel[botA.Model] = []model.ChatResponse{
 		{
 			ToolCalls: []model.ToolCall{{
@@ -2839,21 +2844,11 @@ func TestResolveToolErrorToolExecutionScopingAndSSE(t *testing.T) {
 			}},
 		},
 		{
-			ToolCalls: []model.ToolCall{
-				{
-					ID:       "call_fix_jq",
-					Type:     "function",
-					Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"mise use -g jq@latest"}`},
-				},
-				{
-					ID:   "call_resolve_jq",
-					Type: "function",
-					Function: model.ToolCallFunction{
-						Name:      "resolve_tool_error",
-						Arguments: fmt.Sprintf(`{"tool_call_id":"call_fail_jq","resolution":%q}`, resolutionNote),
-					},
-				},
-			},
+			ToolCalls: []model.ToolCall{{
+				ID:       "call_fix_jq",
+				Type:     "function",
+				Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"mise use -g jq@latest"}`},
+			}},
 		},
 		{Content: "jq is now installed and ready."},
 	}
@@ -2866,139 +2861,25 @@ func TestResolveToolErrorToolExecutionScopingAndSSE(t *testing.T) {
 		return env.llm.requestCount() == 3 && b.State == model.BotStateSleeping
 	}, "three LLM steps and sleeping")
 
-	// Verify the LLM prompt saw the actionable resolve_tool_error reminder on the
-	// failed tool output, while persisted SQLite Message.Content remains untouched.
+	// Verify the LLM prompt saw the raw failed tool output without any resolve_tool_error nudge.
 	reqs := env.llm.requestsFor(botA.Model)
 	if len(reqs) != 3 {
 		t.Fatalf("LLM requests = %d, want 3", len(reqs))
 	}
-	wantPromptTag := `[tool_call_id: call_fail_jq — once you fix this error, call resolve_tool_error(tool_call_id="call_fail_jq", resolution="...")]`
-	sawPromptCallID := false
+	sawFailedTool := false
 	for _, cm := range reqs[1].Messages {
-		if cm.Role == "tool" && cm.ToolCallID == "call_fail_jq" && strings.Contains(cm.Content, wantPromptTag) {
-			sawPromptCallID = true
-		}
-	}
-	if !sawPromptCallID {
-		t.Fatalf("second LLM request missing %s on failed tool result: %+v", wantPromptTag, reqs[1].Messages)
-	}
-
-	msgs, err := env.store.ListMessages(ctx, botA.ID, 0, 0)
-	if err != nil {
-		t.Fatalf("ListMessages botA: %v", err)
-	}
-	var failedMsg, resolveToolMsg *model.Message
-	for i := range msgs {
-		if msgs[i].Role == "tool" && msgs[i].ToolCallID == "call_fail_jq" {
-			failedMsg = &msgs[i]
-		}
-		if msgs[i].Role == "tool" && msgs[i].ToolCallID == "call_resolve_jq" {
-			resolveToolMsg = &msgs[i]
-		}
-	}
-	if failedMsg == nil {
-		t.Fatalf("failed tool message not found in %+v", msgs)
-	}
-	if strings.Contains(failedMsg.Content, "[tool_call_id:") {
-		t.Fatalf("persisted Message.Content polluted with prompt tag: %q", failedMsg.Content)
-	}
-	if !failedMsg.ToolErrorResolved || failedMsg.ToolErrorResolution != resolutionNote {
-		t.Fatalf("failedMsg not marked resolved: %+v", failedMsg)
-	}
-	if resolveToolMsg == nil || strings.HasPrefix(resolveToolMsg.Content, "error: ") || len(resolveToolMsg.Content) > 160 {
-		t.Fatalf("unexpected resolve_tool_error result message: %+v", resolveToolMsg)
-	}
-
-	// Verify pod-scoped message_updated SSE event was broadcast with the updated Message.
-	evts := drainEvents(t, sub)
-	var gotUpdated *model.Message
-	for _, ev := range evts {
-		if ev.Type == "message_updated" && ev.PodID == pod.ID && ev.BotID == botA.ID {
-			if m, ok := ev.Payload.(model.Message); ok && m.ToolCallID == "call_fail_jq" {
-				mc := m
-				gotUpdated = &mc
+		if cm.Role == "tool" && cm.ToolCallID == "call_fail_jq" {
+			sawFailedTool = true
+			if strings.Contains(cm.Content, "resolve_tool_error") || strings.Contains(cm.Content, "[tool_call_id:") {
+				t.Fatalf("failed tool prompt content must not carry resolve_tool_error nudge: %q", cm.Content)
+			}
+			if !strings.Contains(cm.Content, "exit_code: 127") {
+				t.Fatalf("failed tool prompt content missing exit_code: %q", cm.Content)
 			}
 		}
 	}
-	if gotUpdated == nil {
-		t.Fatalf("expected message_updated SSE event for call_fail_jq, got %+v", evts)
-	}
-	if gotUpdated.Seq != failedMsg.Seq || !gotUpdated.ToolErrorResolved || gotUpdated.ToolErrorResolution != resolutionNote {
-		t.Fatalf("unexpected message_updated payload: %+v", gotUpdated)
-	}
-
-	// Wrong-bot scoping & task scoping: botB and child taskA must NOT be able to
-	// resolve another bot's tool_call_id, while taskA CAN resolve its own tool error.
-	tcB := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: botB, chainID: "c-b"}
-	if out := env.engine.executeTool(tcB, model.ToolCall{
-		ID:       "call_hijack",
-		Type:     "function",
-		Function: model.ToolCallFunction{Name: "resolve_tool_error", Arguments: `{"tool_call_id":"call_fail_jq","resolution":"hijack"}`},
-	}); !strings.HasPrefix(out, "error: ") {
-		t.Fatalf("expected wrong-bot resolve_tool_error to fail, got %q", out)
-	}
-	for _, ev := range drainEvents(t, sub) {
-		if ev.Type == "message_updated" {
-			t.Fatalf("unexpected message_updated broadcast on rejected wrong-bot call: %+v", ev)
-		}
-	}
-
-	// Seed a failed tool result on taskA and verify taskA can resolve its own error
-	// (without a resolution note) and cannot resolve parent botA's tool_call_id.
-	taskToolMsg, err := env.store.AppendMessage(ctx, model.Message{
-		BotID:      taskA.ID,
-		PodID:      pod.ID,
-		Role:       "tool",
-		EventType:  model.EventToolResult,
-		Content:    "error: file not found",
-		ToolCallID: "call_task_err",
-	})
-	if err != nil {
-		t.Fatalf("AppendMessage taskA: %v", err)
-	}
-	tcTask := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: taskA, chainID: "c-t"}
-	if out := env.engine.executeTool(tcTask, model.ToolCall{
-		ID:       "call_task_cross",
-		Type:     "function",
-		Function: model.ToolCallFunction{Name: "resolve_tool_error", Arguments: `{"tool_call_id":"call_fail_jq"}`},
-	}); !strings.HasPrefix(out, "error: ") {
-		t.Fatalf("expected task cross-bot resolve_tool_error to fail, got %q", out)
-	}
-	if out := env.engine.executeTool(tcTask, model.ToolCall{
-		ID:       "call_task_ok",
-		Type:     "function",
-		Function: model.ToolCallFunction{Name: "resolve_tool_error", Arguments: `{"tool_call_id":"call_task_err"}`},
-	}); strings.HasPrefix(out, "error: ") {
-		t.Fatalf("task resolve_tool_error failed: %q", out)
-	}
-	taskEvents := drainEvents(t, sub)
-	sawTaskSSE := false
-	for _, ev := range taskEvents {
-		if ev.Type == "message_updated" && ev.PodID == pod.ID && ev.BotID == taskA.ID {
-			if m, ok := ev.Payload.(model.Message); ok && m.Seq == taskToolMsg.Seq && m.ToolErrorResolved && m.ToolErrorResolution == "" {
-				sawTaskSSE = true
-			}
-		}
-	}
-	if !sawTaskSSE {
-		t.Fatalf("expected message_updated SSE event for taskA tool resolution, got %+v", taskEvents)
-	}
-
-	// Non-error tool results must not be resolvable via resolve_tool_error.
-	if out := env.engine.executeTool(tcTask, model.ToolCall{
-		ID:       "call_task_resolve_non_err",
-		Type:     "function",
-		Function: model.ToolCallFunction{Name: "resolve_tool_error", Arguments: `{"tool_call_id":"call_fix_jq"}`},
-	}); !strings.HasPrefix(out, "error: ") {
-		t.Fatalf("expected non-error tool call resolve_tool_error to fail, got %q", out)
-	}
-	tcA := &toolCtx{engine: env.engine, ctx: ctx, pod: pod, bot: botA, chainID: "c-a"}
-	if out := env.engine.executeTool(tcA, model.ToolCall{
-		ID:       "call_botA_resolve_non_err",
-		Type:     "function",
-		Function: model.ToolCallFunction{Name: "resolve_tool_error", Arguments: `{"tool_call_id":"call_fix_jq"}`},
-	}); !strings.HasPrefix(out, "error: ") {
-		t.Fatalf("expected non-error tool call resolve_tool_error on owning bot to fail, got %q", out)
+	if !sawFailedTool {
+		t.Fatalf("second LLM request missing call_fail_jq tool result: %+v", reqs[1].Messages)
 	}
 }
 

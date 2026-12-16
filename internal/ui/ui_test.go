@@ -1872,7 +1872,7 @@ assert.equal(sandbox.state.tileRoot.ratio, 0.7);
 	}
 }
 
-func TestManualResolveToolErrorUI(t *testing.T) {
+func TestFailedToolStepsStayInsideStepsDrawerUI(t *testing.T) {
 	h := Handler()
 	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
 	rec := httptest.NewRecorder()
@@ -1888,24 +1888,35 @@ func TestManualResolveToolErrorUI(t *testing.T) {
 	if sRec.Code != http.StatusOK {
 		t.Fatalf("GET /styles.css: status = %d", sRec.Code)
 	}
-	if !strings.Contains(sRec.Body.String(), ".tool-fail-resolve-btn") {
-		t.Fatal("styles.css missing .tool-fail-resolve-btn styling")
-	}
+	stylesCSS := sRec.Body.String()
 
-	for _, want := range []string{
-		`class="tool-fail-resolve-btn"`,
-		`data-action="resolve-tool-error"`,
-		`async function resolveToolErrorManually(`,
-		`case "resolve-tool-error":`,
+	for _, want := range []string{".steps-fail-count", ".step-status.failed"} {
+		if !strings.Contains(stylesCSS, want) {
+			t.Fatalf("styles.css missing %q", want)
+		}
+	}
+	for _, banned := range []string{".tool-fail-card", ".tool-fail-resolve-btn", ".turn-failures"} {
+		if strings.Contains(stylesCSS, banned) {
+			t.Fatalf("styles.css must not contain retired %q styles", banned)
+		}
+	}
+	for _, banned := range []string{
+		`renderTurnFailures`,
+		`resolveToolErrorManually`,
+		`tool-fail-card`,
+		`resolve-tool-error`,
+		`resolve_tool_error`,
+		`openToolFailures`,
+		`resolvingToolErrors`,
 	} {
-		if !strings.Contains(appJS, want) {
-			t.Fatalf("app.js missing %q", want)
+		if strings.Contains(appJS, banned) {
+			t.Fatalf("app.js must not contain retired %q", banned)
 		}
 	}
 
 	nodeBin := findNodeBinary()
 	if nodeBin == "" {
-		t.Skip("node binary not available for manual resolve tool error VM test")
+		t.Skip("node binary not available for failed tool steps UI VM test")
 	}
 
 	sliceSection := func(startMarker, endMarker string) string {
@@ -1923,8 +1934,6 @@ func TestManualResolveToolErrorUI(t *testing.T) {
 
 	escSection := sliceSection("const ESC_MAP =", "function num(")
 	timelineSection := sliceSection("function isStepMessage(m)", "function eventBadge(m, pod)")
-	resolveFnSection := sliceSection("async function resolveToolErrorManually(", "function jumpToAlertMsg(")
-	sseUpdateSection := sliceSection("function handleMessageUpdated(ev)", "function handleMessageCreated(ev)")
 
 	script := `
 const assert = require("node:assert/strict");
@@ -1935,23 +1944,7 @@ function prettyArgs(raw) {
   try { return JSON.stringify(JSON.parse(raw), null, 2); } catch { return String(raw); }
 }
 
-const podsById = new Map([
-  ["pod-open", { id: "pod-open", slug: "open", locked: false, role: "owner" }],
-  ["pod-viewer", { id: "pod-viewer", slug: "view", locked: false, role: "viewer" }],
-  ["pod-locked", { id: "pod-locked", slug: "lock", locked: true, encrypted: true, role: "owner" }],
-]);
-const botsById = new Map([
-  ["bot-focus", { id: "bot-focus", name: "Focused", pod_id: "pod-open" }],
-  ["bot-side", { id: "bot-side", name: "SideTile", pod_id: "pod-open" }],
-  ["bot-viewer", { id: "bot-viewer", name: "ViewerBot", pod_id: "pod-viewer" }],
-  ["bot-locked", { id: "bot-locked", name: "LockedBot", pod_id: "pod-locked" }],
-]);
 const threads = new Map();
-const tilesByBot = new Map();
-const renderedHTMLByBot = new Map();
-const apiCalls = [];
-const toasts = [];
-let nextApiHook = null;
 
 function renderBotTurnHTML(botId) {
   const thread = threads.get(botId) || { messages: [] };
@@ -1973,40 +1966,14 @@ function renderBotTurnHTML(botId) {
 const sandbox = {
   prettyArgs,
   fmtShortWhen: () => "12:00",
-  fmtDate: () => "2026-12-15",
+  fmtDate: () => "2026-12-16",
   splitShowFilePathTarget: (p, sl, el, a) => ({ path: p, startLine: sl, endLine: el, anchor: a }),
   normalizePodPreviewPath: (p) => p || "/",
   isAnyPodPreviewEnabled: () => true,
-  ssePodLocked: (ev) => {
-    const p = podsById.get(ev && ev.pod_id);
-    return Boolean(p && p.locked);
-  },
-  getThread: (botId) => {
-    if (!threads.has(botId)) threads.set(botId, { messages: [] });
-    return threads.get(botId);
-  },
-  findBot: (id) => botsById.get(id) || null,
-  findPodForBot: (id) => {
-    const b = botsById.get(id);
-    return b ? podsById.get(b.pod_id) || null : null;
-  },
-  isPodLocked: (p) => Boolean(p && p.locked),
-  findTileElForBot: (botId) => tilesByBot.get(botId) || null,
-  updateTileTimeline: (tileEl, bot) => {
-    if (bot) renderedHTMLByBot.set(bot.id, renderBotTurnHTML(bot.id));
-  },
-  api: async (path, opts) => {
-    apiCalls.push({ path, opts });
-    if (nextApiHook) return await nextApiHook(path, opts);
-    return {};
-  },
-  toast: (msg, kind) => { toasts.push({ msg, kind }); },
   state: {
-    selectedBotId: "bot-focus",
+    selectedBotId: "bot-1",
     openGroups: new Set(),
     openThoughts: new Set(),
-    openToolFailures: new Set(),
-    resolvingToolErrors: new Set(),
     tallDrawers: false,
   },
 };
@@ -2014,10 +1981,7 @@ const sandbox = {
 vm.createContext(sandbox);
 vm.runInContext(process.env.ESC_SECTION, sandbox);
 vm.runInContext(process.env.TIMELINE_SECTION, sandbox);
-vm.runInContext(process.env.SSE_UPDATE_SECTION, sandbox);
-vm.runInContext(process.env.RESOLVE_FN_SECTION, sandbox);
 
-// Helper ensuring zero nested <button> elements anywhere in rendered HTML.
 function assertNoNestedButtons(html) {
   const tokenRe = /<\/?button\b[^>]*>/gi;
   let depth = 0;
@@ -2034,148 +1998,106 @@ function assertNoNestedButtons(html) {
   assert.equal(depth, 0, "unclosed <button> in: " + html);
 }
 
-// 1. Multi-tile unfocused bot ("bot-side", while selectedBotId === "bot-focus") with 2 failed tool calls:
-tilesByBot.set("bot-side", { id: "tile-side", dataset: { botId: "bot-side" } });
-threads.set("bot-side", {
+// 1. Turn with 3 tool calls (2 failed, 1 succeeded) + interim commentary:
+threads.set("bot-1", {
   messages: [
     {
       seq: 1, role: "assistant", event_type: "assistant_reply",
+      content: "Checking tooling before running the build.",
       tool_calls: [
-        { id: "call/err:1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "jq --version" }) } },
-        { id: "call/err:2", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "/workspace/missing.txt" }) } },
+        { id: "call_1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "jq --version" }) } },
+        { id: "call_2", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "/workspace/missing.txt" }) } },
+        { id: "call_3", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "echo ok" }) } },
       ],
     },
-    { seq: 2, role: "tool", event_type: "tool_result", tool_call_id: "call/err:1", content: "exit_code: 127\njq: command not found\nmore detail" },
-    { seq: 3, role: "tool", event_type: "tool_result", tool_call_id: "call/err:2", content: "error: open /workspace/missing.txt: no such file" },
-    { seq: 4, role: "assistant", event_type: "assistant_reply", content: "Checking errors." },
+    { seq: 2, role: "tool", event_type: "tool_result", tool_call_id: "call_1", content: "exit_code: 127\njq: command not found\nmore detail" },
+    { seq: 3, role: "tool", event_type: "tool_result", tool_call_id: "call_2", content: "error: open /workspace/missing.txt: no such file" },
+    { seq: 4, role: "tool", event_type: "tool_result", tool_call_id: "call_3", content: "exit_code: 0\nok" },
+    { seq: 5, role: "assistant", event_type: "assistant_reply", content: "Recovered and finished." },
   ],
 });
 
-let html = renderBotTurnHTML("bot-side");
-assertNoNestedButtons(html);
-assert.ok(html.includes("✕ 2 failed"), "expected 2 failed pill in step chip: " + html);
-assert.equal((html.match(/class="tool-fail-resolve-btn"/g) || []).length, 2, "expected 2 resolve buttons");
-assert.ok(html.includes('data-bot-id="bot-side"'), "button must carry unfocused tile botId");
-assert.ok(html.includes('data-tool-call-id="call/err:1"'), "button must carry exact tool_call_id");
-assert.ok(html.includes('class="tool-fail-toggle"'), "Output toggle should sit alongside resolve button");
+// Collapsed by default: no hoisted .tool-fail-card banners, subtle "· 2 failed" on Steps chip, interim note preserved.
+const collapsed = renderBotTurnHTML("bot-1");
+assertNoNestedButtons(collapsed);
+assert.equal(collapsed.includes("tool-fail-card"), false, "failed tools must NOT hoist .tool-fail-card banners");
+assert.equal(collapsed.includes("turn-failures"), false, "must NOT render .turn-failures container");
+assert.equal(collapsed.includes("tool-fail-resolve-btn"), false, "must NOT render manual resolve button");
+assert.ok(collapsed.includes('<span class="steps-count">3 steps</span>'), "Steps chip must show 3 steps: " + collapsed);
+assert.ok(collapsed.includes('<span class="steps-fail-count">· 2 failed</span>'), "Steps chip must show subtle · 2 failed count: " + collapsed);
+assert.ok(collapsed.includes("turn-interim-notes"), "interim commentary must remain visible outside Steps");
+assert.ok(collapsed.includes("Checking tooling before running the build."), "interim commentary text preserved");
+assert.equal(collapsed.includes("jq: command not found"), false, "failed tool output must stay inside collapsed Steps drawer");
 
-// Expand call/err:1 detail drawer first to verify resolving collapses it cleanly.
-sandbox.state.openToolFailures.add("tf:bot-side:msg-4:call/err:1");
+// Expanded Steps drawer shows failed badges and output cleanly inside the drawer.
+sandbox.state.openGroups.add("act:bot-1:1");
+const expanded = renderBotTurnHTML("bot-1");
+assertNoNestedButtons(expanded);
+assert.equal(expanded.includes("tool-fail-card"), false, "even when Steps is expanded, no hoisted .tool-fail-card");
+assert.ok(expanded.includes("turn-drawer steps"), "expanded Steps drawer rendered");
+assert.ok(expanded.includes('class="step-status failed">✕ exit 127</span>'), "bash failed exit code badge inside Steps: " + expanded);
+assert.ok(expanded.includes('class="step-status failed">✕ failed</span>'), "tool error badge inside Steps: " + expanded);
+assert.ok(expanded.includes('class="step-status done">✓</span>'), "successful step shows done badge inside Steps");
+assert.ok(expanded.includes("jq: command not found"), "failed bash output visible inside expanded Steps drawer");
+assert.ok(expanded.includes("open /workspace/missing.txt: no such file"), "failed read_file output visible inside expanded Steps drawer");
+sandbox.state.openGroups.clear();
 
-// Click resolve on call/err:1 in unfocused tile (while state.selectedBotId remains "bot-focus"):
-let resolveInflightBtnDisabled = false;
-const btn1 = { disabled: false, isConnected: true };
-nextApiHook = async (path, opts) => {
-  resolveInflightBtnDisabled = btn1.disabled;
-  assert.equal(path, "/api/bots/bot-side/resolve-tool-error");
-  assert.equal(opts.method, "POST");
-  assert.deepEqual(JSON.parse(JSON.stringify(opts.body)), { tool_call_id: "call/err:1" });
-  return {
-    seq: 2,
-    bot_id: "bot-side",
-    pod_id: "pod-open",
-    role: "tool",
-    event_type: "tool_result",
-    tool_call_id: "call/err:1",
-    tool_error_resolved: true,
-    tool_error_resolution: "Marked resolved by user",
-  };
-};
-(async () => {
-  await sandbox.resolveToolErrorManually("bot-side", "call/err:1", btn1);
-  assert.equal(resolveInflightBtnDisabled, true, "button must disable while POST is in flight");
-  assert.equal(btn1.disabled, false, "button re-enabled in finally");
-  assert.equal(sandbox.state.selectedBotId, "bot-focus", "selectedBotId untouched");
-  assert.equal(sandbox.state.openToolFailures.has("tf:bot-side:msg-4:call/err:1"), false, "open failure drawer closed on resolve");
-
-  const afterOne = renderedHTMLByBot.get("bot-side");
-  assertNoNestedButtons(afterOne);
-  assert.ok(afterOne.includes("✕ 1 failed"), "failed pill decremented to 1 failed: " + afterOne);
-  assert.ok(afterOne.includes("✓ Resolved"), "first card collapsed to subdued resolved single line");
-  assert.ok(afterOne.includes("Marked resolved by user"), "default resolution displayed");
-  assert.equal((afterOne.match(/class="tool-fail-resolve-btn"/g) || []).length, 1, "only 1 unresolved button remains");
-
-  // Resolve second error via failed POST first -> error toast + button re-enabled, count stays 1:
-  const btn2 = { disabled: false, isConnected: true };
-  nextApiHook = async () => { throw new Error("423 Pod workspace is locked"); };
-  await sandbox.resolveToolErrorManually("bot-side", "call/err:2", btn2);
-  assert.equal(toasts.length, 1);
-  assert.equal(toasts[0].kind, "error");
-  assert.ok(toasts[0].msg.includes("423"));
-  assert.equal(btn2.disabled, false);
-
-  // Now succeed on second error -> ✕ N failed badge disappears completely!
-  nextApiHook = async () => ({
-    seq: 3, bot_id: "bot-side", pod_id: "pod-open", role: "tool", event_type: "tool_result",
-    tool_call_id: "call/err:2", tool_error_resolved: true, tool_error_resolution: "Marked resolved by user",
-  });
-  await sandbox.resolveToolErrorManually("bot-side", "call/err:2", btn2);
-  const afterAll = renderedHTMLByBot.get("bot-side");
-  assertNoNestedButtons(afterAll);
-  assert.equal(afterAll.includes("steps-failed-pill"), false, "✕ failed pill must clear when all errors resolved");
-  assert.equal((afterAll.match(/class="tool-fail-resolve-btn"/g) || []).length, 0, "zero resolve buttons once all resolved");
-
-  // 2. Suppression checks: viewer-only pod, locked pod, and orphan without tool_call_id:
-  for (const suppressedBot of ["bot-viewer", "bot-locked"]) {
-    threads.set(suppressedBot, {
-      messages: [
-        { seq: 1, role: "assistant", event_type: "assistant_reply", tool_calls: [{ id: "c1", type: "function", function: { name: "bash", arguments: "{}" } }] },
-        { seq: 2, role: "tool", event_type: "tool_result", tool_call_id: "c1", content: "error: denied" },
-      ],
-    });
-    const hSup = renderBotTurnHTML(suppressedBot);
-    assert.equal(hSup.includes("tool-fail-resolve-btn"), false, "resolve btn must not render for " + suppressedBot);
-  }
-  threads.set("bot-focus", {
-    messages: [
-      { seq: 10, role: "tool", event_type: "tool_result", tool_call_id: "", content: "error: orphan without tool_call_id" },
-    ],
-  });
-  const hOrphan = renderBotTurnHTML("bot-focus");
-  assert.ok(hOrphan.includes("tool-fail-card"), "orphan error card still renders");
-  assert.equal(hOrphan.includes("tool-fail-resolve-btn"), false, "orphan without tool_call_id must NOT render resolve button");
-
-  // 3. XSS escaping on hostile toolCallId, botId, and resolution note:
-  const xssId = '"><img src=x onerror=alert(1)>';
-  const xssHtml = sandbox.renderTurnFailures([
+// 2. Single failed step (including legacy tool_error_resolved column from old DB) stays inside Steps with "· 1 failed".
+threads.set("bot-1", {
+  messages: [
     {
-      id: xssId,
-      toolCallId: xssId,
-      toolName: "bash",
-      summary: 'bash — <script>alert("s")</script>',
-      argsText: '{"cmd":"echo 1"}',
-      resultText: "error: <svg onload=alert(2)>",
-      resolved: false,
-      failure: { kind: "error", badge: "failed", headline: "<svg onload=alert(2)>", detail: "detail\nline2" },
+      seq: 10, role: "assistant", event_type: "assistant_reply",
+      tool_calls: [{ id: "call_legacy", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "false" }) } }],
     },
     {
-      id: "c-res",
-      toolCallId: "c-res",
-      toolName: "bash",
-      resolved: true,
-      resolution: '<script>alert("res")</script>',
-      failure: { kind: "error", badge: "failed", headline: "err", detail: "err" },
+      seq: 11, role: "tool", event_type: "tool_result", tool_call_id: "call_legacy",
+      content: "exit_code: 1\nboom", tool_error_resolved: true, tool_error_resolution: "Legacy note",
     },
-  ], 'bot-open"><script>', "turn-xss");
-  assertNoNestedButtons(xssHtml);
-  assert.equal(xssHtml.includes("<script>"), false, "unescaped <script> leaked: " + xssHtml);
-  assert.equal(xssHtml.includes("<img src=x"), false, "unescaped <img> leaked: " + xssHtml);
-  assert.equal(xssHtml.includes("<svg onload="), false, "unescaped <svg> leaked: " + xssHtml);
-})().catch((err) => {
-  console.error(err);
-  process.exit(1);
+    { seq: 12, role: "assistant", event_type: "assistant_reply", content: "Done." },
+  ],
 });
+const oneFail = renderBotTurnHTML("bot-1");
+assert.equal(oneFail.includes("tool-fail-card"), false, "legacy resolved row must NOT hoist .tool-fail-card");
+assert.ok(oneFail.includes('<span class="steps-fail-count">· 1 failed</span>'), "single failure shows · 1 failed: " + oneFail);
+
+// 3. Turn with zero failed tool calls omits .steps-fail-count and has-failures.
+threads.set("bot-1", {
+  messages: [
+    {
+      seq: 20, role: "assistant", event_type: "assistant_reply",
+      tool_calls: [{ id: "call_ok", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "true" }) } }],
+    },
+    { seq: 21, role: "tool", event_type: "tool_result", tool_call_id: "call_ok", content: "exit_code: 0\n" },
+    { seq: 22, role: "assistant", event_type: "assistant_reply", content: "All green." },
+  ],
+});
+const zeroFail = renderBotTurnHTML("bot-1");
+assert.equal(zeroFail.includes("steps-fail-count"), false, "clean turn must not show .steps-fail-count");
+assert.equal(zeroFail.includes("has-failures"), false, "clean turn must not set has-failures class");
+
+// 4. Orphan failed tool result & XSS escaping inside expanded Steps drawer:
+threads.set("bot-1", {
+  messages: [
+    { seq: 30, role: "tool", event_type: "tool_result", tool_call_id: "", content: "error: <script>alert(1)</script><img src=x onerror=alert(2)>" },
+  ],
+});
+const orphanCollapsed = renderBotTurnHTML("bot-1");
+assert.equal(orphanCollapsed.includes("tool-fail-card"), false, "orphan failed tool result must NOT hoist banner");
+assert.ok(orphanCollapsed.includes('<span class="steps-fail-count">· 1 failed</span>'), "orphan failed tool result counted on Steps chip");
+sandbox.state.openGroups.add("act:bot-1:30");
+const orphanExpanded = renderBotTurnHTML("bot-1");
+assertNoNestedButtons(orphanExpanded);
+assert.equal(orphanExpanded.includes("<script>"), false, "unescaped <script> leaked: " + orphanExpanded);
+assert.equal(orphanExpanded.includes("<img src=x"), false, "unescaped <img> leaked: " + orphanExpanded);
 `
 	cmd := exec.Command(nodeBin, "-e", script)
 	cmd.Env = append(
 		os.Environ(),
 		"ESC_SECTION="+escSection,
 		"TIMELINE_SECTION="+timelineSection,
-		"RESOLVE_FN_SECTION="+resolveFnSection,
-		"SSE_UPDATE_SECTION="+sseUpdateSection,
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("Manual resolve tool error UI VM test failed: %v\n%s", err, string(out))
+		t.Fatalf("Failed tool steps UI VM test failed: %v\n%s", err, string(out))
 	}
 }
 
@@ -7033,5 +6955,357 @@ for (const envKey of [
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Workspace file browser multi-select VM test failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestPersistIntermediateAssistantCommentary(t *testing.T) {
+	h := Handler()
+	getAsset := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	css := getAsset("/styles.css")
+	for _, want := range []string{
+		".turn-interim-notes",
+		".turn-interim-note",
+		".activity-step-head.commentary",
+		".activity-step-body.commentary",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("styles.css missing intermediate commentary rule %q", want)
+		}
+	}
+
+	appJS := getAsset("/app.js")
+	markedJS := getAsset("/vendor/marked.min.js")
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for intermediate commentary VM test")
+	}
+
+	sliceSection := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	escSection := sliceSection("const ESC_MAP =", "function num(")
+	mdSection := sliceSection("function prettyArgs(args)", "const ALERT_TYPES =")
+	ttsReplySection := sliceSection("function isFinalAssistantReply(msg)", "function hydrateUnreadState()")
+	timelineSection := sliceSection("function isStepMessage(m)", "// 5. Thread mount & non-destructive region updates")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const pod = { id: "pod-1", slug: "main", locked: false, role: "owner" };
+const bot = { id: "bot-1", name: "coder", display_name: "Coder", pod_id: "pod-1", kind: "bot" };
+const botStates = new Map([["bot-1", { state: "sleeping", current_activity: "" }]]);
+const streams = new Map();
+
+const sandbox = {
+  URL,
+  location: { origin: "https://ratchet.test" },
+  fmtShortWhen: () => "12:00",
+  fmtDate: () => "2026-12-16",
+  normalizePodPreviewPath: (p) => p || "/",
+  isAnyPodPreviewEnabled: () => true,
+  isTaskBot: (b) => Boolean(b && b.kind === "task"),
+  findBot: (id) => (id === "bot-1" ? bot : null),
+  findPodForBot: () => pod,
+  isPodLocked: (p) => Boolean(p && p.locked),
+  botStateOf: (b) => botStates.get(b.id) || { state: "sleeping", current_activity: "" },
+  getStream: (botId) => streams.get(botId) || null,
+  parseInterviewPrompt: () => null,
+  parseSecretPrompt: () => null,
+  parseUserAlert: () => null,
+  state: {
+    pods: [pod],
+    selectedBotId: "bot-1",
+    openGroups: new Set(),
+    openThoughts: new Set(),
+    tallDrawers: false,
+  },
+};
+sandbox.window = sandbox;
+sandbox.self = sandbox;
+sandbox.globalThis = sandbox;
+
+vm.createContext(sandbox);
+vm.runInContext(process.env.MARKED_JS, sandbox);
+vm.runInContext(process.env.ESC_SECTION, sandbox);
+vm.runInContext(process.env.MD_SECTION, sandbox);
+vm.runInContext(process.env.TTS_REPLY_SECTION, sandbox);
+vm.runInContext(process.env.TIMELINE_SECTION, sandbox);
+sandbox.configureMarkdown();
+assert.ok(sandbox.marked, "vendored marked must initialize in VM");
+
+function countOccurrences(haystack, needle) {
+  let n = 0;
+  let pos = 0;
+  while (true) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx < 0) return n;
+    n++;
+    pos = idx + needle.length;
+  }
+}
+
+const step1Msg = {
+  seq: 2,
+  role: "assistant",
+  event_type: "assistant_reply",
+  content: "Checking the **shader compiler** first.",
+  reasoning_content: "HIDDEN_THINK_STEP_1",
+  tool_calls: [
+    {
+      id: "call-1",
+      type: "function",
+      function: { name: "bash", arguments: JSON.stringify({ command: "glslangValidator shader.frag" }) },
+    },
+  ],
+  created_at: "2026-12-16T06:00:01Z",
+};
+const tool1Result = {
+  seq: 3,
+  role: "tool",
+  event_type: "tool_result",
+  tool_call_id: "call-1",
+  content: "exit_code: 0\nshader.frag: OK",
+  created_at: "2026-12-16T06:00:02Z",
+};
+const step2Msg = {
+  seq: 4,
+  role: "assistant",
+  event_type: "assistant_reply",
+  content: "Found the \x60vec3\x60 precision issue, patching now.",
+  reasoning_content: "HIDDEN_THINK_STEP_2",
+  tool_calls: [
+    {
+      id: "call-2",
+      type: "function",
+      function: { name: "edit_file", arguments: JSON.stringify({ path: "/workspace/shader.frag" }) },
+    },
+  ],
+  created_at: "2026-12-16T06:00:03Z",
+};
+const tool2Result = {
+  seq: 5,
+  role: "tool",
+  event_type: "tool_result",
+  tool_call_id: "call-2",
+  content: "Updated /workspace/shader.frag",
+  created_at: "2026-12-16T06:00:04Z",
+};
+const finalMsg = {
+  seq: 6,
+  role: "assistant",
+  event_type: "assistant_reply",
+  content: "Fixed the shader — all checks green.",
+  reasoning_content: "HIDDEN_THINK_FINAL",
+  created_at: "2026-12-16T06:00:05Z",
+};
+
+// 1. Intermediate narration must NOT count as a final assistant reply for TTS / unread notifications.
+assert.equal(sandbox.isFinalAssistantReply(step1Msg), false, "tool-calling narration must not trigger TTS final reply check");
+assert.equal(sandbox.isUnreadEligibleMessage(step1Msg), false, "tool-calling narration must not trigger unread reply count");
+assert.equal(sandbox.isFinalAssistantReply(finalMsg), true, "final non-tool reply remains final");
+
+// 2. In-flight turn with trailing steps:
+//    (a) While tool 1 runs (no live stream content yet), note #1 stays visible above .turn-live-box.
+botStates.set("bot-1", { state: "running_tool", current_activity: "bash" });
+streams.clear();
+const inFlightToolHTML = sandbox.renderTimeline(
+  bot,
+  { messages: [{ seq: 1, role: "user", content: "Fix shader" }, step1Msg] },
+  pod
+);
+assert.ok(inFlightToolHTML.includes("turn-interim-notes"), "in-flight turn must render .turn-interim-notes");
+assert.ok(inFlightToolHTML.includes("<strong>shader compiler</strong>"), "note #1 markdown must stay visible while tool runs");
+assert.equal(inFlightToolHTML.includes("turn-drawer thought"), false, "openThoughts empty -> thought drawer must NOT render");
+assert.ok(inFlightToolHTML.includes("turn-live-box"), "live progress box must remain active while tool runs without live prose");
+assert.ok(
+  inFlightToolHTML.indexOf("shader compiler") < inFlightToolHTML.indexOf("turn-live-box"),
+  "prior commentary must appear chronologically above the active .turn-live-box"
+);
+
+//    (b) While step 2 streams live <think> before step 2 prose starts, note #1 STILL persists and live <think> stays in .turn-live-box.
+botStates.set("bot-1", { state: "thinking", current_activity: "" });
+streams.set("bot-1", { botId: "bot-1", content: "", reasoning: "LIVE_STEP_2_REASONING" });
+const inFlightThinkHTML = sandbox.renderTimeline(
+  bot,
+  { messages: [{ seq: 1, role: "user", content: "Fix shader" }, step1Msg, tool1Result] },
+  pod
+);
+assert.ok(inFlightThinkHTML.includes("<strong>shader compiler</strong>"), "note #1 must remain visible while step 2 thinks");
+assert.ok(inFlightThinkHTML.includes("turn-live-box"), "live box remains visible while step 2 streams <think>");
+assert.ok(inFlightThinkHTML.includes("LIVE_STEP_2_REASONING"), "live <think> appears in .turn-live-box before prose starts");
+assert.equal(inFlightThinkHTML.includes("turn-drawer thought"), false, "thought drawer stays closed");
+
+//    (c) Once step 2 begins streaming prose (hasContent === true), .turn-live-box collapses <think> behind ▸ Thought while note #1 stays above .stream-content.
+streams.set("bot-1", { botId: "bot-1", content: "Found the precision issue...", reasoning: "LIVE_STEP_2_REASONING" });
+const inFlightProseHTML = sandbox.renderTimeline(
+  bot,
+  { messages: [{ seq: 1, role: "user", content: "Fix shader" }, step1Msg, tool1Result] },
+  pod
+);
+assert.ok(inFlightProseHTML.includes("<strong>shader compiler</strong>"), "note #1 stays visible while step 2 streams prose");
+assert.ok(inFlightProseHTML.includes("Found the precision issue..."), "step 2 live prose renders in .stream-content");
+assert.equal(inFlightProseHTML.includes("turn-live-box"), false, "live box hides once prose streaming starts");
+assert.equal(inFlightProseHTML.includes("turn-drawer thought"), false, "thought drawer stays collapsed");
+assert.equal(inFlightProseHTML.includes("HIDDEN_THINK_STEP_1"), false, "prior <think> hidden once prose starts");
+assert.equal(inFlightProseHTML.includes("LIVE_STEP_2_REASONING"), false, "live <think> hidden behind collapsed ▸ Thought once prose starts");
+assert.ok(
+  inFlightProseHTML.indexOf("shader compiler") < inFlightProseHTML.indexOf("Found the precision issue..."),
+  "note #1 renders above step 2 live .stream-content"
+);
+
+// 3. Settled multi-step turn with final reply (and reload from history):
+botStates.set("bot-1", { state: "sleeping", current_activity: "" });
+streams.clear();
+const settledThread = {
+  messages: [{ seq: 1, role: "user", content: "Fix shader" }, step1Msg, tool1Result, step2Msg, tool2Result, finalMsg],
+};
+const settledHTML = sandbox.renderTimeline(bot, settledThread, pod);
+assert.equal(sandbox.state.openThoughts.size, 0, "openThoughts must remain empty");
+assert.ok(settledHTML.includes("turn-chip thought"), "collapsed ▸ Thought chip must render");
+assert.equal(settledHTML.includes("turn-drawer thought"), false, "thought drawer must NOT render when openThoughts is empty");
+assert.equal(settledHTML.includes("HIDDEN_THINK_STEP_1"), false, "step 1 <think> must stay hidden behind ▸ Thought");
+assert.equal(settledHTML.includes("HIDDEN_THINK_STEP_2"), false, "step 2 <think> must stay hidden behind ▸ Thought");
+assert.equal(settledHTML.includes("HIDDEN_THINK_FINAL"), false, "final <think> must stay hidden behind ▸ Thought");
+assert.ok(settledHTML.includes(">2 steps<"), "Steps chip count must remain 2 tool steps (not inflated by commentary)");
+
+assert.equal(countOccurrences(settledHTML, "shader compiler"), 1, "note #1 must appear exactly once without duplication");
+assert.equal(countOccurrences(settledHTML, "<code>vec3</code>"), 1, "note #2 must appear exactly once without duplication");
+assert.equal(countOccurrences(settledHTML, "Fixed the shader"), 1, "final reply must appear once");
+
+const idxNote1 = settledHTML.indexOf("shader compiler");
+const idxNote2 = settledHTML.indexOf("<code>vec3</code>");
+const idxFinal = settledHTML.indexOf("Fixed the shader");
+assert.ok(idxNote1 > 0 && idxNote2 > idxNote1 && idxFinal > idxNote2, "note #1 -> note #2 -> final reply must render in chronological order");
+
+// 4. Activity-only strip (turn ended on tool call / complete_task / waiting on ask_questions without final reply):
+const actOnlyHTML = sandbox.renderActivityStrip(
+  [{ msg: step1Msg }, { msg: tool1Result }, { msg: step2Msg }],
+  { inFlight: false, botId: "bot-1" }
+);
+assert.ok(actOnlyHTML.includes("msg assistant activity-only"), "renders activity-only turn container");
+assert.ok(actOnlyHTML.includes("<strong>shader compiler</strong>"), "note #1 visible in activity-only strip");
+assert.ok(actOnlyHTML.includes("<code>vec3</code>"), "note #2 visible in activity-only strip");
+assert.ok(actOnlyHTML.indexOf("shader compiler") < actOnlyHTML.indexOf("<code>vec3</code>"), "notes ordered in activity-only strip");
+assert.equal(actOnlyHTML.includes("turn-drawer thought"), false, "thought drawer NOT rendered in activity-only strip");
+assert.equal(actOnlyHTML.includes("HIDDEN_THINK_STEP_1"), false, "reasoning hidden in activity-only strip");
+assert.equal(actOnlyHTML.includes("HIDDEN_THINK_STEP_2"), false, "reasoning hidden in activity-only strip");
+
+// 5. Whitespace-only or empty intermediate content produces NO empty commentary block or entry:
+const wsStepA = {
+  seq: 10,
+  role: "assistant",
+  content: "   \n\t  ",
+  reasoning_content: "WS_THINK",
+  tool_calls: [{ id: "ws-1", type: "function", function: { name: "bash", arguments: '{"command":"pwd"}' } }],
+};
+const wsStepB = {
+  seq: 11,
+  role: "assistant",
+  content: "",
+  tool_calls: [{ id: "ws-2", type: "function", function: { name: "bash", arguments: '{"command":"ls"}' } }],
+};
+const wsSteps = [{ msg: wsStepA }, { msg: wsStepB }];
+const wsTurnHTML = sandbox.renderAssistantTurn({ seq: 12, role: "assistant", content: "Done." }, wsSteps, "bot-1");
+assert.equal(wsTurnHTML.includes("turn-interim-notes"), false, "whitespace-only content must not emit .turn-interim-notes");
+assert.equal(wsTurnHTML.includes("turn-interim-note"), false, "whitespace-only content must not emit .turn-interim-note");
+const wsActHTML = sandbox.renderActivityStrip(wsSteps, { inFlight: false, botId: "bot-1" });
+assert.equal(wsActHTML.includes("turn-interim-notes"), false, "whitespace-only activity strip must not emit .turn-interim-notes");
+const wsEntries = sandbox.buildActivityEntries(wsSteps);
+assert.equal(wsEntries.some((e) => e.kind === "commentary"), false, "whitespace-only content must not produce commentary step entries");
+
+// 6. Steps drawer (buildActivityEntries / buildPairedSteps) preserves chronological commentary & escapes XSS:
+const multiSteps = [{ msg: step1Msg }, { msg: tool1Result }, { msg: step2Msg }, { msg: tool2Result }];
+const entries = sandbox.buildActivityEntries(multiSteps);
+assert.deepEqual(
+  [...entries.map((e) => e.kind)],
+  ["thought", "commentary", "tool", "thought", "commentary", "tool"],
+  "buildActivityEntries must preserve thought -> commentary -> tool order across multi-step turns"
+);
+assert.equal(entries[1].text, "Checking the **shader compiler** first.");
+assert.equal(entries[4].text, "Found the \x60vec3\x60 precision issue, patching now.");
+
+// Opening ▸ Steps renders commentary entries in chronological order inside the drawer while ▸ Thought stays closed:
+sandbox.state.openGroups.add("act:bot-1:2");
+const stepsOpenHTML = sandbox.renderTimeline(bot, settledThread, pod);
+sandbox.state.openGroups.clear();
+assert.ok(stepsOpenHTML.includes("turn-drawer steps activity-strip"), "Steps drawer opened");
+assert.equal(stepsOpenHTML.includes("turn-drawer thought"), false, "Thought drawer stays closed when only Steps is opened");
+const drawerSlice = stepsOpenHTML.slice(
+  stepsOpenHTML.indexOf("turn-drawer steps"),
+  stepsOpenHTML.indexOf("turn-interim-notes")
+);
+assert.ok(
+  drawerSlice.indexOf("HIDDEN_THINK_STEP_1") < drawerSlice.indexOf("shader compiler") &&
+    drawerSlice.indexOf("shader compiler") < drawerSlice.indexOf("glslangValidator") &&
+    drawerSlice.indexOf("glslangValidator") < drawerSlice.indexOf("HIDDEN_THINK_STEP_2") &&
+    drawerSlice.indexOf("HIDDEN_THINK_STEP_2") < drawerSlice.indexOf("<code>vec3</code>") &&
+    drawerSlice.indexOf("<code>vec3</code>") < drawerSlice.indexOf("/workspace/shader.frag"),
+  "Steps drawer must render thoughts, commentary, and tool calls in exact chronological order"
+);
+
+// XSS escaping check across inline commentary AND Steps drawer (under both marked and mdFallback):
+const xssStep = {
+  seq: 20,
+  role: "assistant",
+  content: 'Inspecting <script>alert("xss")</script> and <img src=x onerror=alert(1)> and [click](javascript:alert(2))',
+  reasoning_content: '<script>alert("think")</script>',
+  tool_calls: [{ id: "xss-1", type: "function", function: { name: "bash", arguments: '{"command":"echo ok"}' } }],
+};
+for (const mode of ["marked", "fallback"]) {
+  const savedMarked = sandbox.marked;
+  if (mode === "fallback") sandbox.marked = null;
+  try {
+    sandbox.state.openGroups.add("act:bot-1:20");
+    const xssTurnHTML = sandbox.renderAssistantTurn({ seq: 21, role: "assistant", content: "Safe final." }, [{ msg: xssStep }], "bot-1");
+    const xssStripHTML = sandbox.renderActivityStrip([{ msg: xssStep }], { inFlight: false, botId: "bot-1" });
+    sandbox.state.openGroups.clear();
+    for (const [label, h] of [
+      [mode + ":turn", xssTurnHTML],
+      [mode + ":strip", xssStripHTML],
+    ]) {
+      assert.equal(h.includes("<script>"), false, label + " leaked raw <script>: " + h);
+      assert.equal(h.includes("<img src=x"), false, label + " leaked raw <img>: " + h);
+      assert.equal(/onerror\s*=/i.test(h.replace(/&lt;[\s\S]*?&gt;/g, "")), false, label + " leaked onerror handler: " + h);
+      assert.equal(/href\s*=\s*["']javascript:/i.test(h), false, label + " leaked javascript: href: " + h);
+      assert.ok(h.includes("&lt;script&gt;"), label + " must HTML-escape <script> tags");
+    }
+  } finally {
+    sandbox.marked = savedMarked;
+  }
+}
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"MARKED_JS="+markedJS,
+		"ESC_SECTION="+escSection,
+		"MD_SECTION="+mdSection,
+		"TTS_REPLY_SECTION="+ttsReplySection,
+		"TIMELINE_SECTION="+timelineSection,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("PersistIntermediateAssistantCommentary VM test failed: %v\n%s", err, string(out))
 	}
 }

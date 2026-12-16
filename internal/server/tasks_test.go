@@ -761,12 +761,14 @@ func TestPodArchivePreservesResolvedToolErrors(t *testing.T) {
 		t.Fatalf("CreateBot A: %v", err)
 	}
 	if _, err := st.AppendMessage(ctx, model.Message{
-		BotID:      botA.ID,
-		PodID:      podA.ID,
-		Role:       "tool",
-		EventType:  model.EventToolResult,
-		Content:    "exit_code: 1\nmissing dependency",
-		ToolCallID: "call_resolved",
+		BotID:               botA.ID,
+		PodID:               podA.ID,
+		Role:                "tool",
+		EventType:           model.EventToolResult,
+		Content:             "exit_code: 1\nmissing dependency",
+		ToolCallID:          "call_resolved",
+		ToolErrorResolved:   true,
+		ToolErrorResolution: "Fixed via /api/pods/" + podA.ID + "/files",
 	}); err != nil {
 		t.Fatalf("AppendMessage resolved: %v", err)
 	}
@@ -779,9 +781,6 @@ func TestPodArchivePreservesResolvedToolErrors(t *testing.T) {
 		ToolCallID: "call_unresolved",
 	}); err != nil {
 		t.Fatalf("AppendMessage unresolved: %v", err)
-	}
-	if _, err := st.MarkToolErrorResolved(ctx, botA.ID, "call_resolved", "Fixed via /api/pods/"+podA.ID+"/files"); err != nil {
-		t.Fatalf("MarkToolErrorResolved: %v", err)
 	}
 
 	rec := do(http.MethodGet, "/api/pods/"+podA.ID+"/workspace/export", "")
