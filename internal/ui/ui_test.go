@@ -936,6 +936,439 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
 	}
 }
 
+func TestPodPreviewCdpHiDPICanvasAndResponsiveDpr(t *testing.T) {
+	h := Handler()
+	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d", rec.Code)
+	}
+	appJS := rec.Body.String()
+
+	if !strings.Contains(appJS, "function podPreviewClientDpr()") {
+		t.Fatal("app.js missing podPreviewClientDpr()")
+	}
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for HiDPI Pod Preview VM test")
+	}
+
+	s9Start := strings.Index(appJS, "// 9c. Pod Preview")
+	s9End := strings.Index(appJS, "function observeTerminalResize(ctrl)")
+	if s9Start < 0 || s9End <= s9Start {
+		t.Fatalf("failed to slice Section 9c from app.js (%d..%d)", s9Start, s9End)
+	}
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const store = new Map();
+const wsInstances = [];
+const timeouts = new Map();
+let nextTimer = 1;
+let resizeObserverCb = null;
+const windowListeners = new Map();
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add(...xs) { xs.forEach((x) => set.add(x)); },
+    remove(...xs) { xs.forEach((x) => set.delete(x)); },
+    toggle(x, force) {
+      const on = force === undefined ? !set.has(x) : Boolean(force);
+      if (on) set.add(x); else set.delete(x);
+      return on;
+    },
+    contains(x) { return set.has(x); },
+  };
+}
+
+const stage = { clientWidth: 800, clientHeight: 600, classList: makeClassList() };
+const deviceFrame = { style: {} };
+const surface = { style: {} };
+const frame = {
+  _src: "about:blank",
+  hidden: true,
+  contentWindow: {},
+  get src() { return this._src; },
+  set src(v) { this._src = v; },
+  getAttribute(k) { return k === "src" ? this._src : null; },
+};
+
+const drawLog = [];
+let canvasRect = { left: 10, top: 20, width: 800, height: 600 };
+const canvasListeners = new Map();
+const canvasCtx = {
+  clearRect() {},
+  drawImage(src, x, y, w, h) {
+    drawLog.push({ src, x, y, w, h });
+  },
+};
+const canvas = {
+  width: 1,
+  height: 1,
+  style: {},
+  hidden: false,
+  focus() {},
+  getContext(kind) { return kind === "2d" ? canvasCtx : null; },
+  getBoundingClientRect() { return canvasRect; },
+  addEventListener(type, fn) { canvasListeners.set(type, fn); },
+};
+
+const overlay = { innerHTML: "", hidden: true };
+const bookmarksBox = { innerHTML: "", hidden: true, querySelector() { return null; } };
+const bodyEl = { dataset: {} };
+const fitOpt = { value: "fit", textContent: "Fit" };
+const zoomSel = {
+  value: "fit",
+  querySelector(sel) {
+    if (sel === 'option[value="fit"]') return fitOpt;
+    if (["0.25","0.5","0.75","1","1.25","1.5"].some((v) => sel === 'option[value="' + v + '"]')) return {};
+    return null;
+  },
+  appendChild() {},
+};
+const customOpt = { hidden: true, textContent: "" };
+const presetSel = {
+  value: "responsive",
+  querySelector(sel) { return sel === 'option[value="custom"]' ? customOpt : null; },
+};
+const form = {
+  elements: {
+    port: { value: "3000", focus() {} },
+    path: { value: "/webgl" },
+  },
+};
+
+const host = {
+  hidden: false,
+  dataset: {},
+  _html: "",
+  get innerHTML() { return this._html; },
+  set innerHTML(v) {
+    this._html = v;
+    delete canvas._hasPodPreviewEvents;
+  },
+  querySelector(sel) {
+    switch (sel) {
+      case ".pod-preview-body": return bodyEl;
+      case ".pod-preview-stage": return stage;
+      case ".pod-preview-device-frame": return deviceFrame;
+      case ".pod-preview-surface": return surface;
+      case "iframe.pod-preview-frame": return frame;
+      case "canvas.pod-preview-canvas": return canvas;
+      case ".pod-preview-overlay": return overlay;
+      case ".pod-preview-bookmarks": return bookmarksBox;
+      case "form.pod-preview-bar": return form;
+      case ".pod-preview-preset-select": return presetSel;
+      case ".pod-preview-zoom-select": return zoomSel;
+      default: return null;
+    }
+  },
+};
+const pane = {
+  hidden: false,
+  querySelector(sel) { return sel === "#ws-pod-preview-host" ? host : null; },
+};
+
+class MockWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.sent = [];
+    wsInstances.push(this);
+  }
+  open() {
+    this.readyState = 1;
+    if (this.onopen) this.onopen();
+  }
+  receive(obj) {
+    if (this.onmessage) this.onmessage({ data: JSON.stringify(obj) });
+  }
+  send(data) {
+    this.sent.push(JSON.parse(data));
+  }
+  close() {
+    this.readyState = 3;
+  }
+}
+MockWebSocket.OPEN = 1;
+
+let nextDecodedNaturalW = 1600;
+let nextDecodedNaturalH = 1200;
+class MockImage {
+  constructor() {
+    this.naturalWidth = 0;
+    this.naturalHeight = 0;
+    this.onload = null;
+    this.onerror = null;
+  }
+  set src(v) {
+    this._src = v;
+    this.naturalWidth = nextDecodedNaturalW;
+    this.naturalHeight = nextDecodedNaturalH;
+    if (this.onload) this.onload();
+  }
+  get src() {
+    return this._src;
+  }
+}
+
+class MockResizeObserver {
+  constructor(cb) {
+    resizeObserverCb = cb;
+  }
+  observe() {}
+  disconnect() {}
+}
+
+function flushTimeouts() {
+  const pending = [...timeouts.entries()];
+  timeouts.clear();
+  for (const [, fn] of pending) {
+    fn();
+  }
+}
+
+const win = {
+  devicePixelRatio: 1.5,
+  location: { protocol: "https:", host: "ratchet.test" },
+  addEventListener(type, fn) {
+    windowListeners.set(type, fn);
+  },
+};
+
+const pod1 = { id: "pod-1", encrypted: false, locked: false };
+const sandbox = {
+  window: win,
+  WebSocket: MockWebSocket,
+  Image: MockImage,
+  ResizeObserver: MockResizeObserver,
+  state: {
+    pods: [pod1],
+    selectedBotId: "bot-1",
+    podPreviewEnabled: false,
+    podPreviewCdpEnabled: true,
+  },
+  $: (sel) => (sel === "#workspace-pane" ? pane : null),
+  esc: (s) => String(s ?? ""),
+  escAttr: (s) => String(s ?? ""),
+  storageGet: (k) => (store.has(k) ? store.get(k) : null),
+  storageSet: (k, v) => { store.set(k, String(v)); },
+  isPodLocked: () => false,
+  toast: () => {},
+  setInterval: () => nextTimer++,
+  clearInterval: () => {},
+  setTimeout: (fn) => { const id = nextTimer++; timeouts.set(id, fn); return id; },
+  clearTimeout: (id) => { timeouts.delete(id); },
+  api: () => Promise.resolve({}),
+};
+
+vm.createContext(sandbox);
+vm.runInContext(process.env.SECTION_9C, sandbox);
+
+(async () => {
+  // 1. Verify podPreviewClientDpr() clamping [1, 2] & clean 2-decimal rounding.
+  win.devicePixelRatio = 1;
+  assert.equal(vm.runInContext("podPreviewClientDpr()", sandbox), 1);
+  win.devicePixelRatio = 0.5;
+  assert.equal(vm.runInContext("podPreviewClientDpr()", sandbox), 1, "sub-1x DPR clamps up to 1");
+  win.devicePixelRatio = 1.25000000004;
+  assert.equal(vm.runInContext("podPreviewClientDpr()", sandbox), 1.25);
+  win.devicePixelRatio = 1.5;
+  assert.equal(vm.runInContext("podPreviewClientDpr()", sandbox), 1.5);
+  win.devicePixelRatio = 3;
+  assert.equal(vm.runInContext("podPreviewClientDpr()", sandbox), 2, "3x DPR clamps to 2x cap");
+
+  // 2. Responsive mode initial WS connect & resize forward window.devicePixelRatio.
+  win.devicePixelRatio = 1.5;
+  stage.clientWidth = 800;
+  stage.clientHeight = 600;
+  vm.runInContext("ensurePodPreviewDOM(podPreviewHost(), state.pods[0])", sandbox);
+  assert.equal(vm.runInContext("podPreview.viewportMode", sandbox), "responsive");
+
+  await vm.runInContext('loadPodPreview("pod-1", 3000, "/webgl")', sandbox);
+  assert.equal(wsInstances.length, 1);
+  const ws = wsInstances[0];
+  const connectURL = new URL(ws.url);
+  assert.equal(connectURL.searchParams.get("port"), "3000");
+  assert.equal(connectURL.searchParams.get("path"), "/webgl");
+  assert.equal(connectURL.searchParams.get("mode"), "responsive");
+  assert.equal(connectURL.searchParams.get("width"), "800");
+  assert.equal(connectURL.searchParams.get("height"), "600");
+  assert.equal(connectURL.searchParams.get("dpr"), "1.5", "initial WS query params must forward responsive DPR 1.5");
+  assert.equal(connectURL.searchParams.get("mobile"), "0", "initial WS query params must explicitly include mobile=0");
+
+  ws.open();
+  assert.equal(ws.sent.length, 1);
+  assert.deepEqual(ws.sent[0], {
+    type: "viewport",
+    mode: "responsive",
+    width: 800,
+    height: 600,
+    dpr: 1.5,
+    mobile: false,
+  });
+
+  // Resize stage to 960x720 on a 3x display -> clamps DPR to 2 and forwards on resize.
+  win.devicePixelRatio = 3;
+  stage.clientWidth = 960;
+  stage.clientHeight = 720;
+  assert.ok(typeof resizeObserverCb === "function", "ResizeObserver registered on stage");
+  resizeObserverCb();
+  flushTimeouts();
+  assert.deepEqual(ws.sent[ws.sent.length - 1], {
+    type: "viewport",
+    mode: "responsive",
+    width: 960,
+    height: 720,
+    dpr: 2,
+    mobile: false,
+  });
+
+  // Move window to a 1x monitor without changing CSS stage size -> window resize forwards dpr=1.
+  win.devicePixelRatio = 1;
+  assert.ok(windowListeners.has("resize"), "window resize listener registered for monitor DPR changes");
+  windowListeners.get("resize")();
+  flushTimeouts();
+  assert.deepEqual(ws.sent[ws.sent.length - 1], {
+    type: "viewport",
+    mode: "responsive",
+    width: 960,
+    height: 720,
+    dpr: 1,
+    mobile: false,
+  });
+
+  // Resize stage to 800x600 on a 2x Retina display.
+  win.devicePixelRatio = 2;
+  stage.clientWidth = 800;
+  stage.clientHeight = 600;
+  resizeObserverCb();
+  flushTimeouts();
+  assert.deepEqual(ws.sent[ws.sent.length - 1], {
+    type: "viewport",
+    mode: "responsive",
+    width: 800,
+    height: 600,
+    dpr: 2,
+    mobile: false,
+  });
+
+  ws.receive({
+    type: "status",
+    status: "live",
+    port: 3000,
+    path: "/webgl",
+    viewport: { mode: "responsive", width: 800, height: 600, dpr: 2, mobile: false },
+  });
+
+  // 3. Paint a 1600x1200 HiDPI decoded image for an 800x600 CSS viewport in Responsive mode.
+  nextDecodedNaturalW = 1600;
+  nextDecodedNaturalH = 1200;
+  ws.receive({ type: "frame", data: "aGlkcGktanBlZw==", width: 800, height: 600, dpr: 2, session_id: 10 });
+  assert.equal(canvas.width, 1600, "canvas backing width must equal physical 1600px");
+  assert.equal(canvas.height, 1200, "canvas backing height must equal physical 1200px");
+  assert.equal(drawLog.length, 1);
+  assert.equal(drawLog[0].x, 0);
+  assert.equal(drawLog[0].y, 0);
+  assert.equal(drawLog[0].w, 1600, "drawImage must paint full 1600px width without downscaling");
+  assert.equal(drawLog[0].h, 1200, "drawImage must paint full 1200px height without downscaling");
+  assert.equal(vm.runInContext("podPreview.cdpFrameCssW", sandbox), 800);
+  assert.equal(vm.runInContext("podPreview.cdpFrameCssH", sandbox), 600);
+  assert.equal(surface.style.width, "", "responsive CSS layout must not be inflated by 2x physical canvas.width");
+  assert.equal(surface.style.height, "", "responsive CSS layout must not be inflated by 2x physical canvas.height");
+
+  // Pointer click & wheel on 800x600 CSS canvas must map to 800x600 CSS coords (NEVER 1600x1200!).
+  canvasRect = { left: 10, top: 20, width: 800, height: 600 };
+  canvasListeners.get("pointerdown")({ clientX: 10 + 400, clientY: 20 + 300, button: 0, buttons: 1, detail: 1 });
+  const respClick = ws.sent[ws.sent.length - 1];
+  assert.equal(respClick.type, "mouse");
+  assert.equal(respClick.event, "mousePressed");
+  assert.equal(respClick.x, 400, "center click must map to CSS x=400, not physical 800");
+  assert.equal(respClick.y, 300, "center click must map to CSS y=300, not physical 600");
+
+  canvasListeners.get("pointerup")({ clientX: 10 + 800, clientY: 20 + 600, button: 0, buttons: 0, detail: 1 });
+  const respCorner = ws.sent[ws.sent.length - 1];
+  assert.equal(respCorner.x, 800, "bottom-right click must clamp/map to CSS x=800, not 1600");
+  assert.equal(respCorner.y, 600, "bottom-right click must clamp/map to CSS y=600, not 1200");
+
+  canvasListeners.get("wheel")({ clientX: 10 + 200, clientY: 20 + 150, deltaX: 0, deltaY: 120, deltaMode: 0, buttons: 0, preventDefault() {} });
+  const respWheel = ws.sent[ws.sent.length - 1];
+  assert.equal(respWheel.event, "mouseWheel");
+  assert.equal(respWheel.x, 200, "wheel event x must map to CSS x=200, not 400");
+  assert.equal(respWheel.y, 150, "wheel event y must map to CSS y=150, not 300");
+
+  // 4. Fixed mode (800x600) inside a 400x360 stage with Fit zoom + 1600x1200 HiDPI bitmap:
+  // Fit zoom, CSS display dimensions, and pointer coordinates MUST all stay anchored to 800x600 CSS!
+  stage.clientWidth = 400;
+  stage.clientHeight = 360;
+  vm.runInContext("setPodPreviewDimensions(800, 600)", sandbox);
+  assert.equal(vm.runInContext("podPreview.viewportMode", sandbox), "fixed");
+  assert.equal(vm.runInContext("podPreview.zoom", sandbox), "fit");
+  const fixedVpMsg = ws.sent[ws.sent.length - 1];
+  assert.equal(fixedVpMsg.type, "viewport");
+  assert.equal(fixedVpMsg.mode, "fixed");
+  assert.equal(fixedVpMsg.width, 800);
+  assert.equal(fixedVpMsg.height, 600);
+  assert.equal(fixedVpMsg.dpr, 1, "Fixed mode preserves 1x preset DPR for exact WxH screenshots");
+
+  // Paint a 1600x1200 HiDPI frame while in Fixed 800x600 Fit-zoom mode and re-run stage layout.
+  ws.receive({ type: "frame", data: "aGlkcGktZml4ZWQ=", width: 800, height: 600, dpr: 2, session_id: 11 });
+  vm.runInContext("applyPodPreviewStageLayout()", sandbox);
+  assert.equal(canvas.width, 1600);
+  assert.equal(canvas.height, 1200);
+  assert.equal(drawLog[drawLog.length - 1].w, 1600);
+  assert.equal(drawLog[drawLog.length - 1].h, 1200);
+  assert.equal(vm.runInContext("podPreview.effectiveScale", sandbox), 0.5, "Fit scale must be 400/800=0.5, not 400/1600=0.25");
+  assert.equal(surface.style.width, "800px");
+  assert.equal(surface.style.height, "600px");
+  assert.equal(surface.style.transform, "scale(0.5)");
+  assert.equal(deviceFrame.style.width, "400px");
+  assert.equal(deviceFrame.style.height, "300px");
+
+  // Click at center of the 50% Fit-zoomed 400x300 visual rect -> maps to (400, 300) in 800x600 CSS space!
+  canvasRect = { left: 30, top: 50, width: 400, height: 300 };
+  canvasListeners.get("pointerdown")({ clientX: 30 + 200, clientY: 50 + 150, button: 0, buttons: 1, detail: 1 });
+  const fixedClick = ws.sent[ws.sent.length - 1];
+  assert.equal(fixedClick.x, 400);
+  assert.equal(fixedClick.y, 300);
+
+  // 5. Verify curDpr !== cdpViewportDpr syncs even after lastLocalDpr was updated earlier,
+  // and verify cdpViewportW/H/Dpr reset cleanly on lock teardown & cross-Pod dispose.
+  vm.runInContext('applyPodPreviewViewportSpec({ viewportMode: "responsive" }, { skipCdpSend: true })', sandbox);
+  assert.equal(vm.runInContext("podPreview.cdpViewportDpr", sandbox), 1);
+  // Even without a new localDprChanged edge (win.devicePixelRatio is already 2 === lastLocalDpr),
+  // ResizeObserver / applyPodPreviewStageLayout detects curDpr (2) !== cdpViewportDpr (1) and syncs!
+  resizeObserverCb();
+  flushTimeouts();
+  assert.equal(ws.sent[ws.sent.length - 1].dpr, 2);
+
+  vm.runInContext('teardownPodPreviewForLock("pod-1")', sandbox);
+  assert.equal(vm.runInContext("podPreview.cdpViewportW", sandbox), 0);
+  assert.equal(vm.runInContext("podPreview.cdpViewportH", sandbox), 0);
+  assert.equal(vm.runInContext("podPreview.cdpViewportDpr", sandbox), 1);
+
+  vm.runInContext('podPreview.podId = "pod-1"; podPreview.cdpViewportW = 999; podPreview.cdpViewportH = 777; podPreview.cdpViewportDpr = 2;', sandbox);
+  vm.runInContext('disposeOtherPodPreview("pod-2")', sandbox);
+  assert.equal(vm.runInContext("podPreview.cdpViewportW", sandbox), 0);
+  assert.equal(vm.runInContext("podPreview.cdpViewportH", sandbox), 0);
+  assert.equal(vm.runInContext("podPreview.cdpViewportDpr", sandbox), 1);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "SECTION_9C="+appJS[s9Start:s9End])
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("HiDPI Pod Preview VM test failed: %v\n%s", err, string(out))
+	}
+}
+
 func TestIsomorphicTileDropSuppression(t *testing.T) {
 	h := Handler()
 	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)

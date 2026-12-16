@@ -15,6 +15,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -282,6 +283,7 @@ type fakeCDPBrowser struct {
 	vpDPR                  float64
 	vpMobile               bool
 	screencasting          bool
+	screencastStarts       []map[string]any
 	screencastStops        int
 	ackedSessions          []int
 	mouseEvents            []map[string]any
@@ -495,6 +497,11 @@ func (b *fakeCDPBrowser) serveCDP(ws *rawTestWS) {
 		case "Page.startScreencast":
 			b.mu.Lock()
 			b.screencasting = true
+			cp := make(map[string]any, len(params))
+			for k, v := range params {
+				cp[k] = v
+			}
+			b.screencastStarts = append(b.screencastStarts, cp)
 			b.mu.Unlock()
 			reply(map[string]any{})
 
@@ -545,8 +552,13 @@ func (b *fakeCDPBrowser) serveCDP(ws *rawTestWS) {
 		case "Page.captureScreenshot":
 			fullPage, _ := params["captureBeyondViewport"].(bool)
 			b.mu.Lock()
-			w, h, marker := b.vpWidth, b.vpHeight, byte(b.liveDOMCounter)
+			rawW, rawH, dpr, marker := b.vpWidth, b.vpHeight, b.vpDPR, byte(b.liveDOMCounter)
 			b.mu.Unlock()
+			if dpr <= 0 {
+				dpr = 1
+			}
+			w := int(math.Round(float64(rawW) * dpr))
+			h := int(math.Round(float64(rawH) * dpr))
 			if fullPage {
 				h *= 2
 			}
@@ -1157,6 +1169,15 @@ func TestPreviewCDPWebSocketProtocolScreencastBackpressureAndInputs(t *testing.T
 	if string(rawFrameBytes) != "jpeg-frame-40" || int(lastFrame["width"].(float64)) != 390 || int(lastFrame["height"].(float64)) != 844 {
 		t.Fatalf("unexpected frame 40: %+v (%q)", lastFrame, string(rawFrameBytes))
 	}
+
+	// Switch Fixed Mobile to standard 1x screenshot DPR via partial viewport update (preserving 390x844 & mobile=true).
+	if err := ws.writeJSON(map[string]any{"type": "viewport", "dpr": 1}); err != nil {
+		t.Fatal(err)
+	}
+	readWSUntilType(t, ws, "status", func(m map[string]any) bool {
+		vp, _ := m["viewport"].(map[string]any)
+		return vp != nil && vp["dpr"].(float64) == 1 && vp["mobile"] == true && int(vp["width"].(float64)) == 390 && int(vp["height"].(float64)) == 844
+	})
 
 	// In-WS screenshot command saves exact 390x844 PNG to /workspace & emits workspace_changed SSE.
 	sseCh, unsub := e.hub.Subscribe()
@@ -1906,5 +1927,272 @@ func TestPreviewCDPInternalPortBlockedInIframeAndViewportFragmentFixes(t *testin
 	})
 	if int(nav80["port"].(float64)) != 80 {
 		t.Fatalf("implicit port 80 status = %+v, want port 80", nav80)
+	}
+}
+
+func TestPreviewCDPScreencastHiDPIQuality92AndDPRRestart(t *testing.T) {
+	e := newCDPTestEnv(t, "fido", "")
+	pod := e.createPod("hidpi-pod", e.userID, false)
+	browser := newFakeCDPBrowser(t)
+	e.sb.attachFakeBrowser(pod, browser)
+
+	// 1. Connect with initial responsive HiDPI query params (800x600 @ dpr=2):
+	// Page.startScreencast must start directly at format="jpeg", quality=92, maxWidth=1600, maxHeight=1200.
+	ws, code, body := e.dialCDPWS(
+		pod.ID,
+		"port=3000&path=/webgl&mode=responsive&width=800&height=600&dpr=2",
+		previewMainOrigin,
+	)
+	if code != http.StatusSwitchingProtocols {
+		t.Fatalf("WS upgrade = %d %s", code, body)
+	}
+	defer ws.close()
+
+	liveMsg := readWSUntilType(t, ws, "status", func(m map[string]any) bool {
+		return m["status"] == "live" && m["url"] == "http://127.0.0.1:3000/webgl"
+	})
+	vpInit, _ := liveMsg["viewport"].(map[string]any)
+	if vpInit["mode"] != "responsive" || int(vpInit["width"].(float64)) != 800 || int(vpInit["height"].(float64)) != 600 || vpInit["dpr"].(float64) != 2 {
+		t.Fatalf("initial live viewport = %+v, want responsive 800x600 @ dpr=2", vpInit)
+	}
+
+	assertLastScreencast := func(wantCount, wantMaxW, wantMaxH int, desc string) {
+		t.Helper()
+		waitUntil(t, 2*time.Second, func() bool {
+			browser.mu.Lock()
+			defer browser.mu.Unlock()
+			return len(browser.screencastStarts) >= wantCount
+		}, desc)
+		browser.mu.Lock()
+		got := browser.screencastStarts[len(browser.screencastStarts)-1]
+		browser.mu.Unlock()
+		if got["format"] != "jpeg" {
+			t.Fatalf("%s: format = %v, want jpeg", desc, got["format"])
+		}
+		if q, ok := got["quality"].(float64); !ok || int(q) != 92 {
+			t.Fatalf("%s: quality = %v, want 92", desc, got["quality"])
+		}
+		if mw, ok := got["maxWidth"].(float64); !ok || int(mw) != wantMaxW {
+			t.Fatalf("%s: maxWidth = %v, want %d (full=%+v)", desc, got["maxWidth"], wantMaxW, got)
+		}
+		if mh, ok := got["maxHeight"].(float64); !ok || int(mh) != wantMaxH {
+			t.Fatalf("%s: maxHeight = %v, want %d (full=%+v)", desc, got["maxHeight"], wantMaxH, got)
+		}
+		if nth, ok := got["everyNthFrame"].(float64); !ok || int(nth) != 1 {
+			t.Fatalf("%s: everyNthFrame = %v, want 1", desc, got["everyNthFrame"])
+		}
+	}
+
+	assertLastScreencast(1, 1600, 1200, "initial 800x600 @ dpr=2 screencast")
+
+	// Sending an identical viewport message (mirroring ws.onopen right after query-param init)
+	// must NOT redundantly restart Page.startScreencast, while still broadcasting status ack.
+	browser.mu.Lock()
+	startsAfterConnect := len(browser.screencastStarts)
+	browser.mu.Unlock()
+	if err := ws.writeJSON(map[string]any{
+		"type":   "viewport",
+		"mode":   "responsive",
+		"width":  800,
+		"height": 600,
+		"dpr":    2,
+		"mobile": false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	readWSUntilType(t, ws, "status", func(m map[string]any) bool {
+		vp, _ := m["viewport"].(map[string]any)
+		return vp != nil && vp["dpr"].(float64) == 2
+	})
+	browser.mu.Lock()
+	if len(browser.screencastStarts) != startsAfterConnect {
+		t.Fatalf("no-op viewport message restarted screencast: got %d starts, want %d", len(browser.screencastStarts), startsAfterConnect)
+	}
+	browser.mu.Unlock()
+
+	// 2. Changing ONLY dpr (with unchanged width=800, height=600) MUST restart Page.startScreencast!
+	browser.mu.Lock()
+	prevStarts := len(browser.screencastStarts)
+	browser.mu.Unlock()
+
+	if err := ws.writeJSON(map[string]any{
+		"type":   "viewport",
+		"mode":   "responsive",
+		"width":  800,
+		"height": 600,
+		"dpr":    1.5,
+		"mobile": false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	readWSUntilType(t, ws, "status", func(m map[string]any) bool {
+		vp, _ := m["viewport"].(map[string]any)
+		return vp != nil && vp["dpr"].(float64) == 1.5
+	})
+	assertLastScreencast(prevStarts+1, 1200, 900, "dpr-only change 800x600 @ dpr=1.5")
+
+	// Also verify a dpr-only viewport message that omits width/height preserves 800x600 and restarts screencast.
+	browser.mu.Lock()
+	prevStarts = len(browser.screencastStarts)
+	browser.mu.Unlock()
+
+	if err := ws.writeJSON(map[string]any{
+		"type": "viewport",
+		"dpr":  1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	readWSUntilType(t, ws, "status", func(m map[string]any) bool {
+		vp, _ := m["viewport"].(map[string]any)
+		return vp != nil && vp["dpr"].(float64) == 1 && int(vp["width"].(float64)) == 800 && int(vp["height"].(float64)) == 600
+	})
+	assertLastScreencast(prevStarts+1, 800, 600, "omitted-dims dpr=1 change preserves 800x600")
+
+	// 3. Verify 4096 physical dimension cap (3000x2000 @ dpr=2 -> 4096x4000; 3840x2160 @ dpr=4 -> 4096x4096)
+	// and mobile 3x (390x844 @ dpr=3 -> 1170x2532).
+	for _, tc := range []struct {
+		name             string
+		mode             string
+		w, h             int
+		dpr              float64
+		mobile           bool
+		wantMaxW, wantMH int
+	}{
+		{"3000x2000@2x clamped width", "responsive", 3000, 2000, 2, false, 4096, 4000},
+		{"3840x2160@4x clamped both", "fixed", 3840, 2160, 4, false, 4096, 4096},
+		{"390x844@3x mobile", "fixed", 390, 844, 3, true, 1170, 2532},
+	} {
+		browser.mu.Lock()
+		before := len(browser.screencastStarts)
+		browser.mu.Unlock()
+		if err := ws.writeJSON(map[string]any{
+			"type":   "viewport",
+			"mode":   tc.mode,
+			"width":  tc.w,
+			"height": tc.h,
+			"dpr":    tc.dpr,
+			"mobile": tc.mobile,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		readWSUntilType(t, ws, "status", func(m map[string]any) bool {
+			vp, _ := m["viewport"].(map[string]any)
+			return vp != nil && int(vp["width"].(float64)) == tc.w && int(vp["height"].(float64)) == tc.h && vp["dpr"].(float64) == tc.dpr
+		})
+		assertLastScreencast(before+1, tc.wantMaxW, tc.wantMH, tc.name)
+	}
+
+	// 4. Screencast frame metadata MUST continue broadcasting CSS viewport dimensions (390x844) + dpr (3),
+	// never physical screencast dimensions (1170x2532).
+	browser.emitScreencastFrame(77, "hidpi-jpeg-bytes")
+	frameMsg := readWSUntilType(t, ws, "frame", func(m map[string]any) bool {
+		return int(m["session_id"].(float64)) == 77
+	})
+	if int(frameMsg["width"].(float64)) != 390 || int(frameMsg["height"].(float64)) != 844 || frameMsg["dpr"].(float64) != 3 {
+		t.Fatalf("screencast frame metadata = %+v, want CSS width=390 height=844 dpr=3", frameMsg)
+	}
+
+	// 5. Partial viewport messages preserve omitted Mobile & DPR fields without clobbering:
+	// - While in Fixed Mobile (390x844, mobile=true, dpr=3), {"type":"viewport","dpr":2} preserves mobile=true!
+	if err := ws.writeJSON(map[string]any{"type": "viewport", "dpr": 2}); err != nil {
+		t.Fatal(err)
+	}
+	mobPreserved := readWSUntilType(t, ws, "status", func(m map[string]any) bool {
+		vp, _ := m["viewport"].(map[string]any)
+		return vp != nil && vp["dpr"].(float64) == 2
+	})
+	if vp, _ := mobPreserved["viewport"].(map[string]any); vp["mobile"] != true || vp["mode"] != "fixed" {
+		t.Fatalf("partial dpr update clobbered mobile/mode: %+v", vp)
+	}
+
+	// - Connecting a new viewer in Responsive mode (even omitting mobile=0) clears Mobile=false,
+	//   and a partial {"type":"viewport","width":1024,"height":768} preserves DPR=2!
+	wsResp, rcode, _ := e.dialCDPWS(pod.ID, "mode=responsive&width=900&height=700&dpr=2", previewMainOrigin)
+	if rcode != http.StatusSwitchingProtocols {
+		t.Fatalf("wsResp upgrade = %d", rcode)
+	}
+	defer wsResp.close()
+	respInit := readWSUntilType(t, wsResp, "status", func(m map[string]any) bool {
+		vp, _ := m["viewport"].(map[string]any)
+		return vp != nil && vp["mode"] == "responsive" && int(vp["width"].(float64)) == 900
+	})
+	if vp, _ := respInit["viewport"].(map[string]any); vp["mobile"] != false || vp["dpr"].(float64) != 2 {
+		t.Fatalf("responsive WS query connect did not clear mobile=false or set dpr=2: %+v", vp)
+	}
+
+	if err := wsResp.writeJSON(map[string]any{"type": "viewport", "width": 1024, "height": 768}); err != nil {
+		t.Fatal(err)
+	}
+	dprPreserved := readWSUntilType(t, wsResp, "status", func(m map[string]any) bool {
+		vp, _ := m["viewport"].(map[string]any)
+		return vp != nil && int(vp["width"].(float64)) == 1024 && int(vp["height"].(float64)) == 768
+	})
+	if vp, _ := dprPreserved["viewport"].(map[string]any); vp["dpr"].(float64) != 2 || vp["mobile"] != false {
+		t.Fatalf("partial width/height update in responsive mode lost dpr=2: %+v", vp)
+	}
+
+	// 6. Fixed HTTP screenshot & Fixed DrivePodPreview after a 2x Responsive session MUST default
+	// to DPR=1 (exact W x H PNG dimensions, never 2x leaked 780x1688 or 1536x2048!).
+	shotRR := e.doMain(http.MethodPost, "/api/pods/"+pod.ID+"/preview/screenshot", `{"width":390,"height":844,"output_path":"/workspace/screenshots/fixed-after-2x.png"}`)
+	if shotRR.Code != http.StatusOK {
+		t.Fatalf("POST fixed screenshot after 2x responsive = %d %s", shotRR.Code, shotRR.Body.String())
+	}
+	var shotOut struct {
+		Path   string `json:"path"`
+		Width  int    `json:"width"`
+		Height int    `json:"height"`
+	}
+	if err := json.Unmarshal(shotRR.Body.Bytes(), &shotOut); err != nil {
+		t.Fatal(err)
+	}
+	if shotOut.Width != 390 || shotOut.Height != 844 {
+		t.Fatalf("fixed HTTP screenshot dims after 2x responsive = %dx%d, want exact 390x844", shotOut.Width, shotOut.Height)
+	}
+	rawFixedPNG, ok := e.sb.readWrittenFile(pod.ID, "/workspace/screenshots/fixed-after-2x.png")
+	if !ok {
+		t.Fatal("missing fixed-after-2x.png")
+	}
+	cfgFixed, err := png.DecodeConfig(bytes.NewReader(rawFixedPNG))
+	if err != nil || cfgFixed.Width != 390 || cfgFixed.Height != 844 {
+		t.Fatalf("decoded fixed-after-2x.png = %+v (err=%v), want 390x844", cfgFixed, err)
+	}
+
+	// Switch back to 2x Responsive, then verify Fixed DrivePodPreview (DPR omitted = 0) also produces exact 768x1024!
+	if err := wsResp.writeJSON(map[string]any{
+		"type":   "viewport",
+		"mode":   "responsive",
+		"width":  1200,
+		"height": 800,
+		"dpr":    2,
+		"mobile": false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	readWSUntilType(t, wsResp, "status", func(m map[string]any) bool {
+		vp, _ := m["viewport"].(map[string]any)
+		return vp != nil && vp["mode"] == "responsive" && vp["dpr"].(float64) == 2
+	})
+
+	driveRes, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		ViewportMode:      "fixed",
+		Width:             768,
+		Height:            1024,
+		Mobile:            true,
+		CaptureScreenshot: true,
+		ScreenshotPath:    "/workspace/screenshots/drive-fixed-after-2x.png",
+	})
+	if err != nil {
+		t.Fatalf("DrivePodPreview fixed after 2x responsive: %v", err)
+	}
+	if driveRes.ScreenshotWidth != 768 || driveRes.ScreenshotHeight != 1024 {
+		t.Fatalf("DrivePodPreview screenshot dims after 2x responsive = %dx%d, want exact 768x1024", driveRes.ScreenshotWidth, driveRes.ScreenshotHeight)
+	}
+	rawDrivePNG, ok := e.sb.readWrittenFile(pod.ID, "/workspace/screenshots/drive-fixed-after-2x.png")
+	if !ok {
+		t.Fatal("missing drive-fixed-after-2x.png")
+	}
+	cfgDrive, err := png.DecodeConfig(bytes.NewReader(rawDrivePNG))
+	if err != nil || cfgDrive.Width != 768 || cfgDrive.Height != 1024 {
+		t.Fatalf("decoded drive-fixed-after-2x.png = %+v (err=%v), want 768x1024", cfgDrive, err)
 	}
 }

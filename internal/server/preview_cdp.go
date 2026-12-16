@@ -34,10 +34,11 @@ const (
 	cdpDefaultViewportHeight = 800
 	cdpMinViewportDim        = 200
 	cdpMaxViewportDim        = 3840
+	cdpMaxScreencastDim      = 4096
 	cdpDefaultIdleGrace      = 60 * time.Second
 	cdpMaxFramePayload       = 32 * 1024 * 1024 // 32 MiB for full-page base64 PNG screenshots
 	cdpRPCTimeout            = 25 * time.Second
-	cdpScreencastQuality     = 75
+	cdpScreencastQuality     = 92
 	cdpViewerWriteDeadline   = 10 * time.Second
 	cdpViewerCloseDeadline   = 1 * time.Second
 	cdpAsyncQueueSize        = 1024
@@ -98,6 +99,25 @@ func clampViewportDPR(dpr float64) float64 {
 		return 4
 	}
 	return dpr
+}
+
+func clampScreencastDim(v int) int {
+	if v < cdpMinViewportDim {
+		return cdpMinViewportDim
+	}
+	if v > cdpMaxScreencastDim {
+		return cdpMaxScreencastDim
+	}
+	return v
+}
+
+func screencastPhysicalDims(vp cdpViewportState) (int, int) {
+	w := clampViewportDim(vp.Width, cdpDefaultViewportWidth)
+	h := clampViewportDim(vp.Height, cdpDefaultViewportHeight)
+	dpr := clampViewportDPR(vp.DPR)
+	maxW := clampScreencastDim(int(math.Round(float64(w) * dpr)))
+	maxH := clampScreencastDim(int(math.Round(float64(h) * dpr)))
+	return maxW, maxH
 }
 
 func isReservedCDPPort(port, cdpPort int) bool {
@@ -846,11 +866,12 @@ type cdpStatusMsg struct {
 }
 
 type cdpFrameMsg struct {
-	Type      string `json:"type"` // "frame"
-	Data      string `json:"data"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
-	SessionID int    `json:"session_id,omitempty"`
+	Type      string  `json:"type"` // "frame"
+	Data      string  `json:"data"`
+	Width     int     `json:"width"`
+	Height    int     `json:"height"`
+	DPR       float64 `json:"dpr,omitempty"`
+	SessionID int     `json:"session_id,omitempty"`
 }
 
 type cdpScreenshotSavedMsg struct {
@@ -1530,11 +1551,12 @@ func applyCDPViewport(ctx context.Context, conn *cdpConn, vp cdpViewportState) e
 }
 
 func startCDPScreencast(ctx context.Context, conn *cdpConn, vp cdpViewportState) error {
+	maxW, maxH := screencastPhysicalDims(vp)
 	return conn.call(ctx, "Page.startScreencast", map[string]any{
 		"format":        "jpeg",
 		"quality":       cdpScreencastQuality,
-		"maxWidth":      clampViewportDim(vp.Width, cdpDefaultViewportWidth),
-		"maxHeight":     clampViewportDim(vp.Height, cdpDefaultViewportHeight),
+		"maxWidth":      maxW,
+		"maxHeight":     maxH,
 		"everyNthFrame": 1,
 	}, nil)
 }
@@ -1704,11 +1726,13 @@ func (s *podCDPSession) handleCDPEvent(conn *cdpConn, cdpPort int, method string
 		if h <= 0 {
 			h = s.viewport.Height
 		}
+		dpr := clampViewportDPR(s.viewport.DPR)
 		frame := cdpFrameMsg{
 			Type:      "frame",
 			Data:      ev.Data,
 			Width:     w,
 			Height:    h,
+			DPR:       dpr,
 			SessionID: ev.SessionID,
 		}
 		viewers := make([]*cdpViewer, 0, len(s.viewers))
@@ -1776,7 +1800,7 @@ func (s *podCDPSession) navigate(ctx context.Context, port int, path string, wak
 	return nil
 }
 
-func (s *podCDPSession) setViewport(ctx context.Context, vp cdpViewportState) error {
+func (s *podCDPSession) setViewport(ctx context.Context, vp cdpViewportState, mobileOverride *bool) error {
 	if !s.beginOp() {
 		return errCDPClosed
 	}
@@ -1785,24 +1809,62 @@ func (s *podCDPSession) setViewport(ctx context.Context, vp cdpViewportState) er
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
+	s.mu.Lock()
+	curVP := s.viewport
+	s.mu.Unlock()
+
+	rawMode := vp.Mode
+	if vp.Mode == "" {
+		vp.Mode = curVP.Mode
+	}
 	if vp.Mode != "fixed" {
 		vp.Mode = "responsive"
 	}
-	vp.Width = clampViewportDim(vp.Width, cdpDefaultViewportWidth)
-	vp.Height = clampViewportDim(vp.Height, cdpDefaultViewportHeight)
-	vp.DPR = clampViewportDPR(vp.DPR)
+	defW := curVP.Width
+	if defW <= 0 {
+		defW = cdpDefaultViewportWidth
+	}
+	defH := curVP.Height
+	if defH <= 0 {
+		defH = cdpDefaultViewportHeight
+	}
+	vp.Width = clampViewportDim(vp.Width, defW)
+	vp.Height = clampViewportDim(vp.Height, defH)
+	if vp.DPR <= 0 && !math.IsNaN(vp.DPR) {
+		if curVP.Mode != "fixed" && vp.Mode == "fixed" {
+			vp.DPR = 1
+		} else {
+			vp.DPR = clampViewportDPR(curVP.DPR)
+		}
+	} else {
+		vp.DPR = clampViewportDPR(vp.DPR)
+	}
+	if mobileOverride != nil {
+		vp.Mobile = *mobileOverride
+	} else if rawMode == "responsive" || vp.Mode == "responsive" {
+		vp.Mobile = false
+	} else {
+		vp.Mobile = curVP.Mobile
+	}
 
 	s.mu.Lock()
-	s.viewport = vp
+	changed := vp != curVP
 	conn := s.cdp
-	casting := s.screencasting && len(s.viewers) > 0
+	if conn == nil {
+		s.viewport = vp
+	}
 	live := conn != nil && s.port > 0
 	s.mu.Unlock()
 
-	if conn != nil {
+	if conn != nil && changed {
 		if err := applyCDPViewport(ctx, conn, vp); err != nil {
 			return err
 		}
+		s.mu.Lock()
+		s.viewport = vp
+		casting := !s.closed && s.cdp == conn && s.screencasting && len(s.viewers) > 0
+		live = s.cdp != nil && s.port > 0
+		s.mu.Unlock()
 		if casting {
 			_ = startCDPScreencast(ctx, conn, vp)
 		}
@@ -1997,18 +2059,24 @@ func (s *podCDPSession) captureScreenshot(ctx context.Context, opts screenshotCa
 		nextVP.DPR = clampViewportDPR(nextVP.DPR)
 		vpChanged = nextVP != curVP
 	} else {
+		switchedToFixed := false
 		if opts.Width > 0 {
 			nextVP.Width = clampViewportDim(opts.Width, curVP.Width)
 			nextVP.Mode = "fixed"
+			switchedToFixed = true
 			vpChanged = true
 		}
 		if opts.Height > 0 {
 			nextVP.Height = clampViewportDim(opts.Height, curVP.Height)
 			nextVP.Mode = "fixed"
+			switchedToFixed = true
 			vpChanged = true
 		}
 		if opts.DPR > 0 {
 			nextVP.DPR = clampViewportDPR(opts.DPR)
+			vpChanged = true
+		} else if switchedToFixed && curVP.DPR != 1 {
+			nextVP.DPR = 1
 			vpChanged = true
 		}
 	}
@@ -2018,7 +2086,7 @@ func (s *podCDPSession) captureScreenshot(ctx context.Context, opts screenshotCa
 		}
 		s.mu.Lock()
 		s.viewport = nextVP
-		casting := s.screencasting && len(s.viewers) > 0
+		casting := !s.closed && s.cdp == conn && s.screencasting && len(s.viewers) > 0
 		s.mu.Unlock()
 		if casting {
 			_ = startCDPScreencast(ctx, conn, nextVP)
@@ -2399,8 +2467,49 @@ func (s *Server) handlePodPreviewCDPWS(w http.ResponseWriter, r *http.Request) {
 		viewer.closeWithStatus(nil)
 	}()
 
+	q := r.URL.Query()
+	var vpInitErr error
+	if q.Get("dpr") != "" || q.Get("width") != "" || q.Get("height") != "" || q.Get("mode") != "" || q.Get("mobile") != "" {
+		var qVP cdpViewportState
+		var qMobPtr *bool
+		hasQueryVP := false
+		if qm := strings.TrimSpace(q.Get("mode")); qm == "fixed" || qm == "responsive" {
+			qVP.Mode = qm
+			hasQueryVP = true
+		}
+		if qwStr := strings.TrimSpace(q.Get("width")); qwStr != "" {
+			if qw, qerr := strconv.Atoi(qwStr); qerr == nil && qw > 0 {
+				qVP.Width = qw
+				hasQueryVP = true
+			}
+		}
+		if qhStr := strings.TrimSpace(q.Get("height")); qhStr != "" {
+			if qh, qerr := strconv.Atoi(qhStr); qerr == nil && qh > 0 {
+				qVP.Height = qh
+				hasQueryVP = true
+			}
+		}
+		if qdStr := strings.TrimSpace(q.Get("dpr")); qdStr != "" {
+			if qd, qerr := strconv.ParseFloat(qdStr, 64); qerr == nil && !math.IsNaN(qd) && !math.IsInf(qd, 0) && qd > 0 {
+				qVP.DPR = clampViewportDPR(qd)
+				hasQueryVP = true
+			}
+		}
+		if qmob := strings.TrimSpace(q.Get("mobile")); qmob != "" {
+			mobVal := qmob == "1" || strings.EqualFold(qmob, "true")
+			qMobPtr = &mobVal
+			hasQueryVP = true
+		}
+		if hasQueryVP {
+			vpInitErr = sess.setViewport(r.Context(), qVP, qMobPtr)
+		}
+	}
+
 	initStatus, hasConn := sess.addViewer(viewer)
 	viewer.enqueueControl(initStatus)
+	if vpInitErr != nil {
+		s.sendCDPViewerError(pod, viewer, sess, vpInitErr)
+	}
 	if hasConn {
 		sess.opMu.Lock()
 		sess.mu.Lock()
@@ -2413,9 +2522,9 @@ func (s *Server) handlePodPreviewCDPWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Optional initial ?port=&path= query convenience.
-	if qPortStr := strings.TrimSpace(r.URL.Query().Get("port")); qPortStr != "" {
+	if qPortStr := strings.TrimSpace(q.Get("port")); qPortStr != "" {
 		if qPort, perr := strconv.Atoi(qPortStr); perr == nil {
-			if nerr := sess.navigate(r.Context(), qPort, r.URL.Query().Get("path"), false); nerr != nil {
+			if nerr := sess.navigate(r.Context(), qPort, q.Get("path"), false); nerr != nil {
 				s.sendCDPViewerError(pod, viewer, sess, nerr)
 			}
 		} else {
@@ -2515,7 +2624,7 @@ type cdpClientMsg struct {
 	Width                 int     `json:"width"`
 	Height                int     `json:"height"`
 	DPR                   float64 `json:"dpr"`
-	Mobile                bool    `json:"mobile"`
+	Mobile                *bool   `json:"mobile"`
 	Event                 string  `json:"event"`
 	X                     float64 `json:"x"`
 	Y                     float64 `json:"y"`
@@ -2590,9 +2699,8 @@ func (s *Server) handleCDPClientMessage(ctx context.Context, pod model.Pod, sess
 			Width:  msg.Width,
 			Height: msg.Height,
 			DPR:    msg.DPR,
-			Mobile: msg.Mobile,
 		}
-		if err := sess.setViewport(ctx, vp); err != nil {
+		if err := sess.setViewport(ctx, vp, msg.Mobile); err != nil {
 			s.sendCDPViewerError(pod, viewer, sess, err)
 		}
 
@@ -2849,8 +2957,11 @@ func (s *Server) DrivePodPreview(ctx context.Context, pod model.Pod, req model.P
 		sess.mu.Unlock()
 
 		wasFixed := vp.Mode == "fixed"
-		if req.ViewportMode == "fixed" || (req.Width > 0 && req.Height > 0) {
+		if req.ViewportMode != "responsive" && (req.ViewportMode == "fixed" || req.Width > 0 || req.Height > 0) {
 			vp.Mode = "fixed"
+			if req.DPR <= 0 {
+				vp.DPR = 1
+			}
 		} else if req.ViewportMode == "responsive" {
 			vp.Mode = "responsive"
 			if wasFixed && req.Width <= 0 && req.Height <= 0 {
@@ -2906,7 +3017,8 @@ func (s *Server) DrivePodPreview(ctx context.Context, pod model.Pod, req model.P
 
 	// Non-screenshot drive: apply viewport (if requested) and navigate (if needed).
 	if vpOverride != nil {
-		if err := sess.setViewport(ctx, *vpOverride); err != nil {
+		mob := vpOverride.Mobile
+		if err := sess.setViewport(ctx, *vpOverride, &mob); err != nil {
 			return model.PreviewDriveResult{}, err
 		}
 	}
