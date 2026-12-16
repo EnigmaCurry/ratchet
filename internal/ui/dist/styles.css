@@ -1538,11 +1538,24 @@ body.ws-tool-dragging .pod-preview-canvas {
   align-items: center;
   gap: 10px;
   cursor: pointer;
+  pointer-events: auto;
 }
-.toast-action-btn {
+.toast.toast-actionable:hover {
+  border-color: var(--accent-soft);
+}
+.btn.small.toast-action-btn {
   flex: 0 0 auto;
   padding: 1px 8px;
   font-size: 11px;
+}
+.btn.toast-action-btn:hover {
+  background: rgba(79, 156, 249, 0.16);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.btn.toast-action-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* Desktop default #workspace-pane widths (only when user hasn't dragged #workspace-resizer). */

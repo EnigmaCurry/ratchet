@@ -4316,3 +4316,741 @@ function assertNoModalFooter(label) {
 		t.Fatalf("Pinned Modal Footers UI VM test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestScreenshotToastOpenAction(t *testing.T) {
+	h := Handler()
+	getAsset := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	css := getAsset("/styles.css")
+	extractCSSRuleBody := func(selector string) string {
+		t.Helper()
+		idx := strings.Index(css, selector+" {")
+		if idx < 0 {
+			idx = strings.Index(css, selector+"{")
+		}
+		if idx < 0 {
+			t.Fatalf("styles.css missing CSS rule %q", selector)
+		}
+		openBrace := strings.Index(css[idx:], "{")
+		closeBrace := strings.Index(css[idx+openBrace:], "}")
+		if openBrace < 0 || closeBrace < 0 {
+			t.Fatalf("styles.css malformed CSS rule %q", selector)
+		}
+		return css[idx+openBrace+1 : idx+openBrace+closeBrace]
+	}
+
+	toastRootRule := extractCSSRuleBody("\n.toast-root")
+	if !strings.Contains(toastRootRule, "pointer-events: none;") {
+		t.Fatalf(".toast-root must keep pointer-events: none;:\n%s", toastRootRule)
+	}
+	plainToastRule := extractCSSRuleBody("\n.toast")
+	if strings.Contains(plainToastRule, "pointer-events: auto;") {
+		t.Fatalf("plain .toast must remain pass-through (no pointer-events: auto):\n%s", plainToastRule)
+	}
+	actionableRule := extractCSSRuleBody("\n.toast.toast-actionable")
+	for _, prop := range []string{"pointer-events: auto;", "cursor: pointer;"} {
+		if !strings.Contains(actionableRule, prop) {
+			t.Fatalf(".toast.toast-actionable missing %q:\n%s", prop, actionableRule)
+		}
+	}
+	btnCompactRule := extractCSSRuleBody("\n.btn.small.toast-action-btn")
+	for _, prop := range []string{"padding: 1px 8px;", "font-size: 11px;"} {
+		if !strings.Contains(btnCompactRule, prop) {
+			t.Fatalf(".btn.small.toast-action-btn missing %q:\n%s", prop, btnCompactRule)
+		}
+	}
+	btnHoverRule := extractCSSRuleBody("\n.btn.toast-action-btn:hover")
+	if !strings.Contains(btnHoverRule, "border-color: var(--accent);") {
+		t.Fatalf(".btn.toast-action-btn:hover missing hover feedback:\n%s", btnHoverRule)
+	}
+	btnFocusRule := extractCSSRuleBody("\n.btn.toast-action-btn:focus-visible")
+	if !strings.Contains(btnFocusRule, "outline: 2px solid var(--accent);") {
+		t.Fatalf(".btn.toast-action-btn:focus-visible missing focus ring:\n%s", btnFocusRule)
+	}
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for screenshot toast UI VM test")
+	}
+
+	appJS := getAsset("/app.js")
+	sliceSection := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("app.js missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("app.js missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	chatTilesJS := sliceSection("function nextTileNodeId(prefix = \"tile\")", "function closeTileInTree(root, focusedTileId, tileId)")
+	visibleTilesJS := sliceSection("function getVisibleTileLeaves()", "function isMultiTileActive()")
+	botLookupJS := sliceSection("function isTaskBot(b)", "function getThread(botId)")
+	tilingJS := sliceSection("// 1c. Right Sidebar Singleton Tiling", "function computeChatTilingCollapsed()")
+	toastJS := sliceSection("function toast(msg, kind = \"\", opts = null)", "// ---------------------------------------------------------------------------\n// Time / text helpers")
+	anchorJS := sliceSection("function normalizeAnchorInput(raw)", "function findHeadingByAnchor(container, rawAnchor)")
+	wsStateJS := sliceSection("function getWsState(podId)", "function cancelWorkspaceAutoRefresh(ws)")
+	pathJS := sliceSection("function parentDir(p)", "function loadPersistedOpenDirsMap()")
+	openTargetJS := sliceSection("function ensureWorkspaceToolOpen(tool, opts = {})", "function openWorkspaceDirectory(podId, dirPath, opts = {})")
+	treeFetchJS := sliceSection("async function fetchWorkspaceDir(podId, dirPath)", "async function toggleWorkspaceFolder(podId, dirPath)")
+	loadFileJS := sliceSection("async function loadWorkspaceFile(podId, filePath, opts = {})", "// ---- Debounced event-driven workspace auto-refresh")
+	notifyJS := sliceSection("function notifyPodPreviewScreenshotSaved(podId, savedPath, width, height)", "function drawPodPreviewFrameSource(source, frameW, frameH)")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+function makeNode(tag) {
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    type: "",
+    textContent: "",
+    title: "",
+    children: [],
+    parentNode: null,
+    listeners: new Map(),
+    appendChild(child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    },
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    },
+    dispatchClick() {
+      let stopped = false;
+      const ev = {
+        target: this,
+        stopPropagation() { stopped = true; },
+      };
+      let cur = this;
+      while (cur) {
+        const fns = cur.listeners.get("click") || [];
+        for (const fn of [...fns]) fn(ev);
+        if (stopped) break;
+        cur = cur.parentNode;
+      }
+    },
+  };
+  return node;
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const toastRoot = makeNode("div");
+const store = new Map();
+const timers = new Map();
+let nextTimer = 1;
+const apiCalls = [];
+const selectBotCalls = [];
+const renderCalls = [];
+const pendingTargetConsumed = [];
+
+const task1b = { id: "task-1b", kind: "task", parent_bot_id: "bot-1b", pod_id: "pod-1", archived: false };
+const pod1 = {
+  id: "pod-1",
+  locked: false,
+  bots: [
+    { id: "bot-1a", pod_id: "pod-1", archived: false, tasks: [] },
+    { id: "bot-1b", pod_id: "pod-1", archived: false, tasks: [task1b] },
+    { id: "bot-1-arch", pod_id: "pod-1", archived: true, tasks: [] },
+  ],
+};
+const pod2 = {
+  id: "pod-2",
+  locked: false,
+  bots: [{ id: "bot-2a", pod_id: "pod-2", archived: false, tasks: [] }],
+};
+
+let fsListings = new Map();
+let fsFiles = new Map();
+let customApiHandler = null;
+
+function simulateSyncWorkspacePane() {
+  const pod = sandbox.selectedPod();
+  if (!pod || sandbox.isPodLocked(pod)) return;
+  const filesOpen = sandbox.collectWsTileLeaves(sandbox.state.wsTileRoot).some((l) => l.tool === "files");
+  if (!filesOpen) return;
+  const ws = sandbox.getWsState(pod.id);
+  if (ws.pendingTarget) {
+    const t = ws.pendingTarget;
+    ws.pendingTarget = null;
+    pendingTargetConsumed.push({ podId: pod.id, path: t.path });
+    sandbox.openWorkspaceTarget(pod.id, t.path, { isDir: t.isDir, reveal: true });
+    return;
+  }
+  if (!ws.hydratedTree && !ws.hydratingTree) {
+    void sandbox.hydrateWorkspaceTree(pod.id);
+  }
+}
+
+const sandbox = {
+  CHAT_TILE_RATIO_MIN: 0.15,
+  CHAT_TILE_RATIO_MAX: 0.85,
+  WS_TILE_LAYOUT_KEY: "ratchet.wsTileLayout",
+  WS_TILE_RATIO_MIN: 0.15,
+  WS_TILE_RATIO_MAX: 0.85,
+  WS_TILE_WIDE_SPLIT_MIN_PX: 720,
+  WORKSPACE_AUTOREFRESH_DEBOUNCE_MS: 250,
+  tileNodeSeq: 0,
+  wsTileNodeSeq: 0,
+  document: {
+    createElement: (tag) => makeNode(tag),
+  },
+  state: {
+    pods: [pod1, pod2],
+    selectedBotId: "bot-1a",
+    selectedLockedPodId: null,
+    tileRoot: { type: "leaf", id: "tile-1", botId: "bot-1a", podId: "pod-1" },
+    focusedTileId: "tile-1",
+    tileCollapsed: false,
+    workspaceByPod: new Map(),
+    wsTileRoot: { type: "leaf", id: "ws-tile-preview", tool: "preview" },
+    wsLastFocusedTool: "preview",
+    podPreviewEnabled: true,
+    podPreviewCdpEnabled: true,
+    mobileActivePane: "preview",
+    workspaceSplitPx: null,
+  },
+  $: (sel) => (sel === "#toast-root" ? toastRoot : null),
+  storageGet: (k) => (store.has(k) ? store.get(k) : null),
+  storageSet: (k, v) => { store.set(k, String(v)); },
+  storageRemove: (k) => { store.delete(k); },
+  isPodLocked: (p) => Boolean(p && p.locked),
+  activePodBots: (p) => (p && Array.isArray(p.bots) ? p.bots.filter((b) => !b.archived) : []),
+  loadPersistedOpenDirsForPod: () => [],
+  clampWorkspaceGalleryZoom: (n) => n || 168,
+  selectBot: (botId) => {
+    selectBotCalls.push(botId);
+    const bot = sandbox.findBot(botId);
+    const pod = bot ? sandbox.findPodForBot(botId) : null;
+    const podId = pod ? pod.id : "";
+    const res = sandbox.selectBotInTileTree(sandbox.state.tileRoot, sandbox.state.focusedTileId, botId, podId);
+    sandbox.state.tileRoot = res.root;
+    sandbox.state.focusedTileId = res.focusedTileId;
+    sandbox.state.selectedBotId = botId;
+    sandbox.state.selectedLockedPodId = null;
+    simulateSyncWorkspacePane();
+  },
+  isNarrowWorkspace: () => false,
+  setMobileActivePane: (pane) => { sandbox.state.mobileActivePane = pane; },
+  persistOpenDirsForPod: () => {},
+  cancelWorkspaceAutoRefresh: (ws) => {
+    if (!ws) return;
+    if (ws.autoRefreshTimer) {
+      sandbox.clearTimeout(ws.autoRefreshTimer);
+      ws.autoRefreshTimer = 0;
+    }
+    ws.autoRefreshWildcard = false;
+    if (ws.autoRefreshPaths) ws.autoRefreshPaths.clear();
+  },
+  pruneOpenDir: (ws, dirPath) => { ws.openDirs.delete(dirPath); ws.dirEntries.delete(dirPath); },
+  applyWorkspaceLayout: () => {},
+  syncWorkspacePane: () => { simulateSyncWorkspacePane(); },
+  syncResponsiveChatTiling: () => {},
+  updateThreadHead: () => {},
+  renderWorkspacePaneIfVisible: (podId) => { renderCalls.push({ kind: "pane", podId }); },
+  renderWorkspaceTreeIfVisible: (podId) => { renderCalls.push({ kind: "tree", podId }); },
+  renderWorkspaceAfterMutation: (podId) => { renderCalls.push({ kind: "mutation", podId }); },
+  isWorkspaceFilesVisibleForPod: (podId) => {
+    const p = sandbox.selectedPod();
+    return Boolean(p && p.id === podId);
+  },
+  workspacePreviewUnchanged: () => false,
+  applyViewerRetargetInPlace: () => false,
+  pushMobileBackLayer: () => {},
+  popMobileWsLayers: () => {},
+  setTimeout: (fn) => { const id = nextTimer++; timers.set(id, fn); return id; },
+  clearTimeout: (id) => { timers.delete(id); },
+  api: async (url) => {
+    apiCalls.push(url);
+    if (customApiHandler) {
+      const handled = customApiHandler(url);
+      if (handled !== undefined) return handled;
+    }
+    const listMatch = url.match(/^\/api\/pods\/([^/]+)\/workspace\/list\?path=(.+)$/);
+    if (listMatch) {
+      const podId = decodeURIComponent(listMatch[1]);
+      const dir = decodeURIComponent(listMatch[2]);
+      const entries = fsListings.get(podId + ":" + dir) || [];
+      return { entries };
+    }
+    const viewMatch = url.match(/^\/api\/pods\/([^/]+)\/workspace\/view\?path=(.+)$/);
+    if (viewMatch) {
+      const podId = decodeURIComponent(viewMatch[1]);
+      const filePath = decodeURIComponent(viewMatch[2]);
+      const file = fsFiles.get(podId + ":" + filePath);
+      if (!file) throw new Error("404 not found");
+      return file;
+    }
+    throw new Error("unexpected api call: " + url);
+  },
+};
+
+vm.createContext(sandbox);
+for (const envKey of [
+  "CHAT_TILES_JS",
+  "VISIBLE_TILES_JS",
+  "BOT_LOOKUP_JS",
+  "TILING_JS",
+  "TOAST_JS",
+  "ANCHOR_JS",
+  "WS_STATE_JS",
+  "PATH_JS",
+  "OPEN_TARGET_JS",
+  "TREE_FETCH_JS",
+  "LOAD_FILE_JS",
+  "NOTIFY_JS",
+]) {
+  vm.runInContext(process.env[envKey], sandbox);
+}
+
+// Wrap openWorkspaceTarget to verify exact invocation count without altering behavior.
+let openTargetCount = 0;
+const realOpenWorkspaceTarget = sandbox.openWorkspaceTarget;
+sandbox.openWorkspaceTarget = function (...args) {
+  openTargetCount += 1;
+  return realOpenWorkspaceTarget.apply(this, args);
+};
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+}
+
+(async () => {
+  // 1. Files closed, Preview open -> click Open on screenshot toast:
+  //    invokes openWorkspaceTarget exactly once (even with bubbling + rapid second click),
+  //    removes toast, clears its timer, opens Files alongside Preview, loads dir + PNG.
+  const shot1 = "/workspace/screenshots/3000-390x844-1.png";
+  fsListings.set("pod-1:/workspace", [{ path: "/workspace/screenshots", name: "screenshots", is_dir: true }]);
+  fsListings.set("pod-1:/workspace/screenshots", [{ path: shot1, name: "3000-390x844-1.png", is_dir: false, size: 4200 }]);
+  fsFiles.set("pod-1:" + shot1, { path: shot1, name: "3000-390x844-1.png", kind: "image", mime: "image/png", total_size: 4200 });
+
+  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/3000-390x844-1.png", 390, 844)', sandbox);
+  assert.equal(toastRoot.children.length, 1, "actionable toast appended to #toast-root");
+  const toastEl1 = toastRoot.children[0];
+  assert.ok(toastEl1.className.includes("toast-actionable"), "toast has toast-actionable class");
+  assert.equal(toastEl1.children.length, 2, "toast has label and Open button");
+  assert.equal(toastEl1.children[0].textContent, "Saved screenshot: 3000-390x844-1.png (390x844)");
+  const openBtn1 = toastEl1.children[1];
+  assert.equal(openBtn1.textContent, "Open");
+  assert.ok(openBtn1.className.includes("toast-action-btn"));
+  assert.equal(timers.size, 1, "dismiss timer scheduled");
+
+  // Click button (bubbles unless stopPropagation), then also click toastEl directly:
+  openBtn1.dispatchClick();
+  toastEl1.dispatchClick();
+  await flushMicrotasks();
+
+  assert.equal(openTargetCount, 1, "openWorkspaceTarget must run exactly once");
+  assert.equal(toastRoot.children.length, 0, "toast removed on Open click");
+  assert.equal(timers.size, 0, "dismiss timer cleared on Open click");
+  const tools1 = [...vm.runInContext('collectWsTileLeaves(state.wsTileRoot).map((l) => l.tool)', sandbox)];
+  assert.deepEqual(tools1, ["preview", "files"], "Files tiled alongside Preview");
+  const ws1 = sandbox.getWsState("pod-1");
+  assert.equal(ws1.hydratedTree, true);
+  assert.equal(ws1.openDirs.has("/workspace/screenshots"), true);
+  assert.equal(ws1.dirEntries.get("/workspace/screenshots").some((e) => e.path === shot1), true);
+  assert.equal(ws1.filePath, shot1);
+  assert.equal(ws1.file && ws1.file.path, shot1);
+  assert.equal(ws1._revealPath, shot1);
+
+  // 2. Stale cached /workspace/screenshots (already hydrated before 2nd screenshot):
+  //    clicking Open MUST force-refresh /workspace/screenshots so new PNG appears in tree.
+  const shot2 = "/workspace/screenshots/3000-390x844-2.png";
+  fsListings.set("pod-1:/workspace/screenshots", [
+    { path: shot1, name: "3000-390x844-1.png", is_dir: false, size: 4200 },
+    { path: shot2, name: "3000-390x844-2.png", is_dir: false, size: 5100 },
+  ]);
+  fsFiles.set("pod-1:" + shot2, { path: shot2, name: "3000-390x844-2.png", kind: "image", mime: "image/png", total_size: 5100 });
+  apiCalls.length = 0;
+
+  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/3000-390x844-2.png", 390, 844)', sandbox);
+  toastRoot.children[0].children[1].dispatchClick();
+  await flushMicrotasks();
+
+  assert.equal(openTargetCount, 2);
+  assert.ok(
+    apiCalls.some((u) => u === "/api/pods/pod-1/workspace/list?path=%2Fworkspace%2Fscreenshots"),
+    "stale cached /workspace/screenshots must be force-refreshed"
+  );
+  assert.equal(ws1.dirEntries.get("/workspace/screenshots").some((e) => e.path === shot2), true);
+  assert.equal(ws1.filePath, shot2);
+  assert.equal(ws1.file && ws1.file.path, shot2);
+
+  // 3. Previously hydrated /workspace that did NOT yet contain /workspace/screenshots:
+  //    clicking Open MUST refresh both /workspace and /workspace/screenshots!
+  ws1.dirEntries.clear();
+  ws1.openDirs.clear();
+  ws1.hydratedTree = true;
+  ws1.dirEntries.set("/workspace", [{ path: "/workspace/README.md", name: "README.md", is_dir: false }]);
+  const shot3 = "/workspace/screenshots/first-ever.png";
+  fsListings.set("pod-1:/workspace", [
+    { path: "/workspace/README.md", name: "README.md", is_dir: false },
+    { path: "/workspace/screenshots", name: "screenshots", is_dir: true },
+  ]);
+  fsListings.set("pod-1:/workspace/screenshots", [{ path: shot3, name: "first-ever.png", is_dir: false, size: 3333 }]);
+  fsFiles.set("pod-1:" + shot3, { path: shot3, name: "first-ever.png", kind: "image", mime: "image/png", total_size: 3333 });
+  apiCalls.length = 0;
+
+  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
+  toastRoot.children[0].children[1].dispatchClick();
+  await flushMicrotasks();
+
+  assert.ok(
+    apiCalls.some((u) => u === "/api/pods/pod-1/workspace/list?path=%2Fworkspace"),
+    "/workspace must be refreshed when /workspace/screenshots was not cached yet"
+  );
+  assert.ok(
+    apiCalls.some((u) => u === "/api/pods/pod-1/workspace/list?path=%2Fworkspace%2Fscreenshots"),
+    "/workspace/screenshots must be fetched"
+  );
+  assert.equal(ws1.dirEntries.get("/workspace").some((e) => e.path === "/workspace/screenshots"), true);
+  assert.equal(ws1.dirEntries.get("/workspace/screenshots").some((e) => e.path === shot3), true);
+  assert.equal(ws1.file && ws1.file.path, shot3);
+
+  // 4. Multi-tile chat sibling-bot & task focus preservation on switchPod (Finding #2):
+  //    Tile 1 shows pod-1's second bot (bot-1b); Tile 2 (focused) shows pod-2's bot-2a.
+  //    Clicking Open on pod-1's toast MUST focus Tile 1 (bot-1b) and preserve Tile 2 (bot-2a)!
+  sandbox.state.tileRoot = {
+    type: "split",
+    id: "split-1",
+    dir: "horizontal",
+    ratio: 0.5,
+    a: { type: "leaf", id: "tile-1", botId: "bot-1b", podId: "pod-1" },
+    b: { type: "leaf", id: "tile-2", botId: "bot-2a", podId: "pod-2" },
+  };
+  sandbox.state.focusedTileId = "tile-2";
+  sandbox.state.selectedBotId = "bot-2a";
+  selectBotCalls.length = 0;
+  apiCalls.length = 0;
+
+  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
+  toastRoot.children[0].children[1].dispatchClick();
+  await flushMicrotasks();
+
+  assert.deepEqual(selectBotCalls, ["bot-1b"], "must focus existing sibling tile bot-1b instead of clobbering tile-2 with bot-1a");
+  assert.equal(sandbox.state.focusedTileId, "tile-1");
+  assert.equal(sandbox.state.selectedBotId, "bot-1b");
+  const leavesAfterBot = sandbox.collectTileLeaves(sandbox.state.tileRoot);
+  assert.deepEqual([...leavesAfterBot.map((l) => l.botId)], ["bot-1b", "bot-2a"], "tile-2 bot-2a preserved");
+  assert.ok(apiCalls.some((u) => u === "/api/pods/pod-1/workspace/view?path=%2Fworkspace%2Fscreenshots%2Ffirst-ever.png"));
+
+  // 4b. Multi-tile child task (task-1b) in Tile 1 is also preserved and focused:
+  sandbox.state.tileRoot = {
+    type: "split",
+    id: "split-1",
+    dir: "horizontal",
+    ratio: 0.5,
+    a: { type: "leaf", id: "tile-1", botId: "task-1b", podId: "pod-1" },
+    b: { type: "leaf", id: "tile-2", botId: "bot-2a", podId: "pod-2" },
+  };
+  sandbox.state.focusedTileId = "tile-2";
+  sandbox.state.selectedBotId = "bot-2a";
+  selectBotCalls.length = 0;
+
+  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
+  toastRoot.children[0].children[1].dispatchClick();
+  await flushMicrotasks();
+
+  assert.deepEqual(selectBotCalls, ["task-1b"], "must focus existing sibling task tile task-1b");
+  assert.equal(sandbox.state.focusedTileId, "tile-1");
+  assert.deepEqual([...sandbox.collectTileLeaves(sandbox.state.tileRoot).map((l) => l.botId)], ["task-1b", "bot-2a"]);
+
+  // 4c. Archived bot in Tile 1 is skipped -> falls back to activePodBots(pod1)[0] (bot-1a):
+  sandbox.state.tileRoot = {
+    type: "split",
+    id: "split-1",
+    dir: "horizontal",
+    ratio: 0.5,
+    a: { type: "leaf", id: "tile-1", botId: "bot-1-arch", podId: "pod-1" },
+    b: { type: "leaf", id: "tile-2", botId: "bot-2a", podId: "pod-2" },
+  };
+  sandbox.state.focusedTileId = "tile-2";
+  sandbox.state.selectedBotId = "bot-2a";
+  selectBotCalls.length = 0;
+
+  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
+  toastRoot.children[0].children[1].dispatchClick();
+  await flushMicrotasks();
+
+  assert.deepEqual(selectBotCalls, ["bot-1a"], "archived sibling tile skipped; falls back to activePodBots[0]");
+  assert.equal(sandbox.selectedPod().id, "pod-1");
+
+  // 5. Clearing ws.pendingTarget before selectBot & when already on pod-1 (Finding #3):
+  //    Also verify unhydrated pod-1 during switchPod starts ONE fresh hydrate without duplicate dir fetch.
+  ws1.dirEntries.clear();
+  ws1.openDirs.clear();
+  ws1.hydratedTree = false;
+  ws1.hydratingTree = false;
+  ws1.pendingTarget = { path: "/workspace/stale-show-file.txt", startLine: 0, endLine: 0, anchor: "", isDir: false };
+  sandbox.state.tileRoot = { type: "leaf", id: "tile-2", botId: "bot-2a", podId: "pod-2" };
+  sandbox.state.focusedTileId = "tile-2";
+  sandbox.state.selectedBotId = "bot-2a";
+  pendingTargetConsumed.length = 0;
+  apiCalls.length = 0;
+
+  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
+  toastRoot.children[0].children[1].dispatchClick();
+  await flushMicrotasks();
+
+  assert.equal(pendingTargetConsumed.length, 0, "stale ws.pendingTarget must be cleared before selectBot -> syncWorkspacePane");
+  assert.equal(ws1.pendingTarget, null);
+  assert.equal(ws1.filePath, shot3, "screenshot file opened without being clobbered by pendingTarget");
+  assert.equal(
+    apiCalls.filter((u) => u === "/api/pods/pod-1/workspace/list?path=%2Fworkspace%2Fscreenshots").length,
+    1,
+    "switchPod on unhydrated Pod must fetch /workspace/screenshots exactly once (no duplicate concurrent fetch)"
+  );
+
+  // Also clear ws.pendingTarget when already on pod-1:
+  ws1.pendingTarget = { path: "/workspace/stale-same-pod.txt", startLine: 0, endLine: 0, anchor: "", isDir: false };
+  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
+  toastRoot.children[0].children[1].dispatchClick();
+  await flushMicrotasks();
+  assert.equal(ws1.pendingTarget, null, "same-Pod Open must also clear ws.pendingTarget");
+  simulateSyncWorkspacePane();
+  assert.equal(pendingTargetConsumed.length, 0, "subsequent syncWorkspacePane must not clobber screenshot");
+
+  // 6a. Mid-flight hydrateWorkspaceTree + queued { force: true } without duplicate overlapping fetches (Finding #1):
+  ws1.dirEntries.clear();
+  ws1.openDirs.clear();
+  ws1.hydratedTree = false;
+  ws1.hydratingTree = false;
+  const oldRootDef = deferred();
+  const freshRootDef = deferred();
+  const freshShotDirDef = deferred();
+  const raceShot1 = "/workspace/screenshots/race-1.png";
+  fsFiles.set("pod-1:" + raceShot1, { path: raceShot1, name: "race-1.png", kind: "image", mime: "image/png", total_size: 1111 });
+
+  let rootFetchCount = 0;
+  let shotDirFetchCount = 0;
+  customApiHandler = (url) => {
+    if (url === "/api/pods/pod-1/workspace/list?path=%2Fworkspace") {
+      rootFetchCount += 1;
+      return rootFetchCount === 1 ? oldRootDef.promise : freshRootDef.promise;
+    }
+    if (url === "/api/pods/pod-1/workspace/list?path=%2Fworkspace%2Fscreenshots") {
+      shotDirFetchCount += 1;
+      return freshShotDirDef.promise;
+    }
+    return undefined;
+  };
+
+  // Older pre-screenshot hydrate starts first:
+  const oldHydrateP = sandbox.hydrateWorkspaceTree("pod-1");
+  assert.equal(ws1.hydratingTree, true);
+  assert.equal(rootFetchCount, 1);
+  assert.equal(shotDirFetchCount, 0);
+
+  // User clicks Open while older hydrate is still in flight:
+  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/race-1.png", 640, 480)', sandbox);
+  toastRoot.children[0].children[1].dispatchClick();
+  await flushMicrotasks();
+
+  assert.equal(rootFetchCount, 1, "must NOT fire duplicate overlapping /workspace fetch while hydrating");
+  assert.equal(shotDirFetchCount, 0, "must NOT fire overlapping /workspace/screenshots fetch while hydrating");
+  assert.equal(ws1._pendingForceHydrate, true, "forced hydrate queued until in-flight hydrate finishes");
+
+  // Resolve older pre-screenshot hydrate (missing screenshots/) -> queued forced hydrate kicks off automatically:
+  oldRootDef.resolve({ entries: [{ path: "/workspace/README.md", name: "README.md", is_dir: false }] });
+  await flushMicrotasks();
+  assert.equal(rootFetchCount, 2, "queued forced hydrate ran immediately after older hydrate settled");
+  assert.equal(shotDirFetchCount, 1, "queued forced hydrate fetched /workspace/screenshots");
+
+  freshRootDef.resolve({
+    entries: [
+      { path: "/workspace/README.md", name: "README.md", is_dir: false },
+      { path: "/workspace/screenshots", name: "screenshots", is_dir: true },
+    ],
+  });
+  freshShotDirDef.resolve({ entries: [{ path: raceShot1, name: "race-1.png", is_dir: false, size: 1111 }] });
+  await oldHydrateP;
+  await flushMicrotasks();
+
+  assert.equal(ws1.hydratingTree, false);
+  assert.equal(ws1.dirEntries.get("/workspace").some((e) => e.path === "/workspace/screenshots"), true);
+  assert.equal(ws1.dirEntries.get("/workspace/screenshots").some((e) => e.path === raceShot1), true);
+
+  // 6b. Mid-flight ensureWorkspaceDir + queued { force: true } without duplicate overlapping fetches:
+  const oldDirDef = deferred();
+  const freshDirDef = deferred();
+  const raceShot2 = "/workspace/screenshots/race-2.png";
+  fsFiles.set("pod-1:" + raceShot2, { path: raceShot2, name: "race-2.png", kind: "image", mime: "image/png", total_size: 2222 });
+  let dirFetchCount = 0;
+  customApiHandler = (url) => {
+    if (url === "/api/pods/pod-1/workspace/list?path=%2Fworkspace%2Fscreenshots") {
+      dirFetchCount += 1;
+      return dirFetchCount === 1 ? oldDirDef.promise : freshDirDef.promise;
+    }
+    return undefined;
+  };
+
+  const oldDirP = sandbox.ensureWorkspaceDir("pod-1", "/workspace/screenshots", { force: true });
+  assert.equal(dirFetchCount, 1);
+  assert.equal(ws1.loadingDirs.has("/workspace/screenshots"), true);
+
+  // Click Open on race-2.png while older dir fetch is still in flight:
+  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/race-2.png", 640, 480)', sandbox);
+  toastRoot.children[0].children[1].dispatchClick();
+  await flushMicrotasks();
+
+  assert.equal(dirFetchCount, 1, "must NOT overlap two concurrent ensureWorkspaceDir fetches for same dir");
+  assert.equal(ws1._pendingForceDirs.has("/workspace/screenshots"), true, "forced dir refresh queued");
+
+  oldDirDef.resolve({ entries: [{ path: raceShot1, name: "race-1.png", is_dir: false, size: 1111 }] });
+  await oldDirP;
+  await flushMicrotasks();
+  assert.equal(dirFetchCount, 2, "queued forced dir refresh fired after in-flight fetch finished");
+
+  freshDirDef.resolve({
+    entries: [
+      { path: raceShot1, name: "race-1.png", is_dir: false, size: 1111 },
+      { path: raceShot2, name: "race-2.png", is_dir: false, size: 2222 },
+    ],
+  });
+  await flushMicrotasks();
+  assert.equal(ws1.dirEntries.get("/workspace/screenshots").some((e) => e.path === raceShot2), true);
+  assert.equal(ws1.loadingDirs.has("/workspace/screenshots"), false);
+
+  // 6c. Out-of-order stale response rejection via _dirReqSeq:
+  const staleDirDef = deferred();
+  const hydrateRootDef = deferred();
+  const hydrateDirDef = deferred();
+  let dirSeqCall = 0;
+  customApiHandler = (url) => {
+    if (url === "/api/pods/pod-1/workspace/list?path=%2Fworkspace%2Fscreenshots") {
+      dirSeqCall += 1;
+      return dirSeqCall === 1 ? staleDirDef.promise : hydrateDirDef.promise;
+    }
+    if (url === "/api/pods/pod-1/workspace/list?path=%2Fworkspace") {
+      return hydrateRootDef.promise;
+    }
+    return undefined;
+  };
+  const staleP = sandbox.ensureWorkspaceDir("pod-1", "/workspace/screenshots", { force: true });
+  const freshHydrateP = sandbox.hydrateWorkspaceTree("pod-1", { force: true });
+  // Newer hydrate resolves FIRST with fresh.png:
+  hydrateRootDef.resolve({ entries: [{ path: "/workspace/screenshots", name: "screenshots", is_dir: true }] });
+  hydrateDirDef.resolve({ entries: [{ path: "/workspace/screenshots/fresh.png", name: "fresh.png", is_dir: false }] });
+  await freshHydrateP;
+  // Older ensureWorkspaceDir resolves SECOND with stale.png:
+  staleDirDef.resolve({ entries: [{ path: "/workspace/screenshots/stale.png", name: "stale.png", is_dir: false }] });
+  await staleP;
+  await flushMicrotasks();
+
+  assert.deepEqual(
+    [...ws1.dirEntries.get("/workspace/screenshots").map((e) => e.name)],
+    ["fresh.png"],
+    "stale out-of-order response must never overwrite newer dirEntries"
+  );
+
+  // 6d. Post-lock write guard across hydrateWorkspaceTree, ensureWorkspaceDir, and loadWorkspaceFile (try + catch):
+  const lockHydrateRoot = deferred();
+  const lockHydrateDir = deferred();
+  const lockSingleDir = deferred();
+  const lockFileFail = deferred();
+  customApiHandler = (url) => {
+    if (url === "/api/pods/pod-1/workspace/list?path=%2Fworkspace") return lockHydrateRoot.promise;
+    if (url === "/api/pods/pod-1/workspace/list?path=%2Fworkspace%2Fscreenshots") return lockHydrateDir.promise;
+    if (url === "/api/pods/pod-1/workspace/list?path=%2Fworkspace%2Fprivate") return lockSingleDir.promise;
+    if (url.startsWith("/api/pods/pod-1/workspace/view?")) return lockFileFail.promise;
+    return undefined;
+  };
+  const lockHP = sandbox.hydrateWorkspaceTree("pod-1", { force: true });
+  const lockDP = sandbox.ensureWorkspaceDir("pod-1", "/workspace/private", { force: true });
+  const lockFP = sandbox.loadWorkspaceFile("pod-1", "/workspace/screenshots/secret.png", { forceReload: true });
+
+  // Simulate Pod locking while all three are in flight:
+  pod1.locked = true;
+  ws1.dirEntries.clear();
+  ws1.dirErrors.clear();
+  ws1.loadingDirs.clear();
+  ws1._dirReqSeq.clear();
+  ws1._pendingForceHydrate = false;
+  ws1._pendingForceDirs.clear();
+  ws1.hydratedTree = false;
+  ws1.hydratingTree = false;
+  ws1.filePath = "";
+  ws1.file = null;
+  ws1.fileError = "";
+  ws1.locked = true;
+
+  lockHydrateRoot.resolve({ entries: [{ path: "/workspace/secret", name: "secret", is_dir: true }] });
+  lockHydrateDir.resolve({ entries: [{ path: "/workspace/screenshots/secret.png", name: "secret.png", is_dir: false }] });
+  lockSingleDir.resolve({ entries: [{ path: "/workspace/private/keys.txt", name: "keys.txt", is_dir: false }] });
+  lockFileFail.reject(new Error("400 directory"));
+  await lockHP;
+  await lockDP;
+  await lockFP;
+  await flushMicrotasks();
+
+  assert.equal(ws1.dirEntries.size, 0, "post-lock hydrate/ensureDir responses must not write plaintext dirEntries");
+  assert.equal(ws1.hydratedTree, false, "post-lock hydrate must not mark hydratedTree=true");
+  assert.equal(ws1.file, null, "post-lock file load must not write file");
+  assert.equal(ws1.fileError, "", "post-lock file error must not write fileError");
+
+  // 7. Pod locked before clicking Open -> warns cleanly without fetching workspace API:
+  customApiHandler = null;
+  apiCalls.length = 0;
+  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
+  toastRoot.children[0].children[1].dispatchClick();
+  await flushMicrotasks();
+
+  assert.equal(apiCalls.length, 0, "locked Pod must not trigger workspace API calls");
+  assert.equal(toastRoot.children.length, 1, "locked Pod shows warning toast");
+  assert.ok(toastRoot.children[0].textContent.includes("Unlock this Pod"));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"CHAT_TILES_JS="+chatTilesJS,
+		"VISIBLE_TILES_JS="+visibleTilesJS,
+		"BOT_LOOKUP_JS="+botLookupJS,
+		"TILING_JS="+tilingJS,
+		"TOAST_JS="+toastJS,
+		"ANCHOR_JS="+anchorJS,
+		"WS_STATE_JS="+wsStateJS,
+		"PATH_JS="+pathJS,
+		"OPEN_TARGET_JS="+openTargetJS,
+		"TREE_FETCH_JS="+treeFetchJS,
+		"LOAD_FILE_JS="+loadFileJS,
+		"NOTIFY_JS="+notifyJS,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Screenshot toast Open action UI VM test failed: %v\n%s", err, string(out))
+	}
+}

@@ -1826,6 +1826,7 @@ function toast(msg, kind = "", opts = null) {
   const el = document.createElement("div");
   const hasAction = Boolean(opts && typeof opts.onAction === "function");
   el.className = `toast ${kind}${hasAction ? " toast-actionable" : ""}`;
+  let timer = 0;
   if (hasAction) {
     const label = document.createElement("span");
     label.className = "toast-msg";
@@ -1834,8 +1835,15 @@ function toast(msg, kind = "", opts = null) {
     btn.type = "button";
     btn.className = "btn small ghost toast-action-btn";
     btn.textContent = opts.actionLabel || "Open";
+    let ran = false;
     const run = (e) => {
-      if (e) e.stopPropagation();
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+      if (ran) return;
+      ran = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = 0;
+      }
       el.remove();
       opts.onAction();
     };
@@ -1848,7 +1856,7 @@ function toast(msg, kind = "", opts = null) {
     el.textContent = msg;
   }
   root.appendChild(el);
-  setTimeout(() => el.remove(), hasAction ? 7000 : 5000);
+  timer = setTimeout(() => el.remove(), hasAction ? 7000 : 5000);
 }
 
 // ---------------------------------------------------------------------------
@@ -3541,6 +3549,9 @@ function purgeLockedPodClientState(podId) {
     lockedWs.dirEntries.clear();
     lockedWs.dirErrors.clear();
     lockedWs.loadingDirs.clear();
+    if (lockedWs._dirReqSeq) lockedWs._dirReqSeq.clear();
+    lockedWs._pendingForceHydrate = false;
+    if (lockedWs._pendingForceDirs) lockedWs._pendingForceDirs.clear();
     lockedWs.pendingTarget = null;
     lockedWs._revealPath = null;
     lockedWs.rootError = "";
@@ -16299,6 +16310,9 @@ function resetUnlockedWorkspaceState(podId) {
   ws.dirEntries.clear();
   ws.dirErrors.clear();
   ws.loadingDirs.clear();
+  if (ws._dirReqSeq) ws._dirReqSeq.clear();
+  ws._pendingForceHydrate = false;
+  if (ws._pendingForceDirs) ws._pendingForceDirs.clear();
   ws.pendingTarget = null;
   ws._revealPath = null;
   return ws;
@@ -20757,6 +20771,10 @@ function getWsState(podId) {
       dirEntries: new Map(), // dirPath -> WorkspaceEntry[]
       openDirs: new Set(loadPersistedOpenDirsForPod(podId)), // Set<string>
       loadingDirs: new Set(), // in-flight folder fetches
+      _dirReqCounter: 0, // monotonic counter across lock/unlock cycles
+      _dirReqSeq: new Map(), // dirPath -> latest request sequence
+      _pendingForceHydrate: false, // queued { force: true } hydrate while already hydrating
+      _pendingForceDirs: new Set(), // queued { force: true } dir fetches while already loading
       dirErrors: new Map(), // dirPath -> error message
       dirPath: "", // active directory gallery in the viewer (mutually exclusive with filePath)
       filePath: "", // "" = tree-only quickbar; non-empty = active file in viewer
@@ -22456,6 +22474,9 @@ function syncWorkspacePane() {
     ws.dirEntries.clear();
     ws.dirErrors.clear();
     ws.loadingDirs.clear();
+    if (ws._dirReqSeq) ws._dirReqSeq.clear();
+    ws._pendingForceHydrate = false;
+    if (ws._pendingForceDirs) ws._pendingForceDirs.clear();
     ws.locked = true;
     ws.hydratedTree = false;
     ws.hydratingTree = false;
@@ -22574,22 +22595,16 @@ function pathDepth(p) {
 
 function openWorkspaceTarget(podId, targetPath, opts = {}) {
   if (!podId) return;
-  const p = normalizeWorkspaceDirPath(targetPath || "/workspace");
-  const narrow = isNarrowWorkspace();
-  const wasInFiles = narrow && state.mobileActivePane === "files";
-  if (narrow) {
-    if (opts.reveal) {
-      setMobileActivePane("files", { skipLayout: true });
-    }
-  } else {
-    ensureWorkspaceFilesOpen();
+  const pod = state.pods.find((x) => x.id === podId);
+  if (!pod) {
+    if (opts.switchPod) toast("That Pod is no longer available", "warn");
+    return;
   }
-  const ws = getWsState(podId);
-  const prevDir = ws.dirPath;
-  const prevFile = ws.filePath;
-  const prevWasTree = !prevFile && !prevDir;
-  const prevEnteredGalleryFromTree = Boolean(ws._enteredGalleryFromTree);
-  const wasShowingCompactTree = Boolean(ws.showTreeInCompactViewer);
+  if (isPodLocked(pod)) {
+    if (opts.switchPod) toast("Unlock this Pod to open files", "warn");
+    return;
+  }
+  const p = normalizeWorkspaceDirPath(targetPath || "/workspace");
   const isDir = Boolean(opts.isDir) || p === "/workspace";
 
   // Auto-expand every ancestor so the target row is visible in the tree.
@@ -22599,16 +22614,96 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
     dirs.push(cur);
     cur = parentDir(cur);
   }
-  for (const d of dirs) ws.openDirs.add(d);
-  persistOpenDirsForPod(podId, ws.openDirs);
 
-  void hydrateWorkspaceTree(podId, { force: false });
-  for (const d of dirs) void ensureWorkspaceDir(podId, d);
+  const ws = getWsState(podId);
+  const hadAllDirsCached = dirs.every((d) => ws.dirEntries.has(d));
+  let startedFreshHydrateInSelectBot = false;
+
+  const selPod = selectedPod();
+  if (!selPod || selPod.id !== podId) {
+    if (!opts.switchPod) return;
+    let targetBotId = "";
+    if (typeof collectTileLeaves === "function" && state.tileRoot) {
+      const candidateLeaves =
+        !state.tileCollapsed && typeof getVisibleTileLeaves === "function"
+          ? getVisibleTileLeaves()
+          : collectTileLeaves(state.tileRoot);
+      for (const leaf of candidateLeaves) {
+        if (!leaf || !leaf.botId) continue;
+        const b = typeof findBot === "function" ? findBot(leaf.botId) : null;
+        if (!b || b.archived) continue;
+        if (typeof isTaskBot === "function" && isTaskBot(b)) {
+          const par = typeof findParentBot === "function" ? findParentBot(b.id) : null;
+          if (!par || par.archived) continue;
+        }
+        const lp = typeof findPodForBot === "function" ? findPodForBot(b.id) : null;
+        if ((lp && lp.id === podId) || b.pod_id === podId) {
+          targetBotId = b.id;
+          break;
+        }
+      }
+    }
+    if (!targetBotId) {
+      const bot = typeof activePodBots === "function" ? activePodBots(pod)[0] : (pod.bots || []).find((b) => !b.archived);
+      if (bot) targetBotId = bot.id;
+    }
+    if (!targetBotId || typeof selectBot !== "function") {
+      toast("Select a bot in this Pod to open files", "warn");
+      return;
+    }
+    // Clear any stale queued background show_file and expand ancestor dirs before
+    // selectBot() triggers syncWorkspacePane().
+    ws.pendingTarget = null;
+    for (const d of dirs) ws.openDirs.add(d);
+    persistOpenDirsForPod(podId, ws.openDirs);
+    const wasHydratingBeforeSwitch = Boolean(ws.hydratingTree);
+    selectBot(targetBotId);
+    const afterPod = selectedPod();
+    if (!afterPod || afterPod.id !== podId) return;
+    startedFreshHydrateInSelectBot = !wasHydratingBeforeSwitch && Boolean(ws.hydratingTree);
+  } else {
+    ws.pendingTarget = null;
+    for (const d of dirs) ws.openDirs.add(d);
+    persistOpenDirsForPod(podId, ws.openDirs);
+  }
+
+  const narrow = isNarrowWorkspace();
+  const wasInFiles = narrow && state.mobileActivePane === "files";
+  if (narrow) {
+    if (opts.reveal) {
+      setMobileActivePane("files", { skipLayout: true });
+    }
+  } else {
+    ensureWorkspaceFilesOpen();
+  }
+  const prevDir = ws.dirPath;
+  const prevFile = ws.filePath;
+  const prevWasTree = !prevFile && !prevDir;
+  const prevEnteredGalleryFromTree = Boolean(ws._enteredGalleryFromTree);
+  const wasShowingCompactTree = Boolean(ws.showTreeInCompactViewer);
+
+  const forceRefresh = Boolean(opts.refresh);
+  const rootEntries = ws.dirEntries.get("/workspace");
+  const topListed =
+    dirs.length > 0 &&
+    Array.isArray(rootEntries) &&
+    rootEntries.some((e) => e.path === dirs[dirs.length - 1]);
+  const needsRootRefresh =
+    !ws.hydratedTree ||
+    (forceRefresh && (dirs.length === 0 || !hadAllDirsCached || !topListed));
 
   ws._revealPath = p;
   ws.showTreeInCompactViewer = false;
   applyWorkspaceLayout();
   syncResponsiveChatTiling();
+
+  if (needsRootRefresh) {
+    if (!startedFreshHydrateInSelectBot) {
+      void hydrateWorkspaceTree(podId, { force: forceRefresh });
+    }
+  } else {
+    for (const d of dirs) void ensureWorkspaceDir(podId, d, { force: forceRefresh });
+  }
   if (isDir) {
     closeWorkspaceFile(ws);
     ws.dirPath = p;
@@ -22628,7 +22723,9 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
         popMobileWsLayers(1);
       }
     }
-    if (!ws.dirEntries.has(p)) void ensureWorkspaceDir(podId, p);
+    if (!ws.dirEntries.has(p) && !ws.loadingDirs.has(p) && !ws.hydratingTree) {
+      void ensureWorkspaceDir(podId, p);
+    }
     renderWorkspacePaneIfVisible(podId);
   } else {
     if (p !== prevFile) {
@@ -22646,6 +22743,7 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
       startLine: opts.startLine || 0,
       endLine: opts.endLine || opts.startLine || 0,
       anchor: opts.anchor || "",
+      forceReload: forceRefresh,
     });
   }
   if (selectedBot()) updateThreadHead(selectedBot());
@@ -22754,34 +22852,74 @@ function filterInternalEntries(entries) {
   return (entries || []).filter((e) => e.path !== "/workspace/.ratchet");
 }
 
+function nextWorkspaceDirSeq(ws, dirPath) {
+  if (!ws._dirReqSeq) ws._dirReqSeq = new Map();
+  const next = (ws._dirReqCounter = (ws._dirReqCounter || 0) + 1);
+  ws._dirReqSeq.set(dirPath, next);
+  return next;
+}
+
 async function hydrateWorkspaceTree(podId, opts = {}) {
   const pod = state.pods.find((p) => p.id === podId);
   const ws = getWsState(podId);
-  if (ws.hydratingTree) return;
+  if (!pod || isPodLocked(pod)) {
+    ws.hydratingTree = false;
+    ws._pendingForceHydrate = false;
+    return;
+  }
+  if (ws.hydratingTree) {
+    if (opts && opts.force) ws._pendingForceHydrate = true;
+    return;
+  }
   if (ws.hydratedTree && !opts.force) {
     renderWorkspacePaneIfVisible(podId);
     return;
   }
   cancelWorkspaceAutoRefresh(ws);
   ws.hydratingTree = true;
+  ws._pendingForceHydrate = false;
   ws.locked = false;
   ws.rootError = "";
-  renderWorkspaceTreeIfVisible(podId);
 
   const dirs = ["/workspace", ...ws.openDirs];
   const unique = [...new Set(dirs)];
+  const seqs = unique.map((d) => {
+    const seq = nextWorkspaceDirSeq(ws, d);
+    if (d !== "/workspace") {
+      ws.loadingDirs.add(d);
+      if (ws._pendingForceDirs) ws._pendingForceDirs.delete(d);
+    }
+    return seq;
+  });
+  renderWorkspaceTreeIfVisible(podId);
+
   const results = await Promise.allSettled(unique.map((d) => fetchWorkspaceDir(podId, d)));
 
   for (let i = 0; i < unique.length; i++) {
     const dirPath = unique[i];
+    if (dirPath !== "/workspace" && ws._dirReqSeq && ws._dirReqSeq.get(dirPath) === seqs[i]) {
+      ws.loadingDirs.delete(dirPath);
+    }
+  }
+
+  const curPod = state.pods.find((p) => p.id === podId);
+  if (!curPod || isPodLocked(curPod)) {
+    ws.hydratingTree = false;
+    ws._pendingForceHydrate = false;
+    return;
+  }
+
+  for (let i = 0; i < unique.length; i++) {
+    const dirPath = unique[i];
+    if (ws._dirReqSeq && ws._dirReqSeq.get(dirPath) !== seqs[i]) continue;
     const r = results[i];
     if (r.status === "fulfilled") {
       ws.dirEntries.set(dirPath, filterInternalEntries(r.value));
       ws.dirErrors.delete(dirPath);
     } else {
-      const msg = r.reason && (r.reason.message || String(r.reason)) || "error";
+      const msg = (r.reason && (r.reason.message || String(r.reason))) || "error";
       if (dirPath === "/workspace") {
-        if (isPodLocked(pod) || /423|locked/i.test(msg)) ws.locked = true;
+        if (isPodLocked(curPod) || /423|locked/i.test(msg)) ws.locked = true;
         else ws.rootError = msg;
         ws.dirEntries.delete("/workspace");
       } else if (/423|locked/i.test(msg)) {
@@ -22799,7 +22937,23 @@ async function hydrateWorkspaceTree(podId, opts = {}) {
   ws.hydratingTree = false;
   ws.hydratedTree = true;
   renderWorkspaceAfterMutation(podId);
-  if (!ws.locked && !isPodLocked(pod) && (ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isWorkspaceFilesVisibleForPod(podId)) {
+
+  if (ws._pendingForceHydrate) {
+    ws._pendingForceHydrate = false;
+    if (!ws.locked && !isPodLocked(curPod)) {
+      return hydrateWorkspaceTree(podId, { force: true });
+    }
+  }
+
+  if (!ws.locked && !isPodLocked(curPod) && ws._pendingForceDirs && ws._pendingForceDirs.size > 0) {
+    for (const dirPath of unique) {
+      if (dirPath !== "/workspace" && ws._pendingForceDirs.delete(dirPath)) {
+        void ensureWorkspaceDir(podId, dirPath, { force: true });
+      }
+    }
+  }
+
+  if (!ws.locked && !isPodLocked(curPod) && (ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isWorkspaceFilesVisibleForPod(podId)) {
     ws.autoRefreshTimer = setTimeout(() => {
       ws.autoRefreshTimer = 0;
       void flushWorkspaceAutoRefresh(podId);
@@ -22807,22 +22961,45 @@ async function hydrateWorkspaceTree(podId, opts = {}) {
   }
 }
 
-async function ensureWorkspaceDir(podId, dirPath) {
+async function ensureWorkspaceDir(podId, dirPath, opts = {}) {
   const pod = state.pods.find((p) => p.id === podId);
   const ws = getWsState(podId);
+  if (!pod || isPodLocked(pod)) return;
   const normalized = normalizeWorkspaceDirPath(dirPath);
+  const force = Boolean(opts && opts.force);
   if (normalized === "/workspace") {
-    if (!ws.dirEntries.has("/workspace") && !ws.hydratingTree) void hydrateWorkspaceTree(podId, { force: false });
+    if (force || !ws.dirEntries.has("/workspace")) {
+      void hydrateWorkspaceTree(podId, { force });
+    }
     return;
   }
-  if (ws.dirEntries.has(normalized) || ws.loadingDirs.has(normalized)) return;
+  if (ws.loadingDirs.has(normalized)) {
+    if (force) {
+      if (!ws._pendingForceDirs) ws._pendingForceDirs = new Set();
+      ws._pendingForceDirs.add(normalized);
+    }
+    return;
+  }
+  if (!force && ws.dirEntries.has(normalized)) return;
+  const seq = nextWorkspaceDirSeq(ws, normalized);
   ws.loadingDirs.add(normalized);
+  if (ws._pendingForceDirs) ws._pendingForceDirs.delete(normalized);
   renderWorkspaceTreeIfVisible(podId);
+  let applied = false;
   try {
     const entries = await fetchWorkspaceDir(podId, normalized);
+    const curPod = state.pods.find((p) => p.id === podId);
+    if (!curPod || isPodLocked(curPod) || (ws._dirReqSeq && ws._dirReqSeq.get(normalized) !== seq)) {
+      return;
+    }
     ws.dirEntries.set(normalized, filterInternalEntries(entries));
     ws.dirErrors.delete(normalized);
+    applied = true;
   } catch (e) {
+    const curPod = state.pods.find((p) => p.id === podId);
+    if (!curPod || isPodLocked(curPod) || (ws._dirReqSeq && ws._dirReqSeq.get(normalized) !== seq)) {
+      return;
+    }
     const msg = e.message || String(e);
     if (/423|locked/i.test(msg)) ws.locked = true;
     else if (/404|not found/i.test(msg)) {
@@ -22831,10 +23008,18 @@ async function ensureWorkspaceDir(podId, dirPath) {
     } else {
       ws.dirErrors.set(normalized, msg);
     }
+    applied = true;
   } finally {
-    ws.loadingDirs.delete(normalized);
+    const isLatest = !ws._dirReqSeq || ws._dirReqSeq.get(normalized) === seq;
+    if (isLatest) {
+      ws.loadingDirs.delete(normalized);
+    }
+    const curPod = state.pods.find((p) => p.id === podId);
+    if (isLatest && curPod && !isPodLocked(curPod) && !ws.locked && ws._pendingForceDirs && ws._pendingForceDirs.delete(normalized)) {
+      void ensureWorkspaceDir(podId, normalized, { force: true });
+    }
   }
-  renderWorkspaceAfterMutation(podId);
+  if (applied) renderWorkspaceAfterMutation(podId);
 }
 
 async function toggleWorkspaceFolder(podId, dirPath) {
@@ -22950,7 +23135,8 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
 
   try {
     const res = await api(`/api/pods/${encodeURIComponent(podId)}/workspace/view?path=${encodeURIComponent(filePath)}`);
-    if (reqId !== ws._loadReqId || ws.filePath !== filePath || isPodLocked(pod)) return;
+    const curPod = state.pods.find((x) => x.id === podId);
+    if (reqId !== ws._loadReqId || ws.filePath !== filePath || !curPod || isPodLocked(curPod)) return;
     const unchanged = sameOpenFile && ws.file && workspacePreviewUnchanged(ws.file, res);
     ws.file = res;
     ws.fileLoading = false;
@@ -22959,7 +23145,8 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
       return;
     }
   } catch (e) {
-    if (reqId !== ws._loadReqId || ws.filePath !== filePath) return;
+    const curPod = state.pods.find((x) => x.id === podId);
+    if (reqId !== ws._loadReqId || ws.filePath !== filePath || !curPod || isPodLocked(curPod)) return;
     const msg = e.message || String(e);
     ws.fileLoading = false;
     if (/directory/i.test(msg) || /400/.test(msg)) {
@@ -26222,7 +26409,7 @@ function notifyPodPreviewScreenshotSaved(podId, savedPath, width, height) {
     toast(msg, "", {
       actionLabel: "Open",
       title: `Open ${cleanPath} in Files`,
-      onAction: () => openWorkspaceTarget(podId, cleanPath, { reveal: true }),
+      onAction: () => openWorkspaceTarget(podId, cleanPath, { reveal: true, refresh: true, switchPod: true }),
     });
   } else {
     toast(msg);
