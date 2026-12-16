@@ -9,13 +9,13 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
-const speechEventSelect = `SELECT id, bot_id, pod_id, text, voice, phase, seq, created_at FROM speech_events `
+const speechEventSelect = `SELECT id, bot_id, pod_id, text, voice, tone, phase, seq, created_at FROM speech_events `
 
 // scanSpeechEvent scans a speech_events row, unsealing the text column when a
 // DEK is provided (encrypted Pods store ciphertext at rest).
 func scanSpeechEvent(sc rowScanner, ev *model.SpeechEvent, dek []byte, podID string) error {
 	var createdAt int64
-	if err := sc.Scan(&ev.ID, &ev.BotID, &ev.PodID, &ev.Text, &ev.Voice, &ev.Phase, &ev.Seq, &createdAt); err != nil {
+	if err := sc.Scan(&ev.ID, &ev.BotID, &ev.PodID, &ev.Text, &ev.Voice, &ev.Tone, &ev.Phase, &ev.Seq, &createdAt); err != nil {
 		return err
 	}
 	if dek != nil {
@@ -94,9 +94,9 @@ func (s *SQLiteStore) AppendSpeechEvent(ctx context.Context, ev model.SpeechEven
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO speech_events (bot_id, pod_id, text, voice, phase, seq, created_at)
-		 VALUES (?,?,?,?,?,?,?)`,
-		ev.BotID, ev.PodID, text, ev.Voice, ev.Phase, ev.Seq, toNanos(ev.CreatedAt),
+		`INSERT INTO speech_events (bot_id, pod_id, text, voice, tone, phase, seq, created_at)
+		 VALUES (?,?,?,?,?,?,?,?)`,
+		ev.BotID, ev.PodID, text, ev.Voice, ev.Tone, ev.Phase, ev.Seq, toNanos(ev.CreatedAt),
 	)
 	if err != nil {
 		return model.SpeechEvent{}, err

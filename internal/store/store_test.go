@@ -2392,6 +2392,156 @@ func TestMigrateLegacyPlaintextSpeechEvents(t *testing.T) {
 	}
 }
 
+func TestSpeechEventsToneRoundTripEncryptedAndSchemaMigration(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy_speech.db")
+
+	// 1. Seed a legacy SQLite DB whose speech_events table lacks the `tone` column.
+	legacyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE pods (
+			id TEXT PRIMARY KEY,
+			owner_user_id TEXT NOT NULL DEFAULT '',
+			slug TEXT NOT NULL,
+			display_name TEXT NOT NULL DEFAULT '',
+			created_by TEXT NOT NULL DEFAULT '',
+			sandbox_image TEXT NOT NULL DEFAULT '',
+			env_json TEXT NOT NULL DEFAULT '{}',
+			disabled_skills_json TEXT NOT NULL DEFAULT '[]',
+			privileged INTEGER NOT NULL DEFAULT 0,
+			allow_privileged_messages INTEGER NOT NULL DEFAULT 0,
+			allowed_privileged_pods_json TEXT NOT NULL DEFAULT '[]',
+			idle_reap_seconds INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE bots (
+			id TEXT PRIMARY KEY,
+			pod_id TEXT NOT NULL REFERENCES pods(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			display_name TEXT NOT NULL DEFAULT '',
+			description TEXT NOT NULL DEFAULT '',
+			system_prompt TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '',
+			reasoning_effort TEXT NOT NULL DEFAULT '',
+			temperature REAL NOT NULL DEFAULT 0,
+			context_window INTEGER NOT NULL DEFAULT 0,
+			default_cwd TEXT NOT NULL DEFAULT '',
+			env_json TEXT NOT NULL DEFAULT '{}',
+			disabled_skills_json TEXT NOT NULL DEFAULT '[]',
+			active_checkpoint_id TEXT NOT NULL DEFAULT '',
+			state TEXT NOT NULL DEFAULT 'sleeping',
+			created_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE speech_events (
+			id         INTEGER PRIMARY KEY AUTOINCREMENT,
+			bot_id     TEXT NOT NULL,
+			pod_id     TEXT NOT NULL,
+			text       TEXT NOT NULL DEFAULT '',
+			voice      TEXT NOT NULL DEFAULT '',
+			phase      TEXT NOT NULL DEFAULT '',
+			seq        INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`INSERT INTO pods (id, slug, display_name) VALUES ('p-leg', 'leg', 'Legacy');`,
+		`INSERT INTO bots (id, pod_id, name) VALUES ('b-leg', 'p-leg', 'speaker');`,
+		`INSERT INTO speech_events (bot_id, pod_id, text, voice, phase, seq, created_at) VALUES ('b-leg', 'p-leg', 'before tone column', 'Harper', 'opening', 1, 1000);`,
+	} {
+		if _, err := legacyDB.Exec(stmt); err != nil {
+			legacyDB.Close()
+			t.Fatalf("seed legacy stmt: %v", err)
+		}
+	}
+	legacyDB.Close()
+
+	// 2. Open via store.Open -> idempotent ALTER TABLE speech_events ADD COLUMN tone runs.
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated DB: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	// Re-running migrate() must be idempotent.
+	if err := s.migrate(); err != nil {
+		t.Fatalf("second migrate(): %v", err)
+	}
+
+	// Plain Pod round-trip: legacy row has Tone == "", newly appended row preserves Tone == "happy".
+	if _, err := s.AppendSpeechEvent(ctx, model.SpeechEvent{
+		BotID: "b-leg",
+		PodID: "p-leg",
+		Text:  "Yay! <p:500> Shipped.",
+		Voice: "caramel-2-female",
+		Tone:  "happy",
+		Phase: "followup",
+		Seq:   2,
+	}); err != nil {
+		t.Fatalf("AppendSpeechEvent plain with tone: %v", err)
+	}
+	plainEvs, err := s.ListSpeechEvents(ctx, "b-leg", 0, 10)
+	if err != nil || len(plainEvs) != 2 {
+		t.Fatalf("ListSpeechEvents plain: %+v, err=%v", plainEvs, err)
+	}
+	if plainEvs[0].Tone != "" || plainEvs[0].Text != "before tone column" {
+		t.Fatalf("legacy row after migration = %+v", plainEvs[0])
+	}
+	if plainEvs[1].Tone != "happy" || plainEvs[1].Voice != "caramel-2-female" || plainEvs[1].Text != "Yay! <p:500> Shipped." {
+		t.Fatalf("new row with tone = %+v", plainEvs[1])
+	}
+
+	// 3. Encrypted Pod round-trip + MigrateEncryptedPod preservation of tone.
+	vt := vault.New()
+	dek, _ := vault.GenerateDEK()
+	encPod, err := s.CreatePod(ctx, model.Pod{Slug: "enc-tone", DisplayName: "Enc Tone", Encrypted: true, EncryptedDEK: "sealed", AutoLockSeconds: 43200})
+	if err != nil {
+		t.Fatalf("CreatePod encrypted: %v", err)
+	}
+	vt.UnlockPodWithDEK(encPod, dek)
+	s.SetKeyring(vt)
+	encBot, err := s.CreateBot(ctx, model.Bot{PodID: encPod.ID, Name: "agent", State: model.BotStateSleeping})
+	if err != nil {
+		t.Fatalf("CreateBot encrypted: %v", err)
+	}
+
+	savedEnc, err := s.AppendSpeechEvent(ctx, model.SpeechEvent{
+		BotID: encBot.ID,
+		PodID: encPod.ID,
+		Text:  "Secret celebration <p:500>!",
+		Voice: "caramel-2-male",
+		Tone:  "excited",
+		Phase: "opening",
+		Seq:   1,
+	})
+	if err != nil || savedEnc.Tone != "excited" {
+		t.Fatalf("AppendSpeechEvent encrypted: %+v, err=%v", savedEnc, err)
+	}
+
+	// Also insert an unsealed legacy row with tone='thinking' and verify MigrateEncryptedPod seals text and keeps tone.
+	if _, err := s.db.Exec(
+		`INSERT INTO speech_events (bot_id, pod_id, text, voice, tone, phase, seq, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+		encBot.ID, encPod.ID, "legacy unsealed thought", "caramel-2-female", "thinking", "followup", 2, toNanos(nowUTC()),
+	); err != nil {
+		t.Fatalf("insert legacy unsealed with tone: %v", err)
+	}
+	if err := s.MigrateEncryptedPod(ctx, encPod.ID); err != nil {
+		t.Fatalf("MigrateEncryptedPod: %v", err)
+	}
+
+	encEvs, err := s.ListSpeechEvents(ctx, encBot.ID, 0, 10)
+	if err != nil || len(encEvs) != 2 {
+		t.Fatalf("ListSpeechEvents encrypted: %+v, err=%v", encEvs, err)
+	}
+	if encEvs[0].Tone != "excited" || encEvs[0].Text != "Secret celebration <p:500>!" {
+		t.Fatalf("encrypted event 0 = %+v", encEvs[0])
+	}
+	if encEvs[1].Tone != "thinking" || encEvs[1].Text != "legacy unsealed thought" {
+		t.Fatalf("encrypted migrated event 1 = %+v", encEvs[1])
+	}
+}
+
 func mustCreateTask(t *testing.T, s *SQLiteStore, parent model.Bot, title string) model.Bot {
 	t.Helper()
 	task, err := s.CreateTask(context.Background(), model.Bot{ParentBotID: parent.ID, TaskTitle: title, TaskDescription: "desc " + title})

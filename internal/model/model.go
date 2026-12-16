@@ -1175,6 +1175,7 @@ type TTSSpeakPayload struct {
 	ID    int64  `json:"id,omitempty"`
 	Text  string `json:"text"`
 	Voice string `json:"voice,omitempty"`
+	Tone  string `json:"tone,omitempty"`
 	Phase string `json:"phase,omitempty"` // "opening" | "followup" | "fallback"
 	Seq   int64  `json:"seq,omitempty"`
 	TS    string `json:"ts,omitempty"` // RFC 3339 UTC creation timestamp for client live-only staleness filtering
@@ -1187,6 +1188,7 @@ type SpeechEvent struct {
 	PodID     string    `json:"pod_id"`
 	Text      string    `json:"text"`
 	Voice     string    `json:"voice,omitempty"`
+	Tone      string    `json:"tone,omitempty"`
 	Phase     string    `json:"phase,omitempty"` // "opening" | "followup" | "fallback"
 	Seq       int64     `json:"seq,omitempty"`
 	CreatedAt time.Time `json:"created_at"`

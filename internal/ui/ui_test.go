@@ -6034,7 +6034,7 @@ func TestWorkspaceFileBrowserMultiSelectContextMenuAndDragMove(t *testing.T) {
 	if totalRefs := strings.Count(appJS, "handleWorkspaceTreeKeydown("); totalRefs != 2 {
 		t.Fatalf("expected exactly 2 occurrences of handleWorkspaceTreeKeydown( (1 definition + 1 call), got %d", totalRefs)
 	}
-	ctxMenuFn := appJS[strings.Index(appJS, "function contextMenuKeydown(e)") : strings.Index(appJS, "function contextMenuScroll()")]
+	ctxMenuFn := appJS[strings.Index(appJS, "function contextMenuKeydown(e)"):strings.Index(appJS, "function contextMenuScroll()")]
 	if strings.Contains(ctxMenuFn, "handleWorkspaceTreeKeydown") {
 		t.Fatal("contextMenuKeydown must not call handleWorkspaceTreeKeydown")
 	}
@@ -7307,5 +7307,325 @@ for (const mode of ["marked", "fallback"]) {
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("PersistIntermediateAssistantCommentary VM test failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestTTSSpeakToneAndSpokenHistoryReplayVM(t *testing.T) {
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for TTS tone VM test")
+	}
+
+	h := Handler()
+	getAsset := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+	appJS := getAsset("/app.js")
+	css := getAsset("/styles.css")
+
+	if !strings.Contains(css, ".speech-log-tone") {
+		t.Error("styles.css missing .speech-log-tone rule")
+	}
+	// Ensure no static tone setting was added to Bot Settings modal.
+	if strings.Contains(appJS, `name="tts_tone"`) || strings.Contains(appJS, "bot-tts-tone-select") {
+		t.Fatal("app.js must not add a static tts_tone selector in Bot Settings")
+	}
+
+	sliceSection := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("app.js missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("app.js missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	timelineSection := sliceSection("const WORD_PAUSE_WEIGHT_SMALL =", "function finalizeSpeechFrame(tl, energy, count)")
+	playbackSection := sliceSection("async function playTtsItem(item)", "function purgeSpeechHistoryForPod(podId)")
+	twaSection := sliceSection("let twaNativeTtsAvailable = false;", "function syncTwaPttArm()")
+	sseSection := sliceSection("function handleTtsSpeakEvent(ev)", "function handleMessageCreated(ev)")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const speakRequests = [];
+const timelinesSeen = [];
+const bot = {
+  id: "bot-1",
+  pod_id: "pod-1",
+  name: "caramel-bot",
+  display_name: "Caramel Bot",
+  tts_enabled: true,
+  tts_voice: "caramel-2-female",
+  avatar_head: "ratchet",
+  avatar_config: "",
+};
+const pod = { id: "pod-1", encrypted: false, locked: false, bots: [bot] };
+
+const ttsAutoSpokenSet = new Set();
+const sandbox = {
+  AbortController,
+  Date,
+  Set,
+  Map,
+  Promise,
+  Number,
+  String,
+  Boolean,
+  Array,
+  Math,
+  JSON,
+  encodeURIComponent,
+  setTimeout,
+  clearTimeout,
+  document: {
+    hidden: false,
+    querySelector: () => null,
+  },
+  audioChannel: null,
+  sseRestoring: false,
+  lastClaimedAt: 0,
+  avatarTvPopped: false,
+  twaMessagePort: null,
+  ttsAutoSpokenSet,
+  rememberTtsSpoken: (k) => ttsAutoSpokenSet.add(k),
+  ttsPlayer: {
+    ctx: { state: "running" },
+    queue: [],
+    current: null,
+    speaking: false,
+    nativeSpeaking: false,
+    currentLabel: "",
+    currentSummary: "",
+    speakingSince: 0,
+    analyserSeenSignal: 0,
+    utteranceId: 0,
+    timeline: null,
+    abortController: null,
+    activeSources: new Set(),
+  },
+  state: {
+    sse: "open",
+    syncingOnResume: false,
+    selectedBotId: "bot-1",
+    pods: [pod],
+    speechHistory: new Map(),
+    speechHistoryModalBotId: "",
+    lastInterruptedCaptionByBot: new Map(),
+  },
+  esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+  escAttr: (s) => String(s ?? "").replace(/"/g, "&quot;"),
+  fmtFullWhen: (iso) => String(iso || ""),
+  fmtShortWhen: () => "12:00",
+  findBot: (id) => (id === "bot-1" ? bot : null),
+  findPodForBot: (id) => (id === "bot-1" ? pod : null),
+  isPodLocked: () => false,
+  ssePodLocked: () => false,
+  ttsServerEnabled: () => true,
+  isMultiTileActive: () => false,
+  isPrimaryAudioTab: () => true,
+  claimPrimaryAudioTab: () => {},
+  demoteThisAudioTab: () => {},
+  ensureTtsContext: async () => ({ state: "running" }),
+  unlockTtsAudioContext: () => {},
+  notifyTtsUnlocked: () => {},
+  clearAvatarTvPopTimer: () => {},
+  normalizeAvatarHead: (h) => h || "ratchet",
+  syncAvatarTVMeta: () => {},
+  updateTtsSpeakingPill: () => {
+    if (sandbox.ttsPlayer.speaking && sandbox.ttsPlayer.timeline) {
+      timelinesSeen.push({
+        summary: sandbox.ttsPlayer.currentSummary,
+        words: [...sandbox.ttsPlayer.timeline.wordTexts],
+      });
+    }
+  },
+  toast: (msg) => { throw new Error("unexpected toast: " + msg); },
+  streamPcmChunks: async () => {},
+  api: async (url) => {
+    if (url.startsWith("/api/bots/bot-1/speech")) {
+      return {
+        has_more: false,
+        events: [
+          {
+            id: 10,
+            bot_id: "bot-1",
+            pod_id: "pod-1",
+            text: "Neutral update.",
+            voice: "caramel-2-female",
+            tone: "normal",
+            phase: "opening",
+            seq: 1,
+            created_at: new Date().toISOString(),
+          },
+          {
+            id: 11,
+            bot_id: "bot-1",
+            pod_id: "pod-1",
+            text: "Hmm, <p:500> let me check twenty-four logs.",
+            voice: "caramel-2-male",
+            tone: "thinking",
+            phase: "followup",
+            seq: 2,
+            created_at: new Date().toISOString(),
+          },
+        ],
+      };
+    }
+    return {};
+  },
+  fetch: async (url, opts) => {
+    speakRequests.push({ url, method: opts.method, body: JSON.parse(opts.body) });
+    return { ok: true, status: 200 };
+  },
+};
+
+vm.createContext(sandbox);
+vm.runInContext(process.env.TIMELINE_SECTION, sandbox);
+vm.runInContext(process.env.TWA_SECTION, sandbox);
+vm.runInContext(process.env.PLAYBACK_SECTION, sandbox);
+vm.runInContext(process.env.SSE_SECTION, sandbox);
+
+(async () => {
+  // 1. Live tts_speak SSE event with tone: "happy" and <p:500> pause hint forwards tone & intact text to POST /api/tts/speak,
+  //    while stripping <p:500> from the visible caption & timeline words.
+  const nowISO = new Date().toISOString();
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: {
+      id: 1,
+      text: "Great news! <p:500> All twenty-four checks passed.",
+      voice: "caramel-2-female",
+      tone: "happy",
+      phase: "opening",
+      seq: 5,
+      ts: nowISO,
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.equal(speakRequests.length, 1, "expected 1 POST /api/tts/speak for live SSE");
+  assert.equal(speakRequests[0].url, "/api/tts/speak");
+  assert.deepEqual(speakRequests[0].body, {
+    text: "Great news! <p:500> All twenty-four checks passed.",
+    voice: "caramel-2-female",
+    tone: "happy",
+  });
+  assert.equal(timelinesSeen.length >= 1, true, "expected active timeline snapshot");
+  assert.equal(timelinesSeen[0].summary, "Great news! All twenty-four checks passed.");
+  assert.equal(timelinesSeen[0].words.some((w) => w.includes("<p:")), false, "timeline words must not contain <p:500>");
+
+  // 2. Live tts_speak SSE event without tone omits tone from POST /api/tts/speak payload.
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: {
+      id: 2,
+      text: "Routine status.",
+      voice: "caramel-2-female",
+      phase: "followup",
+      seq: 6,
+      ts: new Date().toISOString(),
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(speakRequests.length, 2);
+  assert.equal("tone" in speakRequests[1].body, false, "empty tone must be omitted from POST /api/tts/speak");
+
+  // 3. Spoken History loads backend events, renders muted .speech-log-tone badge ONLY for non-normal tones,
+  //    hides raw <p:500> in row display text, and forwards tone + raw text on replay click!
+  await sandbox.loadSpeechHistory("bot-1", { force: true });
+  const bucket = sandbox.state.speechHistory.get("bot-1");
+  const listHTML = sandbox.renderSpeechLogListHTML("bot-1", bucket);
+
+  assert.equal(listHTML.includes('<span class="speech-log-tone">happy</span>'), true, "happy tone badge should render");
+  assert.equal(listHTML.includes('<span class="speech-log-tone">thinking</span>'), true, "thinking tone badge should render");
+  assert.equal(listHTML.includes('<span class="speech-log-tone">normal</span>'), false, "normal tone badge must not render");
+  assert.equal(listHTML.includes("&lt;p:500&gt;"), false, "Spoken History row display text must strip <p:500>");
+  assert.equal(listHTML.includes("Hmm, let me check twenty-four logs."), true);
+
+  // Replay the live "happy" entry (id:1) and the loaded "thinking" entry (id:11).
+  sandbox.auditionSpeechFromEl({ dataset: { botId: "bot-1", speechKey: "id:1" } });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(speakRequests.length, 3);
+  assert.deepEqual(speakRequests[2].body, {
+    text: "Great news! <p:500> All twenty-four checks passed.",
+    voice: "caramel-2-female",
+    tone: "happy",
+  });
+
+  sandbox.auditionSpeechFromEl({ dataset: { botId: "bot-1", speechKey: "id:11" } });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(speakRequests.length, 4);
+  assert.deepEqual(speakRequests[3].body, {
+    text: "Hmm, <p:500> let me check twenty-four logs.",
+    voice: "caramel-2-male",
+    tone: "thinking",
+  });
+
+  // 4. Pause-only cues ("<p:500>") are ignored cleanly (never rendered as literal "<p:500>" or spoken).
+  const countBeforePauseOnly = bucket.events.length;
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: {
+      id: 99,
+      text: " <p:200> <p:500> ",
+      voice: "caramel-2-female",
+      tone: "thinking",
+      phase: "opening",
+      seq: 99,
+      ts: new Date().toISOString(),
+    },
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(speakRequests.length, 4, "pause-only SSE must not trigger POST /api/tts/speak");
+  assert.equal(bucket.events.length, countBeforePauseOnly, "pause-only SSE must not pollute Spoken History");
+  assert.equal(
+    sandbox.renderSpeechLogRowHTML("bot-1", { id: 100, text: "<p:500>", voice: "caramel-2-female", tone: "thinking", created_at: nowISO }).includes("&lt;p:500&gt;"),
+    false,
+    "renderSpeechLogRowHTML must never fall back to raw <p:500>"
+  );
+
+  // 5. Android TWA handleTwaNativeTtsState strips <p:500> from echoed msg.text before populating currentSummary / timeline.
+  sandbox.handleTwaNativeTtsState({
+    speaking: true,
+    botId: "bot-1",
+    text: "Hold on, <p:500> checking twenty-four items.",
+  });
+  assert.equal(sandbox.ttsPlayer.currentSummary, "Hold on, checking twenty-four items.");
+  assert.equal(sandbox.ttsPlayer.timeline.wordTexts.some((w) => w.includes("<p:")), false);
+  sandbox.handleTwaNativeTtsState({ speaking: false, botId: "bot-1" });
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"TIMELINE_SECTION="+timelineSection,
+		"TWA_SECTION="+twaSection,
+		"PLAYBACK_SECTION="+playbackSection,
+		"SSE_SECTION="+sseSection,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("TestTTSSpeakToneAndSpokenHistoryReplayVM failed: %v\n%s", err, string(out))
 	}
 }

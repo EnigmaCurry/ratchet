@@ -14,7 +14,7 @@ func TestVoiceTagStreamFilterChunked(t *testing.T) {
 	var visible strings.Builder
 	var spoken []string
 	var visibleAtVoice []string
-	f := newVoiceTagStreamFilter(func(s string) { visible.WriteString(s) }, func(s string) {
+	f := newVoiceTagStreamFilter(func(s string) { visible.WriteString(s) }, func(s, _ string) {
 		spoken = append(spoken, s)
 		visibleAtVoice = append(visibleAtVoice, visible.String())
 	})
@@ -58,7 +58,7 @@ func TestVoiceTagStreamFilterIgnoresCodeBlocksAndInlineCode(t *testing.T) {
 	input := "```xml\n<voice>not spoken</voice>\n```\n`<voice>also literal</voice>`"
 	var visible strings.Builder
 	var spoken []string
-	f := newVoiceTagStreamFilter(func(s string) { visible.WriteString(s) }, func(s string) { spoken = append(spoken, s) })
+	f := newVoiceTagStreamFilter(func(s string) { visible.WriteString(s) }, func(s, _ string) { spoken = append(spoken, s) })
 	for i := 0; i < len(input); i++ {
 		f.Write(input[i : i+1])
 	}
@@ -618,5 +618,332 @@ func TestActorTTSLiteralDefaultResolvesConfiguredCaramelDefault(t *testing.T) {
 	}
 	if len(spoken2) != 1 || spoken2[0].Voice != "caramel-2-female" {
 		t.Fatalf("expected literal 'default' bot voice to resolve to caramel-2-female, got %+v", spoken2)
+	}
+}
+
+func TestVoiceTagStreamFilterToneAttributesChunkedAndMalformed(t *testing.T) {
+	type gotCue struct {
+		spoken string
+		tone   string
+	}
+	runByteByByte := func(t *testing.T, input string) (string, []gotCue) {
+		t.Helper()
+		var visible strings.Builder
+		var cues []gotCue
+		f := newVoiceTagStreamFilter(
+			func(s string) { visible.WriteString(s) },
+			func(s, tone string) { cues = append(cues, gotCue{spoken: s, tone: tone}) },
+		)
+		for i := 0; i < len(input); i++ {
+			f.Write(input[i : i+1])
+		}
+		f.Flush()
+		return visible.String(), cues
+	}
+
+	// 1. Double-quoted, single-quoted, unquoted, optional spaces, case-insensitivity, and <p:500> pause preservation.
+	t.Run("quotes_unquoted_case_and_pauses", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			in       string
+			wantVis  string
+			wantText string
+			wantTone string
+		}{
+			{
+				name:     "double_quoted_happy",
+				in:       `<voice tone="happy">Great news! <p:500> Twenty-four tests passed.</voice>` + "\n\n# Report\n\nAll green.",
+				wantVis:  "# Report\n\nAll green.",
+				wantText: "Great news! <p:500> Twenty-four tests passed.",
+				wantTone: "happy",
+			},
+			{
+				name:     "single_quoted_thinking",
+				in:       `<voice tone='thinking'>Hmm, <p:200> let me check that. <p:900> Almost ready.</voice>` + "\n\nBody.",
+				wantVis:  "Body.",
+				wantText: "Hmm, <p:200> let me check that. <p:900> Almost ready.",
+				wantTone: "thinking",
+			},
+			{
+				name:     "unquoted_serious",
+				in:       `<voice tone=serious>Hold on, one migration failed.</voice>` + "\n\nDetails.",
+				wantVis:  "Details.",
+				wantText: "Hold on, one migration failed.",
+				wantTone: "serious",
+			},
+			{
+				name:     "case_insensitive_with_spaces",
+				in:       `<VOICE   TONE = "EXCITED"  >Ship it!</VOICE>` + "\n\nShipped.",
+				wantVis:  "Shipped.",
+				wantText: "Ship it!",
+				wantTone: "excited",
+			},
+			{
+				name:     "normal_and_shout",
+				in:       `<Voice Tone='Shout'>Watch out!</Voice>` + "\n\nAlert.",
+				wantVis:  "Alert.",
+				wantText: "Watch out!",
+				wantTone: "shout",
+			},
+			{
+				name:     "bare_voice_with_spaces",
+				in:       `<voice   >Plain neutral cue.</voice>` + "\n\nNeutral body.",
+				wantVis:  "Neutral body.",
+				wantText: "Plain neutral cue.",
+				wantTone: "",
+			},
+			{
+				name:     "unknown_tone_falls_back_to_empty_and_still_strips_tag",
+				in:       `<voice tone="sarcastic">Oh sure, that totally worked.</voice>` + "\n\nActual fix below.",
+				wantVis:  "Actual fix below.",
+				wantText: "Oh sure, that totally worked.",
+				wantTone: "",
+			},
+			{
+				name:     "unquoted_unknown_tone_falls_back_to_empty",
+				in:       `<voice tone=melancholy>Alas, a segfault.</voice>` + "\n\nBacktrace.",
+				wantVis:  "Backtrace.",
+				wantText: "Alas, a segfault.",
+				wantTone: "",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				vis, cues := runByteByByte(t, tc.in)
+				if vis != tc.wantVis {
+					t.Fatalf("visible = %q, want %q", vis, tc.wantVis)
+				}
+				if len(cues) != 1 || cues[0].spoken != tc.wantText || cues[0].tone != tc.wantTone {
+					t.Fatalf("cues = %+v, want [{spoken:%q tone:%q}]", cues, tc.wantText, tc.wantTone)
+				}
+			})
+		}
+	})
+
+	// 2. Malformed, overflowing (>64 inner bytes), invalid attributes, or unclosed opening tags
+	// MUST be flushed literally as visible text so normal prose is NEVER swallowed.
+	t.Run("malformed_and_overflow_emitted_literally", func(t *testing.T) {
+		longOpen := `<voice tone="` + strings.Repeat("x", 80) + `">Normal prose continues safely.`
+		malformedCases := []string{
+			longOpen,
+			`<voice tone="unclosed at eof`,
+			`<voice tone="newline` + "\n" + `in tag">still prose`,
+			`<voice foo="bar">invalid attribute name stays visible`,
+			`<voice tone="happy" extra="1">extra attribute stays visible`,
+			`<voicemail>not a voice tag</voicemail>`,
+			`<voice tone=>missing value stays visible`,
+			`<voice tone="missing-quote>prose after bracket`,
+		}
+		for _, in := range malformedCases {
+			vis, cues := runByteByByte(t, in)
+			if len(cues) != 0 {
+				t.Fatalf("input %q unexpectedly produced voice cues: %+v", in, cues)
+			}
+			if vis != in {
+				t.Fatalf("input %q swallowed or altered prose:\n got: %q\nwant: %q", in, vis, in)
+			}
+		}
+
+		// A broken opening tag interrupted by a newline before a code fence must
+		// preserve line-start fence detection so the fenced <voice> stays literal.
+		fenceAfterBroken := "<voice tone=\"oops\n```\n<voice tone=\"happy\">inside fence</voice>\n```"
+		vis, cues := runByteByByte(t, fenceAfterBroken)
+		if len(cues) != 0 || vis != fenceAfterBroken {
+			t.Fatalf("fence after broken tag failed: cues=%+v vis=%q", cues, vis)
+		}
+
+		// stripVoiceTags (used by auto-captured task deliverables) strips <voice tone="..."> too.
+		if got := stripVoiceTags(`<voice tone="happy">Done! <p:500> Shipped.</voice>` + "\n\nDeliverable body."); got != "Deliverable body." {
+			t.Fatalf("stripVoiceTags with tone = %q", got)
+		}
+
+		// Pause-only <voice><p:500></voice> cues produce "" (never wordless "<p:500>").
+		for _, pauseOnly := range []string{`<p:500>`, `  <p:200>  <p:900> `, "**`rm -rf`** https://example.com <p:500>"} {
+			if got := cleanVoiceTagText(pauseOnly); got != "" {
+				t.Fatalf("cleanVoiceTagText(%q) = %q, want empty", pauseOnly, got)
+			}
+		}
+		visPause, cuesPause := runByteByByte(t, `<voice tone="thinking"><p:500></voice>`+"\n\nVisible prose.")
+		if len(cuesPause) != 0 || visPause != "Visible prose." {
+			t.Fatalf("pause-only <voice> should emit 0 cues and strip tag: cues=%+v vis=%q", cuesPause, visPause)
+		}
+
+		// Rune truncation slicing at index 0 ('<'), '<p', '<p:', or '<p:50' of '<p:500>'
+		// strips the broken trailing fragment cleanly.
+		for pad := 0; pad <= 5; pad++ {
+			prefix := strings.Repeat("a", 119-pad) // maxRunes=120 cuts right across "<p:500>"
+			got := cleanVoiceTagTextLimits(prefix+" <p:500> tail", 0, 120)
+			if strings.Contains(got, "<") {
+				t.Fatalf("pad=%d cleanVoiceTagTextLimits left broken '<' fragment: %q", pad, got)
+			}
+			if got != prefix {
+				t.Fatalf("pad=%d cleanVoiceTagTextLimits = %q, want %q", pad, got, prefix)
+			}
+		}
+
+		// Same-line code fence right after a line-start </voice> (both opening and mid-message)
+		// keeps atLineStart=true so <voice> inside the fence is preserved literally.
+		sameLineFence := "<voice tone=\"happy\">Here.</voice>~~~sh\n<voice>in code</voice>\n~~~"
+		visFence1, cuesFence1 := runByteByByte(t, sameLineFence)
+		if len(cuesFence1) != 1 || cuesFence1[0].spoken != "Here." || visFence1 != "~~~sh\n<voice>in code</voice>\n~~~" {
+			t.Fatalf("same-line fence after opening </voice>: cues=%+v vis=%q", cuesFence1, visFence1)
+		}
+		midMsgFence := "Intro.\n<voice tone=\"thinking\">Next.</voice>````go\n<voice>in 4-tick fence</voice>\n````"
+		visFence2, cuesFence2 := runByteByByte(t, midMsgFence)
+		if len(cuesFence2) != 1 || cuesFence2[0].spoken != "Next." || visFence2 != "Intro.\n````go\n<voice>in 4-tick fence</voice>\n````" {
+			t.Fatalf("same-line fence after mid-message line-start </voice>: cues=%+v vis=%q", cuesFence2, visFence2)
+		}
+	})
+}
+
+func TestActorCaramelToneEndToEndAndPromptGating(t *testing.T) {
+	// 1. End-to-end turn with <voice tone="happy"> and <p:500> emits & persists tone + pause marker.
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-caramel-tone", "caramel-tone")
+	bot := env.addBot("bot-caramel-tone", pod.ID, "caramel-tone")
+
+	env.engine.deps.Cfg.TTSBaseURL = "http://phonon:8880/v1"
+	env.engine.deps.Cfg.CaramelBaseURL = "http://10.13.17.12:63983"
+	env.engine.deps.Cfg.TTSDefaultVoice = "default"
+	bot.TTSEnabled = true
+	bot.TTSVoice = "caramel-2-female"
+	if _, err := env.store.UpdateBot(context.Background(), bot); err != nil {
+		t.Fatalf("UpdateBot caramel: %v", err)
+	}
+
+	streamText := `<voice tone="happy">All twenty-four checks passed! <p:500> Ready to deploy.</voice>` + "\n\n# Deploy Ready\n\n24/24 checks green."
+	env.llm.deltas = nil
+	for i := 0; i < len(streamText); i++ {
+		env.llm.deltas = append(env.llm.deltas, model.StreamDelta{ContentDelta: streamText[i : i+1]})
+	}
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: ""}}
+
+	ch, unsub := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "deploy check"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	events := collectTurnEvents(t, ch, "24/24 checks green.")
+	unsub()
+
+	var spoken []model.TTSSpeakPayload
+	for _, ev := range events {
+		if ev.Type == "tts_speak" {
+			spoken = append(spoken, ev.Payload.(model.TTSSpeakPayload))
+		}
+	}
+	if len(spoken) != 1 {
+		t.Fatalf("expected 1 tts_speak event, got %+v", spoken)
+	}
+	if spoken[0].Tone != "happy" || spoken[0].Voice != "caramel-2-female" || spoken[0].Text != "All twenty-four checks passed! <p:500> Ready to deploy." {
+		t.Fatalf("unexpected tts_speak payload: %+v", spoken[0])
+	}
+	persisted, err := env.store.ListSpeechEvents(ctx, bot.ID, 0, 10)
+	if err != nil || len(persisted) != 1 || persisted[0].Tone != "happy" || persisted[0].Text != spoken[0].Text {
+		t.Fatalf("persisted speech events = %+v, err=%v", persisted, err)
+	}
+
+	// Verify Caramel prompt guidance WAS injected into system prompt & tail reminder.
+	reqs := env.llm.requestsFor(bot.Model)
+	if len(reqs) == 0 || len(reqs[0].Messages) < 2 {
+		t.Fatalf("expected recorded LLM request, got %+v", reqs)
+	}
+	sysPrompt := reqs[0].Messages[0].Content
+	tailMsg := reqs[0].Messages[len(reqs[0].Messages)-1].Content
+	for _, needle := range []string{`<voice tone="...">`, `thinking`, `excited`, `<p:500>`, `twenty-four`, "inside `<voice>...</voice>` only"} {
+		if !strings.Contains(sysPrompt, needle) {
+			t.Errorf("Caramel system prompt missing %q:\n%s", needle, sysPrompt)
+		}
+	}
+	if !strings.Contains(tailMsg, `<voice tone="...">`) || !strings.Contains(tailMsg, `<p:500>`) || !strings.Contains(tailMsg, `inside <voice>...</voice> only`) {
+		t.Errorf("Caramel tail reminder missing Caramel tone/pause/scope hint:\n%s", tailMsg)
+	}
+
+	// 1b. <voice>-only reply preserves <p:500> in the spoken Caramel cue while stripping <p:500> from chat bubble content,
+	//     and a pause-only <voice><p:500></voice> does NOT suppress fallback summary of the real reply.
+	env.llm.deltas = nil
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{
+		Content: `<voice tone="excited">Boom! <p:500> Twenty-four green!</voice>`,
+	}}
+	chOnly, unsubOnly := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "voice only"); err != nil {
+		t.Fatalf("SendUserMessage voice-only: %v", err)
+	}
+	eventsOnly := collectTurnEvents(t, chOnly, "Boom! Twenty-four green!")
+	unsubOnly()
+	var spokenOnly []model.TTSSpeakPayload
+	for _, ev := range eventsOnly {
+		if ev.Type == "tts_speak" {
+			spokenOnly = append(spokenOnly, ev.Payload.(model.TTSSpeakPayload))
+		}
+	}
+	if len(spokenOnly) != 1 || spokenOnly[0].Tone != "excited" || spokenOnly[0].Text != "Boom! <p:500> Twenty-four green!" {
+		t.Fatalf("voice-only reply clobbered <p:500> or tone: %+v", spokenOnly)
+	}
+
+	env.llm.deltas = nil
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{
+		Content: `<voice tone="thinking"><p:500></voice>` + "\n\nFallback plain reply works.",
+	}}
+	chPauseOnly, unsubPauseOnly := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "pause only"); err != nil {
+		t.Fatalf("SendUserMessage pause-only: %v", err)
+	}
+	_ = collectTurnEvents(t, chPauseOnly, "Fallback plain reply works.")
+	fbPauseOnly, _ := waitForTTSSpeakPhase(t, chPauseOnly, "fallback")
+	unsubPauseOnly()
+	if fbPauseOnly.Text != "Fallback plain reply works." {
+		t.Fatalf("expected fallback speech after pause-only <voice>, got %+v", fbPauseOnly)
+	}
+
+	// 2. Prompt gating matrix: Caramel guidance MUST appear ONLY when effective voice routes to Caramel,
+	// and NEVER for Phonon, Morse, or Chime.
+	matrix := []struct {
+		name           string
+		ttsBaseURL     string
+		caramelBaseURL string
+		defaultVoice   string
+		botVoice       string
+		botStyle       string
+		wantCaramel    bool
+	}{
+		{"caramel_standalone_default", "", "http://caramel:63983", "default", "", "", true},
+		{"both_explicit_caramel_male", "http://phonon:8880/v1", "http://caramel:63983", "default", "caramel-2-male", "", true},
+		{"both_custom_caramel_colon", "http://phonon:8880/v1", "http://caramel:63983", "default", "caramel:narrator", "", true},
+		{"both_daemon_default_caramel", "http://phonon:8880/v1", "http://caramel:63983", "caramel-2-female", "default", "", true},
+		{"phonon_only", "http://phonon:8880/v1", "", "default", "Harper", "", false},
+		{"both_phonon_voice", "http://phonon:8880/v1", "http://caramel:63983", "caramel-2-female", "Harper", "", false},
+		{"both_default_phonon", "http://phonon:8880/v1", "http://caramel:63983", "default", "", "", false},
+		{"caramel_standalone_morse_excluded", "", "http://caramel:63983", "default", "caramel-2-female", "morse", false},
+		{"caramel_standalone_chime_excluded", "", "http://caramel:63983", "default", "caramel-2-female", "chime", false},
+		{"caramel_standalone_verbose_excluded", "", "http://caramel:63983", "default", "caramel-2-female", "verbose", false},
+	}
+	for _, tc := range matrix {
+		t.Run(tc.name, func(t *testing.T) {
+			e2, ctx2 := newTestEnv(t)
+			p2 := e2.addPod("pod-"+tc.name, strings.ReplaceAll(tc.name, "_", "-"))
+			b2 := e2.addBot("bot-"+tc.name, p2.ID, "b")
+			e2.engine.deps.Cfg.TTSBaseURL = tc.ttsBaseURL
+			e2.engine.deps.Cfg.CaramelBaseURL = tc.caramelBaseURL
+			e2.engine.deps.Cfg.TTSDefaultVoice = tc.defaultVoice
+			b2.TTSEnabled = true
+			b2.TTSVoice = tc.botVoice
+			b2.TTSStyle = tc.botStyle
+			if _, err := e2.store.UpdateBot(ctx2, b2); err != nil {
+				t.Fatalf("UpdateBot: %v", err)
+			}
+			builtin, err := e2.engine.BuiltinSystemPrompt(ctx2, p2, b2)
+			if err != nil {
+				t.Fatalf("BuiltinSystemPrompt: %v", err)
+			}
+			hasToneSys := strings.Contains(builtin, `<voice tone="...">`) || strings.Contains(builtin, `<p:500>`)
+			if hasToneSys != tc.wantCaramel {
+				t.Fatalf("BuiltinSystemPrompt Caramel guidance = %v, want %v:\n%s", hasToneSys, tc.wantCaramel, builtin)
+			}
+			rem := e2.engine.injectVoiceReminder([]model.ChatMessage{{Role: "user", Content: "hi"}}, b2, voiceStyleFor(b2), 0, false)
+			hasToneRem := strings.Contains(rem[0].Content, `<voice tone="...">`) || strings.Contains(rem[0].Content, `<p:500>`)
+			if hasToneRem != tc.wantCaramel {
+				t.Fatalf("injectVoiceReminder Caramel guidance = %v, want %v:\n%s", hasToneRem, tc.wantCaramel, rem[0].Content)
+			}
+		})
 	}
 }

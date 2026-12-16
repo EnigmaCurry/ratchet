@@ -96,6 +96,13 @@ func ApplyPronunciations(text string, rules []model.TTSPronunciationRule) string
 	var out strings.Builder
 	out.Grow(len(textRunes))
 	for ri := 0; ri < len(textRunes); {
+		if n := pauseMarkerRuneLen(textRunes[ri:]); n > 0 {
+			for _, r := range textRunes[ri : ri+n] {
+				out.WriteRune(r)
+			}
+			ri += n
+			continue
+		}
 		matched := false
 		for _, rr := range refs {
 			tLen := len(rr.term)
@@ -123,6 +130,22 @@ func ApplyPronunciations(text string, rules []model.TTSPronunciationRule) string
 		}
 	}
 	return out.String()
+}
+
+// pauseMarkerRuneLen returns the rune length of a leading Caramel pause tag
+// (<p:\d+>) at rs[0:], or 0 when rs does not begin with one.
+func pauseMarkerRuneLen(rs []rune) int {
+	if len(rs) < 5 || rs[0] != '<' || (rs[1] != 'p' && rs[1] != 'P') || rs[2] != ':' {
+		return 0
+	}
+	i := 3
+	for i < len(rs) && rs[i] >= '0' && rs[i] <= '9' {
+		i++
+	}
+	if i == 3 || i >= len(rs) || rs[i] != '>' {
+		return 0
+	}
+	return i + 1
 }
 
 // isWordRune reports whether r is a letter or digit (i.e. part of a word).

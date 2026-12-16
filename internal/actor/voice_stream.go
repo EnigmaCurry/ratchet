@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/tone"
+	"github.com/EnigmaCurry/ratchet/internal/tts"
 	"github.com/EnigmaCurry/ratchet/internal/voicestyle"
 )
 
@@ -60,13 +63,60 @@ func (e *Engine) ttsVoiceFor(bot model.Bot) string {
 	return voiceStyleFor(bot).Voice(v)
 }
 
+const (
+	caramelVoiceSystemNote = "\n- Caramel-2 dynamic emotion: `<voice tone=\"...\">` supports `normal`, `thinking`, `happy`, `excited`, `serious`, `shout` — pick the tone that genuinely fits the moment (omit `tone` or use `normal` for neutral speech)." +
+		"\n- Caramel-2 delivery hints (inside `<voice>...</voice>` only — never in visible Markdown outside `<voice>`): write numbers out as words (for example \"twenty-four\" instead of \"24\"), and optionally use `<p:200>`, `<p:500>`, or `<p:900>` for short, medium, or long pauses."
+	caramelVoiceTailHint = " Caramel-2 voice: inside <voice>...</voice> only (never in visible Markdown outside <voice>), you may set <voice tone=\"...\"> (normal, thinking, happy, excited, serious, shout), write numbers out as words, and use <p:200>, <p:500>, or <p:900> pauses."
+)
+
+// isBotCaramelVoice reports whether a bot's effective TTS voice routes to the
+// Caramel-2 backend (excluding Phonon voices, ReadAloud/Verbose, Morse, and Chime).
+func (e *Engine) isBotCaramelVoice(bot model.Bot) bool {
+	style := voiceStyleFor(bot)
+	if style.Renderer != voicestyle.RendererTTS || style.ReadAloud {
+		return false
+	}
+	if strings.TrimSpace(e.deps.Cfg.CaramelBaseURL) == "" {
+		return false
+	}
+	effectiveVoice := e.ttsVoiceFor(bot)
+	if tone.IsToneVoice(effectiveVoice) {
+		return false
+	}
+	if strings.TrimSpace(e.deps.Cfg.TTSBaseURL) == "" {
+		return true
+	}
+	return tts.IsCaramelVoice(effectiveVoice)
+}
+
+// voiceSystemPromptSection returns the "Live Spoken Voice Cues" system prompt
+// section for bot, appending Caramel-2 dynamic emotion and delivery hints only
+// when the bot's effective voice routes to Caramel-2.
+func (e *Engine) voiceSystemPromptSection(bot model.Bot) string {
+	section := voiceStyleFor(bot).SystemPromptSection()
+	if section == "" {
+		return ""
+	}
+	if e.isBotCaramelVoice(bot) {
+		section += caramelVoiceSystemNote
+	}
+	return section
+}
+
 // injectVoiceReminder returns a shallow copy of chatMsgs with the live-voice
 // reminder appended to the last non-assistant message, so chatMsgs itself never
 // accumulates duplicate reminders across tool iterations.
-func (e *Engine) injectVoiceReminder(chatMsgs []model.ChatMessage, style voicestyle.Style, iter int, toolKickoffSpoken bool) []model.ChatMessage {
+func (e *Engine) injectVoiceReminder(chatMsgs []model.ChatMessage, bot model.Bot, style voicestyle.Style, iter int, toolKickoffSpoken bool) []model.ChatMessage {
 	reminder := style.TailReminder(iter, toolKickoffSpoken)
 	if len(chatMsgs) == 0 || reminder == "" {
 		return chatMsgs
+	}
+	if e.isBotCaramelVoice(bot) {
+		if strings.HasSuffix(reminder, "]") {
+			reminder = reminder[:len(reminder)-1] + caramelVoiceTailHint + "]"
+		} else {
+			reminder += caramelVoiceTailHint
+		}
 	}
 	out := make([]model.ChatMessage, len(chatMsgs))
 	copy(out, chatMsgs)
@@ -96,7 +146,8 @@ func (e *Engine) spawnFallbackTTSSummary(pod model.Pod, bot model.Bot, savedAsst
 
 // emitTTSSpeak persists a spoken statement to speech history (best-effort) and
 // publishes the corresponding tts_speak SSE event with the persisted row ID.
-func (e *Engine) emitTTSSpeak(ctx context.Context, pod model.Pod, bot model.Bot, text, voice, phase string, seq int64) {
+func (e *Engine) emitTTSSpeak(ctx context.Context, pod model.Pod, bot model.Bot, text, voice, cueTone, phase string, seq int64) {
+	cueTone = tts.NormalizeCaramelTone(cueTone)
 	now := time.Now().UTC()
 	var id int64
 	ts := now
@@ -106,6 +157,7 @@ func (e *Engine) emitTTSSpeak(ctx context.Context, pod model.Pod, bot model.Bot,
 			PodID:     pod.ID,
 			Text:      text,
 			Voice:     voice,
+			Tone:      cueTone,
 			Phase:     phase,
 			Seq:       seq,
 			CreatedAt: now,
@@ -127,6 +179,7 @@ func (e *Engine) emitTTSSpeak(ctx context.Context, pod model.Pod, bot model.Bot,
 			ID:    id,
 			Text:  text,
 			Voice: voice,
+			Tone:  cueTone,
 			Phase: phase,
 			Seq:   seq,
 			TS:    ts.Format(time.RFC3339),
@@ -161,7 +214,7 @@ func (e *Engine) emitFallbackTTSSummary(ctx context.Context, pod model.Pod, bot 
 	if e.isPodLocked(pod) || ctx.Err() != nil {
 		return
 	}
-	e.emitTTSSpeak(ctx, pod, bot, summary, e.ttsVoiceFor(bot), "fallback", savedAsst.Seq)
+	e.emitTTSSpeak(ctx, pod, bot, summary, e.ttsVoiceFor(bot), "", "fallback", savedAsst.Seq)
 }
 
 // summarizeForFallbackSpeech asks the LLM for a spoken summary of a long
@@ -198,19 +251,24 @@ func (e *Engine) summarizeForFallbackSpeech(ctx context.Context, pod model.Pod, 
 // <voice>...</voice> streaming parser & stripper.
 // ---------------------------------------------------------------------------
 
-// voiceTagStreamFilter strips inline <voice>...</voice> tags from a streamed
-// Markdown reply, forwarding the visible (tag-free) remainder to onVisible and
-// each cleaned spoken cue to onVoice immediately as its closing tag arrives.
-// It never emits a partial tag (zero flicker) and never strips tags inside
-// fenced code blocks or inline backtick spans.
+// voiceTagStreamFilter strips inline <voice>...</voice> and
+// <voice tone="...">...</voice> tags from a streamed Markdown reply, forwarding
+// the visible (tag-free) remainder to onVisible and each cleaned spoken cue
+// (plus normalized Caramel tone, or "") to onVoice immediately as its closing
+// tag arrives. It never emits a partial tag (zero flicker) and never strips
+// tags inside fenced code blocks or inline backtick spans.
 type voiceTagStreamFilter struct {
 	onVisible func(string)
-	onVoice   func(string)
+	onVoice   func(spoken, tone string)
 
-	inVoice    bool
-	voiceBuf   []byte
-	voiceRunes int
-	pendingTag []byte // partial opening "<voice>" (normal) or closing "</voice>" (inVoice)
+	inVoice            bool
+	voiceTone          string
+	voiceOpenTag       string
+	voiceAtLineStart   bool
+	voiceBuf           []byte
+	voiceRunes         int
+	pendingTag         []byte // partial opening "<voice...>" (normal) or closing "</voice>" (inVoice)
+	pendingAtLineStart bool
 
 	inFence     bool
 	fenceChar   byte
@@ -229,13 +287,13 @@ type voiceTagStreamFilter struct {
 	maxRunes     int
 }
 
-func newVoiceTagStreamFilter(onVisible, onVoice func(string)) *voiceTagStreamFilter {
+func newVoiceTagStreamFilter(onVisible func(string), onVoice func(spoken, tone string)) *voiceTagStreamFilter {
 	return &voiceTagStreamFilter{onVisible: onVisible, onVoice: onVoice, atLineStart: true, maxSentences: 2, maxRunes: 320}
 }
 
 // newStyledVoiceTagStreamFilter is newVoiceTagStreamFilter with the cue budget
 // of a voice style.
-func newStyledVoiceTagStreamFilter(style voicestyle.Style, onVisible, onVoice func(string)) *voiceTagStreamFilter {
+func newStyledVoiceTagStreamFilter(style voicestyle.Style, onVisible func(string), onVoice func(spoken, tone string)) *voiceTagStreamFilter {
 	f := newVoiceTagStreamFilter(onVisible, onVoice)
 	f.maxSentences = style.MaxSentences
 	if style.MaxRunes > 0 {
@@ -326,8 +384,21 @@ func (f *voiceTagStreamFilter) processVoice(b byte) {
 			return
 		}
 		// Broke the closing-tag prefix: the held bytes are literal voice content.
-		f.appendVoiceBuf(f.pendingTag)
+		// If b itself is '<', keep it as a fresh closing-tag candidate.
+		if b == '<' {
+			prefix := append([]byte(nil), f.pendingTag[:len(f.pendingTag)-1]...)
+			f.pendingTag = nil
+			f.appendVoiceBuf(prefix)
+			if f.inVoice {
+				f.pendingTag = []byte{'<'}
+			} else {
+				f.processByte('<')
+			}
+			return
+		}
+		held := f.pendingTag
 		f.pendingTag = nil
+		f.appendVoiceBuf(held)
 		return
 	}
 	if b == '<' {
@@ -337,7 +408,164 @@ func (f *voiceTagStreamFilter) processVoice(b byte) {
 	f.appendVoiceBuf([]byte{b})
 }
 
-// processNormal handles fences, inline backticks, and the opening <voice> tag.
+// maxVoiceOpenTagInnerBytes caps buffering between "<voice" and ">" so an
+// unclosed or malformed "<voice ..." in prose is flushed literally rather than
+// swallowing arbitrarily long text.
+const maxVoiceOpenTagInnerBytes = 64
+const maxVoiceOpenTagBytes = len("<voice") + maxVoiceOpenTagInnerBytes + len(">")
+
+type voiceOpenTagMatch int
+
+const (
+	voiceOpenTagInvalid voiceOpenTagMatch = iota
+	voiceOpenTagIncomplete
+	voiceOpenTagComplete
+)
+
+func isHorizSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t'
+}
+
+func isUnquotedToneByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+// matchVoiceOpenTagPrefix incrementally validates buf as a prefix or complete
+// opening <voice> / <voice tone="..."> tag (single-quoted, double-quoted, or
+// unquoted; case-insensitive tag and attribute name; optional spaces). Any
+// newline, invalid attribute, or length above maxVoiceOpenTagBytes is rejected
+// immediately as voiceOpenTagInvalid so prose is flushed literally.
+func matchVoiceOpenTagPrefix(buf []byte) (voiceOpenTagMatch, string) {
+	if len(buf) == 0 || len(buf) > maxVoiceOpenTagBytes {
+		return voiceOpenTagInvalid, ""
+	}
+	for _, c := range buf {
+		if c == '\n' || c == '\r' {
+			return voiceOpenTagInvalid, ""
+		}
+	}
+	const prefix = "<voice"
+	if len(buf) <= len(prefix) {
+		if strings.EqualFold(string(buf), prefix[:len(buf)]) {
+			return voiceOpenTagIncomplete, ""
+		}
+		return voiceOpenTagInvalid, ""
+	}
+	if !strings.EqualFold(string(buf[:len(prefix)]), prefix) {
+		return voiceOpenTagInvalid, ""
+	}
+	if buf[len(prefix)] == '>' {
+		if len(buf) == len(prefix)+1 {
+			return voiceOpenTagComplete, ""
+		}
+		return voiceOpenTagInvalid, ""
+	}
+	if !isHorizSpaceByte(buf[len(prefix)]) {
+		return voiceOpenTagInvalid, ""
+	}
+
+	i := len(prefix)
+	for i < len(buf) && isHorizSpaceByte(buf[i]) {
+		i++
+	}
+	if i == len(buf) {
+		return voiceOpenTagIncomplete, ""
+	}
+	if buf[i] == '>' {
+		if i == len(buf)-1 {
+			return voiceOpenTagComplete, ""
+		}
+		return voiceOpenTagInvalid, ""
+	}
+
+	const attr = "tone"
+	rem := buf[i:]
+	if len(rem) < len(attr) {
+		if strings.EqualFold(string(rem), attr[:len(rem)]) {
+			return voiceOpenTagIncomplete, ""
+		}
+		return voiceOpenTagInvalid, ""
+	}
+	if !strings.EqualFold(string(rem[:len(attr)]), attr) {
+		return voiceOpenTagInvalid, ""
+	}
+	i += len(attr)
+
+	for i < len(buf) && isHorizSpaceByte(buf[i]) {
+		i++
+	}
+	if i == len(buf) {
+		return voiceOpenTagIncomplete, ""
+	}
+	if buf[i] != '=' {
+		return voiceOpenTagInvalid, ""
+	}
+	i++
+
+	for i < len(buf) && isHorizSpaceByte(buf[i]) {
+		i++
+	}
+	if i == len(buf) {
+		return voiceOpenTagIncomplete, ""
+	}
+
+	var rawTone string
+	if buf[i] == '"' || buf[i] == '\'' {
+		quote := buf[i]
+		i++
+		valStart := i
+		for i < len(buf) && buf[i] != quote {
+			if buf[i] == '<' || buf[i] == '>' {
+				return voiceOpenTagInvalid, ""
+			}
+			i++
+		}
+		if i == len(buf) {
+			return voiceOpenTagIncomplete, ""
+		}
+		rawTone = string(buf[valStart:i])
+		i++ // consume closing quote
+	} else {
+		valStart := i
+		for i < len(buf) && isUnquotedToneByte(buf[i]) {
+			i++
+		}
+		if i == valStart {
+			return voiceOpenTagInvalid, ""
+		}
+		rawTone = string(buf[valStart:i])
+		if i == len(buf) {
+			return voiceOpenTagIncomplete, ""
+		}
+	}
+
+	for i < len(buf) && isHorizSpaceByte(buf[i]) {
+		i++
+	}
+	if i == len(buf) {
+		return voiceOpenTagIncomplete, ""
+	}
+	if buf[i] == '>' && i == len(buf)-1 {
+		return voiceOpenTagComplete, tts.NormalizeCaramelTone(rawTone)
+	}
+	return voiceOpenTagInvalid, ""
+}
+
+func (f *voiceTagStreamFilter) flushInvalidPendingOpenTag() {
+	if len(f.pendingTag) == 0 {
+		return
+	}
+	rest := append([]byte(nil), f.pendingTag[1:]...)
+	f.pendingTag = nil
+	f.pendingAtLineStart = false
+	f.emitVisibleByte('<')
+	f.atLineStart = false
+	for _, c := range rest {
+		f.processByte(c)
+	}
+}
+
+// processNormal handles fences, inline backticks, and the opening <voice ...> tag.
 func (f *voiceTagStreamFilter) processNormal(b byte) {
 	if f.atLineStart && (b == '`' || b == '~') {
 		f.fenceRun = append(f.fenceRun, b)
@@ -361,20 +589,27 @@ func (f *voiceTagStreamFilter) processNormal(b byte) {
 	}
 	if len(f.pendingTag) > 0 {
 		f.pendingTag = append(f.pendingTag, b)
-		if strings.HasPrefix("<voice>", strings.ToLower(string(f.pendingTag))) {
+		switch status, parsedTone := matchVoiceOpenTagPrefix(f.pendingTag); status {
+		case voiceOpenTagIncomplete:
 			f.atLineStart = false
-			if len(f.pendingTag) == len("<voice>") {
-				f.inVoice = true
-				f.pendingTag = nil
-			}
+			return
+		case voiceOpenTagComplete:
+			f.atLineStart = false
+			f.inVoice = true
+			f.voiceTone = parsedTone
+			f.voiceOpenTag = string(f.pendingTag)
+			f.voiceAtLineStart = f.pendingAtLineStart
+			f.pendingAtLineStart = false
+			f.pendingTag = nil
+			return
+		default:
+			f.flushInvalidPendingOpenTag()
 			return
 		}
-		f.emitVisible(string(f.pendingTag))
-		f.pendingTag = nil
-		return
 	}
 	if b == '<' {
 		f.pendingTag = []byte{'<'}
+		f.pendingAtLineStart = f.atLineStart
 		f.atLineStart = false
 		return
 	}
@@ -387,6 +622,9 @@ func (f *voiceTagStreamFilter) processNormal(b byte) {
 	if b == '\n' {
 		f.emitVisibleByte(b)
 		f.atLineStart = true
+		return
+	}
+	if f.trimLeadingBreak && isSpaceByte(b) {
 		return
 	}
 	f.emitVisibleByte(b)
@@ -416,28 +654,42 @@ func (f *voiceTagStreamFilter) appendVoiceBuf(b []byte) {
 	f.voiceBuf = append(f.voiceBuf, b...)
 	if f.voiceRunes > f.overflowRunes() {
 		// Malformed unclosed tag: never swallow content.
-		f.emitVisible("<voice>")
+		openTag := f.voiceOpenTag
+		if openTag == "" {
+			openTag = "<voice>"
+		}
+		f.emitVisible(openTag)
 		f.emitVisible(string(f.voiceBuf))
 		f.voiceBuf = f.voiceBuf[:0]
 		f.voiceRunes = 0
 		f.inVoice = false
+		f.voiceTone = ""
+		f.voiceOpenTag = ""
+		f.voiceAtLineStart = false
 		f.pendingTag = nil
 	}
 }
 
 func (f *voiceTagStreamFilter) closeVoice() {
 	spoken := cleanVoiceTagTextLimits(string(f.voiceBuf), f.maxSentences, f.maxRunes)
+	cueTone := f.voiceTone
+	wasAtLineStart := f.voiceAtLineStart
 	f.voiceBuf = f.voiceBuf[:0]
 	f.voiceRunes = 0
 	f.inVoice = false
+	f.voiceTone = ""
+	f.voiceOpenTag = ""
+	f.voiceAtLineStart = false
 	f.pendingTag = nil
 	if !f.visibleNonWSEmitted {
 		f.trimLeadingBreak = true
+		f.atLineStart = true
 	} else {
 		f.trimOneNewline = true
+		f.atLineStart = wasAtLineStart
 	}
 	if spoken != "" {
-		f.onVoice(spoken)
+		f.onVoice(spoken, cueTone)
 	}
 }
 
@@ -447,23 +699,33 @@ func (f *voiceTagStreamFilter) closeVoice() {
 func (f *voiceTagStreamFilter) Flush() {
 	if f.inVoice {
 		if len(f.pendingTag) > 0 {
-			f.appendVoiceBuf(f.pendingTag)
+			held := f.pendingTag
 			f.pendingTag = nil
+			f.appendVoiceBuf(held)
 		}
-		content := string(f.voiceBuf)
-		f.voiceBuf = f.voiceBuf[:0]
-		f.voiceRunes = 0
-		f.inVoice = false
-		if isShortVoiceCue(content, f.maxRunes) {
-			if spoken := cleanVoiceTagTextLimits(content, f.maxSentences, f.maxRunes); spoken != "" {
-				f.onVoice(spoken)
+		if f.inVoice {
+			content := string(f.voiceBuf)
+			cueTone := f.voiceTone
+			openTag := f.voiceOpenTag
+			if openTag == "" {
+				openTag = "<voice>"
 			}
-		} else {
-			f.emitVisible("<voice>" + content)
+			f.voiceBuf = f.voiceBuf[:0]
+			f.voiceRunes = 0
+			f.inVoice = false
+			f.voiceTone = ""
+			f.voiceOpenTag = ""
+			f.voiceAtLineStart = false
+			if isShortVoiceCue(content, f.maxRunes) {
+				if spoken := cleanVoiceTagTextLimits(content, f.maxSentences, f.maxRunes); spoken != "" {
+					f.onVoice(spoken, cueTone)
+				}
+			} else {
+				f.emitVisible(openTag + content)
+			}
 		}
 	} else if len(f.pendingTag) > 0 {
-		f.emitVisible(string(f.pendingTag))
-		f.pendingTag = nil
+		f.flushInvalidPendingOpenTag()
 	}
 	f.flushVisible()
 }
@@ -532,6 +794,7 @@ var (
 	reFilePath         = regexp.MustCompile(`(?:^|[\s("'` + "`" + `])(?:\.{1,2}/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*|/[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)+)`)
 	reNumberedItem     = regexp.MustCompile(`^\d+[.)]\s`)
 	reWS               = regexp.MustCompile(`\s+`)
+	reCaramelPauseTag  = regexp.MustCompile(`(?i)<p:(\d+)>`)
 )
 
 // cleanVoiceTagText turns inner <voice> content into clean spoken text: it
@@ -562,6 +825,15 @@ func cleanVoiceTagTextLimits(s string, maxSentences, maxRunes int) string {
 	s = reLink.ReplaceAllString(s, "$1")
 	s = reURL.ReplaceAllString(s, " ")
 	s = reFilePath.ReplaceAllString(s, " ")
+	var pauseDurations []string
+	if strings.Contains(s, "<") && reCaramelPauseTag.MatchString(s) {
+		s = strings.ReplaceAll(s, "\x00", "")
+		s = reCaramelPauseTag.ReplaceAllStringFunc(s, func(m string) string {
+			idx := len(pauseDurations)
+			pauseDurations = append(pauseDurations, m[3:len(m)-1])
+			return "\x00PAUSE" + strconv.Itoa(idx) + "\x00"
+		})
+	}
 	s = strings.NewReplacer(
 		"**", "",
 		"__", "",
@@ -576,12 +848,18 @@ func cleanVoiceTagTextLimits(s string, maxSentences, maxRunes int) string {
 		"]", " ",
 	).Replace(s)
 	s = reWS.ReplaceAllString(s, " ")
+	for i, dur := range pauseDurations {
+		s = strings.ReplaceAll(s, "\x00PAUSE"+strconv.Itoa(i)+"\x00", "<p:"+dur+">")
+	}
 	s = strings.TrimSpace(s)
 	if maxSentences > 0 {
 		s = capToSentences(s, maxSentences)
 	}
 	if runes := []rune(s); len(runes) > maxRunes {
-		s = strings.TrimSpace(string(runes[:maxRunes]))
+		s = tts.StripTrailingPartialPauseMarker(string(runes[:maxRunes]))
+	}
+	if strings.TrimSpace(tts.StripPauseMarkers(s)) == "" {
+		return ""
 	}
 	return s
 }
@@ -614,7 +892,7 @@ func capToSentences(s string, max int) string {
 		r := runes[i]
 		term := r == '!' || r == '?'
 		if r == '.' {
-			term = i+1 >= len(runes) || runes[i+1] == ' ' || runes[i+1] == '\n' || runes[i+1] == '\t'
+			term = i+1 >= len(runes) || runes[i+1] == ' ' || runes[i+1] == '\n' || runes[i+1] == '\t' || runes[i+1] == '<'
 		}
 		if term {
 			count++
@@ -751,6 +1029,7 @@ func contentWordSet(words []string) map[string]struct{} {
 }
 
 func tokenizeWords(s string) []string {
+	s = tts.StripPauseMarkers(s)
 	var words []string
 	var cur []rune
 	flush := func() {

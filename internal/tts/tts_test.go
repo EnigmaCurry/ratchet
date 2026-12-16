@@ -314,3 +314,43 @@ func TestSSHEndpointRewrite(t *testing.T) {
 		t.Fatal("expected a custom ssh transport")
 	}
 }
+
+func TestPhononStripsPauseMarkersAndIgnoresTone(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("phonon-pcm"))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "", "Harper", srv.Client())
+	var dst flushBuffer
+	err := c.StreamSpeech(context.Background(), model.SpeechRequest{
+		Text:  "<p:200> Hmm, <p:500> let me check<p:900>, twenty-four items.<P:500>Done! <p:200>",
+		Voice: "Harper",
+		Tone:  "happy",
+	}, &dst)
+	if err != nil {
+		t.Fatalf("StreamSpeech: %v", err)
+	}
+	want := "Hmm, let me check, twenty-four items. Done!"
+	if gotBody["input"] != want {
+		t.Fatalf("Phonon input = %q, want %q", gotBody["input"], want)
+	}
+	if _, hasTone := gotBody["tone"]; hasTone {
+		t.Fatalf("Phonon payload must not include tone: %#v", gotBody)
+	}
+
+	// Pronunciations must not corrupt <p:500> even if a rule targets "p".
+	rules := []model.TTSPronunciationRule{
+		{Term: "p", Spoken: "pee"},
+		{Term: "doctl", Spoken: "Doe cuttle"},
+	}
+	applied := ApplyPronunciations("Run doctl <p:500> with flag p.", rules)
+	if applied != "Run Doe cuttle <p:500> with flag pee." {
+		t.Fatalf("ApplyPronunciations corrupted pause tag: %q", applied)
+	}
+}

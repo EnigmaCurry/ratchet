@@ -4364,8 +4364,57 @@ func TestTTSVoicesAndSpeak(t *testing.T) {
 	if rec.Body.String() != "PCM-BYTES" {
 		t.Fatalf("speak body = %q", rec.Body.String())
 	}
-	if ft.lastReq.Voice != "Zoey" || ft.lastReq.Text != "hello there" {
+	if ft.lastReq.Voice != "Zoey" || ft.lastReq.Text != "hello there" || ft.lastReq.Tone != "" {
 		t.Fatalf("unexpected speak request: %+v", ft.lastReq)
+	}
+
+	// Validated tone (case-insensitive) is normalized and forwarded to Synthesizer.
+	req = httptest.NewRequest(http.MethodPost, "/api/tts/speak", strings.NewReader(`{"text":"great news <p:500> everyone","voice":"caramel-2-female","tone":" HAPPY "}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/tts/speak with tone expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ft.lastReq.Tone != "happy" || ft.lastReq.Voice != "caramel-2-female" || ft.lastReq.Text != "great news <p:500> everyone" {
+		t.Fatalf("expected normalized tone='happy' and intact pause hint, got %+v", ft.lastReq)
+	}
+
+	// Unknown tone is cleared to "" before invoking Synthesizer.
+	req = httptest.NewRequest(http.MethodPost, "/api/tts/speak", strings.NewReader(`{"text":"still works","voice":"caramel-2-female","tone":"sarcastic"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/tts/speak with unknown tone expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ft.lastReq.Tone != "" {
+		t.Fatalf("expected unknown tone to clear to empty string, got %q", ft.lastReq.Tone)
+	}
+
+	// Pause-only text (e.g. "<p:500>") is rejected with 400 Bad Request rather than synthesized.
+	req = httptest.NewRequest(http.MethodPost, "/api/tts/speak", strings.NewReader(`{"text":"  <p:200> <p:500> ","voice":"caramel-2-female","tone":"thinking"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("pause-only /api/tts/speak expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 1000-rune cap slicing right after '<' (index 999) or mid-'<p:500>' strips the partial fragment cleanly.
+	for pad := 0; pad <= 5; pad++ {
+		prefix := strings.Repeat("w", 999-pad)
+		bodyJSON := fmt.Sprintf(`{"text":%q,"voice":"caramel-2-female","skip_pronunciations":true}`, prefix+" <p:500> extra")
+		req = httptest.NewRequest(http.MethodPost, "/api/tts/speak", strings.NewReader(bodyJSON))
+		authHdr(req)
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("pad=%d truncated /api/tts/speak got %d: %s", pad, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(ft.lastReq.Text, "<") || ft.lastReq.Text != prefix {
+			t.Fatalf("pad=%d truncated /api/tts/speak left broken pause fragment: %q", pad, ft.lastReq.Text)
+		}
 	}
 }
 
@@ -6925,11 +6974,15 @@ func TestListBotSpeech(t *testing.T) {
 		t.Fatalf("empty speech response = %+v", empty)
 	}
 
-	// Append events 1..5.
+	// Append events 1..5 (event-2 carries a Caramel emotion tone).
 	var ids []int64
 	for i := 1; i <= 5; i++ {
+		toneVal := ""
+		if i == 2 {
+			toneVal = "happy"
+		}
 		ev, err := st.AppendSpeechEvent(ctx, model.SpeechEvent{
-			BotID: bot.ID, PodID: pod.ID, Text: fmt.Sprintf("event-%d", i), Voice: "Harper", Phase: "opening", Seq: int64(i),
+			BotID: bot.ID, PodID: pod.ID, Text: fmt.Sprintf("event-%d", i), Voice: "Harper", Tone: toneVal, Phase: "opening", Seq: int64(i),
 		})
 		if err != nil {
 			t.Fatalf("AppendSpeechEvent %d: %v", i, err)
@@ -6937,7 +6990,7 @@ func TestListBotSpeech(t *testing.T) {
 		ids = append(ids, ev.ID)
 	}
 
-	// Full listing is chronological (oldest -> newest) and has_more=false.
+	// Full listing is chronological (oldest -> newest), preserves tone, and has_more=false.
 	rec = get("/api/bots/" + bot.ID + "/speech")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET speech = %d: %s", rec.Code, rec.Body.String())
@@ -6945,6 +6998,9 @@ func TestListBotSpeech(t *testing.T) {
 	full := decode(rec)
 	if full.HasMore || len(full.Events) != 5 {
 		t.Fatalf("full speech = %+v", full)
+	}
+	if full.Events[1].Tone != "happy" || full.Events[0].Tone != "" {
+		t.Fatalf("expected speech history to return tone='happy' on event-2, got %+v", full.Events)
 	}
 	for i, ev := range full.Events {
 		if ev.Text != fmt.Sprintf("event-%d", i+1) {

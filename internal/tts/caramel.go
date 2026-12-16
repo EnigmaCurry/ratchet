@@ -132,6 +132,16 @@ func normalizeCaramelRootURL(raw string) string {
 	return u
 }
 
+// NormalizeCaramelTone validates and lowercases raw against Caramel-2's
+// supported emotions ("normal", "thinking", "happy", "excited", "serious",
+// "shout"), returning "" when raw is empty or unrecognized.
+func NormalizeCaramelTone(raw string) string {
+	if t, ok := parseCaramelToneStrict(raw); ok {
+		return t
+	}
+	return ""
+}
+
 func parseCaramelToneStrict(raw string) (string, bool) {
 	switch t := strings.ToLower(strings.TrimSpace(raw)); t {
 	case "normal", "thinking", "happy", "excited", "serious", "shout":
@@ -190,15 +200,10 @@ func (c *CaramelClient) SampleRateForVoice(_ string) int {
 	return CaramelSampleRate
 }
 
-// OwnsVoice reports whether voice belongs to Caramel-2 by prefix ("caramel-",
-// "caramel_", "caramel:") or by bare Caramel voice alias ("female", "male").
-// Because custom voices discovered from GET /v1/voices are normalized with a
-// "caramel:" prefix, routing is deterministic on cold boot before ListVoices
-// has ever run and can never hijack a colliding Phonon voice (e.g. "Harper").
-func (c *CaramelClient) OwnsVoice(voice string) bool {
-	if c == nil {
-		return false
-	}
+// IsCaramelVoice reports whether voice belongs to Caramel-2 by prefix
+// ("caramel-", "caramel_", "caramel:") or by bare Caramel voice alias
+// ("female", "male").
+func IsCaramelVoice(voice string) bool {
 	v := strings.TrimSpace(voice)
 	if v == "" || strings.EqualFold(v, "default") {
 		return false
@@ -208,6 +213,18 @@ func (c *CaramelClient) OwnsVoice(voice string) bool {
 		return true
 	}
 	return strings.HasPrefix(low, "caramel-") || strings.HasPrefix(low, "caramel_") || strings.HasPrefix(low, "caramel:")
+}
+
+// OwnsVoice reports whether voice belongs to Caramel-2 by prefix ("caramel-",
+// "caramel_", "caramel:") or by bare Caramel voice alias ("female", "male").
+// Because custom voices discovered from GET /v1/voices are normalized with a
+// "caramel:" prefix, routing is deterministic on cold boot before ListVoices
+// has ever run and can never hijack a colliding Phonon voice (e.g. "Harper").
+func (c *CaramelClient) OwnsVoice(voice string) bool {
+	if c == nil {
+		return false
+	}
+	return IsCaramelVoice(voice)
 }
 
 // Health checks GET /health without sending an Authorization header.
@@ -594,7 +611,16 @@ func isRetryableCaramelStatus(code int) bool {
 }
 
 // truncateCaramelText trims text and caps it to <= 20,000 runes (Caramel-2's
-// input limit), breaking cleanly at the nearest sentence boundary.
+// input limit), breaking cleanly at the nearest sentence boundary and stripping
+// any mid-tag partial pause fragment. Returns "" if only pause markers remain.
 func truncateCaramelText(text string) string {
-	return truncateTextAtSentence(text, 20000)
+	raw := strings.TrimSpace(text)
+	out := truncateTextAtSentence(raw, 20000)
+	if len([]rune(raw)) > 20000 {
+		out = StripTrailingPartialPauseMarker(out)
+	}
+	if strings.TrimSpace(StripPauseMarkers(out)) == "" {
+		return ""
+	}
+	return out
 }

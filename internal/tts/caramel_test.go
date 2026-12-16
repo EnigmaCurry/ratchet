@@ -882,3 +882,69 @@ func TestCaramelSSHURLNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestCaramelPerRequestToneOverrideAndPausePreservation(t *testing.T) {
+	for _, valid := range []string{"normal", "thinking", "happy", "excited", "serious", "shout"} {
+		if got := NormalizeCaramelTone("  " + strings.ToUpper(valid) + " "); got != valid {
+			t.Fatalf("NormalizeCaramelTone(%q) = %q, want %q", valid, got, valid)
+		}
+	}
+	for _, invalid := range []string{"", "   ", "sarcastic", "angry", "whisper"} {
+		if got := NormalizeCaramelTone(invalid); got != "" {
+			t.Fatalf("NormalizeCaramelTone(%q) = %q, want empty", invalid, got)
+		}
+	}
+	for _, cv := range []string{"caramel-2-female", "caramel-2-male", "caramel_custom", "caramel:narrator", "female", "male", " CARAMEL-2-FEMALE "} {
+		if !IsCaramelVoice(cv) {
+			t.Fatalf("expected IsCaramelVoice(%q) = true", cv)
+		}
+	}
+	for _, pv := range []string{"", "default", "DEFAULT", "Harper", "Miles", "morse", "chime"} {
+		if IsCaramelVoice(pv) {
+			t.Fatalf("expected IsCaramelVoice(%q) = false", pv)
+		}
+	}
+
+	var gotPayload caramelSpeechPayload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotPayload); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("pcm48"))
+	}))
+	defer srv.Close()
+
+	// Configured default tone is "serious"; per-request Tone overrides it (including "normal"),
+	// while blank/unknown Tone falls back to "serious", and <p:...> pauses stay intact.
+	c := NewCaramelClient(CaramelOptions{BaseURL: srv.URL, Tone: "serious"}, srv.Client())
+	mc := NewMultiClient(nil, c, "caramel-2-female")
+
+	cases := []struct {
+		reqTone  string
+		text     string
+		wantTone string
+	}{
+		{"happy", "Great news! <p:500> Twenty-four passed.", "happy"},
+		{"NORMAL", "Back to neutral <p:200> speech.", "normal"},
+		{"shout", "Heads up! <p:900> Stop now.", "shout"},
+		{"", "Uses configured default.", "serious"},
+		{"unknown-emotion", "Unknown falls back to configured default.", "serious"},
+	}
+	for _, tc := range cases {
+		var dst flushBuffer
+		if err := mc.StreamSpeech(context.Background(), model.SpeechRequest{
+			Text:  tc.text,
+			Voice: "caramel-2-female",
+			Tone:  tc.reqTone,
+		}, &dst); err != nil {
+			t.Fatalf("StreamSpeech(tone=%q): %v", tc.reqTone, err)
+		}
+		if gotPayload.Tone != tc.wantTone {
+			t.Fatalf("StreamSpeech(tone=%q) sent tone=%q, want %q", tc.reqTone, gotPayload.Tone, tc.wantTone)
+		}
+		if gotPayload.Input != tc.text {
+			t.Fatalf("Caramel input altered pause hints: got %q, want %q", gotPayload.Input, tc.text)
+		}
+	}
+}

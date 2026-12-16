@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -233,6 +234,30 @@ func normalizeVoices(in []string) []string {
 	return out
 }
 
+var (
+	rePauseBeforePunct     = regexp.MustCompile(`(?i)(?:\s*<p:\d+>)+[ \t]*([,.;:!?])`)
+	rePauseMarker          = regexp.MustCompile(`(?i)\s*(?:<p:\d+>\s*)+`)
+	reTrailingPartialPause = regexp.MustCompile(`(?i)<(?:p(?::\d*)?)?$`)
+)
+
+// StripPauseMarkers removes Caramel-2 inline pause hints (such as <p:200>,
+// <p:500>, <p:900>) and collapses resulting whitespace so non-Caramel backends
+// (such as Gradium Phonon) never read pause markers aloud.
+func StripPauseMarkers(text string) string {
+	if !strings.Contains(text, "<") {
+		return text
+	}
+	s := rePauseBeforePunct.ReplaceAllString(text, "$1")
+	s = rePauseMarker.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
+}
+
+// StripTrailingPartialPauseMarker trims a cut trailing "<", "<p", "<p:", or
+// "<p:<digits>" fragment produced when a rune cap slices mid-pause-marker.
+func StripTrailingPartialPauseMarker(text string) string {
+	return strings.TrimSpace(reTrailingPartialPause.ReplaceAllString(text, ""))
+}
+
 // StreamSpeech synthesizes req.Text into dst as raw audio, flushing after each
 // chunk so streaming clients receive audio live.
 func (c *Client) StreamSpeech(ctx context.Context, req model.SpeechRequest, dst io.Writer) error {
@@ -243,7 +268,7 @@ func (c *Client) StreamSpeech(ctx context.Context, req model.SpeechRequest, dst 
 		return c.sshErr
 	}
 
-	text := truncateSpeechText(req.Text)
+	text := truncateSpeechText(StripPauseMarkers(req.Text))
 	if text == "" {
 		return fmt.Errorf("tts: empty text")
 	}

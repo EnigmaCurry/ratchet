@@ -4405,7 +4405,7 @@ function syncAvatarTVMeta() {
   let captionLive = false;
   if (sp && !isPreview) {
     captionLive = true;
-    captionText = String(ttsPlayer.currentSummary || sp.summary || sp.text || "").trim();
+    captionText = String(ttsPlayer.currentSummary || sp.summary || stripSpeechPauseTags(sp.text) || "").trim();
   } else if (!isPreview && botId) {
     captionLive = false;
     const interrupted = state.lastInterruptedCaptionByBot.get(botId);
@@ -4414,7 +4414,7 @@ function syncAvatarTVMeta() {
     } else {
       const bucket = state.speechHistory.get(botId);
       const latest = bucket && bucket.events.length ? bucket.events[bucket.events.length - 1] : null;
-      captionText = latest ? String(latest.text || "") : "";
+      captionText = latest ? stripSpeechPauseTags(latest.text) : "";
       if (!bucket || !bucket.loaded) ensureSpeechHistoryLoaded(botId);
     }
   }
@@ -5211,11 +5211,26 @@ function buildSpeechTimeline(text) {
   return { words, totalWeight };
 }
 
+const VALID_SPEECH_TONES = new Set(["normal", "thinking", "happy", "excited", "serious", "shout"]);
+
+function normalizeSpeechTone(raw) {
+  const t = String(raw || "").trim().toLowerCase();
+  return VALID_SPEECH_TONES.has(t) ? t : "";
+}
+
+function stripSpeechPauseTags(text) {
+  return String(text || "")
+    .replace(/(?:\s*<p:\d+>)+[ \t]*([,.;:!?])/gi, "$1")
+    .replace(/\s*(?:<p:\d+>\s*)+/gi, " ")
+    .trim();
+}
+
 function createSpeechTimeline(text, utteranceId) {
-  const built = buildSpeechTimeline(text);
+  const cleanText = stripSpeechPauseTags(text);
+  const built = buildSpeechTimeline(cleanText);
   return {
     utteranceId,
-    utteranceKey: utteranceId + "\0" + text,
+    utteranceKey: utteranceId + "\0" + cleanText,
     words: built.words,
     wordTexts: built.words.map((w) => w.text),
     totalWeight: built.totalWeight,
@@ -5526,6 +5541,8 @@ async function playTtsItem(item) {
   try {
     if (item.kind === "preview" || item.kind === "direct" || item.kind === "audition") {
       const speakPayload = { text: item.text, voice: item.voice || undefined };
+      const tone = String(item.tone || "").trim();
+      if (tone) speakPayload.tone = tone;
       if (item.skipPronunciations) speakPayload.skip_pronunciations = true;
       resp = await fetch("/api/tts/speak", {
         method: "POST",
@@ -5618,7 +5635,7 @@ async function ttsPump() {
       ttsPlayer.current = item;
       ttsPlayer.speaking = true;
       ttsPlayer.currentLabel = item.botName || item.label || "";
-      ttsPlayer.currentSummary = item.summary || item.text || "";
+      ttsPlayer.currentSummary = item.summary !== undefined ? item.summary : stripSpeechPauseTags(item.text);
       ttsPlayer.speakingSince = Date.now();
       ttsPlayer.analyserSeenSignal = 0;
       ttsPlayer.utteranceId = (ttsPlayer.utteranceId || 0) + 1;
@@ -5718,8 +5735,10 @@ function enqueueTtsCue(bot, payload) {
   if (sseRestoring || state.syncingOnResume || state.sse !== "open") return;
   if (document.hidden && (!ttsPlayer.ctx || ttsPlayer.ctx.state !== "running")) return;
   const text = String(payload.text || "").trim();
-  if (!text) return;
+  const displaySummary = stripSpeechPauseTags(text);
+  if (!text || !displaySummary) return;
   const voiceName = String(payload.voice || bot.tts_voice || "").trim();
+  const toneName = String(payload.tone || "").trim();
   // Read-aloud chunks (verbose style) are keyed by their speech-event ID: the
   // same sentence may legitimately be spoken again later in a long reply.
   const dedupeKey =
@@ -5743,8 +5762,9 @@ function enqueueTtsCue(bot, payload) {
     seq: payload.seq || 0,
     phase: payload.phase || "",
     voice: voiceName === "default" ? "" : voiceName,
+    tone: toneName,
     text,
-    summary: text,
+    summary: displaySummary,
     enqueuedAt: now,
     eventTs,
     headId: normalizeAvatarHead(bot.avatar_head),
@@ -5784,6 +5804,7 @@ function normalizeSpeechEntry(ev) {
     pod_id: ev.pod_id || "",
     text: String(ev.text ?? ""),
     voice: String(ev.voice ?? ""),
+    tone: String(ev.tone ?? "").trim(),
     phase: String(ev.phase ?? ""),
     seq: Number(ev.seq) || 0,
     created_at: ev.created_at || new Date().toISOString(),
@@ -5850,7 +5871,7 @@ function mergeSpeechEvents(botId, incomingEvents) {
 function recordLiveSpeechEvent(bot, payload) {
   if (!bot || !payload) return;
   const text = String(payload.text || "").trim();
-  if (!text) return;
+  if (!text || !stripSpeechPauseTags(text)) return;
   // A fresh live statement supersedes any earlier interrupted caption.
   state.lastInterruptedCaptionByBot.delete(bot.id);
   const entry = {
@@ -5859,6 +5880,7 @@ function recordLiveSpeechEvent(bot, payload) {
     pod_id: bot.pod_id,
     text,
     voice: String(payload.voice || bot.tts_voice || ""),
+    tone: String(payload.tone || "").trim(),
     phase: String(payload.phase || ""),
     seq: Number(payload.seq) || 0,
     created_at: payload.ts || new Date().toISOString(),
@@ -5943,14 +5965,17 @@ function renderSpeechLogRowHTML(botId, ev) {
   const fullTime = fmtFullWhen(ev.created_at);
   const shortTime = fmtShortWhen(ev.created_at);
   const voice = String(ev.voice || "");
+  const tone = normalizeSpeechTone(ev.tone);
+  const toneBadge = tone && tone !== "normal" ? tone : "";
+  const displayText = stripSpeechPauseTags(ev.text);
   return `
     <button type="button" class="speech-log-row ${isPlaying ? "is-playing" : ""}" data-action="audition-speech" data-bot-id="${escAttr(botId)}" data-speech-key="${escAttr(key)}" title="${escAttr(fullTime)}">
       <span class="speech-log-play" aria-hidden="true">${isPlaying ? "■" : "▶"}</span>
       <span class="speech-log-meta">
         <span class="speech-log-time" title="${escAttr(fullTime)}">${esc(shortTime)}</span>
-        ${voice ? `<span class="speech-log-voice">${esc(voice)}</span>` : ""}
+        ${voice || toneBadge ? `<span class="speech-log-tags">${voice ? `<span class="speech-log-voice">${esc(voice)}</span>` : ""}${toneBadge ? `<span class="speech-log-tone">${esc(toneBadge)}</span>` : ""}</span>` : ""}
       </span>
-      <span class="speech-log-text">${esc(ev.text)}</span>
+      <span class="speech-log-text">${esc(displayText)}</span>
     </button>`;
 }
 
@@ -6106,6 +6131,9 @@ function auditionSpeechEntry(bot, entry, speechKey) {
       : bot.tts_voice && bot.tts_voice !== "default"
         ? bot.tts_voice
         : "";
+  const tone = String(entry.tone || "").trim();
+  const displaySummary = stripSpeechPauseTags(entry.text);
+  if (!displaySummary) return;
   const item = {
     kind: "audition",
     speechKey,
@@ -6116,8 +6144,9 @@ function auditionSpeechEntry(bot, entry, speechKey) {
     seq: entry.seq || 0,
     phase: entry.phase || "",
     voice,
+    tone,
     text: entry.text,
-    summary: entry.text,
+    summary: displaySummary,
     headId: normalizeAvatarHead(bot.avatar_head),
     avatarConfig: bot.avatar_config || "",
   };
@@ -9441,6 +9470,7 @@ function sendTwaNativeTts(item) {
         type: "tts-speak",
         text: item.text,
         voice: item.voice || "",
+        tone: item.tone || "",
         botId: item.botId || "",
         botName: item.botName || item.label || "",
       }),
@@ -9467,7 +9497,7 @@ function handleTwaNativeTtsState(msg) {
   if (speaking) {
     const bot = botId ? findBot(botId) : null;
     const cached = (botId && twaNativeMetaByBot.get(botId)) || twaNativeLastMeta;
-    const summaryText = text || (cached && cached.summary) || (cached && cached.text) || "";
+    const summaryText = stripSpeechPauseTags(text) || (cached && cached.summary) || stripSpeechPauseTags(cached && cached.text) || "";
     const item = {
       kind: (cached && cached.kind) || "direct",
       speechKey: (cached && cached.speechKey) || "",
@@ -29505,7 +29535,7 @@ function handleTtsSpeakEvent(ev) {
   const payload = ev.payload || {};
   // Record every unlocked tts_speak event into the per-bot spoken history,
   // regardless of the bot's tts_enabled toggle (which only gates playback).
-  if (String(payload.text || "").trim()) recordLiveSpeechEvent(bot, payload);
+  if (stripSpeechPauseTags(payload.text)) recordLiveSpeechEvent(bot, payload);
   if (!ttsServerEnabled() || !bot.tts_enabled) return;
   // In multi-tile mode, keep automatic live speech strictly on the focused tile
   // so concurrent replies across split panes never overlap or interleave speech.

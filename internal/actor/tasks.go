@@ -87,7 +87,7 @@ func displayTaskTitle(t model.Bot) string {
 // cue. It preserves all visible Markdown and newlines.
 func stripVoiceTags(s string) string {
 	var sb strings.Builder
-	f := newVoiceTagStreamFilter(func(visible string) { sb.WriteString(visible) }, func(string) {})
+	f := newVoiceTagStreamFilter(func(visible string) { sb.WriteString(visible) }, func(string, string) {})
 	f.Write(s)
 	f.Flush()
 	return strings.TrimSpace(sb.String())

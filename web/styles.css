@@ -3656,12 +3656,27 @@ button.turn-live-status:hover {
   white-space: nowrap;
 }
 .speech-log-time { color: var(--text-dim); }
+.speech-log-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
 .speech-log-voice {
   align-self: flex-start;
   padding: 1px 6px;
   border-radius: 999px;
   background: rgba(79, 156, 249, 0.14);
   color: #9cc7ff;
+  font-size: 10px;
+}
+.speech-log-tone {
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
   font-size: 10px;
 }
 .speech-log-text {

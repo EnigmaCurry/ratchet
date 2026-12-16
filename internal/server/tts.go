@@ -379,19 +379,28 @@ func (lw *lazyPCMResponseWriter) Flush() {
 	}
 }
 
+func capSpeechRunes(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > max {
+		return tts.StripTrailingPartialPauseMarker(string(r[:max]))
+	}
+	return s
+}
+
 func (s *Server) handleTTSSpeak(w http.ResponseWriter, r *http.Request) {
 	var req model.SpeechRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	req.Text = capRunes(strings.TrimSpace(req.Text), 1000)
-	if req.Text == "" {
+	req.Text = capSpeechRunes(req.Text, 1000)
+	if req.Text == "" || strings.TrimSpace(tts.StripPauseMarkers(req.Text)) == "" {
 		writeError(w, http.StatusBadRequest, "text cannot be empty")
 		return
 	}
+	req.Tone = tts.NormalizeCaramelTone(req.Tone)
 	// Morse and chime cues are synthesized here, not by the TTS backend.
-	if s.streamTone(w, req.Voice, req.Text) {
+	if s.streamTone(w, req.Voice, tts.StripPauseMarkers(req.Text)) {
 		return
 	}
 	if s.deps.TTS == nil || !s.deps.TTS.Enabled() {
@@ -400,7 +409,11 @@ func (s *Server) handleTTSSpeak(w http.ResponseWriter, r *http.Request) {
 	}
 	if !req.SkipPronunciations {
 		rules := s.resolveTTSPronunciations(r.Context(), s.deps.UserFromContext(r.Context()))
-		req.Text = capRunes(strings.TrimSpace(tts.ApplyPronunciations(req.Text, rules)), 1000)
+		req.Text = capSpeechRunes(tts.ApplyPronunciations(req.Text, rules), 1000)
+		if req.Text == "" || strings.TrimSpace(tts.StripPauseMarkers(req.Text)) == "" {
+			writeError(w, http.StatusBadRequest, "text cannot be empty")
+			return
+		}
 	}
 	req.Voice = strings.TrimSpace(req.Voice)
 	if req.Voice == "" || strings.EqualFold(req.Voice, "default") {
