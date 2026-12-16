@@ -21069,6 +21069,49 @@ function getWsToolHostEl(pane, tool) {
   return null;
 }
 
+// Move a live DOM node (such as #ws-pod-preview-host containing a cross-origin
+// preview <iframe>, or #ws-terminal-host containing xterm.js) into targetParent
+// without disconnecting/reloading it when atomic DOM moveBefore() is available
+// and both endpoints are connected to the live document.
+function moveDOMNodePreservingState(targetParent, node) {
+  if (!targetParent || !node) return;
+  if (node.parentNode === targetParent || node.parentElement === targetParent) return;
+  if (
+    typeof targetParent.moveBefore === "function" &&
+    Boolean(targetParent.isConnected) &&
+    Boolean(node.isConnected)
+  ) {
+    try {
+      targetParent.moveBefore(node, null);
+      return;
+    } catch {
+      // Fall back to appendChild when moveBefore rejects (e.g. cross-root or mock DOM).
+    }
+  }
+  targetParent.appendChild(node);
+}
+
+function createWsTileEl(tool) {
+  const meta = wsToolMeta(tool);
+  const tileEl = document.createElement("section");
+  tileEl.className = "ws-tile";
+  tileEl.dataset.wsTool = tool;
+  tileEl.innerHTML = `
+    <div class="ws-tile-head" draggable="true" data-ws-drag-tool="${escAttr(tool)}">
+      <div class="ws-tile-badge">
+        <span class="ws-tile-icon" aria-hidden="true">${meta.icon === ">_" ? "&gt;_" : esc(meta.icon)}</span>
+        <span class="ws-tile-title">${esc(meta.label)}</span>
+        <span class="ws-tile-status-slot"></span>
+      </div>
+      <div class="ws-tile-actions">
+        <button type="button" class="icon-btn ws-tile-close" data-action="close-ws-tool" data-tool="${escAttr(tool)}" title="${escAttr(`Close ${meta.label}`)}" aria-label="${escAttr(`Close ${meta.label}`)}">×</button>
+      </div>
+    </div>
+    <div class="ws-tile-body"></div>
+    <div class="ws-tile-drop-overlay" hidden></div>`;
+  return tileEl;
+}
+
 function getOrCreateWsTileEl(pane, tool) {
   let map = wsTileElsByPane.get(pane);
   if (!map) {
@@ -21077,30 +21120,13 @@ function getOrCreateWsTileEl(pane, tool) {
   }
   let tileEl = map.get(tool);
   if (!tileEl) {
-    const meta = wsToolMeta(tool);
-    tileEl = document.createElement("section");
-    tileEl.className = "ws-tile";
-    tileEl.dataset.wsTool = tool;
-    tileEl.innerHTML = `
-      <div class="ws-tile-head" draggable="true" data-ws-drag-tool="${escAttr(tool)}">
-        <div class="ws-tile-badge">
-          <span class="ws-tile-icon" aria-hidden="true">${meta.icon === ">_" ? "&gt;_" : esc(meta.icon)}</span>
-          <span class="ws-tile-title">${esc(meta.label)}</span>
-          <span class="ws-tile-status-slot"></span>
-        </div>
-        <div class="ws-tile-actions">
-          <button type="button" class="icon-btn ws-tile-close" data-action="close-ws-tool" data-tool="${escAttr(tool)}" title="${escAttr(`Close ${meta.label}`)}" aria-label="${escAttr(`Close ${meta.label}`)}">×</button>
-        </div>
-      </div>
-      <div class="ws-tile-body"></div>
-      <div class="ws-tile-drop-overlay" hidden></div>`;
+    tileEl = createWsTileEl(tool);
     map.set(tool, tileEl);
   }
   return tileEl;
 }
 
-function reconcileWsTileEl(pane, leaf, multiTile, pod) {
-  const tileEl = getOrCreateWsTileEl(pane, leaf.tool);
+function applyWsTileWrapperProps(tileEl, leaf, multiTile, pod) {
   tileEl.dataset.wsTileId = leaf.id;
   tileEl.dataset.wsTool = leaf.tool;
   tileEl.classList.toggle("is-single", !multiTile);
@@ -21111,10 +21137,15 @@ function reconcileWsTileEl(pane, leaf, multiTile, pod) {
     const wantStatus = liveTmux ? `<span class="pane-dot live" title="tmux session running"></span>` : "";
     if (statusSlot.innerHTML !== wantStatus) statusSlot.innerHTML = wantStatus;
   }
+}
+
+function reconcileWsTileEl(pane, leaf, multiTile, pod) {
+  const tileEl = getOrCreateWsTileEl(pane, leaf.tool);
+  applyWsTileWrapperProps(tileEl, leaf, multiTile, pod);
   const bodyEl = tileEl.querySelector(".ws-tile-body");
   const host = getWsToolHostEl(pane, leaf.tool);
   if (host && bodyEl) {
-    if (host.parentElement !== bodyEl) bodyEl.appendChild(host);
+    if (host.parentElement !== bodyEl) moveDOMNodePreservingState(bodyEl, host);
     host.hidden = false;
   }
   return tileEl;
@@ -21128,7 +21159,7 @@ function parkUnusedWsToolHosts(pane, mountedTools) {
     if (host) {
       host.hidden = true;
       if (parkEl && host.parentElement !== parkEl) {
-        parkEl.appendChild(host);
+        moveDOMNodePreservingState(parkEl, host);
       }
     }
   }
@@ -21140,9 +21171,16 @@ function computeWsTileTopologySignature(node) {
   return `S(${node.id}:${node.dir}:${computeWsTileTopologySignature(node.a)},${computeWsTileTopologySignature(node.b)})`;
 }
 
-function buildWsSplitTreeDOM(pane, node, multiTile, pod) {
+function buildWsSplitTreeDOM(pane, node, multiTile, pod, pendingMounts = null) {
   if (!node) return null;
   if (node.type === "leaf") {
+    if (Array.isArray(pendingMounts)) {
+      const tileEl = createWsTileEl(node.tool);
+      applyWsTileWrapperProps(tileEl, node, multiTile, pod);
+      const bodyEl = tileEl.querySelector(".ws-tile-body");
+      pendingMounts.push({ leaf: node, tileEl, bodyEl });
+      return tileEl;
+    }
     return reconcileWsTileEl(pane, node, multiTile, pod);
   }
   const ratio = clampWsTileRatio(node.ratio);
@@ -21154,7 +21192,7 @@ function buildWsSplitTreeDOM(pane, node, multiTile, pod) {
   const branchA = document.createElement("div");
   branchA.className = "ws-tile-branch branch-a";
   branchA.style.flex = `${ratio} ${ratio} 0%`;
-  const childA = buildWsSplitTreeDOM(pane, node.a, multiTile, pod);
+  const childA = buildWsSplitTreeDOM(pane, node.a, multiTile, pod, pendingMounts);
   if (childA) branchA.appendChild(childA);
 
   const resizer = document.createElement("div");
@@ -21167,7 +21205,7 @@ function buildWsSplitTreeDOM(pane, node, multiTile, pod) {
   const branchB = document.createElement("div");
   branchB.className = "ws-tile-branch branch-b";
   branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
-  const childB = buildWsSplitTreeDOM(pane, node.b, multiTile, pod);
+  const childB = buildWsSplitTreeDOM(pane, node.b, multiTile, pod, pendingMounts);
   if (childB) branchB.appendChild(childB);
 
   splitEl.appendChild(branchA);
@@ -21224,6 +21262,8 @@ function applyWorkspaceLayout() {
       parkUnusedWsToolHosts(pane, null);
       if (tileRootEl && pane.dataset.wsTopologyKey !== "HIDDEN") {
         while (tileRootEl.firstChild) tileRootEl.removeChild(tileRootEl.firstChild);
+        const tileMap = wsTileElsByPane.get(pane);
+        if (tileMap) tileMap.clear();
         pane.dataset.wsTopologyKey = "HIDDEN";
       }
       pane.classList.remove(
@@ -21255,9 +21295,29 @@ function applyWorkspaceLayout() {
           if (multiTile) syncWsSplitRatiosInPlace(tileRootEl, renderRoot);
           for (const leaf of leaves) reconcileWsTileEl(pane, leaf, multiTile, pod);
         } else {
-          const treeDOM = buildWsSplitTreeDOM(pane, renderRoot, multiTile, pod);
-          while (tileRootEl.firstChild) tileRootEl.removeChild(tileRootEl.firstChild);
+          const oldChildren = [...tileRootEl.childNodes];
+          const pendingMounts = [];
+          const treeDOM = buildWsSplitTreeDOM(pane, renderRoot, multiTile, pod, pendingMounts);
           if (treeDOM) tileRootEl.appendChild(treeDOM);
+          let tileMap = wsTileElsByPane.get(pane);
+          if (!tileMap) {
+            tileMap = new Map();
+            wsTileElsByPane.set(pane, tileMap);
+          }
+          tileMap.clear();
+          for (const { leaf, tileEl, bodyEl } of pendingMounts) {
+            tileMap.set(leaf.tool, tileEl);
+            const host = getWsToolHostEl(pane, leaf.tool);
+            if (host && bodyEl) {
+              moveDOMNodePreservingState(bodyEl, host);
+              host.hidden = false;
+            }
+          }
+          for (const oldChild of oldChildren) {
+            if (oldChild.parentNode === tileRootEl || oldChild.parentElement === tileRootEl) {
+              tileRootEl.removeChild(oldChild);
+            }
+          }
           pane.dataset.wsTopologyKey = nextTopoKey;
         }
       }
@@ -26305,6 +26365,7 @@ function teardownPodPreviewForLock(podId) {
   closePodPreviewCdpWs();
   clearPodPreviewCanvas();
   podPreview.origin = "";
+  podPreview.lastAuthRetry = 0;
   podPreview.cdpRemotePort = 0;
   podPreview.cdpRemotePath = "/";
   podPreview.bookmarks = null;
@@ -26794,6 +26855,7 @@ async function loadPodPreview(podId, port, path, opts = {}) {
     podPreview.origin = res.origin || origin;
     frame.src = res.url;
     startPodPreviewKeepalive(podId);
+    if (!opts || !opts.isAuthRetry) podPreview.lastAuthRetry = 0;
     setPodPreviewStatus("live");
   } catch (err) {
     if (stale()) return;
@@ -26992,6 +27054,7 @@ function disposeOtherPodPreview(activePodId) {
   closePodPreviewCdpWs();
   clearPodPreviewCanvas();
   podPreview.origin = "";
+  podPreview.lastAuthRetry = 0;
   podPreview.cdpRemotePort = 0;
   podPreview.cdpRemotePath = "/";
   podPreview.cdpStoppedByServer = false;
@@ -27201,7 +27264,7 @@ function onPodPreviewMessage(event) {
       const now = Date.now();
       if (podPreview.port && now - podPreview.lastAuthRetry > POD_PREVIEW_AUTH_RETRY_MS) {
         podPreview.lastAuthRetry = now;
-        void loadPodPreview(podPreview.podId, podPreview.port, podPreview.path);
+        void loadPodPreview(podPreview.podId, podPreview.port, podPreview.path, { isAuthRetry: true });
       } else {
         setPodPreviewStatus("expired");
       }
