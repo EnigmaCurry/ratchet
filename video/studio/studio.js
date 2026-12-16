@@ -50,9 +50,20 @@ function loadPreview() {
   audio.pause();
   audio.src = "/api/audio.wav?v=" + state.version;
   audio.currentTime = Math.min(at, Math.max(0, state.duration - 0.05));
-  $("stage").src = `/stage/?seed=${state.seed}&v=${state.version}`;
+  showStage();
   $("seek").max = state.duration;
   $("wait").hidden = true;
+}
+
+// The stage goes into its frame as srcdoc rather than by address: behind
+// Ratchet's Pod Preview a page may be framed only by Ratchet, so this page
+// could not frame another page of its own server.
+let stagePage = null;
+async function showStage() {
+  const version = state.version;
+  stagePage ??= await (await fetch("/stage/")).text();
+  if (version !== state.version) return;
+  $("stage").srcdoc = stagePage.replace("<head>", `<head><script>window.__seed = ${Number(state.seed) || 1};</script><!-- v${version} -->`);
 }
 
 function playFrom(t, until = null) {

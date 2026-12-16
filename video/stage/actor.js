@@ -4,11 +4,8 @@
 
 import { avatarTV } from "/avatar.js";
 
-const q = new URLSearchParams(location.search);
-const id = q.get("id") || "actor";
-const name = q.get("name") || id;
-const head = q.get("head") || "ratchet";
-const config = q.get("config") || "";
+// Who this is: set by the stage in the page it writes into the frame.
+const { id = "actor", name = id, head = "ratchet", config = "" } = window.__actor || {};
 
 let state = null; // { rms, low, high, text, key } while speaking
 

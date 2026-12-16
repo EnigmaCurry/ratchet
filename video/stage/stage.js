@@ -8,12 +8,17 @@ const byId = new Map();
 
 $("title").textContent = tl.title || "";
 
+// Each actor's page is put in its frame as srcdoc, not loaded by address. A
+// page shown through a proxy such as Ratchet's Pod Preview may be framed only
+// by the proxy's own site, which rules out a frame within a frame; a srcdoc
+// frame is not a page load, so that rule does not apply to it.
+const actorPage = await (await fetch("/stage/actor.html")).text();
 for (const c of tl.cast) {
   const frame = document.createElement("iframe");
   frame.className = "actor";
   frame.name = c.id;
-  const q = new URLSearchParams({ id: c.id, name: c.name, head: c.head, config: c.config || "" });
-  frame.src = "./actor.html?" + q;
+  const actor = JSON.stringify({ id: c.id, name: c.name, head: c.head, config: c.config || "" }).replace(/</g, "\\u003c");
+  frame.srcdoc = actorPage.replace("<head>", `<head><script>window.__actor = ${actor};</script>`);
   document.body.appendChild(frame);
   byId.set(c.id, { ...c, frame });
 }

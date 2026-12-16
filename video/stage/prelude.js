@@ -35,8 +35,9 @@
   };
   window.cancelAnimationFrame = (id) => queue.delete(id);
 
-  // mulberry32, seeded from ?seed= and this frame's name.
-  let seed = Number(new URLSearchParams(top.location.search).get("seed")) || 1;
+  // mulberry32, seeded from the stage's seed (window.__seed, or ?seed=) and
+  // this frame's name.
+  let seed = Number(top.__seed ?? new URLSearchParams(top.location.search).get("seed")) || 1;
   for (const ch of window.name || "stage") seed = (Math.imul(seed, 31) + ch.charCodeAt(0)) | 0;
   Math.random = () => {
     seed = (seed + 0x6d2b79f5) | 0;
