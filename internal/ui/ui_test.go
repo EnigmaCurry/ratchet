@@ -5656,3 +5656,357 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
 		t.Fatalf("Workspace moveBefore VM test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestPersistIntermediateAssistantCommentary(t *testing.T) {
+	h := Handler()
+	getAsset := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	css := getAsset("/styles.css")
+	for _, want := range []string{
+		".turn-interim-notes",
+		".turn-interim-note",
+		".activity-step-head.commentary",
+		".activity-step-body.commentary",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("styles.css missing intermediate commentary rule %q", want)
+		}
+	}
+
+	appJS := getAsset("/app.js")
+	markedJS := getAsset("/vendor/marked.min.js")
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for intermediate commentary VM test")
+	}
+
+	sliceSection := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	escSection := sliceSection("const ESC_MAP =", "function num(")
+	mdSection := sliceSection("function prettyArgs(args)", "const ALERT_TYPES =")
+	ttsReplySection := sliceSection("function isFinalAssistantReply(msg)", "function hydrateUnreadState()")
+	timelineSection := sliceSection("function isStepMessage(m)", "// 5. Thread mount & non-destructive region updates")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const pod = { id: "pod-1", slug: "main", locked: false, role: "owner" };
+const bot = { id: "bot-1", name: "coder", display_name: "Coder", pod_id: "pod-1", kind: "bot" };
+const botStates = new Map([["bot-1", { state: "sleeping", current_activity: "" }]]);
+const streams = new Map();
+
+const sandbox = {
+  URL,
+  location: { origin: "https://ratchet.test" },
+  fmtShortWhen: () => "12:00",
+  fmtDate: () => "2026-12-16",
+  normalizePodPreviewPath: (p) => p || "/",
+  isAnyPodPreviewEnabled: () => true,
+  isTaskBot: (b) => Boolean(b && b.kind === "task"),
+  findBot: (id) => (id === "bot-1" ? bot : null),
+  findPodForBot: () => pod,
+  isPodLocked: (p) => Boolean(p && p.locked),
+  botStateOf: (b) => botStates.get(b.id) || { state: "sleeping", current_activity: "" },
+  getStream: (botId) => streams.get(botId) || null,
+  parseInterviewPrompt: () => null,
+  parseSecretPrompt: () => null,
+  parseUserAlert: () => null,
+  state: {
+    pods: [pod],
+    selectedBotId: "bot-1",
+    openGroups: new Set(),
+    openThoughts: new Set(),
+    openToolFailures: new Set(),
+    resolvingToolErrors: new Set(),
+    tallDrawers: false,
+  },
+};
+sandbox.window = sandbox;
+sandbox.self = sandbox;
+sandbox.globalThis = sandbox;
+
+vm.createContext(sandbox);
+vm.runInContext(process.env.MARKED_JS, sandbox);
+vm.runInContext(process.env.ESC_SECTION, sandbox);
+vm.runInContext(process.env.MD_SECTION, sandbox);
+vm.runInContext(process.env.TTS_REPLY_SECTION, sandbox);
+vm.runInContext(process.env.TIMELINE_SECTION, sandbox);
+sandbox.configureMarkdown();
+assert.ok(sandbox.marked, "vendored marked must initialize in VM");
+
+function countOccurrences(haystack, needle) {
+  let n = 0;
+  let pos = 0;
+  while (true) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx < 0) return n;
+    n++;
+    pos = idx + needle.length;
+  }
+}
+
+const step1Msg = {
+  seq: 2,
+  role: "assistant",
+  event_type: "assistant_reply",
+  content: "Checking the **shader compiler** first.",
+  reasoning_content: "HIDDEN_THINK_STEP_1",
+  tool_calls: [
+    {
+      id: "call-1",
+      type: "function",
+      function: { name: "bash", arguments: JSON.stringify({ command: "glslangValidator shader.frag" }) },
+    },
+  ],
+  created_at: "2026-12-16T06:00:01Z",
+};
+const tool1Result = {
+  seq: 3,
+  role: "tool",
+  event_type: "tool_result",
+  tool_call_id: "call-1",
+  content: "exit_code: 0\nshader.frag: OK",
+  created_at: "2026-12-16T06:00:02Z",
+};
+const step2Msg = {
+  seq: 4,
+  role: "assistant",
+  event_type: "assistant_reply",
+  content: "Found the \x60vec3\x60 precision issue, patching now.",
+  reasoning_content: "HIDDEN_THINK_STEP_2",
+  tool_calls: [
+    {
+      id: "call-2",
+      type: "function",
+      function: { name: "edit_file", arguments: JSON.stringify({ path: "/workspace/shader.frag" }) },
+    },
+  ],
+  created_at: "2026-12-16T06:00:03Z",
+};
+const tool2Result = {
+  seq: 5,
+  role: "tool",
+  event_type: "tool_result",
+  tool_call_id: "call-2",
+  content: "Updated /workspace/shader.frag",
+  created_at: "2026-12-16T06:00:04Z",
+};
+const finalMsg = {
+  seq: 6,
+  role: "assistant",
+  event_type: "assistant_reply",
+  content: "Fixed the shader — all checks green.",
+  reasoning_content: "HIDDEN_THINK_FINAL",
+  created_at: "2026-12-16T06:00:05Z",
+};
+
+// 1. Intermediate narration must NOT count as a final assistant reply for TTS / unread notifications.
+assert.equal(sandbox.isFinalAssistantReply(step1Msg), false, "tool-calling narration must not trigger TTS final reply check");
+assert.equal(sandbox.isUnreadEligibleMessage(step1Msg), false, "tool-calling narration must not trigger unread reply count");
+assert.equal(sandbox.isFinalAssistantReply(finalMsg), true, "final non-tool reply remains final");
+
+// 2. In-flight turn with trailing steps:
+//    (a) While tool 1 runs (no live stream content yet), note #1 stays visible above .turn-live-box.
+botStates.set("bot-1", { state: "running_tool", current_activity: "bash" });
+streams.clear();
+const inFlightToolHTML = sandbox.renderTimeline(
+  bot,
+  { messages: [{ seq: 1, role: "user", content: "Fix shader" }, step1Msg] },
+  pod
+);
+assert.ok(inFlightToolHTML.includes("turn-interim-notes"), "in-flight turn must render .turn-interim-notes");
+assert.ok(inFlightToolHTML.includes("<strong>shader compiler</strong>"), "note #1 markdown must stay visible while tool runs");
+assert.equal(inFlightToolHTML.includes("turn-drawer thought"), false, "openThoughts empty -> thought drawer must NOT render");
+assert.ok(inFlightToolHTML.includes("turn-live-box"), "live progress box must remain active while tool runs without live prose");
+assert.ok(
+  inFlightToolHTML.indexOf("shader compiler") < inFlightToolHTML.indexOf("turn-live-box"),
+  "prior commentary must appear chronologically above the active .turn-live-box"
+);
+
+//    (b) While step 2 streams live <think> before step 2 prose starts, note #1 STILL persists and live <think> stays in .turn-live-box.
+botStates.set("bot-1", { state: "thinking", current_activity: "" });
+streams.set("bot-1", { botId: "bot-1", content: "", reasoning: "LIVE_STEP_2_REASONING" });
+const inFlightThinkHTML = sandbox.renderTimeline(
+  bot,
+  { messages: [{ seq: 1, role: "user", content: "Fix shader" }, step1Msg, tool1Result] },
+  pod
+);
+assert.ok(inFlightThinkHTML.includes("<strong>shader compiler</strong>"), "note #1 must remain visible while step 2 thinks");
+assert.ok(inFlightThinkHTML.includes("turn-live-box"), "live box remains visible while step 2 streams <think>");
+assert.ok(inFlightThinkHTML.includes("LIVE_STEP_2_REASONING"), "live <think> appears in .turn-live-box before prose starts");
+assert.equal(inFlightThinkHTML.includes("turn-drawer thought"), false, "thought drawer stays closed");
+
+//    (c) Once step 2 begins streaming prose (hasContent === true), .turn-live-box collapses <think> behind ▸ Thought while note #1 stays above .stream-content.
+streams.set("bot-1", { botId: "bot-1", content: "Found the precision issue...", reasoning: "LIVE_STEP_2_REASONING" });
+const inFlightProseHTML = sandbox.renderTimeline(
+  bot,
+  { messages: [{ seq: 1, role: "user", content: "Fix shader" }, step1Msg, tool1Result] },
+  pod
+);
+assert.ok(inFlightProseHTML.includes("<strong>shader compiler</strong>"), "note #1 stays visible while step 2 streams prose");
+assert.ok(inFlightProseHTML.includes("Found the precision issue..."), "step 2 live prose renders in .stream-content");
+assert.equal(inFlightProseHTML.includes("turn-live-box"), false, "live box hides once prose streaming starts");
+assert.equal(inFlightProseHTML.includes("turn-drawer thought"), false, "thought drawer stays collapsed");
+assert.equal(inFlightProseHTML.includes("HIDDEN_THINK_STEP_1"), false, "prior <think> hidden once prose starts");
+assert.equal(inFlightProseHTML.includes("LIVE_STEP_2_REASONING"), false, "live <think> hidden behind collapsed ▸ Thought once prose starts");
+assert.ok(
+  inFlightProseHTML.indexOf("shader compiler") < inFlightProseHTML.indexOf("Found the precision issue..."),
+  "note #1 renders above step 2 live .stream-content"
+);
+
+// 3. Settled multi-step turn with final reply (and reload from history):
+botStates.set("bot-1", { state: "sleeping", current_activity: "" });
+streams.clear();
+const settledThread = {
+  messages: [{ seq: 1, role: "user", content: "Fix shader" }, step1Msg, tool1Result, step2Msg, tool2Result, finalMsg],
+};
+const settledHTML = sandbox.renderTimeline(bot, settledThread, pod);
+assert.equal(sandbox.state.openThoughts.size, 0, "openThoughts must remain empty");
+assert.ok(settledHTML.includes("turn-chip thought"), "collapsed ▸ Thought chip must render");
+assert.equal(settledHTML.includes("turn-drawer thought"), false, "thought drawer must NOT render when openThoughts is empty");
+assert.equal(settledHTML.includes("HIDDEN_THINK_STEP_1"), false, "step 1 <think> must stay hidden behind ▸ Thought");
+assert.equal(settledHTML.includes("HIDDEN_THINK_STEP_2"), false, "step 2 <think> must stay hidden behind ▸ Thought");
+assert.equal(settledHTML.includes("HIDDEN_THINK_FINAL"), false, "final <think> must stay hidden behind ▸ Thought");
+assert.ok(settledHTML.includes(">2 steps<"), "Steps chip count must remain 2 tool steps (not inflated by commentary)");
+
+assert.equal(countOccurrences(settledHTML, "shader compiler"), 1, "note #1 must appear exactly once without duplication");
+assert.equal(countOccurrences(settledHTML, "<code>vec3</code>"), 1, "note #2 must appear exactly once without duplication");
+assert.equal(countOccurrences(settledHTML, "Fixed the shader"), 1, "final reply must appear once");
+
+const idxNote1 = settledHTML.indexOf("shader compiler");
+const idxNote2 = settledHTML.indexOf("<code>vec3</code>");
+const idxFinal = settledHTML.indexOf("Fixed the shader");
+assert.ok(idxNote1 > 0 && idxNote2 > idxNote1 && idxFinal > idxNote2, "note #1 -> note #2 -> final reply must render in chronological order");
+
+// 4. Activity-only strip (turn ended on tool call / complete_task / waiting on ask_questions without final reply):
+const actOnlyHTML = sandbox.renderActivityStrip(
+  [{ msg: step1Msg }, { msg: tool1Result }, { msg: step2Msg }],
+  { inFlight: false, botId: "bot-1" }
+);
+assert.ok(actOnlyHTML.includes("msg assistant activity-only"), "renders activity-only turn container");
+assert.ok(actOnlyHTML.includes("<strong>shader compiler</strong>"), "note #1 visible in activity-only strip");
+assert.ok(actOnlyHTML.includes("<code>vec3</code>"), "note #2 visible in activity-only strip");
+assert.ok(actOnlyHTML.indexOf("shader compiler") < actOnlyHTML.indexOf("<code>vec3</code>"), "notes ordered in activity-only strip");
+assert.equal(actOnlyHTML.includes("turn-drawer thought"), false, "thought drawer NOT rendered in activity-only strip");
+assert.equal(actOnlyHTML.includes("HIDDEN_THINK_STEP_1"), false, "reasoning hidden in activity-only strip");
+assert.equal(actOnlyHTML.includes("HIDDEN_THINK_STEP_2"), false, "reasoning hidden in activity-only strip");
+
+// 5. Whitespace-only or empty intermediate content produces NO empty commentary block or entry:
+const wsStepA = {
+  seq: 10,
+  role: "assistant",
+  content: "   \n\t  ",
+  reasoning_content: "WS_THINK",
+  tool_calls: [{ id: "ws-1", type: "function", function: { name: "bash", arguments: '{"command":"pwd"}' } }],
+};
+const wsStepB = {
+  seq: 11,
+  role: "assistant",
+  content: "",
+  tool_calls: [{ id: "ws-2", type: "function", function: { name: "bash", arguments: '{"command":"ls"}' } }],
+};
+const wsSteps = [{ msg: wsStepA }, { msg: wsStepB }];
+const wsTurnHTML = sandbox.renderAssistantTurn({ seq: 12, role: "assistant", content: "Done." }, wsSteps, "bot-1");
+assert.equal(wsTurnHTML.includes("turn-interim-notes"), false, "whitespace-only content must not emit .turn-interim-notes");
+assert.equal(wsTurnHTML.includes("turn-interim-note"), false, "whitespace-only content must not emit .turn-interim-note");
+const wsActHTML = sandbox.renderActivityStrip(wsSteps, { inFlight: false, botId: "bot-1" });
+assert.equal(wsActHTML.includes("turn-interim-notes"), false, "whitespace-only activity strip must not emit .turn-interim-notes");
+const wsEntries = sandbox.buildActivityEntries(wsSteps);
+assert.equal(wsEntries.some((e) => e.kind === "commentary"), false, "whitespace-only content must not produce commentary step entries");
+
+// 6. Steps drawer (buildActivityEntries / buildPairedSteps) preserves chronological commentary & escapes XSS:
+const multiSteps = [{ msg: step1Msg }, { msg: tool1Result }, { msg: step2Msg }, { msg: tool2Result }];
+const entries = sandbox.buildActivityEntries(multiSteps);
+assert.deepEqual(
+  [...entries.map((e) => e.kind)],
+  ["thought", "commentary", "tool", "thought", "commentary", "tool"],
+  "buildActivityEntries must preserve thought -> commentary -> tool order across multi-step turns"
+);
+assert.equal(entries[1].text, "Checking the **shader compiler** first.");
+assert.equal(entries[4].text, "Found the \x60vec3\x60 precision issue, patching now.");
+
+// Opening ▸ Steps renders commentary entries in chronological order inside the drawer while ▸ Thought stays closed:
+sandbox.state.openGroups.add("act:bot-1:2");
+const stepsOpenHTML = sandbox.renderTimeline(bot, settledThread, pod);
+sandbox.state.openGroups.clear();
+assert.ok(stepsOpenHTML.includes("turn-drawer steps activity-strip"), "Steps drawer opened");
+assert.equal(stepsOpenHTML.includes("turn-drawer thought"), false, "Thought drawer stays closed when only Steps is opened");
+const drawerSlice = stepsOpenHTML.slice(
+  stepsOpenHTML.indexOf("turn-drawer steps"),
+  stepsOpenHTML.indexOf("turn-interim-notes")
+);
+assert.ok(
+  drawerSlice.indexOf("HIDDEN_THINK_STEP_1") < drawerSlice.indexOf("shader compiler") &&
+    drawerSlice.indexOf("shader compiler") < drawerSlice.indexOf("glslangValidator") &&
+    drawerSlice.indexOf("glslangValidator") < drawerSlice.indexOf("HIDDEN_THINK_STEP_2") &&
+    drawerSlice.indexOf("HIDDEN_THINK_STEP_2") < drawerSlice.indexOf("<code>vec3</code>") &&
+    drawerSlice.indexOf("<code>vec3</code>") < drawerSlice.indexOf("/workspace/shader.frag"),
+  "Steps drawer must render thoughts, commentary, and tool calls in exact chronological order"
+);
+
+// XSS escaping check across inline commentary AND Steps drawer (under both marked and mdFallback):
+const xssStep = {
+  seq: 20,
+  role: "assistant",
+  content: 'Inspecting <script>alert("xss")</script> and <img src=x onerror=alert(1)> and [click](javascript:alert(2))',
+  reasoning_content: '<script>alert("think")</script>',
+  tool_calls: [{ id: "xss-1", type: "function", function: { name: "bash", arguments: '{"command":"echo ok"}' } }],
+};
+for (const mode of ["marked", "fallback"]) {
+  const savedMarked = sandbox.marked;
+  if (mode === "fallback") sandbox.marked = null;
+  try {
+    sandbox.state.openGroups.add("act:bot-1:20");
+    const xssTurnHTML = sandbox.renderAssistantTurn({ seq: 21, role: "assistant", content: "Safe final." }, [{ msg: xssStep }], "bot-1");
+    const xssStripHTML = sandbox.renderActivityStrip([{ msg: xssStep }], { inFlight: false, botId: "bot-1" });
+    sandbox.state.openGroups.clear();
+    for (const [label, h] of [
+      [mode + ":turn", xssTurnHTML],
+      [mode + ":strip", xssStripHTML],
+    ]) {
+      assert.equal(h.includes("<script>"), false, label + " leaked raw <script>: " + h);
+      assert.equal(h.includes("<img src=x"), false, label + " leaked raw <img>: " + h);
+      assert.equal(/onerror\s*=/i.test(h.replace(/&lt;[\s\S]*?&gt;/g, "")), false, label + " leaked onerror handler: " + h);
+      assert.equal(/href\s*=\s*["']javascript:/i.test(h), false, label + " leaked javascript: href: " + h);
+      assert.ok(h.includes("&lt;script&gt;"), label + " must HTML-escape <script> tags");
+    }
+  } finally {
+    sandbox.marked = savedMarked;
+  }
+}
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"MARKED_JS="+markedJS,
+		"ESC_SECTION="+escSection,
+		"MD_SECTION="+mdSection,
+		"TTS_REPLY_SECTION="+ttsReplySection,
+		"TIMELINE_SECTION="+timelineSection,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("PersistIntermediateAssistantCommentary VM test failed: %v\n%s", err, string(out))
+	}
+}

@@ -2351,12 +2351,39 @@ button.turn-live-status:hover {
 .msg.user:hover .user-meta { opacity: 0.85; }
 
 /* Assistant final message: borderless editorial layout */
-.msg.assistant.final { max-width: 100%; width: 100%; }
+.msg.assistant.final,
+.msg.assistant.activity-only { max-width: 100%; width: 100%; }
 .msg.assistant.final .msg-content {
   font-size: calc(14.5px * var(--chat-text-scale));
   line-height: 1.66;
   color: var(--text);
   overflow-wrap: anywhere;
+}
+
+/* Intermediate assistant commentary emitted alongside tool_calls */
+.turn-interim-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0 6px;
+}
+.msg.assistant .turn-interim-notes .turn-interim-note.msg-content {
+  padding: 5px 11px;
+  border-left: 2px solid rgba(79, 156, 249, 0.38);
+  border-radius: 0 6px 6px 0;
+  background: rgba(21, 26, 37, 0.45);
+  font-size: calc(13.5px * var(--chat-text-scale));
+  line-height: 1.56;
+  color: #c6d2e1;
+  overflow-wrap: anywhere;
+}
+.msg.assistant .turn-interim-notes .turn-interim-note.msg-content p,
+.msg.assistant .turn-interim-notes .turn-interim-note.msg-content ul,
+.msg.assistant .turn-interim-notes .turn-interim-note.msg-content ol {
+  margin: 0 0 6px;
+}
+.msg.assistant .turn-interim-notes .turn-interim-note.msg-content > *:last-child {
+  margin-bottom: 0;
 }
 
 /* Inbound bot-to-bot message container block */
@@ -2770,8 +2797,23 @@ button.turn-live-status:hover {
 .activity-step:last-child { border-bottom: none; }
 .activity-step-head { padding: 5px 12px; font-size: 11px; font-weight: 700; color: var(--text-dim); background: var(--bg-2); display: flex; align-items: center; gap: 8px; }
 .activity-step-head.thought { color: var(--purple); }
+.activity-step-head.commentary { color: var(--accent); }
 .activity-step-subhead { padding: 5px 12px 0; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; color: var(--text-faint); }
 .activity-step-body { padding: 8px 12px; font-size: calc(12px * var(--chat-text-scale)); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-dim); max-height: 260px; overflow-y: auto; }
+.msg.assistant .activity-step-body.commentary.msg-content {
+  white-space: normal;
+  font-size: calc(12.5px * var(--chat-text-scale));
+  line-height: 1.52;
+  color: #c6d2e1;
+}
+.msg.assistant .activity-step-body.commentary.msg-content p,
+.msg.assistant .activity-step-body.commentary.msg-content ul,
+.msg.assistant .activity-step-body.commentary.msg-content ol {
+  margin: 0 0 6px;
+}
+.msg.assistant .activity-step-body.commentary.msg-content > *:last-child {
+  margin-bottom: 0;
+}
 .activity-step.failed .activity-step-head { background: rgba(248, 81, 73, 0.1); color: #ffd7d5; }
 .activity-step-body.result { color: #aeb9c9; }
 .activity-step-body.failed { color: #ffb4ae; }

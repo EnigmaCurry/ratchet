@@ -6348,6 +6348,37 @@ function combinePriorAndLiveThoughts(priorText, liveText) {
   return prior || live;
 }
 
+// Collect non-empty assistant prose emitted alongside intermediate tool_calls
+// so step narration stays visible in the chat timeline across tool runs, turn
+// settlement, and history reloads (while reasoning_content stays in Thought).
+function collectTurnInterimNotes(steps) {
+  const notes = [];
+  for (const s of steps || []) {
+    const m = s && s.msg;
+    if (!m || m.role !== "assistant") continue;
+    const text = String(m.content ?? "").trim();
+    if (text) notes.push({ seq: m.seq, text });
+  }
+  return notes;
+}
+
+function renderInterimMarkdown(text) {
+  if (typeof renderMarkdown === "function") return renderMarkdown(text);
+  return `<p>${esc(text)}</p>`;
+}
+
+function renderTurnInterimNotes(steps) {
+  const notes = collectTurnInterimNotes(steps);
+  if (!notes.length) return "";
+  const items = notes
+    .map(
+      (n) =>
+        `<div class="turn-interim-note msg-content"${n.seq != null && n.seq !== "" ? ` data-step-seq="${escAttr(n.seq)}"` : ""}>${renderInterimMarkdown(n.text)}</div>`
+    )
+    .join("");
+  return `<div class="turn-interim-notes">${items}</div>`;
+}
+
 // Detect failed tool calls from their persisted tool_result content:
 //   1) Go tool / argument errors ("error: ...") from Engine.executeTool
 //   2) Non-zero bash command exit codes ("exit_code: <non-zero>\n...")
@@ -6541,6 +6572,7 @@ function renderTurnHeaderAndDrawers(cfg) {
 
   const turnKey = cfg.turnKey || actKey || thoughtKey || "turn";
   const failures = renderTurnFailures(failedEntries, cfg.botId || "", turnKey);
+  const interimNotes = renderTurnInterimNotes(steps);
 
   // Calm live progress window shown while the bot is thinking or executing tools
   // before streaming final prose, so the user sees live thoughts and active tool
@@ -6571,7 +6603,7 @@ function renderTurnHeaderAndDrawers(cfg) {
     }
   }
 
-  return `${bar}${drawers}${failures}${liveBox}`;
+  return `${bar}${drawers}${failures}${interimNotes}${liveBox}`;
 }
 
 function renderActivityStrip(steps, opts = {}) {
@@ -6701,8 +6733,12 @@ function buildPairedSteps(steps, opts = {}) {
   for (const s of steps) {
     const m = s.msg;
     if (m.role === "assistant") {
-      if (m.reasoning_content) {
+      if (String(m.reasoning_content || "").trim()) {
         entries.push({ index: ++idx, kind: "thought", text: m.reasoning_content });
+      }
+      const noteText = String(m.content ?? "").trim();
+      if (noteText) {
+        entries.push({ index: ++idx, kind: "commentary", text: noteText, seq: m.seq });
       }
       for (const tc of m.tool_calls || []) {
         const id = tc.id || tc.tool_call_id;
@@ -6821,8 +6857,13 @@ function buildPairedSteps(steps, opts = {}) {
   return entries;
 }
 
+function buildActivityEntries(steps, opts = {}) {
+  return buildPairedSteps(steps, opts);
+}
+
 function renderPairedStepHeader(e) {
   if (e.kind === "thought") return `<div class="activity-step-head thought">💭 Thought</div>`;
+  if (e.kind === "commentary") return `<div class="activity-step-head commentary">💬 Commentary</div>`;
   if (e.kind === "orphan") {
     const st =
       e.status === "failed"
@@ -6857,6 +6898,7 @@ function renderPairedStepHeader(e) {
 
 function renderPairedStepBody(e) {
   if (e.kind === "thought") return `<div class="activity-step-body">${esc(e.text)}</div>`;
+  if (e.kind === "commentary") return `<div class="activity-step-body commentary msg-content">${renderInterimMarkdown(e.text)}</div>`;
   if (e.kind === "orphan") return `<div class="activity-step-body mono ${e.status === "failed" ? "failed" : ""}">${esc(e.text)}</div>`;
   let html = "";
   if (e.resolved && e.resolution) html += `<div class="activity-step-subhead">Resolution</div><div class="activity-step-body">${esc(e.resolution)}</div>`;
@@ -6871,7 +6913,7 @@ function renderActivityStepDetails(steps, prebuiltEntries) {
   return entries
     .map(
       (e) => `
-    <div class="activity-step ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""} ${e.status === "resolved" ? "resolved" : ""}">
+    <div class="activity-step ${e.kind === "commentary" ? "commentary" : ""} ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""} ${e.status === "resolved" ? "resolved" : ""}">
       ${renderPairedStepHeader(e)}
       ${renderPairedStepBody(e)}
     </div>`
