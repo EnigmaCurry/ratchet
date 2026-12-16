@@ -227,13 +227,11 @@ type podPortConn struct {
 func (c *podPortConn) Read(p []byte) (int, error) { return c.stream.Stdout().Read(p) }
 func (c *podPortConn) Close() error               { return c.stream.Close() }
 
-// Write sends p to the relay's stdin as raw bytes on the hijacked connection.
-// It deliberately does not use execStream.Stdin(): that writer prefixes every
-// write with an 8-byte stream header, but Docker and Podman only frame the
-// attach stream from daemon to client and pass client bytes to the process
-// unchanged. Measured against both (TestDialContainerPortLive), a framed
-// request line reaches the Pod's server with the header in front of it.
-func (c *podPortConn) Write(p []byte) (int, error) { return c.stream.conn.Write(p) }
+// Write sends p to the relay's stdin as raw bytes through execStream.Stdin(),
+// which serializes concurrent writes and honors half-close/Close state. Docker
+// and Podman only frame daemon-to-client stdout/stderr on attached non-TTY exec
+// streams and pass client-to-daemon bytes to the process unchanged.
+func (c *podPortConn) Write(p []byte) (int, error) { return c.stream.Stdin().Write(p) }
 
 func (c *podPortConn) LocalAddr() net.Addr { return podPortAddr("ratchet") }
 func (c *podPortConn) RemoteAddr() net.Addr {

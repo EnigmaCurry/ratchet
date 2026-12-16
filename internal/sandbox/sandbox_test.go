@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -3537,5 +3540,316 @@ func TestServePodSSHExecConfig(t *testing.T) {
 	}
 	if !containsEnv(sshd.Env, "RATCHET_SSH_AUTHORIZED_KEYS="+strings.Join(keys, "\n")) {
 		t.Errorf("sshd exec missing RATCHET_SSH_AUTHORIZED_KEYS env: %v", sshd.Env)
+	}
+}
+
+func TestSSHSessionStdinWritesRawUnframedBytes(t *testing.T) {
+	m, f := newTestManager(t, "", nil)
+	const (
+		clientBanner = "SSH-2.0-OpenSSH_10.6\r\n"
+		serverBanner = "SSH-2.0-OpenSSH_9.6\r\n"
+		extraPacket  = "\x00\x00\x00\x0c\x0a\x14payload!"
+	)
+
+	gotBannerCh := make(chan []byte, 1)
+	gotRestCh := make(chan []byte, 1)
+	handlerErrCh := make(chan error, 1)
+
+	f.mu.Lock()
+	f.streamHandler = func(cfg ExecConfig, stdin io.Reader, stdout io.Writer) bool {
+		if len(cfg.Cmd) != 3 || cfg.Cmd[2] != sshdScript {
+			return false
+		}
+		// Emit a stderr diagnostic frame (stream 2) and the server SSH banner on
+		// stdout (stream 1) to verify demultiplexing keeps stderr out of Stdout().
+		if framer, ok := stdout.(*fakeStdoutFramer); ok {
+			framer.mu.Lock()
+			writeStreamFrame(framer.w, 2, []byte("debug1: sshd inetd session started\n"))
+			_ = framer.w.Flush()
+			framer.mu.Unlock()
+		}
+		if _, err := stdout.Write([]byte(serverBanner)); err != nil {
+			handlerErrCh <- fmt.Errorf("write server banner: %w", err)
+			return true
+		}
+
+		// Read the exact client banner length from raw stdin as a real Docker or
+		// Podman daemon delivers it to `sshd -i`. If the client prefixed an 8-byte
+		// stream header, gotBanner[0] would be 0x00 instead of 'S'.
+		gotBanner := make([]byte, len(clientBanner))
+		if _, err := io.ReadFull(stdin, gotBanner); err != nil {
+			handlerErrCh <- fmt.Errorf("read client banner: %w", err)
+			return true
+		}
+		gotBannerCh <- gotBanner
+
+		rest, err := io.ReadAll(stdin)
+		if err != nil {
+			handlerErrCh <- fmt.Errorf("read remaining stdin: %w", err)
+			return true
+		}
+		gotRestCh <- rest
+
+		// Half-closing client stdin must still allow sshd's final stdout bytes through.
+		_, _ = stdout.Write([]byte("EOF-ACK"))
+		handlerErrCh <- nil
+		return true
+	}
+	f.mu.Unlock()
+
+	sess, err := m.ServePodSSH(context.Background(), testPod("ssh-raw-stdin"), []string{"ssh-ed25519 AAAA key1"})
+	if err != nil {
+		t.Fatalf("ServePodSSH: %v", err)
+	}
+	defer func() {
+		_ = sess.Close()
+		_ = sess.Wait()
+	}()
+
+	n, err := sess.Stdin().Write([]byte(clientBanner))
+	if err != nil || n != len(clientBanner) {
+		t.Fatalf("Stdin().Write(clientBanner) = (%d, %v), want (%d, nil)", n, err, len(clientBanner))
+	}
+
+	select {
+	case got := <-gotBannerCh:
+		if len(got) == 0 || got[0] != 'S' {
+			t.Fatalf("first byte delivered to sshd stdin = 0x%02x (full=%x), want 'S' (0x53) with zero 8-byte header", got[0], got)
+		}
+		if string(got) != clientBanner {
+			t.Fatalf("sshd stdin banner = %q (%x), want exact raw %q", string(got), got, clientBanner)
+		}
+	case err := <-handlerErrCh:
+		t.Fatalf("streamHandler failed reading banner: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for fake daemon to receive raw SSH banner")
+	}
+
+	gotServerBanner := make([]byte, len(serverBanner))
+	if _, err := io.ReadFull(sess.Stdout(), gotServerBanner); err != nil {
+		t.Fatalf("read server banner from Stdout(): %v", err)
+	}
+	if string(gotServerBanner) != serverBanner {
+		t.Fatalf("Stdout() banner = %q, want %q", string(gotServerBanner), serverBanner)
+	}
+
+	if _, err := sess.Stdin().Write([]byte(extraPacket)); err != nil {
+		t.Fatalf("Stdin().Write(extraPacket): %v", err)
+	}
+	if err := sess.Stdin().Close(); err != nil {
+		t.Fatalf("Stdin().Close(): %v", err)
+	}
+	if _, err := sess.Stdin().Write([]byte("after-close")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Stdin().Write after Close err = %v, want net.ErrClosed", err)
+	}
+
+	select {
+	case rest := <-gotRestCh:
+		if !bytes.Equal(rest, []byte(extraPacket)) {
+			t.Fatalf("remaining sshd stdin = %x, want exact raw %x", rest, []byte(extraPacket))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stdin EOF after Stdin().Close()")
+	}
+
+	ack, err := io.ReadAll(sess.Stdout())
+	if err != nil {
+		t.Fatalf("read final stdout after stdin half-close: %v", err)
+	}
+	if string(ack) != "EOF-ACK" {
+		t.Fatalf("final stdout = %q, want %q", string(ack), "EOF-ACK")
+	}
+	if herr := <-handlerErrCh; herr != nil {
+		t.Fatalf("streamHandler error: %v", herr)
+	}
+}
+
+type partialCloseWriteConn struct {
+	net.Conn
+	mu          sync.Mutex
+	maxChunk    int
+	buf         bytes.Buffer
+	closeWrites int
+}
+
+func (c *partialCloseWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(p) > c.maxChunk && c.maxChunk > 0 {
+		p = p[:c.maxChunk]
+	}
+	return c.buf.Write(p)
+}
+
+func (c *partialCloseWriteConn) CloseWrite() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closeWrites++
+	return nil
+}
+
+func (c *partialCloseWriteConn) Close() error { return nil }
+
+func TestDockerStdinPartialWritesConcurrencyAndClose(t *testing.T) {
+	stub := &partialCloseWriteConn{maxChunk: 3}
+	w := &dockerStdin{conn: stub}
+
+	const workers = 8
+	var messages []string
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		msg := fmt.Sprintf("SSH-PACKET-%02d-ABCDEFGHIJ\n", i)
+		messages = append(messages, msg)
+		wg.Add(1)
+		go func(m string) {
+			defer wg.Done()
+			n, err := w.Write([]byte(m))
+			if err != nil || n != len(m) {
+				t.Errorf("Write(%q) = (%d, %v), want (%d, nil)", m, n, err, len(m))
+			}
+		}(msg)
+	}
+	wg.Wait()
+
+	stub.mu.Lock()
+	raw := stub.buf.String()
+	stub.mu.Unlock()
+
+	wantLen := 0
+	for _, m := range messages {
+		wantLen += len(m)
+		if !strings.Contains(raw, m) {
+			t.Fatalf("serialized output %q missing atomic write %q", raw, m)
+		}
+	}
+	if len(raw) != wantLen {
+		t.Fatalf("raw written len = %d, want %d (must contain zero framing bytes)", len(raw), wantLen)
+	}
+
+	// Empty write before Close is a no-op; Close triggers CloseWrite once;
+	// subsequent writes (empty or non-empty) return net.ErrClosed.
+	if n, err := w.Write(nil); err != nil || n != 0 {
+		t.Fatalf("Write(nil) before Close = (%d, %v), want (0, nil)", n, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("second Close(): %v", err)
+	}
+	stub.mu.Lock()
+	cw := stub.closeWrites
+	stub.mu.Unlock()
+	if cw != 1 {
+		t.Fatalf("CloseWrite count = %d, want 1", cw)
+	}
+	if _, err := w.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Write after Close err = %v, want net.ErrClosed", err)
+	}
+	if _, err := w.Write(nil); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Write(nil) after Close err = %v, want net.ErrClosed", err)
+	}
+
+	// Verify execStream.Close() unblocks an in-flight blocked Stdin().Write without deadlocking.
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	es := &execStream{
+		conn:   c1,
+		stdin:  &dockerStdin{conn: c1},
+		stdout: pr,
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := es.Stdin().Write([]byte("blocked-on-unbuffered-pipe"))
+		writeDone <- err
+	}()
+	// Give the goroutine a moment to enter c1.Write under w.mu.Lock().
+	time.Sleep(20 * time.Millisecond)
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- es.Close()
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("execStream.Close() deadlocked while Stdin().Write was blocked")
+	}
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("expected blocked Write to fail when execStream closed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked Stdin().Write did not return after execStream.Close()")
+	}
+}
+
+func TestSSHDScriptBootstrapStreamCleanliness(t *testing.T) {
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not found")
+	}
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen not found")
+	}
+
+	tmpDir := t.TempDir()
+	homeDir := filepath.Join(tmpDir, "home")
+	authKeysPath := filepath.Join(tmpDir, "ratchet-ssh-authkeys")
+	fakeSSHD := filepath.Join(tmpDir, "fake-sshd")
+
+	// fake-sshd stands in for /usr/sbin/sshd -i: it emits a prefix followed by
+	// every byte still waiting on its stdin, so any stray stdout emitted before
+	// exec or any stdin consumed before exec is caught immediately.
+	fakeSSHDScript := "#!" + shPath + "\nprintf 'SSHD:'\nexec cat\n"
+	if err := os.WriteFile(fakeSSHD, []byte(fakeSSHDScript), 0o755); err != nil {
+		t.Fatalf("write fake-sshd: %v", err)
+	}
+
+	script := strings.ReplaceAll(sshdScript, "/usr/sbin/sshd", fakeSSHD)
+	script = strings.ReplaceAll(script, "/workspace/home", homeDir)
+	script = strings.ReplaceAll(script, "/tmp/ratchet-ssh-authkeys", authKeysPath)
+
+	const banner = "SSH-2.0-OpenSSH_10.6\r\n"
+	const authKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host"
+
+	// Run twice: first boot generates the Ed25519 host key via ssh-keygen;
+	// second boot reuses the existing host key.
+	for round := 1; round <= 2; round++ {
+		cmd := exec.Command(shPath, "-c", script)
+		cmd.Env = append(os.Environ(),
+			"HOME="+homeDir,
+			"RATCHET_SSH_AUTHORIZED_KEYS="+authKey,
+		)
+		cmd.Stdin = strings.NewReader(banner)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("round %d sshdScript failed: %v (stderr=%q)", round, err, stderr.String())
+		}
+		if stdout.String() != "SSHD:"+banner {
+			t.Fatalf("round %d stdout = %q, want exact %q (stderr=%q)", round, stdout.String(), "SSHD:"+banner, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("round %d unexpected stderr = %q", round, stderr.String())
+		}
+	}
+
+	hostKeyInfo, err := os.Stat(filepath.Join(homeDir, ".ssh", "ratchet_host_ed25519_key"))
+	if err != nil {
+		t.Fatalf("stat generated host key: %v", err)
+	}
+	if perm := hostKeyInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("host key mode = %04o, want 0600", perm)
+	}
+	akBytes, err := os.ReadFile(authKeysPath)
+	if err != nil {
+		t.Fatalf("read authorized_keys: %v", err)
+	}
+	if string(akBytes) != authKey+"\n" {
+		t.Errorf("authorized_keys = %q, want %q", string(akBytes), authKey+"\n")
 	}
 }
