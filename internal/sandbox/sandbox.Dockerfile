@@ -4,8 +4,8 @@
 # every Pod container runs. Customizable per Pod via image tag or
 # /workspace/etc/bootstrap.sh.
 
-# Ubuntu 24.04 LTS base (Debian Bookworm also supported by the same set).
-FROM ubuntu:24.04
+# Debian 13 (Trixie) slim base.
+FROM debian:trixie-slim
 
 # Keep apt quiet and avoid interactive prompts (e.g. tzdata).
 ENV DEBIAN_FRONTEND=noninteractive
@@ -16,10 +16,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         gnupg \
         && install -m 0755 -d /etc/apt/keyrings \
-        && curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+        && curl -fsSL https://download.docker.com/linux/debian/gpg \
             -o /etc/apt/keyrings/docker.asc \
         && chmod a+r /etc/apt/keyrings/docker.asc \
-        && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" \
+        && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo $VERSION_CODENAME) stable" \
             > /etc/apt/sources.list.d/docker.list \
         && apt-get update && apt-get install -y --no-install-recommends \
         tini \
@@ -53,7 +53,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         netcat-openbsd \
         traceroute \
         socat \
-        dnsutils \
+        bind9-dnsutils \
         wget \
         rsync \
         git \
@@ -94,12 +94,11 @@ RUN ARCH="$(dpkg --print-architecture)" \
         | tar -xz -C /usr/local/bin doctl \
     && chmod 0755 /usr/local/bin/doctl
 
-# Headless Chromium (via Playwright, pinned to Node-18-compatible 1.58.2) for
-# Pod-local CDP preview and screenshots on both amd64 and arm64 (Ubuntu 24.04's
-# apt chromium-browser is a snap stub). Prefer Playwright's dedicated
-# chrome-headless-shell / headless_shell binary (bundled ANGLE + SwiftShader
-# WebGL/WebGL2 libs, unthrottled headless compositor, no GCM background spam),
-# falling back to full chrome if absent.
+# Headless Chromium (via Playwright 1.58.2 on Debian 13 (Trixie)) for Pod-local
+# CDP preview and screenshots on both amd64 and arm64. Prefer Playwright's
+# dedicated chrome-headless-shell / headless_shell binary (bundled ANGLE +
+# SwiftShader WebGL/WebGL2 libs, unthrottled headless compositor, no GCM
+# background spam), falling back to full chrome if absent.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser
 RUN mkdir -p /opt/ratchet-browser \
     && PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser npx --yes playwright@1.58.2 install --with-deps chromium \
@@ -111,11 +110,9 @@ RUN mkdir -p /opt/ratchet-browser \
     && rm -rf /root/.npm /root/.cache /tmp/* /var/lib/apt/lists/*
 
 # Dedicated unprivileged sandbox account (`ratchet`, UID/GID 1000:1000, no sudo)
-# + allow_other for gocryptfs FUSE mounts. Remove Ubuntu 24.04's built-in
-# `ubuntu` (1000:1000) account and any sudoers drop-ins so bots cannot escalate.
-RUN (userdel -r ubuntu 2>/dev/null || true) \
-    && (groupdel ubuntu 2>/dev/null || true) \
-    && rm -rf /etc/sudoers /etc/sudoers.d \
+# + allow_other for gocryptfs FUSE mounts on Debian 13 (Trixie). Remove any
+# sudoers drop-ins so bots cannot escalate.
+RUN rm -rf /etc/sudoers /etc/sudoers.d \
     && groupadd -g 1000 ratchet \
     && useradd -u 1000 -g 1000 -M -d /workspace/home -s /bin/bash ratchet \
     && mkdir -p /workspace \

@@ -27,6 +27,35 @@ func TestEmbeddedSandboxDockerfileParity(t *testing.T) {
 	}
 }
 
+func TestSandboxDockerfileUsesDebianTrixieSlim(t *testing.T) {
+	df := EmbeddedSandboxDockerfile
+	for _, want := range []string{
+		"\nFROM debian:trixie-slim\n",
+		"https://download.docker.com/linux/debian/gpg",
+		"https://download.docker.com/linux/debian ",
+		"bind9-dnsutils \\",
+		"rm -rf /etc/sudoers /etc/sudoers.d",
+		"groupadd -g 1000 ratchet",
+		"useradd -u 1000 -g 1000 -M -d /workspace/home -s /bin/bash ratchet",
+		"user_allow_other",
+	} {
+		if !strings.Contains(df, want) {
+			t.Errorf("sandbox Dockerfile missing expected Debian 13 (Trixie) directive %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"FROM ubuntu:",
+		"download.docker.com/linux/ubuntu",
+		"\n        dnsutils \\\n",
+		"userdel -r ubuntu",
+		"groupdel ubuntu",
+	} {
+		if strings.Contains(df, forbidden) {
+			t.Errorf("sandbox Dockerfile still contains Ubuntu-era directive %q", forbidden)
+		}
+	}
+}
+
 func TestIsSystemAnchorProcPodmanCatatonit(t *testing.T) {
 	for _, tc := range []struct {
 		pid  int
