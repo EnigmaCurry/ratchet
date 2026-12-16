@@ -95,9 +95,13 @@ func TestDialPodPortRelaysBothWays(t *testing.T) {
 		t.Errorf("RemoteAddr = %q, want pod-preview:3000", got)
 	}
 
-	// Closing the tunnel must end the in-Pod relay, or relays would pile up.
+	// Closing the tunnel must end the in-Pod relay, or relays would pile up,
+	// and subsequent Writes must report net.ErrClosed via execStream.Stdin().
 	if err := conn.Close(); err != nil {
 		t.Fatalf("close: %v", err)
+	}
+	if _, err := conn.Write([]byte("after close")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("write after close err = %v, want net.ErrClosed", err)
 	}
 	select {
 	case <-relayDone:

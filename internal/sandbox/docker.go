@@ -878,9 +878,12 @@ func (c *DockerClient) StartExecStream(ctx context.Context, execID string, stdin
 }
 
 // execStream is a live attached non-TTY exec connection returned by
-// startExecInteractive. Stdout() yields demultiplexed stdout (Docker stream
-// type 1); Stdin() frames writes into Docker's multiplexed stdin (stream type
-// 0); Wait() blocks until the exec's process exits and returns its exit code.
+// startExecInteractive. Daemon-to-client output uses Docker's 8-byte
+// multiplexed framing, so Stdout() yields demultiplexed stdout (stream type 1)
+// while stderr (stream type 2) is routed out-of-band; client-to-daemon stdin
+// is not framed by Docker or Podman, so Stdin() writes raw unframed bytes to
+// the hijacked connection. Wait() blocks until the exec's process exits and
+// returns its exit code.
 type execStream struct {
 	conn      net.Conn
 	client    *DockerClient
@@ -895,12 +898,14 @@ type execStream struct {
 func (es *execStream) Stdin() io.WriteCloser { return es.stdin }
 func (es *execStream) Stdout() io.ReadCloser { return es.stdout }
 
-// Close closes the hijacked connection and both stream ends.
+// Close closes the hijacked connection and both stream ends. Closing conn
+// before acquiring stdin's write lock ensures any in-flight blocked Write
+// unblocks immediately instead of deadlocking Close.
 func (es *execStream) Close() error {
 	es.closeOnce.Do(func() {
-		_ = es.stdin.Close()
 		_ = es.stdout.Close()
 		es.closeErr = es.conn.Close()
+		_ = es.stdin.Close()
 	})
 	return es.closeErr
 }
@@ -922,9 +927,12 @@ func (es *execStream) Wait() (int, error) {
 }
 
 // startExecInteractive starts an attached non-TTY exec over a hijacked
-// connection and returns a live stream handle after the 101 upgrade. A pump
-// goroutine demultiplexes the attach stream: stdout (stream 1) is exposed via
-// Stdout() while stderr (stream 2) is routed to onStderr (never into stdout).
+// connection and returns a live stream handle after the 101 upgrade. Docker
+// and Podman multiplex daemon-to-client output with 8-byte stream headers
+// while passing client-to-daemon stdin bytes verbatim to the container
+// process: a pump goroutine demultiplexes stdout (stream 1) into Stdout() and
+// routes stderr (stream 2) to onStderr (never into stdout), and Stdin() writes
+// raw unframed bytes to the connection.
 func (c *DockerClient) startExecInteractive(ctx context.Context, execID string, onStderr func([]byte)) (*execStream, error) {
 	conn, err := c.dial(ctx)
 	if err != nil {
@@ -997,27 +1005,24 @@ func (c *DockerClient) startExecInteractive(ctx context.Context, execID string, 
 	return es, nil
 }
 
-// dockerStdin frames writes into Docker's multiplexed stdin format (stream type
-// 0, 8-byte header + big-endian length) and writes them to the connection.
+// dockerStdin writes raw unframed stdin bytes to an attached non-TTY Docker
+// exec connection. Docker and Podman only apply 8-byte multiplexed framing to
+// daemon-to-client stdout/stderr; client-to-daemon bytes on the hijacked
+// connection are delivered directly to the container process's stdin.
 type dockerStdin struct {
 	conn   net.Conn
 	mu     sync.Mutex
-	hdr    [8]byte
 	closed bool
 }
 
 func (w *dockerStdin) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	binary.BigEndian.PutUint32(w.hdr[4:8], uint32(len(p)))
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
 		return 0, net.ErrClosed
 	}
-	if _, err := w.conn.Write(w.hdr[:]); err != nil {
-		return 0, err
+	if len(p) == 0 {
+		return 0, nil
 	}
 	written := 0
 	for written < len(p) {
@@ -1025,6 +1030,9 @@ func (w *dockerStdin) Write(p []byte) (int, error) {
 		written += n
 		if err != nil {
 			return written, err
+		}
+		if n == 0 {
+			return written, io.ErrShortWrite
 		}
 	}
 	return written, nil
