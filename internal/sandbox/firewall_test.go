@@ -312,6 +312,29 @@ func TestFirewallSidecarLifecycleLiveReloadAndOfflineSwitch(t *testing.T) {
 		t.Fatalf("expected idempotent EnsurePodResources not to re-exec nft, got %d loads", nftCountAfterReuse)
 	}
 
+	// Failed live ApplyPodFirewall (e.g. nft exec failure) must restore ps.pod to prevPod!
+	fd.mu.Lock()
+	fd.nftFailErr = "Error: simulated nft kernel load error"
+	fd.mu.Unlock()
+	failedCandidate := pod
+	failedCandidate.EgressPolicy = &model.PodEgressPolicy{
+		Mode:       model.EgressModeStrict,
+		AllowRules: []model.EgressRule{{CIDR: "10.99.99.99/32", Protocol: "tcp", Port: 443}},
+	}
+	if _, _, ferr := mgr.ApplyPodFirewall(ctx, failedCandidate); ferr == nil {
+		t.Fatal("expected ApplyPodFirewall to fail when nft -f fails")
+	}
+	fd.mu.Lock()
+	fd.nftFailErr = ""
+	fd.mu.Unlock()
+	psCheck := mgr.getPodState(podKey(pod))
+	psCheck.mu.Lock()
+	restoredPolicy := psCheck.pod.EgressPolicy
+	psCheck.mu.Unlock()
+	if !model.EqualEgressPolicy(restoredPolicy, pod.EgressPolicy) {
+		t.Fatalf("ps.pod.EgressPolicy was left mutated after failed ApplyPodFirewall: got %#v, want %#v", restoredPolicy, pod.EgressPolicy)
+	}
+
 	// 4. Transition strict -> offline on running Pod signals needsReset=true.
 	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
 	live, needsReset, err = mgr.ApplyPodFirewall(ctx, pod)

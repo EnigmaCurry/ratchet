@@ -570,6 +570,45 @@
       const p = findPod(s[1]);
       return p ? json(200, p) : json(404, { error: "pod not found" });
     }
+    if (method === "PUT" && is("pods", "*")) {
+      const p = findPod(s[1]);
+      if (!p) return json(404, { error: "pod not found" });
+      const b = body && typeof body === "object" ? body : {};
+      if (b.egress_policy !== undefined && b.egress_policy !== null) {
+        if (p.locked) return json(423, { error: "Pod workspace is locked" });
+        const pol = b.egress_policy;
+        const mode = String(pol.mode || "standard").trim().toLowerCase();
+        if (!["standard", "strict", "offline"].includes(mode)) {
+          return json(400, { error: `invalid egress firewall mode "${mode}"` });
+        }
+        const prevMode = String((p.egress_policy && p.egress_policy.mode) || "standard").toLowerCase();
+        p.egress_policy = {
+          mode,
+          ...(mode === "strict" && typeof pol.allow_dns === "boolean" ? { allow_dns: pol.allow_dns } : {}),
+          ...(Array.isArray(pol.allow_rules) && pol.allow_rules.length ? { allow_rules: pol.allow_rules } : {}),
+          ...(Array.isArray(pol.deny_rules) && pol.deny_rules.length ? { deny_rules: pol.deny_rules } : {}),
+        };
+        const isRunning = Boolean(p.vm_status && (p.vm_status.state === "active" || p.vm_status.state === "idle_grace"));
+        if (isRunning && (prevMode === "offline") !== (mode === "offline")) {
+          setVM(p, "reaped");
+        }
+      }
+      if (b.env !== undefined) {
+        if (p.locked) return json(423, { error: "Pod workspace is locked" });
+        p.env = b.env && typeof b.env === "object" ? { ...b.env } : {};
+      }
+      if (typeof b.display_name === "string" && b.display_name.trim()) p.display_name = b.display_name.trim();
+      if (typeof b.sandbox_image === "string" && b.sandbox_image.trim()) p.sandbox_image = b.sandbox_image.trim();
+      if (typeof b.idle_reap_seconds === "number" && b.idle_reap_seconds > 0) p.idle_reap_seconds = b.idle_reap_seconds;
+      if (typeof b.cpu_limit === "number") p.cpu_limit = b.cpu_limit;
+      if (typeof b.memory_limit_mb === "number") p.memory_limit_mb = b.memory_limit_mb;
+      if (typeof b.ssh_enabled === "boolean") p.ssh_enabled = b.ssh_enabled;
+      if (typeof b.allow_privileged_messages === "boolean") p.allow_privileged_messages = b.allow_privileged_messages;
+      if (Array.isArray(b.allowed_privileged_pods)) p.allowed_privileged_pods = b.allowed_privileged_pods.slice();
+      if (Array.isArray(b.disabled_skills)) p.disabled_skills = b.disabled_skills.slice();
+      if (typeof b.auto_lock_seconds === "number" && p.encrypted) p.auto_lock_seconds = b.auto_lock_seconds;
+      return json(200, p);
+    }
     if (method === "GET" && is("pods", "*", "bots")) {
       const p = findPod(s[1]);
       return json(200, p ? p.bots : []);

@@ -2218,13 +2218,31 @@ func TestPodFirewallSettingsAndGating(t *testing.T) {
 		".pod-fw-rule-row",
 		".pod-firewall-rules-wrap[hidden]",
 		".pod-firewall-dns-toggle[hidden]",
+		".pod-firewall-error",
+		".pod-firewall-error[hidden]",
 	} {
 		if !strings.Contains(css, selector) {
 			t.Fatalf("styles.css missing %s rule", selector)
 		}
 	}
+	if strings.Contains(css, ".pod-firewall-actions") {
+		t.Fatal("styles.css still contains removed .pod-firewall-actions rule")
+	}
 
 	appJS := getAsset("/app.js")
+	for _, removed := range []string{
+		"pod-apply-firewall-btn",
+		"pod-apply-firewall",
+		"applyPodFirewall",
+		"podFirewallApplyInFlight",
+		"Apply Firewall",
+		"pod-firewall-actions",
+	} {
+		if strings.Contains(appJS, removed) {
+			t.Fatalf("app.js still contains removed duplicate Apply Firewall token %q", removed)
+		}
+	}
+
 	startMarker := "// 9a1b. Pod Extra Packages (apt) builder"
 	endMarker := "// 9a2. Pod Binaries pane (mise toolchains + PATH scan)"
 	sIdx := strings.Index(appJS, startMarker)
@@ -2234,12 +2252,26 @@ func TestPodFirewallSettingsAndGating(t *testing.T) {
 	}
 	fwSection := appJS[sIdx:eIdx]
 
+	switchStart := strings.Index(appJS, "function switchTab(el)")
+	switchEnd := strings.Index(appJS, "// --- Pod modal")
+	if switchStart < 0 || switchEnd <= switchStart {
+		t.Fatalf("could not slice switchTab from app.js")
+	}
+	switchTabJS := appJS[switchStart:switchEnd]
+
 	collectStart := strings.Index(appJS, "function collectPod(form)")
 	collectEnd := strings.Index(appJS, "function collectBot(form)")
 	if collectStart < 0 || collectEnd <= collectStart {
 		t.Fatalf("could not slice collectPod from app.js")
 	}
 	collectPodJS := appJS[collectStart:collectEnd]
+
+	saveStart := strings.Index(appJS, "async function savePod(form)")
+	saveEnd := strings.Index(appJS, "function collectBotBody(form)")
+	if saveStart < 0 || saveEnd <= saveStart {
+		t.Fatalf("could not slice savePod from app.js")
+	}
+	savePodJS := appJS[saveStart:saveEnd]
 
 	script := `
 const assert = require("node:assert/strict");
@@ -2255,8 +2287,9 @@ function esc(s) {
 
 let toasts = [];
 let apiCalls = [];
-let nextApiImpl = null;
-let vmPaneLoads = 0;
+let nextApiImpl = async () => ({});
+let modalClosed = false;
+let podsRefreshed = 0;
 
 function makeInputControl(initVal = "", extra = {}) {
   const listeners = {};
@@ -2361,10 +2394,38 @@ const allowEmpty = { hidden: false };
 const denyEmpty = { hidden: false };
 const errEl = { hidden: true, textContent: "" };
 const statusEl = { textContent: "Standard · Block LAN", className: "pill active" };
-const applyBtn = { disabled: false, textContent: "Apply Firewall" };
+
+function makeTab(id, active) {
+  const tab = {
+    dataset: { tab: id },
+    active: Boolean(active),
+    classList: {
+      toggle(cls, on) {
+        if (cls === "active") tab.active = Boolean(on);
+      },
+    },
+    closest(sel) {
+      return sel === ".modal" ? modalEl : null;
+    },
+  };
+  return tab;
+}
+
+const generalTab = makeTab("general", true);
+const runtimeTab = makeTab("runtime", false);
+const accessTab = makeTab("access", false);
+const generalPane = { dataset: { pane: "general" }, hidden: false };
+const runtimePane = { dataset: { pane: "runtime" }, hidden: true };
+const accessPane = { dataset: { pane: "access" }, hidden: true };
+const podFooter = { hidden: false };
 
 const modalRoot = {
   querySelector(sel) {
+    if (sel === ".modal") return modalEl;
+    if (sel === '.tab[data-tab="general"]') return generalTab;
+    if (sel === '.tab[data-tab="runtime"]') return runtimeTab;
+    if (sel === '.tab[data-tab="access"]') return accessTab;
+    if (sel === "[data-pod-form-footer]") return podFooter;
     if (sel === "#pod-firewall-mode-select") return modeSel;
     if (sel === "#pod-firewall-dns-wrap") return dnsWrap;
     if (sel === "#pod-firewall-allow-dns") return dnsCb;
@@ -2376,22 +2437,60 @@ const modalRoot = {
     if (sel === "#pod-fw-deny-empty") return denyEmpty;
     if (sel === "#pod-firewall-error") return errEl;
     if (sel === "#pod-firewall-status") return statusEl;
-    if (sel === "#pod-apply-firewall-btn") return applyBtn;
     return null;
   },
   querySelectorAll(sel) {
+    if (sel === ".tab") return [generalTab, runtimeTab, accessTab];
+    if (sel === "[data-pane]") return [generalPane, runtimePane, accessPane];
     if (sel === ".pod-fw-rule-row") return [...allowList.rows, ...denyList.rows];
     return [];
+  },
+};
+
+const modalEl = {
+  querySelector(sel) { return modalRoot.querySelector(sel); },
+  querySelectorAll(sel) { return modalRoot.querySelectorAll(sel); },
+};
+
+const submitBtn = { disabled: false, textContent: "Save Changes" };
+
+const podForm = {
+  dataset: { podId: "pod-1", form: "pod" },
+  _values: {
+    display_name: "Studio",
+    slug: "studio",
+    sandbox_image: "ratchet-sandbox:latest",
+    idle_reap_seconds: "120",
+  },
+  fwControlsPresent: true,
+  closest(sel) {
+    return sel === ".modal" ? modalEl : null;
+  },
+  querySelector(sel) {
+    if (sel === 'button[type="submit"]') return submitBtn;
+    if (sel === '[name="allow_privileged"]') return { checked: false };
+    if (sel === '[name="ssh_enabled"]') return { checked: true };
+    if (sel === '[name="env"]') return this.fwControlsPresent ? { value: "" } : null;
+    if (!this.fwControlsPresent && (sel.startsWith("#pod-firewall") || sel.startsWith("#pod-fw"))) {
+      return null;
+    }
+    return modalRoot.querySelector(sel);
+  },
+  querySelectorAll(sel) {
+    if (!this.fwControlsPresent && sel === ".pod-fw-rule-row") return [];
+    return modalRoot.querySelectorAll(sel);
   },
 };
 
 const podObj = {
   id: "pod-1",
   slug: "studio",
+  display_name: "Studio",
   owner_user_id: "u-alice",
   member_role: "owner",
   encrypted: true,
   locked: false,
+  disabled_skills: ["web-search"],
   egress_policy: { mode: "standard" },
   vm_status: { state: "active", image: "ratchet-sandbox:latest" },
 };
@@ -2402,14 +2501,19 @@ const sandbox = {
     get(k) { return this._m[k] ?? null; }
   },
   POD_LOCKED_EMOJI: "🔒",
-  state: { me: { user: "u-alice", role: "user" }, pods: [podObj] },
+  newPodRestore: { file: null, submitting: false },
+  state: { me: { user: "u-alice", role: "user" }, pods: [podObj], closedPods: new Set() },
   $: (sel) => (sel === "#modal-root" ? modalRoot : null),
+  $$: (sel, root = modalRoot) => (root && typeof root.querySelectorAll === "function" ? root.querySelectorAll(sel) : []),
   esc,
   escAttr: esc,
   kvToObj: () => ({}),
   isPodLocked: (p) => Boolean(p && p.encrypted && p.locked),
   toast: (msg, kind) => { toasts.push({ msg, kind }); },
-  loadPodVMPane: () => { vmPaneLoads++; },
+  closeModal: () => { modalClosed = true; },
+  refreshPods: async () => { podsRefreshed++; },
+  persistClosedPods: () => {},
+  refreshOpenPodBotsPane: () => {},
   api: async (url, opts) => {
     apiCalls.push({ url, opts });
     return nextApiImpl(url, opts);
@@ -2417,8 +2521,14 @@ const sandbox = {
 };
 
 vm.createContext(sandbox);
+vm.runInContext(process.env.SWITCH_TAB, sandbox);
 vm.runInContext(process.env.FW_SECTION, sandbox);
 vm.runInContext(process.env.COLLECT_POD, sandbox);
+vm.runInContext(process.env.SAVE_POD, sandbox);
+sandbox.modalRoot = modalRoot;
+sandbox.podForm = podForm;
+sandbox.generalTab = generalTab;
+sandbox.runtimeTab = runtimeTab;
 
 (async () => {
   // 1. Port & CIDR client-side validation:
@@ -2429,7 +2539,7 @@ vm.runInContext(process.env.COLLECT_POD, sandbox);
   assert.equal(vm.runInContext('parsePodFirewallPortInput("80", "icmp").ok', sandbox), false);
   assert.equal(vm.runInContext('parsePodFirewallPortInput("9000-8000", "udp").ok', sandbox), false);
 
-  for (const good of ["10.13.17.11", "10.13.17.11/32", "192.168.1.0/24", "0.0.0.0/0", "::/0", "fd00::1/128"]) {
+  for (const good of ["10.13.17.11", "10.13.17.11/32", "192.168.1.0/24", "0.0.0.0/0", "::/0", "fd00::1/128", "::ffff:10.13.17.11/128"]) {
     sandbox.cand = good;
     assert.equal(vm.runInContext("isValidPodFirewallCIDROrIP(cand)", sandbox), true, "expected valid: " + good);
   }
@@ -2438,25 +2548,85 @@ vm.runInContext(process.env.COLLECT_POD, sandbox);
     assert.equal(vm.runInContext("isValidPodFirewallCIDROrIP(cand)", sandbox), false, "expected invalid: " + bad);
   }
 
-  // 2. Non-owner gating:
+  // 1b. Canonical IPv4 & IPv6 (RFC 5952 + subnet masking + IPv4-mapped IPv6) diff normalization:
+  for (const [rawCidr, wantCanon] of [
+    ["10.13.17.11", "10.13.17.11/32"],
+    ["192.168.1.99/24", "192.168.1.0/24"],
+    ["2001:0db8:0000::1/64", "2001:db8::/64"],
+    ["2001:db8::5/64", "2001:db8::/64"],
+    ["2001:0DB8:0:0:1:0:0:1", "2001:db8::1:0:0:1/128"],
+    ["2001:db8:0:1:1:1:1:1", "2001:db8:0:1:1:1:1:1/128"],
+    ["::ffff:10.13.17.11", "::ffff:10.13.17.11/128"],
+    ["::ffff:0a0d:110b/128", "::ffff:10.13.17.11/128"],
+    ["::ffff:10.13.17.11/96", "::ffff:0.0.0.0/96"],
+    ["::/0", "::/0"],
+    ["::1", "::1/128"],
+    ["not-a-cidr", "not-a-cidr"],
+  ]) {
+    sandbox.rawCidr = rawCidr;
+    assert.equal(
+      vm.runInContext("canonicalizePodFirewallCIDRForDiff(rawCidr)", sandbox),
+      wantCanon,
+      "canonicalize CIDR mismatch for " + rawCidr
+    );
+  }
+
+  // 2. Non-owner gating (omits firewall controls and never sends egress_policy on savePod):
   podObj.member_role = "editor";
   const editorHTML = vm.runInContext("renderPodFirewallSection(state.pods[0])", sandbox);
   assert.ok(editorHTML.includes('data-non-owner-firewall="1"'));
   assert.ok(!editorHTML.includes("pod-firewall-mode-select"));
-  assert.ok(!editorHTML.includes('data-action="pod-apply-firewall"'));
-  assert.equal(await vm.runInContext('applyPodFirewall("pod-1")', sandbox), false);
-  assert.equal(apiCalls.length, 0);
+  assert.ok(!editorHTML.includes("pod-apply-firewall"));
+  assert.ok(!editorHTML.includes("Apply Firewall"));
 
-  // 3. Locked encrypted Pod gating:
+  podForm.fwControlsPresent = false;
+  apiCalls = [];
+  modalClosed = false;
+  nextApiImpl = async () => ({ ...podObj });
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, "/api/pods/pod-1");
+  assert.equal("egress_policy" in apiCalls[0].opts.body, false, "non-owner savePod must never send egress_policy");
+  assert.equal(modalClosed, true);
+
+  // Even if stale controls remained in DOM, non-owner guard still omits egress_policy:
+  podForm.fwControlsPresent = true;
+  modeSel.value = "offline";
+  apiCalls = [];
+  nextApiImpl = async () => ({ ...podObj });
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(apiCalls.length, 1);
+  assert.equal("egress_policy" in apiCalls[0].opts.body, false, "non-owner guard must never send egress_policy");
+  modeSel.value = "standard";
+
+  // 3. Locked encrypted Pod gating (omits firewall controls and never sends egress_policy on savePod):
   podObj.member_role = "owner";
   podObj.locked = true;
   const lockedHTML = vm.runInContext("renderPodFirewallSection(state.pods[0])", sandbox);
   assert.ok(lockedHTML.includes('data-locked-firewall="1"'));
   assert.ok(!lockedHTML.includes("pod-firewall-mode-select"));
-  assert.equal(await vm.runInContext('applyPodFirewall("pod-1")', sandbox), false);
-  assert.equal(apiCalls.length, 0);
+  assert.ok(!lockedHTML.includes("pod-apply-firewall"));
+  assert.ok(!lockedHTML.includes("Apply Firewall"));
 
-  // 4. Unlocked owner render & zero-XSS escaping:
+  podForm.fwControlsPresent = false;
+  apiCalls = [];
+  modalClosed = false;
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(apiCalls.length, 1);
+  assert.equal("egress_policy" in apiCalls[0].opts.body, false, "locked Pod savePod must never send egress_policy");
+  assert.equal(modalClosed, true);
+
+  // Even if Pod auto-locked while modal was open (fwControlsPresent=true), locked guard omits egress_policy:
+  podForm.fwControlsPresent = true;
+  modeSel.value = "offline";
+  apiCalls = [];
+  nextApiImpl = async () => ({ ...podObj });
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(apiCalls.length, 1);
+  assert.equal("egress_policy" in apiCalls[0].opts.body, false, "auto-locked Pod must never send egress_policy");
+  modeSel.value = "standard";
+
+  // 4. Unlocked owner render: zero Apply Firewall button & zero-XSS escaping:
   podObj.locked = false;
   podObj.egress_policy = {
     mode: "standard",
@@ -2464,13 +2634,50 @@ vm.runInContext(process.env.COLLECT_POD, sandbox);
   };
   const ownerHTML = vm.runInContext("renderPodFirewallSection(state.pods[0])", sandbox);
   assert.ok(ownerHTML.includes('id="pod-firewall-mode-select"'));
+  assert.ok(ownerHTML.includes('id="pod-firewall-error"'));
+  assert.ok(!ownerHTML.includes("pod-apply-firewall-btn"), "duplicate Apply Firewall button must not render");
+  assert.ok(!ownerHTML.includes("pod-firewall-actions"), "pod-firewall-actions footer must not render");
+  assert.ok(!ownerHTML.includes("Apply Firewall"), "Apply Firewall label must not render");
   assert.ok(!ownerHTML.includes('<img src=x'), "raw HTML tag must be escaped");
   assert.ok(ownerHTML.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"));
 
-  // 5. Mode switching, Allow DNS toggle, protocol->port disabling, row add/remove, and live apply:
-  sandbox.modalRoot = modalRoot;
+  const newPodHTML = vm.runInContext("renderPodFirewallSection({}, { isNew: true })", sandbox);
+  assert.ok(newPodHTML.includes('data-new-pod-firewall="1"'));
+  assert.ok(!newPodHTML.includes("pod-apply-firewall-btn"));
+  assert.ok(!newPodHTML.includes("Apply Firewall"));
+
+  // 5. Saving unchanged firewall rules omits body.egress_policy (non-clobbering!):
+  podObj.egress_policy = {
+    mode: "standard",
+    allow_rules: [{ cidr: "10.13.17.11/32", protocol: "tcp", port: 3000, comment: "Forgejo" }],
+  };
+  modeSel.value = "standard";
+  dnsCb.checked = true;
+  vm.runInContext('replacePodFirewallRuleListDOM(modalRoot, "allow", state.pods[0].egress_policy.allow_rules)', sandbox);
+  vm.runInContext('replacePodFirewallRuleListDOM(modalRoot, "deny", [])', sandbox);
   vm.runInContext("wirePodFirewallControls(modalRoot, state.pods[0])", sandbox);
 
+  podForm._values.display_name = "Studio Renamed";
+  apiCalls = [];
+  toasts = [];
+  modalClosed = false;
+  podsRefreshed = 0;
+  nextApiImpl = async (url, opts) => ({
+    ...podObj,
+    display_name: opts.body.display_name,
+  });
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, "/api/pods/pod-1");
+  assert.equal(apiCalls[0].opts.method, "PUT");
+  assert.equal("egress_policy" in apiCalls[0].opts.body, false, "unchanged firewall policy must be omitted from PUT /api/pods/{id}");
+  assert.equal(modalClosed, true);
+  assert.equal(podsRefreshed, 1);
+  assert.equal(toasts[toasts.length - 1].msg, "Pod updated");
+
+  // 6. Mode switching, Allow DNS toggle, protocol->port disabling, row add/remove, and unified savePod PUT:
+  allowList.rows = [];
+  denyList.rows = [];
   modeSel.changeTo("strict");
   assert.equal(dnsWrap.hidden, false, "Allow DNS must appear in Strict mode");
   assert.equal(rulesWrap.hidden, false, "Rules must stay visible in Strict mode");
@@ -2484,15 +2691,15 @@ vm.runInContext(process.env.COLLECT_POD, sandbox);
 
   const allowRow = vm.runInContext('addPodFirewallRuleRow("allow", modalRoot)', sandbox);
   assert.equal(allowEmpty.hidden, true);
-  allowRow.cidrEl.value = "10.13.17.11";
+  allowRow.cidrEl.typeIn("10.13.17.11");
   allowRow.protoEl.changeTo("tcp");
-  allowRow.portEl.value = "3000";
-  allowRow.commentEl.value = "Forgejo";
+  allowRow.portEl.typeIn("3000");
+  allowRow.commentEl.typeIn("Forgejo");
 
   // Switching protocol to icmp disables and clears port input:
   const denyRow = vm.runInContext('addPodFirewallRuleRow("deny", modalRoot)', sandbox);
   denyRow.protoEl.changeTo("tcp");
-  denyRow.portEl.value = "25";
+  denyRow.portEl.typeIn("25");
   denyRow.protoEl.changeTo("icmp");
   assert.equal(denyRow.portEl.disabled, true);
   assert.equal(denyRow.portEl.value, "");
@@ -2503,146 +2710,283 @@ vm.runInContext(process.env.COLLECT_POD, sandbox);
   const smtpDeny = vm.runInContext('addPodFirewallRuleRow("deny", modalRoot)', sandbox);
   smtpDeny.cidrEl.value = "";
   smtpDeny.protoEl.changeTo("tcp");
-  smtpDeny.portEl.value = "25";
-  smtpDeny.commentEl.value = "Block SMTP";
+  smtpDeny.portEl.typeIn("25");
+  smtpDeny.commentEl.typeIn("Block SMTP");
 
-  nextApiImpl = async (url, opts) => ({
-    egress_policy: {
-      mode: "strict",
-      allow_dns: false,
-      allow_rules: [{ cidr: "10.13.17.11/32", protocol: "tcp", port: 3000, comment: "Forgejo" }],
-      deny_rules: [{ protocol: "tcp", port: 25, comment: "Block SMTP" }],
-    },
-    applied: "live",
+  const canonicalSavedPolicy = {
+    mode: "strict",
+    allow_dns: false,
+    allow_rules: [{ cidr: "10.13.17.11/32", protocol: "tcp", port: 3000, comment: "Forgejo" }],
+    deny_rules: [{ protocol: "tcp", port: 25, comment: "Block SMTP" }],
+  };
+  nextApiImpl = async () => ({
+    ...podObj,
+    egress_policy: canonicalSavedPolicy,
   });
 
+  apiCalls = [];
   toasts = [];
-  const appliedLive = await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox);
-  assert.equal(appliedLive, true);
+  modalClosed = false;
+  podsRefreshed = 0;
+  await vm.runInContext("savePod(podForm)", sandbox);
   assert.equal(apiCalls.length, 1);
-  assert.equal(apiCalls[0].url, "/api/pods/pod-1/firewall");
+  assert.equal(apiCalls[0].url, "/api/pods/pod-1");
   assert.equal(apiCalls[0].opts.method, "PUT");
-  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body)), {
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body.egress_policy)), {
     mode: "strict",
     allow_dns: false,
     allow_rules: [{ cidr: "10.13.17.11", protocol: "tcp", port: 3000, comment: "Forgejo" }],
     deny_rules: [{ protocol: "tcp", port: 25, comment: "Block SMTP" }],
   });
-  assert.equal(allowList.rows[0].cidrEl.value, "10.13.17.11/32", "UI must reflect canonicalized CIDR from server");
-  assert.equal(toasts[toasts.length - 1].msg, "Firewall rules updated live");
+  assert.deepEqual(JSON.parse(JSON.stringify(podObj.egress_policy)), canonicalSavedPolicy);
+  assert.equal(modalClosed, true);
+  assert.equal(podsRefreshed, 1);
+  assert.equal(toasts[toasts.length - 1].msg, "Pod & firewall settings updated");
 
-  // 6. Blank rows skipped in active modes, partially filled invalid rows still caught,
-  //    comment-less protocol-only Deny Rules (icmp/udp/tcp) preserved on create & re-save,
-  //    and switching to Offline ignores hidden blank/incomplete rule rows cleanly:
-  // 6a. Partially filled Allow row (port set without CIDR) in Strict mode still fails validation:
+  // Re-opening Pod Settings with canonicalized 10.13.17.11/32 (or even with bare 10.13.17.11) and saving unchanged omits egress_policy:
+  apiCalls = [];
+  toasts = [];
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(apiCalls.length, 1);
+  assert.equal("egress_policy" in apiCalls[0].opts.body, false, "canonical CIDR equivalence must prevent false egress_policy diff");
+  assert.equal(toasts[toasts.length - 1].msg, "Pod updated");
+
+  vm.runInContext('replacePodFirewallRuleListDOM(modalRoot, "allow", state.pods[0].egress_policy.allow_rules)', sandbox);
+  vm.runInContext('replacePodFirewallRuleListDOM(modalRoot, "deny", state.pods[0].egress_policy.deny_rules)', sandbox);
+
+  // 7. Invalid firewall rule on Save Settings from General tab:
+  //    displays #pod-firewall-error, switches to Runtime tab, does NOT call PUT /api/pods/{id}, and keeps modal open!
+  vm.runInContext("switchTab(generalTab)", sandbox);
+  assert.equal(generalTab.active, true);
+  assert.equal(runtimeTab.active, false);
+  assert.equal(runtimePane.hidden, true);
+
   const partialAllow = vm.runInContext('addPodFirewallRuleRow("allow", modalRoot)', sandbox);
   assert.equal(partialAllow.dataset.fwUntouched, "1");
   partialAllow.portEl.typeIn("5432");
   assert.equal(partialAllow.dataset.fwUntouched, undefined, "typing into port clears fwUntouched");
-  assert.equal(await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox), false);
-  assert.equal(errEl.hidden, false, "partially filled allow row without CIDR must show error in Strict mode");
 
-  // 6b. Blank Allow row and untouched blank Deny row are skipped in Strict/Standard mode:
+  apiCalls = [];
+  toasts = [];
+  modalClosed = false;
+  podsRefreshed = 0;
+  const snapshotBeforeInvalid = JSON.stringify(podObj.egress_policy);
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(apiCalls.length, 0, "invalid firewall rule must not call PUT /api/pods/{id}");
+  assert.equal(modalClosed, false, "modal must stay open on validation error");
+  assert.equal(podsRefreshed, 0);
+  assert.equal(errEl.hidden, false, "#pod-firewall-error must be shown");
+  assert.ok(errEl.textContent.includes("CIDR or IP is required"), "unexpected error: " + errEl.textContent);
+  assert.equal(runtimeTab.active, true, "must switch to Runtime tab so error is visible");
+  assert.equal(generalTab.active, false);
+  assert.equal(runtimePane.hidden, false, "Runtime pane must be unhidden");
+  assert.equal(generalPane.hidden, true);
+  assert.equal(JSON.stringify(podObj.egress_policy), snapshotBeforeInvalid, "Pod must not be mutated on validation error");
+
+  // 8. Blank Allow row and untouched blank Deny row are skipped; allow_dns toggle sends updated policy;
+  //    and server failure keeps modal open and shows error in #pod-firewall-error on Runtime tab:
   partialAllow.portEl.typeIn("");
   const untouchedDeny = vm.runInContext('addPodFirewallRuleRow("deny", modalRoot)', sandbox);
   assert.equal(untouchedDeny.dataset.fwUntouched, "1");
-  apiCalls = [];
-  nextApiImpl = async (url, opts) => ({
-    egress_policy: opts.body,
-    applied: "live",
-  });
-  assert.equal(await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox), true);
-  assert.equal(errEl.hidden, true);
-  assert.equal(apiCalls.length, 1);
-  assert.equal(apiCalls[0].opts.body.allow_rules.length, 1, "blank allow row must be skipped");
-  assert.equal(apiCalls[0].opts.body.deny_rules.length, 1, "untouched blank deny row must be skipped");
+  dnsCb.checked = true;
 
-  // 6c. Comment-less protocol-only Deny Rule (e.g. { protocol: "icmp" } without CIDR, port, or comment):
-  //     1) Creating via + Add Deny Rule -> changing protocol to "icmp" clears fwUntouched and saves { protocol: "icmp" },
-  //        while an untouched sibling + Add Deny Rule row is still skipped!
+  // First verify backend PUT failure keeps modal open, populates #pod-firewall-error, sets fwApplyPending="1",
+  // disables submitBtn with "Saving…" while in flight (blocking concurrent savePod calls!), and restores submitBtn in finally:
+  vm.runInContext("switchTab(generalTab)", sandbox);
+  apiCalls = [];
+  modalClosed = false;
+  let rejectInFlightPut;
+  nextApiImpl = () =>
+    new Promise((_, reject) => {
+      rejectInFlightPut = reject;
+    });
+  const firstSavePromise = vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(podForm._podSaving, true, "form._podSaving must be true while PUT is in flight");
+  assert.equal(submitBtn.disabled, true, "submit button must be disabled while PUT is in flight");
+  assert.equal(submitBtn.textContent, "Saving…", "submit button must show Saving… while in flight");
+
+  // Concurrent double-submit while first PUT is in flight must return early without firing a 2nd API call:
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(apiCalls.length, 1, "concurrent savePod call must be blocked while in flight");
+
+  rejectInFlightPut(new Error("nftables reload failed"));
+  await firstSavePromise;
+  assert.equal(podForm._podSaving, false, "form._podSaving must reset in finally");
+  assert.equal(submitBtn.disabled, false, "submit button must re-enable after PUT failure");
+  assert.equal(submitBtn.textContent, "Save Changes", "submit button label must restore after PUT failure");
+  assert.equal(podForm.dataset.fwApplyPending, "1", "failed firewall PUT must latch fwApplyPending=1");
+  assert.equal(modalClosed, false, "modal must remain open when PUT /api/pods/{id} fails");
+  assert.equal(errEl.hidden, false);
+  assert.equal(errEl.textContent, "nftables reload failed");
+  assert.equal(runtimeTab.active, true, "must switch to Runtime tab on firewall PUT error");
+  assert.equal(runtimePane.hidden, false);
+
+  // Even if state.pods refreshed to match the draft before retry, fwApplyPending="1" forces body.egress_policy to be sent on retry
+  // and clears fwApplyPending once PUT /api/pods/{id} succeeds:
+  const prevStoredPolicy = podObj.egress_policy;
+  podObj.egress_policy = JSON.parse(JSON.stringify(apiCalls[0].opts.body.egress_policy));
+  apiCalls = [];
+  toasts = [];
+  modalClosed = false;
+  nextApiImpl = async (url, opts) => ({
+    ...podObj,
+    egress_policy: opts.body.egress_policy,
+  });
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(errEl.hidden, true, "successful save clears #pod-firewall-error");
+  assert.equal(podForm.dataset.fwApplyPending, undefined, "successful save clears fwApplyPending");
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(submitBtn.textContent, "Save Changes");
+  assert.equal(modalClosed, true);
+  assert.equal(apiCalls.length, 1);
+  assert.equal("egress_policy" in apiCalls[0].opts.body, true, "fwApplyPending=1 must force retry of egress_policy");
+  assert.equal(apiCalls[0].opts.body.egress_policy.allow_dns, true);
+  assert.equal(apiCalls[0].opts.body.egress_policy.allow_rules.length, 1, "blank allow row must be skipped");
+  assert.equal(apiCalls[0].opts.body.egress_policy.deny_rules.length, 1, "untouched blank deny row must be skipped");
+  assert.equal(toasts[toasts.length - 1].msg, "Pod & firewall settings updated");
+  void prevStoredPolicy;
+
+  // 9. Comment-less protocol-only Deny Rule & typed-then-cleared blank Deny Rule:
+  //    a0) Clicking + Add Deny Rule, typing into Port (clearing fwUntouched), and clearing Port back to ""
+  //        WITHOUT changing .pod-fw-proto keeps fwDefaultProto="1" and skips the visually blank row
+  //        (never saving an accidental blanket { protocol: "tcp" } deny-all-TCP rule!):
+  vm.runInContext('replacePodFirewallRuleListDOM(modalRoot, "allow", state.pods[0].egress_policy.allow_rules)', sandbox);
+  vm.runInContext('replacePodFirewallRuleListDOM(modalRoot, "deny", state.pods[0].egress_policy.deny_rules)', sandbox);
+  const typedClearedDeny = vm.runInContext('addPodFirewallRuleRow("deny", modalRoot)', sandbox);
+  assert.equal(typedClearedDeny.dataset.fwUntouched, "1");
+  assert.equal(typedClearedDeny.dataset.fwDefaultProto, "1");
+  typedClearedDeny.portEl.typeIn("25");
+  assert.equal(typedClearedDeny.dataset.fwUntouched, undefined, "typing into port clears fwUntouched");
+  assert.equal(typedClearedDeny.dataset.fwDefaultProto, "1", "typing into port must preserve fwDefaultProto");
+  typedClearedDeny.portEl.typeIn("");
+
+  apiCalls = [];
+  nextApiImpl = async () => ({ ...podObj });
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(apiCalls.length, 1);
+  assert.equal("egress_policy" in apiCalls[0].opts.body, false, "typed-then-cleared blank deny row with default proto must be skipped");
+
+  //    a) Creating via + Add Deny Rule -> changing protocol to "icmp" clears BOTH fwUntouched and fwDefaultProto
+  //       and saves { protocol: "icmp" }, while an untouched sibling + Add Deny Rule row is still skipped!
+  vm.runInContext('replacePodFirewallRuleListDOM(modalRoot, "allow", state.pods[0].egress_policy.allow_rules)', sandbox);
+  vm.runInContext('replacePodFirewallRuleListDOM(modalRoot, "deny", state.pods[0].egress_policy.deny_rules)', sandbox);
   const icmpDeny = vm.runInContext('addPodFirewallRuleRow("deny", modalRoot)', sandbox);
   assert.equal(icmpDeny.dataset.fwUntouched, "1");
+  assert.equal(icmpDeny.dataset.fwDefaultProto, "1");
   icmpDeny.protoEl.changeTo("icmp");
   assert.equal(icmpDeny.dataset.fwUntouched, undefined, "selecting protocol clears fwUntouched");
+  assert.equal(icmpDeny.dataset.fwDefaultProto, undefined, "selecting protocol clears fwDefaultProto");
   assert.equal(icmpDeny.portEl.disabled, true);
   const extraUntouchedDeny = vm.runInContext('addPodFirewallRuleRow("deny", modalRoot)', sandbox);
   assert.equal(extraUntouchedDeny.dataset.fwUntouched, "1");
 
   apiCalls = [];
   nextApiImpl = async (url, opts) => ({
-    egress_policy: opts.body,
-    applied: "live",
+    ...podObj,
+    egress_policy: opts.body.egress_policy,
   });
-  assert.equal(await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox), true);
+  await vm.runInContext("savePod(podForm)", sandbox);
   assert.equal(errEl.hidden, true);
   assert.equal(apiCalls.length, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body.deny_rules)), [
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body.egress_policy.deny_rules)), [
     { protocol: "tcp", port: 25, comment: "Block SMTP" },
     { protocol: "icmp" },
   ]);
 
-  //     2) Re-saving after replacePodFirewallRuleListDOM loaded the persisted comment-less { protocol: "icmp" }
-  //        (without touching that row, e.g. toggling Allow DNS) preserves { protocol: "icmp" }!
+  //    b) Re-rendering persisted comment-less { protocol: "icmp" } and saving:
+  //       1) Unchanged save omits body.egress_policy (not falsely treating icmp row as blank!).
+  vm.runInContext('replacePodFirewallRuleListDOM(modalRoot, "allow", state.pods[0].egress_policy.allow_rules)', sandbox);
+  vm.runInContext('replacePodFirewallRuleListDOM(modalRoot, "deny", state.pods[0].egress_policy.deny_rules)', sandbox);
   assert.equal(denyList.rows[1].dataset.fwUntouched, undefined, "rendered saved deny row must not have fwUntouched");
-  dnsCb.checked = true;
+  apiCalls = [];
+  nextApiImpl = async () => ({ ...podObj });
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(apiCalls.length, 1);
+  assert.equal("egress_policy" in apiCalls[0].opts.body, false, "unchanged comment-less icmp deny rule must not trigger false diff");
+
+  //       2) Toggling Allow DNS without touching the icmp row preserves { protocol: "icmp" }!
+  dnsCb.checked = false;
   apiCalls = [];
   nextApiImpl = async (url, opts) => ({
-    egress_policy: opts.body,
-    applied: "live",
+    ...podObj,
+    egress_policy: opts.body.egress_policy,
   });
-  assert.equal(await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox), true);
+  await vm.runInContext("savePod(podForm)", sandbox);
   assert.equal(apiCalls.length, 1);
-  assert.equal(apiCalls[0].opts.body.allow_dns, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body.deny_rules)), [
+  assert.equal(apiCalls[0].opts.body.egress_policy.allow_dns, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body.egress_policy.deny_rules)), [
     { protocol: "tcp", port: 25, comment: "Block SMTP" },
     { protocol: "icmp" },
   ]);
 
-  // 6d. Add both a blank allow row AND an incomplete allow row, then switch to Offline
-  //     (which hides #pod-firewall-rules-wrap): Apply Firewall must succeed cleanly!
+  // 10. Offline mode ignores hidden blank/incomplete rule rows on transition, and omits egress_policy when already Offline:
   vm.runInContext('addPodFirewallRuleRow("allow", modalRoot)', sandbox);
   const hiddenPartial = vm.runInContext('addPodFirewallRuleRow("allow", modalRoot)', sandbox);
-  hiddenPartial.portEl.value = "9090";
+  hiddenPartial.portEl.typeIn("9090");
   modeSel.changeTo("offline");
   assert.equal(rulesWrap.hidden, true);
+
   apiCalls = [];
+  toasts = [];
   nextApiImpl = async () => ({
+    ...podObj,
     egress_policy: { mode: "offline" },
-    applied: "restarted",
   });
-  const appliedOffline = await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox);
-  assert.equal(appliedOffline, true);
+  await vm.runInContext("savePod(podForm)", sandbox);
   assert.equal(errEl.hidden, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body)), {
+  assert.equal(apiCalls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body.egress_policy)), {
     mode: "offline",
     allow_rules: [],
     deny_rules: [],
   });
-  assert.equal(podObj.vm_status.state, "reaped");
-  assert.equal(toasts[toasts.length - 1].msg, "Pod restarted with offline network");
-  assert.ok(vmPaneLoads >= 1);
+  assert.equal(toasts[toasts.length - 1].msg, "Pod & firewall settings updated");
 
-  // 7. Sleeping Pod shows "Saved for next boot":
-  modeSel.changeTo("standard");
-  allowList.rows = [];
-  denyList.rows = [];
-  nextApiImpl = async () => ({
-    egress_policy: { mode: "standard" },
-    applied: "on_next_boot",
-  });
-  const appliedNextBoot = await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox);
-  assert.equal(appliedNextBoot, true);
-  assert.equal(toasts[toasts.length - 1].msg, "Saved for next boot");
+  // Re-saving while already Offline (even if existing.egress_policy had stored rules) omits egress_policy:
+  podObj.egress_policy = {
+    mode: "offline",
+    allow_rules: [{ cidr: "10.13.17.11/32", protocol: "tcp", port: 3000 }],
+  };
+  apiCalls = [];
+  toasts = [];
+  await vm.runInContext("savePod(podForm)", sandbox);
+  assert.equal(apiCalls.length, 1);
+  assert.equal("egress_policy" in apiCalls[0].opts.body, false, "unchanged Offline mode must omit egress_policy");
+  assert.equal(toasts[toasts.length - 1].msg, "Pod updated");
 
-  // 8. collectPod(form) never includes egress_policy so savePod never clobbers firewall settings:
-  sandbox.mockPodForm = {
-    _values: { display_name: "Studio", slug: "studio", sandbox_image: "ratchet-sandbox:latest", idle_reap_seconds: "120" },
+  // 11. Non-restore POST /api/pods create branch also guards double-submit and toggles "Creating…" -> "Create Pod":
+  const createBtn = { disabled: false, textContent: "Create Pod" };
+  sandbox.createPodForm = {
+    dataset: { podId: "", form: "pod" },
+    _values: { display_name: "New Pod", slug: "new-pod", sandbox_image: "ratchet-sandbox:latest", idle_reap_seconds: "120" },
+    closest(sel) { return sel === ".modal" ? modalEl : null; },
     querySelector(sel) {
+      if (sel === 'button[type="submit"]') return createBtn;
       if (sel === '[name="allow_privileged"]') return { checked: false };
       return null;
     },
   };
-  const collected = JSON.parse(JSON.stringify(vm.runInContext("collectPod(mockPodForm)", sandbox)));
+  apiCalls = [];
+  let resolveCreate;
+  nextApiImpl = () =>
+    new Promise((resolve) => {
+      resolveCreate = resolve;
+    });
+  const createPromise = vm.runInContext("savePod(createPodForm)", sandbox);
+  assert.equal(sandbox.createPodForm._podSaving, true);
+  assert.equal(createBtn.disabled, true);
+  assert.equal(createBtn.textContent, "Creating…");
+  await vm.runInContext("savePod(createPodForm)", sandbox);
+  assert.equal(apiCalls.length, 1, "concurrent POST /api/pods must be blocked while in flight");
+  assert.equal(apiCalls[0].url, "/api/pods");
+  resolveCreate({ id: "pod-new" });
+  await createPromise;
+  assert.equal(sandbox.createPodForm._podSaving, false);
+  assert.equal(createBtn.disabled, false);
+  assert.equal(createBtn.textContent, "Create Pod");
+
+  // 12. collectPod(form) never includes egress_policy on its own:
+  const collected = JSON.parse(JSON.stringify(vm.runInContext("collectPod(podForm)", sandbox)));
   assert.equal("egress_policy" in collected, false, "collectPod must never overwrite egress_policy");
 })().catch((err) => {
   console.error(err);
@@ -2651,7 +2995,13 @@ vm.runInContext(process.env.COLLECT_POD, sandbox);
 `
 
 	cmd := exec.Command(nodeBin, "-e", script)
-	cmd.Env = append(os.Environ(), "FW_SECTION="+fwSection, "COLLECT_POD="+collectPodJS)
+	cmd.Env = append(
+		os.Environ(),
+		"SWITCH_TAB="+switchTabJS,
+		"FW_SECTION="+fwSection,
+		"COLLECT_POD="+collectPodJS,
+		"SAVE_POD="+savePodJS,
+	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Pod Firewall UI VM test failed: %v\n%s", err, string(out))
 	}

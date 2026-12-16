@@ -1504,7 +1504,8 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 			_ = s.deps.Sandbox.ResetPodVM(r.Context(), updated)
 		} else if egressPolicyProvided {
 			if _, ferr := s.applyPodFirewallAfterPersist(r.Context(), updated); ferr != nil {
-				writeError(w, http.StatusInternalServerError, ferr.Error())
+				s.restorePodEgressPolicy(r.Context(), existing.ID, existing.EgressPolicy)
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to apply pod firewall: %v", ferr))
 				return
 			}
 		}

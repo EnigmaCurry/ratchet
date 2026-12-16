@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -278,6 +279,74 @@ func TestPodFirewallEndpointAndUpdatePod(t *testing.T) {
 		t.Fatalf("expected PUT egress_policy crossing offline->standard to ResetPodVM(%q), got %v", pod.ID, sb.resetPods)
 	}
 	sb.mu.Unlock()
+
+	// 6. Rollback on runtime apply failure (ApplyPodFirewall / ResetPodVM returning error):
+	//    6a. PUT /api/pods/{podID}/firewall returns 500 AND rolls back pods.egress_policy to previous standard mode!
+	sb.mu.Lock()
+	sb.firewallNeedsReset = false
+	sb.firewallLive = false
+	sb.firewallErr = errors.New("nft reload failed")
+	sb.mu.Unlock()
+
+	recFailFw := doReq(owner.ID, http.MethodPut, "/api/pods/"+pod.ID+"/firewall", `{"mode":"strict","allow_dns":false}`, nil)
+	if recFailFw.Code != http.StatusInternalServerError {
+		t.Fatalf("PUT /firewall with ApplyPodFirewall error status = %d, want 500 (%s)", recFailFw.Code, recFailFw.Body.String())
+	}
+	afterFailFw, err := st.GetPod(ctx, pod.ID)
+	if err != nil {
+		t.Fatalf("GetPod afterFailFw: %v", err)
+	}
+	if afterFailFw.EgressPolicy == nil || afterFailFw.EgressPolicy.Mode != model.EgressModeStandard {
+		t.Fatalf("expected PUT /firewall failure to roll back EgressPolicy to standard, got %#v", afterFailFw.EgressPolicy)
+	}
+
+	//    6b. PUT /api/pods/{podID} with egress_policy returns 500 AND rolls back pods.egress_policy
+	//        (including on an unlocked encrypted Pod without corrupting sealed env_json!),
+	//        and a subsequent retry once ApplyPodFirewall recovers succeeds cleanly!
+	recFailPut := doReq(owner.ID, http.MethodPut, "/api/pods/"+encPod.ID, `{"display_name":"Secret FW","egress_policy":{"mode":"offline"}}`, nil)
+	if recFailPut.Code != http.StatusInternalServerError {
+		t.Fatalf("PUT /pods/{id} with ApplyPodFirewall error status = %d, want 500 (%s)", recFailPut.Code, recFailPut.Body.String())
+	}
+	encRolledBack, err := st.GetPod(ctx, encPod.ID)
+	if err != nil {
+		t.Fatalf("GetPod encRolledBack: %v", err)
+	}
+	if encRolledBack.EgressPolicy == nil || encRolledBack.EgressPolicy.Mode != model.EgressModeStrict {
+		t.Fatalf("expected PUT /pods/{id} failure to roll back EgressPolicy to strict, got %#v", encRolledBack.EgressPolicy)
+	}
+	if encRolledBack.Env["SECRET_TOKEN"] != "keep-me" {
+		t.Fatalf("encrypted env corrupted after firewall rollback: %+v", encRolledBack.Env)
+	}
+
+	//    6c. ResetPodVM failure on offline transition also rolls back pods.egress_policy, and retry succeeds:
+	sb.mu.Lock()
+	sb.firewallErr = nil
+	sb.firewallNeedsReset = true
+	sb.resetErr = errors.New("docker container stop timeout")
+	sb.mu.Unlock()
+
+	recFailReset := doReq(owner.ID, http.MethodPut, "/api/pods/"+pod.ID, `{"display_name":"Net Box","egress_policy":{"mode":"offline"}}`, nil)
+	if recFailReset.Code != http.StatusInternalServerError {
+		t.Fatalf("PUT /pods/{id} with ResetPodVM error status = %d, want 500 (%s)", recFailReset.Code, recFailReset.Body.String())
+	}
+	afterFailReset, _ := st.GetPod(ctx, pod.ID)
+	if afterFailReset.EgressPolicy == nil || afterFailReset.EgressPolicy.Mode != model.EgressModeStandard {
+		t.Fatalf("expected ResetPodVM failure to roll back EgressPolicy to standard, got %#v", afterFailReset.EgressPolicy)
+	}
+
+	sb.mu.Lock()
+	sb.resetErr = nil
+	sb.resetPods = nil
+	sb.mu.Unlock()
+
+	recRetry := doReq(owner.ID, http.MethodPut, "/api/pods/"+pod.ID, `{"display_name":"Net Box","egress_policy":{"mode":"offline"}}`, nil)
+	if recRetry.Code != http.StatusOK {
+		t.Fatalf("PUT /pods/{id} retry after recovery status = %d: %s", recRetry.Code, recRetry.Body.String())
+	}
+	afterRetry, _ := st.GetPod(ctx, pod.ID)
+	if afterRetry.EgressPolicy == nil || afterRetry.EgressPolicy.Mode != model.EgressModeOffline {
+		t.Fatalf("after retry EgressPolicy = %#v, want offline", afterRetry.EgressPolicy)
+	}
 }
 
 func TestPodArchiveEgressPolicyRoundTripAndValidation(t *testing.T) {

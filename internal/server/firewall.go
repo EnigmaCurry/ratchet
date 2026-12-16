@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"log"
 	"net/http"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -48,6 +50,32 @@ func (s *Server) applyPodFirewallAfterPersist(ctx context.Context, pod model.Pod
 	return "on_next_boot", nil
 }
 
+// restorePodEgressPolicy rolls back pods.egress_policy in SQLite to prev when
+// live runtime enforcement (applyPodFirewallAfterPersist) fails, keeping stored
+// policy aligned with active container enforcement without touching env_json.
+func (s *Server) restorePodEgressPolicy(ctx context.Context, podID string, prev *model.PodEgressPolicy) {
+	rbCtx := context.WithoutCancel(ctx)
+	if fwStore, ok := s.deps.Store.(podEgressPolicyStore); ok {
+		if _, err := fwStore.UpdatePodEgressPolicy(rbCtx, podID, prev); err != nil {
+			log.Printf("ratchet [ERROR] firewall rollback for pod %s: %v", podID, err)
+		}
+		return
+	}
+	fresh, err := s.deps.Store.GetPod(rbCtx, podID)
+	if err != nil {
+		log.Printf("ratchet [ERROR] firewall rollback get pod %s: %v", podID, err)
+		return
+	}
+	if s.isPodLocked(fresh) {
+		log.Printf("ratchet [WARN] firewall rollback skipped for locked pod %s", podID)
+		return
+	}
+	fresh.EgressPolicy = prev
+	if _, err := s.deps.Store.UpdatePod(rbCtx, fresh); err != nil {
+		log.Printf("ratchet [ERROR] firewall rollback update pod %s: %v", podID, err)
+	}
+}
+
 // handleUpdatePodFirewall validates, persists, and live-applies a Pod's
 // outbound network firewall policy (PUT /api/pods/{podID}/firewall).
 func (s *Server) handleUpdatePodFirewall(w http.ResponseWriter, r *http.Request) {
@@ -74,6 +102,7 @@ func (s *Server) handleUpdatePodFirewall(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	prevPolicy := pod.EgressPolicy
 	var updated model.Pod
 	if fwStore, ok := s.deps.Store.(podEgressPolicyStore); ok {
 		updated, err = fwStore.UpdatePodEgressPolicy(r.Context(), pod.ID, &cleanPolicy)
@@ -91,6 +120,7 @@ func (s *Server) handleUpdatePodFirewall(w http.ResponseWriter, r *http.Request)
 			s.writeStoreError(w, model.ErrPodLocked)
 			return
 		}
+		prevPolicy = freshPod.EgressPolicy
 		freshPod.EgressPolicy = &cleanPolicy
 		updated, err = s.deps.Store.UpdatePod(r.Context(), freshPod)
 		if err != nil {
@@ -105,7 +135,8 @@ func (s *Server) handleUpdatePodFirewall(w http.ResponseWriter, r *http.Request)
 
 	applied, err := s.applyPodFirewallAfterPersist(r.Context(), updated)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		s.restorePodEgressPolicy(r.Context(), pod.ID, prevPolicy)
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to apply pod firewall: %v", err))
 		return
 	}
 

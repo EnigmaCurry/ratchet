@@ -334,7 +334,13 @@ func (m *SandboxManager) ApplyPodFirewall(ctx context.Context, pod model.Pod) (l
 	ps := m.getPodState(podKey(pod))
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
+	prevPod := ps.pod
 	ps.pod = pod
+	defer func() {
+		if err != nil {
+			ps.pod = prevPod
+		}
+	}()
 
 	insp, err := m.docker.InspectContainer(ctx, PodContainerName(pod))
 	if errors.Is(err, ErrNotFound) || (err == nil && !insp.State.Running) {

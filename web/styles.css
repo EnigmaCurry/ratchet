@@ -7184,10 +7184,6 @@ body.ws-narrow .ws-close-wide { display: none; }
   color: var(--red, #ff7b72);
   font-size: 12.5px;
 }
-.pod-firewall-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 12px;
+.pod-firewall-error[hidden] {
+  display: none !important;
 }
