@@ -59,9 +59,22 @@ async function serve(timeline) {
 // A headless Chromium driven over the DevTools protocol on a pipe (file
 // descriptors 3 and 4, messages ending in a zero byte): no port, no WebSocket.
 class Chrome {
-  static async launch({ bin, gpu }) {
+  static async launch(opts) {
+    try {
+      return await Chrome.start(opts, []);
+    } catch (err) {
+      // In a container Chromium cannot build its own sandbox (Ratchet's Pods
+      // are one such place, and Ratchet starts its browser there the same
+      // way). The only pages loaded are this tool's own, from this machine.
+      if (!/No usable sandbox/.test(err.message)) throw err;
+      return Chrome.start(opts, ["--no-sandbox", "--disable-dev-shm-usage"]);
+    }
+  }
+
+  static async start({ bin, gpu }, extra) {
     const dir = await mkdtemp(join(tmpdir(), "avatar-video-"));
     const args = [
+      ...extra,
       "--headless=new",
       "--remote-debugging-pipe",
       `--user-data-dir=${dir}`,
@@ -97,9 +110,14 @@ class Chrome {
       throw new Error(`cannot start a browser (tried ${names.join(", ")}); set CHROME to a Chromium or Chrome binary`);
     }
     const chrome = new Chrome(child, dir);
-    const { targetInfos } = await chrome.send("Target.getTargets");
-    const page = targetInfos.find((t) => t.type === "page") || (await chrome.send("Target.createTarget", { url: "about:blank" }));
-    chrome.session = (await chrome.send("Target.attachToTarget", { targetId: page.targetId, flatten: true })).sessionId;
+    try {
+      const { targetInfos } = await chrome.send("Target.getTargets");
+      const page = targetInfos.find((t) => t.type === "page") || (await chrome.send("Target.createTarget", { url: "about:blank" }));
+      chrome.session = (await chrome.send("Target.attachToTarget", { targetId: page.targetId, flatten: true })).sessionId;
+    } catch (err) {
+      await chrome.close();
+      throw err;
+    }
     return chrome;
   }
 
@@ -111,10 +129,13 @@ class Chrome {
     this.waiting = new Map();
     this.problems = [];
     let log = "";
-    child.stderr.on("data", (d) => (log = (log + d).slice(-2000)));
+    this.dead = ""; // why the browser stopped, once it has
+    child.stderr.on("data", (d) => (log = (log + d).slice(-4000)));
     child.stdio[3].on("error", () => {});
     child.on("exit", () => {
-      for (const w of this.waiting.values()) w.reject(new Error("the browser exited: " + (log.trim().split("\n").pop() || "no message")));
+      const fatal = log.split("\n").find((l) => /FATAL|No usable sandbox/.test(l));
+      this.dead = "the browser exited: " + (fatal || log.trim().split("\n").pop() || "no message").slice(0, 300);
+      for (const w of this.waiting.values()) w.reject(new Error(this.dead));
       this.waiting.clear();
     });
     let pending = [];
@@ -147,7 +168,7 @@ class Chrome {
   send(method, params = {}) {
     const id = ++this.nextId;
     return new Promise((resolveSend, reject) => {
-      if (this.child.exitCode != null) return reject(new Error("the browser is not running"));
+      if (this.dead) return reject(new Error(this.dead));
       this.waiting.set(id, { resolve: resolveSend, reject, method });
       this.child.stdio[3].write(JSON.stringify({ id, method, params, sessionId: this.session }) + "\0");
     });
