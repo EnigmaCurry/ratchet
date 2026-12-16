@@ -375,9 +375,6 @@ func (f *fakeStore) ReorderPodBots(ctx context.Context, podID string, botIDs []s
 func (f *fakeStore) AppendMessage(ctx context.Context, msg model.Message) (model.Message, error) {
 	return msg, nil
 }
-func (f *fakeStore) MarkToolErrorResolved(ctx context.Context, botID, toolCallID, resolution string) (model.Message, error) {
-	return model.Message{}, nil
-}
 func (f *fakeStore) ListMessages(ctx context.Context, botID string, beforeSeq int64, limit int) ([]model.Message, error) {
 	return nil, nil
 }

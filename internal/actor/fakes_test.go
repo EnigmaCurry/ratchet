@@ -287,39 +287,6 @@ func (s *fakeStore) AppendMessage(ctx context.Context, m model.Message) (model.M
 	s.messages[m.BotID] = append(s.messages[m.BotID], m)
 	return m, nil
 }
-func (s *fakeStore) MarkToolErrorResolved(ctx context.Context, botID, toolCallID, resolution string) (model.Message, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if strings.TrimSpace(botID) == "" || strings.TrimSpace(toolCallID) == "" {
-		return model.Message{}, fmt.Errorf("bot_id and tool_call_id are required")
-	}
-	resolution = model.CapToolErrorResolution(resolution)
-	if _, ok := s.bots[botID]; !ok {
-		return model.Message{}, errFakeNotFound
-	}
-	msgs := s.messages[botID]
-	foundAny := false
-	lastRole := ""
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].ToolCallID == toolCallID {
-			foundAny = true
-			lastRole = msgs[i].Role
-			if msgs[i].Role == "tool" {
-				if !msgs[i].ToolErrorResolved && (msgs[i].EventType != model.EventToolResult || !model.IsToolResultError(msgs[i].Content)) {
-					return model.Message{}, fmt.Errorf("tool call %q: %w", toolCallID, model.ErrNotFailedToolResult)
-				}
-				msgs[i].ToolErrorResolved = true
-				msgs[i].ToolErrorResolution = resolution
-				s.messages[botID] = msgs
-				return msgs[i], nil
-			}
-		}
-	}
-	if foundAny {
-		return model.Message{}, fmt.Errorf("message for tool_call_id %q has role %q, want \"tool\": %w", toolCallID, lastRole, errFakeNotFound)
-	}
-	return model.Message{}, fmt.Errorf("tool call %q not found for bot %q: %w", toolCallID, botID, errFakeNotFound)
-}
 func (s *fakeStore) ListMessages(ctx context.Context, botID string, beforeSeq int64, limit int) ([]model.Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1946,8 +1913,6 @@ func (f *fakeCompactor) BuildPromptMessages(systemPrefix string, cp *model.Check
 			content = model.FormatBotMessagePrompt(m.Sender, m.SenderPodSlug, crossPod, content)
 		} else if m.EventType == model.EventTaskEvent {
 			content = model.FormatTaskEventContent(m.Content)
-		} else if m.Role == "tool" {
-			content = model.FormatToolResultForPrompt(m.Content, m.ToolCallID, m.ToolErrorResolved)
 		}
 		out = append(out, model.ChatMessage{Role: m.Role, Content: content, ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID})
 	}

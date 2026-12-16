@@ -3225,156 +3225,6 @@ func TestMigrateLegacyMessagesAddsToolErrorResolutionColumns(t *testing.T) {
 	if msgs[0].ToolErrorResolved || msgs[0].ToolErrorResolution != "" {
 		t.Fatalf("expected default unresolved state on migrated row, got %+v", msgs[0])
 	}
-
-	updated, err := s.MarkToolErrorResolved(ctx, "bot-leg", "call_legacy_1", "Installed package via mise")
-	if err != nil {
-		t.Fatalf("MarkToolErrorResolved: %v", err)
-	}
-	if !updated.ToolErrorResolved || updated.ToolErrorResolution != "Installed package via mise" {
-		t.Fatalf("unexpected updated message: %+v", updated)
-	}
-}
-
-func TestMarkToolErrorResolvedScopingAndRoleValidation(t *testing.T) {
-	s := newTestStore(t)
-	ctx := context.Background()
-	pod := mustCreatePod(t, s, "resolve-scope")
-	botA := mustCreateBot(t, s, pod.ID, "alpha")
-	botB := mustCreateBot(t, s, pod.ID, "beta")
-
-	asstMsg, err := s.AppendMessage(ctx, model.Message{
-		BotID:     botA.ID,
-		PodID:     pod.ID,
-		Role:      "assistant",
-		EventType: model.EventAssistant,
-		ToolCalls: []model.ToolCall{{ID: "call_a1", Type: "function", Function: model.ToolCallFunction{Name: "bash", Arguments: `{"command":"false"}`}}},
-	})
-	if err != nil {
-		t.Fatalf("append assistant: %v", err)
-	}
-	_ = asstMsg
-
-	toolMsg, err := s.AppendMessage(ctx, model.Message{
-		BotID:      botA.ID,
-		PodID:      pod.ID,
-		Role:       "tool",
-		EventType:  model.EventToolResult,
-		Content:    "exit_code: 1\ncommand failed searchabletoken",
-		ToolCallID: "call_a1",
-	})
-	if err != nil {
-		t.Fatalf("append tool: %v", err)
-	}
-
-	// Non-tool row carrying a tool_call_id must be rejected.
-	if _, err := s.AppendMessage(ctx, model.Message{
-		BotID:      botA.ID,
-		PodID:      pod.ID,
-		Role:       "user",
-		EventType:  model.EventUserMessage,
-		Content:    "not a tool result",
-		ToolCallID: "call_not_tool",
-	}); err != nil {
-		t.Fatalf("append user: %v", err)
-	}
-	if _, err := s.MarkToolErrorResolved(ctx, botA.ID, "call_not_tool", "note"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("non-tool MarkToolErrorResolved = %v, want ErrNotFound", err)
-	}
-
-	// Non-error tool results and non-EventToolResult tool rows must be rejected with ErrNotFailedToolResult.
-	if _, err := s.AppendMessage(ctx, model.Message{
-		BotID:      botA.ID,
-		PodID:      pod.ID,
-		Role:       "tool",
-		EventType:  model.EventToolResult,
-		Content:    "exit_code: 0\nall good",
-		ToolCallID: "call_ok_tool",
-	}); err != nil {
-		t.Fatalf("append ok tool: %v", err)
-	}
-	if _, err := s.MarkToolErrorResolved(ctx, botA.ID, "call_ok_tool", "note"); !errors.Is(err, model.ErrNotFailedToolResult) {
-		t.Fatalf("non-error tool MarkToolErrorResolved = %v, want ErrNotFailedToolResult", err)
-	}
-	if _, err := s.AppendMessage(ctx, model.Message{
-		BotID:      botA.ID,
-		PodID:      pod.ID,
-		Role:       "tool",
-		EventType:  model.EventInterviewPrompt,
-		Content:    "error: looks like error prefix on interview prompt",
-		ToolCallID: "call_interview_tool",
-	}); err != nil {
-		t.Fatalf("append interview tool: %v", err)
-	}
-	if _, err := s.MarkToolErrorResolved(ctx, botA.ID, "call_interview_tool", "note"); !errors.Is(err, model.ErrNotFailedToolResult) {
-		t.Fatalf("non-EventToolResult MarkToolErrorResolved = %v, want ErrNotFailedToolResult", err)
-	}
-
-	// Wrong-bot scoping must be rejected and leave botA's message untouched.
-	if _, err := s.MarkToolErrorResolved(ctx, botB.ID, "call_a1", "hijack"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("wrong-bot MarkToolErrorResolved = %v, want ErrNotFound", err)
-	}
-	// Unknown tool_call_id and empty args rejected.
-	if _, err := s.MarkToolErrorResolved(ctx, botA.ID, "call_missing", "note"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("missing tool_call_id = %v, want ErrNotFound", err)
-	}
-	if _, err := s.MarkToolErrorResolved(ctx, "", "call_a1", "note"); err == nil {
-		t.Fatal("expected error for empty botID")
-	}
-	if _, err := s.MarkToolErrorResolved(ctx, botA.ID, "   ", "note"); err == nil {
-		t.Fatal("expected error for empty toolCallID")
-	}
-
-	// Valid resolution on owning bot succeeds and round-trips across all message queries.
-	note := "Installed jq and reran build"
-	resolved, err := s.MarkToolErrorResolved(ctx, botA.ID, "call_a1", note)
-	if err != nil {
-		t.Fatalf("MarkToolErrorResolved: %v", err)
-	}
-	if resolved.Seq != toolMsg.Seq || !resolved.ToolErrorResolved || resolved.ToolErrorResolution != note {
-		t.Fatalf("MarkToolErrorResolved returned %+v", resolved)
-	}
-
-	checkSlice := func(label string, msgs []model.Message) {
-		t.Helper()
-		for _, m := range msgs {
-			if m.Seq == toolMsg.Seq {
-				if !m.ToolErrorResolved || m.ToolErrorResolution != note {
-					t.Fatalf("%s message = %+v, want resolved with %q", label, m, note)
-				}
-				return
-			}
-		}
-		t.Fatalf("%s did not return seq %d", label, toolMsg.Seq)
-	}
-	list, err := s.ListMessages(ctx, botA.ID, 0, 10)
-	if err != nil {
-		t.Fatalf("ListMessages: %v", err)
-	}
-	checkSlice("ListMessages", list)
-
-	after, err := s.ListMessagesAfterSeq(ctx, botA.ID, 0)
-	if err != nil {
-		t.Fatalf("ListMessagesAfterSeq: %v", err)
-	}
-	checkSlice("ListMessagesAfterSeq", after)
-
-	rng, err := s.ListMessagesRange(ctx, botA.ID, toolMsg.Seq, 1)
-	if err != nil {
-		t.Fatalf("ListMessagesRange: %v", err)
-	}
-	checkSlice("ListMessagesRange", rng)
-
-	fts, err := s.SearchMessagesFTS(ctx, botA.ID, "searchabletoken", 5)
-	if err != nil {
-		t.Fatalf("SearchMessagesFTS: %v", err)
-	}
-	checkSlice("SearchMessagesFTS", fts)
-
-	hist, err := s.SearchBotHistory(ctx, botA.ID, 0, 0, 10, "searchabletoken")
-	if err != nil {
-		t.Fatalf("SearchBotHistory: %v", err)
-	}
-	checkSlice("SearchBotHistory", hist)
 }
 
 func TestEncryptedPodToolErrorResolutionAADLockedAndMigration(t *testing.T) {
@@ -3404,27 +3254,21 @@ func TestEncryptedPodToolErrorResolutionAADLockedAndMigration(t *testing.T) {
 		t.Fatalf("CreateBot: %v", err)
 	}
 
+	// Use the same plaintext string to verify distinct AAD scopes produce ciphertext
+	// bound strictly to "messages.tool_error_resolution" (cannot open under "messages.content").
 	secret := "error: sensitive path /workspace/secrets/api.token missing"
 	msg, err := s.AppendMessage(ctx, model.Message{
-		BotID:      bot.ID,
-		PodID:      pod.ID,
-		Role:       "tool",
-		EventType:  model.EventToolResult,
-		Content:    secret,
-		ToolCallID: "call_enc_1",
+		BotID:               bot.ID,
+		PodID:               pod.ID,
+		Role:                "tool",
+		EventType:           model.EventToolResult,
+		Content:             secret,
+		ToolCallID:          "call_enc_1",
+		ToolErrorResolved:   true,
+		ToolErrorResolution: secret,
 	})
 	if err != nil {
 		t.Fatalf("AppendMessage: %v", err)
-	}
-
-	// Use the same plaintext string to verify distinct AAD scopes produce ciphertext
-	// bound strictly to "messages.tool_error_resolution" (cannot open under "messages.content").
-	updated, err := s.MarkToolErrorResolved(ctx, bot.ID, "call_enc_1", secret)
-	if err != nil {
-		t.Fatalf("MarkToolErrorResolved: %v", err)
-	}
-	if !updated.ToolErrorResolved || updated.ToolErrorResolution != secret {
-		t.Fatalf("updated = %+v", updated)
 	}
 
 	raw, err := sql.Open("sqlite", dbPath)
@@ -3472,12 +3316,9 @@ func TestEncryptedPodToolErrorResolutionAADLockedAndMigration(t *testing.T) {
 	}
 	legacySeq, _ := res.LastInsertId()
 
-	// Lock the pod: normal reads/writes return ErrPodLocked, and locked-safe row
+	// Lock the pod: normal reads return ErrPodLocked, and locked-safe row
 	// scans fail closed to empty resolution text while keeping ToolErrorResolved=true.
 	vt.LockPod(pod.ID)
-	if _, err := s.MarkToolErrorResolved(ctx, bot.ID, "call_enc_1", "while locked"); !errors.Is(err, model.ErrPodLocked) {
-		t.Fatalf("locked MarkToolErrorResolved = %v, want ErrPodLocked", err)
-	}
 	if _, err := s.ListMessages(ctx, bot.ID, 0, 10); !errors.Is(err, model.ErrPodLocked) {
 		t.Fatalf("locked ListMessages = %v, want ErrPodLocked", err)
 	}

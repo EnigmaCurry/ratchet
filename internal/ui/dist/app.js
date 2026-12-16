@@ -220,8 +220,6 @@ const state = {
   interviewDrafts: new Map(), // interviewId -> draft state
   secretDrafts: new Map(), // secretId -> { value, reveal, multiline, submitting } (RAM-only, never persisted)
   dismissingAlerts: new Set(), // alertId currently being dismissed
-  openToolFailures: new Set(), // "tf:<botId>:<key>" expanded inline failed-tool cards (RAM-only)
-  resolvingToolErrors: new Set(), // "<botId>:<toolCallId>" manual UI tool-error resolves in flight (RAM-only)
   warnedAutoLockLeases: new Set(), // "<podId>@<unlockedUntil>" leases already toasted on <20% remaining time
   mermaidCache: new Map(), // source -> renderedSVG (or sentinel on failure)
   mermaidInflight: new Map(), // source -> in-flight render Promise
@@ -3431,14 +3429,6 @@ function purgeLockedPodClientState(podId) {
       state.secretDrafts.delete(sid);
     }
     for (const aid of alertIds) state.dismissingAlerts.delete(aid);
-    for (const k of [...state.openToolFailures]) {
-      if (k.startsWith("tf:" + botId + ":")) state.openToolFailures.delete(k);
-    }
-    if (state.resolvingToolErrors) {
-      for (const rk of [...state.resolvingToolErrors]) {
-        if (rk.startsWith(botId + ":")) state.resolvingToolErrors.delete(rk);
-      }
-    }
 
     // Drop the thread entirely: zero plaintext messages/checkpoints/pausedEvents.
     state.threads.delete(botId);
@@ -6424,79 +6414,9 @@ function detectToolFailure(toolName, resultText) {
   return null;
 }
 
-function renderTurnFailures(failedEntries, botId, turnKey) {
-  if (!failedEntries || !failedEntries.length) return "";
-  const allResolved = failedEntries.every((e) => e.resolved);
-  const realBotId = String(botId || "").trim();
-  const pod = realBotId && typeof findPodForBot === "function" ? findPodForBot(realBotId) : null;
-  const canResolve =
-    Boolean(realBotId) &&
-    !(pod && typeof isPodLocked === "function" && isPodLocked(pod)) &&
-    !(pod && String(pod.role || "").toLowerCase() === "viewer");
-  const cards = failedEntries
-    .map((e) => {
-      const f = e.failure;
-      const failKey = `tf:${realBotId || "bot"}:${turnKey}:${e.id || e.index}`;
-      const open = state.openToolFailures.has(failKey);
-      if (e.resolved) {
-        const toolLabel = e.toolName ? `${toolIcon(e.toolName)} ${e.toolName}` : "↩ tool";
-        const noteText = e.resolution || "";
-        const fallbackSummary = !noteText && e.summary && e.summary !== e.toolName ? e.summary : "";
-        return `
-        <div class="tool-fail-card resolved ${open ? "open" : ""}" data-fail-key="${escAttr(failKey)}">
-          <button type="button" class="tool-fail-head tool-fail-resolved-head" data-action="toggle-tool-fail" data-key="${escAttr(failKey)}" aria-expanded="${open ? "true" : "false"}">
-            <span class="tool-fail-badge resolved">✓ Resolved</span>
-            <span class="tool-fail-resolved-tool mono">${esc(toolLabel)}</span>
-            ${noteText ? `<span class="tool-fail-resolution" title="${escAttr(noteText)}">— ${esc(noteText)}</span>` : fallbackSummary ? `<span class="tool-fail-resolution faint mono">${esc(fallbackSummary)}</span>` : ""}
-            <span class="tool-fail-chev" aria-hidden="true">${open ? "▾" : "▸"}</span>
-          </button>
-          ${
-            open
-              ? `<div class="tool-fail-detail resolved">
-                  ${noteText ? `<div class="activity-step-subhead">Resolution</div><div class="tool-fail-pre resolved-note">${esc(noteText)}</div>` : ""}
-                  ${e.argsText ? `<div class="activity-step-subhead">Args</div><div class="tool-fail-pre mono">${esc(e.argsText)}</div>` : ""}
-                  <div class="activity-step-subhead">Original Output${f && f.badge ? ` (${esc(f.badge)})` : ""}</div>
-                  <div class="tool-fail-pre mono">${esc(e.resultText || (f && f.detail) || (f && f.headline) || "")}</div>
-                </div>`
-              : ""
-          }
-        </div>`;
-      }
-      const hasMore = Boolean(e.argsText || (f.detail && f.detail !== f.headline));
-      const label = e.summary ? `${toolIcon(e.toolName)} ${e.summary}` : "↩ Tool error";
-      const rawToolCallId = e.toolCallId !== undefined ? e.toolCallId : e.kind !== "orphan" ? e.id : "";
-      const toolCallId = String(rawToolCallId || "").trim();
-      const showResolveBtn = canResolve && Boolean(toolCallId);
-      const resolving = Boolean(
-        showResolveBtn && state.resolvingToolErrors && state.resolvingToolErrors.has(`${realBotId}:${toolCallId}`)
-      );
-      return `
-        <div class="tool-fail-card ${open ? "open" : ""}" data-fail-key="${escAttr(failKey)}">
-          <div class="tool-fail-head">
-            <span class="tool-fail-badge">✕ ${esc(f.badge)}</span>
-            <span class="tool-fail-tool mono">${esc(label)}</span>
-            ${hasMore ? `<button type="button" class="tool-fail-toggle" data-action="toggle-tool-fail" data-key="${escAttr(failKey)}" aria-expanded="${open ? "true" : "false"}">${open ? "▾ Hide" : "▸ Output"}</button>` : ""}
-            ${showResolveBtn ? `<button type="button" class="tool-fail-resolve-btn" data-action="resolve-tool-error" data-bot-id="${escAttr(realBotId)}" data-tool-call-id="${escAttr(toolCallId)}" title="Mark error resolved" aria-label="Mark error resolved"${resolving ? " disabled" : ""}>✓</button>` : ""}
-          </div>
-          <div class="tool-fail-headline mono">${esc(f.headline)}</div>
-          ${
-            open
-              ? `<div class="tool-fail-detail">
-                  ${e.argsText ? `<div class="activity-step-subhead">Args</div><div class="tool-fail-pre mono">${esc(e.argsText)}</div>` : ""}
-                  <div class="activity-step-subhead">Output</div>
-                  <div class="tool-fail-pre mono">${esc(e.resultText || f.detail)}</div>
-                </div>`
-              : ""
-          }
-        </div>`;
-    })
-    .join("");
-  return `<div class="turn-failures" role="log" aria-label="${allResolved ? "Resolved tool errors" : "Failed tool calls"}">${cards}</div>`;
-}
-
 // Renders a single compact one-line turn header combining datetime, Thinking
-// expander, and Steps expander (plus collapsible drawers, inline failed-tool
-// logs, and a calm non-jittering live progress box while the bot is working).
+// expander, and Steps expander (plus collapsible drawers and a calm
+// non-jittering live progress box while the bot is working).
 // CRITICAL: Chip slot order is strictly invariant — Thought/Thinking is ALWAYS
 // before Steps so chips never swap positions across thinking <-> running_tool.
 function renderTurnHeaderAndDrawers(cfg) {
@@ -6511,9 +6431,7 @@ function renderTurnHeaderAndDrawers(cfg) {
   const entries = hasSteps ? buildPairedSteps(steps, pairOpts) : [];
   const toolEntries = entries.filter((e) => e.kind === "tool");
   const count = toolEntries.length > 0 ? toolEntries.length : entries.length;
-  const unresolvedFailedEntries = entries.filter((e) => e.status === "failed" && e.failure);
-  const failedEntries = entries.filter((e) => (e.status === "failed" || e.status === "resolved") && e.failure);
-  const failedCount = unresolvedFailedEntries.length;
+  const failedCount = entries.filter((e) => e.status === "failed" && e.failure).length;
   const toolKinds = hasSteps ? [...new Set(steps.flatMap((s) => stepToolLabels(s.msg)).filter(Boolean))] : [];
   const toolSummaryText = toolKinds.join(" · ");
 
@@ -6548,7 +6466,7 @@ function renderTurnHeaderAndDrawers(cfg) {
   // Slot 2: ALWAYS Steps (never jumps left of Thought).
   if (hasSteps) {
     chips.push(
-      `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""}><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-failed-pill">✕ ${failedCount} failed</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`
+      `<button type="button" class="turn-chip steps ${stepsOpen ? "open" : ""} ${stepsRunningNow ? "in-flight" : ""} ${failedCount > 0 ? "has-failures" : ""}" data-action="toggle-activity" data-key="${escAttr(actKey)}" ${legacyActKey ? `data-legacy-key="${escAttr(legacyActKey)}"` : ""}><span class="turn-chev">${stepsOpen ? "▾" : "▸"}</span><span class="steps-count">${count} step${count === 1 ? "" : "s"}</span>${failedCount > 0 ? `<span class="steps-fail-count">· ${failedCount} failed</span>` : ""}${toolSummaryText ? `<span class="steps-tools">${esc(toolSummaryText)}</span>` : ""}</button>`
     );
   }
   if (thoughtOpen || stepsOpen) {
@@ -6570,8 +6488,6 @@ function renderTurnHeaderAndDrawers(cfg) {
     drawers += `<div class="turn-drawer steps activity-strip ${stepsRunningNow ? "in-flight" : ""} ${drawersTall ? "tall" : ""}"><div class="activity-strip-body" data-strip-key="${escAttr(actKey)}" data-in-flight="${cfg.inFlight ? "1" : "0"}">${renderActivityStepDetails(steps, entries)}</div></div>`;
   }
 
-  const turnKey = cfg.turnKey || actKey || thoughtKey || "turn";
-  const failures = renderTurnFailures(failedEntries, cfg.botId || "", turnKey);
   const interimNotes = renderTurnInterimNotes(steps);
 
   // Calm live progress window shown while the bot is thinking or executing tools
@@ -6603,7 +6519,7 @@ function renderTurnHeaderAndDrawers(cfg) {
     }
   }
 
-  return `${bar}${drawers}${failures}${interimNotes}${liveBox}`;
+  return `${bar}${drawers}${interimNotes}${liveBox}`;
 }
 
 function renderActivityStrip(steps, opts = {}) {
@@ -6626,7 +6542,6 @@ function toolIcon(name) {
   const n = name || "";
   if (n === "request_secret_file" || n === "request_secret_env") return "🔐";
   if (n === "flag_alert") return "🚨";
-  if (n === "resolve_tool_error") return "✓";
   if (n === "bash") return "⚙️";
   if (n === "show_file") return "📂";
   if (n === "show_preview") return "🌐";
@@ -6705,12 +6620,6 @@ function toolSummary(name, args) {
       return `request_secret_env — ${String(a.var_name || a.name || "VAR").slice(0, 32)} in ${String(a.path || ".env").slice(0, 40)}`;
     case "flag_alert":
       return a.title ? `flag_alert — ${String(a.title).slice(0, 56)}` : "flag_alert";
-    case "resolve_tool_error":
-      return a.resolution
-        ? `resolve_tool_error — ${String(a.resolution).slice(0, 60)}`
-        : a.tool_call_id
-          ? `resolve_tool_error — ${String(a.tool_call_id).slice(0, 40)}`
-          : "resolve_tool_error";
     default: {
       const val = Object.values(a).find((v) => typeof v === "string" && v !== "");
       return val ? `${n} — ${String(val).slice(0, 60)}` : n;
@@ -6756,22 +6665,11 @@ function buildPairedSteps(steps, opts = {}) {
         if (id != null) consumed.add(id);
         let status = "done";
         let resultText = hasResult ? String(resultMsg.content ?? "") : "";
-        const resolved = Boolean(hasResult && resultMsg.tool_error_resolved);
-        const resolution = hasResult && resultMsg.tool_error_resolution ? String(resultMsg.tool_error_resolution).trim() : "";
         let pending = false;
         let failure = null;
         if (hasResult) {
           failure = detectToolFailure(name, resultText);
-          if (!failure && resolved) {
-            const firstLine = resultText.split(/\r?\n/).find((l) => l.trim() !== "") || "Tool error";
-            failure = {
-              kind: "error",
-              badge: "error",
-              headline: firstLine.trim(),
-              detail: resultText || firstLine.trim(),
-            };
-          }
-          status = failure ? (resolved ? "resolved" : "failed") : "done";
+          status = failure ? "failed" : "done";
         } else if (iv) {
           if (iv.status === "awaiting") {
             status = "awaiting";
@@ -6799,8 +6697,6 @@ function buildPairedSteps(steps, opts = {}) {
           pending,
           status,
           failure,
-          resolved,
-          resolution,
         };
         if (name === "show_file") {
           const t = splitShowFilePathTarget(
@@ -6827,19 +6723,7 @@ function buildPairedSteps(steps, opts = {}) {
       }
     } else if (m.role === "tool") {
       if (m.tool_call_id && consumed.has(m.tool_call_id)) continue; // already paired
-      const resolved = Boolean(m.tool_error_resolved);
-      const resolution = m.tool_error_resolution ? String(m.tool_error_resolution).trim() : "";
-      let failure = detectToolFailure("", m.content);
-      if (!failure && resolved) {
-        const raw = String(m.content ?? "");
-        const firstLine = raw.split(/\r?\n/).find((l) => l.trim() !== "") || "Tool error";
-        failure = {
-          kind: "error",
-          badge: "error",
-          headline: firstLine.trim(),
-          detail: raw || firstLine.trim(),
-        };
-      }
+      const failure = detectToolFailure("", m.content);
       entries.push({
         index: ++idx,
         kind: "orphan",
@@ -6847,10 +6731,8 @@ function buildPairedSteps(steps, opts = {}) {
         text: m.content,
         resultText: m.content,
         toolCallId: String(m.tool_call_id || "").trim(),
-        status: failure ? (resolved ? "resolved" : "failed") : "done",
+        status: failure ? "failed" : "done",
         failure,
-        resolved,
-        resolution,
       });
     }
   }
@@ -6868,9 +6750,7 @@ function renderPairedStepHeader(e) {
     const st =
       e.status === "failed"
         ? `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`
-        : e.status === "resolved"
-          ? `<span class="step-status resolved">✓ resolved</span>`
-          : "";
+        : "";
     return `<div class="activity-step-head">↩ Tool result${st}</div>`;
   }
   let status;
@@ -6882,8 +6762,6 @@ function renderPairedStepHeader(e) {
     status = `<span class="step-status stopped">— stopped</span>`;
   } else if (e.status === "failed") {
     status = `<span class="step-status failed">✕ ${esc((e.failure && e.failure.badge) || "failed")}</span>`;
-  } else if (e.status === "resolved") {
-    status = `<span class="step-status resolved">✓ resolved</span>`;
   } else {
     status = `<span class="step-status done">✓</span>`;
   }
@@ -6901,7 +6779,6 @@ function renderPairedStepBody(e) {
   if (e.kind === "commentary") return `<div class="activity-step-body commentary msg-content">${renderInterimMarkdown(e.text)}</div>`;
   if (e.kind === "orphan") return `<div class="activity-step-body mono ${e.status === "failed" ? "failed" : ""}">${esc(e.text)}</div>`;
   let html = "";
-  if (e.resolved && e.resolution) html += `<div class="activity-step-subhead">Resolution</div><div class="activity-step-body">${esc(e.resolution)}</div>`;
   if (e.argsText) html += `<div class="activity-step-subhead">Args</div><div class="activity-step-body mono">${esc(e.argsText)}</div>`;
   if (e.pending) html += `<div class="activity-step-body pending">…</div>`;
   else if (e.resultText) html += `<div class="activity-step-subhead">Result</div><div class="activity-step-body mono result ${e.status === "failed" ? "failed" : ""}">${esc(e.resultText)}</div>`;
@@ -6913,7 +6790,7 @@ function renderActivityStepDetails(steps, prebuiltEntries) {
   return entries
     .map(
       (e) => `
-    <div class="activity-step ${e.kind === "commentary" ? "commentary" : ""} ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""} ${e.status === "resolved" ? "resolved" : ""}">
+    <div class="activity-step ${e.kind === "commentary" ? "commentary" : ""} ${e.pending ? "pending" : ""} ${e.status === "failed" ? "failed" : ""}">
       ${renderPairedStepHeader(e)}
       ${renderPairedStepBody(e)}
     </div>`
@@ -11691,56 +11568,6 @@ async function dismissBotAlert(botId, alertId) {
       updateThreadTimeline(botNow, podNow, { scroll: "keep" }, tileNow);
     }
     renderSidebar();
-  }
-}
-
-async function resolveToolErrorManually(botId, toolCallId, btnEl = null) {
-  const bid = String(botId || "").trim();
-  const cid = String(toolCallId || "").trim();
-  if (!bid || !cid) return;
-  const pod = typeof findPodForBot === "function" ? findPodForBot(bid) : null;
-  if (pod && typeof isPodLocked === "function" && isPodLocked(pod)) return;
-  if (pod && String(pod.role || "").toLowerCase() === "viewer") return;
-  if (!state.resolvingToolErrors) state.resolvingToolErrors = new Set();
-  const inflightKey = `${bid}:${cid}`;
-  if (state.resolvingToolErrors.has(inflightKey)) return;
-  state.resolvingToolErrors.add(inflightKey);
-  if (btnEl) btnEl.disabled = true;
-  let failed = false;
-  try {
-    const updated = await api(`/api/bots/${encodeURIComponent(bid)}/resolve-tool-error`, {
-      method: "POST",
-      body: { tool_call_id: cid },
-    });
-    const payload =
-      updated && typeof updated === "object" && (updated.seq || updated.tool_call_id)
-        ? updated
-        : {
-            bot_id: bid,
-            pod_id: (pod && pod.id) || "",
-            tool_call_id: cid,
-            tool_error_resolved: true,
-            tool_error_resolution: "Marked resolved by user",
-          };
-    handleMessageUpdated({
-      type: "message_updated",
-      pod_id: payload.pod_id || (pod && pod.id) || "",
-      bot_id: bid,
-      payload,
-    });
-  } catch (err) {
-    failed = true;
-    toast((err && err.message) || "Failed to mark tool error resolved", "error");
-  } finally {
-    state.resolvingToolErrors.delete(inflightKey);
-    if (btnEl && btnEl.isConnected) {
-      btnEl.disabled = false;
-    } else if (failed) {
-      const tileNow = typeof findTileElForBot === "function" ? findTileElForBot(bid) : null;
-      const botNow = typeof findBot === "function" ? findBot(bid) : null;
-      const podNow = typeof findPodForBot === "function" ? findPodForBot(bid) : null;
-      if (tileNow && botNow) updateTileTimeline(tileNow, botNow, podNow, { scroll: "keep" });
-    }
   }
 }
 
@@ -17921,22 +17748,10 @@ async function loadThread(botId, opts = {}) {
     if (opts.older) {
       thread.messages = [...msgs, ...thread.messages];
     } else {
-      // Race-free merge: don't clobber messages that arrived via message_created
-      // or tool_error_resolved updates from message_updated SSE while GET was in flight.
+      // Race-free merge: don't clobber messages that arrived via message_created SSE while GET was in flight.
       const merged = new Map();
       for (const m of thread.messages) merged.set(m.seq, m);
-      for (const m of msgs) {
-        const prev = merged.get(m.seq);
-        if (prev && prev.tool_error_resolved && !m.tool_error_resolved) {
-          merged.set(m.seq, {
-            ...m,
-            tool_error_resolved: true,
-            tool_error_resolution: prev.tool_error_resolution || m.tool_error_resolution || "",
-          });
-        } else {
-          merged.set(m.seq, m);
-        }
-      }
+      for (const m of msgs) merged.set(m.seq, m);
       thread.messages = [...merged.values()].sort((a, b) => a.seq - b.seq);
       thread.checkpoints = [];
     }
@@ -28524,7 +28339,7 @@ function connectSSE() {
     if (es === sseSource) touch();
   });
   es.onmessage = (e) => onData(e.data);
-  for (const name of ["message_created", "message_updated", "tool_error_resolved", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered"]) {
+  for (const name of ["message_created", "token_delta", "reasoning_delta", "bot_state", "bot_created", "bot_updated", "bot_deleted", "pod_vm_status", "checkpoint_created", "log_entry", "show_file", "show_preview", "workspace_changed", "tts_speak", "pods_reordered", "bots_reordered"]) {
     es.addEventListener(name, (e) => onData(e.data));
   }
 }
@@ -28542,10 +28357,6 @@ function handleSSEEvent(data) {
       break;
     case "message_created":
       handleMessageCreated(ev);
-      break;
-    case "message_updated":
-    case "tool_error_resolved":
-      handleMessageUpdated(ev);
       break;
     case "token_delta":
       handleTokenDelta(ev);
@@ -28637,60 +28448,6 @@ function handleTtsSpeakEvent(ev) {
   // so concurrent replies across split panes never overlap or interleave speech.
   if (isMultiTileActive() && bot.id !== state.selectedBotId) return;
   enqueueTtsCue(bot, payload);
-}
-
-function handleMessageUpdated(ev) {
-  const payload = (ev && ev.payload) || {};
-  const botId = (ev && ev.bot_id) || payload.bot_id;
-  if (!botId || !payload) return;
-  if (ssePodLocked(ev)) return;
-  const thread = getThread(botId);
-  const seq = Number(payload.seq) || 0;
-  const toolCallId = String(payload.tool_call_id || "");
-  const isResolved =
-    payload.tool_error_resolved !== undefined
-      ? Boolean(payload.tool_error_resolved)
-      : ev && ev.type === "tool_error_resolved"
-        ? true
-        : undefined;
-  const resolution =
-    payload.tool_error_resolution !== undefined
-      ? String(payload.tool_error_resolution || "")
-      : payload.resolution !== undefined
-        ? String(payload.resolution || "")
-        : undefined;
-
-  let changed = false;
-  for (let i = 0; i < thread.messages.length; i++) {
-    const m = thread.messages[i];
-    const matchSeq = seq > 0 && m.seq === seq;
-    const matchToolCall = !matchSeq && toolCallId && m.role === "tool" && m.tool_call_id === toolCallId;
-    if (matchSeq || matchToolCall) {
-      const next = { ...m, ...payload };
-      if (isResolved !== undefined) next.tool_error_resolved = isResolved;
-      if (resolution !== undefined) next.tool_error_resolution = resolution;
-      thread.messages[i] = next;
-      changed = true;
-      break;
-    }
-  }
-
-  if (isResolved) {
-    const prefix = "tf:" + botId + ":";
-    const suffixByCall = toolCallId ? ":" + toolCallId : "";
-    const suffixBySeq = seq > 0 ? ":seq-" + seq : "";
-    for (const k of [...state.openToolFailures]) {
-      if (!k.startsWith(prefix)) continue;
-      if ((suffixByCall && k.endsWith(suffixByCall)) || (suffixBySeq && k.endsWith(suffixBySeq))) {
-        state.openToolFailures.delete(k);
-      }
-    }
-  }
-
-  const tileEl = changed ? findTileElForBot(botId) : null;
-  if (tileEl) {
-    updateTileTimeline(tileEl, findBot(botId), findPodForBot(botId), { scroll: "keep" });
-  }
 }
 
 function handleMessageCreated(ev) {
@@ -30142,26 +29899,6 @@ document.addEventListener("click", (e) => {
         const resolved = resolveLeafBotAndPod(leaf);
         if (tileEl && resolved.bot) updateTileTimeline(tileEl, resolved.bot, resolved.pod);
       }
-      break;
-    }
-    case "toggle-tool-fail": {
-      const key = el.dataset.key;
-      if (!key) break;
-      if (state.openToolFailures.has(key)) state.openToolFailures.delete(key);
-      else state.openToolFailures.add(key);
-      const tileEl = resolveTileEl(el);
-      const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
-      if (bot) updateThreadTimeline(bot, findPodForBot(bot.id), { scroll: "keep" }, tileEl);
-      break;
-    }
-    case "resolve-tool-error": {
-      e.stopPropagation();
-      const tileEl = resolveTileEl(el);
-      const tileBot = tileEl && botForTileEl(tileEl);
-      const botId = String(el.dataset.botId || (tileBot && tileBot.id) || "").trim();
-      const toolCallId = String(el.dataset.toolCallId || "").trim();
-      if (!botId || !toolCallId) break;
-      void resolveToolErrorManually(botId, toolCallId, el);
       break;
     }
     case "pod-tab":
