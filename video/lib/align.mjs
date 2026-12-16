@@ -123,6 +123,8 @@ export class Aligner {
     this.warned = false;
   }
 
+  // What the transcription server heard in a clip: from the cache, else by
+  // asking it. null when it is not cached and there is no server to ask.
   async hear(pcm) {
     const wav = wavBytes(pcm);
     const file = join(this.cacheDir, createHash("sha256").update(wav).digest("hex").slice(0, 32) + ".json");
@@ -131,6 +133,7 @@ export class Aligner {
     } catch {
       /* not cached */
     }
+    if (!this.url) return null;
     const base = await resolveBase(this.url, "8091", "/v1");
     const form = new FormData();
     form.set("file", new Blob([wav], { type: "audio/wav" }), "clip.wav");
@@ -154,10 +157,10 @@ export class Aligner {
   // words: the script's words for this clip. Returns [{text, start, end}] in seconds.
   async align(words, pcm) {
     const duration = pcm.length / SAMPLE_RATE;
-    if (this.url) {
+    {
       try {
         const heard = await this.hear(pcm);
-        const { words: out, matched } = matchWords(words, heard, duration);
+        const { words: out, matched } = heard ? matchWords(words, heard, duration) : { matched: -1 };
         if (matched >= Math.ceil(words.length * 0.5)) {
           this.aligned++;
           return out;
