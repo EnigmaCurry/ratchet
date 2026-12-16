@@ -4055,3 +4055,67 @@ func TestEnsurePodResourcesSetsHostname(t *testing.T) {
 		})
 	}
 }
+
+func TestSandboxDockerfileIncludesBasicUnixAndNetworkingTools(t *testing.T) {
+	// Extract standalone package lines from non-comment apt-get install blocks
+	// so short names like "file" or "zip" cannot match comments or unrelated lines.
+	installed := map[string]int{}
+	inAptInstall := false
+	for _, raw := range strings.Split(EmbeddedSandboxDockerfile, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.Contains(line, "apt-get install") {
+			inAptInstall = strings.HasSuffix(line, "\\")
+			continue
+		}
+		if !inAptInstall {
+			continue
+		}
+		if strings.HasPrefix(line, "&&") {
+			inAptInstall = false
+			continue
+		}
+		pkg := strings.TrimSpace(strings.TrimSuffix(line, "\\"))
+		if pkg != "" {
+			installed[pkg]++
+		}
+		if !strings.HasSuffix(line, "\\") {
+			inAptInstall = false
+		}
+	}
+
+	required := []string{
+		// Networking
+		"iputils-ping",
+		"netcat-openbsd",
+		"traceroute",
+		"wget",
+		"rsync",
+		// Everyday CLI / diagnostics / archives / editors
+		"less",
+		"file",
+		"tree",
+		"lsof",
+		"psmisc",
+		"unzip",
+		"zip",
+		"xz-utils",
+		"zstd",
+		"sqlite3",
+		"openssl",
+		"nano",
+		"vim-tiny",
+	}
+	for _, pkg := range required {
+		if installed[pkg] == 0 {
+			t.Errorf("sandbox Dockerfile missing required apt package %q", pkg)
+		}
+	}
+	for pkg, count := range installed {
+		if count > 1 {
+			t.Errorf("sandbox Dockerfile lists apt package %q %d times; deduplicate", pkg, count)
+		}
+	}
+}

@@ -28,17 +28,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         gocryptfs \
         tmux \
         procps \
+        psmisc \
+        lsof \
+        less \
+        file \
+        tree \
         jq \
         7zip \
+        unzip \
+        zip \
+        xz-utils \
+        zstd \
+        sqlite3 \
+        openssl \
+        nano \
+        vim-tiny \
         ripgrep \
         fd-find \
-        curl \
-        ca-certificates \
         openssh-client \
         openssh-server \
         iproute2 \
+        iputils-ping \
+        netcat-openbsd \
+        traceroute \
         socat \
         dnsutils \
+        wget \
+        rsync \
         git \
         make \
         build-essential \
