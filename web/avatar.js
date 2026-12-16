@@ -2124,6 +2124,7 @@ class RatchetBeamRenderer {
       openJaw: this.openJaw,
       roundness: this.roundness,
       dispatch: this.dispatch,
+      torsoMorph: this.torsoMorph,
     });
   }
 
