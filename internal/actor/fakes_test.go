@@ -836,7 +836,7 @@ func (s *fakeStore) ListTasksByPod(ctx context.Context, podID string) ([]model.B
 	defer s.mu.Unlock()
 	return s.listTasks(func(b model.Bot) bool { return b.PodID == podID }), nil
 }
-func (s *fakeStore) UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (model.Bot, error) {
+func (s *fakeStore) UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string, descriptionManual bool) (model.Bot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, ok := s.bots[taskID]
@@ -846,8 +846,54 @@ func (s *fakeStore) UpdateTaskMetadata(ctx context.Context, taskID, title string
 	b.TaskTitle = title
 	b.TaskTitleManual = titleManual
 	b.TaskDescription = description
+	b.TaskDescriptionManual = descriptionManual
 	s.bots[taskID] = b
 	return b, nil
+}
+func (s *fakeStore) PatchTaskMetadata(ctx context.Context, taskID string, title, description *string) (model.Bot, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[taskID]
+	if !ok {
+		return model.Bot{}, false, errFakeNotFound
+	}
+	titleChanged := false
+	if title != nil {
+		next := strings.TrimSpace(*title)
+		if next != "" || b.TaskTitle != "" {
+			b.TaskTitleManual = true
+		}
+		titleChanged = next != b.TaskTitle && next != ""
+		b.TaskTitle = next
+	}
+	if description != nil {
+		next := strings.TrimSpace(*description)
+		if next != "" || b.TaskDescription != "" {
+			b.TaskDescriptionManual = true
+		}
+		b.TaskDescription = next
+	}
+	s.bots[taskID] = b
+	return b, titleChanged, nil
+}
+func (s *fakeStore) UpdateTaskAutoMetadata(ctx context.Context, taskID, title, description string) (model.Bot, bool, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bots[taskID]
+	if !ok {
+		return model.Bot{}, false, false, errFakeNotFound
+	}
+	title, description = strings.TrimSpace(title), strings.TrimSpace(description)
+	titleChanged := title != "" && !b.TaskTitleManual && strings.TrimSpace(b.TaskTitle) == ""
+	descChanged := description != "" && !b.TaskDescriptionManual && strings.TrimSpace(b.TaskDescription) == ""
+	if titleChanged {
+		b.TaskTitle = title
+	}
+	if descChanged {
+		b.TaskDescription = description
+	}
+	s.bots[taskID] = b
+	return b, titleChanged, descChanged, nil
 }
 func (s *fakeStore) UpdateTaskTitle(ctx context.Context, taskID, title string, manual bool) (model.Bot, error) {
 	s.mu.Lock()
@@ -1714,6 +1760,45 @@ type fakeLLM struct {
 	callCount int
 	err       error
 	errs      []error // scripted per-call errors, consumed in order
+
+	// Task metadata inference (P3, async) requests are routed to their own
+	// queue so they never consume scripted turn responses, callCount, errs or
+	// onCall numbering. metaRequests records them; metaResponses scripts
+	// replies (an empty queue answers "" so nothing is stored); metaHook, when
+	// set, runs before replying (e.g. to block until a test releases it).
+	metaRequests  []model.ChatRequest
+	metaResponses []model.ChatResponse
+	metaHook      func(ctx context.Context, req model.ChatRequest) error
+}
+
+func isTaskMetadataRequest(req model.ChatRequest) bool {
+	return len(req.Messages) > 0 && req.Messages[0].Role == "system" && req.Messages[0].Content == taskMetadataSystemPrompt
+}
+
+func (f *fakeLLM) metaRequestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.metaRequests)
+}
+
+func (f *fakeLLM) completeMeta(ctx context.Context, req model.ChatRequest) (model.ChatResponse, error) {
+	f.mu.Lock()
+	f.metaRequests = append(f.metaRequests, req)
+	hook := f.metaHook
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, req); err != nil {
+			return model.ChatResponse{}, err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.metaResponses) == 0 {
+		return model.ChatResponse{}, nil
+	}
+	resp := f.metaResponses[0]
+	f.metaResponses = f.metaResponses[1:]
+	return resp, nil
 }
 
 func newFakeLLM() *fakeLLM {
@@ -1721,6 +1806,9 @@ func newFakeLLM() *fakeLLM {
 }
 
 func (f *fakeLLM) CompleteStream(ctx context.Context, req model.ChatRequest, onDelta func(model.StreamDelta)) (model.ChatResponse, error) {
+	if isTaskMetadataRequest(req) {
+		return f.completeMeta(ctx, req)
+	}
 	f.mu.Lock()
 	f.requests = append(f.requests, req)
 	f.callCount++

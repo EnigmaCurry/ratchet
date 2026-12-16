@@ -33,6 +33,14 @@ type taskTestEnv struct {
 
 func newTaskTestEnv(t *testing.T) *taskTestEnv {
 	t.Helper()
+	return newTaskTestEnvWithStore(t, nil)
+}
+
+// newTaskTestEnvWithStore builds a taskTestEnv whose server talks to
+// wrap(st) instead of st directly (nil wrap = st), letting a test interpose on
+// individual store calls.
+func newTaskTestEnvWithStore(t *testing.T, wrap func(*store.SQLiteStore) model.Store) *taskTestEnv {
+	t.Helper()
 	tmp := t.TempDir()
 	st, err := store.Open(filepath.Join(tmp, "ratchet.db"))
 	if err != nil {
@@ -51,9 +59,13 @@ func newTaskTestEnv(t *testing.T) *taskTestEnv {
 	fa := &fakeActor{st: st}
 	sb := newFakeSandbox()
 	hub := &fakeHub{}
+	var deps model.Store = st
+	if wrap != nil {
+		deps = wrap(st)
+	}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
-		Store:           st,
+		Store:           deps,
 		Sandbox:         sb,
 		Actor:           fa,
 		Hub:             hub,
@@ -557,7 +569,7 @@ func TestPodArchiveTaskRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBot A: %v", err)
 	}
-	task1, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentA.ID, TaskTitle: "Closed task", TaskDescription: "d1", TaskOrigin: model.TaskOriginBot})
+	task1, err := st.CreateTask(ctx, model.Bot{ParentBotID: parentA.ID, TaskTitle: "Closed task", TaskTitleManual: true, TaskDescription: "d1", TaskDescriptionManual: true, TaskOrigin: model.TaskOriginBot})
 	if err != nil {
 		t.Fatalf("CreateTask1: %v", err)
 	}
@@ -648,6 +660,9 @@ func TestPodArchiveTaskRoundTrip(t *testing.T) {
 	}
 	if bySeq[1].TaskStatus != model.TaskStatusClosed || bySeq[1].TaskResult != "done" {
 		t.Fatalf("closed task not preserved: %+v", bySeq[1])
+	}
+	if !bySeq[1].TaskTitleManual || !bySeq[1].TaskDescriptionManual || bySeq[2].TaskTitleManual || bySeq[2].TaskDescriptionManual {
+		t.Fatalf("task manual flags not preserved across archive: %+v", tasks)
 	}
 	if !bySeq[1].IsBotStartedTask() || !bySeq[1].TaskReportedToParent {
 		t.Fatalf("task origin/reported not preserved across archive: %+v", bySeq[1])
@@ -811,5 +826,171 @@ func TestPodArchivePreservesResolvedToolErrors(t *testing.T) {
 	}
 	if msgs[1].ToolErrorResolved || msgs[1].ToolErrorResolution != "" {
 		t.Fatalf("restored unresolved tool message mismatch: %+v", msgs[1])
+	}
+}
+
+func countTitledEvents(t *testing.T, e *taskTestEnv, taskID string) []string {
+	t.Helper()
+	msgs, err := e.st.ListMessages(context.Background(), taskID, 0, 100)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	var titles []string
+	for _, m := range msgs {
+		if m.EventType != model.EventTaskEvent {
+			continue
+		}
+		var p model.TaskEventPayload
+		if json.Unmarshal([]byte(m.Content), &p) == nil && p.Action == model.TaskActionTitled {
+			titles = append(titles, p.TaskTitle)
+		}
+	}
+	return titles
+}
+
+func TestTaskUpdateManualFlagPinning(t *testing.T) {
+	e := newTaskTestEnv(t)
+	pod := e.makePod(t, "tasks-pin")
+	parent := e.makeBot(t, pod, "ops")
+	blank, err := e.st.CreateTask(context.Background(), model.Bot{ParentBotID: parent.ID})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	put := func(body string) model.Bot {
+		t.Helper()
+		rec := e.do(t, http.MethodPut, "/api/bots/"+blank.ID, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT %s = %d: %s", body, rec.Code, rec.Body.String())
+		}
+		var b model.Bot
+		_ = json.Unmarshal(rec.Body.Bytes(), &b)
+		return b
+	}
+
+	// Saving only a description on a blank task pins the description but
+	// leaves the (still blank) title open for inference.
+	b := put(`{"task_title":"  ","task_description":"  Write docs.  "}`)
+	if b.TaskDescription != "Write docs." || !b.TaskDescriptionManual || b.TaskTitle != "" || b.TaskTitleManual {
+		t.Fatalf("description-only save = %+v", b)
+	}
+	if got := countTitledEvents(t, e, blank.ID); len(got) != 0 {
+		t.Fatalf("blank title must not log titled: %v", got)
+	}
+
+	// Setting a title pins it and logs titled.
+	b = put(`{"task_title":"  Docs  "}`)
+	if b.TaskTitle != "Docs" || !b.TaskTitleManual || b.TaskDescription != "Write docs." || !b.TaskDescriptionManual {
+		t.Fatalf("title save = %+v", b)
+	}
+	if got := countTitledEvents(t, e, blank.ID); len(got) != 1 || got[0] != "Docs" {
+		t.Fatalf("titled events = %v", got)
+	}
+
+	// Clearing a non-empty field pins it blank (no titled event for "").
+	b = put(`{"task_title":"","task_description":""}`)
+	if b.TaskTitle != "" || !b.TaskTitleManual || b.TaskDescription != "" || !b.TaskDescriptionManual {
+		t.Fatalf("clear = %+v", b)
+	}
+	if got := countTitledEvents(t, e, blank.ID); len(got) != 1 {
+		t.Fatalf("clearing must not log titled: %v", got)
+	}
+}
+
+func TestTaskUpdateBlankFieldsPreserveExistingFlags(t *testing.T) {
+	e := newTaskTestEnv(t)
+	pod := e.makePod(t, "tasks-pin2")
+	parent := e.makeBot(t, pod, "ops")
+	blank, err := e.st.CreateTask(context.Background(), model.Bot{ParentBotID: parent.ID})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	rec := e.do(t, http.MethodPut, "/api/bots/"+blank.ID, `{"task_title":"","task_description":""}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d: %s", rec.Code, rec.Body.String())
+	}
+	var b model.Bot
+	_ = json.Unmarshal(rec.Body.Bytes(), &b)
+	if b.TaskTitleManual || b.TaskDescriptionManual {
+		t.Fatalf("blank->blank must not pin: %+v", b)
+	}
+	// Auto inference can still fill both afterwards.
+	if _, tc, dc, err := e.st.UpdateTaskAutoMetadata(context.Background(), blank.ID, "Auto", "Auto."); err != nil || !tc || !dc {
+		t.Fatalf("auto after blank save tc=%v dc=%v err=%v", tc, dc, err)
+	}
+}
+
+// interleavingStore runs beforePatch right before delegating PatchTaskMetadata,
+// i.e. after the handler has already read the task: it simulates first-prompt
+// inference landing between the handler's read and its write.
+type interleavingStore struct {
+	*store.SQLiteStore
+	beforePatch func()
+}
+
+func (s *interleavingStore) PatchTaskMetadata(ctx context.Context, taskID string, title, description *string) (model.Bot, bool, error) {
+	if s.beforePatch != nil {
+		s.beforePatch()
+	}
+	return s.SQLiteStore.PatchTaskMetadata(ctx, taskID, title, description)
+}
+
+func TestTaskUpdatePartialPutDoesNotClobberConcurrentInference(t *testing.T) {
+	ctx := context.Background()
+	is := &interleavingStore{}
+	e := newTaskTestEnvWithStore(t, func(st *store.SQLiteStore) model.Store {
+		is.SQLiteStore = st
+		return is
+	})
+	pod := e.makePod(t, "tasks-race")
+	parent := e.makeBot(t, pod, "ops")
+
+	// Description-only PUT vs. a concurrently inferred title.
+	t1, err := e.st.CreateTask(ctx, model.Bot{ParentBotID: parent.ID})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	is.beforePatch = func() {
+		if _, tc, _, err := e.st.UpdateTaskAutoMetadata(ctx, t1.ID, "Inferred Title", ""); err != nil || !tc {
+			t.Errorf("interleaved inference tc=%v err=%v", tc, err)
+		}
+	}
+	rec := e.do(t, http.MethodPut, "/api/bots/"+t1.ID, `{"task_description":"User desc"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d: %s", rec.Code, rec.Body.String())
+	}
+	got, _ := e.st.GetBot(ctx, t1.ID)
+	if got.TaskTitle != "Inferred Title" || got.TaskTitleManual {
+		t.Fatalf("description-only PUT clobbered inferred title: %+v", got)
+	}
+	if got.TaskDescription != "User desc" || !got.TaskDescriptionManual {
+		t.Fatalf("description not saved/pinned: %+v", got)
+	}
+	if titles := countTitledEvents(t, e, t1.ID); len(titles) != 0 {
+		t.Fatalf("description-only PUT must not log titled: %v", titles)
+	}
+
+	// Title-only PUT vs. a concurrently inferred description.
+	t2, err := e.st.CreateTask(ctx, model.Bot{ParentBotID: parent.ID})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	is.beforePatch = func() {
+		if _, _, dc, err := e.st.UpdateTaskAutoMetadata(ctx, t2.ID, "", "Inferred description."); err != nil || !dc {
+			t.Errorf("interleaved inference dc=%v err=%v", dc, err)
+		}
+	}
+	rec = e.do(t, http.MethodPut, "/api/bots/"+t2.ID, `{"task_title":"User Title"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d: %s", rec.Code, rec.Body.String())
+	}
+	got, _ = e.st.GetBot(ctx, t2.ID)
+	if got.TaskDescription != "Inferred description." || got.TaskDescriptionManual {
+		t.Fatalf("title-only PUT clobbered inferred description: %+v", got)
+	}
+	if got.TaskTitle != "User Title" || !got.TaskTitleManual {
+		t.Fatalf("title not saved/pinned: %+v", got)
+	}
+	if titles := countTitledEvents(t, e, t2.ID); len(titles) != 1 || titles[0] != "User Title" {
+		t.Fatalf("titled events = %v", titles)
 	}
 }

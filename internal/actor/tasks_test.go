@@ -916,8 +916,8 @@ func TestAutoTitleAfterFirstTurn(t *testing.T) {
 
 	env.llm.byModel[parent.Model] = []model.ChatResponse{
 		{Content: "deploy finished"}, // first turn final answer
-		{Content: "Deploy the API"},  // auto-title
 	}
+	env.llm.metaResponses = []model.ChatResponse{{Content: `{"title": "Deploy the API", "description": "Deploy the API service."}`}}
 
 	if _, err := env.engine.SendUserMessage(ctx, task.ID, "ryan", "deploy it"); err != nil {
 		t.Fatal(err)
@@ -930,6 +930,10 @@ func TestAutoTitleAfterFirstTurn(t *testing.T) {
 	got, _ := env.store.GetBot(ctx, task.ID)
 	if got.TaskTitle != "Deploy the API" {
 		t.Errorf("auto title = %q, want %q", got.TaskTitle, "Deploy the API")
+	}
+	// The existing (non-empty) description is never replaced by inference.
+	if got.TaskDescription != "deploy the api service" {
+		t.Errorf("description should be untouched, got %q", got.TaskDescription)
 	}
 	if evs := taskEvents(env, task.ID); len(evs) != 1 || evs[0].Action != model.TaskActionTitled {
 		t.Errorf("titled event wrong: %+v", evs)
@@ -944,8 +948,8 @@ func TestAutoTitleDoesNotFlashThinkingAfterReply(t *testing.T) {
 
 	env.llm.byModel[parent.Model] = []model.ChatResponse{
 		{Content: "deploy finished"}, // first turn final answer
-		{Content: "Deploy the API"},  // auto-title
 	}
+	env.llm.metaResponses = []model.ChatResponse{{Content: `{"title": "Deploy the API", "description": "Deploy the API service."}`}}
 
 	ch, unsub := env.hub.Subscribe()
 	defer unsub()
@@ -1017,6 +1021,9 @@ func TestAutoTitleRespectsManualTitle(t *testing.T) {
 	// Exactly one LLM call: no auto-title fired.
 	if env.llm.requestCount() != 1 {
 		t.Errorf("expected 1 LLM call (no auto-title), got %d", env.llm.requestCount())
+	}
+	if n := env.llm.metaRequestCount(); n != 0 {
+		t.Errorf("no metadata inference expected with a manual title and existing description, got %d", n)
 	}
 }
 

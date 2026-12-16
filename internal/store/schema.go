@@ -88,6 +88,7 @@ var schemaStatements = []string{
 		task_title           TEXT NOT NULL DEFAULT '',
 		task_title_manual    INTEGER NOT NULL DEFAULT 0,
 		task_description     TEXT NOT NULL DEFAULT '',
+		task_description_manual INTEGER NOT NULL DEFAULT 0,
 		task_status          TEXT NOT NULL DEFAULT '',
 		task_seq             INTEGER NOT NULL DEFAULT 0,
 		task_closed_at       INTEGER NOT NULL DEFAULT 0,

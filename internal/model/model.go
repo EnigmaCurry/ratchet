@@ -380,18 +380,19 @@ type Bot struct {
 	// "<parent>--t<N>" slug; the four textual fields are encrypted at rest for
 	// encrypted Pods. TaskContextSnapshot is frozen context and must never be
 	// exposed in API JSON, hence json:"-".
-	Kind                 string     `json:"kind"`
-	ParentBotID          string     `json:"parent_bot_id,omitempty"`
-	TaskTitle            string     `json:"task_title,omitempty"`
-	TaskTitleManual      bool       `json:"task_title_manual,omitempty"`
-	TaskDescription      string     `json:"task_description,omitempty"`
-	TaskStatus           string     `json:"task_status,omitempty"`
-	TaskSeq              int        `json:"task_seq,omitempty"`
-	TaskClosedAt         *time.Time `json:"task_closed_at,omitempty"`
-	TaskResult           string     `json:"task_result,omitempty"`
-	TaskContextSnapshot  string     `json:"-"`
-	TaskOrigin           string     `json:"task_origin,omitempty"`             // "user" | "bot" ("" = legacy/user-origin)
-	TaskReportedToParent bool       `json:"task_reported_to_parent,omitempty"` // user explicitly reported this task to its parent
+	Kind                  string     `json:"kind"`
+	ParentBotID           string     `json:"parent_bot_id,omitempty"`
+	TaskTitle             string     `json:"task_title,omitempty"`
+	TaskTitleManual       bool       `json:"task_title_manual,omitempty"`
+	TaskDescription       string     `json:"task_description,omitempty"`
+	TaskDescriptionManual bool       `json:"task_description_manual,omitempty"` // pinned description: first-prompt inference never overwrites it
+	TaskStatus            string     `json:"task_status,omitempty"`
+	TaskSeq               int        `json:"task_seq,omitempty"`
+	TaskClosedAt          *time.Time `json:"task_closed_at,omitempty"`
+	TaskResult            string     `json:"task_result,omitempty"`
+	TaskContextSnapshot   string     `json:"-"`
+	TaskOrigin            string     `json:"task_origin,omitempty"`             // "user" | "bot" ("" = legacy/user-origin)
+	TaskReportedToParent  bool       `json:"task_reported_to_parent,omitempty"` // user explicitly reported this task to its parent
 }
 
 // IsTask reports whether the record is a task rather than a regular Bot.
@@ -1253,8 +1254,20 @@ type Store interface {
 	RestoreTask(ctx context.Context, task Bot) (Bot, error)
 	ListTasksByParent(ctx context.Context, parentBotID string) ([]Bot, error)
 	ListTasksByPod(ctx context.Context, podID string) ([]Bot, error)
-	UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (Bot, error)
+	// UpdateTaskMetadata sets a task's title and description together with
+	// their manual (user-pinned) flags.
+	UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string, descriptionManual bool) (Bot, error)
 	UpdateTaskTitle(ctx context.Context, taskID, title string, manual bool) (Bot, error)
+	// UpdateTaskAutoMetadata atomically fills in auto-inferred metadata: title
+	// is written only when non-empty and the stored title is blank and not
+	// manually pinned; likewise for description. It reports which fields
+	// actually changed.
+	UpdateTaskAutoMetadata(ctx context.Context, taskID, title, description string) (updated Bot, titleChanged, descriptionChanged bool, err error)
+	// PatchTaskMetadata applies a manual (user) edit atomically: nil fields are
+	// left untouched (value and manual flag); a provided field is trimmed and
+	// pinned manual unless both the stored and new values are blank. It reports
+	// whether the title changed to a different non-empty value.
+	PatchTaskMetadata(ctx context.Context, taskID string, title, description *string) (updated Bot, titleChanged bool, err error)
 	CloseTask(ctx context.Context, taskID, result string) (Bot, error)
 	MarkTaskReportedToParent(ctx context.Context, taskID string) error
 	ReopenTask(ctx context.Context, taskID string) (Bot, error)

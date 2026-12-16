@@ -82,6 +82,10 @@ type Engine struct {
 
 	previewMu sync.RWMutex
 	preview   model.PreviewController
+
+	// taskMetaStarted (guarded by mu) records tasks whose one-shot first-prompt
+	// title/description inference has already been started in this process.
+	taskMetaStarted map[string]bool
 }
 
 // liveBotEntry holds the ephemeral in-flight state for a single bot.
@@ -105,6 +109,7 @@ func NewEngine(deps Deps) *Engine {
 		live:                make(map[string]*liveBotEntry),
 		inFlightReqs:        make(map[string]chan struct{}),
 		promotableAdmitting: make(map[string]bool),
+		taskMetaStarted:     make(map[string]bool),
 		EnableStartTask:     true,
 		preview:             deps.Preview,
 	}

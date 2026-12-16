@@ -484,11 +484,17 @@ func (f *fakeStore) ListTasksByParent(ctx context.Context, parentBotID string) (
 func (f *fakeStore) ListTasksByPod(ctx context.Context, podID string) ([]model.Bot, error) {
 	return nil, nil
 }
-func (f *fakeStore) UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (model.Bot, error) {
+func (f *fakeStore) UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string, descriptionManual bool) (model.Bot, error) {
 	return model.Bot{}, nil
 }
 func (f *fakeStore) UpdateTaskTitle(ctx context.Context, taskID, title string, manual bool) (model.Bot, error) {
 	return model.Bot{}, nil
+}
+func (f *fakeStore) PatchTaskMetadata(ctx context.Context, taskID string, title, description *string) (model.Bot, bool, error) {
+	return model.Bot{}, false, nil
+}
+func (f *fakeStore) UpdateTaskAutoMetadata(ctx context.Context, taskID, title, description string) (model.Bot, bool, bool, error) {
+	return model.Bot{}, false, false, nil
 }
 func (f *fakeStore) CloseTask(ctx context.Context, taskID, result string) (model.Bot, error) {
 	return model.Bot{}, nil

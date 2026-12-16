@@ -273,10 +273,10 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 	} else if e.EnableStartTask {
 		defs = append(defs,
 			toolDef("start_task", "Create a new child task under this bot (delegates work asynchronously).", objSchema(map[string]any{
-				"description": strProp("What the task should accomplish."),
-				"title":       strProp("Optional short title."),
+				"title":       strProp("Required short task name/title (2-6 words) shown in the task list."),
+				"description": strProp("Required one-sentence summary of what the task should accomplish."),
 				"prompt":      strProp("Optional initial work prompt (defaults to description)."),
-			}, "description")),
+			}, "title", "description")),
 			toolDef("send_to_task", "Evaluate a child task's reported output and send it back with revision notes or a follow-up message (reopening it if closed).", objSchema(map[string]any{
 				"task_id": strProp("Task id to send back to."),
 				"message": strProp("The revision notes / message to deliver to the task."),

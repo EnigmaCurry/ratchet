@@ -9,9 +9,10 @@ import (
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
-const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, tts_style, tts_style_prompt, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, archived, created_at, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent`
+const botColumns = `id, pod_id, name, display_name, description, system_prompt, model, vision_model, reasoning_effort, temperature, tts_enabled, tts_voice, tts_style, tts_style_prompt, avatar_head, avatar_config, context_window, default_cwd, env_json, disabled_skills_json, active_checkpoint_id, state, sort_order, archived, created_at, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, task_description_manual`
 
 // maxTaskNameLen keeps task internal names within the restorable bot slug
 // length (63 chars, matching the server's archivedBotName limit).
@@ -81,7 +82,7 @@ func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 	var createdAt int64
 	var podEncrypted int
 	var taskTitleRaw, taskDescRaw, taskResultRaw, taskSnapshotRaw string
-	var taskTitleManualInt int
+	var taskTitleManualInt, taskDescManualInt int
 	var taskSeq int
 	var taskClosedAt int64
 	var taskOrigin string
@@ -90,7 +91,7 @@ func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 		&b.ID, &b.PodID, &b.Name, &b.DisplayName, &b.Description, &b.SystemPrompt,
 		&b.Model, &b.VisionModel, &b.ReasoningEffort, &b.Temperature, &b.TTSEnabled, &b.TTSVoice, &b.TTSStyle, &b.TTSStylePrompt, &b.AvatarHead, &b.AvatarConfig, &b.ContextWindow, &b.DefaultCwd,
 		&envJSON, &disabledJSON, &b.ActiveCheckpointID, &b.State, &sortOrder, &archivedInt, &createdAt,
-		&b.Kind, &b.ParentBotID, &taskTitleRaw, &taskTitleManualInt, &taskDescRaw, &b.TaskStatus, &taskSeq, &taskClosedAt, &taskResultRaw, &taskSnapshotRaw, &taskOrigin, &taskReportedToParentInt,
+		&b.Kind, &b.ParentBotID, &taskTitleRaw, &taskTitleManualInt, &taskDescRaw, &b.TaskStatus, &taskSeq, &taskClosedAt, &taskResultRaw, &taskSnapshotRaw, &taskOrigin, &taskReportedToParentInt, &taskDescManualInt,
 		&b.LatestReplySeq,
 		&b.ActiveScheduleCount,
 		&podEncrypted,
@@ -121,6 +122,7 @@ func (s *SQLiteStore) scanBot(sc rowScanner, b *model.Bot) error {
 		return err
 	}
 	b.TaskTitleManual = taskTitleManualInt != 0
+	b.TaskDescriptionManual = taskDescManualInt != 0
 	b.TaskSeq = taskSeq
 	b.TaskOrigin = taskOrigin
 	b.TaskReportedToParent = taskReportedToParentInt != 0
@@ -190,12 +192,12 @@ func (s *SQLiteStore) CreateBot(ctx context.Context, bot model.Bot) (model.Bot, 
 
 	bot.Kind = model.BotKindBot
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (`+botColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		bot.ID, bot.PodID, bot.Name, bot.DisplayName, bot.Description, bot.SystemPrompt,
 		bot.Model, bot.VisionModel, bot.ReasoningEffort, bot.Temperature, bot.TTSEnabled, bot.TTSVoice, bot.TTSStyle, bot.TTSStylePrompt, bot.AvatarHead, bot.AvatarConfig, bot.ContextWindow, bot.DefaultCwd,
 		envJSON, marshalStringSlice(bot.DisabledSkills), bot.ActiveCheckpointID,
 		bot.State, bot.SortOrder, boolInt(bot.Archived), toNanos(bot.CreatedAt),
-		bot.Kind, "", "", 0, "", "", 0, 0, "", "", "", 0,
+		bot.Kind, "", "", 0, "", "", 0, 0, "", "", "", 0, 0,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -601,10 +603,10 @@ func (s *SQLiteStore) CreateTask(ctx context.Context, task model.Bot) (model.Bot
 	}
 	name := taskInternalName(parent.Name, seq)
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, task_description_manual, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		task.ID, parent.PodID, name, model.BotKindTask, task.ParentBotID,
-		titleRaw, boolInt(task.TaskTitleManual), descRaw, model.TaskStatusOpen, seq, 0, resultRaw, snapshotRaw, task.TaskOrigin, boolInt(task.TaskReportedToParent), toNanos(task.CreatedAt),
+		titleRaw, boolInt(task.TaskTitleManual), descRaw, model.TaskStatusOpen, seq, 0, resultRaw, snapshotRaw, task.TaskOrigin, boolInt(task.TaskReportedToParent), boolInt(task.TaskDescriptionManual), toNanos(task.CreatedAt),
 	); err != nil {
 		return model.Bot{}, err
 	}
@@ -685,10 +687,10 @@ func (s *SQLiteStore) RestoreTask(ctx context.Context, task model.Bot) (model.Bo
 		closedAt = toNanos(*task.TaskClosedAt)
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, archived, created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO bots (id, pod_id, name, kind, parent_bot_id, task_title, task_title_manual, task_description, task_status, task_seq, task_closed_at, task_result, task_context_snapshot, task_origin, task_reported_to_parent, task_description_manual, archived, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		task.ID, parent.PodID, name, model.BotKindTask, task.ParentBotID,
-		titleRaw, boolInt(task.TaskTitleManual), descRaw, task.TaskStatus, task.TaskSeq, closedAt, resultRaw, snapshotRaw, task.TaskOrigin, boolInt(task.TaskReportedToParent), boolInt(parent.Archived), toNanos(task.CreatedAt),
+		titleRaw, boolInt(task.TaskTitleManual), descRaw, task.TaskStatus, task.TaskSeq, closedAt, resultRaw, snapshotRaw, task.TaskOrigin, boolInt(task.TaskReportedToParent), boolInt(task.TaskDescriptionManual), boolInt(parent.Archived), toNanos(task.CreatedAt),
 	); err != nil {
 		return model.Bot{}, err
 	}
@@ -744,8 +746,9 @@ func (s *SQLiteStore) ListTasksByPod(ctx context.Context, podID string) ([]model
 	return tasks, rows.Err()
 }
 
-// UpdateTaskMetadata sets a task's title, title_manual flag, and description.
-func (s *SQLiteStore) UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string) (model.Bot, error) {
+// UpdateTaskMetadata sets a task's title and description together with their
+// manual (user-pinned) flags.
+func (s *SQLiteStore) UpdateTaskMetadata(ctx context.Context, taskID, title string, titleManual bool, description string, descriptionManual bool) (model.Bot, error) {
 	podID, encrypted, err := s.botPodEncryption(ctx, taskID)
 	if err != nil {
 		return model.Bot{}, err
@@ -768,7 +771,7 @@ func (s *SQLiteStore) UpdateTaskMetadata(ctx context.Context, taskID, title stri
 	if err != nil {
 		return model.Bot{}, err
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE bots SET task_title = ?, task_title_manual = ?, task_description = ? WHERE id = ?`, titleRaw, boolInt(titleManual), descRaw, taskID)
+	res, err := s.db.ExecContext(ctx, `UPDATE bots SET task_title = ?, task_title_manual = ?, task_description = ?, task_description_manual = ? WHERE id = ?`, titleRaw, boolInt(titleManual), descRaw, boolInt(descriptionManual), taskID)
 	if err != nil {
 		return model.Bot{}, err
 	}
@@ -818,6 +821,157 @@ func (s *SQLiteStore) UpdateTaskTitle(ctx context.Context, taskID, title string,
 		return model.Bot{}, ErrNotFound
 	}
 	return s.GetBot(ctx, taskID)
+}
+
+// UpdateTaskAutoMetadata fills in auto-inferred task metadata inside a single
+// transaction: the title is written only when title is non-empty and the
+// stored title is blank and not manually pinned; the description likewise. A
+// concurrent manual edit (or a value that landed first) always wins. It
+// returns the refreshed task and which fields actually changed. Locked
+// encrypted Pods fail closed with model.ErrPodLocked.
+func (s *SQLiteStore) UpdateTaskAutoMetadata(ctx context.Context, taskID, title, description string) (model.Bot, bool, bool, error) {
+	title = strings.TrimSpace(title)
+	description = strings.TrimSpace(description)
+	podID, encrypted, err := s.botPodEncryption(ctx, taskID)
+	if err != nil {
+		return model.Bot{}, false, false, err
+	}
+	// Fail closed while an encrypted Pod is locked: a locked read decodes every
+	// sealed field as "" and would otherwise look blank.
+	if _, dek, derr := s.resolveDEK(podID, encrypted); derr != nil {
+		return model.Bot{}, false, false, derr
+	} else {
+		vault.ZeroBytes(dek)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.Bot{}, false, false, err
+	}
+	defer tx.Rollback()
+	var kind, titleRaw, descRaw string
+	var titleManualInt, descManualInt int
+	if err := tx.QueryRowContext(ctx, `SELECT kind, task_title, task_title_manual, task_description, task_description_manual FROM bots WHERE id = ?`, taskID).
+		Scan(&kind, &titleRaw, &titleManualInt, &descRaw, &descManualInt); err != nil {
+		if err == sql.ErrNoRows {
+			return model.Bot{}, false, false, ErrNotFound
+		}
+		return model.Bot{}, false, false, err
+	}
+	if kind != model.BotKindTask {
+		return model.Bot{}, false, false, fmt.Errorf("store: bot %q is not a task", taskID)
+	}
+	curTitle, err := s.decodeTaskTextField(podID, encrypted, taskTitleScope, titleRaw)
+	if err != nil {
+		return model.Bot{}, false, false, err
+	}
+	curDesc, err := s.decodeTaskTextField(podID, encrypted, taskDescriptionScope, descRaw)
+	if err != nil {
+		return model.Bot{}, false, false, err
+	}
+	titleChanged := title != "" && titleManualInt == 0 && strings.TrimSpace(curTitle) == ""
+	descChanged := description != "" && descManualInt == 0 && strings.TrimSpace(curDesc) == ""
+	if titleChanged {
+		if titleRaw, err = s.sealTaskTextField(podID, encrypted, taskTitleScope, title, titleRaw); err != nil {
+			return model.Bot{}, false, false, err
+		}
+	}
+	if descChanged {
+		if descRaw, err = s.sealTaskTextField(podID, encrypted, taskDescriptionScope, description, descRaw); err != nil {
+			return model.Bot{}, false, false, err
+		}
+	}
+	if titleChanged || descChanged {
+		if _, err := tx.ExecContext(ctx, `UPDATE bots SET task_title = ?, task_description = ? WHERE id = ?`, titleRaw, descRaw, taskID); err != nil {
+			return model.Bot{}, false, false, err
+		}
+	}
+	// Commit (or release the read-only transaction) before re-reading: the
+	// store is pinned to a single connection.
+	if err := tx.Commit(); err != nil {
+		return model.Bot{}, false, false, err
+	}
+	updated, err := s.GetBot(ctx, taskID)
+	if err != nil {
+		return model.Bot{}, false, false, err
+	}
+	return updated, titleChanged, descChanged, nil
+}
+
+// PatchTaskMetadata applies a manual task title/description edit inside a
+// single transaction, so a field the caller did not send can never clobber a
+// value written concurrently (e.g. by first-prompt inference). nil fields keep
+// their value and manual flag. A provided field is trimmed and pinned manual
+// when it was already pinned, or when either the stored or the new value is
+// non-empty (a blank→blank save leaves the field open for inference).
+// titleChanged reports a change to a different non-empty title. Locked
+// encrypted Pods fail closed with model.ErrPodLocked.
+func (s *SQLiteStore) PatchTaskMetadata(ctx context.Context, taskID string, title, description *string) (model.Bot, bool, error) {
+	podID, encrypted, err := s.botPodEncryption(ctx, taskID)
+	if err != nil {
+		return model.Bot{}, false, err
+	}
+	if _, dek, derr := s.resolveDEK(podID, encrypted); derr != nil {
+		return model.Bot{}, false, derr
+	} else {
+		vault.ZeroBytes(dek)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.Bot{}, false, err
+	}
+	defer tx.Rollback()
+	var kind, titleRaw, descRaw string
+	var titleManualInt, descManualInt int
+	if err := tx.QueryRowContext(ctx, `SELECT kind, task_title, task_title_manual, task_description, task_description_manual FROM bots WHERE id = ?`, taskID).
+		Scan(&kind, &titleRaw, &titleManualInt, &descRaw, &descManualInt); err != nil {
+		if err == sql.ErrNoRows {
+			return model.Bot{}, false, ErrNotFound
+		}
+		return model.Bot{}, false, err
+	}
+	if kind != model.BotKindTask {
+		return model.Bot{}, false, fmt.Errorf("store: bot %q is not a task", taskID)
+	}
+	titleChanged := false
+	if title != nil {
+		cur, err := s.decodeTaskTextField(podID, encrypted, taskTitleScope, titleRaw)
+		if err != nil {
+			return model.Bot{}, false, err
+		}
+		next := strings.TrimSpace(*title)
+		if next != "" || cur != "" {
+			titleManualInt = 1
+		}
+		titleChanged = next != cur && next != ""
+		if titleRaw, err = s.sealTaskTextField(podID, encrypted, taskTitleScope, next, titleRaw); err != nil {
+			return model.Bot{}, false, err
+		}
+	}
+	if description != nil {
+		cur, err := s.decodeTaskTextField(podID, encrypted, taskDescriptionScope, descRaw)
+		if err != nil {
+			return model.Bot{}, false, err
+		}
+		next := strings.TrimSpace(*description)
+		if next != "" || cur != "" {
+			descManualInt = 1
+		}
+		if descRaw, err = s.sealTaskTextField(podID, encrypted, taskDescriptionScope, next, descRaw); err != nil {
+			return model.Bot{}, false, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE bots SET task_title = ?, task_title_manual = ?, task_description = ?, task_description_manual = ? WHERE id = ?`,
+		titleRaw, titleManualInt, descRaw, descManualInt, taskID); err != nil {
+		return model.Bot{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Bot{}, false, err
+	}
+	updated, err := s.GetBot(ctx, taskID)
+	if err != nil {
+		return model.Bot{}, false, err
+	}
+	return updated, titleChanged, nil
 }
 
 // CloseTask marks a task closed, records closed_at, and stores its result.
