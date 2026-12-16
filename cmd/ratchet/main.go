@@ -159,7 +159,16 @@ func main() {
 	logBuf := actor.NewLogBuffer(200, hub)
 
 	transcriber := transcribe.NewClient(cfg.STTBaseURL, cfg.STTAPIKey, cfg.STTModel, cfg.STTLanguage, cfg.STTTranscriptMode, nil)
-	synthesizer := tts.NewClient(cfg.TTSBaseURL, cfg.TTSAPIKey, cfg.TTSDefaultVoice, nil)
+	phononClient := tts.NewClient(cfg.TTSBaseURL, cfg.TTSAPIKey, cfg.TTSDefaultVoice, nil)
+	caramelClient := tts.NewCaramelClient(tts.CaramelOptions{
+		BaseURL: cfg.CaramelBaseURL,
+		APIKey:  cfg.CaramelAPIKey,
+		Tone:    cfg.CaramelTone,
+		Gain:    cfg.CaramelGain,
+		Steps:   cfg.CaramelSteps,
+		Stream:  tts.Bool(cfg.CaramelStream),
+	}, nil)
+	synthesizer := tts.NewMultiClient(phononClient, caramelClient, cfg.TTSDefaultVoice)
 	imageGen := imagegen.NewClient(cfg.ImageBaseURL, cfg.ImageAPIKey, cfg.ImageModel, nil)
 
 	pushNotifier := push.NewNotifier(cfg, st, hub, func(pod model.Pod) bool {

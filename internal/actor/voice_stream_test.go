@@ -541,3 +541,82 @@ func TestActorShortPlainReplyConsistency(t *testing.T) {
 		t.Fatalf("code-path reply should speak <voice> cue, got %+v", spoken4)
 	}
 }
+
+func TestActorTTSConfiguredWithCaramelOnly(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-caramel", "caramel")
+	bot := env.addBot("bot-caramel", pod.ID, "caramel")
+
+	// Phonon unset, Caramel configured standalone.
+	env.engine.deps.Cfg.TTSBaseURL = ""
+	env.engine.deps.Cfg.CaramelBaseURL = "http://10.13.17.12:63983"
+	env.engine.deps.Cfg.TTSDefaultVoice = "default"
+	bot.TTSEnabled = true
+	bot.TTSVoice = ""
+	if _, err := env.store.UpdateBot(context.Background(), bot); err != nil {
+		t.Fatalf("UpdateBot: %v", err)
+	}
+
+	env.llm.deltas = []model.StreamDelta{
+		{ContentDelta: "<voice>Caramel standalone is live.</voice>\n\n# Status\n\nDetailed report body."},
+	}
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: ""}}
+
+	ch, unsub := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "status"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	events := collectTurnEvents(t, ch, "Detailed report body.")
+	unsub()
+
+	var spoken []model.TTSSpeakPayload
+	for _, ev := range events {
+		if ev.Type == "tts_speak" {
+			spoken = append(spoken, ev.Payload.(model.TTSSpeakPayload))
+		}
+	}
+	if len(spoken) != 1 {
+		t.Fatalf("expected 1 tts_speak event with Caramel-only config, got %+v", spoken)
+	}
+	if spoken[0].Text != "Caramel standalone is live." || spoken[0].Voice != "caramel-2-female" {
+		t.Fatalf("unexpected Caramel tts_speak payload: %+v", spoken[0])
+	}
+}
+
+func TestActorTTSLiteralDefaultResolvesConfiguredCaramelDefault(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-caramel-def", "caramel-def")
+	bot := env.addBot("bot-caramel-def", pod.ID, "caramel-def")
+
+	// Both backends configured + RATCHET_TTS_DEFAULT_VOICE=caramel-2-female +
+	// bot.TTSVoice literally "default" -> resolves to "caramel-2-female".
+	env.engine.deps.Cfg.TTSBaseURL = "http://phonon:8880/v1"
+	env.engine.deps.Cfg.CaramelBaseURL = "http://10.13.17.12:63983"
+	env.engine.deps.Cfg.TTSDefaultVoice = "caramel-2-female"
+	bot.TTSEnabled = true
+	bot.TTSVoice = "default"
+	if _, err := env.store.UpdateBot(context.Background(), bot); err != nil {
+		t.Fatalf("UpdateBot literal default: %v", err)
+	}
+	env.llm.deltas = []model.StreamDelta{
+		{ContentDelta: "<voice>Literal default resolved to Caramel.</voice>\n\n# Status\n\nSecond body."},
+	}
+	env.llm.byModel[bot.Model] = []model.ChatResponse{{Content: ""}}
+
+	ch2, unsub2 := env.hub.Subscribe()
+	if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "status two"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	events2 := collectTurnEvents(t, ch2, "Second body.")
+	unsub2()
+
+	var spoken2 []model.TTSSpeakPayload
+	for _, ev := range events2 {
+		if ev.Type == "tts_speak" {
+			spoken2 = append(spoken2, ev.Payload.(model.TTSSpeakPayload))
+		}
+	}
+	if len(spoken2) != 1 || spoken2[0].Voice != "caramel-2-female" {
+		t.Fatalf("expected literal 'default' bot voice to resolve to caramel-2-female, got %+v", spoken2)
+	}
+}

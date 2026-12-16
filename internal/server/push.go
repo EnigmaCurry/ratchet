@@ -573,11 +573,11 @@ func (s *Server) handlePushDeviceTTS(w http.ResponseWriter, r *http.Request) {
 		spoken = rewritten
 	}
 	voice := strings.TrimSpace(req.Voice)
-	if voice == "" {
+	if voice == "" || strings.EqualFold(voice, "default") {
 		voice = s.deps.TTS.DefaultVoice()
 	}
 
-	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice}
+	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice, sampleRate: s.deps.TTS.SampleRateForVoice(voice)}
 	if err := s.deps.TTS.StreamSpeech(r.Context(), model.SpeechRequest{Text: spoken, Voice: voice, Format: "pcm"}, lw); err != nil {
 		if !lw.wroteHeader {
 			if s.deps.Logs != nil {

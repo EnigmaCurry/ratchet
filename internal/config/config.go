@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -87,6 +88,14 @@ type Config struct {
 	TTSAPIKey       string
 	TTSDefaultVoice string
 
+	// Caramel-2 Text-to-Speech (optional server-side 48 kHz streaming TTS)
+	CaramelBaseURL string
+	CaramelAPIKey  string
+	CaramelTone    string
+	CaramelGain    float64
+	CaramelSteps   int
+	CaramelStream  bool
+
 	// Image Generation (optional account-level OpenAI-compatible /v1/images)
 	ImageBaseURL string
 	ImageAPIKey  string
@@ -162,6 +171,16 @@ func FromEnv() Config {
 	}
 	ttsDefaultVoice := strings.TrimSpace(envStr("RATCHET_TTS_DEFAULT_VOICE", "default"))
 
+	caramelBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_CARAMEL_BASE_URL")), "/")
+	caramelAPIKey := loadTokenEnv(
+		[]string{"RATCHET_CARAMEL_API_KEY"},
+		[]string{"RATCHET_CARAMEL_API_KEY_FILE"},
+	)
+	caramelStream := envBool("RATCHET_CARAMEL_STREAM", true)
+	caramelTone := normalizeCaramelTone(os.Getenv("RATCHET_CARAMEL_TONE"))
+	caramelGain := parseCaramelGain(os.Getenv("RATCHET_CARAMEL_GAIN"), caramelStream)
+	caramelSteps := parseCaramelSteps(os.Getenv("RATCHET_CARAMEL_STEPS"))
+
 	imageBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("RATCHET_IMAGE_BASE_URL")), "/")
 	imageAPIKey := loadTokenEnv(
 		[]string{"RATCHET_IMAGE_API_KEY"},
@@ -235,6 +254,13 @@ func FromEnv() Config {
 		TTSBaseURL:      ttsBaseURL,
 		TTSAPIKey:       ttsAPIKey,
 		TTSDefaultVoice: ttsDefaultVoice,
+
+		CaramelBaseURL: caramelBaseURL,
+		CaramelAPIKey:  caramelAPIKey,
+		CaramelTone:    caramelTone,
+		CaramelGain:    caramelGain,
+		CaramelSteps:   caramelSteps,
+		CaramelStream:  caramelStream,
 
 		ImageBaseURL: imageBaseURL,
 		ImageAPIKey:  imageAPIKey,
@@ -839,4 +865,74 @@ func (c Config) mainHostnames() []string {
 		}
 	}
 	return out
+}
+
+// TTSEnabled reports whether at least one server-side TTS backend (Gradium
+// Phonon or Caramel-2) is configured.
+func (c Config) TTSEnabled() bool {
+	return strings.TrimSpace(c.TTSBaseURL) != "" || strings.TrimSpace(c.CaramelBaseURL) != ""
+}
+
+// EffectiveTTSDefaultVoice resolves the daemon-wide default TTS voice: an
+// explicit non-"default" RATCHET_TTS_DEFAULT_VOICE when configured, "default"
+// when Phonon is enabled (or no backend is configured), and
+// "caramel-2-female" when Caramel-2 is the sole configured TTS backend.
+func (c Config) EffectiveTTSDefaultVoice() string {
+	v := strings.TrimSpace(c.TTSDefaultVoice)
+	if v != "" && !strings.EqualFold(v, "default") {
+		return v
+	}
+	if strings.TrimSpace(c.TTSBaseURL) == "" && strings.TrimSpace(c.CaramelBaseURL) != "" {
+		return "caramel-2-female"
+	}
+	return "default"
+}
+
+func normalizeCaramelTone(raw string) string {
+	switch t := strings.ToLower(strings.TrimSpace(raw)); t {
+	case "normal", "thinking", "happy", "excited", "serious", "shout":
+		return t
+	default:
+		return "normal"
+	}
+}
+
+func parseCaramelGain(raw string, stream bool) float64 {
+	def := 1.0
+	if stream {
+		def = 2.0
+	}
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return def
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return def
+	}
+	if f < 0.05 {
+		return 0.05
+	}
+	if f > 8.0 {
+		return 8.0
+	}
+	return f
+}
+
+func parseCaramelSteps(raw string) int {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	if n < 2 {
+		return 2
+	}
+	if n > 32 {
+		return 32
+	}
+	return n
 }

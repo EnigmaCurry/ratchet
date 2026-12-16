@@ -168,6 +168,161 @@ func TestTTSConfigDefaultsAndBifrostTokenFallback(t *testing.T) {
 	}
 }
 
+func TestCaramelConfigAndTTSEnabled(t *testing.T) {
+	for _, k := range []string{
+		"RATCHET_TTS_BASE_URL", "RATCHET_PHONON_BASE_URL",
+		"RATCHET_CARAMEL_BASE_URL", "RATCHET_CARAMEL_API_KEY", "RATCHET_CARAMEL_API_KEY_FILE",
+		"RATCHET_CARAMEL_TONE", "RATCHET_CARAMEL_GAIN", "RATCHET_CARAMEL_STEPS", "RATCHET_CARAMEL_STREAM",
+		"RATCHET_LLM_BASE_URL", "RATCHET_LLM_API_KEY",
+	} {
+		t.Setenv(k, "")
+	}
+
+	// Defaults when neither Phonon nor Caramel is configured.
+	cfg := config.FromEnv()
+	if cfg.CaramelBaseURL != "" {
+		t.Fatalf("expected empty CaramelBaseURL, got %q", cfg.CaramelBaseURL)
+	}
+	if cfg.CaramelAPIKey != "" {
+		t.Fatalf("expected empty CaramelAPIKey, got %q", cfg.CaramelAPIKey)
+	}
+	if cfg.CaramelTone != "normal" {
+		t.Fatalf("expected CaramelTone=normal, got %q", cfg.CaramelTone)
+	}
+	if !cfg.CaramelStream {
+		t.Fatal("expected CaramelStream=true by default")
+	}
+	if cfg.CaramelGain != 2.0 {
+		t.Fatalf("expected CaramelGain=2.0 when stream=true, got %v", cfg.CaramelGain)
+	}
+	if cfg.CaramelSteps != 0 {
+		t.Fatalf("expected CaramelSteps=0 by default, got %d", cfg.CaramelSteps)
+	}
+	if cfg.TTSEnabled() {
+		t.Fatal("expected TTSEnabled()=false when neither backend is configured")
+	}
+
+	// Stream=false lowers default gain from 2.0 to 1.0.
+	t.Setenv("RATCHET_CARAMEL_STREAM", "false")
+	cfg = config.FromEnv()
+	if cfg.CaramelStream {
+		t.Fatal("expected CaramelStream=false")
+	}
+	if cfg.CaramelGain != 1.0 {
+		t.Fatalf("expected CaramelGain=1.0 when stream=false, got %v", cfg.CaramelGain)
+	}
+	t.Setenv("RATCHET_CARAMEL_STREAM", "")
+
+	// Gain clamping (0.05..8.0).
+	for _, tc := range []struct {
+		raw  string
+		want float64
+	}{
+		{"0.01", 0.05},
+		{"-1", 0.05},
+		{"1.75", 1.75},
+		{"15.0", 8.0},
+	} {
+		t.Setenv("RATCHET_CARAMEL_GAIN", tc.raw)
+		if got := config.FromEnv().CaramelGain; got != tc.want {
+			t.Fatalf("RATCHET_CARAMEL_GAIN=%q -> %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+	t.Setenv("RATCHET_CARAMEL_GAIN", "")
+
+	// Steps clamping (0 = server default, otherwise 2..32).
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"", 0},
+		{"0", 0},
+		{"-5", 0},
+		{"1", 2},
+		{"12", 12},
+		{"64", 32},
+	} {
+		t.Setenv("RATCHET_CARAMEL_STEPS", tc.raw)
+		if got := config.FromEnv().CaramelSteps; got != tc.want {
+			t.Fatalf("RATCHET_CARAMEL_STEPS=%q -> %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+	t.Setenv("RATCHET_CARAMEL_STEPS", "")
+
+	// Tone normalization and fallback.
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"", "normal"},
+		{"  EXCITED ", "excited"},
+		{"thinking", "thinking"},
+		{"happy", "happy"},
+		{"serious", "serious"},
+		{"shout", "shout"},
+		{"bogus", "normal"},
+	} {
+		t.Setenv("RATCHET_CARAMEL_TONE", tc.raw)
+		if got := config.FromEnv().CaramelTone; got != tc.want {
+			t.Fatalf("RATCHET_CARAMEL_TONE=%q -> %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// Caramel MUST NEVER fall back to LLMAPIKey, even if base URLs match.
+	t.Setenv("RATCHET_LLM_BASE_URL", "http://10.13.17.12:63983/v1")
+	t.Setenv("RATCHET_LLM_API_KEY", "llm-secret-should-not-leak")
+	t.Setenv("RATCHET_CARAMEL_BASE_URL", "http://10.13.17.12:63983/v1/")
+	cfg = config.FromEnv()
+	if cfg.CaramelBaseURL != "http://10.13.17.12:63983/v1" {
+		t.Fatalf("unexpected CaramelBaseURL: %q", cfg.CaramelBaseURL)
+	}
+	if cfg.CaramelAPIKey != "" {
+		t.Fatalf("CaramelAPIKey unexpectedly fell back to LLM key: %q", cfg.CaramelAPIKey)
+	}
+	if !cfg.TTSEnabled() {
+		t.Fatal("expected TTSEnabled()=true with Caramel-only")
+	}
+
+	// Secret file loading + explicit env precedence.
+	keyFile := filepath.Join(t.TempDir(), "caramel.key")
+	if err := os.WriteFile(keyFile, []byte("Bearer caramel-file-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RATCHET_CARAMEL_API_KEY_FILE", keyFile)
+	if got := config.FromEnv().CaramelAPIKey; got != "caramel-file-tok" {
+		t.Fatalf("expected CaramelAPIKey from file, got %q", got)
+	}
+	t.Setenv("RATCHET_CARAMEL_API_KEY", "Bearer caramel-env-tok")
+	if got := config.FromEnv().CaramelAPIKey; got != "caramel-env-tok" {
+		t.Fatalf("expected explicit CaramelAPIKey to win over file, got %q", got)
+	}
+
+	// TTSEnabled() across Phonon-only, Caramel-only, both, neither.
+	if !(config.Config{TTSBaseURL: "http://phonon:8880/v1"}).TTSEnabled() {
+		t.Fatal("expected TTSEnabled()=true for Phonon-only")
+	}
+	if !(config.Config{CaramelBaseURL: "http://10.13.17.12:63983"}).TTSEnabled() {
+		t.Fatal("expected TTSEnabled()=true for Caramel-only")
+	}
+	if !(config.Config{TTSBaseURL: "http://phonon:8880/v1", CaramelBaseURL: "http://10.13.17.12:63983"}).TTSEnabled() {
+		t.Fatal("expected TTSEnabled()=true for both backends")
+	}
+	if (config.Config{}).TTSEnabled() {
+		t.Fatal("expected TTSEnabled()=false for neither backend")
+	}
+
+	// EffectiveTTSDefaultVoice() across backends and explicit defaults.
+	if got := (config.Config{CaramelBaseURL: "http://10.13.17.12:63983", TTSDefaultVoice: "default"}).EffectiveTTSDefaultVoice(); got != "caramel-2-female" {
+		t.Fatalf("Caramel-only EffectiveTTSDefaultVoice() = %q, want caramel-2-female", got)
+	}
+	if got := (config.Config{TTSBaseURL: "http://phonon:8880/v1", CaramelBaseURL: "http://10.13.17.12:63983", TTSDefaultVoice: "default"}).EffectiveTTSDefaultVoice(); got != "default" {
+		t.Fatalf("Both-enabled EffectiveTTSDefaultVoice() = %q, want default", got)
+	}
+	if got := (config.Config{TTSBaseURL: "http://phonon:8880/v1", CaramelBaseURL: "http://10.13.17.12:63983", TTSDefaultVoice: "caramel-2-male"}).EffectiveTTSDefaultVoice(); got != "caramel-2-male" {
+		t.Fatalf("Explicit Caramel EffectiveTTSDefaultVoice() = %q, want caramel-2-male", got)
+	}
+}
+
 func TestAndroidPushConfig(t *testing.T) {
 	t.Setenv("RATCHET_ANDROID_PACKAGE", "")
 	t.Setenv("RATCHET_ANDROID_SHA256_CERT_FINGERPRINTS", "")

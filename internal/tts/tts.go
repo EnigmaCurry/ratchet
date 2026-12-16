@@ -1,6 +1,5 @@
-// Package tts forwards server-side text-to-speech requests to a Gradium Phonon
-// backend (ghcr.io/gradium-ai/ptts-openai-server) exposing the OpenAI-compatible
-// POST /v1/audio/speech endpoint, streaming 24 kHz 16-bit signed LE mono PCM.
+// Package tts forwards server-side text-to-speech requests to Gradium Phonon
+// (24 kHz PCM) and/or Caramel-2 (48 kHz PCM) streaming backends.
 package tts
 
 import (
@@ -32,6 +31,20 @@ var catalogVoices = []string{
 
 // voiceCacheTTL is how long a successful upstream voice list is cached in memory.
 const voiceCacheTTL = 60 * time.Second
+
+const (
+	// PhononSampleRate is Gradium Phonon's PCM output sample rate (Hz).
+	PhononSampleRate = 24000
+	// CaramelSampleRate is Caramel-2's PCM output sample rate (Hz).
+	CaramelSampleRate = 48000
+)
+
+// sampleRateSetter is implemented by response writers (such as
+// server.lazyPCMResponseWriter) that commit X-TTS-Sample-Rate and Content-Type
+// lazily upon the first audio byte written.
+type sampleRateSetter interface {
+	SetSampleRate(rate int)
+}
 
 // DefaultCatalogVoices returns a fresh copy of Phonon's built-in English voice
 // catalog ("default" first).
@@ -104,6 +117,12 @@ func (c *Client) DefaultVoice() string {
 	}
 	return v
 }
+
+// SampleRate returns Phonon's fixed 24 kHz sample rate.
+func (c *Client) SampleRate() int { return PhononSampleRate }
+
+// SampleRateForVoice satisfies model.Synthesizer (24 kHz for all Phonon voices).
+func (c *Client) SampleRateForVoice(_ string) int { return PhononSampleRate }
 
 // ListVoices returns the upstream voice list (cached 60s), or the built-in
 // catalog when disabled or when the upstream is unavailable (e.g. Phonon is
@@ -291,6 +310,10 @@ func (c *Client) StreamSpeech(ctx context.Context, req model.SpeechRequest, dst 
 		return fmt.Errorf("tts: upstream %s: %s", resp.Status, snippet(b))
 	}
 
+	if srw, ok := dst.(sampleRateSetter); ok {
+		srw.SetSampleRate(PhononSampleRate)
+	}
+
 	buf := make([]byte, 4096)
 	for {
 		n, rerr := resp.Body.Read(buf)
@@ -314,9 +337,12 @@ func (c *Client) StreamSpeech(ctx context.Context, req model.SpeechRequest, dst 
 // truncateSpeechText trims req.Text and caps it to <= 4000 runes (Phonon's
 // limit is 4096 chars), breaking cleanly at the nearest sentence boundary.
 func truncateSpeechText(text string) string {
+	return truncateTextAtSentence(text, 4000)
+}
+
+func truncateTextAtSentence(text string, maxRunes int) string {
 	text = strings.TrimSpace(text)
-	const maxRunes = 4000
-	if utf8.RuneCountInString(text) <= maxRunes {
+	if maxRunes <= 0 || utf8.RuneCountInString(text) <= maxRunes {
 		return text
 	}
 	runes := []rune(text)
@@ -367,6 +393,10 @@ func normalizeBearer(raw string) string {
 // the remote forwarded port (default "8892"), and the base path (default
 // "/v1").
 func parseSSHURL(raw string) (target, remotePort, basePath string, err error) {
+	return parseSSHURLDefaultPort(raw, "8892")
+}
+
+func parseSSHURLDefaultPort(raw, defaultPort string) (target, remotePort, basePath string, err error) {
 	rest := strings.TrimPrefix(raw, "ssh://")
 	if rest == raw {
 		return "", "", "", fmt.Errorf("tts: not an ssh:// URL: %q", raw)
@@ -388,7 +418,7 @@ func parseSSHURL(raw string) (target, remotePort, basePath string, err error) {
 	}
 
 	target = hostPort
-	remotePort = "8892"
+	remotePort = defaultPort
 	if i := strings.LastIndex(hostPort, ":"); i >= 0 {
 		if p := hostPort[i+1:]; p != "" {
 			target = hostPort[:i]

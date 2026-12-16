@@ -326,7 +326,7 @@ func (n *Notifier) SendTest(ctx context.Context, user, deviceID string) error {
 		V: 1, ID: uuid.NewString(), Kind: "test",
 		Title: "Ratchet", Body: "Test notification",
 		SpokenText: "Ratchet test notification.",
-		TTSVoice:   strings.TrimSpace(n.cfg.TTSDefaultVoice),
+		TTSVoice:   n.cfg.EffectiveTTSDefaultVoice(),
 		DeepLink:   "/",
 		TS:         now.Format(time.RFC3339),
 	}

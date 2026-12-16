@@ -23,7 +23,7 @@ func voiceStyleFor(bot model.Bot) voicestyle.Style {
 // (independent of Pod lock state, so prompt injection still happens while the
 // Pod is locked even though actual synthesis is suppressed).
 func (e *Engine) ttsConfigured(bot model.Bot) bool {
-	return bot.TTSEnabled && strings.TrimSpace(e.deps.Cfg.TTSBaseURL) != ""
+	return bot.TTSEnabled && e.deps.Cfg.TTSEnabled()
 }
 
 // isBotTTSActive reports whether a turn should actually emit tts_speak cues.
@@ -50,11 +50,12 @@ func (e *Engine) refreshBotTTSState(ctx context.Context, botID string, fallback 
 
 // ttsVoiceFor resolves the effective voice for a bot: the reserved tone voice
 // for Morse/chime styles, otherwise the bot override, then the daemon-wide
-// default.
+// default (falling back to "caramel-2-female" when Caramel-2 is the sole
+// configured TTS backend).
 func (e *Engine) ttsVoiceFor(bot model.Bot) string {
 	v := strings.TrimSpace(bot.TTSVoice)
-	if v == "" {
-		v = strings.TrimSpace(e.deps.Cfg.TTSDefaultVoice)
+	if v == "" || strings.EqualFold(v, "default") {
+		v = e.deps.Cfg.EffectiveTTSDefaultVoice()
 	}
 	return voiceStyleFor(bot).Voice(v)
 }

@@ -200,7 +200,7 @@ func (s *Server) streamTone(w http.ResponseWriter, voice, text string) bool {
 	} else {
 		spoken = tone.ClassifyChime(text)
 	}
-	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice, summary: truncateHeaderSummary(spoken)}
+	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice, summary: truncateHeaderSummary(spoken), sampleRate: tone.SampleRate}
 	if _, err := tone.Render(lw, voice, spoken); err != nil {
 		return true // client went away mid-stream
 	}
@@ -324,13 +324,27 @@ type lazyPCMResponseWriter struct {
 	http.ResponseWriter
 	voice       string
 	summary     string
+	sampleRate  int
 	wroteHeader bool
 }
 
+// SetSampleRate updates the outgoing PCM sample-rate headers before the first
+// audio byte commits WriteHeader, guaranteeing X-TTS-Sample-Rate and
+// Content-Type always match the backend that actually streams the audio.
+func (lw *lazyPCMResponseWriter) SetSampleRate(rate int) {
+	if !lw.wroteHeader && rate > 0 {
+		lw.sampleRate = rate
+	}
+}
+
 func (lw *lazyPCMResponseWriter) setHeaders() {
+	rate := lw.sampleRate
+	if rate <= 0 {
+		rate = 24000
+	}
 	h := lw.ResponseWriter.Header()
-	h.Set("Content-Type", "audio/pcm; rate=24000; encoding=signed-integer; bits=16; channels=1")
-	h.Set("X-TTS-Sample-Rate", "24000")
+	h.Set("Content-Type", fmt.Sprintf("audio/pcm; rate=%d; encoding=signed-integer; bits=16; channels=1", rate))
+	h.Set("X-TTS-Sample-Rate", strconv.Itoa(rate))
 	h.Set("X-TTS-Voice", lw.voice)
 	if lw.summary != "" {
 		h.Set("X-TTS-Summary", url.PathEscape(lw.summary))
@@ -381,7 +395,7 @@ func (s *Server) handleTTSSpeak(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.deps.TTS == nil || !s.deps.TTS.Enabled() {
-		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL)")
+		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL or RATCHET_CARAMEL_BASE_URL)")
 		return
 	}
 	if !req.SkipPronunciations {
@@ -389,11 +403,11 @@ func (s *Server) handleTTSSpeak(w http.ResponseWriter, r *http.Request) {
 		req.Text = capRunes(strings.TrimSpace(tts.ApplyPronunciations(req.Text, rules)), 1000)
 	}
 	req.Voice = strings.TrimSpace(req.Voice)
-	if req.Voice == "" {
+	if req.Voice == "" || strings.EqualFold(req.Voice, "default") {
 		req.Voice = s.deps.TTS.DefaultVoice()
 	}
 
-	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: req.Voice}
+	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: req.Voice, sampleRate: s.deps.TTS.SampleRateForVoice(req.Voice)}
 	if err := s.deps.TTS.StreamSpeech(r.Context(), req, lw); err != nil {
 		if !lw.wroteHeader {
 			if s.deps.Logs != nil {
@@ -450,7 +464,7 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	style := voicestyle.Resolve(bot.TTSStyle, bot.TTSStylePrompt)
 	if style.Renderer == voicestyle.RendererTTS && (s.deps.TTS == nil || !s.deps.TTS.Enabled()) {
-		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL)")
+		writeError(w, http.StatusServiceUnavailable, "text-to-speech is not configured (set RATCHET_TTS_BASE_URL or RATCHET_CARAMEL_BASE_URL)")
 		return
 	}
 	seq, err := strconv.ParseInt(r.PathValue("seq"), 10, 64)
@@ -507,7 +521,7 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 	if voice == "" || tone.IsToneVoice(voice) {
 		voice = strings.TrimSpace(bot.TTSVoice)
 	}
-	if voice == "" {
+	if voice == "" || strings.EqualFold(voice, "default") {
 		voice = s.deps.TTS.DefaultVoice()
 	}
 	if voice == "" {
@@ -515,7 +529,7 @@ func (s *Server) handleSpeakBotMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rules := s.resolveTTSPronunciations(r.Context(), s.deps.UserFromContext(r.Context()))
-	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice, summary: caption}
+	lw := &lazyPCMResponseWriter{ResponseWriter: w, voice: voice, summary: caption, sampleRate: s.deps.TTS.SampleRateForVoice(voice)}
 	// Chunks are synthesized one after another into the same PCM stream.
 	for _, chunk := range chunks {
 		spokenText := capRunes(strings.TrimSpace(tts.ApplyPronunciations(chunk, rules)), 1000)

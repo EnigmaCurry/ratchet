@@ -622,7 +622,12 @@ func TestPushDeviceTTS(t *testing.T) {
 
 	// Configured server with fake TTS engine.
 	cfg.AuthMode = "proxy"
-	ft := &fakeTTS{enabled: true, defaultVoice: "Harper", pcm: []byte{1, 2, 3, 4, 5, 6}}
+	ft := &fakeTTS{
+		enabled:      true,
+		defaultVoice: "Harper",
+		voiceRates:   map[string]int{"caramel-2-female": 48000},
+		pcm:          []byte{1, 2, 3, 4, 5, 6},
+	}
 	srv := server.New(server.Deps{
 		Cfg:             cfg,
 		Store:           st,
@@ -653,7 +658,7 @@ func TestPushDeviceTTS(t *testing.T) {
 		t.Fatalf("blank text expected 400, got %d", rec.Code)
 	}
 
-	// Valid request -> 200 audio/pcm + X-TTS-Sample-Rate: 24000.
+	// Valid Phonon request -> 200 audio/pcm + X-TTS-Sample-Rate: 24000.
 	rec = doReq(t, srv, http.MethodPost, ttsPath, `{"text":"Build finished cleanly.","voice":"Clara"}`, devHdr)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("valid tts expected 200, got %d: %s", rec.Code, rec.Body.String())
@@ -661,13 +666,34 @@ func TestPushDeviceTTS(t *testing.T) {
 	if sr := rec.Header().Get("X-TTS-Sample-Rate"); sr != "24000" {
 		t.Fatalf("X-TTS-Sample-Rate = %q, want 24000", sr)
 	}
-	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "audio/pcm") {
-		t.Fatalf("Content-Type = %q, want audio/pcm", ct)
+	if ct := rec.Header().Get("Content-Type"); ct != "audio/pcm; rate=24000; encoding=signed-integer; bits=16; channels=1" {
+		t.Fatalf("Content-Type = %q", ct)
 	}
 	if len(rec.Body.Bytes()) != len(ft.pcm) {
 		t.Fatalf("body bytes = %d, want %d", len(rec.Body.Bytes()), len(ft.pcm))
 	}
 	if ft.lastReq.Voice != "Clara" || ft.lastReq.Text != "Build finished cleanly." {
 		t.Fatalf("unexpected TTS req: %+v", ft.lastReq)
+	}
+
+	// Valid Caramel request -> 200 audio/pcm; rate=48000 + X-TTS-Sample-Rate: 48000.
+	rec = doReq(t, srv, http.MethodPost, ttsPath, `{"text":"Deploy succeeded.","voice":"caramel-2-female"}`, devHdr)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("caramel device tts expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if sr := rec.Header().Get("X-TTS-Sample-Rate"); sr != "48000" {
+		t.Fatalf("Caramel X-TTS-Sample-Rate = %q, want 48000", sr)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "audio/pcm; rate=48000; encoding=signed-integer; bits=16; channels=1" {
+		t.Fatalf("Caramel Content-Type = %q", ct)
+	}
+	if ft.lastReq.Voice != "caramel-2-female" {
+		t.Fatalf("unexpected Caramel TTS voice: %+v", ft.lastReq)
+	}
+
+	// Reserved tone cue ("morse") still emits 24000 Hz even when Caramel voices are present.
+	rec = doReq(t, srv, http.MethodPost, ttsPath, `{"text":"OK","voice":"morse"}`, devHdr)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-TTS-Sample-Rate") != "24000" || rec.Body.Len() == 0 {
+		t.Fatalf("morse device tts: code=%d sr=%q bytes=%d", rec.Code, rec.Header().Get("X-TTS-Sample-Rate"), rec.Body.Len())
 	}
 }

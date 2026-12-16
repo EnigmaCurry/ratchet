@@ -24,11 +24,12 @@ type Transcriber interface {
 	Transcribe(ctx context.Context, req TranscribeRequest) (TranscribeResponse, error)
 }
 
-// Synthesizer streams server-side text-to-speech audio (Gradium Phonon /
-// ptts-openai-server via /v1/audio/speech) into an io.Writer.
+// Synthesizer streams server-side text-to-speech audio (Gradium Phonon 24 kHz
+// or Caramel-2 48 kHz 16-bit signed LE mono PCM) into an io.Writer.
 type Synthesizer interface {
 	Enabled() bool
 	DefaultVoice() string
+	SampleRateForVoice(voice string) int
 	ListVoices(ctx context.Context) ([]string, error)
 	StreamSpeech(ctx context.Context, req SpeechRequest, dst io.Writer) error
 }

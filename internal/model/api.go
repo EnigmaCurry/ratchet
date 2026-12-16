@@ -148,7 +148,8 @@ type AccountImageModelsResponse struct {
 type SpeechRequest struct {
 	Text               string `json:"text"`
 	Voice              string `json:"voice,omitempty"`
-	Format             string `json:"format,omitempty"` // default "pcm" (24 kHz 16-bit signed LE mono)
+	Tone               string `json:"tone,omitempty"`
+	Format             string `json:"format,omitempty"` // default "pcm" (16-bit signed LE mono)
 	SkipPronunciations bool   `json:"skip_pronunciations,omitempty"`
 }
 

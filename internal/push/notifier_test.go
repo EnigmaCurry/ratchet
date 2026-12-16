@@ -359,6 +359,25 @@ func TestSendTestSynchronous(t *testing.T) {
 	if err := n.SendTest(context.Background(), "other@example.com", dev.ID); err == nil {
 		t.Fatal("expected error for wrong user")
 	}
+
+	// Caramel-only config resolves SendTest TTSVoice to "caramel-2-female" instead of raw "default".
+	nCaramel := NewNotifier(config.Config{
+		PushAllowPrivateURLs: true,
+		CaramelBaseURL:       "http://10.13.17.12:63983",
+		TTSDefaultVoice:      "default",
+	}, s, &fakeFocus{focused: map[string]bool{}}, nil)
+	defer nCaramel.Close()
+	if err := nCaramel.SendTest(context.Background(), "ryan@rymcg.tech", dev.ID); err != nil {
+		t.Fatalf("SendTest Caramel-only: %v", err)
+	}
+	plainCaramel := decryptRFC8291(t, rec.lastBody(), uaPriv, authSecret)
+	var caramelPayload model.PushPayload
+	if err := json.Unmarshal(plainCaramel, &caramelPayload); err != nil {
+		t.Fatalf("decrypt Caramel payload: %v", err)
+	}
+	if caramelPayload.TTSVoice != "caramel-2-female" {
+		t.Fatalf("Caramel-only SendTest TTSVoice = %q, want caramel-2-female", caramelPayload.TTSVoice)
+	}
 }
 
 func TestTransientRetryWithBackoff(t *testing.T) {

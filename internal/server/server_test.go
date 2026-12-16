@@ -45,6 +45,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/server"
 	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/tts"
 	"github.com/EnigmaCurry/ratchet/internal/ui"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 	_ "modernc.org/sqlite"
@@ -4179,6 +4180,8 @@ func TestEncryptedPodChatMediaAndLockIsolation(t *testing.T) {
 type fakeTTS struct {
 	enabled      bool
 	defaultVoice string
+	sampleRate   int
+	voiceRates   map[string]int
 	voices       []string
 	voicesErr    error
 	pcm          []byte
@@ -4193,6 +4196,17 @@ func (f *fakeTTS) DefaultVoice() string {
 		return "default"
 	}
 	return f.defaultVoice
+}
+func (f *fakeTTS) SampleRateForVoice(voice string) int {
+	if f.voiceRates != nil {
+		if r, ok := f.voiceRates[voice]; ok && r > 0 {
+			return r
+		}
+	}
+	if f.sampleRate > 0 {
+		return f.sampleRate
+	}
+	return 24000
 }
 func (f *fakeTTS) ListVoices(context.Context) ([]string, error) { return f.voices, f.voicesErr }
 func (f *fakeTTS) StreamSpeech(_ context.Context, req model.SpeechRequest, dst io.Writer) error {
@@ -4352,6 +4366,221 @@ func TestTTSVoicesAndSpeak(t *testing.T) {
 	}
 	if ft.lastReq.Voice != "Zoey" || ft.lastReq.Text != "hello there" {
 		t.Fatalf("unexpected speak request: %+v", ft.lastReq)
+	}
+}
+
+func TestCaramelAndPhononDynamicSampleRateEndpoints(t *testing.T) {
+	phononUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/audio/voices":
+			_, _ = w.Write([]byte(`{"voices":["Harper","Miles"]}`))
+		case "/v1/audio/speech":
+			_, _ = w.Write([]byte("PHONON-24K-PCM"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer phononUpstream.Close()
+
+	caramelUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/voices":
+			_, _ = w.Write([]byte(`{"voices":["female","male"]}`))
+		case "/v1/audio/speech":
+			_, _ = w.Write([]byte("CARAMEL-48K-PCM"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer caramelUpstream.Close()
+
+	mc := tts.NewMultiClient(
+		tts.NewClient(phononUpstream.URL+"/v1", "", "default", phononUpstream.Client()),
+		tts.NewCaramelClient(tts.CaramelOptions{BaseURL: caramelUpstream.URL}, caramelUpstream.Client()),
+		"default",
+	)
+	srv, st, _ := newTTSStoreServer(t, mc, nil)
+	ctx := context.Background()
+	authHdr := func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ryan@rymcg.tech") }
+
+	// 1. GET /api/tts/voices lists Phonon + Caramel voices cleanly.
+	req := httptest.NewRequest(http.MethodGet, "/api/tts/voices", nil)
+	authHdr(req)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/tts/voices expected 200, got %d", rec.Code)
+	}
+	var vr model.TTSVoicesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &vr); err != nil {
+		t.Fatalf("decode voices: %v", err)
+	}
+	wantVoices := []string{"default", "Harper", "Miles", "caramel-2-female", "caramel-2-male"}
+	if fmt.Sprint(vr.Voices) != fmt.Sprint(wantVoices) {
+		t.Fatalf("voices = %v, want %v", vr.Voices, wantVoices)
+	}
+
+	// 2. POST /api/tts/speak with Phonon voice -> 24000 Hz headers.
+	req = httptest.NewRequest(http.MethodPost, "/api/tts/speak", strings.NewReader(`{"text":"hello phonon","voice":"Harper"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("phonon speak: %d: %s", rec.Code, rec.Body.String())
+	}
+	if sr := rec.Header().Get("X-TTS-Sample-Rate"); sr != "24000" {
+		t.Fatalf("Phonon X-TTS-Sample-Rate = %q, want 24000", sr)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "audio/pcm; rate=24000; encoding=signed-integer; bits=16; channels=1" {
+		t.Fatalf("Phonon Content-Type = %q", ct)
+	}
+	if rec.Body.String() != "PHONON-24K-PCM" {
+		t.Fatalf("Phonon body = %q", rec.Body.String())
+	}
+
+	// 3. POST /api/tts/speak with Caramel voice -> 48000 Hz headers.
+	req = httptest.NewRequest(http.MethodPost, "/api/tts/speak", strings.NewReader(`{"text":"hello caramel","voice":"caramel-2-female"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("caramel speak: %d: %s", rec.Code, rec.Body.String())
+	}
+	if sr := rec.Header().Get("X-TTS-Sample-Rate"); sr != "48000" {
+		t.Fatalf("Caramel X-TTS-Sample-Rate = %q, want 48000", sr)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "audio/pcm; rate=48000; encoding=signed-integer; bits=16; channels=1" {
+		t.Fatalf("Caramel Content-Type = %q", ct)
+	}
+	if rec.Body.String() != "CARAMEL-48K-PCM" {
+		t.Fatalf("Caramel body = %q", rec.Body.String())
+	}
+
+	// 4. POST /api/bots/{botID}/messages/{seq}/speech honors bot's Caramel voice (48000 Hz)
+	// and Phonon voice (24000 Hz).
+	pod, err := st.CreatePod(ctx, model.Pod{Slug: "caramel-pod", DisplayName: "Caramel Pod"})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, model.Bot{
+		PodID:      pod.ID,
+		Name:       "speaker",
+		State:      model.BotStateSleeping,
+		TTSEnabled: true,
+		TTSVoice:   "caramel-2-male",
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	saved, err := st.AppendMessage(ctx, model.Message{
+		BotID:     bot.ID,
+		PodID:     pod.ID,
+		Role:      "assistant",
+		Content:   "All checks passed cleanly.",
+		CreatedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+
+	msgSpeechPath := fmt.Sprintf("/api/bots/%s/messages/%d/speech", bot.ID, saved.Seq)
+	req = httptest.NewRequest(http.MethodPost, msgSpeechPath, strings.NewReader(`{}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("message speech caramel: %d: %s", rec.Code, rec.Body.String())
+	}
+	if sr := rec.Header().Get("X-TTS-Sample-Rate"); sr != "48000" {
+		t.Fatalf("message speech Caramel X-TTS-Sample-Rate = %q, want 48000", sr)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "audio/pcm; rate=48000; encoding=signed-integer; bits=16; channels=1" {
+		t.Fatalf("message speech Caramel Content-Type = %q", ct)
+	}
+	if rec.Body.String() != "CARAMEL-48K-PCM" {
+		t.Fatalf("message speech Caramel body = %q", rec.Body.String())
+	}
+
+	// Explicit Phonon voice override on the same message -> 24000 Hz.
+	req = httptest.NewRequest(http.MethodPost, msgSpeechPath, strings.NewReader(`{"voice":"Miles"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("message speech phonon override: %d: %s", rec.Code, rec.Body.String())
+	}
+	if sr := rec.Header().Get("X-TTS-Sample-Rate"); sr != "24000" {
+		t.Fatalf("message speech Phonon X-TTS-Sample-Rate = %q, want 24000", sr)
+	}
+	if rec.Body.String() != "PHONON-24K-PCM" {
+		t.Fatalf("message speech Phonon body = %q", rec.Body.String())
+	}
+
+	// 5. Default voice pointing to Caramel ("caramel-2-female") with voice="default"
+	// (including a bot whose persisted TTSVoice is literally "default") -> 48000 Hz
+	// and X-TTS-Voice: caramel-2-female.
+	mcDefaultCaramel := tts.NewMultiClient(
+		tts.NewClient(phononUpstream.URL+"/v1", "", "caramel-2-female", phononUpstream.Client()),
+		tts.NewCaramelClient(tts.CaramelOptions{BaseURL: caramelUpstream.URL}, caramelUpstream.Client()),
+		"caramel-2-female",
+	)
+	srvDefaultCaramel, stDef, _ := newTTSStoreServer(t, mcDefaultCaramel, nil)
+	req = httptest.NewRequest(http.MethodPost, "/api/tts/speak", strings.NewReader(`{"text":"default is caramel","voice":"default"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srvDefaultCaramel.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-TTS-Sample-Rate") != "48000" || rec.Header().Get("X-TTS-Voice") != "caramel-2-female" || rec.Body.String() != "CARAMEL-48K-PCM" {
+		t.Fatalf("default=caramel-2-female speak: code=%d sr=%q voice=%q body=%q", rec.Code, rec.Header().Get("X-TTS-Sample-Rate"), rec.Header().Get("X-TTS-Voice"), rec.Body.String())
+	}
+
+	defPod, err := stDef.CreatePod(ctx, model.Pod{Slug: "def-caramel", DisplayName: "Def Caramel"})
+	if err != nil {
+		t.Fatalf("CreatePod def: %v", err)
+	}
+	defBot, err := stDef.CreateBot(ctx, model.Bot{
+		PodID:      defPod.ID,
+		Name:       "def-bot",
+		State:      model.BotStateSleeping,
+		TTSEnabled: true,
+		TTSVoice:   "default",
+	})
+	if err != nil {
+		t.Fatalf("CreateBot def: %v", err)
+	}
+	defMsg, err := stDef.AppendMessage(ctx, model.Message{
+		BotID:     defBot.ID,
+		PodID:     defPod.ID,
+		Role:      "assistant",
+		Content:   "Literal default bot voice test.",
+		CreatedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage def: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/bots/%s/messages/%d/speech", defBot.ID, defMsg.Seq), strings.NewReader(`{}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srvDefaultCaramel.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-TTS-Sample-Rate") != "48000" || rec.Header().Get("X-TTS-Voice") != "caramel-2-female" || rec.Body.String() != "CARAMEL-48K-PCM" {
+		t.Fatalf("literal default bot message speech: code=%d sr=%q voice=%q body=%q", rec.Code, rec.Header().Get("X-TTS-Sample-Rate"), rec.Header().Get("X-TTS-Voice"), rec.Body.String())
+	}
+
+	// 6. Empty 200 OK body from Caramel returns HTTP 502 JSON error (never empty 200 OK).
+	emptyCaramelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer emptyCaramelSrv.Close()
+	srvEmptyCaramel, _, _ := newTTSStoreServer(t, tts.NewMultiClient(
+		nil,
+		tts.NewCaramelClient(tts.CaramelOptions{BaseURL: emptyCaramelSrv.URL}, emptyCaramelSrv.Client()),
+		"default",
+	), nil)
+	req = httptest.NewRequest(http.MethodPost, "/api/tts/speak", strings.NewReader(`{"text":"should 502"}`))
+	authHdr(req)
+	rec = httptest.NewRecorder()
+	srvEmptyCaramel.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("empty Caramel 200 stream expected 502, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
 
