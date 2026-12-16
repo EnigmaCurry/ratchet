@@ -797,6 +797,12 @@ func (s *fakeSandbox) ReadFileBytes(ctx context.Context, pod model.Pod, path str
 func (s *fakeSandbox) ListWorkspaceDir(ctx context.Context, pod model.Pod, dirPath string) ([]model.WorkspaceEntry, error) {
 	return []model.WorkspaceEntry{}, nil
 }
+func (s *fakeSandbox) StatWorkspaceFile(ctx context.Context, pod model.Pod, path string) (model.WorkspaceFileStat, error) {
+	return model.WorkspaceFileStat{}, nil
+}
+func (s *fakeSandbox) OpenWorkspaceFileRange(ctx context.Context, pod model.Pod, path string, offset, length int64) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("")), nil
+}
 func (s *fakeSandbox) ReadWorkspaceFile(ctx context.Context, pod model.Pod, path string, maxBytes int) (model.WorkspaceFilePreview, error) {
 	return model.WorkspaceFilePreview{}, nil
 }

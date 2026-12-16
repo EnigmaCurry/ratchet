@@ -42,6 +42,9 @@ var ErrWorkspaceConflict = errors.New("workspace destination already exists")
 // ErrWorkspaceInvalidPath indicates a workspace path, filename segment, or move target violates confinement or structural invariants.
 var ErrWorkspaceInvalidPath = errors.New("invalid workspace path")
 
+// ErrWorkspaceNotRegularFile indicates a /workspace path exists but is not a regular file (e.g. a directory, FIFO, or device).
+var ErrWorkspaceNotRegularFile = errors.New("workspace path is not a regular file")
+
 // MaxWorkspaceBatchPaths caps the number of workspace paths accepted in a single delete or move batch request.
 const MaxWorkspaceBatchPaths = 500
 
@@ -933,13 +936,25 @@ type WorkspaceListResponse struct {
 type WorkspaceFileViewResponse struct {
 	Path        string `json:"path"`
 	Name        string `json:"name"`
-	Kind        string `json:"kind"` // "markdown" | "image" | "text" | "binary"
+	Kind        string `json:"kind"` // "markdown" | "image" | "video" | "text" | "binary"
 	MIME        string `json:"mime"`
 	Content     string `json:"content,omitempty"`
 	ContentHash string `json:"content_hash,omitempty"`
 	Truncated   bool   `json:"truncated,omitempty"`
 	TotalSize   int64  `json:"total_size"`
 	RawURL      string `json:"raw_url"`
+	// Mtime is the file modification time; set for stat-only kinds such as
+	// "video", whose bytes are never read by the view endpoint.
+	Mtime *time.Time `json:"mtime,omitempty"`
+}
+
+// WorkspaceFileStat is size/mtime metadata for a /workspace path, obtained
+// without reading the file's contents.
+type WorkspaceFileStat struct {
+	Path    string
+	IsDir   bool
+	Size    int64
+	ModTime time.Time
 }
 
 // WorkspaceMovedItem records one relocated /workspace entry from MoveWorkspacePaths.
@@ -1050,6 +1065,12 @@ type SandboxManager interface {
 	ReadRawFileIfActive(ctx context.Context, pod Pod, path string) (string, bool, error)
 	ListWorkspaceDir(ctx context.Context, pod Pod, dirPath string) ([]WorkspaceEntry, error)
 	ReadWorkspaceFile(ctx context.Context, pod Pod, path string, maxBytes int) (WorkspaceFilePreview, error)
+	// StatWorkspaceFile returns realpath-confined size/mtime metadata for a
+	// /workspace path without reading its bytes.
+	StatWorkspaceFile(ctx context.Context, pod Pod, path string) (WorkspaceFileStat, error)
+	// OpenWorkspaceFileRange streams bytes [offset, offset+length) of a regular
+	// /workspace file without buffering it; Close (or ctx cancel) aborts the stream.
+	OpenWorkspaceFileRange(ctx context.Context, pod Pod, path string, offset, length int64) (io.ReadCloser, error)
 	ExportWorkspace7z(ctx context.Context, pod Pod, dst io.Writer) error
 	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader) error
 	WriteWorkspaceFile(ctx context.Context, pod Pod, path string, src io.Reader) (int64, error)

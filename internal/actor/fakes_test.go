@@ -1573,6 +1573,28 @@ func (f *fakeSandbox) ListWorkspaceDir(ctx context.Context, pod model.Pod, dirPa
 	}
 	return entries, nil
 }
+func (f *fakeSandbox) StatWorkspaceFile(ctx context.Context, pod model.Pod, path string) (model.WorkspaceFileStat, error) {
+	p, err := f.ReadWorkspaceFile(ctx, pod, path, 0)
+	if err != nil {
+		return model.WorkspaceFileStat{}, err
+	}
+	return model.WorkspaceFileStat{Path: path, IsDir: p.IsDir, Size: p.TotalSize}, nil
+}
+func (f *fakeSandbox) OpenWorkspaceFileRange(ctx context.Context, pod model.Pod, path string, offset, length int64) (io.ReadCloser, error) {
+	p, err := f.ReadWorkspaceFile(ctx, pod, path, 0)
+	if err != nil {
+		return nil, err
+	}
+	data := p.Data
+	if offset > int64(len(data)) {
+		offset = int64(len(data))
+	}
+	data = data[offset:]
+	if length < int64(len(data)) {
+		data = data[:length]
+	}
+	return io.NopCloser(strings.NewReader(string(data))), nil
+}
 func (f *fakeSandbox) ReadWorkspaceFile(ctx context.Context, pod model.Pod, path string, maxBytes int) (model.WorkspaceFilePreview, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -11856,10 +11856,14 @@ function isFormOrInteractiveElement(el) {
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "OPTION" || tag === "SUMMARY") {
     return true;
   }
+  // Native media players use Spacebar for play/pause; never hijack it for Push-to-Talk.
+  if (tag === "VIDEO" || tag === "AUDIO") {
+    return true;
+  }
   if (typeof el.closest === "function") {
     if (
       el.closest(
-        'input, textarea, select, button, summary, a[href], [contenteditable="true"], [role="button"], [role="switch"], [role="checkbox"], [role="menuitem"], [role="tab"], [role="textbox"], #ws-terminal-host, .xterm'
+        'input, textarea, select, button, summary, video, audio, a[href], [contenteditable="true"], [role="button"], [role="switch"], [role="checkbox"], [role="menuitem"], [role="tab"], [role="textbox"], #ws-terminal-host, .xterm'
       )
     ) {
       return true;
@@ -21129,10 +21133,14 @@ function rewriteWorkspaceFileAssets(root, file, pod) {
   }
 }
 
+// Video containers the File Viewer previews inline (kind === "video" from /workspace/view).
+const WS_VIDEO_EXT_RE = /\.(mp4|m4v|webm|mov|ogv|mkv)$/i;
+
 function fileIcon(name) {
   const n = String(name || "").toLowerCase();
   if (n.endsWith(".md") || n.endsWith(".markdown")) return "📝";
   if (/\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)$/.test(n)) return "🖼";
+  if (WS_VIDEO_EXT_RE.test(n)) return "🎬";
   if (/\.(sh|toml|ya?ml|json)$/.test(n)) return "⚙️";
   return "📄";
 }
@@ -22047,9 +22055,189 @@ function renderBinaryCard(file) {
     </div>`;
 }
 
+// ---- Inline video preview (kind === "video") ----
+// The <video> streams straight from raw_url (HTTP Range / 206 on the backend) and
+// is versioned by the file's mtime so unchanged files keep their element (and
+// playback position) across viewer rebuilds, while on-disk rewrites reload it.
+const WS_VIDEO_UNSUPPORTED_MSG = "Preview unavailable — this video codec or format isn't supported by your browser.";
+const WS_VIDEO_NO_PICTURE_MSG = "No video picture could be decoded — this video codec may not be supported by your browser.";
+const WS_VIDEO_NETWORK_MSG = "Could not load video preview — check your connection or Pod status.";
+
+function workspaceVideoPreviewURL(file, ws) {
+  const raw = (file && file.raw_url) || "";
+  if (!raw) return "";
+  const mtime = file.mtime != null && file.mtime !== "" ? file.mtime : file.mod_time || "";
+  const ver = mtime !== "" && mtime != null ? String(mtime) : `${workspaceFileTotalSize(file)}_${(ws && ws.fileCacheBust) || 0}`;
+  return `${raw}${raw.includes("?") ? "&" : "?"}v=${encodeURIComponent(ver)}`;
+}
+
+function workspaceFileTotalSize(file) {
+  if (!file) return 0;
+  if (file.total_size != null) return file.total_size;
+  return file.size || 0;
+}
+
+function renderVideoFallback(file, message, opts = {}) {
+  const { dlName, dlHref } = workspaceFileDownloadAttrs(file);
+  const retry = opts.retry ? `<button type="button" class="btn ws-video-retry" title="Retry loading the video preview">↻ Retry</button>` : "";
+  return `
+    <div class="ws-video-fallback" role="status">
+      <div class="ws-video-fallback-icon" aria-hidden="true">🎬</div>
+      <div class="ws-video-fallback-name">${esc(file.name || file.path)}</div>
+      <div class="ws-video-fallback-msg">${esc(message || WS_VIDEO_UNSUPPORTED_MSG)}</div>
+      <div class="ws-video-fallback-meta">${esc(file.mime || "video")} · ${fmtBytes(workspaceFileTotalSize(file))}</div>
+      <div class="ws-video-fallback-actions">
+        ${retry}
+        <a class="btn primary ws-video-download" href="${escAttr(dlHref)}" download="${escAttr(dlName)}">⬇ Download Video</a>
+      </div>
+    </div>`;
+}
+
+function renderVideoBody(file, ws) {
+  const src = workspaceVideoPreviewURL(file, ws);
+  const name = file.name || file.path || "video";
+  const caption = `<div class="ws-video-caption">${esc(name)} · ${esc(file.mime || "video")} · ${fmtBytes(workspaceFileTotalSize(file))}</div>`;
+  if (!src || (ws && ws._videoErrorSrc && ws._videoErrorSrc === src)) {
+    return `<div class="ws-video-stage is-error">${renderVideoFallback(file, WS_VIDEO_UNSUPPORTED_MSG, { retry: Boolean(src) })}</div>`;
+  }
+  return `
+    <div class="ws-video-stage">
+      ${renderVideoElement(file, src)}
+    </div>
+    ${caption}`;
+}
+
+function renderVideoElement(file, src) {
+  const name = file.name || file.path || "video";
+  return `<video class="ws-video-preview" controls preload="metadata" playsinline src="${escAttr(src)}" data-src="${escAttr(src)}" title="${escAttr(name)}" aria-label="${escAttr(`Video preview: ${name}`)}"></video>`;
+}
+
+// Retry: forget a remembered failure and mount a fresh <video> in the stage.
+function retryWorkspaceVideo(stage, ws) {
+  if (!stage || !ws || !ws.file || ws.file.kind !== "video") return;
+  ws._videoErrorSrc = "";
+  const src = workspaceVideoPreviewURL(ws.file, ws);
+  if (!src) return;
+  stage.classList.remove("is-error", "has-notice");
+  stage.innerHTML = renderVideoElement(ws.file, src);
+  bindWorkspaceVideoPreview(stage, ws);
+}
+
+function bindWorkspaceVideoRetry(root, ws) {
+  const btn = root && typeof root.querySelector === "function" ? root.querySelector(".ws-video-retry") : null;
+  if (!btn || btn.dataset.bound === "1") return;
+  btn.dataset.bound = "1";
+  const stage = typeof btn.closest === "function" ? btn.closest(".ws-video-stage") : null;
+  btn.addEventListener("click", (e) => {
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    retryWorkspaceVideo(stage || root, ws);
+  });
+}
+
+// Stop playback and drop the media resource so nothing keeps buffering or
+// playing audio after the element is detached or hidden.
+function releaseWorkspaceVideoElement(v) {
+  if (!v) return;
+  try {
+    v.pause();
+  } catch {
+    /* ignore */
+  }
+  try {
+    v.removeAttribute("src");
+    v.load();
+  } catch {
+    /* ignore */
+  }
+}
+
+function releaseWorkspaceVideos(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  for (const v of [...root.querySelectorAll("video.ws-video-preview")]) releaseWorkspaceVideoElement(v);
+}
+
+// Snapshot the live preview <video> under root before an innerHTML rebuild.
+function captureWorkspaceVideo(root) {
+  if (!root || typeof root.querySelector !== "function") return null;
+  return root.querySelector("video.ws-video-preview");
+}
+
+// After a rebuild, re-adopt the previous <video> element when it still shows the
+// same source (preserving playback/seek state); otherwise release it.
+function restoreWorkspaceVideo(root, oldVideo) {
+  if (!oldVideo) return;
+  const next = root && typeof root.querySelector === "function" ? root.querySelector("video.ws-video-preview") : null;
+  const oldSrc = oldVideo.dataset ? oldVideo.dataset.src || "" : "";
+  if (next && next !== oldVideo && oldSrc && next.dataset && next.dataset.src === oldSrc && !oldVideo.error) {
+    next.replaceWith(oldVideo);
+    // The freshly parsed replacement is detached; stop its preload="metadata"
+    // fetch so rebuilds don't fire redundant Range requests at the Pod.
+    releaseWorkspaceVideoElement(next);
+    return;
+  }
+  if (next === oldVideo) return;
+  releaseWorkspaceVideoElement(oldVideo);
+}
+
+function showWorkspaceVideoFallback(v, file, message, opts = {}) {
+  const stage = v && typeof v.closest === "function" ? v.closest(".ws-video-stage") : null;
+  if (!stage || !file) return;
+  if (opts.keepPlayer) {
+    if (stage.querySelector(".ws-video-fallback")) return;
+    stage.classList.add("has-notice");
+    stage.insertAdjacentHTML("beforeend", renderVideoFallback(file, message));
+    return;
+  }
+  releaseWorkspaceVideoElement(v);
+  stage.classList.add("is-error");
+  stage.innerHTML = renderVideoFallback(file, message, { retry: Boolean(opts.ws) });
+  if (opts.ws) bindWorkspaceVideoRetry(stage, opts.ws);
+}
+
+// Bind decode-error handling on the rendered preview (media "error" events
+// don't bubble, so the global delegated listeners can't observe them).
+function bindWorkspaceVideoPreview(root, ws) {
+  if (!root || !ws || !ws.file || ws.file.kind !== "video" || typeof root.querySelector !== "function") return;
+  const v = root.querySelector("video.ws-video-preview");
+  if (!v) {
+    bindWorkspaceVideoRetry(root, ws); // remembered-failure card rendered directly
+    return;
+  }
+  if (v.dataset.bound === "1") return;
+  v.dataset.bound = "1";
+  const file = ws.file;
+  const src = v.dataset.src || "";
+  const onError = () => {
+    if (v.isConnected === false) return;
+    // Ignore the "empty src" error raised by our own release (removeAttribute + load).
+    if (!v.getAttribute("src")) return;
+    const code = v.error && v.error.code;
+    // MEDIA_ERR_ABORTED (1) / MEDIA_ERR_NETWORK (2) are transient (connection,
+    // Pod locked/asleep): offer Retry and don't remember the failure.
+    if (code === 1 || code === 2) {
+      showWorkspaceVideoFallback(v, file, WS_VIDEO_NETWORK_MSG, { ws });
+      return;
+    }
+    // MEDIA_ERR_DECODE (3) / MEDIA_ERR_SRC_NOT_SUPPORTED (4) / unknown: codec or
+    // container the browser can't play; remember it so rebuilds keep the card.
+    ws._videoErrorSrc = src;
+    showWorkspaceVideoFallback(v, file, WS_VIDEO_UNSUPPORTED_MSG, { ws });
+  };
+  v.addEventListener("error", onError);
+  // Some browsers play the audio track of an undecodable video (e.g. HEVC) with a
+  // black frame and no error; surface a notice + download instead of silence.
+  v.addEventListener("loadedmetadata", () => {
+    if (v.videoWidth === 0 && v.videoHeight === 0) {
+      showWorkspaceVideoFallback(v, file, WS_VIDEO_NO_PICTURE_MSG, { keepPlayer: true });
+    }
+  });
+  if (v.error) onError();
+}
+
 function renderFileBody(ws, pod) {
   const f = ws.file;
   if (f.kind === "binary") return renderBinaryCard(f);
+  if (f.kind === "video") return renderVideoBody(f, ws);
   const isSvg = f.kind === "image" && f.content != null && /\.svg$/i.test(f.name || f.path || "");
   if (f.kind === "image" && !isSvg) return renderImagePreview(f, ws);
   if (f.kind === "image" && isSvg) {
@@ -22106,7 +22294,7 @@ function renderViewerHeader(ws, pod) {
         <button type="button" class="btn small ghost ws-viewer-close-btn" data-action="ws-close-file" title="Close file" aria-label="Close file">×</button>
       </div>
       <div class="ws-file-toolbar">
-        <span class="ws-file-size">${f ? fmtBytes(f.total_size) : ""}</span>
+        <span class="ws-file-size">${f ? fmtBytes(workspaceFileTotalSize(f)) : ""}</span>
         ${langBadge}
         <span class="ws-line-badge-slot">${lineBadge}</span>
         <span class="ws-file-toolbar-spacer"></span>
@@ -22393,6 +22581,7 @@ function postProcessViewer(pane, pod, ws) {
       hydrateVisuals(mdHost, pod);
     }
   }
+  bindWorkspaceVideoPreview(pane, ws);
   flushPendingViewerTargetScroll(pane, ws);
 }
 
@@ -22520,6 +22709,7 @@ function renderWorkspacePane(pod, ws) {
   host.dataset.signature = wsSignature(pod, ws);
   applyWorkspacePaneClasses(pane, pod, ws);
   const jumpingToHighlight = hasPendingViewerTargetScroll(pane, ws);
+  const liveVideo = captureWorkspaceVideo(host);
 
   host.innerHTML = `
     <div class="ws-tree-rail ws-tree-col">
@@ -22528,6 +22718,7 @@ function renderWorkspacePane(pod, ws) {
       <div class="ws-tree-scroll" tabindex="0" role="tree" aria-label="Workspace files" aria-multiselectable="true">${renderWorkspaceTreeRows(ws, pod)}</div>
     </div>
     ${hasViewer ? `<div class="ws-tree-resizer" id="ws-tree-resizer" role="separator" aria-orientation="vertical" aria-label="Resize file browser tree" title="Drag to resize file tree (double-click to reset)"></div><div class="ws-viewer-col">${renderViewerContent(pod, ws)}</div>` : ""}`;
+  restoreWorkspaceVideo(host, liveVideo);
 
   syncFilesLayoutClasses(pane);
 
@@ -22605,7 +22796,9 @@ function renderWorkspaceViewer(pod, ws, opts = {}) {
   const pane = $("#workspace-pane");
   if (pane) applyWorkspacePaneClasses(pane, pod, ws);
   const keepScroll = opts.preserveScroll !== false && !hasPendingViewerTargetScroll(pane, ws);
+  const liveVideo = captureWorkspaceVideo(col);
   col.innerHTML = renderViewerContent(pod, ws);
+  restoreWorkspaceVideo(col, liveVideo);
   const newScroll = col.querySelector(WS_VIEWER_SCROLL_SEL);
   if (newScroll && keepScroll) {
     newScroll.scrollTop = prevTop;
@@ -22639,6 +22832,22 @@ function revealWorkspacePath(host, ws) {
     requestAnimationFrame(() => {
       if (row.scrollIntoView) row.scrollIntoView({ block: "center" });
     });
+  }
+}
+
+// Pause the File Viewer video when its tile is parked, collapsed, or the pane is hidden.
+function pauseHiddenWorkspaceVideos() {
+  if (typeof document === "undefined") return;
+  for (const v of [...document.querySelectorAll("video.ws-video-preview")]) {
+    if (v.paused) continue;
+    const hidden = !v.isConnected || Boolean(v.closest("[hidden]")) || v.getClientRects().length === 0;
+    if (hidden) {
+      try {
+        v.pause();
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
 
@@ -22680,6 +22889,7 @@ function renderWorkspaceAfterMutation(podId) {
 
 function syncWorkspacePane() {
   applyWorkspaceLayout();
+  pauseHiddenWorkspaceVideos();
   const pod = selectedPod();
   disposeOtherPodPreview(pod ? pod.id : "");
   const pane = $("#workspace-pane");
@@ -22801,6 +23011,7 @@ function ensureWorkspaceFilesOpen() {
 
 function closeWorkspaceFile(ws) {
   ws._loadReqId = (ws._loadReqId || 0) + 1;
+  ws._videoErrorSrc = "";
   ws.dirPath = "";
   ws.filePath = "";
   ws.file = null;
@@ -23510,6 +23721,9 @@ function refreshEmbeddedWorkspaceMediaInViewer(pod, ws, wildcard, changedPaths) 
   const col = host && host.querySelector(".ws-viewer-col");
   if (col) {
     for (const media of [...col.querySelectorAll(".ws-md-rendered img, audio, video")]) {
+      // The File Viewer's own video preview is versioned by mtime and re-rendered
+      // by refreshOpenWorkspacePreview; reloading it here would restart playback.
+      if (media.classList && media.classList.contains("ws-video-preview")) continue;
       const src = media.getAttribute("src") || "";
       const mediaPath = extractWorkspacePathFromFilesURL(pod.id, src);
       if (!mediaPath) continue;
