@@ -9,6 +9,8 @@ let state = null;
 let shown = -1; // timeline version the preview has loaded
 let selected = ""; // clip key
 let stopAt = null; // when playing one clip: where to stop
+let playingKey = ""; // the clip being auditioned, while it plays
+let shownPlaying = null; // the clip whose button currently reads Stop
 let autoPlay = ""; // clip to audition as soon as its new take arrives
 const audio = new Audio();
 audio.preload = "auto";
@@ -66,15 +68,22 @@ async function showStage() {
   $("stage").srcdoc = stagePage.replace("<head>", `<head><script>window.__seed = ${Number(state.seed) || 1};</script><!-- v${version} -->`);
 }
 
-function playFrom(t, until = null) {
+function playFrom(t, until = null, key = "") {
   stopAt = until;
+  playingKey = key;
   audio.currentTime = Math.max(0, t);
   audio.play().catch((err) => notice("the browser would not play audio: " + err.message));
 }
 
 function playClip(key) {
   const c = clip(key);
-  if (c && !c.busy) playFrom(c.start - 0.08, c.end + 0.1);
+  if (c && !c.busy) playFrom(c.start - 0.08, c.end + 0.1, key);
+}
+
+// Play on a clip that is already playing stops it.
+function toggleClip(key) {
+  if (playingKey === key && !audio.paused) audio.pause();
+  else playClip(key);
 }
 
 function tick() {
@@ -84,6 +93,16 @@ function tick() {
   if (stopAt != null && t >= stopAt) {
     audio.pause();
     stopAt = null;
+  }
+  if (audio.paused) playingKey = "";
+  if (playingKey !== shownPlaying) {
+    shownPlaying = playingKey;
+    for (const b of document.querySelectorAll('.clip button[data-do="play"]')) {
+      const on = b.closest(".clip").dataset.key === playingKey;
+      b.textContent = on ? "■ Stop" : "▶ Play";
+      b.classList.toggle("on", on);
+    }
+    for (const el of document.querySelectorAll(".block")) el.classList.toggle("playing", el.dataset.key === playingKey);
   }
   const stage = $("stage").contentWindow?.stage;
   if (stage) {
@@ -96,13 +115,14 @@ function tick() {
   if (document.activeElement !== $("seek")) $("seek").value = t;
   $("clock").textContent = `${fmt(t)} / ${fmt(state.duration)}`;
   $("playhead").style.left = t * PX_PER_SEC + "px";
-  $("play").textContent = audio.paused ? "▶ Preview" : "❚❚ Pause";
+  $("play").textContent = audio.paused || playingKey ? "▶ Preview" : "❚❚ Pause";
 }
 requestAnimationFrame(tick);
 
-$("play").onclick = () => (audio.paused ? playFrom(audio.currentTime >= state.duration - 0.1 ? 0 : audio.currentTime) : audio.pause());
+$("play").onclick = () => (audio.paused || playingKey ? playFrom(audio.currentTime >= state.duration - 0.1 ? 0 : audio.currentTime) : audio.pause());
 $("seek").oninput = () => {
   stopAt = null;
+  playingKey = "";
   audio.currentTime = Number($("seek").value);
 };
 audio.onended = () => (stopAt = null);
@@ -195,7 +215,7 @@ function act(key, what) {
   const c = clip(key);
   if (!c) return;
   select(key);
-  if (what === "play") playClip(key);
+  if (what === "play") toggleClip(key);
   else if (what === "lock") post("lock", { key, locked: !c.locked });
   else if (what === "roll" && !c.locked && !c.busy) {
     autoPlay = key;
@@ -220,9 +240,10 @@ $("strip").onclick = (e) => {
   const block = e.target.closest(".block");
   if (block) {
     select(block.dataset.key, { scroll: true });
-    playClip(block.dataset.key);
+    toggleClip(block.dataset.key);
   } else {
     stopAt = null;
+    playingKey = "";
     audio.currentTime = Math.max(0, (e.clientX - $("track").getBoundingClientRect().left) / PX_PER_SEC);
   }
 };
@@ -256,6 +277,7 @@ function apply(next) {
   notice(state.error);
   if (!clip(selected)) selected = state.clips[0]?.key || "";
   draw();
+  shownPlaying = null; // the buttons were rebuilt: label them again on the next frame
   $("clips").scrollTop = scroll;
   if (focus) (document.querySelector(`.clip[data-key="${focus}"] button[data-do="${focusDo}"]:not(:disabled)`) || document.querySelector(`.clip[data-key="${focus}"]`))?.focus({ preventScroll: true });
   if (state.duration && state.version !== shown) {

@@ -78,6 +78,9 @@
     .takes { display: flex; align-items: center; gap: 4px; margin-left: auto; color: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; }
     .takes button { padding: 3px 8px; }
     button.lock.on { background: #12301f; border-color: #1f6b3c; color: #b9f5cd; }
+    button[data-do="play"] { min-width: 74px; }
+    button[data-do="play"].on { background: #17405a; border-color: var(--accent); }
+    .block.playing { border-color: var(--accent); color: var(--text); }
 
     footer { padding: 6px 14px; border-top: 1px solid var(--line); background: var(--panel); color: var(--dim); font-size: 12px; display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
     #bar { flex: 1 1 160px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; display: none; }
@@ -129,7 +132,7 @@
     <span id="bar"><i></i></span>
     <span id="result"></span>
     <span class="spacer" style="flex:1"></span>
-    <span><kbd>↑</kbd><kbd>↓</kbd> clip · <kbd>Space</kbd> play clip · <kbd>L</kbd> lock · <kbd>R</kbd> re-roll · <kbd>P</kbd> preview all</span>
+    <span><kbd>↑</kbd><kbd>↓</kbd> clip · <kbd>Space</kbd> play or stop clip · <kbd>L</kbd> lock · <kbd>R</kbd> re-roll · <kbd>P</kbd> preview all</span>
   </footer>
   <script type="module" src="./studio.js"></script>
 </body>

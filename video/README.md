@@ -116,7 +116,8 @@ It makes a first pass of all the speech, then shows:
   Click a block to hear it; click empty space to move the playhead.
 - **The clips**, in order. A clip is one request to the speech server: a line,
   or a part of a line where the tone changes. For each:
-  - **Play** plays just that clip in the preview.
+  - **Play** plays just that clip in the preview, and becomes **Stop** while
+    it plays.
   - **Re-roll (bad)** asks for a new reading and plays it when it arrives.
   - **Lock (good)** keeps the reading. A locked clip cannot be re-rolled until
     it is unlocked.
@@ -129,7 +130,7 @@ It makes a first pass of all the speech, then shows:
 - **Reload script** reads the script file again after you edit it. Clips whose
   words did not change keep their takes and locks.
 
-Keys: `↑` `↓` choose a clip, `Space` plays it, `L` locks, `R` re-rolls,
+Keys: `↑` `↓` choose a clip, `Space` plays or stops it, `L` locks, `R` re-rolls,
 `P` previews the whole video.
 
 The choices are saved beside the script as `<script>.takes.json`, and
