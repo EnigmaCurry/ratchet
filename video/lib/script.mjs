@@ -25,7 +25,9 @@ const BUILTIN = {
   WOMAN: { head: "crt", voice: "caramel-2-female", name: "Woman" },
   FEMALE: { head: "crt", voice: "caramel-2-female", name: "Woman" },
 };
-const SETTINGS = { fps: "int", gap: "int", seed: "int", lead: "int", tail: "int" };
+const SETTINGS = { fps: "int", gap: "int", seed: "int", lead: "int", tail: "int", turns: "int" };
+// What the film needs, then what only the conversation writer reads.
+const CAST_KEYS = ["head", "voice", "name", "color", "config", "brain", "model", "url", "about", "stance"];
 
 export class ScriptError extends Error {}
 
@@ -59,8 +61,9 @@ function parsePairs(text, num) {
   return out;
 }
 
-export function parseScript(source) {
-  const script = { title: "", settings: {}, cast: {}, lines: [] };
+// allowEmpty: accept a setup file, which has a cast but nothing said yet.
+export function parseScript(source, { allowEmpty = false } = {}) {
+  const script = { title: "", topic: "", settings: {}, cast: {}, lines: [] };
   const castOrder = [];
   const raw = []; // { num, speaker, tone, body }
 
@@ -72,6 +75,8 @@ export function parseScript(source) {
       const [, word, rest = ""] = /^@(\S+)\s*(.*)$/.exec(line);
       if (word === "title") {
         script.title = rest;
+      } else if (word === "topic") {
+        script.topic = rest;
       } else if (word === "set") {
         for (const [k, v] of Object.entries(parsePairs(rest, num))) {
           if (!SETTINGS[k]) throw new ScriptError(`line ${num}: unknown setting '${k}' (use ${Object.keys(SETTINGS).join(", ")})`);
@@ -84,7 +89,7 @@ export function parseScript(source) {
         const id = m[1].toUpperCase();
         const p = parsePairs(m[2], num);
         for (const k of Object.keys(p)) {
-          if (!["head", "voice", "name", "color", "config"].includes(k)) throw new ScriptError(`line ${num}: unknown cast option '${k}'`);
+          if (!CAST_KEYS.includes(k)) throw new ScriptError(`line ${num}: unknown cast option '${k}'`);
         }
         if (p.config) {
           try {
@@ -96,7 +101,7 @@ export function parseScript(source) {
         if (!script.cast[id]) castOrder.push(id);
         script.cast[id] = { ...BUILTIN[id], ...p };
       } else {
-        throw new ScriptError(`line ${num}: unknown directive '@${word}' (use @title, @set, @cast)`);
+        throw new ScriptError(`line ${num}: unknown directive '@${word}' (use @title, @topic, @set, @cast)`);
       }
       continue;
     }
@@ -159,6 +164,6 @@ export function parseScript(source) {
     words(body.slice(pos));
     if (items.some((it) => it.type === "word")) script.lines.push({ num, speaker, items });
   }
-  if (!script.lines.length) throw new ScriptError("the script has no spoken lines");
+  if (!script.lines.length && !allowEmpty) throw new ScriptError("the script has no spoken lines");
   return script;
 }

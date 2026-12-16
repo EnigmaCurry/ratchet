@@ -1,0 +1,6 @@
+# An adversarial setup: one subject, and a private position for each side.
+@title Tabs or spaces
+@topic Whether source code should be indented with tabs or with spaces.
+@set turns=3 seed=3
+@cast CLAUDE head=trace voice=caramel-2-male name=Claude brain=claude about="Claude, made by Anthropic" stance="Argue for spaces. Concede a point only when it is truly a good one."
+@cast QWEN head=nixie voice=caramel-2-female name=Qwen brain=openai url=http://127.0.0.1:8012/v1 model=qwen4-35b-a3b about="Qwen, an open-weights model from Alibaba" stance="Argue for tabs. Concede a point only when it is truly a good one."

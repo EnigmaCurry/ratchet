@@ -29,6 +29,7 @@ There are no npm packages to install.
 just avatar-video render SCRIPT [-o FILE.mp4]      # the whole video
 just avatar-video still SCRIPT --at 12.5           # one frame as a PNG
 just avatar-video check SCRIPT                     # parse only; no servers needed
+just avatar-video converse SETUP [--render]        # let language models write the script
 ```
 
 | Option | Meaning |
@@ -93,6 +94,62 @@ listener is dimmed.
 Scripts written for the two-voice player this grew out of work unchanged: `MAN`
 and `WOMAN` (or `MALE` and `FEMALE`) are a built-in cast.
 
+## Conversations written by language models
+
+`converse` lets two or more language models talk to each other and writes
+what they say as a script. It reads a *setup file*: the `@` lines of a script
+with nothing said yet, where each character also has a brain.
+
+```
+@title Tabs or spaces
+@topic Whether source code should be indented with tabs or with spaces.
+@set turns=3
+@cast CLAUDE head=trace voice=caramel-2-male brain=claude stance="Argue for spaces."
+@cast QWEN head=nixie voice=caramel-2-female brain=openai url=http://127.0.0.1:8012/v1 model=qwen4-35b-a3b stance="Argue for tabs."
+```
+
+```sh
+just avatar-video converse video/examples/debate.setup.txt           # writes video/out/debate-<time>.txt
+just avatar-video converse video/examples/debate.setup.txt --render  # and films it
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--turns N` | Turns each (default 6, or the setup's `@set turns`) |
+| `-o FILE` | The script to write |
+| `--render` | Film the script when it is finished; the render options apply |
+
+Extra cast options, read only by `converse`:
+
+| Key | Meaning |
+| --- | --- |
+| `brain` | `claude`: Claude through the Claude Code command. `openai`: any OpenAI-compatible chat server (llama.cpp, Ollama, vLLM, a hosted API) |
+| `model` | Model name (optional for `claude`) |
+| `url` | For `openai`: the server's base address ending in `/v1` (default `LLM_URL`). The key, if one is needed, is `LLM_API_KEY` |
+| `about` | Who this is, told to everyone, e.g. `"Qwen, an open-weights model from Alibaba"` |
+| `stance` | A private brief that only this character sees. Give each side one for a debate |
+
+`@topic` sets the subject for everyone. Without it the models choose what to
+talk about.
+
+How a conversation runs:
+
+- The characters speak in cast order, round and round. Each model sees only its
+  own side: what the others said arrives as its next message. With three or
+  more, each message says who spoke.
+- Every model is told the truth about the setting: who the others are, that no
+  person is taking part, and that it will be watched later as a video.
+- Each model chooses its own tones and pauses. Markdown, unknown tags and any
+  thinking text are removed. Pauses up to a second are moved to 200, 500 or
+  900 ms, and no pause is longer than three seconds.
+- `claude` runs with no tools, none of your settings and an empty working
+  directory. Nothing a model writes is run; it is only spoken.
+- The script is written turn by turn, so an interrupted run keeps what it has.
+  A turn that fails or comes back empty is tried once more.
+
+The result is an ordinary script: edit it, add `[cut NAME]` or `[shot split]`,
+and render it again. The speech you did not change comes from the cache.
+
 ## Configuration
 
 Set these in the environment or in `video/.env` (ignored by git; the
@@ -104,6 +161,7 @@ environment wins).
 | `PHONON_URL` | Phonon server, for voices that are not Caramel's |
 | `STT_URL`, `STT_API_KEY` | Transcription sidecar, e.g. `http://127.0.0.1:8091/v1` |
 | `CHROME` | Browser binary (default `chromium`) |
+| `LLM_URL`, `LLM_MODEL`, `LLM_API_KEY` | Defaults for `brain=openai` characters |
 
 An address may be `ssh://[user@]host[:port]`, the form Ratchet itself accepts:
 the service is bound to localhost on that host and is reached through an SSH
@@ -150,6 +208,7 @@ The same script, seed and cached speech give the same video.
 | --- | --- |
 | `cli.mjs` | The command |
 | `lib/script.mjs` | Script parser |
+| `lib/converse.mjs` | Conversation writer and its brains |
 | `lib/tts.mjs` | Speech clients and clip cache |
 | `lib/align.mjs` | Word timing: alignment and the estimate |
 | `lib/timeline.mjs` | Audio track, captions, shots and mouth data |

@@ -5,6 +5,7 @@
 //   node video/cli.mjs render SCRIPT [-o out.mp4]
 //   node video/cli.mjs still SCRIPT --at 12.5 [-o frame.png]
 //   node video/cli.mjs check SCRIPT
+//   node video/cli.mjs converse SETUP [-o script.txt] [--render]
 
 import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -12,6 +13,7 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Aligner } from "./lib/align.mjs";
+import { converse } from "./lib/converse.mjs";
 import { render } from "./lib/render.mjs";
 import { ScriptError, parseScript } from "./lib/script.mjs";
 import { buildTimeline } from "./lib/timeline.mjs";
@@ -24,8 +26,13 @@ const USAGE = `Usage:
   cli.mjs render SCRIPT [-o FILE.mp4] [options]   render the whole script
   cli.mjs still SCRIPT --at SECONDS [-o FILE.png]  one frame, to check the look
   cli.mjs check SCRIPT                             parse only, and list the lines
+  cli.mjs converse SETUP [-o SCRIPT.txt]           let the cast's language models write the script
 
-Options:
+Options for converse:
+  --turns N           turns each (default 6, or the setup's @set turns)
+  --render            film the script as soon as it is written
+
+Options for render and still:
   -o, --output FILE   where to write (default: video/out/<script name>.mp4)
   --fps N             frames a second (default 30, or the script's @set fps)
   --from S, --to S    render only this part, in seconds
@@ -36,7 +43,7 @@ Options:
   --gpu               let Chromium use the GPU instead of software rendering
 
 Environment (or video/.env): CARAMEL_URL, CARAMEL_API_KEY, PHONON_URL, STT_URL,
-STT_API_KEY, CHROME. Addresses may be http(s):// or ssh://host:port.`;
+STT_API_KEY, CHROME, LLM_URL, LLM_MODEL, LLM_API_KEY. Addresses may be http(s):// or ssh://host:port.`;
 
 // video/.env holds addresses for this machine; real environment variables win.
 function loadEnv() {
@@ -73,6 +80,8 @@ async function main() {
         seed: { type: "string" },
         crf: { type: "string", default: "17" },
         gpu: { type: "boolean" },
+        turns: { type: "string" },
+        render: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
     });
@@ -80,9 +89,9 @@ async function main() {
     return fail(err.message + "\n\n" + USAGE);
   }
   const { values: opt, positionals } = parsed;
-  const [cmd, file] = positionals;
+  let [cmd, file] = positionals;
   if (opt.help || !cmd) return console.log(USAGE);
-  if (!["render", "still", "check"].includes(cmd) || !file) return fail("expected render, still or check, and a script file\n\n" + USAGE);
+  if (!["render", "still", "check", "converse"].includes(cmd) || !file) return fail("expected render, still, check or converse, and a file\n\n" + USAGE);
   const num = (name, { min = 0, whole = false } = {}) => {
     if (opt[name] == null) return undefined;
     const v = Number(opt[name]);
@@ -92,6 +101,22 @@ async function main() {
 
   let script;
   try {
+    if (cmd === "converse") {
+      const header = await readFile(file, "utf8");
+      const setup = parseScript(header, { allowEmpty: true });
+      if (setup.lines.length) throw new ScriptError("a setup file holds only @ lines and comments; this one already has spoken lines");
+      const turns = num("turns", { min: 1, whole: true }) ?? setup.settings.turns ?? 6;
+      const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+      const out = resolve(opt.output || join(here, "out", `${basename(file, extname(file)).replace(/\.setup$/, "")}-${stamp}.txt`));
+      await mkdir(dirname(out), { recursive: true });
+      console.log(`writing ${out}\n`);
+      await converse(setup, header, { out, turns, env: loadEnv() });
+      console.log(`wrote ${out}`);
+      if (!opt.render) return;
+      cmd = "render";
+      file = out;
+      opt.output = undefined;
+    }
     script = parseScript(await readFile(file, "utf8"));
     if (num("seed", { whole: true }) != null) script.settings.seed = num("seed");
     const scale = { 360: 1, 720: 2, 1080: 3 }[opt.width];

@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { estimateWords, matchWords } from "./align.mjs";
+import { cleanTurn } from "./converse.mjs";
 import { ScriptError, parseScript } from "./script.mjs";
 
 test("a caramel.py script parses with the built-in cast", () => {
@@ -55,4 +56,21 @@ test("the estimate keeps words inside the clip and in order", () => {
   const words = estimateWords(["one", "two", "three"], pcm);
   assert.ok(words[0].start >= 0.2 && words[2].end <= 1);
   assert.ok(words[0].start < words[1].start && words[1].start < words[2].start);
+});
+
+test("a model's reply is cleaned into a line the parser accepts", () => {
+  const t = cleanTurn("<think>plan</think>**Qwen:** (Thinking) Well, *maybe*. (happy) Yes! <p:480> [laughs] [pause 9000] [[stage: x]] Done.", ["QWEN", "Qwen"]);
+  assert.equal(t.tone, "thinking");
+  assert.equal(t.body, "Well, maybe. [happy] Yes! [pause 500] [pause 3000] Done.");
+  parseScript(`WOMAN (${t.tone}): ${t.body}`);
+});
+
+test("a setup file has a cast and no lines", () => {
+  const src = '@topic Tabs.\n@set turns=3\n@cast A voice=v brain=claude stance="Be firm."\n@cast B voice=w brain=openai url=http://x/v1\n';
+  assert.throws(() => parseScript(src), /no spoken lines/);
+  const s = parseScript(src, { allowEmpty: true });
+  assert.equal(s.topic, "Tabs.");
+  assert.equal(s.settings.turns, 3);
+  assert.equal(s.cast.A.stance, "Be firm.");
+  assert.equal(s.cast.B.url, "http://x/v1");
 });
