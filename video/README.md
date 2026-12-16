@@ -166,6 +166,30 @@ open **🌐 Preview**, and enter the port. The Pod needs:
   restarted;
 - network access to the speech server, and its address and key in `video/.env`.
 
+## Rendering on another machine
+
+The studio can run where the voices are (a Ratchet Pod) while the pictures are
+drawn where the processors are. `film` takes a studio's finished sound and
+timing, with the takes chosen there, and only draws: it makes no speech and
+needs no speech server.
+
+```
+node video/cli.mjs film ssh://video.ratchet:3000 -o film.mp4
+```
+
+The source is a running studio (`http://host:port`, or `ssh://host[:port]` to
+reach one through SSH) or a folder saved earlier with `--save DIR`.
+
+## Rendering in parallel
+
+Photographing a frame takes the browser about a tenth of a second at full
+size, whatever is in it, so `render`, `film` and the studio's Final render cut
+the film into parts and draw several at once, each in its own browser. A cut
+falls only where a change of shot leaves nobody from the old picture in the
+new one, so no character's motion is seen to restart. `--jobs N` sets how many
+browsers run (default: a third of the processors, at most 10). The parts are
+planned from the timeline alone, so the count does not change the film.
+
 ## Voices through Ratchet
 
 In a Ratchet Pod, switch on **Pod Settings → Access → Allow speech from this

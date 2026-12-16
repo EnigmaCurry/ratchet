@@ -1,12 +1,13 @@
-// Draws a timeline to video: serves the stage to a headless Chromium, steps it
+// Draws a timeline to video: serves the stage to headless Chromium, steps it
 // one frame at a time over the DevTools protocol, and pipes each screenshot to
-// ffmpeg together with the audio track.
+// ffmpeg. Photographing a frame is slow whatever is in it, so the film is cut
+// into parts at clean changes of shot and several browsers draw at once.
 
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SAMPLE_RATE, wavBytes } from "./tts.mjs";
@@ -186,72 +187,146 @@ class Chrome {
   }
 }
 
-// opts: { out, from, to (seconds), still (seconds), scale, chrome, gpu, crf, onProgress }
+// Where a film may be cut into parts that are drawn separately: at a change
+// of shot that leaves nobody from the old picture in the new one, so that no
+// character's motion is seen to restart. Parts shorter than minSeconds are
+// joined to the one before. The plan depends only on the timeline and the
+// range, never on how many parts are drawn at once, so the film comes out the
+// same however it is made. Returns [{ from, to }] in frames.
+export function planParts(timeline, first, last, minSeconds = 3) {
+  const fps = timeline.fps;
+  // A split from a timeline that does not say who is in it is never a clean cut.
+  const shown = (shot) => shot.show || (shot.mode === "split" ? null : [shot.focus]);
+  const cuts = [];
+  for (let k = 1; k < timeline.shots.length; k++) {
+    const before = shown(timeline.shots[k - 1]);
+    const after = shown(timeline.shots[k]);
+    if (!before || !after || after.some((id) => before.includes(id))) continue;
+    const frame = Math.ceil(timeline.shots[k].t * fps);
+    if (frame > first && frame < last) cuts.push(frame);
+  }
+  const parts = [];
+  let from = first;
+  for (const cut of [...new Set(cuts)].sort((x, y) => x - y)) {
+    if (cut - from < minSeconds * fps || last - cut < minSeconds * fps) continue;
+    parts.push({ from, to: cut });
+    from = cut;
+  }
+  parts.push({ from, to: last });
+  return parts;
+}
+
+// opts: { out, from, to (seconds), still (seconds), scale, chrome, gpu, crf, jobs, onProgress }
+// jobs: how many browsers draw at once (default: a third of the processors, at most 10).
 export async function render(timeline, pcm, opts) {
   const fps = timeline.fps;
   const first = Math.max(0, Math.floor((opts.from ?? 0) * fps));
   const last = Math.min(timeline.frames, opts.to != null ? Math.ceil(opts.to * fps) : timeline.frames);
   const server = await serve(timeline);
-  const chrome = await Chrome.launch({ bin: opts.chrome, gpu: opts.gpu });
-  let ffmpeg = null;
-  let wav = null;
-  try {
+  const work = await mkdtemp(join(tmpdir(), "avatar-video-parts-"));
+  const browsers = [];
+  const encoders = new Set();
+
+  // A browser with the stage loaded afresh, and a way to photograph a frame.
+  const open = async () => {
+    const chrome = await Chrome.launch({ bin: opts.chrome, gpu: opts.gpu });
+    browsers.push(chrome);
     await chrome.send("Runtime.enable");
     await chrome.send("Page.enable");
     await chrome.send("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: opts.scale, mobile: false });
-    await chrome.send("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/stage/?seed=${timeline.seed}` });
-    for (let i = 0; ; i++) {
-      if (await chrome.eval("!!window.stage").catch(() => false)) break;
-      if (chrome.problems.length || i > 300) throw new Error("the stage did not load: " + (chrome.problems[0] || "timed out"));
-      await new Promise((r) => setTimeout(r, 100));
-    }
+    const load = async () => {
+      await chrome.send("Page.navigate", { url: "about:blank" });
+      await chrome.send("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/stage/?seed=${timeline.seed}` });
+      for (let i = 0; ; i++) {
+        if (await chrome.eval("!!window.stage").catch(() => false)) break;
+        if (chrome.problems.length || i > 300) throw new Error("the stage did not load: " + (chrome.problems[0] || "timed out"));
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      // Let asynchronously built heads finish.
+      await new Promise((r) => setTimeout(r, 400));
+    };
+    const step = (i) => chrome.eval(`window.stage.frame(${i})`);
     const shoot = async (i) => {
-      await chrome.eval(`window.stage.frame(${i})`);
+      await step(i);
       const shot = await chrome.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true });
+      if (chrome.problems.length) throw new Error("the stage reported an error: " + chrome.problems[0]);
       return Buffer.from(shot.data, "base64");
     };
-    // Let asynchronously built heads finish, and settle the avatars' easing.
-    await new Promise((r) => setTimeout(r, 400));
-    await shoot(first);
+    // Run the second before a frame, so its pose is not a cold start.
+    const warm = async (i) => {
+      await shoot(Math.max(0, i - fps));
+      for (let k = Math.max(0, i - fps) + 1; k < i; k++) await step(k);
+    };
+    return { load, shoot, warm };
+  };
 
+  const run = (args, stdio) => {
+    const child = spawn(opts.ffmpeg || "ffmpeg", ["-y", "-loglevel", "error", ...args], { env: childEnv(), stdio });
+    encoders.add(child);
+    let err = "";
+    child.stderr.on("data", (d) => (err += d));
+    const done = new Promise((ok, bad) => {
+      child.on("error", (e) => bad(new Error(`cannot run ffmpeg (${e.code || e.message}); install it, or set FFMPEG to the binary`)));
+      child.on("exit", (code) => (encoders.delete(child), code === 0 ? ok() : bad(new Error("ffmpeg failed: " + err.trim().slice(-600)))));
+    });
+    done.catch(() => {});
+    return { child, done };
+  };
+
+  try {
     if (opts.still != null) {
+      const b = await open();
+      await b.load();
       const target = Math.min(timeline.frames - 1, Math.round(opts.still * fps));
-      // Run the second before it, so the pose is not a cold start.
-      for (let i = Math.max(0, target - fps); i < target; i++) await chrome.eval(`window.stage.frame(${i})`);
-      await writeFile(opts.out, await shoot(target));
+      await b.warm(target);
+      await writeFile(opts.out, await b.shoot(target));
       return { frames: 1 };
     }
 
-    wav = join(chrome.dir, "audio.wav");
+    const parts = planParts(timeline, first, last).map((p, n) => ({ ...p, file: join(work, `part-${String(n).padStart(4, "0")}.mp4`) }));
+    const jobs = Math.max(1, Math.min(parts.length, opts.jobs || Math.min(10, Math.max(1, Math.floor(availableParallelism() / 3)))));
+    const queue = [...parts];
+    let made = 0;
+    let failed = null;
+    const worker = async () => {
+      const b = await open();
+      for (let part; !failed && (part = queue.shift()); ) {
+        await b.load();
+        await b.warm(part.from);
+        const enc = run(
+          ["-f", "image2pipe", "-framerate", String(fps), "-c:v", "png", "-i", "-",
+            "-c:v", "libx264", "-preset", "medium", "-crf", String(opts.crf ?? 17), "-pix_fmt", "yuv420p", part.file],
+          ["pipe", "ignore", "pipe"]
+        );
+        enc.child.stdin.on("error", () => {}); // the exit handler reports it
+        for (let i = part.from; i < part.to && !failed; i++) {
+          const png = await b.shoot(i);
+          if (enc.child.exitCode != null) break;
+          if (!enc.child.stdin.write(png)) await once(enc.child.stdin, "drain");
+          opts.onProgress?.(++made, last - first);
+        }
+        enc.child.stdin.end();
+        await enc.done;
+      }
+    };
+    await Promise.all(Array.from({ length: jobs }, () => worker().catch((err) => ((failed ||= err), undefined))));
+    if (failed) throw failed;
+
+    // Join the parts, which share one encoding, and lay the sound under them.
+    const wav = join(work, "audio.wav");
     await writeFile(wav, wavBytes(pcm.subarray(Math.round((first / fps) * SAMPLE_RATE), Math.round((last / fps) * SAMPLE_RATE))));
-    ffmpeg = spawn(
-      opts.ffmpeg || "ffmpeg",
-      ["-y", "-loglevel", "error", "-f", "image2pipe", "-framerate", String(fps), "-c:v", "png", "-i", "-", "-i", wav,
-        "-c:v", "libx264", "-preset", "medium", "-crf", String(opts.crf), "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest", opts.out],
-      { env: childEnv(), stdio: ["pipe", "ignore", "pipe"] }
-    );
-    let ffErr = "";
-    ffmpeg.stderr.on("data", (d) => (ffErr += d));
-    const done = new Promise((ok, bad) => {
-      ffmpeg.on("error", (err) => bad(new Error(`cannot run ffmpeg (${err.code || err.message}); install it, or set FFMPEG to the binary`)));
-      ffmpeg.on("exit", (code) => (code === 0 ? ok() : bad(new Error("ffmpeg failed: " + ffErr.trim().slice(-600)))));
-    });
-    done.catch(() => {});
-    ffmpeg.stdin.on("error", () => {}); // the exit handler reports it
-    for (let i = first; i < last; i++) {
-      const png = await shoot(i);
-      if (chrome.problems.length) throw new Error("the stage reported an error: " + chrome.problems[0]);
-      if (ffmpeg.exitCode != null) break;
-      if (!ffmpeg.stdin.write(png)) await once(ffmpeg.stdin, "drain");
-      opts.onProgress?.(i - first + 1, last - first);
-    }
-    ffmpeg.stdin.end();
-    await done;
-    return { frames: last - first };
+    const list = join(work, "parts.txt");
+    await writeFile(list, parts.map((p) => `file '${p.file}'\n`).join(""));
+    await run(
+      ["-f", "concat", "-safe", "0", "-i", list, "-i", wav, "-map", "0:v", "-map", "1:a",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest", opts.out],
+      ["ignore", "ignore", "pipe"]
+    ).done;
+    return { frames: last - first, parts: parts.length, jobs };
   } finally {
-    if (ffmpeg && ffmpeg.exitCode == null) ffmpeg.kill();
+    for (const child of encoders) child.kill();
     server.close();
-    await chrome.close();
+    await Promise.all(browsers.map((b) => b.close()));
+    await rm(work, { recursive: true, force: true });
   }
 }

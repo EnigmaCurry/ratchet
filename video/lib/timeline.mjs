@@ -216,6 +216,14 @@ export async function buildTimeline(script, { speech, aligner, fps, takes, rules
   for (const c of clips) pcm.set(c.pcm, c.at);
   const frames = Math.ceil((total / SAMPLE_RATE) * fps);
   shots.sort((a, b) => a.t - b.t);
+  // Who is in each picture. A split shows the one the shot is on and whoever
+  // spoke last before it (at the very start, whoever speaks next), in cast
+  // order, so that a pair trading lines does not swap places.
+  for (const shot of shots) {
+    const other = (list) => list.find((u) => u.speaker !== shot.focus)?.speaker;
+    const partner = shot.mode === "split" ? other(utterances.filter((u) => u.start <= shot.t + 0.5).reverse()) ?? other(utterances) : null;
+    shot.show = [shot.focus, ...(partner ? [partner] : [])].sort((x, y) => script.castOrder.indexOf(x) - script.castOrder.indexOf(y));
+  }
 
   return {
     pcm,

@@ -22,7 +22,7 @@ import { startStudio } from "./lib/studio.mjs";
 import { buildTimeline } from "./lib/timeline.mjs";
 import { Takes } from "./lib/takes.mjs";
 import { Speech, listVoices } from "./lib/tts.mjs";
-import { closeTunnels } from "./lib/tunnel.mjs";
+import { closeTunnels, resolveBase } from "./lib/tunnel.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -32,10 +32,17 @@ const USAGE = `Usage:
   cli.mjs check SCRIPT                             parse only, and list the lines
   cli.mjs converse SETUP [-o SCRIPT.txt]           let the cast's language models write the script
   cli.mjs studio SCRIPT [--port N]                 audition the speech clips in a browser, then render
+  cli.mjs film SOURCE [-o FILE.mp4] [--gpu]        render what a studio has built, on this machine
   cli.mjs voices                                   list the voices the speech server offers
 
 Options for studio:
   --port N            port on 127.0.0.1 (default 3000)
+
+film makes no speech and needs no speech server: it takes the finished sound
+and timing, with the takes chosen in the studio, and only draws the pictures.
+SOURCE is a running studio (http://host:port, or ssh://host[:port] to reach one
+through SSH, such as ssh://video.ratchet:3000) or a folder saved with --save.
+  --save DIR          also keep what was fetched (timeline.json, audio.wav) in DIR
 
 Options for converse:
   --turns N           turns each (default 6, or the setup's @set turns)
@@ -50,12 +57,40 @@ Options for render and still:
   --seed N            seed for blinks, glances and (on Caramel) the voice
   --crf N             x264 quality, lower is better (default 17)
   --gpu               let Chromium use the GPU instead of software rendering
+  --jobs N            browsers drawing at once (default: a third of the processors, at most 10)
 
 In a Ratchet Pod whose settings allow speech, voices with no server set here
 are spoken through Ratchet (see video/README.md).
 
 Environment (or video/.env): CARAMEL_URL, CARAMEL_API_KEY, PHONON_URL, STT_URL,
 STT_API_KEY, CHROME, FFMPEG, LLM_URL, LLM_MODEL, LLM_API_KEY. Addresses may be http(s):// or ssh://host:port.`;
+
+// What a studio has built: its timeline and its finished sound. source is a
+// studio's address or a folder holding timeline.json and audio.wav.
+async function fetchBuilt(source) {
+  if (!/^(https?|ssh):\/\//.test(source)) {
+    try {
+      return { timeline: JSON.parse(await readFile(join(source, "timeline.json"), "utf8")), wav: await readFile(join(source, "audio.wav")) };
+    } catch (err) {
+      throw new ScriptError(`${source} is not a studio address or a folder with timeline.json and audio.wav (${err.message})`);
+    }
+  }
+  const base = await resolveBase(source, "3000", "");
+  const get = async (path) => {
+    let res;
+    try {
+      res = await fetch(base + path);
+    } catch (err) {
+      throw new ScriptError(`cannot reach the studio at ${source}: ${err.cause?.message || err.message}`);
+    }
+    if (!res.ok) throw new ScriptError(`the studio at ${source} answered ${res.status} for ${path} (is it still building?)`);
+    return Buffer.from(await res.arrayBuffer());
+  };
+  const state = JSON.parse(await get("/api/state"));
+  if (state.building || state.working) throw new ScriptError("the studio is still making speech; try again when it is idle");
+  if (state.error) throw new ScriptError("the studio reports an error: " + state.error);
+  return { timeline: JSON.parse(await get("/timeline.json")), wav: await get("/api/audio.wav") };
+}
 
 // video/.env holds addresses for this machine; real environment variables win.
 function loadEnv() {
@@ -92,6 +127,8 @@ async function main() {
         seed: { type: "string" },
         crf: { type: "string", default: "17" },
         gpu: { type: "boolean" },
+        save: { type: "string" },
+        jobs: { type: "string" },
         turns: { type: "string" },
         port: { type: "string", default: "3000" },
         render: { type: "boolean" },
@@ -115,7 +152,7 @@ async function main() {
     }
     return;
   }
-  if (!["render", "still", "check", "converse", "studio"].includes(cmd) || !file) return fail("expected render, still, check, converse or studio, and a file\n\n" + USAGE);
+  if (!["render", "still", "check", "converse", "studio", "film"].includes(cmd) || !file) return fail("expected render, still, check, converse, studio or film, and a file\n\n" + USAGE);
   const num = (name, { min = 0, whole = false } = {}) => {
     if (opt[name] == null) return undefined;
     const v = Number(opt[name]);
@@ -126,6 +163,41 @@ async function main() {
   let script;
   let keepOpen = false; // the studio keeps its tunnels for as long as it runs
   try {
+    if (cmd === "film") {
+      const scale = { 360: 1, 720: 2, 1080: 3 }[opt.width];
+      if (!scale) throw new ScriptError("--width must be 360, 720 or 1080");
+      const { timeline, wav } = await fetchBuilt(file);
+      if (opt.save) {
+        await mkdir(opt.save, { recursive: true });
+        await writeFile(join(opt.save, "timeline.json"), JSON.stringify(timeline));
+        await writeFile(join(opt.save, "audio.wav"), wav);
+      }
+      const pcm = new Int16Array(wav.buffer.slice(wav.byteOffset + 44, wav.byteOffset + 44 + ((wav.length - 44) & ~1)));
+      const name = (timeline.title || "film").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "film";
+      const out = resolve(opt.output || join(here, "out", name + ".mp4"));
+      await mkdir(dirname(out), { recursive: true });
+      const env = loadEnv();
+      const t0 = Date.now();
+      console.log(`${timeline.title || "untitled"}: ${timeline.duration.toFixed(1)} s, ${timeline.frames} frames, ${timeline.clips?.length ?? "?"} clips`);
+      const result = await render(timeline, pcm, {
+        out,
+        from: num("from"),
+        to: num("to"),
+        crf: num("crf"),
+        scale,
+        chrome: env.CHROME,
+        ffmpeg: env.FFMPEG,
+        gpu: !!opt.gpu,
+        jobs: num("jobs", { min: 1, whole: true }),
+        onProgress: (n, of) => {
+          if (n % 10 === 0 || n === of) process.stderr.write(`\rframes: ${n} of ${of}   `);
+        },
+      });
+      const secs = (Date.now() - t0) / 1000;
+      process.stderr.write("\n");
+      console.log(`wrote ${out} (${result.frames} frames in ${result.parts} parts, ${result.jobs} at once, ${secs.toFixed(0)} s, ${(result.frames / secs).toFixed(1)} frames a second)`);
+      return;
+    }
     if (cmd === "converse") {
       const header = await readFile(file, "utf8");
       const setup = parseScript(header, { allowEmpty: true });
@@ -209,6 +281,7 @@ async function main() {
       chrome: env.CHROME,
       ffmpeg: env.FFMPEG,
       gpu: !!opt.gpu,
+        jobs: num("jobs", { min: 1, whole: true }),
       onProgress: (n, of) => {
         if (n % 10 === 0 || n === of) process.stderr.write(`\rframes: ${n} of ${of}   `);
       },

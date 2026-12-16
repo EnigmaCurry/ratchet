@@ -42,27 +42,21 @@ let pageKey = "";
 let wordEls = [];
 
 function applyShot(shot) {
-  const key = shot.mode + "|" + shot.focus + "|" + (shot.mode === "split" ? splitPair(shot).join(",") : "");
+  const key = shot.mode + "|" + shot.focus + "|" + splitPair(shot).join(",");
   if (key === shotKey) return;
   shotKey = key;
   document.body.className = shot.mode;
-  const pair = shot.mode === "split" ? splitPair(shot) : [shot.focus];
+  const pair = splitPair(shot);
   for (const c of byId.values()) {
     const slot = pair.indexOf(c.id);
     c.frame.className = "actor" + (slot >= 0 ? " on slot" + slot : "");
   }
 }
 
-// Split shows two characters: the one the shot is on, and whoever spoke last
-// before it (or, at the very start, whoever speaks next). It depends only on
-// the timeline, so any frame can be drawn without the ones before it. The two
-// stand in cast order, so a pair trading lines does not swap places.
-const castOrder = tl.cast.map((c) => c.id);
+// Who is in a shot: the timeline says (lib/timeline.mjs). It depends only on
+// the timeline, so any frame can be drawn without the ones before it.
 function splitPair(shot) {
-  const other = (list) => list.find((u) => u.speaker !== shot.focus)?.speaker;
-  const before = tl.utterances.filter((u) => u.start <= shot.t + 0.5).reverse();
-  const partner = other(before) ?? other(tl.utterances);
-  return [shot.focus, ...(partner ? [partner] : [])].sort((x, y) => castOrder.indexOf(x) - castOrder.indexOf(y));
+  return shot.show || [shot.focus];
 }
 
 function at(list, t, key = "start") {
@@ -103,6 +97,8 @@ function drawCaption(t, speakerNow) {
   });
 }
 
+const WARM_UP = 1; // seconds a character is drawn before it is seen
+
 window.stage = {
   frames: tl.frames,
   fps: tl.fps,
@@ -125,7 +121,14 @@ window.stage = {
       c.frame.classList.toggle("dim", shot.mode === "split" && !!u && u.speaker !== c.id);
     }
     drawCaption(t, !!u);
-    window.__vt.step(clock ?? t * 1000);
+    // Only the characters in the picture are drawn, and those about to enter
+    // it, so that they are already moving when the shot changes. With a large
+    // cast this is most of the work of a frame.
+    const shown = new Set(splitPair(shot));
+    for (const s of tl.shots) if (s.t > t && s.t <= t + WARM_UP) for (const id of splitPair(s)) shown.add(id);
+    const resting = new Set();
+    for (const c of byId.values()) if (!shown.has(c.id)) resting.add(c.frame.contentWindow);
+    window.__vt.step(clock ?? t * 1000, resting);
     return true;
   },
 };

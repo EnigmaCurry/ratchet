@@ -16,9 +16,11 @@
     top.__vt = {
       now: 0,
       ticks: [],
-      step(ms) {
+      // resting: windows whose animation frames are held back this step. A
+      // character who is off screen is not drawn; its callbacks wait.
+      step(ms, resting) {
         this.now = ms;
-        for (const tick of this.ticks) tick();
+        for (const tick of this.ticks) if (!resting?.has(tick.win)) tick();
       },
     };
   }
@@ -47,7 +49,7 @@
   };
 
   const born = new WeakMap(); // animation -> virtual time it was first seen
-  vt.ticks.push(() => {
+  const tick = () => {
     const run = queue;
     queue = new Map();
     for (const cb of run.values()) cb(vt.now);
@@ -58,5 +60,7 @@
       }
       anim.currentTime = vt.now - born.get(anim);
     }
-  });
+  };
+  tick.win = window;
+  vt.ticks.push(tick);
 })();
