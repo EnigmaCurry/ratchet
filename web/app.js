@@ -3883,7 +3883,7 @@ function allThreads() {
 // 3c. Portal-rendered context menu (never clipped by sidebar overflow)
 // ---------------------------------------------------------------------------
 
-let contextMenu = null; // { el, trigger, returnFocus }
+let contextMenu = null; // { el, trigger, triggerKey, anchorChain, returnFocus }
 
 function contextMenuKeydown(e) {
   const menu = contextMenu && contextMenu.el;
@@ -3905,8 +3905,86 @@ function contextMenuKeydown(e) {
   }
 }
 
-function contextMenuScroll() {
-  closeContextMenu();
+function contextMenuScroll(e) {
+  if (!contextMenu) return;
+  if (!e || e.type !== "scroll") {
+    closeContextMenu();
+    return;
+  }
+  const target = e.target;
+  if (
+    !target ||
+    target === document ||
+    (typeof window !== "undefined" && target === window) ||
+    target === document.documentElement ||
+    target === document.body
+  ) {
+    closeContextMenu();
+    return;
+  }
+  if (contextMenuDomContains(contextMenu.el, target)) {
+    return;
+  }
+  const anchor = resolveContextMenuScrollAnchor(contextMenu.anchorChain);
+  if (anchor && contextMenuDomContains(target, anchor)) {
+    closeContextMenu();
+  }
+}
+
+function contextMenuDomContains(container, node) {
+  if (!container || !node) return false;
+  if (container === node) return true;
+  if (typeof container.contains === "function") {
+    try {
+      return Boolean(container.contains(node));
+    } catch {
+      return false;
+    }
+  }
+  for (let cur = node; cur; cur = cur.parentElement || cur.parentNode) {
+    if (cur === container) return true;
+  }
+  return false;
+}
+
+function buildContextMenuAnchorChain(startNode) {
+  const chain = [];
+  for (
+    let cur = startNode;
+    cur && cur !== document && (typeof window === "undefined" || cur !== window);
+    cur = cur.parentElement || cur.parentNode
+  ) {
+    chain.push(cur);
+  }
+  return chain;
+}
+
+function resolveContextMenuScrollAnchor(chain) {
+  if (!Array.isArray(chain) || !chain.length) return null;
+  const root = chain[chain.length - 1];
+  for (const node of chain) {
+    if (!node || node.isConnected === false) continue;
+    if (node.isConnected === true || contextMenuDomContains(root, node)) return node;
+  }
+  for (const node of chain) {
+    if (node && contextMenuDomContains(root, node)) return node;
+  }
+  return chain[0] || null;
+}
+
+function contextMenuTriggerKey(el) {
+  if (!el || !el.dataset) return "";
+  const action = el.dataset.action || "";
+  const id = el.dataset.botId || el.dataset.taskId || "";
+  if (!action || !id) return "";
+  const zone =
+    typeof el.closest === "function"
+      ? (el.closest("#sidebar, .sidebar") && "sidebar") ||
+        (el.closest(".chat-tile-head") && "tile") ||
+        (el.closest("#header, .header") && "header") ||
+        ""
+      : "";
+  return `${zone}:${action}:${id}`;
 }
 
 function closeContextMenu() {
@@ -3917,9 +3995,9 @@ function closeContextMenu() {
   document.removeEventListener("keydown", contextMenuKeydown);
   document.removeEventListener("scroll", contextMenuScroll, true);
   window.removeEventListener("resize", contextMenuScroll);
-  trigger.classList.remove("is-open");
-  trigger.setAttribute("aria-expanded", "false");
-  if (returnFocus && typeof returnFocus.focus === "function") {
+  if (trigger && trigger.classList) trigger.classList.remove("is-open");
+  if (trigger && typeof trigger.setAttribute === "function") trigger.setAttribute("aria-expanded", "false");
+  if (returnFocus && returnFocus.isConnected !== false && typeof returnFocus.focus === "function") {
     try {
       returnFocus.focus({ preventScroll: true });
     } catch {
@@ -3929,7 +4007,15 @@ function closeContextMenu() {
 }
 
 function openContextMenu(trigger, itemsHTML) {
-  if (contextMenu && contextMenu.trigger === trigger) {
+  const nextTriggerKey = contextMenuTriggerKey(trigger);
+  if (
+    contextMenu &&
+    (contextMenu.trigger === trigger ||
+      (contextMenu.trigger &&
+        contextMenu.trigger.isConnected === false &&
+        nextTriggerKey &&
+        contextMenu.triggerKey === nextTriggerKey))
+  ) {
     closeContextMenu();
     return;
   }
@@ -3939,7 +4025,13 @@ function openContextMenu(trigger, itemsHTML) {
   menu.setAttribute("role", "menu");
   menu.innerHTML = itemsHTML;
   document.body.appendChild(menu);
-  contextMenu = { el: menu, trigger, returnFocus: document.activeElement };
+  contextMenu = {
+    el: menu,
+    trigger,
+    triggerKey: nextTriggerKey,
+    anchorChain: buildContextMenuAnchorChain(trigger),
+    returnFocus: document.activeElement,
+  };
   // Position via getBoundingClientRect with viewport edge clamping. `visibility`
   // is briefly hidden so offsetWidth/Height are measured before paint.
   const r = trigger.getBoundingClientRect();
@@ -24063,6 +24155,35 @@ function handleWorkspaceTreeRowClick(pod, rawPath, kind, eventOpts = {}) {
   }
 }
 
+function wsContextMenuDomContains(container, node) {
+  if (!container || !node) return false;
+  if (container === node) return true;
+  if (typeof container.contains === "function") {
+    try {
+      return Boolean(container.contains(node));
+    } catch {
+      return false;
+    }
+  }
+  for (let cur = node; cur; cur = cur.parentElement || cur.parentNode) {
+    if (cur === container) return true;
+  }
+  return false;
+}
+
+function resolveWsContextMenuScrollAnchor(chain) {
+  if (!Array.isArray(chain) || !chain.length) return null;
+  const root = chain[chain.length - 1];
+  for (const node of chain) {
+    if (!node || node.isConnected === false) continue;
+    if (node.isConnected === true || wsContextMenuDomContains(root, node)) return node;
+  }
+  for (const node of chain) {
+    if (node && wsContextMenuDomContains(root, node)) return node;
+  }
+  return chain[0] || null;
+}
+
 function closeWorkspaceContextMenu() {
   if (!activeWsContextMenu) return;
   const cur = activeWsContextMenu;
@@ -24153,16 +24274,70 @@ function handleWorkspaceTreeContextMenu(e) {
     menuEl.style.top = `${clampedY}px`;
   }
 
+  const anchorChain = [];
+  for (
+    let cur = (focusTarget && focusTarget.isConnected !== false ? focusTarget : null) || row;
+    cur && cur !== document && (typeof window === "undefined" || cur !== window);
+    cur = cur.parentElement || cur.parentNode
+  ) {
+    anchorChain.push(cur);
+  }
+
   const onOutsidePointer = (ev) => {
     const t = ev && ev.target;
-    if (t && typeof t.closest === "function" && t.closest(".ws-context-menu")) return;
+    if (
+      t &&
+      (wsContextMenuDomContains(menuEl, t) ||
+        (typeof t.closest === "function" && t.closest(".ws-context-menu")))
+    ) {
+      return;
+    }
     closeWorkspaceContextMenu();
+  };
+  const onScroll = (ev) => {
+    if (!ev || ev.type !== "scroll") {
+      closeWorkspaceContextMenu();
+      return;
+    }
+    const t = ev.target;
+    if (
+      !t ||
+      t === document ||
+      (typeof window !== "undefined" && t === window) ||
+      t === document.documentElement ||
+      t === document.body
+    ) {
+      closeWorkspaceContextMenu();
+      return;
+    }
+    if (
+      wsContextMenuDomContains(menuEl, t) ||
+      (typeof t.closest === "function" && t.closest(".ws-context-menu"))
+    ) {
+      return;
+    }
+    const host = typeof workspaceFilesHost === "function" ? workspaceFilesHost() : null;
+    const liveTreeScroll =
+      host && typeof host.querySelector === "function" ? host.querySelector(".ws-tree-scroll") : null;
+    if (
+      (liveTreeScroll &&
+        (wsContextMenuDomContains(t, liveTreeScroll) || wsContextMenuDomContains(liveTreeScroll, t))) ||
+      (t.classList && typeof t.classList.contains === "function" && t.classList.contains("ws-tree-scroll")) ||
+      (typeof t.closest === "function" && t.closest(".ws-tree-scroll"))
+    ) {
+      closeWorkspaceContextMenu();
+      return;
+    }
+    const anchor = resolveWsContextMenuScrollAnchor(anchorChain);
+    if (anchor && wsContextMenuDomContains(t, anchor)) {
+      closeWorkspaceContextMenu();
+    }
   };
   const onDismiss = () => closeWorkspaceContextMenu();
 
   if (typeof document.addEventListener === "function") {
     document.addEventListener("pointerdown", onOutsidePointer, true);
-    document.addEventListener("scroll", onDismiss, true);
+    document.addEventListener("scroll", onScroll, true);
   }
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("resize", onDismiss);
@@ -24176,7 +24351,7 @@ function handleWorkspaceTreeContextMenu(e) {
     cleanup: () => {
       if (typeof document.removeEventListener === "function") {
         document.removeEventListener("pointerdown", onOutsidePointer, true);
-        document.removeEventListener("scroll", onDismiss, true);
+        document.removeEventListener("scroll", onScroll, true);
       }
       if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
         window.removeEventListener("resize", onDismiss);

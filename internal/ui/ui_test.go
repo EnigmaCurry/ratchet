@@ -6034,7 +6034,7 @@ func TestWorkspaceFileBrowserMultiSelectContextMenuAndDragMove(t *testing.T) {
 	if totalRefs := strings.Count(appJS, "handleWorkspaceTreeKeydown("); totalRefs != 2 {
 		t.Fatalf("expected exactly 2 occurrences of handleWorkspaceTreeKeydown( (1 definition + 1 call), got %d", totalRefs)
 	}
-	ctxMenuFn := appJS[strings.Index(appJS, "function contextMenuKeydown(e)"):strings.Index(appJS, "function contextMenuScroll()")]
+	ctxMenuFn := appJS[strings.Index(appJS, "function contextMenuKeydown(e)"):strings.Index(appJS, "function contextMenuScroll(")]
 	if strings.Contains(ctxMenuFn, "handleWorkspaceTreeKeydown") {
 		t.Fatal("contextMenuKeydown must not call handleWorkspaceTreeKeydown")
 	}
@@ -7763,5 +7763,594 @@ vm.runInContext(process.env.SSE_SECTION, sandbox);
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("TestTTSSpeakToneAndSpokenHistoryReplayVM failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestContextMenuAndWorkspaceContextMenuScrollIsolationVM(t *testing.T) {
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for context menu scroll isolation VM test")
+	}
+
+	h := Handler()
+	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d", rec.Code)
+	}
+	appJS := rec.Body.String()
+
+	sliceSection := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("app.js missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("app.js missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	escSection := sliceSection("const ESC_MAP =", "function num(")
+	roleSection := sliceSection("function isPodOwner(pod)", "function parsePodAptPackagesInput(text)")
+	ctxMenuSection := sliceSection("let contextMenu = null;", "function upsertBotOrTaskInPods(")
+	botMenuSection := sliceSection("function openBotMenu(trigger)", "function reportAvatarShader(result)")
+	wsConstsSection := sliceSection("const WS_DRAG_MIME =", "const POD_DRAG_MIME =")
+	wsStateSection := sliceSection("function getWsState(podId)", "function resolveWorkspaceRelative(filePath, rel)")
+	dragPredsSection := sliceSection("function hasWsPathDrag(e)", "function resolveWorkspaceUploadTargetDir(e, ws)")
+	wsOpsSection := sliceSection("// ---- Workspace multi-select, context menu, modals & drag-move", "function wireWorkspaceDragDrop()")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+function createEventHub() {
+  const map = new Map();
+  const keyOf = (type, capture) => type + ":" + Boolean(capture);
+  return {
+    addEventListener(type, fn, opts) {
+      const cap = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+      const k = keyOf(type, cap);
+      if (!map.has(k)) map.set(k, []);
+      const list = map.get(k);
+      if (!list.includes(fn)) list.push(fn);
+    },
+    removeEventListener(type, fn, opts) {
+      const cap = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+      const k = keyOf(type, cap);
+      const list = map.get(k);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatch(type, eventInit = {}) {
+      const ev = Object.assign(
+        {
+          type,
+          defaultPrevented: false,
+          propagationStopped: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this.propagationStopped = true; },
+        },
+        eventInit
+      );
+      for (const cap of [true, false]) {
+        const list = [...(map.get(keyOf(type, cap)) || [])];
+        for (const fn of list) {
+          fn(ev);
+          if (ev.propagationStopped) return ev;
+        }
+      }
+      return ev;
+    },
+    listenerCount(type, capture) {
+      return (map.get(keyOf(type, capture)) || []).length;
+    },
+  };
+}
+
+const docHub = createEventHub();
+const winHub = createEventHub();
+
+let docElement = null;
+let bodyEl = null;
+
+function makeEl(tag, opts = {}) {
+  const classes = new Set(String(opts.className || "").split(/\s+/).filter(Boolean));
+  const attrs = new Map();
+  if (opts.attrs) {
+    for (const [k, v] of Object.entries(opts.attrs)) attrs.set(k, String(v));
+  }
+  const elHub = createEventHub();
+  let rawHTML = "";
+  const el = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: opts.id || "",
+    dataset: Object.assign({}, opts.dataset || {}),
+    style: {},
+    textContent: "",
+    hidden: Boolean(opts.hidden),
+    disabled: Boolean(opts.disabled),
+    isContentEditable: false,
+    parentNode: null,
+    get parentElement() { return this.parentNode; },
+    children: [],
+    offsetWidth: opts.offsetWidth || 180,
+    offsetHeight: opts.offsetHeight || 112,
+    clientWidth: opts.clientWidth || 800,
+    clientHeight: opts.clientHeight || 600,
+    focused: false,
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === docElement || cur === bodyEl) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+    get innerHTML() { return rawHTML; },
+    set innerHTML(html) {
+      rawHTML = String(html || "");
+      for (const c of [...this.children]) {
+        c.parentNode = null;
+      }
+      this.children = [];
+      const btnRe = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
+      let m;
+      while ((m = btnRe.exec(rawHTML)) !== null) {
+        const attrText = m[1] || "";
+        const clsMatch = attrText.match(/\bclass="([^"]*)"/i);
+        const actionMatch = attrText.match(/\bdata-action="([^"]*)"/i);
+        const botIdMatch = attrText.match(/\bdata-bot-id="([^"]*)"/i);
+        const taskIdMatch = attrText.match(/\bdata-task-id="([^"]*)"/i);
+        const isDisabled = /\bdisabled\b/i.test(attrText);
+        const btn = makeEl("button", {
+          className: clsMatch ? clsMatch[1] : "",
+          disabled: isDisabled,
+          dataset: Object.assign(
+            {},
+            actionMatch ? { action: actionMatch[1] } : {},
+            botIdMatch ? { botId: botIdMatch[1] } : {},
+            taskIdMatch ? { taskId: taskIdMatch[1] } : {}
+          ),
+        });
+        this.appendChild(btn);
+      }
+    },
+    classList: {
+      add(...cs) { cs.forEach((c) => c && classes.add(c)); },
+      remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+      contains(c) { return classes.has(c); },
+      toggle(c, force) {
+        const on = force === undefined ? !classes.has(c) : Boolean(force);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+    },
+    get className() { return [...classes].join(" "); },
+    set className(v) {
+      classes.clear();
+      String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    },
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+    matchesSingle(s) {
+      if (!s) return false;
+      if (s === ".context-menu-item:not(:disabled)") {
+        return classes.has("context-menu-item") && !this.disabled;
+      }
+      if (s === ".ws-tree-row[data-path]") {
+        return classes.has("ws-tree-row") && Boolean(this.dataset.path);
+      }
+      if (s.startsWith("#")) return this.id === s.slice(1);
+      if (s.startsWith(".") && !s.includes("[") && !s.includes(":") && !s.includes(" ")) {
+        return classes.has(s.slice(1));
+      }
+      return false;
+    },
+    matchesSelector(sel) {
+      return String(sel || "")
+        .split(",")
+        .map((p) => p.trim())
+        .some((p) => this.matchesSingle(p));
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (typeof cur.matchesSelector === "function" && cur.matchesSelector(sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children || []) {
+          if (typeof c.matchesSelector === "function" && c.matchesSelector(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    getBoundingClientRect() {
+      return opts.rect || { left: 24, top: 80, right: 52, bottom: 108, width: 28, height: 28 };
+    },
+    focus() {
+      this.focused = true;
+      docObj.activeElement = this;
+    },
+    blur() {
+      this.focused = false;
+      if (docObj.activeElement === this) docObj.activeElement = bodyEl;
+    },
+    addEventListener(t, fn, o) { elHub.addEventListener(t, fn, o); },
+    removeEventListener(t, fn, o) { elHub.removeEventListener(t, fn, o); },
+    dispatchEvent(ev) { return elHub.dispatch(ev.type, ev); },
+  };
+  return el;
+}
+
+docElement = makeEl("html", { clientWidth: 1280, clientHeight: 800 });
+bodyEl = makeEl("body");
+docElement.appendChild(bodyEl);
+
+const appEl = makeEl("div", { id: "app", className: "app" });
+bodyEl.appendChild(appEl);
+
+// Sidebar hierarchy: #sidebar > #sidebar-pods-slot > .bot-row > button[data-action="bot-menu"]
+const sidebarEl = makeEl("aside", { id: "sidebar", className: "sidebar" });
+const sidebarPodsSlot = makeEl("div", { id: "sidebar-pods-slot", className: "sidebar-pods-slot" });
+const botRowEl = makeEl("div", { className: "bot-row" });
+const sidebarTrigger = makeEl("button", {
+  className: "icon-btn bot-row-ellipsis",
+  dataset: { action: "bot-menu", botId: "bot-1" },
+});
+botRowEl.appendChild(sidebarTrigger);
+sidebarPodsSlot.appendChild(botRowEl);
+sidebarEl.appendChild(sidebarPodsSlot);
+appEl.appendChild(sidebarEl);
+
+// Main chat hierarchy: #main > section.chat-tile > (.chat-tile-head + .thread > .thread-scroll > .chat-timeline > .turn-live-thought)
+const mainEl = makeEl("main", { id: "main", className: "main" });
+const chatTileEl = makeEl("section", { className: "chat-tile", dataset: { tileId: "tile-1" } });
+const chatTileHeadEl = makeEl("div", { className: "chat-tile-head" });
+const tileMenuTrigger = makeEl("button", {
+  className: "icon-btn chat-tile-menu",
+  dataset: { action: "bot-menu", botId: "bot-1" },
+});
+chatTileHeadEl.appendChild(tileMenuTrigger);
+const threadEl = makeEl("div", { className: "thread" });
+const threadScrollEl = makeEl("div", { className: "thread-scroll" });
+const chatTimelineEl = makeEl("div", { className: "chat-timeline" });
+const liveThoughtEl = makeEl("div", { className: "turn-live-thought stream-thought-live" });
+const streamReasoningEl = makeEl("div", { className: "stream-reasoning" });
+chatTimelineEl.appendChild(liveThoughtEl);
+chatTimelineEl.appendChild(streamReasoningEl);
+threadScrollEl.appendChild(chatTimelineEl);
+threadEl.appendChild(threadScrollEl);
+chatTileEl.appendChild(chatTileHeadEl);
+chatTileEl.appendChild(threadEl);
+mainEl.appendChild(chatTileEl);
+appEl.appendChild(mainEl);
+
+// Workspace file browser hierarchy: #workspace-pane > #ws-files-host > (.ws-tree-rail > .ws-tree-scroll > .ws-tree-row) + (.ws-viewer-col > .ws-viewer-scroll)
+const wsPaneEl = makeEl("aside", { id: "workspace-pane", className: "workspace-pane" });
+const wsFilesHostEl = makeEl("div", { id: "ws-files-host", className: "ws-files-host" });
+const wsTreeRailEl = makeEl("div", { className: "ws-tree-rail ws-tree-col" });
+let wsTreeScrollEl = makeEl("div", { className: "ws-tree-scroll" });
+const rowNotes = makeEl("button", {
+  className: "ws-tree-row",
+  dataset: { path: "/workspace/notes.md", kind: "file" },
+});
+wsTreeScrollEl.appendChild(rowNotes);
+wsTreeRailEl.appendChild(wsTreeScrollEl);
+const wsViewerColEl = makeEl("div", { className: "ws-viewer-col" });
+const wsViewerScrollEl = makeEl("div", { className: "ws-viewer-scroll" });
+wsViewerColEl.appendChild(wsViewerScrollEl);
+wsFilesHostEl.appendChild(wsTreeRailEl);
+wsFilesHostEl.appendChild(wsViewerColEl);
+wsPaneEl.appendChild(wsFilesHostEl);
+appEl.appendChild(wsPaneEl);
+
+const docObj = {
+  documentElement: docElement,
+  body: bodyEl,
+  activeElement: bodyEl,
+  createElement: (tag) => makeEl(tag),
+  addEventListener: (t, fn, o) => docHub.addEventListener(t, fn, o),
+  removeEventListener: (t, fn, o) => docHub.removeEventListener(t, fn, o),
+};
+
+const winObj = {
+  innerWidth: 1280,
+  innerHeight: 800,
+  addEventListener: (t, fn, o) => winHub.addEventListener(t, fn, o),
+  removeEventListener: (t, fn, o) => winHub.removeEventListener(t, fn, o),
+};
+
+const bot1 = { id: "bot-1", pod_id: "pod-1", name: "coder", display_name: "Coder", archived: false };
+const pod1 = { id: "pod-1", slug: "alpha", role: "owner", encrypted: false, locked: false, bots: [bot1] };
+
+const sandbox = {
+  console,
+  setTimeout,
+  clearTimeout,
+  document: docObj,
+  window: winObj,
+  state: {
+    me: { id: "u1", role: "admin" },
+    pods: [pod1],
+    workspaceByPod: new Map(),
+    selectedBotId: "bot-1",
+  },
+  findBot: (id) => (id === "bot-1" ? bot1 : null),
+  findParentBot: () => null,
+  isTaskBot: (b) => Boolean(b && b.kind === "task"),
+  isPodLocked: (p) => Boolean(p && p.locked),
+  selectedPod: () => pod1,
+  isModalOpen: () => false,
+  isWorkspaceFilesVisible: () => true,
+  workspaceFilesHost: () => wsFilesHostEl,
+  renderWorkspaceTreeIfVisible: () => {},
+  storageGet: () => null,
+  storageSet: () => {},
+  openModal: () => {},
+  closeModal: () => {},
+  toast: () => {},
+  api: async () => ({}),
+};
+
+vm.createContext(sandbox);
+for (const key of [
+  "ESC_SECTION",
+  "ROLE_SECTION",
+  "CTX_MENU_SECTION",
+  "BOT_MENU_SECTION",
+  "WS_CONSTS_SECTION",
+  "WS_STATE_SECTION",
+  "DRAG_PREDS_SECTION",
+  "WS_OPS_SECTION",
+]) {
+  vm.runInContext(process.env[key], sandbox);
+}
+
+const getOpenMainMenu = () =>
+  bodyEl.children.find((c) => c.classList && c.classList.contains("context-menu")) || null;
+const getOpenWsMenu = () =>
+  bodyEl.children.find((c) => c.classList && c.classList.contains("ws-context-menu")) || null;
+
+// =============================================================================
+// Part 1: Main portal context menu (openContextMenu / openBotMenu)
+// =============================================================================
+sidebarTrigger.focus();
+sandbox.openBotMenu(sidebarTrigger);
+let mainMenu = getOpenMainMenu();
+assert.ok(mainMenu, "sidebar bot menu should open");
+assert.equal(sidebarTrigger.classList.contains("is-open"), true);
+assert.equal(sidebarTrigger.getAttribute("aria-expanded"), "true");
+
+// 1a. Unrelated streaming/thinking scroll containers MUST NOT dismiss openContextMenu.
+for (const unrelated of [chatTimelineEl, threadScrollEl, liveThoughtEl, streamReasoningEl, wsTreeScrollEl, wsViewerScrollEl]) {
+  docHub.dispatch("scroll", { target: unrelated });
+  assert.equal(getOpenMainMenu(), mainMenu, "unrelated scroll on " + unrelated.className + " must NOT dismiss openContextMenu");
+}
+
+// 1b. Scrolling inside the menu itself MUST NOT dismiss openContextMenu.
+docHub.dispatch("scroll", { target: mainMenu });
+assert.equal(getOpenMainMenu(), mainMenu, "scrolling menu root must NOT dismiss openContextMenu");
+const firstMainMenuItem = mainMenu.querySelector(".context-menu-item:not(:disabled)");
+assert.ok(firstMainMenuItem, "menu item exists");
+docHub.dispatch("scroll", { target: firstMainMenuItem });
+assert.equal(getOpenMainMenu(), mainMenu, "scrolling inside menu child must NOT dismiss openContextMenu");
+
+// 1c. Simulate renderSidebar() detaching trigger while menu is open:
+//     unrelated chat/thought scrolls still keep it open, while scrolling #sidebar-pods-slot or #sidebar dismisses it!
+sidebarTrigger.remove();
+assert.equal(sidebarTrigger.isConnected, false, "sidebarTrigger detached by simulated renderSidebar()");
+const replacementRow = makeEl("div", { className: "bot-row" });
+const sidebarTrigger2 = makeEl("button", {
+  className: "icon-btn bot-row-ellipsis",
+  dataset: { action: "bot-menu", botId: "bot-1" },
+});
+replacementRow.appendChild(sidebarTrigger2);
+sidebarPodsSlot.appendChild(replacementRow);
+
+docHub.dispatch("scroll", { target: chatTimelineEl });
+docHub.dispatch("scroll", { target: liveThoughtEl });
+assert.equal(getOpenMainMenu(), mainMenu, "chat/thought auto-scroll after renderSidebar() detached trigger must NOT dismiss menu");
+
+// Scrolling #sidebar after trigger detachment MUST dismiss the menu!
+docHub.dispatch("scroll", { target: sidebarEl });
+assert.equal(getOpenMainMenu(), null, "scrolling #sidebar must dismiss sidebar bot menu even after trigger was detached");
+assert.equal(docHub.listenerCount("scroll", true), 0, "scroll listener cleaned up on close");
+
+// Also verify scrolling #sidebar-pods-slot (and full #sidebar replacement) dismisses, and re-clicking replacement trigger toggles closed:
+sandbox.openBotMenu(sidebarTrigger2);
+mainMenu = getOpenMainMenu();
+assert.ok(mainMenu, "re-opened sidebar bot menu");
+sidebarTrigger2.remove();
+const sidebarTrigger3 = makeEl("button", {
+  className: "icon-btn bot-row-ellipsis",
+  dataset: { action: "bot-menu", botId: "bot-1" },
+});
+sidebarPodsSlot.appendChild(sidebarTrigger3);
+docHub.dispatch("scroll", { target: sidebarPodsSlot });
+assert.equal(getOpenMainMenu(), null, "scrolling #sidebar-pods-slot after trigger detachment must dismiss menu");
+
+// Toggle closed via replacement trigger after renderSidebar():
+sandbox.openBotMenu(sidebarTrigger3);
+assert.ok(getOpenMainMenu(), "opened on sidebarTrigger3");
+sidebarTrigger3.remove();
+const sidebarTrigger4 = makeEl("button", {
+  className: "icon-btn bot-row-ellipsis",
+  dataset: { action: "bot-menu", botId: "bot-1" },
+});
+sidebarPodsSlot.appendChild(sidebarTrigger4);
+sandbox.openBotMenu(sidebarTrigger4);
+assert.equal(getOpenMainMenu(), null, "clicking re-rendered trigger for same sidebar bot must toggle menu closed");
+
+// 1d. Multi-tile .chat-tile-head menu stays open when sibling .thread-scroll / .chat-timeline / .turn-live-thought scrolls,
+//     even after updateTileHeadEl() detaches the tile menu button!
+sandbox.openBotMenu(tileMenuTrigger);
+mainMenu = getOpenMainMenu();
+assert.ok(mainMenu, "tile head bot menu opened");
+tileMenuTrigger.remove(); // simulate updateTileHeadEl()
+docHub.dispatch("scroll", { target: threadScrollEl });
+docHub.dispatch("scroll", { target: chatTimelineEl });
+docHub.dispatch("scroll", { target: liveThoughtEl });
+assert.equal(getOpenMainMenu(), mainMenu, "tile thread/thought auto-scroll must NOT dismiss sibling .chat-tile-head menu");
+docHub.dispatch("scroll", { target: mainEl });
+assert.equal(getOpenMainMenu(), null, "scrolling ancestor #main of .chat-tile-head must dismiss tile menu");
+
+// 1e. window "resize", Escape keydown, and document-level scroll still dismiss openContextMenu cleanly.
+sandbox.openBotMenu(sidebarTrigger4);
+assert.ok(getOpenMainMenu(), "opened before window resize");
+winHub.dispatch("resize", { type: "resize", target: winObj });
+assert.equal(getOpenMainMenu(), null, "window resize must dismiss openContextMenu");
+
+sandbox.openBotMenu(sidebarTrigger4);
+assert.ok(getOpenMainMenu(), "opened before Escape");
+const escEv = docHub.dispatch("keydown", { key: "Escape" });
+assert.equal(escEv.defaultPrevented, true, "Escape keydown should preventDefault");
+assert.equal(getOpenMainMenu(), null, "Escape must dismiss openContextMenu");
+
+sandbox.openBotMenu(sidebarTrigger4);
+assert.ok(getOpenMainMenu(), "opened before document scroll");
+docHub.dispatch("scroll", { target: docObj });
+assert.equal(getOpenMainMenu(), null, "document-level scroll must dismiss openContextMenu");
+
+// =============================================================================
+// Part 2: File browser right-click context menu (handleWorkspaceTreeContextMenu)
+// =============================================================================
+const ws = sandbox.getWsState(pod1.id);
+ws.hydratedTree = true;
+ws.selectedPaths = new Set(["/workspace/notes.md"]);
+
+const openWsMenu = (targetRow) => {
+  const ok = sandbox.handleWorkspaceTreeContextMenu({
+    target: targetRow,
+    clientX: 140,
+    clientY: 180,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.equal(ok, true, "handleWorkspaceTreeContextMenu should open menu");
+  const m = getOpenWsMenu();
+  assert.ok(m, ".ws-context-menu mounted on body");
+  return m;
+};
+
+let wsMenu = openWsMenu(rowNotes);
+
+// 2a. Unrelated scroll containers (.chat-timeline, .turn-live-thought, .thread-scroll, #sidebar, sibling .ws-viewer-scroll)
+//     MUST NOT dismiss the file browser right-click menu.
+for (const unrelated of [chatTimelineEl, liveThoughtEl, threadScrollEl, streamReasoningEl, sidebarEl, sidebarPodsSlot, wsViewerScrollEl]) {
+  docHub.dispatch("scroll", { target: unrelated });
+  assert.equal(getOpenWsMenu(), wsMenu, "unrelated scroll on " + (unrelated.id || unrelated.className) + " must NOT dismiss ws-context-menu");
+}
+
+// 2b. Scrolling inside .ws-context-menu itself MUST NOT dismiss it.
+docHub.dispatch("scroll", { target: wsMenu });
+assert.equal(getOpenWsMenu(), wsMenu, "scrolling .ws-context-menu root must NOT dismiss it");
+const wsMenuItem = wsMenu.querySelector(".ws-context-menu-item");
+assert.ok(wsMenuItem, ".ws-context-menu-item exists");
+docHub.dispatch("scroll", { target: wsMenuItem });
+assert.equal(getOpenWsMenu(), wsMenu, "scrolling child inside .ws-context-menu must NOT dismiss it");
+
+// 2c. Scrolling .ws-tree-scroll MUST dismiss the file browser context menu.
+docHub.dispatch("scroll", { target: wsTreeScrollEl });
+assert.equal(getOpenWsMenu(), null, "scrolling .ws-tree-scroll must dismiss ws-context-menu");
+assert.equal(docHub.listenerCount("scroll", true), 0, "ws scroll listener removed on close");
+
+// Also verify after tree re-render detaches rowNotes (and even replaces .ws-tree-scroll inside #ws-files-host):
+wsMenu = openWsMenu(rowNotes);
+rowNotes.remove();
+wsTreeScrollEl.remove();
+const rebuiltTreeScrollEl = makeEl("div", { className: "ws-tree-scroll" });
+const rowNotes2 = makeEl("button", {
+  className: "ws-tree-row",
+  dataset: { path: "/workspace/notes.md", kind: "file" },
+});
+rebuiltTreeScrollEl.appendChild(rowNotes2);
+wsTreeRailEl.appendChild(rebuiltTreeScrollEl);
+wsTreeScrollEl = rebuiltTreeScrollEl;
+
+docHub.dispatch("scroll", { target: chatTimelineEl });
+docHub.dispatch("scroll", { target: liveThoughtEl });
+assert.equal(getOpenWsMenu(), wsMenu, "chat/thought scroll after tree rebuild must NOT dismiss ws-context-menu");
+docHub.dispatch("scroll", { target: wsTreeScrollEl });
+assert.equal(getOpenWsMenu(), null, "scrolling rebuilt .ws-tree-scroll must dismiss ws-context-menu");
+
+// Scrolling ancestor #ws-files-host also dismisses:
+wsMenu = openWsMenu(rowNotes2);
+docHub.dispatch("scroll", { target: wsFilesHostEl });
+assert.equal(getOpenWsMenu(), null, "scrolling #ws-files-host must dismiss ws-context-menu");
+
+// 2d. window "resize", Escape keydown, and outside pointerdown still dismiss ws-context-menu cleanly.
+wsMenu = openWsMenu(rowNotes2);
+winHub.dispatch("resize", { type: "resize", target: winObj });
+assert.equal(getOpenWsMenu(), null, "window resize must dismiss ws-context-menu");
+
+wsMenu = openWsMenu(rowNotes2);
+const handledEsc = sandbox.handleWorkspaceTreeKeydown({
+  key: "Escape",
+  target: rowNotes2,
+  preventDefault() {},
+  stopPropagation() {},
+});
+assert.equal(handledEsc, true, "Escape handled by handleWorkspaceTreeKeydown");
+assert.equal(getOpenWsMenu(), null, "Escape must dismiss ws-context-menu");
+
+wsMenu = openWsMenu(rowNotes2);
+const insideItem = wsMenu.querySelector(".ws-context-menu-item");
+docHub.dispatch("pointerdown", { target: insideItem });
+assert.equal(getOpenWsMenu(), wsMenu, "pointerdown inside .ws-context-menu must NOT prematurely dismiss it");
+docHub.dispatch("pointerdown", { target: chatTimelineEl });
+assert.equal(getOpenWsMenu(), null, "outside pointerdown must dismiss ws-context-menu");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"ESC_SECTION="+escSection,
+		"ROLE_SECTION="+roleSection,
+		"CTX_MENU_SECTION="+ctxMenuSection,
+		"BOT_MENU_SECTION="+botMenuSection,
+		"WS_CONSTS_SECTION="+wsConstsSection,
+		"WS_STATE_SECTION="+wsStateSection,
+		"DRAG_PREDS_SECTION="+dragPredsSection,
+		"WS_OPS_SECTION="+wsOpsSection,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("TestContextMenuAndWorkspaceContextMenuScrollIsolationVM failed: %v\n%s", err, string(out))
 	}
 }
