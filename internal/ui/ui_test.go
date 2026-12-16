@@ -3540,7 +3540,7 @@ func TestPinnedModalFootersLayoutAndModals(t *testing.T) {
 		return appJS[s : s+e]
 	}
 
-	taskModalsJS := sliceSection("function openNewTaskModal(bot)", "async function taskReopenAction(taskId)")
+	taskModalsJS := sliceSection("function openEditTaskModal(task)", "async function taskReopenAction(taskId)")
 	speechModalJS := sliceSection("function openSpeechHistoryModal(botId)", "function auditionSpeechFromEl(el)")
 	modalInfraJS := sliceSection("function formatModalFooterAttrs(attrs)", "async function loadPodVMPane(podId, root)")
 	podTopModalJS := sliceSection("function openPodTopModal(podId)", "function wirePodTopControls(podId, root)")
@@ -4140,8 +4140,8 @@ const sandbox = {
   createTaskForBot: async (botId, payload) => {
     return apiImpl("/api/tasks/create", { method: "POST", body: { botId, ...payload } });
   },
-  renameTaskById: async (taskId, title) => {
-    return apiImpl("/api/tasks/rename", { method: "PUT", body: { taskId, title } });
+  updateTaskById: async (taskId, fields) => {
+    return apiImpl("/api/tasks/update", { method: "PUT", body: { taskId, ...fields } });
   },
   closeTaskById: async (taskId, payload) => {
     return apiImpl("/api/tasks/close", { method: "POST", body: { taskId, ...payload } });
@@ -4348,29 +4348,20 @@ function assertNoModalFooter(label) {
   const archivedBot = assertPinnedFooterOutsideBody("openBotModal (archived)", null);
   assert.ok(archivedBot.foot.querySelector('[data-action="unarchive-bot-from-modal"]'), "Restore Bot button must be in .modal-foot");
 
-  // 4. Task modals (openNewTaskModal, openRenameTaskModal, openCloseTaskModal):
-  vm.runInContext("openNewTaskModal(state.pods[0].bots[0])", sandbox);
-  const taskCreate = assertPinnedFooterOutsideBody("openNewTaskModal", "task-create-form");
-  taskCreate.form.querySelector('textarea[name="description"]').value = "Audit footers";
-  let rejectTaskCreate;
-  apiImpl = () => new Promise((_, rej) => { rejectTaskCreate = rej; });
-  sandbox.activeForm = taskCreate.form;
-  const saveNewTaskP = vm.runInContext("saveNewTask(activeForm)", sandbox);
-  assert.equal(taskCreate.submitBtn.disabled, true);
-  rejectTaskCreate(new Error("fail"));
-  await saveNewTaskP;
-  assert.equal(taskCreate.submitBtn.disabled, false);
-
-  vm.runInContext("openRenameTaskModal(state.pods[0].bots[2])", sandbox);
-  const taskRename = assertPinnedFooterOutsideBody("openRenameTaskModal", "task-rename-form");
-  let rejectTaskRename;
-  apiImpl = () => new Promise((_, rej) => { rejectTaskRename = rej; });
-  sandbox.activeForm = taskRename.form;
-  const saveRenameP = vm.runInContext("saveRenameTask(activeForm)", sandbox);
-  assert.equal(taskRename.submitBtn.disabled, true);
-  rejectTaskRename(new Error("fail"));
-  await saveRenameP;
-  assert.equal(taskRename.submitBtn.disabled, false);
+  // 4. Task modals (openEditTaskModal, openCloseTaskModal):
+  vm.runInContext("openEditTaskModal(state.pods[0].bots[2])", sandbox);
+  const taskEdit = assertPinnedFooterOutsideBody("openEditTaskModal", "task-edit-form");
+  assert.equal(taskEdit.submitBtn.textContent, "Save");
+  taskEdit.form.querySelector('input[name="title"]').value = "Renamed task";
+  let rejectTaskEdit;
+  apiImpl = () => new Promise((_, rej) => { rejectTaskEdit = rej; });
+  sandbox.activeForm = taskEdit.form;
+  const saveEditP = vm.runInContext("saveEditTask(activeForm)", sandbox);
+  assert.equal(taskEdit.submitBtn.disabled, true);
+  rejectTaskEdit(new Error("fail"));
+  await saveEditP;
+  assert.equal(taskEdit.submitBtn.disabled, false);
+  assert.equal(sandbox.state.pods[0].bots[2].task_title, "Fix modal footer", "failed edit must not change local task state");
 
   vm.runInContext("openCloseTaskModal(state.pods[0].bots[2])", sandbox);
   const taskClose = assertPinnedFooterOutsideBody("openCloseTaskModal", "task-close-form");
@@ -4574,10 +4565,10 @@ function assertNoModalFooter(label) {
 
   // 7b. Switching to another modal while async loader is in flight never clobbers the newly opened modal's body or footer:
   for (const [label, openCode] of [
-    ["Account Profile -> New Task", "openAccountProfileModal()"],
-    ["Image Settings -> New Task", "openAccountImageSettingsModal()"],
-    ["Notifications -> New Task", "openNotificationsModal()"],
-    ["TTS Pronunciations -> New Task", "openTtsPronunciationsModal()"],
+    ["Account Profile -> Edit Task", "openAccountProfileModal()"],
+    ["Image Settings -> Edit Task", "openAccountImageSettingsModal()"],
+    ["Notifications -> Edit Task", "openNotificationsModal()"],
+    ["TTS Pronunciations -> Edit Task", "openTtsPronunciationsModal()"],
   ]) {
     const pending = [];
     apiImpl = (url) =>
@@ -4585,8 +4576,8 @@ function assertNoModalFooter(label) {
         pending.push({ url, res });
       });
     const openPromise = vm.runInContext(openCode, sandbox);
-    // User immediately switches to New Task modal before async fetch settles:
-    vm.runInContext("openNewTaskModal(state.pods[0].bots[0])", sandbox);
+    // User immediately switches to Edit Task modal before async fetch settles:
+    vm.runInContext("openEditTaskModal(state.pods[0].bots[2])", sandbox);
     const activeTaskModal = modalRoot.querySelector(".modal");
     for (const p of pending) {
       if (p.url === "/api/account/image-settings") p.res({ user: "alice", has_api_key: true, image_model: "gpt-image-1" });
@@ -4598,9 +4589,9 @@ function assertNoModalFooter(label) {
     }
     await openPromise;
     await new Promise((r) => setImmediate(r));
-    assert.equal(modalRoot.querySelector(".modal"), activeTaskModal, label + ": active modal instance must remain New Task");
-    const checkTask = assertPinnedFooterOutsideBody(label, "task-create-form");
-    assert.equal(checkTask.submitBtn.textContent, "Create Task", label + ": New Task footer must not be overwritten");
+    assert.equal(modalRoot.querySelector(".modal"), activeTaskModal, label + ": active modal instance must remain Edit Task");
+    const checkTask = assertPinnedFooterOutsideBody(label, "task-edit-form");
+    assert.equal(checkTask.submitBtn.textContent, "Save", label + ": Edit Task footer must not be overwritten");
   }
 
   // 7c. clearAccountImageKey cross-modal race: clicking Clear Saved Key and switching to Pod Settings mid-flight
@@ -7978,7 +7969,7 @@ func TestContextMenuAndWorkspaceContextMenuScrollIsolationVM(t *testing.T) {
 	escSection := sliceSection("const ESC_MAP =", "function num(")
 	roleSection := sliceSection("function isPodOwner(pod)", "function parsePodAptPackagesInput(text)")
 	ctxMenuSection := sliceSection("let contextMenu = null;", "function upsertBotOrTaskInPods(")
-	botMenuSection := sliceSection("function openBotMenu(trigger)", "function reportAvatarShader(result)")
+	botMenuSection := sliceSection("function openBotMenu(trigger, point = null)", "function reportAvatarShader(result)")
 	wsConstsSection := sliceSection("const WS_DRAG_MIME =", "const POD_DRAG_MIME =")
 	wsStateSection := sliceSection("function getWsState(podId)", "function resolveWorkspaceRelative(filePath, rel)")
 	dragPredsSection := sliceSection("function hasWsPathDrag(e)", "function resolveWorkspaceUploadTargetDir(e, ws)")
@@ -8279,7 +8270,8 @@ const winObj = {
   removeEventListener: (t, fn, o) => winHub.removeEventListener(t, fn, o),
 };
 
-const bot1 = { id: "bot-1", pod_id: "pod-1", name: "coder", display_name: "Coder", archived: false };
+const task1 = { id: "task-1", pod_id: "pod-1", kind: "task", parent_bot_id: "bot-1", task_seq: 1, task_title: "Fix CI", task_status: "open" };
+const bot1 = { id: "bot-1", pod_id: "pod-1", name: "coder", display_name: "Coder", archived: false, tasks: [task1] };
 const pod1 = { id: "pod-1", slug: "alpha", role: "owner", encrypted: false, locked: false, bots: [bot1] };
 
 const sandbox = {
@@ -8294,8 +8286,8 @@ const sandbox = {
     workspaceByPod: new Map(),
     selectedBotId: "bot-1",
   },
-  findBot: (id) => (id === "bot-1" ? bot1 : null),
-  findParentBot: () => null,
+  findBot: (id) => (id === "bot-1" ? bot1 : id === "task-1" ? task1 : null),
+  findParentBot: (id) => (id === "task-1" ? bot1 : null),
   isTaskBot: (b) => Boolean(b && b.kind === "task"),
   isPodLocked: (p) => Boolean(p && p.locked),
   selectedPod: () => pod1,
@@ -8518,6 +8510,136 @@ docHub.dispatch("pointerdown", { target: insideItem });
 assert.equal(getOpenWsMenu(), wsMenu, "pointerdown inside .ws-context-menu must NOT prematurely dismiss it");
 docHub.dispatch("pointerdown", { target: chatTimelineEl });
 assert.equal(getOpenWsMenu(), null, "outside pointerdown must dismiss ws-context-menu");
+
+// =============================================================================
+// Part 3: Right-click (contextmenu) on sidebar .task-row / .bot-row opens the
+// row's ⋯ menu at the pointer (handleSidebarRowContextMenu).
+// =============================================================================
+const taskRowEl = makeEl("div", { className: "task-row", dataset: { action: "select-bot", botId: "task-1" } });
+const taskTitleEl = makeEl("span", { className: "task-title" });
+const taskEllipsis = makeEl("button", {
+  className: "icon-btn task-row-ellipsis",
+  dataset: { action: "task-menu", taskId: "task-1" },
+  attrs: { "aria-expanded": "false" },
+});
+taskRowEl.appendChild(taskTitleEl);
+taskRowEl.appendChild(taskEllipsis);
+sidebarPodsSlot.appendChild(taskRowEl);
+
+const botRowEl2 = makeEl("div", { className: "bot-row", dataset: { action: "select-bot", botId: "bot-1" } });
+const botNameEl = makeEl("span", { className: "bot-name" });
+const botEllipsis = makeEl("button", {
+  className: "icon-btn bot-row-ellipsis",
+  dataset: { action: "bot-menu", botId: "bot-1" },
+});
+botRowEl2.appendChild(botNameEl);
+botRowEl2.appendChild(botEllipsis);
+sidebarPodsSlot.appendChild(botRowEl2);
+
+const rightClick = (target, x, y) => {
+  const ev = {
+    type: "contextmenu",
+    target,
+    clientX: x,
+    clientY: y,
+    defaultPrevented: false,
+    propagationStopped: false,
+    preventDefault() { this.defaultPrevented = true; },
+    stopPropagation() { this.propagationStopped = true; },
+  };
+  ev.handled = sandbox.handleSidebarRowContextMenu(ev);
+  return ev;
+};
+
+// 3a. Right-click on a task row's title opens the task menu at the pointer.
+sandbox.state.selectedBotId = "bot-1";
+let rc = rightClick(taskTitleEl, 300, 200);
+assert.equal(rc.handled, true, "right-click on .task-row must be handled");
+assert.equal(rc.defaultPrevented, true, "right-click on .task-row must suppress the native context menu");
+mainMenu = getOpenMainMenu();
+assert.ok(mainMenu, "task context menu opened by right-click");
+assert.equal(mainMenu.style.left, "300px");
+assert.equal(mainMenu.style.top, "200px");
+assert.ok(mainMenu.innerHTML.includes('data-action="task-edit"'), "task menu must offer Edit");
+assert.ok(mainMenu.innerHTML.includes("Edit"), "task menu Edit label");
+assert.equal(mainMenu.innerHTML.includes("task-rename"), false, "task menu must no longer offer Rename");
+assert.equal(taskEllipsis.classList.contains("is-open"), true, "row ⋯ button shows open state");
+assert.equal(taskEllipsis.getAttribute("aria-expanded"), "true");
+assert.equal(sandbox.state.selectedBotId, "bot-1", "right-click must not select the row");
+
+// 3b. Right-click again on the same row re-opens at the new point (never toggles closed).
+rc = rightClick(taskRowEl, 320, 240);
+mainMenu = getOpenMainMenu();
+assert.ok(mainMenu, "second right-click keeps the menu open");
+assert.equal(mainMenu.style.left, "320px");
+assert.equal(mainMenu.style.top, "240px");
+assert.equal(bodyEl.children.filter((c) => c.classList.contains("context-menu")).length, 1, "only one context menu mounted");
+
+// 3c. Scroll isolation still applies to pointer-anchored menus.
+docHub.dispatch("scroll", { target: chatTimelineEl });
+docHub.dispatch("scroll", { target: liveThoughtEl });
+assert.equal(getOpenMainMenu(), mainMenu, "unrelated chat scroll must NOT dismiss right-click menu");
+docHub.dispatch("scroll", { target: sidebarPodsSlot });
+assert.equal(getOpenMainMenu(), null, "scrolling the sidebar must dismiss right-click menu");
+assert.equal(taskEllipsis.classList.contains("is-open"), false);
+assert.equal(taskEllipsis.getAttribute("aria-expanded"), "false");
+
+// 3d. Viewport clamping near the bottom-right corner (menu 180x112, viewport 1280x800, pad 8).
+rc = rightClick(taskTitleEl, 1270, 790);
+mainMenu = getOpenMainMenu();
+assert.equal(mainMenu.style.left, (1280 - 180 - 8) + "px", "x clamped to viewport");
+assert.equal(mainMenu.style.top, (800 - 112 - 8) + "px", "y clamped to viewport");
+// Negative / off-screen points clamp to the padding.
+rc = rightClick(taskTitleEl, -50, -20);
+mainMenu = getOpenMainMenu();
+assert.equal(mainMenu.style.left, "8px");
+assert.equal(mainMenu.style.top, "8px");
+
+// 3e. Right-click elsewhere (not on a row) closes the menu and leaves the native menu alone.
+rc = rightClick(chatTimelineEl, 10, 10);
+assert.equal(rc.handled, false);
+assert.equal(rc.defaultPrevented, false, "non-row right-click keeps the native menu");
+assert.equal(getOpenMainMenu(), null, "non-row right-click dismisses the open context menu");
+
+// 3f. Right-click on a bot row opens the bot menu (with New Task) at the pointer.
+rc = rightClick(botNameEl, 150, 260);
+assert.equal(rc.handled, true);
+assert.equal(rc.defaultPrevented, true);
+mainMenu = getOpenMainMenu();
+assert.ok(mainMenu, "bot context menu opened by right-click");
+assert.ok(mainMenu.innerHTML.includes('data-action="new-task"'), "bot menu must offer New Task");
+assert.equal(mainMenu.style.left, "150px");
+assert.equal(mainMenu.style.top, "260px");
+assert.equal(botEllipsis.classList.contains("is-open"), true);
+const escEv2 = docHub.dispatch("keydown", { key: "Escape" });
+assert.equal(escEv2.defaultPrevented, true);
+assert.equal(getOpenMainMenu(), null, "Escape dismisses the right-click bot menu");
+assert.equal(botEllipsis.getAttribute("aria-expanded"), "false");
+
+// 3g. Left-clicking ⋯ still anchors below the button and toggles closed on a second click.
+sandbox.openTaskMenu(taskEllipsis);
+mainMenu = getOpenMainMenu();
+assert.ok(mainMenu, "⋯ left-click opens task menu");
+assert.equal(mainMenu.style.left, "24px", "⋯ menu anchored to trigger rect left");
+assert.equal(mainMenu.style.top, "112px", "⋯ menu anchored below trigger rect bottom + 4");
+sandbox.openTaskMenu(taskEllipsis);
+assert.equal(getOpenMainMenu(), null, "second ⋯ click toggles the menu closed");
+
+// 3h. Invalid points fall back to trigger anchoring.
+sandbox.openBotMenu(botEllipsis, { x: NaN, y: 5 });
+mainMenu = getOpenMainMenu();
+assert.equal(mainMenu.style.left, "24px");
+assert.equal(mainMenu.style.top, "112px");
+sandbox.openBotMenu(botEllipsis);
+assert.equal(getOpenMainMenu(), null);
+
+// 3i. A row without a ⋯ trigger is ignored (native menu kept).
+const bareRow = makeEl("div", { className: "bot-row" });
+sidebarPodsSlot.appendChild(bareRow);
+rc = rightClick(bareRow, 10, 10);
+assert.equal(rc.handled, false);
+assert.equal(rc.defaultPrevented, false);
+assert.equal(getOpenMainMenu(), null);
 `
 	cmd := exec.Command(nodeBin, "-e", script)
 	cmd.Env = append(
@@ -8533,5 +8655,508 @@ assert.equal(getOpenWsMenu(), null, "outside pointerdown must dismiss ws-context
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("TestContextMenuAndWorkspaceContextMenuScrollIsolationVM failed: %v\n%s", err, string(out))
+	}
+}
+
+// TestTaskCreateEditAndBotUpdatedVM covers backlog #58's task UI: 1-click blank
+// task creation from the bot menu and bare `/task`, `/task <text>` sending only
+// the first prompt, the task Edit modal saving only changed name/description
+// fields, and handleBotUpdated propagating task metadata + manual flags.
+func TestTaskCreateEditAndBotUpdatedVM(t *testing.T) {
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for task create/edit VM test")
+	}
+
+	h := Handler()
+	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d", rec.Code)
+	}
+	appJS := rec.Body.String()
+
+	sliceSection := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("app.js missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("app.js missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	for _, dead := range []string{"openNewTaskModal", "saveNewTask", "openRenameTaskModal", "saveRenameTask", "task-create-form", "task-rename"} {
+		if strings.Contains(appJS, dead) {
+			t.Fatalf("app.js still contains dead task modal code %q", dead)
+		}
+	}
+
+	taskRowSection := sliceSection("function renderTaskRow(task)", "function closedTasksKey(botId)")
+	if !strings.Contains(taskRowSection, "const desc = String(task.task_description || \"\").trim();") ||
+		!strings.Contains(taskRowSection, "${desc ? `title=\"${escAttr(desc)}\"` : \"\"}") {
+		t.Fatalf("renderTaskRow must expose task_description as the .task-row title tooltip")
+	}
+	if !strings.Contains(appJS, `document.addEventListener("contextmenu", (e) => {
+  handleSidebarRowContextMenu(e);
+});`) {
+		t.Fatalf("app.js must wire the sidebar row contextmenu listener")
+	}
+
+	createSection := sliceSection("async function createTaskForBot(botId, payload = {})", "async function closeTaskById(taskId, opts = {})")
+	updateSection := sliceSection("async function updateTaskById(taskId, fields)", "async function deleteTaskById(taskId)")
+	editSection := sliceSection("function openEditTaskModal(task)", "function taskCloseAction(taskId)")
+	slashSection := sliceSection("async function runTaskCommand(args, ctx)", "async function runInterviewCommand(args, ctx)")
+	botUpdatedSection := sliceSection("function handleBotUpdated(ev)", "function handleBotDeleted(ev)")
+	taskTitleSection := sliceSection("function taskTitle(t)", "// Human label for any bot or task")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+const task1 = { id: "task-1", pod_id: "pod-1", kind: "task", parent_bot_id: "bot-1", task_seq: 1, task_title: "Fix CI", task_description: "Flaky test", task_status: "open" };
+const bot1 = { id: "bot-1", pod_id: "pod-1", name: "coder", display_name: "Coder", archived: false, tasks: [task1] };
+const archivedBot = { id: "bot-2", pod_id: "pod-1", name: "old", archived: true, tasks: [] };
+const pod1 = { id: "pod-1", bots: [bot1, archivedBot] };
+const allBots = () => [bot1, archivedBot, ...bot1.tasks];
+
+let apiCalls = [];
+let apiImpl = async (url, opts) => ({});
+let toasts = [];
+let selected = [];
+let focused = [];
+let renders = { sidebar: 0, header: 0 };
+let modal = null;
+let modalClosed = 0;
+let upserts = [];
+const pendingTimers = [];
+
+const composerInputs = new Map();
+const composerFor = (botId) => {
+  if (!composerInputs.has(botId)) {
+    composerInputs.set(botId, { botId, value: "", focus() { focused.push(botId); } });
+  }
+  return composerInputs.get(botId);
+};
+
+class FakeFormData {
+  constructor(form) { this.form = form; }
+  get(k) { return Object.prototype.hasOwnProperty.call(this.form._values, k) ? this.form._values[k] : null; }
+}
+
+const sandbox = {
+  console,
+  setTimeout: (fn) => { pendingTimers.push(fn); return pendingTimers.length; },
+  clearTimeout: () => {},
+  FormData: FakeFormData,
+  state: {
+    pods: [pod1],
+    selectedBotId: "bot-1",
+    userMenuOpen: false,
+    composerDrafts: new Map(),
+  },
+  esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+  escAttr: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+  field: (label, inner, hint) => "<label>" + label + "</label>" + inner + (hint ? "<small>" + hint + "</small>" : ""),
+  api: async (url, opts) => { apiCalls.push({ url, opts: JSON.parse(JSON.stringify(opts || {})) }); return apiImpl(url, opts); },
+  toast: (msg, kind) => { toasts.push({ msg, kind }); },
+  findBot: (id) => allBots().find((b) => b.id === id) || null,
+  findParentBot: (id) => { const t = allBots().find((b) => b.id === id); return t && t.parent_bot_id ? allBots().find((b) => b.id === t.parent_bot_id) : null; },
+  findPodForBot: () => pod1,
+  isTaskBot: (b) => Boolean(b && b.kind === "task"),
+  isPodLocked: () => false,
+  selectedBot: () => sandbox.findBot(sandbox.state.selectedBotId),
+  upsertBotOrTaskInPods: (record) => {
+    upserts.push(record);
+    if (!bot1.tasks.some((t) => t.id === record.id)) bot1.tasks.push({ ...record });
+    return true;
+  },
+  selectBot: (id) => { selected.push(id); sandbox.state.selectedBotId = id; },
+  findComposerInputForBot: (id) => composerFor(id),
+  renderSidebar: () => { renders.sidebar++; },
+  renderHeader: () => { renders.header++; },
+  openModal: (title, html, opts) => { modal = { title, html, opts }; },
+  closeModal: () => { modalClosed++; modal = null; },
+  findFormSubmitButton: (form) => form._btn,
+  getAttachments: () => [],
+  persistComposerDrafts: () => {},
+  autosize: () => {},
+  hideSlashAutocomplete: () => {},
+  openUnlockPodModal: () => {},
+  submitComposer: () => {},
+  findTileElForBot: () => null,
+  getVisibleTileLeaves: () => [],
+  refreshOpenPodBotsPane: () => {},
+  deselectArchivedOrRemovedBot: () => {},
+  deselectChildTaskIfParentArchived: () => {},
+};
+vm.createContext(sandbox);
+for (const key of ["TASK_TITLE_SECTION", "CREATE_SECTION", "UPDATE_SECTION", "EDIT_SECTION", "SLASH_SECTION", "BOT_UPDATED_SECTION"]) {
+  vm.runInContext(process.env[key], sandbox);
+}
+
+const reset = () => {
+  apiCalls = [];
+  toasts = [];
+  selected = [];
+  focused = [];
+  upserts = [];
+  renders = { sidebar: 0, header: 0 };
+  modal = null;
+  modalClosed = 0;
+};
+
+(async () => {
+  // ---------------------------------------------------------------------------
+  // 1. Bot menu "New Task": no modal, POST {} directly, select + focus composer.
+  // ---------------------------------------------------------------------------
+  reset();
+  let nextTaskSeq = 2;
+  apiImpl = async (url, opts) => {
+    if (url === "/api/bots/bot-1/tasks") {
+      const id = "task-" + nextTaskSeq;
+      return { id, kind: "task", parent_bot_id: "bot-1", pod_id: "pod-1", task_seq: nextTaskSeq++, task_title: "", task_description: "" };
+    }
+    return {};
+  };
+  let created = await sandbox.newTaskMenuAction("bot-1");
+  assert.equal(modal, null, "New Task must not open a modal");
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, "/api/bots/bot-1/tasks");
+  assert.equal(apiCalls[0].opts.method, "POST");
+  assert.deepEqual(apiCalls[0].opts.body, {}, "New Task sends an empty body");
+  assert.equal(created.id, "task-2");
+  assert.deepEqual(selected, ["task-2"], "new task selected");
+  assert.deepEqual(focused, ["task-2"], "new task composer focused");
+  assert.equal(upserts.length, 1);
+  assert.equal(upserts[0].parent_bot_id, "bot-1");
+
+  // Archived bots and tasks are ignored.
+  reset();
+  assert.equal(await sandbox.newTaskMenuAction("bot-2"), null);
+  assert.equal(await sandbox.newTaskMenuAction("task-1"), null);
+  assert.equal(await sandbox.newTaskMenuAction("missing"), null);
+  assert.equal(apiCalls.length, 0, "no POST for archived bot / task / unknown id");
+
+  // Double-click guard: a second click while the first is in flight is refused.
+  reset();
+  let releaseCreate;
+  apiImpl = (url) => new Promise((res) => { releaseCreate = () => res({ id: "task-9", kind: "task", parent_bot_id: "bot-1", task_seq: 9 }); });
+  const p1 = sandbox.newTaskMenuAction("bot-1");
+  const p2 = sandbox.newTaskMenuAction("bot-1");
+  assert.equal(await p2, null, "second click while in flight returns null");
+  assert.equal(apiCalls.length, 1, "double click must POST only once");
+  assert.ok(toasts.some((t) => t.kind === "warn" && /already in progress/.test(t.msg)));
+  releaseCreate();
+  assert.equal((await p1).id, "task-9");
+  assert.deepEqual(selected, ["task-9"]);
+
+  // Errors are toasted and release the guard.
+  reset();
+  apiImpl = async () => { throw new Error("boom"); };
+  assert.equal(await sandbox.newTaskMenuAction("bot-1"), null);
+  assert.ok(toasts.some((t) => t.kind === "error" && t.msg === "boom"));
+  assert.deepEqual(selected, []);
+  apiImpl = async () => ({ id: "task-10", kind: "task", parent_bot_id: "bot-1", task_seq: 10 });
+  assert.equal((await sandbox.newTaskMenuAction("bot-1")).id, "task-10", "guard released after error");
+
+  // Composer not yet mounted: focus retries on the next tick.
+  reset();
+  pendingTimers.length = 0;
+  const realFind = sandbox.findComposerInputForBot;
+  let mounted = false;
+  sandbox.findComposerInputForBot = (id) => (mounted ? realFind(id) : null);
+  apiImpl = async () => ({ id: "task-11", kind: "task", parent_bot_id: "bot-1", task_seq: 11 });
+  await sandbox.newTaskMenuAction("bot-1");
+  assert.deepEqual(focused, []);
+  assert.equal(pendingTimers.length, 1, "focus retry scheduled");
+  mounted = true;
+  pendingTimers.shift()();
+  assert.deepEqual(focused, ["task-11"], "composer focused after mount");
+  sandbox.findComposerInputForBot = realFind;
+
+  // ---------------------------------------------------------------------------
+  // 2. Bare "/task" and "/task <text>" from the composer.
+  // ---------------------------------------------------------------------------
+  const runSlash = async (args, rawText) => {
+    const ta = composerFor("bot-1");
+    ta.value = rawText;
+    sandbox.state.selectedBotId = "bot-1";
+    const res = await sandbox.runTaskCommand(args, { bot: bot1, pod: pod1, ta, rawText });
+    return { res, ta };
+  };
+
+  reset();
+  apiImpl = async () => ({ id: "task-12", kind: "task", parent_bot_id: "bot-1", task_seq: 12 });
+  let out = await runSlash("", "/task");
+  assert.equal(out.res.handled, true);
+  assert.equal(out.ta.value, "", "composer cleared");
+  assert.equal(modal, null, "bare /task must not open a modal");
+  assert.equal(apiCalls.length, 1);
+  assert.deepEqual(apiCalls[0].opts.body, {}, "bare /task sends an empty body");
+  assert.deepEqual(selected, ["task-12"]);
+  assert.deepEqual(focused, ["task-12"]);
+
+  reset();
+  apiImpl = async () => ({ id: "task-13", kind: "task", parent_bot_id: "bot-1", task_seq: 13 });
+  out = await runSlash("Investigate the CI flake", "/task Investigate the CI flake");
+  assert.equal(out.ta.value, "");
+  assert.deepEqual(apiCalls[0].opts.body, { prompt: "Investigate the CI flake" }, "/task <text> sends only the prompt");
+  assert.equal("title" in apiCalls[0].opts.body, false);
+  assert.equal("description" in apiCalls[0].opts.body, false);
+  assert.deepEqual(selected, ["task-13"]);
+  assert.deepEqual(focused, ["task-13"]);
+
+  // /task from inside a task creates a sibling under the parent bot.
+  reset();
+  apiImpl = async () => ({ id: "task-14", kind: "task", parent_bot_id: "bot-1", task_seq: 14 });
+  const taInTask = composerFor("task-1");
+  taInTask.value = "/task";
+  await sandbox.runTaskCommand("", { bot: task1, pod: pod1, ta: taInTask, rawText: "/task" });
+  assert.equal(apiCalls[0].url, "/api/bots/bot-1/tasks");
+
+  // Failure restores the composer text.
+  reset();
+  apiImpl = async () => { throw new Error("nope"); };
+  out = await runSlash("Do the thing", "/task Do the thing");
+  assert.equal(out.ta.value, "/task Do the thing", "composer text restored on failure");
+  assert.ok(toasts.some((t) => t.kind === "error" && t.msg === "nope"));
+
+  // ---------------------------------------------------------------------------
+  // 3. Edit Task modal: only changed fields are PUT; no-op skips the request.
+  // ---------------------------------------------------------------------------
+  const openEdit = (task) => {
+    sandbox.openEditTaskModal(task);
+    assert.ok(modal, "Edit Task modal opened");
+    assert.equal(modal.title, "Edit Task");
+    assert.ok(modal.html.includes('data-form="task-edit"'));
+    assert.ok(modal.html.includes('<input type="text" name="title"'));
+    assert.ok(modal.html.includes('<textarea name="description" rows="3"'));
+    return {
+      dataset: { taskId: task.id },
+      _values: { title: task.task_title || "", description: task.task_description || "" },
+      _btn: { disabled: false },
+    };
+  };
+
+  const fresh = () => {
+    task1.task_title = "Fix CI";
+    task1.task_description = "Flaky test";
+    task1.task_title_manual = false;
+    task1.task_description_manual = false;
+  };
+
+  // Pre-fill + placeholders.
+  fresh();
+  reset();
+  sandbox.openEditTaskModal(task1);
+  assert.ok(modal.html.includes('value="Fix CI"'), "name pre-filled");
+  assert.ok(modal.html.includes(">Flaky test</textarea>"), "description pre-filled");
+  assert.ok(modal.html.includes('placeholder="Task #1 (auto-inferred from first prompt)"'));
+  assert.ok(modal.html.includes('placeholder="Short description (auto-inferred from first prompt)"'));
+  sandbox.openEditTaskModal(bot1);
+  assert.ok(modal.title === "Edit Task" && modal.html.includes('data-task-id="task-1"'), "non-task is ignored");
+
+  // No-op save (whitespace-only differences) closes without a PUT.
+  fresh();
+  reset();
+  let form = openEdit(task1);
+  form._values.title = "  Fix CI ";
+  await sandbox.saveEditTask(form);
+  assert.equal(apiCalls.length, 0, "no-op edit must not PUT");
+  assert.equal(modalClosed, 1);
+
+  // Name only.
+  fresh();
+  reset();
+  apiImpl = async () => ({ id: "task-1", task_title: "Fix CI pipeline", task_title_manual: true, task_description: "Flaky test", task_description_manual: false });
+  form = openEdit(task1);
+  form._values.title = " Fix CI pipeline ";
+  await sandbox.saveEditTask(form);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, "/api/bots/task-1");
+  assert.equal(apiCalls[0].opts.method, "PUT");
+  assert.deepEqual(apiCalls[0].opts.body, { task_title: "Fix CI pipeline" });
+  assert.equal(task1.task_title, "Fix CI pipeline");
+  assert.equal(task1.task_title_manual, true);
+  assert.equal(modalClosed, 1);
+  assert.ok(renders.sidebar >= 1 && renders.header >= 1, "sidebar + header re-rendered");
+
+  // Description only.
+  fresh();
+  reset();
+  apiImpl = async () => ({ id: "task-1", task_title: "Fix CI", task_description: "Quarantine flaky tests", task_description_manual: true });
+  form = openEdit(task1);
+  form._values.description = "Quarantine flaky tests";
+  await sandbox.saveEditTask(form);
+  assert.deepEqual(apiCalls[0].opts.body, { task_description: "Quarantine flaky tests" });
+  assert.equal(task1.task_description, "Quarantine flaky tests");
+  assert.equal(task1.task_description_manual, true);
+
+  // Both fields.
+  fresh();
+  reset();
+  apiImpl = async () => ({});
+  form = openEdit(task1);
+  form._values.title = "New name";
+  form._values.description = "New desc";
+  await sandbox.saveEditTask(form);
+  assert.deepEqual(apiCalls[0].opts.body, { task_title: "New name", task_description: "New desc" });
+  assert.equal(task1.task_title, "New name", "falls back to sent fields when PUT returns no record");
+  assert.equal(task1.task_description, "New desc");
+
+  // Clearing both fields is allowed (empty strings are sent).
+  fresh();
+  reset();
+  apiImpl = async () => ({});
+  form = openEdit(task1);
+  form._values.title = "   ";
+  form._values.description = "";
+  await sandbox.saveEditTask(form);
+  assert.deepEqual(apiCalls[0].opts.body, { task_title: "", task_description: "" });
+  assert.equal(task1.task_title, "");
+  assert.equal(task1.task_description, "");
+  assert.equal(toasts.some((t) => t.kind === "warn"), false, "empty fields are not rejected");
+
+  // Setting a description on a task that had none, leaving the blank name alone.
+  task1.task_title = "";
+  task1.task_description = "";
+  reset();
+  apiImpl = async () => ({});
+  form = openEdit(task1);
+  form._values.description = "Only a description";
+  await sandbox.saveEditTask(form);
+  assert.deepEqual(apiCalls[0].opts.body, { task_description: "Only a description" });
+
+  // Failure keeps the modal open and re-enables the submit button.
+  fresh();
+  reset();
+  apiImpl = async () => { throw new Error("denied"); };
+  form = openEdit(task1);
+  form._values.title = "X";
+  await sandbox.saveEditTask(form);
+  assert.equal(modalClosed, 0);
+  assert.equal(form._btn.disabled, false);
+  assert.equal(task1.task_title, "Fix CI", "failed edit leaves state untouched");
+
+  // ---------------------------------------------------------------------------
+  // 4. handleBotUpdated propagates task metadata + manual flags.
+  // ---------------------------------------------------------------------------
+  fresh();
+  reset();
+  sandbox.handleBotUpdated({
+    bot_id: "task-1",
+    payload: {
+      id: "task-1",
+      task_title: "Inferred title",
+      task_description: "Inferred description",
+      task_title_manual: false,
+      task_description_manual: true,
+      avatar_config: "should-not-copy",
+    },
+  });
+  assert.equal(task1.task_title, "Inferred title");
+  assert.equal(task1.task_description, "Inferred description");
+  assert.equal(task1.task_title_manual, false);
+  assert.equal(task1.task_description_manual, true);
+  assert.equal(task1.avatar_config, undefined, "non-task keys are not copied onto tasks");
+  assert.ok(renders.sidebar >= 1);
+
+  // ---------------------------------------------------------------------------
+  // 5. Clearing fields with Go omitempty JSON: the PUT response and bot_updated
+  //    payload OMIT empty task_title / task_description (and false *_manual).
+  // ---------------------------------------------------------------------------
+  const setFilled = () => {
+    task1.task_title = "Fix CI";
+    task1.task_description = "Flaky test";
+    task1.task_title_manual = true;
+    task1.task_description_manual = true;
+  };
+  const assertClearedEverywhere = (label) => {
+    assert.equal(task1.task_title, "", label + ": local task_title cleared");
+    assert.equal(task1.task_description, "", label + ": local task_description cleared");
+    // Sidebar row + header label fall back to "Task #<seq>"; the header's
+    // .header-bot-desc renders only when task_description is truthy.
+    assert.equal(sandbox.taskTitle(task1), "Task #1", label + ": sidebar/header label falls back");
+    assert.ok(renders.sidebar >= 1 && renders.header >= 1, label + ": sidebar + header re-rendered");
+    modal = null;
+    sandbox.openEditTaskModal(task1);
+    assert.ok(modal.html.includes('name="title" value=""'), label + ": Edit modal name is empty");
+    assert.ok(modal.html.includes('min-height:64px"></textarea>'), label + ": Edit modal description is empty");
+    assert.equal(modal.html.includes("Fix CI"), false, label + ": stale name not shown");
+    assert.equal(modal.html.includes("Flaky test"), false, label + ": stale description not shown");
+  };
+
+  // 5a. PUT returns the full task record with the cleared keys omitted.
+  setFilled();
+  reset();
+  apiImpl = async () => JSON.parse(JSON.stringify({ id: "task-1", kind: "task", parent_bot_id: "bot-1", pod_id: "pod-1", task_seq: 1, task_status: "open", task_title_manual: true }));
+  form = openEdit(task1);
+  form._values.title = "";
+  form._values.description = "";
+  await sandbox.saveEditTask(form);
+  assert.deepEqual(apiCalls[0].opts.body, { task_title: "", task_description: "" });
+  assert.equal(task1.task_title_manual, true, "manual flag from response kept");
+  assert.equal(task1.task_description_manual, false, "omitted manual flag maps to false");
+  assertClearedEverywhere("PUT omitempty");
+
+  // 5b. A bot_updated SSE full task payload omitting the cleared keys.
+  setFilled();
+  reset();
+  sandbox.handleBotUpdated({
+    bot_id: "task-1",
+    payload: JSON.parse(JSON.stringify({ id: "task-1", kind: "task", parent_bot_id: "bot-1", pod_id: "pod-1", task_seq: 1, task_status: "open", state: "sleeping" })),
+  });
+  assert.equal(task1.task_title_manual, false);
+  assert.equal(task1.task_description_manual, false);
+  assertClearedEverywhere("bot_updated omitempty");
+
+  // 5c. A partial payload without kind "task" never wipes task metadata.
+  setFilled();
+  reset();
+  sandbox.handleBotUpdated({ bot_id: "task-1", payload: { id: "task-1", state: "thinking" } });
+  assert.equal(task1.task_title, "Fix CI", "partial payload keeps title");
+  assert.equal(task1.task_description, "Flaky test", "partial payload keeps description");
+  assert.equal(task1.task_title_manual, true);
+  assert.equal(task1.state, "thinking");
+
+  // 5d. PUT returns a record without kind: sent cleared values still apply.
+  setFilled();
+  reset();
+  apiImpl = async () => ({ id: "task-1" });
+  form = openEdit(task1);
+  form._values.title = "";
+  form._values.description = "";
+  await sandbox.saveEditTask(form);
+  assertClearedEverywhere("PUT partial record");
+
+  // ---------------------------------------------------------------------------
+  // 6. Name placeholder without a task_seq never renders "Task # (...)".
+  // ---------------------------------------------------------------------------
+  reset();
+  sandbox.openEditTaskModal({ id: "task-x", kind: "task", parent_bot_id: "bot-1", task_title: "" });
+  assert.ok(modal.html.includes('placeholder="Auto-inferred from first prompt"'));
+  assert.equal(modal.html.includes("Task # "), false);
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"CREATE_SECTION="+createSection,
+		"UPDATE_SECTION="+updateSection,
+		"EDIT_SECTION="+editSection,
+		"SLASH_SECTION="+slashSection,
+		"BOT_UPDATED_SECTION="+botUpdatedSection,
+		"TASK_TITLE_SECTION="+taskTitleSection,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("TestTaskCreateEditAndBotUpdatedVM failed: %v\n%s", err, string(out))
 	}
 }

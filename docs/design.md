@@ -351,7 +351,7 @@ Each bot's visual avatar is driven by `avatar_head` plus a single `avatar_config
 - **`auth_sessions`**: `id` (PK), `token_hash` (UNIQUE SHA-256 of cookie secret), `user`, `credential_id`, `user_agent`, `ip`, `created_at`, `expires_at`, `last_seen_at`, `revoked_at`.
 - **`auth_bootstrap_tokens`**: `id` (PK), `token_hash` (UNIQUE SHA-256), `user` (suggested username for `bootstrap`/`invite`, or target `users.id` for `enroll`), `purpose` (`bootstrap` | `invite` | `enroll`), `role` (`admin` | `user`), `invited_by`, `max_pods`, `max_running_pods`, `max_total_cpus`, `max_total_memory_mb`, `created_at`, `expires_at`, `consumed_at`.
 - **`user_settings`**: `user` (PK), `image_base_url` (optional OpenAI-compatible image endpoint override), `image_api_key` (account-level API key usable by any bot for `generate_image` / UV avatar painting, never exposed in Pod container env vars or GET responses), `image_model` (default `gpt-image-1`), `tts_pronunciations_json` (global Phonon TTS phonetic word & domain replacement rules, pre-populated with defaults such as `doctl` $\rightarrow$ `Doe cuttle` and `d.rymcg.tech` $\rightarrow$ `D dot rye mik Jee dot tech` and editable/removable by the user), `updated_at`.
-- **`bots`**: `id` (PK), `pod_id` (FK), `name` (`UNIQUE(pod_id, name)`), `display_name`, `description`, `system_prompt`, `model`, `vision_model`, `reasoning_effort`, `temperature`, `context_window`, `default_cwd`, `env_json` (`enc:v1:...` AES-256-GCM sealed under the Pod DEK on encrypted Pods), `disabled_skills_json`, `tts_enabled`, `tts_voice`, `tts_style` (voice style ID, `''` = default; see `internal/voicestyle`), `tts_style_prompt` (custom spoken-style prompt, kept only for the `prompt` style), `avatar_head` (`ratchet`, `cyber`, `goldeneye`), `avatar_config` (JSON — Ratchet vector-CRT theme/morph/chest config **and** Goldeneye 3D morph/texture/retro config coexisting in one object), `archived` (boolean, default `false` — hides the bot from the sidebar/roster, pauses turns/schedules/webhooks, and unlocks permanent deletion), `sort_order`, `active_schedule_count` (count of `enabled` schedules on active bots, broadcast via `bot_updated`), `active_checkpoint_id`, `state`, `kind` (`bot` \| `task`), `parent_bot_id` (empty for real bots; the owning parent's ID for tasks), `task_title` (`enc:v1:...` under AAD `bots.task_title` on encrypted Pods), `task_title_manual` (boolean — a manually-pinned title is never auto-overwritten), `task_description` (`enc:v1:...` under AAD `bots.task_description`), `task_status` (`open` \| `closed`), `task_seq` (monotonic per-parent sequence, never reused), `task_closed_at` (Unix nanos; `0` while open), `task_result` (`enc:v1:...` under AAD `bots.task_result`), `task_context_snapshot` (`enc:v1:...` under AAD `bots.task_context_snapshot`; frozen parent context, never serialized to API JSON), `task_origin` (`''` | `user` | `bot` — a bot-initiated task created via `start_task` carries `bot`; an empty/legacy value is treated as user-origin so ongoing tasks never unexpectedly auto-wake their parent), `task_reported_to_parent` (boolean — set when the user explicitly reports a user-origin task back to its parent, authorizing the parent's `send_to_task` evaluation/send-back loop), `next_task_seq` (the parent's next `task_seq` allocator), `created_at`. Indexed by `idx_bots_parent(parent_bot_id)` (created in the migration path so it exists for both fresh and pre-task databases).
+- **`bots`**: `id` (PK), `pod_id` (FK), `name` (`UNIQUE(pod_id, name)`), `display_name`, `description`, `system_prompt`, `model`, `vision_model`, `reasoning_effort`, `temperature`, `context_window`, `default_cwd`, `env_json` (`enc:v1:...` AES-256-GCM sealed under the Pod DEK on encrypted Pods), `disabled_skills_json`, `tts_enabled`, `tts_voice`, `tts_style` (voice style ID, `''` = default; see `internal/voicestyle`), `tts_style_prompt` (custom spoken-style prompt, kept only for the `prompt` style), `avatar_head` (`ratchet`, `cyber`, `goldeneye`), `avatar_config` (JSON — Ratchet vector-CRT theme/morph/chest config **and** Goldeneye 3D morph/texture/retro config coexisting in one object), `archived` (boolean, default `false` — hides the bot from the sidebar/roster, pauses turns/schedules/webhooks, and unlocks permanent deletion), `sort_order`, `active_schedule_count` (count of `enabled` schedules on active bots, broadcast via `bot_updated`), `active_checkpoint_id`, `state`, `kind` (`bot` \| `task`), `parent_bot_id` (empty for real bots; the owning parent's ID for tasks), `task_title` (`enc:v1:...` under AAD `bots.task_title` on encrypted Pods), `task_title_manual` (boolean — a manually-pinned title is never auto-overwritten), `task_description` (`enc:v1:...` under AAD `bots.task_description`), `task_description_manual` (boolean — a user- or `start_task`-supplied description, never overwritten by first-prompt inference), `task_status` (`open` \| `closed`), `task_seq` (monotonic per-parent sequence, never reused), `task_closed_at` (Unix nanos; `0` while open), `task_result` (`enc:v1:...` under AAD `bots.task_result`), `task_context_snapshot` (`enc:v1:...` under AAD `bots.task_context_snapshot`; frozen parent context, never serialized to API JSON), `task_origin` (`''` | `user` | `bot` — a bot-initiated task created via `start_task` carries `bot`; an empty/legacy value is treated as user-origin so ongoing tasks never unexpectedly auto-wake their parent), `task_reported_to_parent` (boolean — set when the user explicitly reports a user-origin task back to its parent, authorizing the parent's `send_to_task` evaluation/send-back loop), `next_task_seq` (the parent's next `task_seq` allocator), `created_at`. Indexed by `idx_bots_parent(parent_bot_id)` (created in the migration path so it exists for both fresh and pre-task databases).
 - **`task_chains`**: `chain_id` (PK), `task_id` (`REFERENCES bots(id) ON DELETE CASCADE`), `pod_id`, `created_at` — maps a message `chain_id` to the task that owns it so inbound replies route back to the owning task; indexed by `idx_task_chains_task(task_id)`.
 - **`skill_sources`**: `id` (PK), `scope` (`global`, `pod`), `pod_id` (nullable FK), `name`, `repo_url`, `ref`, `local_path`, `updated_at` (tracks UI-installed Git skill repositories for one-click updates/removal).
 - **`messages`**: `seq` (AUTOINCREMENT PK), `bot_id` (FK), `pod_id` (FK), `role`, `event_type`, `sender`, `sender_pod_id` (nullable FK), `chain_id`, `hop_count`, `content`, `reasoning_content`, `tool_calls_json`, `tool_call_id`, `blob_id`, `token_estimate`, `created_at`.
@@ -401,6 +401,15 @@ stateDiagram-v2
   `bot`-origin and auto-notifies its parent via `complete_task` when done. An
   empty/legacy `task_origin` is treated as user-origin so existing tasks never
   unexpectedly auto-wake their parent.
+- **Blank user tasks:** `Engine.CreateTask` trims `title`, `description` and
+  `prompt` (`prompt` falls back to `description`) and pins each non-empty field
+  (`task_title_manual` / `task_description_manual`). A user task created with
+  no prompt and no description is **blank**: it logs the parent's `started`
+  `task_event` (empty summary) and broadcasts `bot_created`, but allocates no
+  chain and delivers nothing, so it stays `open` + `sleeping` with zero messages
+  and never wakes the LLM until the user sends its first prompt. Until a title
+  exists, tasks display as `Task #<task_seq>` (server task events, web UI and
+  push notifications alike).
 - **Parent archive/unarchive is status-preserving:** archiving (or restoring) a
   parent cascades only its `name` and `archived` flag to child tasks
   (`cascadeParentNameToTasks`); each task's own `open`/`closed` status is left
@@ -480,7 +489,7 @@ sequenceDiagram
 
 | Tool | Availability & Flat Parameters |
 | :--- | :--- |
-| `start_task` | Real bots only (a task cannot spawn its own children). Params: `description` (required), `title` (optional), `prompt` (optional, defaults to `description`). Creates the task and delivers the initial prompt at `hop+1` (a bot-initiated delegation). |
+| `start_task` | Real bots only (a task cannot spawn its own children). Params (flat strings): `title` (required, short task name), `description` (required, one-sentence summary), `prompt` (optional, defaults to `description`). Blank (whitespace-only) `title` / `description` are rejected with `title is required` / `description is required`. Both are pinned as manual. Creates the task and delivers the initial prompt at `hop+1` (a bot-initiated delegation). |
 | `send_to_task` | Real bots only (registered when `EnableStartTask`). Params: `task_id` (required), `message` (required). Validates the task belongs to this parent and (for a `user`-origin task) that the user has reported it; reopens a closed task and delivers the parent's revision notes as an `EventBotMessage` (`sender = parent.Name`, `authority = "delegated_user"`) on a fresh chain at `hop+1`. |
 | `list_tasks` | Lists this bot's child tasks (or, for a task, its parent's tasks) with `id`, `title`, `status`, `description`, `created`, `closed`, and a truncated `result`. |
 | `read_task` | Reads the transcript of a task under this bot's parent (bounded, optional `start_seq` / `end_seq` / `query` / `limit`, default `20`) via `SearchBotHistory`. |
@@ -496,12 +505,25 @@ sequenceDiagram
   `ListAllBots` / `GetBotByPodAndName` all filter `kind = "bot"`). A parent's
   static system prefix therefore never contains task rows, so creating, opening,
   or closing tasks never invalidates a parent's `llama.cpp` KV prefix cache.
-- **Auto-title after turn 1:** after an untitled task's first completed turn
-  (`maybeAutoTitleTask`), a low-priority, no-tools LLM call generates a short
-  2–6 word title. Auto-titling is skipped when the turn was cancelled or just
-  completed the task, and `task_title_manual` (set when a user or
-  `start_task(title=…)` supplied a title) is always respected —
-  `UpdateTaskTitle(manual=false)` leaves a manually-pinned title untouched.
+- **Async first-prompt metadata inference:** when a task's first turn runs on
+  its first prompt (a `/task <text>` / `CreateTask` prompt at `hop 0`, or the
+  first message sent to a blank task) and the task still has a blank,
+  unpinned title or description, the actor makes a single P3
+  (`PriorityCompaction`), `reasoning_effort=low`, `max_tokens=512`, no-tools
+  LLM call (`internal/actor/task_metadata.go`) asking for a JSON
+  `{"title", "description"}` (2–6 word title; one sentence ≤160 chars),
+  parsed robustly (JSON, then `Title:` / `Description:` lines) and sanitized.
+  It runs on a tracked goroutine (`e.wg`, 20 s timeout off `baseCtx`) that is
+  spawned only **after the turn's first P0 LLM call returns**, so on a
+  single-slot LLM it never jumps ahead of the interactive turn. It never
+  touches `bot_state` or holds `Sandbox.EndTurn`, and still runs when turn 1
+  ends in `complete_task`. It fires at most once per task (an in-process guard
+  plus the rule that the thread has no checkpoint and no prior assistant reply).
+  Results are stored via `Store.UpdateTaskAutoMetadata`, which atomically
+  fills each field only if it is still blank and not manually pinned (a
+  concurrent manual edit always wins; locked encrypted Pods fail closed with
+  `ErrPodLocked`). A changed title logs a `titled` `task_event` on the task
+  thread; any change broadcasts `bot_updated`.
 
 ### 8.5 Concurrency & Close Cleanup
 
@@ -562,10 +584,10 @@ sequenceDiagram
 | Endpoint | Method | Effect |
 | :--- | :--- | :--- |
 | `/api/bots/{botID}/tasks` | `GET` | List a real bot's child tasks (viewer). A task ID is rejected `400` ("tasks cannot have child tasks"). |
-| `/api/bots/{botID}/tasks` | `POST` | Create a task child (`TaskCreateRequest`: `title`, `description`, `prompt`). `400` for a task parent; `409` if the parent is archived; `423` if locked; `201` with the task on success. |
+| `/api/bots/{botID}/tasks` | `POST` | Create a task child (`TaskCreateRequest`: `title`, `description`, `prompt`, all optional; with no prompt/description the task is created blank and is not woken). `400` for a task parent; `409` if the parent is archived; `423` if locked; `201` with the task on success. |
 | `/api/bots/{botID}/close` | `POST` | User-initiated close (cancels turn, schedules, hands jobs over). Optional JSON body `{ notify_parent, summary, output, facts }`; an empty body / `io.EOF` closes silently (`notify_parent=false`). `notify_parent=true` marks the task reported and wakes the parent with the deliverable. `200` with the updated task. |
 | `/api/bots/{botID}/reopen` | `POST` | Reopen a closed task. `409` if the parent is archived. |
-| `/api/bots/{botID}` | `PUT` | On a task, only `task_title` and `task_description` are mutable; any other field is rejected `400`. Setting a title pins `task_title_manual`. |
+| `/api/bots/{botID}` | `PUT` | On a task, only `task_title` and `task_description` are mutable (trimmed); any other field is rejected `400`. The edit is applied atomically and field-selectively (`Store.PatchTaskMetadata`): an omitted field keeps its value and manual flag, so a partial save never clobbers metadata inferred concurrently. Editing a field pins its manual flag (`task_title_manual` / `task_description_manual`) unless both the old and new values are blank, so saving only a description on a blank task leaves title inference open. A change to a non-empty title logs a `titled` `task_event`; the update broadcasts `bot_updated`. |
 | `/api/bots/{botID}` | `DELETE` | Closed tasks only: `409` while open, `204` on success. |
 
 - **Nested `bot.tasks[]`:** `GET /api/pods`, `GET /api/pods/{id}`, and
@@ -587,7 +609,8 @@ sequenceDiagram
 
 - **Four distinct AAD scopes** (`vault.SealPodText`): `bots.task_title`,
   `bots.task_description`, `bots.task_result`, and `bots.task_context_snapshot`.
-  `task_title_manual`, `task_status`, `task_seq`, `task_closed_at`, and
+  `task_title_manual`, `task_description_manual`, `task_status`, `task_seq`,
+  `task_closed_at`, and
   `next_task_seq` are stored plaintext (lifecycle metadata only).
 - **Fail-closed locked reads/writes:** while an encrypted Pod is locked,
   `decodeTaskTextField` returns `""` (reads still succeed, leaking neither
@@ -634,6 +657,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   `task_chains` rows and every message `chain_id` are rewritten to fresh UUIDs,
   keeping a restored Pod's chain→task routing independent of the (possibly still
   live) source Pod.
+- **Manual metadata flags preserved:** `task_title_manual` and
+  `task_description_manual` travel with each exported task row and are restored
+  as-is, so restored user-pinned metadata is never overwritten by inference.
 - **`next_task_seq` sync:** `RestoreTask` bumps the parent's `next_task_seq`
   ahead of every restored `task_seq`, so tasks created after restore never reuse
   a restored sequence.
@@ -645,9 +671,18 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
 ### 8.11 Web UI
 
 - **Context menu replaces the gear icon:** each bot row and task row carries a
-  `⋯` button opening a portal context menu. The **bot menu** offers *New Task /
-  Settings / Archive | Unarchive*; the **task menu** offers *Rename / Close |
-  Reopen / Parent Settings / Delete* (Delete only while closed).
+  `⋯` button opening a portal context menu; right-clicking a row opens the same
+  menu at the pointer. The **bot menu** offers *New Task / Settings / Archive |
+  Unarchive*; the **task menu** offers *Edit / Close | Reopen / Parent Settings
+  / Delete* (Delete only while closed). *Edit* edits both the title and the
+  description (`PUT /api/bots/{taskID}`, pinning edited fields per §8.7).
+- **1-click task creation:** *New Task* (and a bare `/task` in the composer)
+  immediately creates a **blank** task (§8.1) and opens its thread without any
+  form; nothing is sent to the LLM until the user types the first prompt, at
+  which point its name and description are inferred (§8.4). `/task <text>`
+  creates the task with `<text>` as its first prompt (no title or description
+  supplied), so it starts working right away and gets an inferred name and
+  description.
 - **Nested, non-draggable task rows:** open tasks render indented under their
   parent (`task-row`), with a status dot and thinking indicator; unlike bot rows
   they are **not** draggable, so Pod/Bot drag-reorder only ever moves real bots.

@@ -263,13 +263,15 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	}
 	recent, _ := e.deps.Store.ListMessagesAfterSeq(ctx, bot.ID, afterSeq)
 	recent = relocateTurnEventsToTail(recent, afterSeq, ev, preDrained)
+	// A task's first prompt seeds a one-shot async title/description inference,
+	// spawned right after this turn's first LLM call returns (below).
+	metaPrompt := e.firstTaskPromptForMetadata(bot, checkpoint, recent)
 	chatMsgs := e.deps.Compactor.BuildPromptMessages(systemPrefix, checkpoint, recent)
 	var turnMedia []podMediaFile
 	chatMsgs, turnMedia = e.enrichMessagesWithPodMedia(pod, chatMsgs)
 	mediaSynced := false
 
 	suspendedForInterview := false
-	completedThisTurn := false
 	visionWarned := false
 	truncationRetries := 0
 	turnMaxTokens := e.maxTokens()
@@ -487,6 +489,14 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				e.publish(model.SSEEvent{Type: "reasoning_delta", PodID: pod.ID, BotID: bot.ID, Payload: tokenDeltaPayload{Delta: d.ReasoningDelta, Seq: seq}})
 			}
 		})
+		if metaPrompt != "" {
+			// Spawned only after the turn's first P0 call has been served so the
+			// P3 inference never grabs a single LLM slot ahead of it. It runs
+			// detached from this turn: no bot_state, no EndTurn hold, and it
+			// still runs when this turn ends in complete_task.
+			e.spawnTaskMetadataInference(pod, bot, metaPrompt)
+			metaPrompt = ""
+		}
 		if lerr != nil {
 			e.clearLiveStream(pod.ID, bot.ID)
 			if turnCtx.Err() != nil {
@@ -741,7 +751,6 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				ToolCallID: call.ID,
 			})
 			if tc.completeTask {
-				completedThisTurn = true
 				break
 			}
 		}
@@ -819,13 +828,6 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 	}
 
 	finishTurnEvents(model.MailboxDone)
-
-	// Auto-title an untiled task after its first completed turn. Skipped when
-	// the turn just completed the task via complete_task (its summary already
-	// stands in for a title) or when the turn was cancelled.
-	if turnCtx.Err() == nil && !completedThisTurn {
-		e.maybeAutoTitleTask(ctx, pod, bot)
-	}
 
 	// Post-turn compaction watermark check.
 	e.maybeCompact(ctx, pod, bot, systemPrefix, checkpoint)

@@ -3777,8 +3777,9 @@ function renderTaskRow(task) {
   const thinking = s === "thinking" || s === "running_tool" || s === "compacting";
   const activity = s === "sleeping" ? "" : st.current_activity || activityLabel(s);
   const podIdAttr = task.pod_id || (pod && pod.id) || "";
+  const desc = String(task.task_description || "").trim();
   return `
-    <div class="task-row ${selected ? "selected" : ""} ${tiled ? "is-tiled" : ""} ${closed ? "closed" : ""} ${unread > 0 ? "has-unread" : ""}" data-action="select-bot" data-bot-id="${escAttr(task.id)}" draggable="true" data-task-drag-id="${escAttr(task.id)}" data-task-pod-id="${escAttr(podIdAttr)}">
+    <div class="task-row ${selected ? "selected" : ""} ${tiled ? "is-tiled" : ""} ${closed ? "closed" : ""} ${unread > 0 ? "has-unread" : ""}" ${desc ? `title="${escAttr(desc)}"` : ""} data-action="select-bot" data-bot-id="${escAttr(task.id)}" draggable="true" data-task-drag-id="${escAttr(task.id)}" data-task-pod-id="${escAttr(podIdAttr)}">
       <span class="task-status-dot ${s}" ${activity ? `title="${escAttr(activity)}"` : ""}></span>
       <span class="task-title">${esc(taskTitle(task))}</span>
       ${closed ? taskStatusPillHTML(task) : thinking ? `<span class="task-thinking" aria-hidden="true">…</span>` : ""}
@@ -4006,9 +4007,24 @@ function closeContextMenu() {
   }
 }
 
-function openContextMenu(trigger, itemsHTML) {
+// `point` ({ x, y } in viewport coordinates, e.g. from a right-click) anchors the
+// menu at the pointer instead of below `trigger`; `trigger` still owns the
+// is-open/aria-expanded state and the scroll-isolation anchor chain.
+function normalizeContextMenuPoint(point) {
+  if (!point || typeof point !== "object") return null;
+  const x = Number(point.x);
+  const y = Number(point.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
+function openContextMenu(trigger, itemsHTML, point = null) {
+  const at = normalizeContextMenuPoint(point);
   const nextTriggerKey = contextMenuTriggerKey(trigger);
+  // A trigger click toggles its own menu closed; a right-click always (re)opens
+  // at the new pointer position.
   if (
+    !at &&
     contextMenu &&
     (contextMenu.trigger === trigger ||
       (contextMenu.trigger &&
@@ -4034,18 +4050,25 @@ function openContextMenu(trigger, itemsHTML) {
   };
   // Position via getBoundingClientRect with viewport edge clamping. `visibility`
   // is briefly hidden so offsetWidth/Height are measured before paint.
-  const r = trigger.getBoundingClientRect();
   menu.style.visibility = "hidden";
   const mw = menu.offsetWidth;
   const mh = menu.offsetHeight;
   const pad = 8;
   const vw = window.innerWidth || document.documentElement.clientWidth;
   const vh = window.innerHeight || document.documentElement.clientHeight;
-  let left = r.left;
-  let top = r.bottom + 4;
-  if (left + mw > vw - pad) left = Math.max(pad, vw - mw - pad);
-  if (top + mh > vh - pad) top = Math.max(pad, r.top - mh - 4);
-  if (top + mh > vh - pad) top = Math.max(pad, vh - mh - pad);
+  let left;
+  let top;
+  if (at) {
+    left = Math.min(at.x, vw - mw - pad);
+    top = Math.min(at.y, vh - mh - pad);
+  } else {
+    const r = trigger.getBoundingClientRect();
+    left = r.left;
+    top = r.bottom + 4;
+    if (left + mw > vw - pad) left = Math.max(pad, vw - mw - pad);
+    if (top + mh > vh - pad) top = Math.max(pad, r.top - mh - 4);
+    if (top + mh > vh - pad) top = Math.max(pad, vh - mh - pad);
+  }
   menu.style.left = Math.round(Math.max(pad, left)) + "px";
   menu.style.top = Math.round(Math.max(pad, top)) + "px";
   menu.style.visibility = "";
@@ -4106,10 +4129,18 @@ function upsertBotOrTaskInPods(record, fallbackPodId = "") {
   return true;
 }
 
-async function createTaskForBot(botId, { title, description, prompt }) {
+async function createTaskForBot(botId, payload = {}) {
+  // Only send keys the caller actually filled in: a blank `{}` creates an empty
+  // sleeping task, while `{ prompt }` lets the backend infer the task's title
+  // and description from that first prompt.
+  const body = {};
+  for (const key of ["title", "description", "prompt"]) {
+    const v = payload ? payload[key] : undefined;
+    if (typeof v === "string" && v.trim()) body[key] = v;
+  }
   const task = await api(`/api/bots/${encodeURIComponent(botId)}/tasks`, {
     method: "POST",
-    body: { title, description, prompt },
+    body,
   });
   if (task && task.id) {
     const parentPod = findPodForBot(botId);
@@ -4126,6 +4157,60 @@ async function createTaskForBot(botId, { title, description, prompt }) {
   return task;
 }
 
+// Focus the chat composer of a (just selected) bot or task so the user can type
+// right away. The tile may mount on the next tick, so retry once.
+function focusComposerForBot(botId, retry = true) {
+  const ta = typeof findComposerInputForBot === "function" ? findComposerInputForBot(botId) : null;
+  if (ta && typeof ta.focus === "function") {
+    try {
+      ta.focus({ preventScroll: true });
+    } catch {
+      /* ignore */
+    }
+    return true;
+  }
+  if (retry) setTimeout(() => focusComposerForBot(botId, false), 0);
+  return false;
+}
+
+// One task creation at a time (New Task menu item, bare `/task`, `/task <text>`),
+// so double clicks or repeated Enter never spawn duplicate tasks.
+let taskCreateInFlight = false;
+
+// Create a task under `parentId` (`{}` for a blank task, `{ prompt }` to start it
+// with a first prompt), select it and focus its composer. Returns the task, or
+// null when another creation is already running. Errors propagate.
+async function startNewTaskForBot(parentId, payload = {}) {
+  if (!parentId) return null;
+  if (taskCreateInFlight) {
+    toast("Task creation already in progress…", "warn");
+    return null;
+  }
+  taskCreateInFlight = true;
+  try {
+    const task = await createTaskForBot(parentId, payload);
+    toast("Task created", "ok");
+    if (task && task.id) {
+      selectBot(task.id);
+      focusComposerForBot(task.id);
+    }
+    return task;
+  } finally {
+    taskCreateInFlight = false;
+  }
+}
+
+async function newTaskMenuAction(botId) {
+  const bot = findBot(botId);
+  if (!bot || isTaskBot(bot) || bot.archived) return null;
+  try {
+    return await startNewTaskForBot(bot.id, {});
+  } catch (e) {
+    toast(e.message, "error");
+    return null;
+  }
+}
+
 async function closeTaskById(taskId, opts = {}) {
   return await api(`/api/bots/${encodeURIComponent(taskId)}/close`, { method: "POST", body: opts });
 }
@@ -4134,10 +4219,11 @@ async function reopenTaskById(taskId) {
   return await api(`/api/bots/${encodeURIComponent(taskId)}/reopen`, { method: "POST" });
 }
 
-async function renameTaskById(taskId, title) {
+// PUT only the changed task metadata fields ({ task_title?, task_description? }).
+async function updateTaskById(taskId, fields) {
   return await api(`/api/bots/${encodeURIComponent(taskId)}`, {
     method: "PUT",
-    body: { task_title: title },
+    body: fields,
   });
 }
 
@@ -4145,74 +4231,76 @@ async function deleteTaskById(taskId) {
   await api(`/api/bots/${encodeURIComponent(taskId)}`, { method: "DELETE" });
 }
 
-function openNewTaskModal(bot) {
-  if (!bot || isTaskBot(bot)) return;
-  openModal(`New Task · ${esc(botLabel(bot))}`, `
-    <form data-form="task-create" id="task-create-form" data-bot-id="${escAttr(bot.id)}">
-      ${field("Title (optional)", `<input type="text" name="title" placeholder="e.g. Investigate CI flake" autocomplete="off">`)}
-      ${field("Description / initial prompt", `<textarea name="description" rows="3" placeholder="What should this task do?" style="resize:vertical; min-height:64px"></textarea>`, "The task starts with this as its first work prompt.")}
-    </form>`, {
-    footerHTML: `<button type="submit" form="task-create-form" class="btn primary">Create Task</button>`,
-    onMount: (root) => {
-      const inp = root.querySelector('input[name="title"]');
-      if (inp) setTimeout(() => inp.focus(), 0);
-    },
-  });
-}
-
-function openRenameTaskModal(task) {
+function openEditTaskModal(task) {
   if (!task || !isTaskBot(task)) return;
-  openModal("Rename Task", `
-    <form data-form="task-rename" id="task-rename-form" data-task-id="${escAttr(task.id)}">
-      ${field("Title", `<input type="text" name="title" value="${escAttr(task.task_title || "")}" autocomplete="off">`)}
+  const namePlaceholder = task.task_seq ? `Task #${task.task_seq} (auto-inferred from first prompt)` : "Auto-inferred from first prompt";
+  openModal("Edit Task", `
+    <form data-form="task-edit" id="task-edit-form" data-task-id="${escAttr(task.id)}">
+      ${field("Name", `<input type="text" name="title" value="${escAttr(task.task_title || "")}" placeholder="${escAttr(namePlaceholder)}" autocomplete="off">`)}
+      ${field("Description", `<textarea name="description" rows="3" placeholder="Short description (auto-inferred from first prompt)" style="resize:vertical; min-height:64px">${esc(task.task_description || "")}</textarea>`, "Leave a field blank to clear it.")}
     </form>`, {
-    footerHTML: `<button type="submit" form="task-rename-form" class="btn primary">Save</button>`,
+    footerHTML: `<button type="submit" form="task-edit-form" class="btn primary">Save</button>`,
     onMount: (root) => {
       const inp = root.querySelector('input[name="title"]');
       if (inp) {
         setTimeout(() => inp.focus(), 0);
-        inp.select();
+        if (typeof inp.select === "function") inp.select();
       }
     },
   });
 }
 
-async function saveNewTask(form) {
-  const botId = form.dataset.botId;
+// Task metadata carried by a bot record. The server serializes these with Go
+// `omitempty`, so a full task record (kind "task") that lacks a key means the
+// value was cleared: map it to its empty default instead of keeping the stale
+// local value. Partial records only contribute the keys they carry.
+function taskMetadataFromRecord(record) {
+  const out = {};
+  if (!record || typeof record !== "object") return out;
+  const full = record.kind === "task";
+  const defaults = { task_title: "", task_title_manual: false, task_description: "", task_description_manual: false };
+  for (const key of Object.keys(defaults)) {
+    if (record[key] !== undefined) out[key] = record[key];
+    else if (full) out[key] = defaults[key];
+  }
+  return out;
+}
+
+// Merge a task metadata edit into local state: prefer the server's returned
+// record, falling back to the fields that were sent for anything it lacks.
+function applyTaskMetadataLocally(taskId, fields, updated) {
+  const task = findBot(taskId);
+  if (!task) return;
+  const src = updated && typeof updated === "object" && updated.id === taskId ? updated : null;
+  const meta = taskMetadataFromRecord(src);
+  for (const key of Object.keys(fields || {})) {
+    if (meta[key] === undefined) meta[key] = fields[key];
+  }
+  Object.assign(task, meta);
+}
+
+async function saveEditTask(form) {
+  const taskId = form.dataset.taskId;
+  const task = findBot(taskId);
   const fd = new FormData(form);
   const title = String(fd.get("title") || "").trim();
   const description = String(fd.get("description") || "").trim();
-  const prompt = description;
-  if (!description) {
-    toast("Enter a description or initial prompt", "warn");
+  const fields = {};
+  if (title !== String((task && task.task_title) || "").trim()) fields.task_title = title;
+  if (description !== String((task && task.task_description) || "").trim()) fields.task_description = description;
+  if (!Object.keys(fields).length) {
+    closeModal();
     return;
   }
   const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
   try {
-    const task = await createTaskForBot(botId, { title, description, prompt });
-    toast("Task created", "ok");
+    const updated = await updateTaskById(taskId, fields);
+    applyTaskMetadataLocally(taskId, fields, updated);
+    toast("Task updated", "ok");
     closeModal();
-    if (task && task.id) selectBot(task.id);
-  } catch (e) {
-    toast(e.message, "error");
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function saveRenameTask(form) {
-  const taskId = form.dataset.taskId;
-  const title = String(new FormData(form).get("title") || "").trim();
-  if (!title) {
-    toast("Title cannot be empty", "warn");
-    return;
-  }
-  const btn = findFormSubmitButton(form);
-  if (btn) btn.disabled = true;
-  try {
-    await renameTaskById(taskId, title);
-    toast("Task renamed", "ok");
-    closeModal();
+    renderSidebar();
+    if (!state.userMenuOpen) renderHeader();
   } catch (e) {
     toast(e.message, "error");
     if (btn) btn.disabled = false;
@@ -4290,7 +4378,7 @@ async function taskDeleteAction(taskId) {
   }
 }
 
-function openBotMenu(trigger) {
+function openBotMenu(trigger, point = null) {
   const bot = findBot(trigger.dataset.botId);
   if (!bot) return;
   const items = [
@@ -4300,23 +4388,46 @@ function openBotMenu(trigger) {
       ? contextMenuItemHTML("Unarchive", "bot-menu-unarchive", { icon: "↩", extra: `data-bot-id="${escAttr(bot.id)}"` })
       : contextMenuItemHTML("Archive", "bot-menu-archive", { icon: "🗄", extra: `data-bot-id="${escAttr(bot.id)}"` }),
   ].join("");
-  openContextMenu(trigger, items);
+  openContextMenu(trigger, items, point);
 }
 
-function openTaskMenu(trigger) {
+function openTaskMenu(trigger, point = null) {
   const task = findBot(trigger.dataset.taskId);
   if (!task || !isTaskBot(task)) return;
   const parent = findParentBot(task.id);
   const isClosed = task.task_status === "closed";
   const items = [
-    contextMenuItemHTML("Rename", "task-rename", { icon: "✎", extra: `data-task-id="${escAttr(task.id)}"` }),
+    contextMenuItemHTML("Edit", "task-edit", { icon: "✎", extra: `data-task-id="${escAttr(task.id)}"` }),
     isClosed
       ? contextMenuItemHTML("Reopen", "task-reopen", { icon: "↻", extra: `data-task-id="${escAttr(task.id)}"` })
       : contextMenuItemHTML("Close", "task-close", { icon: "✓", extra: `data-task-id="${escAttr(task.id)}"` }),
     contextMenuItemHTML("Parent Settings", "parent-settings", { icon: "⚙", extra: `data-bot-id="${escAttr(parent ? parent.id : "")}"`, disabled: !parent }),
     isClosed ? contextMenuItemHTML("Delete", "task-delete", { icon: "🗑", danger: true, extra: `data-task-id="${escAttr(task.id)}"` }) : "",
   ].join("");
-  openContextMenu(trigger, items);
+  openContextMenu(trigger, items, point);
+}
+
+// Right-click (or long-press) on a sidebar bot/task row opens that row's ⋯ menu
+// at the pointer. The row's ⋯ button stays the menu trigger so it shows the
+// open state; the native browser menu is suppressed and the row is not selected.
+function handleSidebarRowContextMenu(e) {
+  const target = e && e.target;
+  if (!target || typeof target.closest !== "function") return false;
+  const row = target.closest(".task-row, .bot-row");
+  if (!row || typeof row.querySelector !== "function") {
+    // A right-click elsewhere dismisses an open menu, like a left click does.
+    if (contextMenu && !target.closest(".context-menu")) closeContextMenu();
+    return false;
+  }
+  const isTask = Boolean(row.classList && row.classList.contains("task-row"));
+  const trigger = row.querySelector(isTask ? ".task-row-ellipsis" : ".bot-row-ellipsis");
+  if (!trigger) return false;
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  if (typeof e.stopPropagation === "function") e.stopPropagation();
+  const point = { x: e.clientX, y: e.clientY };
+  if (isTask) openTaskMenu(trigger, point);
+  else openBotMenu(trigger, point);
+  return true;
 }
 
 // This browser has tried a bot's own avatar shader: tell the server how it
@@ -9159,7 +9270,7 @@ const SLASH_COMMANDS = [
   {
     name: "task",
     usage: "/task <description>",
-    description: "Create a task from a prompt (bare /task opens the New Task form)",
+    description: "Create a task from a prompt (bare /task creates a blank task)",
     run: runTaskCommand,
   },
   {
@@ -9195,8 +9306,6 @@ function slashCommandCandidates(value) {
   return SLASH_COMMANDS.filter((c) => c.name.startsWith(prefix));
 }
 
-let slashTaskCreating = false;
-
 async function runTaskCommand(args, ctx) {
   const { bot, pod, ta, rawText } = ctx;
   const current = bot || selectedBot();
@@ -9231,24 +9340,18 @@ async function runTaskCommand(args, ctx) {
     hideSlashAutocomplete();
   };
 
-  // Bare "/task" opens the New Task form, same as the sidebar New Task action.
-  if (!args) {
-    clearComposer();
-    openNewTaskModal(parent);
-    return { handled: true };
-  }
-
-  if (slashTaskCreating) {
+  if (taskCreateInFlight) {
     toast("Task creation already in progress…", "warn");
     return { handled: true };
   }
 
+  // Bare "/task" creates a blank task (same as the sidebar New Task action);
+  // "/task <text>" sends <text> as the first prompt so the backend can infer the
+  // task's name and description from it. Either way the new task is selected
+  // and its composer focused.
   clearComposer();
-  slashTaskCreating = true;
   try {
-    const task = await createTaskForBot(parent.id, { description: args, prompt: args });
-    toast("Task created", "ok");
-    if (task && task.id) selectBot(task.id);
+    await startNewTaskForBot(parent.id, args ? { prompt: args } : {});
   } catch (e) {
     toast(e.message, "error");
     if (ta.value === "") {
@@ -9257,8 +9360,6 @@ async function runTaskCommand(args, ctx) {
       persistComposerDrafts();
       autosize(ta);
     }
-  } finally {
-    slashTaskCreating = false;
   }
   return { handled: true };
 }
@@ -20677,8 +20778,7 @@ async function handleFormSubmit(form) {
   const kind = form.dataset.form;
   if (kind === "pod") return savePod(form);
   if (kind === "bot") return saveBot(form);
-  if (kind === "task-create") return saveNewTask(form);
-  if (kind === "task-rename") return saveRenameTask(form);
+  if (kind === "task-edit") return saveEditTask(form);
   if (kind === "task-close") return saveCloseTask(form);
   if (kind === "webhook") return createWebhook(form);
   if (kind === "install-skill") return installSkill(form);
@@ -30003,9 +30103,12 @@ function handleBotUpdated(ev) {
   if (isTaskBot(bot)) {
     // Task mutation: only task-identity/lifecycle/live fields change; never
     // overwrite the parent bot's nested roster or the task's frozen context.
-    for (const key of ["task_title", "task_title_manual", "task_description", "task_status", "task_closed_at", "task_result", "task_seq", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
+    for (const key of ["task_status", "task_closed_at", "task_result", "task_seq", "name", "state", "current_activity", "latest_reply_seq", "active_schedule_count"]) {
       if (payload[key] !== undefined) bot[key] = payload[key];
     }
+    // task_title / task_description (+ *_manual) are omitted when empty, so a
+    // full task payload without them means they were cleared.
+    Object.assign(bot, taskMetadataFromRecord(payload));
     const parent = findParentBot(bot.id);
     if (parent && Array.isArray(parent.tasks)) parent.tasks.sort((a, b) => (a.task_seq || 0) - (b.task_seq || 0));
   } else {
@@ -30231,6 +30334,11 @@ function downloadText(filename, text, mime) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+// Right-click / long-press on sidebar bot and task rows opens their context menu.
+document.addEventListener("contextmenu", (e) => {
+  handleSidebarRowContextMenu(e);
+});
 
 document.addEventListener("click", (e) => {
   if (!e.target.closest(".composer-menu-wrap")) closeComposerMenus();
@@ -31120,11 +31228,9 @@ document.addEventListener("click", (e) => {
     case "task-menu":
       openTaskMenu(el);
       break;
-    case "new-task": {
-      const b = findBot(el.dataset.botId);
-      if (b) openNewTaskModal(b);
+    case "new-task":
+      void newTaskMenuAction(el.dataset.botId);
       break;
-    }
     case "bot-menu-archive": {
       const b = findBot(el.dataset.botId);
       if (b && !b.archived && confirm(`Archive bot "${botLabel(b)}"? It will be hidden from the sidebar and paused from turns and schedules.`)) {
@@ -31135,9 +31241,9 @@ document.addEventListener("click", (e) => {
     case "bot-menu-unarchive":
       void setBotArchived(el.dataset.botId, false);
       break;
-    case "task-rename": {
+    case "task-edit": {
       const t = findBot(el.dataset.taskId);
-      if (t) openRenameTaskModal(t);
+      if (t) openEditTaskModal(t);
       break;
     }
     case "task-close":

@@ -73,11 +73,15 @@ func (e *Engine) WorkspaceBotName(ctx context.Context, bot model.Bot) string {
 	return bot.Name
 }
 
-// displayTaskTitle returns the task's pinned title, falling back to its
-// internal name while the title is still empty (pre-auto-title).
+// displayTaskTitle returns the task's title, falling back to "Task #<seq>"
+// while the title is still empty (matching the web UI and push notifier), and
+// to the internal name only when no seq is known.
 func displayTaskTitle(t model.Bot) string {
 	if s := strings.TrimSpace(t.TaskTitle); s != "" {
 		return s
+	}
+	if t.TaskSeq > 0 {
+		return fmt.Sprintf("Task #%d", t.TaskSeq)
 	}
 	return t.Name
 }
@@ -225,6 +229,11 @@ func (e *Engine) reopenTask(ctx context.Context, task model.Bot) (model.Bot, err
 // bot_created, and enqueues the initial work prompt. hop is the initial task
 // turn's hop count: 0 for a user-initiated task, else the delegating caller's
 // hop+1 (bot-initiated via start_task).
+//
+// A non-empty title/description is pinned as manual. When there is no prompt
+// (and no description to fall back on) the task is created blank: it stays
+// open and sleeping with no messages and never wakes the LLM until the user
+// sends its first prompt.
 func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description, prompt string, hop int) (model.Bot, error) {
 	parent, err := e.deps.Store.GetBot(ctx, parentBotID)
 	if err != nil {
@@ -240,10 +249,12 @@ func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description
 	if e.isPodLocked(pod) {
 		return model.Bot{}, model.ErrPodLocked
 	}
-	if strings.TrimSpace(prompt) == "" {
+	title = strings.TrimSpace(title)
+	description = strings.TrimSpace(description)
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
 		prompt = description
 	}
-	title = strings.TrimSpace(title)
 
 	origin := model.TaskOriginUser
 	if hop > 0 {
@@ -251,11 +262,12 @@ func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description
 	}
 
 	task, err := e.deps.Store.CreateTask(ctx, model.Bot{
-		ParentBotID:     parent.ID,
-		TaskTitle:       title,
-		TaskTitleManual: title != "",
-		TaskDescription: description,
-		TaskOrigin:      origin,
+		ParentBotID:           parent.ID,
+		TaskTitle:             title,
+		TaskTitleManual:       title != "",
+		TaskDescription:       description,
+		TaskDescriptionManual: description != "",
+		TaskOrigin:            origin,
 	})
 	if err != nil {
 		return model.Bot{}, err
@@ -273,6 +285,11 @@ func (e *Engine) CreateTask(ctx context.Context, parentBotID, title, description
 		Summary:   description,
 	})
 	e.publish(model.SSEEvent{Type: "bot_created", PodID: pod.ID, BotID: task.ID, Payload: task})
+
+	if prompt == "" {
+		// Blank user-created task: nothing to work on yet.
+		return task, nil
+	}
 
 	chainID := newChainID()
 	_ = e.deps.Store.RecordTaskChain(ctx, chainID, task.ID, pod.ID)
@@ -457,74 +474,14 @@ func (e *Engine) ReopenTask(ctx context.Context, taskID string) (model.Bot, erro
 	return e.reopenTask(ctx, task)
 }
 
-// maybeAutoTitleTask generates a short title for an untiled task after its
-// first completed turn, using a low-priority, no-tools LLM call. Manual titles
-// are never touched.
-func (e *Engine) maybeAutoTitleTask(ctx context.Context, pod model.Pod, bot model.Bot) {
-	if !bot.IsTask() || bot.TaskTitleManual || strings.TrimSpace(bot.TaskTitle) != "" {
-		return
-	}
-	if e.deps.LLM == nil {
-		return
-	}
-	var b strings.Builder
-	b.WriteString("Write a very short title (2-6 words) for this task. Respond with only the title, no quotes, no punctuation.\n\n")
-	if d := strings.TrimSpace(bot.TaskDescription); d != "" {
-		b.WriteString("Description: " + d + "\n\n")
-	}
-	if msgs, err := e.deps.Store.ListMessages(ctx, bot.ID, 0, 12); err == nil && len(msgs) > 0 {
-		b.WriteString("Recent context:\n")
-		for _, m := range msgs {
-			content := m.Content
-			if len(content) > 300 {
-				content = content[:300] + "..."
-			}
-			fmt.Fprintf(&b, "- %s: %s\n", m.Role, strings.ReplaceAll(content, "\n", " "))
-		}
-	}
-
-	// Auto-titling runs silently in the background: it must never re-assert
-	// BotStateThinking after the final assistant reply (which would leave a
-	// stale "thinking" spinner until the next bot_state arrives). The turn's
-	// own sleeping transition is handled by runActorLoop.
-	var title string
-	resp, err := e.deps.LLM.CompleteStream(ctx, model.ChatRequest{
-		Priority: model.PriorityCompaction,
-		UserID:   podOwnerID(pod),
-		Model:    e.modelFor(bot),
-		Messages: []model.ChatMessage{{Role: "user", Content: b.String()}},
-	}, func(d model.StreamDelta) {
-		title += d.ContentDelta
-	})
-	if err != nil {
-		return
-	}
-	if title == "" {
-		title = resp.Content
-	}
-	if title = sanitizeTaskTitle(title); title == "" {
-		return
-	}
-	updated, err := e.deps.Store.UpdateTaskTitle(ctx, bot.ID, title, false)
-	if err != nil {
-		return
-	}
-	e.appendTaskEvent(ctx, pod, bot, model.TaskEventPayload{
-		Action:    model.TaskActionTitled,
-		TaskID:    bot.ID,
-		TaskTitle: title,
-	})
-	e.publish(model.SSEEvent{Type: "bot_updated", PodID: pod.ID, BotID: bot.ID, Payload: updated})
-}
-
 // sanitizeTaskTitle trims an auto-generated title down to a clean, short label.
 func sanitizeTaskTitle(raw string) string {
 	t := strings.TrimSpace(raw)
 	t = strings.Trim(t, "\"'`*_#[]()\n\t ")
 	t = strings.Join(strings.Fields(t), " ")
 	t = strings.TrimRight(t, ".:;,!?")
-	if len(t) > 80 {
-		t = t[:80]
+	if r := []rune(t); len(r) > 80 {
+		t = strings.TrimSpace(string(r[:80]))
 	}
 	return t
 }
@@ -636,11 +593,15 @@ func (e *Engine) toolStartTask(tc *toolCtx, args map[string]any) (string, error)
 	if tc.bot.IsTask() {
 		return "", fmt.Errorf("start_task is only available to bots (a task cannot spawn child tasks)")
 	}
+	title := strings.TrimSpace(strArg(args, "title"))
+	if title == "" {
+		return "", fmt.Errorf("title is required")
+	}
 	description := strings.TrimSpace(strArg(args, "description"))
 	if description == "" {
 		return "", fmt.Errorf("description is required")
 	}
-	task, err := e.CreateTask(tc.ctx, tc.bot.ID, strArg(args, "title"), description, strArg(args, "prompt"), tc.hop+1)
+	task, err := e.CreateTask(tc.ctx, tc.bot.ID, title, description, strArg(args, "prompt"), tc.hop+1)
 	if err != nil {
 		return "", err
 	}

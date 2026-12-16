@@ -549,20 +549,21 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 			continue
 		}
 		task := model.Bot{
-			ID:                   newTaskID[tb.Bot.ID],
-			PodID:                pod.ID,
-			ParentBotID:          parent,
-			TaskTitle:            tb.Bot.TaskTitle,
-			TaskTitleManual:      tb.Bot.TaskTitleManual,
-			TaskDescription:      tb.Bot.TaskDescription,
-			TaskStatus:           tb.Bot.TaskStatus,
-			TaskSeq:              tb.Bot.TaskSeq,
-			TaskClosedAt:         tb.Bot.TaskClosedAt,
-			TaskResult:           tb.Bot.TaskResult,
-			TaskContextSnapshot:  tb.TaskContextSnapshot,
-			TaskOrigin:           tb.Bot.TaskOrigin,
-			TaskReportedToParent: tb.Bot.TaskReportedToParent,
-			CreatedAt:            tb.Bot.CreatedAt,
+			ID:                    newTaskID[tb.Bot.ID],
+			PodID:                 pod.ID,
+			ParentBotID:           parent,
+			TaskTitle:             tb.Bot.TaskTitle,
+			TaskTitleManual:       tb.Bot.TaskTitleManual,
+			TaskDescription:       tb.Bot.TaskDescription,
+			TaskDescriptionManual: tb.Bot.TaskDescriptionManual,
+			TaskStatus:            tb.Bot.TaskStatus,
+			TaskSeq:               tb.Bot.TaskSeq,
+			TaskClosedAt:          tb.Bot.TaskClosedAt,
+			TaskResult:            tb.Bot.TaskResult,
+			TaskContextSnapshot:   tb.TaskContextSnapshot,
+			TaskOrigin:            tb.Bot.TaskOrigin,
+			TaskReportedToParent:  tb.Bot.TaskReportedToParent,
+			CreatedAt:             tb.Bot.CreatedAt,
 		}
 		created, err := s.deps.Store.RestoreTask(ctx, task)
 		if err != nil {

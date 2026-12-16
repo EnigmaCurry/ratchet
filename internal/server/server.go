@@ -2038,7 +2038,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 // handleUpdateTask handles PUT /api/bots/{botID} for a task record. Tasks inherit
 // their live config from the parent, so only task_title and task_description are
 // mutable; any other field is rejected with 400 and UpdateBot is never called on
-// a task (the store also refuses it defensively). A title change is logged as a
+// a task (the store also refuses it defensively). A change to a non-empty title is logged as a
 // "titled" task_event on the task's own thread and broadcast as bot_updated.
 func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request, existing model.Bot) {
 	if pod, perr := s.deps.Store.GetPod(r.Context(), existing.PodID); perr == nil && s.isPodLocked(pod) {
@@ -2074,25 +2074,19 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request, existi
 		return
 	}
 
-	title := existing.TaskTitle
-	titleManual := existing.TaskTitleManual
-	description := existing.TaskDescription
-	if body.TaskTitle != nil {
-		title = strings.TrimSpace(*body.TaskTitle)
-		titleManual = true
-	}
-	if body.TaskDescription != nil {
-		description = strings.TrimSpace(*body.TaskDescription)
-	}
-
-	updated, err := s.deps.Store.UpdateTaskMetadata(r.Context(), existing.ID, title, titleManual, description)
+	// Field-selective, atomic patch: omitted fields keep their value and
+	// manual flag, so a partial save can never clobber a value written
+	// concurrently by first-prompt inference. An edited field is pinned unless
+	// it stays blank on both sides (so a description-only save on a blank task
+	// leaves title inference open).
+	updated, titleChanged, err := s.deps.Store.PatchTaskMetadata(r.Context(), existing.ID, body.TaskTitle, body.TaskDescription)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
 	}
 
-	if title != existing.TaskTitle {
-		payload := model.TaskEventPayload{Action: model.TaskActionTitled, TaskID: existing.ID, TaskTitle: title}
+	if titleChanged {
+		payload := model.TaskEventPayload{Action: model.TaskActionTitled, TaskID: existing.ID, TaskTitle: updated.TaskTitle}
 		if rawPayload, merr := json.Marshal(payload); merr == nil {
 			if saved, aerr := s.deps.Store.AppendMessage(r.Context(), model.Message{
 				BotID:     existing.ID,

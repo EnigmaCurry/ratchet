@@ -2614,6 +2614,9 @@ func TestTaskSchemaMigration(t *testing.T) {
 	if task.Name != "ops--t1" || task.TaskSeq != 1 {
 		t.Fatalf("migrated task = %+v", task)
 	}
+	if task.TaskDescriptionManual {
+		t.Fatalf("migrated task_description_manual should default false: %+v", task)
+	}
 	if err := s.RecordTaskChain(ctx, "chain-1", task.ID, "pod-1"); err != nil {
 		t.Fatalf("RecordTaskChain after migration: %v", err)
 	}
@@ -3166,7 +3169,7 @@ func TestTaskEncryptionDistinctScopesAndLock(t *testing.T) {
 		t.Fatalf("locked task leaked plaintext: %+v", lb)
 	}
 	// Non-empty locked writes fail closed.
-	if _, err := s.UpdateTaskMetadata(ctx, task.ID, "new", true, "d"); !errors.Is(err, model.ErrPodLocked) {
+	if _, err := s.UpdateTaskMetadata(ctx, task.ID, "new", true, "d", true); !errors.Is(err, model.ErrPodLocked) {
 		t.Fatalf("locked UpdateTaskMetadata = %v, want ErrPodLocked", err)
 	}
 	if _, err := s.UpdateTaskTitle(ctx, task.ID, "new", true); !errors.Is(err, model.ErrPodLocked) {
