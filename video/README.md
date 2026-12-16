@@ -148,9 +148,10 @@ open **🌐 Preview**, and enter the port. The Pod needs:
 
 - this repository and Node 20 or newer;
 - Chromium: the sandbox image's `ratchet-chromium` is found automatically;
-- `ffmpeg` with x264 and AAC for the final render (the preview and auditions
-  work without it). The sandbox image does not have one; put a build somewhere
-  and name it in `FFMPEG`;
+- `ffmpeg` for the final render (the preview and auditions work without it).
+  The sandbox image has it; a Pod whose image predates that needs the image
+  rebuilt (`just sandbox-image`, or `just install`) and its container
+  restarted;
 - network access to the speech server, and its address and key in `video/.env`.
 
 ## Conversations written by language models
