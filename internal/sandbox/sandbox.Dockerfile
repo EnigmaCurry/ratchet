@@ -79,12 +79,15 @@ RUN ARCH="$(dpkg --print-architecture)" \
 
 # Headless Chromium (via Playwright, pinned to Node-18-compatible 1.58.2) for
 # Pod-local CDP preview and screenshots on both amd64 and arm64 (Ubuntu 24.04's
-# apt chromium-browser is a snap stub).
+# apt chromium-browser is a snap stub). Prefer Playwright's dedicated
+# chrome-headless-shell / headless_shell binary (bundled ANGLE + SwiftShader
+# WebGL/WebGL2 libs, unthrottled headless compositor, no GCM background spam),
+# falling back to full chrome if absent.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser
 RUN mkdir -p /opt/ratchet-browser \
     && PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser npx --yes playwright@1.58.2 install --with-deps chromium \
-    && CHROME_PATH="$(find /opt/ratchet-browser -type f -name chrome -perm -111 | sort | head -n 1)" \
-    && if [ -z "$CHROME_PATH" ]; then CHROME_PATH="$(find /opt/ratchet-browser -type f \( -name chrome-headless-shell -o -name headless_shell \) -perm -111 | sort | head -n 1)"; fi \
+    && CHROME_PATH="$(find /opt/ratchet-browser -type f \( -name chrome-headless-shell -o -name headless_shell \) -perm -111 | sort | head -n 1)" \
+    && if [ -z "$CHROME_PATH" ]; then CHROME_PATH="$(find /opt/ratchet-browser -type f -name chrome -perm -111 | sort | head -n 1)"; fi \
     && test -n "$CHROME_PATH" \
     && ln -sf "$CHROME_PATH" /usr/local/bin/ratchet-chromium \
     && chmod -R a+rX /opt/ratchet-browser \

@@ -63,6 +63,64 @@ func (k *trackingKeyring) TouchPod(string) {
 	k.mu.Unlock()
 }
 
+var expectedCDPWebGLAndQuietFlags = []string{
+	"--no-sandbox",
+	"--use-gl=angle",
+	"--use-angle=swiftshader",
+	"--enable-webgl",
+	"--ignore-gpu-blocklist",
+	"--enable-unsafe-swiftshader",
+	"--disable-dev-shm-usage",
+	"--dbus-stub",
+	"--no-first-run",
+	"--no-default-browser-check",
+	"--no-service-autorun",
+	"--password-store=basic",
+	"--use-mock-keychain",
+	"--disable-background-networking",
+	"--disable-background-timer-throttling",
+	"--disable-backgrounding-occluded-windows",
+	"--disable-renderer-backgrounding",
+	"--disable-breakpad",
+	"--disable-client-side-phishing-detection",
+	"--disable-component-extensions-with-background-pages",
+	"--disable-component-update",
+	"--disable-default-apps",
+	"--disable-extensions",
+	"--disable-field-trial-config",
+	"--disable-sync",
+	"--metrics-recording-only",
+	"--mute-audio",
+	"--hide-scrollbars",
+}
+
+func assertCDPFlagsIncludeSwiftShaderAndExcludeDisableGPU(t *testing.T, label, flags string) {
+	t.Helper()
+	tokens := make(map[string]bool)
+	for _, tok := range strings.Fields(flags) {
+		tokens[tok] = true
+		if tok == "--disable-gpu" || strings.HasPrefix(tok, "--disable-gpu=") {
+			t.Errorf("%s flags %q must not pass %q (disables WebGL/WebGL2)", label, flags, tok)
+		}
+	}
+	for _, wantFlag := range expectedCDPWebGLAndQuietFlags {
+		if !tokens[wantFlag] {
+			t.Errorf("%s flags %q missing %q", label, flags, wantFlag)
+		}
+	}
+}
+
+func TestEnsurePodCDPScriptSwiftShaderWebGLAndQuietFlags(t *testing.T) {
+	if strings.Contains(ensurePodCDPScript, "--disable-gpu") {
+		t.Fatal("ensurePodCDPScript must not pass --disable-gpu (disables WebGL/WebGL2 in headless Chromium)")
+	}
+	for _, wantFlag := range expectedCDPWebGLAndQuietFlags {
+		if !strings.Contains(ensurePodCDPScript, wantFlag) {
+			t.Errorf("ensurePodCDPScript missing required flag %q", wantFlag)
+		}
+	}
+}
+
 func TestSandboxDockerfileBundlesPlaywrightChromium(t *testing.T) {
 	df := EmbeddedSandboxDockerfile
 	if !strings.Contains(df, "PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser") {
@@ -73,6 +131,11 @@ func TestSandboxDockerfileBundlesPlaywrightChromium(t *testing.T) {
 	}
 	if !strings.Contains(df, "/usr/local/bin/ratchet-chromium") {
 		t.Fatal("sandbox Dockerfile missing /usr/local/bin/ratchet-chromium symlink")
+	}
+	hsIdx := strings.Index(df, "chrome-headless-shell")
+	chromeIdx := strings.Index(df, "-name chrome ")
+	if hsIdx < 0 || chromeIdx < 0 || hsIdx > chromeIdx {
+		t.Fatalf("sandbox Dockerfile should prefer chrome-headless-shell/headless_shell before full chrome (hsIdx=%d, chromeIdx=%d)", hsIdx, chromeIdx)
 	}
 	// Ensure Ubuntu 24.04's apt snap-stub package chromium-browser is never apt-installed.
 	for _, line := range strings.Split(df, "\n") {
@@ -256,7 +319,7 @@ func TestPodCDPScriptsLive(t *testing.T) {
 	}
 	// Symlink only essential POSIX utilities + python3 into emptyBinDir so host
 	// browsers on PATH do not mask the missing-browser check.
-	for _, tool := range []string{"sh", "cat", "wc", "grep", "find", "sort", "head", "tr", "rm", "mkdir", "chmod", "basename", "nohup", "sleep", "kill", "python3"} {
+	for _, tool := range []string{"sh", "cat", "wc", "grep", "find", "sort", "head", "tr", "rm", "mkdir", "chmod", "basename", "readlink", "nohup", "sleep", "kill", "python3"} {
 		if p, lerr := exec.LookPath(tool); lerr == nil {
 			_ = os.Symlink(p, filepath.Join(emptyBinDir, tool))
 		}
@@ -265,6 +328,8 @@ func TestPodCDPScriptsLive(t *testing.T) {
 	cmdMissing.Env = []string{
 		"PATH=" + emptyBinDir,
 		"CHROME_BIN=" + snapStub,
+		"PLAYWRIGHT_BROWSERS_PATH=" + filepath.Join(tmpDir, "missing-browsers"),
+		"RATCHET_CHROMIUM_BIN=" + filepath.Join(tmpDir, "missing-ratchet-chromium"),
 		"RATCHET_CDP_STATE_DIR=" + stateDir,
 	}
 	err = cmdMissing.Run()
@@ -273,12 +338,15 @@ func TestPodCDPScriptsLive(t *testing.T) {
 		t.Fatalf("missing browser / snap stub exit = %v, want exit code 127", err)
 	}
 
-	// 2. Write a fake headless Chromium in Python that records its CLI flags + HOME/XDG env and
+	// 2. Write a fake headless Chromium in Python that records its executable + CLI flags + HOME/XDG env and
 	// serves /json/version ONLY on the requested --remote-debugging-address/--remote-debugging-port.
+	binRecordFile := filepath.Join(tmpDir, "chrome-bin.txt")
 	envRecordFile := filepath.Join(tmpDir, "chrome-env.txt")
 	fakeChrome := filepath.Join(tmpDir, "chrome")
 	fakeChromeScript := "#!" + pyPath + "\n" + `import http.server, json, os, sys
 
+with open(` + strconv.Quote(binRecordFile) + `, "a") as f:
+    f.write(sys.argv[0] + "\n")
 with open(` + strconv.Quote(argsRecordFile) + `, "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\n")
 with open(` + strconv.Quote(envRecordFile) + `, "a") as f:
@@ -361,11 +429,9 @@ http.server.HTTPServer((addr, port), Handler).serve_forever()
 		t.Fatalf("expected fake Chrome to be launched once, got %d launches: %v", len(recordedLines), recordedLines)
 	}
 	flags := recordedLines[0]
+	assertCDPFlagsIncludeSwiftShaderAndExcludeDisableGPU(t, "chrome (--headless=new)", flags)
 	for _, wantFlag := range []string{
 		"--headless=new",
-		"--no-sandbox",
-		"--disable-gpu",
-		"--disable-dev-shm-usage",
 		"--remote-debugging-address=127.0.0.1",
 		"--remote-debugging-port=" + strconv.Itoa(port1),
 		"--user-data-dir=" + filepath.Join(stateDir, "ratchet-cdp-profile"),
@@ -391,11 +457,15 @@ http.server.HTTPServer((addr, port), Handler).serve_forever()
 	}
 
 	// 3. StopPodCDP kills the process and removes profile + home + pid/port files.
-	stopCmd := exec.Command(shPath, "-c", stopPodCDPScript)
-	stopCmd.Env = append(os.Environ(), "RATCHET_CDP_STATE_DIR="+stateDir)
-	if out, serr := stopCmd.CombinedOutput(); serr != nil {
-		t.Fatalf("stopPodCDPScript failed: %v (%s)", serr, string(out))
+	runStop := func() {
+		t.Helper()
+		stopCmd := exec.Command(shPath, "-c", stopPodCDPScript)
+		stopCmd.Env = append(os.Environ(), "RATCHET_CDP_STATE_DIR="+stateDir)
+		if out, serr := stopCmd.CombinedOutput(); serr != nil {
+			t.Fatalf("stopPodCDPScript failed: %v (%s)", serr, string(out))
+		}
 	}
+	runStop()
 	for _, name := range []string{"ratchet-cdp.pid", "ratchet-cdp.port", "ratchet-cdp-profile", "ratchet-cdp-home"} {
 		if _, serr := os.Stat(filepath.Join(stateDir, name)); !os.IsNotExist(serr) {
 			t.Errorf("%s still exists after stopPodCDPScript", name)
@@ -403,8 +473,10 @@ http.server.HTTPServer((addr, port), Handler).serve_forever()
 	}
 
 	// 4. Verify symlinked ratchet-chromium -> chrome-headless-shell resolves via
-	// readlink -f and passes --headless (not --headless=new), plus default ephemeral port (RATCHET_CDP_PORT=0).
+	// readlink -f and passes --headless (not --headless=new) + ANGLE/SwiftShader flags,
+	// plus default ephemeral port (RATCHET_CDP_PORT=0).
 	_ = os.Remove(argsRecordFile)
+	_ = os.Remove(binRecordFile)
 	fakeHeadlessShell := filepath.Join(tmpDir, "chrome-headless-shell")
 	if err := os.WriteFile(fakeHeadlessShell, []byte(fakeChromeScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -431,9 +503,98 @@ http.server.HTTPServer((addr, port), Handler).serve_forever()
 	if strings.Contains(symArgs, "--headless=new") || !strings.HasPrefix(symArgs, "--headless ") {
 		t.Fatalf("symlinked chrome-headless-shell flags = %q, want --headless (not --headless=new)", symArgs)
 	}
-	stopCmd2 := exec.Command(shPath, "-c", stopPodCDPScript)
-	stopCmd2.Env = append(os.Environ(), "RATCHET_CDP_STATE_DIR="+stateDir)
-	if out, serr := stopCmd2.CombinedOutput(); serr != nil {
-		t.Fatalf("second stopPodCDPScript failed: %v (%s)", serr, string(out))
+	assertCDPFlagsIncludeSwiftShaderAndExcludeDisableGPU(t, "chrome-headless-shell (--headless)", symArgs)
+	runStop()
+
+	// 5. Verify Playwright PLAYWRIGHT_BROWSERS_PATH binary discovery prefers
+	// chrome-headless-shell (even when a legacy ratchet-chromium symlink points
+	// into PLAYWRIGHT_BROWSERS_PATH/.../chrome) and falls back cleanly to full
+	// chrome (--headless=new) when chrome-headless-shell is absent.
+	browsersDir := filepath.Join(tmpDir, "pw-browsers")
+	pwChromeDir := filepath.Join(browsersDir, "chromium-1208", "chrome-linux64")
+	pwShellDir := filepath.Join(browsersDir, "chromium_headless_shell-1208", "chrome-headless-shell-linux64")
+	if err := os.MkdirAll(pwChromeDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
+	if err := os.MkdirAll(pwShellDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pwChromeBin := filepath.Join(pwChromeDir, "chrome")
+	pwShellBin := filepath.Join(pwShellDir, "chrome-headless-shell")
+	if err := os.WriteFile(pwChromeBin, []byte(fakeChromeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pwShellBin, []byte(fakeChromeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacySymlink := filepath.Join(tmpDir, "legacy-ratchet-chromium")
+	if err := os.Symlink(pwChromeBin, legacySymlink); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.Remove(argsRecordFile)
+	_ = os.Remove(binRecordFile)
+	cmdPW := exec.Command(shPath, "-c", ensurePodCDPScript)
+	cmdPW.Env = []string{
+		"PATH=" + emptyBinDir,
+		"PLAYWRIGHT_BROWSERS_PATH=" + browsersDir,
+		"RATCHET_CHROMIUM_BIN=" + legacySymlink,
+		"RATCHET_CDP_STATE_DIR=" + stateDir,
+		"RATCHET_CDP_PORT=0",
+	}
+	if outPW, pwErr := cmdPW.CombinedOutput(); pwErr != nil {
+		t.Fatalf("Playwright browsers discovery ensurePodCDPScript failed: %v (%s)", pwErr, string(outPW))
+	}
+	gotBinBytes, err := os.ReadFile(binRecordFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBin := strings.TrimSpace(string(gotBinBytes)); gotBin != pwShellBin {
+		t.Fatalf("launched binary = %q, want preferred %q", gotBin, pwShellBin)
+	}
+	gotPWArgs, err := os.ReadFile(argsRecordFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pwArgs := strings.TrimSpace(string(gotPWArgs))
+	if strings.Contains(pwArgs, "--headless=new") || !strings.HasPrefix(pwArgs, "--headless ") {
+		t.Fatalf("Playwright chrome-headless-shell flags = %q, want --headless", pwArgs)
+	}
+	assertCDPFlagsIncludeSwiftShaderAndExcludeDisableGPU(t, "Playwright chrome-headless-shell", pwArgs)
+	runStop()
+
+	// Remove chrome-headless-shell and verify fallback to full chrome (--headless=new).
+	if err := os.Remove(pwShellBin); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(argsRecordFile)
+	_ = os.Remove(binRecordFile)
+	cmdFallback := exec.Command(shPath, "-c", ensurePodCDPScript)
+	cmdFallback.Env = []string{
+		"PATH=" + emptyBinDir,
+		"PLAYWRIGHT_BROWSERS_PATH=" + browsersDir,
+		"RATCHET_CHROMIUM_BIN=" + filepath.Join(tmpDir, "missing-ratchet-chromium"),
+		"RATCHET_CDP_STATE_DIR=" + stateDir,
+		"RATCHET_CDP_PORT=0",
+	}
+	if outFB, fbErr := cmdFallback.CombinedOutput(); fbErr != nil {
+		t.Fatalf("Playwright chrome fallback ensurePodCDPScript failed: %v (%s)", fbErr, string(outFB))
+	}
+	gotFBBinBytes, err := os.ReadFile(binRecordFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBin := strings.TrimSpace(string(gotFBBinBytes)); gotBin != pwChromeBin {
+		t.Fatalf("fallback binary = %q, want %q", gotBin, pwChromeBin)
+	}
+	gotFBArgs, err := os.ReadFile(argsRecordFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fbArgs := strings.TrimSpace(string(gotFBArgs))
+	if !strings.HasPrefix(fbArgs, "--headless=new ") {
+		t.Fatalf("Playwright chrome fallback flags = %q, want --headless=new", fbArgs)
+	}
+	assertCDPFlagsIncludeSwiftShaderAndExcludeDisableGPU(t, "Playwright chrome fallback", fbArgs)
+	runStop()
 }
