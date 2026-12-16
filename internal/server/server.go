@@ -84,6 +84,11 @@ type Server struct {
 	deps Deps
 	mux  *http.ServeMux
 
+	// Which container of each Pod has had the owner's pronunciation guide
+	// written into it (see pod_pronunciations.go).
+	podPronMu     sync.Mutex
+	podPronSynced map[string]string
+
 	ttsSummaryMu    sync.Mutex
 	ttsSummaries    map[string]string
 	ttsSummaryOrder []string

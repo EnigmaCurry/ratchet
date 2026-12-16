@@ -2,13 +2,12 @@
 // them so that it says them right ("doctl" -> "Doe cuttle"). Only the text
 // sent to the speech server changes; captions keep the written word.
 //
-// This is Ratchet's own rule format and matching (internal/tts/pronounce.go),
-// but the list is the tool's own file: it speaks to the speech server
-// directly and cannot read a Ratchet account's settings.
+// This is Ratchet's own rule format and matching (internal/tts/pronounce.go).
+// The tool speaks to the speech server directly, so it applies the rules itself.
 
 import { readFile, rename, writeFile } from "node:fs/promises";
 
-// Ratchet's built-in guide. A rules file replaces it, as a customised guide does there.
+// Ratchet's built-in guide, used when there is no Ratchet account to ask.
 export const DEFAULT_RULES = [
   { term: "doctl", spoken: "Doe cuttle" },
   { term: "d.rymcg.tech", spoken: "D dot rye mik Jee dot tech" },
@@ -73,22 +72,41 @@ export function applyRules(text, rules) {
   return out;
 }
 
-// The rules file: a JSON array of { "term", "spoken" }, the shape Ratchet's
-// GET /api/account/tts-pronunciations returns in "rules". No file: the defaults.
-export async function loadRules(path) {
+// Inside a Ratchet Pod, Ratchet keeps the Pod owner's pronunciation guide in
+// this file (internal/server/pod_pronunciations.go) and rewrites it whenever
+// the guide is saved in the account settings.
+export const ACCOUNT_RULES_PATH = "/workspace/.ratchet/tts-pronunciations.json";
+
+// A rules file: a JSON array of { "term", "spoken" }, or an object holding one
+// as "rules". Missing: null.
+async function readRules(path) {
   let raw;
   try {
     raw = await readFile(path, "utf8");
   } catch (err) {
-    if (err.code === "ENOENT") return { rules: DEFAULT_RULES.map((r) => ({ ...r })), custom: false };
+    if (err.code === "ENOENT") return null;
     throw new Error(`cannot read ${path}: ${err.message}`);
   }
   try {
     const data = JSON.parse(raw);
-    return { rules: normalizeRules(Array.isArray(data) ? data : data.rules), custom: true };
+    return normalizeRules(Array.isArray(data) ? data : data.rules);
   } catch (err) {
     throw new Error(`${path} is not valid JSON: ${err.message}`);
   }
+}
+
+// The rules in force. The base is the Ratchet account's guide when this runs
+// in a Pod, otherwise Ratchet's built-in rules; the tool's own file (path) adds
+// to it, and wins where both name a word.
+//   account: the account's rules, or null outside a Pod
+//   own:     the tool's own rules
+//   rules:   both together
+export async function loadRules(path, accountPath = ACCOUNT_RULES_PATH) {
+  // A half-written account file is ignored for this pass rather than fatal.
+  const account = await readRules(accountPath).catch(() => null);
+  const own = (await readRules(path)) || [];
+  const base = account || DEFAULT_RULES;
+  return { rules: normalizeRules([...base, ...own]), own, account };
 }
 
 export async function saveRules(path, rules) {

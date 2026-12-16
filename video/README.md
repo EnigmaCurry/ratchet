@@ -164,21 +164,21 @@ When the voice says a word wrongly, a pronunciation rule spells it the way it
 sounds: `doctl` is sent to the voice as `Doe cuttle`. Only the text sent to the
 speech server changes; captions keep the written word.
 
-- In the studio, **Pronunciations** edits the rules. Saving re-makes the clips
-  that contain a changed word. Those are new clips: a lock on the old reading
-  does not carry over. A clip that a rule changed shows what was sent.
-- The rules are kept in `video/pronunciations.json` (ignored by git), a JSON
-  list of `{"term": "...", "spoken": "..."}`. `render` uses it too, and the
-  studio notices when the file is edited by hand.
-- `@say WORD = how to say it` in a script adds a rule for that script alone.
+Rules come from three places; a later one wins where two name the same word:
 
+1. **Your Ratchet account.** In a Ratchet Pod, Ratchet keeps the Pod owner's
+   pronunciation guide (Settings) in `/workspace/.ratchet/tts-pronunciations.json`
+   and rewrites it whenever the guide is saved. The tool reads it, and a running
+   studio re-makes the affected clips within a couple of seconds. Outside a
+   Pod, Ratchet's two built-in rules stand in for it.
+2. **The tool's own file**, `video/pronunciations.json` (ignored by git): a JSON
+   list of `{"term": "...", "spoken": "..."}`. The studio's **Pronunciations**
+   button edits it and shows the account's rules beside it.
+3. **`@say WORD = how to say it`** in a script, for that script alone.
+
+A clip whose spoken text changes is a new clip: a lock on the old reading does
+not carry over. A clip that a rule changed shows what was sent to the voice.
 Matching is Ratchet's: whole words only, case ignored, the longest term first.
-With no rules file, Ratchet's two built-in rules apply.
-
-These are **not** the pronunciations in your Ratchet account settings. This
-tool speaks to the speech server directly and cannot read a Ratchet account.
-The file has the shape of the `rules` list that Ratchet's
-`GET /api/account/tts-pronunciations` returns, so a list can be copied across.
 
 ## Conversations written by language models
 

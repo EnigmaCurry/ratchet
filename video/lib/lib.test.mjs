@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { estimateWords, matchWords } from "./align.mjs";
 import { cleanTurn } from "./converse.mjs";
-import { applyRules, normalizeRules } from "./pronounce.mjs";
+import { applyRules, loadRules, normalizeRules } from "./pronounce.mjs";
 import { ScriptError, parseScript } from "./script.mjs";
 import { Takes } from "./takes.mjs";
 
@@ -106,4 +106,18 @@ test("pronunciation rules: whole words, longest first, pauses untouched, no resc
   assert.equal(rules[0].spoken, "doe cuttle");
   assert.equal(applyRules("Run Doctl, <p:500> not mydoctl, on d.rymcg.tech.", rules), "Run doe cuttle, <p:500> not mydoctl, on D dot rye mik.");
   assert.deepEqual(parseScript("@say Qwen = Chwen\nMAN: Hi Qwen.").say, [{ term: "Qwen", spoken: "Chwen" }]);
+});
+
+test("pronunciation rules: the Ratchet account's guide is the base, the tool's own file wins", async () => {
+  const { mkdtemp, writeFile } = await import("node:fs/promises");
+  const dir = await mkdtemp((await import("node:path")).join((await import("node:os")).tmpdir(), "say-"));
+  const none = await loadRules(dir + "/own.json", dir + "/account.json");
+  assert.equal(none.account, null);
+  assert.equal(none.rules[0].term, "doctl");
+  await writeFile(dir + "/account.json", JSON.stringify({ rules: [{ term: "Qwen", spoken: "Chwen" }, { term: "nix", spoken: "nicks" }], is_custom: true }));
+  await writeFile(dir + "/own.json", JSON.stringify([{ term: "qwen", spoken: "Kwen" }]));
+  const both = await loadRules(dir + "/own.json", dir + "/account.json");
+  assert.deepEqual(both.rules, [{ term: "Qwen", spoken: "Kwen" }, { term: "nix", spoken: "nicks" }]);
+  assert.equal(both.own.length, 1);
+  assert.equal(both.account.length, 2);
 });

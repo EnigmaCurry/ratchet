@@ -265,6 +265,9 @@ $("say-open").onclick = () => {
   $("say-rows").innerHTML = "<label>Written</label><label>Said as</label><span></span>";
   for (const r of state?.pronunciations || []) sayRow(r.term, r.spoken);
   if (!state?.pronunciations?.length) sayRow();
+  const account = state?.accountPronunciations;
+  $("say-account").hidden = !account;
+  $("say-account-list").textContent = (account || []).map((r) => `${r.term} → ${r.spoken}`).join("\n") || "(none)";
   $("say").showModal();
 };
 $("say-add").onclick = () => sayRow().focus();

@@ -13,7 +13,7 @@ import { createServer } from "node:http";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Aligner } from "./align.mjs";
-import { loadRules, saveRules } from "./pronounce.mjs";
+import { ACCOUNT_RULES_PATH, loadRules, saveRules } from "./pronounce.mjs";
 import { render, serveStage } from "./render.mjs";
 import { parseScript } from "./script.mjs";
 import { Takes } from "./takes.mjs";
@@ -35,7 +35,7 @@ export async function startStudio({ scriptPath, env, cacheDir, rulesPath, port, 
     timeline: null,
     pcm: null,
     scriptSeed: 1,
-    rules: { rules: [], custom: false }, // the pronunciation file, as last read
+    rules: { rules: [], own: [], account: null }, // the pronunciation rules, as last read
     stamp: "", // the script's and that file's modification times at the last build
     building: { line: 0, of: 0 },
     error: "", // the last build's failure, e.g. a mistake in the script
@@ -48,7 +48,7 @@ export async function startStudio({ scriptPath, env, cacheDir, rulesPath, port, 
   let queue = Promise.resolve();
   const enqueue = (job) => (queue = queue.then(job).catch((err) => (st.error = err.message)));
 
-  const mtimes = async () => (await Promise.all([scriptPath, rulesPath].map((p) => stat(p).then((i) => i.mtimeMs, () => 0)))).join(":");
+  const mtimes = async () => (await Promise.all([scriptPath, rulesPath, ACCOUNT_RULES_PATH].map((p) => stat(p).then((i) => i.mtimeMs, () => 0)))).join(":");
 
   async function rebuild() {
     st.stamp = await mtimes();
@@ -124,7 +124,7 @@ export async function startStudio({ scriptPath, env, cacheDir, rulesPath, port, 
         await rebuild();
       });
     },
-    // Replace the pronunciation rules. Clips whose spoken text changes are new
+    // Replace the tool's own pronunciation rules. Clips whose spoken text changes are new
     // clips: they are synthesised afresh, and any lock on the old reading goes.
     pronunciations({ rules }) {
       if (!Array.isArray(rules)) throw new Error("rules must be a list");
@@ -163,7 +163,8 @@ export async function startStudio({ scriptPath, env, cacheDir, rulesPath, port, 
       working: st.busy.size,
       error: st.error,
       aligned: !!aligner.url,
-      pronunciations: st.rules.rules,
+      pronunciations: st.rules.own, // editable here
+      accountPronunciations: st.rules.account, // from the Ratchet account; null outside a Pod
       cast: (tl?.cast || []).map((c) => ({ id: c.id, name: c.name, color: c.color })),
       clips: (tl?.clips || []).map((c) => ({
         key: c.key, line: c.line, speaker: c.speaker, tone: c.tone, words: c.words, spoken: c.respelled ? c.text : "", start: c.start, end: c.end,
