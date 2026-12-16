@@ -2,6 +2,7 @@
 // one audio track, when each word is spoken, which shot is on screen, and the
 // loudness figures that move each avatar's mouth.
 
+import { applyRules, normalizeRules } from "./pronounce.mjs";
 import { CARAMEL_PAUSES, SAMPLE_RATE, isCaramel } from "./tts.mjs";
 
 const sec = (samples) => samples / SAMPLE_RATE;
@@ -139,8 +140,10 @@ function analyse(pcm, frames, fps) {
 }
 
 // takes: a Takes (lib/takes.mjs) choosing each clip's seed, or nothing for the defaults.
-export async function buildTimeline(script, { speech, aligner, fps, takes, onProgress }) {
+// rules: pronunciation rules (lib/pronounce.mjs); the script's own @say lines come first.
+export async function buildTimeline(script, { speech, aligner, fps, takes, rules = [], onProgress }) {
   const scriptSeed = script.settings.seed ?? 1;
+  const say = normalizeRules([...rules, ...(script.say || [])]); // a later rule for the same word wins
   takes?.begin();
   const clipList = []; // what the studio shows: one entry per speech request
   const gap = Math.round(((script.settings.gap ?? 300) / 1000) * SAMPLE_RATE);
@@ -175,13 +178,15 @@ export async function buildTimeline(script, { speech, aligner, fps, takes, onPro
         cursor += Math.round((g.silence / 1000) * SAMPLE_RATE);
         continue;
       }
-      const text = g.parts.join(" ");
+      // What is sent to the speech server; captions keep the written words.
+      const written = g.parts.join(" ");
+      const text = applyRules(written, say);
       const key = takes ? takes.key(voice, g.tone, text) : null;
       const take = takes ? takes.get(key, scriptSeed) : { seed: script.settings.seed ?? null, locked: false, takes: [] };
       const pcm = await speech.synth(text, voice, g.tone, take.seed);
       const timed = await aligner.align(g.words, pcm);
       const at = sec(cursor);
-      clipList.push({ key, line: n, speaker: line.speaker, voice, tone: g.tone, text, words: g.words.join(" "), start: at, end: at + sec(pcm.length), ...take });
+      clipList.push({ key, line: n, speaker: line.speaker, voice, tone: g.tone, text, words: g.words.join(" "), respelled: text !== written, start: at, end: at + sec(pcm.length), ...take });
       for (const m of g.marks) pending.push({ mark: m, t: at + timed[m.word].start });
       for (const w of timed) words.push({ text: w.text, start: at + w.start, end: at + w.end });
       clips.push({ at: cursor, pcm });

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { estimateWords, matchWords } from "./align.mjs";
 import { cleanTurn } from "./converse.mjs";
+import { applyRules, normalizeRules } from "./pronounce.mjs";
 import { ScriptError, parseScript } from "./script.mjs";
 import { Takes } from "./takes.mjs";
 
@@ -90,4 +91,19 @@ test("takes: default seeds are stable, re-rolls are remembered, repeats get thei
   t.set(a, 7, { seed: 123 });
   t.set(a, 7, { locked: true });
   assert.deepEqual(t.get(a, 7), { seed: 123, locked: true, takes: [first.seed, 123] });
+});
+
+test("pronunciation rules: whole words, longest first, pauses untouched, no rescans", () => {
+  const rules = normalizeRules([
+    { term: "doctl", spoken: "Doe cuttle" },
+    { term: "d.rymcg.tech", spoken: "D dot rye mik" },
+    { term: "p", spoken: "pee" },
+    { term: "Doe", spoken: "WRONG" },
+    { term: "DOCTL", spoken: "doe cuttle" },
+    { term: " ", spoken: "x" },
+  ]);
+  assert.equal(rules.length, 4);
+  assert.equal(rules[0].spoken, "doe cuttle");
+  assert.equal(applyRules("Run Doctl, <p:500> not mydoctl, on d.rymcg.tech.", rules), "Run doe cuttle, <p:500> not mydoctl, on D dot rye mik.");
+  assert.deepEqual(parseScript("@say Qwen = Chwen\nMAN: Hi Qwen.").say, [{ term: "Qwen", spoken: "Chwen" }]);
 });

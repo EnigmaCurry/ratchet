@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Aligner } from "./lib/align.mjs";
 import { converse } from "./lib/converse.mjs";
+import { loadRules } from "./lib/pronounce.mjs";
 import { render } from "./lib/render.mjs";
 import { ScriptError, parseScript } from "./lib/script.mjs";
 import { startStudio } from "./lib/studio.mjs";
@@ -145,11 +146,13 @@ async function main() {
 
     const env = loadEnv();
     const cacheDir = join(here, ".cache");
+    const rulesPath = join(here, "pronunciations.json");
     if (cmd === "studio") {
       const { url } = await startStudio({
         scriptPath: file,
         env,
         cacheDir,
+        rulesPath,
         port: num("port", { whole: true }),
         fps: num("fps", { min: 1, whole: true }),
         align: !opt["no-align"],
@@ -171,6 +174,7 @@ async function main() {
       aligner,
       fps,
       takes,
+      rules: (await loadRules(rulesPath)).rules,
       onProgress: (n, of) => process.stderr.write(`\rspeech: line ${n} of ${of}   `),
     });
     process.stderr.write("\n");

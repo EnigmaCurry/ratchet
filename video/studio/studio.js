@@ -179,6 +179,7 @@ function draw() {
         `<article class="clip${c.locked ? " locked" : ""}${c.busy ? " busy" : ""}${c.key === selected ? " sel" : ""}" data-key="${c.key}" tabindex="0" style="--c:${esc(color(c.speaker))}">` +
         `<div class="clip-head"><span class="who">${esc(name(c.speaker))}</span><span class="meta">${i + 1} · ${fmt(c.start)} · ${(c.end - c.start).toFixed(1)} s · ${esc(c.tone)}</span><span class="state">${label}</span></div>` +
         `<p class="words">${esc(c.words)}</p>` +
+        (c.spoken ? `<p class="spoken">Sent to the voice as: ${esc(c.spoken.replace(/<p:\d+>/g, "…"))}</p>` : "") +
         (c.error ? `<p class="err">Re-roll failed: ${esc(c.error)}</p>` : "") +
         `<div class="row">` +
         `<button data-do="play" ${c.busy ? "disabled" : ""}>▶ Play</button>` +
@@ -250,6 +251,30 @@ $("strip").onclick = (e) => {
 $("roll-all").onclick = () => post("rollUnlocked");
 $("lock-all").onclick = () => post("lockAll", { locked: !(state.clips.length && state.clips.every((c) => c.locked)) });
 $("reload").onclick = () => post("reload");
+
+// Pronunciations: a small editor over the server's rules file.
+function sayRow(term = "", spoken = "") {
+  const mk = (value, label) => Object.assign(document.createElement("input"), { value, placeholder: label, ariaLabel: label, spellcheck: false });
+  const del = Object.assign(document.createElement("button"), { type: "button", textContent: "✕", title: "Remove" });
+  const cells = [mk(term, "Written"), mk(spoken, "Said as"), del];
+  del.onclick = () => cells.forEach((el) => el.remove());
+  $("say-rows").append(...cells);
+  return cells[0];
+}
+$("say-open").onclick = () => {
+  $("say-rows").innerHTML = "<label>Written</label><label>Said as</label><span></span>";
+  for (const r of state?.pronunciations || []) sayRow(r.term, r.spoken);
+  if (!state?.pronunciations?.length) sayRow();
+  $("say").showModal();
+};
+$("say-add").onclick = () => sayRow().focus();
+$("say-cancel").onclick = () => $("say").close();
+$("say-form").onsubmit = () => {
+  const inputs = [...$("say-rows").querySelectorAll("input")];
+  const rules = [];
+  for (let i = 0; i < inputs.length; i += 2) rules.push({ term: inputs[i].value, spoken: inputs[i + 1].value });
+  post("pronunciations", { rules });
+};
 $("render").onclick = () => post("render");
 
 document.addEventListener("keydown", (e) => {

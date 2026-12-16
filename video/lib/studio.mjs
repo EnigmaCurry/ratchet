@@ -13,6 +13,7 @@ import { createServer } from "node:http";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Aligner } from "./align.mjs";
+import { loadRules, saveRules } from "./pronounce.mjs";
 import { render, serveStage } from "./render.mjs";
 import { parseScript } from "./script.mjs";
 import { Takes } from "./takes.mjs";
@@ -22,7 +23,7 @@ import { SAMPLE_RATE, Speech, wavBytes } from "./tts.mjs";
 const here = dirname(fileURLToPath(import.meta.url));
 const STUDIO_ROOT = resolve(here, "../studio");
 
-export async function startStudio({ scriptPath, env, cacheDir, port, fps, align, out, renderOpts }) {
+export async function startStudio({ scriptPath, env, cacheDir, rulesPath, port, fps, align, out, renderOpts }) {
   scriptPath = resolve(scriptPath);
   out = resolve(out || join(here, "../out", basename(scriptPath, extname(scriptPath)) + ".mp4"));
   const speech = new Speech({ env, cacheDir });
@@ -34,6 +35,8 @@ export async function startStudio({ scriptPath, env, cacheDir, port, fps, align,
     timeline: null,
     pcm: null,
     scriptSeed: 1,
+    rules: { rules: [], custom: false }, // the pronunciation file, as last read
+    stamp: "", // the script's and that file's modification times at the last build
     building: { line: 0, of: 0 },
     error: "", // the last build's failure, e.g. a mistake in the script
     busy: new Map(), // clip key -> "rolling"
@@ -45,14 +48,19 @@ export async function startStudio({ scriptPath, env, cacheDir, port, fps, align,
   let queue = Promise.resolve();
   const enqueue = (job) => (queue = queue.then(job).catch((err) => (st.error = err.message)));
 
+  const mtimes = async () => (await Promise.all([scriptPath, rulesPath].map((p) => stat(p).then((i) => i.mtimeMs, () => 0)))).join(":");
+
   async function rebuild() {
+    st.stamp = await mtimes();
     const script = parseScript(await readFile(scriptPath, "utf8"));
+    st.rules = await loadRules(rulesPath);
     st.scriptSeed = script.settings.seed ?? 1;
     st.building = { line: 0, of: script.lines.length };
     const built = await buildTimeline(script, {
       speech,
       aligner,
       takes,
+      rules: st.rules.rules,
       fps: fps ?? script.settings.fps ?? 30,
       onProgress: (line, of) => (st.building = { line, of }),
     });
@@ -116,6 +124,15 @@ export async function startStudio({ scriptPath, env, cacheDir, port, fps, align,
         await rebuild();
       });
     },
+    // Replace the pronunciation rules. Clips whose spoken text changes are new
+    // clips: they are synthesised afresh, and any lock on the old reading goes.
+    pronunciations({ rules }) {
+      if (!Array.isArray(rules)) throw new Error("rules must be a list");
+      enqueue(async () => {
+        await saveRules(rulesPath, rules);
+        await rebuild();
+      });
+    },
     // Read the script file again, after it was edited.
     reload() {
       enqueue(rebuild);
@@ -146,9 +163,10 @@ export async function startStudio({ scriptPath, env, cacheDir, port, fps, align,
       working: st.busy.size,
       error: st.error,
       aligned: !!aligner.url,
+      pronunciations: st.rules.rules,
       cast: (tl?.cast || []).map((c) => ({ id: c.id, name: c.name, color: c.color })),
       clips: (tl?.clips || []).map((c) => ({
-        key: c.key, line: c.line, speaker: c.speaker, tone: c.tone, words: c.words, start: c.start, end: c.end,
+        key: c.key, line: c.line, speaker: c.speaker, tone: c.tone, words: c.words, spoken: c.respelled ? c.text : "", start: c.start, end: c.end,
         seed: c.seed, takes: c.takes, locked: c.locked, busy: st.busy.get(c.key) || "", error: st.clipErrors.get(c.key) || "",
       })),
       render: { ...st.render, out, stale: st.render.state === "done" && st.render.version !== st.version },
@@ -228,6 +246,10 @@ export async function startStudio({ scriptPath, env, cacheDir, port, fps, align,
     server.once("error", (err) => bad(new Error(err.code === "EADDRINUSE" ? `port ${port} is in use; choose another with --port` : err.message)));
     server.listen(port, "127.0.0.1", ok);
   });
+  // Pick up edits to the script or the pronunciation file made outside the page.
+  setInterval(async () => {
+    if (st.stamp && !st.building.of && (await mtimes()) !== st.stamp) enqueue(async () => ((await mtimes()) !== st.stamp ? rebuild() : null));
+  }, 2000).unref();
   enqueue(rebuild); // the first pass: every clip is synthesised (or read from the cache)
   return { server, url: `http://127.0.0.1:${server.address().port}/`, sampleRate: SAMPLE_RATE };
 }

@@ -5,6 +5,7 @@
 //   @set fps=30 gap=300 seed=7
 //   @cast CLAUDE head=ratchet voice=caramel-2-male name=Claude color=#ffc533
 //   @cast QWEN head=crt voice=caramel-2-female config={"theme":"green"}
+//   @say doctl = Doe cuttle
 //
 //   CLAUDE (happy): Hello Qwen. [pause 300] [thinking] Where do you run?
 //   QWEN: On a disk. [cut CLAUDE] He looks surprised. [shot split] Now both.
@@ -63,7 +64,7 @@ function parsePairs(text, num) {
 
 // allowEmpty: accept a setup file, which has a cast but nothing said yet.
 export function parseScript(source, { allowEmpty = false } = {}) {
-  const script = { title: "", topic: "", settings: {}, cast: {}, lines: [] };
+  const script = { title: "", topic: "", settings: {}, cast: {}, say: [], lines: [] };
   const castOrder = [];
   const raw = []; // { num, speaker, tone, body }
 
@@ -77,6 +78,11 @@ export function parseScript(source, { allowEmpty = false } = {}) {
         script.title = rest;
       } else if (word === "topic") {
         script.topic = rest;
+      } else if (word === "say") {
+        // @say doctl = Doe cuttle   (a pronunciation for this script only)
+        const m = /^(.+?)\s+=\s+(.+)$/.exec(rest);
+        if (!m) throw new ScriptError(`line ${num}: expected '@say WORD = how to say it'`);
+        script.say.push({ term: m[1].trim(), spoken: m[2].trim() });
       } else if (word === "set") {
         for (const [k, v] of Object.entries(parsePairs(rest, num))) {
           if (!SETTINGS[k]) throw new ScriptError(`line ${num}: unknown setting '${k}' (use ${Object.keys(SETTINGS).join(", ")})`);
@@ -101,7 +107,7 @@ export function parseScript(source, { allowEmpty = false } = {}) {
         if (!script.cast[id]) castOrder.push(id);
         script.cast[id] = { ...BUILTIN[id], ...p };
       } else {
-        throw new ScriptError(`line ${num}: unknown directive '@${word}' (use @title, @topic, @set, @cast)`);
+        throw new ScriptError(`line ${num}: unknown directive '@${word}' (use @title, @topic, @set, @cast, @say)`);
       }
       continue;
     }

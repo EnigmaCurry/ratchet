@@ -74,6 +74,7 @@ CLAUDE: Now we are both on screen.
 | `[tone]` | Switches tone from that point to the end of the line |
 | `[pause N]` | N milliseconds of silence |
 | `[cut NAME]` | From the next word, show that character alone (a reaction shot) |
+| `@say WORD = how to say it` | A pronunciation for this script only (see Pronunciations) |
 | `[shot split]`, `[shot solo]` | Two characters on screen with the captions between them, or one at a time |
 
 Cast options:
@@ -127,8 +128,10 @@ It makes a first pass of all the speech, then shows:
 - **Final render** renders the MP4 in the background (to `video/out/`, or the
   `-o` file) with a progress bar, and then links to it. `--width`, `--crf`,
   `--fps` and `--gpu` apply to it.
-- **Reload script** reads the script file again after you edit it. Clips whose
-  words did not change keep their takes and locks.
+- **Pronunciations** edits how words are spelled for the voice (see below).
+- **Reload script** reads the script file again after you edit it; the studio
+  also notices by itself within a couple of seconds. Clips whose words did not
+  change keep their takes and locks.
 
 Keys: `↑` `↓` choose a clip, `Space` plays or stops it, `L` locks, `R` re-rolls,
 `P` previews the whole video.
@@ -154,6 +157,28 @@ open **🌐 Preview**, and enter the port. The Pod needs:
   rebuilt (`just sandbox-image`, or `just install`) and its container
   restarted;
 - network access to the speech server, and its address and key in `video/.env`.
+
+## Pronunciations
+
+When the voice says a word wrongly, a pronunciation rule spells it the way it
+sounds: `doctl` is sent to the voice as `Doe cuttle`. Only the text sent to the
+speech server changes; captions keep the written word.
+
+- In the studio, **Pronunciations** edits the rules. Saving re-makes the clips
+  that contain a changed word. Those are new clips: a lock on the old reading
+  does not carry over. A clip that a rule changed shows what was sent.
+- The rules are kept in `video/pronunciations.json` (ignored by git), a JSON
+  list of `{"term": "...", "spoken": "..."}`. `render` uses it too, and the
+  studio notices when the file is edited by hand.
+- `@say WORD = how to say it` in a script adds a rule for that script alone.
+
+Matching is Ratchet's: whole words only, case ignored, the longest term first.
+With no rules file, Ratchet's two built-in rules apply.
+
+These are **not** the pronunciations in your Ratchet account settings. This
+tool speaks to the speech server directly and cannot read a Ratchet account.
+The file has the shape of the `rules` list that Ratchet's
+`GET /api/account/tts-pronunciations` returns, so a list can be copied across.
 
 ## Conversations written by language models
 
@@ -276,6 +301,7 @@ The same script, seed and takes give the same video.
 | `lib/timeline.mjs` | Audio track, captions, shots and mouth data |
 | `lib/render.mjs` | Chromium driver and ffmpeg |
 | `lib/takes.mjs` | Which reading of each clip is used |
+| `lib/pronounce.mjs` | Pronunciation rules |
 | `lib/studio.mjs`, `studio/` | The studio server and its page |
 | `lib/tunnel.mjs` | `ssh://` addresses |
 | `stage/` | The page that is filmed |

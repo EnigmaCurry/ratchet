@@ -25,3 +25,6 @@ video/out/
 
 # Per-script takes written by the studio are kept with the script; examples ship without them
 video/examples/*.takes.json
+
+# Pronunciation rules edited in the studio (personal to a checkout)
+video/pronunciations.json
