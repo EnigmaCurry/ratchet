@@ -106,3 +106,21 @@ export function wavBytes(pcm) {
   head.writeUInt32LE(size, 40);
   return Buffer.concat([head, Buffer.from(pcm.buffer, pcm.byteOffset, size)]);
 }
+
+// How loud the speech in a take is, in dB below full scale: the level of its
+// loudest third, in 50 ms slices, so that pauses do not count. The Caramel
+// voices sometimes drop to a whisper for a whole take; those read 5 dB or
+// more under a normal one.
+export function speechLevel(pcm) {
+  const size = SAMPLE_RATE / 20;
+  const slices = [];
+  for (let i = 0; i + size <= pcm.length; i += size) {
+    let sum = 0;
+    for (let j = i; j < i + size; j++) sum += (pcm[j] / 32768) ** 2;
+    slices.push(Math.sqrt(sum / size));
+  }
+  if (!slices.length) return -100;
+  slices.sort((a, b) => b - a);
+  const top = slices.slice(0, Math.max(1, Math.floor(slices.length / 3)));
+  return Math.round(200 * Math.log10(top.reduce((a, b) => a + b, 0) / top.length || 1e-5)) / 10;
+}

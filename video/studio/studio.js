@@ -177,7 +177,7 @@ function draw() {
       const label = c.busy ? "Re-rolling…" : c.locked ? "✓ Locked" : "Not locked";
       return (
         `<article class="clip${c.locked ? " locked" : ""}${c.busy ? " busy" : ""}${c.key === selected ? " sel" : ""}" data-key="${c.key}" tabindex="0" style="--c:${esc(color(c.speaker))}">` +
-        `<div class="clip-head"><span class="who">${esc(name(c.speaker))}</span><span class="meta">${i + 1} · ${fmt(c.start)} · ${(c.end - c.start).toFixed(1)} s · ${esc(c.tone)}</span><span class="state">${label}</span></div>` +
+        `<div class="clip-head"><span class="who">${esc(name(c.speaker))}</span><span class="meta">${i + 1} · ${fmt(c.start)} · ${(c.end - c.start).toFixed(1)} s · ${esc(c.tone)} · <span class="${c.quiet ? "quiet" : ""}" title="How loud the speech in this take is${c.quiet ? ": probably a whisper" : ""}">${c.level.toFixed(0)} dB${c.quiet ? " quiet" : ""}</span></span><span class="state">${label}</span></div>` +
         `<p class="words">${esc(c.words)}</p>` +
         (c.spoken ? `<p class="spoken">Sent to the voice as: ${esc(c.spoken.replace(/<p:\d+>/g, "…"))}</p>` : "") +
         (c.error ? `<p class="err">Re-roll failed: ${esc(c.error)}</p>` : "") +
@@ -185,6 +185,7 @@ function draw() {
         `<button data-do="play" ${c.busy ? "disabled" : ""}>▶ Play</button>` +
         `<button data-do="lock" class="lock${c.locked ? " on" : ""}" ${c.busy ? "disabled" : ""}>${c.locked ? "Unlock" : "✓ Lock (good)"}</button>` +
         `<button data-do="roll" ${c.busy || c.locked ? "disabled" : ""} title="${c.locked ? "Unlock to re-roll" : "Ask for a new reading"}">↻ Re-roll (bad)</button>` +
+        `<button data-do="edit" ${c.busy ? "disabled" : ""} title="Change the words or the style">✎ Edit</button>` +
         `<span class="takes"><button data-do="prev" ${c.busy || c.locked || n <= 1 ? "disabled" : ""} aria-label="Earlier take">‹</button>` +
         `take ${n} of ${c.takes.length}` +
         `<button data-do="next" ${c.busy || c.locked || n >= c.takes.length ? "disabled" : ""} aria-label="Later take">›</button></span>` +
@@ -218,6 +219,7 @@ function act(key, what) {
   select(key);
   if (what === "play") toggleClip(key);
   else if (what === "lock") post("lock", { key, locked: !c.locked });
+  else if (what === "edit" && !c.busy) openEdit(c);
   else if (what === "roll" && !c.locked && !c.busy) {
     autoPlay = key;
     audio.pause();
@@ -251,6 +253,29 @@ $("strip").onclick = (e) => {
 $("roll-all").onclick = () => post("rollUnlocked");
 $("lock-all").onclick = () => post("lockAll", { locked: !(state.clips.length && state.clips.every((c) => c.locked)) });
 $("reload").onclick = () => post("reload");
+
+// Edit a clip: its words (with any [pause N], [cut NAME], [shot ...] tags) and its style.
+let editing = "";
+function openEdit(c) {
+  editing = c.key;
+  audio.pause();
+  $("edit-who").textContent = name(c.speaker);
+  $("edit-text").value = c.source;
+  $("edit-tone").innerHTML = state.tones.map((t) => `<option${t === c.tone ? " selected" : ""}>${esc(t)}</option>`).join("");
+  $("edit").showModal();
+  $("edit-text").focus();
+}
+$("edit-cancel").onclick = () => $("edit").close();
+$("edit-text").onkeydown = (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    $("edit-form").requestSubmit();
+  }
+};
+$("edit-form").onsubmit = () => {
+  autoPlay = ""; // the edited clip has a new key; do not replay the old one
+  post("edit", { key: editing, text: $("edit-text").value, tone: $("edit-tone").value });
+};
 
 // Pronunciations: a small editor over the server's rules file.
 function sayRow(term = "", spoken = "") {
@@ -290,6 +315,7 @@ document.addEventListener("keydown", (e) => {
     audio.paused ? playClip(state.clips[i].key) : audio.pause();
   } else if (k === "l") act(state.clips[i].key, "lock");
   else if (k === "r") act(state.clips[i].key, "roll");
+  else if (k === "e") act(state.clips[i].key, "edit");
   else if (k === "p") $("play").click();
   else return;
   e.preventDefault();

@@ -128,6 +128,14 @@ It makes a first pass of all the speech, then shows:
 - **Final render** renders the MP4 in the background (to `video/out/`, or the
   `-o` file) with a progress bar, and then links to it. `--width`, `--crf`,
   `--fps` and `--gpu` apply to it.
+- **Edit** (or `E`) on a clip changes its words and its style (tone). It
+  rewrites that clip's line in the script file, on one row; tags such as
+  `[pause 500]` and `[cut NAME]` can be typed in the text. An edited clip is a
+  new clip: it gets new takes, and the old takes and lock do not carry over.
+- Each clip shows how loud its speech is. The Caramel voices, the female one
+  most, sometimes read a whole take in a whisper; a take under -25 dB is
+  marked **quiet**, and a re-roll that comes out quiet is retried up to three
+  more times, keeping the loudest. Set `QUIET_DB` to move the mark.
 - **Pronunciations** edits how words are spelled for the voice (see below).
 - **Reload script** reads the script file again after you edit it; the studio
   also notices by itself within a couple of seconds. Clips whose words did not

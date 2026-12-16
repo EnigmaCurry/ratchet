@@ -3,7 +3,8 @@
 // loudness figures that move each avatar's mouth.
 
 import { applyRules, normalizeRules } from "./pronounce.mjs";
-import { CARAMEL_PAUSES, SAMPLE_RATE, isCaramel } from "./tts.mjs";
+import { formatItems } from "./script.mjs";
+import { CARAMEL_PAUSES, SAMPLE_RATE, isCaramel, speechLevel } from "./tts.mjs";
 
 const sec = (samples) => samples / SAMPLE_RATE;
 
@@ -18,7 +19,7 @@ function groupLine(line, voice) {
     if (cur && cur.words.length) groups.push(cur);
     cur = null;
   };
-  for (const it of line.items) {
+  for (const [i, it] of line.items.entries()) {
     if (it.type === "tone") {
       if (it.tone !== tone) flush();
       tone = it.tone;
@@ -29,7 +30,8 @@ function groupLine(line, voice) {
         groups.push({ silence: it.ms });
       }
     } else if (it.type === "word") {
-      cur ||= { tone, parts: [], words: [], marks: [] };
+      cur ||= { tone, parts: [], words: [], marks: [], first: i }; // first..last: its items in the line
+      cur.last = i;
       // A lone dash or ellipsis is spoken as nothing: show it with the word before.
       if (!/[A-Za-z0-9]/.test(it.text) && cur.words.length) {
         cur.words[cur.words.length - 1] += " " + it.text;
@@ -186,7 +188,8 @@ export async function buildTimeline(script, { speech, aligner, fps, takes, rules
       const pcm = await speech.synth(text, voice, g.tone, take.seed);
       const timed = await aligner.align(g.words, pcm);
       const at = sec(cursor);
-      clipList.push({ key, line: n, speaker: line.speaker, voice, tone: g.tone, text, words: g.words.join(" "), respelled: text !== written, start: at, end: at + sec(pcm.length), ...take });
+      clipList.push({ key, line: n, speaker: line.speaker, voice, tone: g.tone, text, words: g.words.join(" "), respelled: text !== written, level: speechLevel(pcm),
+        range: [g.first, g.last], source: formatItems(line.items.slice(g.first, g.last + 1).filter((it) => it.type !== "tone")), start: at, end: at + sec(pcm.length), ...take });
       for (const m of g.marks) pending.push({ mark: m, t: at + timed[m.word].start });
       for (const w of timed) words.push({ text: w.text, start: at + w.start, end: at + w.end });
       clips.push({ at: cursor, pcm });

@@ -8,17 +8,17 @@
 
 import { randomInt } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Aligner } from "./align.mjs";
 import { ACCOUNT_RULES_PATH, loadRules, saveRules } from "./pronounce.mjs";
 import { render, serveStage } from "./render.mjs";
-import { parseScript } from "./script.mjs";
+import { TONES, editLine, parseScript } from "./script.mjs";
 import { Takes } from "./takes.mjs";
 import { buildTimeline } from "./timeline.mjs";
-import { SAMPLE_RATE, Speech, wavBytes } from "./tts.mjs";
+import { SAMPLE_RATE, Speech, speechLevel, wavBytes } from "./tts.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const STUDIO_ROOT = resolve(here, "../studio");
@@ -27,6 +27,8 @@ export async function startStudio({ scriptPath, env, cacheDir, rulesPath, port, 
   scriptPath = resolve(scriptPath);
   out = resolve(out || join(here, "../out", basename(scriptPath, extname(scriptPath)) + ".mp4"));
   const speech = new Speech({ env, cacheDir });
+  // Takes quieter than this are marked as whispers, and a re-roll tries to avoid them.
+  const quietDb = Number.isFinite(Number(env.QUIET_DB)) && env.QUIET_DB ? Number(env.QUIET_DB) : -25;
   const aligner = new Aligner({ env, cacheDir, enabled: align });
   const takes = await Takes.load(scriptPath);
 
@@ -35,6 +37,7 @@ export async function startStudio({ scriptPath, env, cacheDir, rulesPath, port, 
     timeline: null,
     pcm: null,
     scriptSeed: 1,
+    source: "", // the script file's text at the last build
     rules: { rules: [], own: [], account: null }, // the pronunciation rules, as last read
     stamp: "", // the script's and that file's modification times at the last build
     building: { line: 0, of: 0 },
@@ -52,7 +55,8 @@ export async function startStudio({ scriptPath, env, cacheDir, rulesPath, port, 
 
   async function rebuild() {
     st.stamp = await mtimes();
-    const script = parseScript(await readFile(scriptPath, "utf8"));
+    st.source = await readFile(scriptPath, "utf8");
+    const script = parseScript(st.source);
     st.rules = await loadRules(rulesPath);
     st.scriptSeed = script.settings.seed ?? 1;
     st.building = { line: 0, of: script.lines.length };
@@ -83,8 +87,15 @@ export async function startStudio({ scriptPath, env, cacheDir, rulesPath, port, 
       st.clipErrors.delete(key);
       enqueue(async () => {
         try {
-          const seed = randomInt(1, 2 ** 31 - 1);
-          await speech.synth(c.text, c.voice, c.tone, seed);
+          // A take that comes out as a whisper is not worth hearing: try again,
+          // a few times, and settle for the loudest.
+          let seed = 0;
+          let best = -Infinity;
+          for (let tries = 0; tries < 4 && best < quietDb; tries++) {
+            const s = randomInt(1, 2 ** 31 - 1);
+            const level = speechLevel(await speech.synth(c.text, c.voice, c.tone, s));
+            if (level > best) [seed, best] = [s, level];
+          }
           takes.set(key, st.scriptSeed, { seed, locked: false });
           await takes.save();
           await rebuild();
@@ -110,6 +121,25 @@ export async function startStudio({ scriptPath, env, cacheDir, rulesPath, port, 
       enqueue(async () => {
         for (const c of st.timeline?.clips || []) takes.set(c.key, st.scriptSeed, { locked: !!locked });
         await takes.save();
+        await rebuild();
+      });
+    },
+    // Change what a clip says, or the style it is said in, by rewriting its
+    // line of the script file. The changed clip is a new clip, with new takes.
+    edit({ key, text, tone }) {
+      const c = clip(key);
+      if (!c) throw new Error("no such clip");
+      if (st.busy.has(key)) throw new Error("that clip is being re-rolled");
+      const was = st.source;
+      const source = editLine(was, c.line, c.range, { text, tone });
+      if (source === was) return;
+      enqueue(async () => {
+        if ((await readFile(scriptPath, "utf8")) !== was) {
+          await rebuild();
+          throw new Error("the script file changed on disk; the edit was not saved, try it again");
+        }
+        await writeFile(scriptPath + ".tmp", source);
+        await rename(scriptPath + ".tmp", scriptPath);
         await rebuild();
       });
     },
@@ -163,11 +193,13 @@ export async function startStudio({ scriptPath, env, cacheDir, rulesPath, port, 
       working: st.busy.size,
       error: st.error,
       aligned: !!aligner.url,
+      tones: TONES,
+      quietDb,
       pronunciations: st.rules.own, // editable here
       accountPronunciations: st.rules.account, // from the Ratchet account; null outside a Pod
       cast: (tl?.cast || []).map((c) => ({ id: c.id, name: c.name, color: c.color })),
       clips: (tl?.clips || []).map((c) => ({
-        key: c.key, line: c.line, speaker: c.speaker, tone: c.tone, words: c.words, spoken: c.respelled ? c.text : "", start: c.start, end: c.end,
+        key: c.key, line: c.line, speaker: c.speaker, tone: c.tone, words: c.words, spoken: c.respelled ? c.text : "", source: c.source, level: c.level, quiet: c.level < quietDb, start: c.start, end: c.end,
         seed: c.seed, takes: c.takes, locked: c.locked, busy: st.busy.get(c.key) || "", error: st.clipErrors.get(c.key) || "",
       })),
       render: { ...st.render, out, stale: st.render.state === "done" && st.render.version !== st.version },

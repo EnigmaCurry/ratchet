@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { estimateWords, matchWords } from "./align.mjs";
 import { cleanTurn } from "./converse.mjs";
 import { applyRules, loadRules, normalizeRules } from "./pronounce.mjs";
-import { ScriptError, parseScript } from "./script.mjs";
+import { ScriptError, editLine, parseScript } from "./script.mjs";
 import { Takes } from "./takes.mjs";
 
 test("a caramel.py script parses with the built-in cast", () => {
@@ -120,4 +120,24 @@ test("pronunciation rules: the Ratchet account's guide is the base, the tool's o
   assert.deepEqual(both.rules, [{ term: "Qwen", spoken: "Kwen" }, { term: "nix", spoken: "nicks" }]);
   assert.equal(both.own.length, 1);
   assert.equal(both.account.length, 2);
+});
+
+test("editLine rewrites one clip's words and style and leaves the rest of the line alone", () => {
+  const src = "# c\n@cast A voice=caramel-2-male\n@cast B voice=caramel-2-female\n\nA (happy): One two. [pause 300] [thinking] Three\n  four. [cut B] Five.\n\nB: Six.\n";
+  const items = parseScript(src).lines[0].items; // tone, One, two., pause, tone, Three, four., cut, Five.
+  assert.equal(items[5].text, "Three");
+  // The first clip: new words, new style; the second keeps "thinking".
+  let out = editLine(src, 0, [1, 2], { text: "Uno  dos.", tone: "serious" });
+  assert.equal(out.split("\n")[4], "A (serious): Uno dos. [pause 300] [thinking] Three four. [cut B] Five.");
+  assert.equal(out.split("\n").length, src.split("\n").length - 1);
+  assert.equal(out.split("\n")[6], "B: Six.");
+  // The second clip (Three .. Five., with its cut tag): the first stays happy.
+  out = editLine(src, 0, [5, 8], { text: "Tres. [cut B] Cinco.", tone: "normal" });
+  assert.equal(out.split("\n")[4], "A (happy): One two. [pause 300] [normal] Tres. [cut B] Cinco.");
+  // Only part of a run of one style changes: the rest gets its style back.
+  const one = "@cast A voice=x\nA (happy): One. [pause 300] Two.";
+  assert.equal(editLine(one, 0, [1, 1], { text: "Uno.", tone: "shout" }).split("\n")[1], "A (shout): Uno. [happy] [pause 300] Two.");
+  assert.throws(() => editLine(src, 0, [1, 2], { text: " ", tone: "happy" }), ScriptError);
+  assert.throws(() => editLine(src, 0, [1, 2], { text: "x [bogus]", tone: "happy" }), ScriptError);
+  assert.throws(() => editLine(src, 0, [1, 2], { text: "x", tone: "loud" }), ScriptError);
 });

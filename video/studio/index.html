@@ -80,6 +80,10 @@
     .spoken { margin: -4px 0 8px; font-size: 12px; color: var(--dim); }
     dialog { width: min(620px, 94vw); background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
     dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
+    .quiet { color: var(--warn); font-weight: 600; }
+    #edit textarea, #edit select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+    #edit textarea { width: 100%; box-sizing: border-box; margin-bottom: 10px; resize: vertical; }
+    #edit label { color: var(--dim); font-size: 13px; }
     dialog h3 { margin: 0 0 4px; font-size: 13px; }
     #say-account { margin-bottom: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
     #say-account pre { margin: 0; font: inherit; font-size: 13px; white-space: pre-wrap; max-height: 22vh; overflow-y: auto; }
@@ -144,8 +148,22 @@
     <span id="bar"><i></i></span>
     <span id="result"></span>
     <span class="spacer" style="flex:1"></span>
-    <span><kbd>↑</kbd><kbd>↓</kbd> clip · <kbd>Space</kbd> play or stop clip · <kbd>L</kbd> lock · <kbd>R</kbd> re-roll · <kbd>P</kbd> preview all</span>
+    <span><kbd>↑</kbd><kbd>↓</kbd> clip · <kbd>Space</kbd> play or stop clip · <kbd>L</kbd> lock · <kbd>R</kbd> re-roll · <kbd>E</kbd> edit · <kbd>P</kbd> preview all</span>
   </footer>
+  <dialog id="edit">
+    <form method="dialog" id="edit-form">
+      <h2>Edit clip · <span id="edit-who"></span></h2>
+      <p>This rewrites the clip's line in the script file. A changed clip gets new takes; its old takes and lock do not carry over. Tags work here: [pause 500], [cut NAME], [shot split].</p>
+      <textarea id="edit-text" rows="5" spellcheck="true" aria-label="Words"></textarea>
+      <div class="row">
+        <label for="edit-tone">Style</label>
+        <select id="edit-tone"></select>
+        <span class="spacer" style="flex:1"></span>
+        <button type="button" id="edit-cancel">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="say">
     <form method="dialog" id="say-form">
       <h2>Pronunciations</h2>
