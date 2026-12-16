@@ -334,7 +334,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		var iterSpokenEmitted bool
 		var iterEffectiveSpoken string
 
-		emitSpokenCueWithPhase := func(spoken, cueTone, phaseOverride string, maxAllowed int) {
+		emitSpokenCueWithPhase := func(spoken, cueTone, phaseOverride string, maxAllowed int, interimStep bool) {
 			if style.Renderer != voicestyle.RendererTTS {
 				spoken = tts.StripPauseMarkers(spoken)
 			}
@@ -348,8 +348,14 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			if len(allSpoken) >= maxAllowed || iterSpokenEmitted {
 				return
 			}
-			if style.Renderer != voicestyle.RendererChime && isRedundantSpoken(allSpoken, spoken) {
-				return
+			if style.Renderer != voicestyle.RendererChime {
+				if style.SpeakInterim && (interimStep || phaseOverride == "interim") {
+					if isConsecutiveDuplicateSpoken(allSpoken, spoken) {
+						return
+					}
+				} else if isRedundantSpoken(allSpoken, spoken) {
+					return
+				}
 			}
 			phase := phaseOverride
 			if phase == "" {
@@ -364,7 +370,31 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			e.emitTTSSpeak(ctx, pod, bot, spoken, currentVoice, cueTone, phase, 0)
 		}
 		emitSpokenCue := func(spoken, cueTone string) {
-			emitSpokenCueWithPhase(spoken, cueTone, "", interimMaxCues)
+			emitSpokenCueWithPhase(spoken, cueTone, "", interimMaxCues, false)
+		}
+		canMidStreamRelease := func(cue string) bool {
+			if style.FinalOnly || len(allSpoken) >= interimMaxCues {
+				return false
+			}
+			vis := contentSB.String()
+			if strings.TrimSpace(vis) == "" || isShortPlainSpokenTextMax(vis, style.VerbatimRunes) {
+				return false
+			}
+			// On SpeakInterim (Chatty) iterations after an earlier cue, hold a
+			// cue that fuzzy-overlaps earlier speech until iteration end so tool
+			// steps (which only suppress exact consecutive duplicates) are never
+			// dropped mid-stream while final wrap-ups still run isRedundantSpoken.
+			if style.SpeakInterim && len(allSpoken) > 0 && style.Renderer != voicestyle.RendererChime {
+				probe := cue
+				if style.Renderer != voicestyle.RendererTTS {
+					probe = tts.StripPauseMarkers(probe)
+				}
+				probe = style.Finalize(probe)
+				if probe != "" && isRedundantSpoken(allSpoken, probe) {
+					return false
+				}
+			}
+			return true
 		}
 
 		emitVisible := func(s string) {
@@ -388,7 +418,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			// the rest of a long/formatted reply streams. Once interimMaxCues
 			// have been spoken, hold until iteration end so an intermediate tool
 			// call cannot consume the slot reserved for the final reply.
-			if pendingVoice != "" && !style.FinalOnly && len(allSpoken) < interimMaxCues && strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenTextMax(contentSB.String(), style.VerbatimRunes) {
+			if pendingVoice != "" && canMidStreamRelease(pendingVoice) {
 				cue, cueTone := pendingVoice, pendingVoiceTone
 				pendingVoice, pendingVoiceTone = "", ""
 				emitSpokenCue(cue, cueTone)
@@ -426,7 +456,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				// interimMaxCues have been spoken, hold until iteration end so an
 				// intermediate tool call cannot consume the slot reserved for the
 				// final reply.
-				if !style.FinalOnly && len(allSpoken) < interimMaxCues && strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenTextMax(contentSB.String(), style.VerbatimRunes) {
+				if canMidStreamRelease(spoken) {
 					emitSpokenCue(spoken, cueTone)
 				} else {
 					pendingVoice = spoken
@@ -542,13 +572,13 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				}
 			}
 			if len(resp.ToolCalls) == 0 {
-				emitSpokenCueWithPhase(cue, cueTone, "", maxCues)
+				emitSpokenCueWithPhase(cue, cueTone, "", maxCues, false)
 			} else if !style.FinalOnly {
 				phaseOverride := ""
 				if style.SpeakInterim && iter > 0 {
 					phaseOverride = "interim"
 				}
-				emitSpokenCueWithPhase(cue, cueTone, phaseOverride, interimMaxCues)
+				emitSpokenCueWithPhase(cue, cueTone, phaseOverride, interimMaxCues, true)
 			}
 		}
 		if style.SpeakInterim && len(resp.ToolCalls) > 0 && !iterSpokenEmitted && len(iterSpoken) == 0 && strings.TrimSpace(resp.Content) != "" {
@@ -557,7 +587,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if e.isBotCaramelVoice(bot) {
 					interimTone = "thinking"
 				}
-				emitSpokenCueWithPhase(spoken, interimTone, "interim", interimMaxCues)
+				emitSpokenCueWithPhase(spoken, interimTone, "interim", interimMaxCues, true)
 			}
 		}
 		if resp.Content == "" && resp.ReasoningContent == "" && len(resp.ToolCalls) == 0 {

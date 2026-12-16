@@ -126,7 +126,7 @@ var presets = []Style{
 		Editable:     true,
 		Renderer:     RendererTTS,
 		MaxSentences: 6, MaxRunes: 900, VerbatimRunes: 320,
-		MaxCuesPerTurn: 10,
+		MaxCuesPerTurn: 100,
 		SpeakInterim:   true,
 	},
 	{

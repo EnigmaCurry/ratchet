@@ -338,7 +338,7 @@ func TestVoiceStyleChattyExplicitMidTurnTonesDedupCodeAndReasoningSilence(t *tes
 }
 
 func TestVoiceStyleChattyTwelveStepCapReservesFinalReplySlot(t *testing.T) {
-	steps := []string{
+	twelveSteps := []string{
 		"Inspecting the HTTP router configuration first.",
 		"Database migration table shows an outdated schema version.",
 		"TLS certificate chain in nginx expires tomorrow morning.",
@@ -353,10 +353,18 @@ func TestVoiceStyleChattyTwelveStepCapReservesFinalReplySlot(t *testing.T) {
 		"DNS health probe recovered on the secondary nameserver.",
 	}
 
-	t.Run("plain_interim_plus_fallback_final", func(t *testing.T) {
+	// Build 103 distinct steps (> Chatty's 99 interim cue ceiling) to verify
+	// that steps 1..99 speak while slot 100 stays reserved for the final reply.
+	capSteps := make([]string, 0, 103)
+	for i := 0; i < 103; i++ {
+		base := twelveSteps[i%len(twelveSteps)]
+		capSteps = append(capSteps, strings.TrimSuffix(base, ".")+" on check "+itoaTest(i+1)+".")
+	}
+
+	t.Run("twelve_step_turn_speaks_all_twelve_plus_final", func(t *testing.T) {
 		env, ctx := newTestEnv(t)
-		pod := env.addPod("pod-chatty-cap1", "chatty-cap1")
-		bot := env.addBot("bot-chatty-cap1", pod.ID, "chatty-cap1")
+		pod := env.addPod("pod-chatty-12all", "chatty-12all")
+		bot := env.addBot("bot-chatty-12all", pod.ID, "chatty-12all")
 		env.engine.deps.Cfg.TTSBaseURL = "http://phonon:8880/v1"
 		bot.TTSEnabled = true
 		bot.TTSVoice = "Harper"
@@ -367,7 +375,7 @@ func TestVoiceStyleChattyTwelveStepCapReservesFinalReplySlot(t *testing.T) {
 
 		finalText := "All twelve infrastructure checks are remediated and production rollout is green."
 		var resps []model.ChatResponse
-		for _, s := range steps {
+		for _, s := range twelveSteps {
 			resps = append(resps, model.ChatResponse{
 				Content:   s,
 				ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo step"}`)},
@@ -393,12 +401,65 @@ func TestVoiceStyleChattyTwelveStepCapReservesFinalReplySlot(t *testing.T) {
 				}
 			}
 		}
-		if len(interim) != 9 {
-			t.Fatalf("expected intermediate cues capped at maxCues-1 (9), got %d: %+v", len(interim), interim)
+		if len(interim) != len(twelveSteps) {
+			t.Fatalf("expected all %d intermediate cues to speak, got %d: %+v", len(twelveSteps), len(interim), interim)
 		}
-		for i := 0; i < 9; i++ {
-			if interim[i].Text != steps[i] {
-				t.Fatalf("interim[%d] = %q, want %q", i, interim[i].Text, steps[i])
+		for i, want := range twelveSteps {
+			if interim[i].Text != want {
+				t.Fatalf("interim[%d] = %q, want %q", i, interim[i].Text, want)
+			}
+		}
+		if fb.Text != finalText {
+			t.Fatalf("final reply was starved or wrong: %+v", fb)
+		}
+	})
+
+	t.Run("plain_interim_plus_fallback_final", func(t *testing.T) {
+		env, ctx := newTestEnv(t)
+		pod := env.addPod("pod-chatty-cap1", "chatty-cap1")
+		bot := env.addBot("bot-chatty-cap1", pod.ID, "chatty-cap1")
+		env.engine.deps.Cfg.TTSBaseURL = "http://phonon:8880/v1"
+		bot.TTSEnabled = true
+		bot.TTSVoice = "Harper"
+		bot.TTSStyle = "chatty"
+		if _, err := env.store.UpdateBot(ctx, bot); err != nil {
+			t.Fatalf("UpdateBot: %v", err)
+		}
+
+		finalText := "All hundred-plus infrastructure checks are remediated and production rollout is green."
+		var resps []model.ChatResponse
+		for _, s := range capSteps {
+			resps = append(resps, model.ChatResponse{
+				Content:   s,
+				ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo step"}`)},
+			})
+		}
+		resps = append(resps, model.ChatResponse{Content: finalText})
+		env.llm.byModel[bot.Model] = resps
+
+		ch, unsub := env.hub.Subscribe()
+		if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "audit all steps"); err != nil {
+			t.Fatalf("SendUserMessage: %v", err)
+		}
+		events := collectTurnEvents(t, ch, "production rollout is green")
+		fb, _ := waitForTTSSpeakPhase(t, ch, "fallback")
+		unsub()
+
+		var interim []model.TTSSpeakPayload
+		for _, ev := range events {
+			if ev.Type == "tts_speak" {
+				p := ev.Payload.(model.TTSSpeakPayload)
+				if p.Phase != "fallback" {
+					interim = append(interim, p)
+				}
+			}
+		}
+		if len(interim) != 99 {
+			t.Fatalf("expected intermediate cues capped at maxCues-1 (99), got %d", len(interim))
+		}
+		for i := 0; i < 99; i++ {
+			if interim[i].Text != capSteps[i] {
+				t.Fatalf("interim[%d] = %q, want %q", i, interim[i].Text, capSteps[i])
 			}
 		}
 		if fb.Text != finalText {
@@ -418,14 +479,14 @@ func TestVoiceStyleChattyTwelveStepCapReservesFinalReplySlot(t *testing.T) {
 			t.Fatalf("UpdateBot: %v", err)
 		}
 
-		// Each of the 12 tool-calling steps streams <voice>...</voice> followed by
+		// Each of the 103 tool-calling steps streams <voice>...</voice> followed by
 		// a Markdown heading + code fence (which triggers mid-stream cue release
-		// while len(allSpoken) < interimMaxCues). Step 10..12 MUST hold at slot 9
-		// so the final reply on step 13 still gets slot 10!
-		finalCue := "All twelve streamed checks finished and every service is healthy."
+		// while len(allSpoken) < interimMaxCues). Steps 100..103 MUST hold at slot 99
+		// so the final reply on step 104 still gets slot 100!
+		finalCue := "All streamed checks finished and every service is healthy."
 		var streamScripts []string
 		var resps []model.ChatResponse
-		for _, s := range steps {
+		for _, s := range capSteps {
 			streamScripts = append(streamScripts, "<voice>"+s+"</voice>\n\n# Step Notes\n\n```sh\necho ok\n```")
 			resps = append(resps, model.ChatResponse{
 				Content:   "",
@@ -446,7 +507,7 @@ func TestVoiceStyleChattyTwelveStepCapReservesFinalReplySlot(t *testing.T) {
 		env.llm.byModel[bot.Model] = resps
 
 		ch, unsub := env.hub.Subscribe()
-		if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "streamed twelve"); err != nil {
+		if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "streamed cap"); err != nil {
 			t.Fatalf("SendUserMessage: %v", err)
 		}
 		events := collectTurnEvents(t, ch, "Everything passed.")
@@ -458,18 +519,32 @@ func TestVoiceStyleChattyTwelveStepCapReservesFinalReplySlot(t *testing.T) {
 				spoken = append(spoken, ev.Payload.(model.TTSSpeakPayload))
 			}
 		}
-		if len(spoken) != 10 {
-			t.Fatalf("expected 10 total cues (9 interim + 1 final), got %d: %+v", len(spoken), spoken)
+		if len(spoken) != 100 {
+			t.Fatalf("expected 100 total cues (99 interim + 1 final), got %d", len(spoken))
 		}
-		for i := 0; i < 9; i++ {
-			if spoken[i].Text != steps[i] {
-				t.Fatalf("spoken[%d] = %q, want %q", i, spoken[i].Text, steps[i])
+		for i := 0; i < 99; i++ {
+			if spoken[i].Text != capSteps[i] {
+				t.Fatalf("spoken[%d] = %q, want %q", i, spoken[i].Text, capSteps[i])
 			}
 		}
-		if spoken[9].Text != finalCue || spoken[9].Phase != "followup" {
-			t.Fatalf("final slot[9] = %+v, want %q (phase=followup)", spoken[9], finalCue)
+		if spoken[99].Text != finalCue || spoken[99].Phase != "followup" {
+			t.Fatalf("final slot[99] = %+v, want %q (phase=followup)", spoken[99], finalCue)
 		}
 	})
+}
+
+func itoaTest(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits [20]byte
+	i := len(digits)
+	for n > 0 {
+		i--
+		digits[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(digits[i:])
 }
 
 func TestNonChattyStylesDoNotSpeakPlainInterimCommentary(t *testing.T) {

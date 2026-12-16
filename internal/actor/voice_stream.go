@@ -1133,6 +1133,20 @@ func hasStructuredInterimSyntax(s string) bool {
 	return false
 }
 
+func normalizeInterimTrailingColon(cleaned string) string {
+	if !strings.HasSuffix(cleaned, ":") || strings.HasSuffix(cleaned, "::") {
+		return cleaned
+	}
+	trimmed := strings.TrimSpace(strings.TrimSuffix(cleaned, ":"))
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasSuffix(trimmed, ".") || strings.HasSuffix(trimmed, "!") || strings.HasSuffix(trimmed, "?") {
+		return trimmed
+	}
+	return trimmed + "."
+}
+
 // cleanInterimSpokenText extracts natural spoken prose from plain intermediate
 // commentary emitted alongside tool_calls (when no <voice> tag was used). Raw
 // <think> blocks, fenced code blocks, tables, lists, headings, blockquotes,
@@ -1148,10 +1162,14 @@ func cleanInterimSpokenText(content string, style voicestyle.Style) string {
 		reInlineCode.MatchString(reInlineSpokenTerm.ReplaceAllString(s, "$1"))
 	if !hadFenceOrCode && !hasStructuredInterimSyntax(s) && isShortPlainSpokenTextMax(s, style.VerbatimRunes) {
 		cleaned := cleanShortSpokenText(s)
-		if strings.HasSuffix(s, ":") && len(tokenizeWords(cleaned)) < 3 {
+		words := tokenizeWords(cleaned)
+		if len(words) == 0 {
 			return ""
 		}
-		return cleaned
+		if (strings.HasSuffix(s, ":") || strings.HasSuffix(cleaned, ":")) && len(words) < 3 {
+			return ""
+		}
+		return normalizeInterimTrailingColon(cleaned)
 	}
 
 	s = strings.TrimSpace(stripFencedCodeBlocks(s))
@@ -1302,10 +1320,7 @@ func cleanInterimSpokenText(content string, style voicestyle.Style) string {
 	if (hadFenceOrCode || hadStructured || endedColon) && len(words) < 3 {
 		return ""
 	}
-	if strings.HasSuffix(cleaned, ":") {
-		cleaned = strings.TrimSpace(strings.TrimSuffix(cleaned, ":")) + "."
-	}
-	return cleaned
+	return normalizeInterimTrailingColon(cleaned)
 }
 
 var voiceStopWords = map[string]struct{}{
@@ -1316,6 +1331,29 @@ var voiceStopWords = map[string]struct{}{
 	"so": {}, "t": {}, "that": {}, "the": {}, "their": {}, "there": {}, "they": {},
 	"this": {}, "to": {}, "up": {}, "ve": {}, "was": {}, "we": {}, "were": {}, "will": {},
 	"with": {}, "you": {}, "your": {},
+}
+
+// isConsecutiveDuplicateSpoken reports whether next has the exact same
+// normalized word sequence as the immediately preceding spoken cue in prior.
+func isConsecutiveDuplicateSpoken(prior []string, next string) bool {
+	nextClean := strings.TrimSpace(tts.StripPauseMarkers(next))
+	if nextClean == "" {
+		return true
+	}
+	if len(prior) == 0 {
+		return false
+	}
+	prev := prior[len(prior)-1]
+	a := tokenizeWords(prev)
+	b := tokenizeWords(next)
+	if len(a) == 0 && len(b) == 0 {
+		prevClean := strings.TrimSpace(tts.StripPauseMarkers(prev))
+		return prevClean != "" && prevClean == nextClean
+	}
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	return strings.Join(a, " ") == strings.Join(b, " ")
 }
 
 // isRedundantSpoken reports whether next duplicates or closely paraphrases any
