@@ -99,7 +99,7 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"start_line": intProp("1-based first line to highlight (optional; overrides line)."),
 			"end_line":   intProp("1-based last line to highlight, inclusive (optional; defaults to start_line)."),
 		}, "path")),
-		toolDef("show_preview", "Open, navigate, resize, bookmark, or capture an exact-state PNG screenshot of a web server listening on a loopback port inside this Pod. Shares the Pod's live headless Chromium CDP session with the user's Preview pane.", objSchema(map[string]any{
+		toolDef("show_preview", "Open, navigate, resize, bookmark, or capture an exact-state PNG screenshot of a web server listening on a loopback port inside this Pod. Shares the Pod's live headless Chromium CDP session with the user's Preview pane; in live Chrome mode, automatically returns any JS console_errors and supports wait_ms and eval_js for verifying WebGL/SPA state.", objSchema(map[string]any{
 			"port":          intProp("Loopback port inside this Pod (1..65535). Required unless reusing the active live CDP preview session."),
 			"path":          strProp("Absolute URL path on the previewed loopback server (optional; defaults to '/')."),
 			"mode":          strEnumProp("Preview mode ('cdp' shares live headless Chrome state with the user; 'iframe' uses native iframe preview when configured; default 'cdp').", []string{"cdp", "iframe"}),
@@ -110,7 +110,8 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"bookmark_name": strProp("Optional bookmark name to create or update for (port, path) in this Pod's preview bookmarks."),
 			"screenshot":    strProp("Pass 'true' to save a zoom-independent PNG screenshot to /workspace/screenshots/<port>-<WxH>-<timestamp>.png, or pass a custom '/workspace/...png' output path."),
 			"full_page":     boolProp("Capture the full scrollable page height when taking a screenshot (default false)."),
-			"wait_ms":       intProp("Milliseconds to wait after navigation/resize before returning or capturing a screenshot (0..10000)."),
+			"eval_js":       strProp("Optional JavaScript expression to evaluate in the live Chrome preview page context (awaits Promises; returns JSON/string result). Forces live Chrome mode."),
+			"wait_ms":       intProp("Optional milliseconds (0–5000) to wait after navigation before running eval_js or taking a screenshot."),
 			"open":          boolProp("Emit show_preview SSE so the user's Preview pane opens and tracks this live session (default true)."),
 		})),
 		toolDef("view_image", "Load an image file (PNG, JPEG, GIF, or WebP) from this Pod's /workspace into your multimodal vision input so you can visually inspect its contents.", objSchema(map[string]any{
@@ -1016,6 +1017,8 @@ const (
 	actorPreviewMaxNameLen     = 100
 	actorPreviewMaxPathLen     = 2048
 	actorDefaultPodCDPPort     = 9222
+	actorPreviewMaxWaitMS      = 5000
+	actorPreviewMaxEvalJSBytes = 16 * 1024
 )
 
 type actorPreviewBookmarkStore interface {
@@ -1330,20 +1333,37 @@ func (e *Engine) toolShowPreview(tc *toolCtx, args map[string]any) (string, erro
 	if err != nil {
 		return "", err
 	}
-	waitMs, hasWait, err := optionalStrictIntArg(args, "wait_ms")
+	waitMS, hasWait, err := optionalStrictIntArg(args, "wait_ms")
 	if err != nil {
 		return "", err
 	}
 	if hasWait {
-		if waitMs < 0 {
-			waitMs = 0
-		} else if waitMs > 10000 {
-			waitMs = 10000
+		if waitMS < 0 {
+			waitMS = 0
+		} else if waitMS > actorPreviewMaxWaitMS {
+			waitMS = actorPreviewMaxWaitMS
 		}
 	}
 
+	var evalJS string
+	if rawEval, ok := args["eval_js"]; ok && rawEval != nil {
+		s, isStr := rawEval.(string)
+		if !isStr {
+			return "", fmt.Errorf("eval_js must be a string")
+		}
+		if len(s) > actorPreviewMaxEvalJSBytes {
+			return "", fmt.Errorf("eval_js exceeds maximum length of %d bytes", actorPreviewMaxEvalJSBytes)
+		}
+		if strings.TrimSpace(s) != "" {
+			evalJS = s
+		}
+	}
+	if evalJS != "" {
+		mode = "cdp"
+	}
+
 	var driveRes model.PreviewDriveResult
-	if mode == "cdp" || captureScreenshot {
+	if mode == "cdp" || captureScreenshot || evalJS != "" {
 		pc := e.previewController()
 		if pc == nil {
 			return "", fmt.Errorf("live CDP preview is not configured on this server")
@@ -1360,7 +1380,8 @@ func (e *Engine) toolShowPreview(tc *toolCtx, args map[string]any) (string, erro
 			CaptureScreenshot: captureScreenshot,
 			ScreenshotPath:    screenshotPath,
 			FullPage:          fullPage,
-			WaitMs:            waitMs,
+			WaitMS:            waitMS,
+			EvalJS:            evalJS,
 		})
 		if err != nil {
 			return "", err
@@ -1511,6 +1532,18 @@ func (e *Engine) toolShowPreview(tc *toolCtx, args map[string]any) (string, erro
 	if driveRes.ScreenshotPath != "" {
 		fmt.Fprintf(&summary, "\nSaved screenshot: %s (%dx%d PNG, %d bytes). You can call view_image to visually inspect it or show_file to display it in the user's File Viewer.",
 			driveRes.ScreenshotPath, driveRes.ScreenshotWidth, driveRes.ScreenshotHeight, driveRes.ScreenshotBytes)
+	}
+	if driveRes.EvalResult != "" {
+		fmt.Fprintf(&summary, "\neval_result: %s", driveRes.EvalResult)
+	}
+	if driveRes.EvalError != "" {
+		fmt.Fprintf(&summary, "\neval_error: %s", driveRes.EvalError)
+	}
+	if len(driveRes.ConsoleErrors) > 0 {
+		fmt.Fprintf(&summary, "\nconsole_errors (%d):", len(driveRes.ConsoleErrors))
+		for _, ce := range driveRes.ConsoleErrors {
+			fmt.Fprintf(&summary, "\n- %s", ce)
+		}
 	}
 	return summary.String(), nil
 }

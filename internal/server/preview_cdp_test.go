@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/actor"
 	"github.com/EnigmaCurry/ratchet/internal/auth"
@@ -291,6 +292,12 @@ type fakeCDPBrowser struct {
 	continuedReqs          []string
 	failedReqs             []string
 	liveDOMCounter         int // proves exact-state screenshot captures live DOM mutations without reload
+	runtimeEnabled         bool
+	logEnabled             bool
+	evalCalls              []map[string]any
+	evalHandler            func(ws *rawTestWS, expr string, params map[string]any) (result map[string]any, rpcErr map[string]any, delay time.Duration)
+	onNavigate             func(ws *rawTestWS, navURL string)
+	navigateHandler        func(ws *rawTestWS, navURL string) (frameURL string, urlFragment string, errorText string)
 }
 
 func newFakeCDPBrowser(t *testing.T) *fakeCDPBrowser {
@@ -377,6 +384,18 @@ func (b *fakeCDPBrowser) serveCDP(ws *rawTestWS) {
 		case "Page.enable":
 			reply(map[string]any{})
 
+		case "Runtime.enable":
+			b.mu.Lock()
+			b.runtimeEnabled = true
+			b.mu.Unlock()
+			reply(map[string]any{})
+
+		case "Log.enable":
+			b.mu.Lock()
+			b.logEnabled = true
+			b.mu.Unlock()
+			reply(map[string]any{})
+
 		case "Page.getFrameTree":
 			reply(map[string]any{
 				"frameTree": map[string]any{
@@ -442,18 +461,42 @@ func (b *fakeCDPBrowser) serveCDP(ws *rawTestWS) {
 			navURL, _ := params["url"].(string)
 			b.mu.Lock()
 			b.navigations = append(b.navigations, navURL)
+			navHandler := b.navigateHandler
+			onNav := b.onNavigate
+			b.mu.Unlock()
+			frameURL := navURL
+			var urlFragment, errorText string
+			if navHandler != nil {
+				var customURL string
+				customURL, urlFragment, errorText = navHandler(ws, navURL)
+				if customURL != "" {
+					frameURL = customURL
+				}
+			}
+			if errorText != "" {
+				reply(map[string]any{"frameId": "main-frame", "errorText": errorText})
+				continue
+			}
+			b.mu.Lock()
 			b.liveDOMCounter = 1 // fresh page load resets DOM counter to 1
 			nextID := len(b.history) + 1
 			b.history = append(b.history[:b.histIdx+1], fakeCDPHistEntry{ID: nextID, URL: navURL})
 			b.histIdx = len(b.history) - 1
 			b.mu.Unlock()
-			reply(map[string]any{"frameId": "main-frame"})
+			frame := map[string]any{"id": "main-frame", "url": frameURL}
+			if urlFragment != "" {
+				frame["urlFragment"] = urlFragment
+			}
 			_ = ws.writeJSON(map[string]any{
 				"method": "Page.frameNavigated",
 				"params": map[string]any{
-					"frame": map[string]any{"id": "main-frame", "url": navURL},
+					"frame": frame,
 				},
 			})
+			if onNav != nil {
+				onNav(ws, navURL)
+			}
+			reply(map[string]any{"frameId": "main-frame"})
 
 		case "Page.reload":
 			b.mu.Lock()
@@ -549,6 +592,52 @@ func (b *fakeCDPBrowser) serveCDP(ws *rawTestWS) {
 			b.mu.Unlock()
 			reply(map[string]any{})
 
+		case "Runtime.evaluate":
+			expr, _ := params["expression"].(string)
+			cp := make(map[string]any, len(params))
+			for k, v := range params {
+				cp[k] = v
+			}
+			b.mu.Lock()
+			b.evalCalls = append(b.evalCalls, cp)
+			handler := b.evalHandler
+			b.mu.Unlock()
+
+			var res map[string]any
+			var rpcErr map[string]any
+			var delay time.Duration
+			if handler != nil {
+				res, rpcErr, delay = handler(ws, expr, cp)
+			} else {
+				res = map[string]any{
+					"result": map[string]any{"type": "undefined"},
+				}
+			}
+			sendEvalReply := func() {
+				if !hasID {
+					return
+				}
+				if rpcErr != nil {
+					_ = ws.writeJSON(map[string]any{
+						"id":    id,
+						"error": rpcErr,
+					})
+					return
+				}
+				_ = ws.writeJSON(map[string]any{
+					"id":     id,
+					"result": res,
+				})
+			}
+			if delay > 0 {
+				go func() {
+					time.Sleep(delay)
+					sendEvalReply()
+				}()
+				continue
+			}
+			sendEvalReply()
+
 		case "Page.captureScreenshot":
 			fullPage, _ := params["captureBeyondViewport"].(bool)
 			b.mu.Lock()
@@ -637,6 +726,27 @@ func (b *fakeCDPBrowser) emitTargetCreated(targetID, targetType, rawURL, openerI
 }
 
 func (b *fakeCDPBrowser) emitUnexpectedTopNav(rawURL string) {
+	b.emitFrameNavigated("main-frame", "", rawURL)
+}
+
+func (b *fakeCDPBrowser) emitFrameNavigated(frameID, parentID, rawURL string) {
+	b.mu.Lock()
+	ws := b.activeWS
+	b.mu.Unlock()
+	if ws == nil {
+		return
+	}
+	frame := map[string]any{"id": frameID, "url": rawURL}
+	if parentID != "" {
+		frame["parentId"] = parentID
+	}
+	_ = ws.writeJSON(map[string]any{
+		"method": "Page.frameNavigated",
+		"params": map[string]any{"frame": frame},
+	})
+}
+
+func (b *fakeCDPBrowser) emitConsoleAPI(typ string, args []map[string]any) {
 	b.mu.Lock()
 	ws := b.activeWS
 	b.mu.Unlock()
@@ -644,9 +754,51 @@ func (b *fakeCDPBrowser) emitUnexpectedTopNav(rawURL string) {
 		return
 	}
 	_ = ws.writeJSON(map[string]any{
-		"method": "Page.frameNavigated",
+		"method": "Runtime.consoleAPICalled",
 		"params": map[string]any{
-			"frame": map[string]any{"id": "main-frame", "url": rawURL},
+			"type": typ,
+			"args": args,
+		},
+	})
+}
+
+func (b *fakeCDPBrowser) emitExceptionThrown(details map[string]any) {
+	b.mu.Lock()
+	ws := b.activeWS
+	b.mu.Unlock()
+	if ws == nil {
+		return
+	}
+	_ = ws.writeJSON(map[string]any{
+		"method": "Runtime.exceptionThrown",
+		"params": map[string]any{
+			"exceptionDetails": details,
+		},
+	})
+}
+
+func (b *fakeCDPBrowser) emitLogEntry(level, source, text, entryURL string, lineNumber int) {
+	b.mu.Lock()
+	ws := b.activeWS
+	b.mu.Unlock()
+	if ws == nil {
+		return
+	}
+	entry := map[string]any{
+		"level":  level,
+		"source": source,
+		"text":   text,
+	}
+	if entryURL != "" {
+		entry["url"] = entryURL
+	}
+	if lineNumber > 0 {
+		entry["lineNumber"] = lineNumber
+	}
+	_ = ws.writeJSON(map[string]any{
+		"method": "Log.entryAdded",
+		"params": map[string]any{
+			"entry": entry,
 		},
 	})
 }
@@ -2194,5 +2346,846 @@ func TestPreviewCDPScreencastHiDPIQuality92AndDPRRestart(t *testing.T) {
 	cfgDrive, err := png.DecodeConfig(bytes.NewReader(rawDrivePNG))
 	if err != nil || cfgDrive.Width != 768 || cfgDrive.Height != 1024 {
 		t.Fatalf("decoded drive-fixed-after-2x.png = %+v (err=%v), want 768x1024", cfgDrive, err)
+	}
+}
+
+func TestPreviewCDPConsoleErrorsRingBufferTruncationAndNavigationClear(t *testing.T) {
+	e := newCDPTestEnv(t, "fido", "")
+	pod := e.createPod("console-pod", e.userID, false)
+	browser := newFakeCDPBrowser(t)
+	e.sb.attachFakeBrowser(pod, browser)
+
+	// Emit an initial page-load error when /page1 loads.
+	browser.onNavigate = func(ws *rawTestWS, navURL string) {
+		if strings.HasSuffix(navURL, "/page1") {
+			_ = ws.writeJSON(map[string]any{
+				"method": "Runtime.consoleAPICalled",
+				"params": map[string]any{
+					"type": "error",
+					"args": []map[string]any{
+						{"type": "string", "value": "WebGL shader compile failed:"},
+						{"type": "object", "subtype": "error", "description": "Error: syntax error at line 12\n    at compile (http://127.0.0.1:3000/gl.js:12:5)"},
+					},
+				},
+			})
+		} else if strings.HasSuffix(navURL, "/page2") {
+			_ = ws.writeJSON(map[string]any{
+				"method": "Log.entryAdded",
+				"params": map[string]any{
+					"entry": map[string]any{
+						"level":  "error",
+						"source": "network",
+						"text":   "Failed to load resource: the server responded with a status of 404 (Not Found)",
+						"url":    "http://127.0.0.1:3000/textures/sky.ktx2",
+					},
+				},
+			})
+		}
+	}
+
+	// 1. Navigate to /page1 and verify Runtime.enable + Log.enable + on-load console.error capture.
+	res1, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port: 3000,
+		Path: "/page1",
+	})
+	if err != nil {
+		t.Fatalf("DrivePodPreview /page1: %v", err)
+	}
+	browser.mu.Lock()
+	rtEnabled, logEnabled := browser.runtimeEnabled, browser.logEnabled
+	browser.mu.Unlock()
+	if !rtEnabled || !logEnabled {
+		t.Fatalf("runtimeEnabled=%v logEnabled=%v, want both true", rtEnabled, logEnabled)
+	}
+	if len(res1.ConsoleErrors) != 1 || !strings.Contains(res1.ConsoleErrors[0], "WebGL shader compile failed:") || strings.Contains(res1.ConsoleErrors[0], "\n") {
+		t.Fatalf("unexpected /page1 ConsoleErrors: %+v", res1.ConsoleErrors)
+	}
+
+	// 2. Emit non-error console/log events (must be ignored), console.assert, Runtime.exceptionThrown,
+	// duplicate Log.entryAdded (must deduplicate consecutive identical message), and a >500-rune UTF-8 error.
+	browser.emitConsoleAPI("log", []map[string]any{{"type": "string", "value": "harmless log"}})
+	browser.emitConsoleAPI("warning", []map[string]any{{"type": "string", "value": "harmless warning"}})
+	browser.emitLogEntry("info", "network", "harmless info", "http://127.0.0.1:3000/ok.js", 0)
+
+	browser.emitConsoleAPI("assert", []map[string]any{
+		{"type": "string", "value": "framebuffer incomplete"},
+		{"type": "number", "unserializableValue": "NaN"},
+	})
+	browser.emitExceptionThrown(map[string]any{
+		"text":         "Uncaught",
+		"url":          "http://127.0.0.1:3000/render.js",
+		"lineNumber":   88,
+		"columnNumber": 14,
+		"exception": map[string]any{
+			"type":        "object",
+			"subtype":     "error",
+			"description": "ReferenceError: uProjection is not defined",
+		},
+	})
+	// Consecutive identical error via Log.entryAdded is deduplicated.
+	browser.emitLogEntry("error", "javascript", "Uncaught ReferenceError: uProjection is not defined (http://127.0.0.1:3000/render.js:88:14)", "", 0)
+
+	longMsg := "shader-log-" + strings.Repeat("α", 650)
+	browser.emitConsoleAPI("error", []map[string]any{
+		{"type": "string", "value": longMsg},
+	})
+
+	// Subframe navigation must NOT clear main-frame consoleErrors.
+	browser.emitFrameNavigated("subframe-1", "main-frame", "http://127.0.0.1:3000/iframe-widget")
+
+	waitUntil(t, 2*time.Second, func() bool {
+		snap, serr := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{})
+		return serr == nil && len(snap.ConsoleErrors) == 4
+	}, "4 captured errors on /page1")
+
+	resSnap, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{})
+	if err != nil {
+		t.Fatalf("DrivePodPreview reuse /page1: %v", err)
+	}
+	if len(resSnap.ConsoleErrors) != 4 {
+		t.Fatalf("got %d console errors, want 4: %+v", len(resSnap.ConsoleErrors), resSnap.ConsoleErrors)
+	}
+	if resSnap.ConsoleErrors[1] != "Assertion failed: framebuffer incomplete NaN" {
+		t.Fatalf("unexpected assert entry: %q", resSnap.ConsoleErrors[1])
+	}
+	if resSnap.ConsoleErrors[2] != "Uncaught ReferenceError: uProjection is not defined (http://127.0.0.1:3000/render.js:88:14)" {
+		t.Fatalf("unexpected exception entry: %q", resSnap.ConsoleErrors[2])
+	}
+	truncEntry := resSnap.ConsoleErrors[3]
+	if !utf8.ValidString(truncEntry) || utf8.RuneCountInString(truncEntry) != 500 || !strings.HasSuffix(truncEntry, "…") {
+		t.Fatalf("truncated entry runes=%d valid=%v suffix=%v: %q",
+			utf8.RuneCountInString(truncEntry), utf8.ValidString(truncEntry), strings.HasSuffix(truncEntry, "…"), truncEntry)
+	}
+
+	// 3. Ring-buffer cap (25): emit 32 distinct errors and verify only the most recent 25 (err-8..err-32) remain.
+	for i := 1; i <= 32; i++ {
+		browser.emitConsoleAPI("error", []map[string]any{
+			{"type": "string", "value": fmt.Sprintf("ring-err-%02d", i)},
+		})
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		snap, serr := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{})
+		return serr == nil && len(snap.ConsoleErrors) == 25 && snap.ConsoleErrors[24] == "ring-err-32"
+	}, "ring buffer capped at 25 with latest ring-err-32")
+
+	resCap, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resCap.ConsoleErrors) != 25 || resCap.ConsoleErrors[0] != "ring-err-08" || resCap.ConsoleErrors[24] != "ring-err-32" {
+		t.Fatalf("ring buffer = len %d [%q .. %q], want 25 [ring-err-08 .. ring-err-32]",
+			len(resCap.ConsoleErrors), resCap.ConsoleErrors[0], resCap.ConsoleErrors[len(resCap.ConsoleErrors)-1])
+	}
+
+	// 4. Navigating to /page2 clears all /page1 errors and captures only /page2's error!
+	res2, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port: 3000,
+		Path: "/page2",
+	})
+	if err != nil {
+		t.Fatalf("DrivePodPreview /page2: %v", err)
+	}
+	if len(res2.ConsoleErrors) != 1 || !strings.Contains(res2.ConsoleErrors[0], "sky.ktx2") {
+		t.Fatalf("expected only /page2 error after navigation clear, got %+v", res2.ConsoleErrors)
+	}
+
+	// 5. In-page top-frame navigation (Page.frameNavigated with parentId == "") clears prior errors too.
+	browser.emitUnexpectedTopNav("http://127.0.0.1:3000/page3")
+	waitUntil(t, 2*time.Second, func() bool {
+		snap, serr := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{})
+		return serr == nil && snap.Path == "/page3" && len(snap.ConsoleErrors) == 0
+	}, "in-page top navigation cleared consoleErrors")
+}
+
+func TestPreviewCDPEvalJSResultShapesExceptionNonFatalAndTimeout(t *testing.T) {
+	e := newCDPTestEnv(t, "fido", "")
+	pod := e.createPod("eval-pod", e.userID, false)
+	browser := newFakeCDPBrowser(t)
+	e.sb.attachFakeBrowser(pod, browser)
+
+	bigUTF8 := strings.Repeat("β", 6000) // 6000 runes = 12000 bytes (> 8 KiB)
+
+	browser.evalHandler = func(ws *rawTestWS, expr string, params map[string]any) (map[string]any, map[string]any, time.Duration) {
+		switch expr {
+		case "window.webglStatus":
+			return map[string]any{
+				"result": map[string]any{
+					"type":  "object",
+					"value": map[string]any{"hasProg": true, "fps": 60},
+				},
+			}, nil, 0
+		case "42":
+			return map[string]any{
+				"result": map[string]any{"type": "number", "value": 42},
+			}, nil, 0
+		case "true":
+			return map[string]any{
+				"result": map[string]any{"type": "boolean", "value": true},
+			}, nil, 0
+		case "'running'":
+			return map[string]any{
+				"result": map[string]any{"type": "string", "value": "running"},
+			}, nil, 0
+		case "void 0":
+			return map[string]any{
+				"result": map[string]any{"type": "undefined"},
+			}, nil, 0
+		case "1/0":
+			return map[string]any{
+				"result": map[string]any{"type": "number", "unserializableValue": "Infinity"},
+			}, nil, 0
+		case "document.querySelector('canvas')":
+			return map[string]any{
+				"result": map[string]any{"type": "object", "className": "HTMLCanvasElement", "description": "canvas#stage"},
+			}, nil, 0
+		case "bigString":
+			return map[string]any{
+				"result": map[string]any{"type": "string", "value": bigUTF8},
+			}, nil, 0
+		case "throwBoom()":
+			// Also emit a console.error during evaluation to verify ConsoleErrors captures errors from eval/settle!
+			_ = ws.writeJSON(map[string]any{
+				"method": "Runtime.consoleAPICalled",
+				"params": map[string]any{
+					"type": "error",
+					"args": []map[string]any{{"type": "string", "value": "GL_INVALID_VALUE during throwBoom"}},
+				},
+			})
+			return map[string]any{
+				"result": map[string]any{"type": "object", "subtype": "error"},
+				"exceptionDetails": map[string]any{
+					"text":       "Uncaught (in promise)",
+					"url":        "http://127.0.0.1:3000/app.js",
+					"lineNumber": 27,
+					"exception": map[string]any{
+						"type":        "object",
+						"subtype":     "error",
+						"description": "Error: shader link failed",
+					},
+				},
+			}, nil, 0
+		case "hangForever()":
+			return map[string]any{
+				"result": map[string]any{"type": "undefined"},
+			}, nil, 300 * time.Millisecond
+		case "v8Terminated()":
+			return nil, map[string]any{"code": -32000, "message": "Execution was terminated"}, 0
+		default:
+			return map[string]any{"result": map[string]any{"type": "undefined"}}, nil, 0
+		}
+	}
+
+	cases := []struct {
+		expr string
+		want string
+	}{
+		{"window.webglStatus", `{"fps":60,"hasProg":true}`},
+		{"42", "42"},
+		{"true", "true"},
+		{"'running'", `"running"`},
+		{"void 0", "undefined"},
+		{"1/0", "Infinity"},
+		{"document.querySelector('canvas')", "canvas#stage"},
+	}
+	for _, tc := range cases {
+		res, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+			Port:   3000,
+			Path:   "/webgl",
+			EvalJS: tc.expr,
+		})
+		if err != nil {
+			t.Fatalf("EvalJS(%s) unexpected error: %v", tc.expr, err)
+		}
+		if res.EvalError != "" || res.EvalResult != tc.want {
+			t.Fatalf("EvalJS(%s) = (result=%q, err=%q), want %q", tc.expr, res.EvalResult, res.EvalError, tc.want)
+		}
+	}
+
+	// Verify Runtime.evaluate RPC parameters (awaitPromise, returnByValue, timeout=5000).
+	browser.mu.Lock()
+	firstCall := browser.evalCalls[0]
+	browser.mu.Unlock()
+	if firstCall["awaitPromise"] != true || firstCall["returnByValue"] != true || int(firstCall["timeout"].(float64)) != 5000 {
+		t.Fatalf("unexpected Runtime.evaluate params: %+v", firstCall)
+	}
+
+	// Verify 8 KiB / 8000-rune UTF-8 safe truncation with "…(truncated)" suffix.
+	bigRes, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		EvalJS: "bigString",
+	})
+	if err != nil {
+		t.Fatalf("EvalJS(bigString): %v", err)
+	}
+	if len(bigRes.EvalResult) > 8*1024 || utf8.RuneCountInString(bigRes.EvalResult) > 8000 ||
+		!utf8.ValidString(bigRes.EvalResult) || !strings.HasSuffix(bigRes.EvalResult, "…(truncated)") {
+		t.Fatalf("bigRes truncation invalid: bytes=%d runes=%d valid=%v suffix=%v",
+			len(bigRes.EvalResult), utf8.RuneCountInString(bigRes.EvalResult),
+			utf8.ValidString(bigRes.EvalResult), strings.HasSuffix(bigRes.EvalResult, "…(truncated)"))
+	}
+
+	// Exception thrown during EvalJS MUST NOT abort screenshot capture or ConsoleErrors!
+	excRes, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		EvalJS:            "throwBoom()",
+		CaptureScreenshot: true,
+		ScreenshotPath:    "/workspace/screenshots/after-eval-throw.png",
+	})
+	if err != nil {
+		t.Fatalf("EvalJS(throwBoom) should be non-fatal, got err=%v", err)
+	}
+	if excRes.EvalResult != "" || !strings.Contains(excRes.EvalError, "Uncaught (in promise) Error: shader link failed") || !strings.Contains(excRes.EvalError, "http://127.0.0.1:3000/app.js:27") {
+		t.Fatalf("unexpected EvalError on throw: %+v", excRes)
+	}
+	if excRes.ScreenshotPath != "/workspace/screenshots/after-eval-throw.png" || excRes.ScreenshotBytes <= 0 {
+		t.Fatalf("screenshot missing after EvalJS throw: %+v", excRes)
+	}
+	if _, ok := e.sb.readWrittenFile(pod.ID, "/workspace/screenshots/after-eval-throw.png"); !ok {
+		t.Fatal("screenshot file not written when EvalJS threw")
+	}
+	if len(excRes.ConsoleErrors) != 1 || excRes.ConsoleErrors[0] != "GL_INVALID_VALUE during throwBoom" {
+		t.Fatalf("expected console.error emitted during EvalJS to be included, got %+v", excRes.ConsoleErrors)
+	}
+
+	// EvalJS timeout (both RPC context deadline and V8 -32000 Execution was terminated) MUST populate EvalError cleanly and still capture screenshot!
+	e.srv.SetPreviewCDPEvalTimeout(60 * time.Millisecond)
+	toRes, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		EvalJS:            "hangForever()",
+		CaptureScreenshot: true,
+		ScreenshotPath:    "/workspace/screenshots/after-eval-timeout.png",
+	})
+	if err != nil {
+		t.Fatalf("EvalJS(hangForever) timeout should be non-fatal, got err=%v", err)
+	}
+	if !strings.Contains(toRes.EvalError, "timed out") || toRes.ScreenshotPath != "/workspace/screenshots/after-eval-timeout.png" {
+		t.Fatalf("unexpected EvalJS timeout result: %+v", toRes)
+	}
+	if len(toRes.ConsoleErrors) != 1 {
+		t.Fatalf("expected ConsoleErrors preserved on EvalJS timeout, got %+v", toRes.ConsoleErrors)
+	}
+
+	termRes, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		EvalJS: "v8Terminated()",
+	})
+	if err != nil || !strings.Contains(termRes.EvalError, "timed out") {
+		t.Fatalf("V8 Execution was terminated = (%+v, err=%v), want EvalError with 'timed out'", termRes, err)
+	}
+}
+
+func TestPreviewCDPWaitMSClampingCancellationAndOversizeEvalJS(t *testing.T) {
+	e := newCDPTestEnv(t, "fido", "")
+	pod := e.createPod("wait-pod", e.userID, false)
+	browser := newFakeCDPBrowser(t)
+	e.sb.attachFakeBrowser(pod, browser)
+
+	// 1. Oversize EvalJS (> 16 KiB, including whitespace-only > 16 KiB) is rejected before starting CDP.
+	for _, bigExpr := range []string{
+		strings.Repeat("x", 16*1024+1),
+		strings.Repeat(" ", 16*1024+1),
+	} {
+		if _, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+			Port:   3000,
+			EvalJS: bigExpr,
+		}); err == nil || !strings.Contains(err.Error(), "eval_js") {
+			t.Fatalf("expected oversize eval_js rejection, got err=%v", err)
+		}
+	}
+	browser.mu.Lock()
+	if len(browser.navigations) != 0 {
+		browser.mu.Unlock()
+		t.Fatalf("oversize eval_js must fail before navigating, got navigations=%v", browser.navigations)
+	}
+	browser.mu.Unlock()
+
+	// 2. WaitMS < 0 is clamped to 0 (returns immediately) and settle errors during positive WaitMS are captured before EvalJS/snapshot.
+	var settled atomic.Bool
+	browser.onNavigate = func(ws *rawTestWS, navURL string) {
+		if !strings.HasSuffix(navURL, "/settle") {
+			return
+		}
+		settled.Store(false)
+		go func() {
+			time.Sleep(35 * time.Millisecond)
+			settled.Store(true)
+			_ = ws.writeJSON(map[string]any{
+				"method": "Runtime.consoleAPICalled",
+				"params": map[string]any{
+					"type": "error",
+					"args": []map[string]any{{"type": "string", "value": "async first-frame settle error"}},
+				},
+			})
+		}()
+	}
+	browser.evalHandler = func(_ *rawTestWS, _ string, _ map[string]any) (map[string]any, map[string]any, time.Duration) {
+		return map[string]any{
+			"result": map[string]any{"type": "boolean", "value": settled.Load()},
+		}, nil, 0
+	}
+
+	tNeg := time.Now()
+	if _, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port:   3000,
+		Path:   "/neg",
+		WaitMS: -2000,
+	}); err != nil {
+		t.Fatalf("negative WaitMS: %v", err)
+	}
+	if d := time.Since(tNeg); d > 1*time.Second {
+		t.Fatalf("negative WaitMS slept %v, expected clamped to 0", d)
+	}
+
+	settleRes, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port:   3000,
+		Path:   "/settle",
+		WaitMS: 90,
+		EvalJS: "window.isSettled",
+	})
+	if err != nil {
+		t.Fatalf("settle WaitMS=90: %v", err)
+	}
+	if settleRes.EvalResult != "true" {
+		t.Fatalf("expected EvalJS to run AFTER WaitMS (settled=true), got EvalResult=%q", settleRes.EvalResult)
+	}
+	if len(settleRes.ConsoleErrors) != 1 || settleRes.ConsoleErrors[0] != "async first-frame settle error" {
+		t.Fatalf("expected async error during WaitMS to be captured, got %+v", settleRes.ConsoleErrors)
+	}
+
+	// 3. Context cancellation during WaitMS aborts promptly with ctx.Err().
+	browser.onNavigate = nil
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 70*time.Millisecond)
+	defer cancel()
+	tCancel := time.Now()
+	_, err = e.srv.DrivePodPreview(cancelCtx, pod, model.PreviewDriveRequest{
+		WaitMS: 5000,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitMS context cancellation err = %v, want DeadlineExceeded", err)
+	}
+	if d := time.Since(tCancel); d > 1*time.Second {
+		t.Fatalf("WaitMS context cancellation took %v, expected ~70ms", d)
+	}
+
+	// 4. WaitMS > 5000 (e.g. 12000) is clamped to 5000 ms (succeeds inside a 6.5s deadline!).
+	clampCtx, clampCancel := context.WithTimeout(context.Background(), 6500*time.Millisecond)
+	defer clampCancel()
+	tClamp := time.Now()
+	_, err = e.srv.DrivePodPreview(clampCtx, pod, model.PreviewDriveRequest{
+		WaitMS: 12000,
+	})
+	elapsed := time.Since(tClamp)
+	if err != nil {
+		t.Fatalf("WaitMS=12000 failed inside 6.5s context (not clamped to 5000ms!): err=%v elapsed=%v", err, elapsed)
+	}
+	if elapsed < 4800*time.Millisecond || elapsed >= 6500*time.Millisecond {
+		t.Fatalf("WaitMS=12000 clamped elapsed = %v, want ~5s [4.8s, 6.5s)", elapsed)
+	}
+
+	// 5. Full bot turn end-to-end: actor.Engine -> show_preview(eval_js, wait_ms, screenshot) -> Server.DrivePodPreview.
+	e2ePod := e.createPod("eval-e2e", e.userID, false)
+	e2eBrowser := newFakeCDPBrowser(t)
+	e2eBrowser.onNavigate = func(ws *rawTestWS, _ string) {
+		_ = ws.writeJSON(map[string]any{
+			"method": "Runtime.consoleAPICalled",
+			"params": map[string]any{
+				"type": "error",
+				"args": []map[string]any{{"type": "string", "value": "WebGL: warning promoted to error"}},
+			},
+		})
+	}
+	e2eBrowser.evalHandler = func(_ *rawTestWS, expr string, _ map[string]any) (map[string]any, map[string]any, time.Duration) {
+		return map[string]any{
+			"result": map[string]any{
+				"type":  "object",
+				"value": map[string]any{"expr": expr, "ready": true},
+			},
+		}, nil, 0
+	}
+	e.sb.attachFakeBrowserOnPort(e2ePod, 43999, e2eBrowser)
+
+	llm := &scriptedPreviewLLM{
+		toolArgs: `{"port":8088,"path":"/threejs","wait_ms":25,"eval_js":"window.sceneState","screenshot":"true"}`,
+	}
+	eng := actor.NewEngine(actor.Deps{
+		Cfg:       config.Config{MaxBotHops: 4, DefaultContextTokens: 8192},
+		Store:     e.st,
+		Sandbox:   e.sb,
+		LLM:       llm,
+		Compactor: compaction.NewCompactor(e.st, llm, 75, 35, 8192),
+		Hub:       e.hub,
+	})
+	eng.SetPreviewController(e.srv)
+	engCtx, engCancel := context.WithCancel(context.Background())
+	defer engCancel()
+	if err := eng.Start(engCtx); err != nil {
+		t.Fatalf("eng.Start: %v", err)
+	}
+	bot, err := e.st.CreateBot(engCtx, model.Bot{
+		PodID:       e2ePod.ID,
+		Name:        "glbot",
+		DisplayName: "GL Bot",
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+	if _, err := eng.SendUserMessage(engCtx, bot.ID, previewTestUser, "Verify WebGL scene"); err != nil {
+		t.Fatalf("SendUserMessage: %v", err)
+	}
+	waitUntil(t, 3*time.Second, func() bool {
+		llm.mu.Lock()
+		defer llm.mu.Unlock()
+		return len(llm.toolResults) >= 1
+	}, "bot received show_preview tool result")
+
+	llm.mu.Lock()
+	toolOut := llm.toolResults[0]
+	llm.mu.Unlock()
+	for _, want := range []string{
+		"Saved screenshot:",
+		`eval_result: {"expr":"window.sceneState","ready":true}`,
+		"console_errors (1):",
+		"- WebGL: warning promoted to error",
+	} {
+		if !strings.Contains(toolOut, want) {
+			t.Fatalf("e2e bot tool result missing %q:\n%s", want, toolOut)
+		}
+	}
+}
+
+func TestPreviewCDPFailedNavigateRetryDoesNotSkipNavigation(t *testing.T) {
+	e := newCDPTestEnv(t, "fido", "")
+	pod := e.createPod("nav-retry-pod", e.userID, false)
+	browser := newFakeCDPBrowser(t)
+	e.sb.attachFakeBrowser(pod, browser)
+
+	var attempts atomic.Int32
+	browser.navigateHandler = func(_ *rawTestWS, navURL string) (string, string, string) {
+		n := attempts.Add(1)
+		switch {
+		case navURL == "http://127.0.0.1:4123/app" && n == 1:
+			return "", "", "net::ERR_CONNECTION_REFUSED"
+		case navURL == "http://127.0.0.1:4123/broken" && n == 3:
+			return "", "", "net::ERR_CONNECTION_REFUSED"
+		default:
+			return "", "", ""
+		}
+	}
+	browser.evalHandler = func(_ *rawTestWS, expr string, _ map[string]any) (map[string]any, map[string]any, time.Duration) {
+		return map[string]any{"result": map[string]any{"type": "string", "value": expr}}, nil, 0
+	}
+
+	// 1. Initial navigation fails with net::ERR_CONNECTION_REFUSED.
+	_, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port: 4123,
+		Path: "/app",
+	})
+	if err == nil || !strings.Contains(err.Error(), "net::ERR_CONNECTION_REFUSED") {
+		t.Fatalf("first DrivePodPreview err = %v, want net::ERR_CONNECTION_REFUSED", err)
+	}
+
+	// 2. Retrying the exact same (port, path) MUST invoke Page.navigate again and succeed.
+	res, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port:   4123,
+		Path:   "/app",
+		EvalJS: "ready",
+	})
+	if err != nil {
+		t.Fatalf("retry DrivePodPreview failed: %v", err)
+	}
+	if res.Port != 4123 || res.Path != "/app" || res.EvalResult != `"ready"` {
+		t.Fatalf("unexpected retry DrivePodPreview result: %+v", res)
+	}
+	browser.mu.Lock()
+	navCount := len(browser.navigations)
+	browser.mu.Unlock()
+	if navCount != 2 {
+		t.Fatalf("Page.navigate count after retry = %d, want 2 (retry must not skip navigation)", navCount)
+	}
+
+	// 3. With a live page already loaded on /app, a failed navigation to /broken must neither
+	// poison s.path to /broken nor leak s.pendingNavURL.
+	_, err = e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port: 4123,
+		Path: "/broken",
+	})
+	if err == nil || !strings.Contains(err.Error(), "net::ERR_CONNECTION_REFUSED") {
+		t.Fatalf("third DrivePodPreview (/broken) err = %v, want net::ERR_CONNECTION_REFUSED", err)
+	}
+
+	// Emit a console error, then an in-page frameNavigated to /broken; if pendingNavURL had
+	// leaked from the failed /broken navigation, frameNavigated would wrongly preserve the error.
+	browser.emitConsoleAPI("error", []map[string]any{{"type": "string", "value": "stale-after-failed-nav"}})
+	waitUntil(t, 2*time.Second, func() bool {
+		snap, serr := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{})
+		return serr == nil && snap.Path == "/app" && len(snap.ConsoleErrors) == 1
+	}, "session still on /app with 1 console error")
+
+	// Retrying DrivePodPreview on (4123, "/broken") MUST invoke Page.navigate again.
+	resBroken, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port: 4123,
+		Path: "/broken",
+	})
+	if err != nil {
+		t.Fatalf("retry DrivePodPreview /broken failed: %v", err)
+	}
+	if resBroken.Port != 4123 || resBroken.Path != "/broken" || len(resBroken.ConsoleErrors) != 0 {
+		t.Fatalf("unexpected /broken retry result: %+v", resBroken)
+	}
+	browser.mu.Lock()
+	navCount = len(browser.navigations)
+	browser.mu.Unlock()
+	if navCount != 4 {
+		t.Fatalf("Page.navigate count after /broken retry = %d, want 4", navCount)
+	}
+
+	// Verify pendingNavURL was also cleared on failed navigation even without a retry:
+	// force /next to fail, emit an error, then emit an unexpected frameNavigated for /next.
+	browser.mu.Lock()
+	browser.navigateHandler = func(_ *rawTestWS, _ string) (string, string, string) {
+		return "", "", "net::ERR_CONNECTION_REFUSED"
+	}
+	browser.mu.Unlock()
+	if _, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port: 4123,
+		Path: "/next",
+	}); err == nil || !strings.Contains(err.Error(), "net::ERR_CONNECTION_REFUSED") {
+		t.Fatalf("expected /next failure, got %v", err)
+	}
+	browser.emitConsoleAPI("error", []map[string]any{{"type": "string", "value": "should-clear-on-frame-nav"}})
+	waitUntil(t, 2*time.Second, func() bool {
+		snap, serr := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{})
+		return serr == nil && len(snap.ConsoleErrors) == 1
+	}, "error recorded before unexpected frameNavigated")
+	browser.emitUnexpectedTopNav("http://127.0.0.1:4123/next")
+	waitUntil(t, 2*time.Second, func() bool {
+		snap, serr := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{})
+		return serr == nil && snap.Path == "/next" && len(snap.ConsoleErrors) == 0
+	}, "unexpected frameNavigated to /next cleared consoleErrors (pendingNavURL was not leaked)")
+}
+
+func TestPreviewCDPEvalJSParentDeadlineAndPodLockPropagation(t *testing.T) {
+	e := newCDPTestEnv(t, "fido", "")
+
+	// 1. Parent context.DeadlineExceeded during eval_js MUST return context.DeadlineExceeded,
+	// not be swallowed as a non-fatal 5s EvalError.
+	pod := e.createPod("eval-deadline-pod", e.userID, false)
+	browser := newFakeCDPBrowser(t)
+	e.sb.attachFakeBrowser(pod, browser)
+	e.srv.SetPreviewCDPEvalTimeout(5 * time.Second)
+
+	browser.evalHandler = func(_ *rawTestWS, expr string, _ map[string]any) (map[string]any, map[string]any, time.Duration) {
+		if expr == "slowParent()" {
+			return map[string]any{"result": map[string]any{"type": "string", "value": "late"}}, nil, 400 * time.Millisecond
+		}
+		return map[string]any{"result": map[string]any{"type": "undefined"}}, nil, 0
+	}
+	if _, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port: 3000,
+		Path: "/app",
+	}); err != nil {
+		t.Fatalf("initial navigate: %v", err)
+	}
+
+	parentCtx, parentCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer parentCancel()
+	t0 := time.Now()
+	_, err := e.srv.DrivePodPreview(parentCtx, pod, model.PreviewDriveRequest{
+		EvalJS: "slowParent()",
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("parent deadline during eval_js err = %v, want context.DeadlineExceeded", err)
+	}
+	if d := time.Since(t0); d > 1*time.Second {
+		t.Fatalf("parent deadline took %v, expected ~60ms", d)
+	}
+
+	// 2. Unexpected CDP disconnect mid-eval (CaptureScreenshot=false) MUST propagate error,
+	// not return (out, nil) with EvalError="preview cdp: connection closed".
+	discPod := e.createPod("eval-disc-pod", e.userID, false)
+	discBrowser := newFakeCDPBrowser(t)
+	e.sb.attachFakeBrowser(discPod, discBrowser)
+	if _, err := e.srv.DrivePodPreview(context.Background(), discPod, model.PreviewDriveRequest{
+		Port: 3000,
+		Path: "/app",
+	}); err != nil {
+		t.Fatalf("discPod initial navigate: %v", err)
+	}
+	discBrowser.evalHandler = func(ws *rawTestWS, _ string, _ map[string]any) (map[string]any, map[string]any, time.Duration) {
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			ws.close()
+		}()
+		return map[string]any{"result": map[string]any{"type": "undefined"}}, nil, 2 * time.Second
+	}
+	if _, err := e.srv.DrivePodPreview(context.Background(), discPod, model.PreviewDriveRequest{
+		EvalJS:            "dropMidEval()",
+		CaptureScreenshot: false,
+	}); err == nil {
+		t.Fatal("CDP disconnect mid-eval returned nil error; expected fatal errCDPClosed")
+	}
+
+	// 3. Locking an encrypted Pod mid-eval (CaptureScreenshot=false) MUST return model.ErrPodLocked.
+	encPod := e.createPod("eval-lock-pod", e.userID, true)
+	var dek [32]byte
+	for i := range dek {
+		dek[i] = byte(i + 7)
+	}
+	e.vt.UnlockPodWithDEK(encPod, dek[:])
+	encBrowser := newFakeCDPBrowser(t)
+	e.sb.attachFakeBrowser(encPod, encBrowser)
+
+	if _, err := e.srv.DrivePodPreview(context.Background(), encPod, model.PreviewDriveRequest{
+		Port: 3000,
+		Path: "/secret",
+	}); err != nil {
+		t.Fatalf("encPod initial navigate: %v", err)
+	}
+
+	evalStarted := make(chan struct{}, 1)
+	encBrowser.evalHandler = func(_ *rawTestWS, expr string, _ map[string]any) (map[string]any, map[string]any, time.Duration) {
+		if expr == "waitForLock()" {
+			select {
+			case evalStarted <- struct{}{}:
+			default:
+			}
+			return map[string]any{"result": map[string]any{"type": "string", "value": "secret-data"}}, nil, 2 * time.Second
+		}
+		return map[string]any{"result": map[string]any{"type": "undefined"}}, nil, 0
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, derr := e.srv.DrivePodPreview(context.Background(), encPod, model.PreviewDriveRequest{
+			EvalJS:            "waitForLock()",
+			CaptureScreenshot: false,
+		})
+		errCh <- derr
+	}()
+
+	select {
+	case <-evalStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Runtime.evaluate to start")
+	}
+	lockRR := e.doMain(http.MethodPost, "/api/pods/"+encPod.ID+"/lock", "")
+	if lockRR.Code != http.StatusOK {
+		t.Fatalf("POST lock = %d %s", lockRR.Code, lockRR.Body.String())
+	}
+
+	select {
+	case derr := <-errCh:
+		if !errors.Is(derr, model.ErrPodLocked) {
+			t.Fatalf("DrivePodPreview during Pod lock err = %v, want model.ErrPodLocked", derr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for DrivePodPreview to abort on Pod lock")
+	}
+
+	// 4. Locking an encrypted Pod right after eval_js completes (before drive() returns, without
+	// closing CDP first) MUST still fail with model.ErrPodLocked via the final lock re-check.
+	e.vt.UnlockPodWithDEK(encPod, dek[:])
+	encBrowser2 := newFakeCDPBrowser(t)
+	e.sb.attachFakeBrowser(encPod, encBrowser2)
+	if _, err := e.srv.DrivePodPreview(context.Background(), encPod, model.PreviewDriveRequest{
+		Port: 3000,
+		Path: "/secret2",
+	}); err != nil {
+		t.Fatalf("encPod second navigate: %v", err)
+	}
+	encBrowser2.evalHandler = func(_ *rawTestWS, _ string, _ map[string]any) (map[string]any, map[string]any, time.Duration) {
+		e.vt.LockPod(encPod.ID)
+		return map[string]any{"result": map[string]any{"type": "string", "value": "must-not-leak"}}, nil, 0
+	}
+	resLocked, err := e.srv.DrivePodPreview(context.Background(), encPod, model.PreviewDriveRequest{
+		EvalJS:            "readSecret()",
+		CaptureScreenshot: false,
+	})
+	if !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("DrivePodPreview when locked before return = (%+v, err=%v), want model.ErrPodLocked", resLocked, err)
+	}
+}
+
+func TestPreviewCDPPendingNavURLCanonicalMatching(t *testing.T) {
+	e := newCDPTestEnv(t, "fido", "")
+	pod := e.createPod("canon-nav-pod", e.userID, false)
+	browser := newFakeCDPBrowser(t)
+	e.sb.attachFakeBrowser(pod, browser)
+
+	emitPreCommitErr := func(ws *rawTestWS, msg string) {
+		_ = ws.writeJSON(map[string]any{
+			"method": "Runtime.consoleAPICalled",
+			"params": map[string]any{
+				"type": "error",
+				"args": []map[string]any{{"type": "string", "value": msg}},
+			},
+		})
+	}
+
+	browser.navigateHandler = func(ws *rawTestWS, navURL string) (string, string, string) {
+		switch navURL {
+		case "http://127.0.0.1:80/app":
+			// Chromium omits default :80 in Page.frameNavigated frame.url.
+			emitPreCommitErr(ws, "pre-commit-port80-err")
+			return "http://127.0.0.1/app", "", ""
+		case "http://127.0.0.1:8080/app#tab":
+			// Chromium splits #fragment into frame.urlFragment.
+			emitPreCommitErr(ws, "pre-commit-fragment-err")
+			return "http://127.0.0.1:8080/app", "#tab", ""
+		case "http://127.0.0.1:80/app?v=2#sec":
+			// Both :80 omission and #fragment split simultaneously.
+			emitPreCommitErr(ws, "pre-commit-port80-frag-err")
+			return "http://127.0.0.1/app?v=2", "#sec", ""
+		case "http://127.0.0.1:8080/start":
+			// Server-side redirect to a different path still clears pre-commit errors.
+			emitPreCommitErr(ws, "pre-redirect-err")
+			return "http://127.0.0.1:8080/redirected", "", ""
+		default:
+			return "", "", ""
+		}
+	}
+
+	// 1. Port-80 omission matches s.pendingNavURL and preserves pre-commit console error.
+	resPort80, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port: 80,
+		Path: "/app",
+	})
+	if err != nil {
+		t.Fatalf("DrivePodPreview port 80: %v", err)
+	}
+	if len(resPort80.ConsoleErrors) != 1 || resPort80.ConsoleErrors[0] != "pre-commit-port80-err" {
+		t.Fatalf("port 80 canonical match lost pre-commit error: got %+v", resPort80.ConsoleErrors)
+	}
+
+	// 2. Fragment split into frame.urlFragment matches s.pendingNavURL and preserves pre-commit error + path.
+	resFrag, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port: 8080,
+		Path: "/app#tab",
+	})
+	if err != nil {
+		t.Fatalf("DrivePodPreview /app#tab: %v", err)
+	}
+	if resFrag.Path != "/app#tab" || len(resFrag.ConsoleErrors) != 1 || resFrag.ConsoleErrors[0] != "pre-commit-fragment-err" {
+		t.Fatalf("fragment canonical match failed: path=%q errors=%+v", resFrag.Path, resFrag.ConsoleErrors)
+	}
+
+	// 3. Combined port-80 omission + query + urlFragment split matches cleanly.
+	resCombo, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port: 80,
+		Path: "/app?v=2#sec",
+	})
+	if err != nil {
+		t.Fatalf("DrivePodPreview port 80 + query + fragment: %v", err)
+	}
+	if resCombo.Port != 80 || resCombo.Path != "/app?v=2#sec" || len(resCombo.ConsoleErrors) != 1 || resCombo.ConsoleErrors[0] != "pre-commit-port80-frag-err" {
+		t.Fatalf("combined canonical match failed: %+v", resCombo)
+	}
+
+	// 4. Different target path (redirect) does NOT match s.pendingNavURL and clears errors.
+	resRedir, err := e.srv.DrivePodPreview(context.Background(), pod, model.PreviewDriveRequest{
+		Port: 8080,
+		Path: "/start",
+	})
+	if err != nil {
+		t.Fatalf("DrivePodPreview redirect: %v", err)
+	}
+	if len(resRedir.ConsoleErrors) != 0 {
+		t.Fatalf("redirect to different path should clear consoleErrors, got %+v", resRedir.ConsoleErrors)
 	}
 }
