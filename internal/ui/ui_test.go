@@ -3006,3 +3006,568 @@ sandbox.runtimeTab = runtimeTab;
 		t.Fatalf("Pod Firewall UI VM test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestWorkspaceLayoutMoveBeforePreservesPreviewState(t *testing.T) {
+	h := Handler()
+	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d", rec.Code)
+	}
+	appJS := rec.Body.String()
+
+	if !strings.Contains(appJS, "function moveDOMNodePreservingState(targetParent, node)") {
+		t.Fatal("app.js missing moveDOMNodePreservingState helper")
+	}
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for workspace moveBefore VM test")
+	}
+
+	sliceSection := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	section1c := sliceSection("// 1c. Right Sidebar Singleton Tiling", "function computeChatTilingCollapsed()")
+	wsDomSection := sliceSection("const wsTileElsByPane = new WeakMap();", "function applyWorkspaceSplit(pane)")
+	section9c := sliceSection("// 9c. Pod Preview", "function observeTerminalResize(ctrl)")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+function makeClassList(initial = []) {
+  const set = new Set(initial.filter(Boolean));
+  return {
+    add(...xs) { xs.forEach((x) => x && set.add(x)); },
+    remove(...xs) { xs.forEach((x) => set.delete(x)); },
+    toggle(x, force) {
+      const on = force === undefined ? !set.has(x) : Boolean(force);
+      if (on) set.add(x);
+      else set.delete(x);
+      return on;
+    },
+    contains(x) { return set.has(x); },
+    replaceAll(cls) {
+      set.clear();
+      String(cls || "").split(/\s+/).filter(Boolean).forEach((c) => set.add(c));
+    },
+    toString() { return [...set].join(" "); },
+  };
+}
+
+let moveBeforeMode = "enabled"; // "enabled" | "absent" | "throw"
+const hostEvents = [];
+
+class MockNode {
+  constructor(tagName, ownerDoc) {
+    this.tagName = String(tagName || "DIV").toUpperCase();
+    this.ownerDocument = ownerDoc;
+    this.parentNode = null;
+    this.parentElement = null;
+    this.childNodes = [];
+    this.id = "";
+    this._classList = makeClassList();
+    this.dataset = {};
+    this.style = {};
+    this.attrs = new Map();
+    this.hidden = false;
+    this._rawInnerHTML = "";
+  }
+  get className() {
+    return this._classList.toString();
+  }
+  set className(v) {
+    this._classList.replaceAll(v);
+  }
+  get classList() {
+    return this._classList;
+  }
+  get children() {
+    return this.childNodes;
+  }
+  get firstChild() {
+    return this.childNodes[0] || null;
+  }
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === this.ownerDocument) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  setAttribute(k, v) {
+    this.attrs.set(k, String(v));
+    if (k === "id") this.id = String(v);
+    if (k === "hidden") this.hidden = true;
+  }
+  getAttribute(k) {
+    if (k === "id" && this.id) return this.id;
+    return this.attrs.has(k) ? this.attrs.get(k) : null;
+  }
+  removeChild(child) {
+    const idx = this.childNodes.indexOf(child);
+    if (idx < 0) throw new Error("NotFoundError: child not in parent");
+    if (child.id === "ws-pod-preview-host") {
+      hostEvents.push({ op: "removeChild", fromId: this.id || this.className });
+    }
+    this.childNodes.splice(idx, 1);
+    child.parentNode = null;
+    child.parentElement = null;
+    return child;
+  }
+  appendChild(child) {
+    const prevParent = child.parentNode;
+    const prevConnected = child.isConnected;
+    if (child.id === "ws-pod-preview-host") {
+      hostEvents.push({
+        op: "appendChild",
+        targetId: this.id || this.className,
+        targetConnected: this.isConnected,
+        oldParentConnected: Boolean(prevParent && prevParent.isConnected),
+        prevConnected,
+      });
+    }
+    if (prevParent) {
+      const idx = prevParent.childNodes.indexOf(child);
+      if (idx >= 0) prevParent.childNodes.splice(idx, 1);
+    }
+    child.parentNode = this;
+    child.parentElement = this === this.ownerDocument ? null : this;
+    this.childNodes.push(child);
+    return child;
+  }
+  get innerHTML() {
+    return this._rawInnerHTML;
+  }
+  set innerHTML(html) {
+    this._rawInnerHTML = String(html || "");
+    this.childNodes = [];
+    // Parse ensureWorkspacePaneDOM & createWsTileEl templates into real MockNodes.
+    if (this._rawInnerHTML.includes('id="ws-tile-root"')) {
+      const switcher = new MockNode("div", this.ownerDocument);
+      switcher.id = "ws-top-switcher";
+      switcher.className = "ws-top-switcher";
+      const tileRoot = new MockNode("div", this.ownerDocument);
+      tileRoot.id = "ws-tile-root";
+      tileRoot.className = "ws-tile-root";
+      const park = new MockNode("div", this.ownerDocument);
+      park.id = "ws-tool-park";
+      park.className = "ws-tool-park";
+      park.hidden = true;
+      for (const [id, cls] of [
+        ["ws-files-host", "ws-files-host"],
+        ["ws-terminal-host", "ws-terminal-host"],
+        ["ws-pod-preview-host", "ws-pod-preview-host"],
+      ]) {
+        const h = new MockNode("div", this.ownerDocument);
+        h.id = id;
+        h.className = cls;
+        h.hidden = true;
+        park.appendChild(h);
+      }
+      this.appendChild(switcher);
+      this.appendChild(tileRoot);
+      this.appendChild(park);
+    } else if (this._rawInnerHTML.includes('class="ws-tile-body"')) {
+      const head = new MockNode("div", this.ownerDocument);
+      head.className = "ws-tile-head";
+      const statusSlot = new MockNode("span", this.ownerDocument);
+      statusSlot.className = "ws-tile-status-slot";
+      head.appendChild(statusSlot);
+      const body = new MockNode("div", this.ownerDocument);
+      body.className = "ws-tile-body";
+      const ov = new MockNode("div", this.ownerDocument);
+      ov.className = "ws-tile-drop-overlay";
+      ov.hidden = true;
+      this.appendChild(head);
+      this.appendChild(body);
+      this.appendChild(ov);
+    }
+  }
+  matches(sel) {
+    if (sel.startsWith("#")) return this.id === sel.slice(1);
+    const splitMatch = sel.match(/^\.ws-tile-split\[data-ws-split-id="([^"]+)"\]$/);
+    if (splitMatch) {
+      return this.classList.contains("ws-tile-split") && this.dataset.wsSplitId === splitMatch[1];
+    }
+    if (sel.startsWith(".")) return this.classList.contains(sel.slice(1));
+    return false;
+  }
+  querySelector(sel) {
+    for (const child of this.childNodes) {
+      if (child.matches(sel)) return child;
+      const found = child.querySelector(sel);
+      if (found) return found;
+    }
+    return null;
+  }
+}
+
+Object.defineProperty(MockNode.prototype, "moveBefore", {
+  configurable: true,
+  get() {
+    if (moveBeforeMode === "absent") return undefined;
+    return function moveBefore(node, refNode) {
+      if (moveBeforeMode === "throw") {
+        throw new Error("HierarchyRequestError: simulated moveBefore rejection");
+      }
+      if (!this.isConnected || !node.isConnected) {
+        throw new Error("HierarchyRequestError: moveBefore requires both nodes to be connected");
+      }
+      const oldParent = node.parentNode;
+      const tileRoot = doc.querySelector("#ws-tile-root");
+      if (node.id === "ws-pod-preview-host") {
+        hostEvents.push({
+          op: "moveBefore",
+          refNode,
+          oldParentId: oldParent ? (oldParent.id || oldParent.className) : "",
+          newParentId: this.id || this.className,
+          oldParentConnected: Boolean(oldParent && oldParent.isConnected),
+          newParentConnected: Boolean(this.isConnected),
+          oldParentInTileRoot: Boolean(tileRoot && oldParent && tileRoot.contains(oldParent)),
+          newParentInTileRoot: Boolean(tileRoot && tileRoot.contains(this)),
+          nodeConnected: Boolean(node.isConnected),
+        });
+      }
+      if (oldParent) {
+        const idx = oldParent.childNodes.indexOf(node);
+        if (idx >= 0) oldParent.childNodes.splice(idx, 1);
+      }
+      node.parentNode = this;
+      node.parentElement = this;
+      if (refNode === null || refNode === undefined) {
+        this.childNodes.push(node);
+      } else {
+        const rIdx = this.childNodes.indexOf(refNode);
+        if (rIdx < 0) throw new Error("NotFoundError");
+        this.childNodes.splice(rIdx, 0, node);
+      }
+    };
+  },
+});
+
+const doc = new MockNode("#document", null);
+doc.ownerDocument = doc;
+doc.createElement = (tag) => new MockNode(tag, doc);
+doc.body = new MockNode("body", doc);
+doc.appendChild(doc.body);
+
+const pane = new MockNode("aside", doc);
+pane.id = "workspace-pane";
+pane.clientWidth = 820;
+doc.body.appendChild(pane);
+
+const resizerEl = new MockNode("div", doc);
+resizerEl.id = "workspace-resizer";
+doc.body.appendChild(resizerEl);
+
+const mainEl = new MockNode("main", doc);
+mainEl.id = "main";
+doc.body.appendChild(mainEl);
+
+const store = new Map();
+const podObj = { id: "pod-1", locked: false, vm_status: { tmux_active: true } };
+let narrowMode = false;
+
+const sandbox = {
+  WS_TILE_LAYOUT_KEY: "ratchet.wsTileLayout",
+  WS_TILE_RATIO_MIN: 0.15,
+  WS_TILE_RATIO_MAX: 0.85,
+  WS_TILE_WIDE_SPLIT_MIN_PX: 720,
+  WS_VALID_TOOLS: ["files", "terminal", "preview"],
+  wsTileNodeSeq: 0,
+  document: doc,
+  window: { innerWidth: 1440, addEventListener() {} },
+  CSS: { escape: (s) => String(s) },
+  requestAnimationFrame: () => {},
+  state: {
+    pods: [podObj],
+    wsTileRoot: null,
+    wsLastFocusedTool: "preview",
+    podPreviewEnabled: true,
+    podPreviewCdpEnabled: false,
+    workspaceSplitPx: null,
+    mobileActivePane: "chat",
+  },
+  $: (sel) => doc.querySelector(sel),
+  esc: (s) => String(s ?? ""),
+  escAttr: (s) => String(s ?? ""),
+  storageGet: (k) => (store.has(k) ? store.get(k) : null),
+  storageSet: (k, v) => { store.set(k, String(v)); },
+  storageRemove: (k) => { store.delete(k); },
+  isNarrowWorkspace: () => narrowMode,
+  workspaceBreakpoint: () => (narrowMode ? "phone" : "wide"),
+  selectedPod: () => podObj,
+  selectedBot: () => null,
+  updateThreadHead: () => {},
+  syncWorkspacePane: () => {},
+  syncResponsiveChatTiling: () => {},
+  applyWorkspaceSplit: () => {},
+  renderWsTopSwitcher: () => "<div>switcher</div>",
+  syncFilesLayoutClasses: () => {},
+  focusActiveTerminal: () => {},
+  fitActiveTerminal: () => {},
+  isPodLocked: (p) => Boolean(p && p.locked),
+  toast: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  fetch: async () => ({ ok: true }),
+  api: async (url) => {
+    if (url.endsWith("/preview")) {
+      return { enabled: true, domain: "preview.test", origin_template: "https://{port}-key.preview.test" };
+    }
+    if (url.endsWith("/preview/sessions")) {
+      return { origin: "https://3000-key.preview.test", url: "https://3000-key.preview.test/__ratchet_preview/enter?t=tok&next=%2F" };
+    }
+    return {};
+  },
+};
+
+vm.createContext(sandbox);
+vm.runInContext(process.env.SECTION_1C, sandbox);
+vm.runInContext(process.env.WS_DOM_SECTION, sandbox);
+vm.runInContext(process.env.SECTION_9C, sandbox);
+
+(async () => {
+  // 1. Open Split(preview, terminal)
+  vm.runInContext('openWsTool("preview")', sandbox);
+  vm.runInContext('openWsTool("terminal")', sandbox);
+
+  const tileRoot = doc.querySelector("#ws-tile-root");
+  const toolPark = doc.querySelector("#ws-tool-park");
+  const previewHost = doc.querySelector("#ws-pod-preview-host");
+  const terminalHost = doc.querySelector("#ws-terminal-host");
+  assert.ok(tileRoot && toolPark && previewHost && terminalHost);
+  assert.equal(tileRoot.contains(previewHost), true);
+  assert.equal(tileRoot.contains(terminalHost), true);
+  assert.equal(previewHost.hidden, false);
+  assert.equal(terminalHost.hidden, false);
+
+  // 2. Topology change: Split(preview, terminal) -> close terminal -> Leaf(preview)
+  hostEvents.length = 0;
+  vm.runInContext('closeWsTool("terminal")', sandbox);
+
+  assert.equal(hostEvents.length, 1, "preview host must be moved exactly once during Split -> Leaf collapse");
+  assert.equal(hostEvents[0].op, "moveBefore", "moveBefore must be used instead of appendChild/detach");
+  assert.equal(hostEvents[0].refNode, null);
+  assert.equal(hostEvents[0].oldParentConnected, true, "old leaf body must still be connected when moveBefore runs");
+  assert.equal(hostEvents[0].newParentConnected, true, "new leaf body must already be connected when moveBefore runs");
+  assert.equal(hostEvents[0].oldParentInTileRoot, true, "old leaf body must still be inside #ws-tile-root when moveBefore runs");
+  assert.equal(hostEvents[0].newParentInTileRoot, true, "new leaf body must already be inside #ws-tile-root when moveBefore runs");
+  assert.equal(hostEvents[0].nodeConnected, true);
+  assert.equal(
+    hostEvents.some((e) => e.newParentId === "ws-tool-park" || e.targetId === "ws-tool-park"),
+    false,
+    "#ws-pod-preview-host must NEVER be parked in #ws-tool-park while remaining mounted"
+  );
+  assert.equal(tileRoot.childNodes.length, 1, "old split wrapper must be removed after live hosts move");
+  assert.equal(tileRoot.childNodes[0].classList.contains("ws-tile"), true);
+  assert.equal(tileRoot.contains(previewHost), true);
+  assert.equal(previewHost.hidden, false);
+  assert.equal(terminalHost.parentElement, toolPark, "closed terminal host must be parked in #ws-tool-park");
+  assert.equal(terminalHost.hidden, true);
+
+  // 3. Topology change: Leaf(preview) -> open files -> Split(preview, files), then swap -> Split(files, preview)
+  hostEvents.length = 0;
+  vm.runInContext('openWsTool("files")', sandbox);
+  assert.equal(hostEvents.length, 1);
+  assert.equal(hostEvents[0].op, "moveBefore");
+  assert.equal(hostEvents[0].oldParentInTileRoot, true);
+  assert.equal(hostEvents[0].newParentInTileRoot, true);
+  assert.equal(tileRoot.childNodes.length, 1);
+
+  hostEvents.length = 0;
+  vm.runInContext('const res = applyWsTileDrop(state.wsTileRoot, "preview", "center", "files"); state.wsTileRoot = res.root; applyWorkspaceLayout();', sandbox);
+  assert.equal(hostEvents.length, 1);
+  assert.equal(hostEvents[0].op, "moveBefore");
+  assert.equal(hostEvents[0].oldParentInTileRoot, true);
+  assert.equal(hostEvents[0].newParentInTileRoot, true);
+  assert.equal(tileRoot.contains(previewHost), true);
+
+  // 3b. 3-tile nested split & collapse: Split(files, Split(preview, terminal)) -> close terminal -> Split(files, preview)
+  hostEvents.length = 0;
+  vm.runInContext('state.wsLastFocusedTool = "preview"; openWsTool("terminal");', sandbox);
+  assert.equal(vm.runInContext("collectWsTileLeaves(state.wsTileRoot).length", sandbox), 3);
+  assert.equal(hostEvents.length, 1);
+  assert.equal(hostEvents[0].op, "moveBefore");
+  assert.equal(hostEvents[0].oldParentInTileRoot, true);
+  assert.equal(hostEvents[0].newParentInTileRoot, true);
+  assert.equal(hostEvents.some((e) => e.newParentId === "ws-tool-park"), false);
+
+  hostEvents.length = 0;
+  vm.runInContext('closeWsTool("terminal")', sandbox);
+  assert.equal(vm.runInContext("collectWsTileLeaves(state.wsTileRoot).length", sandbox), 2);
+  assert.equal(hostEvents.length, 1, "3-tile nested collapse must move preview host once");
+  assert.equal(hostEvents[0].op, "moveBefore");
+  assert.equal(hostEvents[0].oldParentInTileRoot, true);
+  assert.equal(hostEvents[0].newParentInTileRoot, true);
+  assert.equal(hostEvents.some((e) => e.newParentId === "ws-tool-park"), false);
+  assert.equal(tileRoot.contains(previewHost), true);
+  assert.equal(terminalHost.parentElement, toolPark);
+
+  // 3c. Narrow <-> Desktop transitions (mobileActivePane="preview" -> "chat" -> desktop Split(files, preview))
+  hostEvents.length = 0;
+  narrowMode = true;
+  vm.runInContext('state.mobileActivePane = "preview"; applyWorkspaceLayout();', sandbox);
+  assert.equal(hostEvents.length, 1);
+  assert.equal(hostEvents[0].op, "moveBefore");
+  assert.equal(hostEvents[0].oldParentInTileRoot, true);
+  assert.equal(hostEvents[0].newParentInTileRoot, true);
+  assert.equal(tileRoot.contains(previewHost), true);
+  assert.equal(previewHost.hidden, false);
+
+  hostEvents.length = 0;
+  vm.runInContext('state.mobileActivePane = "chat"; applyWorkspaceLayout();', sandbox);
+  assert.equal(pane.hidden, true);
+  assert.equal(pane.dataset.wsTopologyKey, "HIDDEN");
+  assert.equal(tileRoot.childNodes.length, 0);
+  assert.equal(hostEvents.length, 1);
+  assert.equal(hostEvents[0].op, "moveBefore", "parking on mobile chat switch must use moveBefore before old child removal");
+  assert.equal(hostEvents[0].oldParentInTileRoot, true);
+  assert.equal(hostEvents[0].oldParentConnected, true);
+  assert.equal(hostEvents[0].newParentId, "ws-tool-park");
+  assert.equal(hostEvents[0].newParentConnected, true);
+  assert.equal(previewHost.parentElement, toolPark);
+  assert.equal(previewHost.hidden, true);
+
+  hostEvents.length = 0;
+  narrowMode = false;
+  vm.runInContext("applyWorkspaceLayout();", sandbox);
+  assert.equal(pane.hidden, false);
+  assert.equal(hostEvents.length, 1);
+  assert.equal(hostEvents[0].op, "moveBefore", "returning to desktop split must moveBefore from #ws-tool-park into live leaf");
+  assert.equal(hostEvents[0].oldParentId, "ws-tool-park");
+  assert.equal(hostEvents[0].oldParentConnected, true);
+  assert.equal(hostEvents[0].newParentInTileRoot, true);
+  assert.equal(hostEvents[0].newParentConnected, true);
+  assert.equal(tileRoot.contains(previewHost), true);
+  assert.equal(previewHost.hidden, false);
+
+  // 3d. Closing the last open tile on desktop (showPane === false):
+  vm.runInContext('closeWsTool("files")', sandbox);
+  assert.equal(vm.runInContext("collectWsTileLeaves(state.wsTileRoot).length", sandbox), 1);
+  hostEvents.length = 0;
+  vm.runInContext('closeWsTool("preview")', sandbox);
+  assert.equal(pane.hidden, true);
+  assert.equal(pane.dataset.wsTopologyKey, "HIDDEN");
+  assert.equal(tileRoot.childNodes.length, 0);
+  assert.equal(hostEvents.length, 1);
+  assert.equal(hostEvents[0].op, "moveBefore", "closing last tile must park preview host via moveBefore before removing old wrapper");
+  assert.equal(hostEvents[0].oldParentInTileRoot, true);
+  assert.equal(hostEvents[0].oldParentConnected, true);
+  assert.equal(hostEvents[0].newParentId, "ws-tool-park");
+  assert.equal(hostEvents[0].newParentConnected, true);
+  assert.equal(previewHost.parentElement, toolPark);
+  assert.equal(previewHost.hidden, true);
+
+  // Re-open Split(files, preview) for step 4 fallback assertions:
+  vm.runInContext('openWsTool("files"); openWsTool("preview");', sandbox);
+  assert.equal(tileRoot.contains(previewHost), true);
+
+  // 4. Fallback when moveBefore is absent (e.g., Firefox / Safari / older Chromium):
+  moveBeforeMode = "absent";
+  hostEvents.length = 0;
+  vm.runInContext('closeWsTool("files")', sandbox);
+  assert.equal(hostEvents.length, 1);
+  assert.equal(hostEvents[0].op, "appendChild", "must fall back cleanly to appendChild when moveBefore is absent");
+  assert.equal(hostEvents[0].targetConnected, true);
+  assert.equal(hostEvents[0].oldParentConnected, true);
+  assert.equal(
+    hostEvents.some((e) => e.targetId === "ws-tool-park"),
+    false,
+    "#ws-pod-preview-host must NEVER be parked in #ws-tool-park on fallback path either"
+  );
+  assert.equal(tileRoot.childNodes.length, 1);
+  assert.equal(tileRoot.contains(previewHost), true);
+
+  // 5. Fallback when moveBefore throws:
+  moveBeforeMode = "throw";
+  hostEvents.length = 0;
+  vm.runInContext('openWsTool("terminal")', sandbox);
+  assert.equal(hostEvents.length, 1);
+  assert.equal(hostEvents[0].op, "appendChild", "must catch moveBefore exception and fall back to appendChild");
+  assert.equal(tileRoot.contains(previewHost), true);
+
+  // 6. Verify lastAuthRetry single-retry guard & explicit reload reset in Section 9c:
+  const fakeWin = {};
+  const fakeFrame = {
+    _src: "",
+    contentWindow: fakeWin,
+    get src() { return this._src; },
+    set src(v) { this._src = v; },
+    getAttribute(k) { return k === "src" ? (this._src || null) : null; },
+  };
+  const fakeOverlay = { innerHTML: "", hidden: true };
+  const fakeBody = { dataset: {} };
+  const fakeForm = { elements: { port: { value: "3000", focus() {} }, path: { value: "/" } } };
+  previewHost.dataset.podId = "pod-1";
+  previewHost.querySelector = (sel) => {
+    if (sel === "iframe.pod-preview-frame") return fakeFrame;
+    if (sel === ".pod-preview-overlay") return fakeOverlay;
+    if (sel === ".pod-preview-body") return fakeBody;
+    if (sel === "form.pod-preview-bar") return fakeForm;
+    return null;
+  };
+
+  vm.runInContext('podPreview.podId = "pod-1"; podPreview.mode = "iframe";', sandbox);
+  await vm.runInContext('loadPodPreview("pod-1", 3000, "/")', sandbox);
+  assert.equal(vm.runInContext("podPreview.status", sandbox), "live");
+  assert.equal(vm.runInContext("podPreview.lastAuthRetry", sandbox), 0);
+
+  // First auth_required triggers automatic recovery and preserves lastAuthRetry > 0 across the retry load:
+  sandbox.authEvent = {
+    source: fakeWin,
+    origin: "https://3000-key.preview.test",
+    data: { source: "ratchet-preview", code: "auth_required", status: 403 },
+  };
+  vm.runInContext("onPodPreviewMessage(authEvent)", sandbox);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(vm.runInContext("podPreview.status", sandbox), "live");
+  assert.ok(vm.runInContext("podPreview.lastAuthRetry", sandbox) > 0, "isAuthRetry load must keep cooldown timestamp to prevent loops");
+
+  // Second auth_required inside cooldown stops at "expired" (no infinite loop):
+  vm.runInContext("onPodPreviewMessage(authEvent)", sandbox);
+  assert.equal(vm.runInContext("podPreview.status", sandbox), "expired");
+
+  // Explicit reload resets lastAuthRetry to 0 on reaching live:
+  await vm.runInContext('loadPodPreview("pod-1", 3000, "/")', sandbox);
+  assert.equal(vm.runInContext("podPreview.status", sandbox), "live");
+  assert.equal(vm.runInContext("podPreview.lastAuthRetry", sandbox), 0, "explicit loadPodPreview must reset lastAuthRetry on live");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"SECTION_1C="+section1c,
+		"WS_DOM_SECTION="+wsDomSection,
+		"SECTION_9C="+section9c,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Workspace moveBefore VM test failed: %v\n%s", err, string(out))
+	}
+}

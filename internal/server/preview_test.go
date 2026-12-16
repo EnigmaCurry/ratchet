@@ -662,7 +662,10 @@ func TestPreviewHostNeverServesTheMainApp(t *testing.T) {
 		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), path, withCookies(session)), http.StatusNotFound, "not_found")
 		wantPreviewError(t, e.do(http.MethodPost, previewHost(3000, key), path, withCookies(session)), http.StatusNotFound, "not_found")
 	}
-	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/__ratchet_preview/enter", withCookies(session)), http.StatusForbidden, "auth_required")
+	if rr := e.do(http.MethodGet, previewHost(3000, key), "/__ratchet_preview/enter", withCookies(session)); rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/" {
+		t.Errorf("GET /__ratchet_preview/enter with active session = %d Location %q, want 303 /", rr.Code, rr.Header().Get("Location"))
+	}
+	wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/__ratchet_preview/enter"), http.StatusForbidden, "auth_required")
 	if n := e.sb.totalDials(); n != before {
 		t.Fatalf("the reserved prefix reached the Pod (%d new dial(s))", n-before)
 	}
@@ -1140,11 +1143,17 @@ func TestPreviewEndsWhenTheLoginIsRevokedOrExpires(t *testing.T) {
 		e := newPreviewEnv(t, "fido")
 		pod, key := e.pod("alpha", e.userID)
 		e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+		start := time.Now()
 		session := e.open(pod, 3000, "iframe")
-		// Logins last 7 days by default; no keepalive is needed in fido mode.
-		e.srv.SetPreviewClock(func() time.Time { return time.Now().Add(6 * time.Hour) })
-		wantProxied(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)))
-		e.srv.SetPreviewClock(func() time.Time { return time.Now().Add(8 * 24 * time.Hour) })
+		// Logins last 7 days by default; advance in 12h steps (< 24h previewIdleTTL)
+		// so s.lastUsed stays fresh and sessionValid exercises login.ExpiresAt.
+		for h := 12; h <= 6*24+12; h += 12 {
+			tVal := start.Add(time.Duration(h) * time.Hour)
+			e.srv.SetPreviewClock(func() time.Time { return tVal })
+			wantProxied(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)))
+		}
+		expiredAt := start.Add(7*24*time.Hour + 6*time.Hour) // 18h since last touch (< 24h idle TTL), > 7d login TTL
+		e.srv.SetPreviewClock(func() time.Time { return expiredAt })
 		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, key), "/", withCookies(session)), http.StatusForbidden, "auth_required")
 	})
 }
@@ -1443,4 +1452,207 @@ func TestPreviewBookmarksAPI(t *testing.T) {
 	if rr := e.main(http.MethodPost, base, `{"name":"one too many","port":3000}`, nil); rr.Code != http.StatusConflict {
 		t.Fatalf("create past the cap = %d, want 409", rr.Code)
 	}
+}
+
+func TestPreviewEnterSpentTicketSessionFallback(t *testing.T) {
+	t.Run("replayed spent or expired ticket with valid cookie redirects cleanly", func(t *testing.T) {
+		e := newPreviewEnv(t, "")
+		podA, keyA := e.pod("alpha", e.userID)
+		podB, keyB := e.pod("beta", e.userID)
+		e.backend(podA, 3000, http.HandlerFunc(echoHeaders))
+		e.backend(podA, 4000, http.HandlerFunc(echoHeaders))
+		e.backend(podB, 3000, http.HandlerFunc(echoHeaders))
+
+		start := time.Now()
+		setClock := func(tVal time.Time) {
+			e.srv.SetPreviewClock(func() time.Time { return tVal })
+		}
+		setClock(start)
+
+		u := e.mint(podA, 3000, "/dashboard?tab=logs", "iframe")
+		first := e.enter(u)
+		if first.Code != http.StatusSeeOther || first.Header().Get("Location") != "/dashboard?tab=logs" {
+			t.Fatalf("first enter: %d Location %q", first.Code, first.Header().Get("Location"))
+		}
+		cookies := first.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatalf("first enter set %d cookies, want 1", len(cookies))
+		}
+		sessA := cookies[0]
+
+		// Replaying the spent ticket URL WITHOUT the preview cookie still fails 403.
+		wantPreviewError(t, e.enter(u), http.StatusForbidden, "auth_required")
+
+		// Replaying the spent ticket URL WITH the valid preview cookie redirects 303 to next
+		// with Cache-Control: no-store, Referrer-Policy: no-referrer, and frame-ancestors CSP.
+		replay := e.do(http.MethodGet, u.Host, u.RequestURI(), withCookies(sessA))
+		if replay.Code != http.StatusSeeOther || replay.Header().Get("Location") != "/dashboard?tab=logs" {
+			t.Fatalf("spent ticket replay with valid cookie: %d Location %q, want 303 /dashboard?tab=logs (body %q)",
+				replay.Code, replay.Header().Get("Location"), replay.Body.String())
+		}
+		if replay.Header().Get("X-Ratchet-Preview-Error") != "" {
+			t.Errorf("unexpected error header %q", replay.Header().Get("X-Ratchet-Preview-Error"))
+		}
+		if replay.Header().Get("Cache-Control") != "no-store" || replay.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Errorf("missing safe redirect headers: %v", replay.Header())
+		}
+		if got := replay.Header().Values("X-Frame-Options"); len(got) != 0 {
+			t.Errorf("X-Frame-Options = %v, want none", got)
+		}
+		if got := replay.Header().Values("Content-Security-Policy"); strings.Join(got, " | ") != "frame-ancestors "+previewMainOrigin {
+			t.Errorf("CSP = %q, want frame-ancestors %s", got, previewMainOrigin)
+		}
+
+		// Fragment routes containing dot-segments or double slashes must be preserved
+		// verbatim in Location (never cleaned across '#' into /__ratchet_preview/enter).
+		for _, fragNext := range []string{
+			"/foo#/../../__ratchet_preview/enter",
+			"/app#/a/../b",
+			"/dir/?k=1#/foo//bar",
+		} {
+			fragTicket := e.mint(podA, 3000, fragNext, "iframe")
+			firstFrag := e.enter(fragTicket)
+			if firstFrag.Code != http.StatusSeeOther || firstFrag.Header().Get("Location") != fragNext {
+				t.Fatalf("first enter with fragment %q: got %d Location %q", fragNext, firstFrag.Code, firstFrag.Header().Get("Location"))
+			}
+			sessA = firstFrag.Result().Cookies()[0]
+			replayFrag := e.do(http.MethodGet, fragTicket.Host, fragTicket.RequestURI(), withCookies(sessA))
+			if replayFrag.Code != http.StatusSeeOther || replayFrag.Header().Get("Location") != fragNext {
+				t.Fatalf("replay enter with fragment %q: got %d Location %q", fragNext, replayFrag.Code, replayFrag.Header().Get("Location"))
+			}
+		}
+
+		// An unredeemed ticket that expired past previewTicketTTL (30s) also falls back
+		// when the caller already holds an active preview session cookie.
+		expiredTicketURL := e.mint(podA, 3000, "/after-ttl", "iframe")
+		setClock(start.Add(45 * time.Second))
+		wantPreviewError(t, e.enter(expiredTicketURL), http.StatusForbidden, "auth_required")
+		expiredReplay := e.do(http.MethodGet, expiredTicketURL.Host, expiredTicketURL.RequestURI(), withCookies(sessA))
+		if expiredReplay.Code != http.StatusSeeOther || expiredReplay.Header().Get("Location") != "/after-ttl" {
+			t.Fatalf("expired ticket with active cookie: %d Location %q, want 303 /after-ttl",
+				expiredReplay.Code, expiredReplay.Header().Get("Location"))
+		}
+
+		// Cookie for a DIFFERENT Pod or a DIFFERENT port of the same Pod must NOT satisfy enter.
+		sessB := e.open(podB, 3000, "iframe")
+		sessA4000 := e.open(podA, 4000, "iframe")
+		wantPreviewError(t, e.do(http.MethodGet, u.Host, u.RequestURI(), withCookies(sessB)), http.StatusForbidden, "auth_required")
+		wantPreviewError(t, e.do(http.MethodGet, u.Host, u.RequestURI(), withCookies(sessA4000)), http.StatusForbidden, "auth_required")
+		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, keyB), u.RequestURI(), withCookies(sessA)), http.StatusForbidden, "auth_required")
+		wantPreviewError(t, e.do(http.MethodGet, previewHost(4000, keyA), u.RequestURI(), withCookies(sessA)), http.StatusForbidden, "auth_required")
+
+		// Invalid or reserved next paths (including dot-segment and percent-encoded
+		// reserved-prefix variants) must fail 400 on mint and 403 auth_required on enter
+		// even WITH a valid cookie.
+		reservedVariants := []string{
+			"/__ratchet_preview/",
+			"/__ratchet_preview/enter",
+			"/__ratchet_preview/ping",
+			"/./__ratchet_preview/enter",
+			"/a/../__ratchet_preview/enter",
+			"/%5f%5fratchet_preview/enter",
+			"/__ratchet_preview%2fenter",
+			"/%2e/__ratchet_preview/enter",
+			"/__ratchet_preview/.",
+			"/__ratchet_preview/a/..",
+		}
+		for _, reservedPath := range reservedVariants {
+			body, _ := json.Marshal(map[string]any{"port": 3000, "path": reservedPath, "mode": "iframe"})
+			if rr := e.main(http.MethodPost, "/api/pods/"+podA.ID+"/preview/sessions", string(body), e.login); rr.Code != http.StatusBadRequest {
+				t.Errorf("mint with reserved path %q: got %d, want 400", reservedPath, rr.Code)
+			}
+		}
+		for _, badNext := range append([]string{
+			"//evil.com",
+			"/\\evil.com",
+			"https://evil.com",
+			"https://evil.com/path",
+			"evil/path",
+			"/a\r\nSet-Cookie: x=1",
+			"/a\nb",
+		}, reservedVariants...) {
+			badURL := *u
+			q := badURL.Query()
+			q.Set("next", badNext)
+			badURL.RawQuery = q.Encode()
+			rr := e.do(http.MethodGet, badURL.Host, badURL.RequestURI(), withCookies(sessA))
+			wantPreviewError(t, rr, http.StatusForbidden, "auth_required")
+			if rr.Header().Get("Location") != "" {
+				t.Errorf("bad next %q redirected to %q", badNext, rr.Header().Get("Location"))
+			}
+		}
+
+		// Presenting a VALID (unspent) ticket minted for a different Pod or different port
+		// MUST fail 403 and NEVER silently fall back to the caller's valid cookie for podA:3000.
+		wrongPodTicket := e.mint(podB, 3000, "/ok", "iframe")
+		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, keyA), wrongPodTicket.RequestURI(), withCookies(sessA)), http.StatusForbidden, "auth_required")
+		// And that misused ticket was consumed, so it cannot be redeemed on podB without a cookie either.
+		wantPreviewError(t, e.enter(wrongPodTicket), http.StatusForbidden, "auth_required")
+
+		wrongPortTicket := e.mint(podA, 4000, "/ok", "iframe")
+		wantPreviewError(t, e.do(http.MethodGet, previewHost(3000, keyA), wrongPortTicket.RequestURI(), withCookies(sessA)), http.StatusForbidden, "auth_required")
+		wantPreviewError(t, e.enter(wrongPortTicket), http.StatusForbidden, "auth_required")
+
+		// Once keepalive TTL expires in dev/proxy mode, replaying the spent ticket with the expired cookie fails 403.
+		setClock(start.Add(6 * time.Minute))
+		wantPreviewError(t, e.do(http.MethodGet, u.Host, u.RequestURI(), withCookies(sessA)), http.StatusForbidden, "auth_required")
+	})
+
+	t.Run("revoked login, idle expiry, and locked pod reject spent ticket replay", func(t *testing.T) {
+		e := newPreviewEnv(t, "fido")
+		pod, key := e.encryptedPod("alpha-enc", e.userID, 1)
+		e.backend(pod, 3000, http.HandlerFunc(echoHeaders))
+		host := previewHost(3000, key)
+
+		dek := bytes.Repeat([]byte{0x55}, 32)
+		e.vt.UnlockPodWithDEK(pod, dek)
+
+		u := e.mint(pod, 3000, "/secret", "iframe")
+		first := e.enter(u)
+		if first.Code != http.StatusSeeOther {
+			t.Fatalf("first enter: %d", first.Code)
+		}
+		sess := first.Result().Cookies()[0]
+
+		// While unlocked and logged in, replaying spent ticket redirects 303.
+		if rr := e.do(http.MethodGet, host, u.RequestURI(), withCookies(sess)); rr.Code != http.StatusSeeOther || rr.Header().Get("Location") != "/secret" {
+			t.Fatalf("unlocked replay: %d Location %q, want 303 /secret", rr.Code, rr.Header().Get("Location"))
+		}
+
+		// Let the 1s Vault auto-lock expire: spent ticket replay observes the lock,
+		// drops sessions for the Pod, and returns 423 pod_locked (then 403 once dropped).
+		time.Sleep(1100 * time.Millisecond)
+		wantPreviewError(t, e.do(http.MethodGet, host, u.RequestURI(), withCookies(sess)), http.StatusLocked, "pod_locked")
+		e.vt.UnlockPodWithDEK(pod, dek)
+		wantPreviewError(t, e.do(http.MethodGet, host, u.RequestURI(), withCookies(sess)), http.StatusForbidden, "auth_required")
+
+		// Mint a fresh session, verify idle expiry (>24h) rejects spent ticket replay.
+		baseNow := time.Now()
+		setClock := func(tVal time.Time) {
+			e.srv.SetPreviewClock(func() time.Time { return tVal })
+		}
+		setClock(baseNow)
+		e.vt.UnlockPodWithDEK(pod, dek)
+		openPod, _ := e.pod("beta-fido", e.userID)
+		e.backend(openPod, 3000, http.HandlerFunc(echoHeaders))
+		uOpen := e.mint(openPod, 3000, "/app", "iframe")
+		firstOpen := e.enter(uOpen)
+		sessOpen := firstOpen.Result().Cookies()[0]
+
+		// Touch at baseNow, then jump 25h (> 24h previewIdleTTL, while 7d FIDO login is still valid).
+		if rr := e.do(http.MethodGet, uOpen.Host, uOpen.RequestURI(), withCookies(sessOpen)); rr.Code != http.StatusSeeOther {
+			t.Fatalf("replay before idle TTL: %d", rr.Code)
+		}
+		setClock(baseNow.Add(25 * time.Hour))
+		wantPreviewError(t, e.do(http.MethodGet, uOpen.Host, uOpen.RequestURI(), withCookies(sessOpen)), http.StatusForbidden, "auth_required")
+
+		// Mint another session and revoke the underlying FIDO login session -> 403 auth_required.
+		setClock(baseNow)
+		uRevoke := e.mint(openPod, 3000, "/app", "iframe")
+		sessRevoke := e.enter(uRevoke).Result().Cookies()[0]
+		if _, err := e.st.RevokeAllAuthSessions(context.Background()); err != nil {
+			t.Fatalf("RevokeAllAuthSessions: %v", err)
+		}
+		wantPreviewError(t, e.do(http.MethodGet, uRevoke.Host, uRevoke.RequestURI(), withCookies(sessRevoke)), http.StatusForbidden, "auth_required")
+	})
 }

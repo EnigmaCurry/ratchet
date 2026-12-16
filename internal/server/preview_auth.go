@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -183,7 +185,12 @@ func (a *previewAuth) lookup(raw string) (previewSession, string, bool) {
 	if !ok {
 		return previewSession{}, "", false
 	}
-	s.lastUsed = a.now()
+	now := a.now()
+	if now.Sub(s.lastUsed) > previewIdleTTL {
+		delete(a.sessions, hash)
+		return previewSession{}, "", false
+	}
+	s.lastUsed = now
 	return *s, hash, true
 }
 
@@ -224,6 +231,13 @@ func (a *previewAuth) dropPod(podID string) {
 	}
 }
 
+func (a *previewAuth) timeNow() time.Time {
+	a.mu.Lock()
+	fn := a.now
+	a.mu.Unlock()
+	return fn()
+}
+
 func (a *previewAuth) snapshot() map[string]previewSession {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -238,7 +252,7 @@ func (a *previewAuth) snapshot() map[string]previewSession {
 // holds, and its user still owns the Pod. It is the whole of "only while
 // logged in": it runs on every proxied request and on every sweep.
 func (p *previewProxy) sessionValid(ctx context.Context, sess previewSession) bool {
-	now := p.auth.now()
+	now := p.auth.timeNow()
 	if now.Sub(sess.lastUsed) > previewIdleTTL {
 		return false
 	}
@@ -367,23 +381,109 @@ func validPreviewPath(path string) bool {
 	return err == nil && u.Scheme == "" && u.Host == ""
 }
 
+// isPreviewReservedPath reports whether raw resolves (after percent-decoding
+// and dot-segment cleaning of its URL path) into /__ratchet_preview/.
+func isPreviewReservedPath(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return true
+	}
+	clean := path.Clean(u.Path)
+	if strings.HasPrefix(clean, previewReservedPrefix) {
+		return true
+	}
+	reservedRoot := strings.TrimSuffix(previewReservedPrefix, "/")
+	if clean == reservedRoot &&
+		(strings.HasSuffix(u.Path, "/") || strings.HasSuffix(u.Path, "/.") || strings.HasSuffix(u.Path, "/..")) {
+		return true
+	}
+	return false
+}
+
+func redirectPreviewEnter(w http.ResponseWriter, r *http.Request, next, mainOrigin string) {
+	h := w.Header()
+	rewritePreviewFraming(h, mainOrigin)
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "no-referrer")
+	beforeFrag, frag, hasFrag := strings.Cut(next, "#")
+	if !hasFrag {
+		http.Redirect(w, r, next, http.StatusSeeOther)
+		return
+	}
+	rawPath, rawQuery, hasQuery := strings.Cut(beforeFrag, "?")
+	trailing := strings.HasSuffix(rawPath, "/")
+	cleaned := path.Clean(rawPath)
+	if trailing && !strings.HasSuffix(cleaned, "/") {
+		cleaned += "/"
+	}
+	loc := cleaned
+	if hasQuery {
+		loc += "?" + rawQuery
+	}
+	loc += "#" + frag
+	for i := 0; i < len(loc); i++ {
+		if loc[i] >= 0x80 {
+			var b strings.Builder
+			b.Grow(len(loc) + 16)
+			for j := 0; j < len(loc); j++ {
+				if loc[j] >= 0x80 {
+					fmt.Fprintf(&b, "%%%02X", loc[j])
+				} else {
+					b.WriteByte(loc[j])
+				}
+			}
+			loc = b.String()
+			break
+		}
+	}
+	h.Set("Location", loc)
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		h.Set("Content-Type", "text/html; charset=utf-8")
+	}
+	w.WriteHeader(http.StatusSeeOther)
+}
+
 // serveEnter handles /__ratchet_preview/enter: it redeems a ticket for this
 // hostname's Pod and port, sets the preview cookie and redirects into the
-// preview.
+// preview. If the ticket is already spent, missing, or expired (for example
+// when a browser reloads an iframe whose src still points at the enter URL),
+// an existing valid preview session cookie for this exact Pod and port also
+// redirects into next.
 func (p *previewProxy) serveEnter(w http.ResponseWriter, r *http.Request, pod model.Pod, target previewTarget) {
 	q := r.URL.Query()
 	next := q.Get("next")
 	if next == "" {
 		next = "/"
 	}
+	validNext := validPreviewPath(next) && !isPreviewReservedPath(next)
 	ticket, ok := p.auth.redeemTicket(q.Get("t"))
+	if !ok {
+		if !validNext {
+			p.writeError(w, r, http.StatusForbidden, "auth_required", "Sign-in required", "Open this preview from Ratchet.", false)
+			return
+		}
+		sess, authed := p.authenticate(r, pod, target.port)
+		if !authed {
+			p.writeError(w, r, http.StatusForbidden, "auth_required", "Sign-in required", "Open this preview from Ratchet.", false)
+			return
+		}
+		if p.s.isPodLocked(pod) {
+			p.auth.dropPod(pod.ID)
+			p.tunnels.closePod(pod.ID)
+			p.writeError(w, r, http.StatusLocked, "pod_locked", "Pod is locked", "Unlock this Pod in Ratchet to preview it.", false)
+			return
+		}
+		redirectPreviewEnter(w, r, next, sess.mainOrigin)
+		return
+	}
 	// The ticket is spent either way. It must have been minted for exactly
 	// this hostname's Pod and port, and next must stay on this host.
-	if !ok || ticket.podID != pod.ID || ticket.port != target.port || !validPreviewPath(next) {
+	if ticket.podID != pod.ID || ticket.port != target.port || !validNext {
 		p.writeError(w, r, http.StatusForbidden, "auth_required", "Sign-in required", "Open this preview from Ratchet.", false)
 		return
 	}
-	sess := previewSession{userID: ticket.userID, authSessionID: ticket.authSessionID, podID: ticket.podID, lastUsed: p.auth.now(), keepaliveUntil: p.auth.now().Add(previewKeepaliveTTL)}
+	now := p.auth.timeNow()
+	sess := previewSession{userID: ticket.userID, authSessionID: ticket.authSessionID, podID: ticket.podID, lastUsed: now, keepaliveUntil: now.Add(previewKeepaliveTTL)}
 	if !p.sessionValid(r.Context(), sess) {
 		p.writeError(w, r, http.StatusForbidden, "auth_required", "Sign-in required", "Open this preview from Ratchet.", false)
 		return
@@ -416,10 +516,7 @@ func (p *previewProxy) serveEnter(w http.ResponseWriter, r *http.Request, pod mo
 		cookie.Partitioned = true
 	}
 	http.SetCookie(w, cookie)
-	h := w.Header()
-	h.Set("Cache-Control", "no-store")
-	h.Set("Referrer-Policy", "no-referrer")
-	http.Redirect(w, r, next, http.StatusSeeOther)
+	redirectPreviewEnter(w, r, next, ticket.mainOrigin)
 }
 
 type previewSessionRequest struct {
@@ -462,7 +559,7 @@ func (s *Server) handleCreatePodPreviewSession(w http.ResponseWriter, r *http.Re
 	if req.Path == "" {
 		req.Path = "/"
 	}
-	if !validPreviewPath(req.Path) || strings.HasPrefix(req.Path, previewReservedPrefix) {
+	if !validPreviewPath(req.Path) || isPreviewReservedPath(req.Path) {
 		writeError(w, http.StatusBadRequest, "path must be an absolute path on the preview host")
 		return
 	}
