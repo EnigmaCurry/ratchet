@@ -3,7 +3,9 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -17,6 +19,13 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
+
+type podCDPDiscoveryDoc struct {
+	Port    int    `json:"port"`
+	PID     int    `json:"pid"`
+	HTTPURL string `json:"http_url"`
+	WSURL   string `json:"ws_url"`
+}
 
 func isCDPEnsureExec(cfg ExecConfig) bool {
 	return len(cfg.Cmd) == 3 && cfg.Cmd[2] == ensurePodCDPScript
@@ -233,6 +242,9 @@ func TestEnsurePodCDPMissingBrowserReturnsActionableError(t *testing.T) {
 }
 
 func TestDialPodCDPRelaysTrafficAndRunsUnprivileged(t *testing.T) {
+	if podCDPDiscoveryPath != "/tmp/ratchet-cdp.json" {
+		t.Fatalf("podCDPDiscoveryPath = %q, want /tmp/ratchet-cdp.json", podCDPDiscoveryPath)
+	}
 	m, f := newTestManager(t, "", nil)
 	pod := testPod("dial-cdp")
 
@@ -242,6 +254,9 @@ func TestDialPodCDPRelaysTrafficAndRunsUnprivileged(t *testing.T) {
 		case isCDPEnsureExec(cfg):
 			if cfg.User != "1000:1000" || cfg.Tty {
 				t.Errorf("unexpected ensure exec config: user=%q tty=%v", cfg.User, cfg.Tty)
+			}
+			if !containsEnv(cfg.Env, "RATCHET_CDP_DISCOVERY_PATH="+podCDPDiscoveryPath) {
+				t.Errorf("ensure exec missing RATCHET_CDP_DISCOVERY_PATH=%s: %v", podCDPDiscoveryPath, cfg.Env)
 			}
 			_, _ = io.WriteString(stdout, "9333\n")
 			return true
@@ -259,6 +274,9 @@ func TestDialPodCDPRelaysTrafficAndRunsUnprivileged(t *testing.T) {
 		case isCDPStopExec(cfg):
 			if cfg.User != "1000:1000" || cfg.Tty {
 				t.Errorf("unexpected stop exec config: user=%q tty=%v", cfg.User, cfg.Tty)
+			}
+			if !containsEnv(cfg.Env, "RATCHET_CDP_DISCOVERY_PATH="+podCDPDiscoveryPath) {
+				t.Errorf("stop exec missing RATCHET_CDP_DISCOVERY_PATH=%s: %v", podCDPDiscoveryPath, cfg.Env)
 			}
 			return true
 		default:
@@ -319,11 +337,12 @@ func TestPodCDPScriptsLive(t *testing.T) {
 	}
 	// Symlink only essential POSIX utilities + python3 into emptyBinDir so host
 	// browsers on PATH do not mask the missing-browser check.
-	for _, tool := range []string{"sh", "cat", "wc", "grep", "find", "sort", "head", "tr", "rm", "mkdir", "chmod", "basename", "readlink", "nohup", "sleep", "kill", "python3"} {
+	for _, tool := range []string{"sh", "cat", "wc", "grep", "find", "sort", "head", "tr", "rm", "mv", "mkdir", "chmod", "basename", "readlink", "nohup", "sleep", "kill", "python3"} {
 		if p, lerr := exec.LookPath(tool); lerr == nil {
 			_ = os.Symlink(p, filepath.Join(emptyBinDir, tool))
 		}
 	}
+	discoveryFile := filepath.Join(stateDir, filepath.Base(podCDPDiscoveryPath))
 	cmdMissing := exec.Command(shPath, "-c", ensurePodCDPScript)
 	cmdMissing.Env = []string{
 		"PATH=" + emptyBinDir,
@@ -338,10 +357,12 @@ func TestPodCDPScriptsLive(t *testing.T) {
 		t.Fatalf("missing browser / snap stub exit = %v, want exit code 127", err)
 	}
 
-	// 2. Write a fake headless Chromium in Python that records its executable + CLI flags + HOME/XDG env and
-	// serves /json/version ONLY on the requested --remote-debugging-address/--remote-debugging-port.
+	// 2. Write a fake headless Chromium in Python that records its executable + CLI flags + HOME/XDG env,
+	// records whether discovery JSON existed at process spawn time, and serves /json/version ONLY on
+	// the requested --remote-debugging-address/--remote-debugging-port.
 	binRecordFile := filepath.Join(tmpDir, "chrome-bin.txt")
 	envRecordFile := filepath.Join(tmpDir, "chrome-env.txt")
+	preSpawnDiscoveryRecordFile := filepath.Join(tmpDir, "chrome-prespawn-discovery.txt")
 	fakeChrome := filepath.Join(tmpDir, "chrome")
 	fakeChromeScript := "#!" + pyPath + "\n" + `import http.server, json, os, sys
 
@@ -351,6 +372,8 @@ with open(` + strconv.Quote(argsRecordFile) + `, "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\n")
 with open(` + strconv.Quote(envRecordFile) + `, "a") as f:
     f.write(f"HOME={os.environ.get('HOME','')} XDG_CONFIG_HOME={os.environ.get('XDG_CONFIG_HOME','')} XDG_CACHE_HOME={os.environ.get('XDG_CACHE_HOME','')}\n")
+with open(` + strconv.Quote(preSpawnDiscoveryRecordFile) + `, "a") as f:
+    f.write(("True" if os.path.exists(` + strconv.Quote(discoveryFile) + `) else "False") + "\n")
 
 addr = "127.0.0.1"
 port = 9222
@@ -360,12 +383,25 @@ for a in sys.argv[1:]:
     elif a.startswith("--remote-debugging-port="):
         port = int(a.split("=", 1)[1])
 
+ws_suffix = os.environ.get("FAKE_WS_SUFFIX", "")
+version_body = os.environ.get("FAKE_VERSION_BODY")
+max_reqs = int(os.environ.get("FAKE_EXIT_AFTER_REQUESTS", "0") or "0")
+req_count = 0
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        global req_count
         if self.path.startswith("/json/version"):
-            body = json.dumps({"Browser": "HeadlessChrome/test"}).encode()
+            req_count += 1
+            if version_body is not None:
+                body = version_body.encode("utf-8")
+                ctype = "text/html" if version_body.lstrip().startswith("<") else "application/json"
+            else:
+                ws_url = f"ws://{addr}:{port}/devtools/browser/test-{os.getpid()}{ws_suffix}"
+                body = json.dumps({"Browser": "HeadlessChrome/test", "webSocketDebuggerUrl": ws_url}).encode()
+                ctype = "application/json"
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -375,7 +411,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-http.server.HTTPServer((addr, port), Handler).serve_forever()
+srv = http.server.HTTPServer((addr, port), Handler)
+if max_reqs > 0:
+    while req_count < max_reqs:
+        srv.handle_request()
+    srv.server_close()
+else:
+    srv.serve_forever()
 `
 	if err := os.WriteFile(fakeChrome, []byte(fakeChromeScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -394,7 +436,7 @@ http.server.HTTPServer((addr, port), Handler).serve_forever()
 	defer occupiedLn.Close()
 	occupiedPort := occupiedLn.Addr().(*net.TCPAddr).Port
 
-	runEnsure := func() int {
+	runEnsureWithEnv := func(extraEnv ...string) int {
 		t.Helper()
 		cmd := exec.Command(shPath, "-c", ensurePodCDPScript)
 		cmd.Env = append(os.Environ(),
@@ -402,22 +444,134 @@ http.server.HTTPServer((addr, port), Handler).serve_forever()
 			"RATCHET_CDP_STATE_DIR="+stateDir,
 			"RATCHET_CDP_PORT="+strconv.Itoa(occupiedPort),
 		)
-		out, rerr := cmd.CombinedOutput()
-		if rerr != nil {
-			t.Fatalf("ensurePodCDPScript failed: %v\noutput: %s", rerr, string(out))
+		cmd.Env = append(cmd.Env, extraEnv...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if rerr := cmd.Run(); rerr != nil {
+			t.Fatalf("ensurePodCDPScript failed: %v\nstdout: %q\nstderr: %q", rerr, stdout.String(), stderr.String())
 		}
-		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		p, perr := strconv.Atoi(strings.TrimSpace(lines[len(lines)-1]))
-		if perr != nil || p <= 0 || p == occupiedPort {
-			t.Fatalf("unexpected port output %q (occupied=%d, err=%v)", string(out), occupiedPort, perr)
+		outStr := stdout.String()
+		trimmed := strings.TrimSpace(outStr)
+		if strings.Contains(trimmed, "\n") {
+			t.Fatalf("ensurePodCDPScript stdout must be a single port line, got %q (stderr=%q)", outStr, stderr.String())
+		}
+		p, perr := strconv.Atoi(trimmed)
+		if perr != nil || p <= 0 || p == occupiedPort || outStr != fmt.Sprintf("%d\n", p) {
+			t.Fatalf("unexpected port stdout %q (occupied=%d, err=%v, stderr=%q)", outStr, occupiedPort, perr, stderr.String())
 		}
 		return p
 	}
+	runEnsure := func() int {
+		t.Helper()
+		return runEnsureWithEnv()
+	}
 
+	assertDiscoveryJSON := func(wantPort int, wantWSSuffix string) podCDPDiscoveryDoc {
+		t.Helper()
+		st, serr := os.Lstat(discoveryFile)
+		if serr != nil {
+			t.Fatalf("stat %s: %v", discoveryFile, serr)
+		}
+		if !st.Mode().IsRegular() {
+			t.Fatalf("%s mode = %v, want regular file", discoveryFile, st.Mode())
+		}
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("%s permissions = %04o, want 0600", discoveryFile, perm)
+		}
+		tmpMatches, _ := filepath.Glob(discoveryFile + ".tmp.*")
+		if len(tmpMatches) != 0 {
+			t.Fatalf("unexpected leftover discovery temp files: %v", tmpMatches)
+		}
+
+		pidBytes, perr := os.ReadFile(filepath.Join(stateDir, "ratchet-cdp.pid"))
+		if perr != nil {
+			t.Fatalf("read ratchet-cdp.pid: %v", perr)
+		}
+		wantPID, perr := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+		if perr != nil || wantPID <= 0 {
+			t.Fatalf("invalid pid in ratchet-cdp.pid: %q (%v)", string(pidBytes), perr)
+		}
+
+		raw, rerr := os.ReadFile(discoveryFile)
+		if rerr != nil {
+			t.Fatalf("read %s: %v", discoveryFile, rerr)
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		var doc podCDPDiscoveryDoc
+		if derr := dec.Decode(&doc); derr != nil {
+			t.Fatalf("decode %s (%s): %v", discoveryFile, string(raw), derr)
+		}
+		wantHTTP := fmt.Sprintf("http://127.0.0.1:%d", wantPort)
+		wantWS := fmt.Sprintf("ws://127.0.0.1:%d/devtools/browser/test-%d%s", wantPort, wantPID, wantWSSuffix)
+		if doc.Port != wantPort || doc.PID != wantPID || doc.HTTPURL != wantHTTP || doc.WSURL != wantWS {
+			t.Fatalf("discovery JSON = %+v, want {Port:%d PID:%d HTTPURL:%q WSURL:%q}", doc, wantPort, wantPID, wantHTTP, wantWS)
+		}
+		return doc
+	}
+
+	// 2a. Fresh start creates ratchet-cdp.json with 0600 permissions and valid JSON from /json/version.
 	port1 := runEnsure()
+	doc1 := assertDiscoveryJSON(port1, "")
+
+	// 2b. Fast-path reuse when Chromium is already running re-creates ratchet-cdp.json even if it was deleted!
+	if err := os.Remove(discoveryFile); err != nil {
+		t.Fatalf("remove discoveryFile before reuse check: %v", err)
+	}
 	port2 := runEnsure()
 	if port1 != port2 {
 		t.Fatalf("second ensure spawned a new port %d instead of reusing %d", port2, port1)
+	}
+	doc2 := assertDiscoveryJSON(port2, "")
+	if doc2 != doc1 {
+		t.Fatalf("re-created discovery JSON = %+v, want %+v", doc2, doc1)
+	}
+
+	// 2c. Proxy env vars must be bypassed when probing local 127.0.0.1 /json/version.
+	if err := os.Remove(discoveryFile); err != nil {
+		t.Fatalf("remove discoveryFile before proxy bypass check: %v", err)
+	}
+	portProxy := runEnsureWithEnv(
+		"HTTP_PROXY=http://127.0.0.1:1",
+		"http_proxy=http://127.0.0.1:1",
+		"HTTPS_PROXY=http://127.0.0.1:1",
+		"ALL_PROXY=http://127.0.0.1:1",
+		"NO_PROXY=",
+		"no_proxy=",
+	)
+	if portProxy != port1 {
+		t.Fatalf("proxy-bypass ensure returned port %d, want %d", portProxy, port1)
+	}
+	if docProxy := assertDiscoveryJSON(portProxy, ""); docProxy != doc1 {
+		t.Fatalf("proxy-bypass discovery JSON = %+v, want %+v", docProxy, doc1)
+	}
+
+	// 2d. Pre-existing directory symlink at discoveryFile must be atomically
+	// replaced via os.replace without writing anything inside the target dir.
+	workspaceDir := filepath.Join(tmpDir, "workspace")
+	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(discoveryFile); err != nil {
+		t.Fatalf("remove discoveryFile before symlink check: %v", err)
+	}
+	if err := os.Symlink(workspaceDir, discoveryFile); err != nil {
+		t.Fatalf("symlink discoveryFile -> workspaceDir: %v", err)
+	}
+	portSymDisc := runEnsure()
+	if portSymDisc != port1 {
+		t.Fatalf("symlink-replace ensure returned port %d, want %d", portSymDisc, port1)
+	}
+	if docSym := assertDiscoveryJSON(portSymDisc, ""); docSym != doc1 {
+		t.Fatalf("symlink-replace discovery JSON = %+v, want %+v", docSym, doc1)
+	}
+	wsEntries, err := os.ReadDir(workspaceDir)
+	if err != nil {
+		t.Fatalf("ReadDir(workspaceDir): %v", err)
+	}
+	if len(wsEntries) != 0 {
+		t.Fatalf("workspaceDir must remain untouched, found entries: %v", wsEntries)
 	}
 
 	recordedBytes, err := os.ReadFile(argsRecordFile)
@@ -456,7 +610,11 @@ http.server.HTTPServer((addr, port), Handler).serve_forever()
 		}
 	}
 
-	// 3. StopPodCDP kills the process and removes profile + home + pid/port files.
+	// 3. StopPodCDP kills the process and removes ratchet-cdp.json (and any temp file) + profile + home + pid/port files.
+	staleTmpDiscovery := discoveryFile + ".tmp.99999"
+	if err := os.WriteFile(staleTmpDiscovery, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	runStop := func() {
 		t.Helper()
 		stopCmd := exec.Command(shPath, "-c", stopPodCDPScript)
@@ -466,9 +624,216 @@ http.server.HTTPServer((addr, port), Handler).serve_forever()
 		}
 	}
 	runStop()
-	for _, name := range []string{"ratchet-cdp.pid", "ratchet-cdp.port", "ratchet-cdp-profile", "ratchet-cdp-home"} {
+	for _, name := range []string{"ratchet-cdp.json", "ratchet-cdp.json.tmp.99999", "ratchet-cdp.pid", "ratchet-cdp.port", "ratchet-cdp-profile", "ratchet-cdp-home"} {
 		if _, serr := os.Stat(filepath.Join(stateDir, name)); !os.IsNotExist(serr) {
 			t.Errorf("%s still exists after stopPodCDPScript", name)
+		}
+	}
+
+	// 3b. Stale PID / dead process removes stale ratchet-cdp.json BEFORE spawning fresh Chromium,
+	// and JSON escaping handles special characters in webSocketDebuggerUrl cleanly.
+	exitedCmd := exec.Command(shPath, "-c", "exit 0")
+	if err := exitedCmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	deadPID := exitedCmd.Process.Pid
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := closedLn.Addr().(*net.TCPAddr).Port
+	_ = closedLn.Close()
+
+	if err := os.WriteFile(filepath.Join(stateDir, "ratchet-cdp.pid"), []byte(strconv.Itoa(deadPID)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "ratchet-cdp.port"), []byte(strconv.Itoa(closedPort)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleJSON := fmt.Sprintf(`{"port":%d,"pid":%d,"http_url":"http://127.0.0.1:%d","ws_url":"ws://127.0.0.1:%d/devtools/browser/stale"}`, closedPort, deadPID, closedPort, closedPort)
+	if err := os.WriteFile(discoveryFile, []byte(staleJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(preSpawnDiscoveryRecordFile)
+	specialWSSuffix := `?tok="q"&p=\x`
+	port3 := runEnsureWithEnv("FAKE_WS_SUFFIX=" + specialWSSuffix)
+	preSpawnBytes, err := os.ReadFile(preSpawnDiscoveryRecordFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPreSpawn := strings.TrimSpace(string(preSpawnBytes)); gotPreSpawn != "False" {
+		t.Fatalf("stale %s existed at fresh Chrome spawn time: got %q, want False", discoveryFile, gotPreSpawn)
+	}
+	doc3 := assertDiscoveryJSON(port3, specialWSSuffix)
+	if doc3.PID == deadPID || doc3.Port == closedPort {
+		t.Fatalf("fresh discovery JSON still references stale pid/port: %+v", doc3)
+	}
+	runStop()
+
+	// 3c. Non-uint ratchet-cdp.pid and malformed /json/version responses (non-JSON
+	// and missing webSocketDebuggerUrl) must fail non-zero and leave no discovery
+	// file or temp files behind.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "non-JSON", body: "not-json"},
+		{name: "missing-ws-url", body: `{"Browser":"HeadlessChrome/test"}`},
+	} {
+		if err := os.WriteFile(filepath.Join(stateDir, "ratchet-cdp.pid"), []byte("not-a-pid\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, "ratchet-cdp.port"), []byte("9222\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(discoveryFile, []byte(`{"stale":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(discoveryFile+".tmp.stale", []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmdBad := exec.Command(shPath, "-c", ensurePodCDPScript)
+		cmdBad.Env = append(os.Environ(),
+			"CHROME_BIN="+fakeChrome,
+			"RATCHET_CDP_STATE_DIR="+stateDir,
+			"RATCHET_CDP_PORT=0",
+			"FAKE_VERSION_BODY="+tc.body,
+			"FAKE_EXIT_AFTER_REQUESTS=1",
+		)
+		var badStdout, badStderr bytes.Buffer
+		cmdBad.Stdout = &badStdout
+		cmdBad.Stderr = &badStderr
+		if berr := cmdBad.Run(); berr == nil {
+			t.Fatalf("malformed /json/version (%s) unexpectedly succeeded: stdout=%q stderr=%q", tc.name, badStdout.String(), badStderr.String())
+		}
+		if _, serr := os.Lstat(discoveryFile); !os.IsNotExist(serr) {
+			t.Fatalf("malformed /json/version (%s) left discoveryFile behind: err=%v", tc.name, serr)
+		}
+		if leftovers, _ := filepath.Glob(discoveryFile + ".tmp.*"); len(leftovers) != 0 {
+			t.Fatalf("malformed /json/version (%s) left temp files behind: %v", tc.name, leftovers)
+		}
+	}
+
+	// 3d. curl-only fallback (python3 absent from PATH): rejects non-CDP HTTP 200
+	// HTML and publishes valid 0600 ratchet-cdp.json (bypassing proxies and safely
+	// replacing a directory symlink) both with jq and with pure tr/sed.
+	if _, cerr := exec.LookPath("curl"); cerr == nil {
+		buildCurlOnlyBinDir := func(name string, includeJQ bool) string {
+			dir := filepath.Join(tmpDir, name)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tools := []string{
+				"sh", "cat", "wc", "grep", "find", "sort", "head", "tr", "rm",
+				"mv", "mkdir", "chmod", "basename", "dirname", "readlink",
+				"nohup", "sleep", "kill", "mktemp", "sed", "curl",
+			}
+			if includeJQ {
+				tools = append(tools, "jq")
+			}
+			for _, tool := range tools {
+				if p, lerr := exec.LookPath(tool); lerr == nil {
+					_ = os.Symlink(p, filepath.Join(dir, tool))
+				}
+			}
+			return dir
+		}
+
+		curlVariants := []struct {
+			name      string
+			includeJQ bool
+		}{
+			{name: "curl-sed", includeJQ: false},
+		}
+		if _, jqErr := exec.LookPath("jq"); jqErr == nil {
+			curlVariants = append(curlVariants, struct {
+				name      string
+				includeJQ bool
+			}{name: "curl-jq", includeJQ: true})
+		}
+
+		for _, variant := range curlVariants {
+			curlBinDir := buildCurlOnlyBinDir("bin-"+variant.name, variant.includeJQ)
+			freeLn, lerr := net.Listen("tcp", "127.0.0.1:0")
+			if lerr != nil {
+				t.Fatal(lerr)
+			}
+			freePort := freeLn.Addr().(*net.TCPAddr).Port
+			_ = freeLn.Close()
+
+			baseCurlEnv := []string{
+				"PATH=" + curlBinDir,
+				"CHROME_BIN=" + fakeChrome,
+				"RATCHET_CDP_STATE_DIR=" + stateDir,
+				"RATCHET_CDP_PORT=" + strconv.Itoa(freePort),
+				"HTTP_PROXY=http://127.0.0.1:1",
+				"http_proxy=http://127.0.0.1:1",
+				"HTTPS_PROXY=http://127.0.0.1:1",
+				"ALL_PROXY=http://127.0.0.1:1",
+				"NO_PROXY=",
+				"no_proxy=",
+			}
+
+			// Non-CDP HTTP 200 HTML must be rejected and leave no discovery file.
+			cmdHTML := exec.Command(shPath, "-c", ensurePodCDPScript)
+			cmdHTML.Env = append(append([]string(nil), baseCurlEnv...),
+				"FAKE_VERSION_BODY=<html><body>not cdp</body></html>",
+				"FAKE_EXIT_AFTER_REQUESTS=1",
+			)
+			var htmlOut, htmlErr bytes.Buffer
+			cmdHTML.Stdout = &htmlOut
+			cmdHTML.Stderr = &htmlErr
+			if herr := cmdHTML.Run(); herr == nil {
+				t.Fatalf("%s fallback unexpectedly accepted HTTP 200 HTML: stdout=%q stderr=%q", variant.name, htmlOut.String(), htmlErr.String())
+			}
+			if _, serr := os.Lstat(discoveryFile); !os.IsNotExist(serr) {
+				t.Fatalf("%s HTML rejection left discoveryFile behind: %v", variant.name, serr)
+			}
+			if leftovers, _ := filepath.Glob(discoveryFile + ".tmp.*"); len(leftovers) != 0 {
+				t.Fatalf("%s HTML rejection left temp files behind: %v", variant.name, leftovers)
+			}
+
+			// Valid CDP JSON must succeed, print strictly "<port>\n", and publish 0600 JSON.
+			cmdOK := exec.Command(shPath, "-c", ensurePodCDPScript)
+			cmdOK.Env = baseCurlEnv
+			var okOut, okErr bytes.Buffer
+			cmdOK.Stdout = &okOut
+			cmdOK.Stderr = &okErr
+			if oerr := cmdOK.Run(); oerr != nil {
+				t.Fatalf("%s valid CDP ensure failed: %v\nstdout: %q\nstderr: %q", variant.name, oerr, okOut.String(), okErr.String())
+			}
+			if okOut.String() != fmt.Sprintf("%d\n", freePort) {
+				t.Fatalf("%s stdout = %q, want %q (stderr=%q)", variant.name, okOut.String(), fmt.Sprintf("%d\n", freePort), okErr.String())
+			}
+			docCurl := assertDiscoveryJSON(freePort, "")
+
+			// Directory symlink at discoveryFile on curl reuse path must be replaced
+			// without writing inside workspaceDir.
+			if err := os.Remove(discoveryFile); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(workspaceDir, discoveryFile); err != nil {
+				t.Fatal(err)
+			}
+			cmdSymCurl := exec.Command(shPath, "-c", ensurePodCDPScript)
+			cmdSymCurl.Env = baseCurlEnv
+			var symCurlOut, symCurlErr bytes.Buffer
+			cmdSymCurl.Stdout = &symCurlOut
+			cmdSymCurl.Stderr = &symCurlErr
+			if serr := cmdSymCurl.Run(); serr != nil {
+				t.Fatalf("%s symlink reuse ensure failed: %v\nstdout: %q\nstderr: %q", variant.name, serr, symCurlOut.String(), symCurlErr.String())
+			}
+			if symCurlOut.String() != fmt.Sprintf("%d\n", freePort) {
+				t.Fatalf("%s symlink reuse stdout = %q, want %q", variant.name, symCurlOut.String(), fmt.Sprintf("%d\n", freePort))
+			}
+			if docSymCurl := assertDiscoveryJSON(freePort, ""); docSymCurl != docCurl {
+				t.Fatalf("%s symlink reuse discovery JSON = %+v, want %+v", variant.name, docSymCurl, docCurl)
+			}
+			if entries, rerr := os.ReadDir(workspaceDir); rerr != nil || len(entries) != 0 {
+				t.Fatalf("%s symlink reuse touched workspaceDir: entries=%v err=%v", variant.name, entries, rerr)
+			}
+
+			runStop()
 		}
 	}
 
@@ -542,9 +907,16 @@ http.server.HTTPServer((addr, port), Handler).serve_forever()
 		"RATCHET_CDP_STATE_DIR=" + stateDir,
 		"RATCHET_CDP_PORT=0",
 	}
-	if outPW, pwErr := cmdPW.CombinedOutput(); pwErr != nil {
+	outPW, pwErr := cmdPW.CombinedOutput()
+	if pwErr != nil {
 		t.Fatalf("Playwright browsers discovery ensurePodCDPScript failed: %v (%s)", pwErr, string(outPW))
 	}
+	pwLines := strings.Split(strings.TrimSpace(string(outPW)), "\n")
+	pwPort, perr := strconv.Atoi(strings.TrimSpace(pwLines[len(pwLines)-1]))
+	if perr != nil || pwPort <= 0 {
+		t.Fatalf("unexpected Playwright port output %q (%v)", string(outPW), perr)
+	}
+	_ = assertDiscoveryJSON(pwPort, "")
 	gotBinBytes, err := os.ReadFile(binRecordFile)
 	if err != nil {
 		t.Fatal(err)

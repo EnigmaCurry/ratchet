@@ -1209,6 +1209,45 @@ func TestCoreOperatingInstructionsPreferMiseAndDockerCLI(t *testing.T) {
 	}
 }
 
+func TestBuiltinSystemPromptPersistenceAndWebGLPreviewGuidance(t *testing.T) {
+	env, ctx := newTestEnv(t)
+	pod := env.addPod("pod-prompt-guidance", "guidance")
+	bot := env.addBot("bot-prompt-guidance", pod.ID, "builder")
+
+	prompt, err := env.engine.BuiltinSystemPrompt(ctx, pod, bot)
+	if err != nil {
+		t.Fatalf("BuiltinSystemPrompt: %v", err)
+	}
+	prefix, err := env.engine.buildSystemPrefix(ctx, pod, bot)
+	if err != nil {
+		t.Fatalf("buildSystemPrefix: %v", err)
+	}
+
+	requiredSnippets := []string{
+		"Only /workspace (and mise-managed tools under /workspace/home) persists across Pod restarts or resets",
+		"/tmp is ephemeral",
+		"reusable scripts and verification harnesses in /workspace, not /tmp",
+		"WebGL/WebGL2",
+		"show_preview",
+		"screenshot=true",
+		"SwiftShader software WebGL",
+		"/tmp/ratchet-cdp.json",
+		"chrome --headless --screenshot",
+		"EventSource/WebSocket",
+	}
+	for _, want := range requiredSnippets {
+		if !strings.Contains(coreOperatingInstructions, want) {
+			t.Errorf("coreOperatingInstructions missing %q", want)
+		}
+		if !strings.Contains(prompt, want) {
+			t.Errorf("BuiltinSystemPrompt missing %q", want)
+		}
+		if !strings.Contains(prefix, want) {
+			t.Errorf("buildSystemPrefix missing %q", want)
+		}
+	}
+}
+
 func TestToolShowFile(t *testing.T) {
 	env, _ := newTestEnv(t)
 	pod := env.addPod("pod-show", "show")
