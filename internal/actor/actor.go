@@ -295,6 +295,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		bot = e.effectiveBot(ctx, e.refreshBotTTSState(ctx, bot.ID, bot))
 		ttsActive := e.isBotTTSActive(pod, bot)
 		style := voiceStyleFor(bot)
+		maxCues := style.EffectiveMaxCuesPerTurn()
+		interimMaxCues := maxCues
+		if interimMaxCues > 1 {
+			interimMaxCues = maxCues - 1
+		}
 		iterSpoken := []string(nil)
 		currentVoice := e.ttsVoiceFor(bot)
 
@@ -329,7 +334,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 		var iterSpokenEmitted bool
 		var iterEffectiveSpoken string
 
-		emitSpokenCue := func(spoken, cueTone string) {
+		emitSpokenCueWithPhase := func(spoken, cueTone, phaseOverride string, maxAllowed int) {
 			if style.Renderer != voicestyle.RendererTTS {
 				spoken = tts.StripPauseMarkers(spoken)
 			}
@@ -340,24 +345,26 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			if !ttsActive || e.isPodLocked(pod) || turnCtx.Err() != nil {
 				return
 			}
-			if len(allSpoken) >= 3 || iterSpokenEmitted {
+			if len(allSpoken) >= maxAllowed || iterSpokenEmitted {
 				return
 			}
-			if style.Renderer != voicestyle.RendererChime {
-				for _, prev := range allSpoken {
-					if isRedundantFollowupSpeech(prev, spoken) {
-						return
-					}
-				}
+			if style.Renderer != voicestyle.RendererChime && isRedundantSpoken(allSpoken, spoken) {
+				return
 			}
-			phase := "opening"
-			if len(allSpoken) > 0 {
-				phase = "followup"
+			phase := phaseOverride
+			if phase == "" {
+				phase = "opening"
+				if len(allSpoken) > 0 {
+					phase = "followup"
+				}
 			}
 			iterSpokenEmitted = true
 			iterEffectiveSpoken = spoken
 			allSpoken = append(allSpoken, spoken)
 			e.emitTTSSpeak(ctx, pod, bot, spoken, currentVoice, cueTone, phase, 0)
+		}
+		emitSpokenCue := func(spoken, cueTone string) {
+			emitSpokenCueWithPhase(spoken, cueTone, "", interimMaxCues)
 		}
 
 		emitVisible := func(s string) {
@@ -378,8 +385,10 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			// Release a held opening <voice> cue immediately once visible output
 			// crosses the short-plain boundary (e.g. heading, code fence, list,
 			// table, inline code, URL, path, or >320 runes) so TTS starts while
-			// the rest of a long/formatted reply streams.
-			if pendingVoice != "" && !style.FinalOnly && strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenTextMax(contentSB.String(), style.VerbatimRunes) {
+			// the rest of a long/formatted reply streams. Once interimMaxCues
+			// have been spoken, hold until iteration end so an intermediate tool
+			// call cannot consume the slot reserved for the final reply.
+			if pendingVoice != "" && !style.FinalOnly && len(allSpoken) < interimMaxCues && strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenTextMax(contentSB.String(), style.VerbatimRunes) {
 				cue, cueTone := pendingVoice, pendingVoiceTone
 				pendingVoice, pendingVoiceTone = "", ""
 				emitSpokenCue(cue, cueTone)
@@ -405,7 +414,7 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				if !ttsActive || e.isPodLocked(pod) || turnCtx.Err() != nil {
 					return
 				}
-				if len(allSpoken) >= 3 || len(iterSpoken) > 1 {
+				if len(allSpoken) >= maxCues || len(iterSpoken) > 1 {
 					return
 				}
 				// Hold the opening cue briefly while visible output might still
@@ -413,8 +422,11 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 				// it does, we speak the visible reply verbatim at iteration end
 				// so chat log and spoken summary can never diverge.
 				// Final-only styles (chime) hold the cue until the iteration ends
-				// so nothing sounds on a tool kickoff.
-				if !style.FinalOnly && strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenTextMax(contentSB.String(), style.VerbatimRunes) {
+				// so nothing sounds on a tool kickoff. Likewise, once
+				// interimMaxCues have been spoken, hold until iteration end so an
+				// intermediate tool call cannot consume the slot reserved for the
+				// final reply.
+				if !style.FinalOnly && len(allSpoken) < interimMaxCues && strings.TrimSpace(contentSB.String()) != "" && !isShortPlainSpokenTextMax(contentSB.String(), style.VerbatimRunes) {
 					emitSpokenCue(spoken, cueTone)
 				} else {
 					pendingVoice = spoken
@@ -529,8 +541,23 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 					cue = verbatim
 				}
 			}
-			if !style.FinalOnly || len(resp.ToolCalls) == 0 {
-				emitSpokenCue(cue, cueTone)
+			if len(resp.ToolCalls) == 0 {
+				emitSpokenCueWithPhase(cue, cueTone, "", maxCues)
+			} else if !style.FinalOnly {
+				phaseOverride := ""
+				if style.SpeakInterim && iter > 0 {
+					phaseOverride = "interim"
+				}
+				emitSpokenCueWithPhase(cue, cueTone, phaseOverride, interimMaxCues)
+			}
+		}
+		if style.SpeakInterim && len(resp.ToolCalls) > 0 && !iterSpokenEmitted && len(iterSpoken) == 0 && strings.TrimSpace(resp.Content) != "" {
+			if spoken := cleanInterimSpokenText(resp.Content, style); spoken != "" {
+				interimTone := ""
+				if e.isBotCaramelVoice(bot) {
+					interimTone = "thinking"
+				}
+				emitSpokenCueWithPhase(spoken, interimTone, "interim", interimMaxCues)
 			}
 		}
 		if resp.Content == "" && resp.ReasoningContent == "" && len(resp.ToolCalls) == 0 {
@@ -575,7 +602,8 @@ func (e *Engine) runTurn(ctx context.Context, botID string, ev *model.MailboxEve
 			// verbatim), synthesize or speak it asynchronously.
 			if saved {
 				bot = e.effectiveBot(ctx, e.refreshBotTTSState(ctx, bot.ID, bot))
-				if e.isBotTTSActive(pod, bot) && !iterSpokenEmitted && len(allSpoken) < 3 && strings.TrimSpace(savedAsst.Content) != "" {
+				finalStyle := voiceStyleFor(bot)
+				if e.isBotTTSActive(pod, bot) && !iterSpokenEmitted && len(allSpoken) < finalStyle.EffectiveMaxCuesPerTurn() && strings.TrimSpace(savedAsst.Content) != "" {
 					e.spawnFallbackTTSSummary(pod, bot, savedAsst, allSpoken)
 				}
 				// Android push: a final assistant reply (no tool calls) is the

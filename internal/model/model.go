@@ -1176,7 +1176,7 @@ type TTSSpeakPayload struct {
 	Text  string `json:"text"`
 	Voice string `json:"voice,omitempty"`
 	Tone  string `json:"tone,omitempty"`
-	Phase string `json:"phase,omitempty"` // "opening" | "followup" | "fallback"
+	Phase string `json:"phase,omitempty"` // "opening" | "interim" | "followup" | "fallback" | "read"
 	Seq   int64  `json:"seq,omitempty"`
 	TS    string `json:"ts,omitempty"` // RFC 3339 UTC creation timestamp for client live-only staleness filtering
 }
@@ -1189,7 +1189,7 @@ type SpeechEvent struct {
 	Text      string    `json:"text"`
 	Voice     string    `json:"voice,omitempty"`
 	Tone      string    `json:"tone,omitempty"`
-	Phase     string    `json:"phase,omitempty"` // "opening" | "followup" | "fallback"
+	Phase     string    `json:"phase,omitempty"` // "opening" | "interim" | "followup" | "fallback" | "read"
 	Seq       int64     `json:"seq,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }

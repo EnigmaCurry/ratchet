@@ -67,6 +67,69 @@ func TestPromptsCarryTheStyle(t *testing.T) {
 	}
 }
 
+func TestChattySpeakInterimAndMaxCuesPerTurn(t *testing.T) {
+	if got := (Style{}).EffectiveMaxCuesPerTurn(); DefaultMaxCuesPerTurn != 3 || got != DefaultMaxCuesPerTurn {
+		t.Fatalf("zero-value EffectiveMaxCuesPerTurn() = %d (default=%d), want 3", got, DefaultMaxCuesPerTurn)
+	}
+	if got := (Style{MaxCuesPerTurn: -2}).EffectiveMaxCuesPerTurn(); got != 3 {
+		t.Fatalf("negative MaxCuesPerTurn EffectiveMaxCuesPerTurn() = %d, want 3", got)
+	}
+	if got := (Style{MaxCuesPerTurn: 7}).EffectiveMaxCuesPerTurn(); got != 7 {
+		t.Fatalf("explicit MaxCuesPerTurn EffectiveMaxCuesPerTurn() = %d, want 7", got)
+	}
+
+	for _, preset := range Presets() {
+		s := Resolve(preset.ID, "Custom prompt words.")
+		if s.ID == Chatty {
+			if !s.SpeakInterim {
+				t.Fatalf("Chatty SpeakInterim = false, want true")
+			}
+			if s.MaxCuesPerTurn != 10 || s.EffectiveMaxCuesPerTurn() != 10 {
+				t.Fatalf("Chatty EffectiveMaxCuesPerTurn() = %d (MaxCuesPerTurn=%d), want 10", s.EffectiveMaxCuesPerTurn(), s.MaxCuesPerTurn)
+			}
+			if !strings.Contains(strings.ToLower(s.Description), "out loud") {
+				t.Errorf("Chatty Description should mention thinking out loud: %q", s.Description)
+			}
+			sys := s.SystemPromptSection()
+			for _, want := range []string{"thinking out loud", "intermediate progress", "<think>", "trivial or repetitive"} {
+				if !strings.Contains(sys, want) {
+					t.Errorf("Chatty SystemPromptSection() missing %q:\n%s", want, sys)
+				}
+			}
+			if strings.Contains(sys, "omit <voice> unless an unexpected finding changes direction") {
+				t.Errorf("Chatty SystemPromptSection() still suppresses mid-turn speech:\n%s", sys)
+			}
+			rem := s.TailReminder(1, true)
+			for _, want := range []string{"intermediate steps are welcome", "raw <think> stays silent", s.CueHint} {
+				if !strings.Contains(rem, want) {
+					t.Errorf("Chatty TailReminder(1, true) missing %q:\n%s", want, rem)
+				}
+			}
+			if strings.Contains(rem, "omit <voice> if continuing routine tool calls") {
+				t.Errorf("Chatty TailReminder(1, true) must not tell bot to omit mid-turn speech:\n%s", rem)
+			}
+			continue
+		}
+
+		// Every non-Chatty preset (including Default and Custom) must stay
+		// SpeakInterim: false and EffectiveMaxCuesPerTurn() == 3.
+		if s.SpeakInterim {
+			t.Errorf("%s: SpeakInterim = true, want false", s.ID)
+		}
+		if got := s.EffectiveMaxCuesPerTurn(); got != 3 {
+			t.Errorf("%s: EffectiveMaxCuesPerTurn() = %d, want 3", s.ID, got)
+		}
+		if !s.ReadAloud && !s.ExplicitOnly && !s.FinalOnly {
+			if !strings.Contains(s.SystemPromptSection(), "omit <voice> unless an unexpected finding changes direction") {
+				t.Errorf("%s: SystemPromptSection() changed unexpectedly", s.ID)
+			}
+			if !strings.Contains(s.TailReminder(1, true), "omit <voice> if continuing routine tool calls") {
+				t.Errorf("%s: TailReminder(1, true) changed unexpectedly: %q", s.ID, s.TailReminder(1, true))
+			}
+		}
+	}
+}
+
 func TestFinalizeAndVoice(t *testing.T) {
 	morse := Resolve(Morse, "")
 	if got := morse.Finalize("Build ok, 2 tests skipped."); got != "BUILD OK 2 TESTS SKIPPED" {

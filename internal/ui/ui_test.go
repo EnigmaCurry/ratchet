@@ -7612,6 +7612,142 @@ vm.runInContext(process.env.SSE_SECTION, sandbox);
   assert.equal(sandbox.ttsPlayer.currentSummary, "Hold on, checking twenty-four items.");
   assert.equal(sandbox.ttsPlayer.timeline.wordTexts.some((w) => w.includes("<p:")), false);
   sandbox.handleTwaNativeTtsState({ speaking: false, botId: "bot-1" });
+
+  // 6. Cross-turn seq=0 interim phrase dedupe keys by payload.id (>0): identical ID is
+  //    deduplicated, while the same interim phrase in a later turn (new ID, seq=0) plays!
+  const beforeInterimCount = speakRequests.length;
+  const interimTs = new Date().toISOString();
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: {
+      id: 201,
+      text: "Checking the logs now.",
+      voice: "caramel-2-female",
+      tone: "thinking",
+      phase: "interim",
+      seq: 0,
+      ts: interimTs,
+    },
+  });
+  // Duplicate SSE delivery of id=201 must be suppressed.
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: {
+      id: 201,
+      text: "Checking the logs now.",
+      voice: "caramel-2-female",
+      tone: "thinking",
+      phase: "interim",
+      seq: 0,
+      ts: interimTs,
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(speakRequests.length, beforeInterimCount + 1, "duplicate payload.id must speak once");
+
+  // Later turn repeats the exact same seq=0 interim phrase with a new persisted id=202.
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: {
+      id: 202,
+      text: "Checking the logs now.",
+      voice: "caramel-2-female",
+      tone: "thinking",
+      phase: "interim",
+      seq: 0,
+      ts: new Date().toISOString(),
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(speakRequests.length, beforeInterimCount + 2, "new payload.id with repeated seq=0 interim text must play");
+  assert.deepEqual(speakRequests[speakRequests.length - 1].body, {
+    text: "Checking the logs now.",
+    voice: "caramel-2-female",
+    tone: "thinking",
+  });
+
+  // 7. pruneStaleTtsQueue retains unlockedAtEnqueue Chatty cues (interim + final wrap-up)
+  //    waiting >15s behind active speech, while expiring locked-context backlog >15s old.
+  const nowMs = Date.now();
+  sandbox.ttsPlayer.queue = [
+    {
+      kind: "direct",
+      botId: "bot-1",
+      podId: "pod-1",
+      phase: "interim",
+      text: "Unlocked interim cue waiting behind playback.",
+      enqueuedAt: nowMs - 45000,
+      eventTs: nowMs - 45000,
+      unlockedAtEnqueue: true,
+    },
+    {
+      kind: "direct",
+      botId: "bot-1",
+      podId: "pod-1",
+      phase: "followup",
+      text: "Unlocked final wrap-up waiting behind playback.",
+      enqueuedAt: nowMs - 40000,
+      eventTs: nowMs - 40000,
+      unlockedAtEnqueue: true,
+    },
+    {
+      kind: "direct",
+      botId: "bot-1",
+      podId: "pod-1",
+      phase: "interim",
+      text: "Locked autoplay-blocked stale backlog cue.",
+      enqueuedAt: nowMs - 20000,
+      eventTs: nowMs - 20000,
+      unlockedAtEnqueue: false,
+    },
+  ];
+  sandbox.pruneStaleTtsQueue();
+  assert.deepEqual(
+    sandbox.ttsPlayer.queue.map((q) => q.text),
+    [
+      "Unlocked interim cue waiting behind playback.",
+      "Unlocked final wrap-up waiting behind playback.",
+    ],
+    "unlocked queued Chatty cues must survive >15s playback wait while locked >15s cues expire"
+  );
+  sandbox.pruneStaleTtsQueue({ dropAllAuto: true });
+  assert.equal(sandbox.ttsPlayer.queue.length, 0, "dropAllAuto must still clear unlocked items on disconnect/hide");
+
+  // Also verify enqueueTtsCue records unlockedAtEnqueue=false while AudioContext is suspended,
+  // and ttsPump's post-unlock prune drops >15s pre-unlock backlog while promoting surviving items.
+  sandbox.ttsPlayer.ctx = { state: "suspended" };
+  let unlockGate;
+  sandbox.ensureTtsContext = () => new Promise((resolve) => { unlockGate = resolve; });
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: { id: 203, text: "Fresh pre-unlock cue one.", voice: "caramel-2-female", phase: "interim", seq: 0, ts: new Date().toISOString() },
+  });
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: { id: 204, text: "Fresh pre-unlock cue two.", voice: "caramel-2-female", phase: "followup", seq: 0, ts: new Date().toISOString() },
+  });
+  assert.equal(sandbox.ttsPlayer.queue.length, 2);
+  assert.equal(sandbox.ttsPlayer.queue[0].unlockedAtEnqueue, false);
+  assert.equal(sandbox.ttsPlayer.queue[1].unlockedAtEnqueue, false);
+  // Age the first item past 15s while waiting on user gesture unlock; keep the second fresh.
+  sandbox.ttsPlayer.queue[0].eventTs = Date.now() - 25000;
+  sandbox.ttsPlayer.queue[0].enqueuedAt = Date.now() - 25000;
+  const beforeUnlockSpeak = speakRequests.length;
+  sandbox.ttsPlayer.ctx = { state: "running" };
+  unlockGate(sandbox.ttsPlayer.ctx);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(speakRequests.length, beforeUnlockSpeak + 1, "only the fresh pre-unlock cue must play after unlock");
+  assert.equal(speakRequests[speakRequests.length - 1].body.text, "Fresh pre-unlock cue two.");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

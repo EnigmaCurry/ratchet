@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/voicestyle"
 )
 
 func TestVoiceTagStreamFilterChunked(t *testing.T) {
@@ -945,5 +946,180 @@ func TestActorCaramelToneEndToEndAndPromptGating(t *testing.T) {
 				t.Fatalf("injectVoiceReminder Caramel guidance = %v, want %v:\n%s", hasToneRem, tc.wantCaramel, rem[0].Content)
 			}
 		})
+	}
+}
+
+func TestCleanInterimSpokenText(t *testing.T) {
+	chatty := voicestyle.Resolve(voicestyle.Chatty, "")
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "plain_short_commentary",
+			in:   "Let me check the server logs first.",
+			want: "Let me check the server logs first.",
+		},
+		{
+			name: "unwraps_single_token_identifiers",
+			in:   "Checking `doctl` auth against `d.rymcg.tech` now.",
+			want: "Checking doctl auth against d.rymcg.tech now.",
+		},
+		{
+			name: "pure_fenced_code_block_silent",
+			in:   "```go\nfunc main() {\n\tfmt.Println(\"never spoken\")\n}\n```",
+			want: "",
+		},
+		{
+			name: "unclosed_fenced_code_block_silent",
+			in:   "~~~python\ndef helper(x):\n    return x * 2",
+			want: "",
+		},
+		{
+			name: "dangling_one_word_stub_before_fence_silent",
+			in:   "Running:\n```sh\ngo test -race ./...\n```",
+			want: "",
+		},
+		{
+			name: "prose_plus_fenced_code_block_speaks_only_prose",
+			in:   "Let me run a quick reproducer script for the race condition:\n```sh\ngo test -race ./internal/actor/...\n```",
+			want: "Let me run a quick reproducer script for the race condition.",
+		},
+		{
+			name: "markdown_table_silent",
+			in:   "| Col A | Col B |\n|---|---|\n| 1 | 2 |",
+			want: "",
+		},
+		{
+			name: "bullet_list_silent",
+			in:   "- first item\n- second item\n- third item",
+			want: "",
+		},
+		{
+			name: "inline_think_block_only_silent",
+			in:   "<think>Let me carefully analyze mutex lock ordering here.</think>",
+			want: "",
+		},
+		{
+			name: "inline_think_block_stripped_before_commentary",
+			in:   "<think>Internal monologue stays silent.</think>\n\nChecking the TLS renewal timer next.",
+			want: "Checking the TLS renewal timer next.",
+		},
+		{
+			name: "short_json_object_silent",
+			in:   `{"status": "ok", "count": 42}`,
+			want: "",
+		},
+		{
+			name: "short_json_array_silent",
+			in:   `[{"id": 1, "name": "gw"}]`,
+			want: "",
+		},
+		{
+			name: "multiline_json_object_silent",
+			in:   "{\n  \"action\": \"restart\",\n  \"service\": \"nginx\"\n}",
+			want: "",
+		},
+		{
+			name: "two_word_intro_stub_before_json_block_silent",
+			in:   "Response payload:\n{\n  \"a\": 1,\n  \"b\": [2, 3]\n}",
+			want: "",
+		},
+		{
+			name: "prose_before_and_after_unfenced_json_keeps_only_prose",
+			in:   "Let me inspect the health response first:\n{\n  \"status\": \"degraded\",\n  \"brace\": \"}\"\n}\nChecking the upstream logs next.",
+			want: "Let me inspect the health response first: Checking the upstream logs next.",
+		},
+		{
+			name: "short_unfenced_unified_diff_silent",
+			in:   "--- a/foo.go\n+++ b/foo.go\n@@ -1,2 +1,2 @@\n-oldCall()\n+newCall()",
+			want: "",
+		},
+		{
+			name: "full_unfenced_git_diff_silent",
+			in:   "diff --git a/foo.go b/foo.go\nindex 1234567..89abcdef 100644\n--- a/foo.go\n+++ b/foo.go\n@@ -10,4 +10,4 @@ func run() {\n \tctx := context.Background()\n-\toldCall(ctx)\n+\tnewCall(ctx)\n }",
+			want: "",
+		},
+		{
+			name: "prose_plus_unfenced_diff_speaks_only_prose",
+			in:   "Applying a targeted patch to the handler now:\ndiff --git a/foo.go b/foo.go\nindex 1234567..89abcdef 100644\n--- a/foo.go\n+++ b/foo.go\n@@ -10,4 +10,4 @@\nctx := context.Background()\n-oldCall(ctx)\n+newCall(ctx)\n}",
+			want: "Applying a targeted patch to the handler now.",
+		},
+		{
+			name: "four_backtick_nested_fence_silent",
+			in:   "````md\nHere is an example:\n```sh\nrm -rf /important\n```\n````",
+			want: "",
+		},
+		{
+			name: "four_backtick_fence_does_not_close_on_info_string",
+			in:   "````md\n````notaclose\nsecret code\n````",
+			want: "",
+		},
+		{
+			name: "two_column_gfm_table_without_outer_pipes_silent",
+			in:   "Header A | Header B\n--- | ---\n1 | 2\n3 | 4",
+			want: "",
+		},
+		{
+			name: "prose_around_outer_pipeless_gfm_table_speaks_only_prose",
+			in:   "Checked the port mapping:\n\nService | Port\n:--- | ---:\napi | 8080\n\nProbing the health endpoint next.",
+			want: "Checked the port mapping: Probing the health endpoint next.",
+		},
+		{
+			name: "trailing_partial_pause_marker_below_max_runes_stripped",
+			in:   "Let me check the logs <p:50",
+			want: "Let me check the logs",
+		},
+		{
+			name: "inline_html_tags_stripped_cleanly",
+			in:   "Checking <code>serveEnter</code> and <b>auth</b> next.",
+			want: "Checking serveEnter and auth next.",
+		},
+		{
+			name: "two_word_backtick_identifier_cue_preserved",
+			in:   "Inspecting `serveEnter`.",
+			want: "Inspecting serveEnter.",
+		},
+		{
+			name: "one_word_stub_with_multitoken_inline_code_still_silent",
+			in:   "Running `go test -race ./...`.",
+			want: "",
+		},
+		{
+			name: "leading_markdown_link_not_mistaken_for_json_array",
+			in:   "[the build log](https://ci.example/1) shows a timeout on port 8080.",
+			want: "the build log shows a timeout on port 8080.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cleanInterimSpokenText(tc.in, chatty); got != tc.want {
+				t.Fatalf("cleanInterimSpokenText(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// cleanVoiceTagTextLimits directly strips trailing partial <p:... even below
+	// maxRunes and strips stray '<' without breaking valid <p:500> markers.
+	if got := cleanVoiceTagText("Checking twenty-four logs <p:50"); got != "Checking twenty-four logs" {
+		t.Fatalf("cleanVoiceTagText partial pause = %q", got)
+	}
+	if got := cleanVoiceTagText("Checking <code>serveEnter</code> <p:500> next."); got != "Checking code serveEnter /code <p:500> next." && strings.Contains(got, "<code") {
+		t.Fatalf("cleanVoiceTagText leaked raw '<code': %q", got)
+	}
+	if !strings.Contains(cleanVoiceTagText("Great! <p:500> Done."), "<p:500>") {
+		t.Fatalf("cleanVoiceTagText broke valid <p:500>")
+	}
+
+	// Short kickoff must not suppress a much longer final wrap-up whose content
+	// words are predominantly new.
+	if isRedundantFollowupSpeech(
+		"Checking nginx TLS certificate.",
+		"All fixed! The nginx TLS certificate had expired yesterday because the systemd renewal timer was disabled, so I restarted it and verified HTTPS.",
+	) {
+		t.Fatal("comprehensive final wrap-up wrongly marked redundant against 4-word interim kickoff")
 	}
 }

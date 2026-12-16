@@ -5601,9 +5601,12 @@ function pruneStaleTtsQueue(opts = {}) {
     if (!it || it.kind === "preview" || it.kind === "audition") return true;
     if (dropAllAuto) return false;
     const refTs = it.eventTs || it.enqueuedAt || 0;
-    // A reply being read aloud (verbose style) queues faster than it plays;
-    // its chunks were live when enqueued and must not expire while waiting.
-    if (it.phase === "read") return refTs > 0 && now - refTs <= TTS_READ_ALOUD_MAX_AGE_MS;
+    // A reply being read aloud (verbose style) or live cues enqueued while
+    // AudioContext is already unlocked/running (such as multi-cue Chatty turns)
+    // queue faster than they play and must not expire while waiting in line.
+    if (it.phase === "read" || it.unlockedAtEnqueue) {
+      return refTs > 0 && now - refTs <= TTS_READ_ALOUD_MAX_AGE_MS;
+    }
     return refTs > 0 && now - refTs <= TTS_LIVE_MAX_AGE_MS;
   });
 }
@@ -5622,6 +5625,9 @@ async function ttsPump() {
       // that accumulated while audio was suspended or the phone was asleep.
       pruneStaleTtsQueue();
       if (!ttsPlayer.queue.length) break;
+      for (const q of ttsPlayer.queue) {
+        if (q) q.unlockedAtEnqueue = true;
+      }
       if (ttsPlayer.queue[0] && ttsPlayer.queue[0].kind !== "preview" && ttsPlayer.queue[0].kind !== "audition") {
         if (Date.now() - lastClaimedAt < 35) {
           await new Promise((r) => setTimeout(r, 25));
@@ -5739,11 +5745,14 @@ function enqueueTtsCue(bot, payload) {
   if (!text || !displaySummary) return;
   const voiceName = String(payload.voice || bot.tts_voice || "").trim();
   const toneName = String(payload.tone || "").trim();
-  // Read-aloud chunks (verbose style) are keyed by their speech-event ID: the
-  // same sentence may legitimately be spoken again later in a long reply.
+  // Persisted speech events carry a unique positive row ID: key by it across
+  // all phases so repeating a short phrase (e.g. "Checking the logs now.") in a
+  // later turn where live cues share seq=0 is never suppressed, while still
+  // deduplicating the identical SSE event across tabs via BroadcastChannel.
+  const payloadId = Number(payload.id) || 0;
   const dedupeKey =
-    payload.phase === "read" && payload.id
-      ? `${bot.id}:read:${payload.id}`
+    payloadId > 0
+      ? `${bot.id}:id:${payloadId}`
       : `${bot.id}:${payload.seq || 0}:${payload.phase || "cue"}:${text}`;
   if (ttsAutoSpokenSet.has(dedupeKey)) return;
   rememberTtsSpoken(dedupeKey);
@@ -5754,6 +5763,7 @@ function enqueueTtsCue(bot, payload) {
   }
   const now = Date.now();
   const eventTs = parseTtsPayloadTs(payload) || now;
+  const unlockedAtEnqueue = Boolean(ttsPlayer.ctx && ttsPlayer.ctx.state === "running");
   const item = {
     kind: "direct",
     botId: bot.id,
@@ -5767,6 +5777,7 @@ function enqueueTtsCue(bot, payload) {
     summary: displaySummary,
     enqueuedAt: now,
     eventTs,
+    unlockedAtEnqueue,
     headId: normalizeAvatarHead(bot.avatar_head),
     avatarConfig: bot.avatar_config || "",
   };

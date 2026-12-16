@@ -43,6 +43,10 @@ const (
 // MaxCustomPromptRunes bounds a user-written style prompt.
 const MaxCustomPromptRunes = 2000
 
+// DefaultMaxCuesPerTurn caps how many cues a turn may speak when a style does
+// not set MaxCuesPerTurn.
+const DefaultMaxCuesPerTurn = 3
+
 // Style is one voice style.
 type Style struct {
 	ID          string
@@ -66,6 +70,9 @@ type Style struct {
 	// VerbatimRunes is the longest plain reply that is spoken exactly as
 	// written instead of being summarized (0 = never).
 	VerbatimRunes int
+	// MaxCuesPerTurn caps how many cues may be spoken in one multi-step turn
+	// (0 = DefaultMaxCuesPerTurn).
+	MaxCuesPerTurn int
 
 	// ReadAloud speaks the written reply itself, with no <voice> cues and no
 	// summarization.
@@ -75,6 +82,19 @@ type Style struct {
 	ExplicitOnly bool
 	// FinalOnly restricts cues to the final answer (none on tool kickoffs).
 	FinalOnly bool
+	// SpeakInterim speaks mid-turn progress commentary (both explicit <voice>
+	// cues and short plain-spoken intermediate notes alongside tool_calls)
+	// across multi-step tool turns, while keeping raw <think> reasoning silent.
+	SpeakInterim bool
+}
+
+// EffectiveMaxCuesPerTurn returns s.MaxCuesPerTurn when positive, otherwise
+// DefaultMaxCuesPerTurn (3).
+func (s Style) EffectiveMaxCuesPerTurn() int {
+	if s.MaxCuesPerTurn > 0 {
+		return s.MaxCuesPerTurn
+	}
+	return DefaultMaxCuesPerTurn
 }
 
 const defaultPrompt = "Say 1–2 short sentences (10–30 words) in natural, first-person, everyday spoken words, stating only the high-level answer, outcome, or status."
@@ -100,12 +120,14 @@ var presets = []Style{
 	},
 	{
 		ID: Chatty, Label: "Chatty",
-		Description:  "Several conversational sentences: the outcome, the why, and what comes next.",
+		Description:  "Thinks out loud as it works, plus several conversational sentences on the outcome, why, and what comes next.",
 		Prompt:       "Talk like a friendly colleague thinking out loud: 3 to 6 relaxed, conversational, first-person sentences. Give the outcome first, then why it matters or what was interesting about it, then what you would do next. Contractions and a little personality are welcome.",
 		CueHint:      "3–6 relaxed conversational sentences",
 		Editable:     true,
 		Renderer:     RendererTTS,
 		MaxSentences: 6, MaxRunes: 900, VerbatimRunes: 320,
+		MaxCuesPerTurn: 10,
+		SpeakInterim:   true,
 	},
 	{
 		ID: Verbose, Label: "Verbose",
@@ -326,12 +348,20 @@ func (s Style) SystemPromptSection() string {
 		b.WriteString("- Longer or formatted replies (and multi-step tool kickoffs): open at the very beginning of your message (right after <think>) with ONE <voice>...</voice> tag stating the high-level answer/takeaway — or, when starting a multi-step tool investigation, one brief sentence saying what you are checking.\n")
 		b.WriteString(bulletConsistency)
 		b.WriteString(bulletOneTag)
-		b.WriteString("- Multi-step tool turns: during intermediate tool-call iterations in the same turn, omit <voice> unless an unexpected finding changes direction. Once all tool calls finish and you write your final answer, either write a short plain-spoken reply directly without <voice> (spoken verbatim), or open a longer/formatted final message with ONE <voice>...</voice> tag reporting the new outcome (not repeating what you said before running the tools).\n")
+		if s.SpeakInterim {
+			b.WriteString("- Multi-step tool turns (thinking out loud): as you work through multi-step tool calls, you may speak brief intermediate progress or thinking-out-loud updates whenever you start a new step, find something interesting, or change approach — either via ONE <voice>...</voice> tag or by writing a short plain-spoken intermediate note alongside your tool call (spoken aloud automatically). Keep raw <think> internal monologue strictly silent, and do not narrate trivial or repetitive steps. Once all tool calls finish, deliver your conversational wrap-up (either a short plain-spoken reply without <voice>, or ONE <voice>...</voice> tag opening a longer/formatted final answer) covering the outcome without repeating earlier updates.\n")
+		} else {
+			b.WriteString("- Multi-step tool turns: during intermediate tool-call iterations in the same turn, omit <voice> unless an unexpected finding changes direction. Once all tool calls finish and you write your final answer, either write a short plain-spoken reply directly without <voice> (spoken verbatim), or open a longer/formatted final message with ONE <voice>...</voice> tag reporting the new outcome (not repeating what you said before running the tools).\n")
+		}
 	default:
 		b.WriteString("- Every reply (and every multi-step tool kickoff): open at the very beginning of your message (right after <think>) with ONE <voice>...</voice> tag stating the high-level answer/takeaway — or, when starting a multi-step tool investigation, saying what you are checking.\n")
 		b.WriteString(bulletConsistency)
 		b.WriteString(bulletOneTag)
-		b.WriteString("- Multi-step tool turns: during intermediate tool-call iterations in the same turn, omit <voice> unless an unexpected finding changes direction. Once all tool calls finish, open your final answer with ONE <voice>...</voice> tag reporting the new outcome (not repeating what you said before running the tools).\n")
+		if s.SpeakInterim {
+			b.WriteString("- Multi-step tool turns (thinking out loud): as you work through multi-step tool calls, you may speak brief intermediate progress or thinking-out-loud updates whenever you start a new step, find something interesting, or change approach via ONE <voice>...</voice> tag. Keep raw <think> internal monologue strictly silent, and do not narrate trivial or repetitive steps. Once all tool calls finish, open your final answer with ONE <voice>...</voice> tag reporting the new outcome without repeating earlier updates.\n")
+		} else {
+			b.WriteString("- Multi-step tool turns: during intermediate tool-call iterations in the same turn, omit <voice> unless an unexpected finding changes direction. Once all tool calls finish, open your final answer with ONE <voice>...</voice> tag reporting the new outcome (not repeating what you said before running the tools).\n")
+		}
 	}
 
 	fmt.Fprintf(&b, "- Spoken style inside <voice>...</voice>: %s\n", strings.TrimSpace(s.Prompt))
@@ -354,11 +384,20 @@ func (s Style) TailReminder(iter int, toolKickoffSpoken bool) string {
 		return fmt.Sprintf("\n\n[Live voice active (%s style): omit <voice> while making tool calls; open your final answer with ONE <voice>...</voice> tag containing %s. Never add a second <voice> tag.]", strings.ToLower(s.Label), s.CueHint)
 	case s.VerbatimRunes > 0:
 		if iter > 0 && toolKickoffSpoken {
+			if s.SpeakInterim {
+				return fmt.Sprintf("\n\n[Live voice active (chatty style): brief spoken progress updates on meaningful intermediate steps are welcome — write a short plain-spoken note alongside your tool call (spoken verbatim) or open with ONE <voice>...</voice> tag — without narrating trivial steps or repeating what was already said (raw <think> stays silent). When giving your final conversational wrap-up, write a short plain-spoken reply without <voice> or open a longer/formatted reply with ONE <voice>...</voice> tag (%s) matching the exact outcome written outside <voice>. Never add a second <voice> tag.]", s.CueHint)
+			}
 			return fmt.Sprintf("\n\n[Live voice active: omit <voice> if continuing routine tool calls; when giving your final answer, either write a short plain-spoken reply directly without <voice> (spoken verbatim) or open a longer/formatted reply with ONE <voice>...</voice> tag (%s) matching the exact same outcome written outside <voice>. Never add a second closing <voice> tag.]", s.CueHint)
+		}
+		if s.SpeakInterim {
+			return fmt.Sprintf("\n\n[Live voice active (chatty style): for a short plain-spoken reply or brief intermediate tool-step note (%s, with no code/tables/lists), omit <voice> and write it once so it is spoken verbatim. For a longer/formatted reply, tool kickoff, or expressive mid-turn update, open with ONE <voice>...</voice> tag (%s for final wrap-ups, or 1–2 brief sentences for tool steps) matching the EXACT same content written outside <voice> — raw <think> stays silent, and never add a second <voice> tag.]", s.verbatimExamples(), s.CueHint)
 		}
 		return fmt.Sprintf("\n\n[Live voice active: for a short plain-spoken reply (%s, with no code/tables/lists), omit <voice> and write the reply once so it is spoken verbatim. For a longer/formatted reply or tool kickoff, open with ONE <voice>...</voice> tag (%s) matching the EXACT same content written outside <voice> — never tell a different joke or give different content in <voice> vs the chat reply, and never add a second <voice> tag.]", s.verbatimExamples(), s.CueHint)
 	default:
 		if iter > 0 && toolKickoffSpoken {
+			if s.SpeakInterim {
+				return fmt.Sprintf("\n\n[Live voice active: brief spoken progress updates on meaningful intermediate steps are welcome via ONE <voice>...</voice> tag without repeating what was already said (raw <think> stays silent); open your final answer with ONE <voice>...</voice> tag (%s) matching the exact same outcome written outside <voice>. Never add a second <voice> tag.]", s.CueHint)
+			}
 			return fmt.Sprintf("\n\n[Live voice active: omit <voice> if continuing routine tool calls; open your final answer with ONE <voice>...</voice> tag (%s) matching the exact same outcome written outside <voice>. Never add a second closing <voice> tag.]", s.CueHint)
 		}
 		return fmt.Sprintf("\n\n[Live voice active: open your reply or tool kickoff with ONE <voice>...</voice> tag (%s) matching the EXACT same content written outside <voice>, and never add a second <voice> tag.]", s.CueHint)

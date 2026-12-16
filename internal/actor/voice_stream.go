@@ -204,12 +204,8 @@ func (e *Engine) emitFallbackTTSSummary(ctx context.Context, pod model.Pod, bot 
 	if summary == "" {
 		return
 	}
-	if style.Renderer != voicestyle.RendererChime {
-		for _, prev := range priorSpoken {
-			if isRedundantFollowupSpeech(prev, summary) {
-				return
-			}
-		}
+	if style.Renderer != voicestyle.RendererChime && isRedundantSpoken(priorSpoken, summary) {
+		return
 	}
 	if e.isPodLocked(pod) || ctx.Err() != nil {
 		return
@@ -786,8 +782,14 @@ func isShortVoiceCue(s string, maxRunes int) bool {
 // ---------------------------------------------------------------------------
 
 var (
-	reInlineCode       = regexp.MustCompile("`[^`]*`")
+	reThinkBlock       = regexp.MustCompile(`(?is)<think>.*?(?:</think>|$)`)
+	reInlineCode       = regexp.MustCompile("`+[^`]*`+")
 	reInlineSpokenTerm = regexp.MustCompile("`([A-Za-z0-9][A-Za-z0-9._+-]{0,63})`")
+	reInlineHTMLTag    = regexp.MustCompile(`(?i)</?[a-z][a-z0-9-]*(?:\s+[^<>]*?)?\s*/?>`)
+	reInlineJSONObject = regexp.MustCompile(`\{\s*"[^"\n]+"\s*:[^}\n]*\}`)
+	reGFMTableDelim    = regexp.MustCompile(`^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$`)
+	reDiffIndexLine    = regexp.MustCompile(`^index [0-9a-f]{6,}\.\.[0-9a-f]{6,}(?: \d+)?$`)
+	reDiffHunkHeader   = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@`)
 	reImage            = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
 	reLink             = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
 	reURL              = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s]+`)
@@ -834,6 +836,7 @@ func cleanVoiceTagTextLimits(s string, maxSentences, maxRunes int) string {
 			return "\x00PAUSE" + strconv.Itoa(idx) + "\x00"
 		})
 	}
+	s = tts.StripTrailingPartialPauseMarker(s)
 	s = strings.NewReplacer(
 		"**", "",
 		"__", "",
@@ -842,6 +845,7 @@ func cleanVoiceTagTextLimits(s string, maxSentences, maxRunes int) string {
 		"_", " ",
 		"`", " ",
 		"#", " ",
+		"<", " ",
 		">", " ",
 		"|", " ",
 		"[", " ",
@@ -856,8 +860,9 @@ func cleanVoiceTagTextLimits(s string, maxSentences, maxRunes int) string {
 		s = capToSentences(s, maxSentences)
 	}
 	if runes := []rune(s); len(runes) > maxRunes {
-		s = tts.StripTrailingPartialPauseMarker(string(runes[:maxRunes]))
+		s = string(runes[:maxRunes])
 	}
+	s = tts.StripTrailingPartialPauseMarker(s)
 	if strings.TrimSpace(tts.StripPauseMarkers(s)) == "" {
 		return ""
 	}
@@ -948,6 +953,361 @@ func isShortPlainSpokenTextMax(s string, maxRunes int) bool {
 	return nonEmpty > 0
 }
 
+// parseFenceOpen reports whether trimmed opens a CommonMark fenced code block
+// (a run of >=3 backticks or tildes; backtick fence info strings may not
+// contain backticks).
+func parseFenceOpen(trimmed string) (byte, int, bool) {
+	if len(trimmed) < 3 {
+		return 0, 0, false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+func isFenceClose(trimmed string, fenceChar byte, fenceLen int) bool {
+	if len(trimmed) < fenceLen {
+		return false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == fenceChar {
+		n++
+	}
+	if n < fenceLen {
+		return false
+	}
+	return strings.TrimSpace(trimmed[n:]) == ""
+}
+
+// stripFencedCodeBlocks removes fenced Markdown code blocks (```+ or ~~~+,
+// matching the opening fence character and minimum length and including
+// unclosed trailing fences) so raw code is never spoken aloud.
+func stripFencedCodeBlocks(s string) string {
+	if !strings.Contains(s, "```") && !strings.Contains(s, "~~~") {
+		return s
+	}
+	var out []string
+	inFence := false
+	var fenceChar byte
+	var fenceLen int
+	for _, line := range strings.Split(s, "\n") {
+		trimmed := strings.TrimLeft(line, " \t")
+		if !inFence {
+			if ch, n, ok := parseFenceOpen(trimmed); ok {
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+				continue
+			}
+			out = append(out, line)
+		} else if isFenceClose(trimmed, fenceChar, fenceLen) {
+			inFence = false
+			fenceChar = 0
+			fenceLen = 0
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// isJSONArrayStartLine reports whether a trimmed line starts an unfenced JSON
+// array (such as `[{"id": 1}]`, `["a", "b"]`, `[1, 2]`, `[]`, or a standalone
+// `[` line), while allowing ordinary Markdown links `[text](url)` and bracketed
+// prose prefixes like `[Note] Checking logs.`.
+func isJSONArrayStartLine(trimmed string) bool {
+	if !strings.HasPrefix(trimmed, "[") {
+		return false
+	}
+	rest := strings.TrimLeft(trimmed[1:], " \t")
+	if rest == "" {
+		return true
+	}
+	switch rest[0] {
+	case '{', '[', '"', ']', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return true
+	}
+	for _, lit := range []string{"true", "false", "null"} {
+		if strings.HasPrefix(rest, lit) && len(rest) > len(lit) {
+			next := rest[len(lit)]
+			if next == ',' || next == ']' || next == ' ' || next == '\t' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func scanJSONBalance(s string, openCh, closeCh byte, depth int) int {
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inStr {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case openCh:
+			depth++
+		case closeCh:
+			depth--
+		}
+	}
+	return depth
+}
+
+func isUnifiedDiffStartLine(trimmed string, nextTrimmed string) bool {
+	if strings.HasPrefix(trimmed, "diff --git ") ||
+		strings.HasPrefix(trimmed, "diff -u ") ||
+		strings.HasPrefix(trimmed, "diff -r ") ||
+		strings.HasPrefix(trimmed, "diff --cc ") ||
+		reDiffIndexLine.MatchString(trimmed) ||
+		reDiffHunkHeader.MatchString(trimmed) ||
+		strings.HasPrefix(trimmed, "@@ -") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "--- ") &&
+		(strings.HasPrefix(trimmed, "--- a/") || strings.HasPrefix(trimmed, "--- /dev/null") || strings.HasPrefix(nextTrimmed, "+++ ")) {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "+++ ") &&
+		(strings.HasPrefix(trimmed, "+++ b/") || strings.HasPrefix(trimmed, "+++ /dev/null")) {
+		return true
+	}
+	return false
+}
+
+func hasUpcomingDiffLineBeforeBlank(rawLines []string, from int) bool {
+	for j := from + 1; j < len(rawLines); j++ {
+		raw := rawLines[j]
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			return false
+		}
+		if raw[0] == '+' || raw[0] == '-' || raw[0] == '\\' || reDiffHunkHeader.MatchString(t) || strings.HasPrefix(t, "@@ -") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasStructuredInterimSyntax(s string) bool {
+	if strings.ContainsAny(s, "`<>{}") {
+		return true
+	}
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		next := ""
+		if i+1 < len(lines) {
+			next = strings.TrimSpace(lines[i+1])
+		}
+		if isJSONArrayStartLine(t) || isUnifiedDiffStartLine(t, next) || reGFMTableDelim.MatchString(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanInterimSpokenText extracts natural spoken prose from plain intermediate
+// commentary emitted alongside tool_calls (when no <voice> tag was used). Raw
+// <think> blocks, fenced code blocks, tables, lists, headings, blockquotes,
+// raw JSON/HTML/diffs, URLs, and file paths are stripped or rejected so code
+// and structured dumps are never read aloud as gibberish.
+func cleanInterimSpokenText(content string, style voicestyle.Style) string {
+	s := strings.TrimSpace(reThinkBlock.ReplaceAllString(content, " "))
+	s = strings.TrimSpace(tts.StripPauseMarkers(s))
+	if s == "" {
+		return ""
+	}
+	hadFenceOrCode := strings.Contains(s, "```") || strings.Contains(s, "~~~") ||
+		reInlineCode.MatchString(reInlineSpokenTerm.ReplaceAllString(s, "$1"))
+	if !hadFenceOrCode && !hasStructuredInterimSyntax(s) && isShortPlainSpokenTextMax(s, style.VerbatimRunes) {
+		cleaned := cleanShortSpokenText(s)
+		if strings.HasSuffix(s, ":") && len(tokenizeWords(cleaned)) < 3 {
+			return ""
+		}
+		return cleaned
+	}
+
+	s = strings.TrimSpace(stripFencedCodeBlocks(s))
+	if s == "" {
+		return ""
+	}
+	rawLines := strings.Split(s, "\n")
+	skipLine := make([]bool, len(rawLines))
+	hadStructured := false
+
+	// Pass 1: mark GFM pipe tables (including 2-column tables without outer
+	// pipes) using their delimiter row.
+	for i, raw := range rawLines {
+		t := strings.TrimSpace(raw)
+		if !reGFMTableDelim.MatchString(t) {
+			continue
+		}
+		skipLine[i] = true
+		hadStructured = true
+		if i > 0 {
+			if prev := strings.TrimSpace(rawLines[i-1]); prev != "" && strings.Contains(prev, "|") {
+				skipLine[i-1] = true
+			}
+		}
+		for j := i + 1; j < len(rawLines); j++ {
+			body := strings.TrimSpace(rawLines[j])
+			if body == "" || !strings.Contains(body, "|") {
+				break
+			}
+			skipLine[j] = true
+		}
+	}
+
+	// Pass 2: strip unfenced JSON blocks, unified diff headers/hunks, HTML
+	// blocks, headings, blockquotes, and lists while collecting prose lines.
+	var proseLines []string
+	jsonDepth := 0
+	var jsonOpen, jsonClose byte
+	inDiffHeader := false
+	inDiffHunk := false
+
+	for i, raw := range rawLines {
+		t := strings.TrimSpace(raw)
+		if jsonDepth > 0 {
+			jsonDepth = scanJSONBalance(t, jsonOpen, jsonClose, jsonDepth)
+			if jsonDepth <= 0 {
+				jsonDepth = 0
+				jsonOpen, jsonClose = 0, 0
+			}
+			hadStructured = true
+			continue
+		}
+		if t == "" {
+			inDiffHeader = false
+			inDiffHunk = false
+			continue
+		}
+		nextTrimmed := ""
+		if i+1 < len(rawLines) {
+			nextTrimmed = strings.TrimSpace(rawLines[i+1])
+		}
+		if isUnifiedDiffStartLine(t, nextTrimmed) ||
+			(inDiffHeader && (strings.HasPrefix(t, "--- ") || strings.HasPrefix(t, "+++ ") ||
+				strings.HasPrefix(t, "new file mode ") || strings.HasPrefix(t, "deleted file mode ") ||
+				strings.HasPrefix(t, "old mode ") || strings.HasPrefix(t, "new mode ") ||
+				strings.HasPrefix(t, "similarity index ") || strings.HasPrefix(t, "rename from ") ||
+				strings.HasPrefix(t, "rename to ") || strings.HasPrefix(t, "Binary files "))) {
+			inDiffHeader = true
+			if reDiffHunkHeader.MatchString(t) || strings.HasPrefix(t, "@@ -") {
+				inDiffHunk = true
+			}
+			hadStructured = true
+			continue
+		}
+		if inDiffHunk {
+			if raw[0] == '+' || raw[0] == '-' || raw[0] == ' ' || raw[0] == '\t' || raw[0] == '\\' ||
+				t == "}" || t == "};" || t == ")" || t == "];" ||
+				hasUpcomingDiffLineBeforeBlank(rawLines, i) {
+				hadStructured = true
+				continue
+			}
+			inDiffHeader = false
+			inDiffHunk = false
+		} else {
+			inDiffHeader = false
+		}
+		if skipLine[i] {
+			continue
+		}
+		if strings.HasPrefix(t, "{") || isJSONArrayStartLine(t) {
+			if strings.HasPrefix(t, "{") {
+				jsonOpen, jsonClose = '{', '}'
+			} else {
+				jsonOpen, jsonClose = '[', ']'
+			}
+			jsonDepth = scanJSONBalance(t, jsonOpen, jsonClose, 0)
+			if jsonDepth <= 0 {
+				jsonDepth = 0
+				jsonOpen, jsonClose = 0, 0
+			}
+			hadStructured = true
+			continue
+		}
+		if strings.HasPrefix(t, "#") || strings.HasPrefix(t, ">") || strings.HasPrefix(t, "<") ||
+			strings.HasPrefix(t, "|") || strings.HasSuffix(t, "|") || strings.Count(t, "|") >= 2 ||
+			strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") || strings.HasPrefix(t, "+ ") ||
+			t == "---" || t == "***" || t == "___" ||
+			reNumberedItem.MatchString(t) {
+			hadStructured = true
+			continue
+		}
+		if reInlineJSONObject.MatchString(t) {
+			t = strings.TrimSpace(reInlineJSONObject.ReplaceAllString(t, " "))
+			hadStructured = true
+		}
+		if reInlineHTMLTag.MatchString(t) {
+			t = strings.TrimSpace(reInlineHTMLTag.ReplaceAllString(t, " "))
+		}
+		if t != "" {
+			proseLines = append(proseLines, t)
+		}
+	}
+	if len(proseLines) == 0 {
+		return ""
+	}
+	prose := strings.TrimSpace(strings.Join(proseLines, " "))
+	if prose == "" || strings.HasPrefix(prose, "{") || isJSONArrayStartLine(prose) {
+		return ""
+	}
+	endedColon := strings.HasSuffix(prose, ":")
+	maxSentences := style.MaxSentences
+	maxRunes := style.MaxRunes
+	if maxRunes <= 0 {
+		maxRunes = 320
+	}
+	if utf8.RuneCountInString(prose) > maxRunes && (maxSentences <= 0 || maxSentences > 2) {
+		maxSentences = 2
+	}
+	cleaned := tts.StripPauseMarkers(cleanVoiceTagTextLimits(prose, maxSentences, maxRunes))
+	cleaned = strings.TrimSpace(reWS.ReplaceAllString(cleaned, " "))
+	if cleaned == "" {
+		return ""
+	}
+	words := tokenizeWords(cleaned)
+	if len(words) == 0 {
+		return ""
+	}
+	if (hadFenceOrCode || hadStructured || endedColon) && len(words) < 3 {
+		return ""
+	}
+	if strings.HasSuffix(cleaned, ":") {
+		cleaned = strings.TrimSpace(strings.TrimSuffix(cleaned, ":")) + "."
+	}
+	return cleaned
+}
+
 var voiceStopWords = map[string]struct{}{
 	"a": {}, "an": {}, "and": {}, "are": {}, "as": {}, "at": {}, "be": {}, "been": {},
 	"but": {}, "by": {}, "for": {}, "from": {}, "has": {}, "have": {}, "i": {}, "in": {},
@@ -956,6 +1316,17 @@ var voiceStopWords = map[string]struct{}{
 	"so": {}, "t": {}, "that": {}, "the": {}, "their": {}, "there": {}, "they": {},
 	"this": {}, "to": {}, "up": {}, "ve": {}, "was": {}, "we": {}, "were": {}, "will": {},
 	"with": {}, "you": {}, "your": {},
+}
+
+// isRedundantSpoken reports whether next duplicates or closely paraphrases any
+// statement already spoken earlier in the same turn.
+func isRedundantSpoken(prior []string, next string) bool {
+	for _, prev := range prior {
+		if isRedundantFollowupSpeech(prev, next) {
+			return true
+		}
+	}
+	return false
 }
 
 // isRedundantFollowupSpeech reports whether next duplicates prev (identical,
@@ -993,7 +1364,9 @@ func isRedundantFollowupSpeech(prev, next string) bool {
 		return true
 	}
 	// Compare content words (ignoring common stop words) using overlap
-	// coefficient so paraphrased recaps of the same facts are also caught.
+	// coefficient so paraphrased recaps of the same facts are also caught,
+	// while still allowing a much longer wrap-up whose content words are
+	// predominantly new (>=50% new content words).
 	ca := contentWordSet(a)
 	cb := contentWordSet(b)
 	minLen := len(ca)
@@ -1007,7 +1380,7 @@ func isRedundantFollowupSpeech(prev, next string) bool {
 				cInter++
 			}
 		}
-		if float64(cInter)/float64(minLen) >= 0.60 {
+		if float64(cInter)/float64(minLen) >= 0.60 && float64(cInter)/float64(len(cb)) >= 0.50 {
 			return true
 		}
 	}
