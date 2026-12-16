@@ -9160,3 +9160,224 @@ const reset = () => {
 		t.Fatalf("TestTaskCreateEditAndBotUpdatedVM failed: %v\n%s", err, string(out))
 	}
 }
+
+// TestRatchetDispatchChestPlateGeometry guards backlog #60: the "Mini-Bot
+// Dispatch" chest plate must span the full chest cavity (hex hub in the upper
+// chest, three separated mini-bots below it, conduits from the hub perimeter
+// to each antenna cap) for the default frame and every built-in torso preset,
+// while the other chest styles keep emitting their centered badges.
+func TestRatchetDispatchChestPlateGeometry(t *testing.T) {
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for Ratchet chest plate geometry test")
+	}
+	h := Handler()
+	req := httptest.NewRequest(http.MethodGet, "/ratchet-custom.js", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /ratchet-custom.js: status = %d", rec.Code)
+	}
+	dir := t.TempDir()
+	modPath := dir + "/ratchet-custom.mjs"
+	if err := os.WriteFile(modPath, rec.Body.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	script := `
+import assert from "node:assert/strict";
+const M = await import(process.argv[1]);
+const { emitRatchetChestPlate, morphTorso2D, resolveRatchetMorph, normalizeRatchetConfig, RATCHET_TORSO_SHAPES, RATCHET_CHEST_STYLES } = M;
+
+function record(style, chestScale, state) {
+  const calls = [];
+  const r = {
+    line: (color, pts, w, a) => calls.push({ kind: "line", color, pts, w, a }),
+    loop: (color, pts, w, a) => calls.push({ kind: "loop", color, pts, w, a }),
+    dot: (pt, color, rad, a) => calls.push({ kind: "dot", color, pts: [pt], w: rad, a }),
+    beam: (p, q, color, w) => calls.push({ kind: "beam", color, pts: [p, q], w }),
+  };
+  const palette = { primary: [0, 1, 0], secondary: [0, 0, 1], accent: [1, 0.5, 0], highlight: [1, 1, 0] };
+  emitRatchetChestPlate(r, { chestStyle: style, chestIcon: "docker" }, palette, chestScale, state);
+  return { calls, palette };
+}
+const near = (a, b, eps, msg) => assert.ok(Math.abs(a - b) <= eps, msg + ": " + a + " vs " + b);
+const xs = (pts) => pts.map((p) => p[0]);
+const ys = (pts) => pts.map((p) => p[1]);
+const bbox = (pts) => ({ x0: Math.min(...xs(pts)), x1: Math.max(...xs(pts)), y0: Math.min(...ys(pts)), y1: Math.max(...ys(pts)) });
+function segDist(p, a, b) {
+  const dx = b[0] - a[0], dy = b[1] - a[1];
+  const u = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)));
+  return Math.hypot(p[0] - a[0] - u * dx, p[1] - a[1] - u * dy);
+}
+function polyDist(p, poly) {
+  let d = Infinity;
+  for (let i = 0; i < poly.length; i++) d = Math.min(d, segDist(p, poly[i], poly[(i + 1) % poly.length]));
+  return d;
+}
+// x of a polyline at height y (or y at x when byX), linear between vertices.
+function interp(poly, v, byX) {
+  const k = byX ? 0 : 1, o = byX ? 1 : 0;
+  for (let i = 0; i + 1 < poly.length; i++) {
+    const a = poly[i], b = poly[i + 1];
+    if ((v - a[k]) * (v - b[k]) <= 0 && a[k] !== b[k]) return a[o] + ((v - a[k]) / (b[k] - a[k])) * (b[o] - a[o]);
+  }
+  return null;
+}
+
+function dispatchParts(tm, chestScale) {
+  const { calls, palette } = record("dispatch", chestScale, tm ? { torsoMorph: tm } : {});
+  for (const c of calls) for (const p of c.pts) assert.ok(Number.isFinite(p[0]) && Number.isFinite(p[1]), "finite coords");
+  const hex = calls[0];
+  assert.equal(hex.kind, "loop");
+  assert.equal(hex.pts.length, 6);
+  const conduits = calls.filter((c) => c.kind === "line" && c.color === palette.accent);
+  const octs = calls.filter((c) => c.kind === "loop" && c.pts.length === 8);
+  const caps = calls.filter((c) => c.kind === "line" && c.pts.length === 5);
+  const ears = calls.filter((c) => c.kind === "line" && c.pts.length === 4 && c.color !== palette.accent);
+  assert.equal(conduits.length, 3);
+  assert.equal(octs.length, 3);
+  assert.equal(caps.length, 3);
+  assert.equal(ears.length, 6);
+  const heads = octs.map((o, i) => bbox([...o.pts, ...ears[2 * i].pts, ...ears[2 * i + 1].pts]));
+  return { calls, hex, conduits, octs, caps, heads };
+}
+
+// ---- default frame: exact pre-customization (dc08f85) geometry ----
+for (const tm of [undefined, { shoulderWidth: 1, chestScale: 1, torsoDrop: 0 }]) {
+  const d = dispatchParts(tm, 1);
+  const all = d.calls.filter((c) => c.kind === "line" || c.kind === "loop").flatMap((c) => c.pts);
+  const b = bbox(all);
+  near(b.x0, 337, 1e-9, "default min x");
+  near(b.x1, 949, 1e-9, "default max x");
+  assert.ok(b.x1 - b.x0 > 550, "full-chest span");
+  for (let i = 0; i < 6; i++) {
+    near(d.hex.pts[i][0], 645 + 55 * Math.cos((Math.PI * i) / 3), 1e-9, "hex x");
+    near(d.hex.pts[i][1], 757 + 55 * Math.sin((Math.PI * i) / 3), 1e-9, "hex y");
+  }
+  assert.equal(d.hex.w, 3.4);
+  // dc08f85 routing; roots snapped from (598|645|692, 776|805|776) onto the
+  // drawn hex edges (<3 px) so the wire never detaches from the hub.
+  const orig = [
+    [[598, 776], [574, 793], [424, 821], [400, 857]],
+    [[645, 805], [645, 857]],
+    [[692, 776], [717, 793], [866, 821], [886, 857]],
+  ];
+  d.conduits.forEach((c, i) => {
+    assert.equal(c.pts.length, orig[i].length);
+    c.pts.forEach((p, k) => {
+      near(p[0], orig[i][k][0], k === 0 ? 3.1 : 1e-9, "conduit " + i + " x" + k);
+      near(p[1], orig[i][k][1], k === 0 ? 0.5 : 1e-9, "conduit " + i + " y" + k);
+    });
+    assert.ok(polyDist(c.pts[0], d.hex.pts) < 1e-9, "conduit " + i + " root on hex");
+  });
+  assert.deepEqual(d.heads.map((h) => [h.x0, h.x1, h.y0, h.y1]), [
+    [337, 463, 887, 966], [580, 706, 887, 966], [823, 949, 887, 966],
+  ]);
+}
+
+// ---- pulse ring follows the hub ----
+{
+  const { calls } = record("dispatch", 1, { dispatch: 0.5 });
+  const pulse = calls[1];
+  assert.equal(pulse.kind, "loop");
+  near(pulse.pts[0][0], 645 + 8 + 35 * 0.5, 1e-9, "pulse radius");
+  near(pulse.pts[0][1], 757, 1e-9, "pulse center y");
+  assert.ok(calls.some((c) => c.kind === "dot" && c.w === 6), "conduit activity dot while dispatching");
+}
+
+// ---- every built-in torso preset, with fine shoulderWidth extremes ----
+const cavityLeft = [[213, 1027], [213, 950], [292, 769], [574, 706]];
+const cavityRight = [[717, 720], [966, 792], [1035, 950], [1035, 1009]];
+const cavityBottom = [[295, 1026], [497, 1006], [645, 1002], [802, 1006], [958, 1026]];
+let checked = 0, minWall = Infinity, minBottom = Infinity, minGap = Infinity, minHex = Infinity;
+for (const shape of RATCHET_TORSO_SHAPES) {
+  for (const sw of [0.65, 1, 1.45]) {
+    const cfg = normalizeRatchetConfig({ torsoShape: shape.id, ratchetMorph: { shoulderWidth: sw } });
+    const tm = resolveRatchetMorph(cfg).torso;
+    const label = shape.id + "/sw=" + sw;
+    const T = (p) => morphTorso2D(p, tm);
+    const d = dispatchParts(tm, tm.chestScale);
+    const cs = tm.chestScale;
+    const hexB = bbox(d.hex.pts);
+    // mini-bots separated horizontally, left to right
+    for (let i = 0; i + 1 < 3; i++) {
+      minGap = Math.min(minGap, d.heads[i + 1].x0 - d.heads[i].x1);
+      assert.ok(d.heads[i].x1 < d.heads[i + 1].x0 - 40, label + ": bots " + i + "/" + (i + 1) + " overlap");
+    }
+    // whole layout still spans the chest
+    assert.ok(d.heads[2].x1 - d.heads[0].x0 > 500, label + ": span " + (d.heads[2].x1 - d.heads[0].x0));
+    for (let i = 0; i < 3; i++) {
+      const head = d.heads[i];
+      const capB = bbox(d.caps[i].pts);
+      // hub strictly above the antenna caps and octagons
+      minHex = Math.min(minHex, capB.y0 - hexB.y1);
+      assert.ok(hexB.y1 < capB.y0 - 30, label + ": hex reaches antenna " + i);
+      assert.ok(hexB.y1 < bbox(d.octs[i].pts).y0 - 60, label + ": hex reaches octagon " + i);
+      // mini-bots stay inside the morphed chest cavity
+      const L = cavityLeft.map(T), Rw = cavityRight.map(T), B = cavityBottom.map(T);
+      // (the frame is drawn as straight beams between morphed vertices)
+      const botPts = [...d.caps[i].pts, ...d.octs[i].pts, ...d.calls.filter((c) => c.kind === "line" && c.pts.length === 4 && c.color !== d.conduits[0].color).slice(2 * i, 2 * i + 2).flatMap((c) => c.pts)];
+      for (const [x, y] of botPts) {
+        const lx = interp(L, y, false), rx = interp(Rw, Math.min(y, Rw[3][1]), false);
+        minWall = Math.min(minWall, x - lx, rx - x);
+        assert.ok(lx != null && x > lx + 15, label + ": bot " + i + " crosses left wall at y=" + y + " (" + x + " vs " + lx + ")");
+        assert.ok(rx != null && x < rx - 15, label + ": bot " + i + " crosses right wall at y=" + y + " (" + x + " vs " + rx + ")");
+      }
+      const BL = [[225, 924], [295, 1026]].map(T), BR = [[1029, 935], [958, 1026]].map(T);
+      for (const [x, y] of botPts) {
+        const by = interp(B, x, true);
+        if (by != null) minBottom = Math.min(minBottom, by - y);
+        if (by != null) assert.ok(y < by - 15, label + ": bot " + i + " crosses bottom edge at x=" + x);
+        const bl = interp(BL, y, false), br = interp(BR, y, false);
+        if (bl != null) assert.ok(x > bl + 15, label + ": bot " + i + " crosses left bevel");
+        if (br != null) assert.ok(x < br - 15, label + ": bot " + i + " crosses right bevel");
+      }
+      // conduit: starts on the hex perimeter, ends on the antenna cap
+      const path = d.conduits[i].pts;
+      assert.ok(polyDist(path[0], d.hex.pts) < 1e-9, label + ": conduit " + i + " starts off hex (" + polyDist(path[0], d.hex.pts) + ")");
+      const end = path[path.length - 1];
+      assert.ok(end[1] > capB.y0 && end[1] < capB.y1, label + ": conduit " + i + " misses cap vertically");
+      assert.ok(end[0] >= capB.x0 && end[0] <= capB.x1, label + ": conduit " + i + " misses cap horizontally");
+      // cap is rigid (uniform cs): stem stays vertical, cap width = 20*cs
+      near(capB.x1 - capB.x0, 20 * cs, 1e-9, label + ": cap width");
+      near(capB.y1 - capB.y0, 10 * cs, 1e-9, label + ": cap height");
+      for (let k = 0; k + 1 < path.length; k++) assert.ok(path[k + 1][1] > path[k][1], label + ": conduit " + i + " not descending");
+    }
+    checked++;
+  }
+}
+assert.equal(checked, RATCHET_TORSO_SHAPES.length * 3);
+console.log("min clearances: wall", minWall.toFixed(1), "bottom", minBottom.toFixed(1), "bot gap", minGap.toFixed(1), "hex-to-cap", minHex.toFixed(1));
+
+// ---- the other chest styles still emit their centered badges ----
+for (const s of RATCHET_CHEST_STYLES) {
+  if (s.id === "dispatch" || s.id === "svg") continue;
+  for (const cs of [1, 0.94, 1.12]) {
+    const a = record(s.id, cs, { t: 1.3, openJaw: 0.4 }).calls;
+    const b = record(s.id, cs, { t: 1.3, openJaw: 0.4, torsoMorph: { shoulderWidth: 1.4, chestScale: cs, torsoDrop: 24 } }).calls;
+    assert.ok(a.length > 0, s.id + " emits beams");
+    assert.deepEqual(b, a, s.id + " ignores torsoMorph");
+    const pts = a.flatMap((c) => c.pts);
+    for (const p of pts) assert.ok(Number.isFinite(p[0]) && Number.isFinite(p[1]), s.id + " finite");
+    const bb = bbox(pts);
+    near((bb.x0 + bb.x1) / 2, 645, 8, s.id + " centered x");
+    assert.ok(bb.x1 - bb.x0 < 108 * cs * 2.4, s.id + " stays a badge");
+  }
+}
+{
+  const svg = record("svg", 1, {}).calls;
+  assert.ok(svg.length > 0, "svg style draws its bezel");
+}
+console.log("ok");
+`
+	cmd := exec.Command(nodeBin, "--input-type=module", "-e", script, "file://"+modPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Ratchet chest plate geometry test failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "ok") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+	t.Log(strings.TrimSpace(string(out)))
+}
