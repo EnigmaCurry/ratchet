@@ -23,7 +23,7 @@ func runSSHLogin(args []string) int {
 	noPubkey := fs.Bool("no-pubkey", false, "Do not register an SSH public key")
 	config := fs.String("config", "", "Config file path (default ~/.config/ratchet/ssh.json)")
 	fs.SetOutput(os.Stderr)
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 1 {
@@ -109,7 +109,7 @@ func runSSHConfig(args []string) int {
 	binary := fs.String("binary", "ratchet", "Path to the ratchet binary used by ProxyCommand")
 	config := fs.String("config", "", "Config file path (unused; accepted for symmetry with ssh-login)")
 	fs.SetOutput(os.Stderr)
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 0 {
@@ -128,7 +128,7 @@ func runSSHProxy(args []string) int {
 	unlock := fs.String("unlock", "auto", "Unlock provider: auto, hid, fido2-assert, browser, or none")
 	timeout := fs.Duration("timeout", sshclient.DefaultProxyTimeout, "Timeout for the FIDO unlock (touch) phase")
 	fs.SetOutput(os.Stderr)
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersedFlags(fs, args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 1 {
@@ -148,9 +148,70 @@ func runSSHProxy(args []string) int {
 		Stdout:     os.Stdout,
 		Stderr:     os.Stderr,
 	}
-	if err := sshclient.RunProxy(ctx, hostOrSlug, opts); err != nil {
+	if err := sshRunProxy(ctx, hostOrSlug, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "ratchet ssh-proxy: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+var sshRunProxy = sshclient.RunProxy
+
+// parseInterspersedFlags parses flags and positional arguments in any order
+// using fs, unlike flag.FlagSet.Parse which stops at the first positional
+// argument. Unknown flags, bad flag syntax, -h/--help, and missing flag values
+// are delegated directly to fs.Parse so standard error reporting and
+// flag.ErrHelp semantics are preserved.
+func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
+	flagArgs := make([]string, 0, len(args))
+	posArgs := make([]string, 0, len(args))
+
+	for i := 0; i < len(args); i++ {
+		s := args[i]
+		if len(s) < 2 || s[0] != '-' {
+			posArgs = append(posArgs, s)
+			continue
+		}
+		if s == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
+		}
+		numMinuses := 1
+		if s[1] == '-' {
+			numMinuses = 2
+		}
+		name := s[numMinuses:]
+		if len(name) == 0 || name[0] == '-' || name[0] == '=' {
+			flagArgs = append(flagArgs, s)
+			continue
+		}
+		if strings.ContainsRune(name, '=') {
+			flagArgs = append(flagArgs, s)
+			continue
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			flagArgs = append(flagArgs, s)
+			continue
+		}
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			flagArgs = append(flagArgs, s)
+			continue
+		}
+		if i+1 >= len(args) {
+			flagArgs = append(flagArgs, s)
+			return fs.Parse(flagArgs)
+		}
+		flagArgs = append(flagArgs, s, args[i+1])
+		i++
+	}
+
+	if len(posArgs) > 0 {
+		reordered := make([]string, 0, len(flagArgs)+1+len(posArgs))
+		reordered = append(reordered, flagArgs...)
+		reordered = append(reordered, "--")
+		reordered = append(reordered, posArgs...)
+		return fs.Parse(reordered)
+	}
+	return fs.Parse(flagArgs)
 }

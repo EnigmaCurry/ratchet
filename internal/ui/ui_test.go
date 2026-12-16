@@ -1708,3 +1708,233 @@ nextApiHook = async (path, opts) => {
 		t.Fatalf("Manual resolve tool error UI VM test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestSSHAccessPairingUI(t *testing.T) {
+	h := Handler()
+	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d", rec.Code)
+	}
+	appJS := rec.Body.String()
+
+	if !strings.Contains(appJS, `case "reset-ssh-pair-code":`) {
+		t.Fatal("app.js missing reset-ssh-pair-code action handler")
+	}
+
+	startMarker := "// SSH Access (ProxyCommand) modal"
+	endMarker := "const DEFAULT_TTS_PRONUNCIATIONS ="
+	sIdx := strings.Index(appJS, startMarker)
+	eIdx := strings.Index(appJS, endMarker)
+	if sIdx < 0 || eIdx < 0 || eIdx <= sIdx {
+		t.Fatalf("could not slice SSH Access section from app.js (sIdx=%d, eIdx=%d)", sIdx, eIdx)
+	}
+	sshSection := appJS[sIdx:eIdx]
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for SSH Access VM test")
+	}
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+let nowMs = 1700000000000;
+let timers = new Map();
+let nextTimer = 1;
+let clientsData = [];
+let keysData = [];
+let nextCodeSeq = 1;
+
+const esc = (s) => String(s ?? "")
+  .replace(/&/g, "&amp;")
+  .replace(/</g, "&lt;")
+  .replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;")
+  .replace(/'/g, "&#39;");
+const escAttr = esc;
+
+const countdownEl = { textContent: "" };
+const labelInputEl = { value: "", focused: false, focus() { this.focused = true; } };
+const slotEl = {
+  _html: "",
+  get innerHTML() { return this._html; },
+  set innerHTML(v) { this._html = v; },
+};
+const modalBody = {
+  _html: "",
+  get innerHTML() { return this._html; },
+  set innerHTML(v) {
+    this._html = v;
+    const m = v.match(/<div id="ssh-pair-slot">([\s\S]*?)<\/div>\s*<\/li>/);
+    if (m) slotEl._html = m[1];
+  },
+};
+const modalRoot = {
+  querySelector(sel) {
+    if (sel === ".modal-body") return modalBody;
+    return null;
+  },
+};
+
+const sandbox = {
+  window: { location: { origin: "https://ratchet.example.com" } },
+  Date: {
+    now: () => nowMs,
+    parse: (s) => Date.parse(s),
+  },
+  FormData: class {
+    constructor(form) { this._m = form._fields; }
+    get(k) { return this._m[k]; }
+  },
+  esc,
+  escAttr,
+  fmtDate: (s) => String(s || ""),
+  field: (label, inputHTML, hint) =>
+    "<div class=\"field\"><label>" + esc(label) + "</label>" + inputHTML + (hint ? "<div class=\"hint\">" + hint + "</div>" : "") + "</div>",
+  selectedPod: () => ({ slug: "alpha" }),
+  toast: () => {},
+  confirm: () => true,
+  setInterval: (fn) => { const id = nextTimer++; timers.set(id, fn); return id; },
+  clearInterval: (id) => { timers.delete(id); },
+  $: (sel) => {
+    if (sel === "#modal-root") return modalRoot;
+    if (sel === "#ssh-pair-slot") return slotEl;
+    if (sel === "#ssh-pair-label-input") {
+      return slotEl.innerHTML.includes('id="ssh-pair-label-input"') ? labelInputEl : null;
+    }
+    if (sel === "#ssh-pair-countdown") {
+      return (slotEl.innerHTML.includes('id="ssh-pair-countdown"') || modalBody.innerHTML.includes('id="ssh-pair-countdown"'))
+        ? countdownEl
+        : null;
+    }
+    return null;
+  },
+  openModal: (_title, _html, opts) => {
+    if (opts && opts.onMount) return opts.onMount(modalRoot);
+  },
+  api: async (url, opts = {}) => {
+    if (url === "/api/ssh/clients" && !opts.method) return { clients: clientsData };
+    if (url === "/api/ssh/keys" && !opts.method) return { keys: keysData };
+    if (url === "/api/ssh/pair-code" && opts.method === "POST") {
+      const code = "pair_" + (nextCodeSeq++);
+      return {
+        code,
+        server_url: "https://ratchet.example.com",
+        expires_at: new Date(nowMs + 5 * 60 * 1000).toISOString(),
+      };
+    }
+    if (url.startsWith("/api/ssh/clients/") && opts.method === "DELETE") {
+      const id = decodeURIComponent(url.slice("/api/ssh/clients/".length));
+      clientsData = clientsData.filter((c) => c.id !== id);
+      return { deleted: true };
+    }
+    if (url === "/api/ssh/keys" && opts.method === "POST") {
+      keysData.push({ id: "k-new", name: opts.body.name, fingerprint: "abc123" });
+      return { id: "k-new" };
+    }
+    throw new Error("unexpected api call: " + url);
+  },
+};
+
+vm.createContext(sandbox);
+vm.runInContext(process.env.SSH_SECTION, sandbox);
+
+(async () => {
+  // 1. Initial modal open ("Show, Not Say" before generating code):
+  await vm.runInContext("reloadSSHAccessBody()", sandbox);
+  const initialHTML = modalBody.innerHTML;
+
+  // No placeholder <pair-code> command or "Click Generate Pair Code below":
+  assert.equal(initialHTML.includes("<pair-code>"), false, "must not show placeholder <pair-code>");
+  assert.equal(initialHTML.includes("&lt;pair-code&gt;"), false, "must not show escaped <pair-code>");
+  assert.equal(initialHTML.includes("Click <strong>Generate Pair Code</strong> below"), false);
+
+  // Step 2 contains #ssh-pair-slot with label input + Generate Pair Code button:
+  const step2Idx = initialHTML.indexOf("Pair your workstation");
+  const step3Idx = initialHTML.indexOf("Configure OpenSSH");
+  const slotIdx = initialHTML.indexOf('id="ssh-pair-slot"');
+  assert.ok(step2Idx > 0 && slotIdx > step2Idx && slotIdx < step3Idx, "#ssh-pair-slot must live inside Step 2");
+  assert.ok(slotEl.innerHTML.includes('id="ssh-pair-label-input"'));
+  assert.ok(slotEl.innerHTML.includes('data-action="generate-ssh-pair-code"'));
+
+  // Section below setup steps is renamed to "🖥 Paired Workstations" and points up to Step 2:
+  assert.ok(initialHTML.includes("🖥 Paired Workstations</h3>"));
+  assert.equal(initialHTML.includes("Paired Workstations &amp; Setup"), false);
+  assert.ok(initialHTML.includes("No paired workstations yet. Generate a pair code in Step 2 above to connect your first workstation."));
+
+  // Only one ~/.ssh/config snippet exists (in Step 3):
+  assert.equal((initialHTML.match(/Host \*\.ratchet/g) || []).length, 1);
+
+  // 2. Click Generate Pair Code:
+  labelInputEl.value = "MacBook <Pro>";
+  await vm.runInContext("generateSSHPairCode()", sandbox);
+  assert.ok(slotEl.innerHTML.includes('id="ssh-pair-code-text">pair_1</code>'));
+  assert.ok(slotEl.innerHTML.includes('data-action="copy-ssh-pair-code"'));
+  assert.ok(slotEl.innerHTML.includes('data-action="reset-ssh-pair-code"'));
+  assert.ok(slotEl.innerHTML.includes("ratchet ssh-login https://ratchet.example.com --code pair_1"));
+  assert.ok(slotEl.innerHTML.includes("~/.ssh/id_ed25519.pub"));
+  assert.ok(slotEl.innerHTML.includes("~/.config/ratchet/ssh.json"));
+  assert.ok(slotEl.innerHTML.includes("MacBook &lt;Pro&gt;"), "label must be HTML-escaped");
+  assert.equal(slotEl.innerHTML.includes("Host *.ratchet"), false, "must not duplicate ~/.ssh/config snippet in Step 2");
+  assert.equal(countdownEl.textContent, "Expires in 5:00");
+  assert.equal(timers.size, 1);
+
+  // Advance clock by 61s and verify countdown ticks:
+  nowMs += 61000;
+  for (const fn of timers.values()) fn();
+  assert.equal(countdownEl.textContent, "Expires in 3:59");
+
+  // 3. Reopen modal while code is still active -> preserves code & restarts timer:
+  vm.runInContext("stopSSHPairCountdown()", sandbox);
+  assert.equal(timers.size, 0);
+  await vm.runInContext("reloadSSHAccessBody()", sandbox);
+  assert.ok(modalBody.innerHTML.includes("ratchet ssh-login https://ratchet.example.com --code pair_1"));
+  assert.equal((modalBody.innerHTML.match(/Host \*\.ratchet/g) || []).length, 1);
+  assert.equal(timers.size, 1);
+
+  // 4. Reset button returns Step 2 cleanly to label input + Generate Pair Code:
+  labelInputEl.focused = false;
+  vm.runInContext("resetSSHPairCode()", sandbox);
+  assert.equal(timers.size, 0);
+  assert.ok(slotEl.innerHTML.includes('id="ssh-pair-label-input"'));
+  assert.equal(labelInputEl.focused, true);
+
+  // 5. Expired code auto-clears on modal reopen:
+  labelInputEl.value = "";
+  await vm.runInContext("generateSSHPairCode()", sandbox);
+  nowMs += 6 * 60 * 1000;
+  await vm.runInContext("reloadSSHAccessBody()", sandbox);
+  assert.ok(slotEl.innerHTML.includes('id="ssh-pair-label-input"'), "expired pair code should clear on reopen");
+
+  // 6. Verify revoke-ssh-client, add-ssh-key, and XSS escaping on dynamic client/key lists:
+  clientsData = [{ id: 'c"1', name: "<img onerror=1>", status: "active" }];
+  await vm.runInContext("reloadSSHAccessBody()", sandbox);
+  assert.ok(modalBody.innerHTML.includes("&lt;img onerror=1&gt;"));
+  assert.ok(modalBody.innerHTML.includes('data-client-id="c&quot;1"'));
+
+  await vm.runInContext('revokeSSHClient(\'c"1\')', sandbox);
+  assert.ok(modalBody.innerHTML.includes("No paired workstations yet. Generate a pair code in Step 2 above to connect your first workstation."));
+
+  const fakeForm = {
+    _fields: { name: "YubiKey <1>", public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest" },
+    querySelector: () => null,
+  };
+  sandbox.fakeForm = fakeForm;
+  await vm.runInContext("addSSHKey(fakeForm)", sandbox);
+  assert.ok(modalBody.innerHTML.includes("YubiKey &lt;1&gt;"));
+  assert.ok(modalBody.innerHTML.includes("SHA256:abc123"));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "SSH_SECTION="+sshSection)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("SSH Access pairing UI VM test failed: %v\n%s", err, string(out))
+	}
+}
