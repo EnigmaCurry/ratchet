@@ -2978,26 +2978,168 @@ func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
 		return
 	}
-	data, err := s.deps.Sandbox.ReadFileBytes(r.Context(), pod, path, 16<<20)
+	st, err := s.deps.Sandbox.StatWorkspaceFile(r.Context(), pod, path)
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writePodFileError(w, err)
 		return
 	}
-	ct, isImage := mediaMIME(path)
+	if st.IsDir {
+		writeError(w, http.StatusNotFound, "sandbox: file not found: "+path+" is a directory")
+		return
+	}
+	size := st.Size
+	if size < 0 {
+		size = 0
+	}
+
+	status := http.StatusOK
+	start, length := int64(0), size
+	if rh := r.Header.Get("Range"); rh != "" && r.Header.Get("If-Range") == "" {
+		rs, rl, res := parseByteRange(rh, size)
+		switch res {
+		case byteRangeOK:
+			status, start, length = http.StatusPartialContent, rs, rl
+		case byteRangeUnsatisfiable:
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			writeError(w, http.StatusRequestedRangeNotSatisfiable, "requested range not satisfiable")
+			return
+		}
+	}
+
+	var body io.ReadCloser
+	if r.Method != http.MethodHead && length > 0 {
+		body, err = s.deps.Sandbox.OpenWorkspaceFileRange(r.Context(), pod, path, start, length)
+		if err != nil {
+			s.writePodFileError(w, err)
+			return
+		}
+		defer body.Close()
+	}
+
+	ct, inline := servedFileMIME(path)
 	forceDownload := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
 	baseName := filepath.Base(path)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Type", ct)
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Type", ct)
 	if ct == "image/svg+xml" {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
 	}
-	if forceDownload || !isImage {
-		w.Header().Set("Content-Disposition", formatContentDisposition("attachment", baseName))
+	if forceDownload || !inline {
+		h.Set("Content-Disposition", formatContentDisposition("attachment", baseName))
 	} else {
-		w.Header().Set("Content-Disposition", formatContentDisposition("inline", baseName))
+		h.Set("Content-Disposition", formatContentDisposition("inline", baseName))
 	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	if pod.Encrypted {
+		// Decrypted workspace bytes must not persist in the browser disk cache
+		// across Pod locks.
+		h.Set("Cache-Control", "private, no-store")
+	}
+	h.Set("Accept-Ranges", "bytes")
+	h.Set("Content-Length", strconv.FormatInt(length, 10))
+	if status == http.StatusPartialContent {
+		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size))
+	}
+	w.WriteHeader(status)
+	if body == nil {
+		return
+	}
+	buf := make([]byte, 64<<10)
+	_, _ = io.CopyBuffer(w, io.LimitReader(body, length), buf)
+}
+
+// writePodFileError maps sandbox stat/stream errors for /files to HTTP status
+// codes: 423 locked, 404 missing or non-regular (matching the historical
+// `test -f` semantics), 400 for paths escaping /workspace.
+func (s *Server) writePodFileError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, model.ErrPodLocked):
+		s.writeStoreError(w, model.ErrPodLocked)
+	case errors.Is(err, model.ErrWorkspaceNotFound), errors.Is(err, os.ErrNotExist),
+		errors.Is(err, model.ErrWorkspaceNotRegularFile):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, model.ErrWorkspaceInvalidPath):
+		writeError(w, http.StatusBadRequest, err.Error())
+	default:
+		s.writeStoreError(w, err)
+	}
+}
+
+type byteRangeResult int
+
+const (
+	byteRangeIgnore byteRangeResult = iota // absent, malformed, or multi-range: serve the full body
+	byteRangeOK
+	byteRangeUnsatisfiable
+)
+
+// parseByteRange parses a single RFC 9110 byte range ("bytes=a-b", "bytes=a-",
+// "bytes=-n") against a representation of the given size, returning the start
+// offset and length to serve. Malformed and multi-range headers are ignored
+// (the caller serves 200 with the full body).
+func parseByteRange(header string, size int64) (int64, int64, byteRangeResult) {
+	const unit = "bytes="
+	header = strings.TrimSpace(header)
+	if len(header) < len(unit) || !strings.EqualFold(header[:len(unit)], unit) {
+		return 0, 0, byteRangeIgnore
+	}
+	spec := strings.TrimSpace(header[len(unit):])
+	if spec == "" || strings.Contains(spec, ",") {
+		return 0, 0, byteRangeIgnore
+	}
+	dash := strings.IndexByte(spec, '-')
+	if dash < 0 {
+		return 0, 0, byteRangeIgnore
+	}
+	startStr := strings.TrimSpace(spec[:dash])
+	endStr := strings.TrimSpace(spec[dash+1:])
+	parse := func(v string) (int64, bool) {
+		if v == "" {
+			return 0, false
+		}
+		for i := 0; i < len(v); i++ {
+			if v[i] < '0' || v[i] > '9' {
+				return 0, false
+			}
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		return n, err == nil
+	}
+	if startStr == "" {
+		suffix, ok := parse(endStr)
+		if !ok {
+			return 0, 0, byteRangeIgnore
+		}
+		if suffix == 0 || size <= 0 {
+			return 0, 0, byteRangeUnsatisfiable
+		}
+		if suffix > size {
+			suffix = size
+		}
+		return size - suffix, suffix, byteRangeOK
+	}
+	start, ok := parse(startStr)
+	if !ok {
+		return 0, 0, byteRangeIgnore
+	}
+	end := size - 1
+	if endStr != "" {
+		e, ok := parse(endStr)
+		if !ok {
+			return 0, 0, byteRangeIgnore
+		}
+		if start > e {
+			return 0, 0, byteRangeUnsatisfiable
+		}
+		if e < end {
+			end = e
+		}
+	}
+	if start >= size {
+		return 0, 0, byteRangeUnsatisfiable
+	}
+	return start, end - start + 1, byteRangeOK
 }
 
 func (s *Server) handleListWorkspace(w http.ResponseWriter, r *http.Request) {
@@ -3058,22 +3200,39 @@ func (s *Server) handleViewWorkspaceFile(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusServiceUnavailable, "sandbox unavailable")
 		return
 	}
+	rawURL := fmt.Sprintf("/api/pods/%s/files?path=%s", url.PathEscape(pod.ID), url.QueryEscape(cleanPath))
+	if ct, isVideo := videoMIME(cleanPath); isVideo {
+		// Videos are previewed by streaming /files with Range requests; only
+		// stat metadata is needed here, so large videos open instantly.
+		st, err := s.deps.Sandbox.StatWorkspaceFile(r.Context(), pod, cleanPath)
+		if err != nil {
+			s.writeWorkspaceViewError(w, err)
+			return
+		}
+		if st.IsDir {
+			writeError(w, http.StatusBadRequest, "path is a directory")
+			return
+		}
+		mtime := st.ModTime
+		sum := sha256.Sum256([]byte(fmt.Sprintf("video:%d:%d", st.Size, mtime.UnixNano())))
+		resp := model.WorkspaceFileViewResponse{
+			Path:        cleanPath,
+			Name:        filepath.Base(cleanPath),
+			Kind:        "video",
+			MIME:        ct,
+			ContentHash: hex.EncodeToString(sum[:16]),
+			TotalSize:   st.Size,
+			RawURL:      rawURL,
+		}
+		if !mtime.IsZero() {
+			resp.Mtime = &mtime
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 	preview, err := s.deps.Sandbox.ReadWorkspaceFile(r.Context(), pod, cleanPath, 1<<20)
 	if err != nil {
-		if errors.Is(err, model.ErrPodLocked) {
-			writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
-			return
-		}
-		low := strings.ToLower(err.Error())
-		if errors.Is(err, os.ErrNotExist) || strings.Contains(low, "not found") {
-			writeError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		if strings.Contains(low, "outside") || strings.Contains(low, "escape") {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		s.writeStoreError(w, err)
+		s.writeWorkspaceViewError(w, err)
 		return
 	}
 	if preview.IsDir {
@@ -3082,7 +3241,6 @@ func (s *Server) handleViewWorkspaceFile(w http.ResponseWriter, r *http.Request)
 	}
 
 	sum := sha256.Sum256(preview.Data)
-	rawURL := fmt.Sprintf("/api/pods/%s/files?path=%s", url.PathEscape(pod.ID), url.QueryEscape(cleanPath))
 	resp := model.WorkspaceFileViewResponse{
 		Path:        cleanPath,
 		Name:        filepath.Base(cleanPath),
@@ -3127,6 +3285,26 @@ func (s *Server) handleViewWorkspaceFile(w http.ResponseWriter, r *http.Request)
 		resp.Content = ""
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// writeWorkspaceViewError maps sandbox errors for /workspace/view to HTTP
+// status codes (423 locked, 404 missing, 400 escaping or non-regular paths).
+func (s *Server) writeWorkspaceViewError(w http.ResponseWriter, err error) {
+	if errors.Is(err, model.ErrPodLocked) {
+		writeError(w, http.StatusLocked, "Pod workspace is locked — unlock it with your hardware security key or offline recovery key.")
+		return
+	}
+	low := strings.ToLower(err.Error())
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, model.ErrWorkspaceNotFound) || strings.Contains(low, "not found") {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if errors.Is(err, model.ErrWorkspaceInvalidPath) || errors.Is(err, model.ErrWorkspaceNotRegularFile) ||
+		strings.Contains(low, "outside") || strings.Contains(low, "escape") {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.writeStoreError(w, err)
 }
 
 // lazyArchiveResponseWriter defers committing the HTTP status + download
@@ -3707,6 +3885,39 @@ func mediaMIME(name string) (string, bool) {
 	default:
 		return "application/octet-stream", false
 	}
+}
+
+// videoMIME maps recognized video extensions (case-insensitive) to their MIME
+// type for <video> previews.
+func videoMIME(name string) (string, bool) {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".mp4", ".m4v":
+		return "video/mp4", true
+	case ".webm":
+		return "video/webm", true
+	case ".mov":
+		return "video/quicktime", true
+	case ".ogv":
+		return "video/ogg", true
+	case ".mkv":
+		return "video/x-matroska", true
+	default:
+		return "", false
+	}
+}
+
+// servedFileMIME returns the Content-Type for a /workspace file served by
+// /files and whether it may be rendered inline (images and videos). Everything
+// else (HTML, JS, text, unknown) is application/octet-stream + attachment so
+// workspace files can never execute same-origin scripts.
+func servedFileMIME(name string) (string, bool) {
+	if ct, ok := mediaMIME(name); ok {
+		return ct, true
+	}
+	if ct, ok := videoMIME(name); ok {
+		return ct, true
+	}
+	return "application/octet-stream", false
 }
 
 // isMarkdownExt reports whether name has a Markdown file extension.

@@ -9381,3 +9381,412 @@ console.log("ok");
 	}
 	t.Log(strings.TrimSpace(string(out)))
 }
+
+func TestWorkspaceVideoPreviewIconAndSpacebarPTT(t *testing.T) {
+	h := Handler()
+	getAsset := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+	appJS := getAsset("/app.js")
+	css := getAsset("/styles.css")
+	for _, want := range []string{".ws-video-stage {", ".ws-video-preview {", ".ws-video-fallback {", ".ws-video-caption {"} {
+		if !strings.Contains(css, want) {
+			t.Errorf("styles.css missing %q", want)
+		}
+	}
+
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for workspace video preview VM test")
+	}
+	sliceSection := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("app.js missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("app.js missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	escSection := sliceSection("const ESC_MAP =", "function num(")
+	interactiveSection := sliceSection("function isFormOrInteractiveElement(el)", "function formatModalFooterAttrs(attrs)")
+	iconSection := sliceSection("const WS_VIDEO_EXT_RE =", "// Workspace tool visibility & singleton tiling")
+	bodySection := sliceSection("function workspaceImagePreviewURL(file, ws)", "function renderViewerTargetBadge(ws)")
+	viewerSection := sliceSection("// Update only the File Viewer column", "function revealWorkspacePath(host, ws)")
+	pauseSection := sliceSection("function pauseHiddenWorkspaceVideos()", "function renderWorkspacePaneIfVisible(podId)")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+let replacedNext = null;
+function makeVideo(src, opts = {}) {
+  const attrs = new Map([["src", src]]);
+  const listeners = {};
+  const v = {
+    tagName: "VIDEO",
+    dataset: { src },
+    paused: opts.paused !== undefined ? opts.paused : false,
+    error: null,
+    isConnected: true,
+    videoWidth: 640,
+    videoHeight: 360,
+    stage: null,
+    hiddenAncestor: Boolean(opts.hidden),
+    pauseCalls: 0,
+    loadCalls: 0,
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    pause() { this.paused = true; this.pauseCalls++; },
+    load() { this.loadCalls++; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    fire(type) { for (const fn of listeners[type] || []) fn({ type, target: v }); },
+    closest(sel) {
+      if (sel === ".ws-video-stage") return this.stage;
+      if (sel === "[hidden]") return this.hiddenAncestor ? {} : null;
+      return null;
+    },
+    getClientRects() { return this.hiddenAncestor ? [] : [{}]; },
+    replaceWith(other) {
+      replacedNext = this;
+      if (this.stage && this.stage.owner) this.stage.owner.video = other;
+    },
+  };
+  return v;
+}
+
+// Container whose innerHTML setter materializes a fake <video> from the markup.
+function makeContainer() {
+  const c = {
+    _html: "",
+    video: null,
+    get innerHTML() { return this._html; },
+    set innerHTML(h) {
+      this._html = h;
+      const m = /<video class="ws-video-preview"[^>]*data-src="([^"]*)"/.exec(h);
+      if (m) {
+        const v = makeVideo(m[1].replace(/&amp;/g, "&"), { paused: true });
+        v.stage = makeStage(c);
+        this.video = v;
+      } else {
+        this.video = null;
+      }
+    },
+    querySelector(sel) {
+      if (sel === "video.ws-video-preview") return this.video;
+      if (sel === ".ws-viewer-col") return this;
+      return null;
+    },
+    querySelectorAll(sel) { return sel === "video.ws-video-preview" && this.video ? [this.video] : []; },
+  };
+  return c;
+}
+function makeButton(stage) {
+  const listeners = {};
+  return {
+    tagName: "BUTTON",
+    dataset: {},
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    click() { for (const fn of listeners.click || []) fn({ type: "click", preventDefault() {} }); },
+    closest: (sel) => (sel === ".ws-video-stage" ? stage : null),
+  };
+}
+// Stage whose innerHTML setter materializes a fake <video> / Retry button.
+function makeStage(owner) {
+  const classes = new Set();
+  const stage = {
+    owner,
+    _html: "",
+    video: null,
+    retryBtn: null,
+    get innerHTML() { return this._html; },
+    set innerHTML(h) {
+      this._html = h;
+      this.retryBtn = h.includes("ws-video-retry") ? makeButton(stage) : null;
+      const m = /<video class="ws-video-preview"[^>]*data-src="([^"]*)"/.exec(h);
+      if (m) {
+        const v = makeVideo(m[1].replace(/&amp;/g, "&"), { paused: true });
+        v.stage = stage;
+        this.video = v;
+      } else {
+        this.video = null;
+      }
+    },
+    classList: {
+      add: (...xs) => xs.forEach((x) => classes.add(x)),
+      remove: (...xs) => xs.forEach((x) => classes.delete(x)),
+      contains: (x) => classes.has(x),
+    },
+    querySelector(sel) {
+      if (sel === ".ws-video-retry") return this.retryBtn;
+      if (sel === "video.ws-video-preview") return this.video;
+      if (sel === ".ws-video-fallback") return this._html.includes("ws-video-fallback") ? {} : null;
+      return null;
+    },
+    insertAdjacentHTML(_pos, html) { this._html += html; },
+  };
+  return stage;
+}
+
+const col = makeContainer();
+const host = { dataset: { podId: "p1" }, querySelector: (sel) => (sel === ".ws-viewer-col" ? col : null) };
+const docVideos = [];
+const sandbox = {
+  console,
+  document: {
+    body: { tagName: "BODY" },
+    documentElement: { tagName: "HTML" },
+    querySelectorAll: (sel) => (sel === "video.ws-video-preview" ? docVideos : []),
+  },
+  fmtBytes: (n) => String(n) + " B",
+  renderLineNumberedCode: () => "<pre>code</pre>",
+  renderTruncatedBanner: () => "",
+  renderMarkdown: (s) => s,
+  sanitizeSVGCached: (s) => s,
+  workspaceFilesHost: () => host,
+  renderWorkspacePane: () => { throw new Error("unexpected full rebuild"); },
+  $: () => null,
+  applyWorkspaceSplit: () => {},
+  isWorkspaceTerminalVisible: () => false,
+  captureWorkspaceFocusWithin: () => null,
+  restoreWorkspaceFocusWithin: () => {},
+  WS_VIEWER_SCROLL_SEL: ".ws-viewer-scroll",
+  wsSignature: () => "sig",
+  applyWorkspacePaneClasses: () => {},
+  hasPendingViewerTargetScroll: () => false,
+  requestAnimationFrame: (fn) => fn(),
+};
+vm.createContext(sandbox);
+vm.runInContext(process.env.SEC_ESC, sandbox);
+vm.runInContext(process.env.SEC_INTERACTIVE, sandbox);
+vm.runInContext(process.env.SEC_ICON, sandbox);
+vm.runInContext(process.env.SEC_BODY, sandbox);
+vm.runInContext(process.env.SEC_VIEWER, sandbox);
+vm.runInContext(process.env.SEC_PAUSE, sandbox);
+vm.runInContext(
+  'function renderViewerContent(pod, ws) { return ws.file ? renderFileBody(ws, pod) : "<div class=\\"ws-empty\\">closed</div>"; }\n' +
+  "function postProcessViewer(root, pod, ws) { bindWorkspaceVideoPreview(root, ws); }",
+  sandbox
+);
+
+// ---- fileIcon: video containers (case-insensitive) ----
+for (const n of ["clip.mp4", "a.webm", "B.MOV", "c.ogv", "d.M4V", "e.mkv", "Movie.Mp4"]) {
+  assert.equal(vm.runInContext("fileIcon(" + JSON.stringify(n) + ")", sandbox), "🎬", n);
+}
+assert.equal(vm.runInContext('fileIcon("song.mp3")', sandbox), "📄");
+assert.equal(vm.runInContext('fileIcon("pic.png")', sandbox), "🖼");
+assert.equal(vm.runInContext('fileIcon("mp4.txt")', sandbox), "📄");
+
+// ---- isFormOrInteractiveElement: Spacebar must not trigger PTT on media players ----
+sandbox.__el = { tagName: "VIDEO", closest: () => null };
+assert.equal(vm.runInContext("isFormOrInteractiveElement(__el)", sandbox), true, "VIDEO");
+sandbox.__el = { tagName: "audio", closest: () => null };
+assert.equal(vm.runInContext("isFormOrInteractiveElement(__el)", sandbox), true, "AUDIO");
+// Child of a <video> (e.g. <track>/<source>) matches via closest("... video, audio ...").
+let seenSel = "";
+sandbox.__el = { tagName: "TRACK", closest: (sel) => { seenSel = sel; return /(^|,\s*)video(,|$)/.test(sel) ? {} : null; } };
+assert.equal(vm.runInContext("isFormOrInteractiveElement(__el)", sandbox), true, "child of VIDEO");
+assert.match(seenSel, /(^|,\s*)audio(,|$)/);
+sandbox.__el = { tagName: "DIV", closest: () => null };
+assert.equal(vm.runInContext("isFormOrInteractiveElement(__el)", sandbox), false, "plain DIV");
+
+// ---- renderFileBody(kind: "video") ----
+const file = {
+  kind: "video",
+  path: "/workspace/clips/clip.mp4",
+  name: "clip.mp4",
+  size: 2048,
+  mtime: "2026-12-16T10:00:00Z",
+  mime: "video/mp4",
+  raw_url: "/api/pods/p1/files?path=%2Fworkspace%2Fclips%2Fclip.mp4",
+};
+sandbox.__ws = { file, fileCacheBust: 42 };
+const html = vm.runInContext("renderFileBody(__ws, {})", sandbox);
+const wantSrc = "/api/pods/p1/files?path=%2Fworkspace%2Fclips%2Fclip.mp4&amp;v=2026-12-16T10%3A00%3A00Z";
+assert.ok(
+  html.includes('<video class="ws-video-preview" controls preload="metadata" playsinline src="' + wantSrc + '"'),
+  html
+);
+assert.ok(html.includes('title="clip.mp4"'), html);
+assert.ok(html.includes('aria-label="Video preview: clip.mp4"'), html);
+assert.ok(html.includes("ws-video-stage"), html);
+assert.ok(html.includes("2048 B"), "size falls back to view.size: " + html);
+assert.ok(!html.includes("onerror"), "no inline error handlers");
+// Without mtime, fall back to size + cache-bust stamp.
+sandbox.__ws2 = { file: Object.assign({}, file, { mtime: undefined }), fileCacheBust: 42 };
+assert.ok(vm.runInContext("renderFileBody(__ws2, {})", sandbox).includes("&amp;v=2048_42"));
+// Download fallback URL.
+const fb = vm.runInContext("renderVideoFallback(__ws.file)", sandbox);
+assert.ok(fb.includes('href="/api/pods/p1/files?path=%2Fworkspace%2Fclips%2Fclip.mp4&amp;download=1"'), fb);
+assert.ok(fb.includes('download="clip.mp4"'), fb);
+assert.ok(fb.includes("Preview unavailable — this video codec or format isn&#39;t supported by your browser."), fb);
+
+// ---- Video "error" event swaps in the unsupported-codec fallback card ----
+const v1 = makeVideo(file.raw_url + "&v=x");
+v1.stage = makeStage(null);
+sandbox.__root = { querySelector: (sel) => (sel === "video.ws-video-preview" ? v1 : null) };
+vm.runInContext("bindWorkspaceVideoPreview(__root, __ws)", sandbox);
+vm.runInContext("bindWorkspaceVideoPreview(__root, __ws)", sandbox); // idempotent
+v1.fire("error");
+assert.ok(v1.stage.classList.contains("is-error"));
+assert.ok(v1.stage.innerHTML.includes("ws-video-fallback"), v1.stage.innerHTML);
+assert.ok(v1.stage.innerHTML.includes("&amp;download=1"), v1.stage.innerHTML);
+assert.ok(v1.stage.innerHTML.includes("Download Video"));
+assert.equal(v1.paused, true, "errored video paused");
+assert.equal(v1.getAttribute("src"), null, "errored video src released");
+assert.equal(sandbox.__ws._videoErrorSrc, file.raw_url + "&v=x");
+assert.ok(v1.stage.retryBtn, "unsupported-codec card offers Retry");
+// Retry clears the remembered failure and mounts a fresh, bound <video>.
+v1.stage.retryBtn.click();
+assert.equal(sandbox.__ws._videoErrorSrc, "", "retry clears remembered failure");
+assert.ok(!v1.stage.classList.contains("is-error"));
+assert.ok(v1.stage.video, "retry mounts a new video");
+assert.equal(v1.stage.video.dataset.bound, "1", "retry re-binds error handling");
+assert.ok(v1.stage.video.getAttribute("src").includes("&v=2026-12-16T10%3A00%3A00Z"));
+
+// MEDIA_ERR_SRC_NOT_SUPPORTED (4): unsupported-codec card, failure remembered.
+const v4 = makeVideo("/api/pods/p1/files?path=c&v=4");
+v4.stage = makeStage(null);
+v4.error = { code: 4 };
+sandbox.__ws5 = { file };
+sandbox.__root4 = { querySelector: () => v4 };
+vm.runInContext("bindWorkspaceVideoPreview(__root4, __ws5)", sandbox);
+assert.ok(v4.stage.innerHTML.includes("isn&#39;t supported by your browser"), v4.stage.innerHTML);
+assert.ok(v4.stage.innerHTML.includes("&amp;download=1"));
+assert.equal(sandbox.__ws5._videoErrorSrc, "/api/pods/p1/files?path=c&v=4");
+
+// MEDIA_ERR_NETWORK (2): load-error card with Retry + Download, not remembered.
+const vn = makeVideo("/api/pods/p1/files?path=n&v=1");
+vn.stage = makeStage(null);
+sandbox.__ws6 = { file };
+sandbox.__root6 = { querySelector: () => vn };
+vm.runInContext("bindWorkspaceVideoPreview(__root6, __ws6)", sandbox);
+vn.error = { code: 2 };
+vn.fire("error");
+const netHTML = vn.stage.innerHTML;
+assert.ok(netHTML.includes("Could not load video preview — check your connection or Pod status."), netHTML);
+assert.ok(!netHTML.includes("isn&#39;t supported"), netHTML);
+assert.ok(netHTML.includes("ws-video-retry") && netHTML.includes("Retry"), netHTML);
+assert.ok(netHTML.includes("&amp;download=1"), netHTML);
+assert.equal(sandbox.__ws6._videoErrorSrc, undefined, "network errors are not remembered");
+assert.equal(vn.getAttribute("src"), null, "failed video released");
+vn.stage.retryBtn.click();
+const vRetry = vn.stage.video;
+assert.ok(vRetry && vRetry !== vn, "retry reloads with a fresh video element");
+assert.ok(!vn.stage.classList.contains("is-error"));
+assert.ok(vRetry.getAttribute("src"), "retried video has a source");
+// Re-render for the same failed source keeps the fallback (no broken black player).
+sandbox.__ws3 = { file, _videoErrorSrc: file.raw_url + "&v=" + encodeURIComponent(file.mtime) };
+const failedHTML = vm.runInContext("renderFileBody(__ws3, {})", sandbox);
+assert.ok(failedHTML.includes("ws-video-fallback") && !failedHTML.includes("<video"), failedHTML);
+// A remembered-failure card rendered directly still gets a working Retry.
+const cachedStage = makeStage(null);
+cachedStage.innerHTML = vm.runInContext("renderFileBody(__ws3, {})", sandbox);
+sandbox.__cachedStage = cachedStage;
+vm.runInContext("bindWorkspaceVideoPreview(__cachedStage, __ws3)", sandbox);
+assert.ok(cachedStage.retryBtn && cachedStage.retryBtn.dataset.bound === "1", "cached card Retry bound");
+cachedStage.retryBtn.click();
+assert.equal(sandbox.__ws3._videoErrorSrc, "");
+assert.ok(cachedStage.video, "cached card retry mounts video");
+// An error raised by our own release (empty src) is ignored.
+const v2 = makeVideo("/x");
+v2.stage = makeStage(null);
+sandbox.__ws4 = { file };
+sandbox.__root2 = { querySelector: () => v2 };
+vm.runInContext("bindWorkspaceVideoPreview(__root2, __ws4)", sandbox);
+v2.removeAttribute("src");
+v2.fire("error");
+assert.equal(v2.stage.innerHTML, "");
+assert.equal(sandbox.__ws4._videoErrorSrc, undefined);
+// Audio-only decode (no picture) keeps the player and adds a download notice.
+const v3 = makeVideo("/y");
+v3.stage = makeStage(null);
+v3.videoWidth = 0;
+v3.videoHeight = 0;
+sandbox.__root3 = { querySelector: () => v3 };
+vm.runInContext("bindWorkspaceVideoPreview(__root3, { file: __ws.file })", sandbox);
+v3.fire("loadedmetadata");
+assert.ok(v3.stage.classList.contains("has-notice"));
+assert.ok(v3.stage.innerHTML.includes("No video picture could be decoded"));
+assert.equal(v3.getAttribute("src"), "/y", "player kept for audio");
+
+// ---- Cleanup on navigation / close via renderWorkspaceViewer ----
+const pod = { id: "p1" };
+sandbox.__pod = pod;
+sandbox.__wsv = { file, fileCacheBust: 1 };
+vm.runInContext("renderWorkspaceViewer(__pod, __wsv)", sandbox);
+const first = col.video;
+assert.ok(first, "video rendered");
+first.paused = false; // playing
+// Same file re-render (e.g. signature change): live element is re-adopted, not reloaded.
+sandbox.__wsv.fileCacheBust = 2;
+vm.runInContext("renderWorkspaceViewer(__pod, __wsv)", sandbox);
+assert.equal(col.video, first, "same-source video element re-adopted");
+assert.ok(replacedNext && replacedNext !== first, "rebuild parsed a replacement video");
+assert.equal(replacedNext.getAttribute("src"), null, "detached replacement video src released");
+assert.ok(replacedNext.loadCalls >= 1, "detached replacement video load() called to abort preload");
+assert.equal(first.pauseCalls, 0);
+assert.equal(first.paused, false, "playback continues across rebuild");
+// Navigate to another file: old video paused + unloaded.
+sandbox.__wsv.file = { kind: "text", path: "/workspace/a.txt", name: "a.txt", content: "hi", total_size: 2, raw_url: "/r" };
+vm.runInContext("renderWorkspaceViewer(__pod, __wsv)", sandbox);
+assert.equal(col.video, null);
+assert.equal(first.paused, true, "old video paused on navigate");
+assert.equal(first.getAttribute("src"), null, "old video src removed on navigate");
+assert.ok(first.loadCalls >= 1, "old video load() called to release resource");
+// Switching to a different video also releases the previous one.
+sandbox.__wsv.file = file;
+vm.runInContext("renderWorkspaceViewer(__pod, __wsv)", sandbox);
+const second = col.video;
+second.paused = false;
+sandbox.__wsv.file = Object.assign({}, file, { path: "/workspace/b.webm", name: "b.webm", raw_url: "/api/pods/p1/files?path=b" });
+vm.runInContext("renderWorkspaceViewer(__pod, __wsv)", sandbox);
+assert.notEqual(col.video, second);
+assert.equal(second.paused, true);
+assert.equal(second.getAttribute("src"), null);
+// Closing the viewer releases the active video.
+const third = col.video;
+third.paused = false;
+sandbox.__wsv.file = null;
+vm.runInContext("renderWorkspaceViewer(__pod, __wsv)", sandbox);
+assert.equal(third.paused, true, "video paused on close");
+assert.equal(third.getAttribute("src"), null, "video src removed on close");
+
+// ---- Hidden/parked viewer pauses playback ----
+const visible = makeVideo("/v", { paused: false });
+const parked = makeVideo("/p", { paused: false, hidden: true });
+docVideos.push(visible, parked);
+vm.runInContext("pauseHiddenWorkspaceVideos()", sandbox);
+assert.equal(visible.paused, false);
+assert.equal(parked.paused, true);
+console.log("ok");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"SEC_ESC="+escSection,
+		"SEC_INTERACTIVE="+interactiveSection,
+		"SEC_ICON="+iconSection,
+		"SEC_BODY="+bodySection,
+		"SEC_VIEWER="+viewerSection,
+		"SEC_PAUSE="+pauseSection,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("workspace video preview VM test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "ok") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}

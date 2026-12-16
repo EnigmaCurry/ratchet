@@ -512,6 +512,16 @@ type fakeSandbox struct {
 	readWorkspaceErr   error
 	readWorkspaceCount int
 
+	// Streaming /files support (StatWorkspaceFile / OpenWorkspaceFileRange).
+	bigFiles       map[string]int64     // simulated large files: path -> size, byte i = byte(i % 251)
+	mtimes         map[string]time.Time // optional per-path mtimes reported by StatWorkspaceFile
+	statErr        error
+	openErr        error
+	statCount      int
+	openRanges     [][2]int64 // recorded [offset, length] pairs
+	openClosed     int
+	readBytesCount int
+
 	exportBytes []byte
 	exportErr   error
 
@@ -601,6 +611,7 @@ func (f *fakeSandbox) ReadFile(context.Context, model.Pod, string, int, int) (st
 func (f *fakeSandbox) ReadFileBytes(_ context.Context, _ model.Pod, path string, maxBytes int) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.readBytesCount++
 	v, ok := f.bytes[path]
 	if !ok {
 		return nil, os.ErrNotExist
@@ -672,6 +683,101 @@ func (f *fakeSandbox) ListWorkspaceDir(_ context.Context, _ model.Pod, dirPath s
 	})
 	return entries, nil
 }
+
+// fakePatternReader yields byte(i % 251) for absolute offset i, simulating a
+// large file without allocating it.
+type fakePatternReader struct{ off, remaining int64 }
+
+func (r *fakePatternReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	for i := range p {
+		p[i] = byte((r.off + int64(i)) % 251)
+	}
+	r.off += int64(len(p))
+	r.remaining -= int64(len(p))
+	return len(p), nil
+}
+
+type fakeRangeCloser struct {
+	io.Reader
+	f    *fakeSandbox
+	once sync.Once
+}
+
+func (c *fakeRangeCloser) Close() error {
+	c.once.Do(func() {
+		c.f.mu.Lock()
+		c.f.openClosed++
+		c.f.mu.Unlock()
+	})
+	return nil
+}
+
+// lookupFileLocked returns (data, size, isBig, isDir, found).
+func (f *fakeSandbox) lookupFileLocked(path string) ([]byte, int64, bool, bool, bool) {
+	if path == "/workspace" || f.dirs[path] {
+		return nil, 0, false, true, true
+	}
+	if n, ok := f.bigFiles[path]; ok {
+		return nil, n, true, false, true
+	}
+	if v, ok := f.bytes[path]; ok {
+		return v, int64(len(v)), false, false, true
+	}
+	if v, ok := f.written[path]; ok {
+		return v, int64(len(v)), false, false, true
+	}
+	return nil, 0, false, false, false
+}
+
+func (f *fakeSandbox) StatWorkspaceFile(_ context.Context, _ model.Pod, path string) (model.WorkspaceFileStat, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.statCount++
+	if f.statErr != nil {
+		return model.WorkspaceFileStat{}, f.statErr
+	}
+	_, size, _, isDir, found := f.lookupFileLocked(path)
+	if !found {
+		return model.WorkspaceFileStat{}, fmt.Errorf("%w: %s", model.ErrWorkspaceNotFound, path)
+	}
+	return model.WorkspaceFileStat{Path: path, IsDir: isDir, Size: size, ModTime: f.mtimes[path]}, nil
+}
+
+func (f *fakeSandbox) OpenWorkspaceFileRange(_ context.Context, _ model.Pod, path string, offset, length int64) (io.ReadCloser, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.openErr != nil {
+		return nil, f.openErr
+	}
+	data, size, isBig, isDir, found := f.lookupFileLocked(path)
+	if !found {
+		return nil, fmt.Errorf("%w: %s", model.ErrWorkspaceNotFound, path)
+	}
+	if isDir {
+		return nil, fmt.Errorf("%w: %s", model.ErrWorkspaceNotRegularFile, path)
+	}
+	f.openRanges = append(f.openRanges, [2]int64{offset, length})
+	if offset > size {
+		offset = size
+	}
+	if offset+length > size {
+		length = size - offset
+	}
+	var r io.Reader
+	if isBig {
+		r = &fakePatternReader{off: offset, remaining: length}
+	} else {
+		r = bytes.NewReader(data[offset : offset+length])
+	}
+	return &fakeRangeCloser{Reader: r, f: f}, nil
+}
+
 func (f *fakeSandbox) ReadWorkspaceFile(_ context.Context, _ model.Pod, path string, maxBytes int) (model.WorkspaceFilePreview, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
