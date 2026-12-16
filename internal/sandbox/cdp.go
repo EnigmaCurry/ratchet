@@ -23,8 +23,9 @@ var ErrCDPBrowserNotFound = errors.New("headless Chromium not found in Pod; rebu
 
 // ensurePodCDPScript starts or reuses a Pod-local headless Chromium bound
 // strictly to 127.0.0.1 with an isolated /tmp profile and /tmp HOME/XDG dirs
-// (never touching /workspace). It prints the listening loopback port on stdout,
-// or exits 127 when no Chromium binary is installed.
+// (never touching /workspace) and ANGLE + SwiftShader software WebGL/WebGL2
+// enabled for GPU-less containers. It prints the listening loopback port on
+// stdout, or exits 127 when no Chromium binary is installed.
 const ensurePodCDPScript = `# ratchet-cdp-ensure
 set -u
 
@@ -35,6 +36,8 @@ LOG_FILE="${STATE_DIR}/ratchet-cdp.log"
 PROFILE_DIR="${STATE_DIR}/ratchet-cdp-profile"
 HOME_DIR="${STATE_DIR}/ratchet-cdp-home"
 PREF_PORT="${RATCHET_CDP_PORT:-0}"
+BROWSERS_DIR="${PLAYWRIGHT_BROWSERS_PATH:-/opt/ratchet-browser}"
+RATCHET_CHROMIUM="${RATCHET_CHROMIUM_BIN:-/usr/local/bin/ratchet-chromium}"
 
 cdp_alive() {
   _p="$1"
@@ -74,6 +77,21 @@ is_snap_stub() {
   return 1
 }
 
+find_browser_bin() {
+  [ ! -d "$BROWSERS_DIR" ] && return 1
+  _found="$(find "$BROWSERS_DIR" -type f "$@" 2>/dev/null | sort | while IFS= read -r _cand; do
+    if [ -x "$_cand" ] && ! is_snap_stub "$_cand"; then
+      printf '%s\n' "$_cand"
+      break
+    fi
+  done)"
+  if [ -n "$_found" ]; then
+    printf '%s' "$_found"
+    return 0
+  fi
+  return 1
+}
+
 find_chrome() {
   if [ -n "${CHROME_BIN:-}" ] && [ -x "${CHROME_BIN}" ]; then
     if ! is_snap_stub "${CHROME_BIN}"; then
@@ -81,21 +99,29 @@ find_chrome() {
       return 0
     fi
   fi
-  if [ -x /usr/local/bin/ratchet-chromium ] && ! is_snap_stub /usr/local/bin/ratchet-chromium; then
-    printf '%s' /usr/local/bin/ratchet-chromium
+  if [ -x "$RATCHET_CHROMIUM" ] && ! is_snap_stub "$RATCHET_CHROMIUM"; then
+    _rc_real="$(readlink -f "$RATCHET_CHROMIUM" 2>/dev/null || printf '%s' "$RATCHET_CHROMIUM")"
+    case "$_rc_real" in
+      "${BROWSERS_DIR}/"*/chrome)
+        _hs="$(find_browser_bin \( -name chrome-headless-shell -o -name headless_shell \) || true)"
+        if [ -n "$_hs" ]; then
+          printf '%s' "$_hs"
+          return 0
+        fi
+        ;;
+    esac
+    printf '%s' "$RATCHET_CHROMIUM"
     return 0
   fi
-  if [ -d /opt/ratchet-browser ]; then
-    _c="$(find /opt/ratchet-browser -type f -name chrome -perm -111 2>/dev/null | sort | head -n 1)"
-    if [ -n "$_c" ]; then
-      printf '%s' "$_c"
-      return 0
-    fi
-    _c="$(find /opt/ratchet-browser -type f \( -name chrome-headless-shell -o -name headless_shell \) -perm -111 2>/dev/null | sort | head -n 1)"
-    if [ -n "$_c" ]; then
-      printf '%s' "$_c"
-      return 0
-    fi
+  _c="$(find_browser_bin \( -name chrome-headless-shell -o -name headless_shell \) || true)"
+  if [ -n "$_c" ]; then
+    printf '%s' "$_c"
+    return 0
+  fi
+  _c="$(find_browser_bin -name chrome || true)"
+  if [ -n "$_c" ]; then
+    printf '%s' "$_c"
+    return 0
   fi
   for _cand in chromium google-chrome-stable google-chrome chromium-browser; do
     _path="$(command -v "$_cand" 2>/dev/null || true)"
@@ -165,14 +191,31 @@ XDG_CACHE_HOME="$HOME_DIR/.cache" \
 nohup "$CHROME" \
   "$HEADLESS_FLAG" \
   --no-sandbox \
-  --disable-gpu \
+  --use-gl=angle \
+  --use-angle=swiftshader \
+  --enable-webgl \
+  --ignore-gpu-blocklist \
+  --enable-unsafe-swiftshader \
   --disable-dev-shm-usage \
+  --dbus-stub \
   --no-first-run \
   --no-default-browser-check \
+  --no-service-autorun \
+  --password-store=basic \
+  --use-mock-keychain \
   --disable-background-networking \
-  --disable-sync \
-  --disable-extensions \
+  --disable-background-timer-throttling \
+  --disable-backgrounding-occluded-windows \
+  --disable-renderer-backgrounding \
+  --disable-breakpad \
+  --disable-client-side-phishing-detection \
+  --disable-component-extensions-with-background-pages \
+  --disable-component-update \
   --disable-default-apps \
+  --disable-extensions \
+  --disable-field-trial-config \
+  --disable-sync \
+  --metrics-recording-only \
   --mute-audio \
   --hide-scrollbars \
   "--remote-debugging-address=127.0.0.1" \
