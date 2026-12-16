@@ -12,6 +12,8 @@
 @say NixOS = Nix oh ess
 @say libvirt = lib vert
 @say S3 = S three
+# "live" as in "to live", not as in "a live wire"
+@say actually live = actually liv
 
 # Ten characters on eight kinds of head. RATCHET and NIX wear the same head
 # with a different theme, shape and chest; the single-colour heads each take
