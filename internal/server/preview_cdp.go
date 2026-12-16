@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/auth"
 	"github.com/EnigmaCurry/ratchet/internal/model"
@@ -34,13 +35,23 @@ const (
 	cdpDefaultViewportHeight = 800
 	cdpMinViewportDim        = 200
 	cdpMaxViewportDim        = 3840
+	cdpMaxScreencastDim      = 4096
 	cdpDefaultIdleGrace      = 60 * time.Second
 	cdpMaxFramePayload       = 32 * 1024 * 1024 // 32 MiB for full-page base64 PNG screenshots
 	cdpRPCTimeout            = 25 * time.Second
-	cdpScreencastQuality     = 75
+	cdpScreencastQuality     = 92
 	cdpViewerWriteDeadline   = 10 * time.Second
 	cdpViewerCloseDeadline   = 1 * time.Second
 	cdpAsyncQueueSize        = 1024
+	cdpMaxWaitMS             = 5000
+	cdpMaxEvalJSBytes        = 16 * 1024
+	cdpDefaultEvalTimeout    = 5 * time.Second
+	cdpMaxEvalResultBytes    = 8 * 1024
+	cdpMaxEvalResultRunes    = 8000
+	cdpEvalTruncSuffix       = "…(truncated)"
+	cdpMaxEvalErrorRunes     = 2000
+	cdpMaxConsoleErrors      = 25
+	cdpMaxConsoleErrorRunes  = 500
 )
 
 var errCDPClosed = errors.New("preview cdp: connection closed")
@@ -98,6 +109,25 @@ func clampViewportDPR(dpr float64) float64 {
 		return 4
 	}
 	return dpr
+}
+
+func clampScreencastDim(v int) int {
+	if v < cdpMinViewportDim {
+		return cdpMinViewportDim
+	}
+	if v > cdpMaxScreencastDim {
+		return cdpMaxScreencastDim
+	}
+	return v
+}
+
+func screencastPhysicalDims(vp cdpViewportState) (int, int) {
+	w := clampViewportDim(vp.Width, cdpDefaultViewportWidth)
+	h := clampViewportDim(vp.Height, cdpDefaultViewportHeight)
+	dpr := clampViewportDPR(vp.DPR)
+	maxW := clampScreencastDim(int(math.Round(float64(w) * dpr)))
+	maxH := clampScreencastDim(int(math.Round(float64(h) * dpr)))
+	return maxW, maxH
 }
 
 func isReservedCDPPort(port, cdpPort int) bool {
@@ -161,6 +191,45 @@ func parseLoopbackFrameURL(rawURL string) (port int, fullPath string, ok bool) {
 		fullPath += "#"
 	}
 	return port, fullPath, true
+}
+
+// canonicalLoopbackNavKey extracts the canonical loopback (port, pathWithoutFragment)
+// for matching a pending loopback navigation URL against Chromium's
+// Page.frameNavigated frame.url (which omits default :80 and splits #fragment
+// into frame.urlFragment).
+func canonicalLoopbackNavKey(rawURL string) (port int, pathNoFrag string, ok bool) {
+	if rawURL == "" || rawURL == "about:blank" {
+		return 0, "", false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "http" || u.User != nil {
+		return 0, "", false
+	}
+	switch strings.ToLower(strings.TrimSuffix(u.Hostname(), ".")) {
+	case "127.0.0.1", "localhost", "::1":
+	default:
+		return 0, "", false
+	}
+	port, fullPath, ok := parseLoopbackFrameURL(rawURL)
+	if !ok {
+		return 0, "", false
+	}
+	if i := strings.IndexByte(fullPath, '#'); i >= 0 {
+		fullPath = fullPath[:i]
+	}
+	return port, fullPath, true
+}
+
+func pendingNavURLMatches(pendingURL, frameURL string) bool {
+	if pendingURL == "" || frameURL == "" {
+		return false
+	}
+	if pendingURL == frameURL {
+		return true
+	}
+	pPort, pPath, pOK := canonicalLoopbackNavKey(pendingURL)
+	fPort, fPath, fOK := canonicalLoopbackNavKey(frameURL)
+	return pOK && fOK && pPort == fPort && pPath == fPath
 }
 
 // isAllowedCDPTopNavigationURL checks whether a top-level browser frame URL is
@@ -846,11 +915,12 @@ type cdpStatusMsg struct {
 }
 
 type cdpFrameMsg struct {
-	Type      string `json:"type"` // "frame"
-	Data      string `json:"data"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
-	SessionID int    `json:"session_id,omitempty"`
+	Type      string  `json:"type"` // "frame"
+	Data      string  `json:"data"`
+	Width     int     `json:"width"`
+	Height    int     `json:"height"`
+	DPR       float64 `json:"dpr,omitempty"`
+	SessionID int     `json:"session_id,omitempty"`
 }
 
 type cdpScreenshotSavedMsg struct {
@@ -994,6 +1064,8 @@ type podCDPSession struct {
 	viewers           map[*cdpViewer]struct{}
 	idleTimer         *time.Timer
 	idleSeq           uint64
+	consoleErrors     []string
+	pendingNavURL     string
 }
 
 type previewCDPManager struct {
@@ -1001,6 +1073,7 @@ type previewCDPManager struct {
 	sandbox         previewCDPSandbox
 	idleGraceNs     atomic.Int64
 	sweepIntervalNs atomic.Int64
+	evalTimeoutNs   atomic.Int64
 	sweepWakeCh     chan struct{}
 
 	nowMu sync.RWMutex
@@ -1026,6 +1099,7 @@ func newPreviewCDPManager(s *Server) *previewCDPManager {
 	}
 	m.idleGraceNs.Store(int64(cdpDefaultIdleGrace))
 	m.sweepIntervalNs.Store(int64(previewSweepInterval))
+	m.evalTimeoutNs.Store(int64(cdpDefaultEvalTimeout))
 	return m
 }
 
@@ -1055,6 +1129,21 @@ func (m *previewCDPManager) sweepInterval() time.Duration {
 		return d
 	}
 	return previewSweepInterval
+}
+
+func (m *previewCDPManager) evalTimeout() time.Duration {
+	if d := time.Duration(m.evalTimeoutNs.Load()); d > 0 {
+		return d
+	}
+	return cdpDefaultEvalTimeout
+}
+
+// SetPreviewCDPEvalTimeout overrides the per-call Runtime.evaluate timeout
+// used by DrivePodPreview (test hook).
+func (s *Server) SetPreviewCDPEvalTimeout(d time.Duration) {
+	if s.previewCDP != nil && d > 0 {
+		s.previewCDP.evalTimeoutNs.Store(int64(d))
+	}
 }
 
 // SetPreviewCDPIdleGrace overrides the idle grace timeout before an unattended
@@ -1330,6 +1419,8 @@ func (m *previewCDPManager) onIdleTimeout(sess *podCDPSession, seq uint64) {
 	cdp := sess.cdp
 	sess.cdp = nil
 	sess.screencasting = false
+	sess.consoleErrors = nil
+	sess.pendingNavURL = ""
 	cancelFn := sess.cancel
 	sess.mu.Unlock()
 	m.mu.Unlock()
@@ -1425,6 +1516,8 @@ func (s *podCDPSession) ensureConnectedLocked(ctx context.Context, wake bool) (*
 	s.mu.Lock()
 	s.targetID = targetID
 	s.mainFrameID = ""
+	s.consoleErrors = nil
+	s.pendingNavURL = ""
 	s.mu.Unlock()
 
 	var connRef atomic.Pointer[cdpConn]
@@ -1464,6 +1557,14 @@ func (s *podCDPSession) ensureConnectedLocked(ctx context.Context, wake bool) (*
 	}
 
 	if err := conn.call(ctx, "Page.enable", map[string]any{}, nil); err != nil {
+		conn.close()
+		return nil, 0, err
+	}
+	if err := conn.call(ctx, "Runtime.enable", map[string]any{}, nil); err != nil {
+		conn.close()
+		return nil, 0, err
+	}
+	if err := conn.call(ctx, "Log.enable", map[string]any{}, nil); err != nil {
 		conn.close()
 		return nil, 0, err
 	}
@@ -1530,11 +1631,12 @@ func applyCDPViewport(ctx context.Context, conn *cdpConn, vp cdpViewportState) e
 }
 
 func startCDPScreencast(ctx context.Context, conn *cdpConn, vp cdpViewportState) error {
+	maxW, maxH := screencastPhysicalDims(vp)
 	return conn.call(ctx, "Page.startScreencast", map[string]any{
 		"format":        "jpeg",
 		"quality":       cdpScreencastQuality,
-		"maxWidth":      clampViewportDim(vp.Width, cdpDefaultViewportWidth),
-		"maxHeight":     clampViewportDim(vp.Height, cdpDefaultViewportHeight),
+		"maxWidth":      maxW,
+		"maxHeight":     maxH,
 		"everyNthFrame": 1,
 	}, nil)
 }
@@ -1559,6 +1661,8 @@ func (s *podCDPSession) handleCDPDisconnect(closedConn *cdpConn) {
 	}
 	s.cdp = nil
 	s.screencasting = false
+	s.consoleErrors = nil
+	s.pendingNavURL = ""
 	msg := cdpStatusMsg{
 		Type:     "status",
 		Status:   "stopped",
@@ -1580,6 +1684,12 @@ func (s *podCDPSession) handleCDPDisconnect(closedConn *cdpConn) {
 
 func (s *podCDPSession) handleCDPEvent(conn *cdpConn, cdpPort int, method string, params json.RawMessage) {
 	if conn == nil {
+		return
+	}
+	s.mu.Lock()
+	stale := s.closed || (s.cdp != nil && s.cdp != conn)
+	s.mu.Unlock()
+	if stale {
 		return
 	}
 	switch method {
@@ -1650,34 +1760,113 @@ func (s *podCDPSession) handleCDPEvent(conn *cdpConn, cdpPort int, method string
 	case "Page.frameNavigated":
 		var ev struct {
 			Frame struct {
-				ID       string `json:"id"`
-				ParentID string `json:"parentId"`
-				URL      string `json:"url"`
+				ID          string `json:"id"`
+				ParentID    string `json:"parentId"`
+				URL         string `json:"url"`
+				URLFragment string `json:"urlFragment"`
 			} `json:"frame"`
 		}
 		if json.Unmarshal(params, &ev) != nil || ev.Frame.ParentID != "" || ev.Frame.URL == "" {
 			return
 		}
-		if ev.Frame.ID != "" {
-			s.mu.Lock()
-			if s.mainFrameID == "" {
-				s.mainFrameID = ev.Frame.ID
-			}
-			s.mu.Unlock()
+		s.mu.Lock()
+		if ev.Frame.ID != "" && s.mainFrameID == "" {
+			s.mainFrameID = ev.Frame.ID
 		}
+		if s.pendingNavURL != "" && pendingNavURLMatches(s.pendingNavURL, ev.Frame.URL) {
+			s.pendingNavURL = ""
+		} else {
+			s.pendingNavURL = ""
+			s.consoleErrors = nil
+		}
+		s.mu.Unlock()
 		if !isAllowedCDPTopNavigationURL(ev.Frame.URL, cdpPort) {
 			conn.sendAsync("Page.navigate", map[string]any{"url": "about:blank"})
 			s.broadcastStatus("error", "blocked navigation to non-loopback URL")
 			return
 		}
-		if p, newPath, ok := parseLoopbackFrameURL(ev.Frame.URL); ok {
+		frameURL := ev.Frame.URL
+		if ev.Frame.URLFragment != "" && !strings.Contains(frameURL, "#") {
+			if strings.HasPrefix(ev.Frame.URLFragment, "#") {
+				frameURL += ev.Frame.URLFragment
+			} else {
+				frameURL += "#" + ev.Frame.URLFragment
+			}
+		}
+		if p, newPath, ok := parseLoopbackFrameURL(frameURL); ok {
 			s.mu.Lock()
 			s.port = p
 			s.path = newPath
-			s.currentURL = ev.Frame.URL
+			s.currentURL = frameURL
 			s.mu.Unlock()
 			s.broadcastStatus("live", "")
 		}
+
+	case "Runtime.consoleAPICalled":
+		var ev struct {
+			Type string            `json:"type"`
+			Args []cdpRemoteObject `json:"args"`
+		}
+		if json.Unmarshal(params, &ev) != nil {
+			return
+		}
+		switch strings.ToLower(ev.Type) {
+		case "error", "assert":
+		default:
+			return
+		}
+		parts := make([]string, 0, len(ev.Args))
+		for _, arg := range ev.Args {
+			if formatted := cleanSingleLine(formatCDPConsoleArg(arg)); formatted != "" {
+				parts = append(parts, formatted)
+			}
+		}
+		msg := strings.Join(parts, " ")
+		if strings.EqualFold(ev.Type, "assert") {
+			if msg == "" {
+				msg = "Assertion failed"
+			} else if !strings.HasPrefix(msg, "Assertion failed") {
+				msg = "Assertion failed: " + msg
+			}
+		}
+		s.appendConsoleError(msg)
+
+	case "Runtime.exceptionThrown":
+		var ev struct {
+			ExceptionDetails cdpExceptionDetails `json:"exceptionDetails"`
+		}
+		if json.Unmarshal(params, &ev) != nil {
+			return
+		}
+		s.appendConsoleError(formatCDPExceptionDetails(ev.ExceptionDetails))
+
+	case "Log.entryAdded":
+		var ev struct {
+			Entry struct {
+				Level      string `json:"level"`
+				Text       string `json:"text"`
+				URL        string `json:"url"`
+				LineNumber int    `json:"lineNumber"`
+			} `json:"entry"`
+		}
+		if json.Unmarshal(params, &ev) != nil || !strings.EqualFold(ev.Entry.Level, "error") {
+			return
+		}
+		msg := cleanSingleLine(ev.Entry.Text)
+		if u := cleanSingleLine(ev.Entry.URL); u != "" && !strings.Contains(msg, u) {
+			if ev.Entry.LineNumber > 0 {
+				if msg != "" {
+					msg = fmt.Sprintf("%s (%s:%d)", msg, u, ev.Entry.LineNumber)
+				} else {
+					msg = fmt.Sprintf("%s:%d", u, ev.Entry.LineNumber)
+				}
+			} else if msg != "" {
+				msg = fmt.Sprintf("%s (%s)", msg, u)
+			} else {
+				msg = u
+			}
+		}
+		s.appendConsoleError(msg)
 
 	case "Page.screencastFrame":
 		var ev struct {
@@ -1704,11 +1893,13 @@ func (s *podCDPSession) handleCDPEvent(conn *cdpConn, cdpPort int, method string
 		if h <= 0 {
 			h = s.viewport.Height
 		}
+		dpr := clampViewportDPR(s.viewport.DPR)
 		frame := cdpFrameMsg{
 			Type:      "frame",
 			Data:      ev.Data,
 			Width:     w,
 			Height:    h,
+			DPR:       dpr,
 			SessionID: ev.SessionID,
 		}
 		viewers := make([]*cdpViewer, 0, len(s.viewers))
@@ -1748,6 +1939,8 @@ func (s *podCDPSession) navigate(ctx context.Context, port int, path string, wak
 	}
 
 	s.mu.Lock()
+	s.consoleErrors = nil
+	s.pendingNavURL = targetURL
 	s.port = port
 	s.path = cleanPath
 	s.currentURL = targetURL
@@ -1759,6 +1952,11 @@ func (s *podCDPSession) navigate(ctx context.Context, port int, path string, wak
 		ErrorText string `json:"errorText"`
 	}
 	if err := conn.call(ctx, "Page.navigate", map[string]any{"url": targetURL}, &navRes); err != nil {
+		s.mu.Lock()
+		if s.pendingNavURL == targetURL {
+			s.pendingNavURL = ""
+		}
+		s.mu.Unlock()
 		return err
 	}
 	if navRes.FrameID != "" {
@@ -1769,6 +1967,11 @@ func (s *podCDPSession) navigate(ctx context.Context, port int, path string, wak
 		s.mu.Unlock()
 	}
 	if navRes.ErrorText != "" {
+		s.mu.Lock()
+		if s.pendingNavURL == targetURL {
+			s.pendingNavURL = ""
+		}
+		s.mu.Unlock()
 		return fmt.Errorf("navigation failed: %s", navRes.ErrorText)
 	}
 	s.ensureScreencastLocked(ctx, conn)
@@ -1776,7 +1979,7 @@ func (s *podCDPSession) navigate(ctx context.Context, port int, path string, wak
 	return nil
 }
 
-func (s *podCDPSession) setViewport(ctx context.Context, vp cdpViewportState) error {
+func (s *podCDPSession) setViewport(ctx context.Context, vp cdpViewportState, mobileOverride *bool) error {
 	if !s.beginOp() {
 		return errCDPClosed
 	}
@@ -1785,24 +1988,62 @@ func (s *podCDPSession) setViewport(ctx context.Context, vp cdpViewportState) er
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
+	s.mu.Lock()
+	curVP := s.viewport
+	s.mu.Unlock()
+
+	rawMode := vp.Mode
+	if vp.Mode == "" {
+		vp.Mode = curVP.Mode
+	}
 	if vp.Mode != "fixed" {
 		vp.Mode = "responsive"
 	}
-	vp.Width = clampViewportDim(vp.Width, cdpDefaultViewportWidth)
-	vp.Height = clampViewportDim(vp.Height, cdpDefaultViewportHeight)
-	vp.DPR = clampViewportDPR(vp.DPR)
+	defW := curVP.Width
+	if defW <= 0 {
+		defW = cdpDefaultViewportWidth
+	}
+	defH := curVP.Height
+	if defH <= 0 {
+		defH = cdpDefaultViewportHeight
+	}
+	vp.Width = clampViewportDim(vp.Width, defW)
+	vp.Height = clampViewportDim(vp.Height, defH)
+	if vp.DPR <= 0 && !math.IsNaN(vp.DPR) {
+		if curVP.Mode != "fixed" && vp.Mode == "fixed" {
+			vp.DPR = 1
+		} else {
+			vp.DPR = clampViewportDPR(curVP.DPR)
+		}
+	} else {
+		vp.DPR = clampViewportDPR(vp.DPR)
+	}
+	if mobileOverride != nil {
+		vp.Mobile = *mobileOverride
+	} else if rawMode == "responsive" || vp.Mode == "responsive" {
+		vp.Mobile = false
+	} else {
+		vp.Mobile = curVP.Mobile
+	}
 
 	s.mu.Lock()
-	s.viewport = vp
+	changed := vp != curVP
 	conn := s.cdp
-	casting := s.screencasting && len(s.viewers) > 0
+	if conn == nil {
+		s.viewport = vp
+	}
 	live := conn != nil && s.port > 0
 	s.mu.Unlock()
 
-	if conn != nil {
+	if conn != nil && changed {
 		if err := applyCDPViewport(ctx, conn, vp); err != nil {
 			return err
 		}
+		s.mu.Lock()
+		s.viewport = vp
+		casting := !s.closed && s.cdp == conn && s.screencasting && len(s.viewers) > 0
+		live = s.cdp != nil && s.port > 0
+		s.mu.Unlock()
 		if casting {
 			_ = startCDPScreencast(ctx, conn, vp)
 		}
@@ -1850,7 +2091,16 @@ func (s *podCDPSession) historyStep(ctx context.Context, delta int) error {
 	if !isAllowedCDPTopNavigationURL(target.URL, cdpPort) {
 		return errors.New("history entry points to a blocked non-loopback URL")
 	}
+	s.mu.Lock()
+	s.consoleErrors = nil
+	s.pendingNavURL = target.URL
+	s.mu.Unlock()
 	if err := conn.call(ctx, "Page.navigateToHistoryEntry", map[string]any{"entryId": target.ID}, nil); err != nil {
+		s.mu.Lock()
+		if s.pendingNavURL == target.URL {
+			s.pendingNavURL = ""
+		}
+		s.mu.Unlock()
 		return err
 	}
 	if p, newPath, ok := parseLoopbackFrameURL(target.URL); ok {
@@ -1875,11 +2125,310 @@ func (s *podCDPSession) reload(ctx context.Context) error {
 
 	s.mu.Lock()
 	conn := s.cdp
+	if conn != nil {
+		s.consoleErrors = nil
+		s.pendingNavURL = ""
+	}
 	s.mu.Unlock()
 	if conn == nil {
 		return errors.New("no active live preview session")
 	}
 	return conn.call(ctx, "Page.reload", map[string]any{}, nil)
+}
+
+type cdpRemoteObject struct {
+	Type                string          `json:"type"`
+	Subtype             string          `json:"subtype,omitempty"`
+	ClassName           string          `json:"className,omitempty"`
+	Value               json.RawMessage `json:"value,omitempty"`
+	UnserializableValue string          `json:"unserializableValue,omitempty"`
+	Description         string          `json:"description,omitempty"`
+	Preview             *struct {
+		Description string `json:"description,omitempty"`
+		Overflow    bool   `json:"overflow,omitempty"`
+		Properties  []struct {
+			Name  string `json:"name"`
+			Type  string `json:"type"`
+			Value string `json:"value"`
+		} `json:"properties,omitempty"`
+	} `json:"preview,omitempty"`
+}
+
+type cdpStackTrace struct {
+	CallFrames []struct {
+		FunctionName string `json:"functionName"`
+		URL          string `json:"url"`
+		LineNumber   int    `json:"lineNumber"`
+		ColumnNumber int    `json:"columnNumber"`
+	} `json:"callFrames"`
+}
+
+type cdpExceptionDetails struct {
+	ExceptionID  int              `json:"exceptionId"`
+	Text         string           `json:"text"`
+	LineNumber   int              `json:"lineNumber"`
+	ColumnNumber int              `json:"columnNumber"`
+	URL          string           `json:"url"`
+	StackTrace   *cdpStackTrace   `json:"stackTrace,omitempty"`
+	Exception    *cdpRemoteObject `json:"exception,omitempty"`
+}
+
+func cleanSingleLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count >= maxRunes-1 {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	b.WriteRune('…')
+	return b.String()
+}
+
+func truncateEvalResult(s string) string {
+	if len(s) <= cdpMaxEvalResultBytes && utf8.RuneCountInString(s) <= cdpMaxEvalResultRunes {
+		return s
+	}
+	suffixRunes := utf8.RuneCountInString(cdpEvalTruncSuffix)
+	maxBodyBytes := cdpMaxEvalResultBytes - len(cdpEvalTruncSuffix)
+	maxBodyRunes := cdpMaxEvalResultRunes - suffixRunes
+	var b strings.Builder
+	runeCount := 0
+	for _, r := range s {
+		rl := utf8.RuneLen(r)
+		if rl < 0 {
+			rl = 3
+		}
+		if runeCount+1 > maxBodyRunes || b.Len()+rl > maxBodyBytes {
+			break
+		}
+		b.WriteRune(r)
+		runeCount++
+	}
+	b.WriteString(cdpEvalTruncSuffix)
+	return b.String()
+}
+
+func compactJSONRaw(raw json.RawMessage) string {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return strings.TrimSpace(string(raw))
+	}
+	return buf.String()
+}
+
+func formatCDPConsoleArg(arg cdpRemoteObject) string {
+	if arg.Type == "undefined" && len(arg.Value) == 0 {
+		return "undefined"
+	}
+	if arg.Subtype == "null" && len(arg.Value) == 0 {
+		return "null"
+	}
+	if len(arg.Value) > 0 {
+		if arg.Type == "string" {
+			var str string
+			if err := json.Unmarshal(arg.Value, &str); err == nil {
+				return str
+			}
+		}
+		return compactJSONRaw(arg.Value)
+	}
+	if arg.UnserializableValue != "" {
+		return arg.UnserializableValue
+	}
+	if arg.Subtype != "error" && arg.Preview != nil && len(arg.Preview.Properties) > 0 &&
+		(arg.Description == "" || arg.Description == "Object" || strings.HasPrefix(arg.Description, "Array(")) {
+		isArr := arg.Subtype == "array"
+		items := make([]string, 0, len(arg.Preview.Properties)+1)
+		for _, p := range arg.Preview.Properties {
+			val := p.Value
+			if p.Type == "string" {
+				val = strconv.Quote(val)
+			}
+			if isArr {
+				items = append(items, val)
+			} else {
+				items = append(items, p.Name+": "+val)
+			}
+		}
+		if arg.Preview.Overflow {
+			items = append(items, "…")
+		}
+		if isArr {
+			return "[" + strings.Join(items, ", ") + "]"
+		}
+		return "{" + strings.Join(items, ", ") + "}"
+	}
+	if arg.Description != "" {
+		return arg.Description
+	}
+	if arg.ClassName != "" {
+		return arg.ClassName
+	}
+	return arg.Type
+}
+
+func formatCDPExceptionDetails(d cdpExceptionDetails) string {
+	text := cleanSingleLine(d.Text)
+	var desc string
+	if d.Exception != nil {
+		desc = cleanSingleLine(formatCDPConsoleArg(*d.Exception))
+	}
+	var msg string
+	switch {
+	case text != "" && desc != "":
+		switch {
+		case strings.Contains(desc, text):
+			msg = desc
+		case strings.Contains(text, desc):
+			msg = text
+		case strings.HasSuffix(text, ":") || text == "Uncaught" || text == "Uncaught (in promise)":
+			msg = text + " " + desc
+		default:
+			msg = text + ": " + desc
+		}
+	case desc != "":
+		msg = desc
+	default:
+		msg = text
+	}
+
+	locURL := cleanSingleLine(d.URL)
+	line := d.LineNumber
+	col := d.ColumnNumber
+	if locURL == "" && d.StackTrace != nil && len(d.StackTrace.CallFrames) > 0 {
+		top := d.StackTrace.CallFrames[0]
+		locURL = cleanSingleLine(top.URL)
+		if line == 0 {
+			line = top.LineNumber
+			col = top.ColumnNumber
+		}
+	}
+	if locURL != "" && !strings.Contains(msg, locURL) {
+		var loc string
+		switch {
+		case line > 0 && col > 0:
+			loc = fmt.Sprintf("%s:%d:%d", locURL, line, col)
+		case line > 0:
+			loc = fmt.Sprintf("%s:%d", locURL, line)
+		default:
+			loc = locURL
+		}
+		if msg != "" {
+			msg = fmt.Sprintf("%s (%s)", msg, loc)
+		} else {
+			msg = loc
+		}
+	} else if locURL == "" && line > 0 && !strings.Contains(msg, fmt.Sprintf(":%d", line)) {
+		if msg != "" {
+			msg = fmt.Sprintf("%s (line %d)", msg, line)
+		} else {
+			msg = fmt.Sprintf("line %d", line)
+		}
+	}
+	if msg == "" {
+		msg = "Uncaught exception"
+	}
+	return msg
+}
+
+func formatCDPEvalResult(obj cdpRemoteObject) string {
+	if obj.Type == "undefined" && len(obj.Value) == 0 {
+		return "undefined"
+	}
+	if obj.UnserializableValue != "" {
+		return truncateEvalResult(obj.UnserializableValue)
+	}
+	if len(obj.Value) > 0 {
+		return truncateEvalResult(compactJSONRaw(obj.Value))
+	}
+	if obj.Subtype == "null" {
+		return "null"
+	}
+	if obj.Description != "" {
+		return truncateEvalResult(obj.Description)
+	}
+	if obj.ClassName != "" {
+		return truncateEvalResult(obj.ClassName)
+	}
+	if obj.Type != "" {
+		return truncateEvalResult(obj.Type)
+	}
+	return "undefined"
+}
+
+func (s *podCDPSession) appendConsoleError(raw string) {
+	msg := truncateRunes(cleanSingleLine(raw), cdpMaxConsoleErrorRunes)
+	if msg == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if n := len(s.consoleErrors); n > 0 && s.consoleErrors[n-1] == msg {
+		return
+	}
+	if len(s.consoleErrors) >= cdpMaxConsoleErrors {
+		copy(s.consoleErrors, s.consoleErrors[1:])
+		s.consoleErrors[len(s.consoleErrors)-1] = msg
+		return
+	}
+	s.consoleErrors = append(s.consoleErrors, msg)
+}
+
+func (s *podCDPSession) evaluateJSLocked(ctx context.Context, conn *cdpConn, pod model.Pod, expr string) (evalResult string, evalError string, fatalErr error) {
+	timeout := s.mgr.evalTimeout()
+	evalCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	timeoutMS := int(timeout / time.Millisecond)
+	if timeoutMS < 1 {
+		timeoutMS = 1
+	}
+
+	var resp struct {
+		Result           cdpRemoteObject      `json:"result"`
+		ExceptionDetails *cdpExceptionDetails `json:"exceptionDetails,omitempty"`
+	}
+	err := conn.call(evalCtx, "Runtime.evaluate", map[string]any{
+		"expression":    expr,
+		"awaitPromise":  true,
+		"returnByValue": true,
+		"timeout":       timeoutMS,
+	}, &resp)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		if errors.Is(err, errCDPClosed) || s.ctx.Err() != nil {
+			if s.mgr.s.isPodLocked(pod) {
+				return "", "", model.ErrPodLocked
+			}
+			return "", "", errCDPClosed
+		}
+		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "execution was terminated") {
+			return "", truncateRunes(fmt.Sprintf("eval_js timed out after %s", timeout), cdpMaxEvalErrorRunes), nil
+		}
+		return "", truncateRunes(cleanSingleLine(err.Error()), cdpMaxEvalErrorRunes), nil
+	}
+	if resp.ExceptionDetails != nil {
+		return "", truncateRunes(formatCDPExceptionDetails(*resp.ExceptionDetails), cdpMaxEvalErrorRunes), nil
+	}
+	return formatCDPEvalResult(resp.Result), "", nil
 }
 
 type screenshotCaptureOpts struct {
@@ -1906,8 +2455,8 @@ func clampWaitMs(ms int) int {
 	if ms < 0 {
 		return 0
 	}
-	if ms > 10000 {
-		return 10000
+	if ms > cdpMaxWaitMS {
+		return cdpMaxWaitMS
 	}
 	return ms
 }
@@ -1997,18 +2546,24 @@ func (s *podCDPSession) captureScreenshot(ctx context.Context, opts screenshotCa
 		nextVP.DPR = clampViewportDPR(nextVP.DPR)
 		vpChanged = nextVP != curVP
 	} else {
+		switchedToFixed := false
 		if opts.Width > 0 {
 			nextVP.Width = clampViewportDim(opts.Width, curVP.Width)
 			nextVP.Mode = "fixed"
+			switchedToFixed = true
 			vpChanged = true
 		}
 		if opts.Height > 0 {
 			nextVP.Height = clampViewportDim(opts.Height, curVP.Height)
 			nextVP.Mode = "fixed"
+			switchedToFixed = true
 			vpChanged = true
 		}
 		if opts.DPR > 0 {
 			nextVP.DPR = clampViewportDPR(opts.DPR)
+			vpChanged = true
+		} else if switchedToFixed && curVP.DPR != 1 {
+			nextVP.DPR = 1
 			vpChanged = true
 		}
 	}
@@ -2018,7 +2573,7 @@ func (s *podCDPSession) captureScreenshot(ctx context.Context, opts screenshotCa
 		}
 		s.mu.Lock()
 		s.viewport = nextVP
-		casting := s.screencasting && len(s.viewers) > 0
+		casting := !s.closed && s.cdp == conn && s.screencasting && len(s.viewers) > 0
 		s.mu.Unlock()
 		if casting {
 			_ = startCDPScreencast(ctx, conn, nextVP)
@@ -2030,11 +2585,20 @@ func (s *podCDPSession) captureScreenshot(ctx context.Context, opts screenshotCa
 		if err != nil {
 			return screenshotCaptureResult{}, err
 		}
+		s.mu.Lock()
+		s.consoleErrors = nil
+		s.pendingNavURL = fullURL
+		s.mu.Unlock()
 		var navRes struct {
 			FrameID   string `json:"frameId"`
 			ErrorText string `json:"errorText"`
 		}
 		if err := conn.call(ctx, "Page.navigate", map[string]any{"url": fullURL}, &navRes); err != nil {
+			s.mu.Lock()
+			if s.pendingNavURL == fullURL {
+				s.pendingNavURL = ""
+			}
+			s.mu.Unlock()
 			return screenshotCaptureResult{}, err
 		}
 		if navRes.FrameID != "" {
@@ -2045,6 +2609,11 @@ func (s *podCDPSession) captureScreenshot(ctx context.Context, opts screenshotCa
 			s.mu.Unlock()
 		}
 		if navRes.ErrorText != "" {
+			s.mu.Lock()
+			if s.pendingNavURL == fullURL {
+				s.pendingNavURL = ""
+			}
+			s.mu.Unlock()
 			return screenshotCaptureResult{}, fmt.Errorf("navigation failed: %s", navRes.ErrorText)
 		}
 		s.mu.Lock()
@@ -2071,13 +2640,17 @@ func (s *podCDPSession) captureScreenshot(ctx context.Context, opts screenshotCa
 		}
 	}
 
+	return s.captureCurrentPagePNG(ctx, conn, pod, targetPort, nextVP, opts.FullPage, opts.OutputPath)
+}
+
+func (s *podCDPSession) captureCurrentPagePNG(ctx context.Context, conn *cdpConn, pod model.Pod, targetPort int, nextVP cdpViewportState, fullPage bool, outputPath string) (screenshotCaptureResult, error) {
 	var capRes struct {
 		Data string `json:"data"`
 	}
 	if err := conn.call(ctx, "Page.captureScreenshot", map[string]any{
 		"format":                "png",
 		"fromSurface":           true,
-		"captureBeyondViewport": opts.FullPage,
+		"captureBeyondViewport": fullPage,
 	}, &capRes); err != nil {
 		return screenshotCaptureResult{}, err
 	}
@@ -2095,7 +2668,7 @@ func (s *podCDPSession) captureScreenshot(ctx context.Context, opts screenshotCa
 		imgH = nextVP.Height
 	}
 
-	outPath := opts.OutputPath
+	outPath := outputPath
 	if outPath == "" {
 		outPath = defaultScreenshotOutputPath(targetPort, imgW, imgH, s.mgr.now())
 	}
@@ -2153,6 +2726,8 @@ func (m *previewCDPManager) closePod(podID, statusReason string) {
 	cdp := sess.cdp
 	sess.cdp = nil
 	sess.screencasting = false
+	sess.consoleErrors = nil
+	sess.pendingNavURL = ""
 	finalMsg := cdpStatusMsg{
 		Type:     "status",
 		Status:   statusReason,
@@ -2399,8 +2974,49 @@ func (s *Server) handlePodPreviewCDPWS(w http.ResponseWriter, r *http.Request) {
 		viewer.closeWithStatus(nil)
 	}()
 
+	q := r.URL.Query()
+	var vpInitErr error
+	if q.Get("dpr") != "" || q.Get("width") != "" || q.Get("height") != "" || q.Get("mode") != "" || q.Get("mobile") != "" {
+		var qVP cdpViewportState
+		var qMobPtr *bool
+		hasQueryVP := false
+		if qm := strings.TrimSpace(q.Get("mode")); qm == "fixed" || qm == "responsive" {
+			qVP.Mode = qm
+			hasQueryVP = true
+		}
+		if qwStr := strings.TrimSpace(q.Get("width")); qwStr != "" {
+			if qw, qerr := strconv.Atoi(qwStr); qerr == nil && qw > 0 {
+				qVP.Width = qw
+				hasQueryVP = true
+			}
+		}
+		if qhStr := strings.TrimSpace(q.Get("height")); qhStr != "" {
+			if qh, qerr := strconv.Atoi(qhStr); qerr == nil && qh > 0 {
+				qVP.Height = qh
+				hasQueryVP = true
+			}
+		}
+		if qdStr := strings.TrimSpace(q.Get("dpr")); qdStr != "" {
+			if qd, qerr := strconv.ParseFloat(qdStr, 64); qerr == nil && !math.IsNaN(qd) && !math.IsInf(qd, 0) && qd > 0 {
+				qVP.DPR = clampViewportDPR(qd)
+				hasQueryVP = true
+			}
+		}
+		if qmob := strings.TrimSpace(q.Get("mobile")); qmob != "" {
+			mobVal := qmob == "1" || strings.EqualFold(qmob, "true")
+			qMobPtr = &mobVal
+			hasQueryVP = true
+		}
+		if hasQueryVP {
+			vpInitErr = sess.setViewport(r.Context(), qVP, qMobPtr)
+		}
+	}
+
 	initStatus, hasConn := sess.addViewer(viewer)
 	viewer.enqueueControl(initStatus)
+	if vpInitErr != nil {
+		s.sendCDPViewerError(pod, viewer, sess, vpInitErr)
+	}
 	if hasConn {
 		sess.opMu.Lock()
 		sess.mu.Lock()
@@ -2413,9 +3029,9 @@ func (s *Server) handlePodPreviewCDPWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Optional initial ?port=&path= query convenience.
-	if qPortStr := strings.TrimSpace(r.URL.Query().Get("port")); qPortStr != "" {
+	if qPortStr := strings.TrimSpace(q.Get("port")); qPortStr != "" {
 		if qPort, perr := strconv.Atoi(qPortStr); perr == nil {
-			if nerr := sess.navigate(r.Context(), qPort, r.URL.Query().Get("path"), false); nerr != nil {
+			if nerr := sess.navigate(r.Context(), qPort, q.Get("path"), false); nerr != nil {
 				s.sendCDPViewerError(pod, viewer, sess, nerr)
 			}
 		} else {
@@ -2515,7 +3131,7 @@ type cdpClientMsg struct {
 	Width                 int     `json:"width"`
 	Height                int     `json:"height"`
 	DPR                   float64 `json:"dpr"`
-	Mobile                bool    `json:"mobile"`
+	Mobile                *bool   `json:"mobile"`
 	Event                 string  `json:"event"`
 	X                     float64 `json:"x"`
 	Y                     float64 `json:"y"`
@@ -2590,9 +3206,8 @@ func (s *Server) handleCDPClientMessage(ctx context.Context, pod model.Pod, sess
 			Width:  msg.Width,
 			Height: msg.Height,
 			DPR:    msg.DPR,
-			Mobile: msg.Mobile,
 		}
-		if err := sess.setViewport(ctx, vp); err != nil {
+		if err := sess.setViewport(ctx, vp, msg.Mobile); err != nil {
 			s.sendCDPViewerError(pod, viewer, sess, err)
 		}
 
@@ -2819,7 +3434,9 @@ func (s *Server) handlePodPreviewScreenshot(w http.ResponseWriter, r *http.Reque
 }
 
 // DrivePodPreview implements model.PreviewController so the show_preview bot
-// tool shares the exact per-Pod live CDP session with the owner's browser UI.
+// tool shares the exact per-Pod live CDP session with the owner's browser UI,
+// returning recent JS/page console errors, optional eval_js output, and
+// optional exact-state PNG screenshots.
 func (s *Server) DrivePodPreview(ctx context.Context, pod model.Pod, req model.PreviewDriveRequest) (model.PreviewDriveResult, error) {
 	if s.isPodLocked(pod) {
 		s.ClosePodPreviewTunnels(pod.ID)
@@ -2828,6 +3445,9 @@ func (s *Server) DrivePodPreview(ctx context.Context, pod model.Pod, req model.P
 	}
 	if !s.previewCDPEnabled() {
 		return model.PreviewDriveResult{}, errors.New("live CDP preview is not available on this server")
+	}
+	if len(req.EvalJS) > cdpMaxEvalJSBytes {
+		return model.PreviewDriveResult{}, fmt.Errorf("eval_js exceeds maximum length of %d bytes", cdpMaxEvalJSBytes)
 	}
 	if req.Port > 0 && s.isPodInternalCDPPort(pod, req.Port) {
 		return model.PreviewDriveResult{}, errors.New("port cannot target the internal CDP debugging endpoint")
@@ -2841,16 +3461,76 @@ func (s *Server) DrivePodPreview(ctx context.Context, pod model.Pod, req model.P
 	}
 
 	sess := s.previewCDP.getOrCreateSession(pod, pod.OwnerUserID, "")
+	return sess.drive(ctx, req)
+}
+
+func (s *podCDPSession) drive(ctx context.Context, req model.PreviewDriveRequest) (model.PreviewDriveResult, error) {
+	if !s.beginOp() {
+		return model.PreviewDriveResult{}, errCDPClosed
+	}
+	defer s.endOp()
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.mu.Lock()
+	curConn := s.cdp
+	curPort := s.port
+	curPath := s.path
+	curVP := s.viewport
+	pod := s.pod
+	s.mu.Unlock()
+
+	if s.mgr.s.isPodLocked(pod) {
+		return model.PreviewDriveResult{}, model.ErrPodLocked
+	}
+
+	hasLivePage := curConn != nil && curPort > 0
+	needNavigate := false
+	targetPort := curPort
+	targetPath := curPath
+
+	if !hasLivePage {
+		if req.Port <= 0 {
+			return model.PreviewDriveResult{}, errors.New("port is required when no live CDP preview session is active")
+		}
+		targetPort = req.Port
+		targetPath = req.Path
+		if targetPath == "" {
+			targetPath = "/"
+		}
+		if _, _, err := buildLoopbackPreviewURL(targetPort, targetPath, 0); err != nil {
+			return model.PreviewDriveResult{}, err
+		}
+		needNavigate = true
+	} else {
+		if req.Port > 0 && req.Port != curPort {
+			targetPort = req.Port
+			targetPath = req.Path
+			if targetPath == "" {
+				targetPath = "/"
+			}
+			needNavigate = true
+		} else if req.Path != "" && req.Path != curPath {
+			targetPath = req.Path
+			needNavigate = true
+		}
+		if needNavigate {
+			if _, _, err := buildLoopbackPreviewURL(targetPort, targetPath, 0); err != nil {
+				return model.PreviewDriveResult{}, err
+			}
+		}
+	}
 
 	var vpOverride *cdpViewportState
 	if req.ViewportMode != "" || req.Width > 0 || req.Height > 0 {
-		sess.mu.Lock()
-		vp := sess.viewport
-		sess.mu.Unlock()
-
+		vp := curVP
 		wasFixed := vp.Mode == "fixed"
-		if req.ViewportMode == "fixed" || (req.Width > 0 && req.Height > 0) {
+		if req.ViewportMode != "responsive" && (req.ViewportMode == "fixed" || req.Width > 0 || req.Height > 0) {
 			vp.Mode = "fixed"
+			if req.DPR <= 0 {
+				vp.DPR = 1
+			}
 		} else if req.ViewportMode == "responsive" {
 			vp.Mode = "responsive"
 			if wasFixed && req.Width <= 0 && req.Height <= 0 {
@@ -2874,90 +3554,138 @@ func (s *Server) DrivePodPreview(ctx context.Context, pod model.Pod, req model.P
 		vpOverride = &vp
 	}
 
-	if req.CaptureScreenshot {
-		res, err := sess.captureScreenshot(ctx, screenshotCaptureOpts{
-			Port:       req.Port,
-			Path:       req.Path,
-			Viewport:   vpOverride,
-			FullPage:   req.FullPage,
-			WaitMs:     req.WaitMs,
-			OutputPath: req.ScreenshotPath,
-			Wake:       true, // bot turn runs inside an active Pod
-		})
+	conn, cdpPort, err := s.ensureConnectedLocked(ctx, true)
+	if err != nil {
+		return model.PreviewDriveResult{}, err
+	}
+
+	nextVP := curVP
+	vpChanged := false
+	if vpOverride != nil {
+		nextVP = *vpOverride
+		nextVP.Width = clampViewportDim(nextVP.Width, cdpDefaultViewportWidth)
+		nextVP.Height = clampViewportDim(nextVP.Height, cdpDefaultViewportHeight)
+		nextVP.DPR = clampViewportDPR(nextVP.DPR)
+		vpChanged = nextVP != curVP
+	}
+	if vpChanged {
+		if err := applyCDPViewport(ctx, conn, nextVP); err != nil {
+			return model.PreviewDriveResult{}, err
+		}
+		s.mu.Lock()
+		s.viewport = nextVP
+		casting := !s.closed && s.cdp == conn && s.screencasting && len(s.viewers) > 0
+		s.mu.Unlock()
+		if casting {
+			_ = startCDPScreencast(ctx, conn, nextVP)
+		}
+	}
+
+	if needNavigate {
+		cleanPath, fullURL, err := buildLoopbackPreviewURL(targetPort, targetPath, cdpPort)
 		if err != nil {
 			return model.PreviewDriveResult{}, err
 		}
-		sess.mu.Lock()
-		out := model.PreviewDriveResult{
-			Port:             sess.port,
-			Path:             sess.path,
-			URL:              sess.currentURL,
-			ViewportMode:     sess.viewport.Mode,
-			Width:            sess.viewport.Width,
-			Height:           sess.viewport.Height,
-			ScreenshotPath:   res.Path,
-			ScreenshotWidth:  res.Width,
-			ScreenshotHeight: res.Height,
-			ScreenshotBytes:  res.Bytes,
-		}
-		sess.mu.Unlock()
-		return out, nil
-	}
+		s.mu.Lock()
+		s.consoleErrors = nil
+		s.pendingNavURL = fullURL
+		s.mu.Unlock()
 
-	// Non-screenshot drive: apply viewport (if requested) and navigate (if needed).
-	if vpOverride != nil {
-		if err := sess.setViewport(ctx, *vpOverride); err != nil {
+		var navRes struct {
+			FrameID   string `json:"frameId"`
+			ErrorText string `json:"errorText"`
+		}
+		if err := conn.call(ctx, "Page.navigate", map[string]any{"url": fullURL}, &navRes); err != nil {
+			s.mu.Lock()
+			if s.pendingNavURL == fullURL {
+				s.pendingNavURL = ""
+			}
+			s.mu.Unlock()
 			return model.PreviewDriveResult{}, err
 		}
-	}
-
-	sess.mu.Lock()
-	curConn := sess.cdp
-	curPort := sess.port
-	curPath := sess.path
-	sess.mu.Unlock()
-
-	targetPort := req.Port
-	targetPath := req.Path
-	if targetPort == 0 {
-		if curConn == nil || curPort == 0 {
-			return model.PreviewDriveResult{}, errors.New("port is required when no live CDP preview session is active")
+		if navRes.FrameID != "" {
+			s.mu.Lock()
+			if s.mainFrameID == "" {
+				s.mainFrameID = navRes.FrameID
+			}
+			s.mu.Unlock()
 		}
-		targetPort = curPort
-		if targetPath == "" {
-			targetPath = curPath
+		if navRes.ErrorText != "" {
+			s.mu.Lock()
+			if s.pendingNavURL == fullURL {
+				s.pendingNavURL = ""
+			}
+			s.mu.Unlock()
+			return model.PreviewDriveResult{}, fmt.Errorf("navigation failed: %s", navRes.ErrorText)
 		}
-	}
-	if targetPath == "" {
-		targetPath = "/"
+		s.mu.Lock()
+		s.port = targetPort
+		s.path = cleanPath
+		s.currentURL = fullURL
+		s.mu.Unlock()
+		s.ensureScreencastLocked(ctx, conn)
+		s.broadcastStatus("live", "")
+	} else if vpChanged {
+		s.broadcastStatus("live", "")
 	}
 
-	needNav := curConn == nil || targetPort != curPort || targetPath != curPath
-	if needNav {
-		if err := sess.navigate(ctx, targetPort, targetPath, true); err != nil {
-			return model.PreviewDriveResult{}, err
-		}
-	}
-
-	if waitMs := clampWaitMs(req.WaitMs); waitMs > 0 {
-		timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+	if waitMS := clampWaitMs(req.WaitMS); waitMS > 0 {
+		timer := time.NewTimer(time.Duration(waitMS) * time.Millisecond)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
 			return model.PreviewDriveResult{}, ctx.Err()
+		case <-s.ctx.Done():
+			timer.Stop()
+			if s.mgr.s.isPodLocked(pod) {
+				return model.PreviewDriveResult{}, model.ErrPodLocked
+			}
+			return model.PreviewDriveResult{}, errCDPClosed
 		}
 	}
 
-	sess.mu.Lock()
-	out := model.PreviewDriveResult{
-		Port:         sess.port,
-		Path:         sess.path,
-		URL:          sess.currentURL,
-		ViewportMode: sess.viewport.Mode,
-		Width:        sess.viewport.Width,
-		Height:       sess.viewport.Height,
+	var evalResult, evalError string
+	if strings.TrimSpace(req.EvalJS) != "" {
+		evalResult, evalError, err = s.evaluateJSLocked(ctx, conn, pod, req.EvalJS)
+		if err != nil {
+			return model.PreviewDriveResult{}, err
+		}
 	}
-	sess.mu.Unlock()
+
+	var shotRes screenshotCaptureResult
+	if req.CaptureScreenshot {
+		shotRes, err = s.captureCurrentPagePNG(ctx, conn, pod, targetPort, nextVP, req.FullPage, req.ScreenshotPath)
+		if err != nil {
+			return model.PreviewDriveResult{}, err
+		}
+	}
+
+	if s.mgr.s.isPodLocked(pod) {
+		return model.PreviewDriveResult{}, model.ErrPodLocked
+	}
+
+	s.mu.Lock()
+	var consoleErrs []string
+	if len(s.consoleErrors) > 0 {
+		consoleErrs = make([]string, len(s.consoleErrors))
+		copy(consoleErrs, s.consoleErrors)
+	}
+	out := model.PreviewDriveResult{
+		Port:             s.port,
+		Path:             s.path,
+		URL:              s.currentURL,
+		ViewportMode:     s.viewport.Mode,
+		Width:            s.viewport.Width,
+		Height:           s.viewport.Height,
+		ScreenshotPath:   shotRes.Path,
+		ScreenshotWidth:  shotRes.Width,
+		ScreenshotHeight: shotRes.Height,
+		ScreenshotBytes:  shotRes.Bytes,
+		ConsoleErrors:    consoleErrs,
+		EvalResult:       evalResult,
+		EvalError:        evalError,
+	}
+	s.mu.Unlock()
 	return out, nil
 }

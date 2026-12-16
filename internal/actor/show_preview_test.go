@@ -17,13 +17,15 @@ type fakePreviewController struct {
 	calls []model.PreviewDriveRequest
 	err   error
 
-	livePort    int
-	livePath    string
-	liveVPMode  string
-	liveW       int
-	liveH       int
-	reservedCDP int
-	hub         model.EventBroadcaster
+	livePort      int
+	livePath      string
+	liveVPMode    string
+	liveW         int
+	liveH         int
+	reservedCDP   int
+	consoleErrors []string
+	evalFunc      func(expr string) (evalResult string, evalError string)
+	hub           model.EventBroadcaster
 }
 
 func newFakePreviewController(hub model.EventBroadcaster) *fakePreviewController {
@@ -87,6 +89,12 @@ func (f *fakePreviewController) DrivePodPreview(_ context.Context, pod model.Pod
 		ViewportMode: f.liveVPMode,
 		Width:        f.liveW,
 		Height:       f.liveH,
+	}
+	if len(f.consoleErrors) > 0 {
+		res.ConsoleErrors = append([]string(nil), f.consoleErrors...)
+	}
+	if strings.TrimSpace(req.EvalJS) != "" && f.evalFunc != nil {
+		res.EvalResult, res.EvalError = f.evalFunc(req.EvalJS)
 	}
 	if req.CaptureScreenshot {
 		outPath := req.ScreenshotPath
@@ -257,13 +265,13 @@ func TestShowPreviewNavigationPresetsBookmarksAndScreenshots(t *testing.T) {
 		"zoom":          "75%",
 		"bookmark_name": "Main App Renamed",
 		"screenshot":    true,
-		"wait_ms":       25000, // clamped to 10000
+		"wait_ms":       25000, // clamped to 5000
 	})
 	if err != nil {
 		t.Fatalf("show_preview custom fixed + screenshot: %v", err)
 	}
 	lastReq, _ := pc.lastCall()
-	if lastReq.Width != 1024 || lastReq.Height != 640 || !lastReq.CaptureScreenshot || lastReq.WaitMs != 10000 {
+	if lastReq.Width != 1024 || lastReq.Height != 640 || !lastReq.CaptureScreenshot || lastReq.WaitMS != 5000 {
 		t.Fatalf("unexpected drive request: %+v", lastReq)
 	}
 	evts = drainEvents(t, ch)

@@ -187,35 +187,40 @@ type LogStore interface {
 }
 
 // PreviewDriveRequest configures a bot-driven Pod preview navigation, viewport
-// override, and optional zoom-independent exact-state screenshot capture.
+// override, optional JS evaluation, and optional zoom-independent exact-state
+// screenshot capture.
 type PreviewDriveRequest struct {
-	Port              int     // 0 = reuse active live CDP session port if open
-	Path              string  // "" = "/" (or reuse active live session path when Port == 0)
-	Mode              string  // "cdp" (default) | "iframe"
-	ViewportMode      string  // "" (keep/responsive) | "responsive" | "fixed"
-	Width             int     // 0 = keep current / default 1280
-	Height            int     // 0 = keep current / default 800
-	DPR               float64 // default 1
-	Mobile            bool
-	CaptureScreenshot bool
-	ScreenshotPath    string // optional custom /workspace/...png destination
-	FullPage          bool
-	WaitMs            int // clamped 0..10000
+	Port              int     `json:"port,omitempty"`               // 0 = reuse active live CDP session port if open
+	Path              string  `json:"path,omitempty"`               // "" = "/" (or reuse active live session path when Port == 0)
+	Mode              string  `json:"mode,omitempty"`               // "cdp" (default) | "iframe"
+	ViewportMode      string  `json:"viewport_mode,omitempty"`      // "" (keep/responsive) | "responsive" | "fixed"
+	Width             int     `json:"width,omitempty"`              // 0 = keep current / default 1280
+	Height            int     `json:"height,omitempty"`             // 0 = keep current / default 800
+	DPR               float64 `json:"dpr,omitempty"`                // default 1
+	Mobile            bool    `json:"mobile,omitempty"`             // mobile touch/viewport emulation
+	CaptureScreenshot bool    `json:"capture_screenshot,omitempty"` // capture zoom-independent PNG screenshot
+	ScreenshotPath    string  `json:"screenshot_path,omitempty"`    // optional custom /workspace/...png destination
+	FullPage          bool    `json:"full_page,omitempty"`          // capture full scrollable page height
+	WaitMS            int     `json:"wait_ms,omitempty"`            // optional post-navigation settle wait (clamped 0..5000 ms)
+	EvalJS            string  `json:"eval_js,omitempty"`            // optional JS expression evaluated via Runtime.evaluate
 }
 
-// PreviewDriveResult reports the resulting live preview state and any saved
-// screenshot metadata.
+// PreviewDriveResult reports the resulting live preview state, recent JS/page
+// errors, optional eval_js output, and any saved screenshot metadata.
 type PreviewDriveResult struct {
-	Port             int
-	Path             string
-	URL              string
-	ViewportMode     string
-	Width            int
-	Height           int
-	ScreenshotPath   string
-	ScreenshotWidth  int
-	ScreenshotHeight int
-	ScreenshotBytes  int64
+	Port             int      `json:"port,omitempty"`
+	Path             string   `json:"path,omitempty"`
+	URL              string   `json:"url,omitempty"`
+	ViewportMode     string   `json:"viewport_mode,omitempty"`
+	Width            int      `json:"width,omitempty"`
+	Height           int      `json:"height,omitempty"`
+	ScreenshotPath   string   `json:"screenshot_path,omitempty"`
+	ScreenshotWidth  int      `json:"screenshot_width,omitempty"`
+	ScreenshotHeight int      `json:"screenshot_height,omitempty"`
+	ScreenshotBytes  int64    `json:"screenshot_bytes,omitempty"`
+	ConsoleErrors    []string `json:"console_errors,omitempty"`
+	EvalResult       string   `json:"eval_result,omitempty"`
+	EvalError        string   `json:"eval_error,omitempty"`
 }
 
 // PreviewController drives a Pod's shared live CDP preview session on behalf

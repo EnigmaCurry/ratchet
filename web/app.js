@@ -26064,8 +26064,12 @@ const podPreview = {
   cdpViewportTimer: null,
   cdpLastSentViewportKey: "",
   cdpAwaitViewportAck: false,
-  cdpViewportW: POD_PREVIEW_DEFAULT_FIXED_W,
-  cdpViewportH: POD_PREVIEW_DEFAULT_FIXED_H,
+  cdpViewportW: 0,
+  cdpViewportH: 0,
+  cdpViewportDpr: 1,
+  cdpFrameCssW: 0,
+  cdpFrameCssH: 0,
+  lastLocalDpr: 0,
   cdpRemotePort: 0,
   cdpRemotePath: "/",
   cdpStoppedByServer: false,
@@ -26123,6 +26127,18 @@ function clampPodPreviewDim(raw, fallback = POD_PREVIEW_DEFAULT_FIXED_W) {
   const n = Math.round(Number(raw));
   if (!Number.isFinite(n) || n <= 0) return fallback;
   return Math.min(POD_PREVIEW_DIM_MAX, Math.max(POD_PREVIEW_DIM_MIN, n));
+}
+
+function podPreviewClientDpr() {
+  const raw =
+    typeof window !== "undefined" && window && Number(window.devicePixelRatio) > 0
+      ? Number(window.devicePixelRatio)
+      : typeof devicePixelRatio !== "undefined" && Number(devicePixelRatio) > 0
+        ? Number(devicePixelRatio)
+        : 1;
+  if (!Number.isFinite(raw) || raw <= 0) return 1;
+  const clamped = Math.min(2, Math.max(1, raw));
+  return Math.round(clamped * 100) / 100;
 }
 
 function inferPodPreviewPreset(viewportMode, width, height) {
@@ -26268,6 +26284,8 @@ function clearPodPreviewCanvas() {
   podPreview.cdpPaintedFrameSeq = podPreview.cdpFrameSeq;
   podPreview.cdpFrameDecoding = false;
   podPreview.cdpPendingFrame = null;
+  podPreview.cdpFrameCssW = 0;
+  podPreview.cdpFrameCssH = 0;
   const canvas = podPreviewCanvas();
   if (!canvas) return;
   const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
@@ -26310,11 +26328,13 @@ function currentPodPreviewLogicalViewport() {
   if (podPreview.viewportMode === "fixed") {
     const width = clampPodPreviewDim(podPreview.width, POD_PREVIEW_DEFAULT_FIXED_W);
     const height = clampPodPreviewDim(podPreview.height, POD_PREVIEW_DEFAULT_FIXED_H);
+    const presetSpec = POD_PREVIEW_DEVICE_PRESETS[podPreview.preset];
+    const dpr = presetSpec && Number(presetSpec.dpr) > 0 ? Number(presetSpec.dpr) : 1;
     return {
       mode: "fixed",
       width,
       height,
-      dpr: 1,
+      dpr,
       mobile: isPodPreviewMobileDevice(podPreview.preset),
     };
   }
@@ -26325,7 +26345,7 @@ function currentPodPreviewLogicalViewport() {
     mode: "responsive",
     width: clampPodPreviewDim(rawW, POD_PREVIEW_DEFAULT_FIXED_W),
     height: clampPodPreviewDim(rawH, POD_PREVIEW_DEFAULT_FIXED_H),
-    dpr: 1,
+    dpr: podPreviewClientDpr(),
     mobile: false,
   };
 }
@@ -26339,6 +26359,7 @@ function sendPodPreviewCdpViewport(opts = {}) {
   podPreview.cdpAwaitViewportAck = true;
   podPreview.cdpViewportW = vp.width;
   podPreview.cdpViewportH = vp.height;
+  podPreview.cdpViewportDpr = vp.dpr;
   return sendPodPreviewCdpMsg({
     type: "viewport",
     mode: vp.mode,
@@ -26364,7 +26385,7 @@ function schedulePodPreviewResponsiveViewportSync() {
   }, POD_PREVIEW_VIEWPORT_DEBOUNCE_MS);
 }
 
-function applyPodPreviewStageLayout() {
+function applyPodPreviewStageLayout(opts = {}) {
   const host = podPreviewHost();
   if (!host) return;
   const bodyEl = host.querySelector(".pod-preview-body");
@@ -26393,6 +26414,10 @@ function applyPodPreviewStageLayout() {
     measuredW > 0 &&
     measuredH > 0 &&
     (measuredW !== prevStageW || measuredH !== prevStageH);
+  const curDpr = podPreviewClientDpr();
+  const prevLocalDpr = podPreview.lastLocalDpr;
+  podPreview.lastLocalDpr = curDpr;
+  const localDprChanged = prevLocalDpr > 0 && curDpr !== prevLocalDpr;
 
   if (podPreview.viewportMode === "fixed") {
     const w = clampPodPreviewDim(podPreview.width, POD_PREVIEW_DEFAULT_FIXED_W);
@@ -26433,7 +26458,12 @@ function applyPodPreviewStageLayout() {
       surface.style.transform = "";
       surface.style.transformOrigin = "";
     }
-    if (stageSizeChanged && podPreview.mode === "cdp" && isPodPreviewCdpWsOpen()) {
+    if (
+      !opts.skipCdpSend &&
+      (stageSizeChanged || localDprChanged || curDpr !== podPreview.cdpViewportDpr) &&
+      podPreview.mode === "cdp" &&
+      isPodPreviewCdpWsOpen()
+    ) {
       schedulePodPreviewResponsiveViewportSync();
     }
   }
@@ -26624,7 +26654,7 @@ function applyPodPreviewViewportSpec(spec = {}, opts = {}) {
     podPreview.preset !== prevPreset;
 
   if (!opts.skipPersist) persistPodPreviewViewportPrefs();
-  applyPodPreviewStageLayout();
+  applyPodPreviewStageLayout({ skipCdpSend: Boolean(opts.skipCdpSend) });
   syncPodPreviewToolbar();
   if (changedViewport && !opts.skipCdpSend) {
     sendPodPreviewCdpViewport();
@@ -26838,15 +26868,23 @@ function isBrowserReservedShortcut(e) {
   return false;
 }
 
-function activePodPreviewCdpCoordDims(canvas, rect) {
+function activePodPreviewCdpCoordDims(_canvas, rect) {
   if (podPreview.viewportMode === "fixed") {
     return {
       width: clampPodPreviewDim(podPreview.width, POD_PREVIEW_DEFAULT_FIXED_W),
       height: clampPodPreviewDim(podPreview.height, POD_PREVIEW_DEFAULT_FIXED_H),
     };
   }
-  const cw = (canvas && canvas.width > 1 && canvas.width) || podPreview.cdpViewportW || Math.round((rect && rect.width) || 0) || POD_PREVIEW_DEFAULT_FIXED_W;
-  const ch = (canvas && canvas.height > 1 && canvas.height) || podPreview.cdpViewportH || Math.round((rect && rect.height) || 0) || POD_PREVIEW_DEFAULT_FIXED_H;
+  const cw =
+    (podPreview.cdpFrameCssW > 1 && podPreview.cdpFrameCssW) ||
+    (podPreview.cdpViewportW > 1 && podPreview.cdpViewportW) ||
+    Math.round((rect && rect.width) || 0) ||
+    POD_PREVIEW_DEFAULT_FIXED_W;
+  const ch =
+    (podPreview.cdpFrameCssH > 1 && podPreview.cdpFrameCssH) ||
+    (podPreview.cdpViewportH > 1 && podPreview.cdpViewportH) ||
+    Math.round((rect && rect.height) || 0) ||
+    POD_PREVIEW_DEFAULT_FIXED_H;
   return { width: cw, height: ch };
 }
 
@@ -26994,6 +27032,19 @@ function observePodPreviewStage(host) {
     podPreview.stageResizeObserver.disconnect();
     podPreview.stageResizeObserver = null;
   }
+  if (
+    typeof window !== "undefined" &&
+    window &&
+    typeof window.addEventListener === "function" &&
+    !podPreview._windowResizeBound
+  ) {
+    podPreview._windowResizeBound = true;
+    window.addEventListener("resize", () => {
+      if (podPreview.mode === "cdp" && podPreview.viewportMode === "responsive" && isPodPreviewCdpWsOpen()) {
+        applyPodPreviewStageLayout();
+      }
+    });
+  }
   if (typeof ResizeObserver !== "function" || !host || typeof host.querySelector !== "function") return;
   const stage = host.querySelector(".pod-preview-stage");
   if (!stage) return;
@@ -27002,6 +27053,9 @@ function observePodPreviewStage(host) {
     const h = stage.clientHeight || 0;
     if (w <= 0 || h <= 0) return;
     const sizeChanged = w !== podPreview.stageWidth || h !== podPreview.stageHeight;
+    const curDpr = podPreviewClientDpr();
+    const localDprChanged = podPreview.lastLocalDpr > 0 && curDpr !== podPreview.lastLocalDpr;
+    podPreview.lastLocalDpr = curDpr;
     podPreview.stageWidth = w;
     podPreview.stageHeight = h;
     if (podPreview.viewportMode === "fixed") {
@@ -27011,7 +27065,13 @@ function observePodPreviewStage(host) {
     } else if (podPreview.mode === "cdp") {
       const clampedW = clampPodPreviewDim(w, POD_PREVIEW_DEFAULT_FIXED_W);
       const clampedH = clampPodPreviewDim(h, POD_PREVIEW_DEFAULT_FIXED_H);
-      if (sizeChanged || clampedW !== podPreview.cdpViewportW || clampedH !== podPreview.cdpViewportH) {
+      if (
+        sizeChanged ||
+        localDprChanged ||
+        curDpr !== podPreview.cdpViewportDpr ||
+        clampedW !== podPreview.cdpViewportW ||
+        clampedH !== podPreview.cdpViewportH
+      ) {
         schedulePodPreviewResponsiveViewportSync();
       }
     }
@@ -27059,6 +27119,11 @@ function ensurePodPreviewDOM(host, pod) {
     bookmarks: null,
     bookmarksOpen: false,
     bookmarksError: "",
+    cdpViewportW: 0,
+    cdpViewportH: 0,
+    cdpViewportDpr: 1,
+    cdpFrameCssW: 0,
+    cdpFrameCssH: 0,
     cdpRemotePort: 0,
     cdpRemotePath: "/",
     cdpStoppedByServer: false,
@@ -27323,6 +27388,9 @@ function teardownPodPreviewForLock(podId) {
   clearPodPreviewCanvas();
   podPreview.origin = "";
   podPreview.lastAuthRetry = 0;
+  podPreview.cdpViewportW = 0;
+  podPreview.cdpViewportH = 0;
+  podPreview.cdpViewportDpr = 1;
   podPreview.cdpRemotePort = 0;
   podPreview.cdpRemotePath = "/";
   podPreview.bookmarks = null;
@@ -27437,13 +27505,27 @@ function notifyPodPreviewScreenshotSaved(podId, savedPath, width, height) {
 function drawPodPreviewFrameSource(source, frameW, frameH) {
   const canvas = podPreviewCanvas();
   if (!canvas) return;
-  const w = Number(frameW) > 0 ? Math.round(Number(frameW)) : Number(source && (source.naturalWidth || source.width)) || 1;
-  const h = Number(frameH) > 0 ? Math.round(Number(frameH)) : Number(source && (source.naturalHeight || source.height)) || 1;
-  if (canvas.width !== w) canvas.width = w;
-  if (canvas.height !== h) canvas.height = h;
+  const srcW = Math.round(Number(source && (source.naturalWidth || source.videoWidth || source.width)) || 0);
+  const srcH = Math.round(Number(source && (source.naturalHeight || source.videoHeight || source.height)) || 0);
+  const fallbackW =
+    podPreview.viewportMode === "fixed"
+      ? clampPodPreviewDim(podPreview.width, POD_PREVIEW_DEFAULT_FIXED_W)
+      : podPreview.cdpViewportW || srcW || 1;
+  const fallbackH =
+    podPreview.viewportMode === "fixed"
+      ? clampPodPreviewDim(podPreview.height, POD_PREVIEW_DEFAULT_FIXED_H)
+      : podPreview.cdpViewportH || srcH || 1;
+  const cssW = Number(frameW) > 0 ? Math.round(Number(frameW)) : fallbackW;
+  const cssH = Number(frameH) > 0 ? Math.round(Number(frameH)) : fallbackH;
+  const pxW = srcW > 0 ? srcW : cssW || 1;
+  const pxH = srcH > 0 ? srcH : cssH || 1;
+  podPreview.cdpFrameCssW = cssW;
+  podPreview.cdpFrameCssH = cssH;
+  if (canvas.width !== pxW) canvas.width = pxW;
+  if (canvas.height !== pxH) canvas.height = pxH;
   const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
   if (ctx && typeof ctx.drawImage === "function") {
-    ctx.drawImage(source, 0, 0, w, h);
+    ctx.drawImage(source, 0, 0, pxW, pxH);
   }
   if (podPreview.status === "loading") {
     setPodPreviewStatus("live");
@@ -27542,15 +27624,24 @@ function handlePodPreviewCdpMessage(podId, wsSeq, rawData) {
         const rvW = clampPodPreviewDim(rv.width, POD_PREVIEW_DEFAULT_FIXED_W);
         const rvH = clampPodPreviewDim(rv.height, POD_PREVIEW_DEFAULT_FIXED_H);
         const rvMobile = Boolean(rv.mobile);
-        const rvKey = `${rvMode}:${rvW}x${rvH}:${Number(rv.dpr) || 1}:${rvMobile ? 1 : 0}`;
+        const rvDpr = Number(rv.dpr) > 0 ? Math.round(Number(rv.dpr) * 100) / 100 : 1;
+        const rvKey = `${rvMode}:${rvW}x${rvH}:${rvDpr}:${rvMobile ? 1 : 0}`;
         if (podPreview.cdpAwaitViewportAck) {
           if (rvKey === podPreview.cdpLastSentViewportKey) {
             podPreview.cdpAwaitViewportAck = false;
+            podPreview.cdpViewportW = rvW;
+            podPreview.cdpViewportH = rvH;
+            podPreview.cdpViewportDpr = rvDpr;
+            podPreview.cdpFrameCssW = rvW;
+            podPreview.cdpFrameCssH = rvH;
           }
         } else if (rvKey !== podPreview.cdpLastSentViewportKey) {
           podPreview.cdpLastSentViewportKey = rvKey;
           podPreview.cdpViewportW = rvW;
           podPreview.cdpViewportH = rvH;
+          podPreview.cdpViewportDpr = rvDpr;
+          podPreview.cdpFrameCssW = rvW;
+          podPreview.cdpFrameCssH = rvH;
           const inferredPreset =
             rvMode === "fixed" && rvMobile
               ? rvW === 390 && rvH === 844
@@ -27571,6 +27662,7 @@ function handlePodPreviewCdpMessage(podId, wsSeq, rawData) {
         } else {
           podPreview.cdpViewportW = rvW;
           podPreview.cdpViewportH = rvH;
+          podPreview.cdpViewportDpr = rvDpr;
         }
       }
 
@@ -27677,8 +27769,22 @@ function connectPodPreviewCdp(podId, port, path, opts = {}) {
   const loc = (typeof window !== "undefined" && window.location) || { protocol: "http:", host: "localhost" };
   const proto = loc.protocol === "https:" ? "wss:" : "ws:";
   let wsUrl = `${proto}//${loc.host}/api/pods/${encodeURIComponent(podId)}/preview/cdp`;
+  const queryParts = [];
   if (port >= 1 && port <= 65535 && !attachOnly) {
-    wsUrl += `?port=${encodeURIComponent(String(port))}&path=${encodeURIComponent(cleanPath)}`;
+    queryParts.push(`port=${encodeURIComponent(String(port))}`, `path=${encodeURIComponent(cleanPath)}`);
+  }
+  if (shouldSyncViewport) {
+    const initVp = currentPodPreviewLogicalViewport();
+    queryParts.push(
+      `mode=${encodeURIComponent(initVp.mode)}`,
+      `width=${encodeURIComponent(String(initVp.width))}`,
+      `height=${encodeURIComponent(String(initVp.height))}`,
+      `dpr=${encodeURIComponent(String(initVp.dpr))}`,
+      `mobile=${initVp.mobile ? "1" : "0"}`
+    );
+  }
+  if (queryParts.length > 0) {
+    wsUrl += "?" + queryParts.join("&");
   }
 
   let ws;
@@ -28014,6 +28120,9 @@ function disposeOtherPodPreview(activePodId) {
   clearPodPreviewCanvas();
   podPreview.origin = "";
   podPreview.lastAuthRetry = 0;
+  podPreview.cdpViewportW = 0;
+  podPreview.cdpViewportH = 0;
+  podPreview.cdpViewportDpr = 1;
   podPreview.cdpRemotePort = 0;
   podPreview.cdpRemotePath = "/";
   podPreview.cdpStoppedByServer = false;
