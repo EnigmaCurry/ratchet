@@ -293,6 +293,7 @@ func (s *fakeStore) MarkToolErrorResolved(ctx context.Context, botID, toolCallID
 	if strings.TrimSpace(botID) == "" || strings.TrimSpace(toolCallID) == "" {
 		return model.Message{}, fmt.Errorf("bot_id and tool_call_id are required")
 	}
+	resolution = model.CapToolErrorResolution(resolution)
 	if _, ok := s.bots[botID]; !ok {
 		return model.Message{}, errFakeNotFound
 	}
@@ -304,6 +305,9 @@ func (s *fakeStore) MarkToolErrorResolved(ctx context.Context, botID, toolCallID
 			foundAny = true
 			lastRole = msgs[i].Role
 			if msgs[i].Role == "tool" {
+				if !msgs[i].ToolErrorResolved && (msgs[i].EventType != model.EventToolResult || !model.IsToolResultError(msgs[i].Content)) {
+					return model.Message{}, fmt.Errorf("tool call %q: %w", toolCallID, model.ErrNotFailedToolResult)
+				}
 				msgs[i].ToolErrorResolved = true
 				msgs[i].ToolErrorResolution = resolution
 				s.messages[botID] = msgs

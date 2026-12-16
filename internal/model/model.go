@@ -40,6 +40,20 @@ var ErrUserQuotaExceeded = errors.New("user resource quota exceeded")
 // ErrUserDisabled indicates the authenticated user account has been disabled by an admin.
 var ErrUserDisabled = errors.New("user account is disabled")
 
+// ErrNotFailedToolResult indicates MarkToolErrorResolved targeted a message
+// that is not a failed EventToolResult (for example a successful tool call or
+// an interview/secret/alert prompt).
+var ErrNotFailedToolResult = errors.New("message is not a failed tool result")
+
+// MaxToolErrorResolutionRunes caps the optional one-line resolution note stored
+// on a resolved tool error (shared by the resolve_tool_error agent tool and the
+// manual user HTTP endpoint).
+const MaxToolErrorResolutionRunes = 500
+
+// DefaultUserToolErrorResolution is recorded when a user manually marks a
+// failed tool card resolved in the UI without supplying a custom note.
+const DefaultUserToolErrorResolution = "Marked resolved by user"
+
 // User account roles.
 const (
 	UserRoleAdmin = "admin"
@@ -480,19 +494,32 @@ func IsToolResultError(content string) bool {
 	return false
 }
 
-// FormatToolResultForPrompt appends a compact [tool_call_id: <id>] tag to an
-// unresolved failed tool result when building LLM ChatMessages (without
-// altering the persisted SQLite Message.Content) so models whose chat templates
-// omit wire tool_call_id metadata still see the exact ID for resolve_tool_error.
+// CapToolErrorResolution trims surrounding whitespace and caps a tool-error
+// resolution note to MaxToolErrorResolutionRunes UTF-8 runes.
+func CapToolErrorResolution(s string) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) <= MaxToolErrorResolutionRunes {
+		return s
+	}
+	runes := []rune(s)
+	return strings.TrimSpace(string(runes[:MaxToolErrorResolutionRunes]))
+}
+
+// FormatToolResultForPrompt appends an actionable [tool_call_id: <id> — ...]
+// reminder to an unresolved failed tool result when building LLM ChatMessages
+// (without altering the persisted SQLite Message.Content) so models whose chat
+// templates omit wire tool_call_id metadata still see the exact ID and remember
+// to call resolve_tool_error once the error is fixed.
 func FormatToolResultForPrompt(content, toolCallID string, resolved bool) string {
 	id := strings.TrimSpace(toolCallID)
 	if resolved || id == "" || !IsToolResultError(content) {
 		return content
 	}
+	tag := fmt.Sprintf(`[tool_call_id: %s — once you fix this error, call resolve_tool_error(tool_call_id=%q, resolution="...")]`, id, id)
 	if strings.HasSuffix(content, "\n") {
-		return content + "[tool_call_id: " + id + "]"
+		return content + tag
 	}
-	return content + "\n[tool_call_id: " + id + "]"
+	return content + "\n" + tag
 }
 
 // Checkpoint stores a structured compaction summary covering messages <= CoveredThroughSeq.

@@ -176,10 +176,11 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, msg model.Message) (mod
 	return msg, nil
 }
 
-// MarkToolErrorResolved marks the tool-result message matching toolCallID on
-// botID as resolved with an optional resolution note (sealing the note for
-// encrypted Pods). It rejects unknown bots, missing or cross-bot toolCallIDs,
-// non-tool messages, and locked encrypted Pods.
+// MarkToolErrorResolved marks the failed tool-result message matching
+// toolCallID on botID as resolved with an optional rune-capped resolution note
+// (sealing the note for encrypted Pods). It rejects unknown bots, missing or
+// cross-bot toolCallIDs, non-tool or non-error tool messages, and locked
+// encrypted Pods.
 func (s *SQLiteStore) MarkToolErrorResolved(ctx context.Context, botID, toolCallID, resolution string) (model.Message, error) {
 	if strings.TrimSpace(botID) == "" {
 		return model.Message{}, fmt.Errorf("store: bot_id must not be empty")
@@ -187,6 +188,7 @@ func (s *SQLiteStore) MarkToolErrorResolved(ctx context.Context, botID, toolCall
 	if strings.TrimSpace(toolCallID) == "" {
 		return model.Message{}, fmt.Errorf("store: tool_call_id must not be empty")
 	}
+	resolution = model.CapToolErrorResolution(resolution)
 	podID, encrypted, err := s.botPodEncryption(ctx, botID)
 	if err != nil {
 		return model.Message{}, err
@@ -216,6 +218,11 @@ func (s *SQLiteStore) MarkToolErrorResolved(ctx context.Context, botID, toolCall
 	}
 	if target == nil {
 		return model.Message{}, fmt.Errorf("store: message for tool_call_id %q has role %q, want \"tool\": %w", toolCallID, candidates[0].Role, ErrNotFound)
+	}
+	if !target.ToolErrorResolved {
+		if target.EventType != model.EventToolResult || !model.IsToolResultError(target.Content) {
+			return model.Message{}, fmt.Errorf("store: tool call %q: %w", toolCallID, model.ErrNotFailedToolResult)
+		}
 	}
 
 	storedResolution := resolution

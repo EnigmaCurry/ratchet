@@ -2091,6 +2091,37 @@ span.turn-chip.thought.streaming.compacting:hover { color: var(--cyan); }
   background: rgba(248, 81, 73, 0.2);
   color: #fff;
 }
+.tool-fail-resolve-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid rgba(248, 81, 73, 0.32);
+  border-radius: 4px;
+  color: rgba(255, 180, 174, 0.82);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  min-width: 20px;
+  height: 19px;
+  padding: 0 5px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s, opacity 0.12s;
+}
+.tool-fail-resolve-btn:hover:not(:disabled) {
+  background: rgba(126, 231, 135, 0.16);
+  border-color: rgba(126, 231, 135, 0.48);
+  color: #7ee787;
+}
+.tool-fail-resolve-btn:focus-visible {
+  outline: 2px solid rgba(126, 231, 135, 0.65);
+  outline-offset: 1px;
+}
+.tool-fail-resolve-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
 .tool-fail-headline {
   padding: 5px 10px 6px;
   font-size: calc(11.5px * var(--chat-text-scale));

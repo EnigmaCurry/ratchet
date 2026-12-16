@@ -240,6 +240,14 @@ type SendMessageRequest struct {
 	Content string `json:"content"`
 }
 
+// ResolveToolErrorRequest is posted to POST /api/bots/{botID}/resolve-tool-error
+// to manually mark an earlier failed tool result in the bot's (or task's)
+// thread as resolved.
+type ResolveToolErrorRequest struct {
+	ToolCallID string `json:"tool_call_id"`
+	Resolution string `json:"resolution,omitempty"`
+}
+
 // TaskCreateRequest is posted to POST /api/bots/{botID}/tasks to create a task
 // child of a real bot. Prompt defaults to Description when omitted.
 type TaskCreateRequest struct {

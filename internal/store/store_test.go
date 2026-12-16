@@ -3195,7 +3195,7 @@ func TestMigrateLegacyMessagesAddsToolErrorResolutionColumns(t *testing.T) {
 		`CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL, pod_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT '', event_type TEXT NOT NULL DEFAULT '', sender TEXT NOT NULL DEFAULT '', sender_pod_id TEXT, chain_id TEXT NOT NULL DEFAULT '', hop_count INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL DEFAULT '', reasoning_content TEXT NOT NULL DEFAULT '', tool_calls_json TEXT NOT NULL DEFAULT '[]', tool_call_id TEXT NOT NULL DEFAULT '', blob_id TEXT NOT NULL DEFAULT '', token_estimate INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0)`,
 		`INSERT INTO pods (id, slug, created_at) VALUES ('pod-leg', 'leg', 1)`,
 		`INSERT INTO bots (id, pod_id, name, created_at) VALUES ('bot-leg', 'pod-leg', 'worker', 1)`,
-		`INSERT INTO messages (bot_id, pod_id, role, event_type, content, tool_call_id, created_at) VALUES ('bot-leg', 'pod-leg', 'tool', 'tool_result', 'exit_code: 1\nmissing pkg', 'call_legacy_1', 2)`,
+		`INSERT INTO messages (bot_id, pod_id, role, event_type, content, tool_call_id, created_at) VALUES ('bot-leg', 'pod-leg', 'tool', 'tool_result', 'exit_code: 1` + "\n" + `missing pkg', 'call_legacy_1', 2)`,
 	} {
 		if _, err := raw.Exec(stmt); err != nil {
 			raw.Close()
@@ -3279,6 +3279,34 @@ func TestMarkToolErrorResolvedScopingAndRoleValidation(t *testing.T) {
 	}
 	if _, err := s.MarkToolErrorResolved(ctx, botA.ID, "call_not_tool", "note"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("non-tool MarkToolErrorResolved = %v, want ErrNotFound", err)
+	}
+
+	// Non-error tool results and non-EventToolResult tool rows must be rejected with ErrNotFailedToolResult.
+	if _, err := s.AppendMessage(ctx, model.Message{
+		BotID:      botA.ID,
+		PodID:      pod.ID,
+		Role:       "tool",
+		EventType:  model.EventToolResult,
+		Content:    "exit_code: 0\nall good",
+		ToolCallID: "call_ok_tool",
+	}); err != nil {
+		t.Fatalf("append ok tool: %v", err)
+	}
+	if _, err := s.MarkToolErrorResolved(ctx, botA.ID, "call_ok_tool", "note"); !errors.Is(err, model.ErrNotFailedToolResult) {
+		t.Fatalf("non-error tool MarkToolErrorResolved = %v, want ErrNotFailedToolResult", err)
+	}
+	if _, err := s.AppendMessage(ctx, model.Message{
+		BotID:      botA.ID,
+		PodID:      pod.ID,
+		Role:       "tool",
+		EventType:  model.EventInterviewPrompt,
+		Content:    "error: looks like error prefix on interview prompt",
+		ToolCallID: "call_interview_tool",
+	}); err != nil {
+		t.Fatalf("append interview tool: %v", err)
+	}
+	if _, err := s.MarkToolErrorResolved(ctx, botA.ID, "call_interview_tool", "note"); !errors.Is(err, model.ErrNotFailedToolResult) {
+		t.Fatalf("non-EventToolResult MarkToolErrorResolved = %v, want ErrNotFailedToolResult", err)
 	}
 
 	// Wrong-bot scoping must be rejected and leave botA's message untouched.

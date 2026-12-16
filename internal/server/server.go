@@ -308,6 +308,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("POST /api/bots/{botID}/interview-reply", s.withBotAccess(model.PodRoleEditor, s.handleSubmitInterviewReply))
 	authed.HandleFunc("POST /api/bots/{botID}/secret", s.withBotAccess(model.PodRoleEditor, s.handleSubmitSecret))
 	authed.HandleFunc("POST /api/bots/{botID}/alerts/{alertID}/dismiss", s.withBotAccess(model.PodRoleEditor, s.handleDismissBotAlert))
+	authed.HandleFunc("POST /api/bots/{botID}/resolve-tool-error", s.withBotAccess(model.PodRoleEditor, s.handleResolveToolError))
 	authed.HandleFunc("POST /api/bots/{botID}/stop", s.withBotAccess(model.PodRoleEditor, s.handleStopBot))
 	authed.HandleFunc("POST /api/bots/{botID}/resume-hops", s.withBotAccess(model.PodRoleEditor, s.handleResumeHops))
 	authed.HandleFunc("POST /api/bots/{botID}/compact", s.withBotAccess(model.PodRoleEditor, s.handleCompactBot))
@@ -2907,6 +2908,56 @@ func (s *Server) handleDismissBotAlert(w http.ResponseWriter, r *http.Request) {
 		s.deps.Hub.Publish(model.SSEEvent{Type: "message_created", PodID: pod.ID, BotID: bot.ID, Payload: saved})
 	}
 	writeJSON(w, http.StatusOK, saved)
+}
+
+// handleResolveToolError manually marks an earlier failed tool-result message
+// in a bot's (or child task's) thread as resolved, sealing the resolution note
+// for encrypted Pods and broadcasting the canonical message_updated SSE event.
+func (s *Server) handleResolveToolError(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	bot, pod, ok := s.requireUnlockedBot(w, r)
+	if !ok {
+		return
+	}
+	if pod.Encrypted && s.deps.Vault != nil {
+		s.deps.Vault.TouchPod(pod.ID)
+	}
+	var req model.ResolveToolErrorRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	toolCallID := strings.TrimSpace(req.ToolCallID)
+	if toolCallID == "" {
+		writeError(w, http.StatusBadRequest, "tool_call_id is required")
+		return
+	}
+	resolution := model.CapToolErrorResolution(req.Resolution)
+	if resolution == "" {
+		resolution = model.DefaultUserToolErrorResolution
+	}
+	updated, err := s.deps.Store.MarkToolErrorResolved(r.Context(), bot.ID, toolCallID, resolution)
+	if err != nil {
+		if errors.Is(err, model.ErrPodLocked) {
+			s.writeStoreError(w, err)
+			return
+		}
+		if errors.Is(err, model.ErrNotFailedToolResult) || strings.Contains(err.Error(), `want "tool"`) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.writeStoreError(w, err)
+		return
+	}
+	if s.deps.Hub != nil && !s.isPodLocked(pod) {
+		s.deps.Hub.Publish(model.SSEEvent{
+			Type:    "message_updated",
+			PodID:   pod.ID,
+			BotID:   bot.ID,
+			Payload: updated,
+		})
+	}
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleGetPodFile(w http.ResponseWriter, r *http.Request) {

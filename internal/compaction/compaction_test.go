@@ -200,8 +200,15 @@ func TestBuildPromptMessagesRestartRecoverySystemNotice(t *testing.T) {
 	if len(msgs) != 6 {
 		t.Fatalf("len = %d, want 6: %+v", len(msgs), msgs)
 	}
-	if msgs[3].Role != "tool" || !strings.Contains(msgs[3].Content, "[tool_call_id: tc_crash]") {
+	if msgs[3].Role != "tool" || !strings.Contains(msgs[3].Content, `[tool_call_id: tc_crash — once you fix this error, call resolve_tool_error(tool_call_id="tc_crash", resolution="...")]`) {
 		t.Fatalf("expected annotated interrupted tool result at index 3, got %+v", msgs[3])
+	}
+	// Once marked resolved, the prompt nudge disappears cleanly while Content stays intact.
+	resolvedCopy := append([]model.Message(nil), recent...)
+	resolvedCopy[2].ToolErrorResolved = true
+	resolvedMsgs := c.BuildPromptMessages("SYSTEM", nil, resolvedCopy)
+	if strings.Contains(resolvedMsgs[3].Content, "[tool_call_id:") {
+		t.Fatalf("resolved tool error should not carry resolve_tool_error reminder: %+v", resolvedMsgs[3])
 	}
 	if msgs[4].Role != "assistant" || msgs[4].Content != "Turn interrupted; reading system recovery notice." {
 		t.Fatalf("expected recovery assistant bridge at index 4, got %+v", msgs[4])
@@ -276,7 +283,7 @@ func TestBuildPromptMessagesRelocatesInterleavedUserBeforeToolResult(t *testing.
 	if msgs[7].Role != "tool" || msgs[7].ToolCallID != "call_0" || msgs[7].Content != "preflight ok" {
 		t.Fatalf("expected call_0 tool result immediately at 7, got %+v", msgs[7])
 	}
-	if msgs[8].Role != "tool" || msgs[8].ToolCallID != "call_1" || !strings.Contains(msgs[8].Content, "[tool_call_id: call_1]") {
+	if msgs[8].Role != "tool" || msgs[8].ToolCallID != "call_1" || !strings.Contains(msgs[8].Content, `[tool_call_id: call_1 — once you fix this error, call resolve_tool_error(tool_call_id="call_1", resolution="...")]`) {
 		t.Fatalf("expected relocated call_1 interrupted tool result immediately at 8, got %+v", msgs[8])
 	}
 	if msgs[9].Role != "assistant" || msgs[9].Content != "Turn interrupted; reading system recovery notice." {

@@ -221,6 +221,7 @@ const state = {
   secretDrafts: new Map(), // secretId -> { value, reveal, multiline, submitting } (RAM-only, never persisted)
   dismissingAlerts: new Set(), // alertId currently being dismissed
   openToolFailures: new Set(), // "tf:<botId>:<key>" expanded inline failed-tool cards (RAM-only)
+  resolvingToolErrors: new Set(), // "<botId>:<toolCallId>" manual UI tool-error resolves in flight (RAM-only)
   warnedAutoLockLeases: new Set(), // "<podId>@<unlockedUntil>" leases already toasted on <20% remaining time
   mermaidCache: new Map(), // source -> renderedSVG (or sentinel on failure)
   mermaidInflight: new Map(), // source -> in-flight render Promise
@@ -3425,6 +3426,11 @@ function purgeLockedPodClientState(podId) {
     for (const k of [...state.openToolFailures]) {
       if (k.startsWith("tf:" + botId + ":")) state.openToolFailures.delete(k);
     }
+    if (state.resolvingToolErrors) {
+      for (const rk of [...state.resolvingToolErrors]) {
+        if (rk.startsWith(botId + ":")) state.resolvingToolErrors.delete(rk);
+      }
+    }
 
     // Drop the thread entirely: zero plaintext messages/checkpoints/pausedEvents.
     state.threads.delete(botId);
@@ -6347,7 +6353,7 @@ function detectToolFailure(toolName, resultText) {
       detail,
     };
   }
-  if (toolName === "bash") {
+  if (toolName === "bash" || !toolName) {
     const m = /^exit_code:\s*(-?\d+)(?:\r?\n|$)/.exec(raw);
     if (m) {
       const code = parseInt(m[1], 10);
@@ -6379,10 +6385,16 @@ function detectToolFailure(toolName, resultText) {
 function renderTurnFailures(failedEntries, botId, turnKey) {
   if (!failedEntries || !failedEntries.length) return "";
   const allResolved = failedEntries.every((e) => e.resolved);
+  const realBotId = String(botId || "").trim();
+  const pod = realBotId && typeof findPodForBot === "function" ? findPodForBot(realBotId) : null;
+  const canResolve =
+    Boolean(realBotId) &&
+    !(pod && typeof isPodLocked === "function" && isPodLocked(pod)) &&
+    !(pod && String(pod.role || "").toLowerCase() === "viewer");
   const cards = failedEntries
     .map((e) => {
       const f = e.failure;
-      const failKey = `tf:${botId || "bot"}:${turnKey}:${e.id || e.index}`;
+      const failKey = `tf:${realBotId || "bot"}:${turnKey}:${e.id || e.index}`;
       const open = state.openToolFailures.has(failKey);
       if (e.resolved) {
         const toolLabel = e.toolName ? `${toolIcon(e.toolName)} ${e.toolName}` : "↩ tool";
@@ -6410,12 +6422,19 @@ function renderTurnFailures(failedEntries, botId, turnKey) {
       }
       const hasMore = Boolean(e.argsText || (f.detail && f.detail !== f.headline));
       const label = e.summary ? `${toolIcon(e.toolName)} ${e.summary}` : "↩ Tool error";
+      const rawToolCallId = e.toolCallId !== undefined ? e.toolCallId : e.kind !== "orphan" ? e.id : "";
+      const toolCallId = String(rawToolCallId || "").trim();
+      const showResolveBtn = canResolve && Boolean(toolCallId);
+      const resolving = Boolean(
+        showResolveBtn && state.resolvingToolErrors && state.resolvingToolErrors.has(`${realBotId}:${toolCallId}`)
+      );
       return `
         <div class="tool-fail-card ${open ? "open" : ""}" data-fail-key="${escAttr(failKey)}">
           <div class="tool-fail-head">
             <span class="tool-fail-badge">✕ ${esc(f.badge)}</span>
             <span class="tool-fail-tool mono">${esc(label)}</span>
             ${hasMore ? `<button type="button" class="tool-fail-toggle" data-action="toggle-tool-fail" data-key="${escAttr(failKey)}" aria-expanded="${open ? "true" : "false"}">${open ? "▾ Hide" : "▸ Output"}</button>` : ""}
+            ${showResolveBtn ? `<button type="button" class="tool-fail-resolve-btn" data-action="resolve-tool-error" data-bot-id="${escAttr(realBotId)}" data-tool-call-id="${escAttr(toolCallId)}" title="Mark error resolved" aria-label="Mark error resolved"${resolving ? " disabled" : ""}>✓</button>` : ""}
           </div>
           <div class="tool-fail-headline mono">${esc(f.headline)}</div>
           ${
@@ -6510,7 +6529,7 @@ function renderTurnHeaderAndDrawers(cfg) {
   }
 
   const turnKey = cfg.turnKey || actKey || thoughtKey || "turn";
-  const failures = renderTurnFailures(failedEntries, cfg.botId || "bot", turnKey);
+  const failures = renderTurnFailures(failedEntries, cfg.botId || "", turnKey);
 
   // Calm live progress window shown while the bot is thinking or executing tools
   // before streaming final prose, so the user sees live thoughts and active tool
@@ -6725,6 +6744,7 @@ function buildPairedSteps(steps, opts = {}) {
           index: ++idx,
           kind: "tool",
           id,
+          toolCallId: String((hasResult && resultMsg.tool_call_id) || id || "").trim(),
           toolName: name,
           argsText,
           summary: toolSummary(name, tc.function && tc.function.arguments),
@@ -6779,7 +6799,7 @@ function buildPairedSteps(steps, opts = {}) {
         id: m.tool_call_id || `seq-${m.seq}`,
         text: m.content,
         resultText: m.content,
-        toolCallId: m.tool_call_id,
+        toolCallId: String(m.tool_call_id || "").trim(),
         status: failure ? (resolved ? "resolved" : "failed") : "done",
         failure,
         resolved,
@@ -11618,6 +11638,56 @@ async function dismissBotAlert(botId, alertId) {
       updateThreadTimeline(botNow, podNow, { scroll: "keep" }, tileNow);
     }
     renderSidebar();
+  }
+}
+
+async function resolveToolErrorManually(botId, toolCallId, btnEl = null) {
+  const bid = String(botId || "").trim();
+  const cid = String(toolCallId || "").trim();
+  if (!bid || !cid) return;
+  const pod = typeof findPodForBot === "function" ? findPodForBot(bid) : null;
+  if (pod && typeof isPodLocked === "function" && isPodLocked(pod)) return;
+  if (pod && String(pod.role || "").toLowerCase() === "viewer") return;
+  if (!state.resolvingToolErrors) state.resolvingToolErrors = new Set();
+  const inflightKey = `${bid}:${cid}`;
+  if (state.resolvingToolErrors.has(inflightKey)) return;
+  state.resolvingToolErrors.add(inflightKey);
+  if (btnEl) btnEl.disabled = true;
+  let failed = false;
+  try {
+    const updated = await api(`/api/bots/${encodeURIComponent(bid)}/resolve-tool-error`, {
+      method: "POST",
+      body: { tool_call_id: cid },
+    });
+    const payload =
+      updated && typeof updated === "object" && (updated.seq || updated.tool_call_id)
+        ? updated
+        : {
+            bot_id: bid,
+            pod_id: (pod && pod.id) || "",
+            tool_call_id: cid,
+            tool_error_resolved: true,
+            tool_error_resolution: "Marked resolved by user",
+          };
+    handleMessageUpdated({
+      type: "message_updated",
+      pod_id: payload.pod_id || (pod && pod.id) || "",
+      bot_id: bid,
+      payload,
+    });
+  } catch (err) {
+    failed = true;
+    toast((err && err.message) || "Failed to mark tool error resolved", "error");
+  } finally {
+    state.resolvingToolErrors.delete(inflightKey);
+    if (btnEl && btnEl.isConnected) {
+      btnEl.disabled = false;
+    } else if (failed) {
+      const tileNow = typeof findTileElForBot === "function" ? findTileElForBot(bid) : null;
+      const botNow = typeof findBot === "function" ? findBot(bid) : null;
+      const podNow = typeof findPodForBot === "function" ? findPodForBot(bid) : null;
+      if (tileNow && botNow) updateTileTimeline(tileNow, botNow, podNow, { scroll: "keep" });
+    }
   }
 }
 
@@ -28384,6 +28454,16 @@ document.addEventListener("click", (e) => {
       const tileEl = resolveTileEl(el);
       const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
       if (bot) updateThreadTimeline(bot, findPodForBot(bot.id), { scroll: "keep" }, tileEl);
+      break;
+    }
+    case "resolve-tool-error": {
+      e.stopPropagation();
+      const tileEl = resolveTileEl(el);
+      const tileBot = tileEl && botForTileEl(tileEl);
+      const botId = String(el.dataset.botId || (tileBot && tileBot.id) || "").trim();
+      const toolCallId = String(el.dataset.toolCallId || "").trim();
+      if (!botId || !toolCallId) break;
+      void resolveToolErrorManually(botId, toolCallId, el);
       break;
     }
     case "pod-tab":

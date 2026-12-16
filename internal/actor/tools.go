@@ -1520,7 +1520,7 @@ func (e *Engine) toolResolveToolError(tc *toolCtx, args map[string]any) (string,
 	if toolCallID == "" {
 		return "", fmt.Errorf("tool_call_id is required")
 	}
-	resolution := strings.TrimSpace(strArg(args, "resolution"))
+	resolution := model.CapToolErrorResolution(strArg(args, "resolution"))
 	updated, err := e.deps.Store.MarkToolErrorResolved(tc.ctx, tc.bot.ID, toolCallID, resolution)
 	if err != nil {
 		return "", err
