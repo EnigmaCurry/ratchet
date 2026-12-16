@@ -11681,6 +11681,8 @@ function openModal(title, bodyHTML, opts = {}) {
 function closeModal(opts = {}) {
   flushBotAutosaveOnTeardown();
   stopPodTopPolling();
+  stopPairCountdown();
+  stopSSHPairCountdown();
   state.speechHistoryModalBotId = "";
   if (state.previewAvatarHead || state.previewAvatarConfig) {
     state.previewAvatarHead = "";
@@ -18770,6 +18772,10 @@ async function openSSHAccessModal() {
 async function reloadSSHAccessBody(root) {
   const bodyEl = (root || $("#modal-root")).querySelector(".modal-body");
   if (!bodyEl) return;
+  if (sshPairState.code && sshPairState.expiresAt > 0 && Date.now() >= sshPairState.expiresAt) {
+    stopSSHPairCountdown();
+    sshPairState = { code: "", serverUrl: "", expiresAt: 0, label: "", timer: 0 };
+  }
   try {
     const [clientsRes, keysRes] = await Promise.all([api("/api/ssh/clients"), api("/api/ssh/keys")]);
     const clients = Array.isArray(clientsRes && clientsRes.clients) ? clientsRes.clients : [];
@@ -18798,7 +18804,6 @@ function renderSSHRequirements() {
 }
 
 function renderSSHSetupGuide() {
-  const origin = window.location.origin || "";
   const sp = selectedPod();
   const hostSlug = sp && sp.slug ? sp.slug : "<pod-slug>";
   const exampleHost = `${hostSlug}.ratchet`;
@@ -18814,9 +18819,7 @@ function renderSSHSetupGuide() {
         </li>
         <li>
           <div class="ssh-step-title"><span class="ssh-step-num">2</span>Pair your workstation</div>
-          <div class="small muted" style="margin:0 0 8px 2px">Click <strong>Generate Pair Code</strong> below, then run:</div>
-          ${sshCopyBlock("shell", `ratchet ssh-login ${origin} --code <pair-code>`)}
-          <div class="small muted" style="margin-top:6px">Automatically registers <code>~/.ssh/id_ed25519.pub</code> unless <code>--no-pubkey</code> is passed; stores <code>~/.config/ratchet/ssh.json</code> (mode <code>0600</code>).</div>
+          <div id="ssh-pair-slot">${renderSSHPairSection()}</div>
         </li>
         <li>
           <div class="ssh-step-title"><span class="ssh-step-num">3</span>Configure OpenSSH (<code>~/.ssh/config</code>)</div>
@@ -18845,12 +18848,8 @@ function renderSSHAccessBody(clients, keys) {
     ${renderSSHRequirements()}
     ${renderSSHSetupGuide()}
     <section class="notif-section">
-      <h3 class="notif-h">🖥 Paired Workstations &amp; Setup</h3>
-      <div id="ssh-pair-slot">${renderSSHPairSection()}</div>
-      <div style="margin-top:14px">
-        <div class="small muted" style="margin-bottom:6px; font-weight:700; text-transform:uppercase; letter-spacing:0.3px">Paired workstations</div>
-        <div id="ssh-clients-slot">${renderSSHClientsList(clients)}</div>
-      </div>
+      <h3 class="notif-h">🖥 Paired Workstations</h3>
+      <div id="ssh-clients-slot">${renderSSHClientsList(clients)}</div>
     </section>
     <section class="notif-section">
       <h3 class="notif-h">🔑 SSH Public Keys</h3>
@@ -18862,27 +18861,26 @@ function renderSSHAccessBody(clients, keys) {
 function renderSSHPairSection() {
   const st = sshPairState;
   if (st.code) {
-    const cli = `ratchet ssh-login ${st.serverUrl} --code ${st.code}`;
+    const serverUrl = st.serverUrl || (typeof window !== "undefined" && window.location ? window.location.origin : "") || "";
+    const cli = `ratchet ssh-login ${serverUrl} --code ${st.code}`;
     return `
       <div class="pair-result-body">
         <div class="pair-code-row">
           <code class="pair-code mono" id="ssh-pair-code-text">${esc(st.code)}</code>
           <button type="button" class="btn ghost small" data-action="copy-ssh-pair-code">Copy</button>
+          <button type="button" class="btn ghost small" data-action="reset-ssh-pair-code">New Code</button>
         </div>
         <div class="muted small" id="ssh-pair-countdown">Expires in …</div>
-        <div style="width:100%; margin-top:4px">
-          <div class="small muted" style="margin-bottom:6px">Run this once on the workstation, then append the snippet below to <code>~/.ssh/config</code>:</div>
+        <div style="width:100%">
+          <div class="small muted" style="margin:0 0 6px 2px">Run this command on your workstation${st.label ? ` (<strong>${esc(st.label)}</strong>)` : ""}:</div>
           ${sshCopyBlock("shell", cli)}
         </div>
-        <details class="ssh-config-details" style="width:100%">
-          <summary>~/.ssh/config snippet</summary>
-          <div style="margin-top:8px">${sshCopyBlock("sshconfig", SSH_SSHCONFIG_SNIPPET)}</div>
-        </details>
+        <div class="small muted">Automatically registers <code>~/.ssh/id_ed25519.pub</code> unless <code>--no-pubkey</code> is passed; stores <code>~/.config/ratchet/ssh.json</code> (mode <code>0600</code>).</div>
       </div>`;
   }
   return `
-    <div class="muted small" style="margin-bottom:10px; line-height:1.5">
-      Generate a 5-minute single-use pairing code to link this workstation via <code>ratchet ssh-login</code>. Each paired workstation gets its own revocable credential — never your admin API token.
+    <div class="small muted" style="margin:0 0 8px 2px; line-height:1.5">
+      Generate a 5-minute single-use pairing code to link a workstation via <code>ratchet ssh-login</code>. Each paired workstation gets its own revocable credential — never your admin API token.
     </div>
     <div class="pair-form-row">
       <input type="text" id="ssh-pair-label-input" class="pair-label mono" placeholder="Workstation label (optional, e.g. MacBook Pro)" spellcheck="false" autocomplete="off" />
@@ -18892,7 +18890,7 @@ function renderSSHPairSection() {
 
 function renderSSHClientsList(clients) {
   if (!clients.length) {
-    return `<div class="muted small">No paired workstations yet. Generate a pair code above to connect your first workstation.</div>`;
+    return `<div class="muted small">No paired workstations yet. Generate a pair code in Step 2 above to connect your first workstation.</div>`;
   }
   return `<div class="list">${clients
     .map((c) => {
@@ -18972,8 +18970,25 @@ async function generateSSHPairCode() {
     toast(e.message || String(e), "error");
   }
   const slotNow = $("#ssh-pair-slot");
-  if (slotNow) slotNow.innerHTML = renderSSHPairSection();
+  if (slotNow) {
+    slotNow.innerHTML = renderSSHPairSection();
+    if (!sshPairState.code && label) {
+      const restored = $("#ssh-pair-label-input");
+      if (restored) restored.value = label;
+    }
+  }
   startSSHPairCountdown();
+}
+
+function resetSSHPairCode() {
+  stopSSHPairCountdown();
+  sshPairState = { code: "", serverUrl: "", expiresAt: 0, label: "", timer: 0 };
+  const slot = $("#ssh-pair-slot");
+  if (slot) {
+    slot.innerHTML = renderSSHPairSection();
+    const inp = $("#ssh-pair-label-input");
+    if (inp && typeof inp.focus === "function") inp.focus();
+  }
 }
 
 function stopSSHPairCountdown() {
@@ -27943,6 +27958,9 @@ document.addEventListener("click", (e) => {
       break;
     case "generate-ssh-pair-code":
       void generateSSHPairCode();
+      break;
+    case "reset-ssh-pair-code":
+      resetSSHPairCode();
       break;
     case "copy-ssh-pair-code":
       copyToClipboard(sshPairState.code || "");
