@@ -2776,6 +2776,11 @@ function gaze(dt, talking) {
   aim.y += (look.y - aim.y) * k;
 }
 
+// Live, idle heads draw at a reduced rate to save power. The offline video
+// renderer (video/) steps its own clock and turns that off, so that every
+// frame it captures is a fresh one.
+let frameThrottle = true;
+
 function frame(now) {
   rafId = null;
   if (!isVisible()) return;
@@ -2788,7 +2793,7 @@ function frame(now) {
   // round, which it also does when left alone.
   const racing = ((currentHeadId === "trace" || currentHeadId === "axiom" || currentHeadId === "crease") && busyMix > 0.05) || (currentHeadId === "crease" && creaseTurning());
   // A bot's own shader usually moves all the time, so it idles at 30 frames a second.
-  const minFrameMs = tvPointerInside || tvHoverMix > 0.01 || (wasTalking && (fastHead || currentHeadId === "shader")) || racing ? 16 : currentHeadId === "shader" ? 32 : 48;
+  const minFrameMs = !frameThrottle ? 0 : tvPointerInside || tvHoverMix > 0.01 || (wasTalking && (fastHead || currentHeadId === "shader")) || racing ? 16 : currentHeadId === "shader" ? 32 : 48;
   if (now - last < minFrameMs) return;
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
@@ -3888,6 +3893,9 @@ const avatarTV = {
   // Bots' own shaders: whether this server lets them run, who hears how each
   // one fared, and where the shader in an avatar_config stands.
   setShadersAllowed,
+  setFrameThrottle(on) {
+    frameThrottle = !!on;
+  },
   setShaderReportFn(fn) {
     shaderReportFn = typeof fn === "function" ? fn : null;
   },

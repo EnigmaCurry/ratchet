@@ -18,3 +18,7 @@ result-*
 *.db
 *.db-wal
 *.db-shm
+
+# Avatar videos: cached speech, word timings and rendered output
+video/.cache/
+video/out/

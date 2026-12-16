@@ -1,0 +1,58 @@
+// node --test video/
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { estimateWords, matchWords } from "./align.mjs";
+import { ScriptError, parseScript } from "./script.mjs";
+
+test("a caramel.py script parses with the built-in cast", () => {
+  const s = parseScript("# hi\nMAN (serious): We need to talk.\nWOMAN: Oh? [excited] Really? [pause 500]\n  More.\n");
+  assert.deepEqual(s.castOrder, ["MAN", "WOMAN"]);
+  assert.equal(s.cast.WOMAN.voice, "caramel-2-female");
+  assert.deepEqual(
+    s.lines[1].items.map((i) => i.text || i.tone || i.ms),
+    ["normal", "Oh?", "excited", "Really?", 500, "More."]
+  );
+});
+
+test("cast, cuts and shots", () => {
+  const s = parseScript('@cast A head=crt voice=v name="Big A" config={"theme":"green"}\n@cast B voice=w\nA: One [cut B] two [shot split] three.\n');
+  assert.equal(s.cast.A.name, "Big A");
+  assert.equal(s.cast.A.config, '{"theme":"green"}');
+  assert.equal(s.cast.B.head, "ratchet");
+  assert.deepEqual(s.lines[0].items.filter((i) => i.type === "cut" || i.type === "shot"), [
+    { type: "cut", target: "B" },
+    { type: "shot", mode: "split" },
+  ]);
+});
+
+test("mistakes name their line", () => {
+  assert.throws(() => parseScript("MAN: Hi [sing]"), /line 1: unknown tag/);
+  assert.throws(() => parseScript("MAN (angry): Hi"), /line 1: unknown tone/);
+  assert.throws(() => parseScript("MAN: Hi [cut BOB]"), /line 1: .*no character/);
+  assert.throws(() => parseScript("BOB: Hi"), /no character called BOB/);
+  assert.throws(() => parseScript("# nothing"), ScriptError);
+});
+
+test("misheard words are placed between their neighbours", () => {
+  const heard = [
+    { text: "Look", start: 0, end: 0.3 },
+    { text: "you", start: 0.3, end: 0.5 },
+    { text: "in.", start: 0.5, end: 0.7 },
+    { text: "I", start: 1.2, end: 1.3 },
+    { text: "am", start: 1.3, end: 1.5 },
+  ];
+  const { words, matched } = matchWords(["Hello", "Qwen.", "I", "am"], heard, 2);
+  assert.equal(matched, 2);
+  assert.equal(words[0].start, 0);
+  assert.ok(words[1].start > 0 && words[1].end <= 0.7 + 1e-9);
+  assert.equal(words[2].start, 1.2);
+  for (let i = 1; i < words.length; i++) assert.ok(words[i].start >= words[i - 1].start);
+});
+
+test("the estimate keeps words inside the clip and in order", () => {
+  const pcm = new Int16Array(48000);
+  for (let i = 12000; i < 36000; i++) pcm[i] = 8000 * Math.sin(i / 20);
+  const words = estimateWords(["one", "two", "three"], pcm);
+  assert.ok(words[0].start >= 0.2 && words[2].end <= 1);
+  assert.ok(words[0].start < words[1].start && words[1].start < words[2].start);
+});

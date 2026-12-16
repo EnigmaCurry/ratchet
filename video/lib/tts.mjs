@@ -1,0 +1,107 @@
+// Speech synthesis for avatar videos: Caramel and Phonon, the two servers
+// Ratchet itself speaks through. Every clip comes back as 48 kHz mono Int16
+// and is cached on disk, so rendering a script again costs no synthesis.
+
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { resolveBase } from "./tunnel.mjs";
+
+export const SAMPLE_RATE = 48000;
+export const CARAMEL_PAUSES = [200, 500, 900]; // the only <p:N> tags Caramel understands
+
+export const isCaramel = (voice) => /^caramel-/i.test(voice);
+
+function resample(pcm, from) {
+  if (from === SAMPLE_RATE) return pcm;
+  const n = Math.floor((pcm.length * SAMPLE_RATE) / from);
+  const out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const x = (i * from) / SAMPLE_RATE;
+    const j = Math.floor(x);
+    const a = pcm[j] || 0;
+    const b = pcm[Math.min(j + 1, pcm.length - 1)] || 0;
+    out[i] = a + (b - a) * (x - j);
+  }
+  return out;
+}
+
+async function post(url, body, key) {
+  let res;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    throw new Error(`cannot reach the speech server at ${url}: ${err.cause?.message || err.message}`);
+  }
+  if (!res.ok) throw new Error(`speech server returned ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  const rate = Number(res.headers.get("x-sample-rate")) || 0;
+  return { pcm: new Int16Array(buf.buffer, buf.byteOffset, buf.length >> 1).slice(), rate };
+}
+
+export class Speech {
+  constructor({ env, cacheDir, seed }) {
+    this.env = env;
+    this.cacheDir = join(cacheDir, "tts");
+    this.seed = seed;
+    this.made = 0;
+    this.cached = 0;
+  }
+
+  // Returns Int16Array, 48 kHz mono.
+  async synth(text, voice, tone) {
+    const request = { text, voice, tone: isCaramel(voice) ? tone : "", seed: this.seed ?? null };
+    const key = createHash("sha256").update(JSON.stringify(request)).digest("hex").slice(0, 32);
+    const file = join(this.cacheDir, key + ".pcm");
+    try {
+      const buf = await readFile(file);
+      this.cached++;
+      return new Int16Array(buf.buffer, buf.byteOffset, buf.length >> 1).slice();
+    } catch {
+      /* not cached */
+    }
+    let pcm;
+    if (isCaramel(voice)) {
+      const base = this.env.CARAMEL_URL || this.env.RATCHET_CARAMEL_BASE_URL;
+      const apiKey = this.env.CARAMEL_API_KEY || this.env.RATCHET_CARAMEL_API_KEY;
+      if (!base) throw new Error("CARAMEL_URL is not set (the Caramel server address, e.g. http://host:port)");
+      if (!apiKey) throw new Error("CARAMEL_API_KEY is not set");
+      const body = { input: text, voice, tone, response_format: "pcm" };
+      if (this.seed != null) body.seed = this.seed;
+      const root = (await resolveBase(base, "63983", "")).replace(/\/v1$/, "");
+      pcm = (await post(root + "/v1/audio/speech", body, apiKey)).pcm;
+    } else {
+      const base = this.env.PHONON_URL || this.env.RATCHET_TTS_BASE_URL;
+      if (!base) throw new Error(`PHONON_URL is not set, and voice '${voice}' is not a Caramel voice`);
+      const root = await resolveBase(base, "8892", "/v1");
+      const r = await post(root + "/audio/speech", { model: "tts-1", input: text, voice, response_format: "pcm" }, this.env.PHONON_API_KEY);
+      pcm = resample(r.pcm, r.rate || 24000);
+    }
+    await mkdir(this.cacheDir, { recursive: true });
+    await writeFile(file, Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+    this.made++;
+    return pcm;
+  }
+}
+
+export function wavBytes(pcm) {
+  const head = Buffer.alloc(44);
+  const size = pcm.length * 2;
+  head.write("RIFF", 0);
+  head.writeUInt32LE(36 + size, 4);
+  head.write("WAVEfmt ", 8);
+  head.writeUInt32LE(16, 16);
+  head.writeUInt16LE(1, 20);
+  head.writeUInt16LE(1, 22);
+  head.writeUInt32LE(SAMPLE_RATE, 24);
+  head.writeUInt32LE(SAMPLE_RATE * 2, 28);
+  head.writeUInt16LE(2, 32);
+  head.writeUInt16LE(16, 34);
+  head.write("data", 36);
+  head.writeUInt32LE(size, 40);
+  return Buffer.concat([head, Buffer.from(pcm.buffer, pcm.byteOffset, size)]);
+}

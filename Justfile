@@ -128,6 +128,10 @@ build-ui:
 avatar-harness:
     {{node}} web/harness/serve.mjs
 
+# Render a script of talking avatars to MP4 with karaoke captions (see video/README.md), e.g. `just avatar-video render video/examples/park.txt`
+avatar-video *args:
+    {{node}} video/cli.mjs {{args}}
+
 # Build the static single-binary Control Plane at bin/ratchet
 build: build-ui
     CGO_ENABLED=0 {{go}} build -trimpath -ldflags="-s -w" -o bin/ratchet ./cmd/ratchet

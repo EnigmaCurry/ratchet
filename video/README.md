@@ -1,0 +1,159 @@
+# Avatar videos
+
+Turns a script into a vertical (9:16) MP4 of Ratchet's avatars talking to each
+other: synthesised voices, mouths that follow the audio, captions that light up
+word by word, and cuts between the speakers.
+
+This is a side project that lives beside the Ratchet app. It uses the app's
+real avatar code (`web/avatar.js`) and the same speech servers, but it does not
+need a running Ratchet server and is not part of the built binary.
+
+```sh
+cp video/.env.example video/.env     # then set the addresses for your machine
+just avatar-video render video/examples/park.txt
+# -> video/out/park.mp4
+```
+
+## Requirements
+
+- Node 22 or newer, `ffmpeg`, and Chromium or Chrome (`CHROME` names the binary)
+- A speech server: Caramel, Phonon, or both
+- Optional: Ratchet's transcription sidecar (`deploy/transcribe`), for exact
+  word timing
+
+There are no npm packages to install.
+
+## Commands
+
+```sh
+just avatar-video render SCRIPT [-o FILE.mp4]      # the whole video
+just avatar-video still SCRIPT --at 12.5           # one frame as a PNG
+just avatar-video check SCRIPT                     # parse only; no servers needed
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-o FILE` | Output file (default `video/out/<script name>.mp4`) |
+| `--from S`, `--to S` | Render only part of the script, in seconds |
+| `--fps N` | Frames a second (default 30) |
+| `--width N` | 360, 720 or 1080 pixels wide (default 1080, so 1080 by 1920) |
+| `--no-align` | Estimate word timing; do not call the transcription server |
+| `--seed N` | Seed for blinks and glances, and for Caramel's voice |
+| `--crf N` | x264 quality; lower is better (default 17) |
+| `--gpu` | Let Chromium use the GPU rather than software rendering |
+
+`render` also writes `<output>.timeline.json`: every word with its start and
+end time, and every shot.
+
+## Script format
+
+```
+# A comment.
+@title A walk in the park
+@set seed=7 gap=300
+@cast CLAUDE head=ratchet voice=caramel-2-male name=Claude color=#ffc533
+@cast QWEN head=crt voice=caramel-2-female name=Qwen
+
+CLAUDE (happy): Hello Qwen. [pause 300] [thinking] Where do you run?
+QWEN: On a disk. [cut CLAUDE] He looks surprised.
+  A line with no label continues the previous speaker.
+[shot split]
+CLAUDE: Now we are both on screen.
+```
+
+| Syntax | Meaning |
+| --- | --- |
+| `@title TEXT` | Shown small at the top of the picture |
+| `@cast NAME key=value ...` | Declares a character (see below) |
+| `@set key=value ...` | `fps`; `gap` (silence between lines, ms, default 300); `lead` and `tail` (silence at the start and end, ms); `seed` |
+| `NAME:` | Starts a line for that character |
+| `NAME (tone):` | Sets the tone for the line; without it the tone is `normal` |
+| `[tone]` | Switches tone from that point to the end of the line |
+| `[pause N]` | N milliseconds of silence |
+| `[cut NAME]` | From the next word, show that character alone (a reaction shot) |
+| `[shot split]`, `[shot solo]` | Two characters on screen with the captions between them, or one at a time |
+
+Cast options:
+
+| Key | Meaning |
+| --- | --- |
+| `head` | The avatar: `ratchet`, `cyber`, `goldeneye`, `paddle`, `oscilloscope`, `crt`, `echo`, `nixie`, `trace`, `crease`, `axiom`, `shader` |
+| `voice` | A voice of the speech server, e.g. `caramel-2-male`, or a Phonon voice |
+| `name` | The name on screen (default: the label) |
+| `color` | Colour of the character's captions |
+| `config={...}` | The avatar's `avatar_config` JSON, as a bot row holds it. Must come last on the line |
+
+Tones are `normal`, `thinking`, `happy`, `excited`, `serious` and `shout`. Only
+Caramel voices act on them.
+
+Each new line cuts to its speaker. A tag on a line of its own belongs to the
+line before it, and takes effect when that line ends. In a split shot the
+listener is dimmed.
+
+Scripts written for the two-voice player this grew out of work unchanged: `MAN`
+and `WOMAN` (or `MALE` and `FEMALE`) are a built-in cast.
+
+## Configuration
+
+Set these in the environment or in `video/.env` (ignored by git; the
+environment wins).
+
+| Variable | Meaning |
+| --- | --- |
+| `CARAMEL_URL`, `CARAMEL_API_KEY` | Caramel server and its bearer key |
+| `PHONON_URL` | Phonon server, for voices that are not Caramel's |
+| `STT_URL`, `STT_API_KEY` | Transcription sidecar, e.g. `http://127.0.0.1:8091/v1` |
+| `CHROME` | Browser binary (default `chromium`) |
+
+An address may be `ssh://[user@]host[:port]`, the form Ratchet itself accepts:
+the service is bound to localhost on that host and is reached through an SSH
+port forward for the length of the run. SSH must be able to connect without
+asking anything.
+
+## How it works
+
+1. **Speech.** Each line is split where the tone changes (Caramel takes one
+   tone per request) and synthesised. Pauses of 200, 500 and 900 ms stay inside
+   a Caramel request; other lengths are silence added locally. Clips are cached
+   in `video/.cache/`, so a second render of the same words asks for nothing.
+2. **Word timing.** Neither speech server reports when words are spoken. Each
+   clip is sent to the transcription sidecar, which returns the words it heard
+   with times, and those are matched to the script's words. A word it misheard
+   is placed between its correctly heard neighbours. If the sidecar is absent,
+   or it recognised fewer than half of a clip's words, that clip's timing is
+   estimated from where the audio is loud.
+3. **Mouth.** The avatars are driven the way the app drives them: by loudness
+   and by the balance of two frequency bands, computed here from the audio for
+   every video frame.
+4. **Picture.** A headless Chromium loads `video/stage/`: one frame per
+   character, each running the real `avatarTV`, plus the captions. The page's
+   clock, `requestAnimationFrame`, `Math.random` and CSS animations are
+   replaced by a virtual clock (`stage/prelude.js`). The renderer moves that
+   clock one frame at a time, takes a screenshot of each, and pipes them to
+   ffmpeg with the audio. Rendering is slower than real time (roughly 7 frames
+   a second with software rendering) and drops no frames.
+
+The same script, seed and cached speech give the same video.
+
+## Limits
+
+- The avatars draw at up to 720 pixels square and are scaled up to fill a
+  1080-pixel-wide picture.
+- The avatars have no expressions of their own: a tone changes the voice, not
+  the face.
+- One character speaks at a time.
+- Word alignment asks for English.
+
+## Files
+
+| Path | What it is |
+| --- | --- |
+| `cli.mjs` | The command |
+| `lib/script.mjs` | Script parser |
+| `lib/tts.mjs` | Speech clients and clip cache |
+| `lib/align.mjs` | Word timing: alignment and the estimate |
+| `lib/timeline.mjs` | Audio track, captions, shots and mouth data |
+| `lib/render.mjs` | Chromium driver and ffmpeg |
+| `lib/tunnel.mjs` | `ssh://` addresses |
+| `stage/` | The page that is filmed |
+| `examples/` | Sample scripts |

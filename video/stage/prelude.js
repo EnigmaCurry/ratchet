@@ -1,0 +1,56 @@
+// Loaded first in the stage page and in every actor frame. It takes the clock
+// away from the browser so a video frame depends only on its number:
+//
+//   - performance.now(), Date.now() and requestAnimationFrame follow a virtual
+//     clock that only window.top.__vt.step(ms) moves;
+//   - Math.random() is seeded (per frame name, so the avatars differ);
+//   - CSS animations and transitions are paused and moved by the same clock.
+(() => {
+  const top = window.top;
+  if (top === window) {
+    top.__vt = {
+      now: 0,
+      ticks: [],
+      step(ms) {
+        this.now = ms;
+        for (const tick of this.ticks) tick();
+      },
+    };
+  }
+  const vt = top.__vt;
+
+  performance.now = () => vt.now;
+  Date.now = () => 1767225600000 + Math.round(vt.now);
+
+  let nextId = 0;
+  let queue = new Map();
+  window.requestAnimationFrame = (cb) => {
+    queue.set(++nextId, cb);
+    return nextId;
+  };
+  window.cancelAnimationFrame = (id) => queue.delete(id);
+
+  // mulberry32, seeded from ?seed= and this frame's name.
+  let seed = Number(new URLSearchParams(top.location.search).get("seed")) || 1;
+  for (const ch of window.name || "stage") seed = (Math.imul(seed, 31) + ch.charCodeAt(0)) | 0;
+  Math.random = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+
+  const born = new WeakMap(); // animation -> virtual time it was first seen
+  vt.ticks.push(() => {
+    const run = queue;
+    queue = new Map();
+    for (const cb of run.values()) cb(vt.now);
+    for (const anim of document.getAnimations()) {
+      if (!born.has(anim)) {
+        born.set(anim, vt.now);
+        anim.pause();
+      }
+      anim.currentTime = vt.now - born.get(anim);
+    }
+  });
+})();
