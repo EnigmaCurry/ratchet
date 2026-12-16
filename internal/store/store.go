@@ -230,6 +230,7 @@ func (s *SQLiteStore) migrate() error {
 		{"pods.auto_lock_seconds", `ALTER TABLE pods ADD COLUMN auto_lock_seconds INTEGER NOT NULL DEFAULT 0`},
 		{"pods.sort_order", `ALTER TABLE pods ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`},
 		{"pods.preview_key", `ALTER TABLE pods ADD COLUMN preview_key TEXT NOT NULL DEFAULT ''`},
+		{"pods.extra_packages", `ALTER TABLE pods ADD COLUMN extra_packages TEXT NOT NULL DEFAULT '[]'`},
 		{"auth_bootstrap_tokens.role", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN role TEXT NOT NULL DEFAULT ''`},
 		{"auth_bootstrap_tokens.invited_by", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN invited_by TEXT NOT NULL DEFAULT ''`},
 		{"auth_bootstrap_tokens.max_pods", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN max_pods INTEGER NOT NULL DEFAULT 0`},
@@ -402,6 +403,18 @@ func unmarshalStringSlice(s string) []string {
 	out := []string{}
 	if s != "" {
 		_ = json.Unmarshal([]byte(s), &out)
+	}
+	return out
+}
+
+func unmarshalOptionalStringSlice(s string) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(s), &out); err != nil || len(out) == 0 {
+		return nil
 	}
 	return out
 }

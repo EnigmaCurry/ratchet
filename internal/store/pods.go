@@ -9,9 +9,10 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const podColumns = `id, owner_user_id, slug, display_name, created_by, sandbox_image, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, ssh_enabled, auto_lock_seconds, sort_order, created_at`
+const podColumns = `id, owner_user_id, slug, display_name, created_by, sandbox_image, extra_packages, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, ssh_enabled, auto_lock_seconds, sort_order, created_at`
 
 func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
+	var extraPackagesJSON sql.NullString
 	var envJSON, disabledJSON, allowedJSON string
 	var privileged, allowPriv, idleReap int
 	var cpuLimit float64
@@ -22,13 +23,18 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	var createdAt int64
 	if err := sc.Scan(
 		&p.ID, &p.OwnerUserID, &p.Slug, &p.DisplayName, &p.CreatedBy, &p.SandboxImage,
-		&envJSON, &disabledJSON, &privileged, &allowPriv, &allowedJSON, &idleReap,
+		&extraPackagesJSON, &envJSON, &disabledJSON, &privileged, &allowPriv, &allowedJSON, &idleReap,
 		&cpuLimit, &memLimitMB, &encrypted, &encryptedDEK, &sshEnabled, &autoLockS, &sortOrder, &createdAt,
 	); err != nil {
 		return err
 	}
 	if p.OwnerUserID == "" && p.CreatedBy != "" {
 		p.OwnerUserID = p.CreatedBy
+	}
+	if extraPackagesJSON.Valid {
+		p.ExtraPackages = unmarshalOptionalStringSlice(extraPackagesJSON.String)
+	} else {
+		p.ExtraPackages = nil
 	}
 	p.Encrypted = encrypted != 0
 	p.EncryptedDEK = encryptedDEK
@@ -57,6 +63,11 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	if err := validateSlugOrName(pod.Slug, "pod slug"); err != nil {
 		return model.Pod{}, err
 	}
+	cleanExtraPkgs, err := model.ValidateAptPackages(pod.ExtraPackages)
+	if err != nil {
+		return model.Pod{}, fmt.Errorf("store: %w", err)
+	}
+	pod.ExtraPackages = cleanExtraPkgs
 	if pod.ID == "" {
 		pod.ID = newUUID()
 	}
@@ -73,7 +84,7 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 
 	var existing string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM pods WHERE owner_user_id = ? AND slug = ?`, pod.OwnerUserID, pod.Slug).Scan(&existing)
+	err = s.db.QueryRowContext(ctx, `SELECT id FROM pods WHERE owner_user_id = ? AND slug = ?`, pod.OwnerUserID, pod.Slug).Scan(&existing)
 	if err == nil {
 		return model.Pod{}, fmt.Errorf("store: pod slug %q already exists", pod.Slug)
 	}
@@ -91,8 +102,9 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 		}
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		pod.ID, pod.OwnerUserID, pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
+		marshalStringSlice(pod.ExtraPackages),
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
@@ -187,12 +199,17 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	if err := validateSlugOrName(pod.Slug, "pod slug"); err != nil {
 		return model.Pod{}, err
 	}
+	cleanExtraPkgs, err := model.ValidateAptPackages(pod.ExtraPackages)
+	if err != nil {
+		return model.Pod{}, fmt.Errorf("store: %w", err)
+	}
+	pod.ExtraPackages = cleanExtraPkgs
 
 	var existingOwner string
 	var encInt int
 	var existingEnvRaw string
 	var existingSortOrder int
-	err := s.db.QueryRowContext(ctx, `SELECT owner_user_id, encrypted, env_json, sort_order FROM pods WHERE id = ?`, pod.ID).Scan(&existingOwner, &encInt, &existingEnvRaw, &existingSortOrder)
+	err = s.db.QueryRowContext(ctx, `SELECT owner_user_id, encrypted, env_json, sort_order FROM pods WHERE id = ?`, pod.ID).Scan(&existingOwner, &encInt, &existingEnvRaw, &existingSortOrder)
 	if err == sql.ErrNoRows {
 		return model.Pod{}, ErrNotFound
 	}
@@ -220,8 +237,9 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, auto_lock_seconds=?, sort_order=? WHERE id=?`,
+		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, extra_packages=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, auto_lock_seconds=?, sort_order=? WHERE id=?`,
 		pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
+		marshalStringSlice(pod.ExtraPackages),
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
@@ -239,6 +257,30 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 
 	// Preserve the persisted created_at on the returned pod.
 	return s.GetPod(ctx, pod.ID)
+}
+
+// UpdatePodExtraPackages updates ONLY the extra_packages column on an existing
+// Pod (validating pkgs via model.ValidateAptPackages) without touching env_json
+// or any other Pod column, avoiding any encrypted-Pod env_json TOCTOU race.
+func (s *SQLiteStore) UpdatePodExtraPackages(ctx context.Context, podID string, pkgs []string) (model.Pod, error) {
+	if strings.TrimSpace(podID) == "" {
+		return model.Pod{}, fmt.Errorf("store: pod id must not be empty")
+	}
+	cleanPkgs, err := model.ValidateAptPackages(pkgs)
+	if err != nil {
+		return model.Pod{}, fmt.Errorf("store: %w", err)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE pods SET extra_packages = ? WHERE id = ?`,
+		marshalStringSlice(cleanPkgs), podID,
+	)
+	if err != nil {
+		return model.Pod{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return model.Pod{}, ErrNotFound
+	}
+	return s.GetPod(ctx, podID)
 }
 
 // DeletePod removes a pod (bots, messages, mailbox, checkpoints cascade).

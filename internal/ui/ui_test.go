@@ -1938,3 +1938,258 @@ vm.runInContext(process.env.SSH_SECTION, sandbox);
 		t.Fatalf("SSH Access pairing UI VM test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestPodExtraPackagesBuildAndGating(t *testing.T) {
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for Pod Extra Packages UI VM test")
+	}
+
+	h := Handler()
+	getAsset := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	css := getAsset("/styles.css")
+	for _, selector := range []string{".pod-extra-packages-field", ".pod-packages-build-log", ".pill.error"} {
+		if !strings.Contains(css, selector) {
+			t.Fatalf("styles.css missing %s rule", selector)
+		}
+	}
+
+	appJS := getAsset("/app.js")
+	startMarker := "// 9a1b. Pod Extra Packages (apt) builder"
+	endMarker := "// 9a2. Pod Binaries pane (mise toolchains + PATH scan)"
+	sIdx := strings.Index(appJS, startMarker)
+	eIdx := strings.Index(appJS, endMarker)
+	if sIdx < 0 || eIdx < 0 || eIdx <= sIdx {
+		t.Fatalf("could not slice Section 9a1b from app.js (sIdx=%d, eIdx=%d)", sIdx, eIdx)
+	}
+	pkgSection := appJS[sIdx:eIdx]
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+let toasts = [];
+let fetchCalls = [];
+let nextFetchImpl = null;
+let vmPaneLoads = 0;
+let binPaneLoads = 0;
+
+const inputEl = {
+  value: "",
+  readOnly: false,
+  _listeners: {},
+  addEventListener(ev, fn) { this._listeners[ev] = fn; },
+  triggerInput() { if (this._listeners.input) this._listeners.input(); },
+};
+const btnEl = {
+  disabled: false,
+  dataset: {},
+  textContent: "Build & Apply",
+};
+const clearBtnEl = {
+  disabled: false,
+  hidden: true,
+};
+const statusEl = {
+  textContent: "Base image active",
+  className: "pill reaped",
+};
+const logEl = {
+  hidden: true,
+  textContent: "",
+  scrollTop: 0,
+  get scrollHeight() { return this.textContent.length; },
+};
+
+const modalRoot = {
+  querySelector(sel) {
+    if (sel === "#pod-extra-packages-input") return inputEl;
+    if (sel === "#pod-build-packages-btn") return btnEl;
+    if (sel === "#pod-clear-packages-btn") return clearBtnEl;
+    if (sel === "#pod-packages-build-status") return statusEl;
+    if (sel === "#pod-packages-build-log") return logEl;
+    return null;
+  },
+};
+
+const podObj = {
+  id: "pod-1",
+  slug: "studio",
+  owner_user_id: "u-alice",
+  member_role: "owner",
+  sandbox_image: "ratchet-sandbox:latest",
+  extra_packages: [],
+  encrypted: true,
+  locked: false,
+  vm_status: { state: "active", image: "ratchet-sandbox:latest" },
+};
+
+const sandbox = {
+  TextDecoder,
+  POD_LOCKED_EMOJI: "🔒",
+  state: { me: { user: "u-alice", role: "user" }, pods: [podObj] },
+  $: (sel) => (sel === "#modal-root" ? modalRoot : null),
+  esc,
+  escAttr: esc,
+  isPodLocked: (p) => Boolean(p && p.encrypted && p.locked),
+  toast: (msg, kind) => { toasts.push({ msg, kind }); },
+  loadPodVMPane: () => { vmPaneLoads++; },
+  loadPodBinariesPane: () => { binPaneLoads++; },
+  fetch: async (url, opts) => {
+    fetchCalls.push({ url, opts });
+    return nextFetchImpl(url, opts);
+  },
+};
+
+vm.createContext(sandbox);
+vm.runInContext(process.env.PKG_SECTION, sandbox);
+
+function makeChunkedNDJSONResponse(chunks) {
+  const encoder = new TextEncoder();
+  let idx = 0;
+  return {
+    ok: true,
+    status: 200,
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (idx >= chunks.length) return { done: true, value: undefined };
+            const val = encoder.encode(chunks[idx++]);
+            return { done: false, value: val };
+          },
+        };
+      },
+    },
+  };
+}
+
+(async () => {
+  // 1. Input parsing & strict Debian validation:
+  const parsed = vm.runInContext('parsePodAptPackagesInput("emacs-nox, ffmpeg\\n  ripgrep  emacs-nox\\tsqlite3")', sandbox);
+  assert.deepEqual(Array.from(parsed), ["emacs-nox", "ffmpeg", "ripgrep", "sqlite3"]);
+
+  const okCheck = vm.runInContext('validatePodAptPackages(["emacs-nox", "g++", "python3.12-venv"])', sandbox);
+  assert.equal(okCheck.ok, true);
+  assert.deepEqual(Array.from(okCheck.packages), ["emacs-nox", "g++", "python3.12-venv"]);
+
+  for (const bad of ["emacs-nox; rm -rf /", "--option", "pkg=1.0", "../foo", "UPPER", "a\nb"]) {
+    sandbox.badItem = bad;
+    const res = vm.runInContext("validatePodAptPackages([badItem])", sandbox);
+    assert.equal(res.ok, false, "expected invalid package rejection for " + bad);
+  }
+
+  // 2. Non-owner gating (editor & viewer cannot see textarea/button or trigger build):
+  podObj.member_role = "editor";
+  const editorHTML = vm.runInContext("renderPodExtraPackagesSection(state.pods[0])", sandbox);
+  assert.ok(editorHTML.includes('data-non-owner-packages="1"'));
+  assert.ok(!editorHTML.includes("pod-extra-packages-input"));
+  assert.ok(!editorHTML.includes('data-action="pod-build-packages"'));
+  const editorBuilt = await vm.runInContext('buildPodPackages("pod-1")', sandbox);
+  assert.equal(editorBuilt, false);
+  assert.equal(fetchCalls.length, 0);
+
+  // 3. Locked encrypted Pod gating:
+  podObj.member_role = "owner";
+  podObj.locked = true;
+  const lockedHTML = vm.runInContext("renderPodExtraPackagesSection(state.pods[0])", sandbox);
+  assert.ok(lockedHTML.includes('data-locked-packages="1"'));
+  assert.ok(!lockedHTML.includes("pod-extra-packages-input"));
+  const lockedBuilt = await vm.runInContext('buildPodPackages("pod-1")', sandbox);
+  assert.equal(lockedBuilt, false);
+  assert.equal(fetchCalls.length, 0);
+
+  // 4. Unlocked owner render + live chunked NDJSON streaming + XSS-safe textContent log:
+  podObj.locked = false;
+  const ownerHTML = vm.runInContext("renderPodExtraPackagesSection(state.pods[0])", sandbox);
+  assert.ok(ownerHTML.includes('id="pod-extra-packages-input"'));
+  assert.ok(ownerHTML.includes('data-action="pod-build-packages"'));
+
+  sandbox.modalRoot = modalRoot;
+  vm.runInContext("wirePodExtraPackagesControls(modalRoot, state.pods[0])", sandbox);
+  inputEl.value = "emacs-nox, ffmpeg";
+  inputEl.triggerInput();
+  assert.equal(btnEl.textContent, "Build & Apply");
+
+  let sawBuildingMidStream = false;
+  nextFetchImpl = async () => {
+    sawBuildingMidStream = btnEl.disabled && btnEl.textContent === "Building…" && inputEl.readOnly;
+    return makeChunkedNDJSONResponse([
+      '{"type":"log","line":"Step 1/5 : FROM ratchet-sandbox:latest"}\n{"type":"log","line":"Mirror <script>alert(1)<',
+      '/script> ok"}\n{"type":"done","image":"ratchet-pod-img-studio:latest","packages":["emacs-nox","ffmpeg"],"restarted":true}\n',
+    ]);
+  };
+
+  const okBuild = await vm.runInContext('buildPodPackages("pod-1")', sandbox);
+  assert.equal(okBuild, true);
+  assert.equal(sawBuildingMidStream, true);
+  assert.equal(fetchCalls.length, 1);
+  assert.deepEqual(JSON.parse(fetchCalls[0].opts.body), { packages: ["emacs-nox", "ffmpeg"], restart: true });
+  assert.deepEqual(Array.from(podObj.extra_packages), ["emacs-nox", "ffmpeg"]);
+  assert.equal(podObj.vm_status.image, "ratchet-pod-img-studio:latest");
+  assert.equal(podObj.vm_status.state, "reaped");
+  assert.equal(btnEl.disabled, false);
+  assert.equal(btnEl.textContent, "Rebuild");
+  assert.equal(clearBtnEl.hidden, false);
+  assert.ok(logEl.textContent.includes("Step 1/5 : FROM ratchet-sandbox:latest"));
+  assert.ok(logEl.textContent.includes("Mirror <script>alert(1)</script> ok"));
+  assert.equal(logEl.scrollTop, logEl.scrollHeight);
+  assert.ok(vmPaneLoads >= 1 && binPaneLoads >= 1);
+
+  // 5. Streamed error event preserves saved extra_packages and marks pill error:
+  inputEl.value = "nonexistent-pkg";
+  inputEl.triggerInput();
+  assert.equal(btnEl.textContent, "Build & Apply");
+  nextFetchImpl = async () => makeChunkedNDJSONResponse([
+    '{"type":"log","line":"Reading package lists..."}\n',
+    '{"type":"error","error":"E: Unable to locate package nonexistent-pkg"}\n',
+  ]);
+  const errBuild = await vm.runInContext('buildPodPackages("pod-1")', sandbox);
+  assert.equal(errBuild, false);
+  assert.deepEqual(Array.from(podObj.extra_packages), ["emacs-nox", "ffmpeg"]);
+  assert.equal(statusEl.className, "pill error");
+  assert.ok(logEl.textContent.includes("ERROR: E: Unable to locate package nonexistent-pkg"));
+
+  // 6. Clearing textarea transitions button to "Clear & Reset" and reverts to base image:
+  inputEl.value = "";
+  inputEl.triggerInput();
+  assert.equal(btnEl.textContent, "Clear & Reset");
+  nextFetchImpl = async () => makeChunkedNDJSONResponse([
+    '{"type":"log","line":"Cleared extra apt packages"}\n',
+    '{"type":"done","image":"","packages":[],"restarted":true}\n',
+  ]);
+  const clearBuild = await vm.runInContext('buildPodPackages("pod-1")', sandbox);
+  assert.equal(clearBuild, true);
+  assert.deepEqual(Array.from(podObj.extra_packages), []);
+  assert.equal(btnEl.textContent, "Build & Apply");
+  assert.equal(clearBtnEl.hidden, true);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "PKG_SECTION="+pkgSection)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Pod Extra Packages UI VM test failed: %v\n%s", err, string(out))
+	}
+}

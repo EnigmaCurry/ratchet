@@ -449,6 +449,125 @@ func (c *DockerClient) PullImage(ctx context.Context, image string) error {
 	return nil
 }
 
+// BuildImage streams a tar build context containing a Dockerfile to
+// POST /build?t=<tag>&rm=true&forcerm=true, invoking onLog for each non-blank
+// NDJSON stream/status line and returning an error on HTTP errors or build
+// stream error frames.
+func (c *DockerClient) BuildImage(ctx context.Context, tag string, tarContext io.Reader, onLog func(line string)) error {
+	u := url.URL{
+		Scheme:   c.scheme,
+		Host:     c.host,
+		Path:     "/build",
+		RawQuery: "t=" + url.QueryEscape(tag) + "&rm=true&forcerm=true",
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), tarContext)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-tar")
+
+	resp, err := c.httpc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusForbidden {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		detail := strings.TrimSpace(string(raw))
+		msg := `docker-socket-proxy returned 403 Forbidden on POST /build: enable BUILD=1 on docker-socket-proxy (set BUILD: "1" in deploy/docker-compose.yml)`
+		if detail != "" {
+			msg += " (" + detail + ")"
+		}
+		return &DockerError{Status: http.StatusForbidden, Message: msg}
+	}
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		return &DockerError{Status: resp.StatusCode, Message: strings.TrimSpace(string(msg))}
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+	for scanner.Scan() {
+		rawLine := strings.TrimSpace(scanner.Text())
+		if rawLine == "" {
+			continue
+		}
+		var ev struct {
+			Stream      string `json:"stream"`
+			Status      string `json:"status"`
+			ID          string `json:"id"`
+			Error       string `json:"error"`
+			ErrorDetail struct {
+				Message string `json:"message"`
+			} `json:"errorDetail"`
+		}
+		if err := json.Unmarshal([]byte(rawLine), &ev); err != nil {
+			return fmt.Errorf("docker build %q: decode stream: %w", tag, err)
+		}
+		if ev.Stream != "" {
+			for _, sub := range strings.Split(ev.Stream, "\n") {
+				sub = strings.TrimRight(sub, "\r")
+				if strings.TrimSpace(sub) != "" && onLog != nil {
+					onLog(sub)
+				}
+			}
+		} else if st := strings.TrimSpace(ev.Status); st != "" && onLog != nil {
+			if id := strings.TrimSpace(ev.ID); id != "" {
+				onLog(id + ": " + st)
+			} else {
+				onLog(st)
+			}
+		}
+		errMsg := strings.TrimSpace(ev.Error)
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(ev.ErrorDetail.Message)
+		}
+		if errMsg != "" {
+			return fmt.Errorf("docker build %q: %s", tag, errMsg)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("docker build %q: read stream: %w", tag, err)
+	}
+	return nil
+}
+
+// RemoveImage deletes a Docker image by tag or ID (`DELETE /images/<image>`),
+// treating 404 Not Found as nil.
+func (c *DockerClient) RemoveImage(ctx context.Context, image string, force bool) error {
+	u := url.URL{
+		Scheme:  c.scheme,
+		Host:    c.host,
+		Path:    "/images/" + image,
+		RawPath: "/images/" + url.PathEscape(image),
+	}
+	if force {
+		q := url.Values{}
+		q.Set("force", "true")
+		u.RawQuery = q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		return &DockerError{Status: resp.StatusCode, Message: strings.TrimSpace(string(msg))}
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
 // InspectContainer inspects a container by name or id, or returns ErrNotFound.
 func (c *DockerClient) InspectContainer(ctx context.Context, nameOrID string) (*ContainerInspect, error) {
 	var out ContainerInspect

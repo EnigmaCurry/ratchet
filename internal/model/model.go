@@ -319,6 +319,7 @@ type Pod struct {
 	DisplayName             string            `json:"display_name"`
 	CreatedBy               string            `json:"created_by"`
 	SandboxImage            string            `json:"sandbox_image"`
+	ExtraPackages           []string          `json:"extra_packages,omitempty"`
 	Env                     map[string]string `json:"env"`
 	DisabledSkills          []string          `json:"disabled_skills"`
 	Privileged              bool              `json:"privileged"`

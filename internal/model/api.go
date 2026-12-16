@@ -211,8 +211,17 @@ type KillProcessRequest struct {
 // PodWithDetails bundles a Pod with its bots and live VM status for GET /api/pods.
 type PodWithDetails struct {
 	Pod
-	VMStatus PodVMStatus `json:"vm_status"`
-	Bots     []Bot       `json:"bots"`
+	MemberRole PodRole     `json:"member_role,omitempty"`
+	VMStatus   PodVMStatus `json:"vm_status"`
+	Bots       []Bot       `json:"bots"`
+}
+
+// BuildPodPackagesRequest is posted to POST /api/pods/{podID}/packages/build.
+// When Packages is nil, the Pod's persisted ExtraPackages are rebuilt. Restart
+// defaults to true when omitted.
+type BuildPodPackagesRequest struct {
+	Packages *[]string `json:"packages,omitempty"`
+	Restart  *bool     `json:"restart,omitempty"`
 }
 
 // ReorderPodsRequest is posted to PUT /api/pods/order to persist a new

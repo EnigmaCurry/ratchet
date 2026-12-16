@@ -250,6 +250,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}", s.withPodAccess(model.PodRoleViewer, s.handleGetPod))
 	authed.HandleFunc("PUT /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePod))
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleDeletePod))
+	authed.HandleFunc("POST /api/pods/{podID}/packages/build", s.withPodAccess(model.PodRoleOwner, s.handleBuildPodPackages))
 	authed.HandleFunc("GET /api/pods/{podID}/preview", s.handleGetPodPreview)
 	authed.HandleFunc("GET /api/pods/{podID}/preview/cdp", s.handlePodPreviewCDPWS)
 	authed.HandleFunc("POST /api/pods/{podID}/preview/screenshot", s.handlePodPreviewScreenshot)
@@ -1001,9 +1002,10 @@ func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out = append(out, model.PodWithDetails{
-			Pod:      p,
-			VMStatus: vm,
-			Bots:     bots,
+			Pod:        p,
+			MemberRole: s.resolvePodMemberRole(r.Context(), p, u),
+			VMStatus:   vm,
+			Bots:       bots,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1081,6 +1083,7 @@ type podMutationRequest struct {
 	CPULimitPtr      *float64           `json:"cpu_limit"`
 	MemoryLimitMBPtr *int64             `json:"memory_limit_mb"`
 	SSHEnabledPtr    *bool              `json:"ssh_enabled,omitempty"`
+	ExtraPackagesPtr *[]string          `json:"extra_packages,omitempty"`
 }
 
 func (s *Server) validatePodLimits(cpu float64, memMB int64) error {
@@ -1214,6 +1217,14 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 	if body.SSHEnabledPtr != nil {
 		req.SSHEnabled = *body.SSHEnabledPtr
 	}
+	if body.ExtraPackagesPtr != nil {
+		cleanPkgs, err := model.ValidateAptPackages(*body.ExtraPackagesPtr)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.ExtraPackages = cleanPkgs
+	}
 	if err := s.validatePodLimits(req.CPULimit, req.MemoryLimitMB); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1345,12 +1356,14 @@ func (s *Server) handleGetPod(w http.ResponseWriter, r *http.Request) {
 		s.writeStoreError(w, err)
 		return
 	}
+	u := s.resolveUserReadOnly(r.Context(), s.deps.UserFromContext(r.Context()))
 	vm := s.podVMStatus(r.Context(), pod)
 	pod.Locked = vm.Locked
 	writeJSON(w, http.StatusOK, model.PodWithDetails{
-		Pod:      pod,
-		VMStatus: vm,
-		Bots:     bots,
+		Pod:        pod,
+		MemberRole: s.resolvePodMemberRole(r.Context(), pod, u),
+		VMStatus:   vm,
+		Bots:       bots,
 	})
 }
 
@@ -1388,6 +1401,20 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		req.SSHEnabled = *body.SSHEnabledPtr
 	} else {
 		req.SSHEnabled = existing.SSHEnabled
+	}
+	if body.ExtraPackagesPtr != nil {
+		if s.isPodLocked(existing) {
+			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		cleanPkgs, err := model.ValidateAptPackages(*body.ExtraPackagesPtr)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.ExtraPackages = cleanPkgs
+	} else {
+		req.ExtraPackages = existing.ExtraPackages
 	}
 	if err := s.validatePodLimits(req.CPULimit, req.MemoryLimitMB); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -3354,6 +3381,8 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 
 	// Restore any embedded Pod archive manifest (bots, config, chat history,
 	// blobs, media). A malformed manifest is a 400 (rolled back when requested).
+	preRestorePod := pod
+	manifestRestored := false
 	restoredBots := []string{}
 	if restored, present, rerr := s.restorePodArchiveFromWorkspace(r.Context(), pod); rerr != nil {
 		if rollbackOnErr {
@@ -3378,7 +3407,11 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, rerr.Error())
 		return
 	} else if present {
+		manifestRestored = true
 		restoredBots = restored
+		if refreshed, gerr := s.deps.Store.GetPod(r.Context(), pod.ID); gerr == nil {
+			pod = refreshed
+		}
 	}
 
 	restoredSet := map[string]bool{}
@@ -3386,9 +3419,10 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 		restoredSet[n] = true
 	}
 
-	// Re-discover restored /workspace/bots/<name> directories as bot records.
+	// Re-discover restored /workspace/bots/<name> directories as bot records
+	// using the already-running extraction container before resetting it below.
 	discoveredBots := []string{}
-	if entries, lerr := s.deps.Sandbox.ListWorkspaceDir(r.Context(), pod, "/workspace/bots"); lerr == nil {
+	if entries, lerr := s.deps.Sandbox.ListWorkspaceDir(r.Context(), preRestorePod, "/workspace/bots"); lerr == nil {
 		existingBots, berr := s.deps.Store.ListBotsByPod(r.Context(), pod.ID)
 		existingNames := map[string]bool{}
 		if berr == nil {
@@ -3414,6 +3448,14 @@ func (s *Server) handleImportWorkspace(w http.ResponseWriter, r *http.Request) {
 			}
 			discoveredBots = append(discoveredBots, ent.Name)
 		}
+	}
+
+	// If the restored archive manifest populated extra_packages, altered the
+	// sandbox image, or updated container env/resource limits, reset the
+	// temporary base-image extraction container so the next boot uses/builds
+	// the Pod's configured image and runtime environment.
+	if manifestRestored && podContainerRuntimeChanged(preRestorePod, pod) {
+		_ = s.deps.Sandbox.ResetPodVM(r.Context(), pod)
 	}
 
 	if pod.Encrypted && s.deps.Vault != nil {

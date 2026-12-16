@@ -268,6 +268,7 @@
         display_name: pd.name || slug,
         created_by: world.me.user,
         sandbox_image: "ratchet-sandbox:latest",
+        extra_packages: Array.isArray(pd.extra_packages) ? pd.extra_packages.slice() : [],
         env: {},
         disabled_skills: [],
         privileged: false,
@@ -586,6 +587,61 @@
     }
     if (method === "GET" && is("pods", "*", "terminal", "status")) return json(200, { active: false });
     if (method === "GET" && is("pods", "*", "webhooks")) return json(200, []);
+    if (method === "POST" && is("pods", "*", "packages", "build")) {
+      const p = findPod(s[1]);
+      if (!p) return json(404, { error: "pod not found" });
+      if (p.locked) return json(423, { error: "Pod workspace is locked" });
+      const rawPkgs = body && Array.isArray(body.packages) ? body.packages : p.extra_packages || [];
+      const pkgRe = /^[a-z0-9][a-z0-9+.-]{0,63}$/;
+      const clean = [];
+      for (const raw of rawPkgs) {
+        const pkg = String(raw ?? "").trim();
+        if (!pkg) continue;
+        if (!pkgRe.test(pkg) || /[\r\n]/.test(String(raw ?? ""))) {
+          return json(400, { error: `invalid apt package name "${pkg}"` });
+        }
+        if (!clean.includes(pkg)) clean.push(pkg);
+      }
+      if (clean.length > 64) return json(400, { error: "too many apt packages: maximum is 64" });
+      const restart = !body || body.restart !== false;
+      p.extra_packages = clean;
+      const safeSlug =
+        String(p.slug || "pod")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 63)
+          .replace(/-+$/g, "") || "pod";
+      const tag = clean.length > 0 ? `ratchet-pod-img-${safeSlug}-demo0001:latest` : "";
+      const events =
+        clean.length > 0
+          ? [
+              { type: "log", line: `Step 1/5 : FROM ${p.sandbox_image || "ratchet-sandbox:latest"}` },
+              { type: "log", line: `Step 4/5 : RUN apt-get update && apt-get install -y --no-install-recommends ${clean.join(" ")}` },
+              { type: "log", line: "Step 5/5 : USER 1000:1000" },
+              { type: "log", line: `Successfully tagged ${tag}` },
+              { type: "done", image: tag, packages: clean, restarted: restart },
+            ]
+          : [
+              { type: "log", line: `Cleared extra apt packages; reverted to base image ${p.sandbox_image || "ratchet-sandbox:latest"}` },
+              { type: "done", image: "", packages: [], restarted: restart },
+            ];
+      if (restart) setVM(p, "reaped", { image: tag || p.sandbox_image || "ratchet-sandbox:latest" });
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(c) {
+          for (const ev of events) {
+            await sleepRaw(45);
+            c.enqueue(enc.encode(JSON.stringify(ev) + "\n"));
+          }
+          c.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" },
+      });
+    }
     if (method === "GET" && is("bots", "*")) {
       try {
         return json(200, findBot(s[1]).bot);

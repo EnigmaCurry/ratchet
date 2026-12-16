@@ -12028,6 +12028,7 @@ function openPodModal(existing, opts = {}) {
           ${field("Max CPU (cores)", `<input type="number" name="cpu_limit" min="0" step="0.05" ${cpuMaxAttr} value="${escAttr(initCPU)}" placeholder="Unlimited">`, cpuHint)}
           ${field("Max Memory (MB)", `<input type="number" name="memory_limit_mb" min="0" step="64" ${memMaxAttr} value="${escAttr(initMem)}" placeholder="Unlimited">`, memHint)}
         </div>
+        ${renderPodExtraPackagesSection(p, { isNew })}
         ${
           !isNew && lockedNow
             ? field(
@@ -12135,6 +12136,7 @@ function openPodModal(existing, opts = {}) {
       if (sshCb) sshCb.addEventListener("change", syncSSHHint);
       if (slugInp) slugInp.addEventListener("input", syncSSHHint);
       syncSSHHint();
+      wirePodExtraPackagesControls(root, p, { isNew });
       const form = root.querySelector("form");
       if (form) {
         form.addEventListener(
@@ -12535,6 +12537,368 @@ async function loadPodVMPane(podId, root) {
       </div>`;
   } catch (e) {
     pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 9a1b. Pod Extra Packages (apt) builder
+// ---------------------------------------------------------------------------
+
+const APT_PKG_NAME_RE = /^[a-z0-9][a-z0-9+.-]{0,63}$/;
+const MAX_POD_APT_PACKAGES = 64;
+const podPackagesBuildInFlight = new Set();
+
+function isPodOwner(pod) {
+  if (!pod) return false;
+  if (pod.member_role) return pod.member_role === "owner";
+  const me = state.me || {};
+  const owner = String(pod.owner_user_id || pod.created_by || "").trim();
+  if (!owner) return !me.user || Boolean(me.role === "admin");
+  const myId = String(me.user || me.username || "").trim();
+  if (!myId) return true;
+  return owner === myId;
+}
+
+function parsePodAptPackagesInput(text) {
+  const raw = String(text || "").split(/[\s,]+/);
+  const seen = new Set();
+  const out = [];
+  for (const tok of raw) {
+    const pkg = tok.trim();
+    if (!pkg || seen.has(pkg)) continue;
+    seen.add(pkg);
+    out.push(pkg);
+  }
+  return out;
+}
+
+function validatePodAptPackages(pkgs) {
+  const list = Array.isArray(pkgs) ? pkgs : [];
+  if (list.length > 4096) {
+    return { ok: false, error: `Too many apt packages (maximum ${MAX_POD_APT_PACKAGES}).` };
+  }
+  const seen = new Set();
+  const clean = [];
+  for (const item of list) {
+    const raw = String(item ?? "");
+    if (/[\r\n]/.test(raw)) {
+      return { ok: false, error: `Invalid apt package name "${raw}": newlines are not allowed.` };
+    }
+    const pkg = raw.trim();
+    if (!pkg) continue;
+    if (!APT_PKG_NAME_RE.test(pkg)) {
+      return {
+        ok: false,
+        error: `Invalid apt package name "${pkg}": must match ^[a-z0-9][a-z0-9+.-]{0,63}$ (lowercase Debian package name, no flags, spaces, or version pins).`,
+      };
+    }
+    if (!seen.has(pkg)) {
+      seen.add(pkg);
+      clean.push(pkg);
+    }
+    if (clean.length > MAX_POD_APT_PACKAGES) {
+      return { ok: false, error: `Too many apt packages (maximum ${MAX_POD_APT_PACKAGES}).` };
+    }
+  }
+  return { ok: true, packages: clean };
+}
+
+function sameAptPackageList(a, b) {
+  const x = Array.isArray(a) ? a : [];
+  const y = Array.isArray(b) ? b : [];
+  if (x.length !== y.length) return false;
+  for (let i = 0; i < x.length; i++) {
+    if (x[i] !== y[i]) return false;
+  }
+  return true;
+}
+
+function podPackagesBuildButtonLabel(parsedPkgs, savedPkgs, building = false) {
+  if (building) return "Building…";
+  const parsed = Array.isArray(parsedPkgs) ? parsedPkgs : [];
+  const saved = Array.isArray(savedPkgs) ? savedPkgs : [];
+  if (parsed.length === 0 && saved.length > 0) return "Clear & Reset";
+  if (parsed.length > 0 && sameAptPackageList(parsed, saved)) return "Rebuild";
+  return "Build & Apply";
+}
+
+function renderPodExtraPackagesSection(pod, { isNew = false } = {}) {
+  if (isNew) {
+    return `<div class="field pod-extra-packages-field">
+      <label>Extra Packages (<code>apt</code>)</label>
+      <div class="vault-pod-box small muted" data-new-pod-packages="1">Create the Pod first, then build and layer extra Ubuntu <code>apt</code> packages onto its sandbox image in <b>Pod Settings → Runtime</b>.</div>
+    </div>`;
+  }
+  const locked = isPodLocked(pod);
+  if (!isPodOwner(pod)) {
+    const activeNote =
+      !locked && Array.isArray(pod.extra_packages) && pod.extra_packages.length > 0
+        ? ` Active packages: <code>${esc(pod.extra_packages.join(", "))}</code>.`
+        : "";
+    return `<div class="field pod-extra-packages-field">
+      <label>Extra Packages (<code>apt</code>)</label>
+      <div class="vault-pod-box small muted" data-non-owner-packages="1">Only Pod owners can build or modify extra <code>apt</code> packages.${activeNote}</div>
+    </div>`;
+  }
+  if (locked) {
+    return `<div class="field pod-extra-packages-field">
+      <label>Extra Packages (<code>apt</code>)</label>
+      <div class="vault-pod-box small muted" data-locked-packages="1">${POD_LOCKED_EMOJI} Encrypted Pod is locked — unlock this Pod to configure or build extra <code>apt</code> packages.</div>
+    </div>`;
+  }
+
+  const savedPkgs = Array.isArray(pod.extra_packages) ? pod.extra_packages : [];
+  const building = podPackagesBuildInFlight.has(pod.id);
+  const baseImg = String(pod.sandbox_image || "ratchet-sandbox:latest").trim() || "ratchet-sandbox:latest";
+  const initLabel = podPackagesBuildButtonLabel(savedPkgs, savedPkgs, building);
+  const statusText = building
+    ? "Building derived image…"
+    : savedPkgs.length > 0
+      ? `${savedPkgs.length} active package${savedPkgs.length === 1 ? "" : "s"} layered`
+      : "Base image active";
+  const statusClass = building ? "pill booting" : savedPkgs.length > 0 ? "pill active" : "pill reaped";
+
+  return `<div class="field pod-extra-packages-field" data-pod-packages-card="${escAttr(pod.id)}">
+    <div class="pod-extra-packages-head">
+      <label for="pod-extra-packages-input">Extra Packages (<code>apt</code>)</label>
+      <span class="${statusClass}" id="pod-packages-build-status">${esc(statusText)}</span>
+    </div>
+    <textarea id="pod-extra-packages-input" class="mono" rows="3" placeholder="emacs-nox&#10;ffmpeg&#10;ripgrep" ${building ? "readonly" : ""}>${esc(savedPkgs.join("\n"))}</textarea>
+    <div class="hint">Ubuntu <code>apt</code> packages layered on top of this Pod's sandbox image (<code>${esc(baseImg)}</code>). Survives container sleep &amp; VM resets and keeps the container unprivileged (<code>UID 1000</code>). Separate package names with spaces, commas, or newlines; clear the list and click <b>Clear &amp; Reset</b> to revert to the base image.</div>
+    <div class="pod-extra-packages-actions">
+      <button type="button" class="btn small primary" id="pod-build-packages-btn" data-action="pod-build-packages" data-pod-id="${escAttr(pod.id)}" ${building ? 'disabled data-building="1"' : ""}>${esc(initLabel)}</button>
+      <button type="button" class="btn small ghost" id="pod-clear-packages-btn" data-action="pod-clear-packages" data-pod-id="${escAttr(pod.id)}" ${savedPkgs.length > 0 ? "" : "hidden"} ${building ? "disabled" : ""}>Clear &amp; Reset</button>
+    </div>
+    <pre id="pod-packages-build-log" class="pod-packages-build-log mono" hidden></pre>
+  </div>`;
+}
+
+function wirePodExtraPackagesControls(root, pod, { isNew = false } = {}) {
+  if (!root || !pod || isNew) return;
+  const pkgInp = root.querySelector("#pod-extra-packages-input");
+  const pkgBtn = root.querySelector("#pod-build-packages-btn");
+  if (!pkgInp || !pkgBtn) return;
+  pkgInp.addEventListener("input", () => {
+    if (pkgBtn.dataset.building === "1") return;
+    const curPod = (state.pods && state.pods.find((x) => x.id === pod.id)) || pod;
+    const parsed = parsePodAptPackagesInput(pkgInp.value);
+    pkgBtn.textContent = podPackagesBuildButtonLabel(parsed, curPod.extra_packages || [], false);
+  });
+}
+
+async function buildPodPackages(podId, root = $("#modal-root"), { clear = false } = {}) {
+  const pod = state.pods && state.pods.find((x) => x.id === podId);
+  if (!pod) return false;
+  if (!isPodOwner(pod)) {
+    toast("Only Pod owners can build extra apt packages.", "error");
+    return false;
+  }
+  if (isPodLocked(pod)) {
+    toast("Unlock this encrypted Pod before building extra apt packages.", "error");
+    return false;
+  }
+  if (podPackagesBuildInFlight.has(podId)) return false;
+
+  const inputEl = root ? root.querySelector("#pod-extra-packages-input") : null;
+  const btnEl = root ? root.querySelector("#pod-build-packages-btn") : null;
+  const clearBtnEl = root ? root.querySelector("#pod-clear-packages-btn") : null;
+  const statusEl = root ? root.querySelector("#pod-packages-build-status") : null;
+  const logEl = root ? root.querySelector("#pod-packages-build-log") : null;
+
+  if (clear && inputEl) {
+    inputEl.value = "";
+  }
+  const parsed = clear ? [] : parsePodAptPackagesInput(inputEl ? inputEl.value : "");
+  const check = validatePodAptPackages(parsed);
+  if (!check.ok) {
+    if (statusEl) {
+      statusEl.textContent = "Invalid package name";
+      statusEl.className = "pill error";
+    }
+    if (logEl) {
+      logEl.hidden = false;
+      logEl.textContent = "ERROR: " + check.error + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    toast(check.error, "error");
+    return false;
+  }
+
+  const appendLogLine = (line) => {
+    if (!logEl) return;
+    logEl.hidden = false;
+    logEl.textContent += String(line) + "\n";
+    logEl.scrollTop = logEl.scrollHeight;
+  };
+
+  podPackagesBuildInFlight.add(podId);
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.dataset.building = "1";
+    btnEl.textContent = "Building…";
+  }
+  if (clearBtnEl) clearBtnEl.disabled = true;
+  if (inputEl) inputEl.readOnly = true;
+  if (statusEl) {
+    statusEl.textContent = check.packages.length > 0 ? "Building derived image…" : "Reverting to base image…";
+    statusEl.className = "pill booting";
+  }
+  if (logEl) {
+    logEl.hidden = false;
+    logEl.textContent = "";
+  }
+
+  try {
+    const res = await fetch(`/api/pods/${encodeURIComponent(podId)}/packages/build`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ packages: check.packages, restart: true }),
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      if (res.status === 401) {
+        if (state.authMode === "fido" && typeof redirectToFidoLogin === "function") {
+          redirectToFidoLogin();
+        } else if (typeof markSessionExpired === "function") {
+          markSessionExpired();
+        }
+      }
+      let msg = `${res.status} ${res.statusText || "Build failed"}`.trim();
+      if (text) {
+        try {
+          const j = JSON.parse(text);
+          if (j && typeof j === "object") msg = j.error || j.message || msg;
+        } catch {
+          /* not json */
+        }
+      }
+      appendLogLine("ERROR: " + msg);
+      if (statusEl) {
+        statusEl.textContent = "Build failed";
+        statusEl.className = "pill error";
+      }
+      toast(msg, "error");
+      return false;
+    }
+
+    let doneEvent = null;
+    let streamError = "";
+    const handleNDJSONLine = (rawLine) => {
+      const trimmed = String(rawLine || "").trim();
+      if (!trimmed) return;
+      let ev;
+      try {
+        ev = JSON.parse(trimmed);
+      } catch {
+        appendLogLine(trimmed);
+        return;
+      }
+      if (!ev || typeof ev !== "object") return;
+      if (ev.type === "log" && ev.line != null) {
+        appendLogLine(String(ev.line));
+      } else if (ev.type === "error") {
+        streamError = String(ev.error || "Image build failed");
+        appendLogLine("ERROR: " + streamError);
+      } else if (ev.type === "done") {
+        doneEvent = ev;
+      }
+    };
+
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          handleNDJSONLine(line);
+        }
+      }
+      buf += decoder.decode();
+      if (buf.trim()) {
+        for (const rem of buf.split("\n")) handleNDJSONLine(rem);
+      }
+    } else {
+      const full = await res.text();
+      for (const line of full.split("\n")) handleNDJSONLine(line);
+    }
+
+    if (streamError || !doneEvent) {
+      const msg = streamError || "Package image build ended without completion event.";
+      if (statusEl) {
+        statusEl.textContent = "Build failed";
+        statusEl.className = "pill error";
+      }
+      toast(msg, "error");
+      return false;
+    }
+
+    const savedPkgs = Array.isArray(doneEvent.packages) ? doneEvent.packages : [];
+    const targetPod = (state.pods && state.pods.find((x) => x.id === podId)) || pod;
+    targetPod.extra_packages = savedPkgs;
+    if (targetPod.vm_status && typeof targetPod.vm_status === "object") {
+      targetPod.vm_status.image = doneEvent.image ? String(doneEvent.image) : String(targetPod.sandbox_image || "ratchet-sandbox:latest");
+      if (doneEvent.restarted) {
+        targetPod.vm_status.state = "reaped";
+      }
+    }
+    if (inputEl) {
+      inputEl.value = savedPkgs.join("\n");
+    }
+    if (clearBtnEl) {
+      clearBtnEl.hidden = savedPkgs.length === 0;
+    }
+    if (savedPkgs.length > 0) {
+      if (statusEl) {
+        statusEl.textContent = `✓ Built (${savedPkgs.length} pkg${savedPkgs.length === 1 ? "" : "s"})${doneEvent.restarted ? " · container reset" : ""}`;
+        statusEl.className = "pill active";
+      }
+      appendLogLine(`Done: ${doneEvent.image || "custom image"} [${savedPkgs.join(", ")}]${doneEvent.restarted ? " (container reset)" : ""}`);
+      toast(`Built & applied ${savedPkgs.length} apt package${savedPkgs.length === 1 ? "" : "s"}`, "ok");
+    } else {
+      if (statusEl) {
+        statusEl.textContent = `✓ Base image active${doneEvent.restarted ? " · container reset" : ""}`;
+        statusEl.className = "pill reaped";
+      }
+      appendLogLine(`Done: reverted to base sandbox image${doneEvent.restarted ? " (container reset)" : ""}`);
+      toast("Cleared extra packages and reverted to base image", "ok");
+    }
+    if (root && typeof loadPodVMPane === "function") {
+      void loadPodVMPane(podId, root);
+    }
+    if (root && typeof loadPodBinariesPane === "function") {
+      void loadPodBinariesPane(podId, root, { wake: false });
+    }
+    return true;
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    appendLogLine("ERROR: " + msg);
+    if (statusEl) {
+      statusEl.textContent = "Build failed";
+      statusEl.className = "pill error";
+    }
+    toast(msg, "error");
+    return false;
+  } finally {
+    podPackagesBuildInFlight.delete(podId);
+    const latestPod = (state.pods && state.pods.find((x) => x.id === podId)) || pod;
+    const curParsed = parsePodAptPackagesInput(inputEl ? inputEl.value : "");
+    if (btnEl) {
+      btnEl.disabled = false;
+      delete btnEl.dataset.building;
+      btnEl.textContent = podPackagesBuildButtonLabel(curParsed, latestPod.extra_packages || [], false);
+    }
+    if (clearBtnEl) {
+      clearBtnEl.disabled = false;
+    }
+    if (inputEl) {
+      inputEl.readOnly = false;
+    }
   }
 }
 
@@ -28492,6 +28856,12 @@ document.addEventListener("click", (e) => {
       break;
     case "reset-vm":
       resetVM(el.dataset.podId);
+      break;
+    case "pod-build-packages":
+      void buildPodPackages(el.dataset.podId, $("#modal-root"), { clear: false });
+      break;
+    case "pod-clear-packages":
+      void buildPodPackages(el.dataset.podId, $("#modal-root"), { clear: true });
       break;
     case "open-pod-top":
       openPodTopModal(el.dataset.podId);

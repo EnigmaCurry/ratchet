@@ -828,6 +828,7 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
 .pill.booting { color: var(--cyan); border-color: rgba(57, 197, 207, 0.4); background: rgba(57, 197, 207, 0.08); }
 .pill.idle { color: var(--amber); border-color: rgba(227, 179, 65, 0.4); background: rgba(227, 179, 65, 0.08); }
 .pill.reaped { color: var(--text-faint); border-color: var(--border-strong); background: transparent; }
+.pill.error { color: var(--red, #f85149); border-color: rgba(248, 81, 73, 0.45); background: rgba(248, 81, 73, 0.1); }
 .pill.privileged { color: var(--purple); border-color: rgba(180, 136, 249, 0.45); background: rgba(180, 136, 249, 0.1); }
 .pill.restart { color: var(--amber); border-color: rgba(227, 179, 65, 0.5); background: rgba(227, 179, 65, 0.12); }
 .pill.autolock-warn {
@@ -7032,4 +7033,41 @@ body.ws-narrow .ws-close-wide { display: none; }
 .chat-tile-drop-preview.is-noop .chat-tile-drop-label {
   border-color: var(--border-strong);
   color: var(--text-dim);
+}
+
+/* ---------------------------------------------- pod extra packages (apt) */
+.pod-extra-packages-field {
+  margin-bottom: 14px;
+}
+.pod-extra-packages-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.pod-extra-packages-head > label {
+  margin-bottom: 0;
+}
+.pod-extra-packages-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.pod-packages-build-log {
+  margin: 10px 0 0 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg-0, #090d14);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
 }

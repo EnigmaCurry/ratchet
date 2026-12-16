@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -111,6 +112,15 @@ type fakeDocker struct {
 	statsMemLimit  uint64
 	statsInactive  uint64
 	statsCalls     int
+
+	pulledImages   []string
+	removedImages  []string
+	buildCount     int
+	lastBuildTag   string
+	lastDockerfile string
+	buildHTTPCode  int
+	buildHTTPBody  string
+	buildStreamErr string
 }
 
 func newFakeDocker() *fakeDocker {
@@ -170,6 +180,8 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.handleNetworks(w, r, segs)
 	case "images":
 		f.handleImages(w, r, segs)
+	case "build":
+		f.handleBuild(w, r)
 	case "containers":
 		f.handleContainers(w, r, segs)
 	case "exec":
@@ -257,12 +269,113 @@ func (f *fakeDocker) handleImages(w http.ResponseWriter, r *http.Request, segs [
 		img := r.URL.Query().Get("fromImage")
 		f.mu.Lock()
 		f.images[img] = true
+		f.pulledImages = append(f.pulledImages, img)
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintf(w, `{"status":"Pulling %s"}`, img)
 		return
 	}
+	if len(segs) >= 2 && r.Method == http.MethodDelete {
+		img := strings.TrimPrefix(r.URL.Path, "/images/")
+		f.mu.Lock()
+		existed := f.images[img]
+		delete(f.images, img)
+		f.removedImages = append(f.removedImages, img)
+		f.mu.Unlock()
+		if !existed {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprintf(w, `{"message":"No such image: %s"}`, img)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `[{"Untagged":%q}]`, img)
+		return
+	}
 	http.NotFound(w, r)
+}
+
+func (f *fakeDocker) handleBuild(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
+	f.mu.Lock()
+	httpCode := f.buildHTTPCode
+	httpBody := f.buildHTTPBody
+	streamErr := f.buildStreamErr
+	f.buildCount++
+	f.mu.Unlock()
+
+	if httpCode >= 400 {
+		w.WriteHeader(httpCode)
+		if httpBody != "" {
+			_, _ = io.WriteString(w, httpBody)
+		}
+		return
+	}
+
+	tag := r.URL.Query().Get("t")
+	tr := tar.NewReader(r.Body)
+	var dockerfile string
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `{"message":"bad tar: %v"}`, err)
+			return
+		}
+		if hdr.Name == "Dockerfile" {
+			b, _ := io.ReadAll(tr)
+			dockerfile = string(b)
+		}
+	}
+	if dockerfile == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"message":"Cannot locate specified Dockerfile: Dockerfile"}`)
+		return
+	}
+
+	var baseImage string
+	for _, line := range strings.Split(dockerfile, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "FROM ") {
+			baseImage = strings.TrimSpace(strings.TrimPrefix(line, "FROM "))
+			break
+		}
+	}
+
+	f.mu.Lock()
+	f.lastBuildTag = tag
+	f.lastDockerfile = dockerfile
+	baseExists := baseImage != "" && f.images[baseImage]
+	f.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if !baseExists {
+		_, _ = fmt.Fprintf(w, "{\"errorDetail\":{\"message\":\"No such image: %s\"},\"error\":\"No such image: %s\"}\n", baseImage, baseImage)
+		return
+	}
+	if streamErr != "" {
+		_, _ = fmt.Fprintf(w, "{\"stream\":\"Step 1/5 : FROM %s\\n\"}\n", baseImage)
+		_, _ = fmt.Fprintf(w, "{\"errorDetail\":{\"code\":100,\"message\":%q},\"error\":%q}\n", streamErr, streamErr)
+		return
+	}
+
+	f.mu.Lock()
+	if tag != "" {
+		f.images[tag] = true
+	}
+	f.mu.Unlock()
+
+	_, _ = fmt.Fprintf(w, "{\"stream\":\"Step 1/5 : FROM %s\\n\"}\n", baseImage)
+	_, _ = io.WriteString(w, "{\"stream\":\"\\n\"}\n")
+	_, _ = io.WriteString(w, "{\"stream\":\"Step 4/5 : RUN apt-get update && apt-get install...\\r\\nSetting up packages...\\n\"}\n")
+	_, _ = io.WriteString(w, "{\"stream\":\"Step 5/5 : USER 1000:1000\\n\"}\n")
+	_, _ = fmt.Fprintf(w, "{\"stream\":\"Successfully tagged %s\\n\"}\n", tag)
 }
 
 func (f *fakeDocker) handleContainers(w http.ResponseWriter, r *http.Request, segs []string) {

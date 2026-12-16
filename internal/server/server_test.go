@@ -548,6 +548,16 @@ type fakeSandbox struct {
 	sshServeCalls int
 	sshServedPods []string
 	sshServedKeys [][]string
+
+	resetErr   error
+	buildLogs  []string
+	buildErr   error
+	buildCalls []podBuildCall
+}
+
+type podBuildCall struct {
+	pod  model.Pod
+	pkgs []string
 }
 
 type killReq struct {
@@ -813,8 +823,35 @@ func (f *fakeSandbox) KillPodPID(_ context.Context, pod model.Pod, pid int, sign
 func (f *fakeSandbox) ResetPodVM(_ context.Context, pod model.Pod) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.resetErr != nil {
+		return f.resetErr
+	}
 	f.resetPods = append(f.resetPods, pod.ID)
 	return nil
+}
+func (f *fakeSandbox) BuildPodImage(_ context.Context, pod model.Pod, pkgs []string, onLog func(line string)) (string, error) {
+	cleanPkgs, err := model.ValidateAptPackages(pkgs)
+	if err != nil {
+		return "", err
+	}
+	f.mu.Lock()
+	f.buildCalls = append(f.buildCalls, podBuildCall{pod: pod, pkgs: append([]string(nil), cleanPkgs...)})
+	logs := append([]string(nil), f.buildLogs...)
+	berr := f.buildErr
+	f.mu.Unlock()
+
+	for _, line := range logs {
+		if onLog != nil {
+			onLog(line)
+		}
+	}
+	if berr != nil {
+		return "", berr
+	}
+	if len(cleanPkgs) == 0 {
+		return "", nil
+	}
+	return sandbox.PodCustomImageName(pod), nil
 }
 func (f *fakeSandbox) RemovePodResources(context.Context, model.Pod, bool) error { return nil }
 func (f *fakeSandbox) hasRename(oldName, newName string) bool {

@@ -47,6 +47,25 @@ func PodNetworkName(pod model.Pod) string { return "ratchet-net-" + podResourceK
 // PodContainerName returns the Docker/Podman container name for pod.
 func PodContainerName(pod model.Pod) string { return "ratchet-pod-" + podResourceKey(pod) }
 
+// PodCustomImageName returns the derived Docker/Podman image tag built for a
+// Pod with ExtraPackages layered on top of its base sandbox image. The slug
+// component is sanitized via sanitizeHostnameLabel ([a-z0-9] with single
+// internal '-', max 63 chars, fallback "pod") and suffixed with an 8-hex
+// SHA-256 digest of pod.ID (or podResourceKey(pod) when ID is unset) so every
+// Pod produces a collision-free, valid lowercase OCI image tag (<= 95 chars).
+func PodCustomImageName(pod model.Pod) string {
+	label := sanitizeHostnameLabel(pod.Slug)
+	if label == "" {
+		label = "pod"
+	}
+	digestInput := strings.TrimSpace(pod.ID)
+	if digestInput == "" {
+		digestInput = podResourceKey(pod)
+	}
+	sum := sha256.Sum256([]byte(digestInput))
+	return "ratchet-pod-img-" + label + "-" + hex.EncodeToString(sum[:4]) + ":latest"
+}
+
 // PodHostname returns a valid RFC 1123 container hostname label derived from
 // pod.Slug, falling back to pod.DisplayName, pod.ID, and finally "pod".
 func PodHostname(pod model.Pod) string {

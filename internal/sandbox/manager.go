@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
@@ -130,6 +132,10 @@ func (m *SandboxManager) RuntimeInfo(ctx context.Context) RuntimeInfo {
 
 type podState struct {
 	mu          sync.Mutex
+	// buildMu serializes per-Pod derived image builds without holding ps.mu
+	// across long network apt builds. Lock hierarchy: ps.mu (optional) -> ps.buildMu;
+	// never acquire ps.mu while holding ps.buildMu.
+	buildMu     sync.Mutex
 	cdpMu       sync.Mutex
 	cdpPort     int
 	pod         model.Pod
@@ -334,12 +340,24 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		}
 	}
 
-	// 3. Reuse the running container if it is still alive (and FUSE-mounted when
-	// encrypted). A running container must also match the unprivileged user spec;
-	// a pre-upgrade root container is removed and recreated below.
+	// Compute the target sandbox image up-front so an existing running
+	// container built from a different image (e.g. a pre-manifest base-image
+	// container spun up during workspace archive import before extra_packages
+	// were restored) is never mistakenly reused.
+	hasExtraPkgs := len(pod.ExtraPackages) > 0
+	var image string
+	if hasExtraPkgs {
+		image = PodCustomImageName(pod)
+	} else {
+		image = m.podBaseSandboxImage(pod)
+	}
+
+	// 3. Reuse the running container if it is still alive, runs as the
+	// unprivileged user, matches the target image, and is FUSE-mounted when
+	// encrypted. Otherwise remove and recreate it below.
 	if ps.containerID != "" {
 		if insp, err := m.docker.InspectContainer(ctx, ps.containerID); err == nil && insp.State.Running {
-			if insp.Config.User == sandboxUserSpec && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+			if insp.Config.User == sandboxUserSpec && insp.Config.Image == image && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 				m.recordRunningPod(pod)
 				return insp.ID, nil
 			}
@@ -349,13 +367,13 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		m.clearRunningPod(pod)
 	}
 	if insp, err := m.docker.InspectContainer(ctx, cname); err == nil {
-		if insp.State.Running && insp.Config.User == sandboxUserSpec && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
+		if insp.State.Running && insp.Config.User == sandboxUserSpec && insp.Config.Image == image && (!pod.Encrypted || m.isEncryptedMounted(ctx, insp.ID)) {
 			ps.containerID = insp.ID
 			m.recordRunningPod(pod)
 			return insp.ID, nil
 		}
-		// A stopped (or unmounted, or legacy-root) container would collide on
-		// create, so reap it first.
+		// A stopped (or unmounted, mismatched-image, or legacy-root) container
+		// would collide on create, so reap it first.
 		_ = m.docker.RemoveContainer(ctx, cname, true)
 	}
 
@@ -365,15 +383,8 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 		return "", err
 	}
 
-	// 4. Create (pulling the image on 404) and start a fresh container.
-	image := pod.SandboxImage
-	if image == "" {
-		image = m.cfg.SandboxImage
-	}
-	if image == "" {
-		image = "ratchet-sandbox:latest"
-	}
-
+	// 4. Create (building custom Pod image or pulling base image on 404) and
+	// start a fresh container.
 	rt := m.RuntimeInfo(ctx)
 
 	var binds []string
@@ -427,8 +438,14 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 
 	cid, err := m.docker.CreateContainer(ctx, cname, cc)
 	if errors.Is(err, ErrNotFound) {
-		if perr := m.docker.PullImage(ctx, image); perr != nil {
-			return "", fmt.Errorf("pull image %q: %w", image, perr)
+		if hasExtraPkgs {
+			if _, berr := m.BuildPodImage(ctx, pod, pod.ExtraPackages, nil); berr != nil {
+				return "", fmt.Errorf("build pod custom image %q: %w", image, berr)
+			}
+		} else {
+			if perr := m.docker.PullImage(ctx, image); perr != nil {
+				return "", fmt.Errorf("pull image %q: %w", image, perr)
+			}
 		}
 		cid, err = m.docker.CreateContainer(ctx, cname, cc)
 	}
@@ -2592,16 +2609,16 @@ func (m *SandboxManager) PodStatus(ctx context.Context, pod model.Pod) (model.Po
 	defer ps.mu.Unlock()
 	ps.pod = pod
 	ps.containerID = insp.ID
-	return m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, false), nil
+	return m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, false), nil
 }
 
 // buildRunningStatusLocked assembles a full PodVMStatus for a running
 // container. When sample is true it takes a fresh one-shot stats sample;
 // otherwise it only seeds stats if never sampled. Caller must hold ps.mu.
-func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podState, pod model.Pod, cid string, sample bool) model.PodVMStatus {
-	image := pod.SandboxImage
+func (m *SandboxManager) buildRunningStatusLocked(ctx context.Context, ps *podState, pod model.Pod, cid, runningImage string, sample bool) model.PodVMStatus {
+	image := strings.TrimSpace(runningImage)
 	if image == "" {
-		image = m.cfg.SandboxImage
+		image = m.sandboxImage(pod)
 	}
 	st := model.PodVMStatus{
 		PodID:         pod.ID,
@@ -2723,10 +2740,7 @@ func resetStatsLocked(ps *podState) {
 }
 
 func (m *SandboxManager) reapedStatus(pod model.Pod) model.PodVMStatus {
-	image := pod.SandboxImage
-	if image == "" {
-		image = m.cfg.SandboxImage
-	}
+	image := m.sandboxImage(pod)
 	memMB := m.effectiveMemoryLimitMB(pod)
 	st := model.PodVMStatus{
 		PodID:            pod.ID,
@@ -2997,13 +3011,17 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	if cfgMem := uint64(podMemoryBytes(memMB)); cfgMem > 0 && (memLimitBytes == 0 || memLimitBytes > cfgMem) {
 		memLimitBytes = cfgMem
 	}
+	runningImage := strings.TrimSpace(insp.Config.Image)
+	if runningImage == "" {
+		runningImage = m.sandboxImage(pod)
+	}
 	st := model.PodVMStatus{
 		PodID:            pod.ID,
 		PodSlug:          pod.Slug,
 		State:            "active",
 		ContainerName:    PodContainerName(pod),
 		ContainerID:      insp.ID,
-		Image:            m.sandboxImage(pod),
+		Image:            runningImage,
 		ActiveTurns:      ps.activeTurns,
 		UserProcs:        userProcs,
 		CPUPercent:       ps.lastCPUPercent,
@@ -3029,12 +3047,148 @@ func (m *SandboxManager) PodTop(ctx context.Context, pod model.Pod) (model.PodVM
 	return st, nil
 }
 
-// sandboxImage returns the pod's sandbox image with the manager default fallback.
-func (m *SandboxManager) sandboxImage(pod model.Pod) string {
-	if pod.SandboxImage != "" {
-		return pod.SandboxImage
+// podBaseSandboxImage returns the underlying base sandbox image for pod (never
+// returning the derived PodCustomImageName tag).
+func (m *SandboxManager) podBaseSandboxImage(pod model.Pod) string {
+	custom := PodCustomImageName(pod)
+	if img := strings.TrimSpace(pod.SandboxImage); img != "" && img != custom {
+		return img
 	}
-	return m.cfg.SandboxImage
+	if img := strings.TrimSpace(m.cfg.SandboxImage); img != "" {
+		return img
+	}
+	return "ratchet-sandbox:latest"
+}
+
+// sandboxImage returns the effective container image for pod (the derived
+// PodCustomImageName when ExtraPackages are configured, otherwise the base
+// sandbox image).
+func (m *SandboxManager) sandboxImage(pod model.Pod) string {
+	if len(pod.ExtraPackages) > 0 {
+		return PodCustomImageName(pod)
+	}
+	return m.podBaseSandboxImage(pod)
+}
+
+var strictBaseImageRefRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,254}$`)
+
+func validateBaseSandboxImage(raw string) (string, error) {
+	for _, r := range raw {
+		if r < 0x20 || r >= 0x7f || unicode.IsControl(r) {
+			return "", fmt.Errorf("sandbox: invalid base sandbox image %q: non-ASCII, control characters, or newlines are not allowed", raw)
+		}
+	}
+	img := strings.TrimSpace(raw)
+	if img == "" {
+		return "", errors.New("sandbox: base sandbox image must not be empty")
+	}
+	if !strictBaseImageRefRe.MatchString(img) ||
+		strings.Contains(img, "..") ||
+		strings.Contains(img, "//") ||
+		strings.HasSuffix(img, ":") ||
+		strings.HasSuffix(img, "/") ||
+		strings.HasSuffix(img, "@") {
+		return "", fmt.Errorf("sandbox: invalid base sandbox image %q: must be a valid OCI image reference", raw)
+	}
+	return img, nil
+}
+
+func buildPodImageContextTar(baseImage string, pkgs []string) ([]byte, error) {
+	dockerfile := fmt.Sprintf(
+		"FROM %s\nUSER 0\nENV DEBIAN_FRONTEND=noninteractive\nRUN apt-get update && apt-get install -y --no-install-recommends %s && rm -rf /var/lib/apt/lists/*\nUSER 1000:1000\n",
+		baseImage,
+		strings.Join(pkgs, " "),
+	)
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	hdr := &tar.Header{
+		Name:     "Dockerfile",
+		Mode:     0o644,
+		Size:     int64(len(dockerfile)),
+		Typeflag: tar.TypeReg,
+		ModTime:  time.Unix(0, 0).UTC(),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		return nil, fmt.Errorf("sandbox: write Dockerfile tar header: %w", err)
+	}
+	if _, err := tw.Write([]byte(dockerfile)); err != nil {
+		return nil, fmt.Errorf("sandbox: write Dockerfile tar body: %w", err)
+	}
+	if err := tw.Close(); err != nil {
+		return nil, fmt.Errorf("sandbox: close Dockerfile tar: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+func isMissingBaseImageErr(err error, baseImage string) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNotFound) {
+		return true
+	}
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	if strings.Contains(low, "no such image") || strings.Contains(low, "reference does not exist") {
+		return true
+	}
+	if baseImage != "" && strings.Contains(msg, baseImage) && (strings.Contains(low, "not found") || strings.Contains(low, "manifest unknown")) {
+		return true
+	}
+	return false
+}
+
+// BuildPodImage builds (or removes, when pkgs is empty) the derived per-Pod
+// Docker image layering extra Debian/Ubuntu apt packages onto the Pod's base
+// sandbox image while preserving UID 1000:1000 runtime isolation.
+func (m *SandboxManager) BuildPodImage(ctx context.Context, pod model.Pod, pkgs []string, onLog func(line string)) (string, error) {
+	if podKey(pod) == "" {
+		return "", errors.New("sandbox: pod id/slug required")
+	}
+	cleanPkgs, err := model.ValidateAptPackages(pkgs)
+	if err != nil {
+		return "", err
+	}
+	customTag := PodCustomImageName(pod)
+
+	ps := m.getPodState(podKey(pod))
+	ps.buildMu.Lock()
+	defer ps.buildMu.Unlock()
+
+	if len(cleanPkgs) == 0 {
+		baseImg := m.podBaseSandboxImage(pod)
+		_ = m.docker.RemoveImage(ctx, customTag, true)
+		if onLog != nil {
+			onLog(fmt.Sprintf("Cleared extra apt packages; reverted to base image %s", baseImg))
+		}
+		return "", nil
+	}
+
+	baseImage, err := validateBaseSandboxImage(m.podBaseSandboxImage(pod))
+	if err != nil {
+		return "", err
+	}
+	tarBytes, err := buildPodImageContextTar(baseImage, cleanPkgs)
+	if err != nil {
+		return "", err
+	}
+
+	if err := m.docker.BuildImage(ctx, customTag, bytes.NewReader(tarBytes), onLog); err != nil {
+		if isMissingBaseImageErr(err, baseImage) {
+			if onLog != nil {
+				onLog(fmt.Sprintf("Base image %s not present locally; pulling...", baseImage))
+			}
+			if perr := m.docker.PullImage(ctx, baseImage); perr == nil {
+				if rerr := m.docker.BuildImage(ctx, customTag, bytes.NewReader(tarBytes), onLog); rerr == nil {
+					return customTag, nil
+				} else {
+					return "", rerr
+				}
+			}
+		}
+		return "", err
+	}
+	return customTag, nil
 }
 
 // normalizeSignal maps a user signal name to a kill(1) signal name.
@@ -3117,7 +3271,7 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 	curNano := insp.HostConfig.NanoCPUs
 
 	if wantMem == curMem && wantNano == curNano {
-		st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, false)
+		st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, false)
 		m.fireVMStatus(st)
 		return nil
 	}
@@ -3164,7 +3318,7 @@ func (m *SandboxManager) ApplyPodLimits(ctx context.Context, pod model.Pod) erro
 		}
 	}
 
-	st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, true)
+	st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true)
 	m.fireVMStatus(st)
 	return nil
 }
@@ -3214,6 +3368,12 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	if removeVolume {
 		_ = m.docker.RemoveVolume(ctx, PodVolumeName(pod))
 	}
+	// Serialize with any in-flight BuildPodImage (respecting ps.mu -> ps.buildMu
+	// lock order) so a concurrent build cannot finish after RemoveImage and
+	// leave an orphaned derived image tag.
+	ps.buildMu.Lock()
+	_ = m.docker.RemoveImage(ctx, PodCustomImageName(pod), true)
+	ps.buildMu.Unlock()
 	ps.containerID = ""
 	ps.cdpPort = 0
 	m.clearRunningPod(pod)
@@ -3773,7 +3933,7 @@ func (m *SandboxManager) statsPass(ctx context.Context) {
 		cid := ps.containerID
 		if cid != "" {
 			if insp, err := m.docker.InspectContainer(ctx, cid); err == nil && insp.State.Running {
-				st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, true)
+				st := m.buildRunningStatusLocked(ctx, ps, pod, insp.ID, insp.Config.Image, true)
 				ps.mu.Unlock()
 				m.fireVMStatus(st)
 				continue
