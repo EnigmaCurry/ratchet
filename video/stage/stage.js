@@ -42,23 +42,27 @@ let pageKey = "";
 let wordEls = [];
 
 function applyShot(shot) {
-  const key = shot.mode + "|" + shot.focus + "|" + (shot.mode === "split" ? splitPair(shot.focus).join(",") : "");
+  const key = shot.mode + "|" + shot.focus + "|" + (shot.mode === "split" ? splitPair(shot).join(",") : "");
   if (key === shotKey) return;
   shotKey = key;
   document.body.className = shot.mode;
-  const pair = shot.mode === "split" ? splitPair(shot.focus) : [shot.focus];
+  const pair = shot.mode === "split" ? splitPair(shot) : [shot.focus];
   for (const c of byId.values()) {
     const slot = pair.indexOf(c.id);
     c.frame.className = "actor" + (slot >= 0 ? " on slot" + slot : "");
   }
 }
 
-// Split shows two characters: the first two of the cast, or, when someone else
-// speaks, that speaker with whoever spoke before.
-let lastPair = tl.cast.slice(0, 2).map((c) => c.id);
-function splitPair(focus) {
-  if (!lastPair.includes(focus)) lastPair = [lastPair[1] ?? lastPair[0], focus];
-  return lastPair;
+// Split shows two characters: the one the shot is on, and whoever spoke last
+// before it (or, at the very start, whoever speaks next). It depends only on
+// the timeline, so any frame can be drawn without the ones before it. The two
+// stand in cast order, so a pair trading lines does not swap places.
+const castOrder = tl.cast.map((c) => c.id);
+function splitPair(shot) {
+  const other = (list) => list.find((u) => u.speaker !== shot.focus)?.speaker;
+  const before = tl.utterances.filter((u) => u.start <= shot.t + 0.5).reverse();
+  const partner = other(before) ?? other(tl.utterances);
+  return [shot.focus, ...(partner ? [partner] : [])].sort((x, y) => castOrder.indexOf(x) - castOrder.indexOf(y));
 }
 
 function at(list, t, key = "start") {
