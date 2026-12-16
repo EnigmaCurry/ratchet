@@ -17,6 +17,12 @@ import (
 // previewing.
 const DefaultPodCDPPort = 9222
 
+// podCDPDiscoveryPath is the ephemeral Pod-local JSON discovery file published
+// while shared headless Chromium is running so Pod-local scripts can inspect
+// the active loopback CDP endpoint without hardcoding a port or touching
+// /workspace.
+const podCDPDiscoveryPath = "/tmp/ratchet-cdp.json"
+
 // ErrCDPBrowserNotFound is returned when the Pod's sandbox image does not have
 // a usable headless Chromium binary installed.
 var ErrCDPBrowserNotFound = errors.New("headless Chromium not found in Pod; rebuild sandbox image with 'just sandbox-image'")
@@ -24,8 +30,10 @@ var ErrCDPBrowserNotFound = errors.New("headless Chromium not found in Pod; rebu
 // ensurePodCDPScript starts or reuses a Pod-local headless Chromium bound
 // strictly to 127.0.0.1 with an isolated /tmp profile and /tmp HOME/XDG dirs
 // (never touching /workspace) and ANGLE + SwiftShader software WebGL/WebGL2
-// enabled for GPU-less containers. It prints the listening loopback port on
-// stdout, or exits 127 when no Chromium binary is installed.
+// enabled for GPU-less containers. Whenever Chromium is verified listening, it
+// atomically publishes /tmp/ratchet-cdp.json (mode 0600) from /json/version and
+// prints the listening loopback port on stdout, or exits 127 when no Chromium
+// binary is installed.
 const ensurePodCDPScript = `# ratchet-cdp-ensure
 set -u
 
@@ -33,39 +41,138 @@ STATE_DIR="${RATCHET_CDP_STATE_DIR:-/tmp}"
 PID_FILE="${STATE_DIR}/ratchet-cdp.pid"
 PORT_FILE="${STATE_DIR}/ratchet-cdp.port"
 LOG_FILE="${STATE_DIR}/ratchet-cdp.log"
+DISCOVERY_FILE="${RATCHET_CDP_DISCOVERY_PATH:-${STATE_DIR}/ratchet-cdp.json}"
 PROFILE_DIR="${STATE_DIR}/ratchet-cdp-profile"
 HOME_DIR="${STATE_DIR}/ratchet-cdp-home"
 PREF_PORT="${RATCHET_CDP_PORT:-0}"
 BROWSERS_DIR="${PLAYWRIGHT_BROWSERS_PATH:-/opt/ratchet-browser}"
 RATCHET_CHROMIUM="${RATCHET_CHROMIUM_BIN:-/usr/local/bin/ratchet-chromium}"
 
-cdp_alive() {
+is_uint() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+cdp_alive_and_publish() {
   _p="$1"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 2 "http://127.0.0.1:${_p}/json/version" >/dev/null 2>&1
-    return $?
+  _pid="$2"
+  if ! is_uint "$_p" || ! is_uint "$_pid" || [ "$_p" -le 0 ] || [ "$_p" -gt 65535 ] || [ "$_pid" -le 0 ]; then
+    return 1
   fi
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "$_p" <<'PYEOF' >/dev/null 2>&1
-import sys, urllib.request
-with urllib.request.urlopen("http://127.0.0.1:%s/json/version" % sys.argv[1], timeout=2) as r:
-    sys.exit(0 if r.status == 200 else 1)
+    python3 - "$_p" "$_pid" "$DISCOVERY_FILE" <<'PYEOF' >/dev/null 2>&1
+import json, os, sys, tempfile, urllib.request
+
+port = int(sys.argv[1])
+pid = int(sys.argv[2])
+disc_path = sys.argv[3]
+if port <= 0 or port > 65535 or pid <= 0:
+    sys.exit(1)
+http_url = "http://127.0.0.1:%d" % port
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(http_url + "/json/version", timeout=2) as resp:
+    if resp.status != 200:
+        sys.exit(1)
+    raw = resp.read()
+
+info = json.loads(raw.decode("utf-8"))
+if not isinstance(info, dict):
+    sys.exit(1)
+ws_url = info.get("webSocketDebuggerUrl")
+if not isinstance(ws_url, str) or not ws_url.strip():
+    sys.exit(1)
+
+payload = json.dumps(
+    {
+        "port": port,
+        "pid": pid,
+        "http_url": http_url,
+        "ws_url": ws_url.strip(),
+    },
+    indent=2,
+) + "\n"
+
+dir_name = os.path.dirname(disc_path) or "."
+base_name = os.path.basename(disc_path)
+os.makedirs(dir_name, exist_ok=True)
+fd, tmp_path = tempfile.mkstemp(prefix=base_name + ".tmp.", dir=dir_name)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        fd = -1
+        f.write(payload)
+        f.flush()
+    os.replace(tmp_path, disc_path)
+except Exception:
+    if fd >= 0:
+        os.close(fd)
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
 PYEOF
     return $?
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    _raw="$(curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:${_p}/json/version" 2>/dev/null)" || return 1
+    _http_url="http://127.0.0.1:${_p}"
+    _payload=""
+    if command -v jq >/dev/null 2>&1; then
+      _ws="$(printf '%s' "$_raw" | jq -er 'if type == "object" and (.webSocketDebuggerUrl | type == "string") then (.webSocketDebuggerUrl | gsub("^\\s+|\\s+$"; "")) else empty end | select(length > 0)' 2>/dev/null)" || return 1
+      _payload="$(jq -n --argjson port "$_p" --argjson pid "$_pid" --arg http_url "$_http_url" --arg ws_url "$_ws" '{port: $port, pid: $pid, http_url: $http_url, ws_url: $ws_url}' 2>/dev/null)" || return 1
+    else
+      _ws="$(printf '%s' "$_raw" | tr -d '\r\n' | sed -n 's/.*"webSocketDebuggerUrl"[[:space:]]*:[[:space:]]*"\([^"\\]*\)".*/\1/p')"
+      _ws="$(printf '%s' "$_ws" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      case "$_ws" in
+        ws://*|wss://*) ;;
+        *) return 1 ;;
+      esac
+      case "$_ws" in
+        *[!a-zA-Z0-9:/._?=\&%-]*) return 1 ;;
+      esac
+      _payload="$(printf '{\n  "port": %s,\n  "pid": %s,\n  "http_url": "%s",\n  "ws_url": "%s"\n}' "$_p" "$_pid" "$_http_url" "$_ws")"
+    fi
+    if [ -d "$DISCOVERY_FILE" ] && [ ! -L "$DISCOVERY_FILE" ]; then
+      return 1
+    fi
+    _dir="$(dirname "$DISCOVERY_FILE")"
+    mkdir -p "$_dir" 2>/dev/null || return 1
+    _tmp="$(umask 077 && mktemp "${DISCOVERY_FILE}.tmp.XXXXXX" 2>/dev/null)" || return 1
+    chmod 600 "$_tmp" 2>/dev/null || { rm -f "$_tmp" 2>/dev/null || true; return 1; }
+    if ! printf '%s\n' "$_payload" > "$_tmp" 2>/dev/null; then
+      rm -f "$_tmp" 2>/dev/null || true
+      return 1
+    fi
+    [ -L "$DISCOVERY_FILE" ] && rm -f "$DISCOVERY_FILE" 2>/dev/null || true
+    if [ -d "$DISCOVERY_FILE" ]; then
+      rm -f "$_tmp" 2>/dev/null || true
+      return 1
+    fi
+    if mv -f "$_tmp" "$DISCOVERY_FILE" 2>/dev/null; then
+      return 0
+    fi
+    rm -f "$_tmp" 2>/dev/null || true
+    return 1
   fi
   return 1
 }
 
 if [ -f "$PID_FILE" ] && [ -f "$PORT_FILE" ]; then
-  OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
-  OLD_PORT="$(cat "$PORT_FILE" 2>/dev/null || true)"
-  if [ -n "$OLD_PID" ] && [ -n "$OLD_PORT" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-    if cdp_alive "$OLD_PORT"; then
+  OLD_PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+  OLD_PORT="$(tr -d '[:space:]' < "$PORT_FILE" 2>/dev/null || true)"
+  if is_uint "$OLD_PID" && is_uint "$OLD_PORT" && [ "$OLD_PID" -gt 0 ] && [ "$OLD_PORT" -gt 0 ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    if cdp_alive_and_publish "$OLD_PORT" "$OLD_PID"; then
       printf '%s\n' "$OLD_PORT"
       exit 0
     fi
   fi
 fi
+
+rm -f "$PID_FILE" "$PORT_FILE" "$DISCOVERY_FILE" "${DISCOVERY_FILE}.tmp."* 2>/dev/null || true
 
 is_snap_stub() {
   _f="$1"
@@ -228,12 +335,13 @@ printf '%s\n' "$PORT" > "$PORT_FILE"
 
 i=0
 while [ "$i" -lt 100 ]; do
-  if cdp_alive "$PORT"; then
+  if cdp_alive_and_publish "$PORT" "$PID"; then
     printf '%s\n' "$PORT"
     exit 0
   fi
   if ! kill -0 "$PID" 2>/dev/null; then
     cat "$LOG_FILE" >&2 2>/dev/null || true
+    rm -f "$PID_FILE" "$PORT_FILE" "$DISCOVERY_FILE" "${DISCOVERY_FILE}.tmp."* 2>/dev/null || true
     exit 1
   fi
   sleep 0.1 2>/dev/null || sleep 1
@@ -242,12 +350,13 @@ done
 
 cat "$LOG_FILE" >&2 2>/dev/null || true
 kill -KILL "$PID" 2>/dev/null || true
-rm -f "$PID_FILE" "$PORT_FILE" 2>/dev/null || true
+rm -f "$PID_FILE" "$PORT_FILE" "$DISCOVERY_FILE" "${DISCOVERY_FILE}.tmp."* 2>/dev/null || true
 exit 1
 `
 
 // stopPodCDPScript terminates the Pod-local headless Chromium process tree and
-// removes its ephemeral /tmp profile, HOME/XDG directories, and state files.
+// removes its ephemeral /tmp profile, HOME/XDG directories, discovery JSON, and
+// state files.
 const stopPodCDPScript = `# ratchet-cdp-stop
 set -u
 
@@ -255,6 +364,7 @@ STATE_DIR="${RATCHET_CDP_STATE_DIR:-/tmp}"
 PID_FILE="${STATE_DIR}/ratchet-cdp.pid"
 PORT_FILE="${STATE_DIR}/ratchet-cdp.port"
 LOG_FILE="${STATE_DIR}/ratchet-cdp.log"
+DISCOVERY_FILE="${RATCHET_CDP_DISCOVERY_PATH:-${STATE_DIR}/ratchet-cdp.json}"
 PROFILE_DIR="${STATE_DIR}/ratchet-cdp-profile"
 HOME_DIR="${STATE_DIR}/ratchet-cdp-home"
 
@@ -299,7 +409,7 @@ if [ -n "$PIDS" ]; then
   done
 fi
 
-rm -rf "$PID_FILE" "$PORT_FILE" "$LOG_FILE" "$PROFILE_DIR" "$HOME_DIR" 2>/dev/null || true
+rm -rf "$PID_FILE" "$PORT_FILE" "$LOG_FILE" "$DISCOVERY_FILE" "${DISCOVERY_FILE}.tmp."* "$PROFILE_DIR" "$HOME_DIR" 2>/dev/null || true
 exit 0
 `
 
@@ -364,6 +474,7 @@ func (m *SandboxManager) EnsurePodCDP(ctx context.Context, pod model.Pod, wake b
 			"XDG_CACHE_HOME=/tmp/ratchet-cdp-home/.cache",
 			"PLAYWRIGHT_BROWSERS_PATH=/opt/ratchet-browser",
 			"RATCHET_CDP_PORT=0",
+			"RATCHET_CDP_DISCOVERY_PATH=" + podCDPDiscoveryPath,
 		},
 		Cmd: []string{"sh", "-c", ensurePodCDPScript},
 	}, false)
@@ -441,7 +552,10 @@ func (m *SandboxManager) StopPodCDP(ctx context.Context, pod model.Pod) error {
 		AttachStderr: true,
 		Tty:          false,
 		User:         sandboxUserSpec,
-		Cmd:          []string{"sh", "-c", stopPodCDPScript},
+		Env: []string{
+			"RATCHET_CDP_DISCOVERY_PATH=" + podCDPDiscoveryPath,
+		},
+		Cmd: []string{"sh", "-c", stopPodCDPScript},
 	}, false)
 	if errors.Is(err, ErrNotFound) {
 		return nil
