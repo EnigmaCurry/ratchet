@@ -72,31 +72,35 @@ func (s *Server) syncUserPodPronunciations(ctx context.Context, user string) {
 }
 
 // NotePodVMStatus is told every Pod container status change. The first status
-// seen for a new container means the Pod has just booted (or been unlocked),
-// and its pronunciation file is written then. The write happens on its own
-// goroutine: the sandbox manager may publish a status while it holds the Pod's
-// lock, which the write needs.
+// seen for a new container means the Pod has just booted (or been unlocked):
+// its pronunciation file is written then, and its speech relay started if the
+// Pod allows speech (pod_speech.go). Later statuses only restart a relay that
+// has died. The work happens on its own goroutine: the sandbox manager may
+// publish a status while it holds the Pod's lock, which the work needs.
 func (s *Server) NotePodVMStatus(st model.PodVMStatus) {
 	if st.PodID == "" {
 		return
 	}
-	s.podPronMu.Lock()
 	if st.State == "reaped" || st.ContainerID == "" {
+		s.podPronMu.Lock()
 		delete(s.podPronSynced, st.PodID)
 		s.podPronMu.Unlock()
+		s.closePodSpeech(st.PodID)
 		return
 	}
-	if s.podPronSynced[st.PodID] == st.ContainerID {
-		s.podPronMu.Unlock()
-		return
+	s.podPronMu.Lock()
+	fresh := s.podPronSynced[st.PodID] != st.ContainerID
+	if fresh {
+		if s.podPronSynced == nil {
+			s.podPronSynced = map[string]string{}
+		}
+		s.podPronSynced[st.PodID] = st.ContainerID
 	}
-	if s.podPronSynced == nil {
-		s.podPronSynced = map[string]string{}
-	}
-	s.podPronSynced[st.PodID] = st.ContainerID
 	s.podPronMu.Unlock()
-
 	if s.deps.Sandbox == nil || s.deps.Store == nil {
+		return
+	}
+	if !fresh && !s.podSpeechNeedsStart(st.PodID, st.ContainerID) {
 		return
 	}
 	go func() {
@@ -104,6 +108,10 @@ func (s *Server) NotePodVMStatus(st model.PodVMStatus) {
 		defer cancel()
 		pod, err := s.deps.Store.GetPod(ctx, st.PodID)
 		if err != nil {
+			return
+		}
+		s.syncPodSpeech(ctx, pod, st.ContainerID)
+		if !fresh {
 			return
 		}
 		if ok, err := s.writePodPronunciations(ctx, pod); err != nil || !ok {

@@ -166,6 +166,19 @@ open **🌐 Preview**, and enter the port. The Pod needs:
   restarted;
 - network access to the speech server, and its address and key in `video/.env`.
 
+## Voices through Ratchet
+
+In a Ratchet Pod, switch on **Pod Settings → Access → Allow speech from this
+Pod** and the tool can use every voice the Ratchet server has, with nothing to
+configure: Ratchet keeps a relay on the Pod's loopback
+(see `docs/pod-speech.md`). `node video/cli.mjs voices` lists them.
+
+A voice is spoken through Ratchet when no server is set for it: any
+non-Caramel voice without `PHONON_URL`, and the Caramel voices without
+`CARAMEL_URL`. Through Ratchet there is no seed, so a take cannot be made
+again once its cached audio is gone; with `CARAMEL_URL` set, the Caramel
+voices keep their repeatable takes.
+
 ## Pronunciations
 
 When the voice says a word wrongly, a pronunciation rule spells it the way it
@@ -253,6 +266,7 @@ environment wins).
 | --- | --- |
 | `CARAMEL_URL`, `CARAMEL_API_KEY` | Caramel server and its bearer key |
 | `PHONON_URL` | Phonon server, for voices that are not Caramel's |
+| (none) | In a Ratchet Pod that allows speech, a voice with no server set above is spoken through Ratchet |
 | `STT_URL`, `STT_API_KEY` | Transcription sidecar, e.g. `http://127.0.0.1:8091/v1` |
 | `CHROME` | Browser binary (default: the first found of `chromium`, `chromium-browser`, `google-chrome`, `ratchet-chromium`) |
 | `FFMPEG` | ffmpeg binary (default `ffmpeg`) |

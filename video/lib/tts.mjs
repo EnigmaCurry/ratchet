@@ -43,6 +43,37 @@ async function post(url, body, key) {
   return { pcm: new Int16Array(buf.buffer, buf.byteOffset, buf.length >> 1).slice(), rate };
 }
 
+// In a Ratchet Pod whose settings allow speech, Ratchet keeps a relay to its
+// own text-to-speech on the Pod's loopback and writes its address here
+// (internal/server/pod_speech.go). It takes any voice the server has, and a
+// tone for the Caramel ones, but no seed.
+export const RELAY_INFO_PATH = "/workspace/.ratchet/speech.json";
+
+export async function relayBase(path) {
+  try {
+    path ||= RELAY_INFO_PATH;
+    return String(JSON.parse(await readFile(path, "utf8")).url || "").replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+// The voices on offer, from Ratchet's relay or a server that lists them the same way.
+export async function listVoices(env) {
+  const base = env.PHONON_URL || env.RATCHET_TTS_BASE_URL;
+  const root = base ? await resolveBase(base, "8892", "/v1") : await relayBase(env.RATCHET_SPEECH_INFO);
+  if (!root) throw new Error("no speech server to ask: set PHONON_URL, or in a Ratchet Pod switch on 'Allow speech from this Pod'");
+  let res;
+  try {
+    res = await fetch(root + "/voices");
+  } catch (err) {
+    throw new Error(`cannot reach the speech server at ${root}: ${err.cause?.message || err.message}`);
+  }
+  if (!res.ok) throw new Error(`${root}/voices returned ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  return { voices: data.voices || [], defaultVoice: data.default_voice || "" };
+}
+
 export class Speech {
   constructor({ env, cacheDir }) {
     this.env = env;
@@ -66,10 +97,16 @@ export class Speech {
       /* not cached */
     }
     let pcm;
-    if (isCaramel(voice)) {
+    const direct = isCaramel(voice) ? this.env.CARAMEL_URL || this.env.RATCHET_CARAMEL_BASE_URL : this.env.PHONON_URL || this.env.RATCHET_TTS_BASE_URL;
+    const relay = direct ? "" : await relayBase(this.env.RATCHET_SPEECH_INFO);
+    if (relay) {
+      // Through Ratchet. It has no seed to give: a new take is simply asked for again.
+      const r = await post(relay + "/audio/speech", { input: text, voice, tone, response_format: "pcm" });
+      pcm = resample(r.pcm, r.rate || 24000);
+    } else if (isCaramel(voice)) {
       const base = this.env.CARAMEL_URL || this.env.RATCHET_CARAMEL_BASE_URL;
       const apiKey = this.env.CARAMEL_API_KEY || this.env.RATCHET_CARAMEL_API_KEY;
-      if (!base) throw new Error("CARAMEL_URL is not set (the Caramel server address, e.g. http://host:port)");
+      if (!base) throw new Error("CARAMEL_URL is not set (the Caramel server address, e.g. http://host:port), and this is not a Ratchet Pod that allows speech");
       if (!apiKey) throw new Error("CARAMEL_API_KEY is not set");
       const body = { input: text, voice, tone, response_format: "pcm" };
       if (seed != null) body.seed = seed;
@@ -77,7 +114,7 @@ export class Speech {
       pcm = (await post(root + "/v1/audio/speech", body, apiKey)).pcm;
     } else {
       const base = this.env.PHONON_URL || this.env.RATCHET_TTS_BASE_URL;
-      if (!base) throw new Error(`PHONON_URL is not set, and voice '${voice}' is not a Caramel voice`);
+      if (!base) throw new Error(`no speech server for voice '${voice}': set PHONON_URL, or in a Ratchet Pod switch on 'Allow speech from this Pod' in the Pod's settings`);
       const root = await resolveBase(base, "8892", "/v1");
       const r = await post(root + "/audio/speech", { model: "tts-1", input: text, voice, response_format: "pcm" }, this.env.PHONON_API_KEY);
       pcm = resample(r.pcm, r.rate || 24000);

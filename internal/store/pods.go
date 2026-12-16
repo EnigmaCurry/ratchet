@@ -10,7 +10,7 @@ import (
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const podColumns = `id, owner_user_id, slug, display_name, created_by, sandbox_image, extra_packages, egress_policy, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, ssh_enabled, auto_lock_seconds, sort_order, created_at`
+const podColumns = `id, owner_user_id, slug, display_name, created_by, sandbox_image, extra_packages, egress_policy, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, ssh_enabled, speech_enabled, auto_lock_seconds, sort_order, created_at`
 
 func marshalEgressPolicy(p *model.PodEgressPolicy) (string, *model.PodEgressPolicy, error) {
 	if p == nil {
@@ -52,14 +52,14 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	var privileged, allowPriv, idleReap int
 	var cpuLimit float64
 	var memLimitMB int64
-	var encrypted, sshEnabled, autoLockS int
+	var encrypted, sshEnabled, speechEnabled, autoLockS int
 	var encryptedDEK string
 	var sortOrder int
 	var createdAt int64
 	if err := sc.Scan(
 		&p.ID, &p.OwnerUserID, &p.Slug, &p.DisplayName, &p.CreatedBy, &p.SandboxImage,
 		&extraPackagesJSON, &egressPolicyJSON, &envJSON, &disabledJSON, &privileged, &allowPriv, &allowedJSON, &idleReap,
-		&cpuLimit, &memLimitMB, &encrypted, &encryptedDEK, &sshEnabled, &autoLockS, &sortOrder, &createdAt,
+		&cpuLimit, &memLimitMB, &encrypted, &encryptedDEK, &sshEnabled, &speechEnabled, &autoLockS, &sortOrder, &createdAt,
 	); err != nil {
 		return err
 	}
@@ -79,6 +79,7 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	p.Encrypted = encrypted != 0
 	p.EncryptedDEK = encryptedDEK
 	p.SSHEnabled = sshEnabled != 0
+	p.SpeechEnabled = speechEnabled != 0
 	env, err := s.decodeEnvColumn(p.ID, p.Encrypted, "pods.env", envJSON)
 	if err != nil {
 		return err
@@ -147,14 +148,14 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 		}
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		pod.ID, pod.OwnerUserID, pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
 		pod.CPULimit, pod.MemoryLimitMB,
-		boolInt(pod.Encrypted), pod.EncryptedDEK, boolInt(pod.SSHEnabled), pod.AutoLockSeconds, pod.SortOrder,
+		boolInt(pod.Encrypted), pod.EncryptedDEK, boolInt(pod.SSHEnabled), boolInt(pod.SpeechEnabled), pod.AutoLockSeconds, pod.SortOrder,
 		toNanos(pod.CreatedAt),
 	)
 	if err != nil {
@@ -287,13 +288,13 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, auto_lock_seconds=?, sort_order=? WHERE id=?`,
+		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, speech_enabled=?, auto_lock_seconds=?, sort_order=? WHERE id=?`,
 		pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
 		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
-		pod.CPULimit, pod.MemoryLimitMB, boolInt(pod.SSHEnabled), pod.AutoLockSeconds, pod.SortOrder, pod.ID,
+		pod.CPULimit, pod.MemoryLimitMB, boolInt(pod.SSHEnabled), boolInt(pod.SpeechEnabled), pod.AutoLockSeconds, pod.SortOrder, pod.ID,
 	)
 	if err != nil {
 		if isUniqueViolation(err) {

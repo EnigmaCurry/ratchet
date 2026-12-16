@@ -227,6 +227,7 @@ func (s *SQLiteStore) migrate() error {
 		{"pods.encrypted", `ALTER TABLE pods ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0`},
 		{"pods.encrypted_dek", `ALTER TABLE pods ADD COLUMN encrypted_dek TEXT NOT NULL DEFAULT ''`},
 		{"pods.ssh_enabled", `ALTER TABLE pods ADD COLUMN ssh_enabled INTEGER NOT NULL DEFAULT 0`},
+		{"pods.speech_enabled", `ALTER TABLE pods ADD COLUMN speech_enabled INTEGER NOT NULL DEFAULT 0`},
 		{"pods.auto_lock_seconds", `ALTER TABLE pods ADD COLUMN auto_lock_seconds INTEGER NOT NULL DEFAULT 0`},
 		{"pods.sort_order", `ALTER TABLE pods ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`},
 		{"pods.preview_key", `ALTER TABLE pods ADD COLUMN preview_key TEXT NOT NULL DEFAULT ''`},

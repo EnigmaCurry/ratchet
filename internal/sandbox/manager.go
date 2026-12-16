@@ -3010,6 +3010,10 @@ func isSystemAnchorProc(pid int, cmd string) bool {
 		return false
 	}
 	norm := strings.Join(fields, " ")
+	// Ratchet's own helpers (StartPodHelper) are plumbing, not the Pod's work.
+	if len(fields) > 1 && fields[len(fields)-1] == PodHelperMarker && strings.HasPrefix(filepath.Base(fields[0]), "python") {
+		return true
+	}
 	switch norm {
 	case "sleep infinity", "/bin/sleep infinity", "/usr/bin/sleep infinity",
 		"[docker-init]", "[tini]", "[catatonit]", "[sleep]", "[gocryptfs]":

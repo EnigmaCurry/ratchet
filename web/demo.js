@@ -284,6 +284,7 @@
         memory_limit_mb: 4096,
         encrypted: false,
         ssh_enabled: false,
+        speech_enabled: false,
         auto_lock_seconds: 43200,
         locked: false,
         sort_order: pi,
@@ -614,6 +615,7 @@
       if (typeof b.cpu_limit === "number") p.cpu_limit = b.cpu_limit;
       if (typeof b.memory_limit_mb === "number") p.memory_limit_mb = b.memory_limit_mb;
       if (typeof b.ssh_enabled === "boolean") p.ssh_enabled = b.ssh_enabled;
+      if (typeof b.speech_enabled === "boolean") p.speech_enabled = b.speech_enabled;
       if (typeof b.allow_privileged_messages === "boolean") p.allow_privileged_messages = b.allow_privileged_messages;
       if (Array.isArray(b.allowed_privileged_pods)) p.allowed_privileged_pods = b.allowed_privileged_pods.slice();
       if (Array.isArray(b.disabled_skills)) p.disabled_skills = b.disabled_skills.slice();

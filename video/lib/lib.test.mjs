@@ -141,3 +141,38 @@ test("editLine rewrites one clip's words and style and leaves the rest of the li
   assert.throws(() => editLine(src, 0, [1, 2], { text: "x [bogus]", tone: "happy" }), ScriptError);
   assert.throws(() => editLine(src, 0, [1, 2], { text: "x", tone: "loud" }), ScriptError);
 });
+
+test("speech goes through Ratchet's relay when no server is set for the voice", async () => {
+  const { createServer } = await import("node:http");
+  const { mkdtemp, writeFile } = await import("node:fs/promises");
+  const { Speech, listVoices } = await import("./tts.mjs");
+  const asked = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      if (req.url === "/v1/voices") return res.end(JSON.stringify({ default_voice: "Harper", voices: ["Harper", "Milo"] }));
+      asked.push(JSON.parse(body));
+      res.writeHead(200, { "Content-Type": "audio/pcm", "X-Sample-Rate": "24000" });
+      res.end(Buffer.from(new Int16Array([100, 200, 300, 400]).buffer));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const dir = await mkdtemp((await import("node:path")).join((await import("node:os")).tmpdir(), "relay-"));
+    await writeFile(dir + "/speech.json", JSON.stringify({ url: `http://127.0.0.1:${server.address().port}/v1` }));
+    const env = { RATCHET_SPEECH_INFO: dir + "/speech.json" };
+    const speech = new Speech({ env, cacheDir: dir });
+    assert.equal((await speech.synth("Hello.", "Milo", "normal", 5)).length, 8); // 24 kHz in, 48 kHz out
+    await speech.synth("Hi.", "caramel-2-female", "happy", 5);
+    assert.deepEqual(asked, [
+      { input: "Hello.", voice: "Milo", tone: "normal", response_format: "pcm" },
+      { input: "Hi.", voice: "caramel-2-female", tone: "happy", response_format: "pcm" },
+    ]);
+    assert.deepEqual(await listVoices(env), { voices: ["Harper", "Milo"], defaultVoice: "Harper" });
+    // A server named for the voice is used instead of the relay.
+    await assert.rejects(new Speech({ env: { ...env, PHONON_URL: "http://127.0.0.1:1/v1" }, cacheDir: dir + "/b" }).synth("Hello.", "Milo", "normal", 5), /cannot reach/);
+  } finally {
+    server.close();
+  }
+});

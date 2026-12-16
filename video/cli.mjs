@@ -21,7 +21,7 @@ import { ScriptError, parseScript } from "./lib/script.mjs";
 import { startStudio } from "./lib/studio.mjs";
 import { buildTimeline } from "./lib/timeline.mjs";
 import { Takes } from "./lib/takes.mjs";
-import { Speech } from "./lib/tts.mjs";
+import { Speech, listVoices } from "./lib/tts.mjs";
 import { closeTunnels } from "./lib/tunnel.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -32,6 +32,7 @@ const USAGE = `Usage:
   cli.mjs check SCRIPT                             parse only, and list the lines
   cli.mjs converse SETUP [-o SCRIPT.txt]           let the cast's language models write the script
   cli.mjs studio SCRIPT [--port N]                 audition the speech clips in a browser, then render
+  cli.mjs voices                                   list the voices the speech server offers
 
 Options for studio:
   --port N            port on 127.0.0.1 (default 3000)
@@ -49,6 +50,9 @@ Options for render and still:
   --seed N            seed for blinks, glances and (on Caramel) the voice
   --crf N             x264 quality, lower is better (default 17)
   --gpu               let Chromium use the GPU instead of software rendering
+
+In a Ratchet Pod whose settings allow speech, voices with no server set here
+are spoken through Ratchet (see video/README.md).
 
 Environment (or video/.env): CARAMEL_URL, CARAMEL_API_KEY, PHONON_URL, STT_URL,
 STT_API_KEY, CHROME, FFMPEG, LLM_URL, LLM_MODEL, LLM_API_KEY. Addresses may be http(s):// or ssh://host:port.`;
@@ -100,6 +104,17 @@ async function main() {
   const { values: opt, positionals } = parsed;
   let [cmd, file] = positionals;
   if (opt.help || !cmd) return console.log(USAGE);
+  if (cmd === "voices") {
+    try {
+      const { voices, defaultVoice } = await listVoices(loadEnv());
+      for (const v of voices) console.log(v + (v === defaultVoice ? "  (default)" : ""));
+    } catch (err) {
+      fail(err.message);
+    } finally {
+      await closeTunnels();
+    }
+    return;
+  }
   if (!["render", "still", "check", "converse", "studio"].includes(cmd) || !file) return fail("expected render, still, check, converse or studio, and a file\n\n" + USAGE);
   const num = (name, { min = 0, whole = false } = {}) => {
     if (opt[name] == null) return undefined;

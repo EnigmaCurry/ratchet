@@ -332,6 +332,7 @@ type Pod struct {
 	Encrypted               bool              `json:"encrypted"`         // true when workspace volume uses gocryptfs encryption
 	EncryptedDEK            string            `json:"-"`                 // AES-256-GCM sealed 256-bit DEK; never serialized to JSON
 	SSHEnabled              bool              `json:"ssh_enabled"`       // opt-in native SSH access via OpenSSH ProxyCommand
+	SpeechEnabled           bool              `json:"speech_enabled"`    // opt-in: programs in the Pod may use the server's text-to-speech
 	AutoLockSeconds         int               `json:"auto_lock_seconds"` // FIDO auth auto-lockout duration in seconds (default 12 hours)
 	Locked                  bool              `json:"locked"`            // runtime derived: true when Encrypted && key not in RAM
 	SortOrder               int               `json:"sort_order"`

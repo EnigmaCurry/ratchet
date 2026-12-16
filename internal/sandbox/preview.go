@@ -273,3 +273,63 @@ func (t *tailBuffer) String() string {
 	defer t.mu.Unlock()
 	return strings.TrimSpace(string(t.buf))
 }
+
+// PodHelperMarker is the last argument of every helper Ratchet runs inside a
+// Pod with StartPodHelper. A helper is Ratchet's own plumbing: it does not
+// count as the Pod doing work, so it never keeps an idle Pod awake, and it is
+// left out of the Pod's process list.
+const PodHelperMarker = "ratchet-pod-helper"
+
+// podHelperLoader runs the Python program held in RATCHET_POD_HELPER. The
+// program travels in the environment so that the process's command line stays
+// short enough to recognise (see isSystemAnchorProc).
+const podHelperLoader = `import os;exec(os.environ["RATCHET_POD_HELPER"])`
+
+// StartPodHelper runs a Python program inside the Pod's running container, as
+// the sandbox user, and returns its stdin and stdout as one stream. Closing
+// the stream ends the program's input; the program is expected to exit then.
+// It never boots a container: a sleeping Pod returns ErrPodNotRunning, a
+// locked one model.ErrPodLocked. onStderr, if set, receives what the program
+// writes to stderr.
+func (m *SandboxManager) StartPodHelper(ctx context.Context, pod model.Pod, program string, env []string, onStderr func([]byte)) (io.ReadWriteCloser, error) {
+	if pod.Encrypted {
+		if locked, _ := m.podLockState(pod); locked {
+			return nil, model.ErrPodLocked
+		}
+	}
+	containerID, err := m.resolveRunningContainerID(ctx, pod)
+	if err != nil {
+		return nil, err
+	}
+	if containerID == "" {
+		return nil, ErrPodNotRunning
+	}
+	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
+		AttachStdin:  true,
+		AttachStdout: true,
+		AttachStderr: true,
+		User:         sandboxUserSpec,
+		Env:          append([]string{"RATCHET_POD_HELPER=" + program}, env...),
+		Cmd:          []string{"python3", "-c", podHelperLoader, PodHelperMarker},
+	})
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrPodNotRunning
+		}
+		return nil, fmt.Errorf("sandbox: create pod helper exec: %w", err)
+	}
+	if onStderr == nil {
+		onStderr = func([]byte) {}
+	}
+	stream, err := m.docker.startExecInteractive(ctx, execID, onStderr)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: start pod helper exec: %w", err)
+	}
+	return podHelperStream{stream}, nil
+}
+
+type podHelperStream struct{ es *execStream }
+
+func (s podHelperStream) Read(p []byte) (int, error)  { return s.es.Stdout().Read(p) }
+func (s podHelperStream) Write(p []byte) (int, error) { return s.es.Stdin().Write(p) }
+func (s podHelperStream) Close() error                { return s.es.Close() }
