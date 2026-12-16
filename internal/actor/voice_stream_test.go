@@ -1092,6 +1092,46 @@ func TestCleanInterimSpokenText(t *testing.T) {
 			in:   "[the build log](https://ci.example/1) shows a timeout on port 8080.",
 			want: "the build log shows a timeout on port 8080.",
 		},
+		{
+			name: "fast_path_wordless_dashes_silent",
+			in:   "---",
+			want: "",
+		},
+		{
+			name: "fast_path_wordless_ellipsis_silent",
+			in:   "...",
+			want: "",
+		},
+		{
+			name: "fast_path_wordless_emoji_silent",
+			in:   "👍",
+			want: "",
+		},
+		{
+			name: "trailing_double_colon_cpp_namespace_preserved_fast_path",
+			in:   "Checking C++ namespace std::",
+			want: "Checking C++ namespace std::",
+		},
+		{
+			name: "trailing_double_colon_cpp_namespace_preserved_slow_path",
+			in:   "Checking C++ namespace std::\n```cpp\nint x = 1;\n```",
+			want: "Checking C++ namespace std::",
+		},
+		{
+			name: "trailing_colon_after_ellipsis_no_fourth_dot",
+			in:   "Checking the test output...:",
+			want: "Checking the test output...",
+		},
+		{
+			name: "trailing_colon_after_period_no_double_dot",
+			in:   "Checking the logs first.:",
+			want: "Checking the logs first.",
+		},
+		{
+			name: "trailing_colon_after_question_or_exclamation_preserved",
+			in:   "Did the shader compile cleanly?:",
+			want: "Did the shader compile cleanly?",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1122,4 +1162,367 @@ func TestCleanInterimSpokenText(t *testing.T) {
 	) {
 		t.Fatal("comprehensive final wrap-up wrongly marked redundant against 4-word interim kickoff")
 	}
+
+	// Wordless consecutive duplicate cues (e.g. emoji or punctuation cues) are
+	// suppressed when identical, while distinct wordless or word-bearing cues pass.
+	if !isConsecutiveDuplicateSpoken([]string{"👍"}, "👍") {
+		t.Fatal("expected identical emoji cues to be treated as consecutive duplicate")
+	}
+	if !isConsecutiveDuplicateSpoken([]string{"👍"}, "👍 <p:200>") {
+		t.Fatal("expected identical emoji cue with pause tag to be treated as consecutive duplicate")
+	}
+	if !isConsecutiveDuplicateSpoken([]string{"..."}, "...") {
+		t.Fatal("expected identical punctuation cues to be treated as consecutive duplicate")
+	}
+	if isConsecutiveDuplicateSpoken([]string{"👍"}, "🎉") {
+		t.Fatal("distinct emoji cues must not be treated as consecutive duplicate")
+	}
+	if isConsecutiveDuplicateSpoken([]string{"👍"}, "All green.") {
+		t.Fatal("emoji followed by word cue must not be treated as consecutive duplicate")
+	}
+}
+
+func TestChattyNoSkipRealUserEightAndFifteenStepTurns(t *testing.T) {
+	chatty := voicestyle.Resolve(voicestyle.Chatty, "")
+
+	rawEight := []string{
+		"Mesh tessellated (18,432 vertices, 33,856 triangles). Now the 3D renderer that draws it and feeds it to the shader as a texture:",
+		"Let me clean up that buffer-reference hack — keep the buffers in closure scope instead:",
+		"Fixing a generator bug in the codegen — quick retry:",
+		"That screenshot looks identical to the previous failure — likely a cached page. Let me bust the cache and check the real error:",
+		"The shader comment contains backticks that break the JS template literal — escaping them in the test generator:",
+		"The screenshot timed out — likely the heavier shader is still compiling on software WebGL. Let me check its state:",
+		"The preview bounced back to the main page — retaking the screenshot on the test page:",
+		"The preset is live. Now verifying it compiles inside the actual playground app:",
+	}
+	wantEight := []string{
+		"Mesh tessellated (18,432 vertices, 33,856 triangles). Now the 3D renderer that draws it and feeds it to the shader as a texture.",
+		"Let me clean up that buffer-reference hack — keep the buffers in closure scope instead.",
+		"Fixing a generator bug in the codegen — quick retry.",
+		"That screenshot looks identical to the previous failure — likely a cached page. Let me bust the cache and check the real error.",
+		"The shader comment contains backticks that break the JS template literal — escaping them in the test generator.",
+		"The screenshot timed out — likely the heavier shader is still compiling on software WebGL. Let me check its state.",
+		"The preview bounced back to the main page — retaking the screenshot on the test page.",
+		"The preset is live. Now verifying it compiles inside the actual playground app.",
+	}
+
+	// 1. Verify cleanInterimSpokenText preserves every one of the 8 real lines
+	// without dropping or truncating numbers with commas, parens, em-dashes,
+	// "backticks", "JS", or "WebGL", while turning trailing ':' into '.'.
+	for i, raw := range rawEight {
+		if got := cleanInterimSpokenText(raw, chatty); got != wantEight[i] {
+			t.Fatalf("cleanInterimSpokenText(line %d) = %q, want %q", i+1, got, wantEight[i])
+		}
+	}
+
+	// 2. End-to-end 8-tool-call Chatty turn + final wrap-up (+ exact consecutive
+	// repeat suppression check): ALL 8 real lines + final wrap-up MUST speak!
+	t.Run("eight_real_user_lines_plus_consecutive_repeat_and_final_wrapup", func(t *testing.T) {
+		env, ctx := newTestEnv(t)
+		pod := env.addPod("pod-chatty-8", "chatty-8")
+		bot := env.addBot("bot-chatty-8", pod.ID, "chatty-8")
+		env.engine.deps.Cfg.TTSBaseURL = ""
+		env.engine.deps.Cfg.CaramelBaseURL = "http://10.13.17.12:63983"
+		bot.TTSEnabled = true
+		bot.TTSVoice = "caramel-2-female"
+		bot.TTSStyle = voicestyle.Chatty
+		if _, err := env.store.UpdateBot(ctx, bot); err != nil {
+			t.Fatalf("UpdateBot: %v", err)
+		}
+
+		finalWrap := "All set! The tessellated 3D mesh renderer and WebGL shader preset are live and verified end to end inside the playground."
+		var resps []model.ChatResponse
+		for i, line := range rawEight {
+			resps = append(resps, model.ChatResponse{
+				Content:   line,
+				ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo step"}`)},
+			})
+			// Inject an exact consecutive duplicate right after step 3 (even with '.' instead of ':')
+			// and verify it IS suppressed while all 8 real updates speak.
+			if i == 2 {
+				resps = append(resps, model.ChatResponse{
+					Content:   wantEight[2],
+					ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo retry-dup"}`)},
+				})
+			}
+		}
+		resps = append(resps, model.ChatResponse{Content: finalWrap})
+		env.llm.byModel[bot.Model] = resps
+
+		ch, unsub := env.hub.Subscribe()
+		if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "build 3d shader preset"); err != nil {
+			t.Fatalf("SendUserMessage: %v", err)
+		}
+		events := collectTurnEvents(t, ch, "verified end to end inside the playground")
+		fb, _ := waitForTTSSpeakPhase(t, ch, "fallback")
+		unsub()
+
+		var interim []model.TTSSpeakPayload
+		for _, ev := range events {
+			if ev.Type == "tts_speak" {
+				p := ev.Payload.(model.TTSSpeakPayload)
+				if p.Phase != "fallback" {
+					interim = append(interim, p)
+				}
+			}
+		}
+		if len(interim) != len(wantEight) {
+			t.Fatalf("expected all %d real interim lines spoken (consecutive duplicate suppressed), got %d: %+v", len(wantEight), len(interim), interim)
+		}
+		for i, want := range wantEight {
+			if interim[i].Text != want || interim[i].Phase != "interim" || interim[i].Tone != "thinking" {
+				t.Fatalf("interim[%d] = %+v, want text=%q phase=interim tone=thinking", i, interim[i], want)
+			}
+		}
+		if fb.Text != finalWrap || fb.Phase != "fallback" {
+			t.Fatalf("final wrap-up = %+v, want %q", fb, finalWrap)
+		}
+	})
+
+	// 3. End-to-end 15-step Chatty turn sharing dense domain vocabulary
+	// ("screenshot", "preview", "test", "page", "shader", "generator", "cache")
+	// that previously triggered BOTH the 9-cue ceiling AND >=60% fuzzy word-overlap
+	// drops, plus a dropped/empty <voice> tag falling back to intermediate prose.
+	t.Run("fifteen_step_high_overlap_chatty_turn_speaks_all_fifteen_plus_final", func(t *testing.T) {
+		env, ctx := newTestEnv(t)
+		pod := env.addPod("pod-chatty-15", "chatty-15")
+		bot := env.addBot("bot-chatty-15", pod.ID, "chatty-15")
+		env.engine.deps.Cfg.TTSBaseURL = "http://phonon:8880/v1"
+		bot.TTSEnabled = true
+		bot.TTSVoice = "Harper"
+		bot.TTSStyle = voicestyle.Chatty
+		if _, err := env.store.UpdateBot(ctx, bot); err != nil {
+			t.Fatalf("UpdateBot: %v", err)
+		}
+
+		type stepSpec struct {
+			raw  string
+			want string
+		}
+		fifteen := []stepSpec{
+			{
+				raw:  "Inspecting the existing playground shader preset layout and preview harness:",
+				want: "Inspecting the existing playground shader preset layout and preview harness.",
+			},
+			{
+				// Shares >=60% content words ("preview", "screenshot", "test", "page") with real line #7!
+				raw:  "Let me check the preview screenshot on the test page:",
+				want: "Let me check the preview screenshot on the test page.",
+			},
+			{
+				raw:  rawEight[0],
+				want: wantEight[0],
+			},
+			{
+				raw:  rawEight[1],
+				want: wantEight[1],
+			},
+			{
+				raw:  rawEight[2],
+				want: wantEight[2],
+			},
+			{
+				// Empty/pause-only <voice> tag before valid intermediate prose: actor.go:554
+				// must still speak the valid intermediate prose!
+				raw:  "<voice><p:500></voice>\n\nRebuilding the shader bundle and reloading the test page preview:",
+				want: "Rebuilding the shader bundle and reloading the test page preview.",
+			},
+			{
+				raw:  rawEight[3],
+				want: wantEight[3],
+			},
+			{
+				// Explicit <voice> tag + file path outside <voice> sharing >=60% content words
+				// with step 2 ("preview", "screenshot", "test", "page"): must NOT be dropped mid-stream!
+				raw:  "<voice>Opening a fresh preview screenshot on the test page now.</voice>\n\nSaving `/workspace/screenshots/test-page.png`.",
+				want: "Opening a fresh preview screenshot on the test page now.",
+			},
+			{
+				raw:  rawEight[4],
+				want: wantEight[4],
+			},
+			{
+				raw:  rawEight[5],
+				want: wantEight[5],
+			},
+			{
+				raw:  rawEight[6],
+				want: wantEight[6],
+			},
+			{
+				raw:  "WebGL compilation finished — checking frame timing and uniform bindings:",
+				want: "WebGL compilation finished — checking frame timing and uniform bindings.",
+			},
+			{
+				raw:  "Wiring the new preset thumbnail into the gallery manifest:",
+				want: "Wiring the new preset thumbnail into the gallery manifest.",
+			},
+			{
+				raw:  rawEight[7],
+				want: wantEight[7],
+			},
+			{
+				raw:  "Running the full headless browser regression suite across all presets:",
+				want: "Running the full headless browser regression suite across all presets.",
+			},
+		}
+
+		// Sanity-prove that the old whole-turn fuzzy filter WOULD have falsely dropped
+		// line #7 ("The preview bounced back to the main page — retaking the screenshot on the test page.")
+		// against step 2 ("Let me check the preview screenshot on the test page.")!
+		if !isRedundantFollowupSpeech(fifteen[1].want, wantEight[6]) {
+			t.Fatalf("expected old fuzzy filter to overlap >=60%% between %q and %q", fifteen[1].want, wantEight[6])
+		}
+
+		finalWrap := "Everything passed! All fifteen build and verification steps completed, and the new 3D WebGL preset is rendering smoothly in the playground."
+		var resps []model.ChatResponse
+		for _, st := range fifteen {
+			resps = append(resps, model.ChatResponse{
+				Content:   st.raw,
+				ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo step"}`)},
+			})
+		}
+		resps = append(resps, model.ChatResponse{Content: finalWrap})
+		env.llm.byModel[bot.Model] = resps
+
+		ch, unsub := env.hub.Subscribe()
+		if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "run 15-step build"); err != nil {
+			t.Fatalf("SendUserMessage: %v", err)
+		}
+		events := collectTurnEvents(t, ch, "rendering smoothly in the playground")
+		fb, _ := waitForTTSSpeakPhase(t, ch, "fallback")
+		unsub()
+
+		var interim []model.TTSSpeakPayload
+		for _, ev := range events {
+			if ev.Type == "tts_speak" {
+				p := ev.Payload.(model.TTSSpeakPayload)
+				if p.Phase != "fallback" {
+					interim = append(interim, p)
+				}
+			}
+		}
+		if len(interim) != 15 {
+			t.Fatalf("expected all 15 interim steps spoken, got %d: %+v", len(interim), interim)
+		}
+		for i, st := range fifteen {
+			if interim[i].Text != st.want {
+				t.Fatalf("interim[%d] = %q, want %q", i, interim[i].Text, st.want)
+			}
+		}
+		if fb.Text != finalWrap || fb.Phase != "fallback" {
+			t.Fatalf("final wrap-up = %+v, want %q", fb, finalWrap)
+		}
+
+		// Verify that when an explicit non-empty <voice> tag on a Chatty tool step
+		// is suppressed as an exact consecutive duplicate alongside path-bearing
+		// body prose, cleanInterimSpokenText does NOT fall through and speak the
+		// mangled chat body aloud (while pause-only <voice><p:500></voice> in
+		// step 6 above still fell back cleanly because len(iterSpoken) == 0).
+		persistedBeforeDupVoice, err := env.store.ListSpeechEvents(ctx, bot.ID, 0, 100)
+		if err != nil {
+			t.Fatalf("ListSpeechEvents before dup voice: %v", err)
+		}
+		env.llm.byModel[bot.Model] = []model.ChatResponse{
+			{
+				Content:   "<voice>Checking the build logs now.</voice>\n\nChecking `/workspace/build.log`.",
+				ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo step1"}`)},
+			},
+			{
+				Content:   "<voice>Checking the build logs now.</voice>\n\nChecking the build logs in `/workspace/build.log` (attempt 2):",
+				ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo step2"}`)},
+			},
+			{
+				Content: "The build finished cleanly with zero warnings.",
+			},
+		}
+		chDup, unsubDup := env.hub.Subscribe()
+		if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "dup voice tag check"); err != nil {
+			t.Fatalf("SendUserMessage dup voice: %v", err)
+		}
+		eventsDup := collectTurnEvents(t, chDup, "zero warnings")
+		fbDup, _ := waitForTTSSpeakPhase(t, chDup, "fallback")
+		unsubDup()
+
+		var interimDup []model.TTSSpeakPayload
+		for _, ev := range eventsDup {
+			if ev.Type == "tts_speak" {
+				p := ev.Payload.(model.TTSSpeakPayload)
+				if p.Phase != "fallback" {
+					interimDup = append(interimDup, p)
+				}
+			}
+		}
+		if len(interimDup) != 1 || interimDup[0].Text != "Checking the build logs now." {
+			t.Fatalf("expected suppressed duplicate <voice> step NOT to scrape body prose, got %+v", interimDup)
+		}
+		if fbDup.Text != "The build finished cleanly with zero warnings." {
+			t.Fatalf("unexpected final fallback after dup voice turn: %+v", fbDup)
+		}
+		persistedAfterDupVoice, err := env.store.ListSpeechEvents(ctx, bot.ID, 0, 100)
+		if err != nil || len(persistedAfterDupVoice) != len(persistedBeforeDupVoice)+2 {
+			t.Fatalf("persisted speech count = %d (want %d), err=%v", len(persistedAfterDupVoice), len(persistedBeforeDupVoice)+2, err)
+		}
+
+		// Also verify final wrap-ups STILL suppress parroting an opening cue via
+		// isRedundantSpoken (both the inline <voice> cue and the async post-turn
+		// fallback summary pass when the body matches the parroted <voice>).
+		reqsBeforeParrot := len(env.llm.requestsFor(bot.Model))
+		persistedBeforeParrot := len(persistedAfterDupVoice)
+		env.llm.byModel[bot.Model] = []model.ChatResponse{
+			{
+				Content:   "Checking the nginx configuration and service logs now.",
+				ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo check"}`)},
+			},
+			{
+				Content:   "Inspecting the systemd timer unit.",
+				ToolCalls: []model.ToolCall{toolCall("bash", `{"command":"echo timer"}`)},
+			},
+			{
+				Content: "<voice>I checked the nginx configuration and service logs.</voice>\n\n# Report\n\nChecked the nginx configuration and service logs.",
+			},
+			{
+				// Response for async summarizeForFallbackSpeech pass on the # Report reply.
+				Content: "Checked the nginx configuration and service logs.",
+			},
+		}
+		ch2, unsub2 := env.hub.Subscribe()
+		if _, err := env.engine.SendUserMessage(ctx, bot.ID, "ryan", "parrot final check"); err != nil {
+			t.Fatalf("SendUserMessage parrot: %v", err)
+		}
+		events2 := collectTurnEvents(t, ch2, "Checked the nginx configuration and service logs.")
+		// Wait for the async spawnFallbackTTSSummary goroutine's LLM summarizer
+		// request (4th LLM call of this turn) to complete and drain any events.
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(env.llm.requestsFor(bot.Model)) >= reqsBeforeParrot+4 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(40 * time.Millisecond)
+		for draining := true; draining; {
+			select {
+			case ev := <-ch2:
+				events2 = append(events2, ev)
+			default:
+				draining = false
+			}
+		}
+		unsub2()
+
+		var spoken2 []model.TTSSpeakPayload
+		for _, ev := range events2 {
+			if ev.Type == "tts_speak" {
+				spoken2 = append(spoken2, ev.Payload.(model.TTSSpeakPayload))
+			}
+		}
+		if len(spoken2) != 2 {
+			t.Fatalf("expected 2 interim cues and suppressed parroted final <voice>/fallback, got %d: %+v", len(spoken2), spoken2)
+		}
+		persistedAfterParrot, err := env.store.ListSpeechEvents(ctx, bot.ID, 0, 100)
+		if err != nil || len(persistedAfterParrot) != persistedBeforeParrot+2 {
+			t.Fatalf("persisted speech events after parroted final = %d (want %d), err=%v", len(persistedAfterParrot), persistedBeforeParrot+2, err)
+		}
+	})
 }

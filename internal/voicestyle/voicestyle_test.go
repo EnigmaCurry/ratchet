@@ -84,8 +84,8 @@ func TestChattySpeakInterimAndMaxCuesPerTurn(t *testing.T) {
 			if !s.SpeakInterim {
 				t.Fatalf("Chatty SpeakInterim = false, want true")
 			}
-			if s.MaxCuesPerTurn != 10 || s.EffectiveMaxCuesPerTurn() != 10 {
-				t.Fatalf("Chatty EffectiveMaxCuesPerTurn() = %d (MaxCuesPerTurn=%d), want 10", s.EffectiveMaxCuesPerTurn(), s.MaxCuesPerTurn)
+			if s.MaxCuesPerTurn != 100 || s.EffectiveMaxCuesPerTurn() != 100 {
+				t.Fatalf("Chatty EffectiveMaxCuesPerTurn() = %d (MaxCuesPerTurn=%d), want 100", s.EffectiveMaxCuesPerTurn(), s.MaxCuesPerTurn)
 			}
 			if !strings.Contains(strings.ToLower(s.Description), "out loud") {
 				t.Errorf("Chatty Description should mention thinking out loud: %q", s.Description)

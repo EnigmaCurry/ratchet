@@ -7748,6 +7748,187 @@ vm.runInContext(process.env.SSE_SECTION, sandbox);
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(speakRequests.length, beforeUnlockSpeak + 1, "only the fresh pre-unlock cue must play after unlock");
   assert.equal(speakRequests[speakRequests.length - 1].body.text, "Fresh pre-unlock cue two.");
+
+  // 8. Multi-cue Chatty turn arriving while ttsPump / ttsPlayer.speaking is active:
+  //    (a) Cold page load (ttsPlayer.ctx === null on Cue #1), ensureTtsContext unlocks to "running",
+  //        and Cues #2..#9 arrive while Cue #1 is speaking (and during syncingOnResume + desktop
+  //        tab visibility resume). Every queued cue keeps unlockedAtEnqueue=true (10-min TTL) and
+  //        survives >15s wait + pruneTtsQueueOnVisibilityResume(5000, false).
+  sandbox.ttsPlayer.ctx = null;
+  let releaseFirstCueFetch;
+  const origFetch = sandbox.fetch;
+  let heldFirst = false;
+  sandbox.fetch = async (url, opts) => {
+    speakRequests.push({ url, method: opts.method, body: JSON.parse(opts.body) });
+    if (!heldFirst) {
+      heldFirst = true;
+      await new Promise((resolve) => { releaseFirstCueFetch = resolve; });
+    }
+    return { ok: true, status: 200 };
+  };
+  sandbox.ensureTtsContext = async () => {
+    const runningCtx = { state: "running" };
+    sandbox.ttsPlayer.ctx = runningCtx;
+    return runningCtx;
+  };
+
+  const beforeBurstSpeak = speakRequests.length;
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: { id: 301, text: "Chatty burst cue 1.", voice: "caramel-2-female", phase: "interim", seq: 0, ts: new Date().toISOString() },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sandbox.ttsPlayer.speaking, true, "Cue 1 should now be actively speaking/fetching");
+  assert.equal(sandbox.isActivelyPumpingLiveTts(), true, "isActivelyPumpingLiveTts must be true while speaking on running ctx");
+
+  for (let n = 2; n <= 8; n++) {
+    sandbox.handleTtsSpeakEvent({
+      type: "tts_speak",
+      pod_id: "pod-1",
+      bot_id: "bot-1",
+      payload: { id: 300 + n, text: "Chatty burst cue " + n + ".", voice: "caramel-2-female", phase: "interim", seq: 0, ts: new Date().toISOString() },
+    });
+  }
+  sandbox.state.syncingOnResume = true;
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: { id: 309, text: "Chatty burst cue 9 final.", voice: "caramel-2-female", phase: "followup", seq: 0, ts: new Date().toISOString() },
+  });
+  sandbox.state.syncingOnResume = false;
+
+  assert.equal(sandbox.ttsPlayer.queue.length, 8, "Cues 2..9 must all be queued behind Cue 1");
+  for (const q of sandbox.ttsPlayer.queue) {
+    assert.equal(q.unlockedAtEnqueue, true, "Cue enqueued with running ctx must have unlockedAtEnqueue=true: " + q.text);
+    // Simulate waiting 45s (>15s TTS_LIVE_MAX_AGE_MS) behind earlier Chatty cues.
+    q.eventTs = Date.now() - 45000;
+    q.enqueuedAt = Date.now() - 45000;
+  }
+
+  // (b) Desktop tab visibility resume (hiddenMs >= 2000, sseStale === false) while live audio is
+  //     actively pumping with ctx.state === "running" MUST preserve the active queue!
+  assert.equal(
+    sandbox.pruneTtsQueueOnVisibilityResume(5000, false),
+    false,
+    "active desktop WebAudio playback must not drop queued Chatty cues on tab visibility resume"
+  );
+  assert.equal(sandbox.ttsPlayer.queue.length, 8, "all 8 queued cues must survive desktop tab resume");
+
+  // (c) Hidden tab + suspended AudioContext (e.g. mobile lock screen mid-playback while speaking === true):
+  //     incoming SSE cues MUST return early and never pile up with unlockedAtEnqueue=true!
+  sandbox.document.hidden = true;
+  sandbox.ttsPlayer.ctx = { state: "suspended" };
+  assert.equal(sandbox.isActivelyPumpingLiveTts(), false, "suspended ctx must never report actively pumping live TTS");
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: { id: 350, text: "Hidden suspended cue must not queue.", voice: "caramel-2-female", phase: "interim", seq: 0, ts: new Date().toISOString() },
+  });
+  assert.equal(sandbox.ttsPlayer.queue.length, 8, "hidden + suspended cue must be rejected even while speaking === true");
+  sandbox.document.hidden = false;
+  sandbox.ttsPlayer.ctx = { state: "running" };
+
+  releaseFirstCueFetch();
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.equal(speakRequests.length - beforeBurstSpeak, 9, "All 9 Chatty burst cues must play without any 15s expiry drop");
+  for (let n = 1; n <= 9; n++) {
+    const wantText = n === 9 ? "Chatty burst cue 9 final." : "Chatty burst cue " + n + ".";
+    assert.equal(speakRequests[beforeBurstSpeak + n - 1].body.text, wantText);
+  }
+
+  // (d) Inter-cue 25ms lastClaimedAt gap (speaking === false, ttsPumpUnlocked === true, ctx.state === "running"):
+  //     isActivelyPumpingLiveTts() stays true so syncingOnResume / visibilitychange preserves the queue!
+  sandbox.lastClaimedAt = Date.now();
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: { id: 360, text: "Inter-cue gap cue.", voice: "caramel-2-female", phase: "interim", seq: 0, ts: new Date().toISOString() },
+  });
+  await new Promise((r) => setTimeout(r, 5)); // inside the 25ms lastClaimedAt sleep before speaking=true
+  assert.equal(sandbox.ttsPlayer.speaking, false, "pump should still be in 25ms lastClaimedAt yield");
+  assert.equal(sandbox.isActivelyPumpingLiveTts(), true, "ttsPumpUnlocked + running ctx must keep isActivelyPumpingLiveTts true during inter-cue yield");
+  assert.equal(sandbox.pruneTtsQueueOnVisibilityResume(5000, false), false, "inter-cue yield must preserve queued item on desktop visibility resume");
+  assert.equal(sandbox.ttsPlayer.queue.length, 1);
+  await new Promise((r) => setTimeout(r, 60));
+  sandbox.lastClaimedAt = 0;
+
+  // (e) Re-suspended AudioContext between Cue A and Cue B:
+  //     ttsPump MUST reset ttsPumpUnlocked=false before awaiting ensureTtsContext() on iteration 2,
+  //     so cues arriving while re-suspended get unlockedAtEnqueue=false (15s TTL, NOT 10-min TTL),
+  //     and pruneTtsQueueOnVisibilityResume / stopTtsPlayback drop suspended backlog cleanly!
+  let holdCueA;
+  let reUnlockGate;
+  let fetchCountReSuspend = 0;
+  sandbox.fetch = async (url, opts) => {
+    fetchCountReSuspend++;
+    speakRequests.push({ url, method: opts.method, body: JSON.parse(opts.body) });
+    if (fetchCountReSuspend === 1) {
+      await new Promise((resolve) => { holdCueA = resolve; });
+    }
+    return { ok: true, status: 200 };
+  };
+  let ensureCalls = 0;
+  sandbox.ensureTtsContext = () => {
+    ensureCalls++;
+    if (ensureCalls === 1) {
+      sandbox.ttsPlayer.ctx = { state: "running" };
+      return Promise.resolve(sandbox.ttsPlayer.ctx);
+    }
+    // Iteration 2: AudioContext was suspended! Block waiting for user unlock.
+    return new Promise((resolve) => { reUnlockGate = resolve; });
+  };
+
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: { id: 370, text: "Re-suspend cue A.", voice: "caramel-2-female", phase: "interim", seq: 0, ts: new Date().toISOString() },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: { id: 371, text: "Re-suspend cue B.", voice: "caramel-2-female", phase: "interim", seq: 0, ts: new Date().toISOString() },
+  });
+  // AudioContext suspends before Cue A finishes; release Cue A so ttsPump loops to iteration 2 and parks at ensureTtsContext().
+  sandbox.ttsPlayer.ctx = { state: "suspended" };
+  holdCueA();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sandbox.ttsPlayer.speaking, false);
+  assert.equal(sandbox.isActivelyPumpingLiveTts(), false, "ttsPumpUnlocked must be reset to false while parked at iteration 2 ensureTtsContext()");
+
+  // Cue C arrives while parked on re-suspended ensureTtsContext(): MUST have unlockedAtEnqueue=false!
+  sandbox.handleTtsSpeakEvent({
+    type: "tts_speak",
+    pod_id: "pod-1",
+    bot_id: "bot-1",
+    payload: { id: 372, text: "Re-suspend cue C while parked.", voice: "caramel-2-female", phase: "interim", seq: 0, ts: new Date().toISOString() },
+  });
+  const cueC = sandbox.ttsPlayer.queue.find((q) => q.text === "Re-suspend cue C while parked.");
+  assert.ok(cueC, "Cue C should be queued pending unlock");
+  assert.equal(cueC.unlockedAtEnqueue, false, "Cue C arriving while re-suspended must NOT get unlockedAtEnqueue=true");
+
+  // Visibility resume after >=2s with suspended ctx (or stale SSE even with running ctx) MUST drop all queued auto items!
+  assert.equal(sandbox.pruneTtsQueueOnVisibilityResume(5000, false), true, "suspended ctx on visibility resume must drop queued backlog");
+  assert.equal(sandbox.ttsPlayer.queue.length, 0);
+
+  // Unblock parked pump cleanly, verify stale-SSE visibility prune and stopTtsPlayback reset.
+  reUnlockGate(null);
+  await new Promise((r) => setTimeout(r, 20));
+  sandbox.ttsPlayer.ctx = { state: "running" };
+  sandbox.ttsPlayer.queue = [{ kind: "direct", botId: "bot-1", podId: "pod-1", text: "Stale SSE item.", enqueuedAt: Date.now(), eventTs: Date.now(), unlockedAtEnqueue: true }];
+  assert.equal(sandbox.pruneTtsQueueOnVisibilityResume(100, true), true, "sseStale=true must drop auto queue even when hiddenMs < 2000");
+  assert.equal(sandbox.ttsPlayer.queue.length, 0);
+  sandbox.stopTtsPlayback({ clearQueue: true });
+  assert.equal(sandbox.isActivelyPumpingLiveTts(), false);
+  sandbox.fetch = origFetch;
 })().catch((err) => {
   console.error(err);
   process.exit(1);

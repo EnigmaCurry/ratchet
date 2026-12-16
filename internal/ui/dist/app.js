@@ -5612,6 +5612,23 @@ function pruneStaleTtsQueue(opts = {}) {
 }
 
 let ttsPumping = false;
+let ttsPumpUnlocked = false;
+function isActivelyPumpingLiveTts() {
+  return Boolean(
+    (ttsPlayer.speaking || ttsPumpUnlocked) &&
+      ttsPlayer.ctx &&
+      ttsPlayer.ctx.state === "running"
+  );
+}
+
+function pruneTtsQueueOnVisibilityResume(hiddenMs, sseStale) {
+  if (sseStale || (hiddenMs >= 2000 && !isActivelyPumpingLiveTts())) {
+    pruneStaleTtsQueue({ dropAllAuto: true });
+    return true;
+  }
+  return false;
+}
+
 async function ttsPump() {
   if (ttsPumping) return;
   ttsPumping = true;
@@ -5619,8 +5636,10 @@ async function ttsPump() {
     while (ttsPlayer.queue.length) {
       pruneStaleTtsQueue();
       if (!ttsPlayer.queue.length) break;
+      ttsPumpUnlocked = false;
       const ctx = await ensureTtsContext();
       if (!ctx) break;
+      ttsPumpUnlocked = Boolean(ctx && ctx.state === "running");
       // Re-prune after waiting on AudioContext unlock: never replay a backlog
       // that accumulated while audio was suspended or the phone was asleep.
       pruneStaleTtsQueue();
@@ -5667,6 +5686,7 @@ async function ttsPump() {
       }
     }
   } finally {
+    ttsPumpUnlocked = false;
     ttsPumping = false;
   }
 }
@@ -5709,6 +5729,9 @@ function stopTtsPlayback(opts = {}) {
     clearAvatarTvPopTimer();
     avatarTvPopped = false;
   }
+  if (opts.clearQueue !== false || !ttsPlayer.queue.length) {
+    ttsPumpUnlocked = false;
+  }
   if (ttsPlayer.nativeSpeaking || (twaMessagePort && twaNativeTtsAvailable)) {
     stopTwaNativeTts();
   }
@@ -5738,7 +5761,7 @@ function enqueueTtsCue(bot, payload) {
   // Live-only: never speak backlog cues drained from a stale/frozen socket or
   // while restoring state, and never pile up cues while hidden with suspended audio.
   if (isTtsEventStale(payload)) return;
-  if (sseRestoring || state.syncingOnResume || state.sse !== "open") return;
+  if (sseRestoring || (state.syncingOnResume && !isActivelyPumpingLiveTts()) || state.sse !== "open") return;
   if (document.hidden && (!ttsPlayer.ctx || ttsPlayer.ctx.state !== "running")) return;
   const text = String(payload.text || "").trim();
   const displaySummary = stripSpeechPauseTags(text);
@@ -32045,11 +32068,8 @@ async function init() {
         !sseSource ||
         sseSource.readyState === EventSource.CLOSED ||
         (sseLastActivityAt > 0 && Date.now() - sseLastActivityAt > SSE_STALE_TIMEOUT_MS);
-      if (hiddenMs >= 2000) {
-        pruneStaleTtsQueue({ dropAllAuto: true });
-      }
+      pruneTtsQueueOnVisibilityResume(hiddenMs, sseStale);
       if (sseStale) {
-        pruneStaleTtsQueue({ dropAllAuto: true });
         closeSSESource();
         state.sse = "closed";
         renderHeader();
