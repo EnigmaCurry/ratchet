@@ -47,6 +47,39 @@ func PodNetworkName(pod model.Pod) string { return "ratchet-net-" + podResourceK
 // PodContainerName returns the Docker/Podman container name for pod.
 func PodContainerName(pod model.Pod) string { return "ratchet-pod-" + podResourceKey(pod) }
 
+// PodHostname returns a valid RFC 1123 container hostname label derived from
+// pod.Slug, falling back to pod.DisplayName, pod.ID, and finally "pod".
+func PodHostname(pod model.Pod) string {
+	for _, candidate := range []string{pod.Slug, pod.DisplayName, pod.ID} {
+		if h := sanitizeHostnameLabel(candidate); h != "" {
+			return h
+		}
+	}
+	return "pod"
+}
+
+func sanitizeHostnameLabel(s string) string {
+	var b strings.Builder
+	prevHyphen := false
+	for _, r := range s {
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevHyphen = false
+		} else if b.Len() > 0 && !prevHyphen {
+			b.WriteByte('-')
+			prevHyphen = true
+		}
+	}
+	res := strings.Trim(b.String(), "-")
+	if len(res) > 63 {
+		res = strings.TrimRight(res[:63], "-")
+	}
+	return res
+}
+
 // SetUserQuotaLookup registers a callback returning per-user running-Pod, CPU,
 // and memory ceilings (falling back to global daemon defaults when 0).
 func (m *SandboxManager) SetUserQuotaLookup(fn func(ctx context.Context, userID string) (UserQuota, error)) {

@@ -407,6 +407,7 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 
 	cc := ContainerCreateConfig{
 		Image:      image,
+		Hostname:   PodHostname(pod),
 		Env:        containerEnv(pod),
 		WorkingDir: workDir,
 		Cmd:        []string{"sleep", "infinity"},

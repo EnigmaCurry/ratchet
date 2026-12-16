@@ -34,6 +34,7 @@ type fakeContainer struct {
 	id               string
 	name             string
 	image            string
+	hostname         string
 	user             string
 	running          bool
 	env              []string
@@ -313,6 +314,7 @@ func (f *fakeDocker) lookup(name string) *fakeContainer {
 func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Image      string   `json:"Image"`
+		Hostname   string   `json:"Hostname"`
 		Env        []string `json:"Env"`
 		WorkingDir string   `json:"WorkingDir"`
 		Cmd        []string `json:"Cmd"`
@@ -350,6 +352,7 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		id:          id,
 		name:        name,
 		image:       body.Image,
+		hostname:    body.Hostname,
 		user:        body.User,
 		env:         body.Env,
 		workingDir:  body.WorkingDir,
@@ -3851,5 +3854,204 @@ func TestSSHDScriptBootstrapStreamCleanliness(t *testing.T) {
 	}
 	if string(akBytes) != authKey+"\n" {
 		t.Errorf("authorized_keys = %q, want %q", string(akBytes), authKey+"\n")
+	}
+}
+
+func TestPodHostname(t *testing.T) {
+	rfc1123Label := regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+	cases := []struct {
+		name string
+		pod  model.Pod
+		want string
+	}{
+		{
+			name: "normal slug",
+			pod:  model.Pod{ID: "pod-1", Slug: "python", DisplayName: "Python Lab"},
+			want: "python",
+		},
+		{
+			name: "uppercase spaces and punctuation in slug",
+			pod:  model.Pod{ID: "pod-2", Slug: "My Cool_Pod!!", DisplayName: "Ignored"},
+			want: "my-cool-pod",
+		},
+		{
+			name: "leading trailing and repeated hyphens",
+			pod:  model.Pod{ID: "pod-3", Slug: "---Foo---Bar---"},
+			want: "foo-bar",
+		},
+		{
+			name: "dots and slashes collapsed to single hyphen",
+			pod:  model.Pod{ID: "pod-4", Slug: "api.v2 / prod__1"},
+			want: "api-v2-prod-1",
+		},
+		{
+			name: "single char slug",
+			pod:  model.Pod{ID: "pod-5", Slug: "A"},
+			want: "a",
+		},
+		{
+			name: "unicode-only slug falls back to DisplayName",
+			pod:  model.Pod{ID: "pod-6", Slug: "日本語🚀", DisplayName: "My Cool_Pod!!"},
+			want: "my-cool-pod",
+		},
+		{
+			name: "punctuation-only slug and unicode-only DisplayName falls back to ID",
+			pod:  model.Pod{ID: "POD_abc-99", Slug: "!!!", DisplayName: "日本語"},
+			want: "pod-abc-99",
+		},
+		{
+			name: "all candidates empty or non-ASCII falls back to pod",
+			pod:  model.Pod{ID: "---", Slug: "🚀", DisplayName: "日本語"},
+			want: "pod",
+		},
+		{
+			name: "empty pod falls back to pod",
+			pod:  model.Pod{},
+			want: "pod",
+		},
+		{
+			name: "exact 63-char slug preserved",
+			pod:  model.Pod{Slug: strings.Repeat("a", 63)},
+			want: strings.Repeat("a", 63),
+		},
+		{
+			name: "over 63-char slug truncated to 63 chars",
+			pod:  model.Pod{Slug: strings.Repeat("a", 70)},
+			want: strings.Repeat("a", 63),
+		},
+		{
+			name: "over 63-char slug with hyphen at byte 63 re-trims trailing hyphen",
+			pod:  model.Pod{Slug: strings.Repeat("a", 62) + "-beta"},
+			want: strings.Repeat("a", 62),
+		},
+		{
+			name: "over 63-char slug with punctuation run at byte 63 re-trims trailing hyphen",
+			pod:  model.Pod{Slug: strings.Repeat("x", 62) + "___tail"},
+			want: strings.Repeat("x", 62),
+		},
+		{
+			name: "multi-tenant pod uses clean slug without tenant hash",
+			pod:  model.Pod{ID: "pod-alice-1", OwnerUserID: "u-alice", Slug: "webapp", DisplayName: "Web App"},
+			want: "webapp",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PodHostname(tc.pod)
+			if got != tc.want {
+				t.Fatalf("PodHostname(%+v) = %q, want %q", tc.pod, got, tc.want)
+			}
+			if !rfc1123Label.MatchString(got) {
+				t.Fatalf("PodHostname(%+v) = %q is not a valid RFC 1123 label", tc.pod, got)
+			}
+		})
+	}
+}
+
+func TestCreateContainerHostname(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/containers/create" {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			bodies = append(bodies, body)
+			id := fmt.Sprintf("cid-%d", len(bodies))
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Id": id})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	dc, err := NewDockerClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewDockerClient: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Non-empty Hostname is included in the JSON request body.
+	if _, err := dc.CreateContainer(ctx, "ratchet-pod-python", ContainerCreateConfig{
+		Image:    "ratchet-sandbox:latest",
+		Hostname: "python",
+	}); err != nil {
+		t.Fatalf("CreateContainer with hostname: %v", err)
+	}
+
+	// 2. Empty Hostname is omitted from the JSON request body.
+	if _, err := dc.CreateContainer(ctx, "ratchet-pod-default", ContainerCreateConfig{
+		Image: "ratchet-sandbox:latest",
+	}); err != nil {
+		t.Fatalf("CreateContainer without hostname: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("captured %d create requests, want 2", len(bodies))
+	}
+	if got, ok := bodies[0]["Hostname"]; !ok || got != "python" {
+		t.Fatalf("first CreateContainer Hostname = %v (present=%v), want %q", got, ok, "python")
+	}
+	if got, ok := bodies[1]["Hostname"]; ok {
+		t.Fatalf("second CreateContainer unexpectedly included Hostname=%v when empty", got)
+	}
+}
+
+func TestEnsurePodResourcesSetsHostname(t *testing.T) {
+	mgr, fake := newTestManager(t, "", nil)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		pod  model.Pod
+		want string
+	}{
+		{
+			name: "slug",
+			pod:  model.Pod{ID: "pod-h1", Slug: "python", DisplayName: "Python"},
+			want: "python",
+		},
+		{
+			name: "fallback to sanitized DisplayName",
+			pod:  model.Pod{ID: "pod-h2", Slug: "日本語", DisplayName: "My Cool_Pod!!"},
+			want: "my-cool-pod",
+		},
+		{
+			name: "multi-tenant pod keeps clean hostname",
+			pod:  model.Pod{ID: "pod-h3", OwnerUserID: "u-alice", Slug: "webapp", DisplayName: "Alice Webapp"},
+			want: "webapp",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := mgr.EnsurePodResources(ctx, tc.pod); err != nil {
+				t.Fatalf("EnsurePodResources: %v", err)
+			}
+			cname := PodContainerName(tc.pod)
+			fake.mu.Lock()
+			c := fake.containers[cname]
+			var got string
+			if c != nil {
+				got = c.hostname
+			}
+			fake.mu.Unlock()
+			if c == nil {
+				t.Fatalf("container %q not created", cname)
+			}
+			if got != tc.want {
+				t.Fatalf("container %q hostname = %q, want %q", cname, got, tc.want)
+			}
+		})
 	}
 }

@@ -84,6 +84,7 @@ type ContainerInspect struct {
 // ContainerCreateConfig carries the body for POST /containers/create.
 type ContainerCreateConfig struct {
 	Image      string
+	Hostname   string
 	Env        []string
 	WorkingDir string
 	Cmd        []string
@@ -492,6 +493,9 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 		"WorkingDir": cfg.WorkingDir,
 		"Cmd":        cfg.Cmd,
 		"HostConfig": hc,
+	}
+	if cfg.Hostname != "" {
+		body["Hostname"] = cfg.Hostname
 	}
 	if cfg.User != "" {
 		body["User"] = cfg.User
