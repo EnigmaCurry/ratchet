@@ -330,6 +330,9 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}/workspace/export", s.withPodAccess(model.PodRoleOwner, s.handleExportWorkspace))
 	authed.HandleFunc("POST /api/pods/{podID}/workspace/import", s.withPodAccess(model.PodRoleOwner, s.handleImportWorkspace))
 	authed.HandleFunc("POST /api/pods/{podID}/workspace/upload", s.withPodAccess(model.PodRoleEditor, s.handleUploadWorkspaceFile))
+	authed.HandleFunc("POST /api/pods/{podID}/workspace/delete", s.withPodAccess(model.PodRoleEditor, s.handleDeleteWorkspacePaths))
+	authed.HandleFunc("POST /api/pods/{podID}/workspace/rename", s.withPodAccess(model.PodRoleEditor, s.handleRenameWorkspacePath))
+	authed.HandleFunc("POST /api/pods/{podID}/workspace/move", s.withPodAccess(model.PodRoleEditor, s.handleMoveWorkspacePaths))
 	authed.HandleFunc("POST /api/pods/{podID}/media", s.withPodAccess(model.PodRoleEditor, s.handleUploadMedia))
 	authed.HandleFunc("GET /api/pods/{podID}/media/{filename}", s.withPodAccess(model.PodRoleViewer, s.handleGetMedia))
 

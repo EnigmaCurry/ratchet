@@ -770,6 +770,220 @@ func (f *fakeSandbox) WriteWorkspaceFile(_ context.Context, pod model.Pod, path 
 	f.workspaceFiles[path] = append([]byte(nil), data...)
 	return int64(len(data)), nil
 }
+func (f *fakeSandbox) hasPathLocked(p string) (exists bool, isDir bool) {
+	if p == "/workspace" || f.dirs[p] {
+		return true, true
+	}
+	if _, ok := f.bytes[p]; ok {
+		return true, false
+	}
+	if _, ok := f.written[p]; ok {
+		return true, false
+	}
+	if _, ok := f.workspaceFiles[p]; ok {
+		return true, false
+	}
+	return false, false
+}
+func (f *fakeSandbox) dedupeWorkspaceTargetsLocked(cleaned []string) []string {
+	dirSet := map[string]bool{}
+	for _, p := range cleaned {
+		if ok, isDir := f.hasPathLocked(p); ok && isDir {
+			dirSet[p] = true
+		}
+	}
+	out := make([]string, 0, len(cleaned))
+	for _, p := range cleaned {
+		skip := false
+		for d := range dirSet {
+			if p != d && strings.HasPrefix(p, d+"/") {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+func (f *fakeSandbox) DeleteWorkspacePaths(_ context.Context, _ model.Pod, paths []string) ([]string, error) {
+	cleaned, err := sandbox.NormalizeWorkspaceBatchPaths(paths)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	targets := f.dedupeWorkspaceTargetsLocked(cleaned)
+	for _, p := range targets {
+		if ok, _ := f.hasPathLocked(p); !ok {
+			return nil, fmt.Errorf("%w: %s", model.ErrWorkspaceNotFound, p)
+		}
+	}
+	for _, p := range targets {
+		_, isDir := f.hasPathLocked(p)
+		delete(f.bytes, p)
+		delete(f.written, p)
+		delete(f.workspaceFiles, p)
+		delete(f.dirs, p)
+		if isDir {
+			prefix := p + "/"
+			for k := range f.bytes {
+				if strings.HasPrefix(k, prefix) {
+					delete(f.bytes, k)
+				}
+			}
+			for k := range f.written {
+				if strings.HasPrefix(k, prefix) {
+					delete(f.written, k)
+				}
+			}
+			for k := range f.workspaceFiles {
+				if strings.HasPrefix(k, prefix) {
+					delete(f.workspaceFiles, k)
+				}
+			}
+			for k := range f.dirs {
+				if strings.HasPrefix(k, prefix) {
+					delete(f.dirs, k)
+				}
+			}
+		}
+	}
+	return targets, nil
+}
+func (f *fakeSandbox) relocateLocked(src, dst string, isDir bool) {
+	if v, ok := f.bytes[src]; ok {
+		f.bytes[dst] = v
+		delete(f.bytes, src)
+	}
+	if v, ok := f.written[src]; ok {
+		f.written[dst] = v
+		delete(f.written, src)
+	}
+	if v, ok := f.workspaceFiles[src]; ok {
+		f.workspaceFiles[dst] = v
+		delete(f.workspaceFiles, src)
+	}
+	if isDir {
+		delete(f.dirs, src)
+		f.dirs[dst] = true
+		prefix := src + "/"
+		for k, v := range f.bytes {
+			if strings.HasPrefix(k, prefix) {
+				f.bytes[dst+"/"+strings.TrimPrefix(k, prefix)] = v
+				delete(f.bytes, k)
+			}
+		}
+		for k, v := range f.written {
+			if strings.HasPrefix(k, prefix) {
+				f.written[dst+"/"+strings.TrimPrefix(k, prefix)] = v
+				delete(f.written, k)
+			}
+		}
+		for k, v := range f.workspaceFiles {
+			if strings.HasPrefix(k, prefix) {
+				f.workspaceFiles[dst+"/"+strings.TrimPrefix(k, prefix)] = v
+				delete(f.workspaceFiles, k)
+			}
+		}
+		var subDirs []string
+		for k := range f.dirs {
+			if strings.HasPrefix(k, prefix) {
+				subDirs = append(subDirs, k)
+			}
+		}
+		for _, k := range subDirs {
+			delete(f.dirs, k)
+			f.dirs[dst+"/"+strings.TrimPrefix(k, prefix)] = true
+		}
+	}
+}
+func (f *fakeSandbox) RenameWorkspacePath(_ context.Context, _ model.Pod, srcPath, newName string) (string, error) {
+	cleanSrc, err := sandbox.NormalizeWorkspaceTargetPath(srcPath)
+	if err != nil {
+		return "", err
+	}
+	if err := sandbox.ValidateWorkspaceBaseName(newName); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(filepath.Dir(cleanSrc), newName)
+	if dst == "/workspace/.ratchet" || strings.HasPrefix(dst, "/workspace/.ratchet/") {
+		return "", fmt.Errorf("%w: /workspace/.ratchet is protected", model.ErrWorkspaceInvalidPath)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ok, isDir := f.hasPathLocked(cleanSrc)
+	if !ok {
+		return "", fmt.Errorf("%w: %s", model.ErrWorkspaceNotFound, cleanSrc)
+	}
+	if dst == cleanSrc {
+		return dst, nil
+	}
+	if dstExists, _ := f.hasPathLocked(dst); dstExists {
+		return "", fmt.Errorf("%w: %s", model.ErrWorkspaceConflict, dst)
+	}
+	f.relocateLocked(cleanSrc, dst, isDir)
+	return dst, nil
+}
+func (f *fakeSandbox) MoveWorkspacePaths(_ context.Context, _ model.Pod, paths []string, destDir string) ([]model.WorkspaceMovedItem, error) {
+	cleanedPaths, err := sandbox.NormalizeWorkspaceBatchPaths(paths)
+	if err != nil {
+		return nil, err
+	}
+	cleanDest, err := sandbox.NormalizeWorkspaceDestDir(destDir)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	destExists, destIsDir := f.hasPathLocked(cleanDest)
+	if !destExists {
+		return nil, fmt.Errorf("%w: %s", model.ErrWorkspaceNotFound, cleanDest)
+	}
+	if !destIsDir {
+		return nil, fmt.Errorf("%w: destination %s is not a directory", model.ErrWorkspaceInvalidPath, cleanDest)
+	}
+	targets := f.dedupeWorkspaceTargetsLocked(cleanedPaths)
+	type plannedMove struct {
+		src   string
+		dst   string
+		isDir bool
+	}
+	seenBases := map[string]bool{}
+	var plan []plannedMove
+	for _, src := range targets {
+		ok, isDir := f.hasPathLocked(src)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", model.ErrWorkspaceNotFound, src)
+		}
+		if cleanDest == src || strings.HasPrefix(cleanDest, src+"/") {
+			return nil, fmt.Errorf("%w: cannot move %s into itself or its descendant %s", model.ErrWorkspaceInvalidPath, src, cleanDest)
+		}
+		base := filepath.Base(src)
+		if seenBases[base] {
+			return nil, fmt.Errorf("%w: duplicate filename %q in selection", model.ErrWorkspaceConflict, base)
+		}
+		seenBases[base] = true
+		dst := filepath.Join(cleanDest, base)
+		if dst == "/workspace/.ratchet" || strings.HasPrefix(dst, "/workspace/.ratchet/") {
+			return nil, fmt.Errorf("%w: /workspace/.ratchet is protected", model.ErrWorkspaceInvalidPath)
+		}
+		if filepath.Dir(src) == cleanDest {
+			continue
+		}
+		if dstExists, _ := f.hasPathLocked(dst); dstExists {
+			return nil, fmt.Errorf("%w: %s", model.ErrWorkspaceConflict, dst)
+		}
+		plan = append(plan, plannedMove{src: src, dst: dst, isDir: isDir})
+	}
+	moved := make([]model.WorkspaceMovedItem, 0, len(plan))
+	for _, pm := range plan {
+		f.relocateLocked(pm.src, pm.dst, pm.isDir)
+		moved = append(moved, model.WorkspaceMovedItem{From: pm.src, To: pm.dst})
+	}
+	return moved, nil
+}
 func (f *fakeSandbox) WriteFileBytesIfActive(_ context.Context, _ model.Pod, path string, data []byte) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -33,6 +33,18 @@ var ErrInvalidArchive = errors.New("invalid or corrupted .7z archive")
 // ErrPathIsDirectory indicates a write was targeted at an existing directory.
 var ErrPathIsDirectory = errors.New("path is an existing directory")
 
+// ErrWorkspaceNotFound indicates a requested /workspace file or directory does not exist.
+var ErrWorkspaceNotFound = errors.New("workspace path not found")
+
+// ErrWorkspaceConflict indicates a rename or move destination already exists (or collides within a batch).
+var ErrWorkspaceConflict = errors.New("workspace destination already exists")
+
+// ErrWorkspaceInvalidPath indicates a workspace path, filename segment, or move target violates confinement or structural invariants.
+var ErrWorkspaceInvalidPath = errors.New("invalid workspace path")
+
+// MaxWorkspaceBatchPaths caps the number of workspace paths accepted in a single delete or move batch request.
+const MaxWorkspaceBatchPaths = 500
+
 // ErrUserQuotaExceeded indicates a tenant exceeded their configured Pod,
 // running-container, CPU, or memory quota.
 var ErrUserQuotaExceeded = errors.New("user resource quota exceeded")
@@ -970,6 +982,12 @@ type WorkspaceFileViewResponse struct {
 	RawURL      string `json:"raw_url"`
 }
 
+// WorkspaceMovedItem records one relocated /workspace entry from MoveWorkspacePaths.
+type WorkspaceMovedItem struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
 // ShowFilePayload is the SSE payload emitted by the agent show_file tool so the
 // Web UI opens the File Viewer (or File Browser) scrolled to a section or line range.
 type ShowFilePayload struct {
@@ -1075,6 +1093,9 @@ type SandboxManager interface {
 	ExportWorkspace7z(ctx context.Context, pod Pod, dst io.Writer) error
 	ImportWorkspace7z(ctx context.Context, pod Pod, src io.Reader) error
 	WriteWorkspaceFile(ctx context.Context, pod Pod, path string, src io.Reader) (int64, error)
+	DeleteWorkspacePaths(ctx context.Context, pod Pod, paths []string) ([]string, error)
+	RenameWorkspacePath(ctx context.Context, pod Pod, srcPath, newName string) (string, error)
+	MoveWorkspacePaths(ctx context.Context, pod Pod, paths []string, destDir string) ([]WorkspaceMovedItem, error)
 	ListPodSkillFilesIfActive(ctx context.Context, pod Pod, botName string) ([]SkillFileEntry, bool, error)
 	PodStatus(ctx context.Context, pod Pod) (PodVMStatus, error)
 	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)

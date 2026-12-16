@@ -102,6 +102,7 @@ type fakeDocker struct {
 	nextPID int
 
 	commandHandler func(slug, command string) (output string, exitCode int, duration time.Duration)
+	pythonHandler  func(cfg ExecConfig, stdin []byte) (stdout, stderr string, exitCode int)
 
 	// streamHandler, when set, serves an attached exec interactively instead of
 	// the read-all-stdin-then-run path. It gets stdin exactly as the client sent
@@ -763,6 +764,9 @@ func (f *fakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request, id 
 	}
 
 	stdout, stderr, code := f.run(ex.cfg.Cmd, ex.cfg.Env, stdin, c)
+	if len(ex.cfg.Cmd) > 0 && ex.cfg.Cmd[0] == "python3" && f.pythonHandler != nil {
+		stdout, stderr, code = f.pythonHandler(ex.cfg, stdin)
+	}
 
 	f.mu.Lock()
 	ex.running = false

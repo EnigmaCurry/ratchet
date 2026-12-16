@@ -5656,3 +5656,949 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
 		t.Fatalf("Workspace moveBefore VM test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestWorkspaceFileBrowserMultiSelectContextMenuAndDragMove(t *testing.T) {
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for workspace file browser multi-select VM test")
+	}
+
+	h := Handler()
+	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d", rec.Code)
+	}
+	appJS := rec.Body.String()
+
+	// Regression checks for handleWorkspaceTreeKeydown wiring: must ONLY be invoked
+	// in the main global keydown handler, NEVER inside contextMenuKeydown or the
+	// voice.state === "recording" handler (where Escape must close the sidebar menu
+	// or cancel voice recording without being swallowed by workspace tree selection).
+	if totalRefs := strings.Count(appJS, "handleWorkspaceTreeKeydown("); totalRefs != 2 {
+		t.Fatalf("expected exactly 2 occurrences of handleWorkspaceTreeKeydown( (1 definition + 1 call), got %d", totalRefs)
+	}
+	ctxMenuFn := appJS[strings.Index(appJS, "function contextMenuKeydown(e)") : strings.Index(appJS, "function contextMenuScroll()")]
+	if strings.Contains(ctxMenuFn, "handleWorkspaceTreeKeydown") {
+		t.Fatal("contextMenuKeydown must not call handleWorkspaceTreeKeydown")
+	}
+	voiceCommentIdx := strings.Index(appJS, "// Voice recording: Alt+M / Ctrl+Shift+M toggle")
+	if voiceCommentIdx < 0 {
+		t.Fatal("could not locate global voice keydown handler in app.js")
+	}
+	voiceRecRel := strings.Index(appJS[voiceCommentIdx:], `if (voice.state === "recording")`)
+	if voiceRecRel < 0 {
+		t.Fatal("could not locate voice.state === \"recording\" keydown block in app.js")
+	}
+	voiceRecStart := voiceCommentIdx + voiceRecRel
+	voiceRecEnd := strings.Index(appJS[voiceRecStart:], `const isSpace =`)
+	if voiceRecEnd <= 0 {
+		t.Fatal("could not locate end of voice.state === \"recording\" keydown block in app.js")
+	}
+	voiceRecBlock := appJS[voiceRecStart : voiceRecStart+voiceRecEnd]
+	if strings.Contains(voiceRecBlock, "handleWorkspaceTreeKeydown") {
+		t.Fatal("voice.state === \"recording\" block must not call handleWorkspaceTreeKeydown")
+	}
+	if !strings.Contains(voiceRecBlock, `finishVoice(false)`) {
+		t.Fatal("voice.state === \"recording\" block must still cancel recording on Escape via finishVoice(false)")
+	}
+	globalKeydownTail := appJS[voiceRecStart+voiceRecEnd:]
+	if !strings.Contains(globalKeydownTail, "if (handleWorkspaceTreeKeydown(e)) return;") {
+		t.Fatal("main global keydown handler must call handleWorkspaceTreeKeydown(e) after voice recording check")
+	}
+
+	sliceSection := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("app.js missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("app.js missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	escSection := sliceSection("const ESC_MAP =", "function num(")
+	roleSection := sliceSection("function isPodOwner(pod)", "function parsePodAptPackagesInput(text)")
+	resetSection := sliceSection("function resetUnlockedWorkspaceState(podId)", "function applyUnlockedPodState(podId, res)")
+	wsConstsSection := sliceSection("const WS_DRAG_MIME =", "const POD_DRAG_MIME =")
+	wsStateSection := sliceSection("function getWsState(podId)", "function resolveWorkspaceRelative(filePath, rel)")
+	treeRenderSection := sliceSection("function renderWorkspaceTreeRows(ws, pod)", "function renderLineNumberedCode(content, ws)")
+	closeFileSection := sliceSection("function closeWorkspaceFile(ws)", "function pathDepth(p)")
+	treeFetchSection := sliceSection("async function fetchWorkspaceDir(podId, dirPath)", "function applyViewerRetargetInPlace(podId)")
+	loadFileSection := sliceSection("async function loadWorkspaceFile(podId, filePath, opts = {})", "// ---- Debounced event-driven workspace auto-refresh")
+	dragPredsSection := sliceSection("function hasWsPathDrag(e)", "function resolveWorkspaceUploadTargetDir(e, ws)")
+	opsSection := sliceSection("// ---- Workspace multi-select, context menu, modals & drag-move", "function wireWorkspaceDragDrop()")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+function makeEl(tag, opts = {}) {
+  const classes = new Set(String(opts.className || "").split(/\s+/).filter(Boolean));
+  const attrs = new Map();
+  if (opts.attrs) {
+    for (const [k, v] of Object.entries(opts.attrs)) attrs.set(k, String(v));
+  }
+  const el = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: opts.id || "",
+    dataset: Object.assign({}, opts.dataset || {}),
+    style: {},
+    innerHTML: "",
+    textContent: "",
+    hidden: Boolean(opts.hidden),
+    disabled: false,
+    value: opts.value || "",
+    isContentEditable: Boolean(opts.isContentEditable),
+    parentNode: opts.parent || null,
+    children: [],
+    selectionRange: null,
+    focused: false,
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === bodyEl) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+    classList: {
+      add(...cs) { cs.forEach((c) => c && classes.add(c)); },
+      remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+      contains(c) { return classes.has(c); },
+      toggle(c, force) {
+        const on = force === undefined ? !classes.has(c) : Boolean(force);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+    },
+    get className() { return [...classes].join(" "); },
+    set className(v) {
+      classes.clear();
+      String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    appendChild(child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    },
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+    matchesSelector(sel) {
+      for (const rawPart of String(sel || "").split(",")) {
+        const s = rawPart.trim();
+        if (!s) continue;
+        if (s === "input" && this.tagName === "INPUT") return true;
+        if (s === "textarea" && this.tagName === "TEXTAREA") return true;
+        if (s === "select" && this.tagName === "SELECT") return true;
+        if (s === '[contenteditable]:not([contenteditable="false"])' && (this.isContentEditable || (attrs.has("contenteditable") && attrs.get("contenteditable") !== "false"))) return true;
+        if ((s === '[contenteditable="true"]' || s === '[contenteditable=""]') && this.isContentEditable) return true;
+        if (s.startsWith("#") && this.id === s.slice(1)) return true;
+        if (s === ".ws-tree-row[data-path]" && classes.has("ws-tree-row") && this.dataset.path) return true;
+        if (s === '.ws-tree-row[data-kind="file"]' && classes.has("ws-tree-row") && this.dataset.kind === "file") return true;
+        if (s === '.ws-tree-row[data-kind="dir"][data-path]' && classes.has("ws-tree-row") && this.dataset.kind === "dir" && this.dataset.path) return true;
+        if (s === ".ws-tree-dir[data-path]" && classes.has("ws-tree-dir") && this.dataset.path) return true;
+        if (s.startsWith(".") && !s.includes("[") && !s.includes(" ") && classes.has(s.slice(1))) return true;
+      }
+      return false;
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (typeof cur.matchesSelector === "function" && cur.matchesSelector(sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
+    querySelector(sel) {
+      if (sel === ".ws-tree-title-text") {
+        return this.children.find((c) => c.classList && c.classList.contains("ws-tree-title-text")) || null;
+      }
+      if (sel === ".ws-tree-scroll") {
+        let found = null;
+        const walk = (n) => {
+          if (found) return;
+          if (n !== this && n.classList && n.classList.contains("ws-tree-scroll")) { found = n; return; }
+          for (const ch of n.children || []) walk(ch);
+        };
+        walk(this);
+        return found;
+      }
+      if (sel === '[name="new_name"]') return renameInputEl;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === ".ws-drop-target" || sel === ".ws-tree-row") {
+        const cls = sel.slice(1);
+        const out = [];
+        const walk = (n) => {
+          if (n.classList && n.classList.contains(cls)) out.push(n);
+          for (const ch of n.children || []) walk(ch);
+        };
+        walk(this);
+        return out;
+      }
+      return [];
+    },
+    focus() {
+      this.focused = true;
+      docObj.activeElement = this;
+    },
+    setSelectionRange(s, e) {
+      this.selectionRange = [s, e];
+    },
+    getBoundingClientRect() {
+      return { width: 190, height: 80, left: 0, top: 0, right: 190, bottom: 80 };
+    },
+  };
+  return el;
+}
+
+function makeDataTransfer() {
+  const map = new Map();
+  const extraTypes = new Set();
+  return {
+    effectAllowed: "all",
+    dropEffect: "none",
+    files: [],
+    items: [],
+    get types() { return [...new Set([...map.keys(), ...extraTypes])]; },
+    addType(t) { extraTypes.add(t); },
+    setData(k, v) { map.set(k, String(v)); },
+    getData(k) { return map.get(k) || ""; },
+  };
+}
+
+const bodyEl = makeEl("body");
+const filesHostEl = makeEl("div", { id: "ws-files-host" });
+const treeRailEl = makeEl("div", { className: "ws-tree-rail ws-tree-col" });
+const treeHeaderEl = makeEl("div", { className: "ws-tree-header" });
+const treeTitleTextEl = makeEl("span", { className: "ws-tree-title-text", dataset: { path: "/workspace" } });
+treeHeaderEl.appendChild(treeTitleTextEl);
+const treeScrollEl = makeEl("div", { className: "ws-tree-scroll" });
+treeRailEl.appendChild(treeHeaderEl);
+treeRailEl.appendChild(treeScrollEl);
+filesHostEl.appendChild(treeRailEl);
+bodyEl.appendChild(filesHostEl);
+
+const rowDocsDir = makeEl("button", {
+  className: "ws-tree-row ws-tree-dir",
+  dataset: { path: "/workspace/docs", kind: "dir" },
+});
+const rowDocsGuide = makeEl("button", {
+  className: "ws-tree-row ws-tree-file",
+  dataset: { path: "/workspace/docs/guide.md", kind: "file" },
+});
+const rowSrcDir = makeEl("button", {
+  className: "ws-tree-row ws-tree-dir",
+  dataset: { path: "/workspace/src", kind: "dir" },
+});
+const rowSrcSubDir = makeEl("button", {
+  className: "ws-tree-row ws-tree-dir",
+  dataset: { path: "/workspace/src/sub", kind: "dir" },
+});
+const rowReadme = makeEl("button", {
+  className: "ws-tree-row ws-tree-file",
+  dataset: { path: "/workspace/notes.md", kind: "file" },
+});
+[rowDocsDir, rowDocsGuide, rowSrcDir, rowSrcSubDir, rowReadme].forEach((r) => treeScrollEl.appendChild(r));
+
+const plainInputEl = makeEl("input");
+const terminalHostEl = makeEl("div", { id: "ws-terminal-host", className: "xterm" });
+const termInnerEl = makeEl("div");
+terminalHostEl.appendChild(termInnerEl);
+const previewHostEl = makeEl("div", { id: "ws-pod-preview-host", className: "pod-preview-host" });
+bodyEl.appendChild(plainInputEl);
+bodyEl.appendChild(terminalHostEl);
+bodyEl.appendChild(previewHostEl);
+
+let modalState = null; // { title, bodyHTML, footerHTML }
+let modalErrorEl = makeEl("div", { id: "ws-op-modal-error", hidden: true });
+let deleteConfirmBtnEl = makeEl("button", { id: "ws-delete-confirm-btn" });
+let renameSubmitBtnEl = makeEl("button", { id: "ws-rename-submit-btn" });
+let moveConfirmBtnEl = makeEl("button", { id: "ws-move-confirm-btn" });
+let renameInputEl = makeEl("input", { id: "ws-rename-input" });
+
+const docListeners = new Map();
+const winListeners = new Map();
+const docObj = {
+  body: bodyEl,
+  activeElement: bodyEl,
+  createElement: (tag) => makeEl(tag),
+  querySelectorAll: () => [],
+  addEventListener(type, fn) {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+  removeEventListener(type, fn) {
+    const arr = docListeners.get(type) || [];
+    const idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  },
+};
+
+const winObj = {
+  innerWidth: 800,
+  innerHeight: 600,
+  location: { search: "" },
+  addEventListener(type, fn) {
+    if (!winListeners.has(type)) winListeners.set(type, []);
+    winListeners.get(type).push(fn);
+  },
+  removeEventListener(type, fn) {
+    const arr = winListeners.get(type) || [];
+    const idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  },
+};
+
+const storeMap = new Map();
+const toasts = [];
+const apiCalls = [];
+const openedTargets = [];
+const openedDirs = [];
+
+const pod1 = {
+  id: "pod-1",
+  slug: "alpha",
+  display_name: "Alpha",
+  member_role: "editor",
+  encrypted: false,
+  locked: false,
+  bots: [{ id: "bot-1", pod_id: "pod-1", name: "coder" }],
+};
+
+// Virtual backend filesystem for pod-1:
+const vfsDirs = new Set(["/workspace", "/workspace/docs", "/workspace/src", "/workspace/src/sub", "/workspace/archive"]);
+const vfsFiles = new Map([
+  ["/workspace/docs/guide.md", "# Guide\nHello"],
+  ["/workspace/docs/api.md", "# API"],
+  ["/workspace/src/app.js", "console.log(1);"],
+  ["/workspace/src/sub/helper.js", "export const x = 1;"],
+  ["/workspace/notes.md", "Initial notes"],
+  ["/workspace/todo.txt", "Ship feature"],
+  ["/workspace/archive/notes.md", "Existing archived notes"],
+]);
+
+function listVfsDir(dir) {
+  if (!vfsDirs.has(dir)) {
+    const err = new Error("directory not found");
+    err.status = 404;
+    throw err;
+  }
+  const entries = [];
+  for (const d of [...vfsDirs].sort()) {
+    if (d === dir) continue;
+    const par = d.slice(0, d.lastIndexOf("/")) || "/workspace";
+    if (par === dir) {
+      const hasChild =
+        [...vfsDirs].some((sd) => sd.startsWith(d + "/")) ||
+        [...vfsFiles.keys()].some((fp) => fp.startsWith(d + "/"));
+      entries.push({ name: d.split("/").pop(), path: d, is_dir: true, empty: !hasChild, size: 0 });
+    }
+  }
+  for (const [fp, content] of [...vfsFiles.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const par = fp.slice(0, fp.lastIndexOf("/")) || "/workspace";
+    if (par === dir) {
+      entries.push({ name: fp.split("/").pop(), path: fp, is_dir: false, size: content.length });
+    }
+  }
+  return { path: dir, entries };
+}
+
+let nextApiOverride = null;
+let filesVisible = true;
+let onRenderWorkspaceTreeIfVisible = null;
+
+const sandbox = {
+  TextEncoder,
+  URLSearchParams,
+  window: winObj,
+  document: docObj,
+  ICON_WS_TREE_COLLAPSE: "<svg></svg>",
+  ICON_WS_UPLOAD: "<svg></svg>",
+  ICON_WS_COLLAPSE_ALL: "<svg></svg>",
+  state: {
+    me: { user: "u-editor", username: "editor", role: "user" },
+    pods: [pod1],
+    workspaceByPod: new Map(),
+    filesTreeMode: "auto",
+  },
+  storageGet: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+  storageSet: (k, v) => storeMap.set(k, String(v)),
+  selectedPod: () => pod1,
+  isPodLocked: (p) => Boolean(p && p.locked),
+  isModalOpen: () => Boolean(modalState),
+  isWorkspaceFilesVisible: () => filesVisible,
+  isWorkspaceFilesVisibleForPod: (pid) => filesVisible && pid === pod1.id,
+  workspaceFilesHost: () => filesHostEl,
+  hasWsToolDrag: () => false,
+  clearChatWorkspaceDropHighlight: () => {},
+  renderFilesTreeModeControl: () => '<div class="ws-tree-mode-seg"></div>',
+  fileIcon: () => "📄",
+  fmtBytes: (n) => n + " B",
+  normalizeAnchorInput: (s) => String(s || "").trim(),
+  applyViewerRetargetInPlace: () => false,
+  workspacePreviewUnchanged: () => false,
+  renderWorkspaceTreeIfVisible: (pid) => {
+    if (typeof onRenderWorkspaceTreeIfVisible === "function") onRenderWorkspaceTreeIfVisible(pid);
+  },
+  renderWorkspacePaneIfVisible: () => {},
+  renderWorkspaceAfterMutation: () => {},
+  field: (label, inputHTML) => '<div class="field"><label>' + label + "</label>" + inputHTML + "</div>",
+  toast: (msg, kind) => toasts.push({ msg, kind }),
+  $: (sel) => {
+    if (sel === "#ws-op-modal-error") return modalErrorEl;
+    if (sel === "#ws-delete-confirm-btn") return deleteConfirmBtnEl;
+    if (sel === "#ws-rename-submit-btn") return renameSubmitBtnEl;
+    if (sel === "#ws-move-confirm-btn") return moveConfirmBtnEl;
+    if (sel === "#ws-rename-input") return renameInputEl;
+    return null;
+  },
+  openModal: (title, bodyHTML, opts = {}) => {
+    if (typeof sandbox.closeWorkspaceContextMenu === "function") {
+      sandbox.closeWorkspaceContextMenu();
+    }
+    modalErrorEl = makeEl("div", { id: "ws-op-modal-error", hidden: true });
+    deleteConfirmBtnEl = makeEl("button", { id: "ws-delete-confirm-btn" });
+    renameSubmitBtnEl = makeEl("button", { id: "ws-rename-submit-btn" });
+    moveConfirmBtnEl = makeEl("button", { id: "ws-move-confirm-btn" });
+    const valMatch = String(bodyHTML || "").match(/id="ws-rename-input"[^>]*value="([^"]*)"/);
+    renameInputEl = makeEl("input", { id: "ws-rename-input", value: valMatch ? valMatch[1] : "" });
+    modalState = {
+      title,
+      bodyHTML: String(bodyHTML || ""),
+      footerHTML: String(opts.footerHTML || ""),
+    };
+    if (typeof opts.onMount === "function") opts.onMount();
+  },
+  closeModal: () => {
+    if (typeof sandbox.clearPendingWorkspaceModalOp === "function") {
+      sandbox.clearPendingWorkspaceModalOp();
+    }
+    modalState = null;
+  },
+  openWorkspaceDirectory: (podId, dirPath) => {
+    const ws = sandbox.getWsState(podId);
+    ws.filePath = "";
+    ws.dirPath = dirPath;
+    openedDirs.push({ podId, dirPath });
+  },
+  openWorkspaceTarget: (podId, path, opts = {}) => {
+    openedTargets.push({ podId, path, opts });
+    return sandbox.loadWorkspaceFile(podId, path, opts);
+  },
+  api: async (url, init = {}) => {
+    const method = (init && init.method) || "GET";
+    const body = init && init.body ? JSON.parse(init.body) : null;
+    apiCalls.push({ method, url, body });
+    if (nextApiOverride) {
+      const fn = nextApiOverride;
+      nextApiOverride = null;
+      return fn(method, url, body);
+    }
+    const u = new URL(url, "http://ratchet.local");
+    if (method === "GET" && u.pathname === "/api/pods/pod-1/workspace/list") {
+      return listVfsDir(u.searchParams.get("path") || "/workspace");
+    }
+    if (method === "GET" && u.pathname === "/api/pods/pod-1/workspace/view") {
+      const fp = u.searchParams.get("path") || "";
+      if (!vfsFiles.has(fp)) {
+        const err = new Error("file not found");
+        err.status = 404;
+        throw err;
+      }
+      const c = vfsFiles.get(fp);
+      return { path: fp, name: fp.split("/").pop(), kind: "markdown", mime: "text/markdown", content: c, total_size: c.length };
+    }
+    if (method === "POST" && u.pathname === "/api/pods/pod-1/workspace/delete") {
+      const deleted = [];
+      for (const p of body.paths) {
+        if (vfsDirs.has(p)) {
+          vfsDirs.delete(p);
+          for (const d of [...vfsDirs]) if (d.startsWith(p + "/")) vfsDirs.delete(d);
+          for (const k of [...vfsFiles.keys()]) if (k.startsWith(p + "/")) vfsFiles.delete(k);
+          deleted.push(p);
+        } else if (vfsFiles.has(p)) {
+          vfsFiles.delete(p);
+          deleted.push(p);
+        }
+      }
+      return { deleted };
+    }
+    if (method === "POST" && u.pathname === "/api/pods/pod-1/workspace/rename") {
+      const src = body.path;
+      const par = src.slice(0, src.lastIndexOf("/")) || "/workspace";
+      const dst = par + "/" + body.new_name;
+      if (vfsFiles.has(dst) || vfsDirs.has(dst)) {
+        const err = new Error("workspace destination already exists: " + dst);
+        err.status = 409;
+        throw err;
+      }
+      if (vfsFiles.has(src)) {
+        vfsFiles.set(dst, vfsFiles.get(src));
+        vfsFiles.delete(src);
+      } else if (vfsDirs.has(src)) {
+        vfsDirs.delete(src);
+        vfsDirs.add(dst);
+        for (const d of [...vfsDirs]) {
+          if (d.startsWith(src + "/")) {
+            vfsDirs.delete(d);
+            vfsDirs.add(dst + d.slice(src.length));
+          }
+        }
+        for (const [k, v] of [...vfsFiles.entries()]) {
+          if (k.startsWith(src + "/")) {
+            vfsFiles.delete(k);
+            vfsFiles.set(dst + k.slice(src.length), v);
+          }
+        }
+      }
+      return { from: src, to: dst, path: dst, name: body.new_name };
+    }
+    if (method === "POST" && u.pathname === "/api/pods/pod-1/workspace/move") {
+      const destDir = body.dest_dir;
+      const moved = [];
+      for (const src of body.paths) {
+        const dst = destDir + "/" + src.split("/").pop();
+        if (vfsFiles.has(dst) || vfsDirs.has(dst)) {
+          const err = new Error("workspace destination already exists: " + dst);
+          err.status = 409;
+          throw err;
+        }
+      }
+      for (const src of body.paths) {
+        const dst = destDir + "/" + src.split("/").pop();
+        if (vfsFiles.has(src)) {
+          vfsFiles.set(dst, vfsFiles.get(src));
+          vfsFiles.delete(src);
+        } else if (vfsDirs.has(src)) {
+          vfsDirs.delete(src);
+          vfsDirs.add(dst);
+          for (const d of [...vfsDirs]) {
+            if (d.startsWith(src + "/")) {
+              vfsDirs.delete(d);
+              vfsDirs.add(dst + d.slice(src.length));
+            }
+          }
+          for (const [k, v] of [...vfsFiles.entries()]) {
+            if (k.startsWith(src + "/")) {
+              vfsFiles.delete(k);
+              vfsFiles.set(dst + k.slice(src.length), v);
+            }
+          }
+        }
+        moved.push({ from: src, to: dst });
+      }
+      return { dest_dir: destDir, moved };
+    }
+    throw new Error("unexpected api call: " + method + " " + url);
+  },
+};
+
+vm.createContext(sandbox);
+for (const envKey of [
+  "ESC_SECTION",
+  "ROLE_SECTION",
+  "RESET_SECTION",
+  "WS_CONSTS_SECTION",
+  "WS_STATE_SECTION",
+  "TREE_RENDER_SECTION",
+  "CLOSE_FILE_SECTION",
+  "TREE_FETCH_SECTION",
+  "LOAD_FILE_SECTION",
+  "DRAG_PREDS_SECTION",
+  "OPS_SECTION",
+]) {
+  vm.runInContext(process.env[envKey], sandbox);
+}
+
+(async () => {
+  const ws = sandbox.getWsState(pod1.id);
+  ws.openDirs.add("/workspace/docs");
+  await sandbox.hydrateWorkspaceTree(pod1.id, { force: true });
+
+  // Visible order with /workspace/docs expanded:
+  // 0: /workspace/archive
+  // 1: /workspace/docs
+  // 2: /workspace/docs/api.md
+  // 3: /workspace/docs/guide.md
+  // 4: /workspace/src
+  // 5: /workspace/notes.md
+  // 6: /workspace/todo.txt
+  const vis = [...sandbox.getVisibleWorkspaceTreePaths(ws)];
+  assert.deepEqual(vis, [
+    "/workspace/archive",
+    "/workspace/docs",
+    "/workspace/docs/api.md",
+    "/workspace/docs/guide.md",
+    "/workspace/src",
+    "/workspace/notes.md",
+    "/workspace/todo.txt",
+  ]);
+
+  // -------------------------------------------------------------------------
+  // 1. Plain click, Ctrl+Click, Shift+Click range select, Escape clear & DOM rendering
+  // -------------------------------------------------------------------------
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/api.md", "file", {});
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual([...ws.selectedPaths], ["/workspace/docs/api.md"]);
+  assert.equal(ws.selectionAnchorPath, "/workspace/docs/api.md");
+  assert.equal(ws.filePath, "/workspace/docs/api.md", "plain click opens file in viewer");
+
+  // Ctrl+Click toggles without navigating away from open viewer:
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/notes.md", "file", { ctrlKey: true, preventDefault() {} });
+  assert.deepEqual([...ws.selectedPaths], ["/workspace/docs/api.md", "/workspace/notes.md"]);
+  assert.equal(ws.selectionAnchorPath, "/workspace/notes.md");
+  assert.equal(ws.filePath, "/workspace/docs/api.md", "Ctrl+Click must NOT change open ws.filePath");
+
+  // Cmd+Click (metaKey) toggles item off:
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/api.md", "file", { metaKey: true, preventDefault() {} });
+  assert.deepEqual([...ws.selectedPaths], ["/workspace/notes.md"]);
+
+  // Shift+Click selects contiguous visible range between anchor (/workspace/docs/api.md) and /workspace/notes.md:
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/api.md", "file", {});
+  await new Promise((r) => setTimeout(r, 0));
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/notes.md", "file", { shiftKey: true, preventDefault() {} });
+  assert.deepEqual([...ws.selectedPaths], [
+    "/workspace/docs/api.md",
+    "/workspace/docs/guide.md",
+    "/workspace/src",
+    "/workspace/notes.md",
+  ]);
+
+  // Render tree rows & header: verify .is-selected, aria-selected="true", draggable="true", and selection bar:
+  const rowsHTML = sandbox.renderWorkspaceTreeRows(ws, pod1);
+  assert.match(rowsHTML, /data-path="\/workspace\/docs\/guide\.md"[^>]*aria-selected="true"[^>]*draggable="true"/);
+  assert.match(rowsHTML, /class="ws-tree-row ws-tree-file\s+selected is-selected"/);
+  const headerHTML = sandbox.renderWorkspaceTreeHeader(pod1, ws);
+  assert.match(headerHTML, /4 selected/);
+  assert.match(headerHTML, /data-action="ws-delete-selected"/);
+
+  // Viewer role renders draggable="false" and hides mutating Delete button in selection bar:
+  pod1.member_role = "viewer";
+  const viewerRowsHTML = sandbox.renderWorkspaceTreeRows(ws, pod1);
+  assert.match(viewerRowsHTML, /draggable="false"/);
+  assert.equal(sandbox.renderWorkspaceTreeHeader(pod1, ws).includes('data-action="ws-delete-selected"'), false);
+  pod1.member_role = "editor";
+
+  // Escape inside tree clears multi-selection:
+  rowReadme.focus();
+  let escPrevented = false;
+  const escHandled = sandbox.handleWorkspaceTreeKeydown({
+    key: "Escape",
+    target: rowReadme,
+    preventDefault() { escPrevented = true; },
+    stopPropagation() {},
+  });
+  assert.equal(escHandled, true);
+  assert.equal(escPrevented, true);
+  assert.equal(ws.selectedPaths.size, 0);
+
+  // -------------------------------------------------------------------------
+  // 2. Delete key shortcut guards & confirmation modal + post-delete reconciliation
+  // -------------------------------------------------------------------------
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/todo.txt", "file", {});
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(ws.filePath, "/workspace/todo.txt");
+
+  // Delete key inside <input> or terminal or preview host MUST NOT trigger modal:
+  plainInputEl.focus();
+  assert.equal(sandbox.handleWorkspaceTreeKeydown({ key: "Delete", target: plainInputEl }), false);
+  assert.equal(modalState, null);
+
+  termInnerEl.focus();
+  assert.equal(sandbox.handleWorkspaceTreeKeydown({ key: "Delete", target: termInnerEl }), false);
+  assert.equal(modalState, null);
+
+  previewHostEl.focus();
+  assert.equal(sandbox.handleWorkspaceTreeKeydown({ key: "Delete", target: previewHostEl }), false);
+  assert.equal(modalState, null);
+
+  // contenteditable="plaintext-only" MUST NOT trigger tree shortcuts:
+  const plainEditableEl = makeEl("div", { attrs: { contenteditable: "plaintext-only" } });
+  treeScrollEl.appendChild(plainEditableEl);
+  plainEditableEl.focus();
+  assert.equal(sandbox.handleWorkspaceTreeKeydown({ key: "Delete", target: plainEditableEl }), false);
+  assert.equal(modalState, null);
+  plainEditableEl.remove();
+
+  // Hidden files host (isWorkspaceFilesVisible() === false) MUST NOT handle tree shortcuts even with stale focus:
+  rowReadme.focus();
+  filesVisible = false;
+  assert.equal(sandbox.handleWorkspaceTreeKeydown({ key: "Delete", target: rowReadme }), false);
+  assert.equal(sandbox.handleWorkspaceTreeKeydown({ key: "Escape", target: rowReadme }), false);
+  assert.equal(modalState, null);
+  filesVisible = true;
+
+  // Delete key for Viewer role MUST NOT trigger:
+  pod1.member_role = "viewer";
+  rowReadme.focus();
+  assert.equal(sandbox.handleWorkspaceTreeKeydown({ key: "Delete", target: rowReadme }), false);
+  assert.equal(modalState, null);
+  pod1.member_role = "editor";
+
+  // Delete key when focused inside tree opens Delete Item? modal with pinned footer:
+  treeScrollEl.focus();
+  assert.equal(
+    sandbox.handleWorkspaceTreeKeydown({
+      key: "Delete",
+      target: treeScrollEl,
+      preventDefault() {},
+      stopPropagation() {},
+    }),
+    true
+  );
+  assert.ok(modalState, "Delete key inside tree must open confirmation modal");
+  assert.equal(modalState.title, "Delete Item?");
+  assert.match(modalState.bodyHTML, /\/workspace\/todo\.txt/);
+  assert.match(modalState.footerHTML, /data-action="ws-confirm-delete"/);
+
+  // Delete key while modal is already open MUST NOT re-trigger:
+  assert.equal(sandbox.handleWorkspaceTreeKeydown({ key: "Delete", target: treeScrollEl }), false);
+
+  // Confirm delete -> POST /workspace/delete, closes open ws.filePath (/workspace/todo.txt), clears selection:
+  await sandbox.confirmWorkspaceDelete();
+  assert.equal(modalState, null);
+  assert.equal(ws.filePath, "", "deleting currently open file must close viewer cleanly");
+  assert.equal(ws.selectedPaths.size, 0);
+  assert.equal(vfsFiles.has("/workspace/todo.txt"), false);
+  assert.equal(
+    apiCalls.some((c) => c.method === "POST" && c.url === "/api/pods/pod-1/workspace/delete" && c.body.paths[0] === "/workspace/todo.txt"),
+    true
+  );
+
+  // -------------------------------------------------------------------------
+  // 3. Right-click context menu rules (single vs multi-select vs unselected)
+  // -------------------------------------------------------------------------
+  // Select 2 items via Ctrl+Click:
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/guide.md", "file", {});
+  await new Promise((r) => setTimeout(r, 0));
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/notes.md", "file", { ctrlKey: true });
+  assert.deepEqual([...ws.selectedPaths], ["/workspace/docs/guide.md", "/workspace/notes.md"]);
+
+  // Right-click on ALREADY selected item (/workspace/notes.md) preserves multi-selection and offers Delete 2 items (NO Rename!):
+  assert.equal(
+    sandbox.handleWorkspaceTreeContextMenu({
+      target: rowReadme,
+      clientX: 790,
+      clientY: 590,
+      preventDefault() {},
+      stopPropagation() {},
+    }),
+    true
+  );
+  let menuEl = bodyEl.children.find((c) => c.classList && c.classList.contains("ws-context-menu"));
+  assert.ok(menuEl, "context menu mounted");
+  assert.deepEqual([...ws.selectedPaths], ["/workspace/docs/guide.md", "/workspace/notes.md"]);
+  assert.match(menuEl.innerHTML, /Delete 2 items…/);
+  assert.equal(menuEl.innerHTML.includes("ws-ctx-rename"), false, "multi-select context menu must NOT offer Rename");
+  // Viewport clamping (790, 590 clamped inside 800x600 viewport):
+  assert.ok(parseInt(menuEl.style.left, 10) <= 800 - 190 - 8, "context menu X clamped within viewport");
+  assert.ok(parseInt(menuEl.style.top, 10) <= 600 - 80 - 8, "context menu Y clamped within viewport");
+
+  // Right-click on UNSELECTED item (/workspace/docs) replaces selection with [/workspace/docs],
+  // re-queries and focuses the live row after renderWorkspaceTreeIfVisible detaches the old row,
+  // and offers Rename + Delete:
+  let replacedDocsRow = null;
+  rowDocsDir.focused = false;
+  onRenderWorkspaceTreeIfVisible = () => {
+    rowDocsDir.remove();
+    replacedDocsRow = makeEl("button", {
+      className: "ws-tree-row ws-tree-dir",
+      dataset: { path: "/workspace/docs", kind: "dir" },
+    });
+    treeScrollEl.appendChild(replacedDocsRow);
+  };
+  assert.equal(
+    sandbox.handleWorkspaceTreeContextMenu({
+      target: rowDocsDir,
+      clientX: 120,
+      clientY: 140,
+      preventDefault() {},
+      stopPropagation() {},
+    }),
+    true
+  );
+  onRenderWorkspaceTreeIfVisible = null;
+  assert.equal(rowDocsDir.isConnected, false, "old row was detached during re-render");
+  assert.equal(rowDocsDir.focused, false, "must NOT focus detached row");
+  assert.ok(replacedDocsRow && replacedDocsRow.isConnected, "new live row is connected");
+  assert.equal(replacedDocsRow.focused, true, "live re-rendered row must receive focus");
+  assert.equal(docObj.activeElement, replacedDocsRow);
+  menuEl = bodyEl.children.find((c) => c.classList && c.classList.contains("ws-context-menu"));
+  assert.ok(menuEl);
+  assert.deepEqual([...ws.selectedPaths], ["/workspace/docs"]);
+  assert.equal(menuEl.innerHTML.includes('data-action="ws-ctx-rename"'), true);
+  assert.equal(menuEl.innerHTML.includes('data-action="ws-ctx-delete"'), true);
+
+  // Escape dismisses open context menu before clearing selection:
+  assert.equal(sandbox.handleWorkspaceTreeKeydown({ key: "Escape", target: replacedDocsRow }), true);
+  assert.equal(bodyEl.children.some((c) => c.classList && c.classList.contains("ws-context-menu")), false);
+  assert.deepEqual([...ws.selectedPaths], ["/workspace/docs"], "first Escape dismisses menu only");
+
+  // -------------------------------------------------------------------------
+  // 4. Rename modal: stem selection, 409 inline error, and open-file ancestor remap
+  // -------------------------------------------------------------------------
+  // Open /workspace/docs/guide.md in viewer first:
+  await sandbox.loadWorkspaceFile(pod1.id, "/workspace/docs/guide.md");
+  assert.equal(ws.filePath, "/workspace/docs/guide.md");
+
+  // Open Rename modal on file /workspace/notes.md -> verify stem selection [0, 5]:
+  sandbox.openWorkspaceRenameModal(pod1, "/workspace/notes.md");
+  assert.ok(modalState);
+  assert.equal(modalState.title, "Rename");
+  assert.equal(renameInputEl.focused, true);
+  assert.deepEqual(renameInputEl.selectionRange, [0, 5], "filename stem 'notes' selected before '.md'");
+
+  // Simulate 409 Conflict -> modal stays open and displays inline error:
+  nextApiOverride = async () => {
+    const err = new Error("destination already exists");
+    err.status = 409;
+    throw err;
+  };
+  renameInputEl.value = "taken.md";
+  await sandbox.submitWorkspaceRename(null);
+  assert.ok(modalState, "modal must stay open on 409 Conflict");
+  assert.equal(modalErrorEl.hidden, false);
+  assert.match(modalErrorEl.textContent, /already exists/);
+
+  // Now rename ancestor directory /workspace/docs -> /workspace/handbook while /workspace/docs/guide.md is open!
+  sandbox.openWorkspaceRenameModal(pod1, "/workspace/docs");
+  renameInputEl.value = "handbook";
+  await sandbox.submitWorkspaceRename(null);
+  assert.equal(modalState, null, "modal closes on successful rename");
+  assert.equal(ws.filePath, "/workspace/handbook/guide.md", "open file inside renamed folder must remap to new path");
+  assert.equal(ws.openDirs.has("/workspace/handbook"), true, "openDirs must remap renamed folder");
+  assert.equal(ws.openDirs.has("/workspace/docs"), false);
+  assert.equal(ws.file && ws.file.path, "/workspace/handbook/guide.md", "open file reloaded at remapped path");
+
+  // -------------------------------------------------------------------------
+  // 5. Drag-and-drop move: guards, invalid target rejection, OS upload isolation, & multi-move
+  // -------------------------------------------------------------------------
+  // Multi-select /workspace/src, /workspace/src/sub (descendant!), and /workspace/notes.md:
+  ws.selectedPaths = new Set(["/workspace/src", "/workspace/src/sub", "/workspace/notes.md"]);
+  const dt = makeDataTransfer();
+  const dragPayload = sandbox.startWorkspaceTreeRowDrag(pod1, "/workspace/src", { dataTransfer: dt });
+  assert.deepEqual([...dragPayload.paths], ["/workspace/src", "/workspace/notes.md"], "descendant /workspace/src/sub must be deduped from drag payload");
+  assert.equal(dt.types.includes("application/x-ratchet-ws-paths"), true);
+
+  // Even if browser attaches "Files" type, internal tree drag MUST NOT trigger external OS upload guard:
+  dt.addType("Files");
+  assert.equal(sandbox.hasWsTreeMoveDrag({ dataTransfer: dt }), true);
+  assert.equal(sandbox.hasExternalFileDrag({ dataTransfer: dt }), false, "internal tree drag must NEVER trigger OS file upload dropzone");
+
+  // Invalid drop targets rejected on dragover:
+  // a) Dropping onto a file row:
+  assert.equal(sandbox.handleWorkspaceTreeMoveDragOver({ target: rowReadme, dataTransfer: dt }, filesHostEl), false);
+  assert.equal(dt.dropEffect, "none");
+  // b) Dropping directory /workspace/src onto itself:
+  assert.equal(sandbox.handleWorkspaceTreeMoveDragOver({ target: rowSrcDir, dataTransfer: dt }, filesHostEl), false);
+  // c) Dropping directory /workspace/src onto its own descendant /workspace/src/sub:
+  assert.equal(sandbox.handleWorkspaceTreeMoveDragOver({ target: rowSrcSubDir, dataTransfer: dt }, filesHostEl), false);
+  // d) Dropping onto exact same parent (/workspace) when all dragged items already live in /workspace:
+  assert.equal(sandbox.handleWorkspaceTreeMoveDragOver({ target: treeScrollEl, dataTransfer: dt }, filesHostEl), false);
+
+  // Valid drop onto /workspace/archive folder highlights target and opens Move 2 Items? modal:
+  const rowArchiveDir = makeEl("button", {
+    className: "ws-tree-row ws-tree-dir",
+    dataset: { path: "/workspace/archive", kind: "dir" },
+    parent: treeScrollEl,
+  });
+  treeScrollEl.appendChild(rowArchiveDir);
+
+  assert.equal(
+    sandbox.handleWorkspaceTreeMoveDragOver(
+      { target: rowArchiveDir, dataTransfer: dt, preventDefault() {}, stopPropagation() {} },
+      filesHostEl
+    ),
+    true
+  );
+  assert.equal(dt.dropEffect, "move");
+  assert.equal(rowArchiveDir.classList.contains("ws-drop-target"), true);
+
+  assert.equal(
+    sandbox.handleWorkspaceTreeMoveDrop(
+      { target: rowArchiveDir, dataTransfer: dt, preventDefault() {}, stopPropagation() {} },
+      filesHostEl
+    ),
+    true
+  );
+  assert.equal(rowArchiveDir.classList.contains("ws-drop-target"), false);
+  assert.ok(modalState);
+  assert.equal(modalState.title, "Move 2 Items?");
+  assert.match(modalState.bodyHTML, /\/workspace\/archive/);
+  assert.match(modalState.footerHTML, /data-action="ws-confirm-move"/);
+
+  // First confirm attempt hits 409 collision because /workspace/archive/notes.md already exists -> inline error, modal stays open!
+  await sandbox.confirmWorkspaceMove();
+  assert.ok(modalState, "Move modal must stay open on 409 collision");
+  assert.equal(modalErrorEl.hidden, false);
+  assert.match(modalErrorEl.textContent, /already exists/);
+
+  // Remove colliding file in VFS and confirm again -> succeeds, moves both into /workspace/archive, expands /workspace/archive:
+  vfsFiles.delete("/workspace/archive/notes.md");
+  // Open /workspace/src/app.js in viewer before confirming so we verify ancestor move remaps ws.filePath!
+  await sandbox.loadWorkspaceFile(pod1.id, "/workspace/src/app.js");
+  assert.equal(ws.filePath, "/workspace/src/app.js");
+
+  await sandbox.confirmWorkspaceMove();
+  assert.equal(modalState, null);
+  assert.equal(ws.selectedPaths.size, 0);
+  assert.equal(ws.openDirs.has("/workspace/archive"), true, "destination folder auto-expanded after move");
+  assert.equal(ws.filePath, "/workspace/archive/src/app.js", "open file inside moved folder remapped to new path");
+  assert.equal(vfsFiles.has("/workspace/archive/notes.md"), true);
+  assert.equal(vfsFiles.has("/workspace/archive/src/sub/helper.js"), true);
+
+  // Resetting workspace state clears multi-select state:
+  ws.selectedPaths.add("/workspace/archive/notes.md");
+  ws.selectionAnchorPath = "/workspace/archive/notes.md";
+  sandbox.resetUnlockedWorkspaceState(pod1.id);
+  assert.equal(ws.selectedPaths.size, 0);
+  assert.equal(ws.selectionAnchorPath, "");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"ESC_SECTION="+escSection,
+		"ROLE_SECTION="+roleSection,
+		"RESET_SECTION="+resetSection,
+		"WS_CONSTS_SECTION="+wsConstsSection,
+		"WS_STATE_SECTION="+wsStateSection,
+		"TREE_RENDER_SECTION="+treeRenderSection,
+		"CLOSE_FILE_SECTION="+closeFileSection,
+		"TREE_FETCH_SECTION="+treeFetchSection,
+		"LOAD_FILE_SECTION="+loadFileSection,
+		"DRAG_PREDS_SECTION="+dragPredsSection,
+		"OPS_SECTION="+opsSection,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Workspace file browser multi-select VM test failed: %v\n%s", err, string(out))
+	}
+}

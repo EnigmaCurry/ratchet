@@ -151,7 +151,8 @@
     pods: [], // PodWithDetails
     threads: new Map(), // botId -> Message[]
     speech: new Map(), // botId -> SpeechEvent[]
-    files: new Map(), // podId -> Map(path -> {content, kind})
+    files: new Map(), // podId -> Map(path -> content)
+    dirs: new Map(), // podId -> Set(dirPath)
     seq: 1000,
     speechId: 1,
     procSeq: 1,
@@ -260,6 +261,7 @@
     world.threads.clear();
     world.speech.clear();
     world.files.clear();
+    world.dirs.clear();
     (def.pods || []).forEach((pd, pi) => {
       const slug = pd.slug || slugify(pd.name || `pod-${pi + 1}`);
       const pod = {
@@ -320,8 +322,17 @@
         pod.bots.push(bot);
       });
       const fm = new Map();
-      for (const [path, content] of Object.entries(pd.files || {})) fm.set(normPath(path), String(content));
+      const dm = new Set(["/workspace"]);
+      for (const [path, content] of Object.entries(pd.files || {})) {
+        const np = normPath(path);
+        fm.set(np, String(content));
+        const parts = np.split("/").filter(Boolean);
+        for (let i = 2; i < parts.length; i++) {
+          dm.add("/" + parts.slice(0, i).join("/"));
+        }
+      }
       world.files.set(pod.id, fm);
+      world.dirs.set(pod.id, dm);
       world.pods.push(pod);
     });
     // Seed history so a thread looks lived-in before the demo starts.
@@ -625,6 +636,24 @@
       const p = findPod(s[1]);
       return viewFile(p, query.get("path") || "");
     }
+    if (method === "POST" && is("pods", "*", "workspace", "delete")) {
+      const p = findPod(s[1]);
+      if (!p) return json(404, { error: "pod not found" });
+      if (p.locked) return json(423, { error: "Pod workspace is locked" });
+      return deleteWorkspaceDemoPaths(p, body && body.paths);
+    }
+    if (method === "POST" && is("pods", "*", "workspace", "rename")) {
+      const p = findPod(s[1]);
+      if (!p) return json(404, { error: "pod not found" });
+      if (p.locked) return json(423, { error: "Pod workspace is locked" });
+      return renameWorkspaceDemoPath(p, body && body.path, body && body.new_name);
+    }
+    if (method === "POST" && is("pods", "*", "workspace", "move")) {
+      const p = findPod(s[1]);
+      if (!p) return json(404, { error: "pod not found" });
+      if (p.locked) return json(423, { error: "Pod workspace is locked" });
+      return moveWorkspaceDemoPaths(p, body && body.paths, body && body.dest_dir);
+    }
     if (method === "GET" && is("pods", "*", "terminal", "status")) return json(200, { active: false });
     if (method === "GET" && is("pods", "*", "webhooks")) return json(200, []);
     if (method === "PUT" && is("pods", "*", "firewall")) {
@@ -811,9 +840,181 @@
       .slice(0, 400);
   }
 
+  function cleanDemoTargetPath(raw) {
+    if (typeof raw !== "string" || !raw || raw.includes("\x00") || !raw.startsWith("/workspace/")) return null;
+    const parts = [];
+    for (const seg of raw.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") parts.pop();
+      else parts.push(seg);
+    }
+    const clean = "/" + parts.join("/");
+    if (clean === "/workspace" || !clean.startsWith("/workspace/")) return null;
+    if (clean === "/workspace/.ratchet" || clean.startsWith("/workspace/.ratchet/")) return null;
+    return clean;
+  }
+
+  function cleanDemoDestDir(raw) {
+    if (raw === "/workspace") return "/workspace";
+    return cleanDemoTargetPath(raw);
+  }
+
+  function demoHasPath(fm, dm, target) {
+    if (target === "/workspace" || dm.has(target)) return { exists: true, isDir: true };
+    if (fm.has(target)) return { exists: true, isDir: false };
+    for (const k of fm.keys()) {
+      if (k.startsWith(target + "/")) return { exists: true, isDir: true };
+    }
+    for (const d of dm) {
+      if (d.startsWith(target + "/")) return { exists: true, isDir: true };
+    }
+    return { exists: false, isDir: false };
+  }
+
+  function demoRelocatePath(fm, dm, src, dst, isDir) {
+    if (!isDir) {
+      if (fm.has(src)) {
+        fm.set(dst, fm.get(src));
+        fm.delete(src);
+      }
+      return;
+    }
+    dm.delete(src);
+    dm.add(dst);
+    const prefix = src + "/";
+    for (const [k, v] of [...fm.entries()]) {
+      if (k.startsWith(prefix)) {
+        fm.delete(k);
+        fm.set(dst + "/" + k.slice(prefix.length), v);
+      }
+    }
+    for (const d of [...dm]) {
+      if (d.startsWith(prefix)) {
+        dm.delete(d);
+        dm.add(dst + "/" + d.slice(prefix.length));
+      }
+    }
+  }
+
+  function deleteWorkspaceDemoPaths(pod, rawPaths) {
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 500) {
+      return json(400, { error: "invalid workspace paths" });
+    }
+    const fm = world.files.get(pod.id) || new Map();
+    const dm = world.dirs.get(pod.id) || new Set(["/workspace"]);
+    const unique = [];
+    for (const rp of rawPaths) {
+      const cp = cleanDemoTargetPath(rp);
+      if (!cp) return json(400, { error: "invalid workspace path" });
+      if (!unique.includes(cp)) unique.push(cp);
+    }
+    const dirSet = new Set(unique.filter((p) => demoHasPath(fm, dm, p).isDir));
+    const targets = unique.filter((p) => ![...dirSet].some((d) => d !== p && p.startsWith(d + "/")));
+    for (const t of targets) {
+      if (!demoHasPath(fm, dm, t).exists) return json(404, { error: `workspace path not found: ${t}` });
+    }
+    for (const t of targets) {
+      const { isDir } = demoHasPath(fm, dm, t);
+      fm.delete(t);
+      dm.delete(t);
+      if (isDir) {
+        const prefix = t + "/";
+        for (const k of [...fm.keys()]) if (k.startsWith(prefix)) fm.delete(k);
+        for (const d of [...dm]) if (d.startsWith(prefix)) dm.delete(d);
+      }
+    }
+    publish({ type: "workspace_changed", pod_id: pod.id, payload: { pod_id: pod.id, paths: targets, reason: "delete" } });
+    return json(200, { deleted: targets });
+  }
+
+  function renameWorkspaceDemoPath(pod, rawSrc, newName) {
+    const cleanSrc = cleanDemoTargetPath(rawSrc);
+    if (!cleanSrc) return json(400, { error: "invalid workspace path" });
+    if (
+      typeof newName !== "string" ||
+      !newName.trim() ||
+      newName === "." ||
+      newName === ".." ||
+      newName.includes("/") ||
+      newName.includes("\\") ||
+      /[\x00-\x1f\x7f]/.test(newName) ||
+      new TextEncoder().encode(newName).length > 255
+    ) {
+      return json(400, { error: "invalid new_name" });
+    }
+    const parent = cleanSrc.slice(0, cleanSrc.lastIndexOf("/")) || "/workspace";
+    const dst = parent + "/" + newName;
+    if (dst === "/workspace/.ratchet" || dst.startsWith("/workspace/.ratchet/")) {
+      return json(400, { error: "/workspace/.ratchet is protected" });
+    }
+    const fm = world.files.get(pod.id) || new Map();
+    const dm = world.dirs.get(pod.id) || new Set(["/workspace"]);
+    const info = demoHasPath(fm, dm, cleanSrc);
+    if (!info.exists) return json(404, { error: `workspace path not found: ${cleanSrc}` });
+    if (dst !== cleanSrc) {
+      if (demoHasPath(fm, dm, dst).exists) return json(409, { error: `workspace destination already exists: ${dst}` });
+      demoRelocatePath(fm, dm, cleanSrc, dst, info.isDir);
+    }
+    publish({ type: "workspace_changed", pod_id: pod.id, payload: { pod_id: pod.id, paths: dst === cleanSrc ? [cleanSrc] : [cleanSrc, dst], reason: "rename" } });
+    return json(200, { from: cleanSrc, to: dst, path: dst, name: newName });
+  }
+
+  function moveWorkspaceDemoPaths(pod, rawPaths, rawDest) {
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 500) {
+      return json(400, { error: "invalid workspace paths" });
+    }
+    const destDir = cleanDemoDestDir(rawDest);
+    if (!destDir) return json(400, { error: "invalid dest_dir" });
+    const fm = world.files.get(pod.id) || new Map();
+    const dm = world.dirs.get(pod.id) || new Set(["/workspace"]);
+    const destInfo = demoHasPath(fm, dm, destDir);
+    if (!destInfo.exists) return json(404, { error: `destination directory not found: ${destDir}` });
+    if (!destInfo.isDir) return json(400, { error: `destination ${destDir} is not a directory` });
+    const unique = [];
+    for (const rp of rawPaths) {
+      const cp = cleanDemoTargetPath(rp);
+      if (!cp) return json(400, { error: "invalid workspace path" });
+      if (!unique.includes(cp)) unique.push(cp);
+    }
+    const dirSet = new Set(unique.filter((p) => demoHasPath(fm, dm, p).isDir));
+    const targets = unique.filter((p) => ![...dirSet].some((d) => d !== p && p.startsWith(d + "/")));
+    const seenBases = new Set();
+    const plan = [];
+    for (const src of targets) {
+      const info = demoHasPath(fm, dm, src);
+      if (!info.exists) return json(404, { error: `workspace path not found: ${src}` });
+      if (destDir === src || destDir.startsWith(src + "/")) {
+        return json(400, { error: "cannot move a directory into itself or its own descendant" });
+      }
+      const base = src.split("/").pop();
+      if (seenBases.has(base)) return json(409, { error: `duplicate filename "${base}" in selection` });
+      seenBases.add(base);
+      const dst = destDir + "/" + base;
+      if (dst === "/workspace/.ratchet" || dst.startsWith("/workspace/.ratchet/")) {
+        return json(400, { error: "/workspace/.ratchet is protected" });
+      }
+      const srcParent = src.slice(0, src.lastIndexOf("/")) || "/workspace";
+      if (srcParent === destDir) continue;
+      if (demoHasPath(fm, dm, dst).exists) return json(409, { error: `workspace destination already exists: ${dst}` });
+      plan.push({ src, dst, isDir: info.isDir });
+    }
+    const moved = [];
+    for (const pm of plan) {
+      demoRelocatePath(fm, dm, pm.src, pm.dst, pm.isDir);
+      moved.push({ from: pm.src, to: pm.dst });
+    }
+    if (moved.length > 0) {
+      const affected = [];
+      for (const m of moved) affected.push(m.from, m.to);
+      publish({ type: "workspace_changed", pod_id: pod.id, payload: { pod_id: pod.id, paths: affected, reason: "move" } });
+    }
+    return json(200, { dest_dir: destDir, moved });
+  }
+
   function listDir(pod, dir) {
     dir = normPath(dir);
     const fm = (pod && world.files.get(pod.id)) || new Map();
+    const dm = (pod && world.dirs.get(pod.id)) || new Set(["/workspace"]);
     const entries = new Map();
     for (const [p, content] of fm) {
       if (!p.startsWith(dir + "/")) continue;
@@ -822,6 +1023,15 @@
       const isDir = rest.includes("/");
       if (!entries.has(name))
         entries.set(name, { name, path: dir + "/" + name, is_dir: isDir, size: isDir ? 0 : content.length, mod_time: nowISO() });
+    }
+    for (const d of dm) {
+      if (!d.startsWith(dir + "/")) continue;
+      const rest = d.slice(dir.length + 1);
+      if (rest.includes("/")) continue;
+      if (!entries.has(rest)) {
+        const hasChild = [...fm.keys()].some((k) => k.startsWith(d + "/")) || [...dm].some((sd) => sd.startsWith(d + "/"));
+        entries.set(rest, { name: rest, path: d, is_dir: true, empty: !hasChild, size: 0, mod_time: nowISO() });
+      }
     }
     const list = Array.from(entries.values()).sort((a, b) => (a.is_dir === b.is_dir ? a.name.localeCompare(b.name) : a.is_dir ? -1 : 1));
     return { path: dir, entries: list };

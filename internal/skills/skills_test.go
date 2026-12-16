@@ -853,6 +853,15 @@ func (s *fakeSandbox) WriteWorkspaceFile(ctx context.Context, pod model.Pod, pat
 	}
 	return int64(len(b)), nil
 }
+func (s *fakeSandbox) DeleteWorkspacePaths(ctx context.Context, pod model.Pod, paths []string) ([]string, error) {
+	return paths, nil
+}
+func (s *fakeSandbox) RenameWorkspacePath(ctx context.Context, pod model.Pod, srcPath, newName string) (string, error) {
+	return filepath.Join(filepath.Dir(srcPath), newName), nil
+}
+func (s *fakeSandbox) MoveWorkspacePaths(ctx context.Context, pod model.Pod, paths []string, destDir string) ([]model.WorkspaceMovedItem, error) {
+	return nil, nil
+}
 func (s *fakeSandbox) BeginTurn(podID string)                           {}
 func (s *fakeSandbox) EndTurn(podID string)                             {}
 func (s *fakeSandbox) SetExitCallback(fn func(model.ProcessExitNotice)) {}

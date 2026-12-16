@@ -68,20 +68,20 @@ type fakeStore struct {
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		pods:          map[string]model.Pod{},
-		bots:          map[string]model.Bot{},
-		messages:      map[string][]model.Message{},
-		speechEvents:  map[string][]model.SpeechEvent{},
-		mailbox:       map[string][]*model.MailboxEvent{},
-		byMBID:        map[string]*model.MailboxEvent{},
-		checkpoints:   map[string]model.Checkpoint{},
-		schedules:     map[string]model.Schedule{},
-		taskChains:    map[string]model.TaskChain{},
-		webhooks:      map[string]model.Webhook{},
-		cachedMemory:  map[string]string{},
-		cachedSkills:  map[string][]model.SkillMeta{},
-		skillSources:  map[string]model.SkillSource{},
-		userSettings:  map[string]model.UserSettings{},
+		pods:             map[string]model.Pod{},
+		bots:             map[string]model.Bot{},
+		messages:         map[string][]model.Message{},
+		speechEvents:     map[string][]model.SpeechEvent{},
+		mailbox:          map[string][]*model.MailboxEvent{},
+		byMBID:           map[string]*model.MailboxEvent{},
+		checkpoints:      map[string]model.Checkpoint{},
+		schedules:        map[string]model.Schedule{},
+		taskChains:       map[string]model.TaskChain{},
+		webhooks:         map[string]model.Webhook{},
+		cachedMemory:     map[string]string{},
+		cachedSkills:     map[string][]model.SkillMeta{},
+		skillSources:     map[string]model.SkillSource{},
+		userSettings:     map[string]model.UserSettings{},
 		pushDevices:      map[string]model.PushDevice{},
 		pushPairCodes:    map[string]model.PushPairCode{},
 		previewBookmarks: map[string][]model.PreviewBookmark{},
@@ -1671,6 +1671,19 @@ func (f *fakeSandbox) WriteWorkspaceFile(ctx context.Context, pod model.Pod, pat
 	}
 	f.writtenFiles[path] = string(b)
 	return int64(len(b)), nil
+}
+func (f *fakeSandbox) DeleteWorkspacePaths(ctx context.Context, pod model.Pod, paths []string) ([]string, error) {
+	return paths, nil
+}
+func (f *fakeSandbox) RenameWorkspacePath(ctx context.Context, pod model.Pod, srcPath, newName string) (string, error) {
+	return filepath.Join(filepath.Dir(srcPath), newName), nil
+}
+func (f *fakeSandbox) MoveWorkspacePaths(ctx context.Context, pod model.Pod, paths []string, destDir string) ([]model.WorkspaceMovedItem, error) {
+	out := make([]model.WorkspaceMovedItem, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, model.WorkspaceMovedItem{From: p, To: filepath.Join(destDir, filepath.Base(p))})
+	}
+	return out, nil
 }
 
 type reassignCall struct {

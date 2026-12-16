@@ -602,3 +602,39 @@ type DeletePodRequest struct {
 type DeletePodResponse struct {
 	PINMigration *PINMigrationChallenge `json:"pin_migration,omitempty"`
 }
+
+// WorkspaceDeleteRequest is posted to POST /api/pods/{podID}/workspace/delete.
+type WorkspaceDeleteRequest struct {
+	Paths []string `json:"paths"`
+}
+
+// WorkspaceDeleteResponse is returned by POST /api/pods/{podID}/workspace/delete.
+type WorkspaceDeleteResponse struct {
+	Deleted []string `json:"deleted"`
+}
+
+// WorkspaceRenameRequest is posted to POST /api/pods/{podID}/workspace/rename.
+type WorkspaceRenameRequest struct {
+	Path    string `json:"path"`
+	NewName string `json:"new_name"`
+}
+
+// WorkspaceRenameResponse is returned by POST /api/pods/{podID}/workspace/rename.
+type WorkspaceRenameResponse struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+	Path string `json:"path"`
+	Name string `json:"name"`
+}
+
+// WorkspaceMoveRequest is posted to POST /api/pods/{podID}/workspace/move.
+type WorkspaceMoveRequest struct {
+	Paths   []string `json:"paths"`
+	DestDir string   `json:"dest_dir"`
+}
+
+// WorkspaceMoveResponse is returned by POST /api/pods/{podID}/workspace/move.
+type WorkspaceMoveResponse struct {
+	DestDir string               `json:"dest_dir"`
+	Moved   []WorkspaceMovedItem `json:"moved"`
+}

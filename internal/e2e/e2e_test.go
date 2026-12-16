@@ -201,6 +201,38 @@ func (m *memSandbox) WriteWorkspaceFile(_ context.Context, pod model.Pod, path s
 	m.files[pod.ID+":"+path] = string(b)
 	return int64(len(b)), nil
 }
+func (m *memSandbox) DeleteWorkspacePaths(_ context.Context, pod model.Pod, paths []string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range paths {
+		delete(m.files, pod.ID+":"+p)
+	}
+	return paths, nil
+}
+func (m *memSandbox) RenameWorkspacePath(_ context.Context, pod model.Pod, srcPath, newName string) (string, error) {
+	dst := filepath.Join(filepath.Dir(srcPath), newName)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if v, ok := m.files[pod.ID+":"+srcPath]; ok {
+		m.files[pod.ID+":"+dst] = v
+		delete(m.files, pod.ID+":"+srcPath)
+	}
+	return dst, nil
+}
+func (m *memSandbox) MoveWorkspacePaths(_ context.Context, pod model.Pod, paths []string, destDir string) ([]model.WorkspaceMovedItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]model.WorkspaceMovedItem, 0, len(paths))
+	for _, p := range paths {
+		dst := filepath.Join(destDir, filepath.Base(p))
+		if v, ok := m.files[pod.ID+":"+p]; ok {
+			m.files[pod.ID+":"+dst] = v
+			delete(m.files, pod.ID+":"+p)
+		}
+		out = append(out, model.WorkspaceMovedItem{From: p, To: dst})
+	}
+	return out, nil
+}
 func (m *memSandbox) BeginTurn(string)                              {}
 func (m *memSandbox) EndTurn(string)                                {}
 func (m *memSandbox) SetExitCallback(func(model.ProcessExitNotice)) {}

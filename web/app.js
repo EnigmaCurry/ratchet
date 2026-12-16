@@ -3554,6 +3554,9 @@ function purgeLockedPodClientState(podId) {
     if (lockedWs._pendingForceDirs) lockedWs._pendingForceDirs.clear();
     lockedWs.pendingTarget = null;
     lockedWs._revealPath = null;
+    if (lockedWs.selectedPaths) lockedWs.selectedPaths.clear();
+    lockedWs.selectionAnchorPath = "";
+    if (typeof closeWorkspaceContextMenu === "function") closeWorkspaceContextMenu();
     lockedWs.rootError = "";
     lockedWs.locked = true;
     lockedWs.hydratedTree = false;
@@ -8869,7 +8872,7 @@ function wireComposer(bot, tileElArg = null) {
     });
   }
   const isInternalNonAttachmentDrag = (e) =>
-    hasWsPathDrag(e) || hasChatTileBotDrag(e) || hasWsToolDrag(e) || Boolean(activeSidebarDrag);
+    hasWsTreeMoveDrag(e) || hasWsPathDrag(e) || hasChatTileBotDrag(e) || hasWsToolDrag(e) || Boolean(activeSidebarDrag);
   composer.addEventListener("dragover", (e) => {
     if (isInternalNonAttachmentDrag(e)) return;
     e.preventDefault();
@@ -11873,6 +11876,7 @@ function setModalFooter(rootOrModal, footerHTML, opts = {}) {
 }
 
 function openModal(title, bodyHTML, opts = {}) {
+  if (typeof closeWorkspaceContextMenu === "function") closeWorkspaceContextMenu();
   flushBotAutosaveOnTeardown();
   stopPodTopPolling();
   state.speechHistoryModalBotId = "";
@@ -11900,6 +11904,7 @@ function openModal(title, bodyHTML, opts = {}) {
 }
 
 function closeModal(opts = {}) {
+  if (typeof clearPendingWorkspaceModalOp === "function") clearPendingWorkspaceModalOp();
   flushBotAutosaveOnTeardown();
   stopPodTopPolling();
   stopPairCountdown();
@@ -12741,6 +12746,19 @@ function isPodOwner(pod) {
   const myId = String(me.user || me.username || "").trim();
   if (!myId) return true;
   return owner === myId;
+}
+
+function isPodEditorOrOwner(pod) {
+  if (!pod) return false;
+  const role = String(pod.member_role || "").trim().toLowerCase();
+  if (role) return role === "owner" || role === "editor";
+  return isPodOwner(pod);
+}
+
+function canMutatePodWorkspace(pod, ws = null) {
+  if (!pod || isPodLocked(pod)) return false;
+  if (ws && ws.locked) return false;
+  return isPodEditorOrOwner(pod);
 }
 
 function parsePodAptPackagesInput(text) {
@@ -16315,6 +16333,8 @@ function resetUnlockedWorkspaceState(podId) {
   if (ws._pendingForceDirs) ws._pendingForceDirs.clear();
   ws.pendingTarget = null;
   ws._revealPath = null;
+  if (ws.selectedPaths) ws.selectedPaths.clear();
+  ws.selectionAnchorPath = "";
   return ws;
 }
 
@@ -20658,6 +20678,7 @@ async function handleFormSubmit(form) {
   if (kind === "account-profile") return saveAccountProfile(form);
   if (kind === "admin-create-invite") return createAdminInvite(form);
   if (kind === "admin-edit-user") return saveAdminEditUser(form);
+  if (kind === "ws-rename") return submitWorkspaceRename(form);
 }
 
 // ---------------------------------------------------------------------------
@@ -20735,7 +20756,11 @@ async function clearLogs() {
 // ---------------------------------------------------------------------------
 
 const WS_DRAG_MIME = "application/x-ratchet-workspace-path";
+const WS_TREE_MOVE_MIME = "application/x-ratchet-ws-paths";
 let activeWsPathDrag = null; // { path, refPath, isDir, podId } while dragging
+let wsTreeDrag = null; // { podId, paths } while dragging internal workspace tree rows
+let activeWsContextMenu = null; // { el, podId, paths, cleanup }
+let pendingWsModalOp = null; // { kind: "delete"|"rename"|"move", podId, paths, path, destDir, inFlight }
 
 const WORKSPACE_AUTOREFRESH_DEBOUNCE_MS = 300;
 const WS_VIEWER_SCROLL_SEL = ".ws-viewer-scroll, .ws-md-wrap, .ws-image-stage, .ws-svg-preview, .ws-dir-gallery-scroll";
@@ -20799,6 +20824,8 @@ function getWsState(podId) {
       rootError: "",
       pendingTarget: null,
       _revealPath: null,
+      selectedPaths: new Set(),
+      selectionAnchorPath: "",
       uploadStatus: null, // { active, text } while a drag-in/upload is running
       autoRefreshTimer: 0,
       autoRefreshWildcard: false,
@@ -21758,14 +21785,17 @@ function renderWorkspaceTreeRows(ws, pod) {
     return `<div class="ws-loading"><span class="spinner"></span> Loading…</div>`;
   }
   const rows = [];
-  renderTreeChildren(ws, "/workspace", 0, rows);
+  renderTreeChildren(ws, "/workspace", 0, rows, canMutatePodWorkspace(pod, ws));
   return rows.join("");
 }
 
-function renderTreeChildren(ws, dirPath, depth, rows) {
+function renderTreeChildren(ws, dirPath, depth, rows, canMutate = false) {
   const entries = ws.dirEntries.get(dirPath) || [];
+  const dragAttr = canMutate ? 'draggable="true"' : 'draggable="false"';
   for (const ent of entries) {
     if (ent.path === "/workspace/.ratchet") continue; // internal control-plane dir
+    const isSelected = Boolean(ws.selectedPaths && ws.selectedPaths.has(ent.path));
+    const selCls = isSelected ? "selected is-selected" : "";
     if (ent.is_dir) {
       const open = ws.openDirs.has(ent.path);
       const loading = ws.loadingDirs.has(ent.path);
@@ -21778,19 +21808,19 @@ function renderTreeChildren(ws, dirPath, depth, rows) {
           ? `<span class="ws-tree-empty-tag">(empty)</span>`
           : "";
       rows.push(
-        `<button type="button" class="ws-tree-row ws-tree-dir ${open ? "open" : ""} ${isEmpty ? "is-empty" : ""} ${ws.dirPath === ent.path ? "active" : ""}" data-action="ws-toggle-dir" data-path="${escAttr(ent.path)}" draggable="true" data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="dir" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev">${chev}</span><span class="ws-tree-icon">${open ? "📂" : "📁"}</span><span class="ws-tree-name">${esc(ent.name)}</span>${rightSlot}</button>`
+        `<button type="button" class="ws-tree-row ws-tree-dir ${open ? "open" : ""} ${isEmpty ? "is-empty" : ""} ${ws.dirPath === ent.path ? "active" : ""} ${selCls}" data-action="ws-toggle-dir" data-path="${escAttr(ent.path)}" data-kind="dir" aria-selected="${isSelected ? "true" : "false"}" ${dragAttr} data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="dir" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev">${chev}</span><span class="ws-tree-icon">${open ? "📂" : "📁"}</span><span class="ws-tree-name">${esc(ent.name)}</span>${rightSlot}</button>`
       );
       if (open) {
         if (ws.dirErrors.has(ent.path)) {
           rows.push(`<div class="ws-tree-row ws-tree-error" style="padding-left:${8 + (depth + 1) * 14}px">${esc(ws.dirErrors.get(ent.path))}</div>`);
         } else if (!isEmpty) {
-          renderTreeChildren(ws, ent.path, depth + 1, rows);
+          renderTreeChildren(ws, ent.path, depth + 1, rows, canMutate);
         }
       }
     } else {
       const active = ws.filePath === ent.path;
       rows.push(
-        `<button type="button" class="ws-tree-row ws-tree-file ${active ? "active" : ""}" data-action="ws-open-file" data-path="${escAttr(ent.path)}" draggable="true" data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="file" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev"></span><span class="ws-tree-icon">${fileIcon(ent.name)}</span><span class="ws-tree-name">${esc(ent.name)}</span><span class="ws-tree-size">${fmtBytes(ent.size)}</span></button>`
+        `<button type="button" class="ws-tree-row ws-tree-file ${active ? "active" : ""} ${selCls}" data-action="ws-open-file" data-path="${escAttr(ent.path)}" data-kind="file" aria-selected="${isSelected ? "true" : "false"}" ${dragAttr} data-ws-drag-path="${escAttr(ent.path)}" data-ws-drag-kind="file" title="${escAttr(ent.path)}" style="padding-left:${8 + depth * 14}px"><span class="ws-tree-chev"></span><span class="ws-tree-icon">${fileIcon(ent.name)}</span><span class="ws-tree-name">${esc(ent.name)}</span><span class="ws-tree-size">${fmtBytes(ent.size)}</span></button>`
       );
     }
   }
@@ -21800,6 +21830,19 @@ function renderWorkspaceTreeHeader(pod, ws) {
   const rootActive = Boolean(ws && !ws.filePath && ws.dirPath === "/workspace");
   const hasViewer = hasWorkspaceViewerOpen(ws);
   const showPreviewBtn = Boolean(ws && ws.showTreeInCompactViewer && hasViewer);
+  const selCount = ws && ws.selectedPaths ? ws.selectedPaths.size : 0;
+  const canMutate = canMutatePodWorkspace(pod, ws);
+  const selectionBar =
+    selCount > 1
+      ? `
+    <div class="ws-tree-selection-bar">
+      <span class="ws-tree-selection-count">${selCount} selected</span>
+      <div class="ws-tree-selection-actions">
+        ${canMutate ? `<button type="button" class="btn small danger ghost ws-sel-delete-btn" data-action="ws-delete-selected" title="Delete ${selCount} selected items">Delete</button>` : ""}
+        <button type="button" class="btn small ghost ws-sel-clear-btn" data-action="ws-clear-selection" title="Clear selection (Esc)" aria-label="Clear selection">×</button>
+      </div>
+    </div>`
+      : "";
   return `
     <div class="ws-tree-title-row">
       <div class="ws-tree-title">
@@ -21816,7 +21859,7 @@ function renderWorkspaceTreeHeader(pod, ws) {
         <button type="button" class="btn small ghost ws-icon-only-btn ws-collapse-all-btn" data-action="ws-collapse-all" title="Collapse all folders" aria-label="Collapse all folders">${ICON_WS_COLLAPSE_ALL}</button>
         <button type="button" class="btn small ghost ws-icon-only-btn ws-tree-refresh-btn" data-action="ws-refresh" title="Refresh files" aria-label="Refresh files">↻</button>
       </div>
-    </div>`;
+    </div>${selectionBar}`;
 }
 
 function renderLineNumberedCode(content, ws) {
@@ -22255,6 +22298,8 @@ function wsSignature(pod, ws) {
     ws.galleryZoom,
     JSON.stringify([...ws.openDirs].sort()),
     JSON.stringify([...ws.loadingDirs].sort()),
+    canMutatePodWorkspace(pod, ws) ? 1 : 0,
+    JSON.stringify([...(ws.selectedPaths || [])].sort()),
   ];
   for (const k of [...ws.dirEntries.keys()].sort()) {
     parts.push(
@@ -22357,7 +22402,7 @@ function renderWorkspacePane(pod, ws) {
     <div class="ws-tree-rail ws-tree-col">
       <div class="ws-tree-header">${renderWorkspaceTreeHeader(pod, ws)}</div>
       ${renderWorkspaceUploadStatus(ws)}
-      <div class="ws-tree-scroll">${renderWorkspaceTreeRows(ws, pod)}</div>
+      <div class="ws-tree-scroll" tabindex="0" role="tree" aria-label="Workspace files" aria-multiselectable="true">${renderWorkspaceTreeRows(ws, pod)}</div>
     </div>
     ${hasViewer ? `<div class="ws-tree-resizer" id="ws-tree-resizer" role="separator" aria-orientation="vertical" aria-label="Resize file browser tree" title="Drag to resize file tree (double-click to reset)"></div><div class="ws-viewer-col">${renderViewerContent(pod, ws)}</div>` : ""}`;
 
@@ -22542,6 +22587,9 @@ function syncWorkspacePane() {
     ws.hydratingTree = false;
     ws.pendingTarget = null;
     ws._revealPath = null;
+    if (ws.selectedPaths) ws.selectedPaths.clear();
+    ws.selectionAnchorPath = "";
+    closeWorkspaceContextMenu();
     const host = workspaceFilesHost();
     const sig = wsSignature(pod, ws);
     if (host && host.dataset.podId === pod.id && host.dataset.signature === sig && host.innerHTML !== "") {
@@ -23513,7 +23561,7 @@ async function flushWorkspaceAutoRefresh(podId) {
     return;
   }
   if (!isWorkspaceFilesVisibleForPod(podId)) return;
-  if (ws.autoRefreshing || ws.hydratingTree || activeWsPathDrag || (ws.uploadStatus && ws.uploadStatus.active)) {
+  if (ws.autoRefreshing || ws.hydratingTree || activeWsPathDrag || wsTreeDrag || (ws.uploadStatus && ws.uploadStatus.active)) {
     if ((ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isWorkspaceFilesVisibleForPod(podId)) {
       ws.autoRefreshTimer = setTimeout(() => {
         ws.autoRefreshTimer = 0;
@@ -23739,8 +23787,27 @@ function readWsPathDrag(e) {
   return activeWsPathDrag;
 }
 
+function hasWsTreeMoveDrag(e) {
+  return Boolean(wsTreeDrag) || Boolean(e && e.dataTransfer && Array.from(e.dataTransfer.types || []).includes(WS_TREE_MOVE_MIME));
+}
+
+function readWsTreeMoveDrag(e) {
+  try {
+    if (e && e.dataTransfer) {
+      const raw = e.dataTransfer.getData(WS_TREE_MOVE_MIME);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.paths)) return parsed;
+      }
+    }
+  } catch {
+    /* malformed payload: fall through */
+  }
+  return wsTreeDrag;
+}
+
 function hasExternalFileDrag(e) {
-  return !hasWsPathDrag(e) && !hasWsToolDrag(e) && Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
+  return !hasWsTreeMoveDrag(e) && !hasWsPathDrag(e) && !hasWsToolDrag(e) && Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
 }
 
 function resolveWorkspaceUploadTargetDir(e, ws) {
@@ -23980,30 +24047,911 @@ async function uploadDroppedItemsToWorkspace(pod, targetDir, opts = {}) {
   if (failCount) toast(`${failCount} upload${failCount === 1 ? "" : "s"} failed`, "error");
 }
 
+// ---- Workspace multi-select, context menu, modals & drag-move -------------
+
+function cleanWorkspaceConfinedPath(rawPath, allowRoot = false) {
+  const s = String(rawPath || "");
+  if (!s || s.includes("\x00")) return "";
+  if (s !== "/workspace" && !s.startsWith("/workspace/")) return "";
+  const out = [];
+  for (const seg of s.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") out.pop();
+    else out.push(seg);
+  }
+  const clean = "/" + out.join("/");
+  if (clean === "/workspace") return allowRoot ? "/workspace" : "";
+  if (!clean.startsWith("/workspace/")) return "";
+  if (clean === "/workspace/.ratchet" || clean.startsWith("/workspace/.ratchet/")) return "";
+  return clean;
+}
+
+function isValidSelectableWorkspacePath(rawPath) {
+  return Boolean(cleanWorkspaceConfinedPath(rawPath, false));
+}
+
+function getVisibleWorkspaceTreePaths(ws) {
+  const out = [];
+  if (!ws || ws.locked) return out;
+  const walk = (dirPath) => {
+    const entries = ws.dirEntries.get(dirPath) || [];
+    for (const ent of entries) {
+      if (!ent || ent.path === "/workspace/.ratchet") continue;
+      out.push(ent.path);
+      if (ent.is_dir && ws.openDirs.has(ent.path) && !ws.dirErrors.has(ent.path)) {
+        const knownChildren = ws.dirEntries.get(ent.path);
+        const isEmpty = knownChildren ? knownChildren.length === 0 : Boolean(ent.empty);
+        if (!isEmpty) walk(ent.path);
+      }
+    }
+  };
+  walk("/workspace");
+  return out;
+}
+
+function dedupeWorkspaceDescendantPaths(rawPaths) {
+  const unique = [];
+  const seen = new Set();
+  for (const raw of rawPaths || []) {
+    if (!isValidSelectableWorkspacePath(raw)) continue;
+    const norm = normalizeWorkspaceDirPath(raw);
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      unique.push(norm);
+    }
+  }
+  return unique.filter((p) => !unique.some((anc) => anc !== p && p.startsWith(anc + "/")));
+}
+
+function clearWorkspaceTreeSelection(podId) {
+  if (!podId) return;
+  const ws = getWsState(podId);
+  const hadSelection = Boolean(ws.selectedPaths && ws.selectedPaths.size > 0);
+  if (ws.selectedPaths) ws.selectedPaths.clear();
+  ws.selectionAnchorPath = "";
+  if (hadSelection) renderWorkspaceTreeIfVisible(podId);
+}
+
+function handleWorkspaceTreeRowClick(pod, rawPath, kind, eventOpts = {}) {
+  closeWorkspaceContextMenu();
+  if (!pod || isPodLocked(pod)) return;
+  if (!isValidSelectableWorkspacePath(rawPath)) return;
+  const path = normalizeWorkspaceDirPath(rawPath);
+  const ws = getWsState(pod.id);
+  if (!ws.selectedPaths) ws.selectedPaths = new Set();
+
+  const isMod = Boolean(eventOpts && (eventOpts.ctrlKey || eventOpts.metaKey));
+  const isShift = Boolean(eventOpts && eventOpts.shiftKey);
+
+  if (isShift) {
+    if (eventOpts && typeof eventOpts.preventDefault === "function") eventOpts.preventDefault();
+    const visible = getVisibleWorkspaceTreePaths(ws);
+    let anchor = ws.selectionAnchorPath;
+    if (!anchor || visible.indexOf(anchor) < 0) {
+      const fallback = ws.filePath || (ws.dirPath && ws.dirPath !== "/workspace" ? ws.dirPath : "");
+      anchor = fallback && visible.indexOf(fallback) >= 0 ? fallback : path;
+      ws.selectionAnchorPath = anchor;
+    }
+    const i1 = visible.indexOf(anchor);
+    const i2 = visible.indexOf(path);
+    if (i1 >= 0 && i2 >= 0) {
+      const lo = Math.min(i1, i2);
+      const hi = Math.max(i1, i2);
+      ws.selectedPaths = new Set(visible.slice(lo, hi + 1));
+    } else {
+      ws.selectedPaths = new Set([path]);
+      ws.selectionAnchorPath = path;
+    }
+    renderWorkspaceTreeIfVisible(pod.id);
+    return;
+  }
+
+  if (isMod) {
+    if (eventOpts && typeof eventOpts.preventDefault === "function") eventOpts.preventDefault();
+    if (ws.selectedPaths.has(path)) ws.selectedPaths.delete(path);
+    else ws.selectedPaths.add(path);
+    ws.selectionAnchorPath = path;
+    renderWorkspaceTreeIfVisible(pod.id);
+    return;
+  }
+
+  ws.selectedPaths = new Set([path]);
+  ws.selectionAnchorPath = path;
+  if (kind === "dir") {
+    void toggleWorkspaceFolder(pod.id, path);
+    openWorkspaceDirectory(pod.id, path);
+  } else {
+    openWorkspaceTarget(pod.id, path, { reveal: false });
+  }
+}
+
+function closeWorkspaceContextMenu() {
+  if (!activeWsContextMenu) return;
+  const cur = activeWsContextMenu;
+  activeWsContextMenu = null;
+  if (typeof cur.cleanup === "function") {
+    try {
+      cur.cleanup();
+    } catch {
+      /* ignore */
+    }
+  }
+  if (cur.el && typeof cur.el.remove === "function") {
+    cur.el.remove();
+  }
+}
+
+function handleWorkspaceTreeContextMenu(e) {
+  const target = e && e.target;
+  const row = target && typeof target.closest === "function" ? target.closest(".ws-tree-row[data-path]") : null;
+  if (!row) {
+    if (activeWsContextMenu && !(target && typeof target.closest === "function" && target.closest(".ws-context-menu"))) {
+      closeWorkspaceContextMenu();
+    }
+    return false;
+  }
+  const rawPath = row.dataset ? row.dataset.path : "";
+  if (!isValidSelectableWorkspacePath(rawPath)) return false;
+  const path = normalizeWorkspaceDirPath(rawPath);
+  const pod = selectedPod();
+  const ws = pod && getWsState(pod.id);
+  if (!canMutatePodWorkspace(pod, ws)) return false;
+
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  if (typeof e.stopPropagation === "function") e.stopPropagation();
+
+  let focusTarget = row;
+  if (!ws.selectedPaths) ws.selectedPaths = new Set();
+  if (!ws.selectedPaths.has(path)) {
+    ws.selectedPaths = new Set([path]);
+    ws.selectionAnchorPath = path;
+    renderWorkspaceTreeIfVisible(pod.id);
+    const host = typeof workspaceFilesHost === "function" ? workspaceFilesHost() : null;
+    const scroll = host && typeof host.querySelector === "function" ? host.querySelector(".ws-tree-scroll") : null;
+    const rows = scroll && typeof scroll.querySelectorAll === "function" ? [...scroll.querySelectorAll(".ws-tree-row")] : [];
+    const liveRow = rows.find((r) => r && r.dataset && normalizeWorkspaceDirPath(r.dataset.path || "") === path);
+    focusTarget = liveRow || (row.isConnected !== false ? row : scroll);
+  }
+
+  if (focusTarget && typeof focusTarget.focus === "function") {
+    try {
+      focusTarget.focus({ preventScroll: true });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  closeWorkspaceContextMenu();
+  const selPaths = [...ws.selectedPaths].filter(isValidSelectableWorkspacePath).map(normalizeWorkspaceDirPath);
+  if (!selPaths.length) return false;
+
+  const menuEl = document.createElement("div");
+  menuEl.className = "ws-context-menu";
+  menuEl.setAttribute("role", "menu");
+  if (selPaths.length === 1) {
+    menuEl.innerHTML =
+      `<button type="button" class="ws-context-menu-item" role="menuitem" data-action="ws-ctx-rename">Rename…</button>` +
+      `<button type="button" class="ws-context-menu-item danger" role="menuitem" data-action="ws-ctx-delete">Delete…</button>`;
+  } else {
+    menuEl.innerHTML =
+      `<button type="button" class="ws-context-menu-item danger" role="menuitem" data-action="ws-ctx-delete">Delete ${selPaths.length} items…</button>`;
+  }
+
+  if (document.body && typeof document.body.appendChild === "function") {
+    document.body.appendChild(menuEl);
+  }
+
+  const vw = (typeof window !== "undefined" && Number(window.innerWidth)) || 1280;
+  const vh = (typeof window !== "undefined" && Number(window.innerHeight)) || 800;
+  const rect = typeof menuEl.getBoundingClientRect === "function" ? menuEl.getBoundingClientRect() : null;
+  const mw = (rect && rect.width) || 184;
+  const mh = (rect && rect.height) || (selPaths.length === 1 ? 76 : 42);
+  const rawX = Number.isFinite(e.clientX) ? e.clientX : 16;
+  const rawY = Number.isFinite(e.clientY) ? e.clientY : 16;
+  const clampedX = Math.max(8, Math.min(rawX, Math.max(8, vw - mw - 8)));
+  const clampedY = Math.max(8, Math.min(rawY, Math.max(8, vh - mh - 8)));
+  if (menuEl.style) {
+    menuEl.style.left = `${clampedX}px`;
+    menuEl.style.top = `${clampedY}px`;
+  }
+
+  const onOutsidePointer = (ev) => {
+    const t = ev && ev.target;
+    if (t && typeof t.closest === "function" && t.closest(".ws-context-menu")) return;
+    closeWorkspaceContextMenu();
+  };
+  const onDismiss = () => closeWorkspaceContextMenu();
+
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("pointerdown", onOutsidePointer, true);
+    document.addEventListener("scroll", onDismiss, true);
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("resize", onDismiss);
+    window.addEventListener("blur", onDismiss);
+  }
+
+  activeWsContextMenu = {
+    el: menuEl,
+    podId: pod.id,
+    paths: selPaths,
+    cleanup: () => {
+      if (typeof document.removeEventListener === "function") {
+        document.removeEventListener("pointerdown", onOutsidePointer, true);
+        document.removeEventListener("scroll", onDismiss, true);
+      }
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("resize", onDismiss);
+        window.removeEventListener("blur", onDismiss);
+      }
+    },
+  };
+  return true;
+}
+
+function isDisallowedTreeShortcutFocusEl(el) {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (typeof el.closest === "function") {
+    if (
+      el.closest(
+        'input, textarea, select, [contenteditable]:not([contenteditable="false"]), .xterm, #ws-terminal-host, .pod-preview-host, #ws-pod-preview-host, #modal-root'
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isElementInsideWorkspaceTree(el) {
+  if (!el || isDisallowedTreeShortcutFocusEl(el)) return false;
+  if (typeof el.closest === "function") {
+    return Boolean(el.closest(".ws-tree-rail, .ws-tree-scroll, .ws-tree-row"));
+  }
+  return false;
+}
+
+function isEventInWorkspaceTree(e) {
+  if (isModalOpen()) return false;
+  if (typeof isWorkspaceFilesVisible === "function" && !isWorkspaceFilesVisible()) return false;
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  const target = e && e.target;
+  if (isDisallowedTreeShortcutFocusEl(active) || isDisallowedTreeShortcutFocusEl(target)) {
+    return false;
+  }
+  return isElementInsideWorkspaceTree(target) || isElementInsideWorkspaceTree(active);
+}
+
+function handleWorkspaceTreeKeydown(e) {
+  if (!e) return false;
+  if (e.key === "Escape") {
+    if (activeWsContextMenu) {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (typeof e.stopPropagation === "function") e.stopPropagation();
+      closeWorkspaceContextMenu();
+      return true;
+    }
+    if (isEventInWorkspaceTree(e)) {
+      const pod = selectedPod();
+      const ws = pod && getWsState(pod.id);
+      if (pod && ws && ws.selectedPaths && ws.selectedPaths.size > 0) {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        if (typeof e.stopPropagation === "function") e.stopPropagation();
+        clearWorkspaceTreeSelection(pod.id);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (e.key === "Delete" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (!isEventInWorkspaceTree(e)) return false;
+    const pod = selectedPod();
+    const ws = pod && getWsState(pod.id);
+    if (!canMutatePodWorkspace(pod, ws)) return false;
+
+    let targets = [];
+    if (ws.selectedPaths && ws.selectedPaths.size > 0) {
+      targets = [...ws.selectedPaths].filter(isValidSelectableWorkspacePath).map(normalizeWorkspaceDirPath);
+    } else {
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      const rowEl =
+        (e.target && typeof e.target.closest === "function" && e.target.closest(".ws-tree-row[data-path]")) ||
+        (active && typeof active.closest === "function" && active.closest(".ws-tree-row[data-path]"));
+      const rowPath = rowEl && rowEl.dataset ? rowEl.dataset.path : "";
+      if (isValidSelectableWorkspacePath(rowPath)) {
+        targets = [normalizeWorkspaceDirPath(rowPath)];
+      } else if (isValidSelectableWorkspacePath(ws.filePath)) {
+        targets = [normalizeWorkspaceDirPath(ws.filePath)];
+      } else if (isValidSelectableWorkspacePath(ws.dirPath)) {
+        targets = [normalizeWorkspaceDirPath(ws.dirPath)];
+      }
+    }
+
+    if (!targets.length) return false;
+    if (typeof e.preventDefault === "function") e.preventDefault();
+    if (typeof e.stopPropagation === "function") e.stopPropagation();
+    closeWorkspaceContextMenu();
+    openWorkspaceDeleteModal(pod, targets);
+    return true;
+  }
+  return false;
+}
+
+function clearPendingWorkspaceModalOp() {
+  pendingWsModalOp = null;
+}
+
+function isKnownWorkspaceDir(ws, path) {
+  if (!ws || !path) return false;
+  if (path === "/workspace" || ws.openDirs.has(path) || ws.dirEntries.has(path)) return true;
+  const par = parentDir(path);
+  const siblings = ws.dirEntries.get(par);
+  if (Array.isArray(siblings)) {
+    const found = siblings.find((ent) => ent && ent.path === path);
+    if (found) return Boolean(found.is_dir);
+  }
+  return false;
+}
+
+function renderWorkspaceModalPathList(ws, paths) {
+  const MAX_LISTED = 25;
+  const shown = paths.slice(0, MAX_LISTED);
+  const remaining = paths.length - shown.length;
+  const items = shown.map((p) => {
+    const isDir = isKnownWorkspaceDir(ws, p);
+    const icon = isDir ? "📁" : "📄";
+    const suffix = isDir ? "/" : "";
+    return `<li title="${escAttr(p)}">${icon} ${esc(p)}${suffix}</li>`;
+  });
+  if (remaining > 0) {
+    items.push(`<li class="ws-op-path-more muted">…and ${remaining} more</li>`);
+  }
+  return `<ul class="ws-op-path-list">${items.join("")}</ul>`;
+}
+
+function showWorkspaceModalError(msg) {
+  const errEl = $("#ws-op-modal-error");
+  if (!errEl) return;
+  const text = String(msg || "").trim();
+  errEl.textContent = text;
+  errEl.hidden = !text;
+}
+
+function openWorkspaceDeleteModal(pod, rawPaths) {
+  if (!pod) return;
+  const ws = getWsState(pod.id);
+  if (!canMutatePodWorkspace(pod, ws)) return;
+  const unique = [];
+  const seen = new Set();
+  for (const rp of rawPaths || []) {
+    if (!isValidSelectableWorkspacePath(rp)) continue;
+    const np = normalizeWorkspaceDirPath(rp);
+    if (!seen.has(np)) {
+      seen.add(np);
+      unique.push(np);
+    }
+  }
+  if (!unique.length) return;
+
+  const count = unique.length;
+  const title = count === 1 ? "Delete Item?" : `Delete ${count} Items?`;
+  const btnLabel = count === 1 ? "Delete" : `Delete ${count} Items`;
+  const body = `
+    <div class="ws-op-modal-lead">
+      Permanently delete ${count === 1 ? "this item" : `these <strong>${count}</strong> items`} from <code>/workspace</code>? Directories and all of their contents are deleted recursively.
+    </div>
+    ${renderWorkspaceModalPathList(ws, unique)}
+    <div class="ws-modal-error" id="ws-op-modal-error" role="alert" hidden></div>`;
+  const footerHTML = `
+    <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+    <button type="button" class="btn danger" id="ws-delete-confirm-btn" data-action="ws-confirm-delete">${esc(btnLabel)}</button>`;
+
+  openModal(title, body, { footerHTML });
+  pendingWsModalOp = { kind: "delete", podId: pod.id, paths: unique, inFlight: false };
+}
+
+async function confirmWorkspaceDelete() {
+  const op = pendingWsModalOp;
+  if (!op || op.kind !== "delete" || op.inFlight) return;
+  op.inFlight = true;
+  showWorkspaceModalError("");
+  const btn = $("#ws-delete-confirm-btn");
+  if (btn) btn.disabled = true;
+
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(op.podId)}/workspace/delete`, {
+      method: "POST",
+      body: JSON.stringify({ paths: op.paths }),
+    });
+    const deleted = Array.isArray(res && res.deleted) && res.deleted.length ? res.deleted : op.paths;
+    pendingWsModalOp = null;
+    closeModal();
+    await reconcileWorkspaceAfterDelete(op.podId, deleted);
+    toast(deleted.length === 1 ? `Deleted ${deleted[0].split("/").pop()}` : `Deleted ${deleted.length} items`, "ok");
+  } catch (err) {
+    op.inFlight = false;
+    if (btn) btn.disabled = false;
+    showWorkspaceModalError((err && err.message) || String(err));
+  }
+}
+
+function openWorkspaceRenameModal(pod, rawSrcPath) {
+  if (!pod || !isValidSelectableWorkspacePath(rawSrcPath)) return;
+  const ws = getWsState(pod.id);
+  if (!canMutatePodWorkspace(pod, ws)) return;
+  const cleanSrc = normalizeWorkspaceDirPath(rawSrcPath);
+  const currentName = cleanSrc.split("/").pop() || "";
+  const isDir = isKnownWorkspaceDir(ws, cleanSrc);
+
+  const body = `
+    <form id="ws-rename-form" data-form="ws-rename">
+      <div class="muted small mono ws-op-source-path">${esc(cleanSrc)}</div>
+      ${field(
+        "New name",
+        `<input type="text" name="new_name" id="ws-rename-input" value="${escAttr(currentName)}" maxlength="255" autocomplete="off" spellcheck="false" required />`
+      )}
+      <div class="ws-modal-error" id="ws-op-modal-error" role="alert" hidden></div>
+    </form>`;
+  const footerHTML = `
+    <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+    <button type="submit" form="ws-rename-form" class="btn primary" id="ws-rename-submit-btn">Rename</button>`;
+
+  openModal("Rename", body, {
+    footerHTML,
+    onMount: () => {
+      const inp = $("#ws-rename-input");
+      if (!inp) return;
+      const dotIdx = !isDir ? currentName.lastIndexOf(".") : -1;
+      const selEnd = dotIdx > 0 ? dotIdx : currentName.length;
+      if (typeof inp.focus === "function") inp.focus();
+      if (typeof inp.setSelectionRange === "function") {
+        try {
+          inp.setSelectionRange(0, selEnd);
+        } catch {
+          /* ignore */
+        }
+      }
+    },
+  });
+  pendingWsModalOp = { kind: "rename", podId: pod.id, path: cleanSrc, inFlight: false };
+}
+
+async function submitWorkspaceRename(form) {
+  const op = pendingWsModalOp;
+  if (!op || op.kind !== "rename" || op.inFlight) return;
+  const inp = (form && typeof form.querySelector === "function" && form.querySelector('[name="new_name"]')) || $("#ws-rename-input");
+  const newName = String((inp && inp.value) || "").trim();
+  if (!newName || newName === "." || newName === "..") {
+    showWorkspaceModalError("Please enter a valid filename.");
+    return;
+  }
+  if (newName.includes("/") || newName.includes("\\") || /[\x00-\x1f\x7f]/.test(newName)) {
+    showWorkspaceModalError("Filename cannot contain path separators or control characters.");
+    return;
+  }
+  if (typeof TextEncoder !== "undefined" && new TextEncoder().encode(newName).length > 255) {
+    showWorkspaceModalError("Filename cannot exceed 255 bytes.");
+    return;
+  }
+  const currentName = op.path.split("/").pop() || "";
+  if (newName === currentName) {
+    pendingWsModalOp = null;
+    closeModal();
+    return;
+  }
+  if (parentDir(op.path) === "/workspace" && newName === ".ratchet") {
+    showWorkspaceModalError("/workspace/.ratchet is a reserved system directory.");
+    return;
+  }
+
+  op.inFlight = true;
+  showWorkspaceModalError("");
+  const btn = $("#ws-rename-submit-btn");
+  if (btn) btn.disabled = true;
+
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(op.podId)}/workspace/rename`, {
+      method: "POST",
+      body: JSON.stringify({ path: op.path, new_name: newName }),
+    });
+    const toPath = (res && (res.to || res.path)) || `${parentDir(op.path)}/${newName}`;
+    pendingWsModalOp = null;
+    closeModal();
+    await reconcileWorkspaceAfterRelocate(op.podId, [{ from: op.path, to: toPath }], null);
+    toast(`Renamed to ${toPath.split("/").pop()}`, "ok");
+  } catch (err) {
+    op.inFlight = false;
+    if (btn) btn.disabled = false;
+    showWorkspaceModalError((err && err.message) || String(err));
+  }
+}
+
+function openWorkspaceMoveModal(pod, rawPaths, rawDestDir) {
+  if (!pod) return;
+  const ws = getWsState(pod.id);
+  if (!canMutatePodWorkspace(pod, ws)) return;
+  const paths = dedupeWorkspaceDescendantPaths(rawPaths);
+  const destDir = cleanWorkspaceConfinedPath(rawDestDir, true);
+  if (!paths.length || !destDir || !isValidWorkspaceTreeMoveDrop(paths, destDir)) return;
+
+  const count = paths.length;
+  const title = count === 1 ? "Move Item?" : `Move ${count} Items?`;
+  const btnLabel = count === 1 ? "Move" : `Move ${count} Items`;
+  const body = `
+    <div class="ws-op-modal-lead">
+      Move ${count === 1 ? "this item" : `these <strong>${count}</strong> items`} into <code>${esc(destDir)}</code>?
+    </div>
+    ${renderWorkspaceModalPathList(ws, paths)}
+    <div class="ws-modal-error" id="ws-op-modal-error" role="alert" hidden></div>`;
+  const footerHTML = `
+    <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+    <button type="button" class="btn primary" id="ws-move-confirm-btn" data-action="ws-confirm-move">${esc(btnLabel)}</button>`;
+
+  openModal(title, body, { footerHTML });
+  pendingWsModalOp = { kind: "move", podId: pod.id, paths, destDir, inFlight: false };
+}
+
+async function confirmWorkspaceMove() {
+  const op = pendingWsModalOp;
+  if (!op || op.kind !== "move" || op.inFlight) return;
+  op.inFlight = true;
+  showWorkspaceModalError("");
+  const btn = $("#ws-move-confirm-btn");
+  if (btn) btn.disabled = true;
+
+  try {
+    const res = await api(`/api/pods/${encodeURIComponent(op.podId)}/workspace/move`, {
+      method: "POST",
+      body: JSON.stringify({ paths: op.paths, dest_dir: op.destDir }),
+    });
+    const moved = Array.isArray(res && res.moved)
+      ? res.moved
+      : op.paths.map((p) => ({ from: p, to: `${op.destDir}/${p.split("/").pop()}` }));
+    pendingWsModalOp = null;
+    closeModal();
+    await reconcileWorkspaceAfterRelocate(op.podId, moved, op.destDir);
+    if (moved.length === 1) {
+      toast(`Moved ${moved[0].to.split("/").pop()} to ${op.destDir}`, "ok");
+    } else {
+      toast(`Moved ${moved.length} items to ${op.destDir}`, "ok");
+    }
+  } catch (err) {
+    op.inFlight = false;
+    if (btn) btn.disabled = false;
+    showWorkspaceModalError((err && err.message) || String(err));
+  }
+}
+
+function remapWorkspacePath(targetPath, mappings) {
+  if (!targetPath) return targetPath;
+  for (const m of mappings || []) {
+    if (!m || !m.from || !m.to) continue;
+    if (targetPath === m.from) return m.to;
+    if (targetPath.startsWith(m.from + "/")) {
+      return m.to + targetPath.slice(m.from.length);
+    }
+  }
+  return targetPath;
+}
+
+async function reconcileWorkspaceAfterDelete(podId, deletedPaths) {
+  const ws = getWsState(podId);
+  if (ws.selectedPaths) ws.selectedPaths.clear();
+  ws.selectionAnchorPath = "";
+
+  const cleanDeleted = (deletedPaths || []).filter(Boolean).map(normalizeWorkspaceDirPath);
+  const affectedParents = new Set();
+  for (const p of cleanDeleted) {
+    pruneOpenDir(ws, p);
+    for (const k of [...ws.dirEntries.keys()]) {
+      if (k === p || k.startsWith(p + "/")) {
+        ws.dirEntries.delete(k);
+        ws.dirErrors.delete(k);
+      }
+    }
+    const par = parentDir(p);
+    affectedParents.add(par);
+    ws.dirEntries.delete(par);
+  }
+  persistOpenDirsForPod(podId, ws.openDirs);
+
+  if (ws.filePath && cleanDeleted.some((p) => ws.filePath === p || ws.filePath.startsWith(p + "/"))) {
+    closeWorkspaceFile(ws);
+  } else if (ws.dirPath && cleanDeleted.some((p) => ws.dirPath === p || ws.dirPath.startsWith(p + "/"))) {
+    closeWorkspaceFile(ws);
+  }
+
+  await hydrateWorkspaceTree(podId, { force: true });
+  for (const par of affectedParents) {
+    if (par !== "/workspace" && (ws.openDirs.has(par) || ws.dirPath === par)) {
+      await ensureWorkspaceDir(podId, par, { force: true });
+    }
+  }
+  if (ws.dirPath && ws.dirPath !== "/workspace") {
+    await ensureWorkspaceDir(podId, ws.dirPath, { force: true });
+  }
+  renderWorkspacePaneIfVisible(podId);
+}
+
+async function reconcileWorkspaceAfterRelocate(podId, mappings, destDir = null) {
+  const ws = getWsState(podId);
+  if (ws.selectedPaths) ws.selectedPaths.clear();
+  ws.selectionAnchorPath = "";
+
+  const cleanMappings = (mappings || []).filter((m) => m && m.from && m.to && m.from !== m.to);
+  const affectedDirs = new Set();
+  for (const m of cleanMappings) {
+    affectedDirs.add(parentDir(m.from));
+    affectedDirs.add(parentDir(m.to));
+    for (const k of [...ws.dirEntries.keys()]) {
+      if (k === m.from || k.startsWith(m.from + "/")) {
+        ws.dirEntries.delete(k);
+        ws.dirErrors.delete(k);
+      }
+    }
+    ws.dirEntries.delete(parentDir(m.from));
+    ws.dirEntries.delete(parentDir(m.to));
+  }
+
+  let openDirsChanged = false;
+  for (const d of [...ws.openDirs]) {
+    const mapped = remapWorkspacePath(d, cleanMappings);
+    if (mapped !== d) {
+      ws.openDirs.delete(d);
+      ws.openDirs.add(mapped);
+      ws.dirEntries.delete(d);
+      ws.dirErrors.delete(d);
+      openDirsChanged = true;
+    }
+  }
+  if (destDir && destDir !== "/workspace" && !ws.openDirs.has(destDir)) {
+    ws.openDirs.add(destDir);
+    openDirsChanged = true;
+  }
+  if (openDirsChanged) persistOpenDirsForPod(podId, ws.openDirs);
+
+  if (cleanMappings.length > 0) {
+    ws._revealPath = cleanMappings[0].to;
+  }
+
+  if (ws.dirPath) {
+    const nextDir = remapWorkspacePath(ws.dirPath, cleanMappings);
+    if (nextDir !== ws.dirPath) {
+      ws.dirPath = nextDir;
+      affectedDirs.add(nextDir);
+    }
+  }
+
+  let reloadFilePath = "";
+  if (ws.filePath) {
+    const nextFile = remapWorkspacePath(ws.filePath, cleanMappings);
+    if (nextFile !== ws.filePath) {
+      ws.filePath = nextFile;
+      reloadFilePath = nextFile;
+    }
+  }
+
+  await hydrateWorkspaceTree(podId, { force: true });
+  if (destDir && destDir !== "/workspace") {
+    await ensureWorkspaceDir(podId, destDir, { force: true });
+  }
+  for (const d of affectedDirs) {
+    if (d !== "/workspace" && (ws.openDirs.has(d) || ws.dirPath === d)) {
+      await ensureWorkspaceDir(podId, d, { force: true });
+    }
+  }
+
+  if (reloadFilePath) {
+    await loadWorkspaceFile(podId, reloadFilePath, {
+      startLine: ws.startLine,
+      endLine: ws.endLine,
+      anchor: ws.anchor,
+      mdView: ws.mdView,
+      preserveCompactTree: true,
+      forceReload: true,
+    });
+  } else {
+    renderWorkspacePaneIfVisible(podId);
+  }
+}
+
+function isValidWorkspaceTreeMoveDrop(dragPaths, rawDestDir) {
+  if (!Array.isArray(dragPaths) || dragPaths.length === 0) return false;
+  const destDir = cleanWorkspaceConfinedPath(rawDestDir, true);
+  if (!destDir) return false;
+
+  const deduped = dedupeWorkspaceDescendantPaths(dragPaths);
+  if (!deduped.length) return false;
+  for (const src of deduped) {
+    if (destDir === src || destDir.startsWith(src + "/")) {
+      return false;
+    }
+  }
+  if (deduped.every((src) => parentDir(src) === destDir)) {
+    return false;
+  }
+  return true;
+}
+
+function startWorkspaceTreeRowDrag(pod, rawRowPath, e) {
+  if (!pod || !isValidSelectableWorkspacePath(rawRowPath)) return null;
+  const ws = getWsState(pod.id);
+  if (!canMutatePodWorkspace(pod, ws)) {
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    return null;
+  }
+  const rowPath = normalizeWorkspaceDirPath(rawRowPath);
+  let dragPaths;
+  if (ws.selectedPaths && ws.selectedPaths.has(rowPath) && ws.selectedPaths.size > 1) {
+    const visible = getVisibleWorkspaceTreePaths(ws);
+    const ordered = visible.filter((p) => ws.selectedPaths.has(p));
+    for (const p of ws.selectedPaths) {
+      if (!ordered.includes(p)) ordered.push(p);
+    }
+    dragPaths = dedupeWorkspaceDescendantPaths(ordered);
+  } else {
+    dragPaths = [rowPath];
+  }
+  wsTreeDrag = { podId: pod.id, paths: dragPaths };
+  if (e && e.dataTransfer) {
+    e.dataTransfer.effectAllowed = "copyMove";
+    e.dataTransfer.setData(WS_TREE_MOVE_MIME, JSON.stringify(wsTreeDrag));
+  }
+  return wsTreeDrag;
+}
+
+function clearWorkspaceTreeMoveHighlights(rootEl) {
+  const scope = rootEl || workspaceFilesHost();
+  if (!scope || typeof scope.querySelectorAll !== "function") return;
+  scope.querySelectorAll(".ws-drop-target").forEach((el) => el.classList.remove("ws-drop-target"));
+}
+
+function cleanupWorkspaceTreeDrag() {
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    document.querySelectorAll("[data-ws-drag-path].is-dragging").forEach((el) => el.classList.remove("is-dragging"));
+  }
+  wsTreeDrag = null;
+  activeWsPathDrag = null;
+  clearWorkspaceTreeMoveHighlights();
+  clearChatWorkspaceDropHighlight();
+}
+
+function resolveWorkspaceTreeMoveTarget(e, filesHost) {
+  const t = e && e.target;
+  if (!t || typeof t.closest !== "function") return null;
+  if (filesHost && typeof filesHost.contains === "function" && !filesHost.contains(t)) return null;
+  if (t.closest(".ws-viewer-col")) return null;
+  if (t.closest('.ws-tree-row[data-kind="file"], .ws-tree-file, .ws-tree-error')) return null;
+
+  const dirRow = t.closest('.ws-tree-row[data-kind="dir"][data-path], .ws-tree-dir[data-path]');
+  if (dirRow && dirRow.dataset && dirRow.dataset.path) {
+    return { destDir: normalizeWorkspaceDirPath(dirRow.dataset.path), highlightEl: dirRow };
+  }
+  const headerEl = t.closest(".ws-tree-header");
+  if (headerEl) {
+    const titleEl = typeof headerEl.querySelector === "function" ? headerEl.querySelector(".ws-tree-title-text") : null;
+    return { destDir: "/workspace", highlightEl: titleEl || headerEl };
+  }
+  const scrollEl = t.closest(".ws-tree-scroll");
+  if (scrollEl) {
+    return { destDir: "/workspace", highlightEl: scrollEl };
+  }
+  return null;
+}
+
+function handleWorkspaceTreeMoveDragOver(e, filesHostArg = null) {
+  if (!hasWsTreeMoveDrag(e) || !isWorkspaceFilesVisible()) return false;
+  const pod = selectedPod();
+  const ws = pod && getWsState(pod.id);
+  const filesHost = filesHostArg || workspaceFilesHost();
+  clearWorkspaceTreeMoveHighlights(filesHost);
+  if (!canMutatePodWorkspace(pod, ws)) {
+    if (e && e.dataTransfer) e.dataTransfer.dropEffect = "none";
+    return false;
+  }
+  const info = readWsTreeMoveDrag(e);
+  if (!info || info.podId !== pod.id || !Array.isArray(info.paths)) {
+    if (e && e.dataTransfer) e.dataTransfer.dropEffect = "none";
+    return false;
+  }
+  const target = resolveWorkspaceTreeMoveTarget(e, filesHost);
+  if (!target || !isValidWorkspaceTreeMoveDrop(info.paths, target.destDir)) {
+    if (e && e.dataTransfer) e.dataTransfer.dropEffect = "none";
+    return false;
+  }
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  if (typeof e.stopPropagation === "function") e.stopPropagation();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+  if (target.highlightEl && target.highlightEl.classList) {
+    target.highlightEl.classList.add("ws-drop-target");
+  }
+  return true;
+}
+
+function handleWorkspaceTreeMoveDrop(e, filesHostArg = null) {
+  if (!hasWsTreeMoveDrag(e) || !isWorkspaceFilesVisible()) return false;
+  const pod = selectedPod();
+  const ws = pod && getWsState(pod.id);
+  const filesHost = filesHostArg || workspaceFilesHost();
+  const info = readWsTreeMoveDrag(e);
+  clearWorkspaceTreeMoveHighlights(filesHost);
+  cleanupWorkspaceTreeDrag();
+  if (!canMutatePodWorkspace(pod, ws) || !info || info.podId !== pod.id || !Array.isArray(info.paths)) {
+    return false;
+  }
+  const target = resolveWorkspaceTreeMoveTarget(e, filesHost);
+  if (!target || !isValidWorkspaceTreeMoveDrop(info.paths, target.destDir)) {
+    return false;
+  }
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  if (typeof e.stopPropagation === "function") e.stopPropagation();
+  openWorkspaceMoveModal(pod, info.paths, target.destDir);
+  return true;
+}
+
 function wireWorkspaceDragDrop() {
   const mainEl = $("#main");
 
-  // Drag-out: any draggable tree row / breadcrumb sets a workspace path payload.
+  // Prevent browser text selection across tree rows on Shift+Click / Ctrl+Click,
+  // while keeping keyboard focus inside the tree.
+  document.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || (!e.shiftKey && !e.ctrlKey && !e.metaKey)) return;
+    const row = e.target && e.target.closest && e.target.closest(".ws-tree-row[data-path]");
+    if (!row) return;
+    e.preventDefault();
+    if (typeof row.focus === "function") {
+      try {
+        row.focus({ preventScroll: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+
+  // Right-click context menu on workspace tree rows.
+  document.addEventListener("contextmenu", (e) => {
+    handleWorkspaceTreeContextMenu(e);
+  });
+
+  // Drag-out (into chat) + internal tree drag-move:
   document.addEventListener("dragstart", (e) => {
     const dragEl = e.target && e.target.closest && e.target.closest("[data-ws-drag-path]");
     if (!dragEl) return;
+    closeWorkspaceContextMenu();
     const pod = selectedPod();
     const path = dragEl.dataset.wsDragPath;
+    const isTreeRow = dragEl.classList && dragEl.classList.contains("ws-tree-row");
+    if (isTreeRow) {
+      const moveDrag = startWorkspaceTreeRowDrag(pod, path, e);
+      if (!moveDrag) return;
+      const filesHost = workspaceFilesHost();
+      if (filesHost) {
+        const dragSet = new Set(moveDrag.paths);
+        filesHost.querySelectorAll(".ws-tree-row[data-path]").forEach((el) => {
+          const p = el.dataset.path;
+          if (dragSet.has(p) || [...dragSet].some((anc) => p && p.startsWith(anc + "/"))) {
+            el.classList.add("is-dragging");
+          }
+        });
+      }
+    }
     const isDir = dragEl.dataset.wsDragKind === "dir";
     const refPath = isDir ? (path === "/workspace" ? "/workspace/" : path.replace(/\/+$/, "") + "/") : path;
     activeWsPathDrag = { path, refPath, isDir, podId: pod ? pod.id : "" };
     dragEl.classList.add("is-dragging");
     if (e.dataTransfer) {
-      e.dataTransfer.effectAllowed = "copy";
+      if (!isTreeRow) e.dataTransfer.effectAllowed = "copy";
       e.dataTransfer.setData(WS_DRAG_MIME, JSON.stringify(activeWsPathDrag));
       e.dataTransfer.setData("text/plain", `${refPath}`);
     }
   });
 
   document.addEventListener("dragend", () => {
-    document.querySelectorAll("[data-ws-drag-path].is-dragging").forEach((el) => el.classList.remove("is-dragging"));
-    activeWsPathDrag = null;
-    clearChatWorkspaceDropHighlight();
+    cleanupWorkspaceTreeDrag();
   });
 
   // Drop anywhere in a chat tile / composer to insert a `/workspace/...` ref into that tile's prompt.
@@ -24038,20 +24986,22 @@ function wireWorkspaceDragDrop() {
       const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
       const pod = (tileEl && podForTileEl(tileEl)) || selectedPod();
       const info = readWsPathDrag(e);
-      clearChatWorkspaceDropHighlight();
-      activeWsPathDrag = null;
+      cleanupWorkspaceTreeDrag();
       if (info && info.refPath && bot && pod && !isPodLocked(pod)) {
         insertWorkspaceRefIntoComposer(bot, info.refPath, tileEl);
       }
     });
   }
 
-  // Drag-in: external OS files/folders dropped onto the File Browser get copied
-  // into the targeted /workspace directory.
+  // Internal tree drag-move + external OS files/folders drag-in upload:
   const pane = $("#workspace-pane");
   if (pane) {
     pane.addEventListener("dragover", (e) => {
       if (!isWorkspaceFilesVisible()) return;
+      if (hasWsTreeMoveDrag(e)) {
+        handleWorkspaceTreeMoveDragOver(e);
+        return;
+      }
       const pod = selectedPod();
       if (!pod || isPodLocked(pod)) return;
       if (!hasExternalFileDrag(e)) return;
@@ -24064,7 +25014,7 @@ function wireWorkspaceDragDrop() {
       const targetDir = resolveWorkspaceUploadTargetDir(e, ws);
       filesHost.classList.add("ws-upload-drag-over");
       filesHost.dataset.uploadTarget = `Drop to copy into ${targetDir}`;
-      filesHost.querySelectorAll(".ws-tree-dir.ws-drop-target").forEach((el) => el.classList.remove("ws-drop-target"));
+      clearWorkspaceTreeMoveHighlights(filesHost);
       const row = [...filesHost.querySelectorAll(".ws-tree-dir")].find((el) => el.dataset.path === targetDir);
       if (row) row.classList.add("ws-drop-target");
     });
@@ -24075,12 +25025,16 @@ function wireWorkspaceDragDrop() {
       if (!e.relatedTarget || !filesHost.contains(e.relatedTarget)) {
         filesHost.classList.remove("ws-upload-drag-over");
         delete filesHost.dataset.uploadTarget;
-        filesHost.querySelectorAll(".ws-tree-dir.ws-drop-target").forEach((el) => el.classList.remove("ws-drop-target"));
+        clearWorkspaceTreeMoveHighlights(filesHost);
       }
     });
 
     pane.addEventListener("drop", (e) => {
       if (!isWorkspaceFilesVisible()) return;
+      if (hasWsTreeMoveDrag(e)) {
+        handleWorkspaceTreeMoveDrop(e);
+        return;
+      }
       const pod = selectedPod();
       if (!pod || isPodLocked(pod)) return;
       if (!hasExternalFileDrag(e)) return;
@@ -24092,7 +25046,7 @@ function wireWorkspaceDragDrop() {
       const targetDir = resolveWorkspaceUploadTargetDir(e, ws);
       filesHost.classList.remove("ws-upload-drag-over");
       delete filesHost.dataset.uploadTarget;
-      filesHost.querySelectorAll(".ws-tree-dir.ws-drop-target").forEach((el) => el.classList.remove("ws-drop-target"));
+      clearWorkspaceTreeMoveHighlights(filesHost);
       // Snapshot BOTH the DataTransfer files and entries synchronously, before
       // the first await, or the browser will reclaim them.
       const rawFiles = [...(e.dataTransfer.files || [])];
@@ -29385,11 +30339,47 @@ document.addEventListener("click", (e) => {
     case "ws-toggle-dir": {
       const pod = selectedPod();
       if (pod) {
-        void toggleWorkspaceFolder(pod.id, el.dataset.path || "");
-        openWorkspaceDirectory(pod.id, el.dataset.path || "");
+        handleWorkspaceTreeRowClick(pod, el.dataset.path || "", "dir", e);
       }
       break;
     }
+    case "ws-clear-selection": {
+      const pod = selectedPod();
+      if (pod) clearWorkspaceTreeSelection(pod.id);
+      break;
+    }
+    case "ws-delete-selected": {
+      const pod = selectedPod();
+      const ws = pod && getWsState(pod.id);
+      if (pod && ws && canMutatePodWorkspace(pod, ws) && ws.selectedPaths && ws.selectedPaths.size > 0) {
+        openWorkspaceDeleteModal(pod, [...ws.selectedPaths]);
+      }
+      break;
+    }
+    case "ws-ctx-rename": {
+      const ctx = activeWsContextMenu;
+      closeWorkspaceContextMenu();
+      if (ctx && ctx.paths && ctx.paths.length === 1) {
+        const pod = state.pods.find((p) => p.id === ctx.podId) || selectedPod();
+        if (pod) openWorkspaceRenameModal(pod, ctx.paths[0]);
+      }
+      break;
+    }
+    case "ws-ctx-delete": {
+      const ctx = activeWsContextMenu;
+      closeWorkspaceContextMenu();
+      if (ctx && ctx.paths && ctx.paths.length > 0) {
+        const pod = state.pods.find((p) => p.id === ctx.podId) || selectedPod();
+        if (pod) openWorkspaceDeleteModal(pod, ctx.paths);
+      }
+      break;
+    }
+    case "ws-confirm-delete":
+      void confirmWorkspaceDelete();
+      break;
+    case "ws-confirm-move":
+      void confirmWorkspaceMove();
+      break;
     case "ws-collapse-all": {
       const pod = selectedPod();
       if (pod) collapseAllWorkspaceFolders(pod.id);
@@ -29431,7 +30421,7 @@ document.addEventListener("click", (e) => {
     }
     case "ws-open-file": {
       const pod = selectedPod();
-      if (pod) openWorkspaceTarget(pod.id, el.dataset.path || "", { reveal: false });
+      if (pod) handleWorkspaceTreeRowClick(pod, el.dataset.path || "", "file", e);
       break;
     }
     case "ws-refresh": {
@@ -30651,6 +31641,7 @@ document.addEventListener("keydown", (e) => {
       return;
     }
   }
+  if (handleWorkspaceTreeKeydown(e)) return;
   if (e.key === "Escape") {
     closeComposerMenus();
     if (state.userMenuOpen) {
