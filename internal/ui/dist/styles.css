@@ -898,7 +898,8 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
   padding: 1px 5px;
   line-height: 1.4;
 }
-.icon-btn:hover { color: var(--text); background: var(--bg-3); border-color: var(--border-strong); }
+.icon-btn:hover:where(:not(:disabled)) { color: var(--text); background: var(--bg-3); border-color: var(--border-strong); }
+.icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
 .bot-list { padding: 0 6px 6px 20px; display: flex; flex-direction: column; gap: 1px; }
 

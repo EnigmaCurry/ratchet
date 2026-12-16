@@ -490,6 +490,21 @@ func TestHybridPodPreviewCdpViewportAndShowPreview(t *testing.T) {
 	if barEnd < 0 || !strings.Contains(css[barIdx:barIdx+barEnd], "flex-wrap: wrap;") {
 		t.Errorf(".pod-preview-bar must include flex-wrap: wrap for narrow tiles:\n%s", css[barIdx:barIdx+barEnd+1])
 	}
+	if !strings.Contains(css, ".icon-btn:hover:where(:not(:disabled))") {
+		t.Errorf("styles.css must scope .icon-btn:hover with :where(:not(:disabled)) to preserve (0,2,0) specificity")
+	}
+	iconDisIdx := strings.Index(css, ".icon-btn:disabled {")
+	if iconDisIdx < 0 {
+		t.Fatal("styles.css missing .icon-btn:disabled rule")
+	}
+	iconDisEnd := strings.Index(css[iconDisIdx:], "}")
+	iconDisRule := css[iconDisIdx : iconDisIdx+iconDisEnd+1]
+	if !strings.Contains(iconDisRule, "opacity:") || !strings.Contains(iconDisRule, "cursor: not-allowed;") {
+		t.Errorf(".icon-btn:disabled must dim and show not-allowed cursor:\n%s", iconDisRule)
+	}
+	if strings.Contains(iconDisRule, "pointer-events: none") {
+		t.Errorf(".icon-btn:disabled must not disable pointer-events so native title tooltips work on hover:\n%s", iconDisRule)
+	}
 
 	appJS := getAsset("/app.js")
 	for _, want := range []string{
@@ -529,6 +544,7 @@ const vm = require("node:vm");
 const store = new Map();
 const toasts = [];
 const apiCalls = [];
+const fetchCalls = [];
 const wsInstances = [];
 let timers = new Map();
 let nextTimer = 1;
@@ -587,7 +603,7 @@ const modeSegBtns = [
 ];
 const modeSeg = { hidden: true, querySelectorAll() { return modeSegBtns; } };
 const tabBtn = { hidden: false, disabled: false };
-const shotBtn = { hidden: true, disabled: true, innerHTML: "📸", classList: makeClassList() };
+const shotBtn = { hidden: true, disabled: true, title: "", innerHTML: "📸", classList: makeClassList() };
 const backBtn = { hidden: true, disabled: true };
 const fwdBtn = { hidden: true, disabled: true };
 const vpToggle = { textContent: "Responsive", classList: makeClassList(), setAttribute() {} };
@@ -725,7 +741,7 @@ const sandbox = {
   clearInterval: (id) => { timers.delete(id); },
   setTimeout: (fn) => { const id = nextTimer++; timers.set(id, fn); return id; },
   clearTimeout: (id) => { timers.delete(id); },
-  fetch: async () => ({ ok: true }),
+  fetch: async (url, opts) => { fetchCalls.push({ url, opts }); return { ok: true }; },
   api: (url, opts) => {
     apiCalls.push({ url, opts });
     if (url.endsWith("/preview")) {
@@ -755,6 +771,8 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
   assert.equal(vm.runInContext("podPreview.mode", sandbox), "cdp", "CDP-only server defaults to cdp mode");
   assert.equal(tabBtn.hidden, true, "standalone tab button hidden without preview domain");
   assert.equal(shotBtn.hidden, false, "screenshot button visible when CDP enabled");
+  assert.equal(shotBtn.disabled, false, "screenshot button enabled in CDP mode with valid port");
+  assert.equal(shotBtn.title, "Save device-size screenshot to /workspace/screenshots/", "CDP mode screenshot tooltip");
   assert.equal(modeSeg.hidden, true, "mode switcher hidden when only one mode enabled");
 
   // 2. Hybrid capability discovery (both enabled -> default iframe + visible mode switcher).
@@ -763,8 +781,11 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
   assert.equal(vm.runInContext("podPreview.mode", sandbox), "iframe", "hybrid server defaults to iframe before explicit switch");
   assert.equal(modeSeg.hidden, false, "mode switcher visible when both modes enabled");
   assert.equal(tabBtn.hidden, false);
+  assert.equal(shotBtn.hidden, false, "screenshot button stays visible in Native iframe mode when CDP is allowed");
+  assert.equal(shotBtn.disabled, true, "screenshot button disabled in Native iframe mode");
+  assert.equal(shotBtn.title, "Screenshots require Live Chrome mode", "Native iframe mode screenshot tooltip");
 
-  // 3. Presets, custom W×H clamping, rotate, Fit auto-zoom, manual zoom, and HTTP screenshot zoom-independence.
+  // 3. Presets, custom W×H clamping, rotate, Fit auto-zoom, manual zoom, and screenshot gating in iframe mode.
   vm.runInContext('setPodPreviewPreset("mobile")', sandbox);
   assert.equal(vm.runInContext("podPreview.viewportMode", sandbox), "fixed");
   assert.equal(vm.runInContext("podPreview.width", sandbox), 390);
@@ -776,17 +797,20 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
   assert.equal(surface.style.height, "844px");
   assert.equal(surface.style.transform, "scale(0.5924)");
 
-  // Manual zoom 50% in iframe mode -> HTTP screenshot still sends exact 390x844!
+  // Manual zoom 50% in Native iframe mode -> screenshot button stays disabled and capturePodPreviewScreenshot() is a no-op!
   vm.runInContext('setPodPreviewZoom("50%")', sandbox);
   assert.equal(vm.runInContext("podPreview.effectiveScale", sandbox), 0.5);
   await vm.runInContext('loadPodPreview("pod-1", 3000, "/app")', sandbox);
   assert.equal(timers.size, 1, "iframe keepalive active");
+  assert.equal(shotBtn.hidden, false, "screenshot button visible in iframe mode with valid loaded port");
+  assert.equal(shotBtn.disabled, true, "screenshot button disabled in iframe mode even with valid loaded port");
+  assert.equal(shotBtn.title, "Screenshots require Live Chrome mode");
+  const apiCountBeforeIframeShot = apiCalls.length;
+  const fetchCountBeforeIframeShot = fetchCalls.length;
   await vm.runInContext("capturePodPreviewScreenshot()", sandbox);
-  const httpShot = apiCalls.find((c) => c.url.endsWith("/preview/screenshot"));
-  assert.ok(httpShot, "iframe mode screenshot calls HTTP endpoint");
-  assert.equal(httpShot.opts.body.width, 390);
-  assert.equal(httpShot.opts.body.height, 844);
-  assert.ok(toasts.some((t) => t.msg.includes("3000-390x844-http.png (390x844)")));
+  assert.equal(apiCalls.length, apiCountBeforeIframeShot, "iframe mode capturePodPreviewScreenshot must make zero api calls");
+  assert.equal(fetchCalls.length, fetchCountBeforeIframeShot, "iframe mode capturePodPreviewScreenshot must make zero fetch calls");
+  assert.equal(vm.runInContext("podPreview.screenshotBusy", sandbox), false, "iframe mode capturePodPreviewScreenshot must not set screenshotBusy");
 
   // Rotate & custom dimension clamping (200..3840).
   vm.runInContext("rotatePodPreviewViewport()", sandbox);
@@ -796,14 +820,27 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
   assert.equal(vm.runInContext("podPreview.width", sandbox), 200);
   assert.equal(vm.runInContext("podPreview.height", sandbox), 3840);
   vm.runInContext('setPodPreviewPreset("mobile")', sandbox);
+  vm.runInContext('setPodPreviewZoom("50%")', sandbox);
 
-  // 4. Switch from iframe -> cdp: blanks iframe, stops keepalive, connects WS, preserves port/path/viewport/zoom.
+  // 4. Switch from iframe -> cdp: blanks iframe, stops keepalive, connects WS, enables screenshot button, preserves port/path/viewport/zoom.
   vm.runInContext('setPodPreviewMode("cdp")', sandbox);
   assert.equal(frame.src, "about:blank", "switching to cdp blanks iframe");
   assert.equal(timers.size, 0, "switching to cdp stops iframe keepalive");
+  assert.equal(shotBtn.hidden, false, "screenshot button visible in CDP mode");
+  assert.equal(shotBtn.disabled, false, "switching to cdp enables screenshot button");
+  assert.equal(shotBtn.title, "Save device-size screenshot to /workspace/screenshots/", "switching to cdp restores screenshot tooltip");
   assert.equal(wsInstances.length, 1);
   const ws = wsInstances[0];
   assert.ok(ws.url.includes("/api/pods/pod-1/preview/cdp?port=3000&path=%2Fapp"));
+
+  // In CDP mode before WS is open, HTTP fallback screenshot still sends exact zoom-independent 390x844 even at 50% zoom!
+  await vm.runInContext("capturePodPreviewScreenshot()", sandbox);
+  const httpShot = apiCalls.find((c) => c.url.endsWith("/preview/screenshot"));
+  assert.ok(httpShot, "CDP mode screenshot before WS open calls HTTP endpoint");
+  assert.equal(httpShot.opts.body.width, 390);
+  assert.equal(httpShot.opts.body.height, 844);
+  assert.ok(toasts.some((t) => t.msg.includes("3000-390x844-http.png (390x844)")));
+
   ws.open();
   assert.equal(ws.sent[0].type, "viewport");
   assert.equal(ws.sent[0].width, 390);

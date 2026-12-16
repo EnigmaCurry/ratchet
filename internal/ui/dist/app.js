@@ -25550,7 +25550,10 @@ function syncPodPreviewToolbar() {
   const shotBtn = host.querySelector('[data-action="pod-preview-screenshot"]');
   if (shotBtn) {
     shotBtn.hidden = !cdpAllowed;
-    shotBtn.disabled = locked || podPreview.screenshotBusy || !hasValidPort;
+    shotBtn.disabled = !isCdp || locked || podPreview.screenshotBusy || !hasValidPort;
+    shotBtn.title = isCdp
+      ? "Save device-size screenshot to /workspace/screenshots/"
+      : "Screenshots require Live Chrome mode";
     shotBtn.classList?.toggle("is-busy", podPreview.screenshotBusy);
     const wantHtml = podPreview.screenshotBusy ? `<span class="spinner"></span>` : "📸";
     if (shotBtn.innerHTML !== wantHtml) shotBtn.innerHTML = wantHtml;
@@ -26895,6 +26898,7 @@ function podPreviewHistoryForward() {
 }
 
 async function capturePodPreviewScreenshot() {
+  if (podPreview.mode !== "cdp") return;
   const podId = podPreview.podId;
   if (!podId || !podPreviewCdpAllowed() || podPreview.screenshotBusy) return;
   const pod = state.pods.find((p) => p.id === podId);
@@ -26943,8 +26947,9 @@ async function capturePodPreviewScreenshot() {
     return;
   }
 
-  // Native <iframe> mode (or CDP WS not yet open): call POST /api/pods/{podId}/preview/screenshot
-  // using exact zoom-independent W×H (locked W×H in Fixed mode, stage W×H in Responsive mode).
+  // CDP mode without an active live WS matching the toolbar's port/path: call
+  // POST /api/pods/{podId}/preview/screenshot using exact zoom-independent W×H
+  // (locked W×H in Fixed mode, stage W×H in Responsive mode).
   const vp = currentPodPreviewLogicalViewport();
   podPreview.screenshotBusy = true;
   syncPodPreviewToolbar();
