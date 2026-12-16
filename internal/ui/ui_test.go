@@ -2426,6 +2426,7 @@ const modalRoot = {
     if (sel === '.tab[data-tab="runtime"]') return runtimeTab;
     if (sel === '.tab[data-tab="access"]') return accessTab;
     if (sel === "[data-pod-form-footer]") return podFooter;
+    if (sel === 'button[type="submit"][form="pod-settings-form"]') return activeExternalSubmitBtn;
     if (sel === "#pod-firewall-mode-select") return modeSel;
     if (sel === "#pod-firewall-dns-wrap") return dnsWrap;
     if (sel === "#pod-firewall-allow-dns") return dnsCb;
@@ -2453,8 +2454,10 @@ const modalEl = {
 };
 
 const submitBtn = { disabled: false, textContent: "Save Changes" };
+let activeExternalSubmitBtn = submitBtn;
 
 const podForm = {
+  id: "pod-settings-form",
   dataset: { podId: "pod-1", form: "pod" },
   _values: {
     display_name: "Studio",
@@ -2467,7 +2470,7 @@ const podForm = {
     return sel === ".modal" ? modalEl : null;
   },
   querySelector(sel) {
-    if (sel === 'button[type="submit"]') return submitBtn;
+    if (sel === 'button[type="submit"]') return null;
     if (sel === '[name="allow_privileged"]') return { checked: false };
     if (sel === '[name="ssh_enabled"]') return { checked: true };
     if (sel === '[name="env"]') return this.fwControlsPresent ? { value: "" } : null;
@@ -2956,12 +2959,14 @@ sandbox.runtimeTab = runtimeTab;
 
   // 11. Non-restore POST /api/pods create branch also guards double-submit and toggles "Creating…" -> "Create Pod":
   const createBtn = { disabled: false, textContent: "Create Pod" };
+  activeExternalSubmitBtn = createBtn;
   sandbox.createPodForm = {
+    id: "pod-settings-form",
     dataset: { podId: "", form: "pod" },
     _values: { display_name: "New Pod", slug: "new-pod", sandbox_image: "ratchet-sandbox:latest", idle_reap_seconds: "120" },
     closest(sel) { return sel === ".modal" ? modalEl : null; },
     querySelector(sel) {
-      if (sel === 'button[type="submit"]') return createBtn;
+      if (sel === 'button[type="submit"]') return null;
       if (sel === '[name="allow_privileged"]') return { checked: false };
       return null;
     },
@@ -3004,5 +3009,1310 @@ sandbox.runtimeTab = runtimeTab;
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Pod Firewall UI VM test failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestPinnedModalFootersLayoutAndModals(t *testing.T) {
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for pinned modal footers UI VM test")
+	}
+
+	h := Handler()
+	getAsset := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	css := getAsset("/styles.css")
+	extractCSSRuleBody := func(selector string) string {
+		t.Helper()
+		idx := strings.Index(css, selector+" {")
+		if idx < 0 {
+			idx = strings.Index(css, selector+"{")
+		}
+		if idx < 0 {
+			t.Fatalf("styles.css missing CSS rule %q", selector)
+		}
+		openBrace := strings.Index(css[idx:], "{")
+		closeBrace := strings.Index(css[idx+openBrace:], "}")
+		if openBrace < 0 || closeBrace < 0 {
+			t.Fatalf("styles.css malformed CSS rule %q", selector)
+		}
+		return css[idx+openBrace+1 : idx+openBrace+closeBrace]
+	}
+
+	modalRule := extractCSSRuleBody("\n.modal")
+	for _, prop := range []string{
+		"display: flex;",
+		"flex-direction: column;",
+		"overflow: hidden;",
+		"max-height: calc(100vh - 80px);",
+		"max-height: calc(100dvh - 80px);",
+	} {
+		if !strings.Contains(modalRule, prop) {
+			t.Fatalf(".modal rule missing %q:\n%s", prop, modalRule)
+		}
+	}
+
+	modalHeadRule := extractCSSRuleBody("\n.modal-head")
+	if !strings.Contains(modalHeadRule, "flex: 0 0 auto;") {
+		t.Fatalf(".modal-head rule missing flex: 0 0 auto;:\n%s", modalHeadRule)
+	}
+
+	modalBodyRule := extractCSSRuleBody("\n.modal-body")
+	for _, prop := range []string{
+		"flex: 1 1 auto;",
+		"min-height: 0;",
+		"overflow-y: auto;",
+		"overscroll-behavior: contain;",
+	} {
+		if !strings.Contains(modalBodyRule, prop) {
+			t.Fatalf(".modal-body rule missing %q:\n%s", prop, modalBodyRule)
+		}
+	}
+
+	modalFootRule := extractCSSRuleBody("\n.modal-foot")
+	for _, prop := range []string{
+		"flex: 0 0 auto;",
+		"padding: 12px 18px;",
+		"border-top: 1px solid var(--border);",
+		"display: flex;",
+		"justify-content: flex-end;",
+		"align-items: center;",
+		"gap: 8px;",
+		"flex-wrap: wrap;",
+		"background: var(--bg-1);",
+	} {
+		if !strings.Contains(modalFootRule, prop) {
+			t.Fatalf(".modal-foot rule missing %q:\n%s", prop, modalFootRule)
+		}
+	}
+
+	modalFootHiddenRule := extractCSSRuleBody("\n.modal-foot[hidden]")
+	if !strings.Contains(modalFootHiddenRule, "display: none;") {
+		t.Fatalf(".modal-foot[hidden] rule missing display: none;:\n%s", modalFootHiddenRule)
+	}
+
+	drawStageRule := extractCSSRuleBody("\n.draw-stage")
+	for _, prop := range []string{
+		"flex: 1 1 auto;",
+		"min-height: 0;",
+		"overflow: auto;",
+		"align-items: flex-start;",
+	} {
+		if !strings.Contains(drawStageRule, prop) {
+			t.Fatalf(".draw-stage rule missing %q:\n%s", prop, drawStageRule)
+		}
+	}
+
+	for _, mobileProp := range []string{
+		".modal-backdrop,\n  .draw-backdrop {\n    padding: 12px;\n  }",
+		"max-height: calc(100vh - 24px);",
+		"max-height: calc(100dvh - 24px);",
+	} {
+		if !strings.Contains(css, mobileProp) {
+			t.Fatalf("styles.css missing mobile responsive modal rule %q", mobileProp)
+		}
+	}
+
+	for _, deadRule := range []string{".pod-form-footer", ".tts-pron-footer"} {
+		if strings.Contains(css, deadRule) {
+			t.Fatalf("styles.css still contains dead rule %q", deadRule)
+		}
+	}
+
+	appJS := getAsset("/app.js")
+	for _, deadToken := range []string{`class="pod-form-footer`, "tts-pron-footer"} {
+		if strings.Contains(appJS, deadToken) {
+			t.Fatalf("app.js still contains dead footer class %q", deadToken)
+		}
+	}
+
+	sliceSection := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("app.js missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("app.js missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+
+	taskModalsJS := sliceSection("function openNewTaskModal(bot)", "async function taskReopenAction(taskId)")
+	speechModalJS := sliceSection("function openSpeechHistoryModal(botId)", "function auditionSpeechFromEl(el)")
+	modalInfraJS := sliceSection("function formatModalFooterAttrs(attrs)", "async function loadPodVMPane(podId, root)")
+	podTopModalJS := sliceSection("function openPodTopModal(podId)", "function wirePodTopControls(podId, root)")
+	botModalJS := sliceSection("function openBotModal(existing, podId, opts = {})", "function openGlobalSkills()")
+	unlockPodJS := sliceSection("function renderUnlockPodBody(pod)", "function resetUnlockedWorkspaceState(podId)")
+	unlockSubmitJS := sliceSection("async function submitUnlockPodRecovery(form)", "async function lockPod(podId)")
+	collectPodJS := sliceSection("function collectPod(form)", "function collectBot(form)")
+	savePodAndBotJS := sliceSection("async function savePod(form)", "async function createWebhook(form)")
+	accountAndAdminJS := sliceSection("async function openAccountImageSettingsModal()", "const QR_GF_EXP =")
+	notificationsJS := sliceSection("async function openNotificationsModal()", "async function sendTestPush(deviceId)")
+	ttsPronJS := sliceSection("const DEFAULT_TTS_PRONUNCIATIONS =", "async function handleFormSubmit(form)")
+	logsModalJS := sliceSection("async function openLogsModal()", "async function clearLogs()")
+	destroyTmuxJS := sliceSection("function openDestroyPodTerminalModal(pod)", "async function stopPodTerminal(pod)")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+// Lightweight HTML tree + selector DOM so real template strings from app.js
+// parse into actual parent/child elements (.modal > .modal-head, .modal-body, .modal-foot).
+const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+
+function decodeEntities(s) {
+  return String(s ?? "")
+    .replace(/&#10;/g, "\n")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function toCamelDataKey(attrName) {
+  return attrName
+    .slice(5)
+    .replace(/-([a-z0-9])/g, (_, ch) => ch.toUpperCase());
+}
+
+function toKebabDataAttr(prop) {
+  return "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+}
+
+class MiniElement {
+  constructor(tagName = "DIV") {
+    this.tagName = String(tagName || "DIV").toUpperCase();
+    this.parentNode = null;
+    this.childNodes = [];
+    this._attrs = new Map();
+    this._listeners = new Map();
+    this.style = {};
+    this._value = undefined;
+    this._checked = undefined;
+    this.disabled = false;
+    this.readOnly = false;
+    const self = this;
+    this.dataset = new Proxy({}, {
+      get(_, prop) {
+        if (typeof prop !== "string") return undefined;
+        const k = toKebabDataAttr(prop);
+        return self._attrs.has(k) ? self._attrs.get(k) : undefined;
+      },
+      set(_, prop, val) {
+        const k = toKebabDataAttr(prop);
+        self._attrs.set(k, String(val));
+        return true;
+      },
+      deleteProperty(_, prop) {
+        const k = toKebabDataAttr(prop);
+        self._attrs.delete(k);
+        return true;
+      },
+    });
+    this.classList = {
+      _set() {
+        return new Set(String(self._attrs.get("class") || "").split(/\s+/).filter(Boolean));
+      },
+      contains(cls) {
+        return this._set().has(cls);
+      },
+      add(...classes) {
+        const s = this._set();
+        for (const c of classes) if (c) s.add(c);
+        self._attrs.set("class", [...s].join(" "));
+      },
+      remove(...classes) {
+        const s = this._set();
+        for (const c of classes) s.delete(c);
+        self._attrs.set("class", [...s].join(" "));
+      },
+      toggle(cls, force) {
+        const s = this._set();
+        const on = force !== undefined ? Boolean(force) : !s.has(cls);
+        if (on) s.add(cls);
+        else s.delete(cls);
+        self._attrs.set("class", [...s].join(" "));
+        return on;
+      },
+    };
+  }
+
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === docRoot) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  get parentElement() { return this.parentNode; }
+  get children() { return this.childNodes.filter((c) => c instanceof MiniElement); }
+  get childElementCount() { return this.children.length; }
+  get firstElementChild() { return this.children[0] || null; }
+
+  get id() { return this._attrs.get("id") || ""; }
+  set id(v) { if (v) this._attrs.set("id", String(v)); else this._attrs.delete("id"); }
+
+  get name() { return this._attrs.get("name") || ""; }
+  set name(v) { if (v) this._attrs.set("name", String(v)); else this._attrs.delete("name"); }
+
+  get type() {
+    if (this._attrs.has("type")) return this._attrs.get("type");
+    if (this.tagName === "BUTTON") return "submit";
+    return "";
+  }
+  set type(v) { this._attrs.set("type", String(v)); }
+
+  get className() { return this._attrs.get("class") || ""; }
+  set className(v) { this._attrs.set("class", String(v ?? "")); }
+
+  get hidden() { return this._attrs.has("hidden"); }
+  set hidden(v) { if (v) this._attrs.set("hidden", ""); else this._attrs.delete("hidden"); }
+
+  get placeholder() { return this._attrs.get("placeholder") || ""; }
+  set placeholder(v) { this._attrs.set("placeholder", String(v ?? "")); }
+
+  get value() {
+    if (this._value !== undefined) return this._value;
+    if (this.tagName === "TEXTAREA") return this.textContent;
+    if (this.tagName === "SELECT") {
+      const opts = this.querySelectorAll("option");
+      const sel = opts.find((o) => o._attrs.has("selected")) || opts[0];
+      return sel ? sel.value : "";
+    }
+    return this._attrs.get("value") || "";
+  }
+  set value(v) { this._value = String(v ?? ""); }
+
+  get checked() {
+    if (this._checked !== undefined) return this._checked;
+    return this._attrs.has("checked");
+  }
+  set checked(v) { this._checked = Boolean(v); }
+
+  get textContent() {
+    let out = "";
+    for (const c of this.childNodes) {
+      out += typeof c === "string" ? c : c.textContent;
+    }
+    return out;
+  }
+  set textContent(v) {
+    this.childNodes = v === "" || v === null || v === undefined ? [] : [String(v)];
+  }
+
+  get innerHTML() {
+    return this._rawHTML || this.textContent;
+  }
+  set innerHTML(html) {
+    this._rawHTML = String(html ?? "");
+    for (const old of this.childNodes) {
+      if (old instanceof MiniElement) old.parentNode = null;
+    }
+    this.childNodes = [];
+    for (const child of parseHTMLFragment(this._rawHTML)) {
+      this.appendChild(child);
+    }
+  }
+
+  setAttribute(k, v) {
+    const key = String(k).toLowerCase();
+    this._attrs.set(key, String(v ?? ""));
+    if (key === "disabled") this.disabled = true;
+  }
+  getAttribute(k) {
+    const key = String(k).toLowerCase();
+    return this._attrs.has(key) ? this._attrs.get(key) : null;
+  }
+  hasAttribute(k) {
+    return this._attrs.has(String(k).toLowerCase());
+  }
+  removeAttribute(k) {
+    const key = String(k).toLowerCase();
+    this._attrs.delete(key);
+    if (key === "disabled") this.disabled = false;
+  }
+
+  appendChild(node) {
+    if (node instanceof MiniElement) {
+      if (node.parentNode) node.remove();
+      node.parentNode = this;
+    }
+    this.childNodes.push(node);
+    return node;
+  }
+  removeChild(node) {
+    const idx = this.childNodes.indexOf(node);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      if (node instanceof MiniElement) node.parentNode = null;
+    }
+    return node;
+  }
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+
+  focus() {}
+  select() {}
+
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    this._listeners.get(type).push(fn);
+  }
+  dispatchEvent(ev) {
+    const list = this._listeners.get(ev.type) || [];
+    for (const fn of list) fn(ev);
+  }
+
+  matches(selector) {
+    return selector.split(",").some((part) => matchesCompound(this, part.trim()));
+  }
+  closest(selector) {
+    let cur = this;
+    while (cur && cur instanceof MiniElement) {
+      if (cur.matches(selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+  querySelectorAll(selector) {
+    const groups = selector.split(",").map((s) => s.trim()).filter(Boolean);
+    const out = [];
+    const visit = (el) => {
+      for (const ch of el.children) {
+        if (groups.some((g) => matchesDescendantSelector(ch, g, this))) {
+          out.push(ch);
+        }
+        visit(ch);
+      }
+    };
+    visit(this);
+    return out;
+  }
+}
+
+function matchesSimple(el, simple) {
+  if (!simple) return true;
+  let rem = simple;
+  const tagMatch = /^[a-zA-Z0-9-]+/.exec(rem);
+  if (tagMatch) {
+    if (el.tagName !== tagMatch[0].toUpperCase()) return false;
+    rem = rem.slice(tagMatch[0].length);
+  }
+  while (rem.length > 0) {
+    if (rem[0] === "#") {
+      const m = /^#([a-zA-Z0-9_-]+)/.exec(rem);
+      if (!m || el.id !== m[1]) return false;
+      rem = rem.slice(m[0].length);
+    } else if (rem[0] === ".") {
+      const m = /^\.([a-zA-Z0-9_-]+)/.exec(rem);
+      if (!m || !el.classList.contains(m[1])) return false;
+      rem = rem.slice(m[0].length);
+    } else if (rem[0] === "[") {
+      const m = /^\[([a-zA-Z0-9_:-]+)(?:="((?:\\.|[^"\\])*)")?\]/.exec(rem);
+      if (!m) return false;
+      const attrName = m[1].toLowerCase();
+      if (m[2] === undefined) {
+        if (!el.hasAttribute(attrName)) return false;
+      } else {
+        const want = m[2].replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+        if (el.getAttribute(attrName) !== want) return false;
+      }
+      rem = rem.slice(m[0].length);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function splitDescendantParts(sel) {
+  const parts = [];
+  let cur = "";
+  let inBracket = false;
+  let inQuote = false;
+  for (let i = 0; i < sel.length; i++) {
+    const ch = sel[i];
+    if (ch === '"' && sel[i - 1] !== "\\") inQuote = !inQuote;
+    else if (!inQuote && ch === "[") inBracket = true;
+    else if (!inQuote && ch === "]") inBracket = false;
+    if (!inQuote && !inBracket && /\s/.test(ch)) {
+      if (cur) {
+        parts.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) parts.push(cur);
+  return parts;
+}
+
+function matchesCompound(el, sel) {
+  return matchesDescendantSelector(el, sel, null);
+}
+
+function matchesDescendantSelector(el, sel, stopAt) {
+  const parts = splitDescendantParts(sel);
+  if (parts.length === 0) return false;
+  if (!matchesSimple(el, parts[parts.length - 1])) return false;
+  let cur = el.parentNode;
+  for (let i = parts.length - 2; i >= 0; i--) {
+    let found = false;
+    while (cur && cur instanceof MiniElement) {
+      if (matchesSimple(cur, parts[i])) {
+        found = true;
+        const matchedNode = cur;
+        cur = cur.parentNode;
+        if (stopAt && matchedNode === stopAt && i > 0) return false;
+        break;
+      }
+      if (stopAt && cur === stopAt) break;
+      cur = cur.parentNode;
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
+function parseAttributes(attrStr, el) {
+  const re = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+)))?/g;
+  let m;
+  while ((m = re.exec(attrStr)) !== null) {
+    const name = m[1].toLowerCase();
+    const rawVal = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : "";
+    el.setAttribute(name, decodeEntities(rawVal));
+  }
+}
+
+function parseHTMLFragment(html) {
+  const root = new MiniElement("FRAGMENT");
+  const stack = [root];
+  const tagRe = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)((?:"[^"]*"|'[^']*'|[^'">])*)>/g;
+  let lastIdx = 0;
+  let m;
+  while ((m = tagRe.exec(html)) !== null) {
+    if (m.index > lastIdx) {
+      const txt = decodeEntities(html.slice(lastIdx, m.index));
+      if (txt) stack[stack.length - 1].appendChild(txt);
+    }
+    lastIdx = tagRe.lastIndex;
+    if (m[0].startsWith("<!--")) continue;
+    if (m[1]) {
+      const closeTag = m[1].toUpperCase();
+      for (let i = stack.length - 1; i >= 1; i--) {
+        if (stack[i].tagName === closeTag) {
+          stack.length = i;
+          break;
+        }
+      }
+    } else if (m[2]) {
+      const tag = m[2].toUpperCase();
+      const attrPart = m[3] || "";
+      const selfClosing = /\/\s*$/.test(attrPart) || VOID_TAGS.has(tag.toLowerCase());
+      const cleanAttrs = attrPart.replace(/\/\s*$/, "");
+      const el = new MiniElement(tag);
+      parseAttributes(cleanAttrs, el);
+      stack[stack.length - 1].appendChild(el);
+      if (!selfClosing) {
+        stack.push(el);
+      }
+    }
+  }
+  if (lastIdx < html.length) {
+    const tail = decodeEntities(html.slice(lastIdx));
+    if (tail) stack[stack.length - 1].appendChild(tail);
+  }
+  return root.childNodes.slice();
+}
+
+const docRoot = new MiniElement("BODY");
+const modalRoot = new MiniElement("DIV");
+modalRoot.id = "modal-root";
+docRoot.appendChild(modalRoot);
+
+const documentStub = {
+  body: docRoot,
+  documentElement: docRoot,
+  createElement(tag) { return new MiniElement(tag); },
+  querySelector(sel) { return docRoot.querySelector(sel); },
+  querySelectorAll(sel) { return docRoot.querySelectorAll(sel); },
+};
+
+class MiniFormData {
+  constructor(form) {
+    this._entries = [];
+    if (!form || typeof form.querySelectorAll !== "function") return;
+    for (const el of form.querySelectorAll("input, textarea, select")) {
+      if (!el.name || el.disabled) continue;
+      const t = (el.type || "").toLowerCase();
+      if (t === "checkbox" || t === "radio") {
+        if (el.checked) this._entries.push([el.name, el.getAttribute("value") || "on"]);
+      } else {
+        this._entries.push([el.name, String(el.value ?? "")]);
+      }
+    }
+  }
+  get(k) {
+    const hit = this._entries.find(([name]) => name === k);
+    return hit ? hit[1] : null;
+  }
+  getAll(k) {
+    return this._entries.filter(([name]) => name === k).map(([, v]) => v);
+  }
+}
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function kvToObj(s) {
+  const out = {};
+  for (const line of String(s || "").split(/\r?\n/)) {
+    const eq = line.indexOf("=");
+    if (eq > 0) out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+  }
+  return out;
+}
+function objToKV(obj) {
+  return Object.entries(obj || {}).map(([k, v]) => k + "=" + v).join("\n");
+}
+
+const pod1 = {
+  id: "pod-1",
+  slug: "studio",
+  display_name: "Studio",
+  owner_user_id: "u-alice",
+  member_role: "owner",
+  encrypted: false,
+  locked: false,
+  idle_reap_seconds: 120,
+  disabled_skills: [],
+  bots: [
+    { id: "bot-1", pod_id: "pod-1", name: "coder", display_name: "Coder", model: "qwen", archived: false },
+    { id: "bot-2", pod_id: "pod-1", name: "old", display_name: "Old Bot", model: "qwen", archived: true },
+    { id: "task-1", pod_id: "pod-1", kind: "task", parent_bot_id: "bot-1", name: "task-1", task_title: "Fix modal footer" },
+  ],
+  vm_status: { state: "active", image: "ratchet-sandbox:latest" },
+};
+
+let apiCalls = [];
+let toasts = [];
+let apiImpl = async () => ({});
+
+const sandbox = {
+  document: documentStub,
+  window: { location: { hostname: "localhost", origin: "http://localhost" }, avatarTV: {} },
+  Event: class { constructor(type) { this.type = type; } },
+  URLSearchParams,
+  FormData: MiniFormData,
+  Uint8Array,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  requestAnimationFrame: () => 1,
+  POD_LOCKED_EMOJI: "🔒",
+  POD_UNLOCKED_EMOJI: "🔓",
+  GOLDENEYE_CONFIG_KEYS: [],
+  RATCHET_CONFIG_KEYS: [],
+  GOLDENEYE_PRESETS: { agent: { id: "agent", label: "Agent", shape: "classic", eyeColor: "#4f9cf9" } },
+  GOLDENEYE_SHAPES: ["classic"],
+  GOLDENEYE_TORSO_PRESETS: { suit: { id: "suit", label: "Suit" } },
+  RATCHET_THEMES: [{ id: "amber", label: "Amber", primaryHex: "#ffb000", secondaryHex: "#cc8800", accentHex: "#ffd060", highlightHex: "#ffffff" }],
+  RATCHET_HEAD_SHAPES: [{ id: "crt", label: "CRT" }],
+  RATCHET_TORSO_SHAPES: [{ id: "box", label: "Box" }],
+  RATCHET_CHEST_STYLES: [{ id: "icon", label: "Icon" }],
+  RATCHET_CHEST_ICONS: [{ id: "bolt", label: "Bolt" }],
+  PHOSPHOR_THEME_KEYS: {},
+  AVATAR_HEADS: [{ id: "ratchet", label: "Ratchet" }],
+  podTop: { podId: null, timer: null, paused: false, inflight: false, filter: "", sort: "cpu", showInit: false, vm: null },
+  notifPairState: { code: "", pairUri: "", expiresAt: 0, label: "", timer: 0 },
+  state: {
+    me: { user: "u-alice", username: "alice", role: "admin", webauthn_count: 1, has_unlock_factors: true },
+    pods: [pod1],
+    logs: [],
+    unreadErrors: 0,
+    closedPods: new Set(),
+    speechHistoryModalBotId: "",
+    previewAvatarHead: "",
+    previewAvatarConfig: "",
+    selectedBotId: "bot-1",
+  },
+  $: (sel, root = documentStub) => (root && typeof root.querySelector === "function" ? root.querySelector(sel) : null),
+  $$: (sel, root = documentStub) => (root && typeof root.querySelectorAll === "function" ? root.querySelectorAll(sel) : []),
+  esc,
+  escAttr: esc,
+  num: (v, def) => (v !== undefined && v !== null && v !== "" ? v : def),
+  kvToObj,
+  objToKV,
+  fmtDate: (d) => String(d || ""),
+  fmtBytes: (n) => String(n || 0) + " B",
+  fmtRelativeUntil: () => "in 12h",
+  shortModel: (m) => String(m || ""),
+  isAdmin: () => sandbox.state.me.role === "admin",
+  isNarrowWorkspace: () => false,
+  pushMobileBackLayer: () => {},
+  popMobileBackLayer: () => {},
+  stopPodTopPolling: () => {},
+  stopPairCountdown: () => {},
+  startPairCountdown: () => {},
+  stopSSHPairCountdown: () => {},
+  syncAvatarTVMeta: () => {},
+  isPodLocked: (p) => Boolean(p && p.encrypted && p.locked),
+  isPodOwner: () => true,
+  isTaskBot: (b) => Boolean(b && b.kind === "task"),
+  botLabel: (b) => (b && (b.task_title || b.display_name || b.name)) || "",
+  findBot: (id) => {
+    for (const p of sandbox.state.pods) {
+      for (const b of p.bots || []) if (b.id === id) return b;
+    }
+    return null;
+  },
+  findPodForBot: (id) => sandbox.state.pods.find((p) => (p.bots || []).some((b) => b.id === id)) || null,
+  findParentBot: (taskId) => {
+    const t = sandbox.findBot(taskId);
+    return t && t.parent_bot_id ? sandbox.findBot(t.parent_bot_id) : null;
+  },
+  selectedBot: () => sandbox.findBot(sandbox.state.selectedBotId),
+  activePodBots: (p) => (p.bots || []).filter((b) => !b.archived && b.kind !== "task"),
+  archivedPodBots: (p) => (p.bots || []).filter((b) => b.archived && b.kind !== "task"),
+  openTasksOf: () => [],
+  closedTasksOf: () => [],
+  botStateOf: () => ({ state: "sleeping" }),
+  isBotActive: () => false,
+  normalizeAvatarHead: (h) => h || "ratchet",
+  parseBotGoldeneyeConfig: () => ({ preset: "agent", shape: "classic", eyeColor: "#4f9cf9", texture: "", torsoPreset: "auto", torsoStyle: "auto", torsoTexture: "", retro: {} }),
+  parseBotRatchetConfig: () => ({ ratchetTheme: "amber", ratchetColors: {}, headShape: "crt", torsoShape: "box", chestStyle: "icon", chestIcon: "bolt", chestSvg: "" }),
+  resolveRatchetPalette: (r) => ({ primaryHex: "#ffb000", secondaryHex: "#cc8800", accentHex: "#ffd060", highlightHex: "#ffffff", ...r }),
+  phosphorThemeOptions: () => "",
+  renderVoiceOptions: () => '<option value="default">Default</option>',
+  renderVoiceStyleOptions: () => '<option value="">None</option>',
+  ttsServerEnabled: () => true,
+  wireBotVoiceStyle: () => () => {},
+  fetchTtsVoices: async () => [],
+  renderSkillChecks: () => "",
+  renderPodExtraPackagesSection: () => '<div data-mock-packages="1"></div>',
+  renderPodFirewallSection: () => '<div data-mock-firewall="1"></div>',
+  wirePodExtraPackagesControls: () => {},
+  wirePodFirewallControls: () => {},
+  loadPodVMPane: async () => {},
+  loadPodBinariesPane: async () => {},
+  loadPodWebhooksPane: async () => {},
+  loadPodSkillsPane: async () => {},
+  paintPodBotsThumbnails: () => {},
+  refreshOpenPodBotsPane: () => {},
+  podTopTableHead: () => "<thead></thead>",
+  renderPodTopUI: () => {},
+  fetchPodTop: async () => {},
+  wirePodTopControls: () => {},
+  getSpeechBucket: () => ({ items: [], hasMore: false, loading: false, loadingOlder: false }),
+  loadSpeechHistory: async () => {},
+  renderSpeechLogListHTML: () => "",
+  updateSpeechLogToolbar: () => {},
+  markAllErrorLogsRead: () => {},
+  refreshLogs: async () => {},
+  renderLogItems: () => "<div>no logs</div>",
+  renderHeader: () => {},
+  renderSidebar: () => {},
+  syncWorkspacePane: () => {},
+  updateMe: () => {},
+  refreshPods: async () => {},
+  persistClosedPods: () => {},
+  selectBot: () => {},
+  applyUnlockedPodState: () => {},
+  getTerminalCtrl: () => null,
+  has7zMagic: () => true,
+  uploadWorkspaceArchive7z: async () => {},
+  createTaskForBot: async (botId, payload) => {
+    return apiImpl("/api/tasks/create", { method: "POST", body: { botId, ...payload } });
+  },
+  renameTaskById: async (taskId, title) => {
+    return apiImpl("/api/tasks/rename", { method: "PUT", body: { taskId, title } });
+  },
+  closeTaskById: async (taskId, payload) => {
+    return apiImpl("/api/tasks/close", { method: "POST", body: { taskId, ...payload } });
+  },
+  collectBot: (form) => {
+    const fd = new MiniFormData(form);
+    return {
+      name: String(fd.get("name") || "").trim(),
+      display_name: String(fd.get("display_name") || "").trim(),
+    };
+  },
+  toast: (msg, kind) => { toasts.push({ msg, kind }); },
+  api: async (url, opts) => {
+    apiCalls.push({ url, opts });
+    return apiImpl(url, opts);
+  },
+};
+
+vm.createContext(sandbox);
+for (const envKey of [
+  "MODAL_INFRA",
+  "TASK_MODALS",
+  "SPEECH_MODAL",
+  "POD_TOP_MODAL",
+  "BOT_MODAL",
+  "UNLOCK_POD",
+  "UNLOCK_SUBMIT",
+  "COLLECT_POD",
+  "SAVE_POD_AND_BOT",
+  "ACCOUNT_AND_ADMIN",
+  "NOTIFICATIONS",
+  "TTS_PRON",
+  "LOGS_MODAL",
+  "DESTROY_TMUX",
+]) {
+  vm.runInContext(process.env[envKey], sandbox);
+}
+
+function assertPinnedFooterOutsideBody(label, expectedFormId) {
+  const modal = modalRoot.querySelector(".modal");
+  assert.ok(modal, label + ": .modal must exist");
+  const head = modal.querySelector(".modal-head");
+  const body = modal.querySelector(".modal-body");
+  const foot = modal.querySelector(".modal-foot");
+  assert.ok(head && body && foot, label + ": .modal-head, .modal-body, and .modal-foot must all exist");
+  assert.equal(foot.parentElement, modal, label + ": .modal-foot must be a direct child of .modal");
+  assert.equal(foot.closest(".modal-body"), null, label + ": .modal-foot must NOT be inside .modal-body");
+  assert.equal(body.querySelector(".modal-foot"), null, label + ": .modal-body must contain zero .modal-foot");
+  const kids = modal.children;
+  assert.equal(kids.length, 3, label + ": .modal must have exactly 3 direct children (head, body, foot)");
+  assert.equal(kids[0], head);
+  assert.equal(kids[1], body);
+  assert.equal(kids[2], foot);
+  if (expectedFormId) {
+    const form = body.querySelector("form#" + expectedFormId);
+    assert.ok(form, label + ": .modal-body must contain form#" + expectedFormId);
+    assert.equal(form.querySelector('button[type="submit"]'), null, label + ": submit button must NOT remain inside form");
+    const submitBtn = foot.querySelector('button[type="submit"][form="' + expectedFormId + '"]');
+    assert.ok(submitBtn, label + ': .modal-foot must contain button[type="submit"][form="' + expectedFormId + '"]');
+    assert.equal(vm.runInContext("findFormSubmitButton", sandbox)(form), submitBtn, label + ": findFormSubmitButton(form) must locate external submit button");
+    return { modal, body, foot, form, submitBtn };
+  }
+  return { modal, body, foot };
+}
+
+function assertNoModalFooter(label) {
+  const modal = modalRoot.querySelector(".modal");
+  assert.ok(modal, label + ": .modal must exist");
+  assert.equal(modal.querySelector(".modal-foot"), null, label + ": must not render an empty .modal-foot");
+  assert.equal(modal.children.length, 2, label + ": .modal must have only .modal-head and .modal-body");
+}
+
+(async () => {
+  // 1. openModal & setModalFooter infrastructure:
+  vm.runInContext('openModal("Plain Info", "<p>Read-only body</p>")', sandbox);
+  assertNoModalFooter("openModal without footerHTML");
+
+  const bodyOnly = modalRoot.querySelector(".modal-body");
+  sandbox.tmpBody = bodyOnly;
+  vm.runInContext('setModalFooter(tmpBody, "<button type=\\"button\\" class=\\"btn\\">Done</button>", { className: "modal-foot-split", attrs: { "data-test-foot": "1" } })', sandbox);
+  const attached = assertPinnedFooterOutsideBody("setModalFooter attach");
+  assert.equal(attached.foot.classList.contains("modal-foot-split"), true);
+  assert.equal(attached.foot.getAttribute("data-test-foot"), "1");
+
+  // Updating via setModalFooter mutates existing .modal-foot in place (never duplicates):
+  vm.runInContext('setModalFooter(tmpBody, "<button type=\\"button\\" class=\\"btn primary\\">Updated</button>")', sandbox);
+  assert.equal(modalRoot.querySelectorAll(".modal-foot").length, 1);
+  assert.ok(modalRoot.querySelector(".modal-foot").textContent.includes("Updated"));
+
+  // Clearing via setModalFooter(el, "") removes .modal-foot completely:
+  vm.runInContext('setModalFooter(tmpBody, "")', sandbox);
+  assertNoModalFooter("setModalFooter clear");
+
+  // Non-footer modals render zero .modal-foot:
+  vm.runInContext('openPodTopModal("pod-1")', sandbox);
+  assertNoModalFooter("openPodTopModal");
+  vm.runInContext('openSpeechHistoryModal("bot-1")', sandbox);
+  assertNoModalFooter("openSpeechHistoryModal");
+  await vm.runInContext("openLogsModal()", sandbox);
+  assertNoModalFooter("openLogsModal");
+
+  // 2. openPodModal (Edit Pod & New Pod), switchTab footer visibility, updateRestoreSubmitLabel, and savePod:
+  vm.runInContext("openPodModal(state.pods[0])", sandbox);
+  const editPod = assertPinnedFooterOutsideBody("openPodModal (edit)", "pod-settings-form");
+  assert.equal(editPod.foot.hasAttribute("data-pod-form-footer"), true);
+  assert.equal(editPod.foot.hidden, false);
+  assert.equal(editPod.submitBtn.textContent, "Save Changes");
+
+  // Switching to non-form tabs hides .modal-foot[data-pod-form-footer]; switching back shows it:
+  for (const hiddenTab of ["bots", "vm", "binaries", "webhooks", "skills", "danger"]) {
+    const tabBtn = editPod.modal.querySelector('.tab[data-tab="' + hiddenTab + '"]');
+    assert.ok(tabBtn, "missing pod tab " + hiddenTab);
+    sandbox.curTabBtn = tabBtn;
+    vm.runInContext("switchTab(curTabBtn)", sandbox);
+    assert.equal(editPod.foot.hidden, true, "Pod .modal-foot must be hidden on tab " + hiddenTab);
+  }
+  for (const formTab of ["general", "runtime", "access"]) {
+    const tabBtn = editPod.modal.querySelector('.tab[data-tab="' + formTab + '"]');
+    sandbox.curTabBtn = tabBtn;
+    vm.runInContext("switchTab(curTabBtn)", sandbox);
+    assert.equal(editPod.foot.hidden, false, "Pod .modal-foot must be visible on tab " + formTab);
+  }
+
+  // Opening Pod Settings directly on initialTab: "bots" mounts .modal-foot hidden immediately:
+  vm.runInContext('openPodModal(state.pods[0], { initialTab: "bots" })', sandbox);
+  assert.equal(modalRoot.querySelector(".modal-foot[data-pod-form-footer]").hidden, true);
+
+  // savePod on Edit Pod disables external submit button with "Saving…" and restores on error/completion:
+  vm.runInContext("openPodModal(state.pods[0])", sandbox);
+  const editPod2 = assertPinnedFooterOutsideBody("openPodModal (savePod edit)", "pod-settings-form");
+  let rejectSavePod;
+  apiImpl = () => new Promise((_, rej) => { rejectSavePod = rej; });
+  sandbox.activeForm = editPod2.form;
+  const savePodP = vm.runInContext("savePod(activeForm)", sandbox);
+  assert.equal(editPod2.submitBtn.disabled, true);
+  assert.equal(editPod2.submitBtn.textContent, "Saving…");
+  rejectSavePod(new Error("boom"));
+  await savePodP;
+  assert.equal(editPod2.submitBtn.disabled, false);
+  assert.equal(editPod2.submitBtn.textContent, "Save Changes");
+
+  // openPodModal (New Pod): updateRestoreSubmitLabel & savePod ("Creating…" and restore-file branch):
+  vm.runInContext("openPodModal(null)", sandbox);
+  const newPod = assertPinnedFooterOutsideBody("openPodModal (new)", "pod-settings-form");
+  assert.equal(newPod.submitBtn.textContent, "Create Pod");
+
+  vm.runInContext('newPodRestore.file = { name: "backup.7z", size: 128 }; newPodRestore.kind = "7z"; updateRestoreSubmitLabel();', sandbox);
+  assert.equal(newPod.submitBtn.textContent, "Create & Restore Pod");
+  vm.runInContext('newPodRestore.kind = "fido"; newPodRestore.useRecovery = false; updateRestoreSubmitLabel();', sandbox);
+  assert.equal(newPod.submitBtn.textContent, "🔑 Touch Key, Create & Restore");
+  vm.runInContext('newPodRestore.useRecovery = true; updateRestoreSubmitLabel();', sandbox);
+  assert.equal(newPod.submitBtn.textContent, "Create & Restore Pod");
+
+  // Exercise newPodRestore.file submit button disabling & restoration in savePod:
+  vm.runInContext('newPodRestore.kind = "7z"; newPodRestore.useRecovery = false; updateRestoreSubmitLabel();', sandbox);
+  let rejectRestoreCreate;
+  apiImpl = () => new Promise((_, rej) => { rejectRestoreCreate = rej; });
+  sandbox.activeForm = newPod.form;
+  const restoreSaveP = vm.runInContext("savePod(activeForm)", sandbox);
+  assert.equal(newPod.submitBtn.disabled, true, "restore-branch savePod must disable external submit button");
+  rejectRestoreCreate(new Error("restore failed"));
+  await restoreSaveP;
+  assert.equal(newPod.submitBtn.disabled, false, "restore-branch savePod must re-enable external submit button");
+  assert.equal(newPod.submitBtn.textContent, "Create & Restore Pod");
+
+  // Clear restore file and test standard New Pod "Creating…" busy state:
+  vm.runInContext('newPodRestore.file = null; newPodRestore.kind = ""; updateRestoreSubmitLabel();', sandbox);
+  assert.equal(newPod.submitBtn.textContent, "Create Pod");
+  let resolveNewPod;
+  apiImpl = () => new Promise((res) => { resolveNewPod = res; });
+  const createPodP = vm.runInContext("savePod(activeForm)", sandbox);
+  assert.equal(newPod.submitBtn.disabled, true);
+  assert.equal(newPod.submitBtn.textContent, "Creating…");
+  resolveNewPod({ id: "pod-2" });
+  await createPodP;
+  assert.equal(modalRoot.childElementCount, 0, "closeModal empties #modal-root after create");
+
+  // 3. openBotModal (New Bot & Edit Bot):
+  apiImpl = async () => ({ skills: [] });
+  vm.runInContext('openBotModal(null, "pod-1")', sandbox);
+  const newBot = assertPinnedFooterOutsideBody("openBotModal (new)", "bot-settings-form");
+  assert.equal(newBot.submitBtn.textContent, "Create Bot");
+  newBot.form.querySelector("#bot-name-input").value = "helper";
+  let rejectBotCreate;
+  apiImpl = () => new Promise((_, rej) => { rejectBotCreate = rej; });
+  sandbox.activeForm = newBot.form;
+  const saveBotP = vm.runInContext("saveBot(activeForm)", sandbox);
+  assert.equal(newBot.submitBtn.disabled, true);
+  rejectBotCreate(new Error("bot error"));
+  await saveBotP;
+  assert.equal(newBot.submitBtn.disabled, false);
+
+  apiImpl = async () => ({ skills: [] });
+  vm.runInContext('openBotModal(state.pods[0].bots[0], "pod-1", { fromPodBots: true })', sandbox);
+  const editBot = assertPinnedFooterOutsideBody("openBotModal (edit)", null);
+  assert.ok(editBot.foot.querySelector("#bot-modal-compact-btn"), "#bot-modal-compact-btn must be in .modal-foot");
+  assert.ok(editBot.foot.querySelector("#bot-autosave-status"), "#bot-autosave-status must be in .modal-foot");
+  assert.ok(editBot.foot.querySelector('[data-action="back-to-pod-bots"]'), "← Pod Bots button must be in .modal-foot");
+  assert.ok(editBot.foot.querySelector('[data-action="archive-bot-from-modal"]'), "Archive Bot button must be in .modal-foot");
+  assert.equal(editBot.body.querySelector("#bot-modal-compact-btn"), null);
+  assert.equal(editBot.body.querySelector("#bot-autosave-status"), null);
+
+  vm.runInContext('openBotModal(state.pods[0].bots[1], "pod-1")', sandbox);
+  const archivedBot = assertPinnedFooterOutsideBody("openBotModal (archived)", null);
+  assert.ok(archivedBot.foot.querySelector('[data-action="unarchive-bot-from-modal"]'), "Restore Bot button must be in .modal-foot");
+
+  // 4. Task modals (openNewTaskModal, openRenameTaskModal, openCloseTaskModal):
+  vm.runInContext("openNewTaskModal(state.pods[0].bots[0])", sandbox);
+  const taskCreate = assertPinnedFooterOutsideBody("openNewTaskModal", "task-create-form");
+  taskCreate.form.querySelector('textarea[name="description"]').value = "Audit footers";
+  let rejectTaskCreate;
+  apiImpl = () => new Promise((_, rej) => { rejectTaskCreate = rej; });
+  sandbox.activeForm = taskCreate.form;
+  const saveNewTaskP = vm.runInContext("saveNewTask(activeForm)", sandbox);
+  assert.equal(taskCreate.submitBtn.disabled, true);
+  rejectTaskCreate(new Error("fail"));
+  await saveNewTaskP;
+  assert.equal(taskCreate.submitBtn.disabled, false);
+
+  vm.runInContext("openRenameTaskModal(state.pods[0].bots[2])", sandbox);
+  const taskRename = assertPinnedFooterOutsideBody("openRenameTaskModal", "task-rename-form");
+  let rejectTaskRename;
+  apiImpl = () => new Promise((_, rej) => { rejectTaskRename = rej; });
+  sandbox.activeForm = taskRename.form;
+  const saveRenameP = vm.runInContext("saveRenameTask(activeForm)", sandbox);
+  assert.equal(taskRename.submitBtn.disabled, true);
+  rejectTaskRename(new Error("fail"));
+  await saveRenameP;
+  assert.equal(taskRename.submitBtn.disabled, false);
+
+  vm.runInContext("openCloseTaskModal(state.pods[0].bots[2])", sandbox);
+  const taskClose = assertPinnedFooterOutsideBody("openCloseTaskModal", "task-close-form");
+  assert.equal(taskClose.submitBtn.textContent, "Close Task");
+  const notifyCb = taskClose.form.querySelector('input[name="notify_parent"]');
+  notifyCb.checked = true;
+  notifyCb.dispatchEvent({ type: "change" });
+  assert.equal(taskClose.submitBtn.textContent, "Close & Notify Parent");
+  let rejectTaskClose;
+  apiImpl = () => new Promise((_, rej) => { rejectTaskClose = rej; });
+  sandbox.activeForm = taskClose.form;
+  const saveCloseP = vm.runInContext("saveCloseTask(activeForm)", sandbox);
+  assert.equal(taskClose.submitBtn.disabled, true);
+  rejectTaskClose(new Error("fail"));
+  await saveCloseP;
+  assert.equal(taskClose.submitBtn.disabled, false);
+
+  // 5. Async & remaining migrated modals:
+  // 5a. Account · Image Generation:
+  apiImpl = async (url) =>
+    url === "/api/account/image-settings/models"
+      ? { models: ["gpt-image-1", "dall-e-3"], recommended: "gpt-image-1" }
+      : { user: "alice", has_api_key: true, api_key_hint: "sk-…1234", image_model: "gpt-image-1" };
+  await vm.runInContext("openAccountImageSettingsModal()", sandbox);
+  await new Promise((r) => setImmediate(r));
+  const imgModal = assertPinnedFooterOutsideBody("openAccountImageSettingsModal", "account-image-settings-form");
+  assert.ok(imgModal.foot.querySelector('[data-action="clear-account-image-key"]'));
+  assert.ok(imgModal.foot.querySelector('[data-action="close-modal"]'));
+  let rejectImgSave;
+  apiImpl = () => new Promise((_, rej) => { rejectImgSave = rej; });
+  sandbox.activeForm = imgModal.form;
+  const saveImgP = vm.runInContext("saveAccountImageSettings(activeForm)", sandbox);
+  assert.equal(imgModal.submitBtn.disabled, true);
+  rejectImgSave(new Error("fail"));
+  await saveImgP;
+  assert.equal(imgModal.submitBtn.disabled, false);
+
+  // 5b. Account Profile (standard & welcome):
+  apiImpl = async () => ({ id: "u-alice", username: "alice", display_name: "Alice", email: "a@b.c", role: "admin" });
+  await vm.runInContext("openAccountProfileModal({ welcome: true })", sandbox);
+  const profModal = assertPinnedFooterOutsideBody("openAccountProfileModal", "account-profile-form");
+  assert.ok(profModal.foot.textContent.includes("Skip for now"));
+  let rejectProfSave;
+  apiImpl = () => new Promise((_, rej) => { rejectProfSave = rej; });
+  sandbox.activeForm = profModal.form;
+  const saveProfP = vm.runInContext("saveAccountProfile(activeForm)", sandbox);
+  assert.equal(profModal.submitBtn.disabled, true);
+  rejectProfSave(new Error("fail"));
+  await saveProfP;
+  assert.equal(profModal.submitBtn.disabled, false);
+
+  // 5c. Edit User:
+  vm.runInContext('adminUsersCache = [{ id: "u-bob", username: "bob", display_name: "Bob", role: "user", disabled: false }]; openAdminEditUserModal("u-bob");', sandbox);
+  const editUserModal = assertPinnedFooterOutsideBody("openAdminEditUserModal", "admin-edit-user-form");
+  assert.ok(editUserModal.foot.querySelector('[data-action="open-admin-users"]'));
+  let rejectEditUserSave;
+  apiImpl = () => new Promise((_, rej) => { rejectEditUserSave = rej; });
+  sandbox.activeForm = editUserModal.form;
+  const saveUserP = vm.runInContext("saveAdminEditUser(activeForm)", sandbox);
+  assert.equal(editUserModal.submitBtn.disabled, true);
+  rejectEditUserSave(new Error("fail"));
+  await saveUserP;
+  assert.equal(editUserModal.submitBtn.disabled, false);
+
+  // 5d. Notifications & Android App (no footer while loading, pinned footer after load, cleared on reload error):
+  let resolveNotifLoad;
+  apiImpl = (url) =>
+    new Promise((res) => {
+      if (url === "/api/account/notifications") resolveNotifLoad = () => res({ enabled: true, replies_mode: "unfocused" });
+      else res({ devices: [] });
+    });
+  await vm.runInContext("openNotificationsModal()", sandbox);
+  assertNoModalFooter("openNotificationsModal (while loading)");
+  resolveNotifLoad();
+  await new Promise((r) => setImmediate(r));
+  const notifModal = assertPinnedFooterOutsideBody("openNotificationsModal", "notification-prefs-form");
+  assert.ok(notifModal.foot.querySelector('[data-action="close-modal"]'));
+  let rejectNotifSave;
+  apiImpl = () => new Promise((_, rej) => { rejectNotifSave = rej; });
+  sandbox.activeForm = notifModal.form;
+  const saveNotifP = vm.runInContext("saveNotificationPrefs(activeForm)", sandbox);
+  assert.equal(notifModal.submitBtn.disabled, true);
+  rejectNotifSave(new Error("fail"));
+  await saveNotifP;
+  assert.equal(notifModal.submitBtn.disabled, false);
+
+  apiImpl = async () => { throw new Error("network down"); };
+  await vm.runInContext("reloadNotificationsBody()", sandbox);
+  assertNoModalFooter("openNotificationsModal (cleared on reload error)");
+
+  // 5e. Global TTS Pronunciation Guide:
+  apiImpl = async () => ({ rules: [{ term: "doctl", spoken: "Doe cuttle" }] });
+  await vm.runInContext("openTtsPronunciationsModal()", sandbox);
+  const ttsModal = assertPinnedFooterOutsideBody("openTtsPronunciationsModal", "tts-pronunciations-form");
+  assert.ok(ttsModal.foot.querySelector('[data-action="add-tts-pron-row"]'));
+  assert.ok(ttsModal.foot.querySelector('[data-action="reset-tts-pron-defaults"]'));
+  let rejectTtsSave;
+  apiImpl = () => new Promise((_, rej) => { rejectTtsSave = rej; });
+  sandbox.activeForm = ttsModal.form;
+  const saveTtsP = vm.runInContext("saveTtsPronunciations(activeForm)", sandbox);
+  assert.equal(ttsModal.submitBtn.disabled, true);
+  rejectTtsSave(new Error("fail"));
+  await saveTtsP;
+  assert.equal(ttsModal.submitBtn.disabled, false);
+
+  // 5f. Unlock Pod (WebAuthn card has no footer; switching to Recovery Key pins footer; switching back clears footer):
+  vm.runInContext('openUnlockPodModal("pod-1")', sandbox);
+  assertNoModalFooter("openUnlockPodModal (webauthn mode)");
+  vm.runInContext('unlockModalMode = "recovery"; { const mb = $("#modal-root .modal-body"); mb.innerHTML = renderUnlockPodBody(state.pods[0]); setModalFooter(mb, renderUnlockPodFooter(state.pods[0]), { className: "modal-foot-split" }); }', sandbox);
+  const unlockRec = assertPinnedFooterOutsideBody("openUnlockPodModal (recovery mode)", "unlock-pod-recovery-form");
+  assert.ok(unlockRec.foot.querySelector('[data-action="unlock-switch-mode"][data-mode="webauthn"]'));
+  unlockRec.form.querySelector("#unlock-recovery-input").value = "RATCHET-RK-TEST";
+  let rejectUnlockRec;
+  apiImpl = () => new Promise((_, rej) => { rejectUnlockRec = rej; });
+  sandbox.activeForm = unlockRec.form;
+  const unlockRecP = vm.runInContext("submitUnlockPodRecovery(activeForm)", sandbox);
+  assert.equal(unlockRec.submitBtn.disabled, true);
+  rejectUnlockRec(new Error("bad key"));
+  await unlockRecP;
+  assert.equal(unlockRec.submitBtn.disabled, false);
+  vm.runInContext('unlockModalMode = "webauthn"; { const mb = $("#modal-root .modal-body"); mb.innerHTML = renderUnlockPodBody(state.pods[0]); setModalFooter(mb, renderUnlockPodFooter(state.pods[0]), { className: "modal-foot-split" }); }', sandbox);
+  assertNoModalFooter("openUnlockPodModal (switched back to webauthn)");
+
+  // 5g. Destroy Running tmux Session?:
+  vm.runInContext("openDestroyPodTerminalModal(state.pods[0])", sandbox);
+  const destroyModal = assertPinnedFooterOutsideBody("openDestroyPodTerminalModal", null);
+  assert.ok(destroyModal.foot.querySelector('[data-action="close-modal"]'));
+  assert.ok(destroyModal.foot.querySelector('[data-action="term-destroy-confirm"][data-pod-id="pod-1"]'));
+
+  // 6. Defensive hardening (Finding 3):
+  // 6a. setModalFooter(null, ...) is a safe no-op that never touches an open modal:
+  assert.equal(vm.runInContext('setModalFooter(null, "<button>Bad</button>")', sandbox), null);
+  assert.ok(modalRoot.querySelector('.modal-foot [data-action="term-destroy-confirm"]'), "open modal footer must not be overwritten by setModalFooter(null)");
+
+  // 6b. setModalFooter ignores any .modal-foot inside .modal-body and only manages direct child of .modal:
+  vm.runInContext('openModal("Nested Check", "<div class=\\"modal-foot\\" data-nested=\\"1\\">inner</div>")', sandbox);
+  assert.equal(modalRoot.querySelector(".modal").children.length, 2, "no direct .modal-foot yet");
+  sandbox.nestedBody = modalRoot.querySelector(".modal-body");
+  vm.runInContext('setModalFooter(nestedBody, "<button type=\\"button\\">Outer</button>", { attrs: "data-single=\'alpha beta\' data-dbl=\\"a&amp;b\\" data-flag data-num=42" })', sandbox);
+  const nestedCheck = modalRoot.querySelector(".modal");
+  assert.equal(nestedCheck.children.length, 3, "setModalFooter must create direct child .modal-foot instead of mutating inner .modal-foot");
+  assert.equal(nestedCheck.children[1].querySelector("[data-nested]").textContent, "inner");
+  const directFoot = nestedCheck.children[2];
+  assert.equal(directFoot.getAttribute("data-single"), "alpha beta");
+  assert.equal(directFoot.getAttribute("data-dbl"), "a&b");
+  assert.equal(directFoot.getAttribute("data-flag"), "");
+  assert.equal(directFoot.getAttribute("data-num"), "42");
+
+  // 6c. openModal escapes opts.footerClass via escAttr:
+  vm.runInContext('openModal("Esc Check", "<p>Body</p>", { footerHTML: "<button type=\\"button\\">OK</button>", footerClass: "split\\" data-injected=\\"1" })', sandbox);
+  const escFoot = modalRoot.querySelector(".modal").children[2];
+  assert.equal(escFoot.hasAttribute("data-injected"), false, "footerClass must be escaped via escAttr");
+
+  // 7. Stale async response & cross-modal race guards (Finding 1):
+  // 7a. Closing an async modal before fetch resolves/rejects leaves #modal-root empty (and fires zero follow-up model fetches):
+  for (const [label, openCode, failMode] of [
+    ["Account Profile (resolve after close)", "openAccountProfileModal()", false],
+    ["Account Profile (reject after close)", "openAccountProfileModal()", true],
+    ["Image Settings (resolve after close)", "openAccountImageSettingsModal()", false],
+    ["Image Settings (reject after close)", "openAccountImageSettingsModal()", true],
+    ["Notifications (resolve after close)", "openNotificationsModal()", false],
+    ["Notifications (reject after close)", "openNotificationsModal()", true],
+    ["TTS Pronunciations (resolve after close)", "openTtsPronunciationsModal()", false],
+    ["TTS Pronunciations (reject after close)", "openTtsPronunciationsModal()", true],
+  ]) {
+    const pending = [];
+    apiCalls = [];
+    apiImpl = (url) =>
+      new Promise((res, rej) => {
+        pending.push({ url, res, rej });
+      });
+    const openPromise = vm.runInContext(openCode, sandbox);
+    const staleBody = modalRoot.querySelector(".modal-body");
+    const staleModal = modalRoot.querySelector(".modal");
+    assert.equal(staleBody.isConnected, true);
+    vm.runInContext("closeModal()", sandbox);
+    assert.equal(modalRoot.childElementCount, 0);
+    assert.equal(staleBody.isConnected, false, label + ": detached .modal-body must have isConnected === false");
+    assert.equal(staleModal.isConnected, false, label + ": detached .modal must have isConnected === false");
+    sandbox.staleBody = staleBody;
+    assert.equal(vm.runInContext('setModalFooter(staleBody, "<button>Stale</button>")', sandbox), null, label + ": setModalFooter on detached body must return null");
+
+    for (const p of pending) {
+      if (failMode) p.rej(new Error("late failure"));
+      else if (p.url === "/api/account/image-settings") p.res({ user: "alice", has_api_key: true, image_model: "gpt-image-1" });
+      else if (p.url === "/api/account/profile") p.res({ id: "u-alice", username: "alice", role: "admin" });
+      else if (p.url === "/api/account/notifications") p.res({ enabled: true });
+      else if (p.url === "/api/push/devices") p.res({ devices: [] });
+      else if (p.url === "/api/account/tts-pronunciations") p.res({ rules: [] });
+      else p.res({});
+    }
+    await openPromise;
+    await new Promise((r) => setImmediate(r));
+    assert.equal(modalRoot.childElementCount, 0, label + ": #modal-root must remain empty after stale settlement");
+    assert.equal(
+      apiCalls.some((c) => c.url === "/api/account/image-settings/models"),
+      false,
+      label + ": closed Image Settings modal must not fire POST /api/account/image-settings/models"
+    );
+  }
+
+  // 7b. Switching to another modal while async loader is in flight never clobbers the newly opened modal's body or footer:
+  for (const [label, openCode] of [
+    ["Account Profile -> New Task", "openAccountProfileModal()"],
+    ["Image Settings -> New Task", "openAccountImageSettingsModal()"],
+    ["Notifications -> New Task", "openNotificationsModal()"],
+    ["TTS Pronunciations -> New Task", "openTtsPronunciationsModal()"],
+  ]) {
+    const pending = [];
+    apiImpl = (url) =>
+      new Promise((res) => {
+        pending.push({ url, res });
+      });
+    const openPromise = vm.runInContext(openCode, sandbox);
+    // User immediately switches to New Task modal before async fetch settles:
+    vm.runInContext("openNewTaskModal(state.pods[0].bots[0])", sandbox);
+    const activeTaskModal = modalRoot.querySelector(".modal");
+    for (const p of pending) {
+      if (p.url === "/api/account/image-settings") p.res({ user: "alice", has_api_key: true, image_model: "gpt-image-1" });
+      else if (p.url === "/api/account/profile") p.res({ id: "u-alice", username: "alice", role: "admin" });
+      else if (p.url === "/api/account/notifications") p.res({ enabled: true });
+      else if (p.url === "/api/push/devices") p.res({ devices: [] });
+      else if (p.url === "/api/account/tts-pronunciations") p.res({ rules: [] });
+      else p.res({});
+    }
+    await openPromise;
+    await new Promise((r) => setImmediate(r));
+    assert.equal(modalRoot.querySelector(".modal"), activeTaskModal, label + ": active modal instance must remain New Task");
+    const checkTask = assertPinnedFooterOutsideBody(label, "task-create-form");
+    assert.equal(checkTask.submitBtn.textContent, "Create Task", label + ": New Task footer must not be overwritten");
+  }
+
+  // 7c. clearAccountImageKey cross-modal race: clicking Clear Saved Key and switching to Pod Settings mid-flight
+  //     must NOT overwrite Pod Settings' .modal-body or .modal-foot:
+  apiImpl = async (url) =>
+    url === "/api/account/image-settings/models"
+      ? { models: ["gpt-image-1"], recommended: "gpt-image-1" }
+      : { user: "alice", has_api_key: true, api_key_hint: "sk-…1234", image_model: "gpt-image-1" };
+  await vm.runInContext("openAccountImageSettingsModal()", sandbox);
+  await new Promise((r) => setImmediate(r));
+  assertPinnedFooterOutsideBody("clearAccountImageKey setup", "account-image-settings-form");
+
+  let resolveClearPut;
+  apiCalls = [];
+  apiImpl = (url, opts) => {
+    if (url === "/api/account/image-settings" && opts && opts.method === "PUT") {
+      return new Promise((res) => { resolveClearPut = res; });
+    }
+    if (url === "/api/me") return Promise.resolve({ user: "u-alice", username: "alice", role: "admin" });
+    return Promise.resolve({ user: "alice", has_api_key: false, image_model: "gpt-image-1" });
+  };
+  const clearPromise = vm.runInContext("clearAccountImageKey()", sandbox);
+  // User closes Image Settings and opens Pod Settings while PUT /api/account/image-settings is in flight:
+  vm.runInContext("openPodModal(state.pods[0])", sandbox);
+  const activePodModal = modalRoot.querySelector(".modal");
+  resolveClearPut({});
+  await clearPromise;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(modalRoot.querySelector(".modal"), activePodModal, "Pod Settings modal must remain active");
+  const checkPod = assertPinnedFooterOutsideBody("clearAccountImageKey -> Pod Settings", "pod-settings-form");
+  assert.equal(checkPod.submitBtn.textContent, "Save Changes");
+  assert.equal(
+    apiCalls.some((c) => c.url === "/api/account/image-settings" && (!c.opts || !c.opts.method)),
+    false,
+    "reloadAccountImageSettingsModalBody must not even re-fetch GET /api/account/image-settings when another modal is open"
+  );
+
+  // 7d. clearAccountImageKey race during the follow-up GET /api/account/image-settings reload, plus normal stayed-open reload:
+  apiImpl = async (url) =>
+    url === "/api/account/image-settings/models"
+      ? { models: ["gpt-image-1"], recommended: "gpt-image-1" }
+      : { user: "alice", has_api_key: true, api_key_hint: "sk-…1234", image_model: "gpt-image-1" };
+  await vm.runInContext("openAccountImageSettingsModal()", sandbox);
+  await new Promise((r) => setImmediate(r));
+  assert.ok(modalRoot.querySelector('.modal-foot [data-action="clear-account-image-key"]'));
+
+  // Stayed-open clearAccountImageKey removes Clear Saved Key button from .modal-foot:
+  apiImpl = async (url) => {
+    if (url === "/api/me") return { user: "u-alice", username: "alice", role: "admin" };
+    return { user: "alice", has_api_key: false, image_model: "gpt-image-1" };
+  };
+  await vm.runInContext("clearAccountImageKey()", sandbox);
+  const afterClear = assertPinnedFooterOutsideBody("clearAccountImageKey stayed-open", "account-image-settings-form");
+  assert.equal(afterClear.foot.querySelector('[data-action="clear-account-image-key"]'), null, "Clear Saved Key button must be removed once has_api_key=false");
+
+  // Switch-during-reload GET /api/account/image-settings:
+  apiImpl = async (url) =>
+    url === "/api/account/image-settings/models"
+      ? { models: ["gpt-image-1"], recommended: "gpt-image-1" }
+      : { user: "alice", has_api_key: true, api_key_hint: "sk-…1234", image_model: "gpt-image-1" };
+  await vm.runInContext("openAccountImageSettingsModal()", sandbox);
+  await new Promise((r) => setImmediate(r));
+  let resolveReloadGet;
+  apiImpl = (url, opts) => {
+    if (url === "/api/account/image-settings" && (!opts || !opts.method)) {
+      return new Promise((res) => { resolveReloadGet = res; });
+    }
+    return Promise.resolve({});
+  };
+  const clearP2 = vm.runInContext("clearAccountImageKey()", sandbox);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(typeof resolveReloadGet, "function", "reload GET /api/account/image-settings should now be in flight");
+  vm.runInContext("openPodModal(state.pods[0])", sandbox);
+  const activePodModal2 = modalRoot.querySelector(".modal");
+  resolveReloadGet({ user: "alice", has_api_key: false, image_model: "gpt-image-1" });
+  await clearP2;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(modalRoot.querySelector(".modal"), activePodModal2);
+  assertPinnedFooterOutsideBody("clearAccountImageKey reload-GET race -> Pod Settings", "pod-settings-form");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(
+		os.Environ(),
+		"MODAL_INFRA="+modalInfraJS,
+		"TASK_MODALS="+taskModalsJS,
+		"SPEECH_MODAL="+speechModalJS,
+		"POD_TOP_MODAL="+podTopModalJS,
+		"BOT_MODAL="+botModalJS,
+		"UNLOCK_POD="+unlockPodJS,
+		"UNLOCK_SUBMIT="+unlockSubmitJS,
+		"COLLECT_POD="+collectPodJS,
+		"SAVE_POD_AND_BOT="+savePodAndBotJS,
+		"ACCOUNT_AND_ADMIN="+accountAndAdminJS,
+		"NOTIFICATIONS="+notificationsJS,
+		"TTS_PRON="+ttsPronJS,
+		"LOGS_MODAL="+logsModalJS,
+		"DESTROY_TMUX="+destroyTmuxJS,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Pinned Modal Footers UI VM test failed: %v\n%s", err, string(out))
 	}
 }

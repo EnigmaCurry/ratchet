@@ -4052,11 +4052,11 @@ async function deleteTaskById(taskId) {
 function openNewTaskModal(bot) {
   if (!bot || isTaskBot(bot)) return;
   openModal(`New Task · ${esc(botLabel(bot))}`, `
-    <form data-form="task-create" data-bot-id="${escAttr(bot.id)}">
+    <form data-form="task-create" id="task-create-form" data-bot-id="${escAttr(bot.id)}">
       ${field("Title (optional)", `<input type="text" name="title" placeholder="e.g. Investigate CI flake" autocomplete="off">`)}
       ${field("Description / initial prompt", `<textarea name="description" rows="3" placeholder="What should this task do?" style="resize:vertical; min-height:64px"></textarea>`, "The task starts with this as its first work prompt.")}
-      <div class="modal-foot"><button type="submit" class="btn primary">Create Task</button></div>
     </form>`, {
+    footerHTML: `<button type="submit" form="task-create-form" class="btn primary">Create Task</button>`,
     onMount: (root) => {
       const inp = root.querySelector('input[name="title"]');
       if (inp) setTimeout(() => inp.focus(), 0);
@@ -4067,10 +4067,10 @@ function openNewTaskModal(bot) {
 function openRenameTaskModal(task) {
   if (!task || !isTaskBot(task)) return;
   openModal("Rename Task", `
-    <form data-form="task-rename" data-task-id="${escAttr(task.id)}">
+    <form data-form="task-rename" id="task-rename-form" data-task-id="${escAttr(task.id)}">
       ${field("Title", `<input type="text" name="title" value="${escAttr(task.task_title || "")}" autocomplete="off">`)}
-      <div class="modal-foot"><button type="submit" class="btn primary">Save</button></div>
     </form>`, {
+    footerHTML: `<button type="submit" form="task-rename-form" class="btn primary">Save</button>`,
     onMount: (root) => {
       const inp = root.querySelector('input[name="title"]');
       if (inp) {
@@ -4091,7 +4091,7 @@ async function saveNewTask(form) {
     toast("Enter a description or initial prompt", "warn");
     return;
   }
-  const btn = form.querySelector('button[type="submit"]');
+  const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
   try {
     const task = await createTaskForBot(botId, { title, description, prompt });
@@ -4111,7 +4111,7 @@ async function saveRenameTask(form) {
     toast("Title cannot be empty", "warn");
     return;
   }
-  const btn = form.querySelector('button[type="submit"]');
+  const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
   try {
     await renameTaskById(taskId, title);
@@ -4133,18 +4133,18 @@ function openCloseTaskModal(task) {
   const parent = findParentBot(task.id);
   const parentName = parent ? botLabel(parent) : (task.parent_bot_id || "parent");
   openModal("Close Task", `
-    <form data-form="task-close" data-task-id="${escAttr(task.id)}">
+    <form data-form="task-close" id="task-close-form" data-task-id="${escAttr(task.id)}">
       ${field("Notify parent", `<label class="check-row"><input type="checkbox" name="notify_parent" value="1" /><span>Notify parent bot (${esc(parentName)})</span></label>`, "Leave unchecked to close quietly without waking the parent.")}
       <div class="task-close-notify-fields" hidden>
         ${field("Note / summary for parent", `<input type="text" name="summary" placeholder="e.g. Shipped the requested change" autocomplete="off">`)}
         ${field("Deliverable / output", `<textarea name="output" rows="4" placeholder="Leave blank to automatically include the task's latest reply" style="resize:vertical; min-height:64px"></textarea>`)}
       </div>
-      <div class="modal-foot"><button type="submit" class="btn primary">Close Task</button></div>
     </form>`, {
+    footerHTML: `<button type="submit" form="task-close-form" class="btn primary">Close Task</button>`,
     onMount: (root) => {
       const cb = root.querySelector('input[name="notify_parent"]');
       const fields = root.querySelector(".task-close-notify-fields");
-      const btn = root.querySelector('button[type="submit"]');
+      const btn = findFormSubmitButton(root.querySelector('form[data-form="task-close"]'));
       const sync = () => {
         const on = cb && cb.checked;
         if (fields) fields.hidden = !on;
@@ -4161,7 +4161,7 @@ async function saveCloseTask(form) {
   const notifyParent = Boolean(form.querySelector('input[name="notify_parent"]')?.checked);
   const summary = String(new FormData(form).get("summary") || "").trim();
   const output = String(new FormData(form).get("output") || "").trim();
-  const btn = form.querySelector('button[type="submit"]');
+  const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
   try {
     await closeTaskById(taskId, { notify_parent: notifyParent, summary, output });
@@ -11728,17 +11728,157 @@ function isFormOrInteractiveElement(el) {
   return false;
 }
 
+function formatModalFooterAttrs(attrs) {
+  if (!attrs) return "";
+  if (typeof attrs === "string") {
+    const trimmed = attrs.trim();
+    return trimmed ? ` ${trimmed}` : "";
+  }
+  if (typeof attrs === "object") {
+    const parts = [];
+    for (const [k, v] of Object.entries(attrs)) {
+      if (!k || v === false || v === null || v === undefined) continue;
+      if (v === true || v === "") parts.push(k);
+      else parts.push(`${k}="${escAttr(String(v))}"`);
+    }
+    return parts.length ? ` ${parts.join(" ")}` : "";
+  }
+  return "";
+}
+
+function decodeModalAttrEntities(s) {
+  return String(s ?? "")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function applyModalFooterAttrs(foot, attrs) {
+  if (!foot || !attrs || typeof foot.setAttribute !== "function") return;
+  if (typeof attrs === "string") {
+    const re = /(?:^|\s)([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let m;
+    while ((m = re.exec(attrs)) !== null) {
+      const rawVal = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : "";
+      foot.setAttribute(m[1], decodeModalAttrEntities(rawVal));
+    }
+    return;
+  }
+  if (typeof attrs === "object") {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (!k) continue;
+      if (v === false || v === null || v === undefined) {
+        if (typeof foot.removeAttribute === "function") foot.removeAttribute(k);
+      } else {
+        foot.setAttribute(k, v === true ? "" : String(v));
+      }
+    }
+  }
+}
+
+function resolveModalElement(rootOrModal) {
+  if (!rootOrModal) return null;
+  const target = rootOrModal;
+  if (target.classList && typeof target.classList.contains === "function" && target.classList.contains("modal")) {
+    return target;
+  }
+  if (typeof target.closest === "function") {
+    const ancestor = target.closest(".modal");
+    if (ancestor) return ancestor;
+  }
+  if (typeof target.querySelector === "function") {
+    const child = target.querySelector(".modal");
+    if (child) return child;
+  }
+  return null;
+}
+
+function isActiveModalElement(el) {
+  if (!el || el.isConnected === false) return false;
+  const modal = resolveModalElement(el);
+  if (!modal || modal.isConnected === false) return false;
+  const root = typeof $ === "function" ? $("#modal-root") : null;
+  if (root && typeof root.querySelector === "function") {
+    return root.querySelector(".modal") === modal;
+  }
+  return true;
+}
+
+function findDirectModalFooter(modal) {
+  if (!modal) return null;
+  if (Array.isArray(modal.children) || (modal.children && typeof modal.children.length === "number")) {
+    return (
+      Array.from(modal.children).find(
+        (c) => c && c.classList && typeof c.classList.contains === "function" && c.classList.contains("modal-foot")
+      ) || null
+    );
+  }
+  if (typeof modal.querySelector === "function") {
+    const cand = modal.querySelector(".modal-foot");
+    if (cand && (!cand.parentNode || cand.parentNode === modal)) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+function setModalFooter(rootOrModal, footerHTML, opts = {}) {
+  if (!rootOrModal || rootOrModal.isConnected === false) return null;
+  const modal = resolveModalElement(rootOrModal);
+  if (!modal || !isActiveModalElement(modal)) return null;
+  const html = String(footerHTML ?? "");
+  const hasFooter = html.trim().length > 0;
+  let foot = findDirectModalFooter(modal);
+  if (!hasFooter) {
+    if (foot) {
+      if (typeof foot.remove === "function") foot.remove();
+      else if (foot.parentNode && typeof foot.parentNode.removeChild === "function") foot.parentNode.removeChild(foot);
+      else {
+        foot.innerHTML = "";
+        foot.hidden = true;
+      }
+    }
+    return null;
+  }
+  const extraCls = String(opts.className || opts.footerClass || "").trim();
+  const cls = extraCls ? `modal-foot ${extraCls}` : "modal-foot";
+  const hidden = Boolean(opts.hidden ?? opts.footerHidden);
+  if (!foot) {
+    if (typeof modal._createFooter === "function") {
+      foot = modal._createFooter();
+    } else if (typeof document !== "undefined" && document && typeof document.createElement === "function") {
+      foot = document.createElement("div");
+      modal.appendChild(foot);
+    }
+  }
+  if (!foot) return null;
+  foot.className = cls;
+  foot.innerHTML = html;
+  foot.hidden = hidden;
+  applyModalFooterAttrs(foot, opts.attrs ?? opts.footerAttrs);
+  return foot;
+}
+
 function openModal(title, bodyHTML, opts = {}) {
   flushBotAutosaveOnTeardown();
   stopPodTopPolling();
   state.speechHistoryModalBotId = "";
   if (isNarrowWorkspace()) pushMobileBackLayer("modal");
   const root = $("#modal-root");
+  const rawFooter = String(opts.footerHTML ?? "");
+  const hasFooter = rawFooter.trim().length > 0;
+  const footerCls = String(opts.footerClass || "").trim();
+  const footerAttrs = formatModalFooterAttrs(opts.footerAttrs);
+  const footerHTML = hasFooter
+    ? `<div class="modal-foot${footerCls ? ` ${escAttr(footerCls)}` : ""}"${footerAttrs}${opts.footerHidden ? " hidden" : ""}>${rawFooter}</div>`
+    : "";
   root.innerHTML = `
     <div class="modal-backdrop">
       <div class="modal ${opts.wide ? "wide" : ""} ${opts.className || ""}" role="dialog" aria-modal="true">
         <div class="modal-head"><h2>${esc(title)}</h2><button class="icon-btn" data-action="close-modal" aria-label="Close">×</button></div>
-        <div class="modal-body">${bodyHTML}</div>
+        <div class="modal-body">${bodyHTML}</div>${footerHTML ? `\n        ${footerHTML}` : ""}
       </div>
     </div>`;
   const backdrop = root.querySelector(".modal-backdrop");
@@ -11815,6 +11955,34 @@ function switchTab(el) {
   if (tab === "bots") refreshOpenPodBotsPane();
 }
 
+function findFormSubmitButton(form) {
+  if (!form) return null;
+  if (typeof form.querySelector === "function") {
+    const inside = form.querySelector('button[type="submit"]');
+    if (inside) return inside;
+  }
+  const formId = String(
+    form.id || (typeof form.getAttribute === "function" ? form.getAttribute("id") : "") || ""
+  ).trim();
+  if (!formId) return null;
+  const safeId = formId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const sel = `button[type="submit"][form="${safeId}"]`;
+  const modalScope = typeof form.closest === "function" ? form.closest(".modal") : null;
+  if (modalScope && typeof modalScope.querySelector === "function") {
+    const found = modalScope.querySelector(sel);
+    if (found) return found;
+  }
+  const rootScope = typeof $ === "function" ? $("#modal-root") : null;
+  if (rootScope && rootScope !== modalScope && typeof rootScope.querySelector === "function") {
+    const found = rootScope.querySelector(sel);
+    if (found) return found;
+  }
+  if (typeof document !== "undefined" && document && typeof document.querySelector === "function") {
+    return document.querySelector(sel);
+  }
+  return null;
+}
+
 // --- Pod modal -------------------------------------------------------------
 
 function slugifyPodInput(s) {
@@ -11876,7 +12044,10 @@ let newPodRestore = {
 
 // Update the New Pod modal submit button label to reflect the restore mode.
 function updateRestoreSubmitLabel() {
-  const submitBtn = document.querySelector('#modal-root form[data-form="pod"] button[type="submit"]');
+  const podForm =
+    (typeof $ === "function" && $('#modal-root form[data-form="pod"]')) ||
+    (typeof document !== "undefined" && document ? document.querySelector('#modal-root form[data-form="pod"]') : null);
+  const submitBtn = findFormSubmitButton(podForm);
   if (!submitBtn) return;
   const r = newPodRestore;
   if (!r.file) {
@@ -12006,7 +12177,7 @@ function openPodModal(existing, opts = {}) {
 
   const body = `
     ${tabs}
-    <form data-form="pod" data-pod-id="${escAttr(p.id || "")}">
+    <form data-form="pod" id="pod-settings-form" data-pod-id="${escAttr(p.id || "")}">
       <div data-pane="general" ${activeTab === "general" ? "" : "hidden"}>
         <div class="field-row">
           ${field("Display name", `<input type="text" name="display_name" id="pod-display-name-input" value="${escAttr(p.display_name || "")}" placeholder="${escAttr(isNew ? initDefaults.displayPlaceholder : "My Pod")}">`)}
@@ -12081,9 +12252,6 @@ function openPodModal(existing, opts = {}) {
           "Comma-separated; empty means any active privileged pod"
         )}
       </div>
-      <div class="pod-form-footer" data-pod-form-footer ${["general", "runtime", "access"].includes(activeTab) ? "" : "hidden"}>
-        <button type="submit" class="btn primary">${isNew ? "Create Pod" : "Save Changes"}</button>
-      </div>
     </form>
     ${
       isNew
@@ -12110,6 +12278,9 @@ function openPodModal(existing, opts = {}) {
   openModal(isNew ? "New Pod" : `Pod · ${esc(p.display_name || p.slug)}`, body, {
     wide: !isNew,
     className: isNew ? "" : "pod-modal",
+    footerHTML: `<button type="submit" form="pod-settings-form" class="btn primary">${isNew ? "Create Pod" : "Save Changes"}</button>`,
+    footerAttrs: "data-pod-form-footer",
+    footerHidden: !["general", "runtime", "access"].includes(activeTab),
     onMount: (root) => {
       const encCb = root.querySelector("#pod-encrypted-cb");
       const encOpts = root.querySelector("#pod-encrypt-options");
@@ -14849,7 +15020,7 @@ function openBotModal(existing, podId, opts = {}) {
 
   const body = `
     ${tabBar("bot-tab", botTabs, "general")}
-    <form data-form="bot" data-bot-id="${escAttr(b.id || "")}" data-pod-id="${escAttr(podId || "")}">
+    <form data-form="bot" id="bot-settings-form" data-bot-id="${escAttr(b.id || "")}" data-pod-id="${escAttr(podId || "")}">
       <div data-pane="general">
         <div class="field-row">
           ${field("Name (slug)", `<input type="text" name="name" id="bot-name-input" value="${escAttr(b.name || "")}" placeholder="coder">`, esc("Lowercase a-z, 0-9, - and _ (used for /workspace/bots/<name> & send_bot_message)"))}
@@ -14924,29 +15095,37 @@ function openBotModal(existing, podId, opts = {}) {
           <div id="bot-skill-list"><div class="muted small">Loading skills…</div></div>
         </div>
       </div>
-      <div style="display:flex; gap:8px; align-items:center; justify-content:space-between; flex-wrap:wrap; margin-top:14px">
-        <div style="display:flex; gap:8px; flex-wrap:wrap">
-          ${opts.fromPodBots && podId ? `<button type="button" class="btn ghost" data-action="back-to-pod-bots" data-pod-id="${escAttr(podId)}">← Pod Bots</button>` : ""}
-          ${
-            !isNew
-              ? `<button type="button" class="btn ghost" id="bot-modal-compact-btn" data-action="compact" data-bot-id="${escAttr(b.id)}" ${podLocked || botActive ? "disabled" : ""}>${botSt === "compacting" ? "Compacting…" : "Compact"}</button>`
-              : ""
-          }
-        </div>
-        <div style="display:flex; gap:8px; margin-left:auto">
-          ${
-            !isNew
-              ? b.archived
-                ? `<button type="button" class="btn ghost" data-action="unarchive-bot-from-modal" data-bot-id="${escAttr(b.id)}" data-from-pod-bots="${opts.fromPodBots ? "1" : "0"}">Restore Bot</button>`
-                : `<button type="button" class="btn ghost bot-archive-btn" data-action="archive-bot-from-modal" data-bot-id="${escAttr(b.id)}" data-from-pod-bots="${opts.fromPodBots ? "1" : "0"}">Archive Bot</button>`
-              : ""
-          }
-          ${isNew ? `<button type="submit" class="btn primary">Create Bot</button>` : `<span class="hint" id="bot-autosave-status" role="status" aria-live="polite" style="align-self:center">Changes save automatically</span>`}
-        </div>
-      </div>
     </form>`;
 
+  const botFooterLeft = [
+    opts.fromPodBots && podId
+      ? `<button type="button" class="btn ghost" data-action="back-to-pod-bots" data-pod-id="${escAttr(podId)}">← Pod Bots</button>`
+      : "",
+    !isNew
+      ? `<button type="button" class="btn ghost" id="bot-modal-compact-btn" data-action="compact" data-bot-id="${escAttr(b.id)}" ${podLocked || botActive ? "disabled" : ""}>${botSt === "compacting" ? "Compacting…" : "Compact"}</button>`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("");
+  const botFooterRight = [
+    !isNew
+      ? b.archived
+        ? `<button type="button" class="btn ghost" data-action="unarchive-bot-from-modal" data-bot-id="${escAttr(b.id)}" data-from-pod-bots="${opts.fromPodBots ? "1" : "0"}">Restore Bot</button>`
+        : `<button type="button" class="btn ghost bot-archive-btn" data-action="archive-bot-from-modal" data-bot-id="${escAttr(b.id)}" data-from-pod-bots="${opts.fromPodBots ? "1" : "0"}">Archive Bot</button>`
+      : "",
+    isNew
+      ? `<button type="submit" form="bot-settings-form" class="btn primary">Create Bot</button>`
+      : `<span class="hint" id="bot-autosave-status" role="status" aria-live="polite" style="align-self:center">Changes save automatically</span>`,
+  ]
+    .filter(Boolean)
+    .join("");
+  const botFooterHTML = `
+    <div class="modal-foot-group">${botFooterLeft}</div>
+    <div class="modal-foot-group right">${botFooterRight}</div>`;
+
   openModal(isNew ? "New Bot" : `Bot · ${esc(b.display_name || b.name)}`, body, {
+    footerHTML: botFooterHTML,
+    footerClass: "modal-foot-split",
     onMount: async (root) => {
       const builtinEl = root.querySelector("#bot-builtin-system-prompt");
       if (builtinEl && podId) {
@@ -16062,18 +16241,28 @@ function renderUnlockPodBody(pod) {
         </div>
       </div>`
         : `
-      <form data-form="unlock-pod-recovery" data-pod-id="${escAttr(pod.id)}">
+      <form data-form="unlock-pod-recovery" id="unlock-pod-recovery-form" data-pod-id="${escAttr(pod.id)}">
         ${field(
           "Offline Recovery Key",
           `<input type="password" name="recovery_key" id="unlock-recovery-input" class="mono" autocomplete="off" spellcheck="false" placeholder="RATCHET-RK-XXXX-XXXX-…">`,
           "256-bit offline recovery key saved when your Vault was initialized"
         )}
-        <div style="display:flex; gap:8px; justify-content:space-between; align-items:center; margin-top:12px">
-          ${hasHW ? `<button type="button" class="btn ghost small" data-action="unlock-switch-mode" data-mode="webauthn">← Use Hardware Key</button>` : `<span></span>`}
-          <button type="submit" class="btn primary">${POD_UNLOCKED_EMOJI} Unlock Pod</button>
-        </div>
       </form>`
     }`;
+}
+
+function renderUnlockPodFooter(pod) {
+  if (!pod) return "";
+  const hasHW = Boolean(state.me && state.me.webauthn_count > 0);
+  const mode = hasHW ? unlockModalMode : "recovery";
+  if (mode !== "recovery") return "";
+  return `
+    <div class="modal-foot-group">
+      ${hasHW ? `<button type="button" class="btn ghost small" data-action="unlock-switch-mode" data-mode="webauthn">← Use Hardware Key</button>` : ""}
+    </div>
+    <div class="modal-foot-group right">
+      <button type="submit" form="unlock-pod-recovery-form" class="btn primary">${POD_UNLOCKED_EMOJI} Unlock Pod</button>
+    </div>`;
 }
 
 function openUnlockPodModal(podId, onUnlocked) {
@@ -16085,6 +16274,8 @@ function openUnlockPodModal(podId, onUnlocked) {
   unlockInflight = false;
 
   openModal(`${POD_LOCKED_EMOJI} Unlock Pod · ${pod.display_name || pod.slug}`, renderUnlockPodBody(pod), {
+    footerHTML: renderUnlockPodFooter(pod),
+    footerClass: "modal-foot-split",
     onMount: () => {
       if (unlockModalMode === "webauthn") {
         const btn = $("#unlock-touch-btn");
@@ -16230,6 +16421,8 @@ async function submitUnlockPodRecovery(form) {
     toast("Enter your Offline Recovery Key", "error");
     return;
   }
+  const btn = findFormSubmitButton(form);
+  if (btn) btn.disabled = true;
   try {
     const res = await api(`/api/pods/${encodeURIComponent(podId)}/unlock`, {
       method: "POST",
@@ -16243,6 +16436,8 @@ async function submitUnlockPodRecovery(form) {
     if (cb) cb();
   } catch (e) {
     toast(e.message || String(e), "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -18403,12 +18598,16 @@ async function savePod(form) {
     if (runtimeTab) switchTab(runtimeTab);
   };
   const findSubmitBtn = () => {
+    if (typeof findFormSubmitButton === "function") {
+      return findFormSubmitButton(form);
+    }
     if (form && typeof form.querySelector === "function") {
       const btn = form.querySelector('button[type="submit"]');
       if (btn) return btn;
     }
     if (form && form.id && modalEl && typeof modalEl.querySelector === "function") {
-      return modalEl.querySelector(`button[type="submit"][form="${form.id}"]`);
+      const safeId = String(form.id).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      return modalEl.querySelector(`button[type="submit"][form="${safeId}"]`);
     }
     return null;
   };
@@ -18469,7 +18668,7 @@ async function savePod(form) {
       const bar = document.querySelector("#pod-restore-progress-bar");
       const progressWrap = document.querySelector("#pod-restore-progress-wrap");
       const errEl = document.querySelector("#pod-restore-error");
-      const submitBtn = form.querySelector('button[type="submit"]');
+      const submitBtn = findSubmitBtn();
       const setStatus = (msg) => {
         if (statusEl) statusEl.textContent = msg;
       };
@@ -18719,15 +18918,17 @@ async function saveBot(form) {
     return;
   }
   const body = collectBotBody(form);
+  if (!body.name && body.display_name) {
+    body.name = slugifyPodInput(body.display_name);
+  }
+  if (!body.name) {
+    toast("Name (slug) is required", "error");
+    return;
+  }
+  const btn = findFormSubmitButton(form);
+  if (btn) btn.disabled = true;
   let created = null;
   try {
-    if (!body.name && body.display_name) {
-      body.name = slugifyPodInput(body.display_name);
-    }
-    if (!body.name) {
-      toast("Name (slug) is required", "error");
-      return;
-    }
     created = await api(`/api/pods/${podId}/bots`, { method: "POST", body });
     if (state.closedPods.delete(podId)) persistClosedPods();
     toast("Bot created", "ok");
@@ -18736,6 +18937,8 @@ async function saveBot(form) {
     if (created && created.id) selectBot(created.id);
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -18787,8 +18990,17 @@ async function installSkill(form) {
 }
 
 async function openAccountImageSettingsModal() {
-  openModal("Account · Image Generation", `<div class="muted small"><span class="spinner"></span> Loading image generation settings…</div>`);
-  await reloadAccountImageSettingsModalBody();
+  let mountedModal = null;
+  openModal(
+    "Account · Image Generation",
+    `<div class="muted small"><span class="spinner"></span> Loading image generation settings…</div>`,
+    {
+      onMount: (_root, modal) => {
+        mountedModal = modal;
+      },
+    }
+  );
+  await reloadAccountImageSettingsModalBody(mountedModal);
 }
 
 // --- Account Profile & Admin Users/Invites modals ---------------------------
@@ -18800,17 +19012,28 @@ function formatQuotaLimit(val, unit = "") {
 }
 
 async function openAccountProfileModal({ welcome = false } = {}) {
-  openModal(welcome ? "Welcome to Ratchet — Customize Your Account" : "Account Profile", `<div class="muted small"><span class="spinner"></span> Loading account profile…</div>`);
-  const mb = $("#modal-root .modal-body");
-  if (!mb) return;
+  let mountedModal = null;
+  openModal(
+    welcome ? "Welcome to Ratchet — Customize Your Account" : "Account Profile",
+    `<div class="muted small"><span class="spinner"></span> Loading account profile…</div>`,
+    {
+      onMount: (_root, modal) => {
+        mountedModal = modal;
+      },
+    }
+  );
+  const modal = mountedModal || resolveModalElement($("#modal-root"));
+  const mb = modal && typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
+  if (!mb || !isActiveModalElement(mb)) return;
   try {
     const p = await api("/api/account/profile");
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
     const roleBadge = p.role === "admin"
       ? `<span class="badge role-admin">Admin</span>`
       : `<span class="badge">User</span>`;
     mb.innerHTML = `
       ${welcome ? `<div class="admin-banner" style="margin-bottom:14px"><strong>Your passkey is registered and you're signed in.</strong> Set your display name and email below — you can update these anytime from the account menu. Your username was set at sign-up.</div>` : ""}
-      <form data-form="account-profile">
+      <form data-form="account-profile" id="account-profile-form">
         <div class="field-row">
           ${field("Username", `<input type="text" value="${escAttr(p.username || "")}" readonly disabled spellcheck="false" autocomplete="username">`, "Used for sign-in and mentions. Only an admin can change it.")}
           ${field("Display name", `<input type="text" name="display_name" value="${escAttr(p.display_name || "")}" placeholder="${escAttr(p.username || "")}">`, "Shown in the header and chat threads.")}
@@ -18824,13 +19047,16 @@ async function openAccountProfileModal({ welcome = false } = {}) {
           <div class="profile-meta-row"><span class="muted small">Max Total CPUs</span><span class="mono small">${esc(formatQuotaLimit(p.max_total_cpus, "vCPU"))}</span></div>
           <div class="profile-meta-row"><span class="muted small">Max Total Memory</span><span class="mono small">${esc(formatQuotaLimit(p.max_total_memory_mb, "MiB"))}</span></div>
         </div>
-        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px">
-          <button type="button" class="btn ghost" data-action="close-modal">${welcome ? "Skip for now" : "Cancel"}</button>
-          <button type="submit" class="btn primary">Save Profile</button>
-        </div>
       </form>`;
+    setModalFooter(
+      mb,
+      `<button type="button" class="btn ghost" data-action="close-modal">${welcome ? "Skip for now" : "Cancel"}</button>
+       <button type="submit" form="account-profile-form" class="btn primary">Save Profile</button>`
+    );
   } catch (e) {
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
     mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+    setModalFooter(mb, "");
   }
 }
 
@@ -18841,7 +19067,7 @@ async function saveAccountProfile(form) {
     display_name: String(fd.get("display_name") || "").trim(),
     email: String(fd.get("email") || "").trim(),
   };
-  const btn = form.querySelector('button[type="submit"]');
+  const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
   try {
     await api("/api/account/profile", { method: "PUT", body });
@@ -19058,7 +19284,7 @@ function openAdminEditUserModal(userId) {
   const u = adminUsersCache.find((x) => x.id === userId);
   if (!u) return;
   const body = `
-    <form data-form="admin-edit-user" data-user-id="${escAttr(u.id)}">
+    <form data-form="admin-edit-user" id="admin-edit-user-form" data-user-id="${escAttr(u.id)}">
       <div class="muted small" style="margin-bottom:12px">Editing <strong>${esc(u.display_name || u.username)}</strong> (<span class="mono">@${esc(u.username)}</span>)</div>
       ${field("Username", `<input type="text" name="username" value="${escAttr(u.username || "")}" required spellcheck="false" autocomplete="off">`, "Renaming keeps the account's passkeys, Pods and data. Passkey pickers may keep showing the old name.")}
       <div class="field-row">
@@ -19079,12 +19305,12 @@ function openAdminEditUserModal(userId) {
         ${field("Max Total CPUs", `<input type="number" name="max_total_cpus" min="0" step="0.5" value="${Number(u.max_total_cpus) || 0}">`)}
         ${field("Max Total Memory (MiB)", `<input type="number" name="max_total_memory_mb" min="0" step="256" value="${Number(u.max_total_memory_mb) || 0}">`)}
       </div>
-      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px">
-        <button type="button" class="btn ghost" data-action="open-admin-users">Back</button>
-        <button type="submit" class="btn primary">Save User</button>
-      </div>
     </form>`;
-  openModal(`Edit User · @${u.username}`, body);
+  openModal(`Edit User · @${u.username}`, body, {
+    footerHTML: `
+      <button type="button" class="btn ghost" data-action="open-admin-users">Back</button>
+      <button type="submit" form="admin-edit-user-form" class="btn primary">Save User</button>`,
+  });
 }
 
 async function saveAdminEditUser(form) {
@@ -19099,7 +19325,7 @@ async function saveAdminEditUser(form) {
     max_total_cpus: Math.max(0, parseFloat(String(fd.get("max_total_cpus") || "0")) || 0),
     max_total_memory_mb: Math.max(0, parseInt(String(fd.get("max_total_memory_mb") || "0"), 10) || 0),
   };
-  const btn = form.querySelector('button[type="submit"]');
+  const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
   try {
     if (!body.username) {
@@ -19122,11 +19348,14 @@ async function saveAdminEditUser(form) {
   }
 }
 
-async function reloadAccountImageSettingsModalBody() {
-  const mb = $("#modal-root .modal-body");
-  if (!mb) return;
+async function reloadAccountImageSettingsModalBody(expectedModal = null) {
+  const modal = expectedModal || resolveModalElement($("#modal-root"));
+  if (!modal || !isActiveModalElement(modal)) return;
+  const mb = typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
+  if (!mb || !isActiveModalElement(mb)) return;
   try {
     const cfg = await api("/api/account/image-settings");
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
     const hasKey = Boolean(cfg && cfg.has_api_key);
     const hint = (cfg && cfg.api_key_hint) || "configured";
     const defBase = (cfg && cfg.default_base_url) || "https://api.openai.com/v1";
@@ -19136,7 +19365,7 @@ async function reloadAccountImageSettingsModalBody() {
       ? `<option value="${escAttr(savedModel)}" selected>${esc(savedModel)}</option>`
       : `<option value="">Enter API key to load models…</option>`;
     mb.innerHTML = `
-      <form data-form="account-image-settings" data-has-key="${hasKey ? "1" : "0"}" data-saved-model="${escAttr(savedModel)}">
+      <form data-form="account-image-settings" id="account-image-settings-form" data-has-key="${hasKey ? "1" : "0"}" data-saved-model="${escAttr(savedModel)}">
         <div class="small muted" style="margin:0 0 12px; line-height:1.5">
           Configure an optional OpenAI-compatible image pipeline on your user account (<strong>${esc((cfg && cfg.user) || (state.me && state.me.user) || "account")}</strong>).
           Stored server-side at the account level — never exposed inside Pod container environment variables — and usable by any bot via <code>generate_image</code> as well as <strong>Goldeneye</strong> 3D character UV texture generation.
@@ -19158,21 +19387,27 @@ async function reloadAccountImageSettingsModalBody() {
             `<span id="account-image-models-hint">${savedModel ? `Defaults to ${esc(savedModel)}` : `Defaults to ${esc(defModel)} (e.g. gpt-image-1, dall-e-3)`}</span>`
           )}
         </div>
-        <div style="display:flex; align-items:center; gap:8px; justify-content:space-between; margin-top:16px; flex-wrap:wrap">
-          <a class="btn ghost small" href="/goldeneye.html" target="_blank" rel="noopener">🎭 Open Goldeneye 3D UV Studio ↗</a>
-          <div style="display:flex; gap:8px; align-items:center; margin-left:auto">
-            ${hasKey ? `<button type="button" class="btn danger small" data-action="clear-account-image-key">Clear Saved Key</button>` : ""}
-            <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
-            <button type="submit" class="btn primary">Save Settings</button>
-          </div>
-        </div>
       </form>`;
+    setModalFooter(
+      mb,
+      `<div class="modal-foot-group">
+        <a class="btn ghost small" href="/goldeneye.html" target="_blank" rel="noopener">🎭 Open Goldeneye 3D UV Studio ↗</a>
+      </div>
+      <div class="modal-foot-group right">
+        ${hasKey ? `<button type="button" class="btn danger small" data-action="clear-account-image-key">Clear Saved Key</button>` : ""}
+        <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+        <button type="submit" form="account-image-settings-form" class="btn primary">Save Settings</button>
+      </div>`,
+      { className: "modal-foot-split" }
+    );
     const form = mb.querySelector('form[data-form="account-image-settings"]');
-    if (form) {
+    if (form && isActiveModalElement(form)) {
       let modelDebounce = 0;
       const scheduleModels = () => {
         clearTimeout(modelDebounce);
-        modelDebounce = setTimeout(() => void refreshAccountImageModels(form), 350);
+        modelDebounce = setTimeout(() => {
+          if (isActiveModalElement(form)) void refreshAccountImageModels(form);
+        }, 350);
       };
       form.querySelectorAll('[name="image_api_key"], [name="image_base_url"]').forEach((inp) => {
         inp.addEventListener("input", scheduleModels);
@@ -19181,19 +19416,21 @@ async function reloadAccountImageSettingsModalBody() {
       const refreshBtn = form.querySelector('[data-action="refresh-account-image-models"]');
       if (refreshBtn) refreshBtn.addEventListener("click", () => void refreshAccountImageModels(form, { manual: true }));
       const cfgBase = (cfg && cfg.image_base_url) || "";
-      if (hasKey || (cfgBase && !/api\.openai\.com/i.test(cfgBase))) {
+      if ((hasKey || (cfgBase && !/api\.openai\.com/i.test(cfgBase))) && isActiveModalElement(form)) {
         void refreshAccountImageModels(form);
       }
     }
   } catch (e) {
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
     mb.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+    setModalFooter(mb, "");
   }
 }
 
 let refreshAccountImageModelsSeq = 0;
 
 async function refreshAccountImageModels(form, opts = {}) {
-  if (!form) return;
+  if (!form || form.isConnected === false) return;
   const select = form.querySelector("#account-image-model-select");
   const hint = form.querySelector("#account-image-models-hint");
   const refreshBtn = form.querySelector("#account-image-models-refresh");
@@ -19219,7 +19456,7 @@ async function refreshAccountImageModels(form, opts = {}) {
     const reqBody = { image_base_url: baseURL };
     if (typedKey) reqBody.image_api_key = typedKey;
     const res = await api("/api/account/image-settings/models", { method: "POST", body: reqBody });
-    if (reqId !== refreshAccountImageModelsSeq) return;
+    if (reqId !== refreshAccountImageModelsSeq || form.isConnected === false) return;
     if (Array.isArray(res && res.models) && res.models.length > 0) {
       const prevVal = (select && select.value) || form.dataset.savedModel || "";
       let selectedModel = res.recommended || res.models[0];
@@ -19241,7 +19478,7 @@ async function refreshAccountImageModels(form, opts = {}) {
       throw new Error("No image models returned for this key.");
     }
   } catch (e) {
-    if (reqId !== refreshAccountImageModelsSeq) return;
+    if (reqId !== refreshAccountImageModelsSeq || form.isConnected === false) return;
     if (hint) hint.textContent = e.message || String(e);
     if (select) {
       const prevVal = select.value || form.dataset.savedModel || "";
@@ -19269,6 +19506,8 @@ async function saveAccountImageSettings(form) {
   if (rawKey !== "") {
     body.image_api_key = rawKey;
   }
+  const btn = findFormSubmitButton(form);
+  if (btn) btn.disabled = true;
   try {
     await api("/api/account/image-settings", { method: "PUT", body });
     try {
@@ -19281,12 +19520,15 @@ async function saveAccountImageSettings(form) {
     closeModal();
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
 async function clearAccountImageKey() {
   try {
     const form = $('#modal-root form[data-form="account-image-settings"]');
+    const expectedModal = form ? resolveModalElement(form) : null;
     const baseURL = form ? String(new FormData(form).get("image_base_url") || "").trim() : "";
     const model = form ? String(new FormData(form).get("image_model") || "").trim() : "";
     await api("/api/account/image-settings", {
@@ -19300,7 +19542,9 @@ async function clearAccountImageKey() {
     }
     renderHeader();
     toast("Saved image API key cleared", "ok");
-    await reloadAccountImageSettingsModalBody();
+    if (expectedModal && isActiveModalElement(expectedModal)) {
+      await reloadAccountImageSettingsModalBody(expectedModal);
+    }
   } catch (e) {
     toast(e.message, "error");
   }
@@ -19689,24 +19933,34 @@ let notifPairState = { code: "", pairUri: "", expiresAt: 0, label: "", timer: 0 
 async function openNotificationsModal() {
   openModal("Notifications & Android App", `<div class="muted small"><span class="spinner"></span> Loading…</div>`, {
     wide: true,
-    onMount: (root) => reloadNotificationsBody(root),
+    onMount: (root, modal) => reloadNotificationsBody(root, modal),
   });
 }
 
-async function reloadNotificationsBody(root) {
-  const bodyEl = (root || $("#modal-root")).querySelector(".modal-body");
-  if (!bodyEl) return;
+async function reloadNotificationsBody(root, expectedModal = null) {
+  const modal = expectedModal || resolveModalElement(root || $("#modal-root"));
+  if (!modal || !isActiveModalElement(modal)) return;
+  const bodyEl = typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
+  if (!bodyEl || !isActiveModalElement(bodyEl)) return;
   let prefs = null;
   let devices = [];
   try {
     const [p, d] = await Promise.all([api("/api/account/notifications"), api("/api/push/devices")]);
+    if (!isActiveModalElement(bodyEl) || resolveModalElement(bodyEl) !== modal) return;
     prefs = p;
     devices = Array.isArray(d && d.devices) ? d.devices : [];
   } catch (e) {
+    if (!isActiveModalElement(bodyEl) || resolveModalElement(bodyEl) !== modal) return;
     bodyEl.innerHTML = `<div class="ws-error">${esc(e.message || String(e))}</div>`;
+    setModalFooter(bodyEl, "");
     return;
   }
   bodyEl.innerHTML = renderNotificationsBody(prefs, devices);
+  setModalFooter(
+    bodyEl,
+    `<button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+     <button type="submit" form="notification-prefs-form" class="btn primary">Save Preferences</button>`
+  );
   startPairCountdown();
 }
 
@@ -19850,7 +20104,7 @@ function renderNotificationPrefsForm(prefs) {
         .join("")}</div>`
     : `<div class="muted small">Unlock encrypted Pods to mute notifications for their bots.</div>`;
   return `
-    <form data-form="notification-prefs">
+    <form data-form="notification-prefs" id="notification-prefs-form">
       <label class="toggle">
         <input type="checkbox" name="enabled" ${enabled ? "checked" : ""} />
         <span class="track" aria-hidden="true"></span>
@@ -19879,10 +20133,6 @@ function renderNotificationPrefsForm(prefs) {
         <div class="small muted" style="margin-bottom:6px; font-weight:700; text-transform:uppercase; letter-spacing:0.3px">Muted bots</div>
         ${muteRows}
       </div>
-      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px">
-        <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
-        <button type="submit" class="btn primary">Save Preferences</button>
-      </div>
     </form>`;
 }
 
@@ -19896,7 +20146,7 @@ async function saveNotificationPrefs(form) {
     redact_encrypted_pods: fd.get("redact_encrypted_pods") === "on",
     muted_bot_ids: muted,
   };
-  const btn = form.querySelector('button[type="submit"]');
+  const btn = findFormSubmitButton(form);
   if (btn) btn.disabled = true;
   try {
     await api("/api/account/notifications", { method: "PUT", body });
@@ -20293,11 +20543,22 @@ function syncTtsPronunciationEmptyState() {
 }
 
 async function openTtsPronunciationsModal() {
-  openModal("Global TTS Pronunciation Guide", `<div class="muted small"><span class="spinner"></span> Loading pronunciation guide…</div>`);
-  const mb = $("#modal-root .modal-body");
-  if (!mb) return;
+  let mountedModal = null;
+  openModal(
+    "Global TTS Pronunciation Guide",
+    `<div class="muted small"><span class="spinner"></span> Loading pronunciation guide…</div>`,
+    {
+      onMount: (_root, modal) => {
+        mountedModal = modal;
+      },
+    }
+  );
+  const modal = mountedModal || resolveModalElement($("#modal-root"));
+  const mb = modal && typeof modal.querySelector === "function" ? modal.querySelector(".modal-body") : null;
+  if (!mb || !isActiveModalElement(mb)) return;
   try {
     const res = await api("/api/account/tts-pronunciations");
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
     const rules = Array.isArray(res && res.rules) ? res.rules : DEFAULT_TTS_PRONUNCIATIONS;
     if (Array.isArray(res && res.defaults) && res.defaults.length > 0) {
       cachedTtsPronunciationDefaults = res.defaults;
@@ -20316,16 +20577,22 @@ async function openTtsPronunciationsModal() {
         </div>
         <div class="tts-pron-rows" id="tts-pron-rows">${rules.map((r) => renderTtsPronunciationRow(r)).join("")}</div>
         <div class="tts-pron-empty muted small" id="tts-pron-empty" ${rules.length ? "hidden" : ""}>No pronunciation rules configured. Click <strong>+ Add Rule</strong> to add one, or <strong>Save Guide</strong> to keep the guide empty.</div>
-        <div class="tts-pron-footer">
-          <div style="display:flex; gap:8px; flex-wrap:wrap">
-            <button type="button" class="btn small" data-action="add-tts-pron-row">+ Add Rule</button>
-            <button type="button" class="btn small ghost" data-action="reset-tts-pron-defaults">↺ Restore Defaults</button>
-          </div>
-          <button type="submit" class="btn primary">Save Guide</button>
-        </div>
       </form>`;
+    setModalFooter(
+      mb,
+      `<div class="modal-foot-group">
+        <button type="button" class="btn small" data-action="add-tts-pron-row">+ Add Rule</button>
+        <button type="button" class="btn small ghost" data-action="reset-tts-pron-defaults">↺ Restore Defaults</button>
+      </div>
+      <div class="modal-foot-group right">
+        <button type="submit" form="tts-pronunciations-form" class="btn primary">Save Guide</button>
+      </div>`,
+      { className: "modal-foot-split" }
+    );
   } catch (e) {
+    if (!isActiveModalElement(mb) || resolveModalElement(mb) !== modal) return;
     mb.innerHTML = `<div class="muted small">${esc(e.message || String(e))}</div>`;
+    setModalFooter(mb, "");
   }
 }
 
@@ -20346,7 +20613,7 @@ async function saveTtsPronunciations(form) {
     }
     rules.push({ term, spoken });
   }
-  const submitBtn = form.querySelector('button[type="submit"]');
+  const submitBtn = findFormSubmitButton(form);
   if (submitBtn) submitBtn.disabled = true;
   try {
     await api("/api/account/tts-pronunciations", { method: "PUT", body: { rules } });
@@ -27090,12 +27357,12 @@ function openDestroyPodTerminalModal(pod) {
   const name = pod.display_name || pod.slug || "this Pod";
   const body = `
     <p style="margin:0 0 10px">Kill the running <code>tmux</code> session in <strong>${esc(name)}</strong> and terminate all processes running inside it?</p>
-    <p class="muted small" style="margin:0">Any unsaved work or active commands in those terminal panes will stop immediately, and the container will be eligible for idle reaping again.</p>
-    <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:16px">
+    <p class="muted small" style="margin:0">Any unsaved work or active commands in those terminal panes will stop immediately, and the container will be eligible for idle reaping again.</p>`;
+  openModal("Destroy Running tmux Session?", body, {
+    footerHTML: `
       <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
-      <button type="button" class="btn danger" data-action="term-destroy-confirm" data-pod-id="${escAttr(pod.id)}">✕ Kill tmux Session</button>
-    </div>`;
-  openModal("Destroy Running tmux Session?", body);
+      <button type="button" class="btn danger" data-action="term-destroy-confirm" data-pod-id="${escAttr(pod.id)}">✕ Kill tmux Session</button>`,
+  });
 }
 
 async function stopPodTerminal(pod) {
@@ -29357,6 +29624,7 @@ document.addEventListener("click", (e) => {
       const mb = $("#modal-root .modal-body");
       if (up && mb) {
         mb.innerHTML = renderUnlockPodBody(up);
+        setModalFooter(mb, renderUnlockPodFooter(up), { className: "modal-foot-split" });
         if (unlockModalMode === "webauthn") {
           const btn = $("#unlock-touch-btn");
           if (btn) btn.focus();
