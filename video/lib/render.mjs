@@ -24,39 +24,46 @@ const childEnv = () => {
   return env;
 };
 
-// /stage/* is video/stage, /timeline.json is the timeline, the rest is web/.
+// Serves what the stage page needs: /stage/* is video/stage, /timeline.json is
+// the timeline, and anything else is a file of web/ (avatar.js and what it
+// imports). Returns false for a path it does not have.
+export async function serveStage(req, res, getTimeline) {
+  const path = decodeURIComponent(new URL(req.url, "http://x").pathname);
+  if (path === "/timeline.json") {
+    res.writeHead(200, { "Content-Type": TYPES[".json"], "Cache-Control": "no-store" }).end(JSON.stringify(getTimeline()));
+    return true;
+  }
+  const [root, rel] = path.startsWith("/stage/") ? [STAGE_ROOT, path.slice(7)] : [WEB_ROOT, path];
+  let file = normalize(join(root, rel));
+  if (file !== root && !file.startsWith(root + sep)) return false;
+  try {
+    if ((await stat(file)).isDirectory()) file = join(file, "index.html");
+    const body = await readFile(file);
+    res.writeHead(200, { "Content-Type": TYPES[extname(file)] || "application/octet-stream", "Cache-Control": "no-store" });
+    res.end(body);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function serve(timeline) {
   const server = createServer(async (req, res) => {
-    const path = decodeURIComponent(new URL(req.url, "http://x").pathname);
-    if (path === "/timeline.json") {
-      res.writeHead(200, { "Content-Type": TYPES[".json"] }).end(JSON.stringify(timeline));
-      return;
-    }
-    const [root, rel] = path.startsWith("/stage/") ? [STAGE_ROOT, path.slice(7)] : [WEB_ROOT, path];
-    let file = normalize(join(root, rel));
-    if (file !== root && !file.startsWith(root + sep)) {
-      res.writeHead(403).end();
-      return;
-    }
-    try {
-      if ((await stat(file)).isDirectory()) file = join(file, "index.html");
-      res.writeHead(200, { "Content-Type": TYPES[extname(file)] || "application/octet-stream", "Cache-Control": "no-store" });
-      res.end(await readFile(file));
-    } catch {
-      res.writeHead(404).end("not found");
-    }
+    if (!(await serveStage(req, res, () => timeline))) res.writeHead(404).end("not found");
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return server;
 }
 
+// A headless Chromium driven over the DevTools protocol on a pipe (file
+// descriptors 3 and 4, messages ending in a zero byte): no port, no WebSocket.
 class Chrome {
   static async launch({ bin, gpu }) {
     const dir = await mkdtemp(join(tmpdir(), "avatar-video-"));
     const args = [
       "--headless=new",
-      "--remote-debugging-port=0",
+      "--remote-debugging-pipe",
       `--user-data-dir=${dir}`,
       "--no-first-run",
       "--no-default-browser-check",
@@ -70,61 +77,79 @@ class Chrome {
       ...(gpu ? [] : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]),
       "about:blank",
     ];
-    let child;
-    try {
-      child = spawn(bin, args, { env: childEnv(), stdio: ["ignore", "ignore", "pipe"] });
-      await once(child, "spawn");
-    } catch (err) {
-      throw new Error(`cannot start ${bin} (${err.code || err.message}); set CHROME to a Chromium or Chrome binary`);
-    }
-    let log = "";
-    const port = await new Promise((resolvePort, reject) => {
-      child.stderr.on("data", (d) => {
-        log += d;
-        const m = /DevTools listening on ws:\/\/[^:]+:(\d+)\//.exec(log);
-        if (m) resolvePort(m[1]);
+    // The name given, or the first of the usual ones that exists. The last is
+    // the browser in Ratchet's own sandbox image.
+    const names = bin ? [bin] : ["chromium", "chromium-browser", "google-chrome", "ratchet-chromium"];
+    let child = null;
+    for (const name of names) {
+      const c = spawn(name, args, { env: childEnv(), stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] });
+      const ok = await new Promise((res) => {
+        c.once("spawn", () => res(true));
+        c.once("error", () => res(false));
       });
-      child.on("exit", () => reject(new Error("Chromium exited before it was ready:\n" + log.slice(-800))));
-      setTimeout(() => reject(new Error("Chromium did not start within 30 seconds")), 30000);
-    });
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    const page = targets.find((t) => t.type === "page");
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((ok, bad) => {
-      ws.onopen = ok;
-      ws.onerror = () => bad(new Error("cannot connect to Chromium's DevTools socket"));
-    });
-    return new Chrome(child, dir, ws);
+      if (ok) {
+        child = c;
+        break;
+      }
+    }
+    if (!child) {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      throw new Error(`cannot start a browser (tried ${names.join(", ")}); set CHROME to a Chromium or Chrome binary`);
+    }
+    const chrome = new Chrome(child, dir);
+    const { targetInfos } = await chrome.send("Target.getTargets");
+    const page = targetInfos.find((t) => t.type === "page") || (await chrome.send("Target.createTarget", { url: "about:blank" }));
+    chrome.session = (await chrome.send("Target.attachToTarget", { targetId: page.targetId, flatten: true })).sessionId;
+    return chrome;
   }
 
-  constructor(child, dir, ws) {
+  constructor(child, dir) {
     this.child = child;
     this.dir = dir;
-    this.ws = ws;
+    this.session = undefined;
     this.nextId = 0;
     this.waiting = new Map();
     this.problems = [];
-    ws.onmessage = (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.id) {
-        const w = this.waiting.get(msg.id);
-        this.waiting.delete(msg.id);
-        if (msg.error) w.reject(new Error(`${w.method}: ${msg.error.message}`));
-        else w.resolve(msg.result);
-      } else if (msg.method === "Runtime.exceptionThrown") {
-        const d = msg.params.exceptionDetails;
-        this.problems.push(d.exception?.description || d.text);
-      } else if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") {
-        this.problems.push(msg.params.args.map((a) => a.value ?? a.description ?? "").join(" "));
+    let log = "";
+    child.stderr.on("data", (d) => (log = (log + d).slice(-2000)));
+    child.stdio[3].on("error", () => {});
+    child.on("exit", () => {
+      for (const w of this.waiting.values()) w.reject(new Error("the browser exited: " + (log.trim().split("\n").pop() || "no message")));
+      this.waiting.clear();
+    });
+    let pending = [];
+    child.stdio[4].on("data", (chunk) => {
+      let start = 0;
+      for (let end; (end = chunk.indexOf(0, start)) >= 0; start = end + 1) {
+        pending.push(chunk.subarray(start, end));
+        this.receive(JSON.parse(Buffer.concat(pending).toString()));
+        pending = [];
       }
-    };
+      if (start < chunk.length) pending.push(chunk.subarray(start));
+    });
+  }
+
+  receive(msg) {
+    if (msg.id) {
+      const w = this.waiting.get(msg.id);
+      this.waiting.delete(msg.id);
+      if (!w) return;
+      if (msg.error) w.reject(new Error(`${w.method}: ${msg.error.message}`));
+      else w.resolve(msg.result);
+    } else if (msg.method === "Runtime.exceptionThrown") {
+      const d = msg.params.exceptionDetails;
+      this.problems.push(d.exception?.description || d.text);
+    } else if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") {
+      this.problems.push(msg.params.args.map((a) => a.value ?? a.description ?? "").join(" "));
+    }
   }
 
   send(method, params = {}) {
     const id = ++this.nextId;
     return new Promise((resolveSend, reject) => {
+      if (this.child.exitCode != null) return reject(new Error("the browser is not running"));
       this.waiting.set(id, { resolve: resolveSend, reject, method });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      this.child.stdio[3].write(JSON.stringify({ id, method, params, sessionId: this.session }) + "\0");
     });
   }
 
@@ -135,11 +160,6 @@ class Chrome {
   }
 
   async close() {
-    try {
-      this.ws.close();
-    } catch {
-      /* already closed */
-    }
     this.child.kill();
     await rm(this.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
   }
@@ -184,7 +204,7 @@ export async function render(timeline, pcm, opts) {
     wav = join(chrome.dir, "audio.wav");
     await writeFile(wav, wavBytes(pcm.subarray(Math.round((first / fps) * SAMPLE_RATE), Math.round((last / fps) * SAMPLE_RATE))));
     ffmpeg = spawn(
-      "ffmpeg",
+      opts.ffmpeg || "ffmpeg",
       ["-y", "-loglevel", "error", "-f", "image2pipe", "-framerate", String(fps), "-c:v", "png", "-i", "-", "-i", wav,
         "-c:v", "libx264", "-preset", "medium", "-crf", String(opts.crf), "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest", opts.out],
@@ -193,7 +213,7 @@ export async function render(timeline, pcm, opts) {
     let ffErr = "";
     ffmpeg.stderr.on("data", (d) => (ffErr += d));
     const done = new Promise((ok, bad) => {
-      ffmpeg.on("error", (err) => bad(new Error(`cannot run ffmpeg: ${err.message}`)));
+      ffmpeg.on("error", (err) => bad(new Error(`cannot run ffmpeg (${err.code || err.message}); install it, or set FFMPEG to the binary`)));
       ffmpeg.on("exit", (code) => (code === 0 ? ok() : bad(new Error("ffmpeg failed: " + ffErr.trim().slice(-600)))));
     });
     done.catch(() => {});

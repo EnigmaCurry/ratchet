@@ -6,6 +6,7 @@
 //   node video/cli.mjs still SCRIPT --at 12.5 [-o frame.png]
 //   node video/cli.mjs check SCRIPT
 //   node video/cli.mjs converse SETUP [-o script.txt] [--render]
+//   node video/cli.mjs studio SCRIPT [--port 3000]
 
 import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -16,7 +17,9 @@ import { Aligner } from "./lib/align.mjs";
 import { converse } from "./lib/converse.mjs";
 import { render } from "./lib/render.mjs";
 import { ScriptError, parseScript } from "./lib/script.mjs";
+import { startStudio } from "./lib/studio.mjs";
 import { buildTimeline } from "./lib/timeline.mjs";
+import { Takes } from "./lib/takes.mjs";
 import { Speech } from "./lib/tts.mjs";
 import { closeTunnels } from "./lib/tunnel.mjs";
 
@@ -27,6 +30,10 @@ const USAGE = `Usage:
   cli.mjs still SCRIPT --at SECONDS [-o FILE.png]  one frame, to check the look
   cli.mjs check SCRIPT                             parse only, and list the lines
   cli.mjs converse SETUP [-o SCRIPT.txt]           let the cast's language models write the script
+  cli.mjs studio SCRIPT [--port N]                 audition the speech clips in a browser, then render
+
+Options for studio:
+  --port N            port on 127.0.0.1 (default 3000)
 
 Options for converse:
   --turns N           turns each (default 6, or the setup's @set turns)
@@ -43,7 +50,7 @@ Options for render and still:
   --gpu               let Chromium use the GPU instead of software rendering
 
 Environment (or video/.env): CARAMEL_URL, CARAMEL_API_KEY, PHONON_URL, STT_URL,
-STT_API_KEY, CHROME, LLM_URL, LLM_MODEL, LLM_API_KEY. Addresses may be http(s):// or ssh://host:port.`;
+STT_API_KEY, CHROME, FFMPEG, LLM_URL, LLM_MODEL, LLM_API_KEY. Addresses may be http(s):// or ssh://host:port.`;
 
 // video/.env holds addresses for this machine; real environment variables win.
 function loadEnv() {
@@ -81,6 +88,7 @@ async function main() {
         crf: { type: "string", default: "17" },
         gpu: { type: "boolean" },
         turns: { type: "string" },
+        port: { type: "string", default: "3000" },
         render: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -91,7 +99,7 @@ async function main() {
   const { values: opt, positionals } = parsed;
   let [cmd, file] = positionals;
   if (opt.help || !cmd) return console.log(USAGE);
-  if (!["render", "still", "check", "converse"].includes(cmd) || !file) return fail("expected render, still, check or converse, and a file\n\n" + USAGE);
+  if (!["render", "still", "check", "converse", "studio"].includes(cmd) || !file) return fail("expected render, still, check, converse or studio, and a file\n\n" + USAGE);
   const num = (name, { min = 0, whole = false } = {}) => {
     if (opt[name] == null) return undefined;
     const v = Number(opt[name]);
@@ -100,6 +108,7 @@ async function main() {
   };
 
   let script;
+  let keepOpen = false; // the studio keeps its tunnels for as long as it runs
   try {
     if (cmd === "converse") {
       const header = await readFile(file, "utf8");
@@ -136,7 +145,23 @@ async function main() {
 
     const env = loadEnv();
     const cacheDir = join(here, ".cache");
-    const speech = new Speech({ env, cacheDir, seed: script.settings.seed });
+    if (cmd === "studio") {
+      const { url } = await startStudio({
+        scriptPath: file,
+        env,
+        cacheDir,
+        port: num("port", { whole: true }),
+        fps: num("fps", { min: 1, whole: true }),
+        align: !opt["no-align"],
+        out: opt.output,
+        renderOpts: { scale, crf: range.crf, chrome: env.CHROME, ffmpeg: env.FFMPEG, gpu: !!opt.gpu },
+      });
+      console.log(`studio: ${url}\n(in a Ratchet Pod: open Preview and enter port ${new URL(url).port}; Ctrl+C stops it)`);
+      keepOpen = true;
+      return;
+    }
+    const speech = new Speech({ env, cacheDir });
+    const takes = await Takes.load(resolve(file));
     const aligner = new Aligner({ env, cacheDir, enabled: !opt["no-align"] });
     if (!aligner.url && !opt["no-align"]) console.warn("STT_URL is not set: word timing will be estimated");
 
@@ -145,6 +170,7 @@ async function main() {
       speech,
       aligner,
       fps,
+      takes,
       onProgress: (n, of) => process.stderr.write(`\rspeech: line ${n} of ${of}   `),
     });
     process.stderr.write("\n");
@@ -161,7 +187,8 @@ async function main() {
       ...range,
       still: cmd === "still" ? range.still : undefined,
       scale,
-      chrome: env.CHROME || "chromium",
+      chrome: env.CHROME,
+      ffmpeg: env.FFMPEG,
       gpu: !!opt.gpu,
       onProgress: (n, of) => {
         if (n % 10 === 0 || n === of) process.stderr.write(`\rframes: ${n} of ${of}   `);
@@ -173,8 +200,14 @@ async function main() {
     if (err instanceof ScriptError || !process.env.DEBUG) return fail(err.message);
     throw err;
   } finally {
-    closeTunnels();
+    if (!keepOpen) closeTunnels();
   }
 }
 
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    closeTunnels();
+    process.exit(130);
+  });
+}
 await main();

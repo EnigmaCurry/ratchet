@@ -138,7 +138,11 @@ function analyse(pcm, frames, fps) {
   return { rms, low, high };
 }
 
-export async function buildTimeline(script, { speech, aligner, fps, onProgress }) {
+// takes: a Takes (lib/takes.mjs) choosing each clip's seed, or nothing for the defaults.
+export async function buildTimeline(script, { speech, aligner, fps, takes, onProgress }) {
+  const scriptSeed = script.settings.seed ?? 1;
+  takes?.begin();
+  const clipList = []; // what the studio shows: one entry per speech request
   const gap = Math.round(((script.settings.gap ?? 300) / 1000) * SAMPLE_RATE);
   const lead = Math.round(((script.settings.lead ?? 700) / 1000) * SAMPLE_RATE);
   const tail = Math.round(((script.settings.tail ?? 1000) / 1000) * SAMPLE_RATE);
@@ -171,9 +175,13 @@ export async function buildTimeline(script, { speech, aligner, fps, onProgress }
         cursor += Math.round((g.silence / 1000) * SAMPLE_RATE);
         continue;
       }
-      const pcm = await speech.synth(g.parts.join(" "), voice, g.tone);
+      const text = g.parts.join(" ");
+      const key = takes ? takes.key(voice, g.tone, text) : null;
+      const take = takes ? takes.get(key, scriptSeed) : { seed: script.settings.seed ?? null, locked: false, takes: [] };
+      const pcm = await speech.synth(text, voice, g.tone, take.seed);
       const timed = await aligner.align(g.words, pcm);
       const at = sec(cursor);
+      clipList.push({ key, line: n, speaker: line.speaker, voice, tone: g.tone, text, words: g.words.join(" "), start: at, end: at + sec(pcm.length), ...take });
       for (const m of g.marks) pending.push({ mark: m, t: at + timed[m.word].start });
       for (const w of timed) words.push({ text: w.text, start: at + w.start, end: at + w.end });
       clips.push({ at: cursor, pcm });
@@ -208,7 +216,8 @@ export async function buildTimeline(script, { speech, aligner, fps, onProgress }
       fps,
       frames,
       duration: sec(total),
-      seed: script.settings.seed ?? 1,
+      seed: scriptSeed,
+      clips: clipList,
       cast: script.castOrder.map((id) => script.cast[id]),
       utterances,
       shots,

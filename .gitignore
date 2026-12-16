@@ -22,3 +22,6 @@ result-*
 # Avatar videos: cached speech, word timings and rendered output
 video/.cache/
 video/out/
+
+# Per-script takes written by the studio are kept with the script; examples ship without them
+video/examples/*.takes.json

@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { estimateWords, matchWords } from "./align.mjs";
 import { cleanTurn } from "./converse.mjs";
 import { ScriptError, parseScript } from "./script.mjs";
+import { Takes } from "./takes.mjs";
 
 test("a caramel.py script parses with the built-in cast", () => {
   const s = parseScript("# hi\nMAN (serious): We need to talk.\nWOMAN: Oh? [excited] Really? [pause 500]\n  More.\n");
@@ -73,4 +74,20 @@ test("a setup file has a cast and no lines", () => {
   assert.equal(s.settings.turns, 3);
   assert.equal(s.cast.A.stance, "Be firm.");
   assert.equal(s.cast.B.url, "http://x/v1");
+});
+
+test("takes: default seeds are stable, re-rolls are remembered, repeats get their own key", () => {
+  const t = new Takes("/nowhere/x.takes.json");
+  t.begin();
+  const a = t.key("v", "normal", "Hello.");
+  const b = t.key("v", "normal", "Hello.");
+  assert.notEqual(a, b);
+  t.begin();
+  assert.equal(t.key("v", "normal", "Hello."), a);
+  const first = t.get(a, 7);
+  assert.deepEqual(t.get(a, 7), first);
+  assert.notEqual(t.get(a, 8).seed, first.seed);
+  t.set(a, 7, { seed: 123 });
+  t.set(a, 7, { locked: true });
+  assert.deepEqual(t.get(a, 7), { seed: 123, locked: true, takes: [first.seed, 123] });
 });

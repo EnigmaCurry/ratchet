@@ -44,17 +44,18 @@ async function post(url, body, key) {
 }
 
 export class Speech {
-  constructor({ env, cacheDir, seed }) {
+  constructor({ env, cacheDir }) {
     this.env = env;
     this.cacheDir = join(cacheDir, "tts");
-    this.seed = seed;
     this.made = 0;
     this.cached = 0;
   }
 
-  // Returns Int16Array, 48 kHz mono.
-  async synth(text, voice, tone) {
-    const request = { text, voice, tone: isCaramel(voice) ? tone : "", seed: this.seed ?? null };
+  // Returns Int16Array, 48 kHz mono. The seed picks the reading: on Caramel the
+  // same seed gives the same audio. Phonon is not sent it, but a new seed still
+  // asks again rather than answering from the cache.
+  async synth(text, voice, tone, seed = null) {
+    const request = { text, voice, tone: isCaramel(voice) ? tone : "", seed };
     const key = createHash("sha256").update(JSON.stringify(request)).digest("hex").slice(0, 32);
     const file = join(this.cacheDir, key + ".pcm");
     try {
@@ -71,7 +72,7 @@ export class Speech {
       if (!base) throw new Error("CARAMEL_URL is not set (the Caramel server address, e.g. http://host:port)");
       if (!apiKey) throw new Error("CARAMEL_API_KEY is not set");
       const body = { input: text, voice, tone, response_format: "pcm" };
-      if (this.seed != null) body.seed = this.seed;
+      if (seed != null) body.seed = seed;
       const root = (await resolveBase(base, "63983", "")).replace(/\/v1$/, "");
       pcm = (await post(root + "/v1/audio/speech", body, apiKey)).pcm;
     } else {

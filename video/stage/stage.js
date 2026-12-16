@@ -96,7 +96,11 @@ function drawCaption(t, speakerNow) {
 
 window.stage = {
   frames: tl.frames,
-  frame(i) {
+  fps: tl.fps,
+  // clock: milliseconds for the avatars' own motion. The renderer leaves it out
+  // (frame time); a live player passes real time, which never runs backwards
+  // when the viewer seeks.
+  frame(i, clock) {
     const t = i / tl.fps;
     const shot = at(tl.shots, t, "t") || tl.shots[0];
     applyShot(shot);
@@ -112,7 +116,7 @@ window.stage = {
       c.frame.classList.toggle("dim", shot.mode === "split" && !!u && u.speaker !== c.id);
     }
     drawCaption(t, !!u);
-    window.__vt.step(t * 1000);
+    window.__vt.step(clock ?? t * 1000);
     return true;
   },
 };

@@ -16,7 +16,8 @@ just avatar-video render video/examples/park.txt
 
 ## Requirements
 
-- Node 22 or newer, `ffmpeg`, and Chromium or Chrome (`CHROME` names the binary)
+- Node 20 or newer, `ffmpeg` (`FFMPEG` names the binary), and Chromium or Chrome
+  (`CHROME` names the binary)
 - A speech server: Caramel, Phonon, or both
 - Optional: Ratchet's transcription sidecar (`deploy/transcribe`), for exact
   word timing
@@ -30,6 +31,7 @@ just avatar-video render SCRIPT [-o FILE.mp4]      # the whole video
 just avatar-video still SCRIPT --at 12.5           # one frame as a PNG
 just avatar-video check SCRIPT                     # parse only; no servers needed
 just avatar-video converse SETUP [--render]        # let language models write the script
+just avatar-video studio SCRIPT [--port 3000]      # audition the speech in a browser, then render
 ```
 
 | Option | Meaning |
@@ -93,6 +95,63 @@ listener is dimmed.
 
 Scripts written for the two-voice player this grew out of work unchanged: `MAN`
 and `WOMAN` (or `MALE` and `FEMALE`) are a built-in cast.
+
+## Studio: auditioning the speech
+
+The speech model is uneven: the same words come out well on one try and badly
+on the next. The studio is a local web page for sorting that out before the
+video is rendered.
+
+```sh
+just avatar-video studio video/examples/park.txt --port 3000
+# studio: http://127.0.0.1:3000/
+```
+
+It makes a first pass of all the speech, then shows:
+
+- **A live preview.** The same stage the renderer films, played in your browser
+  in real time with the audio. Nothing is rendered for it, so it is ready as
+  soon as the speech is, and it follows every change.
+- **A timeline** with one lane per character and a block per speech clip.
+  Click a block to hear it; click empty space to move the playhead.
+- **The clips**, in order. A clip is one request to the speech server: a line,
+  or a part of a line where the tone changes. For each:
+  - **Play** plays just that clip in the preview.
+  - **Re-roll (bad)** asks for a new reading and plays it when it arrives.
+  - **Lock (good)** keeps the reading. A locked clip cannot be re-rolled until
+    it is unlocked.
+  - **‹ take n of m ›** goes back to an earlier reading. Every take is kept.
+- **Re-roll unlocked** re-rolls every clip that is not locked, and **Lock all**
+  locks them all.
+- **Final render** renders the MP4 in the background (to `video/out/`, or the
+  `-o` file) with a progress bar, and then links to it. `--width`, `--crf`,
+  `--fps` and `--gpu` apply to it.
+- **Reload script** reads the script file again after you edit it. Clips whose
+  words did not change keep their takes and locks.
+
+Keys: `↑` `↓` choose a clip, `Space` plays it, `L` locks, `R` re-rolls,
+`P` previews the whole video.
+
+The choices are saved beside the script as `<script>.takes.json`, and
+`render` uses them, so a later `just avatar-video render` gives the video you
+approved. A re-roll is a new random seed for that clip; on Caramel a seed
+always gives the same audio. Without a takes file each clip's seed follows
+from the script's `seed` and the clip's words.
+
+The studio listens on `127.0.0.1` only and has no login.
+
+### In a Ratchet Pod
+
+The studio is made to run in a Pod and be used through
+[Pod Preview](../docs/setup.md#pod-preview): start it in the Pod's terminal,
+open **🌐 Preview**, and enter the port. The Pod needs:
+
+- this repository and Node 20 or newer;
+- Chromium: the sandbox image's `ratchet-chromium` is found automatically;
+- `ffmpeg` with x264 and AAC for the final render (the preview and auditions
+  work without it). The sandbox image does not have one; put a build somewhere
+  and name it in `FFMPEG`;
+- network access to the speech server, and its address and key in `video/.env`.
 
 ## Conversations written by language models
 
@@ -160,7 +219,8 @@ environment wins).
 | `CARAMEL_URL`, `CARAMEL_API_KEY` | Caramel server and its bearer key |
 | `PHONON_URL` | Phonon server, for voices that are not Caramel's |
 | `STT_URL`, `STT_API_KEY` | Transcription sidecar, e.g. `http://127.0.0.1:8091/v1` |
-| `CHROME` | Browser binary (default `chromium`) |
+| `CHROME` | Browser binary (default: the first found of `chromium`, `chromium-browser`, `google-chrome`, `ratchet-chromium`) |
+| `FFMPEG` | ffmpeg binary (default `ffmpeg`) |
 | `LLM_URL`, `LLM_MODEL`, `LLM_API_KEY` | Defaults for `brain=openai` characters |
 
 An address may be `ssh://[user@]host[:port]`, the form Ratchet itself accepts:
@@ -191,7 +251,7 @@ asking anything.
    ffmpeg with the audio. Rendering is slower than real time (roughly 7 frames
    a second with software rendering) and drops no frames.
 
-The same script, seed and cached speech give the same video.
+The same script, seed and takes give the same video.
 
 ## Limits
 
@@ -213,6 +273,8 @@ The same script, seed and cached speech give the same video.
 | `lib/align.mjs` | Word timing: alignment and the estimate |
 | `lib/timeline.mjs` | Audio track, captions, shots and mouth data |
 | `lib/render.mjs` | Chromium driver and ffmpeg |
+| `lib/takes.mjs` | Which reading of each clip is used |
+| `lib/studio.mjs`, `studio/` | The studio server and its page |
 | `lib/tunnel.mjs` | `ssh://` addresses |
 | `stage/` | The page that is filmed |
 | `examples/` | Sample scripts |

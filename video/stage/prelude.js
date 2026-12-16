@@ -2,11 +2,16 @@
 // away from the browser so a video frame depends only on its number:
 //
 //   - performance.now(), Date.now() and requestAnimationFrame follow a virtual
-//     clock that only window.top.__vt.step(ms) moves;
+//     clock that only the stage's __vt.step(ms) moves;
 //   - Math.random() is seeded (per frame name, so the avatars differ);
 //   - CSS animations and transitions are paused and moved by the same clock.
+//
+// The stage page sets window.__stage before loading this; an actor frame uses
+// its parent's clock. (window.top is not used: the stage may itself be framed,
+// by the studio or by a page of another origin.)
 (() => {
-  const top = window.top;
+  const top = window.__stage ? window : window.parent;
+  window.__realRAF = window.requestAnimationFrame.bind(window);
   if (top === window) {
     top.__vt = {
       now: 0,
