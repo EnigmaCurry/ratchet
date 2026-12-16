@@ -12029,6 +12029,7 @@ function openPodModal(existing, opts = {}) {
           ${field("Max Memory (MB)", `<input type="number" name="memory_limit_mb" min="0" step="64" ${memMaxAttr} value="${escAttr(initMem)}" placeholder="Unlimited">`, memHint)}
         </div>
         ${renderPodExtraPackagesSection(p, { isNew })}
+        ${renderPodFirewallSection(p, { isNew })}
         ${
           !isNew && lockedNow
             ? field(
@@ -12137,6 +12138,7 @@ function openPodModal(existing, opts = {}) {
       if (slugInp) slugInp.addEventListener("input", syncSSHHint);
       syncSSHHint();
       wirePodExtraPackagesControls(root, p, { isNew });
+      wirePodFirewallControls(root, p, { isNew });
       const form = root.querySelector("form");
       if (form) {
         form.addEventListener(
@@ -12899,6 +12901,635 @@ async function buildPodPackages(podId, root = $("#modal-root"), { clear = false 
     if (inputEl) {
       inputEl.readOnly = false;
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 9a1c. Pod Network / Firewall (nftables)
+// ---------------------------------------------------------------------------
+
+const POD_FW_MODES = ["standard", "strict", "offline"];
+const POD_FW_PROTOS = ["any", "tcp", "udp", "icmp"];
+const MAX_POD_FW_RULES = 64;
+const MAX_POD_FW_COMMENT_CHARS = 120;
+const podFirewallApplyInFlight = new Set();
+
+function podFirewallModeMeta(mode) {
+  switch (String(mode || "").toLowerCase()) {
+    case "strict":
+      return {
+        mode: "strict",
+        status: "Strict · Allowlist only",
+        pillClass: "pill active",
+        note: "Default-deny all outbound traffic except explicit Allow Rules below (plus DNS when Allow DNS is enabled).",
+      };
+    case "offline":
+      return {
+        mode: "offline",
+        status: "Offline · Air-gapped",
+        pillClass: "pill reaped",
+        note: "Zero external network access (air-gapped Docker network with Internal: true), including DNS. In-Pod loopback (127.0.0.1 / ::1) remains available.",
+      };
+    default:
+      return {
+        mode: "standard",
+        status: "Standard · Block LAN",
+        pillClass: "pill active",
+        note: "Public internet allowed; all private LAN, Tailscale, and link-local/metadata CIDRs are blocked unless explicitly allowlisted below.",
+      };
+  }
+}
+
+function normalizePodEgressPolicy(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const m = String(src.mode || "").trim().toLowerCase();
+  const mode = POD_FW_MODES.includes(m) ? m : "standard";
+  const allowDNS = typeof src.allow_dns === "boolean" ? src.allow_dns : true;
+  const normRule = (r) => {
+    const obj = r && typeof r === "object" ? r : {};
+    const p = String(obj.protocol || "").trim().toLowerCase();
+    const protocol = POD_FW_PROTOS.includes(p) ? p : "any";
+    const port = Number.isInteger(Number(obj.port)) && Number(obj.port) > 0 ? Number(obj.port) : 0;
+    const portEnd =
+      port > 0 && Number.isInteger(Number(obj.port_end)) && Number(obj.port_end) > port
+        ? Number(obj.port_end)
+        : 0;
+    return {
+      cidr: String(obj.cidr || "").trim(),
+      protocol,
+      port,
+      port_end: portEnd,
+      comment: stripPodFirewallControlChars(obj.comment).trim(),
+    };
+  };
+  return {
+    mode,
+    allow_dns: allowDNS,
+    allow_rules: Array.isArray(src.allow_rules) ? src.allow_rules.map(normRule) : [],
+    deny_rules: Array.isArray(src.deny_rules) ? src.deny_rules.map(normRule) : [],
+  };
+}
+
+function stripPodFirewallControlChars(val) {
+  return String(val ?? "").replace(/[\x00-\x1f\x7f]/g, "");
+}
+
+function formatPodFirewallPortInput(rule) {
+  if (!rule) return "";
+  const port = Number(rule.port) || 0;
+  const portEnd = Number(rule.port_end) || 0;
+  if (port <= 0) return "";
+  if (portEnd > port) return `${port}-${portEnd}`;
+  return String(port);
+}
+
+function parsePodFirewallPortInput(rawText, protocol) {
+  const text = String(rawText ?? "").trim();
+  if (!text) return { ok: true, port: 0, port_end: 0 };
+  const proto = String(protocol || "any").trim().toLowerCase();
+  if (proto !== "tcp" && proto !== "udp") {
+    return { ok: false, error: `Port can only be set when protocol is "tcp" or "udp" (not "${proto}").` };
+  }
+  const m = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(text);
+  if (!m) {
+    return { ok: false, error: `Invalid port or range "${text}": use e.g. 3000 or 8000-8099.` };
+  }
+  const p1 = Number(m[1]);
+  const hasEnd = m[2] !== undefined;
+  const p2 = hasEnd ? Number(m[2]) : 0;
+  if (!Number.isInteger(p1) || p1 < 1 || p1 > 65535) {
+    return { ok: false, error: `Port ${m[1]} must be between 1 and 65535.` };
+  }
+  if (hasEnd) {
+    if (!Number.isInteger(p2) || p2 < 1 || p2 > 65535) {
+      return { ok: false, error: `Port range end ${m[2]} must be between 1 and 65535.` };
+    }
+    if (p2 < p1) {
+      return { ok: false, error: `Port range end (${p2}) must be >= start (${p1}).` };
+    }
+  }
+  return { ok: true, port: p1, port_end: hasEnd && p2 > p1 ? p2 : 0 };
+}
+
+function isValidPodFirewallCIDROrIP(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || /[\s\x00-\x1f\x7f]/.test(s)) return false;
+  const parts = s.split("/");
+  if (parts.length > 2) return false;
+  const addr = parts[0];
+  const prefixStr = parts.length === 2 ? parts[1] : null;
+  if (!addr) return false;
+  if (prefixStr !== null && !/^\d{1,3}$/.test(prefixStr)) return false;
+
+  if (!addr.includes(":")) {
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(addr);
+    if (!v4) return false;
+    for (let i = 1; i <= 4; i++) {
+      const n = Number(v4[i]);
+      if (n < 0 || n > 255) return false;
+    }
+    if (prefixStr !== null) {
+      const plen = Number(prefixStr);
+      if (plen < 0 || plen > 32) return false;
+    }
+    return true;
+  }
+
+  // IPv6 literal (no zone identifiers, hex/colons/optional v4-mapped dots only)
+  if (!/^[0-9a-fA-F:.]+$/.test(addr)) return false;
+  if ((addr.match(/:/g) || []).length < 2) return false;
+  if ((addr.match(/::/g) || []).length > 1) return false;
+  if (prefixStr !== null) {
+    const plen = Number(prefixStr);
+    if (plen < 0 || plen > 128) return false;
+  }
+  return true;
+}
+
+function isPodFirewallRuleRowUntouched(rowEl) {
+  if (!rowEl) return false;
+  if (rowEl.dataset && rowEl.dataset.fwUntouched === "1") return true;
+  return Boolean(rowEl._fwUntouched);
+}
+
+function isPodFirewallRuleBlank(r, isAllow = false) {
+  if (!r || typeof r !== "object") return true;
+  const cidr = String(r.cidr ?? "").trim();
+  const portText = String(r.portText !== undefined ? r.portText : formatPodFirewallPortInput(r)).trim();
+  const comment = stripPodFirewallControlChars(r.comment).trim();
+  if (cidr || portText || comment) return false;
+  if (isAllow) return true;
+  const proto = String(r.protocol || "any").trim().toLowerCase() || "any";
+  return Boolean(r.untouched) || proto === "any";
+}
+
+function validatePodFirewallDraft(draft) {
+  const src = draft && typeof draft === "object" ? draft : {};
+  const mode = String(src.mode || "standard").trim().toLowerCase();
+  if (!POD_FW_MODES.includes(mode)) {
+    return { ok: false, error: `Invalid firewall mode "${src.mode}".` };
+  }
+  if (mode === "offline") {
+    return {
+      ok: true,
+      policy: {
+        mode: "offline",
+        allow_rules: [],
+        deny_rules: [],
+      },
+    };
+  }
+  const allowDNS = src.allow_dns !== false;
+  const rawAllow = (Array.isArray(src.allow_rules) ? src.allow_rules : []).filter((r) => !isPodFirewallRuleBlank(r, true));
+  const rawDeny = (Array.isArray(src.deny_rules) ? src.deny_rules : []).filter((r) => !isPodFirewallRuleBlank(r, false));
+
+  if (rawAllow.length > MAX_POD_FW_RULES) {
+    return { ok: false, error: `Too many Allow Rules (maximum ${MAX_POD_FW_RULES}).` };
+  }
+  if (rawDeny.length > MAX_POD_FW_RULES) {
+    return { ok: false, error: `Too many Deny Rules (maximum ${MAX_POD_FW_RULES}).` };
+  }
+
+  const cleanRule = (r, isAllow, idx) => {
+    const label = `${isAllow ? "Allow" : "Deny"} rule #${idx + 1}`;
+    const cidr = String((r && r.cidr) ?? "").trim();
+    if (!cidr) {
+      if (isAllow) {
+        return {
+          ok: false,
+          error: `${label}: CIDR or IP is required (specify 0.0.0.0/0 or ::/0 explicitly to allow all addresses).`,
+        };
+      }
+    } else if (!isValidPodFirewallCIDROrIP(cidr)) {
+      return { ok: false, error: `${label}: invalid IPv4/IPv6 address or CIDR "${cidr}".` };
+    }
+
+    const proto = String((r && r.protocol) || "any").trim().toLowerCase();
+    if (!POD_FW_PROTOS.includes(proto)) {
+      return { ok: false, error: `${label}: invalid protocol "${proto}".` };
+    }
+
+    const portRes = parsePodFirewallPortInput(r && r.portText !== undefined ? r.portText : formatPodFirewallPortInput(r), proto);
+    if (!portRes.ok) {
+      return { ok: false, error: `${label}: ${portRes.error}` };
+    }
+
+    if (!cidr && proto === "any" && portRes.port === 0) {
+      return { ok: false, error: `${label}: specify at least a CIDR/IP, protocol, or port.` };
+    }
+
+    const comment = stripPodFirewallControlChars(r && r.comment).trim();
+    if (Array.from(comment).length > MAX_POD_FW_COMMENT_CHARS) {
+      return { ok: false, error: `${label}: note exceeds ${MAX_POD_FW_COMMENT_CHARS} characters.` };
+    }
+
+    const out = { protocol: proto };
+    if (cidr) out.cidr = cidr;
+    if (portRes.port > 0) out.port = portRes.port;
+    if (portRes.port_end > 0) out.port_end = portRes.port_end;
+    if (comment) out.comment = comment;
+    return { ok: true, rule: out };
+  };
+
+  const allowRules = [];
+  for (let i = 0; i < rawAllow.length; i++) {
+    const res = cleanRule(rawAllow[i], true, i);
+    if (!res.ok) return res;
+    allowRules.push(res.rule);
+  }
+
+  const denyRules = [];
+  for (let i = 0; i < rawDeny.length; i++) {
+    const res = cleanRule(rawDeny[i], false, i);
+    if (!res.ok) return res;
+    denyRules.push(res.rule);
+  }
+
+  const policy = {
+    mode,
+    allow_rules: allowRules,
+    deny_rules: denyRules,
+  };
+  if (mode === "strict") {
+    policy.allow_dns = Boolean(allowDNS);
+  }
+  return { ok: true, policy };
+}
+
+function renderPodFirewallRuleRowHTML(rule, kind) {
+  const r = rule && typeof rule === "object" ? rule : {};
+  const proto = POD_FW_PROTOS.includes(String(r.protocol || "").toLowerCase())
+    ? String(r.protocol).toLowerCase()
+    : "any";
+  const portDisabled = proto === "any" || proto === "icmp";
+  const portVal = portDisabled ? "" : formatPodFirewallPortInput(r);
+  const cidrPlaceholder = kind === "deny" ? "Any IP (or CIDR)" : "10.13.17.11/32";
+  const protoOpts = POD_FW_PROTOS.map(
+    (p) => `<option value="${escAttr(p)}" ${p === proto ? "selected" : ""}>${esc(p)}</option>`
+  ).join("");
+  return `<div class="pod-fw-rule-row" data-fw-rule-row="${escAttr(kind)}">
+    <input type="text" class="mono pod-fw-cidr" data-fw-field="cidr" placeholder="${escAttr(cidrPlaceholder)}" value="${escAttr(r.cidr || "")}" aria-label="CIDR or IP">
+    <select class="pod-fw-proto" data-fw-field="protocol" aria-label="Protocol">${protoOpts}</select>
+    <input type="text" class="mono pod-fw-port" data-fw-field="port" placeholder="Port / range" value="${escAttr(portVal)}" ${portDisabled ? "disabled" : ""} aria-label="Port or port range">
+    <input type="text" class="pod-fw-comment" data-fw-field="comment" maxlength="120" placeholder="Note (optional)" value="${escAttr(r.comment || "")}" aria-label="Note">
+    <button type="button" class="btn small ghost pod-fw-remove-btn" data-action="pod-fw-remove-rule" title="Remove rule" aria-label="Remove rule">×</button>
+  </div>`;
+}
+
+function renderPodFirewallSection(pod, { isNew = false } = {}) {
+  if (isNew) {
+    return `<div class="field pod-firewall-field">
+      <label>Network / Firewall (<code>nftables</code>)</label>
+      <div class="vault-pod-box small muted" data-new-pod-firewall="1">New Pods start in <b>Standard (Block LAN)</b> kernel-enforced firewall mode by default. Configure Strict allowlist mode, Offline air-gap, or CIDR/port allow &amp; deny rules in <b>Pod Settings → Runtime</b>.</div>
+    </div>`;
+  }
+  const locked = isPodLocked(pod);
+  const norm = normalizePodEgressPolicy(pod.egress_policy);
+  const meta = podFirewallModeMeta(norm.mode);
+
+  if (!isPodOwner(pod)) {
+    const modeNote = !locked ? ` Active mode: <b>${esc(meta.status)}</b>.` : "";
+    return `<div class="field pod-firewall-field">
+      <label>Network / Firewall (<code>nftables</code>)</label>
+      <div class="vault-pod-box small muted" data-non-owner-firewall="1">Only Pod owners can configure or modify network firewall rules.${modeNote}</div>
+    </div>`;
+  }
+  if (locked) {
+    return `<div class="field pod-firewall-field">
+      <label>Network / Firewall (<code>nftables</code>)</label>
+      <div class="vault-pod-box small muted" data-locked-firewall="1">${POD_LOCKED_EMOJI} Encrypted Pod is locked — unlock this Pod to view or modify network firewall rules.</div>
+    </div>`;
+  }
+
+  const applying = podFirewallApplyInFlight.has(pod.id);
+  const allowRowsHTML = norm.allow_rules.map((r) => renderPodFirewallRuleRowHTML(r, "allow")).join("");
+  const denyRowsHTML = norm.deny_rules.map((r) => renderPodFirewallRuleRowHTML(r, "deny")).join("");
+
+  return `<div class="field pod-firewall-field" data-pod-firewall-card="${escAttr(pod.id)}">
+    <div class="pod-firewall-head">
+      <label for="pod-firewall-mode-select">Network / Firewall (<code>nftables</code>)</label>
+      <span class="${meta.pillClass}" id="pod-firewall-status">${esc(meta.status)}</span>
+    </div>
+    <div class="pod-firewall-box">
+      <div class="pod-firewall-mode-row">
+        <select id="pod-firewall-mode-select" ${applying ? "disabled" : ""}>
+          <option value="standard" ${norm.mode === "standard" ? "selected" : ""}>Standard (Block LAN)</option>
+          <option value="strict" ${norm.mode === "strict" ? "selected" : ""}>Strict (Allowlist only)</option>
+          <option value="offline" ${norm.mode === "offline" ? "selected" : ""}>Offline (Air-gapped)</option>
+        </select>
+        <label class="pod-firewall-dns-toggle" id="pod-firewall-dns-wrap" ${norm.mode === "strict" ? "" : "hidden"}>
+          <input type="checkbox" id="pod-firewall-allow-dns" ${norm.allow_dns ? "checked" : ""} ${applying ? "disabled" : ""}>
+          <span>Allow DNS</span>
+        </label>
+      </div>
+      <div class="hint pod-firewall-mode-note" id="pod-firewall-mode-note">${esc(meta.note)}</div>
+
+      <div class="pod-firewall-rules-wrap" id="pod-firewall-rules-wrap" ${norm.mode === "offline" ? "hidden" : ""}>
+        <div class="pod-firewall-group">
+          <div class="pod-firewall-group-head">
+            <span class="pod-firewall-group-title">Allow Rules</span>
+            <button type="button" class="btn small ghost" id="pod-fw-add-allow-btn" data-action="pod-fw-add-allow" data-pod-id="${escAttr(pod.id)}" ${applying ? "disabled" : ""}>+ Add Allow Rule</button>
+          </div>
+          <div class="pod-fw-rules-list" id="pod-fw-allow-list">${allowRowsHTML}</div>
+          <div class="small muted pod-fw-empty" id="pod-fw-allow-empty" ${norm.allow_rules.length > 0 ? "hidden" : ""}>No custom allow rules configured.</div>
+        </div>
+
+        <div class="pod-firewall-group">
+          <div class="pod-firewall-group-head">
+            <span class="pod-firewall-group-title">Deny Rules <span class="muted small">(evaluated before Allow Rules)</span></span>
+            <button type="button" class="btn small ghost" id="pod-fw-add-deny-btn" data-action="pod-fw-add-deny" data-pod-id="${escAttr(pod.id)}" ${applying ? "disabled" : ""}>+ Add Deny Rule</button>
+          </div>
+          <div class="pod-fw-rules-list" id="pod-fw-deny-list">${denyRowsHTML}</div>
+          <div class="small muted pod-fw-empty" id="pod-fw-deny-empty" ${norm.deny_rules.length > 0 ? "hidden" : ""}>No custom deny rules configured.</div>
+        </div>
+      </div>
+
+      <div class="pod-firewall-error" id="pod-firewall-error" hidden></div>
+      <div class="pod-firewall-actions">
+        <button type="button" class="btn small primary" id="pod-apply-firewall-btn" data-action="pod-apply-firewall" data-pod-id="${escAttr(pod.id)}" ${applying ? "disabled" : ""}>${applying ? "Applying…" : "Apply Firewall"}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function wirePodFirewallRuleRow(rowEl) {
+  if (!rowEl || rowEl._fwWired) return;
+  rowEl._fwWired = true;
+  const markTouched = () => {
+    if (rowEl.dataset) delete rowEl.dataset.fwUntouched;
+    rowEl._fwUntouched = false;
+  };
+  const cidrInp = rowEl.querySelector(".pod-fw-cidr");
+  const protoSel = rowEl.querySelector(".pod-fw-proto");
+  const portInp = rowEl.querySelector(".pod-fw-port");
+  const commentInp = rowEl.querySelector(".pod-fw-comment");
+  for (const el of [cidrInp, protoSel, portInp, commentInp]) {
+    if (!el || typeof el.addEventListener !== "function") continue;
+    el.addEventListener("input", markTouched);
+    el.addEventListener("change", markTouched);
+  }
+  if (protoSel && portInp) {
+    protoSel.addEventListener("change", () => {
+      const p = String(protoSel.value || "any").toLowerCase();
+      const dis = p === "any" || p === "icmp";
+      portInp.disabled = dis;
+      if (dis) portInp.value = "";
+    });
+  }
+}
+
+function syncPodFirewallEmptyStates(root) {
+  if (!root) return;
+  for (const kind of ["allow", "deny"]) {
+    const listEl = root.querySelector(`#pod-fw-${kind}-list`);
+    const emptyEl = root.querySelector(`#pod-fw-${kind}-empty`);
+    if (listEl && emptyEl) {
+      const rows = listEl.querySelectorAll ? listEl.querySelectorAll(".pod-fw-rule-row") : [];
+      emptyEl.hidden = rows.length > 0;
+    }
+  }
+}
+
+function syncPodFirewallModeUI(root) {
+  if (!root) return;
+  const modeSel = root.querySelector("#pod-firewall-mode-select");
+  if (!modeSel) return;
+  const meta = podFirewallModeMeta(modeSel.value);
+  const noteEl = root.querySelector("#pod-firewall-mode-note");
+  const dnsWrap = root.querySelector("#pod-firewall-dns-wrap");
+  const rulesWrap = root.querySelector("#pod-firewall-rules-wrap");
+  if (noteEl) noteEl.textContent = meta.note;
+  if (dnsWrap) dnsWrap.hidden = meta.mode !== "strict";
+  if (rulesWrap) rulesWrap.hidden = meta.mode === "offline";
+}
+
+function wirePodFirewallControls(root, pod, { isNew = false } = {}) {
+  if (!root || !pod || isNew) return;
+  const modeSel = root.querySelector("#pod-firewall-mode-select");
+  if (!modeSel) return;
+  modeSel.addEventListener("change", () => {
+    syncPodFirewallModeUI(root);
+  });
+  const rows = root.querySelectorAll ? root.querySelectorAll(".pod-fw-rule-row") : [];
+  for (const r of rows) wirePodFirewallRuleRow(r);
+  syncPodFirewallEmptyStates(root);
+}
+
+function addPodFirewallRuleRow(kind, root = $("#modal-root")) {
+  if (!root || (kind !== "allow" && kind !== "deny")) return null;
+  const listEl = root.querySelector(`#pod-fw-${kind}-list`);
+  if (!listEl) return null;
+  const existing = listEl.querySelectorAll ? listEl.querySelectorAll(".pod-fw-rule-row") : [];
+  if (existing.length >= MAX_POD_FW_RULES) {
+    toast(`Maximum ${MAX_POD_FW_RULES} ${kind} rules reached.`, "error");
+    return null;
+  }
+  const defaultRule = kind === "allow" ? { protocol: "tcp" } : { protocol: "tcp" };
+  let rowEl = null;
+  if (typeof listEl._createRow === "function") {
+    rowEl = listEl._createRow(defaultRule, kind);
+  } else if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = renderPodFirewallRuleRowHTML(defaultRule, kind);
+    rowEl = tmp.firstElementChild;
+    if (rowEl) listEl.appendChild(rowEl);
+  }
+  if (rowEl) {
+    if (rowEl.dataset) {
+      rowEl.dataset.fwUntouched = "1";
+    } else {
+      rowEl._fwUntouched = true;
+    }
+    wirePodFirewallRuleRow(rowEl);
+    syncPodFirewallEmptyStates(root);
+    const cidrInp = rowEl.querySelector(".pod-fw-cidr");
+    if (cidrInp && typeof cidrInp.focus === "function") cidrInp.focus();
+  }
+  return rowEl;
+}
+
+function removePodFirewallRuleRow(btnEl, root = $("#modal-root")) {
+  if (!btnEl) return;
+  const rowEl = typeof btnEl.closest === "function" ? btnEl.closest(".pod-fw-rule-row") : btnEl._rowEl;
+  if (rowEl && typeof rowEl.remove === "function") {
+    rowEl.remove();
+  }
+  syncPodFirewallEmptyStates(root);
+}
+
+function collectPodFirewallDraftFromDOM(root) {
+  const modeSel = root ? root.querySelector("#pod-firewall-mode-select") : null;
+  const dnsCb = root ? root.querySelector("#pod-firewall-allow-dns") : null;
+  const mode = String(modeSel ? modeSel.value : "standard").trim().toLowerCase() || "standard";
+  if (mode === "offline") {
+    return {
+      mode: "offline",
+      allow_dns: dnsCb ? Boolean(dnsCb.checked) : true,
+      allow_rules: [],
+      deny_rules: [],
+    };
+  }
+  const readRows = (kind) => {
+    const isAllow = kind === "allow";
+    const listEl = root ? root.querySelector(`#pod-fw-${kind}-list`) : null;
+    if (!listEl || !listEl.querySelectorAll) return [];
+    const rows = listEl.querySelectorAll(".pod-fw-rule-row");
+    const out = [];
+    for (const row of rows) {
+      const cidrEl = row.querySelector(".pod-fw-cidr");
+      const protoEl = row.querySelector(".pod-fw-proto");
+      const portEl = row.querySelector(".pod-fw-port");
+      const commentEl = row.querySelector(".pod-fw-comment");
+      const entry = {
+        cidr: cidrEl ? cidrEl.value : "",
+        protocol: protoEl ? protoEl.value : "any",
+        portText: portEl && !portEl.disabled ? portEl.value : "",
+        comment: commentEl ? commentEl.value : "",
+        untouched: isPodFirewallRuleRowUntouched(row),
+      };
+      if (isPodFirewallRuleBlank(entry, isAllow)) {
+        continue;
+      }
+      out.push(entry);
+    }
+    return out;
+  };
+  return {
+    mode,
+    allow_dns: dnsCb ? Boolean(dnsCb.checked) : true,
+    allow_rules: readRows("allow"),
+    deny_rules: readRows("deny"),
+  };
+}
+
+function replacePodFirewallRuleListDOM(root, kind, rules) {
+  const listEl = root ? root.querySelector(`#pod-fw-${kind}-list`) : null;
+  if (!listEl) return;
+  const list = Array.isArray(rules) ? rules : [];
+  if (typeof listEl._replaceRules === "function") {
+    listEl._replaceRules(list, kind);
+  } else {
+    listEl.innerHTML = list.map((r) => renderPodFirewallRuleRowHTML(r, kind)).join("");
+  }
+  if (listEl.querySelectorAll) {
+    for (const r of listEl.querySelectorAll(".pod-fw-rule-row")) wirePodFirewallRuleRow(r);
+  }
+}
+
+async function applyPodFirewall(podId, root = $("#modal-root")) {
+  const pod = state.pods && state.pods.find((x) => x.id === podId);
+  if (!pod) return false;
+  if (!isPodOwner(pod)) {
+    toast("Only Pod owners can modify network firewall rules.", "error");
+    return false;
+  }
+  if (isPodLocked(pod)) {
+    toast("Unlock this encrypted Pod before modifying network firewall rules.", "error");
+    return false;
+  }
+  if (podFirewallApplyInFlight.has(podId)) return false;
+
+  const statusEl = root ? root.querySelector("#pod-firewall-status") : null;
+  const errEl = root ? root.querySelector("#pod-firewall-error") : null;
+  const btnEl = root ? root.querySelector("#pod-apply-firewall-btn") : null;
+  const modeSel = root ? root.querySelector("#pod-firewall-mode-select") : null;
+  const dnsCb = root ? root.querySelector("#pod-firewall-allow-dns") : null;
+
+  const setError = (msg) => {
+    if (!errEl) return;
+    if (msg) {
+      errEl.textContent = String(msg);
+      errEl.hidden = false;
+    } else {
+      errEl.textContent = "";
+      errEl.hidden = true;
+    }
+  };
+
+  const draft = collectPodFirewallDraftFromDOM(root);
+  const check = validatePodFirewallDraft(draft);
+  if (!check.ok) {
+    setError(check.error);
+    if (statusEl) {
+      statusEl.textContent = "Invalid firewall rule";
+      statusEl.className = "pill error";
+    }
+    toast(check.error, "error");
+    return false;
+  }
+
+  setError("");
+  podFirewallApplyInFlight.add(podId);
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Applying…";
+  }
+  if (modeSel) modeSel.disabled = true;
+  if (dnsCb) dnsCb.disabled = true;
+  if (statusEl) {
+    statusEl.textContent = "Applying…";
+    statusEl.className = "pill booting";
+  }
+
+  try {
+    const resp = await api(`/api/pods/${encodeURIComponent(podId)}/firewall`, {
+      method: "PUT",
+      body: check.policy,
+    });
+    const saved = normalizePodEgressPolicy((resp && resp.egress_policy) || check.policy);
+    const applied = String((resp && resp.applied) || "on_next_boot");
+    const targetPod = (state.pods && state.pods.find((x) => x.id === podId)) || pod;
+    targetPod.egress_policy = (resp && resp.egress_policy) || check.policy;
+
+    if (modeSel) modeSel.value = saved.mode;
+    if (dnsCb) dnsCb.checked = saved.allow_dns;
+    replacePodFirewallRuleListDOM(root, "allow", saved.allow_rules);
+    replacePodFirewallRuleListDOM(root, "deny", saved.deny_rules);
+    syncPodFirewallModeUI(root);
+    syncPodFirewallEmptyStates(root);
+
+    const meta = podFirewallModeMeta(saved.mode);
+    if (statusEl) {
+      statusEl.textContent = meta.status;
+      statusEl.className = meta.pillClass;
+    }
+
+    if (applied === "live") {
+      toast("Firewall rules updated live", "ok");
+    } else if (applied === "restarted") {
+      if (targetPod.vm_status && typeof targetPod.vm_status === "object") {
+        targetPod.vm_status.state = "reaped";
+      }
+      if (root && typeof loadPodVMPane === "function") {
+        void loadPodVMPane(podId, root);
+      }
+      toast(
+        saved.mode === "offline"
+          ? "Pod restarted with offline network"
+          : "Pod restarted with updated firewall network",
+        "ok"
+      );
+    } else {
+      toast("Saved for next boot", "ok");
+    }
+    return true;
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    setError(msg);
+    if (statusEl) {
+      statusEl.textContent = "Apply failed";
+      statusEl.className = "pill error";
+    }
+    toast(msg, "error");
+    return false;
+  } finally {
+    podFirewallApplyInFlight.delete(podId);
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Apply Firewall";
+    }
+    if (modeSel) modeSel.disabled = false;
+    if (dnsCb) dnsCb.disabled = false;
   }
 }
 
@@ -28862,6 +29493,18 @@ document.addEventListener("click", (e) => {
       break;
     case "pod-clear-packages":
       void buildPodPackages(el.dataset.podId, $("#modal-root"), { clear: true });
+      break;
+    case "pod-fw-add-allow":
+      addPodFirewallRuleRow("allow", $("#modal-root"));
+      break;
+    case "pod-fw-add-deny":
+      addPodFirewallRuleRow("deny", $("#modal-root"));
+      break;
+    case "pod-fw-remove-rule":
+      removePodFirewallRuleRow(el, $("#modal-root"));
+      break;
+    case "pod-apply-firewall":
+      void applyPodFirewall(el.dataset.podId, $("#modal-root"));
       break;
     case "open-pod-top":
       openPodTopModal(el.dataset.podId);

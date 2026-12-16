@@ -549,10 +549,14 @@ type fakeSandbox struct {
 	sshServedPods []string
 	sshServedKeys [][]string
 
-	resetErr   error
-	buildLogs  []string
-	buildErr   error
-	buildCalls []podBuildCall
+	resetErr           error
+	buildLogs          []string
+	buildErr           error
+	buildCalls         []podBuildCall
+	firewallCalls      []model.Pod
+	firewallLive       bool
+	firewallNeedsReset bool
+	firewallErr        error
 }
 
 type podBuildCall struct {
@@ -813,6 +817,15 @@ func (f *fakeSandbox) ApplyPodLimits(_ context.Context, pod model.Pod) error {
 	defer f.mu.Unlock()
 	f.appliedPods = append(f.appliedPods, pod)
 	return nil
+}
+func (f *fakeSandbox) ApplyPodFirewall(_ context.Context, pod model.Pod) (bool, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.firewallCalls = append(f.firewallCalls, pod)
+	if f.firewallErr != nil {
+		return false, false, f.firewallErr
+	}
+	return f.firewallLive, f.firewallNeedsReset, nil
 }
 func (f *fakeSandbox) KillPodPID(_ context.Context, pod model.Pod, pid int, signal string) error {
 	f.mu.Lock()

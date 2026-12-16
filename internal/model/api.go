@@ -224,6 +224,12 @@ type BuildPodPackagesRequest struct {
 	Restart  *bool     `json:"restart,omitempty"`
 }
 
+// UpdatePodFirewallResponse is returned by PUT /api/pods/{podID}/firewall.
+type UpdatePodFirewallResponse struct {
+	EgressPolicy PodEgressPolicy `json:"egress_policy"`
+	Applied      string          `json:"applied"` // "live" | "restarted" | "on_next_boot"
+}
+
 // ReorderPodsRequest is posted to PUT /api/pods/order to persist a new
 // drag-and-drop ordering for all Pods.
 type ReorderPodsRequest struct {

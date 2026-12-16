@@ -79,6 +79,9 @@ func podContainerRuntimeChanged(before, after model.Pod) bool {
 			return true
 		}
 	}
+	if !model.EqualEgressPolicy(before.EgressPolicy, after.EgressPolicy) {
+		return true
+	}
 	if len(before.Env) != len(after.Env) {
 		return true
 	}

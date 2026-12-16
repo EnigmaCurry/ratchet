@@ -26,6 +26,7 @@ var schemaStatements = []string{
 		created_by                  TEXT NOT NULL DEFAULT '',
 		sandbox_image               TEXT NOT NULL DEFAULT '',
 		extra_packages              TEXT NOT NULL DEFAULT '[]',
+		egress_policy               TEXT NOT NULL DEFAULT '',
 		env_json                    TEXT NOT NULL DEFAULT '{}',
 		disabled_skills_json        TEXT NOT NULL DEFAULT '[]',
 		privileged                  INTEGER NOT NULL DEFAULT 0,

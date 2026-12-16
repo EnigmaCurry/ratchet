@@ -2193,3 +2193,466 @@ function makeChunkedNDJSONResponse(chunks) {
 		t.Fatalf("Pod Extra Packages UI VM test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestPodFirewallSettingsAndGating(t *testing.T) {
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for Pod Firewall UI VM test")
+	}
+
+	h := Handler()
+	getAsset := func(path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d", path, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	css := getAsset("/styles.css")
+	for _, selector := range []string{
+		".pod-firewall-field",
+		".pod-fw-rule-row",
+		".pod-firewall-rules-wrap[hidden]",
+		".pod-firewall-dns-toggle[hidden]",
+	} {
+		if !strings.Contains(css, selector) {
+			t.Fatalf("styles.css missing %s rule", selector)
+		}
+	}
+
+	appJS := getAsset("/app.js")
+	startMarker := "// 9a1b. Pod Extra Packages (apt) builder"
+	endMarker := "// 9a2. Pod Binaries pane (mise toolchains + PATH scan)"
+	sIdx := strings.Index(appJS, startMarker)
+	eIdx := strings.Index(appJS, endMarker)
+	if sIdx < 0 || eIdx < 0 || eIdx <= sIdx {
+		t.Fatalf("could not slice Section 9a1b..9a1c from app.js (sIdx=%d, eIdx=%d)", sIdx, eIdx)
+	}
+	fwSection := appJS[sIdx:eIdx]
+
+	collectStart := strings.Index(appJS, "function collectPod(form)")
+	collectEnd := strings.Index(appJS, "function collectBot(form)")
+	if collectStart < 0 || collectEnd <= collectStart {
+		t.Fatalf("could not slice collectPod from app.js")
+	}
+	collectPodJS := appJS[collectStart:collectEnd]
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+let toasts = [];
+let apiCalls = [];
+let nextApiImpl = null;
+let vmPaneLoads = 0;
+
+function makeInputControl(initVal = "", extra = {}) {
+  const listeners = {};
+  return Object.assign({
+    value: String(initVal),
+    addEventListener(ev, fn) {
+      if (!listeners[ev]) listeners[ev] = [];
+      listeners[ev].push(fn);
+    },
+    emit(ev) {
+      for (const fn of listeners[ev] || []) fn();
+    },
+    typeIn(v) {
+      this.value = v;
+      this.emit("input");
+    },
+    changeTo(v) {
+      this.value = v;
+      this.emit("change");
+    },
+  }, extra);
+}
+
+function makeRow(initRule = {}, kind = "allow", listObj = null) {
+  const proto = String(initRule.protocol || "tcp").toLowerCase();
+  const portDisabled = proto === "any" || proto === "icmp";
+  const cidrEl = makeInputControl(initRule.cidr || "", { focus() {} });
+  const protoEl = makeInputControl(proto);
+  const portVal = portDisabled
+    ? ""
+    : initRule.port > 0
+      ? initRule.port_end > initRule.port
+        ? initRule.port + "-" + initRule.port_end
+        : String(initRule.port)
+      : "";
+  const portEl = makeInputControl(portVal, { disabled: portDisabled });
+  const commentEl = makeInputControl(initRule.comment || "");
+  const removeBtn = {};
+  const row = {
+    kind,
+    dataset: {},
+    cidrEl,
+    protoEl,
+    portEl,
+    commentEl,
+    removeBtn,
+    querySelector(sel) {
+      if (sel === ".pod-fw-cidr") return cidrEl;
+      if (sel === ".pod-fw-proto") return protoEl;
+      if (sel === ".pod-fw-port") return portEl;
+      if (sel === ".pod-fw-comment") return commentEl;
+      if (sel === ".pod-fw-remove-btn") return removeBtn;
+      return null;
+    },
+    remove() {
+      if (listObj) {
+        const idx = listObj.rows.indexOf(row);
+        if (idx >= 0) listObj.rows.splice(idx, 1);
+      }
+    },
+  };
+  removeBtn.closest = (sel) => (sel === ".pod-fw-rule-row" ? row : null);
+  return row;
+}
+
+function makeList(kind) {
+  const list = {
+    rows: [],
+    innerHTML: "",
+    querySelectorAll(sel) {
+      return sel === ".pod-fw-rule-row" ? this.rows.slice() : [];
+    },
+    _createRow(defaultRule, k) {
+      const r = makeRow(defaultRule, k, this);
+      this.rows.push(r);
+      return r;
+    },
+    _replaceRules(rules, k) {
+      this.rows = (rules || []).map((rule) => makeRow(rule, k, this));
+    },
+  };
+  return list;
+}
+
+const modeSel = {
+  value: "standard",
+  disabled: false,
+  _listeners: {},
+  addEventListener(ev, fn) { this._listeners[ev] = fn; },
+  changeTo(v) {
+    this.value = v;
+    if (this._listeners.change) this._listeners.change();
+  },
+};
+const dnsWrap = { hidden: true };
+const dnsCb = { checked: true, disabled: false };
+const noteEl = { textContent: "" };
+const rulesWrap = { hidden: false };
+const allowList = makeList("allow");
+const denyList = makeList("deny");
+const allowEmpty = { hidden: false };
+const denyEmpty = { hidden: false };
+const errEl = { hidden: true, textContent: "" };
+const statusEl = { textContent: "Standard · Block LAN", className: "pill active" };
+const applyBtn = { disabled: false, textContent: "Apply Firewall" };
+
+const modalRoot = {
+  querySelector(sel) {
+    if (sel === "#pod-firewall-mode-select") return modeSel;
+    if (sel === "#pod-firewall-dns-wrap") return dnsWrap;
+    if (sel === "#pod-firewall-allow-dns") return dnsCb;
+    if (sel === "#pod-firewall-mode-note") return noteEl;
+    if (sel === "#pod-firewall-rules-wrap") return rulesWrap;
+    if (sel === "#pod-fw-allow-list") return allowList;
+    if (sel === "#pod-fw-deny-list") return denyList;
+    if (sel === "#pod-fw-allow-empty") return allowEmpty;
+    if (sel === "#pod-fw-deny-empty") return denyEmpty;
+    if (sel === "#pod-firewall-error") return errEl;
+    if (sel === "#pod-firewall-status") return statusEl;
+    if (sel === "#pod-apply-firewall-btn") return applyBtn;
+    return null;
+  },
+  querySelectorAll(sel) {
+    if (sel === ".pod-fw-rule-row") return [...allowList.rows, ...denyList.rows];
+    return [];
+  },
+};
+
+const podObj = {
+  id: "pod-1",
+  slug: "studio",
+  owner_user_id: "u-alice",
+  member_role: "owner",
+  encrypted: true,
+  locked: false,
+  egress_policy: { mode: "standard" },
+  vm_status: { state: "active", image: "ratchet-sandbox:latest" },
+};
+
+const sandbox = {
+  FormData: class {
+    constructor(f) { this._m = f._values || {}; }
+    get(k) { return this._m[k] ?? null; }
+  },
+  POD_LOCKED_EMOJI: "🔒",
+  state: { me: { user: "u-alice", role: "user" }, pods: [podObj] },
+  $: (sel) => (sel === "#modal-root" ? modalRoot : null),
+  esc,
+  escAttr: esc,
+  kvToObj: () => ({}),
+  isPodLocked: (p) => Boolean(p && p.encrypted && p.locked),
+  toast: (msg, kind) => { toasts.push({ msg, kind }); },
+  loadPodVMPane: () => { vmPaneLoads++; },
+  api: async (url, opts) => {
+    apiCalls.push({ url, opts });
+    return nextApiImpl(url, opts);
+  },
+};
+
+vm.createContext(sandbox);
+vm.runInContext(process.env.FW_SECTION, sandbox);
+vm.runInContext(process.env.COLLECT_POD, sandbox);
+
+(async () => {
+  // 1. Port & CIDR client-side validation:
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(vm.runInContext('parsePodFirewallPortInput("8000-8099", "tcp")', sandbox))),
+    { ok: true, port: 8000, port_end: 8099 }
+  );
+  assert.equal(vm.runInContext('parsePodFirewallPortInput("80", "icmp").ok', sandbox), false);
+  assert.equal(vm.runInContext('parsePodFirewallPortInput("9000-8000", "udp").ok', sandbox), false);
+
+  for (const good of ["10.13.17.11", "10.13.17.11/32", "192.168.1.0/24", "0.0.0.0/0", "::/0", "fd00::1/128"]) {
+    sandbox.cand = good;
+    assert.equal(vm.runInContext("isValidPodFirewallCIDROrIP(cand)", sandbox), true, "expected valid: " + good);
+  }
+  for (const bad of ["10.0.0.1/33", "999.1.1.1", "example.com", "10.0.0.1; accept", "fe80::1%eth0", ""]) {
+    sandbox.cand = bad;
+    assert.equal(vm.runInContext("isValidPodFirewallCIDROrIP(cand)", sandbox), false, "expected invalid: " + bad);
+  }
+
+  // 2. Non-owner gating:
+  podObj.member_role = "editor";
+  const editorHTML = vm.runInContext("renderPodFirewallSection(state.pods[0])", sandbox);
+  assert.ok(editorHTML.includes('data-non-owner-firewall="1"'));
+  assert.ok(!editorHTML.includes("pod-firewall-mode-select"));
+  assert.ok(!editorHTML.includes('data-action="pod-apply-firewall"'));
+  assert.equal(await vm.runInContext('applyPodFirewall("pod-1")', sandbox), false);
+  assert.equal(apiCalls.length, 0);
+
+  // 3. Locked encrypted Pod gating:
+  podObj.member_role = "owner";
+  podObj.locked = true;
+  const lockedHTML = vm.runInContext("renderPodFirewallSection(state.pods[0])", sandbox);
+  assert.ok(lockedHTML.includes('data-locked-firewall="1"'));
+  assert.ok(!lockedHTML.includes("pod-firewall-mode-select"));
+  assert.equal(await vm.runInContext('applyPodFirewall("pod-1")', sandbox), false);
+  assert.equal(apiCalls.length, 0);
+
+  // 4. Unlocked owner render & zero-XSS escaping:
+  podObj.locked = false;
+  podObj.egress_policy = {
+    mode: "standard",
+    allow_rules: [{ cidr: "10.13.17.11/32", protocol: "tcp", port: 3000, comment: '<img src=x onerror="alert(1)">' }],
+  };
+  const ownerHTML = vm.runInContext("renderPodFirewallSection(state.pods[0])", sandbox);
+  assert.ok(ownerHTML.includes('id="pod-firewall-mode-select"'));
+  assert.ok(!ownerHTML.includes('<img src=x'), "raw HTML tag must be escaped");
+  assert.ok(ownerHTML.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"));
+
+  // 5. Mode switching, Allow DNS toggle, protocol->port disabling, row add/remove, and live apply:
+  sandbox.modalRoot = modalRoot;
+  vm.runInContext("wirePodFirewallControls(modalRoot, state.pods[0])", sandbox);
+
+  modeSel.changeTo("strict");
+  assert.equal(dnsWrap.hidden, false, "Allow DNS must appear in Strict mode");
+  assert.equal(rulesWrap.hidden, false, "Rules must stay visible in Strict mode");
+
+  modeSel.changeTo("offline");
+  assert.equal(dnsWrap.hidden, true, "Allow DNS must hide in Offline mode");
+  assert.equal(rulesWrap.hidden, true, "Allow/Deny rules must hide in Offline mode");
+
+  modeSel.changeTo("strict");
+  dnsCb.checked = false;
+
+  const allowRow = vm.runInContext('addPodFirewallRuleRow("allow", modalRoot)', sandbox);
+  assert.equal(allowEmpty.hidden, true);
+  allowRow.cidrEl.value = "10.13.17.11";
+  allowRow.protoEl.changeTo("tcp");
+  allowRow.portEl.value = "3000";
+  allowRow.commentEl.value = "Forgejo";
+
+  // Switching protocol to icmp disables and clears port input:
+  const denyRow = vm.runInContext('addPodFirewallRuleRow("deny", modalRoot)', sandbox);
+  denyRow.protoEl.changeTo("tcp");
+  denyRow.portEl.value = "25";
+  denyRow.protoEl.changeTo("icmp");
+  assert.equal(denyRow.portEl.disabled, true);
+  assert.equal(denyRow.portEl.value, "");
+
+  // Remove denyRow and add a port-only TCP 25 deny rule:
+  vm.runInContext("removePodFirewallRuleRow(modalRoot.querySelector('#pod-fw-deny-list').rows[0].removeBtn, modalRoot)", sandbox);
+  assert.equal(denyEmpty.hidden, false);
+  const smtpDeny = vm.runInContext('addPodFirewallRuleRow("deny", modalRoot)', sandbox);
+  smtpDeny.cidrEl.value = "";
+  smtpDeny.protoEl.changeTo("tcp");
+  smtpDeny.portEl.value = "25";
+  smtpDeny.commentEl.value = "Block SMTP";
+
+  nextApiImpl = async (url, opts) => ({
+    egress_policy: {
+      mode: "strict",
+      allow_dns: false,
+      allow_rules: [{ cidr: "10.13.17.11/32", protocol: "tcp", port: 3000, comment: "Forgejo" }],
+      deny_rules: [{ protocol: "tcp", port: 25, comment: "Block SMTP" }],
+    },
+    applied: "live",
+  });
+
+  toasts = [];
+  const appliedLive = await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox);
+  assert.equal(appliedLive, true);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].url, "/api/pods/pod-1/firewall");
+  assert.equal(apiCalls[0].opts.method, "PUT");
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body)), {
+    mode: "strict",
+    allow_dns: false,
+    allow_rules: [{ cidr: "10.13.17.11", protocol: "tcp", port: 3000, comment: "Forgejo" }],
+    deny_rules: [{ protocol: "tcp", port: 25, comment: "Block SMTP" }],
+  });
+  assert.equal(allowList.rows[0].cidrEl.value, "10.13.17.11/32", "UI must reflect canonicalized CIDR from server");
+  assert.equal(toasts[toasts.length - 1].msg, "Firewall rules updated live");
+
+  // 6. Blank rows skipped in active modes, partially filled invalid rows still caught,
+  //    comment-less protocol-only Deny Rules (icmp/udp/tcp) preserved on create & re-save,
+  //    and switching to Offline ignores hidden blank/incomplete rule rows cleanly:
+  // 6a. Partially filled Allow row (port set without CIDR) in Strict mode still fails validation:
+  const partialAllow = vm.runInContext('addPodFirewallRuleRow("allow", modalRoot)', sandbox);
+  assert.equal(partialAllow.dataset.fwUntouched, "1");
+  partialAllow.portEl.typeIn("5432");
+  assert.equal(partialAllow.dataset.fwUntouched, undefined, "typing into port clears fwUntouched");
+  assert.equal(await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox), false);
+  assert.equal(errEl.hidden, false, "partially filled allow row without CIDR must show error in Strict mode");
+
+  // 6b. Blank Allow row and untouched blank Deny row are skipped in Strict/Standard mode:
+  partialAllow.portEl.typeIn("");
+  const untouchedDeny = vm.runInContext('addPodFirewallRuleRow("deny", modalRoot)', sandbox);
+  assert.equal(untouchedDeny.dataset.fwUntouched, "1");
+  apiCalls = [];
+  nextApiImpl = async (url, opts) => ({
+    egress_policy: opts.body,
+    applied: "live",
+  });
+  assert.equal(await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox), true);
+  assert.equal(errEl.hidden, true);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].opts.body.allow_rules.length, 1, "blank allow row must be skipped");
+  assert.equal(apiCalls[0].opts.body.deny_rules.length, 1, "untouched blank deny row must be skipped");
+
+  // 6c. Comment-less protocol-only Deny Rule (e.g. { protocol: "icmp" } without CIDR, port, or comment):
+  //     1) Creating via + Add Deny Rule -> changing protocol to "icmp" clears fwUntouched and saves { protocol: "icmp" },
+  //        while an untouched sibling + Add Deny Rule row is still skipped!
+  const icmpDeny = vm.runInContext('addPodFirewallRuleRow("deny", modalRoot)', sandbox);
+  assert.equal(icmpDeny.dataset.fwUntouched, "1");
+  icmpDeny.protoEl.changeTo("icmp");
+  assert.equal(icmpDeny.dataset.fwUntouched, undefined, "selecting protocol clears fwUntouched");
+  assert.equal(icmpDeny.portEl.disabled, true);
+  const extraUntouchedDeny = vm.runInContext('addPodFirewallRuleRow("deny", modalRoot)', sandbox);
+  assert.equal(extraUntouchedDeny.dataset.fwUntouched, "1");
+
+  apiCalls = [];
+  nextApiImpl = async (url, opts) => ({
+    egress_policy: opts.body,
+    applied: "live",
+  });
+  assert.equal(await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox), true);
+  assert.equal(errEl.hidden, true);
+  assert.equal(apiCalls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body.deny_rules)), [
+    { protocol: "tcp", port: 25, comment: "Block SMTP" },
+    { protocol: "icmp" },
+  ]);
+
+  //     2) Re-saving after replacePodFirewallRuleListDOM loaded the persisted comment-less { protocol: "icmp" }
+  //        (without touching that row, e.g. toggling Allow DNS) preserves { protocol: "icmp" }!
+  assert.equal(denyList.rows[1].dataset.fwUntouched, undefined, "rendered saved deny row must not have fwUntouched");
+  dnsCb.checked = true;
+  apiCalls = [];
+  nextApiImpl = async (url, opts) => ({
+    egress_policy: opts.body,
+    applied: "live",
+  });
+  assert.equal(await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox), true);
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].opts.body.allow_dns, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body.deny_rules)), [
+    { protocol: "tcp", port: 25, comment: "Block SMTP" },
+    { protocol: "icmp" },
+  ]);
+
+  // 6d. Add both a blank allow row AND an incomplete allow row, then switch to Offline
+  //     (which hides #pod-firewall-rules-wrap): Apply Firewall must succeed cleanly!
+  vm.runInContext('addPodFirewallRuleRow("allow", modalRoot)', sandbox);
+  const hiddenPartial = vm.runInContext('addPodFirewallRuleRow("allow", modalRoot)', sandbox);
+  hiddenPartial.portEl.value = "9090";
+  modeSel.changeTo("offline");
+  assert.equal(rulesWrap.hidden, true);
+  apiCalls = [];
+  nextApiImpl = async () => ({
+    egress_policy: { mode: "offline" },
+    applied: "restarted",
+  });
+  const appliedOffline = await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox);
+  assert.equal(appliedOffline, true);
+  assert.equal(errEl.hidden, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls[0].opts.body)), {
+    mode: "offline",
+    allow_rules: [],
+    deny_rules: [],
+  });
+  assert.equal(podObj.vm_status.state, "reaped");
+  assert.equal(toasts[toasts.length - 1].msg, "Pod restarted with offline network");
+  assert.ok(vmPaneLoads >= 1);
+
+  // 7. Sleeping Pod shows "Saved for next boot":
+  modeSel.changeTo("standard");
+  allowList.rows = [];
+  denyList.rows = [];
+  nextApiImpl = async () => ({
+    egress_policy: { mode: "standard" },
+    applied: "on_next_boot",
+  });
+  const appliedNextBoot = await vm.runInContext('applyPodFirewall("pod-1", modalRoot)', sandbox);
+  assert.equal(appliedNextBoot, true);
+  assert.equal(toasts[toasts.length - 1].msg, "Saved for next boot");
+
+  // 8. collectPod(form) never includes egress_policy so savePod never clobbers firewall settings:
+  sandbox.mockPodForm = {
+    _values: { display_name: "Studio", slug: "studio", sandbox_image: "ratchet-sandbox:latest", idle_reap_seconds: "120" },
+    querySelector(sel) {
+      if (sel === '[name="allow_privileged"]') return { checked: false };
+      return null;
+    },
+  };
+  const collected = JSON.parse(JSON.stringify(vm.runInContext("collectPod(mockPodForm)", sandbox)));
+  assert.equal("egress_policy" in collected, false, "collectPod must never overwrite egress_policy");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "FW_SECTION="+fwSection, "COLLECT_POD="+collectPodJS)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Pod Firewall UI VM test failed: %v\n%s", err, string(out))
+	}
+}

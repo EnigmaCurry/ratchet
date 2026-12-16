@@ -231,6 +231,7 @@ func (s *SQLiteStore) migrate() error {
 		{"pods.sort_order", `ALTER TABLE pods ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`},
 		{"pods.preview_key", `ALTER TABLE pods ADD COLUMN preview_key TEXT NOT NULL DEFAULT ''`},
 		{"pods.extra_packages", `ALTER TABLE pods ADD COLUMN extra_packages TEXT NOT NULL DEFAULT '[]'`},
+		{"pods.egress_policy", `ALTER TABLE pods ADD COLUMN egress_policy TEXT NOT NULL DEFAULT ''`},
 		{"auth_bootstrap_tokens.role", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN role TEXT NOT NULL DEFAULT ''`},
 		{"auth_bootstrap_tokens.invited_by", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN invited_by TEXT NOT NULL DEFAULT ''`},
 		{"auth_bootstrap_tokens.max_pods", `ALTER TABLE auth_bootstrap_tokens ADD COLUMN max_pods INTEGER NOT NULL DEFAULT 0`},

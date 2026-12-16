@@ -44,6 +44,8 @@ type fakeContainer struct {
 	networkMode      string
 	binds            []string
 	capAdd           []string
+	capDrop          []string
+	readonlyRootfs   bool
 	devices          []DeviceMapping
 	securityOpt      []string
 	init             bool
@@ -53,6 +55,7 @@ type fakeContainer struct {
 	gocryptfsMounted bool
 	gocryptfsStdin   string
 	tmuxActive       bool
+	nftScripts       []string
 	procs            []*fakeProc
 }
 
@@ -74,12 +77,13 @@ type fakeExec struct {
 type fakeDocker struct {
 	mu sync.Mutex
 
-	volumes    map[string]bool
-	networks   map[string]map[string]string
-	images     map[string]bool
-	containers map[string]*fakeContainer
-	byID       map[string]*fakeContainer
-	execs      map[string]*fakeExec
+	volumes         map[string]bool
+	networks        map[string]map[string]string
+	networkInternal map[string]bool
+	images          map[string]bool
+	containers      map[string]*fakeContainer
+	byID            map[string]*fakeContainer
+	execs           map[string]*fakeExec
 
 	fs         map[string]string
 	dirs       map[string]bool
@@ -121,22 +125,26 @@ type fakeDocker struct {
 	buildHTTPCode  int
 	buildHTTPBody  string
 	buildStreamErr string
+
+	nftMissing bool
+	nftFailErr string
 }
 
 func newFakeDocker() *fakeDocker {
 	return &fakeDocker{
-		volumes:      map[string]bool{},
-		networks:     map[string]map[string]string{},
-		images:       map[string]bool{"ratchet-sandbox:latest": true},
-		containers:   map[string]*fakeContainer{},
-		byID:         map[string]*fakeContainer{},
-		execs:        map[string]*fakeExec{},
-		fs:           map[string]string{},
-		dirs:         map[string]bool{},
-		modes:        map[string]string{},
-		executable:   map[string]bool{},
-		bootstrapRan: map[string]bool{},
-		nextPID:      10,
+		volumes:         map[string]bool{},
+		networks:        map[string]map[string]string{},
+		networkInternal: map[string]bool{},
+		images:          map[string]bool{"ratchet-sandbox:latest": true},
+		containers:      map[string]*fakeContainer{},
+		byID:            map[string]*fakeContainer{},
+		execs:           map[string]*fakeExec{},
+		fs:              map[string]string{},
+		dirs:            map[string]bool{},
+		modes:           map[string]string{},
+		executable:      map[string]bool{},
+		bootstrapRan:    map[string]bool{},
+		nextPID:         10,
 
 		sevenzOutput: []byte("fake-7z-archive"),
 
@@ -223,9 +231,10 @@ func (f *fakeDocker) handleVolumes(w http.ResponseWriter, r *http.Request, segs 
 func (f *fakeDocker) handleNetworks(w http.ResponseWriter, r *http.Request, segs []string) {
 	if len(segs) == 2 && segs[1] == "create" && r.Method == http.MethodPost {
 		var body struct {
-			Name   string            `json:"Name"`
-			Driver string            `json:"Driver"`
-			Labels map[string]string `json:"Labels"`
+			Name     string            `json:"Name"`
+			Driver   string            `json:"Driver"`
+			Internal bool              `json:"Internal"`
+			Labels   map[string]string `json:"Labels"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.mu.Lock()
@@ -236,6 +245,7 @@ func (f *fakeDocker) handleNetworks(w http.ResponseWriter, r *http.Request, segs
 			return
 		}
 		f.networks[body.Name] = body.Labels
+		f.networkInternal[body.Name] = body.Internal
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 		_, _ = fmt.Fprintf(w, `{"Id":"net-%s"}`, body.Name)
@@ -243,7 +253,8 @@ func (f *fakeDocker) handleNetworks(w http.ResponseWriter, r *http.Request, segs
 	}
 	if len(segs) == 2 && r.Method == http.MethodGet {
 		f.mu.Lock()
-		_, ok := f.networks[segs[1]]
+		labels, ok := f.networks[segs[1]]
+		internal := f.networkInternal[segs[1]]
 		f.mu.Unlock()
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -251,12 +262,27 @@ func (f *fakeDocker) handleNetworks(w http.ResponseWriter, r *http.Request, segs
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, `{"Name":%q}`, segs[1])
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Id":       "net-" + segs[1],
+			"Name":     segs[1],
+			"Driver":   "bridge",
+			"Internal": internal,
+			"Labels":   labels,
+		})
 		return
 	}
 	if len(segs) == 2 && r.Method == http.MethodDelete {
 		f.mu.Lock()
+		for _, c := range f.containers {
+			if c.networkMode == segs[1] {
+				f.mu.Unlock()
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = fmt.Fprintf(w, `{"message":"network %s has active endpoints (%s)"}`, segs[1], c.name)
+				return
+			}
+		}
 		delete(f.networks, segs[1])
+		delete(f.networkInternal, segs[1])
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -433,19 +459,27 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		Cmd        []string `json:"Cmd"`
 		User       string   `json:"User"`
 		HostConfig struct {
-			Init        bool            `json:"Init"`
-			NetworkMode string          `json:"NetworkMode"`
-			Binds       []string        `json:"Binds"`
-			CapAdd      []string        `json:"CapAdd"`
-			Devices     []DeviceMapping `json:"Devices"`
-			SecurityOpt []string        `json:"SecurityOpt"`
-			Memory      int64           `json:"Memory"`
-			MemorySwap  int64           `json:"MemorySwap"`
-			NanoCPUs    int64           `json:"NanoCpus"`
+			Init           bool            `json:"Init"`
+			NetworkMode    string          `json:"NetworkMode"`
+			Binds          []string        `json:"Binds"`
+			CapAdd         []string        `json:"CapAdd"`
+			CapDrop        []string        `json:"CapDrop"`
+			ReadonlyRootfs bool            `json:"ReadonlyRootfs"`
+			Devices        []DeviceMapping `json:"Devices"`
+			SecurityOpt    []string        `json:"SecurityOpt"`
+			Memory         int64           `json:"Memory"`
+			MemorySwap     int64           `json:"MemorySwap"`
+			NanoCPUs       int64           `json:"NanoCpus"`
 		} `json:"HostConfig"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	name := r.URL.Query().Get("name")
+
+	if strings.HasPrefix(body.HostConfig.NetworkMode, "container:") && body.Hostname != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"message":"conflicting options: hostname and the network mode"}`)
+		return
+	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -462,23 +496,25 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 	id := fmt.Sprintf("cid-%d", f.nextCID)
 	f.nextCID++
 	c := &fakeContainer{
-		id:          id,
-		name:        name,
-		image:       body.Image,
-		hostname:    body.Hostname,
-		user:        body.User,
-		env:         body.Env,
-		workingDir:  body.WorkingDir,
-		cmd:         body.Cmd,
-		networkMode: body.HostConfig.NetworkMode,
-		binds:       body.HostConfig.Binds,
-		capAdd:      body.HostConfig.CapAdd,
-		devices:     body.HostConfig.Devices,
-		securityOpt: body.HostConfig.SecurityOpt,
-		init:        body.HostConfig.Init,
-		memory:      body.HostConfig.Memory,
-		memorySwap:  body.HostConfig.MemorySwap,
-		nanoCPUs:    body.HostConfig.NanoCPUs,
+		id:             id,
+		name:           name,
+		image:          body.Image,
+		hostname:       body.Hostname,
+		user:           body.User,
+		env:            body.Env,
+		workingDir:     body.WorkingDir,
+		cmd:            body.Cmd,
+		networkMode:    body.HostConfig.NetworkMode,
+		binds:          body.HostConfig.Binds,
+		capAdd:         body.HostConfig.CapAdd,
+		capDrop:        body.HostConfig.CapDrop,
+		readonlyRootfs: body.HostConfig.ReadonlyRootfs,
+		devices:        body.HostConfig.Devices,
+		securityOpt:    body.HostConfig.SecurityOpt,
+		init:           body.HostConfig.Init,
+		memory:         body.HostConfig.Memory,
+		memorySwap:     body.HostConfig.MemorySwap,
+		nanoCPUs:       body.HostConfig.NanoCPUs,
 	}
 	f.containers[name] = c
 	f.byID[id] = c
@@ -495,12 +531,31 @@ func (f *fakeDocker) handleContainerInspect(w http.ResponseWriter, _ *http.Reque
 		_, _ = io.WriteString(w, `{"message":"No such container"}`)
 		return
 	}
-	id, running, image := c.id, c.running, c.image
-	user := c.user
-	mem, memSwap, nano := c.memory, c.memorySwap, c.nanoCPUs
+	resp := map[string]any{
+		"Id":   c.id,
+		"Name": "/" + c.name,
+		"State": map[string]any{
+			"Running": c.running,
+			"Status":  "running",
+		},
+		"Config": map[string]any{
+			"Image":    c.image,
+			"Hostname": c.hostname,
+			"User":     c.user,
+		},
+		"HostConfig": map[string]any{
+			"NetworkMode":    c.networkMode,
+			"CapAdd":         append([]string(nil), c.capAdd...),
+			"CapDrop":        append([]string(nil), c.capDrop...),
+			"ReadonlyRootfs": c.readonlyRootfs,
+			"Memory":         c.memory,
+			"MemorySwap":     c.memorySwap,
+			"NanoCpus":       c.nanoCPUs,
+		},
+	}
 	f.mu.Unlock()
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/%s","State":{"Running":%v,"Status":"running"},"Config":{"Image":%q,"User":%q},"HostConfig":{"Memory":%d,"MemorySwap":%d,"NanoCpus":%d}}`, id, name, running, image, user, mem, memSwap, nano)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (f *fakeDocker) handleContainerUpdate(w http.ResponseWriter, r *http.Request, name string) {
@@ -950,6 +1005,25 @@ var killNegPIDRe = regexp.MustCompile(`-[0-9]+`)
 
 func (f *fakeDocker) runSh(cmd []string, stdin []byte, c *fakeContainer) (string, string, int) {
 	script := cmd[2]
+	if strings.Contains(script, "exec nft -f -") {
+		f.mu.Lock()
+		missing := f.nftMissing
+		failErr := f.nftFailErr
+		if !missing && failErr == "" && c != nil {
+			c.nftScripts = append(c.nftScripts, string(stdin))
+		}
+		f.mu.Unlock()
+		if missing {
+			return "", "nftables (nft) not found in sandbox image; rebuild ratchet-sandbox:latest with just sandbox-image\n", 127
+		}
+		if failErr != "" {
+			return "", failErr + "\n", 1
+		}
+		if len(bytes.TrimSpace(stdin)) == 0 {
+			return "", "nft: empty ruleset\n", 1
+		}
+		return "", "", 0
+	}
 	if strings.Contains(script, "# ratchet-cdp-ensure") {
 		return "", "", 127
 	}
@@ -1272,6 +1346,11 @@ func ownershipFixupExec(ex ExecConfig) bool {
 	return len(ex.Cmd) >= 3 && ex.Cmd[0] == "/bin/sh" && strings.Contains(ex.Cmd[2], "chown -hR --from=0:0")
 }
 
+// firewallNftExec reports whether an exec is the sidecar firewall nftables load.
+func firewallNftExec(ex ExecConfig) bool {
+	return len(ex.Cmd) >= 3 && ex.Cmd[0] == "sh" && strings.Contains(ex.Cmd[2], "exec nft -f -")
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1351,6 +1430,13 @@ func TestEnsurePodResourcesBoots(t *testing.T) {
 	if f.networks["ratchet-net-infra"]["ratchet.pod"] != "infra" {
 		t.Error("network label missing")
 	}
+	fw := f.containers["ratchet-fw-infra"]
+	if fw == nil || !fw.running {
+		t.Fatal("firewall sidecar container not created/started")
+	}
+	if fw.networkMode != "ratchet-net-infra" {
+		t.Errorf("fw network mode = %q, want ratchet-net-infra", fw.networkMode)
+	}
 	c := f.containers["ratchet-pod-infra"]
 	if c == nil {
 		t.Fatal("container not created")
@@ -1364,8 +1450,8 @@ func TestEnsurePodResourcesBoots(t *testing.T) {
 	if !c.init {
 		t.Error("HostConfig.Init not set")
 	}
-	if c.networkMode != "ratchet-net-infra" {
-		t.Errorf("network mode = %q", c.networkMode)
+	if c.networkMode != "container:"+fw.id {
+		t.Errorf("network mode = %q, want container:%s", c.networkMode, fw.id)
 	}
 	if c.workingDir != "/workspace" {
 		t.Errorf("working dir = %q", c.workingDir)
@@ -3239,6 +3325,8 @@ func TestUnprivilegedSandboxUserAndOwnershipMigration(t *testing.T) {
 			case ex.User == sandboxRootUserSpec:
 				if ownershipFixupExec(ex) {
 					sawStageARoot = true
+				} else if firewallNftExec(ex) {
+					// runs strictly inside the isolated ratchet-fw-* sidecar
 				} else {
 					t.Errorf("unexpected root exec: %v", ex.Cmd)
 				}
@@ -3327,6 +3415,8 @@ func TestEncryptedPodMountUsesRootAndForceOwner1000(t *testing.T) {
 			isMount := len(ex.Cmd) >= 3 && ex.Cmd[0] == "sh" && strings.Contains(ex.Cmd[2], "gocryptfs -q")
 			if isMount {
 				mountExec = ex
+			} else if firewallNftExec(*ex) {
+				// runs strictly inside the isolated ratchet-fw-* sidecar
 			} else {
 				t.Errorf("unexpected root exec: %v", ex.Cmd)
 			}
@@ -4125,12 +4215,13 @@ func TestEnsurePodResourcesSetsHostname(t *testing.T) {
 	ctx := context.Background()
 
 	cases := []struct {
-		name string
-		pod  model.Pod
-		want string
+		name    string
+		pod     model.Pod
+		want    string
+		offline bool
 	}{
 		{
-			name: "slug",
+			name: "slug (standard mode sets hostname on ratchet-fw netns owner)",
 			pod:  model.Pod{ID: "pod-h1", Slug: "python", DisplayName: "Python"},
 			want: "python",
 		},
@@ -4144,6 +4235,17 @@ func TestEnsurePodResourcesSetsHostname(t *testing.T) {
 			pod:  model.Pod{ID: "pod-h3", OwnerUserID: "u-alice", Slug: "webapp", DisplayName: "Alice Webapp"},
 			want: "webapp",
 		},
+		{
+			name: "offline mode sets hostname directly on ratchet-pod",
+			pod: model.Pod{
+				ID:           "pod-h4",
+				Slug:         "airgap",
+				DisplayName:  "Airgap",
+				EgressPolicy: &model.PodEgressPolicy{Mode: model.EgressModeOffline},
+			},
+			want:    "airgap",
+			offline: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -4152,18 +4254,31 @@ func TestEnsurePodResourcesSetsHostname(t *testing.T) {
 				t.Fatalf("EnsurePodResources: %v", err)
 			}
 			cname := PodContainerName(tc.pod)
+			fwName := PodFirewallContainerName(tc.pod)
 			fake.mu.Lock()
 			c := fake.containers[cname]
-			var got string
-			if c != nil {
-				got = c.hostname
-			}
+			fw := fake.containers[fwName]
 			fake.mu.Unlock()
 			if c == nil {
 				t.Fatalf("container %q not created", cname)
 			}
-			if got != tc.want {
-				t.Fatalf("container %q hostname = %q, want %q", cname, got, tc.want)
+			if tc.offline {
+				if fw != nil {
+					t.Fatalf("unexpected firewall sidecar %q in offline mode", fwName)
+				}
+				if c.hostname != tc.want {
+					t.Fatalf("offline container %q hostname = %q, want %q", cname, c.hostname, tc.want)
+				}
+			} else {
+				if fw == nil {
+					t.Fatalf("firewall sidecar %q not created", fwName)
+				}
+				if fw.hostname != tc.want {
+					t.Fatalf("firewall sidecar %q hostname = %q, want %q", fwName, fw.hostname, tc.want)
+				}
+				if c.hostname != "" {
+					t.Fatalf("pod container %q sharing container:%s netns must omit Hostname, got %q", cname, fw.id, c.hostname)
+				}
 			}
 		})
 	}
@@ -4200,7 +4315,8 @@ func TestSandboxDockerfileIncludesBasicUnixAndNetworkingTools(t *testing.T) {
 	}
 
 	required := []string{
-		// Networking
+		// Networking & Firewall
+		"nftables",
 		"iputils-ping",
 		"netcat-openbsd",
 		"traceroute",

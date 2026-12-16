@@ -1,0 +1,598 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+var validNftStatementLineRe = regexp.MustCompile(
+	`^(?:` +
+		`add table inet ratchet_fw|` +
+		`flush table inet ratchet_fw|` +
+		`table inet ratchet_fw \{|` +
+		`\tchain (?:output|forward) \{|` +
+		`\t\ttype filter hook (?:output|forward) priority 0; policy drop;|` +
+		`\t\toifname "lo" ip daddr 127\.0\.0\.11 drop|` +
+		`\t\toifname "lo" accept|` +
+		`\t\tct state related accept|` +
+		`\t\tct state established ct direction reply accept|` +
+		`\t\tip6 hoplimit 255 icmpv6 type \{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert \} accept|` +
+		`\t\tip daddr \{ [0-9./, ]+ \} drop|` +
+		`\t\tip6 daddr \{ [0-9a-f:./, ]+ \} drop|` +
+		`\t\t(?:ip daddr [0-9.]+/[0-9]{1,2} |ip6 daddr [0-9a-f:.]+/[0-9]{1,3} )?(?:(?:tcp|udp) dport [0-9]{1,5}(?:-[0-9]{1,5})? |meta l4proto (?:tcp|udp|icmp|ipv6-icmp|\{ icmp, ipv6-icmp \}) )?(?:accept|drop)|` +
+		`\t\}|` +
+		`\}` +
+		`)$`,
+)
+
+func assertValidNftablesSyntax(t *testing.T, script string) {
+	t.Helper()
+	if strings.TrimSpace(script) == "" {
+		t.Fatal("empty nftables script")
+	}
+	openBraces := 0
+	for i, line := range strings.Split(strings.TrimSuffix(script, "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		if !validNftStatementLineRe.MatchString(line) {
+			t.Fatalf("invalid or unexpected nft syntax on line %d: %q\nfull script:\n%s", i+1, line, script)
+		}
+		openBraces += strings.Count(line, "{") - strings.Count(line, "}")
+		if openBraces < 0 {
+			t.Fatalf("unbalanced closing brace on line %d: %q", i+1, line)
+		}
+	}
+	if openBraces != 0 {
+		t.Fatalf("unbalanced braces (%d) in nft script:\n%s", openBraces, script)
+	}
+}
+
+func TestBuildNftablesScriptStandardDefault(t *testing.T) {
+	script, err := BuildNftablesScript(model.PodEgressPolicy{})
+	if err != nil {
+		t.Fatalf("BuildNftablesScript: %v", err)
+	}
+	assertValidNftablesSyntax(t, script)
+
+	if !strings.HasPrefix(script, "add table inet ratchet_fw\nflush table inet ratchet_fw\n") {
+		t.Fatalf("expected idempotent add+flush header, got:\n%s", script)
+	}
+	if strings.Contains(script, "127.0.0.11") {
+		t.Fatalf("standard mode must not block Docker DNS 127.0.0.11:\n%s", script)
+	}
+	if strings.Contains(script, "ct state established,related accept") {
+		t.Fatalf("output chain must not accept outbound ct direction original established packets:\n%s", script)
+	}
+	for _, want := range []string{
+		"\t\tct state related accept\n",
+		"\t\tct state established ct direction reply accept\n",
+		"\t\tip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept\n",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("standard mode missing %q:\n%s", want, script)
+		}
+	}
+	for _, cidr := range nonPublicIPv4CIDRs {
+		if !strings.Contains(script, cidr) {
+			t.Errorf("standard mode missing non-public IPv4 CIDR %q", cidr)
+		}
+	}
+	for _, cidr := range nonPublicIPv6CIDRs {
+		if !strings.Contains(script, cidr) {
+			t.Errorf("standard mode missing non-public IPv6 CIDR %q", cidr)
+		}
+	}
+	if !strings.Contains(script, "\t\taccept\n\t}\n") {
+		t.Fatalf("standard mode must end output chain with public internet accept:\n%s", script)
+	}
+	if !strings.Contains(script, "\tchain forward {\n\t\ttype filter hook forward priority 0; policy drop;\n\t}\n") {
+		t.Fatalf("missing drop forward chain:\n%s", script)
+	}
+}
+
+func TestBuildNftablesScriptStrictAndOrderingAndNoCommentInjection(t *testing.T) {
+	allowDNSFalse := false
+	maliciousComment := `pwn"; accept; } table inet evil { chain c { accept`
+	policy := model.PodEgressPolicy{
+		Mode:     model.EgressModeStrict,
+		AllowDNS: &allowDNSFalse,
+		DenyRules: []model.EgressRule{
+			{CIDR: "10.13.17.11", Protocol: "tcp", Port: 22, Comment: maliciousComment},
+			{CIDR: "", Protocol: "tcp", Port: 25, Comment: "no smtp"},
+			{CIDR: "", Protocol: "icmp", Comment: "no ping"},
+		},
+		AllowRules: []model.EgressRule{
+			{CIDR: "10.13.17.11", Protocol: "tcp", Port: 3000, Comment: maliciousComment},
+			{CIDR: "192.168.10.99/24", Protocol: "udp", Port: 8000, PortEnd: 8099, Comment: "media"},
+			{CIDR: "10.99.0.0/16", Protocol: "tcp", Comment: "all tcp"},
+			{CIDR: "10.88.0.1", Protocol: "icmp", Comment: "v4 ping"},
+			{CIDR: "fd00::1", Protocol: "icmp", Comment: "v6 ping"},
+			{CIDR: "::ffff:10.13.17.11/128", Protocol: "tcp", Port: 8443, Comment: "v4-mapped v6"},
+			{CIDR: "1.1.1.1", Protocol: "any", Comment: "cloudflare"},
+		},
+	}
+
+	script, err := BuildNftablesScript(policy)
+	if err != nil {
+		t.Fatalf("BuildNftablesScript strict: %v", err)
+	}
+	assertValidNftablesSyntax(t, script)
+
+	for _, forbidden := range []string{"pwn", "evil", "no smtp", "no ping", "media", "v4-mapped", "cloudflare", "dport 53", "established,related"} {
+		if strings.Contains(script, forbidden) {
+			t.Fatalf("unexpected token or comment text %q in nftables script:\n%s", forbidden, script)
+		}
+	}
+
+	// Verify exact evaluation order inside chain output:
+	// 1) Full 127.0.0.11 drop on lo (defeats Docker DOCKER_OUTPUT priority -100 DNAT) ->
+	// 2) lo accept -> 3) ct related + ct established reply -> 4) on-link IPv6 NDP ->
+	// 5) deny rules -> 6) allow rules -> 7) final drop
+	orderedTokens := []string{
+		`oifname "lo" ip daddr 127.0.0.11 drop`,
+		`oifname "lo" accept`,
+		`ct state related accept`,
+		`ct state established ct direction reply accept`,
+		`ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept`,
+		`ip daddr 10.13.17.11/32 tcp dport 22 drop`,
+		`tcp dport 25 drop`,
+		`meta l4proto { icmp, ipv6-icmp } drop`,
+		`ip daddr 10.13.17.11/32 tcp dport 3000 accept`,
+		`ip daddr 192.168.10.0/24 udp dport 8000-8099 accept`,
+		`ip daddr 10.99.0.0/16 meta l4proto tcp accept`,
+		`ip daddr 10.88.0.1/32 meta l4proto icmp accept`,
+		`ip6 daddr fd00::1/128 meta l4proto ipv6-icmp accept`,
+		`ip6 daddr ::ffff:10.13.17.11/128 tcp dport 8443 accept`,
+		`ip daddr 1.1.1.1/32 accept`,
+		"\t\tdrop\n\t}",
+	}
+	lastPos := -1
+	for _, tok := range orderedTokens {
+		pos := strings.Index(script, tok)
+		if pos < 0 {
+			t.Fatalf("missing expected rule %q in script:\n%s", tok, script)
+		}
+		if pos <= lastPos {
+			t.Fatalf("rule %q appeared out of order (pos=%d <= prev=%d) in:\n%s", tok, pos, lastPos, script)
+		}
+		lastPos = pos
+	}
+
+	// Strict mode with default AllowDNS (nil -> true) keeps Docker DNS allowed on lo.
+	scriptDNSAllowed, err := BuildNftablesScript(model.PodEgressPolicy{
+		Mode:       model.EgressModeStrict,
+		AllowRules: []model.EgressRule{{CIDR: "1.1.1.1/32", Protocol: "tcp", Port: 443}},
+	})
+	if err != nil {
+		t.Fatalf("BuildNftablesScript strict default DNS: %v", err)
+	}
+	assertValidNftablesSyntax(t, scriptDNSAllowed)
+	if strings.Contains(scriptDNSAllowed, "127.0.0.11") {
+		t.Fatalf("strict mode with default AllowDNS=true must allow 127.0.0.11 on lo:\n%s", scriptDNSAllowed)
+	}
+
+	// Invalid policy fails closed.
+	if _, err := BuildNftablesScript(model.PodEgressPolicy{Mode: "bogus"}); err == nil {
+		t.Fatal("expected BuildNftablesScript to fail closed on invalid policy")
+	}
+}
+
+func TestFirewallSidecarLifecycleLiveReloadAndOfflineSwitch(t *testing.T) {
+	mgr, fd := newTestManager(t, "", nil)
+	ctx := context.Background()
+
+	pod := model.Pod{
+		ID:            "pod-fw-1",
+		OwnerUserID:   "u-alice",
+		Slug:          "studio",
+		DisplayName:   "Studio",
+		SandboxImage:  "ratchet-sandbox:latest",
+		ExtraPackages: []string{"ripgrep"},
+	}
+	customImg := PodCustomImageName(pod)
+	fd.mu.Lock()
+	fd.images[customImg] = true
+	fd.mu.Unlock()
+
+	// 1. Sleeping Pod: ApplyPodFirewall neither boots containers nor requests reset.
+	live, needsReset, err := mgr.ApplyPodFirewall(ctx, pod)
+	if err != nil || live || needsReset {
+		t.Fatalf("sleeping ApplyPodFirewall = (%v, %v, %v), want (false, false, nil)", live, needsReset, err)
+	}
+	fd.mu.Lock()
+	if len(fd.containers) != 0 {
+		fd.mu.Unlock()
+		t.Fatalf("ApplyPodFirewall on sleeping Pod created containers: %v", fd.containers)
+	}
+	fd.mu.Unlock()
+
+	// 2. Standard mode boot: ratchet-fw uses base image (zero extra build!), NET_ADMIN only,
+	//    ReadonlyRootfs, 64 MiB limit, zero binds, Hostname; ratchet-pod shares container:<fwID>
+	//    with zero NET_ADMIN, User 1000:1000, and custom apt image.
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources standard: %v", err)
+	}
+
+	netName := PodNetworkName(pod)
+	fwName := PodFirewallContainerName(pod)
+	podName := PodContainerName(pod)
+
+	fd.mu.Lock()
+	if fd.networkInternal[netName] {
+		fd.mu.Unlock()
+		t.Fatalf("standard network %q must have Internal=false", netName)
+	}
+	fwCont := fd.containers[fwName]
+	podCont := fd.containers[podName]
+	if fwCont == nil || podCont == nil {
+		fd.mu.Unlock()
+		t.Fatalf("expected both %s and %s containers, got fw=%v pod=%v", fwName, podName, fwCont, podCont)
+	}
+	origPodID := podCont.id
+	origFwID := fwCont.id
+	if fwCont.image != "ratchet-sandbox:latest" {
+		t.Errorf("fwCont.image = %q, want base image ratchet-sandbox:latest", fwCont.image)
+	}
+	if fwCont.user != "0:0" {
+		t.Errorf("fwCont.user = %q, want 0:0", fwCont.user)
+	}
+	if fwCont.hostname != "studio" {
+		t.Errorf("fwCont.hostname = %q, want studio", fwCont.hostname)
+	}
+	if !reflect.DeepEqual(fwCont.capDrop, []string{"ALL"}) || !reflect.DeepEqual(fwCont.capAdd, []string{"NET_ADMIN"}) {
+		t.Errorf("fwCont caps: drop=%v add=%v, want drop=[ALL] add=[NET_ADMIN]", fwCont.capDrop, fwCont.capAdd)
+	}
+	if !fwCont.readonlyRootfs {
+		t.Error("fwCont.readonlyRootfs = false, want true")
+	}
+	if fwCont.memory != 64*1024*1024 {
+		t.Errorf("fwCont.memory = %d, want 67108864", fwCont.memory)
+	}
+	if len(fwCont.binds) != 0 {
+		t.Errorf("fwCont.binds = %v, want empty", fwCont.binds)
+	}
+	if len(fwCont.nftScripts) != 1 || !strings.Contains(fwCont.nftScripts[0], "10.0.0.0/8") {
+		t.Errorf("expected initial standard nft script on fwCont, got %d scripts", len(fwCont.nftScripts))
+	}
+	if podCont.image != customImg {
+		t.Errorf("podCont.image = %q, want %q", podCont.image, customImg)
+	}
+	if podCont.networkMode != "container:"+fwCont.id {
+		t.Errorf("podCont.networkMode = %q, want container:%s", podCont.networkMode, fwCont.id)
+	}
+	if podCont.hostname != "" {
+		t.Errorf("podCont.hostname = %q, want empty when sharing sidecar netns", podCont.hostname)
+	}
+	if podCont.user != "1000:1000" || len(podCont.capAdd) != 0 {
+		t.Errorf("podCont must run as 1000:1000 with zero CapAdd, got user=%q capAdd=%v", podCont.user, podCont.capAdd)
+	}
+	fd.mu.Unlock()
+
+	// 3. Live atomic reload (standard -> strict with LAN allowlist rule):
+	//    execs nft -f - inside ratchet-fw WITHOUT restarting ratchet-pod!
+	pod.EgressPolicy = &model.PodEgressPolicy{
+		Mode: model.EgressModeStrict,
+		AllowRules: []model.EgressRule{
+			{CIDR: "10.13.17.11/32", Protocol: "tcp", Port: 3000, Comment: "Forgejo"},
+		},
+	}
+	live, needsReset, err = mgr.ApplyPodFirewall(ctx, pod)
+	if err != nil || !live || needsReset {
+		t.Fatalf("live ApplyPodFirewall = (%v, %v, %v), want (true, false, nil)", live, needsReset, err)
+	}
+	fd.mu.Lock()
+	if fd.containers[podName].id != origPodID || fd.containers[fwName].id != origFwID {
+		fd.mu.Unlock()
+		t.Fatal("live reload must NOT recreate ratchet-pod or ratchet-fw")
+	}
+	if len(fwCont.nftScripts) != 2 || !strings.Contains(fwCont.nftScripts[1], "ip daddr 10.13.17.11/32 tcp dport 3000 accept") {
+		fd.mu.Unlock()
+		t.Fatalf("expected 2nd live-reloaded nft script with allow rule, got %v", fwCont.nftScripts)
+	}
+	fd.mu.Unlock()
+
+	// Subsequent EnsurePodResources with same policy does not redundantly reload nft.
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("idempotent EnsurePodResources: %v", err)
+	}
+	fd.mu.Lock()
+	nftCountAfterReuse := len(fwCont.nftScripts)
+	fd.mu.Unlock()
+	if nftCountAfterReuse != 2 {
+		t.Fatalf("expected idempotent EnsurePodResources not to re-exec nft, got %d loads", nftCountAfterReuse)
+	}
+
+	// 4. Transition strict -> offline on running Pod signals needsReset=true.
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeOffline}
+	live, needsReset, err = mgr.ApplyPodFirewall(ctx, pod)
+	if err != nil || live || !needsReset {
+		t.Fatalf("strict->offline ApplyPodFirewall = (%v, %v, %v), want (false, true, nil)", live, needsReset, err)
+	}
+	if err := mgr.ResetPodVM(ctx, pod); err != nil {
+		t.Fatalf("ResetPodVM for offline transition: %v", err)
+	}
+	fd.mu.Lock()
+	if fd.containers[podName] != nil || fd.containers[fwName] != nil {
+		fd.mu.Unlock()
+		t.Fatal("ResetPodVM must remove both ratchet-pod and ratchet-fw")
+	}
+	fd.mu.Unlock()
+
+	// Boot in offline mode: Internal=true network, zero ratchet-fw container, Hostname on ratchet-pod.
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources offline: %v", err)
+	}
+	fd.mu.Lock()
+	if !fd.networkInternal[netName] {
+		fd.mu.Unlock()
+		t.Fatalf("offline network %q must have Internal=true", netName)
+	}
+	if fd.containers[fwName] != nil {
+		fd.mu.Unlock()
+		t.Fatal("offline mode must not create ratchet-fw container")
+	}
+	offPod := fd.containers[podName]
+	if offPod == nil || offPod.networkMode != netName || offPod.hostname != "studio" {
+		fd.mu.Unlock()
+		t.Fatalf("unexpected offline pod container: %+v", offPod)
+	}
+	fd.mu.Unlock()
+
+	// 5. Transition offline -> standard on running Pod signals needsReset=true,
+	//    and next boot recreates network with Internal=false + ratchet-fw sidecar!
+	pod.EgressPolicy = &model.PodEgressPolicy{Mode: model.EgressModeStandard}
+	live, needsReset, err = mgr.ApplyPodFirewall(ctx, pod)
+	if err != nil || live || !needsReset {
+		t.Fatalf("offline->standard ApplyPodFirewall = (%v, %v, %v), want (false, true, nil)", live, needsReset, err)
+	}
+	if err := mgr.ResetPodVM(ctx, pod); err != nil {
+		t.Fatalf("ResetPodVM offline->standard: %v", err)
+	}
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources back to standard: %v", err)
+	}
+	fd.mu.Lock()
+	if fd.networkInternal[netName] {
+		fd.mu.Unlock()
+		t.Fatalf("standard network %q must be recreated with Internal=false", netName)
+	}
+	if fd.containers[fwName] == nil || fd.containers[podName] == nil {
+		fd.mu.Unlock()
+		t.Fatal("expected ratchet-fw and ratchet-pod recreated in standard mode")
+	}
+	// Simulate ratchet-fw dying unexpectedly: next EnsurePodResources must recreate both!
+	deadFwID := fd.containers[fwName].id
+	fd.containers[fwName].running = false
+	fd.mu.Unlock()
+
+	if err := mgr.EnsurePodResources(ctx, pod); err != nil {
+		t.Fatalf("EnsurePodResources after dead sidecar: %v", err)
+	}
+	fd.mu.Lock()
+	newFw := fd.containers[fwName]
+	newPod := fd.containers[podName]
+	fd.mu.Unlock()
+	if newFw == nil || !newFw.running || newFw.id == deadFwID {
+		t.Fatalf("expected dead ratchet-fw to be recreated, got %+v", newFw)
+	}
+	if newPod == nil || newPod.networkMode != "container:"+newFw.id {
+		t.Fatalf("expected ratchet-pod re-attached to new ratchet-fw %s, got %+v", newFw.id, newPod)
+	}
+}
+
+func TestFirewallFailClosedAndZeroOrphanCleanup(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Fail-closed when nft binary is missing (exit 127) or nft -f fails (exit 1):
+	//    ratchet-fw is removed and ratchet-pod is NEVER created!
+	for _, tc := range []struct {
+		name       string
+		nftMissing bool
+		nftFailErr string
+		wantErrSub string
+	}{
+		{
+			name:       "nft binary missing",
+			nftMissing: true,
+			wantErrSub: "nftables (nft) not found",
+		},
+		{
+			name:       "nft syntax/kernel load failure",
+			nftFailErr: "Error: Could not process rule: Operation not permitted",
+			wantErrSub: "Operation not permitted",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, fd := newTestManager(t, "", nil)
+			fd.mu.Lock()
+			fd.nftMissing = tc.nftMissing
+			fd.nftFailErr = tc.nftFailErr
+			fd.mu.Unlock()
+
+			pod := model.Pod{ID: "pod-fc", Slug: "failclosed"}
+			err := mgr.EnsurePodResources(ctx, pod)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("EnsurePodResources err = %v, want substring %q", err, tc.wantErrSub)
+			}
+			fd.mu.Lock()
+			defer fd.mu.Unlock()
+			if len(fd.containers) != 0 {
+				t.Fatalf("fail-closed boot left container(s) running: %v", fd.containers)
+			}
+		})
+	}
+
+	// 2. Idle reaper removes BOTH ratchet-pod AND ratchet-fw (zero orphans!).
+	mgr, fd := newTestManager(t, "", func(cfg *config.Config) {
+		cfg.DefaultIdleReapS = 1
+	})
+	reapPod := model.Pod{ID: "pod-reap", Slug: "idlefw", IdleReapSeconds: 1}
+	if err := mgr.EnsurePodResources(ctx, reapPod); err != nil {
+		t.Fatalf("EnsurePodResources reapPod: %v", err)
+	}
+	ps := mgr.getPodState(podKey(reapPod))
+	mgr.reapPod(ctx, ps) // marks idleSince
+	past := time.Now().Add(-5 * time.Second)
+	ps.mu.Lock()
+	ps.idleSince = &past
+	ps.mu.Unlock()
+	mgr.reapPod(ctx, ps) // reaps
+
+	fd.mu.Lock()
+	if fd.containers[PodContainerName(reapPod)] != nil || fd.containers[PodFirewallContainerName(reapPod)] != nil {
+		fd.mu.Unlock()
+		t.Fatalf("idle reaper left container(s): %v", fd.containers)
+	}
+	fd.mu.Unlock()
+
+	// 3. Encrypted Pod lock cleanup removes BOTH ratchet-pod AND ratchet-fw.
+	kr := &fakeKeyring{deks: map[string][]byte{"pod-enc-fw": bytes.Repeat([]byte{0x33}, 32)}}
+	mgr.SetKeyring(kr)
+	encPod := model.Pod{ID: "pod-enc-fw", Slug: "encfw", Encrypted: true}
+	if err := mgr.EnsurePodResources(ctx, encPod); err != nil {
+		t.Fatalf("EnsurePodResources encPod: %v", err)
+	}
+	kr.mu.Lock()
+	delete(kr.deks, encPod.ID)
+	kr.mu.Unlock()
+
+	if err := mgr.EnsurePodResources(ctx, encPod); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("locked EnsurePodResources err = %v, want ErrPodLocked", err)
+	}
+	fd.mu.Lock()
+	if fd.containers[PodContainerName(encPod)] != nil || fd.containers[PodFirewallContainerName(encPod)] != nil {
+		fd.mu.Unlock()
+		t.Fatalf("locked encrypted Pod left container(s): %v", fd.containers)
+	}
+	fd.mu.Unlock()
+
+	// 4. RemovePodResources removes ratchet-pod, ratchet-fw, network, and volume cleanly.
+	rmPod := model.Pod{ID: "pod-rm-fw", Slug: "rmfw"}
+	if err := mgr.EnsurePodResources(ctx, rmPod); err != nil {
+		t.Fatalf("EnsurePodResources rmPod: %v", err)
+	}
+	if err := mgr.RemovePodResources(ctx, rmPod, true); err != nil {
+		t.Fatalf("RemovePodResources: %v", err)
+	}
+	fd.mu.Lock()
+	_, hasPod := fd.containers[PodContainerName(rmPod)]
+	_, hasFw := fd.containers[PodFirewallContainerName(rmPod)]
+	_, hasNet := fd.networks[PodNetworkName(rmPod)]
+	_, hasVol := fd.volumes[PodVolumeName(rmPod)]
+	fd.mu.Unlock()
+	if hasPod || hasFw || hasNet || hasVol {
+		t.Fatalf("RemovePodResources left resources: pod=%v fw=%v net=%v vol=%v", hasPod, hasFw, hasNet, hasVol)
+	}
+
+	// 5. OOM-killed / exited ratchet-pod (State.Running=false while container still
+	//    exists in Docker, so ContainerTop returns 409 ErrConflict): reapPod must
+	//    remove BOTH the exited ratchet-pod AND its still-running ratchet-fw sidecar,
+	//    and release the runningPods quota slot.
+	oomPod := model.Pod{ID: "pod-oom-fw", OwnerUserID: "u-quota", Slug: "oomfw"}
+	if err := mgr.EnsurePodResources(ctx, oomPod); err != nil {
+		t.Fatalf("EnsurePodResources oomPod: %v", err)
+	}
+	fd.mu.Lock()
+	fd.containers[PodContainerName(oomPod)].running = false
+	fd.mu.Unlock()
+
+	oomPS := mgr.getPodState(podKey(oomPod))
+	mgr.reapPod(ctx, oomPS)
+
+	fd.mu.Lock()
+	_, oomHasPod := fd.containers[PodContainerName(oomPod)]
+	_, oomHasFw := fd.containers[PodFirewallContainerName(oomPod)]
+	fd.mu.Unlock()
+	if oomHasPod || oomHasFw {
+		t.Fatalf("reapPod after OOM-kill/exit left container(s): pod=%v fw=%v", oomHasPod, oomHasFw)
+	}
+	mgr.runningMu.Lock()
+	_, oomStillTracked := mgr.runningPods[podKey(oomPod)]
+	mgr.runningMu.Unlock()
+	if oomStillTracked {
+		t.Fatal("reapPod after OOM-kill/exit did not clear runningPods quota entry")
+	}
+
+	// 6. Exited / externally stopped ratchet-pod encountered by ApplyPodLimits,
+	//    WriteFileBytesIfActive, and ApplyPodFirewall must remove BOTH the stopped
+	//    ratchet-pod AND its still-running ratchet-fw sidecar (zero orphans!).
+	for _, tc := range []struct {
+		name    string
+		slug    string
+		trigger func(p model.Pod) error
+	}{
+		{
+			name: "ApplyPodLimits on exited pod",
+			slug: "limexit",
+			trigger: func(p model.Pod) error {
+				return mgr.ApplyPodLimits(ctx, p)
+			},
+		},
+		{
+			name: "WriteFileBytesIfActive on exited pod",
+			slug: "writeexit",
+			trigger: func(p model.Pod) error {
+				active, err := mgr.WriteFileBytesIfActive(ctx, p, "/workspace/note.txt", []byte("x"))
+				if err != nil {
+					return err
+				}
+				if active {
+					t.Fatal("expected WriteFileBytesIfActive to return active=false on exited container")
+				}
+				return nil
+			},
+		},
+		{
+			name: "ApplyPodFirewall on exited pod",
+			slug: "fwexit",
+			trigger: func(p model.Pod) error {
+				live, reset, err := mgr.ApplyPodFirewall(ctx, p)
+				if err != nil {
+					return err
+				}
+				if live || reset {
+					t.Fatalf("expected (false, false) for exited container, got (%v, %v)", live, reset)
+				}
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := model.Pod{ID: "pod-" + tc.slug, OwnerUserID: "u-quota", Slug: tc.slug}
+			if err := mgr.EnsurePodResources(ctx, p); err != nil {
+				t.Fatalf("EnsurePodResources: %v", err)
+			}
+			fd.mu.Lock()
+			fd.containers[PodContainerName(p)].running = false
+			fd.mu.Unlock()
+
+			if err := tc.trigger(p); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+
+			fd.mu.Lock()
+			_, leftPod := fd.containers[PodContainerName(p)]
+			_, leftFw := fd.containers[PodFirewallContainerName(p)]
+			fd.mu.Unlock()
+			if leftPod || leftFw {
+				t.Fatalf("%s left orphaned container(s): pod=%v fw=%v", tc.name, leftPod, leftFw)
+			}
+			mgr.runningMu.Lock()
+			_, stillTracked := mgr.runningPods[podKey(p)]
+			mgr.runningMu.Unlock()
+			if stillTracked {
+				t.Fatalf("%s did not clear runningPods quota entry", tc.name)
+			}
+		})
+	}
+}

@@ -7071,3 +7071,123 @@ body.ws-narrow .ws-close-wide { display: none; }
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* ---------------------------------------------- pod network / firewall */
+.pod-firewall-field {
+  margin-bottom: 14px;
+}
+.pod-firewall-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.pod-firewall-head > label {
+  margin-bottom: 0;
+}
+.pod-firewall-box {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(13, 18, 28, 0.55);
+}
+.pod-firewall-mode-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.pod-firewall-mode-row > select {
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+.pod-firewall-dns-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.pod-firewall-dns-toggle[hidden] {
+  display: none !important;
+}
+.pod-firewall-mode-note {
+  margin-top: 6px;
+}
+.pod-firewall-rules-wrap {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pod-firewall-rules-wrap[hidden] {
+  display: none !important;
+}
+.pod-firewall-group {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.pod-firewall-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.pod-firewall-group-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.pod-fw-rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pod-fw-rule-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 1.5fr) 86px minmax(105px, 1fr) minmax(110px, 1.3fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+@media (max-width: 680px) {
+  .pod-fw-rule-row {
+    grid-template-columns: 1fr 90px 1fr auto;
+  }
+  .pod-fw-rule-row .pod-fw-comment {
+    grid-column: 1 / -2;
+  }
+}
+.pod-fw-rule-row input,
+.pod-fw-rule-row select {
+  min-width: 0;
+}
+.pod-fw-remove-btn {
+  padding: 4px 9px;
+  line-height: 1.2;
+}
+.pod-fw-empty {
+  padding: 2px 0;
+}
+.pod-firewall-error {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(248, 81, 73, 0.45);
+  background: rgba(248, 81, 73, 0.12);
+  color: var(--red, #ff7b72);
+  font-size: 12.5px;
+}
+.pod-firewall-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}

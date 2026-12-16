@@ -71,13 +71,18 @@ type ContainerInspect struct {
 		Status  string `json:"Status"`
 	} `json:"State"`
 	Config struct {
-		Image string `json:"Image"`
-		User  string `json:"User"`
+		Image    string `json:"Image"`
+		Hostname string `json:"Hostname"`
+		User     string `json:"User"`
 	} `json:"Config"`
 	HostConfig struct {
-		Memory     int64 `json:"Memory"`
-		MemorySwap int64 `json:"MemorySwap"`
-		NanoCPUs   int64 `json:"NanoCpus"`
+		NetworkMode    string   `json:"NetworkMode"`
+		CapAdd         []string `json:"CapAdd"`
+		CapDrop        []string `json:"CapDrop"`
+		ReadonlyRootfs bool     `json:"ReadonlyRootfs"`
+		Memory         int64    `json:"Memory"`
+		MemorySwap     int64    `json:"MemorySwap"`
+		NanoCPUs       int64    `json:"NanoCpus"`
 	} `json:"HostConfig"`
 }
 
@@ -101,15 +106,17 @@ type DeviceMapping struct {
 
 // HostConfig is the subset of Docker's HostConfig we set.
 type HostConfig struct {
-	Init        bool
-	NetworkMode string
-	Binds       []string
-	CapAdd      []string
-	Devices     []DeviceMapping
-	SecurityOpt []string
-	Memory      int64 // bytes; 0 = unlimited
-	MemorySwap  int64 // bytes; 0 = Docker default
-	NanoCPUs    int64 // 1e-9 CPU units; 0 = unlimited
+	Init           bool
+	NetworkMode    string
+	Binds          []string
+	CapAdd         []string
+	CapDrop        []string
+	ReadonlyRootfs bool
+	Devices        []DeviceMapping
+	SecurityOpt    []string
+	Memory         int64 // bytes; 0 = unlimited
+	MemorySwap     int64 // bytes; 0 = Docker default
+	NanoCPUs       int64 // 1e-9 CPU units; 0 = unlimited
 }
 
 // ContainerResourcesUpdate carries live cgroup resource updates for POST /containers/{id}/update.
@@ -405,9 +412,18 @@ func (c *DockerClient) CreateVolume(ctx context.Context, name string) error {
 	return nil
 }
 
-// InspectNetwork returns the network JSON or ErrNotFound.
-func (c *DockerClient) InspectNetwork(ctx context.Context, name string) (map[string]any, error) {
-	var out map[string]any
+// NetworkInspect mirrors the subset of Docker's network inspect payload we use.
+type NetworkInspect struct {
+	ID       string            `json:"Id"`
+	Name     string            `json:"Name"`
+	Driver   string            `json:"Driver"`
+	Internal bool              `json:"Internal"`
+	Labels   map[string]string `json:"Labels"`
+}
+
+// InspectNetwork returns the network metadata or ErrNotFound.
+func (c *DockerClient) InspectNetwork(ctx context.Context, name string) (*NetworkInspect, error) {
+	var out NetworkInspect
 	_, err := c.doJSON(ctx, http.MethodGet, "/networks/"+url.PathEscape(name), nil, nil, &out)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -415,16 +431,26 @@ func (c *DockerClient) InspectNetwork(ctx context.Context, name string) (map[str
 		}
 		return nil, err
 	}
-	return out, nil
+	return &out, nil
 }
 
-// CreateNetwork creates a network with the given driver and labels.
+// CreateNetwork creates a non-internal network with the given driver and labels.
 func (c *DockerClient) CreateNetwork(ctx context.Context, name, driver string, labels map[string]string) error {
-	_, err := c.doJSON(ctx, http.MethodPost, "/networks/create", nil, map[string]any{
+	return c.CreateNetworkWithOptions(ctx, name, driver, false, labels)
+}
+
+// CreateNetworkWithOptions creates a network with the given driver, internal
+// air-gap mode, and labels.
+func (c *DockerClient) CreateNetworkWithOptions(ctx context.Context, name, driver string, internal bool, labels map[string]string) error {
+	body := map[string]any{
 		"Name":   name,
 		"Driver": driver,
 		"Labels": labels,
-	}, nil)
+	}
+	if internal {
+		body["Internal"] = true
+	}
+	_, err := c.doJSON(ctx, http.MethodPost, "/networks/create", nil, body, nil)
 	return err
 }
 
@@ -590,6 +616,12 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 	}
 	if len(cfg.HostConfig.CapAdd) > 0 {
 		hc["CapAdd"] = cfg.HostConfig.CapAdd
+	}
+	if len(cfg.HostConfig.CapDrop) > 0 {
+		hc["CapDrop"] = cfg.HostConfig.CapDrop
+	}
+	if cfg.HostConfig.ReadonlyRootfs {
+		hc["ReadonlyRootfs"] = true
 	}
 	if len(cfg.HostConfig.Devices) > 0 {
 		hc["Devices"] = cfg.HostConfig.Devices

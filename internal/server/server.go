@@ -249,6 +249,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("PUT /api/pods/order", s.handleReorderPods)
 	authed.HandleFunc("GET /api/pods/{podID}", s.withPodAccess(model.PodRoleViewer, s.handleGetPod))
 	authed.HandleFunc("PUT /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePod))
+	authed.HandleFunc("PUT /api/pods/{podID}/firewall", s.withPodAccess(model.PodRoleOwner, s.handleUpdatePodFirewall))
 	authed.HandleFunc("DELETE /api/pods/{podID}", s.withPodAccess(model.PodRoleOwner, s.handleDeletePod))
 	authed.HandleFunc("POST /api/pods/{podID}/packages/build", s.withPodAccess(model.PodRoleOwner, s.handleBuildPodPackages))
 	authed.HandleFunc("GET /api/pods/{podID}/preview", s.handleGetPodPreview)
@@ -1225,6 +1226,14 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 		}
 		req.ExtraPackages = cleanPkgs
 	}
+	if req.EgressPolicy != nil {
+		cleanPol, err := model.NormalizeAndValidateEgressPolicy(req.EgressPolicy)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.EgressPolicy = &cleanPol
+	}
 	if err := s.validatePodLimits(req.CPULimit, req.MemoryLimitMB); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1416,6 +1425,21 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	} else {
 		req.ExtraPackages = existing.ExtraPackages
 	}
+	egressPolicyProvided := body.EgressPolicy != nil
+	if egressPolicyProvided {
+		if s.isPodLocked(existing) {
+			s.writeStoreError(w, model.ErrPodLocked)
+			return
+		}
+		cleanPol, err := model.NormalizeAndValidateEgressPolicy(body.EgressPolicy)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.EgressPolicy = &cleanPol
+	} else {
+		req.EgressPolicy = existing.EgressPolicy
+	}
 	if err := s.validatePodLimits(req.CPULimit, req.MemoryLimitMB); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1478,6 +1502,11 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		_ = s.deps.Sandbox.ApplyPodLimits(r.Context(), updated)
 		if updated.Locked {
 			_ = s.deps.Sandbox.ResetPodVM(r.Context(), updated)
+		} else if egressPolicyProvided {
+			if _, ferr := s.applyPodFirewallAfterPersist(r.Context(), updated); ferr != nil {
+				writeError(w, http.StatusInternalServerError, ferr.Error())
+				return
+			}
 		}
 	}
 	if s.deps.Hub != nil {

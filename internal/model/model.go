@@ -320,6 +320,7 @@ type Pod struct {
 	CreatedBy               string            `json:"created_by"`
 	SandboxImage            string            `json:"sandbox_image"`
 	ExtraPackages           []string          `json:"extra_packages,omitempty"`
+	EgressPolicy            *PodEgressPolicy  `json:"egress_policy,omitempty"`
 	Env                     map[string]string `json:"env"`
 	DisabledSkills          []string          `json:"disabled_skills"`
 	Privileged              bool              `json:"privileged"`
@@ -1079,6 +1080,7 @@ type SandboxManager interface {
 	PodTop(ctx context.Context, pod Pod) (PodVMStatus, error)
 	ListPodBinaries(ctx context.Context, pod Pod, wake bool) (PodBinariesResponse, error)
 	ApplyPodLimits(ctx context.Context, pod Pod) error
+	ApplyPodFirewall(ctx context.Context, pod Pod) (liveReloaded bool, needsReset bool, err error)
 	KillPodPID(ctx context.Context, pod Pod, pid int, signal string) error
 	ResetPodVM(ctx context.Context, pod Pod) error
 	RemovePodResources(ctx context.Context, pod Pod, removeVolume bool) error

@@ -824,6 +824,9 @@ func (s *fakeSandbox) ListPodBinaries(ctx context.Context, pod model.Pod, wake b
 	}, nil
 }
 func (s *fakeSandbox) ApplyPodLimits(ctx context.Context, pod model.Pod) error { return nil }
+func (s *fakeSandbox) ApplyPodFirewall(ctx context.Context, pod model.Pod) (bool, bool, error) {
+	return false, false, nil
+}
 func (s *fakeSandbox) KillPodPID(ctx context.Context, pod model.Pod, pid int, signal string) error {
 	return nil
 }

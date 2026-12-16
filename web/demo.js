@@ -269,6 +269,7 @@
         created_by: world.me.user,
         sandbox_image: "ratchet-sandbox:latest",
         extra_packages: Array.isArray(pd.extra_packages) ? pd.extra_packages.slice() : [],
+        egress_policy: pd.egress_policy ? JSON.parse(JSON.stringify(pd.egress_policy)) : undefined,
         env: {},
         disabled_skills: [],
         privileged: false,
@@ -587,6 +588,34 @@
     }
     if (method === "GET" && is("pods", "*", "terminal", "status")) return json(200, { active: false });
     if (method === "GET" && is("pods", "*", "webhooks")) return json(200, []);
+    if (method === "PUT" && is("pods", "*", "firewall")) {
+      const p = findPod(s[1]);
+      if (!p) return json(404, { error: "pod not found" });
+      if (p.locked) return json(423, { error: "Pod workspace is locked" });
+      const mode = String((body && body.mode) || "standard").trim().toLowerCase();
+      if (!["standard", "strict", "offline"].includes(mode)) {
+        return json(400, { error: `invalid egress firewall mode "${mode}"` });
+      }
+      const prevMode = String((p.egress_policy && p.egress_policy.mode) || "standard").toLowerCase();
+      const nextPolicy = {
+        mode,
+        ...(mode === "strict" && body && typeof body.allow_dns === "boolean" ? { allow_dns: body.allow_dns } : {}),
+        ...(body && Array.isArray(body.allow_rules) && body.allow_rules.length ? { allow_rules: body.allow_rules } : {}),
+        ...(body && Array.isArray(body.deny_rules) && body.deny_rules.length ? { deny_rules: body.deny_rules } : {}),
+      };
+      p.egress_policy = nextPolicy;
+      const isRunning = Boolean(p.vm_status && (p.vm_status.state === "active" || p.vm_status.state === "idle_grace"));
+      let applied = "on_next_boot";
+      if (isRunning) {
+        if ((prevMode === "offline") !== (mode === "offline")) {
+          applied = "restarted";
+          setVM(p, "reaped");
+        } else {
+          applied = "live";
+        }
+      }
+      return json(200, { egress_policy: nextPolicy, applied });
+    }
     if (method === "POST" && is("pods", "*", "packages", "build")) {
       const p = findPod(s[1]);
       if (!p) return json(404, { error: "pod not found" });

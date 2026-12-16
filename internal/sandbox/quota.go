@@ -47,6 +47,10 @@ func PodNetworkName(pod model.Pod) string { return "ratchet-net-" + podResourceK
 // PodContainerName returns the Docker/Podman container name for pod.
 func PodContainerName(pod model.Pod) string { return "ratchet-pod-" + podResourceKey(pod) }
 
+// PodFirewallContainerName returns the Docker/Podman network-namespace firewall
+// sidecar container name for pod (used in standard and strict egress modes).
+func PodFirewallContainerName(pod model.Pod) string { return "ratchet-fw-" + podResourceKey(pod) }
+
 // PodCustomImageName returns the derived Docker/Podman image tag built for a
 // Pod with ExtraPackages layered on top of its base sandbox image. The slug
 // component is sanitized via sanitizeHostnameLabel ([a-z0-9] with single

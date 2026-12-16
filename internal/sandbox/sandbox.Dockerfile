@@ -48,6 +48,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         openssh-client \
         openssh-server \
         iproute2 \
+        nftables \
         iputils-ping \
         netcat-openbsd \
         traceroute \

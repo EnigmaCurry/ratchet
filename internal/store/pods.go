@@ -3,16 +3,51 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 )
 
-const podColumns = `id, owner_user_id, slug, display_name, created_by, sandbox_image, extra_packages, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, ssh_enabled, auto_lock_seconds, sort_order, created_at`
+const podColumns = `id, owner_user_id, slug, display_name, created_by, sandbox_image, extra_packages, egress_policy, env_json, disabled_skills_json, privileged, allow_privileged_messages, allowed_privileged_pods_json, idle_reap_seconds, cpu_limit, memory_limit_mb, encrypted, encrypted_dek, ssh_enabled, auto_lock_seconds, sort_order, created_at`
+
+func marshalEgressPolicy(p *model.PodEgressPolicy) (string, *model.PodEgressPolicy, error) {
+	if p == nil {
+		return "", nil, nil
+	}
+	clean, err := model.NormalizeAndValidateEgressPolicy(p)
+	if err != nil {
+		return "", nil, err
+	}
+	b, err := json.Marshal(clean)
+	if err != nil {
+		return "", nil, err
+	}
+	return string(b), &clean, nil
+}
+
+func decodeEgressPolicyColumn(raw sql.NullString) (*model.PodEgressPolicy, error) {
+	if !raw.Valid {
+		return nil, nil
+	}
+	s := strings.TrimSpace(raw.String)
+	if s == "" || s == "null" {
+		return nil, nil
+	}
+	var parsed model.PodEgressPolicy
+	if err := json.Unmarshal([]byte(s), &parsed); err != nil {
+		return nil, fmt.Errorf("store: decode pods.egress_policy: %w", err)
+	}
+	clean, err := model.NormalizeAndValidateEgressPolicy(&parsed)
+	if err != nil {
+		return nil, fmt.Errorf("store: invalid pods.egress_policy: %w", err)
+	}
+	return &clean, nil
+}
 
 func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
-	var extraPackagesJSON sql.NullString
+	var extraPackagesJSON, egressPolicyJSON sql.NullString
 	var envJSON, disabledJSON, allowedJSON string
 	var privileged, allowPriv, idleReap int
 	var cpuLimit float64
@@ -23,7 +58,7 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	var createdAt int64
 	if err := sc.Scan(
 		&p.ID, &p.OwnerUserID, &p.Slug, &p.DisplayName, &p.CreatedBy, &p.SandboxImage,
-		&extraPackagesJSON, &envJSON, &disabledJSON, &privileged, &allowPriv, &allowedJSON, &idleReap,
+		&extraPackagesJSON, &egressPolicyJSON, &envJSON, &disabledJSON, &privileged, &allowPriv, &allowedJSON, &idleReap,
 		&cpuLimit, &memLimitMB, &encrypted, &encryptedDEK, &sshEnabled, &autoLockS, &sortOrder, &createdAt,
 	); err != nil {
 		return err
@@ -36,6 +71,11 @@ func (s *SQLiteStore) scanPod(sc rowScanner, p *model.Pod) error {
 	} else {
 		p.ExtraPackages = nil
 	}
+	egressPol, err := decodeEgressPolicyColumn(egressPolicyJSON)
+	if err != nil {
+		return err
+	}
+	p.EgressPolicy = egressPol
 	p.Encrypted = encrypted != 0
 	p.EncryptedDEK = encryptedDEK
 	p.SSHEnabled = sshEnabled != 0
@@ -68,6 +108,11 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 		return model.Pod{}, fmt.Errorf("store: %w", err)
 	}
 	pod.ExtraPackages = cleanExtraPkgs
+	egressPolicyJSON, cleanEgressPol, err := marshalEgressPolicy(pod.EgressPolicy)
+	if err != nil {
+		return model.Pod{}, fmt.Errorf("store: %w", err)
+	}
+	pod.EgressPolicy = cleanEgressPol
 	if pod.ID == "" {
 		pod.ID = newUUID()
 	}
@@ -102,9 +147,9 @@ func (s *SQLiteStore) CreatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 		}
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO pods (`+podColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		pod.ID, pod.OwnerUserID, pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
-		marshalStringSlice(pod.ExtraPackages),
+		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
@@ -204,6 +249,11 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 		return model.Pod{}, fmt.Errorf("store: %w", err)
 	}
 	pod.ExtraPackages = cleanExtraPkgs
+	egressPolicyJSON, cleanEgressPol, err := marshalEgressPolicy(pod.EgressPolicy)
+	if err != nil {
+		return model.Pod{}, fmt.Errorf("store: %w", err)
+	}
+	pod.EgressPolicy = cleanEgressPol
 
 	var existingOwner string
 	var encInt int
@@ -237,9 +287,9 @@ func (s *SQLiteStore) UpdatePod(ctx context.Context, pod model.Pod) (model.Pod, 
 	}
 
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, extra_packages=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, auto_lock_seconds=?, sort_order=? WHERE id=?`,
+		`UPDATE pods SET slug=?, display_name=?, created_by=?, sandbox_image=?, extra_packages=?, egress_policy=?, env_json=?, disabled_skills_json=?, privileged=?, allow_privileged_messages=?, allowed_privileged_pods_json=?, idle_reap_seconds=?, cpu_limit=?, memory_limit_mb=?, ssh_enabled=?, auto_lock_seconds=?, sort_order=? WHERE id=?`,
 		pod.Slug, pod.DisplayName, pod.CreatedBy, pod.SandboxImage,
-		marshalStringSlice(pod.ExtraPackages),
+		marshalStringSlice(pod.ExtraPackages), egressPolicyJSON,
 		envJSON, marshalStringSlice(pod.DisabledSkills),
 		boolInt(pod.Privileged), boolInt(pod.AllowPrivilegedMessages),
 		marshalStringSlice(pod.AllowedPrivilegedPods), pod.IdleReapSeconds,
@@ -273,6 +323,31 @@ func (s *SQLiteStore) UpdatePodExtraPackages(ctx context.Context, podID string, 
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE pods SET extra_packages = ? WHERE id = ?`,
 		marshalStringSlice(cleanPkgs), podID,
+	)
+	if err != nil {
+		return model.Pod{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return model.Pod{}, ErrNotFound
+	}
+	return s.GetPod(ctx, podID)
+}
+
+// UpdatePodEgressPolicy updates ONLY the egress_policy column on an existing
+// Pod (validating and canonicalizing policy via
+// model.NormalizeAndValidateEgressPolicy) without touching env_json or any
+// other Pod column, avoiding any encrypted-Pod env_json TOCTOU race.
+func (s *SQLiteStore) UpdatePodEgressPolicy(ctx context.Context, podID string, policy *model.PodEgressPolicy) (model.Pod, error) {
+	if strings.TrimSpace(podID) == "" {
+		return model.Pod{}, fmt.Errorf("store: pod id must not be empty")
+	}
+	egressPolicyJSON, _, err := marshalEgressPolicy(policy)
+	if err != nil {
+		return model.Pod{}, fmt.Errorf("store: %w", err)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE pods SET egress_policy = ? WHERE id = ?`,
+		egressPolicyJSON, podID,
 	)
 	if err != nil {
 		return model.Pod{}, err

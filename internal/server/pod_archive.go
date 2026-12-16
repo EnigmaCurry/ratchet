@@ -44,13 +44,14 @@ type podArchiveManifest struct {
 
 // podArchivePodMeta carries the subset of Pod settings preserved by a backup.
 type podArchivePodMeta struct {
-	Name            string            `json:"name"`
-	ExtraPackages   []string          `json:"extra_packages,omitempty"`
-	Env             map[string]string `json:"env,omitempty"`
-	DisabledSkills  []string          `json:"disabled_skills,omitempty"`
-	CPULimit        float64           `json:"cpu_percent"`
-	MemoryLimitMB   int64             `json:"memory_mb"`
-	AutoLockSeconds int               `json:"auto_lock_seconds"`
+	Name            string                 `json:"name"`
+	ExtraPackages   []string               `json:"extra_packages,omitempty"`
+	EgressPolicy    *model.PodEgressPolicy `json:"egress_policy,omitempty"`
+	Env             map[string]string      `json:"env,omitempty"`
+	DisabledSkills  []string               `json:"disabled_skills,omitempty"`
+	CPULimit        float64                `json:"cpu_percent"`
+	MemoryLimitMB   int64                  `json:"memory_mb"`
+	AutoLockSeconds int                    `json:"auto_lock_seconds"`
 }
 
 // podArchiveBotBundle is the full config + chat history of one bot or task.
@@ -92,6 +93,7 @@ func (s *Server) buildPodArchiveManifest(ctx context.Context, pod model.Pod) ([]
 		Pod: podArchivePodMeta{
 			Name:            pod.Slug,
 			ExtraPackages:   pod.ExtraPackages,
+			EgressPolicy:    pod.EgressPolicy,
 			Env:             pod.Env,
 			DisabledSkills:  pod.DisabledSkills,
 			CPULimit:        pod.CPULimit,
@@ -409,6 +411,15 @@ func (s *Server) restorePodArchive(ctx context.Context, pod model.Pod, m podArch
 	}
 	if len(pod.ExtraPackages) == 0 && len(archivedExtraPkgs) > 0 {
 		pod.ExtraPackages = archivedExtraPkgs
+	}
+	if m.Pod.EgressPolicy != nil {
+		cleanPol, perr := model.NormalizeAndValidateEgressPolicy(m.Pod.EgressPolicy)
+		if perr != nil {
+			return nil, fmt.Errorf("invalid pod archive egress_policy: %w", perr)
+		}
+		if pod.EgressPolicy == nil {
+			pod.EgressPolicy = &cleanPol
+		}
 	}
 	if len(pod.Env) == 0 && len(m.Pod.Env) > 0 {
 		pod.Env = m.Pod.Env
