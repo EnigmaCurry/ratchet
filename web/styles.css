@@ -21,6 +21,10 @@
   --radius: 8px;
   --header-h: 52px;
   --sidebar-w: 288px;
+  /* One box for the sidebar's row buttons (Pod `>_`, `+`, `⚙`; bot speaker
+     and `⋯`), so the buttons of Pod rows and bot rows fall into shared
+     columns at the rows' common right edge. */
+  --sidebar-row-btn: 24px;
   --tv-margin: 2px;
   --tv-big-size: calc(var(--sidebar-w) - 5px);
   --tv-small-size: 40px;
@@ -917,6 +921,41 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
 }
 .icon-btn:hover:where(:not(:disabled)) { color: var(--text); background: var(--bg-3); border-color: var(--border-strong); }
 .icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* Sidebar row buttons: a common fixed box (--sidebar-row-btn), so their
+   columns coincide. Pod rows end 10px from the sidebar's right edge (row
+   padding), and so do bot rows (bot-list 6px + bot-row 4px), so the last
+   bot button (`⋯`) sits under the last Pod button (`⚙`), the speaker under
+   `+`. A bot row with no speaker keeps `⋯` in its column. */
+.icon-btn.pod-tmux-icon,
+.icon-btn.pod-add-bot,
+.icon-btn.pod-settings-btn,
+.icon-btn.bot-tts-btn,
+.icon-btn.bot-row-ellipsis {
+  box-sizing: border-box;
+  flex: 0 0 var(--sidebar-row-btn);
+  width: var(--sidebar-row-btn);
+  height: var(--sidebar-row-btn);
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+/* Adjacent row buttons abut (the box's own padding spaces the glyphs), so
+   one column is exactly one --sidebar-row-btn wide on both kinds of row and
+   the Pod row's three buttons take no more room than before: cancel the
+   rows' flex gaps (Pod pills 3px, bot row 6px) between them. */
+.pod-pills > .pod-tmux-icon + .pod-add-bot,
+.pod-pills > .pod-add-bot + .pod-settings-btn { margin-left: -3px; }
+.bot-row > .bot-tts-btn + .bot-row-ellipsis { margin-left: -6px; }
+/* Task rows end at the same right edge: their `⋯` keeps its height, takes the width. */
+.icon-btn.task-row-ellipsis {
+  box-sizing: border-box;
+  width: var(--sidebar-row-btn);
+  flex-basis: var(--sidebar-row-btn);
+  padding-left: 0;
+  padding-right: 0;
+}
 
 .bot-list { padding: 0 6px 6px 20px; display: flex; flex-direction: column; gap: 1px; }
 
