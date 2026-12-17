@@ -240,7 +240,8 @@ const state = {
   workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
   workspaceTreePx: null, // mirror of filesTreeWidth for compatibility
   workspaceByPod: new Map(), // podId -> workspace pane state
-  terminalsByPod: new Map(), // podId -> live terminal controller (xterm + WS)
+  terminalsByTile: new Map(), // terminal tile id -> its controller (xterm + WS), bound to one Pod
+  terminalDetachedTilePods: new Set(), // "tileId\npodId": tile left a Pod while detached from it
   lastReadSeqByBot: new Map(), // botId -> seq last read/acknowledged by this browser
   unreadCountByBot: new Map(), // botId -> unread count (persisted, only >0 entries kept)
   countedUnreadSeqs: new Set(), // "botId:seq" already counted toward unread (SSE dedupe)
@@ -3554,10 +3555,7 @@ function purgeLockedPodClientState(podId) {
     lockedWs.hydratingTree = false;
   }
   teardownPodPreviewForLock(podId);
-  const lockedTermCtrl = getTerminalCtrl(podId);
-  if (lockedTermCtrl && (lockedTermCtrl.ws || lockedTermCtrl.term || lockedTermCtrl.status === "detached")) {
-    disposePodTerminal(podId, { status: "locked" });
-  }
+  disposePodTerminals(podId, { status: "locked" });
   const paneEl = $("#workspace-pane");
   const termHost = paneEl && paneEl.querySelector("#ws-terminal-host");
   if (termHost && termHost.dataset.podId === podId) {
@@ -26298,12 +26296,53 @@ function setupChatTileResizers() {
 // 9b. Pod-wide tmux terminal (xterm.js + addon-fit over WebSocket)
 // ---------------------------------------------------------------------------
 
-function getTerminalCtrl(podId) {
-  return state.terminalsByPod.get(podId) || null;
+// Every terminal tile has its own controller, keyed by the tile's id and bound
+// to one Pod at a time, and its own tmux "view" session in that Pod
+// (?view=<tileId>): views share the Pod's windows but each keeps its current
+// window, so a reload comes back on the same window. The right sidebar's
+// terminal is the one tile today; it follows the selected Pod and uses the
+// stable id below. Detach and Stop keep their meaning: Detach closes this
+// tile's connection (its view stays), Stop kills the Pod's whole tmux server.
+const SIDEBAR_TERMINAL_TILE_ID = "sidebar";
+
+function getTerminalTileCtrl(tileId) {
+  return state.terminalsByTile.get(tileId) || null;
 }
 
-function createTerminalCtrl(podId) {
+// The controllers of every terminal tile currently bound to podId.
+function terminalCtrlsForPod(podId) {
+  return [...state.terminalsByTile.values()].filter((c) => c && c.podId === podId);
+}
+
+// The DOM host of a terminal tile (the sidebar's is #ws-terminal-host).
+function terminalTileHost(tileId) {
+  if (tileId === SIDEBAR_TERMINAL_TILE_ID) {
+    const pane = $("#workspace-pane");
+    return (pane && pane.querySelector("#ws-terminal-host")) || null;
+  }
+  return null;
+}
+
+// A part of a terminal tile (toolbar, stage, countdown), looked up inside the
+// tile's own host so several tiles never share element ids.
+function terminalSlot(host, name) {
+  return host ? host.querySelector(`[data-term-slot="${name}"]`) : null;
+}
+
+function terminalTilePodKey(tileId, podId) {
+  return `${tileId}\n${podId}`;
+}
+
+// Forget that any tile was detached from podId (its tmux stopped or it locked).
+function forgetDetachedTerminalPod(podId) {
+  for (const k of [...state.terminalDetachedTilePods]) {
+    if (k.endsWith(`\n${podId}`)) state.terminalDetachedTilePods.delete(k);
+  }
+}
+
+function createTerminalCtrl(tileId, podId) {
   return {
+    tileId,
     podId,
     ws: null,
     term: null,
@@ -26320,6 +26359,26 @@ function createTerminalCtrl(podId) {
   };
 }
 
+// The tile's controller, bound to podId. A tile that showed another Pod lets
+// that Pod's terminal go (its tmux and its view keep running, and are
+// re-attached next time, unless the tile was detached from it: then it comes
+// back detached).
+function bindTerminalTile(tileId, podId) {
+  let ctrl = getTerminalTileCtrl(tileId);
+  if (ctrl && ctrl.podId !== podId) {
+    if (ctrl.status === "detached") state.terminalDetachedTilePods.add(terminalTilePodKey(tileId, ctrl.podId));
+    disposeTerminalTile(tileId, { status: "off" });
+    state.terminalsByTile.delete(tileId);
+    ctrl = null;
+  }
+  if (!ctrl) {
+    ctrl = createTerminalCtrl(tileId, podId);
+    if (state.terminalDetachedTilePods.delete(terminalTilePodKey(tileId, podId))) ctrl.status = "detached";
+    state.terminalsByTile.set(tileId, ctrl);
+  }
+  return ctrl;
+}
+
 function stopTerminalCountdown(ctrl) {
   if (ctrl.countdownTimer) {
     clearInterval(ctrl.countdownTimer);
@@ -26327,10 +26386,10 @@ function stopTerminalCountdown(ctrl) {
   }
 }
 
-// Teardown a controller's WebSocket + xterm (never touches the pod's tmux; the
-// WS close merely detaches the client — tmux keeps running server-side).
-function disposePodTerminal(podId, opts = {}) {
-  const ctrl = state.terminalsByPod.get(podId);
+// Teardown a tile's WebSocket + xterm (never touches the pod's tmux; the WS
+// close merely detaches the client — tmux and the tile's view keep running).
+function disposeTerminalTile(tileId, opts = {}) {
+  const ctrl = state.terminalsByTile.get(tileId);
   if (!ctrl) return;
   stopTerminalCountdown(ctrl);
   if (ctrl.pingTimer) {
@@ -26370,19 +26429,40 @@ function disposePodTerminal(podId, opts = {}) {
   if (opts.errorMsg !== undefined) ctrl.errorMsg = opts.errorMsg;
 }
 
-// Only ONE terminal is mounted in the shared #ws-terminal-host at a time. When
-// another Pod's terminal is about to mount, tear the previous Pod's down (its
-// tmux keeps running and is re-attached next time that Pod is selected, unless
-// the user explicitly detached from it).
-function disposeOtherPodTerminals(exceptPodId) {
-  for (const [pid, c] of [...state.terminalsByPod.entries()]) {
-    if (pid === exceptPodId) continue;
-    if (c && c.status === "detached") {
-      disposePodTerminal(pid, { status: "detached" });
-      continue;
+// Teardown every terminal tile of a Pod (lock, Stop, tmux gone).
+function disposePodTerminals(podId, opts = {}) {
+  for (const c of terminalCtrlsForPod(podId)) disposeTerminalTile(c.tileId, opts);
+  if (opts.status === "locked" || opts.status === "off") forgetDetachedTerminalPod(podId);
+}
+
+// A Pod's pod_vm_status changed: each of its terminal tiles reacts on its own.
+// tmux_active stays per Pod, whatever the views do, and
+// nothing here ever starts tmux: only the user's Start click does.
+function syncPodTerminalsOnVMStatus(pod, prevTmux, nowTmux) {
+  const podId = pod.id;
+  if (nowTmux && !prevTmux) {
+    for (const c of terminalCtrlsForPod(podId)) {
+      // Drop a stale "off": the next render re-checks and attaches. Only the
+      // user's click ever starts tmux.
+      if (!c.ws && !c.term && c.status === "off") c.status = "idle";
     }
-    disposePodTerminal(pid, { status: "off" });
-    state.terminalsByPod.delete(pid);
+  } else if (!nowTmux && prevTmux) {
+    forgetDetachedTerminalPod(podId);
+    for (const c of terminalCtrlsForPod(podId)) {
+      if (!c.ws && !c.term && c.status === "detached") {
+        c.status = "off";
+        const host = terminalTileHost(c.tileId);
+        if (host && !host.hidden && (c.tileId !== SIDEBAR_TERMINAL_TILE_ID || isWorkspaceTerminalVisible())) {
+          renderTerminalHost(pod, host, c.tileId);
+        }
+      }
+    }
+  }
+  // Live toolbar countdown / keep-alive for a currently-visible terminal.
+  for (const c of terminalCtrlsForPod(podId)) {
+    if (!c.ws || !c.term) continue;
+    if (c.tileId === SIDEBAR_TERMINAL_TILE_ID && !isWorkspaceTerminalVisible()) continue;
+    updateTerminalToolbar(pod, c);
   }
 }
 
@@ -26399,8 +26479,8 @@ function fmtCountdown(iso) {
   return `${sec}s`;
 }
 
-function updateTerminalCountdownBadge(pod) {
-  const badge = document.querySelector("#ws-terminal-host #term-countdown");
+function updateTerminalCountdownBadge(pod, ctrl) {
+  const badge = terminalSlot(ctrl && terminalTileHost(ctrl.tileId), "countdown");
   if (!badge) return;
   const until = pod.vm_status && pod.vm_status.unlocked_until;
   badge.textContent = `🔒 Locks in ${fmtCountdown(until)}`;
@@ -26468,8 +26548,8 @@ function syncAutoLockWarnings(opts = {}) {
 function startTerminalCountdown(ctrl, pod) {
   stopTerminalCountdown(ctrl);
   if (!pod.encrypted) return;
-  updateTerminalCountdownBadge(pod);
-  ctrl.countdownTimer = setInterval(() => updateTerminalCountdownBadge(pod), 1000);
+  updateTerminalCountdownBadge(pod, ctrl);
+  ctrl.countdownTimer = setInterval(() => updateTerminalCountdownBadge(pod, ctrl), 1000);
 }
 
 function terminalToolbarHTML(pod, ctrl) {
@@ -26478,7 +26558,7 @@ function terminalToolbarHTML(pod, ctrl) {
   if (pod.encrypted) {
     const reupTitle = "Authenticate with the FIDO2 key that unlocked this Pod to extend timeout (Shift+click for +24h)";
     left = `
-      <span class="term-badge lock" id="term-countdown">🔒 Locks in ${fmtCountdown(pod.vm_status && pod.vm_status.unlocked_until)}</span>
+      <span class="term-badge lock" data-term-slot="countdown">🔒 Locks in ${fmtCountdown(pod.vm_status && pod.vm_status.unlocked_until)}</span>
       <button type="button" class="btn small ghost term-reup" data-action="term-reup-unlock" data-pod-id="${escAttr(pod.id)}" title="${reupTitle}">↻ Extend timeout</button>`;
   } else {
     left = `<span class="term-badge kept" title="Container will not idle-reap while tmux is running">∞ Kept alive</span>`;
@@ -26490,17 +26570,16 @@ function terminalToolbarHTML(pod, ctrl) {
         ${left}
       </div>
       <div class="term-toolbar-right">
-        <button type="button" class="btn ghost small" data-action="term-detach" data-pod-id="${escAttr(pod.id)}" title="Detach from this tmux session (keeps running in the background)">⏏ Detach</button>
+        <button type="button" class="btn ghost small" data-action="term-detach" data-pod-id="${escAttr(pod.id)}" data-term-tile="${escAttr(ctrl ? ctrl.tileId : SIDEBAR_TERMINAL_TILE_ID)}" title="Detach from this tmux session (keeps running in the background)">⏏ Detach</button>
       </div>
     </div>`;
 }
 
 function updateTerminalToolbar(pod, ctrl) {
-  const host = $("#workspace-pane");
-  if (!host) return;
-  const tb = host.querySelector("#ws-terminal-host #term-toolbar");
+  if (!ctrl) return;
+  const tb = terminalSlot(terminalTileHost(ctrl.tileId), "toolbar");
   if (tb) tb.innerHTML = terminalToolbarHTML(pod, ctrl);
-  if (pod.encrypted) updateTerminalCountdownBadge(pod);
+  if (pod.encrypted) updateTerminalCountdownBadge(pod, ctrl);
 }
 
 function renderTerminalLocked(host, pod) {
@@ -26520,6 +26599,7 @@ function renderTerminalChecking(host, pod) {
 
 function renderTerminalOff(host, pod, opts = {}) {
   if (pod) host.dataset.podId = pod.id;
+  const tileId = host.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID;
   if (opts.locked) {
     renderTerminalLocked(host, pod);
     return;
@@ -26536,41 +26616,46 @@ function renderTerminalOff(host, pod, opts = {}) {
       <div class="term-off-name">${esc(name)}</div>
       <div class="term-off-desc">${desc}</div>
       ${opts.error ? `<div class="term-error">${esc(opts.error)}</div>` : ""}
-      <button type="button" class="btn primary term-start-btn" data-action="term-start" data-pod-id="${escAttr(pod.id)}">▶ Start Terminal (tmux)</button>
+      <button type="button" class="btn primary term-start-btn" data-action="term-start" data-pod-id="${escAttr(pod.id)}" data-term-tile="${escAttr(tileId)}">▶ Start Terminal (tmux)</button>
     </div>`;
 }
 
 function renderTerminalDetached(host, pod, ctrl) {
   if (pod) host.dataset.podId = pod.id;
+  const tileId = (ctrl && ctrl.tileId) || host.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID;
   host.innerHTML = `
     <div class="term-off">
       <div class="term-off-icon">&gt;_</div>
       <div class="term-off-name">${esc(pod.display_name || pod.slug)}</div>
       <div class="term-off-desc">Detached — the <code>tmux</code> session is still running in the background and keeping this container alive.</div>
       <div class="term-off-actions">
-        <button type="button" class="btn primary" data-action="term-reattach" data-pod-id="${escAttr(pod.id)}">▶ Reattach</button>
+        <button type="button" class="btn primary" data-action="term-reattach" data-pod-id="${escAttr(pod.id)}" data-term-tile="${escAttr(tileId)}">▶ Reattach</button>
         <button type="button" class="btn danger" data-action="term-destroy-prompt" data-pod-id="${escAttr(pod.id)}">✕ Destroy Session…</button>
       </div>
     </div>`;
 }
 
+function terminalSessionHTML(pod, ctrl) {
+  return `
+    <div class="term-session">
+      <div class="term-toolbar" data-term-slot="toolbar">${terminalToolbarHTML(pod, ctrl)}</div>
+      <div class="term-stage"><div class="ws-xterm-stage" data-term-slot="stage"></div></div>
+    </div>`;
+}
+
 function renderTerminalActive(host, pod, ctrl) {
   if (pod) host.dataset.podId = pod.id;
-  const stage = host.querySelector("#ws-xterm-stage");
+  const stage = terminalSlot(host, "stage");
   if (!stage || !ctrl.term) {
-    host.innerHTML = `
-      <div class="term-session">
-        <div class="term-toolbar" id="term-toolbar">${terminalToolbarHTML(pod, ctrl)}</div>
-        <div class="term-stage"><div id="ws-xterm-stage" class="ws-xterm-stage"></div></div>
-      </div>`;
-    const s = host.querySelector("#ws-xterm-stage");
+    host.innerHTML = terminalSessionHTML(pod, ctrl);
+    const s = terminalSlot(host, "stage");
     if (ctrl.term && s) {
       ctrl.term.open(s);
       ctrl.xtermContainer = s;
       observeTerminalResize(ctrl);
     }
   } else {
-    const tb = host.querySelector("#term-toolbar");
+    const tb = terminalSlot(host, "toolbar");
     if (tb) tb.innerHTML = terminalToolbarHTML(pod, ctrl);
   }
   requestAnimationFrame(() => {
@@ -26580,16 +26665,13 @@ function renderTerminalActive(host, pod, ctrl) {
   });
 }
 
-function renderTerminalHost(pod, host) {
-  if (!host) {
-    const pane = $("#workspace-pane");
-    host = pane && pane.querySelector("#ws-terminal-host");
-  }
+function renderTerminalHost(pod, host, tileId = SIDEBAR_TERMINAL_TILE_ID) {
+  if (!host) host = terminalTileHost(tileId);
   if (!host) return;
-  disposeOtherPodTerminals(pod.id);
-  const ctrl = getTerminalCtrl(pod.id);
+  host.dataset.termTile = tileId;
+  const ctrl = bindTerminalTile(tileId, pod.id);
   if (isPodLocked(pod)) {
-    if (ctrl && (ctrl.ws || ctrl.term)) disposePodTerminal(pod.id, { status: "locked" });
+    if (ctrl.ws || ctrl.term) disposeTerminalTile(tileId, { status: "locked" });
     renderTerminalLocked(host, pod);
     return;
   }
@@ -26613,36 +26695,32 @@ function renderTerminalHost(pod, host) {
     renderTerminalOff(host, pod, {});
     return;
   }
-  void checkTerminalStatus(pod, host);
+  void checkTerminalStatus(ctrl, pod, host);
 }
 
-async function checkTerminalStatus(pod, host) {
-  let ctrl = getTerminalCtrl(pod.id);
-  if (!ctrl) {
-    ctrl = createTerminalCtrl(pod.id);
-    state.terminalsByPod.set(pod.id, ctrl);
-  }
+async function checkTerminalStatus(ctrl, pod, host) {
   if (ctrl.status === "checking" || ctrl.status === "connecting" || ctrl.status === "live") return;
   ctrl.status = "checking";
   renderTerminalChecking(host, pod);
+  // The tile may have been rebound to another Pod (or closed) while this check
+  // was in flight; only the controller still bound to the tile may render.
+  const stillBound = () => getTerminalTileCtrl(ctrl.tileId) === ctrl && ctrl.podId === pod.id;
   try {
     const res = await api(`/api/pods/${encodeURIComponent(pod.id)}/terminal/status`);
-    // The user may have switched Pods while this check was in flight; the shared
-    // #ws-terminal-host must only ever render the currently-selected Pod.
-    if (!selectedPod() || selectedPod().id !== pod.id) return;
+    if (!stillBound()) return;
     if (res.locked || isPodLocked(pod)) {
       ctrl.status = "locked";
       renderTerminalLocked(host, pod);
       return;
     }
     if (res.active) {
-      connectPodTerminal(pod, "attach");
+      connectPodTerminal(pod, "attach", ctrl.tileId);
     } else {
       ctrl.status = "off";
       renderTerminalOff(host, pod, {});
     }
   } catch (e) {
-    if (selectedPod() && selectedPod().id !== pod.id) return;
+    if (!stillBound()) return;
     ctrl.status = "error";
     ctrl.errorMsg = e.message || String(e);
     renderTerminalOff(host, pod, { error: ctrl.errorMsg });
@@ -26653,14 +26731,14 @@ function syncTerminalPane(pod) {
   const pane = $("#workspace-pane");
   if (!pane) return;
   ensureWorkspacePaneDOM(pane);
-  const host = pane.querySelector("#ws-terminal-host");
+  const host = terminalTileHost(SIDEBAR_TERMINAL_TILE_ID);
   if (!host || host.hidden) return;
-  const ctrl = getTerminalCtrl(pod.id);
-  if (ctrl && ctrl.ws && ctrl.term && (ctrl.status === "live" || ctrl.status === "connecting")) {
+  const ctrl = getTerminalTileCtrl(SIDEBAR_TERMINAL_TILE_ID);
+  if (ctrl && ctrl.podId === pod.id && ctrl.ws && ctrl.term && (ctrl.status === "live" || ctrl.status === "connecting")) {
     updateTerminalToolbar(pod, ctrl);
     return;
   }
-  renderTerminalHost(pod, host);
+  renderTerminalHost(pod, host, SIDEBAR_TERMINAL_TILE_ID);
 }
 
 function sendTerminalResize(ctrl, opts = {}) {
@@ -29068,16 +29146,11 @@ function observeTerminalResize(ctrl) {
 }
 
 function fitActiveTerminal() {
-  const pod = selectedPod();
-  if (!pod) return;
-  const ctrl = getTerminalCtrl(pod.id);
-  fitTerminalCtrl(ctrl);
+  for (const ctrl of state.terminalsByTile.values()) fitTerminalCtrl(ctrl);
 }
 
 function focusActiveTerminal() {
-  const pod = selectedPod();
-  if (!pod) return;
-  const ctrl = getTerminalCtrl(pod.id);
+  const ctrl = getTerminalTileCtrl(SIDEBAR_TERMINAL_TILE_ID);
   if (!ctrl || !ctrl.term) return;
   requestAnimationFrame(() => {
     fitTerminalCtrl(ctrl);
@@ -29092,13 +29165,22 @@ function handleTerminalLockedMessage(pod, ctrl) {
   pod.vm_status.state = "locked";
   pod.vm_status.locked = true;
   pod.locked = true;
-  disposePodTerminal(pod.id, { status: "locked" });
+  const tiles = terminalCtrlsForPod(pod.id).map((c) => c.tileId);
+  disposePodTerminals(pod.id, { status: "locked" });
   teardownPodPreviewForLock(pod.id);
   renderSidebar();
-  const pane = $("#workspace-pane");
-  const host = pane && pane.querySelector("#ws-terminal-host");
-  if (host && !host.hidden) renderTerminalLocked(host, pod);
+  for (const tileId of tiles) {
+    const host = terminalTileHost(tileId);
+    if (host && !host.hidden) renderTerminalLocked(host, pod);
+  }
   if (wasActive) toast("Encrypted Pod reached lockout time and closed terminal", "error");
+}
+
+// Re-render a tile after its connection changed state, if the tile still shows
+// this controller (it may have been rebound to another Pod meanwhile).
+function rerenderTerminalTile(pod, ctrl) {
+  if (getTerminalTileCtrl(ctrl.tileId) !== ctrl) return;
+  renderTerminalHost(pod, null, ctrl.tileId);
 }
 
 function handleTerminalTextMessage(pod, ctrl, data) {
@@ -29125,34 +29207,36 @@ function handleTerminalTextMessage(pod, ctrl, data) {
     case "exit":
       pod.vm_status = pod.vm_status || {};
       pod.vm_status.tmux_active = false;
-      disposePodTerminal(pod.id, { status: "off" });
+      disposeTerminalTile(ctrl.tileId, { status: "off" });
       renderSidebar();
-      renderTerminalHost(pod, null);
+      rerenderTerminalTile(pod, ctrl);
       break;
     case "inactive":
       pod.vm_status = pod.vm_status || {};
       pod.vm_status.tmux_active = false;
-      disposePodTerminal(pod.id, { status: "off" });
+      disposeTerminalTile(ctrl.tileId, { status: "off" });
       renderSidebar();
-      renderTerminalHost(pod, null);
+      rerenderTerminalTile(pod, ctrl);
       break;
     case "detached":
       pod.vm_status = pod.vm_status || {};
       pod.vm_status.tmux_active = true;
-      disposePodTerminal(pod.id, { status: "detached" });
+      disposeTerminalTile(ctrl.tileId, { status: "detached" });
       renderSidebar();
-      renderTerminalHost(pod, null);
+      rerenderTerminalTile(pod, ctrl);
       break;
     case "locked":
       handleTerminalLockedMessage(pod, ctrl);
       break;
     case "error":
       pod.vm_status = pod.vm_status || {};
-      pod.vm_status.tmux_active = false;
+      // A tile-level failure (too many views, a view name held by another
+      // session) leaves the Pod's tmux running; the server says which.
+      pod.vm_status.tmux_active = msg.tmux_active === true;
       ctrl.errorMsg = msg.message || "Terminal error";
-      disposePodTerminal(pod.id, { status: "error", errorMsg: ctrl.errorMsg });
+      disposeTerminalTile(ctrl.tileId, { status: "error", errorMsg: ctrl.errorMsg });
       renderSidebar();
-      renderTerminalHost(pod, null);
+      rerenderTerminalTile(pod, ctrl);
       toast(ctrl.errorMsg, "error");
       break;
     case "pong":
@@ -29164,40 +29248,32 @@ function handleTerminalTextMessage(pod, ctrl, data) {
   }
 }
 
-function connectPodTerminal(pod, mode) {
-  const pane = $("#workspace-pane");
-  if (!pane) return;
-  ensureWorkspacePaneDOM(pane);
-  const host = pane.querySelector("#ws-terminal-host");
+function connectPodTerminal(pod, mode, tileId = SIDEBAR_TERMINAL_TILE_ID) {
+  if (tileId === SIDEBAR_TERMINAL_TILE_ID) {
+    const pane = $("#workspace-pane");
+    if (!pane) return;
+    ensureWorkspacePaneDOM(pane);
+  }
+  const host = terminalTileHost(tileId);
   if (!host) return;
-  disposeOtherPodTerminals(pod.id);
+  host.dataset.termTile = tileId;
+  let ctrl = bindTerminalTile(tileId, pod.id);
 
   const TerminalCtor = window.Terminal;
   if (!TerminalCtor) {
-    const ctrl = getTerminalCtrl(pod.id) || createTerminalCtrl(pod.id);
-    state.terminalsByPod.set(pod.id, ctrl);
     ctrl.status = "error";
     ctrl.errorMsg = "xterm.js failed to load";
     renderTerminalOff(host, pod, { error: ctrl.errorMsg });
     return;
   }
 
-  let ctrl = getTerminalCtrl(pod.id);
-  if (ctrl && (ctrl.ws || ctrl.term)) disposePodTerminal(pod.id, { status: "connecting" });
-  if (!ctrl) {
-    ctrl = createTerminalCtrl(pod.id);
-    state.terminalsByPod.set(pod.id, ctrl);
-  }
+  if (ctrl.ws || ctrl.term) disposeTerminalTile(tileId, { status: "connecting" });
   ctrl.status = "connecting";
   ctrl.mode = mode;
   ctrl.errorMsg = "";
   host.dataset.podId = pod.id;
 
-  host.innerHTML = `
-    <div class="term-session">
-      <div class="term-toolbar" id="term-toolbar">${terminalToolbarHTML(pod, ctrl)}</div>
-      <div class="term-stage"><div id="ws-xterm-stage" class="ws-xterm-stage"></div></div>
-    </div>`;
+  host.innerHTML = terminalSessionHTML(pod, ctrl);
 
   let term;
   try {
@@ -29237,7 +29313,7 @@ function connectPodTerminal(pod, mode) {
     return;
   }
   ctrl.term = term;
-  const stage = host.querySelector("#ws-xterm-stage");
+  const stage = terminalSlot(host, "stage");
   term.open(stage);
   ctrl.xtermContainer = stage;
 
@@ -29281,7 +29357,9 @@ function connectPodTerminal(pod, mode) {
   const rows = term.rows || 24;
   ctrl.lastSentCols = cols;
   ctrl.lastSentRows = rows;
-  const wsUrl = `${proto}//${window.location.host}/api/pods/${encodeURIComponent(pod.id)}/terminal/ws?mode=${encodeURIComponent(mode)}&cols=${cols}&rows=${rows}`;
+  // view=<tileId>: this tile's own tmux view session (same windows as every
+  // other tile of the Pod, its own current window).
+  const wsUrl = `${proto}//${window.location.host}/api/pods/${encodeURIComponent(pod.id)}/terminal/ws?mode=${encodeURIComponent(mode)}&view=${encodeURIComponent(tileId)}&cols=${cols}&rows=${rows}`;
   let ws;
   try {
     ws = new WebSocket(wsUrl);
@@ -29310,7 +29388,7 @@ function connectPodTerminal(pod, mode) {
   ws.onclose = () => {
     if (ctrl.ws !== ws) return; // deliberately disposed elsewhere
     if (ctrl.status === "connecting" || ctrl.status === "live") {
-      disposePodTerminal(pod.id, { status: "checking" });
+      disposeTerminalTile(ctrl.tileId, { status: "checking" });
       // Check whether the Pod's tmux session is still running (e.g. proxy idle
       // timeout or control-plane restart) vs exited/locked, and auto-reattach
       // if tmux is still alive.
@@ -29325,9 +29403,10 @@ function connectPodTerminal(pod, mode) {
             /* server may be mid-restart */
           }
         }
-        const curCtrl = getTerminalCtrl(pod.id);
-        if (!curCtrl || curCtrl.status !== "checking") return;
-        const isSel = Boolean(selectedPod() && selectedPod().id === pod.id);
+        // Only the controller still bound to its tile carries on (the tile
+        // may have moved to another Pod meanwhile).
+        const curCtrl = getTerminalTileCtrl(ctrl.tileId);
+        if (curCtrl !== ctrl || curCtrl.status !== "checking") return;
         if (res && res.locked) {
           handleTerminalLockedMessage(pod, curCtrl);
           return;
@@ -29336,8 +29415,7 @@ function connectPodTerminal(pod, mode) {
           pod.vm_status = pod.vm_status || {};
           pod.vm_status.tmux_active = true;
           renderSidebar();
-          if (isSel) connectPodTerminal(pod, "attach");
-          else curCtrl.status = "detached";
+          connectPodTerminal(pod, "attach", curCtrl.tileId);
           return;
         }
         pod.vm_status = pod.vm_status || {};
@@ -29345,9 +29423,8 @@ function connectPodTerminal(pod, mode) {
         curCtrl.status = res ? "off" : "error";
         curCtrl.errorMsg = res ? "" : "Terminal connection closed";
         renderSidebar();
-        const pane2 = $("#workspace-pane");
-        const host2 = pane2 && pane2.querySelector("#ws-terminal-host");
-        if (isSel && host2 && !host2.hidden) {
+        const host2 = terminalTileHost(curCtrl.tileId);
+        if (host2 && !host2.hidden) {
           renderTerminalOff(host2, pod, curCtrl.errorMsg ? { error: curCtrl.errorMsg } : {});
         }
       })();
@@ -29357,21 +29434,23 @@ function connectPodTerminal(pod, mode) {
   if (pod.encrypted) startTerminalCountdown(ctrl, pod);
 }
 
-function detachPodTerminal(pod) {
+// Detach one tile from its Pod's tmux: its connection closes, its view session
+// and the Pod's tmux keep running.
+function detachPodTerminal(pod, tileId = SIDEBAR_TERMINAL_TILE_ID) {
   if (!pod) return;
+  const ctrl = getTerminalTileCtrl(tileId);
+  if (!ctrl || ctrl.podId !== pod.id) return;
   pod.vm_status = pod.vm_status || {};
   pod.vm_status.tmux_active = true;
-  disposePodTerminal(pod.id, { status: "detached" });
+  disposeTerminalTile(tileId, { status: "detached" });
   renderSidebar();
-  const sel = selectedPod();
-  if (sel && sel.id === pod.id) renderTerminalHost(pod, null);
+  renderTerminalHost(pod, null, tileId);
   toast("Detached from tmux session (still running in background)");
 }
 
 function openDestroyPodTerminalModal(pod) {
   if (!pod) return;
-  const ctrl = getTerminalCtrl(pod.id);
-  if (ctrl && ctrl.ws && (ctrl.status === "live" || ctrl.status === "connecting")) {
+  if (terminalCtrlsForPod(pod.id).some((c) => c.ws && (c.status === "live" || c.status === "connecting"))) {
     toast("Detach from the tmux session first before destroying it.", "error");
     return;
   }
@@ -29396,12 +29475,14 @@ async function stopPodTerminal(pod) {
     ok = false;
     toast(e.message, "error");
   }
-  disposePodTerminal(pod.id, { status: "off" });
+  // Stop is Pod-wide: every terminal tile of this Pod shows "Start".
+  const tiles = terminalCtrlsForPod(pod.id).map((c) => c.tileId);
+  disposePodTerminals(pod.id, { status: "off" });
   renderSidebar();
-  const sel = selectedPod();
-  const pane = $("#workspace-pane");
-  const host = pane && pane.querySelector("#ws-terminal-host");
-  if (host && !host.hidden && sel && sel.id === pod.id) renderTerminalOff(host, pod, {});
+  for (const tileId of tiles) {
+    const host = terminalTileHost(tileId);
+    if (host && !host.hidden) renderTerminalOff(host, pod, {});
+  }
   if (ok) toast("tmux session destroyed", "ok");
 }
 
@@ -29474,8 +29555,9 @@ async function reupPodUnlock(pod, hours = 0) {
     if (modalStatus) {
       modalStatus.textContent = `Auto-locks ${fmtRelativeUntil(pod.vm_status && pod.vm_status.unlocked_until)} or on Ratchet restart.`;
     }
-    const ctrl = getTerminalCtrl(pod.id);
-    if (ctrl && ctrl.ws && ctrl.term) updateTerminalToolbar(pod, ctrl);
+    for (const ctrl of terminalCtrlsForPod(pod.id)) {
+      if (ctrl.ws && ctrl.term) updateTerminalToolbar(pod, ctrl);
+    }
   } catch (e) {
     toast(e.message, "error");
   } finally {
@@ -30703,11 +30785,8 @@ function handlePodVMStatus(ev) {
     if (typeof p.locked === "boolean") pod.locked = p.locked;
     else if (p.state === "locked") pod.locked = true;
     const nowLocked = isPodLocked(pod);
-    const preLockTermCtrl = getTerminalCtrl(podId);
-    const wasTermActiveBeforeLock = Boolean(
-      preLockTermCtrl &&
-        preLockTermCtrl.ws &&
-        (preLockTermCtrl.status === "live" || preLockTermCtrl.status === "connecting")
+    const wasTermActiveBeforeLock = terminalCtrlsForPod(podId).some(
+      (c) => c.ws && (c.status === "live" || c.status === "connecting")
     );
     renderSidebar();
 
@@ -30736,13 +30815,12 @@ function handlePodVMStatus(ev) {
     // Forceful close of a live terminal and preview iframe when an encrypted Pod locks.
     if (nowLocked && !prevLocked) {
       teardownPodPreviewForLock(podId);
-      const ctrl = getTerminalCtrl(podId);
-      if (ctrl && (ctrl.ws || ctrl.term || ctrl.status === "detached")) {
-        disposePodTerminal(podId, { status: "locked" });
+      const lockedTiles = terminalCtrlsForPod(podId).map((c) => c.tileId);
+      disposePodTerminals(podId, { status: "locked" });
+      for (const tileId of lockedTiles) {
+        const host = terminalTileHost(tileId);
+        if (host && !host.hidden) renderTerminalLocked(host, pod);
       }
-      const pane = $("#workspace-pane");
-      const host = pane && pane.querySelector("#ws-terminal-host");
-      if (host && !host.hidden && selPod && selPod.id === podId) renderTerminalLocked(host, pod);
       if (wasTermActiveBeforeLock) {
         toast("Encrypted Pod reached lockout time and closed terminal", "error");
       }
@@ -30764,23 +30842,7 @@ function handlePodVMStatus(ev) {
     // If tmux flipped on externally, drop a stale "off" cache so reopening the
     // terminal auto-attaches instead of showing a stale Terminal Off.
     const nowTmux = Boolean(pod.vm_status && pod.vm_status.tmux_active);
-    if (nowTmux && !prevTmux) {
-      const ctrl = getTerminalCtrl(podId);
-      if (ctrl && !ctrl.ws && !ctrl.term && ctrl.status === "off") state.terminalsByPod.delete(podId);
-    } else if (!nowTmux && prevTmux) {
-      const ctrl = getTerminalCtrl(podId);
-      if (ctrl && !ctrl.ws && !ctrl.term && ctrl.status === "detached") {
-        ctrl.status = "off";
-        if (selPod && selPod.id === podId && isWorkspaceTerminalVisible()) {
-          renderTerminalHost(pod, null);
-        }
-      }
-    }
-    // Live toolbar countdown / keep-alive for a currently-visible terminal.
-    const ctrl2 = getTerminalCtrl(podId);
-    if (ctrl2 && ctrl2.ws && ctrl2.term && selPod && selPod.id === podId && isWorkspaceTerminalVisible()) {
-      updateTerminalToolbar(pod, ctrl2);
-    }
+    syncPodTerminalsOnVMStatus(pod, prevTmux, nowTmux);
   }
 }
 
@@ -31048,17 +31110,17 @@ document.addEventListener("click", (e) => {
       break;
     case "term-start": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
-      if (pod) connectPodTerminal(pod, "start");
+      if (pod) connectPodTerminal(pod, "start", el.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID);
       break;
     }
     case "term-reattach": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
-      if (pod) connectPodTerminal(pod, "attach");
+      if (pod) connectPodTerminal(pod, "attach", el.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID);
       break;
     }
     case "term-detach": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
-      if (pod) detachPodTerminal(pod);
+      if (pod) detachPodTerminal(pod, el.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID);
       break;
     }
     case "term-destroy-prompt":

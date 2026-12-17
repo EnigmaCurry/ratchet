@@ -3767,7 +3767,14 @@ func (m *SandboxManager) PodTerminalActive(ctx context.Context, pod model.Pod) (
 // ServePodTerminal attaches to (or starts) the pod-wide tmux terminal and
 // streams raw PTY bytes. It never calls touchPod (strict encrypted-Pod lockout
 // enforcement) and never boots a sleeping container when mode=attach.
-func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, start bool, rows, cols int, stdin io.Reader, stdout io.Writer, onStarted func(resize func(r, c int))) (bool, int, error) {
+//
+// view selects the terminal tile's own grouped view session (v-<view>, see
+// terminal_views.go); an empty view attaches to main directly, as clients did
+// before views existed. A non-empty view must pass ValidTerminalViewID.
+func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, start bool, view string, rows, cols int, stdin io.Reader, stdout io.Writer, onStarted func(resize func(r, c int))) (bool, int, error) {
+	if view != "" && !ValidTerminalViewID(view) {
+		return false, 0, ErrInvalidTerminalView
+	}
 	if rows <= 0 {
 		rows = 24
 	}
@@ -3812,25 +3819,9 @@ func (m *SandboxManager) ServePodTerminal(ctx context.Context, pod model.Pod, st
 	env := []string{"TERM=xterm-256color", "LANG=C.UTF-8", "HOME=/workspace/home", "USER=ratchet", "LOGNAME=ratchet"}
 	env = append(env, sortedEnv(pod.Env)...)
 
-	var script string
-	if start {
-		script = `SOCK=` + webTermTmuxSocket + `
-export HOME=/workspace/home TERM=xterm-256color LANG=C.UTF-8
-cd /workspace 2>/dev/null || true
-if ! tmux -S "$SOCK" has-session -t main 2>/dev/null; then
-  tmux -S "$SOCK" new-session -d -s main -c /workspace -x ` + strconv.Itoa(cols) + ` -y ` + strconv.Itoa(rows) + `
-  tmux -S "$SOCK" set-option -g mouse on >/dev/null 2>&1 || true
-  tmux -S "$SOCK" set-option -g history-limit 50000 >/dev/null 2>&1 || true
-  tmux -S "$SOCK" set-option -s exit-empty on >/dev/null 2>&1 || true
-fi
-exec tmux -S "$SOCK" attach-session -t main
-`
-	} else {
-		script = `SOCK=` + webTermTmuxSocket + `
-export HOME=/workspace/home TERM=xterm-256color LANG=C.UTF-8
-tmux -S "$SOCK" has-session -t main 2>/dev/null || exit 44
-exec tmux -S "$SOCK" attach-session -t main
-`
+	script := podTerminalScript(start, view, rows, cols)
+	if view != "" {
+		env = append(env, terminalViewEnv+"="+view)
 	}
 
 	execID, err := m.docker.CreateExec(ctx, containerID, ExecConfig{
@@ -3861,6 +3852,14 @@ exec tmux -S "$SOCK" attach-session -t main
 
 	if !start && exitCode == 44 {
 		return false, 44, model.ErrTerminalNotRunning
+	}
+	if view != "" && err == nil {
+		switch exitCode {
+		case terminalExitViewLimit:
+			err = ErrTerminalViewLimit
+		case terminalExitViewHeld:
+			err = ErrTerminalViewHeld
+		}
 	}
 
 	bctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

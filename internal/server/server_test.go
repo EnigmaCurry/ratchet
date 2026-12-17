@@ -554,6 +554,10 @@ type fakeSandbox struct {
 	termActiveErr error
 	serveErr      error
 	serveCalls    int
+	serveViews    []string
+	viewKills     []string
+	viewKilled    bool
+	viewKillErr   error
 	lastResize    [2]int
 	stopKilled    int
 	stopErr       error
@@ -1242,9 +1246,17 @@ func (f *fakeSandbox) StopPodTerminal(_ context.Context, _ model.Pod) (int, erro
 	return f.stopKilled, f.stopErr
 }
 
-func (f *fakeSandbox) ServePodTerminal(ctx context.Context, pod model.Pod, start bool, rows, cols int, stdin io.Reader, stdout io.Writer, onStarted func(func(int, int))) (bool, int, error) {
+func (f *fakeSandbox) KillPodTerminalView(_ context.Context, _ model.Pod, view string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.viewKills = append(f.viewKills, view)
+	return f.viewKilled, f.viewKillErr
+}
+
+func (f *fakeSandbox) ServePodTerminal(ctx context.Context, pod model.Pod, start bool, view string, rows, cols int, stdin io.Reader, stdout io.Writer, onStarted func(func(int, int))) (bool, int, error) {
 	f.mu.Lock()
 	f.serveCalls++
+	f.serveViews = append(f.serveViews, view)
 	termActive := f.termActive
 	serveErr := f.serveErr
 	f.mu.Unlock()

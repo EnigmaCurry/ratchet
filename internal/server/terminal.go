@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/sandbox"
 	"github.com/EnigmaCurry/ratchet/internal/vault"
 )
 
@@ -20,8 +22,9 @@ import (
 // s.deps.Sandbox is type-asserted to it (same pattern as security.go).
 type podTerminalManager interface {
 	PodTerminalActive(ctx context.Context, pod model.Pod) (bool, error)
-	ServePodTerminal(ctx context.Context, pod model.Pod, start bool, rows, cols int, stdin io.Reader, stdout io.Writer, onStarted func(resize func(r, c int))) (tmuxStillActive bool, exitCode int, err error)
+	ServePodTerminal(ctx context.Context, pod model.Pod, start bool, view string, rows, cols int, stdin io.Reader, stdout io.Writer, onStarted func(resize func(r, c int))) (tmuxStillActive bool, exitCode int, err error)
 	StopPodTerminal(ctx context.Context, pod model.Pod) (int, error)
+	KillPodTerminalView(ctx context.Context, pod model.Pod, view string) (bool, error)
 	ResetPodVM(ctx context.Context, pod model.Pod) error
 }
 
@@ -95,6 +98,46 @@ func (s *Server) handleStopPodTerminal(w http.ResponseWriter, r *http.Request) {
 		"pod_id":      pod.ID,
 		"active":      false,
 		"killed_pids": killed,
+	})
+}
+
+// handleDeletePodTerminalView kills one terminal tile's tmux view session
+// (v-<viewID>) and nothing else: the windows live on through the Pod's main
+// session, and "running" is unchanged. Same role as attaching a terminal.
+func (s *Server) handleDeletePodTerminalView(w http.ResponseWriter, r *http.Request) {
+	view := r.PathValue("viewID")
+	if !sandbox.ValidTerminalViewID(view) {
+		writeError(w, http.StatusBadRequest, sandbox.ErrInvalidTerminalView.Error())
+		return
+	}
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	tm, ok := s.deps.Sandbox.(podTerminalManager)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "sandbox does not support pod terminal")
+		return
+	}
+	killed, err := tm.KillPodTerminalView(r.Context(), pod, view)
+	switch {
+	case errors.Is(err, sandbox.ErrInvalidTerminalView):
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	case errors.Is(err, sandbox.ErrTerminalViewUngrouped):
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	case err != nil:
+		// Never echo the failure: it may carry text from inside the Pod.
+		log.Printf("ratchet [WARN] pod %s: close terminal view %q: %v", pod.ID, view, err)
+		writeError(w, http.StatusInternalServerError, "could not close the terminal view")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pod_id": pod.ID,
+		"view":   view,
+		"killed": killed,
 	})
 }
 
@@ -301,6 +344,13 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 	if mode != "start" {
 		mode = "attach"
 	}
+	// view names the terminal tile's own tmux view session; without it the
+	// client attaches to the Pod's main session as before views existed.
+	view := r.URL.Query().Get("view")
+	if view != "" && !sandbox.ValidTerminalViewID(view) {
+		writeError(w, http.StatusBadRequest, sandbox.ErrInvalidTerminalView.Error())
+		return
+	}
 	cols, rows := 80, 24
 	if v, e := strconv.Atoi(r.URL.Query().Get("cols")); e == nil && v >= 1 && v <= 1000 {
 		cols = v
@@ -374,7 +424,7 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 	}
 	termDone := make(chan terminalResult, 1)
 	go func() {
-		stillActive, code, terr := tm.ServePodTerminal(termCtx, pod, mode == "start", rows, cols, ptyStdinR, &wsBinaryWriter{ws: ws}, onStarted)
+		stillActive, code, terr := tm.ServePodTerminal(termCtx, pod, mode == "start", view, rows, cols, ptyStdinR, &wsBinaryWriter{ws: ws}, onStarted)
 		termDone <- terminalResult{stillActive: stillActive, exitCode: code, err: terr}
 	}()
 
@@ -500,6 +550,10 @@ func (s *Server) handlePodTerminalWS(w http.ResponseWriter, r *http.Request) {
 		s.ClosePodPreviewTunnels(pod.ID)
 		s.ClosePodCDPSessions(pod.ID)
 		_ = ws.WriteJSON(map[string]any{"type": "locked", "tmux_active": false})
+		_ = ws.CloseNormal("")
+	case errors.Is(result.err, sandbox.ErrTerminalViewLimit), errors.Is(result.err, sandbox.ErrTerminalViewHeld):
+		// The tile's view could not be made; the Pod's tmux is untouched.
+		_ = ws.WriteJSON(map[string]any{"type": "error", "message": result.err.Error(), "tmux_active": result.stillActive})
 		_ = ws.CloseNormal("")
 	case result.err != nil && !result.stillActive:
 		_ = ws.WriteJSON(map[string]any{"type": "error", "message": result.err.Error(), "tmux_active": false})

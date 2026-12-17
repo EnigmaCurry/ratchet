@@ -1,0 +1,310 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"log"
+	"strconv"
+	"strings"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+)
+
+// Terminal "views": one persistent tmux session per terminal tile.
+//
+// The Pod's tmux server (webTermTmuxSocket) keeps one anchor session, "main",
+// which holds the windows and defines "the terminal is running". A client that
+// names a view (?view=<tileId> on the terminal WebSocket) never attaches to
+// main: it attaches to its own session "v-<tileId>", created in main's session
+// group (new-session -t main). Sessions in a group share the windows but keep
+// their own current window, so two tiles can show two windows, and a reload
+// comes back on the window the tile was on. Killing a view leaves the windows.
+
+const (
+	// terminalViewIDMaxLen bounds the client-supplied view (tile) id.
+	terminalViewIDMaxLen = 40
+	// terminalViewOrphanSeconds is how long a view may stay unattached before
+	// the attach script sweeps it (7 days). Views hold no processes, only a
+	// current window, so they are harmless until then.
+	terminalViewOrphanSeconds = 7 * 24 * 60 * 60
+	// terminalViewMax caps the view sessions in main's group: each one can open
+	// a window (a shell), and tiles will be created freely by users.
+	terminalViewMax = 32
+	// Exit codes of the view scripts (44, "not running", is shared with the
+	// legacy attach script).
+	terminalExitNotRunning = 44
+	terminalExitViewLimit  = 46
+	terminalExitViewHeld   = 47
+	// terminalViewEnv carries the (already validated) view id into the exec.
+	// The scripts below never interpolate the id into their text; they read it
+	// from this variable, quoted, and re-check its charset themselves.
+	terminalViewEnv = "RATCHET_TERM_VIEW"
+)
+
+// ErrInvalidTerminalView is returned for a view id outside [A-Za-z0-9_-]{1,40}.
+var ErrInvalidTerminalView = errors.New("invalid terminal view id")
+
+// ErrTerminalViewLimit is returned when a Pod already has terminalViewMax views.
+var ErrTerminalViewLimit = errors.New("this Pod has too many terminal views open; close some terminal tiles and try again")
+
+// ErrTerminalViewHeld is returned when a session outside the Pod terminal's
+// group holds the view's name and could not be moved aside, or when a stale
+// group named "main" is in the way of grouping (see terminalViewSetupScript).
+var ErrTerminalViewHeld = errors.New("this terminal view cannot be opened: another tmux session in the Pod is in its way; stop the terminal and start it again")
+
+// errKillTerminalView is the generic failure of KillPodTerminalView; the
+// Pod's own error text is only logged.
+var errKillTerminalView = errors.New("could not close the terminal view")
+
+// ErrTerminalViewUngrouped is returned when a "v-*" session exists but is not
+// in main's session group, so killing it could destroy windows. It is refused.
+var ErrTerminalViewUngrouped = errors.New("terminal view is not grouped with the pod's main tmux session")
+
+// ValidTerminalViewID reports whether id is a safe tmux view id: 1 to 40
+// characters of [A-Za-z0-9_-]. Nothing else may reach a tmux target, so ':',
+// '.', '=', spaces, quotes and shell metacharacters are all refused.
+func ValidTerminalViewID(id string) bool {
+	if len(id) == 0 || len(id) > terminalViewIDMaxLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// terminalViewGuard re-validates the view id inside the container (defence in
+// depth: the server already validated it) and derives the session name.
+const terminalViewGuard = `case "${` + terminalViewEnv + `:-}" in
+  ''|*[!A-Za-z0-9_-]*) echo "invalid terminal view id" >&2; exit 45 ;;
+esac
+[ "${#` + terminalViewEnv + `}" -le ` + "40" + ` ] || { echo "invalid terminal view id" >&2; exit 45; }
+VIEW="v-$` + terminalViewEnv + `"
+`
+
+// legacyTerminalScript is the script for clients that name no view: they
+// attach straight to main (and so mirror each other), exactly as before views.
+func legacyTerminalScript(start bool, rows, cols int) string {
+	if start {
+		return `SOCK=` + webTermTmuxSocket + `
+export HOME=/workspace/home TERM=xterm-256color LANG=C.UTF-8
+cd /workspace 2>/dev/null || true
+if ! tmux -S "$SOCK" has-session -t main 2>/dev/null; then
+  tmux -S "$SOCK" new-session -d -s main -c /workspace -x ` + strconv.Itoa(cols) + ` -y ` + strconv.Itoa(rows) + `
+  tmux -S "$SOCK" set-option -g mouse on >/dev/null 2>&1 || true
+  tmux -S "$SOCK" set-option -g history-limit 50000 >/dev/null 2>&1 || true
+  tmux -S "$SOCK" set-option -s exit-empty on >/dev/null 2>&1 || true
+fi
+exec tmux -S "$SOCK" attach-session -t main
+`
+	}
+	return `SOCK=` + webTermTmuxSocket + `
+export HOME=/workspace/home TERM=xterm-256color LANG=C.UTF-8
+tmux -S "$SOCK" has-session -t main 2>/dev/null || exit 44
+exec tmux -S "$SOCK" attach-session -t main
+`
+}
+
+// terminalViewSetupScript ensures main (start mode) or requires it (attach
+// mode, exit 44 when missing), sweeps orphaned views, and creates the view
+// session named by $RATCHET_TERM_VIEW if it does not exist yet. It does not
+// attach; terminalViewScript appends the attach.
+//
+//   - Re-anchoring (start mode): if main is gone (a process in the Pod killed
+//     it) but a view still holds the windows (a grouped v-* session), main is
+//     re-created in that group, so Start brings back the running windows
+//     rather than an empty session. Only when no such view exists is a fresh
+//     main created, through a short-lived g-<time>-<pid> anchor so its group
+//     gets a unique name: tmux names a group after the session it is made
+//     from and reuses an existing group of that name.
+//   - Grouping an ungrouped main (made by a client without views) while a
+//     group named "main" is left over would join that stale group, so it is
+//     refused (exit 47).
+//   - A view must be in main's group. A v-<id> session outside it (left over
+//     from before main was re-created, or made by another process) is never
+//     attached and never killed: it is renamed aside to x-<id>-<epoch> (its
+//     windows stay reachable inside tmux until Stop) and a fresh view is made.
+//     If it cannot be moved, the script exits 47.
+//   - At most terminalViewMax views per group: a new one beyond that exits 46.
+//   - Creation is idempotent: when two clients create the same view at once,
+//     the one that loses the race attaches to the winner's view.
+//   - A new view opens on main's current window when no other session has a
+//     client attached (the first tile of a Pod, as before views); otherwise it
+//     opens a new window, current only in that view. A new grouped session
+//     starts on the group's lowest window, not main's current one (checked
+//     against tmux 3.5a), so the window is selected explicitly.
+func terminalViewSetupScript(start bool, rows, cols int) string {
+	size := ` -x ` + strconv.Itoa(cols) + ` -y ` + strconv.Itoa(rows)
+	var b strings.Builder
+	b.WriteString(`SOCK=` + webTermTmuxSocket + `
+export HOME=/workspace/home TERM=xterm-256color LANG=C.UTF-8
+cd /workspace 2>/dev/null || true
+`)
+	b.WriteString(terminalViewGuard)
+	b.WriteString(`NOW=$(date +%s)
+`)
+	if start {
+		b.WriteString(`if ! tmux -S "$SOCK" has-session -t =main 2>/dev/null; then
+  SURVIVOR=$(tmux -S "$SOCK" list-sessions -F '#{session_group}:#{session_name}' 2>/dev/null |
+    while IFS=: read -r grp name; do
+      case "$name" in v-*) [ -n "$grp" ] && { printf '%s\n' "$name"; break; } ;; esac
+    done)
+  if [ -n "$SURVIVOR" ]; then
+    tmux -S "$SOCK" new-session -d -t "=$SURVIVOR" -s main >/dev/null 2>&1 || true
+  fi
+fi
+if ! tmux -S "$SOCK" has-session -t =main 2>/dev/null; then
+  ANCHOR="g-$NOW-$$"
+  tmux -S "$SOCK" new-session -d -s "$ANCHOR" -c /workspace` + size + `
+  tmux -S "$SOCK" new-session -d -t "=$ANCHOR" -s main` + size + ` >/dev/null 2>&1
+  tmux -S "$SOCK" kill-session -t "=$ANCHOR" >/dev/null 2>&1
+  tmux -S "$SOCK" set-option -g mouse on >/dev/null 2>&1 || true
+  tmux -S "$SOCK" set-option -g history-limit 50000 >/dev/null 2>&1 || true
+  tmux -S "$SOCK" set-option -s exit-empty on >/dev/null 2>&1 || true
+fi
+`)
+	} else {
+		b.WriteString(`tmux -S "$SOCK" has-session -t =main 2>/dev/null || exit ` + strconv.Itoa(terminalExitNotRunning) + `
+`)
+	}
+	b.WriteString(`tmux -S "$SOCK" set-option -gw aggressive-resize on >/dev/null 2>&1 || true
+tmux -S "$SOCK" set-option -gw window-size latest >/dev/null 2>&1 || true
+MAINGROUP=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{session_group}' 2>/dev/null)
+if tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
+  VIEWGROUP=$(tmux -S "$SOCK" display-message -p -t "=$VIEW:" '#{session_group}' 2>/dev/null)
+  if [ -z "$MAINGROUP" ] || [ "$VIEWGROUP" != "$MAINGROUP" ]; then
+    tmux -S "$SOCK" rename-session -t "=$VIEW" "x-$` + terminalViewEnv + `-$NOW" >/dev/null 2>&1
+    if tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
+      echo "terminal view is held by another tmux session" >&2
+      exit ` + strconv.Itoa(terminalExitViewHeld) + `
+    fi
+  fi
+fi
+tmux -S "$SOCK" list-sessions -F '#{session_attached}:#{?session_last_attached,#{session_last_attached},#{session_created}}:#{session_group}:#{session_name}' 2>/dev/null |
+while IFS=: read -r att last grp name; do
+  case "$name" in v-*) ;; *) continue ;; esac
+  [ "$name" = "$VIEW" ] && continue
+  [ "$att" = 0 ] || continue
+  [ -n "$MAINGROUP" ] && [ "$grp" = "$MAINGROUP" ] || continue
+  case "$last" in ''|*[!0-9]*) continue ;; esac
+  [ $((NOW - last)) -gt ` + strconv.Itoa(terminalViewOrphanSeconds) + ` ] || continue
+  tmux -S "$SOCK" kill-session -t "=$name" >/dev/null 2>&1 || true
+done
+if ! tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
+  VIEWS=0
+  if [ -n "$MAINGROUP" ]; then
+    VIEWS=$(tmux -S "$SOCK" list-sessions -F '#{session_group}:#{session_name}' 2>/dev/null |
+      while IFS=: read -r grp name; do
+        case "$name" in v-*) [ "$grp" = "$MAINGROUP" ] && echo x ;; esac
+      done | wc -l)
+  fi
+  # tmux names a new group after the session it groups with, and reuses an
+  # existing group of that name: grouping an ungrouped main while a group named
+  # "main" is left over (main was killed and re-created outside it) would
+  # join that stale group. Refuse instead (Stop and Start clears it).
+  if [ -z "$MAINGROUP" ] && tmux -S "$SOCK" list-sessions -F '#{session_group}' 2>/dev/null | grep -qx main; then
+    echo "terminal sessions are out of step" >&2
+    exit ` + strconv.Itoa(terminalExitViewHeld) + `
+  fi
+  if [ "$VIEWS" -ge ` + strconv.Itoa(terminalViewMax) + ` ]; then
+    echo "too many terminal views" >&2
+    exit ` + strconv.Itoa(terminalExitViewLimit) + `
+  fi
+  OTHERS=$(tmux -S "$SOCK" list-sessions -F '#{session_attached}' 2>/dev/null | grep -vc '^0$')
+  MAINWIN=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{window_index}' 2>/dev/null)
+  if tmux -S "$SOCK" new-session -d -t '=main' -s "$VIEW"` + size + ` 2>/dev/null; then
+    if [ "${OTHERS:-0}" -gt 0 ]; then
+      tmux -S "$SOCK" new-window -t "=$VIEW:" -c /workspace >/dev/null 2>&1 || true
+    else
+      case "$MAINWIN" in
+        ''|*[!0-9]*) ;;
+        *) tmux -S "$SOCK" select-window -t "=$VIEW:$MAINWIN" >/dev/null 2>&1 || true ;;
+      esac
+    fi
+  elif ! tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
+    exit 1
+  fi
+fi
+`)
+	return b.String()
+}
+
+// terminalViewScript is the full exec script for a client that names a view.
+func terminalViewScript(start bool, rows, cols int) string {
+	return terminalViewSetupScript(start, rows, cols) + `exec tmux -S "$SOCK" attach-session -t "=$VIEW"
+`
+}
+
+// killTerminalViewScript kills only the view session named by
+// $RATCHET_TERM_VIEW. It exits 3 when the view does not exist, and 4 (refusing)
+// when main is missing or the view is not in main's group, because killing
+// the last session of a group would destroy its windows.
+const killTerminalViewScript = `SOCK=` + webTermTmuxSocket + `
+` + terminalViewGuard + `tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null || exit 3
+MAINGROUP=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{session_group}' 2>/dev/null)
+VIEWGROUP=$(tmux -S "$SOCK" display-message -p -t "=$VIEW:" '#{session_group}' 2>/dev/null)
+[ -n "$MAINGROUP" ] && [ "$MAINGROUP" = "$VIEWGROUP" ] || exit 4
+tmux -S "$SOCK" kill-session -t "=$VIEW" || exit 1
+`
+
+// podTerminalScript picks the exec script for ServePodTerminal.
+func podTerminalScript(start bool, view string, rows, cols int) string {
+	if view == "" {
+		return legacyTerminalScript(start, rows, cols)
+	}
+	return terminalViewScript(start, rows, cols)
+}
+
+// KillPodTerminalView kills one terminal view session (v-<view>) and nothing
+// else: the windows live on through main. It never boots a stopped container,
+// never touches the Vault, and is a no-op (false, nil) for a locked Pod, a
+// stopped container, or a view that does not exist.
+func (m *SandboxManager) KillPodTerminalView(ctx context.Context, pod model.Pod, view string) (bool, error) {
+	if !ValidTerminalViewID(view) {
+		return false, ErrInvalidTerminalView
+	}
+	if pod.Encrypted {
+		if locked, _ := m.podLockState(pod); locked {
+			return false, nil
+		}
+	}
+	containerID, err := m.resolveRunningContainerID(ctx, pod)
+	if err != nil || containerID == "" {
+		return false, err
+	}
+	_, stderr, code, err := m.execInContainer(ctx, containerID, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Env:          []string{terminalViewEnv + "=" + view},
+		User:         sandboxUserSpec,
+		Cmd:          []string{"sh", "-c", killTerminalViewScript},
+	}, false)
+	if err != nil {
+		return false, err
+	}
+	switch code {
+	case 0:
+		return true, nil
+	case 3:
+		return false, nil
+	case 4:
+		return false, ErrTerminalViewUngrouped
+	default:
+		// The stderr comes from inside the Pod: log it here, never hand it to
+		// the client.
+		log.Printf("ratchet [WARN] pod %s: kill terminal view %q: exit %d: %q", pod.ID, view, code, truncateForLog(strings.TrimSpace(stderr), 200))
+		return false, errKillTerminalView
+	}
+}
+
+func truncateForLog(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}

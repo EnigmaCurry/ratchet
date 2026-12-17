@@ -107,6 +107,9 @@ type fakeDocker struct {
 
 	commandHandler func(slug, command string) (output string, exitCode int, duration time.Duration)
 	pythonHandler  func(cfg ExecConfig, stdin []byte) (stdout, stderr string, exitCode int)
+	// shHandler, when set, may answer an attached "sh -c" exec (ok=true)
+	// with its own output and exit code.
+	shHandler func(cfg ExecConfig) (stdout, stderr string, exitCode int, ok bool)
 
 	// streamHandler, when set, serves an attached exec interactively instead of
 	// the read-all-stdin-then-run path. It gets stdin exactly as the client sent
@@ -842,6 +845,11 @@ func (f *fakeDocker) handleExecStart(w http.ResponseWriter, r *http.Request, id 
 	stdout, stderr, code := f.run(ex.cfg.Cmd, ex.cfg.Env, stdin, c)
 	if len(ex.cfg.Cmd) > 0 && ex.cfg.Cmd[0] == "python3" && f.pythonHandler != nil {
 		stdout, stderr, code = f.pythonHandler(ex.cfg, stdin)
+	}
+	if len(ex.cfg.Cmd) == 3 && ex.cfg.Cmd[0] == "sh" && f.shHandler != nil {
+		if so, se, c, ok := f.shHandler(ex.cfg); ok {
+			stdout, stderr, code = so, se, c
+		}
 	}
 
 	f.mu.Lock()
@@ -3109,7 +3117,7 @@ func TestHasTmuxProcessAndTerminalLifecycle(t *testing.T) {
 	}
 
 	// 2. ServePodTerminal mode=attach returns ErrTerminalNotRunning without booting.
-	stillActive, code, err := m.ServePodTerminal(ctx, pod, false, 24, 80, strings.NewReader(""), io.Discard, nil)
+	stillActive, code, err := m.ServePodTerminal(ctx, pod, false, "", 24, 80, strings.NewReader(""), io.Discard, nil)
 	if err != model.ErrTerminalNotRunning {
 		t.Fatalf("ServePodTerminal attach inactive err = %v, want ErrTerminalNotRunning", err)
 	}
@@ -3462,7 +3470,7 @@ func TestUnprivilegedSandboxUserAndOwnershipMigration(t *testing.T) {
 	if err := m.ImportWorkspace7z(ctx, pod, strings.NewReader("archive")); err != nil {
 		t.Fatalf("ImportWorkspace7z: %v", err)
 	}
-	if _, _, err := m.ServePodTerminal(ctx, pod, true, 24, 80, strings.NewReader(""), io.Discard, nil); err != nil {
+	if _, _, err := m.ServePodTerminal(ctx, pod, true, "", 24, 80, strings.NewReader(""), io.Discard, nil); err != nil {
 		t.Fatalf("ServePodTerminal: %v", err)
 	}
 	if _, err := m.PodTerminalActive(ctx, pod); err != nil {
