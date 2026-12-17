@@ -803,7 +803,15 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
 
 .pod-name { font-weight: 700; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.pod-pills { display: flex; gap: 3px; margin-left: auto; flex: 0 0 auto; align-items: center; }
+.pod-pills { display: flex; gap: 3px; margin-left: auto; flex: 0 0 auto; align-items: center; max-width: calc(100% - 24px); }
+/* The Pod's name gives way first (as it always has). Only when the pills alone
+   would overflow the row (max-width: row minus caret and gaps) do the
+   Privileged / Restart required pills shrink, ending in an ellipsis; icons,
+   the auto-lock warning and the unread badge never shrink. */
+.pod-pills > * { flex: 0 0 auto; }
+.pod-pills > .pill.privileged,
+.pod-pills > .pill.restart { flex: 0 1 auto; min-width: 0; }
+.pod-pills .pill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .pod-add-bot {
   font-size: 14px;
@@ -868,24 +876,33 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
   gap: 2px;
   flex: 0 0 auto;
 }
-/* Sharp green/cyan terminal badge shown right beside the running-guy emoji
-   whenever a Pod has an active tmux session (keeping its container alive). */
-.pod-tmux-icon {
+/* `>_` Pod terminal button, on every Pod row: muted while no tmux session
+   runs, green (.running) while one does (keeping its container alive). */
+.icon-btn.pod-tmux-icon {
   font-family: var(--mono);
   font-size: 10.5px;
   font-weight: 800;
   letter-spacing: -0.3px;
-  color: #22d3a5;
-  background: rgba(57, 197, 207, 0.12);
-  border: 1px solid rgba(57, 197, 207, 0.45);
+  color: var(--text-faint);
+  background: transparent;
+  border: 1px solid var(--border-strong);
   border-radius: 4px;
   padding: 1px 4px;
   line-height: 1.35;
+  flex: 0 0 auto;
 }
-.pod-tmux-icon:hover {
-  color: #7ee787;
-  background: rgba(126, 231, 135, 0.16);
-  border-color: rgba(126, 231, 135, 0.6);
+.icon-btn.pod-tmux-icon:hover {
+  color: var(--text);
+  border-color: var(--text-faint);
+}
+.icon-btn.pod-tmux-icon.running {
+  color: var(--green);
+  background: rgba(126, 231, 135, 0.12);
+  border-color: rgba(126, 231, 135, 0.5);
+}
+.icon-btn.pod-tmux-icon.running:hover {
+  background: rgba(126, 231, 135, 0.2);
+  border-color: rgba(126, 231, 135, 0.7);
 }
 
 .icon-btn {

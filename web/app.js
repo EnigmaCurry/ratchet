@@ -3694,10 +3694,49 @@ function vmPill(vm, pod) {
   const encLine = encrypted ? `\nEncryption: gocryptfs unlocked (auto-locks ${fmtRelativeUntil(vm && vm.unlocked_until)})` : "";
   const tip = `Container: ${cname}\nState: ${s}${encLine}\nCPU: ${fmtCPU(cpu)}${cpuCap}\nMemory: ${memStr}\nActive turns: ${(vm && vm.active_turns) ?? 0}\nUser procs: ${(vm && vm.user_procs) ?? 0}\nClick for live top view`;
   const emoji = s === "idle_grace" ? POD_IDLE_EMOJI : POD_RUNNING_EMOJI;
-  const tmuxIcon = vm && vm.tmux_active
-    ? `<button type="button" class="icon-btn pod-activity-emoji pod-tmux-icon" data-action="open-pod-terminal" data-pod-id="${escAttr(podId)}" title="Active Pod tmux session (keeping container alive) — click to open terminal" aria-label="Open Pod tmux terminal">&gt;_</button>`
-    : "";
-  return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s} — open live top`)}">${emoji}</button>${tmuxIcon}</span>`;
+  return `<span class="pod-activity-group"><button type="button" class="icon-btn pod-activity-emoji" data-action="open-pod-top" data-pod-id="${escAttr(podId)}" title="${escAttr(tip)}" aria-label="${escAttr(`Pod ${s} — open live top`)}">${emoji}</button></span>`;
+}
+
+// The `>_` Pod terminal button, shown on every unlocked Pod row whatever the
+// container state (none on a locked Pod's row): green while the Pod's tmux
+// session is running, muted otherwise. Its click opens the terminal view
+// (openPodTerminalFromSidebar); it never starts a tmux session or boots the
+// container by itself.
+function podTerminalButton(pod) {
+  const vm = pod.vm_status || null;
+  if (isPodLocked(pod) || (vm && vm.state === "locked")) return "";
+  const running = Boolean(vm && vm.tmux_active);
+  const tip = running
+    ? "Pod terminal: running (tmux session keeping the container alive) — click to open"
+    : "Pod terminal: not running — click to open the terminal view";
+  const label = running ? "Open Pod terminal (running)" : "Open Pod terminal (not running)";
+  return `<button type="button" class="icon-btn pod-tmux-icon${running ? " running" : ""}" data-action="open-pod-terminal" data-pod-id="${escAttr(pod.id)}" data-tmux-state="${running ? "running" : "stopped"}" title="${escAttr(tip)}" aria-label="${escAttr(label)}">&gt;_</button>`;
+}
+
+function openPodTerminalFromSidebar(podId) {
+  const pod = state.pods.find((x) => x.id === podId);
+  if (!pod) return;
+  // No button is drawn on a locked Pod's row; a stale click still only asks to unlock.
+  if (isPodLocked(pod)) {
+    openUnlockPodModal(pod.id);
+    return;
+  }
+  const selPod = selectedPod();
+  if (!selPod || selPod.id !== podId) {
+    // A Pod is selected through one of its bots; with none there is nothing
+    // to select, so say so rather than show another Pod's terminal.
+    const bot = activePodBots(pod)[0];
+    if (!bot) {
+      toast(`Add a bot to “${pod.display_name || pod.slug}” to open its terminal`, "", {
+        actionLabel: "New bot",
+        onAction: () => openBotModal(null, pod.id),
+      });
+      return;
+    }
+    selectBot(bot.id);
+  }
+  if (isMobileDrawerViewport() && !sidebarCollapsed()) setSidebarCollapsed(true);
+  setWorkspaceView("terminal", { force: true });
 }
 
 const SPEAKER_ON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.1L8.6 3.2V12.8L5.1 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M11 5.5C11.9 6.3 12.4 7.1 12.4 8C12.4 8.9 11.9 9.7 11 10.5M12.8 3.7C14.3 4.9 15 6.4 15 8C15 9.6 14.3 11.1 12.8 12.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
@@ -3817,8 +3856,8 @@ function renderPodSection(pod) {
   const locked = isPodLocked(pod);
   const open = !locked && !state.closedPods.has(pod.id);
   const vm = pod.vm_status || {};
-  const priv = pod.privileged ? `<span class="pill privileged">Privileged</span>` : "";
-  const restart = pod.privileged_restart_required ? `<span class="pill restart">Restart required</span>` : "";
+  const priv = pod.privileged ? `<span class="pill privileged" title="Privileged"><span class="pill-text">Privileged</span></span>` : "";
+  const restart = pod.privileged_restart_required ? `<span class="pill restart" title="Restart required"><span class="pill-text">Restart required</span></span>` : "";
   const bots = locked ? "" : activePodBots(pod).map(renderBotWithTasks).join("");
   const isSelectedLocked = locked && !selectedBot() && state.selectedLockedPodId === pod.id;
   let podUnread = 0;
@@ -3840,7 +3879,7 @@ function renderPodSection(pod) {
       <div class="pod-row ${open ? "open" : ""} ${locked ? "locked" : ""} ${isSelectedLocked ? "selected-locked" : ""}" data-action="toggle-pod" data-pod-id="${escAttr(pod.id)}" draggable="true" data-pod-drag-id="${escAttr(pod.id)}">
         <span class="pod-caret">▶</span>
         <span class="pod-name" title="${escAttr(podHover)}">${esc(podTitle)}</span>
-        <span class="pod-pills">${vmPill(vm, pod)}${autoLockWarnPill}${priv}${restart}${podUnreadBadge}
+        <span class="pod-pills">${vmPill(vm, pod)}${autoLockWarnPill}${priv}${restart}${podUnreadBadge}${podTerminalButton(pod)}
           ${locked ? "" : `<button type="button" class="icon-btn pod-add-bot" data-action="new-bot" data-pod-id="${escAttr(pod.id)}" title="New bot" aria-label="New bot">+</button>`}
           <button type="button" class="icon-btn" data-action="pod-settings" data-pod-id="${escAttr(pod.id)}" title="Pod settings" aria-label="Pod settings">⚙</button>
         </span>
@@ -30894,18 +30933,9 @@ document.addEventListener("click", (e) => {
     case "pod-preview-delete-bookmark":
       void deletePodPreviewBookmark(el.dataset.bookmarkId);
       break;
-    case "open-pod-terminal": {
-      const podId = el.dataset.podId;
-      const pod = state.pods.find((x) => x.id === podId);
-      if (!pod) break;
-      const selPod = selectedPod();
-      if (!selPod || selPod.id !== podId) {
-        const bot = activePodBots(pod)[0];
-        if (bot) selectBot(bot.id);
-      }
-      setWorkspaceView("terminal", { force: true });
+    case "open-pod-terminal":
+      openPodTerminalFromSidebar(el.dataset.podId);
       break;
-    }
     case "term-start": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
       if (pod) connectPodTerminal(pod, "start");
