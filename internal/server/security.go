@@ -194,20 +194,22 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// In fido mode every new key is also a login passkey, so adding one must be
-	// authorized by an existing key. Login-only keys cannot step up (they hold no
-	// Vault slot): enable the Vault on one of them first.
-	if vcfg == nil && len(creds) > 0 && s.deps.Cfg.EffectiveAuthMode() == "fido" {
-		writeError(w, http.StatusConflict, "Enable the Vault on one of your existing keys first, then add more keys.")
+	fidoMode := s.deps.Cfg.EffectiveAuthMode() == "fido"
+
+	// Adding a key to an existing Vault needs a step-up grant that carries the
+	// unwrapped Vault key; adding one to an account that already has login
+	// passkeys (fido mode, no Vault yet) needs any step-up grant.
+	if status, aerr := s.checkKeyEnrollmentStepUp(user, vcfg, creds, req.StepUpToken); aerr != nil {
+		msg := aerr.Error()
+		if vcfg != nil {
+			msg = "Verify an existing Vault key or offline recovery key before enrolling a backup key."
+		}
+		writeError(w, status, msg)
 		return
 	}
 
 	var prfSalt string
 	if vcfg != nil {
-		if !s.deps.Vault.ValidStepUpToken(user, req.StepUpToken) {
-			writeError(w, http.StatusForbidden, "Verify an existing hardware security key or offline recovery key before enrolling a backup key.")
-			return
-		}
 		prfSalt = vcfg.PRFSaltB64
 	} else {
 		prfSalt, err = vault.GeneratePRFSalt()
@@ -222,8 +224,10 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 		exclude = append(exclude, c.CredentialIDB64)
 	}
 
+	// In fido mode the new key is also a login passkey, and login requires user
+	// verification (PIN or biometric), so enrollment must require it too.
 	uvMode := "preferred"
-	if req.RequirePIN {
+	if req.RequirePIN || fidoMode {
 		uvMode = "required"
 	}
 
@@ -235,7 +239,7 @@ func (s *Server) handleWebAuthnRegisterBegin(w http.ResponseWriter, r *http.Requ
 	}
 	// In fido mode this key also becomes a login passkey (finalizeKeyEnrollment),
 	// so make it discoverable like the first-run passkey.
-	if s.deps.Cfg.EffectiveAuthMode() == "fido" {
+	if fidoMode {
 		vault.PreferDiscoverable(opts)
 		if u, uerr := s.deps.Store.GetUser(r.Context(), user); uerr == nil {
 			vault.SetUserName(opts, u.Username)
@@ -273,6 +277,12 @@ func (s *Server) handleWebAuthnRegisterFinish(w http.ResponseWriter, r *http.Req
 	cred, regUV, err := vault.VerifyRegistrationWithFlags(ch.ChallengeB64, ch.RPID, s.allowedOrigins(r), req.Credential)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Reject an unauthorized enrollment up front so the 2-touch path never
+	// stages a pending registration it cannot finalize.
+	if status, aerr := s.authorizeKeyEnrollment(r.Context(), user, req.StepUpToken); aerr != nil {
+		writeError(w, status, aerr.Error())
 		return
 	}
 	cred.User = user
@@ -351,9 +361,13 @@ func (s *Server) handleWebAuthnRegisterActivate(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	newCount, err := vault.VerifyAssertion(ch.ChallengeB64, ch.RPID, s.allowedOrigins(r), pr.Credential, req.Credential)
+	newCount, gotUV, err := vault.VerifyAssertionWithFlags(ch.ChallengeB64, ch.RPID, s.allowedOrigins(r), pr.Credential, req.Credential)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if vault.NormalizeUserVerification(ch.UserVerification) == "required" && !gotUV {
+		writeError(w, http.StatusBadRequest, "User verification (PIN or biometric) is required to enroll this key; verify your key's PIN or biometric and try again.")
 		return
 	}
 	pr.Credential.SignCount = newCount
@@ -371,9 +385,15 @@ func (s *Server) handleWebAuthnRegisterActivate(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred model.WebAuthnCredential, prfOutputB64, stepUpToken string) (model.WebAuthnCredential, string, int, error) {
-	vcfg, _, err := s.effectiveVaultConfig(ctx, user)
+	vcfg, creds, err := s.effectiveVaultConfig(ctx, user)
 	if err != nil {
 		return model.WebAuthnCredential{}, "", http.StatusInternalServerError, err
+	}
+	// Same authorization as register/begin: adding a login passkey to an account
+	// that already has one requires a step-up grant, checked before the Vault is
+	// initialized or the credential stored.
+	if status, aerr := s.checkKeyEnrollmentStepUp(user, vcfg, creds, stepUpToken); aerr != nil {
+		return model.WebAuthnCredential{}, "", status, aerr
 	}
 
 	var vaultPriv []byte
@@ -424,6 +444,47 @@ func (s *Server) finalizeKeyEnrollment(ctx context.Context, user string, cred mo
 		return model.WebAuthnCredential{}, "", http.StatusBadRequest, err
 	}
 	return saved, oneTimeRecovery, http.StatusCreated, nil
+}
+
+// errEnrollStepUpRequired is returned when a new key would be added to an
+// account that already has login passkeys without a step-up grant.
+var errEnrollStepUpRequired = errors.New("Verify an existing key or passkey before enrolling a new key.")
+
+// errEnrollVaultStepUpRequired is returned when a key would be added to an
+// existing Vault without a step-up grant carrying the unwrapped Vault key.
+var errEnrollVaultStepUpRequired = errors.New("step-up authorization expired; verify an existing Vault key or offline recovery key")
+
+// checkKeyEnrollmentStepUp enforces the step-up policy for Security key
+// enrollment given the user's current Vault config and credentials:
+//   - Vault exists: the grant must carry the 32-byte Vault key (a login-only
+//     grant cannot wrap the new key's slot).
+//   - No Vault, but login passkeys exist (fido mode): any valid grant, which a
+//     login-only passkey can obtain via authenticate/begin {"purpose":"step_up"}.
+//   - First key: no grant needed.
+func (s *Server) checkKeyEnrollmentStepUp(user string, vcfg *model.VaultConfig, creds []model.WebAuthnCredential, stepUpToken string) (int, error) {
+	if vcfg != nil {
+		priv, ok := s.deps.Vault.StepUpVaultKey(user, stepUpToken)
+		keyOK := ok && len(priv) == 32
+		vault.ZeroBytes(priv)
+		if !keyOK {
+			return http.StatusForbidden, errEnrollVaultStepUpRequired
+		}
+		return 0, nil
+	}
+	if len(creds) > 0 && s.deps.Cfg.EffectiveAuthMode() == "fido" && !s.deps.Vault.ValidStepUpToken(user, stepUpToken) {
+		return http.StatusForbidden, errEnrollStepUpRequired
+	}
+	return 0, nil
+}
+
+// authorizeKeyEnrollment loads the user's Vault state and applies
+// checkKeyEnrollmentStepUp.
+func (s *Server) authorizeKeyEnrollment(ctx context.Context, user, stepUpToken string) (int, error) {
+	vcfg, creds, err := s.effectiveVaultConfig(ctx, user)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	return s.checkKeyEnrollmentStepUp(user, vcfg, creds, stepUpToken)
 }
 
 // newVaultKeypair generates a fresh zero-knowledge P-256 Vault keypair and a
@@ -485,6 +546,18 @@ func (s *Server) handleWebAuthnAuthenticateBegin(w http.ResponseWriter, r *http.
 		return
 	}
 	user := s.deps.UserFromContext(r.Context())
+	// Optional body: {"purpose":"step_up"}. An empty body is the default
+	// Vault-unlock assertion used by every existing caller.
+	var req model.WebAuthnBeginAuthenticateRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	purpose := strings.ToLower(strings.TrimSpace(req.Purpose))
+	if purpose != "" && purpose != "step_up" {
+		writeError(w, http.StatusBadRequest, `unsupported purpose (use "step_up" or omit)`)
+		return
+	}
 	vcfg, err := s.deps.Store.GetVaultConfig(r.Context(), user)
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -495,12 +568,42 @@ func (s *Server) handleWebAuthnAuthenticateBegin(w http.ResponseWriter, r *http.
 		s.writeStoreError(w, err)
 		return
 	}
+	rpID := s.resolveRPID(r)
+	if purpose == "step_up" && vcfg == nil {
+		// No Vault yet: step-up is proof of possession of an existing login
+		// passkey (handleSecurityStepUp verifies UV and issues a grant without
+		// Vault key material), so no PRF is requested.
+		loginCreds := make([]model.WebAuthnCredential, 0, len(creds))
+		for _, c := range creds {
+			if c.CanLogin {
+				loginCreds = append(loginCreds, c)
+			}
+		}
+		if len(loginCreds) == 0 {
+			writeError(w, http.StatusBadRequest, "No login passkeys are enrolled for this account.")
+			return
+		}
+		chalB64, opts, err := vault.BuildAssertionOptionsWithUV(rpID, "", "required", loginCreds)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		chalID, err := s.deps.Vault.IssueWebAuthnChallengeWithUV(user, "authenticate", chalB64, "", rpID, "required")
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, model.WebAuthnBeginResponse{
+			ChallengeID: chalID,
+			PublicKey:   opts,
+		})
+		return
+	}
 	creds = vaultWrappedCredentials(creds)
 	if vcfg == nil || len(creds) == 0 {
 		writeError(w, http.StatusBadRequest, "No hardware security keys are enrolled for this account.")
 		return
 	}
-	rpID := s.resolveRPID(r)
 	chalB64, opts, err := vault.BuildAssertionOptions(rpID, vcfg.PRFSaltB64, creds)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

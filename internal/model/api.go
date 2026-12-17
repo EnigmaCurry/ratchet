@@ -440,6 +440,14 @@ type WebAuthnBeginRegisterRequest struct {
 	RequirePIN  bool   `json:"require_pin,omitempty"`
 }
 
+// WebAuthnBeginAuthenticateRequest optionally selects the purpose of a Security
+// assertion. An empty body (or empty purpose) starts the default Vault-unlock
+// PRF assertion; "step_up" also lets login-only passkeys verify the user when
+// no Vault exists yet.
+type WebAuthnBeginAuthenticateRequest struct {
+	Purpose string `json:"purpose,omitempty"`
+}
+
 // WebAuthnBeginResponse wraps PublicKeyCredentialCreationOptions or
 // PublicKeyCredentialRequestOptions with a server challenge ID and 32-byte PRF salt.
 type WebAuthnBeginResponse struct {

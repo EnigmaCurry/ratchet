@@ -600,7 +600,7 @@ func (s *Server) handleAuthVaultActivate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if strings.TrimSpace(req.PRFOutput) == "" {
-		writeError(w, http.StatusBadRequest, "Security key did not return a WebAuthn PRF output; it may not support FIDO2 hmac-secret. You can still sign in, and set up the Vault later with a PRF-capable key under Security.")
+		writeError(w, http.StatusBadRequest, "Your security key or passkey did not return a WebAuthn PRF output; it may not support WebAuthn PRF (FIDO2 hmac-secret). You can still sign in, and set up the Vault later by adding a PRF-capable security key or passkey under Security.")
 		return
 	}
 	vcfg, _, err := s.effectiveVaultConfig(r.Context(), user)

@@ -226,6 +226,7 @@ const state = {
   svgCache: new Map(), // source -> sanitized SVG string (or null)
   stepUpToken: "", // ephemeral 5-minute Vault step-up token for backup key edits
   stepUpExpiresAt: 0,
+  stepUpHasVaultKey: false, // false for grants from login-only passkeys (no Vault yet)
   oneTimeRecoveryKey: "", // shown once in Security modal after Vault init / key rotation
   wsTileRoot: null, // singleton binary split tree: null (hidden) | Leaf {type:"leaf",id,tool} | Split {type:"split",id,dir:"horizontal"|"vertical",ratio,a,b}
   wsLastFocusedTool: "files", // "files" | "terminal" | "preview"
@@ -15797,14 +15798,30 @@ function serializeAssertion(cred) {
   };
 }
 
-function activeStepUpToken() {
+// A cached step-up grant obtained with a login-only passkey carries no Vault
+// key, so it cannot authorize changes once a Vault exists (requireVaultKey).
+function activeStepUpToken(requireVaultKey = false) {
   if (state.stepUpToken && Date.now() < state.stepUpExpiresAt - 5000) {
+    if (requireVaultKey && !state.stepUpHasVaultKey) return "";
     return state.stepUpToken;
   }
-  state.stepUpToken = "";
-  state.stepUpExpiresAt = 0;
+  clearStepUpToken();
   return "";
 }
+
+function clearStepUpToken() {
+  state.stepUpToken = "";
+  state.stepUpExpiresAt = 0;
+  state.stepUpHasVaultKey = false;
+}
+
+function storeStepUpToken(res, hasVaultKey) {
+  state.stepUpToken = res.step_up_token;
+  state.stepUpExpiresAt = new Date(res.expires_at).getTime();
+  state.stepUpHasVaultKey = Boolean(hasVaultKey);
+  return state.stepUpToken;
+}
+
 
 async function refreshApiConfig() {
   if (isDemoMode()) return;
@@ -15927,20 +15944,80 @@ async function postWebAuthnWithAutoMigrate(url, proof, onStatus) {
   return sendWebAuthnWithAutoMigrate(url, "POST", proof, onStatus);
 }
 
-async function enrollWebAuthnPRFKey(name, stepUpToken, onStatus, requirePin = false) {
+// Renders an inline "retry / cancel" control in host and resolves with run()'s
+// result when the user clicks retry. run() is invoked synchronously inside the
+// click handler so WebAuthn gets a fresh user activation (Safari rejects
+// navigator.credentials.get() with NotAllowedError once the original gesture
+// from the Add Key click has expired). Resolves null on cancel.
+function offerWebAuthnClickRetry(host, message, retryLabel, run) {
+  return new Promise((resolve, reject) => {
+    if (!host) {
+      resolve(null);
+      return;
+    }
+    host.innerHTML = `
+      <div class="webauthn-retry" style="display:flex; flex-direction:column; gap:8px">
+        <div>${esc(message)}</div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <button type="button" class="btn small primary" data-webauthn-retry="go">${esc(retryLabel)}</button>
+          <button type="button" class="btn small ghost" data-webauthn-retry="cancel">Cancel</button>
+        </div>
+      </div>`;
+    const go = host.querySelector('[data-webauthn-retry="go"]');
+    const cancel = host.querySelector('[data-webauthn-retry="cancel"]');
+    const done = () => {
+      host.innerHTML = "";
+    };
+    go.addEventListener(
+      "click",
+      (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        let p;
+        try {
+          p = run(); // must start inside this click handler
+        } catch (err) {
+          done();
+          reject(err);
+          return;
+        }
+        done();
+        Promise.resolve(p).then(resolve, reject);
+      },
+      { once: true }
+    );
+    cancel.addEventListener(
+      "click",
+      (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        done();
+        resolve(null);
+      },
+      { once: true }
+    );
+  });
+}
+
+// Registers a WebAuthn PRF-capable security key or passkey from the Security
+// modal. Returns the finish/activate response, or null if the user cancelled
+// the click-to-retry second verification.
+async function enrollWebAuthnPRFKey(name, stepUpToken, onStatus, requirePin = false, retryHost = null) {
   if (!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create)) {
     throw new Error("WebAuthn is unavailable in this browser context (requires HTTPS or localhost).");
   }
-  if (onStatus) onStatus("Touch your FIDO2 security key to register it…");
+  if (onStatus) onStatus("Use your security key or passkey to register it…");
   const begin = await api("/api/security/webauthn/register/begin", {
     method: "POST",
     body: { name, step_up_token: stepUpToken || "", require_pin: Boolean(requirePin) },
   });
   const created = await navigator.credentials.create({ publicKey: decodeCreationOptions(begin.public_key) });
-  if (!created) throw new Error("Hardware key registration was cancelled.");
+  if (!created) throw new Error("Registration was cancelled.");
   const prf1 = extractPRFOutput(created);
   if (prf1.enabled === false) {
-    throw new Error("This security key does not support the WebAuthn PRF (hmac-secret) extension required for hardware volume encryption. Use a FIDO2 key such as a YubiKey 5.");
+    throw new Error(
+      "This security key or passkey does not support WebAuthn PRF (FIDO2 hmac-secret), which Ratchet needs because every key added here both signs you in and unlocks encrypted Pods. Use a PRF-capable key such as a YubiKey 5, or a passkey provider that supports PRF."
+    );
   }
   let fin = await api("/api/security/webauthn/register/finish", {
     method: "POST",
@@ -15953,20 +16030,38 @@ async function enrollWebAuthnPRFKey(name, stepUpToken, onStatus, requirePin = fa
     },
   });
   if (fin && fin.activation_required) {
-    if (onStatus) onStatus("Touch your security key once more to derive its hardware encryption slot…");
-    const asserted = await navigator.credentials.get({ publicKey: decodeRequestOptions(fin.public_key) });
-    if (!asserted) throw new Error("Second touch cancelled before PRF slot could be initialized.");
+    const activation = fin;
+    const getOpts = { publicKey: decodeRequestOptions(activation.public_key) };
+    if (onStatus) onStatus("Use your security key or passkey once more to set up its Vault slot…");
+    let asserted;
+    try {
+      asserted = await navigator.credentials.get(getOpts);
+    } catch (err) {
+      // Safari drops the user activation across the create() + fetch round
+      // trips; offer a click-triggered retry instead of failing outright.
+      if (!(err && err.name === "NotAllowedError") || !retryHost) throw err;
+      if (onStatus) onStatus("");
+      asserted = await offerWebAuthnClickRetry(
+        retryHost,
+        "Your key is registered but needs one more verification to set up its Vault slot.",
+        "Verify Key / Passkey",
+        () => navigator.credentials.get({ publicKey: decodeRequestOptions(activation.public_key) })
+      );
+      if (asserted === null) return null;
+    }
+    if (!asserted) throw new Error("Second verification was cancelled before the Vault slot could be set up.");
     const prf2 = extractPRFOutput(asserted);
     if (!prf2.output) {
       throw new Error(
-        "Security key did not emit WebAuthn PRF (hmac-secret) output. Ensure this is a FIDO2 key (YubiKey 5 firmware 5.2+ or SoloKey, not U2F-only YubiKey 4/NEO), FIDO2 is enabled with a PIN configured ('ykman fido info'), and Firefox is v139+ with security.webauthn.ctap2=true."
+        "Your security key or passkey did not return WebAuthn PRF (hmac-secret) output. For a hardware key, ensure it is a FIDO2 key (YubiKey 5 firmware 5.2+ or SoloKey, not U2F-only YubiKey 4/NEO) with FIDO2 enabled and a PIN configured ('ykman fido info'); Firefox needs v139+ with security.webauthn.ctap2=true. For a passkey, use a provider that supports PRF."
       );
     }
+    if (onStatus) onStatus("Saving Vault slot…");
     fin = await api("/api/security/webauthn/register/activate", {
       method: "POST",
       body: {
-        pending_id: fin.pending_id,
-        challenge_id: fin.challenge_id,
+        pending_id: activation.pending_id,
+        challenge_id: activation.challenge_id,
         step_up_token: stepUpToken || "",
         prf_output: prf2.output,
         credential: serializeAssertion(asserted),
@@ -15976,38 +16071,58 @@ async function enrollWebAuthnPRFKey(name, stepUpToken, onStatus, requirePin = fa
   return fin;
 }
 
-async function ensureStepUpViaTouchOrPrompt() {
-  const existing = activeStepUpToken();
-  if (existing) return existing;
-  if (state.me && state.me.webauthn_count > 0) {
-    try {
-      toast("Touch an existing hardware key to authorize this security change…");
-      const proof = await runWebAuthnPRFAssertion();
-      const res = await postWebAuthnWithAutoMigrate("/api/security/step-up", proof);
-      state.stepUpToken = res.step_up_token;
-      state.stepUpExpiresAt = new Date(res.expires_at).getTime();
-      return state.stepUpToken;
-    } catch (err) {
-      const rk = prompt(`${err.message}\n\nOr paste your Offline Recovery Key (RATCHET-RK-…) to authorize:`);
-      if (!rk || !rk.trim()) throw err;
-      const res = await api("/api/security/step-up", {
-        method: "POST",
-        body: { method: "recovery", recovery_key: rk.trim() },
-      });
-      state.stepUpToken = res.step_up_token;
-      state.stepUpExpiresAt = new Date(res.expires_at).getTime();
-      return state.stepUpToken;
-    }
+// Step-up with a login-only passkey while no Vault exists yet: proves
+// possession of an existing sign-in key (user verification required, no PRF) so
+// a PRF-capable key can be added to set up the Vault.
+async function runLoginPasskeyStepUp() {
+  if (!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.get)) {
+    throw new Error("WebAuthn is unavailable in this browser context (requires HTTPS or localhost).");
   }
-  const rk = prompt("Enter your Offline Recovery Key (RATCHET-RK-…) to authorize this security change:");
-  if (!rk || !rk.trim()) throw new Error("Authorization cancelled.");
+  const begin = await api("/api/security/webauthn/authenticate/begin", { method: "POST", body: { purpose: "step_up" } });
+  const cred = await navigator.credentials.get({ publicKey: decodeRequestOptions(begin.public_key) });
+  if (!cred) throw new Error("Verification with your security key or passkey was cancelled.");
+  const res = await api("/api/security/step-up", {
+    method: "POST",
+    body: { method: "webauthn", challenge_id: begin.challenge_id, credential: serializeAssertion(cred) },
+  });
+  return storeStepUpToken(res, false);
+}
+
+async function promptRecoveryStepUp(message) {
+  const rk = prompt(message);
+  if (!rk || !rk.trim()) return "";
   const res = await api("/api/security/step-up", {
     method: "POST",
     body: { method: "recovery", recovery_key: rk.trim() },
   });
-  state.stepUpToken = res.step_up_token;
-  state.stepUpExpiresAt = new Date(res.expires_at).getTime();
-  return state.stepUpToken;
+  return storeStepUpToken(res, true);
+}
+
+async function ensureStepUpViaTouchOrPrompt() {
+  const vaultInitialized = Boolean(state.me && state.me.vault_initialized);
+  const existing = activeStepUpToken(vaultInitialized);
+  if (existing) return existing;
+  if (!vaultInitialized) {
+    // No Vault (and so no Offline Recovery Key) yet: verify an existing
+    // sign-in key or passkey instead.
+    toast("Use an existing security key or passkey to authorize this change…");
+    return runLoginPasskeyStepUp();
+  }
+  if (hasVaultUnlockKey()) {
+    try {
+      toast("Use an existing Vault key or passkey to authorize this security change…");
+      const proof = await runWebAuthnPRFAssertion();
+      const res = await postWebAuthnWithAutoMigrate("/api/security/step-up", proof);
+      return storeStepUpToken(res, true);
+    } catch (err) {
+      const tok = await promptRecoveryStepUp(`${err.message}\n\nOr paste your Offline Recovery Key (RATCHET-RK-…) to authorize:`);
+      if (!tok) throw err;
+      return tok;
+    }
+  }
+  const tok = await promptRecoveryStepUp("Enter your Offline Recovery Key (RATCHET-RK-…) to authorize this security change:");
+  if (!tok) throw new Error("Authorization cancelled.");
+  return tok;
 }
 
 function renderSecurityModalBody(sec) {
@@ -16020,7 +16135,7 @@ function renderSecurityModalBody(sec) {
       <div class="vault-recovery-reveal">
         <div class="vault-recovery-title">⚠ Save Your Offline Recovery Key Now</div>
         <div class="small" style="margin:4px 0 8px">
-          Ratchet uses strict zero-knowledge encryption and <b>never stores a copy of this key</b>. If you lose all enrolled hardware security keys, this 256-bit recovery key is the <b>only</b> way to decrypt your encrypted Pod workspaces.
+          Ratchet uses strict zero-knowledge encryption and <b>never stores a copy of this key</b>. If you lose every enrolled security key and passkey, this 256-bit recovery key is the <b>only</b> way to decrypt your encrypted Pod workspaces.
         </div>
         <div class="vault-recovery-code mono">${esc(state.oneTimeRecoveryKey)}</div>
         <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap">
@@ -16055,15 +16170,27 @@ function renderSecurityModalBody(sec) {
           </div>`;
         })
         .join("")}</div>`
-    : `<div class="muted small">No security keys registered yet. Register your YubiKey 5 / SoloKey / FIDO2 key below.</div>`;
-  // Adding keys needs an existing Vault key to authorize it; with only
-  // login-only keys, enable the Vault on one of them first.
-  const canAddKey = !(fidoMode && !initialized && keys.length > 0);
-  const vaultNote = !canAddKey
-    ? `<div class="small muted" style="margin-top:10px">Encrypted Pods need the Vault. Click <b>Enable Vault</b> on your key above (one touch). You will be shown a one-time offline recovery key to save.</div>`
-    : loginOnlyCount
-      ? `<div class="small muted" style="margin-top:10px">Click <b>Enable Vault</b> on login-only keys so every key can also unlock encrypted Pods.</div>`
-      : "";
+    : `<div class="muted small">No security keys registered yet. Register a FIDO2 security key (e.g. YubiKey 5) or a passkey that supports WebAuthn PRF below.</div>`;
+  // Adding a key is always possible: with an existing Vault an existing Vault
+  // key (or the Offline Recovery Key) authorizes it; with only login-only keys
+  // and no Vault yet, an existing sign-in key or passkey authorizes it and the
+  // new PRF-capable key sets up the Vault.
+  const vaultNote =
+    fidoMode && !initialized && keys.length > 0
+      ? `<div class="small muted" style="margin-top:10px">Encrypted Pods need the Vault. Either click <b>Enable Vault</b> on an existing key above that supports WebAuthn PRF, or add a PRF-capable security key or passkey below to set up the Vault (you will verify with an existing key first). You will be shown a one-time offline recovery key to save.</div>`
+      : loginOnlyCount
+        ? `<div class="small muted" style="margin-top:10px">Click <b>Enable Vault</b> on login-only keys that support WebAuthn PRF so they can also unlock encrypted Pods.</div>`
+        : "";
+  const pinOption = fidoMode
+    ? `<div class="small muted" style="margin-top:6px">PIN or biometric verification is always required for keys and passkeys in FIDO2 sign-in mode.</div>`
+    : `<details class="small muted" style="margin-top:2px">
+          <summary>Advanced</summary>
+          <label class="toggle" style="margin-top:6px">
+            <input type="checkbox" name="require_pin">
+            <span class="track"></span>
+            <span class="label small muted">Always require the key's FIDO2 PIN to unlock encrypted Pods (rejects keys without a PIN)</span>
+          </label>
+        </details>`;
 
   const recoverySection = initialized
     ? `
@@ -16093,34 +16220,23 @@ function renderSecurityModalBody(sec) {
 
   return `
     <div class="muted small" style="margin-bottom:12px">
-      ${fidoMode ? "Your security keys sign you in and unlock encrypted Pods." : "Your security keys unlock encrypted Pods."} Keep a backup key and your offline recovery key somewhere safe: Ratchet cannot decrypt locked Pods without one of them.
+      ${fidoMode ? "Each security key or passkey you add here both signs you in and unlocks encrypted Pods, so it must support WebAuthn PRF (FIDO2 hmac-secret)." : "Your security keys and passkeys unlock encrypted Pods; they must support WebAuthn PRF (FIDO2 hmac-secret)."} Keep a backup key and your offline recovery key somewhere safe: Ratchet cannot decrypt locked Pods without one of them.
     </div>
     ${rkBanner}
     <div class="vault-card">
       <div style="font-weight:600; margin-bottom:8px">🔑 Security Keys</div>
       ${keyList}
       ${vaultNote}
-      ${
-        canAddKey
-          ? `<form data-form="register-webauthn" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border)">
+      <form data-form="register-webauthn" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border)">
         <div style="display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap">
           <div class="grow" style="min-width:200px">
-            ${field("Key label", `<input type="text" name="key_name" placeholder="${keys.length ? "Backup YubiKey 5" : "Primary YubiKey 5C"}">`)}
+            ${field("Key label", `<input type="text" name="key_name" placeholder="${keys.length ? "Backup security key or passkey" : "Primary security key or passkey"}">`)}
           </div>
           <button type="submit" class="btn primary" style="margin-bottom:12px" id="webauthn-reg-btn">+ ${keys.length ? "Add Backup Key" : "Add Key"}</button>
         </div>
-        <details class="small muted" style="margin-top:2px">
-          <summary>Advanced</summary>
-          <label class="toggle" style="margin-top:6px">
-            <input type="checkbox" name="require_pin">
-            <span class="track"></span>
-            <span class="label small muted">Always require the key's FIDO2 PIN to unlock encrypted Pods (rejects keys without a PIN)</span>
-          </label>
-        </details>
+        ${pinOption}
         <div id="webauthn-reg-status" class="small muted" style="margin-top:6px"></div>
-      </form>`
-          : ""
-      }
+      </form>
     </div>
     ${recoverySection}
     ${fidoSections}
@@ -16256,15 +16372,32 @@ async function handleRegisterWebAuthnForm(form) {
   if (btn) btn.disabled = true;
   try {
     let stepTok = "";
-    if (state.me && state.me.vault_initialized) {
-      setStatus("Authorize with an existing hardware key or offline recovery key…");
+    const initialized = Boolean(state.me && state.me.vault_initialized);
+    const fidoMode = state.authMode === "fido" || (securityStatus && securityStatus.auth_mode === "fido");
+    const keyCount =
+      securityStatus && Array.isArray(securityStatus.webauthn)
+        ? securityStatus.webauthn.length
+        : (state.me && state.me.webauthn_count) || 0;
+    if (initialized || (fidoMode && keyCount > 0)) {
+      setStatus(
+        initialized
+          ? "Authorize with an existing Vault key or offline recovery key…"
+          : "Authorize with an existing security key or passkey…"
+      );
       stepTok = await ensureStepUpViaTouchOrPrompt();
     }
-    const fin = await enrollWebAuthnPRFKey(name, stepTok, setStatus, requirePin);
-    if (fin && fin.recovery_key) {
-      state.oneTimeRecoveryKey = fin.recovery_key;
+    const fin = await enrollWebAuthnPRFKey(name, stepTok, setStatus, requirePin, statusEl);
+    if (!fin) {
+      setStatus("");
+      return;
     }
-    toast("Hardware security key enrolled", "ok");
+    if (fin.recovery_key) {
+      state.oneTimeRecoveryKey = fin.recovery_key;
+      // The Vault was just created; a cached login-only grant cannot authorize
+      // further Vault changes.
+      clearStepUpToken();
+    }
+    toast("Security key enrolled", "ok");
     await reloadSecurityModalBody($("#modal-root"));
   } catch (e) {
     setStatus("");
@@ -16336,8 +16469,7 @@ async function upgradeWebAuthnTouchOnly() {
     const proof = await runWebAuthnPRFAssertion();
     const res = await postWebAuthnWithAutoMigrate("/api/security/step-up", proof);
     if (res && res.step_up_token) {
-      state.stepUpToken = res.step_up_token;
-      state.stepUpExpiresAt = new Date(res.expires_at).getTime();
+      storeStepUpToken(res, true);
     }
     await reloadSecurityModalBody($("#modal-root"));
   } catch (e) {
@@ -16349,7 +16481,7 @@ async function rotateRecoveryKey() {
   if (!confirm("Generate a new Offline Recovery Key? Your previous recovery key will stop working immediately.")) return;
   try {
     let res;
-    if (state.me && state.me.webauthn_count > 0) {
+    if (hasVaultUnlockKey()) {
       try {
         toast("Touch your hardware security key to rotate the Offline Recovery Key…");
         const proof = await runWebAuthnPRFAssertion();
@@ -16381,7 +16513,7 @@ async function rotateRecoveryKey() {
 }
 
 function renderUnlockPodBody(pod) {
-  const hasHW = Boolean(state.me && state.me.webauthn_count > 0);
+  const hasHW = hasVaultUnlockKey();
   const mode = hasHW ? unlockModalMode : "recovery";
   const hrs = Number(((pod.auto_lock_seconds || 43200) / 3600).toFixed(1));
   return `
@@ -16412,7 +16544,7 @@ function renderUnlockPodBody(pod) {
 
 function renderUnlockPodFooter(pod) {
   if (!pod) return "";
-  const hasHW = Boolean(state.me && state.me.webauthn_count > 0);
+  const hasHW = hasVaultUnlockKey();
   const mode = hasHW ? unlockModalMode : "recovery";
   if (mode !== "recovery") return "";
   return `
@@ -16424,12 +16556,20 @@ function renderUnlockPodFooter(pod) {
     </div>`;
 }
 
+// True when the Vault exists and at least one enrolled key holds a PRF-wrapped
+// Vault slot (/api/me has_unlock_factors, which the server only sets with an
+// initialized Vault), i.e. a key touch, not just the Offline Recovery Key, can
+// unlock it. Login-only passkeys do not count.
+function hasVaultUnlockKey() {
+  return Boolean(state.me && state.me.has_unlock_factors);
+}
+
 function openUnlockPodModal(podId, onUnlocked) {
   const pod = state.pods.find((p) => p.id === podId);
   if (!pod) return;
   unlockModalPodId = podId;
   unlockModalCallback = typeof onUnlocked === "function" ? onUnlocked : null;
-  unlockModalMode = state.me && state.me.webauthn_count > 0 ? "webauthn" : "recovery";
+  unlockModalMode = hasVaultUnlockKey() ? "webauthn" : "recovery";
   unlockInflight = false;
 
   openModal(`${POD_LOCKED_EMOJI} Unlock Pod · ${pod.display_name || pod.slug}`, renderUnlockPodBody(pod), {
@@ -18474,7 +18614,7 @@ async function deletePod(id) {
     }
     try {
       const url = `/api/pods/${encodeURIComponent(id)}`;
-      if (state.me && state.me.webauthn_count > 0) {
+      if (hasVaultUnlockKey()) {
         try {
           toast("Touch your hardware security key to confirm deleting encrypted Pod…");
           const proof = await runWebAuthnPRFAssertion();
@@ -18835,8 +18975,12 @@ async function savePod(form) {
         }
       };
       try {
-        if (body.encrypted && !(state.me && state.me.has_unlock_factors)) {
-          throw new Error("Initialize Vault Security before creating an encrypted Pod");
+        if (body.encrypted && !hasVaultUnlockKey()) {
+          throw new Error(
+            state.me && state.me.vault_initialized
+              ? "Add a Vault-capable security key or passkey under Security before creating an encrypted Pod"
+              : "Set up the Vault under Security before creating an encrypted Pod"
+          );
         }
         if (submitBtn) submitBtn.disabled = true;
         if (progressWrap) progressWrap.hidden = false;

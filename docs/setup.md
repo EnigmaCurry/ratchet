@@ -14,9 +14,10 @@ Traefik TCP TLS passthrough.
   **experimental** backend; Docker is the primary supported backend).
 - An OpenAI-compatible LLM endpoint and its API key (`RATCHET_LLM_BASE_URL`,
   `RATCHET_LLM_API_KEY` or `RATCHET_LLM_API_KEY_FILE`).
-- A FIDO2 passkey (hardware security key or platform authenticator) to sign in;
-  a hardware key with `hmac-secret` (WebAuthn PRF) is required for encrypted
-  Pods.
+- A FIDO2 security key or passkey that supports WebAuthn PRF (`hmac-secret`),
+  such as a YubiKey 5 or a PRF-capable platform/synced passkey. Login and Vault
+  keys are bundled: each key both signs you in and unlocks encrypted Pods (see
+  [First-boot passkey enrollment](#first-boot-passkey-enrollment--inviting-users)).
 - Optional: an NVIDIA GPU for speech-to-text, a SearXNG instance for
   `web_search`, and an `acme-dns` server if you use DNS-01 certificates without
   exposing ports 80/443 publicly.
@@ -57,12 +58,23 @@ Supported `RATCHET_TLS_MODE` values:
 
 When starting with an empty database in `fido` mode, Ratchet prints a single-use
 15-minute admin bootstrap URL to the log (`https://<host>/login#bootstrap=<token>`).
-Open it in your browser and enroll your first FIDO2 passkey. That first key
-becomes your login passkey and also creates the zero-knowledge Vault used by
-encrypted Pods, so one key does both. This needs a key with WebAuthn PRF
-(`hmac-secret`) support, such as a YubiKey 5. Keys on firmware older than 5.8
-ask for a second touch. Ratchet then shows a one-time offline recovery key:
-save it, because no copy is kept. Add backup keys any time from **Security**.
+Open it in your browser and enroll your first FIDO2 security key or passkey.
+That first key becomes your login passkey and also creates the zero-knowledge
+Vault used by encrypted Pods, so one key does both. This needs WebAuthn PRF
+(`hmac-secret`) support: a YubiKey 5, or a passkey provider that supports PRF
+(for example iCloud Keychain on recent macOS/iOS, Google Password Manager, or a
+password manager with PRF enabled). Some keys (such as YubiKeys on firmware
+older than 5.8) ask to be used a second time; if the browser rejects that
+second prompt, Ratchet shows a button to verify again. Ratchet then shows a
+one-time offline recovery key: save it, because no copy is kept.
+
+Every key added later from **Security** is likewise both a login passkey and a
+Vault key, so it must support PRF. If a passkey without PRF (for example
+Windows Hello) was enrolled from a setup, invite or recovery link, it can still
+sign in but cannot unlock the Vault. Sign in with it, open **Security**, and add
+a PRF-capable security key or passkey: Ratchet asks you to verify with the
+existing passkey first, then the new key sets up the Vault and shows the
+recovery key.
 
 There is **no open registration**. To add another user, an administrator mints a
 single-use invite link from **Account Menu → Users & Invites** or via CLI:

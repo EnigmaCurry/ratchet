@@ -158,9 +158,12 @@ with its own revocable credential.
   standalone single Go binary (`ratchet init`, `ratchet sandbox build`,
   `ratchet service systemd`) or in Docker Compose behind Traefik TCP TLS
   passthrough (as in [d.rymcg.tech](https://github.com/EnigmaCurry/d.rymcg.tech)).
-- A FIDO2 passkey (hardware security key or platform authenticator) to sign
-  in; a hardware key with `hmac-secret` (WebAuthn PRF) is required if you
-  enable encrypted Pods.
+- A FIDO2 security key or passkey that supports WebAuthn PRF (`hmac-secret`),
+  such as a YubiKey 5 or a PRF-capable platform/synced passkey. Login and Vault
+  keys are bundled: each key both signs you in and unlocks encrypted Pods. A
+  passkey without PRF enrolled from a setup or recovery link can still sign in,
+  and can then authorize adding a PRF-capable key or passkey under **Security**
+  to set up the Vault.
 - An OpenAI-compatible LLM endpoint with tool calling. It is developed
   against a local Qwen model served by `llama.cpp`, and its scheduling,
   tool schemas and context compaction are tuned for that: one GPU shared

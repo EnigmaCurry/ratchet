@@ -379,11 +379,14 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		autoLockS = model.DefaultAutoLockSeconds
 	}
 	var vaultInit bool
-	var webauthnCount int
+	var webauthnCount, wrappedCount int
 	if s.deps.Store != nil && user != "" {
 		if vcfg, creds, err := s.effectiveVaultConfig(r.Context(), user); err == nil {
 			vaultInit = vcfg != nil
 			webauthnCount = len(creds)
+			// Only keys holding a PRF-wrapped Vault slot can unlock the Vault;
+			// login-only passkeys count toward webauthn_count but not here.
+			wrappedCount = len(vaultWrappedCredentials(creds))
 		}
 	}
 	_, _, imageModel, imageGenEnabled := s.resolveUserImageSettings(r.Context(), user)
@@ -411,7 +414,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		MaxPodMemoryMB:         s.deps.Cfg.MaxPodMemoryMB,
 		DefaultAutoLockSeconds: autoLockS,
 		VaultInitialized:       vaultInit,
-		HasUnlockFactors:       vaultInit && webauthnCount > 0,
+		HasUnlockFactors:       vaultInit && wrappedCount > 0,
 		WebAuthnCount:          webauthnCount,
 		ImageGenEnabled:        imageGenEnabled,
 		ImageGenModel:          imageModel,

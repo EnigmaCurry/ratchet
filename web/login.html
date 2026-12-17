@@ -243,7 +243,7 @@
         <div class="field">
           <label for="login-username">Username (optional)</label>
           <input type="text" id="login-username" name="username" autocomplete="username webauthn" spellcheck="false" placeholder="Leave blank for discoverable passkey" />
-          <span class="hint">Required only if your hardware security key does not store a discoverable passkey.</span>
+          <span class="hint">Required only if your security key does not store a discoverable passkey.</span>
         </div>
         <button type="submit" id="signin-btn" class="btn primary">🔑 Sign in with Security Key / Passkey</button>
       </form>
@@ -263,14 +263,14 @@
         </div>
         <div class="field">
           <label for="key_name">Passkey label</label>
-          <input type="text" id="key_name" name="key_name" value="Primary Security Key" autocomplete="off" />
+          <input type="text" id="key_name" name="key_name" value="Primary Key" autocomplete="off" />
         </div>
         <button type="submit" id="register-btn" class="btn primary">🔑 Register Security Key / Passkey</button>
       </form>
       <button type="button" id="show-signin" class="link left" hidden>Already have a key? Sign in</button>
       <div id="bootstrap-help">
         <div class="divider">Invite-only access</div>
-        <p class="hint">Ratchet accounts are created by single-use invite links from an administrator, or run <code>just bootstrap</code> / <code>ratchet auth bootstrap</code> for first-run setup. Your first key becomes your login passkey and also unlocks the encrypted Vault; you will be shown a one-time offline recovery key to save.</p>
+        <p class="hint">Ratchet accounts are created by single-use invite links from an administrator, or run <code>just bootstrap</code> / <code>ratchet auth bootstrap</code> for first-run setup. Your first security key or passkey signs you in and, if it supports WebAuthn PRF, also unlocks the encrypted Vault; you will be shown a one-time offline recovery key to save.</p>
       </div>
     </section>
 
@@ -278,8 +278,8 @@
       <div id="rk-box" hidden>
         <p class="rk-title">⚠ Save your offline recovery key</p>
         <p class="rk-text">
-          Your security key now also unlocks Ratchet's encrypted Vault. Ratchet <b>never stores a copy</b> of this
-          recovery key: if you lose every enrolled hardware key, it is the <b>only</b> way to decrypt encrypted Pods.
+          Your security key or passkey now also unlocks Ratchet's encrypted Vault. Ratchet <b>never stores a copy</b> of this
+          recovery key: if you lose every enrolled security key and passkey, it is the <b>only</b> way to decrypt encrypted Pods.
           It is shown once. Store it offline (password manager or paper).
         </p>
         <div id="rk-code" class="rk-code"></div>
@@ -292,6 +292,14 @@
       <div id="vault-skip" hidden>
         <p class="rk-title">Vault not set up</p>
         <p id="vault-skip-text" class="rk-text"></p>
+      </div>
+      <div id="vault-retry" hidden>
+        <p class="rk-title">One more step to set up the Vault</p>
+        <p id="vault-retry-text" class="rk-text"></p>
+        <div class="rk-actions">
+          <button type="button" id="vault-retry-btn" class="btn primary">🔑 Verify Key / Passkey to Set Up Vault</button>
+          <button type="button" id="vault-retry-skip" class="btn">Skip for Now</button>
+        </div>
       </div>
       <button type="button" id="vault-continue" class="btn primary">Continue to Ratchet</button>
     </section>
@@ -501,14 +509,83 @@
         });
       }
 
-      function prfOutputOf(cred) {
+      // prfResultOf reports the WebAuthn PRF extension result: enabled is
+      // true/false when the client said so (create() only) or null, and output
+      // is the base64url PRF output ("" when none was returned).
+      function prfResultOf(cred) {
         try {
           var ext = cred && typeof cred.getClientExtensionResults === "function" ? cred.getClientExtensionResults() : null;
-          var first = ext && ext.prf && ext.prf.results && ext.prf.results.first;
-          return first ? bufToB64Url(first) : "";
+          var prf = ext && ext.prf;
+          var first = prf && prf.results && prf.results.first;
+          return {
+            enabled: prf && typeof prf.enabled === "boolean" ? prf.enabled : null,
+            output: first ? bufToB64Url(first) : "",
+          };
         } catch (e) {
-          return "";
+          return { enabled: null, output: "" };
         }
+      }
+      function prfOutputOf(cred) {
+        return prfResultOf(cred).output;
+      }
+
+      var NO_PRF_MESSAGE = "Your passkey is registered and you are signed in, but it does not support WebAuthn PRF, which the encrypted Vault needs. To use encrypted Pods, open Security and add a PRF-capable security key or passkey.";
+      var SETUP_LATER = " Your passkey is registered and you are signed in. You can set up the Vault later under Security.";
+
+      // vaultSkipMessage explains a failed Vault setup without repeating the
+      // "set it up later under Security" advice when the error already has it.
+      function vaultSkipMessage(err) {
+        var msg = friendlyError(err);
+        if (/under Security/i.test(msg)) return msg;
+        return msg + SETUP_LATER;
+      }
+
+      // offerVaultRetry shows a click-to-verify step when the automatic 2nd
+      // WebAuthn prompt was rejected (Safari drops the user activation after
+      // create() + fetch, or the prompt was dismissed). navigator.credentials.get()
+      // runs directly inside the button's click handler.
+      function offerVaultRetry(act) {
+        $("#signin-view").hidden = true;
+        $("#enroll-view").hidden = true;
+        $("#show-signin").hidden = true;
+        $(".subtitle").hidden = true;
+        $("#vault-view").hidden = false;
+        $("#vault-continue").hidden = true;
+        $("#vault-retry").hidden = false;
+        $("#vault-retry-text").textContent = "Your passkey is registered and you are signed in. Verify your security key or passkey once more to set up the encrypted Vault for encrypted Pods.";
+        setError("");
+        setStatus("");
+        var btn = $("#vault-retry-btn");
+        var skip = $("#vault-retry-skip");
+        var finish = function (rk, reason) {
+          $("#vault-retry").hidden = true;
+          $("#vault-continue").hidden = false;
+          showVaultView(rk, reason);
+        };
+        btn.onclick = function () {
+          btn.disabled = true;
+          skip.disabled = true;
+          setError("");
+          setStatus("Use your security key or passkey to set up the encrypted Vault…");
+          // Called synchronously inside the click handler (fresh user activation).
+          var pending = navigator.credentials.get({ publicKey: decodeRequestOptions(act.public_key) });
+          completeVaultActivation(act, pending).then(function (rk) {
+            setStatus("");
+            finish(rk, rk ? "" : "The Vault could not be set up." + SETUP_LATER);
+          }, function (err) {
+            setStatus("");
+            btn.disabled = false;
+            skip.disabled = false;
+            if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) {
+              setError(friendlyError(err));
+              return;
+            }
+            finish("", vaultSkipMessage(err));
+          });
+        };
+        skip.onclick = function () {
+          finish("", "You skipped Vault setup." + SETUP_LATER);
+        };
       }
 
       // --- After first enrollment: recovery key / vault outcome --------------
@@ -546,9 +623,8 @@
         });
       }
 
-      async function activateVault(act) {
-        setStatus("Touch your security key once more to set up the encrypted Vault…");
-        var cred = await navigator.credentials.get({ publicKey: decodeRequestOptions(act.public_key) });
+      async function completeVaultActivation(act, pendingCred) {
+        var cred = await pendingCred;
         if (!cred) throw new Error("Vault setup was cancelled.");
         var res = await postJSON("/api/auth/vault/activate", {
           challenge_id: act.challenge_id,
@@ -560,6 +636,11 @@
           prf_output: prfOutputOf(cred),
         });
         return res && res.recovery_key ? res.recovery_key : "";
+      }
+
+      async function activateVault(act) {
+        setStatus("Use your security key or passkey once more to set up the encrypted Vault…");
+        return completeVaultActivation(act, navigator.credentials.get({ publicKey: decodeRequestOptions(act.public_key) }));
       }
 
       function webAuthnUnavailable() {
@@ -590,17 +671,18 @@
         }
         var token = ($("#token").value || "").trim();
         var user = ($("#user").value || "").trim();
-        var keyName = ($("#key_name").value || "").trim() || "Primary Security Key";
+        var keyName = ($("#key_name").value || "").trim() || "Primary Key";
         if (!token) { setError("A single-use invite or bootstrap token is required to register a passkey."); return; }
         setBusy(true);
         setError("");
         try {
           setStatus("Requesting passkey registration…");
           var begin = await postJSON("/api/auth/bootstrap/begin", { token: token, user: user, username: user, key_name: keyName });
-          setStatus("Touch your security key to register it…");
+          setStatus("Use your security key or passkey to register it…");
           var cred = await navigator.credentials.create({ publicKey: decodeCreationOptions(begin.public_key) });
           if (!cred) throw new Error("Passkey registration was cancelled.");
           var transports = (typeof cred.response.getTransports === "function" ? (cred.response.getTransports() || []) : []);
+          var prfCreate = prfResultOf(cred);
           var fin = await postJSON("/api/auth/bootstrap/finish", {
             token: token,
             challenge_id: begin.challenge_id,
@@ -609,7 +691,7 @@
             client_data_json: bufToB64Url(cred.response.clientDataJSON),
             attestation_object: bufToB64Url(cred.response.attestationObject),
             transports: transports,
-            prf_output: prfOutputOf(cred),
+            prf_output: prfCreate.output,
           });
           if (fin && fin.ok) {
             if (fin.recovery_key) {
@@ -618,11 +700,20 @@
             }
             if (fin.vault_activation) {
               // Signed in already; a failure here only skips Vault setup.
+              if (prfCreate.enabled === false) {
+                // The authenticator said it has no PRF: a 2nd prompt is doomed.
+                showVaultView("", NO_PRF_MESSAGE);
+                return;
+              }
               try {
                 var rk = await activateVault(fin.vault_activation);
-                showVaultView(rk, rk ? "" : "The Vault could not be set up.");
+                showVaultView(rk, rk ? "" : "The Vault could not be set up." + SETUP_LATER);
               } catch (verr) {
-                showVaultView("", friendlyError(verr) + " Your passkey is registered and you are signed in. Set up the Vault later under Security.");
+                if (verr && verr.name === "NotAllowedError") {
+                  offerVaultRetry(fin.vault_activation);
+                } else {
+                  showVaultView("", vaultSkipMessage(verr));
+                }
               }
               return;
             }
@@ -652,7 +743,7 @@
         try {
           setStatus("Requesting sign-in…");
           var begin = await postJSON("/api/auth/login/begin", username ? { username: username } : {});
-          setStatus("Touch your security key to sign in…");
+          setStatus("Use your security key or passkey to sign in…");
           var cred = await navigator.credentials.get({ publicKey: decodeRequestOptions(begin.public_key) });
           if (!cred) throw new Error("Sign-in was cancelled.");
           var fin = await postJSON("/api/auth/login/finish", {

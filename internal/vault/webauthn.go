@@ -235,7 +235,7 @@ func buildAssertionOptions(rpID, prfSaltB64, userVerification string, creds []mo
 			"id":   c.CredentialIDB64,
 		}
 		if len(c.Transports) > 0 {
-			entry["transports"] = c.Transports
+			entry["transports"] = assertionTransports(c.Transports)
 		}
 		allow = append(allow, entry)
 	}
@@ -257,6 +257,28 @@ func buildAssertionOptions(rpID, prfSaltB64, userVerification string, creds []mo
 		}
 	}
 	return chalB64, opts, nil
+}
+
+// assertionTransports returns the transport hints to send in allowCredentials.
+// A platform passkey whose registering browser only reported ["internal"] is
+// also reachable from another device over cross-device "hybrid" (phone QR), so
+// "hybrid" is appended to such lists. The input slice is never mutated.
+func assertionTransports(transports []string) []string {
+	hasInternal, hasHybrid := false, false
+	for _, t := range transports {
+		switch t {
+		case "internal":
+			hasInternal = true
+		case "hybrid":
+			hasHybrid = true
+		}
+	}
+	if !hasInternal || hasHybrid {
+		return transports
+	}
+	out := make([]string, 0, len(transports)+1)
+	out = append(out, transports...)
+	return append(out, "hybrid")
 }
 
 // VerifyRegistration validates a WebAuthn registration ceremony and extracts the

@@ -859,10 +859,10 @@ func TestEnableVaultOnLoginOnlyKeyCreatesVault(t *testing.T) {
 	// A login-only key (as enrolled before this release): skip the activation.
 	_, cookie := bootstrapEnroll(t, st, srv, key, "")
 
-	// Adding another key is refused until the Vault is enabled on this one.
+	// Adding another key needs a step-up with the existing login passkey.
 	rr := doFidoJSON(t, srv, http.MethodPost, "/api/security/webauthn/register/begin", map[string]any{}, map[string]string{"Origin": fidoOrigin}, []*http.Cookie{cookie})
-	if rr.Code != http.StatusConflict {
-		t.Fatalf("register/begin with login-only keys code=%d, want 409 body=%s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("register/begin with login-only keys and no step-up code=%d, want 403 body=%s", rr.Code, rr.Body.String())
 	}
 
 	code, out := enableVault(t, st, srv, cookie, key, prf, "", 1)
