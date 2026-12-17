@@ -778,6 +778,32 @@ type PodVMStatus struct {
 	IdleSince        *time.Time    `json:"idle_since,omitempty"`
 }
 
+// PodVolumeUsage reports how much disk a Pod's persistent /workspace volume
+// consumes on the container host. It is measured on the raw volume, so for an
+// encrypted Pod it is the size of the gocryptfs ciphertext (which needs no
+// key and works while the Pod is locked or its container is stopped).
+type PodVolumeUsage struct {
+	PodID      string `json:"pod_id"`
+	VolumeName string `json:"volume_name"`
+	// Exists is false when the volume has never been created (the Pod has not
+	// booted yet); UsedBytes is then 0 and means "no volume", not "empty".
+	Exists bool `json:"exists"`
+	// UsedBytes is the disk space allocated to the volume's files (du).
+	UsedBytes int64 `json:"used_bytes"`
+	// Partial is set when some paths could not be read, so UsedBytes is a
+	// lower bound.
+	Partial bool `json:"partial,omitempty"`
+	// Encrypted is set when the measured volume holds gocryptfs ciphertext.
+	Encrypted  bool      `json:"encrypted,omitempty"`
+	MeasuredAt time.Time `json:"measured_at"`
+	// Cached is set when the result was served from the short server-side
+	// cache rather than measured for this request.
+	Cached bool `json:"cached,omitempty"`
+	// Stale is set when a new measurement was wanted but could not start (the
+	// host was busy measuring other volumes), so an older result is served.
+	Stale bool `json:"stale,omitempty"`
+}
+
 // WebAuthnCredential stores an enrolled FIDO2 / WebAuthn PRF security key for a user.
 // WrappedKey holds the user's Vault P-256 private key encrypted with AES-256-GCM
 // under the 32-byte hardware-derived WebAuthn PRF (`hmac-secret`) output.

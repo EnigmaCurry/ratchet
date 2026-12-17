@@ -541,6 +541,11 @@ type fakeSandbox struct {
 	appliedPods []model.Pod
 	renames     []renameReq
 
+	volumeUsage   model.PodVolumeUsage
+	volumeErr     error
+	volumeRefresh []bool
+	volumeUsers   []string
+
 	binaries         *model.PodBinariesResponse
 	binariesErr      error
 	lastBinariesWake bool
@@ -591,6 +596,20 @@ func newFakeSandbox() *fakeSandbox {
 }
 
 func (f *fakeSandbox) EnsurePodResources(context.Context, model.Pod) error { return nil }
+
+func (f *fakeSandbox) PodVolumeUsage(_ context.Context, pod model.Pod, user string, refresh bool) (model.PodVolumeUsage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.volumeRefresh = append(f.volumeRefresh, refresh)
+	f.volumeUsers = append(f.volumeUsers, user)
+	if f.volumeErr != nil {
+		return model.PodVolumeUsage{}, f.volumeErr
+	}
+	u := f.volumeUsage
+	u.Encrypted = pod.Encrypted
+	return u, nil
+}
+
 func (f *fakeSandbox) RunBash(_ context.Context, req model.BashRequest) (model.BashResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

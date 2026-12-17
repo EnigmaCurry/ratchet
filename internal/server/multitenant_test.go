@@ -374,6 +374,7 @@ func TestMultiTenantIsolationAndAdminGuards(t *testing.T) {
 		{http.MethodDelete, "/api/pods/" + adminPod.ID},
 		{http.MethodGet, "/api/pods/" + adminPod.ID + "/bots"},
 		{http.MethodGet, "/api/pods/" + adminPod.ID + "/webhooks"},
+		{http.MethodGet, "/api/pods/" + adminPod.ID + "/volume"},
 		{http.MethodGet, "/api/bots/" + adminBot.ID},
 		{http.MethodGet, "/api/bots/" + adminBot.ID + "/messages"},
 		{http.MethodGet, "/api/bots/" + adminBot.ID + "/schedules"},

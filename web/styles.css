@@ -3809,6 +3809,9 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .modal.pod-top-modal { max-width: min(1440px, calc(100vw - 40px)); }
 .modal.pod-modal { max-width: min(1100px, calc(100vw - 40px)); }
 .vm-pane-summary { margin-bottom: 4px; }
+.pod-volume-usage { margin: -2px 0 12px; }
+.pod-volume-usage-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 22px; }
+.pod-volume-usage-row .icon-btn { padding: 0 6px; }
 
 .pod-top-gauges { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 12px; }
 .top-stat { display: flex; flex-direction: column; gap: 3px; background: var(--bg-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }

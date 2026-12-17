@@ -12862,6 +12862,8 @@ function refreshOpenPodBotsPane() {
 async function loadPodVMPane(podId, root) {
   const pane = root.querySelector('[data-pane="vm"]');
   if (!pane) return;
+  // Measured apart (and in parallel) so a slow du never delays the tab.
+  void loadPodVolumeUsage(podId);
   try {
     const vm = await api(`/api/pods/${podId}/top`);
     const rows = podTopFilteredSorted(vm, { sort: "cpu", showInit: false, filter: "" });
@@ -12878,7 +12880,7 @@ async function loadPodVMPane(podId, root) {
         : `<button type="button" class="btn danger" data-action="lock-pod" data-pod-id="${escAttr(podId)}" title="Wipe volume key from RAM and tear down container immediately">${POD_LOCKED_EMOJI} Lock Pod</button>`
       : "";
     pane.innerHTML = `
-      <div class="vm-pane-summary">${renderPodTopGauges(vm)}</div>
+      <div class="vm-pane-summary">${renderPodTopGauges(vm)}${renderPodVolumeUsageStat(podId)}</div>
       ${vm.state !== "reaped" && !isLocked && hiddenSys > 0 ? `<div class="muted small" style="margin-top:8px">${hiddenSys} system proc${hiddenSys === 1 ? "" : "s"} hidden (open Live Top to inspect init/idle)</div>` : ""}
       <div class="pod-top-table-wrap" style="margin-top:8px">
         <table class="pod-top-table">${podTopTableHead(true)}<tbody>${tableBody}</tbody></table>
@@ -12895,8 +12897,106 @@ async function loadPodVMPane(podId, root) {
         ${!isLocked ? `<button type="button" class="btn danger" data-action="reset-vm" data-pod-id="${escAttr(podId)}" title="Stop and remove the ephemeral Pod container (preserves /workspace volume)">Reset Container</button>` : ""}
       </div>`;
   } catch (e) {
-    pane.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
+    // The volume is measured without the container, so keep showing it.
+    pane.innerHTML = `<div class="muted small">${esc(e.message)}</div><div class="vm-pane-summary" style="margin-top:8px">${renderPodVolumeUsageStat(podId)}</div>`;
   }
+}
+
+// Disk used by the Pod's persistent /workspace volume, measured server-side
+// (du in a throwaway read-only helper, cached briefly) and fetched apart from
+// the rest of the Container tab so a slow measurement never holds it up.
+// podId -> { data?, error?: true, failed?: true, busy?: true }: a failed
+// refresh keeps the last good data and marks it.
+const podVolumeUsageCache = new Map();
+const podVolumeUsageInflight = new Map(); // podId -> Promise
+
+function fmtMeasuredAgo(iso) {
+  const ts = Date.parse(iso || "");
+  if (!Number.isFinite(ts)) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 60) return "just now";
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
+  return `${Math.floor(sec / 86400)}d ago`;
+}
+
+function podVolumeUsageValueHTML(podId) {
+  const entry = podVolumeUsageCache.get(podId);
+  const loading = podVolumeUsageInflight.has(podId);
+  if (!entry) {
+    return loading ? '<span class="muted small"><span class="spinner"></span> Measuring…</span>' : '<span class="muted small">—</span>';
+  }
+  if (!entry.data) {
+    return entry.busy
+      ? '<span class="muted small" title="The container host is busy measuring other volumes; try again shortly">Busy — try again</span>'
+      : '<span class="muted small" title="The container host could not measure the volume right now">Unavailable</span>';
+  }
+  const u = entry.data;
+  if (!u.exists) {
+    return '<span class="muted small" title="The volume is created when the Pod first boots">No volume yet</span>';
+  }
+  const used = fmtBytes(Number(u.used_bytes) || 0);
+  const notes = [];
+  if (u.encrypted) notes.push("encrypted");
+  const ago = fmtMeasuredAgo(u.measured_at);
+  if (ago) notes.push(`measured ${ago}`);
+  if (entry.failed) notes.push(entry.busy ? "host busy, not re-measured" : "re-measure failed");
+  else if (u.stale) notes.push("not re-measured just now");
+  const tip = [
+    u.partial ? "Some paths could not be read; the real size is at least this." : "",
+    u.encrypted ? "Measured on the encrypted volume (ciphertext), which needs no key." : "",
+    u.volume_name ? `Volume ${u.volume_name}` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return `<span class="mono" title="${escAttr(tip)}">${u.partial ? "≥ " : ""}${esc(used)}</span>${
+    notes.length ? ` <span class="muted small">· ${esc(notes.join(" · "))}</span>` : ""
+  }`;
+}
+
+function renderPodVolumeUsageStat(podId) {
+  const loading = podVolumeUsageInflight.has(podId);
+  return `
+    <div class="top-stat pod-volume-usage" data-pod-volume-usage="${escAttr(podId)}">
+      <span class="top-stat-label">/workspace volume on disk</span>
+      <span class="pod-volume-usage-row">
+        <span class="pod-volume-usage-value">${podVolumeUsageValueHTML(podId)}</span>
+        <button type="button" class="icon-btn" data-action="refresh-pod-volume-usage" data-pod-id="${escAttr(podId)}" title="Measure again" aria-label="Measure volume size again"${loading ? " disabled" : ""}>↻</button>
+      </span>
+    </div>`;
+}
+
+function paintPodVolumeUsage(podId) {
+  const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(podId) : podId;
+  for (const el of document.querySelectorAll(`[data-pod-volume-usage="${escId}"]`)) {
+    const val = el.querySelector(".pod-volume-usage-value");
+    if (val) val.innerHTML = podVolumeUsageValueHTML(podId);
+    const btn = el.querySelector('[data-action="refresh-pod-volume-usage"]');
+    if (btn) btn.disabled = podVolumeUsageInflight.has(podId);
+  }
+}
+
+async function loadPodVolumeUsage(podId, { refresh = false } = {}) {
+  if (!podId) return;
+  let p = podVolumeUsageInflight.get(podId);
+  if (!p) {
+    p = (async () => {
+      try {
+        const data = await api(`/api/pods/${encodeURIComponent(podId)}/volume${refresh ? "?refresh=1" : ""}`);
+        podVolumeUsageCache.set(podId, { data });
+      } catch (e) {
+        const busy = /busy/i.test(String((e && e.message) || ""));
+        const prev = podVolumeUsageCache.get(podId);
+        podVolumeUsageCache.set(podId, prev && prev.data ? { data: prev.data, failed: true, busy } : { error: true, busy });
+      } finally {
+        podVolumeUsageInflight.delete(podId);
+        paintPodVolumeUsage(podId);
+      }
+    })();
+    podVolumeUsageInflight.set(podId, p);
+    paintPodVolumeUsage(podId);
+  }
+  return p;
 }
 
 // ---------------------------------------------------------------------------
@@ -31759,6 +31859,9 @@ document.addEventListener("click", (e) => {
       break;
     case "open-pod-top":
       openPodTopModal(el.dataset.podId);
+      break;
+    case "refresh-pod-volume-usage":
+      void loadPodVolumeUsage(el.dataset.podId, { refresh: true });
       break;
     case "pod-top-pause":
       podTop.paused = !podTop.paused;

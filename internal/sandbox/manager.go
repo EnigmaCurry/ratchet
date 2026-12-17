@@ -92,6 +92,13 @@ type SandboxManager struct {
 	userQuotaLookup func(ctx context.Context, userID string) (UserQuota, error)
 	runningMu       sync.Mutex
 	runningPods     map[string]runningPodUsage
+
+	// Volume usage measurement state (volume_usage.go), guarded by volUsageMu.
+	volUsageMu       sync.Mutex
+	volUsage         map[string]*volumeUsageState
+	volUsageGlobal   chan struct{}
+	volUsageUser     map[string]*volumeUsageUserSlot
+	volUsageUserLast map[string]time.Time
 }
 
 // RuntimeInfo returns cached container engine metadata probed from GET /info,
@@ -3498,7 +3505,11 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	m.removePodFirewallLocked(ctx, ps, pod)
 	_ = m.docker.RemoveNetwork(ctx, PodNetworkName(pod))
 	if removeVolume {
+		// Exclude volume-usage measurements (cancelling one in flight) so a
+		// helper's bind cannot re-create the volume after it is removed.
+		release := m.lockVolumeUsageForRemoval(ctx, pod)
 		_ = m.docker.RemoveVolume(ctx, PodVolumeName(pod))
+		release()
 	}
 	// Serialize with any in-flight BuildPodImage (respecting ps.mu -> ps.buildMu
 	// lock order) so a concurrent build cannot finish after RemoveImage and

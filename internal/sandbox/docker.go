@@ -92,6 +92,9 @@ type ContainerCreateConfig struct {
 	Hostname   string
 	Env        []string
 	WorkingDir string
+	// Entrypoint, when non-empty, replaces the image's ENTRYPOINT (and with it
+	// the image's default CMD); Cmd then supplies its arguments.
+	Entrypoint []string
 	Cmd        []string
 	User       string
 	HostConfig HostConfig
@@ -117,6 +120,11 @@ type HostConfig struct {
 	Memory         int64 // bytes; 0 = unlimited
 	MemorySwap     int64 // bytes; 0 = Docker default
 	NanoCPUs       int64 // 1e-9 CPU units; 0 = unlimited
+	AutoRemove     bool  // remove the container when its main process exits
+	// Tmpfs mounts tmpfs at each path with the given mount options.
+	Tmpfs map[string]string
+	// ShmSize is the size of /dev/shm in bytes; 0 = engine default.
+	ShmSize int64
 }
 
 // ContainerResourcesUpdate carries live cgroup resource updates for POST /containers/{id}/update.
@@ -412,6 +420,27 @@ func (c *DockerClient) CreateVolume(ctx context.Context, name string) error {
 	return nil
 }
 
+// VolumeInspect mirrors the subset of Docker's volume inspect payload we use.
+type VolumeInspect struct {
+	Name       string `json:"Name"`
+	Driver     string `json:"Driver"`
+	Mountpoint string `json:"Mountpoint"`
+}
+
+// InspectVolume inspects a named volume, or returns ErrNotFound. It never
+// creates the volume.
+func (c *DockerClient) InspectVolume(ctx context.Context, name string) (*VolumeInspect, error) {
+	var out VolumeInspect
+	_, err := c.doJSON(ctx, http.MethodGet, "/volumes/"+url.PathEscape(name), nil, nil, &out)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
 // NetworkInspect mirrors the subset of Docker's network inspect payload we use.
 type NetworkInspect struct {
 	ID       string            `json:"Id"`
@@ -623,6 +652,15 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 	if cfg.HostConfig.ReadonlyRootfs {
 		hc["ReadonlyRootfs"] = true
 	}
+	if cfg.HostConfig.AutoRemove {
+		hc["AutoRemove"] = true
+	}
+	if len(cfg.HostConfig.Tmpfs) > 0 {
+		hc["Tmpfs"] = cfg.HostConfig.Tmpfs
+	}
+	if cfg.HostConfig.ShmSize > 0 {
+		hc["ShmSize"] = cfg.HostConfig.ShmSize
+	}
 	if len(cfg.HostConfig.Devices) > 0 {
 		hc["Devices"] = cfg.HostConfig.Devices
 	}
@@ -647,6 +685,9 @@ func (c *DockerClient) CreateContainer(ctx context.Context, name string, cfg Con
 	}
 	if cfg.Hostname != "" {
 		body["Hostname"] = cfg.Hostname
+	}
+	if len(cfg.Entrypoint) > 0 {
+		body["Entrypoint"] = cfg.Entrypoint
 	}
 	if cfg.User != "" {
 		body["User"] = cfg.User

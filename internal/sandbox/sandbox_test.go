@@ -55,6 +55,10 @@ type fakeContainer struct {
 	gocryptfsMounted bool
 	gocryptfsStdin   string
 	tmuxActive       bool
+	autoRemove       bool
+	entrypoint       []string
+	tmpfs            map[string]string
+	shmSize          int64
 	nftScripts       []string
 	procs            []*fakeProc
 }
@@ -129,6 +133,20 @@ type fakeDocker struct {
 
 	nftMissing bool
 	nftFailErr string
+
+	// du (volume usage helper) behaviour and observations.
+	duHandler    func(c *fakeContainer, cmd []string) (stdout, stderr string, exitCode int)
+	duRuns       []*fakeContainer // helper container seen by each du exec
+	volumeGetErr int              // when non-zero, GET /volumes/{name} answers this status
+	// inspectDelay delays GET /volumes/{name}; inspectCur/inspectMax track
+	// concurrent inspects per volume (one flight per Pod means at most 1).
+	inspectDelay time.Duration
+	inspectCur   map[string]int
+	inspectMax   int
+	inspectCalls int
+	// createHook, when set, runs at the start of every container create
+	// (outside f.mu); a non-zero return fails the create with that status.
+	createHook func(name string) int
 }
 
 func newFakeDocker() *fakeDocker {
@@ -217,6 +235,39 @@ func (f *fakeDocker) handleVolumes(w http.ResponseWriter, r *http.Request, segs 
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 		_, _ = fmt.Fprintf(w, `{"Name":%q,"Driver":"local"}`, body.Name)
+		return
+	}
+	if len(segs) == 2 && r.Method == http.MethodGet {
+		f.mu.Lock()
+		if f.inspectCur == nil {
+			f.inspectCur = map[string]int{}
+		}
+		f.inspectCur[segs[1]]++
+		f.inspectCalls++
+		if f.inspectCur[segs[1]] > f.inspectMax {
+			f.inspectMax = f.inspectCur[segs[1]]
+		}
+		delay := f.inspectDelay
+		f.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		f.mu.Lock()
+		f.inspectCur[segs[1]]--
+		exists, status := f.volumes[segs[1]], f.volumeGetErr
+		f.mu.Unlock()
+		if status != 0 {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"message":"volume inspect failed"}`)
+			return
+		}
+		if !exists {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"no such volume"}`)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `{"Name":%q,"Driver":"local","Mountpoint":"/var/lib/docker/volumes/%s/_data"}`, segs[1], segs[1])
 		return
 	}
 	if len(segs) == 2 && r.Method == http.MethodDelete {
@@ -458,23 +509,38 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		Env        []string `json:"Env"`
 		WorkingDir string   `json:"WorkingDir"`
 		Cmd        []string `json:"Cmd"`
+		Entrypoint []string `json:"Entrypoint"`
 		User       string   `json:"User"`
 		HostConfig struct {
-			Init           bool            `json:"Init"`
-			NetworkMode    string          `json:"NetworkMode"`
-			Binds          []string        `json:"Binds"`
-			CapAdd         []string        `json:"CapAdd"`
-			CapDrop        []string        `json:"CapDrop"`
-			ReadonlyRootfs bool            `json:"ReadonlyRootfs"`
-			Devices        []DeviceMapping `json:"Devices"`
-			SecurityOpt    []string        `json:"SecurityOpt"`
-			Memory         int64           `json:"Memory"`
-			MemorySwap     int64           `json:"MemorySwap"`
-			NanoCPUs       int64           `json:"NanoCpus"`
+			Tmpfs          map[string]string `json:"Tmpfs"`
+			ShmSize        int64             `json:"ShmSize"`
+			Init           bool              `json:"Init"`
+			NetworkMode    string            `json:"NetworkMode"`
+			Binds          []string          `json:"Binds"`
+			CapAdd         []string          `json:"CapAdd"`
+			CapDrop        []string          `json:"CapDrop"`
+			ReadonlyRootfs bool              `json:"ReadonlyRootfs"`
+			Devices        []DeviceMapping   `json:"Devices"`
+			SecurityOpt    []string          `json:"SecurityOpt"`
+			Memory         int64             `json:"Memory"`
+			MemorySwap     int64             `json:"MemorySwap"`
+			NanoCPUs       int64             `json:"NanoCpus"`
+			AutoRemove     bool              `json:"AutoRemove"`
 		} `json:"HostConfig"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	name := r.URL.Query().Get("name")
+
+	f.mu.Lock()
+	hook := f.createHook
+	f.mu.Unlock()
+	if hook != nil {
+		if status := hook(name); status != 0 {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"message":"create refused by test hook"}`)
+			return
+		}
+	}
 
 	if strings.HasPrefix(body.HostConfig.NetworkMode, "container:") && body.Hostname != "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -516,6 +582,16 @@ func (f *fakeDocker) handleContainerCreate(w http.ResponseWriter, r *http.Reques
 		memory:         body.HostConfig.Memory,
 		memorySwap:     body.HostConfig.MemorySwap,
 		nanoCPUs:       body.HostConfig.NanoCPUs,
+		autoRemove:     body.HostConfig.AutoRemove,
+		entrypoint:     body.Entrypoint,
+		tmpfs:          body.HostConfig.Tmpfs,
+		shmSize:        body.HostConfig.ShmSize,
+	}
+	// Like Docker and Podman, binding a missing named volume creates it.
+	for _, b := range body.HostConfig.Binds {
+		if src, _, ok := strings.Cut(b, ":"); ok && src != "" && !strings.HasPrefix(src, "/") {
+			f.volumes[src] = true
+		}
 	}
 	f.containers[name] = c
 	f.byID[id] = c
@@ -889,6 +965,15 @@ func (f *fakeDocker) run(cmd []string, env []string, stdin []byte, c *fakeContai
 		return "", "", 0
 	case "find":
 		return f.runFind(cmd)
+	case "du":
+		f.mu.Lock()
+		f.duRuns = append(f.duRuns, c)
+		h := f.duHandler
+		f.mu.Unlock()
+		if h != nil {
+			return h(c, cmd)
+		}
+		return "4\t" + cmd[len(cmd)-1] + "\n", "", 0
 	case "python3":
 		// ListWorkspaceDir's listing script; the fake reports an empty directory.
 		return "[]", "", 0

@@ -266,6 +266,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}/container", s.withPodAccess(model.PodRoleViewer, s.handleGetPodVM))
 	authed.HandleFunc("POST /api/pods/{podID}/container/reset", s.withPodAccess(model.PodRoleEditor, s.handleResetPodVM))
 	authed.HandleFunc("GET /api/pods/{podID}/top", s.withPodAccess(model.PodRoleViewer, s.handleGetPodTop))
+	authed.HandleFunc("GET /api/pods/{podID}/volume", s.withPodAccess(model.PodRoleViewer, s.handleGetPodVolumeUsage))
 	authed.HandleFunc("GET /api/pods/{podID}/binaries", s.withPodAccess(model.PodRoleViewer, s.handleListPodBinaries))
 	authed.HandleFunc("GET /api/pods/{podID}/builtin-system-prompt", s.withPodAccess(model.PodRoleViewer, s.handleGetBuiltinSystemPrompt))
 	authed.HandleFunc("POST /api/pods/{podID}/processes/{pid}/kill", s.withPodAccess(model.PodRoleEditor, s.handleKillPodPID))
@@ -1675,6 +1676,48 @@ func (s *Server) handleGetPodTop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+// volumeUsageSandbox is the slice of SandboxManager the volume usage endpoint
+// needs. *sandbox.SandboxManager implements it; s.deps.Sandbox is
+// type-asserted to it (same pattern as previewSandbox).
+type volumeUsageSandbox interface {
+	PodVolumeUsage(ctx context.Context, pod model.Pod, user string, refresh bool) (model.PodVolumeUsage, error)
+}
+
+// handleGetPodVolumeUsage reports the disk used by the Pod's persistent
+// /workspace volume. It never boots, touches or unlocks the Pod: a locked
+// encrypted Pod is measured on its ciphertext. ?refresh=1 asks for a new
+// measurement instead of the short server-side cache.
+func (s *Server) handleGetPodVolumeUsage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	pod, err := s.deps.Store.GetPod(r.Context(), r.PathValue("podID"))
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	sb, ok := s.deps.Sandbox.(volumeUsageSandbox)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "volume usage unavailable")
+		return
+	}
+	q := r.URL.Query().Get("refresh")
+	refresh := q == "1" || strings.EqualFold(q, "true")
+	usage, err := sb.PodVolumeUsage(r.Context(), pod, s.deps.UserFromContext(r.Context()), refresh)
+	if err != nil {
+		if errors.Is(err, sandbox.ErrVolumeUsageBusy) {
+			w.Header().Set("Retry-After", "10")
+			writeError(w, http.StatusServiceUnavailable, "volume usage busy")
+			return
+		}
+		if r.Context().Err() == nil {
+			log.Printf("ratchet [WARN] pod %s volume usage: %v", pod.ID, err)
+		}
+		writeError(w, http.StatusServiceUnavailable, "volume usage unavailable")
+		return
+	}
+	usage.PodID = pod.ID
+	writeJSON(w, http.StatusOK, usage)
 }
 
 func (s *Server) handleListPodBinaries(w http.ResponseWriter, r *http.Request) {
