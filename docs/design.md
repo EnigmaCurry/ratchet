@@ -709,14 +709,15 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
 - **Persisted closed-tasks toggle:** a `N closed tasks` disclosure (state kept in
   `localStorage` under `ratchet.closedTasks.<botID>`) expands the closed-task
   rows.
-- **Task thread header & `task_event` cards:** the header shows a
-  `parent › task title` breadcrumb, an Open/Closed pill, description, and a
-  Close/Reopen button. Structured `task_event` cards render on both the parent
+- **Task title bar & `task_event` cards:** the task's chat tile title bar
+  shows a `parent › task title` breadcrumb (the parent opens on click), a
+  Closed pill once closed, and the description as its tooltip; Close/Reopen is
+  in the task's ⋯ menu. Structured `task_event` cards render on both the parent
   and task threads (Started / Completed / Closed / Reopened / Renamed), with a
   non-clickable `(deleted)` card when the task no longer exists and a bottom
   **completion card** on a closed task's own thread (summary + facts + Reopen).
-- **Close Task modal:** both the task header Close button and the sidebar task
-  ellipsis menu Close open a **Close Task** modal with a `Notify parent bot`
+- **Close Task modal:** Close in the task's ⋯ menu (on its tile title bar or
+  its sidebar row) opens a **Close Task** modal with a `Notify parent bot`
   checkbox (unchecked by default, so ongoing tasks close quietly with one
   click). When checked, optional *Note / summary* and *Deliverable / output*
   fields appear (the output placeholder notes the latest reply is auto-captured
@@ -732,6 +733,24 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
 ## 9. Web UI (Grouped by Pod) & `drtctl` Workflow
 
 ### Web Interface Layout
+- **Header and chat tile title bars:** the page header describes no bot. On
+  desktop it holds the sidebar toggle (the Avatar TV, which follows the focused
+  chat), the Files / Terminal / Preview pill while the right pane is hidden, the
+  errors and schedules badges, and the user menu. Every chat tile has its own
+  title bar, **always shown, even for a single tile**: status dot, bot name and
+  Pod (or `parent › task`), the state pill, a `■` Stop button (screen-reader
+  label "Stop <bot>") while that bot works, its ⋯ bot or task menu, and `×` when
+  another tile remains. Stop and ⋯ carry their own tile's bot id, so they never
+  act on whichever tile has focus. On narrow windows and phones only one tile
+  shows: its title bar is hidden and the header carries that focused tile's
+  name, state, `■ Stop` and ⋯ next to the Chat / Files / Terminal / Preview
+  switcher. When the header is too crowded (measured, not by breakpoint) the Pod
+  or parent name gives way first and the chat name shrinks to a readable floor
+  (about 12 characters), then text labels drop to icons and counts (the state
+  dot keeps its name as a tooltip and label), then the errors and schedules
+  badges fold into a dot on the user button, whose menu has Logs and Active
+  Schedules, and only then may the chat name shrink further, so every control
+  stays on screen.
 - **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal with one **Security Keys** list: in `fido` mode every key both signs in and unlocks the Vault. Every key added there needs WebAuthn PRF and becomes both a login passkey and a Vault key (enrollment requires `userVerification: "required"` in `fido` mode). Adding a key requires step-up verification: with a Vault, an existing Vault key or the offline recovery key (the grant must carry the unwrapped Vault key); with no Vault yet but existing login-only passkeys, a UV assertion with one of them (`POST /api/security/webauthn/authenticate/begin` with `{"purpose":"step_up"}`, no PRF), after which the new PRF key initializes the Vault. The last key cannot be removed. A key that is still login-only (a non-PRF passkey, enrolled before the Vault existed, or re-enrolled with a CLI token after losing every key) shows an **Enable Vault** button that adds its Vault slot with one touch if it supports PRF. The modal also has **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions) and offline 256-bit recovery key rotation. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
 - **Left Sidebar — Grouped by Pod:**
   ```text
@@ -768,7 +787,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   - **Full GFM Markdown, Mermaid & Vector/Image Rendering:** Bundled offline `marked` + `mermaid` rendering GFM tables, task lists, GitHub callout alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`), syntax-labeled code blocks with one-click copy, interactive ` ```mermaid ` and sanitized ` ```svg ` visual cards (diagram/source toggle, zoom lightbox, SVG download), and Pod `/workspace/...` images with zoom and one-click annotation.
   - **HTML5 Canvas Drawing & Annotation Studio (`✏️ Draw`):** Built-in browser canvas for freehand pen, highlighter, arrows, lines, shapes, text labels, and screenshot/diagram annotation, plus clipboard paste and drag-and-drop image attachments.
   - **Near-Realtime Voice Prompt Dictation (`🎙` / `Alt+M`):** Web Audio 16 kHz PCM capture + live waveform bar streams rolling WAV windows to `POST /api/transcribe` (`CohereLabs/cohere-transcribe-2.0`, `transcript_mode="clean"`), showing words live at the composer cursor (or inside Interview `Other…` / `Notes` inputs) as you speak, with an optional hands-free `⚡ Auto-send` toggle.
-  - **Interactive Multiple-Choice & Interview Wizard:** Inline single-question radio/checkbox cards and multi-step `Question X of N` interview steppers (with `Recommended` badges, custom `Other…` inputs, notes, and a `🎯 Interview me` / `/interview` composer trigger), plus live SSE token streaming, expandable compaction checkpoint dividers, and a `■ Stop` button.
+  - **Interactive Multiple-Choice & Interview Wizard:** Inline single-question radio/checkbox cards and multi-step `Question X of N` interview steppers (with `Recommended` badges, custom `Other…` inputs, notes, and a `🎯 Interview me` / `/interview` composer trigger), plus live SSE token streaming, expandable compaction checkpoint dividers, and a `■` Stop button in each chat tile's title bar.
 
 ### Benchmark Test Case: `d-rymcg-infra` Pod Running `drtctl`
 1. **Create Pod `d-rymcg-infra`:** Provision DigitalOcean credentials and SSH keys inside `ratchet-ws-d-rymcg-infra` (`/workspace/home/.ssh`, `/workspace/home/.config/doctl`)—completely isolated from your other app-development Pods.

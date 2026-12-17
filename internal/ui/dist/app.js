@@ -162,7 +162,7 @@ function syncResponsiveWorkspaceMode() {
   applyWorkspaceLayout();
   syncWorkspacePane();
   syncResponsiveChatTiling();
-  if (selectedBot()) updateThreadHead(selectedBot());
+  updateThreadHead(selectedBot()); // also re-shows or hides title bars when no bot is selected
   requestAnimationFrame(fitActiveTerminal);
 }
 
@@ -2976,62 +2976,26 @@ function renderHeader() {
   const vaultReady = Boolean(me && me.has_unlock_factors);
   const fidoMode = state.authMode === "fido";
   const open = Boolean(state.userMenuOpen);
-  const collapsed = sidebarCollapsed();
+  // The header carries nothing bound to one bot on desktop: each chat tile's
+  // own title bar has its name, state, Stop and ⋯ menu (renderTileHeadHTML).
+  // Narrow windows and phones show one tile, whose title bar is hidden; there
+  // the header acts for that focused tile (renderNarrowTileHeaderHTML).
+  const narrow = isNarrowWorkspace();
   const bot = selectedBot();
   const pod = bot ? findPodForBot(bot.id) || selectedPod() : selectedPod();
-  const locked = Boolean(pod && isPodLocked(pod));
-  const botState = bot ? botStateOf(bot).state || "sleeping" : "sleeping";
-  const botActive = bot ? isBotActive(bot) : false;
   const sseLabel =
     state.sse === "open" ? "Connected" : state.sse === "connecting" ? "Connecting…" : "Disconnected";
   const imgGenOn = Boolean(me && me.image_gen_enabled);
   const imgGenModel = (me && me.image_gen_model) || "gpt-image-1";
   const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nImage Gen: ${imgGenOn ? imgGenModel : "not configured"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
-  const taskMenuBtn = bot && isTaskBot(bot)
-    ? `<button type="button" class="icon-btn header-bot-menu" data-action="task-menu" data-task-id="${escAttr(bot.id)}" title="Task menu" aria-label="Task menu" aria-haspopup="menu" aria-expanded="false">⋯</button>`
-    : "";
-  const titleHtml =
-    bot && pod
-      ? isTaskBot(bot)
-        ? `
-    <div class="header-bot-title task">
-      <button type="button" class="header-breadcrumb-parent" data-action="select-bot" data-bot-id="${escAttr(bot.parent_bot_id || "")}" title="${escAttr("Open parent bot")}">${esc(botLabel(findParentBot(bot.id)) || bot.parent_bot_id || "Parent")}</button>
-      <span class="header-title-sep" aria-hidden="true">›</span>
-      <span class="header-bot-name">${esc(taskTitle(bot))}</span>
-      ${taskStatusPillHTML(bot)}
-      ${collapsed ? taskMenuBtn : ""}
-      ${bot.task_description ? `<span class="header-bot-desc">${esc(bot.task_description)}</span>` : ""}
-    </div>
-    ${locked ? "" : renderStatePill(botState, bot)}`
-        : `
-    <div class="header-bot-title">
-      <span class="header-pod-name">${esc(pod.display_name || pod.slug)}</span>
-      <span class="header-title-sep" aria-hidden="true">/</span>
-      <span class="header-bot-name">${esc(bot.display_name || bot.name)}</span>
-      ${collapsed ? `<button type="button" class="icon-btn header-bot-menu" data-action="bot-menu" data-bot-id="${escAttr(bot.id)}" title="${escAttr(`Bot menu (${botLabel(bot)})`)}" aria-label="${escAttr(`Bot menu (${botLabel(bot)})`)}" aria-haspopup="menu" aria-expanded="false">⋯</button>` : ""}
-      ${bot.description ? `<span class="header-bot-desc">${esc(bot.description)}</span>` : ""}
-    </div>
-    ${locked ? "" : renderStatePill(botState, bot)}`
-      : !bot && pod && isPodLocked(pod)
-        ? `
-    <div class="header-bot-title">
-      <span class="header-pod-name">${esc(pod.display_name || pod.slug)}</span>
-      <span class="header-bot-desc">${POD_LOCKED_EMOJI} Locked</span>
-    </div>`
-        : "";
-  const taskCloseReopenBtn =
-    bot && isTaskBot(bot) && !locked
-      ? bot.task_status === "closed"
-        ? `<button type="button" class="btn small ghost" data-action="task-reopen" data-task-id="${escAttr(bot.id)}">↻ Reopen</button>`
-        : `<button type="button" class="btn small" data-action="task-close" data-task-id="${escAttr(bot.id)}">✓ Close</button>`
-      : "";
+  const narrowTile = narrow ? renderNarrowTileHeaderHTML(bot, pod) : { title: "", actions: [] };
+  const titleHtml = narrowTile.title;
   const threadActionItems =
     bot && pod
       ? [
-          taskCloseReopenBtn,
-          !isNarrowWorkspace() && activeWorkspaceView() === "hidden" ? renderWsViewPill() : "",
-          isNarrowWorkspace() ? renderPaneSwitcher() : "",
-          !locked && botActive ? `<button type="button" class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : "",
+          !narrow && activeWorkspaceView() === "hidden" ? renderWsViewPill() : "",
+          narrow ? renderPaneSwitcher() : "",
+          ...narrowTile.actions,
         ].filter(Boolean)
       : [];
   const threadActionsHtml = threadActionItems.length
@@ -3056,6 +3020,12 @@ function renderHeader() {
       <span class="header-schedules-label">${activeSchedCount === 1 ? "schedule" : "schedules"}</span>
     </button>`
       : "";
+  // When the header is too crowded for the badges (fitHeaderToWidth), the user
+  // button shows a dot for them and its menu reaches both (Logs, Active Schedules).
+  const alertLabel = [
+    errCount > 0 ? `${errCount} unread system error${errCount === 1 ? "" : "s"}` : "",
+    activeSchedCount > 0 ? `${activeSchedCount} active schedule${activeSchedCount === 1 ? "" : "s"}` : "",
+  ].filter(Boolean).join(", ");
   $("#header").innerHTML = `
     ${titleHtml}
     <div class="header-spacer"></div>
@@ -3066,6 +3036,7 @@ function renderHeader() {
       <button type="button" id="user-email-btn" class="user-email-btn ${open ? "open" : ""}" data-action="toggle-user-menu" aria-haspopup="menu" aria-expanded="${open}">
         <span class="user-email-text">${esc(userLabel)}</span>
         ${admin ? `<span class="badge role-admin" title="Administrator">Admin</span>` : ""}
+        ${alertLabel ? `<span class="user-menu-alert" role="img" aria-label="${escAttr(alertLabel)}" title="${escAttr(alertLabel)}"></span>` : ""}
         <span class="user-email-caret" aria-hidden="true">▾</span>
       </button>
       <div class="user-menu-popover" id="user-menu-popover" role="menu" ${open ? "" : "hidden"}>
@@ -3127,6 +3098,14 @@ function renderHeader() {
             <span class="mi-sub">Global workspace skills</span>
           </span>
         </button>
+        ${activeSchedCount > 0 ? `
+        <button type="button" class="user-menu-item" role="menuitem" data-action="user-menu-active-schedules">
+          <span class="mi-icon" aria-hidden="true">⏱</span>
+          <span class="mi-text">
+            <span class="mi-title">Active Schedules</span>
+            <span class="mi-sub">${activeSchedCount} active · view or cancel</span>
+          </span>
+        </button>` : ""}
         ${admin ? `
         <button type="button" class="user-menu-item ${errCount > 0 ? "logs-alert" : ""}" role="menuitem" data-action="open-logs">
           <span class="mi-icon" aria-hidden="true">📋</span>
@@ -3178,6 +3157,69 @@ function renderHeader() {
     </div>
   `;
   updateTtsSpeakingPill();
+  fitHeaderToWidth();
+}
+
+// Keep every header control on screen whatever the width (phones, a narrow
+// window with the sidebar open, long names, admin badges): the focused tile's
+// name shrinks first (its min-width), then each level collapses more, measured
+// rather than guessed from breakpoints. Levels are cumulative CSS classes:
+// 1 drops text labels (badges, pane switcher, Stop, state pill, Admin tag);
+// 2 folds the errors and schedules badges into a dot on the user button;
+// 3 lets the focused tile's title shrink below its usual minimum.
+// The focused tile's name shrinks first, but only down to a readable floor
+// (about HEADER_NAME_FLOOR_CH characters, or its whole text if shorter): a
+// name squeezed below that also takes the next level. Level 3 is taken for
+// overflow alone.
+const HEADER_TIGHT_LEVELS = ["header-tight-1", "header-tight-2", "header-tight-3"];
+const HEADER_NAME_FLOOR_CH = 12;
+let headerResizeObserver = null;
+
+function headerNameBelowFloor(h) {
+  const name = typeof h.querySelector === "function" ? h.querySelector(".header-bot-name") : null;
+  if (!name) return false;
+  const cs = typeof getComputedStyle === "function" ? getComputedStyle(name) : null;
+  const fontPx = (cs && parseFloat(cs.fontSize)) || 14;
+  const floorPx = Math.min(name.scrollWidth, fontPx * 0.6 * HEADER_NAME_FLOOR_CH);
+  return name.clientWidth + 1 < floorPx;
+}
+
+// Which levels a header needs, given how it measures at each one: pure, so the
+// choice is testable without layout. measure(level) -> { overflow, nameBelowFloor }.
+function chooseHeaderTightLevel(measure) {
+  const max = HEADER_TIGHT_LEVELS.length;
+  for (let level = 0; level <= max; level++) {
+    const m = measure(level);
+    if (level === max) return level;
+    // The last level only lets the title shrink further, which cannot lift a
+    // name back over its floor: it is taken for overflow alone.
+    if (!m.overflow && (level === max - 1 || !m.nameBelowFloor)) return level;
+  }
+  return max;
+}
+
+function fitHeaderToWidth() {
+  const h = $("#header");
+  if (!h || !h.classList || typeof h.scrollWidth !== "number") return;
+  if (!headerResizeObserver && typeof ResizeObserver !== "undefined") {
+    let lastWidth = -1;
+    // Compare the content-box width, not clientWidth: the header's padding
+    // animates when the sidebar opens or closes, which changes the room for
+    // its contents while clientWidth (padding included) stays the same.
+    // Levels never change the header's padding or width, so this cannot loop.
+    headerResizeObserver = new ResizeObserver((entries) => {
+      const w = entries && entries[0] && entries[0].contentRect ? entries[0].contentRect.width : h.clientWidth;
+      if (w === lastWidth) return;
+      lastWidth = w;
+      fitHeaderToWidth();
+    });
+    headerResizeObserver.observe(h);
+  }
+  h.classList.remove(...HEADER_TIGHT_LEVELS);
+  chooseHeaderTightLevel((level) => {
+    if (level > 0) h.classList.add(HEADER_TIGHT_LEVELS[level - 1]);
+    return { overflow: h.scrollWidth > h.clientWidth + 1, nameBelowFloor: headerNameBelowFloor(h) };
+  });
 }
 
 const mobileBackStack = []; // LIFO of "pane" | "ws" | "drawer" | "user-menu" | "composer-menu" | "modal"
@@ -7804,15 +7846,8 @@ function shortModel(full) {
 
 function renderStatePill(s, bot) {
   if (s === "sleeping") return `<span class="thread-state-pill sleeping"></span>`;
-  const st = botStateOf(bot);
-  let label;
-  if (s === "thinking") label = "Thinking…";
-  else if (s === "running_tool") label = `Running ${st && st.current_activity ? st.current_activity + "…" : "tool…"}`;
-  else if (s === "waiting_input") label = "Awaiting your answer";
-  else if (s === "compacting") label = "Compacting…";
-  else if (s === "paused_hops") label = "Paused";
-  else label = s;
-  return `<span class="thread-state-pill ${esc(s)}"><span class="dot"></span>${esc(label)}</span>`;
+  const label = botStateLabel(s, bot);
+  return `<span class="thread-state-pill ${esc(s)}" title="${escAttr(label)}"><span class="dot"></span><span class="state-pill-label">${esc(label)}</span></span>`;
 }
 
 function taskStatusPillHTML(task) {
@@ -7820,28 +7855,22 @@ function taskStatusPillHTML(task) {
   return `<span class="task-status-pill ${open ? "open" : "closed"}">${open ? "Open" : "Closed"}</span>`;
 }
 
-function renderThreadHead(bot, s, isActive) {
-  const pod = findPodForBot(bot.id);
-  const locked = isPodLocked(pod);
-  const modelFull = bot.model || (state.me && state.me.default_model) || "";
-  return `
-    <div class="thread-head">
-      <div class="thread-title">
-        <span class="name">${esc(bot.display_name || bot.name)}</span>
-        <span class="desc">${esc(bot.description || "")}</span>
-      </div>
-      <div class="thread-state">
-        ${locked ? "" : renderStatePill(s, bot)}
-        ${modelFull ? `<span class="model-tag" title="${escAttr(modelFull)}">${esc(shortModel(modelFull))}</span>` : ""}
-      </div>
-      <div class="thread-actions">
-        ${!isNarrowWorkspace() && activeWorkspaceView() === "hidden" ? renderWsViewPill() : ""}
-        ${isNarrowWorkspace() ? renderPaneSwitcher() : ""}
-        ${locked ? "" : `<button class="btn small ghost" data-action="schedules" data-bot-id="${escAttr(bot.id)}">Schedules</button>`}
-        ${locked ? "" : `<button class="btn small ghost" data-action="compact" data-bot-id="${escAttr(bot.id)}" ${isActive ? "disabled" : ""}>${s === "compacting" ? "Compacting…" : "Compact"}</button>`}
-        ${!locked && isActive ? `<button class="btn danger small" data-action="stop" data-bot-id="${escAttr(bot.id)}">■ Stop</button>` : ""}
-      </div>
-    </div>`;
+function botStateLabel(s, bot) {
+  const st = botStateOf(bot);
+  if (s === "sleeping") return "Idle";
+  if (s === "thinking") return "Thinking…";
+  if (s === "running_tool") return `Running ${st && st.current_activity ? st.current_activity + "…" : "tool…"}`;
+  if (s === "waiting_input") return "Awaiting your answer";
+  if (s === "compacting") return "Compacting…";
+  if (s === "paused_hops") return "Paused";
+  return s;
+}
+
+// The status dot beside a chat's name, named for hover and screen readers
+// (the state pill beside it may be hidden in a crowded header or small tile).
+function chatStatusDotHTML(bot, s, cls) {
+  const label = `State: ${botStateLabel(s, bot)}`;
+  return `<span class="${isTaskBot(bot) ? "task-status-dot" : "status-dot"} ${cls} ${escAttr(s)}" role="img" aria-label="${escAttr(label)}" title="${escAttr(label)}"></span>`;
 }
 
 function pauseBanner(botArg) {
@@ -8027,8 +8056,34 @@ function bumpTurnNavScrollActive(tileElArg) {
   }, 1000);
 }
 
+// A chat's own controls, shared by its tile's title bar and, on narrow windows
+// (one tile shown, its title bar hidden), the page header. Each carries its own
+// bot id, so Stop and ⋯ act on that chat and never on whichever tile has focus.
+function chatTitleTooltip(bot) {
+  if (!bot) return "";
+  const parent = isTaskBot(bot) ? findParentBot(bot.id) : null;
+  const label = isTaskBot(bot) ? `${parent ? botLabel(parent) : "Task"} › ${taskTitle(bot)}` : botLabel(bot);
+  const desc = isTaskBot(bot) ? bot.task_description : bot.description;
+  return desc ? `${label}\n${desc}` : label;
+}
+
+function chatStopButtonHTML(bot, cls, label = "■") {
+  return `<button type="button" class="btn danger small ${cls}" data-action="stop" data-bot-id="${escAttr(bot.id)}" title="${escAttr(`Stop ${botLabel(bot)}'s turn`)}" aria-label="${escAttr(`Stop ${botLabel(bot)}`)}">${label}</button>`;
+}
+
+function chatMenuButtonHTML(bot, cls) {
+  return isTaskBot(bot)
+    ? `<button type="button" class="icon-btn ${cls}" data-action="task-menu" data-task-id="${escAttr(bot.id)}" title="${escAttr(`Task menu (${taskTitle(bot)})`)}" aria-label="${escAttr(`Task menu (${taskTitle(bot)})`)}" aria-haspopup="menu" aria-expanded="false">⋯</button>`
+    : `<button type="button" class="icon-btn ${cls}" data-action="bot-menu" data-bot-id="${escAttr(bot.id)}" title="${escAttr(`Bot menu (${botLabel(bot)})`)}" aria-label="${escAttr(`Bot menu (${botLabel(bot)})`)}" aria-haspopup="menu" aria-expanded="false">⋯</button>`;
+}
+
 function renderTileHeadHTML(leaf, bot, pod) {
   const locked = Boolean(pod && isPodLocked(pod));
+  // × only when there is another tile to fall back to (closeTile refuses the last one).
+  const canClose = collectTileLeaves(state.tileRoot).length > 1;
+  const closeBtn = canClose
+    ? `<button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close pane" aria-label="Close pane">×</button>`
+    : "";
   if (locked && pod) {
     return `
       <div class="chat-tile-badge locked">
@@ -8037,14 +8092,15 @@ function renderTileHeadHTML(leaf, bot, pod) {
         <span class="tile-locked-pill">Locked</span>
       </div>
       <div class="chat-tile-actions">
-        <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close pane" aria-label="Close pane">×</button>
+        ${bot ? chatMenuButtonHTML(bot, "chat-tile-menu") : ""}
+        ${closeBtn}
       </div>`;
   }
   if (!bot) {
     return `
       <div class="chat-tile-badge"><span class="tile-bot-name muted">Empty pane</span></div>
       <div class="chat-tile-actions">
-        <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close pane" aria-label="Close pane">×</button>
+        ${closeBtn}
       </div>`;
   }
   const st = botStateOf(bot);
@@ -8052,28 +8108,76 @@ function renderTileHeadHTML(leaf, bot, pod) {
   const active = isBotActive(bot);
   const isTask = isTaskBot(bot);
   const parent = isTask ? findParentBot(bot.id) : null;
-  const dotCls = isTask ? "task-status-dot" : "status-dot";
   const titleInner = isTask
-    ? `<span class="tile-parent-name" title="${escAttr(parent ? botLabel(parent) : "")}">${esc(parent ? botLabel(parent) : "Task")}</span><span class="tile-sep" aria-hidden="true">›</span><span class="tile-bot-name">${esc(taskTitle(bot))}</span>${bot.task_status === "closed" ? taskStatusPillHTML(bot) : ""}`
+    ? `<button type="button" class="tile-parent-name" data-action="select-bot" data-bot-id="${escAttr(bot.parent_bot_id || "")}" title="${escAttr(`Open parent bot (${parent ? botLabel(parent) : "Parent"})`)}">${esc(parent ? botLabel(parent) : "Task")}</button><span class="tile-sep" aria-hidden="true">›</span><span class="tile-bot-name">${esc(taskTitle(bot))}</span>${bot.task_status === "closed" ? taskStatusPillHTML(bot) : ""}`
     : `<span class="tile-bot-name">${esc(botLabel(bot))}</span>${pod ? `<span class="tile-pod-sub">${esc(pod.display_name || pod.slug)}</span>` : ""}`;
   const stateChip = s !== "sleeping" ? renderStatePill(s, bot) : "";
-  const stopBtn = active
-    ? `<button type="button" class="btn danger small chat-tile-stop" data-action="stop" data-bot-id="${escAttr(bot.id)}" title="Stop turn">■</button>`
-    : "";
-  const menuBtn = isTask
-    ? `<button type="button" class="icon-btn chat-tile-menu" data-action="task-menu" data-task-id="${escAttr(bot.id)}" title="Task menu" aria-label="Task menu" aria-haspopup="menu" aria-expanded="false">⋯</button>`
-    : `<button type="button" class="icon-btn chat-tile-menu" data-action="bot-menu" data-bot-id="${escAttr(bot.id)}" title="Bot menu" aria-label="Bot menu" aria-haspopup="menu" aria-expanded="false">⋯</button>`;
   return `
-    <div class="chat-tile-badge" title="${escAttr(isTask && parent ? `${botLabel(parent)} › ${taskTitle(bot)}` : botLabel(bot))}">
-      <span class="${dotCls} tile-status-dot ${escAttr(s)}"></span>
+    <div class="chat-tile-badge" title="${escAttr(chatTitleTooltip(bot))}">
+      ${chatStatusDotHTML(bot, s, "tile-status-dot")}
       ${titleInner}
       ${stateChip}
     </div>
     <div class="chat-tile-actions">
-      ${stopBtn}
-      ${menuBtn}
-      <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close pane" aria-label="Close pane">×</button>
+      ${active ? chatStopButtonHTML(bot, "chat-tile-stop") : ""}
+      ${chatMenuButtonHTML(bot, "chat-tile-menu")}
+      ${closeBtn}
     </div>`;
+}
+
+function lockedPodHeaderTitleHTML(pod) {
+  const name = pod.display_name || pod.slug;
+  return `
+    <div class="header-bot-title" title="${escAttr(`${name}: locked`)}">
+      <span class="header-lock-icon" role="img" aria-label="Locked">${POD_LOCKED_EMOJI}</span>
+      <span class="header-bot-name">${esc(name)}</span>
+    </div>`;
+}
+
+// Narrow windows and phones: the focused tile's title, state, ■ Stop and ⋯ for
+// the page header, standing in for that tile's hidden title bar.
+function renderNarrowTileHeaderHTML(bot, pod) {
+  const locked = Boolean(pod && isPodLocked(pod));
+  if (!bot) {
+    return {
+      title: pod && locked ? lockedPodHeaderTitleHTML(pod) : "",
+      actions: [],
+    };
+  }
+  if (!pod) return { title: "", actions: [] };
+  if (locked) {
+    return {
+      title: lockedPodHeaderTitleHTML(pod),
+      actions: [chatMenuButtonHTML(bot, "header-bot-menu")],
+    };
+  }
+  const s = botStateOf(bot).state || "sleeping";
+  const isTask = isTaskBot(bot);
+  const title = isTask
+    ? `
+    <div class="header-bot-title task" title="${escAttr(chatTitleTooltip(bot))}">
+      ${chatStatusDotHTML(bot, s, "header-status-dot")}
+      <button type="button" class="header-breadcrumb-parent" data-action="select-bot" data-bot-id="${escAttr(bot.parent_bot_id || "")}" title="${escAttr("Open parent bot")}">${esc(botLabel(findParentBot(bot.id)) || bot.parent_bot_id || "Parent")}</button>
+      <span class="header-title-sep" aria-hidden="true">›</span>
+      <span class="header-bot-name">${esc(taskTitle(bot))}</span>
+      ${bot.task_status === "closed" ? taskStatusPillHTML(bot) : ""}
+    </div>
+    ${renderStatePill(s, bot)}`
+    : `
+    <div class="header-bot-title" title="${escAttr(chatTitleTooltip(bot))}">
+      ${chatStatusDotHTML(bot, s, "header-status-dot")}
+      <span class="header-pod-name">${esc(pod.display_name || pod.slug)}</span>
+      <span class="header-title-sep" aria-hidden="true">/</span>
+      <span class="header-bot-name">${esc(botLabel(bot))}</span>
+    </div>
+    ${renderStatePill(s, bot)}`;
+  return {
+    title,
+    actions: [
+      isBotActive(bot) ? chatStopButtonHTML(bot, "header-stop", `■<span class="header-stop-label"> Stop</span>`) : "",
+      chatMenuButtonHTML(bot, "header-bot-menu"),
+    ],
+  };
 }
 
 function createTileShellEl(leafId) {
@@ -8148,9 +8252,11 @@ function updateTileHeadEl(tileEl, leaf, bot, pod) {
   if (!tileEl) return;
   const headEl = tileEl.querySelector(".chat-tile-head");
   if (!headEl) return;
-  const multi = isMultiTileActive();
-  headEl.hidden = !multi;
-  if (!multi) {
+  // Always shown, even for a single tile, except on narrow windows and phones,
+  // where the page header carries the one visible tile's controls instead.
+  const narrow = isNarrowWorkspace();
+  headEl.hidden = narrow;
+  if (narrow) {
     headEl.innerHTML = "";
     delete headEl.dataset.tileDragBotId;
     return;
@@ -8165,12 +8271,38 @@ function updateTileHeadEl(tileEl, leaf, bot, pod) {
   }
 }
 
+let tileHeadsNarrow = null;
+
 function updateThreadHead(_bot) {
   renderHeader();
-  if (_bot && isMultiTileActive()) {
+  const narrow = isNarrowWorkspace();
+  if (tileHeadsNarrow !== narrow) {
+    // Crossing the narrow breakpoint shows or hides every visible tile's title bar.
+    tileHeadsNarrow = narrow;
+    for (const leaf of getVisibleTileLeaves()) {
+      const tileEl = getTileElById(leaf.id);
+      if (!tileEl) continue;
+      const { bot, pod } = resolveLeafBotAndPod(leaf);
+      updateTileHeadEl(tileEl, leaf, bot, pod);
+    }
+    return;
+  }
+  if (_bot) {
     const leaf = findTileLeafByBotId(state.tileRoot, _bot.id);
     const tileEl = leaf ? getTileElById(leaf.id) : null;
     if (tileEl && leaf) updateTileHeadEl(tileEl, leaf, _bot, findPodForBot(_bot.id));
+  }
+}
+
+// A task tile's title names its parent ("Parent › Task"): when the parent
+// changes (rename, archive), refresh those tiles' title bars too.
+function refreshTaskTileHeadsOfParent(parentId) {
+  if (!parentId) return;
+  for (const leaf of getVisibleTileLeaves()) {
+    const task = leaf.botId ? findBot(leaf.botId) : null;
+    if (!task || !isTaskBot(task) || task.parent_bot_id !== parentId) continue;
+    const tileEl = getTileElById(leaf.id);
+    if (tileEl) updateTileHeadEl(tileEl, leaf, task, findPodForBot(task.id));
   }
 }
 
@@ -22103,7 +22235,8 @@ function renderPaneSwitcher() {
   const cur = state.mobileActivePane || "chat";
   if (workspaceBreakpoint() === "phone") {
     const open = Boolean(state.paneMenuOpen);
-    const curLabel = cur === "files" ? "📁 Files" : cur === "terminal" ? "&gt;_ Term" : cur === "preview" ? "🌐 Preview" : "💬 Chat";
+    // The word is its own span so a crowded header can show the icon alone.
+    const curLabel = cur === "files" ? `📁<span class="pane-label"> Files</span>` : cur === "terminal" ? `&gt;_<span class="pane-label"> Term</span>` : cur === "preview" ? `🌐<span class="pane-label"> Preview</span>` : `💬<span class="pane-label"> Chat</span>`;
     const triggerDot = cur !== "files" && state.unreadShownFile
       ? `<span class="pane-dot"></span>`
       : cur === "terminal" && live
@@ -22125,10 +22258,10 @@ function renderPaneSwitcher() {
   }
   return `
     <div class="pane-switcher">
-      <button type="button" class="pane-switcher-btn ${cur === "chat" ? "active" : ""}" data-action="set-mobile-pane" data-pane="chat">💬 Chat</button>
-      <button type="button" class="pane-switcher-btn ${cur === "files" ? "active" : ""}" data-action="set-mobile-pane" data-pane="files">📁 Files${dot}</button>
-      <button type="button" class="pane-switcher-btn ${cur === "terminal" ? "active" : ""}" data-action="set-mobile-pane" data-pane="terminal">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
-      ${isAnyPodPreviewEnabled() ? `<button type="button" class="pane-switcher-btn ${cur === "preview" ? "active" : ""}" data-action="set-mobile-pane" data-pane="preview">🌐 Preview</button>` : ""}
+      <button type="button" class="pane-switcher-btn ${cur === "chat" ? "active" : ""}" data-action="set-mobile-pane" data-pane="chat" title="Chat" aria-label="Chat">💬<span class="pane-label"> Chat</span></button>
+      <button type="button" class="pane-switcher-btn ${cur === "files" ? "active" : ""}" data-action="set-mobile-pane" data-pane="files" title="Files" aria-label="Files">📁<span class="pane-label"> Files</span>${dot}</button>
+      <button type="button" class="pane-switcher-btn ${cur === "terminal" ? "active" : ""}" data-action="set-mobile-pane" data-pane="terminal" title="Terminal" aria-label="Terminal">&gt;_<span class="pane-label"> Terminal</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>
+      ${isAnyPodPreviewEnabled() ? `<button type="button" class="pane-switcher-btn ${cur === "preview" ? "active" : ""}" data-action="set-mobile-pane" data-pane="preview" title="Preview" aria-label="Preview">🌐<span class="pane-label"> Preview</span></button>` : ""}
     </div>`;
 }
 
@@ -30718,6 +30851,7 @@ function handleBotUpdated(ev) {
     updateTileBanner(tileEl, bot, pod);
     updateTileTimeline(tileEl, bot, pod, { scroll: "keep" });
   }
+  if (!isTaskBot(bot)) refreshTaskTileHeadsOfParent(botId);
   const escSender = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(botId) : botId;
   for (const leaf of getVisibleTileLeaves()) {
     if (!leaf.botId || leaf.botId === botId) continue;
@@ -31841,6 +31975,10 @@ document.addEventListener("click", (e) => {
       break;
     case "delete-archived-bot":
       void deleteBot(el.dataset.botId);
+      break;
+    case "user-menu-active-schedules":
+      closeUserMenu();
+      void openActiveSchedulesModal();
       break;
     case "schedules":
     case "open-active-schedules": {
