@@ -6546,7 +6546,10 @@ function composerSettingsActive(bot) {
   return voiceAutoSend() || pushToTalkEnabled() || Boolean(bot && bot.tts_enabled && ttsServerEnabled());
 }
 
-function renderComposerSettingsMenu(bot) {
+function renderComposerSettingsMenu(bot, inMenu = false) {
+  // In the composer's ⋯ menu the same entries are menu items.
+  const sw = inMenu ? "menuitemcheckbox" : "switch";
+  const mi = inMenu ? ' role="menuitem"' : "";
   const autoOn = voiceAutoSend();
   const pttOn = pushToTalkEnabled();
   const sttOn = sttEnabled();
@@ -6566,22 +6569,22 @@ function renderComposerSettingsMenu(bot) {
   const botTts = Boolean(bot && bot.tts_enabled);
   return `
     <div class="composer-popover-title">Input settings</div>
-    <button type="button" class="composer-menu-toggle voice-auto ${autoOn ? "active" : ""}" data-action="voice-auto-send" role="switch" aria-checked="${autoOn ? "true" : "false"}">
+    <button type="button" class="composer-menu-toggle voice-auto ${autoOn ? "active" : ""}" data-action="voice-auto-send" data-bot-id="${escAttr(bot.id)}" role="${sw}" aria-checked="${autoOn ? "true" : "false"}">
       <span class="mi-main"><span>⚡ Auto-send</span><span class="mi-sub">${autoSub}</span></span>
       <span class="mi-switch"><span class="mi-switch-knob"></span></span>
     </button>
-    <button type="button" class="composer-menu-toggle voice-ptt ${pttOn ? "active" : ""}" data-action="voice-push-to-talk" role="switch" aria-checked="${pttOn ? "true" : "false"}">
+    <button type="button" class="composer-menu-toggle voice-ptt ${pttOn ? "active" : ""}" data-action="voice-push-to-talk" data-bot-id="${escAttr(bot.id)}" role="${sw}" aria-checked="${pttOn ? "true" : "false"}">
       <span class="mi-main"><span>${pttTitle}</span><span class="mi-sub">${pttSub}</span></span>
       <span class="mi-switch"><span class="mi-switch-knob"></span></span>
     </button>
-    <button type="button" class="composer-menu-toggle tts-auto ${botTts ? "active" : ""}" data-action="bot-tts-toggle" data-bot-id="${escAttr(bot.id)}" role="switch" aria-checked="${botTts ? "true" : "false"}" ${!ttsOn ? "disabled" : ""}>
+    <button type="button" class="composer-menu-toggle tts-auto ${botTts ? "active" : ""}" data-action="bot-tts-toggle" data-bot-id="${escAttr(bot.id)}" role="${sw}" aria-checked="${botTts ? "true" : "false"}" ${!ttsOn ? "disabled" : ""}>
       <span class="mi-main"><span>🔊 Spoken summaries</span><span class="mi-sub">${ttsOn ? `High-level summary for ${esc(bot.display_name || bot.name)} (including background) · Voice: ${esc(bot.tts_voice || ttsDefaultVoice())}` : "Phonon TTS is not enabled on the server"}</span></span>
       <span class="mi-switch"><span class="mi-switch-knob"></span></span>
     </button>
-    <button type="button" class="composer-menu-item" data-action="open-bot-voice-settings" data-bot-id="${escAttr(bot.id)}">
+    <button type="button" class="composer-menu-item" data-action="open-bot-voice-settings" data-bot-id="${escAttr(bot.id)}"${mi}>
       <span class="mi-icon">🗣</span><span class="mi-text"><span class="mi-title">Bot voice: <strong class="composer-bot-voice-label">${esc(bot.tts_voice || "default")}</strong></span><span class="mi-sub">Choose or preview voice in Bot settings…</span></span>
     </button>
-    <button type="button" class="composer-menu-item" data-action="open-tts-pronunciations">
+    <button type="button" class="composer-menu-item" data-action="open-tts-pronunciations" data-bot-id="${escAttr(bot.id)}"${mi}>
       <span class="mi-icon">📖</span><span class="mi-text"><span class="mi-title">Pronunciation guide…</span><span class="mi-sub">Global TTS phonetic replacements (doctl, domains…)</span></span>
     </button>`;
 }
@@ -6593,6 +6596,8 @@ function updateInputSettingsButton(botArg) {
     const tileEl = findTileElForBot(b.id);
     const btn = tileEl ? tileEl.querySelector(".composer-settings-btn") : null;
     if (btn) btn.classList.toggle("has-active", composerSettingsActive(b));
+    const more = tileEl ? tileEl.querySelector(".composer-more-btn") : null;
+    if (more) more.classList.toggle("has-active", composerSettingsActive(b));
   }
 }
 
@@ -6603,6 +6608,8 @@ function updateComposerSettingsMenu(botArg) {
     const tileEl = findTileElForBot(b.id);
     const menu = tileEl ? tileEl.querySelector(".composer-settings-menu") : null;
     if (menu) menu.innerHTML = renderComposerSettingsMenu(b);
+    const inMore = tileEl ? tileEl.querySelector(".composer-more-settings") : null;
+    if (inMore) inMore.innerHTML = renderComposerSettingsMenu(b, true);
   }
   updateInputSettingsButton(botArg);
 }
@@ -8826,8 +8833,7 @@ function reconcileMountedTileEl(tileEl, leaf, multiTile, opts = {}) {
       if (!composerSlot.querySelector(".composer")) {
         mountComposer(bot, tileEl);
       } else {
-        const ta = composerSlot.querySelector(".composer-input");
-        if (ta) ta.placeholder = "Message " + botLabel(bot) + "…";
+        setComposerPlaceholder(composerSlot.querySelector(".composer-input"), composerPlaceholderText(bot));
       }
     }
   }
@@ -9053,59 +9059,193 @@ function voiceMicTitle() {
     : "Record voice (Alt+M)";
 }
 
+// The composer adapts to the width of its own chat tile, not the window: the
+// `.thread-composer-slot` is a CSS size container named `composer`, and
+// @container rules in styles.css pick one of three layouts from the slot's
+// width (thresholds there, under "composer layouts"):
+//   full    (>= 420px): [+] [input] [settings] [mic] [Send]
+//   compact (340-419px): [input] [menu] [mic] [⏎]
+//   minimal (< 340px):   [input] [menu] [⏎]
+// Every control other than the input and Send is listed once in
+// COMPOSER_CONTROLS, with its row button and its entry in the composer's menu
+// (`⋯`), so a control added here is in both. `fold` is the widest layout at
+// which it has left the row for the menu: "compact" folds at compact and
+// minimal, "minimal" at minimal only. The markup is the same at every width;
+// the CSS shows a row button or its menu section by `data-fold`.
+const COMPOSER_CONTROLS = [
+  {
+    key: "attach",
+    side: "start",
+    fold: "compact",
+    label: "Add",
+    row: (bot) => `
+        <div class="composer-menu-wrap" data-composer-ctl="attach" data-fold="compact">
+          <button type="button" class="btn composer-icon-btn composer-plus-btn" data-action="toggle-attach-menu" data-bot-id="${escAttr(bot.id)}" aria-label="Add attachment" title="Draw, attach image, or upload file" aria-expanded="false">+</button>
+          <div class="composer-popover left composer-attach-menu" hidden>${renderComposerAttachItems(bot, false)}</div>
+        </div>`,
+    menu: (bot) => renderComposerAttachItems(bot, true),
+  },
+  {
+    key: "settings",
+    side: "end",
+    fold: "compact",
+    label: "Input settings",
+    row: (bot) => `
+        <div class="composer-menu-wrap" data-composer-ctl="settings" data-fold="compact">
+          <button type="button" class="btn composer-icon-btn composer-settings-btn ${composerSettingsActive(bot) ? "has-active" : ""}" data-action="toggle-input-settings" data-bot-id="${escAttr(bot.id)}" aria-label="Input settings" title="Input settings" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4h4M10 4h4M2 8h1M11 8h3M2 12h7M13 12h1"/><circle cx="8" cy="4" r="1.7"/><circle cx="10" cy="8" r="1.7"/><circle cx="11" cy="12" r="1.7"/></svg></button>
+          <div class="composer-popover right composer-settings-menu" hidden>${renderComposerSettingsMenu(bot)}</div>
+        </div>`,
+    menu: (bot) => `<div class="composer-more-settings">${renderComposerSettingsMenu(bot, true)}</div>`,
+  },
+  {
+    key: "voice",
+    side: "end",
+    fold: "minimal",
+    label: "Voice",
+    row: (bot) => {
+      const micTitle = voiceMicTitle();
+      return `<button type="button" class="btn voice-btn ${sttEnabled() ? "" : "stt-disabled"}" data-action="voice-toggle" data-bot-id="${escAttr(bot.id)}" data-composer-ctl="voice" data-fold="minimal" aria-label="${escAttr(micTitle)}" title="${escAttr(micTitle)}">🎙</button>`;
+    },
+    menu: (bot) => `
+            <button type="button" class="composer-menu-item composer-more-voice ${sttEnabled() ? "" : "stt-disabled"}" data-action="voice-toggle" data-bot-id="${escAttr(bot.id)}" role="menuitem" title="${escAttr(voiceMicTitle())}"><span class="mi-icon">🎙</span><span class="mi-text"><span class="mi-title composer-more-voice-label">Record voice</span><span class="mi-sub">Alt+M</span></span></button>`,
+  },
+];
+
+function renderComposerAttachItems(bot, inMenu) {
+  const bid = escAttr(bot.id);
+  const mi = inMenu ? ' role="menuitem"' : "";
+  return `
+            <button type="button" class="composer-menu-item" data-action="open-draw" data-bot-id="${bid}"${mi}><span class="mi-icon">✏️</span><span>Draw</span></button>
+            <button type="button" class="composer-menu-item" data-action="open-image-picker" data-bot-id="${bid}"${mi}><span class="mi-icon">🖼</span><span>Add Image</span></button>
+            <button type="button" class="composer-menu-item" data-action="open-file-picker" data-bot-id="${bid}"${mi}><span class="mi-icon">📎</span><span>Add File</span></button>`;
+}
+
+// The menu button's own state: what a folded control would show on the row.
+function composerMoreBtnClasses(bot) {
+  return [
+    composerSettingsActive(bot) ? "has-active" : "",
+    getAttachments(bot.id).length ? "has-attachments" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function renderComposerMoreMenu(bot) {
+  return COMPOSER_CONTROLS.map(
+    (c) => `
+            <div class="composer-more-section" data-composer-ctl="${c.key}" data-fold="${c.fold}" role="group" aria-label="${escAttr(c.label)}">${c.menu(bot)}
+            </div>`,
+  ).join("");
+}
+
+function composerPlaceholderText(bot) {
+  return "Message " + botLabel(bot) + "…";
+}
+
+// The one place a composer's placeholder is set. At compact and minimal
+// widths the visible placeholder is drawn from the wrapper's
+// data-placeholder (so it can end in an ellipsis), so both must change
+// together.
+function setComposerPlaceholder(ta, text) {
+  if (!ta) return;
+  ta.placeholder = text;
+  const wrap = ta.closest(".composer-input-wrap");
+  if (wrap) wrap.dataset.placeholder = text;
+}
+
 function renderComposer(bot) {
   const atts = getAttachments(bot.id);
-  const sttOn = sttEnabled();
-  const settingsActive = composerSettingsActive(bot);
-  const micTitle = voiceMicTitle();
-  const micBtn = `<button type="button" class="btn voice-btn ${sttOn ? "" : "stt-disabled"}" data-action="voice-toggle" aria-label="${escAttr(micTitle)}" title="${escAttr(micTitle)}">🎙</button>`;
+  const bid = escAttr(bot.id);
+  const row = (side) =>
+    COMPOSER_CONTROLS.filter((c) => c.side === side)
+      .map((c) => c.row(bot))
+      .join("");
   return `
-    <div class="composer" data-bot-id="${escAttr(bot.id)}">
+    <div class="composer" data-bot-id="${bid}">
       <input type="file" class="composer-file" accept="image/*" hidden />
       <input type="file" class="composer-generic-file" multiple hidden />
       <div class="voice-bar-slot"></div>
       <div class="composer-attachments" ${atts.length ? "" : "hidden"}>${renderAttachmentChips(atts)}</div>
-      <div class="composer-inner">
-        <div class="composer-menu-wrap">
-          <button type="button" class="btn composer-icon-btn composer-plus-btn" data-action="toggle-attach-menu" aria-label="Add attachment" title="Draw, attach image, or upload file" aria-expanded="false">+</button>
-          <div class="composer-popover left composer-attach-menu" hidden>
-            <button type="button" class="composer-menu-item" data-action="open-draw"><span class="mi-icon">✏️</span><span>Draw</span></button>
-            <button type="button" class="composer-menu-item" data-action="open-image-picker"><span class="mi-icon">🖼</span><span>Add Image</span></button>
-            <button type="button" class="composer-menu-item" data-action="open-file-picker"><span class="mi-icon">📎</span><span>Add File</span></button>
-          </div>
-        </div>
-        <div class="composer-input-wrap">
-          <textarea class="composer-input" rows="1" enterkeyhint="send" placeholder="Message ${esc(botLabel(bot))}…"></textarea>
+      <div class="composer-inner">${row("start")}
+        <div class="composer-input-wrap" data-placeholder="${escAttr(composerPlaceholderText(bot))}">
+          <textarea class="composer-input" rows="1" enterkeyhint="send" placeholder="${escAttr(composerPlaceholderText(bot))}"></textarea>
           <div class="slash-autocomplete" role="listbox" aria-label="Slash commands" hidden></div>
         </div>
-        <div class="composer-menu-wrap">
-          <button type="button" class="btn composer-icon-btn composer-settings-btn ${settingsActive ? "has-active" : ""}" data-action="toggle-input-settings" aria-label="Input settings" title="Input settings" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4h4M10 4h4M2 8h1M11 8h3M2 12h7M13 12h1"/><circle cx="8" cy="4" r="1.7"/><circle cx="10" cy="8" r="1.7"/><circle cx="11" cy="12" r="1.7"/></svg></button>
-          <div class="composer-popover right composer-settings-menu" hidden>${renderComposerSettingsMenu(bot)}</div>
-        </div>
-        ${micBtn}
-        <button class="btn primary composer-send-btn" title="Enter or Ctrl+Enter to send · Shift+Enter for newline">Send</button>
+        <div class="composer-menu-wrap composer-more-wrap" data-composer-ctl="more">
+          <button type="button" class="btn composer-icon-btn composer-more-btn ${composerMoreBtnClasses(bot)}" data-action="toggle-composer-more" data-bot-id="${bid}" aria-label="Composer menu" title="Attach, voice and input settings" aria-haspopup="menu" aria-expanded="false">⋯</button>
+          <div class="composer-popover composer-more-menu" role="menu" aria-label="Composer menu" hidden>${renderComposerMoreMenu(bot)}
+          </div>
+        </div>${row("end")}
+        <button type="button" class="btn primary composer-send-btn" data-bot-id="${bid}" aria-label="Send" title="Enter or Ctrl+Enter to send · Shift+Enter for newline"><span class="composer-send-word">Send</span><span class="composer-send-glyph" aria-hidden="true">⏎</span></button>
       </div>
     </div>`;
 }
 
+// While a composer popover is open, a ResizeObserver on its composer slot
+// closes it when the composer changes layout (its row shows other controls):
+// a popover whose button has just been folded away (or a ⋯ menu whose row
+// just grew back to full width) would otherwise stay open but invisible.
+let composerMenuWatch = null;
+
+function composerRowSignature(slot) {
+  const inner = slot ? slot.querySelector(".composer-inner") : null;
+  if (!inner) return "";
+  return [...inner.children].map((c) => (getComputedStyle(c).display === "none" ? "0" : "1")).join("");
+}
+
+function watchComposerMenuLayout(tileEl) {
+  unwatchComposerMenuLayout();
+  const slot = tileEl.querySelector(".thread-composer-slot");
+  if (!slot || typeof ResizeObserver !== "function") return;
+  const sig = composerRowSignature(slot);
+  const ro = new ResizeObserver(() => {
+    if (composerRowSignature(slot) !== sig) closeComposerMenus();
+  });
+  ro.observe(slot);
+  composerMenuWatch = ro;
+}
+
+function unwatchComposerMenuLayout() {
+  if (!composerMenuWatch) return;
+  composerMenuWatch.disconnect();
+  composerMenuWatch = null;
+}
+
 function closeComposerMenus(opts = {}) {
+  unwatchComposerMenuLayout();
   let wasOpen = false;
   const active = document.activeElement;
-  for (const menuCls of [".composer-attach-menu", ".composer-settings-menu"]) {
+  let returnFocus = null;
+  for (const menuCls of [".composer-attach-menu", ".composer-settings-menu", ".composer-more-menu"]) {
     $$(`#main ${menuCls}`).forEach((menu) => {
       if (!menu.hidden) wasOpen = true;
-      if (active && menu.contains(active) && typeof active.blur === "function") active.blur();
+      if (active && menu.contains(active) && typeof active.blur === "function") {
+        active.blur();
+        // Keyboard users leaving the composer menu land back on its button.
+        if (opts.returnFocus && menu.classList.contains("composer-more-menu")) {
+          const wrap = menu.closest(".composer-more-wrap");
+          returnFocus = wrap ? wrap.querySelector(".composer-more-btn") : null;
+        }
+      }
       menu.hidden = true;
     });
   }
-  for (const btnCls of [".composer-plus-btn", ".composer-settings-btn"]) {
+  for (const btnCls of [".composer-plus-btn", ".composer-settings-btn", ".composer-more-btn"]) {
     $$(`#main ${btnCls}`).forEach((btn) => {
-      if (active === btn && typeof btn.blur === "function") active.blur();
+      // Escape with focus on an open ⋯ keeps the focus there, as a closed
+      // menu's button would.
+      if (active === btn && opts.returnFocus && wasOpen && btn.classList.contains("composer-more-btn")) returnFocus = btn;
+      else if (active === btn && typeof btn.blur === "function") active.blur();
       btn.setAttribute("aria-expanded", "false");
       btn.classList.remove("menu-open");
     });
   }
   if (wasOpen) popMobileBackLayer("composer-menu", Boolean(opts.fromPopstate));
+  if (returnFocus && typeof returnFocus.focus === "function") {
+    if (document.activeElement !== returnFocus) returnFocus.focus({ preventScroll: true });
+    return true;
+  }
+  return false;
 }
 
 function toggleComposerMenu(menuCls, btnCls, triggerEl = null) {
@@ -9117,6 +9257,10 @@ function toggleComposerMenu(menuCls, btnCls, triggerEl = null) {
   const willOpen = menu.hidden;
   closeComposerMenus();
   menu.hidden = !willOpen;
+  if (willOpen) {
+    fitComposerMenuInTile(menu, tileEl);
+    watchComposerMenuLayout(tileEl);
+  }
   if (btn) {
     btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
     btn.classList.toggle("menu-open", willOpen);
@@ -9124,6 +9268,44 @@ function toggleComposerMenu(menuCls, btnCls, triggerEl = null) {
   if (isNarrowWorkspace()) {
     if (willOpen) pushMobileBackLayer("composer-menu");
     else popMobileBackLayer("composer-menu");
+  }
+}
+
+// A composer popover opens upward inside its own tile: cap its height at the
+// room between the tile's thread top and the menu's bottom (or, in a tile too
+// short for that, the tile's own top), so it scrolls instead of leaving the tile.
+function fitComposerMenuInTile(menu, tileEl) {
+  menu.style.maxHeight = "";
+  const bottom = menu.getBoundingClientRect().bottom;
+  const scroll = tileEl.querySelector(".thread-scroll");
+  let room = scroll ? Math.floor(bottom - scroll.getBoundingClientRect().top - 6) : 0;
+  if (room < 120) room = Math.floor(bottom - tileEl.getBoundingClientRect().top - 2);
+  if (menu.scrollHeight > room) menu.style.maxHeight = Math.max(0, room) + "px";
+}
+
+// Keys inside the ⋯ menu, as in the app's other menus (contextMenuKeydown):
+// arrows move between its entries, Escape closes it back onto ⋯, and Tab
+// closes it and moves on from ⋯.
+function composerMoreMenuKeydown(e) {
+  const menu = e.currentTarget;
+  const items = [...menu.querySelectorAll('[role^="menuitem"]:not(:disabled)')].filter((b) => b.offsetParent !== null);
+  const idx = items.indexOf(document.activeElement);
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    if (!items.length) return;
+    const step = e.key === "ArrowDown" ? 1 : -1;
+    const next = idx < 0 ? (step > 0 ? 0 : items.length - 1) : (idx + step + items.length) % items.length;
+    items[next].focus({ preventScroll: true });
+  } else if (e.key === "Home" || e.key === "End") {
+    e.preventDefault();
+    if (items.length) items[e.key === "Home" ? 0 : items.length - 1].focus({ preventScroll: true });
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    closeComposerMenus({ returnFocus: true });
+  } else if (e.key === "Tab") {
+    // Focus goes back to ⋯ first; the Tab itself then moves on from there.
+    closeComposerMenus({ returnFocus: true });
   }
 }
 
@@ -9157,6 +9339,8 @@ function updateComposerAttachments(bot) {
   const atts = getAttachments(bot.id);
   host.innerHTML = renderAttachmentChips(atts);
   host.hidden = atts.length === 0;
+  const more = tileEl.querySelector(".composer-more-btn");
+  if (more) more.classList.toggle("has-attachments", atts.length > 0);
   syncComposerMobileState(tileEl);
 }
 
@@ -9202,6 +9386,8 @@ function wireComposer(bot, tileElArg = null) {
     });
     ta.addEventListener("paste", (e) => handleComposerPaste(e, bot));
   }
+  const moreMenu = composer.querySelector(".composer-more-menu");
+  if (moreMenu) moreMenu.addEventListener("keydown", composerMoreMenuKeydown);
   const slashPop = composer.querySelector(".slash-autocomplete");
   if (slashPop) {
     slashPop.addEventListener("pointerdown", (e) => {
@@ -9684,7 +9870,7 @@ function startInterview(triggerEl = null) {
     ta.value = "/interview ";
     state.composerDrafts.set(bot.id, ta.value);
     persistComposerDrafts();
-    ta.placeholder = "Type your project / task to interview about…";
+    setComposerPlaceholder(ta, "Type your project / task to interview about…");
     autosize(ta);
     ta.focus();
     ta.setSelectionRange(ta.value.length, ta.value.length);
@@ -10242,6 +10428,18 @@ function updateVoiceMicButton() {
     btn.textContent = isTarget && voice.state === "recording" ? "⏹" : "🎙";
     btn.title = title;
     btn.setAttribute("aria-label", title);
+    // The same state on the composer menu's voice entry and, for the minimal
+    // layout where the mic is folded, on the menu button.
+    const item = tileEl.querySelector(".composer-more-voice");
+    if (item) {
+      item.classList.toggle("stt-disabled", !on);
+      item.disabled = btn.disabled;
+      item.title = title;
+      const label = item.querySelector(".composer-more-voice-label");
+      if (label) label.textContent = isTarget && voice.state === "recording" ? "Stop recording" : isTarget && voice.state === "transcribing" ? "Transcribing…" : "Record voice";
+    }
+    const more = tileEl.querySelector(".composer-more-btn");
+    if (more) more.classList.toggle("recording", isTarget && (voice.state === "recording" || voice.state === "requesting"));
   });
 }
 
@@ -32151,6 +32349,16 @@ document.addEventListener("click", (e) => {
     case "toggle-input-settings":
       toggleComposerMenu("composer-settings-menu", "composer-settings-btn", el);
       break;
+    case "toggle-composer-more": {
+      toggleComposerMenu("composer-more-menu", "composer-more-btn", el);
+      // Opened from the keyboard: put focus on the menu's first entry.
+      const menu = el.closest(".composer-more-wrap")?.querySelector(".composer-more-menu");
+      if (menu && !menu.hidden && e.detail === 0) {
+        const first = [...menu.querySelectorAll('[role^="menuitem"]:not(:disabled)')].find((b) => b.offsetParent !== null);
+        if (first) first.focus({ preventScroll: true });
+      }
+      break;
+    }
     case "open-draw":
       closeComposerMenus();
       openDrawStudio();
@@ -32175,6 +32383,7 @@ document.addEventListener("click", (e) => {
     case "voice-toggle": {
       const tileEl = resolveTileEl(el);
       const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
+      if (el.closest(".composer-more-menu")) closeComposerMenus();
       toggleVoice(bot ? { kind: "composer", botId: bot.id } : undefined);
       break;
     }
@@ -32577,7 +32786,10 @@ document.addEventListener("keydown", (e) => {
   }
   if (handleWorkspaceTreeKeydown(e)) return;
   if (e.key === "Escape") {
-    closeComposerMenus();
+    if (closeComposerMenus({ returnFocus: true })) {
+      e.preventDefault();
+      return;
+    }
     if (state.userMenuOpen) {
       e.preventDefault();
       closeUserMenu();
