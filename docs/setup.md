@@ -262,4 +262,5 @@ Things to know:
 ## Related
 
 - [SSH access](ssh-access.md): reaching Pods from an editor or terminal
+- [Speech from inside a Pod](pod-speech.md): letting a Pod's programs use the server's voices
 - [Workspace export](workspace-export.md): backups and offline decryption

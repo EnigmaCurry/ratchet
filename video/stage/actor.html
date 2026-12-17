@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Actor</title>
+  <script src="/stage/prelude.js"></script>
+  <!-- The app's own stylesheet, so the TV set looks as it does in Ratchet. -->
+  <link rel="stylesheet" href="/styles.css" />
+  <style>
+    html, body { height: 100%; overflow: hidden; background: transparent; }
+    body { margin: 0; padding: 0; }
+    /* The dock is fixed to a corner in the app; here it fills the frame. */
+    #avatar-tv-dock {
+      position: absolute !important;
+      inset: 0 !important;
+      width: auto !important;
+      box-sizing: border-box;
+    }
+    .avatar-tv { cursor: default; }
+    /* The video has its own captions and no controls. */
+    .avatar-tv-caption-shell, .avatar-tv-stop { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="avatar-tv-dock" id="avatar-tv-dock"></div>
+  <script type="module" src="/stage/actor.js"></script>
+</body>
+</html>

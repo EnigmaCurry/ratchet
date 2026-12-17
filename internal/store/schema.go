@@ -38,6 +38,7 @@ var schemaStatements = []string{
 		encrypted                   INTEGER NOT NULL DEFAULT 0,
 		encrypted_dek               TEXT NOT NULL DEFAULT '',
 		ssh_enabled                 INTEGER NOT NULL DEFAULT 0,
+		speech_enabled              INTEGER NOT NULL DEFAULT 0,
 		auto_lock_seconds           INTEGER NOT NULL DEFAULT 0,
 		sort_order                  INTEGER NOT NULL DEFAULT 0,
 		preview_key                 TEXT NOT NULL DEFAULT '',

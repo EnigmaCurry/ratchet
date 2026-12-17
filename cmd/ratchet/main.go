@@ -247,6 +247,7 @@ func main() {
 
 	sb.SetVMStatusCallback(func(st model.PodVMStatus) {
 		hub.Publish(model.SSEEvent{Type: "pod_vm_status", PodID: st.PodID, Payload: st})
+		srv.NotePodVMStatus(st)
 	})
 	sb.StartReaper(ctx)
 	vt.StartAutoLocker(ctx, 15*time.Second, func(podID string) {

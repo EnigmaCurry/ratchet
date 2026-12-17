@@ -69,6 +69,13 @@ control is kept in the query string, and the page reloads when a file under
 `web/harness/` is not copied into `internal/ui/dist/`, so it is not part of
 the shipped UI.
 
+## Avatar videos
+
+`just avatar-video render SCRIPT` renders a script of talking avatars to a
+vertical MP4 with word-by-word captions. It is a side project in `video/` that
+reuses `web/avatar.js`; see `video/README.md`. Its tests run with
+`node --test video/lib/lib.test.mjs`.
+
 ## Checks
 
 ```bash

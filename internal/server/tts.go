@@ -296,6 +296,13 @@ func (s *Server) handleUpdateAccountTTSPronunciations(w http.ResponseWriter, r *
 		s.writeStoreError(w, err)
 		return
 	}
+	// The user's running Pods carry a copy for programs that speak for
+	// themselves; bring it up to date without holding up the response.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		s.syncUserPodPronunciations(ctx, user)
+	}()
 	rules, isCustom := tts.ParsePronunciationsJSON(settings.TTSPronunciationsJSON)
 	writeJSON(w, http.StatusOK, model.AccountTTSPronunciationsResponse{
 		User:     user,

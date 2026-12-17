@@ -1,0 +1,6 @@
+# Two-voice example for caramel.py
+MAN (serious): We need to talk about the server room.
+WOMAN: Oh? [excited] Did the new rack arrive? [pause 500] [normal] Sorry, you first.
+MAN (thinking): Well... [pause 1200] [shout] It is on fire!
+WOMAN (happy): Then it is a good thing
+  we kept the backups off site.

@@ -1,0 +1,6 @@
+# A setup file: the cast, and nothing said yet. Each character's brain writes
+# its own lines:  just avatar-video converse video/examples/claude-qwen.setup.txt --render
+@title Claude and Qwen
+@set turns=4 seed=7
+@cast CLAUDE head=ratchet voice=caramel-2-male name=Claude color=#ffc533 brain=claude about="Claude, made by Anthropic, running here through Claude Code"
+@cast QWEN head=crt voice=caramel-2-female name=Qwen color=#5fd7ff brain=openai url=http://127.0.0.1:8012/v1 model=qwen4-35b-a3b about="Qwen, an open-weights model from Alibaba, running on a local machine"

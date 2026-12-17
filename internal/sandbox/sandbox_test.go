@@ -2580,6 +2580,13 @@ func TestReaperAndStatusIgnoreHostPIDDoubleInitAndTini(t *testing.T) {
 	if isSystemAnchorProc(500, "/usr/bin/tini -- python3 app.py") {
 		t.Fatal("user command wrapped in tini should not be classified as system anchor")
 	}
+	// Ratchet's own in-Pod helpers never keep a Pod awake; a user's Python does.
+	if !isSystemAnchorProc(502, `python3 -c import os;exec(os.environ["RATCHET_POD_HELPER"]) `+PodHelperMarker) {
+		t.Fatal("a Ratchet pod helper should be classified as system anchor")
+	}
+	if isSystemAnchorProc(503, "python3 app.py") || isSystemAnchorProc(504, "node "+PodHelperMarker) {
+		t.Fatal("user programs should not be classified as system anchor")
+	}
 	if isSystemAnchorProc(501, "sleep 100") {
 		t.Fatal("sleep 100 should not be classified as system anchor")
 	}

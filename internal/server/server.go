@@ -84,6 +84,17 @@ type Server struct {
 	deps Deps
 	mux  *http.ServeMux
 
+	// Which container of each Pod has had the owner's pronunciation guide
+	// written into it (see pod_pronunciations.go).
+	podPronMu     sync.Mutex
+	podPronSynced map[string]string
+
+	// Speech relays running inside Pods that allow it (see pod_speech.go).
+	podSpeechMu    sync.Mutex
+	podSpeechOn    map[string]bool             // Pod ID -> speech allowed, as last read
+	podSpeech      map[string]*podSpeechBridge // Pod ID -> live relay
+	podSpeechTried map[string]time.Time        // Pod ID -> last attempt to start one
+
 	ttsSummaryMu    sync.Mutex
 	ttsSummaries    map[string]string
 	ttsSummaryOrder []string
@@ -1090,6 +1101,7 @@ type podMutationRequest struct {
 	CPULimitPtr      *float64           `json:"cpu_limit"`
 	MemoryLimitMBPtr *int64             `json:"memory_limit_mb"`
 	SSHEnabledPtr    *bool              `json:"ssh_enabled,omitempty"`
+	SpeechEnabledPtr *bool              `json:"speech_enabled,omitempty"`
 	ExtraPackagesPtr *[]string          `json:"extra_packages,omitempty"`
 }
 
@@ -1223,6 +1235,9 @@ func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.SSHEnabledPtr != nil {
 		req.SSHEnabled = *body.SSHEnabledPtr
+	}
+	if body.SpeechEnabledPtr != nil {
+		req.SpeechEnabled = *body.SpeechEnabledPtr
 	}
 	if body.ExtraPackagesPtr != nil {
 		cleanPkgs, err := model.ValidateAptPackages(*body.ExtraPackagesPtr)
@@ -1417,6 +1432,11 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 	} else {
 		req.SSHEnabled = existing.SSHEnabled
 	}
+	if body.SpeechEnabledPtr != nil {
+		req.SpeechEnabled = *body.SpeechEnabledPtr
+	} else {
+		req.SpeechEnabled = existing.SpeechEnabled
+	}
 	if body.ExtraPackagesPtr != nil {
 		if s.isPodLocked(existing) {
 			s.writeStoreError(w, model.ErrPodLocked)
@@ -1499,6 +1519,13 @@ func (s *Server) handleUpdatePod(w http.ResponseWriter, r *http.Request) {
 		s.deps.Vault.UpdatePodAutoLock(updated.ID, updated.AutoLockSeconds)
 	}
 	updated.Locked = s.isPodLocked(updated)
+	if updated.SpeechEnabled != existing.SpeechEnabled {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			s.syncPodSpeech(ctx, updated, "")
+		}()
+	}
 	if updated.Locked {
 		s.podSSH.ClosePod(updated.ID)
 		s.ClosePodPreviewTunnels(updated.ID)

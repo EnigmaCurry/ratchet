@@ -12412,6 +12412,14 @@ function openPodModal(existing, opts = {}) {
           <div class="small muted" style="margin:2px 0 0 2px">Opt-in native <code>ssh</code> / SFTP / rsync into this Pod over Ratchet's HTTPS ingress — no exposed port 22. Encrypted Pods still require a FIDO2 hardware-key unlock.</div>
           <div id="pod-ssh-hint" hidden></div>
         </div>
+        <div class="speech-access-block" style="margin-bottom:16px">
+          <label class="toggle" style="margin-bottom:8px">
+            <input type="checkbox" name="speech_enabled" ${p.speech_enabled ? "checked" : ""}>
+            <span class="track"></span>
+            <span class="label">Allow speech from this Pod</span>
+          </label>
+          <div class="small muted" style="margin:2px 0 0 2px">Opt-in: programs running in this Pod may use this server's text-to-speech voices. While the Pod runs, Ratchet keeps a relay on the Pod's loopback and writes its address to <code>/workspace/.ratchet/speech.json</code>. Anything that can run in the Pod can then speak; nothing outside it can. Off by default.</div>
+        </div>
         ${isAdmin() ? `
         <label class="toggle" style="margin-bottom:8px">
           <input type="checkbox" name="privileged" ${p.privileged ? "checked" : ""}>
@@ -18904,6 +18912,8 @@ function collectPod(form) {
   };
   const sshCb = form.querySelector('[name="ssh_enabled"]');
   if (sshCb) out.ssh_enabled = sshCb.checked;
+  const speechCb = form.querySelector('[name="speech_enabled"]');
+  if (speechCb) out.speech_enabled = speechCb.checked;
   if (form.querySelector('[name="env"]')) {
     out.env = kvToObj(get("env"));
   }

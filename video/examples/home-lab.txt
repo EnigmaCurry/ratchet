@@ -1,0 +1,118 @@
+# A full-cast piece about the home lab: Ratchet, Docker, d.rymcg.tech,
+# nixos-vm-template, agent-skills, s3-publish.el and Mjolnir, and about how
+# this video itself was made.
+# The Mjolnir integration is discussed as ideas, not as something that exists.
+@title Staff, contractors and a ship
+@set seed=11 gap=350
+@say Mjolnir = Myol neer
+@say mj = em jay
+@say Traefik = Traffic
+@say doctl = doe cuttle
+@say nixos-vm-template = Nix oh ess V M template
+@say NixOS = Nix oh ess
+@say libvirt = lib vert
+@say S3 = S three
+# "live" as in "to live", not as in "a live wire"
+@say actually live = actually liv
+
+# Ten characters on eight kinds of head. RATCHET and NIX wear the same head
+# with a different theme, shape and chest; the single-colour heads each take
+# a theme of their own.
+@cast HARPER head=nixie voice=Harper name=Harper color=#5fd7ff config={"nixieTheme":"cyan"}
+@cast RATCHET head=ratchet voice=caramel-2-male name=Ratchet color=#1fff4a config={"theme":"classic","chestStyle":"reactor"}
+@cast DOCKER head=goldeneye voice="Captain Silas Blackwater" name=Docker color=#38bdf8 config={"preset":"veteran"}
+@cast DRT head=oscilloscope voice=Edwin name=d.rymcg.tech color=#ffb000 config={"scopeTheme":"amber"}
+@cast NIX head=ratchet voice=Hugh name=nixos-vm-template color=#7dd3fc config={"theme":"cobalt","headShape":"savant","torsoShape":"sleek","chestStyle":"icon","chestIcon":"nixos","title":"NIXOS"}
+@cast SKILLS head=cyber voice=Juniper name=agent-skills color=#7dff8a
+@cast S3 head=paddle voice=Pippa name=s3-publish.el color=#ff8a5c
+@cast MJOLNIR head=axiom voice="Sir Bramwell" name=Mjolnir color=#ff4d6d config={"axiomTheme":"crimson"}
+@cast MAEVE head=echo voice=Maeve name=Maeve color=#c9a2ff config={"echoTheme":"purple"}
+@cast DIRECTOR head=trace voice=Imogen name=Director color=#ffe803
+
+HARPER: Welcome. Tonight, the pieces of one home lab explain how they fit together. Ratchet, you first. What are you?
+
+RATCHET (happy): I am a home for AI agents that stay on. You create bots, give them a workspace and a job, and they sleep until something needs them. [pause 300] A message. A webhook. A timer. A finished job.
+
+HARPER: And where do those bots actually live? [cut DOCKER]
+
+DOCKER: In me. Every Pod is one of my containers, with one volume and one private network. When a Pod goes idle, the container goes overboard. The workspace stays in the hold.
+
+RATCHET (thinking): Compute is disposable. The workspace is not.
+
+MAEVE: So one Pod cannot read another Pod's files?
+
+DOCKER: Not its files, not its processes, not its bots. Separate ships.
+
+HARPER: d.rymcg.tech, you have been very quiet.
+
+DRT: I am the reason nobody logs in to the server. I am a collection of Docker Compose projects, and the tools to run them from your workstation. [pause 300] The server only builds and runs what the workstation tells it to.
+
+DRT: Ratchet can sit behind my Traefik, keeping its own TLS the whole way through.
+
+MAEVE: Or an agent can run those tools for you. [cut RATCHET] Which is where this gets interesting.
+
+RATCHET (excited): A bot of mine, in a Pod, with Docker and doctl, deploying services the same way you would.
+
+HARPER: And the workstation itself? Where does that come from? [cut NIX]
+
+NIX: From me. I build immutable NixOS virtual machines, on libvirt or Proxmox. [pause 300] Two disks. A boot disk that is read only, and a data disk for everything you care about.
+
+MAEVE: Read only? Then what happens when I want to install something?
+
+NIX: You change the code, rebuild the image, swap the boot disk, and reboot. [pause 300] No drift. Every machine can be made again from source.
+
+NIX: I also carry profiles for coding agents. A fresh machine, with Claude Code or OpenCode ready to work.
+
+[shot split]
+SKILLS: Which is where I come in. I am a set of skills for those agents. Keep a backlog. Clone with a deploy key. Start a Rust web service from a template. [pause 300] Publish a document.
+
+S3: That last one is mine. I am an Emacs package that publishes any buffer, region, or file to S3, and hands back a link. [pause 300] The address is a salted hash, so only the people you send it to will find it.
+
+S3: Org and Markdown come out as styled web pages.
+
+SKILLS: So an agent can finish its work, publish the write-up, and send you the link.
+
+[shot split]
+HARPER: Which brings us to the newcomer. Mjolnir?
+
+MJOLNIR: I run many coding agents at once, and I keep them working when you walk away. Claude Code, Codex, and others. On a laptop, in a container, over SSH, or on EC2.
+
+MAEVE: That sounds like Ratchet's job.
+
+MJOLNIR: Not quite. My sessions are contractors. They come for one task, and they can move to another machine, or another account, halfway through.
+
+[shot solo]
+RATCHET (serious): And my bots are staff. One conversation, forever, on your own model.
+
+HARPER: So how might the two of you work together? [pause 300] These are ideas, not features.
+
+MJOLNIR: First idea. A Ratchet Pod is a Linux box you can reach over SSH, if you allow it. That makes it a place I could run a session.
+
+RATCHET (thinking): Second idea. One of my bots starts your session with mj new, then waits with mj wait. [pause 500] The bot goes to sleep, and wakes when the work is done.
+
+DOCKER: And I carry the cargo either way.
+
+MAEVE: One objection. Mjolnir, by default you send recent conversation text to a hosted classifier. [cut RATCHET] Ratchet promises that nothing leaves the building.
+
+MJOLNIR: A fair hit. It is one setting, and it can be switched off.
+
+MAEVE: Then switch it off before you come aboard.
+
+HARPER: One last thing. Director, tell them what they are watching.
+
+DIRECTOR: Nobody here was filmed. There is no camera, no actor, and no video model. [pause 300] A language model wrote the script. Speech models read it aloud. The faces are drawn by code, the same avatars that Ratchet's bots wear.
+
+DIRECTOR: The captions follow the audio, word by word. And every frame was rendered in a headless browser, inside a Ratchet Pod.
+
+[shot split]
+RATCHET (happy): Look closely at nixos-vm-template. That is my head, with a different theme, a different shape, and a NixOS badge on the chest.
+
+NIX: I thought we agreed not to mention it.
+
+[shot solo]
+MAEVE: And the takes? Speech models have bad days.
+
+DIRECTOR: Every clip can be auditioned, rolled again, and locked. A person may do that. [pause 300] Tonight, a machine did the first pass.
+
+[shot split]
+HARPER: Staff, contractors, a ship, immutable machines, and a cast that does not exist. We will see what gets built. Good night.

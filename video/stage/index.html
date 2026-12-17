@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Avatar video stage</title>
+  <!-- Addresses here are absolute: this page is also shown as a srcdoc frame, which has no address of its own. -->
+  <script>window.__stage = true;</script>
+  <script src="/stage/prelude.js"></script>
+  <style>
+    /* The stage is 360 by 640 CSS pixels; the renderer captures it at 3x. */
+    html, body { margin: 0; width: 360px; height: 640px; overflow: hidden; }
+    body {
+      position: relative;
+      background: radial-gradient(120% 70% at 50% 28%, #101a2c 0%, #070b14 55%, #020308 100%);
+      color: #fff;
+      font-family: "Inter", "Roboto", "Noto Sans", "DejaVu Sans", "Helvetica Neue", Arial, sans-serif;
+    }
+    body::after { /* faint scanlines over the whole picture */
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: repeating-linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 0 1px, transparent 1px 3px);
+      pointer-events: none;
+    }
+    #title {
+      position: absolute; top: 14px; left: 0; right: 0;
+      text-align: center; font-size: 11px; letter-spacing: 0.28em; text-transform: uppercase;
+      color: rgba(255, 255, 255, 0.45);
+    }
+    iframe.actor {
+      position: absolute; border: 0; background: transparent;
+      visibility: hidden;
+    }
+    iframe.actor.on { visibility: visible; }
+    iframe.actor.dim { filter: brightness(0.6) saturate(0.7); }
+
+    #caption { position: absolute; left: 20px; right: 20px; display: flex; flex-direction: column; align-items: center; }
+    #who {
+      font-size: 12px; font-weight: 700; letter-spacing: 0.22em; text-transform: uppercase;
+      margin-bottom: 8px; color: var(--accent);
+    }
+    #words {
+      text-align: center; font-size: 27px; line-height: 1.24; font-weight: 800;
+      text-wrap: balance; letter-spacing: -0.005em;
+    }
+    #words span { display: inline-block; margin: 0 0.14em; color: rgba(255, 255, 255, 0.34); }
+    #words span.said { color: #fff; }
+    #words span.now {
+      color: var(--accent);
+      text-shadow: 0 0 14px color-mix(in srgb, var(--accent) 55%, transparent);
+    }
+
+    /* Solo: one set on top, captions beneath. */
+    body.solo iframe.actor { left: 14px; top: 44px; width: 332px; height: 332px; }
+    body.solo #caption { top: 398px; height: 220px; justify-content: flex-start; }
+    /* Split: two sets, captions between them. */
+    body.split iframe.actor { left: 68px; width: 224px; height: 224px; }
+    body.split iframe.actor.slot0 { top: 36px; }
+    body.split iframe.actor.slot1 { top: 400px; }
+    body.split #caption { top: 262px; height: 136px; justify-content: center; }
+    body.split #words { font-size: 21px; }
+    body.split #who { display: none; }
+  </style>
+</head>
+<body class="solo">
+  <div id="title"></div>
+  <div id="caption"><div id="who"></div><div id="words"></div></div>
+  <script type="module" src="/stage/stage.js"></script>
+</body>
+</html>
