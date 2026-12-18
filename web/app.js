@@ -3274,29 +3274,7 @@ function purgeLockedPodClientState(podId) {
 
   // Wipe the bot roster from client memory so a locked Pod exposes zero bots.
   if (pod) pod.bots = [];
-  const lockedCache = state.workspaceByPod.get(podId);
-  if (lockedCache) {
-    cancelWorkspaceAutoRefresh(lockedCache);
-    // Every Files view of the Pod closes what it had open.
-    for (const lockedWs of filesViewsOfPod(podId)) {
-      closeWorkspaceFile(lockedWs);
-      lockedWs.pendingTarget = null;
-      lockedWs._revealPath = null;
-      if (lockedWs.selectedPaths) lockedWs.selectedPaths.clear();
-      lockedWs.selectionAnchorPath = "";
-    }
-    lockedCache.dirEntries.clear();
-    lockedCache.dirErrors.clear();
-    lockedCache.loadingDirs.clear();
-    if (lockedCache._dirReqSeq) lockedCache._dirReqSeq.clear();
-    lockedCache._pendingForceHydrate = false;
-    if (lockedCache._pendingForceDirs) lockedCache._pendingForceDirs.clear();
-    if (typeof closeWorkspaceContextMenu === "function") closeWorkspaceContextMenu();
-    lockedCache.rootError = "";
-    lockedCache.locked = true;
-    lockedCache.hydratedTree = false;
-    lockedCache.hydratingTree = false;
-  }
+  purgeLockedPodFiles(podId);
   teardownPodPreviewForLock(podId);
   disposePodTerminals(podId, { status: "locked" });
   const paneEl = $("#workspace-pane");
@@ -17140,6 +17118,32 @@ function openUnlockPodModal(podId, onUnlocked) {
       }
     },
   });
+}
+
+// A Pod locked: its Files cache drops every listing, and every Files view of
+// the Pod (the sidebar's and each tile's) closes what it had open.
+function purgeLockedPodFiles(podId) {
+  const lockedCache = state.workspaceByPod.get(podId);
+  if (!lockedCache) return;
+  cancelWorkspaceAutoRefresh(lockedCache);
+  for (const lockedWs of filesViewsOfPod(podId)) {
+    closeWorkspaceFile(lockedWs);
+    lockedWs.pendingTarget = null;
+    lockedWs._revealPath = null;
+    if (lockedWs.selectedPaths) lockedWs.selectedPaths.clear();
+    lockedWs.selectionAnchorPath = "";
+  }
+  lockedCache.dirEntries.clear();
+  lockedCache.dirErrors.clear();
+  lockedCache.loadingDirs.clear();
+  if (lockedCache._dirReqSeq) lockedCache._dirReqSeq.clear();
+  lockedCache._pendingForceHydrate = false;
+  if (lockedCache._pendingForceDirs) lockedCache._pendingForceDirs.clear();
+  if (typeof closeWorkspaceContextMenu === "function") closeWorkspaceContextMenu();
+  lockedCache.rootError = "";
+  lockedCache.locked = true;
+  lockedCache.hydratedTree = false;
+  lockedCache.hydratingTree = false;
 }
 
 function resetUnlockedWorkspaceState(podId) {

@@ -53,6 +53,8 @@ func TestFilesTilesVM(t *testing.T) {
 		slice("function isAnyFilesViewVisibleForPod(podId)", "function isWorkspaceFilesVisibleForPod(podId)"),
 		slice("function placeToolTileBeside(", "// ---- Files tiles ----"),
 		slice("// ---- Files tiles ----", "function renderMain("),
+		slice("// A Pod locked: its Files cache drops", "function resetUnlockedWorkspaceState(podId)"),
+		"const normalizeWorkspaceDirPath = (p) => p;",
 	}, "\n")
 
 	script := `
@@ -63,6 +65,13 @@ const locked = new Set();
 const fetches = [];
 const renders = [];
 const calls = { toast: [], wsView: [], unlock: [], render: 0, layout: [] };
+const gone = new Set();
+const observers = [];
+class FakeResizeObserver {
+  constructor(cb) { this.cb = cb; this.disconnected = false; observers.push(this); }
+  observe() {}
+  disconnect() { this.disconnected = true; }
+}
 const listing = (dir) => [{ name: "a.md", path: dir + "/a.md", is_dir: false, size: 1 }, { name: "b.txt", path: dir + "/b.txt", is_dir: false, size: 1 }];
 const sidebarHost = { id: "ws-files-host", dataset: {}, innerHTML: "", isConnected: true, closest: () => null };
 const sb = {
@@ -83,8 +92,11 @@ const sb = {
   isWorkspaceFilesVisibleForPod: (podId) => sb.sidebarVisible && podId === sb.selectedPodId,
   fetchWorkspaceDir: (podId, dir) => {
     fetches.push(podId + ":" + dir);
+    if (gone.has(dir)) return Promise.reject(new Error("404 not found"));
     return Promise.resolve(listing(dir));
   },
+  ResizeObserver: FakeResizeObserver,
+  ensureWorkspaceDir() {},
   wsSignature: (pod, ws) => JSON.stringify([pod.id, Boolean(ws.locked || locked.has(pod.id)), ws.hydratedTree, ws.hydratingTree, ws.filePath, [...ws.dirEntries.keys()].sort(), [...ws.openDirs].sort()]),
   renderWorkspacePane: (pod, ws) => {
     const h = sb.filesViewHost(ws);
@@ -100,7 +112,6 @@ const sb = {
   closeWorkspaceFile: (ws) => { ws.filePath = ""; ws.dirPath = ""; ws.file = null; },
   closeWorkspaceContextMenu() {},
   cancelWorkspaceAutoRefresh() {},
-  ensureWorkspaceDir() {},
   flushWorkspaceAutoRefresh() {},
   openWorkspaceTarget: (podId, path, opts) => { opts.view.filePath = path; },
   isDemoMode: () => false,
@@ -229,14 +240,34 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   assert.deepEqual(fetches, ["p1:/workspace"]);
   assert.equal(A.host.innerHTML, "file= rows=a.md,b.txt");
 
+  // ---- Lock purge (purgeLockedPodClientState's Files part): every view of the
+  // Pod, the tiles' too, closes its file and selection.
+  va.filePath = "/workspace/a.md";
+  va.selectedPaths.add("/workspace/a.md");
+  vb.filePath = "/workspace/b.txt";
+  run("getWsState")("p1").filePath = "/workspace/b.txt";
+  run("purgeLockedPodFiles")("p1");
+  assert.equal(va.filePath, "", "a tile's view closes its file on lock");
+  assert.equal(va.selectedPaths.size, 0, "a tile's selection is cleared on lock");
+  assert.equal(vb.filePath, "");
+  assert.equal(run("getWsState")("p1").filePath, "");
+  assert.equal(run("getWsPodCache")("p1").locked, true);
+  run("getWsPodCache")("p1").locked = false;
+  fetches.length = 0;
+  run("syncFilesTiles")();
+  await flush();
+
   // ---- A hidden tile is not drawn.
   const C = tileEl("C");
   C.host.closest = (s) => (s === "[hidden]" ? {} : null);
   reconcile(C, "p1");
   assert.equal(C.host.innerHTML, "", "a tile in a hidden branch is not drawn");
 
-  // ---- Closing a tile forgets its views only.
+  // ---- Closing a tile forgets its views only, and stops watching its size.
+  const roB = observers.filter((o) => !o.disconnected);
+  assert.ok(roB.length >= 2, "each Files tile watches its size");
   run("disposeFilesTile")("B");
+  assert.equal(observers.filter((o) => o.disconnected).length, 1, "B's ResizeObserver is disconnected");
   assert.ok(!run("filesTileHosts").has("B"));
   assert.ok(![...sb.state.filesViews.values()].some((w) => w.viewId === "B"), "B's views are gone");
   assert.ok([...sb.state.filesViews.values()].some((w) => w.viewId === "A"), "A's view stays");
@@ -271,6 +302,201 @@ const view = (id, podId) => run("getFilesView")(id, podId);
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("Files tiles VM test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "ok") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}
+
+// Pod and view targeting from a Files tile: a tree drag never moves files
+// between Pods; a desktop drop, the Delete key, Escape and the context menu
+// act on the tile's own view and Pod, never on the selected Pod's sidebar view.
+func TestFilesTilesTargetingVM(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app.js", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js: status = %d", rec.Code)
+	}
+	appJS := rec.Body.String()
+	nodeBin := findNodeBinary()
+	if nodeBin == "" {
+		t.Skip("node binary not available for the Files tiles targeting VM test")
+	}
+	slice := func(startMarker, endMarker string) string {
+		t.Helper()
+		s := strings.Index(appJS, startMarker)
+		if s < 0 {
+			t.Fatalf("app.js missing start marker %q", startMarker)
+		}
+		e := strings.Index(appJS[s:], endMarker)
+		if e <= 0 {
+			t.Fatalf("app.js missing end marker %q after %q", endMarker, startMarker)
+		}
+		return appJS[s : s+e]
+	}
+	code := strings.Join([]string{
+		slice("const WS_DRAG_MIME =", "const WORKSPACE_AUTOREFRESH_DEBOUNCE_MS"),
+		slice("function getWsState(podId)", "function cancelWorkspaceAutoRefresh(ws)"),
+		slice("function hasWsPathDrag(e)", "function clearChatWorkspaceDropHighlight()"),
+		slice("function startWorkspaceTreeRowDrag(", "function wireWorkspaceDragDrop()"),
+		slice("// The Files tile view a drag event is over", "function clearSidebarReorderHighlights()"),
+		slice("function closeWorkspaceContextMenu()", "async function confirmWorkspaceDelete()"),
+	}, "\n")
+
+	script := `
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+
+// A small DOM: elements with classes, dataset, parents and a closest() that
+// understands the compound selectors the Files code uses.
+const attrName = (k) => "data-" + k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+function matchesCompound(el, sel) {
+  const m = sel.trim().match(/^([a-z]+)?((?:[.#][\w-]+|\[[^\]]+\])*)$/i);
+  if (!m) return false;
+  if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+  for (const part of m[2].match(/[.#][\w-]+|\[[^\]]+\]/g) || []) {
+    if (part[0] === ".") { if (!el.classes.has(part.slice(1))) return false; }
+    else if (part[0] === "#") { if (el.id !== part.slice(1)) return false; }
+    else {
+      const [, name, val] = part.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/) || [];
+      if (!name) return false;
+      const attrs = {};
+      for (const [k, v] of Object.entries(el.dataset)) attrs[attrName(k)] = String(v);
+      if (!(name in attrs)) return false;
+      if (val !== undefined && attrs[name] !== val) return false;
+    }
+  }
+  return true;
+}
+function matches(el, selList) { return selList.split(",").some((s) => matchesCompound(el, s)); }
+function mk(tag, cls, dataset, parent, id) {
+  const el = {
+    tagName: tag.toUpperCase(), id: id || "", classes: new Set(cls.split(" ").filter(Boolean)), dataset: dataset || {},
+    parentNode: parent || null, children: [], innerHTML: "", isConnected: true, style: {},
+    classList: { add: (...c) => c.forEach((x) => el.classes.add(x)), remove: (...c) => c.forEach((x) => el.classes.delete(x)), contains: (c) => el.classes.has(c) },
+    closest(sel) { for (let cur = el; cur; cur = cur.parentNode) if (cur.matches && matches(cur, sel)) return cur; return null; },
+    matches(sel) { return matches(el, sel); },
+    contains(o) { for (let cur = o; cur; cur = cur.parentNode) if (cur === el) return true; return false; },
+    querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) { const out = []; const walk = (n) => { for (const c of n.children) { if (matches(c, sel)) out.push(c); walk(c); } }; walk(el); return out; },
+    focus() { sb.document.activeElement = el; },
+    setAttribute() {}, getBoundingClientRect: () => ({ width: 180, height: 60 }), remove() {},
+  };
+  if (parent) parent.children.push(el);
+  return el;
+}
+function filesHost(viewId, podId, sidebar) {
+  const tile = sidebar ? null : mk("section", "chat-tile tool-tile kind-files", { tileId: viewId, filesView: viewId });
+  const host = sidebar
+    ? mk("div", "ws-files-host", {}, null, "ws-files-host")
+    : mk("div", "ws-files-host files-tile-host", { filesView: viewId, viewPodId: podId }, tile);
+  const rail = mk("div", "ws-tree-rail ws-tree-col", {}, host);
+  const scroll = mk("div", "ws-tree-scroll", {}, rail);
+  const dir = mk("button", "ws-tree-row ws-tree-dir", { path: "/workspace/docs", kind: "dir" }, scroll);
+  const file = mk("button", "ws-tree-row ws-tree-file", { path: "/workspace/a.txt", kind: "file" }, scroll);
+  return { tile, host, dir, file };
+}
+
+const pods = [{ id: "p1", slug: "web" }, { id: "p2", slug: "infra" }];
+const calls = { move: [], upload: [], modal: [], cleared: [] };
+const sb = {
+  state: { pods, workspaceByPod: new Map(), filesViews: new Map() },
+  document: { activeElement: null, body: { appendChild() {} }, createElement: (tag) => mk(tag, ""), querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+  window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+  storageGet: () => null, clampWorkspaceGalleryZoom: (n) => n, loadPersistedOpenDirsForPod: () => [],
+  selectedPod: () => pods[0],
+  isPodLocked: () => false,
+  isWorkspaceFilesVisible: () => false,
+  isWorkspaceFilesVisibleForPod: () => false,
+  workspaceFilesHost: () => side.host,
+  $: (sel) => (sel === "#workspace-pane" ? { hidden: true } : null),
+  canMutatePodWorkspace: (pod) => Boolean(pod),
+  isValidWorkspaceTreeMoveDrop: () => true,
+  isValidSelectableWorkspacePath: (p) => typeof p === "string" && p.startsWith("/workspace/"),
+  normalizeWorkspaceDirPath: (p) => p,
+  dedupeWorkspaceDescendantPaths: (p) => p,
+  getVisibleWorkspaceTreePaths: () => [],
+  parentDir: (p) => p.slice(0, p.lastIndexOf("/")) || "/workspace",
+  hasWsToolDrag: () => false,
+  clearChatWorkspaceDropHighlight() {},
+  openWorkspaceMoveModal: (pod, paths, dest, view) => calls.move.push({ podId: pod.id, dest, viewId: view && view.viewId }),
+  uploadDroppedItemsToWorkspace: (pod, dir, opts) => calls.upload.push({ podId: pod && pod.id, dir, viewId: opts.view && opts.view.viewId }),
+  openModal: (title) => calls.modal.push(title),
+  clearWorkspaceTreeSelection: (ws) => calls.cleared.push(ws.viewId + "@" + ws.podId),
+  isModalOpen: () => false,
+  renderWorkspaceTree() {}, renderWorkspacePane() {}, renderWorkspaceViewer() {},
+  renderWorkspacePaneIfVisible() {}, renderWorkspaceTreeIfVisible() {}, renderWorkspaceViewerIfVisible() {},
+  esc: (s) => String(s), escAttr: (s) => String(s),
+  wsContextMenuDomContains: () => false, resolveWsContextMenuScrollAnchor: () => null,
+};
+vm.createContext(sb);
+vm.runInContext(process.env.SEC_CODE, sb);
+const run = (src) => vm.runInContext(src, sb);
+const side = filesHost("sidebar", "p1", true);
+const T = filesHost("T", "p2");
+run("filesTileHosts").set("T", T.host);
+const tileView = run("getFilesView")("T", "p2");
+const sideView = run("getWsState")("p1");
+const dt = (types, extra = {}) => Object.assign({ types, getData: () => "", dropEffect: "", files: [], items: [] }, extra);
+const ev = (target, dataTransfer, extra = {}) => Object.assign({ target, dataTransfer, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} }, extra);
+const MOVE = run("WS_TREE_MOVE_MIME");
+
+// ---- Drag-move: refused between Pods, offered within the tile's Pod.
+run('wsTreeDrag = { podId: "p1", paths: ["/workspace/a.txt"] }');
+let e = ev(T.dir, dt([MOVE]));
+assert.equal(run("handleWorkspaceTreeMoveDragOver")(e, T.host), false, "a row of p1 over a p2 tile: no move");
+assert.equal(e.dataTransfer.dropEffect, "none");
+assert.equal(e.defaultPrevented, false);
+e = ev(T.dir, dt([MOVE]));
+assert.equal(run("handleWorkspaceTreeMoveDrop")(e, T.host), false, "a drop between Pods is refused");
+assert.deepEqual(calls.move, []);
+run('wsTreeDrag = { podId: "p2", paths: ["/workspace/a.txt"] }');
+e = ev(T.dir, dt([MOVE]));
+assert.equal(run("handleWorkspaceTreeMoveDragOver")(e, T.host), true, "same Pod: the move is offered");
+assert.equal(e.dataTransfer.dropEffect, "move");
+e = ev(T.dir, dt([MOVE]));
+assert.equal(run("handleWorkspaceTreeMoveDrop")(e, T.host), true);
+assert.deepEqual(calls.move, [{ podId: "p2", dest: "/workspace/docs", viewId: "T" }], "the move modal is the tile's Pod and view");
+run("wsTreeDrag = null");
+
+// ---- Desktop files dropped on the tile go to its Pod and view.
+e = ev(T.dir, dt(["Files"]));
+run("handleFilesTileDrop")(e, T.tile);
+assert.deepEqual(calls.upload, [{ podId: "p2", dir: "/workspace/docs", viewId: "T" }]);
+
+// ---- Delete key in the tile's tree: the delete modal is the tile's Pod and view.
+tileView.selectedPaths = new Set(["/workspace/a.txt"]);
+sb.document.activeElement = T.file;
+e = ev(T.file, null, { key: "Delete" });
+assert.equal(run("handleWorkspaceTreeKeydown")(e), true, "Delete in a tile opens the delete modal");
+assert.equal(run("pendingWsModalOp").podId, "p2", "the delete modal deletes in the tile's Pod");
+assert.equal(run("pendingWsModalOp").view, tileView, "and refreshes from the tile's view");
+assert.deepEqual(Array.from(run("pendingWsModalOp").paths), ["/workspace/a.txt"]);
+run("pendingWsModalOp = null");
+
+// ---- Escape clears the tile's selection, not the sidebar's.
+sideView.selectedPaths = new Set(["/workspace/x"]);
+e = ev(T.file, null, { key: "Escape" });
+assert.equal(run("handleWorkspaceTreeKeydown")(e), true);
+assert.deepEqual(calls.cleared, ["T@p2"]);
+
+// ---- Context menu on a tile row: the tile's view and Pod.
+tileView.selectedPaths = new Set();
+e = ev(T.file, null, { clientX: 10, clientY: 10 });
+assert.equal(run("handleWorkspaceTreeContextMenu")(e), true);
+const menu = run("activeWsContextMenu");
+assert.equal(menu.podId, "p2");
+assert.equal(menu.view, tileView, "the context menu acts on the tile's view");
+assert.deepEqual(Array.from(menu.paths), ["/workspace/a.txt"]);
+assert.ok(tileView.selectedPaths.has("/workspace/a.txt") && !sideView.selectedPaths.has("/workspace/a.txt"), "the right-click selects in the tile only");
+run("closeWorkspaceContextMenu()");
+console.log("ok");
+`
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(os.Environ(), "SEC_CODE="+code)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Files tiles targeting VM test failed: %v\n%s", err, out)
 	}
 	if !strings.Contains(string(out), "ok") {
 		t.Fatalf("unexpected output: %s", out)
