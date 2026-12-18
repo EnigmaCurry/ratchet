@@ -115,13 +115,112 @@ export function findToolTileLeaf(node, kind, podId) {
 }
 
 // A terminal tile's tmux view id: the tile id itself when it is a valid view id
-// ([A-Za-z0-9_-], 1 to 40), otherwise a cleaned, shortened copy. "sidebar" is
-// the right sidebar terminal's own view, so a grid tile never gets it.
+// ([A-Za-z0-9_-], 1 to 40), otherwise a cleaned, shortened copy. The terminal
+// migrated from the old right sidebar has the id "sidebar", so it keeps the
+// sidebar's view ("v-sidebar" in the Pod) and the window it was on.
 export function terminalViewIdForTile(tileId) {
   let v = String(tileId || "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40);
   if (!v) v = "tile";
-  if (v === "sidebar") v = "g-sidebar";
   return v;
+}
+
+// The id of the terminal tile migrated from the old right sidebar (its tmux
+// view was "sidebar"); see migrateSidebarLayout.
+export const SIDEBAR_TERMINAL_TILE_ID = "sidebar";
+
+// Share of the screen the old right sidebar took when the user had not dragged
+// its edge (styles.css gave it about 34% of the window, 54% with a side-by-side
+// split inside it).
+const SIDEBAR_DEFAULT_SHARE = 0.34;
+const SIDEBAR_DEFAULT_SHARE_WIDE = 0.54;
+
+function sidebarTreeHasHorizontalSplit(node) {
+  if (!node || typeof node !== "object" || node.type !== "split") return false;
+  return node.dir === "horizontal" || sidebarTreeHasHorizontalSplit(node.a) || sidebarTreeHasHorizontalSplit(node.b);
+}
+
+// The old right sidebar's tool tree ({type:"leaf", id, tool} leaves, splits as
+// here) as tool tile leaves that follow the focused chat. `podId` is the Pod
+// they show now (a tool leaf always names one). Unknown tools, a tool seen
+// twice, and Preview when `allowPreview` is false or `skipPreview` is set are
+// dropped; single-child splits collapse.
+function sidebarTreeToToolTiles(node, ctx) {
+  if (!node || typeof node !== "object" || Array.isArray(node)) return null;
+  if (node.type === "leaf") {
+    const tool = typeof node.tool === "string" ? node.tool : "";
+    if (!TOOL_TILE_KINDS.includes(tool) || ctx.seen.has(tool)) return null;
+    if (tool === "preview" && (!ctx.allowPreview || ctx.skipPreview)) return null;
+    ctx.seen.add(tool);
+    const id = tool === "terminal" && !ctx.ids.has(SIDEBAR_TERMINAL_TILE_ID) ? SIDEBAR_TERMINAL_TILE_ID : undefined;
+    return createToolTileLeaf(tool, ctx.podId, { id, follow: true });
+  }
+  if (node.type === "split") {
+    const a = sidebarTreeToToolTiles(node.a, ctx);
+    const b = sidebarTreeToToolTiles(node.b, ctx);
+    if (!a || !b) return a || b;
+    return {
+      type: "split",
+      id: nextTileNodeId("split"),
+      dir: node.dir === "vertical" ? "vertical" : "horizontal",
+      ratio: clampTileRatio(node.ratio),
+      a,
+      b,
+    };
+  }
+  return null;
+}
+
+// One-time move of the old right sidebar's tools into the grid. `rawLayout` is
+// the stored value of ratchet.wsTileLayout ({ root, lastFocusedTool } as JSON,
+// or null), `chatRoot` the grid as it is. Opts: `podId` (the focused chat's Pod,
+// which the migrated tiles follow), `splitPx` (the sidebar's dragged width, or
+// null), `shellWidth` (the width the grid and sidebar shared), `allowPreview`.
+// Returns { root, status }:
+//   - "moved": the sidebar's tools sit on the right of the grid in a horizontal
+//     split, in their old arrangement, the chat side keeping the width it had
+//     (1 - splitPx / shellWidth, or the sidebar's default share);
+//   - "none": nothing to move (no stored layout, the sidebar hidden, unreadable
+//     JSON, no usable tool); `root` is `chatRoot`;
+//   - "wait": the sidebar had tools but no Pod is known yet to show them; call
+//     again once the Pods are loaded.
+// A Preview the grid already has for `podId` is kept and the sidebar's dropped
+// (one Preview tile per Pod); the terminal takes the id "sidebar" so it keeps
+// the sidebar's tmux view.
+export function migrateSidebarLayout(chatRoot, rawLayout, opts = {}) {
+  const none = { root: chatRoot || null, status: "none" };
+  if (rawLayout === null || rawLayout === undefined || rawLayout === "") return none;
+  let parsed;
+  try {
+    parsed = typeof rawLayout === "string" ? JSON.parse(rawLayout) : rawLayout;
+  } catch {
+    return none;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return none;
+  const oldRoot = parsed.root;
+  if (!oldRoot || typeof oldRoot !== "object") return none;
+  const podId = String(opts.podId || "");
+  const ids = new Set(collectTileLeaves(chatRoot).map((l) => l.id));
+  const ctx = {
+    podId: podId || "pending",
+    allowPreview: opts.allowPreview !== false,
+    skipPreview: Boolean(podId) && Boolean(findToolTileLeaf(chatRoot, "preview", podId)),
+    seen: new Set(),
+    ids,
+  };
+  const tools = sidebarTreeToToolTiles(oldRoot, ctx);
+  if (!tools) return none;
+  if (!podId) return { root: chatRoot || null, status: "wait" };
+  if (!chatRoot) return { root: tools, status: "moved" };
+  const splitPx = Number(opts.splitPx);
+  const shellWidth = Number(opts.shellWidth);
+  let share = sidebarTreeHasHorizontalSplit(oldRoot) ? SIDEBAR_DEFAULT_SHARE_WIDE : SIDEBAR_DEFAULT_SHARE;
+  if (Number.isFinite(splitPx) && splitPx > 0 && Number.isFinite(shellWidth) && shellWidth > 0) {
+    share = splitPx / shellWidth;
+  }
+  return {
+    root: { type: "split", id: nextTileNodeId("split"), dir: "horizontal", ratio: clampTileRatio(1 - share), a: chatRoot, b: tools },
+    status: "moved",
+  };
 }
 
 export function findTileLeafById(node, tileId) {

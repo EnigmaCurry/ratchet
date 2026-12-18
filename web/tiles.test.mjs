@@ -85,9 +85,10 @@ test("terminal view ids are valid tmux view ids", () => {
   for (const id of ["leaf-3-abc12", "terminal-12-x9y8z", "", "a b/c;d", "x".repeat(80), "sidebar"]) {
     const v = T.terminalViewIdForTile(id);
     assert.match(v, ok, id);
-    assert.notEqual(v, "sidebar");
   }
   assert.equal(T.terminalViewIdForTile("terminal-12-x9y8z"), "terminal-12-x9y8z");
+  // The terminal migrated from the old sidebar keeps the sidebar's view.
+  assert.equal(T.terminalViewIdForTile(T.SIDEBAR_TERMINAL_TILE_ID), "sidebar");
 });
 
 test("tool drops: new tiles split, open ones move or swap, never replace", () => {
@@ -239,12 +240,11 @@ test("stored tool ids that clean to one view id get fresh ids", () => {
   for (const l of leaves) {
     assert.equal(T.terminalViewIdForTile(l.id), l.id, "a kept or fresh id is its own view id");
     assert.match(l.id, ok);
-    assert.notEqual(l.id, "sidebar");
   }
   // Valid, unique ids are kept as they are.
   const kept = leaves.map((l) => l.id);
-  for (const id of ["g-sidebar", "x_y", "t1"]) assert.ok(kept.includes(id), id);
-  for (const id of ["sidebar", "x.y", "bad\"id"]) assert.ok(!kept.includes(id), id);
+  for (const id of ["sidebar", "g-sidebar", "x_y", "t1"]) assert.ok(kept.includes(id), id);
+  for (const id of ["x.y", "bad\"id"]) assert.ok(!kept.includes(id), id);
 });
 
 test("a following tile of a deleted Pod moves to the fallback chat's Pod", () => {
@@ -267,4 +267,82 @@ test("a following tile of a deleted Pod moves to the fallback chat's Pod", () =>
   // Second pass keeps the one-preview-per-Pod rule.
   const two = split("s", "horizontal", 0.5, prev("p1", "pod-y"), { type: "leaf", id: "p2", kind: "preview", podId: "pod-x", follow: true });
   assert.deepEqual(T.collectToolTileLeaves(T.repointFollowingToolLeaves(two, podExists, "pod-y")).map((l) => l.id), ["p1"]);
+});
+
+// ---- Moving the old right sidebar's tools into the grid (stage 2) ----------
+const wsLeaf = (id, tool) => ({ type: "leaf", id, tool });
+const wsLayout = (root) => JSON.stringify({ root, lastFocusedTool: "files" });
+const shape = (n) =>
+  !n ? "" : n.type === "leaf" ? (n.kind ? `${n.kind}${n.follow ? "~" : ""}@${n.podId}` : `chat:${n.botId}`) : `${n.dir[0]}(${shape(n.a)},${shape(n.b)})`;
+const chatOne = leaf("ca", "bot-a", { podId: "pod-1" });
+
+test("sidebar migration: one tool goes on the right, following, with the chat's width kept", () => {
+  const r = T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "pod-1", splitPx: 400, shellWidth: 1600 });
+  assert.equal(r.status, "moved");
+  assert.equal(shape(r.root), "h(chat:bot-a,files~@pod-1)");
+  assert.equal(r.root.ratio, 0.75); // 1 - 400 / 1600
+  assert.equal(r.root.a, chatOne, "the chat tree is kept as it is");
+  assert.equal(r.root.b.follow, true);
+  // Without a dragged width the sidebar's default share applies.
+  const d = T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "pod-1", splitPx: null, shellWidth: 1600 });
+  assert.ok(Math.abs(d.root.ratio - 0.66) < 1e-9, String(d.root.ratio));
+  // The ratio stays in range.
+  const wide = T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "pod-1", splitPx: 1590, shellWidth: 1600 });
+  assert.equal(wide.root.ratio, T.CHAT_TILE_RATIO_MIN);
+});
+
+test("sidebar migration: a side-by-side split of two keeps its arrangement and ratio", () => {
+  const old = split("ws", "horizontal", 0.4, wsLeaf("w1", "files"), wsLeaf("w2", "terminal"));
+  const r = T.migrateSidebarLayout(chatOne, wsLayout(old), { podId: "pod-1", splitPx: null, shellWidth: 1600 });
+  assert.equal(shape(r.root), "h(chat:bot-a,h(files~@pod-1,terminal~@pod-1))");
+  assert.equal(r.root.b.ratio, 0.4);
+  assert.ok(Math.abs(r.root.ratio - 0.46) < 1e-9, "a side-by-side sidebar was wider by default");
+  // The terminal keeps the sidebar's tmux view.
+  assert.equal(r.root.b.b.id, "sidebar");
+  assert.equal(T.terminalViewIdForTile(r.root.b.b.id), "sidebar");
+  // The result survives a save and load.
+  const back = T.sanitizeTileTreeFromJSON(JSON.parse(JSON.stringify(r.root)));
+  assert.equal(shape(back), shape(r.root));
+  assert.equal(T.findTileLeafById(back, "sidebar").kind, "terminal");
+});
+
+test("sidebar migration: a stacked split of three, with a multi-chat grid", () => {
+  const old = split("ws1", "vertical", 0.3, wsLeaf("w1", "preview"), split("ws2", "vertical", 0.5, wsLeaf("w2", "files"), wsLeaf("w3", "terminal")));
+  const chats = split("cs", "vertical", 0.5, leaf("ca", "bot-a", { podId: "pod-1" }), leaf("cb", "bot-b", { podId: "pod-2" }));
+  const r = T.migrateSidebarLayout(chats, wsLayout(old), { podId: "pod-1", splitPx: 500, shellWidth: 1000 });
+  assert.equal(shape(r.root), "h(v(chat:bot-a,chat:bot-b),v(preview~@pod-1,v(files~@pod-1,terminal~@pod-1)))");
+  assert.equal(r.root.ratio, 0.5);
+  assert.equal(r.root.b.ratio, 0.3);
+  // Preview is dropped when the server has it off.
+  const noPv = T.migrateSidebarLayout(chats, wsLayout(old), { podId: "pod-1", allowPreview: false });
+  assert.equal(shape(noPv.root.b), "v(files~@pod-1,terminal~@pod-1)");
+  // A Preview tile the grid has for the Pod already wins (one per Pod).
+  const withPv = split("g", "horizontal", 0.5, chats, { type: "leaf", id: "pv", kind: "preview", podId: "pod-1" });
+  const r2 = T.migrateSidebarLayout(withPv, wsLayout(old), { podId: "pod-1" });
+  assert.equal(T.collectToolTileLeaves(r2.root, "preview").length, 1);
+  assert.equal(T.collectToolTileLeaves(r2.root, "preview")[0].id, "pv");
+});
+
+test("sidebar migration: hidden, empty, corrupt and Pod-less layouts", () => {
+  for (const raw of [null, "", wsLayout(null), "{not json", "[]", JSON.stringify({ root: wsLeaf("w", "nonsense") }), JSON.stringify({ lastFocusedTool: "files" })]) {
+    const r = T.migrateSidebarLayout(chatOne, raw, { podId: "pod-1" });
+    assert.equal(r.status, "none", String(raw));
+    assert.equal(r.root, chatOne, "the grid is left alone: " + raw);
+  }
+  // Tools but no Pod to show them yet: try again later.
+  const w = T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "" });
+  assert.equal(w.status, "wait");
+  assert.equal(w.root, chatOne);
+  // No chat yet: the tools alone (a chat is added on their left when a bot is selected).
+  const solo = T.migrateSidebarLayout(null, wsLayout(wsLeaf("w1", "terminal")), { podId: "pod-1" });
+  assert.equal(shape(solo.root), "terminal~@pod-1");
+  // Duplicate tools in a damaged tree are dropped.
+  const dup = T.migrateSidebarLayout(chatOne, wsLayout(split("s", "horizontal", 0.5, wsLeaf("a", "files"), wsLeaf("b", "files"))), { podId: "pod-1" });
+  assert.equal(shape(dup.root), "h(chat:bot-a,files~@pod-1)");
+  // A grid tile already named "sidebar" keeps its id; the terminal gets another.
+  const taken = split("g", "horizontal", 0.5, chatOne, { type: "leaf", id: "sidebar", kind: "files", podId: "pod-2" });
+  const t = T.migrateSidebarLayout(taken, wsLayout(wsLeaf("w", "terminal")), { podId: "pod-1" });
+  const terms = T.collectToolTileLeaves(t.root, "terminal");
+  assert.equal(terms.length, 1);
+  assert.notEqual(terms[0].id, "sidebar");
 });
