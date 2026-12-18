@@ -30547,9 +30547,29 @@ if (typeof document !== "undefined" && document && typeof document.addEventListe
   const setUiDragging = (on) => {
     if (document.body && document.body.classList) document.body.classList.toggle("ui-dragging", on);
   };
-  document.addEventListener("dragstart", () => setUiDragging(true), true);
+  // A source re-rendered mid-drag (a bot row redrawn by an event) gets its
+  // dragend while out of the document, where these listeners cannot see it:
+  // listen on the source itself too, and let a later press clear what is left.
+  const endUiDrag = () => {
+    setUiDragging(false);
+    if (document.body && document.body.classList && document.body.classList.contains("ws-tool-dragging")) {
+      cleanupWsToolDragUI();
+    }
+  };
+  document.addEventListener(
+    "dragstart",
+    (e) => {
+      setUiDragging(true);
+      const src = e && e.target;
+      if (src && typeof src.addEventListener === "function") {
+        src.addEventListener("dragend", () => { if (!src.isConnected) endUiDrag(); }, { once: true });
+      }
+    },
+    true
+  );
   document.addEventListener("dragend", () => setUiDragging(false), true);
   document.addEventListener("drop", () => setUiDragging(false), true);
+  document.addEventListener("pointerdown", endUiDrag, true);
 }
 
 function observeTerminalResize(ctrl) {
