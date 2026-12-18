@@ -2,7 +2,9 @@ package model
 
 import (
 	"context"
+	"errors"
 	"io"
+	"time"
 )
 
 // WebSearcher queries SearXNG when configured.
@@ -229,6 +231,19 @@ type PreviewDriveResult struct {
 type PreviewController interface {
 	DrivePodPreview(ctx context.Context, pod Pod, req PreviewDriveRequest) (PreviewDriveResult, error)
 }
+
+// ShaderRenderer is an optional SandboxManager capability used by the
+// shader_screenshot and shader_filmstrip bot tools: it loads a self-contained
+// harness page in a fresh, short-lived headless Chromium inside the Pod's own
+// container (software WebGL2 via SwiftShader, no GPU device, no network),
+// kills it after timeout, and returns Chromium's --dump-dom output (at most
+// maxOutput bytes). Locked encrypted Pods return ErrPodLocked.
+type ShaderRenderer interface {
+	RenderShaderPage(ctx context.Context, pod Pod, page []byte, timeout time.Duration, maxOutput int) ([]byte, error)
+}
+
+// ErrShaderTimeout reports a shader render killed at its wall-clock timeout.
+var ErrShaderTimeout = errors.New("shader render timed out and was killed")
 
 // PreviewPortValidator is an optional capability on PreviewController used to
 // reject internal reserved ports (such as a Pod's active CDP debugging port)

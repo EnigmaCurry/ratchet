@@ -142,8 +142,11 @@ type podState struct {
 	// buildMu serializes per-Pod derived image builds without holding ps.mu
 	// across long network apt builds. Lock hierarchy: ps.mu (optional) -> ps.buildMu;
 	// never acquire ps.mu while holding ps.buildMu.
-	buildMu       sync.Mutex
-	cdpMu         sync.Mutex
+	buildMu sync.Mutex
+	cdpMu   sync.Mutex
+	// shaderMu serializes shader renders (RenderShaderPage) per Pod; never
+	// held together with ps.mu.
+	shaderMu      sync.Mutex
 	cdpPort       int
 	pod           model.Pod
 	containerID   string
