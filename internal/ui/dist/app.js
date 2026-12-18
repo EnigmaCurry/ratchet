@@ -7654,6 +7654,9 @@ function disposeMountedTileEl(tileId) {
     disposeTerminalTile(termView, { status: "off" });
     state.terminalsByTile.delete(termView);
   }
+  // A Files tile that leaves the grid drops its view of every Pod it showed.
+  const filesView = el.dataset ? el.dataset.filesView : "";
+  if (filesView) disposeFilesTile(filesView);
   const rt = tileRuntimeState.get(el);
   if (rt) {
     if (rt.turnNavObserver) {
@@ -8555,11 +8558,12 @@ function reconcileMountedTileEl(tileEl, leaf, multiTile, opts = {}) {
   }
 }
 
-// ---- Tool tiles in the grid (terminal today) ------------------------------
+// ---- Tool tiles in the grid (terminal and Files) ----------------------------
 // A tool tile is a .chat-tile.tool-tile: it shares the chat tiles' split
 // layout, drop overlay, resizers and title bar style, and has none of a chat's
 // thread or composer. A terminal tile owns a terminal controller keyed by its
-// tmux view id (terminalViewIdForTile) and its own .term-tile-host.
+// tmux view id (terminalViewIdForTile) and its own .term-tile-host; a Files tile
+// is a Files view of its own (see "Files tiles" below).
 
 function toolTileKindLabel(kind) {
   return kind === "terminal" ? "Terminal" : kind === "files" ? "Files" : kind === "preview" ? "Preview" : "Tool";
@@ -8575,6 +8579,10 @@ function createToolTileShellEl(leaf) {
     const view = terminalViewIdForTile(leaf.id);
     sec.dataset.termView = view;
     body = `<div class="tool-tile-body"><div class="ws-terminal-host term-tile-host" data-term-tile="${escAttr(view)}"></div></div>`;
+  } else if (leaf.kind === "files") {
+    // The tile's Files view has the tile's id (see "Files tiles" below).
+    sec.dataset.filesView = leaf.id;
+    body = `<div class="tool-tile-body"><div class="ws-files-host files-tile-host" data-files-view="${escAttr(leaf.id)}"></div></div>`;
   }
   sec.innerHTML = `
     <div class="chat-tile-head tool-tile-head" draggable="true"></div>
@@ -8614,7 +8622,7 @@ function renderToolTileHeadHTML(leaf, pod) {
     : `Pinned to ${podName}. Click to follow the focused chat's Pod instead.`;
   return `
     <div class="chat-tile-badge tool-tile-badge" title="${escAttr(`${kindLabel} · ${podName}`)}">
-      <span class="tool-tile-icon" aria-hidden="true">${leaf.kind === "terminal" ? "&gt;_" : "▦"}</span>
+      <span class="tool-tile-icon" aria-hidden="true">${leaf.kind === "terminal" ? "&gt;_" : leaf.kind === "files" ? "📁" : "▦"}</span>
       ${dot}
       <span class="tile-bot-name">${esc(kindLabel)}</span>
       <span class="tile-pod-sub">${esc(podName)}</span>
@@ -8658,6 +8666,10 @@ function reconcileToolTileEl(tileEl, leaf, multiTile) {
   tileEl.dataset.podId = podId;
   tileEl.dataset.botId = "";
   updateToolTileHeadEl(tileEl, leaf, pod);
+  if (leaf.kind === "files") {
+    reconcileFilesTileEl(tileEl, leaf, pod);
+    return;
+  }
   if (leaf.kind !== "terminal") return;
   const host = tileEl.querySelector(".term-tile-host");
   if (!host) return;
@@ -8697,18 +8709,47 @@ function openTerminalTileForPod(podId) {
     openPodTerminalFromSidebar(podId);
     return;
   }
+  placeToolTileBeside("", "terminal", pod.id);
+}
+
+// Adds a tool tile of `kind` for podId beside the tile `anchorId` (default: the
+// focused tile): to its right, or below it when the tile is taller than wide.
+// Focuses the new tile and returns its id ("" when nothing changed).
+function placeToolTileBeside(anchorId, kind, podId) {
   const root = state.tileRoot;
   const leaves = collectTileLeaves(root);
-  const anchor = findTileLeafById(root, state.focusedToolTileId) || findTileLeafById(root, state.focusedTileId) || leaves[0] || null;
+  const anchor =
+    findTileLeafById(root, anchorId) || findTileLeafById(root, state.focusedToolTileId) || findTileLeafById(root, state.focusedTileId) || leaves[0] || null;
   const anchorEl = anchor ? getTileElById(anchor.id) : null;
   const rect = anchorEl ? anchorEl.getBoundingClientRect() : null;
   const zone = rect && rect.height > rect.width ? "bottom" : "right";
-  const res = applyToolTileDrop(root, state.focusedTileId, anchor ? anchor.id : "", zone, { kind: "terminal", podId: pod.id });
-  if (!res.changed) return;
+  const res = applyToolTileDrop(root, state.focusedTileId, anchor ? anchor.id : "", zone, { kind, podId });
+  if (!res.changed) return "";
   state.tileRoot = res.root;
   state.focusedToolTileId = res.toolTileId;
   persistTileLayout();
   renderMain({ scroll: "keep" });
+  return res.toolTileId;
+}
+
+// Adds a Files tile for podId to the grid, beside the focused tile. Several
+// Files tiles may show one Pod: each has its own open file or folder and
+// selection, and they share the Pod's directory listings.
+function openFilesTileForPod(podId) {
+  const pod = state.pods.find((x) => x.id === podId);
+  if (!pod) return;
+  if (isPodLocked(pod)) {
+    openUnlockPodModal(pod.id);
+    return;
+  }
+  if (computeChatTilingCollapsed()) {
+    // One tile at a time below the grid's breakpoint: the sidebar's Files
+    // serves narrow windows.
+    toast("Files tiles need a wider window; opening the Files panel instead");
+    setWorkspaceView("files", { force: true });
+    return;
+  }
+  placeToolTileBeside("", "files", pod.id);
 }
 
 // The title bar's 📌/⇄ switch: pin a following tile to the Pod it shows now,
@@ -8726,6 +8767,155 @@ function toggleToolTileFollow(tileId) {
   state.tileRoot = replaceTileNodeById(state.tileRoot, leaf.id, next);
   persistTileLayout();
   renderMain({ scroll: "keep", onlyTileId: leaf.id });
+}
+
+// ---- Files tiles ------------------------------------------------------------
+// A Files tile is a Files view of its own: its view id is the tile's leaf id,
+// and it keeps one view per Pod it has shown (getFilesView), with its own open
+// file or folder, markdown view, selection, scroll and upload status. The
+// Pod's directory listings, open folders and auto-refresh are the Pod cache's,
+// shared with the right sidebar's Files and every other Files tile of the Pod:
+// one fetch updates them all. Its host (.ws-files-host.files-tile-host) says
+// which view it is (data-files-view) and which Pod it shows now
+// (data-view-pod-id); the Files code finds the view from there
+// (filesViewForEl). The layout (docked or toggle) follows the tile's own width.
+
+const filesTileResizeObservers = new Map(); // view id -> ResizeObserver
+
+function reconcileFilesTileEl(tileEl, leaf, pod) {
+  const host = tileEl.querySelector(".files-tile-host");
+  if (!host) return;
+  filesTileHosts.set(leaf.id, host);
+  watchFilesTileSize(leaf.id, host);
+  const podId = pod ? pod.id : "";
+  if (host.dataset.viewPodId !== podId) {
+    // Another Pod: its own view, drawn from scratch.
+    host.dataset.viewPodId = podId;
+    host.dataset.signature = "";
+    host.innerHTML = "";
+  }
+  if (!pod) {
+    host.dataset.podId = "";
+    host.innerHTML = `<div class="ws-loading">This Pod no longer exists.</div>`;
+    return;
+  }
+  // A tile that is not in the page yet is drawn once it is (syncFilesTiles,
+  // from syncWorkspacePane at the end of renderMain).
+  if (host.isConnected) syncFilesTileView(getFilesView(leaf.id, pod.id), pod);
+}
+
+// Brings every Files tile in the page up to date with its Pod (hydrate, lock
+// screen, a pending target, a re-render when its state changed).
+function syncFilesTiles() {
+  for (const [viewId, host] of filesTileHosts) {
+    if (!host.isConnected || !host.dataset.viewPodId) continue;
+    const pod = state.pods.find((p) => p.id === host.dataset.viewPodId);
+    if (pod) syncFilesTileView(getFilesView(viewId, pod.id), pod);
+  }
+}
+
+// What syncWorkspacePane does for the right sidebar's Files, for one tile.
+function syncFilesTileView(ws, pod) {
+  if (!isFilesViewVisible(ws)) return;
+  const host = filesViewHost(ws);
+  if (isPodLocked(pod)) {
+    // The tile stays, with the Pod's lock screen.
+    lockFilesView(ws);
+    if (host.dataset.podId === pod.id && host.dataset.signature === wsSignature(pod, ws) && host.innerHTML !== "") return;
+    renderWorkspacePane(pod, ws);
+    return;
+  }
+  if (ws.pendingTarget) {
+    const t = ws.pendingTarget;
+    ws.pendingTarget = null;
+    openWorkspaceTarget(pod.id, t.path, {
+      startLine: t.startLine,
+      endLine: t.endLine,
+      anchor: t.anchor || "",
+      isDir: t.isDir,
+      reveal: true,
+      view: ws,
+    });
+    return;
+  }
+  if (ws.locked && !ws.hydratingTree) {
+    ws.locked = false;
+    ws.rootError = "";
+    void hydrateWorkspaceTree(pod.id, { force: true });
+    return;
+  }
+  if (!ws.hydratedTree && !ws.hydratingTree) {
+    cancelWorkspaceAutoRefresh(ws);
+    void hydrateWorkspaceTree(pod.id);
+    return;
+  }
+  if (!isDemoMode() && (ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && !ws.autoRefreshing) {
+    void flushWorkspaceAutoRefresh(pod.id);
+  }
+  if (host.dataset.podId === pod.id && host.dataset.signature === wsSignature(pod, ws) && host.innerHTML !== "") {
+    syncFilesViewLayoutFor(ws);
+    return;
+  }
+  renderWorkspacePane(pod, ws);
+}
+
+// A Files view of a locked Pod: nothing of the Pod's files stays in it (the
+// Pod cache's listings go too; they are fetched again after the unlock).
+function lockFilesView(ws) {
+  cancelWorkspaceAutoRefresh(ws);
+  if (ws.filePath || ws.dirPath || ws.file || ws.anchor || ws._needsTargetScroll || ws.showTreeInCompactViewer) {
+    closeWorkspaceFile(ws);
+  }
+  ws.dirEntries.clear();
+  ws.dirErrors.clear();
+  ws.loadingDirs.clear();
+  if (ws._dirReqSeq) ws._dirReqSeq.clear();
+  ws._pendingForceHydrate = false;
+  if (ws._pendingForceDirs) ws._pendingForceDirs.clear();
+  ws.locked = true;
+  ws.hydratedTree = false;
+  ws.hydratingTree = false;
+  ws.pendingTarget = null;
+  ws._revealPath = null;
+  if (ws.selectedPaths) ws.selectedPaths.clear();
+  ws.selectionAnchorPath = "";
+  if (activeWsContextMenu && activeWsContextMenu.podId === ws.podId) closeWorkspaceContextMenu();
+}
+
+// The docked/toggle layout follows the tile's width as it is resized.
+function watchFilesTileSize(viewId, host) {
+  const prev = filesTileResizeObservers.get(viewId);
+  if (prev && prev.host === host) return;
+  if (prev) prev.ro.disconnect();
+  if (typeof ResizeObserver !== "function") return;
+  let raf = 0;
+  const ro = new ResizeObserver(() => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      const podId = host.dataset.viewPodId;
+      if (!podId || !host.isConnected || !host.innerHTML) return;
+      syncFilesViewLayoutFor(getFilesView(viewId, podId));
+    });
+  });
+  ro.observe(host);
+  filesTileResizeObservers.set(viewId, { ro, host });
+}
+
+// A Files tile left the grid: forget its host and its views (the Pod cache
+// stays for the other views).
+function disposeFilesTile(viewId) {
+  const obs = filesTileResizeObservers.get(viewId);
+  if (obs) {
+    obs.ro.disconnect();
+    filesTileResizeObservers.delete(viewId);
+  }
+  filesTileHosts.delete(viewId);
+  for (const [key, ws] of [...state.filesViews]) {
+    if (ws.viewId !== viewId) continue;
+    if (activeWsContextMenu && activeWsContextMenu.view === ws) closeWorkspaceContextMenu();
+    state.filesViews.delete(key);
+  }
 }
 
 function renderMain(opts = {}) {
@@ -22669,9 +22859,10 @@ function renderWsViewPill() {
       : openCount > 0
         ? `Show ${label} alongside open panes (or drag onto a tile to place)`
         : `Show ${label}`;
+  const filesTip = `${tipFor("Files", filesOn)}. Shift+click for a Files tile in the chat grid`;
   return `
     <div class="ws-view-pill">
-      <button type="button" class="ws-view-pill-btn ${filesOn ? "active" : ""}" draggable="true" data-ws-drag-tool="files" data-action="set-workspace-view" data-view="files" aria-pressed="${filesOn}" title="${escAttr(tipFor("Files", filesOn))}">📁 Files</button>
+      <button type="button" class="ws-view-pill-btn ${filesOn ? "active" : ""}" draggable="true" data-ws-drag-tool="files" data-action="set-workspace-view" data-view="files" aria-pressed="${filesOn}" title="${escAttr(filesTip)}">📁 Files</button>
       <button type="button" class="ws-view-pill-btn ${termOn ? "active" : ""}" draggable="true" data-ws-drag-tool="terminal" data-action="set-workspace-view" data-view="terminal" aria-pressed="${termOn}" title="${escAttr(tipFor("Terminal", termOn))}">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
       ${isAnyPodPreviewEnabled() ? `<button type="button" class="ws-view-pill-btn ${previewOn ? "active" : ""}" draggable="true" data-ws-drag-tool="preview" data-action="set-workspace-view" data-view="preview" aria-pressed="${previewOn}" title="${escAttr(tipFor("Preview", previewOn))}">🌐 Preview</button>` : ""}
     </div>`;
@@ -23693,6 +23884,7 @@ function renderWorkspaceAfterMutation(podId) {
 }
 
 function syncWorkspacePane() {
+  syncFilesTiles();
   applyWorkspaceLayout();
   pauseHiddenWorkspaceVideos();
   const pod = selectedPod();
@@ -26231,13 +26423,15 @@ function wireWorkspaceDragDrop() {
     const dragEl = e.target && e.target.closest && e.target.closest("[data-ws-drag-path]");
     if (!dragEl) return;
     closeWorkspaceContextMenu();
-    const pod = selectedPod();
+    // The Files view the row is in (a tile's, else the right sidebar's).
+    const view = filesViewForEl(dragEl);
+    const pod = view ? filesViewPod(view) : selectedPod();
     const path = dragEl.dataset.wsDragPath;
     const isTreeRow = dragEl.classList && dragEl.classList.contains("ws-tree-row");
     if (isTreeRow) {
-      const moveDrag = startWorkspaceTreeRowDrag(pod, path, e);
+      const moveDrag = startWorkspaceTreeRowDrag(pod, path, e, view);
       if (!moveDrag) return;
-      const filesHost = workspaceFilesHost();
+      const filesHost = filesViewHost(view);
       if (filesHost) {
         const dragSet = new Set(moveDrag.paths);
         filesHost.querySelectorAll(".ws-tree-row[data-path]").forEach((el) => {
@@ -26266,6 +26460,13 @@ function wireWorkspaceDragDrop() {
   // Drop anywhere in a chat tile / composer to insert a `/workspace/...` ref into that tile's prompt.
   if (mainEl) {
     mainEl.addEventListener("dragover", (e) => {
+      // A Files tile takes tree moves and uploads; no tool tile takes a
+      // workspace path as a prompt reference.
+      const toolTileEl = e.target && e.target.closest ? e.target.closest(".chat-tile.tool-tile") : null;
+      if (toolTileEl) {
+        handleFilesTileDragOver(e, toolTileEl);
+        return;
+      }
       if (!hasWsPathDrag(e)) return;
       const tileEl = (e.target && e.target.closest && e.target.closest(".chat-tile")) || getFocusedTileEl();
       const bot = (tileEl && botForTileEl(tileEl)) || selectedBot();
@@ -26284,9 +26485,17 @@ function wireWorkspaceDragDrop() {
 
     mainEl.addEventListener("dragleave", (e) => {
       if (!e.relatedTarget || !mainEl.contains(e.relatedTarget)) clearChatWorkspaceDropHighlight();
+      for (const host of filesTileHosts.values()) {
+        if (!e.relatedTarget || !host.contains(e.relatedTarget)) clearFilesUploadHighlight(host);
+      }
     });
 
     mainEl.addEventListener("drop", (e) => {
+      const toolTileEl = e.target && e.target.closest ? e.target.closest(".chat-tile.tool-tile") : null;
+      if (toolTileEl) {
+        handleFilesTileDrop(e, toolTileEl);
+        return;
+      }
       if (!hasWsPathDrag(e)) return;
       e.preventDefault();
       e.stopPropagation();
@@ -26366,6 +26575,63 @@ function wireWorkspaceDragDrop() {
       void uploadDroppedItemsToWorkspace(pod, targetDir, { entries, rawFiles });
     });
   }
+}
+
+// The Files tile view a drag event is over (null outside a Files tile's host).
+function filesTileDragTarget(e, toolTileEl) {
+  const host = toolTileEl.querySelector(".files-tile-host");
+  if (!host || !host.contains(e.target)) return null;
+  const ws = filesViewForMoveHost(host);
+  const pod = filesViewPod(ws);
+  return ws && pod ? { host, ws, pod } : null;
+}
+
+function clearFilesUploadHighlight(host) {
+  host.classList.remove("ws-upload-drag-over");
+  delete host.dataset.uploadTarget;
+  clearWorkspaceTreeMoveHighlights(host);
+}
+
+// Drag over a Files tile: a tree row moves into a folder of the tile's Pod;
+// files and folders from the desktop upload into it (as in the sidebar's Files).
+function handleFilesTileDragOver(e, toolTileEl) {
+  const t = filesTileDragTarget(e, toolTileEl);
+  if (!t) return;
+  if (hasWsTreeMoveDrag(e)) {
+    handleWorkspaceTreeMoveDragOver(e, t.host);
+    return;
+  }
+  if (isPodLocked(t.pod) || !hasExternalFileDrag(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  const targetDir = resolveWorkspaceUploadTargetDir(e, t.ws);
+  t.host.classList.add("ws-upload-drag-over");
+  t.host.dataset.uploadTarget = `Drop to copy into ${targetDir}`;
+  clearWorkspaceTreeMoveHighlights(t.host);
+  const row = [...t.host.querySelectorAll(".ws-tree-dir")].find((el) => el.dataset.path === targetDir);
+  if (row) row.classList.add("ws-drop-target");
+}
+
+function handleFilesTileDrop(e, toolTileEl) {
+  const t = filesTileDragTarget(e, toolTileEl);
+  if (!t) return;
+  if (hasWsTreeMoveDrag(e)) {
+    handleWorkspaceTreeMoveDrop(e, t.host);
+    return;
+  }
+  if (isPodLocked(t.pod) || !hasExternalFileDrag(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const targetDir = resolveWorkspaceUploadTargetDir(e, t.ws);
+  clearFilesUploadHighlight(t.host);
+  // Snapshot the DataTransfer before the first await (see the sidebar's drop).
+  const rawFiles = [...(e.dataTransfer.files || [])];
+  const entries = [...(e.dataTransfer.items || [])]
+    .filter((it) => it.kind === "file")
+    .map((it) => (typeof it.webkitGetAsEntry === "function" ? it.webkitGetAsEntry() : null))
+    .filter(Boolean);
+  void uploadDroppedItemsToWorkspace(t.pod, targetDir, { entries, rawFiles, view: t.ws });
 }
 
 // ---------------------------------------------------------------------------
@@ -26685,7 +26951,7 @@ function wireChatTileDragAndFocus() {
     }
   });
 
-  // Tool tiles (terminal) move by their title bar, like chat tiles.
+  // Tool tiles (terminal, Files) move by their title bar, like chat tiles.
   mainEl.addEventListener("dragstart", (e) => {
     const headEl = e.target && e.target.closest ? e.target.closest(".chat-tile-head[data-tile-drag-tool-id]") : null;
     if (!headEl) return;
@@ -31761,6 +32027,12 @@ document.addEventListener("click", (e) => {
     }
     case "set-workspace-view":
       if (Date.now() - wsToolDragJustEndedAt < 80) break;
+      if (e.shiftKey && el.dataset.view === "files") {
+        // Shift+click on the Files pill: a Files tile of the selected Pod in the grid.
+        const pod = selectedPod();
+        if (pod) openFilesTileForPod(pod.id);
+        break;
+      }
       setWorkspaceView(el.dataset.view || "hidden", { force: el.dataset.force === "1" });
       break;
     case "close-ws-tool":
@@ -31935,7 +32207,7 @@ document.addEventListener("click", (e) => {
       const pod = filesViewPod(ws);
       if (ws) {
         closeWorkspaceFile(ws);
-        if (isNarrowWorkspace()) popMobileWsLayers(Infinity);
+        if (isSidebarFilesView(ws) && isNarrowWorkspace()) popMobileWsLayers(Infinity);
         renderFilesViewPaneIfVisible(ws);
       }
       break;
@@ -31952,7 +32224,7 @@ document.addEventListener("click", (e) => {
           if (host) flushPendingViewerTargetScroll(host, ws);
         } else {
           ws.showTreeInCompactViewer = !ws.showTreeInCompactViewer;
-          if (isNarrowWorkspace() && state.mobileActivePane === "files") {
+          if (isSidebarFilesView(ws) && isNarrowWorkspace() && state.mobileActivePane === "files") {
             if (ws.showTreeInCompactViewer) pushMobileBackLayer("ws");
             else popMobileWsLayers(1);
           }
