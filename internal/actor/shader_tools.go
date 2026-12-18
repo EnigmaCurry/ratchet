@@ -15,6 +15,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/shader"
+	"github.com/google/uuid"
 )
 
 // Shader tools: shader_screenshot and shader_filmstrip let a bot see a GLSL ES
@@ -218,8 +219,8 @@ func parseShaderArgs(args map[string]any, defaultCwd string, filmstrip bool) (sh
 }
 
 // shaderOutputPath is where the rendered PNG is saved when output_path is not
-// given: /workspace/screenshots/shaders/<file stem>-<UTC stamp>-<kind>.png.
-func shaderOutputPath(req shaderRequest, now time.Time) string {
+// given: /workspace/screenshots/shaders/<file stem>-<UTC stamp>-<suffix>-<kind>.png.
+func shaderOutputPath(req shaderRequest, now time.Time, suffix string) string {
 	if req.OutPath != "" {
 		return req.OutPath
 	}
@@ -243,7 +244,9 @@ func shaderOutputPath(req shaderRequest, now time.Time) string {
 	if !req.Filmstrip {
 		kind = "t" + shader.FormatTime(req.Times[0])
 	}
-	return fmt.Sprintf("/workspace/screenshots/shaders/%s-%s-%s.png", name, now.UTC().Format("20060102-150405"), kind)
+	// Milliseconds plus a random suffix keep two calls in one step (or one
+	// second) from writing, and showing, the same file.
+	return fmt.Sprintf("/workspace/screenshots/shaders/%s-%s-%s-%s.png", name, now.UTC().Format("20060102-150405.000"), suffix, kind)
 }
 
 func (e *Engine) toolShaderScreenshot(tc *toolCtx, args map[string]any) (string, error) {
@@ -335,7 +338,7 @@ func (e *Engine) runShaderTool(tc *toolCtx, args map[string]any, filmstrip bool)
 	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&pngBuf, img); err != nil {
 		return "", fmt.Errorf("encode PNG: %w", err)
 	}
-	outPath := shaderOutputPath(req, time.Now())
+	outPath := shaderOutputPath(req, time.Now(), uuid.NewString()[:6])
 	if _, err := e.deps.Sandbox.WriteWorkspaceFile(tc.ctx, tc.pod, outPath, bytes.NewReader(pngBuf.Bytes())); err != nil {
 		return "", err
 	}
@@ -369,19 +372,23 @@ func (e *Engine) addShaderVisionImage(tc *toolCtx, path string, pngBytes []byte)
 	if len(pngBytes) > maxViewImageBytes {
 		return "The image is larger than the 10 MiB vision limit and was not loaded; render a smaller size to see it."
 	}
-	for _, img := range tc.viewedImages {
-		if img.Path == path {
-			return "The image is loaded into your vision input."
+	entry := viewedWorkspaceImage{
+		Path:    path,
+		MIME:    "image/png",
+		Size:    len(pngBytes),
+		DataURL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes),
+	}
+	// The same path written again this step (a reused output_path) holds the
+	// new picture now: replace the queued one so image and statistics agree.
+	for i := range tc.viewedImages {
+		if tc.viewedImages[i].Path == path {
+			tc.viewedImages[i] = entry
+			return "The image is loaded into your vision input (replacing the earlier picture at this path)."
 		}
 	}
 	if len(tc.viewedImages) >= maxVisionImagesPerPrompt {
 		return fmt.Sprintf("Not loaded into vision: %d images are already loaded this step; call view_image on %s next step to see it.", maxVisionImagesPerPrompt, path)
 	}
-	tc.viewedImages = append(tc.viewedImages, viewedWorkspaceImage{
-		Path:    path,
-		MIME:    "image/png",
-		Size:    len(pngBytes),
-		DataURL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes),
-	})
+	tc.viewedImages = append(tc.viewedImages, entry)
 	return "The image is loaded into your vision input."
 }

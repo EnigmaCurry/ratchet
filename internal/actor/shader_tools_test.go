@@ -211,17 +211,73 @@ func TestParseShaderArgs(t *testing.T) {
 }
 
 func TestShaderOutputPath(t *testing.T) {
-	now := time.Date(2026, 12, 18, 9, 8, 7, 0, time.UTC)
-	got := shaderOutputPath(shaderRequest{Path: "/workspace/x/my wave!.frag", Times: []float64{1.5}}, now)
-	if got != "/workspace/screenshots/shaders/my_wave_-20261218-090807-t1.5.png" {
+	now := time.Date(2026, 12, 18, 9, 8, 7, 123e6, time.UTC)
+	got := shaderOutputPath(shaderRequest{Path: "/workspace/x/my wave!.frag", Times: []float64{1.5}}, now, "abc123")
+	if got != "/workspace/screenshots/shaders/my_wave_-20261218-090807.123-abc123-t1.5.png" {
 		t.Fatal(got)
 	}
-	got = shaderOutputPath(shaderRequest{Path: "/workspace/x/.frag", Times: []float64{0, 1}, Filmstrip: true}, now)
-	if got != "/workspace/screenshots/shaders/shader-20261218-090807-filmstrip.png" {
+	got = shaderOutputPath(shaderRequest{Path: "/workspace/x/.frag", Times: []float64{0, 1}, Filmstrip: true}, now, "abc123")
+	if got != "/workspace/screenshots/shaders/shader-20261218-090807.123-abc123-filmstrip.png" {
 		t.Fatal(got)
 	}
-	if got := shaderOutputPath(shaderRequest{OutPath: "/workspace/o.png"}, now); got != "/workspace/o.png" {
+	if got := shaderOutputPath(shaderRequest{OutPath: "/workspace/o.png"}, now, "abc123"); got != "/workspace/o.png" {
 		t.Fatal(got)
+	}
+}
+
+// savedPath pulls the "Saved: <path>" out of a tool result.
+func savedPath(t *testing.T, out string) string {
+	t.Helper()
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "Saved: ") {
+			return strings.Fields(l)[1]
+		}
+	}
+	t.Fatalf("no Saved line:\n%s", out)
+	return ""
+}
+
+func TestShaderToolsInOneStepKeepEachPicture(t *testing.T) {
+	e, sb, tc := newShaderEngine(t)
+	// Two filmstrips of the same file in one step, back to back: distinct
+	// files, two vision images, each matching its own PNG.
+	out1, err := e.dispatchTool(tc, "shader_filmstrip", map[string]any{"path": "wave.frag", "times": "0,1", "width": float64(32), "height": float64(16)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2, err := e.dispatchTool(tc, "shader_filmstrip", map[string]any{"path": "wave.frag", "times": "5,6,7", "width": float64(32), "height": float64(16)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, p2 := savedPath(t, out1), savedPath(t, out2)
+	if p1 == p2 {
+		t.Fatalf("both calls wrote %s", p1)
+	}
+	if len(tc.viewedImages) != 2 {
+		t.Fatalf("want 2 vision images, got %d", len(tc.viewedImages))
+	}
+	for i, p := range []string{p1, p2} {
+		want := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte(sb.writtenFiles[p]))
+		if tc.viewedImages[i].Path != p || tc.viewedImages[i].DataURL != want {
+			t.Fatalf("vision image %d does not match %s", i, p)
+		}
+	}
+
+	// The same output_path twice: the queued image is replaced by the second.
+	_, err = e.dispatchTool(tc, "shader_filmstrip", map[string]any{"path": "wave.frag", "times": "0,1", "width": float64(32), "height": float64(16), "output_path": "/workspace/same.png"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out4, err := e.dispatchTool(tc, "shader_filmstrip", map[string]any{"path": "wave.frag", "times": "0,1,2", "width": float64(32), "height": float64(16), "output_path": "/workspace/same.png"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out4, "replacing the earlier picture") || len(tc.viewedImages) != 3 {
+		t.Fatalf("want replacement, %d images:\n%s", len(tc.viewedImages), out4)
+	}
+	want := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte(sb.writtenFiles["/workspace/same.png"]))
+	if tc.viewedImages[2].DataURL != want {
+		t.Fatal("vision kept the first picture at a reused output_path")
 	}
 }
 
