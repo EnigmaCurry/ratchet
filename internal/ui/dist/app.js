@@ -8942,6 +8942,11 @@ const podPreviewClaims = new Map(); // Pod id -> view id the owner picked
 // What a view handing a Pod's preview to another leaves for it (mode and
 // device viewport), so the page carries on in the same mode and size.
 const podPreviewHandoffs = new Map(); // Pod id -> settings
+// A Live Chrome hand-over joins the Pod's running page only while the server
+// surely still has it: it keeps a Pod's Chrome session for 60 s after its last
+// viewer (cdpDefaultIdleGrace). Later, the next view navigates to the saved
+// port and path as a fresh load would.
+const POD_PREVIEW_HANDOFF_ATTACH_MS = 50000;
 
 function previewTileCtrls() {
   const out = [];
@@ -8991,6 +8996,7 @@ function releasePodPreviewView(pv, opts = {}) {
       width: pv.width,
       height: pv.height,
       zoom: pv.zoom,
+      at: Date.now(),
     });
   }
   disposeOtherPodPreview(pv, "");
@@ -9005,9 +9011,11 @@ function adoptPodPreviewHandoff(pv, podId) {
   const h = podPreviewHandoffs.get(podId);
   podPreviewHandoffs.delete(podId);
   if (!h || pv.podId === podId) return;
-  Object.assign(pv, h);
-  // Live Chrome: join the Pod's running page rather than loading it again.
-  pv.handoffAttach = h.mode === "cdp";
+  const { at, ...settings } = h;
+  Object.assign(pv, settings);
+  // Live Chrome: join the Pod's running page rather than loading it again,
+  // while the server still keeps it.
+  pv.handoffAttach = h.mode === "cdp" && Date.now() - at < POD_PREVIEW_HANDOFF_ATTACH_MS;
 }
 
 // The card a view shows while its Pod's preview is in another view.
@@ -28160,6 +28168,7 @@ function newPodPreviewCtrl(viewId) {
     cdpLastMoveSentAt: 0,
     screenshotBusy: false,
     handoffAttach: false, // join the Pod's running Live Chrome page on the next load
+    cdpAttachFallback: null, // { port, path } to load if that attach finds no page
   };
 }
 
@@ -28426,6 +28435,7 @@ function closePodPreviewCdpWs(pv) {
   pv.cdpViewportTimer = null;
   pv.cdpLastSentViewportKey = "";
   pv.cdpAwaitViewportAck = false;
+  pv.cdpAttachFallback = null;
   pv.screenshotBusy = false;
   const ws = pv.cdpWs;
   pv.cdpWs = null;
@@ -29719,6 +29729,9 @@ function handlePodPreviewCdpMessage(pv, podId, wsSeq, rawData) {
 
   switch (msg.type) {
     case "status": {
+      // Only the first status after a hand-over's attach decides the fallback.
+      const attachFallback = pv.cdpAttachFallback;
+      pv.cdpAttachFallback = null;
       const host = podPreviewHost(pv);
       const form = host && typeof host.querySelector === "function" ? host.querySelector("form.pod-preview-bar") : null;
       const activeEl = typeof document !== "undefined" ? document.activeElement : null;
@@ -29807,10 +29820,25 @@ function handlePodPreviewCdpMessage(pv, podId, wsSeq, rawData) {
         return;
       }
       if (msg.status === "stopped") {
-        pv.cdpStoppedByServer = true;
-        clearPodPreviewCanvas(pv);
         const curPod = state && Array.isArray(state.pods) ? state.pods.find((p) => p.id === podId) : null;
         const errStr = msg.error ? String(msg.error) : "";
+        if (
+          attachFallback &&
+          !(Number.isInteger(msg.port) && msg.port > 0) &&
+          !errStr &&
+          isPodPreviewCdpWsOpen(pv)
+        ) {
+          // The hand-over came after the server closed the Pod's page: load
+          // what the last view showed, on this connection.
+          pv.cdpStoppedByServer = false;
+          pv.port = attachFallback.port;
+          pv.path = attachFallback.path;
+          setPodPreviewStatus(pv, "loading");
+          sendPodPreviewCdpMsg(pv, { type: "navigate", port: attachFallback.port, path: attachFallback.path });
+          return;
+        }
+        pv.cdpStoppedByServer = true;
+        clearPodPreviewCanvas(pv);
         if (isPodPreviewPodSleeping(curPod) || (errStr && /asleep|not running|stopped|reaped/i.test(errStr))) {
           setPodPreviewStatus(pv, "asleep", errStr);
         } else {
@@ -29882,6 +29910,9 @@ function connectPodPreviewCdp(pv, podId, port, path, opts = {}) {
   }
 
   closePodPreviewCdpWs(pv);
+  // A hand-over's attach: if the Pod's page is gone, load port and path.
+  pv.cdpAttachFallback =
+    attachOnly && opts.navigateIfStopped && port >= 1 && port <= 65535 ? { port, path: cleanPath } : null;
   if (typeof WebSocket !== "function") {
     setPodPreviewStatus(pv, "error", "WebSocket is unavailable in this environment.");
     return;
@@ -30225,7 +30256,9 @@ function syncPodPreviewPane(pv, pod) {
     if (pv.status === "idle" && pv.port && !isPodPreviewCdpWsOpen(pv) && !pv.cdpStoppedByServer) {
       // Taken over from another view: join the Pod's running page (with this
       // view's size) instead of loading it again.
-      const attach = pv.handoffAttach ? { attachExisting: true, syncViewport: true } : undefined;
+      // Should the server have closed it meanwhile, the attach answers
+      // "stopped" with no port and the view navigates (navigateIfStopped).
+      const attach = pv.handoffAttach ? { attachExisting: true, syncViewport: true, navigateIfStopped: true } : undefined;
       pv.handoffAttach = false;
       void loadPodPreview(pv, pod.id, pv.port, pv.path, attach);
       return;
