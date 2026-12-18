@@ -415,3 +415,69 @@ func TestShaderToolVisionBudget(t *testing.T) {
 		t.Fatalf("budget not respected:\n%s", out)
 	}
 }
+
+// rewriteResult edits the result JSON of a fake harness dump.
+func rewriteResult(out []byte, edit func(m map[string]any)) []byte {
+	const open = `<pre id="ratchet-shader-result">`
+	i := bytes.Index(out, []byte(open))
+	raw, _ := base64.StdEncoding.DecodeString(string(out[i+len(open) : len(out)-len("</pre>")]))
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	edit(m)
+	raw, _ = json.Marshal(m)
+	return append(append([]byte{}, out[:i+len(open)]...), []byte(base64.StdEncoding.EncodeToString(raw)+"</pre>")...)
+}
+
+func noPNGWritten(t *testing.T, sb *shaderSandbox, tc *toolCtx) {
+	t.Helper()
+	for p := range sb.writtenFiles {
+		if strings.HasSuffix(p, ".png") {
+			t.Fatalf("image written: %s", p)
+		}
+	}
+	if len(tc.viewedImages) != 0 {
+		t.Fatal("vision image queued")
+	}
+}
+
+func TestShaderToolRefusesANonSoftwareRenderer(t *testing.T) {
+	e, sb, tc := newShaderEngine(t)
+	good := sb.dump
+	sb.dump = func(page []byte) []byte {
+		return rewriteResult(good(page), func(m map[string]any) {
+			m["renderer"] = "ANGLE (NVIDIA, Vulkan 1.3 (NVIDIA GeForce RTX 4090))"
+		})
+	}
+	_, err := e.dispatchTool(tc, "shader_screenshot", map[string]any{"path": "wave.frag", "width": float64(32), "height": float64(32)})
+	if err == nil || !strings.Contains(err.Error(), "not the SwiftShader software renderer") {
+		t.Fatalf("err %v", err)
+	}
+	noPNGWritten(t, sb, tc)
+}
+
+func TestShaderToolRefusesADirectory(t *testing.T) {
+	e, sb, tc := newShaderEngine(t)
+	_, err := e.dispatchTool(tc, "shader_screenshot", map[string]any{"path": "/workspace/shaders"})
+	if err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("err %v", err)
+	}
+	if len(sb.pages) != 0 {
+		t.Fatal("renderer called for a directory")
+	}
+}
+
+func TestShaderToolRefusesAShortFrameCount(t *testing.T) {
+	e, sb, tc := newShaderEngine(t)
+	good := sb.dump
+	sb.dump = func(page []byte) []byte {
+		return rewriteResult(good(page), func(m map[string]any) {
+			fr := m["frames"].([]any)
+			m["frames"] = fr[:len(fr)-1]
+		})
+	}
+	_, err := e.dispatchTool(tc, "shader_filmstrip", map[string]any{"path": "wave.frag", "times": "0,1,2", "width": float64(32), "height": float64(16)})
+	if err == nil || !strings.Contains(err.Error(), "returned 2 frames, want 3") {
+		t.Fatalf("err %v", err)
+	}
+	noPNGWritten(t, sb, tc)
+}

@@ -324,6 +324,12 @@ func (e *Engine) runShaderTool(tc *toolCtx, args map[string]any, filmstrip bool)
 		}
 		return "", fmt.Errorf("rendering %s failed at the %s stage: %s", req.Path, res.Stage, msg)
 	}
+	// Fail safe: only a software renderer may have drawn this untrusted
+	// shader. The flags force ANGLE on SwiftShader; if Chromium ever picks
+	// anything else, refuse the result rather than trust it.
+	if !strings.Contains(res.Renderer, "SwiftShader") {
+		return "", fmt.Errorf("refusing the render of %s: the renderer reported %q, not the SwiftShader software renderer this tool requires", req.Path, res.Renderer)
+	}
 	if len(res.Frames) != len(req.Times) {
 		return "", fmt.Errorf("the renderer returned %d frames, want %d", len(res.Frames), len(req.Times))
 	}
