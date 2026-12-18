@@ -5,10 +5,10 @@ go 1.26.0
 toolchain go1.26.12
 
 require (
-	github.com/BurntSushi/toml v1.6.0
 	github.com/caddyserver/certmagic v0.25.6
 	github.com/google/uuid v1.6.0
 	github.com/libdns/libdns v1.1.1
+	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/robfig/cron/v3 v3.0.1
 	golang.org/x/net v0.65.0
 	gopkg.in/yaml.v3 v3.0.1

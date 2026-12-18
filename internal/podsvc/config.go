@@ -10,16 +10,18 @@ package podsvc
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"path"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/BurntSushi/toml"
+	toml "github.com/pelletier/go-toml/v2"
 )
 
 // Location of the services file inside the Pod.
@@ -46,19 +48,112 @@ const (
 	MaxTitleLen     = 128
 	maxErrors       = 20
 
-	// MaxNesting and MaxDotsPerLine bound the input before the TOML decoder
-	// sees it. The decoder's cost is quadratic in the parts of one dotted key
-	// or table header (a 64 KiB "[a.a.….a]" took 5 s and 12 GB); the schema
-	// needs one dot ("[service.env]" or "env.NAME = ..."). Measured with
-	// these limits on 64 KiB inputs, the worst construct (many 4-dot headers)
-	// decodes in under 0.1 s and 20 MB; see TestParseBounded.
-	MaxNesting     = 8
-	MaxDotsPerLine = 4
+	// Line limits, checked before the TOML decoder sees the file and without
+	// knowing what is inside a string (a pre-pass that imitates the lexer can
+	// be desynchronised by its corner cases). A key or table header cannot
+	// span lines (its parts are bare words or single-line strings joined by
+	// "." with only spaces or tabs between), so MaxDotsPerLine bounds the
+	// parts of every key; MaxBracketsPerLine bounds the nesting opened on one
+	// line. The decoder (go-toml v2) is linear in its input anyway and caps
+	// value nesting itself; these limits are the second wall. See
+	// TestParseBounded for the measured worst cases.
+	MaxLineBytes       = 4608
+	MaxLines           = 4096
+	MaxDotsPerLine     = 64
+	MaxBracketsPerLine = 32
+
+	// parseSlots is how many decodes run at once.
+	parseSlots = 2
 )
 
-// parseSem lets at most two decodes run at once, so many Pods reloading
-// together cannot multiply the decoder's peak memory.
-var parseSem = make(chan struct{}, 2)
+// parseTimeout bounds one parse, including the wait for a slot.
+var parseTimeout = 2 * time.Second
+
+// decodeFile decodes the file in two linear passes: into a generic map to
+// find unknown keys (go-toml's strict mode builds a context string per
+// unknown key and is quadratic in their number), then, when there are none,
+// into the typed structs. It is a variable so tests can stand in a slow one.
+var decodeFile = func(data []byte, raw *rawFile) ([]string, error) {
+	var m map[string]any
+	if err := toml.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	if probs := schemaProblems(m); len(probs) > 0 {
+		return probs, nil
+	}
+	return nil, toml.Unmarshal(data, raw)
+}
+
+var (
+	serviceKeys = map[string]bool{"name": true, "command": true, "cwd": true, "env": true, "port": true, "restart": true, "autostart": true}
+	viewKeys    = map[string]bool{"name": true, "service": true, "port": true, "path": true, "mode": true, "title": true}
+)
+
+// schemaProblems lists keys the schema does not have and top-level entries
+// of the wrong shape, sorted, at most maxErrors+1. A known key with a wrong
+// value type is left to the typed decode, which reports its line.
+func schemaProblems(m map[string]any) []string {
+	var out []string
+	add := func(k string) bool {
+		out = append(out, fmt.Sprintf("unknown key %q", k))
+		return len(out) > maxErrors
+	}
+	shape := func(table string) {
+		out = append(out, fmt.Sprintf("%s must be an array of tables ([[%s]])", table, table))
+	}
+	check := func(table string, known map[string]bool) bool {
+		v, present := m[table]
+		if !present {
+			return false
+		}
+		list, ok := v.([]any)
+		if !ok {
+			shape(table)
+			return false
+		}
+		for _, e := range list {
+			em, ok := e.(map[string]any)
+			if !ok {
+				shape(table)
+				return false
+			}
+			for _, k := range sortedKeys(em) {
+				if !known[k] && add(table+"."+k) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, k := range sortedKeys(m) {
+		if k != "service" && k != "view" && add(k) {
+			return out
+		}
+	}
+	if !check("service", serviceKeys) {
+		check("view", viewKeys)
+	}
+	return out
+}
+
+func sortedKeys(m map[string]any) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+// parseSem lets at most parseSlots decodes run at once, so many Pods
+// reloading together cannot multiply the decoder's peak memory. A decode
+// that overruns its deadline keeps its slot until it ends, so runaway
+// decodes can never number more than parseSlots.
+var parseSem = make(chan struct{}, parseSlots)
+
+// ErrParseBusy is returned when a parse could not start or finish in time
+// (the caller may retry); it is not a problem with the file.
+var ErrParseBusy = errors.New("services file parse timed out")
 
 // Restart policies.
 const (
@@ -209,9 +304,16 @@ func (p *problems) add(format string, args ...any) {
 	}
 }
 
-// Parse validates data as a services file. A nil error means every entry is
-// valid. An empty file is a valid file with no services and no views.
+// Parse validates data as a services file, with a default deadline.
 func Parse(data []byte) (Config, error) {
+	return ParseContext(context.Background(), data)
+}
+
+// ParseContext validates data as a services file. A nil error means every
+// entry is valid. An empty file is a valid file with no services and no
+// views. A *ParseError lists problems with the file; ErrParseBusy (or the
+// context's error) means the parse did not run or finish in time.
+func ParseContext(ctx context.Context, data []byte) (Config, error) {
 	if len(data) > MaxFileBytes {
 		return Config{}, &ParseError{Problems: []string{fmt.Sprintf("file is larger than %d bytes", MaxFileBytes)}}
 	}
@@ -221,23 +323,41 @@ func Parse(data []byte) (Config, error) {
 	if bytes.IndexByte(data, 0) >= 0 {
 		return Config{}, &ParseError{Problems: []string{"file contains a NUL byte"}}
 	}
-	shape := scanShape(data)
-	if shape.depth > MaxNesting {
-		return Config{}, &ParseError{Problems: []string{"file nests arrays or tables too deeply"}}
+	if msg := checkLines(data); msg != "" {
+		return Config{}, &ParseError{Problems: []string{msg}}
 	}
-	if shape.dots > MaxDotsPerLine {
-		return Config{}, &ParseError{Problems: []string{fmt.Sprintf("line %d: too many dotted key parts (at most %d dots per line outside strings)", shape.dotsLine, MaxDotsPerLine)}}
+	ctx, cancel := context.WithTimeout(ctx, parseTimeout)
+	defer cancel()
+	select {
+	case parseSem <- struct{}{}:
+	case <-ctx.Done():
+		return Config{}, ErrParseBusy
 	}
-	parseSem <- struct{}{}
-	defer func() { <-parseSem }()
-	var raw rawFile
-	md, err := toml.NewDecoder(bytes.NewReader(data)).Decode(&raw)
+	type result struct {
+		raw     rawFile
+		unknown []string
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-parseSem }()
+		var r result
+		r.unknown, r.err = decodeFile(data, &r.raw)
+		done <- r
+	}()
+	var res result
+	select {
+	case res = <-done:
+	case <-ctx.Done():
+		return Config{}, ErrParseBusy
+	}
+	raw, err := res.raw, res.err
 	if err != nil {
 		return Config{}, &ParseError{Problems: []string{tomlErrorText(err)}}
 	}
 	var p problems
-	for _, k := range md.Undecoded() {
-		p.add("unknown key %q", k.String())
+	for _, msg := range res.unknown {
+		p.add("%s", msg)
 	}
 	if len(raw.Service) > MaxServices {
 		p.add("too many services (%d, at most %d)", len(raw.Service), MaxServices)
@@ -570,7 +690,7 @@ func checkViewPath(p string) error {
 
 func hasControl(s string) bool {
 	for _, r := range s {
-		if unicode.IsControl(r) || r == ' ' || r == ' ' {
+		if unicode.IsControl(r) || invisible(r) || r == ' ' || r == ' ' {
 			return true
 		}
 	}
@@ -586,22 +706,29 @@ func quoteShort(s string) string {
 
 // tomlErrorText renders a decode error as one line, with its position.
 func tomlErrorText(err error) string {
-	var pe toml.ParseError
-	if errors.As(err, &pe) {
-		msg := pe.Message
-		if msg == "" {
-			msg = pe.Error()
-		}
-		return fmt.Sprintf("line %d: %s", pe.Position.Line, cleanText(firstLine(msg)))
+	var de *toml.DecodeError
+	if errors.As(err, &de) {
+		row, _ := de.Position()
+		return fmt.Sprintf("line %d: %s", row, cleanText(firstLine(strings.TrimPrefix(de.Error(), "toml: "))))
 	}
-	return cleanText(firstLine(err.Error()))
+	return cleanText(firstLine(strings.TrimPrefix(err.Error(), "toml: ")))
 }
 
-// cleanText replaces control characters (the decoder may quote raw input in
-// its messages) so an error is safe to show and log.
+// invisible reports format characters (bidi overrides, zero-width marks)
+// that can make shown text read differently from what it is.
+func invisible(r rune) bool {
+	return unicode.Is(unicode.Cf, r)
+}
+
+// cleanText replaces control characters and drops format characters (the
+// decoder may quote raw input in its messages) so an error is safe to show
+// and log.
 func cleanText(s string) string {
 	s = strings.ToValidUTF8(s, "?")
 	return strings.Map(func(r rune) rune {
+		if invisible(r) {
+			return -1
+		}
 		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 			return ' '
 		}
@@ -619,87 +746,34 @@ func firstLine(s string) string {
 	return s
 }
 
-type shapeInfo struct {
-	depth    int // deepest [ / { nesting outside strings and comments
-	dots     int // most dots on one line outside strings and comments
-	dotsLine int // the line with the most dots (1-based)
-}
-
-// scanShape measures, in one linear pass, the nesting depth and the dots per
-// line outside strings and comments. TOML keys and headers cannot span lines,
-// so the dots on a line bound the parts of any key on it.
-func scanShape(data []byte) shapeInfo {
-	var sh shapeInfo
-	depth := 0
-	line, lineDots := 1, 0
-	inComment := false
-	var quote byte
-	triple := false
-	endLine := func() {
-		if lineDots > sh.dots {
-			sh.dots, sh.dotsLine = lineDots, line
+// checkLines applies the line limits. It never looks at quoting: every byte
+// of every line counts, inside strings and comments too.
+func checkLines(data []byte) string {
+	const hint = " (a long command can be an argv list over several lines, or a script file)"
+	lines := 0
+	for len(data) > 0 || lines == 0 {
+		lines++
+		if lines > MaxLines {
+			return fmt.Sprintf("file has more than %d lines", MaxLines)
 		}
-		line++
-		lineDots = 0
-	}
-	for i := 0; i < len(data); i++ {
-		c := data[i]
-		if inComment {
-			if c == '\n' {
-				inComment = false
-				endLine()
-			}
-			continue
+		var line []byte
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line, data = data[:i], data[i+1:]
+		} else {
+			line, data = data, nil
 		}
-		if quote != 0 {
-			if c == '\n' {
-				endLine()
-			}
-			if quote == '"' && c == '\\' {
-				if i+1 < len(data) && data[i+1] == '\n' {
-					endLine()
-				}
-				i++
-				continue
-			}
-			if c == quote {
-				if triple {
-					if i+2 < len(data) && data[i+1] == quote && data[i+2] == quote {
-						i += 2
-						quote, triple = 0, false
-					}
-				} else {
-					quote = 0
-				}
-			} else if c == '\n' && !triple {
-				quote = 0
-			}
-			continue
+		if i := bytes.IndexByte(line, '\r'); i >= 0 && i != len(line)-1 {
+			return fmt.Sprintf("line %d: carriage return not followed by a newline", lines)
 		}
-		switch c {
-		case '#':
-			inComment = true
-		case '"', '\'':
-			quote = c
-			if i+2 < len(data) && data[i+1] == c && data[i+2] == c {
-				triple = true
-				i += 2
-			}
-		case '[', '{':
-			depth++
-			if depth > sh.depth {
-				sh.depth = depth
-			}
-		case ']', '}':
-			if depth > 0 {
-				depth--
-			}
-		case '.':
-			lineDots++
-		case '\n':
-			endLine()
+		if len(line) > MaxLineBytes {
+			return fmt.Sprintf("line %d: longer than %d bytes%s", lines, MaxLineBytes, hint)
+		}
+		if n := bytes.Count(line, []byte{'.'}); n > MaxDotsPerLine {
+			return fmt.Sprintf("line %d: more than %d '.' characters%s", lines, MaxDotsPerLine, hint)
+		}
+		if n := bytes.Count(line, []byte{'['}) + bytes.Count(line, []byte{'{'}); n > MaxBracketsPerLine {
+			return fmt.Sprintf("line %d: more than %d '[' and '{' characters%s", lines, MaxBracketsPerLine, hint)
 		}
 	}
-	endLine()
-	return sh
+	return ""
 }

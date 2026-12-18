@@ -379,7 +379,7 @@ func (sv *serviceSupervisor) loadConfigLocked(ctx context.Context, p *podService
 		sv.applyDefsLocked(p)
 		return nil
 	}
-	cfg, perr := podsvc.Parse(data)
+	cfg, perr := podsvc.ParseContext(ctx, data)
 	if perr != nil {
 		p.cfgErr = perr.Error()
 		return perr
@@ -778,7 +778,7 @@ func (sv *serviceSupervisor) reloadLocked(ctx context.Context, p *podServices) e
 	}
 	cfg := podsvc.Config{Services: []podsvc.Service{}, Views: []podsvc.View{}}
 	if found {
-		c, perr := podsvc.Parse(data)
+		c, perr := podsvc.ParseContext(ctx, data)
 		if perr != nil {
 			now := sv.now()
 			p.cfgKnown, p.cfgFound, p.cfgErr, p.cfgLoadedAt = true, true, perr.Error(), &now

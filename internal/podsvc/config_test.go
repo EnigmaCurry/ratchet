@@ -160,7 +160,7 @@ command="x"
 env={ A = "` + strings.Repeat("v", MaxEnvValueLen+1) + `" }`), "longer than"},
 		{"env nested", svc(`name="a"
 command="x"
-env={ A = { B = "c" } }`), "service.env.A"},
+env={ A = { B = "c" } }`), "env A must be a string"},
 		{"port zero", svc(`name="a"
 command="x"
 port=0`), "1-65535"},
@@ -194,7 +194,8 @@ port=1`) + "[[view]]\nname=\"v\"\nservice=\"a\"\nport=2\n", "not both"},
 		{"view mode", "[[view]]\nname=\"v\"\nport=1\nmode=\"tab\"\n", "mode must be"},
 		{"view title control", "[[view]]\nname=\"v\"\nport=1\ntitle=\"a\\u001bb\"\n", "control"},
 		{"view title long", "[[view]]\nname=\"v\"\nport=1\ntitle=\"" + strings.Repeat("t", MaxTitleLen+1) + "\"\n", "longer than"},
-		{"service as table", "[service]\nname=\"a\"\n", "line"},
+		{"service as table", "[service]\nname=\"a\"\n", "array of tables"},
+		{"view as string", "view = \"x\"\n", "array of tables"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) { mustFail(t, c.in, c.want) })
@@ -253,9 +254,9 @@ func TestParseHostileBytes(t *testing.T) {
 			t.Fatalf("deep nesting took %v", time.Since(start))
 		}
 	}
-	// Brackets inside strings and comments do not count as nesting.
+	// Brackets in strings and comments are not nesting (they count only toward the per-line cap).
 	ok := svc(`name="a"
-command="echo [[[[[[[[[[[[ {{{{{{{{{{ '''"   # [[[[[[[[[[[[[[
+command="echo [[[[[[[[ {{{{{{{{ '''"   # [[[[[[[[[[[[
 `)
 	if _, err := Parse([]byte(ok)); err != nil {
 		t.Fatalf("brackets in strings refused: %v", err)

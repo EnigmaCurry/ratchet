@@ -766,9 +766,8 @@ func TestServicesStatusNeverRunsAutostart(t *testing.T) {
 	if _, err := h.sv.Status(ctx, h.pod); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.sv.Action(ctx, h.pod, "manual", "start"); err != nil {
-		t.Fatal(err)
-	}
+	// (It may fail: a cancelled request cannot parse the file.)
+	_, _ = h.sv.Action(ctx, h.pod, "manual", "start")
 	if h.rt.launchCount("web") != 0 {
 		t.Fatal("a request ran the autostart")
 	}
