@@ -258,6 +258,21 @@ func TestShaderRenderReal(t *testing.T) {
 		b.assertNoLeftovers()
 	})
 
+	t.Run("no writable shm refuses", func(t *testing.T) {
+		page, _ := shader.BuildPage(shader.Wrap(knownShader), 32, 32, []float64{0})
+		args := append([]string{"exec", "-i", "-e", "RATCHET_SHADER_SHM=/proc/self", b.ctr}, shaderRenderCmd(10)...)
+		cmd := exec.Command(b.rt, args...)
+		cmd.Stdin = bytes.NewReader(page)
+		out, err := cmd.CombinedOutput()
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 91 {
+			t.Fatalf("want exit 91, got %v: %s", err, out)
+		}
+		if left := b.sh(`ls -d /tmp/ratchet-shader.* 2>/dev/null | wc -l`); left != "0" {
+			t.Fatal("fell back to /tmp")
+		}
+	})
+
 	t.Run("filmstrip frames differ for an animated shader", func(t *testing.T) {
 		times, _ := shader.EvenTimes(0, 2, 8)
 		res, elapsed := b.mustRender(marchShader, 320, 180, times)

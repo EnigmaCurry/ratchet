@@ -20,10 +20,13 @@ import (
 // stall the owner's Preview pane) loads a self-contained harness page with
 // --dump-dom and software WebGL2 (ANGLE on SwiftShader). There is no GPU
 // device, no new mount or capability, and nothing is fetched. Every run gets
-// its own private directory (in /dev/shm when writable, so an encrypted Pod's
-// shader source never touches the container's disk layer), a wall-clock
-// timeout that kills the whole process group, a sweep that kills anything
-// left with its profile directory, and per-process data/file-size limits.
+// its own private directory in /dev/shm (memory: an encrypted Pod's shader
+// source never touches the container's disk layer; with no writable /dev/shm
+// the run refuses rather than fall back to /tmp), a wall-clock timeout(1)
+// that kills Chromium's whole process group (timeout makes itself the group
+// leader, and the browser, zygotes, GPU and renderer processes all stay in
+// it), a final SIGKILL to that group when the script exits for any reason,
+// and per-process data/file-size limits.
 
 const (
 	// shaderMaxPageBytes bounds the harness page accepted on stdin.
@@ -44,23 +47,22 @@ const (
 // from stdin. Arguments: $1 timeout seconds, $2 max page bytes, $3 RLIMIT_DATA
 // KB, $4 RLIMIT_FSIZE KB, $5 kill grace seconds. All are integers produced by
 // Ratchet; nothing from a tool argument is interpolated. Exit codes: 127 no
-// Chromium, 90 setup failed, otherwise timeout(1)'s (124 = timed out).
+// Chromium, 90 setup failed, 91 no writable /dev/shm, otherwise timeout(1)'s
+// (124 = timed out).
 const shaderRenderScript = `# ratchet-shader-render
 set -u
 TMO="$1"; MAXIN="$2"; DATAKB="$3"; FSIZEKB="$4"; GRACE="$5"
 umask 077
-BASE=/tmp
-if [ -d /dev/shm ] && [ -w /dev/shm ]; then BASE=/dev/shm; fi
-D="$(mktemp -d "$BASE/ratchet-shader.XXXXXXXXXX")" || exit 90
+SHM="${RATCHET_SHADER_SHM:-/dev/shm}"
+if [ ! -d "$SHM" ] || [ ! -w "$SHM" ]; then
+  echo "no writable $SHM: refusing to keep the shader source on the container's disk" >&2
+  exit 91
+fi
+D="$(mktemp -d "$SHM/ratchet-shader.XXXXXXXXXX")" || exit 90
+TPID=""
 cleanup() {
-  for p in /proc/[0-9]*; do
-    pid="${p#/proc/}"
-    [ "$pid" = "$$" ] && continue
-    cmd="$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" || continue
-    case "$cmd" in
-      *"--user-data-dir=$D/profile"*) kill -KILL "$pid" 2>/dev/null ;;
-    esac
-  done
+  # timeout(1) leads Chromium's process group; kill whatever is left in it.
+  if [ -n "$TPID" ]; then kill -KILL -- "-$TPID" 2>/dev/null; fi
   rm -rf "$D" 2>/dev/null
 }
 trap cleanup EXIT
@@ -87,7 +89,7 @@ ulimit -d "$DATAKB" 2>/dev/null
 ulimit -f "$FSIZEKB" 2>/dev/null
 
 HOME="$D/home" XDG_CONFIG_HOME="$D/home/.config" XDG_CACHE_HOME="$D/home/.cache" \
-timeout -k "$GRACE" "$TMO" "$CHROME" "$HEADLESS" \
+  timeout -k "$GRACE" "$TMO" "$CHROME" "$HEADLESS" \
   --no-sandbox \
   --use-gl=angle \
   --use-angle=swiftshader \
@@ -109,7 +111,9 @@ timeout -k "$GRACE" "$TMO" "$CHROME" "$HEADLESS" \
   --host-resolver-rules="MAP * ~NOTFOUND" \
   --proxy-server="127.0.0.1:9" \
   --user-data-dir="$D/profile" \
-  --dump-dom "file://$D/page.html" 2>"$D/stderr" </dev/null
+  --dump-dom "file://$D/page.html" 2>"$D/stderr" </dev/null &
+TPID=$!
+wait "$TPID"
 ec=$?
 if [ "$ec" -ne 0 ]; then
   tail -c 4000 "$D/stderr" >&2 2>/dev/null
@@ -159,6 +163,8 @@ func shaderExitError(code int, elapsed, timeout time.Duration, stderr string) er
 		return model.ErrShaderTimeout
 	case code == 127:
 		return ErrCDPBrowserNotFound
+	case code == 91:
+		return errors.New("sandbox: this Pod has no writable /dev/shm, and shader renders refuse to keep the shader source on the container's disk")
 	}
 	detail := strings.TrimSpace(stderr)
 	if len(detail) > 2000 {

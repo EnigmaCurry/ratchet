@@ -30,7 +30,7 @@ func TestShaderRenderCmdPassesOnlyIntegers(t *testing.T) {
 			t.Errorf("script contains %q", bad)
 		}
 	}
-	for _, want := range []string{"timeout -k", "ulimit -d", "ulimit -f", "--user-data-dir=\"$D/profile\"", "--use-angle=swiftshader", "trap cleanup EXIT", "--dump-dom"} {
+	for _, want := range []string{"timeout -k", "ulimit -d", "ulimit -f", "--user-data-dir=\"$D/profile\"", "--use-angle=swiftshader", "trap cleanup EXIT", "--dump-dom", `kill -KILL -- "-$TPID"`, "exit 91"} {
 		if !strings.Contains(shaderRenderScript, want) {
 			t.Errorf("script lacks %q", want)
 		}
@@ -49,6 +49,12 @@ func TestShaderExitError(t *testing.T) {
 	}
 	if errors.Is(shaderExitError(137, time.Second, 5*time.Second, "oom"), model.ErrShaderTimeout) {
 		t.Fatal("an early SIGKILL is not a timeout")
+	}
+	if err := shaderExitError(91, time.Second, 5*time.Second, ""); err == nil || !strings.Contains(err.Error(), "/dev/shm") {
+		t.Fatalf("91: %v", err)
+	}
+	if strings.Contains(shaderRenderScript, "BASE=/tmp") || strings.Contains(shaderRenderScript, "mktemp -d \"/tmp") {
+		t.Fatal("the script must not fall back to /tmp")
 	}
 	if !errors.Is(shaderExitError(127, time.Second, 5*time.Second, ""), ErrCDPBrowserNotFound) {
 		t.Fatal("127 is no browser")
