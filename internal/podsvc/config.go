@@ -45,7 +45,20 @@ const (
 	MaxViewPathLen  = 1024
 	MaxTitleLen     = 128
 	maxErrors       = 20
+
+	// MaxNesting and MaxDotsPerLine bound the input before the TOML decoder
+	// sees it. The decoder's cost is quadratic in the parts of one dotted key
+	// or table header (a 64 KiB "[a.a.….a]" took 5 s and 12 GB); the schema
+	// needs one dot ("[service.env]" or "env.NAME = ..."). Measured with
+	// these limits on 64 KiB inputs, the worst construct (many 4-dot headers)
+	// decodes in under 0.1 s and 20 MB; see TestParseBounded.
+	MaxNesting     = 8
+	MaxDotsPerLine = 4
 )
+
+// parseSem lets at most two decodes run at once, so many Pods reloading
+// together cannot multiply the decoder's peak memory.
+var parseSem = make(chan struct{}, 2)
 
 // Restart policies.
 const (
@@ -207,9 +220,15 @@ func Parse(data []byte) (Config, error) {
 	if bytes.IndexByte(data, 0) >= 0 {
 		return Config{}, &ParseError{Problems: []string{"file contains a NUL byte"}}
 	}
-	if d := nestingDepth(data); d > 8 {
+	shape := scanShape(data)
+	if shape.depth > MaxNesting {
 		return Config{}, &ParseError{Problems: []string{"file nests arrays or tables too deeply"}}
 	}
+	if shape.dots > MaxDotsPerLine {
+		return Config{}, &ParseError{Problems: []string{fmt.Sprintf("line %d: too many dotted key parts (at most %d dots per line outside strings)", shape.dotsLine, MaxDotsPerLine)}}
+	}
+	parseSem <- struct{}{}
+	defer func() { <-parseSem }()
 	var raw rawFile
 	md, err := toml.NewDecoder(bytes.NewReader(data)).Decode(&raw)
 	if err != nil {
@@ -587,24 +606,46 @@ func firstLine(s string) string {
 	return s
 }
 
-// nestingDepth returns the deepest nesting of [ and { outside strings and
-// comments. The schema needs at most 3 (an inline env table, or a command
-// list); deep nesting is refused before the TOML decoder sees it.
-func nestingDepth(data []byte) int {
-	depth, maxDepth := 0, 0
+type shapeInfo struct {
+	depth    int // deepest [ / { nesting outside strings and comments
+	dots     int // most dots on one line outside strings and comments
+	dotsLine int // the line with the most dots (1-based)
+}
+
+// scanShape measures, in one linear pass, the nesting depth and the dots per
+// line outside strings and comments. TOML keys and headers cannot span lines,
+// so the dots on a line bound the parts of any key on it.
+func scanShape(data []byte) shapeInfo {
+	var sh shapeInfo
+	depth := 0
+	line, lineDots := 1, 0
 	inComment := false
 	var quote byte
 	triple := false
+	endLine := func() {
+		if lineDots > sh.dots {
+			sh.dots, sh.dotsLine = lineDots, line
+		}
+		line++
+		lineDots = 0
+	}
 	for i := 0; i < len(data); i++ {
 		c := data[i]
 		if inComment {
 			if c == '\n' {
 				inComment = false
+				endLine()
 			}
 			continue
 		}
 		if quote != 0 {
+			if c == '\n' {
+				endLine()
+			}
 			if quote == '"' && c == '\\' {
+				if i+1 < len(data) && data[i+1] == '\n' {
+					endLine()
+				}
 				i++
 				continue
 			}
@@ -633,17 +674,19 @@ func nestingDepth(data []byte) int {
 			}
 		case '[', '{':
 			depth++
-			if depth > maxDepth {
-				maxDepth = depth
+			if depth > sh.depth {
+				sh.depth = depth
 			}
 		case ']', '}':
 			if depth > 0 {
 				depth--
 			}
+		case '.':
+			lineDots++
 		case '\n':
-			// Table headers ([x], [[x]]) close on their line; inline values may
-			// span lines inside arrays, so depth is kept.
+			endLine()
 		}
 	}
-	return maxDepth
+	endLine()
+	return sh
 }
