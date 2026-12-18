@@ -198,6 +198,9 @@ func (e *Engine) toolDefinitions(pod model.Pod, bot model.Bot) []model.ToolDefin
 			"category": strEnumProp("Alert category (default secret_exposure).", []string{"secret_exposure", "security", "action_required", "notice"}),
 		}, "title", "message")),
 	}
+	if _, ok := e.deps.Sandbox.(model.ShaderRenderer); ok {
+		defs = append(defs, shaderToolDefinitions()...)
+	}
 	if e.deps.Searcher != nil && e.deps.Searcher.Enabled() {
 		defs = append(defs, toolDef("web_search", "Search the web via SearXNG.", objSchema(map[string]any{
 			"query":      strProp("The search query."),
@@ -321,6 +324,10 @@ func (e *Engine) dispatchTool(tc *toolCtx, name string, args map[string]any) (st
 		return e.toolShowFile(tc, args)
 	case "show_preview":
 		return e.toolShowPreview(tc, args)
+	case "shader_screenshot":
+		return e.toolShaderScreenshot(tc, args)
+	case "shader_filmstrip":
+		return e.toolShaderFilmstrip(tc, args)
 	case "manage_process":
 		return e.toolManageProcess(*tc, args)
 	case "ask_questions", "ask_question", "interview":

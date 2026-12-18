@@ -290,6 +290,8 @@ Every tool executes strictly within the calling bot's **Pod**:
 | `bash` | Execute shell commands in this Pod's `ratchet-pod-<slug>` container. Params: `command`, `cwd`, `wait_seconds`, `background`, `notify_on_exit`. |
 | `read_file` | Read line-numbered text from this Pod's `/workspace`, read-only global `/opt/ratchet/skills`, or this Pod's `/data/blobs/<pod_id>/<id>` (automatically routing raster images to `view_image`). Params: `path`, `start_line`, `end_line`. |
 | `view_image` | Visually inspect a raster image (`PNG`, `JPEG`, `GIF`, `WebP` up to 10 MiB) inside this Pod's `/workspace` using the active vision model without bloating persisted SQLite chat rows. Params: `path`, `detail`. |
+| `shader_screenshot` | Render one frame of a bot's GLSL ES 3.00 `mainImage` shader file (§6.6) on the CPU inside this Pod at `iTime = time`, and return the compile log (with the file's own line numbers), frame statistics as text, and the image to the vision model; the PNG is saved under `/workspace/screenshots/shaders/`. Params: `path`, `time`, `width`, `height`, `output_path`, `timeout_seconds`. |
+| `shader_filmstrip` | Render several moments of the same shader into one labelled image (rows of 4, each frame titled `t=<seconds>s`) with per-frame statistics and a frames differ/identical hint, so a model can judge motion. Params: `path`, `times` (comma-separated) or `start`/`end`/`count`, `width`, `height`, `output_path`, `timeout_seconds`. |
 | `generate_image` | Generate or edit an image via the user account's OpenAI-compatible image pipeline (`/images/generations` & `/images/edits`) and save it to this Pod's `/workspace` (when `goldeneye_uv_texture=true`, automatically supplies a canonical Go-rendered `1024×1024` `GOLDENEYE_UV_V1` reference template with `input_fidelity="high"` on supported GPT image models, then detects facial landmarks, strips any clothing/collar, and PCHIP-warps the output into exact `GOLDENEYE_UV_V1` mesh alignment). Params: `prompt`, `output_path`, `reference_image_path`, `size`, `goldeneye_uv_texture`, `apply_to_my_avatar`. |
 | `configure_avatar` | Inspect (`action: "get"`) or customize (`action: "update"`) the bot's own shader avatar head (`avatar_head` = `ratchet` \| `goldeneye` \| `cyber`) and `avatar_config` JSON — non-destructively merging Ratchet keys (color themes, custom hex beam colors, head/torso morphs, chest plate styles & icons, inline/`/workspace` SVG chest emblems) with Goldeneye keys (presets, skull shape, eye color, AI-painted UV texture, and optional `auto_align_texture` landmark registration) so switching heads never destroys either config. Params: `action`, `avatar_head`, `ratchet_theme` (`random` or one of the 8 themes), `primary_color` / `secondary_color` / `accent_color` / `highlight_color` (`#RRGGBB` or `clear`), `head_shape`, `torso_shape`, `head_width` / `head_height` / `jaw_width` / `eye_scale` / `crown_scale` / `shoulder_width` (clamped `0.65..1.45`), `chest_style`, `chest_icon`, `chest_svg` / `chest_svg_path`, `title`, `goldeneye_preset`, `goldeneye_shape`, `eye_color`, `texture_path`, `auto_align_texture`. |
 | `write_file` | Create or overwrite a file in this Pod's `/workspace`. Params: `path`, `content`. |
@@ -358,6 +360,75 @@ Each bot's visual avatar is driven by `avatar_head` plus a single `avatar_config
 - **Bot Settings Ratchet Studio (`#bot-ratchet-panel`)** renders whenever the Avatar (TV shader) is `ratchet`, with a color-theme/head/torso selector row, compact per-channel color swatches (custom-override aware), a chest-style picker, an icon chip grid, and an SVG upload/paste editor with a live "compiled N phosphor beam segments" status — all live-previewing on the top-left TV set at 60 FPS. Saving merges only the active head's keys, preserving the other head's config.
 - **Goldeneye 3D UV Texture Pipeline & Automatic Landmark Registration (`internal/imagegen/goldeneye_uv.go`, `POST /api/bots/{botID}/avatar/generate-texture`, `POST /api/bots/{botID}/avatar/align-texture`):** Generating a Goldeneye UV texture from Bot Settings or via `generate_image(goldeneye_uv_texture=true)` always supplies a canonical pure-Go `1024×1024` `GOLDENEYE_UV_V1` diffuse face-pelt reference template (`input_fidelity="high"` on supported GPT image edit models, with explicit skin/hair-only no-collar prompting), then automatically detects facial landmarks (via numbered `0..100` coordinate-ruler vision inspection with pure-Go deterministic heuristic fallback), strips any clothing/collar or border frame below the chin, and Fritsch–Carlson PCHIP-warps every anatomical landmark (brows, eye socket cutouts, nose tip, `v=0.680` articulated lip parting seam, chin, unfolded ears, and symmetric rear wrap seam) onto `GOLDENEYE_UV_V1` while sampling the painted iris color for the 3D eyeballs. Existing or uploaded `/workspace` textures can also be re-registered in place with one click via **`🎯 Auto-Align`**.
 - **UV-Mapped Upper Torso & Popped Collar (`GOLDENEYE_TORSO_UV_V1`):** The unchanged `GOLDENEYE_UV_V1` head sits on a sculpted, low-poly, double-sided popped-collar bust (outer coat/shoulders/collar + inner collar lining & undershirt turtleneck/chest core) sampled from a second WebGL texture unit, with `torsoPreset` (`auto` | `denton` · Nano-Aug Trenchcoat | `agent` · 00-Agent Suit | `veteran` · Tactical Armor | `scientist` · Research Lab Coat | `elder` · Envoy High Coat), `torsoStyle` (`auto` | `trenchcoat` | `suit` | `armor` | `coat`), and `torsoTexture` (custom `1024×1024` atlas URL) stored in `avatar_config` and editable in Bot Settings. `POST /api/bots/{botID}/avatar/generate-torso-texture` repaints the canonical torso template via the account image pipeline; `generate_image(goldeneye_torso_texture=true)` and `configure_avatar(torso_preset=…, torso_style=…, torso_texture_path=…)` carry the same torso UV through the bot tools.
+
+### 6.6 Shaders (`shader_screenshot`, `shader_filmstrip`)
+A bot can write a fragment shader and *see* it: the two shader tools render the file on the CPU inside the bot's own Pod and hand the result back as an image (to a model with vision), as text statistics (to every model), and as a PNG in `/workspace` for the owner to look at.
+
+**The convention.** A shader is one text file in `/workspace` (any name; `.frag` or `.glsl` by habit) holding GLSL ES 3.00 that defines
+
+```glsl
+void mainImage(out vec4 fragColor, in vec2 fragCoord)
+```
+
+as on Shadertoy. The file has no `#version` (a `#version` line is blanked, keeping line numbers), no `main()`, no uniforms of its own and no textures or extra passes (v1). It may read:
+
+| Uniform | Type | Value |
+| :--- | :--- | :--- |
+| `iResolution` | `vec3` | viewport in pixels: `(width, height, 1.0)` |
+| `iTime` | `float` | seconds: the requested time |
+| `iTimeDelta` | `float` | `1.0 / 60.0` |
+| `iFrameRate` | `float` | `60.0` |
+| `iFrame` | `int` | `round(iTime * 60)` |
+| `iMouse` | `vec4` | zero when a bot tool renders (a live view may feed the pointer) |
+| `iDate` | `vec4` | `(2000, 0, 1, iTime)`: a fixed date whose seconds are `iTime`, so a frame depends on `iTime` alone |
+
+`fragCoord` is `gl_FragCoord.xy` (pixel centres, origin bottom-left). The output's alpha is ignored: pixels are opaque. A shader in this convention is a pure function of time and size, so the bot's render and the owner's browser show the same frame.
+
+**The wrapper** is kept in one place, `internal/shader/` (`wrapper_prefix.glsl`, `wrapper_suffix.glsl` and `Wrap` in `shader.go`), and is the only thing a browser-side live view must reuse to show the same file the same way:
+
+```glsl
+#version 300 es
+#line 1 2                      // wrapper prefix = source string 2
+precision highp float; precision highp int;
+uniform vec3 iResolution; uniform float iTime; uniform float iTimeDelta;
+uniform float iFrameRate; uniform int iFrame; uniform vec4 iMouse; uniform vec4 iDate;
+out vec4 ratchetFragColor;
+#line 1 0                      // the bot's file = source string 0, its own line numbers
+<the bot's file>
+#line 1 1                      // wrapper main = source string 1
+void main() {
+    vec4 ratchetColor = vec4(0.0, 0.0, 0.0, 1.0);
+    mainImage(ratchetColor, gl_FragCoord.xy);
+    ratchetFragColor = vec4(ratchetColor.rgb, 1.0);
+}
+```
+
+The vertex stage is one full-screen triangle (`(-1,-1), (3,-1), (-1,3)`). Because of the `#line` directives, compiler messages (`ERROR: S:L: ...`) name the bot's file and line directly for `S = 0`; `shader.MapLog` rewrites them as `path:line: error: message` with the offending line quoted, and labels messages in the wrapper's `main()` (usually a wrong `mainImage` signature) or prefix as such. The same mapping serves a live view's compile errors.
+
+**The renderer.** Each call starts a fresh, short-lived headless Chromium in the Pod's container: the same Playwright headless shell the Pod Preview uses (§4.5), never the shared preview browser itself, so a hung shader cannot stall the owner's Preview pane. It loads a self-contained harness page (`internal/shader/harness.html`) with `--dump-dom`; the page compiles the wrapped source with WebGL2 on ANGLE + **SwiftShader** (a CPU Vulkan; the tool result names the renderer string), draws each requested time, reads the pixels back, and prints them as base64. Rendering happens only in the Pod's container, never on the Ratchet host; the host only validates, builds the page, decodes the RGB bytes, computes statistics, lays out the filmstrip and encodes the PNG. Nothing in the sandbox image was added for it.
+
+**Limits** (`internal/shader/shader.go`, `internal/sandbox/shader.go`):
+
+| Limit | Value |
+| :--- | :--- |
+| shader file | 64 KiB, text, must mention `mainImage` |
+| frame size | 16..1920 wide, 16..1080 high; default 640×360 (screenshot), 320×180 (filmstrip) |
+| frames | 1..16 per filmstrip (default 8, evenly spaced from `start` 0 to `end` 2) |
+| pixels per call | 1920×1080 summed over all frames |
+| `iTime` | finite, within ±10⁶ s |
+| wall clock | `timeout_seconds` 1..60 (default 20) for the whole call; then `timeout` sends SIGTERM to Chromium's process group, SIGKILL 2 s later, and a sweep kills anything still holding the run's profile directory |
+| memory | `ulimit -d` 2 GiB per Chromium process (a full-budget 1080p frame needs about 1 GiB on arm64), within the Pod's own memory cap |
+| files | `ulimit -f` 64 MiB; core dumps off |
+| output | stdout capped at the frames' size (base64) plus 2 MiB; more is an error |
+| renders | one at a time per Pod |
+
+A shader that loops forever costs one timeout and leaves no process behind. A process that hits the memory limit stalls rather than exits, so it too costs one timeout.
+
+**Security.** The shader path and source are untrusted. The path must resolve, symlinks included, inside `/workspace` (`StatWorkspaceFile`) before it is read; the source travels to the page only as base64 JSON, so it cannot close a tag or forge the result; the exec's argv is a constant script plus integers produced by Ratchet; the page loads nothing (`--host-resolver-rules=MAP * ~NOTFOUND`, a dead proxy, and the Pod's own egress firewall). There is no GPU device, mount, capability or network access added for it. Each run works in a private `mktemp -d` directory in `/dev/shm` (memory, so an encrypted Pod's shader source never reaches the container's disk layer; `/tmp` only when `/dev/shm` is not writable) with the GPU shader disk cache off, removed when the run ends. A locked encrypted Pod returns the usual `pod workspace is locked` error, as the other file tools do.
+
+**Results.** Each tool returns the renderer string and timings; any compiler warnings, mapped; per frame the `iFrame`, draw time, average colour, fraction of pixels near black (luma < 0.05), RMS contrast (standard deviation of luma) and luma range, with warnings for an all-black or one-colour frame; and for a filmstrip the mean absolute difference between consecutive frames with an overall "every frame differs / identical" line. A compile or link error returns the mapped log and no image. The image goes to the vision model through the same path as `view_image` (and counts toward its four-per-step budget); the PNG is written to `/workspace/screenshots/shaders/<file>-<UTC yyyymmdd-hhmmss>-t<time>.png` (or `-filmstrip.png`), or `output_path`, and the result suggests `![...](/workspace/...png)` so the bot can show the owner exactly what it saw in its reply.
+
+**For a later live view** (not built): wrap the same file with `shader.Wrap` (or the two `.glsl` files and the same `#line` markers), use the same uniforms and the full-screen triangle, map compile logs with the same rules, and feed `iMouse` from the pointer. SwiftShader and a GPU agree closely but not bit for bit.
 
 ---
 
