@@ -233,15 +233,48 @@ func TestTerminalViewsRealTmux(t *testing.T) {
 	rawStart := b.curWindow("raw")
 	t.Logf("FINDING: main's current window is 1 of 0,1,2; a plain `new-session -t main` starts on window %s", rawStart)
 	b.tmux(`kill-session -t =raw`)
-	// Our script selects main's current window explicitly when nobody is attached.
-	b.setup(false, "solo", "")
-	if w := b.curWindow("v-solo"); w != "1" {
-		t.Fatalf("first view with nobody attached is on window %s, want main's current (1)", w)
+	// Our script selects main's current window explicitly when nobody is
+	// attached. The sidebar's view does this even beside a detached tile view
+	// (v-first).
+	b.setup(false, "sidebar", "")
+	if w := b.curWindow("v-sidebar"); w != "1" {
+		t.Fatalf("sidebar view with nobody attached is on window %s, want main's current (1)", w)
 	}
 	if w := b.windows(); w != "0\n1\n2" {
-		t.Fatalf("a first view must not add a window; windows = %q", w)
+		t.Fatalf("the sidebar's view must not add a window; windows = %q", w)
+	}
+
+	// 2b. A second tile's view opens a new window even when the other tile's
+	//     view (v-first) has no client; the sidebar's view does not count.
+	b.setup(false, "tile2", "")
+	if w := b.windows(); w != "0\n1\n2\n3" {
+		t.Fatalf("a second tile view did not add exactly one window; windows = %q", w)
+	}
+	if w := b.curWindow("v-tile2"); w != "3" {
+		t.Fatalf("v-tile2 current = %s, want the new window 3", w)
+	}
+	if w := b.curWindow("v-first"); w != "0" {
+		t.Fatalf("v-first current moved to %s", w)
+	}
+	b.mustSh(killTerminalViewScript, terminalViewEnv+"=tile2")
+	b.tmux(`kill-window -t =main:3`)
+	b.mustSh(killTerminalViewScript, terminalViewEnv+"=sidebar")
+
+	// 2c. The only tile view, with just the sidebar's view beside it, still
+	//     shows main's current window.
+	b.setup(false, "sidebar", "")
+	b.mustSh(killTerminalViewScript, terminalViewEnv+"=first")
+	b.setup(false, "solo", "")
+	if w := b.curWindow("v-solo"); w != "1" {
+		t.Fatalf("first tile view beside the sidebar's is on window %s, want main's current (1)", w)
+	}
+	if w := b.windows(); w != "0\n1\n2" {
+		t.Fatalf("a first tile view must not add a window; windows = %q", w)
 	}
 	b.mustSh(killTerminalViewScript, terminalViewEnv+"=solo")
+	b.setup(false, "first", "")
+	b.tmux(`select-window -t =v-first:0`)
+	b.mustSh(killTerminalViewScript, terminalViewEnv+"=sidebar")
 
 	// 3. With a client attached elsewhere, a new view opens a new window that is
 	//    current only in that view.

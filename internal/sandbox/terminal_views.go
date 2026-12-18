@@ -216,9 +216,19 @@ if ! tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
     exit ` + strconv.Itoa(terminalExitViewLimit) + `
   fi
   OTHERS=$(tmux -S "$SOCK" list-sessions -F '#{session_attached}' 2>/dev/null | grep -vc '^0$')
+  # A grid tile's view also opens a new window when another tile's view is in
+  # main's group, attached or not, so a second tile never mirrors the first.
+  # The sidebar's view (v-sidebar) neither counts nor is counted.
+  TILES=0
+  if [ "$VIEW" != "v-sidebar" ] && [ -n "$MAINGROUP" ]; then
+    TILES=$(tmux -S "$SOCK" list-sessions -F '#{session_group}:#{session_name}' 2>/dev/null |
+      while IFS=: read -r grp name; do
+        case "$name" in v-sidebar) ;; v-*) [ "$grp" = "$MAINGROUP" ] && [ "$name" != "$VIEW" ] && echo x ;; esac
+      done | wc -l)
+  fi
   MAINWIN=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{window_index}' 2>/dev/null)
   if tmux -S "$SOCK" new-session -d -t '=main' -s "$VIEW"` + size + ` 2>/dev/null; then
-    if [ "${OTHERS:-0}" -gt 0 ]; then
+    if [ "${OTHERS:-0}" -gt 0 ] || [ "${TILES:-0}" -gt 0 ]; then
       tmux -S "$SOCK" new-window -t "=$VIEW:" -c /workspace >/dev/null 2>&1 || true
     else
       case "$MAINWIN" in
