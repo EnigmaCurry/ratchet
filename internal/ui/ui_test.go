@@ -136,7 +136,7 @@ func TestPodPreviewLockTeardownAndSplitMerge(t *testing.T) {
 		t.Fatal("app.js missing syncWorkspacePane")
 	}
 	syncSlice := appJS[syncIdx : syncIdx+600]
-	previewSyncPos := strings.Index(syncSlice, "syncPodPreviewPane(pod)")
+	previewSyncPos := strings.Index(syncSlice, "syncPodPreviewPane(sidebarPodPreview(), pod)")
 	termSyncPos := strings.Index(syncSlice, "syncTerminalPane(pod)")
 	filesGuardPos := strings.Index(syncSlice, "if (!isWorkspaceFilesVisible()) return;")
 	if previewSyncPos < 0 || termSyncPos < 0 || filesGuardPos < 0 || previewSyncPos > termSyncPos || termSyncPos > filesGuardPos {
@@ -247,65 +247,65 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
 
 (async () => {
   // 1. Prime live preview with open bookmarks and running keepalive.
-  vm.runInContext('podPreview.podId = "pod-1";', sandbox);
-  await vm.runInContext('loadPodPreview("pod-1", 3000, "/app")', sandbox);
-  assert.equal(vm.runInContext("podPreview.status", sandbox), "live");
+  vm.runInContext('sidebarPodPreview().podId = "pod-1";', sandbox);
+  await vm.runInContext('loadPodPreview(sidebarPodPreview(), "pod-1", 3000, "/app")', sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "live");
   assert.ok(frame.src.includes("/__ratchet_preview/enter"), "iframe should hold live preview URL");
   assert.equal(timers.size, 1, "keepalive timer should be active");
 
-  vm.runInContext("togglePodPreviewBookmarks(true)", sandbox);
+  vm.runInContext("togglePodPreviewBookmarks(sidebarPodPreview(), true)", sandbox);
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(vm.runInContext("podPreview.bookmarksOpen", sandbox), true);
-  assert.equal(vm.runInContext("podPreview.bookmarks.length", sandbox), 1);
+  assert.equal(vm.runInContext("sidebarPodPreview().bookmarksOpen", sandbox), true);
+  assert.equal(vm.runInContext("sidebarPodPreview().bookmarks.length", sandbox), 1);
   assert.equal(bookmarksBox.hidden, false);
 
   // 2. Start an in-flight bookmark fetch, hide the preview host (as if viewing
   // Files/Terminal/Chat), and lock the Pod.
   pendingBookmarksResolve = "intercept";
-  const inflight = vm.runInContext("loadPodPreviewBookmarks()", sandbox);
+  const inflight = vm.runInContext("loadPodPreviewBookmarks(sidebarPodPreview())", sandbox);
   host.hidden = true;
   podObj.locked = true;
-  const seqBefore = vm.runInContext("podPreview.seq", sandbox);
-  vm.runInContext('teardownPodPreviewForLock("pod-1")', sandbox);
+  const seqBefore = vm.runInContext("sidebarPodPreview().seq", sandbox);
+  vm.runInContext('teardownPodPreviewForLock(sidebarPodPreview(), "pod-1")', sandbox);
 
-  assert.ok(vm.runInContext("podPreview.seq", sandbox) > seqBefore, "seq must increment on lock");
+  assert.ok(vm.runInContext("sidebarPodPreview().seq", sandbox) > seqBefore, "seq must increment on lock");
   assert.equal(timers.size, 0, "keepalive timer must stop on lock even when hidden");
-  assert.equal(vm.runInContext("podPreview.keepaliveTimer", sandbox), null);
-  assert.equal(vm.runInContext("podPreview.bookmarks", sandbox), null, "cached plaintext bookmarks must be wiped");
-  assert.equal(vm.runInContext("podPreview.bookmarksOpen", sandbox), false, "bookmark popover must close");
+  assert.equal(vm.runInContext("sidebarPodPreview().keepaliveTimer", sandbox), null);
+  assert.equal(vm.runInContext("sidebarPodPreview().bookmarks", sandbox), null, "cached plaintext bookmarks must be wiped");
+  assert.equal(vm.runInContext("sidebarPodPreview().bookmarksOpen", sandbox), false, "bookmark popover must close");
   assert.equal(bookmarksBox.hidden, true);
   assert.equal(bookmarksBox.innerHTML, "");
   assert.equal(frame.src, "about:blank", "iframe must unload decrypted page on lock");
-  assert.equal(vm.runInContext("podPreview.status", sandbox), "locked");
+  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "locked");
   assert.equal(bodyEl.dataset.status, "locked");
 
   // Resolve the pre-lock in-flight bookmark fetch: stale seq must drop it.
   pendingBookmarksResolve({ bookmarks: [{ id: "b1", name: "Leaked", port: 3000, path: "/" }] });
   pendingBookmarksResolve = null;
   await inflight;
-  assert.equal(vm.runInContext("podPreview.bookmarks", sandbox), null, "stale in-flight bookmark response must be ignored");
+  assert.equal(vm.runInContext("sidebarPodPreview().bookmarks", sandbox), null, "stale in-flight bookmark response must be ignored");
 
   // Clicking bookmarks while locked must stay closed.
-  vm.runInContext("togglePodPreviewBookmarks(true)", sandbox);
-  assert.equal(vm.runInContext("podPreview.bookmarksOpen", sandbox), false);
+  vm.runInContext("togglePodPreviewBookmarks(sidebarPodPreview(), true)", sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().bookmarksOpen", sandbox), false);
 
   // 3. Unlocking and revealing Preview cleanly reloads where the owner left off.
   podObj.locked = false;
   host.hidden = false;
   const sessionsBefore = apiCalls.filter((c) => c.url.endsWith("/preview/sessions")).length;
-  vm.runInContext("syncPodPreviewPane(state.pods[0])", sandbox);
+  vm.runInContext("syncPodPreviewPane(sidebarPodPreview(), state.pods[0])", sandbox);
   await new Promise((r) => setTimeout(r, 10));
   const sessionsAfter = apiCalls.filter((c) => c.url.endsWith("/preview/sessions")).length;
   assert.equal(sessionsAfter, sessionsBefore + 1, "unlocking must mint a fresh preview session");
-  assert.equal(vm.runInContext("podPreview.status", sandbox), "live");
+  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "live");
   assert.ok(frame.src.includes("/__ratchet_preview/enter"));
 
   // 4. Transitioning away from live closes open bookmarks.
-  vm.runInContext("togglePodPreviewBookmarks(true)", sandbox);
+  vm.runInContext("togglePodPreviewBookmarks(sidebarPodPreview(), true)", sandbox);
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(vm.runInContext("podPreview.bookmarksOpen", sandbox), true);
-  vm.runInContext('setPodPreviewStatus("asleep")', sandbox);
-  assert.equal(vm.runInContext("podPreview.bookmarksOpen", sandbox), false);
+  assert.equal(vm.runInContext("sidebarPodPreview().bookmarksOpen", sandbox), true);
+  vm.runInContext('setPodPreviewStatus(sidebarPodPreview(), "asleep")', sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().bookmarksOpen", sandbox), false);
   assert.equal(bookmarksBox.hidden, true);
 })().catch((err) => {
   console.error(err);
@@ -767,8 +767,8 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
 
 (async () => {
   // 1. Standalone CDP capability discovery (no preview domain configured).
-  vm.runInContext("ensurePodPreviewDOM(podPreviewHost(), state.pods[0])", sandbox);
-  assert.equal(vm.runInContext("podPreview.mode", sandbox), "cdp", "CDP-only server defaults to cdp mode");
+  vm.runInContext("ensurePodPreviewDOM(sidebarPodPreview(), podPreviewHost(sidebarPodPreview()), state.pods[0])", sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().mode", sandbox), "cdp", "CDP-only server defaults to cdp mode");
   assert.equal(tabBtn.hidden, true, "standalone tab button hidden without preview domain");
   assert.equal(shotBtn.hidden, false, "screenshot button visible when CDP enabled");
   assert.equal(shotBtn.disabled, false, "screenshot button enabled in CDP mode with valid port");
@@ -777,8 +777,8 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
 
   // 2. Hybrid capability discovery (both enabled -> default iframe + visible mode switcher).
   sandbox.state.podPreviewEnabled = true;
-  vm.runInContext("syncPodPreviewCapabilitiesUI()", sandbox);
-  assert.equal(vm.runInContext("podPreview.mode", sandbox), "iframe", "hybrid server defaults to iframe before explicit switch");
+  vm.runInContext("syncPodPreviewCapabilitiesUI(sidebarPodPreview())", sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().mode", sandbox), "iframe", "hybrid server defaults to iframe before explicit switch");
   assert.equal(modeSeg.hidden, false, "mode switcher visible when both modes enabled");
   assert.equal(tabBtn.hidden, false);
   assert.equal(shotBtn.hidden, false, "screenshot button stays visible in Native iframe mode when CDP is allowed");
@@ -786,44 +786,44 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
   assert.equal(shotBtn.title, "Screenshots require Live Chrome mode", "Native iframe mode screenshot tooltip");
 
   // 3. Presets, custom W×H clamping, rotate, Fit auto-zoom, manual zoom, and screenshot gating in iframe mode.
-  vm.runInContext('setPodPreviewPreset("mobile")', sandbox);
-  assert.equal(vm.runInContext("podPreview.viewportMode", sandbox), "fixed");
-  assert.equal(vm.runInContext("podPreview.width", sandbox), 390);
-  assert.equal(vm.runInContext("podPreview.height", sandbox), 844);
-  assert.equal(vm.runInContext("podPreview.zoom", sandbox), "fit");
+  vm.runInContext('setPodPreviewPreset(sidebarPodPreview(), "mobile")', sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().viewportMode", sandbox), "fixed");
+  assert.equal(vm.runInContext("sidebarPodPreview().width", sandbox), 390);
+  assert.equal(vm.runInContext("sidebarPodPreview().height", sandbox), 844);
+  assert.equal(vm.runInContext("sidebarPodPreview().zoom", sandbox), "fit");
   // stage 600x500 vs 390x844 -> min(600/390, 500/844, 1) = 500/844 ≈ 0.5924
-  assert.equal(vm.runInContext("podPreview.effectiveScale", sandbox), 0.5924);
+  assert.equal(vm.runInContext("sidebarPodPreview().effectiveScale", sandbox), 0.5924);
   assert.equal(surface.style.width, "390px");
   assert.equal(surface.style.height, "844px");
   assert.equal(surface.style.transform, "scale(0.5924)");
 
   // Manual zoom 50% in Native iframe mode -> screenshot button stays disabled and capturePodPreviewScreenshot() is a no-op!
-  vm.runInContext('setPodPreviewZoom("50%")', sandbox);
-  assert.equal(vm.runInContext("podPreview.effectiveScale", sandbox), 0.5);
-  await vm.runInContext('loadPodPreview("pod-1", 3000, "/app")', sandbox);
+  vm.runInContext('setPodPreviewZoom(sidebarPodPreview(), "50%")', sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().effectiveScale", sandbox), 0.5);
+  await vm.runInContext('loadPodPreview(sidebarPodPreview(), "pod-1", 3000, "/app")', sandbox);
   assert.equal(timers.size, 1, "iframe keepalive active");
   assert.equal(shotBtn.hidden, false, "screenshot button visible in iframe mode with valid loaded port");
   assert.equal(shotBtn.disabled, true, "screenshot button disabled in iframe mode even with valid loaded port");
   assert.equal(shotBtn.title, "Screenshots require Live Chrome mode");
   const apiCountBeforeIframeShot = apiCalls.length;
   const fetchCountBeforeIframeShot = fetchCalls.length;
-  await vm.runInContext("capturePodPreviewScreenshot()", sandbox);
+  await vm.runInContext("capturePodPreviewScreenshot(sidebarPodPreview())", sandbox);
   assert.equal(apiCalls.length, apiCountBeforeIframeShot, "iframe mode capturePodPreviewScreenshot must make zero api calls");
   assert.equal(fetchCalls.length, fetchCountBeforeIframeShot, "iframe mode capturePodPreviewScreenshot must make zero fetch calls");
-  assert.equal(vm.runInContext("podPreview.screenshotBusy", sandbox), false, "iframe mode capturePodPreviewScreenshot must not set screenshotBusy");
+  assert.equal(vm.runInContext("sidebarPodPreview().screenshotBusy", sandbox), false, "iframe mode capturePodPreviewScreenshot must not set screenshotBusy");
 
   // Rotate & custom dimension clamping (200..3840).
-  vm.runInContext("rotatePodPreviewViewport()", sandbox);
-  assert.equal(vm.runInContext("podPreview.width", sandbox), 844);
-  assert.equal(vm.runInContext("podPreview.height", sandbox), 390);
-  vm.runInContext("setPodPreviewDimensions(80, 9000)", sandbox);
-  assert.equal(vm.runInContext("podPreview.width", sandbox), 200);
-  assert.equal(vm.runInContext("podPreview.height", sandbox), 3840);
-  vm.runInContext('setPodPreviewPreset("mobile")', sandbox);
-  vm.runInContext('setPodPreviewZoom("50%")', sandbox);
+  vm.runInContext("rotatePodPreviewViewport(sidebarPodPreview())", sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().width", sandbox), 844);
+  assert.equal(vm.runInContext("sidebarPodPreview().height", sandbox), 390);
+  vm.runInContext("setPodPreviewDimensions(sidebarPodPreview(), 80, 9000)", sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().width", sandbox), 200);
+  assert.equal(vm.runInContext("sidebarPodPreview().height", sandbox), 3840);
+  vm.runInContext('setPodPreviewPreset(sidebarPodPreview(), "mobile")', sandbox);
+  vm.runInContext('setPodPreviewZoom(sidebarPodPreview(), "50%")', sandbox);
 
   // 4. Switch from iframe -> cdp: blanks iframe, stops keepalive, connects WS, enables screenshot button, preserves port/path/viewport/zoom.
-  vm.runInContext('setPodPreviewMode("cdp")', sandbox);
+  vm.runInContext('setPodPreviewMode(sidebarPodPreview(), "cdp")', sandbox);
   assert.equal(frame.src, "about:blank", "switching to cdp blanks iframe");
   assert.equal(timers.size, 0, "switching to cdp stops iframe keepalive");
   assert.equal(shotBtn.hidden, false, "screenshot button visible in CDP mode");
@@ -834,7 +834,7 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
   assert.ok(ws.url.includes("/api/pods/pod-1/preview/cdp?port=3000&path=%2Fapp"));
 
   // In CDP mode before WS is open, HTTP fallback screenshot still sends exact zoom-independent 390x844 even at 50% zoom!
-  await vm.runInContext("capturePodPreviewScreenshot()", sandbox);
+  await vm.runInContext("capturePodPreviewScreenshot(sidebarPodPreview())", sandbox);
   const httpShot = apiCalls.find((c) => c.url.endsWith("/preview/screenshot"));
   assert.ok(httpShot, "CDP mode screenshot before WS open calls HTTP endpoint");
   assert.equal(httpShot.opts.body.width, 390);
@@ -849,7 +849,7 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
 
   // Changing UI zoom MUST NOT resend CDP viewport!
   const sentBeforeZoom = ws.sent.length;
-  vm.runInContext("stepPodPreviewZoom(1)", sandbox);
+  vm.runInContext("stepPodPreviewZoom(sidebarPodPreview(), 1)", sandbox);
   assert.equal(ws.sent.length, sentBeforeZoom, "UI zoom change must not resend CDP viewport");
 
   // Receive status, frame, pointer click (at 50% visual rect 195x422 -> maps to exact 390x844 center 195,422), key, history, screenshot.
@@ -879,14 +879,14 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
   assert.equal(keyMsg.windowsVirtualKeyCode, 13);
   assert.equal(keyMsg.modifiers, 1);
 
-  vm.runInContext("podPreviewHistoryBack()", sandbox);
+  vm.runInContext("podPreviewHistoryBack(sidebarPodPreview())", sandbox);
   assert.equal(ws.sent[ws.sent.length - 1].type, "back");
-  vm.runInContext("podPreviewHistoryForward()", sandbox);
+  vm.runInContext("podPreviewHistoryForward(sidebarPodPreview())", sandbox);
   assert.equal(ws.sent[ws.sent.length - 1].type, "forward");
-  vm.runInContext("reloadPodPreview()", sandbox);
+  vm.runInContext("reloadPodPreview(sidebarPodPreview())", sandbox);
   assert.equal(ws.sent[ws.sent.length - 1].type, "reload");
 
-  await vm.runInContext("capturePodPreviewScreenshot()", sandbox);
+  await vm.runInContext("capturePodPreviewScreenshot(sidebarPodPreview())", sandbox);
   assert.equal(ws.sent[ws.sent.length - 1].type, "screenshot");
   ws.receive({ type: "screenshot_saved", path: "/workspace/screenshots/3000-390x844-live.png", width: 390, height: 844, bytes: 9999 });
   assert.ok(toasts.some((t) => t.msg === "Saved screenshot: 3000-390x844-live.png (390x844)"));
@@ -900,23 +900,23 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
   // Unrelated pod-2 event ignored:
   vm.runInContext('handleShowPreviewEvent({ type: "show_preview", pod_id: "pod-2", bot_id: "bot-2", payload: { pod_id: "pod-2", port: 9999, path: "/hijack", mode: "cdp" } })', sandbox);
   assert.deepEqual([...vm.runInContext('collectWsTileLeaves(state.wsTileRoot).map((l) => l.tool)', sandbox)], ["files", "terminal"]);
-  assert.equal(vm.runInContext("podPreview.port", sandbox), 3000);
+  assert.equal(vm.runInContext("sidebarPodPreview().port", sandbox), 3000);
 
   // Active pod-1 show_preview event opens Preview as 3rd tile, applies tablet preset, and NEVER sends duplicate {type:"navigate"} over open WS:
   ws.sent.length = 0;
-  vm.runInContext('podPreview.bookmarks = [];', sandbox);
+  vm.runInContext('sidebarPodPreview().bookmarks = [];', sandbox);
   vm.runInContext('handleShowPreviewEvent({ type: "show_preview", pod_id: "pod-1", bot_id: "bot-1", payload: { pod_id: "pod-1", bot_id: "bot-1", port: 5173, path: "/dashboard", mode: "cdp", viewport_mode: "fixed", width: 768, height: 1024, preset: "tablet", zoom: "fit", bookmark_name: "Tablet Dash", screenshot_path: "/workspace/screenshots/5173-768x1024.png" } })', sandbox);
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual([...vm.runInContext('collectWsTileLeaves(state.wsTileRoot).map((l) => l.tool)', sandbox)], ["files", "terminal", "preview"]);
   assert.equal(ws.sent.filter((m) => m.type === "navigate").length, 0, "attachExisting show_preview must never send duplicate navigate");
-  assert.equal(vm.runInContext("podPreview.preset", sandbox), "tablet");
-  assert.equal(vm.runInContext("podPreview.width", sandbox), 768);
-  assert.equal(vm.runInContext("podPreview.height", sandbox), 1024);
-  assert.equal(vm.runInContext("podPreview.bookmarks.length", sandbox), 1, "bookmark_name triggers bookmark refresh");
+  assert.equal(vm.runInContext("sidebarPodPreview().preset", sandbox), "tablet");
+  assert.equal(vm.runInContext("sidebarPodPreview().width", sandbox), 768);
+  assert.equal(vm.runInContext("sidebarPodPreview().height", sandbox), 1024);
+  assert.equal(vm.runInContext("sidebarPodPreview().bookmarks.length", sandbox), 1, "bookmark_name triggers bookmark refresh");
   assert.ok(toasts.some((t) => t.msg.includes("5173-768x1024.png")));
 
   // Custom dimensions set mobile=false (only mobile/tablet presets set mobile=true):
-  vm.runInContext("setPodPreviewDimensions(412, 732)", sandbox);
+  vm.runInContext("setPodPreviewDimensions(sidebarPodPreview(), 412, 732)", sandbox);
   assert.equal(ws.sent[ws.sent.length - 1].mobile, false, "custom W×H must set mobile=false");
 
   // Historical step replay (openPodPreviewStepTarget) actively navigates (attachExisting=false):
@@ -930,14 +930,14 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
   form.elements.path.value = "/other";
   ws.sent.length = 0;
   const httpShotsBefore = apiCalls.filter((c) => c.url.endsWith("/preview/screenshot")).length;
-  await vm.runInContext("capturePodPreviewScreenshot()", sandbox);
+  await vm.runInContext("capturePodPreviewScreenshot(sidebarPodPreview())", sandbox);
   assert.equal(ws.sent.filter((m) => m.type === "screenshot").length, 0);
   assert.equal(apiCalls.filter((c) => c.url.endsWith("/preview/screenshot")).length, httpShotsBefore + 1);
 
   // Sleeping Pod receiving status:"stopped" shows "asleep" and does not reconnect-loop on syncPodPreviewPane:
   pod1.vm_status = { state: "reaped" };
   ws.receive({ type: "status", status: "stopped", error: "" });
-  assert.equal(vm.runInContext("podPreview.status", sandbox), "asleep");
+  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "asleep");
 
   // toolSummary formatting for show_preview:
   const sum = vm.runInContext('toolSummary("show_preview", JSON.stringify({ port: 5173, path: "/dashboard", viewport: "mobile", screenshot: "true" }))', sandbox);
@@ -947,15 +947,15 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
   host.hidden = true;
   pod1.locked = true;
   const clearsBefore = clearCalls;
-  vm.runInContext('teardownPodPreviewForLock("pod-1")', sandbox);
+  vm.runInContext('teardownPodPreviewForLock(sidebarPodPreview(), "pod-1")', sandbox);
   assert.equal(ws.closed, true, "CDP WS must close on lock");
-  assert.equal(vm.runInContext("podPreview.cdpWs", sandbox), null);
+  assert.equal(vm.runInContext("sidebarPodPreview().cdpWs", sandbox), null);
   assert.ok(clearCalls > clearsBefore, "canvas clearRect must run on lock");
   assert.equal(canvas.width, 1, "canvas width reset to 1 so zero decrypted pixels remain");
   assert.equal(canvas.height, 1, "canvas height reset to 1 so zero decrypted pixels remain");
   assert.equal(frame.src, "about:blank");
-  assert.equal(vm.runInContext("podPreview.bookmarks", sandbox), null);
-  assert.equal(vm.runInContext("podPreview.status", sandbox), "locked");
+  assert.equal(vm.runInContext("sidebarPodPreview().bookmarks", sandbox), null);
+  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "locked");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -1224,10 +1224,10 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
   win.devicePixelRatio = 1.5;
   stage.clientWidth = 800;
   stage.clientHeight = 600;
-  vm.runInContext("ensurePodPreviewDOM(podPreviewHost(), state.pods[0])", sandbox);
-  assert.equal(vm.runInContext("podPreview.viewportMode", sandbox), "responsive");
+  vm.runInContext("ensurePodPreviewDOM(sidebarPodPreview(), podPreviewHost(sidebarPodPreview()), state.pods[0])", sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().viewportMode", sandbox), "responsive");
 
-  await vm.runInContext('loadPodPreview("pod-1", 3000, "/webgl")', sandbox);
+  await vm.runInContext('loadPodPreview(sidebarPodPreview(), "pod-1", 3000, "/webgl")', sandbox);
   assert.equal(wsInstances.length, 1);
   const ws = wsInstances[0];
   const connectURL = new URL(ws.url);
@@ -1314,8 +1314,8 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
   assert.equal(drawLog[0].y, 0);
   assert.equal(drawLog[0].w, 1600, "drawImage must paint full 1600px width without downscaling");
   assert.equal(drawLog[0].h, 1200, "drawImage must paint full 1200px height without downscaling");
-  assert.equal(vm.runInContext("podPreview.cdpFrameCssW", sandbox), 800);
-  assert.equal(vm.runInContext("podPreview.cdpFrameCssH", sandbox), 600);
+  assert.equal(vm.runInContext("sidebarPodPreview().cdpFrameCssW", sandbox), 800);
+  assert.equal(vm.runInContext("sidebarPodPreview().cdpFrameCssH", sandbox), 600);
   assert.equal(surface.style.width, "", "responsive CSS layout must not be inflated by 2x physical canvas.width");
   assert.equal(surface.style.height, "", "responsive CSS layout must not be inflated by 2x physical canvas.height");
 
@@ -1343,9 +1343,9 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
   // Fit zoom, CSS display dimensions, and pointer coordinates MUST all stay anchored to 800x600 CSS!
   stage.clientWidth = 400;
   stage.clientHeight = 360;
-  vm.runInContext("setPodPreviewDimensions(800, 600)", sandbox);
-  assert.equal(vm.runInContext("podPreview.viewportMode", sandbox), "fixed");
-  assert.equal(vm.runInContext("podPreview.zoom", sandbox), "fit");
+  vm.runInContext("setPodPreviewDimensions(sidebarPodPreview(), 800, 600)", sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().viewportMode", sandbox), "fixed");
+  assert.equal(vm.runInContext("sidebarPodPreview().zoom", sandbox), "fit");
   const fixedVpMsg = ws.sent[ws.sent.length - 1];
   assert.equal(fixedVpMsg.type, "viewport");
   assert.equal(fixedVpMsg.mode, "fixed");
@@ -1355,12 +1355,12 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
 
   // Paint a 1600x1200 HiDPI frame while in Fixed 800x600 Fit-zoom mode and re-run stage layout.
   ws.receive({ type: "frame", data: "aGlkcGktZml4ZWQ=", width: 800, height: 600, dpr: 2, session_id: 11 });
-  vm.runInContext("applyPodPreviewStageLayout()", sandbox);
+  vm.runInContext("applyPodPreviewStageLayout(sidebarPodPreview())", sandbox);
   assert.equal(canvas.width, 1600);
   assert.equal(canvas.height, 1200);
   assert.equal(drawLog[drawLog.length - 1].w, 1600);
   assert.equal(drawLog[drawLog.length - 1].h, 1200);
-  assert.equal(vm.runInContext("podPreview.effectiveScale", sandbox), 0.5, "Fit scale must be 400/800=0.5, not 400/1600=0.25");
+  assert.equal(vm.runInContext("sidebarPodPreview().effectiveScale", sandbox), 0.5, "Fit scale must be 400/800=0.5, not 400/1600=0.25");
   assert.equal(surface.style.width, "800px");
   assert.equal(surface.style.height, "600px");
   assert.equal(surface.style.transform, "scale(0.5)");
@@ -1376,24 +1376,24 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
 
   // 5. Verify curDpr !== cdpViewportDpr syncs even after lastLocalDpr was updated earlier,
   // and verify cdpViewportW/H/Dpr reset cleanly on lock teardown & cross-Pod dispose.
-  vm.runInContext('applyPodPreviewViewportSpec({ viewportMode: "responsive" }, { skipCdpSend: true })', sandbox);
-  assert.equal(vm.runInContext("podPreview.cdpViewportDpr", sandbox), 1);
+  vm.runInContext('applyPodPreviewViewportSpec(sidebarPodPreview(), { viewportMode: "responsive" }, { skipCdpSend: true })', sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportDpr", sandbox), 1);
   // Even without a new localDprChanged edge (win.devicePixelRatio is already 2 === lastLocalDpr),
   // ResizeObserver / applyPodPreviewStageLayout detects curDpr (2) !== cdpViewportDpr (1) and syncs!
   resizeObserverCb();
   flushTimeouts();
   assert.equal(ws.sent[ws.sent.length - 1].dpr, 2);
 
-  vm.runInContext('teardownPodPreviewForLock("pod-1")', sandbox);
-  assert.equal(vm.runInContext("podPreview.cdpViewportW", sandbox), 0);
-  assert.equal(vm.runInContext("podPreview.cdpViewportH", sandbox), 0);
-  assert.equal(vm.runInContext("podPreview.cdpViewportDpr", sandbox), 1);
+  vm.runInContext('teardownPodPreviewForLock(sidebarPodPreview(), "pod-1")', sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportW", sandbox), 0);
+  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportH", sandbox), 0);
+  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportDpr", sandbox), 1);
 
-  vm.runInContext('podPreview.podId = "pod-1"; podPreview.cdpViewportW = 999; podPreview.cdpViewportH = 777; podPreview.cdpViewportDpr = 2;', sandbox);
-  vm.runInContext('disposeOtherPodPreview("pod-2")', sandbox);
-  assert.equal(vm.runInContext("podPreview.cdpViewportW", sandbox), 0);
-  assert.equal(vm.runInContext("podPreview.cdpViewportH", sandbox), 0);
-  assert.equal(vm.runInContext("podPreview.cdpViewportDpr", sandbox), 1);
+  vm.runInContext('sidebarPodPreview().podId = "pod-1"; sidebarPodPreview().cdpViewportW = 999; sidebarPodPreview().cdpViewportH = 777; sidebarPodPreview().cdpViewportDpr = 2;', sandbox);
+  vm.runInContext('disposeOtherPodPreview(sidebarPodPreview(), "pod-2")', sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportW", sandbox), 0);
+  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportH", sandbox), 0);
+  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportDpr", sandbox), 1);
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -4869,7 +4869,7 @@ func TestScreenshotToastOpenAction(t *testing.T) {
 	openTargetJS := sliceSection("function ensureWorkspaceToolOpen(tool, opts = {})", "function openWorkspaceDirectory(podId, dirPath, opts = {})")
 	treeFetchJS := sliceSection("async function fetchWorkspaceDir(podId, dirPath)", "async function toggleWorkspaceFolder(podId, dirPath)")
 	loadFileJS := sliceSection("async function loadWorkspaceFile(view, filePath, opts = {})", "// ---- Debounced event-driven workspace auto-refresh")
-	notifyJS := sliceSection("function notifyPodPreviewScreenshotSaved(podId, savedPath, width, height)", "function drawPodPreviewFrameSource(source, frameW, frameH)")
+	notifyJS := sliceSection("function notifyPodPreviewScreenshotSaved(podId, savedPath, width, height)", "function drawPodPreviewFrameSource(pv, source, frameW, frameH)")
 
 	script := `
 const assert = require("node:assert/strict");
@@ -6041,10 +6041,10 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
     return null;
   };
 
-  vm.runInContext('podPreview.podId = "pod-1"; podPreview.mode = "iframe";', sandbox);
-  await vm.runInContext('loadPodPreview("pod-1", 3000, "/")', sandbox);
-  assert.equal(vm.runInContext("podPreview.status", sandbox), "live");
-  assert.equal(vm.runInContext("podPreview.lastAuthRetry", sandbox), 0);
+  vm.runInContext('sidebarPodPreview().podId = "pod-1"; sidebarPodPreview().mode = "iframe";', sandbox);
+  await vm.runInContext('loadPodPreview(sidebarPodPreview(), "pod-1", 3000, "/")', sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "live");
+  assert.equal(vm.runInContext("sidebarPodPreview().lastAuthRetry", sandbox), 0);
 
   // First auth_required triggers automatic recovery and preserves lastAuthRetry > 0 across the retry load:
   sandbox.authEvent = {
@@ -6054,17 +6054,17 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
   };
   vm.runInContext("onPodPreviewMessage(authEvent)", sandbox);
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(vm.runInContext("podPreview.status", sandbox), "live");
-  assert.ok(vm.runInContext("podPreview.lastAuthRetry", sandbox) > 0, "isAuthRetry load must keep cooldown timestamp to prevent loops");
+  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "live");
+  assert.ok(vm.runInContext("sidebarPodPreview().lastAuthRetry", sandbox) > 0, "isAuthRetry load must keep cooldown timestamp to prevent loops");
 
   // Second auth_required inside cooldown stops at "expired" (no infinite loop):
   vm.runInContext("onPodPreviewMessage(authEvent)", sandbox);
-  assert.equal(vm.runInContext("podPreview.status", sandbox), "expired");
+  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "expired");
 
   // Explicit reload resets lastAuthRetry to 0 on reaching live:
-  await vm.runInContext('loadPodPreview("pod-1", 3000, "/")', sandbox);
-  assert.equal(vm.runInContext("podPreview.status", sandbox), "live");
-  assert.equal(vm.runInContext("podPreview.lastAuthRetry", sandbox), 0, "explicit loadPodPreview must reset lastAuthRetry on live");
+  await vm.runInContext('loadPodPreview(sidebarPodPreview(), "pod-1", 3000, "/")', sandbox);
+  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "live");
+  assert.equal(vm.runInContext("sidebarPodPreview().lastAuthRetry", sandbox), 0, "explicit loadPodPreview must reset lastAuthRetry on live");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
