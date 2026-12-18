@@ -130,7 +130,7 @@ stateDiagram-v2
    - When `notify_on_exit: true`, `SandboxManager` wakes the owning bot via a `process_event` in its mailbox as soon as the background process finishes.
 3. **Indefinite Hold & Automatic Reaping:**
    - Every 30 seconds, `SandboxManager` inspects each running `ratchet-pod-<slug>` container's process list (`docker top` / `/proc`).
-   - While **any** user process beyond the container init/anchor chain (`docker-init`, `tini -- sleep infinity`, `sleep infinity`, and `gocryptfs`—excluded across both container `/proc` and host-PID `docker top`) is running inside that Pod—whether `drtctl`, an SSH tunnel, `tmux`, or a dev server started by `coder` for `tester`—that Pod's container stays active indefinitely.
+   - While **any** user process beyond the container init/anchor chain (`docker-init`, `tini -- sleep infinity`, `sleep infinity`, and `gocryptfs`—excluded across both container `/proc` and host-PID `docker top`) is running inside that Pod—whether `drtctl`, an SSH tunnel, `tmux`, or a dev server started by `coder` for `tester`—that Pod's container stays active indefinitely. That includes **Pod services** (§4.7): a running service keeps its Pod awake for as long as it runs; `autostart = false` or stopping it lets the Pod sleep.
    - Once all user processes inside that Pod exit and no bot turn in that Pod is active for `IDLE_REAP_GRACE_SECONDS` (`120s`), `SandboxManager` stops and removes that Pod's container (`docker rm -f`). For unlocked encrypted Pods, the container still reaps after `120s` of idle time (`🔓`) while its DEK stays unlocked in Control Plane RAM until the Pod's auto-lock timeout (`12h` default) expires (`🔒`). Deleting the last remaining bot in a Pod also reaps its container immediately (and 0-bot or encrypted Pods are reaped on Control Plane startup). Ephemeral rootfs drift vanishes; `ratchet-ws-<slug>` persists cleanly for the next boot.
 
 ---
@@ -249,6 +249,41 @@ Each Pod has one interactive `tmux` server for the web terminal, on its own sock
 - **A view outside `main`'s group is never attached:** a `v-<id>` session that is not in `main`'s group (left over from before `main` was re-created by a client without views, or made by another process in the Pod) is renamed aside to `x-<id>-<time>` and a fresh view is made. Its windows are not ours to kill: they stay reachable inside tmux (its session list) until **Stop**, and `x-*` sessions are never swept or closed as views. If it cannot be moved, or a left-over group named `main` is in the way of grouping (tmux would put the new view in that stale group), the attach exits 47 and the tile shows a plain message asking to stop and start the terminal.
 - **Detach and Stop:** **Detach** closes one tile's connection; its view and every window keep running. **Stop** (`POST /api/pods/{podID}/terminal/stop`) is Pod-wide: it kills the whole tmux server and its process tree, and every terminal tile of that Pod shows **Start**.
 
+### 4.7 Pod Services (`/workspace/etc/services.toml`)
+A Pod can declare long-running commands (dev servers, workers) in a file inside the Pod, written by a bot or by hand. There is no editing UI; the API reports the file and its live state, and declares **views** (pages a later Webview tile can open full-frame). Code: `internal/podsvc` (parser), `internal/sandbox/services.go` (supervisor), `internal/server/pod_services.go` (API), `internal/actor/pod_services_tool.go` (bot tool).
+
+```toml
+[[service]]
+name = "web"                              # [a-z0-9][a-z0-9_-]{0,31}, unique
+command = "python3 -m http.server 8000"   # run by bash -c; or an argv list: ["node", "app.js"]
+cwd = "/workspace/projects/site"          # inside /workspace (default /workspace)
+port = 8000                               # optional: the loopback port it listens on
+restart = "on-failure"                    # no | on-failure (default) | always
+autostart = true                          # default true
+env = { PYTHONUNBUFFERED = "1" }
+
+[[view]]
+name = "site"                             # same charset, unique
+service = "web"                           # a declared service with a port, or port = 8000
+path = "/"                                # default "/"; one leading "/", no scheme or host
+mode = "iframe"                           # iframe (default) | chrome
+title = "Site"                            # optional
+```
+
+- **Untrusted input, parsed all-or-nothing.** The file is read from inside the running container (as the sandbox user, `head -c`, regular files only), so a locked encrypted Pod is never read. The control plane parses it strictly: at most 64 KiB, valid UTF-8, no NUL, nesting depth ≤ 8, 16 services and 32 views, unknown keys rejected, length caps on every string (command 4 KiB, argv 64 items / 16 KiB, env 64 variables of ≤ 4 KiB, `RATCHET_*` names reserved, cwd 512 bytes with no `..` and inside `/workspace`, view path 1 KiB without spaces, control characters or backslashes, title 128 characters). Any error rejects the whole file: nothing is started from it, a reload leaves running services as they are, and every problem (up to 20, with TOML line numbers) is reported to the API and the bot.
+- **No new privilege.** A service is one exec in the Pod's container exactly like a bot's background `bash`: user `1000:1000`, the Pod's cgroup limits and network, its own session (`setsid`). The command, cwd, arguments and environment reach the container only as exec environment variables read by fixed scripts (`argv` is rebuilt from `RATCHET_SVC_ARG<i>`, then every `RATCHET_SVC_*` variable is unset before the service runs); nothing from the file is ever pasted into a script or reaches a host shell. The Pod's environment applies, then the service's `env`.
+- **Lifecycle.** When the control plane boots a Pod's container (for any reason) it runs `bootstrap.sh`, then reads the file and starts every `autostart` service. Nothing boots a Pod just to run services, and opening a view starts nothing. Encrypted Pods therefore start services only after unlock; locking, auto-lock, reset, reaping and deletion end them with the container.
+- **Supervision.** Run state lives in the container's `/tmp/ratchet-services` (`<name>.run` = run id and pid, `<name>.exit` = run id and exit code); each launch has a random run id that is also in the wrapper's command line, so a pid is trusted only while `/proc/<pid>/cmdline` still names that service and run. Every 2 s (one exec per Pod with running services) the supervisor checks them. States: `stopped`, `starting`, `running`, `backoff`, `failed`, `exited`. On exit the policy decides: `always` restarts, `on-failure` restarts a non-zero exit or a kill, `no` leaves it `exited`. Restarts back off 1, 2, 4, 8, 16 s (capped at 30 s); a run shorter than 10 s is a quick failure and five in a row mark the service `failed` (an explicit start or restart resets the count). Stop sends `TERM` to the service's process group and `KILL` after 5 s; a stopped service is not restarted by its policy. Processes that leave the group (daemonize) are not tracked, as with background processes.
+- **Logs.** Output goes to `/workspace/var/log/services/<name>.log`, with start and exit lines; past 1 MiB the log is copied to `<name>.log.1` and truncated (checked at each poll).
+- **Reload is explicit** (no file watching): removed and changed services are stopped, new and changed `autostart` services started, unchanged running ones left alone; a change to `restart`, `autostart` or `port` alone takes effect without a restart.
+- **Ratchet restart.** As with every container, services outlive the control plane, except in encrypted Pods and Pods without bots, which are reset at startup. Bot background processes in that case keep running but lose their tracking (no exit notice). Services are instead **reconciled**: the first pass over a running container Ratchet did not boot reads the run files, adopts live runs (supervising them again, restart counts start at zero), records runs that exited, and starts nothing. A live run the file no longer declares is shown as an orphan until a reload stops it.
+- **API** (CSRF-checked like every POST):
+  - `GET /api/pods/{podID}/services` (owner, like Preview, since views name ports): `container_running`, `locked`, `config_found`, `config_error`, `config_known`, `config_loaded_at`, `services` (definition without env values, which are listed by name only, plus state, pid, `started_at`, `last_exit_code`, `restarts`, `next_restart_at`, `message`, `log_path`) and `views` (with the port resolved). It never boots the Pod: for a sleeping Pod it returns the last file read since Ratchet started with every service stopped (`config_known: false` when there is none); a locked Pod returns `locked: true` and nothing else, and an encrypted Pod's file is forgotten when its container goes.
+  - `POST …/services/reload`, `POST …/services/{name}/start|stop|restart` (editor, like the terminal's start and stop): reload, start and restart boot a sleeping Pod (which runs its autostart services too); stop never does. `404` unknown service, `409` Pod not running, `422` file errors (with the status), `423` locked.
+  - `GET …/services/{name}/logs?tail=1..1000` (owner): the log's last lines (at most 256 KiB); never boots (`409`).
+  - SSE `pod_services` (Pod members): `{pod_id, container_running, config_invalid, services: [{name, state, pid, started_at, last_exit_code, restarts, next_restart_at, message}]}` whenever live state changes; no definitions, views or error text.
+- **Bot tool** `pod_services` (§6).
+
 ## 5. `Qwen4-35B-A3B` (`llama.cpp` / `bifrost`) Optimization & Compaction
 
 All Pods share the Control Plane's token-authenticated OpenAI-compatible connection to `bifrost` (`RATCHET_LLM_BASE_URL` + `RATCHET_LLM_API_KEY` / `RATCHET_LLM_API_KEY_FILE`), allowing central coordination of your local GPU slots without exposing the `bifrost` token to Pod containers:
@@ -297,6 +332,7 @@ Every tool executes strictly within the calling bot's **Pod**:
 | `write_file` | Create or overwrite a file in this Pod's `/workspace`. Params: `path`, `content`. |
 | `edit_file` | Exact string replacement in this Pod's `/workspace`. Params: `path`, `target`, `replacement`. |
 | `manage_process` | List, read logs of, or kill background processes in this Pod's container. Params: `action` (`list`, `logs`, `kill`), `proc_id`, `tail_lines`. |
+| `pod_services` | Inspect and control the Pod's services declared in `/workspace/etc/services.toml` (§4.7). Params: `action` (`status`, which never boots the Pod, `reload`, `start`, `stop`, `restart`, `logs`), `name`, `tail_lines`. |
 | `web_search` | Search the web via the configured `d.rymcg.tech` SearXNG JSON API (omitted from the tool list when no SearXNG URL is configured). Params: `query`, `categories`, `time_range`, `limit`. |
 | `web_fetch` | Fetch an HTTP(S) URL and extract clean Markdown/text (with automatic Tier 1 blob spilling for large pages). Params: `url`, `format` (`markdown`, `text`, `raw`), `max_chars`, `offset`. |
 | `send_bot_message` | Send orders or replies on the user's behalf to another bot in the same Pod (`to_bot: "<name>"`), or across Pods (`"<pod>/<name>"`) only when permitted by privileged-Pod ACLs. Params: `to_bot`, `message`. |
