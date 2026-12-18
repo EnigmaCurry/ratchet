@@ -463,7 +463,10 @@ export function ensureChatTileLeaf(root, botId, podId = "") {
 
 // A tool leaf checked against the Pods that exist (`ctx.podExists(podId)`):
 //   - Deleted Pod: the leaf goes, unless it follows the focused chat and
-//     `ctx.followPodId` names a Pod that exists (it moves there).
+//     `ctx.followPodId` names a Pod that exists (it moves there). With
+//     `ctx.keepOrphanFollowers` such a leaf is kept as it is instead, for a
+//     first pass made before the focused chat is known (repointFollowingToolLeaves
+//     then moves it, or removes it when no chat's Pod is left).
 //   - Locked Pod: the leaf stays, as the sidebar's tools and chat tiles do; the
 //     app shows the lock screen in it and drops its connection.
 //   - A second Preview for one Pod goes (`seenKeys` is shared with the pass).
@@ -473,6 +476,7 @@ export function reconcileToolTileLeaf(leaf, ctx, seenKeys = new Set()) {
   let podId = leaf.podId || "";
   if (!exists(podId)) {
     if (leaf.follow && ctx && exists(ctx.followPodId)) podId = ctx.followPodId;
+    else if (leaf.follow && ctx && ctx.keepOrphanFollowers) return leaf;
     else return null;
   }
   if (leaf.kind === "preview") {
@@ -481,6 +485,16 @@ export function reconcileToolTileLeaf(leaf, ctx, seenKeys = new Set()) {
     seenKeys.add(key);
   }
   return podId === leaf.podId ? leaf : { ...leaf, podId };
+}
+
+// Second pass of a reconcile, once the focused chat is known: following tool
+// leaves whose Pod is gone move to `followPodId` (or go when it names no Pod
+// that exists); every other tool leaf is checked again by the same rules.
+export function repointFollowingToolLeaves(root, podExists, followPodId) {
+  const seenKeys = new Set();
+  return pruneTileTree(root, (leaf) =>
+    isToolTileLeaf(leaf) ? reconcileToolTileLeaf(leaf, { podExists, followPodId }, seenKeys) : leaf
+  );
 }
 
 // Sidebar / link selection rule:

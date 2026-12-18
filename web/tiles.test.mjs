@@ -246,3 +246,25 @@ test("stored tool ids that clean to one view id get fresh ids", () => {
   for (const id of ["g-sidebar", "x_y", "t1"]) assert.ok(kept.includes(id), id);
   for (const id of ["sidebar", "x.y", "bad\"id"]) assert.ok(!kept.includes(id), id);
 });
+
+test("a following tile of a deleted Pod moves to the fallback chat's Pod", () => {
+  // The only chat and a following terminal are on pod-x; pod-x is deleted.
+  const pods = new Set(["pod-y"]);
+  const podExists = (id) => pods.has(id);
+  const root = split("s", "horizontal", 0.5, leaf("cx", "bot-x", { podId: "pod-x" }), term("tf", "pod-x", { follow: true }));
+  // First pass, before the fallback chat is known: the follower is kept.
+  const seen = new Set();
+  const first = T.pruneTileTree(root, (l) => (T.isToolTileLeaf(l) ? T.reconcileToolTileLeaf(l, { podExists, followPodId: "", keepOrphanFollowers: true }, seen) : null));
+  assert.deepEqual(first, term("tf", "pod-x", { follow: true }));
+  // A pinned tile of the deleted Pod still goes in that pass.
+  assert.equal(T.reconcileToolTileLeaf(term("tp", "pod-x"), { podExists, keepOrphanFollowers: true }), null);
+  // The fallback chat lands on pod-y: the follower moves there.
+  const withChat = T.ensureChatTileLeaf(first, "bot-y", "pod-y").root;
+  const done = T.repointFollowingToolLeaves(withChat, podExists, "pod-y");
+  assert.deepEqual(T.findTileLeafById(done, "tf"), term("tf", "pod-y", { follow: true }));
+  // No chat (no Pod) left: the follower goes too.
+  assert.equal(T.repointFollowingToolLeaves(first, podExists, ""), null);
+  // Second pass keeps the one-preview-per-Pod rule.
+  const two = split("s", "horizontal", 0.5, prev("p1", "pod-y"), { type: "leaf", id: "p2", kind: "preview", podId: "pod-x", follow: true });
+  assert.deepEqual(T.collectToolTileLeaves(T.repointFollowingToolLeaves(two, podExists, "pod-y")).map((l) => l.id), ["p1"]);
+});

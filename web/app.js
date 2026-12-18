@@ -25,6 +25,7 @@ import {
   firstChatTileLeaf,
   reconcileToolTileLeaf,
   ensureChatTileLeaf,
+  repointFollowingToolLeaves,
   applyToolTileDrop,
   isToolTileDropNoOp,
   terminalViewIdForTile,
@@ -1105,10 +1106,11 @@ function syncFocusedSelectionFromTileTree() {
 // bots & tasks while keeping locked encrypted Pod tiles as scrubbed lock screens.
 function reconcileTileTreeWithPods(opts = {}) {
   const seenKeys = new Set();
-  const toolCtx = {
-    podExists: (podId) => state.pods.some((p) => p.id === podId),
-    followPodId: tileFollowPodId(),
-  };
+  const podExists = (podId) => state.pods.some((p) => p.id === podId);
+  // The focused chat may be among what goes: a following tool tile whose Pod
+  // was deleted is kept for now and moved once the chat to focus is known
+  // (finishToolTileReconcile).
+  const toolCtx = { podExists, followPodId: "", keepOrphanFollowers: true };
   const pruned = pruneTileTree(state.tileRoot, (leaf) => {
     // Tool tiles: gone with their Pod, kept (as a lock screen) while it is locked.
     if (isToolTileLeaf(leaf)) return reconcileToolTileLeaf(leaf, toolCtx, seenKeys);
@@ -1148,8 +1150,8 @@ function reconcileTileTreeWithPods(opts = {}) {
 
   state.tileRoot = pruned;
   if (state.tileRoot && collectChatTileLeaves(state.tileRoot).length) {
-    if (state.focusedToolTileId && !findTileLeafById(state.tileRoot, state.focusedToolTileId)) state.focusedToolTileId = "";
     syncFocusedSelectionFromTileTree();
+    finishToolTileReconcile(podExists);
     persistTileLayout();
     persistSelectedBot();
     return;
@@ -1158,7 +1160,6 @@ function reconcileTileTreeWithPods(opts = {}) {
   // Fallback when no chat tile survived (initial boot or last open bot removed):
   // a chat comes back beside whatever tool tiles are left.
   state.focusedTileId = "";
-  if (state.focusedToolTileId && !findTileLeafById(state.tileRoot, state.focusedToolTileId)) state.focusedToolTileId = "";
   const fallbackBotId = opts.fallbackBotId || state.selectedBotId || "";
   let pick = fallbackBotId ? findBot(fallbackBotId) : null;
   if (pick && (pick.archived || (isTaskBot(pick) && (!findParentBot(pick.id) || findParentBot(pick.id).archived)))) {
@@ -1188,8 +1189,16 @@ function reconcileTileTreeWithPods(opts = {}) {
   } else {
     state.selectedBotId = null;
   }
+  finishToolTileReconcile(podExists);
   persistTileLayout();
   persistSelectedBot();
+}
+
+// Moves following tool tiles whose Pod is gone to the focused chat's Pod (or
+// removes them when there is none), and drops a stale tool focus.
+function finishToolTileReconcile(podExists) {
+  state.tileRoot = repointFollowingToolLeaves(state.tileRoot, podExists, tileFollowPodId());
+  if (state.focusedToolTileId && !findTileLeafById(state.tileRoot, state.focusedToolTileId)) state.focusedToolTileId = "";
 }
 
 // The Pod a tool tile with `follow` shows: the focused chat's (also when that
