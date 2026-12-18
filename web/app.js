@@ -8830,6 +8830,12 @@ function syncFilesTileView(ws, pod) {
   if (!isDemoMode() && (ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && !ws.autoRefreshing) {
     void flushWorkspaceAutoRefresh(pod.id);
   }
+  // A tile back in view on a folder whose listing went meanwhile (deleted while
+  // the tile was hidden, so no refresh saw it): fetch it again; a folder that
+  // is gone sends the view back to the root (ensureWorkspaceDir).
+  if (ws.dirPath && ws.dirPath !== "/workspace" && !ws.dirEntries.has(ws.dirPath) && !ws.loadingDirs.has(ws.dirPath) && !ws.dirErrors.has(ws.dirPath)) {
+    void ensureWorkspaceDir(pod.id, ws.dirPath);
+  }
   if (host.dataset.podId === pod.id && host.dataset.signature === wsSignature(pod, ws) && host.innerHTML !== "") {
     syncFilesViewLayoutFor(ws);
     return;
@@ -17146,6 +17152,25 @@ function purgeLockedPodFiles(podId) {
   lockedCache.hydratingTree = false;
 }
 
+// A Pod deleted: its Files cache and every view of it go.
+function forgetPodFiles(podId) {
+  const cache = state.workspaceByPod.get(podId);
+  if (cache) cancelWorkspaceAutoRefresh(cache);
+  for (const [key, ws] of [...state.filesViews]) {
+    if (ws.podId !== podId) continue;
+    if (activeWsContextMenu && activeWsContextMenu.view === ws) closeWorkspaceContextMenu();
+    state.filesViews.delete(key);
+  }
+  state.workspaceByPod.delete(podId);
+}
+
+// Drops the Files cache and views of every Pod that no longer exists.
+function forgetFilesOfGonePods() {
+  const live = new Set(state.pods.map((p) => p.id));
+  const known = new Set([...state.workspaceByPod.keys(), ...[...state.filesViews.values()].map((w) => w.podId)]);
+  for (const podId of known) if (!live.has(podId)) forgetPodFiles(podId);
+}
+
 function resetUnlockedWorkspaceState(podId) {
   const ws = getWsState(podId);
   cancelWorkspaceAutoRefresh(ws);
@@ -18565,6 +18590,7 @@ async function refreshPods() {
   try {
     const data = await api("/api/pods");
     state.pods = Array.isArray(data) ? data : data && data.pods ? data.pods : [];
+    forgetFilesOfGonePods();
     for (const p of state.pods) {
       for (const b of p.bots || []) {
         applyBotState(b.id, b.state, b.current_activity, b.state_seq);
@@ -24461,6 +24487,11 @@ async function ensureWorkspaceDir(podId, dirPath, opts = {}) {
     else if (/404|not found/i.test(msg)) {
       pruneOpenDir(ws, normalized);
       persistOpenDirsForPod(podId, ws.openDirs);
+      // A view showing the folder (or one inside it) falls back to the root's
+      // gallery, as the auto-refresh does for the views it sees.
+      for (const v of filesViewsOfPod(podId)) {
+        if (v.dirPath === normalized || v.dirPath.startsWith(normalized + "/")) v.dirPath = "/workspace";
+      }
     } else {
       ws.dirErrors.set(normalized, msg);
     }

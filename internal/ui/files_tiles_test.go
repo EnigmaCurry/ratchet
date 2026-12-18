@@ -54,6 +54,7 @@ func TestFilesTilesVM(t *testing.T) {
 		slice("function placeToolTileBeside(", "// ---- Files tiles ----"),
 		slice("// ---- Files tiles ----", "function renderMain("),
 		slice("// A Pod locked: its Files cache drops", "function resetUnlockedWorkspaceState(podId)"),
+		slice("async function ensureWorkspaceDir(", "async function toggleWorkspaceFolder("),
 		"const normalizeWorkspaceDirPath = (p) => p;",
 	}, "\n")
 
@@ -96,7 +97,6 @@ const sb = {
     return Promise.resolve(listing(dir));
   },
   ResizeObserver: FakeResizeObserver,
-  ensureWorkspaceDir() {},
   wsSignature: (pod, ws) => JSON.stringify([pod.id, Boolean(ws.locked || locked.has(pod.id)), ws.hydratedTree, ws.hydratingTree, ws.filePath, [...ws.dirEntries.keys()].sort(), [...ws.openDirs].sort()]),
   renderWorkspacePane: (pod, ws) => {
     const h = sb.filesViewHost(ws);
@@ -257,6 +257,16 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   run("syncFilesTiles")();
   await flush();
 
+  // ---- A tile back in view on a folder deleted while it was hidden falls
+  // back to the root's gallery.
+  va.dirPath = "/workspace/old";
+  gone.add("/workspace/old");
+  run("syncFilesTiles")();
+  await flush();
+  assert.ok(fetches.includes("p1:/workspace/old"), "the missing folder is fetched again: " + fetches);
+  assert.equal(va.dirPath, "/workspace", "a deleted folder sends the view back to the root");
+  assert.ok(A.host.innerHTML.startsWith("file= "), A.host.innerHTML);
+
   // ---- A hidden tile is not drawn.
   const C = tileEl("C");
   C.host.closest = (s) => (s === "[hidden]" ? {} : null);
@@ -272,6 +282,15 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   assert.ok(![...sb.state.filesViews.values()].some((w) => w.viewId === "B"), "B's views are gone");
   assert.ok([...sb.state.filesViews.values()].some((w) => w.viewId === "A"), "A's view stays");
   assert.ok(sb.state.workspaceByPod.has("p1"), "the Pod cache stays");
+
+  // ---- A deleted Pod: its cache and every view of it go.
+  view("A", "p2");
+  pods.splice(1, 1);
+  run("forgetFilesOfGonePods")();
+  assert.ok(!sb.state.workspaceByPod.has("p2"), "a deleted Pod's cache goes");
+  assert.ok(![...sb.state.filesViews.values()].some((w) => w.podId === "p2"), "a deleted Pod's views go");
+  assert.ok(sb.state.workspaceByPod.has("p1") && [...sb.state.filesViews.values()].some((w) => w.podId === "p1"), "other Pods stay");
+  pods.push({ id: "p2", slug: "infra" });
 
   // ---- Entry point: a Files tile beside the focused tile; locked asks to
   // unlock; a collapsed grid opens the sidebar's Files instead.
