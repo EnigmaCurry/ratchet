@@ -420,7 +420,7 @@ The vertex stage is one full-screen triangle (`(-1,-1), (3,-1), (-1,3)`). Becaus
 | memory | `ulimit -d` 2 GiB per Chromium process (a full-budget 1080p frame needs about 1 GiB on arm64), within the Pod's own memory cap |
 | files | `ulimit -f` 64 MiB; core dumps off |
 | output | stdout capped at the frames' size (base64) plus 2 MiB; more is an error |
-| renders | one at a time per Pod |
+| renders | one at a time per Pod; a call waiting for the Pod's slot gives up when its turn is cancelled or its deadline passes |
 
 A shader that loops forever costs one timeout and leaves no process behind. A process that hits the memory limit stalls rather than exits, so it too costs one timeout.
 

@@ -188,6 +188,15 @@ func (m *SandboxManager) RenderShaderPage(ctx context.Context, pod model.Pod, pa
 		}
 	}
 	ps := m.getPodState(podKey(pod))
+
+	// One render at a time per Pod (a render is CPU-bound for up to its
+	// timeout); a caller whose ctx ends while waiting gives up at once.
+	release, err := acquireShaderSlot(ctx, ps)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	ps.mu.Lock()
 	ps.pod = pod
 	containerID, err := m.ensureLocked(ctx, ps, pod)
@@ -196,11 +205,18 @@ func (m *SandboxManager) RenderShaderPage(ctx context.Context, pod model.Pod, pa
 		return nil, err
 	}
 
-	// One render at a time per Pod: a render is CPU-bound for up to its timeout.
-	ps.shaderMu.Lock()
-	defer ps.shaderMu.Unlock()
-
 	return renderShaderInContainer(ctx, m.docker, containerID, page, secs, maxOutput)
+}
+
+// acquireShaderSlot waits for the Pod's single shader-render slot, or for ctx
+// to end (a cancelled turn, a caller deadline), whichever comes first.
+func acquireShaderSlot(ctx context.Context, ps *podState) (release func(), err error) {
+	select {
+	case ps.shaderSlot <- struct{}{}:
+		return func() { <-ps.shaderSlot }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("sandbox: waiting for this Pod's previous shader render: %w", ctx.Err())
+	}
 }
 
 // renderShaderInContainer runs shaderRenderScript in containerID with page on

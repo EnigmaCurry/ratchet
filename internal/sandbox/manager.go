@@ -144,9 +144,10 @@ type podState struct {
 	// never acquire ps.mu while holding ps.buildMu.
 	buildMu sync.Mutex
 	cdpMu   sync.Mutex
-	// shaderMu serializes shader renders (RenderShaderPage) per Pod; never
-	// held together with ps.mu.
-	shaderMu      sync.Mutex
+	// shaderSlot is a one-slot semaphore serializing shader renders
+	// (RenderShaderPage) per Pod, so a waiter can give up when its ctx ends.
+	// Created by getPodState; never held while waiting for ps.mu.
+	shaderSlot    chan struct{}
 	cdpPort       int
 	pod           model.Pod
 	containerID   string
@@ -296,7 +297,7 @@ func (m *SandboxManager) getPodState(key string) *podState {
 	defer m.mu.Unlock()
 	ps, ok := m.pods[key]
 	if !ok {
-		ps = &podState{jobs: map[string]*bgJob{}, procSamples: map[string]procCPUSample{}}
+		ps = &podState{jobs: map[string]*bgJob{}, procSamples: map[string]procCPUSample{}, shaderSlot: make(chan struct{}, 1)}
 		m.pods[key] = ps
 	}
 	return ps

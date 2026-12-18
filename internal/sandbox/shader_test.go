@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"strings"
@@ -68,4 +69,59 @@ func TestLimitedBuffer(t *testing.T) {
 	if n != 4 || !l.overflow || string(l.buf) != "abcde" {
 		t.Fatalf("buf %q overflow %v", l.buf, l.overflow)
 	}
+}
+
+func TestRenderShaderPageWaitsForThePodsSlotAndHonoursCtx(t *testing.T) {
+	// No docker client: a call that got past the slot would panic in
+	// ensureLocked, so these calls prove RenderShaderPage waits on it.
+	m := &SandboxManager{pods: map[string]*podState{}}
+	pod := model.Pod{ID: "pod-a", Slug: "a"}
+	ps := m.getPodState(podKey(pod))
+	release, err := acquireShaderSlot(context.Background(), ps)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = m.RenderShaderPage(ctx, pod, []byte("<html></html>"), time.Second, 1<<20)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want the ctx deadline while the slot is held, got %v", err)
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Fatalf("gave up after %s", el)
+	}
+
+	// A cancelled ctx gives up too.
+	cctx, ccancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.RenderShaderPage(cctx, pod, []byte("<html></html>"), time.Second, 1<<20)
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	ccancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("want context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled waiter kept waiting")
+	}
+
+	// Another Pod has its own slot; after release this Pod's is free again.
+	other := m.getPodState(podKey(model.Pod{ID: "pod-b", Slug: "b"}))
+	r2, err := acquireShaderSlot(context.Background(), other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2()
+	release()
+	r3, err := acquireShaderSlot(context.Background(), ps)
+	if err != nil {
+		t.Fatalf("slot not free after release: %v", err)
+	}
+	r3()
 }
