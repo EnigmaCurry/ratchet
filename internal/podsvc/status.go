@@ -68,12 +68,12 @@ type LiveService struct {
 	LastExitCode  *int       `json:"last_exit_code,omitempty"`
 	Restarts      int        `json:"restarts"`
 	NextRestartAt *time.Time `json:"next_restart_at,omitempty"`
-	Message       string     `json:"message,omitempty"`
 }
 
 // Event is the payload of a pod_services SSE event, sent when any service's
-// live state changes. It carries no definitions, views or error text;
-// clients fetch GET /api/pods/{podID}/services for those.
+// live state changes. It carries no definitions, views, messages or error
+// text (which can hold text from inside the Pod); clients fetch the owner-only
+// GET /api/pods/{podID}/services for those.
 type Event struct {
 	PodID            string        `json:"pod_id"`
 	ContainerRunning bool          `json:"container_running"`

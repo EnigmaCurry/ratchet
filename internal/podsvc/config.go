@@ -202,7 +202,8 @@ type problems struct{ list []string }
 
 func (p *problems) add(format string, args ...any) {
 	if len(p.list) < maxErrors {
-		p.list = append(p.list, fmt.Sprintf(format, args...))
+		// Problems quote the file: one line, capped and cleaned.
+		p.list = append(p.list, cleanText(firstLine(fmt.Sprintf(format, args...))))
 	} else if len(p.list) == maxErrors {
 		p.list = append(p.list, "too many errors")
 	}
@@ -591,9 +592,21 @@ func tomlErrorText(err error) string {
 		if msg == "" {
 			msg = pe.Error()
 		}
-		return fmt.Sprintf("line %d: %s", pe.Position.Line, firstLine(msg))
+		return fmt.Sprintf("line %d: %s", pe.Position.Line, cleanText(firstLine(msg)))
 	}
-	return firstLine(err.Error())
+	return cleanText(firstLine(err.Error()))
+}
+
+// cleanText replaces control characters (the decoder may quote raw input in
+// its messages) so an error is safe to show and log.
+func cleanText(s string) string {
+	s = strings.ToValidUTF8(s, "?")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 func firstLine(s string) string {

@@ -124,3 +124,15 @@ func FuzzParse(f *testing.F) {
 		}
 	})
 }
+
+func TestParseErrorsAreShortAndClean(t *testing.T) {
+	long := strings.Repeat("k", 5000)
+	_, err := Parse([]byte(long + " = 1\n\"x\\u001b[31m\" = 2\n"))
+	if err == nil {
+		t.Fatal("unknown keys accepted")
+	}
+	msg := err.Error()
+	if len(msg) > 2000 || strings.ContainsAny(msg, "\x1b\n\r") {
+		t.Fatalf("error %d bytes: %q", len(msg), msg)
+	}
+}
