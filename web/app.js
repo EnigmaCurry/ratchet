@@ -8974,7 +8974,13 @@ function sidebarShowsPreviewOf(podId) {
 function podPreviewOwnerView(podId) {
   if (!podId) return POD_PREVIEW_SIDEBAR_VIEW;
   const claim = podPreviewClaims.get(podId);
-  if (claim === POD_PREVIEW_SIDEBAR_VIEW && sidebarShowsPreviewOf(podId)) return claim;
+  if (claim === POD_PREVIEW_SIDEBAR_VIEW) {
+    if (sidebarShowsPreviewOf(podId)) return claim;
+    // The sidebar moved on to another Pod: its "Show here" ends, so coming
+    // back does not take the page out of the Pod's tile again.
+    const sel = selectedPod();
+    if (!sel || sel.id !== podId) podPreviewClaims.delete(podId);
+  }
   if (claim && claim !== POD_PREVIEW_SIDEBAR_VIEW && previewTileShownPodId(podPreviewCtrls.get(claim)) === podId) return claim;
   for (const leaf of collectToolTileLeaves(state.tileRoot, "preview")) {
     if (previewTileShownPodId(podPreviewCtrls.get(leaf.id)) === podId) return leaf.id;
