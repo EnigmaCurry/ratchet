@@ -55,6 +55,12 @@ Rules:
   or placing standalone static binaries in /workspace/home/.local/bin (use
   /workspace/etc/bootstrap.sh for optional user-space startup hooks, never root
   or apt-get commands).
+- Pod services: declare long-running commands (dev servers, workers) in
+  /workspace/etc/services.toml ([[service]] name, command, cwd, env, port,
+  restart = no|on-failure|always, autostart; [[view]] name, service or port,
+  path, mode) and manage them with pod_services (status, reload, start, stop,
+  restart, logs). Ratchet starts autostart services whenever the container
+  boots; a running service keeps the Pod awake.
 - Docker in mise: when installing Docker via mise, the package name is
   "docker-cli" ("mise use -g docker-cli@latest"). You NEVER need to install or run
   the Docker daemon (dockerd / docker-ce / docker.io) — only ever install and use
