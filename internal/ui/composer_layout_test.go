@@ -374,7 +374,7 @@ function condValue(prelude, env) {
   if (!m) return null;
   const kind = m[1]; let q = m[2].trim();
   if (kind === "supports") return true;
-  if (kind === "container") { const n = q.match(/^([a-zA-Z][\w-]*)\s+/); if (n) { assert.equal(n[1], "composer", "only the composer container is queried"); q = q.slice(n[0].length); } }
+  if (kind === "container") { const n = q.match(/^([a-zA-Z][\w-]*)\s+/); if (n) { if (n[1] !== "composer") return false; /* another container (a Preview tile's toolbar) never holds a composer */ q = q.slice(n[0].length); } }
   const w = kind === "container" ? env.slot : env.vw;
   let any = false;
   for (const alt of splitTop(q, ",")) {

@@ -136,7 +136,7 @@ func TestPodPreviewLockTeardownAndSplitMerge(t *testing.T) {
 		t.Fatal("app.js missing syncWorkspacePane")
 	}
 	syncSlice := appJS[syncIdx : syncIdx+600]
-	previewSyncPos := strings.Index(syncSlice, "syncPodPreviewPane(sidebarPodPreview(), pod)")
+	previewSyncPos := strings.Index(syncSlice, "syncPodPreviewView(sidebarPodPreview(), pod)")
 	termSyncPos := strings.Index(syncSlice, "syncTerminalPane(pod)")
 	filesGuardPos := strings.Index(syncSlice, "if (!isWorkspaceFilesVisible()) return;")
 	if previewSyncPos < 0 || termSyncPos < 0 || filesGuardPos < 0 || previewSyncPos > termSyncPos || termSyncPos > filesGuardPos {

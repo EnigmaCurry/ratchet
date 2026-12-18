@@ -29,6 +29,8 @@ import {
   applyToolTileDrop,
   isToolTileDropNoOp,
   terminalViewIdForTile,
+  collectToolTileLeaves,
+  findToolTileLeaf,
 } from "/tiles.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -7635,6 +7637,9 @@ function disposeMountedTileEl(tileId) {
   // A Files tile that leaves the grid drops its view of every Pod it showed.
   const filesView = el.dataset ? el.dataset.filesView : "";
   if (filesView) disposeFilesTile(filesView);
+  // A Preview tile that leaves the grid drops its page and connection.
+  const previewView = el.dataset ? el.dataset.previewView : "";
+  if (previewView) disposePreviewTile(previewView);
   const rt = tileRuntimeState.get(el);
   if (rt) {
     if (rt.turnNavObserver) {
@@ -8428,12 +8433,19 @@ function computeTileTopologySignature(node) {
   return `S(${node.id}:${node.dir}:${computeTileTopologySignature(node.a)},${computeTileTopologySignature(node.b)})`;
 }
 
-function buildSplitTreeDOM(node, multiTile, leafOptsMap) {
+function buildSplitTreeDOM(node, multiTile, leafOptsMap, liveTiles = null) {
   if (!node) return null;
   if (node.type === "leaf") {
     const tileEl = mountedTileEls.get(node.id) || (isToolTileLeaf(node) ? createToolTileShellEl(node) : createTileShellEl(node.id));
     const leafOpts = (leafOptsMap && leafOptsMap.get(node.id)) || {};
     reconcileMountedTileEl(tileEl, node, multiTile, leafOpts);
+    if (liveTiles && liveTiles.get(node.id) === tileEl) {
+      // Stays where it is for now; renderMain moves it into this slot.
+      const slot = document.createElement("div");
+      slot.className = "chat-tile-live-slot";
+      slot.dataset.liveSlot = node.id;
+      return slot;
+    }
     return tileEl;
   }
   const ratio = clampTileRatio(node.ratio);
@@ -8445,7 +8457,7 @@ function buildSplitTreeDOM(node, multiTile, leafOptsMap) {
   const branchA = document.createElement("div");
   branchA.className = "chat-tile-branch branch-a";
   branchA.style.flex = `${ratio} ${ratio} 0%`;
-  const childA = buildSplitTreeDOM(node.a, multiTile, leafOptsMap);
+  const childA = buildSplitTreeDOM(node.a, multiTile, leafOptsMap, liveTiles);
   if (childA) branchA.appendChild(childA);
 
   const resizer = document.createElement("div");
@@ -8458,7 +8470,7 @@ function buildSplitTreeDOM(node, multiTile, leafOptsMap) {
   const branchB = document.createElement("div");
   branchB.className = "chat-tile-branch branch-b";
   branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
-  const childB = buildSplitTreeDOM(node.b, multiTile, leafOptsMap);
+  const childB = buildSplitTreeDOM(node.b, multiTile, leafOptsMap, liveTiles);
   if (childB) branchB.appendChild(childB);
 
   splitEl.appendChild(branchA);
@@ -8552,7 +8564,7 @@ function createToolTileShellEl(leaf) {
   sec.className = `chat-tile tool-tile kind-${leaf.kind}`;
   sec.dataset.tileId = leaf.id;
   sec.dataset.toolKind = leaf.kind;
-  let body = `<div class="tool-tile-body tool-tile-later"><div class="ws-loading">${esc(toolTileKindLabel(leaf.kind))} tiles are not available yet.</div></div>`;
+  let body = "";
   if (leaf.kind === "terminal") {
     const view = terminalViewIdForTile(leaf.id);
     sec.dataset.termView = view;
@@ -8561,6 +8573,10 @@ function createToolTileShellEl(leaf) {
     // The tile's Files view has the tile's id (see "Files tiles" below).
     sec.dataset.filesView = leaf.id;
     body = `<div class="tool-tile-body"><div class="ws-files-host files-tile-host" data-files-view="${escAttr(leaf.id)}"></div></div>`;
+  } else if (leaf.kind === "preview") {
+    // The tile's Preview view has the tile's id (see "Preview tiles" below).
+    sec.dataset.previewView = leaf.id;
+    body = `<div class="tool-tile-body"><div class="ws-pod-preview-host preview-tile-host" data-preview-view="${escAttr(leaf.id)}"></div></div>`;
   }
   sec.innerHTML = `
     <div class="chat-tile-head tool-tile-head" draggable="true"></div>
@@ -8600,7 +8616,7 @@ function renderToolTileHeadHTML(leaf, pod) {
     : `Pinned to ${podName}. Click to follow the focused chat's Pod instead.`;
   return `
     <div class="chat-tile-badge tool-tile-badge" title="${escAttr(`${kindLabel} · ${podName}`)}">
-      <span class="tool-tile-icon" aria-hidden="true">${leaf.kind === "terminal" ? "&gt;_" : leaf.kind === "files" ? "📁" : "▦"}</span>
+      <span class="tool-tile-icon" aria-hidden="true">${leaf.kind === "terminal" ? "&gt;_" : leaf.kind === "files" ? "📁" : "🌐"}</span>
       ${dot}
       <span class="tile-bot-name">${esc(kindLabel)}</span>
       <span class="tile-pod-sub">${esc(podName)}</span>
@@ -8646,6 +8662,10 @@ function reconcileToolTileEl(tileEl, leaf, multiTile) {
   updateToolTileHeadEl(tileEl, leaf, pod);
   if (leaf.kind === "files") {
     reconcileFilesTileEl(tileEl, leaf, pod);
+    return;
+  }
+  if (leaf.kind === "preview") {
+    reconcilePreviewTileEl(tileEl, leaf, pod);
     return;
   }
   if (leaf.kind !== "terminal") return;
@@ -8902,6 +8922,255 @@ function disposeFilesTile(viewId) {
   }
 }
 
+// ---- Preview tiles -----------------------------------------------------------
+// A Preview tile is a Preview view of its own: its view id is the tile's leaf
+// id, with its own controller (getPodPreviewCtrl) and host
+// (.ws-pod-preview-host.preview-tile-host[data-preview-view]). A Pod's preview
+// is shown in one view at a time, the sidebar's or a tile's: the server gives a
+// Pod one headless Chrome viewport, so two Live Chrome views of a Pod would
+// fight over its size, and one rule for both modes keeps it simple. Every
+// other view of that Pod shows where it is, with "Show here" to take it.
+// Which view shows a Pod's preview (podPreviewOwnerView):
+//   1. the view the owner last picked with "Show here" or by opening the
+//      Pod's tile (podPreviewClaims), while it can still show the Pod;
+//   2. else the first Preview tile in the page showing the Pod;
+//   3. else the right sidebar's Preview.
+// So opening a Preview tile takes the Pod's preview out of the sidebar, and
+// closing it (or a narrow window hiding it) gives it back.
+
+const podPreviewClaims = new Map(); // Pod id -> view id the owner picked
+// What a view handing a Pod's preview to another leaves for it (mode and
+// device viewport), so the page carries on in the same mode and size.
+const podPreviewHandoffs = new Map(); // Pod id -> settings
+
+function previewTileCtrls() {
+  const out = [];
+  for (const pv of podPreviewCtrls.values()) {
+    if (pv.viewId !== POD_PREVIEW_SIDEBAR_VIEW && pv.host) out.push(pv);
+  }
+  return out;
+}
+
+// The Pod a Preview tile shows now ("" when it is not in the page).
+function previewTileShownPodId(pv) {
+  if (!pv || pv.viewId === POD_PREVIEW_SIDEBAR_VIEW || !pv.host || !pv.host.isConnected) return "";
+  const leaf = findTileLeafById(state.tileRoot, pv.viewId);
+  if (!isToolTileLeaf(leaf) || leaf.kind !== "preview") return "";
+  return toolTilePodId(leaf);
+}
+
+function sidebarShowsPreviewOf(podId) {
+  const pane = $("#workspace-pane");
+  if (!pane || pane.hidden || !isWorkspacePreviewVisible()) return false;
+  const pod = selectedPod();
+  return Boolean(pod && pod.id === podId);
+}
+
+function podPreviewOwnerView(podId) {
+  if (!podId) return POD_PREVIEW_SIDEBAR_VIEW;
+  const claim = podPreviewClaims.get(podId);
+  if (claim === POD_PREVIEW_SIDEBAR_VIEW && sidebarShowsPreviewOf(podId)) return claim;
+  if (claim && claim !== POD_PREVIEW_SIDEBAR_VIEW && previewTileShownPodId(podPreviewCtrls.get(claim)) === podId) return claim;
+  for (const leaf of collectToolTileLeaves(state.tileRoot, "preview")) {
+    if (previewTileShownPodId(podPreviewCtrls.get(leaf.id)) === podId) return leaf.id;
+  }
+  return POD_PREVIEW_SIDEBAR_VIEW;
+}
+
+// A view gives up its Pod: its page, connection, keepalive and bookmarks go
+// (disposeOtherPodPreview); what it was showing is left for the next view.
+function releasePodPreviewView(pv, opts = {}) {
+  if (!pv) return;
+  if (pv.podId && opts.handoff) {
+    podPreviewHandoffs.set(pv.podId, {
+      mode: pv.mode,
+      modeExplicit: pv.modeExplicit,
+      viewportHydrated: true,
+      viewportMode: pv.viewportMode,
+      preset: pv.preset,
+      width: pv.width,
+      height: pv.height,
+      zoom: pv.zoom,
+    });
+  }
+  disposeOtherPodPreview(pv, "");
+  if (pv.stageResizeObserver) {
+    pv.stageResizeObserver.disconnect();
+    pv.stageResizeObserver = null;
+  }
+}
+
+// A view about to show a Pod's preview picks up what the last view of it left.
+function adoptPodPreviewHandoff(pv, podId) {
+  const h = podPreviewHandoffs.get(podId);
+  podPreviewHandoffs.delete(podId);
+  if (!h || pv.podId === podId) return;
+  Object.assign(pv, h);
+  // Live Chrome: join the Pod's running page rather than loading it again.
+  pv.handoffAttach = h.mode === "cdp";
+}
+
+// The card a view shows while its Pod's preview is in another view.
+function renderPodPreviewElsewhere(pv, host, pod, ownerView) {
+  const inSidebar = ownerView === POD_PREVIEW_SIDEBAR_VIEW;
+  const where = inSidebar ? "the right sidebar's Preview" : pv.viewId === POD_PREVIEW_SIDEBAR_VIEW ? "a Preview tile" : "another Preview tile";
+  const goTo = inSidebar
+    ? ""
+    : `<button type="button" class="btn small" data-action="pod-preview-go-to-view" data-view="${escAttr(ownerView)}">Go to it</button>`;
+  const html = `
+    <div class="pod-preview-elsewhere ws-locked">
+      <div class="ws-locked-icon">🌐</div>
+      <div class="ws-locked-title">Shown in ${esc(where)}</div>
+      <div class="pod-preview-note">${esc(pod.display_name || pod.slug)}'s preview is open in one place at a time.</div>
+      <div class="pod-preview-actions">
+        <button type="button" class="btn small primary" data-action="pod-preview-show-here" data-view="${escAttr(pv.viewId)}" data-pod-id="${escAttr(pod.id)}">Show here</button>${goTo}
+      </div>
+    </div>`;
+  host.dataset.podId = "";
+  host.dataset.elsewhere = ownerView;
+  host.onsubmit = host.onchange = host.oninput = host.onkeydown = null;
+  if (host.dataset.elsewhereHtml !== html || !host.querySelector(".pod-preview-elsewhere")) {
+    host.innerHTML = html;
+    host.dataset.elsewhereHtml = html;
+  }
+}
+
+// Shows pod in view pv when pv owns it, else the card; used by the sidebar
+// (syncWorkspacePane) and by each Preview tile (syncPreviewTiles).
+function syncPodPreviewView(pv, pod) {
+  const host = podPreviewHost(pv);
+  if (!host) return;
+  const owner = podPreviewOwnerView(pod.id);
+  if (owner !== pv.viewId) {
+    releasePodPreviewView(pv, { handoff: pv.podId === pod.id });
+    renderPodPreviewElsewhere(pv, host, pod, owner);
+    return;
+  }
+  if (host.dataset.elsewhere) {
+    delete host.dataset.elsewhere;
+    delete host.dataset.elsewhereHtml;
+    host.innerHTML = "";
+  }
+  // Any other view still holding the Pod lets go of it first (and shows
+  // where it went), so it is never live in two views at once.
+  for (const other of [...podPreviewCtrls.values()]) {
+    if (other === pv || other.podId !== pod.id) continue;
+    releasePodPreviewView(other, { handoff: true });
+    const otherHost = podPreviewHost(other);
+    if (otherHost && otherHost.isConnected) renderPodPreviewElsewhere(other, otherHost, pod, pv.viewId);
+  }
+  adoptPodPreviewHandoff(pv, pod.id);
+  syncPodPreviewPane(pv, pod);
+}
+
+function reconcilePreviewTileEl(tileEl, leaf, pod) {
+  const host = tileEl.querySelector(".preview-tile-host");
+  if (!host) return;
+  const pv = getPodPreviewCtrl(leaf.id);
+  pv.host = host;
+  if (!pod) {
+    releasePodPreviewView(pv);
+    host.dataset.podId = "";
+    host.innerHTML = `<div class="ws-loading">This Pod no longer exists.</div>`;
+    return;
+  }
+  if (pv.podId && pv.podId !== pod.id) {
+    // A following tile moved to another Pod.
+    releasePodPreviewView(pv, { handoff: true });
+  }
+  // It is drawn by syncPreviewTiles, from syncWorkspacePane at the end of
+  // renderMain, once it is in the page.
+}
+
+// Brings every Preview tile up to date. A tile that is not in the page (a
+// narrow window shows only the focused chat) drops its connection and
+// keepalive: a hidden Live Chrome stream still costs the server a screencast,
+// and its Pod's preview goes back to the sidebar meanwhile. It picks up where
+// it was when it is shown again.
+function syncPreviewTiles() {
+  for (const pv of previewTileCtrls()) {
+    const leaf = findTileLeafById(state.tileRoot, pv.viewId);
+    if (!pv.host.isConnected || !isToolTileLeaf(leaf)) {
+      if (pv.podId) releasePodPreviewView(pv, { handoff: true });
+      continue;
+    }
+    const pod = state.pods.find((p) => p.id === toolTilePodId(leaf));
+    if (pod) syncPodPreviewView(pv, pod);
+  }
+}
+
+// A Preview tile left the grid: its controller goes, with its page,
+// connection, keepalive and stage observer.
+function disposePreviewTile(viewId) {
+  const pv = podPreviewCtrls.get(viewId);
+  if (!pv || viewId === POD_PREVIEW_SIDEBAR_VIEW) return;
+  releasePodPreviewView(pv, { handoff: true });
+  pv.host = null;
+  podPreviewCtrls.delete(viewId);
+  for (const [podId, v] of [...podPreviewClaims]) if (v === viewId) podPreviewClaims.delete(podId);
+}
+
+// Forget the choices and hand-overs of Pods that no longer exist.
+function forgetPreviewOfGonePods() {
+  const live = new Set(state.pods.map((p) => p.id));
+  for (const podId of [...podPreviewClaims.keys()]) if (!live.has(podId)) podPreviewClaims.delete(podId);
+  for (const podId of [...podPreviewHandoffs.keys()]) if (!live.has(podId)) podPreviewHandoffs.delete(podId);
+}
+
+// "Show here": the view takes its Pod's preview from wherever it is.
+function showPodPreviewHere(viewId, podId) {
+  if (!podId) return;
+  podPreviewClaims.set(podId, viewId || POD_PREVIEW_SIDEBAR_VIEW);
+  renderMain({ scroll: "keep" });
+}
+
+// Adds a Preview tile for podId to the grid, beside the focused tile; a Pod
+// has at most one, so when it has one already that tile takes the focus. The
+// Pod's preview moves into the tile.
+function openPreviewTileForPod(podId) {
+  const pod = state.pods.find((x) => x.id === podId);
+  if (!pod) return;
+  if (isPodLocked(pod)) {
+    openUnlockPodModal(pod.id);
+    return;
+  }
+  if (computeChatTilingCollapsed()) {
+    // One tile at a time below the grid's breakpoint: the sidebar's Preview
+    // serves narrow windows.
+    toast("Preview tiles need a wider window; opening the Preview panel instead");
+    setWorkspaceView("preview", { force: true });
+    return;
+  }
+  const existing =
+    findToolTileLeaf(state.tileRoot, "preview", pod.id) ||
+    collectToolTileLeaves(state.tileRoot, "preview").find((l) => toolTilePodId(l) === pod.id) ||
+    null;
+  if (existing) {
+    podPreviewClaims.set(pod.id, existing.id);
+    state.focusedToolTileId = existing.id;
+    renderMain({ scroll: "keep" });
+    syncTileFocusClasses();
+    return;
+  }
+  // The new tile is the Pod's first one, so it takes the preview (rule 2).
+  podPreviewClaims.delete(pod.id);
+  const id = placeToolTileBeside("", "preview", pod.id);
+  if (id) podPreviewClaims.set(pod.id, id);
+}
+
+// The Preview tiles of visibleLeaves that are in #main now, by tile id, when
+// the browser can move a node without unloading it (Element.moveBefore).
+function livePreviewTileEls(mainEl, visibleLeaves) {
+  const out = new Map();
+  if (!mainEl || typeof mainEl.moveBefore !== "function" || !mainEl.isConnected) return out;
+  for (const leaf of visibleLeaves) {
+    if (!isToolTileLeaf(leaf) || leaf.kind !== "preview") continue;
+    const el = mountedTileEls.get(leaf.id);
+    if (el && el.isConnected && mainEl.contains(el)) out.set(leaf.id, el);
+  }
+  return out;
+}
+
 function renderMain(opts = {}) {
   const mainEl = $("#main");
   if (!mainEl) return;
@@ -8997,8 +9266,15 @@ function renderMain(opts = {}) {
     leafOptsMap.set(leaf.id, hadSnap ? { skipContentRefresh: true } : { scroll: opts.scroll ?? "bottom" });
   }
 
-  const treeDOM = buildSplitTreeDOM(renderRootNode, multiTile, leafOptsMap);
-  mainEl.innerHTML = "";
+  // Preview tiles in the page stay in it while the grid is rebuilt: the new
+  // tree gets a slot for each, and moveBefore() takes the tile there without
+  // taking it out of the document, so its frame does not reload and its Live
+  // Chrome canvas keeps its picture. (Without moveBefore the tile is
+  // re-inserted and its frame loads again.) Terminal and Files tiles keep
+  // their state in JavaScript and are simply re-inserted.
+  const liveTiles = livePreviewTileEls(mainEl, visibleLeaves);
+  const treeDOM = buildSplitTreeDOM(renderRootNode, multiTile, leafOptsMap, liveTiles);
+  const oldChildren = [...mainEl.childNodes];
   if (multiTile) {
     const globalBanner = document.createElement("div");
     globalBanner.className = "tiles-global-banner-slot";
@@ -9011,6 +9287,17 @@ function renderMain(opts = {}) {
   } else if (treeDOM) {
     mainEl.appendChild(treeDOM);
   }
+  for (const slot of [...mainEl.querySelectorAll(".chat-tile-live-slot")]) {
+    const tileEl = liveTiles.get(slot.dataset.liveSlot);
+    if (!tileEl) continue;
+    try {
+      slot.parentNode.moveBefore(tileEl, slot);
+    } catch {
+      slot.parentNode.insertBefore(tileEl, slot);
+    }
+    slot.remove();
+  }
+  for (const old of oldChildren) old.remove();
   mainEl.dataset.topologyKey = topoKey;
 
   // Restore scroll positions and banner slots (since single <-> multi moves
@@ -18591,6 +18878,7 @@ async function refreshPods() {
     const data = await api("/api/pods");
     state.pods = Array.isArray(data) ? data : data && data.pods ? data.pods : [];
     forgetFilesOfGonePods();
+    forgetPreviewOfGonePods();
     for (const p of state.pods) {
       for (const b of p.bots || []) {
         applyBotState(b.id, b.state, b.current_activity, b.state_seq);
@@ -23915,6 +24203,7 @@ function renderWorkspaceAfterMutation(podId) {
 
 function syncWorkspacePane() {
   syncFilesTiles();
+  syncPreviewTiles();
   applyWorkspaceLayout();
   pauseHiddenWorkspaceVideos();
   const pod = selectedPod();
@@ -23923,7 +24212,7 @@ function syncWorkspacePane() {
   if (!pane || !pod) return;
   if (pane.hidden) return;
   if (isWorkspacePreviewVisible()) {
-    syncPodPreviewPane(sidebarPodPreview(), pod);
+    syncPodPreviewView(sidebarPodPreview(), pod);
   }
   if (isWorkspaceTerminalVisible()) {
     syncTerminalPane(pod);
@@ -27870,6 +28159,7 @@ function newPodPreviewCtrl(viewId) {
     cdpStoppedByServer: false,
     cdpLastMoveSentAt: 0,
     screenshotBusy: false,
+    handoffAttach: false, // join the Pod's running Live Chrome page on the next load
   };
 }
 
@@ -29933,7 +30223,11 @@ function syncPodPreviewPane(pv, pod) {
   }
   if (pv.mode === "cdp") {
     if (pv.status === "idle" && pv.port && !isPodPreviewCdpWsOpen(pv) && !pv.cdpStoppedByServer) {
-      void loadPodPreview(pv, pod.id, pv.port, pv.path);
+      // Taken over from another view: join the Pod's running page (with this
+      // view's size) instead of loading it again.
+      const attach = pv.handoffAttach ? { attachExisting: true, syncViewport: true } : undefined;
+      pv.handoffAttach = false;
+      void loadPodPreview(pv, pod.id, pv.port, pv.path, attach);
       return;
     }
     renderPodPreviewOverlay(pv);
@@ -29977,6 +30271,14 @@ function disposeOtherPodPreview(pv, activePodId) {
   if (host && host.dataset) host.dataset.podId = "";
 }
 
+// show_preview, and a show_preview step clicked in a chat, go to the view
+// showing the Pod's preview: its Preview tile when one in the page has it,
+// else the right sidebar's Preview (opened for it), as before.
+function podPreviewViewForShow(podId) {
+  const owner = typeof podPreviewOwnerView === "function" ? podPreviewOwnerView(podId) : POD_PREVIEW_SIDEBAR_VIEW;
+  return (owner !== POD_PREVIEW_SIDEBAR_VIEW && podPreviewCtrls.get(owner)) || sidebarPodPreview();
+}
+
 function isPodPreviewBotVisibleInChatTiles(botId) {
   if (!botId || !state) return false;
   if (botId === state.selectedBotId) return true;
@@ -29987,8 +30289,8 @@ function isPodPreviewBotVisibleInChatTiles(botId) {
 // Replay a historical show_preview tool step on an explicit Pod by actively
 // navigating to (port, path) (`attachExisting: false`).
 function openPodPreviewStepTarget(pod, spec = {}) {
-  const pv = sidebarPodPreview();
   if (!pod || isPodLocked(pod)) return;
+  const pv = podPreviewViewForShow(pod.id);
   if (!podPreviewIframeAllowed() && !podPreviewCdpAllowed()) return;
 
   const rawPort = Number(spec.port);
@@ -30026,7 +30328,9 @@ function openPodPreviewStepTarget(pod, spec = {}) {
 
   pv.suppressAutoLoad = true;
   try {
-    if (typeof ensureWorkspaceToolOpen === "function") {
+    if (pv.viewId !== POD_PREVIEW_SIDEBAR_VIEW) {
+      // Shown in a tile: it stays there.
+    } else if (typeof ensureWorkspaceToolOpen === "function") {
       ensureWorkspaceToolOpen("preview");
     } else if (typeof openWsTool === "function") {
       openWsTool("preview");
@@ -30046,7 +30350,6 @@ function openPodPreviewStepTarget(pod, spec = {}) {
 }
 
 function handleShowPreviewEvent(ev) {
-  const pv = sidebarPodPreview();
   if (!ev) return;
   if (typeof isDemoMode === "function" && isDemoMode()) return;
   if (!podPreviewIframeAllowed() && !podPreviewCdpAllowed()) return;
@@ -30087,6 +30390,7 @@ function handleShowPreviewEvent(ev) {
     }
     return;
   }
+  const pv = podPreviewViewForShow(podId);
 
   const hasExplicitDeviceViewport =
     Boolean(p.preset) ||
@@ -30119,7 +30423,9 @@ function handleShowPreviewEvent(ev) {
 
   pv.suppressAutoLoad = true;
   try {
-    if (typeof ensureWorkspaceToolOpen === "function") {
+    if (pv.viewId !== POD_PREVIEW_SIDEBAR_VIEW) {
+      // Shown in a tile: it stays there.
+    } else if (typeof ensureWorkspaceToolOpen === "function") {
       ensureWorkspaceToolOpen("preview");
     } else if (typeof openWsTool === "function") {
       openWsTool("preview");
@@ -30194,6 +30500,18 @@ function onPodPreviewMessage(event) {
 }
 
 if (typeof window !== "undefined") window.addEventListener("message", onPodPreviewMessage);
+
+// While something in the app is dragged (a tile, a bot, a workspace path),
+// Preview frames and Live Chrome canvases let the drag pass over them
+// (body.ui-dragging in the CSS), so it can be dropped on a Preview tile.
+if (typeof document !== "undefined" && document && typeof document.addEventListener === "function") {
+  const setUiDragging = (on) => {
+    if (document.body && document.body.classList) document.body.classList.toggle("ui-dragging", on);
+  };
+  document.addEventListener("dragstart", () => setUiDragging(true), true);
+  document.addEventListener("dragend", () => setUiDragging(false), true);
+  document.addEventListener("drop", () => setUiDragging(false), true);
+}
 
 function observeTerminalResize(ctrl) {
   if (!ctrl.xtermContainer) return;
@@ -32125,6 +32443,12 @@ document.addEventListener("click", (e) => {
         if (pod) openFilesTileForPod(pod.id);
         break;
       }
+      if (e.shiftKey && el.dataset.view === "preview") {
+        // Shift+click on the Preview pill: the selected Pod's Preview tile.
+        const pod = selectedPod();
+        if (pod) openPreviewTileForPod(pod.id);
+        break;
+      }
       setWorkspaceView(el.dataset.view || "hidden", { force: el.dataset.force === "1" });
       break;
     case "close-ws-tool":
@@ -32135,6 +32459,16 @@ document.addEventListener("click", (e) => {
       break;
     case "ws-toggle-tree-collapse":
       toggleFilesTreeCollapsed();
+      break;
+    case "pod-preview-show-here":
+      showPodPreviewHere(el.dataset.view, el.dataset.podId);
+      break;
+    case "pod-preview-go-to-view":
+      if (el.dataset.view && findTileLeafById(state.tileRoot, el.dataset.view)) {
+        focusToolTile(el.dataset.view);
+        const tileEl = getTileElById(el.dataset.view);
+        if (tileEl && typeof tileEl.scrollIntoView === "function") tileEl.scrollIntoView({ block: "nearest" });
+      }
       break;
     case "pod-preview-reload":
       reloadPodPreview(podPreviewCtrlForEl(el));

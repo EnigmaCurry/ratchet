@@ -1618,10 +1618,33 @@ body.ws-narrow .ws-tile-head {
 /* While resizers or workspace tiles/pills are being dragged, prevent cross-origin preview iframes from swallowing pointer/drop events. */
 body.ws-resizing .pod-preview-frame,
 body.ws-tool-dragging .pod-preview-frame,
+body.ui-dragging .pod-preview-frame,
 body.ws-resizing .pod-preview-canvas,
-body.ws-tool-dragging .pod-preview-canvas {
+body.ws-tool-dragging .pod-preview-canvas,
+body.ui-dragging .pod-preview-canvas {
   pointer-events: none;
 }
+
+/* A Preview tile in the chat grid: the sidebar's Preview in a tile. Its
+   toolbar follows the tile's width: in a narrow tile the labels and the less
+   used controls give way to the port, path and Go. */
+.preview-tile-host {
+  container: preview-tile / inline-size;
+}
+@container preview-tile (max-width: 460px) {
+  .pod-preview-port > span,
+  .pod-preview-dim-sep { display: none; }
+  .pod-preview-path { flex-basis: 60px; min-width: 48px; }
+  .pod-preview-subbar { gap: 3px; padding: 2px 6px 4px; }
+  .pod-preview-preset-select { max-width: 104px; }
+}
+@container preview-tile (max-width: 320px) {
+  .pod-preview-bar [data-action="pod-preview-open-tab"],
+  .pod-preview-bar [data-action="pod-preview-toggle-bookmarks"],
+  .pod-preview-dims,
+  .pod-preview-zoom { display: none; }
+}
+.pod-preview-elsewhere .ws-locked-title { font-size: 14px; }
 
 .toast.toast-actionable {
   display: inline-flex;
