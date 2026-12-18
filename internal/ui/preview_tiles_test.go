@@ -67,7 +67,7 @@ func TestPreviewTilesVM(t *testing.T) {
 		slice("// ---- Preview tiles ----", "// The Preview tiles of visibleLeaves"),
 	}, "\n")
 
-	script := `
+	prelude := `
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const pods = [{ id: "p1", slug: "web" }, { id: "p2", slug: "infra" }];
@@ -77,7 +77,8 @@ const intervals = new Map();
 let nextId = 1;
 const sockets = [];
 const observers = [];
-const calls = { placed: [], toolOpen: 0, focus: 0, renders: 0 };
+const calls = { placed: [], toolOpen: 0, focus: 0, renders: 0, unlock: 0, wsView: 0, wsCleanup: 0 };
+const held = [];
 class FakeWS {
   constructor(url) { this.url = url; this.readyState = 1; this.sent = []; this.closed = false; sockets.push(this); }
   send(m) { this.sent.push(JSON.parse(m)); }
@@ -126,7 +127,10 @@ const sb = {
   isWorkspacePreviewVisible: () => sb.sidebarOpen,
   isPodLocked: (p) => Boolean(p && locked.has(p.id)),
   tileFollowPodId: () => sb.selectedPodId,
-  esc: (s) => String(s ?? ""), escAttr: (s) => String(s ?? ""),
+  esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+  escAttr: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+  narrow: false,
+  hold: false,
   storageGet: (k) => storage.get(k) || null,
   storageSet: (k, v) => storage.set(k, v),
   toast() {},
@@ -137,20 +141,27 @@ const sb = {
   api: (url, opts) => {
     apiCalls.push(url + (opts && opts.method ? " " + opts.method : ""));
     if (url.endsWith("/preview")) return Promise.resolve({ enabled: true, origin_template: "https://{port}.preview.test" });
+    if (url.endsWith("/preview/sessions") && sb.hold) return new Promise((r) => held.push(() => r({ origin: "https://x.preview.test", url: "https://x.preview.test/enter?" + url.split("/")[3] })));
     if (url.endsWith("/preview/sessions")) return Promise.resolve({ origin: "https://x.preview.test", url: "https://x.preview.test/enter?" + url.split("/")[3] });
     if (url.endsWith("/preview/bookmarks")) return Promise.resolve({ bookmarks: [{ id: "b1", name: "n", port: 3000, path: "/" }] });
     return Promise.resolve({});
   },
   WebSocket: FakeWS,
   ResizeObserver: FakeRO,
-  window: { location: { protocol: "https:", host: "app.test" }, devicePixelRatio: 1, addEventListener() {} },
-  document: { activeElement: null },
-  computeChatTilingCollapsed: () => false,
+  window: { location: { protocol: "https:", host: "app.test" }, devicePixelRatio: 1, listeners: {}, addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); } },
+  document: {
+    activeElement: null,
+    listeners: {},
+    addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); },
+    body: { classes: new Set(), classList: { toggle(c, on) { on ? sb.document.body.classes.add(c) : sb.document.body.classes.delete(c); }, contains: (c) => sb.document.body.classes.has(c) } },
+  },
+  cleanupWsToolDragUI() { calls.wsCleanup++; sb.document.body.classes.delete("ws-tool-dragging"); },
+  computeChatTilingCollapsed: () => sb.narrow,
   placeToolTileBeside: (anchor, kind, podId) => { calls.placed.push(kind + ":" + podId); return "N"; },
   syncTileFocusClasses() { calls.focus++; },
   focusToolTile() {},
-  openUnlockPodModal() {},
-  setWorkspaceView() {},
+  openUnlockPodModal() { calls.unlock++; },
+  setWorkspaceView() { calls.wsView++; },
   ensureWorkspaceToolOpen: () => { calls.toolOpen++; },
   isDemoMode: () => false,
   // What syncWorkspacePane does for Preview.
@@ -180,7 +191,8 @@ function mountTile(leaf) {
 }
 const liveIntervals = () => intervals.size;
 const openSockets = () => sockets.filter((s) => !s.closed);
-
+`
+	body1 := `
 (async () => {
   // ---- The sidebar shows p1 in Live Chrome.
   run("sidebarPodPreview")().mode = "cdp";
@@ -358,13 +370,267 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	cmd := exec.Command(nodeBin, "-e", script)
-	cmd.Env = append(os.Environ(), "SEC_CODE="+code)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("Preview tiles VM test failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "ok") {
-		t.Fatalf("unexpected output: %s", out)
+	body2 := `
+(async () => {
+  const navs = (s) => s.sent.filter((m) => m.type === "navigate");
+  const status = (s, msg) => s.onmessage({ data: JSON.stringify(Object.assign({ type: "status" }, msg)) });
+  const post = (source, origin, code) => sb.window.listeners.message.forEach((fn) => fn({ source, origin, data: { source: "ratchet-preview", code } }));
+
+  // ---- The sidebar shows p1 in Live Chrome; a tile T for p1 takes it over.
+  side().mode = "cdp";
+  side().modeExplicit = true;
+  sb.renderMain();
+  await flush();
+  const T = tileLeaf("T", "p1");
+  sb.state.tileRoot = split(chat, T);
+  const hostT = mountTile(T);
+  run("podPreviewClaims").set("p1", "T");
+  sb.renderMain();
+  await flush();
+  const pvT = ctrl("T");
+  assert.equal(pvT.podId, "p1");
+  assert.ok(!run("podPreviewHandoffs").has("p1"), "the tile used up the sidebar's hand-over");
+  assert.equal(pvT.handoffAttach, false, "the attach flag is reset once used");
+  const attachSock = pvT.cdpWs;
+  assert.ok(attachSock && !attachSock.url.includes("port="), "a fresh hand-over attaches: " + attachSock.url);
+
+  // ---- The attach finds no page (the server's grace ended): navigate to the saved port and path, once.
+  status(attachSock, { status: "stopped" });
+  assert.deepEqual(navs(attachSock), [{ type: "navigate", port: 3000, path: "/app" }], "the view loads what the last one showed");
+  assert.equal(pvT.status, "loading");
+  assert.equal(pvT.cdpStoppedByServer, false);
+  status(attachSock, { status: "live", port: 3000, path: "/app" });
+  assert.equal(pvT.status, "live");
+  status(attachSock, { status: "stopped" });
+  assert.equal(navs(attachSock).length, 1, "a later stop is the server's own: no second navigate");
+  assert.equal(pvT.cdpStoppedByServer, true);
+  // An attach that finds the page running does not navigate later on a stop.
+  run("closePodPreviewCdpWs")(pvT);
+  pvT.status = "idle";
+  pvT.cdpStoppedByServer = false;
+  run("connectPodPreviewCdp")(pvT, "p1", 3000, "/app", { attachExisting: true, syncViewport: true, navigateIfStopped: true });
+  const s2 = pvT.cdpWs;
+  status(s2, { status: "live", port: 3000, path: "/app" });
+  status(s2, { status: "stopped" });
+  assert.equal(navs(s2).length, 0, "only the first status after the attach decides");
+  // A stop with an error is not navigated.
+  run("closePodPreviewCdpWs")(pvT);
+  run("connectPodPreviewCdp")(pvT, "p1", 3000, "/app", { attachExisting: true, syncViewport: true, navigateIfStopped: true });
+  const s3 = pvT.cdpWs;
+  status(s3, { status: "stopped", error: "pod is asleep" });
+  assert.equal(navs(s3).length, 0);
+  // show_preview's own attach (no hand-over) keeps today's behaviour.
+  run("closePodPreviewCdpWs")(pvT);
+  run("connectPodPreviewCdp")(pvT, "p1", 3000, "/app", { attachExisting: true });
+  const s4 = pvT.cdpWs;
+  status(s4, { status: "stopped" });
+  assert.equal(navs(s4).length, 0, "a plain attach does not navigate");
+
+  // ---- A hand-over older than the server's grace loads the port as usual.
+  run("closePodPreviewCdpWs")(pvT);
+  pvT.status = "live";
+  sb.sidebarOpen = false;
+  hostT.isConnected = false;
+  sb.renderMain();
+  await flush();
+  assert.equal(pvT.podId, "", "the hidden tile let go");
+  const h = run("podPreviewHandoffs").get("p1");
+  assert.equal(h.mode, "cdp");
+  h.at -= 49000;
+  hostT.isConnected = true;
+  sb.renderMain();
+  await flush();
+  assert.ok(!pvT.cdpWs.url.includes("port="), "within the grace it still attaches: " + pvT.cdpWs.url);
+  hostT.isConnected = false;
+  sb.renderMain();
+  await flush();
+  run("podPreviewHandoffs").get("p1").at -= 51000;
+  hostT.isConnected = true;
+  sb.renderMain();
+  await flush();
+  assert.ok(pvT.cdpWs.url.includes("port=3000") && pvT.cdpWs.url.includes("path=%2Fapp"), "after it, it navigates: " + pvT.cdpWs.url);
+  assert.equal(pvT.cdpAttachFallback, null, "and needs no fallback");
+  sb.sidebarOpen = true;
+
+  // ---- The resize listener serves every view, not only the sidebar.
+  pvT.viewportMode = "responsive";
+  hostT.querySelector(".pod-preview-stage").clientWidth = 640;
+  sb.window.listeners.resize.forEach((fn) => fn());
+  assert.equal(pvT.stageWidth, 640, "a window resize lays out the tile's stage");
+
+  // ---- postMessage goes to the view whose frame sent it, from its own origin only.
+  sb.selectedPodId = "p2";
+  side().mode = "iframe";
+  side().modeExplicit = true;
+  sb.renderMain();
+  await flush();
+  pvT.mode = "iframe";
+  pvT.modeExplicit = true;
+  run("loadPodPreview")(pvT, "p1", 3000, "/app");
+  await flush();
+  assert.equal(side().status, "live");
+  assert.equal(pvT.status, "live");
+  assert.ok(hostT.innerHTML.includes('sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads" referrerpolicy="no-referrer" allow=""'), "the frame is sandboxed");
+  assert.ok(!/allow-top-navigation|allow-popups-to-escape/.test(hostT.innerHTML), "and may not navigate the app");
+  post(sideHost.frame.contentWindow, side().origin, "pod_asleep");
+  assert.equal(side().status, "asleep", "the sidebar's frame reaches the sidebar");
+  assert.equal(pvT.status, "live", "and not the tile");
+  post(hostT.frame.contentWindow, "https://evil.test", "pod_locked");
+  assert.equal(pvT.status, "live", "another origin is ignored");
+  post({}, pvT.origin, "pod_locked");
+  assert.equal(pvT.status, "live", "an unknown frame is ignored");
+  post(hostT.frame.contentWindow, pvT.origin, "pod_locked");
+  assert.equal(pvT.status, "locked", "the tile's frame reaches the tile");
+  assert.equal(side().status, "asleep");
+
+  // ---- A late ticket after the view let go of its Pod is dropped.
+  sb.hold = true;
+  run("loadPodPreview")(side(), "p2", 4000, "/");
+  await flush();
+  assert.equal(held.length, 1, "the ticket is pending");
+  run("releasePodPreviewView")(side());
+  held.shift()();
+  await flush();
+  sb.hold = false;
+  assert.equal(sideHost.frame.src, "about:blank", "the late ticket is not loaded");
+  assert.equal(side().keepaliveTimer, null, "and starts no keepalive");
+
+  // ---- "Show here" in the sidebar; the card drops the tile's form handlers.
+  run("loadPodPreview")(pvT, "p1", 3000, "/app");
+  await flush();
+  hostT.onsubmit = () => {};
+  hostT.onkeydown = () => {};
+  sb.selectedPodId = "p1";
+  run("showPodPreviewHere")("sidebar", "p1");
+  await flush();
+  assert.equal(side().podId, "p1");
+  assert.equal(hostT.dataset.elsewhere, "sidebar");
+  assert.equal(hostT.onsubmit, null, "the card drops the toolbar's handlers");
+  assert.equal(hostT.onkeydown, null);
+  // With the sidebar's Preview closed, the tile shows p1 even under the sidebar's claim.
+  sb.sidebarOpen = false;
+  assert.equal(run("podPreviewOwnerView")("p1"), "T", "a closed sidebar does not hold the Pod");
+  sb.sidebarOpen = true;
+  assert.equal(run("podPreviewOwnerView")("p1"), "sidebar");
+  // The sidebar moves on to p2: its claim ends, so coming back leaves p1 in the tile.
+  sb.selectedPodId = "p2";
+  sb.renderMain();
+  await flush();
+  assert.equal(run("podPreviewClaims").get("p1"), undefined, "the sidebar's claim ended");
+  assert.equal(pvT.podId, "p1");
+  sb.selectedPodId = "p1";
+  sb.renderMain();
+  await flush();
+  assert.equal(pvT.podId, "p1", "back on p1, the page stays in the tile");
+  assert.equal(sideHost.dataset.elsewhere, "T");
+
+  // ---- The card escapes the Pod's name and the view id.
+  const cardHost = mkHost("x");
+  run("renderPodPreviewElsewhere")({ viewId: 'v"><img src=x>' }, cardHost, { id: "p9", display_name: "<b>bad</b>" }, 'o"><i>');
+  assert.ok(!cardHost.innerHTML.includes("<b>bad</b>") && cardHost.innerHTML.includes("&lt;b&gt;bad&lt;/b&gt;"), cardHost.innerHTML);
+  assert.ok(!cardHost.innerHTML.includes('"><img') && !cardHost.innerHTML.includes('"><i>'), "view ids are escaped");
+
+  // ---- show_preview steps go to the tile showing the Pod.
+  const toolOpen = calls.toolOpen;
+  run("openPodPreviewStepTarget")(pods[0], { port: 3001, path: "/step", mode: "iframe" });
+  await flush();
+  assert.equal(calls.toolOpen, toolOpen, "the sidebar is not opened");
+  assert.equal(pvT.port, 3001, "the tile loads the step's port");
+  assert.equal(pvT.path, "/step");
+  assert.ok(hostT.frame.src.includes("p1"));
+  assert.equal(side().podId, "", "the sidebar is untouched");
+
+  // ---- Opening a tile: refused on a locked Pod and in a narrow window.
+  const placed = calls.placed.length;
+  locked.add("p2");
+  run("openPreviewTileForPod")("p2");
+  assert.equal(calls.placed.length, placed, "no tile for a locked Pod");
+  assert.equal(calls.unlock, 1, "it asks to unlock instead");
+  locked.delete("p2");
+  sb.narrow = true;
+  run("openPreviewTileForPod")("p2");
+  assert.equal(calls.placed.length, placed, "no tile in a narrow window");
+  assert.equal(calls.wsView, 1, "the sidebar's Preview opens instead");
+  sb.narrow = false;
+
+  // ---- A deleted Pod: its tile lets go, and its choices are forgotten.
+  pvT.mode = "cdp";
+  run("loadPodPreview")(pvT, "p1", 3000, "/app");
+  await flush();
+  const sockT = pvT.cdpWs;
+  assert.ok(sockT && !sockT.closed);
+  run("podPreviewClaims").set("p1", "T");
+  run("podPreviewHandoffs").set("p1", { mode: "cdp", at: Date.now() });
+  const gone = pods.splice(0, 1)[0];
+  const goneHost = mountTile(T);
+  assert.ok(sockT.closed, "the gone Pod's tile closes its socket");
+  assert.equal(pvT.podId, "");
+  assert.equal(pvT.keepaliveTimer, null);
+  assert.ok(goneHost.innerHTML.includes("no longer exists"));
+  run("forgetPreviewOfGonePods")();
+  assert.equal(run("podPreviewClaims").has("p1"), false, "its claim is forgotten");
+  assert.equal(run("podPreviewHandoffs").has("p1"), false, "and its hand-over");
+  pods.unshift(gone);
+
+  // ---- A drag whose source is re-rendered mid-drag still ends.
+  const src = { isConnected: true, l: {}, addEventListener(t, fn) { this.l[t] = fn; } };
+  const fire = (t, e) => sb.document.listeners[t].forEach((fn) => fn(e));
+  fire("dragstart", { target: src });
+  assert.ok(sb.document.body.classes.has("ui-dragging"));
+  sb.document.body.classes.add("ws-tool-dragging");
+  src.isConnected = false;
+  src.l.dragend();
+  assert.ok(!sb.document.body.classes.has("ui-dragging"), "a detached source's dragend clears the drag state");
+  assert.equal(calls.wsCleanup, 1, "and the workspace tool drag's");
+  fire("dragstart", { target: { addEventListener() {} } });
+  fire("pointerdown", {});
+  assert.ok(!sb.document.body.classes.has("ui-dragging"), "a later press clears what is left");
+
+  // ---- Rebuilding the grid: the live tile moves into the new tree, then the old tree goes.
+  class N {
+    constructor(cls) { this.className = cls || ""; this.childNodes = []; this.parentNode = null; this.dataset = {}; this.moves = 0; this.inserts = 0; }
+    _drop(c) { this.childNodes = this.childNodes.filter((x) => x !== c); }
+    appendChild(c) { if (c.parentNode) c.parentNode._drop(c); c.parentNode = this; this.childNodes.push(c); return c; }
+    remove() { if (this.parentNode) this.parentNode._drop(this); this.parentNode = null; }
+    insertBefore(c, ref) { if (c.parentNode) c.parentNode._drop(c); c.parentNode = this; this.childNodes.splice(this.childNodes.indexOf(ref), 0, c); c.inserts++; }
+    moveBefore(c, ref) { this.insertBefore(c, ref); c.inserts--; c.moves++; }
+    querySelectorAll(sel) { const out = []; const walk = (n) => { for (const k of n.childNodes) { if (sel === ".chat-tile-live-slot" && k.className === "chat-tile-live-slot") out.push(k); walk(k); } }; walk(this); return out; }
+  }
+  sb.document.createElement = () => new N();
+  const rebuild = () => {
+    const main = new N("main");
+    const oldRoot = main.appendChild(new N("chat-tile-root"));
+    const live = oldRoot.appendChild(new N("chat-tile"));
+    const tree = new N("split");
+    const slot = tree.appendChild(new N("chat-tile-live-slot"));
+    slot.dataset.liveSlot = "T";
+    tree.appendChild(new N("chat-tile"));
+    run("replaceMainTree")(main, tree, true, new Map([["T", live]]));
+    assert.equal(main.childNodes.length, 2, "the banner slot and the new root only");
+    assert.ok(!main.childNodes.includes(oldRoot), "the old tree is removed");
+    assert.equal(live.parentNode, tree, "the live tile is in the new tree");
+    assert.equal(tree.childNodes[0], live, "in its slot's place");
+    assert.equal(main.querySelectorAll(".chat-tile-live-slot").length, 0, "no slot is left");
+    return live;
+  };
+  assert.equal(rebuild().moves, 1, "moved with moveBefore");
+  delete N.prototype.moveBefore;
+  const reinserted = rebuild();
+  assert.equal(reinserted.moves + reinserted.inserts, 1, "re-inserted without moveBefore");
+  console.log("ok");
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	for _, part := range []struct{ name, body string }{{"tiles", body1}, {"guards", body2}} {
+		t.Run(part.name, func(t *testing.T) {
+			cmd := exec.Command(nodeBin, "-e", prelude+part.body)
+			cmd.Env = append(os.Environ(), "SEC_CODE="+code)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("Preview tiles VM test failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "ok") {
+				t.Fatalf("unexpected output: %s", out)
+			}
+		})
 	}
 }
