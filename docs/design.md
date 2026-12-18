@@ -826,29 +826,51 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   (`web/tiles.js`, tested with `node --test`; saved per browser in
   `localStorage["ratchet.tileLayout"]`). A leaf has a kind: a **chat** (one tile
   per bot; leaves stored before kinds existed are chats and load unchanged) or a
-  **tool**: `terminal` today (`files` and `preview` are in the model only).
+  **tool**: `terminal` or `files` (`preview` is in the model only).
   Tool tiles are pinned to a Pod; the 📌 / ⇄ switch in their title bar makes one
   **follow** the focused chat's Pod instead. Terminal and Files tiles may repeat
   for a Pod, Preview at most once per Pod. **Shift+click** on a Pod's `>_` adds
   a terminal tile beside the focused tile (a plain click still opens the right
-  sidebar's terminal). A terminal tile's title bar shows `>_ Terminal`, the
-  Pod, a connection dot, the follow switch and `×`; it drags, drops and resizes
-  like a chat tile, and a drop never replaces it (an open tile swaps places
-  with it; a new chat cannot be dropped on its center). Closing it deletes only
+  sidebar's terminal); **Shift+click** on the 📁 Files pill adds a Files tile
+  of the selected Pod the same way (a plain click still toggles the right
+  sidebar's Files). A tool tile's title bar shows its kind (`>_ Terminal` with a
+  connection dot, or `📁 Files`), the Pod, the follow switch and `×`; it drags,
+  drops and resizes like a chat tile, and a drop never replaces it (an open
+  tile swaps places with it; a new chat cannot be dropped on its center).
+  **Files tiles:** the Files state is split in two. A **Pod cache** (directory
+  listings, open folders, request sequence numbers, lock and root errors, the
+  `workspace_changed` auto-refresh queue) is shared by every Files view of a
+  Pod; a **view** (open file or folder, markdown view, line target, selection,
+  scroll, upload status) belongs to one Files view and Pod. The right sidebar's
+  Files is the view `sidebar`; each Files tile is a view keyed by its tile id,
+  keeping one view per Pod it has shown (a following tile finds its file again
+  when it comes back to a Pod). So two tiles on one Pod show different files
+  from one listing: a folder is fetched once, and a refresh or auto-refresh
+  redraws every view of the Pod. Everything the sidebar's Files does works in
+  a tile on that tile's own view and Pod: multi-select, the context menu,
+  rename, delete, drag-move (also between two views of one Pod), uploads
+  dropped from the desktop, markdown links (they open in the same tile),
+  images, video and the gallery. Tree mode (Auto / Docked / Toggle), tree
+  collapse and tree width are one preference for all views; Auto picks docked
+  or toggle from each tile's own width. A workspace path dropped on a tool
+  tile is never turned into a prompt reference. `show_file` still opens in
+  the right sidebar's Files (or waits there for its Pod), as before. Closing it deletes only
   its own tmux view (section 4.6); while its Pod is locked no delete is sent and
   the view is left to the orphan sweep (7 days). **Stop** stays Pod-wide. Focus: the focused
   chat drives the selected bot, the Avatar TV and the sidebar tools; clicking a
   tool tile gives it keyboard focus and its highlight without changing the
   selected bot (picking a bot or clicking a chat takes the focus back). The last chat tile cannot be closed, and a layout left with
   tool tiles only gets a chat back when a bot is selected. **Locked Pod:** its
-  tool tiles stay and show the lock screen (the terminal drops its connection),
-  as the sidebar's tools and chat tiles do; after unlock the terminal shows
-  Start or re-attaches, never starting tmux by itself. **Deleted Pod:** its tool
+  tool tiles stay and show the lock screen (the terminal drops its connection,
+  a Files tile closes its file and the Pod's listings are dropped), as the
+  sidebar's tools and chat tiles do; after unlock the terminal shows Start or
+  re-attaches, never starting tmux by itself, and Files tiles list the Pod
+  again. **Deleted Pod:** its tool
   tiles are removed (a following tile moves to the Pod of the chat that has
   the focus afterwards, and goes too when no chat or Pod is left).
   **Narrow windows and phones** show one tile, the focused chat: tool tiles stay
   in the layout but are not shown until the window is wide again, and
-  Shift+click there opens the sidebar's terminal instead.
+  Shift+click there opens the sidebar's terminal or Files instead.
 - **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal with one **Security Keys** list: in `fido` mode every key both signs in and unlocks the Vault. Every key added there needs WebAuthn PRF and becomes both a login passkey and a Vault key (enrollment requires `userVerification: "required"` in `fido` mode). Adding a key requires step-up verification: with a Vault, an existing Vault key or the offline recovery key (the grant must carry the unwrapped Vault key); with no Vault yet but existing login-only passkeys, a UV assertion with one of them (`POST /api/security/webauthn/authenticate/begin` with `{"purpose":"step_up"}`, no PRF), after which the new PRF key initializes the Vault. The last key cannot be removed. A key that is still login-only (a non-PRF passkey, enrolled before the Vault existed, or re-enrolled with a CLI token after losing every key) shows an **Enable Vault** button that adds its Vault slot with one touch if it supports PRF. The modal also has **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions) and offline 256-bit recovery key rotation. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
 - **Left Sidebar — Grouped by Pod:**
   ```text
