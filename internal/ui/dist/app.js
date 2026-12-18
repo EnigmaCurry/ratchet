@@ -9486,7 +9486,7 @@ async function attachGenericFiles(bot, files) {
   }
 
   if (okCount > 0) {
-    const ws = getWsState(pod.id);
+    const ws = getWsPodCache(pod.id);
     await hydrateWorkspaceTree(pod.id, { force: true });
     if (ws.openDirs.has("/workspace/uploads")) {
       await ensureWorkspaceDir(pod.id, "/workspace/uploads");
@@ -21496,6 +21496,12 @@ function getWsState(podId) {
   return getFilesView(SIDEBAR_FILES_VIEW_ID, podId);
 }
 
+// A Files view given as a view, or as a Pod id for the right sidebar's view of
+// that Pod.
+function asFilesView(viewOrPodId) {
+  return typeof viewOrPodId === "string" ? getWsState(viewOrPodId) : viewOrPodId;
+}
+
 // Files state comes in two parts:
 //   - the Pod cache (state.workspaceByPod), shared by every Files view of a
 //     Pod: directory listings, open folders, loading and request sequence
@@ -21607,6 +21613,111 @@ function getFilesView(viewId, podId) {
 function filesViewsOfPod(podId) {
   const out = [];
   for (const ws of state.filesViews.values()) if (ws.podId === podId) out.push(ws);
+  return out;
+}
+
+// ---- Files views: where each renders, and which are showing a Pod ----------
+// A Files tile's host element by view id (the tile's leaf id); filled by the
+// chat grid when it mounts a Files tile.
+const filesTileHosts = new Map();
+
+function isSidebarFilesView(ws) {
+  return !ws || ws.viewId === SIDEBAR_FILES_VIEW_ID;
+}
+
+// The element a Files view renders into.
+function filesViewHost(ws) {
+  if (isSidebarFilesView(ws)) return workspaceFilesHost();
+  const host = filesTileHosts.get(ws.viewId);
+  return host && host.isConnected ? host : null;
+}
+
+// The element carrying a Files view's layout classes: the right sidebar's
+// pane, or the Files tile.
+function filesViewPane(ws) {
+  if (isSidebarFilesView(ws)) return $("#workspace-pane");
+  const host = filesViewHost(ws);
+  return host ? host.closest(".chat-tile") || host : null;
+}
+
+// Whether a Files view shows its Pod now.
+function isFilesViewVisible(ws) {
+  if (!ws) return false;
+  if (isSidebarFilesView(ws)) return isWorkspaceFilesVisibleForPod(ws.podId);
+  const host = filesViewHost(ws);
+  return Boolean(host && host.dataset.viewPodId === ws.podId && !host.closest("[hidden]"));
+}
+
+// The Files view an element (a tree row, a toolbar button, a drop target)
+// belongs to: its tile's, else the right sidebar's view of the selected Pod.
+function filesViewForEl(el) {
+  const host = el && el.closest ? el.closest(".ws-files-host[data-files-view]") : null;
+  if (host && host.dataset.filesView !== SIDEBAR_FILES_VIEW_ID && host.dataset.viewPodId) {
+    return getFilesView(host.dataset.filesView, host.dataset.viewPodId);
+  }
+  const pod = selectedPod();
+  return pod ? getWsState(pod.id) : null;
+}
+
+// The Pod a Files view shows.
+function filesViewPod(ws) {
+  return ws ? state.pods.find((p) => p.id === ws.podId) || null : null;
+}
+
+// Rendering Files views. The `renderWorkspace*IfVisible(podId)` functions
+// render every Files view showing the Pod (the right sidebar's and the tiles');
+// the `renderFilesView*IfVisible(ws)` ones render one view (for the right
+// sidebar's view they go through the Pod-wide ones, which re-render the Pod's
+// tiles too: their state is their own, so they render the same again).
+function renderFilesViewPaneIfVisible(ws) {
+  if (isSidebarFilesView(ws)) return renderWorkspacePaneIfVisible(ws.podId);
+  renderFilesTileViewIfVisible(ws, (pod) => renderWorkspacePane(pod, ws));
+}
+
+function renderFilesViewTreeIfVisible(ws) {
+  if (isSidebarFilesView(ws)) return renderWorkspaceTreeIfVisible(ws.podId);
+  renderFilesTileViewIfVisible(ws, (pod) => renderWorkspaceTree(pod, ws));
+}
+
+function renderFilesViewViewerIfVisible(ws, opts = {}) {
+  if (isSidebarFilesView(ws)) return renderWorkspaceViewerIfVisible(ws.podId, opts);
+  renderFilesTileViewIfVisible(ws, (pod) => renderWorkspaceViewer(pod, ws, opts));
+}
+
+// After a tree mutation, refresh the rail only — unless the mutation surfaced a
+// locked/root error that must also propagate to the open File Viewer.
+function renderFilesViewAfterMutation(ws) {
+  if (ws.dirPath) {
+    renderFilesViewPaneIfVisible(ws);
+    return;
+  }
+  if (ws.locked || ws.rootError) renderFilesViewPaneIfVisible(ws);
+  else renderFilesViewTreeIfVisible(ws);
+}
+
+function renderFilesTileViewIfVisible(ws, render) {
+  if (!isFilesViewVisible(ws)) return;
+  const pod = filesViewPod(ws);
+  if (pod) render(pod);
+}
+
+// The Files tiles showing `podId` now.
+function visibleFilesTileViewsOfPod(podId) {
+  return filesViewsOfPod(podId).filter((ws) => !isSidebarFilesView(ws) && isFilesViewVisible(ws));
+}
+
+// Records that a Files view's DOM matches its state (no re-render needed).
+function markFilesViewRendered(ws) {
+  const host = filesViewHost(ws);
+  const pod = filesViewPod(ws);
+  if (host && pod) host.dataset.signature = wsSignature(pod, ws);
+}
+
+// Every Files view showing `podId` (the right sidebar's first).
+function visibleFilesViewsOfPodForRender(podId) {
+  const out = [];
+  if (isWorkspaceFilesVisibleForPod(podId)) out.push(getWsState(podId));
+  for (const ws of visibleFilesTileViewsOfPod(podId)) out.push(ws);
   return out;
 }
 
@@ -22235,6 +22346,8 @@ function computeWsToolHorizontalShare(node, tool) {
 function estimateFilesHostWidth(filesHost, pane, breakpoint) {
   const directW = (filesHost && filesHost.clientWidth) || 0;
   if (directW > 0) return directW;
+  // A Files tile is as wide as it is; the estimates below are the sidebar's.
+  if (filesHost && filesHost.id !== "ws-files-host") return directW;
   if (breakpoint === "phone") return 0;
   if (breakpoint === "narrow") return workspaceShellWidth();
   const effTree = effectiveWsTileTree();
@@ -22290,6 +22403,7 @@ function isWorkspaceFilesCompact(pane, breakpoint) {
   return computeEffectiveFilesLayout(filesHost, breakpoint) === "toggle";
 }
 
+// The right sidebar's Files layout classes (its pane and host).
 function syncFilesLayoutClasses(pane) {
   pane = pane || $("#workspace-pane");
   if (!pane) return;
@@ -22301,7 +22415,31 @@ function syncFilesLayoutClasses(pane) {
     applyWorkspaceTreeSplit(filesHost);
     return;
   }
-  const ws = getWsState(pod.id);
+  syncFilesViewLayout(getWsState(pod.id), filesHost, pane, breakpoint);
+}
+
+// A Files view's layout classes, wherever it is shown.
+function syncFilesViewLayoutFor(ws) {
+  if (isSidebarFilesView(ws)) {
+    syncFilesLayoutClasses(filesViewPane(ws));
+    return;
+  }
+  const host = filesViewHost(ws);
+  const pane = filesViewPane(ws);
+  if (!host || !pane) return;
+  const breakpoint = workspaceBreakpoint();
+  pane.dataset.breakpoint = breakpoint;
+  syncFilesViewLayout(ws, host, pane, breakpoint);
+}
+
+// The Files views shown in tiles now (the right sidebar's is not one).
+function visibleFilesTileViews() {
+  const out = [];
+  for (const ws of state.filesViews.values()) if (!isSidebarFilesView(ws) && isFilesViewVisible(ws)) out.push(ws);
+  return out;
+}
+
+function syncFilesViewLayout(ws, filesHost, pane, breakpoint) {
   const layout = computeFilesLayoutState(ws, filesHost, breakpoint);
   const compact = layout.effectiveLayout === "toggle";
 
@@ -22389,6 +22527,16 @@ function setFilesTreeMode(mode) {
   } else if (host && pod && ws) {
     host.dataset.signature = wsSignature(pod, ws);
   }
+  // Files tiles follow the same layout setting.
+  for (const tws of visibleFilesTileViews()) {
+    const tileExitsCompactTree =
+      tws.showTreeInCompactViewer &&
+      ((next === "toggle" && hasWorkspaceViewerOpen(tws)) || computeEffectiveFilesLayout(filesViewHost(tws)) === "docked");
+    if (tileExitsCompactTree) tws.showTreeInCompactViewer = false;
+    syncFilesViewLayoutFor(tws);
+    if (tileExitsCompactTree) renderFilesViewTreeIfVisible(tws);
+    else markFilesViewRendered(tws);
+  }
   if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
 }
 
@@ -22400,6 +22548,10 @@ function setFilesTreeCollapsed(collapsed) {
   const pod = selectedPod();
   const host = workspaceFilesHost();
   if (host && pod) host.dataset.signature = wsSignature(pod, getWsState(pod.id));
+  for (const tws of visibleFilesTileViews()) {
+    syncFilesViewLayoutFor(tws);
+    markFilesViewRendered(tws);
+  }
 }
 
 function toggleFilesTreeCollapsed() {
@@ -22419,8 +22571,9 @@ function renderFilesTreeModeControl() {
 // Apply (or clear) a custom pixel width for .ws-tree-rail/.ws-tree-col inside #ws-files-host
 // when the tree column and file/directory viewer sit side-by-side in docked layout.
 function applyWorkspaceTreeSplit(host) {
-  const pane = $("#workspace-pane");
   host = host || workspaceFilesHost();
+  // A Files tile measures itself; the sidebar's host falls back to its pane.
+  const pane = host && host.id !== "ws-files-host" ? host : $("#workspace-pane");
   if (!pane || !host) return;
   const rail = host.querySelector(".ws-tree-rail");
   if (!rail) return;
@@ -22455,8 +22608,9 @@ function renderWsTopSwitcher(_pod) {
     </div>`;
 }
 
-function applyWorkspacePaneClasses(pane, _pod, _ws) {
-  syncFilesLayoutClasses(pane);
+function applyWorkspacePaneClasses(pane, _pod, ws) {
+  if (isSidebarFilesView(ws)) syncFilesLayoutClasses(pane);
+  else syncFilesViewLayoutFor(ws);
 }
 
 function renderPaneSwitcher() {
@@ -23180,7 +23334,7 @@ function scrollViewerToActiveTarget(pane, ws, opts = {}) {
 
 function isViewerHiddenBehindCompactTree(pane, ws) {
   if (!ws || !ws.showTreeInCompactViewer) return false;
-  const host = workspaceFilesHost();
+  const host = filesViewHost(ws);
   if (host && host.dataset.effectiveLayout) {
     return host.dataset.effectiveLayout === "toggle";
   }
@@ -23194,7 +23348,7 @@ function hasPendingViewerTargetScroll(pane, ws) {
       ws._needsTargetScroll &&
       ws.file &&
       (ws.anchor || ws.startLine > 0) &&
-      !isViewerHiddenBehindCompactTree(pane || $("#workspace-pane"), ws)
+      !isViewerHiddenBehindCompactTree(pane || filesViewPane(ws), ws)
   );
 }
 
@@ -23202,7 +23356,7 @@ function flushPendingViewerTargetScroll(hostOrPane, ws) {
   if (!hostOrPane || !ws || !ws.file || !ws._needsTargetScroll || !(ws.anchor || ws.startLine > 0)) {
     return;
   }
-  const wsPane = $("#workspace-pane");
+  const wsPane = filesViewPane(ws);
   if (isViewerHiddenBehindCompactTree(wsPane, ws)) return;
   ws._needsTargetScroll = false;
   requestAnimationFrame(() => {
@@ -23332,10 +23486,10 @@ function restoreWorkspaceFocusWithin(container, snap) {
 }
 
 function renderWorkspacePane(pod, ws) {
-  const pane = $("#workspace-pane");
+  const pane = filesViewPane(ws);
   if (!pane) return;
-  ensureWorkspacePaneDOM(pane);
-  const host = pane.querySelector("#ws-files-host");
+  if (isSidebarFilesView(ws)) ensureWorkspacePaneDOM(pane);
+  const host = filesViewHost(ws);
   if (!host) return;
   const lockedNow = Boolean(ws.locked || isPodLocked(pod));
   const hasViewer = hasWorkspaceViewerOpen(ws);
@@ -23365,7 +23519,7 @@ function renderWorkspacePane(pod, ws) {
     ${hasViewer ? `<div class="ws-tree-resizer" id="ws-tree-resizer" role="separator" aria-orientation="vertical" aria-label="Resize file browser tree" title="Drag to resize file tree (double-click to reset)"></div><div class="ws-viewer-col">${renderViewerContent(pod, ws)}</div>` : ""}`;
   restoreWorkspaceVideo(host, liveVideo);
 
-  syncFilesLayoutClasses(pane);
+  syncFilesViewLayoutFor(ws);
 
   const treeScroll = host.querySelector(".ws-tree-scroll");
   if (treeScroll) {
@@ -23395,7 +23549,7 @@ function renderWorkspacePane(pod, ws) {
 // Update only the tree rail (header + rows), preserving its scrollTop and
 // leaving an open File Viewer untouched (no markdown re-parse).
 function renderWorkspaceTree(pod, ws) {
-  const host = workspaceFilesHost();
+  const host = filesViewHost(ws);
   if (!host) return;
   const rail = host.querySelector(".ws-tree-rail");
   const header = rail && rail.querySelector(".ws-tree-header");
@@ -23407,7 +23561,7 @@ function renderWorkspaceTree(pod, ws) {
   }
   const focusSnap = captureWorkspaceFocusWithin(rail);
   host.dataset.signature = wsSignature(pod, ws);
-  const pane = $("#workspace-pane");
+  const pane = filesViewPane(ws);
   if (pane) applyWorkspacePaneClasses(pane, pod, ws);
   header.innerHTML = renderWorkspaceTreeHeader(pod, ws);
   const prevTop = scroll.scrollTop;
@@ -23415,21 +23569,23 @@ function renderWorkspaceTree(pod, ws) {
   scroll.innerHTML = renderWorkspaceTreeRows(ws, pod);
   scroll.scrollTop = prevTop;
   scroll.scrollLeft = prevLeft;
-  syncWorkspaceUploadStatus(pod.id);
+  syncFilesViewUploadStatus(ws);
   restoreWorkspaceFocusWithin(rail, focusSnap);
   revealWorkspacePath(host, ws);
 }
 
 // Update only the File Viewer column (preserving the tree rail and viewer scroll untouched).
 function renderWorkspaceViewer(pod, ws, opts = {}) {
-  const host = workspaceFilesHost();
+  const host = filesViewHost(ws);
   if (!host) return;
   const col = host.querySelector(".ws-viewer-col");
   if (!col || host.dataset.podId !== pod.id) {
     renderWorkspacePane(pod, ws);
-    const pane = $("#workspace-pane");
-    if (pane) applyWorkspaceSplit(pane);
-    if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
+    if (isSidebarFilesView(ws)) {
+      const pane = $("#workspace-pane");
+      if (pane) applyWorkspaceSplit(pane);
+      if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
+    }
     return;
   }
   const focusSnap = captureWorkspaceFocusWithin(col);
@@ -23438,7 +23594,7 @@ function renderWorkspaceViewer(pod, ws, opts = {}) {
   const prevLeft = oldScroll ? oldScroll.scrollLeft : 0;
 
   host.dataset.signature = wsSignature(pod, ws);
-  const pane = $("#workspace-pane");
+  const pane = filesViewPane(ws);
   if (pane) applyWorkspacePaneClasses(pane, pod, ws);
   const keepScroll = opts.preserveScroll !== false && !hasPendingViewerTargetScroll(pane, ws);
   const liveVideo = captureWorkspaceVideo(col);
@@ -23497,6 +23653,7 @@ function pauseHiddenWorkspaceVideos() {
 }
 
 function renderWorkspacePaneIfVisible(podId) {
+  for (const ws of visibleFilesTileViewsOfPod(podId)) renderFilesTileViewIfVisible(ws, (pod) => renderWorkspacePane(pod, ws));
   if (!isWorkspaceFilesVisibleForPod(podId)) return;
   const pod = state.pods.find((p) => p.id === podId);
   const pane = $("#workspace-pane");
@@ -23507,6 +23664,7 @@ function renderWorkspacePaneIfVisible(podId) {
 }
 
 function renderWorkspaceTreeIfVisible(podId) {
+  for (const ws of visibleFilesTileViewsOfPod(podId)) renderFilesTileViewIfVisible(ws, (pod) => renderWorkspaceTree(pod, ws));
   if (!isWorkspaceFilesVisibleForPod(podId)) return;
   const pod = state.pods.find((p) => p.id === podId);
   if (!pod) return;
@@ -23514,6 +23672,7 @@ function renderWorkspaceTreeIfVisible(podId) {
 }
 
 function renderWorkspaceViewerIfVisible(podId, opts = {}) {
+  for (const ws of visibleFilesTileViewsOfPod(podId)) renderFilesTileViewIfVisible(ws, (pod) => renderWorkspaceViewer(pod, ws, opts));
   if (!isWorkspaceFilesVisibleForPod(podId)) return;
   const pod = state.pods.find((p) => p.id === podId);
   if (!pod) return;
@@ -23523,6 +23682,7 @@ function renderWorkspaceViewerIfVisible(podId, opts = {}) {
 // After a tree mutation, refresh the rail only — unless the mutation surfaced a
 // locked/root error that must also propagate to the open File Viewer.
 function renderWorkspaceAfterMutation(podId) {
+  for (const ws of visibleFilesTileViewsOfPod(podId)) renderFilesViewAfterMutation(ws);
   const ws = getWsState(podId);
   if (ws.dirPath) {
     renderWorkspacePaneIfVisible(podId);
@@ -23680,6 +23840,9 @@ function pathDepth(p) {
   return String(p || "").split("/").filter(Boolean).length;
 }
 
+// Opens a file or folder in a Files view: `opts.view` (a tile's), else the
+// right sidebar's view, which follows the selected Pod (`opts.switchPod` selects
+// a bot of `podId` first).
 function openWorkspaceTarget(podId, targetPath, opts = {}) {
   if (!podId) return;
   const pod = state.pods.find((x) => x.id === podId);
@@ -23702,12 +23865,13 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
     cur = parentDir(cur);
   }
 
-  const ws = getWsState(podId);
+  const inTile = Boolean(opts.view && !isSidebarFilesView(opts.view));
+  const ws = inTile ? opts.view : getWsState(podId);
   const hadAllDirsCached = dirs.every((d) => ws.dirEntries.has(d));
   let startedFreshHydrateInSelectBot = false;
 
   const selPod = selectedPod();
-  if (!selPod || selPod.id !== podId) {
+  if (!inTile && (!selPod || selPod.id !== podId)) {
     if (!opts.switchPod) return;
     let targetBotId = "";
     if (typeof collectTileLeaves === "function" && state.tileRoot) {
@@ -23754,9 +23918,11 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
     persistOpenDirsForPod(podId, ws.openDirs);
   }
 
-  const narrow = isNarrowWorkspace();
+  const narrow = !inTile && isNarrowWorkspace();
   const wasInFiles = narrow && state.mobileActivePane === "files";
-  if (narrow) {
+  if (inTile) {
+    // A Files tile is already open where it is.
+  } else if (narrow) {
     if (opts.reveal) {
       setMobileActivePane("files", { skipLayout: true });
     }
@@ -23781,8 +23947,10 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
 
   ws._revealPath = p;
   ws.showTreeInCompactViewer = false;
-  applyWorkspaceLayout();
-  syncResponsiveChatTiling();
+  if (!inTile) {
+    applyWorkspaceLayout();
+    syncResponsiveChatTiling();
+  }
 
   if (needsRootRefresh) {
     if (!startedFreshHydrateInSelectBot) {
@@ -23813,7 +23981,7 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
     if (!ws.dirEntries.has(p) && !ws.loadingDirs.has(p) && !ws.hydratingTree) {
       void ensureWorkspaceDir(podId, p);
     }
-    renderWorkspacePaneIfVisible(podId);
+    renderFilesViewPaneIfVisible(ws);
   } else {
     if (p !== prevFile) {
       ws._openedFileFromTree = prevWasTree;
@@ -23826,7 +23994,7 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
         pushMobileBackLayer("ws");
       }
     }
-    loadWorkspaceFile(podId, p, {
+    loadWorkspaceFile(ws, p, {
       startLine: opts.startLine || 0,
       endLine: opts.endLine || opts.startLine || 0,
       anchor: opts.anchor || "",
@@ -23839,14 +24007,17 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
 function openWorkspaceDirectory(podId, dirPath, opts = {}) {
   if (!podId) return;
   const normalized = normalizeWorkspaceDirPath(dirPath || "/workspace");
-  const narrow = isNarrowWorkspace();
+  const inTile = Boolean(opts.view && !isSidebarFilesView(opts.view));
+  const narrow = !inTile && isNarrowWorkspace();
   const wasInFiles = narrow && state.mobileActivePane === "files";
-  if (narrow) {
+  if (inTile) {
+    // A Files tile is already open where it is.
+  } else if (narrow) {
     setMobileActivePane("files", { skipLayout: true });
   } else {
     ensureWorkspaceFilesOpen();
   }
-  const ws = getWsState(podId);
+  const ws = inTile ? opts.view : getWsState(podId);
   const prevDir = ws.dirPath;
   const prevFile = ws.filePath;
   const prevWasTree = !prevFile && !prevDir;
@@ -23882,9 +24053,11 @@ function openWorkspaceDirectory(podId, dirPath, opts = {}) {
   for (const d of dirs) ws.openDirs.add(d);
   persistOpenDirsForPod(podId, ws.openDirs);
   if (!ws.dirEntries.has(normalized)) void ensureWorkspaceDir(podId, normalized);
-  applyWorkspaceLayout();
-  syncResponsiveChatTiling();
-  renderWorkspacePaneIfVisible(podId);
+  if (!inTile) {
+    applyWorkspaceLayout();
+    syncResponsiveChatTiling();
+  }
+  renderFilesViewPaneIfVisible(ws);
   if (selectedBot()) updateThreadHead(selectedBot());
 }
 
@@ -23948,7 +24121,7 @@ function nextWorkspaceDirSeq(ws, dirPath) {
 
 async function hydrateWorkspaceTree(podId, opts = {}) {
   const pod = state.pods.find((p) => p.id === podId);
-  const ws = getWsState(podId);
+  const ws = getWsPodCache(podId);
   if (!pod || isPodLocked(pod)) {
     ws.hydratingTree = false;
     ws._pendingForceHydrate = false;
@@ -24040,7 +24213,7 @@ async function hydrateWorkspaceTree(podId, opts = {}) {
     }
   }
 
-  if (!ws.locked && !isPodLocked(curPod) && (ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isWorkspaceFilesVisibleForPod(podId)) {
+  if (!ws.locked && !isPodLocked(curPod) && (ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isAnyFilesViewVisibleForPod(podId)) {
     ws.autoRefreshTimer = setTimeout(() => {
       ws.autoRefreshTimer = 0;
       void flushWorkspaceAutoRefresh(podId);
@@ -24050,7 +24223,7 @@ async function hydrateWorkspaceTree(podId, opts = {}) {
 
 async function ensureWorkspaceDir(podId, dirPath, opts = {}) {
   const pod = state.pods.find((p) => p.id === podId);
-  const ws = getWsState(podId);
+  const ws = getWsPodCache(podId);
   if (!pod || isPodLocked(pod)) return;
   const normalized = normalizeWorkspaceDirPath(dirPath);
   const force = Boolean(opts && opts.force);
@@ -24110,7 +24283,7 @@ async function ensureWorkspaceDir(podId, dirPath, opts = {}) {
 }
 
 async function toggleWorkspaceFolder(podId, dirPath) {
-  const ws = getWsState(podId);
+  const ws = getWsPodCache(podId);
   const normalized = normalizeWorkspaceDirPath(dirPath);
   if (ws.openDirs.has(normalized)) {
     ws.openDirs.delete(normalized);
@@ -24128,21 +24301,21 @@ async function toggleWorkspaceFolder(podId, dirPath) {
 }
 
 function collapseAllWorkspaceFolders(podId) {
-  const ws = getWsState(podId);
+  const ws = getWsPodCache(podId);
   ws.openDirs.clear();
   persistOpenDirsForPod(podId, ws.openDirs);
   renderWorkspaceTreeIfVisible(podId);
 }
 
-function applyViewerRetargetInPlace(podId) {
-  const pod = state.pods.find((p) => p.id === podId);
-  const selPod = selectedPod();
-  const pane = $("#workspace-pane");
-  if (!pod || !selPod || selPod.id !== podId || !pane || pane.hidden || !isWorkspaceFilesVisible()) {
+function applyViewerRetargetInPlace(view) {
+  const ws = asFilesView(view);
+  const podId = ws.podId;
+  const pod = filesViewPod(ws);
+  const pane = filesViewPane(ws);
+  if (!pod || !pane || !isFilesViewVisible(ws)) {
     return false;
   }
-  const host = workspaceFilesHost();
-  const ws = getWsState(podId);
+  const host = filesViewHost(ws);
   if (!host || host.dataset.podId !== podId || !host.querySelector(".ws-viewer-col") || !ws.file) {
     return false;
   }
@@ -24177,9 +24350,10 @@ function applyViewerRetargetInPlace(podId) {
   return true;
 }
 
-async function loadWorkspaceFile(podId, filePath, opts = {}) {
+async function loadWorkspaceFile(view, filePath, opts = {}) {
+  const ws = asFilesView(view);
+  const podId = ws.podId;
   const pod = state.pods.find((x) => x.id === podId);
-  const ws = getWsState(podId);
   const reqId = (ws._loadReqId = (ws._loadReqId || 0) + 1);
   const startLine = opts.startLine || 0;
   const endLine = opts.endLine || startLine || 0;
@@ -24217,7 +24391,7 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
   if (!sameOpenFile) {
     ws.fileLoading = true;
     ws.file = null;
-    renderWorkspacePaneIfVisible(podId);
+    renderFilesViewPaneIfVisible(ws);
   }
 
   try {
@@ -24228,7 +24402,7 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
     ws.file = res;
     ws.fileLoading = false;
     ws._needsTargetScroll = Boolean(anchor || startLine > 0);
-    if (unchanged && ws.mdView === prevMdView && applyViewerRetargetInPlace(podId)) {
+    if (unchanged && ws.mdView === prevMdView && applyViewerRetargetInPlace(ws)) {
       return;
     }
   } catch (e) {
@@ -24239,17 +24413,23 @@ async function loadWorkspaceFile(podId, filePath, opts = {}) {
     if (/directory/i.test(msg) || /400/.test(msg)) {
       // `path` was actually a directory — open it in the tree instead.
       closeWorkspaceFile(ws);
-      openWorkspaceTarget(podId, filePath, { isDir: true });
+      openWorkspaceTarget(podId, filePath, { isDir: true, view: ws });
       return;
     }
     ws.file = null;
     ws.fileError = msg;
     ws.locked = isPodLocked(pod) || /423|locked/i.test(msg);
   }
-  renderWorkspacePaneIfVisible(podId);
+  renderFilesViewPaneIfVisible(ws);
 }
 
 // ---- Debounced event-driven workspace auto-refresh -------------------------
+
+// Whether any Files view (the right sidebar's or a tile's) shows `podId` now.
+function isAnyFilesViewVisibleForPod(podId) {
+  if (isWorkspaceFilesVisibleForPod(podId)) return true;
+  return filesViewsOfPod(podId).some((ws) => !isSidebarFilesView(ws) && isFilesViewVisible(ws));
+}
 
 function isWorkspaceFilesVisibleForPod(podId) {
   const selPod = selectedPod();
@@ -24303,7 +24483,7 @@ function workspacePreviewUnchanged(prevFile, nextFile) {
 function isWorkspacePreviewDirty(ws, host) {
   if (!ws) return false;
   if (ws.editorDirty || ws.dirty || (ws.editor && ws.editor.dirty)) return true;
-  const root = host || workspaceFilesHost();
+  const root = host || filesViewHost(ws);
   if (!root) return false;
   const col = root.querySelector(".ws-viewer-col");
   if (!col) return false;
@@ -24322,7 +24502,7 @@ function isWorkspacePreviewDirty(ws, host) {
 
 function showWorkspaceDirtyDiskNotice(ws, message) {
   toast(message, "warn");
-  const host = workspaceFilesHost();
+  const host = filesViewHost(ws);
   const col = host && host.querySelector(".ws-viewer-col");
   if (!col) return;
   let banner = col.querySelector(".ws-dirty-disk-notice");
@@ -24362,7 +24542,7 @@ function withBustedMediaURL(rawUrl, stamp) {
 // Markdown preview (and open lightbox) when referenced assets mutate on disk.
 function refreshEmbeddedWorkspaceMediaInViewer(pod, ws, wildcard, changedPaths) {
   const stamp = Date.now();
-  const host = isWorkspaceFilesVisibleForPod(pod.id) ? workspaceFilesHost() : null;
+  const host = isFilesViewVisible(ws) ? filesViewHost(ws) : null;
   const col = host && host.querySelector(".ws-viewer-col");
   if (col) {
     for (const media of [...col.querySelectorAll(".ws-md-rendered img, audio, video")]) {
@@ -24411,7 +24591,7 @@ function handlePreviewFileDeletedOnDisk(pod, ws, openPath) {
   ws.fileError = "";
   ws.fileDeleted = true;
   ws._openFileModTime = "";
-  renderWorkspaceViewerIfVisible(pod.id, { preserveScroll: false });
+  renderFilesViewViewerIfVisible(ws, { preserveScroll: false });
 }
 
 async function refreshOpenWorkspacePreview(pod, ws, openPath, wildcard, changedPaths) {
@@ -24461,12 +24641,12 @@ async function refreshOpenWorkspacePreview(pod, ws, openPath, wildcard, changedP
     }
     if ((status === 400 || /directory/i.test(msg)) && !isWorkspacePreviewDirty(ws)) {
       closeWorkspaceFile(ws);
-      openWorkspaceTarget(pod.id, openPath, { isDir: true });
+      openWorkspaceTarget(pod.id, openPath, { isDir: true, view: ws });
       return;
     }
     if (!ws.file && !ws.fileDeleted) {
       ws.fileError = msg;
-      renderWorkspaceViewerIfVisible(pod.id, { preserveScroll: true });
+      renderFilesViewViewerIfVisible(ws, { preserveScroll: true });
     }
     return;
   }
@@ -24513,8 +24693,8 @@ async function refreshOpenWorkspacePreview(pod, ws, openPath, wildcard, changedP
 
   // In-place cache-busted swap for raster image previews avoids tearing down the
   // <img> element (no blank flash while decoding) and preserves pan/scroll.
-  const host = workspaceFilesHost();
-  const imgEl = prevWasRaster && isRasterImage && host && isWorkspaceFilesVisibleForPod(pod.id)
+  const host = filesViewHost(ws);
+  const imgEl = prevWasRaster && isRasterImage && host && isFilesViewVisible(ws)
     ? host.querySelector(".ws-viewer-col .ws-preview-img")
     : null;
   if (imgEl) {
@@ -24530,21 +24710,24 @@ async function refreshOpenWorkspacePreview(pod, ws, openPath, wildcard, changedP
     return;
   }
 
-  renderWorkspaceViewerIfVisible(pod.id, { preserveScroll: true });
+  renderFilesViewViewerIfVisible(ws, { preserveScroll: true });
   refreshEmbeddedWorkspaceMediaInViewer(pod, ws, false, [openPath]);
 }
 
 async function flushWorkspaceAutoRefresh(podId) {
   if (!podId || isDemoMode()) return;
   const pod = state.pods.find((p) => p.id === podId);
-  const ws = state.workspaceByPod.has(podId) ? getWsState(podId) : null;
+  // `ws` is the Pod cache; `views` are the Files views showing the Pod.
+  const ws = state.workspaceByPod.get(podId) || null;
   if (!pod || !ws || isPodLocked(pod) || ws.locked) {
     if (ws) cancelWorkspaceAutoRefresh(ws);
     return;
   }
-  if (!isWorkspaceFilesVisibleForPod(podId)) return;
-  if (ws.autoRefreshing || ws.hydratingTree || activeWsPathDrag || wsTreeDrag || (ws.uploadStatus && ws.uploadStatus.active)) {
-    if ((ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isWorkspaceFilesVisibleForPod(podId)) {
+  if (!isAnyFilesViewVisibleForPod(podId)) return;
+  const views = visibleFilesViewsOfPodForRender(podId);
+  const uploading = views.some((v) => v.uploadStatus && v.uploadStatus.active);
+  if (ws.autoRefreshing || ws.hydratingTree || activeWsPathDrag || wsTreeDrag || uploading) {
+    if ((ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isAnyFilesViewVisibleForPod(podId)) {
       ws.autoRefreshTimer = setTimeout(() => {
         ws.autoRefreshTimer = 0;
         void flushWorkspaceAutoRefresh(podId);
@@ -24562,10 +24745,12 @@ async function flushWorkspaceAutoRefresh(podId) {
 
   try {
     const visibleDirs = new Set(["/workspace", ...ws.openDirs]);
-    if (ws.dirPath) visibleDirs.add(ws.dirPath);
-    if (ws.filePath) {
-      const fpParent = parentDir(ws.filePath);
-      if (ws.dirEntries.has(fpParent)) visibleDirs.add(fpParent);
+    for (const v of views) {
+      if (v.dirPath) visibleDirs.add(v.dirPath);
+      if (v.filePath) {
+        const fpParent = parentDir(v.filePath);
+        if (ws.dirEntries.has(fpParent)) visibleDirs.add(fpParent);
+      }
     }
 
     const dirsToRefresh = [...visibleDirs].filter((d) =>
@@ -24583,7 +24768,10 @@ async function flushWorkspaceAutoRefresh(podId) {
     }
 
     let treeChanged = false;
-    let activeDirGalleryChanged = false;
+    const galleryChanged = new Set(); // views whose open directory gallery changed
+    const markGallery = (dirPath) => {
+      for (const v of views) if (v.dirPath === dirPath) galleryChanged.add(v);
+    };
 
     if (dirsToRefresh.length > 0) {
       const results = await Promise.allSettled(dirsToRefresh.map((d) => fetchWorkspaceDir(podId, d)));
@@ -24605,7 +24793,7 @@ async function flushWorkspaceAutoRefresh(podId) {
             ws.dirEntries.set(dirPath, nextEntries);
             ws.dirErrors.delete(dirPath);
             treeChanged = true;
-            if (ws.dirPath === dirPath) activeDirGalleryChanged = true;
+            markGallery(dirPath);
           }
           if (ws.rootError && dirPath === "/workspace") {
             ws.rootError = "";
@@ -24627,15 +24815,17 @@ async function flushWorkspaceAutoRefresh(podId) {
               pruneOpenDir(ws, dirPath);
               persistOpenDirsForPod(podId, ws.openDirs);
               if (hadDir) treeChanged = true;
-              if (ws.dirPath === dirPath || ws.dirPath.startsWith(dirPath + "/")) {
-                ws.dirPath = "/workspace";
-                activeDirGalleryChanged = true;
+              for (const v of views) {
+                if (v.dirPath === dirPath || v.dirPath.startsWith(dirPath + "/")) {
+                  v.dirPath = "/workspace";
+                  galleryChanged.add(v);
+                }
               }
             }
           } else if (ws.dirErrors.get(dirPath) !== msg) {
             ws.dirErrors.set(dirPath, msg);
             treeChanged = true;
-            if (ws.dirPath === dirPath) activeDirGalleryChanged = true;
+            markGallery(dirPath);
           }
         }
       }
@@ -24645,17 +24835,19 @@ async function flushWorkspaceAutoRefresh(podId) {
     if (treeChanged) {
       renderWorkspaceTreeIfVisible(podId);
     }
-    if (activeDirGalleryChanged && ws.dirPath && !ws.filePath) {
-      renderWorkspaceViewerIfVisible(podId, { preserveScroll: true });
+    for (const v of galleryChanged) {
+      if (v.dirPath && !v.filePath) renderFilesViewViewerIfVisible(v, { preserveScroll: true });
     }
 
-    const openPath = ws.filePath;
-    if (openPath && !ws.fileLoading) {
-      await refreshOpenWorkspacePreview(pod, ws, openPath, wildcard, changedPaths);
+    for (const v of views) {
+      const openPath = v.filePath;
+      if (openPath && !v.fileLoading) {
+        await refreshOpenWorkspacePreview(pod, v, openPath, wildcard, changedPaths);
+      }
     }
   } finally {
     ws.autoRefreshing = false;
-    if ((ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isWorkspaceFilesVisibleForPod(podId)) {
+    if ((ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isAnyFilesViewVisibleForPod(podId)) {
       ws.autoRefreshTimer = setTimeout(() => {
         ws.autoRefreshTimer = 0;
         void flushWorkspaceAutoRefresh(podId);
@@ -24668,7 +24860,7 @@ function scheduleWorkspaceAutoRefresh(podId, paths) {
   if (!podId || isDemoMode()) return;
   const pod = state.pods.find((p) => p.id === podId);
   if (!pod || isPodLocked(pod)) return;
-  const ws = getWsState(podId);
+  const ws = getWsPodCache(podId);
   if (ws.locked) return;
 
   const cleanPaths = [];
@@ -24685,13 +24877,14 @@ function scheduleWorkspaceAutoRefresh(podId, paths) {
     for (const p of cleanPaths) ws.autoRefreshPaths.add(p);
   }
 
-  if (!ws.hydratedTree && !ws.hydratingTree && !ws.filePath && !ws.dirPath) {
+  const viewOpen = filesViewsOfPod(podId).some((v) => v.filePath || v.dirPath);
+  if (!ws.hydratedTree && !ws.hydratingTree && !viewOpen) {
     ws.autoRefreshWildcard = false;
     ws.autoRefreshPaths.clear();
     return;
   }
 
-  if (!isWorkspaceFilesVisibleForPod(podId)) {
+  if (!isAnyFilesViewVisibleForPod(podId)) {
     return;
   }
 
@@ -24850,10 +25043,13 @@ function renderWorkspaceUploadStatus(ws) {
 // Create / update / remove the slim `#ws-upload-status` strip in the live DOM
 // (queried directly so XHR progress updates don't rebuild the whole tree rail).
 function syncWorkspaceUploadStatus(podId) {
-  const ws = getWsState(podId);
-  const host = workspaceFilesHost();
+  syncFilesViewUploadStatus(getWsState(podId));
+}
+
+function syncFilesViewUploadStatus(ws) {
+  const host = filesViewHost(ws);
   const rail = host && host.querySelector(".ws-tree-rail");
-  let el = $("#ws-upload-status");
+  let el = host && host.querySelector(".ws-upload-status");
   const active = Boolean(ws && ws.uploadStatus && ws.uploadStatus.active);
   if (active) {
     if (!el && rail) {
@@ -24936,7 +25132,8 @@ function readDroppedFileEntry(entry, prefix, out) {
 }
 
 async function uploadDroppedItemsToWorkspace(pod, targetDir, opts = {}) {
-  const ws = getWsState(pod.id);
+  // The Files view the items were dropped on (the sidebar's by default).
+  const ws = opts.view || getWsState(pod.id);
   const entries = opts.entries || [];
   const rawFiles = opts.rawFiles || [];
 
@@ -24964,7 +25161,7 @@ async function uploadDroppedItemsToWorkspace(pod, targetDir, opts = {}) {
   if (!queue.length) return;
 
   ws.uploadStatus = { active: true, text: "" };
-  syncWorkspaceUploadStatus(pod.id);
+  syncFilesViewUploadStatus(ws);
 
   let okCount = 0;
   let failCount = 0;
@@ -24979,18 +25176,18 @@ async function uploadDroppedItemsToWorkspace(pod, targetDir, opts = {}) {
     try {
       await uploadWorkspaceFileXHR(pod.id, item.destPath, item.file, (loaded, total, pct) => {
         ws.uploadStatus = { active: true, text: `Copying ${i + 1}/${queue.length} · ${label}${pct >= 0 ? ` (${pct}%)` : ""}…` };
-        syncWorkspaceUploadStatus(pod.id);
+        syncFilesViewUploadStatus(ws);
       });
       okCount++;
     } catch (err) {
       failCount++;
       ws.uploadStatus = { active: true, text: `Copying ${i + 1}/${queue.length} · ${label} failed` };
-      syncWorkspaceUploadStatus(pod.id);
+      syncFilesViewUploadStatus(ws);
     }
   }
 
   ws.uploadStatus = null;
-  syncWorkspaceUploadStatus(pod.id);
+  syncFilesViewUploadStatus(ws);
 
   // Expand the target dir plus any newly uploaded top-level directories.
   const newlyExpanded = [];
@@ -25019,10 +25216,11 @@ async function uploadDroppedItemsToWorkspace(pod, targetDir, opts = {}) {
   for (const d of newlyExpanded) await ensureWorkspaceDir(pod.id, d);
   renderWorkspaceAfterMutation(pod.id);
 
-  // Reload an open preview if it is one of the files we just replaced.
-  if (ws.filePath) {
-    const destSet = new Set(queue.map((q) => q.destPath));
-    if (destSet.has(ws.filePath)) await loadWorkspaceFile(pod.id, ws.filePath);
+  // Reload an open preview (in any Files view of the Pod) if it is one of the
+  // files we just replaced.
+  const destSet = new Set(queue.map((q) => q.destPath));
+  for (const v of filesViewsOfPod(pod.id)) {
+    if (v.filePath && destSet.has(v.filePath)) await loadWorkspaceFile(v, v.filePath);
   }
 
   if (okCount) toast(`Copied ${okCount} file${okCount === 1 ? "" : "s"} to ${targetDir}`, "ok");
@@ -25085,21 +25283,22 @@ function dedupeWorkspaceDescendantPaths(rawPaths) {
   return unique.filter((p) => !unique.some((anc) => anc !== p && p.startsWith(anc + "/")));
 }
 
-function clearWorkspaceTreeSelection(podId) {
-  if (!podId) return;
-  const ws = getWsState(podId);
+function clearWorkspaceTreeSelection(view) {
+  if (!view) return;
+  const ws = asFilesView(view);
   const hadSelection = Boolean(ws.selectedPaths && ws.selectedPaths.size > 0);
   if (ws.selectedPaths) ws.selectedPaths.clear();
   ws.selectionAnchorPath = "";
-  if (hadSelection) renderWorkspaceTreeIfVisible(podId);
+  if (hadSelection) renderFilesViewTreeIfVisible(ws);
 }
 
-function handleWorkspaceTreeRowClick(pod, rawPath, kind, eventOpts = {}) {
+// `view` is the Files view the row is in (the right sidebar's by default).
+function handleWorkspaceTreeRowClick(pod, rawPath, kind, eventOpts = {}, view = null) {
   closeWorkspaceContextMenu();
   if (!pod || isPodLocked(pod)) return;
   if (!isValidSelectableWorkspacePath(rawPath)) return;
   const path = normalizeWorkspaceDirPath(rawPath);
-  const ws = getWsState(pod.id);
+  const ws = view || getWsState(pod.id);
   if (!ws.selectedPaths) ws.selectedPaths = new Set();
 
   const isMod = Boolean(eventOpts && (eventOpts.ctrlKey || eventOpts.metaKey));
@@ -25124,7 +25323,7 @@ function handleWorkspaceTreeRowClick(pod, rawPath, kind, eventOpts = {}) {
       ws.selectedPaths = new Set([path]);
       ws.selectionAnchorPath = path;
     }
-    renderWorkspaceTreeIfVisible(pod.id);
+    renderFilesViewTreeIfVisible(ws);
     return;
   }
 
@@ -25133,7 +25332,7 @@ function handleWorkspaceTreeRowClick(pod, rawPath, kind, eventOpts = {}) {
     if (ws.selectedPaths.has(path)) ws.selectedPaths.delete(path);
     else ws.selectedPaths.add(path);
     ws.selectionAnchorPath = path;
-    renderWorkspaceTreeIfVisible(pod.id);
+    renderFilesViewTreeIfVisible(ws);
     return;
   }
 
@@ -25141,9 +25340,9 @@ function handleWorkspaceTreeRowClick(pod, rawPath, kind, eventOpts = {}) {
   ws.selectionAnchorPath = path;
   if (kind === "dir") {
     void toggleWorkspaceFolder(pod.id, path);
-    openWorkspaceDirectory(pod.id, path);
+    openWorkspaceDirectory(pod.id, path, { view: ws });
   } else {
-    openWorkspaceTarget(pod.id, path, { reveal: false });
+    openWorkspaceTarget(pod.id, path, { reveal: false, view: ws });
   }
 }
 
@@ -25204,8 +25403,8 @@ function handleWorkspaceTreeContextMenu(e) {
   const rawPath = row.dataset ? row.dataset.path : "";
   if (!isValidSelectableWorkspacePath(rawPath)) return false;
   const path = normalizeWorkspaceDirPath(rawPath);
-  const pod = selectedPod();
-  const ws = pod && getWsState(pod.id);
+  const ws = filesViewForEl(row);
+  const pod = filesViewPod(ws);
   if (!canMutatePodWorkspace(pod, ws)) return false;
 
   if (typeof e.preventDefault === "function") e.preventDefault();
@@ -25216,8 +25415,8 @@ function handleWorkspaceTreeContextMenu(e) {
   if (!ws.selectedPaths.has(path)) {
     ws.selectedPaths = new Set([path]);
     ws.selectionAnchorPath = path;
-    renderWorkspaceTreeIfVisible(pod.id);
-    const host = typeof workspaceFilesHost === "function" ? workspaceFilesHost() : null;
+    renderFilesViewTreeIfVisible(ws);
+    const host = filesViewHost(ws);
     const scroll = host && typeof host.querySelector === "function" ? host.querySelector(".ws-tree-scroll") : null;
     const rows = scroll && typeof scroll.querySelectorAll === "function" ? [...scroll.querySelectorAll(".ws-tree-row")] : [];
     const liveRow = rows.find((r) => r && r.dataset && normalizeWorkspaceDirPath(r.dataset.path || "") === path);
@@ -25308,7 +25507,7 @@ function handleWorkspaceTreeContextMenu(e) {
     ) {
       return;
     }
-    const host = typeof workspaceFilesHost === "function" ? workspaceFilesHost() : null;
+    const host = filesViewHost(ws);
     const liveTreeScroll =
       host && typeof host.querySelector === "function" ? host.querySelector(".ws-tree-scroll") : null;
     if (
@@ -25339,6 +25538,7 @@ function handleWorkspaceTreeContextMenu(e) {
   activeWsContextMenu = {
     el: menuEl,
     podId: pod.id,
+    view: ws,
     paths: selPaths,
     cleanup: () => {
       if (typeof document.removeEventListener === "function") {
@@ -25381,13 +25581,23 @@ function isElementInsideWorkspaceTree(el) {
 
 function isEventInWorkspaceTree(e) {
   if (isModalOpen()) return false;
-  if (typeof isWorkspaceFilesVisible === "function" && !isWorkspaceFilesVisible()) return false;
   const active = typeof document !== "undefined" ? document.activeElement : null;
   const target = e && e.target;
+  // The right sidebar's Files must be showing, unless the event is in a Files tile.
+  const inTile = [target, active].some((el) => !isSidebarFilesView(filesViewForEl(el)));
+  if (!inTile && typeof isWorkspaceFilesVisible === "function" && !isWorkspaceFilesVisible()) return false;
   if (isDisallowedTreeShortcutFocusEl(active) || isDisallowedTreeShortcutFocusEl(target)) {
     return false;
   }
   return isElementInsideWorkspaceTree(target) || isElementInsideWorkspaceTree(active);
+}
+
+// The Files view a key event in a file tree belongs to.
+function workspaceTreeEventView(e) {
+  const target = e && e.target;
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  const el = isElementInsideWorkspaceTree(target) ? target : active;
+  return filesViewForEl(el);
 }
 
 function handleWorkspaceTreeKeydown(e) {
@@ -25400,12 +25610,12 @@ function handleWorkspaceTreeKeydown(e) {
       return true;
     }
     if (isEventInWorkspaceTree(e)) {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
+      const ws = workspaceTreeEventView(e);
+      const pod = filesViewPod(ws);
       if (pod && ws && ws.selectedPaths && ws.selectedPaths.size > 0) {
         if (typeof e.preventDefault === "function") e.preventDefault();
         if (typeof e.stopPropagation === "function") e.stopPropagation();
-        clearWorkspaceTreeSelection(pod.id);
+        clearWorkspaceTreeSelection(ws);
         return true;
       }
     }
@@ -25414,8 +25624,8 @@ function handleWorkspaceTreeKeydown(e) {
 
   if (e.key === "Delete" && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (!isEventInWorkspaceTree(e)) return false;
-    const pod = selectedPod();
-    const ws = pod && getWsState(pod.id);
+    const ws = workspaceTreeEventView(e);
+    const pod = filesViewPod(ws);
     if (!canMutatePodWorkspace(pod, ws)) return false;
 
     let targets = [];
@@ -25440,7 +25650,7 @@ function handleWorkspaceTreeKeydown(e) {
     if (typeof e.preventDefault === "function") e.preventDefault();
     if (typeof e.stopPropagation === "function") e.stopPropagation();
     closeWorkspaceContextMenu();
-    openWorkspaceDeleteModal(pod, targets);
+    openWorkspaceDeleteModal(pod, targets, ws);
     return true;
   }
   return false;
@@ -25486,9 +25696,9 @@ function showWorkspaceModalError(msg) {
   errEl.hidden = !text;
 }
 
-function openWorkspaceDeleteModal(pod, rawPaths) {
+function openWorkspaceDeleteModal(pod, rawPaths, view = null) {
   if (!pod) return;
-  const ws = getWsState(pod.id);
+  const ws = view || getWsState(pod.id);
   if (!canMutatePodWorkspace(pod, ws)) return;
   const unique = [];
   const seen = new Set();
@@ -25516,7 +25726,7 @@ function openWorkspaceDeleteModal(pod, rawPaths) {
     <button type="button" class="btn danger" id="ws-delete-confirm-btn" data-action="ws-confirm-delete">${esc(btnLabel)}</button>`;
 
   openModal(title, body, { footerHTML });
-  pendingWsModalOp = { kind: "delete", podId: pod.id, paths: unique, inFlight: false };
+  pendingWsModalOp = { kind: "delete", podId: pod.id, view: ws, paths: unique, inFlight: false };
 }
 
 async function confirmWorkspaceDelete() {
@@ -25544,9 +25754,9 @@ async function confirmWorkspaceDelete() {
   }
 }
 
-function openWorkspaceRenameModal(pod, rawSrcPath) {
+function openWorkspaceRenameModal(pod, rawSrcPath, view = null) {
   if (!pod || !isValidSelectableWorkspacePath(rawSrcPath)) return;
-  const ws = getWsState(pod.id);
+  const ws = view || getWsState(pod.id);
   if (!canMutatePodWorkspace(pod, ws)) return;
   const cleanSrc = normalizeWorkspaceDirPath(rawSrcPath);
   const currentName = cleanSrc.split("/").pop() || "";
@@ -25582,7 +25792,7 @@ function openWorkspaceRenameModal(pod, rawSrcPath) {
       }
     },
   });
-  pendingWsModalOp = { kind: "rename", podId: pod.id, path: cleanSrc, inFlight: false };
+  pendingWsModalOp = { kind: "rename", podId: pod.id, view: ws, path: cleanSrc, inFlight: false };
 }
 
 async function submitWorkspaceRename(form) {
@@ -25626,7 +25836,7 @@ async function submitWorkspaceRename(form) {
     const toPath = (res && (res.to || res.path)) || `${parentDir(op.path)}/${newName}`;
     pendingWsModalOp = null;
     closeModal();
-    await reconcileWorkspaceAfterRelocate(op.podId, [{ from: op.path, to: toPath }], null);
+    await reconcileWorkspaceAfterRelocate(op.podId, [{ from: op.path, to: toPath }], null, op.view);
     toast(`Renamed to ${toPath.split("/").pop()}`, "ok");
   } catch (err) {
     op.inFlight = false;
@@ -25635,9 +25845,9 @@ async function submitWorkspaceRename(form) {
   }
 }
 
-function openWorkspaceMoveModal(pod, rawPaths, rawDestDir) {
+function openWorkspaceMoveModal(pod, rawPaths, rawDestDir, view = null) {
   if (!pod) return;
-  const ws = getWsState(pod.id);
+  const ws = view || getWsState(pod.id);
   if (!canMutatePodWorkspace(pod, ws)) return;
   const paths = dedupeWorkspaceDescendantPaths(rawPaths);
   const destDir = cleanWorkspaceConfinedPath(rawDestDir, true);
@@ -25657,7 +25867,7 @@ function openWorkspaceMoveModal(pod, rawPaths, rawDestDir) {
     <button type="button" class="btn primary" id="ws-move-confirm-btn" data-action="ws-confirm-move">${esc(btnLabel)}</button>`;
 
   openModal(title, body, { footerHTML });
-  pendingWsModalOp = { kind: "move", podId: pod.id, paths, destDir, inFlight: false };
+  pendingWsModalOp = { kind: "move", podId: pod.id, view: ws, paths, destDir, inFlight: false };
 }
 
 async function confirmWorkspaceMove() {
@@ -25678,7 +25888,7 @@ async function confirmWorkspaceMove() {
       : op.paths.map((p) => ({ from: p, to: `${op.destDir}/${p.split("/").pop()}` }));
     pendingWsModalOp = null;
     closeModal();
-    await reconcileWorkspaceAfterRelocate(op.podId, moved, op.destDir);
+    await reconcileWorkspaceAfterRelocate(op.podId, moved, op.destDir, op.view);
     if (moved.length === 1) {
       toast(`Moved ${moved[0].to.split("/").pop()} to ${op.destDir}`, "ok");
     } else {
@@ -25703,10 +25913,15 @@ function remapWorkspacePath(targetPath, mappings) {
   return targetPath;
 }
 
+// After a delete: the Pod cache drops the deleted listings, and every Files
+// view of the Pod closes a deleted open file or folder.
 async function reconcileWorkspaceAfterDelete(podId, deletedPaths) {
-  const ws = getWsState(podId);
-  if (ws.selectedPaths) ws.selectedPaths.clear();
-  ws.selectionAnchorPath = "";
+  const ws = getWsPodCache(podId);
+  const views = filesViewsOfPod(podId);
+  for (const v of views) {
+    if (v.selectedPaths) v.selectedPaths.clear();
+    v.selectionAnchorPath = "";
+  }
 
   const cleanDeleted = (deletedPaths || []).filter(Boolean).map(normalizeWorkspaceDirPath);
   const affectedParents = new Set();
@@ -25724,28 +25939,38 @@ async function reconcileWorkspaceAfterDelete(podId, deletedPaths) {
   }
   persistOpenDirsForPod(podId, ws.openDirs);
 
-  if (ws.filePath && cleanDeleted.some((p) => ws.filePath === p || ws.filePath.startsWith(p + "/"))) {
-    closeWorkspaceFile(ws);
-  } else if (ws.dirPath && cleanDeleted.some((p) => ws.dirPath === p || ws.dirPath.startsWith(p + "/"))) {
-    closeWorkspaceFile(ws);
+  for (const v of views) {
+    if (v.filePath && cleanDeleted.some((p) => v.filePath === p || v.filePath.startsWith(p + "/"))) {
+      closeWorkspaceFile(v);
+    } else if (v.dirPath && cleanDeleted.some((p) => v.dirPath === p || v.dirPath.startsWith(p + "/"))) {
+      closeWorkspaceFile(v);
+    }
   }
 
   await hydrateWorkspaceTree(podId, { force: true });
   for (const par of affectedParents) {
-    if (par !== "/workspace" && (ws.openDirs.has(par) || ws.dirPath === par)) {
+    if (par !== "/workspace" && (ws.openDirs.has(par) || views.some((v) => v.dirPath === par))) {
       await ensureWorkspaceDir(podId, par, { force: true });
     }
   }
-  if (ws.dirPath && ws.dirPath !== "/workspace") {
-    await ensureWorkspaceDir(podId, ws.dirPath, { force: true });
+  for (const dir of new Set(views.map((v) => v.dirPath))) {
+    if (dir && dir !== "/workspace") await ensureWorkspaceDir(podId, dir, { force: true });
   }
   renderWorkspacePaneIfVisible(podId);
 }
 
-async function reconcileWorkspaceAfterRelocate(podId, mappings, destDir = null) {
-  const ws = getWsState(podId);
-  if (ws.selectedPaths) ws.selectedPaths.clear();
-  ws.selectionAnchorPath = "";
+// After a rename or move: the Pod cache follows the moved paths, every Files
+// view of the Pod follows its open file or folder, and the view that made the
+// move (`actingView`, the sidebar's by default) reveals the first moved path.
+async function reconcileWorkspaceAfterRelocate(podId, mappings, destDir = null, actingView = null) {
+  const ws = getWsPodCache(podId);
+  const views = filesViewsOfPod(podId);
+  const acting = actingView || getWsState(podId);
+  if (!views.includes(acting)) views.push(acting);
+  for (const v of views) {
+    if (v.selectedPaths) v.selectedPaths.clear();
+    v.selectionAnchorPath = "";
+  }
 
   const cleanMappings = (mappings || []).filter((m) => m && m.from && m.to && m.from !== m.to);
   const affectedDirs = new Set();
@@ -25780,23 +26005,24 @@ async function reconcileWorkspaceAfterRelocate(podId, mappings, destDir = null) 
   if (openDirsChanged) persistOpenDirsForPod(podId, ws.openDirs);
 
   if (cleanMappings.length > 0) {
-    ws._revealPath = cleanMappings[0].to;
+    acting._revealPath = cleanMappings[0].to;
   }
 
-  if (ws.dirPath) {
-    const nextDir = remapWorkspacePath(ws.dirPath, cleanMappings);
-    if (nextDir !== ws.dirPath) {
-      ws.dirPath = nextDir;
-      affectedDirs.add(nextDir);
+  const reloads = new Map(); // view -> remapped open file path
+  for (const v of views) {
+    if (v.dirPath) {
+      const nextDir = remapWorkspacePath(v.dirPath, cleanMappings);
+      if (nextDir !== v.dirPath) {
+        v.dirPath = nextDir;
+        affectedDirs.add(nextDir);
+      }
     }
-  }
-
-  let reloadFilePath = "";
-  if (ws.filePath) {
-    const nextFile = remapWorkspacePath(ws.filePath, cleanMappings);
-    if (nextFile !== ws.filePath) {
-      ws.filePath = nextFile;
-      reloadFilePath = nextFile;
+    if (v.filePath) {
+      const nextFile = remapWorkspacePath(v.filePath, cleanMappings);
+      if (nextFile !== v.filePath) {
+        v.filePath = nextFile;
+        reloads.set(v, nextFile);
+      }
     }
   }
 
@@ -25805,22 +26031,23 @@ async function reconcileWorkspaceAfterRelocate(podId, mappings, destDir = null) 
     await ensureWorkspaceDir(podId, destDir, { force: true });
   }
   for (const d of affectedDirs) {
-    if (d !== "/workspace" && (ws.openDirs.has(d) || ws.dirPath === d)) {
+    if (d !== "/workspace" && (ws.openDirs.has(d) || views.some((v) => v.dirPath === d))) {
       await ensureWorkspaceDir(podId, d, { force: true });
     }
   }
 
-  if (reloadFilePath) {
-    await loadWorkspaceFile(podId, reloadFilePath, {
-      startLine: ws.startLine,
-      endLine: ws.endLine,
-      anchor: ws.anchor,
-      mdView: ws.mdView,
+  for (const [v, reloadFilePath] of reloads) {
+    await loadWorkspaceFile(v, reloadFilePath, {
+      startLine: v.startLine,
+      endLine: v.endLine,
+      anchor: v.anchor,
+      mdView: v.mdView,
       preserveCompactTree: true,
       forceReload: true,
     });
-  } else {
-    renderWorkspacePaneIfVisible(podId);
+  }
+  for (const v of visibleFilesViewsOfPodForRender(podId)) {
+    if (!reloads.has(v)) renderFilesViewPaneIfVisible(v);
   }
 }
 
@@ -25842,9 +26069,9 @@ function isValidWorkspaceTreeMoveDrop(dragPaths, rawDestDir) {
   return true;
 }
 
-function startWorkspaceTreeRowDrag(pod, rawRowPath, e) {
+function startWorkspaceTreeRowDrag(pod, rawRowPath, e, view = null) {
   if (!pod || !isValidSelectableWorkspacePath(rawRowPath)) return null;
-  const ws = getWsState(pod.id);
+  const ws = view || getWsState(pod.id);
   if (!canMutatePodWorkspace(pod, ws)) {
     if (e && typeof e.preventDefault === "function") e.preventDefault();
     return null;
@@ -25870,9 +26097,24 @@ function startWorkspaceTreeRowDrag(pod, rawRowPath, e) {
 }
 
 function clearWorkspaceTreeMoveHighlights(rootEl) {
-  const scope = rootEl || workspaceFilesHost();
-  if (!scope || typeof scope.querySelectorAll !== "function") return;
-  scope.querySelectorAll(".ws-drop-target").forEach((el) => el.classList.remove("ws-drop-target"));
+  // With no root: the right sidebar's Files and every Files tile.
+  const scopes = rootEl ? [rootEl] : [workspaceFilesHost(), ...filesTileHosts.values()];
+  for (const scope of scopes) {
+    if (!scope || typeof scope.querySelectorAll !== "function") continue;
+    scope.querySelectorAll(".ws-drop-target").forEach((el) => el.classList.remove("ws-drop-target"));
+  }
+}
+
+// The Files view a tree-move drag event is over: the host's (a tile's), else
+// the right sidebar's when its Files is showing.
+function filesViewForMoveHost(filesHostArg) {
+  if (filesHostArg && filesHostArg.id !== "ws-files-host") {
+    const ws = filesViewForEl(filesHostArg);
+    return ws && !isSidebarFilesView(ws) ? ws : null;
+  }
+  if (!isWorkspaceFilesVisible()) return null;
+  const pod = selectedPod();
+  return pod ? getWsState(pod.id) : null;
 }
 
 function cleanupWorkspaceTreeDrag() {
@@ -25909,9 +26151,10 @@ function resolveWorkspaceTreeMoveTarget(e, filesHost) {
 }
 
 function handleWorkspaceTreeMoveDragOver(e, filesHostArg = null) {
-  if (!hasWsTreeMoveDrag(e) || !isWorkspaceFilesVisible()) return false;
-  const pod = selectedPod();
-  const ws = pod && getWsState(pod.id);
+  if (!hasWsTreeMoveDrag(e)) return false;
+  const ws = filesViewForMoveHost(filesHostArg);
+  if (!ws) return false;
+  const pod = filesViewPod(ws);
   const filesHost = filesHostArg || workspaceFilesHost();
   clearWorkspaceTreeMoveHighlights(filesHost);
   if (!canMutatePodWorkspace(pod, ws)) {
@@ -25938,9 +26181,10 @@ function handleWorkspaceTreeMoveDragOver(e, filesHostArg = null) {
 }
 
 function handleWorkspaceTreeMoveDrop(e, filesHostArg = null) {
-  if (!hasWsTreeMoveDrag(e) || !isWorkspaceFilesVisible()) return false;
-  const pod = selectedPod();
-  const ws = pod && getWsState(pod.id);
+  if (!hasWsTreeMoveDrag(e)) return false;
+  const ws = filesViewForMoveHost(filesHostArg);
+  if (!ws) return false;
+  const pod = filesViewPod(ws);
   const filesHost = filesHostArg || workspaceFilesHost();
   const info = readWsTreeMoveDrag(e);
   clearWorkspaceTreeMoveHighlights(filesHost);
@@ -25954,7 +26198,7 @@ function handleWorkspaceTreeMoveDrop(e, filesHostArg = null) {
   }
   if (typeof e.preventDefault === "function") e.preventDefault();
   if (typeof e.stopPropagation === "function") e.stopPropagation();
-  openWorkspaceMoveModal(pod, info.paths, target.destDir);
+  openWorkspaceMoveModal(pod, info.paths, target.destDir, ws);
   return true;
 }
 
@@ -30400,11 +30644,13 @@ function setupWorkspaceTreeResizer() {
   const pane = $("#workspace-pane");
   if (!pane) return;
   let activeHandle = null;
-  pane.addEventListener("pointerdown", (e) => {
+  let activeHost = null; // the Files host (the sidebar's or a tile's) being resized
+  document.addEventListener("pointerdown", (e) => {
     const handle = e.target && e.target.closest ? e.target.closest(".ws-tree-resizer") : null;
     if (!handle) return;
-    const host = workspaceFilesHost();
+    const host = handle.closest(".ws-files-host");
     if (!host) return;
+    activeHost = host;
     e.preventDefault();
     try {
       handle.setPointerCapture(e.pointerId);
@@ -30417,7 +30663,7 @@ function setupWorkspaceTreeResizer() {
   });
   window.addEventListener("pointermove", (e) => {
     if (!activeHandle) return;
-    const host = workspaceFilesHost();
+    const host = activeHost;
     if (!host) return;
     const rect = host.getBoundingClientRect();
     if (rect.width <= 0) return;
@@ -30433,6 +30679,7 @@ function setupWorkspaceTreeResizer() {
     if (!activeHandle) return;
     activeHandle.classList.remove("is-dragging");
     activeHandle = null;
+    activeHost = null;
     document.body.classList.remove("ws-resizing");
     if (state.filesTreeWidth !== null) {
       storageSet(FILES_TREE_WIDTH_KEY, String(state.filesTreeWidth));
@@ -30441,14 +30688,14 @@ function setupWorkspaceTreeResizer() {
   };
   window.addEventListener("pointerup", endTreeDrag);
   window.addEventListener("pointercancel", endTreeDrag);
-  pane.addEventListener("dblclick", (e) => {
+  document.addEventListener("dblclick", (e) => {
     const handle = e.target && e.target.closest ? e.target.closest(".ws-tree-resizer") : null;
     if (!handle) return;
     state.filesTreeWidth = null;
     state.workspaceTreePx = null;
     storageRemove(FILES_TREE_WIDTH_KEY);
     storageRemove("ratchet.workspaceTreePx");
-    applyWorkspaceTreeSplit();
+    applyWorkspaceTreeSplit(handle.closest(".ws-files-host") || undefined);
     toast("File tree reset to default width", "ok");
   });
 }
@@ -31387,13 +31634,13 @@ document.addEventListener("click", (e) => {
       if (heading) scrollAndFlashHeading(heading);
       const inViewer = Boolean(anchor.closest(".ws-md-rendered"));
       if (inViewer) {
-        const pod = selectedPod();
-        const ws = pod && getWsState(pod.id);
-        const pane = $("#workspace-pane");
+        const ws = filesViewForEl(anchor);
+        const pod = filesViewPod(ws);
+        const pane = filesViewPane(ws);
         if (pod && ws && ws.filePath) {
           ws.anchor = slug;
           if (pane) updateFileToolbarBadge(pane, ws);
-          const host = workspaceFilesHost();
+          const host = filesViewHost(ws);
           if (host) host.dataset.signature = wsSignature(pod, ws);
         }
         copyPermalinkBestEffort(ws && ws.filePath && slug ? `${ws.filePath}#${slug}` : slug ? `#${slug}` : "");
@@ -31418,24 +31665,24 @@ document.addEventListener("click", (e) => {
       if (targetHeading) {
         scrollAndFlashHeading(targetHeading);
         if (anchor.closest(".ws-md-rendered")) {
-          const pod = selectedPod();
-          const ws = pod && getWsState(pod.id);
-          const pane = $("#workspace-pane");
+          const ws = filesViewForEl(anchor);
+          const pod = filesViewPod(ws);
+          const pane = filesViewPane(ws);
           if (pod && ws && ws.filePath) {
             ws.anchor = targetHeading.dataset.mdSlug || normalizeAnchorInput(rawHref);
             if (pane) updateFileToolbarBadge(pane, ws);
-            const host = workspaceFilesHost();
+            const host = filesViewHost(ws);
             if (host) host.dataset.signature = wsSignature(pod, ws);
           }
         }
       } else if (anchor.closest(".ws-md-rendered")) {
         const lm = rawHref.match(/^#L(\d+)(?:-L?(\d+))?$/i);
-        const pod = selectedPod();
-        const ws = pod && getWsState(pod.id);
+        const ws = filesViewForEl(anchor);
+        const pod = filesViewPod(ws);
         if (lm && pod && ws && ws.filePath) {
           const sl = parseInt(lm[1], 10) || 0;
           const el2 = lm[2] ? parseInt(lm[2], 10) || sl : sl;
-          openWorkspaceTarget(pod.id, ws.filePath, { startLine: sl, endLine: el2, reveal: true });
+          openWorkspaceTarget(pod.id, ws.filePath, { startLine: sl, endLine: el2, reveal: true, view: ws });
         }
       }
       return;
@@ -31443,6 +31690,18 @@ document.addEventListener("click", (e) => {
     const parsed = parseWorkspaceHref(rawHref);
     if (parsed) {
       e.preventDefault();
+      // A link inside a Files tile opens in that tile.
+      const linkView = filesViewForEl(anchor);
+      if (linkView && !isSidebarFilesView(linkView)) {
+        openWorkspaceTarget(linkView.podId, parsed.path, {
+          startLine: parsed.startLine,
+          endLine: parsed.endLine,
+          anchor: parsed.anchor || "",
+          reveal: true,
+          view: linkView,
+        });
+        return;
+      }
       const tileEl = anchor.closest(".chat-tile");
       if (tileEl && tileEl.dataset.tileId) focusTile(tileEl.dataset.tileId);
       const pod = (tileEl && podForTileEl(tileEl)) || selectedPod();
@@ -31614,27 +31873,30 @@ document.addEventListener("click", (e) => {
       break;
     }
     case "ws-open-dir": {
-      const pod = selectedPod();
-      if (pod) openWorkspaceTarget(pod.id, el.dataset.path || "/workspace", { isDir: true });
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
+      if (pod) openWorkspaceTarget(pod.id, el.dataset.path || "/workspace", { isDir: true, view: ws });
       break;
     }
     case "ws-toggle-dir": {
-      const pod = selectedPod();
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (pod) {
-        handleWorkspaceTreeRowClick(pod, el.dataset.path || "", "dir", e);
+        handleWorkspaceTreeRowClick(pod, el.dataset.path || "", "dir", e, ws);
       }
       break;
     }
     case "ws-clear-selection": {
-      const pod = selectedPod();
-      if (pod) clearWorkspaceTreeSelection(pod.id);
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
+      if (pod) clearWorkspaceTreeSelection(ws);
       break;
     }
     case "ws-delete-selected": {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (pod && ws && canMutatePodWorkspace(pod, ws) && ws.selectedPaths && ws.selectedPaths.size > 0) {
-        openWorkspaceDeleteModal(pod, [...ws.selectedPaths]);
+        openWorkspaceDeleteModal(pod, [...ws.selectedPaths], ws);
       }
       break;
     }
@@ -31643,7 +31905,7 @@ document.addEventListener("click", (e) => {
       closeWorkspaceContextMenu();
       if (ctx && ctx.paths && ctx.paths.length === 1) {
         const pod = state.pods.find((p) => p.id === ctx.podId) || selectedPod();
-        if (pod) openWorkspaceRenameModal(pod, ctx.paths[0]);
+        if (pod) openWorkspaceRenameModal(pod, ctx.paths[0], ctx.view || null);
       }
       break;
     }
@@ -31652,7 +31914,7 @@ document.addEventListener("click", (e) => {
       closeWorkspaceContextMenu();
       if (ctx && ctx.paths && ctx.paths.length > 0) {
         const pod = state.pods.find((p) => p.id === ctx.podId) || selectedPod();
-        if (pod) openWorkspaceDeleteModal(pod, ctx.paths);
+        if (pod) openWorkspaceDeleteModal(pod, ctx.paths, ctx.view || null);
       }
       break;
     }
@@ -31663,29 +31925,30 @@ document.addEventListener("click", (e) => {
       void confirmWorkspaceMove();
       break;
     case "ws-collapse-all": {
-      const pod = selectedPod();
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (pod) collapseAllWorkspaceFolders(pod.id);
       break;
     }
     case "ws-close-file": {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (ws) {
         closeWorkspaceFile(ws);
         if (isNarrowWorkspace()) popMobileWsLayers(Infinity);
-        renderWorkspacePaneIfVisible(pod.id);
+        renderFilesViewPaneIfVisible(ws);
       }
       break;
     }
     case "ws-toggle-tree": {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
-      const pane = $("#workspace-pane");
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
+      const pane = filesViewPane(ws);
       if (ws) {
-        const effLayout = computeEffectiveFilesLayout();
+        const effLayout = computeEffectiveFilesLayout(filesViewHost(ws));
         if (effLayout === "docked") {
           toggleFilesTreeCollapsed();
-          const host = workspaceFilesHost();
+          const host = filesViewHost(ws);
           if (host) flushPendingViewerTargetScroll(host, ws);
         } else {
           ws.showTreeInCompactViewer = !ws.showTreeInCompactViewer;
@@ -31693,29 +31956,30 @@ document.addEventListener("click", (e) => {
             if (ws.showTreeInCompactViewer) pushMobileBackLayer("ws");
             else popMobileWsLayers(1);
           }
-          if (pane) syncFilesLayoutClasses(pane);
-          renderWorkspaceTreeIfVisible(pod.id);
-          const host = workspaceFilesHost();
+          if (pane) syncFilesViewLayoutFor(ws);
+          renderFilesViewTreeIfVisible(ws);
+          const host = filesViewHost(ws);
           if (host) flushPendingViewerTargetScroll(host, ws);
         }
       }
       break;
     }
     case "ws-open-file": {
-      const pod = selectedPod();
-      if (pod) handleWorkspaceTreeRowClick(pod, el.dataset.path || "", "file", e);
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
+      if (pod) handleWorkspaceTreeRowClick(pod, el.dataset.path || "", "file", e, ws);
       break;
     }
     case "ws-refresh": {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (pod && ws) {
         ws.dirEntries.clear();
         ws.dirErrors.clear();
         ws.hydratedTree = false;
         void hydrateWorkspaceTree(pod.id, { force: true });
         if (ws.filePath) {
-          loadWorkspaceFile(pod.id, ws.filePath, {
+          loadWorkspaceFile(ws, ws.filePath, {
             startLine: ws.startLine,
             endLine: ws.endLine,
             anchor: ws.anchor,
@@ -31729,26 +31993,26 @@ document.addEventListener("click", (e) => {
       break;
     }
     case "ws-set-md-view": {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (ws) {
         ws.mdView = el.dataset.view === "raw" ? "raw" : "rendered";
         if ((ws.mdView === "raw" && ws.startLine > 0) || (ws.mdView === "rendered" && ws.anchor)) {
           ws._needsTargetScroll = true;
         }
-        renderWorkspaceViewerIfVisible(pod.id);
+        renderFilesViewViewerIfVisible(ws);
       }
       break;
     }
     case "ws-copy": {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (ws && ws.file && ws.file.content) copyToClipboard(ws.file.content);
       break;
     }
     case "ws-click-line": {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (!ws) break;
       const n = parseInt(el.dataset.line, 10) || 0;
       if (!n) break;
@@ -31763,7 +32027,7 @@ document.addEventListener("click", (e) => {
         ws.startLine = n;
         ws.endLine = n;
       }
-      const pane = $("#workspace-pane");
+      const pane = filesViewPane(ws);
       if (pane) {
         pane.querySelectorAll(".fv-line").forEach((line) => {
           const ln = parseInt(line.id.slice("fv-line-".length), 10);
@@ -31771,41 +32035,42 @@ document.addEventListener("click", (e) => {
           line.classList.toggle("highlighted", hl);
         });
         updateFileToolbarBadge(pane, ws);
-        const host = workspaceFilesHost();
+        const host = filesViewHost(ws);
         if (host && pod) host.dataset.signature = wsSignature(pod, ws);
       }
       break;
     }
     case "ws-clear-highlight": {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (ws) {
         ws.startLine = 0;
         ws.endLine = 0;
         ws.anchor = "";
         ws._needsTargetScroll = false;
-        const pane = $("#workspace-pane");
+        const pane = filesViewPane(ws);
         if (pane) {
           pane.querySelectorAll(".fv-line").forEach((line) => line.classList.remove("highlighted", "target-flash"));
           pane.querySelectorAll(".md-heading.target-flash").forEach((h) => h.classList.remove("target-flash"));
           updateFileToolbarBadge(pane, ws);
-          const host = workspaceFilesHost();
+          const host = filesViewHost(ws);
           if (host && pod) host.dataset.signature = wsSignature(pod, ws);
         }
       }
       break;
     }
     case "ws-jump-highlight": {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
-      const pane = $("#workspace-pane");
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
+      const pane = filesViewPane(ws);
       if (ws && pane) {
         scrollViewerToActiveTarget(pane, ws, { flash: true });
       }
       break;
     }
     case "ws-open-target": {
-      const pod = selectedPod();
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (pod) {
         const t = splitShowFilePathTarget(
           el.dataset.path || "",
@@ -31819,6 +32084,7 @@ document.addEventListener("click", (e) => {
             endLine: t.endLine,
             anchor: t.anchor,
             reveal: true,
+            view: ws,
           });
         }
       }
@@ -31828,24 +32094,24 @@ document.addEventListener("click", (e) => {
       openImageLightbox(el.dataset.src);
       break;
     case "ws-gallery-order": {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (!ws) break;
       ws.galleryOrder = ws.galleryOrder === "asc" ? "desc" : "asc";
       persistWorkspaceGalleryPrefs(ws);
-      renderWorkspaceViewerIfVisible(pod.id);
+      renderFilesViewViewerIfVisible(ws);
       break;
     }
     case "ws-gallery-zoom-step": {
-      const pod = selectedPod();
-      const ws = pod && getWsState(pod.id);
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (!ws) break;
       const delta = parseInt(el.dataset.delta, 10) || 0;
       ws.galleryZoom = clampWorkspaceGalleryZoom((ws.galleryZoom || 168) + delta);
       persistWorkspaceGalleryPrefs(ws);
-      const scroll = document.querySelector(".ws-dir-gallery-scroll");
+      const scroll = (filesViewHost(ws) || document).querySelector(".ws-dir-gallery-scroll");
       if (scroll) scroll.style.setProperty("--ws-thumb-size", ws.galleryZoom + "px");
-      const slider = document.querySelector(".ws-gallery-zoom-slider");
+      const slider = (filesViewHost(ws) || document).querySelector(".ws-gallery-zoom-slider");
       if (slider) slider.value = String(ws.galleryZoom);
       break;
     }
@@ -32113,7 +32379,8 @@ document.addEventListener("click", (e) => {
       break;
     }
     case "ws-upload-pick": {
-      const pod = selectedPod();
+      const ws = filesViewForEl(el);
+      const pod = filesViewPod(ws);
       if (!pod || isPodLocked(pod)) break;
       const input = document.createElement("input");
       input.type = "file";
@@ -32121,7 +32388,7 @@ document.addEventListener("click", (e) => {
       input.style.display = "none";
       input.addEventListener("change", () => {
         const rawFiles = [...(input.files || [])];
-        if (rawFiles.length) void uploadDroppedItemsToWorkspace(pod, "/workspace", { entries: [], rawFiles });
+        if (rawFiles.length) void uploadDroppedItemsToWorkspace(pod, "/workspace", { entries: [], rawFiles, view: ws });
         input.remove();
       });
       document.body.appendChild(input);
@@ -32816,28 +33083,26 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("change", (e) => {
   const sel = e.target.closest(".ws-gallery-sort-select");
   if (!sel) return;
-  const pod = selectedPod();
-  const ws = pod && getWsState(pod.id);
+  const ws = filesViewForEl(sel);
   if (!ws) return;
   const sortBy = sel.value;
   ws.gallerySort = sortBy;
   if (sortBy === "modified" || sortBy === "size") ws.galleryOrder = "desc";
   else if (sortBy === "name" || sortBy === "type") ws.galleryOrder = "asc";
   persistWorkspaceGalleryPrefs(ws);
-  renderWorkspaceViewerIfVisible(pod.id);
+  renderFilesViewViewerIfVisible(ws);
 });
 
 // Delegated gallery zoom slider (live CSS var update — zero image flicker).
 document.addEventListener("input", (e) => {
   const slider = e.target.closest(".ws-gallery-zoom-slider");
   if (!slider) return;
-  const pod = selectedPod();
-  const ws = pod && getWsState(pod.id);
+  const ws = filesViewForEl(slider);
   if (!ws) return;
   const val = clampWorkspaceGalleryZoom(parseInt(slider.value, 10));
   ws.galleryZoom = val;
   persistWorkspaceGalleryPrefs(ws);
-  const scroll = document.querySelector(".ws-dir-gallery-scroll");
+  const scroll = (filesViewHost(ws) || document).querySelector(".ws-dir-gallery-scroll");
   if (scroll) scroll.style.setProperty("--ws-thumb-size", val + "px");
 });
 

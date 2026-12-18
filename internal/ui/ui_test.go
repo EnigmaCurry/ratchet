@@ -4868,7 +4868,7 @@ func TestScreenshotToastOpenAction(t *testing.T) {
 	pathJS := sliceSection("function parentDir(p)", "function loadPersistedOpenDirsMap()")
 	openTargetJS := sliceSection("function ensureWorkspaceToolOpen(tool, opts = {})", "function openWorkspaceDirectory(podId, dirPath, opts = {})")
 	treeFetchJS := sliceSection("async function fetchWorkspaceDir(podId, dirPath)", "async function toggleWorkspaceFolder(podId, dirPath)")
-	loadFileJS := sliceSection("async function loadWorkspaceFile(podId, filePath, opts = {})", "// ---- Debounced event-driven workspace auto-refresh")
+	loadFileJS := sliceSection("async function loadWorkspaceFile(view, filePath, opts = {})", "// ---- Debounced event-driven workspace auto-refresh")
 	notifyJS := sliceSection("function notifyPodPreviewScreenshotSaved(podId, savedPath, width, height)", "function drawPodPreviewFrameSource(source, frameW, frameH)")
 
 	script := `
@@ -6154,8 +6154,8 @@ func TestWorkspaceFileBrowserMultiSelectContextMenuAndDragMove(t *testing.T) {
 	wsStateSection := sliceSection("function getWsState(podId)", "function resolveWorkspaceRelative(filePath, rel)")
 	treeRenderSection := sliceSection("function renderWorkspaceTreeRows(ws, pod)", "function renderLineNumberedCode(content, ws)")
 	closeFileSection := sliceSection("function closeWorkspaceFile(ws)", "function pathDepth(p)")
-	treeFetchSection := sliceSection("async function fetchWorkspaceDir(podId, dirPath)", "function applyViewerRetargetInPlace(podId)")
-	loadFileSection := sliceSection("async function loadWorkspaceFile(podId, filePath, opts = {})", "// ---- Debounced event-driven workspace auto-refresh")
+	treeFetchSection := sliceSection("async function fetchWorkspaceDir(podId, dirPath)", "function applyViewerRetargetInPlace(view)")
+	loadFileSection := sliceSection("async function loadWorkspaceFile(view, filePath, opts = {})", "// ---- Debounced event-driven workspace auto-refresh")
 	dragPredsSection := sliceSection("function hasWsPathDrag(e)", "function resolveWorkspaceUploadTargetDir(e, ws)")
 	opsSection := sliceSection("// ---- Workspace multi-select, context menu, modals & drag-move", "function wireWorkspaceDragDrop()")
 
@@ -9637,6 +9637,9 @@ const sandbox = {
   renderMarkdown: (s) => s,
   sanitizeSVGCached: (s) => s,
   workspaceFilesHost: () => host,
+  filesViewHost: () => host,
+  filesViewPane: () => null,
+  isSidebarFilesView: () => true,
   renderWorkspacePane: () => { throw new Error("unexpected full rebuild"); },
   $: () => null,
   applyWorkspaceSplit: () => {},
