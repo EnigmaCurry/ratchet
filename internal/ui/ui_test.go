@@ -1419,11 +1419,17 @@ func TestIsomorphicTileDropSuppression(t *testing.T) {
 	for _, want := range []string{
 		"function wsTileTreeShape(node)",
 		"function isWsTileDropNoOp(root, draggedTool, targetTileId, zone",
-		"function chatTileTreeShape(node)",
-		"function isChatTileDropNoOp(root, draggedBotId, targetTileId, zone",
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Fatalf("app.js missing %q", want)
+		}
+	}
+	for _, want := range []string{
+		"function chatTileTreeShape(node)",
+		"function isChatTileDropNoOp(root, draggedBotId, targetTileId, zone",
+	} {
+		if !strings.Contains(tilesScriptForVM(t), want) {
+			t.Fatalf("tiles.js missing %q", want)
 		}
 	}
 
@@ -1445,7 +1451,7 @@ func TestIsomorphicTileDropSuppression(t *testing.T) {
 		return appJS[s : s+e]
 	}
 
-	section1b := sliceSection("// 1b. Recursive Binary Split Tree", "hydrateTileLayout();")
+	section1b := tilesScriptForVM(t) + "\n" + sliceSection("// 1b. Recursive Binary Split Tree", "hydrateTileLayout();")
 	section1c := sliceSection("// 1c. Right Sidebar Singleton Tiling", "function computeChatTilingCollapsed()")
 	chatDragSection := sliceSection("function clearSidebarReorderHighlights()", "function setupChatTileResizers()")
 	wsDragSection := sliceSection("let activeWsToolDrag = null;", "function setupWorkspaceTreeResizer()")
@@ -4779,7 +4785,7 @@ func TestScreenshotToastOpenAction(t *testing.T) {
 		return appJS[s : s+e]
 	}
 
-	chatTilesJS := sliceSection("function nextTileNodeId(prefix = \"tile\")", "function closeTileInTree(root, focusedTileId, tileId)")
+	chatTilesJS := tilesScriptForVM(t)
 	visibleTilesJS := sliceSection("function getVisibleTileLeaves()", "function isMultiTileActive()")
 	botLookupJS := sliceSection("function isTaskBot(b)", "function getThread(botId)")
 	tilingJS := sliceSection("// 1c. Right Sidebar Singleton Tiling", "function computeChatTilingCollapsed()")
