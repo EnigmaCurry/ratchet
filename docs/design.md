@@ -764,15 +764,17 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   Pod, a connection dot, the follow switch and `×`; it drags, drops and resizes
   like a chat tile, and a drop never replaces it (an open tile swaps places
   with it; a new chat cannot be dropped on its center). Closing it deletes only
-  its own tmux view (section 4.6); **Stop** stays Pod-wide. Focus: the focused
+  its own tmux view (section 4.6); while its Pod is locked no delete is sent and
+  the view is left to the orphan sweep (7 days). **Stop** stays Pod-wide. Focus: the focused
   chat drives the selected bot, the Avatar TV and the sidebar tools; clicking a
   tool tile gives it keyboard focus and its highlight without changing the
-  selected bot. The last chat tile cannot be closed, and a layout left with
+  selected bot (picking a bot or clicking a chat takes the focus back). The last chat tile cannot be closed, and a layout left with
   tool tiles only gets a chat back when a bot is selected. **Locked Pod:** its
   tool tiles stay and show the lock screen (the terminal drops its connection),
   as the sidebar's tools and chat tiles do; after unlock the terminal shows
   Start or re-attaches, never starting tmux by itself. **Deleted Pod:** its tool
-  tiles are removed (a following tile moves to the focused chat's Pod).
+  tiles are removed (a following tile moves to the Pod of the chat that has
+  the focus afterwards, and goes too when no chat or Pod is left).
   **Narrow windows and phones** show one tile, the focused chat: tool tiles stay
   in the layout but are not shown until the window is wide again, and
   Shift+click there opens the sidebar's terminal instead.
