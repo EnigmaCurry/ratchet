@@ -48,6 +48,7 @@ func TestToolTilesGlueVM(t *testing.T) {
 		slice("function disposeMountedTileEl(", "function disposeAllMountedTileEls("),
 		slice("// Highlights the tile holding keyboard focus", "async function stopBot("),
 		slice("function getTerminalTileCtrl(", "// The controllers of every terminal tile"),
+		slice("function togglePod(id) {", "function toggleCheckpoint("),
 	}, "\n")
 
 	script := `
@@ -68,7 +69,7 @@ const sb = {
   renderMain() {}, renderSidebar() {}, renderHeader() {}, syncWorkspacePane() {},
   syncTwaPttArm() {}, sendPresence() {}, markBotRead() {}, ensureSpeechHistoryLoaded() {},
   pruneUnfocusedAutoTts() {}, ensureVisibleTileThreadsLoaded() {}, captureComposerDraft() {},
-  finishVoice() {}, loadThread() {},
+  finishVoice() {}, loadThread() {}, openUnlockPodModal() {}, persistClosedPods() {},
   getThread: () => ({ loaded: true }),
   getTileElById: (id) => sb.mountedTileEls.get(id) || null,
   $$: () => [],
@@ -226,6 +227,27 @@ reset({
 });
 run("reconcileTileTreeWithPods")();
 assert.equal(sb.state.tileRoot, null);
+
+// --- A locked Pod clicked in the sidebar with only a tool tile open: its
+// lock screen becomes the focused chat and the tool focus goes. ---
+reset({
+  pods: [lockedPod("p2", [])],
+  tileRoot: term("T1", "p2"),
+  focusedTileId: "", selectedBotId: null,
+});
+sb.state.focusedToolTileId = "T1";
+run("togglePod")("p2");
+assert.equal(sb.state.focusedToolTileId, "");
+assert.equal(sb.state.selectedLockedPodId, "p2");
+const lockLeaf = run("findTileLeafById")(sb.state.tileRoot, sb.state.focusedTileId);
+assert.ok(run("isChatTileLeaf")(lockLeaf), "the focus is on a chat tile");
+assert.equal(lockLeaf.podId, "p2");
+assert.equal(lockLeaf.botId || "", "");
+assert.deepEqual(leafIds().sort(), [lockLeaf.id, "T1"].sort(), "the terminal tile stays");
+// Clicked again, the lock screen keeps the focus; the terminal is not focused.
+run("togglePod")("p2");
+assert.equal(sb.state.focusedToolTileId, "");
+assert.equal(sb.state.focusedTileId, lockLeaf.id);
 
 console.log("ok");
 `

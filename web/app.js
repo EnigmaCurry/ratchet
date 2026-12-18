@@ -1194,6 +1194,17 @@ function reconcileTileTreeWithPods(opts = {}) {
   persistSelectedBot();
 }
 
+// Puts a locked Pod's lock screen in the grid as the only chat tile: it
+// replaces the one chat tile there is, or goes beside the tool tiles.
+function placeLockedPodChatLeaf(podId) {
+  const leaf = createTileLeaf("", podId);
+  const chat = firstChatTileLeaf(state.tileRoot);
+  if (!state.tileRoot) state.tileRoot = leaf;
+  else if (chat) state.tileRoot = replaceTileNodeById(state.tileRoot, chat.id, leaf);
+  else state.tileRoot = { type: "split", id: nextTileNodeId("split"), dir: "horizontal", ratio: 0.5, a: leaf, b: state.tileRoot };
+  return leaf;
+}
+
 // Moves following tool tiles whose Pod is gone to the focused chat's Pod (or
 // removes them when there is none), and drops a stale tool focus.
 function finishToolTileReconcile(podExists) {
@@ -18458,12 +18469,13 @@ async function handleUnlockDeepLink() {
   if (!pod) return;
 
   if (pod.encrypted && isPodLocked(pod)) {
-    const existingLeaf = collectTileLeaves(state.tileRoot).find((l) => l.podId === pod.id);
+    // Only a chat tile shows the lock screen: a tool tile of the Pod is never
+    // focused for it, and tool tiles stay when the lock screen takes the chat.
+    const existingLeaf = collectChatTileLeaves(state.tileRoot).find((l) => l.podId === pod.id);
     if (existingLeaf) {
       focusTile(existingLeaf.id);
-    } else if (collectTileLeaves(state.tileRoot).length <= 1) {
-      const leaf = createTileLeaf("", pod.id);
-      state.tileRoot = leaf;
+    } else if (collectChatTileLeaves(state.tileRoot).length <= 1) {
+      const leaf = placeLockedPodChatLeaf(pod.id);
       state.focusedTileId = leaf.id;
       state.focusedToolTileId = ""; // a chat takes focus
       state.selectedBotId = null;
@@ -32875,12 +32887,13 @@ window.addEventListener("blur", () => {
 function togglePod(id) {
   const pod = state.pods.find((p) => p.id === id);
   if (pod && isPodLocked(pod)) {
-    const existingLeaf = collectTileLeaves(state.tileRoot).find((l) => l.podId === id);
+    // Only a chat tile shows the lock screen: a tool tile of the Pod is never
+    // focused for it, and tool tiles stay when the lock screen takes the chat.
+    const existingLeaf = collectChatTileLeaves(state.tileRoot).find((l) => l.podId === id);
     if (existingLeaf) {
       focusTile(existingLeaf.id);
-    } else if (collectTileLeaves(state.tileRoot).length <= 1) {
-      const leaf = createTileLeaf("", id);
-      state.tileRoot = leaf;
+    } else if (collectChatTileLeaves(state.tileRoot).length <= 1) {
+      const leaf = placeLockedPodChatLeaf(id);
       state.focusedTileId = leaf.id;
       state.focusedToolTileId = ""; // a chat takes focus
       state.selectedBotId = null;
