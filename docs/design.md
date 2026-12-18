@@ -826,15 +826,17 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   (`web/tiles.js`, tested with `node --test`; saved per browser in
   `localStorage["ratchet.tileLayout"]`). A leaf has a kind: a **chat** (one tile
   per bot; leaves stored before kinds existed are chats and load unchanged) or a
-  **tool**: `terminal` or `files` (`preview` is in the model only).
+  **tool**: `terminal`, `files` or `preview`.
   Tool tiles are pinned to a Pod; the 📌 / ⇄ switch in their title bar makes one
   **follow** the focused chat's Pod instead. Terminal and Files tiles may repeat
   for a Pod, Preview at most once per Pod. **Shift+click** on a Pod's `>_` adds
   a terminal tile beside the focused tile (a plain click still opens the right
   sidebar's terminal); **Shift+click** on the 📁 Files pill adds a Files tile
   of the selected Pod the same way (a plain click still toggles the right
-  sidebar's Files). A tool tile's title bar shows its kind (`>_ Terminal` with a
-  connection dot, or `📁 Files`), the Pod, the follow switch and `×`; it drags,
+  sidebar's Files), and **Shift+click** on the 🌐 Preview pill opens the
+  selected Pod's Preview tile, or focuses it when the Pod has one. A tool
+  tile's title bar shows its kind (`>_ Terminal` with a connection dot,
+  `📁 Files` or `🌐 Preview`), the Pod, the follow switch and `×`; it drags,
   drops and resizes like a chat tile, and a drop never replaces it (an open
   tile swaps places with it; a new chat cannot be dropped on its center).
   **Files tiles:** the Files state is split in two. A **Pod cache** (directory
@@ -855,7 +857,40 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   collapse and tree width are one preference for all views; Auto picks docked
   or toggle from each tile's own width. A workspace path dropped on a tool
   tile is never turned into a prompt reference. `show_file` still opens in
-  the right sidebar's Files (or waits there for its Pod), as before. Closing it deletes only
+  the right sidebar's Files (or waits there for its Pod), as before.
+  **Preview tiles:** each Preview view (the right sidebar's, view `sidebar`,
+  and each Preview tile, keyed by its tile id) has its own controller: Pod,
+  mode (iframe or Live Chrome), port and path, device viewport and display
+  zoom (seeded from the one saved default, which every view writes), status,
+  keepalive timer, Live Chrome WebSocket, canvas, stage observer and
+  bookmarks list. A Pod's preview is live in **one view at a time**: the
+  server gives a Pod one headless Chrome viewport, so two Live Chrome views
+  would fight over its size, and the same rule holds in iframe mode (two
+  frames of one page would be two sessions of it, with nothing gained). The
+  view showing a Pod is the one the owner last picked (by opening the Pod's
+  tile, or with **Show here**) while it can still show the Pod, else the
+  first Preview tile in the page showing it, else the sidebar's. So opening a
+  Preview tile takes the Pod's preview out of the sidebar, and closing the
+  tile gives it back; every other view of the Pod shows "Shown in …" with
+  **Show here** (and **Go to it** for a tile). The view that hands a Pod over
+  stops its keepalive and closes its socket, and leaves its mode and device
+  viewport to the next view: in Live Chrome the next view joins the Pod's
+  running page (no new navigation, its own size sent with the connection);
+  in iframe mode the next view's frame opens a new preview session, so the
+  page loads again. A tile pinned to one Pod talks only to that Pod's
+  endpoints whichever Pod is selected; its toolbar buttons act on the tile's
+  own controller (found from the host's `data-preview-view`), and the toolbar
+  sheds its labels and least used controls as the tile narrows (a container
+  query). Moving or resizing tiles, or opening and closing others, keeps a
+  Preview tile in the page: when the grid is rebuilt the tile is moved into
+  its new place with `moveBefore()`, so its frame does not reload and its
+  socket stays open (a browser without `moveBefore()` reloads the frame,
+  as before). While anything is dragged, Preview frames and canvases let
+  the drag through, so a tile can be dropped on a Preview tile. `show_preview`
+  from a bot, and a `show_preview` step clicked in a chat, keep their rules
+  (the selected Pod, a bot on show), but go to the Pod's Preview tile when
+  one in the page shows it, rather than opening the sidebar. Closing a
+  terminal tile deletes only
   its own tmux view (section 4.6); while its Pod is locked no delete is sent and
   the view is left to the orphan sweep (7 days). **Stop** stays Pod-wide. Focus: the focused
   chat drives the selected bot, the Avatar TV and the sidebar tools; clicking a
@@ -863,17 +898,22 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   selected bot (picking a bot or clicking a chat takes the focus back). The last chat tile cannot be closed, and a layout left with
   tool tiles only gets a chat back when a bot is selected. **Locked Pod:** its
   tool tiles stay and show the lock screen (the terminal drops its connection,
-  a Files tile closes its file and the Pod's listings are dropped), as the
+  a Files tile closes its file and the Pod's listings are dropped, a Preview
+  tile blanks its frame, clears its canvas, closes its socket, stops its
+  keepalive and forgets its bookmarks), as the
   sidebar's tools and chat tiles do; after unlock the terminal shows Start or
-  re-attaches, never starting tmux by itself, and Files tiles list the Pod
-  again. **Deleted Pod:** its tool
+  re-attaches, never starting tmux by itself, Files tiles list the Pod
+  again, and a Preview tile loads its port again. **Deleted Pod:** its tool
   tiles are removed (a following tile moves to the Pod of the chat that has
   the focus afterwards, and goes too when no chat or Pod is left), and its Files cache and views are dropped.
   A Files view whose folder was deleted (also while its tile was hidden)
   goes back to the root's gallery.
   **Narrow windows and phones** show one tile, the focused chat: tool tiles stay
   in the layout but are not shown until the window is wide again, and
-  Shift+click there opens the sidebar's terminal or Files instead.
+  Shift+click there opens the sidebar's terminal, Files or Preview instead. A
+  Preview tile that is not shown stops (a hidden Live Chrome stream would
+  still cost the server a screencast): its Pod's preview goes to the
+  sidebar's Preview meanwhile, and comes back to the tile when it is shown.
 - **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal with one **Security Keys** list: in `fido` mode every key both signs in and unlocks the Vault. Every key added there needs WebAuthn PRF and becomes both a login passkey and a Vault key (enrollment requires `userVerification: "required"` in `fido` mode). Adding a key requires step-up verification: with a Vault, an existing Vault key or the offline recovery key (the grant must carry the unwrapped Vault key); with no Vault yet but existing login-only passkeys, a UV assertion with one of them (`POST /api/security/webauthn/authenticate/begin` with `{"purpose":"step_up"}`, no PRF), after which the new PRF key initializes the Vault. The last key cannot be removed. A key that is still login-only (a non-PRF passkey, enrolled before the Vault existed, or re-enrolled with a CLI token after losing every key) shows an **Enable Vault** button that adds its Vault slot with one touch if it supports PRF. The modal also has **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions) and offline 256-bit recovery key rotation. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
 - **Left Sidebar — Grouped by Pod:**
   ```text
