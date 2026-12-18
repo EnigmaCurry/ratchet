@@ -67,8 +67,9 @@ func newShaderBox(t *testing.T) *shaderBox {
 		}
 	}
 	name := "ratchet-shadertest-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	// No --device, no added capabilities, no network.
-	if out, err := exec.Command(rt, "run", "-d", "--rm", "--network", "none", "--name", name, shaderTestImage, "sleep", "infinity").CombinedOutput(); err != nil {
+	// No --device, no added capabilities, no network. --init gives the box
+	// an init that reaps orphans, as tini does in real Pods.
+	if out, err := exec.Command(rt, "run", "-d", "--rm", "--init", "--network", "none", "--name", name, shaderTestImage, "sleep", "infinity").CombinedOutput(); err != nil {
 		t.Fatalf("%s run: %v: %s", rt, err, out)
 	}
 	t.Cleanup(func() { _ = exec.Command(rt, "rm", "-f", "-t", "0", name).Run() })
@@ -104,6 +105,25 @@ func (b *shaderBox) sh(script string) string {
 		b.t.Fatalf("exec %q: %v: %s", script, err, out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// leftoverScript counts render processes (by name or arguments, headless_shell
+// included) and zombies still in the box, and the render directories.
+const leftoverScript = `ps -eo pid=,ppid=,stat=,comm=,args= | awk -v me=$$ '$1 != me && $2 != me && ($3 ~ /Z/ || /headless_shell|chrom|ratchet-shader/) { n++ } END { printf "%d ", n+0 }'
+ls -d /dev/shm/ratchet-shader.* /tmp/ratchet-shader.* 2>/dev/null | wc -l`
+
+// assertNoLeftovers fails unless every render process has exited and been
+// reaped and every render directory is gone (allowing the init a moment).
+func (b *shaderBox) assertNoLeftovers() {
+	b.t.Helper()
+	got := ""
+	for i := 0; i < 40; i++ {
+		if got = b.sh(leftoverScript); got == "0 0" {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	b.t.Fatalf("left behind (processes dirs) = %s:\n%s\n%s", got, b.sh(`ps -eo pid,stat,comm,args`), b.sh(`ls -la /dev/shm /tmp`))
 }
 
 func (b *shaderBox) mustRender(src string, w, h int, times []float64) (shader.Result, time.Duration) {
@@ -178,6 +198,7 @@ func TestShaderRenderReal(t *testing.T) {
 		if !res.OK || len(res.Frames) != 2 {
 			t.Fatalf("result not ok: %+v", res)
 		}
+		b.assertNoLeftovers()
 		check := func(f shader.Frame, x, y int, want [3]uint8) {
 			t.Helper()
 			c := f.Image.NRGBAAt(x, y)
@@ -234,12 +255,7 @@ func TestShaderRenderReal(t *testing.T) {
 			t.Fatalf("render took %s, longer than timeout+grace", elapsed)
 		}
 		// Nothing is left running, and the private directory is gone.
-		if left := b.sh(`ps -eo args | grep -c '[r]atchet-shader\|[c]hrom' || true`); left != "0" {
-			t.Fatalf("processes left after the timeout:\n%s", b.sh(`ps -eo pid,args`))
-		}
-		if left := b.sh(`ls -d /dev/shm/ratchet-shader.* /tmp/ratchet-shader.* 2>/dev/null | wc -l`); left != "0" {
-			t.Fatalf("render directories left behind: %s", left)
-		}
+		b.assertNoLeftovers()
 	})
 
 	t.Run("filmstrip frames differ for an animated shader", func(t *testing.T) {
