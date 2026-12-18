@@ -222,3 +222,27 @@ test("tree shape tells tool tiles apart by id", () => {
   assert.notEqual(T.chatTileTreeShape(term("t1", "p")), T.chatTileTreeShape(term("t2", "p")));
   assert.equal(T.chatTileTreeShape(leaf("x", "bot-a")), T.chatTileTreeShape(leaf("y", "bot-a")));
 });
+
+test("stored tool ids that clean to one view id get fresh ids", () => {
+  const ok = /^[A-Za-z0-9_-]{1,40}$/;
+  const long = "a".repeat(39);
+  const ids = ["sidebar", "g-sidebar", "x.y", "x_y", long + "1" + "z".repeat(20), long + "1" + "y".repeat(20), "t1", "t1", "bad\"id"];
+  let raw = null;
+  for (const id of ids) {
+    const l = term(id, "pod-1");
+    raw = raw ? split("s" + Math.random(), "horizontal", 0.5, raw, l) : l;
+  }
+  const leaves = T.collectToolTileLeaves(T.sanitizeTileTreeFromJSON(raw));
+  assert.equal(leaves.length, ids.length);
+  const views = leaves.map((l) => T.terminalViewIdForTile(l.id));
+  assert.equal(new Set(views).size, views.length, "every tile has its own view: " + views.join(" "));
+  for (const l of leaves) {
+    assert.equal(T.terminalViewIdForTile(l.id), l.id, "a kept or fresh id is its own view id");
+    assert.match(l.id, ok);
+    assert.notEqual(l.id, "sidebar");
+  }
+  // Valid, unique ids are kept as they are.
+  const kept = leaves.map((l) => l.id);
+  for (const id of ["g-sidebar", "x_y", "t1"]) assert.ok(kept.includes(id), id);
+  for (const id of ["sidebar", "x.y", "bad\"id"]) assert.ok(!kept.includes(id), id);
+});

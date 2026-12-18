@@ -591,8 +591,15 @@ export function sanitizeTileTreeFromJSON(rawNode, seenNodeIds = new Set(), seenK
         if (seenKeys.has(key)) return null;
         seenKeys.add(key);
       }
+      // A tool leaf keeps its stored id only when that id is its own tmux view
+      // id and no other node has it: ids that clean to the same view id
+      // ("x.y" and "x_y", "sidebar" and "g-sidebar", long ids sharing their
+      // first 40 characters) would otherwise share one controller and view.
       let toolId = typeof rawNode.id === "string" ? rawNode.id.trim() : "";
-      if (!toolId || seenNodeIds.has(toolId)) toolId = nextTileNodeId(kind);
+      if (!toolId || terminalViewIdForTile(toolId) !== toolId || seenNodeIds.has(toolId)) {
+        do toolId = nextTileNodeId(kind);
+        while (seenNodeIds.has(toolId));
+      }
       seenNodeIds.add(toolId);
       return createToolTileLeaf(kind, toolPodId, { id: toolId, follow: rawNode.follow === true });
     }
