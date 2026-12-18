@@ -1,0 +1,666 @@
+package sandbox
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/podsvc"
+)
+
+type fakeRun struct {
+	run   string
+	pid   int
+	alive bool
+	exit  *int
+	spec  podsvc.Service
+}
+
+type fakeSvcContainer struct {
+	config *string // nil = no file
+	runs   map[string]*fakeRun
+}
+
+type fakeSvcRuntime struct {
+	mu        sync.Mutex
+	ctrs      map[string]*fakeSvcContainer
+	nextPID   int
+	launches  []string // "cid/name"
+	stops     []string
+	launchErr error
+}
+
+func newFakeSvcRuntime() *fakeSvcRuntime {
+	return &fakeSvcRuntime{ctrs: map[string]*fakeSvcContainer{}, nextPID: 100}
+}
+
+func (f *fakeSvcRuntime) ctr(cid string) *fakeSvcContainer {
+	c := f.ctrs[cid]
+	if c == nil {
+		c = &fakeSvcContainer{runs: map[string]*fakeRun{}}
+		f.ctrs[cid] = c
+	}
+	return c
+}
+
+func (f *fakeSvcRuntime) setConfig(cid, body string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ctr(cid).config = &body
+}
+
+func (f *fakeSvcRuntime) exitSvc(cid, name string, code int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r := f.ctr(cid).runs[name]
+	r.alive = false
+	r.exit = &code
+}
+
+func (f *fakeSvcRuntime) launchCount(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, l := range f.launches {
+		if strings.HasSuffix(l, "/"+name) {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *fakeSvcRuntime) launch(_ context.Context, cid string, _ model.Pod, s podsvc.Service, run string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.launchErr != nil {
+		return 0, f.launchErr
+	}
+	f.nextPID++
+	f.ctr(cid).runs[s.Name] = &fakeRun{run: run, pid: f.nextPID, alive: true, spec: s}
+	f.launches = append(f.launches, cid+"/"+s.Name)
+	return f.nextPID, nil
+}
+
+func (f *fakeSvcRuntime) poll(_ context.Context, cid string) ([]svcObs, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []svcObs
+	for n, r := range f.ctr(cid).runs {
+		out = append(out, svcObs{name: n, run: r.run, pid: r.pid, alive: r.alive, exit: r.exit})
+	}
+	return out, nil
+}
+
+func (f *fakeSvcRuntime) stop(_ context.Context, cid, name, run string, pid int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stops = append(f.stops, cid+"/"+name)
+	r := f.ctr(cid).runs[name]
+	if r != nil && r.run == run && r.pid == pid && r.alive {
+		code := 143
+		r.alive = false
+		r.exit = &code
+	}
+	return nil
+}
+
+func (f *fakeSvcRuntime) readConfig(_ context.Context, cid string) ([]byte, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.ctr(cid).config
+	if c == nil {
+		return nil, false, nil
+	}
+	return []byte(*c), true, nil
+}
+
+func (f *fakeSvcRuntime) tail(_ context.Context, cid, name string, lines int) (string, error) {
+	return "log of " + name, nil
+}
+
+type svcHarness struct {
+	t       *testing.T
+	sv      *serviceSupervisor
+	rt      *fakeSvcRuntime
+	now     time.Time
+	cid     string
+	locked  bool
+	pod     model.Pod
+	events  []podsvc.Event
+	ensures int
+}
+
+func newSvcHarness(t *testing.T) *svcHarness {
+	h := &svcHarness{t: t, rt: newFakeSvcRuntime(), now: time.Unix(1_700_000_000, 0), cid: "c1",
+		pod: model.Pod{ID: "pod1", Slug: "p"}}
+	sv := newServiceSupervisor(h.rt)
+	sv.now = func() time.Time { return h.now }
+	sv.running = func(context.Context, model.Pod) (string, error) { return h.cid, nil }
+	sv.ensure = func(context.Context, model.Pod) (string, error) {
+		h.ensures++
+		if h.cid == "" {
+			h.cid = "booted"
+			sv.bootMu.Lock()
+			sv.pending[podKey(h.pod)] = h.cid
+			sv.bootMu.Unlock()
+		}
+		return h.cid, nil
+	}
+	sv.locked = func(model.Pod) bool { return h.locked }
+	sv.notify = func(ev podsvc.Event) { h.events = append(h.events, ev) }
+	h.sv = sv
+	return h
+}
+
+func (h *svcHarness) boot(cid string) {
+	h.cid = cid
+	h.sv.bootMu.Lock()
+	h.sv.pending[podKey(h.pod)] = cid
+	h.sv.bootMu.Unlock()
+	h.sv.bootNow(context.Background(), h.pod, cid)
+}
+
+func (h *svcHarness) tick() { h.sv.tick(context.Background(), h.pod, h.cid) }
+
+func (h *svcHarness) advance(d time.Duration) {
+	h.now = h.now.Add(d)
+	h.tick()
+}
+
+func (h *svcHarness) status() podsvc.Status {
+	h.t.Helper()
+	st, err := h.sv.Status(context.Background(), h.pod)
+	if err != nil {
+		h.t.Fatalf("Status: %v", err)
+	}
+	return st
+}
+
+func (h *svcHarness) svc(name string) podsvc.ServiceStatus {
+	h.t.Helper()
+	for _, s := range h.status().Services {
+		if s.Name == name {
+			return s
+		}
+	}
+	h.t.Fatalf("service %q not in status", name)
+	return podsvc.ServiceStatus{}
+}
+
+func (h *svcHarness) wantState(name, state string) podsvc.ServiceStatus {
+	h.t.Helper()
+	s := h.svc(name)
+	if s.State != state {
+		h.t.Fatalf("%s: state %q (%s), want %q", name, s.State, s.Message, state)
+	}
+	return s
+}
+
+const svcFile = `
+[[service]]
+name = "web"
+command = "python3 -m http.server 8000"
+port = 8000
+
+[[service]]
+name = "job"
+command = ["./job.sh"]
+restart = "no"
+
+[[service]]
+name = "manual"
+command = "sleep 1000"
+autostart = false
+
+[[view]]
+name = "site"
+service = "web"
+`
+
+func TestServicesAutostartOnBoot(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	h.wantState("web", podsvc.StateRunning)
+	h.wantState("job", podsvc.StateRunning)
+	h.wantState("manual", podsvc.StateStopped)
+	st := h.status()
+	if !st.ContainerRunning || !st.ConfigFound || st.ConfigError != "" || len(st.Views) != 1 || st.Views[0].Port != 8000 {
+		t.Fatalf("status = %+v", st)
+	}
+	// A second boot notice for the same container starts nothing again.
+	h.boot("c1")
+	if n := h.rt.launchCount("web"); n != 1 {
+		t.Fatalf("web launched %d times", n)
+	}
+	if len(h.events) == 0 || h.events[len(h.events)-1].PodID != "pod1" {
+		t.Fatalf("no pod_services event: %+v", h.events)
+	}
+}
+
+func TestServicesBadFileStartsNothing(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile+"\n[[service]]\nname=\"BAD\"\ncommand=\"x\"\n")
+	h.boot("c1")
+	st := h.status()
+	if st.ConfigError == "" || len(st.Services) != 0 || len(st.Views) != 0 {
+		t.Fatalf("status = %+v", st)
+	}
+	if len(h.rt.launches) != 0 {
+		t.Fatalf("launched %v from a bad file", h.rt.launches)
+	}
+	if !h.events[len(h.events)-1].ConfigInvalid {
+		t.Fatal("event does not flag the invalid file")
+	}
+}
+
+func TestServicesRestartPolicies(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", `
+[[service]]
+name = "onfail"
+command = "x"
+[[service]]
+name = "always"
+command = "x"
+restart = "always"
+[[service]]
+name = "never"
+command = "x"
+restart = "no"
+`)
+	h.boot("c1")
+	h.now = h.now.Add(time.Minute) // runs were long: not quick failures
+
+	h.rt.exitSvc("c1", "onfail", 0)
+	h.rt.exitSvc("c1", "always", 0)
+	h.rt.exitSvc("c1", "never", 3)
+	h.advance(2 * time.Second)
+	if s := h.wantState("onfail", podsvc.StateExited); s.LastExitCode == nil || *s.LastExitCode != 0 {
+		t.Fatalf("onfail = %+v", s)
+	}
+	h.wantState("always", podsvc.StateBackoff)
+	if s := h.wantState("never", podsvc.StateExited); *s.LastExitCode != 3 {
+		t.Fatalf("never = %+v", s)
+	}
+	h.advance(2 * time.Second)
+	s := h.wantState("always", podsvc.StateRunning)
+	if s.Restarts != 1 || h.rt.launchCount("always") != 2 {
+		t.Fatalf("always restarts=%d launches=%d", s.Restarts, h.rt.launchCount("always"))
+	}
+
+	// on-failure restarts a failure.
+	if _, err := h.sv.Action(context.Background(), h.pod, "onfail", "start"); err != nil {
+		t.Fatal(err)
+	}
+	h.now = h.now.Add(time.Minute)
+	h.rt.exitSvc("c1", "onfail", 1)
+	h.advance(2 * time.Second)
+	h.wantState("onfail", podsvc.StateBackoff)
+	h.advance(2 * time.Second)
+	h.wantState("onfail", podsvc.StateRunning)
+}
+
+func TestServicesBackoffAndGiveUp(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", "[[service]]\nname=\"crash\"\ncommand=\"false\"\n")
+	h.boot("c1")
+	var delays []time.Duration
+	for i := 0; i < svcMaxQuickFails; i++ {
+		h.rt.exitSvc("c1", "crash", 1)
+		h.advance(2 * time.Second)
+		s := h.svc("crash")
+		if i == svcMaxQuickFails-1 {
+			if s.State != podsvc.StateFailed || !strings.Contains(s.Message, "gave up") {
+				t.Fatalf("after %d quick failures: %+v", i+1, s)
+			}
+			break
+		}
+		if s.State != podsvc.StateBackoff {
+			t.Fatalf("failure %d: %+v", i+1, s)
+		}
+		delays = append(delays, s.NextRestartAt.Sub(h.now))
+		h.advance(s.NextRestartAt.Sub(h.now))
+		h.wantState("crash", podsvc.StateRunning)
+	}
+	for i := 1; i < len(delays); i++ {
+		if delays[i] <= delays[i-1] {
+			t.Fatalf("backoff does not grow: %v", delays)
+		}
+	}
+	// Failed stays failed: no more launches however long we wait.
+	n := h.rt.launchCount("crash")
+	h.advance(10 * time.Minute)
+	if h.rt.launchCount("crash") != n {
+		t.Fatal("a failed service was restarted")
+	}
+	// An explicit start resets the count.
+	if _, err := h.sv.Action(context.Background(), h.pod, "crash", "start"); err != nil {
+		t.Fatal(err)
+	}
+	h.wantState("crash", podsvc.StateRunning)
+	h.rt.exitSvc("c1", "crash", 1)
+	h.advance(2 * time.Second)
+	h.wantState("crash", podsvc.StateBackoff)
+}
+
+func TestServicesLongRunResetsQuickFailures(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", "[[service]]\nname=\"s\"\ncommand=\"x\"\n")
+	h.boot("c1")
+	for i := 0; i < 20; i++ {
+		h.now = h.now.Add(time.Minute)
+		h.rt.exitSvc("c1", "s", 1)
+		h.advance(2 * time.Second)
+		s := h.wantState("s", podsvc.StateBackoff)
+		if d := s.NextRestartAt.Sub(h.now); d > svcBackoffBase {
+			t.Fatalf("backoff %v after a long run", d)
+		}
+		h.advance(time.Second)
+		h.wantState("s", podsvc.StateRunning)
+	}
+}
+
+func TestServicesStopAndRestartActions(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	ctx := context.Background()
+	if _, err := h.sv.Action(ctx, h.pod, "web", "stop"); err != nil {
+		t.Fatal(err)
+	}
+	h.wantState("web", podsvc.StateStopped)
+	h.advance(time.Minute)
+	h.wantState("web", podsvc.StateStopped) // a stop is never undone by the policy
+	if _, err := h.sv.Action(ctx, h.pod, "manual", "restart"); err != nil {
+		t.Fatal(err)
+	}
+	h.wantState("manual", podsvc.StateRunning)
+	if _, err := h.sv.Action(ctx, h.pod, "nope", "start"); !errors.Is(err, ErrServiceNotFound) {
+		t.Fatalf("unknown service: %v", err)
+	}
+	if _, err := h.sv.Action(ctx, h.pod, "../x", "start"); !errors.Is(err, ErrServiceNotFound) {
+		t.Fatalf("bad name: %v", err)
+	}
+	if _, err := h.sv.Action(ctx, h.pod, "web", "explode"); err == nil {
+		t.Fatal("unknown action accepted")
+	}
+}
+
+func TestServicesStopNeverBoots(t *testing.T) {
+	h := newSvcHarness(t)
+	h.cid = ""
+	if _, err := h.sv.Action(context.Background(), h.pod, "web", "stop"); !errors.Is(err, ErrServiceNotFound) {
+		t.Fatalf("stop on a sleeping pod: %v", err)
+	}
+	if h.ensures != 0 || h.cid != "" {
+		t.Fatal("stop booted the pod")
+	}
+	if _, err := h.sv.Logs(context.Background(), h.pod, "web", 10); !errors.Is(err, ErrPodNotRunning) {
+		t.Fatalf("logs on a sleeping pod: %v", err)
+	}
+	st := h.status()
+	if st.ContainerRunning || st.ConfigKnown || h.ensures != 0 {
+		t.Fatalf("status booted or invented a config: %+v", st)
+	}
+}
+
+func TestServicesStartBootsPod(t *testing.T) {
+	h := newSvcHarness(t)
+	h.cid = ""
+	h.rt.setConfig("booted", svcFile)
+	if _, err := h.sv.Action(context.Background(), h.pod, "manual", "start"); err != nil {
+		t.Fatal(err)
+	}
+	if h.ensures != 1 {
+		t.Fatal("start did not boot")
+	}
+	// The boot ran the autostart too, and the explicit start added manual.
+	h.wantState("web", podsvc.StateRunning)
+	h.wantState("manual", podsvc.StateRunning)
+	if h.rt.launchCount("web") != 1 || h.rt.launchCount("manual") != 1 {
+		t.Fatalf("launches: %v", h.rt.launches)
+	}
+}
+
+func TestServicesReloadDiff(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", `
+[[service]]
+name = "same"
+command = "a"
+[[service]]
+name = "policy"
+command = "b"
+[[service]]
+name = "changed"
+command = "c"
+[[service]]
+name = "gone"
+command = "d"
+`)
+	h.boot("c1")
+	pidSame := h.svc("same").PID
+	pidPolicy := h.svc("policy").PID
+	pidChanged := h.svc("changed").PID
+
+	h.rt.setConfig("c1", `
+[[service]]
+name = "same"
+command = "a"
+[[service]]
+name = "policy"
+command = "b"
+restart = "always"
+[[service]]
+name = "changed"
+command = "c --new"
+[[service]]
+name = "added"
+command = "e"
+[[service]]
+name = "lazy"
+command = "f"
+autostart = false
+`)
+	st, err := h.sv.Reload(context.Background(), h.pod)
+	if err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	names := []string{}
+	for _, s := range st.Services {
+		names = append(names, s.Name)
+	}
+	if strings.Join(names, ",") != "same,policy,changed,added,lazy" {
+		t.Fatalf("services after reload: %v", names)
+	}
+	if s := h.wantState("same", podsvc.StateRunning); s.PID != pidSame {
+		t.Fatal("unchanged service was restarted")
+	}
+	if s := h.wantState("policy", podsvc.StateRunning); s.PID != pidPolicy || s.Restart != podsvc.RestartAlways {
+		t.Fatalf("policy-only change: %+v", s)
+	}
+	if s := h.wantState("changed", podsvc.StateRunning); s.PID == pidChanged || s.Shell != "c --new" {
+		t.Fatalf("changed service: %+v", s)
+	}
+	h.wantState("added", podsvc.StateRunning)
+	h.wantState("lazy", podsvc.StateStopped)
+	if !containsStr(h.rt.stops, "c1/gone") || !containsStr(h.rt.stops, "c1/changed") || containsStr(h.rt.stops, "c1/same") {
+		t.Fatalf("stops: %v", h.rt.stops)
+	}
+
+	// A bad file changes nothing and reports the error.
+	h.rt.setConfig("c1", "[[service]]\nname = \"same\"\n")
+	launches := len(h.rt.launches)
+	st, err = h.sv.Reload(context.Background(), h.pod)
+	if err == nil || st.ConfigError == "" {
+		t.Fatalf("bad reload: %v %+v", err, st)
+	}
+	if len(h.rt.launches) != launches {
+		t.Fatal("bad reload launched something")
+	}
+	h.wantState("same", podsvc.StateRunning)
+	h.wantState("added", podsvc.StateRunning)
+}
+
+func containsStr(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func TestServicesContainerGoneAndLock(t *testing.T) {
+	h := newSvcHarness(t)
+	h.pod.Encrypted = true
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	h.wantState("web", podsvc.StateRunning)
+
+	// Lock: the container is removed (ResetPodVM); the next tick sees none.
+	h.cid = ""
+	h.tick()
+	st := h.status()
+	if st.ContainerRunning || st.ConfigKnown || len(st.Services) != 0 || len(st.Views) != 0 {
+		t.Fatalf("encrypted pod kept its config after the container went: %+v", st)
+	}
+	h.locked = true
+	st = h.status()
+	if !st.Locked || len(st.Services) != 0 {
+		t.Fatalf("locked status = %+v", st)
+	}
+	if _, err := h.sv.Reload(context.Background(), h.pod); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("reload while locked: %v", err)
+	}
+	if _, err := h.sv.Action(context.Background(), h.pod, "web", "start"); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("start while locked: %v", err)
+	}
+	if _, err := h.sv.Logs(context.Background(), h.pod, "web", 5); !errors.Is(err, model.ErrPodLocked) {
+		t.Fatalf("logs while locked: %v", err)
+	}
+	if h.ensures != 0 {
+		t.Fatal("a locked pod was booted")
+	}
+}
+
+func TestServicesUnencryptedKeepsLastConfigWhileAsleep(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	h.cid = ""
+	h.tick()
+	st := h.status()
+	if st.ContainerRunning || !st.ConfigKnown || len(st.Views) != 1 {
+		t.Fatalf("status = %+v", st)
+	}
+	for _, s := range st.Services {
+		if s.State != podsvc.StateStopped || s.PID != 0 {
+			t.Fatalf("asleep but %s is %s", s.Name, s.State)
+		}
+	}
+	// The next boot is a new container: autostart again.
+	h.rt.setConfig("c2", svcFile)
+	h.boot("c2")
+	h.wantState("web", podsvc.StateRunning)
+	if h.rt.launchCount("web") != 2 {
+		t.Fatalf("launches: %v", h.rt.launches)
+	}
+}
+
+func TestServicesReconcileAfterRestart(t *testing.T) {
+	// A container still running from before a Ratchet restart: web is alive,
+	// job exited, and "old" is alive but no longer declared.
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	code := 0
+	h.rt.ctr("c1").runs["web"] = &fakeRun{run: "aaaa", pid: 50, alive: true}
+	h.rt.ctr("c1").runs["job"] = &fakeRun{run: "bbbb", pid: 51, exit: &code}
+	h.rt.ctr("c1").runs["old"] = &fakeRun{run: "cccc", pid: 52, alive: true}
+	h.tick()
+	if len(h.rt.launches) != 0 {
+		t.Fatalf("reconcile launched %v", h.rt.launches)
+	}
+	if s := h.wantState("web", podsvc.StateRunning); s.PID != 50 {
+		t.Fatalf("web = %+v", s)
+	}
+	h.wantState("job", podsvc.StateExited)
+	h.wantState("manual", podsvc.StateStopped)
+	if s := h.wantState("old", podsvc.StateRunning); !s.Orphan {
+		t.Fatalf("old = %+v", s)
+	}
+	// More ticks do not start anything either.
+	h.advance(time.Minute)
+	if len(h.rt.launches) != 0 {
+		t.Fatalf("launched %v", h.rt.launches)
+	}
+	// The adopted web is supervised: its crash is restarted.
+	h.rt.exitSvc("c1", "web", 1)
+	h.advance(2 * time.Second)
+	h.wantState("web", podsvc.StateBackoff)
+	// Reload stops the orphan and leaves web's restart to the policy.
+	if _, err := h.sv.Reload(context.Background(), h.pod); err != nil {
+		t.Fatal(err)
+	}
+	if !containsStr(h.rt.stops, "c1/old") {
+		t.Fatalf("orphan not stopped: %v", h.rt.stops)
+	}
+	for _, s := range h.status().Services {
+		if s.Name == "old" {
+			t.Fatal("orphan still listed")
+		}
+	}
+}
+
+func TestServicesLaunchFailure(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.rt.launchErr = errors.New("exec create: boom\nmore")
+	h.boot("c1")
+	s := h.wantState("web", podsvc.StateFailed)
+	if !strings.Contains(s.Message, "boom") || strings.Contains(s.Message, "more") {
+		t.Fatalf("message = %q", s.Message)
+	}
+}
+
+func TestServicesStatusHidesEnvValues(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", "[[service]]\nname=\"s\"\ncommand=\"x\"\nenv={ TOKEN = \"s3cret\" }\n")
+	h.boot("c1")
+	s := h.svc("s")
+	if len(s.EnvNames) != 1 || s.EnvNames[0] != "TOKEN" {
+		t.Fatalf("env names = %v", s.EnvNames)
+	}
+	if b, _ := jsonString(h.status()); strings.Contains(b, "s3cret") {
+		t.Fatal("status exposes an env value")
+	}
+}
+
+func TestParseSvcPollHostile(t *testing.T) {
+	out := strings.Join([]string{
+		"S web abcd 42 1 -",
+		"S web abcd 43 1 -",     // duplicate name: ignored
+		"S BAD abcd 44 1 -",     // bad name
+		"S x zz 45 1 -",         // bad run id
+		"S y abcd 1 1 -",        // pid 1 never trusted
+		"S z abcd 46 0 999",     // exit out of range
+		"S q abcd 47 0 7 extra", // wrong field count
+		"garbage",
+		"S ok ef01 48 0 3",
+	}, "\n")
+	obs := parseSvcPoll(out)
+	if len(obs) != 2 || obs[0].name != "web" || obs[0].pid != 42 || !obs[0].alive || obs[1].name != "ok" || *obs[1].exit != 3 {
+		t.Fatalf("obs = %+v", obs)
+	}
+}
+
+func jsonString(v any) (string, error) {
+	b, err := json.Marshal(v)
+	return string(b), err
+}

@@ -25,6 +25,7 @@ import (
 
 	"github.com/EnigmaCurry/ratchet/internal/config"
 	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/podsvc"
 )
 
 const (
@@ -99,6 +100,12 @@ type SandboxManager struct {
 	volUsageGlobal   chan struct{}
 	volUsageUser     map[string]*volumeUsageUserSlot
 	volUsageUserLast map[string]time.Time
+
+	// Pod services supervisor (services.go), created on first use.
+	svcOnce sync.Once
+	svc     *serviceSupervisor
+	svcCbMu sync.RWMutex
+	svcCb   func(podsvc.Event)
 }
 
 // RuntimeInfo returns cached container engine metadata probed from GET /info,
@@ -583,6 +590,8 @@ func (m *SandboxManager) ensureLocked(ctx context.Context, ps *podState, pod mod
 	if err := m.bootstrap(ctx, cid, pod.Encrypted); err != nil {
 		return cid, err
 	}
+	// Start the Pod's autostart services (services.go) in the background.
+	m.services().noteBoot(pod, cid)
 
 	// 7. Replay any queued bot workspace renames onto the freshly-booted volume.
 	if len(ps.pendingBotRenames) > 0 {
@@ -3531,6 +3540,7 @@ func (m *SandboxManager) RemovePodResources(ctx context.Context, pod model.Pod, 
 	ps.idleSince = nil
 	ps.jobs = map[string]*bgJob{}
 	resetStatsLocked(ps)
+	m.services().forget(pod)
 	return nil
 }
 
@@ -4035,6 +4045,7 @@ func (m *SandboxManager) fireVMStatus(st model.PodVMStatus) {
 func (m *SandboxManager) StartReaper(ctx context.Context) {
 	m.reapOnce.Do(func() {
 		go m.reaperLoop(ctx)
+		go m.servicesLoop(ctx)
 	})
 }
 
