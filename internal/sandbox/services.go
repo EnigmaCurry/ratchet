@@ -49,6 +49,7 @@ const (
 	svcMaxLogTail      = 1000
 	svcMaxLogBytes     = 256 << 10
 	svcStopGrace       = 5 * time.Second
+	svcMaxPollBackoff  = time.Minute
 )
 
 // ErrServiceNotFound is returned for a name the services file does not declare.
@@ -71,6 +72,8 @@ type svcRuntime interface {
 	stop(ctx context.Context, cid, name, run string, pid int) error
 	readConfig(ctx context.Context, cid string) (data []byte, found bool, err error)
 	tail(ctx context.Context, cid, name string, lines int) (string, error)
+	// reap kills what is left of a run's session after its wrapper is gone.
+	reap(ctx context.Context, cid string, sid int) error
 }
 
 type svcState struct {
@@ -106,9 +109,12 @@ type podServices struct {
 	cfgErr      string
 	cfgLoadedAt *time.Time
 
-	svcs     map[string]*svcState
-	lastPoll time.Time
-	lastSent string
+	svcs      map[string]*svcState
+	lastPoll  time.Time
+	pollFails int
+	bootFails int
+	bootNext  time.Time
+	lastSent  string
 }
 
 type serviceSupervisor struct {
@@ -128,14 +134,18 @@ type serviceSupervisor struct {
 
 	bootMu  sync.Mutex
 	pending map[string]string // pod key -> container id booted, not yet autostarted
+
+	flightMu sync.Mutex
+	inflight map[string]bool // pod key -> a tick is running
 }
 
 func newServiceSupervisor(rt svcRuntime) *serviceSupervisor {
 	return &serviceSupervisor{
-		rt:      rt,
-		now:     time.Now,
-		pods:    map[string]*podServices{},
-		pending: map[string]string{},
+		rt:       rt,
+		now:      time.Now,
+		pods:     map[string]*podServices{},
+		pending:  map[string]string{},
+		inflight: map[string]bool{},
 	}
 }
 
@@ -161,35 +171,26 @@ func (sv *serviceSupervisor) forget(pod model.Pod) {
 	sv.bootMu.Unlock()
 }
 
-// noteBoot records that cid was freshly booted (bootstrap.sh done) and starts
-// the autostart in the background. Safe to call while holding ps.mu.
+// noteBoot records that cid was freshly booted (bootstrap.sh done). The next
+// supervision tick for the Pod, which runs under the manager's own context,
+// starts the autostart services. Safe to call while holding ps.mu.
 func (sv *serviceSupervisor) noteBoot(pod model.Pod, cid string) {
 	sv.bootMu.Lock()
 	sv.pending[podKey(pod)] = cid
 	sv.bootMu.Unlock()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		sv.bootNow(ctx, pod, cid)
-	}()
 }
 
-// bootNow runs the autostart recorded by noteBoot (once per container).
+// bootNow runs one supervision step that may consume a pending boot. Only
+// the supervision loop (and tests) call it: request handlers never run the
+// autostart under a request's context.
 func (sv *serviceSupervisor) bootNow(ctx context.Context, pod model.Pod, cid string) {
-	p := sv.get(pod)
-	p.mu.Lock()
-	p.pod = pod
-	sv.syncLocked(ctx, p, cid)
-	ev := sv.eventLocked(p)
-	p.mu.Unlock()
-	sv.send(ev)
+	sv.tick(ctx, pod, cid)
 }
 
-func (sv *serviceSupervisor) bootPending(pod model.Pod) bool {
+func (sv *serviceSupervisor) pendingFor(pod model.Pod, cid string) bool {
 	sv.bootMu.Lock()
 	defer sv.bootMu.Unlock()
-	_, ok := sv.pending[podKey(pod)]
-	return ok
+	return cid != "" && sv.pending[podKey(pod)] == cid
 }
 
 func (sv *serviceSupervisor) takeBoot(pod model.Pod, cid string) bool {
@@ -205,9 +206,10 @@ func (sv *serviceSupervisor) takeBoot(pod model.Pod, cid string) bool {
 
 // syncLocked brings p in line with the container now running (cid, or ""):
 // a new container resets every service to stopped; a freshly booted one gets
-// its autostart services; one found already running (Ratchet restarted) is
-// reconciled from its run files without starting anything.
-func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid string) {
+// its autostart services (only when allowBoot: the supervision loop); one
+// found already running (Ratchet restarted) is reconciled from /proc without
+// starting anything.
+func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid string, allowBoot bool) {
 	if p.cid != cid {
 		for _, s := range p.svcs {
 			if s.state != podsvc.StateStopped {
@@ -229,6 +231,9 @@ func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid
 		p.cid = cid
 		p.reconciled = false
 		p.lastPoll = time.Time{}
+		p.pollFails = 0
+		p.bootFails = 0
+		p.bootNext = time.Time{}
 		if cid == "" && p.pod.Encrypted {
 			// Nothing read from an encrypted workspace is kept once it is
 			// gone (locked, reaped or reset).
@@ -240,60 +245,114 @@ func (sv *serviceSupervisor) syncLocked(ctx context.Context, p *podServices, cid
 	if cid == "" {
 		return
 	}
-	if sv.takeBoot(p.pod, cid) {
+	if sv.pendingFor(p.pod, cid) {
+		if !allowBoot || sv.now().Before(p.bootNext) {
+			return // the supervision loop runs the boot
+		}
+		sv.takeBoot(p.pod, cid)
 		p.reconciled = true
-		sv.loadConfigLocked(ctx, p)
+		if err := sv.loadConfigLocked(ctx, p); err != nil && !isParseError(err) {
+			// The file could not be read (exec failed or timed out): try the
+			// boot again with backoff rather than never starting anything.
+			p.bootFails++
+			if p.bootFails < svcMaxQuickFails {
+				p.bootNext = sv.now().Add(backoffFor(p.bootFails))
+				sv.noteBoot(p.pod, cid)
+			}
+			return
+		}
+		p.bootFails = 0
 		if p.cfgErr == "" {
 			for _, s := range p.cfg.Services {
 				if s.Autostart {
-					sv.startLocked(ctx, p, s.Name, false)
+					_ = sv.startLocked(ctx, p, s.Name, false)
 				}
 			}
 		}
 		return
 	}
-	if !p.reconciled {
+	if !p.reconciled && sv.pollDue(p) {
 		sv.reconcileLocked(ctx, p)
 	}
 }
 
+func isParseError(err error) bool {
+	var pe *podsvc.ParseError
+	return errors.As(err, &pe)
+}
+
+// backoffFor returns the delay before retry n (1-based): 1, 2, 4, ... capped.
+func backoffFor(n int) time.Duration {
+	d := svcBackoffBase << max(n-1, 0)
+	if d > svcBackoffMax || d <= 0 {
+		d = svcBackoffMax
+	}
+	return d
+}
+
+// pollDue reports whether the container may be polled now: every
+// svcPollEvery, backing off while polls fail so a broken Pod costs little.
+func (sv *serviceSupervisor) pollDue(p *podServices) bool {
+	if p.lastPoll.IsZero() {
+		return true
+	}
+	every := svcPollEvery
+	if p.pollFails > 0 {
+		every = svcPollEvery << min(p.pollFails, 5)
+		if every > svcMaxPollBackoff {
+			every = svcMaxPollBackoff
+		}
+	}
+	return !sv.now().Before(p.lastPoll.Add(every))
+}
+
+func (sv *serviceSupervisor) pollFailed(p *podServices) {
+	p.lastPoll = sv.now()
+	p.pollFails++
+}
+
 // reconcileLocked adopts runs still alive in a container Ratchet did not just
-// boot (after a Ratchet restart). It starts nothing.
+// boot (after a Ratchet restart), found from /proc. It starts nothing.
 func (sv *serviceSupervisor) reconcileLocked(ctx context.Context, p *podServices) {
 	obs, err := sv.rt.poll(ctx, p.cid)
 	if err != nil {
+		sv.pollFailed(p)
 		return
 	}
 	p.reconciled = true
 	p.lastPoll = sv.now()
+	p.pollFails = 0
 	if len(obs) == 0 {
 		if !p.cfgKnown {
 			// Nothing to adopt; read the file so the API can show it.
-			sv.loadConfigLocked(ctx, p)
+			_ = sv.loadConfigLocked(ctx, p)
 		}
 		return
 	}
-	sv.loadConfigLocked(ctx, p)
+	_ = sv.loadConfigLocked(ctx, p)
 	now := sv.now()
+	adopted := map[string]bool{}
 	for _, o := range obs {
-		if !podsvc.ValidName(o.name) {
+		if !podsvc.ValidName(o.name) || !o.alive || adopted[o.name] {
 			continue
 		}
+		adopted[o.name] = true
 		s := p.svcs[o.name]
 		if s == nil {
-			if !o.alive {
-				continue
-			}
 			s = &svcState{spec: podsvc.Service{Name: o.name, Restart: podsvc.RestartNo}, orphan: true, state: podsvc.StateStopped}
 			p.svcs[o.name] = s
 		}
-		if o.alive {
-			s.state = podsvc.StateRunning
-			s.run, s.pid = o.run, o.pid
-			t := now
-			s.startedAt = &t
-			s.msg = "adopted after a Ratchet restart"
-		} else if o.exit != nil {
+		s.state = podsvc.StateRunning
+		s.run, s.pid = o.run, o.pid
+		t := now
+		s.startedAt = &t
+		s.msg = "adopted after a Ratchet restart"
+	}
+	for _, o := range obs {
+		if o.alive || o.exit == nil || adopted[o.name] {
+			continue
+		}
+		if s := p.svcs[o.name]; s != nil && !s.orphan && s.state == podsvc.StateStopped {
 			s.state = podsvc.StateExited
 			s.lastExit = o.exit
 			s.msg = "exited before Ratchet restarted"
@@ -363,7 +422,9 @@ func newRunID() string {
 
 // startLocked launches a service from its current definition. It does
 // nothing when the service is already running or starting. explicit resets
-// the quick-failure count (a user or bot asked for it).
+// the quick-failure count (a user or bot asked for it). A launch that fails
+// (the exec itself, not the service) is retried with backoff like a quick
+// failure, so a transient error does not leave an autostart service failed.
 func (sv *serviceSupervisor) startLocked(ctx context.Context, p *podServices, name string, explicit bool) error {
 	s := p.svcs[name]
 	if s == nil || s.orphan {
@@ -384,10 +445,20 @@ func (sv *serviceSupervisor) startLocked(ctx context.Context, p *podServices, na
 	s.msg = ""
 	pid, err := sv.rt.launch(ctx, p.cid, p.pod, s.spec, run)
 	if err != nil {
-		s.state = podsvc.StateFailed
-		s.msg = "launch failed: " + firstLineOf(err.Error())
+		now := sv.now()
 		s.run, s.pid = "", 0
-		return fmt.Errorf("start %s: %s", name, s.msg)
+		s.quick++
+		reason := "launch failed: " + cleanMsg(err.Error())
+		if s.quick >= svcMaxQuickFails {
+			s.state = podsvc.StateFailed
+			s.msg = reason + fmt.Sprintf("; gave up after %d attempts", s.quick)
+		} else {
+			d := backoffFor(s.quick)
+			s.state = podsvc.StateBackoff
+			s.next = now.Add(d)
+			s.msg = reason + fmt.Sprintf("; retrying in %s", d)
+		}
+		return fmt.Errorf("start %s: %s", name, reason)
 	}
 	now := sv.now()
 	s.state = podsvc.StateRunning
@@ -398,7 +469,7 @@ func (sv *serviceSupervisor) startLocked(ctx context.Context, p *podServices, na
 	return nil
 }
 
-// stopLocked ends a service (TERM to its process group, KILL after a grace
+// stopLocked ends a service (TERM to its session, KILL after a grace
 // period) and leaves it stopped: no restart.
 func (sv *serviceSupervisor) stopLocked(ctx context.Context, p *podServices, name string) error {
 	s := p.svcs[name]
@@ -417,7 +488,8 @@ func (sv *serviceSupervisor) stopLocked(ctx context.Context, p *podServices, nam
 	s.stopping = true
 	if p.cid != "" {
 		if err := sv.rt.stop(ctx, p.cid, name, s.run, s.pid); err != nil {
-			return fmt.Errorf("stop %s: %v", name, firstLineOf(err.Error()))
+			s.stopping = false
+			return fmt.Errorf("stop %s: %v", name, cleanMsg(err.Error()))
 		}
 		sv.pollLocked(ctx, p)
 	}
@@ -433,36 +505,49 @@ func (sv *serviceSupervisor) stopLocked(ctx context.Context, p *podServices, nam
 	return nil
 }
 
-// pollLocked reads the container's run files and applies exits.
+// pollLocked reads the live service wrappers (from /proc) and the exit files
+// and applies exits. A run counts as alive only while /proc shows its wrapper,
+// so deleting or forging files cannot make the supervisor start a duplicate.
 func (sv *serviceSupervisor) pollLocked(ctx context.Context, p *podServices) {
 	if p.cid == "" {
 		return
 	}
 	obs, err := sv.rt.poll(ctx, p.cid)
 	if err != nil {
+		sv.pollFailed(p)
 		return
 	}
 	p.lastPoll = sv.now()
-	byName := map[string]svcObs{}
+	p.pollFails = 0
+	type key struct{ name, run string }
+	alive := map[key]int{}
+	exits := map[key]*int{}
 	for _, o := range obs {
-		byName[o.name] = o
+		k := key{o.name, o.run}
+		if o.alive {
+			alive[k] = o.pid
+		} else if o.exit != nil {
+			exits[k] = o.exit
+		}
 	}
-	for name, s := range p.svcs {
-		if s.state != podsvc.StateRunning || s.run == "" {
+	for _, name := range sortedSvcNames(p) {
+		s := p.svcs[name]
+		if s == nil || s.state != podsvc.StateRunning || s.run == "" {
 			continue
 		}
-		o, ok := byName[name]
-		if ok && o.run == s.run && o.alive && o.exit == nil {
-			if o.pid > 0 {
-				s.pid = o.pid
+		k := key{name, s.run}
+		if pid, ok := alive[k]; ok {
+			if pid > 1 {
+				s.pid = pid
 			}
 			continue
 		}
-		var code *int
-		if ok && o.run == s.run {
-			code = o.exit
+		// The wrapper is gone: end whatever it left in its session (children
+		// that outlived it would hold the port or pile up across restarts).
+		if s.pid > 1 {
+			_ = sv.rt.reap(ctx, p.cid, s.pid)
 		}
-		sv.exitedLocked(p, s, code)
+		sv.exitedLocked(p, s, exits[k])
 	}
 }
 
@@ -491,11 +576,9 @@ func (sv *serviceSupervisor) exitedLocked(p *podServices, s *svcState, code *int
 	}
 	failed := code == nil || *code != 0
 	restart := s.spec.Restart == podsvc.RestartAlways || (s.spec.Restart == podsvc.RestartOnFailure && failed)
-	desc := "exited"
+	desc := "was killed"
 	if code != nil {
 		desc = fmt.Sprintf("exited with code %d", *code)
-	} else {
-		desc = "was killed"
 	}
 	switch {
 	case !restart:
@@ -505,10 +588,7 @@ func (sv *serviceSupervisor) exitedLocked(p *podServices, s *svcState, code *int
 		s.state = podsvc.StateFailed
 		s.msg = fmt.Sprintf("%s; gave up after %d quick failures in a row (see %s)", desc, s.quick, podsvc.LogPathFor(s.spec.Name))
 	default:
-		d := svcBackoffBase << max(s.quick-1, 0)
-		if d > svcBackoffMax {
-			d = svcBackoffMax
-		}
+		d := backoffFor(s.quick)
 		s.state = podsvc.StateBackoff
 		s.next = now.Add(d)
 		s.msg = fmt.Sprintf("%s; restarting in %s", desc, d)
@@ -516,34 +596,28 @@ func (sv *serviceSupervisor) exitedLocked(p *podServices, s *svcState, code *int
 }
 
 // tick is the periodic supervision step for one Pod: follow the container,
-// poll live services, and restart those whose backoff is over.
+// run a pending boot's autostart, poll live services, and restart those whose
+// backoff is over. Only the supervision loop calls it, under the manager's
+// context.
 func (sv *serviceSupervisor) tick(ctx context.Context, pod model.Pod, cid string) {
-	if sv.bootPending(pod) {
-		return // noteBoot's goroutine does the autostart
-	}
 	p := sv.get(pod)
 	p.mu.Lock()
 	if pod.ID != "" || pod.Slug != "" {
 		p.pod = pod
 	}
-	sv.syncLocked(ctx, p, cid)
-	if p.cid != "" {
+	sv.syncLocked(ctx, p, cid, true)
+	if p.cid != "" && p.reconciled {
 		anyLive := false
 		for _, s := range p.svcs {
 			if s.state == podsvc.StateRunning {
 				anyLive = true
 			}
 		}
-		if anyLive && sv.now().Sub(p.lastPoll) >= svcPollEvery {
+		if anyLive && sv.pollDue(p) {
 			sv.pollLocked(ctx, p)
 		}
 		now := sv.now()
-		names := make([]string, 0, len(p.svcs))
-		for n := range p.svcs {
-			names = append(names, n)
-		}
-		sort.Strings(names)
-		for _, n := range names {
+		for _, n := range sortedSvcNames(p) {
 			s := p.svcs[n]
 			if s.state == podsvc.StateBackoff && !now.Before(s.next) {
 				s.restarts++
@@ -562,7 +636,7 @@ func (sv *serviceSupervisor) eventLocked(p *podServices) *podsvc.Event {
 	ev := podsvc.Event{PodID: p.pod.ID, ContainerRunning: p.cid != "", ConfigInvalid: p.cfgErr != "", Services: []podsvc.LiveService{}}
 	for _, n := range sortedSvcNames(p) {
 		s := p.svcs[n]
-		ls := podsvc.LiveService{Name: n, State: s.state, PID: s.pid, StartedAt: s.startedAt, LastExitCode: s.lastExit, Restarts: s.restarts, Message: s.msg}
+		ls := podsvc.LiveService{Name: n, State: s.state, PID: s.pid, StartedAt: s.startedAt, LastExitCode: s.lastExit, Restarts: s.restarts}
 		if s.state == podsvc.StateBackoff {
 			t := s.next
 			ls.NextRestartAt = &t
@@ -658,7 +732,7 @@ func (sv *serviceSupervisor) Status(ctx context.Context, pod model.Pod) (podsvc.
 	p := sv.get(pod)
 	p.mu.Lock()
 	p.pod = pod
-	sv.syncLocked(ctx, p, cid)
+	sv.syncLocked(ctx, p, cid, false)
 	st := sv.statusLocked(p)
 	ev := sv.eventLocked(p)
 	p.mu.Unlock()
@@ -681,7 +755,7 @@ func (sv *serviceSupervisor) Reload(ctx context.Context, pod model.Pod) (podsvc.
 	p := sv.get(pod)
 	p.mu.Lock()
 	p.pod = pod
-	sv.syncLocked(ctx, p, cid)
+	sv.syncLocked(ctx, p, cid, false)
 	rerr := sv.reloadLocked(ctx, p)
 	st := sv.statusLocked(p)
 	ev := sv.eventLocked(p)
@@ -796,7 +870,7 @@ func (sv *serviceSupervisor) Action(ctx context.Context, pod model.Pod, name, ac
 	p := sv.get(pod)
 	p.mu.Lock()
 	p.pod = pod
-	sv.syncLocked(ctx, p, cid)
+	sv.syncLocked(ctx, p, cid, false)
 	if cid != "" && action != "stop" && (!p.cfgKnown || p.svcs[name] == nil) {
 		_ = sv.loadConfigLocked(ctx, p)
 	}
@@ -860,8 +934,38 @@ func firstLineOf(s string) string {
 	return s
 }
 
+// cleanMsg makes text that may come from inside a Pod safe to show: first
+// line only, control characters replaced, at most 200 runes, valid UTF-8.
+func cleanMsg(s string) string {
+	s = strings.ToValidUTF8(firstLineOf(s), "?")
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n >= 200 {
+			b.WriteString("...")
+			break
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == ' ' || r == ' ' {
+			r = ' '
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
+}
+
 // ---------------------------------------------------------------------------
 // Exec-based runtime.
+//
+// Every exec runs as the sandbox user under `timeout -s KILL`, so a helper
+// that blocks (on a FIFO, a device, a slow FUSE read) is killed inside the
+// container instead of lingering and keeping the Pod awake, and the Go side
+// gives up a little later through its context. The scripts never open a
+// bot-controlled path in a way that can block: liveness comes from /proc,
+// small files are read with dd iflag=nonblock,nofollow, files are written
+// only through mktemp (O_EXCL) and renamed into place, logs are truncated
+// with truncate (O_NONBLOCK), and anything that is not a regular file is
+// refused.
 
 type svcExecFunc func(ctx context.Context, cid string, cfg ExecConfig) (stdout, stderr string, code int, err error)
 
@@ -869,155 +973,226 @@ type execSvcRuntime struct {
 	exec svcExecFunc
 }
 
-// svcAliveFn is shared by the scripts: alive PID NAME RUN succeeds while PID is
-// the wrapper of that service run.
-const svcAliveFn = `alive() {
+// In-container and control-plane time limits per exec.
+const (
+	svcLaunchLimit = 10 * time.Second
+	svcPollLimit   = 10 * time.Second
+	svcStopLimit   = 12 * time.Second // > svcStopGrace
+	svcReadLimit   = 5 * time.Second
+	svcTailLimit   = 8 * time.Second
+	svcReapLimit   = 5 * time.Second
+	svcExecSlack   = 5 * time.Second
+)
+
+// run executes script with bash under timeout -s KILL limit, and gives up on
+// the exec after limit plus some slack.
+func (r execSvcRuntime) run(ctx context.Context, cid string, limit time.Duration, env []string, script string) (string, string, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit+svcExecSlack)
+	defer cancel()
+	return r.exec(ctx, cid, ExecConfig{
+		AttachStdout: true,
+		AttachStderr: true,
+		Env:          env,
+		WorkingDir:   "/",
+		Cmd:          []string{"timeout", "-s", "KILL", strconv.Itoa(int(limit / time.Second)), "bash", "-c", script},
+	})
+}
+
+// svcWrapperEval is the wrapper's command string; with its arguments it is
+// what /proc/<pid>/cmdline shows for a live service run:
+// bash -c <svcWrapperEval> ratchet-svc:NAME NAME RUN.
+const svcWrapperEval = `eval "$RATCHET_SVC_WRAPPER"`
+
+// svcProcFns are shared shell functions. isrun PID NAME RUN succeeds while PID
+// is that run's wrapper; members SID prints the pids in session SID. Both
+// read /proc with builtins only (no fork per process).
+const svcProcFns = `W='eval "$RATCHET_SVC_WRAPPER"'
+isrun() {
+  local -a a
   case "$1" in ''|*[!0-9]*) return 1;; esac
   [ "$1" -gt 1 ] || return 1
-  c=$(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | tail -n 3 | tr '\n' ' ')
-  [ "$c" = "ratchet-svc:$2 $2 $3 " ]
+  mapfile -d '' -t a 2>/dev/null < "/proc/$1/cmdline" || return 1
+  [ "${#a[@]}" -eq 6 ] && [ "${a[1]}" = "-c" ] && [ "${a[2]}" = "$W" ] && [ "${a[3]}" = "ratchet-svc:$2" ] && [ "${a[4]}" = "$2" ] && [ "${a[5]}" = "$3" ]
+}
+members() {
+  local p line rest
+  local -a f
+  for p in /proc/[0-9]*; do
+    [ "${p#/proc/}" = "$$" ] && continue
+    [ "${p#/proc/}" = "$BASHPID" ] && continue
+    IFS= read -r line 2>/dev/null < "$p/stat" || continue
+    rest=${line##*) }
+    read -r -a f <<< "$rest"
+    [ "${f[3]}" = "$1" ] && printf '%s\n' "${p#/proc/}"
+  done
 }
 `
 
 // svcWrapperScript runs inside setsid as: bash -c 'eval "$RATCHET_SVC_WRAPPER"'
-// ratchet-svc:NAME NAME RUN. It records its pid, runs the service with its
-// output appended to the log, and records the exit code. The trap makes bash
-// outlive a TERM to the process group long enough to write the exit file; the
-// service itself gets default signal handling.
+// ratchet-svc:NAME NAME RUN. It runs the service in a subshell (its own env,
+// cwd and default signal handling) with output appended to the log, and
+// records the exit code. The trap makes the wrapper outlive a TERM to the
+// session long enough to write the exit file.
 const svcWrapperScript = `n=$1; run=$2
 d=/tmp/ratchet-services
 log=/workspace/var/log/services/$n.log
-printf '%s %s\n' "$run" "$$" > "$d/$n.run.$$" && mv -f "$d/$n.run.$$" "$d/$n.run"
 trap ':' TERM INT HUP
 mode=${RATCHET_SVC_MODE-shell}
 cmd=${RATCHET_SVC_CMD-}
 cwd=${RATCHET_SVC_CWD-/workspace}
 argc=${RATCHET_SVC_ARGC-0}
+envc=${RATCHET_SVC_ENVC-0}
 case "$argc" in ''|*[!0-9]*) argc=0;; esac
+case "$envc" in ''|*[!0-9]*) envc=0;; esac
 args=()
 i=0
 while [ "$i" -lt "$argc" ]; do
-  v=RATCHET_SVC_ARG$i
-  args+=("${!v}")
-  unset "$v"
-  i=$((i+1))
+  v=RATCHET_SVC_ARG$i; args+=("${!v}"); unset "$v"; i=$((i+1))
 done
-unset RATCHET_SVC_MODE RATCHET_SVC_CMD RATCHET_SVC_CWD RATCHET_SVC_ARGC RATCHET_SVC_NAME RATCHET_SVC_RUN RATCHET_SVC_WRAPPER
-printf '=== ratchet: service %s starting (run %s) at %s ===\n' "$n" "$run" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$log" 2>/dev/null
-if cd -- "$cwd" 2>>"$log"; then
-  if [ "$mode" = argv ]; then
-    "${args[@]}" >>"$log" 2>&1 </dev/null
-  else
-    bash -c "$cmd" >>"$log" 2>&1 </dev/null
-  fi
-  ec=$?
-else
-  ec=200
+envs=()
+i=0
+while [ "$i" -lt "$envc" ]; do
+  v=RATCHET_SVC_ENV$i; envs+=("${!v}"); unset "$v"; i=$((i+1))
+done
+unset RATCHET_SVC_MODE RATCHET_SVC_CMD RATCHET_SVC_CWD RATCHET_SVC_ARGC RATCHET_SVC_ENVC RATCHET_SVC_NAME RATCHET_SVC_RUN RATCHET_SVC_WRAPPER RATCHET_SVC_EVAL
+# A log that is not a regular file (a FIFO, a symlink, a directory) is moved
+# out of the way rather than opened.
+if [ -L "$log" ] || { [ -e "$log" ] && [ ! -f "$log" ]; }; then
+  rm -f -- "$log" 2>/dev/null || mv -fT -- "$log" "$log.bad.$$" 2>/dev/null
 fi
+printf '=== ratchet: service %s starting (run %s) at %s ===\n' "$n" "$run" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$log" 2>/dev/null
+(
+  for kv in "${envs[@]}"; do
+    k=${kv%%=*}
+    case "$k" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue;; esac
+    export "$kv"
+  done
+  cd -- "$cwd" || exit 200
+  if [ "$mode" = argv ]; then exec "${args[@]}"; else exec bash -c "$cmd"; fi
+) >>"$log" 2>&1 </dev/null
+ec=$?
 printf '=== ratchet: service %s exited with code %s at %s ===\n' "$n" "$ec" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$log" 2>/dev/null
-printf '%s %s\n' "$run" "$ec" > "$d/$n.exit.$$" && mv -f "$d/$n.exit.$$" "$d/$n.exit"
+t=$(mktemp "$d/.exit.XXXXXX" 2>/dev/null) && printf '%s %s\n' "$run" "$ec" > "$t" && mv -fT -- "$t" "$d/$n.exit"
 `
 
-// svcLaunchScript starts the wrapper in its own session and prints its pid
-// once the wrapper has recorded it.
+// svcLaunchScript starts the wrapper in its own session and prints its pid.
+// (In a non-interactive shell a background job is not a process group
+// leader, so setsid execs in place and $! is the wrapper.)
 const svcLaunchScript = `set -u
 n=$RATCHET_SVC_NAME
 run=$RATCHET_SVC_RUN
 case "$n" in ''|*[!a-z0-9_-]*) echo "invalid service name" >&2; exit 90;; esac
 case "$run" in ''|*[!a-f0-9]*) echo "invalid run id" >&2; exit 90;; esac
 d=/tmp/ratchet-services
-(umask 077; mkdir -p "$d") || exit 91
-mkdir -p /workspace/var/log/services || { echo "cannot create /workspace/var/log/services" >&2; exit 92; }
-rm -f "$d/$n.run" "$d/$n.exit"
-setsid bash -c 'eval "$RATCHET_SVC_WRAPPER"' "ratchet-svc:$n" "$n" "$run" </dev/null >/dev/null 2>&1 &
-i=0
-while [ "$i" -lt 100 ]; do
-  if [ -f "$d/$n.run" ]; then
-    read -r r p < "$d/$n.run" || true
-    if [ "$r" = "$run" ]; then printf '%s\n' "$p"; exit 0; fi
-  fi
-  sleep 0.05
-  i=$((i+1))
-done
-echo "service wrapper did not start" >&2
-exit 93
+(umask 077; mkdir -p "$d") 2>/dev/null
+if [ -L "$d" ] || [ ! -d "$d" ]; then echo "/tmp/ratchet-services is not a directory" >&2; exit 91; fi
+mkdir -p /workspace/var/log/services 2>/dev/null || { echo "cannot create /workspace/var/log/services" >&2; exit 92; }
+rm -f -- "$d/$n.exit" 2>/dev/null
+setsid bash -c "$RATCHET_SVC_EVAL" "ratchet-svc:$n" "$n" "$run" </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!"
 `
 
-// svcPollScript prints one line per run file: S NAME RUN PID ALIVE EXIT, and
-// copy-truncates the logs of live services that grew past the cap.
-const svcPollScript = svcAliveFn + `d=/tmp/ratchet-services
-[ -d "$d" ] || exit 0
+// svcPollScript prints "L NAME RUN PID" for every live service wrapper found
+// in /proc and "E NAME <first line of NAME.exit>" for each exit file, and
+// rotates the logs of live services past the cap.
+const svcPollScript = svcProcFns + `d=/tmp/ratchet-services
+logs=/workspace/var/log/services
 cap=$RATCHET_SVC_LOGCAP
-k=0
-for f in "$d"/*.run; do
-  [ -f "$f" ] || continue
-  k=$((k+1)); [ "$k" -le 64 ] || break
-  n=${f##*/}; n=${n%.run}
-  case "$n" in ''|*[!a-z0-9_-]*) continue;; esac
-  run=; pid=
-  read -r run pid < "$f" || true
+rotate() {
+  local log="$logs/$1.log" t sz
+  [ -f "$log" ] && [ ! -L "$log" ] || return 0
+  sz=$(stat -c %s -- "$log" 2>/dev/null) || return 0
+  case "$sz" in ''|*[!0-9]*) return 0;; esac
+  [ "$sz" -gt "$cap" ] || return 0
+  t=$(mktemp "$logs/.rotate.XXXXXX" 2>/dev/null) || return 0
+  dd if="$log" of="$t" iflag=nonblock,nofollow oflag=nofollow,nonblock conv=notrunc bs=1M count=2 status=none 2>/dev/null
+  mv -fT -- "$t" "$log.1" 2>/dev/null || rm -f -- "$t"
+  truncate -s 0 --no-create -- "$log" 2>/dev/null
+  return 0
+}
+n=0
+for p in /proc/[0-9]*; do
+  a=()
+  mapfile -d '' -t a 2>/dev/null < "$p/cmdline" || continue
+  [ "${#a[@]}" -eq 6 ] && [ "${a[1]}" = "-c" ] && [ "${a[2]}" = "$W" ] || continue
+  name=${a[4]}; run=${a[5]}
+  [ "${a[3]}" = "ratchet-svc:$name" ] || continue
+  case "$name" in ''|*[!a-z0-9_-]*) continue;; esac
   case "$run" in ''|*[!a-f0-9]*) continue;; esac
-  case "$pid" in ''|*[!0-9]*) continue;; esac
-  a=0
-  alive "$pid" "$n" "$run" && a=1
-  ex=-
-  if [ -f "$d/$n.exit" ]; then
-    erun=; ecode=
-    read -r erun ecode < "$d/$n.exit" || true
-    if [ "$erun" = "$run" ]; then
-      case "$ecode" in ''|*[!0-9]*) ;; *) ex=$ecode;; esac
-    fi
-  fi
-  printf 'S %s %s %s %s %s\n' "$n" "$run" "$pid" "$a" "$ex"
-  if [ "$a" = 1 ]; then
-    log=/workspace/var/log/services/$n.log
-    sz=$(stat -c %s -- "$log" 2>/dev/null || echo 0)
-    case "$sz" in ''|*[!0-9]*) sz=0;; esac
-    if [ "$sz" -gt "$cap" ]; then
-      cp -f -- "$log" "$log.1" 2>/dev/null
-      : > "$log"
-    fi
-  fi
+  n=$((n+1)); [ "$n" -le 256 ] || break
+  printf 'L %s %s %s\n' "$name" "$run" "${p#/proc/}"
+  rotate "$name"
 done
+k=0
+if [ -d "$d" ] && [ ! -L "$d" ]; then
+  for f in "$d"/*.exit; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    k=$((k+1)); [ "$k" -le 64 ] || break
+    name=${f##*/}; name=${name%.exit}
+    case "$name" in ''|*[!a-z0-9_-]*) continue;; esac
+    line=$(dd if="$f" iflag=nonblock,nofollow bs=80 count=1 status=none 2>/dev/null | head -n 1)
+    printf 'E %s %s\n' "$name" "$line"
+  done
+fi
 exit 0
 `
 
-// svcStopScript sends TERM to the service's process group, waits, then KILL.
-const svcStopScript = svcAliveFn + `alive "$RATCHET_SVC_PID" "$RATCHET_SVC_NAME" "$RATCHET_SVC_RUN" || exit 0
-p=$RATCHET_SVC_PID
-kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null
-i=0
-while [ "$i" -lt "$RATCHET_SVC_WAIT" ]; do
-  alive "$p" "$RATCHET_SVC_NAME" "$RATCHET_SVC_RUN" || exit 0
-  sleep 0.1
-  i=$((i+1))
-done
-kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null
+// svcStopScript sends TERM to the run's session, waits for it to empty, then
+// KILLs what is left. It acts only while the wrapper is that run's, or (after
+// the wrapper died) on the session it led.
+const svcStopScript = svcProcFns + `p=$RATCHET_SVC_PID
+case "$p" in ''|*[!0-9]*) exit 0;; esac
+[ "$p" -gt 1 ] || exit 0
+if isrun "$p" "$RATCHET_SVC_NAME" "$RATCHET_SVC_RUN"; then
+  kill -TERM -- "-$p" 2>/dev/null
+  for q in $(members "$p"); do kill -TERM "$q" 2>/dev/null; done
+  i=0
+  while [ "$i" -lt "$RATCHET_SVC_WAIT" ]; do
+    [ -z "$(members "$p")" ] && exit 0
+    sleep 0.1
+    i=$((i+1))
+  done
+fi
+for q in $(members "$p"); do kill -KILL "$q" 2>/dev/null; done
+exit 0
+`
+
+// svcReapScript KILLs what is left in a session whose wrapper is gone.
+const svcReapScript = svcProcFns + `p=$RATCHET_SVC_PID
+case "$p" in ''|*[!0-9]*) exit 0;; esac
+[ "$p" -gt 1 ] || exit 0
+# A live process with that pid that is a service wrapper is not ours to end.
+mapfile -d '' -t a 2>/dev/null < "/proc/$p/cmdline" && [ "${a[2]-}" = "$W" ] && exit 0
+for q in $(members "$p"); do kill -KILL "$q" 2>/dev/null; done
 exit 0
 `
 
 const svcReadConfigScript = `f=/workspace/etc/services.toml
-[ -e "$f" ] || exit 3
-[ -f "$f" ] || { echo "not a regular file" >&2; exit 4; }
-exec head -c ` + "65537" + ` -- "$f"
+[ -e "$f" ] || [ -L "$f" ] || exit 3
+regular() { case "$(stat -L -c %F -- "$f" 2>/dev/null)" in 'regular file'|'regular empty file') return 0;; esac; return 1; }
+regular || { echo "not a regular file" >&2; exit 4; }
+dd if="$f" iflag=nonblock,fullblock bs=65537 count=1 status=none || { echo "read failed" >&2; exit 5; }
+regular || { echo "changed while it was read" >&2; exit 4; }
 `
 
-const svcTailScript = `f=/workspace/var/log/services/$RATCHET_SVC_NAME.log
-case "$RATCHET_SVC_NAME" in ''|*[!a-z0-9_-]*) exit 90;; esac
-[ -f "$f" ] || exit 3
-tail -n "$RATCHET_SVC_LINES" -- "$f" | tail -c ` + "262144" + `
+const svcTailScript = `case "$RATCHET_SVC_NAME" in ''|*[!a-z0-9_-]*) exit 90;; esac
+f=/workspace/var/log/services/$RATCHET_SVC_NAME.log
+[ -f "$f" ] && [ ! -L "$f" ] || exit 3
+tail -n "$RATCHET_SVC_LINES" -- "$f" | tail -c 262144
 `
 
 func (r execSvcRuntime) launch(ctx context.Context, cid string, pod model.Pod, s podsvc.Service, run string) (int, error) {
 	if !podsvc.ValidName(s.Name) {
 		return 0, errors.New("invalid service name")
 	}
+	// The Pod's env applies to the launcher and wrapper; the service's own
+	// env only to the service (exported in its subshell).
 	env := sortedEnv(pod.Env)
-	env = append(env, sortedEnv(s.Env)...)
 	env = append(env,
 		"RATCHET_SVC_NAME="+s.Name,
 		"RATCHET_SVC_RUN="+run,
 		"RATCHET_SVC_CWD="+s.Cwd,
+		"RATCHET_SVC_EVAL="+svcWrapperEval,
 		"RATCHET_SVC_WRAPPER="+svcWrapperScript,
 	)
 	if len(s.Argv) > 0 {
@@ -1028,18 +1203,17 @@ func (r execSvcRuntime) launch(ctx context.Context, cid string, pod model.Pod, s
 	} else {
 		env = append(env, "RATCHET_SVC_MODE=shell", "RATCHET_SVC_CMD="+s.Shell)
 	}
-	out, errOut, code, err := r.exec(ctx, cid, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Env:          env,
-		WorkingDir:   "/",
-		Cmd:          []string{"bash", "-c", svcLaunchScript},
-	})
+	senv := sortedEnv(s.Env)
+	env = append(env, "RATCHET_SVC_ENVC="+strconv.Itoa(len(senv)))
+	for i, kv := range senv {
+		env = append(env, "RATCHET_SVC_ENV"+strconv.Itoa(i)+"="+kv)
+	}
+	out, errOut, code, err := r.run(ctx, cid, svcLaunchLimit, env, svcLaunchScript)
 	if err != nil {
 		return 0, err
 	}
 	if code != 0 {
-		return 0, fmt.Errorf("exit %d: %s", code, firstLineOf(errOut))
+		return 0, fmt.Errorf("exit %d: %s", code, cleanMsg(errOut))
 	}
 	pid, perr := strconv.Atoi(strings.TrimSpace(out))
 	if perr != nil || pid <= 1 {
@@ -1049,13 +1223,7 @@ func (r execSvcRuntime) launch(ctx context.Context, cid string, pod model.Pod, s
 }
 
 func (r execSvcRuntime) poll(ctx context.Context, cid string) ([]svcObs, error) {
-	out, _, code, err := r.exec(ctx, cid, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Env:          []string{"RATCHET_SVC_LOGCAP=" + strconv.Itoa(svcLogCapBytes)},
-		WorkingDir:   "/",
-		Cmd:          []string{"bash", "-c", svcPollScript},
-	})
+	out, _, code, err := r.run(ctx, cid, svcPollLimit, []string{"RATCHET_SVC_LOGCAP=" + strconv.Itoa(svcLogCapBytes)}, svcPollScript)
 	if err != nil {
 		return nil, err
 	}
@@ -1065,69 +1233,68 @@ func (r execSvcRuntime) poll(ctx context.Context, cid string) ([]svcObs, error) 
 	return parseSvcPoll(out), nil
 }
 
+func validRunID(s string) bool {
+	return len(s) > 0 && len(s) <= 32 && strings.Trim(s, "0123456789abcdef") == ""
+}
+
 // parseSvcPoll parses the poll script's output, which comes from a container
-// and is untrusted: malformed lines are skipped.
+// and is untrusted: malformed lines are skipped. Live runs (L) come from
+// /proc; exit lines (E) from files the Pod can write, so they are only
+// believed for a run the supervisor launched.
 func parseSvcPoll(out string) []svcObs {
 	var obs []svcObs
-	seen := map[string]bool{}
 	for _, line := range strings.Split(out, "\n") {
+		if len(obs) >= 320 {
+			break
+		}
 		f := strings.Fields(line)
-		if len(f) != 6 || f[0] != "S" || !podsvc.ValidName(f[1]) || seen[f[1]] {
-			continue
-		}
-		if len(f[2]) == 0 || len(f[2]) > 32 || strings.Trim(f[2], "0123456789abcdef") != "" {
-			continue
-		}
-		pid, err := strconv.Atoi(f[3])
-		if err != nil || pid <= 1 {
-			continue
-		}
-		o := svcObs{name: f[1], run: f[2], pid: pid, alive: f[4] == "1"}
-		if f[5] != "-" {
-			c, err := strconv.Atoi(f[5])
+		switch {
+		case len(f) == 4 && f[0] == "L":
+			if !podsvc.ValidName(f[1]) || !validRunID(f[2]) {
+				continue
+			}
+			pid, err := strconv.Atoi(f[3])
+			if err != nil || pid <= 1 {
+				continue
+			}
+			obs = append(obs, svcObs{name: f[1], run: f[2], pid: pid, alive: true})
+		case len(f) == 4 && f[0] == "E":
+			if !podsvc.ValidName(f[1]) || !validRunID(f[2]) {
+				continue
+			}
+			c, err := strconv.Atoi(f[3])
 			if err != nil || c < 0 || c > 255 {
 				continue
 			}
-			o.exit = &c
-		}
-		seen[o.name] = true
-		obs = append(obs, o)
-		if len(obs) >= 64 {
-			break
+			obs = append(obs, svcObs{name: f[1], run: f[2], exit: &c})
 		}
 	}
 	return obs
 }
 
 func (r execSvcRuntime) stop(ctx context.Context, cid, name, run string, pid int) error {
-	_, errOut, code, err := r.exec(ctx, cid, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Env: []string{
-			"RATCHET_SVC_NAME=" + name,
-			"RATCHET_SVC_RUN=" + run,
-			"RATCHET_SVC_PID=" + strconv.Itoa(pid),
-			"RATCHET_SVC_WAIT=" + strconv.Itoa(int(svcStopGrace/(100*time.Millisecond))),
-		},
-		WorkingDir: "/",
-		Cmd:        []string{"bash", "-c", svcStopScript},
-	})
+	_, errOut, code, err := r.run(ctx, cid, svcStopLimit, []string{
+		"RATCHET_SVC_NAME=" + name,
+		"RATCHET_SVC_RUN=" + run,
+		"RATCHET_SVC_PID=" + strconv.Itoa(pid),
+		"RATCHET_SVC_WAIT=" + strconv.Itoa(int(svcStopGrace/(100*time.Millisecond))),
+	}, svcStopScript)
 	if err != nil {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("exit %d: %s", code, firstLineOf(errOut))
+		return fmt.Errorf("exit %d: %s", code, cleanMsg(errOut))
 	}
 	return nil
 }
 
+func (r execSvcRuntime) reap(ctx context.Context, cid string, sid int) error {
+	_, _, _, err := r.run(ctx, cid, svcReapLimit, []string{"RATCHET_SVC_PID=" + strconv.Itoa(sid)}, svcReapScript)
+	return err
+}
+
 func (r execSvcRuntime) readConfig(ctx context.Context, cid string) ([]byte, bool, error) {
-	out, errOut, code, err := r.exec(ctx, cid, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		WorkingDir:   "/",
-		Cmd:          []string{"bash", "-c", svcReadConfigScript},
-	})
+	out, errOut, code, err := r.run(ctx, cid, svcReadLimit, nil, svcReadConfigScript)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1136,19 +1303,15 @@ func (r execSvcRuntime) readConfig(ctx context.Context, cid string) ([]byte, boo
 		return []byte(out), true, nil
 	case 3:
 		return nil, false, nil
+	case 137:
+		return nil, false, errors.New("timed out")
 	default:
-		return nil, false, fmt.Errorf("%s", firstLineOf(errOut))
+		return nil, false, errors.New(cleanMsg(errOut))
 	}
 }
 
 func (r execSvcRuntime) tail(ctx context.Context, cid, name string, lines int) (string, error) {
-	out, _, code, err := r.exec(ctx, cid, ExecConfig{
-		AttachStdout: true,
-		AttachStderr: true,
-		Env:          []string{"RATCHET_SVC_NAME=" + name, "RATCHET_SVC_LINES=" + strconv.Itoa(lines)},
-		WorkingDir:   "/",
-		Cmd:          []string{"bash", "-c", svcTailScript},
-	})
+	out, _, code, err := r.run(ctx, cid, svcTailLimit, []string{"RATCHET_SVC_NAME=" + name, "RATCHET_SVC_LINES=" + strconv.Itoa(lines)}, svcTailScript)
 	if err != nil {
 		return "", err
 	}
@@ -1158,7 +1321,7 @@ func (r execSvcRuntime) tail(ctx context.Context, cid, name string, lines int) (
 	if code != 0 {
 		return "", fmt.Errorf("could not read the log of %s", name)
 	}
-	return strings.ToValidUTF8(out, "\uFFFD"), nil
+	return strings.ToValidUTF8(out, "�"), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1263,10 +1426,31 @@ func (m *SandboxManager) servicesPass(ctx context.Context) {
 		if cid == "" && !sv.known(pod) {
 			continue
 		}
-		tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		sv.tick(tctx, pod, cid)
-		cancel()
+		sv.tickAsync(ctx, pod, cid)
 	}
+}
+
+// tickAsync runs one Pod's tick in its own goroutine, unless the previous
+// one is still running: a slow or stuck Pod never delays the others.
+func (sv *serviceSupervisor) tickAsync(ctx context.Context, pod model.Pod, cid string) {
+	k := podKey(pod)
+	sv.flightMu.Lock()
+	if sv.inflight[k] {
+		sv.flightMu.Unlock()
+		return
+	}
+	sv.inflight[k] = true
+	sv.flightMu.Unlock()
+	go func() {
+		defer func() {
+			sv.flightMu.Lock()
+			delete(sv.inflight, k)
+			sv.flightMu.Unlock()
+		}()
+		tctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		sv.tick(tctx, pod, cid)
+	}()
 }
 
 func (sv *serviceSupervisor) known(pod model.Pod) bool {
@@ -1276,7 +1460,12 @@ func (sv *serviceSupervisor) known(pod model.Pod) bool {
 	if !ok {
 		return false
 	}
-	p.mu.Lock()
+	// A Pod whose lock is held (a tick or request mid-exec) is reported known:
+	// tickAsync then skips it if its tick is still running. The pass itself
+	// never waits on one Pod.
+	if !p.mu.TryLock() {
+		return true
+	}
 	defer p.mu.Unlock()
 	return p.cid != ""
 }

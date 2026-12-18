@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,17 +20,31 @@ import (
 // exec runtime sends, in a throwaway container (with an init, as user 1000,
 // like a Pod), driven through `podman|docker exec` instead of the Docker API.
 // Skipped under -short or without a working runtime. The HTTP part needs
-// python3 in the image: set RATCHET_SVC_TEST_IMAGE (e.g. ratchet-sandbox:latest)
-// or it is skipped on the tmux test image.
+// python3 in the image: RATCHET_SVC_TEST_IMAGE names one; without it the test
+// uses the first of svcTestImages already present locally (never pulled), and
+// else the tmux test image, where the HTTP part is skipped.
+
+// svcTestImages are cached images known to carry python3 and the tools the
+// scripts use (bash, coreutils, setsid).
+var svcTestImages = []string{"localhost/ratchet-shadertest:trixie", "localhost/ratchet-sandbox:latest", "ratchet-sandbox:latest"}
+
+func svcTestImage(rt string) string {
+	if img := os.Getenv("RATCHET_SVC_TEST_IMAGE"); img != "" {
+		return img
+	}
+	for _, img := range svcTestImages {
+		if exec.Command(rt, "image", "inspect", img).Run() == nil {
+			return img
+		}
+	}
+	return tmuxTestImage
+}
 
 func newSvcBox(t *testing.T) (rt, ctr, image string) {
 	t.Helper()
 	tb := newTmuxBox(t) // skips without a runtime; prepares tmuxTestImage
 	rt = tb.rt
-	image = os.Getenv("RATCHET_SVC_TEST_IMAGE")
-	if image == "" {
-		image = tmuxTestImage
-	}
+	image = svcTestImage(rt)
 	ctr = "ratchet-svctest-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	if out, err := exec.Command(rt, "run", "-d", "--rm", "--init", "--name", ctr, "--entrypoint", "sleep", image, "infinity").CombinedOutput(); err != nil {
 		t.Fatalf("%s run: %v: %s", rt, err, out)
@@ -82,7 +97,7 @@ func TestServicesRealContainer(t *testing.T) {
 		}
 		return string(out), 0
 	}
-	_, noPy := sh("1000", "command -v python3")
+	_, noPy := sh(sandboxUserSpec, "command -v python3")
 	hasPy := noPy == 0
 
 	file := `
@@ -114,7 +129,7 @@ service = "web"
 	} else {
 		t.Logf("image %s has no python3: HTTP service part skipped", image)
 	}
-	if out, code := sh("1000", "cat > /workspace/etc/services.toml <<'EOF'\n"+file+"EOF"); code != 0 {
+	if out, code := sh(sandboxUserSpec, "cat > /workspace/etc/services.toml <<'EOF'\n"+file+"EOF"); code != 0 {
 		t.Fatalf("write file: %s", out)
 	}
 
@@ -179,7 +194,7 @@ service = "web"
 	deadline := time.Now().Add(10 * time.Second)
 	var argvOut string
 	for time.Now().Before(deadline) {
-		argvOut, _ = sh("1000", "cat /workspace/argv.out 2>/dev/null")
+		argvOut, _ = sh(sandboxUserSpec, "cat /workspace/argv.out 2>/dev/null")
 		if argvOut != "" {
 			break
 		}
@@ -188,7 +203,7 @@ service = "web"
 	if argvOut != "a b|$(touch /workspace/pwned)|$(touch /workspace/pwned2); x|" {
 		t.Fatalf("argv.out = %q", argvOut)
 	}
-	if out, code := sh("1000", "ls /workspace/pwned /workspace/pwned2 2>&1"); code == 0 {
+	if out, code := sh(sandboxUserSpec, "ls /workspace/pwned /workspace/pwned2 2>&1"); code == 0 {
 		t.Fatalf("a value was evaluated: %s", out)
 	}
 	// The service process sees none of the RATCHET_SVC_* control variables.
@@ -198,7 +213,7 @@ service = "web"
   fi
 done
 echo none`
-	if out, _ := sh("1000", envCheck); strings.TrimSpace(out) != "0" {
+	if out, _ := sh(sandboxUserSpec, envCheck); strings.TrimSpace(out) != "0" {
 		t.Fatalf("service environment has control variables (or no service found): %q", out)
 	}
 
@@ -213,7 +228,7 @@ echo none`
 		get := `exec 3<>/dev/tcp/127.0.0.1/18080 && printf 'GET / HTTP/1.0\r\n\r\n' >&3 && head -1 <&3`
 		deadline := time.Now().Add(20 * time.Second)
 		for {
-			out, _ := sh("1000", get)
+			out, _ := sh(sandboxUserSpec, get)
 			if strings.Contains(out, "200") {
 				break
 			}
@@ -242,8 +257,9 @@ echo none`
 	if s := state(sv2, "crasher"); s.State == podsvc.StateRunning {
 		t.Fatalf("crasher restarted by reconcile: %+v", s)
 	}
-	if out, _ := sh("1000", "cat /tmp/ratchet-services/ticker.run"); !strings.Contains(out, strconv.Itoa(restarted.PID)) {
-		t.Fatalf("run file %q", out)
+	// Liveness is read from /proc, and there is no run file to forge.
+	if out, _ := sh(sandboxUserSpec, "tr '\\0' ' ' < /proc/"+strconv.Itoa(restarted.PID)+"/cmdline; ls /tmp/ratchet-services"); !strings.Contains(out, "ratchet-svc:ticker ticker") || strings.Contains(out, ".run") {
+		t.Fatalf("wrapper or state dir: %q", out)
 	}
 
 	// Stop: TERM to the group; the service is gone and stays stopped.
@@ -268,7 +284,7 @@ echo none`
 	if file2 == file {
 		t.Fatal("test bug: ticker block not removed")
 	}
-	if out, code := sh("1000", "cat > /workspace/etc/services.toml <<'EOF'\n"+file2+"EOF"); code != 0 {
+	if out, code := sh(sandboxUserSpec, "cat > /workspace/etc/services.toml <<'EOF'\n"+file2+"EOF"); code != 0 {
 		t.Fatalf("write file: %s", out)
 	}
 	st, err := sv2.Reload(ctx, pod)
@@ -285,7 +301,7 @@ echo none`
 	}
 
 	// A bad file: reload refuses it and leaves argv running.
-	if out, code := sh("1000", `printf '[[service]]\nname = "BAD"\ncommand = "x"\n' >> /workspace/etc/services.toml`); code != 0 {
+	if out, code := sh(sandboxUserSpec, `printf '[[service]]\nname = "BAD"\ncommand = "x"\n' >> /workspace/etc/services.toml`); code != 0 {
 		t.Fatalf("edit: %s", out)
 	}
 	if _, err := sv2.Reload(ctx, pod); err == nil {
@@ -309,4 +325,219 @@ func state2(t *testing.T, sv *serviceSupervisor, ctx context.Context, pod model.
 	}
 	t.Fatalf("no service %s", name)
 	return podsvc.ServiceStatus{}
+}
+
+// TestServicesRealHostileFiles puts FIFOs and symlinks where the scripts read
+// and write (services.toml, the log, .log.1, an exit file) in one Pod and
+// shows every exec still returns quickly, nothing is left running, and a
+// second Pod's supervision keeps its cadence meanwhile.
+func TestServicesRealHostileFiles(t *testing.T) {
+	rt, ctrA, _ := newSvcBox(t)
+	_, ctrB, _ := newSvcBox(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sh := func(ctr, user, script string) (string, int) {
+		out, err := exec.Command(rt, "exec", "-u", user, ctr, "bash", "-c", script).CombinedOutput()
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return string(out), ee.ExitCode()
+		}
+		if err != nil {
+			t.Fatalf("exec: %v", err)
+		}
+		return string(out), 0
+	}
+	write := func(ctr, body string) {
+		if out, code := sh(ctr, sandboxUserSpec, "cat > /workspace/etc/services.toml <<'EOF'\n"+body+"EOF"); code != 0 {
+			t.Fatalf("write file: %s", out)
+		}
+	}
+	// A writes past the log cap at once, then idles; B just ticks.
+	write(ctrA, `
+[[service]]
+name = "chatty"
+command = "sleep 4; head -c 1500000 /dev/zero | tr '\\0' x; echo; exec sleep 1000"
+`)
+	write(ctrB, `
+[[service]]
+name = "ticker"
+command = "while true; do sleep 0.2; done"
+`)
+
+	// Count execs per container, and time A's.
+	var mu sync.Mutex
+	calls := map[string]int{}
+	var slowest time.Duration
+	base := cliExec(rt)
+	counted := func(ctx context.Context, cid string, cfg ExecConfig) (string, string, int, error) {
+		start := time.Now()
+		so, se, code, err := base(ctx, cid, cfg)
+		mu.Lock()
+		calls[cid]++
+		if d := time.Since(start); cid == ctrA && d > slowest {
+			slowest = d
+		}
+		mu.Unlock()
+		return so, se, code, err
+	}
+	sv := newServiceSupervisor(execSvcRuntime{exec: counted})
+	podA := model.Pod{ID: "hostile", Slug: "hostile"}
+	podB := model.Pod{ID: "calm", Slug: "calm"}
+	sv.running = func(_ context.Context, p model.Pod) (string, error) {
+		if p.ID == podA.ID {
+			return ctrA, nil
+		}
+		return ctrB, nil
+	}
+	sv.ensure = sv.running
+	sv.locked = func(model.Pod) bool { return false }
+	sv.noteBoot(podA, ctrA)
+	sv.noteBoot(podB, ctrB)
+	// The supervision loop: both Pods every 250ms, as servicesPass does.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tk := time.NewTicker(250 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				sv.tickAsync(ctx, podA, ctrA)
+				sv.tickAsync(ctx, podB, ctrB)
+			}
+		}
+	}()
+	defer func() { cancel(); <-done }()
+	status := func(p model.Pod, name string) podsvc.ServiceStatus {
+		st, err := sv.Status(ctx, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range st.Services {
+			if s.Name == name {
+				return s
+			}
+		}
+		return podsvc.ServiceStatus{}
+	}
+	waitRunning := func(p model.Pod, name string) {
+		deadline := time.Now().Add(30 * time.Second)
+		for status(p, name).State != podsvc.StateRunning {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s never running: %+v", name, status(p, name))
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	waitRunning(podA, "chatty")
+	waitRunning(podB, "ticker")
+
+	// Traps in A: FIFOs at .log.1, an exit file and (later) the services file
+	// and the live log; a symlink exit file to a FIFO.
+	if out, code := sh(ctrA, sandboxUserSpec, `set -e
+l=/workspace/var/log/services
+mkfifo $l/chatty.log.1 /tmp/ratchet-services/chatty.exit /tmp/fifo
+ln -s /tmp/fifo /tmp/ratchet-services/ghost.exit`); code != 0 {
+		t.Fatalf("traps: %s", out)
+	}
+	mu.Lock()
+	b0 := calls[ctrB]
+	mu.Unlock()
+	t0 := time.Now()
+
+	// The oversized log is rotated past the FIFO: .log.1 becomes a regular
+	// copy and the log is truncated.
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		out, _ := sh(ctrA, sandboxUserSpec, `l=/workspace/var/log/services; stat -c '%F %s' $l/chatty.log.1 $l/chatty.log`)
+		if strings.HasPrefix(out, "regular file") {
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			f := strings.Fields(lines[len(lines)-1])
+			if n, _ := strconv.Atoi(f[len(f)-1]); len(lines) != 2 || n > svcLogCapBytes {
+				t.Fatalf("log not truncated: %s", out)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log never rotated: %s", out)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if s := status(podA, "chatty"); s.State != podsvc.StateRunning {
+		t.Fatalf("chatty after rotation: %+v", s)
+	}
+
+	// The live log replaced by a FIFO: logs and polls still return.
+	if out, code := sh(ctrA, sandboxUserSpec, `l=/workspace/var/log/services/chatty.log; rm -f $l && mkfifo $l`); code != 0 {
+		t.Fatalf("fifo log: %s", out)
+	}
+	start := time.Now()
+	if _, err := sv.Logs(ctx, podA, "chatty", 10); err != nil {
+		t.Logf("logs on a FIFO: %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("logs on a FIFO took %v", d)
+	}
+
+	// The services file replaced by a FIFO, then by a symlink to one: reload
+	// refuses it quickly and changes nothing.
+	for _, trap := range []string{
+		`f=/workspace/etc/services.toml; rm -f $f && mkfifo $f`,
+		`f=/workspace/etc/services.toml; rm -f $f && ln -s /tmp/fifo $f`,
+		`f=/workspace/etc/services.toml; rm -f $f && ln -s /dev/zero $f`,
+	} {
+		if out, code := sh(ctrA, sandboxUserSpec, trap); code != 0 {
+			t.Fatalf("trap %q: %s", trap, out)
+		}
+		start := time.Now()
+		_, err := sv.Reload(ctx, podA)
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("reload with %q: %v", trap, err)
+		}
+		if d := time.Since(start); d > 5*time.Second {
+			t.Fatalf("reload with %q took %v", trap, d)
+		}
+	}
+	if s := status(podA, "chatty"); s.State != podsvc.StateRunning {
+		t.Fatalf("chatty after bad reloads: %+v", s)
+	}
+	time.Sleep(3 * time.Second)
+
+	// B kept its cadence: a poll every 2s through all of it.
+	elapsed := time.Since(t0)
+	mu.Lock()
+	bn := calls[ctrB] - b0
+	worst := slowest
+	mu.Unlock()
+	if want := int(elapsed/svcPollEvery) - 2; bn < want {
+		t.Fatalf("B had %d execs in %v, want at least %d", bn, elapsed, want)
+	}
+	if worst > 5*time.Second {
+		t.Fatalf("an exec in A took %v", worst)
+	}
+	t.Logf("B: %d polls in %v; slowest exec in A: %v", bn, elapsed.Round(time.Millisecond), worst.Round(time.Millisecond))
+
+	// A helper that does block is killed in the container by its timeout.
+	start = time.Now()
+	_, _, code, err := execSvcRuntime{exec: base}.run(ctx, ctrA, time.Second, nil, "cat /tmp/fifo")
+	if err != nil || code != 137 || time.Since(start) > 4*time.Second {
+		t.Fatalf("blocked helper: code %d err %v after %v", code, err, time.Since(start))
+	}
+
+	// Nothing of ours is left running in A: only the init, the box's sleep
+	// and chatty's wrapper and sleep.
+	out, _ := sh(ctrA, "0", `for p in /proc/[0-9]*; do [ "${p#/proc/}" = "$$" ] && continue; read -r c < $p/comm 2>/dev/null || continue; echo "$c"; done | sort | uniq -c`)
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			continue
+		}
+		switch f[1] {
+		case "sleep", "bash", "catatonit", "tini", "docker-init", "podman-init", "init", "sort", "uniq":
+		default:
+			t.Fatalf("left running in A: %s\n%s", f[1], out)
+		}
+	}
 }

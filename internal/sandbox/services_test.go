@@ -33,6 +33,11 @@ type fakeSvcRuntime struct {
 	launches  []string // "cid/name"
 	stops     []string
 	launchErr error
+	reaps     []int
+	pollErr   error
+	readErr   error
+	polls     int
+	block     map[string]chan struct{} // cid -> poll and read block until closed
 }
 
 func newFakeSvcRuntime() *fakeSvcRuntime {
@@ -86,12 +91,33 @@ func (f *fakeSvcRuntime) launch(_ context.Context, cid string, _ model.Pod, s po
 	return f.nextPID, nil
 }
 
-func (f *fakeSvcRuntime) poll(_ context.Context, cid string) ([]svcObs, error) {
+func (f *fakeSvcRuntime) wait(ctx context.Context, cid string) {
+	f.mu.Lock()
+	ch := f.block[cid]
+	f.mu.Unlock()
+	if ch != nil {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+	}
+}
+
+func (f *fakeSvcRuntime) poll(ctx context.Context, cid string) ([]svcObs, error) {
+	f.wait(ctx, cid)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.polls++
+	if f.pollErr != nil {
+		return nil, f.pollErr
+	}
 	var out []svcObs
 	for n, r := range f.ctr(cid).runs {
-		out = append(out, svcObs{name: n, run: r.run, pid: r.pid, alive: r.alive, exit: r.exit})
+		if r.alive {
+			out = append(out, svcObs{name: n, run: r.run, pid: r.pid, alive: true})
+		} else if r.exit != nil {
+			out = append(out, svcObs{name: n, run: r.run, exit: r.exit})
+		}
 	}
 	return out, nil
 }
@@ -109,14 +135,25 @@ func (f *fakeSvcRuntime) stop(_ context.Context, cid, name, run string, pid int)
 	return nil
 }
 
-func (f *fakeSvcRuntime) readConfig(_ context.Context, cid string) ([]byte, bool, error) {
+func (f *fakeSvcRuntime) readConfig(ctx context.Context, cid string) ([]byte, bool, error) {
+	f.wait(ctx, cid)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.readErr != nil {
+		return nil, false, f.readErr
+	}
 	c := f.ctr(cid).config
 	if c == nil {
 		return nil, false, nil
 	}
 	return []byte(*c), true, nil
+}
+
+func (f *fakeSvcRuntime) reap(_ context.Context, cid string, sid int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reaps = append(f.reaps, sid)
+	return nil
 }
 
 func (f *fakeSvcRuntime) tail(_ context.Context, cid, name string, lines int) (string, error) {
@@ -420,6 +457,13 @@ func TestServicesStartBootsPod(t *testing.T) {
 	if h.ensures != 1 {
 		t.Fatal("start did not boot")
 	}
+	// The explicit start ran at once; the autostart waits for the supervision
+	// tick (never a request's context).
+	h.wantState("manual", podsvc.StateRunning)
+	if h.rt.launchCount("web") != 0 {
+		t.Fatal("a request ran the autostart")
+	}
+	h.tick()
 	// The boot ran the autostart too, and the explicit start added manual.
 	h.wantState("web", podsvc.StateRunning)
 	h.wantState("manual", podsvc.StateRunning)
@@ -623,10 +667,26 @@ func TestServicesLaunchFailure(t *testing.T) {
 	h.rt.setConfig("c1", svcFile)
 	h.rt.launchErr = errors.New("exec create: boom\nmore")
 	h.boot("c1")
-	s := h.wantState("web", podsvc.StateFailed)
+	// A failed launch is retried with backoff, then given up.
+	s := h.wantState("web", podsvc.StateBackoff)
 	if !strings.Contains(s.Message, "boom") || strings.Contains(s.Message, "more") {
 		t.Fatalf("message = %q", s.Message)
 	}
+	for i := 0; i < svcMaxQuickFails && h.svc("web").State == podsvc.StateBackoff; i++ {
+		h.advance(svcBackoffMax)
+	}
+	s = h.wantState("web", podsvc.StateFailed)
+	if !strings.Contains(s.Message, "gave up") {
+		t.Fatalf("message = %q", s.Message)
+	}
+	// A transient failure recovers on the next attempt.
+	h2 := newSvcHarness(t)
+	h2.rt.setConfig("c1", svcFile)
+	h2.rt.launchErr = errors.New("busy")
+	h2.boot("c1")
+	h2.rt.launchErr = nil
+	h2.advance(svcBackoffMax)
+	h2.wantState("web", podsvc.StateRunning)
 }
 
 func TestServicesStatusHidesEnvValues(t *testing.T) {
@@ -644,19 +704,212 @@ func TestServicesStatusHidesEnvValues(t *testing.T) {
 
 func TestParseSvcPollHostile(t *testing.T) {
 	out := strings.Join([]string{
-		"S web abcd 42 1 -",
-		"S web abcd 43 1 -",     // duplicate name: ignored
-		"S BAD abcd 44 1 -",     // bad name
-		"S x zz 45 1 -",         // bad run id
-		"S y abcd 1 1 -",        // pid 1 never trusted
-		"S z abcd 46 0 999",     // exit out of range
-		"S q abcd 47 0 7 extra", // wrong field count
+		"L web abcd 42",
+		"L BAD abcd 44",     // bad name
+		"L x zz 45",         // bad run id
+		"L y abcd 1",        // pid 1 never trusted
+		"L q abcd 47 extra", // wrong field count
+		"E z abcd 999",      // exit out of range
+		"E z abcd -1",       // exit out of range
+		"E z abcd",          // missing code
+		"S web abcd 42 1 -", // old format
 		"garbage",
-		"S ok ef01 48 0 3",
+		"E ok ef01 3",
 	}, "\n")
 	obs := parseSvcPoll(out)
-	if len(obs) != 2 || obs[0].name != "web" || obs[0].pid != 42 || !obs[0].alive || obs[1].name != "ok" || *obs[1].exit != 3 {
+	if len(obs) != 2 || obs[0].name != "web" || obs[0].pid != 42 || !obs[0].alive ||
+		obs[1].name != "ok" || obs[1].alive || obs[1].exit == nil || *obs[1].exit != 3 {
 		t.Fatalf("obs = %+v", obs)
+	}
+	// The output is capped.
+	big := strings.Repeat("L web abcd 42\n", 10000)
+	if n := len(parseSvcPoll(big)); n > 320 {
+		t.Fatalf("%d observations from a flood", n)
+	}
+}
+
+func TestServicesPollBackoffOnErrors(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	h.rt.pollErr = errors.New("exec: timed out")
+	before := h.rt.polls
+	// Ten minutes of one-second ticks with a failing poll cost far fewer than
+	// one poll per tick.
+	for i := 0; i < 600; i++ {
+		h.advance(time.Second)
+	}
+	n := h.rt.polls - before
+	if n == 0 || n > 20 {
+		t.Fatalf("%d polls in 600 ticks while polls fail", n)
+	}
+	// Once polls work again the cadence returns.
+	h.rt.pollErr = nil
+	h.advance(svcMaxPollBackoff)
+	before = h.rt.polls
+	for i := 0; i < 10; i++ {
+		h.advance(time.Second)
+	}
+	if n := h.rt.polls - before; n < 4 {
+		t.Fatalf("%d polls in 10s after recovery", n)
+	}
+}
+
+func TestServicesStatusNeverRunsAutostart(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.cid = "c1"
+	h.sv.noteBoot(h.pod, "c1")
+	// A request whose client went away must not consume the boot.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := h.sv.Status(ctx, h.pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.sv.Action(ctx, h.pod, "manual", "start"); err != nil {
+		t.Fatal(err)
+	}
+	if h.rt.launchCount("web") != 0 {
+		t.Fatal("a request ran the autostart")
+	}
+	h.tick()
+	h.wantState("web", podsvc.StateRunning)
+	h.wantState("job", podsvc.StateRunning)
+}
+
+func TestServicesBootRetriesOnReadError(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.rt.readErr = errors.New("timed out")
+	h.boot("c1")
+	if len(h.rt.launches) != 0 {
+		t.Fatal("launched without a file")
+	}
+	h.rt.readErr = nil
+	h.advance(500 * time.Millisecond) // not yet due
+	if len(h.rt.launches) != 0 {
+		t.Fatal("retried before the backoff")
+	}
+	h.advance(time.Second)
+	h.wantState("web", podsvc.StateRunning)
+	if h.rt.launchCount("web") != 1 {
+		t.Fatalf("launches: %v", h.rt.launches)
+	}
+	// A file that does not parse is not retried: it is the bot's to fix.
+	h2 := newSvcHarness(t)
+	h2.rt.setConfig("c1", "[[service]]\nname=")
+	h2.boot("c1")
+	if h2.sv.pendingFor(h2.pod, "c1") {
+		t.Fatal("a parse error left the boot pending")
+	}
+}
+
+func TestServicesReapWhenWrapperGone(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	pid := h.svc("web").PID
+	// The wrapper vanished without an exit file (killed): its session is
+	// reaped and the run counts as killed.
+	h.rt.mu.Lock()
+	h.rt.ctrs["c1"].runs["web"].alive = false
+	h.rt.mu.Unlock()
+	h.advance(2 * time.Second)
+	if len(h.rt.reaps) != 1 || h.rt.reaps[0] != pid {
+		t.Fatalf("reaps = %v, want [%d]", h.rt.reaps, pid)
+	}
+	if s := h.svc("web"); s.State != podsvc.StateBackoff || s.LastExitCode != nil {
+		t.Fatalf("web = %+v", s)
+	}
+}
+
+func TestServicesDeletedStateCannotDuplicate(t *testing.T) {
+	// Liveness is what /proc shows: an exit file forged for another run, or
+	// none at all, never makes a live run look dead.
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.boot("c1")
+	code := 0
+	h.rt.mu.Lock()
+	h.rt.ctrs["c1"].runs["forged"] = &fakeRun{run: "0000", exit: &code}
+	h.rt.mu.Unlock()
+	for i := 0; i < 30; i++ {
+		h.advance(2 * time.Second)
+	}
+	if h.rt.launchCount("web") != 1 {
+		t.Fatalf("web launched %d times", h.rt.launchCount("web"))
+	}
+}
+
+func TestServicesEventCarriesNoText(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile)
+	h.rt.launchErr = errors.New("secret-ish \x1b[31m stderr")
+	h.boot("c1")
+	for _, ev := range h.events {
+		b, _ := json.Marshal(ev)
+		if strings.Contains(string(b), "secret") || strings.Contains(string(b), "message") {
+			t.Fatalf("event carries text: %s", b)
+		}
+	}
+	// The owner's GET has it, cleaned.
+	if m := h.svc("web").Message; !strings.Contains(m, "secret") || strings.ContainsRune(m, 0x1b) {
+		t.Fatalf("message = %q", m)
+	}
+}
+
+func TestServicesSlowPodDoesNotStallOthers(t *testing.T) {
+	rt := newFakeSvcRuntime()
+	rt.block = map[string]chan struct{}{"slow": make(chan struct{})}
+	rt.setConfig("slow", svcFile)
+	rt.setConfig("fast", svcFile)
+	sv := newServiceSupervisor(rt)
+	sv.notify = func(podsvc.Event) {}
+	slow := model.Pod{ID: "a", Slug: "a"}
+	fast := model.Pod{ID: "b", Slug: "b"}
+	sv.noteBoot(slow, "slow")
+	sv.noteBoot(fast, "fast")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sv.tickAsync(ctx, slow, "slow") // blocks reading its file
+	for i := 0; i < 3; i++ {
+		sv.tickAsync(ctx, slow, "slow") // skipped: still in flight
+	}
+	sv.tickAsync(ctx, fast, "fast")
+	deadline := time.Now().Add(5 * time.Second)
+	for rt.launchCount("web") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the fast pod was not supervised while the slow one hung")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !sv.known(slow) {
+		t.Fatal("known() must not wait on a busy pod")
+	}
+	sv.flightMu.Lock()
+	n := len(sv.inflight)
+	sv.flightMu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d ticks in flight, want only the slow pod's", n)
+	}
+	close(rt.block["slow"])
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		sv.flightMu.Lock()
+		n = len(sv.inflight)
+		sv.flightMu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the slow tick never finished")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if len(rt.launches) != 4 { // web and job in each pod, once
+		t.Fatalf("launches = %v", rt.launches)
 	}
 }
 
