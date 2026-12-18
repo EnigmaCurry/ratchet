@@ -17008,6 +17008,7 @@ function applyUnlockedPodState(podId, res) {
         const sel = selectBotInTileTree(state.tileRoot, state.focusedTileId, pick.id, podId);
         state.tileRoot = sel.root;
         state.focusedTileId = sel.focusedTileId;
+        state.focusedToolTileId = ""; // a chat takes focus
       }
       reconcileTileTreeWithPods({ preferredPodId: podId });
       for (const bid of getVisibleTileBotIds()) {
@@ -18380,6 +18381,7 @@ async function refreshPods() {
       const sel = selectBotInTileTree(state.tileRoot, state.focusedTileId, deepBot.id, pod ? pod.id : "");
       state.tileRoot = sel.root;
       state.focusedTileId = sel.focusedTileId;
+      state.focusedToolTileId = ""; // a chat takes focus
       state.selectedBotId = deepBot.id;
       state.selectedLockedPodId = null;
     } else {
@@ -18463,6 +18465,7 @@ async function handleUnlockDeepLink() {
       const leaf = createTileLeaf("", pod.id);
       state.tileRoot = leaf;
       state.focusedTileId = leaf.id;
+      state.focusedToolTileId = ""; // a chat takes focus
       state.selectedBotId = null;
       state.selectedLockedPodId = pod.id;
       state.mountedBotId = null;
@@ -18866,9 +18869,10 @@ function selectBot(botId) {
   const res = selectBotInTileTree(state.tileRoot, state.focusedTileId, botId, podId);
   if (res.focusedExisting) {
     state.tileRoot = res.root;
-    if (state.focusedTileId === res.focusedTileId && state.selectedBotId === botId) {
+    if (state.focusedTileId === res.focusedTileId && state.selectedBotId === botId && !state.focusedToolTileId) {
       return;
     }
+    // focusTile also takes the focus from a tool tile that had it.
     focusTile(res.focusedTileId);
     return;
   }
@@ -18884,6 +18888,8 @@ function selectBot(botId) {
 
   state.tileRoot = res.root;
   state.focusedTileId = res.focusedTileId;
+  // A chat takes the focus: a tool tile that had it lets go of its highlight.
+  state.focusedToolTileId = "";
   state.selectedBotId = botId;
   state.selectedLockedPodId = null;
   state.mountedBotId = botId;
@@ -26542,6 +26548,8 @@ function wireChatTileDragAndFocus() {
       state.tileRoot = res.root;
       state.focusedTileId = res.focusedTileId;
     }
+    // The dropped chat takes the focus from any tool tile.
+    state.focusedToolTileId = "";
 
     syncFocusedSelectionFromTileTree();
     state.mountedBotId = state.selectedBotId || null;
@@ -32874,6 +32882,7 @@ function togglePod(id) {
       const leaf = createTileLeaf("", id);
       state.tileRoot = leaf;
       state.focusedTileId = leaf.id;
+      state.focusedToolTileId = ""; // a chat takes focus
       state.selectedBotId = null;
       state.selectedLockedPodId = id;
       state.mountedBotId = null;
@@ -33360,6 +33369,7 @@ async function init() {
         const leaf = createTileLeaf("", lockedPods[0].id);
         state.tileRoot = leaf;
         state.focusedTileId = leaf.id;
+        state.focusedToolTileId = ""; // a chat takes focus
         state.selectedBotId = null;
         state.selectedLockedPodId = lockedPods[0].id;
         state.mountedBotId = null;
