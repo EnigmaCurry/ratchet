@@ -848,7 +848,8 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   from one listing: a folder is fetched once, and a refresh or auto-refresh
   redraws every view of the Pod. Everything the sidebar's Files does works in
   a tile on that tile's own view and Pod: multi-select, the context menu,
-  rename, delete, drag-move (also between two views of one Pod), uploads
+  rename, delete, drag-move (also between two views of one Pod; a drag from
+  one Pod's Files to another Pod's is refused), uploads
   dropped from the desktop, markdown links (they open in the same tile),
   images, video and the gallery. Tree mode (Auto / Docked / Toggle), tree
   collapse and tree width are one preference for all views; Auto picks docked
@@ -867,7 +868,9 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   re-attaches, never starting tmux by itself, and Files tiles list the Pod
   again. **Deleted Pod:** its tool
   tiles are removed (a following tile moves to the Pod of the chat that has
-  the focus afterwards, and goes too when no chat or Pod is left).
+  the focus afterwards, and goes too when no chat or Pod is left), and its Files cache and views are dropped.
+  A Files view whose folder was deleted (also while its tile was hidden)
+  goes back to the root's gallery.
   **Narrow windows and phones** show one tile, the focused chat: tool tiles stay
   in the layout but are not shown until the window is wide again, and
   Shift+click there opens the sidebar's terminal or Files instead.
