@@ -1925,6 +1925,18 @@ storageWrites = 0;
   assert.equal(ev.defaultPrevented, false);
   sidebarSlot.dispatch("dragend", makeDragEvent(sidebarRowA, 0, 0, dt));
 }
+// A chat dropped on a chat's edge takes the focus from a focused tool tile.
+{
+  sandbox.state.focusedToolTileId = "tt";
+  const dt = makeDataTransfer();
+  sidebarSlot.dispatch("dragstart", makeDragEvent(makeSidebarBotRow("bot-c"), 10, 10, dt));
+  mainEl.dispatch("drop", makeDragEvent(chatA, ...ZONES_XY.bottom, dt));
+  const dropped = sandbox.findTileLeafByBotId(sandbox.state.tileRoot, "bot-c");
+  assert.ok(dropped, "the dropped chat is in the grid");
+  assert.equal(sandbox.state.focusedTileId, dropped.id, "the dropped chat has the focus");
+  assert.equal(sandbox.state.focusedToolTileId, "", "the tool tile lets go of its focus");
+  sidebarSlot.dispatch("dragend", makeDragEvent(sidebarRowA, 0, 0, dt));
+}
 `
 	cmd := exec.Command(nodeBin, "-e", script)
 	cmd.Env = append(

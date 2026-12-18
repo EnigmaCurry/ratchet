@@ -223,7 +223,7 @@ if ! tmux -S "$SOCK" has-session -t "=$VIEW" 2>/dev/null; then
   if [ "$VIEW" != "v-sidebar" ] && [ -n "$MAINGROUP" ]; then
     TILES=$(tmux -S "$SOCK" list-sessions -F '#{session_group}:#{session_name}' 2>/dev/null |
       while IFS=: read -r grp name; do
-        case "$name" in v-sidebar) ;; v-*) [ "$grp" = "$MAINGROUP" ] && [ "$name" != "$VIEW" ] && echo x ;; esac
+        case "$name" in v-sidebar) ;; v-*) [ "$grp" = "$MAINGROUP" ] && echo x ;; esac
       done | wc -l)
   fi
   MAINWIN=$(tmux -S "$SOCK" display-message -p -t '=main:' '#{window_index}' 2>/dev/null)

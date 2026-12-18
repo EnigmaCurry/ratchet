@@ -147,7 +147,7 @@ func TestTerminalViewScriptContents(t *testing.T) {
 			// A grid tile's view opens a new window when another tile's view
 			// exists, even detached; the sidebar's view is left out both ways.
 			`if [ "$VIEW" != "v-sidebar" ] && [ -n "$MAINGROUP" ]; then`,
-			`case "$name" in v-sidebar) ;; v-*) [ "$grp" = "$MAINGROUP" ] && [ "$name" != "$VIEW" ] && echo x ;; esac`,
+			`case "$name" in v-sidebar) ;; v-*) [ "$grp" = "$MAINGROUP" ] && echo x ;; esac`,
 			`if [ "${OTHERS:-0}" -gt 0 ] || [ "${TILES:-0}" -gt 0 ]; then`,
 			`[ $((NOW - last)) -gt 604800 ]`,
 			`[ "$name" = "$VIEW" ] && continue`,
