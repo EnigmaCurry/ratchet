@@ -25932,7 +25932,7 @@ async function confirmWorkspaceDelete() {
   try {
     const res = await api(`/api/pods/${encodeURIComponent(op.podId)}/workspace/delete`, {
       method: "POST",
-      body: JSON.stringify({ paths: op.paths }),
+      body: { paths: op.paths },
     });
     const deleted = Array.isArray(res && res.deleted) && res.deleted.length ? res.deleted : op.paths;
     pendingWsModalOp = null;
@@ -26023,7 +26023,7 @@ async function submitWorkspaceRename(form) {
   try {
     const res = await api(`/api/pods/${encodeURIComponent(op.podId)}/workspace/rename`, {
       method: "POST",
-      body: JSON.stringify({ path: op.path, new_name: newName }),
+      body: { path: op.path, new_name: newName },
     });
     const toPath = (res && (res.to || res.path)) || `${parentDir(op.path)}/${newName}`;
     pendingWsModalOp = null;
@@ -26073,7 +26073,7 @@ async function confirmWorkspaceMove() {
   try {
     const res = await api(`/api/pods/${encodeURIComponent(op.podId)}/workspace/move`, {
       method: "POST",
-      body: JSON.stringify({ paths: op.paths, dest_dir: op.destDir }),
+      body: { paths: op.paths, dest_dir: op.destDir },
     });
     const moved = Array.isArray(res && res.moved)
       ? res.moved

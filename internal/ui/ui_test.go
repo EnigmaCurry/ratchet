@@ -6538,7 +6538,9 @@ const sandbox = {
   },
   api: async (url, init = {}) => {
     const method = (init && init.method) || "GET";
-    const body = init && init.body ? JSON.parse(init.body) : null;
+    // api() takes the body as an object and encodes it itself.
+    const body = init && init.body !== undefined ? init.body : null;
+    assert.ok(body === null || typeof body === "object", "api() is given an object body, not a JSON string: " + url);
     apiCalls.push({ method, url, body });
     if (nextApiOverride) {
       const fn = nextApiOverride;
