@@ -1,0 +1,268 @@
+package server_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/EnigmaCurry/ratchet/internal/auth"
+	"github.com/EnigmaCurry/ratchet/internal/config"
+	"github.com/EnigmaCurry/ratchet/internal/model"
+	"github.com/EnigmaCurry/ratchet/internal/podsvc"
+	"github.com/EnigmaCurry/ratchet/internal/sandbox"
+	"github.com/EnigmaCurry/ratchet/internal/server"
+	"github.com/EnigmaCurry/ratchet/internal/store"
+	"github.com/EnigmaCurry/ratchet/internal/vault"
+)
+
+// svcSandbox adds the pod services methods to the shared fake sandbox.
+type svcSandbox struct {
+	*fakeSandbox
+	smu     sync.Mutex
+	calls   []string
+	nextErr error
+}
+
+func (f *svcSandbox) record(c string) error {
+	f.smu.Lock()
+	defer f.smu.Unlock()
+	f.calls = append(f.calls, c)
+	err := f.nextErr
+	f.nextErr = nil
+	return err
+}
+
+func (f *svcSandbox) callList() []string {
+	f.smu.Lock()
+	defer f.smu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+func svcStatus(pod model.Pod) podsvc.Status {
+	return podsvc.Status{PodID: pod.ID, ContainerRunning: true, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true,
+		Services: []podsvc.ServiceStatus{{Name: "web", State: podsvc.StateRunning, Port: 8000}},
+		Views:    []podsvc.View{{Name: "site", Service: "web", Port: 8000, Path: "/", Mode: "iframe"}}}
+}
+
+func (f *svcSandbox) PodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
+	return svcStatus(pod), f.record("status " + pod.ID)
+}
+
+func (f *svcSandbox) ReloadPodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
+	return svcStatus(pod), f.record("reload " + pod.ID)
+}
+
+func (f *svcSandbox) PodServiceAction(_ context.Context, pod model.Pod, name, action string) (podsvc.Status, error) {
+	return svcStatus(pod), f.record(action + " " + pod.ID + " " + name)
+}
+
+func (f *svcSandbox) PodServiceLogs(_ context.Context, pod model.Pod, name string, lines int) (string, error) {
+	return "hello\n", f.record(fmt.Sprintf("logs %s %s %d", pod.ID, name, lines))
+}
+
+func TestPodServicesAPI(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ratchet.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	cfg := config.Config{AuthMode: "proxy", AuthUserHeader: "X-Forwarded-User", DefaultAutoLockS: 43200, MaxBotHops: 12}
+	sb := &svcSandbox{fakeSandbox: newFakeSandbox()}
+	srv := server.New(server.Deps{
+		Cfg:             cfg,
+		Store:           st,
+		Sandbox:         sb,
+		Vault:           vault.New(),
+		AuthMiddleware:  auth.Middleware(cfg.AuthUserHeader, ""),
+		UserFromContext: auth.UserFromContext,
+	})
+	ctx := context.Background()
+	mkUser := func(id string) model.User {
+		u, err := st.EnsureUser(ctx, id, id, model.UserRoleUser)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	owner, editor, viewer, outsider := mkUser("u-owner"), mkUser("u-editor"), mkUser("u-viewer"), mkUser("u-outsider")
+	pod, err := st.CreatePod(ctx, model.Pod{OwnerUserID: owner.ID, CreatedBy: owner.ID, Slug: "svc", DisplayName: "Svc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []struct {
+		u    model.User
+		role model.PodRole
+	}{{owner, model.PodRoleOwner}, {editor, model.PodRoleEditor}, {viewer, model.PodRoleViewer}} {
+		if err := st.SetPodMember(ctx, pod.ID, m.u.ID, m.role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	otherPod, err := st.CreatePod(ctx, model.Pod{OwnerUserID: outsider.ID, CreatedBy: outsider.ID, Slug: "other", DisplayName: "Other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encPod, err := st.CreatePod(ctx, model.Pod{OwnerUserID: owner.ID, CreatedBy: owner.ID, Slug: "enc", DisplayName: "Enc", Encrypted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	do := func(method, user, path string, hdr map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, nil)
+		if user != "" {
+			req.Header.Set("X-Forwarded-User", user)
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		return rr
+	}
+	base := "/api/pods/" + pod.ID + "/services"
+
+	// Roles: GET status and logs are owner-only; actions need editor.
+	cases := []struct {
+		method, path string
+		ok           map[string]bool
+	}{
+		{"GET", base, map[string]bool{owner.ID: true}},
+		{"GET", base + "/web/logs?tail=5", map[string]bool{owner.ID: true}},
+		{"POST", base + "/reload", map[string]bool{owner.ID: true, editor.ID: true}},
+		{"POST", base + "/web/start", map[string]bool{owner.ID: true, editor.ID: true}},
+		{"POST", base + "/web/stop", map[string]bool{owner.ID: true, editor.ID: true}},
+		{"POST", base + "/web/restart", map[string]bool{owner.ID: true, editor.ID: true}},
+	}
+	for _, c := range cases {
+		for _, u := range []model.User{owner, editor, viewer, outsider} {
+			before := len(sb.callList())
+			rr := do(c.method, u.ID, c.path, nil)
+			reached := len(sb.callList()) > before
+			if c.ok[u.ID] {
+				if rr.Code != http.StatusOK || !reached {
+					t.Fatalf("%s %s as %s: %d %s", c.method, c.path, u.ID, rr.Code, rr.Body.String())
+				}
+			} else {
+				if rr.Code != http.StatusNotFound && rr.Code != http.StatusForbidden {
+					t.Fatalf("%s %s as %s: got %d, want 403/404", c.method, c.path, u.ID, rr.Code)
+				}
+				if reached {
+					t.Fatalf("%s %s as %s reached the sandbox", c.method, c.path, u.ID)
+				}
+			}
+		}
+	}
+	if calls := sb.callList(); !strings.Contains(strings.Join(calls, "|"), "logs "+pod.ID+" web 5") {
+		t.Fatalf("calls: %v", calls)
+	}
+
+	// The status body is what the sandbox reported.
+	rr := do("GET", owner.ID, base, nil)
+	var got podsvc.Status
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil || got.PodID != pod.ID || len(got.Views) != 1 {
+		t.Fatalf("status body %s (%v)", rr.Body.String(), err)
+	}
+
+	// Another user's Pod: 404 for its owner-to-be-guessed, never reached.
+	before := len(sb.callList())
+	for _, p := range []string{"/api/pods/" + otherPod.ID + "/services", "/api/pods/" + otherPod.ID + "/services/web/start"} {
+		m := "GET"
+		if strings.HasSuffix(p, "start") {
+			m = "POST"
+		}
+		if rr := do(m, owner.ID, p, nil); rr.Code != http.StatusNotFound {
+			t.Fatalf("%s %s on another user's pod: %d", m, p, rr.Code)
+		}
+	}
+	if len(sb.callList()) != before {
+		t.Fatal("another user's pod reached the sandbox")
+	}
+
+	// No user at all.
+	if rr := do("GET", "", base, nil); rr.Code != http.StatusUnauthorized && rr.Code != http.StatusForbidden {
+		t.Fatalf("anonymous: %d", rr.Code)
+	}
+
+	// CSRF: a cross-origin or cross-site POST is refused before the handler.
+	before = len(sb.callList())
+	for _, hdr := range []map[string]string{
+		{"Origin": "https://evil.example"},
+		{"Sec-Fetch-Site": "cross-site"},
+		{"Sec-Fetch-Site": "same-site"},
+	} {
+		if rr := do("POST", owner.ID, base+"/web/start", hdr); rr.Code != http.StatusForbidden {
+			t.Fatalf("CSRF %v: %d", hdr, rr.Code)
+		}
+		if rr := do("POST", owner.ID, base+"/reload", hdr); rr.Code != http.StatusForbidden {
+			t.Fatalf("CSRF reload %v: %d", hdr, rr.Code)
+		}
+	}
+	if len(sb.callList()) != before {
+		t.Fatal("a cross-site POST reached the sandbox")
+	}
+
+	// Bad names, actions and tail values never reach the sandbox.
+	for _, c := range []struct{ m, p string }{
+		{"POST", base + "/Web/start"},
+		{"POST", base + "/a%2Fb/start"},
+		{"POST", base + "/web/kill"},
+		{"GET", base + "/web/logs?tail=0"},
+		{"GET", base + "/web/logs?tail=100000"},
+		{"GET", base + "/web/logs?tail=x"},
+		{"GET", base + "/..%2Fetc/logs"},
+	} {
+		if rr := do(c.m, owner.ID, c.p, nil); rr.Code < 400 {
+			t.Fatalf("%s %s: %d", c.m, c.p, rr.Code)
+		}
+	}
+	if len(sb.callList()) != before {
+		t.Fatalf("bad input reached the sandbox: %v", sb.callList()[before:])
+	}
+
+	// Locked (encrypted, never unlocked) Pod: GET says locked and nothing
+	// else; actions and logs are 423; the sandbox is never asked.
+	encBase := "/api/pods/" + encPod.ID + "/services"
+	rr = do("GET", owner.ID, encBase, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("locked GET: %d", rr.Code)
+	}
+	got = podsvc.Status{}
+	_ = json.Unmarshal(rr.Body.Bytes(), &got)
+	if !got.Locked || len(got.Services) != 0 || len(got.Views) != 0 {
+		t.Fatalf("locked status: %s", rr.Body.String())
+	}
+	for _, c := range []struct{ m, p string }{
+		{"POST", encBase + "/reload"}, {"POST", encBase + "/web/start"}, {"POST", encBase + "/web/stop"}, {"GET", encBase + "/web/logs"},
+	} {
+		if rr := do(c.m, owner.ID, c.p, nil); rr.Code != http.StatusLocked {
+			t.Fatalf("%s %s on a locked pod: %d", c.m, c.p, rr.Code)
+		}
+	}
+	if len(sb.callList()) != before {
+		t.Fatal("a locked pod reached the sandbox")
+	}
+
+	// Error mapping.
+	for _, c := range []struct {
+		err  error
+		code int
+	}{
+		{sandbox.ErrServiceNotFound, http.StatusNotFound},
+		{sandbox.ErrPodNotRunning, http.StatusConflict},
+		{&podsvc.ParseError{Problems: []string{"bad"}}, http.StatusUnprocessableEntity},
+		{model.ErrPodLocked, http.StatusLocked},
+	} {
+		sb.smu.Lock()
+		sb.nextErr = c.err
+		sb.smu.Unlock()
+		if rr := do("POST", owner.ID, base+"/reload", nil); rr.Code != c.code {
+			t.Fatalf("%v: %d, want %d", c.err, rr.Code, c.code)
+		}
+	}
+}

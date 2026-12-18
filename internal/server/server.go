@@ -287,6 +287,7 @@ func (s *Server) registerRoutes() {
 	authed.HandleFunc("GET /api/pods/{podID}/terminal/ws", s.withPodAccess(model.PodRoleEditor, s.handlePodTerminalWS))
 	authed.HandleFunc("POST /api/pods/{podID}/terminal/stop", s.withPodAccess(model.PodRoleEditor, s.handleStopPodTerminal))
 	authed.HandleFunc("DELETE /api/pods/{podID}/terminal/views/{viewID}", s.withPodAccess(model.PodRoleEditor, s.handleDeletePodTerminalView))
+	s.registerPodServiceRoutes(authed)
 	authed.HandleFunc("POST /api/pods/{podID}/unlock/reup", s.withPodAccess(model.PodRoleOwner, s.handleReupPodUnlock))
 	authed.HandleFunc("POST /api/pods/{podID}/unlock/reup/begin", s.withPodAccess(model.PodRoleOwner, s.handleReupPodUnlockBegin))
 
