@@ -1,0 +1,105 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>ratchet shader harness</title></head>
+<body>
+<canvas id="c"></canvas>
+<script id="ratchet-shader-config" type="text/plain">@@CONFIG@@</script>
+<script>
+// Ratchet shader harness: rendered once by headless Chromium (--dump-dom) in
+// the Pod. It compiles the already-wrapped fragment shader, draws one frame
+// per requested time and reads the pixels back synchronously, writes each
+// frame's RGB bytes (base64, bottom row first) into #ratchet-shader-frame-N
+// and the rest as base64 JSON into #ratchet-shader-result. Nothing is fetched.
+(function () {
+  "use strict";
+  var out = { ok: false };
+  function b64bytes(u8) {
+    var s = "", step = 0x8000;
+    for (var i = 0; i < u8.length; i += step) {
+      s += String.fromCharCode.apply(null, u8.subarray(i, i + step));
+    }
+    return btoa(s);
+  }
+  try {
+    var cfg = JSON.parse(atob(document.getElementById("ratchet-shader-config").textContent.trim()));
+    var w = cfg.width | 0, h = cfg.height | 0;
+    var c = document.getElementById("c");
+    c.width = w; c.height = h;
+    var gl = c.getContext("webgl2", {
+      alpha: false, antialias: false, depth: false, stencil: false,
+      preserveDrawingBuffer: true, premultipliedAlpha: false,
+      powerPreference: "low-power", failIfMajorPerformanceCaveat: false
+    });
+    if (!gl) throw new Error("WebGL2 is not available in this Chromium");
+    var dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    out.renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : String(gl.getParameter(gl.RENDERER));
+    out.version = String(gl.getParameter(gl.VERSION));
+    var vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, "#version 300 es\nin vec2 ratchetPos;\nvoid main() { gl_Position = vec4(ratchetPos, 0.0, 1.0); }\n");
+    gl.compileShader(vs);
+    var fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, cfg.fragment);
+    gl.compileShader(fs);
+    out.compiled = !!gl.getShaderParameter(fs, gl.COMPILE_STATUS);
+    out.compileLog = String(gl.getShaderInfoLog(fs) || "");
+    if (!out.compiled) throw { stage: "compile" };
+    var pr = gl.createProgram();
+    gl.attachShader(pr, vs); gl.attachShader(pr, fs);
+    gl.bindAttribLocation(pr, 0, "ratchetPos");
+    gl.linkProgram(pr);
+    out.linked = !!gl.getProgramParameter(pr, gl.LINK_STATUS);
+    out.linkLog = String(gl.getProgramInfoLog(pr) || "");
+    if (!out.linked) throw { stage: "link" };
+    gl.useProgram(pr);
+    var buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.viewport(0, 0, w, h);
+    var U = function (n) { return gl.getUniformLocation(pr, n); };
+    var uRes = U("iResolution"), uTime = U("iTime"), uDelta = U("iTimeDelta"),
+        uRate = U("iFrameRate"), uFrame = U("iFrame"), uMouse = U("iMouse"), uDate = U("iDate");
+    var rate = cfg.frameRate || 60;
+    gl.uniform3f(uRes, w, h, 1);
+    gl.uniform1f(uDelta, 1 / rate);
+    gl.uniform1f(uRate, rate);
+    gl.uniform4f(uMouse, 0, 0, 0, 0);
+    var px = new Uint8Array(w * h * 4);
+    out.frames = [];
+    for (var i = 0; i < cfg.times.length; i++) {
+      var t = +cfg.times[i];
+      var t0 = performance.now();
+      gl.uniform1f(uTime, t);
+      gl.uniform1i(uFrame, Math.round(t * rate));
+      gl.uniform4f(uDate, 2000, 0, 1, t);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      var ms = performance.now() - t0;
+      if (gl.isContextLost()) throw { stage: "render", message: "the WebGL context was lost while drawing (the GPU process gave up: the shader is too slow or crashed it)" };
+      var err = gl.getError();
+      if (err !== gl.NO_ERROR) throw { stage: "render", message: "WebGL error 0x" + err.toString(16) + " while drawing" };
+      // Pack RGB (alpha is always 1) and emit each frame in its own element,
+      // so no copy of all frames is ever held as one string.
+      var rgb = new Uint8Array(w * h * 3);
+      for (var p = 0, q = 0; p < px.length; p += 4, q += 3) {
+        rgb[q] = px[p]; rgb[q + 1] = px[p + 1]; rgb[q + 2] = px[p + 2];
+      }
+      var fe = document.createElement("pre");
+      fe.id = "ratchet-shader-frame-" + i;
+      fe.textContent = b64bytes(rgb);
+      document.body.appendChild(fe);
+      rgb = null;
+      out.frames.push({ time: t, ms: ms });
+    }
+    out.ok = true;
+  } catch (e) {
+    if (e && e.stage) { out.stage = e.stage; if (e.message) out.error = String(e.message); }
+    else { out.stage = "harness"; out.error = String(e && e.message || e); }
+  }
+  var pre = document.createElement("pre");
+  pre.id = "ratchet-shader-result";
+  pre.textContent = btoa(JSON.stringify(out));
+  document.body.appendChild(pre);
+})();
+</script>
+</body></html>
