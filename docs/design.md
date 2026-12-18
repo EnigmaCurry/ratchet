@@ -869,14 +869,20 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   frames of one page would be two sessions of it, with nothing gained). The
   view showing a Pod is the one the owner last picked (by opening the Pod's
   tile, or with **Show here**) while it can still show the Pod, else the
-  first Preview tile in the page showing it, else the sidebar's. So opening a
+  first Preview tile in the page showing it, else the sidebar's. The
+  sidebar's **Show here** ends when the sidebar moves to another Pod, so
+  coming back to the Pod leaves its page in its tile. So opening a
   Preview tile takes the Pod's preview out of the sidebar, and closing the
   tile gives it back; every other view of the Pod shows "Shown in …" with
   **Show here** (and **Go to it** for a tile). The view that hands a Pod over
   stops its keepalive and closes its socket, and leaves its mode and device
   viewport to the next view: in Live Chrome the next view joins the Pod's
-  running page (no new navigation, its own size sent with the connection);
-  in iframe mode the next view's frame opens a new preview session, so the
+  running page (no new navigation, its own size sent with the connection).
+  The server keeps a Pod's Chrome for only 60 s after its last viewer, so a
+  hand-over older than 50 s navigates to the saved port and path instead,
+  and a join that finds no page (the server answers `stopped` with no port)
+  navigates there too; either way the page loads again from that port and
+  path, not from where it had been browsed to. In iframe mode the next view's frame opens a new preview session, so the
   page loads again. A tile pinned to one Pod talks only to that Pod's
   endpoints whichever Pod is selected; its toolbar buttons act on the tile's
   own controller (found from the host's `data-preview-view`), and the toolbar
