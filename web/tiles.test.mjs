@@ -35,3 +35,190 @@ test("an edge drop moves an open chat and keeps its leaf id", () => {
   assert.equal(res.root.dir, "vertical");
   assert.equal(res.root.b.id, "ca");
 });
+
+const term = (id, podId, extra = {}) => ({ type: "leaf", id, kind: "terminal", podId, ...extra });
+const prev = (id, podId) => ({ type: "leaf", id, kind: "preview", podId });
+
+test("old stored layouts (no kind) load as chat leaves, unchanged", () => {
+  const stored = {
+    type: "split", id: "s1", dir: "horizontal", ratio: 0.6,
+    a: { type: "leaf", id: "ca", botId: "bot-a", podId: "pod-1" },
+    b: { type: "split", id: "s2", dir: "vertical", ratio: 0.3,
+      a: { type: "leaf", id: "cb", botId: "bot-b" },
+      b: { type: "leaf", id: "cl", botId: "", podId: "pod-locked" } },
+  };
+  const root = T.sanitizeTileTreeFromJSON(JSON.parse(JSON.stringify(stored)));
+  assert.deepEqual(root, stored);
+  assert.equal(JSON.stringify(root), JSON.stringify(stored));
+  for (const l of T.collectTileLeaves(root)) {
+    assert.equal(T.tileLeafKind(l), "chat");
+    assert.equal("kind" in l, false);
+  }
+});
+
+test("sanitize keeps tool leaves and their rules", () => {
+  const raw = {
+    type: "split", id: "s1", dir: "horizontal", ratio: 0.5,
+    a: { type: "leaf", id: "ca", botId: "bot-a" },
+    b: { type: "split", id: "s2", dir: "vertical", ratio: 0.5,
+      a: { type: "split", id: "s3", dir: "vertical", ratio: 0.5,
+        a: term("t1", "pod-1", { follow: true }),
+        b: term("t2", "pod-1", { follow: "yes" }) },
+      b: { type: "split", id: "s4", dir: "horizontal", ratio: 0.5,
+        a: { type: "split", id: "s5", dir: "horizontal", ratio: 0.5, a: prev("p1", "pod-1"), b: prev("p2", "pod-1") },
+        b: { type: "split", id: "s6", dir: "horizontal", ratio: 0.5,
+          a: { type: "leaf", id: "x", kind: "bogus", podId: "pod-1" },
+          b: { type: "leaf", id: "y", kind: "files" } } } },
+  };
+  const root = T.sanitizeTileTreeFromJSON(raw);
+  const leaves = T.collectTileLeaves(root);
+  assert.deepEqual(leaves.map((l) => [l.id, T.tileLeafKind(l)]), [["ca", "chat"], ["t1", "terminal"], ["t2", "terminal"], ["p1", "preview"]]);
+  assert.deepEqual(leaves[1], { type: "leaf", id: "t1", kind: "terminal", podId: "pod-1", follow: true });
+  assert.equal("follow" in leaves[2], false); // only `true` turns follow on
+  // A terminal leaf with the id of a chat leaf gets a fresh id.
+  const dup = T.sanitizeTileTreeFromJSON({ type: "split", id: "s", dir: "horizontal", ratio: 0.5, a: { type: "leaf", id: "z", botId: "b" }, b: term("z", "pod-1") });
+  assert.notEqual(dup.b.id, "z");
+});
+
+test("terminal view ids are valid tmux view ids", () => {
+  const ok = /^[A-Za-z0-9_-]{1,40}$/;
+  for (const id of ["leaf-3-abc12", "terminal-12-x9y8z", "", "a b/c;d", "x".repeat(80), "sidebar"]) {
+    const v = T.terminalViewIdForTile(id);
+    assert.match(v, ok, id);
+    assert.notEqual(v, "sidebar");
+  }
+  assert.equal(T.terminalViewIdForTile("terminal-12-x9y8z"), "terminal-12-x9y8z");
+});
+
+test("tool drops: new tiles split, open ones move or swap, never replace", () => {
+  const root = split("s", "horizontal", 0.5, leaf("ca", "bot-a"), leaf("cb", "bot-b"));
+  // New terminal on the right of ca.
+  let r = T.applyToolTileDrop(root, "ca", "ca", "right", { kind: "terminal", podId: "pod-1" });
+  assert.equal(r.changed, true);
+  assert.equal(r.focusedTileId, "ca"); // the chat keeps focus
+  const t1 = T.findTileLeafById(r.root, r.toolTileId);
+  assert.equal(t1.kind, "terminal");
+  assert.equal(t1.podId, "pod-1");
+  // A second terminal for the same Pod is allowed.
+  r = T.applyToolTileDrop(r.root, "ca", "cb", "bottom", { kind: "terminal", podId: "pod-1" });
+  assert.equal(r.changed, true);
+  assert.equal(T.collectToolTileLeaves(r.root, "terminal").length, 2);
+  const t2 = r.toolTileId;
+  // New tool on a center: refused.
+  assert.equal(T.isToolTileDropNoOp(r.root, { kind: "terminal", podId: "pod-1" }, "ca", "center"), true);
+  // An open tool on another tile's center swaps places, ids kept.
+  const sw = T.applyToolTileDrop(r.root, "ca", "ca", "center", { tileId: t2 });
+  assert.equal(sw.changed, true);
+  const order = T.collectTileLeaves(sw.root).map((l) => l.id);
+  assert.deepEqual(order, T.collectTileLeaves(r.root).map((l) => (l.id === "ca" ? t2 : l.id === t2 ? "ca" : l.id)));
+  // Dropping a tool on itself, or isomorphically, is a no-op.
+  assert.equal(T.isToolTileDropNoOp(r.root, { tileId: t2 }, t2, "left"), true);
+  const pair = split("s", "horizontal", 0.7, leaf("ca", "bot-a"), term("tt", "pod-1"));
+  assert.equal(T.isToolTileDropNoOp(pair, { tileId: "tt" }, "ca", "right"), true);
+  assert.equal(T.isToolTileDropNoOp(pair, { tileId: "tt" }, "ca", "left"), false);
+  const moved = T.applyToolTileDrop(pair, "ca", "ca", "bottom", { tileId: "tt" });
+  assert.equal(moved.root.dir, "vertical");
+  assert.equal(moved.root.b.id, "tt");
+  // No tree yet: the tool becomes the root.
+  const fresh = T.applyToolTileDrop(null, "", "", "center", { kind: "terminal", podId: "pod-1" });
+  assert.equal(fresh.root.kind, "terminal");
+});
+
+test("at most one preview per Pod: a second drop moves the first", () => {
+  const root = split("s", "horizontal", 0.5, leaf("ca", "bot-a"), prev("pv", "pod-1"));
+  const r = T.applyToolTileDrop(root, "ca", "ca", "left", { kind: "preview", podId: "pod-1" });
+  assert.equal(r.changed, true);
+  assert.equal(r.toolTileId, "pv");
+  assert.equal(T.collectToolTileLeaves(r.root, "preview").length, 1);
+  assert.equal(r.root.a.id, "pv");
+  const other = T.applyToolTileDrop(root, "ca", "ca", "left", { kind: "preview", podId: "pod-2" });
+  assert.equal(T.collectToolTileLeaves(other.root, "preview").length, 2);
+});
+
+test("chat drops against tool tiles", () => {
+  const root = split("s", "horizontal", 0.5, leaf("ca", "bot-a"), split("s2", "vertical", 0.5, leaf("cb", "bot-b"), term("tt", "pod-1")));
+  // A chat that is not open cannot replace a tool tile.
+  assert.equal(T.isChatTileDropNoOp(root, "bot-c", "tt", "center"), true);
+  // An open chat swaps places with it.
+  const r = T.applyTileDrop(root, "ca", "tt", "center", "bot-a");
+  assert.equal(r.changed, true);
+  assert.equal(r.focusedTileId, "ca");
+  assert.equal(r.root.a.id, "tt");
+  assert.equal(r.root.b.b.id, "ca");
+  // Edges split as usual.
+  const e = T.applyTileDrop(root, "ca", "tt", "right", "bot-c");
+  assert.equal(e.changed, true);
+  assert.equal(T.findTileLeafByBotId(e.root, "bot-c").id, e.focusedTileId);
+  assert.ok(T.findTileLeafById(e.root, "tt"));
+});
+
+test("one chat tile per bot, and select never targets a tool tile", () => {
+  const root = split("s", "horizontal", 0.5, leaf("ca", "bot-a"), term("tt", "pod-1"));
+  const again = T.selectBotInTileTree(root, "ca", "bot-a");
+  assert.equal(again.focusedExisting, true);
+  assert.equal(again.root, root);
+  // A stale tool focus still loads the bot into a chat leaf.
+  const r = T.selectBotInTileTree(root, "tt", "bot-b", "pod-1");
+  assert.equal(r.focusedTileId, "ca");
+  assert.equal(T.findTileLeafById(r.root, "tt").kind, "terminal");
+  assert.equal(T.collectChatTileLeaves(r.root).length, 1);
+  // Only tool tiles open: the chat comes back beside them.
+  const onlyTool = term("tt", "pod-1");
+  const s = T.selectBotInTileTree(onlyTool, "", "bot-b", "pod-1");
+  assert.equal(T.collectChatTileLeaves(s.root).length, 1);
+  assert.equal(T.findTileLeafById(s.root, s.focusedTileId).botId, "bot-b");
+  assert.ok(T.findTileLeafById(s.root, "tt"));
+});
+
+test("closing: tool tiles always, the last chat never", () => {
+  const root = split("s", "horizontal", 0.5, leaf("ca", "bot-a"), split("s2", "vertical", 0.5, term("t1", "pod-1"), term("t2", "pod-1")));
+  const noLast = T.closeTileInTree(root, "ca", "ca");
+  assert.equal(noLast.closedLeaf, null);
+  assert.equal(noLast.root, root);
+  const c = T.closeTileInTree(root, "ca", "t1");
+  assert.equal(c.closedLeaf.id, "t1");
+  assert.equal(c.focusedTileId, "ca");
+  assert.deepEqual(T.collectTileLeaves(c.root).map((l) => l.id), ["ca", "t2"]);
+  // Two chats and a tool: closing the focused chat moves focus to the other chat.
+  const three = split("s", "horizontal", 0.5, leaf("ca", "bot-a"), split("s2", "vertical", 0.5, term("t1", "pod-1"), leaf("cb", "bot-b")));
+  const c2 = T.closeTileInTree(three, "ca", "ca");
+  assert.equal(c2.focusedTileId, "cb");
+  // A lone tool tile closes to an empty tree.
+  assert.equal(T.closeTileInTree(term("t", "pod-1"), "", "t").root, null);
+});
+
+test("reconcile: deleted Pod removes, locked Pod keeps, follow rebinds, one preview", () => {
+  const pods = new Set(["pod-1", "pod-locked"]);
+  const ctx = { podExists: (id) => pods.has(id), followPodId: "pod-1" };
+  const seen = new Set();
+  assert.equal(T.reconcileToolTileLeaf(term("t1", "pod-gone"), ctx, seen), null);
+  const locked = term("t2", "pod-locked");
+  assert.equal(T.reconcileToolTileLeaf(locked, ctx, seen), locked);
+  const fol = T.reconcileToolTileLeaf(term("t3", "pod-gone", { follow: true }), ctx, seen);
+  assert.equal(fol.podId, "pod-1");
+  assert.equal(T.reconcileToolTileLeaf(term("t4", "pod-gone", { follow: true }), { podExists: ctx.podExists, followPodId: "" }, seen), null);
+  assert.ok(T.reconcileToolTileLeaf(prev("p1", "pod-1"), ctx, seen));
+  assert.equal(T.reconcileToolTileLeaf(prev("p2", "pod-1"), ctx, seen), null);
+  assert.equal(T.reconcileToolTileLeaf(leaf("c", "bot"), ctx, seen), null);
+  // Through pruneTileTree, the sibling takes the removed tile's space.
+  const root = split("s", "horizontal", 0.5, leaf("ca", "bot-a"), term("tg", "pod-gone"));
+  const pruned = T.pruneTileTree(root, (l) => (T.isToolTileLeaf(l) ? T.reconcileToolTileLeaf(l, ctx, new Set()) : l));
+  assert.deepEqual(pruned, leaf("ca", "bot-a"));
+});
+
+test("ensureChatTileLeaf keeps a chat in the tree", () => {
+  const withChat = split("s", "horizontal", 0.5, leaf("ca", "bot-a"), term("t", "pod-1"));
+  assert.equal(T.ensureChatTileLeaf(withChat, "bot-b").root, withChat);
+  assert.equal(T.ensureChatTileLeaf(withChat, "bot-b").chatTileId, "ca");
+  const r = T.ensureChatTileLeaf(term("t", "pod-1"), "bot-b", "pod-1");
+  assert.equal(r.added, true);
+  assert.equal(r.root.a.botId, "bot-b");
+  assert.equal(r.root.b.id, "t");
+  assert.equal(T.ensureChatTileLeaf(term("t", "pod-1"), "").chatTileId, "");
+  assert.equal(T.ensureChatTileLeaf(null, "bot-b").root.botId, "bot-b");
+});
+
+test("tree shape tells tool tiles apart by id", () => {
+  assert.notEqual(T.chatTileTreeShape(term("t1", "p")), T.chatTileTreeShape(term("t2", "p")));
+  assert.equal(T.chatTileTreeShape(leaf("x", "bot-a")), T.chatTileTreeShape(leaf("y", "bot-a")));
+});

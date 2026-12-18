@@ -19,6 +19,12 @@ import {
   closeTileInTree,
   pruneTileTree,
   sanitizeTileTreeFromJSON,
+  isToolTileLeaf,
+  isChatTileLeaf,
+  collectChatTileLeaves,
+  firstChatTileLeaf,
+  reconcileToolTileLeaf,
+  ensureChatTileLeaf,
 } from "/tiles.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -213,8 +219,9 @@ const state = {
   selectedBotId: null,
   selectedLockedPodId: null, // locked Pod whose lock screen is shown in #main (while pod.bots === [])
   mountedBotId: null, // single-pane compat tracker (mirrors focused tile's botId)
-  tileRoot: null, // recursive binary split tree: Leaf {type:"leaf",id,botId,podId?} | Split {type:"split",id,dir:"horizontal"|"vertical",ratio,a,b}
-  focusedTileId: "", // leaf id inside tileRoot currently holding focus (drives selectedBotId, Avatar TV, Workspace, hash)
+  tileRoot: null, // recursive binary split tree (contract in /tiles.js): chat Leaf {type:"leaf",id,botId,podId?} | tool Leaf {type:"leaf",id,kind,podId,follow?} | Split {type:"split",id,dir:"horizontal"|"vertical",ratio,a,b}
+  focusedTileId: "", // chat leaf id inside tileRoot currently holding focus (drives selectedBotId, Avatar TV, Workspace, hash)
+  focusedToolTileId: "", // tool leaf (e.g. a terminal tile) holding keyboard focus; never changes the selected bot
   tileCollapsed: false, // true when viewport/#main is too narrow for splits (shows focused leaf only, preserving tileRoot)
   threads: new Map(), // botId -> {messages, checkpoints, pausedEvents, beforeSeq, hasMore, loaded, loading}
   botStates: new Map(), // botId -> {state, current_activity, seq}
@@ -453,13 +460,14 @@ function hydrateTileLayout() {
     if (!parsed || typeof parsed !== "object") return;
     const root = sanitizeTileTreeFromJSON(parsed.tileRoot);
     if (!root) return;
-    const leaves = collectTileLeaves(root);
-    if (!leaves.length) return;
+    const leaves = collectChatTileLeaves(root);
     const wantFocus = typeof parsed.focusedTileId === "string" ? parsed.focusedTileId : "";
-    const focusLeaf = leaves.find((l) => l.id === wantFocus) || leaves[0];
+    // Focus is always a chat leaf; a layout of only tool tiles gets a chat back
+    // when the Pods load (reconcileTileTreeWithPods).
+    const focusLeaf = leaves.find((l) => l.id === wantFocus) || leaves[0] || null;
     state.tileRoot = root;
-    state.focusedTileId = focusLeaf.id;
-    if (focusLeaf.botId) state.selectedBotId = focusLeaf.botId;
+    state.focusedTileId = focusLeaf ? focusLeaf.id : "";
+    if (focusLeaf && focusLeaf.botId) state.selectedBotId = focusLeaf.botId;
   } catch {
     /* malformed persisted layout: ignore */
   }
@@ -1026,8 +1034,12 @@ function getVisibleTileLeaves() {
   const all = collectTileLeaves(state.tileRoot);
   if (!all.length) return [];
   if (state.tileCollapsed || all.length === 1) {
-    const focused = findTileLeafById(state.tileRoot, state.focusedTileId) || all[0];
-    return focused ? [focused] : [];
+    // Narrow windows show one tile: the focused chat. Tool tiles stay in the
+    // tree but are not shown there (the right sidebar's tools serve narrow
+    // windows), unless the tree holds no chat at all.
+    const focused = findTileLeafById(state.tileRoot, state.focusedTileId);
+    const pick = (isChatTileLeaf(focused) && focused) || firstChatTileLeaf(state.tileRoot) || all[0];
+    return pick ? [pick] : [];
   }
   return all;
 }
@@ -1057,14 +1069,16 @@ function isBotVisibleInTiles(botId) {
   return Boolean(botId) && getVisibleTileBotIds().includes(botId);
 }
 
+// The focused tile id always names a chat leaf: it drives the selected bot.
+// A tool tile holds keyboard focus through state.focusedToolTileId instead.
 function syncFocusedSelectionFromTileTree() {
-  const leaves = collectTileLeaves(state.tileRoot);
+  const leaves = collectChatTileLeaves(state.tileRoot);
   if (!leaves.length) {
     state.focusedTileId = "";
     return;
   }
   let focusLeaf = findTileLeafById(state.tileRoot, state.focusedTileId);
-  if (!focusLeaf) {
+  if (!isChatTileLeaf(focusLeaf)) {
     focusLeaf = (state.selectedBotId && findTileLeafByBotId(state.tileRoot, state.selectedBotId)) || leaves[0];
     state.focusedTileId = focusLeaf.id;
   }
@@ -1087,7 +1101,13 @@ function syncFocusedSelectionFromTileTree() {
 // bots & tasks while keeping locked encrypted Pod tiles as scrubbed lock screens.
 function reconcileTileTreeWithPods(opts = {}) {
   const seenKeys = new Set();
+  const toolCtx = {
+    podExists: (podId) => state.pods.some((p) => p.id === podId),
+    followPodId: tileFollowPodId(),
+  };
   const pruned = pruneTileTree(state.tileRoot, (leaf) => {
+    // Tool tiles: gone with their Pod, kept (as a lock screen) while it is locked.
+    if (isToolTileLeaf(leaf)) return reconcileToolTileLeaf(leaf, toolCtx, seenKeys);
     const bot = leaf.botId ? findBot(leaf.botId) : null;
     if (bot) {
       if (bot.archived) return null;
@@ -1123,15 +1143,18 @@ function reconcileTileTreeWithPods(opts = {}) {
   });
 
   state.tileRoot = pruned;
-  if (state.tileRoot) {
+  if (state.tileRoot && collectChatTileLeaves(state.tileRoot).length) {
+    if (state.focusedToolTileId && !findTileLeafById(state.tileRoot, state.focusedToolTileId)) state.focusedToolTileId = "";
     syncFocusedSelectionFromTileTree();
     persistTileLayout();
     persistSelectedBot();
     return;
   }
 
-  // Fallback when no valid tile survived (initial boot or last open bot removed).
+  // Fallback when no chat tile survived (initial boot or last open bot removed):
+  // a chat comes back beside whatever tool tiles are left.
   state.focusedTileId = "";
+  if (state.focusedToolTileId && !findTileLeafById(state.tileRoot, state.focusedToolTileId)) state.focusedToolTileId = "";
   const fallbackBotId = opts.fallbackBotId || state.selectedBotId || "";
   let pick = fallbackBotId ? findBot(fallbackBotId) : null;
   if (pick && (pick.archived || (isTaskBot(pick) && (!findParentBot(pick.id) || findParentBot(pick.id).archived)))) {
@@ -1153,9 +1176,9 @@ function reconcileTileTreeWithPods(opts = {}) {
   }
   if (pick) {
     const pod = findPodForBot(pick.id);
-    const leaf = createTileLeaf(pick.id, pod ? pod.id : "");
-    state.tileRoot = leaf;
-    state.focusedTileId = leaf.id;
+    const res = ensureChatTileLeaf(state.tileRoot, pick.id, pod ? pod.id : "");
+    state.tileRoot = res.root;
+    state.focusedTileId = res.chatTileId;
     state.selectedBotId = pick.id;
     state.selectedLockedPodId = null;
   } else {
@@ -1163,6 +1186,27 @@ function reconcileTileTreeWithPods(opts = {}) {
   }
   persistTileLayout();
   persistSelectedBot();
+}
+
+// The Pod a tool tile with `follow` shows: the focused chat's (also when that
+// Pod is locked and its lock screen is shown), or "" when no chat is focused.
+function tileFollowPodId() {
+  const pod = selectedPod();
+  if (pod) return pod.id;
+  return state.selectedLockedPodId || "";
+}
+
+// The Pod a tool leaf shows now: its own, or the focused chat's when it follows.
+function toolTilePodId(leaf) {
+  if (!leaf) return "";
+  if (leaf.follow) return tileFollowPodId() || leaf.podId || "";
+  return leaf.podId || "";
+}
+
+// Re-points tool tiles that follow the focused chat (cheap when there are none).
+function syncFollowingToolTiles() {
+  if (!collectTileLeaves(state.tileRoot).some((l) => isToolTileLeaf(l) && l.follow)) return;
+  renderMain({ scroll: "keep", onlyTileId: "\u0000follow" });
 }
 
 function syncResponsiveChatTiling() {
@@ -7715,8 +7759,9 @@ function chatMenuButtonHTML(bot, cls) {
 
 function renderTileHeadHTML(leaf, bot, pod) {
   const locked = Boolean(pod && isPodLocked(pod));
-  // × only when there is another tile to fall back to (closeTile refuses the last one).
-  const canClose = collectTileLeaves(state.tileRoot).length > 1;
+  // × only when there is another chat tile to fall back to (closeTile refuses
+  // the last one: the selected bot always has a chat tile).
+  const canClose = collectTileLeaves(state.tileRoot).filter((l) => !l.kind || l.kind === "chat").length > 1;
   const closeBtn = canClose
     ? `<button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="Close pane" aria-label="Close pane">×</button>`
     : "";
@@ -8421,7 +8466,7 @@ function syncSplitRatiosInPlace(mainEl, node) {
 function reconcileMountedTileEl(tileEl, leaf, multiTile, opts = {}) {
   const { bot, pod } = resolveLeafBotAndPod(leaf);
   const locked = Boolean(pod && isPodLocked(pod));
-  const focused = multiTile ? leaf.id === state.focusedTileId : true;
+  const focused = multiTile ? leaf.id === (state.focusedToolTileId || state.focusedTileId) : true;
   tileEl.classList.toggle("is-single", !multiTile);
   tileEl.classList.toggle("is-focused", focused);
   tileEl.dataset.tileId = leaf.id;
@@ -18475,9 +18520,47 @@ function pruneUnfocusedAutoTts() {
   }
 }
 
+// Highlights the tile holding keyboard focus: a tool tile when one has it,
+// else the focused chat.
+function syncTileFocusClasses() {
+  const active = state.focusedToolTileId || state.focusedTileId;
+  $$("#main .chat-tile").forEach((el) => {
+    el.classList.toggle("is-focused", el.dataset.tileId === active);
+  });
+}
+
+// A tool tile takes keyboard focus; the selected bot (and everything that
+// follows it) stays as it is.
+function focusToolTile(tileId) {
+  const leaf = findTileLeafById(state.tileRoot, tileId);
+  if (!isToolTileLeaf(leaf)) return;
+  if (state.focusedToolTileId === leaf.id) return;
+  state.focusedToolTileId = leaf.id;
+  syncTileFocusClasses();
+}
+
+// Removes a tool tile from the grid (the chat focus stays where it is).
+function closeToolTile(leaf) {
+  const res = closeTileInTree(state.tileRoot, state.focusedTileId, leaf.id);
+  if (!res.closedLeaf) return;
+  state.tileRoot = res.root;
+  if (state.focusedToolTileId === leaf.id) state.focusedToolTileId = "";
+  disposeMountedTileEl(leaf.id);
+  persistTileLayout();
+  renderMain({ scroll: "keep" });
+}
+
 function focusTile(tileId, opts = {}) {
   const leaf = findTileLeafById(state.tileRoot, tileId);
   if (!leaf) return;
+  if (isToolTileLeaf(leaf)) {
+    focusToolTile(leaf.id);
+    return;
+  }
+  if (state.focusedToolTileId) {
+    state.focusedToolTileId = "";
+    if (state.focusedTileId === leaf.id) syncTileFocusClasses();
+  }
   if (state.focusedTileId === leaf.id) {
     if (leaf.botId && state.unreadCountByBot.get(leaf.botId) > 0 && !document.hidden) {
       markBotRead(leaf.botId);
@@ -18506,12 +18589,12 @@ function focusTile(tileId, opts = {}) {
     renderMain({ scroll: "bottom" });
     void ensureVisibleTileThreadsLoaded();
   } else {
-    $$("#main .chat-tile").forEach((el) => {
-      el.classList.toggle("is-focused", el.dataset.tileId === leaf.id);
-    });
+    syncTileFocusClasses();
     renderSidebar();
     renderHeader();
     syncWorkspacePane();
+    // Tool tiles that follow the focused chat now show its Pod.
+    syncFollowingToolTiles();
   }
   syncTwaPttArm();
   sendPresence();
@@ -18524,7 +18607,11 @@ function focusTile(tileId, opts = {}) {
 function closeTile(tileId) {
   const leaf = findTileLeafById(state.tileRoot, tileId);
   if (!leaf) return;
-  if (collectTileLeaves(state.tileRoot).length <= 1) return;
+  if (isToolTileLeaf(leaf)) {
+    closeToolTile(leaf);
+    return;
+  }
+  if (collectChatTileLeaves(state.tileRoot).length <= 1) return;
   if (leaf.botId) {
     captureComposerDraft(leaf.botId);
     if (voice.state !== "idle" && voice.target && voice.target.botId === leaf.botId) {

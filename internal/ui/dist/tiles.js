@@ -11,8 +11,23 @@ export const CHAT_TILE_RATIO_MAX = 0.85;
 let tileNodeSeq = 0;
 
 // Tree node contract:
-//   Leaf:  { type: "leaf", id: string, botId: string, podId?: string }
+//   Chat leaf: { type: "leaf", id: string, botId: string, podId?: string }
+//              (no `kind`: every layout stored before tool tiles existed is all
+//              chat leaves and loads unchanged; a chat leaf with no botId and a
+//              podId is a locked Pod's lock screen.)
+//   Tool leaf: { type: "leaf", id: string, kind: "terminal" | "files" | "preview",
+//                podId: string, follow?: true }
+//              Pinned to `podId`; with `follow` the app shows the focused
+//              chat's Pod instead and `podId` remembers the last one shown.
 //   Split: { type: "split", id: string, dir: "horizontal" | "vertical", ratio: number, a: TileNode, b: TileNode }
+//
+// Rules the functions below keep:
+//   - One chat tile per bot. Terminal and Files tiles may repeat for a Pod;
+//     at most one Preview tile per Pod (the server has one viewport per Pod).
+//   - The focused tile id handed in and returned is always a chat leaf (it
+//     drives the selected bot); a tool tile's focus is the app's own business.
+//   - The last chat leaf cannot be closed, and a tree that has tool leaves but
+//     no chat gets one back as soon as a bot is selected (ensureChatTileLeaf).
 //
 // Split direction (`dir`) convention (layout axis of children `a` -> `b`):
 //   - dir === "horizontal": side-by-side columns — `a` is LEFT, `b` is RIGHT
@@ -20,6 +35,22 @@ let tileNodeSeq = 0;
 //   - dir === "vertical":   stacked rows        — `a` is TOP,  `b` is BOTTOM
 //                           (CSS flex-direction: column, row-resize horizontal divider).
 //   `ratio` is clamped to [0.15, 0.85] and represents `a`'s share (`b` gets `1 - ratio`).
+
+export const TOOL_TILE_KINDS = Object.freeze(["terminal", "files", "preview"]);
+
+// "chat" for a chat leaf (no kind, or an explicit "chat"), else the tool kind.
+export function tileLeafKind(leaf) {
+  const k = leaf && typeof leaf.kind === "string" ? leaf.kind : "";
+  return TOOL_TILE_KINDS.includes(k) ? k : "chat";
+}
+
+export function isToolTileLeaf(leaf) {
+  return Boolean(leaf && leaf.type === "leaf" && tileLeafKind(leaf) !== "chat");
+}
+
+export function isChatTileLeaf(leaf) {
+  return Boolean(leaf && leaf.type === "leaf" && tileLeafKind(leaf) === "chat");
+}
 
 export function clampTileRatio(raw) {
   const n = Number(raw);
@@ -42,6 +73,17 @@ export function createTileLeaf(botId, podId = "", id = "") {
   return leaf;
 }
 
+export function createToolTileLeaf(kind, podId, opts = {}) {
+  const leaf = {
+    type: "leaf",
+    id: String(opts.id || nextTileNodeId(String(kind || "tool"))),
+    kind: String(kind),
+    podId: String(podId || ""),
+  };
+  if (opts.follow === true) leaf.follow = true;
+  return leaf;
+}
+
 export function collectTileLeaves(node, out = []) {
   if (!node || typeof node !== "object") return out;
   if (node.type === "leaf") {
@@ -53,6 +95,33 @@ export function collectTileLeaves(node, out = []) {
     collectTileLeaves(node.b, out);
   }
   return out;
+}
+
+export function collectChatTileLeaves(node) {
+  return collectTileLeaves(node).filter(isChatTileLeaf);
+}
+
+export function collectToolTileLeaves(node, kind = "") {
+  return collectTileLeaves(node).filter((l) => isToolTileLeaf(l) && (!kind || l.kind === kind));
+}
+
+export function firstChatTileLeaf(node) {
+  return collectChatTileLeaves(node)[0] || null;
+}
+
+// The tool leaf of `kind` pinned to `podId` (the first, for kinds that repeat).
+export function findToolTileLeaf(node, kind, podId) {
+  return collectToolTileLeaves(node, kind).find((l) => l.podId === podId) || null;
+}
+
+// A terminal tile's tmux view id: the tile id itself when it is a valid view id
+// ([A-Za-z0-9_-], 1 to 40), otherwise a cleaned, shortened copy. "sidebar" is
+// the right sidebar terminal's own view, so a grid tile never gets it.
+export function terminalViewIdForTile(tileId) {
+  let v = String(tileId || "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40);
+  if (!v) v = "tile";
+  if (v === "sidebar") v = "g-sidebar";
+  return v;
 }
 
 export function findTileLeafById(node, tileId) {
@@ -87,6 +156,25 @@ export function replaceTileNodeById(node, targetId, replacement) {
   const nextB = replaceTileNodeById(node.b, targetId, replacement);
   if (nextA === node.a && nextB === node.b) return node;
   return { ...node, a: nextA, b: nextB };
+}
+
+// Applies `fn` to every leaf, keeping untouched subtrees (and the root) identical.
+export function mapTileLeaves(node, fn) {
+  if (!node) return null;
+  if (node.type === "leaf") return fn(node);
+  if (node.type !== "split") return node;
+  const nextA = mapTileLeaves(node.a, fn);
+  const nextB = mapTileLeaves(node.b, fn);
+  if (nextA === node.a && nextB === node.b) return node;
+  return { ...node, a: nextA, b: nextB };
+}
+
+// Swaps the positions of two leaves (each keeps its id, so its DOM moves with it).
+export function swapTileLeavesById(root, idA, idB) {
+  const a = findTileLeafById(root, idA);
+  const b = findTileLeafById(root, idB);
+  if (!a || !b || a === b) return root;
+  return mapTileLeaves(root, (l) => (l.id === idA ? b : l.id === idB ? a : l));
 }
 
 // Removes the leaf with `id === tileId` and lifts its surviving sibling in place
@@ -153,6 +241,8 @@ export function detectTileDropZone(rect, clientX, clientY) {
 export function chatTileTreeShape(node) {
   if (!node || typeof node !== "object") return "";
   if (node.type === "leaf") {
+    // A tool tile is itself (two terminals of one Pod are two tmux views).
+    if (isToolTileLeaf(node)) return `L(tool:${node.id})`;
     const botId = typeof node.botId === "string" ? node.botId.trim() : "";
     const podId = typeof node.podId === "string" ? node.podId.trim() : "";
     const ident = botId ? `bot:${botId}` : podId ? `pod:${podId}` : "";
@@ -183,6 +273,8 @@ export function chatTileTreeShape(node) {
 //   - Dropping a bot onto its own tile (any zone) is a no-op (keeps focus on that tile).
 //   - Dropping onto `zone === "center"` of another tile swaps if `botId` is already
 //     open in a different tile, or replaces `targetTile`'s bot if not yet open.
+//     A tool tile is never replaced: an open chat swaps places with it, and a
+//     chat that is not open yet cannot be dropped on its center (a no-op).
 //   - Dropping onto `"top" | "bottom" | "left" | "right"` moves `botId` (pruning its
 //     old leaf first if already open elsewhere) into a new 50/50 split on that edge,
 //     unless the resulting layout is structurally isomorphic to `root` (a no-op that
@@ -197,10 +289,18 @@ export function applyTileDrop(root, focusedTileId, targetTileId, zone, botId, po
   }
   const target = findTileLeafById(root, targetTileId);
   if (!target) return { root, focusedTileId, changed: false };
-  if (target.botId === bid) {
+  if (isChatTileLeaf(target) && target.botId === bid) {
     return { root, focusedTileId: target.id, changed: false };
   }
   const existing = findTileLeafByBotId(root, bid);
+  if (zone === "center" && isToolTileLeaf(target)) {
+    if (!existing) return { root, focusedTileId, changed: false };
+    const swapped = swapTileLeavesById(root, existing.id, target.id);
+    if (chatTileTreeShape(swapped) === chatTileTreeShape(root)) {
+      return { root, focusedTileId, changed: false };
+    }
+    return { root: swapped, focusedTileId: existing.id, changed: true };
+  }
   if (zone === "center") {
     let nextRoot = root;
     if (existing && existing.id !== target.id) {
@@ -283,6 +383,106 @@ export function isChatTileDropNoOp(root, draggedBotId, targetTileId, zone, podId
   }
 }
 
+// Pure drop of a tool tile. `item` is either an open tool tile to move
+// ({ tileId }) or a new one ({ kind, podId, follow? }).
+//   - Center of another tile: an open tool tile swaps places with it; a new
+//     one is refused (it never replaces a tile, so nothing is closed by a drop).
+//   - An edge: the tile goes there in a new 50/50 split (an open one keeps its
+//     leaf id, so its terminal and DOM survive the move).
+//   - A new Preview for a Pod that already has one moves that one instead.
+//   - Isomorphic results are no-ops, as for chats.
+// The chat focus (`focusedTileId`) is returned unchanged; `toolTileId` names
+// the tile that was moved or added.
+export function applyToolTileDrop(root, focusedTileId, targetTileId, zone, item) {
+  const unchanged = (toolTileId = "") => ({ root, focusedTileId, toolTileId, changed: false });
+  const it = item || {};
+  let moving = it.tileId ? findTileLeafById(root, it.tileId) : null;
+  if (it.tileId && (!moving || !isToolTileLeaf(moving))) return unchanged();
+  if (!moving) {
+    if (!TOOL_TILE_KINDS.includes(it.kind) || !it.podId) return unchanged();
+    if (it.kind === "preview") moving = findToolTileLeaf(root, "preview", it.podId);
+  }
+  if (!root) {
+    const leaf = createToolTileLeaf(it.kind, it.podId, { follow: it.follow === true });
+    return { root: leaf, focusedTileId, toolTileId: leaf.id, changed: true };
+  }
+  const target = findTileLeafById(root, targetTileId);
+  if (!target) return unchanged();
+  if (moving && moving.id === target.id) return unchanged(moving.id);
+  if (zone === "center") {
+    if (!moving) return unchanged();
+    const swapped = swapTileLeavesById(root, moving.id, target.id);
+    if (chatTileTreeShape(swapped) === chatTileTreeShape(root)) return unchanged(moving.id);
+    return { root: swapped, focusedTileId, toolTileId: moving.id, changed: true };
+  }
+  const workingRoot = moving ? removeTileLeafById(root, moving.id) : root;
+  const targetNow = findTileLeafById(workingRoot, targetTileId);
+  if (!targetNow) return unchanged();
+  const dir = zone === "left" || zone === "right" ? "horizontal" : "vertical";
+  const newFirst = zone === "left" || zone === "top";
+  const newLeaf = moving || createToolTileLeaf(it.kind, it.podId, { follow: it.follow === true });
+  const splitNode = {
+    type: "split",
+    id: nextTileNodeId("split"),
+    dir,
+    ratio: 0.5,
+    a: newFirst ? newLeaf : targetNow,
+    b: newFirst ? targetNow : newLeaf,
+  };
+  const nextRoot = replaceTileNodeById(workingRoot, targetTileId, splitNode);
+  if (chatTileTreeShape(nextRoot) === chatTileTreeShape(root)) return unchanged(moving ? moving.id : "");
+  return { root: nextRoot, focusedTileId, toolTileId: newLeaf.id, changed: true };
+}
+
+// Dry run of applyToolTileDrop (restores the id counter, never mutates).
+export function isToolTileDropNoOp(root, item, targetTileId, zone) {
+  const savedSeq = tileNodeSeq;
+  try {
+    const res = applyToolTileDrop(root, "", targetTileId, zone, item);
+    return !res.changed || chatTileTreeShape(res.root) === chatTileTreeShape(root);
+  } finally {
+    tileNodeSeq = savedSeq;
+  }
+}
+
+// Makes sure `root` holds at least one chat leaf: when it has none (only tool
+// tiles, or nothing), a chat leaf for `botId` is added on the left. Returns the
+// tree and the id of a chat leaf to focus ("" when there is no bot to show).
+export function ensureChatTileLeaf(root, botId, podId = "") {
+  const first = firstChatTileLeaf(root);
+  if (first) return { root, chatTileId: first.id, added: false };
+  if (!botId) return { root, chatTileId: "", added: false };
+  const leaf = createTileLeaf(botId, podId);
+  if (!root) return { root: leaf, chatTileId: leaf.id, added: true };
+  return {
+    root: { type: "split", id: nextTileNodeId("split"), dir: "horizontal", ratio: 0.5, a: leaf, b: root },
+    chatTileId: leaf.id,
+    added: true,
+  };
+}
+
+// A tool leaf checked against the Pods that exist (`ctx.podExists(podId)`):
+//   - Deleted Pod: the leaf goes, unless it follows the focused chat and
+//     `ctx.followPodId` names a Pod that exists (it moves there).
+//   - Locked Pod: the leaf stays, as the sidebar's tools and chat tiles do; the
+//     app shows the lock screen in it and drops its connection.
+//   - A second Preview for one Pod goes (`seenKeys` is shared with the pass).
+export function reconcileToolTileLeaf(leaf, ctx, seenKeys = new Set()) {
+  if (!isToolTileLeaf(leaf)) return null;
+  const exists = (id) => Boolean(id) && Boolean(ctx && ctx.podExists && ctx.podExists(id));
+  let podId = leaf.podId || "";
+  if (!exists(podId)) {
+    if (leaf.follow && ctx && exists(ctx.followPodId)) podId = ctx.followPodId;
+    else return null;
+  }
+  if (leaf.kind === "preview") {
+    const key = `preview:${podId}`;
+    if (seenKeys.has(key)) return null;
+    seenKeys.add(key);
+  }
+  return podId === leaf.podId ? leaf : { ...leaf, podId };
+}
+
 // Sidebar / link selection rule:
 //   - If `botId` is already open in any leaf, focus that existing leaf (no duplicate).
 //   - Otherwise, load `botId` into the focused (or first) leaf.
@@ -306,11 +506,12 @@ export function selectBotInTileTree(root, focusedTileId, botId, podId = "") {
     }
     return { root, focusedTileId: existing.id, focusedExisting: true, prevBotId: existing.botId };
   }
-  const leaves = collectTileLeaves(root);
-  const target = findTileLeafById(root, focusedTileId) || leaves[0];
+  const focusedLeaf = findTileLeafById(root, focusedTileId);
+  const target = (isChatTileLeaf(focusedLeaf) && focusedLeaf) || firstChatTileLeaf(root);
   if (!target) {
-    const leaf = createTileLeaf(bid, podId);
-    return { root: leaf, focusedTileId: leaf.id, focusedExisting: false, prevBotId: "" };
+    // Only tool tiles are open: the chat goes beside them.
+    const res = ensureChatTileLeaf(root, bid, podId);
+    return { root: res.root, focusedTileId: res.chatTileId, focusedExisting: false, prevBotId: "" };
   }
   const updated = { ...target, botId: bid };
   if (podId) updated.podId = String(podId);
@@ -323,16 +524,22 @@ export function selectBotInTileTree(root, focusedTileId, botId, podId = "") {
   };
 }
 
-// Closes `tileId` when >1 tiles exist, lifting its sibling and choosing an
-// adjacent leaf when the closed tile held focus.
+// Closes `tileId`, lifting its sibling. A chat tile closes only when another
+// chat tile is left, and focus then moves to an adjacent chat leaf; a tool tile
+// always closes and leaves the chat focus alone.
 export function closeTileInTree(root, focusedTileId, tileId) {
-  const leaves = collectTileLeaves(root);
+  const target = findTileLeafById(root, tileId);
+  if (!target) return { root, focusedTileId, closedLeaf: null };
+  if (isToolTileLeaf(target)) {
+    return { root: removeTileLeafById(root, tileId), focusedTileId, closedLeaf: target };
+  }
+  const leaves = collectChatTileLeaves(root);
   if (leaves.length <= 1) return { root, focusedTileId, closedLeaf: null };
   const idx = leaves.findIndex((l) => l.id === tileId);
   if (idx === -1) return { root, focusedTileId, closedLeaf: null };
   const closedLeaf = leaves[idx];
   const nextRoot = removeTileLeafById(root, tileId);
-  const nextLeaves = collectTileLeaves(nextRoot);
+  const nextLeaves = collectChatTileLeaves(nextRoot);
   let nextFocusId = focusedTileId;
   if (!nextLeaves.some((l) => l.id === nextFocusId)) {
     const pick = nextLeaves[Math.min(idx, nextLeaves.length - 1)] || nextLeaves[0];
@@ -374,6 +581,21 @@ export function pruneTileTree(node, mapValidLeaf) {
 export function sanitizeTileTreeFromJSON(rawNode, seenNodeIds = new Set(), seenKeys = new Set()) {
   if (!rawNode || typeof rawNode !== "object") return null;
   if (rawNode.type === "leaf") {
+    const kind = typeof rawNode.kind === "string" ? rawNode.kind.trim() : "";
+    if (kind && kind !== "chat") {
+      if (!TOOL_TILE_KINDS.includes(kind)) return null;
+      const toolPodId = typeof rawNode.podId === "string" ? rawNode.podId.trim() : "";
+      if (!toolPodId) return null;
+      if (kind === "preview") {
+        const key = `preview:${toolPodId}`;
+        if (seenKeys.has(key)) return null;
+        seenKeys.add(key);
+      }
+      let toolId = typeof rawNode.id === "string" ? rawNode.id.trim() : "";
+      if (!toolId || seenNodeIds.has(toolId)) toolId = nextTileNodeId(kind);
+      seenNodeIds.add(toolId);
+      return createToolTileLeaf(kind, toolPodId, { id: toolId, follow: rawNode.follow === true });
+    }
     const botId = typeof rawNode.botId === "string" ? rawNode.botId.trim() : "";
     const podId = typeof rawNode.podId === "string" ? rawNode.podId.trim() : "";
     if (!botId && !podId) return null;
