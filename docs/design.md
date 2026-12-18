@@ -233,7 +233,7 @@ Pods publish no ports. With `RATCHET_PREVIEW_DOMAIN` set, a Pod's owner can open
 Each Pod has one interactive `tmux` server for the web terminal, on its own socket (`/tmp/ratchet-webterm.sock`), run as the unprivileged `ratchet` user (`internal/sandbox/manager.go`, `internal/sandbox/terminal_views.go`, `internal/server/terminal.go`).
 
 - **`main` is the anchor:** the server holds one session, `main`, which owns the windows and is what "running" means. `GET /api/pods/{podID}/terminal/status` (and `mode=attach`) test `has-session` on `main`; `tmux_active` in `pod_vm_status`, behind the sidebar's per-Pod green `>_`, is any `tmux` process in the Pod, which views never add on their own (they hold no processes and live in the same server as `main`). While tmux runs, the container is kept awake. Only an explicit **Start** (`mode=start`) creates it; `mode=attach` never does (exit 44, `inactive`), so after a lock, auto-lock, container or Ratchet restart (which remove the container and every window with it) nothing starts tmux by itself.
-- **One view session per terminal tile:** the terminal WebSocket (`GET /api/pods/{podID}/terminal/ws?mode=start|attach&view=<tileId>`, editor role) attaches each tile to its own session `v-<tileId>`, created with `new-session -t main` in `main`'s session group. A fresh `main` is created through a short-lived `g-<time>-<pid>` anchor, so the group gets a unique name (tmux names a group after the session it is made from, and would reuse a left-over group of the same name). Grouped sessions share the windows but each keeps its own current window, so two tiles can show two windows and a reload returns to the window the tile was on. The view persists across disconnects (no `destroy-unattached`). The web UI's one terminal today (the right sidebar's) uses the stable tile id `sidebar`.
+- **One view session per terminal tile:** the terminal WebSocket (`GET /api/pods/{podID}/terminal/ws?mode=start|attach&view=<tileId>`, editor role) attaches each tile to its own session `v-<tileId>`, created with `new-session -t main` in `main`'s session group. A fresh `main` is created through a short-lived `g-<time>-<pid>` anchor, so the group gets a unique name (tmux names a group after the session it is made from, and would reuse a left-over group of the same name). Grouped sessions share the windows but each keeps its own current window, so two tiles can show two windows and a reload returns to the window the tile was on. The view persists across disconnects (no `destroy-unattached`). The right sidebar's terminal uses the stable tile id `sidebar`; each terminal tile in the chat grid (section 9) uses its own leaf id as its view id (cleaned to the allowed characters; never `sidebar`), so a second terminal tile on a Pod, opened while the first is attached, gets a new window.
   - **Which window a new view shows:** with no other client attached it selects `main`'s current window explicitly (a new grouped session would otherwise start on the lowest window: checked against tmux 3.5a); when another view is attached it opens a new window, current only in the new view.
   - **Sizes:** `aggressive-resize on` and `window-size latest`: a window is sized only by the clients of views showing it, so tiles on different windows each get their exact size; on the same window the most recently active client sets it.
   - **Ids:** a view id must match `[A-Za-z0-9_-]{1,40}` or the request is refused with `400` before any exec. The id travels to the container only in an environment variable (`RATCHET_TERM_VIEW`), which the script checks again; it is never written into the script text, and targets always use tmux's exact-match form (`-t "=v-<id>"`).
@@ -740,7 +740,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   title bar, **always shown, even for a single tile**: status dot, bot name and
   Pod (or `parent › task`), the state pill, a `■` Stop button (screen-reader
   label "Stop <bot>") while that bot works, its ⋯ bot or task menu, and `×` when
-  another tile remains. Stop and ⋯ carry their own tile's bot id, so they never
+  another chat tile remains. Stop and ⋯ carry their own tile's bot id, so they never
   act on whichever tile has focus. On narrow windows and phones only one tile
   shows: its title bar is hidden and the header carries that focused tile's
   name, state, `■ Stop` and ⋯ next to the Chat / Files / Terminal / Preview
@@ -751,6 +751,31 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   badges fold into a dot on the user button, whose menu has Logs and Active
   Schedules, and only then may the chat name shrink further, so every control
   stays on screen.
+- **Chat grid and tool tiles:** `#main` is a binary split tree of tiles
+  (`web/tiles.js`, tested with `node --test`; saved per browser in
+  `localStorage["ratchet.tileLayout"]`). A leaf has a kind: a **chat** (one tile
+  per bot; leaves stored before kinds existed are chats and load unchanged) or a
+  **tool**: `terminal` today (`files` and `preview` are in the model only).
+  Tool tiles are pinned to a Pod; the 📌 / ⇄ switch in their title bar makes one
+  **follow** the focused chat's Pod instead. Terminal and Files tiles may repeat
+  for a Pod, Preview at most once per Pod. **Shift+click** on a Pod's `>_` adds
+  a terminal tile beside the focused tile (a plain click still opens the right
+  sidebar's terminal). A terminal tile's title bar shows `>_ Terminal`, the
+  Pod, a connection dot, the follow switch and `×`; it drags, drops and resizes
+  like a chat tile, and a drop never replaces it (an open tile swaps places
+  with it; a new chat cannot be dropped on its center). Closing it deletes only
+  its own tmux view (section 4.6); **Stop** stays Pod-wide. Focus: the focused
+  chat drives the selected bot, the Avatar TV and the sidebar tools; clicking a
+  tool tile gives it keyboard focus and its highlight without changing the
+  selected bot. The last chat tile cannot be closed, and a layout left with
+  tool tiles only gets a chat back when a bot is selected. **Locked Pod:** its
+  tool tiles stay and show the lock screen (the terminal drops its connection),
+  as the sidebar's tools and chat tiles do; after unlock the terminal shows
+  Start or re-attaches, never starting tmux by itself. **Deleted Pod:** its tool
+  tiles are removed (a following tile moves to the focused chat's Pod).
+  **Narrow windows and phones** show one tile, the focused chat: tool tiles stay
+  in the layout but are not shown until the window is wide again, and
+  Shift+click there opens the sidebar's terminal instead.
 - **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal with one **Security Keys** list: in `fido` mode every key both signs in and unlocks the Vault. Every key added there needs WebAuthn PRF and becomes both a login passkey and a Vault key (enrollment requires `userVerification: "required"` in `fido` mode). Adding a key requires step-up verification: with a Vault, an existing Vault key or the offline recovery key (the grant must carry the unwrapped Vault key); with no Vault yet but existing login-only passkeys, a UV assertion with one of them (`POST /api/security/webauthn/authenticate/begin` with `{"purpose":"step_up"}`, no PRF), after which the new PRF key initializes the Vault. The last key cannot be removed. A key that is still login-only (a non-PRF passkey, enrolled before the Vault existed, or re-enrolled with a CLI token after losing every key) shows an **Enable Vault** button that adds its Vault slot with one touch if it supports PRF. The modal also has **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions) and offline 256-bit recovery key rotation. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
 - **Left Sidebar — Grouped by Pod:**
   ```text

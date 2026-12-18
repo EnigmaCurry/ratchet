@@ -31,9 +31,14 @@ func TestSidebarPodTerminalButtonVM(t *testing.T) {
 			t.Errorf("styles.css missing %q", want)
 		}
 	}
+	// A plain click opens the sidebar's terminal; Shift+click adds a terminal
+	// tile to the grid instead.
 	if !strings.Contains(appJS, `case "open-pod-terminal":
-      openPodTerminalFromSidebar(el.dataset.podId);`) {
-		t.Error(`app.js: "open-pod-terminal" must go through openPodTerminalFromSidebar`)
+      // Shift+click: a terminal tile of its own in the grid; plain click: the
+      // right sidebar's terminal, as before.
+      if (e.shiftKey) openTerminalTileForPod(el.dataset.podId);
+      else openPodTerminalFromSidebar(el.dataset.podId);`) {
+		t.Error(`app.js: "open-pod-terminal" must go through openPodTerminalFromSidebar (Shift+click: openTerminalTileForPod)`)
 	}
 
 	nodeBin := findNodeBinary()

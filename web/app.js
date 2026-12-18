@@ -25,6 +25,9 @@ import {
   firstChatTileLeaf,
   reconcileToolTileLeaf,
   ensureChatTileLeaf,
+  applyToolTileDrop,
+  isToolTileDropNoOp,
+  terminalViewIdForTile,
 } from "/tiles.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -198,6 +201,7 @@ const CHAT_TILE_RESIZER_PX = 6;
 const MIN_CHAT_TILING_VIEWPORT_PX = 720;
 const MIN_CHAT_TILING_MAIN_PX = 640;
 const TILE_BOT_DRAG_MIME = "application/x-ratchet-tile-bot";
+const TILE_TOOL_DRAG_MIME = "application/x-ratchet-tile-tool";
 
 // Right sidebar singleton tiling (Files, Terminal, Preview) & Files tree layout constants.
 const WS_TILE_LAYOUT_KEY = "ratchet.wsTileLayout";
@@ -3420,8 +3424,8 @@ function podTerminalButton(pod) {
   if (isPodLocked(pod) || (vm && vm.state === "locked")) return "";
   const running = Boolean(vm && vm.tmux_active);
   const tip = running
-    ? "Pod terminal: running (tmux session keeping the container alive) — click to open"
-    : "Pod terminal: not running — click to open the terminal view";
+    ? "Pod terminal: running (tmux session keeping the container alive) — click to open, Shift+click for a new terminal tile"
+    : "Pod terminal: not running — click to open the terminal view, Shift+click for a new terminal tile";
   const label = running ? "Open Pod terminal (running)" : "Open Pod terminal (not running)";
   return `<button type="button" class="icon-btn pod-tmux-icon${running ? " running" : ""}" data-action="open-pod-terminal" data-pod-id="${escAttr(pod.id)}" data-tmux-state="${running ? "running" : "stopped"}" title="${escAttr(tip)}" aria-label="${escAttr(label)}">&gt;_</button>`;
 }
@@ -7619,6 +7623,13 @@ function getTileRuntime(tileEl) {
 function disposeMountedTileEl(tileId) {
   const el = mountedTileEls.get(tileId);
   if (!el) return;
+  // A terminal tile that leaves the grid drops its connection (its tmux view is
+  // only deleted when the user closes the tile: closeToolTile).
+  const termView = el.dataset ? el.dataset.termView : "";
+  if (termView) {
+    disposeTerminalTile(termView, { status: "off" });
+    state.terminalsByTile.delete(termView);
+  }
   const rt = tileRuntimeState.get(el);
   if (rt) {
     if (rt.turnNavObserver) {
@@ -7931,6 +7942,7 @@ function createTileShellEl(leafId) {
 
 function updateTileHeadEl(tileEl, leaf, bot, pod) {
   if (!tileEl) return;
+  if (tileEl && tileEl.dataset && tileEl.dataset.toolKind) return; // tool tiles have no thread
   const headEl = tileEl.querySelector(".chat-tile-head");
   if (!headEl) return;
   // Always shown, even for a single tile, except on narrow windows and phones,
@@ -8005,6 +8017,7 @@ function updateGlobalAutoLockBannerSlot() {
 }
 
 function updateTileBanner(tileEl, bot, pod) {
+  if (tileEl && tileEl.dataset && tileEl.dataset.toolKind) return; // tool tiles have no thread
   if (!tileEl) return;
   const slot = tileEl.querySelector(".thread-banner-slot");
   if (!slot) return;
@@ -8334,6 +8347,7 @@ function restoreActivityScroll(root, snap) {
 }
 
 function updateTileTimeline(tileEl, bot, pod, opts = {}) {
+  if (tileEl && tileEl.dataset && tileEl.dataset.toolKind) return; // tool tiles have no thread
   if (!tileEl) return;
   const scrollEl = tileEl.querySelector(".thread-scroll");
   if (!scrollEl) return;
@@ -8412,7 +8426,7 @@ function computeTileTopologySignature(node) {
 function buildSplitTreeDOM(node, multiTile, leafOptsMap) {
   if (!node) return null;
   if (node.type === "leaf") {
-    const tileEl = mountedTileEls.get(node.id) || createTileShellEl(node.id);
+    const tileEl = mountedTileEls.get(node.id) || (isToolTileLeaf(node) ? createToolTileShellEl(node) : createTileShellEl(node.id));
     const leafOpts = (leafOptsMap && leafOptsMap.get(node.id)) || {};
     reconcileMountedTileEl(tileEl, node, multiTile, leafOpts);
     return tileEl;
@@ -8464,6 +8478,10 @@ function syncSplitRatiosInPlace(mainEl, node) {
 }
 
 function reconcileMountedTileEl(tileEl, leaf, multiTile, opts = {}) {
+  if (isToolTileLeaf(leaf)) {
+    reconcileToolTileEl(tileEl, leaf, multiTile);
+    return;
+  }
   const { bot, pod } = resolveLeafBotAndPod(leaf);
   const locked = Boolean(pod && isPodLocked(pod));
   const focused = multiTile ? leaf.id === (state.focusedToolTileId || state.focusedTileId) : true;
@@ -8513,6 +8531,179 @@ function reconcileMountedTileEl(tileEl, leaf, multiTile, opts = {}) {
   }
 }
 
+// ---- Tool tiles in the grid (terminal today) ------------------------------
+// A tool tile is a .chat-tile.tool-tile: it shares the chat tiles' split
+// layout, drop overlay, resizers and title bar style, and has none of a chat's
+// thread or composer. A terminal tile owns a terminal controller keyed by its
+// tmux view id (terminalViewIdForTile) and its own .term-tile-host.
+
+function toolTileKindLabel(kind) {
+  return kind === "terminal" ? "Terminal" : kind === "files" ? "Files" : kind === "preview" ? "Preview" : "Tool";
+}
+
+function createToolTileShellEl(leaf) {
+  const sec = document.createElement("section");
+  sec.className = `chat-tile tool-tile kind-${leaf.kind}`;
+  sec.dataset.tileId = leaf.id;
+  sec.dataset.toolKind = leaf.kind;
+  let body = `<div class="tool-tile-body tool-tile-later"><div class="ws-loading">${esc(toolTileKindLabel(leaf.kind))} tiles are not available yet.</div></div>`;
+  if (leaf.kind === "terminal") {
+    const view = terminalViewIdForTile(leaf.id);
+    sec.dataset.termView = view;
+    body = `<div class="tool-tile-body"><div class="ws-terminal-host term-tile-host" data-term-tile="${escAttr(view)}"></div></div>`;
+  }
+  sec.innerHTML = `
+    <div class="chat-tile-head tool-tile-head" draggable="true"></div>
+    ${body}
+    <div class="chat-tile-drop-overlay" hidden></div>`;
+  mountedTileEls.set(leaf.id, sec);
+  return sec;
+}
+
+function terminalTileDotState(ctrl) {
+  const st = ctrl ? ctrl.status : "";
+  if (st === "live") return "live";
+  if (st === "connecting" || st === "checking") return "busy";
+  if (st === "error") return "error";
+  if (st === "locked") return "locked";
+  return "off";
+}
+
+const TERMINAL_TILE_DOT_LABELS = {
+  live: "Connected",
+  busy: "Connecting…",
+  error: "Connection failed",
+  locked: "Pod locked",
+  off: "Not connected",
+};
+
+function renderToolTileHeadHTML(leaf, pod) {
+  const podName = pod ? pod.display_name || pod.slug : "Pod not found";
+  const kindLabel = toolTileKindLabel(leaf.kind);
+  let dot = "";
+  if (leaf.kind === "terminal") {
+    const ds = terminalTileDotState(getTerminalTileCtrl(terminalViewIdForTile(leaf.id)));
+    dot = `<span class="term-tile-dot ${ds}" role="img" aria-label="${escAttr(TERMINAL_TILE_DOT_LABELS[ds])}" title="${escAttr(TERMINAL_TILE_DOT_LABELS[ds])}"></span>`;
+  }
+  const followTitle = leaf.follow
+    ? `Following the focused chat's Pod (${podName}). Click to pin it to this Pod.`
+    : `Pinned to ${podName}. Click to follow the focused chat's Pod instead.`;
+  return `
+    <div class="chat-tile-badge tool-tile-badge" title="${escAttr(`${kindLabel} · ${podName}`)}">
+      <span class="tool-tile-icon" aria-hidden="true">${leaf.kind === "terminal" ? "&gt;_" : "▦"}</span>
+      ${dot}
+      <span class="tile-bot-name">${esc(kindLabel)}</span>
+      <span class="tile-pod-sub">${esc(podName)}</span>
+    </div>
+    <div class="chat-tile-actions">
+      <button type="button" class="icon-btn chat-tile-follow${leaf.follow ? " is-following" : ""}" data-action="tile-toggle-follow" data-tile-id="${escAttr(leaf.id)}" title="${escAttr(followTitle)}" aria-label="${escAttr(leaf.follow ? "Pin to this Pod" : "Follow the focused chat")}" aria-pressed="${leaf.follow ? "true" : "false"}">${leaf.follow ? "⇄" : "📌"}</button>
+      <button type="button" class="icon-btn chat-tile-close" data-action="close-tile" data-tile-id="${escAttr(leaf.id)}" title="${escAttr(`Close ${kindLabel.toLowerCase()} tile`)}" aria-label="${escAttr(`Close ${kindLabel.toLowerCase()} tile`)}">×</button>
+    </div>`;
+}
+
+function updateToolTileHeadEl(tileEl, leaf, pod) {
+  const headEl = tileEl.querySelector(".chat-tile-head");
+  if (!headEl) return;
+  headEl.hidden = false;
+  const html = renderToolTileHeadHTML(leaf, pod);
+  if (headEl.dataset.html !== html) {
+    headEl.dataset.html = html;
+    headEl.innerHTML = html;
+  }
+  headEl.dataset.tileDragToolId = leaf.id;
+  headEl.draggable = true;
+}
+
+// Refresh only a terminal tile's title bar (its connection dot), after its
+// controller changed state.
+function refreshTerminalTileHead(viewId) {
+  if (!viewId || viewId === SIDEBAR_TERMINAL_TILE_ID) return;
+  const tileEl = document.querySelector(`#main .chat-tile[data-term-view="${viewId}"]`);
+  if (!tileEl) return;
+  const leaf = findTileLeafById(state.tileRoot, tileEl.dataset.tileId);
+  if (!isToolTileLeaf(leaf)) return;
+  updateToolTileHeadEl(tileEl, leaf, state.pods.find((p) => p.id === toolTilePodId(leaf)) || null);
+}
+
+function reconcileToolTileEl(tileEl, leaf, multiTile) {
+  const podId = toolTilePodId(leaf);
+  const pod = state.pods.find((p) => p.id === podId) || null;
+  tileEl.classList.toggle("is-single", !multiTile);
+  tileEl.classList.toggle("is-focused", multiTile ? leaf.id === (state.focusedToolTileId || state.focusedTileId) : true);
+  tileEl.dataset.tileId = leaf.id;
+  tileEl.dataset.podId = podId;
+  tileEl.dataset.botId = "";
+  updateToolTileHeadEl(tileEl, leaf, pod);
+  if (leaf.kind !== "terminal") return;
+  const host = tileEl.querySelector(".term-tile-host");
+  if (!host) return;
+  const view = tileEl.dataset.termView;
+  if (!pod) {
+    disposeTerminalTile(view, { status: "off" });
+    host.dataset.podId = "";
+    host.innerHTML = `<div class="ws-loading">This Pod no longer exists.</div>`;
+    return;
+  }
+  // Re-render only when the tile shows another Pod, its lock state changed, or
+  // it has never rendered: the controller re-renders itself on its own events.
+  const lockKey = isPodLocked(pod) ? "1" : "0";
+  const ctrl = getTerminalTileCtrl(view);
+  if (host.innerHTML && host.dataset.podId === pod.id && host.dataset.lockKey === lockKey && ctrl && ctrl.podId === pod.id) {
+    if (ctrl.ws && ctrl.term) updateTerminalToolbar(pod, ctrl);
+    return;
+  }
+  host.dataset.lockKey = lockKey;
+  renderTerminalHost(pod, host, view);
+}
+
+// Adds a terminal tile for podId to the grid, beside the focused tile (to its
+// right, or below it when the tile is taller than wide). Each terminal tile
+// has its own tmux view; a second one on a Pod opens a new tmux window there.
+function openTerminalTileForPod(podId) {
+  const pod = state.pods.find((x) => x.id === podId);
+  if (!pod) return;
+  if (isPodLocked(pod)) {
+    openUnlockPodModal(pod.id);
+    return;
+  }
+  if (computeChatTilingCollapsed()) {
+    // One tile at a time below the grid's breakpoint: the sidebar's terminal
+    // serves narrow windows.
+    toast("Terminal tiles need a wider window; opening the terminal panel instead");
+    openPodTerminalFromSidebar(podId);
+    return;
+  }
+  const root = state.tileRoot;
+  const leaves = collectTileLeaves(root);
+  const anchor = findTileLeafById(root, state.focusedToolTileId) || findTileLeafById(root, state.focusedTileId) || leaves[0] || null;
+  const anchorEl = anchor ? getTileElById(anchor.id) : null;
+  const rect = anchorEl ? anchorEl.getBoundingClientRect() : null;
+  const zone = rect && rect.height > rect.width ? "bottom" : "right";
+  const res = applyToolTileDrop(root, state.focusedTileId, anchor ? anchor.id : "", zone, { kind: "terminal", podId: pod.id });
+  if (!res.changed) return;
+  state.tileRoot = res.root;
+  state.focusedToolTileId = res.toolTileId;
+  persistTileLayout();
+  renderMain({ scroll: "keep" });
+}
+
+// The title bar's 📌/⇄ switch: pin a following tile to the Pod it shows now,
+// or let a pinned tile follow the focused chat's Pod.
+function toggleToolTileFollow(tileId) {
+  const leaf = findTileLeafById(state.tileRoot, tileId);
+  if (!isToolTileLeaf(leaf)) return;
+  let next;
+  if (leaf.follow) {
+    next = { ...leaf, podId: toolTilePodId(leaf) || leaf.podId };
+    delete next.follow;
+  } else {
+    next = { ...leaf, follow: true };
+  }
+  state.tileRoot = replaceTileNodeById(state.tileRoot, leaf.id, next);
+  persistTileLayout();
+  renderMain({ scroll: "keep", onlyTileId: leaf.id });
+}
+
 function renderMain(opts = {}) {
   const mainEl = $("#main");
   if (!mainEl) return;
@@ -8522,10 +8713,11 @@ function renderMain(opts = {}) {
   // Synchronize a single-leaf tileRoot when selectedBotId was set before tileRoot.
   const selBot = selectedBot();
   const selPod = selectedPod();
-  if (!state.tileRoot && selBot) {
-    const leaf = createTileLeaf(selBot.id, selPod ? selPod.id : "");
-    state.tileRoot = leaf;
-    state.focusedTileId = leaf.id;
+  if (selBot && !collectChatTileLeaves(state.tileRoot).length) {
+    // No chat tile yet (none at all, or only tool tiles): the selected bot gets one.
+    const res = ensureChatTileLeaf(state.tileRoot, selBot.id, selPod ? selPod.id : "");
+    state.tileRoot = res.root;
+    state.focusedTileId = res.chatTileId;
     persistTileLayout();
   }
 
@@ -18540,14 +18732,29 @@ function focusToolTile(tileId) {
 }
 
 // Removes a tool tile from the grid (the chat focus stays where it is).
+// Closing a terminal tile deletes only its own tmux view (the Pod's windows and
+// every other tile stay); "Stop" in a terminal stays Pod-wide.
 function closeToolTile(leaf) {
   const res = closeTileInTree(state.tileRoot, state.focusedTileId, leaf.id);
   if (!res.closedLeaf) return;
+  let viewToDelete = null;
+  if (leaf.kind === "terminal") {
+    const view = terminalViewIdForTile(leaf.id);
+    const ctrl = getTerminalTileCtrl(view);
+    const podId = (ctrl && ctrl.podId) || toolTilePodId(leaf);
+    const pod = state.pods.find((p) => p.id === podId);
+    if (pod && !isPodLocked(pod)) viewToDelete = { podId, view };
+  }
   state.tileRoot = res.root;
   if (state.focusedToolTileId === leaf.id) state.focusedToolTileId = "";
   disposeMountedTileEl(leaf.id);
   persistTileLayout();
   renderMain({ scroll: "keep" });
+  if (viewToDelete) {
+    void api(`/api/pods/${encodeURIComponent(viewToDelete.podId)}/terminal/views/${encodeURIComponent(viewToDelete.view)}`, { method: "DELETE" }).catch(() => {
+      /* best effort: an unused view is swept by the Pod after a week */
+    });
+  }
 }
 
 function focusTile(tileId, opts = {}) {
@@ -25860,6 +26067,23 @@ function podDropTarget(e, dragPodId) {
 }
 
 let activeChatTileDrag = null; // { botId: string }
+let activeToolTileDrag = null; // { tileId: string }: a tool tile's title bar being dragged
+
+function hasToolTileDrag(e) {
+  if (activeToolTileDrag && activeToolTileDrag.tileId) return true;
+  if (!e || !e.dataTransfer) return false;
+  return Array.from(e.dataTransfer.types || []).includes(TILE_TOOL_DRAG_MIME);
+}
+
+function readToolTileDragId(e) {
+  if (activeToolTileDrag && activeToolTileDrag.tileId) return activeToolTileDrag.tileId;
+  try {
+    if (e && e.dataTransfer) return String(e.dataTransfer.getData(TILE_TOOL_DRAG_MIME) || "").trim();
+  } catch {
+    /* ignore */
+  }
+  return "";
+}
 
 function hasChatTileBotDrag(e) {
   if (activeChatTileDrag && activeChatTileDrag.botId) return true;
@@ -26107,6 +26331,71 @@ function wireChatTileDragAndFocus() {
     }
   });
 
+  // Tool tiles (terminal) move by their title bar, like chat tiles.
+  mainEl.addEventListener("dragstart", (e) => {
+    const headEl = e.target && e.target.closest ? e.target.closest(".chat-tile-head[data-tile-drag-tool-id]") : null;
+    if (!headEl) return;
+    if (lastPointerDownInIconBtn) {
+      e.preventDefault();
+      return;
+    }
+    const tileId = headEl.dataset.tileDragToolId;
+    activeToolTileDrag = { tileId };
+    activeChatTileDrag = null;
+    activeSidebarDrag = null;
+    const tileEl = headEl.closest(".chat-tile");
+    if (tileEl) tileEl.classList.add("is-tile-dragging");
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData(TILE_TOOL_DRAG_MIME, tileId);
+    }
+  });
+
+  mainEl.addEventListener("dragover", (e) => {
+    if (!hasToolTileDrag(e)) return;
+    const tileEl = e.target && e.target.closest ? e.target.closest(".chat-tile[data-tile-id]") : null;
+    const dragId = readToolTileDragId(e);
+    const dragLeaf = dragId ? findTileLeafById(state.tileRoot, dragId) : null;
+    if (!tileEl || !isToolTileLeaf(dragLeaf) || tileEl.dataset.tileId === dragId || state.tileCollapsed) {
+      clearAllTileDropOverlays();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+      return;
+    }
+    const zone = detectTileDropZone(tileEl.getBoundingClientRect(), e.clientX, e.clientY);
+    if (isToolTileDropNoOp(state.tileRoot, { tileId: dragId }, tileEl.dataset.tileId, zone)) {
+      clearAllTileDropOverlays();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+      return;
+    }
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    const name = toolTileKindLabel(dragLeaf.kind);
+    const label =
+      zone === "center"
+        ? `Swap with ${name}`
+        : `Split ${zone.charAt(0).toUpperCase()}${zone.slice(1)}: ${name}`;
+    renderTileDropOverlay(tileEl, zone, label, false);
+  });
+
+  mainEl.addEventListener("drop", (e) => {
+    if (!hasToolTileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const dragId = readToolTileDragId(e);
+    const tileEl = e.target && e.target.closest ? e.target.closest(".chat-tile[data-tile-id]") : null;
+    activeToolTileDrag = null;
+    $$("#main .chat-tile.is-tile-dragging").forEach((el) => el.classList.remove("is-tile-dragging"));
+    clearAllTileDropOverlays();
+    if (!tileEl || !dragId || state.tileCollapsed) return;
+    const zone = detectTileDropZone(tileEl.getBoundingClientRect(), e.clientX, e.clientY);
+    const res = applyToolTileDrop(state.tileRoot, state.focusedTileId, tileEl.dataset.tileId, zone, { tileId: dragId });
+    if (!res.changed) return;
+    state.tileRoot = res.root;
+    state.focusedToolTileId = res.toolTileId;
+    persistTileLayout();
+    renderMain({ scroll: "keep" });
+  });
+
   // Allow dragging an already-open tile header onto another tile to move or swap it.
   mainEl.addEventListener("dragstart", (e) => {
     const headEl = e.target && e.target.closest ? e.target.closest(".chat-tile-head[data-tile-drag-bot-id]") : null;
@@ -26132,6 +26421,7 @@ function wireChatTileDragAndFocus() {
 
   document.addEventListener("dragend", () => {
     activeChatTileDrag = null;
+    activeToolTileDrag = null;
     $$("#main .chat-tile.is-tile-dragging").forEach((el) => el.classList.remove("is-tile-dragging"));
     clearAllTileDropOverlays();
   });
@@ -26185,7 +26475,7 @@ function wireChatTileDragAndFocus() {
     else if (rawZone === "right") label = `Split Right: ${labelName}`;
     else {
       const existingDragged = findTileLeafByBotId(state.tileRoot, dragBotId);
-      if (existingDragged && tileEl.dataset.botId) label = `Swap with ${labelName}`;
+      if (existingDragged && (tileEl.dataset.botId || tileEl.dataset.toolKind)) label = `Swap with ${labelName}`;
     }
     renderTileDropOverlay(tileEl, rawZone, label, false);
   });
@@ -26367,6 +26657,10 @@ function terminalTileHost(tileId) {
     const pane = $("#workspace-pane");
     return (pane && pane.querySelector("#ws-terminal-host")) || null;
   }
+  // A grid terminal tile (its view id is [A-Za-z0-9_-] only).
+  if (/^[A-Za-z0-9_-]{1,40}$/.test(String(tileId || ""))) {
+    return document.querySelector(`#main .term-tile-host[data-term-tile="${tileId}"]`);
+  }
   return null;
 }
 
@@ -26474,6 +26768,7 @@ function disposeTerminalTile(tileId, opts = {}) {
   ctrl.lastSentRows = 0;
   ctrl.status = opts.status || "off";
   if (opts.errorMsg !== undefined) ctrl.errorMsg = opts.errorMsg;
+  refreshTerminalTileHead(tileId);
 }
 
 // Teardown every terminal tile of a Pod (lock, Stop, tmux gone).
@@ -26624,6 +26919,7 @@ function terminalToolbarHTML(pod, ctrl) {
 
 function updateTerminalToolbar(pod, ctrl) {
   if (!ctrl) return;
+  refreshTerminalTileHead(ctrl.tileId);
   const tb = terminalSlot(terminalTileHost(ctrl.tileId), "toolbar");
   if (tb) tb.innerHTML = terminalToolbarHTML(pod, ctrl);
   if (pod.encrypted) updateTerminalCountdownBadge(pod, ctrl);
@@ -26631,6 +26927,7 @@ function updateTerminalToolbar(pod, ctrl) {
 
 function renderTerminalLocked(host, pod) {
   if (pod) host.dataset.podId = pod.id;
+  refreshTerminalTileHead(host.dataset.termTile);
   host.innerHTML = `
     <div class="ws-locked term-locked">
       <div class="ws-locked-icon">🔒</div>
@@ -26641,12 +26938,14 @@ function renderTerminalLocked(host, pod) {
 
 function renderTerminalChecking(host, pod) {
   if (pod) host.dataset.podId = pod.id;
+  refreshTerminalTileHead(host.dataset.termTile);
   host.innerHTML = `<div class="ws-loading"><span class="spinner"></span> Checking tmux status…</div>`;
 }
 
 function renderTerminalOff(host, pod, opts = {}) {
   if (pod) host.dataset.podId = pod.id;
   const tileId = host.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID;
+  refreshTerminalTileHead(tileId);
   if (opts.locked) {
     renderTerminalLocked(host, pod);
     return;
@@ -26670,6 +26969,7 @@ function renderTerminalOff(host, pod, opts = {}) {
 function renderTerminalDetached(host, pod, ctrl) {
   if (pod) host.dataset.podId = pod.id;
   const tileId = (ctrl && ctrl.tileId) || host.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID;
+  refreshTerminalTileHead(tileId);
   host.innerHTML = `
     <div class="term-off">
       <div class="term-off-icon">&gt;_</div>
@@ -29319,6 +29619,7 @@ function connectPodTerminal(pod, mode, tileId = SIDEBAR_TERMINAL_TILE_ID) {
   ctrl.mode = mode;
   ctrl.errorMsg = "";
   host.dataset.podId = pod.id;
+  refreshTerminalTileHead(tileId);
 
   host.innerHTML = terminalSessionHTML(pod, ctrl);
 
@@ -31154,7 +31455,13 @@ document.addEventListener("click", (e) => {
       void deletePodPreviewBookmark(el.dataset.bookmarkId);
       break;
     case "open-pod-terminal":
-      openPodTerminalFromSidebar(el.dataset.podId);
+      // Shift+click: a terminal tile of its own in the grid; plain click: the
+      // right sidebar's terminal, as before.
+      if (e.shiftKey) openTerminalTileForPod(el.dataset.podId);
+      else openPodTerminalFromSidebar(el.dataset.podId);
+      break;
+    case "tile-toggle-follow":
+      toggleToolTileFollow(el.dataset.tileId);
       break;
     case "term-start": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();

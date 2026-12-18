@@ -71,7 +71,13 @@ function makeHost() {
   };
 }
 const sidebarHost = makeHost();
+const gridHost = makeHost();
 const sandbox = {
+  // A grid terminal tile's host, found by its tmux view id.
+  document: {
+    querySelector: (sel) => (sel === '#main .term-tile-host[data-term-tile="leaf-1-abcde"]' ? gridHost : null),
+  },
+  refreshTerminalTileHead: () => {},
   state: { terminalsByTile: new Map(), terminalDetachedTilePods: new Set() },
   WebSocket: class {
     constructor(url) { this.url = url; this.readyState = 0; this.closed = false; sockets.push(this); }
@@ -124,6 +130,8 @@ const run = (code) => vm.runInContext(code, sandbox);
 assert.equal(run("SIDEBAR_TERMINAL_TILE_ID"), "sidebar");
 assert.equal(run("terminalTileHost('sidebar')"), sidebarHost);
 assert.equal(run("terminalTileHost('other')"), null);
+assert.equal(run("terminalTileHost('leaf-1-abcde')"), gridHost);
+assert.equal(run("terminalTileHost('bad id\"]')"), null, "a non view id never reaches a selector");
 
 // One controller per tile, bound to a Pod.
 const a = run("bindTerminalTile('sidebar', 'pod-a')");
@@ -177,6 +185,15 @@ assert.equal(sidebarHost.dataset.podId, "pod a/1");
 const live = run("getTerminalTileCtrl('sidebar')");
 assert.equal(live.podId, "pod a/1");
 assert.equal(live.status, "connecting");
+
+// A grid tile connects its own view, beside the sidebar's.
+run("connectPodTerminal(__pod, 'attach', 'leaf-1-abcde')");
+assert.equal(sockets.length, 2);
+assert.equal(new URL(sockets[1].url).searchParams.get("view"), "leaf-1-abcde");
+assert.equal(gridHost.dataset.termTile, "leaf-1-abcde");
+assert.equal(run("terminalCtrlsForPod('pod a/1')").length, 2);
+run("disposeTerminalTile('leaf-1-abcde', { status: 'off' }); state.terminalsByTile.delete('leaf-1-abcde')");
+assert.equal(sockets[1].closed, true, "closing a grid tile closes its socket");
 
 // Disposing a tile closes only its socket and terminal.
 const term = live.term;

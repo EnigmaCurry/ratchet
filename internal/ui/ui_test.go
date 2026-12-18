@@ -1645,6 +1645,7 @@ const sandbox = {
   WS_TILE_RESIZER_PX: 5,
   WS_TOOL_DRAG_MIME: "application/x-ratchet-ws-tool",
   TILE_BOT_DRAG_MIME: "application/x-ratchet-tile-bot",
+  TILE_TOOL_DRAG_MIME: "application/x-ratchet-tile-tool",
   BOT_DRAG_MIME: "application/x-ratchet-bot",
   POD_DRAG_MIME: "application/x-ratchet-pod",
   tileNodeSeq: 0,
@@ -1718,6 +1719,7 @@ const sandbox = {
   api: async () => ({}),
   toast: () => {},
   refreshPods: async () => {},
+  toolTileKindLabel: (k) => (k === "terminal" ? "Terminal" : "Tool"),
 };
 
 vm.createContext(sandbox);
@@ -1864,6 +1866,65 @@ sidebarSlot.dispatch("dragstart", makeDragEvent(sidebarRowA, 10, 10, dtSelf));
 mainEl.dispatch("drop", makeDragEvent(chatA, ...ZONES_XY.center, dtSelf));
 assert.deepEqual(focusedCalls, ["ca"]);
 assert.equal(sandbox.state.tileRoot.ratio, 0.7);
+
+// 5. A terminal tile in the grid moves by its title bar like a chat tile;
+// isomorphic drops are suppressed, and the chat focus never moves to it.
+function makeToolTileEl(id, kind) {
+  const el = makeChatTileEl(id, "");
+  el.dataset.toolKind = kind;
+  el.headEl.dataset = { tileDragToolId: id };
+  el.headEl.closest = (sel) => {
+    if (sel === ".chat-tile-head[data-tile-drag-tool-id]") return el.headEl;
+    if (sel === ".chat-tile" || sel === ".chat-tile[data-tile-id]") return el;
+    return null;
+  };
+  return el;
+}
+const termT = makeToolTileEl("tt", "terminal");
+mainEl.tiles = [chatA, termT];
+sandbox.state.tileRoot = {
+  type: "split", id: "cs-t", dir: "horizontal", ratio: 0.65,
+  a: { type: "leaf", id: "ca", botId: "bot-a", podId: "pod-1" },
+  b: { type: "leaf", id: "tt", kind: "terminal", podId: "pod-1" },
+};
+sandbox.state.focusedTileId = "ca";
+sandbox.state.focusedToolTileId = "";
+storageWrites = 0;
+{
+  const dt = makeDataTransfer();
+  mainEl.dispatch("dragstart", makeDragEvent(termT.headEl, 10, 10, dt));
+  assert.equal(dt.getData("application/x-ratchet-tile-tool"), "tt");
+  const evIso = mainEl.dispatch("dragover", makeDragEvent(chatA, ...ZONES_XY.right, dt));
+  assert.equal(evIso.defaultPrevented, false);
+  assert.equal(chatA.overlay.hidden, true);
+  const evOk = mainEl.dispatch("dragover", makeDragEvent(chatA, ...ZONES_XY.bottom, dt));
+  assert.equal(evOk.defaultPrevented, true);
+  assert.equal(chatA.overlay.hidden, false);
+  const evSelf = mainEl.dispatch("dragover", makeDragEvent(termT, ...ZONES_XY.left, dt));
+  assert.equal(evSelf.defaultPrevented, false);
+  mainEl.dispatch("drop", makeDragEvent(chatA, ...ZONES_XY.right, dt));
+  assert.equal(sandbox.state.tileRoot.ratio, 0.65, "isomorphic drop keeps the ratio");
+  assert.equal(storageWrites, 0);
+  docTarget.dispatch("dragend", makeDragEvent(termT.headEl, 0, 0, dt));
+}
+{
+  const dt = makeDataTransfer();
+  mainEl.dispatch("dragstart", makeDragEvent(termT.headEl, 10, 10, dt));
+  mainEl.dispatch("drop", makeDragEvent(chatA, ...ZONES_XY.top, dt));
+  assert.equal(sandbox.state.tileRoot.dir, "vertical");
+  assert.equal(sandbox.state.tileRoot.a.id, "tt", "the terminal keeps its leaf id");
+  assert.equal(sandbox.state.focusedTileId, "ca", "the chat keeps the focus");
+  assert.equal(sandbox.state.focusedToolTileId, "tt");
+  assert.ok(storageWrites > 0);
+}
+// A chat that is not open yet cannot replace a terminal tile.
+{
+  const dt = makeDataTransfer();
+  sidebarSlot.dispatch("dragstart", makeDragEvent(makeSidebarBotRow("bot-c"), 10, 10, dt));
+  const ev = mainEl.dispatch("dragover", makeDragEvent(termT, ...ZONES_XY.center, dt));
+  assert.equal(ev.defaultPrevented, false);
+  sidebarSlot.dispatch("dragend", makeDragEvent(sidebarRowA, 0, 0, dt));
+}
 `
 	cmd := exec.Command(nodeBin, "-e", script)
 	cmd.Env = append(

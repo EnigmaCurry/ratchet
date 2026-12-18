@@ -350,6 +350,7 @@ const sb = {
   isNarrowWorkspace: () => false, workspaceBreakpoint: () => "wide",
   collectTileLeaves: () => sb.__leaves, getVisibleTileLeaves: () => sb.__leaves,
   findTileLeafById: (_r, id) => sb.__leaves.find((l) => l.id === id) || null,
+  isToolTileLeaf: (l) => Boolean(l && l.kind && l.kind !== "chat"),
   activeWorkspaceView: () => "shown", getVisibleWsTools: () => [], isAnyPodPreviewEnabled: () => false,
   allThreads: () => [{ active_schedule_count: sb.__scheds }], peekIsPrimaryAudioTab: () => true, updateTtsSpeakingPill: () => {},
 };
