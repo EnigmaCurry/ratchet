@@ -268,7 +268,8 @@ const state = {
   unreadShownFile: false, // badge dot on the narrow Files tab when show_file fires off-screen
   workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
   workspaceTreePx: null, // mirror of filesTreeWidth for compatibility
-  workspaceByPod: new Map(), // podId -> workspace pane state
+  workspaceByPod: new Map(), // podId -> Files Pod cache (getWsPodCache)
+  filesViews: new Map(), // viewId + podId -> Files view (getFilesView)
   terminalsByTile: new Map(), // terminal tile id -> its controller (xterm + WS), bound to one Pod
   terminalDetachedTilePods: new Set(), // "tileId\npodId": tile left a Pod while detached from it
   lastReadSeqByBot: new Map(), // botId -> seq last read/acknowledged by this browser
@@ -3273,25 +3274,28 @@ function purgeLockedPodClientState(podId) {
 
   // Wipe the bot roster from client memory so a locked Pod exposes zero bots.
   if (pod) pod.bots = [];
-  const lockedWs = state.workspaceByPod.get(podId);
-  if (lockedWs) {
-    cancelWorkspaceAutoRefresh(lockedWs);
-    closeWorkspaceFile(lockedWs);
-    lockedWs.dirEntries.clear();
-    lockedWs.dirErrors.clear();
-    lockedWs.loadingDirs.clear();
-    if (lockedWs._dirReqSeq) lockedWs._dirReqSeq.clear();
-    lockedWs._pendingForceHydrate = false;
-    if (lockedWs._pendingForceDirs) lockedWs._pendingForceDirs.clear();
-    lockedWs.pendingTarget = null;
-    lockedWs._revealPath = null;
-    if (lockedWs.selectedPaths) lockedWs.selectedPaths.clear();
-    lockedWs.selectionAnchorPath = "";
+  const lockedCache = state.workspaceByPod.get(podId);
+  if (lockedCache) {
+    cancelWorkspaceAutoRefresh(lockedCache);
+    // Every Files view of the Pod closes what it had open.
+    for (const lockedWs of filesViewsOfPod(podId)) {
+      closeWorkspaceFile(lockedWs);
+      lockedWs.pendingTarget = null;
+      lockedWs._revealPath = null;
+      if (lockedWs.selectedPaths) lockedWs.selectedPaths.clear();
+      lockedWs.selectionAnchorPath = "";
+    }
+    lockedCache.dirEntries.clear();
+    lockedCache.dirErrors.clear();
+    lockedCache.loadingDirs.clear();
+    if (lockedCache._dirReqSeq) lockedCache._dirReqSeq.clear();
+    lockedCache._pendingForceHydrate = false;
+    if (lockedCache._pendingForceDirs) lockedCache._pendingForceDirs.clear();
     if (typeof closeWorkspaceContextMenu === "function") closeWorkspaceContextMenu();
-    lockedWs.rootError = "";
-    lockedWs.locked = true;
-    lockedWs.hydratedTree = false;
-    lockedWs.hydratingTree = false;
+    lockedCache.rootError = "";
+    lockedCache.locked = true;
+    lockedCache.hydratedTree = false;
+    lockedCache.hydratingTree = false;
   }
   teardownPodPreviewForLock(podId);
   disposePodTerminals(podId, { status: "locked" });
@@ -16951,6 +16955,15 @@ function openUnlockPodModal(podId, onUnlocked) {
 function resetUnlockedWorkspaceState(podId) {
   const ws = getWsState(podId);
   cancelWorkspaceAutoRefresh(ws);
+  // Every other Files view of the Pod starts over too (the sidebar's below).
+  for (const view of filesViewsOfPod(podId)) {
+    if (view === ws) continue;
+    closeWorkspaceFile(view);
+    view.pendingTarget = null;
+    view._revealPath = null;
+    view.selectedPaths.clear();
+    view.selectionAnchorPath = "";
+  }
   closeWorkspaceFile(ws);
   ws.locked = false;
   ws.rootError = "";
@@ -21478,9 +21491,45 @@ const BOT_DRAG_MIME = "application/x-ratchet-bot-drag";
 let activeSidebarDrag = null; // { kind: "pod", podId } | { kind: "bot", botId, podId }
 let lastPointerDownInIconBtn = false;
 
+// The right sidebar's view of `podId`.
 function getWsState(podId) {
+  return getFilesView(SIDEBAR_FILES_VIEW_ID, podId);
+}
+
+// Files state comes in two parts:
+//   - the Pod cache (state.workspaceByPod), shared by every Files view of a
+//     Pod: directory listings, open folders, loading and request sequence
+//     numbers, lock and root errors, and the auto-refresh queue;
+//   - a view (state.filesViews), one per Files view and Pod: the open file or
+//     folder, markdown view, line target, selection, upload status and the
+//     tree overlay. The right sidebar's Files is the view "sidebar" (it keeps
+//     a view per Pod, so going back to a Pod finds its file still open).
+// A view reads and writes the cache's fields through accessors, so code holding
+// a view (`ws`) sees the shared listing.
+const WS_POD_CACHE_KEYS = [
+  "dirEntries",
+  "openDirs",
+  "loadingDirs",
+  "_dirReqCounter",
+  "_dirReqSeq",
+  "_pendingForceHydrate",
+  "_pendingForceDirs",
+  "dirErrors",
+  "hydratedTree",
+  "hydratingTree",
+  "locked",
+  "rootError",
+  "autoRefreshTimer",
+  "autoRefreshWildcard",
+  "autoRefreshPaths",
+  "autoRefreshing",
+];
+const SIDEBAR_FILES_VIEW_ID = "sidebar";
+
+function getWsPodCache(podId) {
   if (!state.workspaceByPod.has(podId)) {
     state.workspaceByPod.set(podId, {
+      podId,
       dirEntries: new Map(), // dirPath -> WorkspaceEntry[]
       openDirs: new Set(loadPersistedOpenDirsForPod(podId)), // Set<string>
       loadingDirs: new Set(), // in-flight folder fetches
@@ -21489,42 +21538,76 @@ function getWsState(podId) {
       _pendingForceHydrate: false, // queued { force: true } hydrate while already hydrating
       _pendingForceDirs: new Set(), // queued { force: true } dir fetches while already loading
       dirErrors: new Map(), // dirPath -> error message
-      dirPath: "", // active directory gallery in the viewer (mutually exclusive with filePath)
-      filePath: "", // "" = tree-only quickbar; non-empty = active file in viewer
-      file: null,
-      fileLoading: false,
-      fileError: "",
-      fileDeleted: false, // true when open filePath disappeared on disk (404)
-      fileCacheBust: 0, // bumped when file loads or mutates on disk (busts image/media URLs)
-      _openFileModTime: "", // last seen WorkspaceEntry.mod_time for open filePath
-      editorDirty: false, // dirty flag if an inline editor has unsaved edits
-      dirtyNoticeSig: "", // deduplicates disk-change warnings while editor is dirty
-      mdView: "rendered",
-      startLine: 0,
-      endLine: 0,
-      anchor: "",
-      _needsTargetScroll: false,
-      _loadReqId: 0,
-      showTreeInCompactViewer: false,
       hydratedTree: false,
       hydratingTree: false,
       locked: false,
       rootError: "",
-      pendingTarget: null,
-      _revealPath: null,
-      selectedPaths: new Set(),
-      selectionAnchorPath: "",
-      uploadStatus: null, // { active, text } while a drag-in/upload is running
       autoRefreshTimer: 0,
       autoRefreshWildcard: false,
       autoRefreshPaths: new Set(),
       autoRefreshing: false,
-      gallerySort: storageGet("ratchet.wsGallerySort") || "name",
-      galleryOrder: storageGet("ratchet.wsGalleryOrder") || "asc",
-      galleryZoom: clampWorkspaceGalleryZoom(parseInt(storageGet("ratchet.wsGalleryZoom"), 10) || 168),
     });
   }
   return state.workspaceByPod.get(podId);
+}
+
+function filesViewKey(viewId, podId) {
+  return `${viewId}\u0000${podId}`;
+}
+
+// The view of `podId` in the Files view `viewId` (created on first use).
+function getFilesView(viewId, podId) {
+  const key = filesViewKey(viewId, podId);
+  let ws = state.filesViews.get(key);
+  if (ws) return ws;
+  const cache = getWsPodCache(podId);
+  ws = {
+    viewId,
+    podId,
+    dirPath: "", // active directory gallery in the viewer (mutually exclusive with filePath)
+    filePath: "", // "" = tree-only quickbar; non-empty = active file in viewer
+    file: null,
+    fileLoading: false,
+    fileError: "",
+    fileDeleted: false, // true when open filePath disappeared on disk (404)
+    fileCacheBust: 0, // bumped when file loads or mutates on disk (busts image/media URLs)
+    _openFileModTime: "", // last seen WorkspaceEntry.mod_time for open filePath
+    editorDirty: false, // dirty flag if an inline editor has unsaved edits
+    dirtyNoticeSig: "", // deduplicates disk-change warnings while editor is dirty
+    mdView: "rendered",
+    startLine: 0,
+    endLine: 0,
+    anchor: "",
+    _needsTargetScroll: false,
+    _loadReqId: 0,
+    showTreeInCompactViewer: false,
+    pendingTarget: null,
+    _revealPath: null,
+    selectedPaths: new Set(),
+    selectionAnchorPath: "",
+    uploadStatus: null, // { active, text } while a drag-in/upload is running
+    gallerySort: storageGet("ratchet.wsGallerySort") || "name",
+    galleryOrder: storageGet("ratchet.wsGalleryOrder") || "asc",
+    galleryZoom: clampWorkspaceGalleryZoom(parseInt(storageGet("ratchet.wsGalleryZoom"), 10) || 168),
+  };
+  for (const k of WS_POD_CACHE_KEYS) {
+    Object.defineProperty(ws, k, {
+      enumerable: true,
+      get: () => cache[k],
+      set: (v) => {
+        cache[k] = v;
+      },
+    });
+  }
+  state.filesViews.set(key, ws);
+  return ws;
+}
+
+// The existing views of a Pod (every Files view that has shown it).
+function filesViewsOfPod(podId) {
+  const out = [];
+  for (const ws of state.filesViews.values()) if (ws.podId === podId) out.push(ws);
+  return out;
 }
 
 function cancelWorkspaceAutoRefresh(ws) {
@@ -24454,7 +24537,7 @@ async function refreshOpenWorkspacePreview(pod, ws, openPath, wildcard, changedP
 async function flushWorkspaceAutoRefresh(podId) {
   if (!podId || isDemoMode()) return;
   const pod = state.pods.find((p) => p.id === podId);
-  const ws = state.workspaceByPod.get(podId);
+  const ws = state.workspaceByPod.has(podId) ? getWsState(podId) : null;
   if (!pod || !ws || isPodLocked(pod) || ws.locked) {
     if (ws) cancelWorkspaceAutoRefresh(ws);
     return;
