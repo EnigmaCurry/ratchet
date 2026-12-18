@@ -9172,6 +9172,37 @@ function openPreviewTileForPod(podId) {
   if (id) podPreviewClaims.set(pod.id, id);
 }
 
+// Puts the rebuilt grid (treeDOM) in #main in place of the old one. The new
+// tree goes in while the old is still there, the live Preview tiles move from
+// the old tree into their slots in the new one, and only then is the old tree
+// removed, so a live tile is never out of the document.
+function replaceMainTree(mainEl, treeDOM, multiTile, liveTiles) {
+  const oldChildren = [...mainEl.childNodes];
+  if (multiTile) {
+    const globalBanner = document.createElement("div");
+    globalBanner.className = "tiles-global-banner-slot";
+    globalBanner.hidden = true;
+    mainEl.appendChild(globalBanner);
+    const rootWrap = document.createElement("div");
+    rootWrap.className = "chat-tile-root";
+    if (treeDOM) rootWrap.appendChild(treeDOM);
+    mainEl.appendChild(rootWrap);
+  } else if (treeDOM) {
+    mainEl.appendChild(treeDOM);
+  }
+  for (const slot of [...mainEl.querySelectorAll(".chat-tile-live-slot")]) {
+    const tileEl = liveTiles.get(slot.dataset.liveSlot);
+    if (!tileEl) continue;
+    try {
+      slot.parentNode.moveBefore(tileEl, slot);
+    } catch {
+      slot.parentNode.insertBefore(tileEl, slot);
+    }
+    slot.remove();
+  }
+  for (const old of oldChildren) old.remove();
+}
+
 // The Preview tiles of visibleLeaves that are in #main now, by tile id, when
 // the browser can move a node without unloading it (Element.moveBefore).
 function livePreviewTileEls(mainEl, visibleLeaves) {
@@ -9288,30 +9319,7 @@ function renderMain(opts = {}) {
   // their state in JavaScript and are simply re-inserted.
   const liveTiles = livePreviewTileEls(mainEl, visibleLeaves);
   const treeDOM = buildSplitTreeDOM(renderRootNode, multiTile, leafOptsMap, liveTiles);
-  const oldChildren = [...mainEl.childNodes];
-  if (multiTile) {
-    const globalBanner = document.createElement("div");
-    globalBanner.className = "tiles-global-banner-slot";
-    globalBanner.hidden = true;
-    mainEl.appendChild(globalBanner);
-    const rootWrap = document.createElement("div");
-    rootWrap.className = "chat-tile-root";
-    if (treeDOM) rootWrap.appendChild(treeDOM);
-    mainEl.appendChild(rootWrap);
-  } else if (treeDOM) {
-    mainEl.appendChild(treeDOM);
-  }
-  for (const slot of [...mainEl.querySelectorAll(".chat-tile-live-slot")]) {
-    const tileEl = liveTiles.get(slot.dataset.liveSlot);
-    if (!tileEl) continue;
-    try {
-      slot.parentNode.moveBefore(tileEl, slot);
-    } catch {
-      slot.parentNode.insertBefore(tileEl, slot);
-    }
-    slot.remove();
-  }
-  for (const old of oldChildren) old.remove();
+  replaceMainTree(mainEl, treeDOM, multiTile, liveTiles);
   mainEl.dataset.topologyKey = topoKey;
 
   // Restore scroll positions and banner slots (since single <-> multi moves
