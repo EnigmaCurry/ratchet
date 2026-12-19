@@ -47,7 +47,7 @@ const sb = {
   $: (sel) => (sel === "#main" ? mainEl : null),
   leftCollapsed: false,
   sidebarCollapsed: () => sb.leftCollapsed,
-  persistTileLayout: () => {},
+  persistTileLayout: () => { sb.persists = (sb.persists || 0) + 1; },
   syncSplitRatiosInPlace: () => {},
   state: { tileRoot: null, tileMode: "wide" },
 };
@@ -229,8 +229,9 @@ assert.equal(sb.state.tileMode, "wide");
 
 // A stacked split, with the window's height: a terminal at 0.85 under a chat
 // (154 px at 1920x1080) is drawn at its floor and stays shown. A drag works
-// on what is drawn: pointerdown stores the drawn ratio, the divider follows
-// the pointer from there, stops at the floor, and what it stores is drawn.
+// on what is drawn: the divider follows the pointer from where it is drawn,
+// stops at the floor, and what it stores is drawn. A click, a refused move or
+// a refused double-click stores nothing (the stored tree stays as it was).
 sb.window.innerHeight = 1080; // grid 1028, 1022 less the resizer
 sb.state.tileRoot = split("v", "vertical", 0.85, chat("c"), tool("t", "terminal"));
 assert.equal(at(1920, true), "wide", "the strip stays shown");
@@ -243,15 +244,30 @@ const vsplit = { isConnected: true, dataset: { splitDir: "vertical" }, classList
   children: [{ classList: { contains: (c) => c === "branch-a" }, style: {} }, {}, { classList: { contains: (c) => c === "branch-b" }, style: {} }] };
 handle.parentElement = vsplit;
 const floorV = 1 - 180 / 1022;
-fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
-assert.ok(Math.abs(run("findTileSplitById(state.tileRoot, 'v')").ratio - floorV) < 1e-12, "pointerdown stores the drawn ratio");
 const vdrag = (y) => { fire("window", "pointermove", { clientX: 0, clientY: y }); return run("findTileSplitById(state.tileRoot, 'v')").ratio; };
-assert.ok(Math.abs(vdrag(880) - floorV) < 1e-6, "the terminal would have 174 px: it stays at its floor");
+const storedBefore = JSON.stringify(sb.state.tileRoot);
+const stripRoot = sb.state.tileRoot;
+// A bare click: pointerdown, pointerup.
+sb.persists = 0;
+fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
+fire("window", "pointerup", {});
+assert.equal(sb.state.tileRoot, stripRoot, "a click leaves the stored tree as it was");
+assert.equal(sb.persists, 0, "and saves nothing");
+// A refused drag: the terminal is at its floor, so down moves nothing.
+fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
+assert.equal(vdrag(880), 0.85, "the terminal would have 174 px: nothing moves, the stored ratio stays");
+assert.equal(vdrag(900), 0.85);
+fire("window", "pointerup", {});
+assert.equal(JSON.stringify(sb.state.tileRoot), storedBefore, "a refused drag leaves the stored tree byte for byte");
+assert.equal(sb.persists, 0, "and saves nothing");
+// A real drag: from where it is drawn.
+fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
 const v1 = vdrag(820); // terminal 205 px
 assert.ok(Math.abs(v1 - 817 / 1022) < 1e-9, String(v1));
 assert.equal(vsplit.children[0].style.flex, v1 + " " + v1 + " 0%", "what is stored is what is drawn");
 assert.ok(Math.abs(vdrag(870) - floorV) < 1e-6, "174 px again: it stops at the floor, not short of it");
 fire("window", "pointerup", {});
+assert.equal(sb.persists, 1, "a drag that moved saves once");
 assert.ok(run("tileTreeShownAsStored(state.tileRoot, 1028)"), "release: stored is drawn");
 // Double-click to 50/50 works on what is drawn too: the fitted strip beside is
 // stored as drawn, and the whole tree is drawn as stored.
@@ -278,6 +294,25 @@ const rR = run("findTileSplitById")(drawnFit, "R").ratio, rX = run("findTileSpli
 assert.ok(Math.abs(594 * rR - 322) < 1 && rR !== 0.7, "R is drawn moved: " + 594 * rR);
 const xTop = 594 * rR + 6, xH = 594 * (1 - rR);
 vrect = { left: 0, top: xTop, width: 1440, height: xH };
+handle.dataset.resizerSplitId = "X";
+// A click on X, and a double-click on X (50/50 would leave T2 under 180 px:
+// refused), store nothing: the stored R 0.7 / X 0.5 stay byte for byte.
+const rxStored = JSON.stringify(sb.state.tileRoot);
+sb.persists = 0;
+fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
+fire("window", "pointerup", {});
+fire("main", "dblclick", { target: handle });
+assert.equal(JSON.stringify(sb.state.tileRoot), rxStored, "a click and a refused double-click leave the stored tree");
+assert.equal(sb.persists, 0, "and save nothing");
+// A double-click on R to 50/50 is allowed (C grows): it stores the drawn
+// tree with R at 0.5 (X at its drawn ratio).
+handle.dataset.resizerSplitId = "R";
+fire("main", "dblclick", { target: handle });
+assert.equal(run("findTileSplitById(state.tileRoot, 'R')").ratio, 0.5);
+assert.equal(run("findTileSplitById(state.tileRoot, 'X')").ratio, rX, "X stored as drawn");
+assert.equal(sb.persists, 1, "an accepted double-click saves");
+sb.state.tileRoot = JSON.parse(rxStored);
+at(1440, false);
 handle.dataset.resizerSplitId = "X";
 fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
 const xDiv = xTop + (xH - 6) * rX + 3;

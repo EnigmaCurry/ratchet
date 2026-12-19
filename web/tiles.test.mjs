@@ -1178,10 +1178,12 @@ test("Restore into an empty workspace picks a grid whose tiles keep the floors w
 });
 
 // ---- Dragging a divider in a fitted layout -----------------------------------
-// The app's drag (setupChatTileResizers) modelled with tiles.js: at pointerdown
-// the drawn tree is taken as stored (fitTileTreeHeights), each pointer move
+// The app's drag (setupChatTileResizers) modelled with tiles.js: each pointer
+// move starts from the drawn tree (fitTileTreeHeights of the stored one) and
 // asks tileSplitDragRatio with the app's rule (still wide, and the whole tree
-// drawn as stored). The pointer moves one pixel at a time.
+// drawn as stored); a move that changes the split (by a millionth or more)
+// stores the result, any other stores nothing. The pointer moves one pixel at
+// a time.
 function propSplitRect(node, id, x, y, w, h) {
   if (!node || node.type !== "split") return null;
   if (node.id === id) return { x, y, w, h };
@@ -1196,20 +1198,21 @@ function propSplitRect(node, id, x, y, w, h) {
 function propDrag(root, vw, vh, id, sign, span, onStep) {
   const gw = T.workspaceShellPx(vw, false), gh = T.workspaceGridHeightPx(vh);
   const allowed = (t) => T.tileLayoutMode(t, vw, false, vh) === "wide" && T.tileTreeShownAsStored(t, gh);
-  let state = T.fitTileTreeHeights(root, gh); // pointerdown: the drawn tree is stored
-  const s0 = T.findTileSplitById(state, id);
-  const rect0 = propSplitRect(state, id, 0, 0, gw, gh);
+  let state = root; // pointerdown stores nothing
+  const drawn0 = T.fitTileTreeHeights(root, gh);
+  const s0 = T.findTileSplitById(drawn0, id);
+  const rect0 = propSplitRect(drawn0, id, 0, 0, gw, gh);
   const vertical = s0.dir === "vertical";
   const len0 = (vertical ? rect0.h : rect0.w) - 6;
   const start = (vertical ? rect0.y : rect0.x) + len0 * s0.ratio + 3;
   for (let k = 1; k <= span; k++) {
     const p = start + sign * k;
-    const rc = propSplitRect(state, id, 0, 0, gw, gh); // the split's drawn box
+    const before = T.fitTileTreeHeights(state, gh); // what is drawn
+    const rc = propSplitRect(before, id, 0, 0, gw, gh); // the split's drawn box
     const raw = (p - (vertical ? rc.y : rc.x) - 3) / Math.max(1, (vertical ? rc.h : rc.w) - 6);
-    const before = state;
-    const ratio = T.tileSplitDragRatio(state, id, raw, allowed);
-    if (ratio !== null) state = T.setTileSplitRatio(state, id, ratio);
-    onStep({ before, state, raw: T.clampTileRatio(raw), allowed, gh });
+    const ratio = T.tileSplitDragRatio(before, id, raw, allowed);
+    if (ratio !== null && Math.abs(ratio - T.findTileSplitById(before, id).ratio) >= 1e-6) state = T.setTileSplitRatio(before, id, ratio);
+    onStep({ before, state, shown: T.fitTileTreeHeights(state, gh), raw: T.clampTileRatio(raw), allowed, gh });
   }
   return state;
 }
@@ -1230,11 +1233,14 @@ test("a drag in a fitted layout works on what is drawn: the divider follows, not
   const rect = propBoxes(end, 1440, 600);
   assert.ok(rect.get("T2").h > 180 && rect.get("C").h > 86, JSON.stringify([...rect]));
   assert.ok(Math.abs(ratioOf(end, "R") - (drawnR - 100 / 594)) < 1e-9, "R under the pointer: " + ratioOf(end, "R"));
-  // X down and R down: T2 is at its floor, so neither may move (no room).
+  // X down and R down: T2 is at its floor, so neither may move (no room),
+  // and the stored tree stays as it was (the same object: nothing stored).
   for (const id of ["X", "R"]) {
     end = propDrag(tree, 1440, 652, id, 1, 50, () => {});
-    assert.ok(Math.abs(ratioOf(end, id) - (id === "X" ? drawnX : drawnR)) < 1e-6, id + " down stays at the floor (float slack only)");
+    assert.equal(end, tree, id + " down: refused, nothing stored");
   }
+  // A click (no move) stores nothing either.
+  assert.equal(propDrag(tree, 1440, 652, "X", 1, 0, () => {}), tree);
   // A strip stored at 0.85 under a chat at 1920x1080: drawn at 180, it drags
   // up at once from where it is drawn and stops at the floor going down.
   const strip = split("v", "vertical", 0.85, leaf("a", "bot-a"), { type: "leaf", id: "t", kind: "terminal", podId: "p" });
@@ -1247,7 +1253,7 @@ test("a drag in a fitted layout works on what is drawn: the divider follows, not
 
 test("drags over random fitted layouts: no other divider moves, the dragged one follows wherever it legally can", () => {
   const rnd = propRandom(53);
-  let drags = 0, fitted = 0, steps = 0, followed = 0, edged = 0;
+  let drags = 0, fitted = 0, steps = 0, followed = 0, edged = 0, unmoved = 0;
   for (let t = 0; t < 50 * PROP_SCALE; t++) {
     const tree = propTree(rnd, { tools: 1 + Math.floor(rnd() * 5) });
     const vw = 1600 + Math.floor(rnd() * 900), vh = 500 + Math.floor(rnd() * 700);
@@ -1259,11 +1265,14 @@ test("drags over random fitted layouts: no other divider moves, the dragged one 
       for (const sign of [-1, 1]) {
         drags++;
         const where = `${JSON.stringify(tree)} at ${vw}x${vh}, ${id} ${sign}`;
-        const end = propDrag(tree, vw, vh, id, sign, 80, ({ before, state, raw, allowed }) => {
+        let moved = false;
+        const end = propDrag(tree, vw, vh, id, sign, 80, ({ before, state, shown, raw, allowed }) => {
           steps++;
-          for (const [sid, s] of propSplits(drawn)) if (sid !== id) assert.equal(propSplits(state).get(sid).ratio, s.ratio, `split ${sid} moved: ${where}`);
-          assert.ok(T.tileTreeShownAsStored(state, gh), "drawn as stored: " + where);
-          const r = T.findTileSplitById(state, id).ratio;
+          if (state !== tree) moved = true;
+          else assert.ok(!moved, "a stored move is never undone into the old tree");
+          for (const [sid, s] of propSplits(drawn)) if (sid !== id) assert.equal(propSplits(shown).get(sid).ratio, s.ratio, `split ${sid} moved: ${where}`);
+          if (moved) assert.ok(T.tileTreeShownAsStored(state, gh), "drawn as stored: " + where);
+          const r = T.findTileSplitById(shown, id).ratio;
           if (allowed(T.setTileSplitRatio(before, id, raw))) {
             followed++;
             assert.ok(Math.abs(r - raw) < 1e-9, `the divider left the pointer: ${r} vs ${raw}: ${where}`);
@@ -1274,15 +1283,16 @@ test("drags over random fitted layouts: no other divider moves, the dragged one 
             for (const d of [2e-4, 1e-3, 5e-3]) {
               const further = r + towards * d;
               if ((towards > 0 && further > raw) || (towards < 0 && further < raw)) break;
-              assert.ok(!allowed(T.setTileSplitRatio(state, id, further)), `room left at ${further} (stopped at ${r}): ${where}`);
+              assert.ok(!allowed(T.setTileSplitRatio(shown, id, further)), `room left at ${further} (stopped at ${r}): ${where}`);
             }
           }
         });
-        assert.ok(T.tileTreeShownAsStored(end, gh), "release stores what is shown: " + where);
+        if (moved) assert.ok(T.tileTreeShownAsStored(end, gh), "release stores what is shown: " + where);
+        else { assert.equal(end, tree, "no move stored: the stored tree as it was: " + where); unmoved++; }
       }
     }
   }
-  assert.ok(fitted > 10 && followed > 1000 && edged > 100, `${drags} drags (${fitted} fitted trees): ${followed} followed, ${edged} at an edge`);
+  assert.ok(fitted > 10 && followed > 1000 && edged > 100 && unmoved > 5, `${drags} drags (${fitted} fitted trees): ${followed} followed, ${edged} at an edge, ${unmoved} refused throughout`);
 });
 
 test("a chat beside a tool in a short row grows with the row; the fit gives it nothing beyond", () => {

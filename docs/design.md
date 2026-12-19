@@ -1195,17 +1195,19 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     tools can come back then, never under the pointer. A chat dragged very
     narrow can keep the tools tucked on a wide screen too; dragging it back
     brings them back, and the switcher shows them meanwhile. A tool tile added here (＋ Tile, `>_`) is shown at once.
-  - **Wide:** every tile side by side. A drag works on what is drawn: at
-    pointerdown on any divider (and on a double-click) the tree as drawn,
-    fitted splits included, is written as the stored tree (the one place a
-    drawn ratio is stored; it is saved when the drag ends), so the drag
-    starts where the user sees it. The dragged divider then follows the
+  - **Wide:** every tile side by side. A drag works on what is drawn: it
+    moves the divider from where it is drawn, fitted splits included, and its
+    first accepted move writes the tree as drawn, with that split moved, as
+    the stored tree (the one place drawn ratios are stored; it is saved when
+    the drag ends). A click on a divider, a drag that cannot move (a tool
+    already at its floor) and a double-click that is refused store nothing:
+    the stored tree stays exactly as it was. The dragged divider follows the
     pointer and no other divider moves; it stops, at the edge however fast
     the pointer goes, where the tools would tuck away (a chat under 380 px
     beside the tools, a tool tile under 200 x 180 px) or where any split
     would be drawn otherwise than stored (`tileTreeShownAsStored`), so on
-    release what is stored is what is shown. A double-click sets 50/50 when
-    a drag could go there and otherwise leaves the split as drawn.
+    release what is stored is what is shown. A double-click sets 50/50, from
+    the drawn tree, when a drag could go there, and otherwise does nothing.
   - **Another screen:** the tree is ratio-based, so a stored layout scales with
     the window; no split is pinned in pixels. A layout whose tools no longer
     fit on a smaller screen tucks the tools away: it never hides or squeezes a
