@@ -34,6 +34,9 @@ import {
   migrateSidebarLayout,
   tileLayoutMode,
   workspaceShellPx,
+  workspaceGridHeightPx,
+  fitTileTreeHeights,
+  tileSplitShownAsStored,
   chatOnlyTileTree,
   findWebviewTileLeaf,
   missingViewNames,
@@ -812,6 +815,13 @@ function tileLayoutViewportHeight(vw) {
   return vh;
 }
 
+// The grid's height for laying the tiles out (the same window height as the
+// mode's).
+function tileGridHeightPx() {
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  return workspaceGridHeightPx(tileLayoutViewportHeight(vw));
+}
+
 // Whether a split may move to give the tree `next` (a drag or a double-click
 // on a resizer). Every tile side by side, it may not change the mode: neither
 // push a chat under its minimum beside the tools nor a tool tile under its own
@@ -822,8 +832,12 @@ function tileLayoutViewportHeight(vw) {
 // narrow can keep the tools tucked on a wider screen too: dragging it back
 // brings them back, and the switcher shows them meanwhile. A single tile
 // shown moves nothing.
-function tileSplitMoveAllowed(next) {
-  if (state.tileMode === "wide") return currentTileLayoutMode(next) === "wide";
+// Every tile side by side, the split moved must also be drawn as it is
+// stored: a ratio that leaves a stacked tool under its floor would be drawn
+// moved (fitTileTreeHeights), so the drag stops there, and what is stored is
+// what is shown.
+function tileSplitMoveAllowed(next, splitId) {
+  if (state.tileMode === "wide") return currentTileLayoutMode(next) === "wide" && (!splitId || tileSplitShownAsStored(next, splitId, tileGridHeightPx()));
   return true;
 }
 
@@ -841,10 +855,13 @@ function applyTileLayoutMode() {
   return prev;
 }
 
-// The tree the grid lays out side by side: all of it when wide; with the
-// tools tucked away, the chats as they would be without the tool tiles.
+// The tree the grid lays out side by side: all of it when wide (a stacked
+// tool short only because of its split's ratio drawn at its floor:
+// fitTileTreeHeights; the stored ratio stays until a drag); with the tools
+// tucked away, the chats as they would be without the tool tiles.
 function tiledRootNode() {
-  return state.tileMode === "tucked" ? chatOnlyTileTree(state.tileRoot) : state.tileRoot;
+  if (state.tileMode === "tucked") return chatOnlyTileTree(state.tileRoot);
+  return state.tileMode === "wide" ? fitTileTreeHeights(state.tileRoot, tileGridHeightPx()) : state.tileRoot;
 }
 
 function getVisibleTileLeaves() {
@@ -1053,7 +1070,13 @@ function syncFollowingToolTiles() {
 }
 
 function syncResponsiveChatTiling() {
-  if (currentTileLayoutMode() === state.tileMode) return;
+  if (currentTileLayoutMode() === state.tileMode) {
+    // The same mode at another height: stacked splits drawn at a tool's floor
+    // follow it.
+    const mainEl = state.tileMode === "wide" && typeof document !== "undefined" && document.getElementById ? document.getElementById("main") : null;
+    if (mainEl && mainEl.classList.contains("is-multi-tile")) syncSplitRatiosInPlace(mainEl, tiledRootNode());
+    return;
+  }
   noteTileLayoutChange(applyTileLayoutMode());
   if (collectTileLeaves(state.tileRoot).length > 1) {
     renderMain({ scroll: "keep" });
@@ -27958,7 +27981,7 @@ function setupChatTileResizers() {
     // chat or a tool tile under its minimum width tucks the tools away); with
     // the tools tucked away, the chat splits move as in a chat-only grid
     // (tileSplitMoveAllowed). The mode is asked again when the drag ends.
-    if (!tileSplitMoveAllowed(next)) return;
+    if (!tileSplitMoveAllowed(next, splitId)) return;
     state.tileRoot = next;
     const branchA = splitEl.children[0];
     const branchB = splitEl.children[2];
@@ -27992,9 +28015,9 @@ function setupChatTileResizers() {
     const splitId = handle.dataset.resizerSplitId;
     if (!splitId) return;
     const next = setTileSplitRatio(state.tileRoot, splitId, 0.5);
-    if (!tileSplitMoveAllowed(next)) return; // as a drag would stop
+    if (!tileSplitMoveAllowed(next, splitId)) return; // as a drag would stop
     state.tileRoot = next;
-    syncSplitRatiosInPlace(mainEl, state.tileRoot);
+    syncSplitRatiosInPlace(mainEl, tiledRootNode());
     persistTileLayout();
     syncResponsiveChatTiling();
   });

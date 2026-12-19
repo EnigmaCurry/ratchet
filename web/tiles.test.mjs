@@ -515,6 +515,9 @@ test("tools tuck away exactly where showing them would squeeze a chat under 380 
     split("o", "horizontal", 0.6, chat("a"), split("t", "vertical", 0.5, split("u", "vertical", 0.5, tool("f", "files"), tool("x", "terminal")), split("w", "vertical", 0.5, tool("p", "preview"), tool("q", "terminal")))),
     split("o", "vertical", 0.75, chat("a"), tool("f", "files")),
     split("o", "horizontal", 0.5, tool("f", "files"), split("t", "vertical", 0.3, tool("x", "terminal"), tool("p", "preview"))),
+    split("o", "vertical", 0.85, chat("a"), tool("f", "terminal")),
+    split("o", "vertical", 0.15, tool("f", "terminal"), chat("a")),
+    split("o", "horizontal", 0.5, split("l", "vertical", 0.85, chat("a"), tool("f", "terminal")), split("r", "vertical", 0.8, chat("b"), split("t", "vertical", 0.2, tool("x", "files"), tool("p", "preview")))),
   ];
   // Each chat's width as laid out: the tree's own splits less a 6 px resizer
   // per side-by-side split, worked out here independently of tiles.js.
@@ -526,14 +529,31 @@ test("tools tuck away exactly where showing them would squeeze a chat under 380 
     widths(node.a, avail * node.ratio, out, tools); widths(node.b, avail * (1 - node.ratio), out, tools);
     return out;
   };
-  // Each tool's height: the tree's own splits less a 6 px resizer per stacked
-  // split, in a grid the window less the 52 px header high.
+  // Each tool's height as drawn, worked out here independently: the tree's
+  // own splits less a 6 px resizer per stacked split, in a grid the window
+  // less the 52 px header high, where a stacked split whose ratio leaves a
+  // tool under 180 px is moved (within 0.15-0.85) as little as gives every
+  // tool on both sides 180 px and every chat 200 px, if its height allows.
+  const need = (n) => (n.type === "leaf" ? (n.kind ? 180 : 200) : n.dir === "horizontal" ? Math.max(need(n.a), need(n.b)) : 6 + Math.max(need(n.a) + need(n.b), need(n.a) / 0.85, need(n.b) / 0.85));
+  const raw = (node, h, out = {}) => {
+    if (node.type === "leaf") { if (node.kind) out[node.id] = h; return out; }
+    if (node.dir === "horizontal") { raw(node.a, h, out); raw(node.b, h, out); return out; }
+    const avail = Math.max(0, h - 6);
+    raw(node.a, avail * node.ratio, out); raw(node.b, avail * (1 - node.ratio), out);
+    return out;
+  };
+  const short = (node, h) => Object.values(raw(node, h)).some((x) => x < 179.5);
   const heights = (node, h, out = {}) => {
     if (!node) return out;
     if (node.type === "leaf") { if (node.kind) out[node.id] = h; return out; }
     if (node.dir === "horizontal") { heights(node.a, h, out); heights(node.b, h, out); return out; }
     const avail = Math.max(0, h - 6);
-    heights(node.a, avail * node.ratio, out); heights(node.b, avail * (1 - node.ratio), out);
+    let r = node.ratio;
+    if (short(node.a, avail * r) || short(node.b, avail * (1 - r))) {
+      const lo = Math.max(0.15, need(node.a) / avail), hi = Math.min(0.85, 1 - need(node.b) / avail);
+      if (lo <= hi + 1e-9) r = Math.min(Math.max(lo, hi), Math.max(lo, r));
+    }
+    heights(node.a, avail * r, out); heights(node.b, avail * (1 - r), out);
     return out;
   };
   for (const root of trees) {
@@ -705,9 +725,14 @@ test("tools tuck away where a tool tile would be under the height floor", () => 
   assert.equal(T.toolTilesTooShort(stack(1), 179), true);
   // Side by side tools have the grid's height; a chat stacked over a tool shares it.
   assert.equal(T.toolTilesTooShort(split("h", "horizontal", 0.5, tool("f", "files"), tool("x", "terminal")), 200), false);
+  // A tool short only because of its split's ratio is given its floor: Files
+  // stored at 168 px under the chat is drawn at 180 and stays shown; a grid
+  // too short for a 200 px chat and a 180 px tool tucks it.
   const chatOverTool = split("v", "vertical", 0.8, chat("a"), tool("f", "files"));
-  assert.equal(T.tileLayoutMode(chatOverTool, 1440, false, 900), "tucked", "Files 168 px under the chat");
+  assert.equal(T.tileLayoutMode(chatOverTool, 1440, false, 900), "wide", "Files given 180 px under the chat");
   assert.equal(T.tileLayoutMode(chatOverTool, 1440, false, 1080), "wide", "Files 204 px");
+  assert.equal(T.tileLayoutMode(chatOverTool, 1440, false, 438), "wide", "386 px: 200 + 6 + 180");
+  assert.equal(T.tileLayoutMode(chatOverTool, 1440, false, 437), "tucked", "385 px cannot hold both");
   // Chats have no height floor: a short chat beside tall tools is no reason.
   const shortChats = split("o", "horizontal", 0.5, split("c", "vertical", 0.1, chat("a"), chat("b")), tool("f", "files"));
   assert.equal(T.tileLayoutMode(shortChats, 1440, false, 720), "wide");
@@ -768,5 +793,85 @@ test("a Restore fits a few views in a grid of usable tiles beside the chat, and 
       const ws = T.toolTileWidthsPx(r.root, s, T.TILE_RESIZER_PX), hs = T.toolTileHeightsPx(r.root, g, T.TILE_RESIZER_PX);
       for (const id of ws.keys()) assert.ok(ws.get(id) >= 199.5 && hs.get(id) >= 179.5, `${n} at ${w}x${h}: ${ws.get(id)} x ${hs.get(id)}`);
     }
+  }
+});
+
+test("a tool short only because of its stacked split's ratio is drawn at its floor, not tucked", () => {
+  const chat = (id) => leaf(id, "b-" + id, { podId: "p" });
+  const tool = (id, kind = "terminal") => ({ type: "leaf", id, kind, podId: "p" });
+  const split = (id, dir, ratio, a, b) => ({ type: "split", id, dir, ratio, a, b });
+  assert.equal(T.MIN_CHAT_TILE_HEIGHT_PX, 200);
+  // A short terminal under a chat at 0.85 (master's layouts have them).
+  const strip = split("v", "vertical", 0.85, chat("a"), tool("t"));
+  const stored = JSON.stringify(strip);
+  for (const [w, h] of [[1920, 1080], [1366, 768], [1280, 720]]) {
+    const gh = T.workspaceGridHeightPx(h);
+    const fit = T.fitTileTreeHeights(strip, gh);
+    assert.ok(Math.abs(fit.ratio - (1 - 180 / (gh - 6))) < 1e-9, `${w}x${h}: ratio ${fit.ratio}`);
+    assert.equal(Math.round(T.toolTileHeightsPx(fit, gh, T.TILE_RESIZER_PX).get("t")), 180, "the terminal at its floor");
+    assert.equal(fit.id, "v", "the split keeps its id");
+    assert.equal(T.tileLayoutMode(strip, w, true, h), "wide", `${w}x${h} stays wide`);
+    assert.equal(T.tileSplitShownAsStored(strip, "v", gh), false, "drawn otherwise than stored");
+  }
+  assert.equal(JSON.stringify(strip), stored, "the stored tree is never changed");
+  // A layout where every tool has its floor is drawn as it is (the same object).
+  const fine = split("v", "vertical", 0.6, chat("a"), tool("t"));
+  assert.equal(T.fitTileTreeHeights(fine, 1028), fine);
+  assert.equal(T.tileSplitShownAsStored(fine, "v", 1028), true);
+  // A drag may store only what is drawn: 0.8 leaves 204 px at 1920x1080; 0.83
+  // would leave 174 px, so it stops before.
+  const gh = T.workspaceGridHeightPx(1080);
+  assert.equal(T.tileSplitShownAsStored(T.setTileSplitRatio(strip, "v", 0.8), "v", gh), true);
+  assert.equal(T.tileSplitShownAsStored(T.setTileSplitRatio(strip, "v", 0.83), "v", gh), false);
+  assert.equal(T.tileSplitShownAsStored(T.setTileSplitRatio(strip, "v", 1 - 180 / (gh - 6)), "v", gh), true, "exactly the floor holds");
+  // Side by side splits never move (the width rules are stage 2's).
+  const thin = split("h", "horizontal", 0.85, chat("a"), tool("t"));
+  assert.equal(T.fitTileTreeHeights(thin, 1028), thin);
+  assert.equal(T.tileSplitShownAsStored(thin, "h", 1028), true);
+  // Tool over chat, nested stacks: each side gets its floors; a chat keeps 200.
+  const top = split("v", "vertical", 0.15, tool("t"), chat("a"));
+  const fitTop = T.fitTileTreeHeights(top, 716);
+  assert.ok(Math.abs(fitTop.ratio - 180 / 710) < 1e-9, "the terminal over the chat gets 180 px");
+  const nested = split("v", "vertical", 0.7, chat("a"), split("w", "vertical", 0.2, tool("x", "files"), tool("y", "preview")));
+  const fitN = T.fitTileTreeHeights(nested, 1028);
+  const hs = T.toolTileHeightsPx(fitN, 1028, T.TILE_RESIZER_PX);
+  assert.ok(hs.get("x") >= 179.5 && hs.get("y") >= 179.5, `both tools at their floor: ${[...hs.values()].map(Math.round)}`);
+  assert.equal(T.tileLayoutMode(nested, 1920, true, 1080), "wide");
+  // Too short for the floors: drawn as stored, and the tools tuck.
+  const fourUnder = split("v", "vertical", 0.5, chat("a"), split("w", "vertical", 0.5, split("w1", "vertical", 0.5, tool("a1"), tool("a2")), split("w2", "vertical", 0.5, tool("a3"), tool("a4"))));
+  assert.equal(T.fitTileTreeHeights(fourUnder, 668), fourUnder, "200 + 4 x 180 + 24 > 668: nothing moves");
+  assert.equal(T.tileLayoutMode(fourUnder, 1280, true, 720), "tucked");
+  // Nothing short: a chat under 200 px is left as stored, never pushed to 200.
+  const lowChat = split("v", "vertical", 0.15, chat("a"), tool("t"));
+  assert.equal(T.fitTileTreeHeights(lowChat, 1028), lowChat);
+  const stack = (p, n) => n === 1 ? tool(p) : split(p + "s", "vertical", Math.ceil(n / 2) / n, stack(p + "a", Math.ceil(n / 2)), stack(p + "b", Math.floor(n / 2)));
+  const ratios = (n, out = []) => { if (n && n.type === "split") { out.push(n.ratio); ratios(n.a, out); ratios(n.b, out); } return out; };
+  // The fit keeps every ratio within 0.15..0.85: a tool over a chat over five
+  // tools needs 1335.4 px that way (180 over 1130, which may take only 85%);
+  // a grid of 1335 tucks, though 1316 would do with the tool's split at 0.136.
+  const overDeep = split("v", "vertical", 0.5, tool("x"), split("w", "vertical", 0.5, chat("c"), stack("k", 5)));
+  near(T.minTileTreeHeightPx(overDeep), 6 + 1130 / 0.85);
+  assert.equal(T.tileLayoutMode(overDeep, 1920, true, 1387), "tucked", "grid 1335");
+  assert.equal(T.tileLayoutMode(overDeep, 1920, true, 1388), "wide", "grid 1336");
+  for (const h of [1335, 1336, 1400, 2000]) {
+    for (const r of ratios(T.fitTileTreeHeights(overDeep, h))) assert.ok(r >= 0.15 - 1e-9 && r <= 0.85 + 1e-9, `ratio ${r} at ${h}`);
+  }
+  // A child that needs a split past 0.85 asks for more than its leaves' sum:
+  // six tools over one tool need 6 + 1110 / 0.85 (1311.9), not 6 + 1290, so a
+  // chat over them is given room for that and the tools keep their floors.
+  const underDeep = split("v", "vertical", 0.5, chat("c"), split("w", "vertical", 0.5, stack("k", 6), tool("z")));
+  near(T.minTileTreeHeightPx(underDeep.b), 6 + 1110 / 0.85);
+  assert.equal(T.tileLayoutMode(underDeep, 1920, true, 1601), "tucked", "grid 1549");
+  assert.equal(T.tileLayoutMode(underDeep, 1920, true, 1602), "wide", "grid 1550");
+  for (const h of T.toolTileHeightsPx(T.fitTileTreeHeights(underDeep, 1552), 1552, T.TILE_RESIZER_PX).values()) assert.ok(h >= 179.5, "height " + h);
+  // No flapping: the mode changes at most once as the window grows, tucked to wide.
+  for (const tree of [strip, top, nested, fourUnder, overDeep, underDeep]) {
+    let prev = null, changes = 0;
+    for (let vh = 300; vh <= 1600; vh++) {
+      const m = T.tileLayoutMode(tree, 1920, true, vh);
+      if (prev && m !== prev) { changes++; assert.equal(prev + ">" + m, "tucked>wide", "at " + vh); }
+      prev = m;
+    }
+    assert.ok(changes <= 1, "changes " + changes);
   }
 });

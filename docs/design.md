@@ -1136,7 +1136,17 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     page) tucks them the same way, so a pile of tools stacked in one column
     never shrinks to slivers: two tools stacked get 331 px each on a
     1280x720 window and three 219 px, so only four or more stacked on a
-    window under about 820 px tuck. A grid of tools and no chat follows
+    window under about 820 px tuck. A tool short only because of its
+    stacked split's ratio is not a reason: such a split is drawn with the
+    ratio moved as little as gives every tool on both sides 180 px and every
+    chat 200 px (`MIN_CHAT_TILE_HEIGHT_PX`: its title bar, about three lines
+    of the thread and the composer), within the 0.15-0.85 ratio bounds
+    (`fitTileTreeHeights`); so a terminal strip stored at 0.85 under a chat
+    (154 px on a 1920x1080 window) is drawn at 180 px and stays shown,
+    draggable. The stored ratio is not rewritten: it is drawn moved at this
+    height and as stored again where the window has room. Only a grid too
+    short for the floors (`minTileTreeHeightPx`) tucks the tools; side by
+    side splits never move. A grid of tools and no chat follows
     both floors too: it shows one tool at a time, picked in the switcher.
     Chats as narrow without the tools are no reason: three chats of 344 px
     stay side by side, and only the tools tuck away. The switcher's
@@ -1151,11 +1161,13 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     brings them back, and the switcher shows them meanwhile. A tool tile added here (＋ Tile, `>_`) is shown at once.
   - **Wide:** every tile side by side. Dragging a split (or double-clicking it
     to 50/50) stops before it would tuck the tools away: before a chat goes
-    under 380 px beside the tools or a tool tile under 200 x 180 px.
+    under 380 px beside the tools or a tool tile under 200 x 180 px; a
+    stacked split also stops where its ratio would be drawn moved (a tool
+    under 180 px), so what a drag stores is what is shown.
   - **Another screen:** the tree is ratio-based, so a stored layout scales with
     the window; no split is pinned in pixels. A layout whose tools no longer
     fit on a smaller screen tucks the tools away: it never hides or squeezes a
-    chat to keep them.
+    chat to keep them (a stacked tool is given its floor first, as above).
 - **One tile at a time** (narrow, or a tool shown with the tools tucked away).
   Shown is the focused
   chat, or the tool tile picked in the header's **tile switcher**. The

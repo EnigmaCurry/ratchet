@@ -21,14 +21,25 @@ func TestTileHeightFloorVM(t *testing.T) {
 	}
 	code := strings.Join([]string{
 		tilesScriptForVM(t),
-		slice("function currentTileLayoutMode(root = state.tileRoot)", "// Whether a split may move to give the tree `next`"),
+		slice("function currentTileLayoutMode(root = state.tileRoot)", "// The header's tile switcher shows"),
+		slice("// The tree the grid lays out side by side", "function getVisibleTileLeaves()"),
+		slice("function syncResponsiveChatTiling() {", "function activePodBots(pod)"),
 	}, "\n")
 	script := `
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const win = { innerWidth: 1440, innerHeight: 900 };
 const doc = { activeElement: null, documentElement: { clientWidth: 0, clientHeight: 0 } };
-const sb = { window: win, document: doc, state: { tileRoot: null }, sidebarCollapsed: () => false, console };
+const timers = [];
+const ratioSyncs = [];
+const mainEl = { classList: { contains: (c) => c === "is-multi-tile" } };
+doc.getElementById = (id) => (id === "main" ? mainEl : null);
+const sb = { window: win, document: doc, state: { tileRoot: null, tileMode: "wide" }, sidebarCollapsed: () => false, console,
+  activeTileWorkspaceId: "w1",
+  setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout: (id) => { if (id) timers[id - 1] = null; },
+  applyTileLayoutMode: () => { sb.state.tileMode = vm.runInContext("currentTileLayoutMode()", sb); return null; },
+  noteTileLayoutChange() {}, renderMain() {}, renderSidebar() {}, ensureVisibleTileThreadsLoaded: async () => {}, sendPresence() {},
+  syncSplitRatiosInPlace: (el, node) => ratioSyncs.push(node) };
 vm.createContext(sb);
 vm.runInContext(process.env.SEC_CODE, sb);
 const run = (s) => vm.runInContext(s, sb);
@@ -70,6 +81,26 @@ doc.activeElement = null;
 win.innerHeight = 500;
 assert.equal(mode(), "tucked", "the keyboard gone with the focus, a short window tucks");
 assert.equal(run("currentTileLayoutMode({ type: 'leaf', id: 'c', kind: 'chat', botId: 'b' })"), "wide", "chats alone keep their own rules");
+
+const sync = () => { run("syncResponsiveChatTiling()"); return sb.state.tileMode; };
+
+// A terminal short only because of its split's ratio (0.85 under a chat) is
+// drawn at its floor and stays shown; the stored ratio stays; a drag may
+// store only what is drawn.
+win.innerWidth = 1920; win.innerHeight = 1080;
+run(` + "`" + `state.tileRoot = { type: "split", id: "v", dir: "vertical", ratio: 0.85, a: chat, b: { type: "leaf", id: "t", kind: "terminal", podId: "p" } };` + "`" + `);
+assert.equal(sync(), "wide", "the strip stays shown");
+const drawn = run("tiledRootNode()");
+assert.ok(Math.abs(drawn.ratio - (1 - 180 / 1022)) < 1e-9, "drawn at the terminal's floor: " + drawn.ratio);
+assert.equal(run("state.tileRoot.ratio"), 0.85, "the stored ratio stays");
+assert.equal(run("tileSplitMoveAllowed(setTileSplitRatio(state.tileRoot, 'v', 0.83), 'v')"), false, "a drag stops before a ratio drawn otherwise");
+assert.equal(run("tileSplitMoveAllowed(setTileSplitRatio(state.tileRoot, 'v', 0.8), 'v')"), true, "and stores one drawn as it is");
+// The same mode at another height: the drawn ratio follows it.
+ratioSyncs.length = 0;
+win.innerHeight = 768;
+assert.equal(sync(), "wide");
+assert.equal(ratioSyncs.length, 1, "the ratios are drawn again");
+assert.ok(Math.abs(ratioSyncs[0].ratio - (1 - 180 / 710)) < 1e-9, "at the new height: " + ratioSyncs[0].ratio);
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)

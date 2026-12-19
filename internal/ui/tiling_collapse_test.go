@@ -31,6 +31,7 @@ func TestTilingCollapseBesideToolTilesVM(t *testing.T) {
 		slice("const CHAT_TILE_RESIZER_PX = 6;", "const TILE_BOT_DRAG_MIME"),
 		slice("// The grid's layout mode for `root`", "// The header's tile switcher shows"),
 		slice("function computeChatTilingCollapsed()", "// Takes the layout mode for the tree"),
+		slice("// The tree the grid lays out side by side", "function getVisibleTileLeaves()"),
 		slice("function setupChatTileResizers()", "// ---------------------------------------------------------------------------\n// 9b."),
 	}, "\n")
 	script := `
@@ -223,6 +224,38 @@ fire("main", "dblclick", { target: handle });
 assert.equal(sb.state.tileRoot.a.ratio, 0.5);
 assert.equal(syncs, 1);
 assert.equal(sb.state.tileMode, "wide");
+
+// A stacked split, with the window's height: a terminal at 0.85 under a chat
+// (154 px at 1920x1080) is drawn at its floor and stays shown; a drag of
+// that split stops at the floor, and what it stores is what is drawn.
+sb.window.innerHeight = 1080; // grid 1028, 1022 less the resizer
+sb.state.tileRoot = split("v", "vertical", 0.85, chat("c"), tool("t", "terminal"));
+assert.equal(at(1920, true), "wide", "the strip stays shown");
+const ratioSyncs = [];
+sb.syncSplitRatiosInPlace = (el, node) => ratioSyncs.push(node);
+handle.dataset.resizerSplitId = "v";
+const vsplit = { isConnected: true, dataset: { splitDir: "vertical" }, classList: { contains: (c) => c === "chat-tile-split" },
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 1632, height: 1028 }),
+  children: [{ classList: { contains: (c) => c === "branch-a" }, style: {} }, {}, { classList: { contains: (c) => c === "branch-b" }, style: {} }] };
+handle.parentElement = vsplit;
+fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
+const vdrag = (y) => { fire("window", "pointermove", { clientX: 0, clientY: y }); return run("findTileSplitById(state.tileRoot, 'v')").ratio; };
+assert.equal(vdrag(880), 0.85, "the terminal would have 174 px: refused (the stored ratio stays)");
+const v1 = vdrag(820); // terminal 205 px
+assert.ok(Math.abs(v1 - 817 / 1022) < 1e-9, String(v1));
+assert.equal(vsplit.children[0].style.flex, v1 + " " + v1 + " 0%", "what is stored is what is drawn");
+assert.equal(vdrag(870), v1, "174 px again: refused");
+fire("window", "pointerup", {});
+// Double-click to 50/50 draws the whole tree as shown, fitted splits too.
+sb.state.tileRoot = split("o", "horizontal", 0.5, split("v", "vertical", 0.85, chat("c"), tool("t", "terminal")), split("w", "vertical", 0.7, chat("d"), tool("x", "files")));
+at(1920, true);
+handle.dataset.resizerSplitId = "w";
+ratioSyncs.length = 0;
+fire("main", "dblclick", { target: handle });
+assert.equal(run("findTileSplitById(state.tileRoot, 'w')").ratio, 0.5);
+assert.equal(ratioSyncs.length, 1);
+assert.ok(Math.abs(run("findTileSplitById")(ratioSyncs[0], "v").ratio - (1 - 180 / 1022)) < 1e-9, "the other strip is drawn at its floor, not at its stored 0.85");
+assert.equal(run("findTileSplitById(state.tileRoot, 'v')").ratio, 0.85, "and stays stored as it was");
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)
