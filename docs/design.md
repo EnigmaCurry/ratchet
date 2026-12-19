@@ -1330,8 +1330,10 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     tab opens. On the first load the stage 2 tree
     (`ratchet.tileLayout.v2`, or the migration from older keys above) becomes
     workspace 1. The migration flag counts as set once the workspaces key
-    exists, and is written only after the document reads back; a failed
-    flag write takes the document out again. The new code never writes or
+    exists, and is written only after the document reads back; a flag
+    write that fails leaves the document stored (it is itself the record
+    that the migration is done) and is retried at each later save until it
+    sticks, for the builds before workspaces, which know only the flag. The new code never writes or
     removes `ratchet.tileLayout.v2` or any older key, so a tab still running
     the old app goes on with its own tree and a rollback finds it as left.
     **A document this build does not know** (another `v`, as a newer build
