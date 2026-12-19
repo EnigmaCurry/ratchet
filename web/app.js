@@ -788,13 +788,28 @@ function scheduleAdoptStoredTileLayout() {
 }
 
 // The grid's layout mode for `root` (tileLayoutMode in /tiles.js), from the
-// window's width and the left sidebar's settled state. Every input it reads is
-// final the moment it changes, so a resize, a left sidebar toggle, a tree
-// change and boot each get the right answer at once (renderMain and
+// window's width and height and the left sidebar's settled state. Every input
+// it reads is final the moment it changes, so a resize, a left sidebar toggle,
+// a tree change and boot each get the right answer at once (renderMain and
 // syncResponsiveChatTiling ask again on each).
 function currentTileLayoutMode(root = state.tileRoot) {
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
-  return tileLayoutMode(root, vw, !sidebarCollapsed());
+  return tileLayoutMode(root, vw, !sidebarCollapsed(), tileLayoutViewportHeight(vw));
+}
+
+// The window's height for the tools' height floor. An on-screen keyboard
+// shrinks the window (index.html asks for interactive-widget=resizes-content)
+// while a text field has the focus: the height seen before it opened is kept
+// meanwhile, at the same width, so typing never tucks the tools away (and
+// unmounts them) under the user's fingers.
+let tileLayoutHeight = { vw: 0, vh: 0 };
+function tileLayoutViewportHeight(vw) {
+  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+  const el = document.activeElement;
+  const typing = Boolean(el && (el.isContentEditable || (el.tagName === "TEXTAREA") || (el.tagName === "INPUT" && !/^(button|checkbox|radio|range|color|file|submit|reset|image)$/i.test(el.type || ""))));
+  if (typing && tileLayoutHeight.vw === vw && tileLayoutHeight.vh > vh) return tileLayoutHeight.vh;
+  tileLayoutHeight = { vw, vh };
+  return vh;
 }
 
 // Whether a split may move to give the tree `next` (a drag or a double-click

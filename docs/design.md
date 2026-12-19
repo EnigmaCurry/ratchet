@@ -1055,7 +1055,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   failed request with **Try again**. Starting goes through the services API
   (`POST …/services/{name}/start`), whose answer replaces the tile's
   snapshot. A hidden Webview tile (tucked behind the switcher on a narrow
-  window, or a tool tile under 200 px) is unmounted like a Preview tile: it
+  window, or a tool tile under 200 x 180 px) is unmounted like a Preview tile: it
   holds no preview ticket, keepalive or Live Chrome socket until it is shown.
   **Restore views:** nothing opens by itself. A Pod row shows a small dot
   while any of the Pod's configured views has a Webview tile in **no**
@@ -1095,12 +1095,16 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   The port a `show_preview` names is remembered for the Pod either way.
 - **Layout modes: wide, tools tucked away, one tile.** Where the grid tiles is
   decided by `tileLayoutMode` in `web/tiles.js` (a pure function with tests)
-  from settled inputs only: the window's width, whether this tab's left Pods
+  from settled inputs only: the window's width and height, whether this tab's left Pods
   sidebar is open (each tab follows its own toggles; the stored preference is
   only where a tab starts, so another tab's Ctrl+B changes nothing here; its
   open or closed state, never its width while it animates; the
   grid fills the window less 288 px, 230 px at 860 px and under, when it is
-  open) and the tree. Nothing reads the page's widths, so the answer is right
+  open; the grid's height is the window's less the 52 px header) and the
+  tree. While a text field has the focus the height seen before is kept at
+  the same width: an on-screen keyboard shrinks the window
+  (`interactive-widget=resizes-content`), and typing must never tuck the
+  tools away under the user's fingers. Nothing reads the page's widths, so the answer is right
   the moment an input changes, and it is asked again on each: a window resize,
   a left sidebar toggle (Ctrl+B), a tree change (each render) and boot.
   - **One tile (narrow):** a window of at most 720 px or a grid under 640 px
@@ -1120,7 +1124,14 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     the default Files tile stays shown on a laptop while slivers beside the
     chats tuck away); nothing else tucks them (the old sidebar's single pane
     under a 1100 px grid is not inherited), so one chat (0.7) and Files show
-    side by side once Files has 200 px (a 671 px grid).
+    side by side once Files has 200 px (a 671 px grid). A tool tile
+    shorter than 180 px (`MIN_TOOL_TILE_HEIGHT_PX`: about 8 terminal rows,
+    Files' toolbar and three or four rows, Preview's bar and a strip of the
+    page) tucks them the same way, so a pile of tools stacked in one column
+    never shrinks to slivers: two tools stacked get 331 px each on a
+    1280x720 window and three 219 px, so only four or more stacked on a
+    window under about 820 px tuck. A grid of tools and no chat follows
+    both floors too: it shows one tool at a time, picked in the switcher.
     Chats as narrow without the tools are no reason: three chats of 344 px
     stay side by side, and only the tools tuck away. The switcher's
     button says "💬 Chats" with a badge naming the tools behind it (the first
@@ -1134,7 +1145,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     brings them back, and the switcher shows them meanwhile. A tool tile added here (＋ Tile, `>_`) is shown at once.
   - **Wide:** every tile side by side. Dragging a split (or double-clicking it
     to 50/50) stops before it would tuck the tools away: before a chat goes
-    under 380 px beside the tools or a tool tile under 200 px.
+    under 380 px beside the tools or a tool tile under 200 x 180 px.
   - **Another screen:** the tree is ratio-based, so a stored layout scales with
     the window; no split is pinned in pixels. A layout whose tools no longer
     fit on a smaller screen tucks the tools away: it never hides or squeezes a

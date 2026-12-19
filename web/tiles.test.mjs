@@ -482,8 +482,10 @@ test("tucked tools: the chats as without the tool tiles", () => {
   assert.equal(T.tileLayoutMode(toolsRow, 1000, false), "tucked", "chat 596 px, but tools of 196 px each");
   assert.equal(T.tileLayoutMode(toolsRow, 1100, false), "wide", "tools of 216 px each");
   assert.equal(T.tileLayoutMode(split("v", "vertical", 0.5, chat("a"), toolsRow.b), 1100, false), "wide", "tools below the chat: 544 px each");
-  // Only tool tiles: nothing to tuck them beside, however narrow one is.
-  assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.15, tool("f", "files"), tool("x", "terminal")), 1000, false), "wide", "Files 149 px, no chat");
+  // Only tool tiles: no chat to squeeze, but each tool keeps its floors (the
+  // switcher shows one at a time when one would be under them).
+  assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.15, tool("f", "files"), tool("x", "terminal")), 1000, false), "tucked", "Files 149 px, no chat");
+  assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.25, tool("f", "files"), tool("x", "terminal")), 1000, false), "wide", "Files 248 px, no chat");
   // A chat as narrow without the tools is not a tool under its minimum.
   const thinChat = split("o", "horizontal", 0.5, split("c", "horizontal", 0.15, chat("a"), chat("b")), split("v", "vertical", 0.5, chat("e"), tool("f", "files")));
   assert.equal(T.tileLayoutMode(thinChat, 1600, false), "wide", "chat a 118 px either way, Files 797 px");
@@ -496,7 +498,7 @@ test("tucked tools: the chats as without the tool tiles", () => {
   assert.equal(T.tileLayoutMode(root, 928, true), "tucked");
 });
 
-test("tools tuck away exactly where showing them would squeeze a chat under 380 px or a tool under 200 px", () => {
+test("tools tuck away exactly where showing them would squeeze a chat under 380 px or a tool under 200 x 180 px", () => {
   const chat = (id) => leaf(id, "b-" + id, { podId: "p" });
   const tool = (id, kind) => ({ type: "leaf", id, kind, podId: "p", follow: true });
   const trees = [
@@ -510,6 +512,9 @@ test("tools tuck away exactly where showing them would squeeze a chat under 380 
     split("o", "horizontal", 0.85, split("c", "horizontal", 0.15, chat("a"), chat("b")), tool("f", "files")),
     split("o", "horizontal", 0.5, chat("a"), split("t", "horizontal", 0.5, tool("f", "files"), split("u", "horizontal", 0.5, tool("x", "terminal"), tool("p", "preview")))),
     split("o", "vertical", 0.5, split("c", "horizontal", 0.5, chat("a"), tool("f", "files")), chat("b")),
+    split("o", "horizontal", 0.6, chat("a"), split("t", "vertical", 0.5, split("u", "vertical", 0.5, tool("f", "files"), tool("x", "terminal")), split("w", "vertical", 0.5, tool("p", "preview"), tool("q", "terminal")))),
+    split("o", "vertical", 0.75, chat("a"), tool("f", "files")),
+    split("o", "horizontal", 0.5, tool("f", "files"), split("t", "vertical", 0.3, tool("x", "terminal"), tool("p", "preview"))),
   ];
   // Each chat's width as laid out: the tree's own splits less a 6 px resizer
   // per side-by-side split, worked out here independently of tiles.js.
@@ -521,21 +526,36 @@ test("tools tuck away exactly where showing them would squeeze a chat under 380 
     widths(node.a, avail * node.ratio, out, tools); widths(node.b, avail * (1 - node.ratio), out, tools);
     return out;
   };
+  // Each tool's height: the tree's own splits less a 6 px resizer per stacked
+  // split, in a grid the window less the 52 px header high.
+  const heights = (node, h, out = {}) => {
+    if (!node) return out;
+    if (node.type === "leaf") { if (node.kind) out[node.id] = h; return out; }
+    if (node.dir === "horizontal") { heights(node.a, h, out); heights(node.b, h, out); return out; }
+    const avail = Math.max(0, h - 6);
+    heights(node.a, avail * node.ratio, out); heights(node.b, avail * (1 - node.ratio), out);
+    return out;
+  };
   for (const root of trees) {
     const only = T.chatOnlyTileTree(root);
+    const hasChat = T.collectChatTileLeaves(root).length > 0;
     for (const open of [false, true]) {
       for (let vw = 600; vw <= 2600; vw += 10) {
-        const mode = T.tileLayoutMode(root, vw, open);
-        if (mode === "narrow") continue;
-        const shell = T.workspaceShellPx(vw, open);
-        const beside = widths(root, shell), without = widths(only, shell);
-        const squeezed = Object.keys(beside).some((id) => beside[id] < 379.5 && beside[id] < without[id] - 0.5);
-        const thinTool = Object.values(widths(root, shell, {}, true)).some((w) => w < 199.5);
-        const where = root.id + "/" + root.ratio + " at " + vw + (open ? " open" : " closed");
-        if (mode === "wide") {
-          assert.equal(squeezed, false, "a chat under 380 px beside tools: " + where);
-          assert.equal(thinTool, false, "a tool under 200 px: " + where);
-        } else assert.equal(squeezed || thinTool, true, "tucked though every chat keeps 380 px and every tool 200: " + where);
+        for (const vh of [undefined, 480, 600, 720, 768, 900, 1080, 1440]) {
+          const mode = T.tileLayoutMode(root, vw, open, vh);
+          if (mode === "narrow") continue;
+          const shell = T.workspaceShellPx(vw, open);
+          const beside = widths(root, shell), without = widths(only, shell);
+          const squeezed = hasChat && Object.keys(beside).some((id) => beside[id] < 379.5 && beside[id] < without[id] - 0.5);
+          const thinTool = Object.values(widths(root, shell, {}, true)).some((w) => w < 199.5);
+          const shortTool = vh !== undefined && Object.values(heights(root, vh - 52)).some((h) => h < 179.5);
+          const where = root.id + "/" + root.ratio + " at " + vw + "x" + vh + (open ? " open" : " closed");
+          if (mode === "wide") {
+            assert.equal(squeezed, false, "a chat under 380 px beside tools: " + where);
+            assert.equal(thinTool, false, "a tool under 200 px: " + where);
+            assert.equal(shortTool, false, "a tool under 180 px high: " + where);
+          } else assert.equal(squeezed || thinTool || shortTool, true, "tucked though every chat keeps 380 px and every tool 200 x 180: " + where);
+        }
       }
     }
   }

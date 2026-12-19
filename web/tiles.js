@@ -400,6 +400,19 @@ export const MIN_CHAT_TILE_BESIDE_TOOLS_PX = 380;
 // default Files tile stays shown on a laptop, while slivers of 91-189 px
 // beside chats tuck away.
 export const MIN_TOOL_TILE_PX = 200;
+// A tool tile is never shorter than this (its title bar included); below it
+// the tools tuck away as for MIN_TOOL_TILE_PX. At 180 px each tool is still
+// usable: a terminal keeps about 8 rows under its title bar, Files its
+// toolbar and three or four rows, the Preview tile its bar (two lines when
+// it wraps) and a strip of the page, and a Webview tile about 145 px of its
+// page. The usual layouts keep well over it: two tools stacked beside a chat
+// get 331 px each at 1280x720 and three get 219 px; only four or more
+// stacked tools on a window under about 820 px high, or a Restore of many
+// views, tuck.
+export const MIN_TOOL_TILE_HEIGHT_PX = 180;
+// The window's height the grid does not get: the app header (styles.css
+// --header-h, which holds the workspace tabs too).
+export const TILE_GRID_CHROME_PX = 52;
 const MIN_CHAT_TILING_VIEWPORT_PX = 720;
 const MIN_CHAT_TILING_SHELL_PX = 640;
 
@@ -408,6 +421,11 @@ const MIN_CHAT_TILING_SHELL_PX = 640;
 export function workspaceShellPx(viewportWidth, leftSidebarOpen) {
   const vw = Math.max(0, Number(viewportWidth) || 0);
   return Math.max(0, vw - leftSidebarPx(vw, leftSidebarOpen));
+}
+
+// The grid's height: the window less the header.
+export function workspaceGridHeightPx(viewportHeight) {
+  return Math.max(0, (Number(viewportHeight) || 0) - TILE_GRID_CHROME_PX);
 }
 
 // The grid as it is with every tool tile taken out (splits left with one side
@@ -436,6 +454,41 @@ function tileLeafWidthsPx(node, width, gutterPx, keep, out) {
   tileLeafWidthsPx(node.a, avail * ratio, gutterPx, keep, out);
   tileLeafWidthsPx(node.b, avail * (1 - ratio), gutterPx, keep, out);
   return out;
+}
+
+// Each leaf's height (px) by tile id, for the leaves `keep` accepts, when the
+// grid is `height` high, with `gutterPx` taken by each stacked split's resizer.
+function tileLeafHeightsPx(node, height, gutterPx, keep, out) {
+  if (!node) return out;
+  if (node.type === "leaf") {
+    if (keep(node)) out.set(node.id, height);
+    return out;
+  }
+  if (node.type !== "split") return out;
+  if (node.dir === "horizontal") {
+    tileLeafHeightsPx(node.a, height, gutterPx, keep, out);
+    tileLeafHeightsPx(node.b, height, gutterPx, keep, out);
+    return out;
+  }
+  const ratio = clampTileRatio(node.ratio);
+  const avail = Math.max(0, height - gutterPx);
+  tileLeafHeightsPx(node.a, avail * ratio, gutterPx, keep, out);
+  tileLeafHeightsPx(node.b, avail * (1 - ratio), gutterPx, keep, out);
+  return out;
+}
+
+// Each tool tile's height (px) by tile id when the grid is `height` high.
+export function toolTileHeightsPx(node, height, gutterPx = 0, out = new Map()) {
+  return tileLeafHeightsPx(node, height, gutterPx, isToolTileLeaf, out);
+}
+
+// True when a tool tile of `root` would be shorter than
+// MIN_TOOL_TILE_HEIGHT_PX in a grid `height` high (half a pixel of slack).
+export function toolTilesTooShort(root, height) {
+  for (const h of toolTileHeightsPx(root, height, TILE_RESIZER_PX).values()) {
+    if (h < MIN_TOOL_TILE_HEIGHT_PX - 0.5) return true;
+  }
+  return false;
 }
 
 // Each chat tile's width (px) by tile id when the grid is `width` wide, with
@@ -472,28 +525,32 @@ export function toolTilesSqueezeChats(root, width) {
 }
 
 // The grid's layout mode for the tree `root` in a window `viewportWidth` wide
-// with the left sidebar open or not:
+// (and `viewportHeight` high, when given) with the left sidebar open or not:
 //   - "narrow" (phones and narrow windows: 720 px and under, or a grid under
 //     640 px): one tile at a time, picked in the header's tile switcher;
 //   - "tucked" (the tools do not fit: showing them would push a chat under
 //     MIN_CHAT_TILE_BESIDE_TOOLS_PX that is wider without them, or a tool tile
-//     would be narrower than MIN_TOOL_TILE_PX; nothing else tucks them, so
+//     would be narrower than MIN_TOOL_TILE_PX or shorter than
+//     MIN_TOOL_TILE_HEIGHT_PX; nothing else tucks them, so
 //     wherever every chat keeps that width and every tool its own they are
 //     shown, and a chat split narrow enough to be under it without the tools
 //     too never keeps them tucked): the chats are laid out as the grid with its tool tiles
 //     taken out (chatOnlyTileTree, under the chat-only rules), and the header's
 //     switcher shows one tool tile in place of them;
 //   - "wide": every tile side by side.
-// A grid of only tool tiles squeezes no chat: it is "wide" wherever it is not
-// "narrow".
-export function tileLayoutMode(root, viewportWidth, leftSidebarOpen) {
+// A grid of only tool tiles squeezes no chat, but its tool tiles keep their
+// floors too: one too narrow or too short tucks them (the switcher shows one).
+// Without a height (an older caller), only widths decide.
+export function tileLayoutMode(root, viewportWidth, leftSidebarOpen, viewportHeight) {
   const vw = Math.max(0, Number(viewportWidth) || 0);
   const shell = workspaceShellPx(vw, leftSidebarOpen);
   if (vw <= MIN_CHAT_TILING_VIEWPORT_PX || shell < MIN_CHAT_TILING_SHELL_PX) return "narrow";
   const leaves = collectTileLeaves(root);
   if (!leaves.some(isToolTileLeaf)) return "wide";
-  if (!leaves.some(isChatTileLeaf)) return "wide";
-  if (toolTilesSqueezeChats(root, shell) || toolTilesTooNarrow(root, shell)) return "tucked";
+  const vh = Number(viewportHeight);
+  const tooShort = Number.isFinite(vh) && vh > 0 && toolTilesTooShort(root, workspaceGridHeightPx(vh));
+  if (!leaves.some(isChatTileLeaf)) return tooShort || toolTilesTooNarrow(root, shell) ? "tucked" : "wide";
+  if (toolTilesSqueezeChats(root, shell) || toolTilesTooNarrow(root, shell) || tooShort) return "tucked";
   return "wide";
 }
 
