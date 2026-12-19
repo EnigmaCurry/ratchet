@@ -1040,17 +1040,21 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     chat-only rule, one tile below a 720 px window or a 640 px grid, and no
     380 px rule), and the header's **tile
     switcher** shows one tool tile in place of the chats; Back returns to
-    them. The tools do not fit wherever the old right sidebar was one pane at a
-    time (a window of 640 px or less, or a grid under 1100 px: landscape
-    phones, small laptop windows, 1280 px with the left sidebar open), and
-    wherever showing them would push a chat tile under 380 px that is wider
-    without them. Chats as narrow without the tools are no reason: three chats
-    of 344 px stay side by side, and only the tools tuck away. The switcher's
+    them. The tools do not fit only where showing them would push a chat
+    tile under 380 px that is wider without them; nothing else tucks them (the
+    old sidebar's single pane under a 1100 px grid is not inherited), so one
+    chat and Files show side by side from the smallest grid that tiles at all.
+    Chats as narrow without the tools are no reason: three chats of 344 px
+    stay side by side, and only the tools tuck away. The switcher's
     button says "💬 Chats" with a badge naming the tools behind it (the first
     tool's icon and how many), so the user can tell they are there; a bot's
     `show_file` / `show_preview` dot works as with any tile out of sight.
-    Splits between the chats stay draggable; the mode is asked again when a
-    drag ends. A tool tile added here (＋ Tile, `>_`) is shown at once.
+    Splits between the chats stay draggable, but stop before they would keep
+    the tools tucked on a 1920 px window (or this one, if wider), so a chat
+    dragged narrow here never keeps the tools out of sight on a wide screen; a
+    layout already tucked there (from a wider screen, or a tool added beside a
+    chat with no room for both) drags freely, so widening that chat brings the
+    tools back. The mode is asked again when a drag ends. A tool tile added here (＋ Tile, `>_`) is shown at once.
   - **Wide:** every tile side by side. Dragging a split (or double-clicking it
     to 50/50) stops before it would tuck the tools away.
   - **Another screen:** the tree is ratio-based, so a stored layout scales with

@@ -128,9 +128,9 @@ export function terminalViewIdForTile(tileId) {
 // view was "sidebar"); see migrateSidebarLayout.
 export const SIDEBAR_TERMINAL_TILE_ID = "sidebar";
 
-// The old right sidebar's width, as master laid it out (app.js
-// applyWorkspaceSplit and styles.css #workspace-pane), so the migrated grid
-// matches the screen the user had:
+// The old right sidebar's width, as the app before tool tiles laid it out
+// (its applyWorkspaceSplit and #workspace-pane rules, both gone since), so the
+// migrated grid matches the screen the user had:
 //   - below a 1100 px shell the sidebar was a single pane behind the switcher
 //     (no side-by-side width), so the width is worked out for a 1600 px window;
 //   - a dragged width was clamped to [220 | 300 stacked | 480 side by side,
@@ -292,7 +292,6 @@ export const TILE_RESIZER_PX = SIDEBAR_RESIZER_PX;
 // A tool tile never leaves a chat narrower than this (the old right sidebar
 // kept the chat at shell - 380 px).
 export const MIN_CHAT_TILE_BESIDE_TOOLS_PX = 380;
-const PHONE_VIEWPORT_PX = 640;
 const MIN_CHAT_TILING_VIEWPORT_PX = 720;
 const MIN_CHAT_TILING_SHELL_PX = 640;
 
@@ -347,24 +346,23 @@ export function toolTilesSqueezeChats(root, width) {
 // with the left sidebar open or not:
 //   - "narrow" (phones and narrow windows: 720 px and under, or a grid under
 //     640 px): one tile at a time, picked in the header's tile switcher;
-//   - "tucked" (the tools do not fit: a window of 640 px or less or a grid
-//     under 1100 px, where the old right sidebar was a single pane, or tools
-//     that would push a chat under MIN_CHAT_TILE_BESIDE_TOOLS_PX that is wider
-//     without them): the chats are laid out as the grid with its tool tiles
+//   - "tucked" (the tools do not fit: showing them would push a chat under
+//     MIN_CHAT_TILE_BESIDE_TOOLS_PX that is wider without them; nothing else
+//     tucks them, so wherever every chat keeps that width they are shown, and
+//     a chat split narrow enough to be under it without the tools too never
+//     keeps them tucked): the chats are laid out as the grid with its tool tiles
 //     taken out (chatOnlyTileTree, under the chat-only rules), and the header's
 //     switcher shows one tool tile in place of them;
 //   - "wide": every tile side by side.
-// A grid of only tool tiles has nothing to tuck them beside: it is "narrow"
-// where it would be "tucked".
+// A grid of only tool tiles squeezes no chat: it is "wide" wherever it is not
+// "narrow".
 export function tileLayoutMode(root, viewportWidth, leftSidebarOpen) {
   const vw = Math.max(0, Number(viewportWidth) || 0);
   const shell = workspaceShellPx(vw, leftSidebarOpen);
   if (vw <= MIN_CHAT_TILING_VIEWPORT_PX || shell < MIN_CHAT_TILING_SHELL_PX) return "narrow";
   const leaves = collectTileLeaves(root);
   if (!leaves.some(isToolTileLeaf)) return "wide";
-  const tucked = leaves.some(isChatTileLeaf) ? "tucked" : "narrow";
-  if (vw <= PHONE_VIEWPORT_PX || shell < SIDEBAR_SIDE_BY_SIDE_SHELL_PX) return tucked;
-  if (toolTilesSqueezeChats(root, shell)) return tucked;
+  if (toolTilesSqueezeChats(root, shell)) return "tucked";
   return "wide";
 }
 

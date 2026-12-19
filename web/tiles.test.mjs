@@ -453,16 +453,62 @@ test("tucked tools: the chats as without the tool tiles", () => {
   const below = split("c3", "horizontal", 1 / 3, chat("a"), split("c4", "horizontal", 0.5, chat("b"), split("v", "vertical", 0.5, chat("c"), tool("f", "files"))));
   assert.equal(T.toolTilesSqueezeChats(below, 1100), false);
   assert.equal(T.tileLayoutMode(below, 1100, false), "wide");
-  // Where the old sidebar was a single pane (grid under 1100 px), tucked.
-  assert.equal(T.tileLayoutMode(below, 1099, false), "tucked");
-  assert.equal(T.tileLayoutMode(below, 1280, true), "tucked");
-  // Phones stay one tile at a time; tool tiles alone have no chats to tuck
-  // them beside.
+  // Nothing else tucks them: not a grid under 1100 px (where the old sidebar
+  // was a single pane).
+  assert.equal(T.tileLayoutMode(below, 1099, false), "wide");
+  assert.equal(T.tileLayoutMode(below, 1280, true), "wide");
+  const oneFiles = split("o", "horizontal", 0.7, chat("a"), tool("f", "files"));
+  assert.equal(T.tileLayoutMode(oneFiles, 940, true), "wide", "a chat of 452 px");
+  assert.equal(T.tileLayoutMode(oneFiles, 740, false), "wide", "a chat of 514 px");
+  // Phones stay one tile at a time; tool tiles alone squeeze no chat.
   assert.equal(T.tileLayoutMode(root, 390, false), "narrow");
-  assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.5, tool("f", "files"), tool("x", "terminal")), 1000, false), "narrow");
+  assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.5, tool("f", "files"), tool("x", "terminal")), 1000, false), "wide");
+  assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.5, tool("f", "files"), tool("x", "terminal")), 720, false), "narrow");
   // A chat-only grid under 640 px is narrow, tools or not.
   assert.equal(T.tileLayoutMode(root, 927, true), "narrow");
   assert.equal(T.tileLayoutMode(root, 928, true), "tucked");
+});
+
+test("tools tuck away exactly where showing them would squeeze a chat under 380 px", () => {
+  const chat = (id) => leaf(id, "b-" + id, { podId: "p" });
+  const tool = (id, kind) => ({ type: "leaf", id, kind, podId: "p", follow: true });
+  const trees = [
+    split("o", "horizontal", 0.7, chat("a"), tool("f", "files")),
+    split("o", "horizontal", 0.66, split("c", "horizontal", 0.5, chat("a"), chat("b")), tool("f", "files")),
+    split("o", "horizontal", 0.75, split("c", "horizontal", 0.33, chat("a"), split("d", "horizontal", 0.5, chat("b"), chat("e"))), tool("f", "files")),
+    split("o", "horizontal", 0.6, split("c", "horizontal", 0.5, chat("a"), chat("b")), split("t", "vertical", 0.5, tool("f", "files"), tool("x", "terminal"))),
+    split("o", "horizontal", 0.3, tool("f", "files"), split("c", "horizontal", 0.5, chat("a"), chat("b"))),
+    split("o", "horizontal", 0.33, chat("a"), split("t", "horizontal", 0.5, tool("f", "files"), chat("b"))),
+    split("o", "horizontal", 0.15, chat("a"), tool("f", "files")),
+    split("o", "horizontal", 0.85, split("c", "horizontal", 0.15, chat("a"), chat("b")), tool("f", "files")),
+    split("o", "horizontal", 0.5, chat("a"), split("t", "horizontal", 0.5, tool("f", "files"), split("u", "horizontal", 0.5, tool("x", "terminal"), tool("p", "preview")))),
+    split("o", "vertical", 0.5, split("c", "horizontal", 0.5, chat("a"), tool("f", "files")), chat("b")),
+  ];
+  // Each chat's width as laid out: the tree's own splits less a 6 px resizer
+  // per side-by-side split, worked out here independently of tiles.js.
+  const widths = (node, w, out = {}) => {
+    if (!node) return out;
+    if (node.type === "leaf") { if (!node.kind) out[node.id] = w; return out; }
+    if (node.dir === "vertical") { widths(node.a, w, out); widths(node.b, w, out); return out; }
+    const avail = Math.max(0, w - 6);
+    widths(node.a, avail * node.ratio, out); widths(node.b, avail * (1 - node.ratio), out);
+    return out;
+  };
+  for (const root of trees) {
+    const only = T.chatOnlyTileTree(root);
+    for (const open of [false, true]) {
+      for (let vw = 600; vw <= 2600; vw += 10) {
+        const mode = T.tileLayoutMode(root, vw, open);
+        if (mode === "narrow") continue;
+        const shell = T.workspaceShellPx(vw, open);
+        const beside = widths(root, shell), without = widths(only, shell);
+        const squeezed = Object.keys(beside).some((id) => beside[id] < 379.5 && beside[id] < without[id] - 0.5);
+        const where = root.id + "/" + root.ratio + " at " + vw + (open ? " open" : " closed");
+        if (mode === "wide") assert.equal(squeezed, false, "a chat under 380 px beside tools: " + where);
+        else assert.equal(squeezed, true, "tucked though every chat keeps 380 px: " + where);
+      }
+    }
+  }
 });
 
 test("the old sidebar's dragged width keeps its minimum per arrangement", () => {

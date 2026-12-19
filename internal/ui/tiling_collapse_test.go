@@ -9,14 +9,14 @@ import (
 
 // The grid's three layout modes, from the window's width, the left sidebar's
 // settled state and the tree (tileLayoutMode): "narrow" (phones and narrow
-// windows) shows one tile at a time; "tucked" (the tools do not fit: a shell
-// under 1100 px, where the old right sidebar was a single pane, or tools that
-// would push a chat under 380 px that is wider without them) lays the chats out
-// as they would be without the tool tiles and shows one tool in their place
-// from the header's switcher; "wide" shows every tile. Every tile side by side,
-// dragging (or double-clicking) a split stops before it would tuck the tools
-// away; with the tools tucked, the chats' splits move freely and the mode is
-// asked again when the drag ends.
+// windows) shows one tile at a time; "tucked" (the tools do not fit: only
+// where they would push a chat under 380 px that is wider without them) lays
+// the chats out as they would be without the tool tiles and shows one tool in
+// their place from the header's switcher; "wide" shows every tile. Every tile
+// side by side, dragging (or double-clicking) a split stops before it would
+// tuck the tools away; with the tools tucked, it stops before it would keep
+// them tucked on a 1920 px window, and the mode is asked again when the drag
+// ends.
 func TestTilingCollapseBesideToolTilesVM(t *testing.T) {
 	_, slice := appJSForVM(t)
 	nodeBin := findNodeBinary()
@@ -73,17 +73,22 @@ const twoTools = split("s", "horizontal", 0.5, chat("c"), split("t", "horizontal
 const oneTool = split("s", "horizontal", 0.7, chat("c"), tool("f", "files"));
 const twoChats = split("s", "horizontal", 0.5, chat("c"), chat("d"));
 
-// Where the old sidebar was a single pane (a landscape phone, 844 x 390; 1280
-// with the left sidebar open): the tools tuck away, the chats stay.
+// Where every chat keeps 380 px the tools show, however small the grid
+// (where the old right sidebar was one pane at a time, too).
 sb.state.tileRoot = twoTools;
-assert.equal(at(844, false), "tucked", "844 with tools");
-assert.equal(at(800, false), "tucked", "800 with tools");
-assert.equal(at(1280, true), "tucked", "1280 with the left sidebar open (shell 992)");
+assert.equal(at(844, false), "wide", "844: a chat of 419 px beside the tools");
+assert.equal(at(800, false), "wide", "800: 397 px");
+assert.equal(at(1280, true), "wide", "1280 with the left sidebar open (shell 992): 493 px");
+assert.equal(at(780, false), "wide", "780: 387 px");
 assert.equal(at(720, false), "narrow", "a phone: one tile at a time");
-// Wide enough: side by side, as the old sidebar was.
 sb.state.tileRoot = oneTool;
 assert.equal(at(1600, true), "wide", "1600: tiles side by side");
 assert.equal(at(1280, false), "wide", "1280 with the left sidebar closed (shell 1280)");
+// One chat (0.7) and Files: shown side by side from the smallest grid that
+// tiles at all, 940 px with the left sidebar open (a chat of 452 px) and
+// 740 px with it closed (514 px).
+for (let w = 940; w <= 1380; w += 20) assert.equal(at(w, true), "wide", "open " + w);
+for (let w = 740; w <= 1080; w += 20) assert.equal(at(w, false), "wide", "closed " + w);
 // A chat-only grid keeps its own rule (720 px window, 640 px grid).
 sb.state.tileRoot = twoChats;
 assert.equal(at(844, false), "wide", "two chats at 844 still tile");
@@ -114,10 +119,12 @@ assert.equal(at(1600, true), "tucked");
 // no width from any chat.
 sb.state.tileRoot = split("c3", "horizontal", 1 / 3, chat("a"), split("c4", "horizontal", 0.5, chat("b"), split("v", "vertical", 0.5, chat("e"), tool("f", "files"))));
 assert.equal(at(1100, false), "wide", "three chats of 364 px with Files below one");
-// Only tool tiles: no chat to tuck them beside, so one tile at a time.
+// Only tool tiles: no chat to squeeze, so side by side wherever the grid
+// tiles at all.
 sb.state.tileRoot = split("s", "horizontal", 0.5, tool("f", "files"), tool("x", "terminal"));
 assert.equal(at(1600, true), "wide");
-assert.equal(at(1000, true), "narrow");
+assert.equal(at(1000, true), "wide");
+assert.equal(at(900, true), "narrow", "a 612 px grid");
 // The left sidebar's width animation: the answer is the settled one at once.
 sb.state.tileRoot = split("o", "horizontal", 0.5, twoChats, tool("f", "files"));
 assert.equal(at(1600, false), "wide", "closed: two chats of 396 px");
@@ -162,6 +169,22 @@ assert.ok(Math.abs(drag(656) - (656 - 3) / 1306) < 1e-9, "also where the tools w
 assert.equal(sb.state.tileMode, "tucked", "not under the pointer");
 fire("window", "pointerup", {});
 assert.equal(sb.state.tileMode, "wide", "the tools come back once the drag ends");
+// The tools tucked away here but not on a 1920 px window: a chat split stops
+// before it would keep them tucked there, so a chat dragged narrow never
+// keeps the tools out of sight on a wide screen.
+sb.state.tileRoot = split("o", "horizontal", 0.75, split("s", "horizontal", 0.5, chat("c"), chat("d")), tool("f", "files"));
+assert.equal(at(1280, true), "tucked", "chats of 366 px beside Files, 493 without; 606 at 1920");
+fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
+const t1 = drag(460);
+assert.ok(Math.abs(t1 - 457 / 1306) < 1e-9, "a chat of 424 px at 1920: taken");
+assert.equal(drag(199), t1, "0.15 would leave 182 px beside Files at 1920: refused");
+assert.equal(drag(400), t1, "376 px at 1920: refused");
+const t2 = drag(420);
+assert.ok(Math.abs(t2 - 417 / 1306) < 1e-9, "387 px at 1920: taken");
+assert.equal(drag(1000), t2, "the other chat would have 287 px at 1920: refused");
+fire("window", "pointerup", {});
+assert.equal(sb.state.tileMode, "tucked");
+assert.equal(run("tileLayoutMode(state.tileRoot, 1920, true)"), "wide", "the tools come back on a 1920 px window");
 // Double-click to 50/50 is refused when it would tuck the tools away.
 sb.state.tileRoot = split("s", "horizontal", 0.8, split("cs", "horizontal", 0.5, chat("c"), chat("d")), tool("f", "files"));
 at(1600, true);
