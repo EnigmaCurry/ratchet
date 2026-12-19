@@ -897,6 +897,19 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     the chat alone, where the sidebar used to open Files by default; ＋ Tile
     adds tools. It runs once per browser (`ratchet.sidebarMigrated`); the old
     keys are left as they were, unread.
+    **The tree has a key of its own:** `ratchet.tileLayout.v2`, seeded on the
+    first load from the key the app used before tool tiles
+    (`ratchet.tileLayout`), which the migration above then completes; the
+    flag now means "the new key is seeded and migrated". After the first save
+    the old key is never read again, and the new code never writes or removes
+    it (an empty tree is saved as such, so the key is never missing again).
+    So a tab still running the old app across a server upgrade (the UI is not
+    reloaded on upgrade; the Android app stays in memory) goes on saving its
+    chat-only tree under the old key and cannot touch the new one: the two
+    tabs diverge, which is fine. A layout change made there after the seeding
+    is not seen by the new app. A rollback to the old app finds its own keys
+    as it left them (`ratchet.tileLayout`, `ratchet.wsTileLayout`,
+    `ratchet.workspaceSplitPx`), with the sidebar it had.
     **Several tabs:** a tab reads the flag before the tree at load and saves
     no tree until it has settled the migration: it runs it itself (storing the
     migrated tree before the flag), or, seeing the flag set by another tab (at
@@ -907,7 +920,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     layout, the last save winning.)
 - **Chat grid and tool tiles:** `#main` is a binary split tree of tiles
   (`web/tiles.js`, tested with `node --test`; saved per browser in
-  `localStorage["ratchet.tileLayout"]`). A leaf has a kind: a **chat** (one tile
+  `localStorage["ratchet.tileLayout.v2"]`). A leaf has a kind: a **chat** (one tile
   per bot; leaves stored before kinds existed are chats and load unchanged) or a
   **tool**: `terminal`, `files` or `preview`.
   Tool tiles are pinned to a Pod; the 📌 / ⇄ switch in their title bar makes one

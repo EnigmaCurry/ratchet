@@ -194,7 +194,11 @@ function syncResponsiveWorkspaceMode() {
 }
 
 // Tiling chat window thresholds & recursive binary split tree constants.
-const CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout";
+// The tree is kept under its own key, seeded once from the key the app used
+// before tool tiles (hydrateTileLayout), so a tab still running that app,
+// which saves its chat-only tree under the old key, cannot overwrite it.
+const CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout.v2";
+const OLD_CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout";
 const CHAT_TILE_RESIZER_PX = 6;
 const TILE_BOT_DRAG_MIME = "application/x-ratchet-tile-bot";
 const TILE_TOOL_DRAG_MIME = "application/x-ratchet-tile-tool";
@@ -433,22 +437,25 @@ function persistTileLayout() {
     if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") scheduleAdoptStoredTileLayout();
     return;
   }
-  if (!state.tileRoot) {
-    storageRemove(CHAT_TILE_LAYOUT_KEY);
-    return;
-  }
+  // An empty tree is saved too, never removed: with no tree under the key,
+  // the next load would seed again from the old key (hydrateTileLayout).
   storageSet(
     CHAT_TILE_LAYOUT_KEY,
     JSON.stringify({
-      v: 1,
-      tileRoot: state.tileRoot,
+      v: 2,
+      tileRoot: state.tileRoot || null,
       focusedTileId: state.focusedTileId || "",
     })
   );
 }
 
+// Reads the saved tree; until this browser has saved one under the current
+// key, the old key's (the app before tool tiles) is the seed, which the old
+// right sidebar's migration then completes (migrateSidebarToTilesOnce). After
+// the first save the old key is never read again: a tab still running the old
+// app goes on writing it, unseen here, and a rollback to that app finds it.
 function hydrateTileLayout() {
-  const raw = storageGet(CHAT_TILE_LAYOUT_KEY);
+  const raw = storageGet(CHAT_TILE_LAYOUT_KEY) ?? storageGet(OLD_CHAT_TILE_LAYOUT_KEY);
   if (!raw) return;
   try {
     const parsed = JSON.parse(raw);
@@ -495,9 +502,10 @@ function storedSidebarWidthPx() {
 // grid beside the chats (migrateSidebarLayout), following the focused chat's
 // Pod. The stored sidebar layout is kept, unread from then on. Waits (and runs
 // at the next Pod refresh) while no chat gives a Pod. True when tiles moved.
-// Several tabs: the migrated tree is stored before the flag, so a tab that
-// sees the flag finds that tree; a tab that loaded its tree before the flag
-// was set saves nothing until it has taken the stored tree.
+// The flag means the tree under CHAT_TILE_LAYOUT_KEY has been seeded and
+// migrated. Several tabs: the migrated tree is stored before the flag, so a
+// tab that sees the flag finds that tree; a tab that loaded its tree before
+// the flag was set saves nothing until it has taken the stored tree.
 function migrateSidebarToTilesOnce() {
   if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") {
     if (!tileLayoutMigrationSettled) adoptStoredTileLayout({ render: false });

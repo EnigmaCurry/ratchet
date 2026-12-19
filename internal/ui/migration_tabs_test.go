@@ -12,7 +12,9 @@ import (
 // migrated one (it saves nothing until it has settled the migration); seeing
 // the flag, it takes the stored tree, keeping the chat it shows; the migrating
 // tab stores the tree before the flag. Each interleaving is run in turn on two
-// VM contexts sharing one localStorage.
+// VM contexts sharing one localStorage. A tab still running the app from
+// before tool tiles saves its chat-only tree under the old key, which the new
+// code reads only as the seed, before its first save.
 func TestSidebarMigrationAcrossTabsVM(t *testing.T) {
 	_, slice := appJSForVM(t)
 	nodeBin := findNodeBinary()
@@ -21,7 +23,8 @@ func TestSidebarMigrationAcrossTabsVM(t *testing.T) {
 	}
 	code := strings.Join([]string{
 		tilesScriptForVM(t),
-		`const CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout";`,
+		`const CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout.v2";`,
+		`const OLD_CHAT_TILE_LAYOUT_KEY = "ratchet.tileLayout";`,
 		`const WS_TILE_LAYOUT_KEY = "ratchet.wsTileLayout";`,
 		`const SIDEBAR_MIGRATED_KEY = "ratchet.sidebarMigrated";`,
 		slice("function persistTileLayout()", "// ---------------------------------------------------------------------------\n// 1c."),
@@ -60,7 +63,7 @@ const tab = (name, selectedBotId) => {
   sb.run = (src) => vm.runInContext(src, sb);
   return sb;
 };
-const stored = () => { const t = JSON.parse(store.get("ratchet.tileLayout") || "null"); const s = (n) => !n ? "-" : n.type === "split" ? n.dir[0] + "(" + s(n.a) + "," + s(n.b) + ")" : n.kind ? n.kind : "chat:" + n.botId; return t ? s(t.tileRoot) : "none"; };
+const stored = () => { const t = JSON.parse(store.get("ratchet.tileLayout.v2") || "null"); const s = (n) => !n ? "-" : n.type === "split" ? n.dir[0] + "(" + s(n.a) + "," + s(n.b) + ")" : n.kind ? n.kind : "chat:" + n.botId; return t ? s(t.tileRoot) : "none"; };
 const shape = (sb) => { const s = (n) => !n ? "-" : n.type === "split" ? n.dir[0] + "(" + s(n.a) + "," + s(n.b) + ")" : n.kind ? n.kind : "chat:" + n.botId; return s(sb.state.tileRoot); };
 const fresh = () => {
   store.clear(); writes.length = 0; microtasks.length = 0;
@@ -79,11 +82,11 @@ fresh();
 let A = tab("A", "bot-a"), B = tab("B", "bot-a");
 boot(B);
 B.run("persistTileLayout()");
-assert.equal(store.has("ratchet.tileLayout"), false, "an unsettled tab saves nothing");
+assert.equal(store.has("ratchet.tileLayout.v2"), false, "an unsettled tab saves nothing");
 boot(A);
 assert.equal(migrate(A), true);
 assert.equal(stored(), "h(chat:bot-a,files)");
-assert.deepEqual(writes.filter((w) => w.startsWith("A:")), ["A:ratchet.tileLayout", "A:ratchet.sidebarMigrated"], "the tree is stored before the flag");
+assert.deepEqual(writes.filter((w) => w.startsWith("A:")), ["A:ratchet.tileLayout.v2", "A:ratchet.sidebarMigrated"], "the tree is stored before the flag");
 B.run("persistTileLayout()"); // B's reconcile
 assert.equal(stored(), "h(chat:bot-a,files)", "B's stale tree is not saved over A's");
 assert.equal(shape(B), "chat:bot-a", "B takes the stored tree once its turn ends");
@@ -126,7 +129,7 @@ A.run('state.tileRoot = createTileLeaf("", "pod-1")');
 A.run("persistTileLayout()");
 assert.equal(migrate(A), false, "a wait");
 A.run("persistTileLayout()");
-assert.equal(store.has("ratchet.tileLayout"), false);
+assert.equal(store.has("ratchet.tileLayout.v2"), false);
 assert.equal(store.has("ratchet.sidebarMigrated"), false);
 store.delete("ratchet.wsTileLayout");
 assert.equal(migrate(A), false, "nothing to move");
@@ -156,6 +159,39 @@ assert.equal(migrate(A), true);
 B.run("persistTileLayout()");
 flush();
 assert.equal(B.renders, 1, "B shows the taken tree");
+
+// 8. A tab still running the old app (no tool tiles, no flag, the old key).
+const oldSave = (botId) => store.set("ratchet.tileLayout", JSON.stringify({ v: 1, tileRoot: { type: "leaf", id: "o-" + botId, botId, podId: "pod-1" }, focusedTileId: "o-" + botId }));
+fresh();
+oldSave("bot-a"); // what the old app saved before the upgrade
+A = tab("A", "");
+assert.equal(shape(A), "chat:bot-a", "the old key seeds the first load");
+assert.equal(A.state.selectedBotId, "bot-a");
+boot(A);
+assert.equal(migrate(A), true);
+assert.equal(stored(), "h(chat:bot-a,files)", "seeded tree plus the migrated tools, under the new key");
+oldSave("bot-b"); // the old tab saves after the upgrade (a bot picked there)
+assert.equal(stored(), "h(chat:bot-a,files)", "the old tab cannot touch the new key");
+B = tab("B", "");
+assert.equal(shape(B), "h(chat:bot-a,files)", "a new tab loads the new key, not the old tab's tree");
+A.run("persistTileLayout()");
+assert.equal(writes.filter((w) => /:-?ratchet\.tileLayout$/.test(w)).length, 0, "the new code never writes or removes the old key");
+assert.equal(JSON.parse(store.get("ratchet.tileLayout")).tileRoot.botId, "bot-b", "a rollback finds the old app's own tree");
+assert.ok(store.has("ratchet.wsTileLayout"), "and its sidebar layout");
+// An empty tree is saved, not removed, so the old key never seeds again.
+A.run("state.tileRoot = null; state.focusedTileId = ''; persistTileLayout()");
+assert.equal(stored(), "-");
+const D = tab("D", "");
+assert.equal(shape(D), "-", "no seed from the old key after the first save");
+// A browser that ran this build before the new key: the flag without it.
+fresh();
+store.set("ratchet.sidebarMigrated", "1");
+store.set("ratchet.tileLayout", JSON.stringify({ v: 1, tileRoot: { type: "split", id: "s1", dir: "horizontal", ratio: 0.7, a: { type: "leaf", id: "c1", botId: "bot-a", podId: "pod-1" }, b: { type: "leaf", id: "f1", kind: "files", podId: "pod-1", follow: true } }, focusedTileId: "c1" }));
+const E = tab("E", "");
+assert.equal(shape(E), "h(chat:bot-a,files)");
+assert.equal(E.run("tileLayoutMigrationSettled"), true);
+E.run("persistTileLayout()");
+assert.equal(stored(), "h(chat:bot-a,files)", "carried over to the new key");
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)
