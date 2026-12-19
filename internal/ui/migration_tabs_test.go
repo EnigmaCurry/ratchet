@@ -272,6 +272,11 @@ A = tab("A", "");
 boot(A);
 assert.equal(migrate(A), true);
 assert.equal(store.has("ratchet.tileLayout.v2"), false, "no stored tree without the flag");
+// A later save while the flag still cannot be written: the tree is stored,
+// the flag tried again, and the tree taken back out once more.
+A.run("persistTileLayout()");
+assert.equal(store.has("ratchet.tileLayout.v2"), false, "a later save leaves no tree without the flag either");
+assert.equal(A.run("sidebarMigrationFlagPending"), true, "the flag is still owed");
 failKeys.clear();
 B = tab("B", "");
 boot(B);
