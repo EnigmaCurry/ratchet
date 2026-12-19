@@ -83,7 +83,7 @@ const sb = {
   location: { href: "http://x/#/bot/b1", hash: "#/bot/b1" },
   document: { hidden: false },
   state: {
-    pods, bots, tileCollapsed: true, narrowTileId: "", focusedToolTileId: "",
+    pods, bots, tileMode: "narrow", tileCollapsed: true, narrowTileId: "", focusedToolTileId: "",
     focusedTileId: "c1", selectedBotId: "b1", paneMenuOpen: false,
     unreadCountByBot: new Map(), podPreviewEnabled: false, podPreviewCdpEnabled: false,
     tileRoot: {
@@ -286,6 +286,46 @@ assert.equal(items(run("renderTileSwitcher(null)")).filter((i) => i.action === "
 sb.state.narrowTileId = "gone";
 assert.equal(visible(), "c1");
 sb.state.narrowTileId = "";
+
+// The tools tucked away: every chat shows, laid out as without the tools; the
+// switcher's trigger says which and how many tool tiles it holds, shows one in
+// place of the chats, and Back returns to them.
+sb.state.tileMode = "tucked";
+const savedRoot = sb.state.tileRoot;
+sb.state.tileRoot = {
+  type: "split", id: "o", dir: "horizontal", ratio: 0.7,
+  a: { type: "split", id: "cs", dir: "horizontal", ratio: 0.5,
+    a: { type: "leaf", id: "c1", botId: "b1", podId: "p-web" },
+    b: { type: "leaf", id: "c2", botId: "b2", podId: "p-web" } },
+  b: { type: "split", id: "ts", dir: "vertical", ratio: 0.5,
+    a: { type: "leaf", id: "t-term", kind: "terminal", podId: "p-web", follow: true },
+    b: { type: "leaf", id: "t-f1", kind: "files", podId: "p-web", follow: false } },
+};
+assert.equal(visible(), "c1,c2", "the chats stay side by side");
+assert.equal(run("isOneTileShown()"), false);
+html = run("renderTileSwitcher(state.pods[0])");
+assert.match(items(html)[0].text, /Chats/, "the trigger names the chats");
+assert.match(html, /<span class="pane-tool-count" title="2 tool tiles here">[^<]* 2<\/span>/, "and counts the tools behind it");
+assert.deepEqual(items(html).slice(1, 5).map((i) => i.tile), ["c1", "c2", "t-term", "t-f1"]);
+run('showNarrowTile("t-term")');
+assert.equal(visible(), "t-term", "one tool in place of the chats");
+assert.equal(run("isOneTileShown()"), true);
+assert.deepEqual(stack(), ["tile"]);
+html = run("renderTileSwitcher(state.pods[0])");
+assert.match(items(html)[0].text, /Terminal/);
+assert.ok(!html.includes("pane-tool-count"), "no count while a tool is shown");
+back();
+assert.equal(visible(), "c1,c2", "Back returns to the chats");
+assert.deepEqual(stack(), []);
+// One chat: the trigger says Chat.
+sb.state.tileRoot = { type: "split", id: "o", dir: "horizontal", ratio: 0.7,
+  a: { type: "leaf", id: "c1", botId: "b1", podId: "p-web" },
+  b: { type: "leaf", id: "t-f1", kind: "files", podId: "p-web", follow: false } };
+html = run("renderTileSwitcher(state.pods[0])");
+assert.match(items(html)[0].text, /^💬\s*Chat\s*📁\s*▾$/u, items(html)[0].text);
+sb.state.tileMode = "narrow";
+assert.ok(!run("renderTileSwitcher(state.pods[0])").includes("pane-tool-count"), "no count on a narrow window");
+sb.state.tileRoot = savedRoot;
 
 // Unread: while a tool tile covers the chat, its replies count unread (the
 // chat is not in sight); the chat shown again by any route reads them.

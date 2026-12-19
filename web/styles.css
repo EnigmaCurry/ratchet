@@ -4467,6 +4467,18 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   background: var(--accent);
   box-shadow: 0 0 6px rgba(79, 156, 249, 0.8);
 }
+/* With the tools tucked away beside the chats: which and how many tool tiles
+   the switcher holds. */
+.pane-tool-count {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
 .pane-dot.live {
   background: var(--green);
   box-shadow: 0 0 7px rgba(126, 231, 135, 0.9);

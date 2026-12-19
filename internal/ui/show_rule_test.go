@@ -80,6 +80,7 @@ const sb = {
   },
   __collapsed: false,
   computeChatTilingCollapsed: () => sb.__collapsed,
+  applyTileLayoutMode: () => { const prev = { collapsed: sb.state.tileCollapsed }; sb.state.tileCollapsed = Boolean(sb.__collapsed); sb.state.tileMode = sb.state.tileCollapsed ? "narrow" : "wide"; return prev; },
   selectedPod: () => pods.find((p) => p.id === (bots.find((b) => b.id === sb.state.selectedBotId) || {}).pod_id) || null,
   findBot: (id) => bots.find((b) => b.id === id) || null,
   findParentBot: () => null,

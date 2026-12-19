@@ -303,22 +303,68 @@ export function workspaceShellPx(viewportWidth, leftSidebarOpen) {
   return Math.max(0, vw - leftSidebarPx(vw, leftSidebarOpen));
 }
 
-// "wide" (every tile side by side) or "narrow" (one tile at a time, the
-// header's tile switcher), for the tree `root` in a window `viewportWidth`
-// wide with the left sidebar open or not:
-//   - narrow on phones and narrow windows (720 px and under, or a grid under
-//     640 px), whatever the tiles;
-//   - with tool tiles also where the old right sidebar was a single pane (a
-//     window of 640 px or less, or a grid under 1100 px), and where a tool
-//     tile would leave a chat under MIN_CHAT_TILE_BESIDE_TOOLS_PX.
+// The grid as it is with every tool tile taken out (splits left with one side
+// give way to it; split ids are kept), or null when it has no chat.
+export function chatOnlyTileTree(root) {
+  return pruneTileTree(root, (leaf) => (isChatTileLeaf(leaf) ? leaf : null));
+}
+
+// Each chat tile's width (px) by tile id when the grid is `width` wide, with
+// `gutterPx` taken by each side-by-side split's resizer.
+export function chatTileWidthsPx(node, width, gutterPx = 0, out = new Map()) {
+  if (!node) return out;
+  if (node.type === "leaf") {
+    if (isChatTileLeaf(node)) out.set(node.id, width);
+    return out;
+  }
+  if (node.type !== "split") return out;
+  if (node.dir !== "horizontal") {
+    chatTileWidthsPx(node.a, width, gutterPx, out);
+    chatTileWidthsPx(node.b, width, gutterPx, out);
+    return out;
+  }
+  const ratio = clampTileRatio(node.ratio);
+  const avail = Math.max(0, width - gutterPx);
+  chatTileWidthsPx(node.a, avail * ratio, gutterPx, out);
+  chatTileWidthsPx(node.b, avail * (1 - ratio), gutterPx, out);
+  return out;
+}
+
+// True when showing the tool tiles of `root` in a grid `width` wide pushes a
+// chat under MIN_CHAT_TILE_BESIDE_TOOLS_PX that is wider without them (half a
+// pixel of slack, so a split made to leave exactly the minimum holds). Chats
+// that are as narrow without the tools are no reason to tuck them away.
+export function toolTilesSqueezeChats(root, width) {
+  const withTools = chatTileWidthsPx(root, width, TILE_RESIZER_PX);
+  const without = chatTileWidthsPx(chatOnlyTileTree(root), width, TILE_RESIZER_PX);
+  for (const [id, w] of withTools) {
+    if (w < MIN_CHAT_TILE_BESIDE_TOOLS_PX - 0.5 && w < (without.get(id) ?? Infinity) - 0.5) return true;
+  }
+  return false;
+}
+
+// The grid's layout mode for the tree `root` in a window `viewportWidth` wide
+// with the left sidebar open or not:
+//   - "narrow" (phones and narrow windows: 720 px and under, or a grid under
+//     640 px): one tile at a time, picked in the header's tile switcher;
+//   - "tucked" (the tools do not fit: a window of 640 px or less or a grid
+//     under 1100 px, where the old right sidebar was a single pane, or tools
+//     that would push a chat under MIN_CHAT_TILE_BESIDE_TOOLS_PX that is wider
+//     without them): the chats are laid out as the grid with its tool tiles
+//     taken out (chatOnlyTileTree, under the chat-only rules), and the header's
+//     switcher shows one tool tile in place of them;
+//   - "wide": every tile side by side.
+// A grid of only tool tiles has nothing to tuck them beside: it is "narrow"
+// where it would be "tucked".
 export function tileLayoutMode(root, viewportWidth, leftSidebarOpen) {
   const vw = Math.max(0, Number(viewportWidth) || 0);
   const shell = workspaceShellPx(vw, leftSidebarOpen);
   if (vw <= MIN_CHAT_TILING_VIEWPORT_PX || shell < MIN_CHAT_TILING_SHELL_PX) return "narrow";
-  if (!collectTileLeaves(root).some(isToolTileLeaf)) return "wide";
-  if (vw <= PHONE_VIEWPORT_PX || shell < SIDEBAR_SIDE_BY_SIDE_SHELL_PX) return "narrow";
-  // Half a pixel of slack: a split made to leave exactly the minimum holds.
-  if (minChatTileWidthPx(root, shell, TILE_RESIZER_PX) < MIN_CHAT_TILE_BESIDE_TOOLS_PX - 0.5) return "narrow";
+  const leaves = collectTileLeaves(root);
+  if (!leaves.some(isToolTileLeaf)) return "wide";
+  const tucked = leaves.some(isChatTileLeaf) ? "tucked" : "narrow";
+  if (vw <= PHONE_VIEWPORT_PX || shell < SIDEBAR_SIDE_BY_SIDE_SHELL_PX) return tucked;
+  if (toolTilesSqueezeChats(root, shell)) return tucked;
   return "wide";
 }
 

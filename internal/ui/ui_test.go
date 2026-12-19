@@ -1686,6 +1686,7 @@ const sandbox = {
   botLabel: (b) => (b && b.name) || "Bot",
   taskTitle: (b) => (b && b.name) || "Task",
   getFocusedTileEl: () => mainEl.tiles.find((t) => t.dataset.tileId === sandbox.state.focusedTileId) || mainEl.tiles[0] || null,
+  isOneTileShown: () => sandbox.state.tileCollapsed,
   focusTile: (id) => { focusedCalls.push(id); sandbox.state.focusedTileId = id; },
   captureAllVisibleComposerDrafts: () => {},
   syncFocusedSelectionFromTileTree: () => {},

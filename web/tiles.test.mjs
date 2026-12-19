@@ -411,7 +411,7 @@ test("the layout mode comes from settled inputs only", () => {
   const twoChatsFiles = split("o", "horizontal", 0.5, split("c", "horizontal", 0.5, chat("a"), chat("b")), tool("f", "files"));
   // [chat|chat] | Files at 1600: chats of 396 px with the left sidebar closed.
   assert.equal(T.tileLayoutMode(twoChatsFiles, 1600, false), "wide");
-  assert.notEqual(T.tileLayoutMode(twoChatsFiles, 1600, true), "wide");
+  assert.equal(T.tileLayoutMode(twoChatsFiles, 1600, true), "tucked", "324 px beside Files, 653 px without");
   // A chat-only grid: 720 px window, 640 px grid.
   const twoChats = split("c", "horizontal", 0.5, chat("a"), chat("b"));
   assert.equal(T.tileLayoutMode(twoChats, 721, false), "wide");
@@ -420,4 +420,47 @@ test("the layout mode comes from settled inputs only", () => {
   assert.equal(T.tileLayoutMode(twoChats, 928, true), "wide", "a grid of 640 px");
   assert.equal(T.tileLayoutMode(null, 390, false), "narrow");
   assert.equal(T.tileLayoutMode(chat("a"), 1600, true), "wide");
+});
+
+test("tucked tools: the chats as without the tool tiles", () => {
+  const chat = (id) => leaf(id, "b-" + id, { podId: "p" });
+  const tool = (id, kind) => ({ type: "leaf", id, kind, podId: "p", follow: true });
+  const three = split("c3", "horizontal", 1 / 3, chat("a"), split("c4", "horizontal", 0.5, chat("b"), chat("c")));
+  const root = split("o", "horizontal", 0.8, three, split("t", "vertical", 0.5, tool("f", "files"), tool("x", "terminal")));
+  // The chat-only tree keeps the chats' splits (ids and ratios) as they are.
+  const only = T.chatOnlyTileTree(root);
+  assert.equal(only, three);
+  assert.equal(T.chatOnlyTileTree(split("s", "vertical", 0.4, chat("a"), tool("f", "files"))).id, "a");
+  assert.equal(T.chatOnlyTileTree(tool("f", "files")), null);
+  const mixed = split("m", "horizontal", 0.6, chat("a"), split("v", "vertical", 0.5, chat("b"), tool("f", "files")));
+  const mixedOnly = T.chatOnlyTileTree(mixed);
+  assert.equal(mixedOnly.id, "m");
+  assert.equal(mixedOnly.ratio, 0.6);
+  assert.equal(mixedOnly.b.id, "b");
+  // Widths: each side-by-side split gives up its resizer; stacked ones none.
+  const w = T.chatTileWidthsPx(root, 1312, 6);
+  assert.deepEqual([...w.keys()], ["a", "b", "c"]);
+  assert.ok(Math.abs(w.get("a") - (1306 * 0.8 - 6) / 3) < 1e-9);
+  assert.ok(Math.abs(w.get("b") - ((1306 * 0.8 - 6) * (2 / 3) - 6) / 2) < 1e-9);
+  assert.equal(T.chatTileWidthsPx(mixed, 1006, 6).get("b"), 400);
+  // Three chats and Files at 1600 with the left sidebar open: 346 px beside
+  // the tools, 435 without: the tools tuck away, the chats stay.
+  assert.equal(T.toolTilesSqueezeChats(root, 1312), true);
+  assert.equal(T.tileLayoutMode(root, 1600, true), "tucked");
+  assert.equal(T.tileLayoutMode(root, 1600, false), "wide", "426 px each with the left sidebar closed");
+  // Chats narrower than 380 px anyway are no reason: a tool below a chat
+  // takes no width.
+  const below = split("c3", "horizontal", 1 / 3, chat("a"), split("c4", "horizontal", 0.5, chat("b"), split("v", "vertical", 0.5, chat("c"), tool("f", "files"))));
+  assert.equal(T.toolTilesSqueezeChats(below, 1100), false);
+  assert.equal(T.tileLayoutMode(below, 1100, false), "wide");
+  // Where the old sidebar was a single pane (grid under 1100 px), tucked.
+  assert.equal(T.tileLayoutMode(below, 1099, false), "tucked");
+  assert.equal(T.tileLayoutMode(below, 1280, true), "tucked");
+  // Phones stay one tile at a time; tool tiles alone have no chats to tuck
+  // them beside.
+  assert.equal(T.tileLayoutMode(root, 390, false), "narrow");
+  assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.5, tool("f", "files"), tool("x", "terminal")), 1000, false), "narrow");
+  // A chat-only grid under 640 px is narrow, tools or not.
+  assert.equal(T.tileLayoutMode(root, 927, true), "narrow");
+  assert.equal(T.tileLayoutMode(root, 928, true), "tucked");
 });

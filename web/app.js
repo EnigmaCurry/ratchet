@@ -34,6 +34,7 @@ import {
   migrateSidebarLayout,
   tileLayoutMode,
   workspaceShellPx,
+  chatOnlyTileTree,
 } from "/tiles.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -216,7 +217,8 @@ const state = {
   tileRoot: null, // recursive binary split tree (contract in /tiles.js): chat Leaf {type:"leaf",id,botId,podId?} | tool Leaf {type:"leaf",id,kind,podId,follow?} | Split {type:"split",id,dir:"horizontal"|"vertical",ratio,a,b}
   focusedTileId: "", // chat leaf id inside tileRoot currently holding focus (drives selectedBotId, Avatar TV, Workspace, hash)
   focusedToolTileId: "", // tool leaf (e.g. a terminal tile) holding keyboard focus; never changes the selected bot
-  tileCollapsed: false, // true when viewport/#main is too narrow for splits (shows focused leaf only, preserving tileRoot)
+  tileMode: "wide", // the grid's layout mode (tileLayoutMode in /tiles.js): "wide" | "tucked" | "narrow"
+  tileCollapsed: false, // tileMode !== "wide": the header's tile switcher shows; tiles out of sight keep their state in tileRoot
   threads: new Map(), // botId -> {messages, checkpoints, pausedEvents, beforeSeq, hasMore, loaded, loading}
   botStates: new Map(), // botId -> {state, current_activity, seq}
   botLastActivity: new Map(), // botId -> last SSE activity timestamp (ms)
@@ -509,9 +511,24 @@ function currentTileLayoutMode(root = state.tileRoot) {
   return tileLayoutMode(root, vw, !sidebarCollapsed());
 }
 
-// One tile at a time (the header's tile switcher): see tileLayoutMode.
+// The header's tile switcher shows (not every tile side by side).
 function computeChatTilingCollapsed() {
   return currentTileLayoutMode() !== "wide";
+}
+
+// Takes the layout mode for the tree as it is now; returns the previous
+// { mode, collapsed } so the caller can tell what changed.
+function applyTileLayoutMode() {
+  const prev = { mode: state.tileMode, collapsed: state.tileCollapsed };
+  state.tileMode = currentTileLayoutMode();
+  state.tileCollapsed = state.tileMode !== "wide";
+  return prev;
+}
+
+// The tree the grid lays out side by side: all of it when wide; with the
+// tools tucked away, the chats as they would be without the tool tiles.
+function tiledRootNode() {
+  return state.tileMode === "tucked" ? chatOnlyTileTree(state.tileRoot) : state.tileRoot;
 }
 
 function getVisibleTileLeaves() {
@@ -520,8 +537,13 @@ function getVisibleTileLeaves() {
   if (state.tileCollapsed || all.length === 1) {
     // Narrow windows and phones show one tile: the tool tile picked in the
     // header's tile switcher (state.narrowTileId), else the focused chat.
+    // With the tools tucked away, the picked tool tile, else every chat.
     const shown = state.tileCollapsed ? narrowShownToolLeaf() : null;
     if (shown) return [shown];
+    if (state.tileCollapsed && state.tileMode === "tucked") {
+      const chats = collectChatTileLeaves(state.tileRoot);
+      if (chats.length) return chats;
+    }
     const focused = findTileLeafById(state.tileRoot, state.focusedTileId);
     const pick = (isChatTileLeaf(focused) && focused) || firstChatTileLeaf(state.tileRoot) || all[0];
     return pick ? [pick] : [];
@@ -715,11 +737,10 @@ function syncFollowingToolTiles() {
 }
 
 function syncResponsiveChatTiling() {
-  const nextCollapsed = computeChatTilingCollapsed();
-  if (nextCollapsed === state.tileCollapsed) return;
-  const prevCollapsed = state.tileCollapsed;
-  state.tileCollapsed = nextCollapsed;
-  noteTileCollapsedChange(prevCollapsed, nextCollapsed);
+  if (currentTileLayoutMode() === state.tileMode) return;
+  const prev = applyTileLayoutMode();
+  const nextCollapsed = state.tileCollapsed;
+  noteTileCollapsedChange(prev.collapsed, nextCollapsed);
   if (collectTileLeaves(state.tileRoot).length > 1) {
     renderMain({ scroll: "keep" });
     renderSidebar();
@@ -8149,8 +8170,12 @@ function placeToolTileBeside(anchorId, kind, podId, opts = {}) {
   state.tileRoot = res.root;
   if (opts.focus !== false) state.focusedToolTileId = res.toolTileId;
   persistTileLayout();
-  // A narrow window shows the new tile (Back returns to the chat).
-  if (opts.show !== false && computeChatTilingCollapsed()) showNarrowTile(res.toolTileId, { skipRender: true });
+  // A narrow window, or a grid where the new tile tucks the tools away, shows
+  // the new tile (Back returns to the chat). The mode is taken first, so the
+  // render after it does not see a crossing and drop the tile shown.
+  const prevLayout = applyTileLayoutMode();
+  noteTileCollapsedChange(prevLayout.collapsed, state.tileCollapsed);
+  if (opts.show !== false && state.tileCollapsed) showNarrowTile(res.toolTileId, { skipRender: true });
   renderMain({ scroll: "keep" });
   return res.toolTileId;
 }
@@ -8713,9 +8738,8 @@ function renderMain(opts = {}) {
   const mainEl = $("#main");
   if (!mainEl) return;
 
-  const wasCollapsed = state.tileCollapsed;
-  state.tileCollapsed = computeChatTilingCollapsed();
-  noteTileCollapsedChange(wasCollapsed, state.tileCollapsed);
+  const prevLayout = applyTileLayoutMode();
+  noteTileCollapsedChange(prevLayout.collapsed, state.tileCollapsed);
 
   // Synchronize a single-leaf tileRoot when selectedBotId was set before tileRoot.
   const selBot = selectedBot();
@@ -8752,7 +8776,7 @@ function renderMain(opts = {}) {
 
   const multiTile = visibleLeaves.length > 1;
   mainEl.classList.toggle("is-multi-tile", multiTile);
-  const renderRootNode = multiTile ? state.tileRoot : visibleLeaves[0];
+  const renderRootNode = multiTile ? tiledRootNode() : visibleLeaves[0];
   const topoKey = `${multiTile ? "M" : "S"}:${computeTileTopologySignature(renderRootNode)}`;
   state.mountedBotId = state.selectedBotId || null;
 
@@ -18797,6 +18821,12 @@ function narrowShownToolLeaf() {
   return isToolTileLeaf(leaf) ? leaf : null;
 }
 
+// One tile fills the grid: a narrow window, or a tool tile shown in place of
+// the chats while the tools are tucked away.
+function isOneTileShown() {
+  return state.tileMode === "narrow" || Boolean(narrowShownToolLeaf());
+}
+
 // Shows a tile on a narrow window: a tool tile (taking keyboard focus), or a
 // chat (which takes the focus, as a click on it would).
 function showNarrowTile(tileId, opts = {}) {
@@ -18908,9 +18938,18 @@ function renderTileSwitcher(pod) {
             `<button type="button" class="pane-dropdown-item pane-dropdown-add" role="menuitem" data-action="add-tool-tile" data-kind="${kind}" data-pod-id="${escAttr(pod.id)}"><span>＋ ${esc(toolTileKindLabel(kind))} tile</span></button>`
         )
       : [];
+  // With the tools tucked away beside several chats, the trigger says how many
+  // tool tiles are behind it.
+  const toolCount = leaves.filter(isToolTileLeaf).length;
+  const tucked = state.tileMode === "tucked";
+  const chatsLabel = tucked && collectChatTileLeaves(state.tileRoot).length > 1 ? "Chats" : "Chat";
+  const toolBadge =
+    tucked && !shown && toolCount
+      ? `<span class="pane-tool-count" title="${escAttr(`${toolCount} tool tile${toolCount === 1 ? "" : "s"} here`)}">${TOOL_TILE_SWITCHER_ICONS[(leaves.find(isToolTileLeaf) || {}).kind] || ""}${toolCount > 1 ? ` ${toolCount}` : ""}</span>`
+      : "";
   const curLabel = shown
     ? `${TOOL_TILE_SWITCHER_ICONS[shown.kind] || ""}<span class="pane-label"> ${esc(toolTileKindLabel(shown.kind))}</span>`
-    : `💬<span class="pane-label"> Chat</span>`;
+    : `💬<span class="pane-label"> ${chatsLabel}</span>${toolBadge}`;
   const shownPod = shown ? podOf(shown) : null;
   const triggerDot =
     shown && shown.kind === "terminal" && shownPod && shownPod.vm_status && shownPod.vm_status.tmux_active
@@ -18997,7 +19036,7 @@ function focusTile(tileId, opts = {}) {
   pruneUnfocusedAutoTts();
 
   const mountedEl = getTileElById(leaf.id);
-  if (state.tileCollapsed || !mountedEl || !mountedEl.isConnected) {
+  if (isOneTileShown() || !mountedEl || !mountedEl.isConnected) {
     renderSidebar();
     renderMain({ scroll: "bottom" });
     void ensureVisibleTileThreadsLoaded();
@@ -26258,7 +26297,7 @@ function wireChatTileDragAndFocus() {
     const labelName = dragBot ? tileDragLabelForBot(dragBot) : "Bot";
     const hasTreeLeaves = collectTileLeaves(state.tileRoot).length > 0;
     const rect = tileEl.getBoundingClientRect();
-    const rawZone = !hasTreeLeaves || state.tileCollapsed ? "center" : detectTileDropZone(rect, e.clientX, e.clientY);
+    const rawZone = !hasTreeLeaves || isOneTileShown() ? "center" : detectTileDropZone(rect, e.clientX, e.clientY);
     const isSelf = Boolean(hasTreeLeaves && tileEl.dataset.botId === dragBotId);
     if (isSelf) {
       if (tileEl.classList.contains("is-tile-dragging")) {
@@ -26308,7 +26347,7 @@ function wireChatTileDragAndFocus() {
     const tileEl = (e.target && e.target.closest && e.target.closest(".chat-tile[data-tile-id]")) || getFocusedTileEl();
     const rect = tileEl ? tileEl.getBoundingClientRect() : null;
     const hasTreeLeaves = collectTileLeaves(state.tileRoot).length > 0;
-    const zone = !rect || !hasTreeLeaves || state.tileCollapsed ? "center" : detectTileDropZone(rect, e.clientX, e.clientY);
+    const zone = !rect || !hasTreeLeaves || isOneTileShown() ? "center" : detectTileDropZone(rect, e.clientX, e.clientY);
 
     activeChatTileDrag = null;
     activeSidebarDrag = null;
@@ -26409,9 +26448,11 @@ function setupChatTileResizers() {
     }
     const ratio = clampTileRatio(raw);
     const next = setTileSplitRatio(state.tileRoot, splitId, ratio);
-    // A drag never changes the layout mode under the pointer: it stops where
-    // a tool tile would leave a chat under its minimum width.
-    if (currentTileLayoutMode(next) !== currentTileLayoutMode()) return;
+    // Every tile side by side, a drag stops where a tool tile would leave a
+    // chat under its minimum width (which would tuck the tools away). With
+    // the tools tucked away, the chats' splits move freely; the mode is asked
+    // again when the drag ends.
+    if (state.tileMode === "wide" && currentTileLayoutMode(next) !== "wide") return;
     state.tileRoot = next;
     const branchA = splitEl.children[0];
     const branchB = splitEl.children[2];
@@ -26433,6 +26474,7 @@ function setupChatTileResizers() {
     if (handle) handle.classList.remove("is-dragging");
     document.body.classList.remove("ws-resizing", "ws-resizing-row");
     persistTileLayout();
+    syncResponsiveChatTiling();
   };
 
   window.addEventListener("pointerup", endDrag);
@@ -26444,10 +26486,11 @@ function setupChatTileResizers() {
     const splitId = handle.dataset.resizerSplitId;
     if (!splitId) return;
     const next = setTileSplitRatio(state.tileRoot, splitId, 0.5);
-    if (currentTileLayoutMode(next) !== currentTileLayoutMode()) return; // as a drag would stop
+    if (state.tileMode === "wide" && currentTileLayoutMode(next) !== "wide") return; // as a drag would stop
     state.tileRoot = next;
     syncSplitRatiosInPlace(mainEl, state.tileRoot);
     persistTileLayout();
+    syncResponsiveChatTiling();
   });
 }
 
