@@ -607,9 +607,9 @@ function hydrateTileLayout() {
 
 // The old right sidebar's migration is done in this browser: its flag is set,
 // or a workspaces document is stored (one is saved only once the migration
-// was settled; when the flag then fails to stick the document is taken back
-// out, commitSidebarMigrationFlag, and should that fail too the tools are
-// already in it and must not be moved in again).
+// was settled, so it holds the migrated tools, which must not be moved in
+// again; a flag that fails to stick after it leaves it in place,
+// commitSidebarMigrationFlag).
 function sidebarMigrationDone() {
   return storageGet(SIDEBAR_MIGRATED_KEY) === "1" || storageGet(TILE_WORKSPACES_KEY) !== null;
 }
@@ -645,19 +645,16 @@ let sidebarMigrationFlagPending = false;
 // This tab ran the migration (it runs once per tab at most).
 let sidebarMigrationRanHere = false;
 
-// The workspaces are stored: set the flag. If the flag does not stick, the
-// stored workspaces are taken back out, so the next load seeds and migrates
-// again from the old keys rather than migrating onto a tree that already holds
-// the tools (the old keys themselves are never written or removed).
+// The workspaces are stored: set the flag. The stored document is itself the
+// record that the migration is done (sidebarMigrationDone), so a flag that
+// does not stick costs nothing but a retry at the next save: the stored
+// workspaces (the migration's result, and the user's own workspaces after it)
+// are never taken back out for it. The flag is still written for the builds
+// before workspaces, which know only the flag.
 function commitSidebarMigrationFlag() {
   storageSet(SIDEBAR_MIGRATED_KEY, "1");
-  if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") {
-    sidebarMigrationFlagPending = false;
-    return true;
-  }
-  storageRemove(TILE_WORKSPACES_KEY);
-  sidebarMigrationFlagPending = true;
-  return false;
+  sidebarMigrationFlagPending = storageGet(SIDEBAR_MIGRATED_KEY) !== "1";
+  return !sidebarMigrationFlagPending;
 }
 
 // Once per browser: the tools the old right sidebar had open move into the

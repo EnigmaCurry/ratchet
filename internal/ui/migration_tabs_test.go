@@ -266,27 +266,32 @@ boot(C2);
 assert.equal(migrate(C2), false);
 assert.equal(files(C2), 1);
 
-// 9c. The tree is stored but the flag's write fails: the tree is taken back
-// out, so the next load migrates once from the old keys instead of adding
-// the tools again to a tree that has them.
+// 9c. The tree is stored but the flag's write fails: the stored document is
+// the migration's record, so it stays, and the next load migrates nothing.
 fresh();
 oldSave("bot-a");
 failKeys.add("ratchet.sidebarMigrated");
 A = tab("A", "");
 boot(A);
 assert.equal(migrate(A), true);
-assert.equal(store.has("ratchet.tileWorkspaces.v1"), false, "no stored tree without the flag");
-// A later save while the flag still cannot be written: the tree is stored,
-// the flag tried again, and the tree taken back out once more.
-A.run("persistTileLayout()");
-assert.equal(store.has("ratchet.tileWorkspaces.v1"), false, "a later save leaves no tree without the flag either");
+assert.equal(stored(), "h(chat:bot-a,files)", "the migrated tree stays stored without the flag");
 assert.equal(A.run("sidebarMigrationFlagPending"), true, "the flag is still owed");
-failKeys.clear();
+// The user's own workspaces after it: later saves, the flag still failing,
+// never remove the document.
+A.run("state.tileRoot = { type: 'split', id: 'sx', dir: 'vertical', ratio: 0.5, a: state.tileRoot, b: { type: 'leaf', id: 'cx', botId: 'bot-b', podId: 'pod-1' } }");
+A.run("persistTileLayout()");
+assert.equal(stored(), "v(h(chat:bot-a,files),chat:bot-b)", "a later save keeps the document");
+assert.equal(writes.filter((w) => w === "A:-ratchet.tileWorkspaces.v1").length, 0, "never removed");
 B = tab("B", "");
+assert.equal(B.run("tileLayoutMigrationSettled"), true, "the document settles the migration");
 boot(B);
-assert.equal(migrate(B), true);
-assert.equal(stored(), "h(chat:bot-a,files)");
+assert.equal(migrate(B), false, "no second migration");
+assert.equal(shape(B), "v(h(chat:bot-a,files),chat:bot-b)", "the reload finds the user's layout");
 assert.equal(files(B), 1);
+failKeys.clear();
+A.run("persistTileLayout()");
+assert.equal(store.get("ratchet.sidebarMigrated"), "1", "the owed flag lands at the next save that can write it");
+assert.equal(A.run("sidebarMigrationFlagPending"), false);
 
 // 10. A browser that ran the app before workspaces: the flag and its tree
 // under the v2 key. That tree becomes workspace 1; the v2 key is never written

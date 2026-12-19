@@ -914,13 +914,23 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     as it left them (`ratchet.tileLayout`, `ratchet.wsTileLayout`,
     `ratchet.workspaceSplitPx`), with the sidebar it had.
     **A failed save keeps the migration:** the flag is set only once the
-    migrated tree reads back from `ratchet.tileLayout.v2` as written. If that
+    migrated tree reads back as written (from `ratchet.tileWorkspaces.v1`;
+    in stage 2 from `ratchet.tileLayout.v2`). If that
     save fails (storage full or disabled), the tab runs on with the migrated
     tree in memory and leaves the flag unset; it sets it at its next save that
     sticks, and retries nothing else. A load before that migrates again from
     the old keys, which are never written, so the tools are not lost and not
     added twice. If the tree is stored but the flag's own write fails, the
-    tree is taken back out for the same reason.
+    tree stays: since workspaces, the stored workspaces document is itself
+    the record that the migration is done (a load that finds it migrates
+    nothing), so the flag only matters to builds before workspaces, which
+    know nothing else, and it is retried at each later save until it
+    sticks. Stage 2 took the tree back out instead, to leave no half-state
+    behind, which was harmless while the new key held nothing but the
+    migration's result; once the document holds the user's workspaces,
+    removing it at every save would lose them on the next load. A stage 2
+    tab in that browser, seeing no flag, migrates again into its own key
+    and touches nothing of the workspaces.
     **Several tabs:** a tab reads the flag before the tree at load and saves
     no tree until it has settled the migration: it runs it itself (storing the
     migrated tree before the flag), or, seeing the flag set by another tab (at
