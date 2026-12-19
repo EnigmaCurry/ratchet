@@ -30940,7 +30940,7 @@ document.addEventListener("click", (e) => {
       closePaneMenu();
       showNarrowTile(el.dataset.tileId);
       break;
-    case "ws-set-tree-mode":    case "ws-set-tree-mode":
+    case "ws-set-tree-mode":
       if (el.dataset.mode) setFilesTreeMode(el.dataset.mode);
       break;
     case "ws-toggle-tree-collapse":
@@ -31055,6 +31055,7 @@ document.addEventListener("click", (e) => {
       openAddTileMenu(el);
       break;
     case "add-tool-tile":
+      closePaneMenu();
       addToolTileForPod(el.dataset.kind, el.dataset.podId);
       break;
     case "tile-toggle-follow":

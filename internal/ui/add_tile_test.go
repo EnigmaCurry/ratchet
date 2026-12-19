@@ -45,6 +45,7 @@ func TestAddTileMenusVM(t *testing.T) {
 		`case "open-add-tile-menu":
       openAddTileMenu(el);`,
 		`case "add-tool-tile":
+      closePaneMenu();
       addToolTileForPod(el.dataset.kind, el.dataset.podId);`,
 	} {
 		if !strings.Contains(appJS, want) {
