@@ -9960,7 +9960,10 @@ function restorePodViews(podId) {
   const zone = rect && rect.height > rect.width ? "bottom" : "right";
   // The anchor's size lays the group out as a grid (restoreViewTiles); a group
   // too big for the window tucks behind the switcher (the tools' floors).
-  const box = rect ? { width: rect.width, height: rect.height } : null;
+  // With no tile on screen to anchor on (an empty workspace, or the anchor
+  // tucked away), the grid's own box.
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  const box = rect && rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : { width: workspaceShellPx(vw, !sidebarCollapsed()), height: tileGridHeightPx() };
   const res = restoreViewTiles(root, anchor ? anchor.id : "", podId, names, zone, box);
   if (!res.changed) return [];
   state.tileRoot = res.root;

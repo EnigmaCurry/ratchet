@@ -875,3 +875,24 @@ test("a tool short only because of its stacked split's ratio is drawn at its flo
     assert.ok(changes <= 1, "changes " + changes);
   }
 });
+
+test("Restore into an empty workspace fills the grid's box with a grid", () => {
+  const vw = 1280, vh = 720;
+  const shell = T.workspaceShellPx(vw, true), gh = T.workspaceGridHeightPx(vh);
+  const res = T.restoreViewTiles(null, "", "p1", ["a", "b", "c", "d"], "right", { width: shell, height: gh });
+  assert.equal(res.added.length, 4);
+  assert.equal(res.root.dir, "vertical", "two rows");
+  assert.equal(res.root.a.dir, "horizontal", "of two");
+  assert.equal(T.tileLayoutMode(res.root, vw, true, vh), "wide", "a 2 x 2 fits at 1280x720");
+  for (const h of T.toolTileHeightsPx(res.root, gh, T.TILE_RESIZER_PX).values()) assert.ok(h >= 179.5, "height " + h);
+  // Without a box, one column (and at 1280x720 the floors tuck four).
+  const col = T.restoreViewTiles(null, "", "p1", ["a", "b", "c", "d"], "right");
+  assert.equal(T.tileLayoutMode(col.root, vw, true, vh), "tucked");
+  // The whole box, not a share of it: three views in 1600 x 400 make one row
+  // (half of the width would give two rows).
+  const row = T.restoreViewTiles(null, "", "p1", ["a", "b", "c"], "right", { width: 1600, height: 400 });
+  assert.equal(row.root.dir, "horizontal", "one row");
+  assert.equal(T.collectTileLeaves(row.root).length, 3);
+  assert.equal(T.collectTileLeaves(row.root.a).length + T.collectTileLeaves(row.root.b).length, 3);
+  assert.ok(row.root.a.dir !== "vertical" && row.root.b.dir !== "vertical", "no stacked row");
+});

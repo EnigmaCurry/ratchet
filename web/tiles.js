@@ -207,7 +207,7 @@ function webviewLeafGrid(podId, names, cols) {
 // "Restore views": adds a Webview tile for every name of `viewNames` that has
 // none for `podId` (missingViewNames), as one group beside `anchorTileId` (on
 // `zone` "right" or "bottom"). `box` ({ width, height } px), the anchor's size
-// on screen, lays the group out: a chat anchor keeps at least
+// on screen (the grid's when nothing anchors it), lays the group out: a chat anchor keeps at least
 // MIN_CHAT_TILE_BESIDE_TOOLS_PX when the group can still have MIN_TOOL_TILE_PX
 // beside it (else each takes half), and the group is a grid fitted to its
 // share (restoreGridColumns). Without a box the group takes half the anchor's
@@ -230,8 +230,10 @@ export function restoreViewTiles(root, anchorTileId, podId, viewNames, zone = "r
   }
   let cols;
   if (bw && bh) {
-    const gw = side ? (bw - TILE_RESIZER_PX) * (1 - ratio) : bw;
-    const gh = side ? bh : (bh - TILE_RESIZER_PX) * (1 - ratio);
+    // The group's own box: all of it in an empty workspace, else its share
+    // beside (or below) the anchor, or the whole tree when there is none.
+    const gw = !root ? bw : side ? (bw - TILE_RESIZER_PX) * (1 - ratio) : bw;
+    const gh = !root ? bh : side ? bh : (bh - TILE_RESIZER_PX) * (1 - ratio);
     cols = restoreGridColumns(names.length, gw, gh);
   } else cols = side ? 1 : names.length;
   const group = webviewLeafGrid(podId, names, cols);

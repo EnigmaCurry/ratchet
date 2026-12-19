@@ -183,7 +183,9 @@ const sb = {
   },
   WebSocket: FakeWS,
   ResizeObserver: FakeRO,
-  window: { location: { protocol: "https:", host: "app.test" }, devicePixelRatio: 1, addEventListener() {} },
+  window: { location: { protocol: "https:", host: "app.test" }, devicePixelRatio: 1, addEventListener() {}, innerWidth: 1440, innerHeight: 900 },
+  sidebarCollapsed: () => false,
+  tileGridHeightPx: () => 848,
   document: {
     activeElement: null,
     addEventListener() {},
