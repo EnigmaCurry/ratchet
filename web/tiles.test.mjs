@@ -876,7 +876,7 @@ test("a tool short only because of its stacked split's ratio is drawn at its flo
   }
 });
 
-test("Restore into an empty workspace fills the grid's box with a grid", () => {
+test("Restore into an empty workspace fills the grid's box with a grid; the column choice counts the resizers", () => {
   const vw = 1280, vh = 720;
   const shell = T.workspaceShellPx(vw, true), gh = T.workspaceGridHeightPx(vh);
   const res = T.restoreViewTiles(null, "", "p1", ["a", "b", "c", "d"], "right", { width: shell, height: gh });
@@ -895,4 +895,8 @@ test("Restore into an empty workspace fills the grid's box with a grid", () => {
   assert.equal(T.collectTileLeaves(row.root).length, 3);
   assert.equal(T.collectTileLeaves(row.root.a).length + T.collectTileLeaves(row.root.b).length, 3);
   assert.ok(row.root.a.dir !== "vertical" && row.root.b.dir !== "vertical", "no stacked row");
+  // Two views in 300 x 225: side by side gives each 147 x 225, stacked 300 x
+  // 109.5 (the 6 px resizer decides: without it the two would tie).
+  assert.equal(T.restoreGridColumns(2, 300, 225), 2);
+  assert.equal(T.restoreGridColumns(3, 300, 338), 2);
 });

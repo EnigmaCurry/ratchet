@@ -137,6 +137,7 @@ function mkHost(viewId) {
   };
 }
 const mounted = new Map();
+const anchorEls = new Map();
 const dots = [];
 const otherRoots = [];
 const panels = [];
@@ -202,7 +203,7 @@ const sb = {
   showNarrowTile(id) { calls.narrowShown.push(id); },
   openUnlockPodModal() { calls.unlock++; },
   isDemoMode: () => false,
-  getTileElById: (id) => (mounted.has(id) ? mounted.get(id).el : null),
+  getTileElById: (id) => (mounted.has(id) ? mounted.get(id).el : anchorEls.get(id) || null),
   updateToolTileHeadEl() {},
   persistTileLayout() { calls.persisted++; },
   noteTileLayoutChange() {},
@@ -540,6 +541,30 @@ const sessions = () => apiCalls.filter((u) => u.endsWith("/preview/sessions POST
   assert.equal(tabs.length, 1);
   assert.equal(tabs[0].opener, null, "the tab has no opener");
   assert.ok(tabs[0].url.startsWith("https://x.preview.test/enter?") && tabs[0].url.endsWith("&8000/"), "it opens the view's own page: " + tabs[0].url);
+
+  // ---- Restore lays the group out from the anchor tile's size on screen:
+  // beside a wide, short chat (1600 x 400) three views make a grid of two
+  // columns; below a tall one (500 x 900) the group goes under it.
+  const restoreAt = (w, h) => {
+    sb.state.tileRoot = { type: "leaf", id: "c1", botId: "bot1", podId: "p1" };
+    sb.state.focusedTileId = "c1";
+    sb.state.focusedToolTileId = "";
+    mounted.clear();
+    anchorEls.set("c1", { getBoundingClientRect: () => ({ width: w, height: h }) });
+    run("restorePodViews")("p1");
+    return sb.state.tileRoot;
+  };
+  const wideAnchor = restoreAt(1600, 400);
+  assert.equal(wideAnchor.dir, "horizontal", "beside the wide anchor");
+  assert.equal(wideAnchor.b.dir, "vertical", "rows");
+  assert.equal(wideAnchor.b.a.dir, "horizontal", "the first of two columns: " + JSON.stringify(wideAnchor.b));
+  const tallAnchor = restoreAt(500, 900);
+  assert.equal(tallAnchor.dir, "vertical", "below the tall anchor");
+  // No anchor on screen: the grid's own box (1152 x 848, the sidebar open).
+  anchorEls.clear();
+  sb.state.tileRoot = { type: "leaf", id: "c1", botId: "bot1", podId: "p1" };
+  run("restorePodViews")("p1");
+  assert.equal(sb.state.tileRoot.dir, "horizontal");
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
