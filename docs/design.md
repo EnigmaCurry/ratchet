@@ -214,7 +214,7 @@ Pods holding high-value credentials (such as `infra` SSH keys or cloud API token
   - **Behavior While Locked (`🔒`) & Deletion Guard:** Interactive `SendUserMessage` / `SubmitInterviewReply` requests return HTTP `423 Locked` (automatically opening the WebAuthn touch prompt in the UI and delivering the message once unlocked), while inbound webhooks and scheduled timers remain safely queued in `pending` mailbox status until the next unlock. Deleting an encrypted Pod (`DELETE /api/pods/{podID}`) always requires fresh hardware-key touch re-authentication (or Offline Recovery Key) even while the Pod is unlocked in RAM. While locked, an encrypted Pod omits its bot roster entirely: `GET /api/pods`, `GET /api/pods/{podID}`, and `GET /api/pods/{podID}/bots` all return `bots: []` (and the sidebar shows no bot rows or "+" new-bot button) until the Pod is unlocked; `POST /api/pods/{podID}/bots`, `GET /api/bots/{botID}`, and `PUT /api/bots/{botID}` return `423 Locked`.
 
 ### 4.5 Pod Preview (Owner-Only HTTP Proxy Into a Pod Port)
-Pods publish no ports. With `RATCHET_PREVIEW_DOMAIN` set, a Pod's owner can open an HTTP server listening on the Pod's loopback address, in the **🌐 Preview** workspace view or in a tab. The page a Pod serves is treated as hostile: it may be written by a bot, or by whatever the bot fetched.
+Pods publish no ports. With `RATCHET_PREVIEW_DOMAIN` set, a Pod's owner can open an HTTP server listening on the Pod's loopback address, in a **🌐 Preview** tile or in a tab. The page a Pod serves is treated as hostile: it may be written by a bot, or by whatever the bot fetched.
 
 - **One origin per Pod port (`internal/server/preview.go`):** a preview is served at `https://<port>-<preview_key>.<preview domain>`. `pods.preview_key` is 16 random base32 characters, created on first use, kept off the Pod's JSON and out of archives. It names the Pod in DNS without exposing its ID and is not a credential. `Server.ServeHTTP` routes by `Host` before the main mux: the preview domain and everything under it only ever reaches the preview handler, and the main hostname never proxies. Because every Pod port is a different origin, and none is Ratchet's, a previewed page cannot read the Ratchet session cookie, call the API as the user, or reach another Pod's preview. Config validation refuses a preview domain that equals or contains Ratchet's own hostname.
 - **Tunnel (`internal/sandbox/preview.go`):** `DialPodPort` runs a small relay through the container runtime's exec API (`socat`, or `python3` when it is missing) that connects to `127.0.0.1:<port>`, then `[::1]`, and reports success, refusal or a missing relay in one status byte before any payload. Nothing is published on the Docker network and a sleeping Pod is not woken. Opening a tunnel costs roughly 70–100 ms; requests on an open one about 1 ms.
@@ -232,9 +232,9 @@ Pods publish no ports. With `RATCHET_PREVIEW_DOMAIN` set, a Pod's owner can open
 ### 4.6 Pod Terminal (tmux, One View per Terminal Tile)
 Each Pod has one interactive `tmux` server for the web terminal, on its own socket (`/tmp/ratchet-webterm.sock`), run as the unprivileged `ratchet` user (`internal/sandbox/manager.go`, `internal/sandbox/terminal_views.go`, `internal/server/terminal.go`).
 
-- **`main` is the anchor:** the server holds one session, `main`, which owns the windows and is what "running" means. `GET /api/pods/{podID}/terminal/status` (and `mode=attach`) test `has-session` on `main`; `tmux_active` in `pod_vm_status`, behind the sidebar's per-Pod green `>_`, is any `tmux` process in the Pod, which views never add on their own (they hold no processes and live in the same server as `main`). While tmux runs, the container is kept awake. Only an explicit **Start** (`mode=start`) creates it; `mode=attach` never does (exit 44, `inactive`), so after a lock, auto-lock, container or Ratchet restart (which remove the container and every window with it) nothing starts tmux by itself.
-- **One view session per terminal tile:** the terminal WebSocket (`GET /api/pods/{podID}/terminal/ws?mode=start|attach&view=<tileId>`, editor role) attaches each tile to its own session `v-<tileId>`, created with `new-session -t main` in `main`'s session group. A fresh `main` is created through a short-lived `g-<time>-<pid>` anchor, so the group gets a unique name (tmux names a group after the session it is made from, and would reuse a left-over group of the same name). Grouped sessions share the windows but each keeps its own current window, so two tiles can show two windows and a reload returns to the window the tile was on. The view persists across disconnects (no `destroy-unattached`). The right sidebar's terminal uses the stable tile id `sidebar`; each terminal tile in the chat grid (section 9) uses its own leaf id as its view id (cleaned to the allowed characters; never `sidebar`), so a second terminal tile on a Pod gets a new window, whether or not the first is attached.
-  - **Which window a new view shows:** with no other client attached it selects `main`'s current window explicitly (a new grouped session would otherwise start on the lowest window: checked against tmux 3.5a); when another view is attached, or (for a grid tile's view) another grid tile's view exists in `main`'s group even with no client, it opens a new window, current only in the new view. The sidebar's view `sidebar` is not counted as a grid tile's view and itself follows only the attached rule, as before.
+- **`main` is the anchor:** the server holds one session, `main`, which owns the windows and is what "running" means. `GET /api/pods/{podID}/terminal/status` (and `mode=attach`) test `has-session` on `main`; `tmux_active` in `pod_vm_status`, behind the per-Pod green `>_` on the Pods sidebar, is any `tmux` process in the Pod, which views never add on their own (they hold no processes and live in the same server as `main`). While tmux runs, the container is kept awake. Only an explicit **Start** (`mode=start`) creates it; `mode=attach` never does (exit 44, `inactive`), so after a lock, auto-lock, container or Ratchet restart (which remove the container and every window with it) nothing starts tmux by itself.
+- **One view session per terminal tile:** the terminal WebSocket (`GET /api/pods/{podID}/terminal/ws?mode=start|attach&view=<tileId>`, editor role) attaches each tile to its own session `v-<tileId>`, created with `new-session -t main` in `main`'s session group. A fresh `main` is created through a short-lived `g-<time>-<pid>` anchor, so the group gets a unique name (tmux names a group after the session it is made from, and would reuse a left-over group of the same name). Grouped sessions share the windows but each keeps its own current window, so two tiles can show two windows and a reload returns to the window the tile was on. The view persists across disconnects (no `destroy-unattached`). Each terminal tile in the grid (section 9) uses its own leaf id as its view id (cleaned to the allowed characters), so a second terminal tile on a Pod gets a new window, whether or not the first is attached. The terminal moved in from the old right sidebar keeps the tile id `sidebar`, so it stays on the sidebar's view `v-sidebar` and its window.
+  - **Which window a new view shows:** with no other client attached it selects `main`'s current window explicitly (a new grouped session would otherwise start on the lowest window: checked against tmux 3.5a); when another view is attached, or (for a grid tile's view) another grid tile's view exists in `main`'s group even with no client, it opens a new window, current only in the new view. The view `sidebar` (the old right sidebar's terminal, now a tile) is still special-cased by the server: it is not counted as another tile's view and itself follows only the attached rule, so a new tile opened beside it while it is not attached may come up on `main`'s current window rather than a new one.
   - **Sizes:** `aggressive-resize on` and `window-size latest`: a window is sized only by the clients of views showing it, so tiles on different windows each get their exact size; on the same window the most recently active client sets it.
   - **Ids:** a view id must match `[A-Za-z0-9_-]{1,40}` or the request is refused with `400` before any exec. The id travels to the container only in an environment variable (`RATCHET_TERM_VIEW`), which the script checks again; it is never written into the script text, and targets always use tmux's exact-match form (`-t "=v-<id>"`).
   - **Creation is idempotent:** when two clients create the same view at once, the one that loses the race attaches to the winner's view (only the winner opens a window).
@@ -842,22 +842,50 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
 ### Web Interface Layout
 - **Header and chat tile title bars:** the page header describes no bot. On
   desktop it holds the sidebar toggle (the Avatar TV, which follows the focused
-  chat), the Files / Terminal / Preview pill while the right pane is hidden, the
-  errors and schedules badges, and the user menu. Every chat tile has its own
+  chat), **＋ Tile** (a menu adding a Terminal, Files or Preview tile for the
+  focused chat's Pod; Preview only while the server has it on), the errors and
+  schedules badges, and the user menu. Every chat tile has its own
   title bar, **always shown, even for a single tile**: status dot, bot name and
   Pod (or `parent › task`), the state pill, a `■` Stop button (screen-reader
   label "Stop <bot>") while that bot works, its ⋯ bot or task menu, and `×` when
   another chat tile remains. Stop and ⋯ carry their own tile's bot id, so they never
   act on whichever tile has focus. On narrow windows and phones only one tile
-  shows: its title bar is hidden and the header carries that focused tile's
-  name, state, `■ Stop` and ⋯ next to the Chat / Files / Terminal / Preview
-  switcher. When the header is too crowded (measured, not by breakpoint) the Pod
+  shows (see below): a chat's title bar is hidden and the header carries the
+  focused chat's name, state, `■ Stop` and ⋯ next to the **tile switcher**.
+  When the header is too crowded (measured, not by breakpoint) the Pod
   or parent name gives way first and the chat name shrinks to a readable floor
   (about 12 characters), then text labels drop to icons and counts (the state
   dot keeps its name as a tooltip and label), then the errors and schedules
   badges fold into a dot on the user button, whose menu has Logs and Active
   Schedules, and only then may the chat name shrink further, so every control
   stays on screen.
+- **One grid, no right sidebar:** the page is the Pods sidebar on the left and
+  the tile grid. Terminal, Files and Preview are tiles in the grid; there is no
+  right-hand workspace pane, resizer or Files / Terminal / Preview pill.
+  - **Adding tool tiles:** **＋ Tile** in the header (for the focused chat's
+    Pod), the menu of a Pod row (right-click or long-press the row: a Terminal,
+    Files or Preview tile for that Pod, New bot, Pod settings; Unlock instead of
+    the tiles while the Pod is locked) and the tile switcher's "＋ … tile"
+    entries on a narrow window. A new tool tile is pinned to its Pod and goes
+    beside the focused tile. A Pod row's green `>_` focuses (or, on a narrow
+    window, shows) the Pod's terminal tile, picking the focused one, then one
+    pinned to the Pod, then one following it; with none it adds one.
+    **Shift+click** on `>_` always adds a new terminal tile. None of these
+    starts tmux or wakes the container: the tile's own **Start** does.
+  - **The old sidebar's layout moves in once:** a browser that had the right
+    sidebar open keeps its tools. On the first Pod refresh that finds a chat
+    with a Pod, the stored sidebar layout (`localStorage["ratchet.wsTileLayout"]`)
+    becomes a split beside the chat grid (`migrateSidebarLayout` in
+    `web/tiles.js`, a pure function with fixtures): the sidebar's own
+    arrangement and ratios are kept, the grid gets the width the sidebar had
+    (`ratchet.workspaceSplitPx` against the window, else the sidebar's default
+    share), and every tool becomes a tile **following** the focused chat's Pod,
+    as the sidebar did. Preview is left out while the server has it off, or
+    when the grid already has a Preview tile for the Pod. The migrated terminal
+    keeps the tile id `sidebar`, so it attaches to the same tmux view (`v-sidebar`)
+    and window as before and no view is left behind. A hidden sidebar, an empty
+    or corrupt layout, or none at all adds nothing. It runs once per browser
+    (`ratchet.sidebarMigrated`); the old keys are left as they were, unread.
 - **Chat grid and tool tiles:** `#main` is a binary split tree of tiles
   (`web/tiles.js`, tested with `node --test`; saved per browser in
   `localStorage["ratchet.tileLayout"]`). A leaf has a kind: a **chat** (one tile
@@ -865,60 +893,57 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   **tool**: `terminal`, `files` or `preview`.
   Tool tiles are pinned to a Pod; the 📌 / ⇄ switch in their title bar makes one
   **follow** the focused chat's Pod instead. Terminal and Files tiles may repeat
-  for a Pod, Preview at most once per Pod. **Shift+click** on a Pod's `>_` adds
-  a terminal tile beside the focused tile (a plain click still opens the right
-  sidebar's terminal); **Shift+click** on the 📁 Files pill adds a Files tile
-  of the selected Pod the same way (a plain click still toggles the right
-  sidebar's Files), and **Shift+click** on the 🌐 Preview pill opens the
-  selected Pod's Preview tile, or focuses it when the Pod has one. A tool
+  for a Pod, Preview at most once per Pod. A tool
   tile's title bar shows its kind (`>_ Terminal` with a connection dot,
   `📁 Files` or `🌐 Preview`), the Pod, the follow switch and `×`; it drags,
   drops and resizes like a chat tile, and a drop never replaces it (an open
   tile swaps places with it; a new chat cannot be dropped on its center).
   **Files tiles:** the Files state is split in two. A **Pod cache** (directory
   listings, open folders, request sequence numbers, lock and root errors, the
-  `workspace_changed` auto-refresh queue) is shared by every Files view of a
+  `workspace_changed` auto-refresh queue) is shared by every Files tile of a
   Pod; a **view** (open file or folder, markdown view, line target, selection,
-  scroll, upload status) belongs to one Files view and Pod. The right sidebar's
-  Files is the view `sidebar`; each Files tile is a view keyed by its tile id,
-  keeping one view per Pod it has shown (a following tile finds its file again
-  when it comes back to a Pod). So two tiles on one Pod show different files
-  from one listing: a folder is fetched once, and a refresh or auto-refresh
-  redraws every view of the Pod. Everything the sidebar's Files does works in
+  scroll, upload status) belongs to one tile and Pod: each Files tile is a view
+  keyed by its tile id, keeping one view per Pod it has shown (a following tile
+  finds its file again when it comes back to a Pod). So two tiles on one Pod
+  show different files from one listing: a folder is fetched once, and a
+  refresh or auto-refresh redraws every tile of the Pod. Everything works in
   a tile on that tile's own view and Pod: multi-select, the context menu,
-  rename, delete, drag-move (also between two views of one Pod; a drag from
+  rename, delete, drag-move (also between two tiles of one Pod; a drag from
   one Pod's Files to another Pod's is refused), uploads
   dropped from the desktop, markdown links (they open in the same tile),
-  images, video and the gallery. Tree mode (Auto / Docked / Toggle), tree
-  collapse and tree width are one preference for all views; Auto picks docked
+  images, video and the gallery. Keyboard shortcuts in a tree act only in a
+  Files tile that is shown. Tree mode (Auto / Docked / Toggle), tree
+  collapse and tree width are one preference for all tiles; Auto picks docked
   or toggle from each tile's own width. A workspace path dropped on a tool
-  tile is never turned into a prompt reference. `show_file` still opens in
-  the right sidebar's Files (or waits there for its Pod), as before.
-  **Preview tiles:** each Preview view (the right sidebar's, view `sidebar`,
-  and each Preview tile, keyed by its tile id) has its own controller: Pod,
+  tile is never turned into a prompt reference.
+  **Preview tiles:** each Preview tile (keyed by its tile id) has its own
+  controller: Pod,
   mode (iframe or Live Chrome), port and path, device viewport and display
-  zoom (seeded from the one saved default, which every view writes), status,
+  zoom (seeded from the one saved default, which every tile writes), status,
   keepalive timer, Live Chrome WebSocket, canvas, stage observer and
-  bookmarks list. A Pod's preview is live in **one view at a time**: the
+  bookmarks list. A Pod's preview is live in **one tile at a time**: the
   server gives a Pod one headless Chrome viewport, so two Live Chrome views
   would fight over its size, and the same rule holds in iframe mode (two
   frames of one page would be two sessions of it, with nothing gained). The
-  view showing a Pod is the one the owner last picked (by opening the Pod's
-  tile, or with **Show here**) while it can still show the Pod, else the
-  first Preview tile in the page showing it, else the sidebar's. The
-  sidebar's **Show here** ends when the sidebar moves to another Pod, so
-  coming back to the Pod leaves its page in its tile. So opening a
-  Preview tile takes the Pod's preview out of the sidebar, and closing the
-  tile gives it back; every other view of the Pod shows "Shown in …" with
-  **Show here** (and **Go to it** for a tile). The view that hands a Pod over
+  tile showing a Pod is the one the owner last picked (by opening the Pod's
+  Preview, or with **Show here**) while it can still show the Pod, else the
+  tile already holding the Pod's page (so a tile following the focus onto the
+  Pod does not take it from where it is), else the first Preview tile in the
+  page showing it. A tile's **Show here** claim ends when the tile moves to
+  another Pod (a following tile), so coming back leaves the page where it went
+  meanwhile. Every other tile of the Pod shows "Shown in another Preview tile"
+  with **Show here** and **Go to it**. Opening Preview for a Pod that has a
+  Preview tile focuses (or, on a narrow window, shows) the tile showing it, else
+  the one pinned to it, else one following it, rather than adding one. The
+  tile that hands a Pod over
   stops its keepalive and closes its socket, and leaves its mode and device
-  viewport to the next view: in Live Chrome the next view joins the Pod's
+  viewport to the next tile: in Live Chrome the next tile joins the Pod's
   running page (no new navigation, its own size sent with the connection).
   The server keeps a Pod's Chrome for only 60 s after its last viewer, so a
   hand-over older than 50 s navigates to the saved port and path instead,
   and a join that finds no page (the server answers `stopped` with no port)
   navigates there too; either way the page loads again from that port and
-  path, not from where it had been browsed to. In iframe mode the next view's frame opens a new preview session, so the
+  path, not from where it had been browsed to. In iframe mode the next tile's frame opens a new preview session, so the
   page loads again. A tile pinned to one Pod talks only to that Pod's
   endpoints whichever Pod is selected; its toolbar buttons act on the tile's
   own controller (found from the host's `data-preview-view`), and the toolbar
@@ -928,34 +953,63 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   its new place with `moveBefore()`, so its frame does not reload and its
   socket stays open (a browser without `moveBefore()` reloads the frame,
   as before). While anything is dragged, Preview frames and canvases let
-  the drag through, so a tile can be dropped on a Preview tile. `show_preview`
-  from a bot, and a `show_preview` step clicked in a chat, keep their rules
-  (the selected Pod, a bot on show), but go to the Pod's Preview tile when
-  one in the page shows it, rather than opening the sidebar. Closing a
+  the drag through, so a tile can be dropped on a Preview tile. A
+  `show_preview` step clicked in a chat goes to the Pod's Preview tile, or a
+  new one beside that chat, and brings it into view. Closing a
   terminal tile deletes only
   its own tmux view (section 4.6); while its Pod is locked no delete is sent and
   the view is left to the orphan sweep (7 days). **Stop** stays Pod-wide. Focus: the focused
-  chat drives the selected bot, the Avatar TV and the sidebar tools; clicking a
+  chat drives the selected bot, the Avatar TV and what following tiles show;
+  clicking a
   tool tile gives it keyboard focus and its highlight without changing the
   selected bot (picking a bot or clicking a chat takes the focus back). The last chat tile cannot be closed, and a layout left with
-  tool tiles only gets a chat back when a bot is selected. **Locked Pod:** its
+  tool tiles only gets a chat back when a bot is selected (the selected bot
+  always resolves to a chat tile). **Locked Pod:** its
   tool tiles stay and show the lock screen (the terminal drops its connection,
   a Files tile closes its file and the Pod's listings are dropped, a Preview
   tile blanks its frame, clears its canvas, closes its socket, stops its
-  keepalive and forgets its bookmarks), as the
-  sidebar's tools and chat tiles do; after unlock the terminal shows Start or
+  keepalive and forgets its bookmarks), as its chat tiles do; after unlock the
+  terminal shows Start or
   re-attaches, never starting tmux by itself, Files tiles list the Pod
   again, and a Preview tile loads its port again. **Deleted Pod:** its tool
   tiles are removed (a following tile moves to the Pod of the chat that has
   the focus afterwards, and goes too when no chat or Pod is left), and its Files cache and views are dropped.
   A Files view whose folder was deleted (also while its tile was hidden)
   goes back to the root's gallery.
-  **Narrow windows and phones** show one tile, the focused chat: tool tiles stay
-  in the layout but are not shown until the window is wide again, and
-  Shift+click there opens the sidebar's terminal, Files or Preview instead. A
-  Preview tile that is not shown stops (a hidden Live Chrome stream would
-  still cost the server a screencast): its Pod's preview goes to the
-  sidebar's Preview meanwhile, and comes back to the tile when it is shown.
+- **Where a bot's `show_file` / `show_preview` lands** (the owner's rule): the
+  event's own Pod, never the selected one. If the Pod has a tile of that kind,
+  it is used (Files: the focused Files tile of the Pod, else one pinned to it,
+  else one following it, in tree order; Preview: the Pod's Preview tile as
+  above). Else, if the bot's chat tile is on screen, a tile pinned to the Pod
+  is added beside that chat tile and loaded. Else nothing moves: a pulsing dot
+  appears on the bot's chat title bar, on the narrow header and on its sidebar
+  row ("<bot> showed a file / folder / page: open it"); clicking it brings the
+  tile into view (adding it beside the bot's chat when there is none) and
+  loads what was shown. A bot never takes the keyboard focus and never
+  switches what a narrow window shows: a tile added or loaded out of sight
+  gets the dot too (a hidden Preview tile is loaded only when the dot shows
+  it). A newer show replaces the bot's dot; a locked Pod's show does nothing.
+  The port a `show_preview` names is remembered for the Pod either way.
+- **Narrow windows and phones** (the grid collapses when the window is at most
+  720 px wide or the grid area is under 640 px) show **one tile**: the focused
+  chat, or the tool tile picked in the header's **tile switcher**. The
+  switcher lists every tile of the layout, chats and tools (`>_ Terminal ·
+  Pod`, numbered when a Pod has two of a kind, a live dot on a running
+  terminal), then "＋ Terminal / Files / Preview tile" entries for the focused
+  chat's Pod; it is there whenever the layout has a tile, so tool tiles stay
+  reachable even with no chat. A shown tool tile keeps its own title bar (kind,
+  Pod, follow switch, `×`) under the header, which keeps the focused chat's
+  name, state, Stop and ⋯, and it runs as on a wide window (a terminal
+  connects, a Preview tile loads). **Back** from a tool tile returns to the
+  chat (in a Files tile it first steps back out of folders it opened), and from
+  the chat leaves as before (drawer, menus and modals keep their own Back
+  layers). Picking a bot, a `#/bot/<id>` deep link, a notification tap, closing
+  the shown tile and crossing the breakpoint all go back to the chat. Tool
+  tiles not shown stay in the layout; a Preview tile that is not shown stops (a
+  hidden Live Chrome stream would still cost the server a screencast) and
+  picks up again when it is shown. Presence (`visible_bot_ids`) lists the
+  chats on screen, so it is empty while a tool tile is shown; `bot_id` stays the
+  selected bot, as before, so its notifications stay quiet.
 - **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal with one **Security Keys** list: in `fido` mode every key both signs in and unlocks the Vault. Every key added there needs WebAuthn PRF and becomes both a login passkey and a Vault key (enrollment requires `userVerification: "required"` in `fido` mode). Adding a key requires step-up verification: with a Vault, an existing Vault key or the offline recovery key (the grant must carry the unwrapped Vault key); with no Vault yet but existing login-only passkeys, a UV assertion with one of them (`POST /api/security/webauthn/authenticate/begin` with `{"purpose":"step_up"}`, no PRF), after which the new PRF key initializes the Vault. The last key cannot be removed. A key that is still login-only (a non-PRF passkey, enrolled before the Vault existed, or re-enrolled with a CLI token after losing every key) shows an **Enable Vault** button that adds its Vault slot with one touch if it supports PRF. The modal also has **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions) and offline 256-bit recovery key rotation. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
 - **Left Sidebar — Grouped by Pod:**
   ```text
