@@ -43,9 +43,9 @@ func TestTerminalTileControllersVM(t *testing.T) {
 		}
 		return appJS[s : s+e]
 	}
-	registry := slice("const SIDEBAR_TERMINAL_TILE_ID =", "function fmtCountdown(iso)")
+	registry := slice("function getTerminalTileCtrl(tileId)", "function fmtCountdown(iso)")
 	connect := slice("function connectPodTerminal(", "// Detach one tile from its Pod's tmux")
-	check := slice("async function checkTerminalStatus(", "function syncTerminalPane(pod)")
+	check := slice("async function checkTerminalStatus(", "function sendTerminalResize(")
 
 	// Only the user's Start click ever starts tmux: exactly one call site asks
 	// for mode "start", and it is the term-start action.
@@ -70,12 +70,17 @@ function makeHost() {
     querySelector(sel) { return sel === '[data-term-slot="stage"]' ? stage : null; },
   };
 }
+// The terminal migrated from the old right sidebar keeps the tile id "sidebar".
 const sidebarHost = makeHost();
 const gridHost = makeHost();
+const hosts = { sidebar: sidebarHost, "leaf-1-abcde": gridHost };
 const sandbox = {
-  // A grid terminal tile's host, found by its tmux view id.
+  // A terminal tile's host, found in #main by its tmux view id.
   document: {
-    querySelector: (sel) => (sel === '#main .term-tile-host[data-term-tile="leaf-1-abcde"]' ? gridHost : null),
+    querySelector: (sel) => {
+      const m = sel.match(/^#main \.term-tile-host\[data-term-tile="([^"]*)"\]$/);
+      return m ? hosts[m[1]] || null : null;
+    },
   },
   refreshTerminalTileHead: () => {},
   state: { terminalsByTile: new Map(), terminalDetachedTilePods: new Set() },
@@ -97,8 +102,6 @@ const sandbox = {
     },
   },
   TextEncoder,
-  $: (sel) => (sel === "#workspace-pane" ? { querySelector: (s) => (s === "#ws-terminal-host" ? sidebarHost : null) } : null),
-  ensureWorkspacePaneDOM: () => {},
   terminalSessionHTML: () => "<div class=term-session></div>",
   renderTerminalOff: () => {},
   observeTerminalResize: () => {},
@@ -114,7 +117,6 @@ const sandbox = {
   renderTerminalLocked: () => {},
   isPodLocked: () => false,
   renderSidebar: () => {},
-  isWorkspaceTerminalVisible: () => true,
   updateTerminalToolbar: () => {},
   renderTerminalHost: () => {},
   handleTerminalLockedMessage: () => {},
@@ -127,7 +129,6 @@ vm.createContext(sandbox);
 vm.runInContext(process.env.SEC_REG + process.env.SEC_CONNECT + process.env.SEC_CHECK, sandbox);
 const run = (code) => vm.runInContext(code, sandbox);
 
-assert.equal(run("SIDEBAR_TERMINAL_TILE_ID"), "sidebar");
 assert.equal(run("terminalTileHost('sidebar')"), sidebarHost);
 assert.equal(run("terminalTileHost('other')"), null);
 assert.equal(run("terminalTileHost('leaf-1-abcde')"), gridHost);
@@ -173,6 +174,8 @@ assert.equal(run("state.terminalDetachedTilePods.size"), 0);
 const pod = { id: "pod a/1", encrypted: false };
 sandbox.__pod = pod;
 run("connectPodTerminal(__pod, 'start')");
+assert.equal(sockets.length, 0, "no tile id: no terminal (there is no sidebar host to fall back on)");
+run("connectPodTerminal(__pod, 'start', 'sidebar')");
 assert.equal(sockets.length, 1);
 const u = new URL(sockets[0].url);
 assert.equal(u.protocol, "wss:");
@@ -186,7 +189,7 @@ const live = run("getTerminalTileCtrl('sidebar')");
 assert.equal(live.podId, "pod a/1");
 assert.equal(live.status, "connecting");
 
-// A grid tile connects its own view, beside the sidebar's.
+// Another tile connects its own view, beside the first.
 run("connectPodTerminal(__pod, 'attach', 'leaf-1-abcde')");
 assert.equal(sockets.length, 2);
 assert.equal(new URL(sockets[1].url).searchParams.get("view"), "leaf-1-abcde");
@@ -240,7 +243,7 @@ assert.equal(live.status, "detached");
   // A socket that closes, whose tile then moves to another Pod while the
   // status is re-checked, must not reconnect the old Pod (onclose guard).
   run("state.terminalsByTile.clear()");
-  run("connectPodTerminal(__podA, 'attach')");
+  run("connectPodTerminal(__podA, 'attach', 'sidebar')");
   const s2 = sockets[sockets.length - 1];
   s2.onclose();
   run("bindTerminalTile('sidebar', 'pod-b')").status = "checking";
@@ -252,7 +255,7 @@ assert.equal(live.status, "detached");
   assert.equal(run("getTerminalTileCtrl('sidebar').podId"), "pod-b");
   // Control: with the tile still bound, the same close re-attaches.
   run("state.terminalsByTile.clear()");
-  run("connectPodTerminal(__podA, 'attach')");
+  run("connectPodTerminal(__podA, 'attach', 'sidebar')");
   sockets[sockets.length - 1].onclose();
   await flush();
   n = sockets.length;

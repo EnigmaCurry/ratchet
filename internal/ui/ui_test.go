@@ -50,6 +50,24 @@ func TestHandlerServesAssets(t *testing.T) {
 	}
 }
 
+// The right sidebar is gone from the page: tools live in the tile grid.
+func TestIndexHasNoRightSidebar(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /: status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, gone := range []string{`id="workspace-pane"`, `id="workspace-resizer"`, `id="ws-tool-park"`, "ws-view-pill"} {
+		if strings.Contains(body, gone) {
+			t.Errorf("index.html still has %q", gone)
+		}
+	}
+	if !strings.Contains(body, `id="main"`) {
+		t.Error(`index.html lost id="main"`)
+	}
+}
+
 func TestHandlerSPAFallback(t *testing.T) {
 	h := Handler()
 	req := httptest.NewRequest(http.MethodGet, "/some/deep/client/route", nil)
@@ -105,10 +123,10 @@ func TestPodPreviewLockTeardownAndSplitMerge(t *testing.T) {
 	}
 
 	css := getAsset("/styles.css")
-	if !strings.Contains(css, ".ws-tool-park[hidden]") {
-		t.Error("styles.css missing .ws-tool-park[hidden] off-layout parking rule")
+	if strings.Contains(css, "ws-tool-park") || strings.Contains(css, "ws-tool-dragging") {
+		t.Error("styles.css still has the right sidebar's tool parking or tool drag rules")
 	}
-	if !strings.Contains(css, "body.ws-tool-dragging .pod-preview-frame") || !strings.Contains(css, "body.ws-resizing .pod-preview-frame") {
+	if !strings.Contains(css, "body.ui-dragging .pod-preview-frame") || !strings.Contains(css, "body.ws-resizing .pod-preview-frame") {
 		t.Error("styles.css missing preview iframe pointer-events protection during resizer and tile drags")
 	}
 	if strings.Contains(css, ".ws-orient-btn") {
@@ -127,24 +145,16 @@ func TestPodPreviewLockTeardownAndSplitMerge(t *testing.T) {
 	if strings.Contains(appJS, "toggle-workspace-split-orientation") {
 		t.Error("app.js still contains obsolete toggle-workspace-split-orientation control")
 	}
-	// Verify syncWorkspacePane dispatches to BOTH syncPodPreviewPane and
-	// syncTerminalPane BEFORE the !isWorkspaceFilesVisible() early return,
-	// without returning early after syncPodPreviewPane (so all 3 singleton tiles
-	// sync simultaneously when open together).
+	// syncWorkspacePane brings every Files and Preview tile up to date, with no
+	// early return (all tool tiles sync together).
 	syncIdx := strings.Index(appJS, "function syncWorkspacePane()")
 	if syncIdx < 0 {
 		t.Fatal("app.js missing syncWorkspacePane")
 	}
-	syncSlice := appJS[syncIdx : syncIdx+600]
-	previewSyncPos := strings.Index(syncSlice, "syncPodPreviewView(sidebarPodPreview(), pod)")
-	termSyncPos := strings.Index(syncSlice, "syncTerminalPane(pod)")
-	filesGuardPos := strings.Index(syncSlice, "if (!isWorkspaceFilesVisible()) return;")
-	if previewSyncPos < 0 || termSyncPos < 0 || filesGuardPos < 0 || previewSyncPos > termSyncPos || termSyncPos > filesGuardPos {
-		t.Fatalf("syncPodPreviewPane and syncTerminalPane must both run before !isWorkspaceFilesVisible() return in syncWorkspacePane:\n%s", syncSlice)
-	}
-	betweenPreviewAndTerm := syncSlice[previewSyncPos:termSyncPos]
-	if strings.Contains(betweenPreviewAndTerm, "return;") {
-		t.Fatalf("syncWorkspacePane must not return early after syncPodPreviewPane (breaks multi-tool tiling):\n%s", betweenPreviewAndTerm)
+	syncEnd := strings.Index(appJS[syncIdx:], "\n}\n")
+	syncSlice := appJS[syncIdx : syncIdx+syncEnd]
+	if !strings.Contains(syncSlice, "syncFilesTiles();") || !strings.Contains(syncSlice, "syncPreviewTiles();") || strings.Contains(syncSlice, "return") {
+		t.Fatalf("syncWorkspacePane must sync the Files and Preview tiles with no early return:\n%s", syncSlice)
 	}
 
 	nodeBin := findNodeBinary()
@@ -192,7 +202,8 @@ const form = {
 };
 const host = {
   hidden: false,
-  dataset: { podId: "pod-1" },
+  isConnected: true,
+  dataset: { podId: "pod-1", previewView: "T" },
   innerHTML: "",
   onsubmit: null,
   querySelector(sel) {
@@ -204,17 +215,10 @@ const host = {
     return null;
   },
 };
-const pane = {
-  querySelector(sel) {
-    if (sel === "#ws-pod-preview-host") return host;
-    return null;
-  },
-};
 
 const podObj = { id: "pod-1", encrypted: true, locked: false };
 const sandbox = {
   state: { pods: [podObj] },
-  $: (sel) => (sel === "#workspace-pane" ? pane : null),
   esc: (s) => String(s ?? ""),
   escAttr: (s) => String(s ?? ""),
   storageGet: () => null,
@@ -244,68 +248,71 @@ const sandbox = {
 
 vm.createContext(sandbox);
 vm.runInContext(process.env.SECTION_9C, sandbox);
+// A Preview tile's controller, mounted on its host.
+sandbox.__host = host;
+vm.runInContext('var __pv = getPodPreviewCtrl("T"); __pv.host = __host;', sandbox);
 
 (async () => {
   // 1. Prime live preview with open bookmarks and running keepalive.
-  vm.runInContext('sidebarPodPreview().podId = "pod-1";', sandbox);
-  await vm.runInContext('loadPodPreview(sidebarPodPreview(), "pod-1", 3000, "/app")', sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "live");
+  vm.runInContext('__pv.podId = "pod-1";', sandbox);
+  await vm.runInContext('loadPodPreview(__pv, "pod-1", 3000, "/app")', sandbox);
+  assert.equal(vm.runInContext("__pv.status", sandbox), "live");
   assert.ok(frame.src.includes("/__ratchet_preview/enter"), "iframe should hold live preview URL");
   assert.equal(timers.size, 1, "keepalive timer should be active");
 
-  vm.runInContext("togglePodPreviewBookmarks(sidebarPodPreview(), true)", sandbox);
+  vm.runInContext("togglePodPreviewBookmarks(__pv, true)", sandbox);
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(vm.runInContext("sidebarPodPreview().bookmarksOpen", sandbox), true);
-  assert.equal(vm.runInContext("sidebarPodPreview().bookmarks.length", sandbox), 1);
+  assert.equal(vm.runInContext("__pv.bookmarksOpen", sandbox), true);
+  assert.equal(vm.runInContext("__pv.bookmarks.length", sandbox), 1);
   assert.equal(bookmarksBox.hidden, false);
 
   // 2. Start an in-flight bookmark fetch, hide the preview host (as if viewing
   // Files/Terminal/Chat), and lock the Pod.
   pendingBookmarksResolve = "intercept";
-  const inflight = vm.runInContext("loadPodPreviewBookmarks(sidebarPodPreview())", sandbox);
+  const inflight = vm.runInContext("loadPodPreviewBookmarks(__pv)", sandbox);
   host.hidden = true;
   podObj.locked = true;
-  const seqBefore = vm.runInContext("sidebarPodPreview().seq", sandbox);
-  vm.runInContext('teardownPodPreviewForLock(sidebarPodPreview(), "pod-1")', sandbox);
+  const seqBefore = vm.runInContext("__pv.seq", sandbox);
+  vm.runInContext('teardownPodPreviewForLock(__pv, "pod-1")', sandbox);
 
-  assert.ok(vm.runInContext("sidebarPodPreview().seq", sandbox) > seqBefore, "seq must increment on lock");
+  assert.ok(vm.runInContext("__pv.seq", sandbox) > seqBefore, "seq must increment on lock");
   assert.equal(timers.size, 0, "keepalive timer must stop on lock even when hidden");
-  assert.equal(vm.runInContext("sidebarPodPreview().keepaliveTimer", sandbox), null);
-  assert.equal(vm.runInContext("sidebarPodPreview().bookmarks", sandbox), null, "cached plaintext bookmarks must be wiped");
-  assert.equal(vm.runInContext("sidebarPodPreview().bookmarksOpen", sandbox), false, "bookmark popover must close");
+  assert.equal(vm.runInContext("__pv.keepaliveTimer", sandbox), null);
+  assert.equal(vm.runInContext("__pv.bookmarks", sandbox), null, "cached plaintext bookmarks must be wiped");
+  assert.equal(vm.runInContext("__pv.bookmarksOpen", sandbox), false, "bookmark popover must close");
   assert.equal(bookmarksBox.hidden, true);
   assert.equal(bookmarksBox.innerHTML, "");
   assert.equal(frame.src, "about:blank", "iframe must unload decrypted page on lock");
-  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "locked");
+  assert.equal(vm.runInContext("__pv.status", sandbox), "locked");
   assert.equal(bodyEl.dataset.status, "locked");
 
   // Resolve the pre-lock in-flight bookmark fetch: stale seq must drop it.
   pendingBookmarksResolve({ bookmarks: [{ id: "b1", name: "Leaked", port: 3000, path: "/" }] });
   pendingBookmarksResolve = null;
   await inflight;
-  assert.equal(vm.runInContext("sidebarPodPreview().bookmarks", sandbox), null, "stale in-flight bookmark response must be ignored");
+  assert.equal(vm.runInContext("__pv.bookmarks", sandbox), null, "stale in-flight bookmark response must be ignored");
 
   // Clicking bookmarks while locked must stay closed.
-  vm.runInContext("togglePodPreviewBookmarks(sidebarPodPreview(), true)", sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().bookmarksOpen", sandbox), false);
+  vm.runInContext("togglePodPreviewBookmarks(__pv, true)", sandbox);
+  assert.equal(vm.runInContext("__pv.bookmarksOpen", sandbox), false);
 
   // 3. Unlocking and revealing Preview cleanly reloads where the owner left off.
   podObj.locked = false;
   host.hidden = false;
   const sessionsBefore = apiCalls.filter((c) => c.url.endsWith("/preview/sessions")).length;
-  vm.runInContext("syncPodPreviewPane(sidebarPodPreview(), state.pods[0])", sandbox);
+  vm.runInContext("syncPodPreviewPane(__pv, state.pods[0])", sandbox);
   await new Promise((r) => setTimeout(r, 10));
   const sessionsAfter = apiCalls.filter((c) => c.url.endsWith("/preview/sessions")).length;
   assert.equal(sessionsAfter, sessionsBefore + 1, "unlocking must mint a fresh preview session");
-  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "live");
+  assert.equal(vm.runInContext("__pv.status", sandbox), "live");
   assert.ok(frame.src.includes("/__ratchet_preview/enter"));
 
   // 4. Transitioning away from live closes open bookmarks.
-  vm.runInContext("togglePodPreviewBookmarks(sidebarPodPreview(), true)", sandbox);
+  vm.runInContext("togglePodPreviewBookmarks(__pv, true)", sandbox);
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(vm.runInContext("sidebarPodPreview().bookmarksOpen", sandbox), true);
-  vm.runInContext('setPodPreviewStatus(sidebarPodPreview(), "asleep")', sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().bookmarksOpen", sandbox), false);
+  assert.equal(vm.runInContext("__pv.bookmarksOpen", sandbox), true);
+  vm.runInContext('setPodPreviewStatus(__pv, "asleep")', sandbox);
+  assert.equal(vm.runInContext("__pv.bookmarksOpen", sandbox), false);
   assert.equal(bookmarksBox.hidden, true);
 })().catch((err) => {
   console.error(err);
@@ -319,7 +326,7 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
 	}
 }
 
-func TestWorkspaceSingletonTilingAndFilesLayout(t *testing.T) {
+func TestSidebarMigrationAndFilesLayout(t *testing.T) {
 	h := Handler()
 	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
 	rec := httptest.NewRecorder()
@@ -349,110 +356,127 @@ func TestWorkspaceSingletonTilingAndFilesLayout(t *testing.T) {
 		}
 	}
 
+	// The old right sidebar is gone: its tool tree, pill, resizer and park.
+	for _, gone := range []string{"wsTileRoot", "insertWsToolAdaptively", "applyWorkspaceSplit", "ws-pane-open", "ws-view-pill", "ws-tool-park", "workspace-resizer", "#workspace-pane", "sidebarPodPreview", "SIDEBAR_FILES_VIEW_ID"} {
+		if strings.Contains(appJS, gone) {
+			t.Errorf("app.js still has %q", gone)
+		}
+	}
+	// The migration runs from refreshPods, after the empty-grid setup and
+	// before the first render.
+	refreshIdx := strings.Index(appJS, "async function refreshPods(")
+	if refreshIdx < 0 {
+		t.Fatal("app.js missing refreshPods")
+	}
+	refreshEnd := strings.Index(appJS[refreshIdx:], "\n}\n")
+	refreshBody := appJS[refreshIdx : refreshIdx+refreshEnd]
+	migPos := strings.Index(refreshBody, "migrateSidebarToTilesOnce();")
+	renderPos := strings.Index(refreshBody, "renderMain();")
+	if migPos < 0 || renderPos < 0 || migPos > renderPos {
+		t.Errorf("refreshPods must run migrateSidebarToTilesOnce() before renderMain()")
+	}
+
 	nodeBin := findNodeBinary()
 	if nodeBin == "" {
 		t.Skip("node binary not available for Section 1c VM execution test")
 	}
 
-	startMarker := "// 1c. Right Sidebar Singleton Tiling"
+	startMarker := "// 1c. Tool tiles: Preview capability and the old right sidebar's migration"
 	endMarker := "function computeChatTilingCollapsed()"
 	sIdx := strings.Index(appJS, startMarker)
 	eIdx := strings.Index(appJS, endMarker)
 	if sIdx < 0 || eIdx < 0 || eIdx <= sIdx {
 		t.Fatalf("could not slice Section 1c from app.js (sIdx=%d, eIdx=%d)", sIdx, eIdx)
 	}
-	section1c := appJS[sIdx:eIdx]
+	section1c := tilesScriptForVM(t) + "\nconst WS_TILE_LAYOUT_KEY = \"ratchet.wsTileLayout\";\nconst SIDEBAR_MIGRATED_KEY = \"ratchet.sidebarMigrated\";\n" + appJS[sIdx:eIdx]
 
 	script := `
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 
 const store = new Map();
-const pane = { hidden: false, clientWidth: 480 };
+let persisted = 0;
+const chat = { type: "leaf", id: "c1", botId: "bot-a", podId: "pod-1" };
 const sandbox = {
-  WS_TILE_LAYOUT_KEY: "ratchet.wsTileLayout",
-  WS_TILE_RATIO_MIN: 0.15,
-  WS_TILE_RATIO_MAX: 0.85,
-  WS_TILE_WIDE_SPLIT_MIN_PX: 720,
-  wsTileNodeSeq: 0,
-  state: {
-    wsTileRoot: null,
-    wsLastFocusedTool: "files",
-    podPreviewEnabled: true,
-    workspaceSplitPx: null,
-  },
-  $: (sel) => (sel === "#workspace-pane" ? pane : null),
+  state: { tileRoot: chat, podPreviewEnabled: true, podPreviewCdpEnabled: false },
+  followPod: "pod-1",
+  shell: 1600,
   storageGet: (k) => (store.has(k) ? store.get(k) : null),
   storageSet: (k, v) => { store.set(k, String(v)); },
-  storageRemove: (k) => { store.delete(k); },
-  applyWorkspaceLayout: () => {},
-  syncWorkspacePane: () => {},
-  syncResponsiveChatTiling: () => {},
-  selectedBot: () => null,
-  updateThreadHead: () => {},
+  tileFollowPodId: () => sandbox.followPod,
+  workspaceShellWidth: () => sandbox.shell,
+  persistTileLayout: () => { persisted++; },
 };
-
 vm.createContext(sandbox);
 vm.runInContext(process.env.SECTION_1C, sandbox);
+const run = (src) => vm.runInContext(src, sandbox);
+const shape = (n) => !n ? "-" : n.type === "split" ? n.dir[0] + "(" + shape(n.a) + "," + shape(n.b) + ")" : n.kind ? n.kind + (n.follow ? "~" : "") + "@" + n.podId : "chat:" + n.botId;
+const layout = (root) => JSON.stringify({ root, lastFocusedTool: "files" });
 
-// 1. Singleton invariant & unknown tool rejection.
-const dirty = vm.runInContext('sanitizeWsTileTree({ type: "split", dir: "horizontal", ratio: 0.99, a: { type: "leaf", tool: "files" }, b: { type: "split", dir: "vertical", ratio: 0.02, a: { type: "leaf", tool: "files" }, b: { type: "leaf", tool: "bogus" } } })', sandbox);
-assert.equal(dirty.type, "leaf");
-assert.equal(dirty.tool, "files");
-
-// 2. Adaptive click auto-arrangement (narrow vs wide) & close collapsing parent split.
-pane.clientWidth = 480;
-vm.runInContext('openWsTool("files")', sandbox);
-assert.equal(sandbox.state.wsTileRoot.type, "leaf");
-vm.runInContext('openWsTool("terminal")', sandbox);
-assert.equal(sandbox.state.wsTileRoot.type, "split");
-assert.equal(sandbox.state.wsTileRoot.dir, "vertical");
-pane.clientWidth = 820;
-vm.runInContext('openWsTool("preview")', sandbox);
-assert.equal(vm.runInContext('collectWsTileLeaves(state.wsTileRoot).length', sandbox), 3);
-assert.equal(sandbox.state.wsTileRoot.b.dir, "horizontal");
-
-// 3. Center drop swaps two open singleton tools; center drop of unopened tool splits adaptively without closing target.
-const swapped = vm.runInContext('applyWsTileDrop(state.wsTileRoot, "files", "center", "preview")', sandbox);
-assert.equal(swapped.changed, true);
-assert.equal(swapped.action, "swap");
-assert.deepEqual([...vm.runInContext('collectWsTileLeaves(' + JSON.stringify(swapped.root) + ').map(l => l.tool)', sandbox)], ["preview", "terminal", "files"]);
-
-vm.runInContext('closeWsTool("preview")', sandbox);
-assert.equal(vm.runInContext('collectWsTileLeaves(state.wsTileRoot).length', sandbox), 2);
-const pillDrop = vm.runInContext('applyWsTileDrop(state.wsTileRoot, "files", "center", "preview")', sandbox);
-assert.equal(pillDrop.changed, true);
-assert.equal(pillDrop.action, "split");
-assert.equal(vm.runInContext('collectWsTileLeaves(' + JSON.stringify(pillDrop.root) + ').length', sandbox), 3);
-
-// 4. Preview gating when both podPreviewEnabled and podPreviewCdpEnabled are false collapses cleanly without corrupting single-preview saved tree, while CDP-only mode allows Preview without RATCHET_PREVIEW_DOMAIN.
-sandbox.state.wsTileRoot = { type: "leaf", id: "p1", tool: "preview" };
+// 1. Preview capability: either mode turns Preview on.
+assert.equal(run("isAnyPodPreviewEnabled()"), true);
 sandbox.state.podPreviewEnabled = false;
-sandbox.state.podPreviewCdpEnabled = false;
-assert.equal(vm.runInContext("isAnyPodPreviewEnabled()", sandbox), false);
-assert.equal(vm.runInContext("effectiveWsTileTree()", sandbox), null);
-assert.equal(vm.runInContext('openWsTool("preview").changed', sandbox), false);
-
+assert.equal(run("isAnyPodPreviewEnabled()"), false);
 sandbox.state.podPreviewCdpEnabled = true;
-assert.equal(vm.runInContext("isAnyPodPreviewEnabled()", sandbox), true);
-assert.equal(vm.runInContext("effectiveWsTileTree().tool", sandbox), "preview");
+assert.equal(run("isAnyPodPreviewEnabled()"), true, "Live Chrome alone allows Preview");
+sandbox.state.podPreviewCdpEnabled = false;
 
-// 5. Legacy localStorage migration ("split" + "vertical" -> horizontal a=files,b=terminal).
+// 2. Tools but no chat gives a Pod yet: wait, unmarked, the grid untouched.
+store.set("ratchet.wsTileLayout", layout({ type: "split", dir: "vertical", ratio: 0.5, a: { type: "leaf", id: "w1", tool: "terminal" }, b: { type: "leaf", id: "w2", tool: "preview" } }));
+store.set("ratchet.workspaceSplitPx", "400");
+sandbox.followPod = "";
+assert.equal(run("migrateSidebarToTilesOnce()"), false);
+assert.equal(store.get("ratchet.sidebarMigrated"), undefined, "a wait does not mark it done");
+assert.equal(sandbox.state.tileRoot, chat);
+assert.equal(persisted, 0);
+
+// 3. With a Pod: the tools move beside the chat, following it; Preview is
+// dropped while the server has it off; the width comes from the sidebar's.
+sandbox.followPod = "pod-1";
+assert.equal(run("migrateSidebarToTilesOnce()"), true);
+assert.equal(shape(sandbox.state.tileRoot), "h(chat:bot-a,terminal~@pod-1)");
+assert.equal(sandbox.state.tileRoot.ratio, 0.75, "1 - 400 / 1600");
+assert.equal(sandbox.state.tileRoot.b.id, "sidebar", "the terminal keeps the sidebar's tmux view");
+assert.equal(store.get("ratchet.sidebarMigrated"), "1");
+assert.equal(persisted, 1, "the new grid is saved");
+assert.ok(store.has("ratchet.wsTileLayout"), "the old layout is kept");
+
+// 4. Once only: a later run changes nothing.
+const after = sandbox.state.tileRoot;
+assert.equal(run("migrateSidebarToTilesOnce()"), false);
+assert.equal(sandbox.state.tileRoot, after);
+assert.equal(persisted, 1);
+
+// 5. A hidden (closed) sidebar, a corrupt layout, or none: marked, no tools.
+for (const raw of [layout(null), "{not json", null]) {
+  store.clear();
+  if (raw !== null) store.set("ratchet.wsTileLayout", raw);
+  sandbox.state.tileRoot = chat;
+  assert.equal(run("migrateSidebarToTilesOnce()"), false, String(raw));
+  assert.equal(sandbox.state.tileRoot, chat, "no tools for " + raw);
+  assert.equal(store.get("ratchet.sidebarMigrated"), "1", "marked for " + raw);
+}
+assert.equal(persisted, 1);
+
+// 6. A dragged width that is not a number falls back to the default share.
 store.clear();
-store.set("ratchet.workspaceView", "split");
-store.set("ratchet.workspaceSplitOrientation", "vertical");
-store.set("ratchet.workspaceSplitRatio", "0.35");
-vm.runInContext("hydrateWsTileLayout()", sandbox);
-assert.equal(sandbox.state.wsTileRoot.type, "split");
-assert.equal(sandbox.state.wsTileRoot.dir, "horizontal");
-assert.equal(sandbox.state.wsTileRoot.ratio, 0.35);
-assert.equal(sandbox.state.wsTileRoot.a.tool, "files");
-assert.equal(sandbox.state.wsTileRoot.b.tool, "terminal");
+store.set("ratchet.wsTileLayout", layout({ type: "leaf", id: "w1", tool: "files" }));
+store.set("ratchet.workspaceSplitPx", "wide");
+sandbox.state.tileRoot = chat;
+assert.equal(run("storedSidebarWidthPx()"), null);
+assert.equal(run("migrateSidebarToTilesOnce()"), true);
+assert.equal(shape(sandbox.state.tileRoot), "h(chat:bot-a,files~@pod-1)");
+assert.ok(Math.abs(sandbox.state.tileRoot.ratio - 0.66) < 1e-9, String(sandbox.state.tileRoot.ratio));
+console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)
 	cmd.Env = append(os.Environ(), "SECTION_1C="+section1c)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("Section 1c VM test failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "ok") {
+		t.Fatalf("unexpected output: %s", out)
 	}
 }
 
@@ -476,7 +500,7 @@ func TestHybridPodPreviewCdpViewportAndShowPreview(t *testing.T) {
 		".pod-preview-surface",
 		".pod-preview-canvas",
 		"body.ws-resizing .pod-preview-canvas",
-		"body.ws-tool-dragging .pod-preview-canvas",
+		"body.ui-dragging .pod-preview-canvas",
 	} {
 		if !strings.Contains(css, want) {
 			t.Errorf("styles.css missing hybrid preview rule %q", want)
@@ -527,7 +551,7 @@ func TestHybridPodPreviewCdpViewportAndShowPreview(t *testing.T) {
 		t.Skip("node binary not available for Hybrid Pod Preview VM test")
 	}
 
-	s1Start := strings.Index(appJS, "// 1c. Right Sidebar Singleton Tiling")
+	s1Start := strings.Index(appJS, "// 1c. Tool tiles: Preview capability and the old right sidebar's migration")
 	s1End := strings.Index(appJS, "function computeChatTilingCollapsed()")
 	s9Start := strings.Index(appJS, "// 9c. Pod Preview")
 	s9End := strings.Index(appJS, "function observeTerminalResize(ctrl)")
@@ -674,11 +698,6 @@ const host = {
     }
   },
 };
-const pane = {
-  hidden: false,
-  clientWidth: 820,
-  querySelector(sel) { return sel === "#ws-pod-preview-host" ? host : null; },
-};
 
 class MockWebSocket {
   constructor(url) {
@@ -711,22 +730,13 @@ const pod1 = { id: "pod-1", encrypted: true, locked: false };
 const pod2 = { id: "pod-2", encrypted: false, locked: false };
 
 const sandbox = {
-  WS_TILE_LAYOUT_KEY: "ratchet.wsTileLayout",
-  WS_TILE_RATIO_MIN: 0.15,
-  WS_TILE_RATIO_MAX: 0.85,
-  WS_TILE_WIDE_SPLIT_MIN_PX: 720,
-  wsTileNodeSeq: 0,
   WebSocket: MockWebSocket,
   state: {
     pods: [pod1, pod2],
     selectedBotId: "bot-1",
-    wsTileRoot: null,
-    wsLastFocusedTool: "files",
     podPreviewEnabled: false,
     podPreviewCdpEnabled: true,
-    workspaceSplitPx: null,
   },
-  $: (sel) => (sel === "#workspace-pane" ? pane : null),
   esc: (s) => String(s ?? ""),
   escAttr: (s) => String(s ?? ""),
   storageGet: (k) => (store.has(k) ? store.get(k) : null),
@@ -736,8 +746,6 @@ const sandbox = {
   selectedPod: () => pod1,
   selectedBot: () => ({ id: "bot-1", pod_id: "pod-1" }),
   splitShowFilePathTarget: (path, startLine, endLine, anchor) => ({ path, startLine, endLine, anchor }),
-  ensureWorkspaceToolOpen: (tool) => sandbox.openWsTool(tool, { skipRender: true }),
-  applyWorkspaceLayout: () => {},
   syncWorkspacePane: () => {},
   syncResponsiveChatTiling: () => {},
   updateThreadHead: () => {},
@@ -770,12 +778,15 @@ vm.runInContext(process.env.SECTION_1C, sandbox);
 vm.runInContext(process.env.SECTION_9C, sandbox);
 vm.runInContext(process.env.SECTION_TS, sandbox);
 vm.runInContext(process.env.SECTION_SR, sandbox);
+// The Preview tile under test: its controller, mounted on the host.
+sandbox.__host = host;
+vm.runInContext('var __pv = getPodPreviewCtrl("T"); __pv.host = __host;', sandbox);
 // show_preview goes to the Pod's Preview tile: the first opens one, whose
 // controller here is the one under test.
 vm.runInContext([
   "var previewTileOpens = [], previewTilePods = [], dots = [], podPreviewClaims = new Map();",
-  "function podPreviewOwnerView(podId) { return previewTilePods.includes(podId) ? 'tile-pv' : POD_PREVIEW_SIDEBAR_VIEW; }",
-  "function placeToolTileBeside(anchorId, kind, podId, opts) { previewTileOpens.push([anchorId, kind, podId, opts.show, opts.focus].join(':')); previewTilePods.push(podId); podPreviewCtrls.set('tile-pv', sidebarPodPreview()); return 'tile-pv'; }",
+  "function podPreviewOwnerView(podId) { return previewTilePods.includes(podId) ? 'tile-pv' : ''; }",
+  "function placeToolTileBeside(anchorId, kind, podId, opts) { previewTileOpens.push([anchorId, kind, podId, opts.show, opts.focus].join(':')); previewTilePods.push(podId); podPreviewCtrls.set('tile-pv', __pv); return 'tile-pv'; }",
   "function openPreviewTileForPod(podId) { return placeToolTileBeside('', 'preview', podId, {}); }",
   "function revealToolTile() {}",
   "function findTileLeafById(root, id) { return id === 'tile-pv' && previewTilePods.length ? { id } : null; }",
@@ -788,8 +799,8 @@ vm.runInContext([
 
 (async () => {
   // 1. Standalone CDP capability discovery (no preview domain configured).
-  vm.runInContext("ensurePodPreviewDOM(sidebarPodPreview(), podPreviewHost(sidebarPodPreview()), state.pods[0])", sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().mode", sandbox), "cdp", "CDP-only server defaults to cdp mode");
+  vm.runInContext("ensurePodPreviewDOM(__pv, podPreviewHost(__pv), state.pods[0])", sandbox);
+  assert.equal(vm.runInContext("__pv.mode", sandbox), "cdp", "CDP-only server defaults to cdp mode");
   assert.equal(tabBtn.hidden, true, "standalone tab button hidden without preview domain");
   assert.equal(shotBtn.hidden, false, "screenshot button visible when CDP enabled");
   assert.equal(shotBtn.disabled, false, "screenshot button enabled in CDP mode with valid port");
@@ -798,8 +809,8 @@ vm.runInContext([
 
   // 2. Hybrid capability discovery (both enabled -> default iframe + visible mode switcher).
   sandbox.state.podPreviewEnabled = true;
-  vm.runInContext("syncPodPreviewCapabilitiesUI(sidebarPodPreview())", sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().mode", sandbox), "iframe", "hybrid server defaults to iframe before explicit switch");
+  vm.runInContext("syncPodPreviewCapabilitiesUI(__pv)", sandbox);
+  assert.equal(vm.runInContext("__pv.mode", sandbox), "iframe", "hybrid server defaults to iframe before explicit switch");
   assert.equal(modeSeg.hidden, false, "mode switcher visible when both modes enabled");
   assert.equal(tabBtn.hidden, false);
   assert.equal(shotBtn.hidden, false, "screenshot button stays visible in Native iframe mode when CDP is allowed");
@@ -807,44 +818,44 @@ vm.runInContext([
   assert.equal(shotBtn.title, "Screenshots require Live Chrome mode", "Native iframe mode screenshot tooltip");
 
   // 3. Presets, custom W×H clamping, rotate, Fit auto-zoom, manual zoom, and screenshot gating in iframe mode.
-  vm.runInContext('setPodPreviewPreset(sidebarPodPreview(), "mobile")', sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().viewportMode", sandbox), "fixed");
-  assert.equal(vm.runInContext("sidebarPodPreview().width", sandbox), 390);
-  assert.equal(vm.runInContext("sidebarPodPreview().height", sandbox), 844);
-  assert.equal(vm.runInContext("sidebarPodPreview().zoom", sandbox), "fit");
+  vm.runInContext('setPodPreviewPreset(__pv, "mobile")', sandbox);
+  assert.equal(vm.runInContext("__pv.viewportMode", sandbox), "fixed");
+  assert.equal(vm.runInContext("__pv.width", sandbox), 390);
+  assert.equal(vm.runInContext("__pv.height", sandbox), 844);
+  assert.equal(vm.runInContext("__pv.zoom", sandbox), "fit");
   // stage 600x500 vs 390x844 -> min(600/390, 500/844, 1) = 500/844 ≈ 0.5924
-  assert.equal(vm.runInContext("sidebarPodPreview().effectiveScale", sandbox), 0.5924);
+  assert.equal(vm.runInContext("__pv.effectiveScale", sandbox), 0.5924);
   assert.equal(surface.style.width, "390px");
   assert.equal(surface.style.height, "844px");
   assert.equal(surface.style.transform, "scale(0.5924)");
 
   // Manual zoom 50% in Native iframe mode -> screenshot button stays disabled and capturePodPreviewScreenshot() is a no-op!
-  vm.runInContext('setPodPreviewZoom(sidebarPodPreview(), "50%")', sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().effectiveScale", sandbox), 0.5);
-  await vm.runInContext('loadPodPreview(sidebarPodPreview(), "pod-1", 3000, "/app")', sandbox);
+  vm.runInContext('setPodPreviewZoom(__pv, "50%")', sandbox);
+  assert.equal(vm.runInContext("__pv.effectiveScale", sandbox), 0.5);
+  await vm.runInContext('loadPodPreview(__pv, "pod-1", 3000, "/app")', sandbox);
   assert.equal(timers.size, 1, "iframe keepalive active");
   assert.equal(shotBtn.hidden, false, "screenshot button visible in iframe mode with valid loaded port");
   assert.equal(shotBtn.disabled, true, "screenshot button disabled in iframe mode even with valid loaded port");
   assert.equal(shotBtn.title, "Screenshots require Live Chrome mode");
   const apiCountBeforeIframeShot = apiCalls.length;
   const fetchCountBeforeIframeShot = fetchCalls.length;
-  await vm.runInContext("capturePodPreviewScreenshot(sidebarPodPreview())", sandbox);
+  await vm.runInContext("capturePodPreviewScreenshot(__pv)", sandbox);
   assert.equal(apiCalls.length, apiCountBeforeIframeShot, "iframe mode capturePodPreviewScreenshot must make zero api calls");
   assert.equal(fetchCalls.length, fetchCountBeforeIframeShot, "iframe mode capturePodPreviewScreenshot must make zero fetch calls");
-  assert.equal(vm.runInContext("sidebarPodPreview().screenshotBusy", sandbox), false, "iframe mode capturePodPreviewScreenshot must not set screenshotBusy");
+  assert.equal(vm.runInContext("__pv.screenshotBusy", sandbox), false, "iframe mode capturePodPreviewScreenshot must not set screenshotBusy");
 
   // Rotate & custom dimension clamping (200..3840).
-  vm.runInContext("rotatePodPreviewViewport(sidebarPodPreview())", sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().width", sandbox), 844);
-  assert.equal(vm.runInContext("sidebarPodPreview().height", sandbox), 390);
-  vm.runInContext("setPodPreviewDimensions(sidebarPodPreview(), 80, 9000)", sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().width", sandbox), 200);
-  assert.equal(vm.runInContext("sidebarPodPreview().height", sandbox), 3840);
-  vm.runInContext('setPodPreviewPreset(sidebarPodPreview(), "mobile")', sandbox);
-  vm.runInContext('setPodPreviewZoom(sidebarPodPreview(), "50%")', sandbox);
+  vm.runInContext("rotatePodPreviewViewport(__pv)", sandbox);
+  assert.equal(vm.runInContext("__pv.width", sandbox), 844);
+  assert.equal(vm.runInContext("__pv.height", sandbox), 390);
+  vm.runInContext("setPodPreviewDimensions(__pv, 80, 9000)", sandbox);
+  assert.equal(vm.runInContext("__pv.width", sandbox), 200);
+  assert.equal(vm.runInContext("__pv.height", sandbox), 3840);
+  vm.runInContext('setPodPreviewPreset(__pv, "mobile")', sandbox);
+  vm.runInContext('setPodPreviewZoom(__pv, "50%")', sandbox);
 
   // 4. Switch from iframe -> cdp: blanks iframe, stops keepalive, connects WS, enables screenshot button, preserves port/path/viewport/zoom.
-  vm.runInContext('setPodPreviewMode(sidebarPodPreview(), "cdp")', sandbox);
+  vm.runInContext('setPodPreviewMode(__pv, "cdp")', sandbox);
   assert.equal(frame.src, "about:blank", "switching to cdp blanks iframe");
   assert.equal(timers.size, 0, "switching to cdp stops iframe keepalive");
   assert.equal(shotBtn.hidden, false, "screenshot button visible in CDP mode");
@@ -855,7 +866,7 @@ vm.runInContext([
   assert.ok(ws.url.includes("/api/pods/pod-1/preview/cdp?port=3000&path=%2Fapp"));
 
   // In CDP mode before WS is open, HTTP fallback screenshot still sends exact zoom-independent 390x844 even at 50% zoom!
-  await vm.runInContext("capturePodPreviewScreenshot(sidebarPodPreview())", sandbox);
+  await vm.runInContext("capturePodPreviewScreenshot(__pv)", sandbox);
   const httpShot = apiCalls.find((c) => c.url.endsWith("/preview/screenshot"));
   assert.ok(httpShot, "CDP mode screenshot before WS open calls HTTP endpoint");
   assert.equal(httpShot.opts.body.width, 390);
@@ -870,7 +881,7 @@ vm.runInContext([
 
   // Changing UI zoom MUST NOT resend CDP viewport!
   const sentBeforeZoom = ws.sent.length;
-  vm.runInContext("stepPodPreviewZoom(sidebarPodPreview(), 1)", sandbox);
+  vm.runInContext("stepPodPreviewZoom(__pv, 1)", sandbox);
   assert.equal(ws.sent.length, sentBeforeZoom, "UI zoom change must not resend CDP viewport");
 
   // Receive status, frame, pointer click (at 50% visual rect 195x422 -> maps to exact 390x844 center 195,422), key, history, screenshot.
@@ -900,46 +911,42 @@ vm.runInContext([
   assert.equal(keyMsg.windowsVirtualKeyCode, 13);
   assert.equal(keyMsg.modifiers, 1);
 
-  vm.runInContext("podPreviewHistoryBack(sidebarPodPreview())", sandbox);
+  vm.runInContext("podPreviewHistoryBack(__pv)", sandbox);
   assert.equal(ws.sent[ws.sent.length - 1].type, "back");
-  vm.runInContext("podPreviewHistoryForward(sidebarPodPreview())", sandbox);
+  vm.runInContext("podPreviewHistoryForward(__pv)", sandbox);
   assert.equal(ws.sent[ws.sent.length - 1].type, "forward");
-  vm.runInContext("reloadPodPreview(sidebarPodPreview())", sandbox);
+  vm.runInContext("reloadPodPreview(__pv)", sandbox);
   assert.equal(ws.sent[ws.sent.length - 1].type, "reload");
 
-  await vm.runInContext("capturePodPreviewScreenshot(sidebarPodPreview())", sandbox);
+  await vm.runInContext("capturePodPreviewScreenshot(__pv)", sandbox);
   assert.equal(ws.sent[ws.sent.length - 1].type, "screenshot");
   ws.receive({ type: "screenshot_saved", path: "/workspace/screenshots/3000-390x844-live.png", width: 390, height: 844, bytes: 9999 });
   assert.ok(toasts.some((t) => t.msg === "Saved screenshot: 3000-390x844-live.png (390x844)"));
 
-  // 5. show_preview SSE opens Preview alongside open Files + Terminal without closing them, and ignores background Pods.
-  vm.runInContext('closeWsTool("preview", { skipRender: true })', sandbox);
-  vm.runInContext('openWsTool("files", { skipRender: true })', sandbox);
-  vm.runInContext('openWsTool("terminal", { skipRender: true })', sandbox);
-  assert.deepEqual([...vm.runInContext('collectWsTileLeaves(state.wsTileRoot).map((l) => l.tool)', sandbox)], ["files", "terminal"]);
+  // 5. show_preview SSE opens a Preview tile beside the bot's chat, and leaves a dot for a bot not on screen.
 
   // Unrelated pod-2 event ignored:
   vm.runInContext('handleShowPreviewEvent({ type: "show_preview", pod_id: "pod-2", bot_id: "bot-2", payload: { pod_id: "pod-2", port: 9999, path: "/hijack", mode: "cdp" } })', sandbox);
   assert.equal(vm.runInContext("previewTileOpens.length", sandbox), 0, "a pod-2 show_preview by a bot not on screen must not open a tile");
   assert.deepEqual([...vm.runInContext("dots", sandbox)], ["bot-2:preview:pod-2:"], "it leaves a dot on bot-2");
   assert.equal(store.get("ratchet.podPreview.pod-2"), JSON.stringify({ port: 9999, path: "/hijack" }), "pod-2 remembers the port");
-  assert.equal(vm.runInContext("sidebarPodPreview().port", sandbox), 3000);
+  assert.equal(vm.runInContext("__pv.port", sandbox), 3000);
 
   // Active pod-1 show_preview event opens a Preview tile, applies tablet preset, and NEVER sends duplicate {type:"navigate"} over open WS:
   ws.sent.length = 0;
-  vm.runInContext('sidebarPodPreview().bookmarks = [];', sandbox);
+  vm.runInContext('__pv.bookmarks = [];', sandbox);
   vm.runInContext('handleShowPreviewEvent({ type: "show_preview", pod_id: "pod-1", bot_id: "bot-1", payload: { pod_id: "pod-1", bot_id: "bot-1", port: 5173, path: "/dashboard", mode: "cdp", viewport_mode: "fixed", width: 768, height: 1024, preset: "tablet", zoom: "fit", bookmark_name: "Tablet Dash", screenshot_path: "/workspace/screenshots/5173-768x1024.png" } })', sandbox);
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual([...vm.runInContext("previewTileOpens", sandbox)], ["chat-1:preview:pod-1:false:false"], "show_preview adds a Preview tile beside bot-1's chat, without focus or a narrow switch");
   assert.equal(ws.sent.filter((m) => m.type === "navigate").length, 0, "attachExisting show_preview must never send duplicate navigate");
-  assert.equal(vm.runInContext("sidebarPodPreview().preset", sandbox), "tablet");
-  assert.equal(vm.runInContext("sidebarPodPreview().width", sandbox), 768);
-  assert.equal(vm.runInContext("sidebarPodPreview().height", sandbox), 1024);
-  assert.equal(vm.runInContext("sidebarPodPreview().bookmarks.length", sandbox), 1, "bookmark_name triggers bookmark refresh");
+  assert.equal(vm.runInContext("__pv.preset", sandbox), "tablet");
+  assert.equal(vm.runInContext("__pv.width", sandbox), 768);
+  assert.equal(vm.runInContext("__pv.height", sandbox), 1024);
+  assert.equal(vm.runInContext("__pv.bookmarks.length", sandbox), 1, "bookmark_name triggers bookmark refresh");
   assert.ok(toasts.some((t) => t.msg.includes("5173-768x1024.png")));
 
   // Custom dimensions set mobile=false (only mobile/tablet presets set mobile=true):
-  vm.runInContext("setPodPreviewDimensions(sidebarPodPreview(), 412, 732)", sandbox);
+  vm.runInContext("setPodPreviewDimensions(__pv, 412, 732)", sandbox);
   assert.equal(ws.sent[ws.sent.length - 1].mobile, false, "custom W×H must set mobile=false");
 
   // Historical step replay (openPodPreviewStepTarget) actively navigates (attachExisting=false):
@@ -953,14 +960,14 @@ vm.runInContext([
   form.elements.path.value = "/other";
   ws.sent.length = 0;
   const httpShotsBefore = apiCalls.filter((c) => c.url.endsWith("/preview/screenshot")).length;
-  await vm.runInContext("capturePodPreviewScreenshot(sidebarPodPreview())", sandbox);
+  await vm.runInContext("capturePodPreviewScreenshot(__pv)", sandbox);
   assert.equal(ws.sent.filter((m) => m.type === "screenshot").length, 0);
   assert.equal(apiCalls.filter((c) => c.url.endsWith("/preview/screenshot")).length, httpShotsBefore + 1);
 
   // Sleeping Pod receiving status:"stopped" shows "asleep" and does not reconnect-loop on syncPodPreviewPane:
   pod1.vm_status = { state: "reaped" };
   ws.receive({ type: "status", status: "stopped", error: "" });
-  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "asleep");
+  assert.equal(vm.runInContext("__pv.status", sandbox), "asleep");
 
   // toolSummary formatting for show_preview:
   const sum = vm.runInContext('toolSummary("show_preview", JSON.stringify({ port: 5173, path: "/dashboard", viewport: "mobile", screenshot: "true" }))', sandbox);
@@ -970,15 +977,15 @@ vm.runInContext([
   host.hidden = true;
   pod1.locked = true;
   const clearsBefore = clearCalls;
-  vm.runInContext('teardownPodPreviewForLock(sidebarPodPreview(), "pod-1")', sandbox);
+  vm.runInContext('teardownPodPreviewForLock(__pv, "pod-1")', sandbox);
   assert.equal(ws.closed, true, "CDP WS must close on lock");
-  assert.equal(vm.runInContext("sidebarPodPreview().cdpWs", sandbox), null);
+  assert.equal(vm.runInContext("__pv.cdpWs", sandbox), null);
   assert.ok(clearCalls > clearsBefore, "canvas clearRect must run on lock");
   assert.equal(canvas.width, 1, "canvas width reset to 1 so zero decrypted pixels remain");
   assert.equal(canvas.height, 1, "canvas height reset to 1 so zero decrypted pixels remain");
   assert.equal(frame.src, "about:blank");
-  assert.equal(vm.runInContext("sidebarPodPreview().bookmarks", sandbox), null);
-  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "locked");
+  assert.equal(vm.runInContext("__pv.bookmarks", sandbox), null);
+  assert.equal(vm.runInContext("__pv.status", sandbox), "locked");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -1130,10 +1137,6 @@ const host = {
     }
   },
 };
-const pane = {
-  hidden: false,
-  querySelector(sel) { return sel === "#ws-pod-preview-host" ? host : null; },
-};
 
 class MockWebSocket {
   constructor(url) {
@@ -1214,7 +1217,6 @@ const sandbox = {
     podPreviewEnabled: false,
     podPreviewCdpEnabled: true,
   },
-  $: (sel) => (sel === "#workspace-pane" ? pane : null),
   esc: (s) => String(s ?? ""),
   escAttr: (s) => String(s ?? ""),
   storageGet: (k) => (store.has(k) ? store.get(k) : null),
@@ -1230,6 +1232,9 @@ const sandbox = {
 
 vm.createContext(sandbox);
 vm.runInContext(process.env.SECTION_9C, sandbox);
+// A Preview tile's controller, mounted on its host.
+sandbox.__host = host;
+vm.runInContext('var __pv = getPodPreviewCtrl("T"); __pv.host = __host;', sandbox);
 
 (async () => {
   // 1. Verify podPreviewClientDpr() clamping [1, 2] & clean 2-decimal rounding.
@@ -1248,10 +1253,10 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
   win.devicePixelRatio = 1.5;
   stage.clientWidth = 800;
   stage.clientHeight = 600;
-  vm.runInContext("ensurePodPreviewDOM(sidebarPodPreview(), podPreviewHost(sidebarPodPreview()), state.pods[0])", sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().viewportMode", sandbox), "responsive");
+  vm.runInContext("ensurePodPreviewDOM(__pv, podPreviewHost(__pv), state.pods[0])", sandbox);
+  assert.equal(vm.runInContext("__pv.viewportMode", sandbox), "responsive");
 
-  await vm.runInContext('loadPodPreview(sidebarPodPreview(), "pod-1", 3000, "/webgl")', sandbox);
+  await vm.runInContext('loadPodPreview(__pv, "pod-1", 3000, "/webgl")', sandbox);
   assert.equal(wsInstances.length, 1);
   const ws = wsInstances[0];
   const connectURL = new URL(ws.url);
@@ -1338,8 +1343,8 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
   assert.equal(drawLog[0].y, 0);
   assert.equal(drawLog[0].w, 1600, "drawImage must paint full 1600px width without downscaling");
   assert.equal(drawLog[0].h, 1200, "drawImage must paint full 1200px height without downscaling");
-  assert.equal(vm.runInContext("sidebarPodPreview().cdpFrameCssW", sandbox), 800);
-  assert.equal(vm.runInContext("sidebarPodPreview().cdpFrameCssH", sandbox), 600);
+  assert.equal(vm.runInContext("__pv.cdpFrameCssW", sandbox), 800);
+  assert.equal(vm.runInContext("__pv.cdpFrameCssH", sandbox), 600);
   assert.equal(surface.style.width, "", "responsive CSS layout must not be inflated by 2x physical canvas.width");
   assert.equal(surface.style.height, "", "responsive CSS layout must not be inflated by 2x physical canvas.height");
 
@@ -1367,9 +1372,9 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
   // Fit zoom, CSS display dimensions, and pointer coordinates MUST all stay anchored to 800x600 CSS!
   stage.clientWidth = 400;
   stage.clientHeight = 360;
-  vm.runInContext("setPodPreviewDimensions(sidebarPodPreview(), 800, 600)", sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().viewportMode", sandbox), "fixed");
-  assert.equal(vm.runInContext("sidebarPodPreview().zoom", sandbox), "fit");
+  vm.runInContext("setPodPreviewDimensions(__pv, 800, 600)", sandbox);
+  assert.equal(vm.runInContext("__pv.viewportMode", sandbox), "fixed");
+  assert.equal(vm.runInContext("__pv.zoom", sandbox), "fit");
   const fixedVpMsg = ws.sent[ws.sent.length - 1];
   assert.equal(fixedVpMsg.type, "viewport");
   assert.equal(fixedVpMsg.mode, "fixed");
@@ -1379,12 +1384,12 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
 
   // Paint a 1600x1200 HiDPI frame while in Fixed 800x600 Fit-zoom mode and re-run stage layout.
   ws.receive({ type: "frame", data: "aGlkcGktZml4ZWQ=", width: 800, height: 600, dpr: 2, session_id: 11 });
-  vm.runInContext("applyPodPreviewStageLayout(sidebarPodPreview())", sandbox);
+  vm.runInContext("applyPodPreviewStageLayout(__pv)", sandbox);
   assert.equal(canvas.width, 1600);
   assert.equal(canvas.height, 1200);
   assert.equal(drawLog[drawLog.length - 1].w, 1600);
   assert.equal(drawLog[drawLog.length - 1].h, 1200);
-  assert.equal(vm.runInContext("sidebarPodPreview().effectiveScale", sandbox), 0.5, "Fit scale must be 400/800=0.5, not 400/1600=0.25");
+  assert.equal(vm.runInContext("__pv.effectiveScale", sandbox), 0.5, "Fit scale must be 400/800=0.5, not 400/1600=0.25");
   assert.equal(surface.style.width, "800px");
   assert.equal(surface.style.height, "600px");
   assert.equal(surface.style.transform, "scale(0.5)");
@@ -1400,24 +1405,24 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
 
   // 5. Verify curDpr !== cdpViewportDpr syncs even after lastLocalDpr was updated earlier,
   // and verify cdpViewportW/H/Dpr reset cleanly on lock teardown & cross-Pod dispose.
-  vm.runInContext('applyPodPreviewViewportSpec(sidebarPodPreview(), { viewportMode: "responsive" }, { skipCdpSend: true })', sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportDpr", sandbox), 1);
+  vm.runInContext('applyPodPreviewViewportSpec(__pv, { viewportMode: "responsive" }, { skipCdpSend: true })', sandbox);
+  assert.equal(vm.runInContext("__pv.cdpViewportDpr", sandbox), 1);
   // Even without a new localDprChanged edge (win.devicePixelRatio is already 2 === lastLocalDpr),
   // ResizeObserver / applyPodPreviewStageLayout detects curDpr (2) !== cdpViewportDpr (1) and syncs!
   resizeObserverCb();
   flushTimeouts();
   assert.equal(ws.sent[ws.sent.length - 1].dpr, 2);
 
-  vm.runInContext('teardownPodPreviewForLock(sidebarPodPreview(), "pod-1")', sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportW", sandbox), 0);
-  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportH", sandbox), 0);
-  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportDpr", sandbox), 1);
+  vm.runInContext('teardownPodPreviewForLock(__pv, "pod-1")', sandbox);
+  assert.equal(vm.runInContext("__pv.cdpViewportW", sandbox), 0);
+  assert.equal(vm.runInContext("__pv.cdpViewportH", sandbox), 0);
+  assert.equal(vm.runInContext("__pv.cdpViewportDpr", sandbox), 1);
 
-  vm.runInContext('sidebarPodPreview().podId = "pod-1"; sidebarPodPreview().cdpViewportW = 999; sidebarPodPreview().cdpViewportH = 777; sidebarPodPreview().cdpViewportDpr = 2;', sandbox);
-  vm.runInContext('disposeOtherPodPreview(sidebarPodPreview(), "pod-2")', sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportW", sandbox), 0);
-  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportH", sandbox), 0);
-  assert.equal(vm.runInContext("sidebarPodPreview().cdpViewportDpr", sandbox), 1);
+  vm.runInContext('__pv.podId = "pod-1"; __pv.cdpViewportW = 999; __pv.cdpViewportH = 777; __pv.cdpViewportDpr = 2;', sandbox);
+  vm.runInContext('disposeOtherPodPreview(__pv, "pod-2")', sandbox);
+  assert.equal(vm.runInContext("__pv.cdpViewportW", sandbox), 0);
+  assert.equal(vm.runInContext("__pv.cdpViewportH", sandbox), 0);
+  assert.equal(vm.runInContext("__pv.cdpViewportDpr", sandbox), 1);
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -1440,12 +1445,10 @@ func TestIsomorphicTileDropSuppression(t *testing.T) {
 	}
 	appJS := rec.Body.String()
 
-	for _, want := range []string{
-		"function wsTileTreeShape(node)",
-		"function isWsTileDropNoOp(root, draggedTool, targetTileId, zone",
-	} {
-		if !strings.Contains(appJS, want) {
-			t.Fatalf("app.js missing %q", want)
+	// The right sidebar's own tool tree and its drag are gone.
+	for _, gone := range []string{"function wsTileTreeShape(", "function isWsTileDropNoOp(", "activeWsToolDrag", "setupWorkspaceTileDragAndResizers", "WS_TOOL_DRAG_MIME"} {
+		if strings.Contains(appJS, gone) {
+			t.Errorf("app.js still has %q", gone)
 		}
 	}
 	for _, want := range []string{
@@ -1476,9 +1479,8 @@ func TestIsomorphicTileDropSuppression(t *testing.T) {
 	}
 
 	section1b := tilesScriptForVM(t) + "\n" + sliceSection("// 1b. Recursive Binary Split Tree", "hydrateTileLayout();")
-	section1c := sliceSection("// 1c. Right Sidebar Singleton Tiling", "function computeChatTilingCollapsed()")
+	section1c := sliceSection("// 1c. Tool tiles: Preview capability and the old right sidebar's migration", "function computeChatTilingCollapsed()")
 	chatDragSection := sliceSection("function clearSidebarReorderHighlights()", "function setupChatTileResizers()")
-	wsDragSection := sliceSection("let activeWsToolDrag = null;", "function setupWorkspaceTreeResizer()")
 
 	script := `
 const assert = require("node:assert/strict");
@@ -1544,43 +1546,6 @@ const ZONES_XY = {
   center: [100, 100],
 };
 
-function makeWsTileEl(id, tool) {
-  const overlay = { hidden: true, innerHTML: "", dataset: {}, parentElement: null };
-  const headEl = {
-    dataset: { wsDragTool: tool },
-    classList: makeClassList(["ws-tile-head"]),
-    closest(sel) {
-      if (sel === ".ws-tile-head[data-ws-drag-tool]") return headEl;
-      if (sel === ".ws-tile" || sel === ".ws-tile[data-ws-tile-id]" || sel === ".ws-tile[data-ws-tool]") return tileEl;
-      return null;
-    },
-  };
-  const tileEl = {
-    dataset: { wsTileId: id, wsTool: tool },
-    classList: makeClassList(["ws-tile"]),
-    headEl,
-    overlay,
-    getBoundingClientRect: () => RECT,
-    querySelector(sel) { return sel === ".ws-tile-drop-overlay" ? overlay : null; },
-    closest(sel) {
-      if (sel === ".ws-tile" || sel === ".ws-tile[data-ws-tile-id]" || sel === ".ws-tile[data-ws-tool]") return tileEl;
-      return null;
-    },
-  };
-  overlay.parentElement = tileEl;
-  return tileEl;
-}
-
-const pillBtns = new Map();
-for (const tool of ["files", "terminal", "preview"]) {
-  const btn = {
-    dataset: { wsDragTool: tool },
-    classList: makeClassList(["ws-view-pill-btn"]),
-    closest(sel) { return sel === ".ws-view-pill-btn[data-ws-drag-tool]" ? btn : null; },
-  };
-  pillBtns.set(tool, btn);
-}
-
 function makeChatTileEl(id, botId) {
   const overlay = { hidden: true, innerHTML: "", dataset: {}, parentElement: null };
   const headEl = {
@@ -1615,18 +1580,6 @@ function makeSidebarBotRow(botId, podId = "pod-1") {
   return row;
 }
 
-const wsPane = Object.assign(makeEventTarget(), {
-  hidden: false,
-  clientWidth: 480,
-  classList: makeClassList(),
-  tiles: [],
-  contains: () => true,
-  querySelector(sel) {
-    if (sel === ".ws-tile[data-ws-tile-id]") return this.tiles[0] || null;
-    if (sel === "#ws-tile-root") return this;
-    return null;
-  },
-});
 const shellEl = makeEventTarget();
 const mainEl = Object.assign(makeEventTarget(), {
   hidden: false,
@@ -1662,18 +1615,11 @@ const sandbox = {
   CHAT_TILE_RATIO_MIN: 0.15,
   CHAT_TILE_RATIO_MAX: 0.85,
   CHAT_TILE_RESIZER_PX: 5,
-  WS_TILE_LAYOUT_KEY: "ratchet.wsTileLayout",
-  WS_TILE_RATIO_MIN: 0.15,
-  WS_TILE_RATIO_MAX: 0.85,
-  WS_TILE_WIDE_SPLIT_MIN_PX: 720,
-  WS_TILE_RESIZER_PX: 5,
-  WS_TOOL_DRAG_MIME: "application/x-ratchet-ws-tool",
   TILE_BOT_DRAG_MIME: "application/x-ratchet-tile-bot",
   TILE_TOOL_DRAG_MIME: "application/x-ratchet-tile-tool",
   BOT_DRAG_MIME: "application/x-ratchet-bot",
   POD_DRAG_MIME: "application/x-ratchet-pod",
   tileNodeSeq: 0,
-  wsTileNodeSeq: 0,
   lastPointerDownInIconBtn: false,
   activeSidebarDrag: null,
   voice: { state: "idle", target: null },
@@ -1687,18 +1633,11 @@ const sandbox = {
     tileCollapsed: false,
     selectedBotId: "bot-a",
     mountedBotId: "bot-a",
-    wsTileRoot: null,
-    wsLastFocusedTool: "files",
     podPreviewEnabled: true,
     podPreviewCdpEnabled: true,
-    workspaceSplitPx: null,
   },
-  $: (sel) => (sel === "#workspace-pane" ? wsPane : sel === "#main" ? mainEl : null),
+  $: (sel) => (sel === "#main" ? mainEl : null),
   $$: (sel) => {
-    if (sel === "#workspace-pane .ws-tile-drop-overlay") return wsPane.tiles.map((t) => t.overlay);
-    if (sel === "#workspace-pane .ws-tile.is-tile-dragging") return wsPane.tiles.filter((t) => t.classList.contains("is-tile-dragging"));
-    if (sel === "#workspace-pane .ws-tile") return wsPane.tiles;
-    if (sel === ".ws-view-pill-btn.is-ws-dragging") return [...pillBtns.values()].filter((b) => b.classList.contains("is-ws-dragging"));
     if (sel === "#main .chat-tile-drop-overlay") return mainEl.tiles.map((t) => t.overlay);
     if (sel === "#main .chat-tile.is-tile-dragging") return mainEl.tiles.filter((t) => t.classList.contains("is-tile-dragging"));
     return [];
@@ -1709,11 +1648,8 @@ const sandbox = {
   storageSet: (k, v) => { storageWrites++; store.set(k, String(v)); },
   storageRemove: (k) => { storageWrites++; store.delete(k); },
   isNarrowWorkspace: () => false,
-  applyWorkspaceLayout: () => {},
   syncWorkspacePane: () => {},
   syncResponsiveChatTiling: () => {},
-  syncWsSplitRatiosInPlace: () => {},
-  syncFilesLayoutClasses: () => {},
   fitActiveTerminal: () => {},
   selectedBot: () => botsById.get(sandbox.state.selectedBotId) || null,
   updateThreadHead: () => {},
@@ -1750,82 +1686,9 @@ vm.createContext(sandbox);
 vm.runInContext(process.env.SECTION_1B, sandbox);
 vm.runInContext(process.env.SECTION_1C, sandbox);
 vm.runInContext(process.env.CHAT_DRAG, sandbox);
-vm.runInContext(process.env.WS_DRAG, sandbox);
-vm.runInContext("wireSidebarReorder(); wireChatTileDragAndFocus(); setupWorkspaceTileDragAndResizers();", sandbox);
+vm.runInContext("wireSidebarReorder(); wireChatTileDragAndFocus();", sandbox);
 
-// 1. Workspace 2-tile vertical (resized 60/40) & horizontal:
-const wsV60 = {
-  type: "split", id: "ws-s1", dir: "vertical", ratio: 0.6,
-  a: { type: "leaf", id: "ws-f", tool: "files" },
-  b: { type: "leaf", id: "ws-t", tool: "terminal" },
-};
-const wsSeqBefore = sandbox.wsTileNodeSeq;
-assert.equal(sandbox.isWsTileDropNoOp(wsV60, "files", "ws-t", "top"), true);
-for (const z of ["center", "bottom", "left", "right"]) {
-  assert.equal(sandbox.isWsTileDropNoOp(wsV60, "files", "ws-t", z), false);
-}
-assert.equal(sandbox.isWsTileDropNoOp(wsV60, "terminal", "ws-f", "bottom"), true);
-
-const wsH65 = { ...wsV60, dir: "horizontal", ratio: 0.65 };
-assert.equal(sandbox.isWsTileDropNoOp(wsH65, "files", "ws-t", "left"), true);
-for (const z of ["center", "right", "top", "bottom"]) {
-  assert.equal(sandbox.isWsTileDropNoOp(wsH65, "files", "ws-t", z), false);
-}
-assert.equal(sandbox.wsTileNodeSeq, wsSeqBefore);
-
-// 2. Workspace 3-tile non-isomorphic vs isomorphic + unopened tool:
-const ws3TopSpan = {
-  type: "split", id: "s1", dir: "vertical", ratio: 0.5,
-  a: { type: "leaf", id: "ws-f", tool: "files" },
-  b: {
-    type: "split", id: "s2", dir: "horizontal", ratio: 0.5,
-    a: { type: "leaf", id: "ws-t", tool: "terminal" },
-    b: { type: "leaf", id: "ws-p", tool: "preview" },
-  },
-};
-assert.equal(sandbox.isWsTileDropNoOp(ws3TopSpan, "files", "ws-t", "top"), false);
-assert.equal(sandbox.isWsTileDropNoOp(ws3TopSpan, "terminal", "ws-p", "left"), true);
-
-const ws3LeftCol = {
-  type: "split", id: "s1", dir: "horizontal", ratio: 0.5,
-  a: {
-    type: "split", id: "s2", dir: "vertical", ratio: 0.5,
-    a: { type: "leaf", id: "ws-f", tool: "files" },
-    b: { type: "leaf", id: "ws-t", tool: "terminal" },
-  },
-  b: { type: "leaf", id: "ws-p", tool: "preview" },
-};
-assert.equal(sandbox.isWsTileDropNoOp(ws3LeftCol, "files", "ws-t", "top"), true);
-for (const z of ["top", "bottom", "left", "right", "center"]) {
-  assert.equal(sandbox.isWsTileDropNoOp(wsV60, "preview", "ws-t", z), false);
-}
-
-// 3. Workspace DOM dragover & drop (header drag + topbar pill drag):
-const filesTile = makeWsTileEl("ws-f", "files");
-const termTile = makeWsTileEl("ws-t", "terminal");
-wsPane.tiles = [filesTile, termTile];
-sandbox.state.wsTileRoot = wsV60;
-storageWrites = 0;
-
-for (const dragSource of [filesTile.headEl, pillBtns.get("files")]) {
-  const dt = makeDataTransfer();
-  docTarget.dispatch("dragstart", makeDragEvent(dragSource, 10, 10, dt));
-  const evValid = wsPane.dispatch("dragover", makeDragEvent(termTile, ...ZONES_XY.bottom, dt));
-  assert.equal(evValid.defaultPrevented, true);
-  assert.equal(termTile.overlay.hidden, false);
-
-  const evIso = wsPane.dispatch("dragover", makeDragEvent(termTile, ...ZONES_XY.top, dt));
-  assert.equal(evIso.defaultPrevented, false);
-  assert.equal(dt.dropEffect, "none");
-  assert.equal(termTile.overlay.hidden, true);
-
-  wsPane.dispatch("drop", makeDragEvent(termTile, ...ZONES_XY.top, dt));
-  assert.equal(sandbox.state.wsTileRoot.ratio, 0.6);
-  assert.equal(storageWrites, 0);
-  docTarget.dispatch("dragend", makeDragEvent(dragSource, 0, 0, dt));
-}
-
-// 4. Chat tiles 2-tile & 3-tile + DOM dragover/drop (header drag + sidebar bot drag + self-drop focus):
+// 1. Chat tiles 2-tile & 3-tile + DOM dragover/drop (header drag + sidebar bot drag + self-drop focus):
 const chat3TopSpan = {
   type: "split", id: "cs1", dir: "vertical", ratio: 0.45,
   a: { type: "leaf", id: "ca", botId: "bot-a" },
@@ -1891,7 +1754,7 @@ mainEl.dispatch("drop", makeDragEvent(chatA, ...ZONES_XY.center, dtSelf));
 assert.deepEqual(focusedCalls, ["ca"]);
 assert.equal(sandbox.state.tileRoot.ratio, 0.7);
 
-// 5. A terminal tile in the grid moves by its title bar like a chat tile;
+// 2. A terminal tile in the grid moves by its title bar like a chat tile;
 // isomorphic drops are suppressed, and the chat focus never moves to it.
 function makeToolTileEl(id, kind) {
   const el = makeChatTileEl(id, "");
@@ -1968,7 +1831,6 @@ storageWrites = 0;
 		"SECTION_1B="+section1b,
 		"SECTION_1C="+section1c,
 		"CHAT_DRAG="+chatDragSection,
-		"WS_DRAG="+wsDragSection,
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Isomorphic tile drop VM test failed: %v\n%s", err, string(out))
@@ -4886,12 +4748,12 @@ func TestScreenshotToastOpenAction(t *testing.T) {
 	visibleTilesJS := sliceSection("function getVisibleTileLeaves()", "function isMultiTileActive()")
 	botLookupJS := sliceSection("function isTaskBot(b)", "function getThread(botId)")
 	followJS := sliceSection("function tileFollowPodId()", "// Re-points tool tiles")
-	tilingJS := sliceSection("// 1c. Right Sidebar Singleton Tiling", "function computeChatTilingCollapsed()")
+	tilingJS := sliceSection("// 1c. Tool tiles: Preview capability and the old right sidebar's migration", "function computeChatTilingCollapsed()")
 	toastJS := sliceSection("function toast(msg, kind = \"\", opts = null)", "// ---------------------------------------------------------------------------\n// Time / text helpers")
 	anchorJS := sliceSection("function normalizeAnchorInput(raw)", "function findHeadingByAnchor(container, rawAnchor)")
-	wsStateJS := sliceSection("function getWsState(podId)", "function cancelWorkspaceAutoRefresh(ws)")
+	wsStateJS := sliceSection("// Files state comes in two parts:", "function cancelWorkspaceAutoRefresh(ws)")
 	pathJS := sliceSection("function parentDir(p)", "function loadPersistedOpenDirsMap()")
-	openTargetJS := sliceSection("function ensureWorkspaceToolOpen(tool, opts = {})", "function openWorkspaceDirectory(podId, dirPath, opts = {})")
+	openTargetJS := sliceSection("// The Pod's Files tiles, in the order a file shown for the Pod picks them", "function openWorkspaceDirectory(podId, dirPath, opts = {})")
 	treeFetchJS := sliceSection("async function fetchWorkspaceDir(podId, dirPath)", "async function toggleWorkspaceFolder(podId, dirPath)")
 	loadFileJS := sliceSection("async function loadWorkspaceFile(view, filePath, opts = {})", "// ---- Debounced event-driven workspace auto-refresh")
 	notifyJS := sliceSection("function notifyPodPreviewScreenshotSaved(podId, savedPath, width, height)", "function drawPodPreviewFrameSource(pv, source, frameW, frameH)")
@@ -4959,7 +4821,6 @@ let nextTimer = 1;
 const apiCalls = [];
 const selectBotCalls = [];
 const renderCalls = [];
-const pendingTargetConsumed = [];
 
 const task1b = { id: "task-1b", kind: "task", parent_bot_id: "bot-1b", pod_id: "pod-1", archived: false };
 const pod1 = {
@@ -4988,13 +4849,6 @@ function simulateSyncWorkspacePane() {
     const pod = sandbox.state.pods.find((p) => p.id === podId);
     if (!pod || sandbox.isPodLocked(pod)) continue;
     const ws = sandbox.getFilesView(leaf.id, podId);
-    if (ws.pendingTarget) {
-      const t = ws.pendingTarget;
-      ws.pendingTarget = null;
-      pendingTargetConsumed.push({ podId, path: t.path });
-      sandbox.openWorkspaceTarget(podId, t.path, { isDir: t.isDir, reveal: true, view: ws });
-      continue;
-    }
     if (!ws.hydratedTree && !ws.hydratingTree) void sandbox.hydrateWorkspaceTree(podId);
   }
 }
@@ -5002,13 +4856,8 @@ function simulateSyncWorkspacePane() {
 const sandbox = {
   CHAT_TILE_RATIO_MIN: 0.15,
   CHAT_TILE_RATIO_MAX: 0.85,
-  WS_TILE_LAYOUT_KEY: "ratchet.wsTileLayout",
-  WS_TILE_RATIO_MIN: 0.15,
-  WS_TILE_RATIO_MAX: 0.85,
-  WS_TILE_WIDE_SPLIT_MIN_PX: 720,
   WORKSPACE_AUTOREFRESH_DEBOUNCE_MS: 250,
   tileNodeSeq: 0,
-  wsTileNodeSeq: 0,
   document: {
     createElement: (tag) => makeNode(tag),
   },
@@ -5024,7 +4873,6 @@ const sandbox = {
     focusedToolTileId: "",
     podPreviewEnabled: true,
     podPreviewCdpEnabled: true,
-    workspaceSplitPx: null,
   },
   $: (sel) => (sel === "#toast-root" ? toastRoot : null),
   storageGet: (k) => (store.has(k) ? store.get(k) : null),
@@ -5071,17 +4919,12 @@ const sandbox = {
     if (ws.autoRefreshPaths) ws.autoRefreshPaths.clear();
   },
   pruneOpenDir: (ws, dirPath) => { ws.openDirs.delete(dirPath); ws.dirEntries.delete(dirPath); },
-  applyWorkspaceLayout: () => {},
   syncWorkspacePane: () => { simulateSyncWorkspacePane(); },
   syncResponsiveChatTiling: () => {},
   updateThreadHead: () => {},
   renderWorkspacePaneIfVisible: (podId) => { renderCalls.push({ kind: "pane", podId }); },
   renderWorkspaceTreeIfVisible: (podId) => { renderCalls.push({ kind: "tree", podId }); },
   renderWorkspaceAfterMutation: (podId) => { renderCalls.push({ kind: "mutation", podId }); },
-  isWorkspaceFilesVisibleForPod: (podId) => {
-    const p = sandbox.selectedPod();
-    return Boolean(p && p.id === podId);
-  },
   workspacePreviewUnchanged: () => false,
   applyViewerRetargetInPlace: () => false,
   pushMobileBackLayer: () => {},
@@ -5274,14 +5117,13 @@ async function flushMicrotasks() {
   assert.ok(apiCalls.some((u) => u === "/api/pods/pod-1/workspace/view?path=%2Fworkspace%2Fscreenshots%2Ffirst-ever.png"));
   sandbox.state.focusedToolTileId = "";
 
-  // 5. Clearing ws.pendingTarget before opening (Finding #3):
-  //    Also verify unhydrated pod-1 starts ONE fresh hydrate without duplicate dir fetch.
+  // 5. An unhydrated pod-1 starts ONE fresh hydrate without a duplicate dir
+  //    fetch, and a later tile sync does not clobber the opened screenshot.
+  //    (There is no deferred show target any more: a show goes straight to a tile.)
   ws1.dirEntries.clear();
   ws1.openDirs.clear();
   ws1.hydratedTree = false;
   ws1.hydratingTree = false;
-  ws1.pendingTarget = { path: "/workspace/stale-show-file.txt", startLine: 0, endLine: 0, anchor: "", isDir: false };
-  pendingTargetConsumed.length = 0;
   apiCalls.length = 0;
 
   vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
@@ -5289,23 +5131,20 @@ async function flushMicrotasks() {
   await flushMicrotasks();
 
   simulateSyncWorkspacePane();
-  assert.equal(pendingTargetConsumed.length, 0, "stale ws.pendingTarget must be cleared before the tile syncs");
-  assert.equal(ws1.pendingTarget, null);
-  assert.equal(ws1.filePath, shot3, "screenshot file opened without being clobbered by pendingTarget");
+  assert.equal(ws1.filePath, shot3, "screenshot file opened and not clobbered by the tile sync");
   assert.equal(
     apiCalls.filter((u) => u === "/api/pods/pod-1/workspace/list?path=%2Fworkspace%2Fscreenshots").length,
     1,
     "an unhydrated Pod must fetch /workspace/screenshots exactly once (no duplicate concurrent fetch)"
   );
 
-  // Also clear ws.pendingTarget on a second Open:
-  ws1.pendingTarget = { path: "/workspace/stale-same-pod.txt", startLine: 0, endLine: 0, anchor: "", isDir: false };
+  // A second Open keeps the screenshot through the next sync.
   vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
   toastRoot.children[0].children[1].dispatchClick();
   await flushMicrotasks();
-  assert.equal(ws1.pendingTarget, null, "same-Pod Open must also clear ws.pendingTarget");
   simulateSyncWorkspacePane();
-  assert.equal(pendingTargetConsumed.length, 0, "subsequent syncWorkspacePane must not clobber screenshot");
+  assert.equal(ws1.filePath, shot3, "a later tile sync must not clobber the screenshot");
+  assert.ok(!("pendingTarget" in ws1), "a Files view has no deferred show target");
 
   // 6a. Mid-flight hydrateWorkspaceTree + queued { force: true } without duplicate overlapping fetches (Finding #1):
   ws1.dirEntries.clear();
@@ -5523,7 +5362,12 @@ async function flushMicrotasks() {
 	}
 }
 
-func TestWorkspaceLayoutMoveBeforePreservesPreviewState(t *testing.T) {
+// The right sidebar's tool tree moved its live Preview host between its tiles
+// with moveBefore (TestWorkspaceLayoutMoveBeforePreservesPreviewState); that
+// tree is gone, and the grid's own move of a live Preview tile is covered by
+// TestPreviewTilesVM (replaceMainTree, with and without moveBefore). What is
+// left here is the Preview's auth-retry guard, on a Preview tile.
+func TestPodPreviewAuthRetryGuardVM(t *testing.T) {
 	h := Handler()
 	req := httptest.NewRequest(http.MethodGet, "/app.js", nil)
 	rec := httptest.NewRecorder()
@@ -5532,318 +5376,35 @@ func TestWorkspaceLayoutMoveBeforePreservesPreviewState(t *testing.T) {
 		t.Fatalf("GET /app.js: status = %d", rec.Code)
 	}
 	appJS := rec.Body.String()
-
-	if !strings.Contains(appJS, "function moveDOMNodePreservingState(targetParent, node)") {
-		t.Fatal("app.js missing moveDOMNodePreservingState helper")
+	for _, gone := range []string{"moveDOMNodePreservingState", "wsTileElsByPane", "ws-tool-park"} {
+		if strings.Contains(appJS, gone) {
+			t.Errorf("app.js still has the right sidebar's %q", gone)
+		}
 	}
 
 	nodeBin := findNodeBinary()
 	if nodeBin == "" {
-		t.Skip("node binary not available for workspace moveBefore VM test")
+		t.Skip("node binary not available for the Preview auth retry VM test")
 	}
-
-	sliceSection := func(startMarker, endMarker string) string {
-		t.Helper()
-		s := strings.Index(appJS, startMarker)
-		if s < 0 {
-			t.Fatalf("missing start marker %q", startMarker)
-		}
-		e := strings.Index(appJS[s:], endMarker)
-		if e <= 0 {
-			t.Fatalf("missing end marker %q after %q", endMarker, startMarker)
-		}
-		return appJS[s : s+e]
+	s9 := strings.Index(appJS, "// 9c. Pod Preview")
+	e9 := strings.Index(appJS, "function observeTerminalResize(ctrl)")
+	if s9 < 0 || e9 <= s9 {
+		t.Fatalf("could not slice Section 9c (%d..%d)", s9, e9)
 	}
-
-	section1c := sliceSection("// 1c. Right Sidebar Singleton Tiling", "function computeChatTilingCollapsed()")
-	wsDomSection := sliceSection("const wsTileElsByPane = new WeakMap();", "function applyWorkspaceSplit(pane)")
-	section9c := sliceSection("// 9c. Pod Preview", "function observeTerminalResize(ctrl)")
+	section9c := appJS[s9:e9]
 
 	script := `
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 
-function makeClassList(initial = []) {
-  const set = new Set(initial.filter(Boolean));
-  return {
-    add(...xs) { xs.forEach((x) => x && set.add(x)); },
-    remove(...xs) { xs.forEach((x) => set.delete(x)); },
-    toggle(x, force) {
-      const on = force === undefined ? !set.has(x) : Boolean(force);
-      if (on) set.add(x);
-      else set.delete(x);
-      return on;
-    },
-    contains(x) { return set.has(x); },
-    replaceAll(cls) {
-      set.clear();
-      String(cls || "").split(/\s+/).filter(Boolean).forEach((c) => set.add(c));
-    },
-    toString() { return [...set].join(" "); },
-  };
-}
-
-let moveBeforeMode = "enabled"; // "enabled" | "absent" | "throw"
-const hostEvents = [];
-
-class MockNode {
-  constructor(tagName, ownerDoc) {
-    this.tagName = String(tagName || "DIV").toUpperCase();
-    this.ownerDocument = ownerDoc;
-    this.parentNode = null;
-    this.parentElement = null;
-    this.childNodes = [];
-    this.id = "";
-    this._classList = makeClassList();
-    this.dataset = {};
-    this.style = {};
-    this.attrs = new Map();
-    this.hidden = false;
-    this._rawInnerHTML = "";
-  }
-  get className() {
-    return this._classList.toString();
-  }
-  set className(v) {
-    this._classList.replaceAll(v);
-  }
-  get classList() {
-    return this._classList;
-  }
-  get children() {
-    return this.childNodes;
-  }
-  get firstChild() {
-    return this.childNodes[0] || null;
-  }
-  get isConnected() {
-    let cur = this;
-    while (cur) {
-      if (cur === this.ownerDocument) return true;
-      cur = cur.parentNode;
-    }
-    return false;
-  }
-  contains(other) {
-    let cur = other;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentNode;
-    }
-    return false;
-  }
-  setAttribute(k, v) {
-    this.attrs.set(k, String(v));
-    if (k === "id") this.id = String(v);
-    if (k === "hidden") this.hidden = true;
-  }
-  getAttribute(k) {
-    if (k === "id" && this.id) return this.id;
-    return this.attrs.has(k) ? this.attrs.get(k) : null;
-  }
-  removeChild(child) {
-    const idx = this.childNodes.indexOf(child);
-    if (idx < 0) throw new Error("NotFoundError: child not in parent");
-    if (child.id === "ws-pod-preview-host") {
-      hostEvents.push({ op: "removeChild", fromId: this.id || this.className });
-    }
-    this.childNodes.splice(idx, 1);
-    child.parentNode = null;
-    child.parentElement = null;
-    return child;
-  }
-  appendChild(child) {
-    const prevParent = child.parentNode;
-    const prevConnected = child.isConnected;
-    if (child.id === "ws-pod-preview-host") {
-      hostEvents.push({
-        op: "appendChild",
-        targetId: this.id || this.className,
-        targetConnected: this.isConnected,
-        oldParentConnected: Boolean(prevParent && prevParent.isConnected),
-        prevConnected,
-      });
-    }
-    if (prevParent) {
-      const idx = prevParent.childNodes.indexOf(child);
-      if (idx >= 0) prevParent.childNodes.splice(idx, 1);
-    }
-    child.parentNode = this;
-    child.parentElement = this === this.ownerDocument ? null : this;
-    this.childNodes.push(child);
-    return child;
-  }
-  get innerHTML() {
-    return this._rawInnerHTML;
-  }
-  set innerHTML(html) {
-    this._rawInnerHTML = String(html || "");
-    this.childNodes = [];
-    // Parse ensureWorkspacePaneDOM & createWsTileEl templates into real MockNodes.
-    if (this._rawInnerHTML.includes('id="ws-tile-root"')) {
-      const switcher = new MockNode("div", this.ownerDocument);
-      switcher.id = "ws-top-switcher";
-      switcher.className = "ws-top-switcher";
-      const tileRoot = new MockNode("div", this.ownerDocument);
-      tileRoot.id = "ws-tile-root";
-      tileRoot.className = "ws-tile-root";
-      const park = new MockNode("div", this.ownerDocument);
-      park.id = "ws-tool-park";
-      park.className = "ws-tool-park";
-      park.hidden = true;
-      for (const [id, cls] of [
-        ["ws-files-host", "ws-files-host"],
-        ["ws-terminal-host", "ws-terminal-host"],
-        ["ws-pod-preview-host", "ws-pod-preview-host"],
-      ]) {
-        const h = new MockNode("div", this.ownerDocument);
-        h.id = id;
-        h.className = cls;
-        h.hidden = true;
-        park.appendChild(h);
-      }
-      this.appendChild(switcher);
-      this.appendChild(tileRoot);
-      this.appendChild(park);
-    } else if (this._rawInnerHTML.includes('class="ws-tile-body"')) {
-      const head = new MockNode("div", this.ownerDocument);
-      head.className = "ws-tile-head";
-      const statusSlot = new MockNode("span", this.ownerDocument);
-      statusSlot.className = "ws-tile-status-slot";
-      head.appendChild(statusSlot);
-      const body = new MockNode("div", this.ownerDocument);
-      body.className = "ws-tile-body";
-      const ov = new MockNode("div", this.ownerDocument);
-      ov.className = "ws-tile-drop-overlay";
-      ov.hidden = true;
-      this.appendChild(head);
-      this.appendChild(body);
-      this.appendChild(ov);
-    }
-  }
-  matches(sel) {
-    if (sel.startsWith("#")) return this.id === sel.slice(1);
-    const splitMatch = sel.match(/^\.ws-tile-split\[data-ws-split-id="([^"]+)"\]$/);
-    if (splitMatch) {
-      return this.classList.contains("ws-tile-split") && this.dataset.wsSplitId === splitMatch[1];
-    }
-    if (sel.startsWith(".")) return this.classList.contains(sel.slice(1));
-    return false;
-  }
-  querySelector(sel) {
-    for (const child of this.childNodes) {
-      if (child.matches(sel)) return child;
-      const found = child.querySelector(sel);
-      if (found) return found;
-    }
-    return null;
-  }
-}
-
-Object.defineProperty(MockNode.prototype, "moveBefore", {
-  configurable: true,
-  get() {
-    if (moveBeforeMode === "absent") return undefined;
-    return function moveBefore(node, refNode) {
-      if (moveBeforeMode === "throw") {
-        throw new Error("HierarchyRequestError: simulated moveBefore rejection");
-      }
-      if (!this.isConnected || !node.isConnected) {
-        throw new Error("HierarchyRequestError: moveBefore requires both nodes to be connected");
-      }
-      const oldParent = node.parentNode;
-      const tileRoot = doc.querySelector("#ws-tile-root");
-      if (node.id === "ws-pod-preview-host") {
-        hostEvents.push({
-          op: "moveBefore",
-          refNode,
-          oldParentId: oldParent ? (oldParent.id || oldParent.className) : "",
-          newParentId: this.id || this.className,
-          oldParentConnected: Boolean(oldParent && oldParent.isConnected),
-          newParentConnected: Boolean(this.isConnected),
-          oldParentInTileRoot: Boolean(tileRoot && oldParent && tileRoot.contains(oldParent)),
-          newParentInTileRoot: Boolean(tileRoot && tileRoot.contains(this)),
-          nodeConnected: Boolean(node.isConnected),
-        });
-      }
-      if (oldParent) {
-        const idx = oldParent.childNodes.indexOf(node);
-        if (idx >= 0) oldParent.childNodes.splice(idx, 1);
-      }
-      node.parentNode = this;
-      node.parentElement = this;
-      if (refNode === null || refNode === undefined) {
-        this.childNodes.push(node);
-      } else {
-        const rIdx = this.childNodes.indexOf(refNode);
-        if (rIdx < 0) throw new Error("NotFoundError");
-        this.childNodes.splice(rIdx, 0, node);
-      }
-    };
-  },
-});
-
-const doc = new MockNode("#document", null);
-doc.ownerDocument = doc;
-doc.createElement = (tag) => new MockNode(tag, doc);
-doc.body = new MockNode("body", doc);
-doc.appendChild(doc.body);
-
-const pane = new MockNode("aside", doc);
-pane.id = "workspace-pane";
-pane.clientWidth = 820;
-doc.body.appendChild(pane);
-
-const resizerEl = new MockNode("div", doc);
-resizerEl.id = "workspace-resizer";
-doc.body.appendChild(resizerEl);
-
-const mainEl = new MockNode("main", doc);
-mainEl.id = "main";
-doc.body.appendChild(mainEl);
-
-const store = new Map();
-const podObj = { id: "pod-1", locked: false, vm_status: { tmux_active: true } };
-let narrowMode = false;
-
+const podObj = { id: "pod-1", locked: false };
 const sandbox = {
-  WS_TILE_LAYOUT_KEY: "ratchet.wsTileLayout",
-  WS_TILE_RATIO_MIN: 0.15,
-  WS_TILE_RATIO_MAX: 0.85,
-  WS_TILE_WIDE_SPLIT_MIN_PX: 720,
-  WS_VALID_TOOLS: ["files", "terminal", "preview"],
-  wsTileNodeSeq: 0,
-  document: doc,
   window: { innerWidth: 1440, addEventListener() {} },
-  CSS: { escape: (s) => String(s) },
-  requestAnimationFrame: () => {},
-  state: {
-    pods: [podObj],
-    wsTileRoot: null,
-    wsLastFocusedTool: "preview",
-    podPreviewEnabled: true,
-    podPreviewCdpEnabled: false,
-    workspaceSplitPx: null,
-    mobileActivePane: "chat",
-  },
-  $: (sel) => doc.querySelector(sel),
+  state: { pods: [podObj], podPreviewEnabled: true, podPreviewCdpEnabled: false },
   esc: (s) => String(s ?? ""),
   escAttr: (s) => String(s ?? ""),
-  storageGet: (k) => (store.has(k) ? store.get(k) : null),
-  storageSet: (k, v) => { store.set(k, String(v)); },
-  storageRemove: (k) => { store.delete(k); },
-  isNarrowWorkspace: () => narrowMode,
-  workspaceBreakpoint: () => (narrowMode ? "phone" : "wide"),
-  selectedPod: () => podObj,
-  selectedBot: () => null,
-  updateThreadHead: () => {},
-  syncWorkspacePane: () => {},
-  syncResponsiveChatTiling: () => {},
-  applyWorkspaceSplit: () => {},
-  renderWsTopSwitcher: () => "<div>switcher</div>",
-  syncFilesLayoutClasses: () => {},
-  focusActiveTerminal: () => {},
-  fitActiveTerminal: () => {},
+  storageGet: () => null,
+  storageSet: () => {},
   isPodLocked: (p) => Boolean(p && p.locked),
   toast: () => {},
   setInterval: () => 1,
@@ -5859,165 +5420,10 @@ const sandbox = {
     return {};
   },
 };
-
 vm.createContext(sandbox);
-vm.runInContext(process.env.SECTION_1C, sandbox);
-vm.runInContext(process.env.WS_DOM_SECTION, sandbox);
 vm.runInContext(process.env.SECTION_9C, sandbox);
 
 (async () => {
-  // 1. Open Split(preview, terminal)
-  vm.runInContext('openWsTool("preview")', sandbox);
-  vm.runInContext('openWsTool("terminal")', sandbox);
-
-  const tileRoot = doc.querySelector("#ws-tile-root");
-  const toolPark = doc.querySelector("#ws-tool-park");
-  const previewHost = doc.querySelector("#ws-pod-preview-host");
-  const terminalHost = doc.querySelector("#ws-terminal-host");
-  assert.ok(tileRoot && toolPark && previewHost && terminalHost);
-  assert.equal(tileRoot.contains(previewHost), true);
-  assert.equal(tileRoot.contains(terminalHost), true);
-  assert.equal(previewHost.hidden, false);
-  assert.equal(terminalHost.hidden, false);
-
-  // 2. Topology change: Split(preview, terminal) -> close terminal -> Leaf(preview)
-  hostEvents.length = 0;
-  vm.runInContext('closeWsTool("terminal")', sandbox);
-
-  assert.equal(hostEvents.length, 1, "preview host must be moved exactly once during Split -> Leaf collapse");
-  assert.equal(hostEvents[0].op, "moveBefore", "moveBefore must be used instead of appendChild/detach");
-  assert.equal(hostEvents[0].refNode, null);
-  assert.equal(hostEvents[0].oldParentConnected, true, "old leaf body must still be connected when moveBefore runs");
-  assert.equal(hostEvents[0].newParentConnected, true, "new leaf body must already be connected when moveBefore runs");
-  assert.equal(hostEvents[0].oldParentInTileRoot, true, "old leaf body must still be inside #ws-tile-root when moveBefore runs");
-  assert.equal(hostEvents[0].newParentInTileRoot, true, "new leaf body must already be inside #ws-tile-root when moveBefore runs");
-  assert.equal(hostEvents[0].nodeConnected, true);
-  assert.equal(
-    hostEvents.some((e) => e.newParentId === "ws-tool-park" || e.targetId === "ws-tool-park"),
-    false,
-    "#ws-pod-preview-host must NEVER be parked in #ws-tool-park while remaining mounted"
-  );
-  assert.equal(tileRoot.childNodes.length, 1, "old split wrapper must be removed after live hosts move");
-  assert.equal(tileRoot.childNodes[0].classList.contains("ws-tile"), true);
-  assert.equal(tileRoot.contains(previewHost), true);
-  assert.equal(previewHost.hidden, false);
-  assert.equal(terminalHost.parentElement, toolPark, "closed terminal host must be parked in #ws-tool-park");
-  assert.equal(terminalHost.hidden, true);
-
-  // 3. Topology change: Leaf(preview) -> open files -> Split(preview, files), then swap -> Split(files, preview)
-  hostEvents.length = 0;
-  vm.runInContext('openWsTool("files")', sandbox);
-  assert.equal(hostEvents.length, 1);
-  assert.equal(hostEvents[0].op, "moveBefore");
-  assert.equal(hostEvents[0].oldParentInTileRoot, true);
-  assert.equal(hostEvents[0].newParentInTileRoot, true);
-  assert.equal(tileRoot.childNodes.length, 1);
-
-  hostEvents.length = 0;
-  vm.runInContext('const res = applyWsTileDrop(state.wsTileRoot, "preview", "center", "files"); state.wsTileRoot = res.root; applyWorkspaceLayout();', sandbox);
-  assert.equal(hostEvents.length, 1);
-  assert.equal(hostEvents[0].op, "moveBefore");
-  assert.equal(hostEvents[0].oldParentInTileRoot, true);
-  assert.equal(hostEvents[0].newParentInTileRoot, true);
-  assert.equal(tileRoot.contains(previewHost), true);
-
-  // 3b. 3-tile nested split & collapse: Split(files, Split(preview, terminal)) -> close terminal -> Split(files, preview)
-  hostEvents.length = 0;
-  vm.runInContext('state.wsLastFocusedTool = "preview"; openWsTool("terminal");', sandbox);
-  assert.equal(vm.runInContext("collectWsTileLeaves(state.wsTileRoot).length", sandbox), 3);
-  assert.equal(hostEvents.length, 1);
-  assert.equal(hostEvents[0].op, "moveBefore");
-  assert.equal(hostEvents[0].oldParentInTileRoot, true);
-  assert.equal(hostEvents[0].newParentInTileRoot, true);
-  assert.equal(hostEvents.some((e) => e.newParentId === "ws-tool-park"), false);
-
-  hostEvents.length = 0;
-  vm.runInContext('closeWsTool("terminal")', sandbox);
-  assert.equal(vm.runInContext("collectWsTileLeaves(state.wsTileRoot).length", sandbox), 2);
-  assert.equal(hostEvents.length, 1, "3-tile nested collapse must move preview host once");
-  assert.equal(hostEvents[0].op, "moveBefore");
-  assert.equal(hostEvents[0].oldParentInTileRoot, true);
-  assert.equal(hostEvents[0].newParentInTileRoot, true);
-  assert.equal(hostEvents.some((e) => e.newParentId === "ws-tool-park"), false);
-  assert.equal(tileRoot.contains(previewHost), true);
-  assert.equal(terminalHost.parentElement, toolPark);
-
-  // 3c. Narrow <-> Desktop transitions: a narrow window shows tool tiles one at
-  //     a time instead, so the pane hides and parks its hosts (moveBefore).
-  hostEvents.length = 0;
-  narrowMode = true;
-  vm.runInContext("applyWorkspaceLayout();", sandbox);
-  assert.equal(pane.hidden, true);
-  assert.equal(pane.dataset.wsTopologyKey, "HIDDEN");
-  assert.equal(tileRoot.childNodes.length, 0);
-  assert.equal(hostEvents.length, 1);
-  assert.equal(hostEvents[0].op, "moveBefore", "parking on a narrow window must use moveBefore before old child removal");
-  assert.equal(hostEvents[0].oldParentInTileRoot, true);
-  assert.equal(hostEvents[0].oldParentConnected, true);
-  assert.equal(hostEvents[0].newParentId, "ws-tool-park");
-  assert.equal(hostEvents[0].newParentConnected, true);
-  assert.equal(previewHost.parentElement, toolPark);
-  assert.equal(previewHost.hidden, true);
-
-  hostEvents.length = 0;
-  narrowMode = false;
-  vm.runInContext("applyWorkspaceLayout();", sandbox);
-  assert.equal(pane.hidden, false);
-  assert.equal(hostEvents.length, 1);
-  assert.equal(hostEvents[0].op, "moveBefore", "returning to desktop split must moveBefore from #ws-tool-park into live leaf");
-  assert.equal(hostEvents[0].oldParentId, "ws-tool-park");
-  assert.equal(hostEvents[0].oldParentConnected, true);
-  assert.equal(hostEvents[0].newParentInTileRoot, true);
-  assert.equal(hostEvents[0].newParentConnected, true);
-  assert.equal(tileRoot.contains(previewHost), true);
-  assert.equal(previewHost.hidden, false);
-
-  // 3d. Closing the last open tile on desktop (showPane === false):
-  vm.runInContext('closeWsTool("files")', sandbox);
-  assert.equal(vm.runInContext("collectWsTileLeaves(state.wsTileRoot).length", sandbox), 1);
-  hostEvents.length = 0;
-  vm.runInContext('closeWsTool("preview")', sandbox);
-  assert.equal(pane.hidden, true);
-  assert.equal(pane.dataset.wsTopologyKey, "HIDDEN");
-  assert.equal(tileRoot.childNodes.length, 0);
-  assert.equal(hostEvents.length, 1);
-  assert.equal(hostEvents[0].op, "moveBefore", "closing last tile must park preview host via moveBefore before removing old wrapper");
-  assert.equal(hostEvents[0].oldParentInTileRoot, true);
-  assert.equal(hostEvents[0].oldParentConnected, true);
-  assert.equal(hostEvents[0].newParentId, "ws-tool-park");
-  assert.equal(hostEvents[0].newParentConnected, true);
-  assert.equal(previewHost.parentElement, toolPark);
-  assert.equal(previewHost.hidden, true);
-
-  // Re-open Split(files, preview) for step 4 fallback assertions:
-  vm.runInContext('openWsTool("files"); openWsTool("preview");', sandbox);
-  assert.equal(tileRoot.contains(previewHost), true);
-
-  // 4. Fallback when moveBefore is absent (e.g., Firefox / Safari / older Chromium):
-  moveBeforeMode = "absent";
-  hostEvents.length = 0;
-  vm.runInContext('closeWsTool("files")', sandbox);
-  assert.equal(hostEvents.length, 1);
-  assert.equal(hostEvents[0].op, "appendChild", "must fall back cleanly to appendChild when moveBefore is absent");
-  assert.equal(hostEvents[0].targetConnected, true);
-  assert.equal(hostEvents[0].oldParentConnected, true);
-  assert.equal(
-    hostEvents.some((e) => e.targetId === "ws-tool-park"),
-    false,
-    "#ws-pod-preview-host must NEVER be parked in #ws-tool-park on fallback path either"
-  );
-  assert.equal(tileRoot.childNodes.length, 1);
-  assert.equal(tileRoot.contains(previewHost), true);
-
-  // 5. Fallback when moveBefore throws:
-  moveBeforeMode = "throw";
-  hostEvents.length = 0;
-  vm.runInContext('openWsTool("terminal")', sandbox);
-  assert.equal(hostEvents.length, 1);
-  assert.equal(hostEvents[0].op, "appendChild", "must catch moveBefore exception and fall back to appendChild");
-  assert.equal(tileRoot.contains(previewHost), true);
-
-  // 6. Verify lastAuthRetry single-retry guard & explicit reload reset in Section 9c:
   const fakeWin = {};
   const fakeFrame = {
     _src: "",
@@ -6029,19 +5435,21 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
   const fakeOverlay = { innerHTML: "", hidden: true };
   const fakeBody = { dataset: {} };
   const fakeForm = { elements: { port: { value: "3000", focus() {} }, path: { value: "/" } } };
-  previewHost.dataset.podId = "pod-1";
-  previewHost.querySelector = (sel) => {
-    if (sel === "iframe.pod-preview-frame") return fakeFrame;
-    if (sel === ".pod-preview-overlay") return fakeOverlay;
-    if (sel === ".pod-preview-body") return fakeBody;
-    if (sel === "form.pod-preview-bar") return fakeForm;
-    return null;
+  sandbox.__host = {
+    isConnected: true,
+    dataset: { podId: "pod-1", previewView: "T" },
+    querySelector(sel) {
+      if (sel === "iframe.pod-preview-frame") return fakeFrame;
+      if (sel === ".pod-preview-overlay") return fakeOverlay;
+      if (sel === ".pod-preview-body") return fakeBody;
+      if (sel === "form.pod-preview-bar") return fakeForm;
+      return null;
+    },
   };
-
-  vm.runInContext('sidebarPodPreview().podId = "pod-1"; sidebarPodPreview().mode = "iframe";', sandbox);
-  await vm.runInContext('loadPodPreview(sidebarPodPreview(), "pod-1", 3000, "/")', sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "live");
-  assert.equal(vm.runInContext("sidebarPodPreview().lastAuthRetry", sandbox), 0);
+  vm.runInContext('var __pv = getPodPreviewCtrl("T"); __pv.host = __host; __pv.podId = "pod-1"; __pv.mode = "iframe";', sandbox);
+  await vm.runInContext('loadPodPreview(__pv, "pod-1", 3000, "/")', sandbox);
+  assert.equal(vm.runInContext("__pv.status", sandbox), "live");
+  assert.equal(vm.runInContext("__pv.lastAuthRetry", sandbox), 0);
 
   // First auth_required triggers automatic recovery and preserves lastAuthRetry > 0 across the retry load:
   sandbox.authEvent = {
@@ -6051,32 +5459,31 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
   };
   vm.runInContext("onPodPreviewMessage(authEvent)", sandbox);
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "live");
-  assert.ok(vm.runInContext("sidebarPodPreview().lastAuthRetry", sandbox) > 0, "isAuthRetry load must keep cooldown timestamp to prevent loops");
+  assert.equal(vm.runInContext("__pv.status", sandbox), "live");
+  assert.ok(vm.runInContext("__pv.lastAuthRetry", sandbox) > 0, "isAuthRetry load must keep cooldown timestamp to prevent loops");
 
   // Second auth_required inside cooldown stops at "expired" (no infinite loop):
   vm.runInContext("onPodPreviewMessage(authEvent)", sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "expired");
+  assert.equal(vm.runInContext("__pv.status", sandbox), "expired");
 
   // Explicit reload resets lastAuthRetry to 0 on reaching live:
-  await vm.runInContext('loadPodPreview(sidebarPodPreview(), "pod-1", 3000, "/")', sandbox);
-  assert.equal(vm.runInContext("sidebarPodPreview().status", sandbox), "live");
-  assert.equal(vm.runInContext("sidebarPodPreview().lastAuthRetry", sandbox), 0, "explicit loadPodPreview must reset lastAuthRetry on live");
+  await vm.runInContext('loadPodPreview(__pv, "pod-1", 3000, "/")', sandbox);
+  assert.equal(vm.runInContext("__pv.status", sandbox), "live");
+  assert.equal(vm.runInContext("__pv.lastAuthRetry", sandbox), 0, "explicit loadPodPreview must reset lastAuthRetry on live");
+  console.log("ok");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
 });
 `
-
 	cmd := exec.Command(nodeBin, "-e", script)
-	cmd.Env = append(
-		os.Environ(),
-		"SECTION_1C="+section1c,
-		"WS_DOM_SECTION="+wsDomSection,
-		"SECTION_9C="+section9c,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("Workspace moveBefore VM test failed: %v\n%s", err, string(out))
+	cmd.Env = append(os.Environ(), "SECTION_9C="+section9c)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Preview auth retry VM test failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "ok") {
+		t.Fatalf("unexpected output: %s", out)
 	}
 }
 
@@ -6148,7 +5555,7 @@ func TestWorkspaceFileBrowserMultiSelectContextMenuAndDragMove(t *testing.T) {
 	roleSection := sliceSection("function isPodOwner(pod)", "function parsePodAptPackagesInput(text)")
 	resetSection := sliceSection("function resetUnlockedWorkspaceState(podId)", "function applyUnlockedPodState(podId, res)")
 	wsConstsSection := sliceSection("const WS_DRAG_MIME =", "const POD_DRAG_MIME =")
-	wsStateSection := sliceSection("function getWsState(podId)", "function resolveWorkspaceRelative(filePath, rel)")
+	wsStateSection := sliceSection("// Files state comes in two parts:", "function resolveWorkspaceRelative(filePath, rel)")
 	treeRenderSection := sliceSection("function renderWorkspaceTreeRows(ws, pod)", "function renderLineNumberedCode(content, ws)")
 	closeFileSection := sliceSection("function closeWorkspaceFile(ws)", "function pathDepth(p)")
 	treeFetchSection := sliceSection("async function fetchWorkspaceDir(podId, dirPath)", "function applyViewerRetargetInPlace(view)")
@@ -6238,6 +5645,8 @@ function makeEl(tag, opts = {}) {
         if (s === '[contenteditable]:not([contenteditable="false"])' && (this.isContentEditable || (attrs.has("contenteditable") && attrs.get("contenteditable") !== "false"))) return true;
         if ((s === '[contenteditable="true"]' || s === '[contenteditable=""]') && this.isContentEditable) return true;
         if (s.startsWith("#") && this.id === s.slice(1)) return true;
+        if (s === "[hidden]" && this.hidden) return true;
+        if (s === ".ws-files-host[data-files-view]" && classes.has("ws-files-host") && this.dataset.filesView) return true;
         if (s === ".ws-tree-row[data-path]" && classes.has("ws-tree-row") && this.dataset.path) return true;
         if (s === '.ws-tree-row[data-kind="file"]' && classes.has("ws-tree-row") && this.dataset.kind === "file") return true;
         if (s === '.ws-tree-row[data-kind="dir"][data-path]' && classes.has("ws-tree-row") && this.dataset.kind === "dir" && this.dataset.path) return true;
@@ -6314,7 +5723,10 @@ function makeDataTransfer() {
 }
 
 const bodyEl = makeEl("body");
-const filesHostEl = makeEl("div", { id: "ws-files-host" });
+// A Files tile (view "T") showing pod-1.
+const filesTileEl = makeEl("section", { className: "chat-tile tool-tile kind-files", dataset: { tileId: "T" } });
+const filesHostEl = makeEl("div", { className: "ws-files-host files-tile-host", dataset: { filesView: "T", viewPodId: "pod-1" } });
+filesTileEl.appendChild(filesHostEl);
 const treeRailEl = makeEl("div", { className: "ws-tree-rail ws-tree-col" });
 const treeHeaderEl = makeEl("div", { className: "ws-tree-header" });
 const treeTitleTextEl = makeEl("span", { className: "ws-tree-title-text", dataset: { path: "/workspace" } });
@@ -6323,7 +5735,7 @@ const treeScrollEl = makeEl("div", { className: "ws-tree-scroll" });
 treeRailEl.appendChild(treeHeaderEl);
 treeRailEl.appendChild(treeScrollEl);
 filesHostEl.appendChild(treeRailEl);
-bodyEl.appendChild(filesHostEl);
+bodyEl.appendChild(filesTileEl);
 
 const rowDocsDir = makeEl("button", {
   className: "ws-tree-row ws-tree-dir",
@@ -6451,7 +5863,6 @@ function listVfsDir(dir) {
 }
 
 let nextApiOverride = null;
-let filesVisible = true;
 let onRenderWorkspaceTreeIfVisible = null;
 
 const sandbox = {
@@ -6474,10 +5885,6 @@ const sandbox = {
   selectedPod: () => pod1,
   isPodLocked: (p) => Boolean(p && p.locked),
   isModalOpen: () => Boolean(modalState),
-  isWorkspaceFilesVisible: () => filesVisible,
-  isWorkspaceFilesVisibleForPod: (pid) => filesVisible && pid === pod1.id,
-  workspaceFilesHost: () => filesHostEl,
-  hasWsToolDrag: () => false,
   clearChatWorkspaceDropHighlight: () => {},
   renderFilesTreeModeControl: () => '<div class="ws-tree-mode-seg"></div>',
   fileIcon: () => "📄",
@@ -6490,6 +5897,12 @@ const sandbox = {
   },
   renderWorkspacePaneIfVisible: () => {},
   renderWorkspaceAfterMutation: () => {},
+  // The Files tile is shown, so a view render reaches these.
+  renderWorkspacePane: () => {},
+  renderWorkspaceTree: (pod) => {
+    if (typeof onRenderWorkspaceTreeIfVisible === "function") onRenderWorkspaceTreeIfVisible(pod.id);
+  },
+  renderWorkspaceViewer: () => {},
   field: (label, inputHTML) => '<div class="field"><label>' + label + "</label>" + inputHTML + "</div>",
   toast: (msg, kind) => toasts.push({ msg, kind }),
   $: (sel) => {
@@ -6524,14 +5937,14 @@ const sandbox = {
     modalState = null;
   },
   openWorkspaceDirectory: (podId, dirPath) => {
-    const ws = sandbox.getWsState(podId);
+    const ws = sandbox.getFilesView("T", podId);
     ws.filePath = "";
     ws.dirPath = dirPath;
     openedDirs.push({ podId, dirPath });
   },
   openWorkspaceTarget: (podId, path, opts = {}) => {
     openedTargets.push({ podId, path, opts });
-    return sandbox.loadWorkspaceFile(podId, path, opts);
+    return sandbox.loadWorkspaceFile(opts.view || sandbox.getFilesView("T", podId), path, opts);
   },
   api: async (url, init = {}) => {
     const method = (init && init.method) || "GET";
@@ -6659,9 +6072,11 @@ for (const envKey of [
 ]) {
   vm.runInContext(process.env[envKey], sandbox);
 }
+sandbox.__filesHost = filesHostEl;
+vm.runInContext('filesTileHosts.set("T", __filesHost);', sandbox);
 
 (async () => {
-  const ws = sandbox.getWsState(pod1.id);
+  const ws = sandbox.getFilesView("T", pod1.id);
   ws.openDirs.add("/workspace/docs");
   await sandbox.hydrateWorkspaceTree(pod1.id, { force: true });
 
@@ -6687,26 +6102,26 @@ for (const envKey of [
   // -------------------------------------------------------------------------
   // 1. Plain click, Ctrl+Click, Shift+Click range select, Escape clear & DOM rendering
   // -------------------------------------------------------------------------
-  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/api.md", "file", {});
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/api.md", "file", {}, ws);
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual([...ws.selectedPaths], ["/workspace/docs/api.md"]);
   assert.equal(ws.selectionAnchorPath, "/workspace/docs/api.md");
   assert.equal(ws.filePath, "/workspace/docs/api.md", "plain click opens file in viewer");
 
   // Ctrl+Click toggles without navigating away from open viewer:
-  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/notes.md", "file", { ctrlKey: true, preventDefault() {} });
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/notes.md", "file", { ctrlKey: true, preventDefault() {} }, ws);
   assert.deepEqual([...ws.selectedPaths], ["/workspace/docs/api.md", "/workspace/notes.md"]);
   assert.equal(ws.selectionAnchorPath, "/workspace/notes.md");
   assert.equal(ws.filePath, "/workspace/docs/api.md", "Ctrl+Click must NOT change open ws.filePath");
 
   // Cmd+Click (metaKey) toggles item off:
-  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/api.md", "file", { metaKey: true, preventDefault() {} });
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/api.md", "file", { metaKey: true, preventDefault() {} }, ws);
   assert.deepEqual([...ws.selectedPaths], ["/workspace/notes.md"]);
 
   // Shift+Click selects contiguous visible range between anchor (/workspace/docs/api.md) and /workspace/notes.md:
-  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/api.md", "file", {});
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/api.md", "file", {}, ws);
   await new Promise((r) => setTimeout(r, 0));
-  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/notes.md", "file", { shiftKey: true, preventDefault() {} });
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/notes.md", "file", { shiftKey: true, preventDefault() {} }, ws);
   assert.deepEqual([...ws.selectedPaths], [
     "/workspace/docs/api.md",
     "/workspace/docs/guide.md",
@@ -6745,7 +6160,7 @@ for (const envKey of [
   // -------------------------------------------------------------------------
   // 2. Delete key shortcut guards & confirmation modal + post-delete reconciliation
   // -------------------------------------------------------------------------
-  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/todo.txt", "file", {});
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/todo.txt", "file", {}, ws);
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(ws.filePath, "/workspace/todo.txt");
 
@@ -6770,13 +6185,13 @@ for (const envKey of [
   assert.equal(modalState, null);
   plainEditableEl.remove();
 
-  // Hidden files host (isWorkspaceFilesVisible() === false) MUST NOT handle tree shortcuts even with stale focus:
+  // A hidden Files tile MUST NOT handle tree shortcuts even with stale focus:
   rowReadme.focus();
-  filesVisible = false;
+  filesTileEl.hidden = true;
   assert.equal(sandbox.handleWorkspaceTreeKeydown({ key: "Delete", target: rowReadme }), false);
   assert.equal(sandbox.handleWorkspaceTreeKeydown({ key: "Escape", target: rowReadme }), false);
   assert.equal(modalState, null);
-  filesVisible = true;
+  filesTileEl.hidden = false;
 
   // Delete key for Viewer role MUST NOT trigger:
   pod1.member_role = "viewer";
@@ -6819,9 +6234,9 @@ for (const envKey of [
   // 3. Right-click context menu rules (single vs multi-select vs unselected)
   // -------------------------------------------------------------------------
   // Select 2 items via Ctrl+Click:
-  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/guide.md", "file", {});
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/docs/guide.md", "file", {}, ws);
   await new Promise((r) => setTimeout(r, 0));
-  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/notes.md", "file", { ctrlKey: true });
+  sandbox.handleWorkspaceTreeRowClick(pod1, "/workspace/notes.md", "file", { ctrlKey: true }, ws);
   assert.deepEqual([...ws.selectedPaths], ["/workspace/docs/guide.md", "/workspace/notes.md"]);
 
   // Right-click on ALREADY selected item (/workspace/notes.md) preserves multi-selection and offers Delete 2 items (NO Rename!):
@@ -6888,11 +6303,11 @@ for (const envKey of [
   // 4. Rename modal: stem selection, 409 inline error, and open-file ancestor remap
   // -------------------------------------------------------------------------
   // Open /workspace/docs/guide.md in viewer first:
-  await sandbox.loadWorkspaceFile(pod1.id, "/workspace/docs/guide.md");
+  await sandbox.loadWorkspaceFile(ws, "/workspace/docs/guide.md");
   assert.equal(ws.filePath, "/workspace/docs/guide.md");
 
   // Open Rename modal on file /workspace/notes.md -> verify stem selection [0, 5]:
-  sandbox.openWorkspaceRenameModal(pod1, "/workspace/notes.md");
+  sandbox.openWorkspaceRenameModal(pod1, "/workspace/notes.md", ws);
   assert.ok(modalState);
   assert.equal(modalState.title, "Rename");
   assert.equal(renameInputEl.focused, true);
@@ -6911,7 +6326,7 @@ for (const envKey of [
   assert.match(modalErrorEl.textContent, /already exists/);
 
   // Now rename ancestor directory /workspace/docs -> /workspace/handbook while /workspace/docs/guide.md is open!
-  sandbox.openWorkspaceRenameModal(pod1, "/workspace/docs");
+  sandbox.openWorkspaceRenameModal(pod1, "/workspace/docs", ws);
   renameInputEl.value = "handbook";
   await sandbox.submitWorkspaceRename(null);
   assert.equal(modalState, null, "modal closes on successful rename");
@@ -6926,7 +6341,7 @@ for (const envKey of [
   // Multi-select /workspace/src, /workspace/src/sub (descendant!), and /workspace/notes.md:
   ws.selectedPaths = new Set(["/workspace/src", "/workspace/src/sub", "/workspace/notes.md"]);
   const dt = makeDataTransfer();
-  const dragPayload = sandbox.startWorkspaceTreeRowDrag(pod1, "/workspace/src", { dataTransfer: dt });
+  const dragPayload = sandbox.startWorkspaceTreeRowDrag(pod1, "/workspace/src", { dataTransfer: dt }, ws);
   assert.deepEqual([...dragPayload.paths], ["/workspace/src", "/workspace/notes.md"], "descendant /workspace/src/sub must be deduped from drag payload");
   assert.equal(dt.types.includes("application/x-ratchet-ws-paths"), true);
 
@@ -6986,7 +6401,7 @@ for (const envKey of [
   // Remove colliding file in VFS and confirm again -> succeeds, moves both into /workspace/archive, expands /workspace/archive:
   vfsFiles.delete("/workspace/archive/notes.md");
   // Open /workspace/src/app.js in viewer before confirming so we verify ancestor move remaps ws.filePath!
-  await sandbox.loadWorkspaceFile(pod1.id, "/workspace/src/app.js");
+  await sandbox.loadWorkspaceFile(ws, "/workspace/src/app.js");
   assert.equal(ws.filePath, "/workspace/src/app.js");
 
   await sandbox.confirmWorkspaceMove();
@@ -8051,7 +7466,7 @@ func TestContextMenuAndWorkspaceContextMenuScrollIsolationVM(t *testing.T) {
 	ctxMenuSection := sliceSection("let contextMenu = null;", "function upsertBotOrTaskInPods(")
 	botMenuSection := sliceSection("function openBotMenu(trigger, point = null)", "function reportAvatarShader(result)")
 	wsConstsSection := sliceSection("const WS_DRAG_MIME =", "const POD_DRAG_MIME =")
-	wsStateSection := sliceSection("function getWsState(podId)", "function resolveWorkspaceRelative(filePath, rel)")
+	wsStateSection := sliceSection("// Files state comes in two parts:", "function resolveWorkspaceRelative(filePath, rel)")
 	dragPredsSection := sliceSection("function hasWsPathDrag(e)", "function resolveWorkspaceUploadTargetDir(e, ws)")
 	wsOpsSection := sliceSection("// ---- Workspace multi-select, context menu, modals & drag-move", "function wireWorkspaceDragDrop()")
 
@@ -8220,6 +7635,10 @@ function makeEl(tag, opts = {}) {
       if (s === ".ws-tree-row[data-path]") {
         return classes.has("ws-tree-row") && Boolean(this.dataset.path);
       }
+      if (s === ".ws-files-host[data-files-view]") {
+        return classes.has("ws-files-host") && Boolean(this.dataset.filesView);
+      }
+      if (s === "[hidden]") return Boolean(this.hidden);
       if (s.startsWith("#")) return this.id === s.slice(1);
       if (s.startsWith(".") && !s.includes("[") && !s.includes(":") && !s.includes(" ")) {
         return classes.has(s.slice(1));
@@ -8315,9 +7734,9 @@ chatTileEl.appendChild(threadEl);
 mainEl.appendChild(chatTileEl);
 appEl.appendChild(mainEl);
 
-// Workspace file browser hierarchy: #workspace-pane > #ws-files-host > (.ws-tree-rail > .ws-tree-scroll > .ws-tree-row) + (.ws-viewer-col > .ws-viewer-scroll)
-const wsPaneEl = makeEl("aside", { id: "workspace-pane", className: "workspace-pane" });
-const wsFilesHostEl = makeEl("div", { id: "ws-files-host", className: "ws-files-host" });
+// A Files tile: .chat-tile > .ws-files-host.files-tile-host > (.ws-tree-rail > .ws-tree-scroll > .ws-tree-row) + (.ws-viewer-col > .ws-viewer-scroll)
+const wsPaneEl = makeEl("section", { className: "chat-tile tool-tile kind-files", dataset: { tileId: "T" } });
+const wsFilesHostEl = makeEl("div", { className: "ws-files-host files-tile-host", dataset: { filesView: "T", viewPodId: "pod-1" } });
 const wsTreeRailEl = makeEl("div", { className: "ws-tree-rail ws-tree-col" });
 let wsTreeScrollEl = makeEl("div", { className: "ws-tree-scroll" });
 const rowNotes = makeEl("button", {
@@ -8373,8 +7792,6 @@ const sandbox = {
   isPodLocked: (p) => Boolean(p && p.locked),
   selectedPod: () => pod1,
   isModalOpen: () => false,
-  isWorkspaceFilesVisible: () => true,
-  workspaceFilesHost: () => wsFilesHostEl,
   renderWorkspaceTreeIfVisible: () => {},
   storageGet: () => null,
   storageSet: () => {},
@@ -8506,7 +7923,9 @@ assert.equal(getOpenMainMenu(), null, "document-level scroll must dismiss openCo
 // =============================================================================
 // Part 2: File browser right-click context menu (handleWorkspaceTreeContextMenu)
 // =============================================================================
-const ws = sandbox.getWsState(pod1.id);
+sandbox.__filesHost = wsFilesHostEl;
+vm.runInContext('filesTileHosts.set("T", __filesHost);', sandbox);
+const ws = sandbox.getFilesView("T", pod1.id);
 ws.hydratedTree = true;
 ws.selectedPaths = new Set(["/workspace/notes.md"]);
 
@@ -8546,7 +7965,7 @@ docHub.dispatch("scroll", { target: wsTreeScrollEl });
 assert.equal(getOpenWsMenu(), null, "scrolling .ws-tree-scroll must dismiss ws-context-menu");
 assert.equal(docHub.listenerCount("scroll", true), 0, "ws scroll listener removed on close");
 
-// Also verify after tree re-render detaches rowNotes (and even replaces .ws-tree-scroll inside #ws-files-host):
+// Also verify after tree re-render detaches rowNotes (and even replaces .ws-tree-scroll inside the Files host):
 wsMenu = openWsMenu(rowNotes);
 rowNotes.remove();
 wsTreeScrollEl.remove();
@@ -8565,10 +7984,10 @@ assert.equal(getOpenWsMenu(), wsMenu, "chat/thought scroll after tree rebuild mu
 docHub.dispatch("scroll", { target: wsTreeScrollEl });
 assert.equal(getOpenWsMenu(), null, "scrolling rebuilt .ws-tree-scroll must dismiss ws-context-menu");
 
-// Scrolling ancestor #ws-files-host also dismisses:
+// Scrolling the ancestor Files host also dismisses:
 wsMenu = openWsMenu(rowNotes2);
 docHub.dispatch("scroll", { target: wsFilesHostEl });
-assert.equal(getOpenWsMenu(), null, "scrolling #ws-files-host must dismiss ws-context-menu");
+assert.equal(getOpenWsMenu(), null, "scrolling the Files host must dismiss ws-context-menu");
 
 // 2d. window "resize", Escape keydown, and outside pointerdown still dismiss ws-context-menu cleanly.
 wsMenu = openWsMenu(rowNotes2);
@@ -9502,7 +8921,7 @@ func TestWorkspaceVideoPreviewIconAndSpacebarPTT(t *testing.T) {
 
 	escSection := sliceSection("const ESC_MAP =", "function num(")
 	interactiveSection := sliceSection("function isFormOrInteractiveElement(el)", "function formatModalFooterAttrs(attrs)")
-	iconSection := sliceSection("const WS_VIDEO_EXT_RE =", "// Workspace tool visibility & singleton tiling")
+	iconSection := sliceSection("const WS_VIDEO_EXT_RE =", "// ---- Explicit Files Tree / File Viewer Layout")
 	bodySection := sliceSection("function workspaceImagePreviewURL(file, ws)", "function renderViewerTargetBadge(ws)")
 	viewerSection := sliceSection("// Update only the File Viewer column", "function revealWorkspacePath(host, ws)")
 	pauseSection := sliceSection("function pauseHiddenWorkspaceVideos()", "function renderWorkspacePaneIfVisible(podId)")
@@ -9635,14 +9054,10 @@ const sandbox = {
   renderTruncatedBanner: () => "",
   renderMarkdown: (s) => s,
   sanitizeSVGCached: (s) => s,
-  workspaceFilesHost: () => host,
   filesViewHost: () => host,
   filesViewPane: () => null,
-  isSidebarFilesView: () => true,
   renderWorkspacePane: () => { throw new Error("unexpected full rebuild"); },
   $: () => null,
-  applyWorkspaceSplit: () => {},
-  isWorkspaceTerminalVisible: () => false,
   captureWorkspaceFocusWithin: () => null,
   restoreWorkspaceFocusWithin: () => {},
   WS_VIEWER_SCROLL_SEL: ".ws-viewer-scroll",

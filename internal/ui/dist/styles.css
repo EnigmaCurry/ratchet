@@ -1071,287 +1071,9 @@ body.sidebar-collapsed .avatar-tv-caption { display: none; }
 /* -------------------------------------------------------------------- main */
 .main { flex: 1 1 0%; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
 
-/* ------------------------------------------------------- workspace pane */
-/* Slim tall quickbar by default; it widens to a two-column tree+viewer layout
-   when a file is open (see the [data-breakpoint] rules below). */
-.workspace-pane {
-  flex: 0 0 clamp(236px, 16.5vw, 288px);
-  width: clamp(236px, 16.5vw, 288px);
-  border-left: 1px solid var(--border);
-  background: var(--bg-1);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
-}
-.main[hidden], .workspace-pane[hidden] { display: none; }
-
-/* Draggable split handle between Chat and the side panel. */
-.ws-resizer {
-  flex: 0 0 6px;
-  width: 6px;
-  cursor: col-resize;
-  background: transparent;
-  border-left: 1px solid var(--border);
-  position: relative;
-  z-index: 5;
-  transition: background 0.12s;
-}
-.ws-resizer:hover,
-.ws-resizer.is-dragging { background: rgba(79, 156, 249, 0.35); }
-.ws-resizer[hidden] { display: none; }
+/* Resizing a Files tile's tree or the chat grid's splits. */
 body.ws-resizing { cursor: col-resize; user-select: none; }
 body.ws-resizing.ws-resizing-row { cursor: row-resize; }
-
-/* Stable workspace pane skeleton: top tool switcher + recursive singleton tile root + off-layout parking container. */
-.ws-top-switcher {
-  flex: 0 0 auto;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-2);
-  padding: 5px 8px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.ws-view-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-}
-.ws-view-close { margin-left: auto; font-size: 14px; padding: 0 6px; }
-
-.ws-tile-root {
-  flex: 1 1 0%;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.ws-tile-root[hidden],
-.ws-tool-park,
-.ws-tool-park[hidden] {
-  display: none !important;
-}
-
-.ws-tile-split {
-  flex: 1 1 0%;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  overflow: hidden;
-}
-.ws-tile-split.dir-horizontal { flex-direction: row; }
-.ws-tile-split.dir-vertical { flex-direction: column; }
-
-.ws-tile-branch {
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.ws-tile-resizer {
-  flex: 0 0 6px;
-  background: var(--bg-2);
-  position: relative;
-  z-index: 6;
-  transition: background 0.12s ease;
-  touch-action: none;
-}
-.ws-tile-resizer.dir-horizontal {
-  width: 6px;
-  cursor: col-resize;
-  border-left: 1px solid var(--border);
-  border-right: 1px solid var(--border);
-}
-.ws-tile-resizer.dir-vertical {
-  height: 6px;
-  cursor: row-resize;
-  border-top: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-}
-.ws-tile-resizer:hover,
-.ws-tile-resizer.is-dragging {
-  background: rgba(79, 156, 249, 0.42);
-}
-
-.ws-tile {
-  position: relative;
-  flex: 1 1 0%;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-1);
-  overflow: hidden;
-}
-.ws-tile.is-tile-dragging {
-  opacity: 0.72;
-}
-#workspace-pane.is-ws-multi-tile .ws-tile.is-focused::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  z-index: 12;
-  box-shadow: inset 0 0 0 1.5px rgba(79, 156, 249, 0.52);
-}
-
-.ws-tile-head {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  min-height: 28px;
-  padding: 2px 6px 2px 10px;
-  background: var(--bg-1);
-  border-bottom: 1px solid var(--border);
-  user-select: none;
-  -webkit-user-drag: element;
-}
-.ws-tile-head[draggable="true"] { cursor: grab; }
-.ws-tile-head[draggable="true"]:active { cursor: grabbing; }
-#workspace-pane.is-ws-multi-tile .ws-tile.is-focused > .ws-tile-head {
-  background: linear-gradient(90deg, rgba(79, 156, 249, 0.14) 0%, rgba(79, 156, 249, 0.04) 70%, var(--bg-1) 100%);
-  border-bottom-color: rgba(79, 156, 249, 0.36);
-}
-body.ws-narrow .ws-tile-head {
-  display: none;
-}
-
-.ws-tile-badge {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1 1 auto;
-  overflow: hidden;
-}
-.ws-tile-icon {
-  flex: 0 0 auto;
-  font-size: 11.5px;
-  font-family: var(--mono);
-  color: var(--text-dim);
-}
-.ws-tile-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--text-dim);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-#workspace-pane.is-ws-multi-tile .ws-tile.is-focused .ws-tile-title,
-.ws-tile.is-single .ws-tile-title {
-  color: var(--text);
-}
-.ws-tile-status-slot {
-  display: inline-flex;
-  align-items: center;
-  flex: 0 0 auto;
-}
-
-.ws-tile-actions {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  flex: 0 0 auto;
-}
-.ws-tile-close {
-  width: 22px;
-  height: 22px;
-  min-width: 22px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 14px;
-  line-height: 1;
-}
-.ws-tile-close:hover {
-  color: #fff;
-  background: rgba(248, 81, 73, 0.24);
-  border-color: rgba(248, 81, 73, 0.55);
-}
-
-.ws-tile-body {
-  flex: 1 1 0%;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-/* Directional drag-and-drop split & swap preview overlay for workspace tiles */
-.ws-tile-drop-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 45;
-  pointer-events: none;
-}
-.ws-tile-drop-overlay[hidden] {
-  display: none;
-}
-.ws-tile-drop-preview {
-  position: absolute;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 8px;
-  border-radius: 10px;
-  border: 2px solid var(--accent);
-  background: rgba(79, 156, 249, 0.18);
-  box-shadow: inset 0 0 24px rgba(79, 156, 249, 0.18), 0 8px 24px rgba(0, 0, 0, 0.38);
-  backdrop-filter: blur(2px);
-  transition: top 0.08s ease, right 0.08s ease, bottom 0.08s ease, left 0.08s ease, width 0.08s ease, height 0.08s ease;
-}
-.ws-tile-drop-preview.zone-top {
-  top: 6px;
-  left: 6px;
-  right: 6px;
-  height: calc(50% - 9px);
-}
-.ws-tile-drop-preview.zone-bottom {
-  bottom: 6px;
-  left: 6px;
-  right: 6px;
-  height: calc(50% - 9px);
-}
-.ws-tile-drop-preview.zone-left {
-  top: 6px;
-  bottom: 6px;
-  left: 6px;
-  width: calc(50% - 9px);
-}
-.ws-tile-drop-preview.zone-right {
-  top: 6px;
-  bottom: 6px;
-  right: 6px;
-  width: calc(50% - 9px);
-}
-.ws-tile-drop-preview.zone-center {
-  inset: 6px;
-}
-.ws-tile-drop-label {
-  max-width: calc(100% - 12px);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 5px 12px;
-  border-radius: 999px;
-  background: rgba(11, 15, 23, 0.92);
-  border: 1px solid rgba(79, 156, 249, 0.58);
-  color: #eef5ff;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.15px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
-}
 
 .ws-files-host {
   flex: 1 1 auto;
@@ -1615,17 +1337,15 @@ body.ws-narrow .ws-tile-head {
 .pod-preview-note { max-width: 38ch; font-size: 12.5px; line-height: 1.5; color: var(--text-dim); overflow-wrap: anywhere; }
 .pod-preview-note code { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
 .pod-preview-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
-/* While resizers or workspace tiles/pills are being dragged, prevent cross-origin preview iframes from swallowing pointer/drop events. */
+/* While resizers or tiles are being dragged, prevent cross-origin preview iframes from swallowing pointer/drop events. */
 body.ws-resizing .pod-preview-frame,
-body.ws-tool-dragging .pod-preview-frame,
 body.ui-dragging .pod-preview-frame,
 body.ws-resizing .pod-preview-canvas,
-body.ws-tool-dragging .pod-preview-canvas,
 body.ui-dragging .pod-preview-canvas {
   pointer-events: none;
 }
 
-/* A Preview tile in the chat grid: the sidebar's Preview in a tile. Its
+/* A Preview tile in the chat grid. Its
    toolbar follows the tile's width: in a narrow tile the labels and the less
    used controls give way to the port, path and Go. */
 .preview-tile-host {
@@ -1671,36 +1391,6 @@ body.ui-dragging .pod-preview-canvas {
   outline-offset: 2px;
 }
 
-/* Desktop default #workspace-pane widths (only when user hasn't dragged #workspace-resizer). */
-body:not(.ws-narrow) #workspace-pane.has-file:not(.files-docked):not(.has-horizontal-split):not(.has-custom-split) {
-  flex: 0 0 clamp(340px, 28vw, 430px);
-  width: clamp(340px, 28vw, 430px);
-  max-width: calc(100% - 420px);
-}
-body:not(.ws-narrow) #workspace-pane.mode-pod-preview:not(.has-horizontal-split):not(.has-custom-split),
-body:not(.ws-narrow) #workspace-pane.mode-terminal:not(.has-horizontal-split):not(.has-custom-split),
-body:not(.ws-narrow) #workspace-pane.has-vertical-split:not(.has-horizontal-split):not(.has-custom-split) {
-  flex: 0 0 clamp(420px, 34vw, 620px);
-  width: clamp(420px, 34vw, 620px);
-  max-width: calc(100% - 420px);
-}
-body:not(.ws-narrow) #workspace-pane.files-docked.has-file:not(.has-horizontal-split):not(.has-custom-split) {
-  flex: 0 0 calc(232px + clamp(360px, 27vw, 520px));
-  width: calc(232px + clamp(360px, 27vw, 520px));
-  max-width: calc(100% - 420px);
-}
-body:not(.ws-narrow) #workspace-pane.has-horizontal-split:not(.has-custom-split) {
-  flex: 0 0 clamp(640px, 54vw, 1080px);
-  width: clamp(640px, 54vw, 1080px);
-  max-width: calc(100% - 420px);
-}
-
-/* Single-pane mode (body.ws-narrow): only one of Chat / Files / Terminal / Preview is visible at 100% width. */
-body.ws-narrow .main { flex: 1 1 100%; min-width: 0; }
-body.ws-narrow .workspace-pane { flex: 1 1 100%; width: 100%; min-width: 0; max-width: none; border-left: none; }
-body.ws-narrow .ws-resizer { display: none; }
-body.ws-narrow .ws-top-switcher { display: none; }
-
 /* Tree column (always present) + optional inner resizer + File Viewer column. */
 .ws-tree-rail,
 .ws-tree-col,
@@ -1727,32 +1417,32 @@ body.ws-narrow .ws-top-switcher { display: none; }
 .ws-tree-resizer.is-dragging { background: rgba(79, 156, 249, 0.38); }
 .ws-tree-resizer + .ws-viewer-col { border-left: none; }
 
-/* Explicit Files tree/viewer layout driven by #ws-files-host classes (Auto / Docked / Toggle + Collapse). */
-:is(#ws-files-host, .files-tile-host):not(.has-file) .ws-tree-rail {
+/* Explicit Files tree/viewer layout driven by a Files tile host's classes (Auto / Docked / Toggle + Collapse). */
+.files-tile-host:not(.has-file) .ws-tree-rail {
   display: flex;
   flex: 1 1 100%;
   width: 100%;
   min-width: 0;
   max-width: none;
 }
-:is(#ws-files-host, .files-tile-host):not(.has-file) .ws-tree-collapse-btn,
-:is(#ws-files-host, .files-tile-host).files-layout-toggle .ws-tree-collapse-btn,
-:is(#ws-files-host, .files-tile-host).files-layout-docked .ws-tree-preview-btn {
+.files-tile-host:not(.has-file) .ws-tree-collapse-btn,
+.files-tile-host.files-layout-toggle .ws-tree-collapse-btn,
+.files-tile-host.files-layout-docked .ws-tree-preview-btn {
   display: none;
 }
 
 /* Docked side-by-side layout (tree expanded + file open). */
-:is(#ws-files-host, .files-tile-host).has-file.files-layout-docked.tree-visible .ws-tree-rail {
+.files-tile-host.has-file.files-layout-docked.tree-visible .ws-tree-rail {
   display: flex;
   flex: 0 0 clamp(148px, 38%, 232px);
   width: clamp(148px, 38%, 232px);
   min-width: 136px;
   max-width: calc(100% - 126px);
 }
-:is(#ws-files-host, .files-tile-host).has-file.files-layout-docked.tree-visible .ws-tree-resizer {
+.files-tile-host.has-file.files-layout-docked.tree-visible .ws-tree-resizer {
   display: block;
 }
-:is(#ws-files-host, .files-tile-host).has-file.files-layout-docked.tree-visible .ws-viewer-col {
+.files-tile-host.has-file.files-layout-docked.tree-visible .ws-viewer-col {
   display: flex;
   flex: 1 1 0%;
   width: auto;
@@ -1760,23 +1450,23 @@ body.ws-narrow .ws-top-switcher { display: none; }
 }
 
 /* Single-column Files states: Toggle mode OR Docked mode with tree manually collapsed. */
-:is(#ws-files-host, .files-tile-host).has-file:not(.is-side-by-side) .ws-tree-resizer {
+.files-tile-host.has-file:not(.is-side-by-side) .ws-tree-resizer {
   display: none;
 }
-:is(#ws-files-host, .files-tile-host).has-file:not(.is-side-by-side).tree-visible .ws-tree-rail {
+.files-tile-host.has-file:not(.is-side-by-side).tree-visible .ws-tree-rail {
   display: flex;
   flex: 1 1 100%;
   width: 100%;
   min-width: 0;
   max-width: none;
 }
-:is(#ws-files-host, .files-tile-host).has-file:not(.is-side-by-side).tree-visible .ws-viewer-col {
+.files-tile-host.has-file:not(.is-side-by-side).tree-visible .ws-viewer-col {
   display: none;
 }
-:is(#ws-files-host, .files-tile-host).has-file:not(.tree-visible) .ws-tree-rail {
+.files-tile-host.has-file:not(.tree-visible) .ws-tree-rail {
   display: none;
 }
-:is(#ws-files-host, .files-tile-host).has-file:not(.tree-visible) .ws-viewer-col {
+.files-tile-host.has-file:not(.tree-visible) .ws-viewer-col {
   display: flex;
   flex: 1 1 100%;
   width: 100%;
@@ -1785,15 +1475,14 @@ body.ws-narrow .ws-top-switcher { display: none; }
 }
 
 /* Show viewer-header tree expand/toggle button & mode control ONLY when tree rail is hidden. */
-:is(#ws-files-host, .files-tile-host).tree-visible .ws-viewer-col .ws-tree-mode-seg,
-:is(#ws-files-host, .files-tile-host).tree-visible .ws-viewer-col .ws-tree-toggle-btn {
+.files-tile-host.tree-visible .ws-viewer-col .ws-tree-mode-seg,
+.files-tile-host.tree-visible .ws-viewer-col .ws-tree-toggle-btn {
   display: none;
 }
 
 /* Phone (<=640px) always overrides to single-column toggle; hide desktop layout mode selector. */
-:is(#ws-files-host, .files-tile-host)[data-breakpoint="phone"] .ws-tree-mode-seg,
-#workspace-pane[data-breakpoint="phone"] .ws-tree-mode-seg,
-:is(#ws-files-host, .files-tile-host)[data-breakpoint="phone"] .ws-tree-collapse-btn {
+.files-tile-host[data-breakpoint="phone"] .ws-tree-mode-seg,
+.files-tile-host[data-breakpoint="phone"] .ws-tree-collapse-btn {
   display: none;
 }
 
@@ -4834,46 +4523,6 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
 .add-tile-btn:hover,
 .add-tile-btn.is-open { color: var(--text); background: var(--bg-3); }
 
-/* Compact Files/Terminal segmented control (top bar). */
-.ws-view-pill {
-  display: inline-flex;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--border-strong);
-  border-radius: 7px;
-  background: var(--bg-0);
-  flex: 0 0 auto;
-}
-.ws-view-pill-btn {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: none;
-  background: transparent;
-  color: var(--text-dim);
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 3px 9px;
-  border-radius: 5px;
-  cursor: pointer;
-  white-space: nowrap;
-  user-select: none;
-  -webkit-user-drag: element;
-}
-.ws-view-pill-btn[draggable="true"]:active { cursor: grabbing; }
-.ws-view-pill-btn.is-ws-dragging { opacity: 0.65; }
-.ws-view-pill-btn:hover { color: var(--text); }
-.ws-view-pill-btn.active {
-  background: var(--bg-3);
-  color: var(--accent);
-  box-shadow: inset 0 0 0 1px rgba(79, 156, 249, 0.28);
-}
-
-/* Zero-flicker safeguard: with the right sidebar open on wide/medium screens the
-   Files/Terminal/Preview pill lives only in #ws-top-switcher, never in the top bar. */
-body.ws-pane-open:not(.ws-narrow) .header .ws-view-pill { display: none; }
-
 .ws-header {
   flex: 0 0 auto;
   border-bottom: 1px solid var(--border);
@@ -4911,7 +4560,6 @@ body.ws-pane-open:not(.ws-narrow) .header .ws-view-pill { display: none; }
 .ws-crumb.current:hover { background: transparent; }
 .ws-crumb-sep { color: var(--text-faint); }
 .ws-header-actions { display: flex; gap: 4px; flex: 0 0 auto; margin-left: auto; }
-body.ws-narrow .ws-close-wide { display: none; }
 
 .ws-body {
   flex: 1 1 auto;
@@ -5444,11 +5092,11 @@ body.ws-narrow .ws-close-wide { display: none; }
   z-index: 40;
 }
 
-:is(#ws-files-host, .files-tile-host).ws-upload-drag-over {
+.files-tile-host.ws-upload-drag-over {
   position: relative;
   box-shadow: inset 0 0 0 2px rgba(57, 197, 207, 0.7);
 }
-:is(#ws-files-host, .files-tile-host).ws-upload-drag-over::after {
+.files-tile-host.ws-upload-drag-over::after {
   content: attr(data-upload-target);
   position: absolute;
   left: 50%;

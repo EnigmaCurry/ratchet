@@ -12,9 +12,9 @@ import (
 // Preview tiles, run in a VM with the real app.js code (section 9c and the
 // Preview tiles section): a tile pinned to one Pod talks only to that Pod's
 // endpoints while another is selected; a Pod has one Preview tile, and opening
-// Preview for it again focuses that tile; the sidebar hands a Pod's preview
-// over to its tile (Live Chrome joins the running page) and takes it back with
-// "Show here", never both live at once; closing or hiding a tile stops its
+// Preview for it again focuses that tile; a following tile hands a Pod's
+// preview over to a pinned tile (Live Chrome joins the running page) and takes
+// it back with "Show here", never both live at once; closing or hiding a tile stops its
 // keepalive, socket and stage observer; a lock tears down every view of the
 // Pod; show_preview goes to the tile showing the Pod.
 func TestPreviewTilesVM(t *testing.T) {
@@ -43,7 +43,6 @@ func TestPreviewTilesVM(t *testing.T) {
 		`else if (kind === "preview" && isAnyPodPreviewEnabled()) openPreviewTileForPod(podId);`,
 		"if (previewView) disposePreviewTile(previewView);",
 		"  syncFilesTiles();\n  syncPreviewTiles();",
-		"syncPodPreviewView(sidebarPodPreview(), pod);",
 		"reconcilePreviewTileEl(tileEl, leaf, pod);",
 		"teardownPodPreviewsForLock(podId);\n  disposePodTerminals(podId",
 	} {
@@ -77,7 +76,7 @@ const intervals = new Map();
 let nextId = 1;
 const sockets = [];
 const observers = [];
-const calls = { placed: [], toolOpen: 0, focus: 0, renders: 0, unlock: 0, wsView: 0, wsCleanup: 0, revealed: [], narrowShown: [] };
+const calls = { placed: [], focus: 0, renders: 0, unlock: 0, revealed: [], narrowShown: [] };
 const held = [];
 class FakeWS {
   constructor(url) { this.url = url; this.readyState = 1; this.sent = []; this.closed = false; sockets.push(this); }
@@ -117,14 +116,12 @@ function mkHost(viewId) {
   };
   return h;
 }
-const sideHost = mkHost("sidebar");
+// Tiles in the page, as renderMain reconciles them: id -> { leaf, el, host }.
+const mounted = new Map();
 const sb = {
   state: { pods, tileRoot: null, focusedTileId: "", focusedToolTileId: "", podPreviewEnabled: true, podPreviewCdpEnabled: true },
   selectedPodId: "p1",
-  sidebarOpen: true,
-  $: (sel) => (sel === "#workspace-pane" ? { hidden: !sb.sidebarOpen, querySelector: (s) => (s === "#ws-pod-preview-host" ? sideHost : null) } : null),
   selectedPod: () => pods.find((p) => p.id === sb.selectedPodId) || null,
-  isWorkspacePreviewVisible: () => sb.sidebarOpen,
   isPodLocked: (p) => Boolean(p && locked.has(p.id)),
   tileFollowPodId: () => sb.selectedPodId,
   esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
@@ -155,7 +152,6 @@ const sb = {
     addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); },
     body: { classes: new Set(), classList: { toggle(c, on) { on ? sb.document.body.classes.add(c) : sb.document.body.classes.delete(c); }, contains: (c) => sb.document.body.classes.has(c) } },
   },
-  cleanupWsToolDragUI() { calls.wsCleanup++; sb.document.body.classes.delete("ws-tool-dragging"); },
   computeChatTilingCollapsed: () => sb.narrow,
   placeToolTileBeside: (anchor, kind, podId) => { calls.placed.push(kind + ":" + podId); return "N"; },
   syncTileFocusClasses() { calls.focus++; },
@@ -163,23 +159,23 @@ const sb = {
   revealToolTile(id) { calls.revealed.push(id); },
   showNarrowTile(id) { calls.narrowShown.push(id); },
   openUnlockPodModal() { calls.unlock++; },
-  setWorkspaceView() { calls.wsView++; },
-  ensureWorkspaceToolOpen: () => { calls.toolOpen++; },
   isDemoMode: () => false,
-  // What syncWorkspacePane does for Preview.
+  // What renderMain does for Preview: reconcile the tiles in the page, then
+  // syncWorkspacePane's syncPreviewTiles.
   renderMain() {
     calls.renders++;
+    const inTree = new Set(run("collectTileLeaves")(sb.state.tileRoot).map((l) => l.id));
+    for (const m of mounted.values()) {
+      if (m.host.isConnected && inTree.has(m.leaf.id)) run("reconcilePreviewTileEl")(m.el, m.leaf, pods.find((p) => p.id === run("toolTilePodId")(m.leaf)) || null);
+    }
     run("syncPreviewTiles")();
-    const pod = sb.selectedPod();
-    run("disposeOtherPodPreview")(run("sidebarPodPreview")(), pod ? pod.id : "");
-    if (sb.sidebarOpen && pod) run("syncPodPreviewView")(run("sidebarPodPreview")(), pod);
   },
 };
 vm.createContext(sb);
 vm.runInContext(process.env.SEC_CODE, sb);
 const run = (src) => vm.runInContext(src, sb);
 const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r)); };
-const side = () => run("sidebarPodPreview")();
+const side = () => ctrl("S");
 const ctrl = (id) => run("podPreviewCtrls").get(id);
 const tileLeaf = (id, podId, follow) => (follow ? { type: "leaf", id, kind: "preview", podId, follow: true } : { type: "leaf", id, kind: "preview", podId });
 const split = (a, b) => ({ type: "split", id: "s" + a.id + b.id, dir: "horizontal", ratio: 0.5, a, b });
@@ -188,102 +184,117 @@ const chat = { type: "leaf", id: "c1", botId: "bot1", podId: "p1" };
 function mountTile(leaf) {
   const host = mkHost(leaf.id);
   const el = { querySelector: (s) => (s === ".preview-tile-host" ? host : null) };
+  mounted.set(leaf.id, { leaf, el, host });
   run("reconcilePreviewTileEl")(el, leaf, pods.find((p) => p.id === run("toolTilePodId")(leaf)) || null);
   return host;
 }
+// S: a Preview tile following the focused chat's Pod (the selected Pod here).
+const S = tileLeaf("S", "p1", true);
 const liveIntervals = () => intervals.size;
 const openSockets = () => sockets.filter((s) => !s.closed);
 `
 	body1 := `
 (async () => {
-  // ---- The sidebar shows p1 in Live Chrome.
-  run("sidebarPodPreview")().mode = "cdp";
-  run("sidebarPodPreview")().modeExplicit = true;
+  // ---- A following tile S shows p1 (the selected Pod) in Live Chrome.
+  sb.state.tileRoot = split(chat, S);
+  const sideHost = mountTile(S);
+  side().mode = "cdp";
+  side().modeExplicit = true;
   sb.renderMain();
   await flush();
   assert.equal(side().podId, "p1");
-  assert.equal(openSockets().length, 1, "the sidebar's socket");
+  assert.equal(openSockets().length, 1, "the following tile's socket");
   assert.ok(openSockets()[0].url.includes("/api/pods/p1/preview/cdp?port=3000"), openSockets()[0].url);
 
-  // ---- One tile per Pod: a Preview tile for p1 opens beside the chat.
+  // ---- One tile per Pod: opening Preview for p1 focuses the tile showing it.
   run("openPreviewTileForPod")("p1");
-  assert.deepEqual(calls.placed, ["preview:p1"], "a new tile is placed");
+  assert.deepEqual(calls.placed, [], "no second tile for p1");
+  assert.equal(sb.state.focusedToolTileId, "S", "the tile showing p1 takes the focus");
+  // With no tile showing p2, a new one is placed beside the chat.
+  run("openPreviewTileForPod")("p2");
+  assert.deepEqual(calls.placed, ["preview:p2"], "a new tile is placed");
+  calls.placed.length = 0;
+
+  // ---- A tile A pinned to p1 is picked ("Show here"): S hands p1 over.
   const A = tileLeaf("A", "p1");
-  sb.state.tileRoot = split(chat, A);
+  sb.state.tileRoot = split(split(chat, S), A);
   const hostA = mountTile(A);
-  run("podPreviewClaims").set("p1", "A");
-  sb.renderMain();
+  run("showPodPreviewHere")("A", "p1");
   await flush();
-  // The sidebar handed p1 over: its socket closed, the card shown.
   const pvA = ctrl("A");
   assert.equal(pvA.podId, "p1", "the tile shows p1");
-  assert.equal(pvA.mode, "cdp", "the tile carries on in the sidebar's mode");
-  assert.equal(side().podId, "", "the sidebar let go of p1");
+  assert.equal(pvA.mode, "cdp", "the tile carries on in the other tile's mode");
+  assert.equal(side().podId, "", "S let go of p1");
   assert.equal(sideHost.dataset.elsewhere, "A");
-  assert.ok(sideHost.innerHTML.includes("pod-preview-show-here"), "the sidebar offers Show here");
+  assert.ok(sideHost.innerHTML.includes("pod-preview-show-here"), "S offers Show here");
   assert.equal(openSockets().length, 1, "never two live views of one Pod");
   const tileSock = openSockets()[0];
   assert.ok(tileSock.url.includes("/api/pods/p1/preview/cdp") && !tileSock.url.includes("port="), "the tile joins the running page: " + tileSock.url);
 
-  // Opening Preview for p1 again focuses its tile instead of adding one.
+  // Opening Preview for p1 again focuses the tile showing it, not the first in the tree.
   sb.state.focusedToolTileId = "";
   run("openPreviewTileForPod")("p1");
-  assert.deepEqual(calls.placed, ["preview:p1"], "no second tile for p1");
-  assert.equal(sb.state.focusedToolTileId, "A", "the Pod's tile takes the focus");
+  assert.deepEqual(calls.placed, [], "no second tile for p1");
+  assert.equal(sb.state.focusedToolTileId, "A", "the Pod's showing tile takes the focus");
 
-  // ---- "Show here" in the sidebar takes it back; the tile shows the card.
-  run("showPodPreviewHere")("sidebar", "p1");
+  // ---- "Show here" in S takes it back; A shows the card.
+  run("showPodPreviewHere")("S", "p1");
   await flush();
   assert.equal(side().podId, "p1");
   assert.equal(pvA.podId, "", "the tile let go of p1");
-  assert.equal(hostA.dataset.elsewhere, "sidebar");
+  assert.equal(hostA.dataset.elsewhere, "S");
   assert.equal(openSockets().length, 1, "one live view");
-  assert.ok(!openSockets()[0].url.includes("port="), "the sidebar joins the running page too");
-  // And the tile takes it again.
+  assert.ok(!openSockets()[0].url.includes("port="), "S joins the running page too");
+  // Opening Preview for p1 now focuses S, which shows it, not the pinned tile.
+  sb.state.focusedToolTileId = "";
+  run("openPreviewTileForPod")("p1");
+  assert.equal(sb.state.focusedToolTileId, "S", "the tile showing the Pod wins over one pinned to it");
+  assert.deepEqual(calls.placed, []);
+  // And A takes it again.
   run("showPodPreviewHere")("A", "p1");
   await flush();
   assert.equal(pvA.podId, "p1");
   assert.equal(side().podId, "");
   assert.equal(openSockets().length, 1);
 
-  // ---- Pod targeting: p2 selected, the tile stays on p1 and talks only to p1.
-  sb.selectedPodId = "p2";
+  // ---- Pod targeting: p2 selected, S follows to p2, A stays on p1 and talks only to p1.
   side().mode = "iframe";
   side().modeExplicit = true;
+  sb.selectedPodId = "p2";
   sb.renderMain();
   await flush();
-  assert.equal(side().podId, "p2", "the sidebar shows the selected Pod");
+  assert.equal(side().podId, "p2", "the following tile shows the selected Pod");
   assert.equal(pvA.podId, "p1", "the pinned tile stays on its Pod");
   const tileSockNow = openSockets().find((s) => s.url.includes("/p1/"));
   assert.ok(tileSockNow, "the tile's socket is p1's");
-  // A toolbar button inside the tile acts on the tile's controller.
+  // A toolbar button inside a tile acts on that tile's controller.
   const inTile = { closest: (s) => (s === "[data-preview-view]" ? hostA : null) };
   assert.equal(run("podPreviewCtrlForEl")(inTile), pvA, "an element in the tile finds the tile's controller");
   assert.equal(run("podPreviewCtrlForEl")({ closest: (s) => (s === "[data-preview-view]" ? sideHost : null) }), side());
+  assert.equal(run("podPreviewCtrlForEl")({ closest: () => null }), null, "outside a Preview tile: no controller");
   pvA.status = "live";
   hostA.querySelector("form.pod-preview-bar").elements.port.value = "3000";
   hostA.querySelector("form.pod-preview-bar").elements.path.value = pvA.path;
   run("reloadPodPreview")(run("podPreviewCtrlForEl")(inTile));
   assert.deepEqual(tileSockNow.sent.map((m) => m.type).slice(-1), ["reload"], "reload goes to p1's socket");
   assert.ok(openSockets().every((s) => s === tileSockNow || !s.sent.some((m) => m.type === "reload")), "nothing else was reloaded");
-  // The sidebar (iframe on p2) asked only p2's endpoints; nothing of the tile's went to p2.
+  // S (iframe on p2) asked only p2's endpoints; nothing of A's went to p2.
   assert.ok(apiCalls.some((u) => u.startsWith("/api/pods/p2/preview/sessions")), apiCalls.join(" | "));
-  assert.ok(sockets.every((s) => !s.url.includes("/p2/")), "no socket to p2 from the tile");
-  // The sidebar's keepalive (iframe) is p2's.
+  assert.ok(sockets.every((s) => !s.url.includes("/p2/")), "no socket to p2 from the pinned tile");
+  // S's keepalive (iframe) is p2's.
   const before = apiCalls.length;
   for (const fn of intervals.values()) fn();
   await flush();
-  assert.deepEqual(apiCalls.slice(before), ["/api/pods/p2/preview/keepalive POST"], "only p2's keepalive runs (the tile is in Live Chrome)");
+  assert.deepEqual(apiCalls.slice(before), ["/api/pods/p2/preview/keepalive POST"], "only p2's keepalive runs (the pinned tile is in Live Chrome)");
 
-  // ---- show_preview for p1 goes to the tile showing p1, not the sidebar.
+  // ---- show_preview for p1 goes to the tile showing p1; no tile is added.
   sb.selectedPodId = "p1";
   sb.renderMain();
   await flush();
-  const toolOpen = calls.toolOpen;
-  const sentBefore = tileSockNow.sent.length;
+  assert.equal(sideHost.dataset.elsewhere, "A", "back on p1, S shows the card");
   run("handleShowPreviewEvent")({ pod_id: "p1", payload: { port: 3000, path: "/app", mode: "cdp" } });
   await flush();
-  assert.equal(calls.toolOpen, toolOpen, "the sidebar is not opened for a Pod shown in a tile");
+  assert.deepEqual(calls.placed, [], "no tile is added for a Pod shown in a tile");
   assert.ok(openSockets().every((s) => s.url.includes("/p1/")) && openSockets().length === 1, "p1's one socket: " + openSockets().map((s) => s.url).join(" "));
   assert.equal(pvA.podId, "p1");
 
@@ -315,20 +326,21 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   await flush();
   assert.equal(pvA.keepaliveTimer, null, "a hidden tile's keepalive stops");
   assert.equal(pvA.podId, "", "a hidden tile lets go of its Pod");
-  assert.equal(side().podId, "p1", "the sidebar shows it meanwhile");
+  assert.equal(side().podId, "p1", "the other tile of p1 shows it meanwhile");
   hostA.isConnected = true;
   sb.renderMain();
   await flush();
-  assert.equal(pvA.podId, "p1", "shown again, the tile takes it back");
-  // With the sidebar's Preview closed too, the hidden tile still stops.
-  sb.sidebarOpen = false;
+  assert.equal(pvA.podId, "p1", "shown again, the picked tile takes it back");
+  // With every tile of p1 hidden, the hidden tile still stops.
+  sideHost.isConnected = false;
   hostA.isConnected = false;
   sb.renderMain();
   await flush();
-  assert.equal(pvA.keepaliveTimer, null, "a hidden tile's keepalive stops with no sidebar to take over");
+  assert.equal(pvA.keepaliveTimer, null, "a hidden tile's keepalive stops with no tile to take over");
   assert.ok(!pvA.cdpWs, "and it has no socket");
+  assert.equal(side().podId, "", "the hidden S holds nothing either");
   hostA.isConnected = true;
-  sb.sidebarOpen = true;
+  sideHost.isConnected = true;
   sb.renderMain();
   await flush();
   assert.equal(pvA.podId, "p1");
@@ -340,15 +352,16 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   const roA = pvA.stageResizeObserver;
   assert.ok(roA && !roA.disconnected, "the tile observes its stage");
   run("disposePreviewTile")("A");
+  mounted.delete("A");
   assert.ok(sockA.closed, "closing the tile closes its socket");
   assert.equal(pvA.keepaliveTimer, null);
   assert.ok(roA.disconnected, "and its stage observer");
   assert.equal(ctrl("A"), undefined, "its controller is gone");
   assert.equal(run("podPreviewClaims").get("p1"), undefined, "and its claim");
-  sb.state.tileRoot = chat;
+  sb.state.tileRoot = split(chat, S);
   sb.renderMain();
   await flush();
-  assert.equal(side().podId, "p1", "the sidebar shows the Pod again");
+  assert.equal(side().podId, "p1", "the remaining tile shows the Pod again");
   assert.equal(sideHost.dataset.elsewhere, undefined);
 
   // ---- A following tile moves with the focus; the old Pod is let go.
@@ -357,17 +370,17 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   const hostF = mountTile(F);
   sb.renderMain();
   await flush();
+  assert.equal(side().podId, "", "S left the grid and let go");
   const pvF = ctrl("F");
   assert.equal(pvF.podId, "p1");
   pvF.mode = "cdp";
   pvF.modeExplicit = true;
   sb.selectedPodId = "p2";
-  mountTile(F);
   sb.renderMain();
   await flush();
   assert.equal(pvF.podId, "p2", "the following tile moved to p2");
   assert.equal(run("podPreviewHandoffs").get("p1").mode, "cdp", "it left p1's mode for the next view of p1");
-  assert.ok(openSockets().every((s) => !s.url.includes("/p1/")) || side().podId === "p1", "p1 is not left live in the tile");
+  assert.ok(openSockets().every((s) => !s.url.includes("/p1/")), "p1 is not left live in the tile");
   assert.equal(hostF.dataset.previewView, "F");
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
@@ -378,20 +391,21 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   const status = (s, msg) => s.onmessage({ data: JSON.stringify(Object.assign({ type: "status" }, msg)) });
   const post = (source, origin, code) => sb.window.listeners.message.forEach((fn) => fn({ source, origin, data: { source: "ratchet-preview", code } }));
 
-  // ---- The sidebar shows p1 in Live Chrome; a tile T for p1 takes it over.
+  // ---- A following tile S shows p1 in Live Chrome; a tile T pinned to p1 takes it over.
+  sb.state.tileRoot = split(chat, S);
+  const sideHost = mountTile(S);
   side().mode = "cdp";
   side().modeExplicit = true;
   sb.renderMain();
   await flush();
   const T = tileLeaf("T", "p1");
-  sb.state.tileRoot = split(chat, T);
+  sb.state.tileRoot = split(split(chat, S), T);
   const hostT = mountTile(T);
-  run("podPreviewClaims").set("p1", "T");
-  sb.renderMain();
+  run("showPodPreviewHere")("T", "p1");
   await flush();
   const pvT = ctrl("T");
   assert.equal(pvT.podId, "p1");
-  assert.ok(!run("podPreviewHandoffs").has("p1"), "the tile used up the sidebar's hand-over");
+  assert.ok(!run("podPreviewHandoffs").has("p1"), "the tile used up S's hand-over");
   assert.equal(pvT.handoffAttach, false, "the attach flag is reset once used");
   const attachSock = pvT.cdpWs;
   assert.ok(attachSock && !attachSock.url.includes("port="), "a fresh hand-over attaches: " + attachSock.url);
@@ -431,7 +445,7 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   // ---- A hand-over older than the server's grace loads the port as usual.
   run("closePodPreviewCdpWs")(pvT);
   pvT.status = "live";
-  sb.sidebarOpen = false;
+  sideHost.isConnected = false;
   hostT.isConnected = false;
   sb.renderMain();
   await flush();
@@ -452,9 +466,9 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   await flush();
   assert.ok(pvT.cdpWs.url.includes("port=3000") && pvT.cdpWs.url.includes("path=%2Fapp"), "after it, it navigates: " + pvT.cdpWs.url);
   assert.equal(pvT.cdpAttachFallback, null, "and needs no fallback");
-  sb.sidebarOpen = true;
+  sideHost.isConnected = true;
 
-  // ---- The resize listener serves every view, not only the sidebar.
+  // ---- The resize listener serves every tile.
   pvT.viewportMode = "responsive";
   hostT.querySelector(".pod-preview-stage").clientWidth = 640;
   sb.window.listeners.resize.forEach((fn) => fn());
@@ -475,7 +489,7 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   assert.ok(hostT.innerHTML.includes('sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads" referrerpolicy="no-referrer" allow=""'), "the frame is sandboxed");
   assert.ok(!/allow-top-navigation|allow-popups-to-escape/.test(hostT.innerHTML), "and may not navigate the app");
   post(sideHost.frame.contentWindow, side().origin, "pod_asleep");
-  assert.equal(side().status, "asleep", "the sidebar's frame reaches the sidebar");
+  assert.equal(side().status, "asleep", "S's frame reaches S");
   assert.equal(pvT.status, "live", "and not the tile");
   post(hostT.frame.contentWindow, "https://evil.test", "pod_locked");
   assert.equal(pvT.status, "live", "another origin is ignored");
@@ -497,28 +511,29 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   assert.equal(sideHost.frame.src, "about:blank", "the late ticket is not loaded");
   assert.equal(side().keepaliveTimer, null, "and starts no keepalive");
 
-  // ---- "Show here" in the sidebar; the card drops the tile's form handlers.
+  // ---- "Show here" in S; the card drops T's form handlers.
   run("loadPodPreview")(pvT, "p1", 3000, "/app");
   await flush();
   hostT.onsubmit = () => {};
   hostT.onkeydown = () => {};
   sb.selectedPodId = "p1";
-  run("showPodPreviewHere")("sidebar", "p1");
+  sb.renderMain();
+  run("showPodPreviewHere")("S", "p1");
   await flush();
   assert.equal(side().podId, "p1");
-  assert.equal(hostT.dataset.elsewhere, "sidebar");
+  assert.equal(hostT.dataset.elsewhere, "S");
   assert.equal(hostT.onsubmit, null, "the card drops the toolbar's handlers");
   assert.equal(hostT.onkeydown, null);
-  // With the sidebar's Preview closed, the tile shows p1 even under the sidebar's claim.
-  sb.sidebarOpen = false;
-  assert.equal(run("podPreviewOwnerView")("p1"), "T", "a closed sidebar does not hold the Pod");
-  sb.sidebarOpen = true;
-  assert.equal(run("podPreviewOwnerView")("p1"), "sidebar");
-  // The sidebar moves on to p2: its claim ends, so coming back leaves p1 in the tile.
+  // With S out of the page, T shows p1 even under S's claim.
+  sideHost.isConnected = false;
+  assert.equal(run("podPreviewOwnerView")("p1"), "T", "a tile out of the page does not hold the Pod");
+  sideHost.isConnected = true;
+  assert.equal(run("podPreviewOwnerView")("p1"), "S");
+  // S follows on to p2: its claim on p1 ends, so coming back leaves p1 in T.
   sb.selectedPodId = "p2";
   sb.renderMain();
   await flush();
-  assert.equal(run("podPreviewClaims").get("p1"), undefined, "the sidebar's claim ended");
+  assert.equal(run("podPreviewClaims").get("p1"), undefined, "S's claim on p1 ended");
   assert.equal(pvT.podId, "p1");
   sb.selectedPodId = "p1";
   sb.renderMain();
@@ -533,14 +548,14 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   assert.ok(!cardHost.innerHTML.includes('"><img') && !cardHost.innerHTML.includes('"><i>'), "view ids are escaped");
 
   // ---- show_preview steps go to the tile showing the Pod.
-  const toolOpen = calls.toolOpen;
+  const placedBefore = calls.placed.length;
   run("openPodPreviewStepTarget")(pods[0], { port: 3001, path: "/step", mode: "iframe" });
   await flush();
-  assert.equal(calls.toolOpen, toolOpen, "the sidebar is not opened");
+  assert.equal(calls.placed.length, placedBefore, "no tile is added");
   assert.equal(pvT.port, 3001, "the tile loads the step's port");
   assert.equal(pvT.path, "/step");
   assert.ok(hostT.frame.src.includes("p1"));
-  assert.equal(side().podId, "", "the sidebar is untouched");
+  assert.equal(side().podId, "", "S is untouched");
 
   // ---- Opening a tile: refused on a locked Pod; a narrow window gets it too.
   const placed = calls.placed.length;
@@ -552,7 +567,6 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   sb.narrow = true;
   run("openPreviewTileForPod")("p2");
   assert.equal(calls.placed.length, placed + 1, "a narrow window gets the tile too (placeToolTileBeside shows it)");
-  assert.equal(calls.wsView, 0, "no sidebar");
   sb.narrow = false;
 
   // ---- A deleted Pod: its tile lets go, and its choices are forgotten.
@@ -579,11 +593,9 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   const fire = (t, e) => sb.document.listeners[t].forEach((fn) => fn(e));
   fire("dragstart", { target: src });
   assert.ok(sb.document.body.classes.has("ui-dragging"));
-  sb.document.body.classes.add("ws-tool-dragging");
   src.isConnected = false;
   src.l.dragend();
   assert.ok(!sb.document.body.classes.has("ui-dragging"), "a detached source's dragend clears the drag state");
-  assert.equal(calls.wsCleanup, 1, "and the workspace tool drag's");
   fire("dragstart", { target: { addEventListener() {} } });
   fire("pointerdown", {});
   assert.ok(!sb.document.body.classes.has("ui-dragging"), "a later press clears what is left");

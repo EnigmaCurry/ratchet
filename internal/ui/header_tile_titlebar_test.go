@@ -103,8 +103,6 @@ const sb = {
   findTileLeafById: (_r, id) => sb.__leaves.find((l) => l.id === id) || null,
   isToolTileLeaf: (l) => Boolean(l && l.kind),
   toolTilePodId: (l) => l.podId || "",
-  activeWorkspaceView: () => "hidden",
-  getVisibleWsTools: () => [],
   isAnyPodPreviewEnabled: () => false,
   allThreads: () => [{ active_schedule_count: 1 }],
   peekIsPrimaryAudioTab: () => true,
@@ -266,10 +264,13 @@ func TestTileTitleBarsLiveRefreshVM(t *testing.T) {
 	appJS := get("/app.js")
 	css := get("/styles.css")
 
-	// F1 guard: the zero-flicker rule survives, and no selector list ends in a
-	// comma followed by a blank line or a comment (a deleted last selector).
-	if !strings.Contains(css, "body.ws-pane-open:not(.ws-narrow) .header .ws-view-pill { display: none; }") {
-		t.Error("styles.css: the header tool pill must hide while the right pane is open")
+	// F1 guard: the right pane and its header pill are gone for good, and no
+	// selector list ends in a comma followed by a blank line or a comment (a
+	// deleted last selector).
+	for _, gone := range []string{"ws-view-pill", "ws-pane-open", "#workspace-pane", "#workspace-resizer"} {
+		if strings.Contains(css, gone) {
+			t.Errorf("styles.css still has %q", gone)
+		}
 	}
 	lines := strings.Split(css, "\n")
 	for i := 0; i+1 < len(lines); i++ {
@@ -369,7 +370,7 @@ const sb = {
   collectTileLeaves: () => sb.__leaves, getVisibleTileLeaves: () => sb.__leaves,
   findTileLeafById: (_r, id) => sb.__leaves.find((l) => l.id === id) || null,
   isToolTileLeaf: (l) => Boolean(l && l.kind && l.kind !== "chat"),
-  activeWorkspaceView: () => "shown", getVisibleWsTools: () => [], isAnyPodPreviewEnabled: () => false,
+  isAnyPodPreviewEnabled: () => false,
   allThreads: () => [{ active_schedule_count: sb.__scheds }], peekIsPrimaryAudioTab: () => true, updateTtsSpeakingPill: () => {},
 };
 const tiles = new Map();

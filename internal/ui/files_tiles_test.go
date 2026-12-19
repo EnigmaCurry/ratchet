@@ -47,10 +47,10 @@ func TestFilesTilesVM(t *testing.T) {
 	}
 	code := strings.Join([]string{
 		tilesScriptForVM(t),
-		slice("function getWsState(podId)", "function cancelWorkspaceAutoRefresh(ws)"),
+		slice("// Files state comes in two parts:", "function cancelWorkspaceAutoRefresh(ws)"),
 		slice("function renderWorkspacePaneIfVisible(podId)", "function syncWorkspacePane()"),
 		slice("function filterInternalEntries(entries)", "async function ensureWorkspaceDir("),
-		slice("function isAnyFilesViewVisibleForPod(podId)", "function isWorkspaceFilesVisibleForPod(podId)"),
+		slice("function isAnyFilesViewVisibleForPod(podId)", "function workspaceEntriesSignature(entries)"),
 		slice("function placeToolTileBeside(", "// ---- Files tiles ----"),
 		slice("// ---- Files tiles ----", "function renderMain("),
 		slice("// A Pod locked: its Files cache drops", "function resetUnlockedWorkspaceState(podId)"),
@@ -74,23 +74,18 @@ class FakeResizeObserver {
   disconnect() { this.disconnected = true; }
 }
 const listing = (dir) => [{ name: "a.md", path: dir + "/a.md", is_dir: false, size: 1 }, { name: "b.txt", path: dir + "/b.txt", is_dir: false, size: 1 }];
-const sidebarHost = { id: "ws-files-host", dataset: {}, innerHTML: "", isConnected: true, closest: () => null };
 const sb = {
   state: { pods, workspaceByPod: new Map(), filesViews: new Map(), tileRoot: null, focusedTileId: "", focusedToolTileId: "" },
   activeWsContextMenu: null,
   WORKSPACE_AUTOREFRESH_DEBOUNCE_MS: 300,
-  sidebarVisible: false,
   selectedPodId: "p1",
   collapsed: false,
   storageGet: () => null,
   clampWorkspaceGalleryZoom: (n) => n,
   loadPersistedOpenDirsForPod: () => [],
   persistOpenDirsForPod() {}, pruneOpenDir() {},
-  $: (sel) => (sel === "#workspace-pane" ? { hidden: !sb.sidebarVisible } : null),
-  workspaceFilesHost: () => sidebarHost,
   selectedPod: () => pods.find((p) => p.id === sb.selectedPodId) || null,
   isPodLocked: (p) => Boolean(p && locked.has(p.id)),
-  isWorkspaceFilesVisibleForPod: (podId) => sb.sidebarVisible && podId === sb.selectedPodId,
   fetchWorkspaceDir: (podId, dir) => {
     fetches.push(podId + ":" + dir);
     if (gone.has(dir)) return Promise.reject(new Error("404 not found"));
@@ -115,14 +110,12 @@ const sb = {
   flushWorkspaceAutoRefresh() {},
   openWorkspaceTarget: (podId, path, opts) => { opts.view.filePath = path; },
   isDemoMode: () => false,
-  applyWorkspaceSplit() {}, isWorkspaceTerminalVisible: () => false, fitActiveTerminal() {},
   syncFilesViewLayoutFor: (ws) => calls.layout.push(ws.viewId),
   requestAnimationFrame: (fn) => fn(),
   setTimeout: () => 0, clearTimeout() {},
   computeChatTilingCollapsed: () => sb.collapsed,
   showNarrowTile: (id) => calls.narrow.push(id),
   toast: (m) => calls.toast.push(m),
-  setWorkspaceView: (v, o) => calls.wsView.push(v + (o && o.force ? "!" : "")),
   openUnlockPodModal: (id) => calls.unlock.push(id),
   getTileElById: () => null,
   persistTileLayout() {},
@@ -151,10 +144,10 @@ const view = (id, podId) => run("getFilesView")(id, podId);
 
 (async () => {
   // ---- The split: one Pod cache, a view per Files view and Pod.
-  const side = run("getWsState")("p1");
+  const side = view("T0", "p1");
   const v1 = view("T1", "p1");
   const cache = run("getWsPodCache")("p1");
-  assert.equal(side, view("sidebar", "p1"), "getWsState is the sidebar's view");
+  assert.equal(side, view("T0", "p1"), "getFilesView returns the same view for the same tile and Pod");
   assert.equal(v1.dirEntries, cache.dirEntries, "a view reads the Pod cache's listings");
   assert.equal(side.openDirs, v1.openDirs, "every view of a Pod shares its open folders");
   v1.locked = true;
@@ -164,7 +157,7 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   assert.equal(side.filePath, "", "the open file is the view's own");
   assert.equal(cache.filePath, undefined, "the cache holds no view state");
   assert.notEqual(view("T1", "p2").dirEntries, v1.dirEntries, "another Pod has its own cache");
-  assert.deepEqual(Array.from(run("filesViewsOfPod")("p1")).map((w) => w.viewId).sort(), ["T1", "sidebar"]);
+  assert.deepEqual(Array.from(run("filesViewsOfPod")("p1")).map((w) => w.viewId).sort(), ["T0", "T1"]);
   v1.filePath = "";
   sb.state.filesViews.clear();
   sb.state.workspaceByPod.clear();
@@ -182,13 +175,12 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   const va = view("A", "p1"), vb = view("B", "p1");
   assert.equal(va.dirEntries, vb.dirEntries, "the two tiles share the Pod's listing");
 
-  // Different files in each, drawn per tile; the sidebar's view is untouched.
+  // Different files in each, drawn per tile.
   va.filePath = "/workspace/a.md";
   vb.filePath = "/workspace/b.txt";
   run("syncFilesTiles")();
   assert.equal(A.host.innerHTML, "file=/workspace/a.md rows=a.md,b.txt");
   assert.equal(B.host.innerHTML, "file=/workspace/b.txt rows=a.md,b.txt");
-  assert.equal(run("getWsState")("p1").filePath, "");
   // Nothing changed: no re-render, only a layout sync.
   renders.length = 0;
   run("syncFilesTiles")();
@@ -198,7 +190,7 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   const rowIn = (el) => ({ closest: (s) => (s === ".ws-files-host[data-files-view]" ? el.host : null) });
   assert.equal(run("filesViewForEl")(rowIn(A)), va);
   assert.equal(run("filesViewForEl")(rowIn(B)), vb);
-  assert.equal(run("filesViewForEl")({ closest: () => null }), run("getWsState")("p1"), "outside a tile: the sidebar's view of the selected Pod");
+  assert.equal(run("filesViewForEl")({ closest: () => null }), null, "outside a Files tile: no view");
 
   // A refresh (or an auto-refresh) fetches once and redraws both tiles.
   renders.length = 0;
@@ -246,12 +238,12 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   va.filePath = "/workspace/a.md";
   va.selectedPaths.add("/workspace/a.md");
   vb.filePath = "/workspace/b.txt";
-  run("getWsState")("p1").filePath = "/workspace/b.txt";
+  view("Z", "p1").filePath = "/workspace/b.txt";
   run("purgeLockedPodFiles")("p1");
   assert.equal(va.filePath, "", "a tile's view closes its file on lock");
   assert.equal(va.selectedPaths.size, 0, "a tile's selection is cleared on lock");
   assert.equal(vb.filePath, "");
-  assert.equal(run("getWsState")("p1").filePath, "");
+  assert.equal(view("Z", "p1").filePath, "", "a view of a closed tile closes its file too");
   assert.equal(run("getWsPodCache")("p1").locked, true);
   run("getWsPodCache")("p1").locked = false;
   fetches.length = 0;
@@ -315,7 +307,6 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   const filesNow = run("collectTileLeaves")(sb.state.tileRoot).filter((l) => l.kind === "files");
   assert.equal(filesNow.length, 3, "a collapsed grid gets the tile too");
   assert.deepEqual(calls.narrow, [filesNow[2].id], "and a narrow window shows it");
-  assert.deepEqual(calls.wsView, [], "no sidebar");
   assert.deepEqual(calls.toast, []);
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
@@ -333,7 +324,7 @@ const view = (id, podId) => run("getFilesView")(id, podId);
 
 // Pod and view targeting from a Files tile: a tree drag never moves files
 // between Pods; a desktop drop, the Delete key, Escape and the context menu
-// act on the tile's own view and Pod, never on the selected Pod's sidebar view.
+// act on the tile's own view and Pod, never on another tile's view.
 func TestFilesTilesTargetingVM(t *testing.T) {
 	rec := httptest.NewRecorder()
 	Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app.js", nil))
@@ -359,7 +350,7 @@ func TestFilesTilesTargetingVM(t *testing.T) {
 	}
 	code := strings.Join([]string{
 		slice("const WS_DRAG_MIME =", "const WORKSPACE_AUTOREFRESH_DEBOUNCE_MS"),
-		slice("function getWsState(podId)", "function cancelWorkspaceAutoRefresh(ws)"),
+		slice("// Files state comes in two parts:", "function cancelWorkspaceAutoRefresh(ws)"),
 		slice("function hasWsPathDrag(e)", "function clearChatWorkspaceDropHighlight()"),
 		slice("function startWorkspaceTreeRowDrag(", "function wireWorkspaceDragDrop()"),
 		slice("// The Files tile view a drag event is over", "function clearSidebarReorderHighlights()"),
@@ -408,11 +399,9 @@ function mk(tag, cls, dataset, parent, id) {
   if (parent) parent.children.push(el);
   return el;
 }
-function filesHost(viewId, podId, sidebar) {
-  const tile = sidebar ? null : mk("section", "chat-tile tool-tile kind-files", { tileId: viewId, filesView: viewId });
-  const host = sidebar
-    ? mk("div", "ws-files-host", {}, null, "ws-files-host")
-    : mk("div", "ws-files-host files-tile-host", { filesView: viewId, viewPodId: podId }, tile);
+function filesHost(viewId, podId) {
+  const tile = mk("section", "chat-tile tool-tile kind-files", { tileId: viewId, filesView: viewId });
+  const host = mk("div", "ws-files-host files-tile-host", { filesView: viewId, viewPodId: podId }, tile);
   const rail = mk("div", "ws-tree-rail ws-tree-col", {}, host);
   const scroll = mk("div", "ws-tree-scroll", {}, rail);
   const dir = mk("button", "ws-tree-row ws-tree-dir", { path: "/workspace/docs", kind: "dir" }, scroll);
@@ -429,10 +418,6 @@ const sb = {
   storageGet: () => null, clampWorkspaceGalleryZoom: (n) => n, loadPersistedOpenDirsForPod: () => [],
   selectedPod: () => pods[0],
   isPodLocked: () => false,
-  isWorkspaceFilesVisible: () => false,
-  isWorkspaceFilesVisibleForPod: () => false,
-  workspaceFilesHost: () => side.host,
-  $: (sel) => (sel === "#workspace-pane" ? { hidden: true } : null),
   canMutatePodWorkspace: (pod) => Boolean(pod),
   isValidWorkspaceTreeMoveDrop: () => true,
   isValidSelectableWorkspacePath: (p) => typeof p === "string" && p.startsWith("/workspace/"),
@@ -440,7 +425,6 @@ const sb = {
   dedupeWorkspaceDescendantPaths: (p) => p,
   getVisibleWorkspaceTreePaths: () => [],
   parentDir: (p) => p.slice(0, p.lastIndexOf("/")) || "/workspace",
-  hasWsToolDrag: () => false,
   clearChatWorkspaceDropHighlight() {},
   openWorkspaceMoveModal: (pod, paths, dest, view) => calls.move.push({ podId: pod.id, dest, viewId: view && view.viewId }),
   uploadDroppedItemsToWorkspace: (pod, dir, opts) => calls.upload.push({ podId: pod && pod.id, dir, viewId: opts.view && opts.view.viewId }),
@@ -455,11 +439,12 @@ const sb = {
 vm.createContext(sb);
 vm.runInContext(process.env.SEC_CODE, sb);
 const run = (src) => vm.runInContext(src, sb);
-const side = filesHost("sidebar", "p1", true);
+const side = filesHost("U", "p1");
 const T = filesHost("T", "p2");
 run("filesTileHosts").set("T", T.host);
+run("filesTileHosts").set("U", side.host);
 const tileView = run("getFilesView")("T", "p2");
-const sideView = run("getWsState")("p1");
+const sideView = run("getFilesView")("U", "p1");
 const dt = (types, extra = {}) => Object.assign({ types, getData: () => "", dropEffect: "", files: [], items: [] }, extra);
 const ev = (target, dataTransfer, extra = {}) => Object.assign({ target, dataTransfer, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} }, extra);
 const MOVE = run("WS_TREE_MOVE_MIME");
@@ -497,7 +482,7 @@ assert.equal(run("pendingWsModalOp").view, tileView, "and refreshes from the til
 assert.deepEqual(Array.from(run("pendingWsModalOp").paths), ["/workspace/a.txt"]);
 run("pendingWsModalOp = null");
 
-// ---- Escape clears the tile's selection, not the sidebar's.
+// ---- Escape clears the tile's selection, not another tile's.
 sideView.selectedPaths = new Set(["/workspace/x"]);
 e = ev(T.file, null, { key: "Escape" });
 assert.equal(run("handleWorkspaceTreeKeydown")(e), true);

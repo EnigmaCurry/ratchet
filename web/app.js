@@ -31,6 +31,7 @@ import {
   terminalViewIdForTile,
   collectToolTileLeaves,
   findToolTileLeaf,
+  migrateSidebarLayout,
 } from "/tiles.js";
 
 // Ratchet Web UI — a zero-dependency, reactive single-page application.
@@ -134,7 +135,6 @@ const WS_TREE_MIN_PX = 160;
 const WS_TREE_NARROW_MIN_PX = 136;
 const WS_PREVIEW_MIN_SLIVER_PX = 120;
 const WS_TREE_RESIZER_PX = 6;
-let lastWorkspaceBreakpoint = null;
 let lastWorkspaceLayoutKey = null;
 
 function workspaceShellWidth() {
@@ -173,19 +173,16 @@ function syncResponsiveWorkspaceMode() {
   const breakpoint = workspaceBreakpoint();
   const layoutKey = workspaceResponsiveLayoutKey();
   if (lastWorkspaceLayoutKey === layoutKey) {
-    applyWorkspaceSplit();
-    syncFilesLayoutClasses();
+    for (const ws of visibleFilesTileViews()) syncFilesViewLayoutFor(ws);
     syncResponsiveChatTiling();
     requestAnimationFrame(fitActiveTerminal);
     return;
   }
-  const prevBreakpoint = lastWorkspaceBreakpoint;
-  lastWorkspaceBreakpoint = breakpoint;
+  const prevBreakpoint = lastWorkspaceLayoutKey ? lastWorkspaceLayoutKey.split("|")[0] : null;
   lastWorkspaceLayoutKey = layoutKey;
   if ((prevBreakpoint === "phone") !== (breakpoint === "phone")) {
     renderHeader();
   }
-  applyWorkspaceLayout();
   syncWorkspacePane();
   syncResponsiveChatTiling();
   updateThreadHead(selectedBot()); // also re-shows or hides title bars when no bot is selected
@@ -200,18 +197,13 @@ const MIN_CHAT_TILING_MAIN_PX = 640;
 const TILE_BOT_DRAG_MIME = "application/x-ratchet-tile-bot";
 const TILE_TOOL_DRAG_MIME = "application/x-ratchet-tile-tool";
 
-// Right sidebar singleton tiling (Files, Terminal, Preview) & Files tree layout constants.
+// The old right sidebar's stored layout (read once, by migrateSidebarToTilesOnce)
+// & Files tree layout constants.
 const WS_TILE_LAYOUT_KEY = "ratchet.wsTileLayout";
-const WS_TILE_RATIO_MIN = 0.15;
-const WS_TILE_RATIO_MAX = 0.85;
-const WS_TILE_RESIZER_PX = 6;
-const WS_TILE_WIDE_SPLIT_MIN_PX = 720;
-const WS_TOOL_DRAG_MIME = "application/x-ratchet-ws-tool";
-const WS_VALID_TOOLS = ["files", "terminal", "preview"];
+const SIDEBAR_MIGRATED_KEY = "ratchet.sidebarMigrated";
 const FILES_TREE_MODE_KEY = "ratchet.filesTreeMode";
 const FILES_TREE_COLLAPSED_KEY = "ratchet.filesTreeCollapsed";
 const FILES_TREE_WIDTH_KEY = "ratchet.filesTreeWidth";
-let wsTileNodeSeq = 0;
 
 const state = {
   me: null,
@@ -253,8 +245,6 @@ const state = {
   stepUpExpiresAt: 0,
   stepUpHasVaultKey: false, // false for grants from login-only passkeys (no Vault yet)
   oneTimeRecoveryKey: "", // shown once in Security modal after Vault init / key rotation
-  wsTileRoot: null, // singleton binary split tree: null (hidden) | Leaf {type:"leaf",id,tool} | Split {type:"split",id,dir:"horizontal"|"vertical",ratio,a,b}
-  wsLastFocusedTool: "files", // "files" | "terminal" | "preview"
   filesTreeMode: "auto", // "auto" | "docked" | "toggle" (persisted in ratchet.filesTreeMode)
   filesTreeCollapsed: false, // true when docked tree rail is manually collapsed (persisted in ratchet.filesTreeCollapsed)
   filesTreeWidth: null, // custom pixel width of .ws-tree-col in docked mode (persisted in ratchet.filesTreeWidth)
@@ -262,7 +252,6 @@ const state = {
   botToolDots: new Map(), // botId -> { kind, podId, target, tileId }: a file or preview a bot showed that is not on screen
   podPreviewEnabled: false, // from /api/config & /api/me: native <iframe> + standalone tab (RATCHET_PREVIEW_DOMAIN)
   podPreviewCdpEnabled: false, // from /api/config & /api/me: shared live headless Chrome CDP mode
-  workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
   workspaceTreePx: null, // mirror of filesTreeWidth for compatibility
   workspaceByPod: new Map(), // podId -> Files Pod cache (getWsPodCache)
   filesViews: new Map(), // viewId + podId -> Files view (getFilesView)
@@ -399,13 +388,6 @@ function persistSelectedBot() {
 }
 
 // Custom splitter width (integer pixels, or null when the user hasn't set one).
-function workspaceSplitPxInitial() {
-  const v = storageGet("ratchet.workspaceSplitPx");
-  if (v === null || v === "") return null;
-  const n = parseInt(v, 10);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
 function filesTreeModeInitial() {
   const v = storageGet(FILES_TREE_MODE_KEY);
   return v === "docked" || v === "toggle" ? v : "auto";
@@ -478,545 +460,39 @@ function hydrateTileLayout() {
 hydrateTileLayout();
 
 // ---------------------------------------------------------------------------
-// 1c. Right Sidebar Singleton Tiling (Files, Terminal, Preview)
+// 1c. Tool tiles: Preview capability and the old right sidebar's migration
 // ---------------------------------------------------------------------------
-// Tree node contract (strict singleton binary split tree, max 3 leaves):
-//   Tools: "files" | "terminal" | "preview" ("preview" gated on isAnyPodPreviewEnabled())
-//   Leaf:  { type: "leaf", id: string, tool: "files" | "terminal" | "preview" }
-//   Split: { type: "split", id: string, dir: "horizontal" | "vertical", ratio: number, a: WsTileNode, b: WsTileNode }
-//          (`horizontal` = `a` left / `b` right; `vertical` = `a` top / `b` bottom; `ratio` in [0.15, 0.85])
-//   Empty: null (hides #workspace-pane)
 
 function isAnyPodPreviewEnabled(st = state) {
   return Boolean(st && (st.podPreviewEnabled || st.podPreviewCdpEnabled));
 }
 
-function isValidWsTool(tool) {
-  return tool === "files" || tool === "terminal" || tool === "preview";
+// The old right sidebar's dragged width (px), or null.
+function storedSidebarWidthPx() {
+  const v = storageGet("ratchet.workspaceSplitPx");
+  if (v === null || v === "") return null;
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function isAllowedWsTool(tool, allowPreview = isAnyPodPreviewEnabled()) {
-  if (tool === "files" || tool === "terminal") return true;
-  if (tool === "preview") return Boolean(allowPreview);
-  return false;
-}
-
-function wsToolMeta(tool) {
-  if (tool === "terminal") return { icon: ">_", label: "Terminal", htmlLabel: "&gt;_ Terminal" };
-  if (tool === "preview") return { icon: "🌐", label: "Preview", htmlLabel: "🌐 Preview" };
-  return { icon: "📁", label: "Files", htmlLabel: "📁 Files" };
-}
-
-function clampWsTileRatio(raw) {
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return 0.5;
-  return Math.min(WS_TILE_RATIO_MAX, Math.max(WS_TILE_RATIO_MIN, n));
-}
-
-function nextWsTileNodeId(prefix = "ws-tile") {
-  wsTileNodeSeq += 1;
-  return `${prefix}-${wsTileNodeSeq}-${Math.random().toString(36).slice(2, 7)}`;
-}
-
-function createWsTileLeaf(tool, id = "") {
-  if (!isValidWsTool(tool)) return null;
-  return {
-    type: "leaf",
-    id: String(id || nextWsTileNodeId("ws-leaf")),
-    tool,
-  };
-}
-
-function collectWsTileLeaves(node, out = []) {
-  if (!node || typeof node !== "object") return out;
-  if (node.type === "leaf") {
-    out.push(node);
-    return out;
-  }
-  if (node.type === "split") {
-    collectWsTileLeaves(node.a, out);
-    collectWsTileLeaves(node.b, out);
-  }
-  return out;
-}
-
-function findWsTileLeafById(node, tileId) {
-  if (!node || !tileId) return null;
-  if (node.type === "leaf") return node.id === tileId ? node : null;
-  if (node.type === "split") {
-    return findWsTileLeafById(node.a, tileId) || findWsTileLeafById(node.b, tileId);
-  }
-  return null;
-}
-
-function findWsTileLeafByTool(node, tool) {
-  if (!node || !isValidWsTool(tool)) return null;
-  if (node.type === "leaf") return node.tool === tool ? node : null;
-  if (node.type === "split") {
-    return findWsTileLeafByTool(node.a, tool) || findWsTileLeafByTool(node.b, tool);
-  }
-  return null;
-}
-
-function hasHorizontalWsSplit(node) {
-  if (!node || typeof node !== "object") return false;
-  if (node.type === "split") {
-    if (node.dir === "horizontal") return true;
-    return hasHorizontalWsSplit(node.a) || hasHorizontalWsSplit(node.b);
-  }
-  return false;
-}
-
-function replaceWsTileNodeById(node, targetId, replacement) {
-  if (!node) return null;
-  if (node.id === targetId) return replacement;
-  if (node.type !== "split") return node;
-  const nextA = replaceWsTileNodeById(node.a, targetId, replacement);
-  const nextB = replaceWsTileNodeById(node.b, targetId, replacement);
-  if (nextA === node.a && nextB === node.b) return node;
-  return { ...node, a: nextA, b: nextB };
-}
-
-function removeWsTileLeafById(node, tileId) {
-  if (!node) return null;
-  if (node.type === "leaf") return node.id === tileId ? null : node;
-  if (node.type !== "split") return null;
-  const nextA = removeWsTileLeafById(node.a, tileId);
-  const nextB = removeWsTileLeafById(node.b, tileId);
-  if (!nextA && !nextB) return null;
-  if (!nextA) return nextB;
-  if (!nextB) return nextA;
-  if (nextA === node.a && nextB === node.b) return node;
-  return { ...node, a: nextA, b: nextB };
-}
-
-function swapWsTileLeaves(node, leafA, leafB) {
-  if (!node || !leafA || !leafB) return node;
-  if (node.type === "leaf") {
-    if (node.id === leafA.id) return leafB;
-    if (node.id === leafB.id) return leafA;
-    return node;
-  }
-  if (node.type === "split") {
-    const nextA = swapWsTileLeaves(node.a, leafA, leafB);
-    const nextB = swapWsTileLeaves(node.b, leafA, leafB);
-    if (nextA === node.a && nextB === node.b) return node;
-    return { ...node, a: nextA, b: nextB };
-  }
-  return node;
-}
-
-function setWsTileSplitRatio(node, splitId, ratio) {
-  if (!node) return null;
-  const clamped = clampWsTileRatio(ratio);
-  if (node.type === "split") {
-    if (node.id === splitId) return { ...node, ratio: clamped };
-    const nextA = setWsTileSplitRatio(node.a, splitId, clamped);
-    const nextB = setWsTileSplitRatio(node.b, splitId, clamped);
-    if (nextA === node.a && nextB === node.b) return node;
-    return { ...node, a: nextA, b: nextB };
-  }
-  return node;
-}
-
-// Validates and normalizes any workspace tile tree, rejecting unknown tools,
-// pruning duplicate singleton tools, optionally omitting "preview" when
-// allowPreview is false, and collapsing single-child splits cleanly.
-function sanitizeWsTileTree(rawNode, opts = {}) {
-  if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) return null;
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : true;
-  const seenNodeIds = opts.seenNodeIds || new Set();
-  const seenTools = opts.seenTools || new Set();
-  if (rawNode.type === "leaf") {
-    const tool = typeof rawNode.tool === "string" ? rawNode.tool.trim() : "";
-    if (!isAllowedWsTool(tool, allowPreview)) return null;
-    if (seenTools.has(tool)) return null;
-    seenTools.add(tool);
-    let id = typeof rawNode.id === "string" ? rawNode.id.trim() : "";
-    if (!id || seenNodeIds.has(id)) id = nextWsTileNodeId("ws-leaf");
-    seenNodeIds.add(id);
-    return { type: "leaf", id, tool };
-  }
-  if (rawNode.type === "split") {
-    let id = typeof rawNode.id === "string" ? rawNode.id.trim() : "";
-    if (!id || seenNodeIds.has(id)) id = nextWsTileNodeId("ws-split");
-    seenNodeIds.add(id);
-    const dir = rawNode.dir === "horizontal" ? "horizontal" : "vertical";
-    const ratio = clampWsTileRatio(rawNode.ratio);
-    const a = sanitizeWsTileTree(rawNode.a, { allowPreview, seenNodeIds, seenTools });
-    const b = sanitizeWsTileTree(rawNode.b, { allowPreview, seenNodeIds, seenTools });
-    if (!a && !b) return null;
-    if (!a) return b;
-    if (!b) return a;
-    if (
-      a === rawNode.a &&
-      b === rawNode.b &&
-      id === rawNode.id &&
-      dir === rawNode.dir &&
-      ratio === rawNode.ratio
-    ) {
-      return rawNode;
-    }
-    return { type: "split", id, dir, ratio, a, b };
-  }
-  return null;
-}
-
-function effectiveWsTileTree(root = state.wsTileRoot, allowPreview = isAnyPodPreviewEnabled()) {
-  return sanitizeWsTileTree(root, { allowPreview: Boolean(allowPreview) });
-}
-
-function isWorkspaceWideForAdaptiveSplit(opts = {}) {
-  if (typeof opts.paneWidth === "number") {
-    return opts.paneWidth >= WS_TILE_WIDE_SPLIT_MIN_PX;
-  }
-  const pane = typeof $ === "function" ? $("#workspace-pane") : null;
-  if (pane && !pane.hidden && pane.clientWidth > 0) {
-    return pane.clientWidth >= WS_TILE_WIDE_SPLIT_MIN_PX;
-  }
-  if (state && typeof state.workspaceSplitPx === "number") {
-    return state.workspaceSplitPx >= WS_TILE_WIDE_SPLIT_MIN_PX;
-  }
-  return false;
-}
-
-function insertWsToolAdaptively(root, tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
-  const cur = sanitizeWsTileTree(root, { allowPreview });
-  if (!isAllowedWsTool(tool, allowPreview)) return cur;
-  if (findWsTileLeafByTool(cur, tool)) return cur;
-  const newLeaf = createWsTileLeaf(tool);
-  if (!cur) return newLeaf;
-  const isWide = isWorkspaceWideForAdaptiveSplit(opts);
-  if (cur.type === "leaf") {
-    const dir = isWide ? "horizontal" : "vertical";
-    return sanitizeWsTileTree(
-      {
-        type: "split",
-        id: nextWsTileNodeId("ws-split"),
-        dir,
-        ratio: 0.5,
-        a: cur,
-        b: newLeaf,
-      },
-      { allowPreview }
-    );
-  }
-  // 2 -> 3 tiles: split the larger/last leaf orthogonally when wide, or stack vertically when narrow.
-  const pickA = cur.a && cur.a.type === "leaf" && cur.ratio > 0.5;
-  const targetBranch = pickA ? "a" : "b";
-  const targetNode = cur[targetBranch];
-  const childDir = isWide ? (cur.dir === "horizontal" ? "vertical" : "horizontal") : "vertical";
-  const childSplit = {
-    type: "split",
-    id: nextWsTileNodeId("ws-split"),
-    dir: childDir,
-    ratio: 0.5,
-    a: targetNode,
-    b: newLeaf,
-  };
-  let rootRatio = cur.ratio;
-  if (!isWide && cur.dir === "vertical" && targetBranch === "b" && Math.abs(cur.ratio - 0.5) < 0.03) {
-    rootRatio = clampWsTileRatio(1 / 3);
-  }
-  return sanitizeWsTileTree({ ...cur, ratio: rootRatio, [targetBranch]: childSplit }, { allowPreview });
-}
-
-// Canonical structural shape of a workspace tile tree: compares split `dir` and
-// ordered children (flattening collinear same-direction splits, which share the
-// exact same 2D pane topology up to ratios) and leaf `tool`, ignoring ephemeral
-// node `id`s and split `ratio`s.
-function wsTileTreeShape(node) {
-  if (!node || typeof node !== "object") return "";
-  if (node.type === "leaf") {
-    return `L(${String(node.tool || "")})`;
-  }
-  if (node.type === "split") {
-    const dir = node.dir === "horizontal" ? "horizontal" : "vertical";
-    const parts = [];
-    const collect = (n) => {
-      if (n && typeof n === "object" && n.type === "split") {
-        const nDir = n.dir === "horizontal" ? "horizontal" : "vertical";
-        if (nDir === dir) {
-          collect(n.a);
-          collect(n.b);
-          return;
-        }
-      }
-      parts.push(wsTileTreeShape(n));
-    };
-    collect(node.a);
-    collect(node.b);
-    return `S(${dir},${parts.join(",")})`;
-  }
-  return "";
-}
-
-function resolveWsTileDropPlan(root, targetTileId, rawZone, tool, opts = {}) {
-  const allowPreview =
-    opts.allowPreview !== undefined
-      ? Boolean(opts.allowPreview)
-      : isAnyPodPreviewEnabled() || Boolean(findWsTileLeafByTool(root, "preview"));
-  const cur = sanitizeWsTileTree(root, { allowPreview });
-  if (!isAllowedWsTool(tool, allowPreview)) {
-    return { root: cur, changed: false, action: "invalid", previewZone: null, splitZone: null, target: null, existing: null };
-  }
-  if (!cur) {
-    return { root: cur, changed: true, action: "open", previewZone: "center", splitZone: null, target: null, existing: null };
-  }
-  const target =
-    findWsTileLeafById(cur, targetTileId) ||
-    (isValidWsTool(targetTileId) ? findWsTileLeafByTool(cur, targetTileId) : null);
-  if (!target) {
-    return { root: cur, changed: false, action: "noop", previewZone: null, splitZone: null, target: null, existing: null };
-  }
-  if (target.tool === tool) {
-    return { root: cur, changed: false, action: "self", previewZone: null, splitZone: null, target, existing: target };
-  }
-  const existing = findWsTileLeafByTool(cur, tool);
-  const zone = rawZone === "top" || rawZone === "bottom" || rawZone === "left" || rawZone === "right" ? rawZone : "center";
-  if (zone === "center") {
-    if (existing) {
-      return { root: cur, changed: true, action: "swap", previewZone: "center", splitZone: null, target, existing };
-    }
-    // Unopened tool dropped onto center of open tile B: do NOT close B — adaptively split B
-    // so both stay open, and surface the exact adaptive split zone for the live drop overlay!
-    const isWide = isWorkspaceWideForAdaptiveSplit(opts);
-    let adaptiveZone = isWide ? "right" : "bottom";
-    if (isWide && cur.type === "split") {
-      adaptiveZone = cur.dir === "horizontal" ? "bottom" : "right";
-    }
-    return { root: cur, changed: true, action: "split", previewZone: adaptiveZone, splitZone: adaptiveZone, target, existing: null };
-  }
-  if (existing) {
-    const working = removeWsTileLeafById(cur, existing.id);
-    const targetNow = findWsTileLeafById(working, target.id);
-    if (targetNow) {
-      const dir = zone === "left" || zone === "right" ? "horizontal" : "vertical";
-      const newFirst = zone === "left" || zone === "top";
-      const simSplit = {
-        type: "split",
-        id: "sim-ws-split",
-        dir,
-        ratio: 0.5,
-        a: newFirst ? existing : targetNow,
-        b: newFirst ? targetNow : existing,
-      };
-      const simRoot = replaceWsTileNodeById(working, targetNow.id, simSplit);
-      if (wsTileTreeShape(simRoot) === wsTileTreeShape(cur)) {
-        return { root: cur, changed: false, action: "isomorphic", previewZone: null, splitZone: null, target, existing };
-      }
-    }
-  }
-  return { root: cur, changed: true, action: "split", previewZone: zone, splitZone: zone, target, existing };
-}
-
-function applyWsTileDrop(root, targetTileId, rawZone, tool, opts = {}) {
-  const allowPreview =
-    opts.allowPreview !== undefined
-      ? Boolean(opts.allowPreview)
-      : isAnyPodPreviewEnabled() || Boolean(findWsTileLeafByTool(root, "preview"));
-  const plan = resolveWsTileDropPlan(root, targetTileId, rawZone, tool, opts);
-  if (!plan.changed) {
-    return { root: plan.root, changed: false, action: plan.action, previewZone: plan.previewZone };
-  }
-  if (plan.action === "open") {
-    const leaf = createWsTileLeaf(tool);
-    return { root: sanitizeWsTileTree(leaf, { allowPreview }), changed: true, action: "open", previewZone: "center" };
-  }
-  if (plan.action === "swap") {
-    const swapped = sanitizeWsTileTree(swapWsTileLeaves(plan.root, plan.existing, plan.target), { allowPreview });
-    if (wsTileTreeShape(swapped) === wsTileTreeShape(plan.root)) {
-      return { root: plan.root, changed: false, action: "isomorphic", previewZone: null };
-    }
-    return { root: swapped, changed: true, action: "swap", previewZone: "center" };
-  }
-  const sz = plan.splitZone || "bottom";
-  const working = plan.existing ? removeWsTileLeafById(plan.root, plan.existing.id) : plan.root;
-  const targetNow = findWsTileLeafById(working, plan.target.id);
-  if (!targetNow) {
-    const leaf = plan.existing || createWsTileLeaf(tool);
-    const opened = sanitizeWsTileTree(leaf, { allowPreview });
-    if (wsTileTreeShape(opened) === wsTileTreeShape(plan.root)) {
-      return { root: plan.root, changed: false, action: "isomorphic", previewZone: null };
-    }
-    return { root: opened, changed: true, action: "open", previewZone: "center" };
-  }
-  const movedLeaf = plan.existing || createWsTileLeaf(tool);
-  const dir = sz === "left" || sz === "right" ? "horizontal" : "vertical";
-  const newFirst = sz === "left" || sz === "top";
-  const splitNode = {
-    type: "split",
-    id: nextWsTileNodeId("ws-split"),
-    dir,
-    ratio: 0.5,
-    a: newFirst ? movedLeaf : targetNow,
-    b: newFirst ? targetNow : movedLeaf,
-  };
-  const nextRoot = sanitizeWsTileTree(replaceWsTileNodeById(working, targetNow.id, splitNode), { allowPreview });
-  if (wsTileTreeShape(nextRoot) === wsTileTreeShape(plan.root)) {
-    return { root: plan.root, changed: false, action: "isomorphic", previewZone: null };
-  }
-  return { root: nextRoot, changed: true, action: "split", previewZone: plan.previewZone };
-}
-
-// Pure simulation helper: returns true whenever dropping `draggedTool` onto
-// `(targetTileId, zone)` does not change the layout or produces a tree structurally
-// isomorphic to `root` (without mutating state, ID counters, or localStorage).
-function isWsTileDropNoOp(root, draggedTool, targetTileId, zone, opts = {}) {
-  const savedSeq = wsTileNodeSeq;
-  try {
-    const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : true;
-    const cur = sanitizeWsTileTree(root, { allowPreview });
-    const res = applyWsTileDrop(cur, targetTileId, zone, draggedTool, { ...opts, allowPreview });
-    return !res.changed || wsTileTreeShape(res.root) === wsTileTreeShape(cur);
-  } finally {
-    wsTileNodeSeq = savedSeq;
-  }
-}
-
-function persistWsTileLayout() {
-  const focused = isValidWsTool(state.wsLastFocusedTool) ? state.wsLastFocusedTool : "files";
-  storageSet(
-    WS_TILE_LAYOUT_KEY,
-    JSON.stringify({
-      root: state.wsTileRoot,
-      lastFocusedTool: focused,
-    })
-  );
-}
-
-function migrateLegacyWsTileLayout() {
-  const legacyView = storageGet("ratchet.workspaceView");
-  const legacyPrimary = storageGet("ratchet.workspacePrimaryPane");
-  const legacyOrient = storageGet("ratchet.workspaceSplitOrientation");
-  const legacyRatioRaw = storageGet("ratchet.workspaceSplitRatio");
-  const parsedRatio = legacyRatioRaw !== null && legacyRatioRaw !== "" ? parseFloat(legacyRatioRaw) : NaN;
-  const ratio = Number.isFinite(parsedRatio) ? clampWsTileRatio(parsedRatio) : 0.5;
-
-  let view = legacyView;
-  if (!(view === "hidden" || view === "files" || view === "terminal" || view === "split" || view === "preview")) {
-    view = storageGet("ratchet.filesPaneOpen") === "0" ? "hidden" : "files";
-  }
-  if (view === "hidden") {
-    return {
-      root: null,
-      lastFocusedTool: legacyPrimary === "terminal" ? "terminal" : "files",
-    };
-  }
-  if (view === "files" || view === "terminal" || view === "preview") {
-    return {
-      root: createWsTileLeaf(view),
-      lastFocusedTool: view,
-    };
-  }
-  // Legacy #16 "split" used "vertical" for side-by-side and "horizontal" for stacked;
-  // map into #18/#29 split convention ("horizontal" = left/right, "vertical" = top/bottom).
-  const dir = legacyOrient === "vertical" ? "horizontal" : "vertical";
-  return {
-    root: {
-      type: "split",
-      id: nextWsTileNodeId("ws-split"),
-      dir,
-      ratio,
-      a: createWsTileLeaf("files"),
-      b: createWsTileLeaf("terminal"),
-    },
-    lastFocusedTool: legacyPrimary === "terminal" ? "terminal" : "files",
-  };
-}
-
-function hydrateWsTileLayout() {
-  const raw = storageGet(WS_TILE_LAYOUT_KEY);
-  if (raw !== null && raw !== "") {
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "root" in parsed) {
-        if (parsed.root === null || (typeof parsed.root === "object" && !Array.isArray(parsed.root))) {
-          state.wsTileRoot = parsed.root === null ? null : sanitizeWsTileTree(parsed.root, { allowPreview: true });
-          const leaves = collectWsTileLeaves(state.wsTileRoot);
-          state.wsLastFocusedTool =
-            isValidWsTool(parsed.lastFocusedTool) && (!leaves.length || leaves.some((l) => l.tool === parsed.lastFocusedTool))
-              ? parsed.lastFocusedTool
-              : (leaves[0] && leaves[0].tool) || "files";
-          return;
-        }
-      }
-    } catch {
-      /* corrupt JSON: fall through to legacy migration */
-    }
-  }
-  const migrated = migrateLegacyWsTileLayout();
-  state.wsTileRoot = migrated.root;
-  state.wsLastFocusedTool = migrated.lastFocusedTool;
-  persistWsTileLayout();
-}
-
-function openWsTool(tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
-  const cur = effectiveWsTileTree(state.wsTileRoot, allowPreview);
-  if (!isAllowedWsTool(tool, allowPreview)) {
-    return { root: cur, leaf: null, changed: false };
-  }
-  state.wsLastFocusedTool = tool;
-  const existing = findWsTileLeafByTool(cur, tool);
-  if (existing) {
-    persistWsTileLayout();
-    if (!opts.skipRender) {
-      applyWorkspaceLayout();
-      syncWorkspacePane();
-      if (selectedBot()) updateThreadHead(selectedBot());
-    }
-    return { root: cur, leaf: existing, changed: false };
-  }
-  const nextRoot = insertWsToolAdaptively(cur, tool, { ...opts, allowPreview });
-  state.wsTileRoot = nextRoot;
-  persistWsTileLayout();
-  if (!opts.skipRender) {
-    applyWorkspaceLayout();
-    syncWorkspacePane();
-    syncResponsiveChatTiling();
-    if (selectedBot()) updateThreadHead(selectedBot());
-  }
-  return { root: nextRoot, leaf: findWsTileLeafByTool(nextRoot, tool), changed: true };
-}
-
-function closeWsTool(tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
-  const cur = effectiveWsTileTree(state.wsTileRoot, allowPreview);
-  if (!isValidWsTool(tool)) {
-    return { root: cur, changed: false };
-  }
-  const existing = findWsTileLeafByTool(cur, tool);
-  if (!existing) {
-    return { root: cur, changed: false };
-  }
-  const nextRoot = sanitizeWsTileTree(removeWsTileLeafById(cur, existing.id), { allowPreview });
-  state.wsTileRoot = nextRoot;
-  const remaining = collectWsTileLeaves(nextRoot);
-  if (remaining.length > 0 && !remaining.some((l) => l.tool === state.wsLastFocusedTool)) {
-    state.wsLastFocusedTool = remaining[remaining.length - 1].tool;
-  }
-  persistWsTileLayout();
-  if (!opts.skipRender) {
-    applyWorkspaceLayout();
-    syncWorkspacePane();
-    syncResponsiveChatTiling();
-    if (selectedBot()) updateThreadHead(selectedBot());
-  }
-  return { root: nextRoot, changed: true };
-}
-
-function toggleWsTool(tool, opts = {}) {
-  const allowPreview = opts.allowPreview !== undefined ? Boolean(opts.allowPreview) : isAnyPodPreviewEnabled();
-  if (!isAllowedWsTool(tool, allowPreview)) {
-    return { root: effectiveWsTileTree(state.wsTileRoot, allowPreview), changed: false };
-  }
-  const cur = effectiveWsTileTree(state.wsTileRoot, allowPreview);
-  if (findWsTileLeafByTool(cur, tool)) {
-    return closeWsTool(tool, opts);
-  }
-  return openWsTool(tool, opts);
+// Once per browser: the tools the old right sidebar had open move into the
+// grid beside the chats (migrateSidebarLayout), following the focused chat's
+// Pod. The stored sidebar layout is kept, unread from then on. Waits (and runs
+// at the next Pod refresh) while no chat gives a Pod. True when tiles moved.
+function migrateSidebarToTilesOnce() {
+  if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") return false;
+  const res = migrateSidebarLayout(state.tileRoot, storageGet(WS_TILE_LAYOUT_KEY), {
+    podId: tileFollowPodId(),
+    splitPx: storedSidebarWidthPx(),
+    shellWidth: workspaceShellWidth(),
+    allowPreview: isAnyPodPreviewEnabled(),
+  });
+  if (res.status === "wait") return false;
+  storageSet(SIDEBAR_MIGRATED_KEY, "1");
+  if (res.status !== "moved") return false;
+  state.tileRoot = res.root;
+  persistTileLayout();
+  return true;
 }
 
 function computeChatTilingCollapsed() {
@@ -2687,13 +2163,16 @@ function renderHeader() {
   const sseTitle = `SSE: ${state.sse}\nDefault model: ${(me && me.default_model) || "…"}\nSearXNG: ${me && me.searxng_enabled ? "enabled" : "disabled"}\nVoice STT: ${me && me.stt_enabled ? (me.stt_model || "enabled") : "disabled"}\nPhonon TTS: ${me && me.tts_enabled ? (me.tts_default_voice || "enabled") : "disabled"}\nImage Gen: ${imgGenOn ? imgGenModel : "not configured"}\nVault Security: ${vaultReady ? `${me.webauthn_count} hardware key(s)` : "not configured"}`;
   const narrowTile = narrow ? renderNarrowTileHeaderHTML(bot, pod) : { title: "", actions: [] };
   const titleHtml = narrowTile.title;
-  const threadActionItems =
-    bot && pod
-      ? [
-          state.tileCollapsed ? renderTileSwitcher(pod) : renderAddTileButton(pod),
-          ...narrowTile.actions,
-        ].filter(Boolean)
-      : [];
+  // The tile switcher shows on a collapsed grid whenever there is a tile, so
+  // tool tiles stay reachable with no chat; ＋ Tile needs the focused chat's Pod.
+  const tileControl = state.tileCollapsed
+    ? collectTileLeaves(state.tileRoot).length
+      ? renderTileSwitcher(bot && pod ? pod : null)
+      : ""
+    : bot && pod
+      ? renderAddTileButton(pod)
+      : "";
+  const threadActionItems = [tileControl, ...(bot && pod ? narrowTile.actions : [])].filter(Boolean);
   const threadActionsHtml = threadActionItems.length
     ? `<div class="header-thread-actions">${threadActionItems.join("")}</div>`
     : "";
@@ -3030,10 +2509,9 @@ function setSidebarCollapsed(v, opts = {}) {
   }
 
   renderHeader();
-  if (lastWorkspaceBreakpoint !== null) syncResponsiveWorkspaceMode();
+  if (lastWorkspaceLayoutKey !== null) syncResponsiveWorkspaceMode();
   if (window.avatarTV) window.avatarTV.setVisible(!document.hidden);
   syncAvatarTVMeta();
-  applyWorkspaceSplit();
   requestAnimationFrame(fitActiveTerminal);
 }
 function toggleSidebar() {
@@ -3251,29 +2729,13 @@ function purgeLockedPodClientState(podId) {
   purgeLockedPodFiles(podId);
   teardownPodPreviewsForLock(podId);
   disposePodTerminals(podId, { status: "locked" });
-  const paneEl = $("#workspace-pane");
-  const termHost = paneEl && paneEl.querySelector("#ws-terminal-host");
-  if (termHost && termHost.dataset.podId === podId) {
-    if (pod) renderTerminalLocked(termHost, pod);
-    else termHost.innerHTML = "";
-  }
   if (hadSelectedBot) {
     state.selectedBotId = null;
     state.selectedLockedPodId = podId;
     state.mountedBotId = null;
   }
-  const filesHost = workspaceFilesHost();
-  const curSelPod = selectedPod();
-  if (curSelPod && curSelPod.id === podId) {
-    syncWorkspacePane();
-    if (filesHost && filesHost.dataset.podId === podId && !isWorkspaceFilesVisible() && pod) {
-      renderWorkspacePane(pod, getWsState(podId));
-    }
-  } else if (filesHost && filesHost.dataset.podId === podId) {
-    if (curSelPod && isWorkspaceFilesVisible()) syncWorkspacePane();
-    else if (pod) renderWorkspacePane(pod, getWsState(podId));
-    else filesHost.innerHTML = "";
-  }
+  // Files tiles of the Pod show its lock screen.
+  syncFilesTiles();
 }
 
 function renderLockedThreadScreen(pod, bot) {
@@ -8602,7 +8064,7 @@ function updateToolTileHeadEl(tileEl, leaf, pod) {
 // Refresh only a terminal tile's title bar (its connection dot), after its
 // controller changed state.
 function refreshTerminalTileHead(viewId) {
-  if (!viewId || viewId === SIDEBAR_TERMINAL_TILE_ID) return;
+  if (!viewId) return;
   const tileEl = document.querySelector(`#main .chat-tile[data-term-view="${viewId}"]`);
   if (!tileEl) return;
   const leaf = findTileLeafById(state.tileRoot, tileEl.dataset.tileId);
@@ -8818,7 +8280,7 @@ function toggleToolTileFollow(tileId) {
 // and it keeps one view per Pod it has shown (getFilesView), with its own open
 // file or folder, markdown view, selection, scroll and upload status. The
 // Pod's directory listings, open folders and auto-refresh are the Pod cache's,
-// shared with the right sidebar's Files and every other Files tile of the Pod:
+// shared with every other Files tile of the Pod:
 // one fetch updates them all. Its host (.ws-files-host.files-tile-host) says
 // which view it is (data-files-view) and which Pod it shows now
 // (data-view-pod-id); the Files code finds the view from there
@@ -8858,7 +8320,7 @@ function syncFilesTiles() {
   }
 }
 
-// What syncWorkspacePane does for the right sidebar's Files, for one tile.
+// Brings one Files tile up to date with its Pod (syncFilesTiles).
 function syncFilesTileView(ws, pod) {
   if (!isFilesViewVisible(ws)) return;
   const host = filesViewHost(ws);
@@ -8867,19 +8329,6 @@ function syncFilesTileView(ws, pod) {
     lockFilesView(ws);
     if (host.dataset.podId === pod.id && host.dataset.signature === wsSignature(pod, ws) && host.innerHTML !== "") return;
     renderWorkspacePane(pod, ws);
-    return;
-  }
-  if (ws.pendingTarget) {
-    const t = ws.pendingTarget;
-    ws.pendingTarget = null;
-    openWorkspaceTarget(pod.id, t.path, {
-      startLine: t.startLine,
-      endLine: t.endLine,
-      anchor: t.anchor || "",
-      isDir: t.isDir,
-      reveal: true,
-      view: ws,
-    });
     return;
   }
   if (ws.locked && !ws.hydratingTree) {
@@ -8925,7 +8374,6 @@ function lockFilesView(ws) {
   ws.locked = true;
   ws.hydratedTree = false;
   ws.hydratingTree = false;
-  ws.pendingTarget = null;
   ws._revealPath = null;
   if (ws.selectedPaths) ws.selectedPaths.clear();
   ws.selectionAnchorPath = "";
@@ -8972,17 +8420,17 @@ function disposeFilesTile(viewId) {
 // A Preview tile is a Preview view of its own: its view id is the tile's leaf
 // id, with its own controller (getPodPreviewCtrl) and host
 // (.ws-pod-preview-host.preview-tile-host[data-preview-view]). A Pod's preview
-// is shown in one view at a time, the sidebar's or a tile's: the server gives a
-// Pod one headless Chrome viewport, so two Live Chrome views of a Pod would
-// fight over its size, and one rule for both modes keeps it simple. Every
-// other view of that Pod shows where it is, with "Show here" to take it.
-// Which view shows a Pod's preview (podPreviewOwnerView):
-//   1. the view the owner last picked with "Show here" or by opening the
-//      Pod's tile (podPreviewClaims), while it can still show the Pod;
-//   2. else the first Preview tile in the page showing the Pod;
-//   3. else the right sidebar's Preview.
-// So opening a Preview tile takes the Pod's preview out of the sidebar, and
-// closing it (or a narrow window hiding it) gives it back.
+// is shown in one tile at a time: the server gives a Pod one headless Chrome
+// viewport, so two Live Chrome views of a Pod would fight over its size, and
+// one rule for both modes keeps it simple. Every other tile of that Pod shows
+// where it is, with "Show here" to take it.
+// Which tile shows a Pod's preview (podPreviewOwnerView):
+//   1. the tile the owner last picked with "Show here" or by opening the Pod's
+//      tile (podPreviewClaims), while it can still show the Pod;
+//   2. else the tile already holding the Pod's page, so a tile following the
+//      focus onto the Pod does not take it from where it is;
+//   3. else the first Preview tile in the page showing the Pod;
+//   4. else none ("").
 
 const podPreviewClaims = new Map(); // Pod id -> view id the owner picked
 // What a view handing a Pod's preview to another leaves for it (mode and
@@ -8997,41 +8445,29 @@ const POD_PREVIEW_HANDOFF_ATTACH_MS = 50000;
 function previewTileCtrls() {
   const out = [];
   for (const pv of podPreviewCtrls.values()) {
-    if (pv.viewId !== POD_PREVIEW_SIDEBAR_VIEW && pv.host) out.push(pv);
+    if (pv.host) out.push(pv);
   }
   return out;
 }
 
 // The Pod a Preview tile shows now ("" when it is not in the page).
 function previewTileShownPodId(pv) {
-  if (!pv || pv.viewId === POD_PREVIEW_SIDEBAR_VIEW || !pv.host || !pv.host.isConnected) return "";
+  if (!pv || !pv.host || !pv.host.isConnected) return "";
   const leaf = findTileLeafById(state.tileRoot, pv.viewId);
   if (!isToolTileLeaf(leaf) || leaf.kind !== "preview") return "";
   return toolTilePodId(leaf);
 }
 
-function sidebarShowsPreviewOf(podId) {
-  const pane = $("#workspace-pane");
-  if (!pane || pane.hidden || !isWorkspacePreviewVisible()) return false;
-  const pod = selectedPod();
-  return Boolean(pod && pod.id === podId);
-}
-
+// The Preview tile showing podId's preview ("" when none does).
 function podPreviewOwnerView(podId) {
-  if (!podId) return POD_PREVIEW_SIDEBAR_VIEW;
+  if (!podId) return "";
   const claim = podPreviewClaims.get(podId);
-  if (claim === POD_PREVIEW_SIDEBAR_VIEW) {
-    if (sidebarShowsPreviewOf(podId)) return claim;
-    // The sidebar moved on to another Pod: its "Show here" ends, so coming
-    // back does not take the page out of the Pod's tile again.
-    const sel = selectedPod();
-    if (!sel || sel.id !== podId) podPreviewClaims.delete(podId);
-  }
-  if (claim && claim !== POD_PREVIEW_SIDEBAR_VIEW && previewTileShownPodId(podPreviewCtrls.get(claim)) === podId) return claim;
-  for (const leaf of collectToolTileLeaves(state.tileRoot, "preview")) {
-    if (previewTileShownPodId(podPreviewCtrls.get(leaf.id)) === podId) return leaf.id;
-  }
-  return POD_PREVIEW_SIDEBAR_VIEW;
+  if (claim && previewTileShownPodId(podPreviewCtrls.get(claim)) === podId) return claim;
+  const showing = collectToolTileLeaves(state.tileRoot, "preview").filter(
+    (leaf) => previewTileShownPodId(podPreviewCtrls.get(leaf.id)) === podId,
+  );
+  const holding = showing.find((leaf) => podPreviewCtrls.get(leaf.id).podId === podId);
+  return (holding || showing[0] || { id: "" }).id;
 }
 
 // A view gives up its Pod: its page, connection, keepalive and bookmarks go
@@ -9070,17 +8506,13 @@ function adoptPodPreviewHandoff(pv, podId) {
   pv.handoffAttach = h.mode === "cdp" && Date.now() - at < POD_PREVIEW_HANDOFF_ATTACH_MS;
 }
 
-// The card a view shows while its Pod's preview is in another view.
+// The card a tile shows while its Pod's preview is in another tile.
 function renderPodPreviewElsewhere(pv, host, pod, ownerView) {
-  const inSidebar = ownerView === POD_PREVIEW_SIDEBAR_VIEW;
-  const where = inSidebar ? "the right sidebar's Preview" : pv.viewId === POD_PREVIEW_SIDEBAR_VIEW ? "a Preview tile" : "another Preview tile";
-  const goTo = inSidebar
-    ? ""
-    : `<button type="button" class="btn small" data-action="pod-preview-go-to-view" data-view="${escAttr(ownerView)}">Go to it</button>`;
+  const goTo = `<button type="button" class="btn small" data-action="pod-preview-go-to-view" data-view="${escAttr(ownerView)}">Go to it</button>`;
   const html = `
     <div class="pod-preview-elsewhere ws-locked">
       <div class="ws-locked-icon">🌐</div>
-      <div class="ws-locked-title">Shown in ${esc(where)}</div>
+      <div class="ws-locked-title">Shown in another Preview tile</div>
       <div class="pod-preview-note">${esc(pod.display_name || pod.slug)}'s preview is open in one place at a time.</div>
       <div class="pod-preview-actions">
         <button type="button" class="btn small primary" data-action="pod-preview-show-here" data-view="${escAttr(pv.viewId)}" data-pod-id="${escAttr(pod.id)}">Show here</button>${goTo}
@@ -9095,13 +8527,12 @@ function renderPodPreviewElsewhere(pv, host, pod, ownerView) {
   }
 }
 
-// Shows pod in view pv when pv owns it, else the card; used by the sidebar
-// (syncWorkspacePane) and by each Preview tile (syncPreviewTiles).
+// Shows pod in tile pv when pv owns it, else the card (syncPreviewTiles).
 function syncPodPreviewView(pv, pod) {
   const host = podPreviewHost(pv);
   if (!host) return;
   const owner = podPreviewOwnerView(pod.id);
-  if (owner !== pv.viewId) {
+  if (owner && owner !== pv.viewId) {
     releasePodPreviewView(pv, { handoff: pv.podId === pod.id });
     renderPodPreviewElsewhere(pv, host, pod, owner);
     return;
@@ -9138,15 +8569,17 @@ function reconcilePreviewTileEl(tileEl, leaf, pod) {
     // A following tile moved to another Pod.
     releasePodPreviewView(pv, { handoff: true });
   }
+  // A tile now on another Pod gives up its "Show here" claim on the old one,
+  // so coming back leaves that Pod's page where it went meanwhile.
+  for (const [podId, v] of [...podPreviewClaims]) if (v === leaf.id && podId !== pod.id) podPreviewClaims.delete(podId);
   // It is drawn by syncPreviewTiles, from syncWorkspacePane at the end of
   // renderMain, once it is in the page.
 }
 
 // Brings every Preview tile up to date. A tile that is not in the page (a
-// narrow window shows only the focused chat) drops its connection and
-// keepalive: a hidden Live Chrome stream still costs the server a screencast,
-// and its Pod's preview goes back to the sidebar meanwhile. It picks up where
-// it was when it is shown again.
+// narrow window shows one tile) drops its connection and keepalive: a hidden
+// Live Chrome stream still costs the server a screencast. It picks up where it
+// was when it is shown again.
 function syncPreviewTiles() {
   for (const pv of previewTileCtrls()) {
     const leaf = findTileLeafById(state.tileRoot, pv.viewId);
@@ -9163,7 +8596,7 @@ function syncPreviewTiles() {
 // connection, keepalive and stage observer.
 function disposePreviewTile(viewId) {
   const pv = podPreviewCtrls.get(viewId);
-  if (!pv || viewId === POD_PREVIEW_SIDEBAR_VIEW) return;
+  if (!pv) return;
   releasePodPreviewView(pv, { handoff: true });
   pv.host = null;
   podPreviewCtrls.delete(viewId);
@@ -9177,10 +8610,10 @@ function forgetPreviewOfGonePods() {
   for (const podId of [...podPreviewHandoffs.keys()]) if (!live.has(podId)) podPreviewHandoffs.delete(podId);
 }
 
-// "Show here": the view takes its Pod's preview from wherever it is.
+// "Show here": the tile takes its Pod's preview from wherever it is.
 function showPodPreviewHere(viewId, podId) {
-  if (!podId) return;
-  podPreviewClaims.set(podId, viewId || POD_PREVIEW_SIDEBAR_VIEW);
+  if (!podId || !viewId) return;
+  podPreviewClaims.set(podId, viewId);
   renderMain({ scroll: "keep" });
 }
 
@@ -9194,9 +8627,14 @@ function openPreviewTileForPod(podId, opts = {}) {
     openUnlockPodModal(pod.id);
     return "";
   }
+  // The tile showing the Pod's preview, else one pinned to it, else one
+  // following it now.
+  const owner = podPreviewOwnerView(pod.id);
+  const leaves = collectToolTileLeaves(state.tileRoot, "preview");
   const existing =
-    findToolTileLeaf(state.tileRoot, "preview", pod.id) ||
-    collectToolTileLeaves(state.tileRoot, "preview").find((l) => toolTilePodId(l) === pod.id) ||
+    (owner && leaves.find((l) => l.id === owner)) ||
+    leaves.find((l) => !l.follow && l.podId === pod.id) ||
+    leaves.find((l) => toolTilePodId(l) === pod.id) ||
     null;
   if (existing) {
     podPreviewClaims.set(pod.id, existing.id);
@@ -9295,7 +8733,6 @@ function renderMain(opts = {}) {
       updateTileBanner(mainEl.querySelector(".chat-tile"), null, null);
     }
     renderHeader();
-    applyWorkspaceLayout();
     return;
   }
 
@@ -9829,7 +9266,7 @@ function wireComposer(bot, tileElArg = null) {
     });
   }
   const isInternalNonAttachmentDrag = (e) =>
-    hasWsTreeMoveDrag(e) || hasWsPathDrag(e) || hasChatTileBotDrag(e) || hasWsToolDrag(e) || Boolean(activeSidebarDrag);
+    hasWsTreeMoveDrag(e) || hasWsPathDrag(e) || hasChatTileBotDrag(e) || Boolean(activeSidebarDrag);
   composer.addEventListener("dragover", (e) => {
     if (isInternalNonAttachmentDrag(e)) return;
     e.preventDefault();
@@ -12647,7 +12084,7 @@ function isFormOrInteractiveElement(el) {
   if (typeof el.closest === "function") {
     if (
       el.closest(
-        'input, textarea, select, button, summary, video, audio, a[href], [contenteditable="true"], [role="button"], [role="switch"], [role="checkbox"], [role="menuitem"], [role="tab"], [role="textbox"], #ws-terminal-host, .xterm'
+        'input, textarea, select, button, summary, video, audio, a[href], [contenteditable="true"], [role="button"], [role="switch"], [role="checkbox"], [role="menuitem"], [role="tab"], [role="textbox"], .term-tile-host, .xterm'
       )
     ) {
       return true;
@@ -16758,9 +16195,8 @@ function applyPodPreviewCapabilities(src, opts = {}) {
   const changed = state.podPreviewEnabled !== prevIframe || state.podPreviewCdpEnabled !== prevCdp;
   if (changed && !opts.skipRender) {
     syncAllPodPreviewCapabilitiesUI();
-    applyWorkspaceLayout();
     syncWorkspacePane();
-    if (selectedBot()) updateThreadHead(selectedBot());
+    renderHeader();
   }
   return changed;
 }
@@ -16778,8 +16214,8 @@ function updateMe(me) {
     state.podPreviewCdpEnabled = false;
     if (hadAny) {
       syncAllPodPreviewCapabilitiesUI();
-      applyWorkspaceLayout();
       syncWorkspacePane();
+      renderHeader();
     }
   }
 }
@@ -17479,14 +16915,13 @@ function openUnlockPodModal(podId, onUnlocked) {
 }
 
 // A Pod locked: its Files cache drops every listing, and every Files view of
-// the Pod (the sidebar's and each tile's) closes what it had open.
+// the Pod closes what it had open.
 function purgeLockedPodFiles(podId) {
   const lockedCache = state.workspaceByPod.get(podId);
   if (!lockedCache) return;
   cancelWorkspaceAutoRefresh(lockedCache);
   for (const lockedWs of filesViewsOfPod(podId)) {
     closeWorkspaceFile(lockedWs);
-    lockedWs.pendingTarget = null;
     lockedWs._revealPath = null;
     if (lockedWs.selectedPaths) lockedWs.selectedPaths.clear();
     lockedWs.selectionAnchorPath = "";
@@ -17524,33 +16959,25 @@ function forgetFilesOfGonePods() {
 }
 
 function resetUnlockedWorkspaceState(podId) {
-  const ws = getWsState(podId);
-  cancelWorkspaceAutoRefresh(ws);
-  // Every other Files view of the Pod starts over too (the sidebar's below).
+  const cache = getWsPodCache(podId);
+  cancelWorkspaceAutoRefresh(cache);
+  // Every Files view of the Pod starts over.
   for (const view of filesViewsOfPod(podId)) {
-    if (view === ws) continue;
     closeWorkspaceFile(view);
-    view.pendingTarget = null;
     view._revealPath = null;
     view.selectedPaths.clear();
     view.selectionAnchorPath = "";
   }
-  closeWorkspaceFile(ws);
-  ws.locked = false;
-  ws.rootError = "";
-  ws.hydratedTree = false;
-  ws.hydratingTree = false;
-  ws.dirEntries.clear();
-  ws.dirErrors.clear();
-  ws.loadingDirs.clear();
-  if (ws._dirReqSeq) ws._dirReqSeq.clear();
-  ws._pendingForceHydrate = false;
-  if (ws._pendingForceDirs) ws._pendingForceDirs.clear();
-  ws.pendingTarget = null;
-  ws._revealPath = null;
-  if (ws.selectedPaths) ws.selectedPaths.clear();
-  ws.selectionAnchorPath = "";
-  return ws;
+  cache.locked = false;
+  cache.rootError = "";
+  cache.hydratedTree = false;
+  cache.hydratingTree = false;
+  cache.dirEntries.clear();
+  cache.dirErrors.clear();
+  cache.loadingDirs.clear();
+  if (cache._dirReqSeq) cache._dirReqSeq.clear();
+  cache._pendingForceHydrate = false;
+  if (cache._pendingForceDirs) cache._pendingForceDirs.clear();
 }
 
 function applyUnlockedPodState(podId, res) {
@@ -19018,6 +18445,7 @@ async function refreshPods() {
     state.mountedBotId = null;
     persistSelectedBot();
   }
+  migrateSidebarToTilesOnce();
 
   reconcileUnread();
   renderSidebar();
@@ -22208,25 +21636,13 @@ const BOT_DRAG_MIME = "application/x-ratchet-bot-drag";
 let activeSidebarDrag = null; // { kind: "pod", podId } | { kind: "bot", botId, podId }
 let lastPointerDownInIconBtn = false;
 
-// The right sidebar's view of `podId`.
-function getWsState(podId) {
-  return getFilesView(SIDEBAR_FILES_VIEW_ID, podId);
-}
-
-// A Files view given as a view, or as a Pod id for the right sidebar's view of
-// that Pod.
-function asFilesView(viewOrPodId) {
-  return typeof viewOrPodId === "string" ? getWsState(viewOrPodId) : viewOrPodId;
-}
-
 // Files state comes in two parts:
 //   - the Pod cache (state.workspaceByPod), shared by every Files view of a
 //     Pod: directory listings, open folders, loading and request sequence
 //     numbers, lock and root errors, and the auto-refresh queue;
 //   - a view (state.filesViews), one per Files view and Pod: the open file or
 //     folder, markdown view, line target, selection, upload status and the
-//     tree overlay. The right sidebar's Files is the view "sidebar" (it keeps
-//     a view per Pod, so going back to a Pod finds its file still open).
+//     tree overlay. A Files tile's view id is its leaf id.
 // A view reads and writes the cache's fields through accessors, so code holding
 // a view (`ws`) sees the shared listing.
 const WS_POD_CACHE_KEYS = [
@@ -22247,7 +21663,6 @@ const WS_POD_CACHE_KEYS = [
   "autoRefreshPaths",
   "autoRefreshing",
 ];
-const SIDEBAR_FILES_VIEW_ID = "sidebar";
 
 function getWsPodCache(podId) {
   if (!state.workspaceByPod.has(podId)) {
@@ -22304,7 +21719,6 @@ function getFilesView(viewId, podId) {
     _needsTargetScroll: false,
     _loadReqId: 0,
     showTreeInCompactViewer: false,
-    pendingTarget: null,
     _revealPath: null,
     selectedPaths: new Set(),
     selectionAnchorPath: "",
@@ -22338,21 +21752,15 @@ function filesViewsOfPod(podId) {
 // chat grid when it mounts a Files tile.
 const filesTileHosts = new Map();
 
-function isSidebarFilesView(ws) {
-  return !ws || ws.viewId === SIDEBAR_FILES_VIEW_ID;
-}
-
 // The element a Files view renders into.
 function filesViewHost(ws) {
-  if (isSidebarFilesView(ws)) return workspaceFilesHost();
+  if (!ws) return null;
   const host = filesTileHosts.get(ws.viewId);
   return host && host.isConnected ? host : null;
 }
 
-// The element carrying a Files view's layout classes: the right sidebar's
-// pane, or the Files tile.
+// The element carrying a Files view's layout classes: its tile.
 function filesViewPane(ws) {
-  if (isSidebarFilesView(ws)) return $("#workspace-pane");
   const host = filesViewHost(ws);
   return host ? host.closest(".chat-tile") || host : null;
 }
@@ -22360,20 +21768,16 @@ function filesViewPane(ws) {
 // Whether a Files view shows its Pod now.
 function isFilesViewVisible(ws) {
   if (!ws) return false;
-  if (isSidebarFilesView(ws)) return isWorkspaceFilesVisibleForPod(ws.podId);
   const host = filesViewHost(ws);
   return Boolean(host && host.dataset.viewPodId === ws.podId && !host.closest("[hidden]"));
 }
 
 // The Files view an element (a tree row, a toolbar button, a drop target)
-// belongs to: its tile's, else the right sidebar's view of the selected Pod.
+// belongs to: its tile's (null outside a Files tile).
 function filesViewForEl(el) {
   const host = el && el.closest ? el.closest(".ws-files-host[data-files-view]") : null;
-  if (host && host.dataset.filesView !== SIDEBAR_FILES_VIEW_ID && host.dataset.viewPodId) {
-    return getFilesView(host.dataset.filesView, host.dataset.viewPodId);
-  }
-  const pod = selectedPod();
-  return pod ? getWsState(pod.id) : null;
+  if (host && host.dataset.viewPodId) return getFilesView(host.dataset.filesView, host.dataset.viewPodId);
+  return null;
 }
 
 // The Pod a Files view shows.
@@ -22382,22 +21786,17 @@ function filesViewPod(ws) {
 }
 
 // Rendering Files views. The `renderWorkspace*IfVisible(podId)` functions
-// render every Files view showing the Pod (the right sidebar's and the tiles');
-// the `renderFilesView*IfVisible(ws)` ones render one view (for the right
-// sidebar's view they go through the Pod-wide ones, which re-render the Pod's
-// tiles too: their state is their own, so they render the same again).
+// render every Files tile showing the Pod; the `renderFilesView*IfVisible(ws)`
+// ones render one view.
 function renderFilesViewPaneIfVisible(ws) {
-  if (isSidebarFilesView(ws)) return renderWorkspacePaneIfVisible(ws.podId);
   renderFilesTileViewIfVisible(ws, (pod) => renderWorkspacePane(pod, ws));
 }
 
 function renderFilesViewTreeIfVisible(ws) {
-  if (isSidebarFilesView(ws)) return renderWorkspaceTreeIfVisible(ws.podId);
   renderFilesTileViewIfVisible(ws, (pod) => renderWorkspaceTree(pod, ws));
 }
 
 function renderFilesViewViewerIfVisible(ws, opts = {}) {
-  if (isSidebarFilesView(ws)) return renderWorkspaceViewerIfVisible(ws.podId, opts);
   renderFilesTileViewIfVisible(ws, (pod) => renderWorkspaceViewer(pod, ws, opts));
 }
 
@@ -22420,7 +21819,7 @@ function renderFilesTileViewIfVisible(ws, render) {
 
 // The Files tiles showing `podId` now.
 function visibleFilesTileViewsOfPod(podId) {
-  return filesViewsOfPod(podId).filter((ws) => !isSidebarFilesView(ws) && isFilesViewVisible(ws));
+  return filesViewsOfPod(podId).filter((ws) => isFilesViewVisible(ws));
 }
 
 // Records that a Files view's DOM matches its state (no re-render needed).
@@ -22430,13 +21829,6 @@ function markFilesViewRendered(ws) {
   if (host && pod) host.dataset.signature = wsSignature(pod, ws);
 }
 
-// Every Files view showing `podId` (the right sidebar's first).
-function visibleFilesViewsOfPodForRender(podId) {
-  const out = [];
-  if (isWorkspaceFilesVisibleForPod(podId)) out.push(getWsState(podId));
-  for (const ws of visibleFilesTileViewsOfPod(podId)) out.push(ws);
-  return out;
-}
 
 function cancelWorkspaceAutoRefresh(ws) {
   if (!ws) return;
@@ -22617,406 +22009,6 @@ function fileIcon(name) {
   return "📄";
 }
 
-// Workspace tool visibility & singleton tiling DOM reconciliation.
-// On desktop, up to 3 singleton tools ("files", "terminal", "preview") tile inside
-// #ws-tile-root while closed tool hosts park off-layout inside #ws-tool-park[hidden].
-// Narrow windows and phones show tool tiles one at a time instead (the tile
-// switcher), so the pane stays hidden there.
-function getVisibleWsTools() {
-  if (isNarrowWorkspace()) return [];
-  return collectWsTileLeaves(effectiveWsTileTree()).map((l) => l.tool);
-}
-
-function activeWorkspaceView() {
-  const tools = getVisibleWsTools();
-  if (tools.length === 0) return "hidden";
-  if (tools.length === 1) return tools[0];
-  return "split";
-}
-
-function isWorkspaceFilesVisible() {
-  return getVisibleWsTools().includes("files");
-}
-
-function isWorkspaceTerminalVisible() {
-  return getVisibleWsTools().includes("terminal");
-}
-
-function isWorkspacePreviewVisible() {
-  return getVisibleWsTools().includes("preview");
-}
-
-function isWorkspaceSplitVisible() {
-  return !isNarrowWorkspace() && getVisibleWsTools().length > 1;
-}
-
-const wsTileElsByPane = new WeakMap(); // pane -> Map<tool, HTMLElement>
-
-// Build the stable DOM skeleton ONCE and never destroy #ws-files-host,
-// #ws-terminal-host, or #ws-pod-preview-host across tile splits, swaps, or closes,
-// so xterm.js WebSockets and Pod Preview iframes survive intact.
-function ensureWorkspacePaneDOM(pane) {
-  if (!pane) return;
-  if (!pane.querySelector("#ws-top-switcher")) {
-    pane.innerHTML = `
-      <div id="ws-top-switcher" class="ws-top-switcher"></div>
-      <div id="ws-tile-root" class="ws-tile-root"></div>
-      <div id="ws-tool-park" class="ws-tool-park" hidden>
-        <div id="ws-files-host" class="ws-files-host" hidden></div>
-        <div id="ws-terminal-host" class="ws-terminal-host" hidden></div>
-        <div id="ws-pod-preview-host" class="ws-pod-preview-host" data-preview-view="sidebar" hidden></div>
-      </div>`;
-  }
-  const filesHost = pane.querySelector("#ws-files-host");
-  if (filesHost && !filesHost._hasFilesResizeObs && typeof ResizeObserver === "function") {
-    filesHost._hasFilesResizeObs = true;
-    const ro = new ResizeObserver(() => {
-      requestAnimationFrame(() => {
-        if (!pane.hidden && isWorkspaceFilesVisible()) {
-          syncFilesLayoutClasses(pane);
-        }
-      });
-    });
-    ro.observe(filesHost);
-  }
-}
-
-function getWsToolHostEl(pane, tool) {
-  if (!pane) return null;
-  if (tool === "files") return pane.querySelector("#ws-files-host");
-  if (tool === "terminal") return pane.querySelector("#ws-terminal-host");
-  if (tool === "preview") return pane.querySelector("#ws-pod-preview-host");
-  return null;
-}
-
-// Move a live DOM node (such as #ws-pod-preview-host containing a cross-origin
-// preview <iframe>, or #ws-terminal-host containing xterm.js) into targetParent
-// without disconnecting/reloading it when atomic DOM moveBefore() is available
-// and both endpoints are connected to the live document.
-function moveDOMNodePreservingState(targetParent, node) {
-  if (!targetParent || !node) return;
-  if (node.parentNode === targetParent || node.parentElement === targetParent) return;
-  if (
-    typeof targetParent.moveBefore === "function" &&
-    Boolean(targetParent.isConnected) &&
-    Boolean(node.isConnected)
-  ) {
-    try {
-      targetParent.moveBefore(node, null);
-      return;
-    } catch {
-      // Fall back to appendChild when moveBefore rejects (e.g. cross-root or mock DOM).
-    }
-  }
-  targetParent.appendChild(node);
-}
-
-function createWsTileEl(tool) {
-  const meta = wsToolMeta(tool);
-  const tileEl = document.createElement("section");
-  tileEl.className = "ws-tile";
-  tileEl.dataset.wsTool = tool;
-  tileEl.innerHTML = `
-    <div class="ws-tile-head" draggable="true" data-ws-drag-tool="${escAttr(tool)}">
-      <div class="ws-tile-badge">
-        <span class="ws-tile-icon" aria-hidden="true">${meta.icon === ">_" ? "&gt;_" : esc(meta.icon)}</span>
-        <span class="ws-tile-title">${esc(meta.label)}</span>
-        <span class="ws-tile-status-slot"></span>
-      </div>
-      <div class="ws-tile-actions">
-        <button type="button" class="icon-btn ws-tile-close" data-action="close-ws-tool" data-tool="${escAttr(tool)}" title="${escAttr(`Close ${meta.label}`)}" aria-label="${escAttr(`Close ${meta.label}`)}">×</button>
-      </div>
-    </div>
-    <div class="ws-tile-body"></div>
-    <div class="ws-tile-drop-overlay" hidden></div>`;
-  return tileEl;
-}
-
-function getOrCreateWsTileEl(pane, tool) {
-  let map = wsTileElsByPane.get(pane);
-  if (!map) {
-    map = new Map();
-    wsTileElsByPane.set(pane, map);
-  }
-  let tileEl = map.get(tool);
-  if (!tileEl) {
-    tileEl = createWsTileEl(tool);
-    map.set(tool, tileEl);
-  }
-  return tileEl;
-}
-
-function applyWsTileWrapperProps(tileEl, leaf, multiTile, pod) {
-  tileEl.dataset.wsTileId = leaf.id;
-  tileEl.dataset.wsTool = leaf.tool;
-  tileEl.classList.toggle("is-single", !multiTile);
-  tileEl.classList.toggle("is-focused", multiTile ? state.wsLastFocusedTool === leaf.tool : true);
-  const statusSlot = tileEl.querySelector(".ws-tile-status-slot");
-  if (statusSlot) {
-    const liveTmux = leaf.tool === "terminal" && Boolean(pod && pod.vm_status && pod.vm_status.tmux_active);
-    const wantStatus = liveTmux ? `<span class="pane-dot live" title="tmux session running"></span>` : "";
-    if (statusSlot.innerHTML !== wantStatus) statusSlot.innerHTML = wantStatus;
-  }
-}
-
-function reconcileWsTileEl(pane, leaf, multiTile, pod) {
-  const tileEl = getOrCreateWsTileEl(pane, leaf.tool);
-  applyWsTileWrapperProps(tileEl, leaf, multiTile, pod);
-  const bodyEl = tileEl.querySelector(".ws-tile-body");
-  const host = getWsToolHostEl(pane, leaf.tool);
-  if (host && bodyEl) {
-    if (host.parentElement !== bodyEl) moveDOMNodePreservingState(bodyEl, host);
-    host.hidden = false;
-  }
-  return tileEl;
-}
-
-function parkUnusedWsToolHosts(pane, mountedTools) {
-  const parkEl = pane && pane.querySelector("#ws-tool-park");
-  for (const tool of WS_VALID_TOOLS) {
-    if (mountedTools && mountedTools.has(tool)) continue;
-    const host = getWsToolHostEl(pane, tool);
-    if (host) {
-      host.hidden = true;
-      if (parkEl && host.parentElement !== parkEl) {
-        moveDOMNodePreservingState(parkEl, host);
-      }
-    }
-  }
-}
-
-function computeWsTileTopologySignature(node) {
-  if (!node) return "empty";
-  if (node.type === "leaf") return `L(${node.id}:${node.tool})`;
-  return `S(${node.id}:${node.dir}:${computeWsTileTopologySignature(node.a)},${computeWsTileTopologySignature(node.b)})`;
-}
-
-function buildWsSplitTreeDOM(pane, node, multiTile, pod, pendingMounts = null) {
-  if (!node) return null;
-  if (node.type === "leaf") {
-    if (Array.isArray(pendingMounts)) {
-      const tileEl = createWsTileEl(node.tool);
-      applyWsTileWrapperProps(tileEl, node, multiTile, pod);
-      const bodyEl = tileEl.querySelector(".ws-tile-body");
-      pendingMounts.push({ leaf: node, tileEl, bodyEl });
-      return tileEl;
-    }
-    return reconcileWsTileEl(pane, node, multiTile, pod);
-  }
-  const ratio = clampWsTileRatio(node.ratio);
-  const splitEl = document.createElement("div");
-  splitEl.className = `ws-tile-split dir-${node.dir}`;
-  splitEl.dataset.wsSplitId = node.id;
-  splitEl.dataset.wsSplitDir = node.dir;
-
-  const branchA = document.createElement("div");
-  branchA.className = "ws-tile-branch branch-a";
-  branchA.style.flex = `${ratio} ${ratio} 0%`;
-  const childA = buildWsSplitTreeDOM(pane, node.a, multiTile, pod, pendingMounts);
-  if (childA) branchA.appendChild(childA);
-
-  const resizer = document.createElement("div");
-  resizer.className = `ws-tile-resizer dir-${node.dir}`;
-  resizer.dataset.wsResizerSplitId = node.id;
-  resizer.setAttribute("role", "separator");
-  resizer.setAttribute("aria-orientation", node.dir === "horizontal" ? "vertical" : "horizontal");
-  resizer.title = "Drag to resize panes (double-click to reset 50/50)";
-
-  const branchB = document.createElement("div");
-  branchB.className = "ws-tile-branch branch-b";
-  branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
-  const childB = buildWsSplitTreeDOM(pane, node.b, multiTile, pod, pendingMounts);
-  if (childB) branchB.appendChild(childB);
-
-  splitEl.appendChild(branchA);
-  splitEl.appendChild(resizer);
-  splitEl.appendChild(branchB);
-  return splitEl;
-}
-
-function syncWsSplitRatiosInPlace(container, node) {
-  if (!node || node.type !== "split" || !container) return;
-  const escId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(node.id) : node.id;
-  const splitEl = container.querySelector(`.ws-tile-split[data-ws-split-id="${escId}"]`);
-  if (splitEl) {
-    const ratio = clampWsTileRatio(node.ratio);
-    const branchA = splitEl.children[0];
-    const branchB = splitEl.children[2];
-    if (branchA && branchA.classList.contains("branch-a")) branchA.style.flex = `${ratio} ${ratio} 0%`;
-    if (branchB && branchB.classList.contains("branch-b")) branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
-  }
-  syncWsSplitRatiosInPlace(container, node.a);
-  syncWsSplitRatiosInPlace(container, node.b);
-}
-
-function applyWorkspaceLayout() {
-  const pane = $("#workspace-pane");
-  const main = $("#main");
-  const narrow = isNarrowWorkspace();
-  const pod = selectedPod();
-
-  let renderRoot = null;
-  if (pod) {
-    if (!narrow) {
-      renderRoot = effectiveWsTileTree();
-    }
-  }
-  const showPane = Boolean(pod && renderRoot);
-
-  document.body.classList.toggle("ws-narrow", narrow);
-  document.body.classList.toggle("ws-pane-open", showPane);
-
-  if (pane) {
-    ensureWorkspacePaneDOM(pane);
-    const tileRootEl = pane.querySelector("#ws-tile-root");
-    const termHost = pane.querySelector("#ws-terminal-host");
-    const termWasHidden = !termHost || termHost.hidden || termHost.dataset.wasHidden === "1";
-
-    pane.hidden = !showPane;
-    if (!showPane || !renderRoot) {
-      parkUnusedWsToolHosts(pane, null);
-      if (tileRootEl && pane.dataset.wsTopologyKey !== "HIDDEN") {
-        while (tileRootEl.firstChild) tileRootEl.removeChild(tileRootEl.firstChild);
-        const tileMap = wsTileElsByPane.get(pane);
-        if (tileMap) tileMap.clear();
-        pane.dataset.wsTopologyKey = "HIDDEN";
-      }
-      pane.classList.remove(
-        "is-ws-multi-tile",
-        "has-horizontal-split",
-        "has-vertical-split",
-        "mode-files",
-        "mode-terminal",
-        "mode-pod-preview",
-        "mode-split",
-        "has-file",
-        "tree-visible",
-        "ws-files-compact",
-        "files-docked"
-      );
-      pane.dataset.breakpoint = workspaceBreakpoint();
-      if (termHost) termHost.dataset.wasHidden = "1";
-    } else {
-      const leaves = collectWsTileLeaves(renderRoot);
-      const multiTile = !narrow && leaves.length > 1;
-      const mountedTools = new Set(leaves.map((l) => l.tool));
-      const hasHoriz = !narrow && hasHorizontalWsSplit(renderRoot);
-      const nextTopoKey = `${narrow ? "N" : "D"}:${multiTile ? "M" : "S"}:${computeWsTileTopologySignature(renderRoot)}`;
-
-      parkUnusedWsToolHosts(pane, mountedTools);
-
-      if (tileRootEl) {
-        if (pane.dataset.wsTopologyKey === nextTopoKey) {
-          if (multiTile) syncWsSplitRatiosInPlace(tileRootEl, renderRoot);
-          for (const leaf of leaves) reconcileWsTileEl(pane, leaf, multiTile, pod);
-        } else {
-          const oldChildren = [...tileRootEl.childNodes];
-          const pendingMounts = [];
-          const treeDOM = buildWsSplitTreeDOM(pane, renderRoot, multiTile, pod, pendingMounts);
-          if (treeDOM) tileRootEl.appendChild(treeDOM);
-          let tileMap = wsTileElsByPane.get(pane);
-          if (!tileMap) {
-            tileMap = new Map();
-            wsTileElsByPane.set(pane, tileMap);
-          }
-          tileMap.clear();
-          for (const { leaf, tileEl, bodyEl } of pendingMounts) {
-            tileMap.set(leaf.tool, tileEl);
-            const host = getWsToolHostEl(pane, leaf.tool);
-            if (host && bodyEl) {
-              moveDOMNodePreservingState(bodyEl, host);
-              host.hidden = false;
-            }
-          }
-          for (const oldChild of oldChildren) {
-            if (oldChild.parentNode === tileRootEl || oldChild.parentElement === tileRootEl) {
-              tileRootEl.removeChild(oldChild);
-            }
-          }
-          pane.dataset.wsTopologyKey = nextTopoKey;
-        }
-      }
-
-      pane.classList.toggle("is-ws-multi-tile", multiTile);
-      pane.classList.toggle("has-horizontal-split", hasHoriz);
-      pane.classList.toggle("has-vertical-split", multiTile && !hasHoriz);
-      pane.classList.toggle("mode-files", leaves.length === 1 && leaves[0].tool === "files");
-      pane.classList.toggle("mode-terminal", mountedTools.has("terminal") && !hasHoriz);
-      pane.classList.toggle("mode-pod-preview", mountedTools.has("preview") && !hasHoriz);
-      pane.classList.toggle("mode-split", multiTile);
-
-      const switcher = pane.querySelector("#ws-top-switcher");
-      if (switcher) {
-        const nextSwitcher = renderWsTopSwitcher(pod);
-        if (switcher.dataset.renderedHtml !== nextSwitcher) {
-          switcher.dataset.renderedHtml = nextSwitcher;
-          switcher.innerHTML = nextSwitcher;
-        }
-      }
-
-      if (mountedTools.has("files")) {
-        syncFilesLayoutClasses(pane);
-      } else {
-        pane.classList.remove("has-file", "tree-visible", "ws-files-compact", "files-docked");
-        pane.dataset.breakpoint = workspaceBreakpoint();
-      }
-
-      if (termHost && mountedTools.has("terminal")) {
-        if (termWasHidden) focusActiveTerminal();
-        else requestAnimationFrame(fitActiveTerminal);
-      }
-      if (termHost) termHost.dataset.wasHidden = termHost.hidden ? "1" : "0";
-    }
-    applyWorkspaceSplit(pane);
-  }
-
-  const resizer = $("#workspace-resizer");
-  if (resizer) resizer.hidden = !showPane || narrow;
-
-  if (main) {
-    main.hidden = false;
-  }
-}
-
-// Apply (or clear) a custom pixel width for #workspace-pane. When unset, inline
-// width/flex are cleared so CSS defaults (including side-by-side horizontal split
-// and docked viewer widths) win.
-function applyWorkspaceSplit(pane) {
-  pane = pane || $("#workspace-pane");
-  if (!pane) return;
-  if (isNarrowWorkspace()) {
-    pane.classList.remove("has-custom-split");
-    pane.style.width = "";
-    pane.style.flex = "";
-    syncFilesLayoutClasses(pane);
-    return;
-  }
-  const px = state.workspaceSplitPx;
-  if (px === null) {
-    pane.classList.remove("has-custom-split");
-    pane.style.width = "";
-    pane.style.flex = "";
-    syncFilesLayoutClasses(pane);
-    return;
-  }
-  const shell = document.querySelector(".shell");
-  const shellWidth = shell ? shell.clientWidth : window.innerWidth || 0;
-  let minPx = 220;
-  if (pane.classList.contains("has-horizontal-split")) {
-    minPx = 480;
-  } else if (pane.classList.contains("is-ws-multi-tile")) {
-    minPx = 300;
-  } else if (pane.classList.contains("files-docked") && pane.classList.contains("has-file")) {
-    minPx = WS_TREE_NARROW_MIN_PX + WS_TREE_RESIZER_PX + WS_PREVIEW_MIN_SLIVER_PX;
-  }
-  const maxPx = Math.max(minPx, shellWidth - 380);
-  const clamped = Math.min(Math.max(px, minPx), maxPx);
-  pane.classList.add("has-custom-split");
-  pane.style.width = clamped + "px";
-  pane.style.flex = "0 0 " + clamped + "px";
-  syncFilesLayoutClasses(pane);
-}
-
 // ---- Explicit Files Tree / File Viewer Layout (Auto / Docked / Toggle) ------
 
 const ICON_WS_UPLOAD = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 10.5V2.5M8 2.5L4.75 5.75M8 2.5L11.25 5.75M2.5 11v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -23028,39 +22020,8 @@ function normalizeFilesTreeMode(mode) {
   return mode === "docked" || mode === "toggle" ? mode : "auto";
 }
 
-function computeWsToolHorizontalShare(node, tool) {
-  if (!node || typeof node !== "object") return 0;
-  if (node.type === "leaf") return node.tool === tool ? 1 : 0;
-  if (node.type === "split") {
-    const shareA = computeWsToolHorizontalShare(node.a, tool);
-    if (shareA > 0) {
-      return node.dir === "horizontal" ? shareA * clampWsTileRatio(node.ratio) : shareA;
-    }
-    const shareB = computeWsToolHorizontalShare(node.b, tool);
-    if (shareB > 0) {
-      return node.dir === "horizontal" ? shareB * (1 - clampWsTileRatio(node.ratio)) : shareB;
-    }
-  }
-  return 0;
-}
-
-function estimateFilesHostWidth(filesHost, pane, breakpoint) {
-  const directW = (filesHost && filesHost.clientWidth) || 0;
-  if (directW > 0) return directW;
-  // A Files tile is as wide as it is; the estimates below are the sidebar's.
-  if (filesHost && filesHost.id !== "ws-files-host") return directW;
-  if (breakpoint === "phone") return 0;
-  if (breakpoint === "narrow") return workspaceShellWidth();
-  const effTree = effectiveWsTileTree();
-  const share = computeWsToolHorizontalShare(effTree, "files") || 1;
-  const paneW = (pane && !pane.hidden && pane.clientWidth) || state.workspaceSplitPx || 0;
-  if (paneW > 0) return Math.floor(paneW * share);
-  if (hasHorizontalWsSplit(effTree)) {
-    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
-    const approxPaneW = Math.min(1080, Math.max(640, Math.round(vw * 0.54)));
-    return Math.floor(approxPaneW * share);
-  }
-  return breakpoint === "wide" ? 640 : 400;
+function estimateFilesHostWidth(filesHost) {
+  return (filesHost && filesHost.clientWidth) || 0;
 }
 
 function computeEffectiveFilesLayout(filesHost, breakpoint) {
@@ -23069,8 +22030,7 @@ function computeEffectiveFilesLayout(filesHost, breakpoint) {
   const mode = normalizeFilesTreeMode(state.filesTreeMode);
   if (mode === "docked") return "docked";
   if (mode === "toggle") return "toggle";
-  const pane = $("#workspace-pane");
-  const w = estimateFilesHostWidth(filesHost || workspaceFilesHost(), pane, bp);
+  const w = estimateFilesHostWidth(filesHost);
   return w >= WS_FILES_SIDE_BY_SIDE_MIN_PX ? "docked" : "toggle";
 }
 
@@ -23099,32 +22059,8 @@ function computeFilesLayoutState(ws, filesHost, breakpoint) {
   };
 }
 
-function isWorkspaceFilesCompact(pane, breakpoint) {
-  const filesHost = (pane && pane.querySelector("#ws-files-host")) || workspaceFilesHost();
-  return computeEffectiveFilesLayout(filesHost, breakpoint) === "toggle";
-}
-
-// The right sidebar's Files layout classes (its pane and host).
-function syncFilesLayoutClasses(pane) {
-  pane = pane || $("#workspace-pane");
-  if (!pane) return;
-  const pod = selectedPod();
-  const filesHost = pane.querySelector("#ws-files-host");
-  const breakpoint = workspaceBreakpoint();
-  pane.dataset.breakpoint = breakpoint;
-  if (!pod || !filesHost || !isWorkspaceFilesVisible()) {
-    applyWorkspaceTreeSplit(filesHost);
-    return;
-  }
-  syncFilesViewLayout(getWsState(pod.id), filesHost, pane, breakpoint);
-}
-
-// A Files view's layout classes, wherever it is shown.
+// A Files view's layout classes (its tile and host).
 function syncFilesViewLayoutFor(ws) {
-  if (isSidebarFilesView(ws)) {
-    syncFilesLayoutClasses(filesViewPane(ws));
-    return;
-  }
   const host = filesViewHost(ws);
   const pane = filesViewPane(ws);
   if (!host || !pane) return;
@@ -23133,10 +22069,10 @@ function syncFilesViewLayoutFor(ws) {
   syncFilesViewLayout(ws, host, pane, breakpoint);
 }
 
-// The Files views shown in tiles now (the right sidebar's is not one).
+// The Files views shown in tiles now.
 function visibleFilesTileViews() {
   const out = [];
-  for (const ws of state.filesViews.values()) if (!isSidebarFilesView(ws) && isFilesViewVisible(ws)) out.push(ws);
+  for (const ws of state.filesViews.values()) if (isFilesViewVisible(ws)) out.push(ws);
   return out;
 }
 
@@ -23188,10 +22124,8 @@ function syncFilesViewLayout(ws, filesHost, pane, breakpoint) {
   }
 }
 
-function syncCompactFilesClass(pane) {
-  syncFilesLayoutClasses(pane);
-}
-
+// The tree layout (Auto, Docked, Toggle) and the collapsed tree are one setting
+// for every Files tile.
 function setFilesTreeMode(mode) {
   const next = normalizeFilesTreeMode(mode);
   state.filesTreeMode = next;
@@ -23200,32 +22134,6 @@ function setFilesTreeMode(mode) {
     state.filesTreeCollapsed = false;
     storageSet(FILES_TREE_COLLAPSED_KEY, "0");
   }
-  const pod = selectedPod();
-  const ws = pod && getWsState(pod.id);
-  const pane = $("#workspace-pane");
-  if (pane) {
-    applyWorkspaceSplit(pane);
-  }
-  const host = workspaceFilesHost();
-  const effLayout = computeEffectiveFilesLayout(host);
-  const wasShowingCompactTree = Boolean(ws && ws.showTreeInCompactViewer);
-  const shouldExitCompactTree =
-    wasShowingCompactTree &&
-    ((next === "toggle" && hasWorkspaceViewerOpen(ws)) || effLayout === "docked");
-  if (ws && shouldExitCompactTree) {
-    ws.showTreeInCompactViewer = false;
-  }
-  if (pane) {
-    syncFilesLayoutClasses(pane);
-    applyWorkspaceSplit(pane);
-  }
-  if (pod && ws && shouldExitCompactTree) {
-    renderWorkspaceTreeIfVisible(pod.id);
-    if (host) flushPendingViewerTargetScroll(host, ws);
-  } else if (host && pod && ws) {
-    host.dataset.signature = wsSignature(pod, ws);
-  }
-  // Files tiles follow the same layout setting.
   for (const tws of visibleFilesTileViews()) {
     const tileExitsCompactTree =
       tws.showTreeInCompactViewer &&
@@ -23238,17 +22146,11 @@ function setFilesTreeMode(mode) {
     if (tileExitsCompactTree) renderFilesViewTreeIfVisible(tws);
     else markFilesViewRendered(tws);
   }
-  if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
 }
 
 function setFilesTreeCollapsed(collapsed) {
   state.filesTreeCollapsed = Boolean(collapsed);
   storageSet(FILES_TREE_COLLAPSED_KEY, state.filesTreeCollapsed ? "1" : "0");
-  const pane = $("#workspace-pane");
-  if (pane) syncFilesLayoutClasses(pane);
-  const pod = selectedPod();
-  const host = workspaceFilesHost();
-  if (host && pod) host.dataset.signature = wsSignature(pod, getWsState(pod.id));
   for (const tws of visibleFilesTileViews()) {
     syncFilesViewLayoutFor(tws);
     markFilesViewRendered(tws);
@@ -23269,13 +22171,10 @@ function renderFilesTreeModeControl() {
     </div>`;
 }
 
-// Apply (or clear) a custom pixel width for .ws-tree-rail/.ws-tree-col inside #ws-files-host
-// when the tree column and file/directory viewer sit side-by-side in docked layout.
+// Apply (or clear) a custom pixel width for a Files tile's .ws-tree-rail when
+// the tree column and file/directory viewer sit side-by-side in docked layout.
 function applyWorkspaceTreeSplit(host) {
-  host = host || workspaceFilesHost();
-  // A Files tile measures itself; the sidebar's host falls back to its pane.
-  const pane = host && host.id !== "ws-files-host" ? host : $("#workspace-pane");
-  if (!pane || !host) return;
+  if (!host) return;
   const rail = host.querySelector(".ws-tree-rail");
   if (!rail) return;
   const viewer = host.querySelector(".ws-viewer-col");
@@ -23286,7 +22185,7 @@ function applyWorkspaceTreeSplit(host) {
     rail.style.flex = "";
     return;
   }
-  const hostWidth = host.clientWidth || pane.clientWidth || 0;
+  const hostWidth = host.clientWidth || 0;
   const minTreePx =
     hostWidth > 0 && hostWidth < WS_FILES_SIDE_BY_SIDE_MIN_PX ? WS_TREE_NARROW_MIN_PX : WS_TREE_MIN_PX;
   const maxTreePx =
@@ -23298,48 +22197,8 @@ function applyWorkspaceTreeSplit(host) {
   rail.style.flex = "0 0 " + clamped + "px";
 }
 
-function renderWsTopSwitcher(_pod) {
-  // In narrow/phone single-pane mode the top header already renders the view
-  // switcher above #workspace-pane, so omit the duplicate pane-level bar.
-  if (isNarrowWorkspace()) return "";
-  return `
-    <div class="ws-view-bar">
-      ${renderWsViewPill()}
-      <button type="button" class="icon-btn ws-view-close" data-action="set-workspace-view" data-view="hidden" title="Hide panel" aria-label="Hide panel">×</button>
-    </div>`;
-}
-
 function applyWorkspacePaneClasses(pane, _pod, ws) {
-  if (isSidebarFilesView(ws)) syncFilesLayoutClasses(pane);
-  else syncFilesViewLayoutFor(ws);
-}
-
-// Topbar workspace tool pill (Files, Terminal, Preview). Each button toggles its
-// singleton workspace tile on click and is also draggable onto any workspace tile
-// for directional splitting or center-swap.
-function renderWsViewPill() {
-  const pod = selectedPod();
-  const live = Boolean(pod && pod.vm_status && pod.vm_status.tmux_active);
-  const openSet = new Set(isNarrowWorkspace() ? [] : getVisibleWsTools());
-  const filesOn = openSet.has("files");
-  const termOn = openSet.has("terminal");
-  const previewOn = openSet.has("preview");
-  const openCount = openSet.size;
-  const tipFor = (label, on) =>
-    on
-      ? openCount > 1
-        ? `Hide ${label} (or drag onto a tile to swap/split)`
-        : `Hide ${label}`
-      : openCount > 0
-        ? `Show ${label} alongside open panes (or drag onto a tile to place)`
-        : `Show ${label}`;
-  const filesTip = `${tipFor("Files", filesOn)}. Shift+click for a Files tile in the chat grid`;
-  return `
-    <div class="ws-view-pill">
-      <button type="button" class="ws-view-pill-btn ${filesOn ? "active" : ""}" draggable="true" data-ws-drag-tool="files" data-action="set-workspace-view" data-view="files" aria-pressed="${filesOn}" title="${escAttr(filesTip)}">📁 Files</button>
-      <button type="button" class="ws-view-pill-btn ${termOn ? "active" : ""}" draggable="true" data-ws-drag-tool="terminal" data-action="set-workspace-view" data-view="terminal" aria-pressed="${termOn}" title="${escAttr(tipFor("Terminal", termOn))}">&gt;_ Terminal${live ? `<span class="pane-dot live"></span>` : ""}</button>
-      ${isAnyPodPreviewEnabled() ? `<button type="button" class="ws-view-pill-btn ${previewOn ? "active" : ""}" draggable="true" data-ws-drag-tool="preview" data-action="set-workspace-view" data-view="preview" aria-pressed="${previewOn}" title="${escAttr(tipFor("Preview", previewOn))}">🌐 Preview</button>` : ""}
-    </div>`;
+  syncFilesViewLayoutFor(ws);
 }
 
 function renderViewerBreadcrumb(ws) {
@@ -23740,7 +22599,7 @@ function renderViewerHeader(ws, pod) {
   const copyBtn = f && f.content ? `<button type="button" class="btn small ghost" data-action="ws-copy" title="Copy content">Copy</button>` : "";
   const lineBadge = renderViewerTargetBadge(ws);
   const isPhone = workspaceBreakpoint() === "phone";
-  const effLayout = computeEffectiveFilesLayout();
+  const effLayout = computeEffectiveFilesLayout(filesViewHost(ws));
   const treeTip = isPhone ? "Back to file tree" : effLayout === "docked" ? "Expand file tree" : "Show file tree";
   const treeToggle = `<button type="button" class="btn small ghost ws-icon-only-btn ws-tree-toggle-btn" data-action="ws-toggle-tree" title="${escAttr(treeTip)}" aria-label="${escAttr(treeTip)}">${ICON_WS_TREE_EXPAND}</button>`;
   const langInfo =
@@ -23817,7 +22676,7 @@ function renderDirectoryViewerHeader(ws, pod, entries) {
   const order = ws.galleryOrder || "asc";
   const zoom = ws.galleryZoom;
   const isPhone = workspaceBreakpoint() === "phone";
-  const effLayout = computeEffectiveFilesLayout();
+  const effLayout = computeEffectiveFilesLayout(filesViewHost(ws));
   const treeTip = isPhone ? "Back to file tree" : effLayout === "docked" ? "Expand file tree" : "Show file tree";
   const treeToggle = `<button type="button" class="btn small ghost ws-icon-only-btn ws-tree-toggle-btn" data-action="ws-toggle-tree" title="${escAttr(treeTip)}" aria-label="${escAttr(treeTip)}">${ICON_WS_TREE_EXPAND}</button>`;
   return `
@@ -24107,11 +22966,6 @@ function updateFileToolbarBadge(pane, ws) {
   slot.innerHTML = renderViewerTargetBadge(ws);
 }
 
-function workspaceFilesHost() {
-  const pane = $("#workspace-pane");
-  return pane ? pane.querySelector("#ws-files-host") : null;
-}
-
 // Capture focus ONLY when focus currently sits inside `container`, so rebuilding
 // workspace DOM nodes neither steals focus from elsewhere (composer, terminal)
 // nor drops keyboard focus to document.body when a tree row was focused.
@@ -24153,7 +23007,6 @@ function restoreWorkspaceFocusWithin(container, snap) {
 function renderWorkspacePane(pod, ws) {
   const pane = filesViewPane(ws);
   if (!pane) return;
-  if (isSidebarFilesView(ws)) ensureWorkspacePaneDOM(pane);
   const host = filesViewHost(ws);
   if (!host) return;
   const lockedNow = Boolean(ws.locked || isPodLocked(pod));
@@ -24246,11 +23099,6 @@ function renderWorkspaceViewer(pod, ws, opts = {}) {
   const col = host.querySelector(".ws-viewer-col");
   if (!col || host.dataset.podId !== pod.id) {
     renderWorkspacePane(pod, ws);
-    if (isSidebarFilesView(ws)) {
-      const pane = $("#workspace-pane");
-      if (pane) applyWorkspaceSplit(pane);
-      if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
-    }
     return;
   }
   const focusSnap = captureWorkspaceFocusWithin(col);
@@ -24319,156 +23167,24 @@ function pauseHiddenWorkspaceVideos() {
 
 function renderWorkspacePaneIfVisible(podId) {
   for (const ws of visibleFilesTileViewsOfPod(podId)) renderFilesTileViewIfVisible(ws, (pod) => renderWorkspacePane(pod, ws));
-  if (!isWorkspaceFilesVisibleForPod(podId)) return;
-  const pod = state.pods.find((p) => p.id === podId);
-  const pane = $("#workspace-pane");
-  if (!pod || !pane) return;
-  renderWorkspacePane(pod, getWsState(podId));
-  applyWorkspaceSplit(pane);
-  if (isWorkspaceTerminalVisible()) requestAnimationFrame(fitActiveTerminal);
 }
 
 function renderWorkspaceTreeIfVisible(podId) {
   for (const ws of visibleFilesTileViewsOfPod(podId)) renderFilesTileViewIfVisible(ws, (pod) => renderWorkspaceTree(pod, ws));
-  if (!isWorkspaceFilesVisibleForPod(podId)) return;
-  const pod = state.pods.find((p) => p.id === podId);
-  if (!pod) return;
-  renderWorkspaceTree(pod, getWsState(podId));
-}
-
-function renderWorkspaceViewerIfVisible(podId, opts = {}) {
-  for (const ws of visibleFilesTileViewsOfPod(podId)) renderFilesTileViewIfVisible(ws, (pod) => renderWorkspaceViewer(pod, ws, opts));
-  if (!isWorkspaceFilesVisibleForPod(podId)) return;
-  const pod = state.pods.find((p) => p.id === podId);
-  if (!pod) return;
-  renderWorkspaceViewer(pod, getWsState(podId), opts);
 }
 
 // After a tree mutation, refresh the rail only — unless the mutation surfaced a
 // locked/root error that must also propagate to the open File Viewer.
 function renderWorkspaceAfterMutation(podId) {
   for (const ws of visibleFilesTileViewsOfPod(podId)) renderFilesViewAfterMutation(ws);
-  const ws = getWsState(podId);
-  if (ws.dirPath) {
-    renderWorkspacePaneIfVisible(podId);
-    return;
-  }
-  if (ws.locked || ws.rootError) renderWorkspacePaneIfVisible(podId);
-  else renderWorkspaceTreeIfVisible(podId);
 }
 
+// Brings the tool tiles up to date with the Pods (after a Pod or selection
+// change, a lock or an unlock).
 function syncWorkspacePane() {
   syncFilesTiles();
   syncPreviewTiles();
-  applyWorkspaceLayout();
   pauseHiddenWorkspaceVideos();
-  const pod = selectedPod();
-  disposeOtherPodPreview(sidebarPodPreview(), pod ? pod.id : "");
-  const pane = $("#workspace-pane");
-  if (!pane || !pod) return;
-  if (pane.hidden) return;
-  if (isWorkspacePreviewVisible()) {
-    syncPodPreviewView(sidebarPodPreview(), pod);
-  }
-  if (isWorkspaceTerminalVisible()) {
-    syncTerminalPane(pod);
-  }
-  if (!isWorkspaceFilesVisible()) return;
-  const ws = getWsState(pod.id);
-  const podLocked = isPodLocked(pod);
-  if (podLocked) {
-    cancelWorkspaceAutoRefresh(ws);
-    if (ws.filePath || ws.dirPath || ws.file || ws.anchor || ws._needsTargetScroll || ws.showTreeInCompactViewer) {
-      closeWorkspaceFile(ws);
-    }
-    ws.dirEntries.clear();
-    ws.dirErrors.clear();
-    ws.loadingDirs.clear();
-    if (ws._dirReqSeq) ws._dirReqSeq.clear();
-    ws._pendingForceHydrate = false;
-    if (ws._pendingForceDirs) ws._pendingForceDirs.clear();
-    ws.locked = true;
-    ws.hydratedTree = false;
-    ws.hydratingTree = false;
-    ws.pendingTarget = null;
-    ws._revealPath = null;
-    if (ws.selectedPaths) ws.selectedPaths.clear();
-    ws.selectionAnchorPath = "";
-    closeWorkspaceContextMenu();
-    const host = workspaceFilesHost();
-    const sig = wsSignature(pod, ws);
-    if (host && host.dataset.podId === pod.id && host.dataset.signature === sig && host.innerHTML !== "") {
-      return;
-    }
-    renderWorkspacePane(pod, ws);
-    return;
-  }
-  if (ws.pendingTarget) {
-    const t = ws.pendingTarget;
-    ws.pendingTarget = null;
-    openWorkspaceTarget(pod.id, t.path, {
-      startLine: t.startLine,
-      endLine: t.endLine,
-      anchor: t.anchor || "",
-      isDir: t.isDir,
-      reveal: true,
-    });
-    return;
-  }
-  // If an encrypted Pod was just unlocked, clear the stale locked error and reload.
-  if (ws.locked && !ws.hydratingTree) {
-    ws.locked = false;
-    ws.rootError = "";
-    void hydrateWorkspaceTree(pod.id, { force: true });
-    return;
-  }
-  if (!ws.hydratedTree && !ws.hydratingTree) {
-    cancelWorkspaceAutoRefresh(ws);
-    void hydrateWorkspaceTree(pod.id);
-    return;
-  }
-  if (!isDemoMode() && (ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && !ws.autoRefreshing) {
-    void flushWorkspaceAutoRefresh(pod.id);
-  }
-  const host = workspaceFilesHost();
-  const sig = wsSignature(pod, ws);
-  if (host && host.dataset.podId === pod.id && host.dataset.signature === sig && host.innerHTML !== "") {
-    syncFilesLayoutClasses(pane);
-    return; // preserve scroll position, image preview, and text selection across chat updates
-  }
-  renderWorkspacePane(pod, ws);
-}
-
-function setWorkspaceView(view, opts = {}) {
-  if (isNarrowWorkspace()) {
-    // Narrow windows show tool tiles through the tile switcher instead.
-    return;
-  } else if (view === "hidden") {
-    state.wsTileRoot = null;
-    persistWsTileLayout();
-  } else if (view === "split") {
-    openWsTool("files", { skipRender: true });
-    openWsTool("terminal", { skipRender: true });
-  } else if (isValidWsTool(view)) {
-    if (!isAllowedWsTool(view)) return;
-    if (opts.force) openWsTool(view, { skipRender: true });
-    else toggleWsTool(view, { skipRender: true });
-  }
-  applyWorkspaceLayout();
-  syncWorkspacePane();
-  syncResponsiveChatTiling();
-  if (selectedBot()) updateThreadHead(selectedBot());
-}
-
-function ensureWorkspaceToolOpen(tool, opts = {}) {
-  if (!isAllowedWsTool(tool)) return false;
-  if (isNarrowWorkspace()) return false;
-  openWsTool(tool, opts);
-  return true;
-}
-
-function ensureWorkspaceFilesOpen() {
-  ensureWorkspaceToolOpen("files", { skipRender: true });
 }
 
 function closeWorkspaceFile(ws) {
@@ -24548,7 +23264,6 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
   const wasInFiles = isNarrowShownFilesView(ws);
   if (opts.reveal && !wasInFiles) revealToolTile(ws.viewId);
   const hadAllDirsCached = dirs.every((d) => ws.dirEntries.has(d));
-  ws.pendingTarget = null;
   for (const d of dirs) ws.openDirs.add(d);
   persistOpenDirsForPod(podId, ws.openDirs);
 
@@ -24916,7 +23631,7 @@ function collapseAllWorkspaceFolders(podId) {
 }
 
 function applyViewerRetargetInPlace(view) {
-  const ws = asFilesView(view);
+  const ws = view;
   const podId = ws.podId;
   const pod = filesViewPod(ws);
   const pane = filesViewPane(ws);
@@ -24959,7 +23674,7 @@ function applyViewerRetargetInPlace(view) {
 }
 
 async function loadWorkspaceFile(view, filePath, opts = {}) {
-  const ws = asFilesView(view);
+  const ws = view;
   const podId = ws.podId;
   const pod = state.pods.find((x) => x.id === podId);
   const reqId = (ws._loadReqId = (ws._loadReqId || 0) + 1);
@@ -25033,18 +23748,9 @@ async function loadWorkspaceFile(view, filePath, opts = {}) {
 
 // ---- Debounced event-driven workspace auto-refresh -------------------------
 
-// Whether any Files view (the right sidebar's or a tile's) shows `podId` now.
+// Whether any Files tile shows `podId` now.
 function isAnyFilesViewVisibleForPod(podId) {
-  if (isWorkspaceFilesVisibleForPod(podId)) return true;
-  return filesViewsOfPod(podId).some((ws) => !isSidebarFilesView(ws) && isFilesViewVisible(ws));
-}
-
-function isWorkspaceFilesVisibleForPod(podId) {
-  const selPod = selectedPod();
-  if (!selPod || selPod.id !== podId) return false;
-  const pane = $("#workspace-pane");
-  if (!pane || pane.hidden) return false;
-  return isWorkspaceFilesVisible();
+  return filesViewsOfPod(podId).some((ws) => isFilesViewVisible(ws));
 }
 
 function workspaceEntriesSignature(entries) {
@@ -25332,7 +24038,7 @@ async function flushWorkspaceAutoRefresh(podId) {
     return;
   }
   if (!isAnyFilesViewVisibleForPod(podId)) return;
-  const views = visibleFilesViewsOfPodForRender(podId);
+  const views = visibleFilesTileViewsOfPod(podId);
   const uploading = views.some((v) => v.uploadStatus && v.uploadStatus.active);
   if (ws.autoRefreshing || ws.hydratingTree || activeWsPathDrag || wsTreeDrag || uploading) {
     if ((ws.autoRefreshWildcard || ws.autoRefreshPaths.size > 0) && !ws.autoRefreshTimer && isAnyFilesViewVisibleForPod(podId)) {
@@ -25549,7 +24255,7 @@ function botShowTileId(kind, podId) {
   }
   if (kind === "preview") {
     const owner = podPreviewOwnerView(podId);
-    return owner !== POD_PREVIEW_SIDEBAR_VIEW && findTileLeafById(state.tileRoot, owner) ? owner : "";
+    return owner && findTileLeafById(state.tileRoot, owner) ? owner : "";
   }
   return "";
 }
@@ -25703,7 +24409,7 @@ function readWsTreeMoveDrag(e) {
 }
 
 function hasExternalFileDrag(e) {
-  return !hasWsTreeMoveDrag(e) && !hasWsPathDrag(e) && !hasWsToolDrag(e) && Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
+  return !hasWsTreeMoveDrag(e) && !hasWsPathDrag(e) && Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
 }
 
 function resolveWorkspaceUploadTargetDir(e, ws) {
@@ -25763,10 +24469,6 @@ function renderWorkspaceUploadStatus(ws) {
 
 // Create / update / remove the slim `#ws-upload-status` strip in the live DOM
 // (queried directly so XHR progress updates don't rebuild the whole tree rail).
-function syncWorkspaceUploadStatus(podId) {
-  syncFilesViewUploadStatus(getWsState(podId));
-}
-
 function syncFilesViewUploadStatus(ws) {
   const host = filesViewHost(ws);
   const rail = host && host.querySelector(".ws-tree-rail");
@@ -25853,8 +24555,9 @@ function readDroppedFileEntry(entry, prefix, out) {
 }
 
 async function uploadDroppedItemsToWorkspace(pod, targetDir, opts = {}) {
-  // The Files view the items were dropped on (the sidebar's by default).
-  const ws = opts.view || getWsState(pod.id);
+  // The Files view the items were dropped on.
+  const ws = opts.view || null;
+  if (!ws) return;
   const entries = opts.entries || [];
   const rawFiles = opts.rawFiles || [];
 
@@ -26006,20 +24709,21 @@ function dedupeWorkspaceDescendantPaths(rawPaths) {
 
 function clearWorkspaceTreeSelection(view) {
   if (!view) return;
-  const ws = asFilesView(view);
+  const ws = view;
   const hadSelection = Boolean(ws.selectedPaths && ws.selectedPaths.size > 0);
   if (ws.selectedPaths) ws.selectedPaths.clear();
   ws.selectionAnchorPath = "";
   if (hadSelection) renderFilesViewTreeIfVisible(ws);
 }
 
-// `view` is the Files view the row is in (the right sidebar's by default).
+// `view` is the Files view the row is in.
 function handleWorkspaceTreeRowClick(pod, rawPath, kind, eventOpts = {}, view = null) {
   closeWorkspaceContextMenu();
   if (!pod || isPodLocked(pod)) return;
   if (!isValidSelectableWorkspacePath(rawPath)) return;
   const path = normalizeWorkspaceDirPath(rawPath);
-  const ws = view || getWsState(pod.id);
+  const ws = view;
+  if (!ws) return;
   if (!ws.selectedPaths) ws.selectedPaths = new Set();
 
   const isMod = Boolean(eventOpts && (eventOpts.ctrlKey || eventOpts.metaKey));
@@ -26283,7 +24987,7 @@ function isDisallowedTreeShortcutFocusEl(el) {
   if (typeof el.closest === "function") {
     if (
       el.closest(
-        'input, textarea, select, [contenteditable]:not([contenteditable="false"]), .xterm, #ws-terminal-host, .pod-preview-host, #ws-pod-preview-host, #modal-root'
+        'input, textarea, select, [contenteditable]:not([contenteditable="false"]), .xterm, .term-tile-host, .pod-preview-host, .ws-pod-preview-host, #modal-root'
       )
     ) {
       return true;
@@ -26304,9 +25008,9 @@ function isEventInWorkspaceTree(e) {
   if (isModalOpen()) return false;
   const active = typeof document !== "undefined" ? document.activeElement : null;
   const target = e && e.target;
-  // The right sidebar's Files must be showing, unless the event is in a Files tile.
-  const inTile = [target, active].some((el) => !isSidebarFilesView(filesViewForEl(el)));
-  if (!inTile && typeof isWorkspaceFilesVisible === "function" && !isWorkspaceFilesVisible()) return false;
+  // Only an event in a Files tile that is shown (not one hidden or left
+  // behind by a re-render with the focus still in it).
+  if (![target, active].some((el) => isFilesViewVisible(filesViewForEl(el)))) return false;
   if (isDisallowedTreeShortcutFocusEl(active) || isDisallowedTreeShortcutFocusEl(target)) {
     return false;
   }
@@ -26419,8 +25123,8 @@ function showWorkspaceModalError(msg) {
 
 function openWorkspaceDeleteModal(pod, rawPaths, view = null) {
   if (!pod) return;
-  const ws = view || getWsState(pod.id);
-  if (!canMutatePodWorkspace(pod, ws)) return;
+  const ws = view;
+  if (!ws || !canMutatePodWorkspace(pod, ws)) return;
   const unique = [];
   const seen = new Set();
   for (const rp of rawPaths || []) {
@@ -26477,8 +25181,8 @@ async function confirmWorkspaceDelete() {
 
 function openWorkspaceRenameModal(pod, rawSrcPath, view = null) {
   if (!pod || !isValidSelectableWorkspacePath(rawSrcPath)) return;
-  const ws = view || getWsState(pod.id);
-  if (!canMutatePodWorkspace(pod, ws)) return;
+  const ws = view;
+  if (!ws || !canMutatePodWorkspace(pod, ws)) return;
   const cleanSrc = normalizeWorkspaceDirPath(rawSrcPath);
   const currentName = cleanSrc.split("/").pop() || "";
   const isDir = isKnownWorkspaceDir(ws, cleanSrc);
@@ -26568,8 +25272,8 @@ async function submitWorkspaceRename(form) {
 
 function openWorkspaceMoveModal(pod, rawPaths, rawDestDir, view = null) {
   if (!pod) return;
-  const ws = view || getWsState(pod.id);
-  if (!canMutatePodWorkspace(pod, ws)) return;
+  const ws = view;
+  if (!ws || !canMutatePodWorkspace(pod, ws)) return;
   const paths = dedupeWorkspaceDescendantPaths(rawPaths);
   const destDir = cleanWorkspaceConfinedPath(rawDestDir, true);
   if (!paths.length || !destDir || !isValidWorkspaceTreeMoveDrop(paths, destDir)) return;
@@ -26682,12 +25386,12 @@ async function reconcileWorkspaceAfterDelete(podId, deletedPaths) {
 
 // After a rename or move: the Pod cache follows the moved paths, every Files
 // view of the Pod follows its open file or folder, and the view that made the
-// move (`actingView`, the sidebar's by default) reveals the first moved path.
+// move (`actingView`) reveals the first moved path.
 async function reconcileWorkspaceAfterRelocate(podId, mappings, destDir = null, actingView = null) {
   const ws = getWsPodCache(podId);
   const views = filesViewsOfPod(podId);
-  const acting = actingView || getWsState(podId);
-  if (!views.includes(acting)) views.push(acting);
+  const acting = actingView;
+  if (acting && !views.includes(acting)) views.push(acting);
   for (const v of views) {
     if (v.selectedPaths) v.selectedPaths.clear();
     v.selectionAnchorPath = "";
@@ -26725,7 +25429,7 @@ async function reconcileWorkspaceAfterRelocate(podId, mappings, destDir = null, 
   }
   if (openDirsChanged) persistOpenDirsForPod(podId, ws.openDirs);
 
-  if (cleanMappings.length > 0) {
+  if (acting && cleanMappings.length > 0) {
     acting._revealPath = cleanMappings[0].to;
   }
 
@@ -26767,7 +25471,7 @@ async function reconcileWorkspaceAfterRelocate(podId, mappings, destDir = null, 
       forceReload: true,
     });
   }
-  for (const v of visibleFilesViewsOfPodForRender(podId)) {
+  for (const v of visibleFilesTileViewsOfPod(podId)) {
     if (!reloads.has(v)) renderFilesViewPaneIfVisible(v);
   }
 }
@@ -26792,8 +25496,8 @@ function isValidWorkspaceTreeMoveDrop(dragPaths, rawDestDir) {
 
 function startWorkspaceTreeRowDrag(pod, rawRowPath, e, view = null) {
   if (!pod || !isValidSelectableWorkspacePath(rawRowPath)) return null;
-  const ws = view || getWsState(pod.id);
-  if (!canMutatePodWorkspace(pod, ws)) {
+  const ws = view;
+  if (!ws || !canMutatePodWorkspace(pod, ws)) {
     if (e && typeof e.preventDefault === "function") e.preventDefault();
     return null;
   }
@@ -26818,24 +25522,17 @@ function startWorkspaceTreeRowDrag(pod, rawRowPath, e, view = null) {
 }
 
 function clearWorkspaceTreeMoveHighlights(rootEl) {
-  // With no root: the right sidebar's Files and every Files tile.
-  const scopes = rootEl ? [rootEl] : [workspaceFilesHost(), ...filesTileHosts.values()];
+  // With no root: every Files tile.
+  const scopes = rootEl ? [rootEl] : [...filesTileHosts.values()];
   for (const scope of scopes) {
     if (!scope || typeof scope.querySelectorAll !== "function") continue;
     scope.querySelectorAll(".ws-drop-target").forEach((el) => el.classList.remove("ws-drop-target"));
   }
 }
 
-// The Files view a tree-move drag event is over: the host's (a tile's), else
-// the right sidebar's when its Files is showing.
+// The Files view a tree-move drag event is over (its tile's).
 function filesViewForMoveHost(filesHostArg) {
-  if (filesHostArg && filesHostArg.id !== "ws-files-host") {
-    const ws = filesViewForEl(filesHostArg);
-    return ws && !isSidebarFilesView(ws) ? ws : null;
-  }
-  if (!isWorkspaceFilesVisible()) return null;
-  const pod = selectedPod();
-  return pod ? getWsState(pod.id) : null;
+  return filesHostArg ? filesViewForEl(filesHostArg) : null;
 }
 
 function cleanupWorkspaceTreeDrag() {
@@ -26876,7 +25573,7 @@ function handleWorkspaceTreeMoveDragOver(e, filesHostArg = null) {
   const ws = filesViewForMoveHost(filesHostArg);
   if (!ws) return false;
   const pod = filesViewPod(ws);
-  const filesHost = filesHostArg || workspaceFilesHost();
+  const filesHost = filesHostArg;
   clearWorkspaceTreeMoveHighlights(filesHost);
   if (!canMutatePodWorkspace(pod, ws)) {
     if (e && e.dataTransfer) e.dataTransfer.dropEffect = "none";
@@ -26906,7 +25603,7 @@ function handleWorkspaceTreeMoveDrop(e, filesHostArg = null) {
   const ws = filesViewForMoveHost(filesHostArg);
   if (!ws) return false;
   const pod = filesViewPod(ws);
-  const filesHost = filesHostArg || workspaceFilesHost();
+  const filesHost = filesHostArg;
   const info = readWsTreeMoveDrag(e);
   clearWorkspaceTreeMoveHighlights(filesHost);
   cleanupWorkspaceTreeDrag();
@@ -26952,7 +25649,7 @@ function wireWorkspaceDragDrop() {
     const dragEl = e.target && e.target.closest && e.target.closest("[data-ws-drag-path]");
     if (!dragEl) return;
     closeWorkspaceContextMenu();
-    // The Files view the row is in (a tile's, else the right sidebar's).
+    // The Files view the row is in (a tile's).
     const view = filesViewForEl(dragEl);
     const pod = view ? filesViewPod(view) : selectedPod();
     const path = dragEl.dataset.wsDragPath;
@@ -27039,71 +25736,6 @@ function wireWorkspaceDragDrop() {
       }
     });
   }
-
-  // Internal tree drag-move + external OS files/folders drag-in upload:
-  const pane = $("#workspace-pane");
-  if (pane) {
-    pane.addEventListener("dragover", (e) => {
-      if (!isWorkspaceFilesVisible()) return;
-      if (hasWsTreeMoveDrag(e)) {
-        handleWorkspaceTreeMoveDragOver(e);
-        return;
-      }
-      const pod = selectedPod();
-      if (!pod || isPodLocked(pod)) return;
-      if (!hasExternalFileDrag(e)) return;
-      const filesHost = workspaceFilesHost();
-      if (!filesHost || !filesHost.contains(e.target)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-      const ws = getWsState(pod.id);
-      const targetDir = resolveWorkspaceUploadTargetDir(e, ws);
-      filesHost.classList.add("ws-upload-drag-over");
-      filesHost.dataset.uploadTarget = `Drop to copy into ${targetDir}`;
-      clearWorkspaceTreeMoveHighlights(filesHost);
-      const row = [...filesHost.querySelectorAll(".ws-tree-dir")].find((el) => el.dataset.path === targetDir);
-      if (row) row.classList.add("ws-drop-target");
-    });
-
-    pane.addEventListener("dragleave", (e) => {
-      const filesHost = workspaceFilesHost();
-      if (!filesHost) return;
-      if (!e.relatedTarget || !filesHost.contains(e.relatedTarget)) {
-        filesHost.classList.remove("ws-upload-drag-over");
-        delete filesHost.dataset.uploadTarget;
-        clearWorkspaceTreeMoveHighlights(filesHost);
-      }
-    });
-
-    pane.addEventListener("drop", (e) => {
-      if (!isWorkspaceFilesVisible()) return;
-      if (hasWsTreeMoveDrag(e)) {
-        handleWorkspaceTreeMoveDrop(e);
-        return;
-      }
-      const pod = selectedPod();
-      if (!pod || isPodLocked(pod)) return;
-      if (!hasExternalFileDrag(e)) return;
-      const filesHost = workspaceFilesHost();
-      if (!filesHost || !filesHost.contains(e.target)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const ws = getWsState(pod.id);
-      const targetDir = resolveWorkspaceUploadTargetDir(e, ws);
-      filesHost.classList.remove("ws-upload-drag-over");
-      delete filesHost.dataset.uploadTarget;
-      clearWorkspaceTreeMoveHighlights(filesHost);
-      // Snapshot BOTH the DataTransfer files and entries synchronously, before
-      // the first await, or the browser will reclaim them.
-      const rawFiles = [...(e.dataTransfer.files || [])];
-      const entries = [...(e.dataTransfer.items || [])]
-        .filter((it) => it.kind === "file")
-        .map((it) => (typeof it.webkitGetAsEntry === "function" ? it.webkitGetAsEntry() : null))
-        .filter(Boolean);
-      void uploadDroppedItemsToWorkspace(pod, targetDir, { entries, rawFiles });
-    });
-  }
 }
 
 // The Files tile view a drag event is over (null outside a Files tile's host).
@@ -27122,7 +25754,7 @@ function clearFilesUploadHighlight(host) {
 }
 
 // Drag over a Files tile: a tree row moves into a folder of the tile's Pod;
-// files and folders from the desktop upload into it (as in the sidebar's Files).
+// files and folders from the desktop upload into it.
 function handleFilesTileDragOver(e, toolTileEl) {
   const t = filesTileDragTarget(e, toolTileEl);
   if (!t) return;
@@ -27154,7 +25786,7 @@ function handleFilesTileDrop(e, toolTileEl) {
   e.stopPropagation();
   const targetDir = resolveWorkspaceUploadTargetDir(e, t.ws);
   clearFilesUploadHighlight(t.host);
-  // Snapshot the DataTransfer before the first await (see the sidebar's drop).
+  // Snapshot the DataTransfer before the first await, or the browser reclaims it.
   const rawFiles = [...(e.dataTransfer.files || [])];
   const entries = [...(e.dataTransfer.items || [])]
     .filter((it) => it.kind === "file")
@@ -27787,11 +26419,10 @@ function setupChatTileResizers() {
 // Every terminal tile has its own controller, keyed by the tile's id and bound
 // to one Pod at a time, and its own tmux "view" session in that Pod
 // (?view=<tileId>): views share the Pod's windows but each keeps its current
-// window, so a reload comes back on the same window. The right sidebar's
-// terminal is the one tile today; it follows the selected Pod and uses the
-// stable id below. Detach and Stop keep their meaning: Detach closes this
-// tile's connection (its view stays), Stop kills the Pod's whole tmux server.
-const SIDEBAR_TERMINAL_TILE_ID = "sidebar";
+// window, so a reload comes back on the same window. (A terminal moved from the
+// old right sidebar kept its id, "sidebar", and so its view.) Detach and Stop
+// keep their meaning: Detach closes this tile's connection (its view stays),
+// Stop kills the Pod's whole tmux server.
 
 function getTerminalTileCtrl(tileId) {
   return state.terminalsByTile.get(tileId) || null;
@@ -27802,13 +26433,8 @@ function terminalCtrlsForPod(podId) {
   return [...state.terminalsByTile.values()].filter((c) => c && c.podId === podId);
 }
 
-// The DOM host of a terminal tile (the sidebar's is #ws-terminal-host).
+// The DOM host of a terminal tile (its view id is [A-Za-z0-9_-] only).
 function terminalTileHost(tileId) {
-  if (tileId === SIDEBAR_TERMINAL_TILE_ID) {
-    const pane = $("#workspace-pane");
-    return (pane && pane.querySelector("#ws-terminal-host")) || null;
-  }
-  // A grid terminal tile (its view id is [A-Za-z0-9_-] only).
   if (/^[A-Za-z0-9_-]{1,40}$/.test(String(tileId || ""))) {
     return document.querySelector(`#main .term-tile-host[data-term-tile="${tileId}"]`);
   }
@@ -27945,7 +26571,7 @@ function syncPodTerminalsOnVMStatus(pod, prevTmux, nowTmux) {
       if (!c.ws && !c.term && c.status === "detached") {
         c.status = "off";
         const host = terminalTileHost(c.tileId);
-        if (host && !host.hidden && (c.tileId !== SIDEBAR_TERMINAL_TILE_ID || isWorkspaceTerminalVisible())) {
+        if (host && !host.hidden) {
           renderTerminalHost(pod, host, c.tileId);
         }
       }
@@ -27954,7 +26580,6 @@ function syncPodTerminalsOnVMStatus(pod, prevTmux, nowTmux) {
   // Live toolbar countdown / keep-alive for a currently-visible terminal.
   for (const c of terminalCtrlsForPod(podId)) {
     if (!c.ws || !c.term) continue;
-    if (c.tileId === SIDEBAR_TERMINAL_TILE_ID && !isWorkspaceTerminalVisible()) continue;
     updateTerminalToolbar(pod, c);
   }
 }
@@ -28063,7 +26688,7 @@ function terminalToolbarHTML(pod, ctrl) {
         ${left}
       </div>
       <div class="term-toolbar-right">
-        <button type="button" class="btn ghost small" data-action="term-detach" data-pod-id="${escAttr(pod.id)}" data-term-tile="${escAttr(ctrl ? ctrl.tileId : SIDEBAR_TERMINAL_TILE_ID)}" title="Detach from this tmux session (keeps running in the background)">⏏ Detach</button>
+        <button type="button" class="btn ghost small" data-action="term-detach" data-pod-id="${escAttr(pod.id)}" data-term-tile="${escAttr(ctrl ? ctrl.tileId : host.dataset.termTile || "")}" title="Detach from this tmux session (keeps running in the background)">⏏ Detach</button>
       </div>
     </div>`;
 }
@@ -28095,7 +26720,7 @@ function renderTerminalChecking(host, pod) {
 
 function renderTerminalOff(host, pod, opts = {}) {
   if (pod) host.dataset.podId = pod.id;
-  const tileId = host.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID;
+  const tileId = host.dataset.termTile || "";
   refreshTerminalTileHead(tileId);
   if (opts.locked) {
     renderTerminalLocked(host, pod);
@@ -28119,7 +26744,7 @@ function renderTerminalOff(host, pod, opts = {}) {
 
 function renderTerminalDetached(host, pod, ctrl) {
   if (pod) host.dataset.podId = pod.id;
-  const tileId = (ctrl && ctrl.tileId) || host.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID;
+  const tileId = (ctrl && ctrl.tileId) || host.dataset.termTile || "";
   refreshTerminalTileHead(tileId);
   host.innerHTML = `
     <div class="term-off">
@@ -28163,7 +26788,7 @@ function renderTerminalActive(host, pod, ctrl) {
   });
 }
 
-function renderTerminalHost(pod, host, tileId = SIDEBAR_TERMINAL_TILE_ID) {
+function renderTerminalHost(pod, host, tileId) {
   if (!host) host = terminalTileHost(tileId);
   if (!host) return;
   host.dataset.termTile = tileId;
@@ -28225,20 +26850,6 @@ async function checkTerminalStatus(ctrl, pod, host) {
   }
 }
 
-function syncTerminalPane(pod) {
-  const pane = $("#workspace-pane");
-  if (!pane) return;
-  ensureWorkspacePaneDOM(pane);
-  const host = terminalTileHost(SIDEBAR_TERMINAL_TILE_ID);
-  if (!host || host.hidden) return;
-  const ctrl = getTerminalTileCtrl(SIDEBAR_TERMINAL_TILE_ID);
-  if (ctrl && ctrl.podId === pod.id && ctrl.ws && ctrl.term && (ctrl.status === "live" || ctrl.status === "connecting")) {
-    updateTerminalToolbar(pod, ctrl);
-    return;
-  }
-  renderTerminalHost(pod, host, SIDEBAR_TERMINAL_TILE_ID);
-}
-
 function sendTerminalResize(ctrl, opts = {}) {
   if (!ctrl || !ctrl.term || !ctrl.ws || ctrl.ws.readyState !== WebSocket.OPEN) return;
   const cols = ctrl.term.cols;
@@ -28265,8 +26876,7 @@ function fitTerminalCtrl(ctrl, opts = {}) {
 // 9c. Pod Preview (Hybrid Native <iframe> + Live Headless Chrome CDP mode)
 // ---------------------------------------------------------------------------
 //
-// Two modes share one persistent #ws-pod-preview-host singleton across #29
-// workspace tile splits, swaps, and closes:
+// A Preview tile shows a Pod's preview in one of two modes:
 //   - "iframe": owner-only subdomain proxy under RATCHET_PREVIEW_DOMAIN,
 //     sandboxed without allow-top-navigation.
 //   - "cdp": owner-only shared Pod-local headless Chromium streamed over
@@ -28303,19 +26913,17 @@ const POD_PREVIEW_ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5];
 const _ppSetTimeout = typeof setTimeout === "function" ? setTimeout : null;
 const _ppClearTimeout = typeof clearTimeout === "function" ? clearTimeout : null;
 
-// A Preview controller drives one Preview view: the right sidebar's Preview
-// (view "sidebar") or a Preview tile in the chat grid (its tile id). Each has
-// its own Pod, mode, port and path, device viewport and display zoom, status,
-// keepalive timer, Live Chrome WebSocket and canvas, and host element; every
-// Preview function takes the controller it acts on. A view shows one Pod at a
-// time; picking a bot in another Pod moves the sidebar's view there.
-const POD_PREVIEW_SIDEBAR_VIEW = "sidebar";
+// A Preview controller drives one Preview tile (keyed by its tile id). Each
+// has its own Pod, mode, port and path, device viewport and display zoom,
+// status, keepalive timer, Live Chrome WebSocket and canvas, and host element;
+// every Preview function takes the controller it acts on. A tile shows one Pod
+// at a time.
 const podPreviewCtrls = new Map(); // view id -> controller
 
 function newPodPreviewCtrl(viewId) {
   return {
     viewId,
-    host: null, // the view's host element (the sidebar's is looked up: podPreviewHost)
+    host: null, // the tile's host element
     podId: "",
     port: 0,
     path: "/",
@@ -28379,10 +26987,6 @@ function getPodPreviewCtrl(viewId) {
   return pv;
 }
 
-function sidebarPodPreview() {
-  return getPodPreviewCtrl(POD_PREVIEW_SIDEBAR_VIEW);
-}
-
 // A Pod locked: every Preview view of it drops its page, connection and
 // bookmarks (teardownPodPreviewForLock), whether shown or not.
 function teardownPodPreviewsForLock(podId) {
@@ -28391,16 +26995,15 @@ function teardownPodPreviewsForLock(podId) {
 
 // The server's Preview modes changed: every view picks its mode again.
 function syncAllPodPreviewCapabilitiesUI() {
-  sidebarPodPreview();
   for (const pv of podPreviewCtrls.values()) syncPodPreviewCapabilitiesUI(pv);
 }
 
-// The controller of the Preview view an element is in (its host says which
-// view: data-preview-view); the sidebar's when it is in none.
+// The controller of the Preview tile an element is in (its host says which:
+// data-preview-view); null outside one.
 function podPreviewCtrlForEl(el) {
   const host = el && typeof el.closest === "function" ? el.closest("[data-preview-view]") : null;
   const viewId = host && host.dataset ? host.dataset.previewView : "";
-  return (viewId && podPreviewCtrls.get(viewId)) || sidebarPodPreview();
+  return (viewId && podPreviewCtrls.get(viewId)) || null;
 }
 
 function podPreviewIframeAllowed() {
@@ -28430,10 +27033,7 @@ function resolvePodPreviewMode(requested) {
 }
 
 function podPreviewHost(pv) {
-  if (!pv) return null;
-  if (pv.viewId !== POD_PREVIEW_SIDEBAR_VIEW) return pv.host || null;
-  const pane = $("#workspace-pane");
-  return (pane && pane.querySelector("#ws-pod-preview-host")) || $("#ws-pod-preview-host");
+  return (pv && pv.host) || null;
 }
 
 function podPreviewFrame(pv) {
@@ -29712,7 +28312,7 @@ function readPodPreviewForm(pv) {
 
 // Tear down any active CDP WebSocket, canvas pixel backing buffer, preview
 // iframe, keepalive timer, and cached plaintext bookmarks for a Pod that has
-// locked — even while #ws-pod-preview-host is parked in #ws-tool-park[hidden].
+// locked — even while its tile is not in the page.
 function teardownPodPreviewForLock(pv, podId) {
   if (!podId || pv.podId !== podId) return;
   pv.seq += 1;
@@ -29794,7 +28394,7 @@ function renderPodPreviewOverlay(pv) {
       break;
     case "asleep":
       html = box("💤", "The Pod is asleep", "Its container is not running, so nothing is listening. Start it from the Terminal, start your server, then try again.",
-        `<button type="button" class="btn small primary" data-action="set-workspace-view" data-view="terminal" data-force="1">&gt;_ Open Terminal</button>${retry}`);
+        `<button type="button" class="btn small primary" data-action="open-pod-terminal" data-pod-id="${escAttr(podId)}">&gt;_ Open Terminal</button>${retry}`);
       break;
     case "unreachable": {
       const origin = pv.origin;
@@ -30511,7 +29111,7 @@ let podPreviewShowInFlight = false;
 // which comes into view.
 function podPreviewViewForShow(podId, opts = {}) {
   const owner = podPreviewOwnerView(podId);
-  if (owner !== POD_PREVIEW_SIDEBAR_VIEW && podPreviewCtrls.get(owner)) {
+  if (owner && podPreviewCtrls.get(owner)) {
     if (opts.reveal) revealToolTile(owner);
     return podPreviewCtrls.get(owner);
   }
@@ -30715,9 +29315,6 @@ if (typeof document !== "undefined" && document && typeof document.addEventListe
   // listen on the source itself too, and let a later press clear what is left.
   const endUiDrag = () => {
     setUiDragging(false);
-    if (document.body && document.body.classList && document.body.classList.contains("ws-tool-dragging")) {
-      cleanupWsToolDragUI();
-    }
   };
   document.addEventListener(
     "dragstart",
@@ -30748,15 +29345,6 @@ function observeTerminalResize(ctrl) {
 
 function fitActiveTerminal() {
   for (const ctrl of state.terminalsByTile.values()) fitTerminalCtrl(ctrl);
-}
-
-function focusActiveTerminal() {
-  const ctrl = getTerminalTileCtrl(SIDEBAR_TERMINAL_TILE_ID);
-  if (!ctrl || !ctrl.term) return;
-  requestAnimationFrame(() => {
-    fitTerminalCtrl(ctrl);
-    if (ctrl.term) ctrl.term.focus();
-  });
 }
 
 function handleTerminalLockedMessage(pod, ctrl) {
@@ -30849,12 +29437,7 @@ function handleTerminalTextMessage(pod, ctrl, data) {
   }
 }
 
-function connectPodTerminal(pod, mode, tileId = SIDEBAR_TERMINAL_TILE_ID) {
-  if (tileId === SIDEBAR_TERMINAL_TILE_ID) {
-    const pane = $("#workspace-pane");
-    if (!pane) return;
-    ensureWorkspacePaneDOM(pane);
-  }
+function connectPodTerminal(pod, mode, tileId) {
   const host = terminalTileHost(tileId);
   if (!host) return;
   host.dataset.termTile = tileId;
@@ -31038,7 +29621,7 @@ function connectPodTerminal(pod, mode, tileId = SIDEBAR_TERMINAL_TILE_ID) {
 
 // Detach one tile from its Pod's tmux: its connection closes, its view session
 // and the Pod's tmux keep running.
-function detachPodTerminal(pod, tileId = SIDEBAR_TERMINAL_TILE_ID) {
+function detachPodTerminal(pod, tileId) {
   if (!pod) return;
   const ctrl = getTerminalTileCtrl(tileId);
   if (!ctrl || ctrl.podId !== pod.id) return;
@@ -31172,377 +29755,9 @@ async function reupPodUnlock(pod, hours = 0) {
   }
 }
 
-// ---- Draggable split handle ------------------------------------------------
-function setupWorkspaceResizer() {
-  const resizer = $("#workspace-resizer");
-  const pane = $("#workspace-pane");
-  if (!resizer || !pane) return;
-  let dragging = false;
-  resizer.addEventListener("pointerdown", (e) => {
-    if (isNarrowWorkspace()) return;
-    e.preventDefault();
-    try {
-      resizer.setPointerCapture(e.pointerId);
-    } catch {
-      /* noop */
-    }
-    dragging = true;
-    resizer.classList.add("is-dragging");
-    document.body.classList.add("ws-resizing");
-  });
-  resizer.addEventListener("pointermove", (e) => {
-    if (!dragging) return;
-    const shell = document.querySelector(".shell");
-    if (!shell) return;
-    const rect = shell.getBoundingClientRect();
-    const width = Math.round(rect.right - e.clientX);
-    state.workspaceSplitPx = width;
-    applyWorkspaceSplit(pane);
-    syncResponsiveChatTiling();
-    requestAnimationFrame(fitActiveTerminal);
-  });
-  const endDrag = () => {
-    if (!dragging) return;
-    dragging = false;
-    resizer.classList.remove("is-dragging");
-    document.body.classList.remove("ws-resizing");
-    if (state.workspaceSplitPx !== null) storageSet("ratchet.workspaceSplitPx", String(state.workspaceSplitPx));
-  };
-  resizer.addEventListener("pointerup", endDrag);
-  resizer.addEventListener("pointercancel", endDrag);
-  resizer.addEventListener("dblclick", () => {
-    state.workspaceSplitPx = null;
-    storageRemove("ratchet.workspaceSplitPx");
-    applyWorkspaceSplit(pane);
-    syncResponsiveChatTiling();
-    fitActiveTerminal();
-    toast("Split reset to default width", "ok");
-  });
-}
-
-let activeWsToolDrag = null; // { tool: "files" | "terminal" | "preview" } | null
-
-function hasWsToolDrag(e) {
-  if (activeWsToolDrag && activeWsToolDrag.tool) return true;
-  if (!e || !e.dataTransfer) return false;
-  return Array.from(e.dataTransfer.types || []).includes(WS_TOOL_DRAG_MIME);
-}
-
-function readWsToolDrag(e) {
-  if (activeWsToolDrag && isAllowedWsTool(activeWsToolDrag.tool)) return activeWsToolDrag.tool;
-  try {
-    if (e && e.dataTransfer) {
-      const t = String(e.dataTransfer.getData(WS_TOOL_DRAG_MIME) || "").trim();
-      if (isAllowedWsTool(t)) return t;
-    }
-  } catch {
-    /* ignore */
-  }
-  return "";
-}
-
-function clearAllWsTileDropOverlays(exceptTileEl = null) {
-  $$("#workspace-pane .ws-tile-drop-overlay").forEach((ov) => {
-    if (exceptTileEl && ov.parentElement === exceptTileEl) return;
-    if (!ov.hidden) {
-      ov.hidden = true;
-      ov.innerHTML = "";
-      delete ov.dataset.zoneKey;
-    }
-  });
-}
-
-function renderWsTileDropOverlay(tileEl, zone, labelText) {
-  if (!tileEl) return;
-  clearAllWsTileDropOverlays(tileEl);
-  const ov = tileEl.querySelector(".ws-tile-drop-overlay");
-  if (!ov) return;
-  const key = `${zone}|${labelText}`;
-  if (!ov.hidden && ov.dataset.zoneKey === key) return;
-  ov.dataset.zoneKey = key;
-  ov.hidden = false;
-  ov.innerHTML = `
-    <div class="ws-tile-drop-preview zone-${escAttr(zone)}">
-      <span class="ws-tile-drop-label">${esc(labelText)}</span>
-    </div>`;
-}
-
-let wsToolDragJustEndedAt = 0;
-
-function cleanupWsToolDragUI() {
-  if (activeWsToolDrag) wsToolDragJustEndedAt = Date.now();
-  activeWsToolDrag = null;
-  document.body.classList.remove("ws-tool-dragging");
-  $$("#workspace-pane .ws-tile.is-tile-dragging").forEach((el) => el.classList.remove("is-tile-dragging"));
-  $$(".ws-view-pill-btn.is-ws-dragging").forEach((el) => el.classList.remove("is-ws-dragging"));
-  clearAllWsTileDropOverlays();
-}
-
-function setupWorkspaceTileDragAndResizers() {
-  const pane = $("#workspace-pane");
-  if (!pane) return;
-  const shellEl = document.querySelector(".shell");
-  let lastWsTileHeadBtnDown = false;
-  let activeResizerDrag = null; // { handle, splitEl, splitId, dir, pointerId }
-
-  const markFocusedWsTool = (tool) => {
-    if (!isValidWsTool(tool) || isNarrowWorkspace()) return;
-    const changed = state.wsLastFocusedTool !== tool;
-    state.wsLastFocusedTool = tool;
-    if (pane.classList.contains("is-ws-multi-tile")) {
-      $$("#workspace-pane .ws-tile").forEach((el) => {
-        el.classList.toggle("is-focused", el.dataset.wsTool === tool);
-      });
-    }
-    if (changed) persistWsTileLayout();
-  };
-
-  pane.addEventListener(
-    "pointerdown",
-    (e) => {
-      if (!e.target || typeof e.target.closest !== "function") return;
-      lastWsTileHeadBtnDown = Boolean(e.target.closest(".ws-tile-head button, .ws-tile-head .icon-btn"));
-      if (e.target.closest('[data-action="close-ws-tool"]') || e.target.closest(".ws-tile-resizer")) return;
-      const tileEl = e.target.closest(".ws-tile[data-ws-tool]");
-      if (tileEl && tileEl.dataset.wsTool) {
-        markFocusedWsTool(tileEl.dataset.wsTool);
-      }
-    },
-    true
-  );
-
-  pane.addEventListener("focusin", (e) => {
-    if (!e.target || typeof e.target.closest !== "function") return;
-    if (e.target.closest('[data-action="close-ws-tool"]')) return;
-    const tileEl = e.target.closest(".ws-tile[data-ws-tool]");
-    if (tileEl && tileEl.dataset.wsTool) {
-      markFocusedWsTool(tileEl.dataset.wsTool);
-    }
-  });
-
-  // Drag start from either a .ws-tile-head OR any topbar .ws-view-pill-btn.
-  document.addEventListener("dragstart", (e) => {
-    if (!e.target || typeof e.target.closest !== "function") return;
-    const pillBtn = e.target.closest(".ws-view-pill-btn[data-ws-drag-tool]");
-    const headEl = !pillBtn ? e.target.closest(".ws-tile-head[data-ws-drag-tool]") : null;
-    if (!pillBtn && !headEl) return;
-    if (isNarrowWorkspace() || (headEl && lastWsTileHeadBtnDown)) {
-      e.preventDefault();
-      return;
-    }
-    const tool = (pillBtn || headEl).dataset.wsDragTool;
-    if (!isAllowedWsTool(tool)) {
-      e.preventDefault();
-      return;
-    }
-    activeWsToolDrag = { tool };
-    activeSidebarDrag = null;
-    activeChatTileDrag = null;
-    document.body.classList.add("ws-tool-dragging");
-    if (pillBtn) pillBtn.classList.add("is-ws-dragging");
-    if (headEl) {
-      const tileEl = headEl.closest(".ws-tile");
-      if (tileEl) tileEl.classList.add("is-tile-dragging");
-    }
-    if (e.dataTransfer) {
-      e.dataTransfer.effectAllowed = "move";
-      e.dataTransfer.setData(WS_TOOL_DRAG_MIME, tool);
-    }
-  });
-
-  document.addEventListener("dragend", cleanupWsToolDragUI);
-
-  pane.addEventListener("dragover", (e) => {
-    if (!hasWsToolDrag(e) || isNarrowWorkspace()) return;
-    const tileEl =
-      (e.target && e.target.closest && e.target.closest(".ws-tile[data-ws-tile-id]")) ||
-      pane.querySelector(".ws-tile[data-ws-tile-id]");
-    if (!tileEl) {
-      clearAllWsTileDropOverlays();
-      return;
-    }
-
-    const dragTool = readWsToolDrag(e);
-    if (!isAllowedWsTool(dragTool)) {
-      clearAllWsTileDropOverlays();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
-      return;
-    }
-    const rect = tileEl.getBoundingClientRect();
-    const rawZone = detectTileDropZone(rect, e.clientX, e.clientY);
-    const allowPreview = isAnyPodPreviewEnabled();
-    const curTree = effectiveWsTileTree(state.wsTileRoot, allowPreview);
-    const targetTileId = tileEl.dataset.wsTileId;
-    if (isWsTileDropNoOp(curTree, dragTool, targetTileId, rawZone, { allowPreview })) {
-      // Self-drop or structurally isomorphic drop: clear overlay and do not offer drop.
-      clearAllWsTileDropOverlays();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
-      return;
-    }
-    const plan = resolveWsTileDropPlan(curTree, targetTileId, rawZone, dragTool, { allowPreview });
-    if (!plan.changed || !plan.previewZone) {
-      clearAllWsTileDropOverlays();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
-      return;
-    }
-
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-
-    const dragLabel = wsToolMeta(dragTool).label;
-    const targetLabel = plan.target ? wsToolMeta(plan.target.tool).label : "";
-    let label = `Open ${dragLabel}`;
-    if (plan.action === "swap") {
-      label = targetLabel ? `Swap with ${targetLabel}` : "Swap";
-    } else if (plan.previewZone === "top") {
-      label = `Split top · ${dragLabel}`;
-    } else if (plan.previewZone === "bottom") {
-      label = `Split bottom · ${dragLabel}`;
-    } else if (plan.previewZone === "left") {
-      label = `Split left · ${dragLabel}`;
-    } else if (plan.previewZone === "right") {
-      label = `Split right · ${dragLabel}`;
-    }
-    renderWsTileDropOverlay(tileEl, plan.previewZone, label);
-  });
-
-  pane.addEventListener("dragleave", (e) => {
-    if (!e.relatedTarget || !pane.contains(e.relatedTarget)) {
-      clearAllWsTileDropOverlays();
-    }
-  });
-
-  pane.addEventListener("drop", (e) => {
-    if (!hasWsToolDrag(e) || isNarrowWorkspace()) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const dragTool = readWsToolDrag(e);
-    const tileEl =
-      (e.target && e.target.closest && e.target.closest(".ws-tile[data-ws-tile-id]")) ||
-      pane.querySelector(".ws-tile[data-ws-tile-id]");
-    const rect = tileEl ? tileEl.getBoundingClientRect() : null;
-    const rawZone = rect ? detectTileDropZone(rect, e.clientX, e.clientY) : "center";
-    cleanupWsToolDragUI();
-
-    if (!isAllowedWsTool(dragTool)) return;
-    const allowPreview = isAnyPodPreviewEnabled();
-    const curTree = effectiveWsTileTree(state.wsTileRoot, allowPreview);
-    const targetTileId = tileEl ? tileEl.dataset.wsTileId : "";
-    if (isWsTileDropNoOp(curTree, dragTool, targetTileId, rawZone, { allowPreview })) return;
-    const res = applyWsTileDrop(curTree, targetTileId, rawZone, dragTool, { allowPreview });
-    if (!res.changed) return;
-    state.wsTileRoot = res.root;
-    state.wsLastFocusedTool = dragTool;
-    persistWsTileLayout();
-    applyWorkspaceLayout();
-    syncWorkspacePane();
-    syncResponsiveChatTiling();
-    if (selectedBot()) updateThreadHead(selectedBot());
-  });
-
-  // Also allow dragging a topbar pill button into .shell when #workspace-pane is closed (0 -> 1).
-  if (shellEl) {
-    shellEl.addEventListener("dragover", (e) => {
-      if (!hasWsToolDrag(e) || isNarrowWorkspace()) return;
-      if (effectiveWsTileTree()) return;
-      e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-    });
-    shellEl.addEventListener("drop", (e) => {
-      if (!hasWsToolDrag(e) || isNarrowWorkspace()) return;
-      if (effectiveWsTileTree()) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const dragTool = readWsToolDrag(e);
-      cleanupWsToolDragUI();
-      if (isAllowedWsTool(dragTool)) openWsTool(dragTool);
-    });
-  }
-
-  // Draggable .ws-tile-resizer handles (clamped [0.15, 0.85], dblclick resets 0.5).
-  pane.addEventListener("pointerdown", (e) => {
-    const handle = e.target && e.target.closest ? e.target.closest(".ws-tile-resizer[data-ws-resizer-split-id]") : null;
-    if (!handle) return;
-    const splitEl = handle.parentElement;
-    if (!splitEl || !splitEl.classList.contains("ws-tile-split")) return;
-    const splitId = handle.dataset.wsResizerSplitId;
-    const dir = splitEl.dataset.wsSplitDir === "vertical" ? "vertical" : "horizontal";
-    e.preventDefault();
-    try {
-      handle.setPointerCapture(e.pointerId);
-    } catch {
-      /* noop */
-    }
-    activeResizerDrag = { handle, splitEl, splitId, dir, pointerId: e.pointerId };
-    handle.classList.add("is-dragging");
-    document.body.classList.add("ws-resizing");
-    document.body.classList.toggle("ws-resizing-row", dir === "vertical");
-  });
-
-  window.addEventListener("pointermove", (e) => {
-    if (!activeResizerDrag) return;
-    const { splitEl, splitId, dir } = activeResizerDrag;
-    if (!splitEl.isConnected) return;
-    const rect = splitEl.getBoundingClientRect();
-    let raw = 0.5;
-    if (dir === "vertical") {
-      const avail = Math.max(1, rect.height - WS_TILE_RESIZER_PX);
-      raw = (e.clientY - rect.top - WS_TILE_RESIZER_PX / 2) / avail;
-    } else {
-      const avail = Math.max(1, rect.width - WS_TILE_RESIZER_PX);
-      raw = (e.clientX - rect.left - WS_TILE_RESIZER_PX / 2) / avail;
-    }
-    const ratio = clampWsTileRatio(raw);
-    state.wsTileRoot = setWsTileSplitRatio(state.wsTileRoot, splitId, ratio);
-    const branchA = splitEl.children[0];
-    const branchB = splitEl.children[2];
-    if (branchA && branchA.classList.contains("branch-a")) branchA.style.flex = `${ratio} ${ratio} 0%`;
-    if (branchB && branchB.classList.contains("branch-b")) branchB.style.flex = `${1 - ratio} ${1 - ratio} 0%`;
-    syncFilesLayoutClasses(pane);
-    requestAnimationFrame(fitActiveTerminal);
-  });
-
-  const endResizerDrag = () => {
-    if (!activeResizerDrag) return;
-    const { handle, pointerId } = activeResizerDrag;
-    activeResizerDrag = null;
-    try {
-      if (handle && typeof handle.releasePointerCapture === "function") {
-        handle.releasePointerCapture(pointerId);
-      }
-    } catch {
-      /* noop */
-    }
-    if (handle) handle.classList.remove("is-dragging");
-    document.body.classList.remove("ws-resizing", "ws-resizing-row");
-    persistWsTileLayout();
-    syncFilesLayoutClasses(pane);
-    requestAnimationFrame(fitActiveTerminal);
-  };
-
-  window.addEventListener("pointerup", endResizerDrag);
-  window.addEventListener("pointercancel", endResizerDrag);
-
-  pane.addEventListener("dblclick", (e) => {
-    const handle = e.target && e.target.closest ? e.target.closest(".ws-tile-resizer[data-ws-resizer-split-id]") : null;
-    if (!handle) return;
-    const splitId = handle.dataset.wsResizerSplitId;
-    if (!splitId) return;
-    state.wsTileRoot = setWsTileSplitRatio(state.wsTileRoot, splitId, 0.5);
-    const tileRootEl = pane.querySelector("#ws-tile-root") || pane;
-    syncWsSplitRatiosInPlace(tileRootEl, state.wsTileRoot);
-    persistWsTileLayout();
-    syncFilesLayoutClasses(pane);
-    requestAnimationFrame(fitActiveTerminal);
-  });
-}
-
 function setupWorkspaceTreeResizer() {
-  const pane = $("#workspace-pane");
-  if (!pane) return;
   let activeHandle = null;
-  let activeHost = null; // the Files host (the sidebar's or a tile's) being resized
+  let activeHost = null; // the Files tile's host being resized
   document.addEventListener("pointerdown", (e) => {
     const handle = e.target && e.target.closest ? e.target.closest(".ws-tree-resizer") : null;
     if (!handle) return;
@@ -32416,8 +30631,6 @@ function handlePodVMStatus(ev) {
       sendPresence();
     }
 
-    const selPod = selectedPod();
-
     // Forceful close of a live terminal and preview iframe when an encrypted Pod locks.
     if (nowLocked && !prevLocked) {
       teardownPodPreviewsForLock(podId);
@@ -32440,10 +30653,7 @@ function handlePodVMStatus(ev) {
       updateTileBanner(tEl, resolved.bot, resolved.pod);
     }
     syncAutoLockWarnings({ skipSidebarRender: true, skipBannerRender: true });
-    if (selPod && selPod.id === podId && selectedBot()) {
-      if (nowLocked !== prevLocked) syncWorkspacePane();
-      else if (isWorkspaceTerminalVisible()) syncTerminalPane(selPod);
-    }
+    if (nowLocked !== prevLocked) syncWorkspacePane();
 
     // If tmux flipped on externally, drop a stale "off" cache so reopening the
     // terminal auto-attaches instead of showing a stale Terminal Off.
@@ -32590,7 +30800,7 @@ document.addEventListener("click", (e) => {
       e.preventDefault();
       // A link inside a Files tile opens in that tile.
       const linkView = filesViewForEl(anchor);
-      if (linkView && !isSidebarFilesView(linkView)) {
+      if (linkView) {
         openWorkspaceTarget(linkView.podId, parsed.path, {
           startLine: parsed.startLine,
           endLine: parsed.endLine,
@@ -32661,26 +30871,7 @@ document.addEventListener("click", (e) => {
       closePaneMenu();
       showNarrowTile(el.dataset.tileId);
       break;
-    case "set-workspace-view":
-      if (Date.now() - wsToolDragJustEndedAt < 80) break;
-      if (e.shiftKey && el.dataset.view === "files") {
-        // Shift+click on the Files pill: a Files tile of the selected Pod in the grid.
-        const pod = selectedPod();
-        if (pod) openFilesTileForPod(pod.id);
-        break;
-      }
-      if (e.shiftKey && el.dataset.view === "preview") {
-        // Shift+click on the Preview pill: the selected Pod's Preview tile.
-        const pod = selectedPod();
-        if (pod) openPreviewTileForPod(pod.id);
-        break;
-      }
-      setWorkspaceView(el.dataset.view || "hidden", { force: el.dataset.force === "1" });
-      break;
-    case "close-ws-tool":
-      if (el.dataset.tool) closeWsTool(el.dataset.tool);
-      break;
-    case "ws-set-tree-mode":
+    case "ws-set-tree-mode":    case "ws-set-tree-mode":
       if (el.dataset.mode) setFilesTreeMode(el.dataset.mode);
       break;
     case "ws-toggle-tree-collapse":
@@ -32691,37 +30882,64 @@ document.addEventListener("click", (e) => {
       break;
     case "pod-preview-go-to-view":
       if (el.dataset.view && findTileLeafById(state.tileRoot, el.dataset.view)) {
-        focusToolTile(el.dataset.view);
+        revealToolTile(el.dataset.view);
         const tileEl = getTileElById(el.dataset.view);
         if (tileEl && typeof tileEl.scrollIntoView === "function") tileEl.scrollIntoView({ block: "nearest" });
       }
       break;
     case "pod-preview-reload":
-      reloadPodPreview(podPreviewCtrlForEl(el));
+      {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) reloadPodPreview(pv);
+      }
       break;
     case "pod-preview-back":
-      podPreviewHistoryBack(podPreviewCtrlForEl(el));
+      {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) podPreviewHistoryBack(pv);
+      }
       break;
     case "pod-preview-forward":
-      podPreviewHistoryForward(podPreviewCtrlForEl(el));
+      {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) podPreviewHistoryForward(pv);
+      }
       break;
     case "pod-preview-open-tab":
-      void openPodPreviewTab(podPreviewCtrlForEl(el));
+      {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) void openPodPreviewTab(pv);
+      }
       break;
     case "pod-preview-screenshot":
-      void capturePodPreviewScreenshot(podPreviewCtrlForEl(el));
+      {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) void capturePodPreviewScreenshot(pv);
+      }
       break;
     case "pod-preview-set-mode":
-      if (el.dataset.mode) setPodPreviewMode(podPreviewCtrlForEl(el), el.dataset.mode);
+      if (el.dataset.mode) {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) setPodPreviewMode(pv, el.dataset.mode);
+      }
       break;
     case "pod-preview-toggle-viewport-mode":
-      togglePodPreviewViewportMode(podPreviewCtrlForEl(el));
+      {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) togglePodPreviewViewportMode(pv);
+      }
       break;
     case "pod-preview-rotate":
-      rotatePodPreviewViewport(podPreviewCtrlForEl(el));
+      {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) rotatePodPreviewViewport(pv);
+      }
       break;
     case "pod-preview-zoom-step":
-      stepPodPreviewZoom(podPreviewCtrlForEl(el), Number(el.dataset.dir) || 0);
+      {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) stepPodPreviewZoom(pv, Number(el.dataset.dir) || 0);
+      }
       break;
     case "pod-preview-open-step": {
       if (!isAnyPodPreviewEnabled()) break;
@@ -32742,13 +30960,22 @@ document.addEventListener("click", (e) => {
       break;
     }
     case "pod-preview-toggle-bookmarks":
-      togglePodPreviewBookmarks(podPreviewCtrlForEl(el));
+      {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) togglePodPreviewBookmarks(pv);
+      }
       break;
     case "pod-preview-open-bookmark":
-      openPodPreviewBookmark(podPreviewCtrlForEl(el), el.dataset.bookmarkId);
+      {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) openPodPreviewBookmark(pv, el.dataset.bookmarkId);
+      }
       break;
     case "pod-preview-delete-bookmark":
-      void deletePodPreviewBookmark(podPreviewCtrlForEl(el), el.dataset.bookmarkId);
+      {
+        const pv = podPreviewCtrlForEl(el);
+        if (pv) void deletePodPreviewBookmark(pv, el.dataset.bookmarkId);
+      }
       break;
     case "open-pod-terminal":
       // Plain click: the Pod's terminal tile (added when it has none);
@@ -32766,17 +30993,17 @@ document.addEventListener("click", (e) => {
       break;
     case "term-start": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
-      if (pod) connectPodTerminal(pod, "start", el.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID);
+      if (pod && el.dataset.termTile) connectPodTerminal(pod, "start", el.dataset.termTile);
       break;
     }
     case "term-reattach": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
-      if (pod) connectPodTerminal(pod, "attach", el.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID);
+      if (pod && el.dataset.termTile) connectPodTerminal(pod, "attach", el.dataset.termTile);
       break;
     }
     case "term-detach": {
       const pod = state.pods.find((x) => x.id === el.dataset.podId) || selectedPod();
-      if (pod) detachPodTerminal(pod, el.dataset.termTile || SIDEBAR_TERMINAL_TILE_ID);
+      if (pod && el.dataset.termTile) detachPodTerminal(pod, el.dataset.termTile);
       break;
     }
     case "term-destroy-prompt":
@@ -32865,7 +31092,7 @@ document.addEventListener("click", (e) => {
       const pod = filesViewPod(ws);
       if (ws) {
         closeWorkspaceFile(ws);
-        if (isSidebarFilesView(ws) && isNarrowWorkspace()) popMobileWsLayers(Infinity);
+        if (isNarrowShownFilesView(ws)) popMobileWsLayers(Infinity);
         renderFilesViewPaneIfVisible(ws);
       }
       break;
@@ -34511,13 +32738,10 @@ async function init() {
     storageSet("ratchet.sidebar", "collapsed");
   }
   setSidebarCollapsed(sidebarCollapsed(), { skipHistory: true });
-  hydrateWsTileLayout();
   state.filesTreeMode = filesTreeModeInitial();
   state.filesTreeCollapsed = filesTreeCollapsedInitial();
   state.filesTreeWidth = filesTreeWidthInitial();
   state.workspaceTreePx = state.filesTreeWidth;
-  state.workspaceSplitPx = workspaceSplitPxInitial();
-  lastWorkspaceBreakpoint = workspaceBreakpoint();
   lastWorkspaceLayoutKey = workspaceResponsiveLayoutKey();
   mountAvatarTV();
   setupChatPinchZoom();
@@ -34552,8 +32776,6 @@ async function init() {
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", onViewportResizeForComposer);
   }
-  setupWorkspaceResizer();
-  setupWorkspaceTileDragAndResizers();
   setupWorkspaceTreeResizer();
   wireWorkspaceDragDrop();
   wireSidebarReorder();

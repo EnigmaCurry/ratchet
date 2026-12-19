@@ -24,7 +24,13 @@ func TestNarrowTileSwitcherAndBackVM(t *testing.T) {
 		`} else if (top === "tile") {
       showNarrowChat({ fromPopstate: true });`,
 		`if (narrowShownFilesView() && !stepBackInMobileFiles()) showNarrowChat();`,
-		`state.tileCollapsed ? renderTileSwitcher(pod) : renderAddTileButton(pod)`,
+		`const tileControl = state.tileCollapsed
+    ? collectTileLeaves(state.tileRoot).length
+      ? renderTileSwitcher(bot && pod ? pod : null)
+      : ""
+    : bot && pod
+      ? renderAddTileButton(pod)
+      : "";`,
 	} {
 		if !strings.Contains(appJS, want) {
 			t.Errorf("app.js missing %q", want)
