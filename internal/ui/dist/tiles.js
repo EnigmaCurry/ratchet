@@ -646,9 +646,11 @@ export function minTileTreeHeightPx(root, height) {
 //     a side at most CHAT_TILE_RATIO_MAX (a chat under a tool gets the rest);
 //   - when the grid is too short it is returned as it is (the tools tuck).
 // Drawn heights follow the window's height continuously; side by side splits
-// never move. The stored tree is never changed: a ratio is written only by a
-// drag, which stops where the drawn ratio would differ from it
-// (tileSplitShownAsStored).
+// never move. The fit never changes the stored tree. The drawn tree is stored
+// only by the user: a drag's first accepted move on a divider, or an accepted
+// double-click, stores it with that split moved (the app's
+// setupChatTileResizers), and from then on every ratio the drag stores keeps
+// the whole tree drawn as stored (tileTreeShownAsStored).
 export function fitTileTreeHeights(root, height) {
   const h = Math.max(0, Number(height) || 0);
   if (!root || root.type !== "split" || !toolTilesUnderHeightFloor(root, h)) return root;
@@ -681,16 +683,6 @@ function fitTileNodeHeight(node, height, limits, memo) {
   const b = fitTileNodeHeight(node.b, avail * (1 - ratio), limits, memo);
   if (ratio === stored && a === node.a && b === node.b) return node;
   return { ...node, ratio, a, b };
-}
-
-// True when the split `splitId` of `root` is drawn at its own ratio in a grid
-// `height` high (fitTileTreeHeights leaves it as it is): a drag may store
-// only a ratio that is shown as stored.
-export function tileSplitShownAsStored(root, splitId, height) {
-  const stored = findTileSplitById(root, splitId);
-  if (!stored) return true;
-  const shown = findTileSplitById(fitTileTreeHeights(root, height), splitId);
-  return Boolean(shown) && Math.abs(clampTileRatio(shown.ratio) - clampTileRatio(stored.ratio)) < 1e-9;
 }
 
 // True when every split of `root` is drawn at its stored ratio in a grid

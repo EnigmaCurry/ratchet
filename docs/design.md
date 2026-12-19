@@ -1149,8 +1149,10 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     1280x720 window and three 219 px, so only four or more stacked on a
     window under about 820 px tuck. A tool short only because of its
     stacked split's ratio is not a reason: the grid is drawn fitted
-    (`fitTileTreeHeights`, at render time only; the stored ratios are not
-    rewritten), and the fit exists for that one purpose, to give every tool
+    (`fitTileTreeHeights`, at render time; the stored ratios are not
+    rewritten by it: only a drag's first accepted move, or an accepted
+    double-click, on a divider stores the drawn tree, see Wide below), and
+    the fit exists for that one purpose, to give every tool
     tile 180 px of height where the grid can afford it. Its contract:
 
     - Stored ratios that already give every tool 180 px are drawn exactly as

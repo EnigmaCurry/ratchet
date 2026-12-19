@@ -811,23 +811,23 @@ test("a tool short only because of its stacked split's ratio is drawn at its flo
     assert.equal(Math.round(T.toolTileHeightsPx(fit, gh, T.TILE_RESIZER_PX).get("t")), 180, "the terminal at its floor");
     assert.equal(fit.id, "v", "the split keeps its id");
     assert.equal(T.tileLayoutMode(strip, w, true, h), "wide", `${w}x${h} stays wide`);
-    assert.equal(T.tileSplitShownAsStored(strip, "v", gh), false, "drawn otherwise than stored");
+    assert.equal(T.tileTreeShownAsStored(strip, gh), false, "drawn otherwise than stored");
   }
   assert.equal(JSON.stringify(strip), stored, "the stored tree is never changed");
   // A layout where every tool has its floor is drawn as it is (the same object).
   const fine = split("v", "vertical", 0.6, chat("a"), tool("t"));
   assert.equal(T.fitTileTreeHeights(fine, 1028), fine);
-  assert.equal(T.tileSplitShownAsStored(fine, "v", 1028), true);
+  assert.equal(T.tileTreeShownAsStored(fine, 1028), true);
   // A drag may store only what is drawn: 0.8 leaves 204 px at 1920x1080; 0.83
   // would leave 174 px, so it stops before.
   const gh = T.workspaceGridHeightPx(1080);
-  assert.equal(T.tileSplitShownAsStored(T.setTileSplitRatio(strip, "v", 0.8), "v", gh), true);
-  assert.equal(T.tileSplitShownAsStored(T.setTileSplitRatio(strip, "v", 0.83), "v", gh), false);
-  assert.equal(T.tileSplitShownAsStored(T.setTileSplitRatio(strip, "v", 1 - 180 / (gh - 6)), "v", gh), true, "exactly the floor holds");
+  assert.equal(T.tileTreeShownAsStored(T.setTileSplitRatio(strip, "v", 0.8), gh), true);
+  assert.equal(T.tileTreeShownAsStored(T.setTileSplitRatio(strip, "v", 0.83), gh), false);
+  assert.equal(T.tileTreeShownAsStored(T.setTileSplitRatio(strip, "v", 1 - 180 / (gh - 6)), gh), true, "exactly the floor holds");
   // Side by side splits never move (the width rules are stage 2's).
   const thin = split("h", "horizontal", 0.85, chat("a"), tool("t"));
   assert.equal(T.fitTileTreeHeights(thin, 1028), thin);
-  assert.equal(T.tileSplitShownAsStored(thin, "h", 1028), true);
+  assert.equal(T.tileTreeShownAsStored(thin, 1028), true);
   // Tool over chat, nested stacks: each side gets its floors; a chat keeps 200.
   const top = split("v", "vertical", 0.15, tool("t"), chat("a"));
   const fitTop = T.fitTileTreeHeights(top, 716);
