@@ -1126,3 +1126,42 @@ test("the fit's worked case: a terminal over a short chat over Files moves smoot
   assert.equal(T.fitTileTreeHeights(tree, T.workspaceGridHeightPx(900)), tree);
   assert.equal(T.tileLayoutMode(tree, 1440, false, 781), "wide");
 });
+
+test("Restore into an empty workspace picks a grid whose tiles keep the floors when one exists", () => {
+  const names = (n) => Array.from({ length: n }, (_, i) => "v" + i);
+  // 16 views at 1280x720 (sidebar closed): 6 x 3 (208 x 218), not 4 x 4 (163 high).
+  // 25 at 1440x900: 7 x 4 (200 x 207), not 5 x 5.
+  for (const [vw, vh, n, cols] of [[1280, 720, 16, 6], [1440, 900, 25, 7]]) {
+    const w = T.workspaceShellPx(vw, false), h = T.workspaceGridHeightPx(vh);
+    assert.equal(T.restoreGridColumns(n, w, h), cols, `${n} at ${vw}x${vh}`);
+    const r = T.restoreViewTiles(null, "", "p", names(n), "right", { width: w, height: h });
+    assert.equal(T.tileLayoutMode(r.root, vw, false, vh), "wide", `${n} at ${vw}x${vh}`);
+  }
+  // Wherever some column count keeps every tile at 200 x 180, the one picked
+  // does (a grid built here as balanced rows of balanced tiles).
+  const bal = (items, dir) => {
+    if (items.length === 1) return items[0];
+    const half = Math.ceil(items.length / 2);
+    return { type: "split", id: "g" + Math.random(), dir, ratio: half / items.length, a: bal(items.slice(0, half), dir), b: bal(items.slice(half), dir) };
+  };
+  const grid = (n, c) => {
+    const leaves = names(n).map((v) => ({ type: "leaf", id: v, kind: "webview", podId: "p", view: v }));
+    const rows = [];
+    for (let i = 0; i < n; i += c) rows.push(bal(leaves.slice(i, i + c), "horizontal"));
+    return bal(rows, "vertical");
+  };
+  const fits = (tree, w, h) => [...propBoxes(tree, w, h).values()].every((b) => b.w >= 199.5 && b.h >= 180 - 1e-6);
+  let rescued = 0;
+  for (const [vw, vh] of [[1280, 720], [1366, 768], [1440, 900], [1920, 1080], [2560, 1440], [1024, 1366]]) {
+    for (const sb of [true, false]) {
+      const w = T.workspaceShellPx(vw, sb), h = T.workspaceGridHeightPx(vh);
+      for (let n = 2; n <= 40; n++) {
+        const any = Array.from({ length: n }, (_, i) => i + 1).some((c) => fits(grid(n, c), w, h));
+        const picked = T.restoreGridColumns(n, w, h);
+        assert.equal(fits(grid(n, picked), w, h), any, `${n} views at ${vw}x${vh} sidebar ${sb}: ${picked} columns`);
+        if (any && !fits(grid(n, (() => { let best = 1, bs = -Infinity; for (let c = 1; c <= n; c++) { const rows = Math.ceil(n / c); const s = Math.min((w - (c - 1) * 6) / c / 320, (h - (rows - 1) * 6) / rows / 240); if (s > bs + 1e-9) { bs = s; best = c; } } return best; })()), w, h)) rescued++;
+      }
+    }
+  }
+  assert.ok(rescued > 5, "cases the floors decide: " + rescued);
+});

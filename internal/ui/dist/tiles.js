@@ -170,10 +170,23 @@ function balancedSplit(nodes, dir) {
   };
 }
 
+// The sizes of `n` tiles laid along `len` px by balancedSplit (a resizer of
+// TILE_RESIZER_PX in each split), in order.
+function balancedSplitSizesPx(n, len) {
+  if (n <= 1) return [len];
+  const half = Math.ceil(n / 2);
+  const r = clampTileRatio(half / n);
+  const avail = Math.max(0, len - TILE_RESIZER_PX);
+  return [...balancedSplitSizesPx(half, avail * r), ...balancedSplitSizesPx(n - half, avail * (1 - r))];
+}
+
 // The columns for `n` tiles in a box `w` x `h` px (resizers of TILE_RESIZER_PX
-// between them): the count that keeps the smallest tile largest against a
-// 4:3 page (320 x 240), so a few views fill the box in a grid rather than in
-// slivers. Rows follow (ceil(n / cols)).
+// between them), laid out as webviewLeafGrid does. Of the counts whose every
+// tile keeps the tools' floors (MIN_TOOL_TILE_PX x MIN_TOOL_TILE_HEIGHT_PX),
+// the one whose smallest tile is largest against a 4:3 page (320 x 240); when
+// no count keeps them, that count among all (the floors then tuck the group).
+// A few views fill the box in a grid rather than in slivers. Rows follow
+// (ceil(n / cols)).
 export function restoreGridColumns(n, w, h) {
   if (!(n > 1)) return 1;
   const W = Number(w) > 0 ? Number(w) : 0;
@@ -181,6 +194,8 @@ export function restoreGridColumns(n, w, h) {
   if (!W || !H) return 1;
   let best = 1;
   let bestScore = -Infinity;
+  let fitBest = 0;
+  let fitScore = -Infinity;
   for (let cols = 1; cols <= n; cols++) {
     const rows = Math.ceil(n / cols);
     const tw = (W - (cols - 1) * TILE_RESIZER_PX) / cols;
@@ -190,8 +205,17 @@ export function restoreGridColumns(n, w, h) {
       bestScore = score;
       best = cols;
     }
+    const minW = Math.min(...balancedSplitSizesPx(cols, W));
+    const minH = Math.min(...balancedSplitSizesPx(rows, H));
+    if (minW >= MIN_TOOL_TILE_PX - 0.5 && minH >= MIN_TOOL_TILE_HEIGHT_PX - TILE_FIT_EPS_PX) {
+      const s = Math.min(minW / 320, minH / 240);
+      if (s > fitScore + 1e-9) {
+        fitScore = s;
+        fitBest = cols;
+      }
+    }
   }
-  return best;
+  return fitBest || best;
 }
 
 // The group of new Webview leaves for `podId`, one per name, as rows of
