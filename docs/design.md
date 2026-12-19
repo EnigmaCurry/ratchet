@@ -1111,9 +1111,12 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   the same width, in the same workspace and while that field is in the page:
   an on-screen keyboard shrinks the window
   (`interactive-widget=resizes-content`), and typing must never tuck the
-  tools away under the user's fingers. A taller window counts at once, and
-  the focus leaving the field (settled for 120 ms, so a move to another
-  field does not flap) asks the mode again with the real height. Nothing reads the page's widths, so the answer is right
+  tools away under the user's fingers. The page in a Webview or Preview
+  tile having the focus counts as a field (the field it types into is inside
+  its frame). A taller window counts at once, and the focus leaving the
+  field (settled for 120 ms, so a move to another field does not flap) or
+  the held field leaving the page (watched while its height is held, since
+  no focusout comes then) asks the mode again with the real height. Nothing reads the page's widths, so the answer is right
   the moment an input changes, and it is asked again on each: a window resize,
   a left sidebar toggle (Ctrl+B), a tree change (each render) and boot.
   - **One tile (narrow):** a window of at most 720 px or a grid under 640 px

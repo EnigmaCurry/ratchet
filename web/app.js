@@ -805,17 +805,50 @@ function currentTileLayoutMode(root = state.tileRoot) {
 // while a text field has the focus: the height seen before it opened is kept
 // meanwhile, at the same width, in the same workspace and while that field
 // is in the page, so typing never tucks the tools away (and unmounts them)
-// under the user's fingers. A taller window counts at once; the focus leaving
-// the field asks the mode again (focusout, below).
+// under the user's fingers. A page in a Webview or Preview tile with the
+// focus counts as a field (what it types into is inside its frame). A taller
+// window counts at once; the focus leaving the field asks the mode again
+// (focusout, below), and so does the field leaving the page (watched while
+// its height is held: no focusout comes then).
 let tileLayoutHeight = { vw: 0, vh: 0, ws: "" };
 function tileLayoutViewportHeight(vw) {
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
   const el = document.activeElement;
-  const typing = Boolean(el && el.isConnected !== false && (el.isContentEditable || (el.tagName === "TEXTAREA") || (el.tagName === "INPUT" && !/^(button|checkbox|radio|range|color|file|submit|reset|image)$/i.test(el.type || ""))));
   const ws = typeof activeTileWorkspaceId === "undefined" ? "" : activeTileWorkspaceId;
-  if (typing && tileLayoutHeight.vw === vw && tileLayoutHeight.ws === ws && tileLayoutHeight.vh > vh) return tileLayoutHeight.vh;
+  if (isTileLayoutTypingEl(el) && tileLayoutHeight.vw === vw && tileLayoutHeight.ws === ws && tileLayoutHeight.vh > vh) {
+    watchTileLayoutHeldField(el);
+    return tileLayoutHeight.vh;
+  }
+  watchTileLayoutHeldField(null);
   tileLayoutHeight = { vw, vh, ws };
   return vh;
+}
+
+// Whether the focused element `el` takes typing from an on-screen keyboard:
+// a text field, an editable element, or the frame of a tool tile's page.
+function isTileLayoutTypingEl(el) {
+  if (!el || el.isConnected === false) return false;
+  if (el.isContentEditable || el.tagName === "TEXTAREA") return true;
+  if (el.tagName === "INPUT") return !/^(button|checkbox|radio|range|color|file|submit|reset|image)$/i.test(el.type || "");
+  return el.tagName === "IFRAME" && typeof el.closest === "function" && Boolean(el.closest(".tool-tile"));
+}
+
+// While a field's height is held, the field leaving the page (a redraw, a
+// closed tile) asks the mode again as the focus leaving it would.
+let tileLayoutHeldField = null;
+let tileLayoutHeldObserver = null;
+function watchTileLayoutHeldField(el) {
+  if (el === tileLayoutHeldField) return;
+  if (tileLayoutHeldObserver) tileLayoutHeldObserver.disconnect();
+  tileLayoutHeldObserver = null;
+  tileLayoutHeldField = el || null;
+  if (!el || typeof MutationObserver !== "function" || !document.body) return;
+  tileLayoutHeldObserver = new MutationObserver(() => {
+    if (!tileLayoutHeldField || tileLayoutHeldField.isConnected !== false) return;
+    watchTileLayoutHeldField(null);
+    onTileLayoutFocusOut();
+  });
+  tileLayoutHeldObserver.observe(document.body, { childList: true, subtree: true });
 }
 
 // The grid's height for laying the tiles out (the same window height as the

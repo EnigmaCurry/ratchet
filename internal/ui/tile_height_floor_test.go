@@ -33,7 +33,14 @@ func TestTileHeightFloorVM(t *testing.T) {
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const win = { innerWidth: 1440, innerHeight: 900 };
-const doc = { activeElement: null, documentElement: { clientWidth: 0, clientHeight: 0 } };
+const doc = { activeElement: null, body: {}, documentElement: { clientWidth: 0, clientHeight: 0 } };
+const observers = [];
+class FakeMO {
+  constructor(cb) { this.cb = cb; this.on = false; observers.push(this); }
+  observe(target, opts) { this.on = true; this.target = target; this.opts = opts; }
+  disconnect() { this.on = false; }
+}
+const liveObservers = () => observers.filter((o) => o.on);
 const timers = [];
 const ratioSyncs = [];
 const mainEl = { classList: { contains: (c) => c === "is-multi-tile" } };
@@ -43,7 +50,7 @@ const sb = { window: win, document: doc, state: { tileRoot: null, tileMode: "wid
   setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout: (id) => { if (id) timers[id - 1] = null; },
   applyTileLayoutMode: () => { sb.state.tileMode = vm.runInContext("currentTileLayoutMode()", sb); return null; },
   noteTileLayoutChange() {}, renderMain() {}, renderSidebar() {}, ensureVisibleTileThreadsLoaded: async () => {}, sendPresence() {},
-  syncSplitRatiosInPlace: (el, node) => ratioSyncs.push(node) };
+  syncSplitRatiosInPlace: (el, node) => ratioSyncs.push(node), MutationObserver: FakeMO };
 vm.createContext(sb);
 vm.runInContext(process.env.SEC_CODE, sb);
 const run = (s) => vm.runInContext(s, sb);
@@ -133,6 +140,48 @@ win.innerHeight = 500;
 sb.activeTileWorkspaceId = "w2";
 assert.equal(sync(), "tucked", "another workspace takes the real height");
 sb.activeTileWorkspaceId = "w1";
+doc.activeElement = null;
+
+// The focus in a Webview or Preview tile's page (the frame is the active
+// element) holds the height as a field does; a frame outside a tool tile not.
+const inTool = (sel) => (sel === ".tool-tile" ? {} : null);
+win.innerHeight = 900; doc.activeElement = { tagName: "TEXTAREA" };
+assert.equal(sync(), "wide");
+win.innerHeight = 500;
+assert.equal(sync(), "wide", "held over the composer");
+doc.activeElement = { tagName: "IFRAME", closest: inTool };
+timers.length = 0;
+run("onTileLayoutFocusOut()");
+timers.filter(Boolean).forEach((fn) => fn());
+assert.equal(sb.state.tileMode, "wide", "the focus moved into the Webview's page: still held");
+doc.activeElement = { tagName: "IFRAME", closest: () => null };
+assert.equal(sync(), "tucked", "a frame in no tool tile is no field");
+doc.activeElement = null;
+
+// A held field leaving the page asks again at once (no focusout comes, and no
+// resize): it is watched only while its height is held.
+win.innerHeight = 900;
+const gone = { tagName: "TEXTAREA", isConnected: true };
+doc.activeElement = gone;
+assert.equal(sync(), "wide");
+assert.equal(liveObservers().length, 0, "nothing watched while nothing is held");
+win.innerHeight = 500;
+assert.equal(sync(), "wide", "held");
+assert.equal(liveObservers().length, 1, "the held field is watched");
+assert.equal(liveObservers()[0].target, doc.body);
+assert.ok(liveObservers()[0].opts.childList && liveObservers()[0].opts.subtree);
+timers.length = 0;
+liveObservers()[0].cb([]);
+assert.equal(timers.filter(Boolean).length, 0, "a change that leaves the field in the page asks nothing");
+gone.isConnected = false;
+doc.activeElement = { tagName: "BODY" };
+const watcher = liveObservers()[0];
+watcher.cb([]);
+assert.equal(watcher.on, false, "the watch ends");
+assert.equal(sb.state.tileMode, "wide", "not before the focus settles");
+timers.filter(Boolean).forEach((fn) => fn());
+assert.equal(sb.state.tileMode, "tucked", "the field gone, the real height tucks the tools");
+assert.equal(liveObservers().length, 0);
 doc.activeElement = null;
 
 // A terminal short only because of its split's ratio (0.85 under a chat) is
