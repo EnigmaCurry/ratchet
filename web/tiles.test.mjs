@@ -553,3 +553,92 @@ test("the old sidebar's dragged width keeps its minimum per arrangement", () => 
   assert.equal(T.toolTreeMinWidthPx({ ...wide, ratio: 0.2 }), 6 + 200 / 0.2);
   assert.equal(T.oldSidebarWidthPx(stack, 310, 1600, false).px, 310);
 });
+
+// ---- Webview tiles ---------------------------------------------------------
+
+const wv = (id, podId, view) => ({ type: "leaf", id, kind: "webview", podId, view });
+
+test("a webview leaf is a tool leaf pinned to a Pod and a view, never following", () => {
+  const l = T.createToolTileLeaf("webview", "p1", { view: "site", follow: true });
+  assert.equal(T.tileLeafKind(l), "webview");
+  assert.ok(T.isToolTileLeaf(l));
+  assert.equal(l.view, "site");
+  assert.equal(l.follow, undefined);
+  assert.equal(T.createToolTileLeaf("files", "p1", { view: "site" }).view, undefined);
+});
+
+test("stored webview leaves load with a valid view name, once per Pod and view", () => {
+  const raw = split("s1", "horizontal", 0.5,
+    split("s2", "vertical", 0.5, leaf("c", "bot-a"), wv("w1", "p1", "site")),
+    split("s3", "vertical", 0.5, wv("w2", "p1", "site"), split("s4", "vertical", 0.5, wv("w3", "p1", "Bad Name"), split("s5", "vertical", 0.5, wv("w4", "p2", "site"), { type: "leaf", id: "w5", kind: "webview", podId: "p1" }))));
+  const out = T.sanitizeTileTreeFromJSON(JSON.parse(JSON.stringify(raw)));
+  const views = T.collectToolTileLeaves(out, "webview").map((l) => `${l.id}:${l.podId}:${l.view}`);
+  assert.deepEqual(views, ["w1:p1:site", "w4:p2:site"]);
+  assert.equal(T.findWebviewTileLeaf(out, "p2", "site").id, "w4");
+  assert.equal(T.findWebviewTileLeaf(out, "p2", "docs"), null);
+});
+
+test("reconcile keeps one webview per Pod and view and drops a deleted Pod's", () => {
+  const root = split("s1", "horizontal", 0.5, wv("w1", "p1", "site"), split("s2", "vertical", 0.5, wv("w2", "p1", "site"), split("s3", "vertical", 0.5, wv("w3", "p1", "docs"), wv("w4", "gone", "site"))));
+  const out = T.repointFollowingToolLeaves(root, (id) => id === "p1", "p1");
+  assert.deepEqual(T.collectToolTileLeaves(out).map((l) => l.id), ["w1", "w3"]);
+});
+
+test("missingViewNames lists configured views of the Pod with no tile, in file order", () => {
+  const root = split("s", "horizontal", 0.5, leaf("c", "bot-a"), split("s2", "vertical", 0.5, wv("w1", "p1", "docs"), wv("w2", "p2", "site")));
+  assert.deepEqual(T.missingViewNames(root, "p1", ["site", "docs", "api", "site", "Bad"]), ["site", "api"]);
+  assert.deepEqual(T.missingViewNames(root, "p2", ["site"]), []);
+  assert.deepEqual(T.missingViewNames(null, "p1", ["a"]), ["a"]);
+});
+
+test("restoreViewTiles adds the missing views as one balanced group beside the anchor", () => {
+  const root = split("s", "horizontal", 0.6, leaf("c", "bot-a"), wv("w1", "p1", "docs"));
+  const res = T.restoreViewTiles(root, "c", "p1", ["site", "docs", "api", "admin"]);
+  assert.equal(res.changed, true);
+  assert.equal(res.added.length, 3);
+  const views = T.collectToolTileLeaves(res.root, "webview").filter((l) => res.added.includes(l.id)).map((l) => l.view);
+  assert.deepEqual(views, ["site", "api", "admin"]);
+  // The anchor and the group share the anchor's old place, side by side.
+  const top = res.root;
+  assert.equal(top.a.type, "split");
+  assert.equal(top.a.dir, "horizontal");
+  assert.equal(top.a.a.id, "c");
+  const group = top.a.b;
+  assert.equal(group.dir, "vertical");
+  assert.ok(Math.abs(group.ratio - 2 / 3) < 1e-9, `ratio ${group.ratio}`);
+  assert.equal(top.b.id, "w1");
+  // Again: nothing left to restore.
+  const again = T.restoreViewTiles(res.root, "c", "p1", ["site", "docs", "api", "admin"]);
+  assert.equal(again.changed, false);
+  assert.equal(again.root, res.root);
+});
+
+test("restoreViewTiles below the anchor lays the group side by side; no anchor goes beside the tree", () => {
+  const res = T.restoreViewTiles(leaf("c", "bot-a"), "c", "p1", ["a", "b"], "bottom");
+  assert.equal(res.root.dir, "vertical");
+  assert.equal(res.root.b.dir, "horizontal");
+  assert.equal(res.root.b.ratio, 0.5);
+  const none = T.restoreViewTiles(leaf("c", "bot-a"), "nope", "p1", ["a"]);
+  assert.equal(none.root.type, "split");
+  assert.equal(none.root.a.id, "c");
+  assert.equal(none.root.b.view, "a");
+  const empty = T.restoreViewTiles(null, "", "p1", ["a"]);
+  assert.equal(empty.root.view, "a");
+  assert.equal(T.restoreViewTiles(leaf("c", "bot-a"), "c", "", ["a"]).changed, false);
+});
+
+test("a new webview for a view that has a tile moves that tile instead", () => {
+  const root = split("s", "horizontal", 0.5, leaf("c", "bot-a"), split("s2", "vertical", 0.5, wv("w1", "p1", "site"), leaf("d", "bot-b")));
+  const res = T.applyToolTileDrop(root, "c", "c", "left", { kind: "webview", podId: "p1", view: "site" });
+  assert.equal(res.toolTileId, "w1");
+  assert.equal(T.collectToolTileLeaves(res.root, "webview").length, 1);
+  const fresh = T.applyToolTileDrop(root, "c", "c", "left", { kind: "webview", podId: "p1", view: "docs" });
+  assert.equal(T.findWebviewTileLeaf(fresh.root, "p1", "docs").id, fresh.toolTileId);
+  assert.equal(T.applyToolTileDrop(root, "c", "c", "left", { kind: "webview", podId: "p1", view: "Bad" }).changed, false);
+});
+
+test("the old sidebar's layout never migrates a webview", () => {
+  const raw = JSON.stringify({ root: { type: "split", id: "x", dir: "horizontal", ratio: 0.5, a: { type: "leaf", id: "t", tool: "webview" }, b: { type: "leaf", id: "f", tool: "files" } } });
+  const res = T.migrateSidebarLayout(leaf("c", "bot-a"), raw, { podId: "p1", viewportWidth: 1600, leftSidebarOpen: true });
+  assert.deepEqual(T.collectToolTileLeaves(res.root).map((l) => l.kind), ["files"]);
+});

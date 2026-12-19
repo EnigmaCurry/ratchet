@@ -19,11 +19,15 @@ let tileNodeSeq = 0;
 //                podId: string, follow?: true }
 //              Pinned to `podId`; with `follow` the app shows the focused
 //              chat's Pod instead and `podId` remembers the last one shown.
+//   Webview leaf: { type: "leaf", id: string, kind: "webview", podId: string, view: string }
+//              A tool leaf pinned to a Pod and to the name of one of its
+//              [[view]]s (/workspace/etc/services.toml); it never follows.
 //   Split: { type: "split", id: string, dir: "horizontal" | "vertical", ratio: number, a: TileNode, b: TileNode }
 //
 // Rules the functions below keep:
 //   - One chat tile per bot. Terminal and Files tiles may repeat for a Pod;
-//     at most one Preview tile per Pod (the server has one viewport per Pod).
+//     at most one Preview tile per Pod (the server has one viewport per Pod),
+//     and at most one Webview tile per Pod and view.
 //   - The focused tile id handed in and returned is always a chat leaf (it
 //     drives the selected bot); a tool tile's focus is the app's own business.
 //   - The last chat leaf cannot be closed, and a tree that has tool leaves but
@@ -36,7 +40,25 @@ let tileNodeSeq = 0;
 //                           (CSS flex-direction: column, row-resize horizontal divider).
 //   `ratio` is clamped to [0.15, 0.85] and represents `a`'s share (`b` gets `1 - ratio`).
 
-export const TOOL_TILE_KINDS = Object.freeze(["terminal", "files", "preview"]);
+export const TOOL_TILE_KINDS = Object.freeze(["terminal", "files", "preview", "webview"]);
+
+// The tools the old right sidebar had (see migrateSidebarLayout).
+const SIDEBAR_TOOL_KINDS = Object.freeze(["terminal", "files", "preview"]);
+
+// A view name as services.toml allows it ([a-z0-9][a-z0-9_-]{0,31}).
+const VIEW_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export function isValidViewName(name) {
+  return typeof name === "string" && VIEW_NAME_RE.test(name);
+}
+
+// The key a tool leaf is unique by within a tree, or "" when its kind may
+// repeat: one Preview per Pod, one Webview per Pod and view.
+function toolLeafUniqueKey(kind, podId, view) {
+  if (kind === "preview") return `preview:${podId}`;
+  if (kind === "webview") return `webview:${podId}:${view}`;
+  return "";
+}
 
 // "chat" for a chat leaf (no kind, or an explicit "chat"), else the tool kind.
 export function tileLeafKind(leaf) {
@@ -80,7 +102,8 @@ export function createToolTileLeaf(kind, podId, opts = {}) {
     kind: String(kind),
     podId: String(podId || ""),
   };
-  if (opts.follow === true) leaf.follow = true;
+  if (leaf.kind === "webview") leaf.view = String(opts.view || "");
+  else if (opts.follow === true) leaf.follow = true;
   return leaf;
 }
 
@@ -112,6 +135,58 @@ export function firstChatTileLeaf(node) {
 // The tool leaf of `kind` pinned to `podId` (the first, for kinds that repeat).
 export function findToolTileLeaf(node, kind, podId) {
   return collectToolTileLeaves(node, kind).find((l) => l.podId === podId) || null;
+}
+
+// The Webview leaf of `podId`'s view `view`, or null.
+export function findWebviewTileLeaf(node, podId, view) {
+  return collectToolTileLeaves(node, "webview").find((l) => l.podId === podId && l.view === view) || null;
+}
+
+// The names in `viewNames` (a Pod's configured views, in file order) that have
+// no Webview tile for `podId` in the tree: what "Restore views" would add.
+export function missingViewNames(root, podId, viewNames) {
+  const open = new Set(collectToolTileLeaves(root, "webview").filter((l) => l.podId === podId).map((l) => l.view));
+  const out = [];
+  for (const n of viewNames || []) if (isValidViewName(n) && !open.has(n) && !out.includes(n)) out.push(n);
+  return out;
+}
+
+// A balanced group of new Webview leaves for `podId`, one per name: stacked
+// (`dir` "vertical") or side by side, each split's ratio its share of the
+// leaves, so every tile gets about the same size.
+function webviewLeafGroup(podId, names, dir) {
+  if (names.length === 0) return null;
+  if (names.length === 1) return createToolTileLeaf("webview", podId, { view: names[0] });
+  const half = Math.ceil(names.length / 2);
+  return {
+    type: "split",
+    id: nextTileNodeId("split"),
+    dir,
+    ratio: clampTileRatio(half / names.length),
+    a: webviewLeafGroup(podId, names.slice(0, half), dir),
+    b: webviewLeafGroup(podId, names.slice(half), dir),
+  };
+}
+
+// "Restore views": adds a Webview tile for every name of `viewNames` that has
+// none for `podId` (missingViewNames), as one group beside `anchorTileId` (on
+// `zone` "right", stacked, or "bottom", side by side; the group takes half of
+// the anchor's place). With no anchor in the tree the group is the whole tree
+// (or goes beside it). Returns { root, added: [leaf ids], changed }.
+export function restoreViewTiles(root, anchorTileId, podId, viewNames, zone = "right") {
+  const names = podId ? missingViewNames(root, podId, viewNames) : [];
+  if (names.length === 0) return { root, added: [], changed: false };
+  const group = webviewLeafGroup(podId, names, zone === "bottom" ? "horizontal" : "vertical");
+  const added = collectTileLeaves(group).map((l) => l.id);
+  if (!root) return { root: group, added, changed: true };
+  const anchor = findTileLeafById(root, anchorTileId);
+  const target = anchor ? anchor.id : "";
+  const dir = zone === "bottom" ? "vertical" : "horizontal";
+  if (!target) {
+    return { root: { type: "split", id: nextTileNodeId("split"), dir, ratio: 0.5, a: root, b: group }, added, changed: true };
+  }
+  const splitNode = { type: "split", id: nextTileNodeId("split"), dir, ratio: 0.5, a: anchor, b: group };
+  return { root: replaceTileNodeById(root, target, splitNode), added, changed: true };
 }
 
 // A terminal tile's tmux view id: the tile id itself when it is a valid view id
@@ -215,7 +290,7 @@ function sidebarTreeToToolTiles(node, ctx) {
   if (!node || typeof node !== "object" || Array.isArray(node)) return null;
   if (node.type === "leaf") {
     const tool = typeof node.tool === "string" ? node.tool : "";
-    if (!TOOL_TILE_KINDS.includes(tool) || ctx.seen.has(tool)) return null;
+    if (!SIDEBAR_TOOL_KINDS.includes(tool) || ctx.seen.has(tool)) return null;
     if (tool === "preview" && (!ctx.allowPreview || ctx.skipPreview)) return null;
     ctx.seen.add(tool);
     const id = tool === "terminal" && !ctx.ids.has(SIDEBAR_TERMINAL_TILE_ID) ? SIDEBAR_TERMINAL_TILE_ID : undefined;
@@ -679,12 +754,14 @@ export function isChatTileDropNoOp(root, draggedBotId, targetTileId, zone, podId
 }
 
 // Pure drop of a tool tile. `item` is either an open tool tile to move
-// ({ tileId }) or a new one ({ kind, podId, follow? }).
+// ({ tileId }) or a new one ({ kind, podId, follow? }, or { kind: "webview",
+// podId, view }).
 //   - Center of another tile: an open tool tile swaps places with it; a new
 //     one is refused (it never replaces a tile, so nothing is closed by a drop).
 //   - An edge: the tile goes there in a new 50/50 split (an open one keeps its
 //     leaf id, so its terminal and DOM survive the move).
-//   - A new Preview for a Pod that already has one moves that one instead.
+//   - A new Preview for a Pod that already has one moves that one instead, as
+//     does a new Webview for a Pod and view that has one.
 //   - Isomorphic results are no-ops, as for chats.
 // The chat focus (`focusedTileId`) is returned unchanged; `toolTileId` names
 // the tile that was moved or added.
@@ -695,10 +772,12 @@ export function applyToolTileDrop(root, focusedTileId, targetTileId, zone, item)
   if (it.tileId && (!moving || !isToolTileLeaf(moving))) return unchanged();
   if (!moving) {
     if (!TOOL_TILE_KINDS.includes(it.kind) || !it.podId) return unchanged();
+    if (it.kind === "webview" && !isValidViewName(it.view)) return unchanged();
     if (it.kind === "preview") moving = findToolTileLeaf(root, "preview", it.podId);
+    if (it.kind === "webview") moving = findWebviewTileLeaf(root, it.podId, it.view);
   }
   if (!root) {
-    const leaf = createToolTileLeaf(it.kind, it.podId, { follow: it.follow === true });
+    const leaf = createToolTileLeaf(it.kind, it.podId, { follow: it.follow === true, view: it.view });
     return { root: leaf, focusedTileId, toolTileId: leaf.id, changed: true };
   }
   const target = findTileLeafById(root, targetTileId);
@@ -715,7 +794,7 @@ export function applyToolTileDrop(root, focusedTileId, targetTileId, zone, item)
   if (!targetNow) return unchanged();
   const dir = zone === "left" || zone === "right" ? "horizontal" : "vertical";
   const newFirst = zone === "left" || zone === "top";
-  const newLeaf = moving || createToolTileLeaf(it.kind, it.podId, { follow: it.follow === true });
+  const newLeaf = moving || createToolTileLeaf(it.kind, it.podId, { follow: it.follow === true, view: it.view });
   const splitNode = {
     type: "split",
     id: nextTileNodeId("split"),
@@ -764,7 +843,9 @@ export function ensureChatTileLeaf(root, botId, podId = "") {
 //     then moves it, or removes it when no chat's Pod is left).
 //   - Locked Pod: the leaf stays, as the sidebar's tools and chat tiles do; the
 //     app shows the lock screen in it and drops its connection.
-//   - A second Preview for one Pod goes (`seenKeys` is shared with the pass).
+//   - A second Preview for one Pod, or a second Webview for one Pod and view,
+//     goes (`seenKeys` is shared with the pass). A Webview whose view is no
+//     longer configured stays: the app says so in it.
 export function reconcileToolTileLeaf(leaf, ctx, seenKeys = new Set()) {
   if (!isToolTileLeaf(leaf)) return null;
   const exists = (id) => Boolean(id) && Boolean(ctx && ctx.podExists && ctx.podExists(id));
@@ -774,8 +855,8 @@ export function reconcileToolTileLeaf(leaf, ctx, seenKeys = new Set()) {
     else if (leaf.follow && ctx && ctx.keepOrphanFollowers) return leaf;
     else return null;
   }
-  if (leaf.kind === "preview") {
-    const key = `preview:${podId}`;
+  const key = toolLeafUniqueKey(leaf.kind, podId, leaf.view);
+  if (key) {
     if (seenKeys.has(key)) return null;
     seenKeys.add(key);
   }
@@ -895,8 +976,10 @@ export function sanitizeTileTreeFromJSON(rawNode, seenNodeIds = new Set(), seenK
       if (!TOOL_TILE_KINDS.includes(kind)) return null;
       const toolPodId = typeof rawNode.podId === "string" ? rawNode.podId.trim() : "";
       if (!toolPodId) return null;
-      if (kind === "preview") {
-        const key = `preview:${toolPodId}`;
+      const view = kind === "webview" && typeof rawNode.view === "string" ? rawNode.view.trim() : "";
+      if (kind === "webview" && !isValidViewName(view)) return null;
+      const key = toolLeafUniqueKey(kind, toolPodId, view);
+      if (key) {
         if (seenKeys.has(key)) return null;
         seenKeys.add(key);
       }
@@ -910,7 +993,7 @@ export function sanitizeTileTreeFromJSON(rawNode, seenNodeIds = new Set(), seenK
         while (seenNodeIds.has(toolId));
       }
       seenNodeIds.add(toolId);
-      return createToolTileLeaf(kind, toolPodId, { id: toolId, follow: rawNode.follow === true });
+      return createToolTileLeaf(kind, toolPodId, { id: toolId, follow: rawNode.follow === true, view });
     }
     const botId = typeof rawNode.botId === "string" ? rawNode.botId.trim() : "";
     const podId = typeof rawNode.podId === "string" ? rawNode.podId.trim() : "";

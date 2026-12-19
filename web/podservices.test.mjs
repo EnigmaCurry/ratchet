@@ -1,0 +1,138 @@
+// node --test web/podservices.test.mjs — Pod services and views (web/podservices.js).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as S from "./podservices.js";
+
+const full = (over = {}) => ({
+  pod_id: "p1",
+  container_running: true,
+  config_path: "/workspace/etc/services.toml",
+  config_found: true,
+  config_known: true,
+  services: [
+    { name: "web", state: "running", pid: 7, restarts: 0, port: 8000, restart: "on-failure", autostart: true, message: "ok", log_path: "/workspace/var/log/services/web.log" },
+    { name: "job", state: "exited", last_exit_code: 1, restarts: 2, port: 0, restart: "no" },
+  ],
+  views: [
+    { name: "site", service: "web", port: 8000, path: "/app", mode: "iframe", title: "Site" },
+    { name: "docs", port: 9000, path: "/", mode: "chrome" },
+  ],
+  ...over,
+});
+const live = (over = {}) => ({
+  pod_id: "p1",
+  container_running: true,
+  config_known: true,
+  services: [{ name: "web", state: "running", pid: 7, restarts: 0 }, { name: "job", state: "exited", last_exit_code: 1, restarts: 2 }],
+  views: [{ name: "site", service: "web", mode: "iframe", title: "Site" }, { name: "docs", mode: "chrome" }],
+  ...over,
+});
+const ownerCtx = { podExists: true, locked: false, owner: true, canAct: true, iframeAllowed: true, cdpAllowed: true };
+
+test("a full and a live body normalize to snapshots that say which they are", () => {
+  const f = S.normalizePodServices(full());
+  assert.equal(f.full, true);
+  assert.deepEqual(f.views[0], { name: "site", title: "Site", mode: "iframe", service: "web", port: 8000, path: "/app" });
+  assert.equal(f.services[0].port, 8000);
+  assert.equal(f.services[1].lastExitCode, 1);
+  const l = S.normalizePodServices(live());
+  assert.equal(l.full, false);
+  assert.equal(l.views[0].port, undefined);
+  assert.equal(l.services[0].port, undefined);
+  assert.equal(S.normalizePodServices({}), null);
+  assert.equal(S.normalizePodServices(live({ services: [{ name: "x", state: "weird" }] })).services[0].state, "stopped");
+});
+
+test("configured view names need a read, valid, unlocked file", () => {
+  assert.deepEqual(S.configuredViewNames(S.normalizePodServices(full())), ["site", "docs"]);
+  assert.deepEqual(S.configuredViewNames(S.normalizePodServices(live({ config_known: false }))), []);
+  assert.deepEqual(S.configuredViewNames(S.normalizePodServices(live({ config_invalid: true }))), []);
+  assert.deepEqual(S.configuredViewNames(S.normalizePodServices(full({ config_error: "line 1: bad" }))), []);
+  assert.deepEqual(S.configuredViewNames(S.normalizePodServices(live({ locked: true }))), []);
+  assert.deepEqual(S.configuredViewNames(null), []);
+});
+
+test("an event updates live state and keeps an owner's definitions while views are unchanged", () => {
+  const prev = S.normalizePodServices(full());
+  const ev = live({ services: [{ name: "web", state: "backoff", restarts: 1, next_restart_at: "2026-01-01T00:00:00Z" }, { name: "job", state: "exited", last_exit_code: 1, restarts: 2 }] });
+  const { snap, refetch } = S.applyPodServicesEvent(prev, ev);
+  assert.equal(refetch, false);
+  assert.equal(snap.full, true);
+  assert.equal(snap.services[0].state, "backoff");
+  assert.equal(snap.services[0].port, 8000);
+  assert.equal(snap.services[0].nextRestartAt, "2026-01-01T00:00:00Z");
+  assert.equal(snap.views[0].path, "/app");
+});
+
+test("an event an owner's snapshot cannot complete asks for a refetch", () => {
+  const prev = S.normalizePodServices(full());
+  const cases = [
+    live({ views: [{ name: "site", service: "web", mode: "chrome", title: "Site" }, { name: "docs", mode: "chrome" }] }),
+    live({ views: [{ name: "site", service: "web", mode: "iframe", title: "New" }, { name: "docs", mode: "chrome" }] }),
+    live({ views: [{ name: "site", service: "web", mode: "iframe", title: "Site" }, { name: "docs", mode: "chrome" }, { name: "api", mode: "iframe" }] }),
+    live({ services: [{ name: "web", state: "running" }, { name: "job", state: "exited" }, { name: "new", state: "running" }] }),
+    live({ config_invalid: true, views: [] }),
+  ];
+  for (const ev of cases) assert.equal(S.applyPodServicesEvent(prev, ev).refetch, true, JSON.stringify(ev));
+  // A view removed needs nothing more.
+  const fewer = S.applyPodServicesEvent(prev, live({ views: [{ name: "site", service: "web", mode: "iframe", title: "Site" }] }));
+  assert.equal(fewer.refetch, false);
+  assert.deepEqual(fewer.snap.views.map((v) => v.name), ["site"]);
+  // No snapshot yet: take the event and fetch.
+  const first = S.applyPodServicesEvent(null, live());
+  assert.equal(first.refetch, true);
+  assert.equal(first.snap.full, false);
+  // A non-owner's snapshot is replaced by the event.
+  assert.equal(S.applyPodServicesEvent(S.normalizePodServices(live()), live({ container_running: false })).snap.containerRunning, false);
+  assert.equal(S.applyPodServicesEvent(prev, {}).snap, prev);
+});
+
+test("webview pages: Pod, lock, read state and file errors come first", () => {
+  const f = S.normalizePodServices(full());
+  assert.equal(S.webviewPage(f, "site", { ...ownerCtx, podExists: false }).page, "no-pod");
+  assert.deepEqual([S.webviewPage(f, "site", { ...ownerCtx, locked: true }).page, S.webviewPage(f, "site", { ...ownerCtx, locked: true }).action], ["locked", "unlock"]);
+  assert.equal(S.webviewPage(null, "site", ownerCtx).page, "loading");
+  const unread = S.normalizePodServices(live({ config_known: false, container_running: false, views: [] }));
+  assert.deepEqual([S.webviewPage(unread, "site", ownerCtx).page, S.webviewPage(unread, "site", ownerCtx).action], ["pod-stopped", "reload"]);
+  assert.equal(S.webviewPage(S.normalizePodServices(live({ config_known: false, views: [] })), "site", ownerCtx).page, "loading");
+  const bad = S.normalizePodServices(full({ config_error: "line 3: bad", views: [] }));
+  assert.deepEqual([S.webviewPage(bad, "site", ownerCtx).page, S.webviewPage(bad, "site", ownerCtx).action], ["invalid", "reload"]);
+  assert.equal(S.webviewPage(bad, "site", { ...ownerCtx, canAct: false }).action, "");
+  assert.equal(S.webviewPage(f, "nope", ownerCtx).page, "gone");
+});
+
+test("webview pages: a stopped Pod or service offers Start to editors only", () => {
+  const asleep = S.normalizePodServices(full({ container_running: false, services: [{ name: "web", state: "stopped" }] }));
+  assert.deepEqual([S.webviewPage(asleep, "site", ownerCtx).page, S.webviewPage(asleep, "site", ownerCtx).action], ["pod-stopped", "start-service"]);
+  assert.deepEqual([S.webviewPage(asleep, "docs", ownerCtx).page, S.webviewPage(asleep, "docs", ownerCtx).action], ["pod-stopped", "reload"]);
+  for (const st of ["stopped", "exited", "failed", "backoff"]) {
+    const snap = S.normalizePodServices(full({ services: [{ name: "web", state: st }] }));
+    const pg = S.webviewPage(snap, "site", ownerCtx);
+    assert.deepEqual([pg.page, pg.state, pg.action], ["service-down", st, "start-service"], st);
+    assert.equal(S.webviewPage(snap, "site", { ...ownerCtx, owner: false, canAct: false }).action, "");
+  }
+  const starting = S.normalizePodServices(full({ services: [{ name: "web", state: "starting" }] }));
+  assert.equal(S.webviewPage(starting, "site", ownerCtx).page, "starting");
+  // A declared service missing from the states counts as stopped.
+  assert.equal(S.webviewPage(S.normalizePodServices(full({ services: [] })), "site", ownerCtx).page, "service-down");
+});
+
+test("webview pages: only the owner opens a running view, in a mode the server has", () => {
+  const f = S.normalizePodServices(full());
+  const ok = S.webviewPage(f, "site", ownerCtx);
+  assert.equal(ok.page, "live");
+  assert.equal(ok.view.port, 8000);
+  assert.equal(S.webviewPage(f, "docs", ownerCtx).page, "live");
+  const l = S.normalizePodServices(live());
+  assert.equal(S.webviewPage(l, "site", { ...ownerCtx, owner: false, canAct: true }).page, "not-owner");
+  assert.equal(S.webviewPage(l, "site", ownerCtx).page, "not-owner", "a live-only snapshot cannot open a page");
+  assert.equal(S.webviewPage(f, "site", { ...ownerCtx, iframeAllowed: false }).page, "disabled");
+  assert.equal(S.webviewPage(f, "docs", { ...ownerCtx, cdpAllowed: false }).page, "disabled");
+  assert.equal(S.webviewPage(f, "docs", { ...ownerCtx, iframeAllowed: false }).page, "live");
+});
+
+test("a view's title falls back to its name", () => {
+  assert.equal(S.viewTitle({ name: "site", title: "Site" }), "Site");
+  assert.equal(S.viewTitle({ name: "site", title: "" }), "site");
+  assert.equal(S.viewTitle(null, "x"), "x");
+});
