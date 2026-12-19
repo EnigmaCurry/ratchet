@@ -1172,6 +1172,9 @@ test("Restore into an empty workspace picks a grid whose tiles keep the floors w
     }
   }
   assert.ok(rescued > 5, "cases the floors decide: " + rescued);
+  // Exactly at the height floor: five views in 1229 x 366 make two rows of
+  // 180 px (3 columns); that counts as fitting.
+  assert.equal(T.restoreGridColumns(5, 1229, 366), 3);
 });
 
 // ---- Dragging a divider in a fitted layout -----------------------------------
