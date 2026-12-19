@@ -200,8 +200,8 @@ URL is also in `just logs` from first boot.
 ## Pod Preview
 
 Pods cannot publish ports. Pod Preview lets a Pod's owner open an HTTP server
-that is listening on `127.0.0.1` inside the Pod, in the **🌐 Preview** view of
-the workspace pane or in a browser tab. It is off until you set a preview
+that is listening on `127.0.0.1` inside the Pod, in a **🌐 Preview** tile or in
+a browser tab. It is off until you set a preview
 domain.
 
 What a Pod serves is untrusted, so it is never served from Ratchet's own

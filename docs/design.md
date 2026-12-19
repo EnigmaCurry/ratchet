@@ -877,15 +877,26 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     with a Pod, the stored sidebar layout (`localStorage["ratchet.wsTileLayout"]`)
     becomes a split beside the chat grid (`migrateSidebarLayout` in
     `web/tiles.js`, a pure function with fixtures): the sidebar's own
-    arrangement and ratios are kept, the grid gets the width the sidebar had
-    (`ratchet.workspaceSplitPx` against the window, else the sidebar's default
-    share), and every tool becomes a tile **following** the focused chat's Pod,
-    as the sidebar did. Preview is left out while the server has it off, or
-    when the grid already has a Preview tile for the Pod. The migrated terminal
+    arrangement and ratios are kept, and the tools get the share of the
+    screen the sidebar had, worked out as the sidebar was laid out: a
+    dragged width (`ratchet.workspaceSplitPx`) clamped to [220 px (300
+    stacked, 480 side by side), shell − 380], else its default width (Files
+    alone `clamp(236px, 16.5vw, 288px)`, Terminal, Preview or a stack
+    `clamp(420px, 34vw, 620px)`, side by side `clamp(640px, 54vw, 1080px)`,
+    at most shell − 420). The window the migration happens to run in does not
+    decide it: below a 1100 px shell (where the sidebar was one pane at a time)
+    the share is that of a 1600 px window, and the chat side keeps at least a
+    quarter. Every tool becomes a tile **following** the focused chat's Pod,
+    as the sidebar did. Preview is left out when the server said it has it off
+    (not when `/api/me` gave no answer), or when the grid already has a Preview
+    tile for the Pod. The migrated terminal
     keeps the tile id `sidebar`, so it attaches to the same tmux view (`v-sidebar`)
     and window as before and no view is left behind. A hidden sidebar, an empty
-    or corrupt layout, or none at all adds nothing. It runs once per browser
-    (`ratchet.sidebarMigrated`); the old keys are left as they were, unread.
+    or corrupt layout, or none at all adds nothing: a fresh browser (or one
+    that only has the layout keys from before the sidebar's tiles) starts with
+    the chat alone, where the sidebar used to open Files by default; ＋ Tile
+    adds tools. It runs once per browser (`ratchet.sidebarMigrated`); the old
+    keys are left as they were, unread.
 - **Chat grid and tool tiles:** `#main` is a binary split tree of tiles
   (`web/tiles.js`, tested with `node --test`; saved per browser in
   `localStorage["ratchet.tileLayout"]`). A leaf has a kind: a **chat** (one tile
@@ -990,8 +1001,14 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   gets the dot too (a hidden Preview tile is loaded only when the dot shows
   it). A newer show replaces the bot's dot; a locked Pod's show does nothing.
   The port a `show_preview` names is remembered for the Pod either way.
-- **Narrow windows and phones** (the grid collapses when the window is at most
-  720 px wide or the grid area is under 640 px) show **one tile**: the focused
+- **Narrow windows and phones** show **one tile**. The grid collapses when the
+  window is at most 720 px wide or the grid area is under 640 px; with a tool
+  tile in the layout it also collapses wherever the old right sidebar was one
+  pane at a time (a window of 640 px or less, or a shell — the window less the
+  Pods sidebar — under 1100 px: landscape phones, small laptop windows), and
+  wherever a tool tile would leave a chat tile under 380 px. Dragging a split
+  (or double-clicking it to 50/50) stops before a chat goes under 380 px beside
+  tool tiles. Shown is the focused
   chat, or the tool tile picked in the header's **tile switcher**. The
   switcher lists every tile of the layout, chats and tools (`>_ Terminal ·
   Pod`, numbered when a Pod has two of a kind, a live dot on a running
@@ -1009,7 +1026,10 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   hidden Live Chrome stream would still cost the server a screencast) and
   picks up again when it is shown. Presence (`visible_bot_ids`) lists the
   chats on screen, so it is empty while a tool tile is shown; `bot_id` stays the
-  selected bot, as before, so its notifications stay quiet.
+  selected bot, as before, so its push notifications stay quiet. A reply for a
+  chat covered by a tool tile counts as **unread** (the user is not looking at
+  it) and is marked read the moment the chat is shown again, by any route:
+  Back, the switcher's chat entry, the window going wide, or picking the bot.
 - **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal with one **Security Keys** list: in `fido` mode every key both signs in and unlocks the Vault. Every key added there needs WebAuthn PRF and becomes both a login passkey and a Vault key (enrollment requires `userVerification: "required"` in `fido` mode). Adding a key requires step-up verification: with a Vault, an existing Vault key or the offline recovery key (the grant must carry the unwrapped Vault key); with no Vault yet but existing login-only passkeys, a UV assertion with one of them (`POST /api/security/webauthn/authenticate/begin` with `{"purpose":"step_up"}`, no PRF), after which the new PRF key initializes the Vault. The last key cannot be removed. A key that is still login-only (a non-PRF passkey, enrolled before the Vault existed, or re-enrolled with a CLI token after losing every key) shows an **Enable Vault** button that adds its Vault slot with one touch if it supports PRF. The modal also has **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions) and offline 256-bit recovery key rotation. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
 - **Left Sidebar — Grouped by Pod:**
   ```text
