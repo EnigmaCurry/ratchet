@@ -1314,3 +1314,13 @@ test("a drag ratio: the target when allowed, else the edge on the way, never a m
   assert.equal(T.tileSplitDragRatio(tree, "s", 0.8, upTo(0.4)), null, "the current ratio is not allowed: no move");
   assert.equal(T.tileSplitDragRatio(tree, "nope", 0.8, () => true), null);
 });
+
+test("a leaf's box takes off each resizer between it and the grid's edges", () => {
+  const tree = split("s1", "horizontal", 0.5, leaf("a", "bot-a"), split("s2", "vertical", 0.25, leaf("b", "bot-b"), leaf("c", "bot-c")));
+  assert.equal(T.TILE_RESIZER_PX, 6);
+  assert.deepEqual(T.tileLeafBoxPx(tree, "a", 1006, 606), { width: 500, height: 606 });
+  assert.deepEqual(T.tileLeafBoxPx(tree, "b", 1006, 606), { width: 500, height: 150 });
+  assert.deepEqual(T.tileLeafBoxPx(tree, "c", 1006, 606), { width: 500, height: 450 });
+  assert.deepEqual(T.tileLeafBoxPx(leaf("a", "bot-a"), "a", 800, 600), { width: 800, height: 600 }, "a lone leaf is the grid");
+  assert.equal(T.tileLeafBoxPx(tree, "nope", 1006, 606), null);
+});
