@@ -1024,8 +1024,10 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   The port a `show_preview` names is remembered for the Pod either way.
 - **Layout modes: wide, tools tucked away, one tile.** Where the grid tiles is
   decided by `tileLayoutMode` in `web/tiles.js` (a pure function with tests)
-  from settled inputs only: the window's width, whether the left Pods sidebar
-  is open (its open or closed state, never its width while it animates; the
+  from settled inputs only: the window's width, whether this tab's left Pods
+  sidebar is open (each tab follows its own toggles; the stored preference is
+  only where a tab starts, so another tab's Ctrl+B changes nothing here; its
+  open or closed state, never its width while it animates; the
   grid fills the window less 288 px, 230 px at 860 px and under, when it is
   open) and the tree. Nothing reads the page's widths, so the answer is right
   the moment an input changes, and it is asked again on each: a window resize,

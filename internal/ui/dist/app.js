@@ -2579,11 +2579,18 @@ function popMobileWsLayers(maxCount = Infinity, fromPopstate = false) {
   }
 }
 
+// This tab's left sidebar: open or collapsed. The stored preference (shared by
+// every tab) is only where a tab starts; after that a tab follows its own
+// toggles, so another tab opening or closing its sidebar does not change this
+// tab's layout (the grid's mode reads this).
+let tabSidebarCollapsed = null;
 function sidebarCollapsed() {
-  return localStorage.getItem("ratchet.sidebar") === "collapsed";
+  if (tabSidebarCollapsed === null) return storageGet("ratchet.sidebar") === "collapsed";
+  return tabSidebarCollapsed;
 }
 function setSidebarCollapsed(v, opts = {}) {
   const wasCollapsed = document.body.classList.contains("sidebar-collapsed");
+  tabSidebarCollapsed = Boolean(v);
   localStorage.setItem("ratchet.sidebar", v ? "collapsed" : "open");
   document.body.classList.toggle("sidebar-collapsed", v);
 
