@@ -484,8 +484,11 @@ function migrateSidebarToTilesOnce() {
   const res = migrateSidebarLayout(state.tileRoot, storageGet(WS_TILE_LAYOUT_KEY), {
     podId: tileFollowPodId(),
     splitPx: storedSidebarWidthPx(),
-    shellWidth: workspaceShellWidth(),
-    allowPreview: isAnyPodPreviewEnabled(),
+    viewportWidth: window.innerWidth || document.documentElement.clientWidth || 0,
+    leftSidebarOpen: !sidebarCollapsed(),
+    // Preview goes only when the server said it is off; with no answer yet
+    // (/api/me failed) it moves, and the tile follows the capability when shown.
+    allowPreview: state.me ? isAnyPodPreviewEnabled() : true,
   });
   if (res.status === "wait") return false;
   storageSet(SIDEBAR_MIGRATED_KEY, "1");

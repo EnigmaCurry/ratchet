@@ -276,27 +276,65 @@ const shape = (n) =>
   !n ? "" : n.type === "leaf" ? (n.kind ? `${n.kind}${n.follow ? "~" : ""}@${n.podId}` : `chat:${n.botId}`) : `${n.dir[0]}(${shape(n.a)},${shape(n.b)})`;
 const chatOne = leaf("ca", "bot-a", { podId: "pod-1" });
 
+const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-9, `${msg || ""} ${a} != ${b}`);
+// The window master laid the sidebar out in: 1600 px with the left sidebar
+// open (288 px), so a 1312 px shell.
+const at1600 = { viewportWidth: 1600, leftSidebarOpen: true };
+
 test("sidebar migration: one tool goes on the right, following, with the chat's width kept", () => {
-  const r = T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "pod-1", splitPx: 400, shellWidth: 1600 });
+  const r = T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "pod-1", splitPx: 400, ...at1600 });
   assert.equal(r.status, "moved");
   assert.equal(shape(r.root), "h(chat:bot-a,files~@pod-1)");
-  assert.equal(r.root.ratio, 0.75); // 1 - 400 / 1600
+  near(r.root.ratio, 1 - 400 / 1306);
   assert.equal(r.root.a, chatOne, "the chat tree is kept as it is");
   assert.equal(r.root.b.follow, true);
-  // Without a dragged width the sidebar's default share applies.
-  const d = T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "pod-1", splitPx: null, shellWidth: 1600 });
-  assert.ok(Math.abs(d.root.ratio - 0.66) < 1e-9, String(d.root.ratio));
-  // The ratio stays in range.
-  const wide = T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "pod-1", splitPx: 1590, shellWidth: 1600 });
-  assert.equal(wide.root.ratio, T.CHAT_TILE_RATIO_MIN);
+  // The left sidebar closed: the shell is the whole window.
+  near(T.migrateSidebarLayout(chatOne, wsLayout(wsLeaf("w1", "files")), { podId: "pod-1", splitPx: 400, viewportWidth: 1600, leftSidebarOpen: false }).root.ratio, 1 - 400 / 1594);
+});
+
+test("sidebar migration: no dragged width takes master's default widths", () => {
+  const mig = (old, o = at1600) => T.migrateSidebarLayout(chatOne, wsLayout(old), { podId: "pod-1", splitPx: null, ...o }).root.ratio;
+  // Files alone: clamp(236px, 16.5vw, 288px) = 264 at 1600.
+  near(mig(wsLeaf("w1", "files")), 1 - 264 / 1306, "files");
+  // Terminal (or Preview) alone: clamp(420px, 34vw, 620px) = 544.
+  near(mig(wsLeaf("w1", "terminal")), 1 - 544 / 1306, "terminal");
+  // A stack of Preview and Files: 34vw as well.
+  near(mig(split("s", "vertical", 0.5, wsLeaf("w1", "preview"), wsLeaf("w2", "files"))), 1 - 544 / 1306, "stack");
+  // Side by side: clamp(640px, 54vw, 1080px) = 864.
+  near(mig(split("s", "horizontal", 0.5, wsLeaf("w1", "files"), wsLeaf("w2", "terminal"))), 1 - 864 / 1306, "side by side");
+  // Never more than shell - 420: side by side at 1400 (shell 1112) is 692, not 54vw = 756.
+  near(mig(split("s", "horizontal", 0.5, wsLeaf("w1", "files"), wsLeaf("w2", "terminal")), { viewportWidth: 1400, leftSidebarOpen: true }), 1 - 692 / 1106, "max");
+  // At 1920: 16.5vw is past the 288 px cap.
+  near(mig(wsLeaf("w1", "files"), { viewportWidth: 1920, leftSidebarOpen: true }), 1 - 288 / 1626, "1920");
+});
+
+test("sidebar migration: the window it runs in cannot squeeze the chat", () => {
+  const mig = (old, splitPx, o) => T.migrateSidebarLayout(chatOne, wsLayout(old), { podId: "pod-1", splitPx, ...o }).root.ratio;
+  // A 700 px Files sidebar, first seen in a 1000 px window (shell 712, where
+  // master showed one pane at a time): worked out for 1600, as master showed it there.
+  near(mig(wsLeaf("w1", "files"), 700, { viewportWidth: 1000, leftSidebarOpen: true }), 1 - 700 / 1306, "1000");
+  near(mig(wsLeaf("w1", "files"), 700, at1600), 1 - 700 / 1306, "1600");
+  // Defaults too: a phone gets the 1600 px screen's shares.
+  near(mig(wsLeaf("w1", "files"), null, { viewportWidth: 390, leftSidebarOpen: true }), 1 - 264 / 1306, "phone");
+  // No window known: a 1600 px one (the left sidebar closed).
+  near(mig(wsLeaf("w1", "files"), null, {}), 1 - 264 / 1594, "unknown");
+  // A dragged width past the clamp (shell - 380, less the resizer) is cut to it.
+  const big = mig(wsLeaf("w1", "files"), 5000, at1600);
+  near(big, 1 - 926 / 1306, "clamped");
+  assert.ok(big * 1306 >= 380 - 1e-6, "the chat keeps 380 px beside the resizer");
+  // Below master's minimum (220; 300 stacked; 480 side by side) it is raised.
+  near(mig(wsLeaf("w1", "files"), 50, at1600), 1 - 220 / 1306, "min");
+  near(mig(split("s", "horizontal", 0.5, wsLeaf("a", "files"), wsLeaf("b", "terminal")), 50, at1600), 1 - 480 / 1306, "min wide");
+  // The chat side never drops under its floor.
+  const floor = mig(split("s", "horizontal", 0.5, wsLeaf("a", "files"), wsLeaf("b", "terminal")), 5000, { viewportWidth: 2400, leftSidebarOpen: false });
+  assert.equal(floor, T.MIGRATED_CHAT_RATIO_MIN);
 });
 
 test("sidebar migration: a side-by-side split of two keeps its arrangement and ratio", () => {
   const old = split("ws", "horizontal", 0.4, wsLeaf("w1", "files"), wsLeaf("w2", "terminal"));
-  const r = T.migrateSidebarLayout(chatOne, wsLayout(old), { podId: "pod-1", splitPx: null, shellWidth: 1600 });
+  const r = T.migrateSidebarLayout(chatOne, wsLayout(old), { podId: "pod-1", splitPx: null, ...at1600 });
   assert.equal(shape(r.root), "h(chat:bot-a,h(files~@pod-1,terminal~@pod-1))");
   assert.equal(r.root.b.ratio, 0.4);
-  assert.ok(Math.abs(r.root.ratio - 0.46) < 1e-9, "a side-by-side sidebar was wider by default");
   // The terminal keeps the sidebar's tmux view.
   assert.equal(r.root.b.b.id, "sidebar");
   assert.equal(T.terminalViewIdForTile(r.root.b.b.id), "sidebar");
@@ -304,18 +342,23 @@ test("sidebar migration: a side-by-side split of two keeps its arrangement and r
   const back = T.sanitizeTileTreeFromJSON(JSON.parse(JSON.stringify(r.root)));
   assert.equal(shape(back), shape(r.root));
   assert.equal(T.findTileLeafById(back, "sidebar").kind, "terminal");
+  // A split with no direction was stacked in the old sidebar.
+  const noDir = { type: "split", id: "nd", ratio: 0.5, a: wsLeaf("a", "files"), b: wsLeaf("b", "terminal") };
+  assert.equal(shape(T.migrateSidebarLayout(chatOne, wsLayout(noDir), { podId: "pod-1", ...at1600 }).root.b), "v(files~@pod-1,terminal~@pod-1)");
 });
 
 test("sidebar migration: a stacked split of three, with a multi-chat grid", () => {
   const old = split("ws1", "vertical", 0.3, wsLeaf("w1", "preview"), split("ws2", "vertical", 0.5, wsLeaf("w2", "files"), wsLeaf("w3", "terminal")));
   const chats = split("cs", "vertical", 0.5, leaf("ca", "bot-a", { podId: "pod-1" }), leaf("cb", "bot-b", { podId: "pod-2" }));
-  const r = T.migrateSidebarLayout(chats, wsLayout(old), { podId: "pod-1", splitPx: 500, shellWidth: 1000 });
+  const r = T.migrateSidebarLayout(chats, wsLayout(old), { podId: "pod-1", splitPx: 500, ...at1600 });
   assert.equal(shape(r.root), "h(v(chat:bot-a,chat:bot-b),v(preview~@pod-1,v(files~@pod-1,terminal~@pod-1)))");
-  assert.equal(r.root.ratio, 0.5);
+  near(r.root.ratio, 1 - 500 / 1306);
   assert.equal(r.root.b.ratio, 0.3);
-  // Preview is dropped when the server has it off.
+  // Preview is dropped only when the server is known to have it off.
   const noPv = T.migrateSidebarLayout(chats, wsLayout(old), { podId: "pod-1", allowPreview: false });
   assert.equal(shape(noPv.root.b), "v(files~@pod-1,terminal~@pod-1)");
+  const unknown = T.migrateSidebarLayout(chats, wsLayout(old), { podId: "pod-1" });
+  assert.equal(T.collectToolTileLeaves(unknown.root, "preview").length, 1);
   // A Preview tile the grid has for the Pod already wins (one per Pod).
   const withPv = split("g", "horizontal", 0.5, chats, { type: "leaf", id: "pv", kind: "preview", podId: "pod-1" });
   const r2 = T.migrateSidebarLayout(withPv, wsLayout(old), { podId: "pod-1" });

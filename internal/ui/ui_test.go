@@ -398,13 +398,15 @@ const store = new Map();
 let persisted = 0;
 const chat = { type: "leaf", id: "c1", botId: "bot-a", podId: "pod-1" };
 const sandbox = {
-  state: { tileRoot: chat, podPreviewEnabled: true, podPreviewCdpEnabled: false },
+  state: { tileRoot: chat, podPreviewEnabled: true, podPreviewCdpEnabled: false, me: { username: "u" } },
   followPod: "pod-1",
-  shell: 1600,
+  window: { innerWidth: 1600 },
+  document: { documentElement: { clientWidth: 0 } },
+  leftCollapsed: true,
+  sidebarCollapsed: () => sandbox.leftCollapsed,
   storageGet: (k) => (store.has(k) ? store.get(k) : null),
   storageSet: (k, v) => { store.set(k, String(v)); },
   tileFollowPodId: () => sandbox.followPod,
-  workspaceShellWidth: () => sandbox.shell,
   persistTileLayout: () => { persisted++; },
 };
 vm.createContext(sandbox);
@@ -435,7 +437,7 @@ assert.equal(persisted, 0);
 sandbox.followPod = "pod-1";
 assert.equal(run("migrateSidebarToTilesOnce()"), true);
 assert.equal(shape(sandbox.state.tileRoot), "h(chat:bot-a,terminal~@pod-1)");
-assert.equal(sandbox.state.tileRoot.ratio, 0.75, "1 - 400 / 1600");
+assert.ok(Math.abs(sandbox.state.tileRoot.ratio - (1 - 400 / 1594)) < 1e-9, "400 px of 1600, less the resizer (left sidebar closed)");
 assert.equal(sandbox.state.tileRoot.b.id, "sidebar", "the terminal keeps the sidebar's tmux view");
 assert.equal(store.get("ratchet.sidebarMigrated"), "1");
 assert.equal(persisted, 1, "the new grid is saved");
@@ -466,7 +468,29 @@ sandbox.state.tileRoot = chat;
 assert.equal(run("storedSidebarWidthPx()"), null);
 assert.equal(run("migrateSidebarToTilesOnce()"), true);
 assert.equal(shape(sandbox.state.tileRoot), "h(chat:bot-a,files~@pod-1)");
-assert.ok(Math.abs(sandbox.state.tileRoot.ratio - 0.66) < 1e-9, String(sandbox.state.tileRoot.ratio));
+assert.ok(Math.abs(sandbox.state.tileRoot.ratio - (1 - 264 / 1594)) < 1e-9, "Files alone: 16.5vw " + sandbox.state.tileRoot.ratio);
+
+// 7. The window it runs in: a 1000 px one with the left sidebar open (where
+// the old sidebar was a single pane) takes the 1600 px window's width.
+store.clear();
+store.set("ratchet.wsTileLayout", layout({ type: "leaf", id: "w1", tool: "files" }));
+store.set("ratchet.workspaceSplitPx", "700");
+sandbox.state.tileRoot = chat;
+sandbox.window.innerWidth = 1000;
+sandbox.leftCollapsed = false;
+assert.equal(run("migrateSidebarToTilesOnce()"), true);
+assert.ok(Math.abs(sandbox.state.tileRoot.ratio - (1 - 700 / 1306)) < 1e-9, String(sandbox.state.tileRoot.ratio));
+
+// 8. Preview: dropped when the server said it is off, moved when /api/me gave
+// no answer (state.me unset).
+for (const [me, want] of [[{ username: "u" }, "terminal~@pod-1"], [null, "v(terminal~@pod-1,preview~@pod-1)"]]) {
+  store.clear();
+  store.set("ratchet.wsTileLayout", layout({ type: "split", dir: "vertical", ratio: 0.5, a: { type: "leaf", id: "w1", tool: "terminal" }, b: { type: "leaf", id: "w2", tool: "preview" } }));
+  sandbox.state.tileRoot = chat;
+  sandbox.state.me = me;
+  assert.equal(run("migrateSidebarToTilesOnce()"), true);
+  assert.equal(shape(sandbox.state.tileRoot.b), want, String(me));
+}
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)

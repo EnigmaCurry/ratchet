@@ -128,15 +128,62 @@ export function terminalViewIdForTile(tileId) {
 // view was "sidebar"); see migrateSidebarLayout.
 export const SIDEBAR_TERMINAL_TILE_ID = "sidebar";
 
-// Share of the screen the old right sidebar took when the user had not dragged
-// its edge (styles.css gave it about 34% of the window, 54% with a side-by-side
-// split inside it).
-const SIDEBAR_DEFAULT_SHARE = 0.34;
-const SIDEBAR_DEFAULT_SHARE_WIDE = 0.54;
+// The old right sidebar's width, as master laid it out (app.js
+// applyWorkspaceSplit and styles.css #workspace-pane), so the migrated grid
+// matches the screen the user had:
+//   - below a 1100 px shell the sidebar was a single pane behind the switcher
+//     (no side-by-side width), so the width is worked out for a 1600 px window;
+//   - a dragged width was clamped to [220 | 300 stacked | 480 side by side,
+//     shell - 380] (here shell - 386, so the chat keeps 380 px beside the
+//     6 px resizer);
+//   - with no dragged width: Files alone clamp(236px, 16.5vw, 288px), Terminal,
+//     Preview or a stack clamp(420px, 34vw, 620px), a side-by-side split
+//     clamp(640px, 54vw, 1080px), never more than shell - 420.
+const SIDEBAR_SIDE_BY_SIDE_SHELL_PX = 1100;
+const SIDEBAR_REFERENCE_VIEWPORT_PX = 1600;
+const SIDEBAR_RESIZER_PX = 6; // the old sidebar's resizer, and the grid's
+// The chat side's floor in the migrated split, whatever was stored.
+export const MIGRATED_CHAT_RATIO_MIN = 0.25;
+
+function leftSidebarPx(viewportWidth, leftSidebarOpen) {
+  if (!leftSidebarOpen) return 0;
+  return viewportWidth <= 860 ? 230 : 288;
+}
 
 function sidebarTreeHasHorizontalSplit(node) {
   if (!node || typeof node !== "object" || node.type !== "split") return false;
   return node.dir === "horizontal" || sidebarTreeHasHorizontalSplit(node.a) || sidebarTreeHasHorizontalSplit(node.b);
+}
+
+// "files" (Files alone), "single" (Terminal or Preview alone), "stack" (tools
+// above one another) or "wide" (a side-by-side split), for the migrated tools.
+function toolTreeLayoutKind(node) {
+  if (!node) return "single";
+  if (node.type === "leaf") return node.kind === "files" ? "files" : "single";
+  return sidebarTreeHasHorizontalSplit(node) ? "wide" : "stack";
+}
+
+// The width (px) the old sidebar had, for the tools as migrated (`tools`), its
+// dragged width `splitPx` (or null), in a window `viewportWidth` wide with the
+// left sidebar open or not. Returns { px, shell }.
+export function oldSidebarWidthPx(tools, splitPx, viewportWidth, leftSidebarOpen) {
+  let vw = Number(viewportWidth);
+  if (!Number.isFinite(vw) || vw <= 0) vw = SIDEBAR_REFERENCE_VIEWPORT_PX;
+  let shell = vw - leftSidebarPx(vw, leftSidebarOpen);
+  if (vw <= 640 || shell < SIDEBAR_SIDE_BY_SIDE_SHELL_PX) {
+    vw = Math.max(vw, SIDEBAR_REFERENCE_VIEWPORT_PX);
+    shell = vw - leftSidebarPx(vw, leftSidebarOpen);
+  }
+  const kind = toolTreeLayoutKind(tools);
+  const clamp = (lo, v, hi) => Math.min(hi, Math.max(lo, v));
+  const px = Number(splitPx);
+  if (Number.isFinite(px) && px > 0) {
+    const minPx = kind === "wide" ? 480 : kind === "stack" ? 300 : 220;
+    return { px: clamp(minPx, px, Math.max(minPx, shell - 380 - SIDEBAR_RESIZER_PX)), shell };
+  }
+  const def =
+    kind === "files" ? clamp(236, 0.165 * vw, 288) : kind === "wide" ? clamp(640, 0.54 * vw, 1080) : clamp(420, 0.34 * vw, 620);
+  return { px: Math.min(def, Math.max(0, shell - 420)), shell };
 }
 
 // The old right sidebar's tool tree ({type:"leaf", id, tool} leaves, splits as
@@ -161,7 +208,8 @@ function sidebarTreeToToolTiles(node, ctx) {
     return {
       type: "split",
       id: nextTileNodeId("split"),
-      dir: node.dir === "vertical" ? "vertical" : "horizontal",
+      // The old sidebar read a split with no direction as stacked.
+      dir: node.dir === "horizontal" ? "horizontal" : "vertical",
       ratio: clampTileRatio(node.ratio),
       a,
       b,
@@ -174,11 +222,13 @@ function sidebarTreeToToolTiles(node, ctx) {
 // the stored value of ratchet.wsTileLayout ({ root, lastFocusedTool } as JSON,
 // or null), `chatRoot` the grid as it is. Opts: `podId` (the focused chat's Pod,
 // which the migrated tiles follow), `splitPx` (the sidebar's dragged width, or
-// null), `shellWidth` (the width the grid and sidebar shared), `allowPreview`.
+// null), `viewportWidth` and `leftSidebarOpen` (the window now; see
+// oldSidebarWidthPx), `allowPreview` (false only when the server is known to
+// have Preview off).
 // Returns { root, status }:
 //   - "moved": the sidebar's tools sit on the right of the grid in a horizontal
-//     split, in their old arrangement, the chat side keeping the width it had
-//     (1 - splitPx / shellWidth, or the sidebar's default share);
+//     split, in their old arrangement, the chat side keeping the share it had
+//     (oldSidebarWidthPx), never less than MIGRATED_CHAT_RATIO_MIN;
 //   - "none": nothing to move (no stored layout, the sidebar hidden, unreadable
 //     JSON, no usable tool); `root` is `chatRoot`;
 //   - "wait": the sidebar had tools but no Pod is known yet to show them; call
@@ -211,14 +261,10 @@ export function migrateSidebarLayout(chatRoot, rawLayout, opts = {}) {
   if (!tools) return none;
   if (!podId) return { root: chatRoot || null, status: "wait" };
   if (!chatRoot) return { root: tools, status: "moved" };
-  const splitPx = Number(opts.splitPx);
-  const shellWidth = Number(opts.shellWidth);
-  let share = sidebarTreeHasHorizontalSplit(oldRoot) ? SIDEBAR_DEFAULT_SHARE_WIDE : SIDEBAR_DEFAULT_SHARE;
-  if (Number.isFinite(splitPx) && splitPx > 0 && Number.isFinite(shellWidth) && shellWidth > 0) {
-    share = splitPx / shellWidth;
-  }
+  const { px, shell } = oldSidebarWidthPx(tools, opts.splitPx, opts.viewportWidth, opts.leftSidebarOpen);
+  const chatRatio = Math.min(CHAT_TILE_RATIO_MAX, Math.max(MIGRATED_CHAT_RATIO_MIN, CHAT_TILE_RATIO_MIN, 1 - px / (shell - SIDEBAR_RESIZER_PX)));
   return {
-    root: { type: "split", id: nextTileNodeId("split"), dir: "horizontal", ratio: clampTileRatio(1 - share), a: chatRoot, b: tools },
+    root: { type: "split", id: nextTileNodeId("split"), dir: "horizontal", ratio: chatRatio, a: chatRoot, b: tools },
     status: "moved",
   };
 }
