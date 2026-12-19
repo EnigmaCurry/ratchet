@@ -35,6 +35,9 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const store = new Map();
 const writes = [];
+// Keys whose writes are dropped, as the app's storageSet drops a write that
+// throws (a full storage): the other keys are still written.
+const failKeys = new Set();
 const pods = [{ id: "pod-1", bots: [{ id: "bot-a" }, { id: "bot-b" }] }];
 const microtasks = [];
 const flush = () => { while (microtasks.length) microtasks.shift()(); };
@@ -48,7 +51,7 @@ const tab = (name, selectedBotId) => {
     renders: 0,
     queueMicrotask: (fn) => microtasks.push(fn),
     storageGet: (k) => (store.has(k) ? store.get(k) : null),
-    storageSet: (k, v) => { writes.push(name + ":" + k); store.set(k, String(v)); },
+    storageSet: (k, v) => { writes.push(name + ":" + k); if (!failKeys.has(k)) store.set(k, String(v)); },
     storageRemove: (k) => { writes.push(name + ":-" + k); store.delete(k); },
     sidebarCollapsed: () => true,
     tileFollowPodId: () => (sb.state.selectedBotId ? "pod-1" : ""),
@@ -144,7 +147,8 @@ boot(A); boot(B);
 const flagThenTree = store.get("ratchet.sidebarMigrated");
 assert.equal(flagThenTree, undefined);
 const getBefore = B.storageGet;
-B.storageGet = (k) => (k === "ratchet.sidebarMigrated" ? null : getBefore(k)); // B read the flag just before A wrote it
+let staleFlagReads = 1;
+B.storageGet = (k) => (k === "ratchet.sidebarMigrated" && staleFlagReads-- > 0 ? null : getBefore(k)); // B read the flag just before A wrote it
 assert.equal(migrate(A), true);
 assert.equal(migrate(B), true);
 B.storageGet = getBefore;
@@ -206,6 +210,74 @@ assert.equal(shape(E), "h(chat:bot-a,files)");
 assert.equal(E.run("tileLayoutMigrationSettled"), true);
 E.run("persistTileLayout()");
 assert.equal(stored(), "h(chat:bot-a,files)", "carried over to the new key");
+
+// 9. The save of the migrated tree fails (storage full for it, other writes
+// still land): the tab keeps the migrated tree, the flag stays unset, nothing
+// is retried beyond the tab's own later saves, and the next load migrates
+// again from the old keys, once.
+const files = (sb) => sb.run("collectToolTileLeaves(state.tileRoot)").length;
+fresh();
+oldSave("bot-a");
+failKeys.add("ratchet.tileLayout.v2");
+A = tab("A", "");
+boot(A);
+assert.equal(migrate(A), true);
+assert.equal(shape(A), "h(chat:bot-a,files)", "the tab runs on with the migrated tree");
+assert.equal(store.has("ratchet.tileLayout.v2"), false);
+assert.equal(store.has("ratchet.sidebarMigrated"), false, "no flag without the stored tree");
+assert.equal(writes.filter((w) => w === "A:ratchet.sidebarMigrated").length, 0, "the flag is not even written");
+assert.equal(migrate(A), false, "no second migration in the same tab");
+assert.equal(files(A), 1, "no duplicate tools");
+A.run("persistTileLayout()");
+assert.equal(writes.filter((w) => w === "A:ratchet.tileLayout.v2").length, 2, "one write per save, no retry loop");
+assert.equal(store.has("ratchet.sidebarMigrated"), false);
+failKeys.clear(); // the next load: storage has room again
+B = tab("B", "");
+assert.equal(shape(B), "chat:bot-a", "the old key seeds again");
+assert.equal(B.run("tileLayoutMigrationSettled"), false);
+boot(B);
+assert.equal(migrate(B), true);
+assert.equal(stored(), "h(chat:bot-a,files)", "the tools are back, once");
+assert.equal(store.get("ratchet.sidebarMigrated"), "1");
+assert.equal(files(tab("B2", "")), 1);
+
+// 9b. The storage frees up while the tab runs: its next save stores the tree
+// and sets the flag; a later load is settled and migrates nothing more.
+fresh();
+oldSave("bot-a");
+failKeys.add("ratchet.tileLayout.v2");
+A = tab("A", "");
+boot(A);
+assert.equal(migrate(A), true);
+failKeys.clear();
+A.run("persistTileLayout()");
+assert.equal(stored(), "h(chat:bot-a,files)");
+assert.equal(store.get("ratchet.sidebarMigrated"), "1", "the flag follows the first save that sticks");
+const writesBefore = writes.length;
+A.run("persistTileLayout()");
+assert.deepEqual(writes.slice(writesBefore), ["A:ratchet.tileLayout.v2"], "then saves are plain again");
+const C2 = tab("C2", "");
+assert.equal(C2.run("tileLayoutMigrationSettled"), true);
+boot(C2);
+assert.equal(migrate(C2), false);
+assert.equal(files(C2), 1);
+
+// 9c. The tree is stored but the flag's write fails: the tree is taken back
+// out, so the next load migrates once from the old keys instead of adding
+// the tools again to a tree that has them.
+fresh();
+oldSave("bot-a");
+failKeys.add("ratchet.sidebarMigrated");
+A = tab("A", "");
+boot(A);
+assert.equal(migrate(A), true);
+assert.equal(store.has("ratchet.tileLayout.v2"), false, "no stored tree without the flag");
+failKeys.clear();
+B = tab("B", "");
+boot(B);
+assert.equal(migrate(B), true);
+assert.equal(stored(), "h(chat:bot-a,files)");
+assert.equal(files(B), 1);
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)

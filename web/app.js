@@ -439,14 +439,17 @@ function persistTileLayout() {
   }
   // An empty tree is saved too, never removed: with no tree under the key,
   // the next load would seed again from the old key (hydrateTileLayout).
-  storageSet(
-    CHAT_TILE_LAYOUT_KEY,
-    JSON.stringify({
-      v: 2,
-      tileRoot: state.tileRoot || null,
-      focusedTileId: state.focusedTileId || "",
-    })
-  );
+  const value = JSON.stringify({
+    v: 2,
+    tileRoot: state.tileRoot || null,
+    focusedTileId: state.focusedTileId || "",
+  });
+  storageSet(CHAT_TILE_LAYOUT_KEY, value);
+  // True only when the tree reads back as written (a full or disabled
+  // storage drops the write silently).
+  const saved = storageGet(CHAT_TILE_LAYOUT_KEY) === value;
+  if (saved && sidebarMigrationFlagPending) commitSidebarMigrationFlag();
+  return saved;
 }
 
 // Reads the saved tree; until this browser has saved one under the current
@@ -498,6 +501,28 @@ function storedSidebarWidthPx() {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+// This tab ran the old right sidebar's migration but has not yet stored its
+// tree (the save failed, e.g. storage full), so the flag is not set: the next
+// load migrates again from the old keys, which are never written. The flag is
+// set at this tab's next save that sticks; no other retries.
+let sidebarMigrationFlagPending = false;
+// This tab ran the migration (it runs once per tab at most).
+let sidebarMigrationRanHere = false;
+
+// The tree is stored: set the flag. If the flag does not stick, the stored
+// tree is taken back out, so the next load seeds and migrates again from the
+// old keys rather than migrating onto a tree that already holds the tools.
+function commitSidebarMigrationFlag() {
+  storageSet(SIDEBAR_MIGRATED_KEY, "1");
+  if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") {
+    sidebarMigrationFlagPending = false;
+    return true;
+  }
+  storageRemove(CHAT_TILE_LAYOUT_KEY);
+  sidebarMigrationFlagPending = true;
+  return false;
+}
+
 // Once per browser: the tools the old right sidebar had open move into the
 // grid beside the chats (migrateSidebarLayout), following the focused chat's
 // Pod. The stored sidebar layout is kept, unread from then on. Waits (and runs
@@ -511,6 +536,7 @@ function migrateSidebarToTilesOnce() {
     if (!tileLayoutMigrationSettled) adoptStoredTileLayout({ render: false });
     return false;
   }
+  if (sidebarMigrationRanHere) return false;
   const res = migrateSidebarLayout(state.tileRoot, storageGet(WS_TILE_LAYOUT_KEY), {
     podId: tileFollowPodId(),
     splitPx: storedSidebarWidthPx(),
@@ -521,10 +547,14 @@ function migrateSidebarToTilesOnce() {
     allowPreview: state.me ? isAnyPodPreviewEnabled() : true,
   });
   if (res.status === "wait") return false;
+  sidebarMigrationRanHere = true;
   tileLayoutMigrationSettled = true;
   if (res.status === "moved") state.tileRoot = res.root;
-  persistTileLayout(); // the tree first, then the flag
-  storageSet(SIDEBAR_MIGRATED_KEY, "1");
+  // The tree first, then the flag, only once the tree reads back as written
+  // (persistTileLayout, commitSidebarMigrationFlag). A failed save keeps the
+  // migrated tree in this tab and leaves the flag unset.
+  sidebarMigrationFlagPending = true;
+  persistTileLayout();
   return res.status === "moved";
 }
 

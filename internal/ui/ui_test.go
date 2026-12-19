@@ -407,7 +407,8 @@ const sandbox = {
   storageGet: (k) => (store.has(k) ? store.get(k) : null),
   storageSet: (k, v) => { store.set(k, String(v)); },
   tileFollowPodId: () => sandbox.followPod,
-  persistTileLayout: () => { persisted++; },
+  // A save that sticks: the flag follows it while the migration waits on it.
+  persistTileLayout: () => { persisted++; if (vm.runInContext("sidebarMigrationFlagPending", sandbox)) vm.runInContext("commitSidebarMigrationFlag()", sandbox); return true; },
   tileLayoutMigrationSettled: false,
 };
 vm.createContext(sandbox);
@@ -453,6 +454,7 @@ assert.equal(persisted, 1);
 // 5. A hidden (closed) sidebar, a corrupt layout, or none: marked, no tools.
 for (const raw of [layout(null), "{not json", null]) {
   store.clear();
+  run("sidebarMigrationRanHere = false"); // a new load
   if (raw !== null) store.set("ratchet.wsTileLayout", raw);
   sandbox.state.tileRoot = chat;
   assert.equal(run("migrateSidebarToTilesOnce()"), false, String(raw));
@@ -463,6 +465,7 @@ assert.equal(persisted, 4, "nothing moved: the tab's own tree is saved once, now
 
 // 6. A dragged width that is not a number falls back to the default share.
 store.clear();
+run("sidebarMigrationRanHere = false"); // a new load
 store.set("ratchet.wsTileLayout", layout({ type: "leaf", id: "w1", tool: "files" }));
 store.set("ratchet.workspaceSplitPx", "wide");
 sandbox.state.tileRoot = chat;
@@ -474,6 +477,7 @@ assert.ok(Math.abs(sandbox.state.tileRoot.ratio - (1 - 264 / 1594)) < 1e-9, "Fil
 // 7. The window it runs in: a 1000 px one with the left sidebar open (where
 // the old sidebar was a single pane) takes the 1600 px window's width.
 store.clear();
+run("sidebarMigrationRanHere = false"); // a new load
 store.set("ratchet.wsTileLayout", layout({ type: "leaf", id: "w1", tool: "files" }));
 store.set("ratchet.workspaceSplitPx", "700");
 sandbox.state.tileRoot = chat;
@@ -486,6 +490,7 @@ assert.ok(Math.abs(sandbox.state.tileRoot.ratio - (1 - 700 / 1306)) < 1e-9, Stri
 // no answer (state.me unset).
 for (const [me, want] of [[{ username: "u" }, "terminal~@pod-1"], [null, "v(terminal~@pod-1,preview~@pod-1)"]]) {
   store.clear();
+  run("sidebarMigrationRanHere = false"); // a new load
   store.set("ratchet.wsTileLayout", layout({ type: "split", dir: "vertical", ratio: 0.5, a: { type: "leaf", id: "w1", tool: "terminal" }, b: { type: "leaf", id: "w2", tool: "preview" } }));
   sandbox.state.tileRoot = chat;
   sandbox.state.me = me;
