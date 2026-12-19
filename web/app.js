@@ -9671,7 +9671,7 @@ function renderWebviewStatePage(host, leaf, pod, pg) {
     </div>`;
       break;
     case "not-owner":
-      html = off("Only the Pod's owner can open its pages here. The service is running.", "");
+      html = off(pg.service ? `Only the Pod's owner can open its pages here. <code>${svc}</code> is running.` : "Only the Pod's owner can open its pages here. The Pod is running.", "");
       break;
     case "disabled":
       html = off(
