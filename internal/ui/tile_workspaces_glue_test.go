@@ -3,6 +3,7 @@ package ui
 import (
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -427,10 +428,47 @@ assert.equal(A.run("tileWorkspaceMenuHTML()").waiting, false);
 A.state.tileMode = "wide";
 assert.equal(A.run("tileWorkspaceMenuHTML()").items, "", "wide: not in the menu");
 // Names are escaped.
-A.promptAnswer = '<b>"x"</b>';
+A.promptAnswer = '<img src=x onerror=1>"x';
 A.run("renameTileWorkspaceTab(activeTileWorkspaceId)");
-assert.match(A.run("renderTileWorkspaceTabs()"), /&lt;b&gt;&quot;x&quot;&lt;\/b&gt;/);
+const named = A.run("renderTileWorkspaceTabs()");
+assert.doesNotMatch(named, /<img/, "never markup");
+assert.match(named, /<span class="tile-ws-name">&lt;img src=x onerror=1&gt;&quot;x<\/span>/, "the tab's name");
+assert.match(named, /title="&lt;img src=x onerror=1&gt;&quot;x · /, "the tab's title");
+assert.match(named, /aria-label="Close workspace &lt;img src=x onerror=1&gt;&quot;x"/);
+A.state.tileMode = "narrow";
+const namedMenu = A.run("tileWorkspaceMenuHTML()").items;
+assert.doesNotMatch(namedMenu, /<img/);
+assert.match(namedMenu, /<span>▦ &lt;img src=x onerror=1&gt;&quot;x<\/span>/, "the menu's name");
+A.state.tileMode = "wide";
 `)
+}
+
+// The workspaces are wired into the app: another tab's save is heard, the
+// shortcuts listen, the tabs' drag and double-click are wired once at boot,
+// the tab and menu clicks act, and the sidebar's redraws (unread replies, a
+// bot's show) refresh the tabs' marks.
+func TestTileWorkspacesWiring(t *testing.T) {
+	appJS, slice := appJSForVM(t)
+	storage := regexp.MustCompile(`window\.addEventListener\("storage", \(ev\) => \{\n(?:[^\n]*\n){0,4}?\s*if \(ev\.key === TILE_WORKSPACES_KEY\) adoptStoredTileWorkspaces\(\);\n\s*\}\);\n\s*wireTileWorkspaceTabDrag\(\);\n`)
+	if !storage.MatchString(appJS) {
+		t.Error("boot must hear other tabs' workspace saves and wire the tabs' drag")
+	}
+	if !regexp.MustCompile(`(?m)^document\.addEventListener\("keydown", tileShortcutKeydown\);$`).MatchString(appJS) {
+		t.Error("the grid's shortcuts must listen for keydown")
+	}
+	for _, want := range []string{
+		"case \"tile-ws-switch\":\n      closePaneMenu();\n      switchTileWorkspace(el.dataset.wsId);\n      break;",
+		"case \"tile-ws-add\":\n      closePaneMenu();\n      addTileWorkspaceTab();\n      break;",
+		"case \"tile-ws-rename\":\n      closePaneMenu();\n      renameTileWorkspaceTab(el.dataset.wsId);\n      break;",
+		"case \"tile-ws-close\":\n      closePaneMenu();\n      closeTileWorkspaceTab(el.dataset.wsId);\n      break;",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Errorf("click handler missing %q", want)
+		}
+	}
+	if !strings.Contains(slice("function renderSidebar() {", "\n}\n"), "syncTileWorkspaceMarks();") {
+		t.Error("renderSidebar must refresh the workspace tabs' marks")
+	}
 }
 
 // Dragging a tab onto another moves it before or after that one; a
