@@ -260,8 +260,14 @@ test("the grid's shortcuts are exactly those keys", () => {
   assert.equal(k("W", { altKey: true }, "KeyW"), "close-tile", "Caps Lock");
   assert.equal(k("w", { altKey: true }, "KeyZ"), "close-tile", "the letter typed (AZERTY's W key)");
   assert.equal(k("z", { altKey: true }, "KeyW"), "", "a letter other than W, wherever the key is");
-  assert.equal(k("∑", { altKey: true }, "KeyW"), "close-tile", "no letter typed (macOS Option): by key position");
-  assert.equal(k("Dead", { altKey: true }, "KeyQ"), "");
+  assert.equal(k("∑", { altKey: true }, "KeyW"), "", "never by key position (macOS Option+W types another character)");
+  assert.equal(k(",", { altKey: true }, "KeyW"), "", "Dvorak: the key at QWERTY's W types a comma");
+  assert.equal(k("Dead", { altKey: true }, "KeyW"), "", "a dead key");
+  assert.equal(k("Process", { altKey: true }, "KeyW"), "", "an IME's key");
+  const altGr = { altKey: true, getModifierState: (m) => m === "AltGraph" };
+  assert.equal(k("w", altGr, "KeyW"), "", "AltGraph types characters");
+  assert.equal(k("ArrowLeft", altGr), "");
+  assert.equal(k("w", { altKey: true, getModifierState: () => false }, "KeyW"), "close-tile");
   assert.equal(k("PageUp", { altKey: true, ctrlKey: true }), "workspace-prev");
   assert.equal(k("PageDown", { altKey: true, ctrlKey: true }), "workspace-next");
   assert.equal(k("PageDown", { ctrlKey: true }), "", "Ctrl+PageDown is the browser's");

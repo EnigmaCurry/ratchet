@@ -289,12 +289,15 @@ export function neighborTileId(root, fromId, dir) {
 //   Alt+W               "close-tile"
 //   Ctrl+Alt+PageUp     "workspace-prev"
 //   Ctrl+Alt+PageDown   "workspace-next"
-// Exactly those modifiers (Meta or an extra Shift makes it no shortcut). W is
-// the letter the key types (so on AZERTY it is the key labelled W); when Alt
-// makes the key type no letter (macOS Option+W types "∑"), its position
-// (e.code KeyW) decides.
+// Exactly those modifiers (Meta or an extra Shift makes it no shortcut; so
+// does AltGraph, which types characters). W is the letter the key types, by
+// e.key only, never its position (e.code): on Dvorak the key at QWERTY's W
+// types "," and Alt+"," closes nothing; a dead key or an IME's "Process"
+// closes nothing either. Where Alt turns W into another character (macOS
+// Option+W types "∑") there is no Alt+W.
 export function tileShortcutOf(e) {
   if (!e || e.metaKey || e.shiftKey || !e.altKey) return "";
+  if (typeof e.getModifierState === "function" && e.getModifierState("AltGraph")) return "";
   if (e.ctrlKey) {
     if (e.key === "PageUp") return "workspace-prev";
     if (e.key === "PageDown") return "workspace-next";
@@ -309,10 +312,10 @@ export function tileShortcutOf(e) {
       return "focus-up";
     case "ArrowDown":
       return "focus-down";
-    default: {
-      const k = typeof e.key === "string" ? e.key : "";
-      if (/^[a-z]$/i.test(k)) return k.toLowerCase() === "w" ? "close-tile" : "";
-      return e.code === "KeyW" ? "close-tile" : "";
-    }
+    case "w":
+    case "W":
+      return "close-tile";
+    default:
+      return "";
   }
 }

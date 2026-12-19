@@ -1163,8 +1163,11 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     headless Wayland compositor and `wtype`) in Firefox 162 and Chromium
     161: all reach the page and `preventDefault` stops Alt+Left/Right from
     going back; Ctrl+PageUp/Down alone are the browsers' tab switching
-    (Chromium never passes them to the page), hence the Alt. Alt+W matches
-    the letter typed, so it works on layouts where W is elsewhere. In a
+    (Chromium never passes them to the page), hence the Alt. Alt+W goes by
+    the letter typed (`e.key`), never by the key's position, so it works
+    where W is elsewhere (AZERTY) and Dvorak's Alt+"," closes nothing; a
+    dead key, an IME's key or AltGraph is never a shortcut, and where Alt
+    turns W into another character (macOS Option+W) there is no Alt+W. In a
     text field Alt+Left/Right still go back in history, as before. Not
     checked in the Android app (TWA).
   - **Storage:** `localStorage["ratchet.tileWorkspaces.v1"]` holds
