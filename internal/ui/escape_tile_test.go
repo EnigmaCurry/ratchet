@@ -21,6 +21,9 @@ func TestEscapeLeavesShownToolTileVM(t *testing.T) {
 	if iLeave < 0 || iBlur < 0 || iModal < 0 || !(iModal < iLeave && iLeave < iBlur) {
 		t.Fatalf("app.js: the Escape branch must ask escapeLeavesShownToolTile after the menus and modals and before blurring:\n%s", esc)
 	}
+	if iPane := strings.Index(esc, "if (state.paneMenuOpen) {"); iPane < 0 || iPane > iLeave {
+		t.Fatal("app.js: Escape must close the pane menu before it leaves a shown tool tile")
+	}
 	if !strings.Contains(esc[iLeave:iBlur], "showNarrowChat();") {
 		t.Fatal("app.js: Escape leaving a tool tile must go back through showNarrowChat")
 	}
@@ -32,17 +35,31 @@ func TestEscapeLeavesShownToolTileVM(t *testing.T) {
 	script := `
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const el = (cls, parent = null) => ({ cls, closest(sel) { for (let n = this; n; n = n.parent) if (sel.split(",").some((s) => n.cls === s.trim().slice(1))) return n; return null; }, parent });
+const el = (cls, parent = null, extra = {}) => ({ cls, closest(sel) { for (let n = this; n; n = n.parent) if (sel.split(",").some((s) => n.cls === s.trim().slice(1))) return n; return null; }, parent, ...extra });
 const filesHost = el("files-tile-host");
+const previewHost = el("preview-tile-host");
 const termHost = el("term-tile-host");
-const xtermTa = el("xterm-helper-textarea", el("xterm", termHost));
+const xtermTa = el("xterm-helper-textarea", el("xterm", termHost), { tagName: "TEXTAREA" });
+const previewPath = el("pod-preview-path", previewHost, { tagName: "INPUT" });
+const previewWidth = el("pod-preview-dim", previewHost, { tagName: "input" });
+const bookmarkName = el("pod-preview-bookmark-save-input", previewHost, { tagName: "INPUT" });
+const presetSelect = el("pod-preview-preset-select", previewHost, { tagName: "SELECT" });
+const renameInput = el("ws-rename-input", filesHost, { tagName: "INPUT" });
+const composer = el("composer-input", el("chat-tile"), { tagName: "TEXTAREA" });
+const editable = el("note-body", filesHost, { isContentEditable: true });
+const button = el("pod-preview-go", previewHost, { tagName: "BUTTON" });
+const bodyClasses = new Set();
 const sb = {
-  shown: null, modal: false,
+  shown: null, modal: false, dragging: false,
   narrowShownToolLeaf: () => sb.shown,
   isModalOpen: () => sb.modal,
   contextMenu: null, activeWsContextMenu: null,
   state: { userMenuOpen: false, paneMenuOpen: false },
-  document: { activeElement: null },
+  document: {
+    activeElement: null,
+    body: { classList: { contains: (c) => bodyClasses.has(c) } },
+    querySelector: (sel) => (sel === ".is-tile-dragging" && sb.dragging ? {} : null),
+  },
 };
 vm.createContext(sb);
 vm.runInContext(process.env.SEC_CODE, sb);
@@ -56,6 +73,19 @@ assert.equal(leaves(xtermTa), false, "focus in the terminal: Escape is the progr
 sb.document.activeElement = null;
 assert.equal(leaves(termHost), false, "a key aimed at the terminal tile");
 assert.equal(leaves(filesHost), true, "a terminal shown but not focused: back to the chats");
+sb.shown = { id: "t3", kind: "preview" };
+for (const [name, field] of [["Preview path", previewPath], ["Preview size (lowercase tagName)", previewWidth], ["bookmark name", bookmarkName], ["preset select", presetSelect], ["Files rename", renameInput], ["chat composer", composer], ["contenteditable", editable]]) {
+  assert.equal(leaves(field), false, name + " as target: the field keeps Escape");
+  sb.document.activeElement = field;
+  assert.equal(leaves(previewHost), false, name + " focused, key aimed elsewhere: the field keeps Escape");
+  sb.document.activeElement = null;
+}
+assert.equal(leaves(button), true, "a button in the tool is no text field");
+sb.document.activeElement = button;
+assert.equal(leaves(button), true);
+sb.document.activeElement = null;
+bodyClasses.add("ws-resizing"); assert.equal(leaves(previewHost), false, "a split resize is in progress"); bodyClasses.clear();
+sb.dragging = true; assert.equal(leaves(previewHost), false, "a tile is being dragged"); sb.dragging = false;
 assert.equal(leaves(filesHost, { defaultPrevented: true }), false, "a handler took the key");
 sb.modal = true; assert.equal(leaves(filesHost), false, "a modal is open"); sb.modal = false;
 sb.state.paneMenuOpen = true; assert.equal(leaves(filesHost), false, "the switcher's menu is open"); sb.state.paneMenuOpen = false;
@@ -63,10 +93,46 @@ sb.state.userMenuOpen = true; assert.equal(leaves(filesHost), false); sb.state.u
 sb.contextMenu = { el: {} }; assert.equal(leaves(filesHost), false, "a context menu is open"); sb.contextMenu = null;
 sb.activeWsContextMenu = { el: {} }; assert.equal(leaves(filesHost), false, "a Files context menu is open"); sb.activeWsContextMenu = null;
 assert.equal(leaves(filesHost), true);
+// The keydown handler's Escape branch, run as it is: the switcher's menu
+// closes first, the next Escape leaves the tool, and a focused field is
+// blurred with the tool kept.
+const calls = [];
+Object.assign(sb, {
+  closeComposerMenus: () => false,
+  closeUserMenu: () => calls.push("closeUserMenu"),
+  closeModal: () => calls.push("closeModal"),
+  closePaneMenu: () => { calls.push("closePaneMenu"); sb.state.paneMenuOpen = false; },
+  showNarrowChat: () => { calls.push("showNarrowChat"); sb.shown = null; },
+});
+vm.runInContext("function escBranch(e) {\n" + process.env.ESC_CODE + "\n}", sb);
+const press = (target) => {
+  const e = { key: "Escape", target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  vm.runInContext("escBranch", sb)(e);
+  return e;
+};
+sb.shown = { id: "t1", kind: "files" };
+sb.state.paneMenuOpen = true;
+calls.length = 0;
+press(filesHost);
+assert.deepEqual(calls, ["closePaneMenu"], "Escape closes the pane menu first, the tool stays");
+assert.ok(sb.shown, "the tool is still shown after the menu closed");
+press(filesHost);
+assert.deepEqual(calls, ["closePaneMenu", "showNarrowChat"], "the next Escape leaves the tool");
+sb.shown = { id: "t3", kind: "preview" };
+let blurred = 0;
+previewPath.blur = () => { blurred += 1; };
+sb.document.activeElement = previewPath;
+calls.length = 0;
+const ev = press(previewPath);
+assert.deepEqual(calls, [], "Escape in the Preview path field does not leave the tool");
+assert.equal(blurred, 1, "it blurs the field, as before tool tiles");
+assert.ok(ev.defaultPrevented);
+assert.ok(sb.shown);
+sb.document.activeElement = null;
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)
-	cmd.Env = append(os.Environ(), "SEC_CODE="+code)
+	cmd.Env = append(os.Environ(), "SEC_CODE="+code, "ESC_CODE="+esc)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("Escape VM test failed: %v\n%s", err, out)

@@ -32447,13 +32447,31 @@ document.addEventListener("input", (e) => {
 });
 
 // Escape with a tool tile shown in place of the chats goes back to them, as
-// Back does; not while a menu is open (Escape closes it), nor from inside a
-// terminal (its program needs Escape), nor when something took the key.
+// Back does. Not when another handler took the key, while a menu or modal is
+// open (Escape closes it), during a drag (a split resize or a tile being
+// dragged), and not when the key is aimed at or focus is in a text field
+// (input, textarea, select, contenteditable: anywhere, in the tool or not) or
+// a terminal (its program needs Escape): each of those keeps what Escape did
+// before tool tiles, blurring the field.
+function escapeKeyBelongsToField(el) {
+  if (!el || typeof el !== "object") return false;
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (el.isContentEditable === true) return true;
+  return Boolean(el.closest && el.closest(".term-tile-host, .xterm"));
+}
+
+function tilePointerDragActive() {
+  const body = document.body;
+  if (body && body.classList && body.classList.contains("ws-resizing")) return true;
+  return Boolean(document.querySelector && document.querySelector(".is-tile-dragging"));
+}
+
 function escapeLeavesShownToolTile(e) {
   if (e.defaultPrevented || !narrowShownToolLeaf()) return false;
   if (contextMenu || activeWsContextMenu || state.userMenuOpen || state.paneMenuOpen || isModalOpen()) return false;
-  const inTerminal = (el) => Boolean(el && el.closest && el.closest(".term-tile-host, .xterm"));
-  return !inTerminal(e.target) && !inTerminal(document.activeElement);
+  if (tilePointerDragActive()) return false;
+  return !escapeKeyBelongsToField(e.target) && !escapeKeyBelongsToField(document.activeElement);
 }
 
 document.addEventListener("keydown", (e) => {

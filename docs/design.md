@@ -1075,8 +1075,13 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   chat (in a Files tile it first steps back out of folders it opened), and from
   the chat leaves as before (drawer, menus and modals keep their own Back
   layers). **Escape** does the same from a shown tool tile (on a desktop),
-  except while a menu or modal is open (Escape closes that) or the keyboard is
-  in a terminal tile (its program needs Escape). Picking a bot, a `#/bot/<id>` deep link, a notification tap, closing
+  except while a menu or modal is open (Escape closes that, the switcher's
+  menu first), during a drag, when another handler took the key, or when the
+  keyboard is in a text field (an input, textarea, select or contenteditable,
+  in the tool or anywhere else: Escape blurs it, as it did before tool tiles;
+  a Files rename, the Preview address, size and bookmark fields and the
+  composer keep their own Escape) or in a terminal tile (its program needs
+  Escape). Picking a bot, a `#/bot/<id>` deep link, a notification tap, closing
   the shown tile and the grid going wide all go back to the chat (going
   narrower, from tools tucked away to one tile, keeps a shown tool). Tool
   tiles not shown stay in the layout; a Preview tile that is not shown stops (a
