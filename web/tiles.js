@@ -313,14 +313,15 @@ export const TILE_RESIZER_PX = SIDEBAR_RESIZER_PX;
 // kept the chat at shell - 380 px).
 export const MIN_CHAT_TILE_BESIDE_TOOLS_PX = 380;
 // A tool tile beside chats is never narrower than this; below it the tools
-// tuck away (the switcher shows one at full width). 240 px is what the
-// narrowest tool needs to stay usable: Files in its single-column layout
-// (tree or file, with its toolbar) and the Preview tile's compact bar (port,
-// address, Go on one line; its own container rules drop the rest under 320
-// px), and about 30 columns of terminal. It is just above the old right
-// sidebar's narrowest (a 220 px drag, Files' 236 px default floor), so no
-// tool is drawn narrower than the sidebar ever drew it.
-export const MIN_TOOL_TILE_PX = 240;
+// tuck away (the switcher shows one at full width). At 200 px each tool is
+// still usable: Files in its single-column layout (tree or file, with its
+// toolbar), the Preview tile's compact bar (its container rules drop the
+// extra controls under 320 px and the bar wraps, never overflowing), and
+// about 25 columns of terminal. It is under the old right sidebar's
+// narrowest (a 220 px drag, Files' default 16.5vw: 225 px at 1366), so the
+// default Files tile stays shown on a laptop, while slivers of 91-189 px
+// beside chats tuck away.
+export const MIN_TOOL_TILE_PX = 200;
 const MIN_CHAT_TILING_VIEWPORT_PX = 720;
 const MIN_CHAT_TILING_SHELL_PX = 640;
 

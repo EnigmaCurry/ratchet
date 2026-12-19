@@ -322,16 +322,20 @@ test("sidebar migration: the window it runs in cannot squeeze the chat", () => {
   const big = mig(wsLeaf("w1", "files"), 5000, at1600);
   near(big, 1 - 926 / 1306, "clamped");
   assert.ok(big * 1306 >= 380 - 1e-6, "the chat keeps 380 px beside the resizer");
-  // Below master's minimum (220; 300 stacked; 480 side by side) it is raised,
-  // and to what the tools need to be shown at all (240 px a tool tile, 486
-  // for two side by side at 0.5), so they are not tucked on this screen.
-  near(mig(wsLeaf("w1", "files"), 50, at1600), 1 - 240 / 1306, "min");
-  near(mig(split("s", "horizontal", 0.5, wsLeaf("a", "files"), wsLeaf("b", "terminal")), 50, at1600), 1 - 486 / 1306, "min wide");
-  near(mig(split("s", "horizontal", 0.3, wsLeaf("a", "files"), wsLeaf("b", "terminal")), 50, at1600), 1 - 806 / 1306, "min wide, 0.3: Files 240");
-  // As far as the chat keeps 380 px: at 0.25 the tools would need 966 px.
-  near(mig(split("s", "horizontal", 0.25, wsLeaf("a", "files"), wsLeaf("b", "terminal")), 50, at1600), 1 - 926 / 1306, "min wide, 0.25: the chat's 380 px first");
-  // Files' default floor (236 px under a 1430 px window) is raised to 240 too.
-  near(mig(wsLeaf("w1", "files"), null, { viewportWidth: 1300, leftSidebarOpen: false }), 1 - 240 / 1294, "files default floor");
+  // Below master's minimum (220; 300 stacked; 480 side by side) it is raised
+  // (each over the 200 px tool minimum), and further to what the tools need
+  // to be shown at all (200 px a tool tile), so they are not tucked on this
+  // screen: two side by side at 0.3 need 6 + 200 / 0.3 px.
+  near(mig(wsLeaf("w1", "files"), 50, at1600), 1 - 220 / 1306, "min");
+  near(mig(split("s", "horizontal", 0.5, wsLeaf("a", "files"), wsLeaf("b", "terminal")), 50, at1600), 1 - 480 / 1306, "min wide");
+  near(mig(split("s", "horizontal", 0.3, wsLeaf("a", "files"), wsLeaf("b", "terminal")), 50, at1600), 1 - (6 + 200 / 0.3) / 1306, "min wide, 0.3: Files 200");
+  near(mig(split("s", "horizontal", 0.25, wsLeaf("a", "files"), wsLeaf("b", "terminal")), 50, at1600), 1 - 806 / 1306, "min wide, 0.25: Files 200");
+  // As far as the chat keeps 380 px: at 0.2 the tools would need 1006 px.
+  near(mig(split("s", "horizontal", 0.2, wsLeaf("a", "files"), wsLeaf("b", "terminal")), 50, at1600), 1 - 926 / 1306, "min wide, 0.2: the chat's 380 px first");
+  // A default width too: side by side at 0.15 needs 1339 px, cut to 926.
+  near(mig(split("s", "horizontal", 0.15, wsLeaf("a", "files"), wsLeaf("b", "terminal")), null, at1600), 1 - 926 / 1306, "default, 0.15");
+  // Files' default floor (236 px) needs no raise.
+  near(mig(wsLeaf("w1", "files"), null, { viewportWidth: 1300, leftSidebarOpen: false }), 1 - 236 / 1294, "files default floor");
   // The chat side never drops under its floor.
   const floor = mig(split("s", "horizontal", 0.5, wsLeaf("a", "files"), wsLeaf("b", "terminal")), 5000, { viewportWidth: 2400, leftSidebarOpen: false });
   assert.equal(floor, T.MIGRATED_CHAT_RATIO_MIN);
@@ -465,17 +469,18 @@ test("tucked tools: the chats as without the tool tiles", () => {
   assert.equal(T.tileLayoutMode(below, 1099, false), "wide");
   assert.equal(T.tileLayoutMode(below, 1280, true), "wide");
   const oneFiles = split("o", "horizontal", 0.7, chat("a"), tool("f", "files"));
-  // A tool tile narrower than 240 px tucks the tools too, whatever the chats.
+  // A tool tile narrower than 200 px tucks the tools too, whatever the chats.
   assert.equal(T.tileLayoutMode(oneFiles, 940, true), "tucked", "a chat of 452 px, Files 194 px");
-  assert.equal(T.tileLayoutMode(oneFiles, 740, false), "tucked", "a chat of 514 px, Files 220 px");
-  assert.equal(T.tileLayoutMode(oneFiles, 1092, true), "tucked", "Files 239.4 px");
-  assert.equal(T.tileLayoutMode(oneFiles, 1093, true), "wide", "Files 239.7 px (half a pixel of slack)");
-  assert.equal(T.toolTilesTooNarrow(oneFiles, 804), true);
-  assert.equal(T.toolTilesTooNarrow(oneFiles, 805), false);
+  assert.equal(T.tileLayoutMode(oneFiles, 740, false), "wide", "a chat of 514 px, Files 220 px");
+  assert.equal(T.tileLayoutMode(oneFiles, 958, true), "tucked", "Files 199.2 px");
+  assert.equal(T.tileLayoutMode(oneFiles, 959, true), "wide", "Files 199.5 px (half a pixel of slack)");
+  assert.equal(T.toolTilesTooNarrow(oneFiles, 670), true);
+  assert.equal(T.toolTilesTooNarrow(oneFiles, 671), false);
   // Tools below each other each have the column's width; side by side they split it.
   const toolsRow = split("o", "horizontal", 0.6, chat("a"), split("t", "horizontal", 0.5, tool("f", "files"), tool("x", "terminal")));
   assert.equal(T.tileLayoutMode(toolsRow, 1600, true), "wide", "chat 784, tools 259 each");
-  assert.equal(T.tileLayoutMode(toolsRow, 1100, false), "tucked", "chat 656 px, but tools of 216 px each");
+  assert.equal(T.tileLayoutMode(toolsRow, 1000, false), "tucked", "chat 596 px, but tools of 196 px each");
+  assert.equal(T.tileLayoutMode(toolsRow, 1100, false), "wide", "tools of 216 px each");
   assert.equal(T.tileLayoutMode(split("v", "vertical", 0.5, chat("a"), toolsRow.b), 1100, false), "wide", "tools below the chat: 544 px each");
   // Only tool tiles: nothing to tuck them beside, however narrow one is.
   assert.equal(T.tileLayoutMode(split("t", "horizontal", 0.15, tool("f", "files"), tool("x", "terminal")), 1000, false), "wide", "Files 149 px, no chat");
@@ -491,7 +496,7 @@ test("tucked tools: the chats as without the tool tiles", () => {
   assert.equal(T.tileLayoutMode(root, 928, true), "tucked");
 });
 
-test("tools tuck away exactly where showing them would squeeze a chat under 380 px or a tool under 240 px", () => {
+test("tools tuck away exactly where showing them would squeeze a chat under 380 px or a tool under 200 px", () => {
   const chat = (id) => leaf(id, "b-" + id, { podId: "p" });
   const tool = (id, kind) => ({ type: "leaf", id, kind, podId: "p", follow: true });
   const trees = [
@@ -525,12 +530,12 @@ test("tools tuck away exactly where showing them would squeeze a chat under 380 
         const shell = T.workspaceShellPx(vw, open);
         const beside = widths(root, shell), without = widths(only, shell);
         const squeezed = Object.keys(beside).some((id) => beside[id] < 379.5 && beside[id] < without[id] - 0.5);
-        const thinTool = Object.values(widths(root, shell, {}, true)).some((w) => w < 239.5);
+        const thinTool = Object.values(widths(root, shell, {}, true)).some((w) => w < 199.5);
         const where = root.id + "/" + root.ratio + " at " + vw + (open ? " open" : " closed");
         if (mode === "wide") {
           assert.equal(squeezed, false, "a chat under 380 px beside tools: " + where);
-          assert.equal(thinTool, false, "a tool under 240 px: " + where);
-        } else assert.equal(squeezed || thinTool, true, "tucked though every chat keeps 380 px and every tool 240: " + where);
+          assert.equal(thinTool, false, "a tool under 200 px: " + where);
+        } else assert.equal(squeezed || thinTool, true, "tucked though every chat keeps 380 px and every tool 200: " + where);
       }
     }
   }
@@ -541,10 +546,10 @@ test("the old sidebar's dragged width keeps its minimum per arrangement", () => 
   const stack = { type: "split", id: "s", dir: "vertical", ratio: 0.5, a: t("terminal"), b: t("files") };
   const wide = { type: "split", id: "s", dir: "horizontal", ratio: 0.5, a: t("terminal"), b: t("files") };
   assert.equal(T.oldSidebarWidthPx(stack, 250, 1600, false).px, 300, "stacked tools: 300 px at least");
-  assert.equal(T.oldSidebarWidthPx(t("files"), 200, 1600, false).px, 240, "one tool: 240 px at least (the tool minimum)");
-  assert.equal(T.oldSidebarWidthPx(wide, 300, 1600, false).px, 486, "side by side: 240 px a tool and the resizer");
-  assert.equal(T.toolTreeMinWidthPx(wide), 486);
-  assert.equal(T.toolTreeMinWidthPx(stack), 240);
-  assert.equal(T.toolTreeMinWidthPx({ ...wide, ratio: 0.2 }), 6 + 240 / 0.2);
+  assert.equal(T.oldSidebarWidthPx(t("files"), 200, 1600, false).px, 220, "one tool: 220 px at least");
+  assert.equal(T.oldSidebarWidthPx(wide, 300, 1600, false).px, 480, "side by side: 480 px at least");
+  assert.equal(T.toolTreeMinWidthPx(wide), 406);
+  assert.equal(T.toolTreeMinWidthPx(stack), 200);
+  assert.equal(T.toolTreeMinWidthPx({ ...wide, ratio: 0.2 }), 6 + 200 / 0.2);
   assert.equal(T.oldSidebarWidthPx(stack, 310, 1600, false).px, 310);
 });

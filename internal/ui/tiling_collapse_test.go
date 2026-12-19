@@ -11,7 +11,7 @@ import (
 // settled state and the tree (tileLayoutMode): "narrow" (phones and narrow
 // windows) shows one tile at a time; "tucked" (the tools do not fit: only
 // where they would push a chat under 380 px that is wider without them, or a
-// tool tile would be under 240 px) lays
+// tool tile would be under 200 px) lays
 // the chats out as they would be without the tool tiles and shows one tool in
 // their place from the header's switcher; "wide" shows every tile. Every tile
 // side by side, dragging (or double-clicking) a split stops before it would
@@ -73,24 +73,24 @@ const twoTools = split("s", "horizontal", 0.5, chat("c"), split("t", "horizontal
 const oneTool = split("s", "horizontal", 0.7, chat("c"), tool("f", "files"));
 const twoChats = split("s", "horizontal", 0.5, chat("c"), chat("d"));
 
-// Where every chat keeps 380 px and every tool 240 px the tools show, however
+// Where every chat keeps 380 px and every tool 200 px the tools show, however
 // small the grid (where the old right sidebar was one pane at a time, too).
 sb.state.tileRoot = twoTools;
-assert.equal(at(976, false), "wide", "976: a chat of 485 px, tools of 239.5 px");
-assert.equal(at(975, false), "tucked", "975: tools of 239.25 px, under the tool minimum");
-assert.equal(at(844, false), "tucked", "844: a chat of 419 px, but tools of 206 px");
+assert.equal(at(844, false), "wide", "844: a chat of 419 px, tools of 206.5 px");
+assert.equal(at(816, false), "wide", "816: a chat of 405 px, tools of 199.5 px");
+assert.equal(at(815, false), "tucked", "815: tools of 199.25 px, under the tool minimum");
 assert.equal(at(1280, true), "wide", "1280 with the left sidebar open (shell 992): 493 px, tools 243 px");
 assert.equal(at(720, false), "narrow", "a phone: one tile at a time");
 sb.state.tileRoot = oneTool;
 assert.equal(at(1600, true), "wide", "1600: tiles side by side");
 assert.equal(at(1280, false), "wide", "1280 with the left sidebar closed (shell 1280)");
-// One chat (0.7) and Files: side by side once Files has 240 px, from a
-// 1093 px window with the left sidebar open and 805 px with it closed; below
-// that (down to the smallest grid that tiles) the tools tuck away.
-for (let w = 940; w <= 1092; w += 19) assert.equal(at(w, true), "tucked", "open " + w);
-for (let w = 1093; w <= 1380; w += 20) assert.equal(at(w, true), "wide", "open " + w);
-for (let w = 740; w <= 804; w += 16) assert.equal(at(w, false), "tucked", "closed " + w);
-for (let w = 805; w <= 1080; w += 20) assert.equal(at(w, false), "wide", "closed " + w);
+// One chat (0.7) and Files: side by side once Files has 200 px, from a
+// 959 px window with the left sidebar open (below it, down to the smallest
+// grid that tiles, the tools tuck away), and wherever the grid tiles with it
+// closed (Files 220 px at 740).
+for (let w = 940; w <= 958; w += 6) assert.equal(at(w, true), "tucked", "open " + w);
+for (let w = 959; w <= 1380; w += 20) assert.equal(at(w, true), "wide", "open " + w);
+for (let w = 740; w <= 1080; w += 20) assert.equal(at(w, false), "wide", "closed " + w);
 // A chat-only grid keeps its own rule (720 px window, 640 px grid).
 sb.state.tileRoot = twoChats;
 assert.equal(at(844, false), "wide", "two chats at 844 still tile");
@@ -151,25 +151,25 @@ const r2 = drag(300); // chat ~297 px: refused
 assert.equal(r2, r1, "the drag stops before the chat goes under 380 px");
 const r3 = drag(390); // back over the line
 assert.ok(Math.abs(r3 - (390 - 3) / 1306) < 1e-9, "a drag over the line is taken: " + r3);
-// It stops too where the tool tile would go under 240 px.
-const r4 = drag(1060); // Files 249 px
-assert.ok(Math.abs(r4 - 1057 / 1306) < 1e-9, String(r4));
-assert.equal(drag(1100), r4, "Files would have 209 px: refused");
-assert.equal(drag(1075), r4, "Files would have 234 px: refused");
-const r5 = drag(1068); // Files 241 px
-assert.ok(Math.abs(r5 - 1065 / 1306) < 1e-9, String(r5));
+// It stops too where the tool tile would go under 200 px.
+const r4 = drag(1100); // Files 209 px
+assert.ok(Math.abs(r4 - 1097 / 1306) < 1e-9, String(r4));
+assert.equal(drag(1112), r4, "Files would have 197 px: refused");
+assert.equal(drag(1120), r4, "0.85 would leave Files 196 px: refused");
+const r5 = drag(1108); // Files 201 px
+assert.ok(Math.abs(r5 - 1105 / 1306) < 1e-9, String(r5));
 assert.equal(sb.state.tileMode, "wide");
 syncs = 0;
 fire("window", "pointerup", {});
 assert.equal(syncs, 1, "the mode is asked again when a drag ends");
 assert.equal(sb.state.tileMode, "wide");
-// A split between two tool tiles stops before either goes under 240 px.
+// A split between two tool tiles stops before either goes under 200 px.
 sb.state.tileRoot = split("o", "horizontal", 0.4, chat("c"), split("s", "horizontal", 0.5, tool("f", "files"), tool("x", "terminal")));
 at(1600, false); // tools 1594 x 0.6 = 953 px less the resizer
 assert.equal(sb.state.tileMode, "wide");
 fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
-assert.ok(Math.abs(drag(700) - 697 / 1306) < 1e-9, "both tools over 240 px");
-assert.equal(drag(1100), 697 / 1306, "the terminal would go under 240 px: refused");
+assert.ok(Math.abs(drag(700) - 697 / 1306) < 1e-9, "both tools over 200 px");
+assert.equal(drag(1100), 697 / 1306, "the terminal would go under 200 px: refused");
 fire("window", "pointerup", {});
 // Without a tool tile the drag goes as far as the ratio clamp allows.
 sb.state.tileRoot = split("s", "horizontal", 0.5, chat("c"), chat("d"));

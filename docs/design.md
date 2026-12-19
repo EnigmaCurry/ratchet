@@ -884,7 +884,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     alone `clamp(236px, 16.5vw, 288px)`, Terminal, Preview or a stack
     `clamp(420px, 34vw, 620px)`, side by side `clamp(640px, 54vw, 1080px)`,
     at most shell − 420), and in either case raised to what the tools need to
-    be shown (240 px a tool tile, so 486 px for two side by side at 0.5) as
+    be shown (200 px a tool tile, so 6 + 200 / 0.3 px for two side by side at 0.3) as
     far as the chat keeps 380 px, so the migrated tools are not tucked away
     on the screen the sidebar showed them on. The window the migration happens to run in does not
     decide it: below a 1100 px shell (where the sidebar was one pane at a time)
@@ -1053,13 +1053,14 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     switcher** shows one tool tile in place of the chats; Back returns to
     them. The tools do not fit only where showing them would push a chat
     tile under 380 px that is wider without them, or where a tool tile would
-    be narrower than 240 px (`MIN_TOOL_TILE_PX`: what the narrowest tool needs
-    to stay usable, Files in its single-column layout, Preview's compact bar
-    with port, address and Go on one line, about 30 terminal columns; just
-    over the old sidebar's narrowest, 220 px dragged and Files' 236 px
-    default floor); nothing else tucks them (the old sidebar's single pane
+    be narrower than 200 px (`MIN_TOOL_TILE_PX`: each tool is still usable
+    there, Files in its single-column layout, Preview's compact bar wrapping
+    inside the tile, about 25 terminal columns; under the old sidebar's
+    narrowest, 220 px dragged and Files' default 16.5vw, 225 px at 1366, so
+    the default Files tile stays shown on a laptop while slivers beside the
+    chats tuck away); nothing else tucks them (the old sidebar's single pane
     under a 1100 px grid is not inherited), so one chat (0.7) and Files show
-    side by side once Files has 240 px (an 805 px grid).
+    side by side once Files has 200 px (a 671 px grid).
     Chats as narrow without the tools are no reason: three chats of 344 px
     stay side by side, and only the tools tuck away. The switcher's
     button says "💬 Chats" with a badge naming the tools behind it (the first
@@ -1073,7 +1074,7 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     brings them back, and the switcher shows them meanwhile. A tool tile added here (＋ Tile, `>_`) is shown at once.
   - **Wide:** every tile side by side. Dragging a split (or double-clicking it
     to 50/50) stops before it would tuck the tools away: before a chat goes
-    under 380 px beside the tools or a tool tile under 240 px.
+    under 380 px beside the tools or a tool tile under 200 px.
   - **Another screen:** the tree is ratio-based, so a stored layout scales with
     the window; no split is pinned in pixels. A layout whose tools no longer
     fit on a smaller screen tucks the tools away: it never hides or squeezes a
