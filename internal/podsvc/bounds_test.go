@@ -74,6 +74,23 @@ func hostileInputs() map[string]string {
 		"big array lines":        "x = [\n" + strings.Repeat("1,\n", n/3-8) + "1]\n",
 		"escapes":                "x = \"\"\"\n" + fill(n-20, func(int) string { return strings.Repeat(`\u0041`, 100) + "\\\n" }) + "\"\"\"\n",
 		"keys in one table":      "[t]\n" + fill(n-8, func(i int) string { return fmt.Sprintf("k%d=1\n", i) }),
+		// The third checker's: the decoder is quadratic in sibling keys, and a
+		// multi-line inline table packs about 11K of them into 20 lines.
+		"env inline siblings":  siblings("[[service]]\nname=\"a\"\ncommand=\"x\"\nenv = {\n", n, 1<<30),
+		"view inline siblings": siblings("[[view]]\nname=\"a\"\nport=1\ntitle = {\n", n, 1<<30),
+		// The same at the '=' cap, and root keys at the cap followed by as
+		// many sibling table headers as the line cap allows.
+		"env siblings at cap": siblings("[[service]]\nname=\"a\"\ncommand=\"x\"\nenv = {\n", n, MaxEquals-4),
+		"keys and headers at cap": fill(n, func(i int) string {
+			switch {
+			case i < MaxEquals:
+				return fmt.Sprintf("k%x=1\n", i)
+			case i < MaxLines-1:
+				return fmt.Sprintf("[h%x]\n", i)
+			}
+			return strings.Repeat("x", n) // stops fill
+
+		}),
 	}
 	for i, q := range quoteOddities {
 		in[fmt.Sprintf("oddity %d", i)] = "x = { a = " + q + ", " + long(8000) + " }\n"
@@ -83,6 +100,25 @@ func hostileInputs() map[string]string {
 		})
 	}
 	return in
+}
+
+// siblings packs up to max short "kN=1," keys into one multi-line inline
+// table after head, at most 4000 bytes a line, within size bytes.
+func siblings(head string, size, max int) string {
+	var b, line strings.Builder
+	b.WriteString(head)
+	for i := 0; i < max; i++ {
+		it := fmt.Sprintf("k%x=1,", i)
+		if b.Len()+line.Len()+len(it)+16 > size {
+			break
+		}
+		if line.Len()+len(it) > 4000 {
+			b.WriteString(line.String() + "\n")
+			line.Reset()
+		}
+		line.WriteString(it)
+	}
+	return b.String() + line.String() + "\nz=1}\n"
 }
 
 // TestParseBounded checks every hostile input is refused cheaply, through
@@ -129,6 +165,7 @@ command="curl -s https://example.com/a.b/c.d && ./run.sh --bind 127.0.0.1 --cfg 
 		svc("name=\"a\"\ncommand=[\n" + strings.Repeat("  \"a.b.c.d.e.f.g.h\",\n", 60) + "]"),
 		svc("name=\"a\"\ncommand=\"" + strings.Repeat(".", MaxDotsPerLine-1) + "\""),
 		strings.ReplaceAll(base, "\n", "\r\n"),
+		ordinaryBig(),
 	} {
 		if _, err := Parse([]byte(ok)); err != nil {
 			t.Errorf("refused: %v\n%s", err, ok)
@@ -141,7 +178,26 @@ command="curl -s https://example.com/a.b/c.d && ./run.sh --bind 127.0.0.1 --cfg 
 	mustFail(t, "a = \""+strings.Repeat("x", MaxLineBytes)+"\"\n", "line 1: longer than 4608 bytes")
 	mustFail(t, strings.Repeat("\n", MaxLines+1), "more than 4096 lines")
 	mustFail(t, "a = 1\rb = 2\n", "carriage return")
+	mustFail(t, "a = \""+strings.Repeat("=", MaxEquals+1)+"\"\n", "more than 2048 '=' characters")
 	mustFail(t, "a = \""+strings.Repeat("x", MaxLineBytes)+"\"\n", "argv list")
+}
+
+// ordinaryBig is a large but ordinary file: 16 services, each with a
+// command carrying a few "=", every field set, and 48 environment variables,
+// plus 32 views. It must stay well inside the '=' cap.
+func ordinaryBig() string {
+	var b strings.Builder
+	for i := 0; i < MaxServices; i++ {
+		fmt.Fprintf(&b, "[[service]]\nname = \"s%d\"\ncommand = \"FOO=1 BAR=2 ./run --port=%d --mode=dev --url='http://x/?a=1&b=2'\"\n", i, 8000+i)
+		fmt.Fprintf(&b, "cwd = \"/workspace\"\nport = %d\nrestart = \"always\"\nautostart = true\n[service.env]\n", 8000+i)
+		for j := 0; j < 48; j++ {
+			fmt.Fprintf(&b, "VAR_%d = \"value-%d\"\n", j, j)
+		}
+	}
+	for i := 0; i < MaxViews; i++ {
+		fmt.Fprintf(&b, "[[view]]\nname = \"v%d\"\nservice = \"s%d\"\npath = \"/\"\nmode = \"iframe\"\ntitle = \"View %d\"\n", i, i%MaxServices, i)
+	}
+	return b.String()
 }
 
 // TestParseKeysStayOnOneLine checks the decoder holds what the dot limit's

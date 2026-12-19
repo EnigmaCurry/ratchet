@@ -54,13 +54,17 @@ const (
 	// span lines (its parts are bare words or single-line strings joined by
 	// "." with only spaces or tabs between), so MaxDotsPerLine bounds the
 	// parts of every key; MaxBracketsPerLine bounds the nesting opened on one
-	// line. The decoder (go-toml v2) is linear in its input anyway and caps
-	// value nesting itself; these limits are the second wall. See
+	// line. The decoder (go-toml v2) caps value nesting itself and is linear
+	// in its input except in sibling keys: each new key is looked up among its
+	// parent's earlier entries one by one. Every key-value pair has one "=",
+	// so MaxEquals (counted anywhere, strings included) bounds the keys a
+	// file can have besides table headers, which MaxLines bounds. See
 	// TestParseBounded for the measured worst cases.
 	MaxLineBytes       = 4608
 	MaxLines           = 4096
 	MaxDotsPerLine     = 64
 	MaxBracketsPerLine = 32
+	MaxEquals          = 2048
 
 	// parseSlots is how many decodes run at once.
 	parseSlots = 2
@@ -751,6 +755,9 @@ func firstLine(s string) string {
 // of every line counts, inside strings and comments too.
 func checkLines(data []byte) string {
 	const hint = " (a long command can be an argv list over several lines, or a script file)"
+	if n := bytes.Count(data, []byte{'='}); n > MaxEquals {
+		return fmt.Sprintf("file has more than %d '=' characters (a long command can be a script file)", MaxEquals)
+	}
 	lines := 0
 	for len(data) > 0 || lines == 0 {
 		lines++
