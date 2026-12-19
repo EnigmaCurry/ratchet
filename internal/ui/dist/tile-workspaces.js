@@ -11,8 +11,12 @@
 //   { v: 1,
 //     workspaces: [{ id, name, tileRoot, focusedTileId }],   // in tab order
 //     closed: [id, ...] }                                      // newest last
-// `closed` remembers the ids of closed workspaces, so a tab that still shows
-// one (and saves its tree before it hears of the close) cannot bring it back.
+// `closed` lists the ids of recently closed workspaces (bounded), for a tab
+// whose own close has not stuck yet. What keeps a closed workspace closed is
+// not that list but the rule that a tab adds to the stored document only the
+// workspaces it created itself and has never seen stored (its "pending" ids,
+// app.js): a workspace that was stored once and is gone was closed, however
+// long ago, and no tab brings it back.
 
 import { sanitizeTileTreeFromJSON, collectTileLeaves, collectChatTileLeaves } from "./tiles.js";
 
@@ -98,8 +102,10 @@ function withWorkspaces(doc, workspaces, closed = doc.closed) {
 
 // Saves one workspace's tree into `doc`, keeping its stored name and place (a
 // rename or a move made in another tab stands). A workspace `doc` lacks is
-// added at the end, unless it was closed: then `doc` comes back unchanged.
-export function putTileWorkspaceTree(doc, ws) {
+// added at the end only when `mayAdd` (this tab created it and has not seen
+// it stored) and it is not listed as closed; otherwise `doc` comes back
+// unchanged: it was closed in another tab.
+export function putTileWorkspaceTree(doc, ws, mayAdd = true) {
   if (!doc || !ws || !isTileWorkspaceId(ws.id)) return doc;
   const tileRoot = ws.tileRoot || null;
   const focusedTileId = focusedChatIdIn(tileRoot, ws.focusedTileId || "");
@@ -109,17 +115,20 @@ export function putTileWorkspaceTree(doc, ws) {
     next[at] = { ...next[at], tileRoot, focusedTileId };
     return withWorkspaces(doc, next);
   }
-  if (doc.closed.includes(ws.id) || doc.workspaces.length >= MAX_TILE_WORKSPACES) return doc;
+  if (!mayAdd || doc.closed.includes(ws.id) || doc.workspaces.length >= MAX_TILE_WORKSPACES) return doc;
   const name = cleanTileWorkspaceName(ws.name) || nextTileWorkspaceName(doc);
   return withWorkspaces(doc, [...doc.workspaces, { id: ws.id, name, tileRoot, focusedTileId }]);
 }
 
 // The stored document with what only this tab knows: the workspaces it added
-// whose save has not stuck yet (a full storage), unless the stored document
-// says they were closed, and the closes it made that have not stuck, whose
-// workspaces leave the stored list. The stored names, order and trees win for
-// every workspace both have. Either may be null.
-export function mergeTileWorkspaces(stored, local) {
+// whose save has not stuck yet (a full storage), which are the ids in
+// `pending` (a Set; this tab created them and has never seen them stored),
+// unless the stored document says they were closed; and the closes it made
+// that have not stuck, whose workspaces leave the stored list. A workspace of
+// `local` that is not pending and not stored was closed elsewhere and stays
+// out. The stored names, order and trees win for every workspace both have.
+// Either document may be null.
+export function mergeTileWorkspaces(stored, local, pending = new Set()) {
   if (!stored) return local || null;
   if (!local) return stored;
   const localClosed = new Set(local.closed);
@@ -127,7 +136,7 @@ export function mergeTileWorkspaces(stored, local) {
   const workspaces = stored.workspaces.filter((w) => !localClosed.has(w.id));
   for (const w of local.workspaces) {
     if (workspaces.length >= MAX_TILE_WORKSPACES) break;
-    if (!storedIds.has(w.id) && !stored.closed.includes(w.id)) workspaces.push(w);
+    if (!storedIds.has(w.id) && pending.has(w.id) && !stored.closed.includes(w.id)) workspaces.push(w);
   }
   if (!workspaces.length) return stored;
   const closed = [...stored.closed, ...local.closed.filter((id) => !stored.closed.includes(id))];

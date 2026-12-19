@@ -1188,12 +1188,19 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     replacing the others) and adopts other tabs' changes from `storage`
     events: added, renamed, reordered workspaces and their trees, the
     active one included when its tree changed elsewhere (last writer wins
-    for two tabs on one workspace). Closed workspace ids are kept as
-    tombstones (the last 64), so a tab that loaded before a close cannot
-    bring the workspace back; a tab whose active workspace was closed
-    elsewhere shows the one last shown in any tab, else the first. When storage writes fail, a tab keeps
-    its own workspaces in memory and merges them in at its next save that
-    sticks.
+    for two tabs on one workspace). **A closed workspace stays closed:** a
+    tab's save adds to the stored document only the workspaces that tab
+    created itself and has not yet seen in a stored document (its *pending*
+    ids, at most 12); any other workspace it knows that the stored document
+    lacks was closed in another tab, however long ago, and is dropped. So a
+    tab that slept through a close (a frozen or discarded tab) cannot bring
+    the workspace back, with no unbounded list of closed ids (the document's
+    `closed` list, the last 64, only carries a tab's own closes whose save
+    has not stuck). A tab whose active workspace was closed elsewhere shows
+    the one last shown in any tab, else the first. When storage writes
+    fail, a tab keeps its own added workspaces (pending until a read finds
+    them stored) and closes in memory and merges them in at its next save
+    that sticks.
 - **Authenticated Header:** Displays the signed-in operator username with a **Sign Out** menu action (in `fido` mode), plus a **`🔑/🛡 Security`** modal with one **Security Keys** list: in `fido` mode every key both signs in and unlocks the Vault. Every key added there needs WebAuthn PRF and becomes both a login passkey and a Vault key (enrollment requires `userVerification: "required"` in `fido` mode). Adding a key requires step-up verification: with a Vault, an existing Vault key or the offline recovery key (the grant must carry the unwrapped Vault key); with no Vault yet but existing login-only passkeys, a UV assertion with one of them (`POST /api/security/webauthn/authenticate/begin` with `{"purpose":"step_up"}`, no PRF), after which the new PRF key initializes the Vault. The last key cannot be removed. A key that is still login-only (a non-PRF passkey, enrolled before the Vault existed, or re-enrolled with a CLI token after losing every key) shows an **Enable Vault** button that adds its Vault slot with one touch if it supports PRF. The modal also has **Active Sessions** (inspect device/IP/last-seen and revoke individual or other sessions) and offline 256-bit recovery key rotation. When any unlocked bot has an active schedule, an **`⏱ N schedule(s)`** pill appears beside the username and opens the **Active Schedules** modal (view/cancel across all Pods).
 - **Left Sidebar — Grouped by Pod:**
   ```text

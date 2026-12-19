@@ -475,15 +475,31 @@ hydrateUnreadState();
 // The active workspace's tree in it may be behind state.tileRoot, the live one.
 let tileWorkspaceDoc = null;
 let activeTileWorkspaceId = FIRST_TILE_WORKSPACE_ID;
+// The workspaces this tab added that it has not yet seen in a stored document
+// (their save has not stuck). Only these may be added to the stored document
+// by this tab's saves: a workspace that was stored once and is gone was closed
+// in another tab, however long ago, so a tab that slept through the close
+// cannot bring it back (mergeTileWorkspaces).
+const pendingTileWorkspaceIds = new Set();
 
 function readStoredTileWorkspaces() {
   const raw = storageGet(TILE_WORKSPACES_KEY);
   if (!raw) return null;
+  let doc = null;
   try {
-    return sanitizeTileWorkspaces(JSON.parse(raw));
+    doc = sanitizeTileWorkspaces(JSON.parse(raw));
   } catch {
     return null;
   }
+  if (doc) for (const w of doc.workspaces) pendingTileWorkspaceIds.delete(w.id);
+  return doc;
+}
+
+// The stored document with what only this tab knows, and the active
+// workspace's live tree (a workspace not stored is added only while pending).
+function mergedTileWorkspaces(stored = readStoredTileWorkspaces()) {
+  const doc = mergeTileWorkspaces(stored, tileWorkspaceDoc, pendingTileWorkspaceIds) || seedTileWorkspaces(null);
+  return putTileWorkspaceTree(doc, liveTileWorkspace(), pendingTileWorkspaceIds.has(activeTileWorkspaceId) || !stored);
 }
 
 // The active workspace as it is now, in the document's shape.
@@ -499,7 +515,7 @@ function liveTileWorkspace() {
 
 // Every workspace, the active one with its live tree.
 function currentTileWorkspaces() {
-  return putTileWorkspaceTree(tileWorkspaceDoc || seedTileWorkspaces(null), liveTileWorkspace());
+  return putTileWorkspaceTree(tileWorkspaceDoc || seedTileWorkspaces(null), liveTileWorkspace(), !tileWorkspaceDoc || pendingTileWorkspaceIds.has(activeTileWorkspaceId));
 }
 
 function persistTileLayout() {
@@ -522,7 +538,7 @@ function saveTileWorkspaces(change = null) {
     if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") scheduleAdoptStoredTileLayout();
     return false;
   }
-  const base = putTileWorkspaceTree(mergeTileWorkspaces(readStoredTileWorkspaces(), tileWorkspaceDoc) || seedTileWorkspaces(null), liveTileWorkspace());
+  const base = mergedTileWorkspaces();
   const next = change ? change(base) : base;
   if (!next) return false;
   tileWorkspaceDoc = next;
@@ -1447,7 +1463,7 @@ function switchTileWorkspace(id) {
   closePaneMenu();
   persistTileLayout();
   // The tree as saved, perhaps by another tab since this one last read it.
-  const doc = putTileWorkspaceTree(mergeTileWorkspaces(readStoredTileWorkspaces(), tileWorkspaceDoc) || seedTileWorkspaces(null), liveTileWorkspace());
+  const doc = mergedTileWorkspaces();
   if (!findTileWorkspace(doc, id)) return false;
   tileWorkspaceDoc = doc;
   activeTileWorkspaceId = id;
@@ -1485,8 +1501,10 @@ function cycleTileWorkspace(delta) {
 // A new workspace, right after the active one, shown at once.
 function addTileWorkspaceTab() {
   const id = newTileWorkspaceId();
+  pendingTileWorkspaceIds.add(id);
   saveTileWorkspaces((doc) => addTileWorkspace(doc, id, "", activeTileWorkspaceId));
   if (!findTileWorkspace(tileWorkspaceDoc, id)) {
+    pendingTileWorkspaceIds.delete(id);
     toast(`At most ${MAX_TILE_WORKSPACES} workspaces`, "error");
     return;
   }
@@ -1565,7 +1583,7 @@ function adoptStoredTileWorkspaces() {
   if (!tileLayoutMigrationSettled) return;
   const stored = readStoredTileWorkspaces();
   if (!stored) return;
-  tileWorkspaceDoc = putTileWorkspaceTree(mergeTileWorkspaces(stored, tileWorkspaceDoc), liveTileWorkspace());
+  tileWorkspaceDoc = mergedTileWorkspaces(stored);
   if (!findTileWorkspace(tileWorkspaceDoc, activeTileWorkspaceId)) {
     rescueClosedTileWorkspace();
     return;

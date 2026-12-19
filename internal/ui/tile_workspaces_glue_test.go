@@ -512,6 +512,26 @@ K.isPodLocked = () => true;
 K.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
 assert.equal(K.run("activeTileWorkspaceId"), "ws1");
 assert.deepEqual(K.apiCalls, [], "a locked Pod's views are left to the sweep");
+
+// 6. A tab that slept through a close cannot bring the workspace back, even
+// after more closes than the closed list remembers.
+fresh();
+const Z = tab("Z", { selectedBotId: "bot-a" });
+Z.run("addTileWorkspaceTab()");
+const zw = Z.run("activeTileWorkspaceId");
+const O = tab("O", { selectedBotId: "bot-b" });
+O.run("switchTileWorkspace")("ws1");
+O.run("closeTileWorkspaceTab")(zw);
+for (let i = 0; i < 70; i++) {
+  O.run("addTileWorkspaceTab()");
+  O.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
+}
+assert.ok(!doc().closed.includes(zw), "its id has left the closed list");
+grid(Z, S("sz", "horizontal", L("cz", "bot-a"), T("tz")));
+Z.run("persistTileLayout()");
+assert.ok(!doc().workspaces.some((w) => w.id === zw), "not brought back by the sleeping tab's save");
+flush();
+assert.equal(Z.run("activeTileWorkspaceId"), "ws1", "the sleeping tab moves to a workspace that is there");
 `)
 }
 

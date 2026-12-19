@@ -111,6 +111,8 @@ test("saving a tree keeps the stored name and place, and never brings back a clo
   const { doc: afterClose } = W.closeTileWorkspace(saved, "w2");
   assert.equal(W.putTileWorkspaceTree(afterClose, { id: "w2", tileRoot: tree }), afterClose);
   assert.equal(W.putTileWorkspaceTree(afterClose, { id: "bad id", tileRoot: tree }), afterClose);
+  // Not this tab's own unsaved workspace: never added, listed as closed or not.
+  assert.equal(W.putTileWorkspaceTree(saved, { id: "w9", tileRoot: tree }, false), saved);
 });
 
 test("what only this tab knows survives a stale stored document", () => {
@@ -122,14 +124,19 @@ test("what only this tab knows survives a stale stored document", () => {
   let local = W.addTileWorkspace(stored, "c", "C");
   local = W.closeTileWorkspace(local, "b").doc;
   const renamed = W.renameTileWorkspace(stored, "ws1", "Elsewhere");
-  const merged = W.mergeTileWorkspaces(renamed, local);
+  const pending = new Set(["c"]);
+  const merged = W.mergeTileWorkspaces(renamed, local, pending);
+  // Not pending (seen stored once, then gone): closed elsewhere, stays out,
+  // with no tombstone needed.
+  assert.deepEqual(ids(W.mergeTileWorkspaces(renamed, local)), ["ws1"]);
+  assert.deepEqual(ids(W.mergeTileWorkspaces({ ...renamed, closed: [] }, local, new Set())), ["ws1"]);
   assert.deepEqual(ids(merged), ["ws1", "c"]);
   assert.equal(merged.workspaces[0].name, "Elsewhere", "the stored name wins");
   assert.deepEqual(merged.closed, ["b"]);
   // Another tab closed c: it is not brought back.
   const closedElsewhere = { ...renamed, closed: ["c"] };
-  assert.deepEqual(ids(W.mergeTileWorkspaces(closedElsewhere, local)), ["ws1"]);
-  assert.deepEqual(W.mergeTileWorkspaces(closedElsewhere, local).closed, ["c", "b"]);
+  assert.deepEqual(ids(W.mergeTileWorkspaces(closedElsewhere, local, pending)), ["ws1"]);
+  assert.deepEqual(W.mergeTileWorkspaces(closedElsewhere, local, pending).closed, ["c", "b"]);
   // Never fewer than one workspace.
   const onlyB = { v: 1, workspaces: [{ id: "b", name: "B", tileRoot: null, focusedTileId: "" }], closed: [] };
   assert.equal(W.mergeTileWorkspaces(onlyB, { v: 1, workspaces: [], closed: ["b"] }), onlyB);
@@ -137,7 +144,7 @@ test("what only this tab knows survives a stale stored document", () => {
   let full = W.seedTileWorkspaces(null);
   for (let i = 2; i <= W.MAX_TILE_WORKSPACES; i++) full = W.addTileWorkspace(full, `s${i}`);
   let mine = W.addTileWorkspace(W.seedTileWorkspaces(null), "mine");
-  assert.equal(W.mergeTileWorkspaces(full, mine).workspaces.length, W.MAX_TILE_WORKSPACES);
+  assert.equal(W.mergeTileWorkspaces(full, mine, new Set(["mine"])).workspaces.length, W.MAX_TILE_WORKSPACES);
 });
 
 test("add, rename, close and move", () => {
