@@ -1,0 +1,245 @@
+// node --test web/tile-workspaces.test.mjs — tile workspaces (web/tile-workspaces.js).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as W from "./tile-workspaces.js";
+
+const leaf = (id, botId, extra = {}) => ({ type: "leaf", id, botId, ...extra });
+const split = (id, dir, ratio, a, b) => ({ type: "split", id, dir, ratio, a, b });
+const term = (id, podId) => ({ type: "leaf", id, kind: "terminal", podId });
+const prev = (id, podId) => ({ type: "leaf", id, kind: "preview", podId });
+const ids = (doc) => doc.workspaces.map((w) => w.id);
+const names = (doc) => doc.workspaces.map((w) => w.name);
+
+test("the one tree becomes workspace 1 under a fixed id", () => {
+  const root = split("s", "horizontal", 0.5, leaf("a", "bot-a"), term("t1", "pod-1"));
+  const doc = W.seedTileWorkspaces(root, "a");
+  assert.deepEqual(ids(doc), ["ws1"]);
+  assert.equal(doc.workspaces[0].name, "Workspace 1");
+  assert.equal(doc.workspaces[0].tileRoot, root);
+  assert.equal(doc.workspaces[0].focusedTileId, "a");
+  assert.deepEqual(doc.closed, []);
+  assert.equal(doc.v, 1);
+  // Focus is always a chat leaf: a tool tile's id is not kept.
+  assert.equal(W.seedTileWorkspaces(root, "t1").workspaces[0].focusedTileId, "a");
+  assert.equal(W.seedTileWorkspaces(null).workspaces[0].tileRoot, null);
+  assert.equal(W.seedTileWorkspaces(null).workspaces[0].focusedTileId, "");
+});
+
+test("a stored document is cleaned, and a bad one is refused", () => {
+  assert.equal(W.sanitizeTileWorkspaces(null), null);
+  assert.equal(W.sanitizeTileWorkspaces({ v: 2, workspaces: [{ id: "ws1" }] }), null);
+  assert.equal(W.sanitizeTileWorkspaces({ v: 1, workspaces: "x" }), null);
+  assert.equal(W.sanitizeTileWorkspaces({ v: 1, workspaces: [] }), null);
+  assert.equal(W.sanitizeTileWorkspaces({ v: 1, workspaces: [{ id: "bad id" }, null, 7] }), null);
+  const raw = {
+    v: 1,
+    workspaces: [
+      { id: "ws1", name: "  Main \n desk ", tileRoot: split("s", "horizontal", 0.5, leaf("a", "bot-a"), leaf("b", "bot-a")), focusedTileId: "b" },
+      { id: "ws1", name: "dupe" },
+      { id: "w2", name: "", tileRoot: null },
+    ],
+    closed: ["w9", "ws1", "w9", "bad id", 3],
+  };
+  const doc = W.sanitizeTileWorkspaces(raw);
+  assert.deepEqual(ids(doc), ["ws1", "w2"]);
+  assert.deepEqual(names(doc), ["Main desk", "Workspace 2"]);
+  // One chat per bot within a workspace: the second bot-a tile goes.
+  assert.equal(doc.workspaces[0].tileRoot.type, "leaf");
+  assert.equal(doc.workspaces[0].focusedTileId, "a");
+  // Closed ids: no live ones, no repeats, no junk.
+  assert.deepEqual(doc.closed, ["w9"]);
+});
+
+test("the same bot and the same Pod's Preview may be in two workspaces, but no tile id is shared", () => {
+  const raw = {
+    v: 1,
+    workspaces: [
+      { id: "ws1", name: "A", tileRoot: split("s1", "horizontal", 0.5, leaf("c1", "bot-a"), split("s2", "vertical", 0.5, prev("p1", "pod-1"), term("t1", "pod-1"))) },
+      { id: "w2", name: "B", tileRoot: split("s3", "horizontal", 0.5, leaf("c2", "bot-a"), split("s4", "vertical", 0.5, prev("p2", "pod-1"), term("t1", "pod-1"))) },
+    ],
+  };
+  const doc = W.sanitizeTileWorkspaces(raw);
+  const leavesOf = (i) => W.tileWorkspaceLeaves(doc, doc.workspaces[i].id);
+  assert.deepEqual(leavesOf(0).map((l) => l.id), ["c1", "p1", "t1"]);
+  const b = leavesOf(1);
+  assert.equal(b.length, 3);
+  assert.equal(b[0].botId, "bot-a");
+  assert.equal(b[1].kind, "preview");
+  // The second workspace's terminal gets an id (and so a tmux view) of its own.
+  assert.equal(b[2].kind, "terminal");
+  assert.notEqual(b[2].id, "t1");
+});
+
+test("there are at most MAX_TILE_WORKSPACES, and at most MAX_CLOSED ids remembered", () => {
+  const many = Array.from({ length: W.MAX_TILE_WORKSPACES + 3 }, (_, i) => ({ id: `w${i}`, name: `n${i}` }));
+  const closed = Array.from({ length: W.MAX_CLOSED_TILE_WORKSPACE_IDS + 5 }, (_, i) => `c${i}`);
+  const doc = W.sanitizeTileWorkspaces({ v: 1, workspaces: many, closed });
+  assert.equal(doc.workspaces.length, W.MAX_TILE_WORKSPACES);
+  assert.equal(doc.closed.length, W.MAX_CLOSED_TILE_WORKSPACE_IDS);
+  assert.equal(doc.closed.at(-1), `c${W.MAX_CLOSED_TILE_WORKSPACE_IDS + 4}`);
+  assert.equal(W.addTileWorkspace(doc, "new1"), null);
+  assert.equal(W.putTileWorkspaceTree(doc, { id: "new2", tileRoot: null }), doc);
+});
+
+test("names are cleaned and numbered", () => {
+  assert.equal(W.cleanTileWorkspaceName("  a \t b  "), "a b");
+  assert.equal(W.cleanTileWorkspaceName("   "), "");
+  assert.equal(W.cleanTileWorkspaceName(5), "");
+  assert.equal(W.cleanTileWorkspaceName("x".repeat(60)).length, W.MAX_TILE_WORKSPACE_NAME);
+  const doc = { v: 1, workspaces: [{ id: "a", name: "Workspace 1" }, { id: "b", name: "workspace 3" }], closed: [] };
+  assert.equal(W.nextTileWorkspaceName(doc), "Workspace 2");
+  assert.equal(W.nextTileWorkspaceName({ v: 1, workspaces: [], closed: [] }), "Workspace 1");
+});
+
+test("saving a tree keeps the stored name and place, and never brings back a closed workspace", () => {
+  let doc = W.seedTileWorkspaces(leaf("a", "bot-a"), "a");
+  doc = W.addTileWorkspace(doc, "w2", "Second");
+  doc = W.renameTileWorkspace(doc, "ws1", "Renamed elsewhere");
+  doc = W.moveTileWorkspace(doc, "w2", 0);
+  const tree = split("s", "vertical", 0.4, leaf("x", "bot-x"), leaf("y", "bot-y"));
+  const saved = W.putTileWorkspaceTree(doc, { id: "ws1", name: "Old name", tileRoot: tree, focusedTileId: "y" });
+  assert.deepEqual(ids(saved), ["w2", "ws1"]);
+  assert.equal(W.findTileWorkspace(saved, "ws1").name, "Renamed elsewhere");
+  assert.equal(W.findTileWorkspace(saved, "ws1").tileRoot, tree);
+  assert.equal(W.findTileWorkspace(saved, "ws1").focusedTileId, "y");
+  assert.equal(W.findTileWorkspace(doc, "ws1").tileRoot.id, "a", "the input document is not changed");
+  // A workspace the stored document lacks (its first save) is added at the end.
+  const added = W.putTileWorkspaceTree(saved, { id: "w3", name: "", tileRoot: null });
+  assert.deepEqual(ids(added), ["w2", "ws1", "w3"]);
+  assert.equal(W.findTileWorkspace(added, "w3").name, "Workspace 1");
+  // Closed elsewhere: the save changes nothing.
+  const { doc: afterClose } = W.closeTileWorkspace(saved, "w2");
+  assert.equal(W.putTileWorkspaceTree(afterClose, { id: "w2", tileRoot: tree }), afterClose);
+  assert.equal(W.putTileWorkspaceTree(afterClose, { id: "bad id", tileRoot: tree }), afterClose);
+});
+
+test("add, rename, close and move", () => {
+  let doc = W.seedTileWorkspaces(leaf("a", "bot-a"), "a");
+  assert.equal(W.addTileWorkspace(doc, "ws1"), null, "id taken");
+  assert.equal(W.addTileWorkspace(doc, "bad id"), null);
+  doc = W.addTileWorkspace(doc, "w2");
+  doc = W.addTileWorkspace(doc, "w3", "Third", "ws1");
+  assert.deepEqual(ids(doc), ["ws1", "w3", "w2"]);
+  assert.deepEqual(names(doc), ["Workspace 1", "Third", "Workspace 2"]);
+  assert.equal(W.findTileWorkspace(doc, "w2").tileRoot, null);
+  assert.equal(W.renameTileWorkspace(doc, "w2", "   "), null);
+  assert.equal(W.renameTileWorkspace(doc, "nope", "x"), null);
+  doc = W.renameTileWorkspace(doc, "w2", " Logs ");
+  assert.equal(W.findTileWorkspace(doc, "w2").name, "Logs");
+  assert.equal(W.moveTileWorkspace(doc, "w2", 2), null, "already there");
+  assert.equal(W.moveTileWorkspace(doc, "nope", 0), null);
+  assert.deepEqual(ids(W.moveTileWorkspace(doc, "w2", -5)), ["w2", "ws1", "w3"]);
+  assert.deepEqual(ids(W.moveTileWorkspace(doc, "ws1", 99)), ["w3", "w2", "ws1"]);
+  // Closing: the next one takes the place, else the one before; never the last one.
+  const c1 = W.closeTileWorkspace(doc, "w3");
+  assert.deepEqual(ids(c1.doc), ["ws1", "w2"]);
+  assert.equal(c1.nextId, "w2");
+  assert.deepEqual(c1.doc.closed, ["w3"]);
+  const c2 = W.closeTileWorkspace(c1.doc, "w2");
+  assert.equal(c2.nextId, "ws1");
+  assert.deepEqual(c2.doc.closed, ["w3", "w2"]);
+  assert.equal(W.closeTileWorkspace(c2.doc, "ws1"), null);
+  assert.equal(W.closeTileWorkspace(c1.doc, "nope"), null);
+  assert.equal(W.addTileWorkspace(c2.doc, "w3"), null, "a closed id is not used again");
+});
+
+test("switching steps through the tabs and wraps around", () => {
+  let doc = W.seedTileWorkspaces(null);
+  assert.equal(W.adjacentTileWorkspaceId(doc, "ws1", 1), "");
+  doc = W.addTileWorkspace(W.addTileWorkspace(doc, "b"), "c");
+  assert.equal(W.adjacentTileWorkspaceId(doc, "ws1", 1), "b");
+  assert.equal(W.adjacentTileWorkspaceId(doc, "c", 1), "ws1");
+  assert.equal(W.adjacentTileWorkspaceId(doc, "ws1", -1), "c");
+  assert.equal(W.adjacentTileWorkspaceId(doc, "b", -1), "ws1");
+  assert.equal(W.pickTileWorkspaceId(doc, "", "zz", "c", "b"), "c");
+  assert.equal(W.pickTileWorkspaceId(doc, "zz"), "ws1");
+  assert.equal(W.pickTileWorkspaceId(null, "zz"), "");
+});
+
+test("hidden workspaces show their chats' unread replies and waiting shows", () => {
+  let doc = W.seedTileWorkspaces(split("s", "horizontal", 0.5, leaf("a", "bot-a"), leaf("b", "bot-b")), "a");
+  doc = W.addTileWorkspace(doc, "w2");
+  doc = W.putTileWorkspaceTree(doc, { id: "w2", tileRoot: split("s2", "horizontal", 0.5, leaf("c", "bot-c"), split("s3", "vertical", 0.5, leaf("a2", "bot-a"), term("t", "pod-1"))) });
+  doc = W.addTileWorkspace(doc, "w3");
+  const unread = { "bot-a": 2, "bot-b": 5, "bot-c": 1 };
+  const marks = W.tileWorkspaceMarks(doc, "ws1", { unreadOf: (b) => unread[b], hasDot: (b) => b === "bot-a" });
+  assert.equal(marks.has("ws1"), false, "the active workspace has no mark");
+  assert.deepEqual(marks.get("w2"), { unread: 3, dot: true });
+  assert.deepEqual(marks.get("w3"), { unread: 0, dot: false });
+  const m2 = W.tileWorkspaceMarks(doc, "w2", { unreadOf: (b) => unread[b] });
+  assert.deepEqual(m2.get("ws1"), { unread: 7, dot: false });
+  assert.deepEqual(W.tileWorkspaceMarks(doc, "w2", { unreadOf: () => -4 }).get("ws1"), { unread: 0, dot: false });
+});
+
+test("focus moves to the tile beside, by the grid's geometry", () => {
+  // +-----+-----+
+  // |  a  |  b  |
+  // |     +--+--+
+  // |     | c| d|
+  // +-----+--+--+
+  // |      e    |
+  // +-----------+
+  const root = split("v", "vertical", 0.7, split("h", "horizontal", 0.5, leaf("a", "A"), split("r", "vertical", 0.6, leaf("b", "B"), split("cd", "horizontal", 0.5, leaf("c", "C"), term("d", "p")))), leaf("e", "E"));
+  assert.equal(W.neighborTileId(root, "a", "right"), "b", "touching both: the one sharing more of the edge");
+  assert.equal(W.neighborTileId(root, "a", "left"), "");
+  assert.equal(W.neighborTileId(root, "a", "down"), "e");
+  assert.equal(W.neighborTileId(root, "a", "up"), "");
+  assert.equal(W.neighborTileId(root, "b", "left"), "a");
+  assert.equal(W.neighborTileId(root, "c", "right"), "d");
+  assert.equal(W.neighborTileId(root, "d", "left"), "c");
+  assert.equal(W.neighborTileId(root, "c", "left"), "a");
+  assert.equal(W.neighborTileId(root, "d", "up"), "b");
+  assert.equal(W.neighborTileId(root, "d", "down"), "e");
+  assert.equal(W.neighborTileId(root, "e", "up"), "a", "a shares most of e's top edge");
+  assert.equal(W.neighborTileId(root, "e", "right"), "");
+  assert.equal(W.neighborTileId(root, "nope", "up"), "");
+  assert.equal(W.neighborTileId(root, "a", "sideways"), "");
+  assert.equal(W.neighborTileId(leaf("x", "X"), "x", "left"), "");
+});
+
+test("with as much edge shared, focus goes to the tile most in line", () => {
+  // | l |   t   | r |
+  // |   x   | y | z |
+  const top = split("tp", "horizontal", 0.25, leaf("l", "L"), split("tr", "horizontal", 2 / 3, leaf("t", "T"), leaf("r", "R")));
+  const bottom = split("bt", "horizontal", 0.5, leaf("x", "X"), split("yz", "horizontal", 0.5, leaf("y", "Y"), leaf("z", "Z")));
+  const root = split("v", "vertical", 0.5, top, bottom);
+  assert.equal(W.neighborTileId(root, "t", "down"), "y");
+  assert.equal(W.neighborTileId(root, "y", "up"), "t");
+  assert.equal(W.neighborTileId(root, "x", "up"), "l", "l and t share as much of x: l is more in line");
+});
+
+test("focus prefers the nearer tile over the one with more edge", () => {
+  // a | b (narrow, tall) | c ; from a rightwards, b is nearest.
+  const root = split("s1", "horizontal", 0.4, leaf("a", "A"), split("s2", "horizontal", 0.2, leaf("b", "B"), leaf("c", "C")));
+  assert.equal(W.neighborTileId(root, "a", "right"), "b");
+  assert.equal(W.neighborTileId(root, "c", "left"), "b");
+  const r = W.tileLeafRects(root);
+  assert.equal(r.get("a").w, 0.4);
+  assert.ok(Math.abs(r.get("b").x - 0.4) < 1e-9);
+  assert.ok(Math.abs(r.get("c").w - 0.48) < 1e-9);
+  assert.equal(r.get("c").h, 1);
+  assert.equal(W.tileLeafRects(null).size, 0);
+  const v = W.tileLeafRects(split("v", "vertical", 0.25, leaf("t", "T"), leaf("u", "U")));
+  assert.deepEqual(v.get("u"), { x: 0, y: 0.25, w: 1, h: 0.75 });
+});
+
+test("the grid's shortcuts are exactly those keys", () => {
+  const k = (key, mods = {}, code = "") => W.tileShortcutOf({ key, code, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, ...mods });
+  assert.equal(k("ArrowLeft", { altKey: true }), "focus-left");
+  assert.equal(k("ArrowRight", { altKey: true }), "focus-right");
+  assert.equal(k("ArrowUp", { altKey: true }), "focus-up");
+  assert.equal(k("ArrowDown", { altKey: true }), "focus-down");
+  assert.equal(k("w", { altKey: true }, "KeyW"), "close-tile");
+  assert.equal(k("∑", { altKey: true }, "KeyW"), "close-tile", "by key position");
+  assert.equal(k("w", { altKey: true }, "KeyZ"), "", "by key position, not letter");
+  assert.equal(k("PageUp", { altKey: true, ctrlKey: true }), "workspace-prev");
+  assert.equal(k("PageDown", { altKey: true, ctrlKey: true }), "workspace-next");
+  assert.equal(k("PageDown", { ctrlKey: true }), "", "Ctrl+PageDown is the browser's");
+  assert.equal(k("PageDown", { altKey: true }), "");
+  assert.equal(k("ArrowLeft", { altKey: true, ctrlKey: true }), "");
+  assert.equal(k("ArrowLeft", { altKey: true, shiftKey: true }), "");
+  assert.equal(k("ArrowLeft", { altKey: true, metaKey: true }), "");
+  assert.equal(k("ArrowLeft"), "");
+  assert.equal(k("x", { altKey: true }, "KeyX"), "");
+  assert.equal(W.tileShortcutOf(null), "");
+});
