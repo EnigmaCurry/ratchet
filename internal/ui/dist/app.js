@@ -1557,32 +1557,70 @@ function renameTileWorkspaceTab(id) {
 
 // Closes a workspace (asking first when it holds more than one tile); the
 // last one cannot be closed. Its terminal tiles' tmux views are deleted, as
-// closing each tile would (closeToolTile).
+// closing each tile would (closeToolTile). It goes by the freshest stored
+// copy of the workspace (another tab may have added tiles to it), read again
+// for the confirm and once more for the close itself.
 function closeTileWorkspaceTab(id) {
-  const doc = currentTileWorkspaces();
+  const doc = baseTileWorkspaces();
   const ws = findTileWorkspace(doc, id);
   if (!ws || doc.workspaces.length <= 1) return;
-  const leaves = tileWorkspaceLeaves(doc, id);
-  if (leaves.length > 1 && !confirm(`Close workspace "${ws.name}" and its ${leaves.length} tiles?`)) return;
+  const count = tileWorkspaceLeaves(doc, id).length;
+  if (count > 1 && !confirm(`Close workspace "${ws.name}" and its ${count} tiles?`)) return;
   let nextId = "";
+  let views = [];
   saveTileWorkspaces((d) => {
     const res = closeTileWorkspace(d, id);
     if (!res) return null;
     nextId = res.nextId;
+    views = closedTerminalViews(findTileWorkspace(d, id), res.doc);
     return res.doc;
   });
   if (!nextId) return;
   if (id === activeTileWorkspaceId) switchTileWorkspace(nextId);
   else renderHeader();
-  deleteClosedTerminalViews(leaves);
+  deleteClosedTerminalViews(views);
 }
 
-function deleteClosedTerminalViews(leaves) {
-  for (const leaf of leaves) {
+// The Pod a terminal tile of workspace `ws` is on: the one its live
+// controller is bound to (the shown workspace's), else, for a tile that
+// follows the focused chat, that workspace's focused chat's Pod, else its own.
+function terminalPodInWorkspace(ws, leaf) {
+  if (ws.id === activeTileWorkspaceId) {
+    const ctrl = getTerminalTileCtrl(terminalViewIdForTile(leaf.id));
+    return (ctrl && ctrl.podId) || toolTilePodId(leaf);
+  }
+  if (!leaf.follow) return leaf.podId || "";
+  const chats = collectChatTileLeaves(ws.tileRoot);
+  const chat = chats.find((l) => l.id === ws.focusedTileId) || chats[0] || null;
+  const pod = chat && chat.botId ? findPodForBot(chat.botId) : null;
+  return (pod && pod.id) || leaf.podId || "";
+}
+
+// The { podId, view } of each terminal tile of the closed workspace `ws`,
+// leaving out a view a tile of a remaining workspace of `rest` still uses
+// (the same tile id on the same Pod).
+function closedTerminalViews(ws, rest) {
+  if (!ws) return [];
+  const inUse = new Set();
+  for (const w of rest.workspaces) {
+    for (const leaf of collectTileLeaves(w.tileRoot)) {
+      if (isToolTileLeaf(leaf) && leaf.kind === "terminal") inUse.add(`${terminalPodInWorkspace(w, leaf)}\u0000${terminalViewIdForTile(leaf.id)}`);
+    }
+  }
+  const out = [];
+  for (const leaf of collectTileLeaves(ws.tileRoot)) {
     if (!isToolTileLeaf(leaf) || leaf.kind !== "terminal") continue;
-    const pod = state.pods.find((p) => p.id === leaf.podId);
-    if (!pod || isPodLocked(pod)) continue;
+    const podId = terminalPodInWorkspace(ws, leaf);
     const view = terminalViewIdForTile(leaf.id);
+    if (podId && !inUse.has(`${podId}\u0000${view}`)) out.push({ podId, view });
+  }
+  return out;
+}
+
+function deleteClosedTerminalViews(views) {
+  for (const { podId, view } of views) {
+    const pod = state.pods.find((p) => p.id === podId);
+    if (!pod || isPodLocked(pod)) continue;
     void api(`/api/pods/${encodeURIComponent(pod.id)}/terminal/views/${encodeURIComponent(view)}`, { method: "DELETE" }).catch(() => {
       /* best effort: an unused view is swept by the Pod after a week */
     });

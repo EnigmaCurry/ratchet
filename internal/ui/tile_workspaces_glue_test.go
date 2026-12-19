@@ -64,8 +64,8 @@ const writes = [];
 const failKeys = new Set();
 const microtasks = [];
 const flush = () => { while (microtasks.length) microtasks.shift()(); };
-const bots = { "bot-a": "Alpha", "bot-b": "Bravo", "bot-c": "Charlie" };
-const pods = [{ id: "pod-1", bots: Object.keys(bots).map((id) => ({ id })) }];
+const bots = { "bot-a": "Alpha", "bot-b": "Bravo", "bot-c": "Charlie", "bot-d": "Delta" };
+const pods = [{ id: "pod-1", bots: [{ id: "bot-a" }, { id: "bot-b" }, { id: "bot-c" }] }, { id: "pod-2", bots: [{ id: "bot-d" }] }];
 const tab = (name, opts = {}) => {
   const sess = new Map();
   const sb = {
@@ -87,7 +87,10 @@ const tab = (name, opts = {}) => {
     sessionStorageGet: (k) => (sess.has(k) ? sess.get(k) : null),
     sessionStorageSet: (k, v) => sess.set(k, String(v)),
     findBot: (id) => (bots[id] ? { id, display_name: bots[id] } : null),
-    findPodForBot: () => pods[0],
+    findPodForBot: (id) => pods.find((p) => p.bots.some((b) => b.id === id)) || null,
+    termCtrls: new Map(),
+    getTerminalTileCtrl: (id) => sb.termCtrls.get(id) || null,
+    toolTilePodId: (leaf) => (leaf.follow ? sb.followPodId || leaf.podId : leaf.podId),
     findParentBot: () => null,
     isTaskBot: () => false,
     isPodLocked: () => false,
@@ -548,6 +551,52 @@ K.isPodLocked = () => true;
 K.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
 assert.equal(K.run("activeTileWorkspaceId"), "ws1");
 assert.deepEqual(K.apiCalls, [], "a locked Pod's views are left to the sweep");
+
+// 5b. A closed workspace's terminal views are deleted on the Pod each tile is
+// on: a following tile's is its workspace's focused chat's Pod (hidden) or
+// its live controller's (shown), not the Pod stored in the leaf; a view a
+// remaining workspace still uses stays.
+fresh();
+const V = tab("V", { selectedBotId: "bot-a" });
+V.run("addTileWorkspaceTab()");
+const hiddenWs = V.run("activeTileWorkspaceId");
+grid(V, S("sv", "horizontal", L("cd", "bot-d"), { ...T("tf"), follow: true }));
+V.run("persistTileLayout()");
+V.run("switchTileWorkspace")("ws1");
+V.confirmAnswer = true;
+V.run("closeTileWorkspaceTab")(hiddenWs);
+assert.deepEqual(V.apiCalls, ["DELETE /api/pods/pod-2/terminal/views/tf"], "hidden: its focused chat's Pod");
+V.apiCalls.length = 0;
+V.run("addTileWorkspaceTab()");
+grid(V, S("sv2", "horizontal", L("ca", "bot-a"), { ...T("tg"), follow: true }));
+V.termCtrls.set("tg", { podId: "pod-2" });
+V.run("closeTileWorkspaceTab(activeTileWorkspaceId)");
+assert.deepEqual(V.apiCalls, ["DELETE /api/pods/pod-2/terminal/views/tg"], "shown: the Pod its live terminal is on");
+V.apiCalls.length = 0;
+V.run("addTileWorkspaceTab()");
+const sharedWs = V.run("activeTileWorkspaceId");
+grid(V, S("sv3", "horizontal", L("cb", "bot-b"), S("sv4", "vertical", T("tq"), T("tr"))));
+V.run("persistTileLayout()");
+V.run("switchTileWorkspace")("ws1");
+grid(V, S("sv5", "horizontal", L("c0", "bot-a"), T("tq")));
+V.run("closeTileWorkspaceTab")(sharedWs);
+assert.deepEqual(V.apiCalls, ["DELETE /api/pods/pod-1/terminal/views/tr"], "a view still used in another workspace stays");
+
+// 5c. The close goes by the freshest stored copy: a terminal another tab
+// added to the workspace, unheard here, is counted and its view deleted.
+fresh();
+const P2 = tab("P2", { selectedBotId: "bot-a" });
+P2.run("addTileWorkspaceTab()");
+const fw = P2.run("activeTileWorkspaceId");
+P2.run("switchTileWorkspace")("ws1");
+const Q2 = tab("Q2", { selectedBotId: "bot-b" });
+Q2.run("switchTileWorkspace")(fw);
+grid(Q2, S("sq", "horizontal", L("cq", "bot-b"), T("tb")));
+Q2.run("persistTileLayout()");
+P2.confirmAnswer = true;
+P2.run("closeTileWorkspaceTab")(fw);
+assert.ok(P2.calls.includes("confirm"), "asked: it holds two tiles now");
+assert.deepEqual(P2.apiCalls, ["DELETE /api/pods/pod-1/terminal/views/tb"]);
 
 // 6. A tab that slept through a close cannot bring the workspace back, even
 // after more closes than the closed list remembers.

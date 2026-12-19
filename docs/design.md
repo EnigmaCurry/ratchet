@@ -1149,7 +1149,15 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     Switching back mounts them again: a terminal tile keeps its tile id, so
     it asks for status and re-attaches to the same tmux view (`v-<tile id>`)
     and window; a Preview tile reloads its port and path. Closing a workspace
-    deletes its terminal tiles' tmux views, as closing those tiles would.
+    deletes its terminal tiles' tmux views, as closing those tiles would,
+    each on the Pod the tile is on: a pinned tile's own; a following tile's
+    is the Pod its live terminal is bound to in the shown workspace, else
+    its workspace's focused chat's Pod. A view that a tile of a remaining
+    workspace still uses (the same tile id on the same Pod) is kept, and a
+    locked Pod's views are left to the sweep. The close goes by the
+    freshest stored copy of the workspace (read again for the confirm, which
+    counts its tiles, and for the close), so tiles another tab added to it
+    are counted and their views deleted too.
   - **What a hidden workspace shows:** a chat there is not on screen, so it is
     not in presence (`visible_bot_ids`) and its replies count as unread; the
     count shows on the workspace's tab (summed over its chats) and clears
