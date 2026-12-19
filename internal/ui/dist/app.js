@@ -806,8 +806,11 @@ function currentTileLayoutMode(root = state.tileRoot) {
 // while a text field has the focus: the height seen before it opened is kept
 // meanwhile, at the same width, in the same workspace and while that field
 // is in the page, so typing never tucks the tools away (and unmounts them)
-// under the user's fingers. A page in a Webview or Preview tile with the
-// focus counts as a field (what it types into is inside its frame). A taller
+// under the user's fingers. Only where an on-screen keyboard is likely (the
+// primary pointer is coarse: a phone or tablet): on a desktop a shrunk window
+// is a shrunk window, and is laid out at once. A page in a Webview or Preview
+// tile with the focus counts as a field (what it types into is inside its
+// frame). A taller
 // window counts at once; the focus leaving the field asks the mode again
 // (focusout, below), and so does the field leaving the page (watched while
 // its height is held: no focusout comes then).
@@ -816,13 +819,25 @@ function tileLayoutViewportHeight(vw) {
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
   const el = document.activeElement;
   const ws = typeof activeTileWorkspaceId === "undefined" ? "" : activeTileWorkspaceId;
-  if (isTileLayoutTypingEl(el) && tileLayoutHeight.vw === vw && tileLayoutHeight.ws === ws && tileLayoutHeight.vh > vh) {
+  if (tileLayoutMayHaveScreenKeyboard() && isTileLayoutTypingEl(el) && tileLayoutHeight.vw === vw && tileLayoutHeight.ws === ws && tileLayoutHeight.vh > vh) {
     watchTileLayoutHeldField(el);
     return tileLayoutHeight.vh;
   }
   watchTileLayoutHeldField(null);
   tileLayoutHeight = { vw, vh, ws };
   return vh;
+}
+
+// Whether an on-screen keyboard may open over a focused field: the primary
+// pointer is coarse (touch). The visual viewport cannot tell instead: with
+// interactive-widget=resizes-content the keyboard shrinks the layout
+// viewport itself, as a smaller window does.
+function tileLayoutMayHaveScreenKeyboard() {
+  try {
+    return typeof window.matchMedia === "function" && Boolean(window.matchMedia("(pointer: coarse)").matches);
+  } catch {
+    return false;
+  }
 }
 
 // Whether the focused element `el` takes typing from an on-screen keyboard:

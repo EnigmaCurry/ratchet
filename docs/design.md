@@ -1107,11 +1107,13 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   open or closed state, never its width while it animates; the
   grid fills the window less 288 px, 230 px at 860 px and under, when it is
   open; the grid's height is the window's less the 52 px header) and the
-  tree. While a text field has the focus the height seen before is kept at
-  the same width, in the same workspace and while that field is in the page:
-  an on-screen keyboard shrinks the window
-  (`interactive-widget=resizes-content`), and typing must never tuck the
-  tools away under the user's fingers. The page in a Webview or Preview
+  tree. On a touch device (the primary pointer coarse), while a text field
+  has the focus the height seen before is kept at the same width, in the
+  same workspace and while that field is in the page: an on-screen keyboard
+  shrinks the window (`interactive-widget=resizes-content`, so the visual
+  viewport cannot tell it from a smaller window), and typing must never tuck
+  the tools away under the user's fingers. With a fine pointer (a desktop)
+  nothing is held: a shrunk window is laid out at once. The page in a Webview or Preview
   tile having the focus counts as a field (the field it types into is inside
   its frame). A taller window counts at once, and the focus leaving the
   field (settled for 120 ms, so a move to another field does not flap) or

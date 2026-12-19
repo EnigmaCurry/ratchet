@@ -32,7 +32,10 @@ func TestTileHeightFloorVM(t *testing.T) {
 	script := `
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const win = { innerWidth: 1440, innerHeight: 900 };
+// A touch device (coarse pointer) unless a test says otherwise.
+let coarse = true;
+const mediaAsked = [];
+const win = { innerWidth: 1440, innerHeight: 900, matchMedia: (q) => { mediaAsked.push(q); return { matches: q === "(pointer: coarse)" && coarse }; } };
 const doc = { activeElement: null, body: {}, documentElement: { clientWidth: 0, clientHeight: 0 } };
 const observers = [];
 class FakeMO {
@@ -201,6 +204,31 @@ win.innerHeight = 768;
 assert.equal(sync(), "wide");
 assert.equal(ratioSyncs.length, 1, "the ratios are drawn again");
 assert.ok(Math.abs(ratioSyncs[0].ratio - (1 - 180 / 710)) < 1e-9, "at the new height: " + ratioSyncs[0].ratio);
+// On a desktop (fine pointer) there is no on-screen keyboard: nothing is held,
+// for a text field or a tool tile's page alike, and a shrunk window is laid
+// out at once.
+coarse = false;
+doc.activeElement = null;
+win.innerWidth = 1440; win.innerHeight = 900;
+run(` + "`" + `state.tileRoot = { type: "split", id: "root", dir: "horizontal", ratio: 0.5, a: chat, b: stack4 };` + "`" + `);
+assert.equal(sync(), "wide");
+doc.activeElement = { tagName: "TEXTAREA" };
+win.innerHeight = 500;
+assert.equal(sync(), "tucked", "desktop: a focused field holds nothing");
+assert.ok(mediaAsked.includes("(pointer: coarse)"), "the pointer is asked");
+win.innerHeight = 900;
+assert.equal(sync(), "wide");
+doc.activeElement = { tagName: "IFRAME", closest: inTool };
+win.innerHeight = 500;
+assert.equal(sync(), "tucked", "desktop: a focused tool page holds nothing");
+assert.equal(liveObservers().length, 0, "and nothing is watched");
+// Without matchMedia (an old browser): no hold.
+coarse = true;
+delete win.matchMedia;
+win.innerHeight = 900; doc.activeElement = { tagName: "TEXTAREA" };
+assert.equal(sync(), "wide");
+win.innerHeight = 500;
+assert.equal(sync(), "tucked", "no matchMedia: no hold");
 console.log("ok");
 `
 	cmd := exec.Command(nodeBin, "-e", script)
