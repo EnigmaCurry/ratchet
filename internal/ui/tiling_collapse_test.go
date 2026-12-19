@@ -14,9 +14,8 @@ import (
 // the chats out as they would be without the tool tiles and shows one tool in
 // their place from the header's switcher; "wide" shows every tile. Every tile
 // side by side, dragging (or double-clicking) a split stops before it would
-// tuck the tools away; with the tools tucked, it stops before it would keep
-// them tucked on a 1920 px window, and the mode is asked again when the drag
-// ends.
+// tuck the tools away; with the tools tucked, the chat splits move as in a
+// chat-only grid, and the mode is asked again when the drag ends.
 func TestTilingCollapseBesideToolTilesVM(t *testing.T) {
 	_, slice := appJSForVM(t)
 	nodeBin := findNodeBinary()
@@ -169,22 +168,26 @@ assert.ok(Math.abs(drag(656) - (656 - 3) / 1306) < 1e-9, "also where the tools w
 assert.equal(sb.state.tileMode, "tucked", "not under the pointer");
 fire("window", "pointerup", {});
 assert.equal(sb.state.tileMode, "wide", "the tools come back once the drag ends");
-// The tools tucked away here but not on a 1920 px window: a chat split stops
-// before it would keep them tucked there, so a chat dragged narrow never
-// keeps the tools out of sight on a wide screen.
-sb.state.tileRoot = split("o", "horizontal", 0.75, split("s", "horizontal", 0.5, chat("c"), chat("d")), tool("f", "files"));
-assert.equal(at(1280, true), "tucked", "chats of 366 px beside Files, 493 without; 606 at 1920");
-fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
-const t1 = drag(460);
-assert.ok(Math.abs(t1 - 457 / 1306) < 1e-9, "a chat of 424 px at 1920: taken");
-assert.equal(drag(199), t1, "0.15 would leave 182 px beside Files at 1920: refused");
-assert.equal(drag(400), t1, "376 px at 1920: refused");
-const t2 = drag(420);
-assert.ok(Math.abs(t2 - 417 / 1306) < 1e-9, "387 px at 1920: taken");
-assert.equal(drag(1000), t2, "the other chat would have 287 px at 1920: refused");
-fire("window", "pointerup", {});
-assert.equal(sb.state.tileMode, "tucked");
-assert.equal(run("tileLayoutMode(state.tileRoot, 1920, true)"), "wide", "the tools come back on a 1920 px window");
+// The tools tucked away on a laptop (3 chats + Files, left sidebar open, at
+// 1366 and 1440): the chat dividers move as freely as in a chat-only grid,
+// across the whole ratio clamp, even where the tools stay tucked on a wider
+// window too; the user can drag back, and the switcher shows the tools.
+for (const vw of [1366, 1440]) {
+  for (const id of ["c3", "c4"]) {
+    sb.state.tileRoot = split("o", "horizontal", 0.8, split("c3", "horizontal", 1 / 3, chat("a"), split("c4", "horizontal", 0.5, chat("b"), chat("e"))), tool("f", "files"));
+    assert.equal(at(vw, true), "tucked", vw + ": three chats and Files do not fit");
+    handle.dataset.resizerSplitId = id;
+    fire("main", "pointerdown", { target: handle, pointerId: 1, preventDefault() {} });
+    for (const x of [100, 199, 250, 341, 394, 500, 700, 900, 1115, 1200]) {
+      const want = Math.min(0.85, Math.max(0.15, (x - 3) / 1306));
+      assert.ok(Math.abs(drag(x) - want) < 1e-9, vw + " " + id + " x=" + x + ": as in a chat-only grid");
+    }
+    assert.equal(sb.state.tileMode, "tucked", "not under the pointer");
+    fire("window", "pointerup", {});
+  }
+}
+handle.dataset.resizerSplitId = "s";
+assert.equal(run("tileLayoutMode(state.tileRoot, 2560, true)"), "tucked", "a chat dragged to 0.85 of the chats keeps the tools tucked even at 2560: accepted");
 // Double-click to 50/50 is refused when it would tuck the tools away.
 sb.state.tileRoot = split("s", "horizontal", 0.8, split("cs", "horizontal", 0.5, chat("c"), chat("d")), tool("f", "files"));
 at(1600, true);

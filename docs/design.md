@@ -1057,12 +1057,12 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     button says "💬 Chats" with a badge naming the tools behind it (the first
     tool's icon and how many), so the user can tell they are there; a bot's
     `show_file` / `show_preview` dot works as with any tile out of sight.
-    Splits between the chats stay draggable, but stop before they would keep
-    the tools tucked on a 1920 px window (or this one, if wider), so a chat
-    dragged narrow here never keeps the tools out of sight on a wide screen; a
-    layout already tucked there (from a wider screen, or a tool added beside a
-    chat with no room for both) drags freely, so widening that chat brings the
-    tools back. The mode is asked again when a drag ends. A tool tile added here (＋ Tile, `>_`) is shown at once.
+    Splits between the chats drag as in a chat-only grid at this width (only
+    the ratio clamp bounds them), so on a 1366 or 1440 px laptop they move as
+    freely as without tools. The mode is asked again when a drag ends, so the
+    tools can come back then, never under the pointer. A chat dragged very
+    narrow can keep the tools tucked on a wide screen too; dragging it back
+    brings them back, and the switcher shows them meanwhile. A tool tile added here (＋ Tile, `>_`) is shown at once.
   - **Wide:** every tile side by side. Dragging a split (or double-clicking it
     to 50/50) stops before it would tuck the tools away.
   - **Another screen:** the tree is ratio-based, so a stored layout scales with

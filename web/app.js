@@ -608,21 +608,18 @@ function currentTileLayoutMode(root = state.tileRoot) {
 }
 
 // Whether a split may move to give the tree `next` (a drag or a double-click
-// on a resizer). Every tile side by side, it may not tuck the tools away here.
-// With the tools tucked away it may not keep them tucked on a window of
-// TUCKED_DRAG_REFERENCE_PX (or this one, if wider): a chat dragged narrow
-// while they are tucked would otherwise keep them out of sight on every screen
-// the user has. A tree already tucked there (made on a wider screen, or a tool
-// added beside a chat with no room for both) moves freely, so dragging that
-// chat wider can bring the tools back. A single tile shown moves nothing.
-const TUCKED_DRAG_REFERENCE_PX = 1920;
+// on a resizer). Every tile side by side, it may not change the mode: neither
+// push a chat under its minimum beside the tools nor a tool tile under its own
+// (either would tuck the tools away). With the tools tucked away the chats
+// are laid out as a chat-only grid, and their splits move as in one (only the
+// ratio clamp bounds them); the mode is asked again when the drag ends, so the
+// tools can come back then, never under the pointer. A chat dragged very
+// narrow can keep the tools tucked on a wider screen too: dragging it back
+// brings them back, and the switcher shows them meanwhile. A single tile
+// shown moves nothing.
 function tileSplitMoveAllowed(next) {
   if (state.tileMode === "wide") return currentTileLayoutMode(next) === "wide";
-  if (state.tileMode !== "tucked") return true;
-  const vw = Math.max(window.innerWidth || document.documentElement.clientWidth || 0, TUCKED_DRAG_REFERENCE_PX);
-  const open = !sidebarCollapsed();
-  if (tileLayoutMode(state.tileRoot, vw, open) !== "wide") return true;
-  return tileLayoutMode(next, vw, open) === "wide";
+  return true;
 }
 
 // The header's tile switcher shows (not every tile side by side).
@@ -26585,9 +26582,9 @@ function setupChatTileResizers() {
     }
     const ratio = clampTileRatio(raw);
     const next = setTileSplitRatio(state.tileRoot, splitId, ratio);
-    // Every tile side by side, a drag stops where a tool tile would leave a
-    // chat under its minimum width (which would tuck the tools away); with the
-    // tools tucked away, where they would stay tucked on a wide screen
+    // Every tile side by side, a drag stops where it would change the mode (a
+    // chat or a tool tile under its minimum width tucks the tools away); with
+    // the tools tucked away, the chat splits move as in a chat-only grid
     // (tileSplitMoveAllowed). The mode is asked again when the drag ends.
     if (!tileSplitMoveAllowed(next)) return;
     state.tileRoot = next;
