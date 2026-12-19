@@ -263,6 +263,37 @@ func TestPodServicesAPI(t *testing.T) {
 		t.Fatalf("owner status lost the live details: %s", rr.Body.String())
 	}
 
+	// Being an admin is no ownership: an admin who is an editor of an owned Pod
+	// reads the live part as any member (the rule of the server's other
+	// owner-only reads, packages.go and requirePodAccess). Only a legacy Pod
+	// with no owner gives an admin the owner's view.
+	admin, err := st.EnsureUser(ctx, "u-admin", "u-admin", model.UserRoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetPodMember(ctx, pod.ID, admin.ID, model.PodRoleEditor); err != nil {
+		t.Fatal(err)
+	}
+	rr = do("GET", admin.ID, base, nil)
+	if body := rr.Body.String(); rr.Code != http.StatusOK || strings.Contains(body, `"port"`) || strings.Contains(body, "config_path") {
+		t.Fatalf("GET as an admin editor of an owned Pod: %d %s", rr.Code, body)
+	}
+	checkMemberBody(t, "GET as an admin editor", rr.Body.Bytes())
+	legacy, err := st.CreatePod(ctx, model.Pod{Slug: "legacy", DisplayName: "Legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.OwnerUserID != "" {
+		t.Fatalf("legacy Pod has an owner: %q", legacy.OwnerUserID)
+	}
+	rr = do("GET", admin.ID, "/api/pods/"+legacy.ID+"/services", nil)
+	if body := rr.Body.String(); rr.Code != http.StatusOK || !strings.Contains(body, "config_path") || !strings.Contains(body, `"port"`) {
+		t.Fatalf("GET as an admin on an ownerless Pod: %d %s", rr.Code, body)
+	}
+	if rr := do("GET", editor.ID, "/api/pods/"+legacy.ID+"/services", nil); rr.Code != http.StatusNotFound {
+		t.Fatalf("GET as a non-admin on an ownerless Pod: %d", rr.Code)
+	}
+
 	// The GET's error path answers a member who is not the owner with the
 	// generic text and the live part only, never the error itself.
 	for _, u := range []model.User{editor, viewer} {
