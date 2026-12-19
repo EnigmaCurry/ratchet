@@ -533,6 +533,11 @@ func TestHybridPodPreviewCdpViewportAndShowPreview(t *testing.T) {
 	s9End := strings.Index(appJS, "function observeTerminalResize(ctrl)")
 	tsStart := strings.Index(appJS, "function toolIcon(name)")
 	tsEnd := strings.Index(appJS, "// Pair assistant tool_calls")
+	srStart := strings.Index(appJS, "// ---- Where a bot's show_file / show_preview lands")
+	srEnd := strings.Index(appJS, "// ---------------------------------------------------------------------------\n// Workspace drag-out")
+	if srStart < 0 || srEnd <= srStart {
+		t.Fatalf("failed to slice the show routing (%d..%d)", srStart, srEnd)
+	}
 	if s1Start < 0 || s1End <= s1Start || s9Start < 0 || s9End <= s9Start || tsStart < 0 || tsEnd <= tsStart {
 		t.Fatalf("failed to slice app.js sections (1c=%d..%d, 9c=%d..%d, toolSummary=%d..%d)", s1Start, s1End, s9Start, s9End, tsStart, tsEnd)
 	}
@@ -764,13 +769,21 @@ vm.createContext(sandbox);
 vm.runInContext(process.env.SECTION_1C, sandbox);
 vm.runInContext(process.env.SECTION_9C, sandbox);
 vm.runInContext(process.env.SECTION_TS, sandbox);
+vm.runInContext(process.env.SECTION_SR, sandbox);
 // show_preview goes to the Pod's Preview tile: the first opens one, whose
 // controller here is the one under test.
 vm.runInContext([
-  "var previewTileOpens = [];",
-  "function podPreviewOwnerView(podId) { return previewTileOpens.length ? 'tile-pv' : POD_PREVIEW_SIDEBAR_VIEW; }",
-  "function openPreviewTileForPod(podId) { previewTileOpens.push(podId); podPreviewCtrls.set('tile-pv', sidebarPodPreview()); return 'tile-pv'; }",
+  "var previewTileOpens = [], previewTilePods = [], dots = [], podPreviewClaims = new Map();",
+  "function podPreviewOwnerView(podId) { return previewTilePods.includes(podId) ? 'tile-pv' : POD_PREVIEW_SIDEBAR_VIEW; }",
+  "function placeToolTileBeside(anchorId, kind, podId, opts) { previewTileOpens.push([anchorId, kind, podId, opts.show, opts.focus].join(':')); previewTilePods.push(podId); podPreviewCtrls.set('tile-pv', sidebarPodPreview()); return 'tile-pv'; }",
+  "function openPreviewTileForPod(podId) { return placeToolTileBeside('', 'preview', podId, {}); }",
   "function revealToolTile() {}",
+  "function findTileLeafById(root, id) { return id === 'tile-pv' && previewTilePods.length ? { id } : null; }",
+  "function findTileLeafByBotId(root, botId) { return botId === 'bot-1' ? { id: 'chat-1' } : null; }",
+  "function isBotVisibleInTiles(id) { return id === 'bot-1'; }",
+  "function getVisibleTileLeaves() { return [{ id: 'chat-1' }, { id: 'tile-pv' }]; }",
+  "function setBotToolDot(botId, dot) { dots.push([botId, dot.kind, dot.podId, dot.tileId].join(':')); }",
+  "function filesTilesOfPod() { return []; }",
 ].join("\n"), sandbox);
 
 (async () => {
@@ -907,7 +920,9 @@ vm.runInContext([
 
   // Unrelated pod-2 event ignored:
   vm.runInContext('handleShowPreviewEvent({ type: "show_preview", pod_id: "pod-2", bot_id: "bot-2", payload: { pod_id: "pod-2", port: 9999, path: "/hijack", mode: "cdp" } })', sandbox);
-  assert.equal(vm.runInContext("previewTileOpens.length", sandbox), 0, "a pod-2 show_preview must not open a tile");
+  assert.equal(vm.runInContext("previewTileOpens.length", sandbox), 0, "a pod-2 show_preview by a bot not on screen must not open a tile");
+  assert.deepEqual([...vm.runInContext("dots", sandbox)], ["bot-2:preview:pod-2:"], "it leaves a dot on bot-2");
+  assert.equal(store.get("ratchet.podPreview.pod-2"), JSON.stringify({ port: 9999, path: "/hijack" }), "pod-2 remembers the port");
   assert.equal(vm.runInContext("sidebarPodPreview().port", sandbox), 3000);
 
   // Active pod-1 show_preview event opens a Preview tile, applies tablet preset, and NEVER sends duplicate {type:"navigate"} over open WS:
@@ -915,7 +930,7 @@ vm.runInContext([
   vm.runInContext('sidebarPodPreview().bookmarks = [];', sandbox);
   vm.runInContext('handleShowPreviewEvent({ type: "show_preview", pod_id: "pod-1", bot_id: "bot-1", payload: { pod_id: "pod-1", bot_id: "bot-1", port: 5173, path: "/dashboard", mode: "cdp", viewport_mode: "fixed", width: 768, height: 1024, preset: "tablet", zoom: "fit", bookmark_name: "Tablet Dash", screenshot_path: "/workspace/screenshots/5173-768x1024.png" } })', sandbox);
   await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual([...vm.runInContext("previewTileOpens", sandbox)], ["pod-1"], "show_preview opens the Pod's Preview tile once");
+  assert.deepEqual([...vm.runInContext("previewTileOpens", sandbox)], ["chat-1:preview:pod-1:false:false"], "show_preview adds a Preview tile beside bot-1's chat, without focus or a narrow switch");
   assert.equal(ws.sent.filter((m) => m.type === "navigate").length, 0, "attachExisting show_preview must never send duplicate navigate");
   assert.equal(vm.runInContext("sidebarPodPreview().preset", sandbox), "tablet");
   assert.equal(vm.runInContext("sidebarPodPreview().width", sandbox), 768);
@@ -975,6 +990,7 @@ vm.runInContext([
 		"SECTION_1C="+appJS[s1Start:s1End],
 		"SECTION_9C="+appJS[s9Start:s9End],
 		"SECTION_TS="+appJS[tsStart:tsEnd],
+		"SECTION_SR="+appJS[srStart:srEnd],
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Hybrid Pod Preview VM test failed: %v\n%s", err, string(out))

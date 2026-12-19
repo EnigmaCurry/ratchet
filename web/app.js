@@ -259,6 +259,7 @@ const state = {
   filesTreeCollapsed: false, // true when docked tree rail is manually collapsed (persisted in ratchet.filesTreeCollapsed)
   filesTreeWidth: null, // custom pixel width of .ws-tree-col in docked mode (persisted in ratchet.filesTreeWidth)
   narrowTileId: "", // the tool tile a narrow window or phone shows ("" = the focused chat)
+  botToolDots: new Map(), // botId -> { kind, podId, target, tileId }: a file or preview a bot showed that is not on screen
   podPreviewEnabled: false, // from /api/config & /api/me: native <iframe> + standalone tab (RATCHET_PREVIEW_DOMAIN)
   podPreviewCdpEnabled: false, // from /api/config & /api/me: shared live headless Chrome CDP mode
   workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
@@ -3460,6 +3461,7 @@ function renderBotRow(bot) {
       <span class="bot-name">${esc(bot.display_name || bot.name)}</span>
       ${unreadBadge}
       ${alertBadge}
+      ${locked ? "" : botToolDotHTML(bot, "row-tool-dot")}
       <span class="bot-row-spacer"></span>
       ${activity ? `<span class="bot-activity">${esc(activity)}</span>` : ""}
       ${ttsBtn}
@@ -3490,6 +3492,7 @@ function renderTaskRow(task) {
       <span class="task-title">${esc(taskTitle(task))}</span>
       ${closed ? taskStatusPillHTML(task) : thinking ? `<span class="task-thinking" aria-hidden="true">…</span>` : ""}
       ${unreadBadge}
+      ${locked ? "" : botToolDotHTML(task, "row-tool-dot")}
       <span class="bot-row-spacer"></span>
       <button type="button" class="icon-btn task-row-ellipsis" data-action="task-menu" data-task-id="${escAttr(task.id)}" title="Task menu" aria-label="Task menu" aria-haspopup="menu" aria-expanded="false">⋯</button>
     </div>`;
@@ -7774,6 +7777,7 @@ function renderTileHeadHTML(leaf, bot, pod) {
       ${chatStatusDotHTML(bot, s, "tile-status-dot")}
       ${titleInner}
       ${stateChip}
+      ${botToolDotHTML(bot, "tile-tool-dot")}
     </div>
     <div class="chat-tile-actions">
       ${active ? chatStopButtonHTML(bot, "chat-tile-stop") : ""}
@@ -7819,7 +7823,7 @@ function renderNarrowTileHeaderHTML(bot, pod) {
       <span class="header-bot-name">${esc(taskTitle(bot))}</span>
       ${bot.task_status === "closed" ? taskStatusPillHTML(bot) : ""}
     </div>
-    ${renderStatePill(s, bot)}`
+    ${renderStatePill(s, bot)}${botToolDotHTML(bot, "header-tool-dot")}`
     : `
     <div class="header-bot-title" title="${escAttr(chatTitleTooltip(bot))}">
       ${chatStatusDotHTML(bot, s, "header-status-dot")}
@@ -7827,7 +7831,7 @@ function renderNarrowTileHeaderHTML(bot, pod) {
       <span class="header-title-sep" aria-hidden="true">/</span>
       <span class="header-bot-name">${esc(botLabel(bot))}</span>
     </div>
-    ${renderStatePill(s, bot)}`;
+    ${renderStatePill(s, bot)}${botToolDotHTML(bot, "header-tool-dot")}`;
   return {
     title,
     actions: [
@@ -8661,7 +8665,9 @@ function openTerminalTileForPod(podId) {
 // Adds a tool tile of `kind` for podId beside the tile `anchorId` (default: the
 // focused tile): to its right, or below it when the tile is taller than wide.
 // Focuses the new tile and returns its id ("" when nothing changed).
-function placeToolTileBeside(anchorId, kind, podId) {
+// `opts.show === false` leaves a narrow window on what it shows, and
+// `opts.focus === false` leaves the keyboard focus where it is (a bot's show).
+function placeToolTileBeside(anchorId, kind, podId, opts = {}) {
   const root = state.tileRoot;
   const leaves = collectTileLeaves(root);
   const anchor =
@@ -8672,10 +8678,10 @@ function placeToolTileBeside(anchorId, kind, podId) {
   const res = applyToolTileDrop(root, state.focusedTileId, anchor ? anchor.id : "", zone, { kind, podId });
   if (!res.changed) return "";
   state.tileRoot = res.root;
-  state.focusedToolTileId = res.toolTileId;
+  if (opts.focus !== false) state.focusedToolTileId = res.toolTileId;
   persistTileLayout();
   // A narrow window shows the new tile (Back returns to the chat).
-  if (computeChatTilingCollapsed()) showNarrowTile(res.toolTileId, { skipRender: true });
+  if (opts.show !== false && computeChatTilingCollapsed()) showNarrowTile(res.toolTileId, { skipRender: true });
   renderMain({ scroll: "keep" });
   return res.toolTileId;
 }
@@ -25510,34 +25516,151 @@ function handleWorkspaceChangedEvent(ev) {
 function handleShowFileEvent(ev) {
   const p = ev.payload || {};
   const podId = ev.pod_id || p.pod_id;
-  const botId = ev.bot_id || p.bot_id;
+  const botId = ev.bot_id || p.bot_id || "";
   const path = p.path || "";
   if (!podId || !path) return;
+  const pod = state.pods.find((x) => x.id === podId);
+  if (!pod || isPodLocked(pod)) return;
   const startLine = p.start_line || p.line || 0;
-  const endLine = p.end_line || startLine || 0;
-  const anchor = normalizeAnchorInput(p.anchor || "");
-  const selPod = selectedPod();
-  const isSelected = botId === state.selectedBotId || (!botId && selPod && selPod.id === podId);
-  if (isSelected) {
-    openWorkspaceTarget(podId, path, {
-      startLine,
-      endLine,
-      anchor,
-      isDir: Boolean(p.is_dir),
-      reveal: true,
-    });
-  } else {
-    // Store for this Pod without hijacking the currently-viewed Pod.
-    const ws = getWsState(podId);
-    ws.showTreeInCompactViewer = false;
-    ws.pendingTarget = {
-      path,
-      startLine,
-      endLine,
-      anchor,
-      isDir: Boolean(p.is_dir),
-    };
+  routeBotShow("files", podId, botId, {
+    path,
+    startLine,
+    endLine: p.end_line || startLine || 0,
+    anchor: normalizeAnchorInput(p.anchor || ""),
+    isDir: Boolean(p.is_dir),
+  });
+}
+
+// ---- Where a bot's show_file / show_preview lands ---------------------------
+// 1. The Pod has a tile of that kind: the file or page goes there (Files: the
+//    Pod's tile by filesTilesOfPod's order; Preview: the Pod's preview owner).
+// 2. Else, when the bot's chat tile is on screen, a new tile pinned to the Pod
+//    is added beside it.
+// 3. Else nothing moves: a dot on the bot's chat title bar, the narrow header
+//    and its sidebar row opens the tile (and loads it) when clicked.
+// A bot never takes the keyboard focus, and a narrow window stays on what it
+// shows: a tile added or loaded out of sight gets the dot too.
+
+// The Pod's tile a bot's show of `kind` goes to ("" when it has none).
+function botShowTileId(kind, podId) {
+  if (kind === "files") {
+    const leaf = filesTilesOfPod(podId)[0];
+    return leaf ? leaf.id : "";
   }
+  if (kind === "preview") {
+    const owner = podPreviewOwnerView(podId);
+    return owner !== POD_PREVIEW_SIDEBAR_VIEW && findTileLeafById(state.tileRoot, owner) ? owner : "";
+  }
+  return "";
+}
+
+function isToolTileOnScreen(tileId) {
+  return getVisibleTileLeaves().some((l) => l.id === tileId);
+}
+
+// Loads a show into a tile of its kind.
+function applyBotShow(kind, podId, tileId, target) {
+  if (kind === "files") {
+    openWorkspaceTarget(podId, target.path, {
+      startLine: target.startLine,
+      endLine: target.endLine,
+      anchor: target.anchor,
+      isDir: target.isDir,
+      view: getFilesView(tileId, podId),
+    });
+  } else if (kind === "preview") {
+    const pv = podPreviewCtrls.get(tileId);
+    if (pv) applyShowPreviewPayload(pv, podId, target);
+  }
+}
+
+// Adds a tile of `kind` pinned to podId beside anchorId for a show (the Pod's
+// first Preview tile takes its preview); "" when none could be added.
+function addToolTileForShow(kind, podId, anchorId, opts = {}) {
+  if (kind !== "preview") return placeToolTileBeside(anchorId, kind, podId, opts);
+  podPreviewClaims.delete(podId);
+  podPreviewShowInFlight = true;
+  let id = "";
+  try {
+    id = placeToolTileBeside(anchorId, "preview", podId, opts);
+  } finally {
+    podPreviewShowInFlight = false;
+  }
+  if (id) podPreviewClaims.set(podId, id);
+  return id;
+}
+
+function routeBotShow(kind, podId, botId, target) {
+  const existing = botShowTileId(kind, podId);
+  if (existing) {
+    applyBotShow(kind, podId, existing, target);
+    if (botId && !isToolTileOnScreen(existing)) setBotToolDot(botId, { kind, podId, target, tileId: existing });
+    return;
+  }
+  const chatLeaf = botId ? findTileLeafByBotId(state.tileRoot, botId) : null;
+  if (chatLeaf && isBotVisibleInTiles(botId)) {
+    const id = addToolTileForShow(kind, podId, chatLeaf.id, { show: false, focus: false });
+    if (id) {
+      applyBotShow(kind, podId, id, target);
+      if (!isToolTileOnScreen(id)) setBotToolDot(botId, { kind, podId, target, tileId: id });
+      return;
+    }
+  }
+  if (botId) setBotToolDot(botId, { kind, podId, target, tileId: "" });
+}
+
+function setBotToolDot(botId, dot) {
+  state.botToolDots.set(botId, dot);
+  refreshBotToolDot(botId);
+}
+
+function refreshBotToolDot(botId) {
+  renderSidebar();
+  const bot = findBot(botId);
+  if (bot) updateThreadHead(bot);
+  else renderHeader();
+}
+
+// The dot a bot's show left, as a button (empty when there is none).
+function botToolDotHTML(bot, cls = "") {
+  const dot = bot ? state.botToolDots.get(bot.id) : null;
+  if (!dot) return "";
+  const what = dot.kind === "preview" ? "page" : dot.target && dot.target.isDir ? "folder" : "file";
+  const title = `${botLabel(bot)} showed a ${what}: open it`;
+  return `<button type="button" class="bot-tool-dot ${cls}" data-action="open-bot-tool-dot" data-bot-id="${escAttr(bot.id)}" title="${escAttr(title)}" aria-label="${escAttr(title)}"></button>`;
+}
+
+// A click on the dot: the tile comes into view (added beside the bot's chat
+// tile, else the focused tile, when it is gone), loaded with what was shown.
+function openBotToolDot(botId) {
+  const dot = state.botToolDots.get(botId);
+  if (!dot) return;
+  state.botToolDots.delete(botId);
+  const pod = state.pods.find((x) => x.id === dot.podId);
+  if (!pod) {
+    refreshBotToolDot(botId);
+    return;
+  }
+  if (isPodLocked(pod)) {
+    refreshBotToolDot(botId);
+    openUnlockPodModal(pod.id);
+    return;
+  }
+  let tileId = dot.tileId && findTileLeafById(state.tileRoot, dot.tileId) ? dot.tileId : "";
+  if (!tileId) {
+    tileId = botShowTileId(dot.kind, dot.podId);
+    if (!tileId) {
+      const chatLeaf = findTileLeafByBotId(state.tileRoot, botId);
+      tileId = addToolTileForShow(dot.kind, dot.podId, chatLeaf ? chatLeaf.id : "", { show: false });
+    }
+    if (!tileId) {
+      refreshBotToolDot(botId);
+      return;
+    }
+    applyBotShow(dot.kind, dot.podId, tileId, dot.target);
+  }
+  refreshBotToolDot(botId);
+  revealToolTile(tileId);
 }
 
 // ---------------------------------------------------------------------------
@@ -30402,13 +30525,6 @@ function podPreviewViewForShow(podId, opts = {}) {
   return (id && podPreviewCtrls.get(id)) || null;
 }
 
-function isPodPreviewBotVisibleInChatTiles(botId) {
-  if (!botId || !state) return false;
-  if (botId === state.selectedBotId) return true;
-  if (state.tileCollapsed || typeof collectTileLeaves !== "function" || !state.tileRoot) return false;
-  return collectTileLeaves(state.tileRoot).some((l) => l && l.botId === botId);
-}
-
 // Replay a historical show_preview tool step on an explicit Pod by actively
 // navigating to (port, path) (`attachExisting: false`).
 function openPodPreviewStepTarget(pod, spec = {}) {
@@ -30472,37 +30588,24 @@ function handleShowPreviewEvent(ev) {
   if (!podId) return;
 
   const targetPod = state && Array.isArray(state.pods) ? state.pods.find((x) => x.id === podId) : null;
-  if (targetPod && isPodLocked(targetPod)) return;
+  if (!targetPod || isPodLocked(targetPod)) return;
 
-  const selPod =
-    typeof selectedPod === "function"
-      ? selectedPod()
-      : state && state.selectedPodId && Array.isArray(state.pods)
-        ? state.pods.find((x) => x.id === state.selectedPodId) || null
-        : targetPod;
+  // Remembered for the Pod whatever happens, so its next Preview opens there.
+  const rawPort = Number(p.port);
+  if (Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535) {
+    storageSet("ratchet.podPreview." + podId, JSON.stringify({ port: rawPort, path: p.path ? normalizePodPreviewPath(p.path) : "/" }));
+  }
+  routeBotShow("preview", podId, botId, p);
+}
 
+// Loads a show_preview payload into a Preview view of podId: its viewport,
+// mode, (port, path) and bookmarks, attaching to the bot's live page.
+function applyShowPreviewPayload(pv, podId, p) {
+  const pod = state.pods.find((x) => x.id === podId);
+  if (!pv || !pod) return;
   const rawPort = Number(p.port);
   const hasPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535;
   const cleanPath = p.path ? normalizePodPreviewPath(p.path) : "/";
-
-  const isSelectedPod = Boolean(selPod && selPod.id === podId);
-  const matchesVisibleBot =
-    !botId ||
-    !state ||
-    !state.selectedBotId ||
-    botId === state.selectedBotId ||
-    isPodPreviewBotVisibleInChatTiles(botId);
-
-  if (!isSelectedPod || !matchesVisibleBot) {
-    // Do not hijack the active Pod's Preview pane for background Pods/bots;
-    // quietly remember (port, path) for that Pod if valid.
-    if (hasPort) {
-      storageSet("ratchet.podPreview." + podId, JSON.stringify({ port: rawPort, path: cleanPath }));
-    }
-    return;
-  }
-  const pv = podPreviewViewForShow(podId, { reveal: true });
-  if (!pv) return;
 
   const hasExplicitDeviceViewport =
     Boolean(p.preset) ||
@@ -30535,15 +30638,15 @@ function handleShowPreviewEvent(ev) {
 
   const host = podPreviewHost(pv);
   if (host) {
-    ensurePodPreviewDOM(pv, host, selPod);
+    ensurePodPreviewDOM(pv, host, pod);
     setPodPreviewMode(pv, nextMode, { skipNavigate: true });
     if (portToOpen >= 1 && portToOpen <= 65535) {
-      void loadPodPreview(pv, selPod.id, portToOpen, pathToOpen, {
+      void loadPodPreview(pv, podId, portToOpen, pathToOpen, {
         attachExisting: nextMode === "cdp",
         syncViewport: hasExplicitDeviceViewport,
       });
     } else if (nextMode === "cdp") {
-      connectPodPreviewCdp(pv, selPod.id, 0, pathToOpen, {
+      connectPodPreviewCdp(pv, podId, 0, pathToOpen, {
         attachExisting: true,
         syncViewport: hasExplicitDeviceViewport,
       });
@@ -30554,7 +30657,7 @@ function handleShowPreviewEvent(ev) {
     void loadPodPreviewBookmarks(pv);
   }
   if (p.screenshot_path) {
-    notifyPodPreviewScreenshotSaved(selPod.id, p.screenshot_path, Number(p.width) || 0, Number(p.height) || 0);
+    notifyPodPreviewScreenshotSaved(podId, p.screenshot_path, Number(p.width) || 0, Number(p.height) || 0);
   }
 }
 
@@ -32549,6 +32652,10 @@ document.addEventListener("click", (e) => {
     // /workspace File Browser & Viewer (and Pod-wide tmux Terminal)
     case "toggle-pane-menu":
       togglePaneMenu();
+      break;
+    case "open-bot-tool-dot":
+      if (isMobileDrawerViewport() && !sidebarCollapsed()) setSidebarCollapsed(true);
+      openBotToolDot(el.dataset.botId);
       break;
     case "narrow-show-tile":
       closePaneMenu();

@@ -79,6 +79,7 @@ const ctx = { menu: "" };
 const sb = {
   state: { me: { username: "u" }, sse: "open", selectedBotId: null, pods, tileRoot: null, narrowTileId: "", get tileCollapsed() { return sb.__narrow; } },
   POD_LOCKED_EMOJI: "L",
+  botToolDotHTML: () => "",
   chatTextScale: 1,
   __narrow: false,
   __leaves: [],
@@ -349,7 +350,7 @@ const states = {};
 const header = { innerHTML: "" };
 const sb = {
   state: { me: { username: "u" }, sse: "open", selectedBotId: "b-other", pods, tileRoot: null, focusedTileId: "L1", narrowTileId: "", tileCollapsed: false, userMenuOpen: false },
-  POD_LOCKED_EMOJI: "L", chatTextScale: 1, __leaves: [], __errs: 0, __scheds: 0,
+  POD_LOCKED_EMOJI: "L", botToolDotHTML: () => "", chatTextScale: 1, __leaves: [], __errs: 0, __scheds: 0,
   $: (sel) => (sel === "#header" ? header : null),
   displayNameForMe: () => "u", isAdmin: () => true, unreadErrorCount: () => sb.__errs, sidebarCollapsed: () => true,
   selectedBot: () => bots.find((b) => b.id === sb.state.selectedBotId) || null,

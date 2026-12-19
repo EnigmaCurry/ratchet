@@ -64,6 +64,7 @@ func TestPreviewTilesVM(t *testing.T) {
 		slice("// The Pod a tool leaf shows now", "// Re-points tool tiles that follow"),
 		slice("// 9c. Pod Preview", "function observeTerminalResize(ctrl)"),
 		slice("// ---- Preview tiles ----", "// The Preview tiles of visibleLeaves"),
+		slice("// ---- Where a bot's show_file / show_preview lands", "// ---------------------------------------------------------------------------\n// Workspace drag-out"),
 	}, "\n")
 
 	prelude := `

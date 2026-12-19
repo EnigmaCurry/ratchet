@@ -4784,6 +4784,36 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent-soft); bo
   animation: pulse 1.4s infinite;
 }
 
+/* The dot a bot's show_file / show_preview leaves when the file or page is not
+   on screen: on its chat title bar, the narrow header and its sidebar row. */
+.bot-tool-dot {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin: 0 2px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  position: relative;
+}
+.bot-tool-dot::after {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 6px rgba(79, 156, 249, 0.85);
+  animation: pulse 1.4s infinite;
+}
+.bot-tool-dot:hover::after,
+.bot-tool-dot:focus-visible::after { inset: 4px; }
+@media (pointer: coarse) {
+  .bot-tool-dot { width: 28px; height: 28px; }
+  .bot-tool-dot::after { inset: 9px; }
+}
+
 /* "＋ Tile" (top bar): adds a Terminal, Files or Preview tile for the focused
    chat's Pod. */
 .add-tile-btn {
