@@ -1108,9 +1108,12 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
   grid fills the window less 288 px, 230 px at 860 px and under, when it is
   open; the grid's height is the window's less the 52 px header) and the
   tree. While a text field has the focus the height seen before is kept at
-  the same width: an on-screen keyboard shrinks the window
+  the same width, in the same workspace and while that field is in the page:
+  an on-screen keyboard shrinks the window
   (`interactive-widget=resizes-content`), and typing must never tuck the
-  tools away under the user's fingers. Nothing reads the page's widths, so the answer is right
+  tools away under the user's fingers. A taller window counts at once, and
+  the focus leaving the field (settled for 120 ms, so a move to another
+  field does not flap) asks the mode again with the real height. Nothing reads the page's widths, so the answer is right
   the moment an input changes, and it is asked again on each: a window resize,
   a left sidebar toggle (Ctrl+B), a tree change (each render) and boot.
   - **One tile (narrow):** a window of at most 720 px or a grid under 640 px

@@ -14,7 +14,11 @@ import (
 // same width, so typing never tucks the tools away; a button's focus, a new
 // width or a taller window take the new height at once.
 func TestTileHeightFloorVM(t *testing.T) {
-	_, slice := appJSForVM(t)
+	appJS, slice := appJSForVM(t)
+	// Wiring the VM below cannot reach: boot listens for the focus leaving.
+	if !strings.Contains(appJS, `document.addEventListener("focusout", onTileLayoutFocusOut);`) {
+		t.Error("app.js does not ask the layout mode again on focusout")
+	}
 	nodeBin := findNodeBinary()
 	if nodeBin == "" {
 		t.Skip("node binary not available for the tile height floor VM test")
@@ -82,7 +86,54 @@ win.innerHeight = 500;
 assert.equal(mode(), "tucked", "the keyboard gone with the focus, a short window tucks");
 assert.equal(run("currentTileLayoutMode({ type: 'leaf', id: 'c', kind: 'chat', botId: 'b' })"), "wide", "chats alone keep their own rules");
 
+// A taller window counts at once while a field keeps the focus (the hold
+// keeps only a height larger than the window's).
 const sync = () => { run("syncResponsiveChatTiling()"); return sb.state.tileMode; };
+doc.activeElement = null;
+win.innerWidth = 1440; win.innerHeight = 720;
+assert.equal(sync(), "tucked", "164 px each at 720");
+doc.activeElement = { tagName: "TEXTAREA" };
+win.innerHeight = 500;
+assert.equal(sync(), "tucked", "held at 720, still tucked");
+win.innerHeight = 900;
+assert.equal(sync(), "wide", "the window grew: 900 counts though the field keeps the focus");
+
+// The focus leaving the field asks again, once it has settled: chat | 4
+// stacked tools at 1440x900, the composer focused, the window to 500.
+win.innerHeight = 500;
+assert.equal(sync(), "wide", "the keyboard's height is held");
+const field = { tagName: "TEXTAREA" };
+doc.activeElement = field;
+// The focus moves to another field: nothing flaps.
+timers.length = 0;
+run("onTileLayoutFocusOut()");
+run("onTileLayoutFocusOut()");
+doc.activeElement = { tagName: "INPUT", type: "text" };
+timers.filter(Boolean).forEach((fn) => fn());
+assert.equal(timers.filter(Boolean).length, 1, "one check for two focusouts");
+assert.equal(sb.state.tileMode, "wide", "another field keeps the hold");
+// The focus leaves for good: the real height tucks the tools.
+timers.length = 0;
+run("onTileLayoutFocusOut()");
+doc.activeElement = null;
+assert.equal(sb.state.tileMode, "wide", "not before the focus settles");
+timers.filter(Boolean).forEach((fn) => fn());
+assert.equal(sb.state.tileMode, "tucked", "after the blur the tools tuck at 500");
+
+// A field gone from the page, or another workspace, holds nothing.
+win.innerHeight = 900; doc.activeElement = { tagName: "TEXTAREA" };
+assert.equal(sync(), "wide");
+win.innerHeight = 500;
+assert.equal(sync(), "wide", "held");
+doc.activeElement = { tagName: "TEXTAREA", isConnected: false };
+assert.equal(sync(), "tucked", "the focused field left the page");
+win.innerHeight = 900; doc.activeElement = { tagName: "TEXTAREA" };
+assert.equal(sync(), "wide");
+win.innerHeight = 500;
+sb.activeTileWorkspaceId = "w2";
+assert.equal(sync(), "tucked", "another workspace takes the real height");
+sb.activeTileWorkspaceId = "w1";
+doc.activeElement = null;
 
 // A terminal short only because of its split's ratio (0.85 under a chat) is
 // drawn at its floor and stays shown; the stored ratio stays; a drag may

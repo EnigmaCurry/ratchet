@@ -803,15 +803,18 @@ function currentTileLayoutMode(root = state.tileRoot) {
 // The window's height for the tools' height floor. An on-screen keyboard
 // shrinks the window (index.html asks for interactive-widget=resizes-content)
 // while a text field has the focus: the height seen before it opened is kept
-// meanwhile, at the same width, so typing never tucks the tools away (and
-// unmounts them) under the user's fingers.
-let tileLayoutHeight = { vw: 0, vh: 0 };
+// meanwhile, at the same width, in the same workspace and while that field
+// is in the page, so typing never tucks the tools away (and unmounts them)
+// under the user's fingers. A taller window counts at once; the focus leaving
+// the field asks the mode again (focusout, below).
+let tileLayoutHeight = { vw: 0, vh: 0, ws: "" };
 function tileLayoutViewportHeight(vw) {
   const vh = window.innerHeight || document.documentElement.clientHeight || 0;
   const el = document.activeElement;
-  const typing = Boolean(el && (el.isContentEditable || (el.tagName === "TEXTAREA") || (el.tagName === "INPUT" && !/^(button|checkbox|radio|range|color|file|submit|reset|image)$/i.test(el.type || ""))));
-  if (typing && tileLayoutHeight.vw === vw && tileLayoutHeight.vh > vh) return tileLayoutHeight.vh;
-  tileLayoutHeight = { vw, vh };
+  const typing = Boolean(el && el.isConnected !== false && (el.isContentEditable || (el.tagName === "TEXTAREA") || (el.tagName === "INPUT" && !/^(button|checkbox|radio|range|color|file|submit|reset|image)$/i.test(el.type || ""))));
+  const ws = typeof activeTileWorkspaceId === "undefined" ? "" : activeTileWorkspaceId;
+  if (typing && tileLayoutHeight.vw === vw && tileLayoutHeight.ws === ws && tileLayoutHeight.vh > vh) return tileLayoutHeight.vh;
+  tileLayoutHeight = { vw, vh, ws };
   return vh;
 }
 
@@ -820,6 +823,17 @@ function tileLayoutViewportHeight(vw) {
 function tileGridHeightPx() {
   const vw = window.innerWidth || document.documentElement.clientWidth || 0;
   return workspaceGridHeightPx(tileLayoutViewportHeight(vw));
+}
+
+// The focus leaving a text field: the mode is asked again once the focus has
+// settled (a move to another field keeps the height held, with no flap).
+let tileFocusOutTimer = 0;
+function onTileLayoutFocusOut() {
+  clearTimeout(tileFocusOutTimer);
+  tileFocusOutTimer = setTimeout(() => {
+    tileFocusOutTimer = 0;
+    syncResponsiveChatTiling();
+  }, 120);
 }
 
 // Whether a split may move to give the tree `next` (a drag or a double-click
@@ -34463,6 +34477,9 @@ async function init() {
   setupTwaPttBridge();
   setupMicHoldToTalk();
   window.addEventListener("resize", syncResponsiveWorkspaceMode);
+  // A text field let go of: the window's real height counts again (the
+  // tools' height floor held it for an on-screen keyboard).
+  document.addEventListener("focusout", onTileLayoutFocusOut);
   // Another tab finished the old right sidebar's migration: take its tree now
   // rather than at this tab's next save (adoptStoredTileLayout).
   window.addEventListener("storage", (ev) => {
