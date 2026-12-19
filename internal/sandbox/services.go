@@ -680,7 +680,11 @@ func (sv *serviceSupervisor) tick(ctx context.Context, pod model.Pod, cid string
 // eventLocked returns the live-state event when it differs from the last one
 // sent for this Pod (nil otherwise).
 func (sv *serviceSupervisor) eventLocked(p *podServices) *podsvc.Event {
-	ev := podsvc.Event{PodID: p.pod.ID, ContainerRunning: p.cid != "", ConfigInvalid: p.cfgErr != "", Services: []podsvc.LiveService{}}
+	ev := podsvc.Event{PodID: p.pod.ID, ContainerRunning: p.cid != "", ConfigKnown: p.cfgKnown, ConfigInvalid: p.cfgErr != "",
+		Services: []podsvc.LiveService{}, Views: []podsvc.LiveView{}}
+	if p.cfgKnown && p.cfgErr == "" {
+		ev.Views = podsvc.LiveViews(p.cfg.Views)
+	}
 	for _, n := range sortedSvcNames(p) {
 		s := p.svcs[n]
 		ls := podsvc.LiveService{Name: n, State: s.state, PID: s.pid, StartedAt: s.startedAt, LastExitCode: s.lastExit, Restarts: s.restarts}

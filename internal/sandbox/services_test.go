@@ -1038,3 +1038,34 @@ func TestServicesInflightSkipSpawnsNothing(t *testing.T) {
 	}
 	close(rt.block["slow"])
 }
+
+// The pod_services event carries the views members may see (name, title,
+// mode, service; never port or path), and a reload that changes only the
+// views sends a new one, so every member's Webview tiles and "Restore views"
+// follow the file. A file with errors carries no views.
+func TestServicesEventCarriesViews(t *testing.T) {
+	h := newSvcHarness(t)
+	h.rt.setConfig("c1", svcFile+"\n[[view]]\nname = \"docs\"\nport = 9000\npath = \"/SECRET-PATH\"\nmode = \"chrome\"\ntitle = \"Docs\"\n")
+	h.boot("c1")
+	last := h.events[len(h.events)-1]
+	want := []podsvc.LiveView{{Name: "site", Mode: "iframe", Service: "web"}, {Name: "docs", Title: "Docs", Mode: "chrome"}}
+	if !last.ConfigKnown || len(last.Views) != 2 || last.Views[0] != want[0] || last.Views[1] != want[1] {
+		t.Fatalf("event views = %+v", last)
+	}
+	if b, _ := json.Marshal(last); strings.Contains(string(b), "SECRET") || strings.Contains(string(b), "9000") {
+		t.Fatalf("event carries a path or port: %s", b)
+	}
+	n := len(h.events)
+	h.rt.setConfig("c1", svcFile)
+	if _, err := h.sv.Reload(context.Background(), h.pod); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.events) != n+1 || len(h.events[n].Views) != 1 {
+		t.Fatalf("reload dropping a view sent %+v", h.events[n:])
+	}
+	h.rt.setConfig("c1", svcFile+"\n[[view]]\nname=\"BAD\"\n")
+	_, _ = h.sv.Reload(context.Background(), h.pod)
+	if last := h.events[len(h.events)-1]; !last.ConfigInvalid || len(last.Views) != 0 {
+		t.Fatalf("bad file event = %+v", last)
+	}
+}

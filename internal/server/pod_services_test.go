@@ -48,7 +48,7 @@ func svcStatus(pod model.Pod) podsvc.Status {
 	return podsvc.Status{PodID: pod.ID, ContainerRunning: true, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true,
 		Services: []podsvc.ServiceStatus{{Name: "web", State: podsvc.StateRunning, Port: 8000, PID: 7,
 			Argv: []string{"SECRET-ARGV"}, Cwd: "/workspace/SECRET-CWD", EnvNames: []string{"SECRET_ENV"}, Message: "SECRET-MSG"}},
-		Views: []podsvc.View{{Name: "site", Service: "web", Port: 8000, Path: "/", Mode: "iframe"}}}
+		Views: []podsvc.View{{Name: "site", Service: "web", Port: 8000, Path: "/SECRET-PATH", Mode: "iframe", Title: "Site"}}}
 }
 
 func (f *svcSandbox) PodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
@@ -133,7 +133,7 @@ func TestPodServicesAPI(t *testing.T) {
 		method, path string
 		ok           map[string]bool
 	}{
-		{"GET", base, map[string]bool{owner.ID: true}},
+		{"GET", base, map[string]bool{owner.ID: true, editor.ID: true, viewer.ID: true}},
 		{"GET", base + "/web/logs?tail=5", map[string]bool{owner.ID: true}},
 		{"POST", base + "/reload", map[string]bool{owner.ID: true, editor.ID: true}},
 		{"POST", base + "/web/start", map[string]bool{owner.ID: true, editor.ID: true}},
@@ -161,6 +161,25 @@ func TestPodServicesAPI(t *testing.T) {
 	}
 	if calls := sb.callList(); !strings.Contains(strings.Join(calls, "|"), "logs "+pod.ID+" web 5") {
 		t.Fatalf("calls: %v", calls)
+	}
+
+	// A member who is not the owner reads only the live part: states, and the
+	// views' names, titles and modes (to open Webview tiles), never commands,
+	// cwd, env names, ports, paths, messages or the log path.
+	for _, u := range []model.User{editor, viewer} {
+		rr := do("GET", u.ID, base, nil)
+		body := rr.Body.String()
+		for _, bad := range []string{"SECRET", "config_path", "log_path", `"port"`, `"path"`, "argv", "env_names"} {
+			if strings.Contains(body, bad) {
+				t.Fatalf("GET as %s shows %s: %s", u.ID, bad, body)
+			}
+		}
+		var ev podsvc.Event
+		if err := json.Unmarshal(rr.Body.Bytes(), &ev); err != nil || ev.PodID != pod.ID || !ev.ConfigKnown ||
+			len(ev.Views) != 1 || ev.Views[0] != (podsvc.LiveView{Name: "site", Title: "Site", Mode: "iframe", Service: "web"}) ||
+			len(ev.Services) != 1 || ev.Services[0].State != podsvc.StateRunning {
+			t.Fatalf("GET as %s: %s (%v)", u.ID, body, err)
+		}
 	}
 
 	// The status body is what the sandbox reported.
@@ -300,7 +319,7 @@ func TestPodServicesAPI(t *testing.T) {
 					}
 					continue
 				}
-				if leaks || strings.Contains(body, "config_path") || strings.Contains(body, "views") || strings.Contains(body, "log_path") {
+				if leaks || strings.Contains(body, "config_path") || strings.Contains(body, `"path"`) || strings.Contains(body, `"port"`) || strings.Contains(body, "log_path") {
 					t.Fatalf("editor POST %s with %v sees owner-only data: %s", path, e.err, body)
 				}
 				var ev podsvc.Event

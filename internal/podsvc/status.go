@@ -70,24 +70,51 @@ type LiveService struct {
 	NextRestartAt *time.Time `json:"next_restart_at,omitempty"`
 }
 
+// LiveView is the part of a view every Pod member may see: enough to open a
+// Webview tile for it (its name, title and mode, and the service it shows),
+// with no port or path.
+type LiveView struct {
+	Name    string `json:"name"`
+	Title   string `json:"title,omitempty"`
+	Mode    string `json:"mode"`
+	Service string `json:"service,omitempty"`
+}
+
 // Event is the payload of a pod_services SSE event, sent when any service's
-// live state changes. It carries no definitions, views, messages or error
-// text (which can hold text from inside the Pod); clients fetch the owner-only
-// GET /api/pods/{podID}/services for those.
+// live state or the declared views change, and the body every Pod member but
+// the owner gets from GET /api/pods/{podID}/services and from service
+// actions. It carries no definitions (commands, cwd, env names, ports),
+// messages, logs or error text, which can hold text from inside the Pod; the
+// owner fetches the full Status for those. View names and titles are the one
+// text from the file it carries (cleaned: no control or format characters).
 type Event struct {
 	PodID            string        `json:"pod_id"`
 	ContainerRunning bool          `json:"container_running"`
+	Locked           bool          `json:"locked,omitempty"`
+	ConfigKnown      bool          `json:"config_known"`
 	ConfigInvalid    bool          `json:"config_invalid,omitempty"`
 	Services         []LiveService `json:"services"`
+	Views            []LiveView    `json:"views"`
+}
+
+// LiveViews returns what every Pod member may see of views.
+func LiveViews(views []View) []LiveView {
+	out := make([]LiveView, 0, len(views))
+	for _, v := range views {
+		out = append(out, LiveView{Name: v.Name, Title: v.Title, Mode: v.Mode, Service: v.Service})
+	}
+	return out
 }
 
 // LogPathFor returns the log file of a service inside the Pod.
 func LogPathFor(name string) string { return LogDir + "/" + name + ".log" }
 
 // Live returns the part of a status every Pod member may see: the same as a
-// pod_services event (names, states, pids, times, restart counts).
+// pod_services event (names, states, pids, times, restart counts, and views'
+// names, titles and modes).
 func (st Status) Live() Event {
-	ev := Event{PodID: st.PodID, ContainerRunning: st.ContainerRunning, ConfigInvalid: st.ConfigError != "", Services: []LiveService{}}
+	ev := Event{PodID: st.PodID, ContainerRunning: st.ContainerRunning, Locked: st.Locked, ConfigKnown: st.ConfigKnown,
+		ConfigInvalid: st.ConfigError != "", Services: []LiveService{}, Views: LiveViews(st.Views)}
 	for _, s := range st.Services {
 		ev.Services = append(ev.Services, LiveService{Name: s.Name, State: s.State, PID: s.PID, StartedAt: s.StartedAt,
 			LastExitCode: s.LastExitCode, Restarts: s.Restarts, NextRestartAt: s.NextRestartAt})
