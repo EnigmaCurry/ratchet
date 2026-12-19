@@ -191,6 +191,11 @@ port=1`) + "[[view]]\nname=\"v\"\nservice=\"a\"\nport=2\n", "not both"},
 		{"view path backslash", "[[view]]\nname=\"v\"\nport=1\npath=\"/\\\\evil\"\n", "single"},
 		{"view path js", "[[view]]\nname=\"v\"\nport=1\npath=\"javascript:alert(1)\"\n", "single"},
 		{"view path control", "[[view]]\nname=\"v\"\nport=1\npath=\"/a\\tb\"\n", "control"},
+		{"view path reserved", "[[view]]\nname=\"v\"\nport=1\npath=\"/__ratchet_preview/enter\"\n", "__ratchet_preview"},
+		{"view path reserved root", "[[view]]\nname=\"v\"\nport=1\npath=\"/__ratchet_preview/\"\n", "__ratchet_preview"},
+		{"view path reserved dots", "[[view]]\nname=\"v\"\nport=1\npath=\"/app/../__ratchet_preview/x\"\n", "__ratchet_preview"},
+		{"view path reserved encoded", "[[view]]\nname=\"v\"\nport=1\npath=\"/%5F_ratchet_preview/x\"\n", "__ratchet_preview"},
+		{"view path bad escape", "[[view]]\nname=\"v\"\nport=1\npath=\"/a%zz\"\n", "valid URL path"},
 		{"view mode", "[[view]]\nname=\"v\"\nport=1\nmode=\"tab\"\n", "mode must be"},
 		{"view title control", "[[view]]\nname=\"v\"\nport=1\ntitle=\"a\\u001bb\"\n", "control"},
 		{"view title long", "[[view]]\nname=\"v\"\nport=1\ntitle=\"" + strings.Repeat("t", MaxTitleLen+1) + "\"\n", "longer than"},
@@ -284,5 +289,19 @@ func TestServiceEqualAndSameRun(t *testing.T) {
 	}
 	if got := a.EnvNames(); len(got) != 1 || got[0] != "PYTHONUNBUFFERED" {
 		t.Fatalf("EnvNames = %v", got)
+	}
+}
+
+// Paths beside the preview host's own stay valid views: only one that
+// resolves into /__ratchet_preview/ is refused.
+func TestParseViewPathNearReserved(t *testing.T) {
+	for _, p := range []string{"/__ratchet_previewer/", "/__ratchet_preview", "/app?next=/__ratchet_preview/enter", "/app#/__ratchet_preview/", "/a/__ratchet_preview/"} {
+		cfg, err := Parse([]byte("[[view]]\nname=\"v\"\nport=1\npath=\"" + p + "\"\n"))
+		if err != nil {
+			t.Fatalf("path %q: %v", p, err)
+		}
+		if cfg.Views[0].Path != p {
+			t.Fatalf("path %q became %q", p, cfg.Views[0].Path)
+		}
 	}
 }

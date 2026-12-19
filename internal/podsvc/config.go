@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -697,7 +698,31 @@ func checkViewPath(p string) error {
 	if hasControl(p) || strings.ContainsAny(p, " \t") {
 		return errors.New("must not contain spaces or control characters")
 	}
+	u, err := url.Parse(p)
+	if err != nil {
+		return errors.New("is not a valid URL path")
+	}
+	if previewReservedPath(u.Path) {
+		return fmt.Errorf("must not be under %s (the preview host's own)", PreviewReservedPrefix)
+	}
 	return nil
+}
+
+// PreviewReservedPrefix is the preview host's own path, never proxied to the
+// Pod (internal/server's previewReservedPrefix): a view there could never
+// open, so the file says so instead of the tile.
+const PreviewReservedPrefix = "/__ratchet_preview/"
+
+// previewReservedPath reports whether a URL path (percent-decoded) resolves,
+// after dot-segment cleaning, into PreviewReservedPrefix, as the preview
+// sessions endpoint decides it.
+func previewReservedPath(p string) bool {
+	clean := path.Clean(p)
+	if strings.HasPrefix(clean, PreviewReservedPrefix) {
+		return true
+	}
+	root := strings.TrimSuffix(PreviewReservedPrefix, "/")
+	return clean == root && (strings.HasSuffix(p, "/") || strings.HasSuffix(p, "/.") || strings.HasSuffix(p, "/.."))
 }
 
 func hasControl(s string) bool {
