@@ -764,6 +764,14 @@ vm.createContext(sandbox);
 vm.runInContext(process.env.SECTION_1C, sandbox);
 vm.runInContext(process.env.SECTION_9C, sandbox);
 vm.runInContext(process.env.SECTION_TS, sandbox);
+// show_preview goes to the Pod's Preview tile: the first opens one, whose
+// controller here is the one under test.
+vm.runInContext([
+  "var previewTileOpens = [];",
+  "function podPreviewOwnerView(podId) { return previewTileOpens.length ? 'tile-pv' : POD_PREVIEW_SIDEBAR_VIEW; }",
+  "function openPreviewTileForPod(podId) { previewTileOpens.push(podId); podPreviewCtrls.set('tile-pv', sidebarPodPreview()); return 'tile-pv'; }",
+  "function revealToolTile() {}",
+].join("\n"), sandbox);
 
 (async () => {
   // 1. Standalone CDP capability discovery (no preview domain configured).
@@ -899,15 +907,15 @@ vm.runInContext(process.env.SECTION_TS, sandbox);
 
   // Unrelated pod-2 event ignored:
   vm.runInContext('handleShowPreviewEvent({ type: "show_preview", pod_id: "pod-2", bot_id: "bot-2", payload: { pod_id: "pod-2", port: 9999, path: "/hijack", mode: "cdp" } })', sandbox);
-  assert.deepEqual([...vm.runInContext('collectWsTileLeaves(state.wsTileRoot).map((l) => l.tool)', sandbox)], ["files", "terminal"]);
+  assert.equal(vm.runInContext("previewTileOpens.length", sandbox), 0, "a pod-2 show_preview must not open a tile");
   assert.equal(vm.runInContext("sidebarPodPreview().port", sandbox), 3000);
 
-  // Active pod-1 show_preview event opens Preview as 3rd tile, applies tablet preset, and NEVER sends duplicate {type:"navigate"} over open WS:
+  // Active pod-1 show_preview event opens a Preview tile, applies tablet preset, and NEVER sends duplicate {type:"navigate"} over open WS:
   ws.sent.length = 0;
   vm.runInContext('sidebarPodPreview().bookmarks = [];', sandbox);
   vm.runInContext('handleShowPreviewEvent({ type: "show_preview", pod_id: "pod-1", bot_id: "bot-1", payload: { pod_id: "pod-1", bot_id: "bot-1", port: 5173, path: "/dashboard", mode: "cdp", viewport_mode: "fixed", width: 768, height: 1024, preset: "tablet", zoom: "fit", bookmark_name: "Tablet Dash", screenshot_path: "/workspace/screenshots/5173-768x1024.png" } })', sandbox);
   await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual([...vm.runInContext('collectWsTileLeaves(state.wsTileRoot).map((l) => l.tool)', sandbox)], ["files", "terminal", "preview"]);
+  assert.deepEqual([...vm.runInContext("previewTileOpens", sandbox)], ["pod-1"], "show_preview opens the Pod's Preview tile once");
   assert.equal(ws.sent.filter((m) => m.type === "navigate").length, 0, "attachExisting show_preview must never send duplicate navigate");
   assert.equal(vm.runInContext("sidebarPodPreview().preset", sandbox), "tablet");
   assert.equal(vm.runInContext("sidebarPodPreview().width", sandbox), 768);
@@ -4861,6 +4869,7 @@ func TestScreenshotToastOpenAction(t *testing.T) {
 	chatTilesJS := tilesScriptForVM(t)
 	visibleTilesJS := sliceSection("function getVisibleTileLeaves()", "function isMultiTileActive()")
 	botLookupJS := sliceSection("function isTaskBot(b)", "function getThread(botId)")
+	followJS := sliceSection("function tileFollowPodId()", "// Re-points tool tiles")
 	tilingJS := sliceSection("// 1c. Right Sidebar Singleton Tiling", "function computeChatTilingCollapsed()")
 	toastJS := sliceSection("function toast(msg, kind = \"\", opts = null)", "// ---------------------------------------------------------------------------\n// Time / text helpers")
 	anchorJS := sliceSection("function normalizeAnchorInput(raw)", "function findHeadingByAnchor(container, rawAnchor)")
@@ -4956,21 +4965,21 @@ let fsListings = new Map();
 let fsFiles = new Map();
 let customApiHandler = null;
 
+// What syncFilesTiles does for each Files tile in the page.
 function simulateSyncWorkspacePane() {
-  const pod = sandbox.selectedPod();
-  if (!pod || sandbox.isPodLocked(pod)) return;
-  const filesOpen = sandbox.collectWsTileLeaves(sandbox.state.wsTileRoot).some((l) => l.tool === "files");
-  if (!filesOpen) return;
-  const ws = sandbox.getWsState(pod.id);
-  if (ws.pendingTarget) {
-    const t = ws.pendingTarget;
-    ws.pendingTarget = null;
-    pendingTargetConsumed.push({ podId: pod.id, path: t.path });
-    sandbox.openWorkspaceTarget(pod.id, t.path, { isDir: t.isDir, reveal: true });
-    return;
-  }
-  if (!ws.hydratedTree && !ws.hydratingTree) {
-    void sandbox.hydrateWorkspaceTree(pod.id);
+  for (const leaf of sandbox.collectToolTileLeaves(sandbox.state.tileRoot, "files")) {
+    const podId = sandbox.toolTilePodId(leaf);
+    const pod = sandbox.state.pods.find((p) => p.id === podId);
+    if (!pod || sandbox.isPodLocked(pod)) continue;
+    const ws = sandbox.getFilesView(leaf.id, podId);
+    if (ws.pendingTarget) {
+      const t = ws.pendingTarget;
+      ws.pendingTarget = null;
+      pendingTargetConsumed.push({ podId, path: t.path });
+      sandbox.openWorkspaceTarget(podId, t.path, { isDir: t.isDir, reveal: true, view: ws });
+      continue;
+    }
+    if (!ws.hydratedTree && !ws.hydratingTree) void sandbox.hydrateWorkspaceTree(podId);
   }
 }
 
@@ -4996,11 +5005,9 @@ const sandbox = {
     tileCollapsed: false,
     workspaceByPod: new Map(),
     filesViews: new Map(),
-    wsTileRoot: { type: "leaf", id: "ws-tile-preview", tool: "preview" },
-    wsLastFocusedTool: "preview",
+    focusedToolTileId: "",
     podPreviewEnabled: true,
     podPreviewCdpEnabled: true,
-    mobileActivePane: "preview",
     workspaceSplitPx: null,
   },
   $: (sel) => (sel === "#toast-root" ? toastRoot : null),
@@ -5024,7 +5031,19 @@ const sandbox = {
     simulateSyncWorkspacePane();
   },
   isNarrowWorkspace: () => false,
-  setMobileActivePane: (pane) => { sandbox.state.mobileActivePane = pane; },
+  // The grid: a Files tile is placed with the real tile model.
+  placeCalls: [],
+  placeToolTileBeside: (anchorId, kind, podId) => {
+    sandbox.placeCalls.push([anchorId, kind, podId]);
+    const res = sandbox.applyToolTileDrop(sandbox.state.tileRoot, sandbox.state.focusedTileId, anchorId || sandbox.state.focusedTileId, "right", { kind, podId });
+    if (!res.changed) return "";
+    sandbox.state.tileRoot = res.root;
+    sandbox.state.focusedToolTileId = res.toolTileId;
+    return res.toolTileId;
+  },
+  revealCalls: [],
+  revealToolTile: (id) => { sandbox.revealCalls.push(id); },
+  isNarrowShownFilesView: () => false,
   persistOpenDirsForPod: () => {},
   cancelWorkspaceAutoRefresh: (ws) => {
     if (!ws) return;
@@ -5083,6 +5102,7 @@ for (const envKey of [
   "CHAT_TILES_JS",
   "VISIBLE_TILES_JS",
   "BOT_LOOKUP_JS",
+  "FOLLOW_JS",
   "TILING_JS",
   "TOAST_JS",
   "ANCHOR_JS",
@@ -5109,9 +5129,10 @@ async function flushMicrotasks() {
 }
 
 (async () => {
-  // 1. Files closed, Preview open -> click Open on screenshot toast:
+  // 1. No Files tile -> click Open on screenshot toast:
   //    invokes openWorkspaceTarget exactly once (even with bubbling + rapid second click),
-  //    removes toast, clears its timer, opens Files alongside Preview, loads dir + PNG.
+  //    removes toast, clears its timer, adds a Files tile pinned to the Pod beside the
+  //    focused chat (which stays focused), loads dir + PNG there.
   const shot1 = "/workspace/screenshots/3000-390x844-1.png";
   fsListings.set("pod-1:/workspace", [{ path: "/workspace/screenshots", name: "screenshots", is_dir: true }]);
   fsListings.set("pod-1:/workspace/screenshots", [{ path: shot1, name: "3000-390x844-1.png", is_dir: false, size: 4200 }]);
@@ -5136,9 +5157,13 @@ async function flushMicrotasks() {
   assert.equal(openTargetCount, 1, "openWorkspaceTarget must run exactly once");
   assert.equal(toastRoot.children.length, 0, "toast removed on Open click");
   assert.equal(timers.size, 0, "dismiss timer cleared on Open click");
-  const tools1 = [...vm.runInContext('collectWsTileLeaves(state.wsTileRoot).map((l) => l.tool)', sandbox)];
-  assert.deepEqual(tools1, ["preview", "files"], "Files tiled alongside Preview");
-  const ws1 = sandbox.getWsState("pod-1");
+  assert.equal(sandbox.placeCalls.length, 1, "one Files tile added");
+  assert.deepEqual([...sandbox.placeCalls[0]], ["", "files", "pod-1"], "beside the focused tile, for the screenshot's Pod");
+  const filesLeaf = sandbox.collectToolTileLeaves(sandbox.state.tileRoot, "files")[0];
+  assert.ok(filesLeaf && filesLeaf.podId === "pod-1" && !filesLeaf.follow, "pinned to the Pod");
+  assert.equal(sandbox.state.selectedBotId, "bot-1a", "the focused chat stays");
+  assert.deepEqual([...sandbox.revealCalls], [filesLeaf.id], "the tile comes into view");
+  const ws1 = sandbox.getFilesView(filesLeaf.id, "pod-1");
   assert.equal(ws1.hydratedTree, true);
   assert.equal(ws1.openDirs.has("/workspace/screenshots"), true);
   assert.equal(ws1.dirEntries.get("/workspace/screenshots").some((e) => e.path === shot1), true);
@@ -5161,6 +5186,7 @@ async function flushMicrotasks() {
   await flushMicrotasks();
 
   assert.equal(openTargetCount, 2);
+  assert.equal(sandbox.placeCalls.length, 1, "the Pod's Files tile is reused");
   assert.ok(
     apiCalls.some((u) => u === "/api/pods/pod-1/workspace/list?path=%2Fworkspace%2Fscreenshots"),
     "stale cached /workspace/screenshots must be force-refreshed"
@@ -5200,84 +5226,45 @@ async function flushMicrotasks() {
   assert.equal(ws1.dirEntries.get("/workspace/screenshots").some((e) => e.path === shot3), true);
   assert.equal(ws1.file && ws1.file.path, shot3);
 
-  // 4. Multi-tile chat sibling-bot & task focus preservation on switchPod (Finding #2):
-  //    Tile 1 shows pod-1's second bot (bot-1b); Tile 2 (focused) shows pod-2's bot-2a.
-  //    Clicking Open on pod-1's toast MUST focus Tile 1 (bot-1b) and preserve Tile 2 (bot-2a)!
+  // 4. Another Pod's chat focused: Open neither selects a bot nor moves a chat;
+  //    the screenshot opens in pod-1's Files tile. A Files tile following the
+  //    focused chat (pod-2) is not pod-1's, and one pinned to pod-1 wins over it.
+  const followLeaf = { type: "leaf", id: "files-follow", kind: "files", podId: "pod-2", follow: true };
   sandbox.state.tileRoot = {
     type: "split",
     id: "split-1",
     dir: "horizontal",
     ratio: 0.5,
-    a: { type: "leaf", id: "tile-1", botId: "bot-1b", podId: "pod-1" },
-    b: { type: "leaf", id: "tile-2", botId: "bot-2a", podId: "pod-2" },
+    a: { type: "split", id: "split-0", dir: "vertical", ratio: 0.5, a: { type: "leaf", id: "tile-1", botId: "bot-1b", podId: "pod-1" }, b: followLeaf },
+    b: { type: "split", id: "split-2", dir: "vertical", ratio: 0.5, a: { type: "leaf", id: "tile-2", botId: "bot-2a", podId: "pod-2" }, b: filesLeaf },
   };
   sandbox.state.focusedTileId = "tile-2";
   sandbox.state.selectedBotId = "bot-2a";
+  sandbox.state.focusedToolTileId = "files-follow";
   selectBotCalls.length = 0;
+  sandbox.placeCalls.length = 0;
   apiCalls.length = 0;
 
   vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
   toastRoot.children[0].children[1].dispatchClick();
   await flushMicrotasks();
 
-  assert.deepEqual(selectBotCalls, ["bot-1b"], "must focus existing sibling tile bot-1b instead of clobbering tile-2 with bot-1a");
-  assert.equal(sandbox.state.focusedTileId, "tile-1");
-  assert.equal(sandbox.state.selectedBotId, "bot-1b");
-  const leavesAfterBot = sandbox.collectTileLeaves(sandbox.state.tileRoot);
-  assert.deepEqual([...leavesAfterBot.map((l) => l.botId)], ["bot-1b", "bot-2a"], "tile-2 bot-2a preserved");
+  assert.deepEqual(selectBotCalls, [], "no bot is selected to open a file");
+  assert.equal(sandbox.state.focusedTileId, "tile-2");
+  assert.equal(sandbox.state.selectedBotId, "bot-2a");
+  assert.equal(sandbox.placeCalls.length, 0, "pod-1's pinned Files tile is used");
+  assert.equal(ws1.filePath, shot3);
+  assert.equal(sandbox.getFilesView("files-follow", "pod-2").filePath, "", "the pod-2 tile is untouched");
   assert.ok(apiCalls.some((u) => u === "/api/pods/pod-1/workspace/view?path=%2Fworkspace%2Fscreenshots%2Ffirst-ever.png"));
+  sandbox.state.focusedToolTileId = "";
 
-  // 4b. Multi-tile child task (task-1b) in Tile 1 is also preserved and focused:
-  sandbox.state.tileRoot = {
-    type: "split",
-    id: "split-1",
-    dir: "horizontal",
-    ratio: 0.5,
-    a: { type: "leaf", id: "tile-1", botId: "task-1b", podId: "pod-1" },
-    b: { type: "leaf", id: "tile-2", botId: "bot-2a", podId: "pod-2" },
-  };
-  sandbox.state.focusedTileId = "tile-2";
-  sandbox.state.selectedBotId = "bot-2a";
-  selectBotCalls.length = 0;
-
-  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
-  toastRoot.children[0].children[1].dispatchClick();
-  await flushMicrotasks();
-
-  assert.deepEqual(selectBotCalls, ["task-1b"], "must focus existing sibling task tile task-1b");
-  assert.equal(sandbox.state.focusedTileId, "tile-1");
-  assert.deepEqual([...sandbox.collectTileLeaves(sandbox.state.tileRoot).map((l) => l.botId)], ["task-1b", "bot-2a"]);
-
-  // 4c. Archived bot in Tile 1 is skipped -> falls back to activePodBots(pod1)[0] (bot-1a):
-  sandbox.state.tileRoot = {
-    type: "split",
-    id: "split-1",
-    dir: "horizontal",
-    ratio: 0.5,
-    a: { type: "leaf", id: "tile-1", botId: "bot-1-arch", podId: "pod-1" },
-    b: { type: "leaf", id: "tile-2", botId: "bot-2a", podId: "pod-2" },
-  };
-  sandbox.state.focusedTileId = "tile-2";
-  sandbox.state.selectedBotId = "bot-2a";
-  selectBotCalls.length = 0;
-
-  vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
-  toastRoot.children[0].children[1].dispatchClick();
-  await flushMicrotasks();
-
-  assert.deepEqual(selectBotCalls, ["bot-1a"], "archived sibling tile skipped; falls back to activePodBots[0]");
-  assert.equal(sandbox.selectedPod().id, "pod-1");
-
-  // 5. Clearing ws.pendingTarget before selectBot & when already on pod-1 (Finding #3):
-  //    Also verify unhydrated pod-1 during switchPod starts ONE fresh hydrate without duplicate dir fetch.
+  // 5. Clearing ws.pendingTarget before opening (Finding #3):
+  //    Also verify unhydrated pod-1 starts ONE fresh hydrate without duplicate dir fetch.
   ws1.dirEntries.clear();
   ws1.openDirs.clear();
   ws1.hydratedTree = false;
   ws1.hydratingTree = false;
   ws1.pendingTarget = { path: "/workspace/stale-show-file.txt", startLine: 0, endLine: 0, anchor: "", isDir: false };
-  sandbox.state.tileRoot = { type: "leaf", id: "tile-2", botId: "bot-2a", podId: "pod-2" };
-  sandbox.state.focusedTileId = "tile-2";
-  sandbox.state.selectedBotId = "bot-2a";
   pendingTargetConsumed.length = 0;
   apiCalls.length = 0;
 
@@ -5285,16 +5272,17 @@ async function flushMicrotasks() {
   toastRoot.children[0].children[1].dispatchClick();
   await flushMicrotasks();
 
-  assert.equal(pendingTargetConsumed.length, 0, "stale ws.pendingTarget must be cleared before selectBot -> syncWorkspacePane");
+  simulateSyncWorkspacePane();
+  assert.equal(pendingTargetConsumed.length, 0, "stale ws.pendingTarget must be cleared before the tile syncs");
   assert.equal(ws1.pendingTarget, null);
   assert.equal(ws1.filePath, shot3, "screenshot file opened without being clobbered by pendingTarget");
   assert.equal(
     apiCalls.filter((u) => u === "/api/pods/pod-1/workspace/list?path=%2Fworkspace%2Fscreenshots").length,
     1,
-    "switchPod on unhydrated Pod must fetch /workspace/screenshots exactly once (no duplicate concurrent fetch)"
+    "an unhydrated Pod must fetch /workspace/screenshots exactly once (no duplicate concurrent fetch)"
   );
 
-  // Also clear ws.pendingTarget when already on pod-1:
+  // Also clear ws.pendingTarget on a second Open:
   ws1.pendingTarget = { path: "/workspace/stale-same-pod.txt", startLine: 0, endLine: 0, anchor: "", isDir: false };
   vm.runInContext('notifyPodPreviewScreenshotSaved("pod-1", "/workspace/screenshots/first-ever.png", 800, 600)', sandbox);
   toastRoot.children[0].children[1].dispatchClick();
@@ -5450,7 +5438,7 @@ async function flushMicrotasks() {
   };
   const lockHP = sandbox.hydrateWorkspaceTree("pod-1", { force: true });
   const lockDP = sandbox.ensureWorkspaceDir("pod-1", "/workspace/private", { force: true });
-  const lockFP = sandbox.loadWorkspaceFile("pod-1", "/workspace/screenshots/secret.png", { forceReload: true });
+  const lockFP = sandbox.loadWorkspaceFile(ws1, "/workspace/screenshots/secret.png", { forceReload: true });
 
   // Simulate Pod locking while all three are in flight:
   pod1.locked = true;
@@ -5503,6 +5491,7 @@ async function flushMicrotasks() {
 		"CHAT_TILES_JS="+chatTilesJS,
 		"VISIBLE_TILES_JS="+visibleTilesJS,
 		"BOT_LOOKUP_JS="+botLookupJS,
+		"FOLLOW_JS="+followJS,
 		"TILING_JS="+tilingJS,
 		"TOAST_JS="+toastJS,
 		"ANCHOR_JS="+anchorJS,
@@ -5937,24 +5926,16 @@ vm.runInContext(process.env.SECTION_9C, sandbox);
   assert.equal(tileRoot.contains(previewHost), true);
   assert.equal(terminalHost.parentElement, toolPark);
 
-  // 3c. Narrow <-> Desktop transitions (mobileActivePane="preview" -> "chat" -> desktop Split(files, preview))
+  // 3c. Narrow <-> Desktop transitions: a narrow window shows tool tiles one at
+  //     a time instead, so the pane hides and parks its hosts (moveBefore).
   hostEvents.length = 0;
   narrowMode = true;
-  vm.runInContext('state.mobileActivePane = "preview"; applyWorkspaceLayout();', sandbox);
-  assert.equal(hostEvents.length, 1);
-  assert.equal(hostEvents[0].op, "moveBefore");
-  assert.equal(hostEvents[0].oldParentInTileRoot, true);
-  assert.equal(hostEvents[0].newParentInTileRoot, true);
-  assert.equal(tileRoot.contains(previewHost), true);
-  assert.equal(previewHost.hidden, false);
-
-  hostEvents.length = 0;
-  vm.runInContext('state.mobileActivePane = "chat"; applyWorkspaceLayout();', sandbox);
+  vm.runInContext("applyWorkspaceLayout();", sandbox);
   assert.equal(pane.hidden, true);
   assert.equal(pane.dataset.wsTopologyKey, "HIDDEN");
   assert.equal(tileRoot.childNodes.length, 0);
   assert.equal(hostEvents.length, 1);
-  assert.equal(hostEvents[0].op, "moveBefore", "parking on mobile chat switch must use moveBefore before old child removal");
+  assert.equal(hostEvents[0].op, "moveBefore", "parking on a narrow window must use moveBefore before old child removal");
   assert.equal(hostEvents[0].oldParentInTileRoot, true);
   assert.equal(hostEvents[0].oldParentConnected, true);
   assert.equal(hostEvents[0].newParentId, "ws-tool-park");

@@ -92,7 +92,7 @@ const sandbox = {
   toolTilePodId: (l) => (l.follow ? sandbox.__followPod : l.podId),
   terminalViewIdForTile: (id) => id,
   getTerminalTileCtrl: (view) => sandbox.__ctrls[view] || null,
-  focusToolTile: (id) => { calls.push(["focusTile", id]); },
+  revealToolTile: (id) => { calls.push(["focusTile", id]); },
   openTerminalTileForPod: (id) => { calls.push(["newTile", id]); },
   requestAnimationFrame: (fn) => fn(),
   __chats: true, __tools: [], __followPod: "", __ctrls: {},

@@ -55,7 +55,8 @@ func TestHeaderAndChatTileTitleBarsVM(t *testing.T) {
 		slice("function updateTileHeadEl(", "function updateGlobalAutoLockBannerSlot("),
 		slice("function toolTileKindLabel(kind)", "function createToolTileShellEl("),
 		slice("function addToolTileKinds()", "function openAddTileMenu("),
-		slice("function renderPaneSwitcher()", "function renderViewerBreadcrumb("),
+		slice("// The tool tile a narrow window shows now", "// Shows a tile on a narrow window"),
+		slice("const TOOL_TILE_SWITCHER_ICONS", "// Removes a tool tile from the grid"),
 	}, "\n")
 
 	script := `
@@ -76,7 +77,7 @@ const states = { "b-coder": "thinking", "t-1": "running_tool", "b-keeper": "thin
 const header = { innerHTML: "" };
 const ctx = { menu: "" };
 const sb = {
-  state: { me: { username: "u" }, sse: "open", selectedBotId: null, pods, tileRoot: null, mobileActivePane: "chat" },
+  state: { me: { username: "u" }, sse: "open", selectedBotId: null, pods, tileRoot: null, narrowTileId: "", get tileCollapsed() { return sb.__narrow; } },
   POD_LOCKED_EMOJI: "L",
   chatTextScale: 1,
   __narrow: false,
@@ -98,6 +99,9 @@ const sb = {
   workspaceBreakpoint: () => (sb.__narrow ? "phone" : "wide"),
   collectTileLeaves: () => sb.__leaves,
   getVisibleTileLeaves: () => (sb.__narrow ? sb.__leaves.slice(0, 1) : sb.__leaves),
+  findTileLeafById: (_r, id) => sb.__leaves.find((l) => l.id === id) || null,
+  isToolTileLeaf: (l) => Boolean(l && l.kind),
+  toolTilePodId: (l) => l.podId || "",
   activeWorkspaceView: () => "hidden",
   getVisibleWsTools: () => [],
   isAnyPodPreviewEnabled: () => false,
@@ -194,7 +198,10 @@ let html = renderHeader();
 assert.ok(html.includes("header-bot-title") && html.includes(">coder<"), "narrow: focused title");
 assert.deepEqual([...html.matchAll(/data-action="stop" data-bot-id="([^"]+)"/g)].map((m) => m[1]), ["b-coder"]);
 assert.ok(html.includes('data-action="bot-menu" data-bot-id="b-coder"'));
-assert.ok(html.includes('data-action="set-mobile-pane"'), "narrow: pane switcher stays");
+assert.ok(html.includes('data-action="toggle-pane-menu"'), "narrow: the tile switcher");
+assert.deepEqual([...html.matchAll(/data-action="narrow-show-tile" data-tile-id="([^"]+)"/g)].map((m) => m[1]), ["L0", "L1"], "narrow: every tile listed");
+assert.ok(html.includes('data-action="add-tool-tile" data-kind="terminal" data-pod-id="p-web"'), "narrow: ＋ entries for the focused chat's Pod");
+assert.ok(!html.includes("open-add-tile-menu"), "narrow: no separate ＋ Tile button");
 head = headFor(0);
 assert.equal(head.hidden, true, "narrow: tile title bar hidden");
 assert.equal(head.innerHTML, "");
@@ -321,7 +328,8 @@ func TestTileTitleBarsLiveRefreshVM(t *testing.T) {
 		slice("function reconcileMountedTileEl(", "function renderMain("),
 		slice("function handleBotState(ev)", "function handleBotCreated("),
 		slice("function handleBotUpdated(ev)", "function handleBotDeleted("),
-		slice("function renderPaneSwitcher()", "function renderViewerBreadcrumb("),
+		slice("// The tool tile a narrow window shows now", "// Shows a tile on a narrow window"),
+		slice("const TOOL_TILE_SWITCHER_ICONS", "// Removes a tool tile from the grid"),
 	}, "\n")
 
 	script := `
@@ -340,7 +348,7 @@ const bots = [
 const states = {};
 const header = { innerHTML: "" };
 const sb = {
-  state: { me: { username: "u" }, sse: "open", selectedBotId: "b-other", pods, tileRoot: null, focusedTileId: "L1", mobileActivePane: "chat", userMenuOpen: false },
+  state: { me: { username: "u" }, sse: "open", selectedBotId: "b-other", pods, tileRoot: null, focusedTileId: "L1", narrowTileId: "", tileCollapsed: false, userMenuOpen: false },
   POD_LOCKED_EMOJI: "L", chatTextScale: 1, __leaves: [], __errs: 0, __scheds: 0,
   $: (sel) => (sel === "#header" ? header : null),
   displayNameForMe: () => "u", isAdmin: () => true, unreadErrorCount: () => sb.__errs, sidebarCollapsed: () => true,

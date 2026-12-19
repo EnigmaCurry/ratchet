@@ -14,8 +14,8 @@ import (
 // open file; two Files tiles on one Pod show different files and share one
 // directory listing (one fetch, both re-rendered); a following tile moves to
 // another Pod and finds its old view again; a locked Pod keeps its tiles with
-// the lock screen; closing a tile forgets its views only; and the Shift+click
-// entry point adds a Files tile, or falls back when the grid is collapsed.
+// the lock screen; closing a tile forgets its views only; and the entry point
+// adds a Files tile, shown at once on a narrow window.
 func TestFilesTilesVM(t *testing.T) {
 	rec := httptest.NewRecorder()
 	Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app.js", nil))
@@ -24,9 +24,9 @@ func TestFilesTilesVM(t *testing.T) {
 	}
 	appJS := rec.Body.String()
 
-	// The Files pill's Shift+click is the entry point.
-	if !strings.Contains(appJS, `if (e.shiftKey && el.dataset.view === "files") {`) || !strings.Contains(appJS, "if (pod) openFilesTileForPod(pod.id);") {
-		t.Error(`app.js: Shift+click on the Files pill ("set-workspace-view", view "files") must open a Files tile`)
+	// "＋ Tile" (header, Pod row menu, tile switcher) is the entry point.
+	if !strings.Contains(appJS, `else if (kind === "files") openFilesTileForPod(podId);`) {
+		t.Error(`app.js: addToolTileForPod must open a Files tile for kind "files"`)
 	}
 
 	nodeBin := findNodeBinary()
@@ -65,7 +65,7 @@ const pods = [{ id: "p1", slug: "web" }, { id: "p2", slug: "infra" }];
 const locked = new Set();
 const fetches = [];
 const renders = [];
-const calls = { toast: [], wsView: [], unlock: [], render: 0, layout: [] };
+const calls = { toast: [], wsView: [], unlock: [], render: 0, layout: [], narrow: [] };
 const gone = new Set();
 const observers = [];
 class FakeResizeObserver {
@@ -120,6 +120,7 @@ const sb = {
   requestAnimationFrame: (fn) => fn(),
   setTimeout: () => 0, clearTimeout() {},
   computeChatTilingCollapsed: () => sb.collapsed,
+  showNarrowTile: (id) => calls.narrow.push(id),
   toast: (m) => calls.toast.push(m),
   setWorkspaceView: (v, o) => calls.wsView.push(v + (o && o.force ? "!" : "")),
   openUnlockPodModal: (id) => calls.unlock.push(id),
@@ -293,7 +294,7 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   pods.push({ id: "p2", slug: "infra" });
 
   // ---- Entry point: a Files tile beside the focused tile; locked asks to
-  // unlock; a collapsed grid opens the sidebar's Files instead.
+  // unlock; a collapsed grid (narrow window) shows the new tile.
   sb.state.tileRoot = { type: "leaf", id: "L1", botId: "b1", podId: "p1" };
   sb.state.focusedTileId = "L1";
   run("openFilesTileForPod")("p1");
@@ -303,6 +304,7 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   assert.equal(files[0].podId, "p1");
   assert.equal(sb.state.focusedToolTileId, files[0].id, "the new tile is focused");
   assert.equal(calls.render, 1);
+  assert.deepEqual(calls.narrow, [], "a wide grid shows every tile");
   run("openFilesTileForPod")("p1");
   assert.equal(run("collectTileLeaves")(sb.state.tileRoot).filter((l) => l.kind === "files").length, 2, "several Files tiles per Pod");
   locked.add("p2");
@@ -310,9 +312,11 @@ const view = (id, podId) => run("getFilesView")(id, podId);
   assert.deepEqual(calls.unlock, ["p2"]);
   sb.collapsed = true;
   run("openFilesTileForPod")("p1");
-  assert.equal(run("collectTileLeaves")(sb.state.tileRoot).filter((l) => l.kind === "files").length, 2, "no tile when the grid is collapsed");
-  assert.deepEqual(calls.wsView, ["files!"]);
-  assert.ok(/wider window/.test(calls.toast[0]));
+  const filesNow = run("collectTileLeaves")(sb.state.tileRoot).filter((l) => l.kind === "files");
+  assert.equal(filesNow.length, 3, "a collapsed grid gets the tile too");
+  assert.deepEqual(calls.narrow, [filesNow[2].id], "and a narrow window shows it");
+  assert.deepEqual(calls.wsView, [], "no sidebar");
+  assert.deepEqual(calls.toast, []);
   console.log("ok");
 })().catch((e) => { console.error(e); process.exit(1); });
 `

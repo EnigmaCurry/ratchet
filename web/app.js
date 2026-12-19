@@ -180,14 +180,8 @@ function syncResponsiveWorkspaceMode() {
     return;
   }
   const prevBreakpoint = lastWorkspaceBreakpoint;
-  const wasSideBySide = prevBreakpoint === "wide" || prevBreakpoint === "medium";
   lastWorkspaceBreakpoint = breakpoint;
   lastWorkspaceLayoutKey = layoutKey;
-  // When crossing from side-by-side down into single-pane mode, hide the
-  // file browser so the chat log stays visible and unsquashed.
-  if ((breakpoint === "narrow" || breakpoint === "phone") && wasSideBySide) {
-    setMobileActivePane("chat", { skipLayout: true, skipHistory: true });
-  }
   if ((prevBreakpoint === "phone") !== (breakpoint === "phone")) {
     renderHeader();
   }
@@ -264,10 +258,9 @@ const state = {
   filesTreeMode: "auto", // "auto" | "docked" | "toggle" (persisted in ratchet.filesTreeMode)
   filesTreeCollapsed: false, // true when docked tree rail is manually collapsed (persisted in ratchet.filesTreeCollapsed)
   filesTreeWidth: null, // custom pixel width of .ws-tree-col in docked mode (persisted in ratchet.filesTreeWidth)
-  mobileActivePane: "chat", // "chat" | "files" | "terminal" | "preview" on narrow windows/phones
+  narrowTileId: "", // the tool tile a narrow window or phone shows ("" = the focused chat)
   podPreviewEnabled: false, // from /api/config & /api/me: native <iframe> + standalone tab (RATCHET_PREVIEW_DOMAIN)
   podPreviewCdpEnabled: false, // from /api/config & /api/me: shared live headless Chrome CDP mode
-  unreadShownFile: false, // badge dot on the narrow Files tab when show_file fires off-screen
   workspaceSplitPx: null, // custom pixel width of #workspace-pane (null = CSS defaults)
   workspaceTreePx: null, // mirror of filesTreeWidth for compatibility
   workspaceByPod: new Map(), // podId -> Files Pod cache (getWsPodCache)
@@ -1042,9 +1035,10 @@ function getVisibleTileLeaves() {
   const all = collectTileLeaves(state.tileRoot);
   if (!all.length) return [];
   if (state.tileCollapsed || all.length === 1) {
-    // Narrow windows show one tile: the focused chat. Tool tiles stay in the
-    // tree but are not shown there (the right sidebar's tools serve narrow
-    // windows), unless the tree holds no chat at all.
+    // Narrow windows and phones show one tile: the tool tile picked in the
+    // header's tile switcher (state.narrowTileId), else the focused chat.
+    const shown = state.tileCollapsed ? narrowShownToolLeaf() : null;
+    if (shown) return [shown];
     const focused = findTileLeafById(state.tileRoot, state.focusedTileId);
     const pick = (isChatTileLeaf(focused) && focused) || firstChatTileLeaf(state.tileRoot) || all[0];
     return pick ? [pick] : [];
@@ -1213,6 +1207,7 @@ function placeLockedPodChatLeaf(podId) {
 function finishToolTileReconcile(podExists) {
   state.tileRoot = repointFollowingToolLeaves(state.tileRoot, podExists, tileFollowPodId());
   if (state.focusedToolTileId && !findTileLeafById(state.tileRoot, state.focusedToolTileId)) state.focusedToolTileId = "";
+  if (state.narrowTileId && !findTileLeafById(state.tileRoot, state.narrowTileId)) showNarrowChat({ skipRender: true });
 }
 
 // The Pod a tool tile with `follow` shows: the focused chat's (also when that
@@ -1239,6 +1234,7 @@ function syncFollowingToolTiles() {
 function syncResponsiveChatTiling() {
   const nextCollapsed = computeChatTilingCollapsed();
   if (nextCollapsed === state.tileCollapsed) return;
+  noteTileCollapsedChange(state.tileCollapsed, nextCollapsed);
   state.tileCollapsed = nextCollapsed;
   if (collectTileLeaves(state.tileRoot).length > 1) {
     renderMain({ scroll: "keep" });
@@ -2693,8 +2689,7 @@ function renderHeader() {
   const threadActionItems =
     bot && pod
       ? [
-          !narrow ? renderAddTileButton(pod) : "",
-          narrow ? renderPaneSwitcher() : "",
+          state.tileCollapsed ? renderTileSwitcher(pod) : renderAddTileButton(pod),
           ...narrowTile.actions,
         ].filter(Boolean)
       : [];
@@ -2922,7 +2917,7 @@ function fitHeaderToWidth() {
   });
 }
 
-const mobileBackStack = []; // LIFO of "pane" | "ws" | "drawer" | "user-menu" | "composer-menu" | "modal"
+const mobileBackStack = []; // LIFO of "tile" | "ws" | "drawer" | "user-menu" | "pane-menu" | "composer-menu" | "modal"
 let ignoringBackPops = 0;
 let pendingBackRestoreHash = "";
 let pendingUnwindSteps = 0;
@@ -3012,30 +3007,6 @@ function popMobileWsLayers(maxCount = Infinity, fromPopstate = false) {
   }
   if (!fromPopstate && removed > 0) {
     unwindHistorySteps(removed);
-  }
-}
-
-function setMobileActivePane(pane, opts = {}) {
-  const next = pane === "files" || pane === "terminal" || pane === "preview" ? pane : "chat";
-  const prev = state.mobileActivePane;
-  state.mobileActivePane = next;
-  if (next === "chat") state.unreadShownFile = false;
-
-  if (!opts.skipHistory && isNarrowWorkspace()) {
-    if (next !== "chat" && prev === "chat") {
-      pushMobileBackLayer("pane");
-    } else if (next === "chat" && prev !== "chat") {
-      popMobileBackPredicate((k) => k === "pane" || k === "ws", Boolean(opts.fromPopstate));
-    } else if ((next === "terminal" || next === "preview") && prev === "files") {
-      popMobileWsLayers(Infinity, Boolean(opts.fromPopstate));
-    }
-  }
-
-  if (!opts.skipLayout) {
-    applyWorkspaceLayout();
-    syncWorkspacePane();
-    renderHeader();
-    if (selectedBot()) updateThreadHead(selectedBot());
   }
 }
 
@@ -3432,32 +3403,6 @@ function podTerminalButton(pod) {
     : "Pod terminal: not running — click to open a terminal tile, Shift+click for a new one";
   const label = running ? "Open Pod terminal (running)" : "Open Pod terminal (not running)";
   return `<button type="button" class="icon-btn pod-tmux-icon${running ? " running" : ""}" data-action="open-pod-terminal" data-pod-id="${escAttr(pod.id)}" data-tmux-state="${running ? "running" : "stopped"}" title="${escAttr(tip)}" aria-label="${escAttr(label)}">&gt;_</button>`;
-}
-
-function openPodTerminalFromSidebar(podId) {
-  const pod = state.pods.find((x) => x.id === podId);
-  if (!pod) return;
-  // No button is drawn on a locked Pod's row; a stale click still only asks to unlock.
-  if (isPodLocked(pod)) {
-    openUnlockPodModal(pod.id);
-    return;
-  }
-  const selPod = selectedPod();
-  if (!selPod || selPod.id !== podId) {
-    // A Pod is selected through one of its bots; with none there is nothing
-    // to select, so say so rather than show another Pod's terminal.
-    const bot = activePodBots(pod)[0];
-    if (!bot) {
-      toast(`Add a bot to “${pod.display_name || pod.slug}” to open its terminal`, "", {
-        actionLabel: "New bot",
-        onAction: () => openBotModal(null, pod.id),
-      });
-      return;
-    }
-    selectBot(bot.id);
-  }
-  if (isMobileDrawerViewport() && !sidebarCollapsed()) setSidebarCollapsed(true);
-  setWorkspaceView("terminal", { force: true });
 }
 
 const SPEAKER_ON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 6.2H5.1L8.6 3.2V12.8L5.1 9.8H2.5V6.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M11 5.5C11.9 6.3 12.4 7.1 12.4 8C12.4 8.9 11.9 9.7 11 10.5M12.8 3.7C14.3 4.9 15 6.4 15 8C15 9.6 14.3 11.1 12.8 12.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
@@ -8710,13 +8655,6 @@ function openTerminalTileForPod(podId) {
     openUnlockPodModal(pod.id);
     return;
   }
-  if (computeChatTilingCollapsed()) {
-    // One tile at a time below the grid's breakpoint: the sidebar's terminal
-    // serves narrow windows.
-    toast("Terminal tiles need a wider window; opening the terminal panel instead");
-    openPodTerminalFromSidebar(podId);
-    return;
-  }
   placeToolTileBeside("", "terminal", pod.id);
 }
 
@@ -8736,6 +8674,8 @@ function placeToolTileBeside(anchorId, kind, podId) {
   state.tileRoot = res.root;
   state.focusedToolTileId = res.toolTileId;
   persistTileLayout();
+  // A narrow window shows the new tile (Back returns to the chat).
+  if (computeChatTilingCollapsed()) showNarrowTile(res.toolTileId, { skipRender: true });
   renderMain({ scroll: "keep" });
   return res.toolTileId;
 }
@@ -8748,13 +8688,6 @@ function openFilesTileForPod(podId) {
   if (!pod) return;
   if (isPodLocked(pod)) {
     openUnlockPodModal(pod.id);
-    return;
-  }
-  if (computeChatTilingCollapsed()) {
-    // One tile at a time below the grid's breakpoint: the sidebar's Files
-    // serves narrow windows.
-    toast("Files tiles need a wider window; opening the Files panel instead");
-    setWorkspaceView("files", { force: true });
     return;
   }
   placeToolTileBeside("", "files", pod.id);
@@ -8852,7 +8785,7 @@ function focusOrOpenTerminalTileForPod(podId, opts = {}) {
     openTerminalTileForPod(pod.id);
     return;
   }
-  focusToolTile(existing.id);
+  revealToolTile(existing.id);
   const ctrl = getTerminalTileCtrl(terminalViewIdForTile(existing.id));
   if (ctrl && ctrl.term) requestAnimationFrame(() => ctrl.term && ctrl.term.focus());
 }
@@ -9248,19 +9181,12 @@ function showPodPreviewHere(viewId, podId) {
 // Adds a Preview tile for podId to the grid, beside the focused tile; a Pod
 // has at most one, so when it has one already that tile takes the focus. The
 // Pod's preview moves into the tile.
-function openPreviewTileForPod(podId) {
+function openPreviewTileForPod(podId, opts = {}) {
   const pod = state.pods.find((x) => x.id === podId);
-  if (!pod) return;
+  if (!pod) return "";
   if (isPodLocked(pod)) {
     openUnlockPodModal(pod.id);
-    return;
-  }
-  if (computeChatTilingCollapsed()) {
-    // One tile at a time below the grid's breakpoint: the sidebar's Preview
-    // serves narrow windows.
-    toast("Preview tiles need a wider window; opening the Preview panel instead");
-    setWorkspaceView("preview", { force: true });
-    return;
+    return "";
   }
   const existing =
     findToolTileLeaf(state.tileRoot, "preview", pod.id) ||
@@ -9269,14 +9195,16 @@ function openPreviewTileForPod(podId) {
   if (existing) {
     podPreviewClaims.set(pod.id, existing.id);
     state.focusedToolTileId = existing.id;
+    if (state.tileCollapsed) showNarrowTile(existing.id, { skipRender: true });
     renderMain({ scroll: "keep" });
     syncTileFocusClasses();
-    return;
+    return existing.id;
   }
   // The new tile is the Pod's first one, so it takes the preview (rule 2).
   podPreviewClaims.delete(pod.id);
-  const id = placeToolTileBeside("", "preview", pod.id);
+  const id = placeToolTileBeside(opts.anchorTileId || "", "preview", pod.id);
   if (id) podPreviewClaims.set(pod.id, id);
+  return id;
 }
 
 // Puts the rebuilt grid (treeDOM) in #main in place of the old one. The new
@@ -9327,7 +9255,9 @@ function renderMain(opts = {}) {
   const mainEl = $("#main");
   if (!mainEl) return;
 
+  const wasCollapsed = state.tileCollapsed;
   state.tileCollapsed = computeChatTilingCollapsed();
+  noteTileCollapsedChange(wasCollapsed, state.tileCollapsed);
 
   // Synchronize a single-leaf tileRoot when selectedBotId was set before tileRoot.
   const selBot = selectedBot();
@@ -19405,6 +19335,140 @@ function focusToolTile(tileId) {
   syncTileFocusClasses();
 }
 
+// ---- Narrow windows and phones: one tile at a time ----------------------------
+// Below the grid's breakpoint (state.tileCollapsed) one tile is shown: the
+// focused chat, or the tool tile picked in the header's tile switcher
+// (state.narrowTileId). Showing a tool tile pushes a "tile" Back layer, so Back
+// returns to the chat (a Files tile's folder steps, "ws" layers, come first),
+// and Back from the chat leaves as before.
+
+// The tool tile a narrow window shows now (null: the focused chat).
+function narrowShownToolLeaf() {
+  if (!state.tileCollapsed || !state.narrowTileId) return null;
+  const leaf = findTileLeafById(state.tileRoot, state.narrowTileId);
+  return isToolTileLeaf(leaf) ? leaf : null;
+}
+
+// Shows a tile on a narrow window: a tool tile (taking keyboard focus), or a
+// chat (which takes the focus, as a click on it would).
+function showNarrowTile(tileId, opts = {}) {
+  const leaf = findTileLeafById(state.tileRoot, tileId);
+  if (isChatTileLeaf(leaf)) {
+    if (leaf.id === state.focusedTileId) showNarrowChat(opts);
+    else focusTile(leaf.id);
+    return;
+  }
+  if (!isToolTileLeaf(leaf)) return;
+  const prev = narrowShownToolLeaf();
+  state.narrowTileId = leaf.id;
+  state.focusedToolTileId = leaf.id;
+  if (state.tileCollapsed && !opts.skipHistory) {
+    if (!prev) pushMobileBackLayer("tile");
+    else if (prev.id !== leaf.id) popMobileWsLayers(Infinity); // the last tile's folder steps
+  }
+  if (!opts.skipRender) {
+    renderMain({ scroll: "keep" });
+    sendPresence();
+  }
+}
+
+// Back to the focused chat on a narrow window.
+function showNarrowChat(opts = {}) {
+  const had = Boolean(state.narrowTileId);
+  state.narrowTileId = "";
+  if (had) state.focusedToolTileId = "";
+  if (!opts.skipHistory) popMobileBackPredicate((k) => k === "tile" || k === "ws", Boolean(opts.fromPopstate));
+  if (had && !opts.skipRender) {
+    renderMain({ scroll: "keep" });
+    sendPresence();
+  }
+}
+
+// The grid crossed its breakpoint: a narrow window starts on the chat again,
+// and a wide one has no tile layer to go Back through.
+function noteTileCollapsedChange(prev, next) {
+  if (Boolean(prev) === Boolean(next)) return;
+  state.narrowTileId = "";
+  popMobileBackPredicate((k) => k === "tile" || k === "ws");
+}
+
+// A tool tile comes into view: shown on a narrow window, focused on a wide one.
+function revealToolTile(tileId) {
+  if (state.tileCollapsed) showNarrowTile(tileId);
+  else focusToolTile(tileId);
+}
+
+// The Files view a narrow window shows now (null when it shows no Files tile).
+function narrowShownFilesView() {
+  const leaf = narrowShownToolLeaf();
+  if (!leaf || leaf.kind !== "files") return null;
+  const podId = toolTilePodId(leaf);
+  return podId ? getFilesView(leaf.id, podId) : null;
+}
+
+function isNarrowShownFilesView(ws) {
+  const shown = narrowShownFilesView();
+  return Boolean(ws && shown && shown === ws);
+}
+
+const TOOL_TILE_SWITCHER_ICONS = { terminal: "&gt;_", files: "📁", preview: "🌐" };
+
+// The header's tile switcher on a narrow window: every tile of the workspace
+// (chats and tools, numbered when a Pod has two of a kind), then entries
+// adding a tool tile for the focused chat's Pod.
+function renderTileSwitcher(pod) {
+  const open = Boolean(state.paneMenuOpen);
+  const shown = narrowShownToolLeaf();
+  const leaves = collectTileLeaves(state.tileRoot);
+  const podOf = (l) => state.pods.find((p) => p.id === toolTilePodId(l)) || null;
+  const podName = (p) => (p ? p.display_name || p.slug : "Pod not found");
+  const kindCount = new Map();
+  for (const l of leaves) if (isToolTileLeaf(l)) kindCount.set(l.kind + "\u0000" + toolTilePodId(l), (kindCount.get(l.kind + "\u0000" + toolTilePodId(l)) || 0) + 1);
+  const seen = new Map();
+  const items = leaves.map((l) => {
+    if (isToolTileLeaf(l)) {
+      const tp = podOf(l);
+      const key = l.kind + "\u0000" + toolTilePodId(l);
+      const n = (seen.get(key) || 0) + 1;
+      seen.set(key, n);
+      const num = kindCount.get(key) > 1 ? ` ${n}` : "";
+      const live = l.kind === "terminal" && Boolean(tp && tp.vm_status && tp.vm_status.tmux_active);
+      const active = Boolean(shown && shown.id === l.id);
+      return `<button type="button" class="pane-dropdown-item ${active ? "active" : ""}" role="menuitem" data-action="narrow-show-tile" data-tile-id="${escAttr(l.id)}"><span>${TOOL_TILE_SWITCHER_ICONS[l.kind] || ""} ${esc(toolTileKindLabel(l.kind) + num)} · ${esc(podName(tp))}</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>`;
+    }
+    const bot = l.botId ? findBot(l.botId) : null;
+    const label = bot ? (isTaskBot(bot) ? taskTitle(bot) : botLabel(bot)) : "Chat";
+    const active = !shown && l.id === state.focusedTileId;
+    return `<button type="button" class="pane-dropdown-item ${active ? "active" : ""}" role="menuitem" data-action="narrow-show-tile" data-tile-id="${escAttr(l.id)}"><span>💬 ${esc(label)}</span></button>`;
+  });
+  const adds =
+    pod && !isPodLocked(pod)
+      ? addToolTileKinds().map(
+          (kind) =>
+            `<button type="button" class="pane-dropdown-item pane-dropdown-add" role="menuitem" data-action="add-tool-tile" data-kind="${kind}" data-pod-id="${escAttr(pod.id)}"><span>＋ ${esc(toolTileKindLabel(kind))} tile</span></button>`
+        )
+      : [];
+  const curLabel = shown
+    ? `${TOOL_TILE_SWITCHER_ICONS[shown.kind] || ""}<span class="pane-label"> ${esc(toolTileKindLabel(shown.kind))}</span>`
+    : `💬<span class="pane-label"> Chat</span>`;
+  const shownPod = shown ? podOf(shown) : null;
+  const triggerDot =
+    shown && shown.kind === "terminal" && shownPod && shownPod.vm_status && shownPod.vm_status.tmux_active
+      ? `<span class="pane-dot live"></span>`
+      : "";
+  return `
+      <div class="pane-dropdown-wrap">
+        <button type="button" id="pane-dropdown-btn" class="pane-dropdown-btn ${open ? "open" : ""}" data-action="toggle-pane-menu" aria-haspopup="menu" aria-expanded="${open}" title="Switch tile">
+          <span class="pane-dropdown-label">${curLabel}${triggerDot}</span>
+          <span class="pane-dropdown-caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="pane-dropdown-popover" id="pane-dropdown-popover" role="menu" ${open ? "" : "hidden"}>
+          ${items.join("")}
+          ${adds.length ? `<div class="pane-dropdown-sep" role="separator"></div>${adds.join("")}` : ""}
+        </div>
+      </div>`;
+}
+
 // Removes a tool tile from the grid (the chat focus stays where it is).
 // Closing a terminal tile deletes only its own tmux view (the Pod's windows and
 // every other tile stay); "Stop" in a terminal stays Pod-wide.
@@ -19421,6 +19485,7 @@ function closeToolTile(leaf) {
   }
   state.tileRoot = res.root;
   if (state.focusedToolTileId === leaf.id) state.focusedToolTileId = "";
+  if (state.narrowTileId === leaf.id) showNarrowChat({ skipRender: true });
   disposeMountedTileEl(leaf.id);
   persistTileLayout();
   renderMain({ scroll: "keep" });
@@ -19438,11 +19503,18 @@ function focusTile(tileId, opts = {}) {
     focusToolTile(leaf.id);
     return;
   }
+  // A chat taking the focus is shown on a narrow window.
+  const leavingNarrowTool = Boolean(narrowShownToolLeaf());
+  if (state.narrowTileId) showNarrowChat({ skipRender: true });
   if (state.focusedToolTileId) {
     state.focusedToolTileId = "";
     if (state.focusedTileId === leaf.id) syncTileFocusClasses();
   }
   if (state.focusedTileId === leaf.id) {
+    if (leavingNarrowTool) {
+      renderMain({ scroll: "keep" });
+      sendPresence();
+    }
     if (leaf.botId && state.unreadCountByBot.get(leaf.botId) > 0 && !document.hidden) {
       markBotRead(leaf.botId);
     }
@@ -19550,7 +19622,9 @@ function selectBot(botId) {
 
   state.tileRoot = res.root;
   state.focusedTileId = res.focusedTileId;
-  // A chat takes the focus: a tool tile that had it lets go of its highlight.
+  // A chat takes the focus: a tool tile that had it lets go of its highlight
+  // (and a narrow window shows the chat).
+  if (state.narrowTileId) showNarrowChat({ skipRender: true });
   state.focusedToolTileId = "";
   state.selectedBotId = botId;
   state.selectedLockedPodId = null;
@@ -22540,24 +22614,14 @@ function fileIcon(name) {
 // Workspace tool visibility & singleton tiling DOM reconciliation.
 // On desktop, up to 3 singleton tools ("files", "terminal", "preview") tile inside
 // #ws-tile-root while closed tool hosts park off-layout inside #ws-tool-park[hidden].
-// On narrow viewports, state.mobileActivePane selects one pane at a time while
-// preserving desktop state.wsTileRoot untouched.
+// Narrow windows and phones show tool tiles one at a time instead (the tile
+// switcher), so the pane stays hidden there.
 function getVisibleWsTools() {
-  if (isNarrowWorkspace()) {
-    const m = state.mobileActivePane;
-    if (m === "preview") return isAnyPodPreviewEnabled() ? ["preview"] : ["files"];
-    if (m === "files" || m === "terminal") return [m];
-    return [];
-  }
+  if (isNarrowWorkspace()) return [];
   return collectWsTileLeaves(effectiveWsTileTree()).map((l) => l.tool);
 }
 
 function activeWorkspaceView() {
-  if (isNarrowWorkspace()) {
-    const view = state.mobileActivePane || "chat";
-    if (view === "preview" && !isAnyPodPreviewEnabled()) return "files";
-    return view;
-  }
   const tools = getVisibleWsTools();
   if (tools.length === 0) return "hidden";
   if (tools.length === 1) return tools[0];
@@ -22787,12 +22851,7 @@ function applyWorkspaceLayout() {
 
   let renderRoot = null;
   if (pod) {
-    if (narrow) {
-      const m = state.mobileActivePane === "preview" && !isAnyPodPreviewEnabled() ? "files" : state.mobileActivePane;
-      if (m === "files" || m === "terminal" || m === "preview") {
-        renderRoot = { type: "leaf", id: `ws-mobile-${m}`, tool: m };
-      }
-    } else {
+    if (!narrow) {
       renderRoot = effectiveWsTileTree();
     }
   }
@@ -22909,8 +22968,7 @@ function applyWorkspaceLayout() {
   if (resizer) resizer.hidden = !showPane || narrow;
 
   if (main) {
-    if (narrow) main.hidden = state.mobileActivePane !== "chat";
-    else main.hidden = false;
+    main.hidden = false;
   }
 }
 
@@ -23150,9 +23208,6 @@ function setFilesTreeMode(mode) {
     ((next === "toggle" && hasWorkspaceViewerOpen(ws)) || effLayout === "docked");
   if (ws && shouldExitCompactTree) {
     ws.showTreeInCompactViewer = false;
-    if (isNarrowWorkspace() && state.mobileActivePane === "files") {
-      popMobileWsLayers(1);
-    }
   }
   if (pane) {
     syncFilesLayoutClasses(pane);
@@ -23169,7 +23224,10 @@ function setFilesTreeMode(mode) {
     const tileExitsCompactTree =
       tws.showTreeInCompactViewer &&
       ((next === "toggle" && hasWorkspaceViewerOpen(tws)) || computeEffectiveFilesLayout(filesViewHost(tws)) === "docked");
-    if (tileExitsCompactTree) tws.showTreeInCompactViewer = false;
+    if (tileExitsCompactTree) {
+      if (isNarrowShownFilesView(tws)) popMobileWsLayers(1);
+      tws.showTreeInCompactViewer = false;
+    }
     syncFilesViewLayoutFor(tws);
     if (tileExitsCompactTree) renderFilesViewTreeIfVisible(tws);
     else markFilesViewRendered(tws);
@@ -23248,43 +23306,6 @@ function renderWsTopSwitcher(_pod) {
 function applyWorkspacePaneClasses(pane, _pod, ws) {
   if (isSidebarFilesView(ws)) syncFilesLayoutClasses(pane);
   else syncFilesViewLayoutFor(ws);
-}
-
-function renderPaneSwitcher() {
-  const dot = state.unreadShownFile ? `<span class="pane-dot"></span>` : "";
-  const pod = selectedPod();
-  const live = Boolean(pod && pod.vm_status && pod.vm_status.tmux_active);
-  const cur = state.mobileActivePane || "chat";
-  if (workspaceBreakpoint() === "phone") {
-    const open = Boolean(state.paneMenuOpen);
-    // The word is its own span so a crowded header can show the icon alone.
-    const curLabel = cur === "files" ? `📁<span class="pane-label"> Files</span>` : cur === "terminal" ? `&gt;_<span class="pane-label"> Term</span>` : cur === "preview" ? `🌐<span class="pane-label"> Preview</span>` : `💬<span class="pane-label"> Chat</span>`;
-    const triggerDot = cur !== "files" && state.unreadShownFile
-      ? `<span class="pane-dot"></span>`
-      : cur === "terminal" && live
-        ? `<span class="pane-dot live"></span>`
-        : "";
-    return `
-      <div class="pane-dropdown-wrap">
-        <button type="button" id="pane-dropdown-btn" class="pane-dropdown-btn ${open ? "open" : ""}" data-action="toggle-pane-menu" aria-haspopup="menu" aria-expanded="${open}" title="Switch view">
-          <span class="pane-dropdown-label">${curLabel}${triggerDot}</span>
-          <span class="pane-dropdown-caret" aria-hidden="true">▾</span>
-        </button>
-        <div class="pane-dropdown-popover" id="pane-dropdown-popover" role="menu" ${open ? "" : "hidden"}>
-          <button type="button" class="pane-dropdown-item ${cur === "chat" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="chat"><span>💬 Chat</span></button>
-          <button type="button" class="pane-dropdown-item ${cur === "files" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="files"><span>📁 Files</span>${dot}</button>
-          <button type="button" class="pane-dropdown-item ${cur === "terminal" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="terminal"><span>&gt;_ Terminal</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>
-          ${isAnyPodPreviewEnabled() ? `<button type="button" class="pane-dropdown-item ${cur === "preview" ? "active" : ""}" role="menuitem" data-action="set-mobile-pane" data-pane="preview"><span>🌐 Preview</span></button>` : ""}
-        </div>
-      </div>`;
-  }
-  return `
-    <div class="pane-switcher">
-      <button type="button" class="pane-switcher-btn ${cur === "chat" ? "active" : ""}" data-action="set-mobile-pane" data-pane="chat" title="Chat" aria-label="Chat">💬<span class="pane-label"> Chat</span></button>
-      <button type="button" class="pane-switcher-btn ${cur === "files" ? "active" : ""}" data-action="set-mobile-pane" data-pane="files" title="Files" aria-label="Files">📁<span class="pane-label"> Files</span>${dot}</button>
-      <button type="button" class="pane-switcher-btn ${cur === "terminal" ? "active" : ""}" data-action="set-mobile-pane" data-pane="terminal" title="Terminal" aria-label="Terminal">&gt;_<span class="pane-label"> Terminal</span>${live ? `<span class="pane-dot live"></span>` : ""}</button>
-      ${isAnyPodPreviewEnabled() ? `<button type="button" class="pane-switcher-btn ${cur === "preview" ? "active" : ""}" data-action="set-mobile-pane" data-pane="preview" title="Preview" aria-label="Preview">🌐<span class="pane-label"> Preview</span></button>` : ""}
-    </div>`;
 }
 
 // Topbar workspace tool pill (Files, Terminal, Preview). Each button toggles its
@@ -24414,8 +24435,8 @@ function syncWorkspacePane() {
 
 function setWorkspaceView(view, opts = {}) {
   if (isNarrowWorkspace()) {
-    if (view === "preview" && !isAnyPodPreviewEnabled()) return;
-    setMobileActivePane(view === "files" || view === "terminal" || view === "preview" ? view : "chat", { skipLayout: true });
+    // Narrow windows show tool tiles through the tile switcher instead.
+    return;
   } else if (view === "hidden") {
     state.wsTileRoot = null;
     persistWsTileLayout();
@@ -24435,17 +24456,7 @@ function setWorkspaceView(view, opts = {}) {
 
 function ensureWorkspaceToolOpen(tool, opts = {}) {
   if (!isAllowedWsTool(tool)) return false;
-  if (isNarrowWorkspace()) {
-    if (opts.reveal !== false) {
-      setMobileActivePane(tool, { skipLayout: Boolean(opts.skipRender) });
-    }
-    if (!opts.skipRender) {
-      applyWorkspaceLayout();
-      syncWorkspacePane();
-      if (selectedBot()) updateThreadHead(selectedBot());
-    }
-    return true;
-  }
+  if (isNarrowWorkspace()) return false;
   openWsTool(tool, opts);
   return true;
 }
@@ -24480,9 +24491,26 @@ function pathDepth(p) {
   return String(p || "").split("/").filter(Boolean).length;
 }
 
-// Opens a file or folder in a Files view: `opts.view` (a tile's), else the
-// right sidebar's view, which follows the selected Pod (`opts.switchPod` selects
-// a bot of `podId` first).
+// The Pod's Files tiles, in the order a file shown for the Pod picks them: the
+// tile holding keyboard focus when it is one of them, then tiles pinned to the
+// Pod, then tiles following the focused chat while it is in the Pod (each in
+// tree order).
+function filesTilesOfPod(podId) {
+  const tiles = collectToolTileLeaves(state.tileRoot, "files").filter((l) => toolTilePodId(l) === podId);
+  const rank = (l) => (l.id === state.focusedToolTileId ? 0 : l.follow ? 2 : 1);
+  return tiles.map((l, i) => ({ l, i })).sort((a, b) => rank(a.l) - rank(b.l) || a.i - b.i).map((x) => x.l);
+}
+
+// The Files view a file shown for the Pod goes to (null when it has no tile).
+function filesViewForPod(podId) {
+  const leaf = filesTilesOfPod(podId)[0];
+  return leaf ? getFilesView(leaf.id, podId) : null;
+}
+
+// Opens a file or folder in a Files tile: `opts.view` (a tile's view), else
+// the Pod's Files tile (filesViewForPod), else a new Files tile pinned to the
+// Pod beside the tile `opts.anchorTileId` (default: the focused tile). With
+// `opts.reveal` the tile comes into view (on a narrow window it is shown).
 function openWorkspaceTarget(podId, targetPath, opts = {}) {
   if (!podId) return;
   const pod = state.pods.find((x) => x.id === podId);
@@ -24505,70 +24533,19 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
     cur = parentDir(cur);
   }
 
-  const inTile = Boolean(opts.view && !isSidebarFilesView(opts.view));
-  const ws = inTile ? opts.view : getWsState(podId);
+  let ws = opts.view || filesViewForPod(podId);
+  if (!ws) {
+    const tileId = placeToolTileBeside(opts.anchorTileId || "", "files", podId);
+    if (!tileId) return;
+    ws = getFilesView(tileId, podId);
+  }
+  const wasInFiles = isNarrowShownFilesView(ws);
+  if (opts.reveal && !wasInFiles) revealToolTile(ws.viewId);
   const hadAllDirsCached = dirs.every((d) => ws.dirEntries.has(d));
-  let startedFreshHydrateInSelectBot = false;
+  ws.pendingTarget = null;
+  for (const d of dirs) ws.openDirs.add(d);
+  persistOpenDirsForPod(podId, ws.openDirs);
 
-  const selPod = selectedPod();
-  if (!inTile && (!selPod || selPod.id !== podId)) {
-    if (!opts.switchPod) return;
-    let targetBotId = "";
-    if (typeof collectTileLeaves === "function" && state.tileRoot) {
-      const candidateLeaves =
-        !state.tileCollapsed && typeof getVisibleTileLeaves === "function"
-          ? getVisibleTileLeaves()
-          : collectTileLeaves(state.tileRoot);
-      for (const leaf of candidateLeaves) {
-        if (!leaf || !leaf.botId) continue;
-        const b = typeof findBot === "function" ? findBot(leaf.botId) : null;
-        if (!b || b.archived) continue;
-        if (typeof isTaskBot === "function" && isTaskBot(b)) {
-          const par = typeof findParentBot === "function" ? findParentBot(b.id) : null;
-          if (!par || par.archived) continue;
-        }
-        const lp = typeof findPodForBot === "function" ? findPodForBot(b.id) : null;
-        if ((lp && lp.id === podId) || b.pod_id === podId) {
-          targetBotId = b.id;
-          break;
-        }
-      }
-    }
-    if (!targetBotId) {
-      const bot = typeof activePodBots === "function" ? activePodBots(pod)[0] : (pod.bots || []).find((b) => !b.archived);
-      if (bot) targetBotId = bot.id;
-    }
-    if (!targetBotId || typeof selectBot !== "function") {
-      toast("Select a bot in this Pod to open files", "warn");
-      return;
-    }
-    // Clear any stale queued background show_file and expand ancestor dirs before
-    // selectBot() triggers syncWorkspacePane().
-    ws.pendingTarget = null;
-    for (const d of dirs) ws.openDirs.add(d);
-    persistOpenDirsForPod(podId, ws.openDirs);
-    const wasHydratingBeforeSwitch = Boolean(ws.hydratingTree);
-    selectBot(targetBotId);
-    const afterPod = selectedPod();
-    if (!afterPod || afterPod.id !== podId) return;
-    startedFreshHydrateInSelectBot = !wasHydratingBeforeSwitch && Boolean(ws.hydratingTree);
-  } else {
-    ws.pendingTarget = null;
-    for (const d of dirs) ws.openDirs.add(d);
-    persistOpenDirsForPod(podId, ws.openDirs);
-  }
-
-  const narrow = !inTile && isNarrowWorkspace();
-  const wasInFiles = narrow && state.mobileActivePane === "files";
-  if (inTile) {
-    // A Files tile is already open where it is.
-  } else if (narrow) {
-    if (opts.reveal) {
-      setMobileActivePane("files", { skipLayout: true });
-    }
-  } else {
-    ensureWorkspaceFilesOpen();
-  }
   const prevDir = ws.dirPath;
   const prevFile = ws.filePath;
   const prevWasTree = !prevFile && !prevDir;
@@ -24587,15 +24564,9 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
 
   ws._revealPath = p;
   ws.showTreeInCompactViewer = false;
-  if (!inTile) {
-    applyWorkspaceLayout();
-    syncResponsiveChatTiling();
-  }
 
   if (needsRootRefresh) {
-    if (!startedFreshHydrateInSelectBot) {
-      void hydrateWorkspaceTree(podId, { force: forceRefresh });
-    }
+    void hydrateWorkspaceTree(podId, { force: forceRefresh });
   } else {
     for (const d of dirs) void ensureWorkspaceDir(podId, d, { force: forceRefresh });
   }
@@ -24647,17 +24618,9 @@ function openWorkspaceTarget(podId, targetPath, opts = {}) {
 function openWorkspaceDirectory(podId, dirPath, opts = {}) {
   if (!podId) return;
   const normalized = normalizeWorkspaceDirPath(dirPath || "/workspace");
-  const inTile = Boolean(opts.view && !isSidebarFilesView(opts.view));
-  const narrow = !inTile && isNarrowWorkspace();
-  const wasInFiles = narrow && state.mobileActivePane === "files";
-  if (inTile) {
-    // A Files tile is already open where it is.
-  } else if (narrow) {
-    setMobileActivePane("files", { skipLayout: true });
-  } else {
-    ensureWorkspaceFilesOpen();
-  }
-  const ws = inTile ? opts.view : getWsState(podId);
+  const ws = opts.view;
+  if (!ws) return;
+  const wasInFiles = isNarrowShownFilesView(ws);
   const prevDir = ws.dirPath;
   const prevFile = ws.filePath;
   const prevWasTree = !prevFile && !prevDir;
@@ -24693,10 +24656,6 @@ function openWorkspaceDirectory(podId, dirPath, opts = {}) {
   for (const d of dirs) ws.openDirs.add(d);
   persistOpenDirsForPod(podId, ws.openDirs);
   if (!ws.dirEntries.has(normalized)) void ensureWorkspaceDir(podId, normalized);
-  if (!inTile) {
-    applyWorkspaceLayout();
-    syncResponsiveChatTiling();
-  }
   renderFilesViewPaneIfVisible(ws);
   if (selectedBot()) updateThreadHead(selectedBot());
 }
@@ -24706,16 +24665,14 @@ function openWorkspaceDirectory(podId, dirPath, opts = {}) {
 // when consumed inside Files, or false when already at the Files root so Back
 // should return to the Chat log.
 function stepBackInMobileFiles() {
-  const pod = selectedPod();
-  if (!pod) return false;
-  const ws = getWsState(pod.id);
-  if (!ws) return false;
+  const ws = narrowShownFilesView();
+  const pod = filesViewPod(ws);
+  if (!ws || !pod) return false;
   if (ws.showTreeInCompactViewer) {
     ws.showTreeInCompactViewer = false;
-    const pane = $("#workspace-pane");
-    if (pane) applyWorkspacePaneClasses(pane, pod, ws);
-    renderWorkspaceTreeIfVisible(pod.id);
-    const host = workspaceFilesHost();
+    syncFilesViewLayoutFor(ws);
+    renderFilesViewTreeIfVisible(ws);
+    const host = filesViewHost(ws);
     if (host) flushPendingViewerTargetScroll(host, ws);
     return true;
   }
@@ -24724,9 +24681,9 @@ function stepBackInMobileFiles() {
     const parent = parentDir(ws.filePath);
     if (fromTree) {
       closeWorkspaceFile(ws);
-      renderWorkspacePaneIfVisible(pod.id);
+      renderFilesViewPaneIfVisible(ws);
     } else {
-      openWorkspaceDirectory(pod.id, parent, { preserveGalleryOrigin: true, fromBack: true });
+      openWorkspaceDirectory(pod.id, parent, { preserveGalleryOrigin: true, fromBack: true, view: ws });
     }
     return true;
   }
@@ -24734,9 +24691,9 @@ function stepBackInMobileFiles() {
     const parent = parentDir(ws.dirPath);
     if (ws.dirPath === "/workspace" || (parent === "/workspace" && ws._enteredGalleryFromTree)) {
       closeWorkspaceFile(ws);
-      renderWorkspacePaneIfVisible(pod.id);
+      renderFilesViewPaneIfVisible(ws);
     } else {
-      openWorkspaceDirectory(pod.id, parent, { preserveGalleryOrigin: true, fromBack: true });
+      openWorkspaceDirectory(pod.id, parent, { preserveGalleryOrigin: true, fromBack: true, view: ws });
     }
     return true;
   }
@@ -25580,10 +25537,6 @@ function handleShowFileEvent(ev) {
       anchor,
       isDir: Boolean(p.is_dir),
     };
-    if (isNarrowWorkspace() && state.mobileActivePane === "chat") {
-      state.unreadShownFile = true;
-      if (selectedBot()) updateThreadHead(selectedBot());
-    }
   }
 }
 
@@ -30362,7 +30315,7 @@ function syncPodPreviewPane(pv, pod) {
     }
     return;
   }
-  if (pv.suppressAutoLoad) {
+  if (pv.suppressAutoLoad || podPreviewShowInFlight) {
     renderPodPreviewOverlay(pv);
     return;
   }
@@ -30425,12 +30378,28 @@ function disposeOtherPodPreview(pv, activePodId) {
   if (host && host.dataset) host.dataset.podId = "";
 }
 
-// show_preview, and a show_preview step clicked in a chat, go to the view
-// showing the Pod's preview: its Preview tile when one in the page has it,
-// else the right sidebar's Preview (opened for it), as before.
-function podPreviewViewForShow(podId) {
-  const owner = typeof podPreviewOwnerView === "function" ? podPreviewOwnerView(podId) : POD_PREVIEW_SIDEBAR_VIEW;
-  return (owner !== POD_PREVIEW_SIDEBAR_VIEW && podPreviewCtrls.get(owner)) || sidebarPodPreview();
+// While a Preview tile is opened for show_preview (or a show_preview step),
+// it does not load the Pod's saved page by itself: the caller navigates it.
+let podPreviewShowInFlight = false;
+
+// show_preview, and a show_preview step clicked in a chat, go to the Pod's
+// Preview tile: the one showing its preview, else the Pod's own tile, else a
+// new one beside the tile `opts.anchorTileId` (default: the focused tile),
+// which comes into view.
+function podPreviewViewForShow(podId, opts = {}) {
+  const owner = podPreviewOwnerView(podId);
+  if (owner !== POD_PREVIEW_SIDEBAR_VIEW && podPreviewCtrls.get(owner)) {
+    if (opts.reveal) revealToolTile(owner);
+    return podPreviewCtrls.get(owner);
+  }
+  podPreviewShowInFlight = true;
+  let id = "";
+  try {
+    id = openPreviewTileForPod(podId, { anchorTileId: opts.anchorTileId || "" });
+  } finally {
+    podPreviewShowInFlight = false;
+  }
+  return (id && podPreviewCtrls.get(id)) || null;
 }
 
 function isPodPreviewBotVisibleInChatTiles(botId) {
@@ -30444,8 +30413,9 @@ function isPodPreviewBotVisibleInChatTiles(botId) {
 // navigating to (port, path) (`attachExisting: false`).
 function openPodPreviewStepTarget(pod, spec = {}) {
   if (!pod || isPodLocked(pod)) return;
-  const pv = podPreviewViewForShow(pod.id);
   if (!podPreviewIframeAllowed() && !podPreviewCdpAllowed()) return;
+  const pv = podPreviewViewForShow(pod.id, { reveal: true, anchorTileId: spec.anchorTileId || "" });
+  if (!pv) return;
 
   const rawPort = Number(spec.port);
   const hasPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535;
@@ -30478,19 +30448,6 @@ function openPodPreviewStepTarget(pod, spec = {}) {
   const pathToOpen = spec.path ? cleanPath : pv.path || "/";
   if (portToOpen >= 1 && portToOpen <= 65535) {
     storageSet("ratchet.podPreview." + pod.id, JSON.stringify({ port: portToOpen, path: pathToOpen }));
-  }
-
-  pv.suppressAutoLoad = true;
-  try {
-    if (pv.viewId !== POD_PREVIEW_SIDEBAR_VIEW) {
-      // Shown in a tile: it stays there.
-    } else if (typeof ensureWorkspaceToolOpen === "function") {
-      ensureWorkspaceToolOpen("preview");
-    } else if (typeof openWsTool === "function") {
-      openWsTool("preview");
-    }
-  } finally {
-    pv.suppressAutoLoad = false;
   }
 
   const host = podPreviewHost(pv);
@@ -30544,7 +30501,8 @@ function handleShowPreviewEvent(ev) {
     }
     return;
   }
-  const pv = podPreviewViewForShow(podId);
+  const pv = podPreviewViewForShow(podId, { reveal: true });
+  if (!pv) return;
 
   const hasExplicitDeviceViewport =
     Boolean(p.preset) ||
@@ -30573,19 +30531,6 @@ function handleShowPreviewEvent(ev) {
   const pathToOpen = p.path ? cleanPath : pv.path || "/";
   if (portToOpen >= 1 && portToOpen <= 65535) {
     storageSet("ratchet.podPreview." + podId, JSON.stringify({ port: portToOpen, path: pathToOpen }));
-  }
-
-  pv.suppressAutoLoad = true;
-  try {
-    if (pv.viewId !== POD_PREVIEW_SIDEBAR_VIEW) {
-      // Shown in a tile: it stays there.
-    } else if (typeof ensureWorkspaceToolOpen === "function") {
-      ensureWorkspaceToolOpen("preview");
-    } else if (typeof openWsTool === "function") {
-      openWsTool("preview");
-    }
-  } finally {
-    pv.suppressAutoLoad = false;
   }
 
   const host = podPreviewHost(pv);
@@ -32561,6 +32506,7 @@ document.addEventListener("click", (e) => {
           endLine: parsed.endLine,
           anchor: parsed.anchor || "",
           reveal: true,
+          anchorTileId: (tileEl && tileEl.dataset.tileId) || "",
         });
       }
       return;
@@ -32604,11 +32550,10 @@ document.addEventListener("click", (e) => {
     case "toggle-pane-menu":
       togglePaneMenu();
       break;
-    case "set-mobile-pane": {
+    case "narrow-show-tile":
       closePaneMenu();
-      setMobileActivePane(el.dataset.pane);
+      showNarrowTile(el.dataset.tileId);
       break;
-    }
     case "set-workspace-view":
       if (Date.now() - wsToolDragJustEndedAt < 80) break;
       if (e.shiftKey && el.dataset.view === "files") {
@@ -32685,6 +32630,7 @@ document.addEventListener("click", (e) => {
         width: Number(el.dataset.width) || 0,
         height: Number(el.dataset.height) || 0,
         zoom: el.dataset.zoom || "",
+        anchorTileId: (tileEl && tileEl.dataset && tileEl.dataset.tileId) || "",
       });
       break;
     }
@@ -32829,7 +32775,7 @@ document.addEventListener("click", (e) => {
           if (host) flushPendingViewerTargetScroll(host, ws);
         } else {
           ws.showTreeInCompactViewer = !ws.showTreeInCompactViewer;
-          if (isSidebarFilesView(ws) && isNarrowWorkspace() && state.mobileActivePane === "files") {
+          if (isNarrowShownFilesView(ws)) {
             if (ws.showTreeInCompactViewer) pushMobileBackLayer("ws");
             else popMobileWsLayers(1);
           }
@@ -33359,18 +33305,11 @@ document.addEventListener("click", (e) => {
       break;
     }
     case "select-bot": {
+      // selectBot shows the chat on a narrow window (closing a shown tool
+      // tile's Back layers); a phone's drawer closes too.
       selectBot(el.dataset.botId);
-      const closingDrawer = isMobileDrawerViewport() && !sidebarCollapsed();
-      const closingPane = isNarrowWorkspace() && state.mobileActivePane !== "chat";
-      if (closingDrawer && closingPane) {
-        setSidebarCollapsed(true, { skipHistory: true });
-        setMobileActivePane("chat", { skipHistory: true });
-        popMobileBackPredicate((k) => k === "drawer" || k === "pane" || k === "ws");
-      } else if (closingDrawer) {
-        setSidebarCollapsed(true);
-      } else if (closingPane) {
-        setMobileActivePane("chat");
-      }
+      showNarrowChat();
+      if (isMobileDrawerViewport() && !sidebarCollapsed()) setSidebarCollapsed(true);
       break;
     }
     case "toggle-closed-tasks": {
@@ -34322,7 +34261,7 @@ function setupMobileSidebarGestures() {
   }
 
   // Android Back gesture / browser Back button unwinds one mobile layer at a
-  // time (drawer -> Files/Terminal -> Chat) and only exits from the Chat log.
+  // time (drawer -> Files folder steps -> a shown tool tile -> Chat) and only exits from the Chat log.
   window.addEventListener("popstate", () => {
     if (ignoringBackPops > 0) {
       ignoringBackPops -= 1;
@@ -34355,17 +34294,11 @@ function setupMobileSidebarGestures() {
         setSidebarCollapsed(true, { fromPopstate: true });
       }
     } else if (top === "ws") {
-      if (state.mobileActivePane === "files") {
-        if (!stepBackInMobileFiles()) {
-          // Already at root; fall through to Chat.
-          popMobileBackPredicate((k) => k === "pane" || k === "ws", true);
-          setMobileActivePane("chat", { fromPopstate: true });
-        }
-      }
-    } else if (top === "pane") {
-      if (state.mobileActivePane !== "chat") {
-        setMobileActivePane("chat", { fromPopstate: true });
-      }
+      // A folder step in the Files tile a narrow window shows; at its root,
+      // Back goes on to the chat (taking the tile's own Back layer).
+      if (narrowShownFilesView() && !stepBackInMobileFiles()) showNarrowChat();
+    } else if (top === "tile") {
+      showNarrowChat({ fromPopstate: true });
     }
   });
 
@@ -34479,7 +34412,6 @@ async function init() {
   state.workspaceSplitPx = workspaceSplitPxInitial();
   lastWorkspaceBreakpoint = workspaceBreakpoint();
   lastWorkspaceLayoutKey = workspaceResponsiveLayoutKey();
-  state.mobileActivePane = "chat";
   mountAvatarTV();
   setupChatPinchZoom();
   setupMobileSidebarGestures();
@@ -34595,9 +34527,7 @@ async function init() {
       if (isMobileDrawerViewport() && !sidebarCollapsed()) {
         setSidebarCollapsed(true);
       }
-      if (state.mobileActivePane !== "chat") {
-        setMobileActivePane("chat");
-      }
+      showNarrowChat();
       syncOnResume();
       return;
     }

@@ -40,8 +40,7 @@ func TestPreviewTilesVM(t *testing.T) {
 
 	// Wiring the VM below cannot reach.
 	for _, want := range []string{
-		`if (e.shiftKey && el.dataset.view === "preview") {`,
-		"if (pod) openPreviewTileForPod(pod.id);",
+		`else if (kind === "preview" && isAnyPodPreviewEnabled()) openPreviewTileForPod(podId);`,
 		"if (previewView) disposePreviewTile(previewView);",
 		"  syncFilesTiles();\n  syncPreviewTiles();",
 		"syncPodPreviewView(sidebarPodPreview(), pod);",
@@ -77,7 +76,7 @@ const intervals = new Map();
 let nextId = 1;
 const sockets = [];
 const observers = [];
-const calls = { placed: [], toolOpen: 0, focus: 0, renders: 0, unlock: 0, wsView: 0, wsCleanup: 0 };
+const calls = { placed: [], toolOpen: 0, focus: 0, renders: 0, unlock: 0, wsView: 0, wsCleanup: 0, revealed: [], narrowShown: [] };
 const held = [];
 class FakeWS {
   constructor(url) { this.url = url; this.readyState = 1; this.sent = []; this.closed = false; sockets.push(this); }
@@ -160,6 +159,8 @@ const sb = {
   placeToolTileBeside: (anchor, kind, podId) => { calls.placed.push(kind + ":" + podId); return "N"; },
   syncTileFocusClasses() { calls.focus++; },
   focusToolTile() {},
+  revealToolTile(id) { calls.revealed.push(id); },
+  showNarrowTile(id) { calls.narrowShown.push(id); },
   openUnlockPodModal() { calls.unlock++; },
   setWorkspaceView() { calls.wsView++; },
   ensureWorkspaceToolOpen: () => { calls.toolOpen++; },
@@ -540,7 +541,7 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   assert.ok(hostT.frame.src.includes("p1"));
   assert.equal(side().podId, "", "the sidebar is untouched");
 
-  // ---- Opening a tile: refused on a locked Pod and in a narrow window.
+  // ---- Opening a tile: refused on a locked Pod; a narrow window gets it too.
   const placed = calls.placed.length;
   locked.add("p2");
   run("openPreviewTileForPod")("p2");
@@ -549,8 +550,8 @@ const openSockets = () => sockets.filter((s) => !s.closed);
   locked.delete("p2");
   sb.narrow = true;
   run("openPreviewTileForPod")("p2");
-  assert.equal(calls.placed.length, placed, "no tile in a narrow window");
-  assert.equal(calls.wsView, 1, "the sidebar's Preview opens instead");
+  assert.equal(calls.placed.length, placed + 1, "a narrow window gets the tile too (placeToolTileBeside shows it)");
+  assert.equal(calls.wsView, 0, "no sidebar");
   sb.narrow = false;
 
   // ---- A deleted Pod: its tile lets go, and its choices are forgotten.
