@@ -316,3 +316,21 @@ func TestParseErrorsAreShortAndClean(t *testing.T) {
 		t.Fatalf("error %d bytes: %q", len(msg), msg)
 	}
 }
+
+// TestParseRecoversFromDecoderPanic checks a panic in the decoder becomes a
+// parse error and gives its slot back, instead of ending the process.
+func TestParseRecoversFromDecoderPanic(t *testing.T) {
+	old := decodeFile
+	decodeFile = func([]byte, *rawFile) ([]string, error) { panic("tracker: unreachable") }
+	defer func() { decodeFile = old }()
+	for i := 0; i < parseSlots+1; i++ {
+		_, err := Parse([]byte(svc("name=\"a\"\ncommand=\"x\"")))
+		var pe *ParseError
+		if !errors.As(err, &pe) || !strings.Contains(err.Error(), "decoder failed") {
+			t.Fatalf("parse %d: %v (want a parse error)", i, err)
+		}
+	}
+	if n := len(parseSem); n != 0 {
+		t.Fatalf("%d slots still held", n)
+	}
+}
