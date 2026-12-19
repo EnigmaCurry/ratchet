@@ -1122,6 +1122,14 @@ test("the fit's worked case: a terminal over a short chat over Files moves smoot
   // The chat is not grown beyond what the 0.85 bound forces (Files may take
   // only 85% of Y: 180 / 0.85 for Y, so 31.8 px for the chat, stored 31.6).
   assert.ok(storedC < 180 * 0.15 / 0.85 && Math.abs(b.C - 180 * 0.15 / 0.85) < 1e-6, `the chat: ${b.C} (stored ${storedC})`);
+  // The mode asks for the floor itself, as the fit gives it: two tools
+  // stacked beside a chat need a 366 px grid (180 + 6 + 180); at 365 each
+  // would be 179.5 px, which no ratio within the bounds lifts, so they tuck
+  // (the drawn tree is never left wide with a tool under 180).
+  const twoTools = split("o", "horizontal", 0.6, leaf("c2", "bot-c"), split("w", "vertical", 0.5,
+    { type: "leaf", id: "w1", kind: "terminal", podId: "p" }, { type: "leaf", id: "w2", kind: "files", podId: "p" }));
+  assert.equal(T.tileLayoutMode(twoTools, 1440, false, 52 + 365), "tucked", "179.5 px each");
+  assert.equal(T.tileLayoutMode(twoTools, 1440, false, 52 + 366), "wide", "180 px each");
   // Taller, with Files over its floor as stored, nothing moves.
   assert.equal(T.fitTileTreeHeights(tree, T.workspaceGridHeightPx(900)), tree);
   assert.equal(T.tileLayoutMode(tree, 1440, false, 781), "wide");
