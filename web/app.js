@@ -41,6 +41,8 @@ import {
 } from "/tiles.js";
 import {
   TILE_WORKSPACES_VERSION,
+  isKnownTileWorkspacesVersion,
+  tileWorkspacesForStorage,
   FIRST_TILE_WORKSPACE_ID,
   MAX_TILE_WORKSPACES,
   seedTileWorkspaces,
@@ -507,8 +509,9 @@ function readStoredTileWorkspaces() {
     parsed = undefined;
   }
   let doc = null;
-  if (parsed && typeof parsed === "object" && parsed.v === TILE_WORKSPACES_VERSION) {
-    // This build's own format; when nothing in it is usable it is replaced.
+  if (parsed && typeof parsed === "object" && isKnownTileWorkspacesVersion(parsed.v)) {
+    // This build's own format (version 2 while it holds a Webview tile); when
+    // nothing in it is usable it is replaced.
     doc = sanitizeTileWorkspaces(parsed);
   } else {
     tileWorkspacesForeign = true;
@@ -589,7 +592,9 @@ function saveTileWorkspaces(change = null) {
   }
   // An empty tree is saved too, never removed: with no document under the key,
   // the next load would seed again from the old keys (hydrateTileLayout).
-  const value = JSON.stringify(next);
+  // Stored as version 2 while a tree has a Webview leaf, which a build before
+  // Webview tiles would delete (tileWorkspacesForStorage).
+  const value = JSON.stringify(tileWorkspacesForStorage(next));
   storageSet(TILE_WORKSPACES_KEY, value);
   const saved = storageGet(TILE_WORKSPACES_KEY) === value;
   if (saved && sidebarMigrationFlagPending) commitSidebarMigrationFlag();

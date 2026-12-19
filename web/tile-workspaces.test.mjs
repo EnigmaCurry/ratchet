@@ -27,7 +27,8 @@ test("the one tree becomes workspace 1 under a fixed id", () => {
 
 test("a stored document is cleaned, and a bad one is refused", () => {
   assert.equal(W.sanitizeTileWorkspaces(null), null);
-  assert.equal(W.sanitizeTileWorkspaces({ v: 2, workspaces: [{ id: "ws1" }] }), null);
+  assert.equal(W.sanitizeTileWorkspaces({ v: 3, workspaces: [{ id: "ws1" }] }), null);
+  assert.equal(W.sanitizeTileWorkspaces({ v: 0, workspaces: [{ id: "ws1" }] }), null);
   assert.equal(W.sanitizeTileWorkspaces({ v: 1, workspaces: "x" }), null);
   assert.equal(W.sanitizeTileWorkspaces({ v: 1, workspaces: [] }), null);
   assert.equal(W.sanitizeTileWorkspaces({ v: 1, workspaces: [{ id: "bad id" }, null, 7] }), null);
@@ -285,4 +286,35 @@ test("the grid's shortcuts are exactly those keys", () => {
   assert.equal(k("ArrowLeft"), "");
   assert.equal(k("x", { altKey: true }, "KeyX"), "");
   assert.equal(W.tileShortcutOf(null), "");
+});
+
+test("a document is stored as version 2 while a tree has a Webview tile, and either version reads back", () => {
+  const web = { type: "leaf", id: "wv1", kind: "webview", podId: "p1", view: "site" };
+  const chat = { type: "leaf", id: "c1", botId: "b1", podId: "p1" };
+  const plain = { v: 1, workspaces: [{ id: "a", name: "A", tileRoot: chat, focusedTileId: "c1" }, { id: "b", name: "B", tileRoot: null, focusedTileId: "" }], closed: [] };
+  assert.equal(W.tileWorkspacesVersionFor(plain), 1);
+  assert.equal(W.tileWorkspacesForStorage(plain).v, 1);
+  // A Webview leaf in any workspace, the shown one or not, makes it version 2.
+  const withWeb = { ...plain, workspaces: [plain.workspaces[0], { id: "b", name: "B", tileRoot: { type: "split", id: "s", dir: "vertical", ratio: 0.5, a: chat, b: web }, focusedTileId: "c1" }] };
+  assert.equal(W.tileWorkspacesVersionFor(withWeb), 2);
+  const stored = W.tileWorkspacesForStorage(withWeb);
+  assert.equal(stored.v, 2);
+  assert.equal(withWeb.v, 1, "the document itself is left as it was");
+  assert.equal(W.tileWorkspacesVersionFor({ ...plain, workspaces: [{ id: "a", name: "A", tileRoot: { ...web, kind: "preview" } }] }), 1);
+  assert.equal(W.tileWorkspacesVersionFor(null), 1);
+  // Read back: the Webview leaf survives, and the document in memory says 1.
+  const back = W.sanitizeTileWorkspaces(JSON.parse(JSON.stringify(stored)));
+  assert.equal(back.v, 1);
+  assert.equal(back.workspaces[1].tileRoot.b.kind, "webview");
+  assert.equal(back.workspaces[1].tileRoot.b.view, "site");
+  assert.ok(W.isKnownTileWorkspacesVersion(1) && W.isKnownTileWorkspacesVersion(2));
+  assert.ok(!W.isKnownTileWorkspacesVersion(3) && !W.isKnownTileWorkspacesVersion("2"));
+  // One tile per view per Pod in each workspace; the same view in two is kept.
+  const twice = { v: 2, workspaces: [
+    { id: "a", name: "A", tileRoot: { type: "split", id: "s1", dir: "vertical", ratio: 0.5, a: { ...web, id: "w1" }, b: { ...web, id: "w2" } } },
+    { id: "b", name: "B", tileRoot: { ...web, id: "w3" } },
+  ], closed: [] };
+  const clean = W.sanitizeTileWorkspaces(twice);
+  assert.equal(clean.workspaces[0].tileRoot.kind, "webview", "the second tile of the view in one workspace is dropped");
+  assert.equal(clean.workspaces[1].tileRoot.kind, "webview", "the same view in another workspace stays");
 });

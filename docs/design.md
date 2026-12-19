@@ -1261,6 +1261,15 @@ Pod archives export task rows as a separate `tasks[]` roster (alongside
     not saved, and nothing is written or removed under the key, so going
     back to the newer build loses nothing. A `v: 1` document with nothing
     usable in it is this build's own and is replaced at the next save.
+    **Version 2: a document with Webview tiles.** While any workspace's tree
+    has a Webview leaf the document is written as `v: 2` (same shape), and
+    as `v: 1` again once none is left; this build reads and writes both. A
+    build from before Webview tiles drops a leaf kind it does not know when
+    it reads a tree and writes the whole document back at its next save, so
+    with `v: 1` an open tab of it would delete every Webview tile of every
+    workspace; it takes `v: 2` for a newer build's document instead and only
+    reads it (Webview tiles left out of what it shows, nothing saved, one
+    toast). Its workspaces document is never wiped either way.
   - **Several tabs:** each tab has its own active workspace; the set of
     workspaces, their names, order and trees is shared. A tab saves its
     active workspace's tree into the stored document (merging, never

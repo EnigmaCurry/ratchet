@@ -8,7 +8,7 @@
 // /workspace folder (the Files tile) is another thing.
 //
 // Stored document (app.js keeps it in localStorage under its own key):
-//   { v: 1,
+//   { v: 1 | 2,
 //     workspaces: [{ id, name, tileRoot, focusedTileId }],   // in tab order
 //     closed: [id, ...] }                                      // newest last
 // `closed` lists the ids of recently closed workspaces (bounded), for a tab
@@ -21,6 +21,31 @@
 import { sanitizeTileTreeFromJSON, collectTileLeaves, collectChatTileLeaves } from "./tiles.js";
 
 export const TILE_WORKSPACES_VERSION = 1;
+// The version a document is stored as while any of its trees has a Webview
+// leaf. A build before Webview tiles drops a leaf kind it does not know when
+// it reads a tree, and writes the whole document back at its next save, so it
+// would delete every Webview tile of every workspace; it treats a version it
+// does not know as a newer build's and only reads it (it shows what it can and
+// saves nothing). A document with no Webview leaf stays at version 1, which
+// every build since workspaces reads and writes as before.
+export const TILE_WORKSPACES_WEBVIEW_VERSION = 2;
+
+// Whether this build reads and writes a document of version `v`.
+export function isKnownTileWorkspacesVersion(v) {
+  return v === TILE_WORKSPACES_VERSION || v === TILE_WORKSPACES_WEBVIEW_VERSION;
+}
+
+// The version `doc` must be stored as (see TILE_WORKSPACES_WEBVIEW_VERSION).
+export function tileWorkspacesVersionFor(doc) {
+  const workspaces = doc && Array.isArray(doc.workspaces) ? doc.workspaces : [];
+  return workspaces.some((w) => collectTileLeaves(w.tileRoot).some((l) => l.kind === "webview")) ? TILE_WORKSPACES_WEBVIEW_VERSION : TILE_WORKSPACES_VERSION;
+}
+
+// `doc` as it is written to storage: with the version its trees need. (In
+// memory every document says TILE_WORKSPACES_VERSION.)
+export function tileWorkspacesForStorage(doc) {
+  return doc ? { ...doc, v: tileWorkspacesVersionFor(doc) } : doc;
+}
 // The workspace the single tree of the app before workspaces becomes. Fixed, so
 // two tabs that migrate at the same time make the same workspace.
 export const FIRST_TILE_WORKSPACE_ID = "ws1";
@@ -65,13 +90,14 @@ export function seedTileWorkspaces(tileRoot, focusedTileId = "") {
   };
 }
 
-// The stored document cleaned, or null when it is not one (wrong version, no
+// The stored document cleaned (version 1 or 2; the result says version 1, as
+// every document in memory does), or null when it is not one (another version, no
 // usable workspace). Each tree is cleaned as /tiles.js cleans a stored tree:
 // one chat tile per bot and one Preview tile per Pod in each workspace, and a
 // node id used twice anywhere, in one workspace or across two, is replaced (a
 // terminal tile's id is its tmux view's, which must not be shared).
 export function sanitizeTileWorkspaces(raw) {
-  if (!raw || typeof raw !== "object" || raw.v !== TILE_WORKSPACES_VERSION || !Array.isArray(raw.workspaces)) return null;
+  if (!raw || typeof raw !== "object" || !isKnownTileWorkspacesVersion(raw.v) || !Array.isArray(raw.workspaces)) return null;
   const seenNodeIds = new Set();
   const ids = new Set();
   const workspaces = [];

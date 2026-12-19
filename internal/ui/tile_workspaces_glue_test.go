@@ -337,10 +337,11 @@ grid(G, L("g1", "bot-b"));
 G.run("persistTileLayout()");
 assert.equal(treeOf("ws1"), "chat:bot-b");
 
-// A newer build's document (v: 2): read as far as it can be understood, and
-// never written over, whatever this tab does; its changes stay in memory.
+// A newer build's document (v: 3; this build writes 1, and 2 while a tree
+// has a Webview tile): read as far as it can be understood, and never written
+// over, whatever this tab does; its changes stay in memory.
 fresh();
-const future = JSON.stringify({ v: 2, workspaces: [{ id: "ws1", name: "Main", tileRoot: L("f1", "bot-a"), extra: 1 }, { id: "wf", name: "Future", tileRoot: L("f2", "bot-c"), focusedTileId: "f2" }], closed: [], newField: true });
+const future = JSON.stringify({ v: 3, workspaces: [{ id: "ws1", name: "Main", tileRoot: L("f1", "bot-a"), extra: 1 }, { id: "wf", name: "Future", tileRoot: L("f2", "bot-c"), focusedTileId: "f2" }], closed: [], newField: true });
 store.set("ratchet.tileWorkspaces.v1", future);
 writes.length = 0;
 const N = tab("N", { selectedBotId: "bot-a" });
