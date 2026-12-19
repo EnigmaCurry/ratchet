@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/EnigmaCurry/ratchet/internal/model"
 	"github.com/EnigmaCurry/ratchet/internal/podsvc"
@@ -18,7 +19,10 @@ import (
 // Roles: reading the services and views (which name the Pod's ports) and a
 // service's log is owner-only, like Pod Preview. start, stop, restart and
 // reload need the editor role, like starting and stopping the Pod terminal.
-// Every POST goes through the usual CSRF guard.
+// Every POST goes through the usual CSRF guard. A POST answers with the full
+// status only to the owner; anyone else gets what every member already sees
+// in pod_services events (names and live states) and generic error text,
+// since definitions, messages and file errors can quote the Pod.
 
 // podServicesManager is the slice of SandboxManager these routes need;
 // s.deps.Sandbox is type-asserted to it (same pattern as podTerminalManager).
@@ -37,16 +41,42 @@ func (s *Server) registerPodServiceRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) podServicesFor(w http.ResponseWriter, r *http.Request, minRole model.PodRole) (model.Pod, podServicesManager, bool) {
-	pod, _, ok := s.requirePodAccess(w, r, r.PathValue("podID"), minRole)
+	pod, _, mgr, ok := s.podServicesAs(w, r, minRole)
+	return pod, mgr, ok
+}
+
+// podServicesAs is podServicesFor that also says whether the caller may see
+// the owner-only status (the owner, or an admin on a legacy ownerless Pod,
+// exactly who passes the GET's check).
+func (s *Server) podServicesAs(w http.ResponseWriter, r *http.Request, minRole model.PodRole) (model.Pod, bool, podServicesManager, bool) {
+	pod, u, ok := s.requirePodAccess(w, r, r.PathValue("podID"), minRole)
 	if !ok {
-		return model.Pod{}, nil, false
+		return model.Pod{}, false, nil, false
 	}
 	mgr, ok := s.deps.Sandbox.(podServicesManager)
 	if !ok {
 		writeError(w, http.StatusServiceUnavailable, "sandbox does not support pod services")
-		return model.Pod{}, nil, false
+		return model.Pod{}, false, nil, false
 	}
-	return pod, mgr, true
+	owner, err := s.deps.Store.CheckPodAccess(r.Context(), u.ID, pod.ID, model.PodRoleOwner)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return model.Pod{}, false, nil, false
+	}
+	if !owner && strings.TrimSpace(pod.OwnerUserID) == "" && u.IsAdmin() {
+		owner = true
+	}
+	return pod, owner, mgr, true
+}
+
+// writeServicesResult answers a POST: the full status for the owner, the
+// live part for anyone else.
+func writeServicesResult(w http.ResponseWriter, st podsvc.Status, owner bool) {
+	if owner {
+		writeJSON(w, http.StatusOK, st)
+		return
+	}
+	writeJSON(w, http.StatusOK, st.Live())
 }
 
 // handleGetPodServices reports declared services and views, the file's parse
@@ -71,7 +101,7 @@ func (s *Server) handleGetPodServices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReloadPodServices(w http.ResponseWriter, r *http.Request) {
-	pod, mgr, ok := s.podServicesFor(w, r, model.PodRoleEditor)
+	pod, owner, mgr, ok := s.podServicesAs(w, r, model.PodRoleEditor)
 	if !ok {
 		return
 	}
@@ -81,10 +111,10 @@ func (s *Server) handleReloadPodServices(w http.ResponseWriter, r *http.Request)
 	}
 	st, err := mgr.ReloadPodServices(r.Context(), pod)
 	if err != nil {
-		s.writePodServicesError(w, err, &st)
+		s.writePodServicesErrorAs(w, err, &st, owner)
 		return
 	}
-	writeJSON(w, http.StatusOK, st)
+	writeServicesResult(w, st, owner)
 }
 
 func (s *Server) handlePodServiceAction(w http.ResponseWriter, r *http.Request) {
@@ -100,7 +130,7 @@ func (s *Server) handlePodServiceAction(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid service name")
 		return
 	}
-	pod, mgr, ok := s.podServicesFor(w, r, model.PodRoleEditor)
+	pod, owner, mgr, ok := s.podServicesAs(w, r, model.PodRoleEditor)
 	if !ok {
 		return
 	}
@@ -110,10 +140,10 @@ func (s *Server) handlePodServiceAction(w http.ResponseWriter, r *http.Request) 
 	}
 	st, err := mgr.PodServiceAction(r.Context(), pod, name, action)
 	if err != nil {
-		s.writePodServicesError(w, err, &st)
+		s.writePodServicesErrorAs(w, err, &st, owner)
 		return
 	}
-	writeJSON(w, http.StatusOK, st)
+	writeServicesResult(w, st, owner)
 }
 
 func (s *Server) handleGetPodServiceLogs(w http.ResponseWriter, r *http.Request) {
@@ -152,9 +182,15 @@ func (s *Server) handleGetPodServiceLogs(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// writePodServicesError maps service errors to status codes. When st is set
-// and names the Pod, the current status goes with the error.
+// writePodServicesError maps service errors to status codes for the owner.
 func (s *Server) writePodServicesError(w http.ResponseWriter, err error, st *podsvc.Status) {
+	s.writePodServicesErrorAs(w, err, st, true)
+}
+
+// writePodServicesErrorAs maps service errors to status codes. When st is set
+// and names the Pod, the current status goes with the error: in full for the
+// owner; for anyone else only its live part, with generic error text.
+func (s *Server) writePodServicesErrorAs(w http.ResponseWriter, err error, st *podsvc.Status, owner bool) {
 	var pe *podsvc.ParseError
 	code := 0
 	switch {
@@ -167,8 +203,27 @@ func (s *Server) writePodServicesError(w http.ResponseWriter, err error, st *pod
 		code = http.StatusConflict
 	case errors.As(err, &pe):
 		code = http.StatusUnprocessableEntity
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, podsvc.ErrParseBusy):
+		code = http.StatusServiceUnavailable
 	default:
 		code = http.StatusInternalServerError
+	}
+	if !owner {
+		msg := map[int]string{
+			http.StatusNotFound:            "service not found",
+			http.StatusConflict:            "pod is not running",
+			http.StatusUnprocessableEntity: "the services file has errors (the pod's owner can see them)",
+			http.StatusServiceUnavailable:  "busy, try again",
+		}[code]
+		if msg == "" {
+			msg = "the services action failed"
+		}
+		body := map[string]any{"error": msg}
+		if st != nil && st.PodID != "" {
+			body["status"] = st.Live()
+		}
+		writeJSON(w, code, body)
+		return
 	}
 	body := map[string]any{"error": err.Error()}
 	if st != nil && st.PodID != "" {

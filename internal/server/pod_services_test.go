@@ -46,8 +46,9 @@ func (f *svcSandbox) callList() []string {
 
 func svcStatus(pod model.Pod) podsvc.Status {
 	return podsvc.Status{PodID: pod.ID, ContainerRunning: true, ConfigPath: podsvc.ConfigPath, ConfigKnown: true, ConfigFound: true,
-		Services: []podsvc.ServiceStatus{{Name: "web", State: podsvc.StateRunning, Port: 8000}},
-		Views:    []podsvc.View{{Name: "site", Service: "web", Port: 8000, Path: "/", Mode: "iframe"}}}
+		Services: []podsvc.ServiceStatus{{Name: "web", State: podsvc.StateRunning, Port: 8000, PID: 7,
+			Argv: []string{"SECRET-ARGV"}, Cwd: "/workspace/SECRET-CWD", EnvNames: []string{"SECRET_ENV"}, Message: "SECRET-MSG"}},
+		Views: []podsvc.View{{Name: "site", Service: "web", Port: 8000, Path: "/", Mode: "iframe"}}}
 }
 
 func (f *svcSandbox) PodServices(_ context.Context, pod model.Pod) (podsvc.Status, error) {
@@ -263,6 +264,63 @@ func TestPodServicesAPI(t *testing.T) {
 		sb.smu.Unlock()
 		if rr := do("POST", owner.ID, base+"/reload", nil); rr.Code != c.code {
 			t.Fatalf("%v: %d, want %d", c.err, rr.Code, c.code)
+		}
+	}
+
+	// What a POST answers depends on the caller's role: the owner gets the
+	// full status, an editor only names and live states, in success and in
+	// error bodies alike, and generic error text.
+	posts := []string{base + "/reload", base + "/web/start", base + "/web/stop", base + "/web/restart", base + "/nonexistent/stop"}
+	errs := []struct {
+		err  error
+		code int
+	}{
+		{nil, http.StatusOK},
+		{sandbox.ErrServiceNotFound, http.StatusNotFound},
+		{sandbox.ErrPodNotRunning, http.StatusConflict},
+		{&podsvc.ParseError{Problems: []string{"line 3: SECRET-PROBLEM"}}, http.StatusUnprocessableEntity},
+		{fmt.Errorf("docker exec: SECRET-INTERNAL"), http.StatusInternalServerError},
+		{context.DeadlineExceeded, http.StatusServiceUnavailable},
+	}
+	for _, path := range posts {
+		for _, e := range errs {
+			for _, u := range []model.User{owner, editor} {
+				sb.smu.Lock()
+				sb.nextErr = e.err
+				sb.smu.Unlock()
+				rr := do("POST", u.ID, path, nil)
+				body := rr.Body.String()
+				if rr.Code != e.code {
+					t.Fatalf("POST %s as %s with %v: %d, want %d (%s)", path, u.ID, e.err, rr.Code, e.code, body)
+				}
+				leaks := strings.Contains(body, "SECRET")
+				if u.ID == owner.ID {
+					if !strings.Contains(body, "SECRET-ARGV") {
+						t.Fatalf("owner POST %s with %v lost the full status: %s", path, e.err, body)
+					}
+					continue
+				}
+				if leaks || strings.Contains(body, "config_path") || strings.Contains(body, "views") || strings.Contains(body, "log_path") {
+					t.Fatalf("editor POST %s with %v sees owner-only data: %s", path, e.err, body)
+				}
+				var ev podsvc.Event
+				raw := rr.Body.Bytes()
+				if e.err != nil {
+					var wrap struct {
+						Error  string        `json:"error"`
+						Status *podsvc.Event `json:"status"`
+					}
+					if err := json.Unmarshal(raw, &wrap); err != nil || wrap.Error == "" || wrap.Status == nil {
+						t.Fatalf("editor error body %s (%v)", body, err)
+					}
+					ev = *wrap.Status
+				} else if err := json.Unmarshal(raw, &ev); err != nil {
+					t.Fatalf("editor body %s (%v)", body, err)
+				}
+				if ev.PodID != pod.ID || len(ev.Services) != 1 || ev.Services[0].Name != "web" || ev.Services[0].State != podsvc.StateRunning || ev.Services[0].PID != 7 {
+					t.Fatalf("editor live status: %s", body)
+				}
+			}
 		}
 	}
 }

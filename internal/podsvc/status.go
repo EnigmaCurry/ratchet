@@ -83,3 +83,14 @@ type Event struct {
 
 // LogPathFor returns the log file of a service inside the Pod.
 func LogPathFor(name string) string { return LogDir + "/" + name + ".log" }
+
+// Live returns the part of a status every Pod member may see: the same as a
+// pod_services event (names, states, pids, times, restart counts).
+func (st Status) Live() Event {
+	ev := Event{PodID: st.PodID, ContainerRunning: st.ContainerRunning, ConfigInvalid: st.ConfigError != "", Services: []LiveService{}}
+	for _, s := range st.Services {
+		ev.Services = append(ev.Services, LiveService{Name: s.Name, State: s.State, PID: s.PID, StartedAt: s.StartedAt,
+			LastExitCode: s.LastExitCode, Restarts: s.Restarts, NextRestartAt: s.NextRestartAt})
+	}
+	return ev
+}
