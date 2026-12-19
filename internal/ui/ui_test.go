@@ -408,6 +408,7 @@ const sandbox = {
   storageSet: (k, v) => { store.set(k, String(v)); },
   tileFollowPodId: () => sandbox.followPod,
   persistTileLayout: () => { persisted++; },
+  tileLayoutMigrationSettled: false,
 };
 vm.createContext(sandbox);
 vm.runInContext(process.env.SECTION_1C, sandbox);
@@ -458,7 +459,7 @@ for (const raw of [layout(null), "{not json", null]) {
   assert.equal(sandbox.state.tileRoot, chat, "no tools for " + raw);
   assert.equal(store.get("ratchet.sidebarMigrated"), "1", "marked for " + raw);
 }
-assert.equal(persisted, 1);
+assert.equal(persisted, 4, "nothing moved: the tab's own tree is saved once, now that it may be");
 
 // 6. A dragged width that is not a number falls back to the default share.
 store.clear();
@@ -1503,7 +1504,7 @@ func TestIsomorphicTileDropSuppression(t *testing.T) {
 		return appJS[s : s+e]
 	}
 
-	section1b := tilesScriptForVM(t) + "\n" + sliceSection("// 1b. Recursive Binary Split Tree", "hydrateTileLayout();")
+	section1b := tilesScriptForVM(t) + "\n" + sliceSection("// 1b. Recursive Binary Split Tree", "// True once this tab's tree can be saved") + "\nvar tileLayoutMigrationSettled = true;\n"
 	section1c := sliceSection("// 1c. Tool tiles: Preview capability and the old right sidebar's migration", "function computeChatTilingCollapsed()")
 	chatDragSection := sliceSection("function clearSidebarReorderHighlights()", "function setupChatTileResizers()")
 

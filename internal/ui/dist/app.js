@@ -425,6 +425,14 @@ hydrateUnreadState();
 // What stays here is its tie to the app: persisting and restoring the layout.
 
 function persistTileLayout() {
+  // Until this tab has settled the old right sidebar's one-time migration it
+  // saves nothing: the tree it loaded may be older than one another tab has
+  // migrated since (migrateSidebarToTilesOnce). Seeing the migration done, it
+  // takes the stored tree instead (adoptStoredTileLayout).
+  if (!tileLayoutMigrationSettled) {
+    if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") scheduleAdoptStoredTileLayout();
+    return;
+  }
   if (!state.tileRoot) {
     storageRemove(CHAT_TILE_LAYOUT_KEY);
     return;
@@ -460,6 +468,11 @@ function hydrateTileLayout() {
   }
 }
 
+// True once this tab's tree can be saved over the stored one: the migration
+// was done before it loaded (the flag is read before the tree, so a tree read
+// after it is the migrated one), or this tab ran it, or took the stored tree
+// after another tab did.
+let tileLayoutMigrationSettled = storageGet(SIDEBAR_MIGRATED_KEY) === "1";
 hydrateTileLayout();
 
 // ---------------------------------------------------------------------------
@@ -482,8 +495,14 @@ function storedSidebarWidthPx() {
 // grid beside the chats (migrateSidebarLayout), following the focused chat's
 // Pod. The stored sidebar layout is kept, unread from then on. Waits (and runs
 // at the next Pod refresh) while no chat gives a Pod. True when tiles moved.
+// Several tabs: the migrated tree is stored before the flag, so a tab that
+// sees the flag finds that tree; a tab that loaded its tree before the flag
+// was set saves nothing until it has taken the stored tree.
 function migrateSidebarToTilesOnce() {
-  if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") return false;
+  if (storageGet(SIDEBAR_MIGRATED_KEY) === "1") {
+    if (!tileLayoutMigrationSettled) adoptStoredTileLayout({ render: false });
+    return false;
+  }
   const res = migrateSidebarLayout(state.tileRoot, storageGet(WS_TILE_LAYOUT_KEY), {
     podId: tileFollowPodId(),
     splitPx: storedSidebarWidthPx(),
@@ -494,11 +513,50 @@ function migrateSidebarToTilesOnce() {
     allowPreview: state.me ? isAnyPodPreviewEnabled() : true,
   });
   if (res.status === "wait") return false;
+  tileLayoutMigrationSettled = true;
+  if (res.status === "moved") state.tileRoot = res.root;
+  persistTileLayout(); // the tree first, then the flag
   storageSet(SIDEBAR_MIGRATED_KEY, "1");
-  if (res.status !== "moved") return false;
-  state.tileRoot = res.root;
-  persistTileLayout();
-  return true;
+  return res.status === "moved";
+}
+
+// Another tab ran the migration after this one loaded its tree: the stored
+// tree (that tab's, with the migrated tools) becomes this tab's, keeping the
+// chat this tab shows; from then on this tab saves as usual. `render: false`
+// when the caller renders (refreshPods).
+let adoptStoredTileLayoutQueued = false;
+function adoptStoredTileLayout(opts = {}) {
+  adoptStoredTileLayoutQueued = false;
+  if (tileLayoutMigrationSettled) return;
+  tileLayoutMigrationSettled = true;
+  const keepBotId = state.selectedBotId || "";
+  const keepPod = keepBotId ? findPodForBot(keepBotId) : null;
+  state.tileRoot = null;
+  state.focusedTileId = "";
+  hydrateTileLayout();
+  if (keepBotId && findBot(keepBotId)) {
+    const res = selectBotInTileTree(state.tileRoot, state.focusedTileId, keepBotId, keepPod ? keepPod.id : "");
+    state.tileRoot = res.root;
+    state.focusedTileId = res.focusedTileId;
+    state.selectedBotId = keepBotId;
+  }
+  state.focusedToolTileId = "";
+  state.narrowTileId = "";
+  if (state.pods.length) reconcileTileTreeWithPods();
+  else persistTileLayout();
+  if (opts.render === false || !initialDeepLinkHandled) return;
+  renderSidebar();
+  renderMain({ scroll: "keep" });
+  void ensureVisibleTileThreadsLoaded();
+  sendPresence();
+}
+
+function scheduleAdoptStoredTileLayout() {
+  if (adoptStoredTileLayoutQueued) return;
+  adoptStoredTileLayoutQueued = true;
+  queueMicrotask(() => {
+    if (adoptStoredTileLayoutQueued) adoptStoredTileLayout();
+  });
 }
 
 // The grid's layout mode for `root` (tileLayoutMode in /tiles.js), from the
@@ -32832,6 +32890,11 @@ async function init() {
   setupTwaPttBridge();
   setupMicHoldToTalk();
   window.addEventListener("resize", syncResponsiveWorkspaceMode);
+  // Another tab finished the old right sidebar's migration: take its tree now
+  // rather than at this tab's next save (adoptStoredTileLayout).
+  window.addEventListener("storage", (ev) => {
+    if (ev.key === SIDEBAR_MIGRATED_KEY && ev.newValue === "1" && !tileLayoutMigrationSettled) scheduleAdoptStoredTileLayout();
+  });
   let lastMobileViewportH = window.innerHeight;
   let mobileKeyboardWasOpen = false;
   const onViewportResizeForComposer = () => {
